@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -23,15 +24,58 @@ import (
 // issue-comment surface — see docs/issue-comment-surfaces.md.
 const CategoryReleasePublished = "release_published"
 
+// CategoryReleasePublishPartial is appended when a publish to a MUTABLE Release
+// fails at or after its first asset write (#4521): the release-notes.md asset
+// may be changed or absent. A row newer than the tag's last release_published
+// row makes the next publish rewrite instead of answering a content-hash no-op.
+// INTERNAL like release_published; no issue-comment surface.
+const CategoryReleasePublishPartial = "release_publish_partial"
+
 // releaseNotesAssetName is the FIXED asset name the publish integration uses on
-// every invocation (binding approval condition). A fixed name is what lets the
-// idempotent path replace the asset in place (delete-by-name then upload) so the
-// Release body and the attached asset can never diverge.
+// every invocation (binding approval condition). A fixed name is what lets a
+// publish to a mutable Release replace the asset in place (delete-by-name then
+// upload).
 const releaseNotesAssetName = "release-notes.md"
 
 // releaseNotesAssetContentType is the media type the markdown asset is uploaded
 // with.
 const releaseNotesAssetContentType = "text/markdown"
+
+// releaseAssetSkipImmutable is the asset_skipped_reason recorded and returned
+// when the Release is immutable, so its assets are locked (#4521).
+const releaseAssetSkipImmutable = "release_immutable"
+
+// releasePublishPartialAppendTimeout bounds the release_publish_partial append,
+// which runs detached from the request context.
+const releasePublishPartialAppendTimeout = 5 * time.Second
+
+// The failed-step enum: details.publish_step on a publish failure, and `step` on
+// a release_publish_partial row (which never carries audit_append).
+const (
+	releaseStepAssetDelete = "asset_delete"
+	releaseStepAssetUpload = "asset_upload"
+	releaseStepBodyUpdate  = "body_update"
+	releaseStepAuditAppend = "audit_append"
+)
+
+// releaseAssetSkipReason returns why the publish must not touch the Release's
+// assets, or "" when the release-notes asset is managed.
+func releaseAssetSkipReason(rel *githubclient.Release) string {
+	if rel.Immutable {
+		return releaseAssetSkipImmutable
+	}
+	return ""
+}
+
+// hasReleaseNotesAsset reports whether the Release carries the fixed-name asset.
+func hasReleaseNotesAsset(rel *githubclient.Release) bool {
+	for _, a := range rel.Assets {
+		if a.Name == releaseNotesAssetName {
+			return true
+		}
+	}
+	return false
+}
 
 // releasePublisher is the narrow GitHub surface the publish handler needs: the
 // installation lookup + the three Release write operations + asset delete. The
@@ -60,30 +104,45 @@ type releasePublishRequest struct {
 }
 
 // releasePublishResponse is the 200 body: the release URL + tag + source
-// artifact + content hash, plus published/idempotent flags distinguishing a
-// real publish from a no-op re-invoke.
+// artifact + content hash, published/idempotent flags distinguishing a real
+// publish from a no-op re-invoke, and whether the release-notes asset is
+// managed on this Release (with the reason when it is not).
 type releasePublishResponse struct {
-	ReleaseURL  string `json:"release_url"`
-	Tag         string `json:"tag"`
-	ArtifactID  string `json:"artifact_id"`
-	ContentHash string `json:"content_hash"`
-	Published   bool   `json:"published"`
-	Idempotent  bool   `json:"idempotent"`
+	ReleaseURL         string `json:"release_url"`
+	Tag                string `json:"tag"`
+	ArtifactID         string `json:"artifact_id"`
+	ContentHash        string `json:"content_hash"`
+	Published          bool   `json:"published"`
+	Idempotent         bool   `json:"idempotent"`
+	Asset              bool   `json:"asset"`
+	AssetSkippedReason string `json:"asset_skipped_reason,omitempty"`
 }
 
 // handleReleasePublish implements POST /v0/releases/publish (E33.3 / #1588,
 // ADR-051 option B, publish half): given a published GitHub Release (by tag)
 // and a persisted release_notes artifact, it sets the Release body to the
-// persisted notes markdown and attaches the notes as a fixed-name markdown
-// asset via the App installation token, then records a release_published audit
-// entry on the release run's chain.
+// persisted notes markdown and, on a mutable Release, attaches the notes as a
+// fixed-name markdown asset via the App installation token, then records a
+// release_published audit entry on the release run's chain.
 //
-// Idempotency keys on CONTENT HASH for BOTH surfaces (binding approval
-// condition): a re-invoke is a full no-op only when the desired notes hash
-// equals the last recorded release_published hash AND the live Release body
-// already hashes to the desired notes. Otherwise it PATCHes the body AND
-// replaces the asset (delete-by-name then upload) so body and asset can never
-// diverge.
+// An immutable Release (#4521) has locked assets and an editable body: the
+// handler makes no asset call, PATCHes the body only, and records and returns
+// asset:false with asset_skipped_reason:"release_immutable".
+//
+// On a mutable Release the asset is replaced FIRST (delete-by-name then upload)
+// and the body PATCH runs LAST, so a failed asset call leaves the body
+// unchanged. The asset itself may then be changed or absent, and a failed body
+// PATCH leaves the new asset beside a body that was not confirmed updated. Both
+// are 502 release_publish_failed and append release_publish_partial; a retry
+// rewrites. The one failure that lands after the body changed is the
+// release_published append (500 release_publish_audit_failed).
+//
+// Idempotency keys on CONTENT HASH (binding approval condition): a re-invoke is
+// a no-op only when the desired notes hash equals the last recorded
+// release_published hash AND the live Release body already hashes to the
+// desired notes. On a mutable Release it additionally requires the fixed-name
+// asset to be present and no release_publish_partial row for the tag newer than
+// its last release_published row on this run's chain.
 //
 // Auth mirrors handleReleaseNotesPersist exactly: anonymous → 401; an
 // authenticated bearer token additionally requires write:runs → 403; a cookie
@@ -223,61 +282,82 @@ func (s *Server) handleReleasePublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Content-hash idempotency for BOTH surfaces (binding approval condition):
-	// a full no-op only when the last recorded release_published hash AND the
-	// live Release body both already equal the desired notes hash. If EITHER
-	// differs we rewrite both surfaces, so they can never diverge.
-	recordedHash := s.lastReleasePublishedHash(r.Context(), runID)
+	skipReason := releaseAssetSkipReason(rel)
+	assetManaged := skipReason == ""
+
+	// Content-hash idempotency (binding approval condition). The recorded and
+	// body hashes say nothing about a managed asset that a later, failed publish
+	// of other notes deleted or replaced, so a managed asset must also be
+	// present and settled.
+	history := s.releasePublishHistory(r.Context(), runID, tag)
 	bodyHash := sha256Hex([]byte(rel.Body))
-	if recordedHash == desiredHash && bodyHash == desiredHash {
+	assetEstablished := !assetManaged || (!history.assetUnsettled && hasReleaseNotesAsset(rel))
+	if history.publishedHash == desiredHash && bodyHash == desiredHash && assetEstablished {
 		s.writeJSON(w, r, http.StatusOK, releasePublishResponse{
-			ReleaseURL:  rel.HTMLURL,
-			Tag:         tag,
-			ArtifactID:  artifactID.String(),
-			ContentHash: desiredHash,
-			Published:   false,
-			Idempotent:  true,
+			ReleaseURL:         rel.HTMLURL,
+			Tag:                tag,
+			ArtifactID:         artifactID.String(),
+			ContentHash:        desiredHash,
+			Published:          false,
+			Idempotent:         true,
+			Asset:              assetManaged,
+			AssetSkippedReason: skipReason,
 		})
 		return
 	}
 
-	// Rewrite the Release body.
-	if err := pub.UpdateReleaseBody(r.Context(), scope, repoRef, rel.ID, markdown); err != nil {
-		s.writeError(w, r, http.StatusBadGateway, "release_publish_failed",
-			"update GitHub Release body failed",
-			map[string]any{"error": err.Error()})
-		return
+	attempt := releasePublishAttempt{
+		runID:        runID,
+		stageID:      stageID,
+		tag:          tag,
+		releaseURL:   rel.HTMLURL,
+		artifactID:   artifactID.String(),
+		contentHash:  desiredHash,
+		assetManaged: assetManaged,
 	}
-	// Replace the fixed-name asset: delete any existing copy by name, then
-	// upload the current markdown — so the asset content matches the body.
-	for _, a := range rel.Assets {
-		if a.Name != releaseNotesAssetName {
-			continue
+
+	// A managed asset is replaced BEFORE the body PATCH: delete any existing
+	// copy by name, then upload the current markdown. A failure here returns
+	// with the body untouched.
+	if assetManaged {
+		for _, a := range rel.Assets {
+			if a.Name != releaseNotesAssetName {
+				continue
+			}
+			if err := pub.DeleteReleaseAsset(r.Context(), scope, repoRef, a.ID); err != nil {
+				s.failReleasePublish(w, r, attempt, releaseStepAssetDelete, err)
+				return
+			}
+			attempt.assetDeleted = true
 		}
-		if err := pub.DeleteReleaseAsset(r.Context(), scope, repoRef, a.ID); err != nil {
-			s.writeError(w, r, http.StatusBadGateway, "release_publish_failed",
-				"delete stale release asset failed",
-				map[string]any{"error": err.Error()})
+		if err := pub.UploadReleaseAsset(r.Context(), scope, repoRef, rel.ID,
+			releaseNotesAssetName, releaseNotesAssetContentType, []byte(markdown)); err != nil {
+			s.failReleasePublish(w, r, attempt, releaseStepAssetUpload, err)
 			return
 		}
+		attempt.assetReplaced = true
 	}
-	if err := pub.UploadReleaseAsset(r.Context(), scope, repoRef, rel.ID,
-		releaseNotesAssetName, releaseNotesAssetContentType, []byte(markdown)); err != nil {
-		s.writeError(w, r, http.StatusBadGateway, "release_publish_failed",
-			"upload release-notes asset failed",
-			map[string]any{"error": err.Error()})
+
+	// The body PATCH runs last.
+	if err := pub.UpdateReleaseBody(r.Context(), scope, repoRef, rel.ID, markdown); err != nil {
+		s.failReleasePublish(w, r, attempt, releaseStepBodyUpdate, err)
 		return
 	}
 
 	// Record the release_published audit entry on the run's chain. Durable
 	// before response: an append failure is a 500, not a silent success.
 	systemKind := audit.ActorSystem
-	payload, _ := json.Marshal(map[string]any{
+	published := map[string]any{
 		"tag":          tag,
 		"release_url":  rel.HTMLURL,
 		"artifact_id":  artifactID.String(),
 		"content_hash": desiredHash,
-	})
+		"asset":        assetManaged,
+	}
+	if skipReason != "" {
+		published["asset_skipped_reason"] = skipReason
+	}
+	payload, _ := json.Marshal(published)
 	if _, err := s.cfg.AuditRepo.AppendChained(r.Context(), audit.ChainAppendParams{
 		RunID:     runID,
 		StageID:   stageID,
@@ -288,18 +368,91 @@ func (s *Server) handleReleasePublish(w http.ResponseWriter, r *http.Request) {
 	}); err != nil {
 		s.writeError(w, r, http.StatusInternalServerError, "release_publish_audit_failed",
 			"record release_published audit entry failed",
-			map[string]any{"error": err.Error(), "run_id": runID.String()})
+			map[string]any{"error": err.Error(), "run_id": runID.String(), "publish_step": releaseStepAuditAppend})
 		return
 	}
 
 	s.writeJSON(w, r, http.StatusOK, releasePublishResponse{
-		ReleaseURL:  rel.HTMLURL,
-		Tag:         tag,
-		ArtifactID:  artifactID.String(),
-		ContentHash: desiredHash,
-		Published:   true,
-		Idempotent:  false,
+		ReleaseURL:         rel.HTMLURL,
+		Tag:                tag,
+		ArtifactID:         artifactID.String(),
+		ContentHash:        desiredHash,
+		Published:          true,
+		Idempotent:         false,
+		Asset:              assetManaged,
+		AssetSkippedReason: skipReason,
 	})
+}
+
+// releasePublishAttempt is what one publish has done to the Release so far, plus
+// the identifiers a release_publish_partial row records.
+type releasePublishAttempt struct {
+	runID       uuid.UUID
+	stageID     *uuid.UUID
+	tag         string
+	releaseURL  string
+	artifactID  string
+	contentHash string
+
+	assetManaged  bool // false on an immutable Release: no asset call is made
+	assetDeleted  bool // a prior fixed-name asset was removed
+	assetReplaced bool // the new asset was uploaded
+}
+
+// failReleasePublish answers the 502 for a failed GitHub write at step. When the
+// asset is managed it first records release_publish_partial, because the asset
+// may have changed (an errored call can still have applied). The append is
+// detached from the request context, so a client disconnect that failed the
+// GitHub call does not also drop the row.
+func (s *Server) failReleasePublish(w http.ResponseWriter, r *http.Request, a releasePublishAttempt, step string, cause error) {
+	details := map[string]any{"error": cause.Error(), "publish_step": step}
+	var msg string
+	switch {
+	case step != releaseStepBodyUpdate:
+		msg = "replace release-notes asset failed; the Release body was not modified, but the release-notes.md asset may be changed or absent. Retry the publish; an immutable Release refuses asset changes"
+		details["body_modified"] = false
+		details["asset_deleted"] = a.assetDeleted
+	case a.assetReplaced:
+		msg = "update GitHub Release body failed after the release-notes.md asset was replaced. Retry the publish to rewrite both"
+		details["asset_replaced"] = true
+	default:
+		msg = "update GitHub Release body failed; no asset was touched. Retry the publish"
+		details["asset_replaced"] = false
+	}
+
+	if a.assetManaged {
+		systemKind := audit.ActorSystem
+		payload, _ := json.Marshal(map[string]any{
+			"tag":            a.tag,
+			"release_url":    a.releaseURL,
+			"artifact_id":    a.artifactID,
+			"content_hash":   a.contentHash,
+			"step":           step,
+			"asset_deleted":  a.assetDeleted,
+			"asset_replaced": a.assetReplaced,
+		})
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), releasePublishPartialAppendTimeout)
+		defer cancel()
+		_, err := s.cfg.AuditRepo.AppendChained(ctx, audit.ChainAppendParams{
+			RunID:     a.runID,
+			StageID:   a.stageID,
+			Timestamp: time.Now().UTC(),
+			Category:  CategoryReleasePublishPartial,
+			ActorKind: &systemKind,
+			Payload:   payload,
+		})
+		details["partial_state_recorded"] = err == nil
+		if err != nil {
+			s.cfg.Logger.LogAttrs(ctx, slog.LevelError, "record release_publish_partial audit entry failed",
+				slog.String("run_id", a.runID.String()),
+				slog.String("tag", a.tag),
+				slog.String("step", step),
+				slog.String("error", err.Error()),
+			)
+		}
+	}
+
+	s.writeError(w, r, http.StatusBadGateway, "release_publish_failed", msg, details)
 }
 
 // releasePublisher returns the test override when set, else the production
@@ -330,29 +483,50 @@ func (s *Server) releasePublishConfigured(w http.ResponseWriter, r *http.Request
 	return true
 }
 
-// lastReleasePublishedHash returns the content_hash of the most recent
-// release_published audit entry on the run's chain, or "" when none exists (or
-// the lookup fails — a best-effort read that, when it returns "", forces a
-// rewrite rather than a wrongful no-op). It is the "recorded hash" half of the
-// content-hash idempotency check.
-func (s *Server) lastReleasePublishedHash(ctx context.Context, runID uuid.UUID) string {
+// releasePublishState is what the run's chain records about earlier publishes.
+type releasePublishState struct {
+	// publishedHash is the content_hash of the most recent release_published
+	// row, or "".
+	publishedHash string
+	// assetUnsettled is true when a release_publish_partial row for the tag is
+	// newer than the tag's last release_published row.
+	assetUnsettled bool
+}
+
+// releasePublishHistory reads releasePublishState from the run's chain (ListForRun
+// is sequence-ordered). A failed lookup returns the zero value, whose empty hash
+// forces a rewrite rather than a wrongful no-op.
+func (s *Server) releasePublishHistory(ctx context.Context, runID uuid.UUID, tag string) releasePublishState {
+	var state releasePublishState
 	entries, err := s.cfg.AuditRepo.ListForRun(ctx, runID)
 	if err != nil {
-		return ""
+		return state
 	}
-	var last string
 	for _, e := range entries {
-		if e.Category != CategoryReleasePublished {
+		if e.Category != CategoryReleasePublished && e.Category != CategoryReleasePublishPartial {
 			continue
 		}
 		var p struct {
+			Tag         string `json:"tag"`
 			ContentHash string `json:"content_hash"`
 		}
-		if json.Unmarshal(e.Payload, &p) == nil && p.ContentHash != "" {
-			last = p.ContentHash
+		if json.Unmarshal(e.Payload, &p) != nil {
+			continue
+		}
+		if e.Category == CategoryReleasePublishPartial {
+			if p.Tag == tag {
+				state.assetUnsettled = true
+			}
+			continue
+		}
+		if p.ContentHash != "" {
+			state.publishedHash = p.ContentHash
+		}
+		if p.Tag == tag {
+			state.assetUnsettled = false
 		}
 	}
-	return last
+	return state
 }
 
 // firstMissingPublishParam returns the name of the first empty required field,

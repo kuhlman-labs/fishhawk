@@ -4415,6 +4415,32 @@ func TestGetReleaseByTag_HappyPath(t *testing.T) {
 	}
 }
 
+// TestGetReleaseByTag_Immutable pins the decode of GitHub's `immutable` flag
+// (#4521), which the publish path branches on: true when the payload says so,
+// false when the payload omits the field.
+func TestGetReleaseByTag_Immutable(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"immutable", `{"id":555,"tag_name":"v1.2.3","immutable":true}`, true},
+		{"field-absent", `{"id":555,"tag_name":"v1.2.3"}`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := releaseServer(t, http.StatusOK, tc.body)
+			rel, err := c.GetReleaseByTag(context.Background(), forge.FromGitHubInstallationID(42), RepoRef{Owner: "o", Name: "r"}, "v1.2.3")
+			if err != nil {
+				t.Fatalf("GetReleaseByTag: %v", err)
+			}
+			if rel.Immutable != tc.want {
+				t.Errorf("Immutable = %v, want %v", rel.Immutable, tc.want)
+			}
+		})
+	}
+}
+
 func TestGetReleaseByTag_NotFound(t *testing.T) {
 	c, _ := releaseServer(t, http.StatusNotFound, `{"message":"Not Found"}`)
 	_, err := c.GetReleaseByTag(context.Background(), forge.FromGitHubInstallationID(42), RepoRef{Owner: "o", Name: "r"}, "v9.9.9")

@@ -3,8 +3,10 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -47,6 +49,17 @@ type fakeReleasePublisher struct {
 	updateErr error
 	deleteErr error
 	uploadErr error
+	// uploadLeavesAsset makes a failing upload still store the asset: an
+	// errored call that applied server-side.
+	uploadLeavesAsset bool
+	onUpload          func()
+
+	// immutable mirrors GitHub's immutable Release: the flag is reported and
+	// every asset call is refused before any other effect.
+	immutable         bool
+	refusedAssetCalls int
+	// calls is the ordered log of attempted writes (delete, upload, patch).
+	calls []string
 
 	patchCalls  int
 	deleteCalls int
@@ -74,10 +87,13 @@ func (f *fakeReleasePublisher) GetReleaseByTag(_ context.Context, _ forge.Creden
 	for _, a := range f.assets {
 		assets = append(assets, githubclient.ReleaseAsset{ID: a.id, Name: a.name})
 	}
-	return &githubclient.Release{ID: f.releaseID, TagName: tag, Body: f.body, HTMLURL: f.htmlURL, Assets: assets}, nil
+	return &githubclient.Release{ID: f.releaseID, TagName: tag, Body: f.body, HTMLURL: f.htmlURL, Immutable: f.immutable, Assets: assets}, nil
 }
 
+var errImmutableReleaseAsset = errors.New("HTTP 422: cannot modify assets of an immutable release")
+
 func (f *fakeReleasePublisher) UpdateReleaseBody(_ context.Context, _ forge.CredentialScope, _ githubclient.RepoRef, _ int64, body string) error {
+	f.calls = append(f.calls, "patch")
 	if f.updateErr != nil {
 		return f.updateErr
 	}
@@ -89,6 +105,11 @@ func (f *fakeReleasePublisher) UpdateReleaseBody(_ context.Context, _ forge.Cred
 }
 
 func (f *fakeReleasePublisher) DeleteReleaseAsset(_ context.Context, _ forge.CredentialScope, _ githubclient.RepoRef, assetID int64) error {
+	f.calls = append(f.calls, "delete")
+	if f.immutable {
+		f.refusedAssetCalls++
+		return errImmutableReleaseAsset
+	}
 	if f.deleteErr != nil {
 		return f.deleteErr
 	}
@@ -106,7 +127,15 @@ func (f *fakeReleasePublisher) DeleteReleaseAsset(_ context.Context, _ forge.Cre
 }
 
 func (f *fakeReleasePublisher) UploadReleaseAsset(_ context.Context, _ forge.CredentialScope, _ githubclient.RepoRef, _ int64, name, _ string, data []byte) error {
-	if f.uploadErr != nil {
+	f.calls = append(f.calls, "upload")
+	if f.immutable {
+		f.refusedAssetCalls++
+		return errImmutableReleaseAsset
+	}
+	if f.onUpload != nil {
+		f.onUpload()
+	}
+	if f.uploadErr != nil && !f.uploadLeavesAsset {
 		return f.uploadErr
 	}
 	f.mu.Lock()
@@ -114,7 +143,7 @@ func (f *fakeReleasePublisher) UploadReleaseAsset(_ context.Context, _ forge.Cre
 	f.uploadCalls++
 	f.nextAssetID++
 	f.assets = append(f.assets, fakePublisherAsset{id: 1000 + f.nextAssetID, name: name, content: append([]byte(nil), data...)})
-	return nil
+	return f.uploadErr
 }
 
 // assetByName returns the stored asset with the given name (and whether found).
@@ -139,11 +168,19 @@ type fakeChainAuditRepo struct {
 	appendErr  error
 	listErr    error
 	appendSeen []audit.ChainAppendParams
+	// partialAppendErr fails only the release_publish_partial append.
+	partialAppendErr error
 }
 
-func (f *fakeChainAuditRepo) AppendChained(_ context.Context, p audit.ChainAppendParams) (*audit.Entry, error) {
+func (f *fakeChainAuditRepo) AppendChained(ctx context.Context, p audit.ChainAppendParams) (*audit.Entry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if f.appendErr != nil {
 		return nil, f.appendErr
+	}
+	if f.partialAppendErr != nil && p.Category == CategoryReleasePublishPartial {
+		return nil, f.partialAppendErr
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -242,6 +279,69 @@ func (h *publishHarness) validBody() string {
 	return string(b)
 }
 
+// appended returns the recorded appends of one category.
+func (h *publishHarness) appended(category string) []audit.ChainAppendParams {
+	var out []audit.ChainAppendParams
+	for _, p := range h.auditRepo.appendSeen {
+		if p.Category == category {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// jsonObject decodes raw into an untyped map, so a test asserts the wire keys
+// rather than a Go struct's tags.
+func jsonObject(t *testing.T, raw []byte) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("decode JSON: %v\n%s", err, raw)
+	}
+	return m
+}
+
+// assertKeys asserts each want key has that value; a nil want means the key must
+// be absent.
+func assertKeys(t *testing.T, what string, got, want map[string]any) {
+	t.Helper()
+	for k, w := range want {
+		v, present := got[k]
+		switch {
+		case w == nil && present:
+			t.Errorf("%s: key %q = %v, want absent", what, k, v)
+		case w != nil && v != w:
+			t.Errorf("%s: key %q = %v (present %v), want %v", what, k, v, present, w)
+		}
+	}
+}
+
+// assertPublishFailure asserts the SHIPPED 502 body: the code, and the details
+// that survive the 5xx allow-list.
+func assertPublishFailure(t *testing.T, rec *httptest.ResponseRecorder, want map[string]any) {
+	t.Helper()
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502:\n%s", rec.Code, rec.Body.String())
+	}
+	var env errorEnvelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode error envelope: %v", err)
+	}
+	if env.Error.Code != "release_publish_failed" {
+		t.Errorf("code = %q, want release_publish_failed", env.Error.Code)
+	}
+	assertKeys(t, "details", env.Error.Details, want)
+	assertKeys(t, "details", env.Error.Details, map[string]any{"error": nil})
+}
+
+// assertAssetBeforePatch asserts the ordered write log.
+func assertAssetBeforePatch(t *testing.T, pub *fakeReleasePublisher, want ...string) {
+	t.Helper()
+	if !slices.Equal(pub.calls, want) {
+		t.Errorf("write order = %v, want %v", pub.calls, want)
+	}
+}
+
 // TestReleasePublish_HappyPath crosses every layer: artifact load -> GitHub
 // round-trip -> audit append. It asserts the Release body is set to the notes
 // markdown, the markdown asset is uploaded, and a release_published audit row
@@ -270,6 +370,9 @@ func TestReleasePublish_HappyPath(t *testing.T) {
 		t.Errorf("release_url = %q", resp.ReleaseURL)
 	}
 
+	assertKeys(t, "response", jsonObject(t, rec.Body.Bytes()),
+		map[string]any{"asset": true, "asset_skipped_reason": nil})
+	assertAssetBeforePatch(t, pub, "upload", "patch")
 	// Body set to the notes markdown.
 	if pub.body != md {
 		t.Errorf("release body = %q, want the notes markdown", pub.body)
@@ -287,6 +390,8 @@ func TestReleasePublish_HappyPath(t *testing.T) {
 		t.Fatalf("audit appends = %d, want 1", len(h.auditRepo.appendSeen))
 	}
 	got := h.auditRepo.appendSeen[0]
+	assertKeys(t, "release_published payload", jsonObject(t, got.Payload),
+		map[string]any{"asset": true, "asset_skipped_reason": nil})
 	if got.Category != CategoryReleasePublished {
 		t.Errorf("category = %q, want %q", got.Category, CategoryReleasePublished)
 	}
@@ -349,7 +454,7 @@ func TestReleasePublish_IdempotentReinvoke(t *testing.T) {
 // TestReleasePublish_StaleAssetReplaced pins the binding stale-asset case: an
 // existing asset with the fixed name but DIFFERENT content is replaced, so
 // after publish the asset carries the new content and release_published records
-// the new hash (body and asset can never diverge).
+// the new hash.
 func TestReleasePublish_StaleAssetReplaced(t *testing.T) {
 	md := "# Release v0.2.0\n\nfresh notes\n"
 	pub := &fakeReleasePublisher{
@@ -383,6 +488,11 @@ func TestReleasePublish_StaleAssetReplaced(t *testing.T) {
 	if len(h.auditRepo.appendSeen) != 1 {
 		t.Fatalf("audit appends = %d, want 1", len(h.auditRepo.appendSeen))
 	}
+	assertAssetBeforePatch(t, pub, "delete", "upload", "patch")
+	assertKeys(t, "response", jsonObject(t, rec.Body.Bytes()),
+		map[string]any{"asset": true, "asset_skipped_reason": nil})
+	assertKeys(t, "release_published payload", jsonObject(t, h.auditRepo.appendSeen[0].Payload),
+		map[string]any{"asset": true, "asset_skipped_reason": nil})
 	var payload struct {
 		ContentHash string `json:"content_hash"`
 	}
@@ -575,21 +685,35 @@ func TestReleasePublish_ReleaseLookupError(t *testing.T) {
 	}
 }
 
-// TestReleasePublish_UpdateBodyError pins the 502 release_publish_failed branch:
-// a GitHub failure updating the Release body fails closed with no audit row.
+// TestReleasePublish_UpdateBodyError pins a body PATCH failure after the asset
+// was replaced: 502 naming asset_replaced, a release_publish_partial row, and no
+// release_published row.
 func TestReleasePublish_UpdateBodyError(t *testing.T) {
-	pub := &fakeReleasePublisher{instID: 77, releaseID: 555, body: "stale", htmlURL: "https://x/tag/v0.2.0"}
+	pub := &fakeReleasePublisher{instID: 77, releaseID: 555, body: "stale", htmlURL: "https://x/tag/v0.2.0",
+		assets: []fakePublisherAsset{{id: 9001, name: releaseNotesAssetName, content: []byte("stale")}}}
 	pub.updateErr = context.DeadlineExceeded
 	h := newPublishHarness(t, "notes", pub)
 	rec := h.post(h.validBody(), withReleaseOperator)
-	if rec.Code != http.StatusBadGateway {
-		t.Fatalf("status = %d, want 502:\n%s", rec.Code, rec.Body.String())
+	assertPublishFailure(t, rec, map[string]any{
+		"publish_step": "body_update", "asset_replaced": true, "partial_state_recorded": true,
+	})
+	if pub.uploadCalls != 1 {
+		t.Errorf("upload calls = %d, want 1 (the asset is replaced before the body)", pub.uploadCalls)
 	}
-	if !strings.Contains(rec.Body.String(), "release_publish_failed") {
-		t.Errorf("body missing release_publish_failed:\n%s", rec.Body.String())
+	assertAssetBeforePatch(t, pub, "delete", "upload", "patch")
+	if n := len(h.appended(CategoryReleasePublished)); n != 0 {
+		t.Errorf("release_published rows = %d, want 0", n)
 	}
-	if len(h.auditRepo.appendSeen) != 0 {
-		t.Errorf("audit appends = %d, want 0 (no audit on a failed update)", len(h.auditRepo.appendSeen))
+	partial := h.appended(CategoryReleasePublishPartial)
+	if len(partial) != 1 {
+		t.Fatalf("release_publish_partial rows = %d, want 1", len(partial))
+	}
+	assertKeys(t, "partial payload", jsonObject(t, partial[0].Payload), map[string]any{
+		"tag": "v0.2.0", "step": "body_update", "asset_deleted": true, "asset_replaced": true,
+		"content_hash": sha256Hex([]byte("notes")), "artifact_id": h.artifactID.String(),
+	})
+	if partial[0].RunID != h.runID || partial[0].ActorKind == nil || *partial[0].ActorKind != audit.ActorSystem {
+		t.Errorf("partial row run/actor = %s/%v, want %s/system", partial[0].RunID, partial[0].ActorKind, h.runID)
 	}
 }
 
@@ -607,6 +731,38 @@ func TestReleasePublish_AuditFailure(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "release_publish_audit_failed") {
 		t.Errorf("body missing release_publish_audit_failed:\n%s", rec.Body.String())
 	}
+	var env errorEnvelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode error envelope: %v", err)
+	}
+	assertKeys(t, "details", env.Error.Details, map[string]any{"publish_step": "audit_append", "error": nil})
+	if pub.body != "notes" {
+		t.Errorf("body = %q, want the notes: this failure lands after the body PATCH", pub.body)
+	}
+}
+
+// TestReleasePublish_DetailKeysSurviveRedaction pins the #4521 allow-list
+// entries through the real writeError on a 502, with a paired non-allow-listed
+// key so the test cannot pass by disabling the redactor.
+func TestReleasePublish_DetailKeysSurviveRedaction(t *testing.T) {
+	s := New(Config{})
+	rec := httptest.NewRecorder()
+	want := map[string]any{
+		"publish_step": "asset_upload", "body_modified": false, "asset_deleted": true,
+		"asset_replaced": true, "partial_state_recorded": false,
+	}
+	details := map[string]any{"step": "free text", "error": "raw cause"}
+	for k, v := range want {
+		details[k] = v
+	}
+	s.writeError(rec, httptest.NewRequest(http.MethodPost, "/v0/releases/publish", nil),
+		http.StatusBadGateway, "release_publish_failed", "failed", details)
+	var env errorEnvelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode error envelope: %v", err)
+	}
+	assertKeys(t, "details", env.Error.Details, want)
+	assertKeys(t, "details", env.Error.Details, map[string]any{"step": nil, "error": nil})
 }
 
 // TestReleasePublish_InstallResolutionError pins the 502
@@ -656,9 +812,8 @@ func TestReleasePublish_DecodeContentError(t *testing.T) {
 	}
 }
 
-// TestReleasePublish_DeleteAssetError pins the 502 release_publish_failed branch
-// in the delete-stale-asset loop: a GitHub failure deleting the existing
-// fixed-name asset fails closed with no upload and no audit row.
+// TestReleasePublish_DeleteAssetError pins a failed stale-asset delete: no
+// upload, the body untouched, and the failure recorded.
 func TestReleasePublish_DeleteAssetError(t *testing.T) {
 	md := "# Release v0.2.0\n\nfresh\n"
 	pub := &fakeReleasePublisher{
@@ -669,35 +824,311 @@ func TestReleasePublish_DeleteAssetError(t *testing.T) {
 	}
 	h := newPublishHarness(t, md, pub)
 	rec := h.post(h.validBody(), withReleaseOperator)
-	if rec.Code != http.StatusBadGateway {
-		t.Fatalf("status = %d, want 502:\n%s", rec.Code, rec.Body.String())
-	}
-	if !strings.Contains(rec.Body.String(), "release_publish_failed") {
-		t.Errorf("body missing release_publish_failed:\n%s", rec.Body.String())
+	assertPublishFailure(t, rec, map[string]any{
+		"publish_step": "asset_delete", "body_modified": false, "asset_deleted": false, "partial_state_recorded": true,
+	})
+	if pub.patchCalls != 0 || pub.body != "old body that differs" {
+		t.Errorf("patch calls = %d, body = %q; want the body untouched", pub.patchCalls, pub.body)
 	}
 	if pub.uploadCalls != 0 {
 		t.Errorf("upload calls = %d, want 0 (delete failed before upload)", pub.uploadCalls)
 	}
-	if len(h.auditRepo.appendSeen) != 0 {
-		t.Errorf("audit appends = %d, want 0 (no audit on a failed delete)", len(h.auditRepo.appendSeen))
+	if n := len(h.appended(CategoryReleasePublished)); n != 0 {
+		t.Errorf("release_published rows = %d, want 0", n)
+	}
+	if n := len(h.appended(CategoryReleasePublishPartial)); n != 1 {
+		t.Errorf("release_publish_partial rows = %d, want 1", n)
 	}
 }
 
-// TestReleasePublish_UploadAssetError pins the 502 release_publish_failed branch
-// on UploadReleaseAsset failure: after the body PATCH succeeds, a GitHub failure
-// uploading the fixed-name asset fails closed with no audit row.
+// TestReleasePublish_UploadAssetError pins a failed upload with no prior asset:
+// the body is untouched and asset_deleted is false.
 func TestReleasePublish_UploadAssetError(t *testing.T) {
 	pub := &fakeReleasePublisher{instID: 77, releaseID: 555, body: "stale", htmlURL: "https://x/tag/v0.2.0"}
 	pub.uploadErr = context.DeadlineExceeded
 	h := newPublishHarness(t, "notes", pub)
 	rec := h.post(h.validBody(), withReleaseOperator)
-	if rec.Code != http.StatusBadGateway {
-		t.Fatalf("status = %d, want 502:\n%s", rec.Code, rec.Body.String())
+	assertPublishFailure(t, rec, map[string]any{
+		"publish_step": "asset_upload", "body_modified": false, "asset_deleted": false, "partial_state_recorded": true,
+	})
+	if pub.patchCalls != 0 || pub.body != "stale" {
+		t.Errorf("patch calls = %d, body = %q; want the body untouched", pub.patchCalls, pub.body)
 	}
-	if !strings.Contains(rec.Body.String(), "release_publish_failed") {
-		t.Errorf("body missing release_publish_failed:\n%s", rec.Body.String())
+	if n := len(h.appended(CategoryReleasePublished)); n != 0 {
+		t.Errorf("release_published rows = %d, want 0", n)
 	}
+}
+
+// TestReleasePublish_UploadAssetErrorAfterDelete pins the partial state where a
+// prior asset was removed and its replacement refused: the 502 and the audit
+// row both say the asset is gone.
+func TestReleasePublish_UploadAssetErrorAfterDelete(t *testing.T) {
+	pub := &fakeReleasePublisher{instID: 77, releaseID: 555, body: "stale", htmlURL: "https://x/tag/v0.2.0",
+		assets:    []fakePublisherAsset{{id: 9001, name: releaseNotesAssetName, content: []byte("old")}},
+		uploadErr: context.DeadlineExceeded}
+	h := newPublishHarness(t, "notes", pub)
+	rec := h.post(h.validBody(), withReleaseOperator)
+	assertPublishFailure(t, rec, map[string]any{
+		"publish_step": "asset_upload", "body_modified": false, "asset_deleted": true,
+	})
+	if _, ok := pub.assetByName(releaseNotesAssetName); ok {
+		t.Error("asset still present, want it removed (the fixture's partial state)")
+	}
+	if pub.patchCalls != 0 || pub.body != "stale" {
+		t.Errorf("patch calls = %d, body = %q; want the body untouched", pub.patchCalls, pub.body)
+	}
+	partial := h.appended(CategoryReleasePublishPartial)
+	if len(partial) != 1 {
+		t.Fatalf("release_publish_partial rows = %d, want 1", len(partial))
+	}
+	assertKeys(t, "partial payload", jsonObject(t, partial[0].Payload), map[string]any{
+		"step": "asset_upload", "asset_deleted": true, "asset_replaced": false,
+	})
+}
+
+// --- immutable Release (#4521) ---
+
+func newImmutablePublisher() *fakeReleasePublisher {
+	return &fakeReleasePublisher{instID: 77, releaseID: 555, body: "stale", immutable: true,
+		htmlURL: "https://x/releases/tag/v0.2.0",
+		assets:  []fakePublisherAsset{{id: 9001, name: releaseNotesAssetName, content: []byte("locked")}}}
+}
+
+// TestReleasePublish_ImmutableBodyOnly pins the immutable path: no asset call,
+// the body updated, and asset:false with its reason on both the wire and the
+// audit row. The seeded asset means a missing branch would reach the delete.
+func TestReleasePublish_ImmutableBodyOnly(t *testing.T) {
+	md := "# Release v0.2.0\n\nnotes\n"
+	pub := newImmutablePublisher()
+	h := newPublishHarness(t, md, pub)
+	rec := h.post(h.validBody(), withReleaseOperator)
+	if pub.refusedAssetCalls != 0 || pub.deleteCalls != 0 || pub.uploadCalls != 0 {
+		t.Errorf("asset calls refused/delete/upload = %d/%d/%d, want 0/0/0",
+			pub.refusedAssetCalls, pub.deleteCalls, pub.uploadCalls)
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200:\n%s", rec.Code, rec.Body.String())
+	}
+	assertKeys(t, "response", jsonObject(t, rec.Body.Bytes()), map[string]any{
+		"published": true, "idempotent": false, "asset": false, "asset_skipped_reason": "release_immutable",
+	})
+	if pub.body != md {
+		t.Errorf("body = %q, want the notes markdown", pub.body)
+	}
+	rows := h.appended(CategoryReleasePublished)
+	if len(rows) != 1 || len(h.auditRepo.appendSeen) != 1 {
+		t.Fatalf("release_published rows = %d of %d appends, want 1 of 1", len(rows), len(h.auditRepo.appendSeen))
+	}
+	assertKeys(t, "release_published payload", jsonObject(t, rows[0].Payload), map[string]any{
+		"asset": false, "asset_skipped_reason": "release_immutable",
+	})
+}
+
+// TestReleasePublish_ImmutableIdempotentReinvoke pins the no-op on an immutable
+// Release, including one that carries no release-notes asset at all.
+func TestReleasePublish_ImmutableIdempotentReinvoke(t *testing.T) {
+	pub := newImmutablePublisher()
+	pub.assets = nil
+	h := newPublishHarness(t, "notes", pub)
+	if rec := h.post(h.validBody(), withReleaseOperator); rec.Code != http.StatusOK {
+		t.Fatalf("first publish status = %d:\n%s", rec.Code, rec.Body.String())
+	}
+	rec := h.post(h.validBody(), withReleaseOperator)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reinvoke status = %d:\n%s", rec.Code, rec.Body.String())
+	}
+	assertKeys(t, "response", jsonObject(t, rec.Body.Bytes()), map[string]any{
+		"published": false, "idempotent": true, "asset": false, "asset_skipped_reason": "release_immutable",
+	})
+	if pub.patchCalls != 1 || pub.refusedAssetCalls != 0 {
+		t.Errorf("patch/refused calls = %d/%d, want 1/0", pub.patchCalls, pub.refusedAssetCalls)
+	}
+	if len(h.auditRepo.appendSeen) != 1 {
+		t.Errorf("audit appends = %d, want 1", len(h.auditRepo.appendSeen))
+	}
+}
+
+// TestReleasePublish_ImmutableUpdateBodyError pins a body PATCH failure on an
+// immutable Release: no asset changed, so no partial row.
+func TestReleasePublish_ImmutableUpdateBodyError(t *testing.T) {
+	pub := newImmutablePublisher()
+	pub.updateErr = context.DeadlineExceeded
+	h := newPublishHarness(t, "notes", pub)
+	rec := h.post(h.validBody(), withReleaseOperator)
+	assertPublishFailure(t, rec, map[string]any{
+		"publish_step": "body_update", "asset_replaced": false, "partial_state_recorded": nil,
+	})
 	if len(h.auditRepo.appendSeen) != 0 {
-		t.Errorf("audit appends = %d, want 0 (no audit on a failed upload)", len(h.auditRepo.appendSeen))
+		t.Errorf("audit appends = %d, want 0", len(h.auditRepo.appendSeen))
 	}
+}
+
+// --- the content-hash no-op after a partial publish (#4521) ---
+
+// bodyFor seeds a second release_notes artifact and returns a publish request
+// for it under tag.
+func (h *publishHarness) bodyFor(markdown, tag string) string {
+	h.t.Helper()
+	content, _ := json.Marshal(releaseNotesContent{Repo: "kuhlman-labs/fishhawk", Markdown: markdown})
+	art, err := h.artRepo.Create(context.Background(), artifact.CreateParams{
+		StageID: uuid.New(), Kind: artifact.KindReleaseNotes, Content: content, ContentHash: sha256Hex(content),
+	})
+	if err != nil {
+		h.t.Fatalf("seed artifact: %v", err)
+	}
+	b, _ := json.Marshal(releasePublishRequest{
+		Repo: "kuhlman-labs/fishhawk", Tag: tag, RunID: h.runID.String(), ArtifactID: art.ID.String(),
+	})
+	return string(b)
+}
+
+func (h *publishHarness) mustPublish(reqBody string) map[string]any {
+	h.t.Helper()
+	rec := h.post(reqBody, withReleaseOperator)
+	if rec.Code != http.StatusOK {
+		h.t.Fatalf("publish status = %d:\n%s", rec.Code, rec.Body.String())
+	}
+	return jsonObject(h.t, rec.Body.Bytes())
+}
+
+// assertRewritten re-publishes the harness's own notes (A) and asserts a real
+// rewrite that restores both surfaces, after which the no-op applies again.
+func (h *publishHarness) assertRewritten() {
+	h.t.Helper()
+	assertKeys(h.t, "re-publish", h.mustPublish(h.validBody()),
+		map[string]any{"published": true, "idempotent": false, "asset": true})
+	asset, ok := h.publisher.assetByName(releaseNotesAssetName)
+	if !ok || string(asset.content) != h.markdown {
+		h.t.Errorf("asset = %q (present %v), want %q", asset.content, ok, h.markdown)
+	}
+	if h.publisher.body != h.markdown {
+		h.t.Errorf("body = %q, want %q", h.publisher.body, h.markdown)
+	}
+	assertKeys(h.t, "settled re-publish", h.mustPublish(h.validBody()),
+		map[string]any{"published": false, "idempotent": true})
+}
+
+// TestReleasePublish_NoopRefusedAfterFailedPublish drives A, then a failing B,
+// then A again. Both hashes still match A, but the asset does not.
+func TestReleasePublish_NoopRefusedAfterFailedPublish(t *testing.T) {
+	cases := []struct {
+		name string
+		fail func(*fakeReleasePublisher)
+	}{
+		{"upload-failed-asset-absent", func(p *fakeReleasePublisher) { p.uploadErr = context.DeadlineExceeded }},
+		{"upload-errored-asset-left-behind", func(p *fakeReleasePublisher) {
+			p.uploadErr = context.DeadlineExceeded
+			p.uploadLeavesAsset = true
+		}},
+		{"upload-succeeded-body-patch-failed", func(p *fakeReleasePublisher) { p.updateErr = context.DeadlineExceeded }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pub := newAuthedPublisher()
+			h := newPublishHarness(t, "notes A", pub)
+			h.mustPublish(h.validBody())
+
+			tc.fail(pub)
+			if rec := h.post(h.bodyFor("notes B", "v0.2.0"), withReleaseOperator); rec.Code != http.StatusBadGateway {
+				t.Fatalf("B status = %d, want 502:\n%s", rec.Code, rec.Body.String())
+			}
+			if pub.body != "notes A" {
+				t.Fatalf("body after failed B = %q, want notes A", pub.body)
+			}
+			pub.uploadErr, pub.updateErr, pub.uploadLeavesAsset = nil, nil, false
+
+			h.assertRewritten()
+		})
+	}
+}
+
+// TestReleasePublish_NoopRefusedWhenAssetAbsent pins the presence half: both
+// hashes match and no partial row exists, but the asset is gone (removed out of
+// band, or a failed publish whose partial row could not be written).
+func TestReleasePublish_NoopRefusedWhenAssetAbsent(t *testing.T) {
+	pub := newAuthedPublisher()
+	h := newPublishHarness(t, "notes A", pub)
+	h.mustPublish(h.validBody())
+	pub.assets = nil
+	h.assertRewritten()
+}
+
+// TestReleasePublish_PartialRowScopedByTag pins that another tag's publish does
+// not settle this tag's partial row, and another tag's partial row does not
+// unsettle this one.
+func TestReleasePublish_PartialRowScopedByTag(t *testing.T) {
+	pub := newAuthedPublisher()
+	h := newPublishHarness(t, "notes A", pub)
+	other := newAuthedPublisher()
+	otherTag := h.bodyFor("notes A", "v0.3.0")
+	h.mustPublish(h.validBody())
+
+	pub.updateErr = context.DeadlineExceeded
+	if rec := h.post(h.bodyFor("notes B", "v0.2.0"), withReleaseOperator); rec.Code != http.StatusBadGateway {
+		t.Fatalf("B status = %d, want 502", rec.Code)
+	}
+	pub.updateErr = nil
+
+	h.server.releasePublisherOverride = other
+	h.mustPublish(otherTag)
+	h.server.releasePublisherOverride = pub
+	h.assertRewritten()
+
+	h.server.releasePublisherOverride = other
+	other.updateErr = context.DeadlineExceeded
+	if rec := h.post(h.bodyFor("notes C", "v0.3.0"), withReleaseOperator); rec.Code != http.StatusBadGateway {
+		t.Fatalf("C status = %d, want 502", rec.Code)
+	}
+	h.server.releasePublisherOverride = pub
+	assertKeys(t, "v0.2.0 re-publish", h.mustPublish(h.validBody()), map[string]any{"idempotent": true})
+}
+
+// TestReleasePublish_PartialAppendFailure pins the 502 when the partial row
+// cannot be written: it says so rather than claiming a record.
+func TestReleasePublish_PartialAppendFailure(t *testing.T) {
+	pub := newAuthedPublisher()
+	pub.uploadErr = context.DeadlineExceeded
+	h := newPublishHarness(t, "notes", pub)
+	h.auditRepo.partialAppendErr = context.DeadlineExceeded
+	rec := h.post(h.validBody(), withReleaseOperator)
+	assertPublishFailure(t, rec, map[string]any{"publish_step": "asset_upload", "partial_state_recorded": false})
+	if len(h.auditRepo.appendSeen) != 0 {
+		t.Errorf("audit appends = %d, want 0", len(h.auditRepo.appendSeen))
+	}
+}
+
+// TestReleasePublish_PartialRowSurvivesClientDisconnect pins that the partial
+// append is detached from the request context: the disconnect that fails the
+// upload must not also drop the row.
+func TestReleasePublish_PartialRowSurvivesClientDisconnect(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pub := newAuthedPublisher()
+	pub.uploadErr = context.Canceled
+	pub.onUpload = cancel
+	h := newPublishHarness(t, "notes", pub)
+	h.post(h.validBody(), func(r *http.Request) *http.Request { return withReleaseOperator(r.WithContext(ctx)) })
+	if n := len(h.appended(CategoryReleasePublishPartial)); n != 1 {
+		t.Errorf("release_publish_partial rows = %d, want 1", n)
+	}
+}
+
+// TestReleasePublish_HistoryUnreadableRewrites pins that an unreadable chain, or
+// an undecodable row, never yields a no-op.
+func TestReleasePublish_HistoryUnreadableRewrites(t *testing.T) {
+	t.Run("lookup-error", func(t *testing.T) {
+		pub := newAuthedPublisher()
+		h := newPublishHarness(t, "notes", pub)
+		h.mustPublish(h.validBody())
+		h.auditRepo.listErr = context.DeadlineExceeded
+		assertKeys(t, "re-publish", h.mustPublish(h.validBody()), map[string]any{"published": true, "idempotent": false})
+	})
+	t.Run("undecodable-row", func(t *testing.T) {
+		pub := newAuthedPublisher()
+		pub.body = "notes"
+		pub.assets = []fakePublisherAsset{{id: 1, name: releaseNotesAssetName}}
+		h := newPublishHarness(t, "notes", pub)
+		h.auditRepo.entries = []*audit.Entry{{RunID: &h.runID, Category: CategoryReleasePublished, Payload: []byte("{")}}
+		assertKeys(t, "publish", h.mustPublish(h.validBody()), map[string]any{"published": true, "idempotent": false})
+	})
 }

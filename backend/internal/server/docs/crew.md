@@ -601,5 +601,5 @@ ADR-085 rule 4: at every HUMAN action on a delegable class, record what delegati
 | `precedent.go` | internal-non-rendering | indexes payloads by sequence for KNOWN decision categories only |
 | `quorum.go` (x2) | internal-non-rendering | counts approvals / resolves the change author |
 | `pullrequest_review_events.go` | internal-non-rendering | economics stamp over cost rows |
-| `release_publish.go` | internal-non-rendering | reads only `release_published` |
+| `release_publish.go` | internal-non-rendering | reads only `release_published` and `release_publish_partial` |
 | `repodash.go` | internal-non-rendering (payload) | `dashEvent` copies Category + Timestamp for unknown categories and never reads their payload; RESIDUAL: the category NAME and timestamp of a stamp reach the repo-dashboard event stream (no verdict, reason or mode) — a follow-up should drop it there |

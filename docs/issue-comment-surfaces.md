@@ -3204,17 +3204,26 @@ Notes:
   issue-comment surface**. Nothing in `issuecomment` posts it and it has no
   Notifier method. The publish handler
   (`server/release_publish.go::handleReleasePublish`) is the SOLE writer: after
-  it sets a published GitHub Release's body to the persisted release-notes
-  markdown and replaces the fixed-name `release-notes.md` asset, it writes ONE
-  entry on the release run's chain (`AppendChained`, `system` actor) with
-  payload `{tag, release_url, artifact_id, content_hash}`. The `content_hash` is
-  also the idempotency key the endpoint reads back
-  (`lastReleasePublishedHash`) to make a re-invoke a content-hash-equal no-op.
+  it replaces the fixed-name `release-notes.md` asset (skipped on an immutable
+  Release) and sets the published GitHub Release's body to the persisted
+  release-notes markdown, it writes ONE entry on the release run's chain
+  (`AppendChained`, `system` actor) with payload `{tag, release_url,
+  artifact_id, content_hash, asset, asset_skipped_reason?}`. The `content_hash`
+  is also the idempotency key the endpoint reads back (`releasePublishHistory`)
+  to make a re-invoke a content-hash-equal no-op.
   Unlike the best-effort audit writes above, this append is
   **durable-before-response**: a failure surfaces as `500
   release_publish_audit_failed` rather than a false success. Listed here only so
   a reader grepping the audit categories doesn't mistake it for a comment
   surface.
+- The partial-publish audit kind — `release_publish_partial` (#4521) — is
+  likewise an **internal, system-actor audit kind, NOT an issue-comment
+  surface**. The same handler writes it when a publish to a mutable Release fails
+  at or after its first asset write, with payload `{tag, release_url,
+  artifact_id, content_hash, step, asset_deleted, asset_replaced}`. The endpoint
+  reads it back so the next publish rewrites instead of answering a no-op. The
+  append is best-effort: the call already fails with `502`, whose
+  `partial_state_recorded` detail says whether the row was written.
 
 
 ### Reviewer-role attribution (E89.33 / #4669)

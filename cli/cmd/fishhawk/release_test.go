@@ -456,6 +456,7 @@ func TestReleasePublish_HappyPath(t *testing.T) {
 	fb.publishResp = httpclient.PublishReleaseResult{
 		ReleaseURL: "https://github.com/acme/app/releases/tag/v1.4.0", Tag: "v1.4.0",
 		ArtifactID: artifactID.String(), ContentHash: "deadbeef", Published: true, Idempotent: false,
+		Asset: true,
 	}
 
 	var stdout strings.Builder
@@ -469,9 +470,37 @@ func TestReleasePublish_HappyPath(t *testing.T) {
 		t.Errorf("request body mismatch: %+v", fb.publishReq)
 	}
 	out := stdout.String()
-	for _, want := range []string{"https://github.com/acme/app/releases/tag/v1.4.0", "v1.4.0", "deadbeef", "published:", "true"} {
+	for _, want := range []string{"https://github.com/acme/app/releases/tag/v1.4.0", "v1.4.0", "deadbeef", "published:", "asset:          true"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("stdout missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "asset_skipped:") {
+		t.Errorf("stdout names a skip reason for a managed asset:\n%s", out)
+	}
+}
+
+// TestReleasePublish_ImmutableAssetSkipped serves a LITERAL JSON body, so the
+// wire keys are pinned independently of the client struct's tags.
+func TestReleasePublish_ImmutableAssetSkipped(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"release_url":"https://x/y","tag":"v1.0.0","artifact_id":"a",`+
+			`"content_hash":"h","published":true,"idempotent":false,`+
+			`"asset":false,"asset_skipped_reason":"release_immutable"}`)
+	}))
+	t.Cleanup(srv.Close)
+	withBackend(t, srv)
+
+	var stdout strings.Builder
+	got := run([]string{"release", "publish", "--repo", "acme/app", "--tag", "v1.0.0",
+		"--run-id", uuid.New().String(), "--artifact-id", uuid.New().String()}, &stdout, io.Discard)
+	if got != exitOK {
+		t.Fatalf("publish = %d, want exitOK", got)
+	}
+	for _, want := range []string{"asset:          false\n", "asset_skipped:  release_immutable\n"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Errorf("stdout missing %q:\n%s", want, stdout.String())
 		}
 	}
 }

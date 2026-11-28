@@ -98,9 +98,33 @@ the pushed tag exists. Publish the prepared notes to it:
 fishhawk release publish --run-id <run-id> --artifact-id <artifact-id> --tag v1.2.0
 ```
 
-`publish` sets the GitHub Release body to the rendered markdown and records a
-**`release_published`** audit entry. It is idempotent — re-running against an
-already-published Release with the same notes is a no-op.
+`publish` sets the GitHub Release body to the rendered markdown, attaches it as
+the `release-notes.md` asset, and records a **`release_published`** audit entry.
+It is idempotent: re-running against an already-published Release with the same
+notes is a no-op.
+
+**Immutable Releases get the body only.** GitHub locks the assets and tag of an
+immutable Release and leaves its title and notes editable
+([About immutable releases](https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/immutable-releases)).
+`publish` then makes no asset call and prints `asset: false` and
+`asset_skipped: release_immutable`.
+
+This body-only edit is consistent with the release decision records.
+[ADR-051](../adr/051-release-governance-release-notes-delegating-publish.md)'s
+2026-10-16 amendment, item 2, rules out replacing or rewriting assets after
+publication and makes the body update subject to the #4521 fix.
+[ADR-132](../adr/132-release-candidates-and-promotion.md) D8 and validation item
+9 rule out an unsupported published-Release rewrite; editing the notes is a
+GitHub-supported edit, made by the App and recorded on the audit chain, and it
+rebuilds and replaces nothing.
+
+**If `publish` fails,** the error's `details.publish_step` names the step. On
+`502 release_publish_failed` at `asset_delete` or `asset_upload`, the Release
+body is unchanged, but `release-notes.md` may be changed or absent. On `502` at
+`body_update`, the new asset may be attached beside the old body. Run the same
+command again. On `500 release_publish_audit_failed` (`audit_append`) the Release
+was already updated and only the `release_published` entry is missing; run it
+again to record it.
 
 ### 5. `published` → done
 
@@ -152,7 +176,8 @@ confirm:
 - a `release_cut` entry carrying `{version, artifact_id, bump_level,
   content_hash}` — the ratified version and which notes it was cut against;
 - a `release_published` entry carrying `{tag, release_url, artifact_id,
-  content_hash}` — the live Release and the published notes hash;
+  content_hash, asset}`, plus `asset_skipped_reason` on an immutable Release —
+  the live Release and the published notes hash;
 - **`prev_hash`→`hash` continuity** across the chain, including the
   `release_published` entry's `prev_hash` linking back to the preceding entry's
   hash — the same integrity the compliance export (`fishhawk export` +
