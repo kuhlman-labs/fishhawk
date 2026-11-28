@@ -55,9 +55,9 @@ HD_LOG_FILE="${hd_global_dir}/host-dispatch.log"
 HD_STATE_DIR="${hd_global_dir}/state"
 HD_BIN="${hd_global_dir}/bin/fishhawk-mcp"
 export FISHHAWK_DEV_HOST_DISPATCH=0
-# A developer shell's dispatcher sizing (#5530) must not change any row's argv
-# or env assertions.
-unset FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT FISHHAWK_HOST_DISPATCH_PER_TICK_CAP FISHHAWK_HOST_DISPATCH_DAILY_CAP FISHHAWK_HOST_CAPACITY
+# A developer shell's dispatcher sizing (#5530) and fishhawkd host-capacity
+# default (ADR-094 A5) must not change any row's argv or env assertions.
+unset FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT FISHHAWK_HOST_DISPATCH_PER_TICK_CAP FISHHAWK_HOST_DISPATCH_DAILY_CAP FISHHAWK_HOST_CAPACITY FISHHAWKD_DEFAULT_HOST_CAPACITY
 
 # A high port with no LISTEN socket, for the port-preflight fixtures (#965,
 # E69.6 / #2917). Prints nothing when it cannot find one in five tries, so
@@ -6985,6 +6985,48 @@ else
   fail "W5 unconfigured (rc=${ts_rc} any=${ts_any} boots=$(_ts_boots) err=${ts_err})"
 fi
 rm -rf "$ts_dir"
+
+# HC. fishhawkd's host-capacity fallback (ADR-094 Amendment A5 item 2(b)):
+# cmd_up feeds FISHHAWKD_DEFAULT_HOST_CAPACITY into the spawned fishhawkd's
+# ENVIRONMENT from .env, so one FISHHAWK_HOST_CAPACITY sizes both the
+# dispatcher's declaration and the server's fallback. Driven through the real
+# cmd_up with the fake fishhawkd recording its own environment.
+# HC1: only FISHHAWK_HOST_CAPACITY is set -> it reaches fishhawkd as the default.
+TS_BOOTSTRAP_RC=0 _ts_run_up "FISHHAWK_HOST_CAPACITY=4"
+if (( ts_rc == 0 )) && [[ "$(_ts_envval FISHHAWKD_DEFAULT_HOST_CAPACITY)" == 4 ]]; then
+  pass "HC1 .env FISHHAWK_HOST_CAPACITY=4 reaches the spawned fishhawkd as FISHHAWKD_DEFAULT_HOST_CAPACITY=4"
+else
+  fail "HC1 FISHHAWK_HOST_CAPACITY -> fishhawkd default (rc=${ts_rc} got=$(_ts_envval FISHHAWKD_DEFAULT_HOST_CAPACITY) err=${ts_err})"
+fi
+rm -rf "$ts_dir"
+
+# HC2: an explicit FISHHAWKD_DEFAULT_HOST_CAPACITY wins over FISHHAWK_HOST_CAPACITY.
+TS_BOOTSTRAP_RC=0 _ts_run_up "FISHHAWK_HOST_CAPACITY=4
+FISHHAWKD_DEFAULT_HOST_CAPACITY=6"
+if (( ts_rc == 0 )) && [[ "$(_ts_envval FISHHAWKD_DEFAULT_HOST_CAPACITY)" == 6 ]]; then
+  pass "HC2 an explicit FISHHAWKD_DEFAULT_HOST_CAPACITY=6 wins over FISHHAWK_HOST_CAPACITY=4"
+else
+  fail "HC2 explicit fishhawkd default (rc=${ts_rc} got=$(_ts_envval FISHHAWKD_DEFAULT_HOST_CAPACITY) err=${ts_err})"
+fi
+rm -rf "$ts_dir"
+
+# HC3: neither is set -> fishhawkd's environment carries no default at all (the
+# server's ladder then falls to 3).
+TS_BOOTSTRAP_RC=0 _ts_run_up -
+if (( ts_rc == 0 )) && [[ -f "$ts_env" ]] && ! _ts_has FISHHAWKD_DEFAULT_HOST_CAPACITY; then
+  pass "HC3 with neither variable set, the spawned fishhawkd's environment carries no FISHHAWKD_DEFAULT_HOST_CAPACITY"
+else
+  fail "HC3 neither set (rc=${ts_rc} got=$(_ts_envval FISHHAWKD_DEFAULT_HOST_CAPACITY) err=${ts_err})"
+fi
+rm -rf "$ts_dir"
+
+# HC4: the value travels as an env var, never a flag, so a reverted fishhawkd
+# binary without --default-host-capacity still boots under the new scripts/dev.
+if ! typeset -f cmd_up | grep_q -- '--default-host-capacity'; then
+  pass "HC4 cmd_up never passes --default-host-capacity as a flag"
+else
+  fail "HC4 cmd_up passes --default-host-capacity as a flag; a reverted fishhawkd would refuse the unknown flag"
+fi
 
 # ---------------------------------------------------------------------------
 # Live-run guard for reload / post-merge (E68.7 / #2897)

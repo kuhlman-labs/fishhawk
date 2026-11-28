@@ -177,13 +177,17 @@ command to run.
 
 Local concurrency slots (#3964 / ADR-087, host capacity ADR-094 D4 / #4241):
 every host-dispatched plan, implement, acceptance and verify pass holds one
-slot of host:<host>:capacity (default 3; FISHHAWK_HOST_CAPACITY in this MCP
-process's environment sets it, 1..64, sent per request), and so do agent
+slot of host:<host>:capacity, and so do agent
 review stages and any other agent-executed host-dispatched stage. Beside
 ADR-094 D6 (#4242): D6's account:<provider>/<account>:review group admits
 fishhawkd's own review rounds, which run as fishhawkd goroutines and hold no
-host capacity slot. An implement also holds local-implement:<host> (limit 1;
-a workflow-v2 stage "concurrency" block raises it with {limit: N}), and a
+host capacity slot. The server governs the capacity (ADR-094 A5): this
+process's FISHHAWK_HOST_CAPACITY is sent but ignored for admission; the host
+dispatcher's fresh heartbeat declaration governs, else fishhawkd's
+--default-host-capacity, else 3. A differing sent value only earns a
+capacity_warning. An implement also holds local-implement:<host> (limit 1;
+a workflow-v2 stage "concurrency" block raises it with {limit: N}, and a
+dispatcher-declared host_implement_limit caps it, never raising it), and a
 merge-candidate VERIFY-ONLY pass (ADR-090/ADR-092 D3: a live
 stage_merge_candidate_verify_triggered row, no agent) holds local-verify:<host>
 (limit 1), never behind a queued full implement on that group; fix-ups and

@@ -323,15 +323,31 @@ may declare `{group: capacity, scope: host}`: both validators and
 compare. `preview-target` (`PreviewTargetGroupKey(host)`) is a built-in
 host-scoped group a spec declares without a limit; it is held at limit 1.
 
-**The limit is per request.** The capacity limit is whatever the admitting
-request carries: the marker body's optional `capacity` (the MCP process's
-`FISHHAWK_HOST_CAPACITY`, 1..64), else `DefaultHostCapacity` = 3. Nothing is
-stored beyond each row's `slot_limit`. As for every group, the admitting
-stage's limit governs its own decision (ADR-087), so two processes on one
-host label with different values each admit against their own limit; set
-the variable identically in every process that dispatches for a host. Like
-the host label, the value is client-supplied (ADR-094 Q1): it is advisory
-against a hostile `write:runs` caller, not a security boundary.
+**The server governs the limit (ADR-094 Amendment A5, #5614).** The
+capacity limit is resolved once per marker request, before `Admit`
+(`resolveHostLimits` in `backend/internal/server/stage_concurrency.go`), from
+the first of: (a) a valid `host_capacity` in the FRESH host-dispatcher
+heartbeat row whose account exactly equals the run's account and whose label
+equals the marker's label; (b) fishhawkd's `--default-host-capacity` /
+`FISHHAWKD_DEFAULT_HOST_CAPACITY`; (c) `DefaultHostCapacity` = 3. The marker
+body's `capacity` (an MCP process's `FISHHAWK_HOST_CAPACITY`) is still
+validated, 1..64, but never sizes admission; when it differs from the
+governing value, the response carries `capacity_warning`. On the local stack the
+checkout `.env` `FISHHAWK_HOST_CAPACITY` is the one place to set it:
+`scripts/dev` passes it to the host dispatcher and as fishhawkd's
+`FISHHAWKD_DEFAULT_HOST_CAPACITY`, and `fishhawk-mcp-shim` sources it into a
+session's stdio `fishhawk-mcp` when the registration's env lacks it (#5592,
+`backend/cmd/fishhawk-mcp-shim/README.md`), so the request value matches and
+no warning appears. A fresh declared
+`host_implement_limit` caps `local-implement:<host>` at min(spec value,
+declared) and never raises it. Nothing is stored here beyond each row's
+`slot_limit`. As for every group, the admitting stage's limit governs its own
+decision (ADR-087), so a holder admitted under an earlier value keeps holding
+when the value changes. A heartbeat read error falls through to rung (b) and
+drops a declared implement ceiling while the read fails. The declaration is
+client-supplied by a `host-dispatcher/<label>` token, for its own label and
+account only, and the host label is client-supplied (ADR-094 Q1): both are
+advisory against a hostile caller, not a security boundary.
 
 **Rule (b) does not apply to capacity** (Captain ruling 2026-11-20, #4241).
 Nearly every capacity waiter has a multi-group set (an implement also waits
@@ -779,7 +795,7 @@ effective key (§ "Ordering and `order_key`") sorts before the caller's.
 | `UnknownHost` | `unknown` | The host label used when the client sends none (a pre-change MCP, or an MCP whose `hostlabel.go` ladder resolved nothing). |
 | `DefaultLimit` / `MaxLimit` | 1 / 64 | One local implement per host by default. 64 matches the 0097 CHECK and the spec bound. |
 | `MaxGroups` | 16 | The largest group set one admission may name. Deliberately ABOVE the workflow-v2 schema's `concurrency.groups` `maxItems` of 8, so the server can add the host capacity group and a stage-type default group (ADR-094 D4/D5, #4241) to a full declared set (`TestMaxGroupsAboveSchemaMaxItems`). |
-| `CapacityGroupName` / `DefaultHostCapacity` | `capacity` / 3 | ADR-094 D4 (#4241): every host-dispatched agent stage holds one slot of `host:<host>:capacity`. 3 is the capacity when the admitting request declares none (an MCP with `FISHHAWK_HOST_CAPACITY` unset, or a pre-#4241 client). § "Host capacity group". |
+| `CapacityGroupName` / `DefaultHostCapacity` | `capacity` / 3 | ADR-094 D4 (#4241): every host-dispatched agent stage holds one slot of `host:<host>:capacity`. 3 is the capacity's last rung (ADR-094 A5): no fresh dispatcher declaration for the run's account and the marker's label, and no fishhawkd `--default-host-capacity`. A marker request's own `capacity` never selects it. § "Host capacity group". |
 | `PreviewTargetGroupName` | `preview-target` | The built-in host-scoped group for the host's one preview target, held at limit 1. |
 | `VerifyGroupPrefix` / `DefaultVerifyLimit` | `local-verify:` / 1 | ADR-092 D3 (#4200): a merge-candidate verify-only pass is admitted through `local-verify:<host>`, separate from `local-implement:<host>`. One pass per host at a time, because each pass runs the full verify gate. |
 | `JobHeartbeatTTL` | 2m | A running specialist job counts as a `local-verify` holder only while its runner re-POSTs admission (every 15s) within this window, so a crashed job blocks verify passes for at most about two minutes, not its whole runtime. |
@@ -868,7 +884,8 @@ under-count holders.
 ## Residuals
 
 - The host key is a client-supplied label, not a security boundary, and so
-  is the per-request host capacity (§ "Host capacity group").
+  is the dispatcher's capacity declaration (§ "Host capacity group"). A
+  marker request's own capacity no longer sizes admission (ADR-094 A5).
 - The per-stage concurrency block and `StatusForStages` do not list specialist
   job holders (ADR-094 D7, #4243): a verify pass queued behind a running job
   shows no holder.

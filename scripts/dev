@@ -2950,6 +2950,23 @@ _stall_watch_flags() {
   return 0
 }
 
+# Prints the value fishhawkd's FISHHAWKD_DEFAULT_HOST_CAPACITY should carry
+# (ADR-094 Amendment A5 item 2(b)): an explicit FISHHAWKD_DEFAULT_HOST_CAPACITY
+# when set, else FISHHAWK_HOST_CAPACITY when set, else nothing. One .env
+# FISHHAWK_HOST_CAPACITY thus sizes both the dispatcher's declaration and the
+# server's fallback, so the two cannot drift (#5592). cmd_up exports it for the
+# fishhawkd spawn only, never as a flag, so a reverted fishhawkd binary that
+# lacks --default-host-capacity still boots. The value is not validated here:
+# fishhawkd refuses an invalid one at start-up, naming the knob.
+_fishhawkd_default_host_capacity() {
+  if [[ -n "${FISHHAWKD_DEFAULT_HOST_CAPACITY:-}" ]]; then
+    print -r -- "$FISHHAWKD_DEFAULT_HOST_CAPACITY"
+  elif [[ -n "${FISHHAWK_HOST_CAPACITY:-}" ]]; then
+    print -r -- "$FISHHAWK_HOST_CAPACITY"
+  fi
+  return 0
+}
+
 # PURE. Arg: one `ps -o args=` line. True only when the FIRST token's basename,
 # with any extension stripped, EQUALS fishhawk-mcp AND the SECOND token EQUALS
 # host-dispatch — the exact-token rule of _parse_live_runs, never substring
@@ -3028,10 +3045,14 @@ _host_dispatch_sleep() {
 # for untrusted execution (acceptenv), and no runner path needs it. Nothing
 # else from .env reaches it: not FISHHAWKD_DATABASE_URL, the webhook or OAuth
 # secrets, the App key file, or the AWS trace-store keys.
-# FISHHAWK_HOST_CAPACITY (#5530) is for the dispatcher itself: its markers send
-# it as `capacity` (ADR-094 D4), and without it the server uses 3. The spawned
-# runners inherit it too; `rg -n FISHHAWK_HOST_CAPACITY runner/` matched nothing
-# when it was added (no runner reads it), and it is a non-secret integer.
+# FISHHAWK_HOST_CAPACITY (#5530) is for the dispatcher itself. Its markers still
+# send it as `capacity`, but under ADR-094 Amendment A5 the server validates and
+# ignores that value: the host's governing capacity is the dispatcher's
+# heartbeat declaration (ADR-104 A3), else fishhawkd's
+# FISHHAWKD_DEFAULT_HOST_CAPACITY (which cmd_up feeds from this same .env value,
+# _fishhawkd_default_host_capacity), else 3. The spawned runners inherit it too;
+# `rg -n FISHHAWK_HOST_CAPACITY runner/` matched nothing when it was added (no
+# runner reads it), and it is a non-secret integer.
 typeset -ga _HD_ENV_PASSTHROUGH
 _HD_ENV_PASSTHROUGH=(USER LOGNAME SHELL LANG XDG_STATE_HOME DOCKER_HOST DOCKER_CONTEXT
   FISHHAWK_HOST_LABEL FISHHAWK_HOST_CAPACITY FISHHAWK_RUNNER_BIN FISHHAWK_AGENT_BIN FISHHAWK_CODEX_BIN
@@ -3791,6 +3812,18 @@ cmd_up() {
   # scripts/test-dev pins both arms.
   local -a stall_watch_flags
   stall_watch_flags=(${(f)"$(_stall_watch_flags)"})
+  #
+  # FISHHAWKD_DEFAULT_HOST_CAPACITY (ADR-094 A5 item 2(b)): the server's
+  # host-capacity fallback, from an explicit FISHHAWKD_DEFAULT_HOST_CAPACITY or
+  # else .env FISHHAWK_HOST_CAPACITY. Exported for this spawn as an ENV VAR,
+  # never a flag, so a reverted fishhawkd still boots; unset when neither is
+  # set. The dispatcher's environment is the _HD_ENV_PASSTHROUGH allowlist, so
+  # it does not reach the dispatcher. scripts/test-dev pins all three arms.
+  local fishhawkd_default_host_capacity
+  fishhawkd_default_host_capacity="$(_fishhawkd_default_host_capacity)"
+  if [[ -n "$fishhawkd_default_host_capacity" ]]; then
+    export FISHHAWKD_DEFAULT_HOST_CAPACITY="$fishhawkd_default_host_capacity"
+  fi
   FISHHAWKD_START_NONCE="$start_nonce" "${BIN}" serve --enable-child-completion-sweeper "${ops_monitor_flags[@]}" "${scheduler_flags[@]}" "${auto_start_flags[@]}" "${merge_outcome_flags[@]}" "${campaign_driver_flags[@]}" "${stall_watch_flags[@]}" >> "$LOG_FILE" 2>&1 &
   local pid=$!
   disown
