@@ -36,7 +36,7 @@ workflows:              # required; at least one workflow
     stages: [...]
 ```
 
-The document root is closed (`additionalProperties: false`) over exactly these eight keys: `version`, `defaults`, `test_conventions`, `review_conventions`, `reviewer_personas`, `verdict_transfer`, `merge_method`, and `workflows`. There is **no top-level `roles` map** at major 2 — approval membership lives on the gate's own `approvals` block.
+The document root is closed (`additionalProperties: false`) over exactly these nine keys: `version`, `defaults`, `test_conventions`, `review_conventions`, `reviewer_personas`, `verdict_transfer`, `merge_method`, `merge_queue`, and `workflows`. There is **no top-level `roles` map** at major 2 — approval membership lives on the gate's own `approvals` block.
 
 `<workflow_id>` and every stage `id` are `snake_case` — `^[a-z][a-z0-9_]*$`.
 
@@ -1722,6 +1722,21 @@ merge_method: merge
   - `squash` → `squash: true`;
   - `merge` → an explicit `squash: false`, which overrides a merge request author's squash selection; the project's merge-method setting then decides the commit shape (and a project squash option of `always` or `never` can still override the request);
   - `rebase` → refused **before** the merge-dispatch claim on every merge path (`merge_method_refused`, reason `forge_unsupported`), so nothing is claimed and the forge is never called. Declare `squash` or `merge` for a GitLab repository, and merge a run admitted under `rebase` by hand.
+
+## Merge queue (`merge_queue`)
+
+An optional **top-level** `merge_queue` block declaring the **speculative merge-train depth** ([ADR-150](../adr/150-speculative-merge-queue.md) D1; E115.1 / #5644). Absent means a depth of 1. The effective depth is resolved by the merge queue (ADR-150 D1, #5645).
+
+```yaml
+merge_queue:
+  depth: 3
+```
+
+- **One per repository.** `merge_queue` sits at the document root beside `merge_method`, never inside a workflow.
+- **`depth`.** An integer from 1 to 8. An absent block, an empty block (`merge_queue: {}`) or an absent `depth` means 1, the unchanged ADR-093 cycle.
+- **Closed block.** `depth` is its only member; any other key is refused. The schema's closed block and integer range are the whole check, with no semantic rule beyond them.
+- **v2 only.** v0 and v1 stay frozen: their closed roots refuse the key.
+- **Not yet acted on.** The declared depth is not the effective depth. No merge-queue path reads the declaration yet: the D1 clamps, train build and landing are later E115 changes, so every repository still runs at depth 1.
 
 ## Identifier namespaces
 

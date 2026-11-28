@@ -155,6 +155,35 @@ type Spec struct {
 	// ParseBytes' DisallowUnknownFields decode, so this field MUST stay in
 	// lockstep with the schema's top-level merge_method property.
 	MergeMethod string `json:"merge_method,omitempty" yaml:"merge_method,omitempty"`
+	// MergeQueue declares the speculative merge-train depth (ADR-150 D1,
+	// E115.1 / #5644); absent means 1. The effective depth is resolved by
+	// the merge queue (ADR-150 D1, #5645). A v2-only surface: no v0/v1
+	// schema declares it. Round-trips through ParseBytes'
+	// DisallowUnknownFields decode, so this field MUST stay in lockstep with
+	// the schema's top-level merge_queue property ($defs/merge_queue).
+	MergeQueue *MergeQueue `json:"merge_queue,omitempty" yaml:"merge_queue,omitempty"`
+}
+
+// MergeQueue is the workflow-v2 `merge_queue` block.
+type MergeQueue struct {
+	// Depth is the declared train depth. 0 means undeclared: the schema's
+	// minimum of 1 makes 0 unreachable from a parsed document that names it.
+	Depth int `json:"depth,omitempty" yaml:"depth,omitempty"`
+}
+
+// DefaultMergeQueueDepth is the depth an undeclared repository declares.
+const DefaultMergeQueueDepth = 1
+
+// DeclaredMergeQueueDepth returns the DECLARED train depth:
+// DefaultMergeQueueDepth for a nil Spec, a nil MergeQueue or a zero Depth,
+// otherwise the declared Depth. It is never the effective depth, which the
+// merge queue resolves (ADR-150 D1, #5645), and it does not clamp or
+// re-check a programmatically built Spec.
+func (s *Spec) DeclaredMergeQueueDepth() int {
+	if s == nil || s.MergeQueue == nil || s.MergeQueue.Depth == 0 {
+		return DefaultMergeQueueDepth
+	}
+	return s.MergeQueue.Depth
 }
 
 // The closed set of workflow-v2 `merge_method` values (the schema's enum).
