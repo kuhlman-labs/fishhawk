@@ -100,10 +100,10 @@ func withMCVVerifyCounter(t *testing.T) *mcvVerifyCounter {
 	t.Helper()
 	c := &mcvVerifyCounter{}
 	orig := mergeCandidateVerifyFn
-	mergeCandidateVerifyFn = func(ctx context.Context, verifyCmd, repoDir, headSHA string, timeout time.Duration, scopePkgs []string) (agent.Event, string, string, gateDisposition) {
+	mergeCandidateVerifyFn = func(ctx context.Context, verifyCmd, repoDir, headSHA string, timeout time.Duration, scopePkgs []string, extra ...string) (agent.Event, string, string, gateDisposition) {
 		c.calls++
 		c.scopes = append(c.scopes, scopePkgs)
-		return orig(ctx, verifyCmd, repoDir, headSHA, timeout, scopePkgs)
+		return orig(ctx, verifyCmd, repoDir, headSHA, timeout, scopePkgs, extra...)
 	}
 	t.Cleanup(func() { mergeCandidateVerifyFn = orig })
 	return c
@@ -420,7 +420,7 @@ func TestMergeCandidateVerify_NotExecutedArms(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			orig := mergeCandidateVerifyFn
-			mergeCandidateVerifyFn = func(context.Context, string, string, string, time.Duration, []string) (agent.Event, string, string, gateDisposition) {
+			mergeCandidateVerifyFn = func(context.Context, string, string, string, time.Duration, []string, ...string) (agent.Event, string, string, gateDisposition) {
 				return agent.Event{}, tc.out, tc.outcome, tc.disp
 			}
 			t.Cleanup(func() { mergeCandidateVerifyFn = orig })
@@ -556,7 +556,7 @@ func TestRun_MergeCandidateVerifyRoutesBeforeLineage(t *testing.T) {
 func withMCVVerifyOutput(t *testing.T, out, outcome string) {
 	t.Helper()
 	orig := mergeCandidateVerifyFn
-	mergeCandidateVerifyFn = func(context.Context, string, string, string, time.Duration, []string) (agent.Event, string, string, gateDisposition) {
+	mergeCandidateVerifyFn = func(context.Context, string, string, string, time.Duration, []string, ...string) (agent.Event, string, string, gateDisposition) {
 		return agent.Event{}, out, outcome, gateExecuted
 	}
 	t.Cleanup(func() { mergeCandidateVerifyFn = orig })
@@ -1029,13 +1029,13 @@ func TestMergeCandidateVerify_FanInStaysFullForChildCfg(t *testing.T) {
 		scopes  [][]string
 		origMCV = mergeCandidateVerifyFn
 	)
-	mergeCandidateVerifyFn = func(ctx context.Context, verifyCmd, repoDir, headSHA string, timeout time.Duration, scopePkgs []string) (agent.Event, string, string, gateDisposition) {
+	mergeCandidateVerifyFn = func(ctx context.Context, verifyCmd, repoDir, headSHA string, timeout time.Duration, scopePkgs []string, extra ...string) (agent.Event, string, string, gateDisposition) {
 		calls++
 		scopes = append(scopes, scopePkgs)
 		if sliceGateReachFrom(ctx) != nil {
 			hooked = true
 		}
-		return origMCV(ctx, verifyCmd, repoDir, headSHA, timeout, scopePkgs)
+		return origMCV(ctx, verifyCmd, repoDir, headSHA, timeout, scopePkgs, extra...)
 	}
 	t.Cleanup(func() { mergeCandidateVerifyFn = origMCV })
 
@@ -1155,4 +1155,252 @@ func TestRunMergeCandidateVerifyStage_LogsFailureSignalLines(t *testing.T) {
 			t.Errorf("a passed pass logged a failure-signal line: %v", lines)
 		}
 	})
+}
+
+// --- ADR-150 D3 (#5647): the train candidate pass ---
+
+// mcvTrainCandidateID is the shared golden identity's candidate.
+const mcvTrainCandidateID = "cand-5647-a"
+
+// mcvTrainCounters wraps the diff-base ensure seam, counting calls.
+type mcvTrainCounters struct{ ensures int }
+
+func withMCVTrainCounters(t *testing.T) *mcvTrainCounters {
+	t.Helper()
+	c := &mcvTrainCounters{}
+	orig := ensureMergeCandidateDiffBase
+	ensureMergeCandidateDiffBase = func(ctx context.Context, repoDir, remote, sha, token string) error {
+		c.ensures++
+		return orig(ctx, repoDir, remote, sha, token)
+	}
+	t.Cleanup(func() { ensureMergeCandidateDiffBase = orig })
+	return c
+}
+
+// mcvTrainReq is a fully populated train request for the combined branch,
+// whose first parent is tipB.
+func mcvTrainReq(tip, diffBase string) mergeCandidateVerifyRequest {
+	return mergeCandidateVerifyRequest{Branch: "combined", ExpectedHeadSHA: tip, Cause: mergeCandidateCauseTrainCandidate,
+		CandidateID: mcvTrainCandidateID, DiffBaseSHA: diffBase}
+}
+
+// mcvDiffBaseCmd prints the base the gate sees and resolves it as a commit, so
+// an absent injection (the ambient value dropped) prints origin/main and the
+// rev-parse of an empty base fails.
+const mcvDiffBaseCmd = `echo "base=${FISHHAWK_DIFF_BASE:-origin/main}"; git rev-parse --verify --quiet "$FISHHAWK_DIFF_BASE^{commit}" >/dev/null`
+
+// TestMergeCandidateVerifyFromPrompt_TrainFullyPopulatedOnly is control 9's
+// parse half (approval condition 3): a train pass served without BOTH anchors
+// (either absent, or both) is TrainIncomplete; both served is a full request;
+// a depth-1 pass carries no train field.
+func TestMergeCandidateVerifyFromPrompt_TrainFullyPopulatedOnly(t *testing.T) {
+	base := func() *upload.FetchedPrompt {
+		return &upload.FetchedPrompt{MergeCandidateVerify: true, MergeCandidateVerifyBranch: "combined",
+			MergeCandidateVerifyExpectedHeadSHA: "abc", MergeCandidateVerifyCause: mergeCandidateCauseTrainCandidate,
+			MergeCandidateVerifyCandidateID: "cand", MergeCandidateVerifyDiffBaseSHA: "def"}
+	}
+	if got := mergeCandidateVerifyFromPrompt(base()); got == nil || got.TrainIncomplete ||
+		got.CandidateID != "cand" || got.DiffBaseSHA != "def" {
+		t.Errorf("full train request = %+v", got)
+	}
+	for name, mutate := range map[string]func(p *upload.FetchedPrompt){
+		"candidate_id absent":  func(p *upload.FetchedPrompt) { p.MergeCandidateVerifyCandidateID = "" },
+		"diff_base_sha absent": func(p *upload.FetchedPrompt) { p.MergeCandidateVerifyDiffBaseSHA = "" },
+		"both absent": func(p *upload.FetchedPrompt) {
+			p.MergeCandidateVerifyCandidateID, p.MergeCandidateVerifyDiffBaseSHA = "", ""
+		},
+		"anchor under a depth-1 cause alone": func(p *upload.FetchedPrompt) {
+			p.MergeCandidateVerifyCause, p.MergeCandidateVerifyDiffBaseSHA = "base_advance", ""
+		},
+	} {
+		p := base()
+		mutate(p)
+		if got := mergeCandidateVerifyFromPrompt(p); got == nil || !got.TrainIncomplete || !got.isTrain() {
+			t.Errorf("%s: got %+v, want a TrainIncomplete train request", name, got)
+		}
+	}
+	depth1 := base()
+	depth1.MergeCandidateVerifyCause, depth1.MergeCandidateVerifyCandidateID, depth1.MergeCandidateVerifyDiffBaseSHA = "base_advance", "", ""
+	if got := mergeCandidateVerifyFromPrompt(depth1); got == nil || got.isTrain() ||
+		*got != (mergeCandidateVerifyRequest{Branch: "combined", ExpectedHeadSHA: "abc", Cause: "base_advance"}) {
+		t.Errorf("depth-1 request = %+v, want no train field", got)
+	}
+}
+
+// TestMergeCandidateVerifyFromPrompt_DecodesTrainGolden is the runner half of
+// the prompt crossing: the SAME shared golden the backend's
+// TestMergeCandidateTrainPrompt_ServedFieldsMatchWireGolden serves decodes into
+// the full anchored request.
+func TestMergeCandidateVerifyFromPrompt_DecodesTrainGolden(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", "merge_candidate_train_prompt.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got upload.FetchedPrompt
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	want := mergeCandidateVerifyRequest{Branch: "fishhawk/run-mcv", ExpectedHeadSHA: "1111111111111111111111111111111111111111",
+		Cause: mergeCandidateCauseTrainCandidate, CandidateID: mcvTrainCandidateID,
+		DiffBaseSHA: "3333333333333333333333333333333333333333"}
+	if req := mergeCandidateVerifyFromPrompt(&got); req == nil || *req != want {
+		t.Errorf("golden request = %+v, want %+v", req, want)
+	}
+}
+
+// TestMergeCandidateVerify_TrainRequestIncomplete is control 9 (approval
+// condition 3): each incomplete shape reports not_executed
+// train_request_incomplete with ZERO diff-base ensures and ZERO verify calls.
+func TestMergeCandidateVerify_TrainRequestIncomplete(t *testing.T) {
+	dispatch, _, tipB, tipCombined := mcvRepo(t)
+	for name, req := range map[string]mergeCandidateVerifyRequest{
+		"candidate_id absent":  {Branch: "combined", ExpectedHeadSHA: tipCombined, Cause: mergeCandidateCauseTrainCandidate, DiffBaseSHA: tipB, TrainIncomplete: true},
+		"diff_base_sha absent": {Branch: "combined", ExpectedHeadSHA: tipCombined, Cause: mergeCandidateCauseTrainCandidate, CandidateID: mcvTrainCandidateID, TrainIncomplete: true},
+		"both absent":          {Branch: "combined", ExpectedHeadSHA: tipCombined, Cause: mergeCandidateCauseTrainCandidate, TrainIncomplete: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			verify := withMCVVerifyCounter(t)
+			train := withMCVTrainCounters(t)
+			_, ship := runMCV(t, mcvCfg(dispatch, "echo ran"), req)
+			if ship.MergeCandidateResult != mergeCandidateNotExecuted || !strings.HasPrefix(ship.MergeCandidateReason, mcReasonTrainRequestIncomplete+":") {
+				t.Errorf("result/reason = %q/%q, want not_executed/train_request_incomplete", ship.MergeCandidateResult, ship.MergeCandidateReason)
+			}
+			if verify.calls != 0 || train.ensures != 0 {
+				t.Errorf("verify calls = %d, diff-base ensures = %d; want 0 and 0", verify.calls, train.ensures)
+			}
+		})
+	}
+}
+
+// TestMergeCandidateVerify_TrainGateSeesDiffBase runs the REAL committed-tree
+// gate with an ambient FISHHAWK_DIFF_BASE=origin/main exported: the gate sees
+// exactly the injected diff base (tipB, combined's first parent), and it
+// resolves as a commit INSIDE the gate clone. With the injection deleted the
+// default-deny gate env drops the ambient value, the gate prints
+// base=origin/main and the rev-parse of an empty base fails. The github_actions
+// subtest dispatches from a SHALLOW file:// --depth 1 clone, the
+// actions/checkout shape (approval condition 5).
+func TestMergeCandidateVerify_TrainGateSeesDiffBase(t *testing.T) {
+	for _, kind := range []string{"local", "github_actions"} {
+		t.Run(kind, func(t *testing.T) {
+			dispatch, _, tipB, tipCombined := mcvRepo(t)
+			t.Setenv("FISHHAWK_DIFF_BASE", "origin/main")
+			if kind == "github_actions" {
+				t.Setenv("GITHUB_ACTIONS", "true")
+				bare := crGitOut(t, dispatch, "remote", "get-url", "origin")
+				shallow := filepath.Join(t.TempDir(), "shallow-dispatch")
+				crGit(t, dispatch, "clone", "--depth", "1", "file://"+bare, shallow)
+				if got := crGitOut(t, shallow, "rev-parse", "--is-shallow-repository"); got != "true" {
+					t.Fatalf("dispatch clone is-shallow = %q, want true (git ignores --depth for a plain path)", got)
+				}
+				dispatch = shallow
+			}
+			_, ship := runMCV(t, mcvCfg(dispatch, mcvDiffBaseCmd), mcvTrainReq(tipCombined, tipB))
+			if ship.MergeCandidateResult != mergeCandidatePassed {
+				t.Fatalf("result = %q (%s), want passed; tail:\n%s", ship.MergeCandidateResult, ship.MergeCandidateReason, ship.MergeCandidateOutputTail)
+			}
+			if !strings.Contains(ship.MergeCandidateOutputTail, "base="+tipB) {
+				t.Errorf("gate tail = %q, want the line base=%s", ship.MergeCandidateOutputTail, tipB)
+			}
+		})
+	}
+}
+
+// TestMergeCandidateVerify_DepthOneGateEnvUnchanged: a depth-1 pass with the
+// same ambient export sees NO FISHHAWK_DIFF_BASE, and ships no anchors.
+func TestMergeCandidateVerify_DepthOneGateEnvUnchanged(t *testing.T) {
+	dispatch, tipA, _, _ := mcvRepo(t)
+	t.Setenv("FISHHAWK_DIFF_BASE", "origin/main")
+	_, ship := runMCV(t, mcvCfg(dispatch, `echo "base=${FISHHAWK_DIFF_BASE-unset}"`),
+		mergeCandidateVerifyRequest{Branch: "a", ExpectedHeadSHA: tipA, Cause: "base_advance"})
+	if ship.MergeCandidateResult != mergeCandidatePassed || !strings.Contains(ship.MergeCandidateOutputTail, "base=unset") {
+		t.Errorf("result = %q, tail = %q; want passed with base=unset", ship.MergeCandidateResult, ship.MergeCandidateOutputTail)
+	}
+	if ship.MergeCandidateCandidateID != "" || ship.MergeCandidateDiffBaseSHA != "" {
+		t.Errorf("depth-1 report anchors = %q/%q, want none", ship.MergeCandidateCandidateID, ship.MergeCandidateDiffBaseSHA)
+	}
+}
+
+// TestMergeCandidateVerify_TrainDiffBaseUnavailable is control 7: a diff base
+// present nowhere reports not_executed diff_base_fetch_failed with ZERO verify
+// calls. With the error return deleted the ancestry check still blocks the
+// gate, so the RED lands on the REASON (diff_base_not_ancestor).
+func TestMergeCandidateVerify_TrainDiffBaseUnavailable(t *testing.T) {
+	dispatch, _, _, tipCombined := mcvRepo(t)
+	verify := withMCVVerifyCounter(t)
+	const absent = "0123456789abcdef0123456789abcdef01234567"
+	_, ship := runMCV(t, mcvCfg(dispatch, "echo ran"), mcvTrainReq(tipCombined, absent))
+	if ship.MergeCandidateResult != mergeCandidateNotExecuted || !strings.HasPrefix(ship.MergeCandidateReason, mcReasonDiffBaseFetchFailed+":") {
+		t.Errorf("result/reason = %q/%q, want not_executed/diff_base_fetch_failed", ship.MergeCandidateResult, ship.MergeCandidateReason)
+	}
+	if verify.calls != 0 {
+		t.Errorf("verify calls = %d, want 0", verify.calls)
+	}
+}
+
+// TestMergeCandidateVerify_TrainDiffBaseNotAncestor is control 8: a diff base
+// present but not an ancestor of the tip, the tip itself, or an ancestry
+// probe error reports not_executed diff_base_not_ancestor with ZERO verify
+// calls.
+func TestMergeCandidateVerify_TrainDiffBaseNotAncestor(t *testing.T) {
+	dispatch, _, _, tipCombined := mcvRepo(t)
+	tree := crGitOut(t, dispatch, "rev-parse", "main^{tree}")
+	orphan := crGitOut(t, dispatch, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit-tree", tree, "-m", "orphan")
+	cases := map[string]struct {
+		base     string
+		probeErr bool
+	}{
+		"present but not an ancestor": {orphan, false},
+		"the tip itself":              {tipCombined, false},
+		"ancestry probe error":        {orphan, true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if tc.probeErr {
+				orig := mergeCandidateIsAncestor
+				mergeCandidateIsAncestor = func(context.Context, string, string, string) (bool, error) {
+					return true, errors.New("probe exploded")
+				}
+				t.Cleanup(func() { mergeCandidateIsAncestor = orig })
+			}
+			verify := withMCVVerifyCounter(t)
+			_, ship := runMCV(t, mcvCfg(dispatch, "echo ran"), mcvTrainReq(tipCombined, tc.base))
+			if ship.MergeCandidateResult != mergeCandidateNotExecuted || !strings.HasPrefix(ship.MergeCandidateReason, mcReasonDiffBaseNotAncestor+":") {
+				t.Errorf("result/reason = %q/%q, want not_executed/diff_base_not_ancestor", ship.MergeCandidateResult, ship.MergeCandidateReason)
+			}
+			if verify.calls != 0 {
+				t.Errorf("verify calls = %d, want 0", verify.calls)
+			}
+		})
+	}
+}
+
+// TestMergeCandidateVerify_TrainReportCarriesBothAnchors is control 10: every
+// report of a train pass (passed through the real gate, failed through the
+// seam, not_executed head_moved) ships both anchors.
+func TestMergeCandidateVerify_TrainReportCarriesBothAnchors(t *testing.T) {
+	dispatch, tipA, tipB, tipCombined := mcvRepo(t)
+	cases := map[string]struct {
+		req        mergeCandidateVerifyRequest
+		seamFailed bool
+		want       string
+	}{
+		"passed":                  {mcvTrainReq(tipCombined, tipB), false, mergeCandidatePassed},
+		"failed":                  {mcvTrainReq(tipCombined, tipB), true, mergeCandidateFailed},
+		"not_executed head_moved": {mcvTrainReq(tipA, tipB), false, mergeCandidateNotExecuted},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if tc.seamFailed {
+				withMCVVerifyOutput(t, "--- FAIL: TestX\nFAIL\n", "failed")
+			}
+			_, ship := runMCV(t, mcvCfg(dispatch, "echo ok"), tc.req)
+			if ship.MergeCandidateResult != tc.want {
+				t.Fatalf("result = %q (%s), want %q", ship.MergeCandidateResult, ship.MergeCandidateReason, tc.want)
+			}
+			if ship.MergeCandidateCandidateID != mcvTrainCandidateID || ship.MergeCandidateDiffBaseSHA != tipB {
+				t.Errorf("report anchors = %q/%q, want %q/%q", ship.MergeCandidateCandidateID, ship.MergeCandidateDiffBaseSHA, mcvTrainCandidateID, tipB)
+			}
+		})
+	}
 }

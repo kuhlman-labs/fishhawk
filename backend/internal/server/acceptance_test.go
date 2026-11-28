@@ -4778,6 +4778,22 @@ func TestShipAcceptance_ReplayHeaderCopiedVerbatim(t *testing.T) {
 	if len(acc.Replay.Scenarios) != acc.Replay.Served {
 		t.Errorf("golden has %d replay.scenarios entries but served=%d", len(acc.Replay.Scenarios), acc.Replay.Served)
 	}
+	// Row coverage (#5115): the golden's one served scenario has exactly one
+	// row, so coverage is complete and every list is PRESENT as an empty array
+	// (never null, never absent).
+	if replay["coverage_mismatch"] != false || replay["unattributed_served_count"] != float64(0) {
+		t.Errorf("coverage_mismatch = %v unattributed_served_count = %v, want false and 0 (complete golden)", replay["coverage_mismatch"], replay["unattributed_served_count"])
+	}
+	for _, k := range []string{"scenarios_unreported", "scenarios_duplicated", "scenarios_unexpected"} {
+		v, present := replay[k]
+		list, isList := v.([]any)
+		if !present || !isList || len(list) != 0 {
+			t.Errorf("replay.%s = %#v (present=%v), want a present empty array", k, v, present)
+		}
+		if replay[k+"_total"] != float64(0) {
+			t.Errorf("replay.%s_total = %v, want 0", k, replay[k+"_total"])
+		}
+	}
 }
 
 // TestShipAcceptance_AbsentReplay_RecordsNull: a body with no runner replay
@@ -4911,6 +4927,225 @@ func TestShipAcceptance_ScenarioUndecidableDoesNotClampRun(t *testing.T) {
 	replay, _ := payload["replay"].(map[string]any)
 	if replay["scenarios_skipped"] != float64(1) || replay["served_mismatch"] != true {
 		t.Errorf("replay = %v, want scenarios_skipped 1 and served_mismatch true (served 1, zero entries)", replay)
+	}
+	// Row coverage (#5115): with zero attribution entries the row is not a
+	// served id, and the one served scenario is unidentified.
+	if got := stringList(t, replay["scenarios_unexpected"]); !reflect.DeepEqual(got, []string{"scenario:issue-1/x"}) {
+		t.Errorf("scenarios_unexpected = %v, want [scenario:issue-1/x]", got)
+	}
+	if replay["coverage_mismatch"] != true || replay["unattributed_served_count"] != float64(1) {
+		t.Errorf("coverage_mismatch = %v unattributed_served_count = %v, want true and 1", replay["coverage_mismatch"], replay["unattributed_served_count"])
+	}
+}
+
+// replayCoverageFixture is one case of the SHARED replay-coverage golden
+// testdata/wire/acceptance_replay_coverage.json (#5115). The runner's
+// TestReconcileRows_SharedFixture reads the same bytes, so the two
+// reconcilers cannot drift.
+type replayCoverageFixture struct {
+	Name                    string   `json:"name"`
+	ServedCount             int      `json:"served_count"`
+	Served                  []string `json:"served"`
+	RowIDs                  []string `json:"row_ids"`
+	Unreported              []string `json:"unreported"`
+	Duplicated              []string `json:"duplicated"`
+	Unexpected              []string `json:"unexpected"`
+	UnattributedServedCount int      `json:"unattributed_served_count"`
+	Complete                bool     `json:"complete"`
+}
+
+// stringList converts a decoded JSON array to []string, failing on any other
+// shape (a null or absent key is NOT an empty list).
+func stringList(t *testing.T, v any) []string {
+	t.Helper()
+	arr, ok := v.([]any)
+	if !ok {
+		t.Fatalf("value %#v is not a JSON array", v)
+	}
+	out := make([]string, 0, len(arr))
+	for _, e := range arr {
+		s, ok := e.(string)
+		if !ok {
+			t.Fatalf("array element %#v is not a string", e)
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// TestReconcileReplayCoverage_SharedFixture pins reconcileReplayCoverage to the
+// shared golden: every list exactly (order included), the unattributed served
+// count, and mismatch() == !complete.
+func TestReconcileReplayCoverage_SharedFixture(t *testing.T) {
+	path := filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", "acceptance_replay_coverage.json")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read shared wire golden %s: %v", path, err)
+	}
+	var doc struct {
+		Cases []replayCoverageFixture `json:"cases"`
+	}
+	if err := json.Unmarshal(b, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Cases) == 0 {
+		t.Fatal("shared golden has no cases")
+	}
+	for _, tc := range doc.Cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			replay := &acceptanceReplay{Served: tc.ServedCount}
+			for _, id := range tc.Served {
+				replay.Scenarios = append(replay.Scenarios, acceptanceReplayedScenario{ScenarioID: id})
+			}
+			rows := make([]acceptanceCriterionResult, 0, len(tc.RowIDs))
+			for _, id := range tc.RowIDs {
+				rows = append(rows, acceptanceCriterionResult{ID: id, Result: acceptanceResultPassed})
+			}
+			got := reconcileReplayCoverage(replay, rows)
+			if !reflect.DeepEqual(got.unreported, tc.Unreported) {
+				t.Errorf("unreported = %#v, want %#v", got.unreported, tc.Unreported)
+			}
+			if !reflect.DeepEqual(got.duplicated, tc.Duplicated) {
+				t.Errorf("duplicated = %#v, want %#v", got.duplicated, tc.Duplicated)
+			}
+			if !reflect.DeepEqual(got.unexpected, tc.Unexpected) {
+				t.Errorf("unexpected = %#v, want %#v", got.unexpected, tc.Unexpected)
+			}
+			if got.unattributed != tc.UnattributedServedCount {
+				t.Errorf("unattributed = %d, want %d", got.unattributed, tc.UnattributedServedCount)
+			}
+			if got.mismatch() != !tc.Complete {
+				t.Errorf("mismatch() = %v, want %v", got.mismatch(), !tc.Complete)
+			}
+		})
+	}
+	// A nil replay yields three empty NON-nil lists.
+	nilCov := reconcileReplayCoverage(nil, []acceptanceCriterionResult{{ID: "scenario:issue-1/x", Result: acceptanceResultPassed}})
+	if nilCov.unreported == nil || nilCov.duplicated == nil || nilCov.unexpected == nil || nilCov.mismatch() {
+		t.Errorf("nil replay coverage = %#v, want empty non-nil lists and no mismatch", nilCov)
+	}
+}
+
+// TestShipAcceptance_ReplayCoverage drives the #5115 masking shapes through the
+// REAL handler: served 2 with two attribution entries, so served_mismatch is
+// false in every subtest, while the persisted row-coverage keys name the gap.
+// The verdict stays passed and criteria_total counts the criterion row only.
+func TestShipAcceptance_ReplayCoverage(t *testing.T) {
+	const a, b, c = "scenario:issue-5115/a", "scenario:issue-5115/b", "scenario:issue-5115/c"
+	for _, tc := range []struct {
+		name                               string
+		rows                               []string
+		unreported, duplicated, unexpected []string
+		mismatch                           bool
+	}{
+		{name: "one-missing", rows: []string{a}, unreported: []string{b}, duplicated: []string{}, unexpected: []string{}, mismatch: true},
+		{name: "duplicate-plus-missing-equal-counts", rows: []string{a, a}, unreported: []string{b}, duplicated: []string{a}, unexpected: []string{}, mismatch: true},
+		{name: "unexpected-id", rows: []string{a, b, c}, unreported: []string{}, duplicated: []string{}, unexpected: []string{c}, mismatch: true},
+		{name: "complete-set", rows: []string{a, b}, unreported: []string{}, duplicated: []string{}, unexpected: []string{}, mismatch: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			criteria := []map[string]any{{"id": "crit-a", "result": "passed"}}
+			for _, id := range tc.rows {
+				criteria = append(criteria, map[string]any{"id": id, "result": "passed"})
+			}
+			body, _ := json.Marshal(map[string]any{
+				"verdict": "passed", "criteria": criteria,
+				"replay": map[string]any{"cap": 25, "corpus_size": 2, "served": 2, "sampled_out": 0, "retired_excluded": 0, "seed": "s",
+					"scenarios": []map[string]any{{"scenario_id": a, "origin_issue": 5115, "origin_run_id": "r", "path": "p/a.yaml"}, {"scenario_id": b, "origin_issue": 5115, "origin_run_id": "r", "path": "p/b.yaml"}}},
+			})
+			payload, _, _ := shipReplayGolden(t, body)
+			replay, _ := payload["replay"].(map[string]any)
+			if replay == nil {
+				t.Fatalf("replay block absent: %v", payload)
+			}
+			if got := stringList(t, replay["scenarios_unreported"]); !reflect.DeepEqual(got, tc.unreported) {
+				t.Errorf("scenarios_unreported = %v, want %v", got, tc.unreported)
+			}
+			if got := stringList(t, replay["scenarios_duplicated"]); !reflect.DeepEqual(got, tc.duplicated) {
+				t.Errorf("scenarios_duplicated = %v, want %v", got, tc.duplicated)
+			}
+			if got := stringList(t, replay["scenarios_unexpected"]); !reflect.DeepEqual(got, tc.unexpected) {
+				t.Errorf("scenarios_unexpected = %v, want %v", got, tc.unexpected)
+			}
+			if replay["coverage_mismatch"] != tc.mismatch {
+				t.Errorf("coverage_mismatch = %v, want %v", replay["coverage_mismatch"], tc.mismatch)
+			}
+			// The #5115 masking shape: the header is self-consistent.
+			if replay["served_mismatch"] != false {
+				t.Errorf("served_mismatch = %v, want false (2 entries, served 2)", replay["served_mismatch"])
+			}
+			if replay["unattributed_served_count"] != float64(0) {
+				t.Errorf("unattributed_served_count = %v, want 0", replay["unattributed_served_count"])
+			}
+			if payload["verdict"] != "passed" {
+				t.Errorf("verdict = %v, want passed (coverage never moves the verdict)", payload["verdict"])
+			}
+			if payload["criteria_total"] != float64(1) {
+				t.Errorf("criteria_total = %v, want 1 (criterion rows only)", payload["criteria_total"])
+			}
+			if tc.name == "one-missing" && replay["scenarios_skipped"] != float64(0) {
+				t.Errorf("scenarios_skipped = %v, want 0 (a missing row is not a skip)", replay["scenarios_skipped"])
+			}
+		})
+	}
+}
+
+// TestShipAcceptance_ReplayCoverage_UnattributedServedCount (approval condition
+// GG5): served 2 with ONE attribution entry and one row for it. Every identity
+// list is empty, but one served scenario has no identity, so coverage_mismatch
+// is true and unattributed_served_count names the gap.
+func TestShipAcceptance_ReplayCoverage_UnattributedServedCount(t *testing.T) {
+	body := []byte(`{"verdict":"passed","criteria":[{"id":"crit-a","result":"passed"},{"id":"scenario:issue-5115/a","result":"passed"}],"replay":{"cap":25,"corpus_size":2,"served":2,"sampled_out":0,"retired_excluded":0,"seed":"s","scenarios":[{"scenario_id":"scenario:issue-5115/a","origin_issue":5115,"origin_run_id":"r","path":"p/a.yaml"}]}}`)
+	payload, _, _ := shipReplayGolden(t, body)
+	replay, _ := payload["replay"].(map[string]any)
+	for _, k := range []string{"scenarios_unreported", "scenarios_duplicated", "scenarios_unexpected"} {
+		if got := stringList(t, replay[k]); len(got) != 0 {
+			t.Errorf("replay.%s = %v, want []", k, got)
+		}
+	}
+	if replay["unattributed_served_count"] != float64(1) {
+		t.Errorf("unattributed_served_count = %v, want 1", replay["unattributed_served_count"])
+	}
+	if replay["coverage_mismatch"] != true {
+		t.Errorf("coverage_mismatch = %v, want true (served 2, one attributed)", replay["coverage_mismatch"])
+	}
+	if replay["served_mismatch"] != true || payload["verdict"] != "passed" {
+		t.Errorf("served_mismatch = %v verdict = %v, want true and passed", replay["served_mismatch"], payload["verdict"])
+	}
+}
+
+// TestShipAcceptance_ReplayCoverage_BoundedIDs: 150 distinct 300-byte unexpected
+// scenario ids record a list of 100 ids of at most 256 bytes, the pre-bound
+// total 150 (approval condition GG4: a clipped list is distinguishable from a
+// complete one), and coverage_mismatch true.
+func TestShipAcceptance_ReplayCoverage_BoundedIDs(t *testing.T) {
+	criteria := []map[string]any{{"id": "crit-a", "result": "passed"}}
+	for i := 0; i < 150; i++ {
+		id := fmt.Sprintf("scenario:issue-5115/%03d-", i)
+		id += strings.Repeat("x", 300-len(id))
+		criteria = append(criteria, map[string]any{"id": id, "result": "passed"})
+	}
+	body, _ := json.Marshal(map[string]any{
+		"verdict": "passed", "criteria": criteria,
+		"replay": map[string]any{"cap": 25, "corpus_size": 0, "served": 0, "sampled_out": 0, "retired_excluded": 0, "seed": "s", "scenarios": []any{}},
+	})
+	payload, _, _ := shipReplayGolden(t, body)
+	replay, _ := payload["replay"].(map[string]any)
+	got := stringList(t, replay["scenarios_unexpected"])
+	if len(got) != maxReplayCoverageIDs {
+		t.Errorf("len(scenarios_unexpected) = %d, want %d", len(got), maxReplayCoverageIDs)
+	}
+	for _, id := range got {
+		if len(id) > maxFailedScenarioIDBytes {
+			t.Errorf("recorded id is %d bytes, want <= %d", len(id), maxFailedScenarioIDBytes)
+			break
+		}
+	}
+	if replay["scenarios_unexpected_total"] != float64(150) {
+		t.Errorf("scenarios_unexpected_total = %v, want 150 (pre-bound length)", replay["scenarios_unexpected_total"])
+	}
+	if replay["coverage_mismatch"] != true {
+		t.Errorf("coverage_mismatch = %v, want true", replay["coverage_mismatch"])
 	}
 }
 

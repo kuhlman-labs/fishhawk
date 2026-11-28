@@ -606,6 +606,35 @@ func implParkRequireTriggerMirrorMatchesServer(t *testing.T) {
 			t.Errorf("%s blanked: ReapedLiveMergeCandidatePass = true, want false (the server would not serve this trigger)", name)
 		}
 	}
+	// ADR-150 D3 (#5647, approval condition 1): the train cause and its
+	// consistency rule. A fully populated train row parks; anchors under a
+	// depth-1 cause and a train row missing or malforming an anchor do not.
+	train := full(mergeCandidateCauseTrainCandidate)
+	train.CandidateID, train.DiffBaseSHA = "cand-5647", "3333333333333333333333333333333333333333"
+	if !train.populated() {
+		t.Fatal("PRECONDITION: server populated() = false for the fully populated train trigger")
+	}
+	if !read(train) {
+		t.Error("fully populated train trigger: ReapedLiveMergeCandidatePass = false, want true (the server serves it)")
+	}
+	for name, mutate := range map[string]func(*mergeCandidateVerifyTrigger){
+		"anchors under base_advance":  func(tr *mergeCandidateVerifyTrigger) { tr.Cause = mergeCandidateCauseBaseAdvance },
+		"candidate_id under fan_in":   func(tr *mergeCandidateVerifyTrigger) { tr.Cause, tr.DiffBaseSHA = mergeCandidateCauseFanIn, "" },
+		"train missing candidate_id":  func(tr *mergeCandidateVerifyTrigger) { tr.CandidateID = "" },
+		"train missing diff_base_sha": func(tr *mergeCandidateVerifyTrigger) { tr.DiffBaseSHA = "" },
+		"train abbreviated diff base": func(tr *mergeCandidateVerifyTrigger) { tr.DiffBaseSHA = tr.DiffBaseSHA[:7] },
+		"train uppercase diff base":   func(tr *mergeCandidateVerifyTrigger) { tr.DiffBaseSHA = strings.Repeat("A", 40) },
+		"train without either anchor": func(tr *mergeCandidateVerifyTrigger) { tr.CandidateID, tr.DiffBaseSHA = "", "" },
+	} {
+		tr := train
+		mutate(&tr)
+		if tr.populated() {
+			t.Fatalf("PRECONDITION: server populated() = true for %s", name)
+		}
+		if read(tr) {
+			t.Errorf("%s: ReapedLiveMergeCandidatePass = true, want false (the server would not serve this trigger)", name)
+		}
+	}
 }
 
 // --- #4816: sequence- and episode-faithful fakes (M1) -------------------------

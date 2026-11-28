@@ -3040,13 +3040,28 @@ func classifyAcceptanceFailure(acc acceptanceBody, criteria []plan.AcceptanceCri
 // block (E72.4 / #3328): nil (JSON null) when the body carried no runner
 // replay; otherwise the header fields copied VERBATIM from body.replay plus
 // scenarios_passed / scenarios_failed / scenarios_skipped (skipped +
-// undecidable) counted from the scenario rows, and served_mismatch:true when
-// the runner's attribution list length disagrees with its own served count.
+// undecidable) counted from the scenario rows, served_mismatch, and the
+// row-coverage keys reconcileReplayCoverage derives (#5115).
+//
+// served_mismatch is the runner HEADER self-consistency check: the
+// attribution list length against the runner's own served count. It is NOT
+// row coverage: a verdict that drops a served scenario row, or reports one row
+// twice while dropping another, leaves it false. coverage_mismatch is the
+// row-coverage signal. The scenarios_* tallies stay ROW counts, so an
+// unreported served scenario is in none of them: it is not a pass and not a
+// skip, and it never moves the verdict, the criterion tallies or triage.
+//
+// scenarios_unreported / scenarios_duplicated / scenarios_unexpected are
+// bounded by boundReplayCoverageIDs (always an array, never null);
+// scenarios_*_total carries each list's pre-bound length, so a clipped list is
+// distinguishable from a complete one. coverage_mismatch is computed ONCE on
+// the UNBOUNDED reconciliation, so truncation can never clear it.
 func acceptanceReplayPayload(acc acceptanceBody) map[string]any {
 	if acc.Replay == nil {
 		return nil
 	}
 	passed, failed, skipped, undecidable, _ := acceptanceCriteriaTally(acc.scenarioRows)
+	coverage := reconcileReplayCoverage(acc.Replay, acc.scenarioRows)
 	return map[string]any{
 		"cap":               acc.Replay.Cap,
 		"corpus_size":       acc.Replay.CorpusSize,
@@ -3057,8 +3072,111 @@ func acceptanceReplayPayload(acc acceptanceBody) map[string]any {
 		"scenarios_passed":  passed,
 		"scenarios_failed":  failed,
 		"scenarios_skipped": skipped + undecidable,
-		"served_mismatch":   len(acc.Replay.Scenarios) != acc.Replay.Served,
+		// Header self-consistency only (attribution length vs served count);
+		// NOT row coverage — see coverage_mismatch.
+		"served_mismatch":            len(acc.Replay.Scenarios) != acc.Replay.Served,
+		"scenarios_unreported":       boundReplayCoverageIDs(coverage.unreported),
+		"scenarios_duplicated":       boundReplayCoverageIDs(coverage.duplicated),
+		"scenarios_unexpected":       boundReplayCoverageIDs(coverage.unexpected),
+		"scenarios_unreported_total": len(coverage.unreported),
+		"scenarios_duplicated_total": len(coverage.duplicated),
+		"scenarios_unexpected_total": len(coverage.unexpected),
+		"unattributed_served_count":  coverage.unattributed,
+		"coverage_mismatch":          coverage.mismatch(),
 	}
+}
+
+// replayCoverage is the identity reconciliation of the runner's served
+// scenarios against the verdict's scenario: rows (#5115). The runner twin is
+// scenario.ReconcileRows; both are pinned to
+// testdata/wire/acceptance_replay_coverage.json.
+//
+//   - unreported: each DISTINCT served attribution id with no row, in
+//     attribution order.
+//   - duplicated: each scenario: row id reported more than once, once, in
+//     first-occurrence order, whether or not it was served.
+//   - unexpected: each scenario: row id that was not served, once, in
+//     first-occurrence order.
+//   - unattributed: replay.served minus the number of DISTINCT attributed
+//     ids, floored at 0 — served scenarios the runner counted but did not
+//     identify, so no row can be matched to them (approval condition GG5).
+type replayCoverage struct {
+	unreported, duplicated, unexpected []string
+	unattributed                       int
+}
+
+// mismatch reports whether the reconciliation found any gap.
+func (c replayCoverage) mismatch() bool {
+	return len(c.unreported) > 0 || len(c.duplicated) > 0 || len(c.unexpected) > 0 || c.unattributed > 0
+}
+
+// reconcileReplayCoverage compares the served attribution ids
+// (replay.scenarios[].scenario_id) and the served count with the
+// scenario:-prefixed verdict row ids. Criterion rows are ignored. Pure and
+// unbounded; a nil replay returns empty non-nil lists.
+func reconcileReplayCoverage(replay *acceptanceReplay, rows []acceptanceCriterionResult) replayCoverage {
+	cov := replayCoverage{unreported: []string{}, duplicated: []string{}, unexpected: []string{}}
+	if replay == nil {
+		return cov
+	}
+	reported := map[string]int{}
+	for _, r := range rows {
+		if isScenarioRow(r.ID) {
+			reported[r.ID]++
+		}
+	}
+	served := map[string]bool{}
+	for _, e := range replay.Scenarios {
+		id := e.ScenarioID
+		if served[id] {
+			continue
+		}
+		served[id] = true
+		if reported[id] == 0 {
+			cov.unreported = append(cov.unreported, id)
+		}
+	}
+	if gap := replay.Served - len(served); gap > 0 {
+		cov.unattributed = gap
+	}
+	listed := map[string]bool{}
+	for _, r := range rows {
+		id := r.ID
+		if !isScenarioRow(id) || listed[id] {
+			continue
+		}
+		listed[id] = true
+		if reported[id] > 1 {
+			cov.duplicated = append(cov.duplicated, id)
+		}
+		if !served[id] {
+			cov.unexpected = append(cov.unexpected, id)
+		}
+	}
+	return cov
+}
+
+// maxReplayCoverageIDs bounds each scenarios_unreported / _duplicated /
+// _unexpected list recorded on acceptance_outcome_recorded.replay (#5115).
+// Unexpected and duplicated ids are agent-authored row ids, so the bound keeps
+// a malformed verdict from inflating the chained audit payload (the #4873
+// approval-condition-3 precedent). Served defaults to a cap of 25, so only a
+// pathological row set reaches it; the pre-bound length is recorded on
+// scenarios_*_total.
+const maxReplayCoverageIDs = 100
+
+// boundReplayCoverageIDs keeps at most maxReplayCoverageIDs ids, each truncated
+// by truncateScenarioID, and returns a non-nil empty slice for an empty input
+// so the key marshals as [] and never null.
+func boundReplayCoverageIDs(ids []string) []string {
+	if len(ids) > maxReplayCoverageIDs {
+		ids = ids[:maxReplayCoverageIDs]
+	}
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, truncateScenarioID(id))
+	}
+	return out
 }
 
 // recordAcceptanceScenarioRegressions appends one acceptance_scenario_regression
@@ -3190,16 +3308,23 @@ func boundFailedScenarioIDs(ids []string, replay *acceptanceReplay) []string {
 	}
 	out := make([]string, 0, len(ids))
 	for _, id := range ids {
-		if len(id) > maxFailedScenarioIDBytes {
-			cut := maxFailedScenarioIDBytes
-			for cut > 0 && !utf8.RuneStart(id[cut]) {
-				cut--
-			}
-			id = id[:cut]
-		}
-		out = append(out, id)
+		out = append(out, truncateScenarioID(id))
 	}
 	return out
+}
+
+// truncateScenarioID truncates a recorded scenario id to
+// maxFailedScenarioIDBytes on a UTF-8 rune boundary (#4873 approval condition
+// 3); shorter ids pass through unchanged.
+func truncateScenarioID(id string) string {
+	if len(id) > maxFailedScenarioIDBytes {
+		cut := maxFailedScenarioIDBytes
+		for cut > 0 && !utf8.RuneStart(id[cut]) {
+			cut--
+		}
+		id = id[:cut]
+	}
+	return id
 }
 
 // allSkipsCarryExpectationBasis reports whether every skipped criterion in the

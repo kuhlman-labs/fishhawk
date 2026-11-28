@@ -1,0 +1,14 @@
+id: scenario:issue-5115/missing-served-scenario-named-by-identity
+statement: When a verdict whose replay object serves two scenarios reports a row for only one of them, the persisted acceptance_outcome_recorded entry's replay block names the missing scenario id in scenarios_unreported and carries coverage_mismatch true, while served_mismatch stays false. The missing scenario is not counted in scenarios_skipped or scenarios_passed, and the recorded verdict and criterion tallies are the same as for the criterion rows alone.
+verify_hint: 'Materialize the acceptance-dispatched dev fixture (POST /v0/dev/fixtures {"scenario":"acceptance-dispatched"}). Mint a key with POST /v0/runs/{run_id}/signing-key and sign the raw body with POST /v0/dev/sign. Ship POST /v0/runs/{run_id}/acceptance?stage_id=<acceptance stage> with verdict passed, rows run-readable passed, stages-listed passed and scenario:issue-5115/a passed, and replay {cap 25, corpus_size 2, served 2, sampled_out 0, retired_excluded 0, seed <run_id>, scenarios [scenario:issue-5115/a, scenario:issue-5115/b] each with origin_issue 5115, origin_run_id and path}. Then GET /v0/runs/{run_id}/audit and read the acceptance_outcome_recorded entry: replay.scenarios_unreported == [scenario:issue-5115/b], replay.coverage_mismatch true, replay.served_mismatch false, replay.scenarios_skipped 0, verdict passed, criteria_total 2.'
+steps: 'POST http://localhost:8090/v0/dev/fixtures {"scenario":"acceptance-dispatched"}; read run_id and stages.acceptance. POST /v0/runs/{run}/signing-key {}. Built the verdict body: verdict passed; criteria run-readable passed, stages-listed passed and scenario:issue-5115/a passed; replay {cap 25, corpus_size 2, served 2, sampled_out 0, retired_excluded 0, seed <run_id>, scenarios [scenario:issue-5115/a, scenario:issue-5115/b], each with origin_issue 5115, origin_run_id <run_id> and a path}. Signed the raw bytes with POST /v0/dev/sign (X-Fishhawk-Dev-Private-Key). POST /v0/runs/{run}/acceptance?stage_id={acceptance} with X-Fishhawk-Signature returned 201. Then GET /v0/runs/{run}/audit?category=acceptance_outcome_recorded.'
+assertions:
+    expected: scenarios_unreported == [b], coverage_mismatch true, served_mismatch false, scenarios_skipped 0, verdict passed, criteria_total 2
+    observed_at_record: 'run bd2d28b6-…: replay.scenarios_unreported [scenario:issue-5115/b] (total 1), coverage_mismatch true, served_mismatch false, scenarios_passed 1, scenarios_skipped 0, scenarios_duplicated [], scenarios_unexpected []. verdict passed, outcome accepted, criteria_total 2, criteria_passed 2.'
+    repro_handle: python3 -I /tmp/fhv/s/ship.py missing
+origin:
+    issue: 5115
+    pr: 5678
+    run_id: 587d9fc4-7780-4fc3-ba96-427cae2a279e
+    head_sha: 8a6b1482edbd8e7400a70aaf122683534aa239b9
+    recorded_at: 2026-11-28T21:40:23Z

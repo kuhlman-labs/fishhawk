@@ -1,0 +1,304 @@
+{
+  "_comment": "Shared replay-coverage contract (#5115). Read by backend/internal/server TestReconcileReplayCoverage_SharedFixture (reconcileReplayCoverage) and runner/internal/scenario TestReconcileRows_SharedFixture (ReconcileRows). served is the runner attribution list (replay.scenarios[].scenario_id), served_count is replay.served, row_ids are the verdict row ids in order. unreported: distinct served ids with no row, attribution order. duplicated: each scenario: row id reported more than once, first-occurrence order. unexpected: each scenario: row id not served, first-occurrence order. unattributed_served_count: served_count minus the DISTINCT attributed ids, floored at 0. Criterion rows (no scenario: prefix) never appear in any list.",
+  "cases": [
+    {
+      "name": "complete-positive-set",
+      "served_count": 2,
+      "served": [
+        "scenario:issue-5115/a",
+        "scenario:issue-5115/b"
+      ],
+      "row_ids": [
+        "crit-a",
+        "scenario:issue-5115/a",
+        "scenario:issue-5115/b"
+      ],
+      "unreported": [],
+      "duplicated": [],
+      "unexpected": [],
+      "unattributed_served_count": 0,
+      "complete": true
+    },
+    {
+      "name": "one-missing-result",
+      "served_count": 2,
+      "served": [
+        "scenario:issue-5115/a",
+        "scenario:issue-5115/b"
+      ],
+      "row_ids": [
+        "crit-a",
+        "scenario:issue-5115/a"
+      ],
+      "unreported": [
+        "scenario:issue-5115/b"
+      ],
+      "duplicated": [],
+      "unexpected": [],
+      "unattributed_served_count": 0,
+      "complete": false
+    },
+    {
+      "name": "duplicate-plus-missing-equal-counts",
+      "served_count": 2,
+      "served": [
+        "scenario:issue-5115/a",
+        "scenario:issue-5115/b"
+      ],
+      "row_ids": [
+        "scenario:issue-5115/a",
+        "scenario:issue-5115/a"
+      ],
+      "unreported": [
+        "scenario:issue-5115/b"
+      ],
+      "duplicated": [
+        "scenario:issue-5115/a"
+      ],
+      "unexpected": [],
+      "unattributed_served_count": 0,
+      "complete": false
+    },
+    {
+      "name": "unexpected-id",
+      "served_count": 2,
+      "served": [
+        "scenario:issue-5115/a",
+        "scenario:issue-5115/b"
+      ],
+      "row_ids": [
+        "scenario:issue-5115/a",
+        "scenario:issue-5115/b",
+        "scenario:issue-5115/c"
+      ],
+      "unreported": [],
+      "duplicated": [],
+      "unexpected": [
+        "scenario:issue-5115/c"
+      ],
+      "unattributed_served_count": 0,
+      "complete": false
+    },
+    {
+      "name": "unexpected-replaces-missing-equal-counts",
+      "served_count": 2,
+      "served": [
+        "scenario:issue-5115/a",
+        "scenario:issue-5115/b"
+      ],
+      "row_ids": [
+        "scenario:issue-5115/a",
+        "scenario:issue-5115/c"
+      ],
+      "unreported": [
+        "scenario:issue-5115/b"
+      ],
+      "duplicated": [],
+      "unexpected": [
+        "scenario:issue-5115/c"
+      ],
+      "unattributed_served_count": 0,
+      "complete": false
+    },
+    {
+      "name": "criterion-rows-ignored",
+      "served_count": 0,
+      "served": [],
+      "row_ids": [
+        "crit-a",
+        "crit-b"
+      ],
+      "unreported": [],
+      "duplicated": [],
+      "unexpected": [],
+      "unattributed_served_count": 0,
+      "complete": true
+    },
+    {
+      "name": "issue-5115-shape",
+      "served_count": 25,
+      "served": [
+        "scenario:issue-5115/s01",
+        "scenario:issue-5115/s02",
+        "scenario:issue-5115/s03",
+        "scenario:issue-5115/s04",
+        "scenario:issue-5115/s05",
+        "scenario:issue-5115/s06",
+        "scenario:issue-5115/s07",
+        "scenario:issue-5115/s08",
+        "scenario:issue-5115/s09",
+        "scenario:issue-5115/s10",
+        "scenario:issue-5115/s11",
+        "scenario:issue-5115/s12",
+        "scenario:issue-5115/s13",
+        "scenario:issue-5115/s14",
+        "scenario:issue-5115/s15",
+        "scenario:issue-5115/s16",
+        "scenario:issue-5115/s17",
+        "scenario:issue-5115/s18",
+        "scenario:issue-5115/s19",
+        "scenario:issue-5115/s20",
+        "scenario:issue-5115/s21",
+        "scenario:issue-5115/s22",
+        "scenario:issue-5115/s23",
+        "scenario:issue-5115/s24",
+        "scenario:issue-5115/s25"
+      ],
+      "row_ids": [
+        "crit-a",
+        "scenario:issue-5115/s01",
+        "scenario:issue-5115/s02",
+        "scenario:issue-5115/s03",
+        "scenario:issue-5115/s04",
+        "scenario:issue-5115/s05",
+        "scenario:issue-5115/s06",
+        "scenario:issue-5115/s07",
+        "scenario:issue-5115/s08",
+        "scenario:issue-5115/s09",
+        "scenario:issue-5115/s10",
+        "scenario:issue-5115/s11",
+        "scenario:issue-5115/s12",
+        "scenario:issue-5115/s14",
+        "scenario:issue-5115/s15",
+        "scenario:issue-5115/s16",
+        "scenario:issue-5115/s17",
+        "scenario:issue-5115/s18",
+        "scenario:issue-5115/s19",
+        "scenario:issue-5115/s20",
+        "scenario:issue-5115/s21",
+        "scenario:issue-5115/s22",
+        "scenario:issue-5115/s23",
+        "scenario:issue-5115/s24",
+        "scenario:issue-5115/s25"
+      ],
+      "unreported": [
+        "scenario:issue-5115/s13"
+      ],
+      "duplicated": [],
+      "unexpected": [],
+      "unattributed_served_count": 0,
+      "complete": false
+    },
+    {
+      "name": "repeated-served-ids-unreported-once",
+      "served_count": 2,
+      "served": [
+        "scenario:issue-5115/b",
+        "scenario:issue-5115/a",
+        "scenario:issue-5115/b"
+      ],
+      "row_ids": [
+        "scenario:issue-5115/a"
+      ],
+      "unreported": [
+        "scenario:issue-5115/b"
+      ],
+      "duplicated": [],
+      "unexpected": [],
+      "unattributed_served_count": 0,
+      "complete": false
+    },
+    {
+      "name": "repeated-unexpected-ids-listed-once",
+      "served_count": 1,
+      "served": [
+        "scenario:issue-5115/a"
+      ],
+      "row_ids": [
+        "scenario:issue-5115/a",
+        "scenario:issue-5115/d",
+        "scenario:issue-5115/c",
+        "scenario:issue-5115/d",
+        "scenario:issue-5115/c",
+        "scenario:issue-5115/d"
+      ],
+      "unreported": [],
+      "duplicated": [
+        "scenario:issue-5115/d",
+        "scenario:issue-5115/c"
+      ],
+      "unexpected": [
+        "scenario:issue-5115/d",
+        "scenario:issue-5115/c"
+      ],
+      "unattributed_served_count": 0,
+      "complete": false
+    },
+    {
+      "name": "duplicated-first-occurrence-order",
+      "served_count": 3,
+      "served": [
+        "scenario:issue-5115/a",
+        "scenario:issue-5115/b",
+        "scenario:issue-5115/c"
+      ],
+      "row_ids": [
+        "scenario:issue-5115/a",
+        "scenario:issue-5115/b",
+        "scenario:issue-5115/c",
+        "scenario:issue-5115/c",
+        "scenario:issue-5115/b",
+        "scenario:issue-5115/a"
+      ],
+      "unreported": [],
+      "duplicated": [
+        "scenario:issue-5115/a",
+        "scenario:issue-5115/b",
+        "scenario:issue-5115/c"
+      ],
+      "unexpected": [],
+      "unattributed_served_count": 0,
+      "complete": false
+    },
+    {
+      "name": "served-count-exceeds-attribution",
+      "served_count": 2,
+      "served": [
+        "scenario:issue-5115/a"
+      ],
+      "row_ids": [
+        "scenario:issue-5115/a"
+      ],
+      "unreported": [],
+      "duplicated": [],
+      "unexpected": [],
+      "unattributed_served_count": 1,
+      "complete": false
+    },
+    {
+      "name": "served-count-exceeds-distinct-attribution",
+      "served_count": 3,
+      "served": [
+        "scenario:issue-5115/a",
+        "scenario:issue-5115/b",
+        "scenario:issue-5115/a"
+      ],
+      "row_ids": [
+        "scenario:issue-5115/a",
+        "scenario:issue-5115/b"
+      ],
+      "unreported": [],
+      "duplicated": [],
+      "unexpected": [],
+      "unattributed_served_count": 1,
+      "complete": false
+    },
+    {
+      "name": "served-count-below-attribution",
+      "served_count": 1,
+      "served": [
+        "scenario:issue-5115/a",
+        "scenario:issue-5115/b"
+      ],
+      "row_ids": [
+        "scenario:issue-5115/a",
+        "scenario:issue-5115/b"
+      ],
+      "unreported": [],
+      "duplicated": [],
+      "unexpected": [],
+      "unattributed_served_count": 0,
+      "complete": true
+    }
+  ]
+}
