@@ -593,6 +593,73 @@ func Entries(chosen []Scenario) []ReplayedScenario {
 	return out
 }
 
+// Coverage is the identity reconciliation of a served ReplaySet against the
+// verdict's scenario: row ids (#5115). It is NOT a wire type (no json tags):
+// the runner logs it on acceptance_replay_coverage, and the backend derives the
+// recorded keys itself with its twin reconcileReplayCoverage
+// (backend/internal/server/acceptance.go). Both are pinned to the shared
+// golden testdata/wire/acceptance_replay_coverage.json.
+//
+//   - Unreported: each DISTINCT served attribution id with no row, in
+//     attribution order.
+//   - Duplicated: each scenario: row id reported more than once, once, in
+//     first-occurrence order, whether or not it was served.
+//   - Unexpected: each scenario: row id that was not served, once, in
+//     first-occurrence order.
+//   - Unattributed: set.Served minus the number of DISTINCT attributed ids,
+//     floored at 0 (served scenarios with no identity to match a row to).
+type Coverage struct {
+	Unreported, Duplicated, Unexpected []string
+	Unattributed                       int
+}
+
+// Complete reports whether every served scenario has exactly one row and no
+// row names an unserved scenario.
+func (c Coverage) Complete() bool {
+	return len(c.Unreported) == 0 && len(c.Duplicated) == 0 && len(c.Unexpected) == 0 && c.Unattributed == 0
+}
+
+// ReconcileRows compares set's served attribution ids and served count with
+// the IDPrefix-carrying verdict row ids. Criterion row ids are ignored. Pure
+// and unbounded; every list is non-nil.
+func ReconcileRows(set ReplaySet, rowIDs []string) Coverage {
+	cov := Coverage{Unreported: []string{}, Duplicated: []string{}, Unexpected: []string{}}
+	reported := map[string]int{}
+	for _, id := range rowIDs {
+		if strings.HasPrefix(id, IDPrefix) {
+			reported[id]++
+		}
+	}
+	served := map[string]bool{}
+	for _, e := range set.Scenarios {
+		id := e.ScenarioID
+		if served[id] {
+			continue
+		}
+		served[id] = true
+		if reported[id] == 0 {
+			cov.Unreported = append(cov.Unreported, id)
+		}
+	}
+	if gap := set.Served - len(served); gap > 0 {
+		cov.Unattributed = gap
+	}
+	listed := map[string]bool{}
+	for _, id := range rowIDs {
+		if !strings.HasPrefix(id, IDPrefix) || listed[id] {
+			continue
+		}
+		listed[id] = true
+		if reported[id] > 1 {
+			cov.Duplicated = append(cov.Duplicated, id)
+		}
+		if !served[id] {
+			cov.Unexpected = append(cov.Unexpected, id)
+		}
+	}
+	return cov
+}
+
 // Compose emits one Scenario per DRIVABLE criterion whose verdict row PASSED,
 // keyed `scenario:issue-<origin.Issue>/<criterion-id>`. A skip_expected
 // criterion, a criterion with no row, and a row that did not pass are all

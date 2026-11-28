@@ -163,6 +163,23 @@ back-reference to another listed scenario, because a re-record rewrites the
 referenced file and the referent disappears (#3412) — the source-side half of
 the same fix `Amend` protects the corpus from structurally.
 
+## Row coverage — `ReconcileRows(set, rowIDs)`
+
+`ReconcileRows` reconciles a served `ReplaySet` against the verdict's row ids
+BY IDENTITY (#5115) and returns a `Coverage` (no json tags — not a wire type):
+`Unreported` (each DISTINCT served `scenario_id` with no row, attribution
+order), `Duplicated` (each `IDPrefix` row id reported more than once, once,
+first-occurrence order, served or not), `Unexpected` (each `IDPrefix` row id
+not served, once, first-occurrence order) and `Unattributed` (`Served` minus
+the distinct attributed ids, floored at 0). Criterion row ids are ignored;
+every list is non-nil; `Complete()` is true only when all four are empty/zero.
+It is pure and unbounded. The backend twin is `reconcileReplayCoverage`
+(`backend/internal/server/acceptance.go`); both are pinned to the shared golden
+`testdata/wire/acceptance_replay_coverage.json` by
+`TestReconcileRows_SharedFixture` here and
+`TestReconcileReplayCoverage_SharedFixture` there. The runner consumer is
+`emitAcceptanceReplayCoverage` (`runner/cmd/fishhawk-runner/acceptancepersist.go`).
+
 ## Wire types (CROSS-MODULE WIRE CONTRACT)
 
 Three structs carry the marker; their backend twins and the
