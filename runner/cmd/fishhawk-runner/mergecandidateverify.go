@@ -14,6 +14,13 @@ package main
 // The pass is routed in run() BEFORE the lineage-worktree block and before
 // pinBase, so #3973's declared-base seeding and cfg.pinnedBaseSHA are never
 // reached from it, and CommitAndPush is never called.
+//
+// A TRAIN candidate pass (ADR-150 D3, #5647; cause train_candidate) also
+// carries the candidate identity and the diff base C(k-1). The runner accepts
+// it only fully populated (train_request_incomplete otherwise), ensures the
+// diff base is present (fetching it by SHA) and a proper ancestor of the tip,
+// injects FISHHAWK_DIFF_BASE=<diff_base_sha> into the gate AFTER the
+// default-deny env sanitization, and ships both anchors on every report.
 
 import (
 	"context"
@@ -29,10 +36,29 @@ import (
 // mergeCandidateVerifyRequest is the runner's view of the backend's verify-only
 // instruction. It exists only in the fully-populated form:
 // mergeCandidateVerifyFromPrompt returns nil for anything less.
+//
+// CandidateID and DiffBaseSHA are the train anchors (ADR-150 D3, #5647).
+// TrainIncomplete marks a pass served EITHER train anchor, or the
+// train_candidate cause, without BOTH: it is reported not_executed
+// (train_request_incomplete) and the verify command never runs.
 type mergeCandidateVerifyRequest struct {
 	Branch          string
 	ExpectedHeadSHA string
 	Cause           string
+	CandidateID     string
+	DiffBaseSHA     string
+	TrainIncomplete bool
+}
+
+// mergeCandidateCauseTrainCandidate is the train pass cause. It mirrors the
+// backend's mergeCandidateCauseTrainCandidate
+// (backend/internal/server/merge_candidate_verify.go).
+const mergeCandidateCauseTrainCandidate = "train_candidate"
+
+// isTrain reports whether the request is a train candidate pass: the
+// train_candidate cause, or any train anchor served.
+func (r mergeCandidateVerifyRequest) isTrain() bool {
+	return r.Cause == mergeCandidateCauseTrainCandidate || r.CandidateID != "" || r.DiffBaseSHA != "" || r.TrainIncomplete
 }
 
 // mergeCandidateVerifyFromPrompt reads the instruction off a fetched prompt,
@@ -49,11 +75,22 @@ func mergeCandidateVerifyFromPrompt(got *upload.FetchedPrompt) *mergeCandidateVe
 		got.MergeCandidateVerifyCause == "" {
 		return nil
 	}
-	return &mergeCandidateVerifyRequest{
+	req := &mergeCandidateVerifyRequest{
 		Branch:          got.MergeCandidateVerifyBranch,
 		ExpectedHeadSHA: got.MergeCandidateVerifyExpectedHeadSHA,
 		Cause:           got.MergeCandidateVerifyCause,
 	}
+	// TRAIN ANCHORS (ADR-150 D3, #5647). A train pass is run only FULLY
+	// populated: the train_candidate cause, or either anchor served, without
+	// BOTH anchors is TrainIncomplete, so the pass reports not_executed
+	// (train_request_incomplete) and never measures against a guessed base.
+	if got.MergeCandidateVerifyCause == mergeCandidateCauseTrainCandidate ||
+		got.MergeCandidateVerifyCandidateID != "" || got.MergeCandidateVerifyDiffBaseSHA != "" {
+		req.CandidateID = got.MergeCandidateVerifyCandidateID
+		req.DiffBaseSHA = got.MergeCandidateVerifyDiffBaseSHA
+		req.TrainIncomplete = req.CandidateID == "" || req.DiffBaseSHA == ""
+	}
+	return req
 }
 
 // Result values the pass reports. They mirror the backend's closed set
@@ -83,7 +120,18 @@ const (
 	// 125/126/127 before the launch marker (#5408, ADR-102 A1), so the verify
 	// command never started.
 	mcReasonGateLaunchFailed = "verify_gate_launch_failed"
+	// Train pass refusals (ADR-150 D3, #5647): an incomplete train request,
+	// a diff base that could not be made present, and a diff base that is not
+	// a proper ancestor of the candidate tip. None runs the verify command.
+	mcReasonTrainRequestIncomplete = "train_request_incomplete"
+	mcReasonDiffBaseFetchFailed    = "diff_base_fetch_failed"
+	mcReasonDiffBaseNotAncestor    = "diff_base_not_ancestor"
 )
+
+// mergeCandidateDiffBaseEnv is the gate env key a train pass injects
+// (ADR-150 D3). It is on no gate allow-list, so the default-deny gate env
+// drops any ambient value and only this explicit injection reaches the gate.
+const mergeCandidateDiffBaseEnv = "FISHHAWK_DIFF_BASE"
 
 // mergeCandidateDefaultVerifyTimeout is the fallback when neither the operator
 // flag nor the spec resolved a verify timeout — the same 10m every other
@@ -105,9 +153,20 @@ var mergeCandidateReportTimeout = 2 * time.Minute
 var fetchMergeCandidateTip = gitops.FetchBaseTip
 
 // mergeCandidateVerifyFn is the committed-tree verify seam. Production is
-// runVerifyCommittedTree — the ADR-063 isolated gate — byte-identically; tests
-// wrap it to count invocations and to record the scope set it was handed.
-var mergeCandidateVerifyFn = runVerifyCommittedTree
+// runVerifyCommittedTreeEnv — the ADR-063 isolated gate — byte-identically;
+// tests wrap it to count invocations and to record the scope set it was
+// handed. extra is appended AFTER the gate's env sanitization: a train pass
+// passes FISHHAWK_DIFF_BASE=<diff_base_sha> (#5647), a depth-1 pass none.
+var mergeCandidateVerifyFn = runVerifyCommittedTreeEnv
+
+// ensureMergeCandidateDiffBase makes a train pass's diff base present in the
+// dispatch checkout, fetching it by SHA when absent (ADR-150 D3, #5647). A
+// package var so tests count calls and never fetch from the runner's own repo.
+var ensureMergeCandidateDiffBase = gitops.EnsureCommit
+
+// mergeCandidateIsAncestor is the train pass ancestry seam: production
+// gitIsAncestor (`git merge-base --is-ancestor`).
+var mergeCandidateIsAncestor = gitIsAncestor
 
 // mergeCandidateOutcome is the pass's report: the result, a reason for a
 // non-pass, the redacted, bounded output tail and — for a non-passed result —
@@ -131,6 +190,7 @@ func runMergeCandidateVerifyStage(ctx context.Context, cfg config, req mergeCand
 	client uploadClient, issued *upload.IssuedKey, logSink io.Writer) int {
 	logEvent(logSink, "merge_candidate_verify_started", map[string]string{
 		"branch": req.Branch, "expected_head_sha": req.ExpectedHeadSHA, "cause": req.Cause,
+		"candidate_id": req.CandidateID, "diff_base_sha": req.DiffBaseSHA,
 	})
 
 	res := mergeCandidateVerify(ctx, cfg, req, client, issued, logSink)
@@ -155,12 +215,17 @@ func runMergeCandidateVerifyStage(ctx context.Context, cfg config, req mergeCand
 		MergeCandidateOutputTail:     res.OutputTail,
 		MergeCandidateFailures:       res.Failures,
 		MergeCandidateFailureSummary: res.FailureSummary,
+		// ADR-150 D3 (#5647): a train pass ships BOTH anchors on EVERY report
+		// (passed, failed, not_executed); a depth-1 pass ships neither.
+		MergeCandidateCandidateID: req.CandidateID,
+		MergeCandidateDiffBaseSHA: req.DiffBaseSHA,
 	}); err != nil {
 		logEvent(logSink, "merge_candidate_verify_report_failed", map[string]string{"error": err.Error()})
 		return exitFailure
 	}
 	logEvent(logSink, "merge_candidate_verify_reported", map[string]string{
 		"branch": req.Branch, "head_sha": res.HeadSHA, "result": res.Result, "reason": res.Reason,
+		"candidate_id": req.CandidateID, "diff_base_sha": req.DiffBaseSHA,
 	})
 	return exitOK
 }
@@ -203,13 +268,43 @@ func mergeCandidateVerify(ctx context.Context, cfg config, req mergeCandidateVer
 			mcReasonHeadMoved, req.Branch, tip, req.ExpectedHeadSHA))
 	}
 
+	// TRAIN PASS (ADR-150 D3, #5647). An incomplete request never runs verify;
+	// the diff base must be present and a PROPER ancestor of the verified tip,
+	// so it resolves inside the gate clone (it is reachable from the published
+	// candidate tracking ref) and the gate never measures against a base the
+	// candidate does not contain. Each refusal is not_executed, never a verdict.
+	var extraEnv []string
+	if req.isTrain() {
+		if req.TrainIncomplete {
+			return notExecuted(fmt.Sprintf("%s: a train_candidate pass needs both candidate_id (%q) and diff_base_sha (%q); the verify command was not run",
+				mcReasonTrainRequestIncomplete, req.CandidateID, req.DiffBaseSHA))
+		}
+		if err := ensureMergeCandidateDiffBase(ctx, dispatchDir, gitops.DefaultRemote, req.DiffBaseSHA, token); err != nil {
+			detail, _ := redactString(mcReasonDiffBaseFetchFailed + ": diff base " + req.DiffBaseSHA + " of candidate " + req.CandidateID + ": " + err.Error())
+			return notExecuted(detail)
+		}
+		if req.DiffBaseSHA == tip {
+			return notExecuted(fmt.Sprintf("%s: diff base %s is the candidate tip itself, not a proper ancestor", mcReasonDiffBaseNotAncestor, req.DiffBaseSHA))
+		}
+		ok, err := mergeCandidateIsAncestor(ctx, dispatchDir, req.DiffBaseSHA, tip)
+		if err != nil || !ok {
+			detail := fmt.Sprintf("%s: diff base %s is not an ancestor of candidate tip %s", mcReasonDiffBaseNotAncestor, req.DiffBaseSHA, tip)
+			if err != nil {
+				detail, _ = redactString(detail + ": " + err.Error())
+			}
+			return notExecuted(detail)
+		}
+		extraEnv = []string{mergeCandidateDiffBaseEnv + "=" + req.DiffBaseSHA}
+	}
+
 	timeout := cfg.verifyTimeout
 	if timeout == 0 {
 		timeout = mergeCandidateDefaultVerifyTimeout
 	}
 	// FULL form: a nil scope set leaves FISHHAWK_VERIFY_PACKAGES absent. The
 	// merge candidate is the combined tree, so no package narrowing applies.
-	_, out, outcome, disp := mergeCandidateVerifyFn(ctx, cfg.verifyCmd, dispatchDir, tip, timeout, nil)
+	// A train pass adds the one FISHHAWK_DIFF_BASE entry, after sanitization.
+	_, out, outcome, disp := mergeCandidateVerifyFn(ctx, cfg.verifyCmd, dispatchDir, tip, timeout, nil, extraEnv...)
 
 	result, reason := classifyMergeCandidateVerify(outcome, disp, out)
 	ev := mergeCandidateEvidence(out, result)

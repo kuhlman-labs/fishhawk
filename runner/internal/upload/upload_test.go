@@ -4590,7 +4590,10 @@ func TestRunnerCapabilityWireValues(t *testing.T) {
 	if CapabilityReviewObligationResume != "review-obligation-resume" {
 		t.Errorf("CapabilityReviewObligationResume = %q, want %q", CapabilityReviewObligationResume, "review-obligation-resume")
 	}
-	const want = "push-resume,merge-candidate-verify,child-push-resume,reverify-resume,review-obligation-resume"
+	if CapabilityMergeCandidateTrainVerify != "merge-candidate-train-verify" {
+		t.Errorf("CapabilityMergeCandidateTrainVerify = %q, want %q", CapabilityMergeCandidateTrainVerify, "merge-candidate-train-verify")
+	}
+	const want = "push-resume,merge-candidate-verify,child-push-resume,reverify-resume,review-obligation-resume,merge-candidate-train-verify"
 	if got := RunnerCapabilitiesValue(); got != want {
 		t.Errorf("RunnerCapabilitiesValue() = %q, want %q", got, want)
 	}
@@ -7447,4 +7450,104 @@ func TestSliceGateConfigGoldenDecode(t *testing.T) {
 			t.Errorf("SliceGate = %+v, want nil when the key is absent", got.SliceGate)
 		}
 	})
+}
+
+// --- ADR-150 D3 (#5647): the train candidate report ---
+
+// shipMergeCandidateCapture ships args to an in-test backend and returns the
+// raw body and the capability header it received.
+func shipMergeCandidateCapture(t *testing.T, args ShipPullRequestArgs) ([]byte, string) {
+	t.Helper()
+	var gotBody []byte
+	var gotCaps string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBody, _ = io.ReadAll(r.Body)
+		gotCaps = r.Header.Get(RunnerCapabilitiesHeader)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"transitioned":true}`)
+	}))
+	defer srv.Close()
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args.RunID, args.StageID, args.PrivateKey = "r", "s", priv
+	c := &Client{BaseURL: srv.URL, HTTP: srv.Client(), Backoff: time.Millisecond}
+	if _, err := c.ShipPullRequest(context.Background(), args); err != nil {
+		t.Fatalf("ShipPullRequest: %v", err)
+	}
+	return gotBody, gotCaps
+}
+
+// TestShipPullRequest_MergeCandidateTrainReportGolden: the marshalled train
+// report body is byte-equal to the shared golden the backend's
+// TestMergeCandidateTrainReport_GoldenRecordsAnchoredVerdict ships through the
+// real handler.
+func TestShipPullRequest_MergeCandidateTrainReportGolden(t *testing.T) {
+	golden, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", "merge_candidate_train_report.json"))
+	if err != nil {
+		t.Fatalf("read shared golden: %v", err)
+	}
+	body, _ := shipMergeCandidateCapture(t, ShipPullRequestArgs{
+		Outcome: OutcomeMergeCandidateVerified, Branch: "fishhawk/run-mcv",
+		HeadSHA:                   "1111111111111111111111111111111111111111",
+		MergeCandidateResult:      "passed",
+		MergeCandidateOutputTail:  "base=3333333333333333333333333333333333333333\n",
+		MergeCandidateCandidateID: "cand-5647-a",
+		MergeCandidateDiffBaseSHA: "3333333333333333333333333333333333333333",
+	})
+	if !bytes.Equal(bytes.TrimSpace(body), bytes.TrimSpace(golden)) {
+		t.Errorf("train report body =\n%s\nwant the shared golden\n%s", body, golden)
+	}
+}
+
+// TestShipPullRequest_MergeCandidateDepthOneBodyUnchanged: a depth-1 report
+// (no anchors) carries no train key, so its body is byte-identical to today's.
+func TestShipPullRequest_MergeCandidateDepthOneBodyUnchanged(t *testing.T) {
+	body, _ := shipMergeCandidateCapture(t, ShipPullRequestArgs{
+		Outcome: OutcomeMergeCandidateVerified, Branch: "b", HeadSHA: "h", MergeCandidateResult: "passed",
+		MergeCandidateOutputTail: "ok",
+	})
+	const want = `{"outcome":"merge_candidate_verified","branch":"b","head_sha":"h","merge_candidate_result":"passed","merge_candidate_output_tail":"ok"}`
+	if string(body) != want {
+		t.Errorf("depth-1 body = %s, want %s", body, want)
+	}
+}
+
+// TestShipPullRequest_MergeCandidateTrainAnchorsSurviveTheBudget: a body cut to
+// fit MaxPullRequestReportBytes keeps both anchors (shrink never cuts them).
+func TestShipPullRequest_MergeCandidateTrainAnchorsSurviveTheBudget(t *testing.T) {
+	body, _ := shipMergeCandidateCapture(t, ShipPullRequestArgs{
+		Outcome: OutcomeMergeCandidateVerified, Branch: "b", HeadSHA: "h", MergeCandidateResult: "failed",
+		MergeCandidateOutputTail:  strings.Repeat("<", MaxMergeCandidateOutputTailBytes),
+		MergeCandidateFailures:    strings.Repeat("<", MaxMergeCandidateFailuresBytes),
+		MergeCandidateReason:      strings.Repeat("<", MaxMergeCandidateReasonBytes),
+		MergeCandidateCandidateID: "cand-5647-a",
+		MergeCandidateDiffBaseSHA: "3333333333333333333333333333333333333333",
+	})
+	var got pullRequestMergeCandidateBody
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.MergeCandidateCandidateID != "cand-5647-a" || got.MergeCandidateDiffBaseSHA != "3333333333333333333333333333333333333333" {
+		t.Errorf("anchors after the budget = %q/%q, want both intact", got.MergeCandidateCandidateID, got.MergeCandidateDiffBaseSHA)
+	}
+}
+
+// TestShipPullRequest_SendsRunnerCapabilities: every ship request carries the
+// capability header (#5647), on a merge-candidate report and on an ordinary
+// failure report alike.
+func TestShipPullRequest_SendsRunnerCapabilities(t *testing.T) {
+	for name, args := range map[string]ShipPullRequestArgs{
+		"merge_candidate_verified": {Outcome: OutcomeMergeCandidateVerified, Branch: "b", HeadSHA: "h", MergeCandidateResult: "passed"},
+		"failed":                   {Outcome: "failed", Category: "B", Reason: "boom"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, caps := shipMergeCandidateCapture(t, args)
+			if caps != RunnerCapabilitiesValue() {
+				t.Errorf("ship capability header = %q, want %q", caps, RunnerCapabilitiesValue())
+			}
+		})
+	}
 }

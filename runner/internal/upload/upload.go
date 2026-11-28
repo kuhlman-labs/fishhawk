@@ -1018,8 +1018,20 @@ type FetchedPrompt struct {
 	// MergeCandidateVerifyExpectedHeadSHA is the head the result binds to.
 	MergeCandidateVerifyExpectedHeadSHA string `json:"merge_candidate_verify_expected_head_sha,omitempty"`
 	// MergeCandidateVerifyCause names the write that produced the head:
-	// base_advance, conflict_resolution or fan_in.
+	// base_advance, conflict_resolution, fan_in or train_candidate.
 	MergeCandidateVerifyCause string `json:"merge_candidate_verify_cause,omitempty"`
+	// MergeCandidateVerifyCandidateID and MergeCandidateVerifyDiffBaseSHA are
+	// the train anchors of a speculative merge-train candidate pass (ADR-150
+	// D3, #5647): the candidate identity and the diff base C(k-1) the gate
+	// measures against (FISHHAWK_DIFF_BASE). Served ONLY on a train_candidate
+	// pass, and only to a runner advertising CapabilityMergeCandidateTrainVerify;
+	// a depth-1 pass omits both. The runner runs a train pass only when BOTH
+	// are present (train_request_incomplete otherwise).
+	//
+	// CROSS-MODULE WIRE CONTRACT: the json tags MUST stay byte-identical to the
+	// backend's promptResponse (backend/internal/server/prompt.go).
+	MergeCandidateVerifyCandidateID string `json:"merge_candidate_verify_candidate_id,omitempty"`
+	MergeCandidateVerifyDiffBaseSHA string `json:"merge_candidate_verify_diff_base_sha,omitempty"`
 	// OpenPRFromHeldCommit is true on an operator EXEMPT resolution of a
 	// scope-completeness park (#1231): the implement stage previously parked
 	// because the missing-declared-scope-file gate was its sole failure, and the
@@ -2046,7 +2058,10 @@ const PlanSeedHeader = "X-Fishhawk-Plan-Seed-SHA"
 // a resume shape an older runner would mishandle.
 //
 // It is a BUILD-TIME property, not a per-call option: FetchPrompt sets it on
-// every prompt fetch with no arg threading and no opt-in. An older binary that
+// every prompt fetch, and ShipPullRequest on every ship request (#5647, where
+// the backend records the merge-candidate-train-verify token as the
+// SELF-ASSERTED runner_train_capability observation), with no arg threading
+// and no opt-in. An older binary that
 // omits a token is never served the shape that token gates: the backend
 // declines to serve a push-kind checkpoint AT ALL (not a degraded pr_open,
 // which would open a PR on a branch that was never pushed), and it REFUSES a
@@ -2121,10 +2136,25 @@ const CapabilityReverifyResume = "reverify-resume"
 // obligation is declined and the agent re-runs.
 const CapabilityReviewObligationResume = "review-obligation-resume"
 
-// runnerCapabilities is the full static token list FetchPrompt advertises.
-// APPEND-ONLY: a new token goes at the end, so the combined header value the
-// tests pin only ever grows.
-var runnerCapabilities = []string{CapabilityPushResume, CapabilityMergeCandidateVerify, CapabilityChildPushResume, CapabilityReverifyResume, CapabilityReviewObligationResume}
+// CapabilityMergeCandidateTrainVerify is the RunnerCapabilitiesHeader token for
+// the ADR-150 D3 train candidate pass (#5647): this runner understands the
+// merge_candidate_verify_candidate_id / _diff_base_sha prompt fields, ensures
+// the diff base is present and a proper ancestor of the candidate tip, injects
+// FISHHAWK_DIFF_BASE into the committed-tree gate, and ships both anchors on
+// every report of the pass. A runner that omits it is REFUSED a train pass
+// (409 capability_absent) and the candidate is never re-triggered. ShipPullRequest
+// also sends the header, so the backend records the advertisement as the
+// SELF-ASSERTED runner_train_capability observation, not proof.
+//
+// WIRE VALUE: byte-identical to the backend's capabilityMergeCandidateTrainVerify
+// (backend/internal/server/prompt.go). A drift is fail-SAFE: every train pass
+// is refused and ADR-150 D1 clamps the base to depth 1.
+const CapabilityMergeCandidateTrainVerify = "merge-candidate-train-verify"
+
+// runnerCapabilities is the full static token list FetchPrompt (and, since
+// #5647, ShipPullRequest) advertises. APPEND-ONLY: a new token goes at the end,
+// so the combined header value the tests pin only ever grows.
+var runnerCapabilities = []string{CapabilityPushResume, CapabilityMergeCandidateVerify, CapabilityChildPushResume, CapabilityReverifyResume, CapabilityReviewObligationResume, CapabilityMergeCandidateTrainVerify}
 
 // RunnerCapabilitiesValue is the RunnerCapabilitiesHeader value this binary
 // sends. Exported so the backend-facing tests and the runner's own seam tests
@@ -2685,6 +2715,13 @@ type ShipPullRequestArgs struct {
 	// empty, so a passing report stays decodable by an older fishhawkd.
 	MergeCandidateFailures       string
 	MergeCandidateFailureSummary *MergeCandidateFailureSummary
+	// MergeCandidateCandidateID and MergeCandidateDiffBaseSHA are the train
+	// anchors (ADR-150 D3, #5647) the pass was served, shipped on EVERY report
+	// of a train pass (passed, failed, not_executed) so the backend binds the
+	// verdict to that candidate and diff base. Empty on a depth-1 pass, where
+	// the body stays byte-identical.
+	MergeCandidateCandidateID string
+	MergeCandidateDiffBaseSHA string
 
 	// ResolvedPaths .. ResolutionPatchUnavailableDetail carry the OPTIONAL
 	// resolution summary of an Outcome=="conflict_resolution_pushed" report
@@ -2769,6 +2806,11 @@ type pullRequestMergeCandidateBody struct {
 	// and decodes on a fishhawkd that predates them.
 	MergeCandidateFailures       string                        `json:"merge_candidate_failures,omitempty"`
 	MergeCandidateFailureSummary *MergeCandidateFailureSummary `json:"merge_candidate_failure_summary,omitempty"`
+	// MergeCandidateCandidateID / MergeCandidateDiffBaseSHA are the train
+	// anchors (ADR-150 D3, #5647): omitempty, so a depth-1 body is
+	// byte-identical. shrinkMergeCandidateBodyFields never cuts them.
+	MergeCandidateCandidateID string `json:"merge_candidate_candidate_id,omitempty"`
+	MergeCandidateDiffBaseSHA string `json:"merge_candidate_diff_base_sha,omitempty"`
 }
 
 // boundMergeCandidateTail keeps the LAST max bytes of s (the end of verify
@@ -3970,6 +4012,8 @@ func (c *Client) ShipPullRequest(ctx context.Context, args ShipPullRequestArgs) 
 			MergeCandidateOutputTail:     boundMergeCandidateTail(args.MergeCandidateOutputTail, MaxMergeCandidateOutputTailBytes),
 			MergeCandidateFailures:       boundMergeCandidateFailures(args.MergeCandidateFailures, MaxMergeCandidateFailuresBytes),
 			MergeCandidateFailureSummary: args.MergeCandidateFailureSummary,
+			MergeCandidateCandidateID:    args.MergeCandidateCandidateID,
+			MergeCandidateDiffBaseSHA:    args.MergeCandidateDiffBaseSHA,
 		}
 		// Budget the MARSHALLED bytes, not the raw field lengths (#4250, the
 		// #2570 rule): JSON escapes `<`, `>`, `&` and control bytes to six
@@ -4109,6 +4153,12 @@ func (c *Client) ShipPullRequest(ctx context.Context, args ShipPullRequestArgs) 
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Fishhawk-Signature", sigHex)
 		req.Header.Set("Accept", "application/json")
+		// Runner half of the capability handshake on every ship request too
+		// (#5647): a HEADER only, so every body stays byte-identical. The
+		// backend reads it to stamp the SELF-ASSERTED runner_train_capability
+		// observation on a merge_candidate_verified row; an older fishhawkd
+		// ignores it.
+		req.Header.Set(RunnerCapabilitiesHeader, RunnerCapabilitiesValue())
 		req.ContentLength = int64(len(body))
 
 		resp, err := c.HTTP.Do(req)
