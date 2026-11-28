@@ -332,7 +332,13 @@ equals the marker's label; (b) fishhawkd's `--default-host-capacity` /
 `FISHHAWKD_DEFAULT_HOST_CAPACITY`; (c) `DefaultHostCapacity` = 3. The marker
 body's `capacity` (an MCP process's `FISHHAWK_HOST_CAPACITY`) is still
 validated, 1..64, but never sizes admission; when it differs from the
-governing value, the response carries `capacity_warning`. A fresh declared
+governing value, the response carries `capacity_warning`. On the local stack the
+checkout `.env` `FISHHAWK_HOST_CAPACITY` is the one place to set it:
+`scripts/dev` passes it to the host dispatcher and as fishhawkd's
+`FISHHAWKD_DEFAULT_HOST_CAPACITY`, and `fishhawk-mcp-shim` sources it into a
+session's stdio `fishhawk-mcp` when the registration's env lacks it (#5592,
+`backend/cmd/fishhawk-mcp-shim/README.md`), so the request value matches and
+no warning appears. A fresh declared
 `host_implement_limit` caps `local-implement:<host>` at min(spec value,
 declared) and never raises it. Nothing is stored here beyond each row's
 `slot_limit`. As for every group, the admitting stage's limit governs its own

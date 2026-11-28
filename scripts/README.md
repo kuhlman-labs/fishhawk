@@ -2159,14 +2159,24 @@ What it runs:
   account, else fishhawkd's `FISHHAWKD_DEFAULT_HOST_CAPACITY` /
   `--default-host-capacity`, else 3. A marker's own `capacity` is validated and
   ignored. The dispatcher does not send the declaration yet (ADR-104 A3 is a
-  later change), so on the local stack the fishhawkd default governs today. `cmd_up` exports `FISHHAWKD_DEFAULT_HOST_CAPACITY` into the
-  fishhawkd spawn's environment (`_fishhawkd_default_host_capacity`): an
+  later change), so on the local stack the fishhawkd default governs
+  today. `cmd_up` exports `FISHHAWKD_DEFAULT_HOST_CAPACITY` into the fishhawkd
+  spawn's environment (`_fishhawkd_default_host_capacity`): an
   explicit `FISHHAWKD_DEFAULT_HOST_CAPACITY` when set, else
   `FISHHAWK_HOST_CAPACITY` when set, else nothing. One `.env` value thus sizes
   both the dispatcher and the server's fallback. It is an environment
   variable, never a flag, so a reverted fishhawkd binary still boots. An
   invalid value refuses fishhawkd start-up, naming the knob. scripts/test-dev
   pins the three arms (HC1-HC3) and the no-flag rule (HC4).
+
+  A session's stdio `fishhawk-mcp` must send the same label, and should send
+  the same capacity so its markers carry no `capacity_warning`. Under
+  `fishhawk-mcp-shim`, it does with no hand-set registration value: the shim
+  sources `FISHHAWK_HOST_CAPACITY` and `FISHHAWK_HOST_LABEL` from this
+  checkout's `.env` at each child spawn when its own env lacks them (#5592;
+  `backend/cmd/fishhawk-mcp-shim/README.md` § "Host settings from the checkout
+  .env"). An edit reaches the dispatcher and fishhawkd at the next `up` or
+  reload and the session at its next child spawn.
 - **Scrubbed environment (approval condition G3).** It is spawned with an
   explicit allowlist and nothing else: `_host_dispatch_exec_scrubbed`, in a
   subshell, un-exports every exported variable, exports the allowlist and
