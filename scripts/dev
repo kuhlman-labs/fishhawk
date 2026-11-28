@@ -2258,13 +2258,16 @@ _warn_stale_worktrees() {
 #       cleanliness is POSITIVELY established. Fail-closed on a data-deleting
 #       path (#1917 review): a run worktree is removed ONLY when `git status`
 #       succeeds AND is empty; a status FAILURE (broken gitdir link after an
-#       out-of-band `git worktree prune`, transient git/fs error) or a non-empty
-#       status leaves the dir in place — never rm -rf'd — protecting a dirty or
-#       plausibly-live run. Removal is `git worktree remove` WITHOUT --force, so
-#       git re-checks cleanliness atomically at removal time and REFUSES a run
-#       that turned dirty in the check->remove window (closing the TOCTOU); a
-#       refusal leaves the dir for the next sweep. One `git worktree prune` at
-#       the end reaps the admin entries; plus aged run-*.runid files.
+#       repo-wide `git worktree prune` run from a context that could not see the
+#       tree, transient git/fs error) or a non-empty status leaves the dir in
+#       place — never rm -rf'd — protecting a dirty or plausibly-live run.
+#       Removal is `git worktree remove` WITHOUT --force, so git re-checks
+#       cleanliness atomically at removal time and REFUSES a run that turned
+#       dirty in the check->remove window (closing the TOCTOU); a refusal leaves
+#       the dir for the next sweep. Each `git worktree remove` also deregisters
+#       its own admin entry, so no repo-wide `git worktree prune` runs here: a
+#       prune deletes the admin dir of ANY worktree whose .git this process
+#       cannot see (#4281). Plus aged run-*.runid files.
 #   (2) <tmp_dir> keyed sidecars older than <days> — plain files only (the
 #       fishhawk-acceptance-evidence DIRECTORY is never matched), each glob
 #       requiring a dash after the prefix so the legacy fixed-slot transports
@@ -2315,9 +2318,6 @@ _prune_aged_artifacts() {
         rm -f "$rf" && print "removed runid file: $rf"
       fi
     done
-    if (( ! dry_run )); then
-      git -C "${REPO_ROOT}" worktree prune 2>/dev/null || true
-    fi
   fi
 
   # (2) aged keyed /tmp sidecars — plain-file qualifier (.), dash-keyed globs.
@@ -2950,6 +2950,23 @@ _stall_watch_flags() {
   return 0
 }
 
+# Prints the value fishhawkd's FISHHAWKD_DEFAULT_HOST_CAPACITY should carry
+# (ADR-094 Amendment A5 item 2(b)): an explicit FISHHAWKD_DEFAULT_HOST_CAPACITY
+# when set, else FISHHAWK_HOST_CAPACITY when set, else nothing. One .env
+# FISHHAWK_HOST_CAPACITY thus sizes both the dispatcher's declaration and the
+# server's fallback, so the two cannot drift (#5592). cmd_up exports it for the
+# fishhawkd spawn only, never as a flag, so a reverted fishhawkd binary that
+# lacks --default-host-capacity still boots. The value is not validated here:
+# fishhawkd refuses an invalid one at start-up, naming the knob.
+_fishhawkd_default_host_capacity() {
+  if [[ -n "${FISHHAWKD_DEFAULT_HOST_CAPACITY:-}" ]]; then
+    print -r -- "$FISHHAWKD_DEFAULT_HOST_CAPACITY"
+  elif [[ -n "${FISHHAWK_HOST_CAPACITY:-}" ]]; then
+    print -r -- "$FISHHAWK_HOST_CAPACITY"
+  fi
+  return 0
+}
+
 # PURE. Arg: one `ps -o args=` line. True only when the FIRST token's basename,
 # with any extension stripped, EQUALS fishhawk-mcp AND the SECOND token EQUALS
 # host-dispatch — the exact-token rule of _parse_live_runs, never substring
@@ -3028,10 +3045,14 @@ _host_dispatch_sleep() {
 # for untrusted execution (acceptenv), and no runner path needs it. Nothing
 # else from .env reaches it: not FISHHAWKD_DATABASE_URL, the webhook or OAuth
 # secrets, the App key file, or the AWS trace-store keys.
-# FISHHAWK_HOST_CAPACITY (#5530) is for the dispatcher itself: its markers send
-# it as `capacity` (ADR-094 D4), and without it the server uses 3. The spawned
-# runners inherit it too; `rg -n FISHHAWK_HOST_CAPACITY runner/` matched nothing
-# when it was added (no runner reads it), and it is a non-secret integer.
+# FISHHAWK_HOST_CAPACITY (#5530) is for the dispatcher itself. Its markers still
+# send it as `capacity`, but under ADR-094 Amendment A5 the server validates and
+# ignores that value: the host's governing capacity is the dispatcher's
+# heartbeat declaration (ADR-104 A3), else fishhawkd's
+# FISHHAWKD_DEFAULT_HOST_CAPACITY (which cmd_up feeds from this same .env value,
+# _fishhawkd_default_host_capacity), else 3. The spawned runners inherit it too;
+# `rg -n FISHHAWK_HOST_CAPACITY runner/` matched nothing when it was added (no
+# runner reads it), and it is a non-secret integer.
 typeset -ga _HD_ENV_PASSTHROUGH
 _HD_ENV_PASSTHROUGH=(USER LOGNAME SHELL LANG XDG_STATE_HOME DOCKER_HOST DOCKER_CONTEXT
   FISHHAWK_HOST_LABEL FISHHAWK_HOST_CAPACITY FISHHAWK_RUNNER_BIN FISHHAWK_AGENT_BIN FISHHAWK_CODEX_BIN
@@ -3791,6 +3812,18 @@ cmd_up() {
   # scripts/test-dev pins both arms.
   local -a stall_watch_flags
   stall_watch_flags=(${(f)"$(_stall_watch_flags)"})
+  #
+  # FISHHAWKD_DEFAULT_HOST_CAPACITY (ADR-094 A5 item 2(b)): the server's
+  # host-capacity fallback, from an explicit FISHHAWKD_DEFAULT_HOST_CAPACITY or
+  # else .env FISHHAWK_HOST_CAPACITY. Exported for this spawn as an ENV VAR,
+  # never a flag, so a reverted fishhawkd still boots; unset when neither is
+  # set. The dispatcher's environment is the _HD_ENV_PASSTHROUGH allowlist, so
+  # it does not reach the dispatcher. scripts/test-dev pins all three arms.
+  local fishhawkd_default_host_capacity
+  fishhawkd_default_host_capacity="$(_fishhawkd_default_host_capacity)"
+  if [[ -n "$fishhawkd_default_host_capacity" ]]; then
+    export FISHHAWKD_DEFAULT_HOST_CAPACITY="$fishhawkd_default_host_capacity"
+  fi
   FISHHAWKD_START_NONCE="$start_nonce" "${BIN}" serve --enable-child-completion-sweeper "${ops_monitor_flags[@]}" "${scheduler_flags[@]}" "${auto_start_flags[@]}" "${merge_outcome_flags[@]}" "${campaign_driver_flags[@]}" "${stall_watch_flags[@]}" >> "$LOG_FILE" 2>&1 &
   local pid=$!
   disown
@@ -5368,24 +5401,28 @@ _preview_kill_tracked() {
   rm -f "$pid_file"
 }
 
-# Remove the preview worktree at <dir>. `git worktree remove --force` handles
-# the registered case; an unregistered leftover directory (or a repo state git
-# refuses to touch) degrades to rm -rf — the path is our own fixed
-# .fishhawk/preview-worktree, never operator data. Prune afterwards so a stale
-# registration can't block the next `git worktree add`. Idempotent.
+# Remove the preview worktree at <dir>. `git worktree remove --force --force`
+# handles the registered case (double force also covers a locked entry); an
+# unregistered leftover directory (or a repo state git refuses to touch)
+# degrades to rm -rf — the path is our own fixed .fishhawk/preview-worktree,
+# never operator data — followed by the same targeted remove, so a stale
+# registration of <dir> can't block the next `git worktree add`. A registered
+# but missing <dir> gets the targeted remove alone. Never a repo-wide
+# `git worktree prune`: it deletes the admin dir of ANY worktree whose .git this
+# process cannot see (#4281). Idempotent.
 _preview_remove_worktree() {
   local dir="$1"
   if [[ ! -d "$dir" ]]; then
-    git -C "${REPO_ROOT}" worktree prune 2>/dev/null || true
+    git -C "${REPO_ROOT}" worktree remove --force --force "$dir" 2>/dev/null || true
     return 0
   fi
-  if git -C "${REPO_ROOT}" worktree remove --force "$dir" 2>/dev/null; then
+  if git -C "${REPO_ROOT}" worktree remove --force --force "$dir" 2>/dev/null; then
     print "preview worktree removed"
   else
     rm -rf "$dir"
+    git -C "${REPO_ROOT}" worktree remove --force --force "$dir" 2>/dev/null || true
     print "preview worktree removed (rm -rf fallback)"
   fi
-  git -C "${REPO_ROOT}" worktree prune 2>/dev/null || true
 }
 
 # Credential-stripped exec prefix (E31.18 / #1569 security fixup, ADR-029
@@ -6513,7 +6550,12 @@ cmd_gocache() {
 # lists candidates and exits 0 WITHOUT removing anything — never a hung prompt in
 # a non-interactive session. Branch deletion is delegated to scripts/cleanup-merged
 # AFTER worktree removal (git refuses to delete a branch checked out in any
-# worktree — exactly why cleanup-merged alone never cleans these).
+# worktree — exactly why cleanup-merged alone never cleans these). No path in
+# scripts/dev runs a repo-wide `git worktree prune`: each removal is a targeted
+# `git worktree remove`, which deregisters its own entry, because a prune
+# deletes the admin dir of ANY worktree whose .git this process cannot see
+# (#4281). Registrations of vanished non-Fishhawk worktrees are left for an
+# operator-run prune.
 cmd_sweep() {
   local days=7 assume_yes=0 dry_run=0
   while [[ $# -gt 0 ]]; do
@@ -6621,7 +6663,6 @@ cmd_sweep() {
       print -u2 "warning: could not remove operator worktree (skipped): $c"
     fi
   done
-  git -C "${REPO_ROOT}" worktree prune 2>/dev/null || true
 
   # Prune aged run/tmp litter for real.
   _prune_aged_artifacts "$days" 0 || true

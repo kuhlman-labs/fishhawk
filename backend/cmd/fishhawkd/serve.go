@@ -1511,6 +1511,31 @@ func validateIssueSetResolutionBudget(d time.Duration) error {
 	return nil
 }
 
+// resolveDefaultHostCapacity is the startup gate on --default-host-capacity /
+// FISHHAWKD_DEFAULT_HOST_CAPACITY (ADR-094 Amendment A5 item 2(b)), extracted
+// for the same reason validateIssueSetResolutionBudget is: the refusal IS the
+// behavior, and it must be assertable without booting a server.
+//
+// Empty or whitespace-only means unset and returns 0; the server's ladder then
+// falls to concurrency.DefaultHostCapacity. A trimmed integer in
+// 1..concurrency.MaxLimit is accepted. Anything else (0, negative, above the
+// maximum, a fraction or a non-number) is refused naming the flag, the
+// environment variable, the value and the permitted range: A5 requires an
+// invalid set value to refuse start-up rather than silently size every host
+// at 3.
+func resolveDefaultHostCapacity(raw string) (int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(trimmed)
+	if err != nil || n < 1 || n > concurrency.MaxLimit {
+		return 0, fmt.Errorf("--default-host-capacity / FISHHAWKD_DEFAULT_HOST_CAPACITY must be an integer in 1..%d; got %q (unset uses %d)",
+			concurrency.MaxLimit, raw, concurrency.DefaultHostCapacity)
+	}
+	return n, nil
+}
+
 // resolveRepoVisibility is the BOTH-REQUIRED config gate for the per-identity
 // repo-ACL mirror (ADR-057 Amendment A2, E44.10 / #2071), extracted from the
 // wiring for the same reason resolveIdentityProvider is: the gate is the
@@ -2253,6 +2278,16 @@ func runServe(args []string, logSink io.Writer) int {
 			"A NEGATIVE value, or one ABOVE server.MaxIssueSetResolutionBudget (10m), REFUSES startup naming "+
 			"both numbers — the maximum is what the MCP client's issue-set timeout is pinned above, so the "+
 			"client is never what gives up first")
+	// A STRING, not envOrInt: envOrInt silently drops a non-integer, and
+	// ADR-094 Amendment A5 item 2(b) requires an invalid set value to REFUSE
+	// start-up. resolveDefaultHostCapacity parses and range-checks it.
+	defaultHostCapacity := fs.String("default-host-capacity",
+		envOr("FISHHAWKD_DEFAULT_HOST_CAPACITY", ""),
+		"host:<host>:capacity limit when no fresh host-dispatcher heartbeat for the run's exact account "+
+			"and the marker's label declares a valid host_capacity (ADR-094 Amendment A5 item 2(b)). "+
+			"The governing order is: that declaration, then this value, then 3. Unset uses 3. A value "+
+			"outside 1..64, or a non-integer, REFUSES startup. A marker request's own capacity is "+
+			"validated but never sizes admission")
 	reviewBudgetCap := fs.Duration("review-budget-cap",
 		envOrDuration("FISHHAWKD_REVIEW_BUDGET_CAP", planreview.DefaultReviewBudget.Cap),
 		"hard ceiling on the size-aware review budget (#747), bounding the worst-case "+
@@ -2469,6 +2504,25 @@ func runServe(args []string, logSink io.Writer) int {
 		return exitFailure
 	}
 
+	// Default host capacity (ADR-094 Amendment A5 item 2(b)). Refuse rather
+	// than fall back: an operator who set a value expecting it to size
+	// host:<host>:capacity must be told it is not honoured. Validated before
+	// the database pool opens, so a typo costs no connection.
+	defaultHostCapacityResolved, err := resolveDefaultHostCapacity(*defaultHostCapacity)
+	if err != nil {
+		logger.Error("invalid --default-host-capacity", slog.String("error", err.Error()))
+		return exitFailure
+	}
+	if defaultHostCapacityResolved > 0 {
+		logger.Info("fishhawkd default host capacity",
+			slog.Int("default_host_capacity", defaultHostCapacityResolved),
+			slog.String("ref", "ADR-094 A5"))
+	} else {
+		logger.Info("fishhawkd default host capacity unset; an undeclared host governs at the built-in default",
+			slog.Int("default_host_capacity", concurrency.DefaultHostCapacity),
+			slog.String("ref", "ADR-094 A5"))
+	}
+
 	// E75.5 / #3733 divergence threshold. DISABLED unless
 	// FISHHAWKD_PRECEDENT_DIVERGENCE_ENABLED is set; a malformed knob REFUSES
 	// startup rather than silently falling back (envOr*'s posture), because a
@@ -2522,6 +2576,7 @@ func runServe(args []string, logSink io.Writer) int {
 
 	cfg := server.Config{Addr: *addr, StartNonce: *startNonce, Logger: logger, ExternalURL: *externalURL, SpendAlertMultiple: *spendAlertMultiple, BudgetLocation: budgetLocation, BudgetLimitOverrideUSD: *budgetLimitOverrideUSD, BudgetAckMultiple: *budgetAckMultiple, BudgetPageMultiple: *budgetPageMultiple, ReviewBudget: reviewBudget, MaxParallelChildren: *maxParallelChildren, ImplementModelDefault: *implementModelDefault, ImplementAllowedModels: server.ParseAllowedModels(*implementAllowedModels), PlanAllowedModels: server.ParseAllowedModels(*planAllowedModels), ReviewAllowedModels: server.ParseAllowedModels(*reviewAllowedModels), ReviewResolution: *reviewResolution, ModelOracle: modelOracle, MCPRoute: mcpRouteMode, IssueSetResolutionBudget: *issueSetResolutionBudget}
 	cfg.DivergenceConfig = divergenceConfig
+	cfg.DefaultHostCapacity = defaultHostCapacityResolved
 	// server.New logs the boot attribution: a WARN naming a non-shadow mode
 	// and, outside off, a WARN per missing git / go binary.
 	cfg.MergeCandidateTransfer = transferCfg
@@ -3699,9 +3754,15 @@ func runServe(args []string, logSink io.Writer) int {
 	// cfg, and the SAME pointer goes to the ops monitor ticker below, which
 	// updates it every tick. nil (monitor off, --ops-monitor-dispatch-hold
 	// off, or a non-local deployment) leaves cfg.HostAdmissionHold nil and
-	// the host-dispatch marker unchanged. INTERIM: ADR-100's adaptive
+	// the host-dispatch marker unchanged. The hold is keyed to the measured
+	// host (#5619): --ops-monitor-host-label, else this daemon's own host
+	// label from the ladder fishhawk-mcp uses. INTERIM: ADR-100's adaptive
 	// concurrency controller absorbs it.
-	opsHold := opsAdmissionHold(opsMonitorConf, logger)
+	hostLabel := serveOpsMonitorSeams.HostLabel
+	if hostLabel == nil {
+		hostLabel = mcpserver.ProcessHostLabel
+	}
+	opsHold := opsAdmissionHold(opsMonitorConf, hostLabel, logger)
 	if opsHold != nil {
 		cfg.HostAdmissionHold = opsHold
 	}
@@ -4139,12 +4200,17 @@ func runServe(args []string, logSink io.Writer) int {
 			Hold:       opsHold,
 		}
 		startOpsMonitor(ctx, newOpsMonitorTicker(*opsMonitorConf, deps), logger)
-		logger.Info("ops monitor started",
+		started := []any{
 			slog.String("deployment", string(opsMonitorConf.Deployment)),
 			slog.Duration("interval", opsMonitorConf.Interval),
 			slog.Duration("quiet_window", opsMonitorConf.QuietWindow),
 			slog.Bool("notify_issue", opsMonitorConf.NotifyIssue > 0 && cfg.GitHub != nil),
-			slog.Bool("dispatch_hold", opsHold != nil))
+			slog.Bool("dispatch_hold", opsHold != nil),
+		}
+		if opsHold != nil {
+			started = append(started, slog.String("dispatch_hold_host", opsHold.Host()))
+		}
+		logger.Info("ops monitor started", started...)
 	}
 
 	// Child-completion sweeper (#455 / ADR-025 D4). Resolves parent

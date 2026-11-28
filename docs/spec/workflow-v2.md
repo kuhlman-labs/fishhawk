@@ -36,7 +36,7 @@ workflows:              # required; at least one workflow
     stages: [...]
 ```
 
-The document root is closed (`additionalProperties: false`) over exactly these eight keys: `version`, `defaults`, `test_conventions`, `review_conventions`, `reviewer_personas`, `verdict_transfer`, `merge_method`, and `workflows`. There is **no top-level `roles` map** at major 2 — approval membership lives on the gate's own `approvals` block.
+The document root is closed (`additionalProperties: false`) over exactly these nine keys: `version`, `defaults`, `test_conventions`, `review_conventions`, `reviewer_personas`, `verdict_transfer`, `merge_method`, `merge_queue`, and `workflows`. There is **no top-level `roles` map** at major 2 — approval membership lives on the gate's own `approvals` block.
 
 `<workflow_id>` and every stage `id` are `snake_case` — `^[a-z][a-z0-9_]*$`.
 
@@ -702,16 +702,16 @@ The optional per-stage `concurrency` block (#3964 / ADR-087; group sets ADR-094 
   | `plan`, `acceptance`, an agent review, any other agent stage | `host:<host>:capacity` |
 
   So two local implement stages on one host never run at once, and the host's total runner count is bounded by its capacity. `<host>` is the label the dispatching client sends; a client that sends none lands in `local-implement:unknown` and `host:unknown:capacity`. The verify-only default deliberately keeps ADR-092 D3's host verify group rather than D5's per-base group (ADR-094 A2 item 5).
-- **Host capacity is the host operator's.** The capacity limit comes from the dispatch marker request, not the spec: the MCP process sends `FISHHAWK_HOST_CAPACITY` (1–64) as the marker's `capacity`, and a request without it uses **3**. Each request is admitted against its own value and nothing is stored, so processes dispatching for one host should set the same value. A spec cannot declare, resize or remove the capacity group.
+- **Host capacity is the host operator's.** The capacity limit comes from the server, not the spec or the request (ADR-094 Amendment A5): a valid `host_capacity` declared in the host dispatcher's fresh heartbeat for the run's account and the host label, else fishhawkd's `--default-host-capacity`, else **3**. The marker request's own `capacity` (an MCP process's `FISHHAWK_HOST_CAPACITY`, 1–64) is validated but does not size admission. A dispatcher may also declare `host_implement_limit`, which caps the host implement group at the lower of the spec's value and the declared one; it never raises it. A spec cannot declare, resize or remove the capacity group.
 - **Every declaration adds.** No form removes a default group (ADR-094 A2 item 1).
 - **Two forms, mutually exclusive.** The single-group shorthand `group`/`limit`: a stage that omits `group` declares the host implement group `local-implement:<host>` at the declared `limit`, which resizes the implement default on an `implement` stage (the way to widen or narrow it) and adds the group elsewhere. A stage that names a `group` adds that repository group at the declared `limit`; on an `implement` stage `local-implement:<host>` stays in the set at limit 1, and a spec has no way to raise it while naming a group (ADR-094 A2 item 6). The set form `groups` lists groups to add; declaring `groups` beside `group` or `limit` is a schema error naming the conflicting field.
 - **`groups`** is a list of 1–8 entries `{group, scope, limit}`. `group` takes the `group` pattern; `scope` is `host` or `repository` (required); `limit` is `1`–`64`, absent `1`, and is allowed on `repository` entries only.
   - **All-or-nothing.** A stage with a set holds a slot in every group at once or in none: if any group is full it queues in all of them and holds nothing.
   - **Strict per-group FIFO.** In each group G, a later waiter is refused while (i) an earlier live waiter on G belongs to a multi-group set, or (ii) no slot of G remains after reserving one per earlier live waiter. A single-group earlier waiter at limit 2 or more with a free unreserved slot blocks nobody, as before; head-of-line blocking is accepted over starving multi-group stages (ADR-094 Q2).
-  - **The capacity group is exempt from rule (i).** On `host:<host>:capacity` only rule (ii) applies (Captain ruling 2026-11-20, #4241): each earlier live waiter reserves one capacity slot, even one queued only on another group, and capacity blocks only when holders plus earlier reservations fill capacity. At capacity 3 with implement limit 2, two holding implements plus one queued implement fill capacity, so a later plan, acceptance or verify pass queues; at capacity 4 one slot stays free. Rule (i) still applies to every other group.
+  - **The capacity group is exempt from rule (i).** On `host:<host>:capacity` only rule (ii) applies (Captain ruling 2026-11-20, #4241), and there an earlier live waiter reserves a capacity slot only while it is capacity-bound: every other group of its set would admit it now (ADR-094 Amendment A4). A waiter queued only on another group reserves nothing, so capacity blocks only when holders plus earlier capacity-bound reservations reach the limit. At capacity 3 with implement limit 2, two holding implements and any number of queued implements leave one capacity slot for a plan, acceptance or verify pass. Rule (i) still applies to every other group.
   - **Adds to the default set.** A `groups` list adds each entry to the stage's default set (ADR-094 A2 item 1, replacing A1 decision 5's replace rule). `{group: implement, scope: host}` on an implement stage names a group it already holds, so it changes nothing.
   - **Canonical keys (ADR-094 Amendment A1).** Host `implement` is `local-implement:<host>` and host `verify` is `local-verify:<host>` (the same groups the shipped defaults use); repository `<name>` is `spec:<owner/repo>:<name>` (the same group the shorthand `group` names); any other host group is `host:<host>:<name>`.
-  - **Host-scoped groups are shared by every repository on the host.** That is a cross-repository trust boundary, so a repository's spec cannot set their limit: a `scope: host` entry carrying `limit` is refused, for any name, by `fishhawk validate` and by fishhawkd. The host implement group takes the host default limit, the capacity group is sized by `FISHHAWK_HOST_CAPACITY`, and `preview-target` and any other host-scoped group are held at limit 1. The shorthand `concurrency: {limit: N}` still sets the host implement group's limit, unchanged.
+  - **Host-scoped groups are shared by every repository on the host.** That is a cross-repository trust boundary, so a repository's spec cannot set their limit: a `scope: host` entry carrying `limit` is refused, for any name, by `fishhawk validate` and by fishhawkd. The host implement group takes the host default limit (capped by a declared `host_implement_limit`), the capacity group is sized by the server's governing value above, and `preview-target` and any other host-scoped group are held at limit 1. The shorthand `concurrency: {limit: N}` still sets the host implement group's limit, unchanged.
   - **`preview-target` is a built-in host group.** `{group: preview-target, scope: host}` is `host:<host>:preview-target`, held at limit 1, for stages that share one host's preview target (D5's acceptance group). It is shared across every repository on the host; there is no host knob for its limit yet.
   - **Host `verify` is reserved.** `local-verify:<host>` is reserved for server-decided merge-candidate verify passes and runner-executed specialist jobs, so an entry `{group: verify, scope: host}` is refused at that entry by `fishhawk validate` and by fishhawkd, with or without a `limit`. `{group: implement, scope: host}` stays declarable, and a repository-scoped group named `verify` is an ordinary repository group.
   - **Host `capacity` is reserved.** Every stage already holds `host:<host>:capacity`, so an entry `{group: capacity, scope: host}` is refused at that entry, with or without a `limit`. The match is on the canonical name, trimmed and lowercased; the schema pattern already refuses a case or whitespace variant in a document. A repository-scoped group named `capacity` is an ordinary repository group.
@@ -1722,6 +1722,21 @@ merge_method: merge
   - `squash` → `squash: true`;
   - `merge` → an explicit `squash: false`, which overrides a merge request author's squash selection; the project's merge-method setting then decides the commit shape (and a project squash option of `always` or `never` can still override the request);
   - `rebase` → refused **before** the merge-dispatch claim on every merge path (`merge_method_refused`, reason `forge_unsupported`), so nothing is claimed and the forge is never called. Declare `squash` or `merge` for a GitLab repository, and merge a run admitted under `rebase` by hand.
+
+## Merge queue (`merge_queue`)
+
+An optional **top-level** `merge_queue` block declaring the **speculative merge-train depth** ([ADR-150](../adr/150-speculative-merge-queue.md) D1; E115.1 / #5644). Absent means a depth of 1. The effective depth is resolved by the merge queue (ADR-150 D1, #5645).
+
+```yaml
+merge_queue:
+  depth: 3
+```
+
+- **One per repository.** `merge_queue` sits at the document root beside `merge_method`, never inside a workflow.
+- **`depth`.** An integer from 1 to 8. An absent block, an empty block (`merge_queue: {}`) or an absent `depth` means 1, the unchanged ADR-093 cycle.
+- **Closed block.** `depth` is its only member; any other key is refused. The schema's closed block and integer range are the whole check, with no semantic rule beyond them.
+- **v2 only.** v0 and v1 stay frozen: their closed roots refuse the key.
+- **Not yet acted on.** The declared depth is not the effective depth. No merge-queue path reads the declaration yet: the D1 clamps, train build and landing are later E115 changes, so every repository still runs at depth 1.
 
 ## Identifier namespaces
 

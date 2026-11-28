@@ -6,7 +6,9 @@
 // group's live holders. Group keys are scoped identities (ScopedGroupKey,
 // ParseGroupKey; ADR-094 Amendment A1 keeps the legacy strings canonical).
 // The host capacity group (CapacityGroupKey, ADR-094 D4) is exempt from the
-// multi-group FIFO rule and keeps only ADR-087's reservation formula.
+// multi-group FIFO rule, and its reservation formula counts only
+// capacity-bound earlier waiters: those every other group of whose set would
+// admit them now (ADR-094 A4).
 // Admission is FIFO except for a waiter an operator
 // PROMOTED (#4191), which is ordered just ahead of every other fresh waiter for
 // the rest of its queue episode. Holding is derived from stage state, so a
@@ -50,8 +52,11 @@ const (
 	// host-dispatched agent stage holds one slot of (ADR-094 D4, #4241):
 	// key "host:<host>:capacity" (CapacityGroupKey).
 	CapacityGroupName = "capacity"
-	// DefaultHostCapacity is the capacity group's slot count when the
-	// admitting request declares none.
+	// DefaultHostCapacity is the capacity group's slot count on the last
+	// rung of the server's governing ladder (ADR-094 Amendment A5): no fresh
+	// host-dispatcher declaration for the run's account and the marker's
+	// label, and no fishhawkd --default-host-capacity. A marker request's
+	// own capacity never sizes the group.
 	DefaultHostCapacity = 3
 	// PreviewTargetGroupName is the built-in host-scoped group a stage that
 	// drives the host's one preview target declares (key

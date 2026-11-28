@@ -1,0 +1,14 @@
+id: scenario:issue-5644/validate-tool-refuses-out-of-range-depth
+statement: 'The backend validator behind run admission refuses an out-of-range depth: the `fishhawk_validate` MCP tool, given an inline v2 workflow_spec declaring `merge_queue: {depth: 9}`, returns valid false with a schema diagnostic whose path is /merge_queue/depth, and returns valid true for `merge_queue: {depth: 3}`.'
+verify_hint: Call the fishhawk_validate MCP tool with inline workflow_spec input; observe the tool result's valid flag and diagnostics[].path.
+steps: 'POST http://localhost:8090/v0/dev/fixtures {"scenario":"trace-upload-target"}; read run_id. POST /v0/runs/{run}/signing-key {}. POST /v0/dev/sign over ''{}''. POST /v0/runs/{run}/mcp-token with X-Fishhawk-Signature to get an fhm_ bearer. Then POST /mcp tools/call fishhawk_validate {workflow_spec: <inline v2 doc>} (Bearer, Mcp-Protocol-Version 2026-07-28, Mcp-Method tools/call, Mcp-Name fishhawk_validate, params._meta io.modelcontextprotocol/*). The inline doc was the base doc (plan + implement stages) plus ''merge_queue: {depth: 9}'', and in a second call ''merge_queue: {depth: 3}''.'
+assertions:
+    expected: valid false with a schema diagnostic at /merge_queue/depth for depth 9; valid true for depth 3
+    observed_at_record: 'depth 9: valid false, diagnostics [{kind schema, message ''got 9, want 8'', path /merge_queue/depth}]. depth 3: valid true, no diagnostics. The same backend validator also refused depth 0 and "3" at /merge_queue/depth, and ''batch'' at /merge_queue. It accepted {} and the absent block. The server reports version dev+4f337c41b.'
+    repro_handle: python3 -I /tmp/fhacc5644/mcp.py /tmp/fhacc5644/specs/d9.yaml <fhm_token>
+origin:
+    issue: 5644
+    pr: 5668
+    run_id: 5a8aab95-2bb1-440f-976a-79a68bcfe202
+    head_sha: 4f337c41b7bdaa74ca726194cb9522ee16ba0a83
+    recorded_at: 2026-11-28T17:17:40Z

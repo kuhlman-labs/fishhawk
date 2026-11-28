@@ -1,0 +1,14 @@
+id: scenario:issue-5644/cli-validate-accepts-merge-queue-depth
+statement: '`fishhawk validate` exits 0 for a version "2" workflow spec declaring `merge_queue: {depth: 3}`, for one declaring `merge_queue: {}`, and for one with no merge_queue block.'
+verify_hint: Build the fishhawk CLI from the checkout, write the three spec files to a temp dir, run `fishhawk validate <file>` on each and observe exit code 0 on the CLI.
+steps: 'Built the CLI from the sanctioned checkout (HEAD 4f337c41b = target git_sha) with cd cli && go build -o /tmp/fhacc5644/fishhawk ./cmd/fishhawk. Base doc: version ''2'', workflow feature_change with a plan stage (claude-code, produces plan/standard_v1) and an implement stage (claude-code, produces pull_request). Wrote base.yaml, d3.yaml (base + ''merge_queue: {depth: 3}'') and empty.yaml (base + ''merge_queue: {}'') to /tmp/fhacc5644/specs. Ran fishhawk validate on each.'
+assertions:
+    expected: exit 0 for depth 3, {} and absent
+    observed_at_record: 'All three exit 0 with ''<file>: OK''. depth 8 also exits 0.'
+    repro_handle: /tmp/fhacc5644/fishhawk validate /tmp/fhacc5644/specs/d3.yaml; echo $?
+origin:
+    issue: 5644
+    pr: 5668
+    run_id: 5a8aab95-2bb1-440f-976a-79a68bcfe202
+    head_sha: 4f337c41b7bdaa74ca726194cb9522ee16ba0a83
+    recorded_at: 2026-11-28T17:17:40Z

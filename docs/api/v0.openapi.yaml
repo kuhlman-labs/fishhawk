@@ -6277,7 +6277,7 @@ components:
         One resolved item in a `CampaignPreview` (#3647): the legible half of a
         `CampaignItem`, minus everything that only exists once a campaign row
         does (`id`, `run_id`, `state`, `pause_reason`).
-      required: [issue_ref, depends_on, position]
+      required: [issue_ref, depends_on, autonomy, position]
       properties:
         issue_ref:
           type: string
@@ -6299,7 +6299,11 @@ components:
         autonomy:
           type: string
           enum: [low, medium, high]
-          description: The item's autonomy tier; absent when the issue carries no `autonomy:*` label.
+          description: |
+            The item's autonomy tier. ALWAYS present on both the valid and the
+            invalid path: the declared `autonomy:*` tier, or the repository
+            conventions' default when the label is absent or unrecognised
+            (ADR-069 decision 4, #5316). Never empty.
         position:
           type: integer
           description: The item's 0-based place in the queue the campaign would be created with.
@@ -6517,7 +6521,12 @@ components:
             overlap guard's conservative rule (a `.md`, `.mdx`, `.markdown`,
             `.rst` or `.adoc` file outside `docs/review`, `docs/spec`,
             `docs/adr`, `docs/compliance` and instruction files); otherwise
-            `code`. `docs/api/v0.openapi.yaml` is `code`.
+            `code`. `docs/api/v0.openapi.yaml` is `code`. The class is the
+            preview's own rule, unchanged by #5604: the merge overlap guard
+            exempts a different set (`docs/**` or `*.md`), so a pair sharing
+            only such paths is not held at merge even when its class is
+            `code`, and a `docs_only` pair sharing a `.mdx`, `.markdown`,
+            `.rst` or `.adoc` path outside `docs/` is still held.
         remedy:
           type: string
           description: |
@@ -6525,7 +6534,9 @@ components:
             so the later item plans after the earlier one's PR opens, or
             confirm they touch unrelated parts of the file, then re-preview.
             `docs_only`: parallel plans are fine; the merges serialize through
-            the merge overlap guard.
+            the merge overlap guard. Since #5604 that last clause no longer
+            holds for `docs/**` and `*.md` paths, which the guard does not
+            hold (see `class`).
 
     CampaignItem:
       type: object
@@ -6887,6 +6898,28 @@ components:
           type: array
           maxItems: 256
           items: { $ref: '#/components/schemas/HostDispatcherHeartbeatRunRefusal' }
+        host_capacity:
+          type: integer
+          description: |
+            ADR-094 Amendment A5: the host's declared capacity, the limit of
+            `host:<label>:capacity` for the token's own label and account
+            while this heartbeat is fresh. Valid values are 1 to 64, but an
+            out-of-range integer (including one that overflows) is NOT a 400:
+            it drops the whole declaration (`host_capacity` and
+            `host_implement_limit`), the rest of the heartbeat is stored, and
+            `dropped_declaration` names the field. A string, fraction,
+            exponent or boolean is a structural 400 naming this field. `null`
+            means absent. Omitting it removes an earlier declaration, because
+            each heartbeat replaces the stored payload.
+        host_implement_limit:
+          type: integer
+          description: |
+            ADR-094 Amendment A5: the host's declared ceiling on
+            `local-implement:<label>`. While this heartbeat is fresh, every
+            marker caps that group at the lower of the workflow's value and
+            this one; it never raises it. Independent of `host_capacity`.
+            Valid values are 1 to 64, with the same drop rule, structural
+            400s, `null` and omission semantics as `host_capacity`.
 
     HostDispatcherHeartbeatRunRefusal:
       type: object
@@ -6922,6 +6955,22 @@ components:
           description: |
             How many `run_refusals` entries were dropped for an off-grammar
             `code`, `disposition` or `budget_source`; the rest was stored.
+        dropped_declaration:
+          type: string
+          enum: [host_capacity, host_implement_limit]
+          description: |
+            ADR-094 Amendment A5: the first out-of-range declaration field
+            (`host_capacity` checked first). Both declared limits were
+            dropped and the rest of the heartbeat was stored; the stored row
+            records the same field. Absent when nothing was dropped.
+        host_label:
+          type: string
+          description: |
+            The label the server stored the row under: the token subject's
+            `host-dispatcher/<host>` label. A declaration governs only
+            markers whose `host` equals it exactly, so `fishhawk-mcp
+            host-dispatch` warns once when it differs from its own resolved
+            host label. Absent from an older server.
 
     CampaignItemAwaitingDecision:
       type: object
@@ -6994,6 +7043,28 @@ components:
           maxLength: 1000
           description: Why the run's dispatches are held or released; 1..1000 bytes after trimming.
 
+    SplitFilingResumeResponse:
+      type: object
+      description: The split-filing resume result (`POST /v0/runs/{run_id}/split-filing/resume`, #3925).
+      required: [run_id, stage_id, state, phase_count, already_filed]
+      properties:
+        run_id: { $ref: '#/components/schemas/UUID' }
+        stage_id:
+          $ref: '#/components/schemas/UUID'
+          description: The run's own plan stage the filing is bound to.
+        state:
+          type: string
+          enum: [resuming, completed]
+          description: '`resuming` (202, a filer was launched) or `completed` (200, the filing already completed).'
+        phase_count:
+          type: integer
+          description: The approved split_proposal's phase count.
+        already_filed:
+          type: integer
+          description: Phases with a durable work_item_filed marker before this call; the filer skips them.
+        budget_seconds:
+          type: integer
+          description: 202 only. The longest the launched filing can run. A missing split_children_filed is not proof of progress; after this, call the resume again (409 split_filing_in_progress means it is still running).
     RunDispatchHoldResponse:
       type: object
       required: [run_id, action, changed]
@@ -8158,7 +8229,9 @@ components:
     HostDispatchRequest:
       description: |
         Optional body of `POST /v0/runs/{run_id}/stages/{stage_id}/host-dispatch`
-        (#3964). `host` is the caller's host label; it keys the host groups:
+        (#3964). `host` is the caller's host label; it also keys the interim
+        host memory hold (#5619: a held hold refuses the measured host's
+        label and an absent one), and it keys the host groups:
         the host capacity group `host:<host>:capacity` every admitted stage
         holds (ADR-094 D4, #4241), the default implement group
         `local-implement:<host>`, and the `local-verify:<host>` group (limit
@@ -8173,17 +8246,22 @@ components:
         POST it makes; an ADMISSION records it on the held slot and echoes it,
         so a waiter that lost its admission response can tell its own
         admission from another session's (two sessions on one host share
-        `host`). Absent or empty → none recorded. `capacity` (ADR-094 D4 as
-        amended by A2, #4241) is the host capacity the caller declares for
-        THIS request: the limit of `host:<host>:capacity` for this one
-        admission, 1..64. The MCP sends it only when `FISHHAWK_HOST_CAPACITY`
-        is set. Absent or `null` → the default 3. Nothing is stored, so a
-        request never resizes another request's admission, and two processes
-        on one host label that send different values each admit against
-        their own limit. Client-supplied and advisory (ADR-094 Q1), not a
-        security boundary. A value outside 1..64, or a non-integer (a string,
-        a fraction, a boolean), answers 400 `validation_failed` with
-        `details.field: capacity` before any stage read. An older daemon
+        `host`). Absent or empty → none recorded. `capacity` (ADR-094 D4,
+        #4241) is the host capacity the caller's process is configured with;
+        the MCP sends it only when `FISHHAWK_HOST_CAPACITY` is set. Under
+        ADR-094 Amendment A5 (#5614) it is validated and then IGNORED for
+        admission: the server sizes `host:<host>:capacity` from its governing
+        value, resolved once per request before admission from the first of
+        (a) a valid `host_capacity` in the FRESH host-dispatcher heartbeat
+        row whose account exactly equals the run's account and whose label
+        equals `host`, (b) fishhawkd's `--default-host-capacity` /
+        `FISHHAWKD_DEFAULT_HOST_CAPACITY`, (c) 3. When `capacity` is present
+        and differs from the governing value, the 200 carries
+        `capacity_warning` and the queued 409 carries
+        `details.capacity_warning` (`HostCapacityWarning`). A value outside
+        1..64, or a non-integer (a string, a fraction, a boolean), still
+        answers 400 `validation_failed` with `details.field: capacity` before
+        any stage read. An older daemon
         refuses the unknown key with 400 (`additionalProperties: false`), so
         a client that sets it fails closed until the daemon is upgraded.
       type: object
@@ -8201,7 +8279,28 @@ components:
           type: [integer, "null"]
           minimum: 1
           maximum: 64
-          description: The host capacity for this request's admission (default 3 when absent or null).
+          description: The caller's configured host capacity. Validated (1..64), but it never sizes admission (ADR-094 A5); a differing value earns `capacity_warning`.
+    HostCapacityWarning:
+      description: |
+        ADR-094 Amendment A5 (#5614): the request's `capacity` differed from
+        the host's governing capacity, which is what admission used. Carried
+        as `capacity_warning` on the host-dispatch 200 and as
+        `details.capacity_warning` on the 409 `concurrency_slot_queued`.
+        Absent when the request carried no `capacity` or it equalled the
+        governing value. Advisory: the admission decision is already made.
+      type: object
+      required: [request_capacity, governing_capacity, source]
+      properties:
+        request_capacity: { type: integer, minimum: 1, maximum: 64, description: The request body's `capacity`. }
+        governing_capacity: { type: integer, minimum: 1, maximum: 64, description: The limit `host:<host>:capacity` was admitted against. }
+        source:
+          type: string
+          enum: [declaration, fishhawkd_default, default]
+          description: |
+            Which rung supplied the governing capacity: `declaration` (a
+            fresh host-dispatcher heartbeat for the run's account and this
+            host label), `fishhawkd_default` (`--default-host-capacity`) or
+            `default` (3).
     HostDispatchConcurrency:
       description: |
         The host-dispatch 200 body's `concurrency` block (#3964): present only
@@ -8237,8 +8336,10 @@ components:
             The canonical group key (ADR-094 Amendment A1: the legacy strings
             stay canonical). `host:<host>:capacity` is the host capacity
             group every admitted stage holds one slot of (ADR-094 D4, #4241;
-            its limit is the request's `capacity`, default 3; reserved, so no
-            spec declares it); `local-implement:<host>` is the host's
+            its limit is the server's governing host capacity, ADR-094 A5:
+            a fresh dispatcher declaration, else fishhawkd's
+            `--default-host-capacity`, else 3; reserved, so no spec declares
+            it); `local-implement:<host>` is the host's
             implement group (the default for a local implement stage, and a
             declared `{group: implement, scope: host}`);
             `local-verify:<host>` is the host's verify group (limit 1: a
@@ -17822,7 +17923,17 @@ paths:
         merge-candidate verify pass) `dispatched` or `running` whose effective
         scope shares a path with what THIS pull request changes at its head
         (the forge's three-dot compare `base_ref...head_sha`, rename sources
-        included). A run that is only planned or parked (`pending`,
+        included). **Docs-only exemption (#5604, a partial relaxation of
+        ADR-115 D4):** an overlap whose every shared path is documentation —
+        `docs/**` or `*.md`, matched case-sensitively after `path.Clean`
+        (an absolute, `.`, `..` or `../` path never qualifies, and `.mdx`,
+        `.markdown`, `.rst` or `.adoc` outside `docs/` still block) — does
+        not refuse; the merge proceeds and the overlap surfaces at the other
+        run's rebase as a mechanical union conflict. One shared code path
+        refuses, and the blocker's `paths` then list every shared path,
+        documentation included. On an incomplete changed set a docs-only
+        candidate is still undetermined (fail closed). A run that is only
+        planned or parked (`pending`,
         `awaiting_host_dispatch`, `awaiting_approval`,
         `awaiting_scope_decision`) or terminal does not block. It FAILS
         CLOSED once a live implement exists elsewhere: `409
@@ -17852,7 +17963,13 @@ paths:
         arm of the auto-driver runs the SAME guard (#4582, see `POST
         /v0/runs/{run_id}/auto-drive`) with no override, and ADR-093 slice
         2's merge-on-pass (#4296) runs it under the run's merge-intent lock,
-        also with no override. Residual: the guard reads the state at POST
+        also with no override; a refusal there holds the queue entry and
+        appends a `merge_queue_overlap_refused` row that, since #5604, names
+        the blocking and undetermined runs and their shared paths
+        (`blocking[]`, `undetermined[]`, the entry shape of the `409`
+        details) beside the counts, code, reason and head. It is deduped per
+        decision, blocker set included, and withheld from run-bound
+        subjects. Residual: the guard reads the state at POST
         time (a push or dispatch between the read and the forge merge is not
         caught).
       tags: [runs]
@@ -18182,7 +18299,9 @@ paths:
             (4) and before case (7a), with NO new verdict row, nothing
             dispatched or enqueued. `overlapping_implement_in_flight`:
             another live run's implement-type stage scopes a path this pull
-            request changes. `overlap_undetermined`: the guard could not rule
+            request changes, at least one of them not documentation (an
+            overlap of only `docs/**` or `*.md` paths does not refuse,
+            #5604). `overlap_undetermined`: the guard could not rule
             that out and fails closed; `details.reason` is
             `changed_files_capped` (the forge's compare was truncated — the
             300-file cap or an omitted patch body), `rename_source_unknown`
@@ -20422,8 +20541,18 @@ paths:
         admitting arm is grouped. Each holds one slot of the host capacity
         group `host:<host>:capacity`, where `<host>` is the optional request
         body's `host` label (`unknown` when absent or empty) and the limit is
-        the body's `capacity` for THIS request (default 3; nothing is
-        stored). That covers plan, implement, acceptance, merge-candidate
+        the host's governing capacity (ADR-094 Amendment A5, #5614), resolved
+        once per request before admission: a valid `host_capacity` in the
+        FRESH host-dispatcher heartbeat for the run's exact account and this
+        `host`, else fishhawkd's `--default-host-capacity`, else 3. The
+        body's `capacity` is validated but never sizes admission; when it
+        differs, the 200 carries `capacity_warning` and the queued 409
+        `details.capacity_warning`. A fresh declared `host_implement_limit`
+        caps `local-implement:<host>` at the lower of the workflow's value
+        and the declared one, never raising it. A heartbeat read error falls
+        back to the fishhawkd default and drops the declared ceiling while
+        it lasts. Holders admitted under an earlier value keep holding. That
+        covers plan, implement, acceptance, merge-candidate
         verify passes, agent review stages and any other agent-executed
         host-dispatched stage (review capacity per account is ADR-094 D6,
         #4242, and is separate). Default sets per stage type, before the
@@ -20444,12 +20573,15 @@ paths:
         declared limit. The stage is admitted into every group of its set at
         once or queued in all of them (no partial hold), FIFO per group
         except that the capacity group is exempt from the multi-group FIFO
-        rule: it admits on holders plus earlier live waiters below the limit
-        alone. A queued stage reserves one capacity slot; later stages queue
-        only when holders plus earlier reservations fill capacity. At
-        capacity 3, two holding implements and one implement queued on
-        `local-implement:<host>` fill capacity, and a later plan, acceptance
-        or verify pass queues; at capacity 4 one slot stays free. The 200 block, the 409 details and both audit
+        rule: it admits on holders plus earlier capacity-bound waiters below
+        the limit alone. An earlier queued stage reserves a capacity slot only
+        while it is capacity-bound: every other group of its set would admit
+        it now (ADR-094 A4). A stage queued only on another group reserves
+        nothing, so later stages queue only when holders plus earlier
+        capacity-bound reservations reach the limit. At capacity 3 with
+        implement limit 2, two holding implements and any number of
+        implements queued on `local-implement:<host>` leave one capacity slot
+        for a plan, acceptance or verify pass. The 200 block, the 409 details and both audit
         rows list the set as `groups`; their top-level group fields describe
         the binding group (a non-capacity group whenever the set has one). On the `pending|awaiting_host_dispatch` arm a
         grouped stage is either ADMITTED (the same CAS to `dispatched`, plus a
@@ -20467,8 +20599,9 @@ paths:
         admitted on (settled, parked, reaped), or by the liveness backstop
         (no heartbeat for 45 minutes while `running`, 15 minutes while
         `dispatched`). The idempotent already-`dispatched` arm and a daemon
-        with no slot store are unchanged (with no slot store the body is not
-        parsed). Audit:
+        with no slot store admit unchanged (the body is not parsed when
+        neither a slot store nor the interim host memory hold below is
+        wired). Audit:
         `stage_concurrency_queued` (once per queue episode) and
         `stage_concurrency_admitted` (every grouped admission).
 
@@ -20504,9 +20637,16 @@ paths:
         off; INTERIM, absorbed later by ADR-100's adaptive concurrency
         controller. With `fishhawkd serve --enable-ops-monitor
         --ops-monitor-dispatch-hold` on a local deployment, while the ops
-        monitor's memory probe reads CRITICAL pressure, every NEW admission —
-        a `pending` or `awaiting_host_dispatch` stage — answers 409
-        `host_memory_pressure`. It is checked after every guard above and
+        monitor's memory probe reads CRITICAL pressure, a NEW admission —
+        a `pending` or `awaiting_host_dispatch` stage — for the MEASURED host
+        answers 409 `host_memory_pressure` (#5619). The measured host label is
+        `--ops-monitor-host-label`, else fishhawkd's own host label (the
+        `HostDispatchRequest.host` ladder). A marker whose `host` is the
+        measured label, or that names no host (`unknown`), is refused
+        (fail-closed); any other `host` is admitted. When no measured label
+        resolves, every marker is refused. With the hold wired the body is
+        parsed even without a slot store, so a malformed body answers 400
+        `validation_failed`. The hold is checked after every guard above and
         BEFORE the CAS and the slot admission, so it commits no transition
         and no queue row. The idempotent already-`dispatched` arm is never
         refused and nothing in flight is touched. A hold the ops monitor has
@@ -20555,10 +20695,13 @@ paths:
                       already-`dispatched` arm too, since that caller re-spawns.
                   concurrency:
                     $ref: '#/components/schemas/HostDispatchConcurrency'
+                  capacity_warning:
+                    $ref: '#/components/schemas/HostCapacityWarning'
         '400':
           description: |
             `validation_failed` — a malformed `run_id` or `stage_id` path
-            value, or (when a slot store is wired) a malformed request body:
+            value, or (when a slot store or the interim host memory hold is
+            wired) a malformed request body:
             not a JSON object, an unknown key, a body over 4 KiB, or a `host`
             longer than 253 characters or outside `[A-Za-z0-9._-]`. A body
             refusal reads no stage and commits nothing.
@@ -20607,7 +20750,9 @@ paths:
               `holders` describe the binding group (the highest position, ties
               preferring a non-capacity group, then canonical key order). A
               set of more than one group appends `; group set: [...]` to the
-              message.
+              message. `capacity_warning` (`HostCapacityWarning`, ADR-094 A5)
+              is present when the request's `capacity` differed from the
+              governing host capacity.
             - `dispatch_not_admissible` — the stage is in a `running`,
               terminal, or `awaiting_*` gate state, its run is terminal
               (`details.run_state`), a run locked to a non-local
@@ -20717,11 +20862,17 @@ paths:
               to cover every child (`fishhawk_await_children` names a stuck
               child and its recovery), then re-dispatch.
             - `host_memory_pressure` — the interim host memory hold (E85.11 /
-              #4330, default off): the ops monitor reads CRITICAL host memory
-              pressure, so a `pending` or `awaiting_host_dispatch` stage is
-              not admitted. `details` carries `stage_id`, `state`, `reason`
-              (the probe's observed numbers) and `retry` (`re-dispatch once
-              the ops monitor clears the condition`). Fires BEFORE the CAS and
+              #4330, default off): the ops monitor reads CRITICAL memory
+              pressure on the measured host, so a `pending` or
+              `awaiting_host_dispatch` stage dispatched there is not admitted.
+              Refused when the request's `host` is the measured label or
+              absent (`unknown`), or when no measured label resolved; any
+              other `host` is admitted (#5619). `details` carries `stage_id`,
+              `state`, `reason` (the probe's observed numbers), `retry`
+              (`re-dispatch once the ops monitor clears the condition`),
+              `host` (the measured host label, `unknown` when unresolved) and
+              `request_host` (the request's label, `unknown` when it named
+              none). The message names the measured host. Fires BEFORE the CAS and
               the slot admission, so the stage keeps its state and no queue
               row is written; unlike `concurrency_slot_queued` it carries no
               `Retry-After`, so a slot waiter stops and the operator
@@ -20930,10 +21081,11 @@ paths:
         export stay complete. This is not access control: any caller holding
         `read:audit` may request the category explicitly.
 
-        **Run-bound withhold (E83.60 / #4118, E83.61 / #4119, #4694).** For
-        a run-bound `mcp:run:<uuid>` caller, entries of category
-        `plan_scope_overlap` and `merge_overlap_overridden` (which name OTHER
-        runs) and `escape_recorded` (ADR-117 A1.6: the escape record the run's
+        **Run-bound withhold (E83.60 / #4118, E83.61 / #4119, #5604, #4694).**
+        For a run-bound `mcp:run:<uuid>` caller, entries of category
+        `plan_scope_overlap`, `merge_overlap_overridden` and
+        `merge_queue_overlap_refused` (which name OTHER runs) and
+        `escape_recorded` (ADR-117 A1.6: the escape record the run's
         reviews are measured against) are omitted from every non-chain read,
         a read that names the category included, BEFORE pagination; such a caller's
         `chain=true` read is refused `403 run_token_forbidden`. Operators are
@@ -21526,10 +21678,11 @@ paths:
         recent-activity read) still returns up to N visible entries. This is
         not access control.
 
-        **Run-bound withhold (E83.60 / #4118, E83.61 / #4119, #4694).** For
-        a run-bound `mcp:run:<uuid>` caller, entries of category
-        `plan_scope_overlap` and `merge_overlap_overridden` (which name OTHER
-        runs) and `escape_recorded` (ADR-117 A1.6) are omitted even when the
+        **Run-bound withhold (E83.60 / #4118, E83.61 / #4119, #5604, #4694).**
+        For a run-bound `mcp:run:<uuid>` caller, entries of category
+        `plan_scope_overlap`, `merge_overlap_overridden` and
+        `merge_queue_overlap_refused` (which name OTHER runs) and
+        `escape_recorded` (ADR-117 A1.6) are omitted even when the
         request names the category, BEFORE pagination. This one IS access
         control by subject;
         operators are unchanged.
@@ -22011,8 +22164,12 @@ paths:
 
         **Auth.** Only a valid `host-dispatcher/<host>` token holding
         `write:runs` (the ADR-104 Q4 profile grants it) may write. This is
-        the dispatcher's only server write that is not run-scoped; it adds
-        no dispatch reach.
+        the dispatcher's only server write that is not run-scoped. It
+        DECLARES the host's admission limits (ADR-094 Amendment A5):
+        `host_capacity` up to 64 and the `host_implement_limit` ceiling, for
+        the token's own label and account only. The marker reads a
+        declaration only from a fresh row whose account exactly equals the
+        run's account, so an untenanted row never governs a tenanted run.
 
         **Validation.** Structural errors answer 400 `validation_failed`
         naming `details.field`: a body over 256 KiB, malformed JSON, an
@@ -22029,7 +22186,14 @@ paths:
         loses control characters the same way, and one still outside the
         `code` grammar is stored as `invalid_tick_failure_code`, not refused.
         The dispatcher logs a non-zero `dropped_refusals` once per distinct
-        count.
+        count. A `host_capacity` or `host_implement_limit` that is not an
+        integer literal (a string, fraction, exponent, boolean, object or
+        array) is a 400 naming that field; an out-of-range or overflowing
+        integer instead drops both declared limits, stores the rest and
+        names the field in `dropped_declaration`. `dropped_declaration` is
+        server-only: a client that sends it gets the unknown-key 400.
+
+        **Response.** The 200 echoes `host_label`, the token subject's label.
       tags: [runs]
       requestBody:
         required: true
@@ -27765,6 +27929,24 @@ paths:
                       `runner_capability_absent`), NEVER to a decomposition
                       child (declined, reason `child_resume_kind_unsupported`),
                       and never to a fix-up dispatch.
+
+                      FIX-UP DISPATCH (#2630, audited since #3641). A fix-up
+                      dispatch is never served any held-commit kind: it must
+                      re-invoke the agent. When the stage's newest checkpoint
+                      is resumable and recorded a verified tree, the decline
+                      appends a `verified_tree_discarded` row with reason
+                      `fixup_dispatch`; the preview render (`/prompt-render`)
+                      writes none, and a `reverify` checkpoint records no tree,
+                      so it writes none either. For a `pr_open` checkpoint the
+                      row records a forgone no-agent resume, and the tree
+                      remains published on the run branch. The rule is one row
+                      per DECLINED FIX-UP DISPATCH while the checkpoint stays
+                      the stage's newest outcome, not one row per discarded
+                      tree: a runner-crash re-dispatch, a fix-up pass that ends
+                      with no changes (`fixup_no_changes`) and a pass that
+                      fails with no `/pull-request` report all leave it newest,
+                      so the next fix-up dispatch records another row for the
+                      same tree. No dedupe is applied.
                   held_commit_verified_tree_sha:
                     type: string
                     description: |
@@ -31308,6 +31490,135 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
 
+  /v0/runs/{run_id}/split-filing/resume:
+    post:
+      operationId: resumeSplitFiling
+      summary: Resume a stopped split-proposal child filing
+      description: |
+        The operator resume verb for a split-proposal child filing (#3925,
+        E50.25). Approving a plan that carries a `split_proposal` launches the
+        child filing DETACHED from the approval request, under a
+        phase-count-scaled budget. A filing that stopped part-way (budget
+        expiry, a provider or audit error, a process exit) leaves durable
+        per-phase `work_item_filed` markers and no `split_children_filed`
+        completion marker; this call re-enters the same hook, which files
+        only the phases with no durable marker. It is idempotent. MCP:
+        `fishhawk_resume_split_filing`.
+
+        **Binding.** It files only from the run's OWN plan stage (a parent
+        run's plan is never filed from here), only when that stage succeeded
+        at a gate with a recorded approve decision, and only from the stage's
+        own newest plan artifact when that artifact was created no later than
+        the stage's `ended_at` — the transition that succeeded the plan
+        stage. A same-state re-approval does not move `ended_at`, and
+        approve rows never move the binding: a vote recorded before a
+        revise_plan on the same stage does not block the revised plan. An
+        artifact created after `ended_at` is refused
+        `409 plan_changed_since_approval`: start a new run, because the
+        artifact changed after the plan gate closed. A succeeded stage with
+        no `ended_at` is refused with the same code and a remedy that names
+        the missing `ended_at`. Accepted residual: `created_at` is the
+        database's clock and `ended_at` the daemon's, so a skew of d errs
+        both ways. A daemon clock behind refuses a plan uploaded less than d
+        before approval. A daemon clock ahead admits one uploaded less than d
+        after the gate closed; that needs a plan upload onto a succeeded
+        stage, which #5601 closes.
+
+        **Progress.** A detached filing that aborts writes no terminal
+        marker, so a missing `split_children_filed` is not proof of progress.
+        `budget_seconds` on the 202 is the longest the launched filing can
+        run; the probe is this call itself: `409 split_filing_in_progress`
+        means a filing for the run is still running. Observe completion with
+        `split_filing` on `fishhawk_get_plan` or a `split_children_filed`
+        audit entry.
+
+        **Children filed by hand** carry no `SplitChildKey` idempotency
+        marker and no `work_item_filed` record, so a resume files those
+        phases again.
+
+        **Refusals, each decided before anything is written.**
+        `401 authentication_required` (anonymous, answered before the
+        account check); `403 run_token_forbidden` (any `mcp:run:` subject);
+        `403 insufficient_scope` (no `write:approvals`); `403
+        account_forbidden`; `400 validation_failed` (a non-UUID `run_id`);
+        `503 split_filing_resume_unconfigured` (no run, audit, artifact or
+        approval repository); `404 run_not_found`; `409 run_terminal` (a
+        failed or cancelled run; a succeeded run is admitted);
+        `409 plan_not_approved` (`details.reason` `no_plan_stage`,
+        `plan_stage_not_succeeded`, `gateless_plan_stage` or
+        `no_approve_decision`); `409 no_split_proposal` (`details.reason`
+        `no_plan_artifact`, `plan_artifact_undecodable` or
+        `no_split_proposal`); `409 plan_changed_since_approval`
+        (`details.artifact_id`, `artifact_created_at`, `stage_ended_at`
+        when recorded); `409 split_filing_repo_malformed`; `409 split_filing_no_parent_issue`;
+        `409 split_filing_in_progress` (`details.budget_seconds`); `409
+        split_filing_refused` (a prior over-cap refusal marker); `500
+        split_filing_resume_failed` (the plan load or the attribution append
+        failed; nothing launched); `500 internal_error` / `503
+        service_unavailable` (a store read failed; nothing written).
+
+        **Audit.** Every ADMITTED call (200 or 202) appends one chained
+        `split_filing_resume_requested` entry `{stage_id, artifact_id,
+        outcome, phase_count, already_filed, actor}` BEFORE any launch; an
+        append failure launches nothing. It is an internal category, not an
+        issue-comment surface. Refusals write nothing.
+
+        **Authorization.** An authenticated identity with `write:approvals`
+        (the scope plan approval needs) at the member tier of the run's
+        workspace account. A delegated operator-agent token holding
+        `write:approvals` is admitted: no approver-eligibility gate applies,
+        and the call files only what a recorded approval authorized. A
+        cookie session passes the scope check and is bounded by the member
+        tier. A host-dispatcher token is refused by its route allowlist.
+      tags: [runs]
+      parameters:
+        - { name: run_id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+      responses:
+        '200':
+          description: '`state: completed` — the filing already completed (`split_children_filed` present); nothing launched; the call was attributed.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SplitFilingResumeResponse' }
+        '202':
+          description: '`state: resuming` — a detached filer was launched for the phases with no durable marker; `budget_seconds` is its longest run.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SplitFilingResumeResponse' }
+        '400':
+          description: '`validation_failed` — `run_id` is not a UUID.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401':
+          description: '`authentication_required` — an authenticated operator token carrying `write:approvals` is required.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '403':
+          description: '`run_token_forbidden` (a run-bound `mcp:run:` token), `insufficient_scope` (no `write:approvals`), or `account_forbidden` (the run belongs to another workspace account).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: '`run_not_found`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: '`plan_not_approved`, `no_split_proposal`, `plan_changed_since_approval`, `run_terminal`, `split_filing_repo_malformed`, `split_filing_no_parent_issue`, `split_filing_in_progress` or `split_filing_refused`; each names its remedy. Nothing was written.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: '`split_filing_resume_failed` (the plan load or the attribution append failed) or `internal_error` (a store read failed). Nothing launched.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`split_filing_resume_unconfigured` (a required repository is not wired) or `service_unavailable` (the database is unreachable).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
   /v0/stages/{stage_id}/concurrency/promote:
     post:
       operationId: promoteQueuedStage
@@ -33294,6 +33605,38 @@ paths:
                   content_hash:
                     type: string
                     description: Hex sha256 of the uploaded bundle bytes.
+                  stage_state:
+                    type: string
+                    enum:
+                      [pending, awaiting_host_dispatch, dispatched, running,
+                       awaiting_approval, awaiting_children, awaiting_input,
+                       awaiting_scope_decision, awaiting_deploy_approval,
+                       awaiting_deployment, succeeded, failed, cancelled, superseded]
+                    description: |
+                      The stage's state after this upload (#5535), re-read from
+                      the stage row. `running` means the stage is held for the
+                      runner's `/pull-request` report (a push-gated implement
+                      stage). `failed` carries `stage_failure_kind` when the
+                      failure is classified. Absent when the stage cannot be
+                      read or does not belong to `run_id` (see #5587).
+                  stage_failure_kind:
+                    type: string
+                    enum: [trace_rejected, implement_review_rejected]
+                    description: |
+                      Present only with `stage_state: failed` (#5535).
+                      `trace_rejected`: the backend failed the stage at trace
+                      time (an unreadable bundle, an empty captured diff, an
+                      exit-75-only verify, or a policy violation on backend
+                      re-evaluation); a current runner keeps its verify pin and
+                      does not push, and the stage's `failure_reason` ends with
+                      `; verified head <sha> pinned at
+                      refs/fishhawk/checkpoints/<run>/<stage>-verify` when the
+                      signed manifest declared `verify_pin_head_sha`.
+                      `implement_review_rejected`: a gating implement review
+                      rejected the stage (#877); the runner still pushes and
+                      opens the PR, and the `/pull-request` handler closes it.
+                      Absent for any other failure, and whenever `stage_state`
+                      is absent.
         '400': { $ref: '#/components/responses/BadRequest' }
         '401':
           description: Signature invalid or no signing key for this run.

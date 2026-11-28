@@ -1,0 +1,14 @@
+id: scenario:issue-5644/cli-validate-refuses-non-integer-depth
+statement: '`fishhawk validate` exits non-zero for a v2 spec declaring `merge_queue: {depth: "3"}` (a string), and its output names `/merge_queue/depth`.'
+verify_hint: Run `fishhawk validate <file>`; observe a non-zero CLI exit code and an error line naming /merge_queue/depth.
+steps: 'Using the same base doc, wrote dstr.yaml (base + ''merge_queue: {depth: "3"}'') and ran fishhawk validate on it.'
+assertions:
+    expected: non-zero exit naming /merge_queue/depth
+    observed_at_record: 'exit 1, stderr ''<file>/merge_queue/depth: got string, want integer''. depth 2.5 is also refused: ''got number, want integer''.'
+    repro_handle: /tmp/fhacc5644/fishhawk validate /tmp/fhacc5644/specs/dstr.yaml; echo $?
+origin:
+    issue: 5644
+    pr: 5668
+    run_id: 5a8aab95-2bb1-440f-976a-79a68bcfe202
+    head_sha: 4f337c41b7bdaa74ca726194cb9522ee16ba0a83
+    recorded_at: 2026-11-28T17:17:40Z

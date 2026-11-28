@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
@@ -42,14 +43,42 @@ const hostDispatchReasonEarlierStageFailed = "earlier_stage_failed"
 const hostDispatchReasonFanInVerifyPending = "fan_in_verify_pending"
 
 // HostAdmissionHold is the interim host-dispatch admission hold (E85.11 /
-// #4330; Config.HostAdmissionHold). Held reports whether NEW admissions are
-// held at now and a human-readable reason. Production is
-// *opsmonitor.AdmissionHold, whose Held also reads false once the ops
+// #4330; Config.HostAdmissionHold). Held reports whether the measured host's
+// memory pressure holds NEW admissions at now and a human-readable reason.
+// Host is the label of the host whose pressure the hold measured (#5619), in
+// the marker's {"host"} vocabulary; "" reads as concurrency.UnknownHost.
+// Which markers a held hold refuses is hostAdmissionHoldApplies. Production
+// is *opsmonitor.AdmissionHold, whose Held also reads false once the ops
 // monitor has not updated it for 3 x its effective interval, so a dead
 // ticker cannot pin it. INTERIM: ADR-100's adaptive concurrency controller
 // absorbs it.
 type HostAdmissionHold interface {
 	Held(now time.Time) (held bool, reason string)
+	Host() string
+}
+
+// measuredAdmissionHost is the hold's measured-host label, with "" read as
+// concurrency.UnknownHost.
+func measuredAdmissionHost(measured string) string {
+	if measured == "" {
+		return concurrency.UnknownHost
+	}
+	return measured
+}
+
+// hostAdmissionHoldApplies reports whether a held HostAdmissionHold refuses a
+// marker (#5619). A marker naming the measured host is held. A marker naming
+// NO host (concurrency.UnknownHost: a bodyless or pre-#4212 client) is held
+// too, fail-closed, because it cannot show that it spawns elsewhere. Any
+// other label is NOT held: that host's memory was not measured. An
+// UNRESOLVED measured host ("" or concurrency.UnknownHost) has nothing to
+// compare with, so it holds EVERY marker, also fail-closed.
+func hostAdmissionHoldApplies(measured, requested string) bool {
+	measured = measuredAdmissionHost(measured)
+	if measured == concurrency.UnknownHost {
+		return true
+	}
+	return requested == measured || requested == concurrency.UnknownHost
 }
 
 // hostDispatchHoldRetry is the `retry` detail on the 409
@@ -76,11 +105,17 @@ const hostDispatchHoldRetry = "re-dispatch once the ops monitor clears the condi
 // queued first. With a slot store wired every stage on the admitting arm is
 // grouped (it holds a host capacity slot, ADR-094 D4 / #4241), so it is
 // omitted only on the nil-store and idempotent arms.
+//
+// CapacityWarning (ADR-094 A5) is present only on a grouped admission whose
+// request sent a capacity that differs from the host's governing capacity:
+// it names both values and the governing source. The request's capacity is
+// validated but never sizes admission.
 type hostDispatchResponse struct {
-	Transitioned bool                     `json:"transitioned"`
-	StageState   string                   `json:"stage_state"`
-	BaseBranch   string                   `json:"base_branch,omitempty"`
-	Concurrency  *hostDispatchConcurrency `json:"concurrency,omitempty"`
+	Transitioned    bool                     `json:"transitioned"`
+	StageState      string                   `json:"stage_state"`
+	BaseBranch      string                   `json:"base_branch,omitempty"`
+	Concurrency     *hostDispatchConcurrency `json:"concurrency,omitempty"`
+	CapacityWarning *hostCapacityWarning     `json:"capacity_warning,omitempty"`
 }
 
 // handleHostDispatchStage implements
@@ -101,8 +136,11 @@ type hostDispatchResponse struct {
 //
 // Concurrency groups (#3964 / ADR-087, ADR-094 D4/D5 / #4241): with
 // Config.Concurrency wired, EVERY stage on the admitting arm is grouped: it
-// holds one slot of host:<host>:capacity (the request's declared capacity,
-// default 3) plus its type's default groups (local-implement:<host> for an
+// holds one slot of host:<host>:capacity at the host's GOVERNING capacity
+// (ADR-094 A5: the fresh dispatcher declaration for the run's account and
+// this label, else fishhawkd's --default-host-capacity, else 3; the
+// request's capacity is validated and, when it differs, answered with a
+// capacity_warning) plus its type's default groups (local-implement:<host> for an
 // implement, local-verify:<host> for a merge-candidate verify pass) plus any
 // spec-declared groups. It takes that CAS only when every group of its set
 // has a free slot; otherwise it is QUEUED — 409 concurrency_slot_queued, the
@@ -199,12 +237,18 @@ type hostDispatchResponse struct {
 // Host memory hold (E85.11 / #4330, INTERIM until ADR-100's adaptive
 // concurrency controller): with Config.HostAdmissionHold wired and held, a
 // stage in either admissible arm — `pending` or `awaiting_host_dispatch` —
-// returns 409 host_memory_pressure (details reason + retry) AFTER every
-// eligibility and dependency guard and BEFORE the CAS / slot admission, so
-// it commits no transition and no queue row. The idempotent `dispatched`
-// arm is deliberately NOT checked (a spawn attempt already exists), and
-// nothing in flight is refused or killed. A plain 409, not the queued one:
-// an MCP slot waiter stops on it and the operator re-dispatches.
+// returns 409 host_memory_pressure (details reason, retry, host,
+// request_host) AFTER every eligibility and dependency guard and BEFORE the
+// CAS / slot admission, so it commits no transition and no queue row. The
+// hold is keyed to the host whose memory was measured (#5619): it refuses a
+// marker naming that host or no host, and every marker when the measured host
+// is unresolved; any other host's marker is admitted with a WARN (see
+// hostAdmissionHoldApplies). The body is therefore parsed, and a malformed one
+// answers 400 validation_failed, whenever the hold or a slot store is wired.
+// The idempotent `dispatched` arm is deliberately NOT checked (a spawn attempt
+// already exists), and nothing in flight is refused or killed. A plain 409,
+// not the queued one: an MCP slot waiter stops on it and the operator
+// re-dispatches.
 //
 // Decomposed-parent acceptance (#4080): an ACCEPTANCE stage of a run that has
 // decomposed children returns 409 acceptance_integration_incomplete — on every
@@ -271,13 +315,15 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 
 	// Optional {"host", "admission_nonce", "capacity"} body (#3964, #4241):
 	// the client's host label keys the host groups, a slot waiter's nonce is
-	// recorded on the slot it is admitted to, and the declared capacity sizes
-	// this request's host capacity group. Parsed only when a slot store is
-	// wired (a nil store keeps today's body-ignoring marker byte-identical),
+	// recorded on the slot it is admitted to, and the capacity is validated
+	// but no longer sizes the host capacity group (ADR-094 A5: it only
+	// decides the capacity_warning). The host label also keys the host
+	// memory hold (#5619). Parsed only when a slot store or the memory hold
+	// is wired (with both nil the marker keeps ignoring the body),
 	// after the dev-mode refusal, the auth ladder and the id parse, and
 	// before any stage read — a 400 leaves the stage untouched.
 	body := hostDispatchRequest{host: concurrency.UnknownHost}
-	if s.cfg.Concurrency != nil {
+	if s.cfg.Concurrency != nil || s.cfg.HostAdmissionHold != nil {
 		if body, ok = s.parseHostDispatchBody(w, r); !ok {
 			return
 		}
@@ -596,15 +642,26 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 
 	// Host memory hold (E85.11 / #4330, INTERIM): only the two admissible
 	// arms reach here (the idempotent dispatched arm returned above), so the
-	// hold refuses every NEW admission and nothing already spawned. Before
-	// the CAS / slot admission, so a refusal commits no state.
+	// hold refuses NEW admissions and nothing already spawned. Keyed to the
+	// measured host (#5619, hostAdmissionHoldApplies): a marker for another
+	// host is admitted and WARN-logged. Before the CAS / slot admission, so a
+	// refusal commits no state.
 	if s.cfg.HostAdmissionHold != nil {
 		if held, reason := s.cfg.HostAdmissionHold.Held(time.Now()); held {
-			s.writeError(w, r, http.StatusConflict, "host_memory_pressure",
-				"new host-dispatch admissions are held while host memory pressure is critical",
-				map[string]any{"stage_id": stageID.String(), "state": string(stage.State),
-					"reason": reason, "retry": hostDispatchHoldRetry})
-			return
+			measured := measuredAdmissionHost(s.cfg.HostAdmissionHold.Host())
+			if hostAdmissionHoldApplies(measured, host) {
+				s.writeError(w, r, http.StatusConflict, "host_memory_pressure",
+					fmt.Sprintf("new host-dispatch admissions for host %q are held while its memory pressure is critical", measured),
+					map[string]any{"stage_id": stageID.String(), "state": string(stage.State),
+						"reason": reason, "retry": hostDispatchHoldRetry,
+						"host": measured, "request_host": host})
+				return
+			}
+			s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
+				"host dispatch: memory hold is held for another host; this marker is not held by it",
+				slog.String("stage_id", stageID.String()), slog.String("run_id", runID.String()),
+				slog.String("measured_host", measured), slog.String("request_host", host),
+				slog.String("reason", reason))
 		}
 	}
 
@@ -644,14 +701,21 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 	var slot *hostDispatchConcurrency
 	//
 	// Every stage that reaches this arm with a slot store wired is grouped
-	// (ADR-094 D4/D5, #4241): it holds one slot of host:<host>:capacity,
-	// sized by THIS request's declared capacity (else
-	// concurrency.DefaultHostCapacity) and used for this Admit call only.
+	// (ADR-094 D4/D5, #4241): it holds one slot of host:<host>:capacity at
+	// the host's governing capacity, resolved ONCE here before Admit
+	// (ADR-094 A5, resolveHostLimits). A fresh declared host_implement_limit
+	// caps local-implement:<host> (applyHostImplementCeiling), and a request
+	// capacity that differs from the governing one is answered with
+	// capacity_warning on the 200 and on the queued 409.
 	var groups []concurrency.GroupRequest
+	var capWarning *hostCapacityWarning
 	grouped := false
 	if s.cfg.Concurrency != nil {
+		limits := s.resolveHostLimits(r.Context(), runRow, host)
+		capWarning = capacityWarning(body.capacity, limits)
 		var rerr error
-		groups, rerr = s.resolveStageConcurrency(r.Context(), runRow, stage, host, body.capacityLimit())
+		groups, rerr = s.resolveStageConcurrency(r.Context(), runRow, stage, host, limits.capacity)
+		groups = applyHostImplementCeiling(groups, host, limits.implementLimit)
 		grouped = true
 		if rerr != nil {
 			// Unreachable for a validated spec (ADR-094 A1 keys admit no ':'
@@ -667,7 +731,7 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 	switch cas, isCAS := s.cfg.RunRepo.(run.StageCASTransitioner); {
 	case grouped:
 		var queued bool
-		updated, slot, queued, err = s.admitGroupedStage(w, r, stage, groups, host, nonce, expedited)
+		updated, slot, queued, err = s.admitGroupedStage(w, r, stage, groups, host, nonce, expedited, capWarning)
 		if queued {
 			return
 		}
@@ -752,10 +816,11 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 	}
 
 	s.writeJSON(w, r, http.StatusOK, hostDispatchResponse{
-		Transitioned: true,
-		StageState:   string(updated.State),
-		BaseBranch:   baseBranch,
-		Concurrency:  slot,
+		Transitioned:    true,
+		StageState:      string(updated.State),
+		BaseBranch:      baseBranch,
+		Concurrency:     slot,
+		CapacityWarning: capWarning,
 	})
 }
 

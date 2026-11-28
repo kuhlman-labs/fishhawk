@@ -57,7 +57,10 @@ repository has an implement stage dispatched or running whose planned files
 include a path this pull request changes (409
 `overlapping_implement_in_flight`): merging would move the base under that
 agent. Runs that are only planned or parked do not block, and neither does the
-run's own decomposition lineage. When a live implement exists elsewhere and the
+run's own decomposition lineage. An overlap made only of documentation (paths
+under `docs/` or ending in `.md`) does not block either: the other run meets it
+as a rebase conflict instead. One shared code path still blocks, and the
+refusal then lists every shared path. When a live implement exists elsewhere and the
 overlap cannot be decided (a truncated forge compare, a run whose scope does
 not resolve, a GitLab run whose changed paths cannot be read), the verb refuses
 409 `overlap_undetermined`; a read failure is 502 `overlap_check_failed`.
@@ -217,10 +220,14 @@ The same marker can also hold new dispatches while the host is short of
 memory, which the table does not spell out either. The hold is off by
 default and interim (the planned adaptive concurrency controller replaces
 it): `fishhawkd serve --enable-ops-monitor --ops-monitor-dispatch-hold` on a
-local deployment turns it on. While the ops monitor reads critical memory
-pressure, a `pending` or `awaiting_host_dispatch` stage is refused with 409
-`host_memory_pressure`, `details.reason` and `details.retry`, and the stage
-keeps its state. A stage that is already `dispatched` keeps its idempotent
+local deployment turns it on. The hold is keyed to the host whose memory was
+measured: `--ops-monitor-host-label`, or the server's own host label when the
+flag is unset. While the ops monitor reads critical memory pressure, a
+`pending` or `awaiting_host_dispatch` stage is refused if the marker's `host`
+is that label or is absent. A marker for another host is admitted, and if no
+measured label can be resolved every marker is refused. The refusal is 409
+`host_memory_pressure` with `details.reason`, `details.retry`, `details.host`
+and `details.request_host`, and the stage keeps its state. A stage that is already `dispatched` keeps its idempotent
 200, and nothing in flight is stopped. Re-dispatch once the condition
 clears.
 
@@ -230,14 +237,24 @@ stage holds one slot of the host capacity group `host:<host>:capacity`. That
 covers a plan, an implement, an acceptance, a merge-candidate verify pass, an
 agent review and any other agent-run stage. An implement also holds
 `local-implement:<host>`, and a verify pass `local-verify:<host>`. The
-capacity limit applies to one request: the optional body field `capacity`
-(1 to 64), which the MCP server sends from `FISHHAWK_HOST_CAPACITY`, and 3
-when it is absent. Nothing is stored, so set the variable to the same value
-in every process that dispatches for the host. A queued stage reserves one
-capacity slot; later stages queue only when holders plus earlier
-reservations fill capacity. At capacity 3, two
-running implements and one queued implement fill it, and a later plan,
-acceptance or verify pass queues; at capacity 4 one slot stays free. A
+server sets the capacity limit, not the request. It uses a valid
+`host_capacity` from the host dispatcher's fresh heartbeat for the run's
+account and the marker's `host`, else fishhawkd's `--default-host-capacity`
+(`FISHHAWKD_DEFAULT_HOST_CAPACITY`), else 3. A dispatcher can also declare
+`host_implement_limit`, which caps `local-implement:<host>` at the lower of
+the workflow's value and the declared one. The optional body field `capacity`
+(1 to 64, which the MCP server sends from `FISHHAWK_HOST_CAPACITY`) is still
+checked, but it does not size admission. When it differs from the governing
+value, the 200 carries `capacity_warning` and the queued 409 carries
+`details.capacity_warning`, each naming `request_capacity`,
+`governing_capacity` and `source` (`declaration`, `fishhawkd_default` or
+`default`). An earlier queued stage
+reserves a capacity slot only while every other group of its set would
+admit it now (ADR-094 A4); a stage queued only on another group reserves
+nothing. Later stages queue only when holders plus those reservations reach
+the limit. At capacity 3 with implement limit 2, two running implements and
+any number of queued implements leave one capacity slot for a plan,
+acceptance or verify pass. A
 queued stage gets 409 `concurrency_slot_queued` and keeps its state. A
 `capacity` outside 1 to 64, or one that is not an integer, gets 400
 `validation_failed` with `details.field` `capacity`. A workflow stage's
@@ -256,7 +273,7 @@ _Generated from the canonical sources by `scripts/gen-site-reference`; do not ed
 
 ## Operations
 
-The v0 REST API exposes **190 operations** across the paths below, generated from [`docs/api/v0.openapi.yaml`](https://github.com/kuhlman-labs/fishhawk/blob/main/docs/api/v0.openapi.yaml). That document is the source of truth; this table is its published rendering.
+The v0 REST API exposes **191 operations** across the paths below, generated from [`docs/api/v0.openapi.yaml`](https://github.com/kuhlman-labs/fishhawk/blob/main/docs/api/v0.openapi.yaml). That document is the source of truth; this table is its published rendering.
 
 | Method | Path | Summary |
 |---|---|---|
@@ -410,6 +427,7 @@ The v0 REST API exposes **190 operations** across the paths below, generated fro
 | `POST` | `/v0/runs/{run_id}/merge-queue/promote` | Promote a held merge-queue entry to the head of its base's line |
 | `POST` | `/v0/runs/{run_id}/merge-queue/withdraw` | Withdraw the merge intent of a yielded merge-queue entry |
 | `POST` | `/v0/runs/{run_id}/dispatch-hold` | Set or clear an operator dispatch hold on a run |
+| `POST` | `/v0/runs/{run_id}/split-filing/resume` | Resume a stopped split-proposal child filing |
 | `POST` | `/v0/stages/{stage_id}/concurrency/promote` | Promote a queued waiter to the front of its concurrency group |
 | `POST` | `/v0/concerns/{concern_id}/waive` | Waive an open review concern with an audited reason |
 | `POST` | `/v0/concerns/{concern_id}/waive-proposal` | Propose a waive of a server-check concern for a human to confirm |

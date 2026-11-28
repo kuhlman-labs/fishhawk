@@ -1,0 +1,14 @@
+id: scenario:issue-5644/cli-validate-refuses-out-of-range-depth
+statement: '`fishhawk validate` exits non-zero for a v2 spec declaring `merge_queue: {depth: 0}` and for one declaring `merge_queue: {depth: 9}`, and its output names the field (`/merge_queue/depth`).'
+verify_hint: Run `fishhawk validate <file>` on each fixture; observe a non-zero CLI exit code and an error line naming /merge_queue/depth.
+steps: 'Using the same base doc, wrote d0.yaml (base + ''merge_queue: {depth: 0}'') and d9.yaml (base + ''merge_queue: {depth: 9}''), then ran fishhawk validate on each.'
+assertions:
+    expected: non-zero exit and an error line naming /merge_queue/depth
+    observed_at_record: 'd0: exit 1, stderr ''<file>/merge_queue/depth: got 0, want 1''. d9: exit 1, ''<file>/merge_queue/depth: got 9, want 8''. depth -1 is also refused, at the same path.'
+    repro_handle: /tmp/fhacc5644/fishhawk validate /tmp/fhacc5644/specs/d9.yaml; echo $?
+origin:
+    issue: 5644
+    pr: 5668
+    run_id: 5a8aab95-2bb1-440f-976a-79a68bcfe202
+    head_sha: 4f337c41b7bdaa74ca726194cb9522ee16ba0a83
+    recorded_at: 2026-11-28T17:17:40Z

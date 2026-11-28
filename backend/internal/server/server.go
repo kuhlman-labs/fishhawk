@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -566,9 +567,11 @@ type Config struct {
 	// HostDispatcherHeartbeatRepo persists each host dispatcher's latest
 	// per-tick heartbeat, one row per (account, host) (#5489, ADR-104
 	// Amendment A2). POST /v0/host-dispatchers/heartbeat writes it; the
-	// campaign status awaiting block reads it. Nil leaves the endpoint
-	// answering 503 not_configured and the awaiting block on its legacy
-	// classification.
+	// campaign status awaiting block reads it, and the host-dispatch marker
+	// reads the (run account, marker label) row's declared host limits
+	// (ADR-094 A5, resolveHostLimits). Nil leaves the endpoint answering 503
+	// not_configured, the awaiting block on its legacy classification, and
+	// the marker on DefaultHostCapacity's fallback.
 	HostDispatcherHeartbeatRepo dispatcherheartbeat.Repository
 
 	// GateMerger is the forge-resolved merge seam the local auto-driver
@@ -971,12 +974,26 @@ type Config struct {
 	// backend/internal/concurrency/README.md.
 	Concurrency concurrency.Store
 
+	// DefaultHostCapacity is fishhawkd's --default-host-capacity /
+	// FISHHAWKD_DEFAULT_HOST_CAPACITY (ADR-094 Amendment A5 item 2(b)): the
+	// limit of host:<host>:capacity when no FRESH dispatcher heartbeat for the
+	// run's exact account and the marker's label declares a valid
+	// host_capacity. 0 means unset, and a value outside
+	// 1..concurrency.MaxLimit is treated as unset (fishhawkd refuses one at
+	// start-up; this is defence in depth), so the ladder falls to
+	// concurrency.DefaultHostCapacity. See resolveHostLimits.
+	DefaultHostCapacity int
+
 	// HostAdmissionHold is the optional, default-off INTERIM dispatch hold
 	// (E85.11 / #4330): while it reads held, the host-dispatch marker
-	// refuses every NEW admission — a stage at pending OR
+	// refuses a NEW admission — a stage at pending OR
 	// awaiting_host_dispatch — with 409 host_memory_pressure and commits no
 	// transition; the already-dispatched idempotent arm and every in-flight
-	// stage are untouched. Wired from serve.go only under
+	// stage are untouched. The hold is keyed to the host whose memory was
+	// measured (Host, #5619): only a marker naming that host, or no host, is
+	// refused (every marker when the measured host is unresolved), and the
+	// marker parses its body whenever this is wired. Wired from serve.go only
+	// under
 	// --enable-ops-monitor --ops-monitor-dispatch-hold on a local deployment
 	// (the same *opsmonitor.AdmissionHold the ops monitor ticker updates);
 	// nil keeps the marker byte-identical. ADR-100's adaptive concurrency
@@ -1332,6 +1349,25 @@ type Server struct {
 	// group under a child-count-scaled budget. Shutdown drains it alongside
 	// bgBranchSweeps, bounded by the shutdown context.
 	bgRefinementFiling sync.WaitGroup
+
+	// bgSplitFiling tracks the DETACHED split-proposal child filing (#3925):
+	// a plan-stage approval (and the split-filing resume verb) runs
+	// fileSplitProposalChildrenFrom on a goroutine in this group under a
+	// phase-count-scaled budget (splitFilingBudgetFor), so a client timeout
+	// can no longer truncate it. Shutdown drains it alongside
+	// bgRefinementFiling, bounded by the shutdown context.
+	bgSplitFiling sync.WaitGroup
+	// splitFiling is the process-local per-run single-flight registry every
+	// split-filing launch claims (#3925, split_filing_detach.go). Built in New.
+	splitFiling *splitFilingRegistry
+	// splitFilingLaunches counts detached split-filing launches, so a test can
+	// assert a refused or skipped claim launched nothing.
+	splitFilingLaunches atomic.Int64
+	// splitFilingPreLaunch is a TEST-ONLY seam, nil in production: when set,
+	// finishApprovalAdvance calls it with the advanced plan stage after the
+	// stage commit and before the split-filing launch (the commit-to-launch
+	// window a concurrent resume must observe as in progress).
+	splitFilingPreLaunch func(*run.Stage)
 
 	// bgTransferShadows tracks the DETACHED shadow verdict-transfer decisions
 	// (E87.2 / #4293); tests wait on it. Shutdown deliberately does not: a
@@ -1723,6 +1759,7 @@ func New(cfg Config) *Server {
 	if s.mcpRoute.mode == mcpRouteEnabled {
 		s.mcpHandler = newMCPHandler(s.mcpRoute, cfg.MCPServerFactory, cfg.Logger)
 	}
+	s.splitFiling = newSplitFilingRegistry()
 	s.http = &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           s.buildHandler(),
@@ -1783,7 +1820,8 @@ func (s *Server) Start() error {
 // drains, it also waits for any detached advisory review goroutines
 // (#584), any detached grooming apply (E54.77 / #3232), any detached
 // proposal-report apply (bgReportApply: the upkeep apply, #3924), any
-// detached refinement filing (bgRefinementFiling, #4153) and the periodic
+// detached refinement filing (bgRefinementFiling, #4153), any detached
+// split-proposal child filing (bgSplitFiling, #3925) and the periodic
 // merge-candidate queue pump with any admission it is running
 // (bgMergeQueuePump, #4303) to finish, bounded by the same shutdown context
 // so a hung reviewer or a wedged forge can't block shutdown past the
@@ -1822,6 +1860,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		s.bgBranchSweeps.Wait()
 		s.bgCampaignBoardSweeps.Wait()
 		s.bgRefinementFiling.Wait()
+		s.bgSplitFiling.Wait()
 		s.bgMergeQueuePump.Wait()
 		close(done)
 	}()
@@ -1888,6 +1927,12 @@ func (s *Server) waitCampaignBoardSweeps() { s.bgCampaignBoardSweeps.Wait() }
 // Production code never calls it (Shutdown drains the same group, bounded by
 // its context).
 func (s *Server) waitRefinementFiling() { s.bgRefinementFiling.Wait() }
+
+// waitSplitFiling blocks until every detached split filing (#3925) has
+// finished — the deterministic sync point tests use before asserting on the
+// File requests and audit markers a detached filing writes. Production code
+// never calls it (Shutdown drains the same group, bounded by its context).
+func (s *Server) waitSplitFiling() { s.bgSplitFiling.Wait() }
 
 // resolveRepoScope resolves the GitHub App installation for owner/name into a
 // forge.CredentialScope (ADR-058 / #1855), the input the scope-taking
