@@ -141,6 +141,7 @@ The live major — write new specs here.
 | `reviewer_personas` | object | optional |  | Named reviewer personas (ADR-084 / E55.8 / #3753): a map from a snake_case persona name (^[a-z][a-z0-9_]*$, the v2 identifier rule — a non-matching key is refused as an additional property) to a persona declaring a model configuration and a remit document. A plan or implement stage ATTACHES personas by name through its `reviewers.personas` list; each attached persona runs as a SEPARATE reviewer invocation with its OWN prompt (the stage's review prompt plus the persona's remit and, for a persona declaring `decision_record`, the decision-record index and the records selected for the change), in addition to the stage's standard `reviewers.agents`, whose prompt is unchanged. A persona inherits the stage's review authority and counts toward the round's configured reviewers. A persona is DECLARED here and never auto-discovered. Every declared persona must be attached by at least one stage of the RESOLVED document OR required by at least one workflow escalation's `require.reviewers` (ADR-084 D2(c) / E55.9 / #3754) — one declared and attached nowhere is refused as a control that does nothing, and every attached name must resolve to an entry here; both rules, plus the remit path rule and the persona agent's agent_version syntax, are enforced at semantic validation by the backend and `fishhawk validate`. Declared by workflow-v2; accepted whenever present (v2 has no minor chain — a field is accepted because the schema declares it, not because the document declared a high enough minor). |
 | `verdict_transfer` | `verdict_transfer` | optional |  | The repository's merge-candidate verdict-transfer surface (ADR-124 / #4657, amending ADR-098): ONE top-level block per repository, never one per workflow, so no workflow carries a narrower surface. It is read from the run's cached ADMISSION spec, so a pull request cannot change the surface its own transfer decision uses, and an edit applies to runs admitted after it merges. An ABSENT block refuses every transfer (`undecidable:surface_undeclared`). Only the member types and the closed member set are schema-enforced: an empty, incomplete or malformed declaration is a classification refusal, never an admission failure. Members: `$defs/verdict_transfer`. Declared by workflow-v2; accepted whenever present (v2 has no minor chain). |
 | `merge_method` | string | optional | enum: `squash`, `merge`, `rebase` | The repository's forge merge method (ADR-110 portability; E93.2 / #4658): the method every merge path of a run dispatches with — inline merge_run, a delegated merge, merge-on-pass and the check-gated auto-merge stage. ONE top-level declaration per repository, never one per workflow. It is read from the run's cached ADMISSION spec, so a pull request cannot change the method its own merge uses, and an edit applies to runs admitted after it merges. ABSENT means `squash`, the product default, so a repository that declares nothing keeps today's squash merge. Declared by workflow-v2 only: v0 and v1 stay frozen, refuse the key, and always merge with squash. GitHub honours all three values per pull request, subject to the repository's own merge settings; a method those settings disallow is refused by the forge and reported as merge_method_refused. GitLab mapping: `squash` sends squash=true; `merge` sends an explicit squash=false, so a merge request author's squash selection is overridden and the project's merge-method setting decides the commit shape; `rebase` is refused BEFORE the merge-dispatch claim, because a GitLab merge request merge has no per-request merge method. |
+| `merge_queue` | `merge_queue` | optional |  | The speculative merge-train block (ADR-150 D1, E115.1 / #5644): declares the train depth; absent means 1. The effective depth is resolved by the merge queue (ADR-150 D1, #5645). Members: `$defs/merge_queue`. |
 
 #### workflow-v2 — definitions
 
@@ -474,6 +475,14 @@ The repository's declared verdict-transfer surface (ADR-124 / #4657). ADR-096 ve
 | `inert_paths` | array of string | optional |  | Declared-inert patterns (root-anchored doublestar), consulted ONLY for a changed path that no other class covers. They are checked after `global_surface`, `opaque_paths` and the import-graph adapter's coverage, so an inert entry never removes a path from graph reach or from the shared-artifact rule; it only stops an otherwise-unclassified path refusing as `undecidable:unclassified_path`. Inertness is declared, never defaulted. |
 | `opaque_paths` | array of string | optional |  | Root-anchored doublestar patterns naming subtrees whose change the classifier refuses to reason about: a changed path matching one (and no `global_surface` pattern) refuses transfer as `undecidable:opaque_path:<path>`. |
 | `completeness_check` | string | optional |  | A DECLARATIVE reference naming the conformance test or harness that proves this declaration covers every verify input (ADR-124 D4). fishhawkd NEVER executes, evaluates or interpolates it: the value is plain text, and only its presence matters. Enforce mode acts only for a declaration naming one; without it (absent, empty or whitespace only) the repository's transfer decisions stay in shadow. |
+
+##### `merge_queue`
+
+Declares the speculative merge-train depth (ADR-150 D1); absent means 1. The effective depth is resolved by the merge queue (ADR-150 D1, #5645).
+
+| Field | Type | Required | Constraints | Description |
+|---|---|---|---|---|
+| `depth` | integer | optional | min: `1`; max: `8` | The declared train depth, an integer from 1 to 8; absent means 1. |
 
 
 ### `workflow-v1`
@@ -907,6 +916,8 @@ Shape deltas only — a field whose description changed but whose type, required
 | `/$defs/gate_container/properties/dockerfile` | added | new at the newer major |
 | `/$defs/gate_container/properties/image` | added | new at the newer major |
 | `/$defs/member-ref` | removed | present in the older major, absent at the newer |
+| `/$defs/merge_queue` | added | new at the newer major |
+| `/$defs/merge_queue/properties/depth` | added | new at the newer major |
 | `/$defs/operator_agent` | removed | present in the older major, absent at the newer |
 | `/$defs/operator_agent/properties/may_approve` | removed | present in the older major, absent at the newer |
 | `/$defs/operator_agent/properties/may_merge` | removed | present in the older major, absent at the newer |
@@ -980,6 +991,7 @@ Shape deltas only — a field whose description changed but whose type, required
 | `/$defs/workflow/properties/schedule` | added | new at the newer major |
 | `/properties/defaults` | added | new at the newer major |
 | `/properties/merge_method` | added | new at the newer major |
+| `/properties/merge_queue` | added | new at the newer major |
 | `/properties/review_conventions` | added | new at the newer major |
 | `/properties/reviewer_personas` | added | new at the newer major |
 | `/properties/roles` | removed | present in the older major, absent at the newer |
@@ -1033,6 +1045,8 @@ Shape deltas only — a field whose description changed but whose type, required
 | `/$defs/gate_container/properties/dockerfile` | added | new at the newer major |
 | `/$defs/gate_container/properties/image` | added | new at the newer major |
 | `/$defs/member-ref` | removed | present in the older major, absent at the newer |
+| `/$defs/merge_queue` | added | new at the newer major |
+| `/$defs/merge_queue/properties/depth` | added | new at the newer major |
 | `/$defs/operator_agent` | removed | present in the older major, absent at the newer |
 | `/$defs/operator_agent/properties/may_approve` | removed | present in the older major, absent at the newer |
 | `/$defs/operator_agent/properties/may_merge` | removed | present in the older major, absent at the newer |
@@ -1111,6 +1125,7 @@ Shape deltas only — a field whose description changed but whose type, required
 | `/$defs/workflow/properties/schedule` | added | new at the newer major |
 | `/properties/defaults` | added | new at the newer major |
 | `/properties/merge_method` | added | new at the newer major |
+| `/properties/merge_queue` | added | new at the newer major |
 | `/properties/review_conventions` | added | new at the newer major |
 | `/properties/reviewer_personas` | added | new at the newer major |
 | `/properties/roles` | removed | present in the older major, absent at the newer |
