@@ -6898,6 +6898,28 @@ components:
           type: array
           maxItems: 256
           items: { $ref: '#/components/schemas/HostDispatcherHeartbeatRunRefusal' }
+        host_capacity:
+          type: integer
+          description: |
+            ADR-094 Amendment A5: the host's declared capacity, the limit of
+            `host:<label>:capacity` for the token's own label and account
+            while this heartbeat is fresh. Valid values are 1 to 64, but an
+            out-of-range integer (including one that overflows) is NOT a 400:
+            it drops the whole declaration (`host_capacity` and
+            `host_implement_limit`), the rest of the heartbeat is stored, and
+            `dropped_declaration` names the field. A string, fraction,
+            exponent or boolean is a structural 400 naming this field. `null`
+            means absent. Omitting it removes an earlier declaration, because
+            each heartbeat replaces the stored payload.
+        host_implement_limit:
+          type: integer
+          description: |
+            ADR-094 Amendment A5: the host's declared ceiling on
+            `local-implement:<label>`. While this heartbeat is fresh, every
+            marker caps that group at the lower of the workflow's value and
+            this one; it never raises it. Independent of `host_capacity`.
+            Valid values are 1 to 64, with the same drop rule, structural
+            400s, `null` and omission semantics as `host_capacity`.
 
     HostDispatcherHeartbeatRunRefusal:
       type: object
@@ -6933,6 +6955,22 @@ components:
           description: |
             How many `run_refusals` entries were dropped for an off-grammar
             `code`, `disposition` or `budget_source`; the rest was stored.
+        dropped_declaration:
+          type: string
+          enum: [host_capacity, host_implement_limit]
+          description: |
+            ADR-094 Amendment A5: the first out-of-range declaration field
+            (`host_capacity` checked first). Both declared limits were
+            dropped and the rest of the heartbeat was stored; the stored row
+            records the same field. Absent when nothing was dropped.
+        host_label:
+          type: string
+          description: |
+            The label the server stored the row under: the token subject's
+            `host-dispatcher/<host>` label. A declaration governs only
+            markers whose `host` equals it exactly, so `fishhawk-mcp
+            host-dispatch` warns once when it differs from its own resolved
+            host label. Absent from an older server.
 
     CampaignItemAwaitingDecision:
       type: object
@@ -8208,17 +8246,22 @@ components:
         POST it makes; an ADMISSION records it on the held slot and echoes it,
         so a waiter that lost its admission response can tell its own
         admission from another session's (two sessions on one host share
-        `host`). Absent or empty → none recorded. `capacity` (ADR-094 D4 as
-        amended by A2, #4241) is the host capacity the caller declares for
-        THIS request: the limit of `host:<host>:capacity` for this one
-        admission, 1..64. The MCP sends it only when `FISHHAWK_HOST_CAPACITY`
-        is set. Absent or `null` → the default 3. Nothing is stored, so a
-        request never resizes another request's admission, and two processes
-        on one host label that send different values each admit against
-        their own limit. Client-supplied and advisory (ADR-094 Q1), not a
-        security boundary. A value outside 1..64, or a non-integer (a string,
-        a fraction, a boolean), answers 400 `validation_failed` with
-        `details.field: capacity` before any stage read. An older daemon
+        `host`). Absent or empty → none recorded. `capacity` (ADR-094 D4,
+        #4241) is the host capacity the caller's process is configured with;
+        the MCP sends it only when `FISHHAWK_HOST_CAPACITY` is set. Under
+        ADR-094 Amendment A5 (#5614) it is validated and then IGNORED for
+        admission: the server sizes `host:<host>:capacity` from its governing
+        value, resolved once per request before admission from the first of
+        (a) a valid `host_capacity` in the FRESH host-dispatcher heartbeat
+        row whose account exactly equals the run's account and whose label
+        equals `host`, (b) fishhawkd's `--default-host-capacity` /
+        `FISHHAWKD_DEFAULT_HOST_CAPACITY`, (c) 3. When `capacity` is present
+        and differs from the governing value, the 200 carries
+        `capacity_warning` and the queued 409 carries
+        `details.capacity_warning` (`HostCapacityWarning`). A value outside
+        1..64, or a non-integer (a string, a fraction, a boolean), still
+        answers 400 `validation_failed` with `details.field: capacity` before
+        any stage read. An older daemon
         refuses the unknown key with 400 (`additionalProperties: false`), so
         a client that sets it fails closed until the daemon is upgraded.
       type: object
@@ -8236,7 +8279,28 @@ components:
           type: [integer, "null"]
           minimum: 1
           maximum: 64
-          description: The host capacity for this request's admission (default 3 when absent or null).
+          description: The caller's configured host capacity. Validated (1..64), but it never sizes admission (ADR-094 A5); a differing value earns `capacity_warning`.
+    HostCapacityWarning:
+      description: |
+        ADR-094 Amendment A5 (#5614): the request's `capacity` differed from
+        the host's governing capacity, which is what admission used. Carried
+        as `capacity_warning` on the host-dispatch 200 and as
+        `details.capacity_warning` on the 409 `concurrency_slot_queued`.
+        Absent when the request carried no `capacity` or it equalled the
+        governing value. Advisory: the admission decision is already made.
+      type: object
+      required: [request_capacity, governing_capacity, source]
+      properties:
+        request_capacity: { type: integer, minimum: 1, maximum: 64, description: The request body's `capacity`. }
+        governing_capacity: { type: integer, minimum: 1, maximum: 64, description: The limit `host:<host>:capacity` was admitted against. }
+        source:
+          type: string
+          enum: [declaration, fishhawkd_default, default]
+          description: |
+            Which rung supplied the governing capacity: `declaration` (a
+            fresh host-dispatcher heartbeat for the run's account and this
+            host label), `fishhawkd_default` (`--default-host-capacity`) or
+            `default` (3).
     HostDispatchConcurrency:
       description: |
         The host-dispatch 200 body's `concurrency` block (#3964): present only
@@ -8272,8 +8336,10 @@ components:
             The canonical group key (ADR-094 Amendment A1: the legacy strings
             stay canonical). `host:<host>:capacity` is the host capacity
             group every admitted stage holds one slot of (ADR-094 D4, #4241;
-            its limit is the request's `capacity`, default 3; reserved, so no
-            spec declares it); `local-implement:<host>` is the host's
+            its limit is the server's governing host capacity, ADR-094 A5:
+            a fresh dispatcher declaration, else fishhawkd's
+            `--default-host-capacity`, else 3; reserved, so no spec declares
+            it); `local-implement:<host>` is the host's
             implement group (the default for a local implement stage, and a
             declared `{group: implement, scope: host}`);
             `local-verify:<host>` is the host's verify group (limit 1: a
@@ -20413,8 +20479,18 @@ paths:
         admitting arm is grouped. Each holds one slot of the host capacity
         group `host:<host>:capacity`, where `<host>` is the optional request
         body's `host` label (`unknown` when absent or empty) and the limit is
-        the body's `capacity` for THIS request (default 3; nothing is
-        stored). That covers plan, implement, acceptance, merge-candidate
+        the host's governing capacity (ADR-094 Amendment A5, #5614), resolved
+        once per request before admission: a valid `host_capacity` in the
+        FRESH host-dispatcher heartbeat for the run's exact account and this
+        `host`, else fishhawkd's `--default-host-capacity`, else 3. The
+        body's `capacity` is validated but never sizes admission; when it
+        differs, the 200 carries `capacity_warning` and the queued 409
+        `details.capacity_warning`. A fresh declared `host_implement_limit`
+        caps `local-implement:<host>` at the lower of the workflow's value
+        and the declared one, never raising it. A heartbeat read error falls
+        back to the fishhawkd default and drops the declared ceiling while
+        it lasts. Holders admitted under an earlier value keep holding. That
+        covers plan, implement, acceptance, merge-candidate
         verify passes, agent review stages and any other agent-executed
         host-dispatched stage (review capacity per account is ADR-094 D6,
         #4242, and is separate). Default sets per stage type, before the
@@ -20557,6 +20633,8 @@ paths:
                       already-`dispatched` arm too, since that caller re-spawns.
                   concurrency:
                     $ref: '#/components/schemas/HostDispatchConcurrency'
+                  capacity_warning:
+                    $ref: '#/components/schemas/HostCapacityWarning'
         '400':
           description: |
             `validation_failed` — a malformed `run_id` or `stage_id` path
@@ -20610,7 +20688,9 @@ paths:
               `holders` describe the binding group (the highest position, ties
               preferring a non-capacity group, then canonical key order). A
               set of more than one group appends `; group set: [...]` to the
-              message.
+              message. `capacity_warning` (`HostCapacityWarning`, ADR-094 A5)
+              is present when the request's `capacity` differed from the
+              governing host capacity.
             - `dispatch_not_admissible` — the stage is in a `running`,
               terminal, or `awaiting_*` gate state, its run is terminal
               (`details.run_state`), a run locked to a non-local
@@ -22022,8 +22102,12 @@ paths:
 
         **Auth.** Only a valid `host-dispatcher/<host>` token holding
         `write:runs` (the ADR-104 Q4 profile grants it) may write. This is
-        the dispatcher's only server write that is not run-scoped; it adds
-        no dispatch reach.
+        the dispatcher's only server write that is not run-scoped. It
+        DECLARES the host's admission limits (ADR-094 Amendment A5):
+        `host_capacity` up to 64 and the `host_implement_limit` ceiling, for
+        the token's own label and account only. The marker reads a
+        declaration only from a fresh row whose account exactly equals the
+        run's account, so an untenanted row never governs a tenanted run.
 
         **Validation.** Structural errors answer 400 `validation_failed`
         naming `details.field`: a body over 256 KiB, malformed JSON, an
@@ -22040,7 +22124,14 @@ paths:
         loses control characters the same way, and one still outside the
         `code` grammar is stored as `invalid_tick_failure_code`, not refused.
         The dispatcher logs a non-zero `dropped_refusals` once per distinct
-        count.
+        count. A `host_capacity` or `host_implement_limit` that is not an
+        integer literal (a string, fraction, exponent, boolean, object or
+        array) is a 400 naming that field; an out-of-range or overflowing
+        integer instead drops both declared limits, stores the rest and
+        names the field in `dropped_declaration`. `dropped_declaration` is
+        server-only: a client that sends it gets the unknown-key 400.
+
+        **Response.** The 200 echoes `host_label`, the token subject's label.
       tags: [runs]
       requestBody:
         required: true

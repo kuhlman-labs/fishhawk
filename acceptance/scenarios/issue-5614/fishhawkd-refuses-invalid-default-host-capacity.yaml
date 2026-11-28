@@ -1,0 +1,13 @@
+id: scenario:issue-5614/fishhawkd-refuses-invalid-default-host-capacity
+statement: fishhawkd serve started with --default-host-capacity 0, or with FISHHAWKD_DEFAULT_HOST_CAPACITY set to 65 or to a non-integer such as abc, exits non-zero before opening the database, and its log names --default-host-capacity and the accepted range 1..64.
+verify_hint: 'CLI surface: run the built fishhawkd binary `serve --default-host-capacity 0` (and with the env var 65 / abc) with no database configured; observe a non-zero exit code and a log/stderr line containing ''invalid --default-host-capacity''. A valid value such as 4 must not produce that line.'
+steps: 'Posture B (CLI surface; the running preview cannot be restarted with flags). Built fishhawkd from the sanctioned checkout (HEAD bd0bfe69530d, equal to the target''s git_sha bd0bfe695) with cd backend && go build -o /tmp/fhacc5614/fishhawkd ./cmd/fishhawkd. With no database configured, ran each case: env -i PATH=$PATH HOME=/tmp/fhacc5614/home fishhawkd serve --addr 127.0.0.1:0 --default-host-capacity 0; the same with FISHHAWKD_DEFAULT_HOST_CAPACITY=65; and with FISHHAWKD_DEFAULT_HOST_CAPACITY=abc. Recorded exit code and stderr. Controls: --default-host-capacity 4 and FISHHAWKD_DEFAULT_HOST_CAPACITY=4, run in the background for 5s then SIGTERM; and no value set.'
+assertions:
+    expected: non-zero exit before DB open; log names --default-host-capacity and 1..64; valid 4 accepted
+    observed_at_record: All three invalid cases exit 1 within ~40 ms. The only output is one ERROR record, msg 'invalid --default-host-capacity', error '--default-host-capacity / FISHHAWKD_DEFAULT_HOST_CAPACITY must be an integer in 1..64; got "0"|"65"|"abc" (unset uses 3)'. Nothing is logged before it, so the refusal comes before any database open. With value 4 (flag or env), fishhawkd keeps serving, logs 'fishhawkd default host capacity' default_host_capacity 4 and never logs the invalid line. With nothing set it logs 'default host capacity unset ... built-in default' default_host_capacity 3.
+origin:
+    issue: 5614
+    pr: 5670
+    run_id: b5c63df0-69e6-4c1d-a92f-7b6f155311b6
+    head_sha: bd0bfe69530d51a638a5488f5ad1ae0b4b78b9f1
+    recorded_at: 2026-11-28T18:07:29Z
