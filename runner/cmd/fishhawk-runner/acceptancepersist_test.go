@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -1375,5 +1376,250 @@ func TestPersist_ConsolidatedBranch_RefusesPlantedPaths(t *testing.T) {
 				t.Errorf("refused persist must push nothing, but origin has %s: %s", consolidatedTestBranch, out)
 			}
 		})
+	}
+}
+
+// --- replay row coverage (#5115) ------------------------------------------
+
+// runLogEvents returns every runner-log line named event. run()'s log sink
+// interleaves logEvent lines (string values only) with lines carrying
+// non-string values and non-JSON output, so it decodes leniently into
+// map[string]any and skips undecodable lines; corpusEvents (which takes a
+// *bytes.Buffer of logEvent-only lines and fails on any other line) is the
+// helper for the direct emitAcceptanceReplayCoverage tests below.
+func runLogEvents(log, event string) []map[string]any {
+	var out []map[string]any
+	for _, line := range strings.Split(log, "\n") {
+		var m map[string]any
+		if json.Unmarshal([]byte(strings.TrimSpace(line)), &m) != nil {
+			continue
+		}
+		if m["event"] == event {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// TestRun_AcceptanceStage_ReplayCoverageEvent drives run() end to end with
+// scenario:issue-7/crit-c served. complete: the verdict carries the scenario
+// row → complete=true, every list key ABSENT (logEvent drops empty values) and
+// the counts rendered as "0". missing: the verdict carries only AC1 and AC2 →
+// run still exits OK, the event names the unreported id, and the shipped body
+// still carries the injected replay object unchanged (the event is non-fatal
+// and never edits the body).
+func TestRun_AcceptanceStage_ReplayCoverageEvent(t *testing.T) {
+	const crit = "scenario:issue-7/crit-c"
+	injected := `"replay":{"cap":25,"corpus_size":1,"served":1,"sampled_out":0,"retired_excluded":0,"seed":"` + acceptanceTestRunID + `","scenarios":[{"scenario_id":"scenario:issue-7/crit-c","origin_pr":700,"origin_issue":7,"origin_run_id":"r0","path":"acceptance/scenarios/issue-7/crit-c.yaml"}]}`
+	for _, tc := range []struct {
+		name, verdict, complete, unreported, unreportedCount string
+	}{
+		{"complete", `{"verdict":"passed","criteria":[{"id":"AC1","result":"passed"},{"id":"AC2","result":"passed"},{"id":"` + crit + `","result":"passed","observed":"200","expected":"200"}]}`, "true", "", "0"},
+		{"missing", okVerdict, "false", crit, "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, fu, args := acceptanceReplayStageSetup(t)
+			fu.promptResp.AcceptanceRetiredScenarios = nil // crit-c is served for replay
+			withFakeInvoker(t, &fakeInvoker{canned: agent.Result{OK: true, StructuredOutput: []byte(tc.verdict)}})
+			var stderr strings.Builder
+			if got := run(args, &stderr); got != exitOK {
+				t.Fatalf("run = %d, want exitOK:\n%s", got, stderr.String())
+			}
+			if n := len(runLogEvents(stderr.String(), "acceptance_replay_coverage_unreadable")); n != 0 {
+				t.Fatalf("acceptance_replay_coverage_unreadable fired %d times:\n%s", n, stderr.String())
+			}
+			evs := runLogEvents(stderr.String(), "acceptance_replay_coverage")
+			if len(evs) != 1 {
+				t.Fatalf("acceptance_replay_coverage events = %d, want 1 (event not found):\n%s", len(evs), stderr.String())
+			}
+			ev := evs[0]
+			if ev["complete"] != tc.complete || ev["served"] != "1" || ev["unreported_count"] != tc.unreportedCount ||
+				ev["duplicated_count"] != "0" || ev["unexpected_count"] != "0" || ev["unattributed_served_count"] != "0" {
+				t.Errorf("event = %v, want complete=%s served=1 unreported_count=%s and zero other counts", ev, tc.complete, tc.unreportedCount)
+			}
+			if got, present := ev["unreported"]; tc.unreported == "" && present {
+				t.Errorf("unreported = %v, want the key ABSENT for an empty list", got)
+			} else if tc.unreported != "" && got != tc.unreported {
+				t.Errorf("unreported = %v, want %s", got, tc.unreported)
+			}
+			for _, k := range []string{"duplicated", "unexpected"} {
+				if v, present := ev[k]; present {
+					t.Errorf("%s = %v, want the key ABSENT for an empty list", k, v)
+				}
+			}
+			if fu.gotAcceptanceArgs == nil || !strings.Contains(string(fu.gotAcceptanceArgs.Body), injected) {
+				t.Fatalf("shipped body lacks the unchanged injected replay object: %v", fu.gotAcceptanceArgs)
+			}
+		})
+	}
+}
+
+// TestRun_AcceptanceStage_ReplayCoverageEvent_NoCorpus (approval condition
+// GG6): with no corpus the runner injects no replay object, so neither
+// coverage event fires.
+func TestRun_AcceptanceStage_ReplayCoverageEvent_NoCorpus(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	withFakeInvoker(t, &fakeInvoker{canned: agent.Result{OK: true, StructuredOutput: []byte(okVerdict)}})
+	var stderr strings.Builder
+	if got := run(args, &stderr); got != exitOK {
+		t.Fatalf("run = %d, want exitOK:\n%s", got, stderr.String())
+	}
+	if fu.gotAcceptanceArgs == nil || strings.Contains(string(fu.gotAcceptanceArgs.Body), `"replay"`) {
+		t.Fatalf("fixture: want a shipped body with no injected replay: %v", fu.gotAcceptanceArgs)
+	}
+	for _, event := range []string{"acceptance_replay_coverage", "acceptance_replay_coverage_unreadable"} {
+		if n := len(runLogEvents(stderr.String(), event)); n != 0 {
+			t.Errorf("%s fired %d times with no corpus injected", event, n)
+		}
+	}
+}
+
+// TestRun_AcceptanceStage_ReplayCoverageEvent_RedactsSecretID (approval
+// condition GG3): a served scenario whose id is secret-shaped and which the
+// agent omits is named on the event's unreported list in its REDACTED form,
+// because the event reads the redacted verdict — the raw secret never reaches
+// the coverage event.
+func TestRun_AcceptanceStage_ReplayCoverageEvent_RedactsSecretID(t *testing.T) {
+	repo, origin, fu, args := acceptanceReplayStageSetup(t)
+	fu.promptResp.AcceptanceRetiredScenarios = nil
+	secret := "ghp_" + strings.Repeat("a", 36)
+	corpus := filepath.Join(repo, filepath.FromSlash(scenario.CorpusDir), "issue-7")
+	mustWrite(t, filepath.Join(corpus, "leak.yaml"), scenarioYAML("scenario:issue-7/"+secret, 7, 700, "r0", time.Date(2020, 1, 2, 0, 0, 0, 0, time.UTC)))
+	tgit(t, repo, "add", "-A")
+	tgit(t, repo, "commit", "-q", "-m", "secret-shaped corpus id")
+	tgit(t, repo, "push", "-q", origin, "fishhawk/run-x:fishhawk/run-x")
+	fu.promptResp.AcceptanceExpectedHeadSHA = gitHead(t, repo)
+	withFakeInvoker(t, &fakeInvoker{canned: agent.Result{OK: true, StructuredOutput: []byte(
+		`{"verdict":"passed","criteria":[{"id":"AC1","result":"passed"},{"id":"AC2","result":"passed"},{"id":"scenario:issue-7/crit-c","result":"passed"}]}`)}})
+	var stderr strings.Builder
+	if got := run(args, &stderr); got != exitOK {
+		t.Fatalf("run = %d, want exitOK:\n%s", got, stderr.String())
+	}
+	evs := runLogEvents(stderr.String(), "acceptance_replay_coverage")
+	if len(evs) != 1 {
+		t.Fatalf("acceptance_replay_coverage events = %d, want 1:\n%s", len(evs), stderr.String())
+	}
+	unreported, _ := evs[0]["unreported"].(string)
+	if strings.Contains(unreported, secret) {
+		t.Errorf("unreported = %q carries the raw secret; the event must read the REDACTED verdict", unreported)
+	}
+	if !strings.HasPrefix(unreported, "scenario:issue-7/[REDACTED") || evs[0]["unreported_count"] != "1" {
+		t.Errorf("unreported = %q count = %v, want the one redacted secret-shaped id", unreported, evs[0]["unreported_count"])
+	}
+}
+
+// coverageVerdict renders a canonical verdict carrying an injected replay
+// object with the given served ids and row ids.
+func coverageVerdict(t *testing.T, served int, servedIDs, rowIDs []string) []byte {
+	t.Helper()
+	set := scenario.ReplaySet{Cap: 25, CorpusSize: len(servedIDs), Served: served, Seed: "s"}
+	for _, id := range servedIDs {
+		set.Scenarios = append(set.Scenarios, scenario.ReplayedScenario{ScenarioID: id, OriginIssue: 7, OriginRunID: "r0", Path: "p.yaml"})
+	}
+	rows := []map[string]any{}
+	for _, id := range rowIDs {
+		rows = append(rows, map[string]any{"id": id, "result": "passed", "observed": "200"})
+	}
+	b, err := json.Marshal(map[string]any{"verdict": "passed", "criteria": rows, "replay": set})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// TestEmitAcceptanceReplayCoverage_DuplicatedAndUnexpected (approval condition
+// GG6): duplicated and unexpected ids reach the event fields, comma-joined in
+// first-occurrence order, with their counts.
+func TestEmitAcceptanceReplayCoverage_DuplicatedAndUnexpected(t *testing.T) {
+	const a, b, x, y = "scenario:issue-7/a", "scenario:issue-7/b", "scenario:issue-7/x", "scenario:issue-7/y"
+	var log bytes.Buffer
+	emitAcceptanceReplayCoverage(&log, "r1", "s1", coverageVerdict(t, 2, []string{a, b}, []string{"AC1", b, a, y, x, b, a}))
+	evs := corpusEvents(t, &log, "acceptance_replay_coverage")
+	if len(evs) != 1 {
+		t.Fatalf("events = %d, want 1:\n%s", len(evs), log.String())
+	}
+	ev := evs[0]
+	want := map[string]string{
+		"run_id": "r1", "stage_id": "s1", "served": "2", "complete": "false",
+		"duplicated": b + "," + a, "duplicated_count": "2",
+		"unexpected": y + "," + x, "unexpected_count": "2",
+		"unreported_count": "0", "unattributed_served_count": "0",
+	}
+	for k, v := range want {
+		if ev[k] != v {
+			t.Errorf("%s = %q, want %q", k, ev[k], v)
+		}
+	}
+	if _, present := ev["unreported"]; present {
+		t.Errorf("unreported = %q, want the key ABSENT for an empty list", ev["unreported"])
+	}
+}
+
+// TestEmitAcceptanceReplayCoverage_BoundedList (approval conditions GG3/GG4):
+// 150 distinct 300-byte unexpected ids log at most 100 ids of at most 256
+// bytes, while unexpected_count carries the pre-bound 150, so a clipped list
+// is distinguishable from a complete one.
+func TestEmitAcceptanceReplayCoverage_BoundedList(t *testing.T) {
+	var rows []string
+	for i := 0; i < 150; i++ {
+		id := fmt.Sprintf("scenario:issue-7/%03d-", i)
+		rows = append(rows, id+strings.Repeat("x", 300-len(id)))
+	}
+	var log bytes.Buffer
+	emitAcceptanceReplayCoverage(&log, "r1", "s1", coverageVerdict(t, 0, nil, rows))
+	evs := corpusEvents(t, &log, "acceptance_replay_coverage")
+	if len(evs) != 1 {
+		t.Fatalf("events = %d, want 1", len(evs))
+	}
+	listed := strings.Split(evs[0]["unexpected"], ",")
+	if len(listed) != maxReplayCoverageIDs {
+		t.Errorf("listed %d unexpected ids, want %d", len(listed), maxReplayCoverageIDs)
+	}
+	for _, id := range listed {
+		if len(id) > maxReplayCoverageIDBytes {
+			t.Errorf("logged id is %d bytes, want <= %d", len(id), maxReplayCoverageIDBytes)
+			break
+		}
+	}
+	if evs[0]["unexpected_count"] != "150" {
+		t.Errorf("unexpected_count = %q, want 150 (pre-bound total)", evs[0]["unexpected_count"])
+	}
+}
+
+// TestEmitAcceptanceReplayCoverage_Unreadable: a body that does not decode, or
+// that carries no replay object, logs acceptance_replay_coverage_unreadable
+// with a detail and no coverage event.
+func TestEmitAcceptanceReplayCoverage_Unreadable(t *testing.T) {
+	for name, tc := range map[string]struct{ body, detail string }{
+		"not json":        {`{"verdict":`, "verdict could not be decoded"},
+		"no replay":       {`{"verdict":"passed","criteria":[{"id":"AC1","result":"passed"}]}`, "verdict carries no replay object"},
+		"criteria object": {`{"verdict":"passed","criteria":{"AC1":{"result":"passed"}},"replay":{"served":0,"scenarios":[]}}`, "verdict could not be decoded"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var log bytes.Buffer
+			emitAcceptanceReplayCoverage(&log, "r1", "s1", []byte(tc.body))
+			evs := corpusEvents(t, &log, "acceptance_replay_coverage_unreadable")
+			if len(evs) != 1 || !strings.Contains(evs[0]["detail"], tc.detail) || evs[0]["run_id"] != "r1" || evs[0]["stage_id"] != "s1" {
+				t.Errorf("unreadable events = %v, want one naming %q", evs, tc.detail)
+			}
+			if n := len(corpusEvents(t, &log, "acceptance_replay_coverage")); n != 0 {
+				t.Errorf("acceptance_replay_coverage fired %d times on an unreadable body", n)
+			}
+		})
+	}
+}
+
+// TestAcceptanceVerdictRowIDs_ToleratesInjectedReplay (approval condition GG2):
+// the decode must accept the runner-injected top-level `replay` key and
+// element fields beyond id, which the strict acceptanceVerdict
+// DisallowUnknownFields decode refuses.
+func TestAcceptanceVerdictRowIDs_ToleratesInjectedReplay(t *testing.T) {
+	body := coverageVerdict(t, 1, []string{"scenario:issue-7/a"}, []string{"AC1", "scenario:issue-7/a"})
+	ids, set, err := acceptanceVerdictRowIDs(body)
+	if err != nil {
+		t.Fatalf("acceptanceVerdictRowIDs refused the injected body: %v", err)
+	}
+	if len(ids) != 2 || ids[0] != "AC1" || ids[1] != "scenario:issue-7/a" || set.Served != 1 || len(set.Scenarios) != 1 {
+		t.Errorf("ids = %v set = %+v, want [AC1 scenario:issue-7/a] and the one served entry", ids, set)
 	}
 }

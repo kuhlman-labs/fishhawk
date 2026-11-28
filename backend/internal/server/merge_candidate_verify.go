@@ -63,11 +63,33 @@ const CategoryMergeCandidateVerified = "merge_candidate_verified"
 // Merge-candidate pass causes: which Fishhawk write produced the head (D2).
 // base_advance also covers an operator-vouched head that brought in base
 // commits (ADR-090 D8 Amendment 1, #4368).
+//
+// train_candidate (ADR-150 D3, #5647) is a speculative merge-train candidate
+// pass: its head is the candidate commit C(k), never the run head H(k), and
+// its trigger carries the candidate_id and diff_base_sha (= C(k-1)) anchors.
+// classifyMergeCandidateHead never assigns it, and mergeCandidateQueueSerialized
+// does not route it, so a candidate pass never takes the ADR-092 held-pass
+// queue or its D2 re-anchor.
 const (
 	mergeCandidateCauseBaseAdvance        = "base_advance"
 	mergeCandidateCauseConflictResolution = "conflict_resolution"
 	mergeCandidateCauseFanIn              = "fan_in"
+	mergeCandidateCauseTrainCandidate     = "train_candidate"
 )
+
+// Values of a merge_candidate_verified row's runner_train_capability key
+// (ADR-150 D3, #5647). present: the report request advertised the
+// merge-candidate-train-verify capability (a SELF-ASSERTED observation, not
+// proof). absent: a train pass was refused to a runner that did not.
+const (
+	mergeCandidateTrainCapabilityPresent = "present"
+	mergeCandidateTrainCapabilityAbsent  = "absent"
+)
+
+// mergeCandidateReasonCapabilityAbsent leads the not_executed reason of a train
+// pass refused to a runner lacking the train capability, and the refusal of a
+// re-start of that candidate (ADR-150 D3: the candidate is never re-triggered).
+const mergeCandidateReasonCapabilityAbsent = "capability_absent"
 
 // Recorded pass results (D3). not_executed means the pass did not reach a
 // verdict (head moved, infrastructure, a crashed runner); the head may be
@@ -162,19 +184,64 @@ type mergeCandidateVerifyTrigger struct {
 	// stage_fixup_superseded marker (confirmedFixupSupersessions); every other
 	// producer's trigger omits it.
 	SupersedesFixupTriggerSequence int64 `json:"supersedes_fixup_trigger_sequence,omitempty"`
+	// CandidateID and DiffBaseSHA are the train anchors (ADR-150 D3, #5647):
+	// the merge-train candidate identity and the diff base C(k-1) the gate
+	// measures against. Set ONLY on a train_candidate trigger, so a depth-1
+	// trigger's encoding is byte-identical to today's. The pair's consistency
+	// with the cause is part of populated() (mergeCandidateTrainAnchorsConsistent).
+	CandidateID string `json:"candidate_id,omitempty"`
+	DiffBaseSHA string `json:"diff_base_sha,omitempty"`
 }
 
 // populated reports whether the trigger carries every anchor the runner needs.
 // A half-populated trigger is treated as NO pass: a runner handed an empty
-// expected head or command would report a verdict about nothing.
+// expected head or command would report a verdict about nothing. A train
+// trigger also needs both train anchors, and a depth-1 trigger must carry
+// neither (mergeCandidateTrainAnchorsConsistent). The run package mirrors this
+// predicate exactly (run.infraParkMergeCandidateTriggerPopulated).
 func (t *mergeCandidateVerifyTrigger) populated() bool {
 	return t != nil && t.Branch != "" && t.BaseRef != "" && t.ExpectedHeadSHA != "" &&
-		validMergeCandidateCause(t.Cause) && t.VerifyCommand != ""
+		validMergeCandidateCause(t.Cause) && t.VerifyCommand != "" &&
+		mergeCandidateTrainAnchorsConsistent(t.Cause, t.CandidateID, t.DiffBaseSHA)
+}
+
+// isTrain reports whether the trigger is a train candidate pass (ADR-150 D3).
+func (t *mergeCandidateVerifyTrigger) isTrain() bool {
+	return t != nil && t.Cause == mergeCandidateCauseTrainCandidate
+}
+
+// mergeCandidateTrainAnchorsConsistent is the train consistency rule (ADR-150
+// D3, #5647) shared by populated() and beginMergeCandidateVerifyPass: a
+// train_candidate cause requires a non-empty candidate id AND a full lowercase
+// hex object id diff base (mergeCandidateObjectID); every other cause must
+// carry neither anchor. Any other combination is half-populated.
+func mergeCandidateTrainAnchorsConsistent(cause, candidateID, diffBaseSHA string) bool {
+	if cause == mergeCandidateCauseTrainCandidate {
+		return candidateID != "" && mergeCandidateObjectID(diffBaseSHA)
+	}
+	return candidateID == "" && diffBaseSHA == ""
+}
+
+// mergeCandidateObjectID reports whether s is a full lowercase hexadecimal git
+// object id: 40 characters (SHA-1) or 64 (SHA-256), what `git rev-parse`
+// emits. An abbreviated id, an uppercase id or a ref name is refused, so a
+// train diff base always names one fixed commit.
+func mergeCandidateObjectID(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for _, r := range s {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func validMergeCandidateCause(c string) bool {
 	switch c {
-	case mergeCandidateCauseBaseAdvance, mergeCandidateCauseConflictResolution, mergeCandidateCauseFanIn:
+	case mergeCandidateCauseBaseAdvance, mergeCandidateCauseConflictResolution, mergeCandidateCauseFanIn,
+		mergeCandidateCauseTrainCandidate:
 		return true
 	}
 	return false
@@ -220,6 +287,15 @@ type mergeCandidateVerifiedPayload struct {
 	// "runner_reported") is a follow-up.
 	GateShape       string `json:"gate_shape,omitempty"`
 	GateShapeSource string `json:"gate_shape_source,omitempty"`
+	// CandidateID and DiffBaseSHA (ADR-150 D3, #5647) are copied from the
+	// consumed trigger, so ONLY a train row carries them.
+	CandidateID string `json:"candidate_id,omitempty"`
+	DiffBaseSHA string `json:"diff_base_sha,omitempty"`
+	// RunnerTrainCapability (#5647) is mergeCandidateTrainCapabilityPresent
+	// or ...Absent, from mergeCandidateOutputEvidence.TrainCapability; absent
+	// from the row when the producer observed nothing. present is the runner's
+	// SELF-ASSERTED advertisement, not proof of capability.
+	RunnerTrainCapability string `json:"runner_train_capability,omitempty"`
 
 	// Source, TransferredFrom, RootHead and Sequence are READ-side
 	// annotations newestMergeCandidateVerdict sets; they are never stored on
@@ -235,10 +311,16 @@ type mergeCandidateVerifiedPayload struct {
 // mergeCandidateOutputEvidence is the untrusted verify-output evidence one
 // merge_candidate_verified row records: the tail, and (#4250) the
 // failure-signal excerpt and the failing-name summary.
+//
+// TrainCapability (ADR-150 D3, #5647) is NOT runner output: the backend
+// derives it (present when the report request advertised the train
+// capability, absent when a train pass was refused to a runner lacking it)
+// and records it as the row's runner_train_capability. Empty records nothing.
 type mergeCandidateOutputEvidence struct {
-	Tail     string
-	Failures string
-	Summary  *mergeCandidateFailureSummary
+	Tail            string
+	Failures        string
+	Summary         *mergeCandidateFailureSummary
+	TrainCapability string
 }
 
 // mergeCandidateActor is the audit actor a trigger records. Request-bound
@@ -253,12 +335,21 @@ func mergeCandidateSystemActor() mergeCandidateActor {
 	return mergeCandidateActor{Kind: audit.ActorSystem, Subject: mergeCandidateSystemSubject}
 }
 
-// mergeCandidateVerifyParams anchors a pass to one head.
+// mergeCandidateVerifyParams anchors a pass to one head. CandidateID and
+// DiffBaseSHA are the train anchors (ADR-150 D3, #5647): set exactly when
+// Cause is train_candidate (mergeCandidateTrainAnchorsConsistent).
 type mergeCandidateVerifyParams struct {
-	Branch  string
-	BaseRef string
-	HeadSHA string
-	Cause   string
+	Branch      string
+	BaseRef     string
+	HeadSHA     string
+	Cause       string
+	CandidateID string
+	DiffBaseSHA string
+}
+
+// isTrain reports whether the params start a train candidate pass.
+func (p mergeCandidateVerifyParams) isTrain() bool {
+	return p.Cause == mergeCandidateCauseTrainCandidate
 }
 
 // mergeCandidateVerifyStart is a successful start answer. State is in_flight
@@ -289,6 +380,10 @@ type mergeCandidateVerifyRefusal struct {
 	// admission fence within its bound). The queue admission returns such an
 	// entry to held at its place instead of ejecting it.
 	Transient bool
+	// CapabilityAbsent marks the train no-re-trigger refusal (ADR-150 D3,
+	// #5647): the candidate's newest verdict is a capability_absent settle, so
+	// it is never re-triggered. It is never Transient.
+	CapabilityAbsent bool
 }
 
 // startMergeCandidateVerifyPass authorizes a verify-only pass for one head
@@ -347,6 +442,14 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 	if p.Branch == "" || p.BaseRef == "" || p.HeadSHA == "" || !validMergeCandidateCause(p.Cause) {
 		return nil, &mergeCandidateVerifyRefusal{Reason: "the run branch, base ref, head sha or cause could not be resolved, so no merge-candidate verify pass can be anchored"}
 	}
+	// ADR-150 D3 (#5647): the train anchors must agree with the cause, by the
+	// same rule populated() applies, so begin never appends a trigger the
+	// resolver would refuse to serve.
+	if !mergeCandidateTrainAnchorsConsistent(p.Cause, p.CandidateID, p.DiffBaseSHA) {
+		return nil, &mergeCandidateVerifyRefusal{Reason: fmt.Sprintf(
+			"the merge-candidate verify params are inconsistent (cause %q, candidate_id %q, diff_base_sha %q): a train_candidate pass needs a candidate id and a full lowercase object-id diff base, and any other cause must carry neither; nothing was written",
+			p.Cause, p.CandidateID, p.DiffBaseSHA)}
+	}
 	if actor.Subject == "" {
 		return nil, &mergeCandidateVerifyRefusal{Reason: "no actor was supplied for the merge-candidate verify trigger"}
 	}
@@ -369,12 +472,15 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 
 	// PER-HEAD IDEMPOTENCE. A live pass for this head is returned as-is; a
 	// recorded passed/failed verdict starts nothing; not_executed (or nothing)
-	// falls through to a fresh trigger.
+	// falls through to a fresh trigger. The live match is also CANDIDATE-aware
+	// (ADR-150 D3, #5647): a live train pass answers in_flight only to a start
+	// naming the same candidate_id (a depth-1 pass and a depth-1 start both
+	// name none).
 	live, err := s.liveMergeCandidateTrigger(ctx, runID, impl.ID)
 	if err != nil {
 		return nil, &mergeCandidateVerifyRefusal{Reason: "the merge-candidate verify chain could not be read (" + err.Error() + "); refusing to authorize a pass on an uncertain state"}
 	}
-	if live != nil && live.payload.ExpectedHeadSHA == p.HeadSHA {
+	if live != nil && live.payload.ExpectedHeadSHA == p.HeadSHA && live.payload.CandidateID == p.CandidateID {
 		return &mergeCandidateVerifyStart{State: mergeCandidateStateInFlight, StageID: impl.ID}, nil
 	}
 	verdict, err := s.newestMergeCandidateVerdict(ctx, runID, p.HeadSHA)
@@ -384,6 +490,17 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 	if verdict != nil && (verdict.Result == mergeCandidateResultPassed || verdict.Result == mergeCandidateResultFailed) {
 		return &mergeCandidateVerifyStart{State: verdict.Result, StageID: impl.ID}, nil
 	}
+	// NOT RE-TRIGGERED (ADR-150 D3, #5647). A candidate whose pass was settled
+	// capability_absent (refused to a runner lacking the train capability) is
+	// never re-triggered: ADR-150 D1 clamps the base to depth 1 instead. Every
+	// other not_executed train verdict falls through to a fresh trigger, as
+	// ADR-090 D3 re-triggers a not_executed pass.
+	if p.isTrain() && verdict != nil && verdict.Result == mergeCandidateResultNotExecuted &&
+		verdict.RunnerTrainCapability == mergeCandidateTrainCapabilityAbsent && verdict.CandidateID == p.CandidateID {
+		return nil, &mergeCandidateVerifyRefusal{CapabilityAbsent: true, Reason: fmt.Sprintf(
+			"%s: train candidate %s at %s was already settled not_executed because the runner did not advertise the merge-candidate-train-verify capability; the candidate is not re-triggered and ADR-150 D1 clamps the base to depth 1 (rebuild bin/fishhawk-runner or bump the runner action pin); nothing was written",
+			mergeCandidateReasonCapabilityAbsent, p.CandidateID, p.HeadSHA)}
+	}
 
 	// PENDING REPLACEMENT (ADR-092 D2). A live pass for an OLDER head whose
 	// stage is re-opened but not yet dispatched is superseded in place: the
@@ -392,7 +509,13 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 	// without a second re-open and keeps the stage's place in its
 	// local-verify group. A dispatched or running pass keeps the refusal
 	// below: its runner already holds the old trigger.
-	if live != nil && (impl.State == run.StageStatePending || impl.State == run.StageStateAwaitingHostDispatch) {
+	//
+	// ADR-150 D3 (#5647): the D2 re-anchor never applies to a candidate pass,
+	// so a replacement is never appended across a train pass in either
+	// direction (a live train trigger, or a train start); the start falls
+	// through to the prior-state refusal.
+	if live != nil && !live.payload.isTrain() && !p.isTrain() &&
+		(impl.State == run.StageStatePending || impl.State == run.StageStateAwaitingHostDispatch) {
 		// R1 FENCE (#4811). The supersede settle (merge_candidate_supersede.go)
 		// holds this stage's admission fence across detect, record, FailStage
 		// and restore, so the replacement takes the same fence: in-process, no
@@ -436,7 +559,9 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 	// rerun itself, a plain rebase re-invoke, the fan-in hold, the queue
 	// admission), so a marker+void state converts on the next start for this
 	// head. Not handled falls through to the prior-state refusal unchanged.
-	if live == nil && (impl.State == run.StageStatePending || impl.State == run.StageStateAwaitingHostDispatch) {
+	// A train start never converts a queued fix-up (ADR-150 D3, #5647): the
+	// candidate commit is not the run head the fix-up was routed for.
+	if live == nil && !p.isTrain() && (impl.State == run.StageStatePending || impl.State == run.StageStateAwaitingHostDispatch) {
 		if start, refusal, handled := s.beginSupersededFixupPass(ctx, runID, impl, p, command, actor); handled {
 			return start, refusal
 		}
@@ -462,6 +587,8 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 		VerifyCommand:         command,
 		PriorState:            string(priorState),
 		ReparkedReviewStageID: reviewStageID,
+		CandidateID:           p.CandidateID,
+		DiffBaseSHA:           p.DiffBaseSHA,
 	}
 	if err := s.appendMergeCandidateTrigger(ctx, runID, impl.ID, trigger, actor); err != nil {
 		return nil, &mergeCandidateVerifyRefusal{Reason: "recording the merge-candidate verify trigger failed (" + err.Error() + "), so no pass was authorized and the implement stage was not re-opened"}
@@ -595,12 +722,15 @@ func (s *Server) resolveMergeCandidateVerifyTrigger(ctx context.Context, runID, 
 // was an idempotent replay that appended nothing. Ejected is the run's queue
 // entry this call's red verdict ejected (nil otherwise): its
 // merge_queue_ejected row is DEFERRED to the caller, which writes it after
-// routeMergeCandidateFailure (ADR-093 D4, #4297).
+// routeMergeCandidateFailure (ADR-093 D4, #4297). TrainCapability is the
+// row's runner_train_capability (ADR-150 D3, #5647; "" when not recorded),
+// the observation the ADR-150 D1 clamp lift reads (#5648).
 type mergeCandidateVerifiedRecord struct {
-	Trigger   mergeCandidateVerifyTrigger
-	Result    string
-	Duplicate bool
-	Ejected   *mergequeue.Entry
+	Trigger         mergeCandidateVerifyTrigger
+	Result          string
+	Duplicate       bool
+	Ejected         *mergequeue.Entry
+	TrainCapability string
 }
 
 // recordMergeCandidateVerified appends the merge_candidate_verified row for the
@@ -668,7 +798,8 @@ func (s *Server) recordMergeCandidateVerifiedEvidenceAt(ctx context.Context, run
 		var prior mergeCandidateVerifiedPayload
 		if err := json.Unmarshal(verified[len(verified)-1].Payload, &prior); err == nil &&
 			prior.TriggerSequence == newest.Sequence {
-			return &mergeCandidateVerifiedRecord{Trigger: trigger, Result: prior.Result, Duplicate: true}, nil
+			return &mergeCandidateVerifiedRecord{Trigger: trigger, Result: prior.Result, Duplicate: true,
+				TrainCapability: prior.RunnerTrainCapability}, nil
 		}
 		return nil, errMergeCandidateNoLiveTrigger
 	}
@@ -687,6 +818,11 @@ func (s *Server) recordMergeCandidateVerifiedEvidenceAt(ctx context.Context, run
 		OutputUntrusted: true,
 		GateShape:       gateShape,
 		GateShapeSource: gateShapeSource,
+		// ADR-150 D3 (#5647): only a train trigger carries the anchors, so
+		// only a train row does; the capability is the backend's observation.
+		CandidateID:           trigger.CandidateID,
+		DiffBaseSHA:           trigger.DiffBaseSHA,
+		RunnerTrainCapability: ev.TrainCapability,
 	})
 	if err != nil {
 		return nil, err
@@ -719,7 +855,8 @@ func (s *Server) recordMergeCandidateVerifiedEvidenceAt(ctx context.Context, run
 	// pass and hands the line on). A duplicate replay returned above, so a
 	// runner retry never re-applies it.
 	ejected := s.mergeCandidateQueueOnVerdict(ctx, runID, trigger.ExpectedHeadSHA, result)
-	return &mergeCandidateVerifiedRecord{Trigger: trigger, Result: result, Ejected: ejected}, nil
+	return &mergeCandidateVerifiedRecord{Trigger: trigger, Result: result, Ejected: ejected,
+		TrainCapability: ev.TrainCapability}, nil
 }
 
 // Gate-shape values a merge_candidate_verified row records (#5498).
@@ -896,6 +1033,17 @@ func (s *Server) settleMergeCandidatePassNotExecuted(ctx context.Context, runID,
 // no beforeRestore or restore run. Pin 0 is the unpinned settle, unchanged.
 func (s *Server) settleMergeCandidatePassNotExecutedPinned(ctx context.Context, runID, stageID uuid.UUID, pin int64,
 	reason string, beforeRestore func() error) (mergeCandidateSettleStep, error) {
+	return s.settleMergeCandidatePassNotExecutedWith(ctx, runID, stageID, pin, reason,
+		mergeCandidateOutputEvidence{}, beforeRestore)
+}
+
+// settleMergeCandidatePassNotExecutedWith is settleMergeCandidatePassNotExecutedPinned
+// recording ev on the not_executed row (ADR-150 D3, #5647): the train
+// capability refusal passes TrainCapability absent, so the row carries the
+// typed runner_train_capability key the no-re-trigger rule reads. Every other
+// caller reaches it with empty evidence, byte-identical to before.
+func (s *Server) settleMergeCandidatePassNotExecutedWith(ctx context.Context, runID, stageID uuid.UUID, pin int64,
+	reason string, ev mergeCandidateOutputEvidence, beforeRestore func() error) (mergeCandidateSettleStep, error) {
 	var trigger *mergeCandidateVerifyTrigger
 	if pin == 0 {
 		trigger = s.resolveMergeCandidateVerifyTrigger(ctx, runID, stageID)
@@ -920,7 +1068,7 @@ func (s *Server) settleMergeCandidatePassNotExecutedPinned(ctx context.Context, 
 		reviewStageID = &rid
 	}
 	if _, err := s.recordMergeCandidateVerifiedEvidenceAt(ctx, runID, stageID, pin, mergeCandidateResultNotExecuted,
-		reason, mergeCandidateOutputEvidence{}, audit.ActorSystem, mergeCandidateSystemSubject); err != nil {
+		reason, ev, audit.ActorSystem, mergeCandidateSystemSubject); err != nil {
 		var rerr *mergeCandidateChainReadError
 		switch {
 		case errors.Is(err, errMergeCandidateTriggerReplaced):
