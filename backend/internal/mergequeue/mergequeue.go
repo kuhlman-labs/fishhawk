@@ -13,7 +13,11 @@
 // Amendment A3 adds the yield revision, the row-4 flag, the per-epoch
 // merge-gate window and its hold budget, and the approval-wait open bit
 // (0115). ADR-112 R3's withdraw-intent verb (#4685) settles a yielded entry
-// dropped intent_withdrawn (IntentWithdrawer). README.md is the contract.
+// dropped intent_withdrawn (IntentWithdrawer). ADR-150's speculative train
+// (#5646) adds the train rows, candidates, verdicts, landing reservations and
+// the entry train-conflict hold and barrier (0122); every order-changing write
+// invalidates the train's stale candidates in its own transaction
+// (reorder.go). README.md is the contract.
 package mergequeue
 
 import (
@@ -156,6 +160,12 @@ var (
 	// failed: the whole call was rolled back (no epoch bump, no admitted_at
 	// change). It wraps the callback's error.
 	ErrReclaimUnrecorded = errors.New("mergequeue: re-claim not recorded")
+	// ErrPromoteNoRoom is a Promote behind a protected held entry (a busy
+	// position 1, the busy derived train head, or a reserved entry) whose
+	// order key cannot fit strictly between that entry's effective key and
+	// the next held entry's (they are within 2 µs): nothing was written, the
+	// order is unchanged and Record was not called.
+	ErrPromoteNoRoom = errors.New("mergequeue: no order-key room directly behind the protected head of the line")
 )
 
 // Base is one queue: a repository base ref inside one account. AccountID is
@@ -248,6 +258,13 @@ type Entry struct {
 	// re-entry sweep's backoff is keyed on it, so no Go clock is compared
 	// against SettledAt.
 	SettledAge time.Duration
+	// TrainConflictAt is the ADR-150 D6 train-conflict hold (0122): nil when
+	// not held. A held entry keeps its queue position but is skipped by the
+	// speculative train; every settle of an entry ahead of it clears it.
+	TrainConflictAt *time.Time
+	// TrainBarrier is the D2 train barrier reason (0122): "" for NULL. The
+	// first barrier entry truncates the speculative train.
+	TrainBarrier string
 }
 
 // Yielded reports whether the entry carries a yield marker.
@@ -458,6 +475,10 @@ type EnqueueResult struct {
 	// Marked reports the entry carries the request's Yield marker after the
 	// call (Yield only; false when the entry is live, which is never marked).
 	Marked bool
+	// Invalidated is every speculative-train candidate the call invalidated
+	// (ADR-150 D4), across both bases on a base change; nil when none. The
+	// installed InvalidationHook received the same set before COMMIT.
+	Invalidated []Invalidation
 }
 
 // MergeIntentResult is MarkMergeIntent's verdict.
@@ -490,6 +511,9 @@ type SettleResult struct {
 	Entry Entry
 	// Settled reports this call moved the row to a terminal state.
 	Settled bool
+	// Invalidated is every speculative-train candidate the settle
+	// invalidated (ADR-150 D4); nil when none.
+	Invalidated []Invalidation
 }
 
 // Status is a run's active entry for read surfaces.
@@ -504,12 +528,14 @@ type Status struct {
 	LiveRunID *uuid.UUID
 }
 
-// PromoteRequest asks to move a run's held entry to the head of its base's
-// line (ADR-093 D2, the operator promote).
+// PromoteRequest asks to move a run's held entry to its promote target: the
+// head of its base's line, or directly behind the last protected held entry
+// (ADR-093 D2, the operator promote; ADR-150 D4; see Promotion).
 type PromoteRequest struct {
 	RunID uuid.UUID
 	// Record is REQUIRED. It runs inside the promotion transaction after the
-	// order key is written and before COMMIT, and only when the order
+	// order key is written, after the invalidation hook, and before COMMIT,
+	// and only when the order
 	// changed; a non-nil error rolls the whole promotion back. The server
 	// appends merge_queue_promoted through it (on tx), so a promotion never
 	// commits unaudited.
@@ -517,19 +543,36 @@ type PromoteRequest struct {
 }
 
 // Promotion is Promote's verdict.
+//
+// A promote moves the entry to its PROMOTE TARGET: the head of the base's
+// unmarked held entries, unless a protected held entry is ahead of it. The
+// protected entries (README.md § "Promote") are a busy position 1 (the first
+// active unmarked entry, busy when it holds a candidate in any state but
+// invalidated), the busy head of the derived speculative train, and any entry
+// whose candidate an unresolved landing reservation names; none is ever
+// displaced, and the entry is then ordered DIRECTLY BEHIND the last of them.
+// When the order key cannot fit there, Promote returns ErrPromoteNoRoom with
+// nothing written.
 type Promotion struct {
 	// Entry is the run's held entry after the call.
 	Entry Entry
-	// Changed is false when the entry was already first among the base's
-	// unmarked held entries (a no-op: nothing written, Record not called,
-	// OldPosition = NewPosition = 1).
+	// Changed is false when the entry was already at its promote target:
+	// first among the base's unmarked held entries, or directly behind the
+	// last protected held entry (a no-op: nothing written, Record not
+	// called, OldPosition = NewPosition; 1, or 2 behind a busy held
+	// position 1).
 	Changed bool
 	// OldPosition and NewPosition are 1-based places among the base's
 	// unmarked held entries (same account), before and after the write.
+	// NewPosition is 2 behind a busy held position 1.
 	OldPosition int
 	NewPosition int
 	// LiveRunID is the run holding the base's line, or nil when none.
 	LiveRunID *uuid.UUID
+	// Invalidated is every speculative-train candidate the promotion
+	// invalidated (ADR-150 D4, cause promoted); nil when none. The hook ran
+	// before Record.
+	Invalidated []Invalidation
 }
 
 // Promoter is the operator promote (ADR-093 slice 3). PostgresStore
@@ -558,6 +601,9 @@ type Withdrawal struct {
 	Entry Entry
 	// LiveRunID is the run holding the base's line, or nil when none.
 	LiveRunID *uuid.UUID
+	// Invalidated is every speculative-train candidate the withdrawal
+	// invalidated (ADR-150 D4, cause intent_withdrawn); nil when none.
+	Invalidated []Invalidation
 }
 
 // IntentWithdrawer is the withdraw-intent verb (ADR-112 R3, #4685): a
