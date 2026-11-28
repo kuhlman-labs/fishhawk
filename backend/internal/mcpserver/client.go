@@ -3121,10 +3121,13 @@ func asHostMemoryPressure(err error) bool {
 // keying the default `local-implement:<host>` group and the host capacity
 // group `host:<host>:capacity`; an empty label sends no host (the server's
 // `unknown` host). It carries {"capacity": n} only when FISHHAWK_HOST_CAPACITY
-// is set (ADR-094 D4 / #4241), sizing host:<host>:capacity for THIS request;
-// unset sends none and the server uses 3. An invalid FISHHAWK_HOST_CAPACITY
-// fails closed here, before any request is made, so no stage is marked and
-// nothing spawns.
+// is set (ADR-094 D4 / #4241). The server validates that value but no longer
+// sizes admission from it (ADR-094 Amendment A5): host:<host>:capacity is the
+// dispatcher's fresh heartbeat declaration, else fishhawkd's
+// --default-host-capacity, else 3, and a differing request value only earns a
+// capacity_warning (which HostDispatchResult does not decode; #5615). An
+// invalid FISHHAWK_HOST_CAPACITY still fails closed here, before any request
+// is made, so no stage is marked and nothing spawns.
 func (c *apiClient) HostDispatchStage(ctx context.Context, runID, stageID uuid.UUID) (*HostDispatchResult, error) {
 	return c.HostDispatchStageWithNonce(ctx, runID, stageID, "")
 }

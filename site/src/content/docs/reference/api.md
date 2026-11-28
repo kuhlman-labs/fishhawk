@@ -228,10 +228,18 @@ stage holds one slot of the host capacity group `host:<host>:capacity`. That
 covers a plan, an implement, an acceptance, a merge-candidate verify pass, an
 agent review and any other agent-run stage. An implement also holds
 `local-implement:<host>`, and a verify pass `local-verify:<host>`. The
-capacity limit applies to one request: the optional body field `capacity`
-(1 to 64), which the MCP server sends from `FISHHAWK_HOST_CAPACITY`, and 3
-when it is absent. Nothing is stored, so set the variable to the same value
-in every process that dispatches for the host. An earlier queued stage
+server sets the capacity limit, not the request. It uses a valid
+`host_capacity` from the host dispatcher's fresh heartbeat for the run's
+account and the marker's `host`, else fishhawkd's `--default-host-capacity`
+(`FISHHAWKD_DEFAULT_HOST_CAPACITY`), else 3. A dispatcher can also declare
+`host_implement_limit`, which caps `local-implement:<host>` at the lower of
+the workflow's value and the declared one. The optional body field `capacity`
+(1 to 64, which the MCP server sends from `FISHHAWK_HOST_CAPACITY`) is still
+checked, but it does not size admission. When it differs from the governing
+value, the 200 carries `capacity_warning` and the queued 409 carries
+`details.capacity_warning`, each naming `request_capacity`,
+`governing_capacity` and `source` (`declaration`, `fishhawkd_default` or
+`default`). An earlier queued stage
 reserves a capacity slot only while every other group of its set would
 admit it now (ADR-094 A4); a stage queued only on another group reserves
 nothing. Later stages queue only when holders plus those reservations reach

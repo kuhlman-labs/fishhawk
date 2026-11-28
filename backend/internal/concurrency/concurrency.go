@@ -52,8 +52,11 @@ const (
 	// host-dispatched agent stage holds one slot of (ADR-094 D4, #4241):
 	// key "host:<host>:capacity" (CapacityGroupKey).
 	CapacityGroupName = "capacity"
-	// DefaultHostCapacity is the capacity group's slot count when the
-	// admitting request declares none.
+	// DefaultHostCapacity is the capacity group's slot count on the last
+	// rung of the server's governing ladder (ADR-094 Amendment A5): no fresh
+	// host-dispatcher declaration for the run's account and the marker's
+	// label, and no fishhawkd --default-host-capacity. A marker request's
+	// own capacity never sizes the group.
 	DefaultHostCapacity = 3
 	// PreviewTargetGroupName is the built-in host-scoped group a stage that
 	// drives the host's one preview target declares (key
