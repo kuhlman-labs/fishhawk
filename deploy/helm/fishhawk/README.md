@@ -66,12 +66,29 @@ future split-mode guard must be wired into
 
 ## Upgrading
 
+**The release making the server govern host capacity (ADR-094 Amendment A5,
+[#5614](https://github.com/kuhlman-labs/fishhawk/issues/5614)) has no
+migration.** The marker no longer sizes `host:<host>:capacity` from the
+request's `capacity` (which it still validates); it uses a valid
+`host_capacity` in the host dispatcher's fresh heartbeat for the run's exact
+account and the marker's label, else fishhawkd's `--default-host-capacity` /
+`FISHHAWKD_DEFAULT_HOST_CAPACITY`, else 3. Set
+`FISHHAWKD_DEFAULT_HOST_CAPACITY` (1..64) through `config.extraEnv` to
+keep a host above 3 until its dispatcher declares a capacity; an invalid value
+refuses startup. **Upgrade fishhawkd first**, then the dispatchers. **Roll back
+the dispatcher first**, then fishhawkd, and remove any
+`--default-host-capacity` / `FISHHAWKD_DEFAULT_HOST_CAPACITY` setting before
+reverting fishhawkd. A reverted fishhawkd sizes the group from each request
+again, so keep `FISHHAWK_HOST_CAPACITY` identical in every MCP and dispatcher
+process until the rollback window closes. Stages admitted under either value
+keep holding.
+
 **The release adding the host capacity group (ADR-094 D4/D5,
 [#4241](https://github.com/kuhlman-labs/fishhawk/issues/4241)) has no
 migration.** Capacity rows are ordinary `stage_concurrency_slots` rows, and
-the capacity limit is per request (the marker body's optional `capacity`,
-which the MCP sends from `FISHHAWK_HOST_CAPACITY`), so there is no stored
-declaration. Order matters for the client variable only: **upgrade fishhawkd
+on that release the capacity limit was per request (the marker body's
+optional `capacity`, which the MCP sends from `FISHHAWK_HOST_CAPACITY`), so
+there is no stored declaration. Order matters for the client variable only: **upgrade fishhawkd
 before any MCP or host-dispatcher process sets `FISHHAWK_HOST_CAPACITY`.** An
 older fishhawkd refuses the unknown `capacity` key with 400
 `validation_failed`, so a client that sends it fails closed (no spawn) until

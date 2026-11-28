@@ -4652,6 +4652,110 @@ func TestServe_IssueSetResolutionBudget(t *testing.T) {
 	})
 }
 
+// TestResolveDefaultHostCapacity covers the pure startup gate on
+// --default-host-capacity / FISHHAWKD_DEFAULT_HOST_CAPACITY (ADR-094 Amendment
+// A5 item 2(b)): unset and whitespace read as 0 (the server's ladder falls to
+// concurrency.DefaultHostCapacity), a trimmed integer in 1..MaxLimit passes,
+// and everything else is refused NAMING the flag and the environment variable,
+// so the operator knows which knob to fix.
+func TestResolveDefaultHostCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		in      string
+		want    int
+		wantErr bool
+	}{
+		{in: "", want: 0},
+		{in: " ", want: 0},
+		{in: "1", want: 1},
+		{in: "64", want: 64},
+		{in: " 4 ", want: 4},
+		{in: "0", wantErr: true},
+		{in: "65", wantErr: true},
+		{in: "-1", wantErr: true},
+		{in: "abc", wantErr: true},
+		{in: "4.5", wantErr: true},
+	} {
+		t.Run(fmt.Sprintf("%q", tc.in), func(t *testing.T) {
+			got, err := resolveDefaultHostCapacity(tc.in)
+			if !tc.wantErr {
+				if err != nil || got != tc.want {
+					t.Fatalf("resolveDefaultHostCapacity(%q) = (%d, %v), want (%d, nil)", tc.in, got, err, tc.want)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("resolveDefaultHostCapacity(%q) = (%d, nil), want a refusal", tc.in, got)
+			}
+			if got != 0 {
+				t.Errorf("resolveDefaultHostCapacity(%q) refused but returned %d, want 0", tc.in, got)
+			}
+			for _, want := range []string{"--default-host-capacity", "FISHHAWKD_DEFAULT_HOST_CAPACITY", tc.in, "1..64"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("refusal %q does not name %q", err.Error(), want)
+				}
+			}
+		})
+	}
+}
+
+// TestServe_InvalidDefaultHostCapacityRefusesStart pins the A5 item 2(b)
+// refusal THROUGH runServe, by flag and by environment variable, so dropping
+// the call site fails even while the pure helper stays green. Every case also
+// carries bootstrapAbortFlag: with the guard gone, runServe still exits
+// exitFailure at the later invalid --review-resolution (no hang), but the
+// "invalid --default-host-capacity" diagnosis is absent, which is what reddens.
+func TestServe_InvalidDefaultHostCapacityRefusesStart(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  string
+		args []string
+	}{
+		{name: "flag 0", args: []string{"-default-host-capacity=0"}},
+		{name: "env 65", env: "65"},
+		{name: "env abc", env: "abc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("FISHHAWKD_DEFAULT_HOST_CAPACITY", tc.env)
+			code, log := serveWithProfile(t, append(tc.args, bootstrapAbortFlag)...)
+			if code != exitFailure {
+				t.Fatalf("runServe exit = %d, want %d; log:\n%s", code, exitFailure, log)
+			}
+			if !strings.Contains(log, "invalid --default-host-capacity") {
+				t.Errorf("an invalid default host capacity did not refuse start-up with its own diagnosis:\n%s", log)
+			}
+		})
+	}
+}
+
+// TestServe_ValidDefaultHostCapacityBoots proves an in-range value passes the
+// guard (startup reaches the later --review-resolution abort) and is handed to
+// server.Config: the guard alone cannot show the wiring without a booted
+// server, so a source pin closes that gap as TestServe_IssueSetResolutionBudget
+// does.
+func TestServe_ValidDefaultHostCapacityBoots(t *testing.T) {
+	t.Setenv("FISHHAWKD_DEFAULT_HOST_CAPACITY", "")
+	code, log := serveWithProfile(t, "-default-host-capacity=4", bootstrapAbortFlag)
+	if code != exitFailure {
+		t.Fatalf("runServe exit = %d, want %d (aborts at the invalid --review-resolution, AFTER the capacity guard); log:\n%s", code, exitFailure, log)
+	}
+	if strings.Contains(log, "invalid --default-host-capacity") {
+		t.Errorf("an in-range default host capacity was refused:\n%s", log)
+	}
+	if !strings.Contains(log, "review-resolution") {
+		t.Errorf("startup did not reach the later --review-resolution guard:\n%s", log)
+	}
+	if !strings.Contains(log, `"default_host_capacity":4`) {
+		t.Errorf("start-up did not log the resolved default host capacity 4:\n%s", log)
+	}
+	src, err := os.ReadFile("serve.go")
+	if err != nil {
+		t.Fatalf("read serve.go: %v", err)
+	}
+	if !strings.Contains(string(src), "cfg.DefaultHostCapacity = defaultHostCapacityResolved") {
+		t.Error("serve.go does not hand the resolved --default-host-capacity to server.Config.DefaultHostCapacity; the flag would be validated and then discarded")
+	}
+}
+
 // TestServe_DispatchWatchdogWithoutLivenessRefusesToBoot pins the #2744
 // CONDITION 3 fail-closed startup refusal THROUGH runServe: enabling the
 // dispatch watchdog on a RunRepo that cannot supply the dispatch-liveness signal
