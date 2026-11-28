@@ -9730,6 +9730,17 @@ components:
         its ids are listed on `acceptance_outcome_recorded.failed_scenario_ids`
         (absent when no scenario row failed). A skipped / undecidable scenario
         row never routes class 2 / 5 and never clamps the run verdict.
+        `served_mismatch` is the runner header self-consistency check
+        (`scenarios` length against `served`), NOT row coverage. Row coverage
+        BY IDENTITY (#5115) is recorded on every non-null
+        `acceptance_outcome_recorded.replay` as `scenarios_unreported`,
+        `scenarios_duplicated` and `scenarios_unexpected` (arrays, never
+        null, at most 100 ids each), their pre-bound
+        `scenarios_unreported_total` / `scenarios_duplicated_total` /
+        `scenarios_unexpected_total`, `unattributed_served_count` (`served`
+        minus the distinct attributed ids, floored at 0) and
+        `coverage_mismatch`; an unreported scenario is neither a pass nor a
+        skip and never moves the verdict.
       required: [cap, corpus_size, served, sampled_out, retired_excluded, seed, scenarios]
       properties:
         cap: { type: integer }

@@ -203,6 +203,40 @@ new preview head (`runner/internal/scenario`). The backend half is four seams:
   accompanies it, pages a scenario-only failure class 4
   (`scenarioOnlyRegression`, #4873), and never lets a skipped/undecidable
   scenario row reach the class-2/5 skip partition or clamp the run.
+- **Replay row coverage** (`acceptance.go`, #5115): `served_mismatch` is the
+  runner HEADER self-consistency check (attribution length against `served`)
+  and is NOT row coverage — a verdict that drops a served scenario row, or
+  reports one row twice while dropping another, leaves it `false`.
+  `reconcileReplayCoverage` compares the served attribution ids
+  (`replay.scenarios[].scenario_id`) and the `served` count with the
+  `scenario:`-prefixed row ids, and `acceptanceReplayPayload` records, on
+  every non-null `replay` block: `scenarios_unreported` (each DISTINCT served
+  id with no row, attribution order), `scenarios_duplicated` (each scenario
+  row id reported more than once, once, first-occurrence order, served or
+  not), `scenarios_unexpected` (each unserved scenario row id, once,
+  first-occurrence order), their pre-bound lengths
+  `scenarios_unreported_total` / `scenarios_duplicated_total` /
+  `scenarios_unexpected_total`, `unattributed_served_count` (`served` minus
+  the DISTINCT attributed ids, floored at 0), and `coverage_mismatch` (true
+  when any list is non-empty or `unattributed_served_count` > 0).
+  `coverage_mismatch`, not `served_mismatch`, is the row-coverage signal.
+  Criterion rows never appear in a list. Each list is an array, never null,
+  bounded by `boundReplayCoverageIDs` (at most `maxReplayCoverageIDs` = 100
+  ids, each cut by `truncateScenarioID` to 256 bytes); a `_total` above the
+  list length means it was clipped, and `coverage_mismatch` is computed on the
+  unbounded reconciliation, so truncation cannot clear it. Nothing
+  synthesizes a row: an unreported scenario is neither a pass nor a skip, is
+  in none of the `scenarios_*` row tallies, and never moves the verdict, the
+  criterion tallies, triage or the merge gate. **Accepted gap:** no consumer
+  reads `coverage_mismatch` yet — it is audit and runner-log evidence only
+  (the runner twin logs `acceptance_replay_coverage`). The shared golden
+  `testdata/wire/acceptance_replay_coverage.json` pins this reconciler and the
+  runner's `scenario.ReconcileRows` to one answer key
+  (`TestReconcileReplayCoverage_SharedFixture`,
+  `TestReconcileRows_SharedFixture`); the handler path is pinned by
+  `TestShipAcceptance_ReplayCoverage`,
+  `TestShipAcceptance_ReplayCoverage_UnattributedServedCount` and
+  `TestShipAcceptance_ReplayCoverage_BoundedIDs`.
 - **Reports** (`pullrequest.go`): `acceptance_scenarios_pushed` (acceptance
   stage only; ONE audit entry idempotent on `stage_id`+`head_sha`; status
   comment; NO transition, NO acceptance reopen — the verdict stays bound to

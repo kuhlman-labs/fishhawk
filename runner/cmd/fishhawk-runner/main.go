@@ -2742,6 +2742,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			// runner log's acceptance_replay_corpus_loaded still carries the
 			// zero counts. An injection failure is category-B: the verdict
 			// cannot carry the cap evidence the backend records verbatim.
+			replayInjected := false
 			if replaySetHasCorpus(acceptanceReplaySet) {
 				if injected, injErr := upload.InjectReplay(rawVerdict, acceptanceReplaySet); injErr != nil {
 					retirementDrop.note("acceptance_replay_inject_failed")
@@ -2754,6 +2755,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 						cfg.runID, cfg.stageID, injErr.Error())
 				} else {
 					rawVerdict = injected
+					replayInjected = true
 				}
 			}
 			redacted, hits := redactAcceptanceVerdict(rawVerdict, acceptanceKnown)
@@ -2763,6 +2765,13 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 				_, _ = fmt.Fprintf(logSink,
 					`{"event":"acceptance_verdict_redacted","run_id":%q,"stage_id":%q,"hits":%s}`+"\n",
 					cfg.runID, cfg.stageID, hitsJSON)
+			}
+			// Replay row coverage BY IDENTITY (#5115): only when a replay was
+			// injected, and on the REDACTED bytes the backend reconciles, so the
+			// runner log names a dropped served scenario before the ship.
+			// Non-fatal: never touches res, the shipped body or the outcome.
+			if replayInjected {
+				emitAcceptanceReplayCoverage(logSink, cfg.runID, cfg.stageID, redacted)
 			}
 			// Appended before EITHER PackBytes below so both bundle
 			// variants carry the evidence event; pre-redacted because

@@ -10,8 +10,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kuhlman-labs/fishhawk/runner/internal/gitops"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/scenario"
@@ -789,6 +791,110 @@ func persistAndReportAcceptanceScenarios(ctx context.Context, cfg config, client
 		"head_sha": res.headSHA, "base_sha": res.baseSHA,
 		"scenario_ids": strings.Join(res.scenarioIDs, ","), "retired_ids": strings.Join(retiredIDs(in.retired), ","),
 	})
+}
+
+// maxReplayCoverageIDs caps each id list logged on acceptance_replay_coverage,
+// the same 100 the backend's maxReplayCoverageIDs applies to
+// acceptance_outcome_recorded.replay (#5115). maxReplayCoverageIDBytes is the
+// per-id byte bound, the backend's maxFailedScenarioIDBytes.
+const (
+	maxReplayCoverageIDs     = 100
+	maxReplayCoverageIDBytes = 256
+)
+
+// acceptanceReplayCoverageView is the LENIENT view of a shipped verdict that
+// emitAcceptanceReplayCoverage reads: the row ids and the injected replay
+// object, nothing else. It is decoded with plain json.Unmarshal, never the
+// strict acceptanceVerdict DisallowUnknownFields decode, because the body
+// carries the runner-injected top-level `replay` key that decode refuses
+// (approval condition GG2).
+type acceptanceReplayCoverageView struct {
+	Criteria []struct {
+		ID string `json:"id"`
+	} `json:"criteria"`
+	Replay *scenario.ReplaySet `json:"replay"`
+}
+
+// acceptanceVerdictRowIDs returns the verdict's row ids in order plus its
+// injected replay object. The verdict is the validated, canonical (flat
+// criteria array) body; a body that does not decode, or carries no replay
+// object, is an error.
+func acceptanceVerdictRowIDs(verdict []byte) ([]string, scenario.ReplaySet, error) {
+	var v acceptanceReplayCoverageView
+	if err := json.Unmarshal(verdict, &v); err != nil {
+		return nil, scenario.ReplaySet{}, fmt.Errorf("verdict could not be decoded: %w", err)
+	}
+	if v.Replay == nil {
+		return nil, scenario.ReplaySet{}, errors.New("verdict carries no replay object")
+	}
+	ids := make([]string, 0, len(v.Criteria))
+	for _, c := range v.Criteria {
+		ids = append(ids, c.ID)
+	}
+	return ids, *v.Replay, nil
+}
+
+// boundReplayCoverageIDs keeps at most maxReplayCoverageIDs ids, each cut to
+// maxReplayCoverageIDBytes on a UTF-8 rune boundary, and comma-joins them.
+func boundReplayCoverageIDs(ids []string) string {
+	if len(ids) > maxReplayCoverageIDs {
+		ids = ids[:maxReplayCoverageIDs]
+	}
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if len(id) > maxReplayCoverageIDBytes {
+			cut := maxReplayCoverageIDBytes
+			for cut > 0 && !utf8.RuneStart(id[cut]) {
+				cut--
+			}
+			id = id[:cut]
+		}
+		out = append(out, id)
+	}
+	return strings.Join(out, ",")
+}
+
+// emitAcceptanceReplayCoverage logs one acceptance_replay_coverage event that
+// reconciles the shipped verdict's scenario: rows against its injected replay
+// object BY IDENTITY (#5115, scenario.ReconcileRows), so a served scenario
+// with no row is named in the runner log before the ship. It reads the
+// REDACTED verdict (approval condition GG3): every logged id — served or
+// agent-authored — is the post-redaction id the backend reconciles, and each
+// list is bounded by boundReplayCoverageIDs.
+//
+// Fields: served, complete ("true"/"false"), unreported / duplicated /
+// unexpected (comma-joined, at most 100 ids each), their pre-bound
+// unreported_count / duplicated_count / unexpected_count and
+// unattributed_served_count (decimal integers, always rendered). logEvent
+// drops empty-string values, so a list key is ABSENT when its list is empty;
+// the counts are what always render. A count above the number of listed ids
+// means the list was clipped.
+//
+// NON-FATAL: it never changes the stage outcome or the shipped body. A body
+// that does not decode logs acceptance_replay_coverage_unreadable instead.
+func emitAcceptanceReplayCoverage(logSink io.Writer, runID, stageID string, redactedVerdict []byte) {
+	rowIDs, set, err := acceptanceVerdictRowIDs(redactedVerdict)
+	if err != nil {
+		logEvent(logSink, "acceptance_replay_coverage_unreadable", map[string]string{
+			"run_id": runID, "stage_id": stageID, "detail": err.Error(),
+		})
+		return
+	}
+	cov := scenario.ReconcileRows(set, rowIDs)
+	fields := map[string]string{
+		"run_id":                    runID,
+		"stage_id":                  stageID,
+		"served":                    strconv.Itoa(set.Served),
+		"complete":                  strconv.FormatBool(cov.Complete()),
+		"unreported":                boundReplayCoverageIDs(cov.Unreported),
+		"duplicated":                boundReplayCoverageIDs(cov.Duplicated),
+		"unexpected":                boundReplayCoverageIDs(cov.Unexpected),
+		"unreported_count":          strconv.Itoa(len(cov.Unreported)),
+		"duplicated_count":          strconv.Itoa(len(cov.Duplicated)),
+		"unexpected_count":          strconv.Itoa(len(cov.Unexpected)),
+		"unattributed_served_count": strconv.Itoa(cov.Unattributed),
+	}
+	logEvent(logSink, "acceptance_replay_coverage", fields)
 }
 
 // replaySetHasCorpus reports whether the loaded corpus held ANY scenario —

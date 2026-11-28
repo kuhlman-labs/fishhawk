@@ -1,0 +1,14 @@
+id: scenario:issue-5115/complete-served-set-reports-no-mismatch
+statement: When every served scenario is reported exactly once and no unserved scenario row appears, the persisted replay block carries coverage_mismatch false and scenarios_unreported, scenarios_duplicated and scenarios_unexpected are present as empty lists, not null and not absent.
+verify_hint: 'On a freshly materialized acceptance-dispatched run, ship a signed passed verdict with scenario rows a and b and replay served 2, scenarios [a, b]. GET /v0/runs/{run_id}/audit: acceptance_outcome_recorded.replay.coverage_mismatch false, and the three lists are present and equal to [].'
+steps: On a freshly materialized acceptance-dispatched fixture, signed via /v0/dev/sign and POSTed to /v0/runs/{run}/acceptance?stage_id={acceptance} a passed verdict. Its rows were run-readable, stages-listed, and scenario:issue-5115/a and b, all passed. Replay was {cap 25, corpus_size 2, served 2, sampled_out 0, retired_excluded 0, seed <run_id>, scenarios [a, b]}. Then GET /v0/runs/{run}/audit?category=acceptance_outcome_recorded.
+assertions:
+    expected: coverage_mismatch false; three lists present and []
+    observed_at_record: 'run 1e7f7ee1-…: coverage_mismatch false; scenarios_unreported [], scenarios_duplicated [] and scenarios_unexpected [] all present as JSON arrays; unattributed_served_count 0; every _total 0'
+    repro_handle: python3 -I /tmp/fhv/s/ship.py complete
+origin:
+    issue: 5115
+    pr: 5678
+    run_id: 587d9fc4-7780-4fc3-ba96-427cae2a279e
+    head_sha: 8a6b1482edbd8e7400a70aaf122683534aa239b9
+    recorded_at: 2026-11-28T21:40:23Z
