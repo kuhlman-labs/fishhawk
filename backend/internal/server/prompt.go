@@ -339,8 +339,18 @@ type promptResponse struct {
 	// mismatch.
 	MergeCandidateVerifyExpectedHeadSHA string `json:"merge_candidate_verify_expected_head_sha,omitempty"`
 	// MergeCandidateVerifyCause names the write that produced the head:
-	// base_advance, conflict_resolution or fan_in.
+	// base_advance, conflict_resolution, fan_in or train_candidate.
 	MergeCandidateVerifyCause string `json:"merge_candidate_verify_cause,omitempty"`
+	// MergeCandidateVerifyCandidateID and MergeCandidateVerifyDiffBaseSHA are
+	// the train anchors (ADR-150 D3, #5647): the merge-train candidate identity
+	// and the diff base C(k-1) the gate measures against. Set ONLY from a
+	// train_candidate trigger, which populated() serves only with both; a
+	// depth-1 trigger leaves them empty, so they are omitted and the served
+	// bytes are unchanged. A train pass is served only to a runner advertising
+	// capabilityMergeCandidateTrainVerify (409 capability_absent otherwise).
+	// The same CROSS-MODULE WIRE CONTRACT applies (upload.FetchedPrompt).
+	MergeCandidateVerifyCandidateID string `json:"merge_candidate_verify_candidate_id,omitempty"`
+	MergeCandidateVerifyDiffBaseSHA string `json:"merge_candidate_verify_diff_base_sha,omitempty"`
 	// ScopeExemptions is the operator's exempt_scope_files list (#1229) echoed
 	// on a recovery run's implement stage so the runner's #1151 MissingScopeFiles
 	// shortfall gate subtracts each operator-justified-unchanged declared path —
@@ -1630,9 +1640,32 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 	// answer 409, so the runner exits before any agent spawn and the head stays
 	// re-triggerable. The refused fetch makes no forge call and appends no
 	// issue_context_unresolved / plan_missing_for_implement row.
+	//
+	// A TRAIN trigger (ADR-150 D3, #5647) is checked FIRST: a runner that does
+	// not advertise BOTH capabilityMergeCandidateVerify and
+	// capabilityMergeCandidateTrainVerify is refused 409 capability_absent, the
+	// pass is settled not_executed with runner_train_capability absent, and
+	// the candidate is never re-triggered. A depth-1 trigger keeps the #4183
+	// gate below byte-unchanged.
 	var mergeCandidate *mergeCandidateVerifyTrigger
 	if stage.Type == run.StageTypeImplement {
 		mergeCandidate = s.resolveMergeCandidateVerifyTrigger(r.Context(), runRow.ID, stage.ID)
+		if mergeCandidate.isTrain() && (!runnerAdvertises(r, capabilityMergeCandidateVerify) ||
+			!runnerAdvertises(r, capabilityMergeCandidateTrainVerify)) {
+			settled := s.refuseTrainCandidatePassToIncapableRunner(r.Context(), runRow.ID, stage.ID)
+			s.writeError(w, r, http.StatusConflict, mergeCandidateReasonCapabilityAbsent,
+				"this stage carries a live merge-train candidate verify pass and "+mergeCandidateTrainCapabilityAbsentDetail,
+				map[string]any{
+					"run_id":              runRow.ID.String(),
+					"stage_id":            stage.ID.String(),
+					"required_capability": capabilityMergeCandidateTrainVerify,
+					"candidate_id":        mergeCandidate.CandidateID,
+					"expected_head_sha":   mergeCandidate.ExpectedHeadSHA,
+					"diff_base_sha":       mergeCandidate.DiffBaseSHA,
+					"settled":             settled,
+				})
+			return
+		}
 		if mergeCandidate != nil && !runnerAdvertises(r, capabilityMergeCandidateVerify) {
 			settled := s.refuseMergeCandidatePassToIncapableRunner(r.Context(), runRow.ID, stage.ID)
 			s.writeError(w, r, http.StatusConflict, mergeCandidateReasonRunnerCapabilityMissing,
@@ -2222,6 +2255,9 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 		resp.MergeCandidateVerifyBranch = mergeCandidate.Branch
 		resp.MergeCandidateVerifyExpectedHeadSHA = mergeCandidate.ExpectedHeadSHA
 		resp.MergeCandidateVerifyCause = mergeCandidate.Cause
+		// ADR-150 D3 (#5647): empty, and so omitted, on a depth-1 pass.
+		resp.MergeCandidateVerifyCandidateID = mergeCandidate.CandidateID
+		resp.MergeCandidateVerifyDiffBaseSHA = mergeCandidate.DiffBaseSHA
 	}
 	if runRow.DecomposedFrom != nil {
 		resp.DecomposedFromRunID = runRow.DecomposedFrom.String()
@@ -3044,6 +3080,9 @@ func (s *Server) handleGetStagePromptRender(w http.ResponseWriter, r *http.Reque
 		resp.MergeCandidateVerifyBranch = mergeCandidate.Branch
 		resp.MergeCandidateVerifyExpectedHeadSHA = mergeCandidate.ExpectedHeadSHA
 		resp.MergeCandidateVerifyCause = mergeCandidate.Cause
+		// ADR-150 D3 (#5647): empty, and so omitted, on a depth-1 pass.
+		resp.MergeCandidateVerifyCandidateID = mergeCandidate.CandidateID
+		resp.MergeCandidateVerifyDiffBaseSHA = mergeCandidate.DiffBaseSHA
 	}
 	if runRow.DecomposedFrom != nil {
 		resp.DecomposedFromRunID = runRow.DecomposedFrom.String()
@@ -5888,6 +5927,21 @@ const capabilityReverifyResume = "reverify-resume"
 // upload.CapabilityReviewObligationResume. A drift is fail-SAFE: every required
 // obligation is declined and the agent re-runs.
 const capabilityReviewObligationResume = "review-obligation-resume"
+
+// capabilityMergeCandidateTrainVerify is the runnerCapabilitiesHeader token for
+// the ADR-150 D3 merge-train candidate pass (#5647): this runner understands
+// the merge_candidate_verify_candidate_id / _diff_base_sha prompt fields,
+// ensures the diff base is a proper ancestor of the candidate tip, injects
+// FISHHAWK_DIFF_BASE into the gate and ships both anchors on every report. A
+// runner that does not advertise it (with capabilityMergeCandidateVerify) is
+// REFUSED a train pass (409 capability_absent), settled not_executed with
+// runner_train_capability absent, and the candidate is never re-triggered. On a
+// ship request it is the SELF-ASSERTED runner_train_capability present
+// observation, not proof (#5078).
+// WIRE VALUE: byte-identical to the runner's
+// upload.CapabilityMergeCandidateTrainVerify. A drift is fail-SAFE: every
+// train pass is refused and ADR-150 D1 clamps the base to depth 1.
+const capabilityMergeCandidateTrainVerify = "merge-candidate-train-verify"
 
 // runnerAdvertises reports whether the request's capability header carries
 // token. Comma-separated, space-trimmed, CASE-SENSITIVE (the tokens are wire
