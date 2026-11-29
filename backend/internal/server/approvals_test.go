@@ -557,12 +557,19 @@ func newApprovalServerWithIdentity(t *testing.T, idp *fakeIdentityProvider) (*Se
 	ar := newFakeApprovalRepo()
 	rr := newApprovalRunRepo()
 	au := newApprovalAuditFake()
+	// The escalation tests seed their runs through this builder, so the
+	// synthesized plan is withheld from a run whose spec declares a paths
+	// escalation: there the plan is the escalation's input, not an inert
+	// fixture, and a paths-bearing test seeds the plan it means (or none).
+	art := newGatedPlanArtifactRepo(rr.GetStage)
+	art.withholdFor = rr.runDeclaresPathsEscalation
 	s := New(Config{
 		Addr:             "127.0.0.1:0",
 		ApprovalRepo:     ar,
 		RunRepo:          rr,
 		AuditRepo:        au,
 		IdentityProvider: idp,
+		ArtifactRepo:     art,
 	})
 	return s, ar, rr, au, idp
 }
@@ -584,8 +591,117 @@ func newApprovalServerWithIdentityMap(t *testing.T, single identity.IdentityProv
 		AuditRepo:         au,
 		IdentityProvider:  single,
 		IdentityProviders: providers,
+		ArtifactRepo:      newGatedPlanArtifactRepo(rr.GetStage),
 	})
 	return s, ar, rr, au
+}
+
+// gatedPlanArtifactRepo is the fixture artifact store the approval-path
+// builders wire (#5392). The decomposition / split_proposal exclusivity gate
+// (checkPlanDecompositionSplitExclusive) FAILS CLOSED when a plan stage has no
+// readable standard_v1 plan, so a builder that left ArtifactRepo nil, or a
+// test that seeds no plan, would now be refused before reaching the gate it
+// actually pins. ListForStage returns the seeded artifacts unchanged and,
+// only when a PLAN stage has none, one synthesized minimal valid standard_v1
+// plan: predicted_runtime_minutes 1, one README.md scope path, and no
+// decomposition, split_proposal or new_architectural_decision. That plan
+// clears every plan gate (budget, scope cap, required tests, architectural
+// decision), so each existing test keeps exercising the gate it was written
+// for. A test that seeds its own plan sees only that plan.
+type gatedPlanArtifactRepo struct {
+	*fakeArtifactRepo
+	// stageOf resolves a stage so the synthesis is limited to plan stages.
+	// nil synthesizes for every artifact-less stage.
+	stageOf func(context.Context, uuid.UUID) (*run.Stage, error)
+	// withholdFor, when set, suppresses the synthesized plan for a resolved
+	// plan stage it reports true for, so ListForStage returns only what was
+	// seeded. It is consulted only when stageOf is set. Use it where the plan
+	// is an INPUT to the gate under test (a paths-bearing escalation matches
+	// on the plan's scope), so synthesizing one would change the premise.
+	withholdFor func(context.Context, *run.Stage) bool
+}
+
+// runDeclaresPathsEscalation reports whether the stage's run caches a
+// workflow spec whose escalations carry a `paths` criterion: the condition
+// under which the escalation resolver reads the approved plan
+// (escalationsDeclarePaths). A gatedPlanArtifactRepo withholds its synthesized
+// plan for such a run, so a paths-bearing escalation that seeds no plan still
+// reaches its unreadable-plan fail-closed leg.
+func (r *approvalRunRepo) runDeclaresPathsEscalation(ctx context.Context, st *run.Stage) bool {
+	rn, err := r.GetRun(ctx, st.RunID)
+	if err != nil || len(rn.WorkflowSpec) == 0 {
+		return false
+	}
+	parsed, err := spec.ParseBytes(rn.WorkflowSpec)
+	if err != nil {
+		return false
+	}
+	wf, ok := parsed.Workflows[rn.WorkflowID]
+	return ok && escalationsDeclarePaths(wf.Escalations)
+}
+
+// gatedPlanArtifactContent is the synthesized minimal plan's JSON content.
+const gatedPlanArtifactContent = `{"plan_version":"standard_v1","summary":"synthesized fixture plan (#5392)","scope":{"files":[{"path":"README.md","operation":"modify"}]},"approach":[{"step":1,"description":"edit README.md"}],"verification":{"test_strategy":"none","rollback_plan":"revert"},"predicted_runtime_minutes":1,"predicted_runtime_confidence":"high"}`
+
+// newGatedPlanArtifactRepo builds a gatedPlanArtifactRepo over a fresh
+// fakeArtifactRepo. stageOf is the builder's run repo GetStage (nil
+// synthesizes for every artifact-less stage).
+func newGatedPlanArtifactRepo(stageOf func(context.Context, uuid.UUID) (*run.Stage, error)) *gatedPlanArtifactRepo {
+	return &gatedPlanArtifactRepo{fakeArtifactRepo: newFakeArtifactRepo(), stageOf: stageOf}
+}
+
+func (g *gatedPlanArtifactRepo) ListForStage(ctx context.Context, stageID uuid.UUID) ([]*artifact.Artifact, error) {
+	arts, err := g.fakeArtifactRepo.ListForStage(ctx, stageID)
+	if err != nil || len(arts) > 0 {
+		return arts, err
+	}
+	if g.stageOf != nil {
+		st, serr := g.stageOf(ctx, stageID)
+		if serr != nil || st == nil || st.Type != run.StageTypePlan {
+			return arts, nil
+		}
+		if g.withholdFor != nil && g.withholdFor(ctx, st) {
+			return arts, nil
+		}
+	}
+	v := "standard_v1"
+	return []*artifact.Artifact{{
+		ID:            uuid.New(),
+		StageID:       stageID,
+		Kind:          artifact.KindPlan,
+		SchemaVersion: &v,
+		Content:       json.RawMessage(gatedPlanArtifactContent),
+		ContentHash:   "synthesized-gated-plan",
+		CreatedAt:     time.Unix(0, 0).UTC(),
+	}}, nil
+}
+
+// planGateRecorder returns a recorder and an authenticated approval request
+// for calling a plan-gate function DIRECTLY (#5392). A gate whose fail-open or
+// fail-closed leg needs a nil ArtifactRepo, a missing plan or an artifact read
+// error can no longer be reached through handleSubmitApproval, because the
+// exclusivity gate fails closed on those fixtures first; such a test calls the
+// gate itself so the gate's own contract stays pinned.
+func planGateRecorder(stageID uuid.UUID) (*httptest.ResponseRecorder, *http.Request) {
+	req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/v0/stages/%s/approvals", stageID), nil)
+	req.SetPathValue("stage_id", stageID.String())
+	return httptest.NewRecorder(), withAuth(req)
+}
+
+// assertExclusivityUnverifiable asserts w is the #5392 fail-closed refusal:
+// the named status, code plan_exclusivity_unverifiable and details.reason.
+func assertExclusivityUnverifiable(t *testing.T, w *httptest.ResponseRecorder, status int, reason string) {
+	t.Helper()
+	if w.Code != status {
+		t.Fatalf("status = %d, want %d plan_exclusivity_unverifiable:\n%s", w.Code, status, w.Body.String())
+	}
+	env := decodeErrorEnvelope(t, w)
+	if env.Code != "plan_exclusivity_unverifiable" {
+		t.Errorf("code = %q, want plan_exclusivity_unverifiable", env.Code)
+	}
+	if got, _ := env.Details["reason"].(string); got != reason {
+		t.Errorf("details.reason = %q, want %q", got, reason)
+	}
 }
 
 func submitApproval(t *testing.T, s *Server, stageID uuid.UUID, body string) *httptest.ResponseRecorder {
@@ -1295,6 +1411,7 @@ func TestSubmitApproval_OrchestratorAdvancesNextStage(t *testing.T) {
 		RunRepo:      rr,
 		AuditRepo:    au,
 		Orchestrator: o,
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage),
 	})
 
 	w := submitApproval(t, s, first.ID, `{"decision":"approve"}`)
@@ -1325,6 +1442,7 @@ func TestSubmitApproval_NoOrchestrator_LeavesNextStagePending(t *testing.T) {
 	au := newApprovalAuditFake()
 	s := New(Config{
 		Addr: "127.0.0.1:0", ApprovalRepo: ar, RunRepo: rr, AuditRepo: au,
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage),
 	})
 
 	w := submitApproval(t, s, first.ID, `{"decision":"approve"}`)
@@ -1552,6 +1670,7 @@ func newApprovalServerWithConcerns(t *testing.T) (*Server, *fakeApprovalRepo, *a
 		AuditRepo:        au,
 		ConcernRepo:      cr,
 		IdentityProvider: &fakeIdentityProvider{perm: identity.PermissionAdmin, member: true},
+		ArtifactRepo:     newGatedPlanArtifactRepo(rr.GetStage),
 	})
 	return s, ar, rr, au, cr
 }
@@ -2037,6 +2156,7 @@ func TestSubmitApproval_Approve_SucceedsRegardlessOfCheckState(t *testing.T) {
 			s := New(Config{
 				Addr: "127.0.0.1:0", ApprovalRepo: ar, RunRepo: rr,
 				AuditRepo: au, Orchestrator: o, StageCheckRepo: scs,
+				ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage),
 			})
 
 			w := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
@@ -2073,6 +2193,7 @@ func TestSubmitApproval_Approve_PassesWhenAllChecksPass(t *testing.T) {
 	s := New(Config{
 		Addr: "127.0.0.1:0", ApprovalRepo: ar, RunRepo: rr,
 		AuditRepo: au, Orchestrator: o, StageCheckRepo: scs,
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage),
 	})
 	w := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
 	if w.Code != http.StatusOK {
@@ -2130,6 +2251,7 @@ func TestSubmitApproval_Approve_FallsOpenWhenStageCheckRepoNil(t *testing.T) {
 	s := New(Config{
 		Addr: "127.0.0.1:0", ApprovalRepo: ar, RunRepo: rr,
 		AuditRepo: au, Orchestrator: o,
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage),
 	})
 	w := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
 	if w.Code != http.StatusOK {
@@ -3972,6 +4094,7 @@ func newPlanReviewGateServer(t *testing.T, workflowSpec []byte) (*Server, *orche
 		RunRepo:      rr,
 		AuditRepo:    au,
 		Orchestrator: o,
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage),
 	})
 	return s, rr, au, planStage
 }
@@ -4249,6 +4372,7 @@ func TestSubmitApproval_PlanReviewGate_TerminalListError_FailsOpen(t *testing.T)
 		RunRepo:      rr,
 		AuditRepo:    au,
 		Orchestrator: o,
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage),
 	})
 	seedReviewAudit(au.auditFake, stage.RunID, "plan_review_started", time.Now().UTC())
 
@@ -4602,16 +4726,29 @@ workflows:
 // fail-open contract: a run with a cap but no readable plan artifact
 // skips the check rather than bricking the gate.
 func TestSubmitApproval_ScopeCap_NoPlanArtifact_FailsOpen(t *testing.T) {
-	s, _, _, au, stage := newScopeCapServer(t, specImplementPathConstraints, nil)
+	s, app, _, au, stage := newScopeCapServer(t, specImplementPathConstraints, nil)
 
-	w := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
-	if w.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200 (fail-open with no plan):\n%s", w.Code, w.Body.String())
+	// #5392: through the handler, the exclusivity gate now fails closed on a
+	// plan stage with no plan artifact BEFORE the cap gate is reached (the
+	// handler leg below pins that), so the cap gate's own fail-open leg is
+	// pinned by calling it directly.
+	w, req := planGateRecorder(stage.ID)
+	if !s.checkPlanScopeCap(w, req, stage, "", nil, nil) {
+		t.Fatalf("checkPlanScopeCap refused with no plan; want fail open:\n%s", w.Body.String())
+	}
+	if w.Body.Len() != 0 {
+		t.Errorf("checkPlanScopeCap wrote a response on the fail-open leg: %s", w.Body.String())
 	}
 	for _, e := range au.appended {
 		if e.Category == "plan_violates_scope_cap" {
 			t.Errorf("unexpected plan_violates_scope_cap on fail-open")
 		}
+	}
+
+	hw := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
+	assertExclusivityUnverifiable(t, hw, http.StatusConflict, "no_plan_artifact")
+	if rows, _ := app.ListForStage(context.Background(), stage.ID); len(rows) != 0 {
+		t.Errorf("approval rows = %d, want 0", len(rows))
 	}
 }
 
@@ -4763,8 +4900,14 @@ func TestCheckDecomposedAddScopeFiles_IndeterminatePlan_FailsClosed(t *testing.T
 	r := rr.seedRun()
 	stage := rr.seedStage(r.ID, 0, run.StageStateAwaitingApproval)
 
-	w := submitApproval(t, s, stage.ID,
-		`{"decision":"approve","add_scope_files":["backend/internal/pkg/handoff.go"]}`)
+	// #5392: through the handler, the decomposition / split_proposal
+	// exclusivity gate now fails closed on this fixture BEFORE this gate is
+	// reached (the handler leg below pins that), so this gate's own contract
+	// is pinned by calling it directly.
+	w, req := planGateRecorder(stage.ID)
+	if s.checkDecomposedAddScopeFiles(w, req, stage, []string{"backend/internal/pkg/handoff.go"}) {
+		t.Fatal("checkDecomposedAddScopeFiles admitted the add; want a fail-closed refusal")
+	}
 	if w.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("status = %d, want 422 (fail closed on indeterminate plan):\n%s", w.Code, w.Body.String())
 	}
@@ -4780,6 +4923,14 @@ func TestCheckDecomposedAddScopeFiles_IndeterminatePlan_FailsClosed(t *testing.T
 	}
 	if rows, err := app.ListForStage(context.Background(), stage.ID); err != nil || len(rows) != 0 {
 		t.Errorf("approval rows after 422 = %d (err=%v), want 0", len(rows), err)
+	}
+	// Handler leg: the same approve is refused by the exclusivity gate
+	// (fail-closed, no_plan_artifact) and records no approval row.
+	hw := submitApproval(t, s, stage.ID,
+		`{"decision":"approve","add_scope_files":["backend/internal/pkg/handoff.go"]}`)
+	assertExclusivityUnverifiable(t, hw, http.StatusConflict, "no_plan_artifact")
+	if rows, err := app.ListForStage(context.Background(), stage.ID); err != nil || len(rows) != 0 {
+		t.Errorf("approval rows after the handler refusal = %d (err=%v), want 0", len(rows), err)
 	}
 }
 
@@ -4809,8 +4960,14 @@ func TestCheckDecomposedAddScopeFiles_NoArtifactRepo_FailsClosed(t *testing.T) {
 	r := rr.seedRun()
 	stage := rr.seedStage(r.ID, 0, run.StageStateAwaitingApproval)
 
-	w := submitApproval(t, s, stage.ID,
-		`{"decision":"approve","add_scope_files":["backend/internal/pkg/handoff.go"]}`)
+	// #5392: through the handler, the decomposition / split_proposal
+	// exclusivity gate now fails closed on this fixture BEFORE this gate is
+	// reached (the handler leg below pins that), so this gate's own contract
+	// is pinned by calling it directly.
+	w, req := planGateRecorder(stage.ID)
+	if s.checkDecomposedAddScopeFiles(w, req, stage, []string{"backend/internal/pkg/handoff.go"}) {
+		t.Fatal("checkDecomposedAddScopeFiles admitted the add; want a fail-closed refusal")
+	}
 	if w.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("status = %d, want 422 (fail closed with no artifact subsystem):\n%s", w.Code, w.Body.String())
 	}
@@ -4827,6 +4984,14 @@ func TestCheckDecomposedAddScopeFiles_NoArtifactRepo_FailsClosed(t *testing.T) {
 	// ADR-036 no-row invariant: refused pre-Submit → no approval row.
 	if rows, err := app.ListForStage(context.Background(), stage.ID); err != nil || len(rows) != 0 {
 		t.Errorf("approval rows after 422 = %d (err=%v), want 0 (refused before insert)", len(rows), err)
+	}
+	// Handler leg: the same approve is refused by the exclusivity gate
+	// (fail-closed, artifact_store_unconfigured) and records no approval row.
+	hw := submitApproval(t, s, stage.ID,
+		`{"decision":"approve","add_scope_files":["backend/internal/pkg/handoff.go"]}`)
+	assertExclusivityUnverifiable(t, hw, http.StatusServiceUnavailable, "artifact_store_unconfigured")
+	if rows, err := app.ListForStage(context.Background(), stage.ID); err != nil || len(rows) != 0 {
+		t.Errorf("approval rows after the handler refusal = %d (err=%v), want 0", len(rows), err)
 	}
 }
 
@@ -4846,8 +5011,14 @@ func TestCheckDecomposedAddScopeFiles_LoadError_FailsClosed(t *testing.T) {
 	_, stage := seedBudgetRun(t, rr, art, p)
 	art.listErr = errors.New("simulated artifact repo IO failure")
 
-	w := submitApproval(t, s, stage.ID,
-		`{"decision":"approve","add_scope_files":["backend/internal/pkg/handoff.go"]}`)
+	// #5392: through the handler, the decomposition / split_proposal
+	// exclusivity gate now fails closed on this fixture BEFORE this gate is
+	// reached (the handler leg below pins that), so this gate's own contract
+	// is pinned by calling it directly.
+	w, req := planGateRecorder(stage.ID)
+	if s.checkDecomposedAddScopeFiles(w, req, stage, []string{"backend/internal/pkg/handoff.go"}) {
+		t.Fatal("checkDecomposedAddScopeFiles admitted the add; want a fail-closed refusal")
+	}
 	if w.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("status = %d, want 422 (fail closed on plan-load error):\n%s", w.Code, w.Body.String())
 	}
@@ -4864,6 +5035,14 @@ func TestCheckDecomposedAddScopeFiles_LoadError_FailsClosed(t *testing.T) {
 	// ADR-036 no-row invariant: refused pre-Submit → no approval row.
 	if rows, err := app.ListForStage(context.Background(), stage.ID); err != nil || len(rows) != 0 {
 		t.Errorf("approval rows after 422 = %d (err=%v), want 0 (refused before insert)", len(rows), err)
+	}
+	// Handler leg: the same approve is refused by the exclusivity gate
+	// (fail-closed, artifact_read_failed) and records no approval row.
+	hw := submitApproval(t, s, stage.ID,
+		`{"decision":"approve","add_scope_files":["backend/internal/pkg/handoff.go"]}`)
+	assertExclusivityUnverifiable(t, hw, http.StatusInternalServerError, "artifact_read_failed")
+	if rows, err := app.ListForStage(context.Background(), stage.ID); err != nil || len(rows) != 0 {
+		t.Errorf("approval rows after the handler refusal = %d (err=%v), want 0", len(rows), err)
 	}
 }
 
@@ -5239,6 +5418,7 @@ func newDelegatedApprovalServer(t *testing.T) (*Server, *driveE2ERepo, *auditFak
 		ConcernRepo:  cr,
 		ApprovalRepo: ar,
 		Orchestrator: &orchestrator.Orchestrator{Runs: repo},
+		ArtifactRepo: newGatedPlanArtifactRepo(repo.GetStage),
 	})
 	return s, repo, au, cr, ar
 }
@@ -8556,8 +8736,9 @@ func TestSubmitApproval_Escalation_NonMatchingClearsAtBaseline(t *testing.T) {
 // TestSubmitApproval_Escalation_PlanUnreadable_FailsClosed drives the
 // reachable fail-closed mode through the real HTTP approve path: a
 // paths-bearing escalation is declared but the run's approved plan cannot be
-// read (this harness wires no artifact repository), so the gate returns a
-// retryable 503 rather than advancing UNESCALATED.
+// read (the harness's fixture artifact store seeds no plan and withholds its
+// synthesized one from a run declaring a paths escalation), so the gate
+// returns a retryable 503 rather than advancing UNESCALATED.
 //
 // The sibling Match-error mode is asserted at resolveEscalations
 // (TestResolveEscalations_MatchError_FailsClosed) rather than here on purpose:
@@ -9407,8 +9588,14 @@ func TestSliceAddScopeFiles_NoPlanArtifact_FailsClosed(t *testing.T) {
 	r := rr.seedRun()
 	stage := rr.seedStage(r.ID, 0, run.StageStateAwaitingApproval)
 
-	w := submitApproval(t, s, stage.ID,
-		`{"decision":"approve","add_scope_files_to_slice":{"0":["backend/a.go"]}}`)
+	// #5392: through the handler, the decomposition / split_proposal
+	// exclusivity gate now fails closed on this fixture BEFORE this gate is
+	// reached (the handler leg below pins that), so this gate's own contract
+	// is pinned by calling it directly.
+	w, req := planGateRecorder(stage.ID)
+	if _, ok := s.checkSliceAddScopeFiles(w, req, stage, map[string][]string{"0": {"backend/a.go"}}); ok {
+		t.Fatal("checkSliceAddScopeFiles admitted the add; want a fail-closed refusal")
+	}
 	if w.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("status = %d, want 422 (fail closed on indeterminate plan):\n%s", w.Code, w.Body.String())
 	}
@@ -9426,6 +9613,14 @@ func TestSliceAddScopeFiles_NoPlanArtifact_FailsClosed(t *testing.T) {
 		t.Errorf("approval rows after 422 = %d (err=%v), want 0", len(rows), err)
 	}
 	assertNoApprovalSubmittedAudit(t, au)
+	// Handler leg: the same approve is refused by the exclusivity gate
+	// (fail-closed, no_plan_artifact) and records no approval row.
+	hw := submitApproval(t, s, stage.ID,
+		`{"decision":"approve","add_scope_files_to_slice":{"0":["backend/a.go"]}}`)
+	assertExclusivityUnverifiable(t, hw, http.StatusConflict, "no_plan_artifact")
+	if rows, err := app.ListForStage(context.Background(), stage.ID); err != nil || len(rows) != 0 {
+		t.Errorf("approval rows after the handler refusal = %d (err=%v), want 0", len(rows), err)
+	}
 }
 
 // TestSliceAddScopeFiles_PlanLoadError_FailsClosed pins refusal (3): a plan
@@ -9440,8 +9635,14 @@ func TestSliceAddScopeFiles_PlanLoadError_FailsClosed(t *testing.T) {
 	_, stage := seedBudgetRun(t, rr, art, p)
 	art.listErr = errors.New("artifact store unavailable")
 
-	w := submitApproval(t, s, stage.ID,
-		`{"decision":"approve","add_scope_files_to_slice":{"0":["backend/a.go"]}}`)
+	// #5392: through the handler, the decomposition / split_proposal
+	// exclusivity gate now fails closed on this fixture BEFORE this gate is
+	// reached (the handler leg below pins that), so this gate's own contract
+	// is pinned by calling it directly.
+	w, req := planGateRecorder(stage.ID)
+	if _, ok := s.checkSliceAddScopeFiles(w, req, stage, map[string][]string{"0": {"backend/a.go"}}); ok {
+		t.Fatal("checkSliceAddScopeFiles admitted the add; want a fail-closed refusal")
+	}
 	if w.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("status = %d, want 422 (fail closed on a plan read failure):\n%s", w.Code, w.Body.String())
 	}
@@ -9459,6 +9660,14 @@ func TestSliceAddScopeFiles_PlanLoadError_FailsClosed(t *testing.T) {
 		t.Errorf("approval rows after 422 = %d (err=%v), want 0", len(rows), err)
 	}
 	assertNoApprovalSubmittedAudit(t, au)
+	// Handler leg: the same approve is refused by the exclusivity gate
+	// (fail-closed, artifact_read_failed) and records no approval row.
+	hw := submitApproval(t, s, stage.ID,
+		`{"decision":"approve","add_scope_files_to_slice":{"0":["backend/a.go"]}}`)
+	assertExclusivityUnverifiable(t, hw, http.StatusInternalServerError, "artifact_read_failed")
+	if rows, err := app.ListForStage(context.Background(), stage.ID); err != nil || len(rows) != 0 {
+		t.Errorf("approval rows after the handler refusal = %d (err=%v), want 0", len(rows), err)
+	}
 }
 
 // TestSliceAddScopeFiles_UnresolvableKey_Returns400 pins refusal (4): a key
@@ -10054,17 +10263,29 @@ func TestSliceAddScopeFiles_FlatAddRefusalUnchanged(t *testing.T) {
 
 	t.Run("indeterminate plan still fails closed on flat add", func(t *testing.T) {
 		art := newFakeArtifactRepo()
-		s, rr, _, _ := newBudgetCheckServer(t, art)
+		s, rr, _, app := newBudgetCheckServer(t, art)
 		r := rr.seedRun()
 		stage := rr.seedStage(r.ID, 0, run.StageStateAwaitingApproval)
 
-		w := submitApproval(t, s, stage.ID,
-			`{"decision":"approve","add_scope_files":["backend/a.go"]}`)
+		// #5392: through the handler the exclusivity gate fails closed on a
+		// plan stage with no plan artifact first (handler leg below), so the
+		// #2103 gate's indeterminate leg is pinned by calling it directly.
+		w, req := planGateRecorder(stage.ID)
+		if s.checkDecomposedAddScopeFiles(w, req, stage, []string{"backend/a.go"}) {
+			t.Fatal("checkDecomposedAddScopeFiles admitted the add; want a fail-closed refusal")
+		}
 		if w.Code != http.StatusUnprocessableEntity {
 			t.Fatalf("status = %d, want 422:\n%s", w.Code, w.Body.String())
 		}
 		if !strings.Contains(w.Body.String(), `"plan_indeterminate"`) {
 			t.Errorf("body missing the fail-closed indeterminate reason: %s", w.Body.String())
+		}
+
+		hw := submitApproval(t, s, stage.ID,
+			`{"decision":"approve","add_scope_files":["backend/a.go"]}`)
+		assertExclusivityUnverifiable(t, hw, http.StatusConflict, "no_plan_artifact")
+		if rows, _ := app.ListForStage(context.Background(), stage.ID); len(rows) != 0 {
+			t.Errorf("approval rows = %d, want 0", len(rows))
 		}
 	})
 }
@@ -10707,9 +10928,23 @@ func TestSliceMoveScopeFiles_NoPlanArtifact_FailsClosed(t *testing.T) {
 	s, rr, au, app := newBudgetCheckServer(t, art)
 	r := rr.seedRun()
 	stage := rr.seedStage(r.ID, 0, run.StageStateAwaitingApproval)
-	w := submitApproval(t, s, stage.ID,
-		`{"decision":"approve","move_scope_files_to_slice":{"0":["backend/a.go"]}}`)
+	// #5392: through the handler, the decomposition / split_proposal
+	// exclusivity gate now fails closed on this fixture BEFORE this gate is
+	// reached (the handler leg below pins that), so this gate's own contract
+	// is pinned by calling it directly.
+	w, req := planGateRecorder(stage.ID)
+	if _, _, ok := s.checkSliceMoveScopeFiles(w, req, stage, map[string][]string{"0": {"backend/a.go"}}, nil); ok {
+		t.Fatal("checkSliceMoveScopeFiles admitted the move; want a fail-closed refusal")
+	}
 	assertMoveRequiresDecomposed422Indeterminate(t, w, app, au, stage)
+	// Handler leg: the same approve is refused by the exclusivity gate
+	// (fail-closed, no_plan_artifact) and records no approval row.
+	hw := submitApproval(t, s, stage.ID,
+		`{"decision":"approve","move_scope_files_to_slice":{"0":["backend/a.go"]}}`)
+	assertExclusivityUnverifiable(t, hw, http.StatusConflict, "no_plan_artifact")
+	if rows, err := app.ListForStage(context.Background(), stage.ID); err != nil || len(rows) != 0 {
+		t.Errorf("approval rows after the handler refusal = %d (err=%v), want 0", len(rows), err)
+	}
 }
 
 // (14b) 422 plan_indeterminate on a plan READ failure.
@@ -10718,9 +10953,23 @@ func TestSliceMoveScopeFiles_PlanLoadError_FailsClosed(t *testing.T) {
 	s, rr, au, app := newBudgetCheckServer(t, art)
 	_, stage := seedBudgetRun(t, rr, art, twoScopedSlices())
 	art.listErr = errors.New("artifact store unavailable")
-	w := submitApproval(t, s, stage.ID,
-		`{"decision":"approve","move_scope_files_to_slice":{"1":["backend/a.go"]}}`)
+	// #5392: through the handler, the decomposition / split_proposal
+	// exclusivity gate now fails closed on this fixture BEFORE this gate is
+	// reached (the handler leg below pins that), so this gate's own contract
+	// is pinned by calling it directly.
+	w, req := planGateRecorder(stage.ID)
+	if _, _, ok := s.checkSliceMoveScopeFiles(w, req, stage, map[string][]string{"1": {"backend/a.go"}}, nil); ok {
+		t.Fatal("checkSliceMoveScopeFiles admitted the move; want a fail-closed refusal")
+	}
 	assertMoveRequiresDecomposed422Indeterminate(t, w, app, au, stage)
+	// Handler leg: the same approve is refused by the exclusivity gate
+	// (fail-closed, artifact_read_failed) and records no approval row.
+	hw := submitApproval(t, s, stage.ID,
+		`{"decision":"approve","move_scope_files_to_slice":{"1":["backend/a.go"]}}`)
+	assertExclusivityUnverifiable(t, hw, http.StatusInternalServerError, "artifact_read_failed")
+	if rows, err := app.ListForStage(context.Background(), stage.ID); err != nil || len(rows) != 0 {
+		t.Errorf("approval rows after the handler refusal = %d (err=%v), want 0", len(rows), err)
+	}
 }
 
 // (14c) 422 plan_indeterminate on an UNWIRED ArtifactRepo — proving the
@@ -10741,9 +10990,23 @@ func TestSliceMoveScopeFiles_UnwiredArtifactRepo_FailsClosed(t *testing.T) {
 	})
 	r := rr.seedRun()
 	stage := rr.seedStage(r.ID, 0, run.StageStateAwaitingApproval)
-	w := submitApproval(t, s, stage.ID,
-		`{"decision":"approve","move_scope_files_to_slice":{"0":["backend/a.go"]}}`)
+	// #5392: through the handler, the decomposition / split_proposal
+	// exclusivity gate now fails closed on this fixture BEFORE this gate is
+	// reached (the handler leg below pins that), so this gate's own contract
+	// is pinned by calling it directly.
+	w, req := planGateRecorder(stage.ID)
+	if _, _, ok := s.checkSliceMoveScopeFiles(w, req, stage, map[string][]string{"0": {"backend/a.go"}}, nil); ok {
+		t.Fatal("checkSliceMoveScopeFiles admitted the move; want a fail-closed refusal")
+	}
 	assertMoveRequiresDecomposed422Indeterminate(t, w, app, au, stage)
+	// Handler leg: the same approve is refused by the exclusivity gate
+	// (fail-closed, artifact_store_unconfigured) and records no approval row.
+	hw := submitApproval(t, s, stage.ID,
+		`{"decision":"approve","move_scope_files_to_slice":{"0":["backend/a.go"]}}`)
+	assertExclusivityUnverifiable(t, hw, http.StatusServiceUnavailable, "artifact_store_unconfigured")
+	if rows, err := app.ListForStage(context.Background(), stage.ID); err != nil || len(rows) != 0 {
+		t.Errorf("approval rows after the handler refusal = %d (err=%v), want 0", len(rows), err)
+	}
 }
 
 // moveDispatchGuardFixture seeds a decomposed plan run and returns the server +
@@ -12633,4 +12896,523 @@ func TestCheckDelegation_RefusalNamesDelegatedIdentity(t *testing.T) {
 			t.Errorf("details.recorded_as = %v on the waive path, want absent (only a delegated approve is recorded under a distinct identity)", v)
 		}
 	})
+}
+
+// --- Decomposition / split_proposal exclusivity gate (#5392) ---
+
+// exclusivityBothPlan returns a plan over scope carrying an IDENTICAL
+// two-entry decomposition and split_proposal: the #5392 shape. A plan stored
+// before the upload refusal and the parse rule is the only way such a plan
+// exists, so these tests seed the artifact directly.
+func exclusivityBothPlan(predictedMinutes int, scope []plan.ScopeFile) plan.Plan {
+	p := exclusivitySplitOnlyPlan(predictedMinutes, scope)
+	p.Decomposition = &plan.Decomposition{
+		Rationale: "two slices",
+		SubPlans: []plan.SubPlanSummary{
+			{Title: "phase one", ScopeHint: "first half", PredictedRuntimeMinutes: 10},
+			{Title: "phase two", ScopeHint: "second half", PredictedRuntimeMinutes: 10},
+		},
+	}
+	return p
+}
+
+// exclusivitySplitOnlyPlan returns a plan over scope carrying a two-phase
+// split_proposal and NO decomposition.
+func exclusivitySplitOnlyPlan(predictedMinutes int, scope []plan.ScopeFile) plan.Plan {
+	return plan.Plan{
+		PlanVersion:             "standard_v1",
+		PredictedRuntimeMinutes: predictedMinutes,
+		Scope:                   plan.Scope{Files: scope},
+		SplitProposal: &plan.SplitProposal{
+			Rationale: "two phases",
+			Phases: []plan.SplitPhase{
+				{Title: "phase one", ScopeHint: "first half"},
+				{Title: "phase two", ScopeHint: "second half", DependsOn: []int{0}},
+			},
+		},
+	}
+}
+
+// newScopeCapServerForPlan is newScopeCapServer seeded with a FULL plan
+// rather than a scope-only one (#5392 HH7), so a fixture can carry a
+// decomposition and/or a split_proposal alongside an over-cap scope.
+func newScopeCapServerForPlan(t *testing.T, workflowSpec []byte, p plan.Plan) (*Server, *fakeApprovalRepo, *orchestratorRepo, *approvalAuditFake, *run.Stage) {
+	t.Helper()
+	rr := newOrchestratorRepo()
+	art := newFakeArtifactRepo()
+	app := newFakeApprovalRepo()
+	au := newApprovalAuditFake()
+	o := &orchestrator.Orchestrator{Runs: rr}
+
+	runRow := rr.seedRun()
+	runRow.WorkflowID = "feature_change"
+	runRow.WorkflowSpec = workflowSpec
+	stage := rr.seedStage(runRow.ID, 0, run.StageStateAwaitingApproval)
+	seedBudgetPlanArtifact(t, art, stage.ID, &p)
+
+	s := New(Config{
+		Addr:         "127.0.0.1:0",
+		ApprovalRepo: app,
+		RunRepo:      rr,
+		AuditRepo:    au,
+		Orchestrator: o,
+		ArtifactRepo: art,
+	})
+	return s, app, rr, au, stage
+}
+
+// exclusivityRows returns the plan_decomposition_with_split_proposal rows the
+// approval appended, decoded.
+func exclusivityRows(t *testing.T, au *approvalAuditFake) []map[string]any {
+	t.Helper()
+	au.mu.Lock()
+	defer au.mu.Unlock()
+	var out []map[string]any
+	for _, e := range au.appended {
+		if e.Category != "plan_decomposition_with_split_proposal" {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal(e.Payload, &m); err != nil {
+			t.Fatalf("decode plan_decomposition_with_split_proposal payload: %v", err)
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// assertExclusivityRefusedCommitted asserts the carries-both refusal and
+// reads the COMMITTED state after the call: the 422 code and counts, exactly
+// one channel=api audit row, no approval_submitted / plan_violates_budget /
+// plan_budget_override_acknowledged row, zero approval rows, and the stored
+// stage still awaiting approval.
+func assertExclusivityRefusedCommitted(t *testing.T, w *httptest.ResponseRecorder, app *fakeApprovalRepo, rr *orchestratorRepo, au *approvalAuditFake, stage *run.Stage) {
+	t.Helper()
+	if w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422 plan_decomposition_with_split_proposal:\n%s", w.Code, w.Body.String())
+	}
+	env := decodeErrorEnvelope(t, w)
+	if env.Code != "plan_decomposition_with_split_proposal" {
+		t.Fatalf("code = %q, want plan_decomposition_with_split_proposal", env.Code)
+	}
+	if got, _ := env.Details["sub_plan_count"].(float64); got != 2 {
+		t.Errorf("details.sub_plan_count = %v, want 2", env.Details["sub_plan_count"])
+	}
+	if got, _ := env.Details["split_phase_count"].(float64); got != 2 {
+		t.Errorf("details.split_phase_count = %v, want 2", env.Details["split_phase_count"])
+	}
+	if got, _ := env.Details["stage_id"].(string); got != stage.ID.String() {
+		t.Errorf("details.stage_id = %q, want %s", got, stage.ID)
+	}
+	if !strings.Contains(env.Message, "mutually exclusive") || !strings.Contains(env.Message, "no override") {
+		t.Errorf("message must name the exclusivity and the absent override: %q", env.Message)
+	}
+	rows := exclusivityRows(t, au)
+	if len(rows) != 1 {
+		t.Fatalf("plan_decomposition_with_split_proposal rows = %d, want 1", len(rows))
+	}
+	if rows[0]["channel"] != "api" || rows[0]["stage_id"] != stage.ID.String() ||
+		rows[0]["sub_plan_count"] != float64(2) || rows[0]["split_phase_count"] != float64(2) {
+		t.Errorf("audit row payload = %v, want channel=api, the stage id and counts 2/2", rows[0])
+	}
+	au.mu.Lock()
+	for _, e := range au.appended {
+		switch e.Category {
+		case "approval_submitted", "plan_violates_budget", "plan_budget_override_acknowledged",
+			"plan_violates_scope_cap", "plan_scope_cap_override_acknowledged":
+			t.Errorf("unexpected %s row on the exclusivity refusal", e.Category)
+		}
+	}
+	au.mu.Unlock()
+	if got, err := app.ListForStage(context.Background(), stage.ID); err != nil || len(got) != 0 {
+		t.Errorf("approval rows = %d (err=%v), want 0 (refused pre-Submit)", len(got), err)
+	}
+	stored, err := rr.GetStage(context.Background(), stage.ID)
+	if err != nil {
+		t.Fatalf("GetStage: %v", err)
+	}
+	if stored.State != run.StageStateAwaitingApproval {
+		t.Errorf("stored stage state = %q, want awaiting_approval", stored.State)
+	}
+}
+
+// TestSubmitApproval_DecompositionWithSplitProposal_Returns422 is the #5392
+// done-means on the HTTP approve route. The plan is OVER budget (20 > the 15m
+// default) and carries a decomposition, so without the exclusivity gate the
+// budget gate's decomposition credit would admit it (200, one approval row),
+// and the parent implement would run whole, since fan-out is skipped for a
+// plan carrying a split_proposal.
+func TestSubmitApproval_DecompositionWithSplitProposal_Returns422(t *testing.T) {
+	art := newFakeArtifactRepo()
+	s, rr, au, app := newBudgetCheckServer(t, art)
+	p := exclusivityBothPlan(20, nil)
+	_, stage := seedBudgetRun(t, rr, art, &p)
+
+	w := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
+	assertExclusivityRefusedCommitted(t, w, app, rr, au, stage)
+}
+
+// TestSubmitApproval_DecompositionWithSplitProposal_OverrideBudgetDoesNotClear
+// pins that the exclusivity refusal has no override: --override-budget in the
+// comment still yields the same 422.
+func TestSubmitApproval_DecompositionWithSplitProposal_OverrideBudgetDoesNotClear(t *testing.T) {
+	art := newFakeArtifactRepo()
+	s, rr, au, app := newBudgetCheckServer(t, art)
+	p := exclusivityBothPlan(20, nil)
+	_, stage := seedBudgetRun(t, rr, art, &p)
+
+	w := submitApproval(t, s, stage.ID,
+		`{"decision":"approve","comment":"ship it --override-budget --override-scope-cap"}`)
+	assertExclusivityRefusedCommitted(t, w, app, rr, au, stage)
+}
+
+// TestSubmitApproval_DecompositionWithSplitProposal_RemoveScopeTrimDoesNotLaunder
+// (HH7): an over-cap plan (4 files, cap 3) carrying both, approved with a
+// remove_scope_files trim that brings the effective scope under the cap. The
+// plan is within budget, so without the exclusivity gate the trim clears the
+// cap gate and the approve returns 200: the shape is laundered past the cap.
+func TestSubmitApproval_DecompositionWithSplitProposal_RemoveScopeTrimDoesNotLaunder(t *testing.T) {
+	s, app, rr, au, stage := newScopeCapServerForPlan(t, specImplementPathConstraints,
+		exclusivityBothPlan(5, scopeCapFiles(4)))
+
+	w := submitApproval(t, s, stage.ID,
+		`{"decision":"approve","remove_scope_files":["backend/file3.go"]}`)
+	assertExclusivityRefusedCommitted(t, w, app, rr, au, stage)
+}
+
+// TestSubmitApproval_SplitProposalOnly_OverCap_RefusedByCapGate: a split-only
+// over-cap plan with no trim is refused by the CAP gate, not the exclusivity
+// gate, which writes no row for it.
+func TestSubmitApproval_SplitProposalOnly_OverCap_RefusedByCapGate(t *testing.T) {
+	s, app, _, au, stage := newScopeCapServerForPlan(t, specImplementPathConstraints,
+		exclusivitySplitOnlyPlan(5, scopeCapFiles(4)))
+
+	w := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
+	if w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422 plan_violates_scope_cap:\n%s", w.Code, w.Body.String())
+	}
+	if env := decodeErrorEnvelope(t, w); env.Code != "plan_violates_scope_cap" {
+		t.Errorf("code = %q, want plan_violates_scope_cap", env.Code)
+	}
+	if rows := exclusivityRows(t, au); len(rows) != 0 {
+		t.Errorf("plan_decomposition_with_split_proposal rows = %d, want 0 for a split-only plan", len(rows))
+	}
+	if got, _ := app.ListForStage(context.Background(), stage.ID); len(got) != 0 {
+		t.Errorf("approval rows = %d, want 0", len(got))
+	}
+}
+
+// TestSubmitApproval_SplitProposalOnly_OverCap_OverrideScopeCapApproves (HH3)
+// pins that the documented --override-scope-cap still applies to a split-only
+// plan whose minimum physical file count fits the cap (4 declared entries, 2
+// physical, cap 3), so no artifact may claim a split-only over-cap plan "can
+// never" be approved on this route.
+func TestSubmitApproval_SplitProposalOnly_OverCap_OverrideScopeCapApproves(t *testing.T) {
+	s, app, rr, au, stage := newScopeCapServerForPlan(t, specImplementPathConstraints,
+		exclusivitySplitOnlyPlan(5, renameShapedScope()))
+
+	w := submitApproval(t, s, stage.ID,
+		`{"decision":"approve","comment":"phases ship separately --override-scope-cap"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (override honored):\n%s", w.Code, w.Body.String())
+	}
+	if got, _ := app.ListForStage(context.Background(), stage.ID); len(got) != 1 {
+		t.Errorf("approval rows = %d, want 1", len(got))
+	}
+	if rows := exclusivityRows(t, au); len(rows) != 0 {
+		t.Errorf("plan_decomposition_with_split_proposal rows = %d, want 0", len(rows))
+	}
+	stored, _ := rr.GetStage(context.Background(), stage.ID)
+	if stored.State != run.StageStateSucceeded {
+		t.Errorf("stored stage state = %q, want succeeded", stored.State)
+	}
+}
+
+// TestSubmitApproval_SplitProposalOnly_UnderCap_NotRefusedByExclusivityGate:
+// a split-only plan within the cap and the budget is approved.
+func TestSubmitApproval_SplitProposalOnly_UnderCap_NotRefusedByExclusivityGate(t *testing.T) {
+	s, app, _, au, stage := newScopeCapServerForPlan(t, specImplementPathConstraints,
+		exclusivitySplitOnlyPlan(5, scopeCapFiles(2)))
+
+	w := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200:\n%s", w.Code, w.Body.String())
+	}
+	if got, _ := app.ListForStage(context.Background(), stage.ID); len(got) != 1 {
+		t.Errorf("approval rows = %d, want 1", len(got))
+	}
+	if rows := exclusivityRows(t, au); len(rows) != 0 {
+		t.Errorf("plan_decomposition_with_split_proposal rows = %d, want 0", len(rows))
+	}
+}
+
+// assertExclusivityUnverifiableCommitted asserts a fail-closed (HH2) refusal:
+// the named status, code plan_exclusivity_unverifiable and details.reason,
+// zero approval rows, NO audit row appended by the approval, and the stored
+// stage still awaiting approval. leak, when non-empty, must not appear in the
+// response body (the underlying error reaches only the log).
+func assertExclusivityUnverifiableCommitted(t *testing.T, w *httptest.ResponseRecorder, status int, reason string, app *fakeApprovalRepo, rr *orchestratorRepo, au *approvalAuditFake, stage *run.Stage, leak string) {
+	t.Helper()
+	assertExclusivityUnverifiable(t, w, status, reason)
+	if leak != "" && strings.Contains(w.Body.String(), leak) {
+		t.Errorf("response body leaks the underlying error %q: %s", leak, w.Body.String())
+	}
+	au.mu.Lock()
+	if len(au.appended) != 0 {
+		t.Errorf("audit rows appended = %d (%v), want 0: a fail-closed refusal records nothing", len(au.appended), au.appended)
+	}
+	au.mu.Unlock()
+	if got, err := app.ListForStage(context.Background(), stage.ID); err != nil || len(got) != 0 {
+		t.Errorf("approval rows = %d (err=%v), want 0", len(got), err)
+	}
+	stored, err := rr.GetStage(context.Background(), stage.ID)
+	if err != nil {
+		t.Fatalf("GetStage: %v", err)
+	}
+	if stored.State != run.StageStateAwaitingApproval {
+		t.Errorf("stored stage state = %q, want awaiting_approval", stored.State)
+	}
+}
+
+// TestSubmitApproval_DecompositionSplitExclusivity_NilArtifactRepo_503 (HH2):
+// an unwired artifact store cannot show the plan carries at most one of the
+// two, so the approve fails closed.
+func TestSubmitApproval_DecompositionSplitExclusivity_NilArtifactRepo_503(t *testing.T) {
+	s, rr, au, app := newBudgetCheckServer(t, nil)
+	r := rr.seedRun()
+	stage := rr.seedStage(r.ID, 0, run.StageStateAwaitingApproval)
+
+	w := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
+	assertExclusivityUnverifiableCommitted(t, w, http.StatusServiceUnavailable, "artifact_store_unconfigured", app, rr, au, stage, "")
+}
+
+// TestSubmitApproval_DecompositionSplitExclusivity_ListError_500 (HH2): an
+// artifact read failure fails closed, and the raw error stays out of the body.
+func TestSubmitApproval_DecompositionSplitExclusivity_ListError_500(t *testing.T) {
+	art := newFakeArtifactRepo()
+	s, rr, au, app := newBudgetCheckServer(t, art)
+	p := exclusivitySplitOnlyPlan(5, nil)
+	_, stage := seedBudgetRun(t, rr, art, &p)
+	art.listErr = errors.New("artifact store exploded 5392")
+
+	w := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
+	assertExclusivityUnverifiableCommitted(t, w, http.StatusInternalServerError, "artifact_read_failed", app, rr, au, stage, "exploded 5392")
+}
+
+// TestSubmitApproval_DecompositionSplitExclusivity_Undecodable_500 (HH2): the
+// newest standard_v1 plan artifact does not decode into a plan (a
+// decomposition that is a JSON string), so the approve fails closed.
+func TestSubmitApproval_DecompositionSplitExclusivity_Undecodable_500(t *testing.T) {
+	art := newFakeArtifactRepo()
+	s, rr, au, app := newBudgetCheckServer(t, art)
+	r := rr.seedRun()
+	stage := rr.seedStage(r.ID, 0, run.StageStateAwaitingApproval)
+	sv := "standard_v1"
+	art.all = append(art.all, &artifact.Artifact{
+		ID: uuid.New(), StageID: stage.ID, Kind: artifact.KindPlan, SchemaVersion: &sv,
+		Content:   json.RawMessage(`{"plan_version":"standard_v1","decomposition":"not-an-object"}`),
+		CreatedAt: time.Now().UTC(),
+	})
+
+	w := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
+	assertExclusivityUnverifiableCommitted(t, w, http.StatusInternalServerError, "plan_artifact_undecodable", app, rr, au, stage, "not-an-object")
+}
+
+// TestSubmitApproval_DecompositionSplitExclusivity_NoPlanArtifact_409 (HH2): a
+// plan stage with no plan or report artifact cannot be verified. A
+// non-standard_v1 plan artifact is ignored by the pick rule, so it does not
+// count as a plan.
+func TestSubmitApproval_DecompositionSplitExclusivity_NoPlanArtifact_409(t *testing.T) {
+	art := newFakeArtifactRepo()
+	s, rr, au, app := newBudgetCheckServer(t, art)
+	r := rr.seedRun()
+	stage := rr.seedStage(r.ID, 0, run.StageStateAwaitingApproval)
+	legacy := "legacy_v0"
+	both, _ := json.Marshal(exclusivityBothPlan(5, nil))
+	art.all = append(art.all, &artifact.Artifact{
+		ID: uuid.New(), StageID: stage.ID, Kind: artifact.KindPlan, SchemaVersion: &legacy,
+		Content: both, CreatedAt: time.Now().UTC(),
+	})
+
+	w := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
+	assertExclusivityUnverifiableCommitted(t, w, http.StatusConflict, "no_plan_artifact", app, rr, au, stage, "")
+}
+
+// TestSubmitApproval_DecompositionSplitExclusivity_ReportStage_NotRefused pins
+// the report-kind exemption: a plan stage whose only artifact is a grooming,
+// upkeep or comms report carries neither field, so the exclusivity gate
+// passes and the approve is admitted.
+func TestSubmitApproval_DecompositionSplitExclusivity_ReportStage_NotRefused(t *testing.T) {
+	for _, kind := range []artifact.Kind{artifact.KindGroomingReport, artifact.KindUpkeepReport, artifact.KindCommsReport} {
+		t.Run(string(kind), func(t *testing.T) {
+			art := newFakeArtifactRepo()
+			s, rr, au, app := newBudgetCheckServer(t, art)
+			r := rr.seedRun()
+			stage := rr.seedStage(r.ID, 0, run.StageStateAwaitingApproval)
+			art.all = append(art.all, &artifact.Artifact{
+				ID: uuid.New(), StageID: stage.ID, Kind: kind,
+				Content: json.RawMessage(`{}`), CreatedAt: time.Now().UTC(),
+			})
+
+			if v := s.planDecompositionSplitExclusivity(context.Background(), stage); v.refused {
+				t.Fatalf("classifier refused a %s stage: %+v", kind, v)
+			}
+			w := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200:\n%s", w.Code, w.Body.String())
+			}
+			if got, _ := app.ListForStage(context.Background(), stage.ID); len(got) != 1 {
+				t.Errorf("approval rows = %d, want 1", len(got))
+			}
+			if rows := exclusivityRows(t, au); len(rows) != 0 {
+				t.Errorf("plan_decomposition_with_split_proposal rows = %d, want 0", len(rows))
+			}
+		})
+	}
+}
+
+// TestSubmitApproval_DecompositionSplitExclusivity_NewestPlanArtifactDecides
+// pins the gatedPlanArtifact pick rule: the NEWEST standard_v1 plan artifact
+// is the plan under approval, whatever its position in the list.
+func TestSubmitApproval_DecompositionSplitExclusivity_NewestPlanArtifactDecides(t *testing.T) {
+	both, _ := json.Marshal(exclusivityBothPlan(5, nil))
+	splitOnly, _ := json.Marshal(exclusivitySplitOnlyPlan(5, nil))
+	older := time.Now().UTC().Add(-time.Hour)
+	newer := time.Now().UTC()
+	sv := "standard_v1"
+	seed := func(t *testing.T, art *fakeArtifactRepo, stageID uuid.UUID, first, second json.RawMessage, firstAt, secondAt time.Time) {
+		t.Helper()
+		art.all = append(art.all,
+			&artifact.Artifact{ID: uuid.New(), StageID: stageID, Kind: artifact.KindPlan, SchemaVersion: &sv, Content: first, CreatedAt: firstAt},
+			&artifact.Artifact{ID: uuid.New(), StageID: stageID, Kind: artifact.KindPlan, SchemaVersion: &sv, Content: second, CreatedAt: secondAt},
+		)
+	}
+
+	// Each outcome is pinned with the newest artifact listed both FIRST and
+	// SECOND, so neither a first-wins nor a last-wins pick can pass.
+	for _, tc := range []struct {
+		name              string
+		first, second     json.RawMessage
+		firstAt, secondAt time.Time
+	}{
+		{"newest carries both, listed first", both, splitOnly, newer, older},
+		{"newest carries both, listed second", splitOnly, both, older, newer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			art := newFakeArtifactRepo()
+			s, rr, au, app := newBudgetCheckServer(t, art)
+			r := rr.seedRun()
+			stage := rr.seedStage(r.ID, 0, run.StageStateAwaitingApproval)
+			seed(t, art, stage.ID, tc.first, tc.second, tc.firstAt, tc.secondAt)
+
+			w := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
+			assertExclusivityRefusedCommitted(t, w, app, rr, au, stage)
+		})
+	}
+
+	for _, tc := range []struct {
+		name              string
+		first, second     json.RawMessage
+		firstAt, secondAt time.Time
+	}{
+		{"newest carries one, listed first", splitOnly, both, newer, older},
+		{"newest carries one, listed second", both, splitOnly, older, newer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			art := newFakeArtifactRepo()
+			s, rr, _, app := newBudgetCheckServer(t, art)
+			r := rr.seedRun()
+			stage := rr.seedStage(r.ID, 0, run.StageStateAwaitingApproval)
+			seed(t, art, stage.ID, tc.first, tc.second, tc.firstAt, tc.secondAt)
+
+			if v := s.planDecompositionSplitExclusivity(context.Background(), stage); v.refused {
+				t.Fatalf("classifier refused on an older carries-both artifact: %+v", v)
+			}
+			w := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (the newest plan carries one field):\n%s", w.Code, w.Body.String())
+			}
+			if got, _ := app.ListForStage(context.Background(), stage.ID); len(got) != 1 {
+				t.Errorf("approval rows = %d, want 1", len(got))
+			}
+		})
+	}
+}
+
+// TestPlanDecompositionSplitExclusivity_NonPlanStagePasses pins the
+// classifier's first rule: a nil or non-plan stage passes even with no
+// artifact store, because the rule is plan-only.
+func TestPlanDecompositionSplitExclusivity_NonPlanStagePasses(t *testing.T) {
+	s := New(Config{Addr: "127.0.0.1:0"})
+	if v := s.planDecompositionSplitExclusivity(context.Background(), nil); v.refused {
+		t.Errorf("nil stage refused: %+v", v)
+	}
+	impl := &run.Stage{ID: uuid.New(), RunID: uuid.New(), Type: run.StageTypeImplement}
+	if v := s.planDecompositionSplitExclusivity(context.Background(), impl); v.refused {
+		t.Errorf("implement stage refused: %+v", v)
+	}
+	planStage := &run.Stage{ID: uuid.New(), RunID: uuid.New(), Type: run.StageTypePlan}
+	if v := s.planDecompositionSplitExclusivity(context.Background(), planStage); !v.refused || v.reason != "artifact_store_unconfigured" {
+		t.Errorf("plan stage with no store = %+v, want refused artifact_store_unconfigured (control)", v)
+	}
+}
+
+// TestSubmitApproval_DecompositionWithSplitProposal_AuditAppendFailure_StillRefused
+// pins that a failed plan_decomposition_with_split_proposal append is logged
+// and never turns the refusal into an admission.
+func TestSubmitApproval_DecompositionWithSplitProposal_AuditAppendFailure_StillRefused(t *testing.T) {
+	art := newFakeArtifactRepo()
+	s, rr, au, app := newBudgetCheckServer(t, art)
+	p := exclusivityBothPlan(20, nil)
+	_, stage := seedBudgetRun(t, rr, art, &p)
+	au.appendErrCategory = "plan_decomposition_with_split_proposal"
+
+	w := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
+	if w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422:\n%s", w.Code, w.Body.String())
+	}
+	if env := decodeErrorEnvelope(t, w); env.Code != "plan_decomposition_with_split_proposal" {
+		t.Errorf("code = %q, want plan_decomposition_with_split_proposal", env.Code)
+	}
+	if got, _ := app.ListForStage(context.Background(), stage.ID); len(got) != 0 {
+		t.Errorf("approval rows = %d, want 0", len(got))
+	}
+	stored, _ := rr.GetStage(context.Background(), stage.ID)
+	if stored.State != run.StageStateAwaitingApproval {
+		t.Errorf("stored stage state = %q, want awaiting_approval", stored.State)
+	}
+}
+
+// TestSubmitApproval_BudgetCheck_SplitProposalOverBudget_OverrideOnly pins
+// contract (b) at the budget gate (#5392): a split-only plan over budget is
+// refused plan_violates_budget with a message telling the approver to use
+// --override-budget and never to add a decomposition, and --override-budget
+// then clears it.
+func TestSubmitApproval_BudgetCheck_SplitProposalOverBudget_OverrideOnly(t *testing.T) {
+	art := newFakeArtifactRepo()
+	s, rr, _, app := newBudgetCheckServer(t, art)
+	p := exclusivitySplitOnlyPlan(20, nil)
+	_, stage := seedBudgetRun(t, rr, art, &p)
+
+	w := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
+	if w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422 plan_violates_budget:\n%s", w.Code, w.Body.String())
+	}
+	env := decodeErrorEnvelope(t, w)
+	if env.Code != "plan_violates_budget" {
+		t.Fatalf("code = %q, want plan_violates_budget", env.Code)
+	}
+	for _, want := range []string{"split_proposal must use --override-budget", "never add a decomposition", "mutually exclusive"} {
+		if !strings.Contains(env.Message, want) {
+			t.Errorf("plan_violates_budget message missing %q: %s", want, env.Message)
+		}
+	}
+
+	w = submitApproval(t, s, stage.ID, `{"decision":"approve","comment":"phases ship separately --override-budget"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("override status = %d, want 200:\n%s", w.Code, w.Body.String())
+	}
+	if got, _ := app.ListForStage(context.Background(), stage.ID); len(got) != 1 {
+		t.Errorf("approval rows = %d, want 1", len(got))
+	}
 }
