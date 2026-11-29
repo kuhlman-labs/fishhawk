@@ -638,15 +638,22 @@ workflows:
       #    the pull request.
       - id: implement
         type: implement
-        # Two local implements may run at once (ADR-087 / #3964). Safe since
-        # the ADR-063 container gate path went live (#4040/#4061): each gate
-        # gets a private verify lock, golangci-lint cache and Postgres
-        # service. Measured: one container verify peaks at ~4.2 GiB / ~12 of
-        # 14 cores, so Docker Desktop memory must be >= 16 GiB. Still
-        # serialized elsewhere: acceptance (below), and the operator rule of
-        # never merging an overlapping PR under a live implement (#4083).
+        # Three local implements may run at once (#5690; was two under
+        # ADR-087 / #3964). Safe since the ADR-063 container gate path went
+        # live (#4040/#4061): each gate gets a private verify lock,
+        # golangci-lint cache and Postgres service. Measured: one container
+        # verify peaks at ~4.2 GiB / ~12 of 14 cores, and only merge-candidate
+        # passes serialize on local-verify:<host>, so three implements can
+        # mean three concurrent gate verifies. Host prerequisites: Docker
+        # Desktop memory >= 20 GiB, and host capacity (FISHHAWK_HOST_CAPACITY
+        # or the dispatcher's ADR-094 A5 declaration) plus
+        # FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT >= 5, because each implement
+        # also holds a capacity slot and plans, acceptance and verify passes
+        # need the rest. Still serialized elsewhere: acceptance (below), and
+        # the operator rule of never merging an overlapping PR under a live
+        # implement (#4083).
         concurrency:
-          limit: 2
+          limit: 3
         executor:
           agent: claude-code
           # Pinned so the implement model is reproducible and priced rather
@@ -1085,15 +1092,22 @@ workflows:
       #    proposal, and the allow-list below is what bounds it.
       - id: implement
         type: implement
-        # Two local implements may run at once (ADR-087 / #3964). Safe since
-        # the ADR-063 container gate path went live (#4040/#4061): each gate
-        # gets a private verify lock, golangci-lint cache and Postgres
-        # service. Measured: one container verify peaks at ~4.2 GiB / ~12 of
-        # 14 cores, so Docker Desktop memory must be >= 16 GiB. Still
-        # serialized elsewhere: acceptance (below), and the operator rule of
-        # never merging an overlapping PR under a live implement (#4083).
+        # Three local implements may run at once (#5690; was two under
+        # ADR-087 / #3964). Safe since the ADR-063 container gate path went
+        # live (#4040/#4061): each gate gets a private verify lock,
+        # golangci-lint cache and Postgres service. Measured: one container
+        # verify peaks at ~4.2 GiB / ~12 of 14 cores, and only merge-candidate
+        # passes serialize on local-verify:<host>, so three implements can
+        # mean three concurrent gate verifies. Host prerequisites: Docker
+        # Desktop memory >= 20 GiB, and host capacity (FISHHAWK_HOST_CAPACITY
+        # or the dispatcher's ADR-094 A5 declaration) plus
+        # FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT >= 5, because each implement
+        # also holds a capacity slot and plans, acceptance and verify passes
+        # need the rest. Still serialized elsewhere: acceptance (below), and
+        # the operator rule of never merging an overlapping PR under a live
+        # implement (#4083).
         concurrency:
-          limit: 2
+          limit: 3
         executor:
           agent: claude-code
           model: claude-opus-5-5

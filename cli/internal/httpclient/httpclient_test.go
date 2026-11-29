@@ -1156,10 +1156,9 @@ func TestPublishRelease_BodyAndFlags(t *testing.T) {
 		gotBody, _ = io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(PublishReleaseResult{
-			ReleaseURL: "https://github.com/acme/app/releases/tag/v1.4.0", Tag: "v1.4.0",
-			ArtifactID: artifactID.String(), ContentHash: "abc", Published: true, Idempotent: false,
-		})
+		_, _ = io.WriteString(w, `{"release_url":"https://github.com/acme/app/releases/tag/v1.4.0","tag":"v1.4.0",`+
+			`"artifact_id":"`+artifactID.String()+`","content_hash":"abc","published":true,"idempotent":false,`+
+			`"asset":false,"asset_skipped_reason":"release_immutable"}`)
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
@@ -1173,6 +1172,9 @@ func TestPublishRelease_BodyAndFlags(t *testing.T) {
 	}
 	if got.ReleaseURL == "" || !got.Published || got.Idempotent {
 		t.Errorf("decoded mismatch: %+v", got)
+	}
+	if got.Asset || got.AssetSkippedReason != "release_immutable" {
+		t.Errorf("asset fields = %t/%q, want false/release_immutable", got.Asset, got.AssetSkippedReason)
 	}
 	if strings.Contains(string(gotBody), "stage_id") {
 		t.Errorf("optional stage_id should be omitted: %s", gotBody)

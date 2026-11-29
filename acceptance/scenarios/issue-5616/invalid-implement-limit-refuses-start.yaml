@@ -1,0 +1,14 @@
+id: scenario:issue-5616/invalid-implement-limit-refuses-start
+statement: With FISHHAWK_API_TOKEN=dummy-token and FISHHAWK_BACKEND_URL=http://127.0.0.1:1 set, `fishhawk-mcp host-dispatch --allowed-roots /tmp --state-dir <fresh path> --runner-binary /bin/true` started with FISHHAWK_HOST_IMPLEMENT_LIMIT=0 (or 65, or set-but-empty) exits non-zero within 10 seconds. Its stderr names FISHHAWK_HOST_IMPLEMENT_LIMIT, the value and the range 1..64, and does not mention a missing credential.
+verify_hint: CLI exit code and stderr of `fishhawk-mcp host-dispatch --allowed-roots /tmp --state-dir <fresh path> --runner-binary /bin/true` under the bad value, then check that <fresh path> does not exist.
+steps: With FISHHAWK_API_TOKEN=dummy-token, FISHHAWK_BACKEND_URL=http://127.0.0.1:1 and FISHHAWK_HOST_CAPACITY unset, ran timeout 10 /tmp/fhacc5616/fishhawk-mcp host-dispatch --allowed-roots /tmp --state-dir <fresh path> --runner-binary /bin/true under FISHHAWK_HOST_IMPLEMENT_LIMIT=0, =65, = (set-but-empty) and =abc. Recorded exit code, elapsed time, stderr and whether the state dir exists.
+assertions:
+    expected: non-zero exit within 10s; stderr names FISHHAWK_HOST_IMPLEMENT_LIMIT, the value and 1..64; no missing-credential mention
+    observed_at_record: 'Each case exited 1 in under 1s with ''host-dispatch refused to start: invalid host implement limit: FISHHAWK_HOST_IMPLEMENT_LIMIT="0" is not an integer in 1..64 (unset it to declare no implement limit)'' (and likewise "65", "", "abc"). No credential or token mention; the state dir was never created.'
+    repro_handle: FISHHAWK_HOST_IMPLEMENT_LIMIT=65 FISHHAWK_API_TOKEN=dummy-token FISHHAWK_BACKEND_URL=http://127.0.0.1:1 /tmp/fhacc5616/fishhawk-mcp host-dispatch --allowed-roots /tmp --state-dir /tmp/fresh-x --runner-binary /bin/true
+origin:
+    issue: 5616
+    pr: 5704
+    run_id: 055f78d3-384b-4abe-8e99-b424393c9567
+    head_sha: 56538a77efca44013a46f6536758dd448d9d2b78
+    recorded_at: 2026-11-29T04:32:04Z

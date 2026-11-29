@@ -26,6 +26,24 @@ set +e
 # drains stdin after grep decides. PIPE-ONLY: with a terminal on stdin it blocks.
 grep_q() { local rc=0; grep -q "$@" || rc=$?; cat >/dev/null; return "$rc"; }
 
+# _await_pid_gone <pid> [polls]: bounded reap-then-check for a "the helper killed
+# it" assertion (#5726). Returns 0 once <pid> is gone, non-zero when it still
+# answers after <polls> 0.1s waits (default 30, ~3s) or is not a number.
+# A bare `kill -0` right after the kill is a race: it also answers for an
+# unreaped zombie and for a process that is still exiting. The stub is a
+# background child of THIS test shell, so only this shell can reap it: call this
+# in the test shell, never inside `$( )`. Each `sleep` is an external command
+# zsh waits for, and its SIGCHLD handler reaps the other dead children then.
+_await_pid_gone() {
+  local pid="$1" n="${2:-30}" i=0
+  [[ "$pid" == <-> ]] || return 1
+  while kill -0 "$pid" 2>/dev/null && (( i < n )); do
+    sleep 0.1
+    (( ++i ))
+  done
+  ! kill -0 "$pid" 2>/dev/null
+}
+
 # Sourcing scripts/dev sets the global REPO_ROOT to this repo. The #1917
 # worktree/sweep fixtures below re-point REPO_ROOT (and cwd) at throwaway git
 # repos to drive the git-backed helpers hermetically; capture the originals so
@@ -54,10 +72,12 @@ HD_PID_FILE="${hd_global_dir}/host-dispatch.pid"
 HD_LOG_FILE="${hd_global_dir}/host-dispatch.log"
 HD_STATE_DIR="${hd_global_dir}/state"
 HD_BIN="${hd_global_dir}/bin/fishhawk-mcp"
+HD_SHARE_NOTICE_FILE="${hd_global_dir}/host-dispatch-share-default-notice"
 export FISHHAWK_DEV_HOST_DISPATCH=0
-# A developer shell's dispatcher sizing (#5530) and fishhawkd host-capacity
-# default (ADR-094 A5) must not change any row's argv or env assertions.
-unset FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT FISHHAWK_HOST_DISPATCH_PER_TICK_CAP FISHHAWK_HOST_DISPATCH_DAILY_CAP FISHHAWK_HOST_CAPACITY FISHHAWKD_DEFAULT_HOST_CAPACITY
+# A developer shell's dispatcher sizing (#5530), host declaration (ADR-104 A3)
+# and fishhawkd host-capacity default (ADR-094 A5) must not change any row's
+# argv or env assertions.
+unset FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT FISHHAWK_HOST_DISPATCH_PER_TICK_CAP FISHHAWK_HOST_DISPATCH_DAILY_CAP FISHHAWK_HOST_CAPACITY FISHHAWK_HOST_IMPLEMENT_LIMIT FISHHAWKD_DEFAULT_HOST_CAPACITY
 
 # A high port with no LISTEN socket, for the port-preflight fixtures (#965,
 # E69.6 / #2917). Prints nothing when it cannot find one in five tries, so
@@ -2953,6 +2973,48 @@ else
   wait "$responder_pid" 2>/dev/null
 fi
 
+# 15d-0. _await_pid_gone itself (#5726). The poll row's child exits only once the
+# helper reaches its first inter-poll sleep (a `sleep` shim writes the release
+# marker), so it is alive at t=0 by construction and only a helper that actually
+# polls can see it gone. The child's own ~10s cap keeps a broken helper from
+# leaking it.
+apg_wd="$(mktemp -d -t test-dev-apg.XXXXXX)"
+/bin/sh -c 'i=0; while [ ! -f "$1" ] && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i+1)); done' sh "$apg_wd/release" &
+apg_pid=$!
+apg_alive_t0=0
+if kill -0 "$apg_pid" 2>/dev/null; then apg_alive_t0=1; fi
+sleep() { : > "$apg_wd/release"; command sleep "$@"; }
+_await_pid_gone "$apg_pid"; apg_rc=$?
+unfunction sleep
+if (( apg_alive_t0 == 1 && apg_rc == 0 )); then
+  pass "_await_pid_gone polls past a pid still alive at t=0"
+else
+  fail "_await_pid_gone should see a pid exit after its first poll (alive_t0=${apg_alive_t0} rc=${apg_rc})"
+fi
+: > "$apg_wd/release"
+wait "$apg_pid" 2>/dev/null
+# A live pid exhausts the bound: non-zero after exactly <polls> sleeps.
+sleep 5 &
+apg_pid=$!
+apg_polls=0
+sleep() { (( ++apg_polls )); command sleep "$@"; }
+_await_pid_gone "$apg_pid" 3; apg_rc=$?
+unfunction sleep
+if (( apg_rc != 0 && apg_polls == 3 )); then
+  pass "_await_pid_gone gives up on a live pid after exactly its poll bound"
+else
+  fail "_await_pid_gone should fail a live pid after 3 polls (rc=${apg_rc} polls=${apg_polls})"
+fi
+kill "$apg_pid" 2>/dev/null
+wait "$apg_pid" 2>/dev/null
+# `kill -0 ""` fails too, so without the numeric guard an unset pid reads as gone.
+if _await_pid_gone ""; then
+  fail "_await_pid_gone must not report an empty pid as gone"
+else
+  pass "_await_pid_gone refuses a non-numeric pid"
+fi
+rm -rf "$apg_wd"
+
 # 15d. _preview_kill_tracked: behavioral TERM leg + idempotent no-op paths
 # (tempdir-parameterized like _clean_stray_pid_files); the KILL escalation leg
 # is locked by body-grep below (a TERM-immune fixture would cost 5s per run).
@@ -2961,7 +3023,7 @@ sleep 60 &
 pv_pid=$!
 print "$pv_pid" > "$pv_dir/preview.pid"
 pv_out="$(_preview_kill_tracked "$pv_dir/preview.pid")"
-if ! kill -0 "$pv_pid" 2>/dev/null; then
+if _await_pid_gone "$pv_pid"; then
   pass "_preview_kill_tracked terminates the tracked pid"
 else
   fail "_preview_kill_tracked should have killed pid ${pv_pid}"
@@ -3648,7 +3710,7 @@ else
     else
       fail "reclaim should return 0 after killing a stale fishhawkd orphan (got rc=$rrc, out: $rout)"
     fi
-    if kill -0 "$fhd_pid" 2>/dev/null; then
+    if ! _await_pid_gone "$fhd_pid"; then
       fail "reclaim should have TERM→KILLed the fishhawkd orphan pid ${fhd_pid}"
       kill -KILL "$fhd_pid" 2>/dev/null
     else
@@ -5469,7 +5531,7 @@ print '#!/bin/sh\nsleep 30\n' > "$tls_dn_wd/proc"; chmod +x "$tls_dn_wd/proc"
 tls_dn_pid=$!
 print "$tls_dn_pid" > "$tls_dn_wd/live.pid"
 FISHHAWK_DEV_TLS='' _tls_down "$tls_dn_wd/live.pid" >/dev/null 2>&1
-if ! kill -0 "$tls_dn_pid" 2>/dev/null; then
+if _await_pid_gone "$tls_dn_pid"; then
   pass "_tls_down kills a live proxy even with FISHHAWK_DEV_TLS cleared (condition 2 — no orphan)"
 else
   fail "_tls_down should kill the live proxy pid ${tls_dn_pid}"
@@ -5487,6 +5549,8 @@ rm -rf "$tls_dn_wd"
 # SIGTERM must be waited on and escalated to SIGKILL, not left orphaned. This is
 # the branch _tls_up's readiness-failure cleanup now relies on (it tears down
 # through _tls_down rather than a bare single TERM). ~5s cost, deterministic.
+# The death check goes through _await_pid_gone: _tls_down runs in a `$( )` fork,
+# so this shell may not have reaped the SIGKILLed stub when it returns (#5726).
 tls_kill_wd="$(mktemp -d -t test-dev-tlskill.XXXXXX)"
 # The stub installs its TERM-ignore trap, THEN touches the ready marker ($1), so
 # the test can wait for the trap to be armed before _tls_down sends TERM —
@@ -5502,11 +5566,19 @@ while [[ ! -f "$tls_kill_wd/ready" ]] && (( tls_kill_i < 50 )); do
   (( ++tls_kill_i ))
 done
 tls_kill_out="$(_tls_down "$tls_kill_wd/ignterm.pid" 2>&1)"
-if ! kill -0 "$tls_kill_pid" 2>/dev/null; then
+if _await_pid_gone "$tls_kill_pid"; then
   pass "_tls_down escalates to SIGKILL a proxy that ignores SIGTERM (no orphan)"
+  wait "$tls_kill_pid" 2>/dev/null; tls_kill_st=$?
 else
   fail "_tls_down should SIGKILL a TERM-ignoring proxy pid ${tls_kill_pid}"
   kill -KILL "$tls_kill_pid" 2>/dev/null
+  wait "$tls_kill_pid" 2>/dev/null
+  tls_kill_st=orphaned # not the status of the cleanup KILL above
+fi
+if [[ "$tls_kill_st" == 137 ]]; then
+  pass "_tls_down's TERM-ignoring proxy died of SIGKILL (wait status 137)"
+else
+  fail "_tls_down should leave a wait status of 137 (SIGKILL), got ${tls_kill_st}"
 fi
 if [[ "$tls_kill_out" == *"SIGKILL after 5s"* ]]; then
   pass "_tls_down reports the SIGKILL-after-5s escalation"
@@ -5518,7 +5590,6 @@ if [[ ! -f "$tls_kill_wd/ignterm.pid" ]]; then
 else
   fail "_tls_down should remove the pid file after a SIGKILL escalation"
 fi
-wait "$tls_kill_pid" 2>/dev/null
 rm -rf "$tls_kill_wd"
 
 # 16k. Call-site wiring (body-grep, section-13b style). cmd_up runs the TLS leg
@@ -6202,7 +6273,7 @@ print "#!/bin/sh\nsleep 30\n" > "$relay_dn_wd/proc"; chmod +x "$relay_dn_wd/proc
 relay_dn_pid=$!
 print "$relay_dn_pid" > "$relay_dn_wd/live.pid"
 FISHHAWK_DEV_WEBHOOK_RELAY='' _relay_down "$relay_dn_wd/live.pid" >/dev/null 2>&1
-if ! kill -0 "$relay_dn_pid" 2>/dev/null; then
+if _await_pid_gone "$relay_dn_pid"; then
   pass "_relay_down kills a live client even with FISHHAWK_DEV_WEBHOOK_RELAY cleared (no orphan)"
 else
   fail "_relay_down should kill the live client pid ${relay_dn_pid}"
@@ -10416,7 +10487,7 @@ fi
 # Refusals: <kind> picks the wording; every line names the variable, the flag
 # and `unset`.
 hd_tbl_ok=1
-for hd_row in "1|FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT|--max-in-flight|FISHHAWK_HOST_CAPACITY" \
+for hd_row in "1|FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT|--max-in-flight|unset it so the share is the host's governing capacity" \
     "2|FISHHAWK_HOST_DISPATCH_PER_TICK_CAP|--per-tick-cap|unset it to keep the default 4" \
     "3|FISHHAWK_HOST_DISPATCH_DAILY_CAP|--daily-cap|unset it for no daily cap"; do
   hd_f=("${(@s:|:)hd_row}")
@@ -10519,6 +10590,89 @@ if [[ -n "$hd_up_await" && -n "$hd_up_hd" && -n "$hd_up_banner" ]] && (( hd_up_a
   pass "HD-u7 cmd_up calls 'if ! _host_dispatch_up' after _await_healthz and before _signal_mcp_activation"
 else
   fail "HD-u7 cmd_up ordering (await=${hd_up_await} up=${hd_up_hd} banner=${hd_up_banner})"
+fi
+
+# HD-e3a (ADR-104 A3 item 2) library mode, no ps needed (the stub rows below
+# SKIP on a ps-confined host): FISHHAWK_HOST_IMPLEMENT_LIMIT is in
+# _HD_ENV_PASSTHROUGH, so _host_dispatch_env carries it when set and omits it
+# when unset or empty.
+hd_got="$(
+  export FISHHAWK_HOST_IMPLEMENT_LIMIT=2
+  _host_dispatch_env hd-token
+  print -r -- "set=${(j:|:)${(@M)_HD_ENV:#FISHHAWK_HOST_IMPLEMENT_LIMIT*}}"
+  unset FISHHAWK_HOST_IMPLEMENT_LIMIT
+  _host_dispatch_env hd-token
+  print -r -- "unset=${(j:|:)${(@M)_HD_ENV:#FISHHAWK_HOST_IMPLEMENT_LIMIT*}}"
+  export FISHHAWK_HOST_IMPLEMENT_LIMIT=
+  _host_dispatch_env hd-token
+  print -r -- "empty=${(j:|:)${(@M)_HD_ENV:#FISHHAWK_HOST_IMPLEMENT_LIMIT*}}"
+)"
+if [[ "$hd_got" == $'set=FISHHAWK_HOST_IMPLEMENT_LIMIT=2\nunset=\nempty=' ]]; then
+  pass "HD-e3a _host_dispatch_env carries FISHHAWK_HOST_IMPLEMENT_LIMIT=2 when set and nothing for it when unset or empty"
+else
+  fail "HD-e3a implement-limit env word (got=${hd_got})"
+fi
+
+# HD-n0 (ADR-104 A3 item 1) library mode: _host_dispatch_share_notice prints the
+# notice once while the share is unset and creates the marker; a second call,
+# an explicit share and an existing entry (even a dangling symlink) print
+# nothing; a marker it cannot create degrades to showing the notice again, and
+# never exits a set -e caller.
+hd_n0_dir="$(mktemp -d "${TMPDIR:-/tmp}/fishhawk-hd-n0.XXXXXX")"
+_hd_n0() {
+  # <marker path> <MAX_IN_FLIGHT or -> : prints rc, [stdout+stderr], marker.
+  (
+    HD_SHARE_NOTICE_FILE="$1"
+    unset FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT
+    [[ "$2" == - ]] || FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT="$2"
+    local out rc m=absent
+    # Under set -e, as scripts/dev runs: a failed marker write must not exit.
+    out="$(set -e; _host_dispatch_share_notice 2>&1)"; rc=$?
+    if [[ -L "$1" ]]; then m=symlink; elif [[ -f "$1" ]]; then m=present; fi
+    print -r -- "${rc} [${out}] ${m}"
+  )
+}
+hd_n0_note="notice: the host dispatcher's share default changed from 2 to unset (ADR-104 A3): with FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT unset it passes no --max-in-flight, so the host's governing capacity (FISHHAWK_HOST_CAPACITY, default 3) bounds it. To keep headroom for interactive sessions, set FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT in .env explicitly. Shown once."
+hd_tbl_ok=1
+_hd_n0_want() {
+  local want="$1"; shift
+  local got="$(_hd_n0 "$@")"
+  if [[ "$got" != "$want" ]]; then hd_tbl_ok=0; print -r -- "  HD-n0 [$*] got ${got} want ${want}"; fi
+}
+hd_n0_m="${hd_n0_dir}/a/.fishhawk/cache/host-dispatch-share-default-notice"
+_hd_n0_want "0 [${hd_n0_note}] present" "$hd_n0_m" -
+_hd_n0_want "0 [] present" "$hd_n0_m" -
+_hd_n0_want "0 [] absent" "${hd_n0_dir}/b/notice" 2
+_hd_n0_want "0 [${hd_n0_note}] present" "${hd_n0_dir}/c/notice" ''
+mkdir -p "${hd_n0_dir}/d"; ln -s "${hd_n0_dir}/d/missing-target" "${hd_n0_dir}/d/notice"
+_hd_n0_want "0 [] symlink" "${hd_n0_dir}/d/notice" -
+print -n > "${hd_n0_dir}/e-is-a-file"
+_hd_n0_want "0 [${hd_n0_note}] absent" "${hd_n0_dir}/e-is-a-file/notice" -
+_hd_n0_want "0 [${hd_n0_note}] absent" "${hd_n0_dir}/e-is-a-file/notice" -
+# A read-only parent: mkdir -p succeeds and the write fails, the last command of
+# the creation list, so only its `|| true` keeps set -e from exiting.
+mkdir -p "${hd_n0_dir}/f-ro"; chmod 0500 "${hd_n0_dir}/f-ro"
+_hd_n0_want "0 [${hd_n0_note}] absent" "${hd_n0_dir}/f-ro/notice" -
+chmod 0700 "${hd_n0_dir}/f-ro"
+if (( hd_tbl_ok )); then
+  pass "HD-n0 _host_dispatch_share_notice: once while the share is unset (then the marker), none on a second call, an explicit share or an existing entry; an uncreatable marker shows it again, rc 0"
+else
+  fail "HD-n0 share-notice table (rows above)"
+fi
+rm -rf "$hd_n0_dir"
+
+# HD-n3 ordering pin: _host_dispatch_up prints the notice only after the token,
+# binary and sizing checks pass, and before any state-dir change.
+hd_hu_body="$(typeset -f _host_dispatch_up)"
+hd_hu_bin="$(_hd_at "$hd_hu_body" 'if \[\[ ! -x "$HD_BIN" \]\]')"
+hd_hu_cap="$(_hd_at "$hd_hu_body" 'if ! _host_dispatch_cap_args')"
+hd_hu_note="$(_hd_at "$hd_hu_body" '_host_dispatch_share_notice')"
+hd_hu_mk="$(_hd_at "$hd_hu_body" 'mkdir -p "$HD_STATE_DIR"')"
+if [[ -n "$hd_hu_bin" && -n "$hd_hu_cap" && -n "$hd_hu_note" && -n "$hd_hu_mk" ]] \
+   && (( hd_hu_bin < hd_hu_cap && hd_hu_cap < hd_hu_note && hd_hu_note < hd_hu_mk )); then
+  pass "HD-n3 _host_dispatch_up calls _host_dispatch_share_notice after the binary and sizing checks and before the state-dir mkdir"
+else
+  fail "HD-n3 _host_dispatch_up ordering (bin=${hd_hu_bin} cap=${hd_hu_cap} notice=${hd_hu_note} mkdir=${hd_hu_mk})"
 fi
 
 hd_ps_err="$(ps -ww -o args= -p $$ 2>&1 >/dev/null)"; hd_ps_rc=$?
@@ -10677,6 +10831,7 @@ _hd_case() {
   HD_STATE_DIR="${hd_dir}/.fishhawk/cache/host-dispatch"
   HD_LOG_FILE="${hd_dir}/logs/host-dispatch.log"
   HD_BIN="${hd_dir}/bin/fishhawk-mcp"
+  HD_SHARE_NOTICE_FILE="${hd_dir}/.fishhawk/cache/host-dispatch-share-default-notice"
   LOG_DIR="${hd_dir}/logs"
   _HD_RESTORE=0 _HD_PAUSE_CREATED=0
   hd_rec="${hd_dir}/bin/hd-stub.record"
@@ -10694,6 +10849,7 @@ _hd_cleanup() {
   HD_LOG_FILE="${hd_global_dir}/host-dispatch.log"
   HD_STATE_DIR="${hd_global_dir}/state"
   HD_BIN="${hd_global_dir}/bin/fishhawk-mcp"
+  HD_SHARE_NOTICE_FILE="${hd_global_dir}/host-dispatch-share-default-notice"
   LOG_DIR="$hd_saved_log_dir"
   _HD_RESTORE=0 _HD_PAUSE_CREATED=0
 }
@@ -10851,9 +11007,10 @@ hd_up_out="$(
 )"; hd_up_rc=$?
 if (( hd_up_rc == 1 )) \
    && print -r -- "$hd_up_out" | grep_q -F "host dispatcher not started: FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT='abc' is not a positive integer (it sets --max-in-flight)" \
-   && print -r -- "$hd_up_out" | grep_q -F 'unset it to keep the default 2' \
+   && print -r -- "$hd_up_out" | grep_q -F "unset it so the share is the host's governing capacity" \
+   && ! print -r -- "$hd_up_out" | grep_q -F 'share default changed' && [[ ! -e "$HD_SHARE_NOTICE_FILE" ]] \
    && [[ ! -f "$hd_rec" && ! -f "$HD_PID_FILE" && -f "${HD_STATE_DIR}/pause" ]]; then
-  pass "HD-c3 an invalid sizing value: rc 1, the reason names the variable, flag and remedy, nothing spawned, the operator's pause kept"
+  pass "HD-c3 an invalid sizing value: rc 1, the reason names the variable, flag and remedy, nothing spawned, no share notice, the operator's pause kept"
 else
   fail "HD-c3 invalid sizing (rc=${hd_up_rc} out=${hd_up_out} rec=$(cat "$hd_rec" 2>/dev/null) pause=$([[ -f ${HD_STATE_DIR}/pause ]] && print present))"
 fi
@@ -10890,6 +11047,97 @@ if (( hd_up_rc == 0 )) && grep_q '^start ' < "$hd_rec" && grep_q -x 'FISHHAWK_HO
   pass "HD-e2 FISHHAWK_HOST_CAPACITY reaches the dispatcher's scrubbed environment"
 else
   fail "HD-e2 capacity passthrough (rc=${hd_up_rc} out=${hd_up_out} env=$(tr '\n' ' ' < "${hd_dir}/bin/hd-stub.env" 2>/dev/null))"
+fi
+_hd_cleanup
+
+# HD-e3 (ADR-104 A3 item 2) FISHHAWK_HOST_IMPLEMENT_LIMIT survives the scrub
+# when set (the dispatcher declares it as host_implement_limit) and is absent
+# from the dispatcher's environment when unset.
+_hd_case
+hd_up_out="$(
+  unset FISHHAWK_DEV_HOST_DISPATCH
+  export FISHHAWK_DEV_HOST_DISPATCH_TOKEN=hd-token FISHHAWK_HOST_IMPLEMENT_LIMIT=2
+  REPO_ROOT="$hd_dir"
+  _host_dispatch_up 2>&1
+)"; hd_up_rc=$?
+hd_e3_set_ok=0
+if (( hd_up_rc == 0 )) && grep_q '^start ' < "$hd_rec" && grep_q -x 'FISHHAWK_HOST_IMPLEMENT_LIMIT=2' < "${hd_dir}/bin/hd-stub.env" \
+   && grep_q -Fx "argv host-dispatch --allowed-roots ${hd_dir} --state-dir ${HD_STATE_DIR}" < "$hd_rec"; then
+  hd_e3_set_ok=1
+fi
+hd_e3_set_env="$(tr '\n' ' ' < "${hd_dir}/bin/hd-stub.env" 2>/dev/null)"
+_hd_cleanup
+_hd_case
+hd_up_out="$(
+  unset FISHHAWK_DEV_HOST_DISPATCH FISHHAWK_HOST_IMPLEMENT_LIMIT
+  export FISHHAWK_DEV_HOST_DISPATCH_TOKEN=hd-token
+  REPO_ROOT="$hd_dir"
+  _host_dispatch_up 2>&1
+)"; hd_up_rc=$?
+if (( hd_e3_set_ok && hd_up_rc == 0 )) && grep_q '^start ' < "$hd_rec" && grep_q '^PATH=' < "${hd_dir}/bin/hd-stub.env" \
+   && ! grep_q '^FISHHAWK_HOST_IMPLEMENT_LIMIT=' < "${hd_dir}/bin/hd-stub.env"; then
+  pass "HD-e3 FISHHAWK_HOST_IMPLEMENT_LIMIT reaches the dispatcher's scrubbed environment when set (as env, not a flag) and is absent when unset"
+else
+  fail "HD-e3 implement-limit passthrough (set_ok=${hd_e3_set_ok} set_env=${hd_e3_set_env} rc=${hd_up_rc} out=${hd_up_out} env=$(tr '\n' ' ' < "${hd_dir}/bin/hd-stub.env" 2>/dev/null))"
+fi
+_hd_cleanup
+
+# HD-c5 (ADR-104 A3 item 1) an unset FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT passes
+# no --max-in-flight flag, even beside a set sizing variable: the share is
+# then the host's governing capacity.
+_hd_case
+hd_up_out="$(
+  unset FISHHAWK_DEV_HOST_DISPATCH FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT FISHHAWK_HOST_DISPATCH_DAILY_CAP
+  export FISHHAWK_DEV_HOST_DISPATCH_TOKEN=hd-token FISHHAWK_HOST_DISPATCH_PER_TICK_CAP=6
+  REPO_ROOT="$hd_dir"
+  _host_dispatch_up 2>&1
+)"; hd_up_rc=$?
+hd_pid="$(cat "$HD_PID_FILE" 2>/dev/null)"
+if (( hd_up_rc == 0 )) \
+   && grep_q -Fx "argv host-dispatch --allowed-roots ${hd_dir} --state-dir ${HD_STATE_DIR} --per-tick-cap 6" < "$hd_rec" \
+   && ! grep_q -F -- '--max-in-flight' < "$hd_rec" \
+   && print -r -- "$hd_up_out" | grep_q -F "host dispatcher started (pid ${hd_pid}) with --per-tick-cap 6 — logs:"; then
+  pass "HD-c5 an unset FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT passes no --max-in-flight, beside a set --per-tick-cap 6"
+else
+  fail "HD-c5 unset share (rc=${hd_up_rc} pid=${hd_pid} out=${hd_up_out} rec=$(cat "$hd_rec" 2>/dev/null))"
+fi
+_hd_cleanup
+
+# HD-n1 (ADR-104 A3 item 1) the one-time share-default notice: the first `up`
+# with the share unset prints it and creates HD_SHARE_NOTICE_FILE; a second
+# `up` (after the first dispatcher exits) prints none.
+_hd_case
+_hd_start normal
+hd_n1_rc1=$hd_up_rc hd_n1_out1="$hd_up_out" hd_n1_pid1="$hd_pid"
+hd_n1_marker=0; [[ -f "$HD_SHARE_NOTICE_FILE" ]] && hd_n1_marker=1
+kill -TERM "$hd_n1_pid1" 2>/dev/null
+_hd_wait_dead "$hd_n1_pid1"
+_hd_start normal
+if (( hd_n1_rc1 == 0 && hd_n1_marker && hd_up_rc == 0 )) \
+   && print -r -- "$hd_n1_out1" | grep_q -F "notice: the host dispatcher's share default changed from 2 to unset" \
+   && print -r -- "$hd_n1_out1" | grep_q -F 'set FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT in .env explicitly' \
+   && [[ "$(_hd_starts)" == 2 && "$hd_pid" != "$hd_n1_pid1" ]] && _hd_alive "$hd_pid" \
+   && ! print -r -- "$hd_up_out" | grep_q -F 'share default changed'; then
+  pass "HD-n1 the first up with the share unset prints the share-default notice and writes its marker; the second up prints none"
+else
+  fail "HD-n1 one-time notice (rc1=${hd_n1_rc1} marker=${hd_n1_marker} out1=${hd_n1_out1} rc2=${hd_up_rc} out2=${hd_up_out} starts=$(_hd_starts))"
+fi
+_hd_cleanup
+
+# HD-n2 an explicit share prints no notice and writes no marker.
+_hd_case
+hd_up_out="$(
+  unset FISHHAWK_DEV_HOST_DISPATCH
+  export FISHHAWK_DEV_HOST_DISPATCH_TOKEN=hd-token FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT=2
+  REPO_ROOT="$hd_dir"
+  _host_dispatch_up 2>&1
+)"; hd_up_rc=$?
+if (( hd_up_rc == 0 )) && grep_q '^start ' < "$hd_rec" \
+   && grep_q -F -- '--max-in-flight 2' < "$hd_rec" \
+   && ! print -r -- "$hd_up_out" | grep_q -F 'share default changed' && [[ ! -e "$HD_SHARE_NOTICE_FILE" ]]; then
+  pass "HD-n2 an explicit FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT=2 prints no share-default notice and writes no marker"
+else
+  fail "HD-n2 explicit share (rc=${hd_up_rc} out=${hd_up_out} marker=$([[ -e $HD_SHARE_NOTICE_FILE ]] && print present))"
 fi
 _hd_cleanup
 

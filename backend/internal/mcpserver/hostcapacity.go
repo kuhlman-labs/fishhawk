@@ -76,10 +76,79 @@ func resolveHostCapacity(lookupEnv func(string) (string, bool)) (hostCapacityRes
 	return hostCapacityResolution{Capacity: n, Source: hostCapacitySourceEnv, Raw: raw}, nil
 }
 
+// hostImplementLimitEnv is the host's declared implement limit (ADR-104 A3
+// item 2): `fishhawk-mcp host-dispatch` sends it as the heartbeat's
+// host_implement_limit, which caps local-implement:<label> on the server
+// (ADR-094 A5). Unset declares nothing.
+const hostImplementLimitEnv = "FISHHAWK_HOST_IMPLEMENT_LIMIT"
+
+// errInvalidHostImplementLimit is wrapped by every
+// FISHHAWK_HOST_IMPLEMENT_LIMIT refusal.
+var errInvalidHostImplementLimit = errors.New("invalid host implement limit")
+
+// resolveHostImplementLimit reads FISHHAWK_HOST_IMPLEMENT_LIMIT through
+// lookupEnv with FISHHAWK_HOST_CAPACITY's parse rules (ADR-094 A2 item 7):
+// trimmed, strconv.Atoi, then 1..64. Unset is not set and no error. Anything
+// else, including a set-but-empty value, is an error wrapping
+// errInvalidHostImplementLimit that names the variable, the value and the
+// accepted range.
+func resolveHostImplementLimit(lookupEnv func(string) (string, bool)) (limit int, set bool, err error) {
+	raw, ok := lookupEnv(hostImplementLimitEnv)
+	if !ok {
+		return 0, false, nil
+	}
+	n, aerr := strconv.Atoi(strings.TrimSpace(raw))
+	if aerr != nil || n < 1 || n > maxHostCapacity {
+		return 0, false, fmt.Errorf("%w: %s=%q is not an integer in 1..%d (unset it to declare no implement limit)",
+			errInvalidHostImplementLimit, hostImplementLimitEnv, raw, maxHostCapacity)
+	}
+	return n, true, nil
+}
+
+// hostDeclaration is what the dispatcher's heartbeat declares for its host
+// (ADR-104 A3 item 2): Capacity from FISHHAWK_HOST_CAPACITY and
+// ImplementLimit from FISHHAWK_HOST_IMPLEMENT_LIMIT, each nil when its
+// variable is unset. An unset FISHHAWK_HOST_CAPACITY is nil, never the
+// default 3: the server applies its own default to an undeclared host.
+type hostDeclaration struct {
+	Capacity       *int
+	ImplementLimit *int
+}
+
+// configured reports whether the dispatcher declares either field: such a
+// dispatcher must have its declaration retained by the server before its
+// first marker POST (ADR-104 A3 item 2).
+func (d hostDeclaration) configured() bool {
+	return d.Capacity != nil || d.ImplementLimit != nil
+}
+
+// resolveHostDeclaration reads both declaration variables through lookupEnv
+// (os.LookupEnv in production). An invalid value of either is an error, so
+// RunHostDispatcher refuses to start before it touches the state dir.
+func resolveHostDeclaration(lookupEnv func(string) (string, bool)) (hostDeclaration, error) {
+	var d hostDeclaration
+	capRes, err := resolveHostCapacity(lookupEnv)
+	if err != nil {
+		return hostDeclaration{}, err
+	}
+	if n, ok := capRes.declared(); ok {
+		d.Capacity = &n
+	}
+	limit, set, err := resolveHostImplementLimit(lookupEnv)
+	if err != nil {
+		return hostDeclaration{}, err
+	}
+	if set {
+		d.ImplementLimit = &limit
+	}
+	return d, nil
+}
+
 // ValidateHostCapacityEnv refuses an invalid FISHHAWK_HOST_CAPACITY. The
 // fishhawk-mcp command calls it at startup with os.LookupEnv so a bad value
-// fails the process before it serves anything; RunHostDispatcher calls it
-// before taking its state-dir lock. fishhawkd's /mcp route does not: it reads
+// fails the process before it serves anything; RunHostDispatcher reads the
+// same variable through resolveHostDeclaration before taking its state-dir
+// lock. fishhawkd's /mcp route does not: it reads
 // the variable lazily (processHostCapacity), so a bad value there fails each
 // host-dispatch marker closed instead.
 func ValidateHostCapacityEnv(lookupEnv func(string) (string, bool)) error {

@@ -1008,18 +1008,23 @@ type PublishReleaseInput struct {
 
 // PublishReleaseResult is the decoded 200 body of POST /v0/releases/publish: the
 // release URL + tag + source artifact + content hash, plus published/idempotent
-// flags distinguishing a real publish from a no-op re-invoke.
+// flags distinguishing a real publish from a no-op re-invoke. Asset reports
+// whether the fixed-name asset is managed on this Release; AssetSkippedReason
+// names why when it is not (release_immutable).
 type PublishReleaseResult struct {
-	ReleaseURL  string `json:"release_url"`
-	Tag         string `json:"tag"`
-	ArtifactID  string `json:"artifact_id"`
-	ContentHash string `json:"content_hash"`
-	Published   bool   `json:"published"`
-	Idempotent  bool   `json:"idempotent"`
+	ReleaseURL         string `json:"release_url"`
+	Tag                string `json:"tag"`
+	ArtifactID         string `json:"artifact_id"`
+	ContentHash        string `json:"content_hash"`
+	Published          bool   `json:"published"`
+	Idempotent         bool   `json:"idempotent"`
+	Asset              bool   `json:"asset"`
+	AssetSkippedReason string `json:"asset_skipped_reason,omitempty"`
 }
 
 // PublishRelease calls POST /v0/releases/publish — it sets the GitHub Release
-// body + fixed-name asset to the persisted release_notes markdown and records a
+// body to the persisted release_notes markdown, attaches the fixed-name asset
+// on a mutable Release (an immutable one gets the body only), and records a
 // release_published audit entry. Idempotent on content hash. Server rejections
 // (validation_failed 400, insufficient_scope 403, artifact_not_found 404,
 // release_not_found 404, artifact_wrong_kind 409, github_app_not_installed 503,

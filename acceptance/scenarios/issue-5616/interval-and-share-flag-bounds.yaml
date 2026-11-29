@@ -1,0 +1,19 @@
+id: scenario:issue-5616/interval-and-share-flag-bounds
+statement: |-
+    With FISHHAWK_API_TOKEN=dummy-token and FISHHAWK_BACKEND_URL=http://127.0.0.1:1:
+    - `fishhawk-mcp host-dispatch --allowed-roots /tmp --interval 31s` exits 2, and stderr names the `(0, 30s]` bound.
+    - `--max-in-flight -1` exits 2, and stderr names --max-in-flight.
+    - `--max-in-flight 0 --state-dir <fresh path> --runner-binary /bin/true` has not exited after 5 seconds, has printed no stderr line naming --max-in-flight, and has written a status file under <fresh path>. It is then killed.
+    - `--help` describes --max-in-flight as an optional share, and --per-tick-cap as bounding NEW candidates only.
+verify_hint: CLI exit codes and stderr of the three invocations, plus the `--help` text on stderr.
+steps: 'With FISHHAWK_API_TOKEN=dummy-token, FISHHAWK_BACKEND_URL=http://127.0.0.1:1 and no declaration variables: (1) fishhawk-mcp host-dispatch --allowed-roots /tmp --interval 31s; control --interval 30s, which ran then was killed. (2) --allowed-roots /tmp --max-in-flight -1. (3) --allowed-roots /tmp --max-in-flight 0 --state-dir <fresh> --runner-binary /bin/true in the background; after 5s checked it was alive, grepped stderr for --max-in-flight and listed <fresh>, then killed it. (4) fishhawk-mcp host-dispatch --help and read its stderr.'
+assertions:
+    expected: 31s exits 2 naming (0, 30s]; -1 exits 2 naming --max-in-flight; 0 runs 5s with a status file and no --max-in-flight stderr; help describes an optional share and NEW candidates only
+    observed_at_record: '(1) exit 2: ''--interval 31s is outside (0, 30s]: at most half the server''s queue TTL ...''; 30s was accepted. (2) exit 2: ''--per-tick-cap must be positive, --max-in-flight, --daily-cap and --stale-after not negative''. (3) still alive at 5s, no stderr line naming --max-in-flight, and status.json, ledger.json and lock written under <fresh>. (4) --max-in-flight: ''optional dispatcher share: ... 0 or absent is no share, so the host''s governing capacity bounds it (ADR-104 A3)''. --per-tick-cap: ''maximum NEW candidates per tick ... re-POSTs refreshing this process''s queued stages are not charged (ADR-104 A3) (default 4)''.'
+    repro_handle: FISHHAWK_API_TOKEN=dummy-token FISHHAWK_BACKEND_URL=http://127.0.0.1:1 /tmp/fhacc5616/fishhawk-mcp host-dispatch --allowed-roots /tmp --interval 31s
+origin:
+    issue: 5616
+    pr: 5704
+    run_id: 055f78d3-384b-4abe-8e99-b424393c9567
+    head_sha: 56538a77efca44013a46f6536758dd448d9d2b78
+    recorded_at: 2026-11-29T04:32:04Z

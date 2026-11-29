@@ -215,9 +215,9 @@ func TestHostDispatcherHeartbeatE2E_EchoesHostLabelAndStoresDeclaration(t *testi
 	}
 
 	// (a) in range.
-	resp, err := h.loop.postHeartbeat(h.ctx, hb(4, 2))
-	if err != nil {
-		t.Fatalf("(a) postHeartbeat: %v", err)
+	resp, status, err := h.loop.postHeartbeat(h.ctx, hb(4, 2))
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("(a) postHeartbeat: status %d err %v; want 200", status, err)
 	}
 	if resp.HostLabel != adE2EHeartbeatHost || resp.DroppedDeclaration != "" {
 		t.Fatalf("(a) response = %+v; want host_label %s and no dropped_declaration", resp, adE2EHeartbeatHost)
@@ -228,9 +228,9 @@ func TestHostDispatcherHeartbeatE2E_EchoesHostLabelAndStoresDeclaration(t *testi
 	}
 
 	// (b) out of range: the whole declaration drops, the heartbeat stays.
-	resp, err = h.loop.postHeartbeat(h.ctx, hb(4, 65))
-	if err != nil {
-		t.Fatalf("(b) postHeartbeat: %v", err)
+	resp, status, err = h.loop.postHeartbeat(h.ctx, hb(4, 65))
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("(b) postHeartbeat: status %d err %v; want 200", status, err)
 	}
 	if resp.DroppedDeclaration != hostdispatcher.DeclarationFieldHostImplementLimit || resp.HostLabel != adE2EHeartbeatHost {
 		t.Fatalf("(b) response = %+v; want dropped_declaration host_implement_limit", resp)
@@ -256,4 +256,70 @@ func TestHostDispatcherHeartbeatE2E_EchoesHostLabelAndStoresDeclaration(t *testi
 	if n := log.count(warn); n != 1 || !strings.Contains(log.b.String(), "host-dispatcher/"+adE2EHeartbeatHost) {
 		t.Fatalf("(d) mismatched labels logged %d warnings; want 1 naming host-dispatcher/%s\n%s", n, adE2EHeartbeatHost, log.b.String())
 	}
+}
+
+// TestHostDispatcherHeartbeatE2E_DeclarationGatesFirstMarker (#5616, ADR-104
+// A3 item 2) is cross-boundary: the REAL loop's startup gate POSTs its
+// synchronous heartbeat over real HTTP to the real fishhawkd handler and
+// Postgres. (a) Declaring host_capacity 4 and host_implement_limit 2, the
+// FIRST tick stores the declaration, opens the gate and spawns the parked
+// plan. (b) A fresh loop declaring host_implement_limit 65 gets the server's
+// real dropped_declaration, so the gate stays closed: no spawn, the plan stays
+// parked, and the tick fails declaration_unacknowledged.
+func TestHostDispatcherHeartbeatE2E_DeclarationGatesFirstMarker(t *testing.T) {
+	intp := func(n int) *int { return &n }
+	t.Run("retained declaration opens the gate on the first tick", func(t *testing.T) {
+		var repo *dispatcherheartbeat.PostgresRepository
+		h := newAdE2EHarnessWith(t, adE2EPlanSpecYAML, func(cfg *server.Config, pool *pgxpool.Pool) {
+			repo = dispatcherheartbeat.NewPostgresRepository(pool)
+			cfg.HostDispatcherHeartbeatRepo = repo
+		})
+		h.loop.declaration = hostDeclaration{Capacity: intp(4), ImplementLimit: intp(2)}
+		h.driverTick()
+		runID := h.runID()
+		h.dispatcherTick()
+		if !h.loop.declarationAcked.Load() {
+			t.Fatal("(a) the first tick's synchronous heartbeat did not acknowledge the declaration")
+		}
+		rec, found, err := repo.Get(context.Background(), "", adE2EHeartbeatHost)
+		if err != nil || !found || rec.Heartbeat.HostCapacity == nil || *rec.Heartbeat.HostCapacity != 4 ||
+			rec.Heartbeat.HostImplementLimit == nil || *rec.Heartbeat.HostImplementLimit != 2 {
+			t.Fatalf("(a) stored row = %+v found=%v err=%v; want host_capacity 4, host_implement_limit 2", rec.Heartbeat, found, err)
+		}
+		if got := spawnTypes(h.spawner.recorded()); strings.Join(got, ",") != "plan" {
+			t.Fatalf("(a) spawns after the first tick = %v; want the plan", got)
+		}
+		if st := h.stageOf(runID, runpkg.StageTypePlan); st.State != runpkg.StageStateAwaitingApproval {
+			t.Fatalf("(a) plan stage = %s; want awaiting_approval", st.State)
+		}
+	})
+	t.Run("dropped declaration keeps the gate closed", func(t *testing.T) {
+		var repo *dispatcherheartbeat.PostgresRepository
+		h := newAdE2EHarnessWith(t, adE2EPlanSpecYAML, func(cfg *server.Config, pool *pgxpool.Pool) {
+			repo = dispatcherheartbeat.NewPostgresRepository(pool)
+			cfg.HostDispatcherHeartbeatRepo = repo
+		})
+		h.loop.declaration = hostDeclaration{Capacity: intp(4), ImplementLimit: intp(65)}
+		h.driverTick()
+		runID := h.runID()
+		before := h.stageOf(runID, runpkg.StageTypePlan).State
+		h.dispatcherTick()
+		h.dispatcherTick()
+		if h.loop.declarationAcked.Load() {
+			t.Fatal("(b) a dropped declaration acknowledged the gate")
+		}
+		rec, found, err := repo.Get(context.Background(), "", adE2EHeartbeatHost)
+		if err != nil || !found || rec.DroppedDeclaration != hostdispatcher.DeclarationFieldHostImplementLimit {
+			t.Fatalf("(b) stored row dropped=%q found=%v err=%v; want the server to record host_implement_limit dropped", rec.DroppedDeclaration, found, err)
+		}
+		if n := len(h.spawner.recorded()); n != 0 {
+			t.Fatalf("(b) spawns = %d behind a dropped declaration; want 0", n)
+		}
+		if st := h.stageOf(runID, runpkg.StageTypePlan); st.State != before {
+			t.Fatalf("(b) plan stage moved %s -> %s behind a dropped declaration; want it parked", before, st.State)
+		}
+		if st := hdMustStatus(t, h.loop.cfg.StateDir); st.LastTickFailure == nil || st.LastTickFailure.Code != hdRefuseDeclarationUnacked {
+			t.Fatalf("(b) last_tick_failure = %+v; want %s", st.LastTickFailure, hdRefuseDeclarationUnacked)
+		}
+	})
 }
