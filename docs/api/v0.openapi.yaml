@@ -19386,6 +19386,17 @@ paths:
         decoded (fail-closed): whether the direction needs an ADR is the
         captain's ruling, so no approval is submitted and no `run_auto_driven`
         row is appended. The note never echoes the planner's declaration text.
+        A plan gate also declines (#5392) with
+        `decision_state: exclusivity_refused` when the newest `standard_v1`
+        plan artifact carries BOTH a non-empty `decomposition` and a non-empty
+        `split_proposal` (mutually exclusive, no override: reject the plan and
+        re-plan with exactly one), or `decision_state: exclusivity_unverifiable`
+        when the check cannot verify the plan (no artifact store, a list error,
+        an undecodable plan, or no plan artifact; fail-closed). Neither state is
+        `plan_`-prefixed, so `fishhawk_drive_run` never suggests
+        `fishhawk_approve_plan` for it. No approval is submitted, no audit row
+        is appended and no `run_auto_driven` row is written; the server
+        WARN-logs the run, stage and state.
 
         The `may_merge` arm runs the merge overlap guard (#4119) after the
         first-officer hold and before the merge-candidate gate (#4582): a
@@ -19435,7 +19446,7 @@ paths:
                   paged: { type: boolean, description: 'True when a must_page_human condition was refused.' }
                   page_event: { type: string, description: 'The page event name, set when paged.' }
                   decision_required: { type: boolean, description: 'True when the actor could not auto-act on a well-defined, expected gate state and hands it to the operator (distinct from observe-only, which keeps polling). #2091.' }
-                  decision_state: { type: string, description: 'The decision state naming the operator hand-off, set when decision_required. One of: fixup_budget_exhausted, fixup_ceiling_reached (#2091), fixup_concerns_overflow (#4284); human_quorum_required (a delegated approve could never advance the gate — an approvals block, or a firing/unevaluable escalation, or an unreadable block), delegated_approval_no_progress (a delegated approve came back a duplicate) (#2381); overlapping_implement_in_flight, overlap_undetermined (the may_merge arm was refused by the merge overlap guard) (#4582); server_check_awaiting_human (the route_fixup arm is unmet only because every open concern of the settled round is a human-only server_check finding: a human waives or defers it from the Web UI, and no fix-up is routed) (#5477); fixup_no_changes_unaddressed (the last fix-up pass routed exactly the routable open set and produced no commit, so no fix-up is re-routed; concern_ids names the ids) (#5390); architectural_decision_awaiting_captain (the may_approve arm declined a plan gate whose newest plan artifact declares a new_architectural_decision, or whose plan artifact could not be read, fail-closed: the captain rules whether the direction needs an ADR, and no approval is submitted) (#5265).' }
+                  decision_state: { type: string, description: 'The decision state naming the operator hand-off, set when decision_required. One of: fixup_budget_exhausted, fixup_ceiling_reached (#2091), fixup_concerns_overflow (#4284); human_quorum_required (a delegated approve could never advance the gate — an approvals block, or a firing/unevaluable escalation, or an unreadable block), delegated_approval_no_progress (a delegated approve came back a duplicate) (#2381); overlapping_implement_in_flight, overlap_undetermined (the may_merge arm was refused by the merge overlap guard) (#4582); server_check_awaiting_human (the route_fixup arm is unmet only because every open concern of the settled round is a human-only server_check finding: a human waives or defers it from the Web UI, and no fix-up is routed) (#5477); fixup_no_changes_unaddressed (the last fix-up pass routed exactly the routable open set and produced no commit, so no fix-up is re-routed; concern_ids names the ids) (#5390); architectural_decision_awaiting_captain (the may_approve arm declined a plan gate whose newest plan artifact declares a new_architectural_decision, or whose plan artifact could not be read, fail-closed: the captain rules whether the direction needs an ADR, and no approval is submitted) (#5265); exclusivity_refused (the may_approve arm declined a plan gate whose newest plan artifact carries both a decomposition and a split_proposal, which are mutually exclusive: no override, reject and re-plan with exactly one), exclusivity_unverifiable (the same check could not verify the plan, fail-closed: no artifact store, a list error, an undecodable plan or no plan artifact); neither is plan_-prefixed and no approval is submitted (#5392).' }
                   concern_ids:
                     type: array
                     items: { type: string }
@@ -29733,6 +29744,16 @@ paths:
               written; `details` carry `{run_id, stage_id, concern_ids[],
               next_step}`. A `reject` is never held. A concern read error is
               `500 internal_error` (fail-closed).
+            - `plan_exclusivity_unverifiable` — #5392: the
+              decomposition / split_proposal exclusivity check found no
+              plan artifact on the plan stage under approval
+              (`details.reason: no_plan_artifact`) and fails closed. A plan
+              stage whose only artifacts are grooming, upkeep or comms
+              reports is exempt. `details` carries `{stage_id, reason}`.
+              Refused before any row is recorded (no approval row, no
+              transition, no audit row); ship a plan artifact, then
+              approve. The same code is `503` and `500` for the other
+              fail-closed modes (below).
             - `invalid_state_transition` — stage isn't in
               awaiting_approval. (Pre-#253 the handler also returned
               409 with `blocking_checks_not_passed` when any declared
@@ -29811,10 +29832,31 @@ paths:
           description: |
             Possible error codes:
 
+            - `plan_decomposition_with_split_proposal` — #5392: the plan
+              stage's newest `standard_v1` plan artifact carries BOTH a
+              non-empty `decomposition` and a non-empty `split_proposal`,
+              which are mutually exclusive (a decomposition fans one run's
+              implement stage out into slices; a split_proposal files each
+              phase as its own issue and skips the fan-out). Such a plan
+              predates the rule: the plan upload now refuses it. Checked
+              right after the review-settled gate and BEFORE
+              `remove_scope_files`, the scope-cap gate and the budget gate,
+              so neither a trim nor `--override-budget` /
+              `--override-scope-cap` clears it. There is no override; reject
+              the plan and re-plan with exactly one of the two. `details`
+              carries `{stage_id, sub_plan_count, split_phase_count}`.
+              Refused BEFORE any approval row is recorded; appends a
+              `plan_decomposition_with_split_proposal` audit entry with
+              `channel: api`.
             - `plan_violates_budget` — the plan's runtime estimate
               exceeds the resolved implement-stage budget and neither
               a `decomposition.sub_plans` block nor an
               `--override-budget` marker in the comment is present.
+              The decomposition credit applies only to a plan with no
+              `split_proposal` (#5392): a plan carrying both is refused
+              `plan_decomposition_with_split_proposal` first, so an
+              over-budget split plan is cleared only by
+              `--override-budget` and must never add a decomposition.
               The estimate the gate reads is
               `max(predicted_runtime_minutes,
               raw_predicted_runtime_minutes)`, NOT the calibrated
@@ -29848,8 +29890,9 @@ paths:
               the same subject's retry with the override flows
               normally rather than dead-ending as an idempotent
               duplicate. To unblock: either re-plan with a
-              decomposition block, or re-submit the approval with
-              `--override-budget` in the comment.
+              decomposition block (a plan with no `split_proposal`), or
+              re-submit the approval with `--override-budget` in the
+              comment.
             - `plan_violates_scope_cap` — #983: the effective scope —
               the plan's `scope.files` unioned with the request's
               `add_scope_files`, prior approve-time folds, and
@@ -30036,10 +30079,31 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: |
+            Possible error codes:
+
+            - `plan_exclusivity_unverifiable` — #5392: the
+              decomposition / split_proposal exclusivity check could not
+              read the plan under approval and fails closed.
+              `details.reason` is `artifact_read_failed` (listing the
+              stage's artifacts errored) or `plan_artifact_undecodable`
+              (the newest `standard_v1` plan artifact does not decode).
+              `details` carries `{stage_id, reason}`. Refused before any row
+              is recorded (no approval row, no transition, no audit row).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '503':
           description: |
             Possible error codes:
 
+            - `plan_exclusivity_unverifiable` — #5392: a plan-stage
+              approve on a deployment with no artifact store wired
+              (`details.reason: artifact_store_unconfigured`). The
+              decomposition / split_proposal exclusivity check fails
+              closed; `details` carries `{stage_id, reason}`, and nothing is
+              recorded (no approval row, no transition, no audit row).
             - `forge_unavailable` — E39.5 / #1710: the stage's gate
               declares an `approvals` block with `min_permission` and/or
               `member_of`, but the forge permission/membership API could
@@ -31574,7 +31638,12 @@ paths:
         `plan_stage_not_succeeded`, `gateless_plan_stage` or
         `no_approve_decision`); `409 no_split_proposal` (`details.reason`
         `no_plan_artifact`, `plan_artifact_undecodable` or
-        `no_split_proposal`); `409 plan_changed_since_approval`
+        `no_split_proposal`); `409 plan_decomposition_with_split_proposal`
+        (#5392: the approved plan carries both a decomposition and a
+        split_proposal, which are mutually exclusive; it predates the rule,
+        so nothing is filed and nothing recorded, and the remedy is a new run
+        whose plan carries exactly one; `details` `{run_id, stage_id,
+        sub_plan_count, split_phase_count}`); `409 plan_changed_since_approval`
         (`details.artifact_id`, `artifact_created_at`, `stage_ended_at`
         when recorded); `409 split_filing_repo_malformed`; `409 split_filing_no_parent_issue`;
         `409 split_filing_in_progress` (`details.budget_seconds`); `409
@@ -31631,7 +31700,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
-          description: '`plan_not_approved`, `no_split_proposal`, `plan_changed_since_approval`, `run_terminal`, `split_filing_repo_malformed`, `split_filing_no_parent_issue`, `split_filing_in_progress` or `split_filing_refused`; each names its remedy. Nothing was written.'
+          description: '`plan_not_approved`, `no_split_proposal`, `plan_decomposition_with_split_proposal` (#5392), `plan_changed_since_approval`, `run_terminal`, `split_filing_repo_malformed`, `split_filing_no_parent_issue`, `split_filing_in_progress` or `split_filing_refused`; each names its remedy. Nothing was written.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -33847,6 +33916,27 @@ paths:
               `/issues/N` / `/-/issues/N`). `details` carry `artifact_kind`,
               `claimed_id`, `claimed_url`, `run_trigger_ref` and `run_repo`.
               Fails the stage category-B; not retried in-run.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422':
+          description: |
+            `plan_decomposition_with_split_proposal` — #5392: the plan carries
+            BOTH a `decomposition` with at least one sub-plan and a
+            `split_proposal` with at least one phase, which are mutually
+            exclusive. Refused on every plan stage, whatever its gate or
+            reviewer configuration, after schema validation and BEFORE the
+            artifact is stored: no plan artifact, no `plan_generated` row and
+            no sweep rows (a byte-identical re-upload of a plan stored before
+            the rule is refused too). The refusal shares the #646 schema-retry
+            budget: one bounded in-run re-plan with the exclusivity message
+            fed back, then the plan stage fails category-B. `details` carries
+            `stage_id`, `sub_plan_count`, `split_phase_count`, `error` (the
+            validator's message naming both fields and the remedy) and, when
+            the bounded re-plan was set up, `retry_scheduled: true`. Appends a
+            `plan_decomposition_with_split_proposal` audit entry with
+            `channel: plan_upload` and `retry_scheduled` (the actual retry
+            outcome).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

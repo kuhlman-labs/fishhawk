@@ -677,8 +677,8 @@ Notes:
 - The typed-reply approval path (`+1` / `lgtm` per E17.4) does NOT post its
   own slash reply (`silent=true`) — the user's typed reply *is* the
   acknowledgment. The plan-on-issue comment edit covers the broadcast.
-- **The two cases where the slash-command reply surface deliberately posts
-  NOTHING at all**, both refusals on the typed-reply (`silent=true`) channel
+- **The three cases where the slash-command reply surface deliberately posts
+  NOTHING at all**, all refusals on the typed-reply (`silent=true`) channel
   before `Submit`, because a passer-by `+1` should not draw an unsolicited bot
   comment: (1) an over-cap approve comment (E67.24 / #2621; #2583 — the
   comment would become a binding approval condition, so it must not be
@@ -689,8 +689,16 @@ Notes:
   payload `reason:"comment_channel_refused"` with `cause` ∈
   `workflow_v2_gate` / `spec_unreadable` / `role_resolver_unconfigured` /
   `approvals_predicate_gate` / `role_resolution_failed` (plus `spec_major`
-  except on `spec_unreadable`).
-  The standing-in machine record for both is the `approval_comment_refused`
+  except on `spec_unreadable`); (3) the #5392 decomposition / split_proposal
+  exclusivity refusal of a plan-stage approve — the plan's newest
+  `standard_v1` artifact carries both a decomposition and a split_proposal,
+  or the check cannot verify the plan (fail-closed) — payload
+  `reason:"plan_exclusivity"` with `cause` ∈ `carries_both` /
+  `artifact_store_unconfigured` / `artifact_read_failed` /
+  `plan_artifact_undecodable` / `no_plan_artifact` (plus `sub_plan_count`
+  and `split_phase_count` on `carries_both`, which also appends a
+  `plan_decomposition_with_split_proposal` row with `channel:"issue_comment"`).
+  The standing-in machine record for all three is the `approval_comment_refused`
   audit category (`Server.writeApprovalCommentRefusedAudit`, also written on
   the non-silent slash variant with `silent:false`, which additionally posts
   the refusal reply) — so the drop is visible in the run record even though

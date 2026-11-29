@@ -5093,6 +5093,20 @@ re-checks the real diff against a cap that is fixed for the run. In
 that case drop declared paths via remove_scope_files, or raise
 max_files_changed through a governed spec change and start a fresh run.
 
+Decomposition / split_proposal exclusivity gate (#5392, PRE-Submit, no
+override): a plan carrying BOTH a decomposition and a split_proposal is
+refused 422 plan_decomposition_with_split_proposal. It is checked before
+remove_scope_files and the scope-cap and budget gates, so no trim and no
+--override-budget or --override-scope-cap clears it; reject the plan and
+re-plan with exactly one of the two (split_proposal when scope.files is
+over the cap, decomposition when it is within the cap but over the
+budget). When the check cannot read the plan it fails closed with
+plan_exclusivity_unverifiable (409 no_plan_artifact, 500
+artifact_read_failed or plan_artifact_undecodable, 503
+artifact_store_unconfigured; details.reason names the mode): ship or
+repair the plan artifact, then approve again. An over-budget split plan
+is cleared only by --override-budget, never by adding a decomposition.
+
 Required-tests gate (#2660, also PRE-Submit): when the implement stage
 declares required_outcomes: tests_added_or_updated and the effective
 scope declares testable source but NO test-shaped path, the approve is
