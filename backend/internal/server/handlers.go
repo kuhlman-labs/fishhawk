@@ -191,6 +191,10 @@ func (s *Server) registerRoutes(mux routeRegistrar) {
 	mux.HandleFunc("POST /v0/first-officer-seats", s.handleAttachFirstOfficerSeat)
 	mux.HandleFunc("GET /v0/first-officer-seats", s.handleGetFirstOfficerSeat)
 	mux.HandleFunc("POST /v0/first-officer-seats/retire", s.handleRetireFirstOfficerSeat)
+	// Officer-of-the-watch seat (ADR-151 D1/D2, E116.2 / #5711): watch_seat.go.
+	mux.HandleFunc("POST /v0/watch-seats", s.handleAttachWatchSeat)
+	mux.HandleFunc("GET /v0/watch-seats", s.handleGetWatchSeat)
+	mux.HandleFunc("POST /v0/watch-seats/retire", s.handleRetireWatchSeat)
 	// Handover brief (E76.4 / #3767): composed on demand from the digest,
 	// captain record, campaign/run reads and the cached-spec delegation view;
 	// never writes.

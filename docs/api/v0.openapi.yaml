@@ -4702,6 +4702,80 @@ components:
       properties:
         kind: { type: string, enum: [campaign, run] }
         id: { type: string, format: uuid }
+    WatchSeatAttachRequest:
+      type: object
+      additionalProperties: false
+      required: [repository, grant]
+      properties:
+        repository: { type: string, maxLength: 255, description: '`<owner>/<name>` (GitLab nested groups allowed).' }
+        grant:
+          type: array
+          description: 'The D2 grant subset, fixed for the seat life. Empty is a read-only seat.'
+          items: { type: string, enum: [hold_dispatch, all_stop, promotion, maintenance_window, verification_jobs] }
+        spend_cap_usd: { type: number, minimum: 0, description: 'Required exactly when verification_jobs is granted.' }
+        delay_threshold_minutes: { type: integer, minimum: 15, maximum: 10080, description: 'Only with hold_dispatch; default 240.' }
+    WatchSeatRetireRequest:
+      type: object
+      additionalProperties: false
+      required: [repository, reason]
+      properties:
+        repository: { type: string }
+        reason: { type: string, minLength: 1, maxLength: 1000 }
+    WatchSeat:
+      type: object
+      required: [seat_id, seat_subject, repository, generation, grant, spend_cap_usd, delay_threshold_minutes, token_id, attached_by, captain_subject, captain_sequence, unproven, proof_basis, attached_at]
+      properties:
+        seat_id: { type: string, format: uuid }
+        seat_subject: { type: string, description: '`watch/<repository>`.' }
+        repository: { type: string }
+        generation: { type: integer, minimum: 1, description: 'Per (account, repository) attach count.' }
+        grant: { type: array, items: { type: string } }
+        spend_cap_usd: { type: [number, "null"] }
+        delay_threshold_minutes: { type: [integer, "null"] }
+        token_id: { type: string, format: uuid }
+        attached_by: { type: string }
+        captain_subject: { type: string }
+        captain_sequence: { type: integer, format: int64, description: 'The assigned sequence of the captain record the seat was attached under.' }
+        unproven: { type: boolean, description: 'True on the interim captain-credential path (ADR-151 D1).' }
+        proof_basis: { type: string, enum: [interim_captain_credential] }
+        attached_at: { type: string, format: date-time }
+        retired_at: { type: string, format: date-time }
+        retired_reason: { type: string, enum: [captain_assigned, captain_claimed, captain_relinquished, captain_changed, retired_by_human, attach_withdrawn] }
+        retired_by: { type: string }
+    WatchSeatAttachResponse:
+      type: object
+      required: [token, seat]
+      properties:
+        token: { type: string, description: 'The watch bearer, returned ONCE.' }
+        seat: { $ref: '#/components/schemas/WatchSeat' }
+    WatchSeatGetResponse:
+      type: object
+      required: [repository, attached]
+      properties:
+        repository: { type: string }
+        attached: { type: boolean }
+        seat: { $ref: '#/components/schemas/WatchSeat' }
+    WatchSeatRetireResponse:
+      type: object
+      required: [seat, already_retired, token_revoked]
+      properties:
+        seat: { $ref: '#/components/schemas/WatchSeat' }
+        already_retired: { type: boolean }
+        token_revoked: { type: boolean, description: 'Whether the revoke of the seat token persisted.' }
+    WatchFenceError:
+      description: |
+        The error envelope a `watch/<repository>` token receives from the
+        bearer fence (ADR-151 D1/D2, E116.2). Identity: 401
+        `watch_seat_invalid`, `watch_seat_overscoped`,
+        `watch_seat_not_attached`, `watch_seat_retired`; 503
+        `watch_seat_unverifiable`. Fence: 403 `watch_route_forbidden` (route
+        not on the watch allow-list), `watch_grant_not_held`,
+        `watch_verb_unavailable` (a grant verb a later release enables),
+        `watch_repository_mismatch`; on `/mcp`, `watch_tool_forbidden`. Each
+        refusal appends one `watch_action_refused` row to the account's
+        global chain.
+      allOf:
+        - $ref: '#/components/schemas/Error'
     FirstOfficerSeatAttachResponse:
       type: object
       required: [seat_subject, token, token_id, scopes, anchor]
@@ -23521,6 +23595,177 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
 
+  /v0/watch-seats:
+    post:
+      operationId: attachWatchSeat
+      summary: Attach the officer-of-the-watch seat to a repository
+      description: |
+        ADR-151 D1/D2 (E116.2 / #5711). The sitting captain attaches ONE
+        officer-of-the-watch seat per (account, repository). The seat holds an
+        api token whose subject is `watch/<repository>`, pinned to
+        `[read:runs, read:audit]` and account-bound. The plaintext `token` is
+        returned ONCE. The `grant` subset of D2(a)-(e) (`hold_dispatch`,
+        `all_stop`, `promotion`, `maintenance_window`, `verification_jobs`)
+        and its parameters are FIXED for the seat's life: there is no update
+        verb, and the stored row refuses any change.
+
+        **Captain act, interim path.** `write:approvals` on the sitting
+        captain's OWN human api token. An agent identity is refused
+        `watch_attach_requires_human` before any read; a cookie session is
+        refused `watch_attach_session_not_enabled` until ADR-148 Direction
+        (e); a session with no account is `account_unresolved`. A vacant seat
+        is `watch_attach_requires_captain`, another subject
+        `watch_attach_not_captain`, an unreadable captain record `503
+        watch_attach_captain_unverifiable`. The seat is recorded
+        `unproven: true`, `proof_basis: interim_captain_credential`.
+
+        **Grant rules.** `grant` is required (empty = a read-only seat);
+        unknown or duplicate names are `validation_failed`;
+        `maintenance_window` without `all_stop` is
+        `watch_grant_dependency_unmet {grant, requires}`. `spend_cap_usd` is
+        required exactly when `verification_jobs` is granted;
+        `delay_threshold_minutes` applies only with `hold_dispatch` (default
+        240, bounds 15..10080). A parameter of an ungranted grant is
+        `validation_failed`.
+
+        **One live seat.** A live seat is `409 watch_seat_exists`; a live
+        seat attached under a captain who no longer sits is retired
+        (`captain_changed`) first. After the insert the captain record is
+        re-read: a changed (subject, assigned sequence) withdraws the seat
+        (`attach_withdrawn`, token revoked) and answers `409
+        watch_attach_captain_changed`. A losing concurrent attach, a store
+        failure or an audit failure revokes this request's token (the
+        message states whether the revoke persisted). Appends
+        `watch_seat_attached` to the global chain under the account (never
+        the plaintext).
+      tags: [auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WatchSeatAttachRequest' }
+      responses:
+        '201':
+          description: The watch token, returned once, and the seat record.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WatchSeatAttachResponse' }
+        '400':
+          description: '`validation_failed` (repository grammar, grant names, parameters, unknown fields) or `watch_grant_dependency_unmet`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`insufficient_scope`, `watch_attach_requires_human`, `account_unresolved`, `watch_attach_session_not_enabled`, `watch_attach_requires_captain` or `watch_attach_not_captain`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: '`watch_seat_exists` (a live seat, or a concurrent attach won) or `watch_attach_captain_changed`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: '`internal_error` — the token, seat or audit write failed; the seat is withdrawn and the message states whether its token revoke persisted.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`watch_seats_unconfigured`, `watch_attach_captain_unverifiable` or `watch_seat_unverifiable`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    get:
+      operationId: getWatchSeat
+      summary: Read a repository's live officer-of-the-watch seat
+      description: |
+        ADR-151 D1 (E116.2 / #5711). `read:runs`. Returns the live seat in the
+        caller's account (never its token), or `attached: false`.
+        Repository-visibility filtered like `GET /v0/captain`
+        (`repo_forbidden`). A live seat whose captain no longer sits is
+        retired (`captain_changed`) before the answer. A watch token may call
+        this route only for its own repository (`403
+        watch_repository_mismatch`).
+      tags: [auth]
+      parameters:
+        - name: repository
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: The live seat, or attached false.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WatchSeatGetResponse' }
+        '400':
+          description: '`validation_failed` — repository missing or malformed.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`insufficient_scope`, `repo_forbidden`, or a watch fence refusal (`watch_repository_mismatch`).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WatchFenceError' }
+        '503':
+          description: '`watch_seats_unconfigured` or `watch_seat_unverifiable` (seat or captain record unreadable).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /v0/watch-seats/retire:
+    post:
+      operationId: retireWatchSeat
+      summary: Retire a repository's officer-of-the-watch seat
+      description: |
+        ADR-151 D1 (E116.2 / #5711). Retirement is a stop: `write:runs` on
+        any human credential, a cookie session included (ADR-148 D5); an
+        agent identity is `watch_retire_requires_human`, a session with no
+        account `account_unresolved`. Retires the live seat
+        (`retired_by_human`, with `reason` as its note), revokes exactly the
+        seat's own token and appends `watch_seat_retired`. Holds and stops
+        are untouched. The seat also retires on `captain_assigned`,
+        `captain_claimed` and `captain_relinquished`.
+      tags: [auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WatchSeatRetireRequest' }
+      responses:
+        '200':
+          description: The retired seat and whether its token revoke persisted.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WatchSeatRetireResponse' }
+        '400':
+          description: '`validation_failed` — repository malformed, reason missing or over 1000 characters.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`insufficient_scope`, `watch_retire_requires_human` or `account_unresolved`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: '`watch_seat_not_attached` — the repository has no live seat.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: '`internal_error` — the retire failed; the message states whether the token revoke persisted.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`watch_seats_unconfigured` or `watch_seat_unverifiable`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
   /v0/specialist-jobs:
     post:
       operationId: requestSpecialistJob
