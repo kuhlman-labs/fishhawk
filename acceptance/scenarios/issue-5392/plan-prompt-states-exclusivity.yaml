@@ -2,12 +2,14 @@ id: scenario:issue-5392/plan-prompt-states-exclusivity
 statement: The rendered plan-stage prompt never tells a planner to add a decomposition alongside a split_proposal. The stage-budget paragraph, the required-fields line, the calibration text and the DecomposeRequired notice each exclude a split plan. When the implement stage declares max_files_changed, the File-count constraint tells an over-cap planner to carry a split_proposal, states that the two are MUTUALLY EXCLUSIVE and that a plan carrying both is refused at upload, and says the scope-cap gate counts top-level scope.files plus granted additions.
 verify_hint: 'Rendered prompt: GET /v0/stages/{plan_stage_id}/prompt on a run whose implement stage declares max_files_changed contains ''decomposition and split_proposal are MUTUALLY EXCLUSIVE (#5392)'' and ''A plan carrying a split_proposal never populates decomposition.sub_plans'', and does not contain ''populate decomposition.sub_plans to split it across multiple runs''. Decided in-repo by TestBuild_Plan_DecompositionSplitExclusivity_CombinedRender (backend/internal/prompt/prompt_test.go).'
 steps: 'Live: POST /v0/dev/fixtures {"scenario":"trace-upload-target"}; GET /v0/stages/{plan}/prompt-render (200). No seeded fixture''s implement stage declares max_files_changed (the other fixtures'' plan stages answer 409), so the cap-conditional text was decided under Posture B. In the sanctioned checkout ran cd backend && go test ./internal/prompt/ -count=1 -run ''TestBuild_Plan_DecompositionSplitExclusivity|SplitProposal''.'
+steps_carried_from: head 12fd787e1364ccbf9fbc911dc6f03867f926d3c6 recorded_at 2026-11-29T16:47:34Z
 assertions:
-    expected: No prompt site tells a planner to add a decomposition alongside a split_proposal; the cap text states exclusivity and the upload refusal
-    observed_at_record: In the live render, the stage-budget paragraph reads 'populate decomposition.sub_plans ... never alongside a split_proposal, because decomposition and split_proposal are mutually exclusive (#5392)'. The required-fields line reads 'A plan carrying a split_proposal never populates decomposition.sub_plans'. The old 'populate decomposition.sub_plans to split it across multiple runs' text is absent. TestBuild_Plan_DecompositionSplitExclusivity_CombinedRender PASSES with MaxFilesChanged 10; it asserts the MUTUALLY EXCLUSIVE marker, 'refused at upload with 422', 'top-level scope.files plus any granted additions' and the calibration and DecomposeRequired exclusions. TestBuild_PlanReview_GateEvidence_BudgetCheckSplitProposal (QQ5) also PASSES.
+    expected: No prompt site tells a planner to pair a decomposition with a split_proposal; the cap text states exclusivity and the refusal at upload
+    observed_at_record: 'The live required-fields line reads ''A plan carrying a split_proposal never populates decomposition.sub_plans, whatever its estimate (the two are mutually exclusive, #5392)''. The text ''populate decomposition.sub_plans to split it across multiple runs'' is absent. The cap-conditional ''MUTUALLY EXCLUSIVE (#5392)'' text is covered by TestBuild_Plan_DecompositionSplitExclusivity_CombinedRender, which passes.'
+    repro_handle: curl http://localhost:8090/v0/stages/<plan>/prompt-render
 origin:
     issue: 5392
     pr: 5733
     run_id: 15ed2f4a-2aa4-443b-bb51-315d64afe55f
-    head_sha: 12fd787e1364ccbf9fbc911dc6f03867f926d3c6
-    recorded_at: 2026-11-29T16:47:34Z
+    head_sha: 68033080820861a07bbfc6611ab1239f6222b8f0
+    recorded_at: 2026-11-29T18:44:35Z
