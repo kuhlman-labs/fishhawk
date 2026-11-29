@@ -79,9 +79,11 @@ Four convictions that should shape every brand expression:
 
 ### Product vocabulary
 
-Inside the product and in copy: **captain** (the human who commands a repository), **crew** (the agent roles), **operator** (the agent that drives runs and campaigns), **first officer** (the read-only crew seat that watches over them and raises evidence-backed findings), **bridge** (where the captain decides), **log** (the audit chain), **standing orders** (charter and workflow spec). Generic nautical words only — no references to any film, TV, or game franchise, in copy, imagery, or product names.
+Inside the product and in copy: **captain** (the human who commands a repository), **crew** (the agent roles), **operator** (the agent that drives runs and campaigns), **bridge** (where the captain decides), **log** (the audit chain), **standing orders** (charter and workflow spec). Generic nautical words only — no references to any film, TV, or game franchise, in copy, imagery, or product names.
 
-**Internal vocabulary** (ADR-153):
+**Internal vocabulary** (ADR-153, ADR-155):
+- **First officer.** The crew title of an operator agent session that drives work for the captain. A title, not a role: it grants nothing (ADR-155).
+- **Lookout.** The structurally read-only crew seat that keeps a standing watch over a campaign or run and raises evidence-backed findings (ADR-089, ADR-097, ADR-155). Its product surfaces use plain descriptions: "read-only oversight seat", "findings".
 - **Officer of the watch.** The crew seat that stands the watch over every campaign on one repository, on the captain's delegation, with a closed traffic grant and no gate decision (ADR-151). One per repository.
 - **Its product surfaces** use plain descriptions of what an act does: "watch status", "all stop", "resume", "maintenance window".
 
@@ -90,12 +92,13 @@ Inside the product and in copy: **captain** (the human who commands a repository
 - **fleet watch**, a seat across the repositories' watches;
 - **signal**, a message between watches.
 
-**Role naming rule.** Nautical titles are reserved for **command and oversight**:
+**Role naming rule.** Nautical titles explain authority:
 - **command:** the **captain**, who decides. **Commodore** is reserved.
-- **oversight:** the **first officer**, which oversees read-only, and the **officer of the watch**, which holds bounded traffic authority. **Fleet watch** is reserved.
+- **delegate:** the **first officer**, the one nautical title worn by a working role. It marks an operator agent session driving work for the captain, commands no one, and decides only what its delegation admits.
+- **oversight:** the **lookout**, which oversees read-only, and the **officer of the watch**, which holds bounded traffic authority. **Fleet watch** is reserved.
 - **framing nouns:** crew, bridge, log, standing orders.
 
-"Overseer" and "coordinator" are informal, not product terms. Every **working** crew role takes a plain functional name that says what it does — planner, implementer, reviewer, acceptance, operator, groomer, product manager, release manager, ops, architect, historian, security, upkeep, comms. Identifiers in code, the API, and the workflow spec always use the functional lowercase name (`first_officer`, `watch`, `security`, `upkeep`). The reserved roles take identifiers when they are decided. Do not theme a working role (no boatswain, purser, quartermaster): the metaphor earns its place where it explains authority, and costs clarity everywhere else.
+"Overseer" and "coordinator" are informal, not product terms. Every **working** crew role takes a plain functional name that says what it does — planner, implementer, reviewer, acceptance, operator, groomer, product manager, release manager, ops, architect, historian, security, upkeep, comms. Identifiers in code, the API, and the workflow spec always use the functional lowercase name (`watch`, `security`, `upkeep`). The lookout's identifiers are the legacy `first_officer` spellings, with `lookout` accepted as a crew-message address (ADR-155 D4). The reserved roles take identifiers when they are decided. Do not theme a working role (no boatswain, purser, quartermaster): the metaphor earns its place where it explains authority, and costs clarity everywhere else.
 
 ### Positioning against incumbents
 
