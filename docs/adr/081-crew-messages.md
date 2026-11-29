@@ -6,6 +6,7 @@ date: 2026-09-26
 issue: https://github.com/kuhlman-labs/fishhawk/issues/3727
 supersedes: []
 superseded_by: []
+amended_by: ["ADR-151"]
 applies_to: []
 ---
 
