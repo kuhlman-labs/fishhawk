@@ -100,6 +100,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/tracestore"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/userreport"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/version"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/webhook"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/workmgmt"
 
@@ -2772,6 +2773,7 @@ func runServe(args []string, logSink io.Writer) int {
 		// verbs): the chain is the sole authority, so the store needs only
 		// the pool — no derived table.
 		cfg.CaptainStore = captain.NewStore(pool)
+		cfg.WatchSeatRepo = watchseat.NewPostgresRepository(pool) // ADR-151 D1/D2, E116.2 / #5711
 		// The E81.1 / #3771 user-report cursor store the comms role's gather
 		// reads and its apply advances (#4012). Dropping this ONE line is the
 		// partial rollback: the comms scan is then unwired and no other
