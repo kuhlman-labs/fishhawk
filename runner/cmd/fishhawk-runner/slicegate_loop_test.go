@@ -185,7 +185,9 @@ func TestRunVerifyFixLoop_SliceGateRunsOneScopedReachVerify(t *testing.T) {
 	}
 }
 
-// (22) a scope path on the declared full-gate surface keeps today's shape.
+// (22) a scope path on the declared full-gate surface falls back to the
+// ordinary #3315 path; under the #5693 auto default its passing first
+// iteration runs the full form once.
 func TestRunVerifyFixLoop_SliceGateGlobalPathFallsBackToFull(t *testing.T) {
 	repo := sliceGateLoopRepo(t)
 	if err := os.MkdirAll(filepath.Join(repo, "scripts"), 0o755); err != nil {
@@ -198,8 +200,8 @@ func TestRunVerifyFixLoop_SliceGateGlobalPathFallsBackToFull(t *testing.T) {
 
 	res, _, _ := sliceGateRunLoop(t, &cfg, nil)
 	got := sliceGatePkgs(readVerifyFormLog(t, logPath))
-	if !reflect.DeepEqual(got, []string{"[a]", "[]"}) {
-		t.Fatalf("verify invocations = %q, want today's [a] then []", got)
+	if !reflect.DeepEqual(got, []string{"[]"}) {
+		t.Fatalf("verify invocations = %q, want the auto fallback's single [] (first iteration full only, #5693)", got)
 	}
 	s := sliceGateSummaryOf(t, res)
 	if s["gate_shape"] != sliceGateShapeFull || s["gate_shape_reason"] != "global_surface:scripts/test" {
@@ -227,8 +229,9 @@ func TestRunVerifyFixLoop_SliceGateRedFailsSlice(t *testing.T) {
 	}
 }
 
-// (24) off a child, and on a child FIX-UP, the gate keeps today's two-verify
-// shape and emits no slice-gate evidence.
+// (24) off a child, and on a child FIX-UP, the gate keeps the ordinary #3315
+// path (under the #5693 auto default a passing first iteration runs the full
+// form once) and emits no slice-gate evidence.
 func TestRunVerifyFixLoop_SliceGateIgnoredOffChild(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -244,8 +247,8 @@ func TestRunVerifyFixLoop_SliceGateIgnoredOffChild(t *testing.T) {
 			tc.mutate(&cfg)
 			res, _, _ := sliceGateRunLoop(t, &cfg, nil)
 			got := sliceGatePkgs(readVerifyFormLog(t, logPath))
-			if !reflect.DeepEqual(got, []string{"[a]", "[]"}) {
-				t.Errorf("verify invocations = %q, want today's [a] then []", got)
+			if !reflect.DeepEqual(got, []string{"[]"}) {
+				t.Errorf("verify invocations = %q, want the auto fallback's single [] (first iteration full only, #5693)", got)
 			}
 			s := sliceGateSummaryOf(t, res)
 			if _, ok := s["gate_shape"]; ok {
@@ -258,15 +261,16 @@ func TestRunVerifyFixLoop_SliceGateIgnoredOffChild(t *testing.T) {
 	}
 }
 
-// (25) a child with no served config keeps today's shape, reason named.
+// (25) a child with no served config keeps the ordinary #3315 path (auto: a
+// passing first iteration runs the full form once, #5693), reason named.
 func TestRunVerifyFixLoop_SliceGateNotOffered(t *testing.T) {
 	repo := sliceGateLoopRepo(t)
 	cmd, logPath := sliceGateSeqRecorder(t, 0)
 	cfg := sliceGateChildCfg(repo, cmd)
 	cfg.sliceGate = nil
 	res, _, _ := sliceGateRunLoop(t, &cfg, nil)
-	if got := sliceGatePkgs(readVerifyFormLog(t, logPath)); !reflect.DeepEqual(got, []string{"[a]", "[]"}) {
-		t.Errorf("verify invocations = %q, want today's [a] then []", got)
+	if got := sliceGatePkgs(readVerifyFormLog(t, logPath)); !reflect.DeepEqual(got, []string{"[]"}) {
+		t.Errorf("verify invocations = %q, want the auto fallback's single [] (first iteration full only, #5693)", got)
 	}
 	if s := sliceGateSummaryOf(t, res); s["gate_shape_reason"] != sliceGateReasonNotOffered || s["gate_shape"] != sliceGateShapeFull {
 		t.Errorf("gate shape = %v / %v, want full / slice_gate_not_offered", s["gate_shape"], s["gate_shape_reason"])

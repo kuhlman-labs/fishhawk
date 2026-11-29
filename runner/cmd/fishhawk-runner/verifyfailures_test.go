@@ -387,6 +387,10 @@ exit 97
 			verifyCmd:           "sh " + script,
 			verifyMaxIterations: maxIter,
 			scopeFiles:          []upload.ScopeFile{{Path: "pkg/a/a.go", Operation: "modify"}},
+			// The scripts below pin the scoped-then-full pair on every
+			// iteration; their subject is the no-op / flake behaviour, not
+			// the #5693 first-iteration skip.
+			scopedPrepass: scopedPrepassAlways,
 		},
 		repo:  repo,
 		dir:   dir,
@@ -506,6 +510,35 @@ func TestRunVerifyFixLoop_NoopOutsideFailureRerunPasses(t *testing.T) {
 	}
 	if !reflect.DeepEqual(sum["flaky_tests"], []any{"TestFlaky"}) {
 		t.Errorf("verify_summary flaky_tests = %v, want [TestFlaky]", sum["flaky_tests"])
+	}
+}
+
+// TestRunVerifyFixLoop_AutoNoopFlakeRerunAfterDirectFullFailure (#5693): under
+// the auto default the first iteration runs the FULL form directly; when it
+// fails outside the change and the fix agent changes nothing, the #4036 flake
+// re-run follows a fix re-invoke, so it keeps the scoped pre-pass then (c2):
+// full, then scoped and full.
+func TestRunVerifyFixLoop_AutoNoopFlakeRerunAfterDirectFullFailure(t *testing.T) {
+	f := newNoopLoopFixture(t, 1, fullFail(noopOutsideOut), scopedPass(), fullPass())
+	f.cfg.scopedPrepass = "" // the production (auto) default
+	inv := cappedInvoker(t, 3, nil)
+	res, tree, log := f.run(t, inv)
+
+	if !res.OK || tree == "" {
+		t.Fatalf("the identical tree passed the full form: OK=%t tree=%q\n%s", res.OK, tree, log)
+	}
+	if inv.callIdx != 1 {
+		t.Errorf("fix invokes = %d, want exactly 1", inv.callIdx)
+	}
+	noops := eventPayloads(t, res, verifyFixNoopEvent)
+	if len(noops) != 1 || noops[0]["admitted"] != true {
+		t.Errorf("verify_fix_noop = %v, want one admitted\n%s", noops, log)
+	}
+	if reruns := eventPayloads(t, res, verifyFlakeRerunEvent); len(reruns) != 1 || reruns[0]["outcome"] != "passed" {
+		t.Errorf("verify_flake_rerun = %v, want one outcome=passed", reruns)
+	}
+	if n := strings.Count(log, `"event":"verify_scoped_prepass_skipped"`); n != 1 {
+		t.Errorf("verify_scoped_prepass_skipped lines = %d, want 1 (iteration 1 only)\n%s", n, log)
 	}
 }
 

@@ -1,0 +1,14 @@
+id: scenario:issue-5693/runner-rejects-unknown-prepass-mode
+statement: Starting fishhawk-runner with FISHHAWK_GATE_SCOPED_PREPASS set to an unknown value (e.g. bogus) exits with code 2 before any backend contact and its log output carries a runner_failed line with reason config whose detail names FISHHAWK_GATE_SCOPED_PREPASS and the valid values auto, always, never.
+verify_hint: 'CLI surface: build fishhawk-runner from the checkout, run it with FISHHAWK_GATE_SCOPED_PREPASS=bogus and plan-stage args against an unreachable backend URL (as acceptance scenario issue-2137 did for FISHHAWK_GATE_SERVICES), observe exit code 2 and the runner_failed reason=config line naming the variable on its output; control: the same invocation with FISHHAWK_GATE_SCOPED_PREPASS=always does not emit that config error.'
+steps: Built fishhawk-runner from the sanctioned checkout (cd runner && go build ./cmd/fishhawk-runner). Ran FISHHAWK_GATE_SCOPED_PREPASS=<v> fishhawk-runner --run-id 11111111-2222-3333-4444-555555555555 --backend-url http://127.0.0.1:1 --workflow feature_change --stage plan for v in bogus, AUTO, always, never, auto and empty; recorded the exit code and the JSON events on stdout/stderr.
+assertions:
+    expected: unknown value exits 2 before backend contact with runner_failed reason=config naming the variable and auto, always, never; valid values do not emit the config error
+    observed_at_record: 'bogus: rc=2, events runner_started, gate_isolation_configured, runner_failed {reason config, detail ''FISHHAWK_GATE_SCOPED_PREPASS: unknown scoped pre-pass mode "bogus" (valid: auto, always, never)''}. No forge_writes_healthz_probe or coercion_registry event, so it exited before any backend contact. AUTO: same rc=2 config error. always/never/auto/empty: no config error; they proceed to the healthz probe and then fail rc=1 with forge_writes_denied from the sandbox''s FISHHAWK_FORGE_WRITES=deny.'
+    repro_handle: FISHHAWK_GATE_SCOPED_PREPASS=bogus fishhawk-runner --run-id 11111111-2222-3333-4444-555555555555 --backend-url http://127.0.0.1:1 --workflow feature_change --stage plan; echo $?
+origin:
+    issue: 5693
+    pr: 5727
+    run_id: e2b4e744-6ba0-423b-ae0c-cd660c205e76
+    head_sha: 88f343833d04acab6c25a9f6247e405346d0acf3
+    recorded_at: 2026-11-29T14:47:37Z

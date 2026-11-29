@@ -82,9 +82,10 @@ func TestRetryStagePark_AwaitingHostDispatch_StandaloneRun(t *testing.T) {
 
 // TestRetryStagePark_ChildSelectsRunChildren is branch (2) AND the named
 // counterfactual vehicle: a parked stage on a DECOMPOSED CHILD run selects
-// fishhawk_run_children keyed on the PARENT run id, because
-// fishhawk_dispatch_stage checks out main and so cannot see a depends_on
-// slice's dependency. Delete the runRow.DecomposedFrom branch in
+// fishhawk_run_children keyed on the PARENT run id, because run_children is
+// the parent's fan-out: it dispatches the child's wave in order on an isolated
+// --parallel-isolate worktree and its marker hands a dependent child the
+// consolidated base. Delete the runRow.DecomposedFrom branch in
 // retry_park.go and this goes RED on the Action assertion.
 func TestRetryStagePark_ChildSelectsRunChildren(t *testing.T) {
 	stage := parkStage("awaiting_host_dispatch")

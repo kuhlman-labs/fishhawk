@@ -10668,7 +10668,9 @@ func TestRetryStage_LocalPark_EmitsDispatchNextStep(t *testing.T) {
 // TestRetryStage_LocalPark_DecompositionChild_EmitsRunChildren pins the
 // decomposition-child verb: a parked stage on a run whose decomposed_from is
 // set selects fishhawk_run_children keyed on the PARENT run id, because
-// dispatch_stage checks out main and cannot see a depends_on slice's dependency.
+// run_children is the parent's fan-out: it dispatches the child's wave in order
+// on an isolated --parallel-isolate worktree, and its marker hands a dependent
+// child the consolidated base.
 func TestRetryStage_LocalPark_DecompositionChild_EmitsRunChildren(t *testing.T) {
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)

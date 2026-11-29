@@ -5296,3 +5296,79 @@ func TestRunStage_Description_QueuedDispatch(t *testing.T) {
 		}
 	}
 }
+
+// --- marker base for a dependent decomposition child (#5299) ---------------
+
+// seedMarkerBase makes the shared fake's host-dispatch marker name base for
+// stageID, as the server does for a DEPENDENT decomposition child (#2363).
+func seedMarkerBase(fb *fakeBackend, stageID uuid.UUID, base string) {
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
+	if fb.hostDispatchBaseBranchByStage == nil {
+		fb.hostDispatchBaseBranchByStage = map[string]string{}
+	}
+	fb.hostDispatchBaseBranchByStage[stageID.String()] = base
+}
+
+// TestRunStage_DependentChild_SpawnsOnMarkerBaseBranch: an IMMEDIATE admission
+// whose 200 marker names the parent's consolidated branch spawns the blocking
+// runner against it, not the run's default branch "main", and warns naming
+// the override (#5299).
+func TestRunStage_DependentChild_SpawnsOnMarkerBaseBranch(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	r := newResolver(srv, nil)
+	argv := captureArgv(t)
+
+	runID, stageID := uuid.New(), uuid.New()
+	seedStageOfType(fb, runID, stageID, "implement", "pending")
+	seedRunDefaultBranch(fb, runID, "main", "")
+	seedMarkerBase(fb, stageID, markerBaseFixture)
+
+	_, out, err := r.runStage(context.Background(), nil, RunStageInput{
+		RunID: runID.String(), Workflow: "feature_change", Stage: "implement", GitHubRepo: "x/y",
+	})
+	if err != nil {
+		t.Fatalf("runStage: %v", err)
+	}
+	assertSpawnedOnMarkerBase(t, *argv, "main")
+	if joined := strings.Join(out.Warnings, "\n"); !strings.Contains(joined, "DEPENDENT decomposition child") || !strings.Contains(joined, markerBaseFixture) {
+		t.Errorf("warnings = %q, want the marker-base override warning", out.Warnings)
+	}
+}
+
+// TestRunStage_DependentChild_QueuedSpawnsOnAdmittingBaseBranch: the queued
+// arm's prepare takes the ADMITTING response's base_branch. The queue-time 409
+// carries none; the admitting 200 names the consolidated branch, and the
+// waiter's detached spawn carries it, not "main".
+func TestRunStage_DependentChild_QueuedSpawnsOnAdmittingBaseBranch(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	sc, r := newQueuedMarkerResolver(t, srv)
+	rec, _ := queuedRunStageSeams(t)
+	var captured []slotWaiterSpec
+	saved := startSlotWaiter
+	startSlotWaiter = func(spec slotWaiterSpec) (string, <-chan struct{}) {
+		captured = append(captured, spec)
+		return slotWaiterStarted, nil
+	}
+	t.Cleanup(func() { startSlotWaiter = saved })
+	runID, stageID := uuid.New(), uuid.New()
+	seedStageOfType(fb, runID, stageID, "implement", "awaiting_host_dispatch")
+	seedRunDefaultBranch(fb, runID, "main", "")
+	seedMarkerBase(fb, stageID, markerBaseFixture)
+
+	_, out, err := r.runStage(context.Background(), nil, RunStageInput{
+		RunID: runID.String(), Workflow: "feature_change", Stage: "implement",
+		WorkingDir: t.TempDir(), GitHubRepo: "x/y", PushAndOpenPR: boolPtr(false),
+	})
+	if err != nil || out.Outcome != "awaiting_concurrency_slot" || len(captured) != 1 {
+		t.Fatalf("runStage = %q, %v, waiter starts %d; want one queued waiter", out.Outcome, err, len(captured))
+	}
+	sc.admit()
+	_, done := slotWaiters.start(captured[0])
+	waitDone(t, done)
+	calls := rec.snapshot()
+	if len(calls) != 1 {
+		t.Fatalf("detached spawns = %d, want exactly one on admission", len(calls))
+	}
+	assertSpawnedOnMarkerBase(t, calls[0].argv, "main")
+}
