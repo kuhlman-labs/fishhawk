@@ -228,6 +228,16 @@ var mcpToolScopes = map[string]mcpToolScopeRule{
 	// TestMCPToolScopeTable_GetMergeQueueMirrorsHandler.
 	"fishhawk_get_merge_queue": {anyOf: []string{scopeGateViewRead}},
 
+	// fishhawk_get_watch_status (ADR-151 D3, E116.3 / #5712) wraps GET
+	// /v0/repos/{owner}/{name}/watch-status: handleGetWatchStatus refuses a
+	// run-bound subject (run_token_forbidden) and host-dispatcher and
+	// first-officer seat subjects (watch_status_subject_forbidden), then
+	// requires read:runs AND read:audit. The table speaks anyOf only, so the
+	// row names the stricter read:audit and the inner REST call enforces
+	// read:runs. NO runBoundSubjectOK. Pinned by
+	// TestMCPToolScopeTable_GetWatchStatusMirrorsHandler.
+	"fishhawk_get_watch_status": {anyOf: []string{scopeGateViewRead}},
+
 	// product_report.go handleFileProductReport: mutually-exclusive switch —
 	// a run-bound token may file on its OWN run without write:runs; any other
 	// bearer must hold write:runs.
