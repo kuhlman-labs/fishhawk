@@ -419,6 +419,9 @@ func TestRunVerifyFixLoop_TimedOutFullFormNamesTheForm(t *testing.T) {
 	script := filepath.Join(t.TempDir(), "scoped-ok-full-hangs.sh")
 	mustWrite(t, script, "#!/bin/sh\nif [ -n \"$"+verifyPackagesEnvVar+"\" ]; then exit 0; fi\necho '>> > ./runner'\nsleep 300\n")
 	cfg.verifyCmd = "sh " + script
+	// The subject is a timed-out FULL form AFTER a passing scoped pre-pass, so
+	// pin the pre-#5693 shape (always) rather than the auto first-iteration skip.
+	cfg.scopedPrepass = scopedPrepassAlways
 	// The SCOPED pre-pass must exit 0 inside the deadline or the test collapses
 	// to one verify_run naming the scoped form (#3587).
 	cfg.verifyTimeout = fastExitSafeVerifyTimeout()

@@ -96,7 +96,7 @@ The Fleet row ("Many repositories, each with a captain.") and ADR-130's reading 
   - it leaves ADR-099's First officer row and ADR-130's reading of the Fleet row unchanged;
   - it supersedes nothing.
 
-## Relations
+**Relations.**
 
 Amends ADR-080 (#3693) and ADR-099 (#4331). Related: ADR-151 (#5697), ADR-089 (#4149), ADR-097 (#4299), ADR-130 (#4883).
 

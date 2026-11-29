@@ -432,6 +432,18 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	gateState.bindOwner(cfg.runID, cfg.stageID)
 	defer gateState.cleanup()
 
+	// The #5693 first-iteration scoped pre-pass setting (FISHHAWK_GATE_SCOPED_PREPASS)
+	// is parsed beside the other FISHHAWK_GATE_* variables, with the same
+	// fail-fast contract: an unknown value is a startup config error, never a
+	// per-gate fallback. cfg is the value later passed to runVerifyFixLoop.
+	prepassMode, perr := parseScopedPrepassMode(os.Getenv(gateScopedPrepassEnvVar))
+	if perr != nil {
+		_, _ = fmt.Fprintf(logSink,
+			`{"event":"runner_failed","reason":"config","detail":%q}`+"\n", gateScopedPrepassEnvVar+": "+perr.Error())
+		return exitUsage
+	}
+	cfg.scopedPrepass = prepassMode
+
 	_, _ = fmt.Fprintf(logSink, `{"event":"coercion_registry","summary":%q}`+"\n", plan.CoercionRegistrySummary())
 
 	// GenAI observability (#649). Bootstrap is gated by
@@ -6054,9 +6066,15 @@ func verifyFailureExcerpt(out string) string {
 //     worktree (runVerifyCommittedTree) — NOT the dirty working tree, so a
 //     drift-excluded test failure surfaces here exactly as it would in CI.
 //     Since #3315 this is the SCOPED form whenever the stage's Go scope files
-//     yield a package set (verifyScopePackages): a fast pre-pass restricted to
-//     the touched packages, which is what makes iterations 2..N of a long fix
-//     loop cheap. It is NOT the authority — 2b is;
+//     yield a package set (verifyScopePackages) AND the pre-pass applies: a
+//     fast pre-pass restricted to the touched packages, which is what makes
+//     iterations 2..N of a long fix loop cheap. It is NOT the authority — 2b
+//     is. Since #5693 the pre-pass is skipped on the FIRST iteration under the
+//     auto default (FISHHAWK_GATE_SCOPED_PREPASS, scopedPrepassApplies: until a
+//     fix agent re-invoke has run, every in-place re-run included): that
+//     iteration runs the FULL form ONCE, as the deciding verify carrying the
+//     fresh #4229 absorb nonce, and 2b is skipped. always restores the pre-pass
+//     on every iteration; never skips it on every iteration;
 //
 //     2b. on a SCOPED pass, immediately re-verifies the SAME committed SHA with
 //     the FULL form and adopts its outcome and output. A passing iteration
@@ -6064,7 +6082,7 @@ func verifyFailureExcerpt(out string) string {
 //     form's, and a break in a package the scope did not name cannot slip
 //     past the gate — the one exception is step 7's outside-only absorb
 //     (#4229). An EMPTY package set skips the pre-pass and runs the full
-//     form exactly once, as before #3315;
+//     form exactly once, as before #3315 (no absorb nonce);
 //
 //  3. on PASS: undoes the throwaway commit (git reset --soft HEAD~1, which
 //     leaves the converged working-tree edits + index intact) so the real
@@ -6092,9 +6110,10 @@ func verifyFailureExcerpt(out string) string {
 //     the iteration. Helpers and the relation rules live in verifyfailures.go.
 //
 //  7. OUTSIDE-ONLY FLAKE ABSORPTION at exhaustion (#4229, ruling (b)): when the
-//     deciding verify is the (c2) full form and every failing package lies
+//     deciding verify is a full form — the (c2) re-verify or the #5693 direct
+//     first-iteration full verify — and every failing package lies
 //     outside the change (plan scope AND scripts/test's attested changed
-//     dirs), the attest — gated by a fresh per-(c2) nonce — reports passing
+//     dirs), the attest — gated by that full form's fresh nonce — reports passing
 //     patch coverage and TEST-class module failures, and no absorbed test or
 //     package failed earlier in this pass, the iteration is repeated ONCE
 //     (`iter--; continue`, once per runner pass): re-stage, re-commit, refuse
@@ -6174,10 +6193,12 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 	}
 
 	// Derive the scope path set and the scoped-verify package set (#3315)
-	// from cfg.scopeFiles. A non-empty package set makes every ITERATION
-	// verify the touched packages only; the iteration that passes then
-	// re-verifies the same committed SHA with the FULL form before the loop
-	// may report success. An EMPTY set (no Go scope files, or an undecodable
+	// from cfg.scopeFiles. A non-empty package set makes every iteration the
+	// pre-pass applies to (scopedPrepassApplies, #5693: under auto, a verify-fix
+	// iteration only) verify the touched packages first; the iteration that
+	// passes then re-verifies the same committed SHA with the FULL form before
+	// the loop may report success. An iteration the pre-pass skips runs the
+	// full form once, as the deciding verify. An EMPTY set (no Go scope files, or an undecodable
 	// path) skips the pre-pass entirely, so a non-Go change pays exactly ONE
 	// full verify per iteration — what it paid before #3315.
 	//
@@ -6235,7 +6256,7 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 		refused         bool   // a gate-isolation refusal (ADR-063 / #2134) → category C, no fix re-invoke
 		unavailable     bool   // a host-caused container pre-exec failure (#3448) → category C, no fix re-invoke
 		timedOut        bool   // the runner's own deadline killed the LAST verify (#3383) → category C, no absorb, no fix re-invoke
-		form            string // the verify form of the deciding (last) verify run: scoped, or full after the (c2) re-verify
+		form            string // the verify form of the deciding (last) verify run: scoped, or full after the (c2) re-verify or a #5693 direct full verify
 		flakeRetried    bool   // once-per-stage testcontainers infra-flake absorb (#972) already spent
 		autoformatted   bool   // once-per-stage gofmt/goimports auto-format absorb (#3316) already spent
 		lockContended   bool   // the LAST verify exited 73 (gateLockRefused) and no re-run remains (#3948, #4022) → category C, no fix re-invoke
@@ -6258,7 +6279,7 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 		outsideFailures  verifyFailures // the reproduced failure, for the category-C reason
 
 		// Outside-only flake absorption at exhaustion (#4229, verifyabsorb.go).
-		decidingNonce    string           // the absorb nonce injected into the deciding (c2) full verify; "" for any other verify
+		decidingNonce    string           // the absorb nonce injected into the deciding full verify — (c2), or the #5693 direct first-iteration full form; "" for any other verify
 		failureHistory   []verifyFailures // every FAILED verify of this pass, for the recurred refusal
 		flakeAbsorbSpent bool             // the once-per-pass absorb was already admitted
 		absorbPending    *flakeAbsorbPlan // the admitted absorb the NEXT iteration re-runs, scoped
@@ -6361,9 +6382,10 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 		fixedSinceVerify = false
 
 		// The iteration's CHANGE IDENTITY (#3665), computed ONCE here against
-		// the throwaway commit's own parent and stamped onto BOTH verify_run
-		// events this iteration appends: the (c) scoped run and the (c2) full
-		// re-verify gate the SAME commit, so they share one id. Best-effort —
+		// the throwaway commit's own parent and stamped onto EVERY verify_run
+		// event this iteration appends: the (c) scoped run and the (c2) full
+		// re-verify gate the SAME commit, so they share one id (a #5693 direct
+		// full verify is the iteration's only one). Best-effort —
 		// an empty id leaves each payload byte-identical.
 		changeID := gitPatchIDForCommit(ctx, repoDir, headSHA)
 
@@ -6386,6 +6408,7 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 		)
 		decidingNonce = ""
 		sliceEligible := false
+		prepassRan := false // this iteration ran the #3315 scoped pre-pass, so (c2) decides
 		if absorbing != nil {
 			// The absorb re-run (step 7): SCOPED to the outside packages
 			// only — no host-load sample, no (c2), not counted in attempts,
@@ -6432,16 +6455,44 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 				}
 				logVerifyFormOutcome(logSink, *cfg, iter+1, form, outcome)
 			} else {
-				// (c) Verify against the committed tree. With a scope set in force this
-				// is the SCOPED form — a fast pre-pass over the touched packages, NOT
-				// the authority.
-				form = verifyFormName(scopePkgs)
-				res.Events = append(res.Events, hostProbe.sample(ctx)...)
-				ev, out, outcome, disp = runVerifyCommittedTree(ctx, cfg.verifyCmd, repoDir, headSHA, timeout, scopePkgs)
-				res.Events = append(res.Events, stampVerifyRunChangeID(ev, changeID))
-				attempts++
-				lastOutput = out
-				logVerifyFormOutcome(logSink, *cfg, iter+1, form, outcome)
+				// (c) Verify against the committed tree. Three arms:
+				//
+				//   - an EMPTY package set: the full form once, no nonce (as
+				//     before #3315; never an absorb candidate);
+				//   - the scoped pre-pass applies (scopedPrepassApplies, #5693:
+				//     always, or auto on a verify-fix iteration): the SCOPED form
+				//     — a fast pre-pass over the touched packages, NOT the
+				//     authority; (c2) below decides;
+				//   - otherwise (auto's first iteration and its in-place re-runs,
+				//     or never): the FULL form directly, exactly as (c2) runs it.
+				//     It is the deciding verify and carries the fresh #4229 absorb
+				//     nonce; (c2) is skipped.
+				prepassRan = len(scopePkgs) > 0 && scopedPrepassApplies(cfg.scopedPrepass, reinvoked)
+				switch {
+				case len(scopePkgs) == 0 || prepassRan:
+					form = verifyFormName(scopePkgs)
+					res.Events = append(res.Events, hostProbe.sample(ctx)...)
+					ev, out, outcome, disp = runVerifyCommittedTree(ctx, cfg.verifyCmd, repoDir, headSHA, timeout, scopePkgs)
+					res.Events = append(res.Events, stampVerifyRunChangeID(ev, changeID))
+					attempts++
+					lastOutput = out
+					logVerifyFormOutcome(logSink, *cfg, iter+1, form, outcome)
+				default:
+					logVerifyScopedPrepassSkipped(logSink, *cfg, iter+1, cfg.scopedPrepass)
+					form = verifyFormFull
+					res.Events = append(res.Events, hostProbe.sample(ctx)...)
+					nonce := newVerifyAbsorbNonce()
+					var nonceEnv []string
+					if nonce != "" {
+						nonceEnv = []string{verifyAbsorbNonceEnvVar + "=" + nonce}
+					}
+					ev, out, outcome, disp = runVerifyCommittedTreeEnv(ctx, cfg.verifyCmd, repoDir, headSHA, timeout, nil, nonceEnv...)
+					res.Events = append(res.Events, stampVerifyRunChangeID(ev, changeID))
+					attempts++
+					lastOutput = out
+					decidingNonce = nonce // #5693: the first-iteration full form is the deciding verify
+					logVerifyFormOutcome(logSink, *cfg, iter+1, verifyFormFull, outcome)
+				}
 			}
 		}
 
@@ -6466,17 +6517,21 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 		//
 		// It runs only for outcome=="passed": a tolerant infra "skipped" is not
 		// a pass, and re-running the full form over gate plumbing that just
-		// failed would buy nothing. The empty-set case never enters here at all
-		// — the scoped call above WAS the full form, so re-running it would
-		// double every iteration's cost for no added coverage.
+		// failed would buy nothing. It runs only when (c) ran the scoped
+		// pre-pass (prepassRan, which implies a non-empty package set): the
+		// empty-set case and the #5693 direct full form never enter here — the
+		// call above WAS the full form, so re-running it would double the
+		// iteration's cost for no added coverage.
 		//
-		// Each (c2) run carries a FRESH absorb nonce (#4229): scripts/test
-		// prints its attest only with it, and only this full form can decide
-		// an absorb at exhaustion. Any other verify leaves decidingNonce "".
+		// Each deciding full form carries a FRESH absorb nonce (#4229): this
+		// (c2) run, or the #5693 direct first-iteration full verify in (c).
+		// scripts/test prints its attest only with it, and only that full form
+		// can decide an absorb at exhaustion. Any other verify (the scoped
+		// pre-pass, the empty-set full form) leaves decidingNonce "".
 		//
 		// A slice-gate deciding verify (#5498) skips (c2): it IS the deciding
 		// verify, and its tree is the #960 verified tree.
-		if absorbing == nil && !sliceEligible && len(scopePkgs) > 0 && outcome == "passed" {
+		if absorbing == nil && !sliceEligible && prepassRan && outcome == "passed" {
 			form = verifyFormFull
 			res.Events = append(res.Events, hostProbe.sample(ctx)...)
 			nonce := newVerifyAbsorbNonce()
