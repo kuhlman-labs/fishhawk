@@ -781,3 +781,58 @@ func TestPathFor(t *testing.T) {
 		}
 	}
 }
+
+// TestReconcileRows_SharedFixture pins ReconcileRows to the shared golden
+// testdata/wire/acceptance_replay_coverage.json, which the backend's
+// TestReconcileReplayCoverage_SharedFixture reads too (#5115): every list
+// exactly (order included), the unattributed count, and Complete().
+func TestReconcileRows_SharedFixture(t *testing.T) {
+	path := filepath.Join("..", "..", "..", "testdata", "wire", "acceptance_replay_coverage.json")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read shared wire golden %s: %v", path, err)
+	}
+	var doc struct {
+		Cases []struct {
+			Name                    string   `json:"name"`
+			ServedCount             int      `json:"served_count"`
+			Served                  []string `json:"served"`
+			RowIDs                  []string `json:"row_ids"`
+			Unreported              []string `json:"unreported"`
+			Duplicated              []string `json:"duplicated"`
+			Unexpected              []string `json:"unexpected"`
+			UnattributedServedCount int      `json:"unattributed_served_count"`
+			Complete                bool     `json:"complete"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(b, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Cases) == 0 {
+		t.Fatal("shared golden has no cases")
+	}
+	for _, tc := range doc.Cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			set := ReplaySet{Served: tc.ServedCount}
+			for _, id := range tc.Served {
+				set.Scenarios = append(set.Scenarios, ReplayedScenario{ScenarioID: id})
+			}
+			got := ReconcileRows(set, tc.RowIDs)
+			if !reflect.DeepEqual(got.Unreported, tc.Unreported) {
+				t.Errorf("Unreported = %#v, want %#v", got.Unreported, tc.Unreported)
+			}
+			if !reflect.DeepEqual(got.Duplicated, tc.Duplicated) {
+				t.Errorf("Duplicated = %#v, want %#v", got.Duplicated, tc.Duplicated)
+			}
+			if !reflect.DeepEqual(got.Unexpected, tc.Unexpected) {
+				t.Errorf("Unexpected = %#v, want %#v", got.Unexpected, tc.Unexpected)
+			}
+			if got.Unattributed != tc.UnattributedServedCount {
+				t.Errorf("Unattributed = %d, want %d", got.Unattributed, tc.UnattributedServedCount)
+			}
+			if got.Complete() != tc.Complete {
+				t.Errorf("Complete() = %v, want %v", got.Complete(), tc.Complete)
+			}
+		})
+	}
+}

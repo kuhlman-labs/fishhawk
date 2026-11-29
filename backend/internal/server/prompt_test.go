@@ -397,6 +397,11 @@ const capableRunnerCapabilities = capabilityPushResume + "," + capabilityMergeCa
 // reviewObligationRunnerCapabilities is the header value a current runner sends.
 const reviewObligationRunnerCapabilities = capableRunnerCapabilities + "," + capabilityReviewObligationResume
 
+// trainRunnerCapabilities is the header value a runner carrying the ADR-150 D3
+// train candidate pass (#5647) sends: every token in the runner's append-only
+// order, the sixth being capabilityMergeCandidateTrainVerify.
+const trainRunnerCapabilities = reviewObligationRunnerCapabilities + "," + capabilityMergeCandidateTrainVerify
+
 // promptRenderRequest exercises the unsigned /prompt-render preview endpoint,
 // the sibling surface of promptRequest's signed /prompt dispatch endpoint.
 func promptRenderRequest(t *testing.T, s *Server, stageID uuid.UUID) *httptest.ResponseRecorder {
@@ -15198,6 +15203,8 @@ func TestResumeKindWireValues(t *testing.T) {
 		{capableRunnerCapabilities, "push-resume,merge-candidate-verify,child-push-resume,reverify-resume", "capableRunnerCapabilities"},
 		{capabilityReviewObligationResume, "review-obligation-resume", "capabilityReviewObligationResume"},
 		{reviewObligationRunnerCapabilities, "push-resume,merge-candidate-verify,child-push-resume,reverify-resume,review-obligation-resume", "reviewObligationRunnerCapabilities"},
+		{capabilityMergeCandidateTrainVerify, "merge-candidate-train-verify", "capabilityMergeCandidateTrainVerify"},
+		{trainRunnerCapabilities, "push-resume,merge-candidate-verify,child-push-resume,reverify-resume,review-obligation-resume,merge-candidate-train-verify", "trainRunnerCapabilities"},
 		{CategoryPushResumeCheckpoint, "push_resume_checkpoint", "CategoryPushResumeCheckpoint"},
 		{CategoryVerifyResumeCheckpoint, "verify_resume_checkpoint", "CategoryVerifyResumeCheckpoint"},
 		{CategoryReviewObligationCheckpoint, "review_obligation_checkpoint", "CategoryReviewObligationCheckpoint"},

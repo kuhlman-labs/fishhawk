@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -9697,6 +9698,86 @@ func TestRun_Fixup_NoChanges_NetNewStash_FailsCategoryB(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), `"event":"fixup_work_stranded"`) || !strings.Contains(stderr.String(), "ff5b54fd") {
 		t.Errorf("fixup_work_stranded log must name the stash sha:\n%s", stderr.String())
+	}
+}
+
+// fixupLineageStash is the M11/M12 net-new stash entry: it carries a first
+// parent, so probe 1 attributes it by lineage (#4786).
+var fixupLineageStash = stashEntry{SHA: "ff5b54fddeadbeef00000000000000000000cafe", Subject: "WIP on fishhawk/run", Parent: "5ec0bd0000000000000000000000000000000001"}
+
+// M11 (#4786): run() threads the checkoutFixupBase tip into probe 1 as the
+// lineage anchor. The recording ancestry fake answers true ONLY for the
+// checkout tip ("fixup-branch-tip-sha") against the entry's parent; the base
+// tip read after the agent is a different SHA. The entry is attributed, so
+// run() fails {failed, B}. Counterfactual: delete `cfg.fixupCheckoutTipSHA =
+// tipSHA` → only the base-tip anchor is left, the entry is foreign, and run()
+// reports fixup_no_changes → RED.
+func TestRun_Fixup_NoChanges_StashOwnershipAnchorsOnCheckoutTip(t *testing.T) {
+	implementEnv(t, "kuhlman-labs/fishhawk", "main")
+	withFakeInvoker(t, &fakeInvoker{canned: agent.Result{OK: true}})
+	fu := newFakeUploader(t)
+	fu.promptResp = fixupLandingPrompt()
+	withFakeUploader(t, fu)
+	fp := &fakePusher{result: &gitops.CommitAndPushResult{NoChanges: true, BaseSHA: "base"}}
+	withFakeGitOps(t, fp, &fakePROpener{})
+	withFakeFixupStashList(t, []stashEntry{fixupLineageStash}, nil)
+	withStrandedBaseTip(t, "postagentbase000000000000000000000000000")
+	var calls [][2]string
+	withStrandedAncestry(t, func(_ context.Context, _, ancestor, descendant string) (bool, error) {
+		calls = append(calls, [2]string{ancestor, descendant})
+		return ancestor == "fixup-branch-tip-sha" && descendant == fixupLineageStash.Parent, nil
+	})
+
+	var stderr strings.Builder
+	if got := runFixupLanding(t, &stderr); got != exitFailure {
+		t.Fatalf("run = %d, want exitFailure:\n%s", got, stderr.String())
+	}
+	if fu.gotPRArgs == nil || fu.gotPRArgs.Outcome != "failed" || fu.gotPRArgs.Category != "B" {
+		t.Fatalf("report = %+v, want {failed, B}", fu.gotPRArgs)
+	}
+	if !strings.Contains(stderr.String(), `"event":"fixup_work_stranded"`) || !strings.Contains(stderr.String(), "ff5b54fd") {
+		t.Errorf("fixup_work_stranded log must name the stash sha:\n%s", stderr.String())
+	}
+	if strings.Contains(stderr.String(), `"event":"fixup_stash_foreign_ignored"`) {
+		t.Errorf("an attributed entry must not be logged as foreign:\n%s", stderr.String())
+	}
+	if !slices.Contains(calls, [2]string{"fixup-branch-tip-sha", fixupLineageStash.Parent}) {
+		t.Errorf("the checkout tip must be probed as the entry's anchor, got calls %v", calls)
+	}
+}
+
+// M12 (#4786): the same fixture, with an ancestry fake that answers false for
+// every anchor. The entry was made in another worktree, so run() reports
+// fixup_no_changes, logs one fixup_stash_foreign_ignored event naming the stash
+// SHA, its parent and the anchors, and never logs fixup_work_stranded.
+// Counterfactual: replace the stashOwnedByStage call with `true, nil` → the
+// entry strands the pass → RED.
+func TestRun_Fixup_NoChanges_ForeignStashReportsNoChanges(t *testing.T) {
+	implementEnv(t, "kuhlman-labs/fishhawk", "main")
+	withFakeInvoker(t, &fakeInvoker{canned: agent.Result{OK: true}})
+	fu := newFakeUploader(t)
+	fu.promptResp = fixupLandingPrompt()
+	withFakeUploader(t, fu)
+	fp := &fakePusher{result: &gitops.CommitAndPushResult{NoChanges: true, BaseSHA: "base"}}
+	withFakeGitOps(t, fp, &fakePROpener{})
+	withFakeFixupStashList(t, []stashEntry{fixupLineageStash}, nil)
+	withStrandedBaseTip(t, "postagentbase000000000000000000000000000")
+	withStrandedAncestry(t, func(context.Context, string, string, string) (bool, error) { return false, nil })
+
+	var stderr strings.Builder
+	if got := runFixupLanding(t, &stderr); got != exitOK {
+		t.Fatalf("run = %d, want exitOK:\n%s", got, stderr.String())
+	}
+	if fu.gotPRArgs == nil || fu.gotPRArgs.Outcome != "fixup_no_changes" {
+		t.Fatalf("report = %+v, want fixup_no_changes", fu.gotPRArgs)
+	}
+	if strings.Contains(stderr.String(), `"event":"fixup_work_stranded"`) {
+		t.Errorf("a foreign entry must not strand the pass:\n%s", stderr.String())
+	}
+	want := `{"event":"fixup_stash_foreign_ignored","run_id":"11111111-2222-3333-4444-555555555555","stage_id":"22222222-3333-4444-5555-666666666666","stash_sha":"` +
+		fixupLineageStash.SHA + `","parent_sha":"` + fixupLineageStash.Parent + `","anchors":["fixup-branch-tip-sha"]}`
+	if got := strings.Count(stderr.String(), `"event":"fixup_stash_foreign_ignored"`); got != 1 || !strings.Contains(stderr.String(), want) {
+		t.Errorf("want exactly one fixup_stash_foreign_ignored event %s, got %d:\n%s", want, got, stderr.String())
 	}
 }
 

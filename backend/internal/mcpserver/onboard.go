@@ -41,7 +41,7 @@ type DoctorOutput struct {
 	Report            OnboardingReadinessReport `json:"report"`
 	RunnerCredentials *runnerCredentialsRung    `json:"runner_credentials,omitempty" jsonschema:"computed LOCALLY by this MCP server about its OWN process environment (NOT served by fishhawkd): whether the RUNNER-held GitLab push credential a local runner would inherit is present; reports PRESENCE only and says nothing about a gitlab_ci runner"`
 	HostLabel         *hostLabelRung            `json:"host_label,omitempty" jsonschema:"computed LOCALLY by this MCP server (NOT served by fishhawkd): the host label this process sends on the host-dispatch marker, which keys the default local-implement:<label> concurrency group, and which rung of the resolution ladder answered it"`
-	HostCapacity      *hostCapacityRung         `json:"host_capacity,omitempty" jsonschema:"computed LOCALLY by this MCP server (NOT served by fishhawkd): the host capacity this process declares on the host-dispatch marker, sizing the host:<label>:capacity group every host-dispatched agent stage holds one slot of, and whether it came from FISHHAWK_HOST_CAPACITY, the default 3, or an invalid value that fails every marker closed"`
+	HostCapacity      *hostCapacityRung         `json:"host_capacity,omitempty" jsonschema:"computed LOCALLY by this MCP server (NOT served by fishhawkd): the host capacity this process declares on the host-dispatch marker, sizing the host:<label>:capacity group every host-dispatched agent stage holds one slot of (fishhawkd review rounds and specialist jobs hold no host capacity slot), and whether it came from FISHHAWK_HOST_CAPACITY, the default 3, or an invalid value that fails every marker closed"`
 	// Credential and ModelCredential (#5227) are the third and fourth
 	// locally-computed siblings, under the same provenance rule. Both are
 	// HOST-LOCAL: they run only when Config.LocalHostRungs is set and the
@@ -848,8 +848,12 @@ MCP server about its own process and NOT served by fishhawkd:
               account as this process.
   - host_capacity — the capacity of the host capacity group capacity_group
               (host:<label>:capacity), which every host-dispatched agent stage
-              (plan, implement, acceptance, review, a verify pass) holds one
-              slot of. source is env (FISHHAWK_HOST_CAPACITY is an integer in
+              (plan, implement, acceptance, a host-dispatched agent review
+              stage, a verify pass) holds one slot of. fishhawkd's own review
+              rounds and specialist jobs hold no host capacity slot (Captain
+              ruling, #5618), so capacity bounds host-dispatched stages, not
+              every agent session on the host. source is env
+              (FISHHAWK_HOST_CAPACITY is an integer in
               1..64, sent as the marker's capacity for each request) | default
               (unset: nothing is sent and the server uses 3) | invalid (any
               other value, including set-but-empty: every host-dispatch marker

@@ -2374,16 +2374,41 @@ func TestDoctor_HostCapacityRung(t *testing.T) {
 }
 
 // TestDoctorToolDescription_DescribesHostCapacity: the wire-visible
-// description documents the rung, the variable, its three sources and the
-// per-process consequence.
+// description documents the rung, the variable, its three sources, the
+// per-process consequence, and what holds no capacity slot (#5618).
 func TestDoctorToolDescription_DescribesHostCapacity(t *testing.T) {
 	desc := strings.Join(strings.Fields(registeredToolDescription(t, "fishhawk_doctor")), " ")
 	for _, want := range []string{
 		"host_capacity —", hostCapacityEnv, "host:<label>:capacity", "env (", "default (", "invalid (",
 		"uses 3", "same value in every process", "reads it lazily",
+		// #5618: "review" is the host-dispatched STAGE, and the negative
+		// clause plus its consequence are pinned whole, not as bare words.
+		"(plan, implement, acceptance, a host-dispatched agent review stage, a verify pass) holds one slot of",
+		"fishhawkd's own review rounds and specialist jobs hold no host capacity slot",
+		"capacity bounds host-dispatched stages, not every agent session on the host",
 	} {
 		if !strings.Contains(desc, want) {
 			t.Errorf("fishhawk_doctor description lacks %q", want)
+		}
+	}
+}
+
+// TestDoctorOutput_HostCapacitySchemaNamesUncountedWork: the
+// DoctorOutput.HostCapacity schema text says fishhawkd review rounds and
+// specialist jobs hold no slot (#5618), both in the jsonschema tag and in the
+// registered tool's output schema as ListTools serves it.
+func TestDoctorOutput_HostCapacitySchemaNamesUncountedWork(t *testing.T) {
+	const want = "fishhawkd review rounds and specialist jobs hold no host capacity slot"
+	field, ok := reflect.TypeOf(DoctorOutput{}).FieldByName("HostCapacity")
+	if !ok {
+		t.Fatal("DoctorOutput has no HostCapacity field")
+	}
+	for source, desc := range map[string]string{
+		"jsonschema tag":          field.Tag.Get("jsonschema"),
+		"ListTools output schema": toolOutputSchemaPropertyDescription(t, "fishhawk_doctor", "host_capacity"),
+	} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("host_capacity %s = %q, want it to contain %q", source, desc, want)
 		}
 	}
 }

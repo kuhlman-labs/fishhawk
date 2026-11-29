@@ -1,0 +1,14 @@
+id: scenario:issue-5115/verdict-without-replay-still-records-null
+statement: A verdict that carries no replay object still records replay as an explicit null on acceptance_outcome_recorded, with no coverage keys anywhere on the outcome.
+verify_hint: 'On a freshly materialized acceptance-dispatched run, ship a signed passed verdict with rows run-readable and stages-listed only and no replay object. GET /v0/runs/{run_id}/audit: acceptance_outcome_recorded.replay is null and the payload has no coverage_mismatch key.'
+steps: On a freshly materialized acceptance-dispatched fixture, signed via /v0/dev/sign and POSTed to /v0/runs/{run}/acceptance?stage_id={acceptance} a passed verdict with rows run-readable and stages-listed only and no replay object (201). Then GET /v0/runs/{run}/audit?category=acceptance_outcome_recorded and searched the serialized payload for 'coverage'.
+assertions:
+    expected: replay null and no coverage_mismatch key
+    observed_at_record: 'run ec42820e-…: replay null; no ''coverage'' substring anywhere in the payload; verdict passed, criteria_total 2'
+    repro_handle: python3 -I /tmp/fhv/s/ship.py noreplay
+origin:
+    issue: 5115
+    pr: 5678
+    run_id: 587d9fc4-7780-4fc3-ba96-427cae2a279e
+    head_sha: 8a6b1482edbd8e7400a70aaf122683534aa239b9
+    recorded_at: 2026-11-28T21:40:23Z
