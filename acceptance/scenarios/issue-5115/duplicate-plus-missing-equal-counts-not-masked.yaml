@@ -1,0 +1,14 @@
+id: scenario:issue-5115/duplicate-plus-missing-equal-counts-not-masked
+statement: When a verdict serving two scenarios reports one scenario twice and omits the other, so the reported scenario row count equals the served count, the persisted replay block names the repeated id in scenarios_duplicated and the omitted id in scenarios_unreported, and carries coverage_mismatch true. The equal aggregate counts do not hide the gap.
+verify_hint: 'On a freshly materialized acceptance-dispatched run, ship the same signed verdict shape with scenario rows scenario:issue-5115/a passed twice and no row for b, served 2 with scenarios [a, b]. GET /v0/runs/{run_id}/audit: acceptance_outcome_recorded.replay has scenarios_passed 2 (equal to served), scenarios_duplicated == [scenario:issue-5115/a], scenarios_unreported == [scenario:issue-5115/b], coverage_mismatch true and served_mismatch false.'
+steps: On a freshly materialized acceptance-dispatched fixture (POST /v0/dev/fixtures {"scenario":"acceptance-dispatched"}), minted a signing key and signed (via /v0/dev/sign) a passed verdict. Its criteria were run-readable passed, stages-listed passed, and scenario:issue-5115/a passed twice, with no row for b. Replay was {cap 25, corpus_size 2, served 2, sampled_out 0, retired_excluded 0, seed <run_id>, scenarios [a, b] with origin_issue 5115, origin_run_id and path}. POSTed it to /v0/runs/{run}/acceptance?stage_id={acceptance} (201), then GET /v0/runs/{run}/audit?category=acceptance_outcome_recorded.
+assertions:
+    expected: scenarios_passed 2, duplicated [a], unreported [b], coverage_mismatch true, served_mismatch false
+    observed_at_record: 'run 7dcfbb05-…: scenarios_passed 2 (equal to served), scenarios_duplicated [scenario:issue-5115/a], scenarios_unreported [scenario:issue-5115/b], coverage_mismatch true, served_mismatch false'
+    repro_handle: python3 -I /tmp/fhv/s/ship.py dup
+origin:
+    issue: 5115
+    pr: 5678
+    run_id: 587d9fc4-7780-4fc3-ba96-427cae2a279e
+    head_sha: 8a6b1482edbd8e7400a70aaf122683534aa239b9
+    recorded_at: 2026-11-28T21:40:23Z

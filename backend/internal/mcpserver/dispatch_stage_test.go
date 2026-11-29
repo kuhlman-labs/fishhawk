@@ -3120,14 +3120,17 @@ func TestDispatchStage_UnresolvedDefaultBranch_RefusesBeforeMarker(t *testing.T)
 // concurrency sentences, which supersede #5214 rule 11: every host-dispatched
 // stage holds a host capacity slot, review stages included, an earlier queued
 // stage reserves a capacity slot only while it is capacity-bound (A4), the
-// capacity-3 example, and that every host-spawn verb queues (#3969). It also
-// pins that the old "only implement is grouped" sentences, the #3969 interim
-// and A2's withdrawn reservation reading are gone.
+// capacity-3 example, that every host-spawn verb queues (#3969), and A5's
+// governing order (this process's FISHHAWK_HOST_CAPACITY is sent but ignored;
+// the dispatcher declaration, else fishhawkd's default, else 3). It also pins
+// that the old "only implement is grouped" sentences, the #3969 interim, A2's
+// withdrawn reservation reading and the per-request sizing claim are gone.
 func TestDispatchStage_Description_HostCapacity(t *testing.T) {
 	desc := strings.Join(strings.Fields(listToolDescriptions(t)["fishhawk_dispatch_stage"]), " ")
 	for _, want := range []string{
 		"every host-dispatched plan, implement, acceptance and verify pass holds one slot of host:<host>:capacity",
-		"default 3; FISHHAWK_HOST_CAPACITY",
+		"The server governs the capacity (ADR-094 A5): this process's FISHHAWK_HOST_CAPACITY is sent but ignored for admission; the host dispatcher's fresh heartbeat declaration governs, else fishhawkd's --default-host-capacity, else 3",
+		"a dispatcher-declared host_implement_limit caps it, never raising it",
 		"so do agent review stages and any other agent-executed host-dispatched stage",
 		"ADR-094 D6 (#4242)",
 		"An implement also holds local-implement:<host>",
@@ -3158,6 +3161,10 @@ func TestDispatchStage_Description_HostCapacity(t *testing.T) {
 		"two holding implements plus one queued implement fill capacity",
 		"each earlier queued stage reserves one slot",
 		"holders plus earlier reservations fill capacity",
+		// Withdrawn by ADR-094 A5: the request value no longer sizes
+		// admission.
+		"process's environment sets it",
+		"sent per request",
 	} {
 		if strings.Contains(desc, gone) {
 			t.Errorf("fishhawk_dispatch_stage description still says %q", gone)

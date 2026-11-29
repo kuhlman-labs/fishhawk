@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -31,27 +32,45 @@ import (
 //   - the persisted 0600 ledger in a 0700, owner-checked, flock-locked state dir
 //     (daily spawn count, in-flight set, the once-per-marker-epoch stale
 //     re-spawn counter);
-//   - the caps (max in-flight, per tick, and an opt-in per-UTC-day cap) and the
-//     pause file, checked by the hostDispatchGate the core calls last before any
-//     POST;
+//   - the caps (an optional dispatcher share, per tick, and an opt-in
+//     per-UTC-day cap) and the pause file, checked by the hostDispatchGate the
+//     core calls last before any POST;
+//   - the host declaration (ADR-104 A3 item 2): a dispatcher that declares
+//     FISHHAWK_HOST_CAPACITY or FISHHAWK_HOST_IMPLEMENT_LIMIT POSTs no marker
+//     until one heartbeat acknowledgement retained the declaration;
 //   - deterministic candidate order, cancel reaping and the status file.
 //
 // A 409 concurrency_slot_queued leaves a stage parked; the next tick re-POSTs
 // it first. A re-POST within the server's QueueTTL keeps the queue row's
 // enqueued_at (backend/internal/concurrency/README.md, the queue record
 // ADR-094 as amended by ADR-100 and ADR-115), which is why the interval is
-// capped at hostDispatchMaxInterval. A tick that cannot re-POST a queued stage
-// lets its row go stale and forgoes its FIFO position: the stage could not be
-// admitted at that moment anyway.
+// capped at HostDispatchMaxInterval, half the QueueTTL (ADR-104 A3 item 3).
+// The bound is on the interval, not on a tick's duration: a slow tick can
+// still push a re-POST past the TTL. Re-POSTs that refresh this process's
+// queued runs are not charged to the per-tick cap, which bounds only NEW
+// candidates. A tick that cannot re-POST a queued stage lets its row go stale
+// and forgoes its FIFO position: the stage could not be admitted at that
+// moment anyway.
 
-// Loop defaults. Max in-flight 2 is ADR-104 Q6; the rest are this delivery's
-// documented choices. There is no daily-cap default: ADR-104 amendment A1
+// hostDispatchQueueTTL mirrors concurrency.QueueTTL: a copy, so the production
+// MCP package gains no import edge onto the store package (as hostcapacity.go's
+// constants are). TestQueueTTLParity pins it to the original.
+const hostDispatchQueueTTL = 60 * time.Second
+
+// HostDispatchMaxInterval is the largest tick interval a dispatcher accepts:
+// half the server's queue TTL (ADR-104 A3 item 3), so a queued stage is
+// normally re-POSTed twice per TTL. `fishhawk-mcp host-dispatch --interval`
+// enforces the same bound.
+const HostDispatchMaxInterval = hostDispatchQueueTTL / 2
+
+// Loop defaults: this delivery's documented choices. There is no dispatcher
+// share default: ADR-104 A3 item 1 made --max-in-flight optional, and a
+// MaxInFlight of 0 means no separate bound (the server-sized host capacity
+// bounds the host). There is no daily-cap default either: ADR-104 amendment A1
 // removed it, and a DailyCap of 0 means no daily cap.
 const (
-	hostDispatchDefaultInterval    = 30 * time.Second
-	hostDispatchMaxInterval        = 45 * time.Second
-	hostDispatchDefaultMaxInFlight = 2
-	hostDispatchDefaultPerTick     = 4
+	hostDispatchDefaultInterval = HostDispatchMaxInterval
+	hostDispatchDefaultPerTick  = 4
 	// hostDispatchStatusStaleTicks: HostDispatcherStatus.State (--status and
 	// the stdio status overlay) reports a dispatcher stale when its last tick,
 	// or a known last completed pass, is older than this many intervals (a
@@ -63,7 +82,7 @@ const (
 	hostDispatchStatusFutureSkew = 60 * time.Second
 	// The reader clamps interval_seconds to [min, max] before computing the
 	// staleness window, so a huge value cannot keep a dead file live. The
-	// dispatcher's own interval is capped at hostDispatchMaxInterval.
+	// dispatcher's own interval is capped at HostDispatchMaxInterval.
 	hostDispatchStatusMinIntervalSeconds = 1
 	hostDispatchStatusMaxIntervalSeconds = 300
 	hostDispatchListPageLimit            = 100
@@ -109,6 +128,11 @@ const (
 	hdStateDirCreateFailure = "state_dir_create_failed"
 )
 
+// hdRefuseDeclarationUnacked is the tick failure of a dispatcher whose host
+// declaration no heartbeat acknowledgement has retained yet (ADR-104 A3 item
+// 2): the tick POSTs no marker and lists no candidates.
+const hdRefuseDeclarationUnacked = "declaration_unacknowledged"
+
 // hostDispatchBenignRefusals are the per-candidate skips that are the normal
 // shape of a tick (an unmarked run, a stage already running) and are not
 // surfaced as the status file's last refusal.
@@ -132,9 +156,11 @@ type HostDispatcherConfig struct {
 	// StateDir holds the ledger, status, pause and lock files (mode 0700,
 	// owned by the current user, never a symlink).
 	StateDir string
-	// Zero values take the defaults (30s, 2, 4, drive_run's liveness
-	// threshold) except DailyCap, where 0 means no daily cap (ADR-104 A1).
-	// Interval above 45s is refused.
+	// Zero values take the defaults (30s, 4, drive_run's liveness threshold)
+	// except MaxInFlight, where 0 means no dispatcher share (the server-sized
+	// host capacity bounds the host, ADR-104 A3 item 1), and DailyCap, where 0
+	// means no daily cap (ADR-104 A1). An Interval above
+	// HostDispatchMaxInterval (half the server's QueueTTL) is refused.
 	Interval    time.Duration
 	MaxInFlight int
 	PerTickCap  int
@@ -162,8 +188,8 @@ type hostDispatchRunRefusal struct {
 }
 
 // hostDispatchTickFailure is the failing early return of the latest tick
-// (state_dir_lock_lost, ledger_read_failed, ledger_write_failed or
-// list_runs_failed). Every tick start resets it, so it names the CURRENT tick.
+// (state_dir_lock_lost, ledger_read_failed, ledger_write_failed,
+// declaration_unacknowledged or list_runs_failed). Every tick start resets it, so it names the CURRENT tick.
 type hostDispatchTickFailure struct {
 	Code string    `json:"code"`
 	At   time.Time `json:"at"`
@@ -361,16 +387,18 @@ func SetHostDispatcherPaused(stateDir string, paused bool) error {
 // RunHostDispatcher runs the dispatcher until ctx is cancelled. It ticks once
 // immediately and then every Interval; a cancel finishes the in-flight tick
 // before returning. It returns an error when the configuration, an invalid
-// FISHHAWK_HOST_CAPACITY (#4241) or the state dir is refused at start, when
-// another dispatcher holds the state-dir lock, or when the lock file is
-// replaced underneath it. The capacity check runs before the state dir is
-// touched, so a refused start creates and locks nothing.
+// FISHHAWK_HOST_CAPACITY (#4241) or FISHHAWK_HOST_IMPLEMENT_LIMIT (ADR-104
+// A3) or the state dir is refused at start, when another dispatcher holds the
+// state-dir lock, or when the lock file is replaced underneath it. The
+// declaration check runs before the state dir is touched, so a refused start
+// creates and locks nothing.
 func RunHostDispatcher(ctx context.Context, cfg HostDispatcherConfig) error {
 	cfg, err := cfg.withDefaults()
 	if err != nil {
 		return err
 	}
-	if err := ValidateHostCapacityEnv(os.LookupEnv); err != nil {
+	decl, err := resolveHostDeclaration(os.LookupEnv)
+	if err != nil {
 		return fmt.Errorf("host-dispatch refused to start: %w", err)
 	}
 	if err := prepareHostDispatchStateDir(cfg.StateDir, fileOwnerUID); err != nil {
@@ -392,6 +420,10 @@ func RunHostDispatcher(ctx context.Context, cfg HostDispatcherConfig) error {
 		return err
 	}
 	l := newHostDispatchLoop(cfg, r, binary)
+	// The declaration is the startup gate's one source (#5616 C1):
+	// declarationAcked starts false, and declarationGateClosed derives the
+	// gate from the pair, so this assignment alone arms it.
+	l.declaration = decl
 	l.lockHeld = lock.held
 	return l.run(ctx)
 }
@@ -406,12 +438,10 @@ func (cfg HostDispatcherConfig) withDefaults() (HostDispatcherConfig, error) {
 	if cfg.Interval == 0 {
 		cfg.Interval = hostDispatchDefaultInterval
 	}
-	if cfg.Interval < 0 || cfg.Interval > hostDispatchMaxInterval {
-		return cfg, fmt.Errorf("interval %s is outside (0, %s]: a queued stage must be re-POSTed within the server's 60s queue TTL", cfg.Interval, hostDispatchMaxInterval)
+	if cfg.Interval < 0 || cfg.Interval > HostDispatchMaxInterval {
+		return cfg, fmt.Errorf("interval %s is outside (0, %s]: at most half the server's %s queue TTL, so a queued stage is re-POSTed in time", cfg.Interval, HostDispatchMaxInterval, hostDispatchQueueTTL)
 	}
-	if cfg.MaxInFlight == 0 {
-		cfg.MaxInFlight = hostDispatchDefaultMaxInFlight
-	}
+	// MaxInFlight 0 stays 0: no dispatcher share (ADR-104 A3 item 1).
 	if cfg.PerTickCap == 0 {
 		cfg.PerTickCap = hostDispatchDefaultPerTick
 	}
@@ -693,13 +723,35 @@ type hostDispatchLoop struct {
 	// hook run after each publish attempt (nil in production).
 	// heartbeatLastErr is the dedupe key (heartbeatErrKey) of the last logged
 	// publish error and heartbeatLastDropped the last logged dropped_refusals
-	// count, both owned by the publisher goroutine.
+	// count, both owned by the publisher goroutine. hostLabel is the resolved
+	// label this process's markers send (fixed at construction), and
+	// heartbeatLabelWarned the (token label, resolved label) pairs already
+	// warned about (ADR-094 A5 label match), also publisher-owned.
 	heartbeats           chan hostdispatcher.Heartbeat
-	publishHeartbeat     func(ctx context.Context, hb hostdispatcher.Heartbeat) (dropped int, err error)
+	publishHeartbeat     func(ctx context.Context, hb hostdispatcher.Heartbeat) (hostdispatcher.HeartbeatResponse, int, error)
 	heartbeatTimeout     time.Duration
 	heartbeatDelivered   func(hb hostdispatcher.Heartbeat, err error)
 	heartbeatLastErr     string
 	heartbeatLastDropped int
+	hostLabel            string
+	heartbeatLabelWarned map[string]bool
+	// heartbeatLastDroppedDeclaration is the last logged dropped_declaration
+	// (bounded), publisher-owned like heartbeatLastErr. pubMu serialises
+	// publishOnce, which both the publisher goroutine and the tick's startup
+	// gate call, and guards every publisher-owned field. Lock order is l.mu,
+	// then pubMu; the publisher never takes l.mu.
+	heartbeatLastDroppedDeclaration string
+	pubMu                           sync.Mutex
+
+	// declaration is the host declaration the heartbeat sends (ADR-104 A3
+	// item 2), fixed at construction. declarationAcked latches true on the
+	// first heartbeat acknowledgement that retained it and never resets.
+	// declarationGateClosed is the ONLY reading of the pair.
+	// declarationHeldLogged makes the held-markers line log once per episode
+	// (tick-owned, under l.mu).
+	declaration           hostDeclaration
+	declarationAcked      atomic.Bool
+	declarationHeldLogged bool
 	// logMu serialises logf: the tick and the heartbeat publisher both log.
 	logMu sync.Mutex
 }
@@ -707,6 +759,10 @@ type hostDispatchLoop struct {
 // hostDispatchHeartbeatTimeout bounds one heartbeat POST (#5489).
 const hostDispatchHeartbeatTimeout = 5 * time.Second
 
+// newHostDispatchLoop builds the loop with a zero (unconfigured) host
+// declaration, so it has no startup gate (ADR-094 A2 item 1);
+// RunHostDispatcher assigns the resolved declaration, and tests set it
+// directly.
 func newHostDispatchLoop(cfg HostDispatcherConfig, r *runResolver, binary string) *hostDispatchLoop {
 	l := &hostDispatchLoop{
 		cfg:           cfg,
@@ -728,9 +784,11 @@ func newHostDispatchLoop(cfg HostDispatcherConfig, r *runResolver, binary string
 	l.core = newHostDispatcher(r, binary, l, l)
 	l.core.staleAfter = cfg.StaleAfter
 	l.core.now = func() time.Time { return l.now() }
+	l.hostLabel = r.api.hostLabelResolution().Label
+	l.heartbeatLabelWarned = map[string]bool{}
 	l.status = HostDispatcherStatus{
 		PID:             os.Getpid(),
-		Host:            r.api.hostLabelResolution().Label,
+		Host:            l.hostLabel,
 		IntervalSeconds: cfg.Interval.Seconds(),
 		DailyCap:        cfg.DailyCap,
 	}
@@ -855,8 +913,8 @@ func (l *hostDispatchLoop) rollDay() {
 	}
 }
 
-// heartbeatSnapshot builds the server heartbeat (#5489) from l.status and
-// l.runRefusals: memory only, no I/O. The caller holds l.mu. run_refusals are
+// heartbeatSnapshot builds the server heartbeat (#5489) from l.status,
+// l.runRefusals and the host declaration: memory only, no I/O. The caller holds l.mu. run_refusals are
 // sorted newest last_at first, then by run id, and capped at
 // hostdispatcher.MaxRunRefusals. Each entry carries
 // hostDispatchRefusalDisposition's disposition and, on a budget_blocked
@@ -887,6 +945,16 @@ func (l *hostDispatchLoop) heartbeatSnapshot() hostdispatcher.Heartbeat {
 	}
 	if st.LastTickFailure != nil {
 		hb.TickFailureCode = st.LastTickFailure.Code
+	}
+	// The declaration (ADR-104 A3 item 2): each field is a fresh copy, absent
+	// on the wire when unset, and sent independently of the other.
+	if c := l.declaration.Capacity; c != nil {
+		n := *c
+		hb.HostCapacity = &n
+	}
+	if il := l.declaration.ImplementLimit; il != nil {
+		n := *il
+		hb.HostImplementLimit = &n
 	}
 	refs := make([]hostDispatchRunRefusal, 0, len(l.runRefusals))
 	for _, ref := range l.runRefusals {
@@ -955,15 +1023,28 @@ func (l *hostDispatchLoop) startHeartbeatPublisher(ctx context.Context) <-chan s
 	return done
 }
 
-// publishOnce POSTs one snapshot. A failure (transport, a 403 or 404 from an
+// publishOnce POSTs one snapshot and reports whether the acknowledgement
+// retained the snapshot's declaration (heartbeatRetainedDeclaration), latching
+// declarationAcked when it did. A failure (transport, a 403 or 404 from an
 // older server, a 5xx) never fails a tick: it is logged once per distinct
 // heartbeatErrKey, and a success resets the dedupe. A success whose
 // dropped_refusals is non-zero is logged once per distinct count: a dropped
-// entry's run reads live on the server while this dispatcher refuses it.
-func (l *hostDispatchLoop) publishOnce(ctx context.Context, hb hostdispatcher.Heartbeat) {
+// entry's run reads live on the server while this dispatcher refuses it. A
+// success whose dropped_declaration is non-empty is logged once per distinct
+// (bounded) value. A success whose host_label differs from this process's
+// resolved label is warned about once per pair (warnTokenLabelMismatch).
+// pubMu serialises calls from the publisher goroutine and the tick.
+func (l *hostDispatchLoop) publishOnce(ctx context.Context, hb hostdispatcher.Heartbeat) bool {
+	l.pubMu.Lock()
+	defer l.pubMu.Unlock()
 	pctx, cancel := context.WithTimeout(ctx, l.heartbeatTimeout)
-	dropped, err := l.publishHeartbeat(pctx, hb)
+	resp, status, err := l.publishHeartbeat(pctx, hb)
 	cancel()
+	dropped := resp.DroppedRefusals
+	retained := heartbeatRetainedDeclaration(hb, resp, status, err)
+	if retained {
+		l.declarationAcked.Store(true)
+	}
 	if err != nil {
 		if key := heartbeatErrKey(err); key != l.heartbeatLastErr {
 			l.heartbeatLastErr = key
@@ -977,10 +1058,39 @@ func (l *hostDispatchLoop) publishOnce(ctx context.Context, hb hostdispatcher.He
 				l.logf("heartbeat stored with %d run_refusals entries dropped as off-grammar; the server reads those runs as live (check that the dispatcher and server versions match; logged once per distinct count)", dropped)
 			}
 		}
+		if dd := hostdispatcher.BoundText(resp.DroppedDeclaration); dd != l.heartbeatLastDroppedDeclaration {
+			l.heartbeatLastDroppedDeclaration = dd
+			if dd != "" {
+				l.logf("heartbeat stored but the server dropped this host's declaration (dropped_declaration=%s is outside %d..%d); markers stay held until a declaration is retained (logged once per distinct value)", dd, hostdispatcher.MinDeclaredLimit, hostdispatcher.MaxDeclaredLimit)
+			}
+		}
+		l.warnTokenLabelMismatch(resp.HostLabel)
 	}
 	if l.heartbeatDelivered != nil {
 		l.heartbeatDelivered(hb, err)
 	}
+	return retained
+}
+
+// heartbeatRetainedDeclaration is the strict retained-acknowledgement rule
+// (ADR-104 A3 item 2, #5616 condition C2): the snapshot carried a
+// declaration, the POST answered HTTP 200 exactly with a decodable body
+// (err nil), the server echoed a non-empty host_label (an A5 server always
+// does; a pre-A5 server refuses the declaration fields with a 400), and the
+// server dropped no declaration field. Any other 2xx, an empty object or a
+// missing echo is not an acknowledgement.
+func heartbeatRetainedDeclaration(hb hostdispatcher.Heartbeat, resp hostdispatcher.HeartbeatResponse, status int, err error) bool {
+	if hb.HostCapacity == nil && hb.HostImplementLimit == nil {
+		return false
+	}
+	return err == nil && status == http.StatusOK && resp.HostLabel != "" && resp.DroppedDeclaration == ""
+}
+
+// declarationGateClosed is the startup prerequisite (ADR-104 A3 item 2), in
+// one place: a configured declaration no acknowledgement has retained yet.
+// An unconfigured dispatcher is never gated.
+func (l *hostDispatchLoop) declarationGateClosed() bool {
+	return l.declaration.configured() && !l.declarationAcked.Load()
 }
 
 // heartbeatErrKey is publishOnce's dedupe key. An *apiError keys on status and
@@ -994,18 +1104,60 @@ func heartbeatErrKey(err error) string {
 	return err.Error()
 }
 
+// warnTokenLabelMismatch compares the server-echoed host_label (the label
+// the server stored this dispatcher's heartbeat under: its token subject's
+// host-dispatcher/<host>) with the label this process's markers send. ADR-094
+// A5 matches a declaration's label EXACTLY, so on a mismatch the dispatcher's
+// declaration never governs this host's host:<label>:* groups. It is a
+// warning, not a refusal, logged once per (token label, resolved label) pair.
+// An empty echo (an older server) is silent. An empty resolved label reads as
+// `unknown`, the host the server files label-less markers under, and the
+// remedy is then FISHHAWK_HOST_LABEL: minting host-dispatcher/ with an empty
+// label is impossible. Only the server echo is interpolated, never anything
+// derived from the bearer.
+func (l *hostDispatchLoop) warnTokenLabelMismatch(tokenLabel string) {
+	if tokenLabel == "" {
+		return
+	}
+	resolved := l.hostLabel
+	if resolved == "" {
+		resolved = unknownHostLabel
+	}
+	if tokenLabel == resolved {
+		return
+	}
+	tokenLabel = hostdispatcher.BoundText(tokenLabel)
+	key := tokenLabel + "\x00" + resolved
+	if l.heartbeatLabelWarned[key] {
+		return
+	}
+	if l.heartbeatLabelWarned == nil {
+		l.heartbeatLabelWarned = map[string]bool{}
+	}
+	l.heartbeatLabelWarned[key] = true
+	if l.hostLabel == "" {
+		l.logf("warning: this dispatcher's token subject is host-dispatcher/%s, but its host label did not resolve, so its markers file under host %q; ADR-094 A5 matches a declaration's label exactly, so this dispatcher's declaration never governs the host:%s:* groups. Set %s=%s so the markers carry the token's label (logged once)",
+			tokenLabel, unknownHostLabel, unknownHostLabel, hostLabelEnv, tokenLabel)
+		return
+	}
+	l.logf("warning: this dispatcher's token subject is host-dispatcher/%s, but its markers send host label %q; ADR-094 A5 matches a declaration's label exactly, so this dispatcher's declaration never governs the host:%s:* groups. Re-mint the token with `fishhawkd token issue --subject host-dispatcher/%s`, or set %s=%s (logged once)",
+		tokenLabel, resolved, resolved, resolved, hostLabelEnv, tokenLabel)
+}
+
 // postHeartbeat is the default publish seam: POST hostdispatcher.HeartbeatRoute
-// under the dispatcher's own token, returning the response's dropped_refusals.
-func (l *hostDispatchLoop) postHeartbeat(ctx context.Context, hb hostdispatcher.Heartbeat) (int, error) {
+// under the dispatcher's own token, returning the decoded 2xx body and the
+// HTTP status (heartbeatRetainedDeclaration accepts only a 200).
+func (l *hostDispatchLoop) postHeartbeat(ctx context.Context, hb hostdispatcher.Heartbeat) (hostdispatcher.HeartbeatResponse, int, error) {
 	body, err := json.Marshal(hb)
 	if err != nil {
-		return 0, err
+		return hostdispatcher.HeartbeatResponse{}, 0, err
 	}
 	var resp hostdispatcher.HeartbeatResponse
-	if err := l.api.do(ctx, http.MethodPost, hostdispatcher.HeartbeatRoute, body, &resp); err != nil {
-		return 0, err
+	status, err := l.api.doWithStatus(ctx, http.MethodPost, hostdispatcher.HeartbeatRoute, body, nil, &resp)
+	if err != nil {
+		return hostdispatcher.HeartbeatResponse{}, status, err
 	}
-	return resp.DroppedRefusals, nil
+	return resp, status, nil
 }
 
 // tick is one dispatcher round. A tick error is logged and never spawns; only
@@ -1054,6 +1206,26 @@ func (l *hostDispatchLoop) tick(ctx context.Context) error {
 		return nil
 	}
 
+	// The startup prerequisite (ADR-104 A3 item 2): a dispatcher that declares
+	// its host publishes a heartbeat synchronously, bounded by heartbeatTimeout,
+	// and lists no candidates and POSTs no marker until one acknowledgement
+	// retained the declaration. run's first tick is immediate, so the first
+	// heartbeat (and its token-label check) precedes the first candidate pass.
+	// The deferred tail still writes status and offers a heartbeat, so the
+	// next tick retries. Once acknowledged, the gate stays open: later
+	// heartbeat failures follow ADR-094 A5's freshness and fallback rules.
+	if l.declarationGateClosed() {
+		l.publishOnce(ctx, l.heartbeatSnapshot())
+		if l.declarationGateClosed() {
+			l.noteTickFailure(hdRefuseDeclarationUnacked)
+			if !l.declarationHeldLogged {
+				l.declarationHeldLogged = true
+				l.logf("markers held until the host declaration is acknowledged (%s): no heartbeat has yet answered 200 with this host's declaration retained; ticks keep retrying (logged once)", hdRefuseDeclarationUnacked)
+			}
+			return nil
+		}
+	}
+
 	candidates, err := l.listCandidates(ctx)
 	if err != nil {
 		l.noteTickFailure(hdRefuseListFailed)
@@ -1071,9 +1243,21 @@ func (l *hostDispatchLoop) tick(ctx context.Context) error {
 	for id := range l.deprioritised {
 		refused[id] = true
 	}
+	// The per-tick cap charges NEW candidates only (ADR-104 A3 item 3): a run
+	// this process recorded as queued is a refresh, and its re-POST keeps its
+	// queue row's FIFO position, so it never increments attempts. refresh is
+	// read BEFORE evaluate, because record mutates l.queued during the pass.
+	// order sorts every refresh (rank 0) ahead of every new candidate, so
+	// attempts is still 0 when the refreshes are done and the cap's break can
+	// only ever be reached on a new candidate: it never strands a refresh
+	// (TestTick_QueuedRefreshesExemptFromPerTickCap). The
+	// memory-pressure stop and every Admit check (pause, share, daily cap)
+	// still apply to refreshes. A restarted loop has an empty l.queued, so
+	// every candidate is new for one tick.
 	attempts := 0
 	l.outcomes = l.outcomes[:0]
 	for i, run := range candidates {
+		_, refresh := l.queued[run.ID]
 		if attempts >= l.cfg.PerTickCap {
 			// Global only: cap_reached:per_tick is never a run_refusals entry,
 			// and the runs it leaves keep their entries for a later tick.
@@ -1088,7 +1272,7 @@ func (l *hostDispatchLoop) tick(ctx context.Context) error {
 		before := l.gateCalls
 		o := l.core.evaluate(ctx, id)
 		l.lastEvaluated[run.ID] = l.evalTick
-		if o.CampaignRefused || l.gateCalls != before {
+		if !refresh && (o.CampaignRefused || l.gateCalls != before) {
 			attempts++
 		}
 		l.record(o, refused)
@@ -1308,9 +1492,10 @@ func (l *hostDispatchLoop) order(runs []Run) {
 	})
 }
 
-// Admit is the hostDispatchGate: the pause file, then the caps, then the
-// ledger reservation (spawn count + in-flight entry), persisted BEFORE the
-// core records the act or POSTs the marker. A ledger write failure refuses.
+// Admit is the hostDispatchGate: the pause file, then the caps (the optional
+// dispatcher share, then the daily cap), then the ledger reservation (spawn
+// count + in-flight entry), persisted BEFORE the core records the act or
+// POSTs the marker. A ledger write failure refuses.
 func (l *hostDispatchLoop) Admit(_ context.Context, c hostDispatchCandidate) (func(), string, error) {
 	l.gateCalls++
 	if p, err := l.paused(); p {
@@ -1328,7 +1513,9 @@ func (l *hostDispatchLoop) Admit(_ context.Context, c hostDispatchCandidate) (fu
 	if already {
 		inFlight--
 	}
-	if inFlight >= l.cfg.MaxInFlight {
+	// An explicit dispatcher share still refuses before any marker POST; 0 is
+	// no share (ADR-104 A3 item 1).
+	if l.cfg.MaxInFlight > 0 && inFlight >= l.cfg.MaxInFlight {
 		return nil, hdRefuseCapInFlight, nil
 	}
 	if l.cfg.DailyCap > 0 && l.ledger.SpawnsToday >= l.cfg.DailyCap {

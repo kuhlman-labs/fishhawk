@@ -96,18 +96,45 @@ func TestHostDispatch_RefusesNegativeDailyCap(t *testing.T) {
 	}
 }
 
+// TestHostDispatch_RefusesLongInterval (#5616 test 11): the bound is
+// mcpserver.HostDispatchMaxInterval, half the server's QueueTTL: 31s exits 2
+// naming 30s, 30s starts the loop, and no --interval defaults to the bound.
 func TestHostDispatch_RefusesLongInterval(t *testing.T) {
 	rec := &hostDispatchRecorder{}
 	deps := testHostDispatchDeps(rec, nil, time.Now())
-	code, _, stderr := runHD(t, deps, "--allowed-roots", "/r", "--interval", "46s")
-	if code != exitUsage || !strings.Contains(stderr, "45s") || rec.calls != 0 {
-		t.Fatalf("46s: code=%d stderr=%q calls=%d; want exit 2 and no loop", code, stderr, rec.calls)
+	code, _, stderr := runHD(t, deps, "--allowed-roots", "/r", "--interval", "31s")
+	if code != exitUsage || !strings.Contains(stderr, "(0, 30s]") || rec.calls != 0 {
+		t.Fatalf("31s: code=%d stderr=%q calls=%d; want exit 2 naming 30s and no loop", code, stderr, rec.calls)
 	}
-	if code, _, _ := runHD(t, deps, "--allowed-roots", "/r", "--interval", "45s"); code != exitOK || rec.calls != 1 {
-		t.Fatalf("45s: code=%d calls=%d; want the loop started", code, rec.calls)
+	if code, _, _ := runHD(t, deps, "--allowed-roots", "/r", "--interval", "30s"); code != exitOK || rec.calls != 1 {
+		t.Fatalf("30s: code=%d calls=%d; want the loop started", code, rec.calls)
 	}
-	if code, _, _ := runHD(t, deps, "--allowed-roots", "/r", "--max-in-flight", "0"); code != exitUsage {
-		t.Fatalf("max-in-flight 0: code=%d; want exit 2", code)
+	if code, _, _ := runHD(t, deps, "--allowed-roots", "/r"); code != exitOK || rec.cfg.Interval != mcpserver.HostDispatchMaxInterval {
+		t.Fatalf("no --interval: code=%d interval=%s; want %s", code, rec.cfg.Interval, mcpserver.HostDispatchMaxInterval)
+	}
+}
+
+// TestHostDispatch_MaxInFlightIsOptionalShare (#5616 test 12, ADR-104 A3 item
+// 1): absent hands the loop 0 (no share), 0 is accepted as the same, an
+// explicit share passes through, and -1 exits 2 naming the flag.
+func TestHostDispatch_MaxInFlightIsOptionalShare(t *testing.T) {
+	rec := &hostDispatchRecorder{}
+	deps := testHostDispatchDeps(rec, nil, time.Now())
+	if code, _, stderr := runHD(t, deps, "--allowed-roots", "/r"); code != exitOK || rec.calls != 1 || rec.cfg.MaxInFlight != 0 {
+		t.Fatalf("absent: code=%d stderr=%q calls=%d MaxInFlight=%d; want the loop started with 0", code, stderr, rec.calls, rec.cfg.MaxInFlight)
+	}
+	if code, _, stderr := runHD(t, deps, "--allowed-roots", "/r", "--max-in-flight", "0"); code != exitOK || rec.calls != 2 || rec.cfg.MaxInFlight != 0 {
+		t.Fatalf("0: code=%d stderr=%q calls=%d MaxInFlight=%d; want accepted as no share", code, stderr, rec.calls, rec.cfg.MaxInFlight)
+	}
+	if code, _, _ := runHD(t, deps, "--allowed-roots", "/r", "--max-in-flight", "2"); code != exitOK || rec.cfg.MaxInFlight != 2 {
+		t.Fatalf("2: code=%d MaxInFlight=%d; want 2", code, rec.cfg.MaxInFlight)
+	}
+	code, _, stderr := runHD(t, deps, "--allowed-roots", "/r", "--max-in-flight", "-1")
+	if code != exitUsage || !strings.Contains(stderr, "--max-in-flight") || rec.calls != 3 {
+		t.Fatalf("-1: code=%d stderr=%q calls=%d; want exit 2 naming --max-in-flight and no loop", code, stderr, rec.calls)
+	}
+	if code, _, _ := runHD(t, deps, "--allowed-roots", "/r", "--per-tick-cap", "0"); code != exitUsage {
+		t.Fatalf("--per-tick-cap 0: code=%d; want exit 2", code)
 	}
 }
 
@@ -182,8 +209,8 @@ func TestHostDispatch_PauseResume(t *testing.T) {
 // ignored the positional and started a stdio server.
 func TestRun_RoutesHostDispatchSubcommand(t *testing.T) {
 	var out, errOut bytes.Buffer
-	code := run(context.Background(), []string{"fishhawk-mcp", "host-dispatch", "--allowed-roots", "/r", "--interval", "46s"}, &out, &errOut)
-	if code != exitUsage || !strings.Contains(errOut.String(), "--interval 46s") {
+	code := run(context.Background(), []string{"fishhawk-mcp", "host-dispatch", "--allowed-roots", "/r", "--interval", "31s"}, &out, &errOut)
+	if code != exitUsage || !strings.Contains(errOut.String(), "--interval 31s") {
 		t.Fatalf("routed run: code=%d stderr=%q; want the subcommand's exit 2", code, errOut.String())
 	}
 	if !isHostDispatchInvocation([]string{"fishhawk-mcp", "host-dispatch"}) || isHostDispatchInvocation([]string{"fishhawk-mcp", "--transport", "http"}) || isHostDispatchInvocation([]string{"fishhawk-mcp"}) {

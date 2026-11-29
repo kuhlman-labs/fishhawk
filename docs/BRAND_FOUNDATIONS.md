@@ -81,7 +81,21 @@ Four convictions that should shape every brand expression:
 
 Inside the product and in copy: **captain** (the human who commands a repository), **crew** (the agent roles), **operator** (the agent that drives runs and campaigns), **first officer** (the read-only crew seat that watches over them and raises evidence-backed findings), **bridge** (where the captain decides), **log** (the audit chain), **standing orders** (charter and workflow spec). Generic nautical words only — no references to any film, TV, or game franchise, in copy, imagery, or product names.
 
-**Role naming rule.** Nautical titles are reserved for **command and oversight**: the **captain** (decides) and the **first officer** (oversees), plus the framing nouns (crew, bridge, log, standing orders). Every **working** crew role takes a plain functional name that says what it does — planner, implementer, reviewer, acceptance, operator, groomer, product manager, release manager, ops, architect, historian, security, upkeep, comms. Identifiers in code, the API, and the workflow spec always use the functional lowercase name (`first_officer`, `security`, `upkeep`). Do not theme a working role (no boatswain, purser, quartermaster): the metaphor earns its place where it explains authority, and costs clarity everywhere else.
+**Internal vocabulary** (ADR-153):
+- **Officer of the watch.** The crew seat that stands the watch over every campaign on one repository, on the captain's delegation, with a closed traffic grant and no gate decision (ADR-151). One per repository.
+- **Its product surfaces** use plain descriptions of what an act does: "watch status", "all stop", "resume", "maintenance window".
+
+**Reserved, not product copy.** These terms carry no authority until an ADR decides them:
+- **commodore**, the human role across several captains;
+- **fleet watch**, a seat across the repositories' watches;
+- **signal**, a message between watches.
+
+**Role naming rule.** Nautical titles are reserved for **command and oversight**:
+- **command:** the **captain**, who decides. **Commodore** is reserved.
+- **oversight:** the **first officer**, which oversees read-only, and the **officer of the watch**, which holds bounded traffic authority. **Fleet watch** is reserved.
+- **framing nouns:** crew, bridge, log, standing orders.
+
+"Overseer" and "coordinator" are informal, not product terms. Every **working** crew role takes a plain functional name that says what it does — planner, implementer, reviewer, acceptance, operator, groomer, product manager, release manager, ops, architect, historian, security, upkeep, comms. Identifiers in code, the API, and the workflow spec always use the functional lowercase name (`first_officer`, `watch`, `security`, `upkeep`). The reserved roles take identifiers when they are decided. Do not theme a working role (no boatswain, purser, quartermaster): the metaphor earns its place where it explains authority, and costs clarity everywhere else.
 
 ### Positioning against incumbents
 

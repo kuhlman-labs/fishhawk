@@ -66,6 +66,11 @@ HD_PID_FILE="${REPO_ROOT}/.fishhawk/host-dispatch.pid"
 HD_LOG_FILE="${LOG_DIR}/host-dispatch.log"
 HD_STATE_DIR="${REPO_ROOT}/.fishhawk/cache/host-dispatch"
 HD_BIN="${REPO_ROOT}/bin/fishhawk-mcp"
+# The one-time notice that the dispatcher share default changed from 2 to unset
+# (ADR-104 A3 item 1): `up` prints it once, while the share is unset, and then
+# creates this marker. It sits under the gitignored .fishhawk/cache/, so a
+# dev-clean shows the notice once more.
+HD_SHARE_NOTICE_FILE="${REPO_ROOT}/.fishhawk/cache/host-dispatch-share-default-notice"
 
 cmd="${1:-}"
 
@@ -2950,6 +2955,23 @@ _stall_watch_flags() {
   return 0
 }
 
+# Prints the value fishhawkd's FISHHAWKD_DEFAULT_HOST_CAPACITY should carry
+# (ADR-094 Amendment A5 item 2(b)): an explicit FISHHAWKD_DEFAULT_HOST_CAPACITY
+# when set, else FISHHAWK_HOST_CAPACITY when set, else nothing. One .env
+# FISHHAWK_HOST_CAPACITY thus sizes both the dispatcher's declaration and the
+# server's fallback, so the two cannot drift (#5592). cmd_up exports it for the
+# fishhawkd spawn only, never as a flag, so a reverted fishhawkd binary that
+# lacks --default-host-capacity still boots. The value is not validated here:
+# fishhawkd refuses an invalid one at start-up, naming the knob.
+_fishhawkd_default_host_capacity() {
+  if [[ -n "${FISHHAWKD_DEFAULT_HOST_CAPACITY:-}" ]]; then
+    print -r -- "$FISHHAWKD_DEFAULT_HOST_CAPACITY"
+  elif [[ -n "${FISHHAWK_HOST_CAPACITY:-}" ]]; then
+    print -r -- "$FISHHAWK_HOST_CAPACITY"
+  fi
+  return 0
+}
+
 # PURE. Arg: one `ps -o args=` line. True only when the FIRST token's basename,
 # with any extension stripped, EQUALS fishhawk-mcp AND the SECOND token EQUALS
 # host-dispatch — the exact-token rule of _parse_live_runs, never substring
@@ -3028,13 +3050,22 @@ _host_dispatch_sleep() {
 # for untrusted execution (acceptenv), and no runner path needs it. Nothing
 # else from .env reaches it: not FISHHAWKD_DATABASE_URL, the webhook or OAuth
 # secrets, the App key file, or the AWS trace-store keys.
-# FISHHAWK_HOST_CAPACITY (#5530) is for the dispatcher itself: its markers send
-# it as `capacity` (ADR-094 D4), and without it the server uses 3. The spawned
-# runners inherit it too; `rg -n FISHHAWK_HOST_CAPACITY runner/` matched nothing
-# when it was added (no runner reads it), and it is a non-secret integer.
+# FISHHAWK_HOST_CAPACITY (#5530) and FISHHAWK_HOST_IMPLEMENT_LIMIT (ADR-104 A3
+# item 2) are for the dispatcher itself: its heartbeat declares them to the
+# server as host_capacity and host_implement_limit, each omitted when unset, and
+# an invalid value (not 1..64) refuses its start-up. Its markers still send the
+# capacity as `capacity`, but under ADR-094 Amendment A5 the server validates
+# and ignores that value: the host's governing capacity is the dispatcher's
+# fresh heartbeat declaration, else fishhawkd's FISHHAWKD_DEFAULT_HOST_CAPACITY
+# (which cmd_up feeds from the same .env FISHHAWK_HOST_CAPACITY,
+# _fishhawkd_default_host_capacity), else 3. The spawned runners inherit both
+# too; `rg -n FISHHAWK_HOST_CAPACITY runner/` matched nothing when it was added,
+# and neither does FISHHAWK_HOST_IMPLEMENT_LIMIT (no runner reads them). Both
+# are non-secret integers.
 typeset -ga _HD_ENV_PASSTHROUGH
 _HD_ENV_PASSTHROUGH=(USER LOGNAME SHELL LANG XDG_STATE_HOME DOCKER_HOST DOCKER_CONTEXT
-  FISHHAWK_HOST_LABEL FISHHAWK_HOST_CAPACITY FISHHAWK_RUNNER_BIN FISHHAWK_AGENT_BIN FISHHAWK_CODEX_BIN
+  FISHHAWK_HOST_LABEL FISHHAWK_HOST_CAPACITY FISHHAWK_HOST_IMPLEMENT_LIMIT
+  FISHHAWK_RUNNER_BIN FISHHAWK_AGENT_BIN FISHHAWK_CODEX_BIN
   FISHHAWK_DEPLOYMENT_PROFILE FISHHAWK_FORGE_WRITES
   FISHHAWK_ACCEPTANCE_CREDENTIAL_ISOLATION FISHHAWK_ACCEPTANCE_NET_SANDBOX
   FISHHAWK_IMPLEMENT_SIGNAL_SANDBOX
@@ -3115,9 +3146,11 @@ _host_dispatch_running() {
 
 # PURE. Fills _HD_CAP_ARGS with the host-dispatch cap flags set by the three
 # optional FISHHAWK_HOST_DISPATCH_* variables (#5530). Unset or empty adds no
-# flag, so the binary's default holds. A value must be a decimal 1..999999 with
-# no sign, whitespace or leading zero: Go's flag package reads base prefixes, so
-# `010` would mean 8, and the bound (deliberate) stays far from int overflow.
+# flag, so the binary's default holds: for --max-in-flight that is no dispatcher
+# share, so the host's governing capacity bounds it (ADR-104 A3 item 1). A value
+# must be a decimal 1..999999 with no sign, whitespace or leading zero: Go's
+# flag package reads base prefixes, so `010` would mean 8, and the bound
+# (deliberate) stays far from int overflow.
 # The first invalid value empties the array, prints ONE stderr line and returns
 # 1. The operator's value is printed only through ${(qq)v}, with `print -r`.
 # These variables are consumed here and are NOT in _HD_ENV_PASSTHROUGH.
@@ -3126,7 +3159,7 @@ _host_dispatch_cap_args() {
   local name flag unset_hint v remedy
   _HD_CAP_ARGS=()
   for name flag unset_hint in \
-      FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT --max-in-flight 'unset it to keep the default 2 (keep it at or below FISHHAWK_HOST_CAPACITY, default 3)' \
+      FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT --max-in-flight "unset it so the share is the host's governing capacity (FISHHAWK_HOST_CAPACITY, default 3)" \
       FISHHAWK_HOST_DISPATCH_PER_TICK_CAP --per-tick-cap 'unset it to keep the default 4' \
       FISHHAWK_HOST_DISPATCH_DAILY_CAP --daily-cap 'unset it for no daily cap'; do
     v="${(P)name:-}"
@@ -3144,6 +3177,20 @@ _host_dispatch_cap_args() {
     print -u2 -r -- "host dispatcher not started: ${name}=${(qq)v} ${remedy}, or ${unset_hint}"
     return 1
   done
+  return 0
+}
+
+# The one-time share-default notice (ADR-104 A3 item 1). While
+# FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT is unset and HD_SHARE_NOTICE_FILE is
+# absent (no entry of that name, not even a symlink), print it once, then create
+# the marker. A marker that cannot be created only means the notice shows again
+# at the next `up`. Always returns 0.
+_host_dispatch_share_notice() {
+  local f="$HD_SHARE_NOTICE_FILE"
+  if [[ -n "${FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT:-}" ]]; then return 0; fi
+  if [[ -e "$f" || -L "$f" ]]; then return 0; fi
+  print -r -- "notice: the host dispatcher's share default changed from 2 to unset (ADR-104 A3): with FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT unset it passes no --max-in-flight, so the host's governing capacity (FISHHAWK_HOST_CAPACITY, default 3) bounds it. To keep headroom for interactive sessions, set FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT in .env explicitly. Shown once."
+  { mkdir -p "${f:h}" && : > "$f"; } 2>/dev/null || true
   return 0
 }
 
@@ -3170,6 +3217,7 @@ _host_dispatch_up() {
   fi
   # Before any state-dir change: a refused start leaves an operator's pause alone.
   if ! _host_dispatch_cap_args; then return 1; fi
+  _host_dispatch_share_notice
   mkdir -p "$HD_STATE_DIR" "$LOG_DIR" "${HD_PID_FILE:h}"
   chmod 0700 "$HD_STATE_DIR"
   # An up always starts it resumed, and the identity proof below can only be
@@ -3191,7 +3239,10 @@ _host_dispatch_up() {
 
   # Identity proof — the analogue of the fishhawkd start-nonce round-trip (the
   # dispatcher has no listener): its first tick runs at start and writes
-  # status.json, which must name the pid this spawn produced.
+  # status.json, which must name the pid this spawn produced. With a host
+  # declaration configured, that tick first publishes its heartbeat
+  # synchronously (bounded by the 5 s heartbeat timeout, ADR-104 A3 item 2),
+  # which the 10 s window below covers; a hung fishhawkd gets the warning.
   local i=0 status_pid="" sizing=""
   if (( ${#_HD_CAP_ARGS} )); then sizing=" with ${_HD_CAP_ARGS[*]}"; fi
   while (( i < 50 )); do
@@ -3791,6 +3842,18 @@ cmd_up() {
   # scripts/test-dev pins both arms.
   local -a stall_watch_flags
   stall_watch_flags=(${(f)"$(_stall_watch_flags)"})
+  #
+  # FISHHAWKD_DEFAULT_HOST_CAPACITY (ADR-094 A5 item 2(b)): the server's
+  # host-capacity fallback, from an explicit FISHHAWKD_DEFAULT_HOST_CAPACITY or
+  # else .env FISHHAWK_HOST_CAPACITY. Exported for this spawn as an ENV VAR,
+  # never a flag, so a reverted fishhawkd still boots; unset when neither is
+  # set. The dispatcher's environment is the _HD_ENV_PASSTHROUGH allowlist, so
+  # it does not reach the dispatcher. scripts/test-dev pins all three arms.
+  local fishhawkd_default_host_capacity
+  fishhawkd_default_host_capacity="$(_fishhawkd_default_host_capacity)"
+  if [[ -n "$fishhawkd_default_host_capacity" ]]; then
+    export FISHHAWKD_DEFAULT_HOST_CAPACITY="$fishhawkd_default_host_capacity"
+  fi
   FISHHAWKD_START_NONCE="$start_nonce" "${BIN}" serve --enable-child-completion-sweeper "${ops_monitor_flags[@]}" "${scheduler_flags[@]}" "${auto_start_flags[@]}" "${merge_outcome_flags[@]}" "${campaign_driver_flags[@]}" "${stall_watch_flags[@]}" >> "$LOG_FILE" 2>&1 &
   local pid=$!
   disown

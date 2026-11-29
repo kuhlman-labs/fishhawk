@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -208,5 +209,93 @@ func TestHostDispatchStage_NilCapacityResolverIsOldClient(t *testing.T) {
 	}
 	if gotBody != `{"host":"h1"}` {
 		t.Errorf("body = %q, want the pre-#4241 {\"host\":\"h1\"}", gotBody)
+	}
+}
+
+// declEnv is a lookupEnv seam over a fixed map.
+func declEnv(m map[string]string) func(string) (string, bool) {
+	return func(key string) (string, bool) {
+		v, ok := m[key]
+		return v, ok
+	}
+}
+
+// TestResolveHostImplementLimit (#5616 test 2): FISHHAWK_HOST_CAPACITY's parse
+// rules. Unset is not set and no error; every invalid value, including
+// set-but-empty, wraps errInvalidHostImplementLimit and names the variable,
+// the value and 1..64.
+func TestResolveHostImplementLimit(t *testing.T) {
+	if n, set, err := resolveHostImplementLimit(declEnv(nil)); err != nil || set || n != 0 {
+		t.Fatalf("unset = %d, %v, %v; want 0, false, nil", n, set, err)
+	}
+	for raw, want := range map[string]int{"2": 2, " 2 ": 2, "1": 1, "64": 64, "+3": 3} {
+		n, set, err := resolveHostImplementLimit(declEnv(map[string]string{hostImplementLimitEnv: raw}))
+		if err != nil || !set || n != want {
+			t.Errorf("%q = %d, %v, %v; want %d, true, nil", raw, n, set, err, want)
+		}
+	}
+	for _, raw := range []string{"0", "65", "", "  ", "x", "-1", "2.5"} {
+		_, set, err := resolveHostImplementLimit(declEnv(map[string]string{hostImplementLimitEnv: raw}))
+		if !errors.Is(err, errInvalidHostImplementLimit) || set {
+			t.Errorf("%q: set=%v err=%v; want errInvalidHostImplementLimit", raw, set, err)
+			continue
+		}
+		if !strings.Contains(err.Error(), hostImplementLimitEnv) || !strings.Contains(err.Error(), `"`+raw+`"`) || !strings.Contains(err.Error(), "1..64") {
+			t.Errorf("%q: err = %q; want it to name %s, the value and 1..64", raw, err, hostImplementLimitEnv)
+		}
+	}
+}
+
+// TestResolveHostDeclaration (#5616 condition C1b): unset, capacity only,
+// implement only and both. An unset value is a nil pointer, and an unset
+// FISHHAWK_HOST_CAPACITY never declares the default 3. An invalid value of
+// either variable is an error.
+func TestResolveHostDeclaration(t *testing.T) {
+	deref := func(p *int) string {
+		if p == nil {
+			return "nil"
+		}
+		return strconv.Itoa(*p)
+	}
+	for _, c := range []struct {
+		name            string
+		env             map[string]string
+		wantCap, wantIm string
+		configured      bool
+	}{
+		{name: "unset", env: nil, wantCap: "nil", wantIm: "nil"},
+		{name: "capacity only", env: map[string]string{hostCapacityEnv: "4"}, wantCap: "4", wantIm: "nil", configured: true},
+		{name: "implement only", env: map[string]string{hostImplementLimitEnv: "2"}, wantCap: "nil", wantIm: "2", configured: true},
+		{name: "both", env: map[string]string{hostCapacityEnv: "4", hostImplementLimitEnv: "2"}, wantCap: "4", wantIm: "2", configured: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d, err := resolveHostDeclaration(declEnv(c.env))
+			if err != nil {
+				t.Fatalf("resolveHostDeclaration: %v", err)
+			}
+			if deref(d.Capacity) != c.wantCap || deref(d.ImplementLimit) != c.wantIm || d.configured() != c.configured {
+				t.Fatalf("declaration = capacity %s implement %s configured %v; want %s, %s, %v",
+					deref(d.Capacity), deref(d.ImplementLimit), d.configured(), c.wantCap, c.wantIm, c.configured)
+			}
+		})
+	}
+	for name, env := range map[string]map[string]string{
+		"invalid capacity":  {hostCapacityEnv: "0", hostImplementLimitEnv: "2"},
+		"invalid implement": {hostCapacityEnv: "4", hostImplementLimitEnv: "65"},
+	} {
+		if d, err := resolveHostDeclaration(declEnv(env)); err == nil || d.configured() {
+			t.Errorf("%s: declaration %+v err %v; want an error and no declaration", name, d, err)
+		}
+	}
+}
+
+// TestQueueTTLParity (#5616 test 11) pins the dispatcher's QueueTTL mirror,
+// and so HostDispatchMaxInterval, to concurrency.QueueTTL.
+func TestQueueTTLParity(t *testing.T) {
+	if hostDispatchQueueTTL != concurrency.QueueTTL {
+		t.Fatalf("hostDispatchQueueTTL = %s; want concurrency.QueueTTL %s", hostDispatchQueueTTL, concurrency.QueueTTL)
+	}
+	if HostDispatchMaxInterval != concurrency.QueueTTL/2 {
+		t.Fatalf("HostDispatchMaxInterval = %s; want half of concurrency.QueueTTL (%s)", HostDispatchMaxInterval, concurrency.QueueTTL/2)
 	}
 }

@@ -1,0 +1,14 @@
+id: scenario:issue-5115/unexpected-scenario-id-named
+statement: When a verdict reports a scenario row whose id was not among the served scenarios, the persisted replay block names it in scenarios_unexpected and carries coverage_mismatch true, with scenarios_unreported empty when every served scenario was reported.
+verify_hint: 'On a freshly materialized acceptance-dispatched run, ship a signed passed verdict with scenario rows a, b and scenario:issue-5115/c (all passed) and replay served 2, scenarios [a, b]. GET /v0/runs/{run_id}/audit: acceptance_outcome_recorded.replay.scenarios_unexpected == [scenario:issue-5115/c], scenarios_unreported == [], coverage_mismatch true.'
+steps: On a freshly materialized acceptance-dispatched fixture, signed via /v0/dev/sign and POSTed to /v0/runs/{run}/acceptance?stage_id={acceptance} a passed verdict. Its rows were run-readable, stages-listed, and scenario:issue-5115/a, b and c, all passed. Replay was {cap 25, corpus_size 2, served 2, sampled_out 0, retired_excluded 0, seed <run_id>, scenarios [a, b]}. Then GET /v0/runs/{run}/audit?category=acceptance_outcome_recorded.
+assertions:
+    expected: scenarios_unexpected == [c], scenarios_unreported == [], coverage_mismatch true
+    observed_at_record: 'run f3b2d9d2-…: scenarios_unexpected [scenario:issue-5115/c], scenarios_unreported [], scenarios_duplicated [], coverage_mismatch true'
+    repro_handle: python3 -I /tmp/fhv/s/ship.py unexpected
+origin:
+    issue: 5115
+    pr: 5678
+    run_id: 587d9fc4-7780-4fc3-ba96-427cae2a279e
+    head_sha: 8a6b1482edbd8e7400a70aaf122683534aa239b9
+    recorded_at: 2026-11-28T21:40:23Z

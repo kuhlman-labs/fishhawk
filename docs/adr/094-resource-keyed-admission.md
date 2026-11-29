@@ -6,7 +6,7 @@ date: 2026-10-10
 issue: https://github.com/kuhlman-labs/fishhawk/issues/4239
 supersedes: ["ADR-087"]
 superseded_by: []
-amended_by: ["ADR-100", "ADR-115"]
+amended_by: ["ADR-100", "ADR-115", "ADR-151"]
 applies_to: []
 ---
 
@@ -404,3 +404,42 @@ The merge queue already admits one live pass per (repository, base) (ADR-092 D1,
 - **Preview target above 1.** The `preview-target` limit serializes one shared preview target, which is a correctness bound, not a resource bound. A declared value above 1 is the operator's statement that the host has that many independent targets (ADR-104 (#4524) Amendment A4 item 4). The doctor does not check it.
 - **Label drift and fallback flips** are A5's residuals, unchanged.
 - **Out of scope.** Non-host limits: campaign running items, decomposition children, the merge-queue batch size and train depth (ADR-150 D1), and in-process semaphores.
+
+## Amendment A7: a live queue head's verify pass is promoted automatically
+
+Ratification: Captain, 2026-11-29 (issue #5723), ratifying the text as converged in the operator's ADR review (docs/adr/README.md § "Drafting and review"; round 3: Fable claude-fable-5-2 and Astra gpt-6-astra both APPROVE_WITH_NITS, at repo commit fe43804bc), with operator ruling R-5 confirmed and three reviewer-supplied errata accepted by the Captain at ratification; no reviewer saw the final text. Recorded by the operator. It changes no front-matter field.
+
+**Context.** D2 makes queue order strict FIFO per group (`docs/adr/094-resource-keyed-admission.md:64`). A1 item 4 lets a promotion reorder a waiter by giving its whole set one order key (`:161`). A4 item 3 then says "Only an operator promotion (A1 item 4) reorders it" (`:269`). ADR-151 (#5697) D2(c) admits the officer-of-the-watch seat to that same promotion. The campaign-hotfix auto-promote is the one system promote today. It runs through the same audited core after an operator's hotfix act (`backend/internal/server/campaign_dispatch_hold.go:12-13`, `:256`, `:276`), and A4's wording does not name it.
+
+The run whose merge-queue entry is `live` holds its base's line: no entry behind it merges until its merge-candidate pass reports (ADR-093 D2; `backend/internal/mergequeue/mergequeue.go:502-504`). That pass is a verify-only pass holding `{host:<label>:capacity, local-verify:<host>}` (A2 item 5). On `local-verify` it queues FIFO behind every earlier waiter. On capacity, every earlier capacity-bound waiter reserves a slot ahead of it (A2 item 3, A4 item 1). On 2026-11-28 (#5683) a live head's pass queued in host capacity at position 6, behind 5 earlier waiters and with 4 holders against a limit of 3, and waited 10.8 min while every entry behind it waited too. A7 removes the part of such a delay that earlier waiters cause, which that record does not size. It does not shorten a wait behind a holder: the same day's 22.4 min wait in `local-verify` was behind a fan-in pass that had taken the slot 4 s earlier.
+
+**Decision.**
+1. **Trigger.** On each queued answer the host-dispatch marker gives a stage S, the server promotes S, at most once in S's current queue episode, if both hold:
+   - S is an implement stage for which `isMergeCandidateVerifyPass` returns true: its newest same-stage `stage_merge_candidate_verify_triggered` row is valid and not consumed by a same-stage `merge_candidate_verified` row (`backend/internal/server/stage_concurrency.go:505`);
+   - S's run holds its base's line: its merge-queue entry is in state `live`. Under an ADR-150 (#5641) train, only the pass of the candidate at ADR-150's position 1 qualifies.
+
+   A pass that is not host-dispatched never reaches the marker, so A7 adds nothing on the `github_actions` runner path.
+2. **Mechanism.** The promote goes through A1 item 4's audited core (`backend/internal/server/stage_concurrency_promote.go:232`): one order key on every row of S's set, written all-or-nothing, and one `stage_concurrency_promoted` audit row with reason `head_of_line` and actor kind `system`, with its own subject. A holder is never preempted.
+3. **Placement.**
+   - A7 acts only on an unpromoted S. Inside the promote transaction it checks that S is still queued and carries no promotion; an S already promoted by anyone makes it a no-op. When S is also an expedited campaign item's stage, the campaign-hotfix auto-promote runs first; if it promoted S, A7 is a no-op under this rule.
+   - A7 orders S behind every fresh waiter in its groups that carries a promotion (its order key is set), whatever the actor, and ahead of every fresh unpromoted waiter. If no representable order key satisfies both, A7 leaves S unchanged under item 4.
+   - A later promotion of another waiter, through A1 item 4 or by the campaign-hotfix auto-promote, goes ahead of S in the existing newest-promotion-wins order, subject to that actor's own rules. A later A7 promote uses this item's placement.
+   - For ADR-151 (#5697) D2's captain-priority rule, an A7 promote does not count as a non-agent promotion, so the watch may promote past S.
+4. **Fail open.** If any read the trigger needs fails (the queue entry, the trigger row or the slot status), or the promote itself fails, S keeps its FIFO position and the marker answers as it does today. The failure is logged; it is never a refusal. Queue-head eligibility is a snapshot taken for that marker request: if the entry loses the line afterwards, S keeps its key until its episode ends, and A7 does not revoke it. Pass-invalidation and merge-authorization checks remain authoritative.
+5. **What this replaces.** A4 item 3's "Only an operator promotion (A1 item 4) reorders it" now reads "Only an A1 item 4 promotion, the campaign-hotfix auto-promote or an A7 promote reorders it".
+6. **Unchanged.**
+   - D2's strict FIFO governs every waiter A7 does not promote.
+   - A2's capacity exemption from FIFO rule (b), and A4's capacity-bound reservation rule.
+   - The bounds on passes: ADR-092 D1, and ADR-150 D3's one live pass per candidate.
+   - The campaign-hotfix auto-promote.
+   - The host dispatcher's candidate order and per-tick cap (ADR-104 (#4524) Amendment A3 item 3). Dispatcher order is not an admission rule and is outside this record.
+
+**Consequences.**
+- **No migration.** The order key and the promote audit row already exist (`backend/internal/concurrency/README.md` § "Ordering and `order_key`").
+- **A second placement mode in the store.** Today `Promote` sets the order key just below every other fresh waiter's, so a promotion always goes first (README § "Ordering and `order_key`", "Two promotions: the newest wins"). Item 3 needs a mode that keys S just after the last promoted waiter in its groups, or first when none carries a promotion, and refuses, as a no-op, when S's order key is already set. Timestamp keys have microsecond resolution. Successive A7 promotions can exhaust the available interval even when few promoted waiters remain outstanding; if no representable key satisfies item 3's placement, A7 logs the placement failure and leaves S unchanged under item 4. Operator, watch-seat and hotfix promotions keep the existing mode and their actor-specific guards.
+- **Rollback.** Revert. A promoted row's order key clears at the next episode restart, as every promotion's does, and the audit rows stay as history.
+
+**Risks and residuals.**
+- **Other work waits longer, with no maximum.** Within an account, host capacity is shared across repositories. Successive live-head passes, including fresh episodes of the same pass, can repeatedly overtake unpromoted work, and this amendment sets no starvation bound. With stable, common limits, A7 passes occupy at most the governing `local-verify:<host>` limit of capacity slots (A6 item 4); the remaining capacity follows the existing admission rules, including other promotions. Lowering a limit does not evict existing holders (A6 item 2). An unpromoted pass in `local-verify`, such as a fan-in pass, can wait as long as some base on the host keeps a live head; an operator promotion is the remedy.
+- **Stale priority.** An entry can lose the line between the check and the promote, or later in the episode (item 4). This affects order only, never a holder or a limit.
+- **A promoted pass still needs a re-POST.** The promote orders S ahead of every unpromoted waiter; S is admitted on its next marker request after a slot frees. How quickly that request arrives is the dispatcher's concern (#5683), not this record's.

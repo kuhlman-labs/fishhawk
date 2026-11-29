@@ -239,6 +239,9 @@ var exportBaseline = []string{
 	// jsonschema reflection like every DTO.
 	"HoldDispatchInput",
 	"HoldDispatchOutput",
+	// #5616 / ADR-104 A3 item 3: the dispatcher's interval bound (half the
+	// server's QueueTTL), read by `fishhawk-mcp host-dispatch --interval`.
+	"HostDispatchMaxInterval",
 	"HostDispatchResult",
 	// E88.2 / #4526: the `fishhawk-mcp host-dispatch` entry points (ADR-104 host
 	// dispatcher) — the command's config, run loop, status file and pause verb.
@@ -461,6 +464,12 @@ var exportBaseline = []string{
 	"ResumeCampaignOutput",
 	"ResumeRunInput",
 	"ResumeRunOutput",
+	// E50.25 / #3925: fishhawk_resume_split_filing's I/O, exported for the
+	// SDK's jsonschema reflection like every DTO, plus the apiClient mirror of
+	// the resume route's 200/202 body.
+	"ResumeSplitFilingInput",
+	"ResumeSplitFilingOutput",
+	"ResumeSplitFilingResult",
 	"RetryStageInput",
 	"RetryStageOutput",
 	"ReviewActionHint",

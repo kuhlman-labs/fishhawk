@@ -214,14 +214,16 @@ func TestTick_QueuedStageSpawnedOnLaterTick(t *testing.T) {
 	// An OLDER fresh run arrives; the queued stage must still go first.
 	older := lh.add(-time.Hour, nil)
 	lh.tick(l)
-	if lh.spawner.n() != 1 || lh.spawner.spawns[0].Run != queuedRun.ID {
-		t.Fatalf("tick 2 spawns = %+v; want exactly the queued run", lh.spawner.spawns)
+	// ADR-104 A3 item 3: the queued run's refresh is not charged to the
+	// per-tick cap of 1, so the older fresh run is reached too, AFTER it.
+	if lh.spawner.n() != 2 || lh.spawner.spawns[0].Run != queuedRun.ID || lh.spawner.spawns[1].Run != older.ID {
+		t.Fatalf("tick 2 spawns = %+v; want the queued run first, then the older fresh run", lh.spawner.spawns)
 	}
-	if markersFor(lh.b, older.ID) != 0 {
-		t.Fatalf("older fresh run drew a marker before the queued run's episode; per-tick cap 1 should have stopped it")
+	if markersFor(lh.b, older.ID) != 1 {
+		t.Fatalf("older fresh run drew %d markers; want 1 (the uncharged refresh leaves the cap for it)", markersFor(lh.b, older.ID))
 	}
-	if len(lh.b.acts) != 1 {
-		t.Fatalf("run_auto_driven rows = %d; want 1 (one per queue episode)", len(lh.b.acts))
+	if len(lh.b.acts) != 2 {
+		t.Fatalf("run_auto_driven rows = %d; want 2 (one per queue episode: the queued run's two POSTs share one)", len(lh.b.acts))
 	}
 }
 
@@ -1096,16 +1098,30 @@ func TestOrder_DeprioritisedLeastRecentlyEvaluatedFirst(t *testing.T) {
 	}
 }
 
-// RunHostDispatcher refuses an unconfined or out-of-bound configuration
-// before touching the state dir.
+// hdUnsetDeclarationEnv unsets both host-declaration variables for the test
+// (restored at cleanup), so a value in the developer's shell cannot arm the
+// startup gate of a RunHostDispatcher-level test.
+func hdUnsetDeclarationEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{hostCapacityEnv, hostImplementLimitEnv} {
+		t.Setenv(k, "")
+		if err := os.Unsetenv(k); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestRunHostDispatcher_ConfigRefusals: RunHostDispatcher refuses an
+// unconfined or out-of-bound configuration before touching the state dir.
 func TestRunHostDispatcher_ConfigRefusals(t *testing.T) {
+	hdUnsetDeclarationEnv(t)
 	dir := filepath.Join(t.TempDir(), "state")
 	ctx := context.Background()
 	if err := RunHostDispatcher(ctx, HostDispatcherConfig{StateDir: dir}); err == nil || !strings.Contains(err.Error(), "allowed root") {
 		t.Fatalf("no roots: err = %v", err)
 	}
-	if err := RunHostDispatcher(ctx, HostDispatcherConfig{StateDir: dir, AllowedRoots: []string{"/tmp"}, Interval: 46 * time.Second}); err == nil || !strings.Contains(err.Error(), "45s") {
-		t.Fatalf("46s interval: err = %v", err)
+	if err := RunHostDispatcher(ctx, HostDispatcherConfig{StateDir: dir, AllowedRoots: []string{"/tmp"}, Interval: 31 * time.Second}); err == nil || !strings.Contains(err.Error(), "30s") {
+		t.Fatalf("31s interval: err = %v; want a refusal naming the 30s bound", err)
 	}
 	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a refused config created the state dir: %v", err)
@@ -1133,6 +1149,7 @@ func TestRunHostDispatcher_ConfigRefusals(t *testing.T) {
 // and the context pre-cancelled, so without the check the dispatcher would
 // tick once, create the state dir and exit cleanly.
 func TestRunHostDispatcher_RefusesInvalidHostCapacity(t *testing.T) {
+	hdUnsetDeclarationEnv(t)
 	t.Setenv(hostCapacityEnv, "0")
 	dir := filepath.Join(t.TempDir(), "state")
 	ctx, cancel := context.WithCancel(context.Background())
@@ -2057,5 +2074,558 @@ func TestHostDispatchLoop_HeartbeatBoundsRunRefusals(t *testing.T) {
 	}
 	if err := hb.Validate(); err != nil {
 		t.Fatalf("bounded heartbeat fails Validate: %v", err)
+	}
+}
+
+// TestHostDispatchLoop_WarnsOnTokenLabelMismatch (#5614, ADR-094 A5 label
+// match): the server echoes the label it stored the heartbeat under (the
+// token subject's). When it differs from this process's resolved label, two
+// heartbeats log exactly ONE warning naming both labels and the re-mint
+// remedy. A matching echo, and an absent echo (an older server), log nothing.
+// An empty resolved label reads as `unknown` and the remedy is
+// FISHHAWK_HOST_LABEL, never a re-mint of an empty host-dispatcher/ subject
+// (condition C6). Counterfactuals run by hand: removing the mismatch logf
+// logged nothing, RED; removing the dedupe logged two warnings, RED.
+func TestHostDispatchLoop_WarnsOnTokenLabelMismatch(t *testing.T) {
+	const warn = "ADR-094 A5 matches a declaration's label exactly"
+	for _, c := range []struct {
+		name, resolved, echo string
+		want                 int
+		contains, absent     []string
+	}{
+		{
+			name: "mismatch", resolved: "Mac", echo: "Bretts-MacBook-Pro", want: 1,
+			contains: []string{
+				"host-dispatcher/Bretts-MacBook-Pro", `markers send host label "Mac"`, "host:Mac:*",
+				"fishhawkd token issue --subject host-dispatcher/Mac", "FISHHAWK_HOST_LABEL=Bretts-MacBook-Pro",
+			},
+		},
+		{name: "match", resolved: "Mac", echo: "Mac", want: 0},
+		{name: "older server omits host_label", resolved: "Mac", echo: "", want: 0},
+		{
+			name: "empty resolved label reads unknown", resolved: "", echo: "Mac", want: 1,
+			contains: []string{"host-dispatcher/Mac", `file under host "unknown"`, "host:unknown:*", "Set FISHHAWK_HOST_LABEL=Mac"},
+			absent:   []string{"token issue", "--subject host-dispatcher/ ", "host-dispatcher/)"},
+		},
+		{name: "empty resolved label and unknown token match", resolved: "", echo: "unknown", want: 0},
+		{
+			name: "control runes in the echo are stripped", resolved: "Mac", echo: "Ev\x07il\nX", want: 1,
+			contains: []string{"host-dispatcher/EvilX"}, absent: []string{"\x07", "Evil\n"},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			lh := newHDLoopHarness(t)
+			if c.resolved != "" {
+				lh.d.r.api.hostLabel = fixedHostLabel(c.resolved)
+			}
+			log := &hdLockedLog{}
+			l := lh.loop(func(cfg *HostDispatcherConfig) { cfg.Log = log })
+			if l.hostLabel != c.resolved || l.status.Host != c.resolved {
+				t.Fatalf("loop host label = %q / status %q; want %q", l.hostLabel, l.status.Host, c.resolved)
+			}
+			body := `{"dropped_refusals":0}`
+			if c.echo != "" {
+				echo, _ := json.Marshal(c.echo)
+				body = fmt.Sprintf(`{"dropped_refusals":0,"host_label":%s}`, echo)
+			}
+			lh.mu.Lock()
+			lh.heartbeat = func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusOK, body) }
+			lh.mu.Unlock()
+			got, _, _ := hdStartPublisher(t, l)
+			for i := 1; i <= 2; i++ {
+				lh.clock = lh.clock.Add(30 * time.Second)
+				lh.tick(l)
+				if d := hdAwaitDelivery(t, got, fmt.Sprintf("tick %d", i)); d.err != nil {
+					t.Fatalf("tick %d publish err = %v; want nil (a mismatch is a warning, not a failure)", i, d.err)
+				}
+			}
+			out := log.b.String()
+			if n := log.count(warn); n != c.want {
+				t.Fatalf("%d label-mismatch warnings across two heartbeats; want %d\n%s", n, c.want, out)
+			}
+			for _, sub := range c.contains {
+				if !strings.Contains(out, sub) {
+					t.Errorf("warning lacks %q:\n%s", sub, out)
+				}
+			}
+			for _, sub := range c.absent {
+				if strings.Contains(out, sub) {
+					t.Errorf("warning carries %q:\n%s", sub, out)
+				}
+			}
+		})
+	}
+}
+
+// --- #5616 (ADR-104 A3): declaration, startup gate, share, refresh, interval --
+
+func hdIntp(n int) *int { return &n }
+
+// hdRetainedBody is an A5 server's 200 for a retained declaration.
+const hdRetainedBody = `{"dropped_refusals":0,"host_label":"devbox"}`
+
+func (lh *hdLoopHarness) setHeartbeat(code int, body string) {
+	lh.mu.Lock()
+	defer lh.mu.Unlock()
+	lh.heartbeat = func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, code, body) }
+}
+
+func (lh *hdLoopHarness) listCount() int {
+	lh.mu.Lock()
+	defer lh.mu.Unlock()
+	return len(lh.listQuery)
+}
+
+// TestHostDispatchLoop_HeartbeatDeclarationFields (#5616 test 1): the raw
+// heartbeat JSON omits an unset declaration key, and each field is sent
+// independently of the other. Mutation run: always assigning HostCapacity
+// put host_capacity on the "neither" row, RED.
+func TestHostDispatchLoop_HeartbeatDeclarationFields(t *testing.T) {
+	for _, c := range []struct {
+		name           string
+		decl           hostDeclaration
+		wantCap, wantI string // "" = key absent
+	}{
+		{name: "neither"},
+		{name: "capacity only", decl: hostDeclaration{Capacity: hdIntp(4)}, wantCap: "4"},
+		{name: "implement only", decl: hostDeclaration{ImplementLimit: hdIntp(2)}, wantI: "2"},
+		{name: "both", decl: hostDeclaration{Capacity: hdIntp(4), ImplementLimit: hdIntp(2)}, wantCap: "4", wantI: "2"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			lh := newHDLoopHarness(t)
+			l := lh.loop(nil)
+			l.declaration = c.decl
+			l.status.LastTickAt = lh.clock
+			raw, err := json.Marshal(l.heartbeatSnapshot())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var m map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &m); err != nil {
+				t.Fatal(err)
+			}
+			for key, want := range map[string]string{hostdispatcher.DeclarationFieldHostCapacity: c.wantCap, hostdispatcher.DeclarationFieldHostImplementLimit: c.wantI} {
+				got, present := m[key]
+				if want == "" && present {
+					t.Errorf("%s present (%s) in %s; want the key absent", key, got, raw)
+				}
+				if want != "" && string(got) != want {
+					t.Errorf("%s = %s in %s; want %s", key, got, raw, want)
+				}
+			}
+			// A fresh copy: mutating the snapshot never reaches the declaration.
+			hb := l.heartbeatSnapshot()
+			if hb.HostCapacity != nil && hb.HostCapacity == c.decl.Capacity {
+				t.Error("snapshot aliases the declaration's capacity pointer")
+			}
+			if hb.HostImplementLimit != nil && hb.HostImplementLimit == c.decl.ImplementLimit {
+				t.Error("snapshot aliases the declaration's implement-limit pointer")
+			}
+		})
+	}
+}
+
+// TestRunHostDispatcher_InvalidImplementLimitRefusesStart (#5616 test 2): an
+// invalid FISHHAWK_HOST_IMPLEMENT_LIMIT refuses the start naming the variable,
+// before the state dir is created. Mechanism: without the check the
+// pre-cancelled dispatcher ticks once and creates the dir.
+func TestRunHostDispatcher_InvalidImplementLimitRefusesStart(t *testing.T) {
+	hdUnsetDeclarationEnv(t)
+	t.Setenv(hostImplementLimitEnv, "0")
+	dir := filepath.Join(t.TempDir(), "state")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := RunHostDispatcher(ctx, HostDispatcherConfig{StateDir: dir, AllowedRoots: []string{"/tmp"}, BackendURL: "http://127.0.0.1:1", RunnerBinary: "/bin/true", Log: io.Discard})
+	if err == nil || !errors.Is(err, errInvalidHostImplementLimit) || !strings.Contains(err.Error(), hostImplementLimitEnv) || !strings.Contains(err.Error(), "1..64") {
+		t.Fatalf("err = %v, want a refusal naming %s and 1..64", err, hostImplementLimitEnv)
+	}
+	if _, serr := os.Stat(dir); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("a refused start created the state dir: %v", serr)
+	}
+}
+
+// TestRunHostDispatcher_DeclarationGatesBeforeAck (#5616 condition C1c): the
+// PRODUCTION wiring. With both declaration variables set and a heartbeat
+// route that fails, RunHostDispatcher's one tick POSTs a heartbeat carrying
+// both fields, then lists no runs and POSTs no marker. Counterfactuals run by
+// hand: dropping `l.declaration = decl` in RunHostDispatcher sent no fields
+// and listed runs, RED; pre-setting declarationAcked true listed runs, RED.
+func TestRunHostDispatcher_DeclarationGatesBeforeAck(t *testing.T) {
+	hdUnsetDeclarationEnv(t)
+	t.Setenv(hostCapacityEnv, "4")
+	t.Setenv(hostImplementLimitEnv, "2")
+	var mu sync.Mutex
+	var heartbeats []string
+	lists, other := 0, 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body, _ := io.ReadAll(req.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case req.Method == http.MethodPost && req.URL.Path == hostdispatcher.HeartbeatRoute:
+			heartbeats = append(heartbeats, string(body))
+			writeJSON(w, http.StatusServiceUnavailable, apiErrBody("unavailable", "down"))
+		case req.Method == http.MethodGet && req.URL.Path == "/v0/runs":
+			lists++
+			writeJSON(w, http.StatusOK, `{"items":[]}`)
+		default:
+			other++
+			writeJSON(w, http.StatusNotFound, apiErrBody("not_found", "no"))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	dir := filepath.Join(t.TempDir(), "state")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := RunHostDispatcher(ctx, HostDispatcherConfig{StateDir: dir, AllowedRoots: []string{"/tmp"}, BackendURL: srv.URL, RunnerBinary: "/bin/true", Log: io.Discard}); err != nil {
+		t.Fatalf("RunHostDispatcher: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if lists != 0 || other != 0 {
+		t.Fatalf("GET /v0/runs = %d, other requests = %d before a retained acknowledgement; want 0, 0", lists, other)
+	}
+	if len(heartbeats) == 0 {
+		t.Fatal("no heartbeat POST before the candidate pass")
+	}
+	var hb hostdispatcher.Heartbeat
+	if err := json.Unmarshal([]byte(heartbeats[0]), &hb); err != nil {
+		t.Fatal(err)
+	}
+	if hb.HostCapacity == nil || *hb.HostCapacity != 4 || hb.HostImplementLimit == nil || *hb.HostImplementLimit != 2 {
+		t.Fatalf("first heartbeat body = %s; want host_capacity 4 and host_implement_limit 2", heartbeats[0])
+	}
+	if st, err := ReadHostDispatcherStatus(dir); err != nil || st.LastTickFailure == nil || st.LastTickFailure.Code != hdRefuseDeclarationUnacked {
+		t.Fatalf("status = %+v, %v; want last_tick_failure %s", st.LastTickFailure, err, hdRefuseDeclarationUnacked)
+	}
+}
+
+// TestHostDispatchLoop_DeclarationGate_NoMarkerBeforeRetainedAck (#5616 test
+// 3, condition C2): every way the heartbeat can fail to retain the
+// declaration holds the gate: zero markers, zero spawns, zero GET /v0/runs,
+// and last_tick_failure declaration_unacknowledged. A retained 200 on the
+// next tick spawns. Mutations run: deleting the gate's return drew a marker
+// on every row, RED; accepting any 200 opened the dropped and no-echo rows,
+// RED; accepting any 2xx opened the 202 row, RED.
+func TestHostDispatchLoop_DeclarationGate_NoMarkerBeforeRetainedAck(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		code    int
+		body    string
+		timeout bool
+	}{
+		{name: "503", code: http.StatusServiceUnavailable, body: apiErrBody("unavailable", "down")},
+		{name: "400 from a pre-A5 server", code: http.StatusBadRequest, body: apiErrBody("invalid_heartbeat", "unknown field host_capacity")},
+		{name: "200 with dropped_declaration", code: http.StatusOK, body: `{"dropped_refusals":0,"dropped_declaration":"host_capacity","host_label":"devbox"}`},
+		{name: "202 with an empty object", code: http.StatusAccepted, body: `{}`},
+		{name: "202 with an otherwise retained body", code: http.StatusAccepted, body: hdRetainedBody},
+		{name: "200 with no host_label echo", code: http.StatusOK, body: `{"dropped_refusals":0}`},
+		{name: "200 with an empty object", code: http.StatusOK, body: `{}`},
+		{name: "200 with an undecodable body", code: http.StatusOK, body: `not json`},
+		{name: "timeout", timeout: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			lh := newHDLoopHarness(t)
+			run := lh.add(0, nil)
+			if c.timeout {
+				hdStallHeartbeat(t, lh)
+			} else {
+				lh.setHeartbeat(c.code, c.body)
+			}
+			log := &hdLockedLog{}
+			l := lh.loop(func(cfg *HostDispatcherConfig) { cfg.Log = log })
+			l.declaration = hostDeclaration{Capacity: hdIntp(4)}
+			l.heartbeatTimeout = 100 * time.Millisecond
+			for i := 1; i <= 2; i++ {
+				lh.clock = lh.clock.Add(30 * time.Second)
+				lh.tick(l)
+				if n := markersFor(lh.b, run.ID); n != 0 || lh.spawner.n() != 0 || lh.listCount() != 0 {
+					t.Fatalf("tick %d: markers=%d spawns=%d lists=%d; want 0, 0, 0", i, n, lh.spawner.n(), lh.listCount())
+				}
+				st := hdMustStatus(t, lh.dir)
+				if st.LastTickFailure == nil || st.LastTickFailure.Code != hdRefuseDeclarationUnacked || st.State(lh.clock) != "failing" {
+					t.Fatalf("tick %d: last_tick_failure = %+v state %s; want %s, failing", i, st.LastTickFailure, st.State(lh.clock), hdRefuseDeclarationUnacked)
+				}
+			}
+			// C6: the held line logs once per episode, not once per tick.
+			if n := log.count("markers held until the host declaration is acknowledged"); n != 1 {
+				t.Fatalf("held-markers line logged %d times across two held ticks; want 1\n%s", n, log.b.String())
+			}
+			lh.setHeartbeat(http.StatusOK, hdRetainedBody)
+			lh.clock = lh.clock.Add(30 * time.Second)
+			lh.tick(l)
+			if lh.spawner.n() != 1 || markersFor(lh.b, run.ID) != 1 {
+				t.Fatalf("after a retained 200: spawns=%d markers=%d; want 1, 1", lh.spawner.n(), markersFor(lh.b, run.ID))
+			}
+			if st := hdMustStatus(t, lh.dir); st.LastTickFailure != nil {
+				t.Fatalf("after a retained 200: last_tick_failure = %+v; want none", st.LastTickFailure)
+			}
+		})
+	}
+}
+
+// TestHostDispatchLoop_DeclarationGate_FirstHeartbeatBeforeCandidatePass
+// (#5616 test 4): with no publisher goroutine and a retained 200, the FIRST
+// tick spawns, its heartbeat POST precedes the first GET /v0/runs, and the
+// token-label mismatch warning is logged before the list. Counterfactual run
+// by hand: deleting the synchronous publish call left the first tick without
+// an acknowledgement and without a spawn, RED.
+func TestHostDispatchLoop_DeclarationGate_FirstHeartbeatBeforeCandidatePass(t *testing.T) {
+	lh := newHDLoopHarness(t)
+	lh.d.r.api.hostLabel = fixedHostLabel("Mac")
+	run := lh.add(0, nil)
+	heartbeatListsBefore := -1
+	lh.mu.Lock()
+	lh.heartbeat = func(w http.ResponseWriter, _ *http.Request) {
+		lh.mu.Lock()
+		if heartbeatListsBefore < 0 {
+			heartbeatListsBefore = len(lh.listQuery)
+		}
+		lh.mu.Unlock()
+		writeJSON(w, http.StatusOK, `{"dropped_refusals":0,"host_label":"Bretts-MacBook-Pro"}`)
+	}
+	lh.mu.Unlock()
+	warnListsBefore := -1
+	log := &hdOrderLog{onWrite: func(p string) {
+		if strings.Contains(p, "ADR-094 A5 matches a declaration's label exactly") && warnListsBefore < 0 {
+			warnListsBefore = lh.listCount()
+		}
+	}}
+	l := lh.loop(func(cfg *HostDispatcherConfig) { cfg.Log = log })
+	l.declaration = hostDeclaration{Capacity: hdIntp(4), ImplementLimit: hdIntp(2)}
+	lh.tick(l)
+	if lh.spawner.n() != 1 || markersFor(lh.b, run.ID) != 1 {
+		t.Fatalf("first tick: spawns=%d markers=%d; want 1, 1 (the synchronous heartbeat opens the gate)", lh.spawner.n(), markersFor(lh.b, run.ID))
+	}
+	if heartbeatListsBefore != 0 || lh.listCount() == 0 {
+		t.Fatalf("first heartbeat POST saw %d prior GET /v0/runs (total %d); want it before the first list", heartbeatListsBefore, lh.listCount())
+	}
+	if warnListsBefore != 0 {
+		t.Fatalf("label-mismatch warning logged after %d GET /v0/runs; want it at startup, before the first list", warnListsBefore)
+	}
+}
+
+// hdOrderLog is a log sink that calls onWrite with each line.
+type hdOrderLog struct {
+	mu      sync.Mutex
+	onWrite func(string)
+}
+
+func (w *hdOrderLog) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.onWrite(string(p))
+	return len(p), nil
+}
+
+// TestHostDispatchLoop_DeclarationGate_StaysOpenAfterAck (#5616 test 5): once
+// acknowledged, a failing heartbeat no longer holds markers. Mutation run:
+// resetting declarationAcked on a publish failure held run B, RED.
+func TestHostDispatchLoop_DeclarationGate_StaysOpenAfterAck(t *testing.T) {
+	lh := newHDLoopHarness(t)
+	a := lh.add(0, nil)
+	lh.setHeartbeat(http.StatusOK, hdRetainedBody)
+	l := lh.loop(nil)
+	l.declaration = hostDeclaration{ImplementLimit: hdIntp(2)}
+	lh.tick(l)
+	if lh.spawner.n() != 1 || lh.spawner.spawns[0].Run != a.ID {
+		t.Fatalf("tick 1 spawns = %+v; want run A", lh.spawner.spawns)
+	}
+	lh.setHeartbeat(http.StatusServiceUnavailable, apiErrBody("unavailable", "down"))
+	// The deferred tail's heartbeat fails too: drive it through publishOnce.
+	if l.publishOnce(context.Background(), l.heartbeatSnapshot()) {
+		t.Fatal("a 503 reported a retained acknowledgement")
+	}
+	b := lh.add(time.Minute, nil)
+	lh.clock = lh.clock.Add(30 * time.Second)
+	lh.tick(l)
+	if lh.spawner.n() != 2 || markersFor(lh.b, b.ID) != 1 {
+		t.Fatalf("after an acknowledgement then a 503: spawns=%d markers(B)=%d; want 2, 1", lh.spawner.n(), markersFor(lh.b, b.ID))
+	}
+}
+
+// TestHostDispatchLoop_NoDeclarationNoGate (#5616 test 6): an unconfigured
+// dispatcher is never gated, even behind a failing heartbeat. Mutation run:
+// deriving the gate from !acked alone (dropping configured()) held it, RED.
+func TestHostDispatchLoop_NoDeclarationNoGate(t *testing.T) {
+	lh := newHDLoopHarness(t)
+	run := lh.add(0, nil)
+	lh.setHeartbeat(http.StatusServiceUnavailable, apiErrBody("unavailable", "down"))
+	l := lh.loop(nil)
+	lh.tick(l)
+	if lh.spawner.n() != 1 || markersFor(lh.b, run.ID) != 1 {
+		t.Fatalf("unconfigured: spawns=%d markers=%d; want 1, 1", lh.spawner.n(), markersFor(lh.b, run.ID))
+	}
+	if n := len(hdHeartbeatPosts(lh.b)); n != 0 {
+		t.Fatalf("unconfigured tick POSTed %d synchronous heartbeats; want 0 (no publisher is running)", n)
+	}
+}
+
+// TestHostDispatchLoop_HeartbeatLogsDroppedDeclaration (#5616 test 7,
+// condition C6): dropped host_capacity, host_capacity, host_implement_limit
+// log two lines (once per distinct value), and the server-echoed value is
+// bounded with hostdispatcher.BoundText. Mutations run: removing the dedupe
+// logged 3, RED; removing BoundText logged the control rune, RED.
+func TestHostDispatchLoop_HeartbeatLogsDroppedDeclaration(t *testing.T) {
+	lh := newHDLoopHarness(t)
+	log := &hdLockedLog{}
+	l := lh.loop(func(c *HostDispatcherConfig) { c.Log = log })
+	l.declaration = hostDeclaration{Capacity: hdIntp(4)}
+	l.status.LastTickAt = lh.clock
+	const line = "the server dropped this host's declaration"
+	for i, step := range []struct {
+		dropped string
+		logged  int
+	}{
+		{"host_capacity", 1}, {"host_capacity", 1}, {"host_implement_limit", 2}, {"ev\x07il\nX", 3},
+	} {
+		dd, _ := json.Marshal(step.dropped)
+		lh.setHeartbeat(http.StatusOK, fmt.Sprintf(`{"dropped_refusals":0,"dropped_declaration":%s,"host_label":"devbox"}`, dd))
+		if l.publishOnce(context.Background(), l.heartbeatSnapshot()) {
+			t.Fatalf("step %d: a dropped declaration reported retained", i+1)
+		}
+		if n := log.count(line); n != step.logged {
+			t.Fatalf("step %d (%q): %d lines; want %d\n%s", i+1, step.dropped, n, step.logged, log.b.String())
+		}
+	}
+	out := log.b.String()
+	if !strings.Contains(out, "dropped_declaration=host_implement_limit") || !strings.Contains(out, "dropped_declaration=evilX") || strings.Contains(out, "\x07") {
+		t.Fatalf("log does not name the bounded dropped field:\n%q", out)
+	}
+	if l.declarationAcked.Load() {
+		t.Fatal("a dropped declaration latched the acknowledgement")
+	}
+}
+
+// TestHostDispatchLoop_PublisherRaceWithSyncPublish (#5616 condition C5):
+// under -race, the publisher goroutine keeps POSTing the deferred tail's
+// snapshots while unacknowledged ticks publish synchronously, so both write
+// the publisher-owned fields. Counterfactual run by hand: removing pubMu's
+// Lock/Unlock in publishOnce reported a DATA RACE on heartbeatLastErr, RED.
+func TestHostDispatchLoop_PublisherRaceWithSyncPublish(t *testing.T) {
+	lh := newHDLoopHarness(t)
+	l := lh.loop(nil)
+	l.declaration = hostDeclaration{Capacity: hdIntp(4)}
+	var calls atomic.Int64
+	// Success without a host_label echo: never retained, and every call
+	// writes heartbeatLastErr without logging.
+	l.publishHeartbeat = func(context.Context, hostdispatcher.Heartbeat) (hostdispatcher.HeartbeatResponse, int, error) {
+		calls.Add(1)
+		time.Sleep(time.Millisecond)
+		return hostdispatcher.HeartbeatResponse{}, http.StatusOK, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := l.startHeartbeatPublisher(ctx)
+	for range 30 {
+		lh.clock = lh.clock.Add(30 * time.Second)
+		lh.tick(l)
+	}
+	cancel()
+	<-done
+	if n := calls.Load(); n < 31 {
+		t.Fatalf("publish calls = %d; want the 30 synchronous ones plus the publisher's", n)
+	}
+	if lh.listCount() != 0 || !l.declarationGateClosed() {
+		t.Fatalf("lists = %d gate closed = %v; want 0, true", lh.listCount(), l.declarationGateClosed())
+	}
+}
+
+// TestTick_MaxInFlightUnsetDoesNotBind (#5616 test 8, ADR-104 A3 item 1): with
+// no dispatcher share (MaxInFlight 0), three running ledger entries do not
+// stop a fourth run's marker. Mutation run: dropping the `> 0` guard refused
+// cap_reached:max_in_flight, RED.
+func TestTick_MaxInFlightUnsetDoesNotBind(t *testing.T) {
+	lh := newHDLoopHarness(t)
+	busy := func(r *hdRun) {
+		r.AutoDispatch = false
+		r.Stages[0].State = "running"
+	}
+	a, b, c := lh.add(0, busy), lh.add(0, busy), lh.add(0, busy)
+	fourth := lh.add(0, nil)
+	seedLedger(t, lh.dir, hdLedger{InFlight: map[string]hdLedgerEntry{
+		a.Stages[0].ID: {RunID: a.ID, StageID: a.Stages[0].ID},
+		b.Stages[0].ID: {RunID: b.ID, StageID: b.Stages[0].ID},
+		c.Stages[0].ID: {RunID: c.ID, StageID: c.Stages[0].ID},
+	}})
+	l := lh.loop(func(cfg *HostDispatcherConfig) { cfg.MaxInFlight = 0 })
+	if l.cfg.MaxInFlight != 0 {
+		t.Fatalf("withDefaults MaxInFlight = %d; want 0 (no share)", l.cfg.MaxInFlight)
+	}
+	lh.tick(l)
+	if markersFor(lh.b, fourth.ID) != 1 || lh.spawner.n() != 1 {
+		t.Fatalf("no share: markers=%d spawns=%d; want 1, 1", markersFor(lh.b, fourth.ID), lh.spawner.n())
+	}
+	if o, _ := outcomeFor(l, fourth.ID); o.Refusal == hdRefuseCapInFlight {
+		t.Fatalf("outcome = %+v; an unset share must not refuse %s", o, hdRefuseCapInFlight)
+	}
+}
+
+// TestTick_QueuedRefreshesExemptFromPerTickCap (#5616 test 10, ADR-104 A3 item
+// 3): with PerTickCap 1, three runs this process recorded as queued and two
+// new runs, one tick POSTs the three refreshes plus ONE new marker; the fifth
+// run is unreached and the tick records cap_reached:per_tick. An admitted
+// refresh spawns without spending the cap. Mutation run: charging refreshes
+// drew one marker, RED.
+func TestTick_QueuedRefreshesExemptFromPerTickCap(t *testing.T) {
+	lh := newHDLoopHarness(t)
+	q1, q2, q3 := lh.add(0, nil), lh.add(time.Second, nil), lh.add(2*time.Second, nil)
+	queuedPosts := map[string]int{}
+	lh.b.marker = func(runID, _ string) (int, string) {
+		if runID == q1.ID || runID == q2.ID || runID == q3.ID {
+			queuedPosts[runID]++
+			// q1 is admitted on its refresh; q2 and q3 stay queued.
+			if runID == q1.ID && queuedPosts[runID] == 2 {
+				return 200, `{"transitioned":true,"stage_state":"dispatched"}`
+			}
+			return 409, queuedBody()
+		}
+		return 200, `{"transitioned":true,"stage_state":"dispatched"}`
+	}
+	l := lh.loop(func(c *HostDispatcherConfig) { c.PerTickCap = 10 })
+	lh.tick(l)
+	if len(l.queued) != 3 {
+		t.Fatalf("tick 1 queued %d runs; want 3", len(l.queued))
+	}
+	n1, n2 := lh.add(time.Hour, nil), lh.add(2*time.Hour, nil)
+	l.cfg.PerTickCap = 1
+	lh.clock = lh.clock.Add(30 * time.Second)
+	lh.tick(l)
+	for _, r := range []*hdRun{q1, q2, q3} {
+		if n := markersFor(lh.b, r.ID); n != 2 {
+			t.Fatalf("queued run %s drew %d markers across two ticks; want 2 (its refresh is uncharged)", r.ID, n)
+		}
+	}
+	if markersFor(lh.b, n1.ID) != 1 || markersFor(lh.b, n2.ID) != 0 {
+		t.Fatalf("new runs: markers(n1)=%d markers(n2)=%d; want 1, 0", markersFor(lh.b, n1.ID), markersFor(lh.b, n2.ID))
+	}
+	if lh.spawner.n() != 2 || lh.spawner.spawns[0].Run != q1.ID || lh.spawner.spawns[1].Run != n1.ID {
+		t.Fatalf("spawns = %+v; want the admitted refresh q1, then the new run n1", lh.spawner.spawns)
+	}
+	if st := hdMustStatus(t, lh.dir); st.LastRefusalCode != hdRefuseCapPerTick || st.LastRefusalRunID != n2.ID {
+		t.Fatalf("last refusal = %s run=%s; want %s on the fifth run %s", st.LastRefusalCode, st.LastRefusalRunID, hdRefuseCapPerTick, n2.ID)
+	}
+}
+
+// TestHostDispatcherConfig_IntervalBound (#5616 test 11): the bound is half
+// the queue TTL: 30s is accepted, 31s is refused with a message naming 30s.
+func TestHostDispatcherConfig_IntervalBound(t *testing.T) {
+	if HostDispatchMaxInterval != 30*time.Second || hostDispatchDefaultInterval != HostDispatchMaxInterval {
+		t.Fatalf("HostDispatchMaxInterval = %s default %s; want 30s, 30s", HostDispatchMaxInterval, hostDispatchDefaultInterval)
+	}
+	base := HostDispatcherConfig{AllowedRoots: []string{"/tmp"}, StateDir: "/tmp/x"}
+	ok := base
+	ok.Interval = 30 * time.Second
+	if _, err := ok.withDefaults(); err != nil {
+		t.Fatalf("30s refused: %v", err)
+	}
+	bad := base
+	bad.Interval = 31 * time.Second
+	if _, err := bad.withDefaults(); err == nil || !strings.Contains(err.Error(), "30s") || !strings.Contains(err.Error(), "1m0s queue TTL") {
+		t.Fatalf("31s: err = %v; want a refusal naming 30s and the 1m0s queue TTL", err)
+	}
+	neg := base
+	neg.MaxInFlight = -1
+	if _, err := neg.withDefaults(); err == nil {
+		t.Fatal("a negative MaxInFlight was accepted")
 	}
 }
