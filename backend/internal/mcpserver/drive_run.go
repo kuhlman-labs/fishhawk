@@ -299,7 +299,7 @@ type DriveRunInput struct {
 	RunID        string `json:"run_id" jsonschema:"Fishhawk run UUID; the local runner_kind:local run to drive between human gates"`
 	WorkingDir   string `json:"working_dir,omitempty" jsonschema:"checkout the runner runs in. OPTIONAL when the run carries a start_run binding (E66.42 / #2482): omit it to INHERIT the bound checkout. An explicit value is an override and must match the binding after path cleaning — a conflicting value is refused. Over the HTTP MCP transport (fishhawkd's /mcp route, or fishhawk-mcp --transport http) an omitted-and-unbound or relative value is refused — the server's cwd is the daemon's own checkout. On the stdio transport an omitted-and-unbound value defaults to the client-spawned process's own directory (resolved to an absolute path) Over the HTTP MCP transport the path must resolve inside an operator-configured allowed checkout root (fishhawkd --mcp-allowed-roots / FISHHAWKD_MCP_ALLOWED_ROOTS, fishhawk-mcp --allowed-roots / FISHHAWK_MCP_ALLOWED_ROOTS); a path outside every root — or any path at all when no root is configured — is refused path_outside_allowed_roots. The INHERITED binding is confined identically, so a bound checkout stays usable exactly when it is itself inside a root."`
 	GitHubRepo   string `json:"github_repo,omitempty" jsonschema:"repo slug (owner/name, or the GitLab path_with_namespace); defaults to the run row's repo for a gitlab run, else auto-detected from working_dir's origin remote when empty"`
-	BaseBranch   string `json:"base_branch,omitempty" jsonschema:"base branch for the implement-stage PR; when omitted, the run's forge default_branch (GET /v0/runs/{run_id}) is used, and the call is refused (stopped_reason base_branch_unresolved, naming default_branch_unresolved_reason) when it is unresolved (a gitlab run always reports forge_unsupported, so pass it)"`
+	BaseBranch   string `json:"base_branch,omitempty" jsonschema:"base branch for the implement-stage PR; when omitted, the run's forge default_branch (GET /v0/runs/{run_id}) is used, and the call is refused (stopped_reason base_branch_unresolved, naming default_branch_unresolved_reason) when it is unresolved (a gitlab run always reports forge_unsupported, so pass it) On a DEPENDENT decomposition child the host-dispatch marker's base_branch (the parent's consolidated branch, #2363) wins over this value and over the default branch, and the marker refuses wave_not_integrated until the predecessor slices are merged"`
 	RunnerBinary string `json:"runner_binary,omitempty" jsonschema:"path to fishhawk-runner; on stdio resolved in order: this input, FISHHAWK_RUNNER_BIN env, sibling to this binary, then PATH. Over the HTTP MCP transport a supplied value is refused runner_binary_not_allowed_over_http and the daemon resolves only from its own FISHHAWK_RUNNER_BIN, sibling, then PATH"`
 	MaxMinutes   int    `json:"max_minutes,omitempty" jsonschema:"wall-clock budget in minutes for this drive; clamped to [1,240], default 60. Every return is resumable by re-invoking with the same run_id"`
 }
@@ -1157,6 +1157,15 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 				out.NextActions = driveSlotQueuedActions(runUUID, disp.ID, disp.Type, in.WorkingDir)
 				return nil, out, nil
 			}
+			// A DEPENDENT decomposition child spawns against the marker's
+			// base_branch (the parent's consolidated branch, #2363 / #5299),
+			// not the input or the run's default branch; an empty value keeps
+			// the composed base.
+			var markerWarning string
+			argv, markerWarning = markerSpawnArgv(argv, hdRes)
+			if markerWarning != "" {
+				out.Warnings = append(out.Warnings, markerWarning)
+			}
 			env := append(os.Environ(), "FISHHAWK_API_TOKEN="+r.api.token)
 			if _, spwErr := spawn(binary, argv, env, runUUID.String(), disp.ID, report, probe); spwErr != nil {
 				out.StoppedReason = stoppedStageFailed
@@ -1888,11 +1897,14 @@ const CategoryRunAutoDriven = "run_auto_driven"
 // the env with the token CURRENT at that moment. So a binary or token change
 // while the stage is queued is picked up. Unlike the loop, it re-resolves the
 // binary even under an injected driveSpawn seam: the waiter's spawn is
-// deferred, and only an admission-time read is fresh. The admitting response
-// is not read: the drive's base branch is the input or the run's default
-// branch, as on an immediate admission.
+// deferred, and only an admission-time read is fresh. The admitting response's
+// base_branch is applied through markerSpawnArgv (#5299), as on an immediate
+// admission: a DEPENDENT decomposition child spawns against the parent's
+// consolidated branch the server named, and an empty value keeps the drive's
+// base branch (the input or the run's default branch). The waiter has no
+// output channel, so the override warning is dropped.
 func (r *runResolver) driveQueuedPrepare(argvIn RunStageInput, disp Stage, repo, baseBranch string, forgeTarget runForgeTarget, runnerBinary string) func(*HostDispatchResult) (slotSpawnInputs, error) {
-	return func(*HostDispatchResult) (slotSpawnInputs, error) {
+	return func(admit *HostDispatchResult) (slotSpawnInputs, error) {
 		binary, err := r.resolveRunnerBinary(runnerBinary)
 		if err != nil {
 			return slotSpawnInputs{}, err
@@ -1901,6 +1913,7 @@ func (r *runResolver) driveQueuedPrepare(argvIn RunStageInput, disp Stage, repo,
 		if err != nil {
 			return slotSpawnInputs{}, err
 		}
+		argv, _ = markerSpawnArgv(argv, admit)
 		return slotSpawnInputs{binary: binary, argv: argv, env: append(os.Environ(), "FISHHAWK_API_TOKEN="+r.api.token)}, nil
 	}
 }
