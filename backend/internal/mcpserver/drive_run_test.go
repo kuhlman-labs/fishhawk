@@ -70,6 +70,10 @@ type driveFakeBackend struct {
 	// "main" so every legacy fixture keeps resolving an omitted base_branch.
 	defaultBranch                 string
 	defaultBranchUnresolvedReason string
+	// hostDispatchBaseBranch is the 200 marker's base_branch (#5299): the
+	// server names a DEPENDENT decomposition child's consolidated base there.
+	// Empty (every pre-existing fixture) leaves the key absent.
+	hostDispatchBaseBranch string
 	// requestLog records every request as "METHOD path" in arrival order, and
 	// getRunCalls counts GET /v0/runs/{id} — the forge-target pins read them.
 	requestLog  []string
@@ -300,7 +304,7 @@ func (f *driveFakeBackend) handler() http.HandlerFunc {
 				}
 				state = f.stages[i].State
 			}
-			_ = json.NewEncoder(w).Encode(HostDispatchResult{Transitioned: transitioned, StageState: state})
+			_ = json.NewEncoder(w).Encode(HostDispatchResult{Transitioned: transitioned, StageState: state, BaseBranch: f.hostDispatchBaseBranch})
 
 		case r.Method == http.MethodPost && strings.HasSuffix(path, "/reap-failure"):
 			f.mu.Lock()
@@ -6514,4 +6518,86 @@ func TestDriveRun_MergeNotReadyNonResumableStops(t *testing.T) {
 			}
 		})
 	}
+}
+
+// --- marker base for a dependent decomposition child (#5299) ---------------
+
+// TestDriveRun_DependentChild_SpawnsOnMarkerBaseBranch: an IMMEDIATE admission
+// whose 200 marker names the parent's consolidated branch spawns the implement
+// against it, not the run's default branch "main"; the override warning rides
+// out.Warnings, and the drive still reaches merged through the unchanged
+// head-pinned merge path (#4676).
+func TestDriveRun_DependentChild_SpawnsOnMarkerBaseBranch(t *testing.T) {
+	f := gitlabParkedImplementFake("")
+	f.forge, f.forgeBaseURL = "", ""
+	f.defaultBranch, f.defaultBranchUnresolvedReason = "main", ""
+	f.hostDispatchBaseBranch = markerBaseFixture
+	rec := &spawnRecorder{}
+	r, srv := newDriveResolver(t, f, rec)
+	defer srv.Close()
+	r.driveMaxWallclock = 5 * time.Second
+
+	_, out, err := r.driveRun(context.Background(), nil, DriveRunInput{RunID: f.runID.String(), GitHubRepo: "x/y"})
+	if err != nil {
+		t.Fatalf("driveRun: %v", err)
+	}
+	if out.StoppedReason != stoppedMerged {
+		t.Fatalf("stopped_reason = %q, want merged; warnings=%v", out.StoppedReason, out.Warnings)
+	}
+	argv := rec.argvFor("implement")
+	if argv == nil {
+		t.Fatalf("no implement spawn recorded; spawned %v", rec.list())
+	}
+	assertSpawnedOnMarkerBase(t, argv, "main")
+	if joined := strings.Join(out.Warnings, "\n"); !strings.Contains(joined, "DEPENDENT decomposition child") || !strings.Contains(joined, markerBaseFixture) {
+		t.Errorf("warnings = %q, want the marker-base override warning", out.Warnings)
+	}
+}
+
+// TestDriveRun_DependentChild_QueuedSpawnsOnAdmittingBaseBranch: the drive's
+// queued prepare (driveQueuedPrepare) takes the ADMITTING response's
+// base_branch, so the waiter's spawn through the drive's own spawn closure
+// carries the consolidated branch, not "main".
+func TestDriveRun_DependentChild_QueuedSpawnsOnAdmittingBaseBranch(t *testing.T) {
+	f := newDriveFake("running", []Stage{
+		stg(drivePlanID, "plan", "succeeded", 0),
+		stg(driveImplID, "implement", "awaiting_host_dispatch", 1),
+	})
+	f.hostDispatchQueued = true
+	f.hostDispatchBaseBranch = markerBaseFixture
+	f.setOnGate(func(f *driveFakeBackend) AutoDriveOutcome { return AutoDriveOutcome{Note: "observe-only"} })
+	r, srv := newDriveResolver(t, f, &spawnRecorder{})
+	t.Cleanup(srv.Close) // after the waiter drain (LIFO)
+	queuedDriveSeams(t)
+	r.getenv = driveRunnerBinEnv(func() string { return "/fake/fishhawk-runner" })
+	var mu sync.Mutex
+	var spawned [][]string
+	r.driveSpawn = func(_ string, argv, _ []string, _, _ string, _ detachedFailureReporter, _ detachedStageStateProbe) (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		spawned = append(spawned, append([]string(nil), argv...))
+		return "/tmp/log", nil
+	}
+	var captured []slotWaiterSpec
+	saved := startSlotWaiter
+	startSlotWaiter = func(spec slotWaiterSpec) (string, <-chan struct{}) {
+		captured = append(captured, spec)
+		return slotWaiterStarted, nil
+	}
+	t.Cleanup(func() { startSlotWaiter = saved })
+
+	_, out, err := r.driveRun(context.Background(), nil, DriveRunInput{RunID: f.runID.String(), WorkingDir: t.TempDir(), GitHubRepo: "x/y"})
+	if err != nil || out.StoppedReason != stoppedAwaitingConcurrencySlot || len(captured) != 1 {
+		t.Fatalf("driveRun = %q, %v, waiter starts %d; want one queued waiter", out.StoppedReason, err, len(captured))
+	}
+	f.admitQueued()
+	_, done := slotWaiters.start(captured[0])
+	waitDone(t, done)
+	mu.Lock()
+	got := append([][]string(nil), spawned...)
+	mu.Unlock()
+	if len(got) != 1 {
+		t.Fatalf("spawns = %d, want exactly one on admission through the drive's spawn closure", len(got))
+	}
+	assertSpawnedOnMarkerBase(t, got[0], "main")
 }
