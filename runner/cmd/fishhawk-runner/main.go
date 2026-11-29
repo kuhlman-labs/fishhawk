@@ -1967,6 +1967,11 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			return exitFailure
 		}
 		fixupCheckoutMoved = true
+		// #4786: the checked-out tip is the pass's true start point and probe 1's
+		// lineage anchor. fixupBaseTipSHA is read AFTER the agent and verify ran,
+		// so an agent that stashed and then committed would leave its stash's
+		// parent below that post-agent tip.
+		cfg.fixupCheckoutTipSHA = tipSHA
 		if fixupExpectedHeadSHA != "" && tipSHA != fixupExpectedHeadSHA {
 			_, _ = fmt.Fprintf(logSink,
 				`{"event":"fixup_base_mismatch","run_id":%q,"stage_id":%q,"branch":%q,"fetched_tip_sha":%q,"expected_head_sha":%q}`+"\n",
@@ -11201,7 +11206,11 @@ func openPRAndShipArtifact(ctx context.Context, cfg config, logSink io.Writer, c
 		// rather than silently skip — with no baseline the runner cannot prove the
 		// work landed, which is the condition the incident exploited. Since #3023
 		// the STASH read is the sole input to this signal: the reflog is no longer
-		// read at all, so a reflog fault no longer fails the pass closed.
+		// read at all, so a reflog fault no longer fails the pass closed. The
+		// stack is the SHARED refs/stash, so #4786 filters this baseline's
+		// net-new entries by lineage at check time: an entry counts only when its
+		// first parent descends from cfg.fixupCheckoutTipSHA (or the base tip, per
+		// stashLineageAnchors); the rest are logged as fixup_stash_foreign_ignored.
 		fixupPreStash, fixupSnapshotErr = fixupStashList(ctx, repoDir)
 		if fixupSnapshotErr != nil {
 			_, _ = fmt.Fprintf(logSink,
@@ -12033,12 +12042,20 @@ func openPRAndShipArtifact(ctx context.Context, cfg config, logSink io.Writer, c
 				return fmt.Errorf("%w: fix-up pre-push snapshot unavailable, cannot prove work landed: %v",
 					gitops.ErrVerifyInfraFailure, fixupSnapshotErr)
 			}
-			reasons, sErr := strandedFixupWork(ctx, repoDir, fixupBaseTipSHA, fixupPreStash, verifiedTreeSHA)
+			reasons, foreignStash, sErr := strandedFixupWork(ctx, repoDir, fixupBaseTipSHA, cfg.fixupCheckoutTipSHA, fixupPreStash, verifiedTreeSHA)
 			if sErr != nil {
 				// A probe failure is infrastructure (category C): re-run in place
 				// rather than silently reporting success over unproven work.
 				return fmt.Errorf("%w: fix-up stranded-work probe failed: %v",
 					gitops.ErrVerifyInfraFailure, sErr)
+			}
+			// #4786: a net-new entry made in another worktree (the stash stack is
+			// shared) is not this pass's work, but it is never dropped silently.
+			for _, f := range foreignStash {
+				anchorsJSON, _ := json.Marshal(f.Anchors)
+				_, _ = fmt.Fprintf(logSink,
+					`{"event":"fixup_stash_foreign_ignored","run_id":%q,"stage_id":%q,"stash_sha":%q,"parent_sha":%q,"anchors":%s}`+"\n",
+					cfg.runID, cfg.stageID, f.SHA, f.Parent, anchorsJSON)
 			}
 			if len(reasons) > 0 {
 				localHead, _ := fixupLocalHead(ctx, repoDir)
