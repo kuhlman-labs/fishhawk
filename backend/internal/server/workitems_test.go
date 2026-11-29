@@ -8,9 +8,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -3908,6 +3908,10 @@ func TestFileWorkItem_SequentialNumberFileErrorBurnsNumber(t *testing.T) {
 	if got, _ := env.Details["number_consumed"].(float64); got != 148 {
 		t.Errorf("details.number_consumed = %v, want 148 (details=%v)", env.Details["number_consumed"], env.Details)
 	}
+	// The same 502 still redacts a key that is not on the allow-list.
+	if got, ok := env.Details["error"]; ok {
+		t.Errorf("details.error = %v, want redacted from the 5xx body", got)
+	}
 	for _, want := range []string{
 		`level=WARN msg="sequential number consumed by an ambiguous filing failure"`,
 		"repo=kuhlman-labs/fishhawk prefix=ADR- number=148",
@@ -3923,6 +3927,21 @@ func TestFileWorkItem_SequentialNumberFileErrorBurnsNumber(t *testing.T) {
 	fileExpecting(t, s, adrFiling("Retry"), http.StatusCreated)
 
 	assertFiledTitles(t, fp, "[ADR-148] Lost", "[ADR-149] Retry")
+}
+
+// firstFileFault is the real GitHub provider with a fault armed around its first
+// File call only, so number discovery (and the retry) run healthy.
+type firstFileFault struct {
+	*workmgmtgithub.Provider
+	arm func(*workmgmt.ProviderRequest) (disarm func())
+}
+
+func (p *firstFileFault) File(ctx context.Context, req workmgmt.ProviderRequest) (*workmgmt.CreatedItem, error) {
+	if arm := p.arm; arm != nil {
+		p.arm = nil
+		defer arm(&req)()
+	}
+	return p.Provider.File(ctx, req)
 }
 
 // TestFileWorkItem_SequentialNumberGitHubCreateFailureClasses drives the real
@@ -3943,26 +3962,61 @@ func TestFileWorkItem_SequentialNumberGitHubCreateFailureClasses(t *testing.T) {
 			_, _ = w.Write([]byte(body))
 		}
 	}
+	// quoting answers with a body that reads like another class's wrapper chain.
+	quoting := func(code int, body string) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(code)
+			_, _ = w.Write([]byte(body))
+		}
+	}
+	type armFunc = func(*githubclient.Client, *workmgmt.ProviderRequest) func()
+	resolver := func(url string, err error) armFunc {
+		return func(gh *githubclient.Client, _ *workmgmt.ProviderRequest) func() {
+			gh.ResolveBaseURL = func(context.Context, string) (string, error) { return url, err }
+			return func() { gh.ResolveBaseURL = nil }
+		}
+	}
+	// A case sets either fail (the server answers the first create) or arm (the
+	// first create fails inside this process and never reaches the server).
 	cases := []struct {
 		name  string
 		fail  http.HandlerFunc
+		arm   armFunc
 		burns bool
 	}{
-		{"403 forbidden", status(http.StatusForbidden), false},
-		{"404 not found", status(http.StatusNotFound), false},
-		{"422 validation", status(http.StatusUnprocessableEntity), false},
-		{"429 rate limit", status(http.StatusTooManyRequests), false},
-		{"500", status(http.StatusInternalServerError), true},
-		{"502", status(http.StatusBadGateway), true},
+		{name: "resolver deadline", arm: resolver("", context.DeadlineExceeded)},
+		{name: "resolver unparseable url", arm: resolver("https://[::1", nil)},
+		{name: "token network error", arm: func(gh *githubclient.Client, _ *workmgmt.ProviderRequest) func() {
+			healthy := gh.Tokens
+			gh.Tokens = &fakeTokenProvider{err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}}
+			return func() { gh.Tokens = healthy }
+		}},
+		{name: "request build error", arm: func(gh *githubclient.Client, _ *workmgmt.ProviderRequest) func() {
+			healthy := gh.BaseURL
+			gh.BaseURL = "http://[::1"
+			return func() { gh.BaseURL = healthy }
+		}},
+		{name: "provider zero-scope guard", arm: func(_ *githubclient.Client, req *workmgmt.ProviderRequest) func() {
+			req.Target.Scope = forge.CredentialScope{}
+			return func() {}
+		}},
+		{"502 quoting a pre-send wrapper", quoting(http.StatusBadGateway, "workmgmt/github: create issue: githubclient: get token: x"), nil, true},
+		{"403 quoting a 500", quoting(http.StatusForbidden, "workmgmt/github: create issue: githubclient: create issue: 500: x"), nil, false},
+		{"403 forbidden", status(http.StatusForbidden), nil, false},
+		{"404 not found", status(http.StatusNotFound), nil, false},
+		{"422 validation", status(http.StatusUnprocessableEntity), nil, false},
+		{"429 rate limit", status(http.StatusTooManyRequests), nil, false},
+		{"500", status(http.StatusInternalServerError), nil, true},
+		{"502", status(http.StatusBadGateway), nil, true},
 		{"client timeout", func(_ http.ResponseWriter, r *http.Request) {
 			select {
 			case <-r.Context().Done():
 			case <-time.After(timescale.D(10 * time.Second)):
 			}
-		}, true},
-		{"dropped connection", func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }, true},
-		{"201 unreadable body", created(`{"number":`), true},
-		{"201 without node_id", created(`{"number":7001}`), true},
+		}, nil, true},
+		{"dropped connection", func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }, nil, true},
+		{"201 unreadable body", created(`{"number":`), nil, true},
+		{"201 without node_id", created(`{"number":7001}`), nil, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3982,7 +4036,7 @@ func TestFileWorkItem_SequentialNumberGitHubCreateFailureClasses(t *testing.T) {
 				_ = json.NewDecoder(r.Body).Decode(&in)
 				mu.Lock()
 				titles = append(titles, in.Title)
-				first := len(titles) == 1
+				first := len(titles) == 1 && tc.fail != nil
 				mu.Unlock()
 				if first {
 					tc.fail(w, r)
@@ -3999,7 +4053,11 @@ func TestFileWorkItem_SequentialNumberGitHubCreateFailureClasses(t *testing.T) {
 				HTTP:    &http.Client{Timeout: timescale.D(time.Second)},
 				AppJWT:  func() (string, error) { return "ghs_jwt", nil },
 			}
-			workmgmt.Register(workmgmtgithub.New(gh))
+			provider := &firstFileFault{Provider: workmgmtgithub.New(gh)}
+			if tc.arm != nil {
+				provider.arm = func(req *workmgmt.ProviderRequest) func() { return tc.arm(gh, req) }
+			}
+			workmgmt.Register(provider)
 			s := New(Config{GitHub: gh})
 
 			rec := fileExpecting(t, s, adrFiling("Lost"), http.StatusBadGateway)
@@ -4013,6 +4071,9 @@ func TestFileWorkItem_SequentialNumberGitHubCreateFailureClasses(t *testing.T) {
 			if tc.burns {
 				want[1] = "[ADR-149] Retry"
 			}
+			if tc.arm != nil {
+				want = want[1:] // the first create never reached the server
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			if !slices.Equal(titles, want) {
@@ -4022,25 +4083,28 @@ func TestFileWorkItem_SequentialNumberGitHubCreateFailureClasses(t *testing.T) {
 	}
 }
 
-// TestFileOutcomeUnknown covers the classes no create response can produce:
-// pre-create guards, failures before the request is sent, and the bare context
-// errors.
+// TestFileOutcomeUnknown covers what the handler cannot reach: the real
+// provider's missing-client and missing-repo guards, and a bare cancellation
+// (hand-built: neither a net.Error nor a matched message, and the real client
+// always wraps its own in one). Every other class is pinned against the real
+// provider and client by
+// TestFileWorkItem_SequentialNumberGitHubCreateFailureClasses.
 func TestFileOutcomeUnknown(t *testing.T) {
-	netErr := &url.Error{Op: "Post", URL: "https://example.test", Err: errors.New("connection reset")}
+	guard := func(p *workmgmtgithub.Provider) error {
+		_, err := p.File(context.Background(), workmgmt.ProviderRequest{})
+		if err == nil {
+			t.Fatal("File on an empty request succeeded, want a guard error")
+		}
+		return err
+	}
 	cases := []struct {
 		name string
 		err  error
 		want bool
 	}{
-		{"missing API client", errors.New("workmgmt/github: provider missing API client"), false},
-		{"missing repo", errors.New("workmgmt/github: target repo owner and name required"), false},
-		{"missing scope", errors.New("workmgmt/github: no installation id available; run-scoped"), false},
-		{"token mint network error", fmt.Errorf("githubclient: get token: %w", netErr), false},
-		{"token mint deadline", fmt.Errorf("githubclient: get token: %w", context.DeadlineExceeded), false},
-		{"request build error", fmt.Errorf("githubclient: build request: %w", netErr), false},
-		{"deadline", fmt.Errorf("create issue: %w", context.DeadlineExceeded), true},
-		{"cancelled", fmt.Errorf("create issue: %w", context.Canceled), true},
-		{"network", fmt.Errorf("githubclient: create issue: %w", netErr), true},
+		{"missing API client", guard(workmgmtgithub.New(nil)), false},
+		{"missing repo", guard(workmgmtgithub.New(&githubclient.Client{})), false},
+		{"bare cancellation", fmt.Errorf("create issue: %w", context.Canceled), true},
 	}
 	for _, tc := range cases {
 		if got := fileOutcomeUnknown(tc.err); got != tc.want {

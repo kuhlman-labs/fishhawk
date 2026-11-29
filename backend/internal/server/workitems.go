@@ -636,24 +636,21 @@ func (s *Server) applyAndFileWorkItemWithIntake(ctx context.Context, filing work
 	return &item, created, nil, &signals
 }
 
-// number_consumed must survive the 5xx redactor (#2587) or the caller never
-// learns that a number was consumed (#5276). It satisfies the membership rule of
-// redactableDetailKeys: a product-owned integer this process allocated, never
-// error, subprocess or third-party text. Registered here rather than in
-// errors.go because that file was outside this change's approved scope; move the
-// entry into the table when errors.go is next edited.
-func init() { redactableDetailKeys["number_consumed"] = struct{}{} }
+// Both patterns below are ANCHORED to the wrapper chain the GitHub provider and
+// client put in front of the cause, so response-body text quoted inside a non-2xx
+// error can never flip the class. The shapes are pinned against the real provider
+// and client by TestFileWorkItem_SequentialNumberGitHubCreateFailureClasses.
 
-// createNotSentError matches the githubclient failures raised before the create
-// request leaves the process, so even a network cause under them sent nothing.
-var createNotSentError = regexp.MustCompile(`githubclient: (get token|build request):`)
+// createNotSentError matches the failures raised before the create request
+// leaves the process, so even a deadline or network cause under them sent
+// nothing: installation base-URL resolution (including a resolved URL that does
+// not parse), the token mint and the request build.
+var createNotSentError = regexp.MustCompile(`^workmgmt/github: create issue: (githubclient: (resolve installation base url|get token|build request): |account: malformed installation base url )`)
 
-// createOutcomeUnknownError matches the githubclient CreateIssue failures that
-// carry no typed identity but leave the create possibly applied: a 5xx answer,
-// and a success answer whose body could not be read. The message shapes are
-// pinned against the real client by
-// TestFileWorkItem_SequentialNumberGitHubCreateFailureClasses.
-var createOutcomeUnknownError = regexp.MustCompile(`githubclient: (create issue: 5\d\d:|decode create issue:|create issue response missing )`)
+// createOutcomeUnknownError matches the CreateIssue failures that carry no typed
+// identity but leave the create possibly applied: a 5xx answer, and a success
+// answer whose body could not be read.
+var createOutcomeUnknownError = regexp.MustCompile(`^workmgmt/github: create issue: githubclient: (create issue: 5\d\d:|decode create issue:|create issue response missing )`)
 
 // fileOutcomeUnknown reports whether a provider.File error leaves it UNKNOWN
 // whether the item was created: a timeout, cancellation or context deadline, a
@@ -959,7 +956,10 @@ func (s *Server) prepareWorkItem(ctx context.Context, filing workmgmt.FilingRequ
 //     restarts;
 //   - an explicit existing_numbers filing neither reads nor raises it, so a
 //     following discovery filing can allocate that same number again while the
-//     index lags.
+//     index lags;
+//   - it is keyed owner/name#prefix only (no installation or forge host), so two
+//     installations on different forge hosts with the same owner/name share it
+//     until restart.
 //
 // A discovery error never falls back to the mark.
 //

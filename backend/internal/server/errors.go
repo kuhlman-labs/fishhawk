@@ -192,6 +192,12 @@ var redactableDetailKeys = map[string]struct{}{
 	// never error, subprocess or third-party text — so it satisfies the
 	// membership rule above on the `stage_id` precedent.
 	"verify_pass_stage_ids": {},
+	// number_consumed: the sequential work-item number an ambiguous filing
+	// failure consumed, on a 502 work_item_filing_failed (#5276). Its value is a
+	// non-negative integer this process allocated, never text and never derived
+	// from an error or a third-party response, so it satisfies the membership
+	// rule above. Without it the caller never learns a number was consumed.
+	"number_consumed": {},
 }
 
 // redactErrorDetails returns a NEW map holding only the allow-listed keys of
