@@ -11201,8 +11201,12 @@ func openPRAndShipArtifact(ctx context.Context, cfg config, logSink io.Writer, c
 	// #5410: when the agent skipped (or botched) the PR handoff but DID write its
 	// commit-message sidecar, the body is rebuilt from that commit message — the
 	// summary the run branch actually carries — instead of the bare placeholder.
-	// The marker stays (composition did fail and `Closes #N` is still missing), so
-	// pr_body_not_composed is emitted on BOTH branches. agentPRTitle/agentPRBody
+	// The marker stays (composition did fail and the runner added no `Closes #N`),
+	// so pr_body_not_composed is emitted on BOTH branches. The runner still never
+	// learns the issue number: the backend ship-time guard (#5381) may append the
+	// reference to the live PR body after the ship, and may not (GitLab, a
+	// scheduled or on_demand run, an unreadable plan, a foreign PR head, an
+	// unclosed fence), so both markers word the cost conditionally. agentPRTitle/agentPRBody
 	// are deliberately NOT updated: the park/checkpoint/child-push carry only
 	// agent-authored text, so a rebuilt body is never served back as "recovered".
 	prHandoffPath := pullRequestDescriptionPath(cfg.runID, cfg.stageID)
@@ -14758,8 +14762,10 @@ func prTitleAndBodyParts(cfg config, branch string, logSink io.Writer) (title, b
 	if kind == prSourceAgent {
 		// A title-only handoff is still agent-authored — the agent's title is
 		// honoured — but its body is EMPTY, so the opened PR is footer-only with
-		// no summary, no test plan and no `Closes #N` (unless the ordinary call
-		// site rebuilds it from the commit-message sidecar, #5410). loadAgentAuthoredPR
+		// no summary, no test plan and no agent-written `Closes #N` (unless the
+		// ordinary call site rebuilds it from the commit-message sidecar, #5410;
+		// the backend ship-time guard, #5381, may append the reference after the
+		// ship, which is why the marker's cost line is conditional). loadAgentAuthoredPR
 		// already returns prBodyReasonBodyAbsent for it, so the reason passes
 		// through unchanged and the call site marks it exactly as it marks a
 		// full fallback (#3012 binding condition 1: reason != none implies the
@@ -14848,8 +14854,10 @@ const (
 	// prBodyReasonEmptyTitle: the handoff's first line is blank.
 	prBodyReasonEmptyTitle prBodyReason = "empty_title"
 	// prBodyReasonBodyAbsent: a TITLE-ONLY handoff. The agent's title is
-	// honoured, but the PR opens footer-only with no `Closes #N`, so it is a
-	// composition failure for the BODY and marked as one.
+	// honoured, but the PR opens footer-only with no agent-written `Closes #N`,
+	// so it is a composition failure for the BODY and marked as one. The
+	// backend ship-time guard (#5381) may still append the reference after the
+	// ship; the marker's cost line says so conditionally.
 	prBodyReasonBodyAbsent prBodyReason = "body_absent"
 )
 
@@ -14866,18 +14874,27 @@ var prBodyReasons = []prBodyReason{
 // prBodyNotComposedMarker renders the leading block prepended to a PR body that
 // the agent did not compose. It is a SIGNAL, not a repair: the runner never
 // receives the trigger issue number (no issueNumber field exists anywhere in
-// this package), so it structurally cannot synthesize the missing `Closes #N`,
-// and there is no retro-edit path to add one later (#2782). Saying outright that
-// the merge will not auto-close is the honest substitute. A body the ordinary
-// path rebuilt from the commit message (#5410) carries prBodyRebuiltMarker
-// instead, whose cost line is conditional on the copied text.
+// this package), so it structurally cannot synthesize the missing `Closes #N`.
+// The repair, when one happens, is the BACKEND's: the ship-time guard (#5381,
+// backend/internal/server/partial_delivery_pr.go) may append the trigger
+// issue's `Closes #N` (or `Refs #N` for a partial delivery) to the live PR body
+// once the PR ships. It may also NOT — on GitLab, for a scheduled or on_demand
+// run, when the plan is unreadable, when the PR's head is not the run branch,
+// or when the body ends inside an unclosed fence — so the cost line is
+// CONDITIONAL: it says the line may be appended, and tells the reader to check
+// for it and close the issue by hand if neither line is present. It never
+// claims the merge will or will not auto-close. A body the ordinary path
+// rebuilt from the commit message (#5410) carries prBodyRebuiltMarker instead,
+// whose cost line is also conditional on the copied text.
 func prBodyNotComposedMarker(cfg config, reason prBodyReason, checkedPath string) string {
 	return fmt.Sprintf(
 		"> **This pull-request body was not composed by the implement agent.**\n"+
 			"> Run `%s`, stage `%s`. Reason: `%s`.\n"+
 			"> Handoff checked: `%s`.\n"+
-			"> What this costs: the body below carries no summary, no test plan and no `Closes #N` reference, "+
-			"so merging will not auto-close the trigger issue — close it by hand.\n\n",
+			"> What this costs: the body below carries no summary, no test plan and no agent-written `Closes #N` reference. "+
+			"On GitHub, Fishhawk may append the trigger issue's reference when the PR ships "+
+			"(`Closes #N`, or `Refs #N` for a partial delivery); "+
+			"check for the line, and close the issue by hand if neither line is present.\n\n",
 		cfg.runID, cfg.stageID, reason, checkedPath,
 	)
 }

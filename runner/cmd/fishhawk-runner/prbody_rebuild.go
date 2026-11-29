@@ -27,7 +27,11 @@ import (
 // run/stage/reason and handoff lines are unchanged too. It then names the source
 // and states what the RUNNER did not add — deliberately asserting nothing about
 // the copied commit text itself, which may or may not carry a closing reference
-// (approval condition U1).
+// (approval condition U1). Like the placeholder marker, its cost line is
+// CONDITIONAL on the backend ship-time guard (#5381): Fishhawk may append the
+// trigger issue's reference when the PR ships, and may not (GitLab, a scheduled
+// or on_demand run, an unreadable plan, a PR whose head is not the run branch,
+// an unclosed trailing fence), so the reader is told to check for the line.
 func prBodyRebuiltMarker(cfg config, reason prBodyReason, checkedPath, sidecarPath string) string {
 	return fmt.Sprintf(
 		"> **This pull-request body was not composed by the implement agent.**\n"+
@@ -35,8 +39,10 @@ func prBodyRebuiltMarker(cfg config, reason prBodyReason, checkedPath, sidecarPa
 			"> Handoff checked: `%s`.\n"+
 			"> Rebuilt by the runner from the run-branch commit message (commit-message sidecar `%s`): the summary below is that commit message.\n"+
 			"> What this costs: the runner added no test plan and no `Closes #N` reference, "+
-			"so unless the summary below carries a closing reference, merging will not auto-close the trigger issue — "+
-			"check it and close the issue by hand if needed.\n\n",
+			"and the summary below may or may not carry one. "+
+			"On GitHub, Fishhawk may append the trigger issue's reference when the PR ships "+
+			"(`Closes #N`, or `Refs #N` for a partial delivery); "+
+			"check for the line, and close the issue by hand if neither line is present.\n\n",
 		cfg.runID, cfg.stageID, reason, checkedPath, sidecarPath,
 	)
 }
