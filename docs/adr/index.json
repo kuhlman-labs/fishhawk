@@ -929,7 +929,8 @@
       "amended_by": [
         "ADR-130",
         "ADR-151",
-        "ADR-153"
+        "ADR-153",
+        "ADR-155"
       ],
       "applies_to": []
     },
@@ -941,7 +942,8 @@
       "supersedes": [],
       "superseded_by": [],
       "amended_by": [
-        "ADR-151"
+        "ADR-151",
+        "ADR-155"
       ],
       "applies_to": []
     },
@@ -1040,7 +1042,8 @@
       "amended_by": [
         "ADR-097",
         "ADR-101",
-        "ADR-148"
+        "ADR-148",
+        "ADR-155"
       ],
       "applies_to": []
     },
@@ -1170,7 +1173,8 @@
       "amended_by": [
         "ADR-101",
         "ADR-148",
-        "ADR-151"
+        "ADR-151",
+        "ADR-155"
       ],
       "applies_to": []
     },
@@ -1200,7 +1204,8 @@
       ],
       "superseded_by": [],
       "amended_by": [
-        "ADR-153"
+        "ADR-153",
+        "ADR-155"
       ],
       "applies_to": []
     },
@@ -1995,6 +2000,9 @@
         "ADR-080",
         "ADR-099"
       ],
+      "amended_by": [
+        "ADR-155"
+      ],
       "applies_to": []
     },
     {
@@ -2006,6 +2014,23 @@
       "superseded_by": [],
       "amends": [
         "ADR-094"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-155",
+      "title": "First officer is the delegated driver's title; the read-only seat becomes the lookout",
+      "path": "docs/adr/155-first-officer-title-and-lookout-seat.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-080",
+        "ADR-081",
+        "ADR-089",
+        "ADR-097",
+        "ADR-099",
+        "ADR-153"
       ],
       "applies_to": []
     }

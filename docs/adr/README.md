@@ -60,6 +60,10 @@ Operator rules for drafting and reviewing an ADR before ratification. The Captai
 
    An erratum that adds a decision is a revision instead, and needs a round.
 
+## Reading "first officer" in older records
+
+Records are verbatim, so older bodies use "first officer" in two senses. ADR-155 D5 decides how to read each use: a use tied to the read-only seat ("first-officer seat", "lease-scoped first officer", a `first_officer` identifier, subject, finding, concern, job or trigger, or a citation of ADR-089 or ADR-097 D3 to D5) names the seat, now the **lookout**. Any other use, such as who drafted, ruled on or confirmed something, names the **first officer**: the operator agent session driving work for the captain. A use that mentions the title itself or the ADR-080 table row, or quotes an older definition or a rejected option (ADR-099's Context and Option A), keeps the meaning its record gave it. Each use is read from its passage, not by keyword.
+
 ## Record layout
 
 ```
@@ -429,6 +433,7 @@ Amendments recorded under the upkeep rule since:
 - ADR-153: `amends: [ADR-080, ADR-099]`. Each amended record gains `amended_by: [ADR-153]` and keeps `status: accepted` (from its record-metadata line, ADR-113 D3). ADR-153 adds the officer of the watch to ADR-080's vocabulary, reserves commodore, fleet watch and signal, and extends ADR-099 D2's list of reserved titles.
 - ADR-154: `amends: [ADR-094]`. ADR-094 gains `amended_by: [ADR-154]` and keeps `status: accepted` (from its record-metadata line, ADR-113 D3). ADR-154 splits concurrency limits by owner: the workflow declares repository policy, and the execution environment declares its limits. It adds an opt-in `--default-host-implement-limit` rung and reports each group's governing limit and source on every surface.
 - ADR-151, ADR-152 and ADR-153: no edge changed. Each tracker body received a form-only erratum, accepted by the Captain on 2026-11-29, which folds `## Relations` into Consequences so that the record-metadata line sits in the Consequences section as ADR-113 D3 requires. The records are re-transcribed.
+- ADR-155: `amends: [ADR-080, ADR-081, ADR-089, ADR-097, ADR-099, ADR-153]`. Each amended record gains `amended_by: [ADR-155]` and keeps `status: accepted` (from its record-metadata line, ADR-113 D3). ADR-155 makes "first officer" the title of an operator agent session that drives work for the captain, retitles ADR-089's read-only seat the lookout, adds `lookout` as a crew-message address recorded as `first_officer`, and freezes every other `first_officer` spelling.
 - ADR-090 and ADR-124: no edge added. ADR-090's in-body "Amendment A3: a decomposition child's runner gate is a scoped slice gate, and the fan-in pass is its full verify" and ADR-124's in-body "Amendment A1: a second, weaker consumer" (decided by the Captain 2026-11-21 on #5498, recorded with #5498; final text confirmed by the first officer before #5520 merges, on the Captain's 2026-11-22 confirmation of the D5 and scope positions) are part of the bodies. A3 narrows ADR-124 D3 and D5 for the slice-gate consumer only. No `amends` edge is recorded, because one would make selection follow ADR-090's supersession links from ADR-124 into superseded records, so `index.json` is unchanged. The #4170 and #4754 tracker bodies do not yet carry A3 and A1, so the records are not verbatim transcriptions until those bodies are updated.
 - ADR-090: no edge added. Its A3.7 "The ADR-063 boundary" is amended in-body (decided by the Captain 2026-11-23 as option 1 on #5524, recorded with #5524; final text confirmed by the first officer before that change merges). On the container gate path under a non-hosted profile the slice gate's reach load runs inside the gate image instead of widening. The host load, the hosted-profile refusal and ADR-149 D3's refusal of host paths for charter work are unchanged, and no other record is edited. It changes no front-matter field, so `index.json` is unchanged. The #4170 tracker body does not yet carry the amended A3.7, so the record is not a verbatim transcription until that body is updated.
 - ADR-051: its tracker body gained "## Amendment (2026-10-16)", an in-place amendment of its own text, so the body is re-transcribed and no `amends`/`amended_by` edge is added.
@@ -663,6 +668,7 @@ ADR-079, ADR-080, ADR-088, ADR-089, ADR-090, ADR-091 → no edge.
 | [ADR-152](152-per-base-merge-ownership.md) | Per-base merge ownership: every merge Fishhawk dispatches or arms goes through the queue | `accepted` | [#5699](https://github.com/kuhlman-labs/fishhawk/issues/5699) |
 | [ADR-153](153-watch-and-fleet-vocabulary.md) | Watch and fleet vocabulary: officer of the watch, and reserved fleet titles | `accepted` | [#5698](https://github.com/kuhlman-labs/fishhawk/issues/5698) |
 | [ADR-154](154-concurrency-policy-and-capacity.md) | Concurrency limits: the workflow declares policy, the execution environment declares capacity | `accepted` | [#5732](https://github.com/kuhlman-labs/fishhawk/issues/5732) |
+| [ADR-155](155-first-officer-title-and-lookout-seat.md) | First officer is the delegated driver's title; the read-only seat becomes the lookout | `accepted` | [#5738](https://github.com/kuhlman-labs/fishhawk/issues/5738) |
 
 ## Status unknown — needs captain confirmation
 
