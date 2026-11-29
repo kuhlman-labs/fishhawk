@@ -314,7 +314,7 @@ A maintenance window is an audited record around a restart of the services that 
   - The restart stays a host act outside the product.
 - **Phase.** Repository-level alpha (charter §2). The fleet is post-alpha.
 
-## Relations
+**Relations.**
 
 - **Amends:**
   - **ADR-080.** Its rule that no crew role acts outside a governed run (`:91`) gains one exception: the attached watch's D2 acts, under its grant.

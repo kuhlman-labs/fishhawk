@@ -157,7 +157,7 @@ While the queue owns the base:
   - The occupancy and external-advance records and their queue-surface fields, as children of E115 #5643.
   - #5655 gains the D5 sequencing.
 
-## Relations
+**Relations.**
 
 - **Amends:**
   - ADR-093 (#4224): D1's inline bullet, D3 step 2 at depth 1, and D5's external merges, which are now recorded and still unblocked.

@@ -1126,7 +1126,8 @@
       "amended_by": [
         "ADR-100",
         "ADR-115",
-        "ADR-151"
+        "ADR-151",
+        "ADR-154"
       ],
       "applies_to": []
     },
@@ -1993,6 +1994,18 @@
       "amends": [
         "ADR-080",
         "ADR-099"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-154",
+      "title": "Concurrency limits: the workflow declares policy, the execution environment declares capacity",
+      "path": "docs/adr/154-concurrency-policy-and-capacity.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-094"
       ],
       "applies_to": []
     }
