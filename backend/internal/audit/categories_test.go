@@ -967,6 +967,22 @@ func TestKnownCategories_MergeQueueIntentWithdrawn(t *testing.T) {
 	}
 }
 
+// TestKnownCategories_MergeQueueCandidateInvalidated pins the E115.3 / #5646
+// (ADR-150 D4, D7) FORWARD registration: mergequeue's InvalidationHook hands
+// every invalidated speculative-train candidate to its writer (#5648), which
+// appends merge_queue_candidate_invalidated on the invalidated candidate's own
+// run chain inside the invalidating transaction. An unregistered category
+// reddens TestKnownCategoriesCoversEmittedCategories once the writer lands and
+// is un-awaitable through fishhawk_await_audit. The row is run-bound-readable
+// under ADR-106 (its payload carries only its own run's candidate, entry and
+// head plus the closed D4 cause); the ADR-106 registry flag that will
+// classify it does not exist yet (E89).
+func TestKnownCategories_MergeQueueCandidateInvalidated(t *testing.T) {
+	if !IsKnownCategory("merge_queue_candidate_invalidated") {
+		t.Fatal("merge_queue_candidate_invalidated is not in KnownCategories; fishhawk_await_audit would reject a wait armed on it")
+	}
+}
+
 // TestKnownCategories_MergeQueueResumed pins the E87.7 / #4298 (ADR-093 D8)
 // registration: the restart resume appends merge_queue_resumed before every
 // action it takes on a live head-of-line entry

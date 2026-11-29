@@ -429,3 +429,129 @@ func TestRLS_CrossAccountReadIsolation_AllAccountTables(t *testing.T) {
 		})
 	}
 }
+
+// TestRLS_MergeQueueTrainTables_Isolation is the behavioural proof of 0122's
+// tenant policies (#5646): each of the four speculative-train tables is seeded
+// with an account-A row, an account-B row and an untenanted (NULL) row through
+// the superuser admin, then read under the NOBYPASSRLS probe role. Under
+// account A the own and NULL rows are visible and B's is hidden (and the
+// mirror under B); with app.account_id unset, or set to the empty string, the
+// read fails CLOSED to the NULL rows only. A policy missing its
+// `account_id IS NULL OR` arm hides the NULL row under A; one missing the
+// NULLIF fails the empty-string read with a cast error.
+func TestRLS_MergeQueueTrainTables_Isolation(t *testing.T) {
+	t.Parallel()
+	f := newRLSFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	type tenant struct {
+		account *uuid.UUID
+		run     uuid.UUID
+		entry   uuid.UUID
+		train   uuid.UUID
+		cand    uuid.UUID
+		verdict uuid.UUID
+		res     uuid.UUID
+	}
+	seed := func(account *uuid.UUID, run uuid.UUID) tenant {
+		t.Helper()
+		tn := tenant{account: account, run: run}
+		row := func(dst *uuid.UUID, sql string, args ...any) {
+			t.Helper()
+			if err := f.admin.QueryRow(ctx, sql+` RETURNING id`, args...).Scan(dst); err != nil {
+				t.Fatalf("seed %q: %v", sql, err)
+			}
+		}
+		row(&tn.entry, `INSERT INTO merge_candidate_queue_entries (run_id, repo, base_ref, state, anchored_head_sha)
+VALUES ($1, 'r', 'main', 'held', 'h1')`, run)
+		row(&tn.train, `INSERT INTO merge_queue_trains (account_id, repo, base_ref) VALUES ($1, 'r', 'main')`, account)
+		row(&tn.cand, `INSERT INTO merge_queue_candidates (account_id, train_id, entry_id, run_id, position, train_revision, admission_epoch,
+ predecessor_sha, predecessor_tree_sha, head_sha, candidate_sha, candidate_tree_sha, verify_config, state)
+VALUES ($1, $2, $3, $4, 1, 0, 0, 'b', 'bt', 'h1', 'c1', 'ct1', 'vc', 'passed')`, account, tn.train, tn.entry, run)
+		row(&tn.verdict, `INSERT INTO merge_queue_verdicts (account_id, repo, verify_config, predecessor_tree_sha, candidate_tree_sha, outcome)
+VALUES ($1, 'r', 'vc', 'bt', 'ct1', 'passed')`, account)
+		row(&tn.res, `INSERT INTO merge_queue_landing_reservations (account_id, train_id, candidate_id, entry_id, run_id, head_sha, candidate_sha, train_revision)
+VALUES ($1, $2, $3, $4, $5, 'h1', 'c1', 0)`, account, tn.train, tn.cand, tn.entry, run)
+		return tn
+	}
+	a := seed(&f.accountA, f.runA)
+	b := seed(&f.accountB, f.runB)
+	n := seed(nil, f.runNull)
+
+	// visibleUnderEmpty reads table with app.account_id explicitly set to the
+	// empty string (distinct from unset, which WithTenant("") leaves it).
+	visibleUnderEmpty := func(t *testing.T, table string) map[uuid.UUID]bool {
+		t.Helper()
+		tx, err := f.probe.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := tx.Exec(ctx, "SET LOCAL "+postgres.TenantGUC+" = ''"); err != nil {
+			t.Fatalf("set empty tenant: %v", err)
+		}
+		rows, err := tx.Query(ctx, "SELECT id FROM "+table)
+		if err != nil {
+			t.Fatalf("select %s under an empty tenant: %v", table, err)
+		}
+		defer rows.Close()
+		got := map[uuid.UUID]bool{}
+		for rows.Next() {
+			var id uuid.UUID
+			if err := rows.Scan(&id); err != nil {
+				t.Fatalf("scan %s: %v", table, err)
+			}
+			got[id] = true
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("select %s under an empty tenant: %v", table, err)
+		}
+		return got
+	}
+
+	for _, c := range []struct {
+		table   string
+		a, b, n uuid.UUID
+	}{
+		{"merge_queue_trains", a.train, b.train, n.train},
+		{"merge_queue_candidates", a.cand, b.cand, n.cand},
+		{"merge_queue_verdicts", a.verdict, b.verdict, n.verdict},
+		{"merge_queue_landing_reservations", a.res, b.res, n.res},
+	} {
+		t.Run(c.table, func(t *testing.T) {
+			underA := visibleIDs(t, f.probe, f.accountA.String(), c.table)
+			if underA[c.b] {
+				t.Errorf("account B's %s row visible under account A, want RLS-hidden", c.table)
+			}
+			if !underA[c.a] || !underA[c.n] {
+				t.Errorf("%s under account A = %v, want own %s and untenanted %s", c.table, underA, c.a, c.n)
+			}
+			underB := visibleIDs(t, f.probe, f.accountB.String(), c.table)
+			if underB[c.a] {
+				t.Errorf("account A's %s row visible under account B, want RLS-hidden", c.table)
+			}
+			if !underB[c.b] || !underB[c.n] {
+				t.Errorf("%s under account B = %v, want own %s and untenanted %s", c.table, underB, c.b, c.n)
+			}
+			for name, got := range map[string]map[uuid.UUID]bool{
+				"unset":        visibleIDs(t, f.probe, "", c.table),
+				"empty string": visibleUnderEmpty(t, c.table),
+			} {
+				if len(got) != 1 || !got[c.n] {
+					t.Errorf("%s with app.account_id %s = %v, want ONLY the untenanted row %s (fail closed)", c.table, name, got, c.n)
+				}
+			}
+		})
+	}
+
+	// WITH CHECK: under account A the probe cannot write an account-B train.
+	err := postgres.WithTenant(ctx, f.probe, f.accountA.String(), func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `INSERT INTO merge_queue_trains (account_id, repo, base_ref) VALUES ($1, 'r', 'release')`, f.accountB)
+		return err
+	})
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != pgInsufficientPrivilege {
+		t.Errorf("insert an account-B train under account A: err = %v, want SQLSTATE %s (WITH CHECK)", err, pgInsufficientPrivilege)
+	}
+}

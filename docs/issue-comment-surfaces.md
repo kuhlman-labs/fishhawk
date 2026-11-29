@@ -2107,10 +2107,12 @@ Notes:
   transition) and `merge_queue_yield_cleared` (the resolution) rows are
   DELIBERATELY not registered.
 
-- The merge-queue ejection, promote and withdraw-intent audit kinds
-  `merge_queue_ejected` (ADR-093 D4, E87.6 / #4297), `merge_queue_promoted`
-  (ADR-093 D7, same issue; forward-registered, its writer is the promote
-  verb) and `merge_queue_intent_withdrawn` (ADR-112 R3, E87.17 / #4685) are
+- The merge-queue ejection, promote, withdraw-intent and train-invalidation
+  audit kinds `merge_queue_ejected` (ADR-093 D4, E87.6 / #4297),
+  `merge_queue_promoted` (ADR-093 D7, same issue; forward-registered, its
+  writer is the promote verb), `merge_queue_intent_withdrawn` (ADR-112 R3,
+  E87.17 / #4685) and `merge_queue_candidate_invalidated` (ADR-150 D4 and D7,
+  E115.3 / #5646; forward-registered, its writer is #5648) are
   **INTERNAL, deliberately-not-a-surface** rows: no Notifier method, NOT in
   `activityCategories`, nothing in `issuecomment` renders or posts them.
   `merge_queue_ejected` (`server/merge_queue_eject.go`) is written ONCE per
@@ -2123,6 +2125,12 @@ Notes:
   appended INSIDE the withdraw-intent transaction when the operator settles a
   YIELDED entry `dropped` `intent_withdrawn`; its payload carries only this
   run's ids, intent and yield reason, never the untrusted `yield_detail`.
+  `merge_queue_candidate_invalidated` is appended once per invalidated
+  speculative-train candidate, on that candidate's own run chain, inside the
+  invalidating store transaction (mergequeue's `InvalidationHook`); its
+  payload names only that run's candidate, entry, position, creation train
+  revision and head plus the closed D4 cause, never the triggering run or
+  the C(k-1) / C(k) SHAs.
   Read them through `GET /v0/runs/{id}/audit`.
 
 - The operator per-run dispatch hold kinds `run_dispatch_hold_set` and

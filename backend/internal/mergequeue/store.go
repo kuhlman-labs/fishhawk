@@ -60,6 +60,22 @@ type PostgresStore struct {
 	// WithdrawIntent after the unlocked active-entry peek and before the
 	// base lock.
 	afterWithdrawPeek func(ctx context.Context)
+
+	// invalidationHook receives every non-empty speculative-train
+	// invalidation set in the mutation's own transaction (WithInvalidationHook;
+	// README.md § "Train"). nil: the invalidation still stands and one warning
+	// is logged (runInvalidationHook).
+	invalidationHook InvalidationHook
+}
+
+// StoreOption configures NewPostgresStore.
+type StoreOption func(*PostgresStore)
+
+// WithInvalidationHook installs the hook every order-changing write hands its
+// invalidated candidates to, before COMMIT (#5648 installs the production
+// hook, which appends merge_queue_candidate_invalidated).
+func WithInvalidationHook(h InvalidationHook) StoreOption {
+	return func(s *PostgresStore) { s.invalidationHook = h }
 }
 
 var (
@@ -72,8 +88,88 @@ var (
 )
 
 // NewPostgresStore returns the Postgres queue store.
-func NewPostgresStore(pool *pgxpool.Pool) *PostgresStore {
-	return &PostgresStore{pool: pool, locks: pglock.BudgetFor(pool)}
+func NewPostgresStore(pool *pgxpool.Pool, opts ...StoreOption) *PostgresStore {
+	s := &PostgresStore{pool: pool, locks: pglock.BudgetFor(pool)}
+	for _, o := range opts {
+		o(s)
+	}
+	return s
+}
+
+// trainSteps accumulates one transaction's reorderStep results per base, so
+// the invalidation hook runs ONCE per base, after every write and before
+// COMMIT (README.md § "Train").
+type trainSteps struct {
+	bases []Base
+	sets  map[Base]*baseSteps
+}
+
+type baseSteps struct {
+	revision    int64
+	invalidated []Invalidation
+}
+
+func (t *trainSteps) add(base Base, r stepResult) {
+	if !r.Found {
+		return // the depth-1 fast path: no train row, nothing to record
+	}
+	if t.sets == nil {
+		t.sets = map[Base]*baseSteps{}
+	}
+	b, ok := t.sets[base]
+	if !ok {
+		b = &baseSteps{}
+		t.sets[base] = b
+		t.bases = append(t.bases, base)
+	}
+	b.revision = r.Revision
+	b.invalidated = append(b.invalidated, r.Invalidated...)
+}
+
+// invalidated is every recorded invalidation, base by base in step order;
+// nil when none.
+func (t *trainSteps) invalidated() []Invalidation {
+	var out []Invalidation
+	for _, base := range t.bases {
+		out = append(out, t.sets[base].invalidated...)
+	}
+	return out
+}
+
+// trainStep runs one order-changing write through reorderStep and records
+// its result.
+func trainStep(ctx context.Context, tx pgx.Tx, steps *trainSteps, base Base, mutated uuid.UUID,
+	cause InvalidationCause, write func(old trainSnapshot) (bool, error)) error {
+	r, err := reorderStep(ctx, tx, base, mutated, cause, write)
+	if err != nil {
+		return err
+	}
+	steps.add(base, r)
+	return nil
+}
+
+// recordInvalidations hands each base's invalidation set to the hook, once
+// per base (runInvalidationHook); a hook error rolls the caller's whole
+// transaction back.
+func (s *PostgresStore) recordInvalidations(ctx context.Context, tx pgx.Tx, steps *trainSteps) error {
+	for _, base := range steps.bases {
+		b := steps.sets[base]
+		if err := runInvalidationHook(ctx, tx, s.invalidationHook, base, b.revision, b.invalidated); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// settleCause is the D4 cause of a settle to state.
+func settleCause(state State) InvalidationCause {
+	switch state {
+	case StateMerged:
+		return CauseEntryMerged
+	case StateEjected:
+		return CauseEntryEjected
+	}
+	return CauseEntryDropped
 }
 
 // admissionStaleSQL is built from the Go constant (an integer, never input).
@@ -87,7 +183,7 @@ const entryCols = `e.id, e.run_id, COALESCE(r.account_id::text, ''), e.repo, e.b
   COALESCE(GREATEST(0, (EXTRACT(EPOCH FROM clock_timestamp() - e.yielded_at) * 1000000)::bigint), 0),
   e.order_key, COALESCE(GREATEST(0, (EXTRACT(EPOCH FROM clock_timestamp() - e.settled_at) * 1000000)::bigint), 0),
   e.yield_revision, e.row4_flag, e.approval_wait_open, e.gate_wait_started_at, e.gate_wait_epoch,
-  e.gate_hold_tokens, e.gate_tokens_refilled_at`
+  e.gate_hold_tokens, e.gate_tokens_refilled_at, e.train_conflict_at, COALESCE(e.train_barrier, '')`
 
 // effectiveKeySQL is an entry's queue-order key on alias e: the promote's
 // order_key when set (0111), else enqueued_at. Every row without a promotion
@@ -113,7 +209,7 @@ func scanEntry(row pgx.Row, extra ...any) (Entry, error) {
 		&e.YieldReason, &e.YieldDetail, &e.YieldedAt, &e.ApprovalWaitStartedAt, &yieldAgeUS,
 		&e.OrderKey, &settledAgeUS,
 		&e.YieldRevision, &e.Row4Flag, &e.ApprovalWaitOpen, &e.GateWaitStartedAt, &e.GateWaitEpoch,
-		&e.GateHoldTokens, &e.GateTokensRefilledAt}, extra...)
+		&e.GateHoldTokens, &e.GateTokensRefilledAt, &e.TrainConflictAt, &e.TrainBarrier}, extra...)
 	if err := row.Scan(dest...); err != nil {
 		return Entry{}, err
 	}
@@ -213,10 +309,19 @@ WHERE run_id = $1 AND state IN ('held', 'live')`, req.RunID).Scan(&peekID, &peek
 				cur = &e
 			}
 		}
+		newBase := Base{AccountID: acct, Repo: repo, BaseRef: req.BaseRef}
+		var steps trainSteps
 		switch {
 		case cur != nil && cur.Repo == repo && cur.BaseRef == req.BaseRef:
-			e, changed, err := reanchorTx(ctx, tx, *cur, req.HeadSHA, req.BaseSHA)
-			if err != nil {
+			var e Entry
+			var changed bool
+			// Same-base re-anchor arm, step 1: a moved head invalidates the
+			// entry's own candidate and everything behind it (head_changed).
+			if err := trainStep(ctx, tx, &steps, newBase, cur.ID, CauseHeadChanged, func(trainSnapshot) (bool, error) {
+				var err error
+				e, changed, err = reanchorTx(ctx, tx, *cur, req.HeadSHA, req.BaseSHA)
+				return changed && cur.AnchoredHeadSHA != req.HeadSHA, err
+			}); err != nil {
 				return err
 			}
 			out = EnqueueResult{Entry: e, Outcome: EnqueueReanchored, AnchorChanged: changed}
@@ -230,28 +335,42 @@ WHERE run_id = $1 AND state IN ('held', 'live')`, req.RunID).Scan(&peekID, &peek
 			// A live entry is never marked: merge_run's yield applies only to
 			// an entry that is not holding the line.
 			if req.Yield != nil && out.Entry.State == StateHeld { // Enqueue marker live-row guard
-				e, err := markYieldTx(ctx, tx, out.Entry, *req.Yield)
-				if err != nil {
+				// Step 2: the marked HELD entry leaves the train (entry_yielded).
+				if err := trainStep(ctx, tx, &steps, newBase, cur.ID, CauseEntryYielded, func(trainSnapshot) (bool, error) {
+					var err error
+					e, err = markYieldTx(ctx, tx, out.Entry, *req.Yield)
+					return true, err
+				}); err != nil {
 					return err
 				}
 				out.Entry, out.Marked = e, true
 			}
 		case cur != nil:
-			dropped, err := settleTx(ctx, tx, cur.ID, StateDropped, ReasonBaseChanged)
-			if err != nil {
+			// Base-change arm: the drop on the OLD base (base_changed), then
+			// the insert on the new one (entry_joined).
+			var dropped Entry
+			if err := trainStep(ctx, tx, &steps, cur.Base(), cur.ID, CauseBaseChanged, func(trainSnapshot) (bool, error) {
+				var err error
+				dropped, err = settleTx(ctx, tx, cur.ID, StateDropped, ReasonBaseChanged)
+				return true, err
+			}); err != nil {
 				return err
 			}
-			e, err := insertTx(ctx, tx, req, repo)
+			e, err := insertStep(ctx, tx, &steps, newBase, req, repo)
 			if err != nil {
 				return err
 			}
 			out = EnqueueResult{Entry: e, Outcome: EnqueueBaseChanged, Dropped: &dropped, IntentRecorded: req.MergeIntent, Marked: req.Yield != nil}
 		default:
-			e, err := insertTx(ctx, tx, req, repo)
+			e, err := insertStep(ctx, tx, &steps, newBase, req, repo)
 			if err != nil {
 				return err
 			}
 			out = EnqueueResult{Entry: e, Outcome: EnqueueInserted, IntentRecorded: req.MergeIntent, Marked: req.Yield != nil}
+		}
+		out.Invalidated = steps.invalidated()
+		if err := s.recordInvalidations(ctx, tx, &steps); err != nil {
+			return err
 		}
 		if out.IntentRecorded {
 			return recordIntentTx(ctx, tx, out.Entry.RunID, req.RecordIntent)
@@ -262,6 +381,18 @@ WHERE run_id = $1 AND state IN ('held', 'live')`, req.RunID).Scan(&peekID, &peek
 		return EnqueueResult{}, err
 	}
 	return out, nil
+}
+
+// insertStep is insertTx through reorderStep (entry_joined): a tail insert
+// leaves the train prefix whole.
+func insertStep(ctx context.Context, tx pgx.Tx, steps *trainSteps, base Base, req EnqueueRequest, repo string) (Entry, error) {
+	var e Entry
+	err := trainStep(ctx, tx, steps, base, uuid.Nil, CauseEntryJoined, func(trainSnapshot) (bool, error) {
+		var err error
+		e, err = insertTx(ctx, tx, req, repo)
+		return true, err
+	})
+	return e, err
 }
 
 // insertTx inserts a held row at the base's tail with no order_key (a fresh
@@ -363,8 +494,15 @@ func recordIntentTx(ctx context.Context, tx pgx.Tx, runID uuid.UUID, record Reco
 	return nil
 }
 
-// settleTx moves an ACTIVE entry to a terminal state.
+// settleTx moves an ACTIVE entry to a terminal state. It is the ONE place
+// every settle reaches (Settle, SettleAt, Enqueue's base-change drop and
+// WithdrawIntent), so it also clears the ADR-150 D6 train-conflict hold of
+// every held entry BEHIND the settled one on its base (clearConflictBehindSQL),
+// before the settle, while the entry's own state is still readable.
 func settleTx(ctx context.Context, tx pgx.Tx, id uuid.UUID, state State, reason string) (Entry, error) {
+	if _, err := tx.Exec(ctx, clearConflictBehindSQL, id); err != nil { // settle conflict-hold clear
+		return Entry{}, fmt.Errorf("mergequeue: clear train-conflict holds: %w", err)
+	}
 	if _, err := tx.Exec(ctx, `UPDATE merge_candidate_queue_entries
 SET state = $2, eject_reason = NULLIF($3, ''), settled_at = clock_timestamp()
 WHERE id = $1 AND state IN ('held', 'live')`, id, string(state), reason); err != nil {
@@ -372,6 +510,19 @@ WHERE id = $1 AND state IN ('held', 'live')`, id, string(state), reason); err !=
 	}
 	return getEntryTx(ctx, tx, id)
 }
+
+// clearConflictBehindSQL clears the train-conflict hold of every held entry
+// BEHIND the active entry $1 on its base and account: every held entry when
+// $1 is live (live sorts first), else every held entry whose (effective key,
+// id) is after $1's. Queue order here INCLUDES yielded entries by their key
+// (approval condition 3), so settling a yielded entry ahead clears a hold
+// behind it.
+const clearConflictBehindSQL = `UPDATE merge_candidate_queue_entries h SET train_conflict_at = NULL
+FROM runs hr, merge_candidate_queue_entries s JOIN runs sr ON sr.id = s.run_id
+WHERE s.id = $1 AND s.state IN ('held', 'live') AND hr.id = h.run_id
+  AND h.repo = s.repo AND h.base_ref = s.base_ref AND hr.account_id IS NOT DISTINCT FROM sr.account_id
+  AND h.state = 'held' AND h.train_conflict_at IS NOT NULL AND h.id <> s.id
+  AND (s.state = 'live' OR (COALESCE(h.order_key, h.enqueued_at), h.id) > (COALESCE(s.order_key, s.enqueued_at), s.id))`
 
 // AdmitNext admits the base's first UNMARKED held entry by effective key
 // (effectiveKeySQL, id) when the base has no live one. See README.md §
@@ -449,6 +600,9 @@ WHERE id = $1`, live.ID); err != nil {
 			if err != nil {
 				return err
 			}
+			if err := rebindCandidateEpochTx(ctx, tx, e); err != nil { // re-claim candidate epoch rebind
+				return err
+			}
 			if reclaim != nil {
 				if err := reclaim.Record(ctx, tx, e); err != nil { // AdmitNextReclaiming record-before-commit
 					return fmt.Errorf("%w: %w", ErrReclaimUnrecorded, err)
@@ -487,6 +641,9 @@ WHERE id = $1 AND state = 'held'`, next.ID, string(PhaseAdmitted)); err != nil {
 		if err != nil {
 			return err
 		}
+		if err := rebindCandidateEpochTx(ctx, tx, e); err != nil { // admission candidate epoch rebind
+			return err
+		}
 		out = Admission{Admitted: true, Entry: &e}
 		return nil
 	})
@@ -494,6 +651,21 @@ WHERE id = $1 AND state = 'held'`, next.ID, string(PhaseAdmitted)); err != nil {
 		return Admission{}, err
 	}
 	return out, nil
+}
+
+// rebindCandidateEpochTx rebinds the admitted entry's LIVE candidates to its
+// new admission epoch, in the admission's own transaction (ADR-150 D7,
+// approval condition 2): a candidate result committed with the pre-bump epoch
+// then changes nothing, while a candidate built while its entry was held
+// still commits after admission. Admission changes no order, so no candidate
+// is invalidated and the train revision is untouched.
+func rebindCandidateEpochTx(ctx context.Context, tx pgx.Tx, e Entry) error {
+	if _, err := tx.Exec(ctx, `UPDATE merge_queue_candidates SET admission_epoch = $2
+WHERE entry_id = $1 AND account_id IS NOT DISTINCT FROM $3 AND state IN `+liveCandidateStatesSQL,
+		e.ID, e.AdmissionEpoch, acctArg(e.AccountID)); err != nil {
+		return fmt.Errorf("mergequeue: rebind candidate admission epoch: %w", err)
+	}
+	return nil
 }
 
 // withEntry runs fn in one transaction holding the entry's base lock and its
@@ -572,14 +744,23 @@ func (s *PostgresStore) unadmit(ctx context.Context, entryID uuid.UUID, epoch in
 		if phase != "" && cur.Phase != phase { // UnadmitPassed phase CAS (#4876)
 			return phaseConflict(cur, epoch, phase)
 		}
-		if _, err := tx.Exec(ctx, `UPDATE merge_candidate_queue_entries
+		var steps trainSteps
+		if err := trainStep(ctx, tx, &steps, cur.Base(), cur.ID, CauseEntryUnadmitted, func(trainSnapshot) (bool, error) {
+			if _, err := tx.Exec(ctx, `UPDATE merge_candidate_queue_entries
 SET state = 'held', phase = NULL, admitted_at = NULL
 WHERE id = $1`, cur.ID); err != nil {
-			return fmt.Errorf("mergequeue: unadmit entry: %w", err)
+				return false, fmt.Errorf("mergequeue: unadmit entry: %w", err)
+			}
+			return true, nil
+		}); err != nil {
+			return err
 		}
 		e, err := getEntryTx(ctx, tx, cur.ID)
+		if err != nil {
+			return err
+		}
 		out = e
-		return err
+		return s.recordInvalidations(ctx, tx, &steps)
 	})
 	if err != nil {
 		return Entry{}, err
@@ -628,7 +809,7 @@ func (s *PostgresStore) Reanchor(ctx context.Context, entryID uuid.UUID, headSHA
 		if !cur.State.Active() {
 			return stateConflict(cur, "held or live")
 		}
-		e, _, err := reanchorTx(ctx, tx, cur, headSHA, baseSHA)
+		e, err := s.reanchorStep(ctx, tx, cur, headSHA, baseSHA)
 		out = e
 		return err
 	})
@@ -650,7 +831,7 @@ func (s *PostgresStore) ReanchorAt(ctx context.Context, entryID uuid.UUID, epoch
 		if cur.State != StateLive || cur.AdmissionEpoch != epoch { // ReanchorAt admission-epoch CAS
 			return epochConflict(cur, epoch)
 		}
-		e, _, err := reanchorTx(ctx, tx, cur, headSHA, baseSHA)
+		e, err := s.reanchorStep(ctx, tx, cur, headSHA, baseSHA)
 		out = e
 		return err
 	})
@@ -658,6 +839,39 @@ func (s *PostgresStore) ReanchorAt(ctx context.Context, entryID uuid.UUID, epoch
 		return Entry{}, err
 	}
 	return out, nil
+}
+
+// reanchorStep is reanchorTx through reorderStep (head_changed). Only a moved
+// HEAD (Hₖ, what a candidate is built on) is an order mutation: a
+// base-SHA-only move is written but invalidates nothing, and an unchanged
+// anchor writes nothing.
+func (s *PostgresStore) reanchorStep(ctx context.Context, tx pgx.Tx, cur Entry, headSHA, baseSHA string) (Entry, error) {
+	e := cur
+	var steps trainSteps
+	if err := trainStep(ctx, tx, &steps, cur.Base(), cur.ID, CauseHeadChanged, func(trainSnapshot) (bool, error) {
+		var changed bool
+		var err error
+		e, changed, err = reanchorTx(ctx, tx, cur, headSHA, baseSHA)
+		return changed && cur.AnchoredHeadSHA != headSHA, err
+	}); err != nil {
+		return Entry{}, err
+	}
+	return e, s.recordInvalidations(ctx, tx, &steps)
+}
+
+// settleStep is settleTx through reorderStep, with the settle's D4 cause.
+func (s *PostgresStore) settleStep(ctx context.Context, tx pgx.Tx, cur Entry, state State, reason string) (SettleResult, error) {
+	var e Entry
+	var steps trainSteps
+	if err := trainStep(ctx, tx, &steps, cur.Base(), cur.ID, settleCause(state), func(trainSnapshot) (bool, error) {
+		var err error
+		e, err = settleTx(ctx, tx, cur.ID, state, reason)
+		return true, err
+	}); err != nil {
+		return SettleResult{}, err
+	}
+	out := SettleResult{Entry: e, Settled: true, Invalidated: steps.invalidated()}
+	return out, s.recordInvalidations(ctx, tx, &steps)
 }
 
 // validateSettle refuses a malformed settle before any SQL runs.
@@ -689,8 +903,8 @@ func (s *PostgresStore) SettleAt(ctx context.Context, entryID uuid.UUID, epoch i
 		if cur.State != StateLive || cur.AdmissionEpoch != epoch { // SettleAt admission-epoch CAS
 			return epochConflict(cur, epoch)
 		}
-		e, err := settleTx(ctx, tx, cur.ID, state, reason)
-		out = SettleResult{Entry: e, Settled: true}
+		var err error
+		out, err = s.settleStep(ctx, tx, cur, state, reason)
 		return err
 	})
 	if err != nil {
@@ -712,8 +926,8 @@ func (s *PostgresStore) Settle(ctx context.Context, entryID uuid.UUID, state Sta
 			out = SettleResult{Entry: cur}
 			return nil
 		}
-		e, err := settleTx(ctx, tx, cur.ID, state, reason)
-		out = SettleResult{Entry: e, Settled: true}
+		var err error
+		out, err = s.settleStep(ctx, tx, cur, state, reason)
 		return err
 	})
 	if err != nil {
@@ -937,16 +1151,25 @@ func (s *PostgresStore) yield(ctx context.Context, entryID uuid.UUID, epoch int6
 			return phaseConflict(cur, epoch, phase)
 		}
 		contAt, contBase := marker.continueArgs()
-		if _, err := tx.Exec(ctx, `UPDATE merge_candidate_queue_entries
+		var steps trainSteps
+		if err := trainStep(ctx, tx, &steps, cur.Base(), cur.ID, CauseEntryYielded, func(trainSnapshot) (bool, error) {
+			if _, err := tx.Exec(ctx, `UPDATE merge_candidate_queue_entries
 SET state = 'held', phase = NULL, admitted_at = NULL,
     yield_reason = $2, yield_detail = NULLIF($3, ''), yielded_at = COALESCE(`+yieldContinueSQL+`, clock_timestamp()),
     yield_revision = yield_revision + 1, row4_flag = row4_flag OR $6::bool
 WHERE id = $1`, cur.ID, marker.Reason, marker.Detail, contAt, contBase, marker.Row4); err != nil {
-			return fmt.Errorf("mergequeue: yield entry: %w", err)
+				return false, fmt.Errorf("mergequeue: yield entry: %w", err)
+			}
+			return true, nil
+		}); err != nil {
+			return err
 		}
 		e, err := getEntryTx(ctx, tx, cur.ID)
+		if err != nil {
+			return err
+		}
 		out = e
-		return err
+		return s.recordInvalidations(ctx, tx, &steps)
 	})
 	if err != nil {
 		return Entry{}, err
@@ -968,25 +1191,44 @@ const yieldContinueSQL = `CASE WHEN base_ref = $5::text THEN $4::timestamptz END
 // continued episode reuses (anchored head, yielded_at), so only the revision
 // tells a delayed probe's stale read from a newer marker. A row matching none
 // is ErrStateConflict and is not touched.
-func (s *PostgresStore) yieldCASTx(ctx context.Context, op string, entryID uuid.UUID, headSHA string, revision int64, set string, args ...any) (Entry, error) {
+//
+// order, when non-nil, makes the write an order mutation: it runs through
+// reorderStep with cause, and order(cur) reports whether the committed write
+// changed the train (ClearYield always; ReanchorYielded only on a moved head).
+func (s *PostgresStore) yieldCASTx(ctx context.Context, op string, entryID uuid.UUID, headSHA string, revision int64,
+	cause InvalidationCause, order func(cur Entry) bool, set string, args ...any) (Entry, error) {
 	if headSHA == "" || revision < 0 {
 		return Entry{}, fmt.Errorf("%w: %s requires the anchored head sha and a non-negative yield revision", ErrInvalidRequest, op)
 	}
 	var out Entry
 	err := s.withEntry(ctx, entryID, func(tx pgx.Tx, cur Entry) error {
-		tag, err := tx.Exec(ctx, `UPDATE merge_candidate_queue_entries SET `+set+`, yield_revision = yield_revision + 1
+		write := func(trainSnapshot) (bool, error) {
+			tag, err := tx.Exec(ctx, `UPDATE merge_candidate_queue_entries SET `+set+`, yield_revision = yield_revision + 1
 WHERE id = $1 AND state = 'held' AND yielded_at IS NOT NULL AND anchored_head_sha = $2 AND yield_revision = $3`, // yield marker CAS
-			append([]any{cur.ID, headSHA, revision}, args...)...)
-		if err != nil {
-			return fmt.Errorf("mergequeue: %s: %w", op, err)
+				append([]any{cur.ID, headSHA, revision}, args...)...)
+			if err != nil {
+				return false, fmt.Errorf("mergequeue: %s: %w", op, err)
+			}
+			if tag.RowsAffected() == 0 {
+				return false, fmt.Errorf("%w: %s: entry %s is %s at head %q revision %d (yielded at %v), want held and marked at head %q revision %d",
+					ErrStateConflict, op, cur.ID, cur.State, cur.AnchoredHeadSHA, cur.YieldRevision, cur.YieldedAt, headSHA, revision)
+			}
+			return order != nil && order(cur), nil
 		}
-		if tag.RowsAffected() == 0 {
-			return fmt.Errorf("%w: %s: entry %s is %s at head %q revision %d (yielded at %v), want held and marked at head %q revision %d",
-				ErrStateConflict, op, cur.ID, cur.State, cur.AnchoredHeadSHA, cur.YieldRevision, cur.YieldedAt, headSHA, revision)
+		var steps trainSteps
+		if order == nil {
+			if _, err := write(trainSnapshot{}); err != nil {
+				return err
+			}
+		} else if err := trainStep(ctx, tx, &steps, cur.Base(), cur.ID, cause, write); err != nil {
+			return err
 		}
 		e, err := getEntryTx(ctx, tx, cur.ID)
+		if err != nil {
+			return err
+		}
 		out = e
-		return err
+		return s.recordInvalidations(ctx, tx, &steps)
 	})
 	if err != nil {
 		return Entry{}, err
@@ -1005,7 +1247,7 @@ WHERE id = $1 AND state = 'held' AND yielded_at IS NOT NULL AND anchored_head_sh
 // marker was rewritten since (another revision) or that is no longer held is
 // ErrStateConflict and keeps its marker. See README.md § "Yield".
 func (s *PostgresStore) ClearYield(ctx context.Context, entryID uuid.UUID, headSHA string, revision int64, clearRow4 bool) (Entry, error) {
-	return s.yieldCASTx(ctx, "clear yield", entryID, headSHA, revision,
+	return s.yieldCASTx(ctx, "clear yield", entryID, headSHA, revision, CauseYieldCleared, func(Entry) bool { return true },
 		`yield_reason = NULL, yield_detail = NULL, yielded_at = NULL, approval_wait_open = false,
     row4_flag = row4_flag AND NOT $4::bool`, clearRow4)
 }
@@ -1018,7 +1260,7 @@ func (s *PostgresStore) UpdateYield(ctx context.Context, entryID uuid.UUID, head
 	if err := marker.validate(); err != nil {
 		return Entry{}, err
 	}
-	return s.yieldCASTx(ctx, "update yield", entryID, headSHA, revision,
+	return s.yieldCASTx(ctx, "update yield", entryID, headSHA, revision, "", nil,
 		`yield_reason = $4, yield_detail = NULLIF($5, ''), row4_flag = row4_flag OR $6::bool`, marker.Reason, marker.Detail, marker.Row4)
 }
 
@@ -1033,7 +1275,10 @@ func (s *PostgresStore) ReanchorYielded(ctx context.Context, entryID uuid.UUID, 
 	if newHeadSHA == "" {
 		return Entry{}, fmt.Errorf("%w: reanchor yielded requires the new head sha", ErrInvalidRequest)
 	}
-	return s.yieldCASTx(ctx, "reanchor yielded", entryID, headSHA, revision,
+	// Only a moved head is an order mutation (reanchorStep's rule): the
+	// yielded entry is no slot, so its own live candidate alone goes.
+	return s.yieldCASTx(ctx, "reanchor yielded", entryID, headSHA, revision, CauseHeadChanged,
+		func(cur Entry) bool { return cur.AnchoredHeadSHA != newHeadSHA },
 		`anchored_head_sha = $4, anchored_base_sha = NULLIF($5, ''),
     anchored_at = CASE WHEN anchored_head_sha = $4 AND anchored_base_sha IS NOT DISTINCT FROM NULLIF($5, '') THEN anchored_at ELSE clock_timestamp() END`,
 		newHeadSHA, newBaseSHA)
@@ -1325,17 +1570,88 @@ FROM others
 WHERE id = $5::uuid AND state = 'held' AND yielded_at IS NULL AND others.ahead
 RETURNING id`
 
+// promoteBehindSQL writes ONLY the promoted entry's ($3) order key, directly
+// behind the protected entry $1 and ahead of the next held entry $2:
+// next.key - LEAST(1 ms, (next.key - protected.key) / 2), guarded in the same
+// statement on (protected.key, protected.id) < (new key, $3) < (next.key,
+// next.id). A miss (the two keys are within 2 µs) writes nothing and returns
+// no row: ErrPromoteNoRoom. The protected entry's own order_key is never
+// written, so an unpromoted position 1 never reads as Promoted().
+const promoteBehindSQL = `WITH l AS (SELECT COALESCE(order_key, enqueued_at) AS k FROM merge_candidate_queue_entries WHERE id = $1::uuid),
+n AS (SELECT COALESCE(order_key, enqueued_at) AS k FROM merge_candidate_queue_entries WHERE id = $2::uuid),
+v AS (SELECT l.k AS lk, n.k AS nk, n.k - LEAST(interval '1 millisecond', (n.k - l.k) / 2) AS k FROM l, n)
+UPDATE merge_candidate_queue_entries SET order_key = v.k
+FROM v
+WHERE id = $3::uuid AND state = 'held' AND yielded_at IS NULL
+  AND (v.lk, $1::uuid) < (v.k, $3::uuid) AND (v.k, $3::uuid) < (v.nk, $2::uuid)
+RETURNING id`
+
+// promoteTarget reads the promote target of entry id from the OLD train
+// snapshot (approval condition 1, README.md § "Promote"). A held entry
+// ahead of id is PROTECTED, never displaced, when it is:
+//
+//   - position 1, the first active unmarked entry in queue order, and busy:
+//     it holds a candidate in any state but invalidated (building,
+//     verifying, passed, failed or landed), or a reserved one;
+//   - the head of the DERIVED train (after the landed filter and the
+//     conflict skip) holding a live candidate;
+//   - any entry whose live candidate an unresolved landing reservation names.
+//
+// behind is the LAST protected held entry ahead of id in queue order, or
+// uuid.Nil when none (today's to-the-head promote; a live position 1 is
+// never displaced either way). target is the held entry directly behind it,
+// the one the promoted key goes ahead of: id itself means the entry is
+// already at its target. With no train row (old.Found=false) no candidate
+// exists, so nothing is protected.
+func promoteTarget(old trainSnapshot, id uuid.UUID) (behind, target uuid.UUID) {
+	if !old.Found {
+		return uuid.Nil, uuid.Nil
+	}
+	self := slices.IndexFunc(old.Queue, func(q queueRow) bool { return q.EntryID == id })
+	if self < 0 {
+		return uuid.Nil, uuid.Nil
+	}
+	protected := map[uuid.UUID]bool{}
+	if len(old.Queue) > 0 {
+		if q := old.Queue[0]; !q.Live && (q.Landed || q.Candidate != nil) {
+			protected[q.EntryID] = true
+		}
+	}
+	if slots := deriveSlots(old.Queue); len(slots) > 0 && slots[0].LiveCandidateID != uuid.Nil {
+		protected[slots[0].EntryID] = true
+	}
+	last := -1
+	for i, q := range old.Queue[:self] {
+		if q.Live {
+			continue
+		}
+		if protected[q.EntryID] || (q.Candidate != nil && q.Candidate.Reserved) {
+			last = i
+		}
+	}
+	if last < 0 {
+		return uuid.Nil, uuid.Nil
+	}
+	return old.Queue[last].EntryID, old.Queue[last+1].EntryID
+}
+
 // Promote moves a run's held entry to the head of its base's line among the
-// unmarked held entries (ADR-093 D2). See README.md § "Promote".
+// unmarked held entries (ADR-093 D2), or directly behind the last protected
+// held entry ahead of it (promoteTarget; ADR-150 D4). See README.md §
+// "Promote".
 //
 // One transaction on one pooled connection: the run's account (an unknown
 // run is ErrNotFound), the per-run lock (Enqueue holds it across a base
 // change, so the peeked entry cannot be swapped for another base's row), an
 // unlocked peek of the run's active entry, the base lock taken BLOCKING, the
 // entry re-read FOR UPDATE, then classify: none → ErrNotQueued, live →
-// ErrEntryLive, yielded → ErrEntryYielded. An entry already first answers
-// Changed=false with nothing written and Record not called. Any error,
-// including one returned by req.Record, rolls the whole promotion back.
+// ErrEntryLive, yielded → ErrEntryYielded. An entry already at its promote
+// target (first, or directly behind the last protected entry) answers
+// Changed=false with nothing written and Record not called; no key room
+// behind a protected entry is ErrPromoteNoRoom with nothing written. The key
+// write runs through reorderStep (cause promoted), and the invalidation hook
+// runs before req.Record. Any error, including one returned by the hook or
+// req.Record, rolls the whole promotion back.
 func (s *PostgresStore) Promote(ctx context.Context, req PromoteRequest) (Promotion, error) {
 	switch {
 	case req.RunID == uuid.Nil:
@@ -1415,24 +1731,56 @@ WHERE run_id = $1 AND state IN ('held', 'live')`, req.RunID).Scan(&peekID, &repo
 	if cur.OrderKey != nil {
 		key = *cur.OrderKey
 	}
-	var written uuid.UUID
-	err = tx.QueryRow(ctx, promoteKeySQL, repo, baseRef, acctArg(acct), key, cur.ID).Scan(&written)
-	if errors.Is(err, pgx.ErrNoRows) {
-		// The guard failed: no entry is ahead at the write instant (the last
-		// one left since the position read). The row is held, unmarked and
-		// locked FOR UPDATE, so the UPDATE cannot miss for any other reason;
-		// this is the already-first answer.
-		out.OldPosition, out.NewPosition = 1, 1
-		return out, nil
-	}
-	if err != nil {
-		return Promotion{}, fmt.Errorf("mergequeue: promote: write order key: %w", err)
+	base := Base{AccountID: acct, Repo: repo, BaseRef: baseRef}
+	var steps trainSteps
+	var noRoom, wrote bool
+	err = trainStep(ctx, tx, &steps, base, cur.ID, CausePromoted, func(old trainSnapshot) (bool, error) {
+		var written uuid.UUID
+		var err error
+		switch behind, target := promoteTarget(old, cur.ID); {
+		case behind == uuid.Nil:
+			// No protected held entry ahead: today's to-the-head write.
+			err = tx.QueryRow(ctx, promoteKeySQL, repo, baseRef, acctArg(acct), key, cur.ID).Scan(&written)
+			if errors.Is(err, pgx.ErrNoRows) {
+				// The guard failed: no entry is ahead at the write instant (the
+				// last one left since the position read). The row is held,
+				// unmarked and locked FOR UPDATE, so the UPDATE cannot miss for
+				// any other reason; this is the already-first answer.
+				out.OldPosition, out.NewPosition = 1, 1
+				return false, nil
+			}
+		case target == cur.ID:
+			return false, nil // already directly behind the protected entries
+		default:
+			err = tx.QueryRow(ctx, promoteBehindSQL, behind, target, cur.ID).Scan(&written)
+			if errors.Is(err, pgx.ErrNoRows) { // Promote no-key-room refusal
+				noRoom = true
+				return false, nil
+			}
+		}
+		if err != nil {
+			return false, fmt.Errorf("mergequeue: promote: write order key: %w", err)
+		}
+		wrote = true
+		return true, nil
+	})
+	switch {
+	case err != nil:
+		return Promotion{}, err
+	case noRoom:
+		return Promotion{}, fmt.Errorf("run %s entry %s: %w", req.RunID, cur.ID, ErrPromoteNoRoom)
+	case !wrote:
+		return out, nil // at its promote target: nothing written, Record not called
 	}
 	after, err := promoteStatus(ctx, tx, req.RunID)
 	if err != nil {
 		return Promotion{}, err
 	}
 	out.Entry, out.NewPosition, out.LiveRunID, out.Changed = after.Entry, after.Position, after.LiveRunID, true
+	out.Invalidated = steps.invalidated()
+	if err := s.recordInvalidations(ctx, tx, &steps); err != nil {
+		return Promotion{}, err
+	}
 	if err := req.Record(ctx, tx, out); err != nil { // Promote record-before-commit
 		return Promotion{}, fmt.Errorf("mergequeue: promote: record: %w", err)
 	}
@@ -1535,11 +1883,17 @@ WHERE run_id = $1 AND state IN ('held', 'live')`, req.RunID).Scan(&peekID, &repo
 		return Withdrawal{}, fmt.Errorf("run %s (claim %s, path %s, head %s): %w",
 			req.RunID, claim.State, claim.Path, claim.HeadSHA, ErrDispatchClaimed)
 	}
-	e, err := settleTx(ctx, tx, cur.ID, StateDropped, ReasonIntentWithdrawn)
-	if err != nil {
+	var e Entry
+	var steps trainSteps
+	base := Base{AccountID: acct, Repo: repo, BaseRef: baseRef}
+	if err := trainStep(ctx, tx, &steps, base, cur.ID, CauseIntentWithdrawn, func(trainSnapshot) (bool, error) {
+		var err error
+		e, err = settleTx(ctx, tx, cur.ID, StateDropped, ReasonIntentWithdrawn)
+		return true, err
+	}); err != nil {
 		return Withdrawal{}, err
 	}
-	out := Withdrawal{Entry: e}
+	out := Withdrawal{Entry: e, Invalidated: steps.invalidated()}
 	var live pgtype.UUID
 	err = tx.QueryRow(ctx, `SELECT l.run_id FROM merge_candidate_queue_entries l JOIN runs lr ON lr.id = l.run_id
 WHERE l.repo = $1 AND l.base_ref = $2 AND l.state = 'live' AND lr.account_id IS NOT DISTINCT FROM $3
@@ -1550,6 +1904,9 @@ ORDER BY l.admitted_at, l.id LIMIT 1`, repo, baseRef, acctArg(acct)).Scan(&live)
 		out.LiveRunID = &id
 	case err != nil && !errors.Is(err, pgx.ErrNoRows):
 		return Withdrawal{}, fmt.Errorf("mergequeue: withdraw intent: read live entry: %w", err)
+	}
+	if err := s.recordInvalidations(ctx, tx, &steps); err != nil {
+		return Withdrawal{}, err
 	}
 	if err := req.Record(ctx, tx, out); err != nil { // WithdrawIntent record-before-commit
 		return Withdrawal{}, fmt.Errorf("mergequeue: withdraw intent: record: %w", err)
