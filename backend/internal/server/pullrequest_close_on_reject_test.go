@@ -1,6 +1,8 @@
 package server
 
 import (
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -21,6 +23,29 @@ type closeRecorder struct {
 	closeCalls   int
 	closedNumber string
 	commentCalls int
+	// bodyEdits counts PATCHes that do not close the PR (the #5381 ship-time
+	// guard's body-only edit); lastEditBody is the newest edited body. Neither
+	// is a close.
+	bodyEdits    int
+	lastEditBody string
+	// headRef and prBody are what reportedHeadAdmittingServer's PR read serves
+	// as head.ref and body; "" headRef serves the seam default.
+	headRef string
+	prBody  string
+}
+
+// setPRHead sets the head ref and body the admitting server's PR read serves.
+func (c *closeRecorder) setPRHead(headRef, body string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.headRef, c.prBody = headRef, body
+}
+
+// edits reports the body-only PATCH count and the newest edited body.
+func (c *closeRecorder) edits() (int, string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.bodyEdits, c.lastEditBody
 }
 
 func (c *closeRecorder) server(t *testing.T) *httptest.Server {
@@ -28,9 +53,22 @@ func (c *closeRecorder) server(t *testing.T) *httptest.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("PATCH /repos/{owner}/{repo}/pulls/{number}",
 		func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			var p struct {
+				State string  `json:"state"`
+				Body  *string `json:"body"`
+			}
+			_ = json.Unmarshal(raw, &p)
 			c.mu.Lock()
-			c.closeCalls++
-			c.closedNumber = r.PathValue("number")
+			if p.State == "closed" {
+				c.closeCalls++
+				c.closedNumber = r.PathValue("number")
+			} else {
+				c.bodyEdits++
+				if p.Body != nil {
+					c.lastEditBody, c.prBody = *p.Body, *p.Body
+				}
+			}
 			c.mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)

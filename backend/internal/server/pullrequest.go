@@ -908,9 +908,14 @@ func (s *Server) handleShipPullRequest(w http.ResponseWriter, r *http.Request) {
 		// artifact. Recorded rows decide: a reject blocks, a complete set on this
 		// attempt skips, no start on this attempt is the one allowed pass, and a start
 		// with an incomplete set is lost. A same-attempt artifact never takes this arm,
-		// so no same-attempt replay ever dispatches a reviewer.
+		// so no same-attempt replay ever dispatches a reviewer. A settled pass also
+		// reconciles the issue reference (II2, #5381): the resumed upload of a stage
+		// retry never reaches the create path, so this is its only guard call. The
+		// claim covers only a running implement stage; a false settle has already
+		// written its response.
 		if passClaim.claimed && supplementalArtifactPrecedesAttempt(stage, existing) {
 			if s.settleClaimedUpload(w, r, runID, stage, &pr, passClaim, existing.ID, respondIdempotent) {
+				s.reconcileShipIssueReference(r.Context(), runID, stage.ID, pr.PRNumber)
 				respondIdempotent()
 			}
 			return
@@ -957,6 +962,16 @@ func (s *Server) handleShipPullRequest(w http.ResponseWriter, r *http.Request) {
 				s.writeError(w, r, http.StatusInternalServerError, "review_initialization_failed", "initialize human review failed", map[string]any{"error": err.Error()})
 				return
 			}
+		}
+		// Replay reconcile (EE3, #5381): a first ship that 500'd after its artifact
+		// persisted (e.g. at the pull_request_opened append) never reached the
+		// create-path guard, so the identical retry reconciles the issue reference
+		// here, after every heal. A failed stage is skipped; the guard itself also
+		// refuses an append on a cancelled or superseded stage, a failed or
+		// cancelled run, or a PR that is not open. Idempotent: a body that already
+		// carries the line costs one GET and no edit.
+		if stage.Type == run.StageTypeImplement && stage.State != run.StageStateFailed {
+			s.reconcileShipIssueReference(r.Context(), runID, existing.StageID, pr.PRNumber)
 		}
 		respondIdempotent()
 		return
@@ -1155,17 +1170,18 @@ func (s *Server) handleShipPullRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Partial-delivery ship-time guard (E83.52 / #4085). When the approved plan
-	// declares a PARTIAL delivery, rewrite any active closing reference to the
-	// triggering issue in the live PR body to `Refs #N`, so a missed prompt
-	// instruction cannot silently close an issue whose remaining scope is still
-	// owed. Deliberately OUTSIDE the running-stage drive below: every successful
-	// implement ship runs it, including the non-gated flow whose stage the trace
-	// handler already advanced. Best-effort; it never alters this response.
-	// Residuals (see partial_delivery_pr.go): a later fix-up or operator edit that
-	// reintroduces `Closes #N` is not re-checked, and the guard is GitHub-only.
+	// Ship-time issue-reference guard (E83.52 / #4085, widened by #5381). On the
+	// live PR body: a PARTIAL plan's closing references to the trigger issue are
+	// rewritten to `Refs #N` (and `Refs #N` is appended when absent); a FULL or
+	// legacy plan's body with no closing reference gains `Closes #N`, so the
+	// runner's stub body still closes the issue on merge. It edits only a PR whose
+	// forge head.ref is this run's server-derived branch. Deliberately OUTSIDE the
+	// running-stage drive below: every successful implement ship runs it,
+	// including the non-gated flow whose stage the trace handler already advanced.
+	// Best-effort; it never alters this response. Residuals: see
+	// partial_delivery_pr.go.
 	if stage.Type == run.StageTypeImplement {
-		s.neutralizePartialDeliveryClosingRef(r.Context(), runID, stageID, pr.PRNumber)
+		s.reconcileShipIssueReference(r.Context(), runID, stageID, pr.PRNumber)
 	}
 
 	// Push-and-open-pr terminal drive (#742). When the implement stage was
