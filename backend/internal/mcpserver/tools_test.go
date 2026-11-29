@@ -20716,7 +20716,10 @@ func exclusivityBothPlanContent(t *testing.T) []byte {
 // the new decline across every boundary: the REAL server's AutoDriveRunGate
 // (server.New over httptest and the Postgres repos, a clean dual plan review,
 // delegated may_approve) → handleAutoDrive's JSON → this package's client
-// decode (AutoDriveRunGate) → fishhawk_drive_run's decision_required stop. It
+// decode (AutoDriveRunGate) → fishhawk_drive_run's decision_required stop.
+// drive_run's own apiClient sends its gate call to the real handler (the drive
+// fake serves only the surrounding reads and fails the test if its gate
+// handler is reached), so the drive half is one path, not a hand relay. It
 // asserts the outcome names exclusivity_refused, that drive_run never suggests
 // fishhawk_approve_plan for it, and that the server submitted no approval.
 // The server half of the wire shape is also pinned in-package by
@@ -20809,17 +20812,39 @@ func TestDriveRun_CrossBoundary_RealServerExclusivityRefused(t *testing.T) {
 		t.Errorf("plan stage after decline = %+v (err %v), want awaiting_approval", st, err)
 	}
 
-	// Relay the REAL decoded outcome into the drive loop's gate answer.
+	// One path for the drive half: drive_run's own apiClient sends its gate
+	// call (POST /v0/runs/{id}/auto-drive) to the REAL handleAutoDrive, so
+	// the real response body is decoded by the adapter drive_run uses and
+	// nothing is relayed by hand. The drive fake serves only the
+	// surrounding reads (run, stages, audit), keyed on the real run id; its
+	// own gate handler must never be reached.
 	f := newDriveFake("running", []Stage{stg(drivePlanID, "plan", "awaiting_approval", 0)})
-	f.setOnGate(func(*driveFakeBackend) AutoDriveOutcome { return *gate })
+	f.runID = row.ID
+	f.setOnGate(func(*driveFakeBackend) AutoDriveOutcome {
+		t.Error("the drive fake's gate handler was reached; the gate call must go to the real server")
+		return AutoDriveOutcome{}
+	})
+	fakeH, realH := f.handler(), s.Handler()
+	var realGateCalls atomic.Int32
+	joined := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/auto-drive") {
+			realGateCalls.Add(1)
+			realH.ServeHTTP(w, req)
+			return
+		}
+		fakeH.ServeHTTP(w, req)
+	}))
+	defer joined.Close()
 	r, srv := newDriveResolver(t, f, &spawnRecorder{})
 	defer srv.Close()
-	_, out, err := r.driveRun(ctx, nil, DriveRunInput{RunID: f.runID.String(), GitHubRepo: "x/y"})
+	r.api = newAPIClient(config{backendURL: joined.URL, apiToken: bearer})
+	_, out, err := r.driveRun(ctx, nil, DriveRunInput{RunID: row.ID.String(), GitHubRepo: "x/y"})
 	if err != nil {
 		t.Fatalf("driveRun: %v", err)
 	}
-	if out.StoppedReason != "decision_required:exclusivity_refused" || f.gateCalls != 1 {
-		t.Fatalf("stopped_reason = %q after %d gate calls, want decision_required:exclusivity_refused after 1", out.StoppedReason, f.gateCalls)
+	if out.StoppedReason != "decision_required:exclusivity_refused" || realGateCalls.Load() != 1 || f.gateCalls != 0 {
+		t.Fatalf("stopped_reason = %q after %d real gate calls (%d fake), want decision_required:exclusivity_refused after 1 real, 0 fake",
+			out.StoppedReason, realGateCalls.Load(), f.gateCalls)
 	}
 	if out.NextActions == nil || len(out.NextActions.Actions) == 0 {
 		t.Fatalf("drive_run returned no next actions on decision_required: %+v", out)

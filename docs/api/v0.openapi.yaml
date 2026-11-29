@@ -29771,7 +29771,9 @@ paths:
               plan artifact on the plan stage under approval
               (`details.reason: no_plan_artifact`) and fails closed. A plan
               stage whose only artifacts are grooming, upkeep or comms
-              reports is exempt. `details` carries `{stage_id, reason}`.
+              reports is exempt, and so is a human-executed plan stage
+              with no `standard_v1` plan (it has no runner to ship one).
+              `details` carries `{stage_id, reason}`.
               Refused before any row is recorded (no approval row, no
               transition, no audit row); ship a plan artifact, then
               approve. The same code is `503` and `500` for the other

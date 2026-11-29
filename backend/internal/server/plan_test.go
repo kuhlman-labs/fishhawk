@@ -3292,6 +3292,92 @@ func TestShipPlan_ReviewAgents_BudgetEvidenceDecomposedReachesReviewPrompt(t *te
 	}
 }
 
+// TestShipPlan_ReviewAgents_BudgetEvidenceSplitReachesReviewPrompt is the
+// #5392 QQ5 seam check: planBudgetEvidence sets CarriesSplitProposal from the
+// orchestrator's fan-out predicate (len(SplitProposal.Phases) > 0), so an
+// over-budget split-only plan's dispatched reviewer prompt names
+// --override-budget as the only remedy and never suggests a decomposition (the
+// pairing the upload refuses). The control leg ships the within-cap
+// planfixture.Valid() plan (same 20-minute prediction, no split_proposal; the
+// four-file split fixture without its split would be over the 3-file cap and
+// never reach review) and expects the pre-#5392 line, so the split line is
+// keyed on the field and not on the budget arithmetic.
+func TestShipPlan_ReviewAgents_BudgetEvidenceSplitReachesReviewPrompt(t *testing.T) {
+	const splitLine = "- verdict: over budget (approval will be refused without --override-budget; this plan carries a split_proposal, so only --override-budget applies — a decomposition must NOT be added"
+	const legacyLine = "- verdict: over budget (approval will be refused without decomposition or --override-budget)"
+	for _, tc := range []struct {
+		name            string
+		split           bool
+		want, wantNotIn string
+	}{
+		{"split-only plan", true, splitLine, legacyLine},
+		{"no split_proposal (control)", false, legacyLine, splitLine},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runID, stageID := uuid.New(), uuid.New()
+			reviewer := &fakePlanReviewer{
+				verdict: &planreview.ReviewVerdict{Verdict: planreview.VerdictApprove},
+				model:   "claude-sonnet-4-6",
+			}
+			s, sf, _, _, _ := newPlanServerWithReviewer(t, runID, stageID, reviewer, specGatingReviewersWithConstraints)
+			priv, _ := sf.issue(t, runID)
+
+			body := validPlanBytes(t)
+			if tc.split {
+				body = uploadExclusivityBody(t, false, true)
+			}
+			w := shipPlanRequest(t, s, runID, stageID, priv, body, "")
+			if w.Code != http.StatusCreated {
+				t.Fatalf("status = %d, want 201:\n%s", w.Code, w.Body.String())
+			}
+			reviewer.mu.Lock()
+			defer reviewer.mu.Unlock()
+			if len(reviewer.calls) != 1 {
+				t.Fatalf("reviewer calls = %d, want 1", len(reviewer.calls))
+			}
+			got := reviewer.calls[0]
+			if !strings.Contains(got, "- plan predicted_runtime_minutes: 20") || !strings.Contains(got, "- resolved implement budget: 15 minutes") {
+				t.Fatalf("fixture is not over budget (20 > 15), so the verdict branch is not under test:\n%s", got)
+			}
+			if !strings.Contains(got, tc.want) {
+				t.Errorf("plan-review prompt missing verdict %q — planBudgetEvidence does not carry the split_proposal (#5392 QQ5):\n%s", tc.want, got)
+			}
+			if strings.Contains(got, tc.wantNotIn) {
+				t.Errorf("plan-review prompt carries the wrong verdict %q:\n%s", tc.wantNotIn, got)
+			}
+		})
+	}
+}
+
+// TestPlanBudgetEvidence_CarriesSplitProposal pins the field's predicate on
+// planBudgetEvidence directly: true only for a split_proposal with at least
+// one phase (the orchestrator's fan-out predicate), false for a
+// decomposition-only plan, a plan carrying neither, and an empty phases array.
+func TestPlanBudgetEvidence_CarriesSplitProposal(t *testing.T) {
+	phases := []plan.SplitPhase{{Title: "A"}, {Title: "B"}}
+	for _, tc := range []struct {
+		name string
+		p    *plan.Plan
+		want bool
+	}{
+		{"split-only", &plan.Plan{PredictedRuntimeMinutes: 20, SplitProposal: &plan.SplitProposal{Phases: phases}}, true},
+		{"decomposition-only", &plan.Plan{PredictedRuntimeMinutes: 20, Decomposition: &plan.Decomposition{SubPlans: []plan.SubPlanSummary{{Title: "A"}}}}, false},
+		{"neither", &plan.Plan{PredictedRuntimeMinutes: 20}, false},
+		{"empty phases", &plan.Plan{PredictedRuntimeMinutes: 20, SplitProposal: &plan.SplitProposal{}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, rr, _, _ := newBudgetCheckServer(t, newFakeArtifactRepo())
+			ev := s.planBudgetEvidence(context.Background(), rr.seedRun(), tc.p)
+			if ev == nil {
+				t.Fatal("planBudgetEvidence = nil, want evidence")
+			}
+			if ev.CarriesSplitProposal != tc.want {
+				t.Errorf("CarriesSplitProposal = %v, want %v", ev.CarriesSplitProposal, tc.want)
+			}
+		})
+	}
+}
+
 // TestShipPlan_ReviewAgents_GatingReject_StageFailedB verifies that in
 // gating mode (agent>0 && human==0) a reject verdict transitions the
 // stage to failed-B so trace-driven awaiting_approval is blocked.
@@ -6938,9 +7024,12 @@ var soleKindPlanWriterAllowList = map[string]bool{
 // sweeps every non-test .go file under backend/internal and asserts:
 //   - exactly ONE artifact.CreateParams composite literal sets
 //     Kind: artifact.KindPlan, and it lies in handleShipPlan;
-//   - every artifact.CreateParams literal outside the allow-list sets Kind
+//   - every artifact.CreateParams literal outside the allow-list sets Kind,
 //     through a constant artifact.Kind* selector (a computed Kind could be
 //     KindPlan at run time), and none is positional (QQ7);
+//   - no code outside the allow-list assigns .Kind on an identifier bound to
+//     an artifact.CreateParams (a literal, &literal, new(), a var of that type
+//     or a parameter) after construction (QQ7);
 //   - handleShipPlan calls plan.CheckDecompositionSplitExclusive from an if
 //     statement directly in its body (so unconditionally) at a source position
 //     BEFORE its ArtifactRepo.Create call.
@@ -7017,6 +7106,77 @@ func TestPlanArtifactCreate_SoleWriterIsGuarded(t *testing.T) {
 					shipPlanFn, shipPlanFile = fd, f
 				}
 			}
+			// A CreateParams VARIABLE whose Kind is assigned after
+			// construction bypasses the literal check, so collect every
+			// identifier this declaration binds to a CreateParams (a literal,
+			// &literal, new(), a var of that type or a parameter) and flag any
+			// assignment to its .Kind (#5392 QQ7). Per-declaration names, so
+			// shadowing over-approximates, which only errs toward RED.
+			isCPType := func(e ast.Expr) bool {
+				if st, ok := e.(*ast.StarExpr); ok {
+					e = st.X
+				}
+				name, ok := isArtifactSel(e, "CreateParams")
+				return ok && name == "CreateParams"
+			}
+			isCPValue := func(e ast.Expr) bool {
+				switch x := e.(type) {
+				case *ast.CompositeLit:
+					return x.Type != nil && isCPType(x.Type)
+				case *ast.UnaryExpr:
+					if cl, ok := x.X.(*ast.CompositeLit); ok && x.Op == token.AND {
+						return cl.Type != nil && isCPType(cl.Type)
+					}
+				case *ast.CallExpr:
+					if id, ok := x.Fun.(*ast.Ident); ok && id.Name == "new" && len(x.Args) == 1 {
+						return isCPType(x.Args[0])
+					}
+				}
+				return false
+			}
+			cpVars := map[string]bool{}
+			ast.Inspect(decl, func(n ast.Node) bool {
+				switch x := n.(type) {
+				case *ast.AssignStmt:
+					if len(x.Lhs) != len(x.Rhs) {
+						return true
+					}
+					for i, rhs := range x.Rhs {
+						if id, ok := x.Lhs[i].(*ast.Ident); ok && isCPValue(rhs) {
+							cpVars[id.Name] = true
+						}
+					}
+				case *ast.ValueSpec:
+					for i, nm := range x.Names {
+						if (x.Type != nil && isCPType(x.Type)) || (i < len(x.Values) && isCPValue(x.Values[i])) {
+							cpVars[nm.Name] = true
+						}
+					}
+				case *ast.Field:
+					if isCPType(x.Type) {
+						for _, nm := range x.Names {
+							cpVars[nm.Name] = true
+						}
+					}
+				}
+				return true
+			})
+			ast.Inspect(decl, func(n ast.Node) bool {
+				as, ok := n.(*ast.AssignStmt)
+				if !ok || soleKindPlanWriterAllowList[rel] {
+					return true
+				}
+				for _, lhs := range as.Lhs {
+					sel, ok := lhs.(*ast.SelectorExpr)
+					if !ok || sel.Sel.Name != "Kind" {
+						continue
+					}
+					if id, ok := sel.X.(*ast.Ident); ok && cpVars[id.Name] {
+						violations = append(violations, fmt.Sprintf("%s (%s): assignment to %s.Kind on an artifact.CreateParams; set Kind in the literal through a constant artifact.Kind* selector", fset.Position(as.Pos()), fnName, id.Name))
+					}
+				}
+				return true
+			})
 			ast.Inspect(decl, func(n ast.Node) bool {
 				cl, ok := n.(*ast.CompositeLit)
 				if !ok || cl.Type == nil {
@@ -7038,7 +7198,13 @@ func TestPlanArtifactCreate_SoleWriterIsGuarded(t *testing.T) {
 					}
 				}
 				if kindExpr == nil {
-					return true // zero-value Kind is never KindPlan
+					// A literal without a Kind key could have its Kind set
+					// later (p.Kind = artifact.KindPlan), so it is a
+					// violation outside the allow-list (#5392 QQ7).
+					if !soleKindPlanWriterAllowList[rel] {
+						violations = append(violations, where+": artifact.CreateParams literal without a Kind key; set Kind in the literal through a constant artifact.Kind* selector")
+					}
+					return true
 				}
 				kindName, constant := isArtifactSel(kindExpr, "Kind")
 				if !constant {

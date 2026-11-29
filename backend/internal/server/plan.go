@@ -2213,6 +2213,10 @@ func (s *Server) planBudgetEvidence(ctx context.Context, runRow *run.Run, parsed
 		// (#1029): any non-nil decomposition satisfies the over-budget
 		// branch, so the rendered verdict must agree by construction.
 		Decomposed: parsedPlan.Decomposition != nil,
+		// #5392 QQ5: the orchestrator's fanoutIfDecomposed predicate, so an
+		// over-budget split plan's verdict line names --override-budget as
+		// the only remedy and never suggests adding a decomposition.
+		CarriesSplitProposal: parsedPlan.SplitProposal != nil && len(parsedPlan.SplitProposal.Phases) > 0,
 	}
 	if parsedPlan.Decomposition != nil {
 		for _, sp := range parsedPlan.Decomposition.SubPlans {

@@ -13271,6 +13271,63 @@ func TestSubmitApproval_DecompositionSplitExclusivity_ReportStage_NotRefused(t *
 	}
 }
 
+// TestSubmitApproval_DecompositionSplitExclusivity_HumanPlanStage pins the
+// human-executor exemption: a `type: plan` stage with `executor: {human: true}`
+// is walked to awaiting_approval with no runner, so it has no channel to ship
+// a plan artifact. With no standard_v1 plan it passes and the approve is
+// admitted; the same stage executed by an agent is refused no_plan_artifact;
+// and a carries-both plan stored on a human stage is still classified first
+// and refused.
+func TestSubmitApproval_DecompositionSplitExclusivity_HumanPlanStage(t *testing.T) {
+	t.Run("human, no plan artifact: admitted", func(t *testing.T) {
+		art := newFakeArtifactRepo()
+		s, rr, au, app := newBudgetCheckServer(t, art)
+		r := rr.seedRun()
+		stage := rr.seedStage(r.ID, 0, run.StageStateAwaitingApproval)
+		stage.ExecutorKind = run.ExecutorHuman
+
+		if v := s.planDecompositionSplitExclusivity(context.Background(), stage); v.refused {
+			t.Fatalf("classifier refused a human plan stage with no plan artifact: %+v", v)
+		}
+		w := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (a human plan stage cannot ship a plan):\n%s", w.Code, w.Body.String())
+		}
+		if got, _ := app.ListForStage(context.Background(), stage.ID); len(got) != 1 {
+			t.Errorf("approval rows = %d, want 1", len(got))
+		}
+		if rows := exclusivityRows(t, au); len(rows) != 0 {
+			t.Errorf("plan_decomposition_with_split_proposal rows = %d, want 0", len(rows))
+		}
+	})
+	t.Run("agent, no plan artifact: refused (control)", func(t *testing.T) {
+		art := newFakeArtifactRepo()
+		s, rr, au, app := newBudgetCheckServer(t, art)
+		r := rr.seedRun()
+		stage := rr.seedStage(r.ID, 0, run.StageStateAwaitingApproval)
+		stage.ExecutorKind = run.ExecutorAgent
+
+		w := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
+		assertExclusivityUnverifiableCommitted(t, w, http.StatusConflict, "no_plan_artifact", app, rr, au, stage, "")
+	})
+	t.Run("human, stored carries-both plan: refused", func(t *testing.T) {
+		art := newFakeArtifactRepo()
+		s, rr, au, app := newBudgetCheckServer(t, art)
+		r := rr.seedRun()
+		stage := rr.seedStage(r.ID, 0, run.StageStateAwaitingApproval)
+		stage.ExecutorKind = run.ExecutorHuman
+		sv := "standard_v1"
+		both, _ := json.Marshal(exclusivityBothPlan(5, nil))
+		art.all = append(art.all, &artifact.Artifact{
+			ID: uuid.New(), StageID: stage.ID, Kind: artifact.KindPlan, SchemaVersion: &sv,
+			Content: both, CreatedAt: time.Now().UTC(),
+		})
+
+		w := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
+		assertExclusivityRefusedCommitted(t, w, app, rr, au, stage)
+	})
+}
+
 // TestSubmitApproval_DecompositionSplitExclusivity_NewestPlanArtifactDecides
 // pins the gatedPlanArtifact pick rule: the NEWEST standard_v1 plan artifact
 // is the plan under approval, whatever its position in the list.

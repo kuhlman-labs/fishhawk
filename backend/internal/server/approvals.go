@@ -5384,6 +5384,12 @@ const (
 //     plan_decomposition_with_split_proposal with the counts; otherwise pass;
 //   - with no standard_v1 plan, a grooming, upkeep or comms report artifact
 //     passes, because report stages cannot carry either field;
+//   - with no standard_v1 plan, a HUMAN-executed plan stage
+//     (ExecutorKind human) passes: the orchestrator walks it to
+//     awaiting_approval with no runner, so it has no channel to ship a plan
+//     artifact, and with no plan there is no decomposition to credit and no
+//     split_proposal to file. A plan stored on such a stage is still
+//     classified first (above);
 //   - otherwise → 409, reason no_plan_artifact.
 //
 // It writes nothing: each channel records its own refusal.
@@ -5419,7 +5425,7 @@ func (s *Server) planDecompositionSplitExclusivity(ctx context.Context, stage *r
 		}
 	}
 	if picked == nil {
-		if report {
+		if report || stage.ExecutorKind == run.ExecutorHuman {
 			return planExclusivityVerdict{}
 		}
 		return unverifiable(http.StatusConflict, "no_plan_artifact", nil)

@@ -569,8 +569,8 @@ const (
 // resume verb) refuses. A plan carrying both a decomposition and a
 // split_proposal returns decision_required exclusivity_refused; a plan the
 // classifier cannot verify (no artifact store, a list error, an undecodable
-// plan, no plan artifact) returns decision_required exclusivity_unverifiable.
-// Action is approve in both cases.
+// plan, no plan artifact on an agent-executed stage) returns decision_required
+// exclusivity_unverifiable. Action is approve in both cases.
 //
 // It submits nothing and appends nothing: no approval row, no
 // approval_submitted, and no plan_decomposition_with_split_proposal row, so a
