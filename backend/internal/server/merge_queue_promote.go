@@ -18,7 +18,10 @@ import (
 // The operator PROMOTE of a held merge-queue entry (ADR-093 D2/D7, E87.6 /
 // #4297): POST /v0/runs/{run_id}/merge-queue/promote moves the run's
 // unmarked held entry to the head of its base's line through the store's
-// order_key (mergequeue README § "Promote"), and appends merge_queue_promoted
+// order_key, or directly behind the held entries it may never displace (a
+// held position 1 or derived-train head holding a speculative-train
+// candidate, or an entry whose candidate holds an unresolved landing
+// reservation; ADR-150 D4, mergequeue README § "Promote"), and appends merge_queue_promoted
 // INSIDE the promotion transaction. This verb never touches a stage
 // concurrency group: that waiter's promote is fishhawk_promote_queued_stage
 // (stage_concurrency_promote.go, #4191). README.md § "Ejection, re-entry and
@@ -102,8 +105,11 @@ func (s *Server) mergeQueuePromoter() mergequeue.Promoter {
 // 404 run_not_found, 409 merge_queue_not_queued / merge_queue_entry_live (the
 // live entry is never preempted) / merge_queue_entry_yielded (naming the
 // yield's next_step), or 500 merge_queue_promote_failed (rolled back, order
-// unchanged). An entry already first answers 200 promoted:false and appends
-// nothing; a change answers 200 promoted:true with the row's audit_sequence
+// unchanged; this includes mergequeue.ErrPromoteNoRoom, no order-key room
+// directly behind a protected entry). An entry already at its promote target
+// (first, or directly behind the protected entries: new_position 2 behind a
+// busy held position 1) answers 200 promoted:false and appends nothing; a
+// change answers 200 promoted:true with the row's audit_sequence
 // and pumps the base detached.
 //
 // Auth: memberWrite via requireRunAccount, the run-scoped operator controls'
