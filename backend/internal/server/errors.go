@@ -192,6 +192,22 @@ var redactableDetailKeys = map[string]struct{}{
 	// never error, subprocess or third-party text — so it satisfies the
 	// membership rule above on the `stage_id` precedent.
 	"verify_pass_stage_ids": {},
+	// publish_step (#4521): which release-publish step failed
+	// (release_publish.go). CLOSED product-owned enum: body_update |
+	// asset_delete | asset_upload | audit_append.
+	"publish_step": {},
+	// body_modified (#4521): boolean; false on a release-publish failure that
+	// returned before the Release body PATCH was sent.
+	"body_modified": {},
+	// asset_deleted (#4521): boolean; a prior release-notes asset was removed
+	// before the release-publish failure.
+	"asset_deleted": {},
+	// asset_replaced (#4521): boolean; the new release-notes asset was uploaded
+	// before the Release body PATCH failed.
+	"asset_replaced": {},
+	// partial_state_recorded (#4521): boolean; whether the
+	// release_publish_partial audit row was written.
+	"partial_state_recorded": {},
 }
 
 // redactErrorDetails returns a NEW map holding only the allow-listed keys of
