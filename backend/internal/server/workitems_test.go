@@ -7,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -3515,6 +3518,7 @@ type fakeSequentialNumberProvider struct {
 	fileCalls      int
 	filedTitles    []string
 	filedNumbers   []int
+	fileErr        error // when set, File records the call and returns it
 	appendOnFile   bool
 	createdCounter int
 
@@ -3593,6 +3597,9 @@ func (f *fakeSequentialNumberProvider) File(_ context.Context, req workmgmt.Prov
 	f.fileCalls++
 	f.filedTitles = append(f.filedTitles, req.Item.Title)
 	f.filedNumbers = append(f.filedNumbers, req.Number)
+	if f.fileErr != nil {
+		return nil, f.fileErr
+	}
 	if f.appendOnFile {
 		f.discovered = append(f.discovered, req.Number)
 	}
@@ -3636,6 +3643,10 @@ func sequentialTestTarget() workmgmt.Target {
 // fails. WITH the lock only one goroutine can be inside DiscoverNumbers at a
 // time: the lone arrival trips the bounded barrierWait, files 80, File appends
 // it, and the second call's snapshot is {79,80} -> 81.
+//
+// The #5276 high-water mark is DISABLED here: with it on, a lock-free second
+// filing could read the first one's mark depending on scheduling and still
+// allocate 81. Disabling it leaves the lock as the only variable.
 func TestFileWorkItem_SequentialNumberConcurrentFilingsDistinct(t *testing.T) {
 	fp := &fakeSequentialNumberProvider{
 		discovered:   []int{79},
@@ -3645,6 +3656,7 @@ func TestFileWorkItem_SequentialNumberConcurrentFilingsDistinct(t *testing.T) {
 	}
 	registerFakeSequentialNumberProvider(t, fp)
 	s := New(Config{})
+	s.sequentialHighWater.disabled = true
 
 	var wg sync.WaitGroup
 	for i := 0; i < 2; i++ {
@@ -3800,6 +3812,431 @@ func TestFileWorkItem_SequentialDiscoveryErrorReleasesLock(t *testing.T) {
 	}, timescale.D(2*time.Second))
 	if rec2.Code != http.StatusCreated {
 		t.Fatalf("second filing status = %d, want 201 — the discovery-error branch wedged the lock (body=%s)", rec2.Code, rec2.Body.String())
+	}
+}
+
+// --- allocated high-water mark over a lagging search index (#5276) ---
+
+// adrFiling is an `adr` filing with existing_numbers omitted.
+func adrFiling(summary string) workItemRequest {
+	return workItemRequest{Repo: "kuhlman-labs/fishhawk", Type: "adr", Summary: summary}
+}
+
+func assertFiledTitles(t *testing.T, fp *fakeSequentialNumberProvider, want ...string) {
+	t.Helper()
+	fp.mu.Lock()
+	defer fp.mu.Unlock()
+	if !slices.Equal(fp.filedTitles, want) {
+		t.Errorf("filed titles = %v, want %v", fp.filedTitles, want)
+	}
+}
+
+func fileExpecting(t *testing.T, s *Server, body workItemRequest, status int) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := fileWorkItemWithin(t, s, body, timescale.D(10*time.Second))
+	if rec.Code != status {
+		t.Fatalf("status = %d, want %d (body=%s)", rec.Code, status, rec.Body.String())
+	}
+	return rec
+}
+
+// TestFileWorkItem_SequentialNumberStaleIndexSerialDistinct is the #5276
+// done-means: discovery returns the same {147} on every call (a search index
+// that never reflects a filing), and two filings still get 148 then 149.
+func TestFileWorkItem_SequentialNumberStaleIndexSerialDistinct(t *testing.T) {
+	fp := &fakeSequentialNumberProvider{discovered: []int{147}}
+	registerFakeSequentialNumberProvider(t, fp)
+	s := New(Config{})
+
+	fileExpecting(t, s, adrFiling("First"), http.StatusCreated)
+	fileExpecting(t, s, adrFiling("Second"), http.StatusCreated)
+
+	assertFiledTitles(t, fp, "[ADR-148] First", "[ADR-149] Second")
+}
+
+// TestFileWorkItem_SequentialNumberStaleIndexConcurrentDistinct runs the same
+// lagging index under two parallel filings. It is NOT the lock's regression pin
+// (that is TestFileWorkItem_SequentialNumberConcurrentFilingsDistinct): without
+// the lock its outcome depends on scheduling.
+func TestFileWorkItem_SequentialNumberStaleIndexConcurrentDistinct(t *testing.T) {
+	fp := &fakeSequentialNumberProvider{
+		discovered:  []int{147},
+		barrierN:    2,
+		barrierWait: timescale.D(2 * time.Second),
+	}
+	registerFakeSequentialNumberProvider(t, fp)
+	s := New(Config{})
+
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := fileWorkItem(t, s, adrFiling("Concurrent"), "github:operator")
+			if rec.Code != http.StatusCreated {
+				t.Errorf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+			}
+		}()
+	}
+	wg.Wait()
+
+	fp.mu.Lock()
+	titles := slices.Sorted(slices.Values(fp.filedTitles))
+	fp.mu.Unlock()
+	if want := []string{"[ADR-148] Concurrent", "[ADR-149] Concurrent"}; !slices.Equal(titles, want) {
+		t.Errorf("filed titles = %v, want %v", titles, want)
+	}
+}
+
+// TestFileWorkItem_SequentialNumberFileErrorBurnsNumber: an ambiguous File
+// failure (the item may exist) consumes the number, says so in the 502 and the
+// log, and the next filing takes the following one.
+func TestFileWorkItem_SequentialNumberFileErrorBurnsNumber(t *testing.T) {
+	fp := &fakeSequentialNumberProvider{
+		discovered: []int{147},
+		fileErr:    errors.New("workmgmt/github: create issue: githubclient: create issue: 502: bad gateway"),
+	}
+	registerFakeSequentialNumberProvider(t, fp)
+	var logs bytes.Buffer
+	s := New(Config{Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+
+	rec := fileExpecting(t, s, adrFiling("Lost"), http.StatusBadGateway)
+	env := pvDecodeErr(t, rec)
+	if env.Code != "work_item_filing_failed" {
+		t.Errorf("code = %q, want work_item_filing_failed", env.Code)
+	}
+	if got, _ := env.Details["number_consumed"].(float64); got != 148 {
+		t.Errorf("details.number_consumed = %v, want 148 (details=%v)", env.Details["number_consumed"], env.Details)
+	}
+	// The same 502 still redacts a key that is not on the allow-list.
+	if got, ok := env.Details["error"]; ok {
+		t.Errorf("details.error = %v, want redacted from the 5xx body", got)
+	}
+	for _, want := range []string{
+		`level=WARN msg="sequential number consumed by an ambiguous filing failure"`,
+		"repo=kuhlman-labs/fishhawk prefix=ADR- number=148",
+	} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("log is missing %q:\n%s", want, logs.String())
+		}
+	}
+
+	fp.mu.Lock()
+	fp.fileErr = nil
+	fp.mu.Unlock()
+	fileExpecting(t, s, adrFiling("Retry"), http.StatusCreated)
+
+	assertFiledTitles(t, fp, "[ADR-148] Lost", "[ADR-149] Retry")
+}
+
+// firstFileFault is the real GitHub provider with a fault armed around its first
+// File call only, so number discovery (and the retry) run healthy.
+type firstFileFault struct {
+	*workmgmtgithub.Provider
+	arm func(*workmgmt.ProviderRequest) (disarm func())
+}
+
+func (p *firstFileFault) File(ctx context.Context, req workmgmt.ProviderRequest) (*workmgmt.CreatedItem, error) {
+	if arm := p.arm; arm != nil {
+		p.arm = nil
+		defer arm(&req)()
+	}
+	return p.Provider.File(ctx, req)
+}
+
+// TestFileWorkItem_SequentialNumberGitHubCreateFailureClasses drives the real
+// GitHub provider and client against an in-test server whose search index never
+// reflects a filing, so the error shapes fileOutcomeUnknown reads are the ones
+// production emits. A failure that may have created the issue consumes 148; a
+// provably-not-created one leaves it for the retry.
+func TestFileWorkItem_SequentialNumberGitHubCreateFailureClasses(t *testing.T) {
+	status := func(code int) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(code)
+			_, _ = w.Write([]byte(`{"message":"nope"}`))
+		}
+	}
+	created := func(body string) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(body))
+		}
+	}
+	// quoting answers with a body that reads like another class's wrapper chain.
+	quoting := func(code int, body string) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(code)
+			_, _ = w.Write([]byte(body))
+		}
+	}
+	type armFunc = func(*githubclient.Client, *workmgmt.ProviderRequest) func()
+	resolver := func(url string, err error) armFunc {
+		return func(gh *githubclient.Client, _ *workmgmt.ProviderRequest) func() {
+			gh.ResolveBaseURL = func(context.Context, string) (string, error) { return url, err }
+			return func() { gh.ResolveBaseURL = nil }
+		}
+	}
+	// A case sets either fail (the server answers the first create) or arm (the
+	// first create fails inside this process and never reaches the server).
+	cases := []struct {
+		name  string
+		fail  http.HandlerFunc
+		arm   armFunc
+		burns bool
+	}{
+		{name: "resolver deadline", arm: resolver("", context.DeadlineExceeded)},
+		{name: "resolver unparseable url", arm: resolver("https://[::1", nil)},
+		{name: "token network error", arm: func(gh *githubclient.Client, _ *workmgmt.ProviderRequest) func() {
+			healthy := gh.Tokens
+			gh.Tokens = &fakeTokenProvider{err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}}
+			return func() { gh.Tokens = healthy }
+		}},
+		{name: "request build error", arm: func(gh *githubclient.Client, _ *workmgmt.ProviderRequest) func() {
+			healthy := gh.BaseURL
+			gh.BaseURL = "http://[::1"
+			return func() { gh.BaseURL = healthy }
+		}},
+		{name: "provider zero-scope guard", arm: func(_ *githubclient.Client, req *workmgmt.ProviderRequest) func() {
+			req.Target.Scope = forge.CredentialScope{}
+			return func() {}
+		}},
+		{"502 quoting a pre-send wrapper", quoting(http.StatusBadGateway, "workmgmt/github: create issue: githubclient: get token: x"), nil, true},
+		{"403 quoting a 500", quoting(http.StatusForbidden, "workmgmt/github: create issue: githubclient: create issue: 500: x"), nil, false},
+		{"403 forbidden", status(http.StatusForbidden), nil, false},
+		{"404 not found", status(http.StatusNotFound), nil, false},
+		{"422 validation", status(http.StatusUnprocessableEntity), nil, false},
+		{"429 rate limit", status(http.StatusTooManyRequests), nil, false},
+		{"500", status(http.StatusInternalServerError), nil, true},
+		{"502", status(http.StatusBadGateway), nil, true},
+		{"client timeout", func(_ http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(timescale.D(10 * time.Second)):
+			}
+		}, nil, true},
+		{"dropped connection", func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }, nil, true},
+		{"201 unreadable body", created(`{"number":`), nil, true},
+		{"201 without node_id", created(`{"number":7001}`), nil, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var titles []string
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /repos/{owner}/{name}/installation", func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprint(w, `{"id":7788}`)
+			})
+			mux.HandleFunc("GET /search/issues", func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprint(w, `{"total_count":1,"items":[{"number":1,"title":"[ADR-147] Prior"}]}`)
+			})
+			mux.HandleFunc("POST /repos/{owner}/{name}/issues", func(w http.ResponseWriter, r *http.Request) {
+				var in struct {
+					Title string `json:"title"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&in)
+				mu.Lock()
+				titles = append(titles, in.Title)
+				first := len(titles) == 1 && tc.fail != nil
+				mu.Unlock()
+				if first {
+					tc.fail(w, r)
+					return
+				}
+				w.WriteHeader(http.StatusCreated)
+				fmt.Fprint(w, `{"number":7002,"node_id":"I_x","html_url":"https://example.test/7002"}`)
+			})
+			srv := httptest.NewServer(mux)
+			t.Cleanup(srv.Close)
+			gh := &githubclient.Client{
+				BaseURL: srv.URL,
+				Tokens:  &fakeTokenProvider{tok: "ghs_t"},
+				HTTP:    &http.Client{Timeout: timescale.D(time.Second)},
+				AppJWT:  func() (string, error) { return "ghs_jwt", nil },
+			}
+			provider := &firstFileFault{Provider: workmgmtgithub.New(gh)}
+			if tc.arm != nil {
+				provider.arm = func(req *workmgmt.ProviderRequest) func() { return tc.arm(gh, req) }
+			}
+			workmgmt.Register(provider)
+			s := New(Config{GitHub: gh})
+
+			rec := fileExpecting(t, s, adrFiling("Lost"), http.StatusBadGateway)
+			consumed, present := pvDecodeErr(t, rec).Details["number_consumed"]
+			if present != tc.burns || (tc.burns && consumed != float64(148)) {
+				t.Errorf("details.number_consumed = %v (present=%v), want present=%v", consumed, present, tc.burns)
+			}
+			fileExpecting(t, s, adrFiling("Retry"), http.StatusCreated)
+
+			want := []string{"[ADR-148] Lost", "[ADR-148] Retry"}
+			if tc.burns {
+				want[1] = "[ADR-149] Retry"
+			}
+			if tc.arm != nil {
+				want = want[1:] // the first create never reached the server
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(titles, want) {
+				t.Errorf("created titles = %v, want %v", titles, want)
+			}
+		})
+	}
+}
+
+// TestFileOutcomeUnknown covers what the handler cannot reach: the real
+// provider's missing-client and missing-repo guards, and a bare cancellation
+// (hand-built: neither a net.Error nor a matched message, and the real client
+// always wraps its own in one). Every other class is pinned against the real
+// provider and client by
+// TestFileWorkItem_SequentialNumberGitHubCreateFailureClasses.
+func TestFileOutcomeUnknown(t *testing.T) {
+	guard := func(p *workmgmtgithub.Provider) error {
+		_, err := p.File(context.Background(), workmgmt.ProviderRequest{})
+		if err == nil {
+			t.Fatal("File on an empty request succeeded, want a guard error")
+		}
+		return err
+	}
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"missing API client", guard(workmgmtgithub.New(nil)), false},
+		{"missing repo", guard(workmgmtgithub.New(&githubclient.Client{})), false},
+		{"bare cancellation", fmt.Errorf("create issue: %w", context.Canceled), true},
+	}
+	for _, tc := range cases {
+		if got := fileOutcomeUnknown(tc.err); got != tc.want {
+			t.Errorf("%s: fileOutcomeUnknown(%v) = %v, want %v", tc.name, tc.err, got, tc.want)
+		}
+	}
+}
+
+// TestFileWorkItem_SequentialNumberPreviewDoesNotRaiseHighWater: a preview reads
+// the mark but never consumes a number.
+func TestFileWorkItem_SequentialNumberPreviewDoesNotRaiseHighWater(t *testing.T) {
+	fp := &fakeSequentialNumberProvider{discovered: []int{147}}
+	registerFakeSequentialNumberProvider(t, fp)
+	s := New(Config{})
+
+	preview := func(want int) {
+		t.Helper()
+		got := decodeWorkItemPreview(t, previewWorkItemRec(t, s, adrFiling("Draft"), pvOperator()))
+		if got.Number != want {
+			t.Errorf("preview number = %d, want %d", got.Number, want)
+		}
+	}
+	preview(148)
+	preview(148)
+	fileExpecting(t, s, adrFiling("Filed"), http.StatusCreated)
+	assertFiledTitles(t, fp, "[ADR-148] Filed")
+	preview(149)
+}
+
+// TestFileWorkItem_SequentialNumberExplicitOverrideIgnoresHighWater: a
+// caller-supplied existing_numbers neither reads nor raises the mark.
+func TestFileWorkItem_SequentialNumberExplicitOverrideIgnoresHighWater(t *testing.T) {
+	fp := &fakeSequentialNumberProvider{discovered: []int{147}}
+	registerFakeSequentialNumberProvider(t, fp)
+	s := New(Config{})
+
+	fileExpecting(t, s, adrFiling("Discovered"), http.StatusCreated)
+	explicit := adrFiling("Explicit")
+	explicit.ExistingNumbers = []int{34, 35}
+	fileExpecting(t, s, explicit, http.StatusCreated)
+
+	assertFiledTitles(t, fp, "[ADR-148] Discovered", "[ADR-036] Explicit")
+	fp.mu.Lock()
+	defer fp.mu.Unlock()
+	if fp.discoverCalls != 1 {
+		t.Errorf("discoverCalls = %d, want 1 (the override skips discovery)", fp.discoverCalls)
+	}
+}
+
+// TestFileWorkItem_SequentialNumberHighWaterPerPrefix: the adr mark never leaks
+// into the epic series.
+func TestFileWorkItem_SequentialNumberHighWaterPerPrefix(t *testing.T) {
+	fp := &fakeSequentialNumberProvider{discovered: []int{147}}
+	registerFakeSequentialNumberProvider(t, fp)
+	s := New(Config{})
+
+	fileExpecting(t, s, adrFiling("Decision"), http.StatusCreated)
+	fp.mu.Lock()
+	fp.discovered = []int{77}
+	fp.mu.Unlock()
+	fileExpecting(t, s, workItemRequest{
+		Repo:    "kuhlman-labs/fishhawk",
+		Type:    "epic",
+		Summary: "Theme",
+	}, http.StatusCreated)
+
+	assertFiledTitles(t, fp, "[ADR-148] Decision", "[E78] Theme")
+}
+
+// TestFileWorkItem_SequentialNumberDiscoveryErrorIgnoresHighWater: a recorded
+// mark is not a fallback for a failed discovery.
+func TestFileWorkItem_SequentialNumberDiscoveryErrorIgnoresHighWater(t *testing.T) {
+	fp := &fakeSequentialNumberProvider{discovered: []int{147}}
+	registerFakeSequentialNumberProvider(t, fp)
+	s := New(Config{})
+
+	fileExpecting(t, s, adrFiling("Recorded"), http.StatusCreated)
+	fp.mu.Lock()
+	fp.discoverErr = errors.New("search API exploded")
+	fp.mu.Unlock()
+	rec := fileExpecting(t, s, adrFiling("Refused"), http.StatusUnprocessableEntity)
+
+	if got, _ := pvDecodeErr(t, rec).Details["discovery_failed"].(string); !strings.Contains(got, "search API exploded") {
+		t.Errorf("details.discovery_failed = %q, want the cause", got)
+	}
+	assertFiledTitles(t, fp, "[ADR-148] Recorded")
+}
+
+// TestHighWaterMarks_NeverMovesDown pins the mark's own rules: no mark for a
+// non-positive number, and a lower number never replaces a higher one.
+func TestHighWaterMarks_NeverMovesDown(t *testing.T) {
+	var h highWaterMarks
+	h.raise("repo#ADR-", 0)
+	if n, ok := h.get("repo#ADR-"); ok {
+		t.Errorf("mark = %d after raising 0, want none", n)
+	}
+	h.raise("repo#ADR-", 5)
+	h.raise("repo#ADR-", 3)
+	if n, ok := h.get("repo#ADR-"); !ok || n != 5 {
+		t.Errorf("mark = %d (present=%v), want 5", n, ok)
+	}
+}
+
+// TestFileWorkItem_AmbiguousFailureWithoutDiscoveryConsumesNothing: with no
+// discovered number (a non-numbered type, or an explicit existing_numbers) an
+// ambiguous failure reports no consumed number and records no mark.
+func TestFileWorkItem_AmbiguousFailureWithoutDiscoveryConsumesNothing(t *testing.T) {
+	explicit := adrFiling("Explicit")
+	explicit.ExistingNumbers = []int{998}
+	for name, body := range map[string]workItemRequest{
+		"non-numbered type": {
+			Repo: "kuhlman-labs/fishhawk", Type: "chore", Summary: "Chore",
+			TitleVars: map[string]string{"epic": "22", "n": "7"},
+		},
+		"explicit existing_numbers": explicit,
+	} {
+		t.Run(name, func(t *testing.T) {
+			fp := &fakeSequentialNumberProvider{
+				discovered: []int{147},
+				fileErr:    errors.New("workmgmt/github: create issue: githubclient: create issue: 502: bad gateway"),
+			}
+			registerFakeSequentialNumberProvider(t, fp)
+			s := New(Config{})
+
+			rec := fileExpecting(t, s, body, http.StatusBadGateway)
+			if got, ok := pvDecodeErr(t, rec).Details["number_consumed"]; ok {
+				t.Errorf("details.number_consumed = %v, want absent", got)
+			}
+			if n, ok := s.sequentialHighWater.get(sequentialNumberLockKey(sequentialTestTarget(), "ADR-")); ok {
+				t.Errorf("mark = %d, want none", n)
+			}
+		})
 	}
 }
 
