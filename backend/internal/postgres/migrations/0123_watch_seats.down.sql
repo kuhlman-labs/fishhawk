@@ -1,4 +1,4 @@
--- Revert 0122: drop watch_seats with its immutability trigger and function,
+-- Revert 0123: drop watch_seats with its immutability trigger and function,
 -- its tenant policy and its indexes. The table holds only seat records; the
 -- attach and retire facts stay on the audit chain (watch_seat_attached,
 -- watch_seat_retired), so dropping it loses no history.

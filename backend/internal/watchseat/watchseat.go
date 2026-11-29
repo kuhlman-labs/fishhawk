@@ -61,7 +61,7 @@ func SubjectFor(repository string) (string, error) {
 // '/'-separated segments of [A-Za-z0-9._-], with no empty, '.' or '..'
 // segment, at most MaxRepositoryLen bytes. Two or more segments admit a
 // GitLab nested group (group/sub/project) as well as owner/name. The
-// watch_seats_repository_check CHECK (migration 0122) is the same grammar.
+// watch_seats_repository_check CHECK (migration 0123) is the same grammar.
 func ValidateRepository(repository string) error {
 	if repository == "" {
 		return fmt.Errorf("%w: empty", ErrInvalidRepository)

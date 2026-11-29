@@ -1,4 +1,4 @@
--- 0122: watch_seats, the ADR-151 D1/D2 officer-of-the-watch seat record
+-- 0123: watch_seats, the ADR-151 D1/D2 officer-of-the-watch seat record
 -- (#5711, E116.2). One row per attach: the sitting captain attaches a watch to
 -- a repository, POST /v0/watch-seats mints an account-bound watch/<repository>
 -- token, and this row records what the seat holds for its whole life. The

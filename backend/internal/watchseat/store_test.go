@@ -467,7 +467,7 @@ func TestPostgresRepository_RetiredAtIsTakenUnderTheLock(t *testing.T) {
 }
 
 // exerciseAttachRefusals pins validateAttach's typed refusals (each a Go twin
-// of a 0122 CHECK): every one is refused before any write, on both stores.
+// of a 0123 CHECK): every one is refused before any write, on both stores.
 func exerciseAttachRefusals(t *testing.T, repo Repository) {
 	t.Helper()
 	ctx := context.Background()

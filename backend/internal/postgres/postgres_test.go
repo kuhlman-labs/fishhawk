@@ -9731,7 +9731,7 @@ func TestMigrate_0121_HostDispatcherHeartbeats_Constraints(t *testing.T) {
 	}
 }
 
-// TestMigrate_0122_WatchSeats_Constraints pins 0122 (#5711, ADR-151 D1/D2):
+// TestMigrate_0123_WatchSeats_Constraints pins 0123 (#5711, ADR-151 D1/D2):
 // every CHECK names its own constraint (repository grammar, generation, grant
 // subset, the maintenance_window -> all_stop dependency, spend-cap and
 // delay-threshold presence and bounds, attach facts, the retired pair and
@@ -9740,8 +9740,8 @@ func TestMigrate_0121_HostDispatcherHeartbeats_Constraints(t *testing.T) {
 // the BEFORE UPDATE trigger refuses a change to every fixed column (each
 // otherwise CHECK-valid, so the trigger is the only refusal in the path) and
 // any change to a retired row; ENABLE + FORCE RLS with the 0089 predicates;
-// and rolling 0122 back drops the table and its function and lands on 0121.
-func TestMigrate_0122_WatchSeats_Constraints(t *testing.T) {
+// and rolling 0123 back drops the table and its function and lands on 0122.
+func TestMigrate_0123_WatchSeats_Constraints(t *testing.T) {
 	t.Parallel()
 	url := startContainer(t)
 	if err := postgres.MigrateUp(url); err != nil {
@@ -9953,7 +9953,7 @@ func TestMigrate_0122_WatchSeats_Constraints(t *testing.T) {
 		t.Fatalf("read pg_class RLS flags: %v", err)
 	}
 	if !rowSec || !forceSec {
-		t.Errorf("relrowsecurity=%v relforcerowsecurity=%v, want true/true (0122 ENABLE + FORCE)", rowSec, forceSec)
+		t.Errorf("relrowsecurity=%v relforcerowsecurity=%v, want true/true (0123 ENABLE + FORCE)", rowSec, forceSec)
 	}
 	policy := func(tbl, name string) (string, string) {
 		var qual, check string
@@ -9967,11 +9967,11 @@ func TestMigrate_0122_WatchSeats_Constraints(t *testing.T) {
 	gotQ, gotC := policy("watch_seats", "watch_seats_tenant_isolation")
 	wantQ, wantC := policy("captain_read_watermarks", "captain_read_watermarks_tenant_isolation")
 	if gotQ != wantQ || gotC != wantC {
-		t.Errorf("0122 policy drifted from 0089's:\n USING %q\n want  %q\n CHECK %q\n want  %q", gotQ, wantQ, gotC, wantC)
+		t.Errorf("0123 policy drifted from 0089's:\n USING %q\n want  %q\n CHECK %q\n want  %q", gotQ, wantQ, gotC, wantC)
 	}
 
 	pool.Close()
-	downThrough(t, url, "0122")
+	downThrough(t, url, "0123")
 	check, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect after down: %v", err)
@@ -9981,6 +9981,6 @@ func TestMigrate_0122_WatchSeats_Constraints(t *testing.T) {
 	if err := check.QueryRow(ctx, `SELECT
 		(SELECT count(*) FROM information_schema.tables WHERE table_name = 'watch_seats'),
 		(SELECT count(*) FROM pg_proc WHERE proname = 'watch_seats_refuse_update')`).Scan(&tables, &funcs); err != nil || tables != 0 || funcs != 0 {
-		t.Errorf("after rolling back 0122: watch_seats count %d, function count %d (%v), want both dropped", tables, funcs, err)
+		t.Errorf("after rolling back 0123: watch_seats count %d, function count %d (%v), want both dropped", tables, funcs, err)
 	}
 }

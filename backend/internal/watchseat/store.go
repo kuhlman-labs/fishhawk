@@ -1,6 +1,6 @@
 package watchseat
 
-// The watch_seats store (migration 0122). One row per attach; at most one
+// The watch_seats store (migration 0123). One row per attach; at most one
 // LIVE row per (account, repository). The attach facts are immutable (the
 // watch_seats_refuse_update trigger); the only write after the insert is the
 // one-time retire.
@@ -10,7 +10,7 @@ package watchseat
 // answers a tenanted caller and the reverse. Every method runs inside
 // postgres.WithTenant AND carries that explicit account WHERE: the runtime
 // superuser bypasses RLS (backend/internal/postgres/tenant.go), so the WHERE
-// is the operative control and the 0122 policy is defense in depth.
+// is the operative control and the 0123 policy is defense in depth.
 //
 // CLOCK DOMAIN: attached_at and retired_at are the DATABASE clock
 // (clock_timestamp()), read while the row lock is held. WithLiveSeat's
@@ -99,7 +99,7 @@ func (s Seat) Subject() string { return SubjectPrefix + s.Repository }
 func (s Seat) Holds(grant string) bool { return Holds(s.Grants, grant) }
 
 // AttachParams is one attach. Attach validates it with the package rules
-// before any write; the 0122 CHECKs are the same rules.
+// before any write; the 0123 CHECKs are the same rules.
 type AttachParams struct {
 	AccountID             string
 	Repository            string
@@ -173,7 +173,7 @@ func uuidParam(name, v string) (uuid.UUID, error) {
 	return id, nil
 }
 
-// validateAttach applies the package rules to p; every 0122 CHECK has a Go
+// validateAttach applies the package rules to p; every 0123 CHECK has a Go
 // twin here so a bad attach is a typed error, not a 23514.
 func validateAttach(p AttachParams) error {
 	if _, err := accountParam(p.AccountID); err != nil {
@@ -224,7 +224,7 @@ func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 var _ Repository = (*PostgresRepository)(nil)
 
 // accountMatch is the EXACT partition predicate over parameter $1; the
-// COALESCE pair is the 0122 unique indexes' key.
+// COALESCE pair is the 0123 unique indexes' key.
 const accountMatch = `COALESCE(account_id, '00000000-0000-0000-0000-000000000000'::uuid) = COALESCE($1::uuid, '00000000-0000-0000-0000-000000000000'::uuid)`
 
 const seatColumns = `id::text, COALESCE(account_id::text, ''), repository, generation, grants,

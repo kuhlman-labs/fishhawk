@@ -4,7 +4,7 @@ The ADR-151 D1/D2 officer-of-the-watch seat (E116.2 / #5711). `watchseat.go`
 is standard library only: the subject grammar, the D2 grant names and their
 dependency, the seat parameters, the scope profile, and the route and `/mcp`
 tool allow-lists. `store.go` is the pgx store over `watch_seats` (migration
-0122) with the `WithLiveSeat` retirement-race primitive, plus an in-memory
+0123) with the `WithLiveSeat` retirement-race primitive, plus an in-memory
 `MemoryRepository` for tests. Server enforcement (bearer resolution, the
 fence, the refusal record, the lifecycle routes and the captain-event
 retirement) lives in `backend/internal/server/watch_seat*.go`; the migration
@@ -110,7 +110,7 @@ listed. `fishhawk_request_specialist_job` stays off the list even after
 `verification_jobs` goes live, because it spawns a runner on the daemon host
 (the first-officer seat precedent).
 
-## Store (`watch_seats`, migration 0122)
+## Store (`watch_seats`, migration 0123)
 
 - **One live seat** per (account, repository): a partial UNIQUE index over
   rows with `retired_at IS NULL`. A re-attach inserts a new row with the next
