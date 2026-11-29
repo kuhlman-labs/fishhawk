@@ -702,3 +702,100 @@ func repoRootForVerifyScopeTest(t *testing.T) string {
 	t.Helper()
 	return requireWorkspaceRoot(t, pkgSrcDir)
 }
+
+// ---------------------------------------------------------------------------
+// #5693 — FISHHAWK_GATE_SCOPED_PREPASS: the parser, the decision helper and
+// the startup config error.
+// ---------------------------------------------------------------------------
+
+func TestParseScopedPrepassMode(t *testing.T) {
+	for _, tc := range []struct {
+		raw     string
+		want    scopedPrepassMode
+		wantErr bool
+	}{
+		{raw: "", want: scopedPrepassAuto},
+		{raw: "   ", want: scopedPrepassAuto},
+		{raw: "auto", want: scopedPrepassAuto},
+		{raw: "always", want: scopedPrepassAlways},
+		{raw: "never", want: scopedPrepassNever},
+		{raw: " always ", want: scopedPrepassAlways},
+		{raw: "bogus", wantErr: true},
+		{raw: "ALWAYS", wantErr: true},
+	} {
+		t.Run(fmt.Sprintf("%q", tc.raw), func(t *testing.T) {
+			got, err := parseScopedPrepassMode(tc.raw)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("parseScopedPrepassMode(%q) = %q, want an error", tc.raw, got)
+				}
+				for _, v := range []string{"auto", "always", "never", strings.TrimSpace(tc.raw)} {
+					if !strings.Contains(err.Error(), v) {
+						t.Errorf("error %q does not name %q", err, v)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseScopedPrepassMode(%q) error: %v", tc.raw, err)
+			}
+			if got != tc.want {
+				t.Errorf("parseScopedPrepassMode(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestScopedPrepassApplies(t *testing.T) {
+	for _, tc := range []struct {
+		mode         scopedPrepassMode
+		fixIteration bool
+		want         bool
+	}{
+		{"", false, false},
+		{"", true, true},
+		{scopedPrepassAuto, false, false},
+		{scopedPrepassAuto, true, true},
+		{scopedPrepassAlways, false, true},
+		{scopedPrepassAlways, true, true},
+		{scopedPrepassNever, false, false},
+		{scopedPrepassNever, true, false},
+	} {
+		if got := scopedPrepassApplies(tc.mode, tc.fixIteration); got != tc.want {
+			t.Errorf("scopedPrepassApplies(%q, fixIteration=%v) = %v, want %v", tc.mode, tc.fixIteration, got, tc.want)
+		}
+	}
+}
+
+// TestRun_ScopedPrepassConfigErrorExitsUsage: an unknown
+// FISHHAWK_GATE_SCOPED_PREPASS value fails startup as a config error AFTER the
+// startup line and BEFORE any backend contact, exactly like the other
+// FISHHAWK_GATE_* variables (TestRun_GateIsolationConfigErrorsExitUsage).
+func TestRun_ScopedPrepassConfigErrorExitsUsage(t *testing.T) {
+	t.Setenv(gateScopedPrepassEnvVar, "bogus")
+	args := []string{
+		"--run-id", "11111111-2222-3333-4444-555555555555",
+		"--backend-url", "https://api.fishhawk.test",
+		"--workflow", "feature_change",
+		"--stage", "plan",
+	}
+	var out strings.Builder
+	if got := run(args, &out); got != exitUsage {
+		t.Fatalf("run = %d, want exitUsage (%d):\n%s", got, exitUsage, out.String())
+	}
+	log := out.String()
+	started := strings.Index(log, `"event":"runner_started"`)
+	failed := strings.Index(log, `"event":"runner_failed","reason":"config"`)
+	if failed < 0 {
+		t.Fatalf("missing runner_failed reason=config:\n%s", log)
+	}
+	if started < 0 || started > failed {
+		t.Errorf("the config check must run AFTER the startup line:\n%s", log)
+	}
+	if !strings.Contains(log[failed:], gateScopedPrepassEnvVar+`: unknown scoped pre-pass mode \"bogus\"`) {
+		t.Errorf("the config error must name %s and the bad value:\n%s", gateScopedPrepassEnvVar, log)
+	}
+	if gateIsolation != nil {
+		t.Errorf("the config error left the process-wide gate isolation state set")
+	}
+}
