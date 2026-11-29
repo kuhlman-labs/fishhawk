@@ -4321,11 +4321,12 @@ components:
       description: |
         The live-entry phase overlay. A live `verifying` entry reads
         `verifying` only while its pass stage is dispatched or running;
-        `verify_settled` once it succeeded or failed;
+        `verify_settled` once it succeeded or failed, or was restored to
+        `awaiting_approval`;
         `verify_awaiting_scope_decision` while it awaits a scope decision;
         `verify_queued` (with `verify_slot`) or `verify_not_dispatched` while
-        it is pending. When the phase cannot be derived it is omitted and
-        `phase_unavailable` is true.
+        it is pending. Any other pass state, or a failed pass-stage or slot
+        read, omits the phase and sets `phase_unavailable`.
       properties:
         stored_phase: { type: string }
         phase_unavailable: { type: boolean }

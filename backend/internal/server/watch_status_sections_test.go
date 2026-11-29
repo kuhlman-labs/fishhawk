@@ -295,6 +295,14 @@ func TestWatchQueuePhase(t *testing.T) {
 		{name: "cancelled", stored: verifying, live: true, pass: wsPass(run.StageStateCancelled), wantPhase: watchQueuePhaseVerifySettled},
 		{name: "awaiting_scope_decision", stored: verifying, live: true, pass: wsPass(run.StageStateAwaitingScopeDecision),
 			wantPhase: watchQueuePhaseVerifyAwaitingScopeDecision},
+		{name: "awaiting_approval restored gate", stored: verifying, live: true, pass: wsPass(run.StageStateAwaitingApproval),
+			wantPhase: watchQueuePhaseVerifySettled},
+		{name: "awaiting_input parked", stored: verifying, live: true, pass: wsPass(run.StageStateAwaitingInput),
+			wantPhase: "", wantUnavail: watchSourceRunStages + ":" + watchReasonNotDerived},
+		{name: "awaiting_children parked", stored: verifying, live: true, pass: wsPass(run.StageStateAwaitingChildren),
+			wantPhase: "", wantUnavail: watchSourceRunStages + ":" + watchReasonNotDerived},
+		{name: "awaiting_deployment parked", stored: verifying, live: true, pass: wsPass(run.StageStateAwaitingDeployment),
+			wantPhase: "", wantUnavail: watchSourceRunStages + ":" + watchReasonNotDerived},
 		{name: "pending slot read failed", stored: verifying, live: true, pass: wsPass(run.StageStatePending), slotErr: slotErr,
 			wantPhase: "", wantUnavail: watchSourceConcurrency + ":" + watchReasonReadFailed},
 		{name: "pending slot store unwired", stored: verifying, live: true, pass: wsPass(run.StageStatePending),
@@ -339,6 +347,10 @@ func TestWatchQueuePhase(t *testing.T) {
 			}
 			if tc.wantPhase != watchQueuePhaseVerifyNotDispatched && ov.Phase == watchQueuePhaseVerifyNotDispatched {
 				t.Fatalf("phase must never be verify_not_dispatched here")
+			}
+			if tc.live && tc.stored == verifying && ov.Phase == verifying && (tc.pass == nil || tc.passErr != nil ||
+				(tc.pass.State != run.StageStateDispatched && tc.pass.State != run.StageStateRunning)) {
+				t.Fatalf("phase = verifying for pass stage %v (err %v); K6 allows it only for dispatched or running", tc.pass, tc.passErr)
 			}
 		})
 	}

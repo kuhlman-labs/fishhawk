@@ -402,16 +402,20 @@ type watchQueueOverlay struct {
 
 // watchQueuePhase derives a queue entry's phase. A held entry, or a live one
 // whose stored phase is not verifying, is unchanged. For a live verifying
-// entry the pass stage decides: dispatched or running reads verifying;
-// succeeded, failed, cancelled or superseded reads verify_settled;
-// awaiting_scope_decision reads verify_awaiting_scope_decision; pending or
-// awaiting_host_dispatch reads verify_queued with a counting slot row
-// (watchSlotCounts) and verify_not_dispatched without one; any other state
-// keeps the stored phase. When the pass stage is unknown (passErr, or none),
-// or it is pending and the slot read failed (slotErr), the phase is OMITTED
-// with phase_unavailable and an `unavailable` entry, never
-// verify_not_dispatched. stored_phase, pass_stage_id and pass_stage_state are
-// attached whenever known.
+// entry the pass stage decides, and only dispatched or running reads
+// verifying (ADR-151 D3): succeeded, failed, cancelled or superseded, and
+// awaiting_approval (the pre-pass gate the settle path restores), read
+// verify_settled; awaiting_scope_decision reads
+// verify_awaiting_scope_decision; pending or awaiting_host_dispatch reads
+// verify_queued with a counting slot row (watchSlotCounts) and
+// verify_not_dispatched without one. Every other state (awaiting_input,
+// awaiting_children, awaiting_deploy_approval, awaiting_deployment, and any
+// state added later) OMITS the phase with phase_unavailable and a
+// run_stages/not_derived `unavailable` entry. When the pass stage is unknown
+// (passErr, or none), or it is pending and the slot read failed (slotErr),
+// the phase is likewise OMITTED with phase_unavailable and an `unavailable`
+// entry, never verify_not_dispatched. stored_phase, pass_stage_id and
+// pass_stage_state are attached whenever known.
 func watchQueuePhase(runID, storedPhase string, live bool, pass *run.Stage, passErr error,
 	slot *concurrency.Status, slotErr error) watchQueueOverlay {
 	ov := watchQueueOverlay{Phase: storedPhase, Fields: watchQueuePhaseFields{StoredPhase: storedPhase}}
@@ -432,6 +436,8 @@ func watchQueuePhase(runID, storedPhase string, live bool, pass *run.Stage, pass
 	switch pass.State {
 	case run.StageStateDispatched, run.StageStateRunning:
 		ov.Phase = watchQueuePhaseVerifying
+	case run.StageStateAwaitingApproval:
+		ov.Phase = watchQueuePhaseVerifySettled
 	case run.StageStateAwaitingScopeDecision:
 		ov.Phase = watchQueuePhaseVerifyAwaitingScopeDecision
 	case run.StageStatePending, run.StageStateAwaitingHostDispatch:
@@ -448,9 +454,10 @@ func watchQueuePhase(runID, storedPhase string, live bool, pass *run.Stage, pass
 		}
 		ov.Phase = watchQueuePhaseVerifyNotDispatched
 	default:
-		if pass.State.IsTerminal() {
-			ov.Phase = watchQueuePhaseVerifySettled
+		if !pass.State.IsTerminal() {
+			return watchQueuePhaseOmitted(ov, watchUnavailable{Source: watchSourceRunStages, Reason: watchReasonNotDerived, RunID: runID})
 		}
+		ov.Phase = watchQueuePhaseVerifySettled
 	}
 	return ov
 }

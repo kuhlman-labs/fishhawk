@@ -192,7 +192,7 @@ type watchStatusHostDispatcher struct {
 // overlay fields on entries[] and head_of_line.
 type watchStatusQueuePhase struct {
 	StoredPhase      string                 `json:"stored_phase,omitempty" jsonschema:"the queue's stored phase, before the overlay"`
-	PhaseUnavailable bool                   `json:"phase_unavailable,omitempty" jsonschema:"true when phase was omitted because the pass stage or slot read failed"`
+	PhaseUnavailable bool                   `json:"phase_unavailable,omitempty" jsonschema:"true when phase was omitted: the pass stage or slot read failed, or the pass stage is in a state outside the phase vocabulary"`
 	PassStageID      string                 `json:"pass_stage_id,omitempty"`
 	PassStageState   string                 `json:"pass_stage_state,omitempty"`
 	VerifySlot       *watchStatusVerifySlot `json:"verify_slot,omitempty" jsonschema:"verify_queued only: the pass stage's binding slot row"`
@@ -324,9 +324,10 @@ It reports, for one repository:
     stale_after_seconds; run_refusals names visible live runs only.
   - merge_queue[]: per base, entries[], head_of_line and ejections[] with a
     truthful phase: verifying only while the pass stage is dispatched or
-    running; verify_settled (succeeded / failed), verify_awaiting_scope_decision,
-    verify_queued (with verify_slot) or verify_not_dispatched otherwise.
-    stored_phase keeps the queue's own phase.
+    running; verify_settled (succeeded / failed / restored awaiting_approval),
+    verify_awaiting_scope_decision, verify_queued (with verify_slot) or
+    verify_not_dispatched otherwise; any other pass state omits phase and sets
+    phase_unavailable. stored_phase keeps the queue's own phase.
   - pending_amendments[]: with age_seconds and poll_window_seconds_remaining.
   - stranded_stages[] (quiet past stranded_after_seconds with nothing
     dispatching them) and dispatcher_blocked_stages[] (held back by a fresh
@@ -337,7 +338,8 @@ with reason not_implemented (repository_all_stop, dispatch_hold_until_merged,
 merge_queue_wait_statistics: always listed until they land), read_failed or
 unconfigured (concurrency, host_dispatcher_heartbeats, dispatch_hold,
 run_stages, merge_queue, scope_amendments, campaign_items, campaign_account),
-or not_derived (campaign_item_awaiting). A section derived from a named source
+or not_derived (campaign_item_awaiting, and run_stages for an underivable
+queue phase). A section derived from a named source
 is OMITTED, never empty: an absent stranded_stages means "could not tell",
 not "nothing is stranded".
 

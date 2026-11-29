@@ -874,19 +874,23 @@ concurrency, heartbeat or dispatch-hold input omits both lists
 
 **Queue phase overlay.** A live `verifying` entry reads `verifying` only while
 its pass stage (the run's newest implement stage) is dispatched or running;
-succeeded or failed reads `verify_settled`; `awaiting_scope_decision` reads
+succeeded, failed or `awaiting_approval` (the pre-pass gate a settled pass
+restores) reads `verify_settled`; `awaiting_scope_decision` reads
 `verify_awaiting_scope_decision`; pending reads `verify_queued` (with
-`verify_slot`) or `verify_not_dispatched`. A failed slot or stage read omits
-the phase (`phase_unavailable: true`). Applied to `entries[]` and
-`head_of_line`.
+`verify_slot`) or `verify_not_dispatched`. Any other pass state
+(`awaiting_input`, `awaiting_children`, the deployment waits) omits the phase
+(`phase_unavailable: true`, `run_stages` / `not_derived`), as does a failed
+slot or stage read. Applied to `entries[]` and `head_of_line`.
 
 **`unavailable`.** Sources: `repository_all_stop`,
 `dispatch_hold_until_merged`, `merge_queue_wait_statistics` (always
 `not_implemented`: #5710, #4762, #5651); `concurrency`,
 `host_dispatcher_heartbeats`, `dispatch_hold`, `run_stages`, `merge_queue`,
 `scope_amendments`, `campaign_items`, `campaign_account` (`read_failed` or
-`unconfigured`); `campaign_item_awaiting` (`not_derived`: a running item with
-a visible, non-terminal linked run whose awaiting block could not be built).
+`unconfigured`; `run_stages` also `not_derived`, for a queue entry whose
+phase could not be derived); `campaign_item_awaiting` (`not_derived`: a
+running item with a visible, non-terminal linked run whose awaiting block
+could not be built).
 A section derived from a named source is omitted, never rendered empty.
 
 **Untrusted text.** These fields are untrusted text and are returned
