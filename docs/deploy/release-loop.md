@@ -101,7 +101,8 @@ fishhawk release publish --run-id <run-id> --artifact-id <artifact-id> --tag v1.
 `publish` sets the GitHub Release body to the rendered markdown, attaches it as
 the `release-notes.md` asset, and records a **`release_published`** audit entry.
 It is idempotent: re-running against an already-published Release with the same
-notes is a no-op.
+notes is a no-op. On a mutable Release the no-op also needs the digest GitHub
+reports for `release-notes.md` to match the notes; otherwise `publish` rewrites.
 
 **Immutable Releases get the body only.** GitHub locks the assets and tag of an
 immutable Release and leaves its title and notes editable

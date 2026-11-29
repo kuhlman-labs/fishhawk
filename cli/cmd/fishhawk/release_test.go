@@ -505,6 +505,28 @@ func TestReleasePublish_ImmutableAssetSkipped(t *testing.T) {
 	}
 }
 
+// TestReleasePublish_LiteralAssetTrue pins the "asset" wire key with its
+// non-zero value: a mistyped client tag would print "asset: false".
+func TestReleasePublish_LiteralAssetTrue(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"release_url":"https://x/y","tag":"v1.0.0","artifact_id":"a",`+
+			`"content_hash":"h","published":true,"idempotent":false,"asset":true}`)
+	}))
+	t.Cleanup(srv.Close)
+	withBackend(t, srv)
+
+	var stdout strings.Builder
+	got := run([]string{"release", "publish", "--repo", "acme/app", "--tag", "v1.0.0",
+		"--run-id", uuid.New().String(), "--artifact-id", uuid.New().String()}, &stdout, io.Discard)
+	if got != exitOK {
+		t.Fatalf("publish = %d, want exitOK", got)
+	}
+	if !strings.Contains(stdout.String(), "asset:          true\n") {
+		t.Errorf("stdout missing the asset: true line:\n%s", stdout.String())
+	}
+}
+
 func TestReleasePublish_JSONOutput_Idempotent(t *testing.T) {
 	fb, srv := newReleaseFake(t)
 	withBackend(t, srv)

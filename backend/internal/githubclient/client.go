@@ -1955,12 +1955,15 @@ func (c *Client) EditPullRequest(ctx context.Context, scope forge.CredentialScop
 }
 
 // ReleaseAsset is one asset attached to a GitHub Release — the id (used to
-// delete/replace the asset) and its file name (matched against the fixed
-// release-notes asset name for idempotent replacement). Other fields
-// (size, content_type, download URL) land here as callers need them.
+// delete/replace the asset), its file name (matched against the fixed
+// release-notes asset name for idempotent replacement), and the content digest
+// GitHub reports as "sha256:<hex>". Digest is empty when the payload omits it
+// or sends null. Other fields (size, content_type, download URL) land here as
+// callers need them.
 type ReleaseAsset struct {
-	ID   int64  `json:"id"`
-	Name string `json:"name"`
+	ID     int64  `json:"id"`
+	Name   string `json:"name"`
+	Digest string `json:"digest"`
 }
 
 // Release is the slice of a GitHub Release payload the publish integration

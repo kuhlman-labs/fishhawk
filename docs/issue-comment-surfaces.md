@@ -3209,7 +3209,7 @@ Notes:
   release-notes markdown, it writes ONE entry on the release run's chain
   (`AppendChained`, `system` actor) with payload `{tag, release_url,
   artifact_id, content_hash, asset, asset_skipped_reason?}`. The `content_hash`
-  is also the idempotency key the endpoint reads back (`releasePublishHistory`)
+  is also the idempotency key the endpoint reads back (`lastReleasePublishedHash`)
   to make a re-invoke a content-hash-equal no-op.
   Unlike the best-effort audit writes above, this append is
   **durable-before-response**: a failure surfaces as `500
@@ -3218,11 +3218,10 @@ Notes:
   surface.
 - The partial-publish audit kind — `release_publish_partial` (#4521) — is
   likewise an **internal, system-actor audit kind, NOT an issue-comment
-  surface**. The same handler writes it when a publish to a mutable Release fails
-  at or after its first asset write, with payload `{tag, release_url,
-  artifact_id, content_hash, step, asset_deleted, asset_replaced}`. The endpoint
-  reads it back so the next publish rewrites instead of answering a no-op. The
-  append is best-effort: the call already fails with `502`, whose
+  surface**. The same handler writes it when a publish fails at a GitHub write,
+  with payload `{tag, release_url, artifact_id, content_hash, step,
+  asset_deleted, asset_replaced}`. It is a record only; the endpoint does not
+  read it back. The append is best-effort: the call already fails with `502`, whose
   `partial_state_recorded` detail says whether the row was written.
 
 

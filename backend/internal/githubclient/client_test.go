@@ -4395,7 +4395,7 @@ func releaseServer(t *testing.T, status int, body string) (*Client, *struct {
 }
 
 func TestGetReleaseByTag_HappyPath(t *testing.T) {
-	body := `{"id":555,"tag_name":"v1.2.3","body":"old notes","html_url":"https://github.com/o/r/releases/tag/v1.2.3","assets":[{"id":9001,"name":"release-notes.md"},{"id":9002,"name":"binary.tar.gz"}]}`
+	body := `{"id":555,"tag_name":"v1.2.3","body":"old notes","html_url":"https://github.com/o/r/releases/tag/v1.2.3","assets":[{"id":9001,"name":"release-notes.md","digest":"sha256:abc123"},{"id":9002,"name":"binary.tar.gz","digest":null}]}`
 	c, rec := releaseServer(t, http.StatusOK, body)
 	rel, err := c.GetReleaseByTag(context.Background(), forge.FromGitHubInstallationID(42), RepoRef{Owner: "o", Name: "r"}, "v1.2.3")
 	if err != nil {
@@ -4409,6 +4409,9 @@ func TestGetReleaseByTag_HappyPath(t *testing.T) {
 	}
 	if len(rel.Assets) != 2 || rel.Assets[0].ID != 9001 || rel.Assets[0].Name != "release-notes.md" {
 		t.Errorf("assets = %+v", rel.Assets)
+	}
+	if len(rel.Assets) == 2 && (rel.Assets[0].Digest != "sha256:abc123" || rel.Assets[1].Digest != "") {
+		t.Errorf("asset digests = %q, %q; want sha256:abc123 and empty", rel.Assets[0].Digest, rel.Assets[1].Digest)
 	}
 	if rec.method != http.MethodGet || rec.path != "/repos/o/r/releases/tags/v1.2.3" {
 		t.Errorf("request = %s %s", rec.method, rec.path)
