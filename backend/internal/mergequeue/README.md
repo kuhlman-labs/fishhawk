@@ -4,7 +4,7 @@ Persisted held-pass queue for ADR-092 D1 (#4200, `docs/adr/092-serialize-merge-c
 At most ONE merge-candidate verify pass is live per `(repository, base ref)`
 inside one account. Every other eligible pass is held FIFO by eligibility time
 and consumes no runner slot. Table: `merge_candidate_queue_entries`
-(migration 0101; `merge_intent_at` added by 0107 for ADR-093 D2, #4295; `merge_intent_sequence`, `admission_epoch` and the `merge_dispatch_claims` ledger by 0108 for ADR-093 slice 2, #4296; the yield marker and the approval-wait anchor by 0109 for ADR-112 R3, #4632; the promote `order_key` by 0111 for ADR-093 slice 3, #4297; ADR-093 D8's resume phases and `Resumer` with no migration, #4298).
+(migration 0101; `merge_intent_at` added by 0107 for ADR-093 D2, #4295; `merge_intent_sequence`, `admission_epoch` and the `merge_dispatch_claims` ledger by 0108 for ADR-093 slice 2, #4296; the yield marker and the approval-wait anchor by 0109 for ADR-112 R3, #4632; the promote `order_key` by 0111 for ADR-093 slice 3, #4297; ADR-093 D8's resume phases and `Resumer` with no migration, #4298; the ADR-150 speculative train's entry columns and four train tables by 0122, #5646, § "Train").
 ADR-093's merge queue (slice 1) reuses these rows, the FIFO order, the
 one-live-per-base rule and the lock order UNCHANGED; it adds only the
 operator's recorded merge intent and the line-turn read below. The SQL is hand-written pgx, with no sqlc (same precedent as
@@ -39,12 +39,29 @@ One row per queue EPISODE of a run.
 | `row4_flag` | `BOOLEAN NOT NULL DEFAULT false` (0115, A3.6): the row-4 obligation. ORed in by a marker write whose `YieldMarker.Row4` is true (no reason transition clears it); cleared only by `ClearYield(clearRow4=true)` (`Entry.Row4Flag`). 0115 backfills it `true` on every row yielded `forge_review_required` (pre-0115 the obligation was that stored reason). |
 | `gate_wait_started_at` / `gate_wait_epoch` | The per-admission-epoch merge-gate window (0115, A3.2): its start and the admission epoch that opened it; both NULL or both set (DB CHECK). Written only by `GateWait`. |
 | `gate_hold_tokens` / `gate_tokens_refilled_at` | The merge-gate hold budget (0115, A3.7): `SMALLINT NOT NULL DEFAULT 3`, CHECK `BETWEEN 0 AND 3` (`GateHoldBudget`), and its refill clock (NULL = never spent). Written only by `GateWait`; kept by every other write, a clear and a head move included. |
+| `train_conflict_at` | The ADR-150 D6 train-conflict hold (0122): set by `HoldForConflict` when the entry's candidate conflicts with Cₖ₋₁. The entry keeps its queue position but is skipped by the derived train (never a slot, never a predecessor). Cleared, in the settle path every settle reaches, when an entry AHEAD of it settles: `Settle`, `SettleAt`, `Enqueue`'s base-change drop and `WithdrawIntent`, with "ahead" in queue order `(COALESCE(order_key, enqueued_at), id)` INCLUDING yielded entries (`Entry.TrainConflictAt`). |
+| `train_barrier` | The ADR-150 D2 train barrier (0122): NULL, or a non-empty reason from the closed set `{no_verify_command}` (`TrainBarrier`). The first barred entry TRUNCATES the derived train: no candidate is built for or across it. Written only by `SetTrainBarrier` (`Entry.TrainBarrier`, `""` for NULL). |
 | `updated_at` | `fishhawk_set_updated_at()` trigger; a call that "writes nothing" leaves it unchanged. |
+
+0122 adds four train tables (§ "Train"), each with a nullable `account_id`,
+uniqueness over `COALESCE(account_id, nil UUID)` and the 0121 RLS policy:
+
+| Table | Row |
+|---|---|
+| `merge_queue_trains` | One per (account, repo, base): the train `revision`, the persisted D6 stop (`stopped`, `stopped_at`, `stop_reason`, `stop_detail`), the operator resume record (`resumed_at`, `resumed_by`, `resume_reason`) and the last D1 capability outcome (`capability_outcome` `present`/`absent`, `capability_recorded_at`). CHECKs: a stopped row names when and why; the resume record and the capability pair are each whole or absent. |
+| `merge_queue_candidates` | One immutable candidate identity: entry, run, `position` 1..8, CREATION `train_revision` (never rewritten), `admission_epoch` (rebound by admission, § "Admission-epoch CAS"), predecessor candidate (NULL exactly at position 1, no FK), Cₖ₋₁ and its tree (the base tip B at position 1), Hₖ, Cₖ and its tree (NULL until built), `verify_config`, `state` (`building`, `verifying`, `passed`, `failed` live; `invalidated`, `landed` terminal), `verdict_reused`, the D4 `invalidation_cause` with `invalidated_at`, and the per-candidate `test_merge_wait_started_at`. |
+| `merge_queue_verdicts` | One per three-part key within (account, repo): (`verify_config`, Cₖ₋₁ tree, Cₖ tree) → `passed` or `failed` (never `not_required`, D2), latest outcome wins. |
+| `merge_queue_landing_reservations` | A landing reservation naming a candidate, its entry, run, head, Cₖ and the train revision it was taken at; `resolved_at` / `resolution` are written only by the landing child (#5649). |
 
 Invariants: at most one ACTIVE row per run (partial `UNIQUE (run_id) WHERE
 state IN ('held','live')`); at most one `live` row per base and account (the
 advisory lock, below — not a DB constraint, because the table carries no
-account column). `run_id` cascades on run delete.
+account column). `run_id` cascades on run delete. The train adds three (D7):
+at most one LIVE candidate per entry (`merge_queue_candidates_live_entry_idx`);
+at most *d* entries with live candidates on a base (`CreateCandidate`'s cap
+under the base lock, `ErrTrainFull`); at most one UNRESOLVED landing
+reservation per base (`merge_queue_landing_reservations_unresolved_idx`, and
+`ReserveLanding`'s `ErrReservationHeld`).
 
 ## Contract
 
@@ -365,7 +382,7 @@ back from the row (`Entry.YieldRevision`).
 
 ADR-093 D2's operator promote (#4297, the shape #4191 gave concurrency slots
 in `backend/internal/concurrency`). `Promote(PromoteRequest{RunID, Record})` →
-`Promotion{Entry, Changed, OldPosition, NewPosition, LiveRunID}` moves the
+`Promotion{Entry, Changed, OldPosition, NewPosition, LiveRunID, Invalidated}` moves the
 run's held entry to the head of its base's line among the UNMARKED held
 entries in its account.
 
@@ -398,6 +415,32 @@ entries in its account.
   append would run on another connection and wait on the insert's own `FOR
   KEY SHARE`), `Record` receives the transaction, and Promote only UPDATEs a
   non-key column, so no foreign-key lock on the runs row is taken.
+- **Protected entries (ADR-150 D4, #5646).** On a base with a train row,
+  `promoteTarget` reads the OLD train snapshot. A held entry ahead of the
+  promoted one is PROTECTED, never displaced, when it is: position 1 (the
+  first active unmarked entry in queue order) and busy, i.e. holding a
+  candidate in any state but `invalidated` (`landed` included) or a reserved
+  one; the head of the DERIVED train (after the landed filter and the
+  conflict skip) holding a live candidate; or any entry whose live candidate
+  an unresolved landing reservation names. The entry is then ordered
+  DIRECTLY BEHIND the last protected entry: one guarded UPDATE writes ONLY
+  its own `order_key`, `next.key - LEAST(1 ms, (next.key - protected.key) /
+  2)`, guarded in the same statement on `(protected.key, protected.id) < (new
+  key, id) < (next.key, next.id)`. A protected entry's `order_key` is never
+  written, so an unpromoted position 1 never reads as `Promoted()`. Already
+  directly behind it → `Changed=false`, `OldPosition = NewPosition` (2 behind
+  a busy held position 1), nothing written, `Record` not called. A guard miss
+  (the two keys within 2 µs) → `ErrPromoteNoRoom` with nothing written; the
+  server maps it, like any unmapped store error, to 500
+  `merge_queue_promote_failed`. A live position 1 is never displaced either
+  way, and a base with no train row, or a held position 1 holding only
+  invalidated candidates, keeps today's to-the-head promote. The key write
+  runs through `reorderStep` (cause `promoted`), so `Promotion.Invalidated`
+  is set and the invalidation hook runs before `Record`
+  (`TestPromote_BehindBusyPositionOne`, `TestPromote_BehindDerivedHeadPastConflictHold`,
+  `TestPromote_BehindReservedEntry`, `TestPromote_NoKeyRoomRefuses`,
+  `TestReorder_LandedFilterPromote`; end to end in
+  `integration/mcp/merge_queue_promote_test.go`).
 
 ### Withdraw intent
 
@@ -464,6 +507,17 @@ change nothing (ADR-093 slice 2, rejection item 1):
 | `YieldPassed` | live AND epoch AND phase `passed` (#4876) | merge-on-pass yields applied outside the merge-intent lock (expired `await_approval`, immediate yield) |
 | `ClearYield` / `UpdateYield` / `ReanchorYielded` | held AND marked AND `anchored_head_sha` AND `yield_revision` | the yield re-probe |
 | `Settle` / `Reanchor` | active (unconditional) | EXTERNAL facts only: PR resolved, cancel / re-open release, run terminal, the rebase transfer re-anchor, the merged settle after the forge accepted a queue merge |
+| `MarkBuilt` / `RecordVerdict` / `AdoptVerdict` / `StartTestMergeWait` / `ReserveLanding` / `HoldForConflict` / `InvalidateCandidate` | candidate id AND creation `train_revision` AND from-state AND the caller's `CandidateRef.AdmissionEpoch` AND `candidate.admission_epoch = entry.admission_epoch` (ADR-150 D7; `fenceCandidate`, on rows locked under the base lock) | the train builder and landing (#5647, #5649) |
+
+Admission REBINDS the candidate fence: `AdmitNext`'s promotion to live, its
+stale re-claim and `AdmitNextReclaiming`'s boot re-claim update the
+admitted entry's live candidates to the new `admission_epoch` in the SAME
+transaction (`rebindCandidateEpochTx`). A commit carrying the pre-bump epoch
+then changes nothing, and a candidate built while its entry was held still
+commits after admission
+(`TestRecordVerdict_HeldBuiltCandidateCommitsAfterAdmission`,
+`TestAdmitNext_RebindsWithoutInvalidating`). Admission changes no order, so
+it invalidates nothing and leaves the train revision alone.
 
 ### Merge-dispatch ledger
 
@@ -636,6 +690,147 @@ change nothing (ADR-093 slice 2, rejection item 1):
     released claim is deleted, so its record is the `released_orphaned_claim`
     audit row.
 
+## Train
+
+ADR-150's speculative train (#5646, D2, D4, D6, D7): persistence only. Nothing
+here builds a candidate, runs a verify or calls the forge. `reorder.go` holds
+the snapshot and invalidation core, `candidate.go` the `CandidateStore`, and
+`train.go` the `TrainStore` (the `Train` and `TrainOrder` reads plus `Stop`,
+`Resume`, `RecordCapabilityOutcome`, `CapabilityOutcome`, `Rebuild` and
+`SetTrainBarrier`). A base with no `merge_queue_trains` row is the depth-1
+fast path: every order mutation runs its write only and reads or writes no
+train state (`TestReorderStep_NoTrainRowFastPath`).
+
+- **Snapshot.** `readSnapshotTx` is ONE statement: the base's ACTIVE UNMARKED
+  entries in `ListForBase`'s order (`(state = 'live') DESC`, effective key,
+  id; yielded entries excluded, as `AdmitNext` skips them), scoped through
+  `runs.account_id`, each with its conflict hold, barrier, live candidate,
+  whether it holds a `landed` candidate and whether an unresolved reservation
+  names that candidate. `deriveSlots` applies, in order: (1) the landed
+  filter, dropping the LEADING run of entries holding a landed candidate, on
+  BOTH snapshots, so a landed but unsettled head and its later settle leave
+  the slots behind it unchanged; (2) the barrier, where the first barred
+  entry TRUNCATES the train; (3) the conflict hold, where a held entry is
+  SKIPPED, keeping its queue position but never a slot or a predecessor.
+  Slot *i* is position *i+1* and its predecessor is slot *i−1*.
+- **Order comparison.** `firstChange` returns the first index whose (entry,
+  predecessor entry) differs, or the shorter length. With index-aligned
+  slots a predecessor change at index *i* implies an entry change at *i−1*,
+  so the predecessor term never decides a result on its own; it is kept as
+  the D4 definition, and no separate counterfactual exists for it.
+- **Invalidation (D4).** `reorderStep` reads the old snapshot, runs the
+  write (a no-change write skips everything), reads the new snapshot and the
+  pool (every live candidate of the train, by `train_id`), and invalidates
+  in the same transaction: (a) every live candidate whose entry is outside
+  the unchanged prefix `new[:firstChange]`; (b) for D4's per-entry events
+  (`head_changed`, `base_changed`, `entry_merged`, `entry_ejected`,
+  `entry_dropped`, `entry_yielded`, `promoted`, `intent_withdrawn`,
+  `merge_conflict`, `branch_missing`), the mutated entry's own live
+  candidate and everything behind it even when the order diff is empty.
+  `entry_unadmitted` is NOT a rule-(b) cause: `Unadmit` and `UnadmitPassed`
+  invalidate only what their order diff does. A candidate an unresolved
+  landing reservation names is NEVER invalidated, and nothing in this
+  package releases, replaces or resolves a reservation
+  (`TestReserveLanding_InvalidationLeavesReservation`).
+- **Revision.** The train revision bumps when the slot list changed or
+  anything was invalidated, and on `Stop`, `Resume` and `Rebuild`. A
+  candidate keeps its CREATION revision; `CreateCandidate` and
+  `ReserveLanding` require the caller's observed revision to be current, so
+  a builder that raced an order change re-reads (a retry, not a strand).
+- **Hook.** `WithInvalidationHook(h)` installs the `InvalidationHook` every
+  invalidating write calls ONCE per base per transaction, after its writes
+  and before COMMIT, with the revision it left and the `[]Invalidation`
+  (each names only the invalidated candidate's own id, entry, run, creation
+  position and revision, head and cause). A hook error rolls the WHOLE
+  mutation back (`ErrInvalidationUnrecorded`). #5648 installs the production
+  hook, which appends `merge_queue_candidate_invalidated`. A HOOKLESS store
+  still invalidates, so state stays correct and no mutation is refused, and
+  logs one warning naming the count and the causes; rows invalidated
+  hookless carry NO audit row (`TestReorder_HooklessStoreInvalidates`).
+  `CreateCandidate` refuses on a hookless store (`ErrNoInvalidationHook`), so
+  in production no candidate exists to be invalidated unaudited.
+- **Causes.** The closed `InvalidationCause` vocabulary: `entry_joined`,
+  `head_changed`, `base_changed`, `entry_merged`, `entry_ejected`,
+  `entry_dropped`, `entry_unadmitted`, `entry_yielded`, `yield_cleared`,
+  `promoted`, `intent_withdrawn`, `merge_conflict`, `barrier_changed`,
+  `train_stopped`, `base_tree_changed`, `depth_changed`, `branch_missing`.
+- **Order-changing writes** (each through `reorderStep`): `Enqueue`'s insert
+  (`entry_joined`), base-change drop on the old base (`base_changed`), and
+  same-base re-anchor arm (`head_changed`, then the held-entry yield mark,
+  `entry_yielded`); `Settle` and `SettleAt` (`entry_merged`,
+  `entry_ejected`, `entry_dropped`); `Unadmit`, `UnadmitPassed`
+  (`entry_unadmitted`); `Yield`, `YieldPassed` (`entry_yielded`);
+  `ClearYield` (`yield_cleared`); `Promote` (`promoted`); `WithdrawIntent`
+  (`intent_withdrawn`); `Reanchor`, `ReanchorAt`, `ReanchorYielded`
+  (`head_changed`, only when the anchor moved); `HoldForConflict`
+  (`merge_conflict`); `InvalidateCandidate` (`branch_missing`);
+  `SetTrainBarrier` (`barrier_changed`). `Stop` (`train_stopped`) and
+  `Rebuild` (`base_tree_changed`, `depth_changed`) invalidate every
+  unreserved live candidate (`invalidateAllTx`).
+- **Deliberately NOT order-changing:** `SetPhase`, `MarkMergeIntent`,
+  `ApprovalWait`, `GateWait`, `UpdateYield`, the dispatch ledger, `AdmitNext`
+  and `AdmitNextReclaiming`. Admission picks the entry that is already
+  first, so it changes no slot; it only rebinds the admitted entry's
+  candidates to the new epoch (§ "Admission-epoch CAS").
+- **Stop and resume (D6).** `Stop(StopRequest{Base, Reason, Detail})`
+  ensures the train row and stamps `stopped`, `stopped_at` (database clock),
+  `stop_reason` (required; D6's is `StopReasonLandedTreeMismatch`) and
+  `stop_detail`, invalidates every unreserved live candidate
+  (`train_stopped`) and bumps the revision. A repeat on a stopped base keeps
+  the FIRST stop and writes nothing (`Changed=false`). The stop is a row, so a
+  restart restores it by reading `Train` (`TestStop_PersistsAndInvalidatesUnreserved`
+  reads it through a NEW store). A stopped train refuses `CreateCandidate`
+  and `ReserveLanding` (`ErrTrainStopped`). `Resume(ResumeRequest{Base,
+  StoppedAt, Actor, Reason, Record})` requires `Record`, as `Promote` does,
+  and is ONE guarded UPDATE on `stopped AND stopped_at = req.StoppedAt`, so
+  a stale resume never clears a newer stop. It clears `stopped`, records
+  `resumed_at` (database clock), `resumed_by` and `resume_reason`, RETAINS
+  the stop columns as history, bumps the revision and calls
+  `Record(ctx, tx, TrainResumed)` before COMMIT; a `Record` error rolls it
+  back. Not stopped, or stopped at another instant, is `ErrStateConflict`
+  with nothing written (`TestResume_RecordsOperatorResume`). A later stop
+  leaves the previous resume record in place; `Stopped` is the authority.
+- **Capability (D1).** `RecordCapabilityOutcome(base, present|absent)`
+  stamps `capability_outcome` and `capability_recorded_at` on the database
+  clock on EVERY call (the newest pass decides) and reports whether the
+  outcome changed; it invalidates nothing (a D1 input change is the caller's
+  `Rebuild(depth_changed)`). `CapabilityOutcome(account, repo)` reads the
+  NEWEST outcome across the repository's bases in that account, D1's
+  per-repository clamp input (`TestCapabilityOutcome_NewestPerRepoAccountScoped`).
+- **Barrier (D2).** `SetTrainBarrier(entryID, reason)` runs through
+  `withEntry` and `reorderStep` (`barrier_changed`) with the closed set
+  `{no_verify_command}`; `""` clears it. Setting it truncates the train at the
+  entry, so its candidate and every one behind it are invalidated and
+  `CreateCandidate` refuses them; clearing it invalidates nothing and bumps
+  the revision. An unchanged barrier writes nothing; a settled entry is
+  `ErrStateConflict` (`TestSetTrainBarrier_TruncatesAndClears`).
+- **Candidates (D7).** `CreateCandidate` refuses, writing nothing, an
+  invalid request, a hookless store, a stopped train, a stale revision, an
+  entry that is not the derived train's slot `Position−1` at `HeadSHA`
+  (inactive, yielded, conflict-held, behind a barrier or another account's
+  entry all fail this one check), a predecessor that is not that slot's
+  predecessor's live BUILT candidate (id, Cₖ₋₁ and tree), an entry already
+  holding a live candidate, and a train already holding *d* live candidates
+  (`ErrTrainFull`). Results commit through the fence in § "Admission-epoch
+  CAS". `RecordVerdict` upserts the verdict on the candidate's OWN key
+  (INSERT ... ON CONFLICT on the expression index
+  `merge_queue_verdicts_key_idx`); `AdoptVerdict` takes a stored outcome
+  only on an exact key match (`ErrNoReusableVerdict`); `ReusableVerdict`
+  matches every key term, the account by IS NOT DISTINCT FROM, so an
+  untenanted verdict persists and is reused by an untenanted key only.
+  `StartTestMergeWait` stamps a passed candidate's start ONCE on the
+  database clock and judges expiry there (`TestStartTestMergeWait_PersistsStartOnce`).
+  `HoldForConflict` sets the D6 hold on a building or verifying candidate's
+  entry past position 1 (a position-1 conflict is the depth-1 cycle's,
+  `ErrStaleCandidate`).
+- **Reservation (D7).** `ReserveLanding(ref, trainRevision)` refuses, writing
+  nothing, a stopped train, an unresolved reservation on the base
+  (`ErrReservationHeld`; the partial unique index backs it), a candidate not
+  `passed` at `ref`, an entry no longer anchored at the candidate's head, a
+  train revision moved since the caller read it, and a candidate whose entry
+  does not head the derived train. `UnresolvedReservation(base)` is the
+  read.
+
 ## Reasons
 
 The store writes two reasons itself: `base_changed` (`ReasonBaseChanged`,
@@ -674,6 +869,15 @@ first 8 bytes of `sha256("fishhawk:mergequeue:" + account-or-"untenanted" +
   row by effective key.
 - `Promote` and `WithdrawIntent`: per-run lock → peek → the entry's base
   lock → the row `FOR UPDATE` (Enqueue's order with one base).
+- Train writes: `Stop`, `Resume`, `RecordCapabilityOutcome` and `Rebuild`
+  take the base lock, then the train row `FOR UPDATE`; `SetTrainBarrier` is a
+  by-entry mutation; the candidate writes (`withCandidate`) read the
+  candidate's base unlocked → its base lock → the candidate row and its entry
+  row `FOR UPDATE`; `CreateCandidate` takes the base lock, then the train and
+  entry rows. Every order mutation's `reorderStep` and its hook run inside
+  the mutation's own transaction under that base lock, so concurrent
+  mutations of one base invalidate each candidate exactly once
+  (`TestReorder_ConcurrentMutationsSerialize`).
 
 No path takes a row lock before an advisory lock, and multi-key acquisition is
 ascending, so the order is acyclic. The one-live-per-base guarantee is the
@@ -759,6 +963,19 @@ per account, so another account's live entry neither blocks nor is disclosed
 concurrency README: under a future NOBYPASSRLS runtime role these reads need
 the BYPASSRLS system context.
 
+The four 0122 train tables differ: each carries a nullable `account_id`,
+uniqueness over `COALESCE(account_id, nil UUID)` and the 0121 RLS policy
+(`account_id IS NULL OR account_id = NULLIF(current_setting('app.account_id',
+true), '')::uuid`), so untenanted rows persist and are reused, and an
+untenanted train is its own row, distinct from a tenanted one
+(`TestTrainStore_UntenantedDistinctFromTenanted`). The entries table keeps
+0101's explicit `runs.account_id` join. Residual: this store runs on the raw
+pool with no tenant GUC set (`store.go`'s `PostgresStore`), so under a future
+NOBYPASSRLS runtime role the policy would HIDE every tenanted train,
+candidate, verdict and reservation row. Every train query therefore keeps
+its explicit account predicate (IS NOT DISTINCT FROM), and such a role needs
+the BYPASSRLS system context or a per-transaction `app.account_id` first.
+
 ## Constants
 
 | Constant | Value | Why |
@@ -769,6 +986,18 @@ the BYPASSRLS system context.
 | `IntentFnTimeout` | 90 s (`intentFnTimeout`) | The merge-intent lock's fn deadline (§ "Merge-intent lock"), exported for the D8 resume's crash-left queue-claim age window (§ "Merge-dispatch ledger"). |
 
 ## Residuals
+
+- The `landed` candidate transition is owned by the landing child (#5649).
+  Until it ships, `landed` rows exist only in tests (seeded by SQL), and so
+  does the landed filter's effect.
+- By-reference candidate methods (`MarkBuilt`, `RecordVerdict`,
+  `AdoptVerdict`, `StartTestMergeWait`, `ReserveLanding`, `HoldForConflict`,
+  `InvalidateCandidate`) take no caller account: they act on the candidate
+  the id names. Any future route over them must authorize the caller against
+  the candidate's account first.
+- Until #5648 installs the production `InvalidationHook`, a hookless store's
+  invalidations carry no `merge_queue_candidate_invalidated` row (one warning
+  each); `CreateCandidate` refuses hookless, so none can exist in production.
 
 - The store never observes run or PR state. A `live` entry holds its base
   until a caller settles it; the serializer drops a terminal-run live entry

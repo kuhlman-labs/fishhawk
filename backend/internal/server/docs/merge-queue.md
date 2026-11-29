@@ -1699,9 +1699,16 @@ ADR-093 D4 plus the D2 promote verb (E87.6 / [#4297](https://github.com/kuhlman-
   the verb fails closed), then the store's one transaction: 404
   `run_not_found`, 409 `merge_queue_not_queued` / `merge_queue_entry_live`
   (the live entry is never preempted) / `merge_queue_entry_yielded`
-  (`details.next_step`), 500 `merge_queue_promote_failed` (rolled back).
+  (`details.next_step`), 500 `merge_queue_promote_failed` (rolled back;
+  also `mergequeue.ErrPromoteNoRoom`, no order-key room behind a protected
+  entry). On a speculative-train base (ADR-150 D4) a held position 1 that
+  holds a train candidate or an unresolved landing reservation, the derived
+  train's head, and any reserved entry are never displaced: the entry is
+  ordered directly behind the last of them (`new_position` 2 behind a busy
+  held position 1) and their order keys are never written.
   `merge_queue_promoted` is appended INSIDE the transaction; an entry already
-  first answers `promoted: false` with no row. The MCP tool is
+  at its promote target (first, or directly behind the protected entries)
+  answers `promoted: false` with no row. The MCP tool is
   `fishhawk_promote_merge_queue_entry`; a stage concurrency waiter's promote
   stays `fishhawk_promote_queued_stage`.
 - **Visibility (`merge_queue_read.go`, `runs.go`, `gateview.go`).** ONE

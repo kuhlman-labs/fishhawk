@@ -16,7 +16,10 @@ import (
 // fishhawk_promote_merge_queue_entry (ADR-093 D2/D7, E87.6 / #4297) is the
 // operator-reachable wrapper over POST /v0/runs/{run_id}/merge-queue/promote:
 // it moves ONE run's unmarked HELD merge-queue entry to the head of its base's
-// line. Every refusal, the lock order and the merge_queue_promoted audit row
+// line, or directly behind a held entry it may never displace (ADR-150 D4: a
+// held position 1 or derived-train head holding a speculative-train
+// candidate, or an entry whose candidate holds an unresolved landing
+// reservation). Every refusal, the lock order and the merge_queue_promoted audit row
 // live server-side (backend/internal/server/merge_queue_promote.go, contract:
 // backend/internal/mergequeue/README.md § "Promote"); this tool validates the
 // run id and the reason, passes the result through and names the follow-up
@@ -45,9 +48,9 @@ type promoteMergeQueueEntryResult struct {
 	EntryID       string `json:"entry_id" jsonschema:"the run's held merge-queue entry"`
 	Repo          string `json:"repo" jsonschema:"the entry's repository as owner/name"`
 	BaseRef       string `json:"base_ref" jsonschema:"the base ref whose line the entry waits in"`
-	Promoted      bool   `json:"promoted" jsonschema:"true when the order changed; false when the entry was already first among the base's held entries (nothing was written or recorded)"`
+	Promoted      bool   `json:"promoted" jsonschema:"true when the order changed; false when the entry was already at its promote target: first among the base's unmarked held entries, or directly behind the held entries it may never displace (new_position above 1); nothing was written or recorded"`
 	OldPosition   int    `json:"old_position" jsonschema:"the entry's 1-based place among the base's unmarked held entries before the promote"`
-	NewPosition   int    `json:"new_position" jsonschema:"the entry's 1-based place after the promote (1)"`
+	NewPosition   int    `json:"new_position" jsonschema:"the entry's 1-based place among the base's unmarked held entries after the promote: 1, or the place directly behind the held entries it may never displace (2 behind a held position 1 that holds a speculative-train candidate or an unresolved landing reservation)"`
 	LiveRunID     string `json:"live_run_id,omitempty" jsonschema:"the run holding the base's line (never preempted); absent when the line is free"`
 	AuditSequence *int64 `json:"audit_sequence,omitempty" jsonschema:"the sequence of the merge_queue_promoted audit row; absent on a no-op"`
 }
@@ -115,13 +118,19 @@ An operator action: the backend requires write:runs and refuses a run-bound
 agent token (run_token_forbidden).
 
 What it does: the entry is ordered ahead of every other unmarked held entry
-on its base (the newest promote wins if several are promoted). It does not
+on its base (the newest promote wins if several are promoted). On a
+speculative-train base (ADR-150) a held position 1 that holds a train
+candidate or an unresolved landing reservation is never displaced, and
+neither is the derived train's head or any reserved entry: the entry is
+ordered directly behind the last of them (new_position 2 behind a held
+position 1), and their order keys are never written. It does not
 change enqueued_at, never touches the live entry, and appends one
 merge_queue_promoted audit row (entry, run, repo, base, old and new position,
 reason, actor) in the same transaction, so a failed append rolls the
 promotion back. The promotion lasts for the entry's episode; an ejected entry
-re-enters at the tail. An entry already first answers promoted:false and
-records nothing. Admission is still automatic when the line frees: read the
+re-enters at the tail. An entry already first, or already directly behind
+the entries it may never displace, answers promoted:false and records
+nothing. Admission is still automatic when the line frees: read the
 line with fishhawk_get_merge_queue.
 
 Input:
@@ -137,7 +146,8 @@ Tool errors (the backend refusal verbatim, plus a remedy hint):
   - run_token_forbidden / insufficient_scope (403)
   - merge_queue_not_queued / merge_queue_entry_live /
     merge_queue_entry_yielded (409)
-  - merge_queue_promote_failed (500 — rolled back, the order is unchanged)
+  - merge_queue_promote_failed (500 — rolled back, the order is unchanged;
+    also no order-key room directly behind a protected entry)
   - merge_queue_unconfigured (503)
 `),
 	}, resolver.promoteMergeQueueEntry)
@@ -175,6 +185,9 @@ func (r *runResolver) promoteMergeQueueEntry(ctx context.Context, _ *mcp.CallToo
 		out.Message = fmt.Sprintf("promoted run %s's merge-queue entry on %s %s from position %d to %d (merge_queue_promoted audit sequence %s). "+
 			"It is admitted automatically when the line frees; the live entry was not preempted. Read the line with fishhawk_get_merge_queue.",
 			res.RunID, res.Repo, res.BaseRef, res.OldPosition, res.NewPosition, seq)
+	} else if res.NewPosition > 1 {
+		out.Message = fmt.Sprintf("run %s's merge-queue entry is already directly behind the held entries it may never displace on %s %s (position %d: a speculative-train candidate or landing reservation ahead); nothing was changed or recorded. Read the line with fishhawk_get_merge_queue.",
+			res.RunID, res.Repo, res.BaseRef, res.NewPosition)
 	} else {
 		out.Message = fmt.Sprintf("run %s's merge-queue entry is already first among the held entries on %s %s (position %d); nothing was changed or recorded. Read the line with fishhawk_get_merge_queue.",
 			res.RunID, res.Repo, res.BaseRef, res.NewPosition)
