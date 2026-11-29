@@ -270,10 +270,11 @@ func releaseCut(args []string, stdout, stderr io.Writer) int {
 
 // releasePublish implements
 // `fishhawk release publish --repo R --tag T --run-id UUID --artifact-id UUID [--stage-id UUID] [--output text|json]`.
-// It writes the persisted release_notes markdown to the GitHub Release body +
-// fixed-name asset and records a release_published audit entry. Idempotent on
-// content hash server-side; the response's published/idempotent flags
-// distinguish a real publish from a no-op re-invoke.
+// It writes the persisted release_notes markdown to the GitHub Release body and,
+// on a mutable Release, the fixed-name asset, and records a release_published
+// audit entry. Idempotent on content hash server-side; the response's
+// published/idempotent flags distinguish a real publish from a no-op re-invoke,
+// and asset/asset_skipped_reason report an immutable Release's skipped asset.
 func releasePublish(args []string, stdout, stderr io.Writer) int {
 	const name = "fishhawk release publish"
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
@@ -345,6 +346,10 @@ func releasePublish(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stdout, "content_hash:   %s\n", res.ContentHash)
 		_, _ = fmt.Fprintf(stdout, "published:      %t\n", res.Published)
 		_, _ = fmt.Fprintf(stdout, "idempotent:     %t\n", res.Idempotent)
+		_, _ = fmt.Fprintf(stdout, "asset:          %t\n", res.Asset)
+		if res.AssetSkippedReason != "" {
+			_, _ = fmt.Fprintf(stdout, "asset_skipped:  %s\n", res.AssetSkippedReason)
+		}
 	}
 	return exitOK
 }

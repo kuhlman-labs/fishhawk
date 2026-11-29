@@ -193,6 +193,9 @@
       "status": "accepted",
       "supersedes": [],
       "superseded_by": [],
+      "amended_by": [
+        "ADR-152"
+      ],
       "applies_to": []
     },
     {
@@ -924,7 +927,9 @@
         "ADR-099"
       ],
       "amended_by": [
-        "ADR-130"
+        "ADR-130",
+        "ADR-151",
+        "ADR-153"
       ],
       "applies_to": []
     },
@@ -935,6 +940,9 @@
       "status": "accepted",
       "supersedes": [],
       "superseded_by": [],
+      "amended_by": [
+        "ADR-151"
+      ],
       "applies_to": []
     },
     {
@@ -1051,7 +1059,8 @@
       ],
       "amended_by": [
         "ADR-142",
-        "ADR-150"
+        "ADR-150",
+        "ADR-152"
       ],
       "applies_to": []
     },
@@ -1099,7 +1108,9 @@
         "ADR-109",
         "ADR-112",
         "ADR-115",
-        "ADR-150"
+        "ADR-150",
+        "ADR-151",
+        "ADR-152"
       ],
       "applies_to": []
     },
@@ -1114,7 +1125,8 @@
       "superseded_by": [],
       "amended_by": [
         "ADR-100",
-        "ADR-115"
+        "ADR-115",
+        "ADR-151"
       ],
       "applies_to": []
     },
@@ -1156,7 +1168,8 @@
       ],
       "amended_by": [
         "ADR-101",
-        "ADR-148"
+        "ADR-148",
+        "ADR-151"
       ],
       "applies_to": []
     },
@@ -1185,6 +1198,9 @@
         "ADR-080"
       ],
       "superseded_by": [],
+      "amended_by": [
+        "ADR-153"
+      ],
       "applies_to": []
     },
     {
@@ -1256,6 +1272,9 @@
         "ADR-022",
         "ADR-024"
       ],
+      "amended_by": [
+        "ADR-151"
+      ],
       "applies_to": []
     },
     {
@@ -1316,7 +1335,8 @@
         "ADR-093"
       ],
       "amended_by": [
-        "ADR-150"
+        "ADR-150",
+        "ADR-152"
       ],
       "applies_to": []
     },
@@ -1811,7 +1831,8 @@
         "ADR-084"
       ],
       "amended_by": [
-        "ADR-148"
+        "ADR-148",
+        "ADR-151"
       ],
       "applies_to": []
     },
@@ -1887,6 +1908,9 @@
         "ADR-132",
         "ADR-143"
       ],
+      "amended_by": [
+        "ADR-151"
+      ],
       "applies_to": []
     },
     {
@@ -1922,6 +1946,53 @@
         "ADR-112",
         "ADR-115",
         "ADR-142"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-151",
+      "title": "Officer of the watch: a Captain-attached repository seat with a closed traffic grant",
+      "path": "docs/adr/151-officer-of-the-watch.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-080",
+        "ADR-081",
+        "ADR-093",
+        "ADR-094",
+        "ADR-097",
+        "ADR-104",
+        "ADR-143",
+        "ADR-148"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-152",
+      "title": "Per-base merge ownership: every merge Fishhawk dispatches or arms goes through the queue",
+      "path": "docs/adr/152-per-base-merge-ownership.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-017",
+        "ADR-090",
+        "ADR-093",
+        "ADR-109"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-153",
+      "title": "Watch and fleet vocabulary: officer of the watch, and reserved fleet titles",
+      "path": "docs/adr/153-watch-and-fleet-vocabulary.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-080",
+        "ADR-099"
       ],
       "applies_to": []
     }

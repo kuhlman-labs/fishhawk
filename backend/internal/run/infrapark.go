@@ -76,7 +76,13 @@ const (
 // infraParkMergeCandidateCauses mirrors the server's validMergeCandidateCause
 // enumeration. A trigger with any other cause is one the server would not
 // serve, so its retry replays a plain implement and must not park.
-var infraParkMergeCandidateCauses = []string{"base_advance", "conflict_resolution", "fan_in"}
+// train_candidate is the ADR-150 D3 merge-train candidate pass (#5647).
+var infraParkMergeCandidateCauses = []string{"base_advance", "conflict_resolution", "fan_in", infraParkMergeCandidateCauseTrain}
+
+// infraParkMergeCandidateCauseTrain mirrors the server's
+// mergeCandidateCauseTrainCandidate: the one cause whose trigger carries the
+// train anchors (candidate_id, diff_base_sha).
+const infraParkMergeCandidateCauseTrain = "train_candidate"
 
 // InfraParkRunnerLostReason is the reap reason that marks a runner loss — the
 // only operator-reap reason that produces parking evidence (#4816 approval
@@ -250,10 +256,15 @@ type infraParkMergeCandidateTrigger struct {
 	PriorState                     string `json:"prior_state,omitempty"`
 	ReparkedReviewStageID          string `json:"reparked_review_stage_id,omitempty"`
 	SupersedesFixupTriggerSequence int64  `json:"supersedes_fixup_trigger_sequence,omitempty"`
+	CandidateID                    string `json:"candidate_id,omitempty"`
+	DiffBaseSHA                    string `json:"diff_base_sha,omitempty"`
 }
 
 // infraParkMergeCandidateTriggerPopulated mirrors the server's
-// mergeCandidateVerifyTrigger.populated() EXACTLY, cause enumeration included.
+// mergeCandidateVerifyTrigger.populated() EXACTLY, cause enumeration and the
+// ADR-150 D3 train consistency rule included (#5647): a train_candidate
+// trigger needs a candidate_id and a full lowercase hex object-id
+// diff_base_sha (40 or 64 characters), and any other cause must carry neither.
 // A trigger the server would not serve replays as a plain implement, so it
 // must not park.
 func infraParkMergeCandidateTriggerPopulated(raw json.RawMessage) bool {
@@ -267,7 +278,25 @@ func infraParkMergeCandidateTriggerPopulated(raw json.RawMessage) bool {
 			causeOK = true
 		}
 	}
-	return t.Branch != "" && t.BaseRef != "" && t.ExpectedHeadSHA != "" && causeOK && t.VerifyCommand != ""
+	trainOK := t.CandidateID == "" && t.DiffBaseSHA == ""
+	if t.Cause == infraParkMergeCandidateCauseTrain {
+		trainOK = t.CandidateID != "" && infraParkObjectID(t.DiffBaseSHA)
+	}
+	return t.Branch != "" && t.BaseRef != "" && t.ExpectedHeadSHA != "" && causeOK && t.VerifyCommand != "" && trainOK
+}
+
+// infraParkObjectID mirrors the server's mergeCandidateObjectID: a full
+// lowercase hexadecimal git object id, 40 (SHA-1) or 64 (SHA-256) characters.
+func infraParkObjectID(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for _, r := range s {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // infraParkOperatorReapPayload is the subset of a dispatch_reaper_failed

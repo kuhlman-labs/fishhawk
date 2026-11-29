@@ -334,6 +334,14 @@ type pullRequestBody struct {
 	MergeCandidateOutputTail     string                        `json:"merge_candidate_output_tail,omitempty"`
 	MergeCandidateFailures       string                        `json:"merge_candidate_failures,omitempty"`
 	MergeCandidateFailureSummary *mergeCandidateFailureSummary `json:"merge_candidate_failure_summary,omitempty"`
+	// MergeCandidateCandidateID and MergeCandidateDiffBaseSHA are the train
+	// anchors (ADR-150 D3, #5647) a train pass ships on every report: the
+	// served candidate identity and diff base. A report whose anchors are
+	// missing, differ from the live trigger's, or appear on a depth-1 pass is
+	// recorded not_executed (train_anchor_missing / train_anchor_mismatch), so
+	// no verdict binds. Absent on a depth-1 report.
+	MergeCandidateCandidateID string `json:"merge_candidate_candidate_id,omitempty"`
+	MergeCandidateDiffBaseSHA string `json:"merge_candidate_diff_base_sha,omitempty"`
 
 	// The six conflict-resolution SUMMARY fields (#4795), present only on a
 	// conflict_resolution_pushed report from a runner the backend advertised
@@ -3013,6 +3021,15 @@ const mergeCandidateRunnerSubject = "runner"
 //  5. On `failed` only, routeMergeCandidateFailure applies D6; when the
 //     verdict ejected the run's queue entry, its merge_queue_ejected row is
 //     written after the route, carrying fixup_routed and the refusal.
+//
+// A TRAIN pass (ADR-150 D3, #5647) adds: before step 1, ANCHOR BINDING
+// (mergeCandidateTrainAnchorRefusal) records a report whose train anchors are
+// missing or differ from the live trigger's as not_executed; the row stamps
+// runner_train_capability present when the request advertised
+// capabilityMergeCandidateTrainVerify (any pass, depth 1 included; a
+// SELF-ASSERTED observation); and after step 3 a train verdict returns: no
+// audit-check republish and no D6 fix-up route. Acting on a train result is
+// ADR-150 D6's, owned by #5648.
 func (s *Server) succeedMergeCandidateVerifiedStage(w http.ResponseWriter, r *http.Request, runID uuid.UUID,
 	stage *run.Stage, pr *pullRequestBody, actorKind audit.ActorKind, actorSubject *string) {
 	ctx := r.Context()
@@ -3032,6 +3049,14 @@ func (s *Server) succeedMergeCandidateVerifiedStage(w http.ResponseWriter, r *ht
 			map[string]any{"stage_id": stageID.String(), "error": err.Error()})
 		return
 	}
+	// ANCHOR BINDING (ADR-150 D3, #5647), before the head check: a report that
+	// does not name exactly the live trigger's train anchors binds no verdict.
+	if live != nil {
+		if anchorReason := mergeCandidateTrainAnchorRefusal(&live.payload,
+			pr.MergeCandidateCandidateID, pr.MergeCandidateDiffBaseSHA); anchorReason != "" {
+			reason, result = anchorReason, mergeCandidateResultNotExecuted
+		}
+	}
 	if live != nil && result != mergeCandidateResultNotExecuted && pr.HeadSHA != live.payload.ExpectedHeadSHA {
 		reason = fmt.Sprintf("head_mismatch: the pass reported %s for head %s but the trigger expected %s; no verdict is bound",
 			result, pr.HeadSHA, live.payload.ExpectedHeadSHA)
@@ -3042,10 +3067,18 @@ func (s *Server) succeedMergeCandidateVerifiedStage(w http.ResponseWriter, r *ht
 	if actorSubject != nil && *actorSubject != "" {
 		subject = *actorSubject
 	}
+	// CAPABILITY OBSERVATION (#5647): a report request advertising the train
+	// token stamps runner_train_capability present on the row, for ANY pass.
+	// It is the runner's SELF-ASSERTED claim, not proof; absent otherwise.
+	trainCapability := ""
+	if runnerAdvertises(r, capabilityMergeCandidateTrainVerify) {
+		trainCapability = mergeCandidateTrainCapabilityPresent
+	}
 	rec, err := s.recordMergeCandidateVerifiedEvidence(ctx, runID, stageID, result, reason, mergeCandidateOutputEvidence{
-		Tail:     pr.MergeCandidateOutputTail,
-		Failures: pr.MergeCandidateFailures,
-		Summary:  pr.MergeCandidateFailureSummary,
+		Tail:            pr.MergeCandidateOutputTail,
+		Failures:        pr.MergeCandidateFailures,
+		Summary:         pr.MergeCandidateFailureSummary,
+		TrainCapability: trainCapability,
 	}, actorKind, subject)
 	if err != nil {
 		if errors.Is(err, errMergeCandidateNoLiveTrigger) || errors.Is(err, errMergeCandidateTriggerPayload) {
@@ -3074,6 +3107,22 @@ func (s *Server) succeedMergeCandidateVerifiedStage(w http.ResponseWriter, r *ht
 
 	if stage.State == run.StageStateRunning {
 		s.settleMergeCandidateVerifyStage(ctx, runID, stage, rec.Trigger)
+	}
+
+	// TRAIN VERDICT NOT ACTED ON (ADR-150 D3/D6, #5647). A train verdict is
+	// recorded and the stage restored, but it publishes no audit check (the
+	// head is the candidate commit C(k), not the run head) and routes no D6
+	// fix-up (a train red is held until #5648 acts on it). A deferred
+	// queue-ejection row, should the verdict hook have ejected an entry, is
+	// still written so the D4 record is never lost.
+	if rec.Trigger.isTrain() {
+		if rec.Ejected != nil {
+			routed := false
+			s.writeMergeQueueEjected(ctx, *rec.Ejected, mergeQueueEjection{FixupRouted: &routed,
+				Refusal: "a merge-train candidate verdict routes no fix-up (ADR-150 D6, #5648)"})
+		}
+		s.writeJSON(w, r, http.StatusOK, resp)
+		return
 	}
 
 	// E86.57 / #4397 (and the #4440 variant): a PASSED pass force-publishes

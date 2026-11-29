@@ -101,7 +101,8 @@ const (
 	// or the backend could not decide the verdict (budget_check_failed, fail
 	// closed). Neither is benign: each is logged once per unbroken run and
 	// recorded in run_refusals, and each sets CampaignRefused, so the candidate
-	// counts against the per-tick cap and moves last next tick.
+	// moves last next tick and, when new (not a refresh), counts against the
+	// per-tick cap.
 	hdRefuseBudgetBlocked     = "budget_blocked"
 	hdRefuseBudgetCheckFailed = budgetCheckFailedCode
 )
@@ -167,8 +168,10 @@ type hostDispatchOutcome struct {
 	// acceptance stage (#5298), for the lineage-lock hold (#5485), or for the
 	// blocking-budget verdict (budget_blocked / budget_check_failed, #5473). The tick
 	// counts it against the per-tick cap, which therefore bounds the
-	// campaign-link reads and the lineage-lock probes, and moves the run last
-	// next time; it never skips it without a fresh read.
+	// campaign-link reads and the lineage-lock probes of NEW candidates only
+	// (a refresh of a run this process recorded as queued is uncharged,
+	// ADR-104 A3 item 3), and moves the run last next time; it never skips it
+	// without a fresh read.
 	CampaignRefused bool
 	// Held marks a refusal AFTER the gate admitted the attempt (the server's
 	// marker refused it, the record act failed, the acceptance target is
@@ -687,8 +690,8 @@ func (h *hostDispatcher) evaluate(ctx context.Context, runID uuid.UUID) hostDisp
 	// backend decides the exemptions (an override-bound run, a merge-candidate
 	// verify-only pass) before its budget read. An undecided verdict refuses
 	// budget_check_failed (fail closed; the next tick retries) unless the
-	// backend named this stage a verify-only pass. The candidate counts
-	// against the per-tick cap (CampaignRefused).
+	// backend named this stage a verify-only pass. A new candidate counts
+	// against the per-tick cap (CampaignRefused); a refresh is uncharged.
 	budget, bErr := h.r.api.GetRunDispatchBudget(ctx, runID)
 	if bErr != nil {
 		if !hdBudgetUndecidedExempt(bErr, disp.ID) {
@@ -705,7 +708,7 @@ func (h *hostDispatcher) evaluate(ctx context.Context, runID uuid.UUID) hostDisp
 	// before the gate, so a held acceptance takes no reservation and posts
 	// nothing. It applies only to a fresh acceptance spawn; the stale re-spawn
 	// of a dispatched stage is not held. A read error refuses fail closed. The
-	// candidate reached the campaign-link read, so it counts against the
+	// candidate reached the campaign-link read, so a new one counts against the
 	// per-tick cap (CampaignRefused) exactly as a campaign refusal does.
 	if disp.Type == "acceptance" && hostDispatchSpawnable(*disp) {
 		hold, revErr := h.r.acceptanceRoundHold(ctx, runID, stages)
@@ -726,8 +729,9 @@ func (h *hostDispatcher) evaluate(ctx context.Context, runID uuid.UUID) hostDisp
 	// lineage_lock_contention. The probe runs the spawn's own fishhawk-runner
 	// with the lineage inputs the spawn carries. A held lock or an undecidable
 	// probe refuses before the gate, so no reservation, act, marker or spawn
-	// follows; the candidate counts against the per-tick cap (CampaignRefused)
-	// and spawns on the first tick that evaluates it after the lock frees.
+	// follows; a new candidate counts against the per-tick cap (CampaignRefused),
+	// and the stage spawns on the first tick that evaluates it after the lock
+	// frees.
 	if h.lineageLock == nil {
 		o.CampaignRefused = true
 		return h.refuse(o, hdRefuseLineageLockProbeFailed, "no lineage lock probe is configured; deploy a fishhawk-runner that supports lineage-lock-status beside fishhawk-mcp")

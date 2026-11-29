@@ -87,14 +87,17 @@ scope (ADR-104 Q4). Mint the credential with
 `fishhawkd token issue --subject host-dispatcher/<host>`. The command takes it
 through the same `loadConfig` ladder as the server modes.
 
-**Entry points** (`host_dispatcher_loop.go`, five names pinned in
+**Entry points** (`host_dispatcher_loop.go`, six names pinned in
 `export_surface_test.go`): `HostDispatcherConfig`, `RunHostDispatcher`,
-`HostDispatcherStatus` (with `Stale` and `State`), `ReadHostDispatcherStatus` and
-`SetHostDispatcherPaused`. `backend/cmd/fishhawk-mcp/host_dispatch.go` routes
+`HostDispatcherStatus` (with `Stale` and `State`), `ReadHostDispatcherStatus`,
+`SetHostDispatcherPaused`, and the interval bound `HostDispatchMaxInterval`. `backend/cmd/fishhawk-mcp/host_dispatch.go` routes
 `fishhawk-mcp host-dispatch` to them before the transport flag parse. Its flags
 are `--allowed-roots` (falls back to `FISHHAWK_MCP_ALLOWED_ROOTS`; leaving both
-empty exits 2), `--interval` (default 30s; above 45s exits 2),
-`--max-in-flight` (default 2, ADR-104 Q6), `--per-tick-cap` (default 4),
+empty exits 2), `--interval` (default and maximum `HostDispatchMaxInterval`,
+30s, half the server's QueueTTL, ADR-104 A3 item 3; above it exits 2),
+`--max-in-flight` (an optional dispatcher share, ADR-104 A3 item 1: 0 or absent
+is no share, so the host's server-sized capacity bounds it; a negative value
+exits 2), `--per-tick-cap` (default 4; bounds NEW candidates only),
 `--daily-cap` (opt-in, no default: 0 or absent is no daily cap, ADR-104
 A1), `--state-dir` (default `FISHHAWK_HOST_DISPATCH_STATE_DIR` when set, else
 `$TMPDIR/fishhawk-host-dispatch`), `--stale-after`, `--runner-binary`,
@@ -103,7 +106,12 @@ stale` from `HostDispatcherStatus.State`; exit 0 when live or paused, 1 when
 absent, stale or failing; stale means the last tick, or a known last completed
 pass, is older than 3 intervals, a chosen default, or either is future-dated).
 SIGINT/SIGTERM lets the
-in-flight tick finish, then exits.
+in-flight tick finish, then exits. `RunHostDispatcher` also reads the host
+declaration (`resolveHostDeclaration`, `hostcapacity.go`):
+`FISHHAWK_HOST_CAPACITY` and `FISHHAWK_HOST_IMPLEMENT_LIMIT`, each an integer
+in 1..64 with the same parse rules, each declared only when set (an unset
+capacity is never the default 3). An invalid value of either refuses the start
+before the state dir is created or locked.
 The scripts/dev wiring and its operator documentation are
 [E88.3 / #4527](https://github.com/kuhlman-labs/fishhawk/issues/4527).
 
@@ -170,8 +178,8 @@ retries), unless the 503's `details.verify_pass_stage_ids` names the stage:
 the backend decides both exemptions before its budget read (approval condition
 D1), so an override-bound run and a verify-only pass spawn while the live read
 fails. A 400 from an older fishhawkd names the deploy remedy. Both codes are
-non-benign and set `CampaignRefused`, so the candidate counts against the
-per-tick cap and moves last. The `budget_blocked` detail
+non-benign and set `CampaignRefused`, so the candidate moves last and, when
+new, counts against the per-tick cap. The `budget_blocked` detail
 (`hdBudgetBlockedDetail`, each server field cut at 64 bytes by
 `hdBoundBudgetField`) leads with the budget and spend (`blocking <period>
 budget of workflow <id> is over its limit: spent $X of $Y in <start>..<end>
@@ -234,7 +242,7 @@ starts). A nil count (an older server) falls back to the started proxy, where
 no round reads settled. The round read is fail closed:
 `review_status_read_failed`. The hold sits after the campaign-link read, so a
 paused or held campaign refuses first, and before every reservation, act,
-marker and spawn; a round-held candidate counts against the per-tick cap.
+marker and spawn; a round-held new candidate counts against the per-tick cap.
 `fishhawk_drive_run` polls while held (it never stalls) and at its deadline
 returns the hold code and its `next_actions`.
 
@@ -257,14 +265,15 @@ pid, holder run and lock path, in that order, so the 300-byte detail bound
 (`hostDispatchTextMax`) cuts the path first; a holder run id that is not a
 canonical UUID is blanked to `unknown`. A probe that cannot decide refuses
 `lineage_lock_probe_failed`, fail closed. Both are deferrals: nothing is
-reserved, recorded, marked or spawned, the candidate counts against the
+reserved, recorded, marked or spawned, a new candidate counts against the
 per-tick cap and is deprioritised, and the stage spawns on the first tick that
 evaluates the run after the lock frees. The probe exec carries the spawn's
 scrubbed env (`hostDispatchRunnerEnv`), never the dispatcher bearer. Its
 timeout is 5s plus a 1s `WaitDelay` for a git grandchild holding the pipes, so
-with the per-tick cap counting every probed candidate a tick spends at most
-per-tick cap × 6s on hung probes (24s at the default cap of 4), well under the
-60s QueueTTL a queued stage's re-POST must beat. The status overlay
+new candidates spend at most per-tick cap × 6s on hung probes per tick (24s at
+the default cap of 4). The per-tick cap bounds NEW candidates only: refreshes
+of this process's queued runs are uncharged (ADR-104 A3 item 3), so a probe a
+refresh reaches adds to that figure, and nothing bounds a tick's duration. The status overlay
 reads `lineage_lock_held` as waiting for 15 minutes
 (`hostDispatchLineageLockStuckAfter`), then as refusing (the holder may be
 wedged). Accepted risks:
@@ -282,9 +291,11 @@ wedged). Accepted risks:
   itself, which `evaluate` already proved non-terminal.
 - A stale lockfile whose pid the OS reused reads held, as it does for the
   runner's own acquire; the overlay escalates it after 15 minutes.
-- `--per-tick-cap` has no upper limit. The probe bound stays well under the
-  60s QueueTTL only for a cap of 8 or less (48s); at 10 or more, serial hung
-  probes can outlast a queued stage's re-POST window.
+- `--per-tick-cap` has no upper limit, and it bounds NEW candidates only;
+  refreshes are uncharged (ADR-104 A3). Serial hung probes cost 6s each, so a
+  high cap or many queued refreshes reaching hung probes can make a tick
+  outlast a queued stage's re-POST window: the 30s interval bound does not
+  bound a tick's duration.
 - The probe trusts the lockfile's contents, as `acquireLineageLock` does. A
   process that can write `<git-common-dir>/fishhawk-worktrees/` can plant
   `run-<root>.lock` with a live pid (pid 1 reads alive) and defer the lineage's
@@ -308,8 +319,8 @@ an operator set `--daily-cap`), `ledger_write_failed`, `record_act_failed`, `con
 `host_memory_pressure`, `marker_not_transitioned`, `spawn_failed`, and the
 server's own code for any other marker refusal (for example
 `dependency_not_satisfied`, `wave_not_integrated`, `campaign_dispatch_held`). Per tick:
-`cap_reached:per_tick`, `ledger_read_failed`, `list_runs_failed`,
-`state_dir_lock_lost`. The status file records the latest one that is not a
+`cap_reached:per_tick`, `ledger_read_failed`, `declaration_unacknowledged`,
+`list_runs_failed`, `state_dir_lock_lost`. The status file records the latest one that is not a
 routine skip.
 
 **Status file** (`<state-dir>/status.json`, `HostDispatcherStatus`). Besides
@@ -327,7 +338,7 @@ is never a per-run entry. `last_complete_tick_at` is stamped only after a tick
 finishes its candidate pass (a per-tick-cap or memory-pressure break still
 counts). `last_tick_failure` (`{code, at}`) is set by every non-paused early
 return (`state_dir_lock_lost`, `ledger_read_failed`, `ledger_write_failed`,
-`list_runs_failed`) and reset at each tick start; a paused tick records none.
+`declaration_unacknowledged`, `list_runs_failed`) and reset at each tick start; a paused tick records none.
 `HostDispatcherStatus.State(now)` reads, in order: `stale` when the last tick
 (`last_tick_at`) is older than 3 intervals (liveness), or when `last_tick_at` or
 `last_complete_tick_at` is more than 60s ahead of the reader's clock
@@ -367,6 +378,28 @@ subject and the account from the token, so the body names neither.
   string, because every 5xx carries a fresh per-request `error_ref`. A 200
   whose `dropped_refusals` is non-zero is logged once per distinct count: the
   server dropped those entries as off-grammar and reads their runs as `live`.
+- *Declaration and startup gate (ADR-104 Amendment A3 item 2,
+  [#5616](https://github.com/kuhlman-labs/fishhawk/issues/5616)).* The snapshot
+  carries `host_capacity` and `host_implement_limit` from the resolved
+  declaration, each omitted when unset. A dispatcher that declares either
+  field publishes a heartbeat SYNCHRONOUSLY in its tick, after the ledger
+  persist and before the candidate list, bounded by the 5s timeout and
+  serialised with the publisher by `pubMu` (lock order: the tick's lock, then
+  `pubMu`; the publisher never takes the tick's lock). Until one
+  acknowledgement retained the declaration, the tick lists no candidates,
+  POSTs no marker, fails `declaration_unacknowledged`, and logs "markers held
+  until the host declaration is acknowledged" once. A retained acknowledgement
+  is strict (`heartbeatRetainedDeclaration`): HTTP 200 exactly, a decodable
+  body, a non-empty `host_label` echo, and an empty `dropped_declaration`. A
+  202, an empty object, a missing echo, a 400 from a pre-A5 server, a 5xx and a
+  timeout all keep the gate closed. The gate (`declarationGateClosed`, the one
+  reading of declaration-configured and not-acknowledged) latches open and
+  never re-closes; later failures follow A5's freshness and fallback rules. An
+  undeclared dispatcher is never gated. A 200 whose `dropped_declaration` is
+  non-empty is logged once per distinct value, bounded by
+  `hostdispatcher.BoundText`. Because `run`'s first tick is immediate, the
+  first heartbeat, and its token-label check below, precede the first
+  candidate pass.
 - *Token-label mismatch (ADR-094 Amendment A5).* The 200 echoes `host_label`,
   the label the server stored the row under (the token subject's). When it is
   non-empty and differs from this loop's resolved host label, the loop logs ONE
@@ -588,11 +621,16 @@ pass without a `host_memory_pressure` stop and while ranks 0 and 1 (queue
 episodes and never-refused runs) leave budget. A run held once and admissible
 again is therefore reached even while older runs stay held (#5246). The rotation
 state is in-memory and resets on restart, like the deprioritised set. Finally it
-evaluates candidates until the per-tick cap of candidates that reached the
+evaluates candidates until the per-tick cap of NEW candidates that reached the
 campaign-link read is spent. A candidate the implement review round holds
 (#5298) or the lineage-lock hold refuses (#5485) is refused after that read and
-counts too. That cap therefore bounds the campaign-link reads, the
-lineage-lock probes and the marker POSTs per tick.
+counts too. A refresh, a run this process recorded as queued, is never charged
+(ADR-104 A3 item 3): its re-POST keeps its FIFO position, and the queue-episode
+rank sorts every refresh before every new candidate, so the cap's stop never
+strands one. The memory-pressure stop and every gate check (pause, share, daily
+cap) still apply to refreshes. A restarted loop has no in-process queue record,
+so every candidate is new for one tick. The cap therefore bounds the NEW
+candidates' campaign-link reads, lineage-lock probes and marker POSTs per tick.
 The daily count is always persisted and rolls over at 00:00:00Z, so a restart
 does not reset it. The status file and `--status` report it as `spawns_today`;
 it is enforced only when `--daily-cap` is set. `daily_cap=N` (status file field
@@ -601,7 +639,11 @@ it is enforced only when `--daily-cap` is set. `daily_cap=N` (status file field
 **Queue fairness (forgone FIFO).** A re-POST within the server's 60s QueueTTL
 keeps the queue row's `enqueued_at` (`backend/internal/concurrency/README.md`
 "Admit, step by step"; ADR-094, amended by ADR-100 and ADR-115), which is why
-`--interval` is capped at 45s. Sometimes a tick cannot re-POST a queued stage:
+`--interval` is capped at `HostDispatchMaxInterval`, QueueTTL/2 (30s, ADR-104
+A3 item 3), and refreshes are exempt from the per-tick cap. The bound is on the
+interval, not a guaranteed re-post period: a slow tick can still let a row
+lapse. `hostDispatchQueueTTL` mirrors `concurrency.QueueTTL` so the package
+needs no store import; `TestQueueTTLParity` pins it. Sometimes a tick cannot re-POST a queued stage:
 the dispatcher is paused, a cap is reached, the campaign is not running, the
 budget is spent, or the dispatcher is down. The row then goes stale, and the
 stage re-enters at the tail on its next POST. The dispatcher deliberately gives
@@ -910,7 +952,7 @@ Three thin tools wrap the E29 onboarding engine so a connecting Claude Code agen
     `status` is `present` | `missing` | `not_applicable` (a github-family run mints from the App installation broker, with the `gh` CLI fallback — no runner-held env credential applies) | `unknown` (the report named no `forge` family, e.g. an older fishhawkd, so applicability could not be decided — NOT a finding that the credential is missing). It reports **PRESENCE only**: it never reads the value, so an expired, revoked or wrong-scope token still reports `present`; a whitespace-only value reports `missing`, matching the runner's own resolver. The fixed `scope` sentence carries the two bounds on every branch — whose environment was read, and that the result describes the MCP server's spawning environment ONLY (local runner) and says **nothing about a `gitlab_ci` runner**, whose credential is a CI/CD variable on the GitLab instance this process cannot see. (The runner's own #3617 preflight DOES cover both channels; only this rung is channel-blind.) On `missing`, `remediation` names where the variable must live — the environment that LAUNCHES `fishhawk-mcp` (`claude mcp add … -e FISHHAWK_GITLAB_TOKEN=…`, then `/mcp`) — which is the concrete step a failing registration omits. The mirror type `runnerCredentialsRung` is unexported like `onboardingTraceStore` (the export baseline is untouched) and a POINTER, but it is rendered on EVERY branch including `not_applicable`, so the operator sees the question was asked. Pinned by `TestRunnerCredentials_BranchPerStatus` (one case per status, plus whitespace-only, an unrecognised forge and a nil `getenv`, each asserting the marshalled rung never echoes the seeded token), `TestRunnerCredentials_VariableIsTheRunnerLiteral` (the cross-module env-var name), `TestDoctor_RunnerCredentials_PopulatedAndReportUnchanged` (end to end, asserting `report` is byte-unchanged and the key did not leak inside it), `_GitHubStillRendered`, `_UnknownForge`, `TestNewServer_WiresNonNilGetenv` (the production constructor wires `os.Getenv`, so the nil fallback never fires) and `TestDoctorToolDescription_DescribesRunnerCredentials`.
 
   - `host_label` — `{label, source, default_group, path?, variable, note, remediation?, dispatcher_check?, dispatcher_label?, dispatcher_status_path?, warning?}` ([#4212](https://github.com/kuhlman-labs/fishhawk/issues/4212)): the **second LOCALLY-computed doctor rung**, a sibling of `report` under the same rule as `runner_credentials`. It reports the host label this process sends on the host-dispatch marker (§ "Local concurrency slot waiter" → "Host label"), hence the default group `default_group` = `local-implement:<label>` (`local-implement:unknown` with no label). `source` is the rung that answered, in precedence order: `override` (`FISHHAWK_HOST_LABEL`) | `persisted` (the host-id file at `path`) | `hostname` (the volatile fallback) | `none`. `hostname` and `none` carry a `remediation` naming `FISHHAWK_HOST_LABEL` and the host-id path, because a hostname that follows the network splits one machine into two groups and doubles its effective limit. A spec-named `concurrency.group` is repo-scoped and does not carry the label; since #4241 it is held in addition to `default_group` on an implement stage, never instead of it. Built by `newHostLabelRung` (`onboard.go`) from `apiClient.hostLabelResolution`; the first doctor call resolves the label if no host-dispatch has yet. **Dispatcher check ([#5592](https://github.com/kuhlman-labs/fishhawk/issues/5592)).** `checkHostLabelAgainstDispatcher` compares the label with the `host` field of the host dispatcher's status.json, from the SAME ladder read `host_dispatch_budget` renders (`doctorHostDispatchProbe`, walked once per doctor call). `dispatcher_check` is `not_applicable` (the host-local posture refused, nothing read) | `absent` (no status file on the ladder) | `unreadable` | `stale` (no comparison: no live dispatcher) | `match` | `mismatch`. On `match` and `mismatch`, `dispatcher_label` is the status host and `dispatcher_status_path` the file read (the path is also set on `unreadable` and `stale`). Both are bounded by `boundHostDispatchText` before rendering, because `ReadHostDispatcherStatus` does not bound `Host` on read: control runes are dropped and the value is cut at 300 bytes. The comparison reads the RAW host through `defaultGroupKeyFor`, so a difference that bounding would hide still reads `mismatch`. On `mismatch`, `warning` names both default groups and both `host:<label>:capacity` groups, then the remedies: set `FISHHAWK_HOST_LABEL` in the checkout `.env` (the stdio shim sources it at its next child spawn; `scripts/dev` passes it to the dispatcher at the next up or reload), or remove a stale `FISHHAWK_HOST_LABEL` from the MCP registration's env, then reconnect (`/mcp`). **Residual:** status.json carries no backend or account identity, so the comparison is against the host dispatcher whose status file this process reads, which may serve another backend or account; the warning says to confirm that first. An account-scoped server read is [#5615](https://github.com/kuhlman-labs/fishhawk/issues/5615)'s scope; it covers the governing host capacity and leaves label drift to this local check. Pinned by `TestHostLabelRung_DispatcherCheck`, `TestDoctor_HostLabelDispatcherMismatchThroughHandler`, `TestDoctor_HostLabelDispatcherFieldsSerialize` (the wire keys through a real `NewServer`) and `TestDoctor_HostDispatchRungsShareOneProbe` (`onboard_test.go`).
-  - `host_capacity` — `{capacity?, source, capacity_group, variable, note, remediation?}` ([#4241](https://github.com/kuhlman-labs/fishhawk/issues/4241), `hostcapacity.go`): the **fifth LOCALLY-computed rung**, a sibling of `report`. It reports the host capacity this process sends on the host-dispatch marker for `capacity_group` = `host:<label>:capacity` (keyed on the `host_label` rung's label; `host:unknown:capacity` with none). Under ADR-094 Amendment A5 the server validates that value and ignores it for admission: it governs from the dispatcher's fresh heartbeat declaration, else fishhawkd's `--default-host-capacity`, else 3, so this rung shows what the process sends, not what governs (the schema text in `onboard.go` and a governing-value rung are the doctor child, [#5615](https://github.com/kuhlman-labs/fishhawk/issues/5615)). `source` is `env` (`FISHHAWK_HOST_CAPACITY` is an integer in 1..64, sent as the marker's `capacity` on every request) | `default` (unset: nothing is sent) | `invalid` (any other value, including set-but-empty: `capacity` is absent, the note carries the error, and `remediation` names the variable and the range, because every marker from this process fails closed before any request). The rung's `env` note still says to set the same value everywhere, which keeps every process's warning-free; a differing value no longer splits admission. Not host-local-gated: on fishhawkd's `/mcp` route it reports the daemon's environment, which is the value that route's markers send. Built by `newHostCapacityRung` (`onboard.go`) from `apiClient.hostCapacityResolution`.
+  - `host_capacity` — `{capacity?, source, capacity_group, variable, note, remediation?}` ([#4241](https://github.com/kuhlman-labs/fishhawk/issues/4241), `hostcapacity.go`): the **fifth LOCALLY-computed rung**, a sibling of `report`. It reports the host capacity this process sends on the host-dispatch marker for `capacity_group` = `host:<label>:capacity` (keyed on the `host_label` rung's label; `host:unknown:capacity` with none). The capacity group bounds host-dispatched agent stages only: fishhawkd review rounds and specialist jobs hold no slot ([#5618](https://github.com/kuhlman-labs/fishhawk/issues/5618); `backend/internal/concurrency/README.md` § "Host capacity group"). Under ADR-094 Amendment A5 the server validates that value and ignores it for admission: it governs from the dispatcher's fresh heartbeat declaration, else fishhawkd's `--default-host-capacity`, else 3, so this rung shows what the process sends, not what governs (the schema text in `onboard.go` and a governing-value rung are the doctor child, [#5615](https://github.com/kuhlman-labs/fishhawk/issues/5615)). `source` is `env` (`FISHHAWK_HOST_CAPACITY` is an integer in 1..64, sent as the marker's `capacity` on every request) | `default` (unset: nothing is sent) | `invalid` (any other value, including set-but-empty: `capacity` is absent, the note carries the error, and `remediation` names the variable and the range, because every marker from this process fails closed before any request). The rung's `env` note still says to set the same value everywhere, which keeps every process's warning-free; a differing value no longer splits admission. Not host-local-gated: on fishhawkd's `/mcp` route it reports the daemon's environment, which is the value that route's markers send. Built by `newHostCapacityRung` (`onboard.go`) from `apiClient.hostCapacityResolution`.
   - `credential` — `{status, reason?, source?, variable?, shadowed_stored_login?, note, remediation?}` ([#5227](https://github.com/kuhlman-labs/fishhawk/issues/5227)): the **third LOCALLY-computed rung**, a sibling of `report`. It names where this server's bearer came from — `Config.CredentialSource`: `env:FISHHAWK_API_TOKEN` (fishhawk-mcp `loadConfig` rung 1; `variable` names it), `stored_login` (rung 2), `stored_login_refreshed` (rung 2b), or `mcp_route_request_bearer` (fishhawkd's `/mcp` route, `mcpRouteServerConfig`) — and never the bearer itself. The subject it acts as is the SERVED `report.scopes.subject` (with `report.scopes.credential_kind`); the note names it. On the env source the rung calls the optional `Config.StoredLoginPresent` seam: `true` sets `shadowed_stored_login: true`, `status: warn` and a remediation to unset `FISHHAWK_API_TOKEN` in the launch environment and reconnect (`/mcp`); `false` sets it false; a seam error leaves it ABSENT, never false. fishhawk-mcp's seam is a lazy closure over `credstore.Load` that returns a bool and drops the credential, called only at doctor time, so rung 1 still never touches the store at startup.
   - `model_credential` — `{status, reason?, logged_in?, auth_method?, expires_at?, note, remediation?}` ([#5227](https://github.com/kuhlman-labs/fishhawk/issues/5227), `model_credential.go`): the **fourth LOCALLY-computed rung**. It runs `claude auth status --json` (5s timeout, package-level `claudeLookPath` / `claudeAuthStatusOutput` seams) and decodes ONLY `loggedIn`, `authMethod` and `loginExpiresAt` into pointer fields, so account fields are never held and a missing key is distinct from its zero value. `not_available`: claude not on PATH. `unknown`: the exec failed or timed out, the output did not decode, or `loggedIn` was absent. A non-zero exit is decoded too, because the CLI exits 1 when signed out and exec returns stdout beside the `*exec.ExitError`: only a `loggedIn:false` body is read (as `warn`); any other body on a non-zero exit stays `unknown`. `warn`: signed out, expired, or expiring within 72h, with a remediation naming `claude auth login` on the host. `ok`: signed in beyond 72h, or signed in with an absent or unparseable expiry (note: no expiry reported). The `claude auth status` JSON is an undocumented third-party shape; drift degrades to `unknown`.
   - `host_dispatch_budget` — `{status, reason?, status_path?, paths_tried?, refusals?[{run_id, stage_id?, since?, budget_source?, detail?}], more?, note}` (ADR-030 Amendment A1 / [#5473](https://github.com/kuhlman-labs/fishhawk/issues/5473), `onboard.go` `hostDispatchBudgetRungFrom`): the **sixth LOCALLY-computed rung**, a sibling of `report`. It reads the host dispatcher's status.json and lists the runs a blocking periodic budget holds. It renders the doctor's one `doctorHostDispatchProbe` read, which `host_label`'s dispatcher check shares (#5592), and probes the state-dir ladder (`FISHHAWK_HOST_DISPATCH_STATE_DIR` alone when set, else the cwd rung, then TMPDIR) with NO run read, so no run's working_dir rung is consulted. `status` is `not_applicable` (reason `not_local_stdio_process` or `run_bound_token`, decided before any file read, under the same host-local gating as `credential`), `absent` (no status file on the ladder), `unverified` (unreadable or stale), `ok` (no `budget_blocked` refusal) or `blocked`. On `blocked`, `refusals` carries at most 8 `HostDispatcherStatus.BudgetRefusals()` entries `{run_id, stage_id, since, budget_source, detail}` (the rest counted in `more`), each string bounded by `boundHostDispatchText`; `budget_source` is parsed from the detail's `(budget_source <src>)` marker (`hostDispatchBudgetSourceOf`: the last marker wins, the value must be in the closed set, otherwise it is omitted). The note names the remedies by source: a `live_spec` verdict clears on the next tick after a default-branch `limit_usd` raise or `enforcement: advisory`; an `admission_spec` verdict clears only at rollover or for a new run with `budget_override`; a hand `fishhawk_dispatch_stage` is not budget-gated and spends past the limit. Pinned by `TestDoctor_HostDispatchBudgetRung` (`onboard_test.go`).
@@ -1518,7 +1560,7 @@ Restarting the MCP server (`scripts/dev reload`) while a detached stage is in fl
 
 ### Local concurrency slot waiter ([#3964](https://github.com/kuhlman-labs/fishhawk/issues/3964) / ADR-087)
 
-The host-dispatch marker is the slot-acquire point for local stage concurrency groups: by default every local `implement` stage is in group `local-implement:<host>` at limit 1 (a workflow-v2 stage `concurrency` block raises it with `{limit: N}`), except that an implement stage re-opened for an ADR-090 merge-candidate VERIFY-ONLY pass is admitted through `local-verify:<host>` at limit 1 (ADR-092 / [#4200](https://github.com/kuhlman-labs/fishhawk/issues/4200)). On top of that, every stage that reaches the marker's admission arm — plan, implement, acceptance, a verify pass, an agent review stage and any other agent-executed host-dispatched stage — holds one slot of the host capacity group `host:<host>:capacity` (ADR-094 D4 and Amendment A2, [#4241](https://github.com/kuhlman-labs/fishhawk/issues/4241)), and a declared concurrency block ADDS groups to these defaults. fishhawkd's own review rounds (ADR-094 D6, [#4242](https://github.com/kuhlman-labs/fishhawk/issues/4242)) run as daemon goroutines and hold no host capacity slot. The waiter below is group-agnostic (it re-POSTs the marker), so it serves every set.
+The host-dispatch marker is the slot-acquire point for local stage concurrency groups: by default every local `implement` stage is in group `local-implement:<host>` at limit 1 (a workflow-v2 stage `concurrency` block raises it with `{limit: N}`), except that an implement stage re-opened for an ADR-090 merge-candidate VERIFY-ONLY pass is admitted through `local-verify:<host>` at limit 1 (ADR-092 / [#4200](https://github.com/kuhlman-labs/fishhawk/issues/4200)). On top of that, every stage that reaches the marker's admission arm — plan, implement, acceptance, a verify pass, an agent review stage and any other agent-executed host-dispatched stage — holds one slot of the host capacity group `host:<host>:capacity` (ADR-094 D4 and Amendment A2, [#4241](https://github.com/kuhlman-labs/fishhawk/issues/4241)), and a declared concurrency block ADDS groups to these defaults. fishhawkd's own review rounds (ADR-094 D6, [#4242](https://github.com/kuhlman-labs/fishhawk/issues/4242)) run as daemon goroutines and hold no host capacity slot, and neither do specialist jobs ([#5618](https://github.com/kuhlman-labs/fishhawk/issues/5618)). The waiter below is group-agnostic (it re-POSTs the marker), so it serves every set.
 
 **Host capacity ([#4241](https://github.com/kuhlman-labs/fishhawk/issues/4241), `hostcapacity.go`; ADR-094 Amendment A5, [#5614](https://github.com/kuhlman-labs/fishhawk/issues/5614)).** `HostDispatchStageWithNonce` adds `{"capacity": n}` to the marker body only when `FISHHAWK_HOST_CAPACITY` is set to an integer in 1..64 (trimmed, parsed with `strconv.Atoi`, so `+2` is 2); unset sends nothing (byte-identical to an older client). The server validates n and then ignores it for admission: it sizes `host:<host>:capacity` from the dispatcher's FRESH heartbeat declaration for the run's account and this label, else fishhawkd's `--default-host-capacity`, else 3, and when n differs from that governing value the 200 carries `capacity_warning` and the queued 409 `details.capacity_warning` {`request_capacity`, `governing_capacity`, `source`}. The 409 details reach the client through `apiError.Details`; `HostDispatchResult` is a closed struct and drops the 200's `capacity_warning` (surfacing it is [#5615](https://github.com/kuhlman-labs/fishhawk/issues/5615)). Processes on one host label with different values therefore admit against the same governing limit. An invalid value (including set-but-empty) fails every marker closed in the client, before any request, so no stage is marked and no slot row is written. Resolution is lazy and once per process (`processHostCapacity`, a `sync.OnceValues` wired by `Config.internal` and `RunHostDispatcher`; a `config{}` literal carries no resolver and sends nothing). The stdio `fishhawk-mcp` refuses to start on an invalid value (`ValidateHostCapacityEnv` in `run`, after `--version`), and so does `fishhawk-mcp host-dispatch` (in `RunHostDispatcher`, before the state dir is created or locked). **fishhawkd's `/mcp` route reads the variable lazily**, so there an invalid value surfaces at marker time (fail closed, no spawn) and on `fishhawk_doctor`'s `host_capacity` rung as `source: invalid`, not at daemon startup. The capacity group admits by condition (a) only, not FIFO rule (b), and an earlier live waiter reserves a capacity slot only while it is capacity-bound: every other group of its set would admit it now (ADR-094 A4). A waiter blocked on `local-implement:<host>` or any other group reserves nothing, so capacity blocks only when holders plus earlier capacity-bound reservations reach the limit. Example: at capacity 3 with implement limit 2, two holding implements and any number of queued implements leave one capacity slot for a plan, acceptance or verify pass (`backend/internal/concurrency/README.md` § "Host capacity group"). The mirrored constants (`defaultHostCapacity`, `maxHostCapacity`, the key shape) are pinned to `concurrency` by `TestHostCapacityParity`. The server half (admission, FIFO except an operator-promoted waiter, derived holders, liveness) is `backend/internal/concurrency/README.md`; the read side (the `concurrency` block on `get_run_status`, `fishhawk_await_stage` holding through a queue) is `client.go`, `stage_wait.go` and `await_stage.go`. This section is the dispatch half (`concurrency_slot.go`, and each host-spawn verb's queued arm in `dispatch_stage.go`, `run_stage.go`, `drive_run.go` and `run_children.go`).
 
