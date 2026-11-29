@@ -87,14 +87,17 @@ scope (ADR-104 Q4). Mint the credential with
 `fishhawkd token issue --subject host-dispatcher/<host>`. The command takes it
 through the same `loadConfig` ladder as the server modes.
 
-**Entry points** (`host_dispatcher_loop.go`, five names pinned in
+**Entry points** (`host_dispatcher_loop.go`, six names pinned in
 `export_surface_test.go`): `HostDispatcherConfig`, `RunHostDispatcher`,
-`HostDispatcherStatus` (with `Stale` and `State`), `ReadHostDispatcherStatus` and
-`SetHostDispatcherPaused`. `backend/cmd/fishhawk-mcp/host_dispatch.go` routes
+`HostDispatcherStatus` (with `Stale` and `State`), `ReadHostDispatcherStatus`,
+`SetHostDispatcherPaused`, and the interval bound `HostDispatchMaxInterval`. `backend/cmd/fishhawk-mcp/host_dispatch.go` routes
 `fishhawk-mcp host-dispatch` to them before the transport flag parse. Its flags
 are `--allowed-roots` (falls back to `FISHHAWK_MCP_ALLOWED_ROOTS`; leaving both
-empty exits 2), `--interval` (default 30s; above 45s exits 2),
-`--max-in-flight` (default 2, ADR-104 Q6), `--per-tick-cap` (default 4),
+empty exits 2), `--interval` (default and maximum `HostDispatchMaxInterval`,
+30s, half the server's QueueTTL, ADR-104 A3 item 3; above it exits 2),
+`--max-in-flight` (an optional dispatcher share, ADR-104 A3 item 1: 0 or absent
+is no share, so the host's server-sized capacity bounds it; a negative value
+exits 2), `--per-tick-cap` (default 4; bounds NEW candidates only),
 `--daily-cap` (opt-in, no default: 0 or absent is no daily cap, ADR-104
 A1), `--state-dir` (default `FISHHAWK_HOST_DISPATCH_STATE_DIR` when set, else
 `$TMPDIR/fishhawk-host-dispatch`), `--stale-after`, `--runner-binary`,
@@ -103,7 +106,12 @@ stale` from `HostDispatcherStatus.State`; exit 0 when live or paused, 1 when
 absent, stale or failing; stale means the last tick, or a known last completed
 pass, is older than 3 intervals, a chosen default, or either is future-dated).
 SIGINT/SIGTERM lets the
-in-flight tick finish, then exits.
+in-flight tick finish, then exits. `RunHostDispatcher` also reads the host
+declaration (`resolveHostDeclaration`, `hostcapacity.go`):
+`FISHHAWK_HOST_CAPACITY` and `FISHHAWK_HOST_IMPLEMENT_LIMIT`, each an integer
+in 1..64 with the same parse rules, each declared only when set (an unset
+capacity is never the default 3). An invalid value of either refuses the start
+before the state dir is created or locked.
 The scripts/dev wiring and its operator documentation are
 [E88.3 / #4527](https://github.com/kuhlman-labs/fishhawk/issues/4527).
 
@@ -170,8 +178,8 @@ retries), unless the 503's `details.verify_pass_stage_ids` names the stage:
 the backend decides both exemptions before its budget read (approval condition
 D1), so an override-bound run and a verify-only pass spawn while the live read
 fails. A 400 from an older fishhawkd names the deploy remedy. Both codes are
-non-benign and set `CampaignRefused`, so the candidate counts against the
-per-tick cap and moves last. The `budget_blocked` detail
+non-benign and set `CampaignRefused`, so the candidate moves last and, when
+new, counts against the per-tick cap. The `budget_blocked` detail
 (`hdBudgetBlockedDetail`, each server field cut at 64 bytes by
 `hdBoundBudgetField`) leads with the budget and spend (`blocking <period>
 budget of workflow <id> is over its limit: spent $X of $Y in <start>..<end>
@@ -234,7 +242,7 @@ starts). A nil count (an older server) falls back to the started proxy, where
 no round reads settled. The round read is fail closed:
 `review_status_read_failed`. The hold sits after the campaign-link read, so a
 paused or held campaign refuses first, and before every reservation, act,
-marker and spawn; a round-held candidate counts against the per-tick cap.
+marker and spawn; a round-held new candidate counts against the per-tick cap.
 `fishhawk_drive_run` polls while held (it never stalls) and at its deadline
 returns the hold code and its `next_actions`.
 
@@ -257,14 +265,15 @@ pid, holder run and lock path, in that order, so the 300-byte detail bound
 (`hostDispatchTextMax`) cuts the path first; a holder run id that is not a
 canonical UUID is blanked to `unknown`. A probe that cannot decide refuses
 `lineage_lock_probe_failed`, fail closed. Both are deferrals: nothing is
-reserved, recorded, marked or spawned, the candidate counts against the
+reserved, recorded, marked or spawned, a new candidate counts against the
 per-tick cap and is deprioritised, and the stage spawns on the first tick that
 evaluates the run after the lock frees. The probe exec carries the spawn's
 scrubbed env (`hostDispatchRunnerEnv`), never the dispatcher bearer. Its
 timeout is 5s plus a 1s `WaitDelay` for a git grandchild holding the pipes, so
-with the per-tick cap counting every probed candidate a tick spends at most
-per-tick cap × 6s on hung probes (24s at the default cap of 4), well under the
-60s QueueTTL a queued stage's re-POST must beat. The status overlay
+new candidates spend at most per-tick cap × 6s on hung probes per tick (24s at
+the default cap of 4). The per-tick cap bounds NEW candidates only: refreshes
+of this process's queued runs are uncharged (ADR-104 A3 item 3), so a probe a
+refresh reaches adds to that figure, and nothing bounds a tick's duration. The status overlay
 reads `lineage_lock_held` as waiting for 15 minutes
 (`hostDispatchLineageLockStuckAfter`), then as refusing (the holder may be
 wedged). Accepted risks:
@@ -282,9 +291,11 @@ wedged). Accepted risks:
   itself, which `evaluate` already proved non-terminal.
 - A stale lockfile whose pid the OS reused reads held, as it does for the
   runner's own acquire; the overlay escalates it after 15 minutes.
-- `--per-tick-cap` has no upper limit. The probe bound stays well under the
-  60s QueueTTL only for a cap of 8 or less (48s); at 10 or more, serial hung
-  probes can outlast a queued stage's re-POST window.
+- `--per-tick-cap` has no upper limit, and it bounds NEW candidates only;
+  refreshes are uncharged (ADR-104 A3). Serial hung probes cost 6s each, so a
+  high cap or many queued refreshes reaching hung probes can make a tick
+  outlast a queued stage's re-POST window: the 30s interval bound does not
+  bound a tick's duration.
 - The probe trusts the lockfile's contents, as `acquireLineageLock` does. A
   process that can write `<git-common-dir>/fishhawk-worktrees/` can plant
   `run-<root>.lock` with a live pid (pid 1 reads alive) and defer the lineage's
@@ -308,8 +319,8 @@ an operator set `--daily-cap`), `ledger_write_failed`, `record_act_failed`, `con
 `host_memory_pressure`, `marker_not_transitioned`, `spawn_failed`, and the
 server's own code for any other marker refusal (for example
 `dependency_not_satisfied`, `wave_not_integrated`, `campaign_dispatch_held`). Per tick:
-`cap_reached:per_tick`, `ledger_read_failed`, `list_runs_failed`,
-`state_dir_lock_lost`. The status file records the latest one that is not a
+`cap_reached:per_tick`, `ledger_read_failed`, `declaration_unacknowledged`,
+`list_runs_failed`, `state_dir_lock_lost`. The status file records the latest one that is not a
 routine skip.
 
 **Status file** (`<state-dir>/status.json`, `HostDispatcherStatus`). Besides
@@ -327,7 +338,7 @@ is never a per-run entry. `last_complete_tick_at` is stamped only after a tick
 finishes its candidate pass (a per-tick-cap or memory-pressure break still
 counts). `last_tick_failure` (`{code, at}`) is set by every non-paused early
 return (`state_dir_lock_lost`, `ledger_read_failed`, `ledger_write_failed`,
-`list_runs_failed`) and reset at each tick start; a paused tick records none.
+`declaration_unacknowledged`, `list_runs_failed`) and reset at each tick start; a paused tick records none.
 `HostDispatcherStatus.State(now)` reads, in order: `stale` when the last tick
 (`last_tick_at`) is older than 3 intervals (liveness), or when `last_tick_at` or
 `last_complete_tick_at` is more than 60s ahead of the reader's clock
@@ -367,6 +378,28 @@ subject and the account from the token, so the body names neither.
   string, because every 5xx carries a fresh per-request `error_ref`. A 200
   whose `dropped_refusals` is non-zero is logged once per distinct count: the
   server dropped those entries as off-grammar and reads their runs as `live`.
+- *Declaration and startup gate (ADR-104 Amendment A3 item 2,
+  [#5616](https://github.com/kuhlman-labs/fishhawk/issues/5616)).* The snapshot
+  carries `host_capacity` and `host_implement_limit` from the resolved
+  declaration, each omitted when unset. A dispatcher that declares either
+  field publishes a heartbeat SYNCHRONOUSLY in its tick, after the ledger
+  persist and before the candidate list, bounded by the 5s timeout and
+  serialised with the publisher by `pubMu` (lock order: the tick's lock, then
+  `pubMu`; the publisher never takes the tick's lock). Until one
+  acknowledgement retained the declaration, the tick lists no candidates,
+  POSTs no marker, fails `declaration_unacknowledged`, and logs "markers held
+  until the host declaration is acknowledged" once. A retained acknowledgement
+  is strict (`heartbeatRetainedDeclaration`): HTTP 200 exactly, a decodable
+  body, a non-empty `host_label` echo, and an empty `dropped_declaration`. A
+  202, an empty object, a missing echo, a 400 from a pre-A5 server, a 5xx and a
+  timeout all keep the gate closed. The gate (`declarationGateClosed`, the one
+  reading of declaration-configured and not-acknowledged) latches open and
+  never re-closes; later failures follow A5's freshness and fallback rules. An
+  undeclared dispatcher is never gated. A 200 whose `dropped_declaration` is
+  non-empty is logged once per distinct value, bounded by
+  `hostdispatcher.BoundText`. Because `run`'s first tick is immediate, the
+  first heartbeat, and its token-label check below, precede the first
+  candidate pass.
 - *Token-label mismatch (ADR-094 Amendment A5).* The 200 echoes `host_label`,
   the label the server stored the row under (the token subject's). When it is
   non-empty and differs from this loop's resolved host label, the loop logs ONE
@@ -588,11 +621,16 @@ pass without a `host_memory_pressure` stop and while ranks 0 and 1 (queue
 episodes and never-refused runs) leave budget. A run held once and admissible
 again is therefore reached even while older runs stay held (#5246). The rotation
 state is in-memory and resets on restart, like the deprioritised set. Finally it
-evaluates candidates until the per-tick cap of candidates that reached the
+evaluates candidates until the per-tick cap of NEW candidates that reached the
 campaign-link read is spent. A candidate the implement review round holds
 (#5298) or the lineage-lock hold refuses (#5485) is refused after that read and
-counts too. That cap therefore bounds the campaign-link reads, the
-lineage-lock probes and the marker POSTs per tick.
+counts too. A refresh, a run this process recorded as queued, is never charged
+(ADR-104 A3 item 3): its re-POST keeps its FIFO position, and the queue-episode
+rank sorts every refresh before every new candidate, so the cap's stop never
+strands one. The memory-pressure stop and every gate check (pause, share, daily
+cap) still apply to refreshes. A restarted loop has no in-process queue record,
+so every candidate is new for one tick. The cap therefore bounds the NEW
+candidates' campaign-link reads, lineage-lock probes and marker POSTs per tick.
 The daily count is always persisted and rolls over at 00:00:00Z, so a restart
 does not reset it. The status file and `--status` report it as `spawns_today`;
 it is enforced only when `--daily-cap` is set. `daily_cap=N` (status file field
@@ -601,7 +639,11 @@ it is enforced only when `--daily-cap` is set. `daily_cap=N` (status file field
 **Queue fairness (forgone FIFO).** A re-POST within the server's 60s QueueTTL
 keeps the queue row's `enqueued_at` (`backend/internal/concurrency/README.md`
 "Admit, step by step"; ADR-094, amended by ADR-100 and ADR-115), which is why
-`--interval` is capped at 45s. Sometimes a tick cannot re-POST a queued stage:
+`--interval` is capped at `HostDispatchMaxInterval`, QueueTTL/2 (30s, ADR-104
+A3 item 3), and refreshes are exempt from the per-tick cap. The bound is on the
+interval, not a guaranteed re-post period: a slow tick can still let a row
+lapse. `hostDispatchQueueTTL` mirrors `concurrency.QueueTTL` so the package
+needs no store import; `TestQueueTTLParity` pins it. Sometimes a tick cannot re-POST a queued stage:
 the dispatcher is paused, a cap is reached, the campaign is not running, the
 budget is spent, or the dispatcher is down. The row then goes stale, and the
 stage re-enters at the tail on its next POST. The dispatcher deliberately gives

@@ -2094,13 +2094,19 @@ The subject must be `host-dispatcher/<resolved host label>`: the label the
 dispatcher's markers send, resolved as `FISHHAWK_HOST_LABEL`, else the
 persisted per-machine host id, else the hostname
 (`backend/internal/mcpserver/README.md`). The server stores the heartbeat under
-the token's label and matches its capacity declaration to the marker's label
-exactly (ADR-094 Amendment A5), so a token minted under another label never
-governs this host's `host:<label>:*` groups. The heartbeat response echoes the
-token's label, and `fishhawk-mcp host-dispatch` logs one warning at start-up
-when it differs from the resolved label, naming both and the remedy: re-mint
-with `--subject host-dispatcher/<resolved label>`, or align
-`FISHHAWK_HOST_LABEL`. It is a warning, not a refusal.
+the token's label and matches its host declaration (`host_capacity` and
+`host_implement_limit`, below) to the marker's label exactly (ADR-094
+Amendment A5), so a token minted under another label never governs this host's
+`host:<label>:*` groups: this host's capacity falls back to fishhawkd's default
+and no `FISHHAWK_HOST_IMPLEMENT_LIMIT` ceiling applies to it. The heartbeat
+response echoes the token's label, and `fishhawk-mcp host-dispatch` logs one
+warning when it differs from the resolved label, naming both and the remedy:
+re-mint with `--subject host-dispatcher/<resolved label>`, or align
+`FISHHAWK_HOST_LABEL`. With a declaration configured, the first heartbeat is
+published before the first candidate pass (the startup prerequisite below), so
+the warning is logged at start-up, before any marker. It is a warning, not a
+refusal. Re-mint an existing token whose subject is not the resolved label
+before relying on the declaration.
 
 #### Starting it (`up`)
 
@@ -2115,7 +2121,8 @@ banner, which stays last. In order:
 | `FISHHAWK_DEV_HOST_DISPATCH_TOKEN` unset | one line naming the variable and the `token issue` command; the operator token is NEVER substituted |
 | `bin/fishhawk-mcp` not executable | one line saying to run `scripts/dev reload` |
 | an invalid `FISHHAWK_HOST_DISPATCH_*` sizing value (below) | one line naming the variable, the flag and the remedy; nothing is started and the state dir is untouched. On a reload the dispatcher already stopped stays stopped until the value is fixed and a reload runs again |
-| the process exits during the readiness window | one line plus the last 15 lines of `logs/host-dispatch.log`; the pid file is removed |
+| `FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT` unset and no `.fishhawk/cache/host-dispatch-share-default-notice` | one `notice:` line saying the share default changed from 2 to unset (ADR-104 A3) and that an operator who wants headroom for interactive sessions sets the share explicitly; the marker is then created, so the next `up` prints none. Start-up continues |
+| the process exits during the readiness window (for example an invalid `FISHHAWK_HOST_CAPACITY` or `FISHHAWK_HOST_IMPLEMENT_LIMIT`) | one line plus the last 15 lines of `logs/host-dispatch.log`; the pid file is removed |
 | alive, `status.json` names the spawned pid | `host dispatcher started (pid N) — logs: …; status: bin/fishhawk-mcp host-dispatch --status --state-dir …` (`with <flags>` follows the pid when sizing flags were passed) |
 | alive, no matching `status.json` after 10 s (50 polls of 0.2 s) | a warning naming the `--status` command; the pid file is kept |
 
@@ -2130,13 +2137,15 @@ What it runs:
 - **Command.** `bin/fishhawk-mcp host-dispatch --allowed-roots <roots>
   --state-dir <checkout>/.fishhawk/cache/host-dispatch`. `<roots>` is
   `FISHHAWK_MCP_ALLOWED_ROOTS` when set, else the checkout root (the
-  `working_dir` local runs bind). `--interval` keeps its 30s default. The
-  three sizing flags are passed only when their variable is set (#5530):
+  `working_dir` local runs bind). `--interval` keeps its 30s default, which
+  is also its upper bound: `QueueTTL / 2` (`mcpserver.HostDispatchMaxInterval`,
+  ADR-104 A3 item 3). The three sizing flags are passed only when their
+  variable is set (#5530):
 
   | Variable | Flag | Unset |
   |---|---|---|
-  | `FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT` | `--max-in-flight` | `2` |
-  | `FISHHAWK_HOST_DISPATCH_PER_TICK_CAP` | `--per-tick-cap` | `4` |
+  | `FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT` | `--max-in-flight` | no dispatcher share: the host's governing capacity bounds it (ADR-104 A3 item 1; the default was `2`) |
+  | `FISHHAWK_HOST_DISPATCH_PER_TICK_CAP` | `--per-tick-cap` | `4`, counting new candidates only (ADR-104 A3 item 3) |
   | `FISHHAWK_HOST_DISPATCH_DAILY_CAP` | `--daily-cap` | no daily cap (ADR-104 A1) |
 
   Set them in the shell or `.env`. `.env` is sourced after the shell, so its
@@ -2144,30 +2153,82 @@ What it runs:
   from 1 to 999999 with no sign, whitespace or leading zero. The upper bound is
   a deliberate limit. Leading zeros are refused because Go's flag parser reads
   base prefixes (`010` would mean 8). `0` is refused too: unset
+  `FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT` for no share and
   `FISHHAWK_HOST_DISPATCH_DAILY_CAP` for no daily cap. A change takes effect at
   the next reload; a running dispatcher keeps its argv. `scripts/dev` consumes
   these variables and does not pass them into the dispatcher's environment.
 
-  `FISHHAWK_HOST_CAPACITY` (1 to 64, default 3) is the related limit. Every
-  dispatched stage holds a `host:<host>:capacity` slot, so keep
-  `FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT` at or below it. A higher in-flight
-  limit only queues stages (`concurrency_slot_queued`). Raising the capacity
-  without raising the in-flight limit leaves the dispatcher the bottleneck.
+  **The share.** `FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT` is an optional
+  dispatcher share (ADR-104 A3 item 1). Unset, the default, every stage the
+  dispatcher spawns holds one `host:<host>:capacity` slot, so the host's
+  governing capacity (below) bounds it. Set, it bounds the stages in the
+  dispatcher's own ledger, dispatched or running, and is checked before the
+  marker POST: at its share the dispatcher POSTs no marker
+  (`cap_reached:max_in_flight`), so it creates no queue row and reserves no
+  slot. Set it below the capacity to keep headroom for interactive sessions; a
+  share at or above it adds no tighter bound (retained ledger entries can
+  still make it bind). The default was `2` before ADR-104 A3, so while the
+  share is unset, the first `up` prints a one-time notice of the change and
+  creates `.fishhawk/cache/host-dispatch-share-default-notice`
+  (`_host_dispatch_share_notice`). A dev-clean that removes `.fishhawk/cache`
+  shows it once more; an explicit share never prints it.
 
-  The server, not the request, governs that limit (ADR-094 Amendment A5): a
+  **The per-tick cap.** `--per-tick-cap` bounds only NEW candidates in one
+  tick, those this dispatcher process has not recorded as queued. A re-POST
+  that refreshes a stage it already holds queued (`concurrency_slot_queued`)
+  does not spend the cap, so a refresh keeps the stage's FIFO position whatever
+  the cap's value, and an admitted refresh spawns without spending it. Pause,
+  the share and the daily cap still apply to refreshes. After a restart every
+  candidate is new for one tick.
+
+  `FISHHAWK_HOST_CAPACITY` (1 to 64, default 3) is the host's capacity. The
+  server, not the request, governs that limit (ADR-094 Amendment A5): a
   valid `host_capacity` in the dispatcher's fresh heartbeat for this label and
   account, else fishhawkd's `FISHHAWKD_DEFAULT_HOST_CAPACITY` /
   `--default-host-capacity`, else 3. A marker's own `capacity` is validated and
-  ignored. The dispatcher does not send the declaration yet (ADR-104 A3 is a
-  later change), so on the local stack the fishhawkd default governs
-  today. `cmd_up` exports `FISHHAWKD_DEFAULT_HOST_CAPACITY` into the fishhawkd
-  spawn's environment (`_fishhawkd_default_host_capacity`): an
+  ignored. The dispatcher's heartbeat declares `FISHHAWK_HOST_CAPACITY` as
+  `host_capacity` (ADR-104 A3 item 2), so on the local stack that declaration
+  governs while the heartbeat is fresh, and the fishhawkd default, fed from the
+  same value, governs otherwise. `cmd_up` exports
+  `FISHHAWKD_DEFAULT_HOST_CAPACITY` into the fishhawkd spawn's environment
+  (`_fishhawkd_default_host_capacity`): an
   explicit `FISHHAWKD_DEFAULT_HOST_CAPACITY` when set, else
   `FISHHAWK_HOST_CAPACITY` when set, else nothing. One `.env` value thus sizes
   both the dispatcher and the server's fallback. It is an environment
   variable, never a flag, so a reverted fishhawkd binary still boots. An
   invalid value refuses fishhawkd start-up, naming the knob. scripts/test-dev
   pins the three arms (HC1-HC3) and the no-flag rule (HC4).
+
+  `FISHHAWK_HOST_IMPLEMENT_LIMIT` (1 to 64, optional) is the host's ceiling on
+  its `local-implement:<host>` group. The heartbeat declares it as
+  `host_implement_limit` (ADR-104 A3 item 2), and the server caps the group at
+  min(spec value, declared), never raising it
+  (`backend/internal/concurrency/README.md`). Unset, the field is omitted and
+  declares nothing, so the workflow's spec value governs; each field governs
+  independently. It has the `FISHHAWK_HOST_CAPACITY` parse rules: an invalid
+  value (outside 1 to 64, or not a whole number) makes the dispatcher exit at
+  start, and an empty `.env` value is not carried, so it reads as unset. No
+  runner and no stdio `fishhawk-mcp` reads it.
+
+  **Startup prerequisite (ADR-104 A3 item 2).** With either
+  `FISHHAWK_HOST_CAPACITY` or `FISHHAWK_HOST_IMPLEMENT_LIMIT` set, the
+  dispatcher's first tick publishes its heartbeat synchronously before its
+  first candidate pass, waiting up to the 5 s heartbeat timeout, and it POSTs
+  no marker until one acknowledgement has retained its declaration: an HTTP
+  200 with a decodable body, a non-empty server-echoed `host_label`, and no
+  `dropped_declaration` for a configured field. Until then each tick lists no
+  runs, POSTs no marker and spawns nothing, still writes `status.json`, and
+  retries the heartbeat; `--status` shows the tick failure
+  `declaration_unacknowledged`, and the log says `markers held until the host
+  declaration is acknowledged` once per episode. A `dropped_declaration` in a
+  response is logged once per distinct value. A fishhawkd older than ADR-094
+  A5 refuses the new fields with a 400, so the dispatcher spawns nothing until
+  fishhawkd is updated; on the local stack a reload rebuilds both. After the
+  first retained acknowledgement a later heartbeat failure does not close the
+  gate again, and ADR-094 A5's freshness and fallback rules apply. With
+  neither variable set there is no prerequisite. The identity proof's 10 s
+  window covers the synchronous heartbeat; a hung fishhawkd makes `up` print
+  the `--status` warning row instead of failing.
 
   A session's stdio `fishhawk-mcp` must send the same label, and should send
   the same capacity so its markers carry no `capacity_warning`. Under
@@ -2202,15 +2263,16 @@ What it runs:
     `CLAUDE_CONFIG_DIR`, `CODEX_HOME`. The acceptance synthetic HOME needs an
     env-carried model credential (`runner/README.md`), so without these the
     credential isolation would degrade on this path only;
-  - `FISHHAWK_HOST_CAPACITY`: the dispatcher's markers still send it as
+  - `FISHHAWK_HOST_CAPACITY` and `FISHHAWK_HOST_IMPLEMENT_LIMIT`: the
+    dispatcher's heartbeat declares them as `host_capacity` and
+    `host_implement_limit` (ADR-104 A3 item 2), and that declaration sizes the
+    host while it is fresh; whenever no fresh capacity declaration exists,
+    fishhawkd's `FISHHAWKD_DEFAULT_HOST_CAPACITY`, fed from the same `.env`
+    value, governs. The dispatcher's markers still send the capacity as
     `capacity` (ADR-094 D4, #4241), but the server validates and ignores that
-    value (ADR-094 A5). Once the dispatcher declares it in its heartbeat
-    (ADR-104 A3, a later change), that declaration sizes the host; until then,
-    and whenever no fresh declaration exists, fishhawkd's
-    `FISHHAWKD_DEFAULT_HOST_CAPACITY`, fed from the same `.env` value, governs.
-    No runner reads it. An
-    invalid value makes the dispatcher exit at start (the exit-at-start row
-    above). An empty value is not carried, like every allowlisted name;
+    value (ADR-094 A5). No runner reads either. An invalid value makes the
+    dispatcher exit at start (the exit-at-start row above). An empty value is
+    not carried, like every allowlisted name;
   - the other documented runner variables: `FISHHAWK_HOST_LABEL`,
     `FISHHAWK_RUNNER_BIN`, `FISHHAWK_AGENT_BIN`, `FISHHAWK_CODEX_BIN`,
     `FISHHAWK_DEPLOYMENT_PROFILE`, the `FISHHAWK_ACCEPTANCE_PREVIEW_*` and
