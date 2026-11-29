@@ -142,7 +142,7 @@ The per-forge board capability matrix ADR-064 requires lives in ONE referenceabl
 | 2 | **Not approved** (AC2) | `rejected` / `amended` / no-decision / an unrecognized verdict are recorded skipped and never dispatched | `TestApplyGrooming_RejectedAndAmendedEntriesAreNotApplied`, `..._UnrecognizedVerdictIsNotAnApproval` |
 | 3 | **Report mode** (inherited #2236 AC7) | A `report`-mode class SURFACES its proposal and acts on nothing. Surfacing is BOTH sides: it still performs the pre-dispatch READ so `Before` carries the current value next to the proposed `After`, and the resolved item ref is recorded even when resolution itself ended in a skip. Checked **BEFORE** any gate-approval check — see below. It never parks: `ApplyGrooming` has no awaiting-decision return path | `TestApplyGrooming_ReportModeSurfacesAndDoesNotAct`, `..._ReportModeSurfacesBeforeDespiteAReadFailure`, `..._SurfacedRecordNamesItsSubjectWhenResolutionSkips`, the report-mode row of `..._EveryMutationIsAudited`, and the `report+gate-approved` rows of the destructive table |
 | 4 | **Destructive authorization** (AC5) | `close_duplicate` / `close_not_planned` / `icebox` dispatch only under mode `auto` + an approved entry, or an explicit per-entry `GateApproved`. An absent or unrecognized class mode resolves to `gated` | `TestApplyGrooming_DestructiveKindRequiresAutoOrGateApproval` (table over both destructive kinds) |
-| 5 | **Idempotence** (AC7) | Every OBSERVABLE candidate is diffed against current state read through `WorkItemReader` before dispatch; an already-satisfied proposal is skipped `already_applied`. A reader degradation fails the candidate CLOSED — never a blind dispatch. **One evidence-gated exception (#2810)**: a candidate the partial-write ledger proves this system half-wrote dispatches to finish step two — see "Convergence after a partial write" | `TestApplyGrooming_ReApplyingAnAppliedReportIsANoOp`, `..._ReaderUnavailableFailsCandidateClosed`, `..._NilReaderFailsObservableCandidatesClosed`, `..._MarkerObservationMatchesTheProviderParse`, `..._SecondDependencyEdgeIsSettledByTheProviderSkip` |
+| 5 | **Idempotence** (AC7) | Every OBSERVABLE candidate is diffed against current state read through `WorkItemReader` before dispatch; an already-satisfied proposal is skipped `already_applied`. A reader degradation fails the candidate CLOSED — never a blind dispatch. **One evidence-gated exception (#2810)**: a candidate the partial-write ledger proves this system half-wrote dispatches to finish step two — see "Convergence after a partial write" | `TestApplyGrooming_ReApplyingAnAppliedReportIsANoOp`, `..._ReaderUnavailableFailsCandidateClosed`, `..._NilReaderFailsObservableCandidatesClosed`, `..._MarkerObservationMatchesTheProviderParse`, `..._SecondDependencyEdgeIsSettledByTheProviderSkip`, and for the #5454 epic_link evidence `github.TestApplyGrooming_EpicLinkEdgeLandedThen502ConvergesOnNextGroom`, `..._EpicLinkBranch4EdgeLandedThen502SettlesOnNextGroom`, `..._EpicLink502BeforeLandingRecordsNoEvidence`, `..._EpicLinkConfirmReadFailureRecordsNoEvidence`, `..._EpicLinkDeterministicLinkErrorIsNotConfirmed`, `..._EpicLinkConfirmReadNamingAnotherParentRecordsNoEvidence`, `..._EpicLinkParentLookupFailureRecordsNoEvidence` |
 | 6 | **Manual placement** (AC6) | A board move whose card sits outside the expected source set is left alone — the same never-fight-the-human courtesy `Transitioner` honors. **Icebox is routed through it** | `TestApplyGrooming_ManualBoardPlacementIsPreserved` (paired refuse/dispatch cases for `board_place` AND `icebox`) |
 | 7 | **Audit** (AC3) | One record per SETTLED candidate — applied, failed AND skipped — written immediately so a mid-run failure leaves everything before it audited; a sink error is collected and surfaced as `*GroomingAuditError` AFTER the loop | `TestApplyGrooming_EveryMutationIsAudited`, `..._AuditSinkErrorSurfacesAfterLoop`, `..._SummarySinkErrorSurfaces` |
 | 8 | **Delegation tier** (#2855) | A hygiene `label_set` proposing a label in the `autonomy:` DELEGATION-TIER namespace — the label deciding whether an agent may drive the item AT ALL — dispatches ONLY under an explicit per-entry `GateApproved`. Unlike rule 4 it does **NOT** accept mode `auto`: auto is exactly the authority this repository grants `hygiene`, and a tier write is exactly what that authority must not extend to. The refusal is an AUDITED skip (`delegation_tier_not_authorized`) carrying every proposed label on `After`, so the suggestion stays visible and the entry resurfaces. LADDER POSITION: between rule 4 and the pre-dispatch read — AFTER rule 3 so report mode still short-circuits first, BEFORE the resolution-skip return so a resolution skip cannot mask it | `TestGroomingApply_DelegationTierLabelRefusedUnderModeAuto`, `..._DelegationTierLabelAppliedUnderPerEntryGateApproval`, `..._DelegationTierRefusalIsCaseInsensitive`, `..._ReportModeBeatsDelegationTierRefusal` (the ungranted sub-case discriminates the AFTER-rule-3 half of the POSITION), `..._DelegationTierRefusalBeatsResolutionSkip` (the BEFORE-the-resolution-skip half — a tier proposal on an unresolvable ref must report the tier reason, not `item_ref_unresolvable`; its non-tier sub-case is the fixture control), `..._NonDelegationLabelsUnaffected` (narrowness control), `..._DelegationTierRefusalLeavesBaselineUnaffected`, `TestLabelsSetDelegationTier`, and the cross-boundary `server.TestApproveGroomStage_DelegationTierLabelNotApplied` |
@@ -184,7 +184,7 @@ The label rule is deliberately **stricter than the forge** — GitHub accepts `g
 
 **Bounded transient re-settle (#5225).** A transient forge failure on a write no longer needs a hand-apply. A provider MAY mark a failure transient with `MarkGroomingTransient` (sentinel `ErrGroomingTransient`; `IsGroomingTransient` tests for it; the mark's `Error()` is the cause's text unchanged). Marking only NOMINATES the failure: `ApplyGrooming` re-settles a failed record only when `groomingRetryable` holds — failed, marked transient, NOT a `*PartialGroomingWriteError` (a partial write's ledger evidence is the next apply's resume path), and a kind for which `GroomingMutationKind.TransientRetrySafe` is true. Every re-settle re-enters the WHOLE containment ladder, fresh pre-dispatch read included, so a write that landed before its error settles `already_applied` and is never dispatched twice.
 
-- **The retry-safe kind set is exactly `depends_on_add`, `label_set`, `close_duplicate` and `close_not_planned`.** Each is ONE REST write that the idempotence re-read observes in full: the `Depends on:` body line, the label set, `state=closed` (the close's `state_reason` travels in the same PATCH). A close re-settle re-runs rule 4 with the same request, so it carries exactly the first dispatch's authority. Every other kind is excluded. `epic_link` writes `AddSubIssue` then a marker PATCH, and its re-read settles on the structural parent alone, so an edge that landed before a 502 would re-read `already_applied` with no `Parent epic:` marker ever written: the candidate stays `failed` instead. `board_place` and `icebox` write AddItem then a status write, and an AddItem that landed before a 5xx re-reads as an on-board card, which is then refused `manual_placement_preserved` or misread: not retried, a stated residual. `field_set`, `priority_set` and `rank_set` are unobservable. The GitHub provider applies the same kind gate before marking, so neither layer alone has to be right.
+- **The retry-safe kind set is exactly `depends_on_add`, `label_set`, `close_duplicate` and `close_not_planned`.** Each is ONE REST write that the idempotence re-read observes in full: the `Depends on:` body line, the label set, `state=closed` (the close's `state_reason` travels in the same PATCH). A close re-settle re-runs rule 4 with the same request, so it carries exactly the first dispatch's authority. Every other kind is excluded. `epic_link` writes `AddSubIssue` then a marker PATCH, and its re-read settles on the structural parent alone, so an edge that landed before a 502 would re-read `already_applied` with no `Parent epic:` marker ever written: the candidate stays `failed` in-apply instead, and converges on the NEXT apply through the #2810 ledger when the provider's confirm read proves the edge landed (#5454, see "The epic_link settle ladder"). `board_place` and `icebox` write AddItem then a status write, and an AddItem that landed before a 5xx re-reads as an on-board card, which is then refused `manual_placement_preserved` or misread: not retried, a stated residual. `field_set`, `priority_set` and `rank_set` are unobservable. The GitHub provider applies the same kind gate before marking, so neither layer alone has to be right.
 - **Policy.** `GroomingApplyRequest.RetryPolicy` (`*GroomingRetryPolicy{Retries, Backoff}`): nil means `GroomingTransientRetries` (2) re-settles waiting n×`GroomingTransientRetryBackoff` (1s, then 2s); `{Retries: 0}` disables it; a zero `Backoff` means no wait; a negative member clamps to 0. Tests outside the package zero the backoff through this seam (the server swaps `groomingApplyRetryPolicy`). The wait is a fixed schedule: Retry-After is NOT honoured, because the header does not survive githubclient's status classification. No 403 is ever retried, including the secondary-rate-limit 403 (see `github/README.md`).
 - **Per-apply cap (approval condition N1b).** Once `GroomingTransientRetryCandidateCap` (3) candidates in ONE apply have been re-settled and STILL failed transient, the forge is treated as down: every later candidate settles on its first error with no backoff, and a row that would have been re-settled carries `retry_suppressed: true`. A systemic outage therefore costs at most 3 × (1s + 2s) of backoff rather than draining the `max(3m, n×3s)` apply budget into `apply_budget_exhausted`. A candidate whose retry recovered does not count toward the cap.
 - **Audit.** Exactly ONE `grooming_mutation_applied` row per entry still lands, after the last attempt. A re-settled row carries `attempts` (the number of settles) and `first_error` (the first attempt's error text, recorded through the same path as `error`); a single-attempt row carries neither key (omitempty), so the `grooming_apply_completed` and single-attempt goldens are byte-identical and no summary field was added.
@@ -351,6 +351,10 @@ Two of the ten grooming mutation kinds are not a single forge write:
 | `board_place` | add the card to the project | set its Status column | on-board, column UNSET |
 | `epic_link` | add the sub-issue edge | stamp the `Parent epic: #N` body marker | linked, NO marker |
 
+A step-1 `epic_link` write whose RESPONSE was lost (`AddSubIssue` landed and then
+answered a 5xx, a 429 or a transport fault) leaves the SAME "linked, NO marker"
+shape, with step 2 never attempted. See "The epic_link settle ladder" below.
+
 Before #2810 neither shape converged. The board half-write was refused forever
 by the never-fight-the-human placement rule (which cannot distinguish our
 half-placed card from one a human boarded and left column-less); the epic
@@ -411,6 +415,65 @@ standing as its latest, EMITTING evidence a settled record should have erased.
 move of a card already on the board, so it has no partial-write shape to resume;
 the board arm requires an empty set precisely so an icebox move is never
 rerouted, and a test pins that with evidence present.
+
+### The epic_link settle ladder (#5454)
+
+An `epic_link` candidate settles through these steps, in order:
+
+1. **The core's pre-dispatch read.** `readGroomingObserved` sets
+   `ResolveParent`, so `Before` carries the structural parent (`Scalar`) and the
+   `Parent epic:` marker refs (`List`).
+2. **The resume arm.** When the structural parent matches the proposal **and**
+   no marker names it **and** the ledger names `epic_edge_added`, the candidate
+   dispatches the marker ONLY (`groomingResumeStep`).
+3. **Otherwise, a structural parent matching the proposal settles `skipped`
+   `already_applied`.** With no evidence this fails closed: a marker a human
+   removed is indistinguishable from one this system never wrote.
+4. **Otherwise the candidate dispatches** to the provider's five-branch ladder
+   (`github.groomingLinkEpic`, see the containment-rules bullet above).
+
+**Evidence producers.** `epic_edge_added` is recorded in three cases, all in the
+GitHub provider:
+
+- the marker PATCH failed after a landed edge (branch 5);
+- a resume PATCH failed (branch 2), which re-stamps the same step;
+- `AddSubIssue` itself failed AMBIGUOUSLY (a 5xx, a 429 or a transport fault
+  while the apply ctx is live, decided by `groomingErrorTransient`), and one
+  confirm `IssueParent` read straight after shows THE PROPOSED parent. The
+  error must come from the `AddSubIssue` call, never from `linkEpic`'s earlier
+  parent-node lookup. The candidate still records `failed`, with the original
+  link error, and is not re-settled in-apply (`epic_link` is not
+  `TransientRetrySafe`).
+
+**Cases that produce NO evidence, each a stated residual.** The next groom
+settles these `already_applied` with no marker written:
+
+- a deterministic link refusal (403/404/422, a GraphQL `errors` envelope) or an
+  expired apply ctx: no confirm read runs;
+- a failed confirm read (the double fault);
+- a confirm read showing no parent or ANOTHER parent;
+- a failed parent-node lookup: no `AddSubIssue` was issued, so an edge another
+  actor wrote is not this system's half-write;
+- a read-after-write race: the confirm read runs immediately, so an edge that
+  lands moments after the 502 or timeout is missed;
+- items already left edge-without-marker by failed rows written BEFORE #5454
+  carry no evidence and are NOT healed.
+
+**The two applies, when the confirm read proves the edge:**
+
+| body before apply 1 | apply 1 | apply 2 |
+|---|---|---|
+| no marker (branch 5) | `failed`, `steps_landed [epic_edge_added]`, no marker written | `applied`: the marker alone, no second `AddSubIssue` |
+| marker already naming the proposal (branch 4) | `failed`, `steps_landed [epic_edge_added]`; branch 4 has no second step | `skipped` `already_applied`: edge and matching marker, zero PATCHes |
+
+Pinned by `github/grooming_test.go`'s
+`TestApplyGrooming_EpicLinkEdgeLandedThen502ConvergesOnNextGroom` (the done-means),
+`..._EpicLinkBranch4EdgeLandedThen502SettlesOnNextGroom`, and one test per
+no-evidence mode: `..._EpicLink502BeforeLandingRecordsNoEvidence`,
+`..._EpicLinkConfirmReadFailureRecordsNoEvidence`,
+`..._EpicLinkDeterministicLinkErrorIsNotConfirmed`,
+`..._EpicLinkConfirmReadNamingAnotherParentRecordsNoEvidence` and
+`..._EpicLinkParentLookupFailureRecordsNoEvidence`.
 
 ### The resurfacing cost of a divergent-marker refusal
 
