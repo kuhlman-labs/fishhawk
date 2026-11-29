@@ -1,0 +1,885 @@
+package server
+
+// watch_status.go is the ADR-151 D3 watch status read (#5712):
+// GET /v0/repos/{owner}/{name}/watch-status. One response composes the
+// repository's running and paused campaigns, live runs and their stages,
+// concurrency groups, host-dispatcher heartbeats, the merge queue, pending
+// scope amendments and the stranded / dispatcher-blocked stages, so a watch
+// seat polls one route instead of fanning out over every source route.
+//
+// NO-WRITE CONTRACT. The read is side-effect free: it never reconciles,
+// refreshes, releases, transitions, pumps or appends. In particular it MUST
+// NOT call reconcileCampaignItemsOnRead, refreshCampaignDependenciesForStatus,
+// releaseCampaignHoldIfDue or campaignDispatchHoldForStatus (the campaign
+// status read's write-on-read helpers), nor any merge-queue pump, stage or
+// run transition, or audit-append method. The campaign hotfix hold is read
+// through CampaignRepo.GetDispatchHold directly, so a DUE hold is reported,
+// never released. TestWatchStatus_WritesNothing pins this.
+//
+// Visibility. Every listed row (campaign, item's linked run, live run, queue
+// entry, amendment, heartbeat) passes watchRowVisible(caller, row account),
+// enforceAccount's ownership predicate, and is dropped otherwise: the list
+// queries treat an empty AccountID filter as no constraint, so an untenanted
+// caller would otherwise read every tenant's rows. Every concurrency block
+// passes watchRedactConcurrency, so a holder outside this repository's
+// visible live runs is a count, never an id.
+//
+// Degrade. The campaign and run list reads fail the request (500). Every other
+// failed or unwired input is named in `unavailable` (read_failed or
+// unconfigured) and its derived section is OMITTED, never rendered empty; a
+// failed concurrency, heartbeat or dispatch-hold read therefore never yields a
+// stranded stage or a verify_not_dispatched phase.
+//
+// The section projections are pure and live in watch_status_sections.go.
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"sort"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/campaign"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/concurrency"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/dispatcherheartbeat"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/firstofficer"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/hostdispatcher"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/scopeamendment"
+)
+
+// scopeWatchStatusRuns and scopeWatchStatusAudit are the read's two required
+// token scopes: it names runs and stages (read:runs) and the decision sources
+// and other runs' amendments (read:audit, scopeGateViewRead).
+const (
+	scopeWatchStatusRuns  = "read:runs"
+	scopeWatchStatusAudit = scopeGateViewRead
+)
+
+// watchStatusCampaignLimit and watchStatusRunLimit bound each list read; a
+// list that fills its bound sets campaigns_truncated / runs_truncated.
+const (
+	watchStatusCampaignLimit = 50
+	watchStatusRunLimit      = 100
+)
+
+// watchStatusNow is the read's clock; a test seam.
+var watchStatusNow = func() time.Time { return time.Now().UTC() }
+
+// watchStatusResponse is the GET watch-status body. A pointer section is
+// omitted when its source is unavailable (named in Unavailable).
+type watchStatusResponse struct {
+	Repo               string                       `json:"repo"`
+	GeneratedAt        time.Time                    `json:"generated_at"`
+	Campaigns          []watchCampaign              `json:"campaigns"`
+	CampaignsTruncated bool                         `json:"campaigns_truncated"`
+	Runs               []watchRun                   `json:"runs"`
+	RunsTruncated      bool                         `json:"runs_truncated"`
+	ConcurrencyGroups  *[]watchConcurrencyGroup     `json:"concurrency_groups,omitempty"`
+	HostDispatchers    *[]watchHostDispatcher       `json:"host_dispatchers,omitempty"`
+	MergeQueue         *[]watchQueueBase            `json:"merge_queue,omitempty"`
+	PendingAmendments  *[]watchPendingAmendmentView `json:"pending_amendments,omitempty"`
+	*watchStrandedSection
+	Unavailable []watchUnavailable `json:"unavailable"`
+}
+
+// watchCampaign is one running or paused campaign. Items and Rollup are
+// omitted when the item read failed; DispatchHold is the hotfix hold, absent
+// with none.
+type watchCampaign struct {
+	Campaign          campaignResponse                  `json:"campaign"`
+	Items             *[]watchCampaignItem              `json:"items,omitempty"`
+	Rollup            *campaignRollupPayload            `json:"rollup,omitempty"`
+	DispatchHold      *dispatchHoldPayload              `json:"dispatch_hold,omitempty"`
+	PendingAmendments *campaignPendingAmendmentsPayload `json:"pending_amendments,omitempty"`
+}
+
+// watchCampaignItem is a campaign item with its plan_gate signal.
+type watchCampaignItem struct {
+	campaignItemResponse
+	PlanGate *watchPlanGate `json:"plan_gate,omitempty"`
+}
+
+// watchRun is one visible live run of the repository.
+type watchRun struct {
+	RunID        uuid.UUID               `json:"run_id"`
+	WorkflowID   string                  `json:"workflow_id"`
+	State        string                  `json:"state"`
+	RunnerKind   string                  `json:"runner_kind"`
+	AutoDispatch bool                    `json:"auto_dispatch"`
+	CreatedAt    time.Time               `json:"created_at"`
+	UpdatedAt    time.Time               `json:"updated_at"`
+	Stages       *[]watchStage           `json:"stages,omitempty"`
+	DispatchHold *runDispatchHoldPayload `json:"dispatch_hold,omitempty"`
+}
+
+// watchStage is one stage of a live run with its redacted concurrency block.
+type watchStage struct {
+	ID          uuid.UUID              `json:"id"`
+	Type        string                 `json:"type"`
+	State       string                 `json:"state"`
+	Sequence    int                    `json:"sequence"`
+	UpdatedAt   time.Time              `json:"updated_at"`
+	Concurrency *watchStageConcurrency `json:"concurrency,omitempty"`
+}
+
+// handleGetWatchStatus implements GET /v0/repos/{owner}/{name}/watch-status.
+//
+// Authorization, each refusal before any store read: anonymous 401
+// authentication_required; a run-bound token 403 run_token_forbidden; a
+// host-dispatcher subject or a first-officer seat 403
+// watch_status_subject_forbidden (the middleware route allow-list refuses the
+// dispatcher first, so that arm is defense in depth); a token missing
+// read:runs, then read:audit, 403 insufficient_scope naming it; a non-UUID
+// account 500; a repository the caller cannot see 403 repo_forbidden.
+func (s *Server) handleGetWatchStatus(w http.ResponseWriter, r *http.Request) {
+	id := IdentityFrom(r.Context())
+	if id.IsAnonymous() {
+		s.writeError(w, r, http.StatusUnauthorized, "authentication_required", "an authenticated token is required", nil)
+		return
+	}
+	if isRunBoundSubject(id.Subject) {
+		s.writeError(w, r, http.StatusForbidden, "run_token_forbidden",
+			"a run-bound agent token may not read the watch status; it names other runs, holds and amendments", nil)
+		return
+	}
+	if watchStatusSubjectRestricted(id.Subject) {
+		s.writeError(w, r, http.StatusForbidden, "watch_status_subject_forbidden",
+			"a host-dispatcher or first-officer seat subject may not read the watch status; use an operator token", nil)
+		return
+	}
+	if !s.requireWriteScope(w, r, scopeWatchStatusRuns) || !s.requireWriteScope(w, r, scopeWatchStatusAudit) {
+		return
+	}
+	if _, ok := s.callerAccountUUID(w, r); !ok {
+		return
+	}
+	repo := r.PathValue("owner") + "/" + r.PathValue("name")
+	if !s.enforceRepoVisibility(w, r, repo) {
+		return
+	}
+	if s.cfg.CampaignRepo == nil || s.cfg.RunRepo == nil {
+		s.writeError(w, r, http.StatusServiceUnavailable, "watch_status_unconfigured",
+			"the watch status read requires configured campaign and run repositories", nil)
+		return
+	}
+	resp, err := s.composeWatchStatus(r.Context(), id.AccountID, repo)
+	if err != nil {
+		s.cfg.Logger.Warn("watch status read failed", "repo", repo, "error", err.Error())
+		s.writeError(w, r, http.StatusInternalServerError, "internal_error", "read the watch status failed", nil)
+		return
+	}
+	s.writeJSON(w, r, http.StatusOK, resp)
+}
+
+// watchStatusSubjectRestricted is the in-handler subject refusal: a
+// host-dispatcher subject or a first-officer seat.
+func watchStatusSubjectRestricted(subject string) bool {
+	return hostdispatcher.IsSubject(subject) || firstofficer.IsSeatSubject(subject)
+}
+
+// watchComposer carries one read's shared state.
+type watchComposer struct {
+	s      *Server
+	ctx    context.Context
+	caller string
+	repo   string
+	now    time.Time
+	// runs and stages cache every read (visible or not).
+	runs   map[uuid.UUID]*run.Run
+	stages map[uuid.UUID][]*run.Stage
+	// local is the set of this repository's visible live run ids.
+	local    map[uuid.UUID]bool
+	loader   hostDispatcherHeartbeatLoader
+	unavail  []watchUnavailable
+	unavSeen map[watchUnavailable]bool
+}
+
+func (c *watchComposer) addUnavailable(u watchUnavailable) {
+	if c.unavSeen[u] {
+		return
+	}
+	c.unavSeen[u] = true
+	c.unavail = append(c.unavail, u)
+}
+
+// getRun reads a run once per call.
+func (c *watchComposer) getRun(id uuid.UUID) (*run.Run, error) {
+	if r, ok := c.runs[id]; ok {
+		return r, nil
+	}
+	r, err := c.s.cfg.RunRepo.GetRun(c.ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	c.runs[id] = r
+	return r, nil
+}
+
+// runVisible reads id and applies watchRowVisible; a read error is returned.
+func (c *watchComposer) runVisible(id uuid.UUID) (bool, error) {
+	r, err := c.getRun(id)
+	if err != nil {
+		return false, err
+	}
+	return watchRowVisible(c.caller, r.AccountID), nil
+}
+
+// listStages reads a run's stages once per call.
+func (c *watchComposer) listStages(id uuid.UUID) ([]*run.Stage, error) {
+	if st, ok := c.stages[id]; ok {
+		return st, nil
+	}
+	st, err := c.s.cfg.RunRepo.ListStagesForRun(c.ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	c.stages[id] = st
+	return st, nil
+}
+
+// composeWatchStatus reads every source; only the campaign and run list reads
+// return an error.
+func (s *Server) composeWatchStatus(ctx context.Context, caller, repo string) (*watchStatusResponse, error) {
+	c := &watchComposer{
+		s: s, ctx: ctx, caller: caller, repo: repo, now: watchStatusNow(),
+		runs: map[uuid.UUID]*run.Run{}, stages: map[uuid.UUID][]*run.Stage{}, local: map[uuid.UUID]bool{},
+		loader: s.hostDispatcherHeartbeatLoaderForStatus(ctx), unavSeen: map[watchUnavailable]bool{},
+	}
+	resp := &watchStatusResponse{Repo: repo, GeneratedAt: c.now, Campaigns: []watchCampaign{}, Runs: []watchRun{}}
+
+	// (3) Live runs first: they define the local set every redaction and
+	// refusal filter uses.
+	live, truncated, err := c.listLiveRuns()
+	if err != nil {
+		return nil, err
+	}
+	resp.RunsTruncated = truncated
+	for _, r := range live {
+		c.local[r.ID] = true
+	}
+
+	// (1)-(2) Campaigns and their items.
+	camps, truncated, err := c.listCampaigns()
+	if err != nil {
+		return nil, err
+	}
+	resp.CampaignsTruncated = truncated
+	for _, cp := range camps {
+		resp.Campaigns = append(resp.Campaigns, c.composeCampaign(cp))
+	}
+
+	// Per live run: stages, dispatch hold, latest hold clear.
+	type liveState struct {
+		run       *run.Run
+		stages    []*run.Stage
+		stagesOK  bool
+		hold      *runDispatchHoldPayload
+		holdClear time.Time
+	}
+	states := make([]*liveState, 0, len(live))
+	var strandedFailed []watchUnavailable
+	failHold := func(u watchUnavailable) {
+		c.addUnavailable(u)
+		strandedFailed = append(strandedFailed, u)
+	}
+	for _, r := range live {
+		ls := &liveState{run: r}
+		if st, err := c.listStages(r.ID); err != nil {
+			c.addUnavailable(watchUnavailable{Source: watchSourceRunStages, Reason: watchReasonReadFailed, RunID: r.ID.String()})
+		} else {
+			ls.stages, ls.stagesOK = st, true
+		}
+		if s.cfg.AuditRepo == nil {
+			failHold(watchUnavailableFor(watchSourceDispatchHold, errWatchSourceUnconfigured))
+		} else {
+			hold, err := s.resolveRunDispatchHold(ctx, r)
+			if err != nil {
+				failHold(watchUnavailable{Source: watchSourceDispatchHold, Reason: watchReasonReadFailed, RunID: r.ID.String()})
+			}
+			ls.hold = hold
+			clear, err := c.latestHoldClear(r)
+			if err != nil {
+				failHold(watchUnavailable{Source: watchSourceDispatchHold, Reason: watchReasonReadFailed, RunID: r.ID.String()})
+			}
+			ls.holdClear = clear
+		}
+		states = append(states, ls)
+	}
+
+	// (7a) Merge queue views (before the concurrency read, which needs the
+	// live entries' pass stages).
+	queue := c.readMergeQueue()
+
+	// (4) ONE concurrency read over every live run's stages and every live
+	// queue entry's pass stage.
+	var stageIDs []uuid.UUID
+	for _, ls := range states {
+		for _, st := range ls.stages {
+			if st != nil {
+				stageIDs = append(stageIDs, st.ID)
+			}
+		}
+	}
+	for _, q := range queue {
+		for _, p := range q.pass {
+			if p.stage != nil {
+				stageIDs = append(stageIDs, p.stage.ID)
+			}
+		}
+	}
+	var statuses map[uuid.UUID]concurrency.Status
+	var slotErr error
+	switch {
+	case s.cfg.Concurrency == nil:
+		slotErr = errWatchSourceUnconfigured
+	case len(stageIDs) == 0:
+		statuses = map[uuid.UUID]concurrency.Status{}
+	default:
+		statuses, slotErr = s.cfg.Concurrency.StatusForStages(ctx, stageIDs)
+		if slotErr != nil {
+			s.cfg.Logger.Warn("watch status: concurrency read failed", "repo", repo, "error", slotErr.Error())
+		}
+	}
+	if slotErr != nil {
+		u := watchUnavailableFor(watchSourceConcurrency, slotErr)
+		c.addUnavailable(u)
+		strandedFailed = append(strandedFailed, u)
+	}
+
+	// Runs, stages and redacted concurrency blocks.
+	var blocks []watchConcurrencyBlock
+	for _, ls := range states {
+		wr := watchRun{
+			RunID: ls.run.ID, WorkflowID: ls.run.WorkflowID, State: string(ls.run.State),
+			RunnerKind: string(ls.run.RunnerKind), AutoDispatch: ls.run.AutoDispatch,
+			CreatedAt: ls.run.CreatedAt, UpdatedAt: ls.run.UpdatedAt, DispatchHold: ls.hold,
+		}
+		if ls.stagesOK {
+			out := make([]watchStage, 0, len(ls.stages))
+			for _, st := range ls.stages {
+				if st == nil {
+					continue
+				}
+				ws := watchStage{ID: st.ID, Type: string(st.Type), State: string(st.State), Sequence: st.Sequence, UpdatedAt: st.UpdatedAt}
+				if slotErr == nil {
+					if status, ok := statuses[st.ID]; ok {
+						ws.Concurrency = watchRedactConcurrency(toStageConcurrency(status), c.local)
+						blocks = append(blocks, watchConcurrencyBlock{RunID: ls.run.ID, StageID: st.ID, Block: ws.Concurrency})
+					}
+				}
+				out = append(out, ws)
+			}
+			wr.Stages = &out
+		}
+		resp.Runs = append(resp.Runs, wr)
+	}
+	if slotErr == nil {
+		groups := watchConcurrencyGroups(blocks, c.local)
+		resp.ConcurrencyGroups = &groups
+	}
+
+	// (5) Heartbeats: the caller's own listing for host_dispatchers.
+	if c.loader == nil {
+		u := watchUnavailableFor(watchSourceHostDispatcherHeartbeats, errWatchSourceUnconfigured)
+		c.addUnavailable(u)
+		strandedFailed = append(strandedFailed, u)
+	} else if recs, err := c.loader(caller); err != nil {
+		u := watchUnavailableFor(watchSourceHostDispatcherHeartbeats, err)
+		c.addUnavailable(u)
+		strandedFailed = append(strandedFailed, u)
+	} else {
+		hd := watchHostDispatchers(caller, recs, c.local, c.now)
+		resp.HostDispatchers = &hd
+	}
+
+	// (7b) Merge queue overlay.
+	resp.MergeQueue = c.overlayMergeQueue(queue, statuses, slotErr)
+
+	// (8) Pending scope amendments on the visible live runs.
+	resp.PendingAmendments = c.pendingAmendments(live)
+
+	// (9) Stranded and dispatcher-blocked stages.
+	cands := make([]watchStrandedCandidate, 0, len(states))
+	for _, ls := range states {
+		if !ls.stagesOK {
+			continue
+		}
+		cand := watchStrandedCandidate{Run: ls.run, Stages: ls.stages, Hold: ls.hold,
+			LatestHoldClear: ls.holdClear, Now: c.now, Bound: watchStatusStrandedAfter}
+		if active := watchActiveStage(ls.stages); active != nil && slotErr == nil {
+			if st, ok := statuses[active.ID]; ok {
+				cand.Slot = &st
+			}
+		}
+		if c.loader != nil {
+			recs, err := c.loader(ls.run.AccountID)
+			if err != nil {
+				u := watchUnavailableFor(watchSourceHostDispatcherHeartbeats, err)
+				c.addUnavailable(u)
+				strandedFailed = append(strandedFailed, u)
+			}
+			cand.Records = watchRecordsForAccount(ls.run.AccountID, recs)
+		}
+		cands = append(cands, cand)
+	}
+	resp.watchStrandedSection, _ = watchStrandedStages(cands, strandedFailed)
+
+	resp.Unavailable = append(c.unavail, watchNotImplementedSources()...)
+	return resp, nil
+}
+
+// watchRecordsForAccount keeps the heartbeats in acct's partition (its own
+// and untenanted rows; untenanted rows only for an untenanted run), the
+// store's List contract re-applied, so another account's paused or capped
+// dispatcher never blocks or excludes this run's stage.
+func watchRecordsForAccount(acct string, recs []dispatcherheartbeat.Record) []dispatcherheartbeat.Record {
+	out := make([]dispatcherheartbeat.Record, 0, len(recs))
+	for _, rec := range recs {
+		if watchRowVisible(acct, rec.AccountID) {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+// listLiveRuns lists the repository's pending and running runs, filtered
+// through watchRowVisible, oldest first.
+func (c *watchComposer) listLiveRuns() ([]*run.Run, bool, error) {
+	var out []*run.Run
+	truncated := false
+	for _, state := range []run.State{run.StatePending, run.StateRunning} {
+		rows, err := c.s.cfg.RunRepo.ListRuns(c.ctx, run.ListRunsFilter{
+			Repo: c.repo, AccountID: c.caller, State: string(state), Limit: watchStatusRunLimit})
+		if err != nil {
+			return nil, false, err
+		}
+		if len(rows) >= watchStatusRunLimit {
+			truncated = true
+		}
+		for _, r := range rows {
+			c.runs[r.ID] = r
+			if r.Repo == c.repo && watchRowVisible(c.caller, r.AccountID) {
+				out = append(out, r)
+			}
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out, truncated, nil
+}
+
+// listCampaigns lists the repository's running and paused campaigns whose
+// owning account (GetCampaignAccountID) is visible. A lookup error fails
+// closed: the campaign is dropped and campaign_account is named unavailable.
+func (c *watchComposer) listCampaigns() ([]*campaign.Campaign, bool, error) {
+	var out []*campaign.Campaign
+	truncated := false
+	for _, state := range []campaign.State{campaign.StateRunning, campaign.StatePaused} {
+		rows, err := c.s.cfg.CampaignRepo.ListCampaigns(c.ctx, campaign.ListCampaignsFilter{
+			Repo: c.repo, State: string(state), AccountID: c.caller, Limit: watchStatusCampaignLimit})
+		if err != nil {
+			return nil, false, err
+		}
+		if len(rows) >= watchStatusCampaignLimit {
+			truncated = true
+		}
+		for _, cp := range rows {
+			if cp.Repo != c.repo {
+				continue
+			}
+			acct, err := c.s.cfg.CampaignRepo.GetCampaignAccountID(c.ctx, cp.ID)
+			if err != nil {
+				c.addUnavailable(watchUnavailable{Source: watchSourceCampaignAccount, Reason: watchReasonReadFailed,
+					Detail: "a campaign's owning account could not be read; it is omitted"})
+				continue
+			}
+			if watchRowVisible(c.caller, acct) {
+				out = append(out, cp)
+			}
+		}
+	}
+	return out, truncated, nil
+}
+
+// watchCampaignItems is the ONLY item read of the watch status. It is a
+// plain list: never the campaign status read's reconcile-on-read.
+func (s *Server) watchCampaignItems(ctx context.Context, c *campaign.Campaign) ([]*campaign.Item, error) {
+	return s.cfg.CampaignRepo.ListCampaignItemsForCampaign(ctx, c.ID)
+}
+
+// composeCampaign builds one campaign's section.
+func (c *watchComposer) composeCampaign(cp *campaign.Campaign) watchCampaign {
+	out := watchCampaign{Campaign: toCampaignResponse(cp)}
+	items, err := c.s.watchCampaignItems(c.ctx, cp)
+	if err != nil {
+		c.addUnavailable(watchUnavailable{Source: watchSourceCampaignItems, Reason: watchReasonReadFailed, CampaignID: cp.ID.String()})
+	} else {
+		out.Items, out.PendingAmendments = c.composeItems(cp, items)
+		roll := toCampaignRollupPayload(campaign.NextEligible(items))
+		out.Rollup = &roll
+	}
+	hold, err := c.s.cfg.CampaignRepo.GetDispatchHold(c.ctx, cp.ID)
+	switch {
+	case err != nil:
+		c.addUnavailable(watchUnavailable{Source: watchSourceDispatchHold, Reason: watchReasonReadFailed, CampaignID: cp.ID.String()})
+	case hold != nil:
+		ref := ""
+		for _, it := range items {
+			if it.ID == hold.HotfixItemID {
+				ref = it.IssueRef
+			}
+		}
+		out.DispatchHold = toDispatchHoldPayload(hold, ref)
+	}
+	return out
+}
+
+// composeItems builds the items, each with its awaiting block and plan_gate
+// for a VISIBLE linked run, and the campaign's pending amendments. A linked
+// run that is foreign or unreadable is dropped silently: the item keeps its
+// row but loses run_id, awaiting, plan_gate and pause_reason's run/stage ids.
+func (c *watchComposer) composeItems(cp *campaign.Campaign, items []*campaign.Item) (*[]watchCampaignItem, *campaignPendingAmendmentsPayload) {
+	visibleRun := make(map[uuid.UUID]*run.Run, len(items))
+	// K1: the amendment walk is seeded from COPIES whose foreign linked run
+	// is cleared, so a foreign run's amendments are never enumerated.
+	seeds := make([]*campaign.Item, 0, len(items))
+	for _, it := range items {
+		cp2 := *it
+		if it.RunID != nil {
+			if r, err := c.getRun(*it.RunID); err == nil && watchRowVisible(c.caller, r.AccountID) {
+				visibleRun[*it.RunID] = r
+			} else {
+				cp2.RunID = nil
+			}
+		}
+		seeds = append(seeds, &cp2)
+	}
+	pending := c.campaignPendingAmendments(cp, seeds)
+
+	out := make([]watchCampaignItem, 0, len(items))
+	for i, it := range items {
+		wi := watchCampaignItem{campaignItemResponse: toCampaignItemResponse(it)}
+		wi.PauseReason = c.visiblePauseReason(it.PauseReason, seeds[i].RunID != nil)
+		r := (*run.Run)(nil)
+		if it.RunID != nil {
+			r = visibleRun[*it.RunID]
+		}
+		if r == nil {
+			wi.RunID = nil
+			out = append(out, wi)
+			continue
+		}
+		wi.Awaiting = c.s.campaignItemAwaitingForStatus(c.ctx, cp, it, true, pending, c.loader)
+		if wi.Awaiting == nil && it.State == campaign.ItemStateRunning && !r.State.IsTerminal() {
+			c.addUnavailable(watchUnavailable{Source: watchSourceCampaignItemAwaiting, Reason: watchReasonNotDerived,
+				CampaignID: cp.ID.String(), ItemID: it.ID.String()})
+		}
+		if !it.State.IsTerminal() {
+			wi.PlanGate = c.itemPlanGate(r)
+		}
+		out = append(out, wi)
+	}
+	return &out, pending
+}
+
+// visiblePauseReason copies pr, dropping its run and stage ids when the
+// item's linked run was dropped or the run it names is not visible (K3).
+func (c *watchComposer) visiblePauseReason(pr *campaign.PauseReason, linkedVisible bool) *campaign.PauseReason {
+	if pr == nil {
+		return nil
+	}
+	out := *pr
+	keep := linkedVisible && pr.RunID != nil
+	if keep {
+		ok, err := c.runVisible(*pr.RunID)
+		keep = err == nil && ok
+	}
+	if !keep {
+		out.RunID, out.StageID = nil, nil
+	}
+	return &out
+}
+
+// itemPlanGate derives plan_gate from the linked run's own stages and its
+// effective dispatch hold.
+func (c *watchComposer) itemPlanGate(r *run.Run) *watchPlanGate {
+	stages, err := c.listStages(r.ID)
+	if err != nil {
+		c.addUnavailable(watchUnavailable{Source: watchSourceRunStages, Reason: watchReasonReadFailed, RunID: r.ID.String()})
+		return nil
+	}
+	var hold *runDispatchHoldPayload
+	var holdErr error
+	if c.s.cfg.AuditRepo == nil {
+		holdErr = errWatchSourceUnconfigured
+	} else {
+		hold, holdErr = c.s.resolveRunDispatchHold(c.ctx, r)
+	}
+	gate, u := watchItemPlanGate(r.ID, stages, hold, holdErr)
+	if u != nil {
+		c.addUnavailable(*u)
+	}
+	return gate
+}
+
+// campaignPendingAmendments runs the campaign-wide enumeration over seeds
+// (foreign linked runs already cleared) and keeps an amendment only when its
+// own run, its item_run_id and every run on its lineage up to the item run
+// are visible (K1). A failed read names scope_amendments unavailable.
+func (c *watchComposer) campaignPendingAmendments(cp *campaign.Campaign, seeds []*campaign.Item) *campaignPendingAmendmentsPayload {
+	if c.s.cfg.ScopeAmendmentRepo == nil {
+		c.addUnavailable(watchUnavailableFor(watchSourceScopeAmendments, errWatchSourceUnconfigured))
+		return nil
+	}
+	payload, err := c.s.campaignPendingAmendments(c.ctx, seeds)
+	if err != nil {
+		c.addUnavailable(watchUnavailable{Source: watchSourceScopeAmendments, Reason: watchReasonReadFailed, CampaignID: cp.ID.String()})
+		return nil
+	}
+	kept := make([]campaignPendingAmendmentPayload, 0, len(payload.Items))
+	for _, e := range payload.Items {
+		ok, err := c.amendmentLineageVisible(e)
+		if err != nil {
+			c.addUnavailable(watchUnavailable{Source: watchSourceScopeAmendments, Reason: watchReasonReadFailed, CampaignID: cp.ID.String(),
+				Detail: "an amendment's run lineage could not be read; it is omitted"})
+			continue
+		}
+		if ok {
+			kept = append(kept, e)
+		}
+	}
+	payload.Items = kept
+	return &payload
+}
+
+// amendmentLineageVisible walks from the amendment's run up its lineage to
+// the item run (at most maxCampaignAncestorDepth hops), requiring every run on
+// the way, and the item run, to be visible.
+func (c *watchComposer) amendmentLineageVisible(e campaignPendingAmendmentPayload) (bool, error) {
+	itemRun, err := uuid.Parse(e.ItemRunID)
+	if err != nil {
+		return false, nil
+	}
+	if ok, err := c.runVisible(itemRun); err != nil || !ok {
+		return false, err
+	}
+	cur := e.Amendment.RunID
+	for hops := 0; hops <= maxCampaignAncestorDepth; hops++ {
+		r, err := c.getRun(cur)
+		if err != nil {
+			return false, err
+		}
+		if !watchRowVisible(c.caller, r.AccountID) {
+			return false, nil
+		}
+		if cur == itemRun {
+			return true, nil
+		}
+		for _, link := range []*uuid.UUID{r.DecomposedFrom, r.ParentRunID} {
+			if link == nil {
+				continue
+			}
+			if ok, err := c.runVisible(*link); err != nil || !ok {
+				return false, err
+			}
+		}
+		next := runParentID(r)
+		if next == nil {
+			return true, nil
+		}
+		cur = *next
+	}
+	return true, nil
+}
+
+// latestHoldClear is the newest run_dispatch_hold_cleared on r and its
+// ancestors (runParentID, at most maxCampaignAncestorDepth hops, stopping at
+// a missing parent or a cycle like resolveRunDispatchHold).
+func (c *watchComposer) latestHoldClear(r *run.Run) (time.Time, error) {
+	var latest time.Time
+	cur := r
+	seen := map[uuid.UUID]bool{cur.ID: true}
+	for hops := 0; ; hops++ {
+		rows, err := c.s.cfg.AuditRepo.ListForRunByCategory(c.ctx, cur.ID, CategoryRunDispatchHoldCleared)
+		if err != nil {
+			return time.Time{}, err
+		}
+		for _, e := range rows {
+			if e != nil && e.Timestamp.After(latest) {
+				latest = e.Timestamp
+			}
+		}
+		parent := runParentID(cur)
+		if parent == nil || seen[*parent] || hops >= maxCampaignAncestorDepth {
+			return latest, nil
+		}
+		next, err := c.getRun(*parent)
+		if errors.Is(err, run.ErrNotFound) {
+			return latest, nil
+		}
+		if err != nil {
+			return time.Time{}, err
+		}
+		seen[next.ID] = true
+		cur = next
+	}
+}
+
+// watchQueuePass is one live entry's pass stage (the run's newest implement
+// stage) or the error that kept it unknown.
+type watchQueuePass struct {
+	stage *run.Stage
+	err   error
+}
+
+// watchQueueRead is one base's view, already filtered to visible runs, and
+// its live entries' pass stages keyed by entry id.
+type watchQueueRead struct {
+	view mergeQueueBaseView
+	pass map[string]watchQueuePass
+}
+
+// readMergeQueue reads every active base of the caller's account on this
+// repository and applies ONE visibility decision per run to entries[],
+// head_of_line and ejections[] (K4). A run read error names merge_queue
+// unavailable and drops the entry, never silently. nil with the queue
+// unwired or its base listing failed (named unavailable).
+func (c *watchComposer) readMergeQueue() []watchQueueRead {
+	if c.s.cfg.MergeQueue == nil {
+		c.addUnavailable(watchUnavailableFor(watchSourceMergeQueue, errWatchSourceUnconfigured))
+		return nil
+	}
+	all, err := c.s.cfg.MergeQueue.ActiveBases(c.ctx)
+	if err != nil {
+		c.addUnavailable(watchUnavailable{Source: watchSourceMergeQueue, Reason: watchReasonReadFailed})
+		return nil
+	}
+	out := []watchQueueRead{}
+	for _, b := range all {
+		if b.AccountID != c.caller || b.Repo != c.repo {
+			continue
+		}
+		view, err := c.s.mergeQueueBaseViewFor(c.ctx, b)
+		if err != nil {
+			c.addUnavailable(watchUnavailable{Source: watchSourceMergeQueue, Reason: watchReasonReadFailed,
+				Detail: "base " + b.BaseRef + " could not be read; it is omitted"})
+			continue
+		}
+		visible := func(raw string) bool {
+			id, err := uuid.Parse(raw)
+			if err != nil {
+				return false
+			}
+			ok, err := c.runVisible(id)
+			if err != nil {
+				c.addUnavailable(watchUnavailable{Source: watchSourceMergeQueue, Reason: watchReasonReadFailed,
+					Detail: "a queue entry's run could not be read; it is omitted"})
+				return false
+			}
+			return ok
+		}
+		q := watchQueueRead{pass: map[string]watchQueuePass{}}
+		q.view = view
+		q.view.Entries = make([]mergeQueueEntryView, 0, len(view.Entries))
+		for _, e := range view.Entries {
+			if !visible(e.RunID) {
+				continue
+			}
+			q.view.Entries = append(q.view.Entries, e)
+			if e.State == string(mergequeue.StateLive) {
+				q.pass[e.EntryID] = c.passStage(e.RunID)
+			}
+		}
+		if view.HeadOfLine != nil && !visible(view.HeadOfLine.RunID) {
+			q.view.HeadOfLine = nil
+		}
+		q.view.Ejections = make([]mergeQueueEjectionView, 0, len(view.Ejections))
+		for _, ej := range view.Ejections {
+			if visible(ej.RunID) {
+				q.view.Ejections = append(q.view.Ejections, ej)
+			}
+		}
+		out = append(out, q)
+	}
+	return out
+}
+
+// passStage is the entry run's newest implement stage, the stage a verify
+// pass runs as.
+func (c *watchComposer) passStage(rawRunID string) watchQueuePass {
+	id, err := uuid.Parse(rawRunID)
+	if err != nil {
+		return watchQueuePass{err: err}
+	}
+	stages, err := c.listStages(id)
+	if err != nil {
+		return watchQueuePass{err: err}
+	}
+	var pass *run.Stage
+	for _, st := range stages {
+		if st != nil && st.Type == run.StageTypeImplement && (pass == nil || st.Sequence > pass.Sequence) {
+			pass = st
+		}
+	}
+	return watchQueuePass{stage: pass}
+}
+
+// overlayMergeQueue applies the queue-phase overlay to every base; nil when
+// the queue read is unavailable.
+func (c *watchComposer) overlayMergeQueue(queue []watchQueueRead, statuses map[uuid.UUID]concurrency.Status, slotErr error) *[]watchQueueBase {
+	if queue == nil {
+		return nil
+	}
+	out := make([]watchQueueBase, 0, len(queue))
+	for _, q := range queue {
+		overlays := map[string]watchQueueOverlay{}
+		for _, e := range q.view.Entries {
+			p, ok := q.pass[e.EntryID]
+			var slot *concurrency.Status
+			if ok && p.stage != nil && slotErr == nil {
+				if st, found := statuses[p.stage.ID]; found {
+					slot = &st
+				}
+			}
+			ov := watchQueuePhase(e.RunID, e.Phase, e.State == string(mergequeue.StateLive), p.stage, p.err, slot, slotErr)
+			if ov.Unavailable != nil {
+				c.addUnavailable(*ov.Unavailable)
+			}
+			overlays[e.EntryID] = ov
+		}
+		out = append(out, watchOverlayQueueBase(q.view, overlays))
+	}
+	return &out
+}
+
+// pendingAmendments lists the pending scope amendments of every visible live
+// run, oldest first; nil when the store is unwired or a read failed.
+func (c *watchComposer) pendingAmendments(live []*run.Run) *[]watchPendingAmendmentView {
+	if c.s.cfg.ScopeAmendmentRepo == nil {
+		c.addUnavailable(watchUnavailableFor(watchSourceScopeAmendments, errWatchSourceUnconfigured))
+		return nil
+	}
+	out := []watchPendingAmendmentView{}
+	failed := false
+	for _, r := range live {
+		rows, _, err := c.s.buildScopeAmendmentItems(c.ctx, r.ID)
+		if err != nil {
+			c.addUnavailable(watchUnavailable{Source: watchSourceScopeAmendments, Reason: watchReasonReadFailed, RunID: r.ID.String()})
+			failed = true
+			continue
+		}
+		for _, a := range rows {
+			if a.Status == string(scopeamendment.StatusPending) {
+				out = append(out, watchPendingAmendment(a, c.now))
+			}
+		}
+	}
+	if failed {
+		return nil
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].RequestedAt.Before(out[j].RequestedAt) })
+	return &out
+}

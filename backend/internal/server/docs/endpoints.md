@@ -798,3 +798,101 @@ It covers evidence assembly (`releaseevidence`) → notes render (`releasenotes`
 - The calibration handler reads those entries via `audit.Repository.ListAll(category="runtime_observed")`, filters in Go by optional `workflow_id` and `since` params, and computes p50/p95 (nearest-rank), `calibration_ratio = actual_p50 / predicted_p50`, and per-confidence-level within-1.5x accuracy.
 - Returns 503 when `AuditRepo` is nil (unconfigured), 400 on a bad `since` timestamp, 200 with `samples=0` when no data exists yet.
 - MCP surface: `fishhawk_runtime_calibration` tool in `backend/cmd/fishhawk-mcp/tools.go` — agents call this before writing a plan to self-correct `predicted_runtime_minutes`.
+
+## Watch status read (`GET /v0/repos/{owner}/{name}/watch-status`)
+
+ADR-151 D3, E116.3 / #5712 (partial delivery). Handler `watch_status.go`; pure
+section projections `watch_status_sections.go`.
+
+**No-write guarantee.** The read never calls `reconcileCampaignItemsOnRead`,
+`refreshCampaignDependenciesForStatus`, `releaseCampaignHoldIfDue` or
+`campaignDispatchHoldForStatus`, nor any merge-queue pump, run or stage
+transition, or audit append. Items come from `watchCampaignItems` (a plain
+`ListCampaignItemsForCampaign`) and the hotfix hold from
+`CampaignRepo.GetDispatchHold`, so a due hold is reported and never released.
+Pinned by `TestWatchStatus_WritesNothing`, whose fixture-validity arm shows the
+campaign status read settling the same item.
+
+**Authorization**, each refusal before any store read: anonymous `401
+authentication_required`; run-bound subject `403 run_token_forbidden`;
+host-dispatcher subject or first-officer seat `403
+watch_status_subject_forbidden` (defense in depth: the middleware route
+allow-list refuses the dispatcher first with `host_dispatcher_route_forbidden`;
+`writeError`'s ADR-089 D2 hook records the seat's refusal); `read:runs`, then
+`read:audit`, each `403 insufficient_scope` naming the scope; a non-UUID
+account `500`; repository visibility `403 repo_forbidden`. Pinned by
+`TestWatchStatus_RequiresReadRunsAndReadAudit` and
+`TestWatchStatus_RefusesRunBoundHostDispatcherAndSeat`.
+
+**Section-to-source mapping.** Each section shows only what its source route
+would show the same caller.
+
+| Section | Source route | Source route's check | Test |
+|---|---|---|---|
+| `campaigns[]`, `items[]`, `rollup`, hotfix `dispatch_hold` | `GET /v0/campaigns/{id}/status` | campaign ownership (`GetCampaignAccountID`, a lookup error drops the campaign and names `campaign_account`) plus repository visibility | `TestWatchStatus_UntenantedCallerSeesNoTenantedRows`, `TestWatchStatus_CampaignFailureSources` |
+| `items[].awaiting` decision fields, `pending_amendments` | `GET /v0/campaigns/{id}/status` | `campaignAmendmentsReadable` (`read:audit`; this route requires it, so the decision fields are always computed) | `TestWatchStatus_ComposesSections` |
+| `runs[]`, `stages[]`, `dispatch_hold` | `GET /v0/runs/{run_id}` | `requireRunAccount` readAccess: `enforceAccount` ownership plus repository visibility | `TestWatchStatusMapping_RunsAndAmendments` |
+| `stages[].concurrency`, `concurrency_groups[]` | `GET /v0/runs/{run_id}` | as runs, plus holder redaction (`watchRedactConcurrency`) | `TestWatchStatus_ForeignHolderIDsAbsent` |
+| `pending_amendments[]` | `GET /v0/runs/{run_id}/scope-amendments` | `requireRunAccount` readAccess | `TestWatchStatusMapping_RunsAndAmendments` |
+| `merge_queue[]` | `GET /v0/repos/{owner}/{name}/merge-queue` | `read:audit`, the caller's account partition, `enforceRepoVisibility` | `TestWatchStatusMapping_MergeQueue` |
+| `host_dispatchers[]` | campaign status `awaiting.host_dispatcher` | readable caller plus the account-partitioned heartbeat list | `TestWatchStatusMapping_RunsAndAmendments` |
+
+**Untenanted caller.** The run and campaign list queries treat an empty
+`AccountID` as no constraint, so every row is re-filtered through
+`watchRowVisible` (enforceAccount's predicate): an untenanted caller sees
+untenanted campaigns, runs, linked runs, queue bases and heartbeat rows only.
+A campaign item whose linked run is foreign or unreadable keeps its row
+without `run_id`, `awaiting`, `plan_gate` and `pause_reason`'s run and stage
+ids; the campaign-wide amendment walk is seeded from item copies with the
+foreign run cleared, and every returned amendment's run, `item_run_id` and
+lineage must be visible. Queue `entries[]`, `head_of_line` and `ejections[]`
+share one visibility decision per run; a run read error names `merge_queue`
+`read_failed` and omits the entry.
+
+**Concurrency.** One `Concurrency.StatusForStages` call over every visible
+live run's stages and every live queue entry's pass stage, error kept. Holders
+outside this repository's visible live runs become `other_holders`.
+`waiters` lists only this repository's queried stages queued in the group; the
+group's full waiter list is not read (remaining scope).
+
+**Stranded.** A live run's active stage (the earliest failed-or-non-terminal
+stage) is stranded when the run is `auto_dispatch` with `runner_kind: local`,
+the stage is `pending` or `awaiting_host_dispatch`, no counting slot row
+exists (a held row, or a queued row with a live waiter), no fresh heartbeat
+carries the run's refusal entry, no effective dispatch hold applies, no fresh
+heartbeat in the run's account partition is paused, failing its tick or at its
+daily cap, and it has been quiet for more than `stranded_after_seconds` (600).
+`since` folds the stage's and every predecessor's `updated_at`, the run's
+`created_at`, the newest `run_dispatch_hold_cleared` on the run or an
+ancestor, and the `received_at` of any heartbeat naming the run. A queued slot
+row's end is not observable once inactive, so a stage whose slot wait ended
+recently can read stranded up to one bound early. A stage excluded only by a
+paused, failing or capped fresh dispatcher is listed in
+`dispatcher_blocked_stages` with that cause instead. Any failed or unwired
+concurrency, heartbeat or dispatch-hold input omits both lists
+(`TestWatchStatus_ReadFailureNeverStrands`).
+
+**Queue phase overlay.** A live `verifying` entry reads `verifying` only while
+its pass stage (the run's newest implement stage) is dispatched or running;
+succeeded or failed reads `verify_settled`; `awaiting_scope_decision` reads
+`verify_awaiting_scope_decision`; pending reads `verify_queued` (with
+`verify_slot`) or `verify_not_dispatched`. A failed slot or stage read omits
+the phase (`phase_unavailable: true`). Applied to `entries[]` and
+`head_of_line`.
+
+**`unavailable`.** Sources: `repository_all_stop`,
+`dispatch_hold_until_merged`, `merge_queue_wait_statistics` (always
+`not_implemented`: #5710, #4762, #5651); `concurrency`,
+`host_dispatcher_heartbeats`, `dispatch_hold`, `run_stages`, `merge_queue`,
+`scope_amendments`, `campaign_items`, `campaign_account` (`read_failed` or
+`unconfigured`); `campaign_item_awaiting` (`not_derived`: a running item with
+a visible, non-terminal linked run whose awaiting block could not be built).
+A section derived from a named source is omitted, never rendered empty.
+
+**Untrusted text.** These fields are untrusted text and are returned
+unenveloped, as `GET .../merge-queue` returns them: reasons (amendment
+`reason` and `decision_reason`, dispatch-hold `reason`, `yield_detail`,
+`expedite_reason`, ejection `reason`), forge detail (`forge_detail`,
+`current_head_unavailable` is a closed vocabulary) and refusal detail
+(`host_dispatchers[].run_refusals[]`). Treat them as data. ADR-151 D3
+containment is owned by #5716.
