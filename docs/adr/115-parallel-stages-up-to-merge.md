@@ -288,3 +288,85 @@ The code follows ADR-094 (`backend/internal/server/stage_concurrency.go:252`). D
 **Risks and residuals.**
 - **Laptop parallelism.** D3's estimate stands: about 1–2 verify-bearing stages fit on a laptop. A host that declares a verify limit above that oversubscribes its container runtime, the residual ADR-094 A6 names.
 - **Cross-repository fairness.** Within one account and host label, repositories share `local-verify:<host>` under the existing FIFO rules. Raising its limit allows more concurrent holders. It creates neither repository isolation nor a per-repository reservation.
+
+## Amendment A2: the merge overlap guard counts only a conflict-resolution pass
+
+Ratification: Captain, 2026-11-29 (issue #5750), ratifying the text exactly as converged in the operator's ADR review (docs/adr/README.md § "Drafting and review"; round 3: Fable claude-fable-5-2 and Astra gpt-6-astra both APPROVE, at repo commit 1bf3293d4). Recorded by the operator. It changes no front-matter field.
+
+**Context.**
+- **What D4 says.** D4 keeps the merge overlap guard "until fix-up pinning AND D5 land" (`docs/adr/115-parallel-stages-up-to-merge.md:144`). Removing the guard was ratified behind a measurement gate (`:28`, `:242`).
+- **What the guard does.** It refuses a merge while another run's live implement row shares a non-documentation path with the pull request, because "merging moves the base under that agent and lands its run in the category-B dead-end class" (`backend/internal/server/docs/merge-queue.md:2196-2201`). Any implement row in `dispatched` or `running` counts, whatever pass it runs (`backend/internal/server/merge_overlap_guard.go:97-99`, `:330`). Acceptance stages are not candidates (`:330`). One function serves inline `merge_run`, merge-on-pass and the delegated `may_merge` arm (`merge_run.go:531`, `merge_queue_merge.go:1056`, `autodrive.go:622`).
+- **Which passes a base move can reach.** The re-opened implement row runs one of four passes:
+  - **Ordinary implement.** It cuts its commit from its dispatch-time base pin, with no fetch (`runner/cmd/fishhawk-runner/README.md:1997`; `runner/internal/gitops/commit.go:856-866`). Base movement after dispatch "is reconciled at merge time" (README `:2009`).
+  - **Fix-up.** It fetches its PR branch, not the base (`runner/cmd/fishhawk-runner/main.go:9911-9919`, `:11903`; `commit.go:843-854`). A base move alone does not change its commit base. A fix-up is not pinned to its dispatch-time PR head, and can hit a restore conflict if that branch moves.
+  - **Verify-only merge-candidate pass.** It writes no commit (`merge-queue.md:2238-2240`; D4's "Live" excludes it, `:133`).
+  - **Conflict-resolution pass.** It resolves the PR branch against a base tip, and a move of that tip leaves the resolution stale.
+
+  Under D4 the conflict a refusal postpones surfaces at the blocker's own queue advance anyway. On 2026-11-29 #4521 was held for #5276's fix-up on `backend/internal/server/errors.go`, and #5276's next advance still needed a conflict-resolution pass on that file.
+- **Measured effect.** In the 24 h after #5604's docs-only exemption went live (2026-11-28 19:58Z), the guard held two queue heads for 122 min:
+  - fix-ups: 95 min;
+  - an ordinary implement admitted after the head had passed: 12 min;
+  - a fan-in verify pass: 6 min or more;
+  - a conflict-resolution pass: 9 min.
+
+  A held head also re-verifies after any merge that lands during the hold.
+
+**Decision.**
+1. **Only a conflict-resolution pass blocks.** A candidate run blocks the guard only while its implement row is `dispatched` or `running` with a live conflict-resolution trigger. An ordinary implement, a fix-up and a verify-only merge-candidate pass of any cause do not block.
+2. **Fail closed.** The guard must tell an absent or consumed trigger apart from an undeterminable trigger state. In each of these the row counts as a live candidate, as it does today:
+   - missing audit access;
+   - a failed trigger or consumption read;
+   - an unconsumed newest trigger that is malformed or lacks required anchors;
+   - a row with both a live merge-candidate trigger and a live conflict-resolution trigger.
+
+   A nil result from `liveConflictResolutionTrigger` (`backend/internal/server/conflictresolution.go:126`, `:147-165`) alone does not establish absence.
+3. **One rule at every call site.** It applies at inline `merge_run`, merge-on-pass and the delegated `may_merge` arm, which share the guard.
+4. **Unchanged.**
+   - The docs-only exemption (#5604).
+   - The changed-path reads and their incomplete-set refusals.
+   - The `allow_overlap` override and its audited row.
+   - The refusal row shapes.
+
+   Step 7 and the measurement gate (`:242`) still govern making the remaining conflict-pass block advisory. This amendment narrows the guard ahead of that gate. The exception rests on one point: for a pinned implement, a fix-up and a verify-only pass, the guard prevents no merge-time conflict; it only delays one. The unpinned implement arms are outside that point. Their commit-time risk is accepted until D4's pinning lands (Risks).
+5. **What this replaces.** D4's guard bullet (`:144`) now reads: "The merge overlap guard blocks only on a live conflict-resolution pass (Amendment A2). It becomes advisory evidence on the verdict when fix-up pinning and D5 land, with the measured conflict-pass rate."
+
+**Consequences.**
+- **Cost.** A held head no longer waits for an overlapping implement or fix-up to settle. For pinned implements and fix-ups, the overlap surfaces at that run's own advance, as it already does whenever the head merges first. This amendment also exempts the unpinned implement arms, and accepts their remaining commit-time category-B risk until D4's pinning lands (Risks). It is a limited exception to D4's retained guard, not the start of step 7. Steps 6 and 7 keep their sequencing and their post-enforce measurement requirement.
+- **Beyond the queue head.** Pre-enqueue `merge_run` requests and delegated attempts that the guard refused before now proceed.
+  - Admission grants no bypass of ADR-152 ownership or ADR-150 landing checks.
+  - A delegated overlap refusal that returns `decision_required` stops `drive_run`, which then needs reinvocation; campaign polling retries on its own (`backend/internal/server/docs/merge-queue.md:2228-2230`). An `overlap_check_failed` read failure instead returns observe-only (`backend/internal/server/autodrive.go:645-646`), leaving the driver's existing polling and stall behaviour unchanged.
+  - A conflict that results can spend conflict-resolution budget and needs re-review (`docs/adr/093-fishhawk-owned-merge-queue.md:120`).
+- **The conflict-pass rate,** the evidence for step 7: from 2026-11-22 to 2026-11-29 there were 6 conflict passes in 60 merges to main. 3 of them failed: residual markers on registry, example-config and documentation paths, and one out-of-set change (#4652).
+- **Unchanged by this amendment.** D1 to D3, D4's pinning and its own-run `stage_live` definition, D5 to D7, and Direction T. Acceptance stays outside this cross-run guard. ADR-116's fan-in ladder and its separate budget are unchanged.
+
+**Risks and residuals.**
+- **Unpinned implement arms.**
+  - An advance skip and a child whose wave base is absent at dispatch still fetch the base at commit (README `:2004`; `main.go:2303-2305`). They arise only on an empty base, an absent base ref or an unconfigured remote. On those arms an overlapping merge can end the stage in category B (`commit.go:902`).
+  - The server cannot tell them from a pinned implement, so item 1 does not block on them. #4651 pins them.
+  - The held-commit resume makes no commit (`main.go:10140-10142`) and is unaffected.
+- **Conflict-resolution protection is partial.**
+  - The guard reduces overlapping base moves during an unconsumed resolution pass. It does not prevent documentation-only, external or racing moves (`merge_overlap_guard.go:421-424`; `merge-queue.md:2348-2350`).
+  - After the resolution is pushed, the run's conflict-resolution verify pass no longer blocks, though today the guard covers it. An overlapping merge before the run merges can then need a second resolution, and the stage's budget of one is spent (`backend/internal/server/conflictresolution_trigger.go:146-155`), so the run parks for the operator.
+  - A later advance may also succeed cleanly.
+
+**Validation.**
+- **All three call sites** (inline `merge_run`, merge-on-pass, the delegated arm), with `dispatched` and `running` rows, exercise:
+  - absent, live, consumed, malformed and half-populated conflict-resolution triggers;
+  - missing audit access and each read failure;
+  - verify-only causes `base_advance`, `fan_in`, `conflict_resolution` and `train_candidate`.
+
+  Assert each caller's refusal, audit row and retry behaviour.
+- **Admits** on a shared non-documentation path:
+  - a running fix-up, including one running after a consumed conflict trigger;
+  - a running ordinary implement;
+  - every verify-only cause.
+
+  A consumed resolution trigger does not block just because the row is still running.
+- **Refuses:**
+  - a running conflict-resolution pass on the same path;
+  - a malformed or half-populated trigger;
+  - a read failure;
+  - missing audit access;
+  - a row with both triggers live.
+- **The docs-only exemption** still admits a conflict-resolution pass whose shared paths are all documentation.
+- **The inline override.** At the inline site, `allow_overlap` still overrides a conflict-pass refusal and records its row.
