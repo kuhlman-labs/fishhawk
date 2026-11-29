@@ -1,13 +1,14 @@
 id: scenario:issue-5712/stranded-stage-reported
 statement: A stage that is pending on an auto_dispatch local run, with no runner, no counting slot row, no dispatcher refusal and no dispatch hold, is listed under stranded_stages once it has been quiet longer than stranded_after_seconds, and not before.
 verify_hint: 'Start an auto_dispatch local run on the preview, where no host dispatcher runs. Read GET /v0/repos/{owner}/{name}/watch-status at once (stage absent from stranded_stages) and again after stranded_after_seconds (stage listed with its stage_id and since). Deciding tests: TestWatchStrandedStage and TestWatchStatus_ComposesSections.'
-steps: 'Posture B: in the sanctioned checkout backend, ran go test ./internal/server/ -run ''TestWatchStrandedStage|TestWatchStatus_ComposesSections'' -count=1 -v.'
+steps: 'Posture B: go test ./internal/server/ -run ''TestWatchStrandedStage|TestWatchStatus_ComposesSections'' -count=1 -v in the sanctioned checkout backend. The live read needs a read:runs+read:audit operator token, which the public surface cannot mint.'
 assertions:
-    expected: A quiet auto_dispatch stage with nothing dispatching it is listed after stranded_after_seconds and not before
-    observed_at_record: TestWatchStrandedStage, TestWatchStrandedStage_Since and TestWatchStatus_ComposesSections PASS
+    expected: absent before stranded_after_seconds, listed with stage_id and since after
+    observed_at_record: TestWatchStrandedStage, _Since, _DeadWaiterQueuedRow and TestWatchStatus_ComposesSections PASS
+    repro_handle: go test ./internal/server/ -run TestWatchStrandedStage
 origin:
     issue: 5712
     pr: 5749
     run_id: f1ea8944-edc5-44a8-b401-69f20d903624
-    head_sha: 1dcf79bf8913fbf620444346030ace5c8a1f39c2
-    recorded_at: 2026-11-29T20:40:50Z
+    head_sha: 1237ac3dbd944a1297f3b3264e19c9e86ef2997d
+    recorded_at: 2026-11-29T22:07:28Z
