@@ -123,6 +123,33 @@ func TestPromoteMergeQueueEntry_NoopMessage(t *testing.T) {
 	if out.NextAction == nil || out.NextAction.Action != "fishhawk_get_merge_queue" {
 		t.Fatalf("next_action = %+v, want fishhawk_get_merge_queue", out.NextAction)
 	}
+	if !strings.Contains(out.Message, "already first") {
+		t.Fatalf("position-1 no-op message = %q, want it to say the entry is already first", out.Message)
+	}
+}
+
+// TestPromoteMergeQueueEntry_NoopBehindProtectedMessage: promoted:false at
+// new_position 2 (directly behind a held position 1 it may never displace,
+// ADR-150 D4) never says "already first"; it names the protected entries
+// and that nothing was recorded.
+func TestPromoteMergeQueueEntry_NoopBehindProtectedMessage(t *testing.T) {
+	fb := &mqPromoteFake{body: `{"run_id":"` + mqPromoteRunID + `","entry_id":"e","repo":"x/y","base_ref":"main","promoted":false,"old_position":2,"new_position":2}`}
+	r := newMergeRunResolver(newMQPromoteFake(t, fb))
+	_, out, err := r.promoteMergeQueueEntry(context.Background(), nil, promoteMergeQueueEntryInput{RunID: mqPromoteRunID, Reason: "x"})
+	if err != nil {
+		t.Fatalf("promote: %v", err)
+	}
+	if out.Result.Promoted || out.Result.NewPosition != 2 || out.Result.OldPosition != 2 {
+		t.Fatalf("result = %+v, want promoted:false at 2/2 passed through", out.Result)
+	}
+	if strings.Contains(out.Message, "already first") {
+		t.Fatalf("position-2 no-op message = %q, must never say already first", out.Message)
+	}
+	for _, want := range []string{"directly behind", "never displace", "position 2", "nothing was changed or recorded"} {
+		if !strings.Contains(out.Message, want) {
+			t.Errorf("position-2 no-op message = %q, want %q", out.Message, want)
+		}
+	}
 }
 
 // TestPromoteMergeQueueEntry_RefusalIsToolErrorWithHint: each backend refusal
@@ -180,7 +207,8 @@ func TestPromoteMergeQueueEntry_RegisteredDescription(t *testing.T) {
 		t.Fatalf("list tools = %v, %v; want one", tools, err)
 	}
 	desc := tools.Tools[0].Description
-	for _, want := range []string{"fishhawk_promote_queued_stage", "never preempted", "merge_queue_promoted", "fishhawk_get_merge_queue", "write:runs"} {
+	for _, want := range []string{"fishhawk_promote_queued_stage", "never preempted", "merge_queue_promoted", "fishhawk_get_merge_queue", "write:runs",
+		"never displaced", "directly behind"} {
 		if !strings.Contains(desc, want) {
 			t.Errorf("description missing %q", want)
 		}

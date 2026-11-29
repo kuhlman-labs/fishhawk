@@ -8483,9 +8483,9 @@ components:
         entry_id: { $ref: '#/components/schemas/UUID' }
         repo: { type: string, description: '`owner/name`.' }
         base_ref: { type: string }
-        promoted: { type: boolean, description: '`false` when the entry was already first among the unmarked held entries (nothing written).' }
+        promoted: { type: boolean, description: '`false` when the entry was already at its promote target (nothing written): first among the unmarked held entries, or directly behind the held entries it may never displace (ADR-150 D4; `new_position` above 1).' }
         old_position: { type: integer, minimum: 1, description: 1-based place among the base's unmarked held entries before the call. }
-        new_position: { type: integer, minimum: 1, description: 1-based place after the call (1 on a promotion). }
+        new_position: { type: integer, minimum: 1, description: '1-based place among the unmarked held entries after the call: 1, or the place directly behind the held entries it may never displace (2 behind a held position 1 that holds a speculative-train candidate or an unresolved landing reservation).' }
         live_run_id: { $ref: '#/components/schemas/UUID', description: The run holding the base's line; omitted when none is live. }
         audit_sequence: { type: integer, format: int64, description: The `merge_queue_promoted` row's chain sequence; omitted on a no-op. }
     WithdrawMergeQueueIntentRequest:
@@ -31312,7 +31312,7 @@ paths:
   /v0/runs/{run_id}/merge-queue/promote:
     post:
       operationId: promoteMergeQueueEntry
-      summary: Promote a held merge-queue entry to the head of its base's line
+      summary: Promote a held merge-queue entry to the head of its base's line, or directly behind an entry it may never displace
       description: |
         Operator PROMOTE of a run's held merge-queue entry (ADR-093 D2, E87.6
         / #4297), so a run that unblocks the others is admitted next. The
@@ -31325,6 +31325,14 @@ paths:
         is admitted when the line frees. A re-entry or a base change inserts a
         fresh row with no order key (it joins at the tail). The queue read
         then reports the entry with `promoted: true`.
+
+        **Speculative train (ADR-150 D4).** A held position 1 that holds a
+        train candidate (any state but invalidated) or an unresolved landing
+        reservation is never displaced, and neither is the head of the
+        derived train or any entry whose candidate holds an unresolved
+        reservation. The entry is then ordered directly behind the last of
+        them (`new_position` 2 behind a busy held position 1), and their
+        order keys are never written.
 
         This verb acts ONLY on the ADR-092/093 merge queue. A stage waiting
         for a local concurrency slot is promoted by `POST
@@ -31345,13 +31353,15 @@ paths:
         merge_queue_entry_yielded` (a yielded entry is skipped by admission
         whatever its order, so its yield must clear first; `details.next_step`
         names the remedy); `500 merge_queue_promote_failed` (rolled back, the
-        order is unchanged).
+        order is unchanged; this includes no order-key room directly behind a
+        protected entry, `mergequeue.ErrPromoteNoRoom`).
 
         **Audit.** A promotion appends a chained `merge_queue_promoted` row
         `{entry_id, run_id, repo, base_ref, old_position, new_position,
         reason, actor}` INSIDE the promotion transaction, so a failed append
-        rolls the promotion back. An entry already first answers 200
-        `promoted: false` and appends nothing. A change pumps the base.
+        rolls the promotion back. An entry already at its promote target
+        (first, or directly behind the entries it may never displace) answers
+        200 `promoted: false` and appends nothing. A change pumps the base.
 
         **Authorization.** An authenticated identity with `write:runs` in the
         run's workspace account. A delegated operator-agent token is admitted
@@ -31366,7 +31376,7 @@ paths:
             schema: { $ref: '#/components/schemas/PromoteMergeQueueEntryRequest' }
       responses:
         '200':
-          description: The entry was promoted, or was already first (`promoted:false`, nothing written).
+          description: The entry was promoted, or was already at its promote target (`promoted:false`, nothing written) — first, or directly behind a held entry it may never displace (`new_position` 2 behind a busy held position 1).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/PromoteMergeQueueEntryResponse' }

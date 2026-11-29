@@ -51,7 +51,9 @@ Per base ref it reports:
   - entries[]: the live entry first (it holds the line; its merge-candidate
     pass runs there), then held entries FIFO by enqueue time unless an
     operator promoted one (promoted true: fishhawk_promote_merge_queue_entry
-    moved it to the head of the held line). Each carries run_id, entry_id,
+    moved it to the head of the held line, or directly behind a held
+    position 1 holding a speculative-train candidate or an unresolved
+    landing reservation, which is never displaced). Each carries run_id, entry_id,
     state (live / held), phase (a live entry's progress), position (1-based
     among held entries), merge_intent (true when fishhawk_merge_run recorded
     merge intent; false for an entry the ADR-092 rebase path enqueued),
