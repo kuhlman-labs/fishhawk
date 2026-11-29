@@ -160,6 +160,20 @@ func TestSpawnVerbSchemas_BaseBranchDescriptions(t *testing.T) {
 			t.Errorf("%s base_branch description should name the run's default_branch (#4758):\n%s", name, desc)
 		}
 	}
+	// #5299: the three single-run verbs name the marker override for a
+	// DEPENDENT decomposition child and its wave_not_integrated refusal.
+	for _, name := range []string{"fishhawk_run_stage", "fishhawk_dispatch_stage", "fishhawk_drive_run"} {
+		tool := tools[name]
+		if tool == nil {
+			continue
+		}
+		desc := propDesc(t, tool.InputSchema, "base_branch")
+		for _, want := range []string{"DEPENDENT decomposition child", "host-dispatch marker's base_branch", "consolidated branch", "wave_not_integrated"} {
+			if !strings.Contains(desc, want) {
+				t.Errorf("%s base_branch description missing %q (#5299):\n%s", name, want, desc)
+			}
+		}
+	}
 	if drive := tools["fishhawk_drive_run"]; drive != nil {
 		if desc := propDesc(t, drive.OutputSchema, "stopped_reason"); !strings.Contains(desc, stoppedBaseBranchUnresolved) {
 			t.Errorf("fishhawk_drive_run stopped_reason vocabulary is missing %s (#4758):\n%s", stoppedBaseBranchUnresolved, desc)
@@ -224,5 +238,84 @@ func TestSpawnBaseBranch_E2E_RealServerUnresolvedRefuses(t *testing.T) {
 	}
 	if n := len(f.rec.spawnedArgvs()); n != 0 {
 		t.Fatalf("recorded %d spawns despite the refusal", n)
+	}
+}
+
+// --- marker base for a dependent decomposition child (#5299) ---------------
+
+// markerBaseFixture is the consolidated branch every #5299 verb fixture's
+// host-dispatch marker names, against a run whose default_branch is "main":
+// a missing markerSpawnArgv call leaves "main" in the spawned argv.
+const markerBaseFixture = "fishhawk/run-p-consolidated"
+
+// assertSpawnedOnMarkerBase is the per-verb #5299 assertion (approval
+// condition NN2): BOTH --base-branch and --check-base-ref carry the marker's
+// base, and the composed default branch follows NEITHER flag. The runner reads
+// --check-base-ref first for its child_base_established checkout.
+func assertSpawnedOnMarkerBase(t *testing.T, argv []string, composed string) {
+	t.Helper()
+	if !argvHasPair(argv, "--base-branch", markerBaseFixture) || !argvHasPair(argv, "--check-base-ref", markerBaseFixture) {
+		t.Errorf("argv should carry --base-branch %s and --check-base-ref %s from the host-dispatch marker; got %v", markerBaseFixture, markerBaseFixture, argv)
+	}
+	if argvHasPair(argv, "--base-branch", composed) || argvHasPair(argv, "--check-base-ref", composed) {
+		t.Errorf("argv still carries the composed base %q after --base-branch or --check-base-ref (the #5214 build-on-default failure); got %v", composed, argv)
+	}
+}
+
+// TestMarkerSpawnArgv pins the ONE control (#5299): a nil response or an empty
+// base_branch keeps the composed argv; a differing base rewrites the value
+// after --base-branch and --check-base-ref (implement) or --base-branch only
+// (plan) on a COPY and warns naming both branches and fishhawk_run_children;
+// an equal base is a no-op with no warning.
+func TestMarkerSpawnArgv(t *testing.T) {
+	implement := []string{"--stage", "implement", "--base-branch", "main", "--check-base-ref", "main", "--no-pr"}
+	plan := []string{"--stage", "plan", "--plan-out", "/tmp/p.json", "--base-branch", "main"}
+	for _, tc := range []struct {
+		name        string
+		argv        []string
+		hdr         *HostDispatchResult
+		want        []string
+		wantWarning bool
+	}{
+		{name: "nil response keeps the composed argv", argv: implement, hdr: nil, want: implement},
+		{name: "not a dependent child: no base_branch keeps the composed argv", argv: implement,
+			hdr: &HostDispatchResult{Transitioned: true, StageState: "dispatched"}, want: implement},
+		// NN1 residual: a DEPENDENT child whose parent plan did not resolve on
+		// the server (or any child behind a pre-#2363 backend) is admitted with
+		// an EMPTY base_branch, and the composed base is kept.
+		{name: "dependent child, empty marker base (parent plan unresolved or pre-#2363 backend) keeps the composed base", argv: implement,
+			hdr: &HostDispatchResult{Transitioned: true, StageState: "dispatched", BaseBranch: ""}, want: implement},
+		{name: "dependent child implement: both flags rewritten", argv: implement,
+			hdr:  &HostDispatchResult{Transitioned: true, StageState: "dispatched", BaseBranch: markerBaseFixture},
+			want: []string{"--stage", "implement", "--base-branch", markerBaseFixture, "--check-base-ref", markerBaseFixture, "--no-pr"}, wantWarning: true},
+		{name: "dependent child plan: only --base-branch rewritten", argv: plan,
+			hdr:  &HostDispatchResult{Transitioned: false, StageState: "dispatched", BaseBranch: markerBaseFixture},
+			want: []string{"--stage", "plan", "--plan-out", "/tmp/p.json", "--base-branch", markerBaseFixture}, wantWarning: true},
+		{name: "equal base: no rewrite, no warning",
+			argv: []string{"--base-branch", markerBaseFixture, "--check-base-ref", markerBaseFixture},
+			hdr:  &HostDispatchResult{Transitioned: true, BaseBranch: markerBaseFixture},
+			want: []string{"--base-branch", markerBaseFixture, "--check-base-ref", markerBaseFixture}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := append([]string(nil), tc.argv...)
+			got, warning := markerSpawnArgv(in, tc.hdr)
+			if strings.Join(got, "\x00") != strings.Join(tc.want, "\x00") {
+				t.Errorf("argv = %v, want %v", got, tc.want)
+			}
+			if strings.Join(in, "\x00") != strings.Join(tc.argv, "\x00") {
+				t.Errorf("input argv mutated to %v, want it untouched (%v)", in, tc.argv)
+			}
+			if !tc.wantWarning {
+				if warning != "" {
+					t.Errorf("warning = %q, want none", warning)
+				}
+				return
+			}
+			for _, want := range []string{"DEPENDENT decomposition child", markerBaseFixture, "\"main\"", "consolidated branch", "fishhawk_run_children", "#5299"} {
+				if !strings.Contains(warning, want) {
+					t.Errorf("warning missing %q: %s", want, warning)
+				}
+			}
+		})
 	}
 }
