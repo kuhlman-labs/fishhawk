@@ -1,0 +1,14 @@
+id: scenario:issue-5299/dispatch-stage-schema-names-marker-base
+statement: The fishhawk_dispatch_stage, fishhawk_run_stage and fishhawk_drive_run tools' base_branch input-schema descriptions, read from the MCP server's tools/list, state that a dependent decomposition child spawns against the host-dispatch marker's consolidated base_branch (overriding the input and the default branch) and is refused wave_not_integrated until its predecessors are merged.
+verify_hint: 'MCP tool result: call tools/list on the fishhawk MCP server (stdio fishhawk-mcp against the preview backend) and read inputSchema.properties.base_branch.description for the three tools.'
+steps: 'POST http://localhost:8090/v0/dev/fixtures {"scenario":"trace-upload-target"}, then read run_id. POST /v0/runs/{run}/signing-key {}. POST /v0/dev/sign with body ''{}'' and X-Fishhawk-Dev-Private-Key, then POST /v0/runs/{run}/mcp-token with X-Fishhawk-Signature to get an fhm_ bearer. POST /mcp tools/list (Bearer, Mcp-Protocol-Version 2026-07-28, Mcp-Method tools/list, params._meta) and parse the SSE data line. Read inputSchema.properties.base_branch.description for fishhawk_dispatch_stage, fishhawk_run_stage and fishhawk_drive_run. Corroborated over stdio: ran fishhawk-mcp built from the sanctioned checkout with FISHHAWK_BACKEND_URL=http://localhost:8090 and the bearer, sending initialize, notifications/initialized and tools/list.'
+assertions:
+    expected: 'Each base_branch description states that a dependent child spawns against the marker''s consolidated base_branch, overriding the input and the default branch, and is refused wave_not_integrated until its predecessors merge. Tokens per NN5: wave_not_integrated, consolidated, base_branch.'
+    observed_at_record: 'All three descriptions (HTTP and stdio, 89 tools) end with: ''On a DEPENDENT decomposition child the host-dispatch marker''s base_branch (the parent''s consolidated branch, #2363) wins over this value and over the default branch, and the marker refuses wave_not_integrated until the predecessor slices are merged''. All three contain the tokens wave_not_integrated, consolidated and base_branch.'
+    repro_handle: POST http://localhost:8090/mcp {"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{...}}} with an fhm_ bearer minted from a trace-upload-target fixture
+origin:
+    issue: 5299
+    pr: 5689
+    run_id: 40e07401-6dfc-432a-acf1-d097171c19d8
+    head_sha: 84b409fcbf523d74ef29df67f724e97b36058c45
+    recorded_at: 2026-11-29T02:14:44Z

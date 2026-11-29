@@ -69,9 +69,12 @@ func retryStageStateParks(state string) bool {
 //     understand.
 //
 // On a parked state the verb is chosen from runRow: a non-nil DecomposedFrom
-// selects fishhawk_run_children keyed on the PARENT run id (dispatch_stage
-// checks out main and so cannot see a depends_on slice's dependency),
-// otherwise fishhawk_dispatch_stage keyed on (run_id, stage).
+// selects fishhawk_run_children keyed on the PARENT run id, otherwise
+// fishhawk_dispatch_stage keyed on (run_id, stage). run_children is the
+// parent's fan-out: it dispatches the child's wave in order on an isolated
+// --parallel-isolate worktree, and its marker hands a dependent child the
+// parent's consolidated base. (dispatch_stage now also honours that marker
+// base, #5299, but it is a single-run verb outside the wave order.)
 //
 // FAIL OPEN on a run-read failure (runReadErr != nil or runRow == nil): the
 // park is already PROVEN by the stage state, so still emit the
@@ -111,7 +114,7 @@ func retryStagePark(stage Stage, runRow *Run, runReadErr error) (bool, *Suggeste
 			Params:       map[string]string{"parent_run_id": *runRow.DecomposedFrom},
 			Precondition: "this stage belongs to a decomposed child run whose stage is parked pre-dispatch, which run_children admits",
 			Consumes:     "none",
-			Reason:       reason + " — this is a decomposition child, so re-spawn it through the parent's fan-out rather than dispatch_stage (which checks out main and cannot see a depends_on slice's dependency)",
+			Reason:       reason + " — this is a decomposition child, so re-spawn it through the parent's fan-out rather than dispatch_stage: run_children dispatches the child's wave in order on an isolated --parallel-isolate worktree, and its marker hands a dependent child the parent's consolidated base",
 		}
 		return true, action, nil
 	}

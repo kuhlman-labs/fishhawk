@@ -2860,7 +2860,10 @@ Notes:
   FIRST step landed, it names that step (`board_item_added` for a board_place
   whose card was added but whose column write failed; `epic_edge_added` for an
   epic_link whose sub-issue edge landed but whose `Parent epic:` marker write
-  failed). It is what a LATER apply reads back as proof that this system — not a
+  failed, or whose `AddSubIssue` response was lost — an ambiguous 5xx, 429 or
+  transport fault — while a confirm read straight after showed the proposed
+  parent, #5454; the row's `error` then still names the link failure). It is
+  what a LATER apply reads back as proof that this system — not a
   human — produced the half-written tracker state, which is the only thing that
   authorizes resuming step two; the key is absent on every other outcome and on
   every row written before #2810, and its absence means no resume. The name reflects the family, not the outcome; read
@@ -3212,17 +3215,25 @@ Notes:
   issue-comment surface**. Nothing in `issuecomment` posts it and it has no
   Notifier method. The publish handler
   (`server/release_publish.go::handleReleasePublish`) is the SOLE writer: after
-  it sets a published GitHub Release's body to the persisted release-notes
-  markdown and replaces the fixed-name `release-notes.md` asset, it writes ONE
-  entry on the release run's chain (`AppendChained`, `system` actor) with
-  payload `{tag, release_url, artifact_id, content_hash}`. The `content_hash` is
-  also the idempotency key the endpoint reads back
-  (`lastReleasePublishedHash`) to make a re-invoke a content-hash-equal no-op.
+  it replaces the fixed-name `release-notes.md` asset (skipped on an immutable
+  Release) and sets the published GitHub Release's body to the persisted
+  release-notes markdown, it writes ONE entry on the release run's chain
+  (`AppendChained`, `system` actor) with payload `{tag, release_url,
+  artifact_id, content_hash, asset, asset_skipped_reason?}`. The `content_hash`
+  is also the idempotency key the endpoint reads back (`lastReleasePublishedHash`)
+  to make a re-invoke a content-hash-equal no-op.
   Unlike the best-effort audit writes above, this append is
   **durable-before-response**: a failure surfaces as `500
   release_publish_audit_failed` rather than a false success. Listed here only so
   a reader grepping the audit categories doesn't mistake it for a comment
   surface.
+- The partial-publish audit kind — `release_publish_partial` (#4521) — is
+  likewise an **internal, system-actor audit kind, NOT an issue-comment
+  surface**. The same handler writes it when a publish fails at a GitHub write,
+  with payload `{tag, release_url, artifact_id, content_hash, step,
+  asset_deleted, asset_replaced}`. It is a record only; the endpoint does not
+  read it back. The append is best-effort: the call already fails with `502`, whose
+  `partial_state_recorded` detail says whether the row was written.
 
 
 ### Reviewer-role attribution (E89.33 / #4669)

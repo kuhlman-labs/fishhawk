@@ -55,11 +55,11 @@ var shippedLinks = map[string]struct{ supersedes, supersededBy, amends, amendedB
 	"ADR-040": {nil, nil, nil, []string{"ADR-066", "ADR-097", "ADR-101", "ADR-132"}},
 	"ADR-082": {nil, nil, nil, []string{"ADR-125"}},
 	"ADR-087": {nil, []string{"ADR-094"}, nil, []string{"ADR-100"}},
-	"ADR-089": {nil, nil, nil, []string{"ADR-097", "ADR-101", "ADR-148"}},
+	"ADR-089": {nil, nil, nil, []string{"ADR-097", "ADR-101", "ADR-148", "ADR-155"}},
 	"ADR-091": {nil, nil, nil, []string{"ADR-095", "ADR-140"}},
-	"ADR-094": {[]string{"ADR-087"}, nil, nil, []string{"ADR-100", "ADR-115", "ADR-151"}},
+	"ADR-094": {[]string{"ADR-087"}, nil, nil, []string{"ADR-100", "ADR-115", "ADR-151", "ADR-154"}},
 	"ADR-095": {nil, nil, []string{"ADR-091"}, nil},
-	"ADR-097": {nil, nil, []string{"ADR-040", "ADR-089"}, []string{"ADR-101", "ADR-148", "ADR-151"}},
+	"ADR-097": {nil, nil, []string{"ADR-040", "ADR-089"}, []string{"ADR-101", "ADR-148", "ADR-151", "ADR-155"}},
 	"ADR-098": {[]string{"ADR-096"}, nil, nil, []string{"ADR-124"}},
 	"ADR-100": {nil, nil, []string{"ADR-087", "ADR-094"}, nil},
 	"ADR-101": {nil, nil, []string{"ADR-040", "ADR-085", "ADR-089", "ADR-097"}, []string{"ADR-121", "ADR-122", "ADR-148", "ADR-149"}},
@@ -144,7 +144,11 @@ var shippedLinks = map[string]struct{ supersedes, supersededBy, amends, amendedB
 	// ADR-151, ADR-152 and ADR-153, ratified 2026-11-29 (relations from their record-metadata lines, ADR-113 D3).
 	"ADR-151": {nil, nil, []string{"ADR-080", "ADR-081", "ADR-093", "ADR-094", "ADR-097", "ADR-104", "ADR-143", "ADR-148"}, nil},
 	"ADR-152": {nil, nil, []string{"ADR-017", "ADR-090", "ADR-093", "ADR-109"}, nil},
-	"ADR-153": {nil, nil, []string{"ADR-080", "ADR-099"}, nil},
+	"ADR-153": {nil, nil, []string{"ADR-080", "ADR-099"}, []string{"ADR-155"}},
+	// ADR-154, ratified 2026-11-29 (relations from its record-metadata line, ADR-113 D3).
+	"ADR-154": {nil, nil, []string{"ADR-094"}, nil},
+	// ADR-155, ratified 2026-11-29 (relations from its record-metadata line, ADR-113 D3).
+	"ADR-155": {nil, nil, []string{"ADR-080", "ADR-081", "ADR-089", "ADR-097", "ADR-099", "ADR-153"}, nil},
 	// The Captain's 2026-10-23 status rulings (ADR-041 amends ADR-032).
 	"ADR-032": {nil, nil, nil, []string{"ADR-041"}},
 }
@@ -473,8 +477,8 @@ func TestShippedIndex_AssembleKeepsAmendedBodyAndFramesAmendments(t *testing.T) 
 	if sel.Index.Truncated {
 		t.Errorf("the shipped index was injected truncated at the production cap (%d bytes cut)", sel.Index.DroppedBytes)
 	}
-	if sel.Amendments != 10 {
-		t.Fatalf("Amendments = %d, want 10 (ADR-066, ADR-097, ADR-101, ADR-132, ADR-101's amendments ADR-121, ADR-122, ADR-148, ADR-149, ADR-097's and ADR-148's amendment ADR-151, and ADR-066's amendment ADR-147)", sel.Amendments)
+	if sel.Amendments != 11 {
+		t.Fatalf("Amendments = %d, want 11 (ADR-066, ADR-097, ADR-101, ADR-132, ADR-097's amendment ADR-155, ADR-101's amendments ADR-121, ADR-122, ADR-148, ADR-149, ADR-097's and ADR-148's amendment ADR-151, and ADR-066's amendment ADR-147)", sel.Amendments)
 	}
 	inc := includedIDs(sel)
 	if !slices.Equal(inc[:2], []string{"ADR-040", "ADR-097"}) {
@@ -519,11 +523,11 @@ func TestShippedIndex_ADR040ScopeShowsADR101DecisionExcerpt(t *testing.T) {
 	if got := includedIDs(sel); !slices.Equal(got, []string{"ADR-040", "ADR-097"}) {
 		t.Fatalf("included %v, want [ADR-040 ADR-097]", got)
 	}
-	if got := excerptedIDs(sel); !slices.Equal(got, []string{"ADR-132", "ADR-101", "ADR-122", "ADR-149", "ADR-121", "ADR-148", "ADR-151", "ADR-066", "ADR-147"}) {
-		t.Fatalf("excerpted %v, want [ADR-132 ADR-101 ADR-122 ADR-149 ADR-121 ADR-148 ADR-151 ADR-066 ADR-147] (ADR-101, then its amendments, ADR-148's amendment ADR-151, then ADR-066 and its amendment; dropped %v)", got, ids(sel.Dropped))
+	if got := excerptedIDs(sel); !slices.Equal(got, []string{"ADR-132", "ADR-155", "ADR-101", "ADR-122", "ADR-149", "ADR-121", "ADR-148", "ADR-151", "ADR-066", "ADR-147"}) {
+		t.Fatalf("excerpted %v, want [ADR-132 ADR-155 ADR-101 ADR-122 ADR-149 ADR-121 ADR-148 ADR-151 ADR-066 ADR-147] (ADR-097's amendment ADR-155, ADR-101, then its amendments, ADR-148's amendment ADR-151, then ADR-066 and its amendment; dropped %v)", got, ids(sel.Dropped))
 	}
-	if !slices.Equal(sel.Excerpted[1].AmendsVia, []string{"ADR-040", "ADR-097"}) {
-		t.Errorf("ADR-101 AmendsVia = %v, want [ADR-040 ADR-097]", sel.Excerpted[1].AmendsVia)
+	if !slices.Equal(sel.Excerpted[2].AmendsVia, []string{"ADR-040", "ADR-097"}) {
+		t.Errorf("ADR-101 AmendsVia = %v, want [ADR-040 ADR-097]", sel.Excerpted[2].AmendsVia)
 	}
 	if slices.Contains(ids(sel.Dropped), "ADR-101") {
 		t.Errorf("ADR-101 is both excerpted and dropped")
@@ -589,7 +593,7 @@ func TestShippedIndex_ADR040ScopeShowsADR101DecisionExcerpt(t *testing.T) {
 		t.Errorf("ADR-101's rendered document carries the Recommendation-only %q: the excerpt leaked Recommendation text", recommendationOnlyProbe)
 	}
 	all := rendered.String()
-	if want := "9 of them did not fit the record budget whole and are shown below as excerpts, their Decision section only, in rank order: ADR-132, ADR-101, ADR-122, ADR-149, ADR-121, ADR-148, ADR-151, ADR-066, ADR-147. "; !strings.Contains(all, want) {
+	if want := "10 of them did not fit the record budget whole and are shown below as excerpts, their Decision section only, in rank order: ADR-132, ADR-155, ADR-101, ADR-122, ADR-149, ADR-121, ADR-148, ADR-151, ADR-066, ADR-147. "; !strings.Contains(all, want) {
 		t.Errorf("the index framing lacks %q", want)
 	}
 	if strings.Contains(all, "- ADR-101 (docs/adr/101-charter-authorization-mode.md") {

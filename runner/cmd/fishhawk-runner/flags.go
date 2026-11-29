@@ -167,11 +167,20 @@ type config struct {
 	// sliceGate is set at runtime (not a flag) from the fetched prompt's
 	// slice_gate member (#5498): the decomposition-child slice-gate config
 	// (full-gate and inert path patterns, or an unavailable reason). nil means
-	// the server did not offer it, so the gate keeps today's scoped pre-pass plus
-	// full re-verify with reason slice_gate_not_offered. Read only by the
-	// implement gate (slicegatehook.go); see the verify-fix loop section of
+	// the server did not offer it, so the gate keeps the ordinary #3315 path
+	// (scoped pre-pass plus full re-verify, subject to the #5693 first-iteration
+	// skip under scopedPrepass) with reason slice_gate_not_offered. Read only by
+	// the implement gate (slicegatehook.go); see the verify-fix loop section of
 	// runner/cmd/fishhawk-runner/README.md.
 	sliceGate *upload.SliceGateConfig
+
+	// scopedPrepass is set at runtime (not a flag) by run() from
+	// FISHHAWK_GATE_SCOPED_PREPASS (#5693, gateScopedPrepassEnvVar): auto,
+	// always or never. The zero value "" behaves as auto (skip the #3315 scoped
+	// pre-pass until a fix agent re-invoke has run), so a config{} literal gets
+	// the production default. An unknown value fails startup as a config error.
+	// Read only by runVerifyFixLoop.
+	scopedPrepass scopedPrepassMode
 
 	// pinnedBaseSHA is set at runtime (not a flag) by run() before the agent
 	// is invoked (#3973): the base the implement stage starts from — the
