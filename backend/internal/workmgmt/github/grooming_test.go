@@ -2067,6 +2067,27 @@ type partialWriteForge struct {
 	// structural parent and then answers 502, an edge that landed before its
 	// error.
 	failSubIssueAfterLanding bool
+	// failSubIssueBeforeLanding is one-shot (#5454): AddSubIssue answers 502
+	// WITHOUT recording the edge, a write that failed before it landed.
+	failSubIssueBeforeLanding bool
+	// failConfirmParentRead (#5454): when an AddSubIssue failure injector fires,
+	// it ARMS a one-shot 502 of the NEXT IssueParent call. The pre-dispatch and
+	// provider pre-reads precede the link, so they stay healthy and only the
+	// provider's confirm read fails (the double-fault residual).
+	failConfirmParentRead bool
+	confirmReadArmed      bool
+	// subIssueErrorEnvelopeAfterLanding is one-shot (#5454): AddSubIssue RECORDS
+	// the edge and answers HTTP 200 with a GraphQL `errors` envelope, which
+	// githubclient surfaces as ErrValidation, a deterministic refusal.
+	subIssueErrorEnvelopeAfterLanding bool
+	// subIssueRecordsParent, when non-empty, OVERRIDES the parent AddSubIssue
+	// records ("#390"), modelling a DIFFERENT parent observed after the write.
+	subIssueRecordsParent string
+	// failParentLookupLinkedBy is one-shot (#5454 MM4): the GET of THIS issue
+	// number (the proposed parent, e.g. "389") answers 502, and at that moment
+	// ANOTHER ACTOR links the item under it, so structuralParent becomes
+	// "#<number>" even though this system never issued an AddSubIssue.
+	failParentLookupLinkedBy string
 
 	// dropOption, when non-empty, OMITS that column from every subsequent
 	// ProjectFields response — the renamed/removed-option induction the
@@ -2102,6 +2123,13 @@ func servePartialWriteForge(t *testing.T, fx *partialWriteForge) *githubclient.C
 	}
 
 	mux.HandleFunc("GET /repos/{owner}/{repo}/issues/{number}", func(w http.ResponseWriter, r *http.Request) {
+		if fx.failParentLookupLinkedBy != "" && r.PathValue("number") == fx.failParentLookupLinkedBy {
+			fx.structuralParent = "#" + fx.failParentLookupLinkedBy
+			fx.failParentLookupLinkedBy = ""
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = io.WriteString(w, "bad gateway")
+			return
+		}
 		enc, _ := json.Marshal(fx.body)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, fmt.Sprintf(
@@ -2181,6 +2209,12 @@ func servePartialWriteForge(t *testing.T, fx *partialWriteForge) *githubclient.C
 			_, _ = io.WriteString(w, `{"data":{"updateProjectV2ItemFieldValue":{"projectV2Item":{"id":"ITEM"}}}}`)
 		case strings.Contains(body.Query, "IssueParent"):
 			fx.graphql = append(fx.graphql, "IssueParent")
+			if fx.confirmReadArmed {
+				fx.confirmReadArmed = false
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = io.WriteString(w, "bad gateway")
+				return
+			}
 			if fx.structuralParent == "" {
 				_, _ = io.WriteString(w, `{"data":{"repository":{"issue":{"parent":null}}}}`)
 				return
@@ -2189,13 +2223,29 @@ func servePartialWriteForge(t *testing.T, fx *partialWriteForge) *githubclient.C
 				strings.TrimPrefix(fx.structuralParent, "#")+`,"title":"epic"}}}}}`)
 		case strings.Contains(body.Query, "AddSubIssue"):
 			fx.graphql = append(fx.graphql, "AddSubIssue")
+			if fx.failSubIssueBeforeLanding {
+				fx.failSubIssueBeforeLanding = false
+				fx.confirmReadArmed = fx.failConfirmParentRead
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = io.WriteString(w, "bad gateway")
+				return
+			}
 			if v, ok := body.Variables["issueId"].(string); ok {
 				fx.structuralParent = "#" + strings.TrimPrefix(v, "NODE_")
 			}
+			if fx.subIssueRecordsParent != "" {
+				fx.structuralParent = fx.subIssueRecordsParent
+			}
 			if fx.failSubIssueAfterLanding {
 				fx.failSubIssueAfterLanding = false
+				fx.confirmReadArmed = fx.failConfirmParentRead
 				w.WriteHeader(http.StatusBadGateway)
 				_, _ = io.WriteString(w, "bad gateway")
+				return
+			}
+			if fx.subIssueErrorEnvelopeAfterLanding {
+				fx.subIssueErrorEnvelopeAfterLanding = false
+				_, _ = io.WriteString(w, `{"errors":[{"message":"injected deterministic sub-issue refusal"}]}`)
 				return
 			}
 			_, _ = io.WriteString(w, `{"data":{"addSubIssue":{"issue":{"id":"NODE_389"}}}}`)
@@ -3062,7 +3112,9 @@ func TestApplyGrooming_DependsOn502AfterWriteLandedSettlesAlreadyAppliedEndToEnd
 // TestApplyGrooming_EpicLinkEdgeLandedThen502IsNotSettledAlreadyApplied (M2):
 // AddSubIssue records the edge and answers 502. The epic_link is NOT
 // re-settled, so it stays failed rather than re-reading as already_applied
-// with no `Parent epic:` marker ever written.
+// with no `Parent epic:` marker ever written. What the NEXT groom does with
+// that failure (it converges on ledger evidence, #5454) is pinned by
+// TestApplyGrooming_EpicLinkEdgeLandedThen502ConvergesOnNextGroom.
 func TestApplyGrooming_EpicLinkEdgeLandedThen502IsNotSettledAlreadyApplied(t *testing.T) {
 	fx := &partialWriteForge{body: "## Summary", failSubIssueAfterLanding: true}
 	provider := New(servePartialWriteForge(t, fx))
@@ -3138,5 +3190,325 @@ func TestApplyGrooming_ForgeOutageHitsThePerApplyRetryCapEndToEnd(t *testing.T) 
 	}
 	if want := 3*workmgmt.GroomingTransientRetryCandidateCap + (len(edges) - workmgmt.GroomingTransientRetryCandidateCap); len(fx.patches) != want {
 		t.Errorf("PATCHes = %d, want %d", len(fx.patches), want)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// #5454: an epic_link whose AddSubIssue LANDS and then answers 502 converges
+// on the NEXT groom. The provider confirms the edge with one IssueParent read
+// and records GroomingStepEpicEdgeAdded as #2810 ledger evidence; every
+// failure mode of that confirmation records NO evidence. Each test is a genuine
+// two-apply sequence (or pins the read order) through the real core, the real
+// Provider and the stateful forge.
+// ---------------------------------------------------------------------------
+
+// opsAfterFirst counts the `want` ops logged AFTER the first `first` op, or
+// returns -1 when `first` never ran. The core's pre-dispatch read and the
+// provider's pre-read both precede the link, so an IssueParent after the first
+// AddSubIssue can only be the provider's confirm read.
+func opsAfterFirst(ops []string, first, want string) int {
+	for i, op := range ops {
+		if op == first {
+			return countOp(ops[i+1:], want)
+		}
+	}
+	return -1
+}
+
+// TestApplyGrooming_EpicLinkEdgeLandedThen502ConvergesOnNextGroom is #5454's
+// done-means: AddSubIssue records the edge and answers 502. Apply 1 stays
+// failed (the #5225 pin) but records steps_landed [epic_edge_added]; apply 2,
+// holding the ledger apply 1 RECORDED, stamps ONLY the marker and settles
+// applied, never already_applied, and never re-links.
+func TestApplyGrooming_EpicLinkEdgeLandedThen502ConvergesOnNextGroom(t *testing.T) {
+	fx := &partialWriteForge{body: "## Summary", failSubIssueAfterLanding: true}
+	provider := New(servePartialWriteForge(t, fx))
+
+	req1, entryID := epicLinkApply(2237, "#389", nil)
+	req1.RetryPolicy = zeroBackoff
+	res1, err := workmgmt.ApplyGrooming(context.Background(), provider, provider, &recordingSink{}, req1)
+	if err != nil {
+		t.Fatalf("apply 1: %v", err)
+	}
+	rec1 := dependsOnRecord(t, res1, entryID)
+	if rec1.Outcome != workmgmt.GroomingOutcomeFailed || rec1.Attempts != 0 {
+		t.Fatalf("apply 1 = %q/%q attempts=%d, want failed with no in-apply retry", rec1.Outcome, rec1.SkipReason, rec1.Attempts)
+	}
+	if !strings.Contains(rec1.Error, "502") {
+		t.Errorf("apply 1 error = %q, want it naming the 502", rec1.Error)
+	}
+	if len(rec1.StepsLanded) != 1 || rec1.StepsLanded[0] != workmgmt.GroomingStepEpicEdgeAdded {
+		t.Fatalf("apply 1 steps_landed = %v, want [%s] — the confirm read proved the edge landed",
+			rec1.StepsLanded, workmgmt.GroomingStepEpicEdgeAdded)
+	}
+	// STATE READ-BACK: the edge landed and the body carries NO marker.
+	if fx.structuralParent != "#389" {
+		t.Fatalf("structural parent after apply 1 = %q, want #389", fx.structuralParent)
+	}
+	if strings.Contains(fx.body, "Parent epic:") {
+		t.Fatalf("body after apply 1 = %q, want no marker (apply 1 must not write it)", fx.body)
+	}
+
+	req2, entryID2 := epicLinkApply(2237, "#389", ledgerFromRecord(rec1))
+	if entryID2 != entryID {
+		t.Fatalf("entry id changed across runs (%q -> %q); the ledger join is not run-stable", entryID, entryID2)
+	}
+	res2, err := workmgmt.ApplyGrooming(context.Background(), provider, provider, &recordingSink{}, req2)
+	if err != nil {
+		t.Fatalf("apply 2: %v", err)
+	}
+	rec2 := dependsOnRecord(t, res2, entryID)
+	if rec2.Outcome != workmgmt.GroomingOutcomeApplied {
+		t.Fatalf("apply 2 = %q/%q (%+v), want applied — not already_applied without a marker", rec2.Outcome, rec2.SkipReason, rec2)
+	}
+	if n := strings.Count(fx.body, "Parent epic: #389"); n != 1 {
+		t.Errorf("`Parent epic: #389` lines after apply 2 = %d in %q, want exactly 1", n, fx.body)
+	}
+	if n := countOp(fx.graphql, "AddSubIssue"); n != 1 {
+		t.Errorf("AddSubIssue calls = %d, want 1 (the resume must never re-link)", n)
+	}
+}
+
+// TestApplyGrooming_EpicLinkBranch4EdgeLandedThen502SettlesOnNextGroom is the
+// branch-4 shape of #5454 (approval condition MM3): the body ALREADY carries
+// `Parent epic: #389` and the edge is missing, so the write path issues only
+// AddSubIssue, which lands and answers 502. Apply 1 still records the evidence;
+// there is no second step, so apply 2 sees edge plus matching marker and
+// settles already_applied with ZERO body PATCHes across both applies.
+func TestApplyGrooming_EpicLinkBranch4EdgeLandedThen502SettlesOnNextGroom(t *testing.T) {
+	fx := &partialWriteForge{body: "## Summary\n\nParent epic: #389", failSubIssueAfterLanding: true}
+	provider := New(servePartialWriteForge(t, fx))
+
+	req1, entryID := epicLinkApply(2237, "#389", nil)
+	req1.RetryPolicy = zeroBackoff
+	res1, err := workmgmt.ApplyGrooming(context.Background(), provider, provider, &recordingSink{}, req1)
+	if err != nil {
+		t.Fatalf("apply 1: %v", err)
+	}
+	rec1 := dependsOnRecord(t, res1, entryID)
+	if rec1.Outcome != workmgmt.GroomingOutcomeFailed {
+		t.Fatalf("apply 1 outcome = %q, want failed", rec1.Outcome)
+	}
+	if len(rec1.StepsLanded) != 1 || rec1.StepsLanded[0] != workmgmt.GroomingStepEpicEdgeAdded {
+		t.Fatalf("apply 1 steps_landed = %v, want [%s]", rec1.StepsLanded, workmgmt.GroomingStepEpicEdgeAdded)
+	}
+	if fx.structuralParent != "#389" {
+		t.Fatalf("structural parent after apply 1 = %q, want #389", fx.structuralParent)
+	}
+
+	req2, _ := epicLinkApply(2237, "#389", ledgerFromRecord(rec1))
+	res2, err := workmgmt.ApplyGrooming(context.Background(), provider, provider, &recordingSink{}, req2)
+	if err != nil {
+		t.Fatalf("apply 2: %v", err)
+	}
+	rec2 := dependsOnRecord(t, res2, entryID)
+	if rec2.Outcome != workmgmt.GroomingOutcomeSkipped || rec2.SkipReason != workmgmt.GroomingSkipAlreadyApplied {
+		t.Fatalf("apply 2 = %q/%q, want skipped/%s (edge and matching marker both present)",
+			rec2.Outcome, rec2.SkipReason, workmgmt.GroomingSkipAlreadyApplied)
+	}
+	if fx.patches != 0 {
+		t.Errorf("body PATCHes = %d, want 0 (branch 4's marker was already correct)", fx.patches)
+	}
+	if n := strings.Count(fx.body, "Parent epic:"); n != 1 {
+		t.Errorf("marker lines = %d in %q, want exactly the seeded one", n, fx.body)
+	}
+	if n := countOp(fx.graphql, "AddSubIssue"); n != 1 {
+		t.Errorf("AddSubIssue calls = %d, want 1", n)
+	}
+}
+
+// TestApplyGrooming_EpicLink502BeforeLandingRecordsNoEvidence (failure mode a):
+// AddSubIssue answers 502 WITHOUT landing the edge. The confirm read finds no
+// parent, so apply 1 records NO evidence, and apply 2 takes the ordinary write
+// path: a second AddSubIssue plus the marker, settling applied.
+func TestApplyGrooming_EpicLink502BeforeLandingRecordsNoEvidence(t *testing.T) {
+	fx := &partialWriteForge{body: "## Summary", failSubIssueBeforeLanding: true}
+	provider := New(servePartialWriteForge(t, fx))
+
+	req1, entryID := epicLinkApply(2237, "#389", nil)
+	req1.RetryPolicy = zeroBackoff
+	res1, err := workmgmt.ApplyGrooming(context.Background(), provider, provider, &recordingSink{}, req1)
+	if err != nil {
+		t.Fatalf("apply 1: %v", err)
+	}
+	rec1 := dependsOnRecord(t, res1, entryID)
+	if rec1.Outcome != workmgmt.GroomingOutcomeFailed || len(rec1.StepsLanded) != 0 {
+		t.Fatalf("apply 1 = %q steps_landed=%v, want failed with no evidence (the edge never landed)", rec1.Outcome, rec1.StepsLanded)
+	}
+	if fx.structuralParent != "" {
+		t.Fatalf("structural parent after apply 1 = %q, want none", fx.structuralParent)
+	}
+
+	req2, _ := epicLinkApply(2237, "#389", ledgerFromRecord(rec1))
+	res2, err := workmgmt.ApplyGrooming(context.Background(), provider, provider, &recordingSink{}, req2)
+	if err != nil {
+		t.Fatalf("apply 2: %v", err)
+	}
+	rec2 := dependsOnRecord(t, res2, entryID)
+	if rec2.Outcome != workmgmt.GroomingOutcomeApplied {
+		t.Fatalf("apply 2 = %q/%q, want applied through the ordinary write path", rec2.Outcome, rec2.SkipReason)
+	}
+	if n := countOp(fx.graphql, "AddSubIssue"); n != 2 {
+		t.Errorf("AddSubIssue calls = %d, want 2 (apply 2 re-links the edge that never landed)", n)
+	}
+	if fx.structuralParent != "#389" || !strings.Contains(fx.body, "Parent epic: #389") {
+		t.Errorf("after apply 2: structural=%q body=%q, want #389 and its marker", fx.structuralParent, fx.body)
+	}
+}
+
+// TestApplyGrooming_EpicLinkConfirmReadFailureRecordsNoEvidence (failure mode
+// b, the stated double-fault residual): AddSubIssue lands and answers 502, and
+// the confirm read ALSO answers 502. Apply 1 records NO evidence and keeps the
+// ORIGINAL link error, and apply 2 fails closed to already_applied with zero
+// PATCHes.
+//
+// The confirm-read guard's `err != nil` half has no counterfactual of its own:
+// it is MASKED, because IssueParent returns a nil parent alongside its error,
+// so `landed == nil` alone already returns false. This test pins the
+// observable outcome of that guard instead.
+func TestApplyGrooming_EpicLinkConfirmReadFailureRecordsNoEvidence(t *testing.T) {
+	fx := &partialWriteForge{body: "## Summary", failSubIssueAfterLanding: true, failConfirmParentRead: true}
+	provider := New(servePartialWriteForge(t, fx))
+
+	req1, entryID := epicLinkApply(2237, "#389", nil)
+	req1.RetryPolicy = zeroBackoff
+	res1, err := workmgmt.ApplyGrooming(context.Background(), provider, provider, &recordingSink{}, req1)
+	if err != nil {
+		t.Fatalf("apply 1: %v", err)
+	}
+	rec1 := dependsOnRecord(t, res1, entryID)
+	if rec1.Outcome != workmgmt.GroomingOutcomeFailed || len(rec1.StepsLanded) != 0 {
+		t.Fatalf("apply 1 = %q steps_landed=%v, want failed with no evidence (the confirm read failed)", rec1.Outcome, rec1.StepsLanded)
+	}
+	if !strings.Contains(rec1.Error, "link parent epic #389") || !strings.Contains(rec1.Error, "502") {
+		t.Errorf("apply 1 error = %q, want the ORIGINAL link 502, not the confirm-read error", rec1.Error)
+	}
+	if n := opsAfterFirst(fx.graphql, "AddSubIssue", "IssueParent"); n != 1 {
+		t.Fatalf("IssueParent reads after AddSubIssue = %d, want exactly the 1 (failed) confirm read", n)
+	}
+	if fx.structuralParent != "#389" {
+		t.Fatalf("structural parent after apply 1 = %q, want #389", fx.structuralParent)
+	}
+
+	req2, _ := epicLinkApply(2237, "#389", ledgerFromRecord(rec1))
+	res2, err := workmgmt.ApplyGrooming(context.Background(), provider, provider, &recordingSink{}, req2)
+	if err != nil {
+		t.Fatalf("apply 2: %v", err)
+	}
+	rec2 := dependsOnRecord(t, res2, entryID)
+	if rec2.Outcome != workmgmt.GroomingOutcomeSkipped || rec2.SkipReason != workmgmt.GroomingSkipAlreadyApplied {
+		t.Fatalf("apply 2 = %q/%q, want skipped/%s (no evidence: fail closed)",
+			rec2.Outcome, rec2.SkipReason, workmgmt.GroomingSkipAlreadyApplied)
+	}
+	if fx.patches != 0 || strings.Contains(fx.body, "Parent epic:") {
+		t.Errorf("patches=%d body=%q, want zero PATCHes and no marker", fx.patches, fx.body)
+	}
+}
+
+// TestApplyGrooming_EpicLinkDeterministicLinkErrorIsNotConfirmed (failure mode
+// c): AddSubIssue lands the edge and answers HTTP 200 with a GraphQL `errors`
+// envelope, which githubclient surfaces as ErrValidation. That is a
+// deterministic refusal, so no confirm read is issued and NO evidence is
+// recorded even though the edge is really there.
+func TestApplyGrooming_EpicLinkDeterministicLinkErrorIsNotConfirmed(t *testing.T) {
+	fx := &partialWriteForge{body: "## Summary", subIssueErrorEnvelopeAfterLanding: true}
+	provider := New(servePartialWriteForge(t, fx))
+
+	req, entryID := epicLinkApply(2237, "#389", nil)
+	req.RetryPolicy = zeroBackoff
+	res, err := workmgmt.ApplyGrooming(context.Background(), provider, provider, &recordingSink{}, req)
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	rec := dependsOnRecord(t, res, entryID)
+	if rec.Outcome != workmgmt.GroomingOutcomeFailed {
+		t.Fatalf("outcome = %q, want failed", rec.Outcome)
+	}
+	if n := opsAfterFirst(fx.graphql, "AddSubIssue", "IssueParent"); n != 0 {
+		t.Errorf("IssueParent reads after AddSubIssue = %d (ops %v), want 0 — a deterministic refusal issues no confirm read", n, fx.graphql)
+	}
+	if len(rec.StepsLanded) != 0 {
+		t.Errorf("steps_landed = %v, want none for a deterministic refusal", rec.StepsLanded)
+	}
+	if fx.structuralParent != "#389" {
+		t.Errorf("structural parent = %q, want #389 (the fixture landed the edge)", fx.structuralParent)
+	}
+}
+
+// TestApplyGrooming_EpicLinkConfirmReadNamingAnotherParentRecordsNoEvidence
+// (failure mode d): AddSubIssue answers 502 and the confirm read shows a
+// DIFFERENT parent (#390). Only an edge naming the PROPOSED parent is evidence.
+func TestApplyGrooming_EpicLinkConfirmReadNamingAnotherParentRecordsNoEvidence(t *testing.T) {
+	fx := &partialWriteForge{body: "## Summary", failSubIssueAfterLanding: true, subIssueRecordsParent: "#390"}
+	provider := New(servePartialWriteForge(t, fx))
+
+	req, entryID := epicLinkApply(2237, "#389", nil)
+	req.RetryPolicy = zeroBackoff
+	res, err := workmgmt.ApplyGrooming(context.Background(), provider, provider, &recordingSink{}, req)
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	rec := dependsOnRecord(t, res, entryID)
+	if rec.Outcome != workmgmt.GroomingOutcomeFailed {
+		t.Fatalf("outcome = %q, want failed", rec.Outcome)
+	}
+	// The confirm read RAN, so the parent comparison is what rejected it.
+	if n := opsAfterFirst(fx.graphql, "AddSubIssue", "IssueParent"); n != 1 {
+		t.Fatalf("IssueParent reads after AddSubIssue = %d, want 1 confirm read", n)
+	}
+	if len(rec.StepsLanded) != 0 {
+		t.Errorf("steps_landed = %v, want none — the confirm read named #390, not the proposed #389", rec.StepsLanded)
+	}
+	if fx.structuralParent != "#390" {
+		t.Errorf("structural parent = %q, want #390", fx.structuralParent)
+	}
+}
+
+// TestApplyGrooming_EpicLinkParentLookupFailureRecordsNoEvidence (approval
+// condition MM4): linkEpic's parent IssueNodeID lookup answers 502, and in that
+// window ANOTHER ACTOR links the item under the proposed parent. This system
+// never issued an AddSubIssue, so the edge is not its half-write: no evidence
+// is stamped, and apply 2 fails closed to already_applied with zero PATCHes.
+//
+// It uses the NON-retrying client (newPartialWriteForge): the production
+// retryTransport would replay the failed GET and hide the lookup failure.
+func TestApplyGrooming_EpicLinkParentLookupFailureRecordsNoEvidence(t *testing.T) {
+	fx := &partialWriteForge{body: "## Summary", failParentLookupLinkedBy: "389"}
+	provider := New(newPartialWriteForge(t, fx))
+
+	req1, entryID := epicLinkApply(2237, "#389", nil)
+	res1, err := workmgmt.ApplyGrooming(context.Background(), provider, provider, &recordingSink{}, req1)
+	if err != nil {
+		t.Fatalf("apply 1: %v", err)
+	}
+	rec1 := dependsOnRecord(t, res1, entryID)
+	if rec1.Outcome != workmgmt.GroomingOutcomeFailed {
+		t.Fatalf("apply 1 outcome = %q, want failed", rec1.Outcome)
+	}
+	if !strings.Contains(rec1.Error, "resolve parent epic #389") || !strings.Contains(rec1.Error, "502") {
+		t.Errorf("apply 1 error = %q, want the parent-lookup 502", rec1.Error)
+	}
+	if len(rec1.StepsLanded) != 0 {
+		t.Fatalf("apply 1 steps_landed = %v, want none — the lookup failed before any AddSubIssue was issued", rec1.StepsLanded)
+	}
+	if n := countOp(fx.graphql, "AddSubIssue"); n != 0 {
+		t.Fatalf("AddSubIssue calls = %d, want 0", n)
+	}
+	if fx.structuralParent != "#389" {
+		t.Fatalf("structural parent after apply 1 = %q, want #389 (linked by another actor)", fx.structuralParent)
+	}
+
+	req2, _ := epicLinkApply(2237, "#389", ledgerFromRecord(rec1))
+	res2, err := workmgmt.ApplyGrooming(context.Background(), provider, provider, &recordingSink{}, req2)
+	if err != nil {
+		t.Fatalf("apply 2: %v", err)
+	}
+	rec2 := dependsOnRecord(t, res2, entryID)
+	if rec2.Outcome != workmgmt.GroomingOutcomeSkipped || rec2.SkipReason != workmgmt.GroomingSkipAlreadyApplied {
+		t.Fatalf("apply 2 = %q/%q, want skipped/%s (no evidence: fail closed)",
+			rec2.Outcome, rec2.SkipReason, workmgmt.GroomingSkipAlreadyApplied)
+	}
+	if fx.patches != 0 {
+		t.Errorf("body PATCHes = %d, want 0", fx.patches)
 	}
 }

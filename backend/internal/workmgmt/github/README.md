@@ -61,7 +61,7 @@ Why a GitHub App installation token can't board Project #7:
 
 `ApplyGroomingMutation` ends `return res, markGroomingTransient(ctx, req.Kind, err)`, so the core's bounded in-apply re-settle (`../README.md`, "Bounded transient re-settle") can re-run a candidate whose write hit a forge blip. Preflight errors are never marked; nothing reached the forge. The classifier works in this order:
 
-1. **Kind gate.** Only `depends_on_add`, `label_set`, `close_duplicate` and `close_not_planned` are ever marked (`workmgmt.GroomingMutationKind.TransientRetrySafe`). An `epic_link`, board or field error is returned unmarked whatever it says, so this provider stays safe even if the core's own gate were removed.
+1. **Kind gate.** Only `depends_on_add`, `label_set`, `close_duplicate` and `close_not_planned` are ever marked (`workmgmt.GroomingMutationKind.TransientRetrySafe`). An `epic_link`, board or field error is returned unmarked whatever it says, so this provider stays safe even if the core's own gate were removed. An `epic_link` whose `AddSubIssue` landed and then answered 502 therefore stays `failed` in-apply; it converges on the NEXT apply instead, because `groomingLinkEpic` records the landed edge as `steps_landed` when a confirm read proves it (#5454, see "Partial-write evidence" below).
 2. **The APPLY ctx, not the error.** A done apply ctx is never transient. `groomingErrorTransient` keys on `applyCtx.Err()` and never on `errors.Is(err, context.DeadlineExceeded)`: net/http's per-request client-timeout error implements `Is(context.DeadlineExceeded)` (`timeoutError.Is`, Go `src/net/http/transport.go`), so keying on the sentinel would misread a request timeout under a live budget as budget expiry.
 3. **Deny-list.** `ErrForbidden`, `ErrNotFound`, `ErrValidation`, `*UnsupportedGroomingKindError`, `*ParentEpicConflictError`, `*workmgmt.UnavailableError` and `*workmgmt.PartialGroomingWriteError` are never transient, even when the chain also wraps a transport fault. EVERY 403 is denied, including GitHub's secondary-rate-limit 403: `githubclient.classifyStatus` collapses every 401/403 into `ErrForbidden` and drops the response headers, so the header-gated rate-limit 403 that `retryableStatus` recognises cannot be told apart from a permission 403 at this layer.
 4. **Positive round-trip evidence only (approval condition N1a).** What is left is transient only when it came from an HTTP round trip: a `*url.Error` from `http.Client.Do` (any Op but `parse`, which is a locally-built URL) or another `net.Error`, or a `classifyStatus` 5xx or 429, matched as `githubclient: <op>: <status>: ` at the START of an error on the chain. githubclient's local failures — a missing `TokenProvider`, a marshal or decode wrap, a `buildRequest` URL error, a token-mint refusal — are not transient unless they wrap a transport fault.
@@ -94,7 +94,7 @@ Why the change: keying on the marker reported a body-marked-but-structurally-unl
 
 Refs are compared NORMALIZED (`renderParentEpicMarker`, `1437` ≡ `#1437`), so a suggested fix written either way diffs equal.
 
-**Order is deliberate on the write path: link first, marker second.** A marker written before a failed link would claim a relationship that does not exist and would *suppress* the retry. This way a failure between the two is loud (an error, candidate recorded failed) and the next apply re-attempts; the residual is that the re-attempted `AddSubIssue` may be refused by GitHub (a duplicate edge, or the 100 sub-issue cap), which surfaces as a failed candidate rather than as a false "applied".
+**Order is deliberate on the write path: link first, marker second.** A marker written before a failed link would claim a relationship that does not exist and would *suppress* the retry. This way a failure between the two is loud (an error, candidate recorded failed). When the edge did NOT land, the next apply re-attempts the link; the residual is that the re-attempted `AddSubIssue` may be refused by GitHub (a duplicate edge, or the 100 sub-issue cap), which surfaces as a failed candidate rather than as a false "applied". When the edge DID land (the marker PATCH failed, or `AddSubIssue`'s answer was lost and a confirm read shows the edge, #5454), the failure carries `epic_edge_added` and the next apply never re-links: the #2810 resume stamps the marker alone, or, for branch 4, settles `already_applied` on the edge plus the matching marker.
 
 It **refuses rather than re-parents** in branches 1 and 3 because this provider has no primitive to re-parent with: `linkEpic`'s only edge write is `AddSubIssue`, which ADDS an edge, and the client carries no sub-issue removal and no replace-parent option.
 
@@ -303,7 +303,7 @@ provider-neutral rule that decides whether to resume lives in
 `backend/internal/workmgmt` — see that package's README for the ledger's
 semantics and its stated residual.
 
-**The four producing sites** — two FIRST-attempt sites and two RESUME sites. A
+**The five producing sites** — three FIRST-attempt sites and two RESUME sites. A
 resume write that itself fails is still a half-write and must say so: a plain
 error there would settle the entry `failed` with NO `steps_landed`, which under
 the core's latest-record-wins bound ERASES the very evidence the resume ran on,
@@ -326,6 +326,28 @@ SAME landed step the first failure carried.
   the marker `UpdateIssue` failed, it returns
   `*workmgmt.PartialGroomingWriteError{Steps: [epic_edge_added]}` instead of the
   bare wrap.
+- `groomingLinkEpic` branch 4/5, the CONFIRM-READ producer (#5454): when
+  `linkEpic` FAILED ambiguously and a confirm read showed the proposed parent,
+  it returns the same typed error with the ORIGINAL link error as `Cause`, so
+  the audit row still names the 502. `epicEdgeLandedAfterLinkError` decides it
+  in four gates: the error came from the `AddSubIssue` call itself (`linkEpic`
+  tags that failure with the unexported `subIssueLinkError`, whose `Error()` is
+  byte-identical to the bare wrap and whose `Unwrap()` returns it, so `File`'s
+  `EpicLinkError` and `LinkToEpic`'s error are unchanged; only this path
+  inspects the tag); it is ambiguous
+  (`groomingErrorTransient`: a 5xx, a 429 or a transport fault with the apply
+  ctx live); one `IssueParent` read succeeds; and that read names THE PROPOSED
+  parent. No marker is written in that apply. Branch 5's next apply resumes the
+  marker; branch 4's marker is already correct, so its next apply settles
+  `already_applied` with zero PATCHes. NO evidence (the next groom settles
+  `already_applied` without a marker) for: a deterministic refusal, an expired
+  apply ctx, a failed confirm read, a confirm read naming none or another
+  parent, a failed parent-node lookup, a read-after-write race in which the
+  edge lands moments after the confirm read, and items left edge-without-marker
+  by failed rows written before #5454, which are NOT healed. Pinned by
+  `TestApplyGrooming_EpicLinkEdgeLandedThen502ConvergesOnNextGroom`,
+  `..._EpicLinkBranch4EdgeLandedThen502SettlesOnNextGroom` and one test per
+  no-evidence mode (`../README.md`, "The epic_link settle ladder").
 - The BOARD RESUME write (`groomingMoveCard`) and the EPIC RESUME write
   (`groomingLinkEpic` branch 1), when they fail, return the same typed error
   carrying the same step — `board_item_added` and `epic_edge_added`
