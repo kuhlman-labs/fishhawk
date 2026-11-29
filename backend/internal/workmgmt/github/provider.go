@@ -650,7 +650,10 @@ func (e *boardPlacementStepError) Error() string {
 func (e *boardPlacementStepError) Unwrap() error { return e.Cause }
 
 // linkEpic resolves the parent-epic reference (#N or N) to its node id
-// and links the new issue as its sub-issue.
+// and links the new issue as its sub-issue. An AddSubIssue failure comes back
+// tagged as *subIssueLinkError so the grooming path can tell the one phase
+// that can land an edge from the parent lookup before it (#5454); the tag
+// changes neither the message nor any errors.Is/As classification.
 func (p *Provider) linkEpic(ctx context.Context, scope forge.CredentialScope, repo forge.RepoRef, epicRef, childNodeID string) error {
 	number, err := parseIssueRef(epicRef)
 	if err != nil {
@@ -661,10 +664,21 @@ func (p *Provider) linkEpic(ctx context.Context, scope forge.CredentialScope, re
 		return fmt.Errorf("workmgmt/github: resolve parent epic #%d: %w", number, err)
 	}
 	if err := p.api.AddSubIssue(ctx, scope, parentNodeID, childNodeID); err != nil {
-		return fmt.Errorf("workmgmt/github: link parent epic #%d: %w", number, err)
+		return &subIssueLinkError{Cause: fmt.Errorf("workmgmt/github: link parent epic #%d: %w", number, err)}
 	}
 	return nil
 }
+
+// subIssueLinkError marks a linkEpic error that came from the AddSubIssue call
+// itself, the only phase of linkEpic that can land an edge (#5454). Error()
+// is the cause's message UNCHANGED and Unwrap returns the cause, so File's
+// EpicLinkError text, LinkToEpic's error and every errors.Is/As
+// classification are identical to the untagged error. Only the grooming
+// path's epicEdgeLandedAfterLinkError inspects the tag.
+type subIssueLinkError struct{ Cause error }
+
+func (e *subIssueLinkError) Error() string { return e.Cause.Error() }
+func (e *subIssueLinkError) Unwrap() error { return e.Cause }
 
 // LinkToEpic attaches the already-filed issue req.Child as a sub-issue of
 // req.Epic — the same link File applies best-effort after a create — so a

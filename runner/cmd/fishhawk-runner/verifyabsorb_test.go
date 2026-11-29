@@ -445,6 +445,9 @@ exit 97
 			verifyCmd:           "sh " + script,
 			verifyMaxIterations: maxIter,
 			scopeFiles:          []upload.ScopeFile{{Path: "moda/a/a.go", Operation: "modify"}},
+			// These tests script the scoped pre-pass + (c2) pair on every
+			// iteration; their subject is the absorb, not the #5693 skip.
+			scopedPrepass: scopedPrepassAlways,
 		},
 		repo: repo, dir: dir, steps: steps,
 	}
@@ -592,6 +595,40 @@ func TestRunVerifyFixLoop_OutsideFlakeAbsorbedAtExhaustion(t *testing.T) {
 	var ge gateEvidencePayload
 	if err := json.Unmarshal(ev.Payload, &ge); err != nil || ge.FlakeAbsorbed == nil || ge.FlakeAbsorbed.TreeSHA != tree {
 		t.Errorf("gate_evidence.flake_absorbed = %+v (%v)", ge.FlakeAbsorbed, err)
+	}
+}
+
+// TestRunVerifyFixLoop_AutoFirstIterationFullDecidesAbsorb (#5693): under the
+// auto default the first iteration runs the FULL form directly, so that verify
+// is the deciding one. It must carry the fresh #4229 absorb nonce and be the
+// nonce decideFlakeAbsorb checks: an outside-only failure at exhaustion whose
+// attest matches the call's own nonce is absorbed by one scoped re-run.
+func TestRunVerifyFixLoop_AutoFirstIterationFullDecidesAbsorb(t *testing.T) {
+	f := newAbsorbFixture(t, 0,
+		absorbOutsideStep(goodAbsorbAttest()),                                // iter 0: direct full fail outside
+		absorbStep{pkgs: "modb/b", out: "ok  \texample.com/modb/b\t0.02s\n"}, // absorb re-run
+	)
+	f.cfg.scopedPrepass = "" // the production (auto) default
+	inv := cappedInvoker(t, 0, editModaA(f.repo))
+	res, tree, log := f.run(t, inv)
+	calls := f.assertCalls(t)
+
+	if !res.OK || tree == "" {
+		t.Fatalf("OK=%t tree=%q, want an absorbed pass decided by the direct full verify\n%s", res.OK, tree, log)
+	}
+	if len(calls) == 2 {
+		if !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(calls[0].nonce) {
+			t.Errorf("the direct first-iteration full verify carried nonce %q, want 32 hex", calls[0].nonce)
+		}
+		if calls[1].nonce != "" {
+			t.Errorf("the scoped absorb re-run carried nonce %q, want none", calls[1].nonce)
+		}
+	}
+	if n := len(eventPayloads(t, res, verifyFlakeAbsorbedEvent)); n != 1 {
+		t.Errorf("verify_flake_absorbed events = %d, want 1\n%s", n, log)
+	}
+	if n := strings.Count(log, `"event":"verify_scoped_prepass_skipped"`); n != 1 {
+		t.Errorf("verify_scoped_prepass_skipped lines = %d, want 1 (the first iteration only)\n%s", n, log)
 	}
 }
 

@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"slices"
 	"sort"
@@ -12964,6 +12965,8 @@ func TestRun_VerifyFixLoop_InfraFlakeRetry_NoBudgetBurn(t *testing.T) {
 		{"vanished Go build-cache entry (#3901)", goCacheVanishedOutput3901},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			// Pin the production (auto) default against an ambient override (#5693).
+			t.Setenv(gateScopedPrepassEnvVar, "")
 			repo := verifyFixBaseRepo(t)
 			// The scope tree is green from the start — the only failure is the flake.
 			mustWrite(t, filepath.Join(repo, "mod", "reg.go"), regGetFixed)
@@ -13019,15 +13022,18 @@ func TestRun_VerifyFixLoop_InfraFlakeRetry_NoBudgetBurn(t *testing.T) {
 					flakeRetries++
 				}
 			}
-			// THREE verify_run events since #3315, not two, and the exact count is
-			// kept exact rather than relaxed to a bound: the flaked run and the
-			// retried run are both the SCOPED form (this fixture's scope carries
-			// Go files), and the retried run PASSES, which is precisely what
-			// triggers the FULL re-verify that makes a passing iteration
-			// authoritative. A `>= 2` here would stop discriminating a dropped
-			// re-verify, which is the control the count exists to pin.
-			if verifyRuns != 3 {
-				t.Errorf("verify_run events = %d, want 3 (scoped flaked + scoped retried + the #3315 FULL re-verify)", verifyRuns)
+			// TWO verify_run events under the #5693 auto default, both the FULL
+			// form: the in-place infra re-run is still the FIRST iteration (no
+			// fix agent has run), so it skips the #3315 scoped pre-pass exactly
+			// as the flaked run did, and its full pass is the deciding verify
+			// (no (c2) re-verify). The count is kept exact rather than relaxed to
+			// a bound: a skip keyed on anything but the fix re-invoke (e.g. the
+			// attempt count) would make the re-run scoped-then-full, three runs.
+			if verifyRuns != 2 {
+				t.Errorf("verify_run events = %d, want 2 (full flaked + full retried, no scoped pre-pass before a fix)", verifyRuns)
+			}
+			if full, scoped := strings.Count(stderr.String(), `"event":"verify_form_outcome"`), strings.Count(stderr.String(), `"form":"scoped","outcome"`); full != 2 || scoped != 0 {
+				t.Errorf("verify_form_outcome lines = %d (scoped %d), want 2, both form full:\n%s", full, scoped, stderr.String())
 			}
 			if flakeRetries != 1 {
 				t.Errorf("verify_infra_flake_retry events = %d, want 1 (recorded, not swallowed)", flakeRetries)
@@ -13038,6 +13044,59 @@ func TestRun_VerifyFixLoop_InfraFlakeRetry_NoBudgetBurn(t *testing.T) {
 			// Budget NOT burned: 2 verify attempts against max_iterations=1, passed.
 			assertVerifySummary(t, events, "passed", 2, 1)
 		})
+	}
+}
+
+// TestRun_ScopedPrepassEnvAlwaysReachesLoop (#5693): FISHHAWK_GATE_SCOPED_PREPASS
+// parsed by run() reaches runVerifyFixLoop. With always, a passing FIRST
+// iteration runs the scoped pre-pass then the full re-verify (two verify_run
+// events); the auto default would run the full form once.
+func TestRun_ScopedPrepassEnvAlwaysReachesLoop(t *testing.T) {
+	t.Setenv(gateScopedPrepassEnvVar, "always")
+	repo := verifyFixBaseRepo(t)
+	mustWrite(t, filepath.Join(repo, "mod", "reg.go"), regGetFixed)
+	mustWrite(t, filepath.Join(repo, "mod", "reg_test.go"), regGetTest)
+
+	invoker := &fakeInvoker{mirrorWorkingTreeFrom: repo, canned: agent.Result{OK: true, Events: []agent.Event{{Kind: "invocation_start"}}}}
+	withFakeInvoker(t, invoker)
+	implementEnv(t, "kuhlman-labs/fishhawk", "main")
+	logPath := filepath.Join(t.TempDir(), "verifyforms.log")
+	fu := newFakeUploader(t)
+	fu.promptResp = &upload.FetchedPrompt{
+		StageID:             verifyFixStageID,
+		StageType:           "implement",
+		Prompt:              "implement",
+		PromptHash:          "h",
+		VerifyCommand:       verifyFormRecorder(logPath, 0, 0),
+		VerifyMaxIterations: 1,
+		ScopeFiles: []upload.ScopeFile{
+			{Path: "mod/reg.go", Operation: "modify"},
+			{Path: "mod/reg_test.go", Operation: "create"},
+		},
+	}
+	withFakeUploader(t, fu)
+	withFakeGitOps(t, &fakePusher{}, &fakePROpener{})
+
+	bundlePath := filepath.Join(t.TempDir(), "trace.jsonl.gz")
+	var stderr strings.Builder
+	if got := run(verifyFixRunArgs(repo, bundlePath), &stderr); got != exitOK {
+		t.Fatalf("run = %d, want exitOK:\n%s", got, stderr.String())
+	}
+	lines := readVerifyFormLog(t, logPath)
+	if len(lines) != 2 || !strings.Contains(lines[0], "pkgs=[mod]") || !strings.Contains(lines[1], "pkgs=[]") {
+		t.Errorf("verify invocations = %q, want [pkgs=[mod] …, pkgs=[] …] (always: scoped pre-pass then full re-verify on the first iteration)", lines)
+	}
+	verifyRuns := 0
+	for _, ev := range readBundleEvents(t, bundlePath) {
+		if ev.Kind == "verify_run" {
+			verifyRuns++
+		}
+	}
+	if verifyRuns != 2 {
+		t.Errorf("verify_run events = %d, want 2 (scoped + full)", verifyRuns)
+	}
+	if strings.Contains(stderr.String(), `"event":"verify_scoped_prepass_skipped"`) {
+		t.Errorf("always must never skip the pre-pass:\n%s", stderr.String())
 	}
 }
 
@@ -18115,6 +18174,7 @@ func TestStampVerifyRunChangeID_NonEmptySetsChangeID(t *testing.T) {
 // authoritative-is-last read depends on.
 func TestRunVerifyFixLoop_StampsOneChangeIDOnBothVerifyForms(t *testing.T) {
 	repo, cfg := autoformatRepo(t, "true")
+	cfg.scopedPrepass = scopedPrepassAlways // the subject is the two-form iteration (#5693)
 	// Reformat the seeded file so the auto-format absorb does not fire; the
 	// loop's first iteration must simply pass both forms.
 	mustWrite(t, filepath.Join(repo, "fmtme.go"), "package p\n")
@@ -30737,6 +30797,7 @@ var verifyScopeGoFiles = []upload.ScopeFile{{Path: "pkga/a.go", Operation: "crea
 // gate must be unnarrowable. Every invocation carries the owner marker.
 func TestRunVerifyFixLoop_ScopedThenFullOnPass(t *testing.T) {
 	cfg, logPath := verifyFixLoopScopeFixture(t, verifyScopeGoFiles, 0, 0)
+	cfg.scopedPrepass = scopedPrepassAlways // the subject is the two-form iteration (#5693)
 	res := agent.Result{OK: true}
 	var logSink strings.Builder
 	invoker := &fakeInvoker{canned: agent.Result{OK: true}}
@@ -30830,6 +30891,7 @@ func TestRunVerifyFixLoop_UndecodableScopeRunsOneFullVerify(t *testing.T) {
 // full form (there is nothing to confirm).
 func TestRunVerifyFixLoop_ScopedFailureReinvokesWithBudget(t *testing.T) {
 	cfg, logPath := verifyFixLoopScopeFixture(t, verifyScopeGoFiles, 1, 0)
+	cfg.scopedPrepass = scopedPrepassAlways // the subject is the two-form iteration (#5693)
 	res := agent.Result{OK: true}
 	var logSink strings.Builder
 	invoker := &fakeInvoker{canned: agent.Result{OK: true}}
@@ -30857,6 +30919,7 @@ func TestRunVerifyFixLoop_ScopedFailureReinvokesWithBudget(t *testing.T) {
 func TestRunVerifyFixLoop_ScopedPassFullFailIsAnOrdinaryFailure(t *testing.T) {
 	t.Run("budget remaining re-invokes the agent", func(t *testing.T) {
 		cfg, logPath := verifyFixLoopScopeFixture(t, verifyScopeGoFiles, 0, 1)
+		cfg.scopedPrepass = scopedPrepassAlways // the subject is the two-form iteration (#5693)
 		res := agent.Result{OK: true}
 		var logSink strings.Builder
 		invoker := &fakeInvoker{canned: agent.Result{OK: true}}
@@ -30879,6 +30942,7 @@ func TestRunVerifyFixLoop_ScopedPassFullFailIsAnOrdinaryFailure(t *testing.T) {
 
 	t.Run("budget exhausted demotes and returns no verified tree", func(t *testing.T) {
 		cfg, _ := verifyFixLoopScopeFixture(t, verifyScopeGoFiles, 0, 1)
+		cfg.scopedPrepass = scopedPrepassAlways // the subject is the two-form iteration (#5693)
 		cfg.verifyMaxIterations = 0
 		res := agent.Result{OK: true}
 		var logSink strings.Builder
@@ -30901,6 +30965,184 @@ func TestRunVerifyFixLoop_ScopedPassFullFailIsAnOrdinaryFailure(t *testing.T) {
 			t.Errorf("FailureCategory = %q, want A (the loop demotes exactly as before #3315)", res.FailureCategory)
 		}
 	})
+}
+
+// formOutcomeLines returns the (iteration, form) pairs of the loop's
+// verify_form_outcome lines, in order.
+func formOutcomeLines(t *testing.T, log string) []string {
+	t.Helper()
+	re := regexp.MustCompile(`"event":"verify_form_outcome","run_id":"[^"]*","stage_id":"[^"]*","iteration":(\d+),"form":"(\w+)"`)
+	var out []string
+	for _, m := range re.FindAllStringSubmatch(log, -1) {
+		out = append(out, m[1]+":"+m[2])
+	}
+	return out
+}
+
+// callPkgs extracts each recorded call's pkgs=[…] member.
+func callPkgs(lines []string) []string {
+	var out []string
+	for _, l := range lines {
+		if i := strings.Index(l, " owner="); i >= 0 {
+			l = l[:i]
+		}
+		out = append(out, l)
+	}
+	return out
+}
+
+// TestRunVerifyFixLoop_ScopedPrepassAutoSkipsFirstIteration (#5693): under the
+// zero-value (auto) mode the FIRST iteration runs ONE verify, the full form,
+// and the fix iteration after the re-invoke still runs scoped then full.
+func TestRunVerifyFixLoop_ScopedPrepassAutoSkipsFirstIteration(t *testing.T) {
+	cfg, logPath := verifyFixLoopScopeFixture(t, verifyScopeGoFiles, 0, 1)
+	res := agent.Result{OK: true}
+	var logSink strings.Builder
+	invoker := &fakeInvoker{canned: agent.Result{OK: true}}
+
+	reinvoked, tree, err := runVerifyFixLoop(context.Background(), &cfg, nil, "", invoker, agent.Invocation{}, &res, &logSink)
+	if err != nil {
+		t.Fatalf("fix loop returned an error: %v\n%s", err, logSink.String())
+	}
+	log := logSink.String()
+	if got, want := callPkgs(readVerifyFormLog(t, logPath)), []string{"pkgs=[]", "pkgs=[pkga]", "pkgs=[]"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("verify invocations = %q, want %q (first iteration full only; fix iteration scoped then full)", got, want)
+	}
+	if !reinvoked {
+		t.Errorf("a failing first iteration with budget remaining must re-invoke the agent")
+	}
+	if got, want := formOutcomeLines(t, log), []string{"1:full", "2:scoped", "2:full"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("verify_form_outcome (iteration:form) = %q, want %q\n%s", got, want, log)
+	}
+	if n := strings.Count(log, `"event":"verify_scoped_prepass_skipped"`); n != 1 ||
+		!strings.Contains(log, `"event":"verify_scoped_prepass_skipped","run_id":"","stage_id":"","iteration":1,"mode":"auto"`) {
+		t.Errorf("want exactly one verify_scoped_prepass_skipped at iteration 1 with mode auto, got %d:\n%s", n, log)
+	}
+	if tree != "" {
+		t.Errorf("a red full form returned verified tree %q", tree)
+	}
+	if res.OK || res.FailureCategory != "A" {
+		t.Errorf("OK=%t category=%q, want a category-A demotion", res.OK, res.FailureCategory)
+	}
+}
+
+// TestRunVerifyFixLoop_ScopedPrepassAlwaysRunsTheShapeOnEveryIteration: the
+// always arm restores the pre-#5693 shape on the same fixture — scoped, full,
+// then scoped, full on the fix iteration — and never logs a skip.
+func TestRunVerifyFixLoop_ScopedPrepassAlwaysRunsTheShapeOnEveryIteration(t *testing.T) {
+	cfg, logPath := verifyFixLoopScopeFixture(t, verifyScopeGoFiles, 0, 1)
+	cfg.scopedPrepass = scopedPrepassAlways
+	res := agent.Result{OK: true}
+	var logSink strings.Builder
+	if _, _, err := runVerifyFixLoop(context.Background(), &cfg, nil, "", &fakeInvoker{canned: agent.Result{OK: true}}, agent.Invocation{}, &res, &logSink); err != nil {
+		t.Fatalf("fix loop returned an error: %v\n%s", err, logSink.String())
+	}
+	if got, want := callPkgs(readVerifyFormLog(t, logPath)), []string{"pkgs=[pkga]", "pkgs=[]", "pkgs=[pkga]", "pkgs=[]"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("verify invocations = %q, want %q", got, want)
+	}
+	if strings.Contains(logSink.String(), `"event":"verify_scoped_prepass_skipped"`) {
+		t.Errorf("always must never skip the pre-pass:\n%s", logSink.String())
+	}
+}
+
+// TestRunVerifyFixLoop_ScopedPrepassAutoFirstPassRunsOneFullVerify (#5693): a
+// first iteration that passes under auto pays exactly ONE verify — the full
+// form, which is the deciding verify, so (c2) does not re-run it.
+func TestRunVerifyFixLoop_ScopedPrepassAutoFirstPassRunsOneFullVerify(t *testing.T) {
+	cfg, logPath := verifyFixLoopScopeFixture(t, verifyScopeGoFiles, 0, 0)
+	res := agent.Result{OK: true}
+	var logSink strings.Builder
+	reinvoked, tree, err := runVerifyFixLoop(context.Background(), &cfg, nil, "", &fakeInvoker{canned: agent.Result{OK: true}}, agent.Invocation{}, &res, &logSink)
+	if err != nil {
+		t.Fatalf("fix loop returned an error: %v\n%s", err, logSink.String())
+	}
+	lines := readVerifyFormLog(t, logPath)
+	if len(lines) != 1 || !strings.Contains(lines[0], "pkgs=[]") || !strings.Contains(lines[0], "owner=[runner]") {
+		t.Fatalf("verify invocations = %q, want exactly one full-form call carrying the owner marker", lines)
+	}
+	if reinvoked {
+		t.Errorf("a passing first iteration must not re-invoke the agent")
+	}
+	if tree == "" {
+		t.Errorf("a passing direct full verify must yield a #960 verified tree")
+	}
+	if n := len(eventPayloads(t, res, "verify_run")); n != 1 {
+		t.Errorf("verify_run events = %d, want 1", n)
+	}
+	if sum := noopSummaryOf(t, res); sum["outcome"] != "passed" {
+		t.Errorf("verify_summary outcome = %v, want passed", sum["outcome"])
+	}
+}
+
+// TestRunVerifyFixLoop_ScopedPrepassNeverRunsFullOnly (#5693): never skips the
+// pre-pass on EVERY iteration, the fix iteration included.
+func TestRunVerifyFixLoop_ScopedPrepassNeverRunsFullOnly(t *testing.T) {
+	cfg, logPath := verifyFixLoopScopeFixture(t, verifyScopeGoFiles, 0, 1)
+	cfg.scopedPrepass = scopedPrepassNever
+	res := agent.Result{OK: true}
+	var logSink strings.Builder
+	if _, _, err := runVerifyFixLoop(context.Background(), &cfg, nil, "", &fakeInvoker{canned: agent.Result{OK: true}}, agent.Invocation{}, &res, &logSink); err != nil {
+		t.Fatalf("fix loop returned an error: %v\n%s", err, logSink.String())
+	}
+	if got, want := callPkgs(readVerifyFormLog(t, logPath)), []string{"pkgs=[]", "pkgs=[]"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("verify invocations = %q, want %q", got, want)
+	}
+	if n := strings.Count(logSink.String(), `"mode":"never"`); n != 2 {
+		t.Errorf("verify_scoped_prepass_skipped mode=never lines = %d, want 2:\n%s", n, logSink.String())
+	}
+}
+
+// TestRunVerifyFixLoop_ScopedPrepassAutoInPlaceRerunStaysFull (#5693): the
+// skip is keyed on a fix re-invoke having run, not on the attempt count. A
+// first iteration that takes the #972 infra-flake in-place re-run
+// (`iter--; continue`) stays full-only on the re-run; only the iteration after
+// the fix re-invoke runs scoped then full.
+func TestRunVerifyFixLoop_ScopedPrepassAutoInPlaceRerunStaysFull(t *testing.T) {
+	cfg, _ := verifyFixLoopScopeFixture(t, verifyScopeGoFiles, 0, 0)
+	dir := t.TempDir()
+	mustWrite(t, filepath.Join(dir, "flake.txt"), flakeEchoLine+"\n")
+	script := filepath.Join(dir, "verify.sh")
+	mustWrite(t, script, fmt.Sprintf(`#!/bin/sh
+d=%q
+n=$(cat "$d/count" 2>/dev/null || echo 0)
+n=$((n+1))
+echo "$n" > "$d/count"
+printf 'pkgs=[%%s] owner=[%%s]\n' "$%s" "$%s" >> "$d/calls.log"
+case "$n" in
+1) cat "$d/flake.txt"; exit 1 ;;
+2) echo "verify fixture: a real red full form"; exit 1 ;;
+esac
+exit 0
+`, dir, verifyPackagesEnvVar, verifyLockOwnerEnvVar))
+	cfg.verifyCmd = "sh " + script
+	if !isVerifyInfraFailure(flakeEchoLine) {
+		t.Fatal("fixture precondition: the first call's output must match the infra absorb")
+	}
+	res := agent.Result{OK: true}
+	var logSink strings.Builder
+	invoker := &fakeInvoker{canned: agent.Result{OK: true}}
+	reinvoked, tree, err := runVerifyFixLoop(context.Background(), &cfg, nil, "", invoker, agent.Invocation{}, &res, &logSink)
+	if err != nil {
+		t.Fatalf("fix loop returned an error: %v\n%s", err, logSink.String())
+	}
+	log := logSink.String()
+	if !strings.Contains(log, `"event":"verify_infra_flake_retry"`) {
+		t.Fatalf("fixture: the #972 in-place re-run did not fire:\n%s", log)
+	}
+	// Calls 1-2 are the first iteration and its in-place re-run (before any
+	// fix re-invoke): full only. Calls 3-4 follow the fix: scoped then full.
+	if got, want := callPkgs(readVerifyFormLog(t, filepath.Join(dir, "calls.log"))), []string{"pkgs=[]", "pkgs=[]", "pkgs=[pkga]", "pkgs=[]"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("verify invocations = %q, want %q", got, want)
+	}
+	if !reinvoked || invoker.callIdx != 1 {
+		t.Errorf("reinvoked=%t fix invokes=%d, want one fix re-invoke", reinvoked, invoker.callIdx)
+	}
+	if !res.OK || tree == "" {
+		t.Errorf("OK=%t tree=%q, want a pass on the fix iteration\n%s", res.OK, tree, log)
+	}
+	if n := strings.Count(log, `"event":"verify_scoped_prepass_skipped"`); n != 2 {
+		t.Errorf("verify_scoped_prepass_skipped lines = %d, want 2 (the first iteration and its in-place re-run)\n%s", n, log)
+	}
 }
 
 // TestRunVerifyGateCommitted_NeverCarriesThePackagesVar: the single-shot

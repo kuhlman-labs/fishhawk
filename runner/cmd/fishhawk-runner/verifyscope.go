@@ -262,10 +262,84 @@ func verifyFormName(pkgs []string) string {
 // logVerifyFormOutcome records WHICH verify form produced an outcome (#3315).
 // With the scoped pre-pass in force ONE iteration can emit two verify_run
 // events — a green scoped run followed by a red full one — and without this
-// line the pair reads as a contradiction. It is a log line only: the verdict
+// line the pair reads as a contradiction. Under the #5693 auto default a
+// first iteration emits ONE verify_run (the full form), so its single line
+// names form full. It is a log line only: the verdict
 // still travels on the verify_run / verify_summary events.
 func logVerifyFormOutcome(logSink io.Writer, cfg config, iteration int, form, outcome string) {
 	_, _ = fmt.Fprintf(logSink,
 		`{"event":"verify_form_outcome","run_id":%q,"stage_id":%q,"iteration":%d,"form":%q,"outcome":%q}`+"\n",
 		cfg.runID, cfg.stageID, iteration, form, outcome)
+}
+
+// First-iteration scoped pre-pass skip (#5693).
+//
+// The #3315 scoped pre-pass exists to make iterations 2..N of a fix loop
+// cheap. On the FIRST iteration it rarely catches anything the full form
+// would not, yet a passing first iteration still pays the full form after
+// it. FISHHAWK_GATE_SCOPED_PREPASS selects when the pre-pass runs on an
+// ordinary (non-slice-gate) iteration with a non-empty package set:
+//
+//   - auto (the default; also the empty value): only on a verify-fix
+//     iteration, after a fix agent re-invoke. The first iteration — and
+//     every in-place `iter--; continue` re-run of it — runs the full form
+//     ONCE, as the deciding verify carrying the fresh #4229 absorb nonce;
+//   - always: on every iteration (the pre-#5693 shape);
+//   - never: on no iteration, so every iteration runs the full form once.
+//
+// Any other value is a startup config error, like the other FISHHAWK_GATE_*
+// variables (runner_failed reason=config, exit 2).
+const gateScopedPrepassEnvVar = "FISHHAWK_GATE_SCOPED_PREPASS"
+
+// scopedPrepassMode is a parsed FISHHAWK_GATE_SCOPED_PREPASS value. The zero
+// value "" behaves as scopedPrepassAuto, so a config{} literal gets the
+// production default.
+type scopedPrepassMode string
+
+const (
+	scopedPrepassAuto   scopedPrepassMode = "auto"
+	scopedPrepassAlways scopedPrepassMode = "always"
+	scopedPrepassNever  scopedPrepassMode = "never"
+)
+
+// parseScopedPrepassMode parses a FISHHAWK_GATE_SCOPED_PREPASS value: empty
+// (after trimming) is auto, the three members are themselves, and anything
+// else — including a wrong-case member — is an error naming the valid values.
+func parseScopedPrepassMode(raw string) (scopedPrepassMode, error) {
+	switch v := strings.TrimSpace(raw); v {
+	case "":
+		return scopedPrepassAuto, nil
+	case string(scopedPrepassAuto), string(scopedPrepassAlways), string(scopedPrepassNever):
+		return scopedPrepassMode(v), nil
+	default:
+		return "", fmt.Errorf("unknown scoped pre-pass mode %q (valid: auto, always, never)", v)
+	}
+}
+
+// scopedPrepassApplies reports whether an ordinary iteration with a non-empty
+// package set runs the scoped pre-pass before the full form. fixIteration is
+// true once a fix agent re-invoke has run in this loop (runVerifyFixLoop's
+// reinvoked flag), never for the first iteration or its in-place re-runs.
+func scopedPrepassApplies(mode scopedPrepassMode, fixIteration bool) bool {
+	switch mode {
+	case scopedPrepassAlways:
+		return true
+	case scopedPrepassNever:
+		return false
+	default:
+		return fixIteration
+	}
+}
+
+// logVerifyScopedPrepassSkipped records one #5693 skip: the iteration had a
+// non-empty package set but ran the full form directly, without the scoped
+// pre-pass. It is a log line only; the verify_form_outcome line that follows
+// names the full form as the deciding one.
+func logVerifyScopedPrepassSkipped(logSink io.Writer, cfg config, iteration int, mode scopedPrepassMode) {
+	if mode == "" {
+		mode = scopedPrepassAuto
+	}
+	_, _ = fmt.Fprintf(logSink,
+		`{"event":"verify_scoped_prepass_skipped","run_id":%q,"stage_id":%q,"iteration":%d,"mode":%q}`+"\n",
+		cfg.runID, cfg.stageID, iteration, string(mode))
 }

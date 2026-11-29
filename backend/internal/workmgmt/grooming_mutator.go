@@ -215,6 +215,10 @@ var transientRetrySafeKinds = map[GroomingMutationKind]bool{
 //   - epic_link writes AddSubIssue THEN a marker PATCH, and its re-read settles
 //     on the structural parent alone, so an edge that landed before a 502 would
 //     re-read as already_applied with no `Parent epic:` marker ever written.
+//     Such a candidate stays FAILED in-apply instead, and the NEXT apply
+//     finishes it from #2810 ledger evidence: the provider records
+//     GroomingStepEpicEdgeAdded when a confirm read proves the edge landed
+//     (#5454), so that apply resumes the marker alone.
 //   - board_place and icebox write AddItem THEN a status write, and an AddItem
 //     that landed before a 5xx re-reads as an on-board card, which is then
 //     refused manual_placement_preserved or misread.
@@ -282,11 +286,21 @@ const (
 	// GroomingStepEpicEdgeAdded reports that an epic_link's AddSubIssue landed —
 	// the structural parent IS recorded — while the `Parent epic:` marker write
 	// did not. The half-written shape is linked with no marker naming the parent.
+	// It is ALSO recorded when AddSubIssue's own response was lost (an ambiguous
+	// 5xx, 429 or transport fault) but a confirm read proved the edge landed
+	// (#5454): the same linked-without-marker shape, with no marker write
+	// attempted in that apply.
 	GroomingStepEpicEdgeAdded GroomingMutationStep = "epic_edge_added"
 )
 
 // PartialGroomingWriteError is the typed error a provider returns when a
-// multi-step mutation landed its FIRST step and FAILED its second. It is the
+// multi-step mutation landed its FIRST step and did not finish. That covers a
+// FAILED second step, and also a first step that was CONFIRMED landed after its
+// own response failed (an epic_link AddSubIssue whose 502 hid a landed edge,
+// #5454). In that second case no second step was attempted; for an epic_link
+// whose body ALREADY carried the matching marker (the provider's branch 4)
+// there is no second step at all, and the next apply settles already_applied
+// on the edge plus marker it then observes. It is the
 // EVIDENCE-PRODUCING half of #2810: settleGroomingCandidate errors.As-es it and
 // stamps Steps onto the audit record's steps_landed, which a later apply reads
 // back as proof that THIS SYSTEM produced the half-written tracker state.
