@@ -1,0 +1,14 @@
+id: scenario:issue-5616/unacked-declaration-holds-markers
+statement: Start `fishhawk-mcp host-dispatch` with FISHHAWK_HOST_CAPACITY=4, FISHHAWK_BACKEND_URL pointing at an unreachable address, a dummy FISHHAWK_API_TOKEN, `--allowed-roots /tmp`, a fresh `--state-dir`, `--runner-binary /bin/true` and a short `--interval`. Within two ticks, `fishhawk-mcp host-dispatch --status --state-dir <dir>` exits 1 and prints a line containing `state=failing` and `tick_failure=declaration_unacknowledged`, never `tick_failure=list_runs_failed`. The dispatcher's log carries 'markers held until the host declaration is acknowledged' once.
+verify_hint: 'CLI exit code and stdout of `fishhawk-mcp host-dispatch --status --state-dir <dir>`, polled while the dispatcher runs in the background. Also the dispatcher process''s stderr. Example backend: http://127.0.0.1:1, interval 1s.'
+steps: 'Built fishhawk-mcp from the sanctioned checkout (HEAD 56538a77e = target git_sha). With FISHHAWK_HOST_IMPLEMENT_LIMIT absent, ran in the background: env FISHHAWK_HOST_CAPACITY=4 FISHHAWK_BACKEND_URL=http://127.0.0.1:1 FISHHAWK_API_TOKEN=dummy-token fishhawk-mcp host-dispatch --allowed-roots /tmp --state-dir /tmp/fhacc5616/c1/state --runner-binary /bin/true --interval 1s, with stderr captured to c1/err.log. Polled fishhawk-mcp host-dispatch --status --state-dir /tmp/fhacc5616/c1/state once a second for 6s, then killed it and grepped the log.'
+assertions:
+    expected: --status exits 1 with state=failing and tick_failure=declaration_unacknowledged within two ticks, never list_runs_failed; the held log line once
+    observed_at_record: Every poll, starting with the first at about 1s, exited 1 and printed 'state=failing ... last_refusal=declaration_unacknowledged ... tick_failure=declaration_unacknowledged'. list_runs_failed never appeared. stderr has the heartbeat publish failure and, exactly once, 'markers held until the host declaration is acknowledged (declaration_unacknowledged) ...'.
+    repro_handle: FISHHAWK_HOST_CAPACITY=4 FISHHAWK_BACKEND_URL=http://127.0.0.1:1 FISHHAWK_API_TOKEN=dummy-token /tmp/fhacc5616/fishhawk-mcp host-dispatch --allowed-roots /tmp --state-dir <fresh> --runner-binary /bin/true --interval 1s & sleep 2; /tmp/fhacc5616/fishhawk-mcp host-dispatch --status --state-dir <fresh>
+origin:
+    issue: 5616
+    pr: 5704
+    run_id: 055f78d3-384b-4abe-8e99-b424393c9567
+    head_sha: 56538a77efca44013a46f6536758dd448d9d2b78
+    recorded_at: 2026-11-29T04:32:04Z

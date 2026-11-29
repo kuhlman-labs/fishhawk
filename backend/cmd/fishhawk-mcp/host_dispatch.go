@@ -23,13 +23,13 @@ import (
 // the contract lives in backend/internal/mcpserver/README.md. The backend URL
 // and token come from the same loadConfig ladder as the server modes; mint the
 // credential with `fishhawkd token issue --subject host-dispatcher/<host>`.
+// The interval bound is mcpserver.HostDispatchMaxInterval (half the server's
+// QueueTTL, ADR-104 A3 item 3), and --max-in-flight is an optional
+// dispatcher share: 0 or absent is none (ADR-104 A3 item 1).
 
 const (
 	hostDispatchSubcommand = "host-dispatch"
 	exitUsage              = 2
-	// hostDispatchMaxInterval mirrors mcpserver's bound: a queued stage must be
-	// re-POSTed within the server's 60s queue TTL.
-	hostDispatchMaxInterval = 45 * time.Second
 	// hostDispatchStaleTicks mirrors HostDispatcherStatus.Stale's threshold.
 	hostDispatchStaleTicks = 3
 	// hostDispatchStateDirEnv is the --state-dir default when set (#5402). It
@@ -90,9 +90,9 @@ func runHostDispatch(ctx context.Context, args []string, stdout, stderr io.Write
 	fs.SetOutput(stderr)
 	var f hostDispatchFlags
 	fs.StringVar(&f.allowedRoots, "allowed-roots", "", "OS-path-list of absolute checkout roots a spawned run's working_dir must resolve inside; falls back to FISHHAWK_MCP_ALLOWED_ROOTS (both empty refuses)")
-	fs.DurationVar(&f.interval, "interval", 30*time.Second, "tick interval (at most 45s, so a queued stage is re-POSTed inside the server's 60s queue TTL)")
-	fs.IntVar(&f.maxInFlight, "max-in-flight", 2, "maximum stages this dispatcher keeps dispatched or running (ADR-104 Q6)")
-	fs.IntVar(&f.perTickCap, "per-tick-cap", 4, "maximum candidates per tick that reach the campaign-link read (bounds reads and marker POSTs)")
+	fs.DurationVar(&f.interval, "interval", mcpserver.HostDispatchMaxInterval, fmt.Sprintf("tick interval (at most %s, half the server's queue TTL, so a queued stage is re-POSTed in time)", mcpserver.HostDispatchMaxInterval))
+	fs.IntVar(&f.maxInFlight, "max-in-flight", 0, "optional dispatcher share: the most stages this dispatcher keeps dispatched or running; 0 or absent is no share, so the host's governing capacity bounds it (ADR-104 A3)")
+	fs.IntVar(&f.perTickCap, "per-tick-cap", 4, "maximum NEW candidates per tick that reach the campaign-link read (bounds their reads and marker POSTs); re-POSTs refreshing this process's queued stages are not charged (ADR-104 A3)")
 	fs.IntVar(&f.dailyCap, "daily-cap", 0, "maximum spawns per UTC day (persisted; rolls over at 00:00:00Z); 0 or absent is no daily cap (ADR-104 A1)")
 	fs.StringVar(&f.stateDir, "state-dir", defaultHostDispatchStateDir(deps.getenv), "dispatcher state dir (ledger, status, pause and lock files; 0700, owned by you, never a symlink); defaults to "+hostDispatchStateDirEnv+" when set")
 	fs.DurationVar(&f.staleAfter, "stale-after", 0, "how long a dispatched stage this process is not running may sit before its runner's liveness is probed (0: the drive_run default)")
@@ -136,12 +136,12 @@ func runHostDispatch(ctx context.Context, args []string, stdout, stderr io.Write
 		return hostDispatchStatus(f.stateDir, stdout, stderr, deps.now())
 	}
 
-	if f.interval <= 0 || f.interval > hostDispatchMaxInterval {
-		_, _ = fmt.Fprintf(stderr, "fishhawk-mcp host-dispatch: --interval %s is outside (0, %s]: a queued stage must be re-POSTed within the server's 60s queue TTL\n", f.interval, hostDispatchMaxInterval)
+	if f.interval <= 0 || f.interval > mcpserver.HostDispatchMaxInterval {
+		_, _ = fmt.Fprintf(stderr, "fishhawk-mcp host-dispatch: --interval %s is outside (0, %s]: at most half the server's queue TTL, so a queued stage is re-POSTed in time\n", f.interval, mcpserver.HostDispatchMaxInterval)
 		return exitUsage
 	}
-	if f.maxInFlight <= 0 || f.perTickCap <= 0 || f.dailyCap < 0 || f.staleAfter < 0 {
-		_, _ = fmt.Fprintln(stderr, "fishhawk-mcp host-dispatch: --max-in-flight and --per-tick-cap must be positive, --daily-cap and --stale-after not negative")
+	if f.perTickCap <= 0 || f.maxInFlight < 0 || f.dailyCap < 0 || f.staleAfter < 0 {
+		_, _ = fmt.Fprintln(stderr, "fishhawk-mcp host-dispatch: --per-tick-cap must be positive, --max-in-flight, --daily-cap and --stale-after not negative")
 		return exitUsage
 	}
 	roots := splitAllowedRoots(f.allowedRoots)

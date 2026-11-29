@@ -232,6 +232,23 @@ naming the remedy: re-mint with
 `FISHHAWK_HOST_LABEL`. It is a warning, not a refusal; an older server that
 omits `host_label` is silent.
 
+**What the dispatcher sends (ADR-104 Amendment A3 item 2, #5616).**
+`fishhawk-mcp host-dispatch` declares `host_capacity` from
+`FISHHAWK_HOST_CAPACITY` and `host_implement_limit` from
+`FISHHAWK_HOST_IMPLEMENT_LIMIT`, each only when its variable is set (an unset
+capacity is never the default 3). A dispatcher that declares either field
+treats the heartbeat as a startup prerequisite: it POSTs no marker until one
+acknowledgement RETAINED the declaration, which is HTTP 200 exactly, a
+decodable body, a non-empty `host_label` echo and an empty
+`dropped_declaration`. Any other 2xx, an empty object, a missing echo, a 400
+from a pre-A5 server (which refuses the declaration fields as unknown) or a
+5xx keeps it holding markers, with tick failure `declaration_unacknowledged`.
+After the first retained acknowledgement it no longer gates on the heartbeat;
+later failures follow the freshness and fallback rules below. A non-empty
+`dropped_declaration` is logged once per distinct value, bounded by
+`BoundText`. Because the first heartbeat precedes the first candidate pass,
+the token-label warning above is logged at start-up.
+
 Readers judge freshness on the server-stamped `received_at`, never on
 `last_tick_at`. A heartbeat is fresh for `StaleAfter(interval_seconds)`, which
 is three intervals with the interval clamped to [1, 300] s, or 30 s when it is

@@ -1,0 +1,14 @@
+id: scenario:issue-5616/dev-share-unset-notice-and-passthrough
+statement: In zsh, with `DEV_LIB_ONLY=1 source scripts/dev`, a scratch REPO_ROOT, FISHHAWK_DEV_HOST_DISPATCH=1, a dummy FISHHAWK_DEV_HOST_DISPATCH_TOKEN and a stub HD_BIN that records its argv and environment, run `_host_dispatch_up` with FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT unset. It passes no `--max-in-flight` flag. Across two calls, its stdout carries the share-default notice exactly once. With FISHHAWK_HOST_IMPLEMENT_LIMIT set, the stub's recorded environment contains FISHHAWK_HOST_IMPLEMENT_LIMIT with that value.
+verify_hint: CLI stdout of the two `_host_dispatch_up` calls, plus the stub HD_BIN's recorded argv and env file in the scratch tree. The scripts/test-dev rows HD-c5, HD-e3 and HD-n1 show a working stub harness shape.
+steps: 'zsh script /tmp/fhacc5616/c2/run.zsh: DEV_LIB_ONLY=1 source <sanctioned checkout>/scripts/dev (read-only), then disabled err_exit. Made a scratch REPO_ROOT (mktemp -d under /tmp/fhacc5616/c2) with bin/ and logs/. The stub HD_BIN at $R/bin/fishhawk-mcp writes its argv to argv.N and env to env.N, then exec sleep 30. Repointed REPO_ROOT, LOG_DIR, HD_PID_FILE, HD_LOG_FILE, HD_STATE_DIR, HD_BIN and HD_SHARE_NOTICE_FILE into the scratch tree. Unset FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT, FISHHAWK_HOST_IMPLEMENT_LIMIT and FISHHAWK_HOST_CAPACITY; exported FISHHAWK_DEV_HOST_DISPATCH=1 and FISHHAWK_DEV_HOST_DISPATCH_TOKEN=dummy-hd-token. Call 1: _host_dispatch_up, capturing stdout; then killed the stub. Call 2: export FISHHAWK_HOST_IMPLEMENT_LIMIT=3, then _host_dispatch_up. Inspected the argv and env files and counted notice lines across both stdouts.'
+assertions:
+    expected: no --max-in-flight; notice exactly once across two calls; FISHHAWK_HOST_IMPLEMENT_LIMIT passed through with its value
+    observed_at_record: 'Both argv: ''host-dispatch --allowed-roots <R> --state-dir <R>/.fishhawk/cache/host-dispatch'', with no --max-in-flight. Call 1 stdout has ''notice: the host dispatcher''s share default changed from 2 to unset (ADR-104 A3) ... set FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT in .env explicitly. Shown once.''; call 2 stdout is empty. Notice count is 1, and the marker file was created. env.1 contains FISHHAWK_HOST_IMPLEMENT_LIMIT=3. Both calls returned rc 0.'
+    repro_handle: zsh /tmp/fhacc5616/c2/run.zsh
+origin:
+    issue: 5616
+    pr: 5704
+    run_id: 055f78d3-384b-4abe-8e99-b424393c9567
+    head_sha: 56538a77efca44013a46f6536758dd448d9d2b78
+    recorded_at: 2026-11-29T04:32:04Z
