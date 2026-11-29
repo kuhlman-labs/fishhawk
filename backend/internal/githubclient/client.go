@@ -1955,12 +1955,15 @@ func (c *Client) EditPullRequest(ctx context.Context, scope forge.CredentialScop
 }
 
 // ReleaseAsset is one asset attached to a GitHub Release — the id (used to
-// delete/replace the asset) and its file name (matched against the fixed
-// release-notes asset name for idempotent replacement). Other fields
-// (size, content_type, download URL) land here as callers need them.
+// delete/replace the asset), its file name (matched against the fixed
+// release-notes asset name for idempotent replacement), and the content digest
+// GitHub reports as "sha256:<hex>". Digest is empty when the payload omits it
+// or sends null. Other fields (size, content_type, download URL) land here as
+// callers need them.
 type ReleaseAsset struct {
-	ID   int64  `json:"id"`
-	Name string `json:"name"`
+	ID     int64  `json:"id"`
+	Name   string `json:"name"`
+	Digest string `json:"digest"`
 }
 
 // Release is the slice of a GitHub Release payload the publish integration
@@ -1968,12 +1971,16 @@ type ReleaseAsset struct {
 // endpoints), the tag, the current body (hashed for content-hash idempotency),
 // the html_url (recorded on the release_published audit entry), and the
 // attached assets (scanned for the fixed release-notes asset to replace).
+// Immutable is set by GitHub on a Release published while immutable releases
+// are enabled (#4521): its assets and tag are then locked, and the body and
+// title stay editable. A payload without the field decodes as false.
 type Release struct {
-	ID      int64          `json:"id"`
-	TagName string         `json:"tag_name"`
-	Body    string         `json:"body"`
-	HTMLURL string         `json:"html_url"`
-	Assets  []ReleaseAsset `json:"assets"`
+	ID        int64          `json:"id"`
+	TagName   string         `json:"tag_name"`
+	Body      string         `json:"body"`
+	HTMLURL   string         `json:"html_url"`
+	Immutable bool           `json:"immutable"`
+	Assets    []ReleaseAsset `json:"assets"`
 }
 
 // GetReleaseByTag fetches a published Release by its tag (E33.3 / #1588).
@@ -2067,9 +2074,9 @@ func (c *Client) UpdateReleaseBody(ctx context.Context, scope forge.CredentialSc
 }
 
 // DeleteReleaseAsset removes an existing release asset by id (E33.3 / #1588).
-// The publish integration deletes a stale release-notes asset by name before
-// re-uploading, so the attached asset can never diverge from the Release body
-// (binding approval condition: content-hash idempotency for both surfaces).
+// On a mutable Release the publish integration deletes a stale release-notes
+// asset by name before re-uploading. It never calls this on an immutable
+// Release, whose assets GitHub locks (#4521).
 //
 //	DELETE /repos/{owner}/{repo}/releases/assets/{asset_id}
 //

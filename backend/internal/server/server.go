@@ -1557,6 +1557,13 @@ type Server struct {
 	// GitHub aren't wired, so the republish is otherwise unobservable in a
 	// minimal fake. Mirrors the other *Override test seams on this struct.
 	reconcileRecomputeAuditComplete func(context.Context, uuid.UUID)
+
+	// sequentialHighWater is the in-process allocated high-water mark per
+	// (repo, numbering prefix) for sequential work-item filings (#5276); the
+	// zero value is ready. It is per-Server, so each test's New(Config{}) is
+	// isolated although the number locks are package-global; production runs
+	// one Server per process.
+	sequentialHighWater highWaterMarks
 }
 
 // soleReviewerSet adapts the Config.PlanReviewer single-reviewer convenience
