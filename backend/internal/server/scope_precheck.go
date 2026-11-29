@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"sort"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -24,6 +25,71 @@ import (
 // distinguish "checked and clean" from "never checked" (an older run
 // predating this feature).
 const categoryPlanScopePrecheck = "plan_scope_precheck"
+
+// categoryPlanAdvisorySweepSkipped is the audit-log category for the note a
+// plan-gate advisory sweep appends when it SKIPPED because plan.Parse failed
+// (#5392 HH6). The four sweeps (runScopePrecheck, runSurfaceSweep,
+// runTestSweep, runScopeRegression) stay fail-open on a parse failure and
+// write NO row of their own category, so an absent plan_scope_precheck /
+// plan_surface_sweep / plan_test_sweep / plan_scope_regression row still
+// means "never checked"; this separate row puts the skip, and why, in the
+// audit trail without a zero-valued payload under the sweep's own category
+// that could read as "checked and clean".
+const categoryPlanAdvisorySweepSkipped = "plan_advisory_sweep_skipped"
+
+// Sweep tokens of a plan_advisory_sweep_skipped payload: a closed set, one per
+// advisory sweep.
+const (
+	advisorySweepScopePrecheck   = "scope_precheck"
+	advisorySweepSurfaceSweep    = "surface_sweep"
+	advisorySweepTestSweep       = "test_sweep"
+	advisorySweepScopeRegression = "scope_regression"
+)
+
+// maxAdvisorySweepSkipErrorBytes caps the parse error a
+// plan_advisory_sweep_skipped payload carries.
+const maxAdvisorySweepSkipErrorBytes = 1024
+
+// recordAdvisorySweepSkipped appends one chained plan_advisory_sweep_skipped
+// row {sweep, skipped: "parse_error", error} (actor system) for a plan-gate
+// advisory sweep that skipped because plan.Parse failed (#5392 HH6). error is
+// err.Error() truncated to maxAdvisorySweepSkipErrorBytes on a UTF-8 rune
+// boundary. Best-effort: a nil AuditRepo writes nothing, and an append failure
+// WARN-logs and continues, so the sweep's fail-open contract is unchanged.
+func (s *Server) recordAdvisorySweepSkipped(ctx context.Context, runID, stageID uuid.UUID, sweep string, err error) {
+	if s.cfg.AuditRepo == nil || err == nil {
+		return
+	}
+	msg := err.Error()
+	if len(msg) > maxAdvisorySweepSkipErrorBytes {
+		cut := maxAdvisorySweepSkipErrorBytes
+		for cut > 0 && !utf8.RuneStart(msg[cut]) {
+			cut--
+		}
+		msg = msg[:cut]
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"sweep":   sweep,
+		"skipped": "parse_error",
+		"error":   msg,
+	})
+	systemKind := audit.ActorKind("system")
+	if _, aerr := s.cfg.AuditRepo.AppendChained(ctx, audit.ChainAppendParams{
+		RunID:     runID,
+		StageID:   &stageID,
+		Timestamp: time.Now().UTC(),
+		Category:  categoryPlanAdvisorySweepSkipped,
+		ActorKind: &systemKind,
+		Payload:   payload,
+	}); aerr != nil {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "advisory sweep: append skipped note failed",
+			slog.String("run_id", runID.String()),
+			slog.String("stage_id", stageID.String()),
+			slog.String("sweep", sweep),
+			slog.String("error", aerr.Error()),
+		)
+	}
+}
 
 // ScopePrecheckPayload is the audit-payload shape for a
 // plan_scope_precheck entry (#658). Violations reuses policy.Violation
@@ -110,14 +176,17 @@ func (s *Server) runScopePrecheck(ctx context.Context, runID, stageID uuid.UUID,
 		return nil
 	}
 
-	// Validation already passed in handleShipPlan; a parse failure here
-	// is an internal inconsistency — log and skip rather than block.
+	// handleShipPlan validates SCHEMA only, so a semanticCheck rule plan.Parse
+	// adds (e.g. a file scoped into two slices) fails here: log, record the
+	// skip note (#5392 HH6) and skip rather than block. No plan_scope_precheck
+	// row is written, so "absent means never checked" keeps holding.
 	parsedPlan, err := plan.Parse(planBody)
 	if err != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "scope precheck: parse plan failed",
 			slog.String("run_id", runID.String()),
 			slog.String("error", err.Error()),
 		)
+		s.recordAdvisorySweepSkipped(ctx, runID, stageID, advisorySweepScopePrecheck, err)
 		return nil
 	}
 

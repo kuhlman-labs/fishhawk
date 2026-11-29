@@ -667,14 +667,16 @@ func (s *Server) runSurfaceSweep(ctx context.Context, runID, stageID uuid.UUID, 
 		return nil
 	}
 
-	// Validation already passed in handleShipPlan; a parse failure here is
-	// an internal inconsistency — log and skip rather than block.
+	// handleShipPlan validates SCHEMA only, so a semanticCheck rule plan.Parse
+	// adds fails here: log, record the skip note (#5392 HH6) and skip rather
+	// than block. No plan_surface_sweep row is written.
 	parsedPlan, perr := plan.Parse(planBody)
 	if perr != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "surface sweep: parse plan failed",
 			slog.String("run_id", runID.String()),
 			slog.String("error", perr.Error()),
 		)
+		s.recordAdvisorySweepSkipped(ctx, runID, stageID, advisorySweepSurfaceSweep, perr)
 		return nil
 	}
 
