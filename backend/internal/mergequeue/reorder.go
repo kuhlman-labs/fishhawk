@@ -490,7 +490,10 @@ func invalidateAllTx(ctx context.Context, tx pgx.Tx, base Base, cause Invalidati
 }
 
 // commitInvalidationTx writes set invalidated with cause and, when bump or
-// anything was invalidated, bumps the train revision.
+// anything was invalidated, bumps the train revision. Both writes carry t's
+// account predicate (IS NOT DISTINCT FROM) beside the id, as every base-keyed
+// train statement does (README.md § "Tenancy"), so a set or train row of
+// another account is a refused miss, never a write.
 func commitInvalidationTx(ctx context.Context, tx pgx.Tx, t Train, set []poolCandidate, cause InvalidationCause, bump bool) (stepResult, error) {
 	res := stepResult{Found: true, Revision: t.Revision}
 	if len(set) > 0 {
@@ -500,7 +503,8 @@ func commitInvalidationTx(ctx context.Context, tx pgx.Tx, t Train, set []poolCan
 		}
 		tag, err := tx.Exec(ctx, `UPDATE merge_queue_candidates
 SET state = 'invalidated', invalidation_cause = $2, invalidated_at = clock_timestamp()
-WHERE id = ANY($1) AND state IN `+liveCandidateStatesSQL, ids, string(cause))
+WHERE id = ANY($1) AND account_id IS NOT DISTINCT FROM $3 AND state IN `+liveCandidateStatesSQL,
+			ids, string(cause), acctArg(t.Base.AccountID))
 		if err != nil {
 			return stepResult{}, fmt.Errorf("mergequeue: invalidate candidates: %w", err)
 		}
@@ -513,8 +517,9 @@ WHERE id = ANY($1) AND state IN `+liveCandidateStatesSQL, ids, string(cause))
 		}
 	}
 	if bump || len(set) > 0 {
-		if err := tx.QueryRow(ctx, `UPDATE merge_queue_trains SET revision = revision + 1 WHERE id = $1 RETURNING revision`,
-			t.ID).Scan(&res.Revision); err != nil {
+		if err := tx.QueryRow(ctx, `UPDATE merge_queue_trains SET revision = revision + 1
+WHERE id = $1 AND account_id IS NOT DISTINCT FROM $2 RETURNING revision`,
+			t.ID, acctArg(t.Base.AccountID)).Scan(&res.Revision); err != nil {
 			return stepResult{}, fmt.Errorf("mergequeue: bump train revision: %w", err)
 		}
 	}

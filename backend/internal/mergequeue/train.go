@@ -178,7 +178,7 @@ func (s *PostgresStore) Stop(ctx context.Context, req StopRequest) (StopResult, 
 		}
 		if _, err := tx.Exec(ctx, `UPDATE merge_queue_trains
 SET stopped = true, stopped_at = clock_timestamp(), stop_reason = $2, stop_detail = NULLIF($3, '')
-WHERE id = $1`, t.ID, req.Reason, req.Detail); err != nil {
+WHERE id = $1 AND account_id IS NOT DISTINCT FROM $4`, t.ID, req.Reason, req.Detail, acctArg(req.Base.AccountID)); err != nil {
 			return fmt.Errorf("mergequeue: stop train: %w", err)
 		}
 		r, err := invalidateAllTx(ctx, tx, req.Base, CauseTrainStopped)
@@ -230,7 +230,8 @@ func (s *PostgresStore) Resume(ctx context.Context, req ResumeRequest) (TrainRes
 		}
 		tag, err := tx.Exec(ctx, `UPDATE merge_queue_trains
 SET stopped = false, resumed_at = clock_timestamp(), resumed_by = $3, resume_reason = $4, revision = revision + 1
-WHERE id = $1 AND stopped AND stopped_at = $2`, t.ID, req.StoppedAt, req.Actor, req.Reason) // Resume stopped_at CAS
+WHERE id = $1 AND account_id IS NOT DISTINCT FROM $5 AND stopped AND stopped_at = $2`,
+			t.ID, req.StoppedAt, req.Actor, req.Reason, acctArg(req.Base.AccountID)) // Resume stopped_at CAS
 		if err != nil {
 			return fmt.Errorf("mergequeue: resume train: %w", err)
 		}
@@ -272,7 +273,8 @@ func (s *PostgresStore) RecordCapabilityOutcome(ctx context.Context, base Base, 
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE merge_queue_trains
-SET capability_outcome = $2, capability_recorded_at = clock_timestamp() WHERE id = $1`, t.ID, string(outcome)); err != nil {
+SET capability_outcome = $2, capability_recorded_at = clock_timestamp()
+WHERE id = $1 AND account_id IS NOT DISTINCT FROM $3`, t.ID, string(outcome), acctArg(base.AccountID)); err != nil {
 			return fmt.Errorf("mergequeue: record capability outcome: %w", err)
 		}
 		changed = t.CapabilityOutcome != string(outcome)

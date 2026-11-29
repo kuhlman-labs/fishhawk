@@ -714,6 +714,46 @@ func TestCommitInvalidationTx_RefusesAMissedRow(t *testing.T) {
 	}
 }
 
+// TestCommitInvalidationTx_ScopesWritesToTheTrainAccount: both writes carry
+// the train's account predicate beside the id. A Train naming another account
+// over this untenanted train's ids is a refused miss: the candidate write
+// matches 0 of 1, and a bump-only commit finds no train row. Nothing changes.
+func TestCommitInvalidationTx_ScopesWritesToTheTrainAccount(t *testing.T) {
+	f := newFixture(t)
+	tr := f.abc(StateHeld, "building")
+	forged := func(tx pgx.Tx) (Train, error) {
+		t0, _, err := trainRowTx(context.Background(), tx, mainBase())
+		t0.Base.AccountID = uuid.New().String()
+		return t0, err
+	}
+	err := f.inTx(func(tx pgx.Tx) error {
+		t0, err := forged(tx)
+		if err != nil {
+			return err
+		}
+		_, err = commitInvalidationTx(context.Background(), tx, t0, []poolCandidate{{ID: tr.candB, EntryID: tr.b}}, CausePromoted, false)
+		return err
+	})
+	if err == nil || !strings.Contains(err.Error(), "invalidated 0 of 1") {
+		t.Fatalf("commitInvalidationTx(another account's candidate) = %v, want the 0-of-1 refusal", err)
+	}
+	err = f.inTx(func(tx pgx.Tx) error {
+		t0, err := forged(tx)
+		if err != nil {
+			return err
+		}
+		_, err = commitInvalidationTx(context.Background(), tx, t0, nil, CausePromoted, true)
+		return err
+	})
+	if !errors.Is(err, pgx.ErrNoRows) || !strings.Contains(err.Error(), "bump train revision") {
+		t.Fatalf("commitInvalidationTx(bump another account's train) = %v, want the no-row refusal", err)
+	}
+	f.assertStates(map[uuid.UUID][2]string{tr.candB: {"building", ""}})
+	if f.trainRevision(tr.trainID) != 0 {
+		t.Fatal("a cross-account commit bumped the revision")
+	}
+}
+
 // captureHandler records slog records.
 type captureHandler struct {
 	mu      sync.Mutex

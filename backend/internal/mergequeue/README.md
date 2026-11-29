@@ -972,9 +972,15 @@ untenanted train is its own row, distinct from a tenanted one
 0101's explicit `runs.account_id` join. Residual: this store runs on the raw
 pool with no tenant GUC set (`store.go`'s `PostgresStore`), so under a future
 NOBYPASSRLS runtime role the policy would HIDE every tenanted train,
-candidate, verdict and reservation row. Every train query therefore keeps
-its explicit account predicate (IS NOT DISTINCT FROM), and such a role needs
-the BYPASSRLS system context or a per-transaction `app.account_id` first.
+candidate, verdict and reservation row. Every base-keyed train statement
+therefore keeps its explicit account predicate (IS NOT DISTINCT FROM),
+including the id-keyed writes that follow a scoped read: the invalidation
+write and revision bump (`commitInvalidationTx`,
+`TestCommitInvalidationTx_ScopesWritesToTheTrainAccount`) and the stop,
+resume and capability writes. The by-reference candidate methods are the
+exception (§ "Residuals"): they key on the candidate id alone. Such a role
+needs the BYPASSRLS system context or a per-transaction `app.account_id`
+first.
 
 ## Constants
 

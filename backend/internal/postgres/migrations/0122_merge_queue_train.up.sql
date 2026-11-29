@@ -12,7 +12,9 @@
 -- (the untenanted window) and an unset/empty app.account_id fails CLOSED to
 -- NULL-account rows only. FORCE is required because the application connects
 -- as the table owner; the 0057 superuser caveat applies unchanged, so every
--- mergequeue train query also carries an explicit account predicate.
+-- base-keyed mergequeue train statement also carries an explicit account
+-- predicate (the by-reference candidate methods key on the candidate id; see
+-- the mergequeue README's "Tenancy" and "Residuals").
 --
 -- Every row here is derived operational state, NOT a chain fact: the audit
 -- rows a train writes (merge_queue_candidate_invalidated and the later E115
