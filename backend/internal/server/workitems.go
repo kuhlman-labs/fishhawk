@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -584,11 +586,35 @@ func (s *Server) applyAndFileWorkItemWithIntake(ctx context.Context, filing work
 		// never touches the hook; every other entry point leaves it nil.
 		OnCreated: filing.OnCreated,
 	})
+	// Raise the sequential high-water mark (#5276) while the per-key lock is
+	// still held (the deferred release runs later). Only a File that created the
+	// item, or MAY have, consumes the number: after an ambiguous failure a
+	// visible gap is preferred over a second item with the same number. A
+	// provably-not-created error leaves the number free. An explicit
+	// existing_numbers filing fills an unwanted gap (it bypasses the mark).
+	ambiguous := err != nil && fileOutcomeUnknown(err)
+	if err == nil || ambiguous {
+		if prep.recordAllocated != nil {
+			prep.recordAllocated(number)
+		}
+	}
 	if err != nil {
+		details := map[string]any{"error": err.Error()}
+		// recordAllocated is non-nil only when this filing's number came from
+		// discovery, so only then was a number consumed.
+		if ambiguous && prep.recordAllocated != nil {
+			details["number_consumed"] = number
+			s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "sequential number consumed by an ambiguous filing failure",
+				slog.String("repo", owner+"/"+name),
+				slog.String("prefix", conv.Types[filing.Type].Numbering.Prefix),
+				slog.Int("number", number),
+				slog.String("error", err.Error()),
+			)
+		}
 		return nil, nil, &workItemError{
 			status: http.StatusBadGateway, code: "work_item_filing_failed",
 			msg:     "provider could not file the work item",
-			details: map[string]any{"error": err.Error()},
+			details: details,
 		}, nil
 	}
 
@@ -610,6 +636,46 @@ func (s *Server) applyAndFileWorkItemWithIntake(ctx context.Context, filing work
 	return &item, created, nil, &signals
 }
 
+// number_consumed must survive the 5xx redactor (#2587) or the caller never
+// learns that a number was consumed (#5276). It satisfies the membership rule of
+// redactableDetailKeys: a product-owned integer this process allocated, never
+// error, subprocess or third-party text. Registered here rather than in
+// errors.go because that file was outside this change's approved scope; move the
+// entry into the table when errors.go is next edited.
+func init() { redactableDetailKeys["number_consumed"] = struct{}{} }
+
+// createNotSentError matches the githubclient failures raised before the create
+// request leaves the process, so even a network cause under them sent nothing.
+var createNotSentError = regexp.MustCompile(`githubclient: (get token|build request):`)
+
+// createOutcomeUnknownError matches the githubclient CreateIssue failures that
+// carry no typed identity but leave the create possibly applied: a 5xx answer,
+// and a success answer whose body could not be read. The message shapes are
+// pinned against the real client by
+// TestFileWorkItem_SequentialNumberGitHubCreateFailureClasses.
+var createOutcomeUnknownError = regexp.MustCompile(`githubclient: (create issue: 5\d\d:|decode create issue:|create issue response missing )`)
+
+// fileOutcomeUnknown reports whether a provider.File error leaves it UNKNOWN
+// whether the item was created: a timeout, cancellation or context deadline, a
+// network error, a 5xx, or an unreadable success answer. Every other error (a
+// pre-create guard, a 4xx including 403, 422 and a 429 rate limit) is read as
+// provably not created. Only the GitHub provider discovers sequential numbers,
+// so only its error shapes are classified.
+func fileOutcomeUnknown(err error) bool {
+	msg := err.Error()
+	if createNotSentError.MatchString(msg) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	return createOutcomeUnknownError.MatchString(msg)
+}
+
 // preparedWorkItem is everything prepareWorkItem resolves for one filing: the
 // rendered item exactly as provider.File would receive it (advisory section
 // included unless the type's intake_section resolves to omit), the allocated sequential number (0 when the type is not
@@ -619,6 +685,10 @@ type preparedWorkItem struct {
 	number   int
 	provider workmgmt.Provider
 	signals  intakegroom.Signals
+	// recordAllocated raises the sequential high-water mark (#5276) for this
+	// filing's (repo, prefix). Nil whenever discovery did not run. Only the File
+	// tail may call it, while the sequential lock is still held; preview never.
+	recordAllocated func(int)
 }
 
 // prepareWorkItem runs every step of the filing core BEFORE provider.File
@@ -636,6 +706,7 @@ type preparedWorkItem struct {
 // no lock was taken. On ERROR — and on a panic unwinding this frame — every
 // lock it took is released internally before it returns (a deferred release
 // keyed on a success flag), release is nil and the caller owes nothing.
+// preparedWorkItem.recordAllocated is valid only BEFORE release runs.
 //
 // A malformed filing.SourceRefs is refused 422 work_item_invalid with
 // details.source_refs_invalid before any lock or I/O.
@@ -747,7 +818,7 @@ func (s *Server) prepareWorkItem(ctx context.Context, filing workmgmt.FilingRequ
 	// path (HTTP handler, defer-concern, live-validation, refinement, split)
 	// funnels through this one function, so all of them inherit the
 	// serialization.
-	unlockSequentialNumber, werr := s.discoverExistingNumbers(ctx, &filing, conv, target)
+	unlockSequentialNumber, recordAllocated, werr := s.discoverExistingNumbers(ctx, &filing, conv, target)
 	if unlockSequentialNumber != nil {
 		unlocks = append(unlocks, unlockSequentialNumber)
 	}
@@ -850,7 +921,7 @@ func (s *Server) prepareWorkItem(ctx context.Context, filing workmgmt.FilingRequ
 
 	prepared = true
 	var once sync.Once
-	return &preparedWorkItem{item: item, number: number, provider: provider, signals: signals},
+	return &preparedWorkItem{item: item, number: number, provider: provider, signals: signals, recordAllocated: recordAllocated},
 		func() { once.Do(releaseAll) }, nil
 }
 
@@ -860,7 +931,7 @@ func (s *Server) prepareWorkItem(ctx context.Context, filing workmgmt.FilingRequ
 // numbered filings. It runs BEFORE the pure workmgmt.Apply and mirrors
 // deriveEpicTitleVar's pre-Apply provider-side I/O step.
 //
-// It is a no-op (returns a nil unlock, nil error) when: the type is unknown, the type is not
+// It is a no-op (returns a nil unlock, nil recorder, nil error) when: the type is unknown, the type is not
 // numbered (Numbering == nil) or its scheme is not "sequential", or the caller
 // already supplied existing_numbers (an explicit hint/override short-circuits
 // discovery). Otherwise it resolves the provider via workmgmt.Get; if the
@@ -873,8 +944,24 @@ func (s *Server) prepareWorkItem(ctx context.Context, filing workmgmt.FilingRequ
 //
 // On success it sets filing.ExistingNumbers = append(discovered, 0): an empty
 // discovery seeds [0] (the documented seed-zero escape → number 1) and a
-// populated discovery allocates max+1. allocateNumber is unchanged and stays
-// the final fail-closed guard.
+// populated discovery allocates max+1. The (repo, prefix) high-water mark, when
+// one is recorded, is appended too, so the allocation lands above both.
+// allocateNumber is unchanged and stays the final fail-closed guard. The
+// returned recorder raises that mark; the File tail calls it, preview never.
+//
+// WHY THE MARK (#5276): on github_projects DiscoverNumbers reads the search
+// index, which lags issue creation, so a correctly serialized second filing can
+// miss the first and allocate its number again. Residuals of the mark:
+//   - it is in-process only, lost on restart, and not shared across instances;
+//   - it is monotonic and never reconciled downward, so a deleted or retitled
+//     item, or a poisoned high title (an existing_numbers:[999998] filing
+//     followed by a discovery filing), keeps the series high until fishhawkd
+//     restarts;
+//   - an explicit existing_numbers filing neither reads nor raises it, so a
+//     following discovery filing can allocate that same number again while the
+//     index lags.
+//
+// A discovery error never falls back to the mark.
 //
 // When discovery WILL run — and only then — it acquires the per-(repo,
 // numbering prefix) in-process lock (#3704) immediately before calling
@@ -888,34 +975,34 @@ func (s *Server) prepareWorkItem(ctx context.Context, filing workmgmt.FilingRequ
 // deployment sharing one tracker still needs a Postgres advisory lock, tracked
 // with the child-number lock; see backend/internal/workmgmt/README.md.
 //
-// The receiver is unused (discovery resolves the provider through the global
-// workmgmt registry, not server config) but the method form mirrors
-// deriveEpicTitleVar's pre-Apply hook and keeps the call site uniform.
-func (*Server) discoverExistingNumbers(ctx context.Context, filing *workmgmt.FilingRequest, conv workmgmt.Conventions, target workmgmt.Target) (func(), *workItemError) {
+// Discovery resolves the provider through the global workmgmt registry; the
+// receiver carries only the high-water mark.
+func (s *Server) discoverExistingNumbers(ctx context.Context, filing *workmgmt.FilingRequest, conv workmgmt.Conventions, target workmgmt.Target) (unlockFn func(), recordAllocated func(int), werr *workItemError) {
 	itemType, ok := conv.Types[filing.Type]
 	if !ok || itemType.Numbering == nil || itemType.Numbering.Scheme != "sequential" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if len(filing.ExistingNumbers) > 0 {
 		// Caller-supplied numbers are an explicit hint/override — skip discovery
 		// AND the lock.
-		return nil, nil
+		return nil, nil, nil
 	}
 	provider, err := workmgmt.Get(conv.Provider)
 	if err != nil {
 		// Provider resolution failure is surfaced by prepareWorkItem's own
 		// workmgmt.Get below (typed 501 / 500); leave it to that single mapping.
-		return nil, nil
+		return nil, nil, nil
 	}
 	discoverer, ok := provider.(workmgmt.NumberDiscoverer)
 	if !ok {
 		// No discovery capability: fall through to Apply's #1265 fail-closed 422.
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	// Discovery WILL run: serialize the allocate-then-file window per
 	// (repo, numbering prefix).
-	unlock := lockSequentialNumberKey(sequentialNumberLockKey(target, itemType.Numbering.Prefix))
+	key := sequentialNumberLockKey(target, itemType.Numbering.Prefix)
+	unlock := lockSequentialNumberKey(key)
 	discovered, err := discoverer.DiscoverNumbers(ctx, workmgmt.DiscoverNumbersRequest{
 		Target:      target,
 		Prefix:      itemType.Numbering.Prefix,
@@ -930,7 +1017,7 @@ func (*Server) discoverExistingNumbers(ctx context.Context, filing *workmgmt.Fil
 		// later filing of this key — mirrors deriveChildNumberTitleVar's
 		// unlock-before-return discipline. The 422 payload is unchanged.
 		unlock()
-		return nil, &workItemError{
+		return nil, nil, &workItemError{
 			status: http.StatusUnprocessableEntity, code: "work_item_invalid",
 			msg: fmt.Sprintf(
 				"could not discover existing numbers for the numbered type %q: %s; pass existing_numbers explicitly (or seed existing_numbers:[0] for a genuinely-first item)",
@@ -944,9 +1031,12 @@ func (*Server) discoverExistingNumbers(ctx context.Context, filing *workmgmt.Fil
 		}
 	}
 	// Seed 0 so an empty discovery yields 1 via allocateNumber's seed-zero path,
-	// and a populated discovery allocates max+1.
+	// and a populated discovery allocates max+1 (over the high-water mark too).
 	filing.ExistingNumbers = append(discovered, 0)
-	return unlock, nil
+	if hw, ok := s.sequentialHighWater.get(key); ok {
+		filing.ExistingNumbers = append(filing.ExistingNumbers, hw)
+	}
+	return unlock, func(n int) { s.sequentialHighWater.raise(key, n) }, nil
 }
 
 // childNumberLocks serializes the discover-{n} -> File critical section per
@@ -1011,6 +1101,47 @@ var sequentialNumberLocks = &keyedLocks{}
 // across DiscoverNumbers -> Apply -> File.
 func lockSequentialNumberKey(key string) func() {
 	return sequentialNumberLocks.lock(key)
+}
+
+// highWaterMarks is the highest sequential number consumed per (repo,
+// numbering prefix) by this process (#5276). It exists because the
+// github_projects DiscoverNumbers is search-backed and the search index lags
+// creation, so the #3704 lock alone cannot stop a second filing from missing the
+// first. It is keyed exactly like sequentialNumberLockKey and is only read or
+// written while that key's sequential-number lock is held; mu protects the map
+// across keys only. The zero value is usable. See discoverExistingNumbers for
+// the residuals.
+type highWaterMarks struct {
+	mu sync.Mutex
+	m  map[string]int
+	// disabled is a TEST-ONLY seam: it hides every mark so the #3704 lock
+	// regression test has the lock as its only variable.
+	disabled bool
+}
+
+// get returns the mark recorded for key and whether one exists.
+func (h *highWaterMarks) get(key string) (int, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.disabled {
+		return 0, false
+	}
+	n, ok := h.m[key]
+	return n, ok
+}
+
+// raise records n for key when it is above the current mark, so a mark never
+// moves down; an absent mark reads 0, so a non-positive n is never stored.
+func (h *highWaterMarks) raise(key string, n int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if n <= h.m[key] {
+		return
+	}
+	if h.m == nil {
+		h.m = map[string]int{}
+	}
+	h.m[key] = n
 }
 
 // sequentialNumberLockKey is the per-numbered-type serialization key: the
