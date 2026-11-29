@@ -26,6 +26,24 @@ set +e
 # drains stdin after grep decides. PIPE-ONLY: with a terminal on stdin it blocks.
 grep_q() { local rc=0; grep -q "$@" || rc=$?; cat >/dev/null; return "$rc"; }
 
+# _await_pid_gone <pid> [polls]: bounded reap-then-check for a "the helper killed
+# it" assertion (#5726). Returns 0 once <pid> is gone, non-zero when it still
+# answers after <polls> 0.1s waits (default 30, ~3s) or is not a number.
+# A bare `kill -0` right after the kill is a race: it also answers for an
+# unreaped zombie and for a process that is still exiting. The stub is a
+# background child of THIS test shell, so only this shell can reap it: call this
+# in the test shell, never inside `$( )`. Each `sleep` is an external command
+# zsh waits for, and its SIGCHLD handler reaps the other dead children then.
+_await_pid_gone() {
+  local pid="$1" n="${2:-30}" i=0
+  [[ "$pid" == <-> ]] || return 1
+  while kill -0 "$pid" 2>/dev/null && (( i < n )); do
+    sleep 0.1
+    (( ++i ))
+  done
+  ! kill -0 "$pid" 2>/dev/null
+}
+
 # Sourcing scripts/dev sets the global REPO_ROOT to this repo. The #1917
 # worktree/sweep fixtures below re-point REPO_ROOT (and cwd) at throwaway git
 # repos to drive the git-backed helpers hermetically; capture the originals so
@@ -2955,6 +2973,48 @@ else
   wait "$responder_pid" 2>/dev/null
 fi
 
+# 15d-0. _await_pid_gone itself (#5726). The poll row's child exits only once the
+# helper reaches its first inter-poll sleep (a `sleep` shim writes the release
+# marker), so it is alive at t=0 by construction and only a helper that actually
+# polls can see it gone. The child's own ~10s cap keeps a broken helper from
+# leaking it.
+apg_wd="$(mktemp -d -t test-dev-apg.XXXXXX)"
+/bin/sh -c 'i=0; while [ ! -f "$1" ] && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i+1)); done' sh "$apg_wd/release" &
+apg_pid=$!
+apg_alive_t0=0
+if kill -0 "$apg_pid" 2>/dev/null; then apg_alive_t0=1; fi
+sleep() { : > "$apg_wd/release"; command sleep "$@"; }
+_await_pid_gone "$apg_pid"; apg_rc=$?
+unfunction sleep
+if (( apg_alive_t0 == 1 && apg_rc == 0 )); then
+  pass "_await_pid_gone polls past a pid still alive at t=0"
+else
+  fail "_await_pid_gone should see a pid exit after its first poll (alive_t0=${apg_alive_t0} rc=${apg_rc})"
+fi
+: > "$apg_wd/release"
+wait "$apg_pid" 2>/dev/null
+# A live pid exhausts the bound: non-zero after exactly <polls> sleeps.
+sleep 5 &
+apg_pid=$!
+apg_polls=0
+sleep() { (( ++apg_polls )); command sleep "$@"; }
+_await_pid_gone "$apg_pid" 3; apg_rc=$?
+unfunction sleep
+if (( apg_rc != 0 && apg_polls == 3 )); then
+  pass "_await_pid_gone gives up on a live pid after exactly its poll bound"
+else
+  fail "_await_pid_gone should fail a live pid after 3 polls (rc=${apg_rc} polls=${apg_polls})"
+fi
+kill "$apg_pid" 2>/dev/null
+wait "$apg_pid" 2>/dev/null
+# `kill -0 ""` fails too, so without the numeric guard an unset pid reads as gone.
+if _await_pid_gone ""; then
+  fail "_await_pid_gone must not report an empty pid as gone"
+else
+  pass "_await_pid_gone refuses a non-numeric pid"
+fi
+rm -rf "$apg_wd"
+
 # 15d. _preview_kill_tracked: behavioral TERM leg + idempotent no-op paths
 # (tempdir-parameterized like _clean_stray_pid_files); the KILL escalation leg
 # is locked by body-grep below (a TERM-immune fixture would cost 5s per run).
@@ -2963,7 +3023,7 @@ sleep 60 &
 pv_pid=$!
 print "$pv_pid" > "$pv_dir/preview.pid"
 pv_out="$(_preview_kill_tracked "$pv_dir/preview.pid")"
-if ! kill -0 "$pv_pid" 2>/dev/null; then
+if _await_pid_gone "$pv_pid"; then
   pass "_preview_kill_tracked terminates the tracked pid"
 else
   fail "_preview_kill_tracked should have killed pid ${pv_pid}"
@@ -3650,7 +3710,7 @@ else
     else
       fail "reclaim should return 0 after killing a stale fishhawkd orphan (got rc=$rrc, out: $rout)"
     fi
-    if kill -0 "$fhd_pid" 2>/dev/null; then
+    if ! _await_pid_gone "$fhd_pid"; then
       fail "reclaim should have TERM→KILLed the fishhawkd orphan pid ${fhd_pid}"
       kill -KILL "$fhd_pid" 2>/dev/null
     else
@@ -5471,7 +5531,7 @@ print '#!/bin/sh\nsleep 30\n' > "$tls_dn_wd/proc"; chmod +x "$tls_dn_wd/proc"
 tls_dn_pid=$!
 print "$tls_dn_pid" > "$tls_dn_wd/live.pid"
 FISHHAWK_DEV_TLS='' _tls_down "$tls_dn_wd/live.pid" >/dev/null 2>&1
-if ! kill -0 "$tls_dn_pid" 2>/dev/null; then
+if _await_pid_gone "$tls_dn_pid"; then
   pass "_tls_down kills a live proxy even with FISHHAWK_DEV_TLS cleared (condition 2 — no orphan)"
 else
   fail "_tls_down should kill the live proxy pid ${tls_dn_pid}"
@@ -5489,6 +5549,8 @@ rm -rf "$tls_dn_wd"
 # SIGTERM must be waited on and escalated to SIGKILL, not left orphaned. This is
 # the branch _tls_up's readiness-failure cleanup now relies on (it tears down
 # through _tls_down rather than a bare single TERM). ~5s cost, deterministic.
+# The death check goes through _await_pid_gone: _tls_down runs in a `$( )` fork,
+# so this shell may not have reaped the SIGKILLed stub when it returns (#5726).
 tls_kill_wd="$(mktemp -d -t test-dev-tlskill.XXXXXX)"
 # The stub installs its TERM-ignore trap, THEN touches the ready marker ($1), so
 # the test can wait for the trap to be armed before _tls_down sends TERM —
@@ -5504,11 +5566,19 @@ while [[ ! -f "$tls_kill_wd/ready" ]] && (( tls_kill_i < 50 )); do
   (( ++tls_kill_i ))
 done
 tls_kill_out="$(_tls_down "$tls_kill_wd/ignterm.pid" 2>&1)"
-if ! kill -0 "$tls_kill_pid" 2>/dev/null; then
+if _await_pid_gone "$tls_kill_pid"; then
   pass "_tls_down escalates to SIGKILL a proxy that ignores SIGTERM (no orphan)"
+  wait "$tls_kill_pid" 2>/dev/null; tls_kill_st=$?
 else
   fail "_tls_down should SIGKILL a TERM-ignoring proxy pid ${tls_kill_pid}"
   kill -KILL "$tls_kill_pid" 2>/dev/null
+  wait "$tls_kill_pid" 2>/dev/null
+  tls_kill_st=orphaned # not the status of the cleanup KILL above
+fi
+if [[ "$tls_kill_st" == 137 ]]; then
+  pass "_tls_down's TERM-ignoring proxy died of SIGKILL (wait status 137)"
+else
+  fail "_tls_down should leave a wait status of 137 (SIGKILL), got ${tls_kill_st}"
 fi
 if [[ "$tls_kill_out" == *"SIGKILL after 5s"* ]]; then
   pass "_tls_down reports the SIGKILL-after-5s escalation"
@@ -5520,7 +5590,6 @@ if [[ ! -f "$tls_kill_wd/ignterm.pid" ]]; then
 else
   fail "_tls_down should remove the pid file after a SIGKILL escalation"
 fi
-wait "$tls_kill_pid" 2>/dev/null
 rm -rf "$tls_kill_wd"
 
 # 16k. Call-site wiring (body-grep, section-13b style). cmd_up runs the TLS leg
@@ -6204,7 +6273,7 @@ print "#!/bin/sh\nsleep 30\n" > "$relay_dn_wd/proc"; chmod +x "$relay_dn_wd/proc
 relay_dn_pid=$!
 print "$relay_dn_pid" > "$relay_dn_wd/live.pid"
 FISHHAWK_DEV_WEBHOOK_RELAY='' _relay_down "$relay_dn_wd/live.pid" >/dev/null 2>&1
-if ! kill -0 "$relay_dn_pid" 2>/dev/null; then
+if _await_pid_gone "$relay_dn_pid"; then
   pass "_relay_down kills a live client even with FISHHAWK_DEV_WEBHOOK_RELAY cleared (no orphan)"
 else
   fail "_relay_down should kill the live client pid ${relay_dn_pid}"
