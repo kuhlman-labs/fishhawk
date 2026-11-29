@@ -758,6 +758,37 @@ var KnownCategories = map[string]struct{}{
 	"plan_violates_budget":                    {},
 	"plan_violates_periodic_budget":           {},
 	"plan_violates_scope_cap":                 {},
+	// #5392 added plan_decomposition_with_split_proposal, the refusal of a plan
+	// carrying BOTH a decomposition and a split_proposal (the two are mutually
+	// exclusive): at plan UPLOAD, where handleShipPlan refuses it before storing
+	// it (server/plan.go, channel plan_upload, which also carries
+	// retry_scheduled, the actual outcome of the shared #646 schema-retry
+	// budget), or at plan approval for a plan stored before the rule (channel
+	// api or issue_comment). Actor system, INTERNAL: no Notifier method and no
+	// activityCategories entry. Payload {stage_id, sub_plan_count,
+	// split_phase_count, channel}, channel a closed set {plan_upload, api,
+	// issue_comment}. It is run-bound READABLE under ADR-106: the payload names
+	// only this run's own stage id, two counts, a closed-set channel token and
+	// a bool, with no cross-run identifier. This comment is an INTERIM
+	// registration under ADR-106's existing audit-category mechanism, not
+	// ADR-106 registry option B; it takes the mandatory run-bound flag when
+	// #4599 / E89 #4537 lands.
+	"plan_decomposition_with_split_proposal": {},
+	// #5392 (HH6) added plan_advisory_sweep_skipped, the note a plan-gate
+	// advisory sweep (scope_precheck, surface_sweep, test_sweep or
+	// scope_regression) appends when it skipped because plan.Parse failed. The
+	// sweep stays fail-open and writes NO row of its own category, so an absent
+	// plan_scope_precheck / plan_surface_sweep / plan_test_sweep /
+	// plan_scope_regression row still means "never checked". Actor system,
+	// INTERNAL: no Notifier method and no activityCategories entry. Payload
+	// {sweep, skipped: "parse_error", error}, sweep a closed set of those four
+	// tokens and error this run's own plan.Parse error (truncated). It is
+	// run-bound READABLE under ADR-106: the payload names only this run's own
+	// closed-set sweep token and its own parse error, with no cross-run
+	// identifier. This comment is an INTERIM registration under ADR-106's
+	// existing audit-category mechanism, not ADR-106 registry option B; it takes
+	// the mandatory run-bound flag when #4599 / E89 #4537 lands.
+	"plan_advisory_sweep_skipped":             {},
 	"policy_evaluated":                        {},
 	"post_merge_observed":                     {},
 	"pr_approved_on_github":                   {},
