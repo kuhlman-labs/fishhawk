@@ -66,8 +66,8 @@ The full crew, each ready in the sense of the done-means below:
 |---|---|---|
 | Planner, implementer, reviewers | The plan → implement → review loop reaches a governed merge on a repo that is not this one | shipped |
 | Acceptance | A running instance is validated against the plan's criteria | shipped; E72 #3324 |
-| Operator | Drives runs and campaigns within delegation and pages the captain with a distilled hand-off | shipped |
-| First officer | Keeps a standing, read-only watch over runs and the host — plan cross-checks, counterfactual batteries, overlap scans, premise checks, host health — and raises evidence-backed findings the captain dispositions | E85 #4141 (ADR-089, ADR-097) |
+| Operator | Drives runs and campaigns within delegation and pages the captain with a distilled hand-off; a session driving work for the captain carries the title first officer (ADR-155) | shipped |
+| Lookout | Keeps a standing, read-only watch over runs and the host — plan cross-checks, counterfactual batteries, overlap scans, premise checks, host health — and raises evidence-backed findings the captain dispositions | E85 #4141 (ADR-089, ADR-097) |
 | Groomer | Keeps the backlog decision-ready against this charter | E54 #2232 |
 | Product manager | Proposes direction and release briefs for the captain to ratify | E71 #3240 |
 | Release manager | Cuts an evidence-backed release the captain approves | E33 #1583 |

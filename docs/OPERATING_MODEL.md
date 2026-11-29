@@ -1,23 +1,23 @@
 # Operating model runbook
 
-Operator handoff for the E85 bridge-crew operating model (E85.7 / #4151): who does what, how to attach a first-officer seat, how to read the ops-monitor, how to interpret runner-observed counterfactual findings, how to handle fan-in verdicts on a decomposed parent, and which credential an agent session uses and how a human clears a server-check concern. Written for an agent or human picking this up with no prior context. This file paraphrases and links; it does not restate the contracts.
+Operator handoff for the E85 bridge-crew operating model (E85.7 / #4151): who does what, how to attach a lookout seat (the read-only seat; its identifiers are the legacy `first_officer` spellings), how to read the ops-monitor, how to interpret runner-observed counterfactual findings, how to handle fan-in verdicts on a decomposed parent, and which credential an agent session uses and how a human clears a server-check concern. Written for an agent or human picking this up with no prior context. This file paraphrases and links; it does not restate the contracts.
 
-**Authority.** The settled decisions are ADR-089 (first-officer seat; amended by ADR-097 and ADR-101), ADR-090 (verify the merge candidate; D5 is the fan-in hold), ADR-097 (operator as orchestrator), ADR-099 (role naming) and ADR-143 (human-only actions, § 6), all under `docs/adr/`. ADR-081 (crew messages) has no in-repo record yet; it is tracker issue #3727. Where this runbook and a record disagree, the record wins; where either disagrees with the code, the package README next to the code wins and this file needs a fix.
+**Authority.** The settled decisions are ADR-089 (the lookout seat; amended by ADR-097, ADR-101 and ADR-155), ADR-090 (verify the merge candidate; D5 is the fan-in hold), ADR-097 (operator as orchestrator), ADR-099 and ADR-155 (role naming) and ADR-143 (human-only actions, § 6), all under `docs/adr/`. ADR-081 (crew messages) has no in-repo record yet; it is tracker issue #3727. Where this runbook and a record disagree, the record wins; where either disagrees with the code, the package README next to the code wins and this file needs a fix.
 
 **Built vs planned.** This runbook documents only behavior on the current base. #4148 (the seat) and #4330 (host health) are PARTIAL deliveries: the identity, routes, gate hold, probes, alert row and interim dispatch hold exist; the standing-watch trigger engine, the on-request runtime, the seat spawner, the spend cap and eager retirement do not. Each section says which half is which.
 
 ## 1. Bridge-crew pattern
 
-The model productizes what two improvised sessions did by convention: one drove, one watched read-only. Naming follows ADR-099 (nautical titles only for command and oversight; working roles take functional names; identifiers in code and API are the lowercase functional name, e.g. `first_officer`).
+The model productizes what two improvised sessions did by convention: one drove, one watched read-only. Naming follows ADR-099 as amended by ADR-153 and ADR-155: working roles take functional names, and nautical titles explain authority. The operator agent session driving work for the captain carries the title **first officer**, which grants nothing; the read-only seat is the **lookout**. Identifiers are lowercase: the driver uses the operator's, and the lookout keeps the legacy `first_officer` spellings, with `lookout` accepted as a crew-message address (ADR-155 D4).
 
 | Role | Who | May | May not |
 |---|---|---|---|
-| captain | the human approver of record for a repository | approve plans and merges; attach and retire a first-officer seat; waive, defer or route a fix-up for any concern, including the human-only ones (a server-check concern only from the Web UI session, § 6) | n/a (final authority) |
-| operator | the agent that drives runs and campaigns (ADR-040, ADR-097 D1) | read gates, approve and dispatch within its delegated tier, merge, request specialist jobs, disposition concerns its tier allows | do evidence work inline (a remit, not a permission fence); attach a seat (agent callers are refused on this base; the delegated `operator_agent` grant is not built); clear a human-only concern (every agent and bearer credential is refused on a server-check one, § 6) |
-| first officer | a structurally read-only seat, one per campaign or run (ADR-089) | read runs and audit, send `finding`/`notice` crew messages to the captain, request specialist jobs over REST | approve, dispatch, merge, reap, mint tokens, write tracker state, disposition its own findings (the scope clamp and the agent classification enforce this; see § 2) |
+| captain | the human approver of record for a repository | approve plans and merges; attach and retire a lookout seat; waive, defer or route a fix-up for any concern, including the human-only ones (a server-check concern only from the Web UI session, § 6) | n/a (final authority) |
+| operator (titled first officer) | the agent that drives runs and campaigns (ADR-040, ADR-097 D1); the title grants nothing (ADR-155 D2) | read gates, approve and dispatch within its delegated tier, merge, request specialist jobs, disposition concerns its tier allows | do evidence work inline (a remit, not a permission fence); attach a seat (agent callers are refused on this base; the delegated `operator_agent` grant is not built); clear a human-only concern (every agent and bearer credential is refused on a server-check one, § 6) |
+| lookout | a structurally read-only seat, one per campaign or run (ADR-089, retitled by ADR-155); identifiers `first_officer` | read runs and audit, send `finding`/`notice` crew messages to the captain, request specialist jobs over REST | approve, dispatch, merge, reap, mint tokens, write tracker state, disposition its own findings (the scope clamp and the agent classification enforce this; see § 2) |
 | away team | run agents (planner, implementer, reviewers, acceptance) and stateless specialist jobs | the one stage or one typed job they are dispatched for | anything outside the dispatched stage's scope; a specialist job never pushes, commits to a run branch, or files issues |
 
-Authority sits with the captain; the operator's autonomy tier (docs/METHODOLOGY.md) decides which gate actions it may take without asking. A first-officer finding never decides anything: it is evidence, and only a finding resting on product-produced evidence blocks (§ 2).
+Authority sits with the captain; the operator's autonomy tier (docs/METHODOLOGY.md) decides which gate actions it may take without asking. A lookout finding never decides anything: it is evidence, and only a finding resting on product-produced evidence blocks (§ 2).
 
 **What replaced each improvised duty.**
 
@@ -30,7 +30,7 @@ Authority sits with the captain; the operator's autonomy tier (docs/METHODOLOGY.
 | cross-session messages with no record | ADR-081 crew messages on the audit chain (tracker #3727) | § 2 |
 | a boundary the overseer chose to keep | token scope clamp plus a permission error and an audit row | § 2 |
 
-## 2. Attaching a first-officer seat
+## 2. Attaching a lookout seat
 
 **What exists.** A seat is an API token (no new table) whose subject is `first_officer/campaign/<uuid>` or `first_officer/run/<uuid>`. The routes, the scope clamp, the lazy retirement and the gate hold are built. Nothing in the product starts an agent under that token: running a read-only agent session with it is the operator's act today. Not built (remaining scope on #4148): the standing-watch trigger engine and on-request runtime (ADR-097 D3/D4), the seat spawner, the ADR-089 D6 spend cap, eager retirement, per-seat rate bounds, per-account token binding, and the approver-members wrapper. The lease-scoped seat of ADR-101 is #4421.
 
@@ -229,7 +229,7 @@ The hold releases through the verify pass's report: the report arm settles the r
 | Session | Credential |
 |---|---|
 | a campaign driver, an MCP client an agent drives, or any session that approves and dispatches for the operator, whatever it is called | an operator-agent token: subject `operator-agent/<role-spec-version>`, issued with `fishhawkd token issue --subject operator-agent/operator-role-v0` (ADR-040 D4; `docs/spec/operator-role.md`) |
-| a read-only first-officer seat | its seat token (§ 2) |
+| a read-only lookout seat | its seat token (§ 2) |
 
 The reason: an agent-classified credential pages the human for every action the operator has not delegated (ADR-040 D2), and a human-only action refuses it by subject. A human-bound credential in an agent's client (a `fishhawk token login` login, or a static token minted with a `github:` subject) stays a supported setup (ADR-076, ADR-143 D4). The server then treats the agent as that human on every action outside the ADR-143 D2 list, and never admits it to a D2 action.
 
@@ -238,7 +238,7 @@ The reason: an agent-classified credential pages the human for every action the 
 | Request | Waive, bulk waive, defer | Resolve with operator evidence |
 |---|---|---|
 | Web UI session (the cookie the forge sign-in callback mints), not delegated | admitted | admitted (no Web UI surface calls it) |
-| agent subject: `operator-agent/…` or any `mcp:run:<uuid>` token, own run included (a first-officer seat is refused earlier, by its scope clamp) | 403 `concern_requires_human`, `refused_actor: agent_token` | 403 `resolve_requires_human` |
+| agent subject: `operator-agent/…` or any `mcp:run:<uuid>` token, own run included (a lookout seat is refused earlier, by its scope clamp) | 403 `concern_requires_human`, `refused_actor: agent_token` | 403 `resolve_requires_human` |
 | `delegated: true` (waive and bulk waive; defer and resolve carry no delegated flag) | 403 `concern_requires_human`, `refused_actor: delegated` | n/a |
 | any other bearer, human-bound or not: `static`, `oauth` (`fishhawk token login`), `oauth_as` (HTTP `/mcp` OAuth), `unrecorded`, `unknown` | 403 `concern_requires_session`, with `details.credential_kind` | 403 `concern_requires_session` |
 
