@@ -164,7 +164,11 @@ func (p *Provider) ApplyGroomingMutation(ctx context.Context, req workmgmt.Groom
 // error is never marked, whatever it says. Those kinds are multi-step or
 // unobservable (workmgmt.GroomingMutationKind.TransientRetrySafe), so a
 // re-settle could settle a half-written mutation as already_applied. Gating at
-// both layers means neither alone has to be right.
+// both layers means neither alone has to be right. An epic_link whose
+// AddSubIssue landed and then answered 502 therefore stays failed in-apply;
+// it converges on the NEXT apply through the #2810 ledger instead, because
+// groomingLinkEpic records the landed edge as steps_landed when a confirm read
+// proves it (#5454).
 func markGroomingTransient(applyCtx context.Context, kind workmgmt.GroomingMutationKind, err error) error {
 	if err == nil || !kind.TransientRetrySafe() || !groomingErrorTransient(applyCtx, err) {
 		return err
@@ -408,7 +412,11 @@ func (p *Provider) groomingSetLabels(ctx context.Context, req workmgmt.GroomingM
 //  2. structural parent present, == proposal -> Skipped; zero writes. With
 //     #2810 ledger evidence and NO marker this is instead the marker-only
 //     RESUME; with evidence and a DIVERGENT marker it is a
-//     *ParentEpicConflictError, never a resume (see the branch).
+//     *ParentEpicConflictError, never a resume (see the branch). The evidence
+//     has three producers, all on this method: a failed marker PATCH after a
+//     landed edge (branch 5), a failed resume PATCH (this branch), and an
+//     ambiguous AddSubIssue failure whose confirm read shows the proposed
+//     parent (branches 4 and 5, epicEdgeLandedAfterLinkError, #5454).
 //  3. no structural parent, marker(s) present, none naming the proposal ->
 //     *ParentEpicConflictError (a STATED RESIDUAL, #2237's invariant: never
 //     leave the body claiming one parent while the graph holds another; the
@@ -422,10 +430,14 @@ func (p *Provider) groomingSetLabels(ctx context.Context, req workmgmt.GroomingM
 // ORDER IS DELIBERATE on the write path: link first, marker second. A marker
 // written before a failed link would claim a relationship that does not exist
 // and would SUPPRESS the retry — the silent-wrong-state outcome. This way a
-// failure between the two is loud (an error, candidate recorded failed) and the
-// next apply re-attempts; the residual is that the re-attempted AddSubIssue may
-// be refused by GitHub (a duplicate edge, or the 100 sub-issue cap), which
-// surfaces as a failed candidate rather than as a false "applied".
+// failure between the two is loud (an error, candidate recorded failed). When
+// the edge did NOT land, the next apply re-attempts the link; the residual is
+// that the re-attempted AddSubIssue may be refused by GitHub (a duplicate edge,
+// or the 100 sub-issue cap), which surfaces as a failed candidate rather than
+// as a false "applied". When the edge DID land (the marker PATCH failed, or
+// AddSubIssue's answer was lost and a confirm read shows the edge, #5454), the
+// failure carries GroomingStepEpicEdgeAdded and the next apply never re-links:
+// branch 2 resumes the marker alone.
 func (p *Provider) groomingLinkEpic(ctx context.Context, req workmgmt.GroomingMutationRequest,
 	repo forge.RepoRef, number int) (*workmgmt.GroomingMutationResult, error) {
 	parent := strings.TrimSpace(req.After.Scalar)
@@ -553,6 +565,21 @@ func (p *Provider) groomingLinkEpic(ctx context.Context, req workmgmt.GroomingMu
 		return nil, fmt.Errorf("workmgmt/github: resolve issue #%d: %w", number, err)
 	}
 	if err := p.linkEpic(ctx, req.Target.Scope, repo, parent, childNodeID); err != nil {
+		if p.epicEdgeLandedAfterLinkError(ctx, pr, req, repo, number, want, err) {
+			// THE LOST-RESPONSE HALF-WRITE (#5454): AddSubIssue failed
+			// ambiguously and a fresh read shows the proposed edge, so the edge
+			// landed and only its answer was lost. Record that as ledger
+			// evidence and stay FAILED in this apply (the #5225 pin: no in-apply
+			// re-settle, no marker written here). The next apply's branch-2
+			// resume stamps the marker for branch 5; branch 4's marker is
+			// already correct, so the next apply settles already_applied.
+			// Cause stays the ORIGINAL link error so the audit row still names
+			// the 502.
+			return nil, &workmgmt.PartialGroomingWriteError{
+				Steps: []workmgmt.GroomingMutationStep{workmgmt.GroomingStepEpicEdgeAdded},
+				Cause: err,
+			}
+		}
 		return nil, err
 	}
 	if !markerAlreadyCorrect {
@@ -575,6 +602,58 @@ func (p *Provider) groomingLinkEpic(ctx context.Context, req workmgmt.GroomingMu
 	}
 	return &workmgmt.GroomingMutationResult{Applied: true, Observed: observed,
 		ProviderResponse: fmt.Sprintf("linked #%d as a sub-issue of %s", number, parent)}, nil
+}
+
+// epicEdgeLandedAfterLinkError reports whether a FAILED linkEpic nonetheless
+// landed the proposed sub-issue edge (#5454), so groomingLinkEpic can record
+// GroomingStepEpicEdgeAdded as #2810 ledger evidence instead of leaving the
+// next apply an evidence-less "linked, NO marker" item it must settle
+// already_applied.
+//
+// WHAT THE EVIDENCE PROVES: this system issued the AddSubIssue, the answer was
+// lost (a 5xx, a 429 or a transport fault while the apply ctx was live), and a
+// fresh read made straight after shows the item's structural parent is THE
+// PROPOSED parent. It is claimed ONLY in that case, in four gates:
+//
+//  1. THE PHASE. The error must have come from the AddSubIssue call itself
+//     (linkEpic tags it *subIssueLinkError, provider.go), never from linkEpic's
+//     earlier parent IssueNodeID lookup: a failed lookup never issued the
+//     write, so an edge seen afterwards was written by someone else and is not
+//     this system's half-write.
+//  2. THE AMBIGUITY. groomingErrorTransient decides it. A deterministic refusal
+//     (403/404/422, a GraphQL `errors` envelope wrapped as ErrValidation, the
+//     provider's typed refusals) or an expired apply ctx means the outcome is
+//     not in doubt, so no confirm read runs.
+//  3. THE CONFIRM READ. A failed or empty IssueParent read fails closed to the
+//     evidence-less failure.
+//  4. THE PARENT. Only an edge naming the proposed parent counts.
+//
+// STATED RESIDUALS, each left evidence-less, so the next groom settles the
+// item already_applied with no `Parent epic:` marker (#2810's fail-closed
+// answer):
+//   - a double fault: the confirm read fails too;
+//   - an expired apply ctx, which gate 2 refuses before any read;
+//   - an edge landed under a NON-ambiguous error (gate 2);
+//   - a read-after-write race: the confirm read runs immediately, so an edge
+//     that lands moments AFTER the 502 or timeout is missed;
+//   - items already left edge-without-marker by failed rows written BEFORE this
+//     fix carry no evidence and are NOT healed.
+//
+// A human linking the SAME parent inside the 502 window is indistinguishable
+// from our own edge and is recorded as evidence; the only consequence is a
+// marker that agrees with the graph.
+func (*Provider) epicEdgeLandedAfterLinkError(ctx context.Context, pr issueParentReader, req workmgmt.GroomingMutationRequest, repo forge.RepoRef, number int, want string, linkErr error) bool {
+	if !errors.As(linkErr, new(*subIssueLinkError)) {
+		return false
+	}
+	if !groomingErrorTransient(ctx, linkErr) {
+		return false
+	}
+	landed, err := pr.IssueParent(ctx, req.Target.Scope, repo, number)
+	if err != nil || landed == nil {
+		return false
+	}
+	return renderParentEpicMarker(fmt.Sprintf("#%d", landed.Number)) == want
 }
 
 // parentEpicMarkerRE matches the `Parent epic:` body marker line and captures
