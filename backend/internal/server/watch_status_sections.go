@@ -50,6 +50,7 @@ const (
 	watchSourceCampaignItems            = "campaign_items"
 	watchSourceCampaignAccount          = "campaign_account"
 	watchSourceCampaignItemAwaiting     = "campaign_item_awaiting"
+	watchSourceRepositoryVisibility     = "repository_visibility"
 )
 
 // `unavailable` reasons.

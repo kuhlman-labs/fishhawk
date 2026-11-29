@@ -174,6 +174,22 @@ func (c *wstCampaignRepo) GetCampaignAccountID(ctx context.Context, id uuid.UUID
 	return c.fakeCampaignRepo.GetCampaignAccountID(ctx, id)
 }
 
+// wstRepoVisibility is a repository-visibility mirror with per-repository
+// answers and per-repository store faults (absent = not visible).
+type wstRepoVisibility struct {
+	visible map[string]bool
+	err     map[string]error
+}
+
+func (v *wstRepoVisibility) Visible(_ context.Context, _, _, repo string) (bool, error) {
+	if err := v.err[repo]; err != nil {
+		return false, err
+	}
+	return v.visible[repo], nil
+}
+
+func (v *wstRepoVisibility) InvalidateSubject(context.Context, string, string) error { return nil }
+
 type wstFixture struct {
 	t     *testing.T
 	s     *Server
@@ -232,7 +248,12 @@ func (f *wstFixture) run(acct string, spawnable bool) (*run.Run, *run.Stage) {
 
 // planGateRun seeds a run whose plan stage awaits approval.
 func (f *wstFixture) planGateRun(acct string) (*run.Run, *run.Stage) {
-	r := seedRun(f.runs.fakeRepo, wstRepo, "feature_change", run.StateRunning, wsNow.Add(-time.Hour))
+	return f.planGateRunIn(wstRepo, acct)
+}
+
+// planGateRunIn is planGateRun in repository repo.
+func (f *wstFixture) planGateRunIn(repo, acct string) (*run.Run, *run.Stage) {
+	r := seedRun(f.runs.fakeRepo, repo, "feature_change", run.StateRunning, wsNow.Add(-time.Hour))
 	r.AccountID = acct
 	plan := &run.Stage{ID: uuid.New(), RunID: r.ID, Sequence: 1, Type: run.StageTypePlan, State: run.StageStateAwaitingApproval, UpdatedAt: wsNow.Add(-20 * time.Minute)}
 	f.runs.mu.Lock()
@@ -428,6 +449,81 @@ func TestWatchStatus_UntenantedCallerSeesNoTenantedRows(t *testing.T) {
 	raw, _ = f.body(wstIdentity(wstAcctB))
 	if strings.Contains(raw, foreign.ID.String()) || !strings.Contains(raw, runB.ID.String()) || !strings.Contains(raw, mine.ID.String()) {
 		t.Fatalf("caller B's body: want B's and untenanted runs, never A's:\n%s", raw)
+	}
+}
+
+// TestWatchStatus_CrossRepoRunRepositoryVisibility: a SAME-ACCOUNT run in
+// another repository passes the account check, so only the repository
+// visibility half of readAccess (runRowVisible's repoFilter) keeps a run in a
+// repository the caller's mirror denies out of the body: as a linked run (its
+// run_id, awaiting, plan_gate and pending amendment), as a pause reason's run
+// and as a queue entry. A linked run in a second repository the mirror admits
+// stays present, and a mirror fault for a repository fails closed and names
+// repository_visibility read_failed.
+func TestWatchStatus_CrossRepoRunRepositoryVisibility(t *testing.T) {
+	const deniedRepo, visibleRepo, brokenRepo = "acme/denied", "acme/visible", "acme/broken"
+	f := newWatchFixture(t)
+	f.cfg.RepoVisibility = &wstRepoVisibility{
+		visible: map[string]bool{wstRepo: true, visibleRepo: true},
+		err:     map[string]error{brokenRepo: errors.New("mirror store down")},
+	}
+	denied, deniedPlan := f.planGateRunIn(deniedRepo, wstAcctA)
+	visible, visiblePlan := f.planGateRunIn(visibleRepo, wstAcctA)
+	broken, brokenPlan := f.planGateRunIn(brokenRepo, wstAcctA)
+	f.amendment(denied.ID, deniedPlan.ID, "secret/denied-repo.go", "denied repo reason")
+	f.amendment(visible.ID, visiblePlan.ID, "visible/other-repo.go", "visible repo reason")
+	f.amendment(broken.ID, brokenPlan.ID, "secret/broken-repo.go", "broken repo reason")
+	f.campaign(wstAcctA, campaign.StateRunning,
+		&campaign.Item{IssueRef: "issue:60", State: campaign.ItemStateRunning, RunID: &denied.ID},
+		&campaign.Item{IssueRef: "issue:61", State: campaign.ItemStateRunning, RunID: &visible.ID},
+		&campaign.Item{IssueRef: "issue:62", State: campaign.ItemStatePaused, RunID: &visible.ID,
+			PauseReason: &campaign.PauseReason{PageEvent: "campaign_gate_paged", RunID: &denied.ID, StageID: &deniedPlan.ID, Gate: "plan"}},
+		&campaign.Item{IssueRef: "issue:63", State: campaign.ItemStateRunning, RunID: &broken.ID})
+	base := mergequeue.Base{AccountID: wstAcctA, Repo: wstRepo, BaseRef: "main"}
+	f.queue.bases = []mergequeue.Base{base}
+	f.queue.entries[base] = []mergequeue.Entry{{ID: uuid.New(), RunID: denied.ID, AccountID: wstAcctA, Repo: wstRepo,
+		BaseRef: "main", State: mergequeue.StateHeld, EnqueuedAt: wsNow}}
+
+	// A same-account cookie session: the identity repository filtering
+	// applies to (a bearer token is unfiltered).
+	caller := Identity{Subject: "github:alice", UserID: "00000000-0000-0000-0000-0000000000a1",
+		SessionID: "00000000-0000-0000-0000-0000000000a2", AccountID: wstAcctA}
+	raw, m := f.body(caller)
+	for _, leak := range []string{denied.ID.String(), deniedPlan.ID.String(), "secret/denied-repo.go", "denied repo reason",
+		broken.ID.String(), brokenPlan.ID.String(), "secret/broken-repo.go", "broken repo reason", deniedRepo, brokenRepo} {
+		if strings.Contains(raw, leak) {
+			t.Errorf("body names %q from a repository the caller cannot see:\n%s", leak, raw)
+		}
+	}
+	if !strings.Contains(raw, "visible/other-repo.go") {
+		t.Errorf("the visible second repository's pending amendment is missing:\n%s", raw)
+	}
+	if !wstUnavailable(m, watchSourceRepositoryVisibility, watchReasonReadFailed) {
+		t.Errorf("a mirror fault must name repository_visibility read_failed: %v", m["unavailable"])
+	}
+	for _, it := range wstItems(wstCampaigns(m)[0]) {
+		switch it["issue_ref"] {
+		case "issue:60", "issue:63":
+			for _, k := range []string{"run_id", "awaiting", "plan_gate"} {
+				if _, ok := it[k]; ok {
+					t.Errorf("%s: kept %s for a run in a repository the caller cannot see: %v", it["issue_ref"], k, it)
+				}
+			}
+		case "issue:61":
+			pg, _ := it["plan_gate"].(map[string]any)
+			if it["run_id"] != visible.ID.String() || pg == nil || pg["stage_id"] != visiblePlan.ID.String() {
+				t.Errorf("issue:61: want run_id %s and plan_gate on stage %s (a visible second repository): %v", visible.ID, visiblePlan.ID, it)
+			}
+		case "issue:62":
+			pr, _ := it["pause_reason"].(map[string]any)
+			if it["run_id"] != visible.ID.String() || pr["run_id"] != nil || pr["stage_id"] != nil || pr["page_event"] != "campaign_gate_paged" {
+				t.Errorf("issue:62: want the visible linked run and a pause_reason without the denied run/stage: %v", it)
+			}
+		}
+	}
+	q, _ := m["merge_queue"].([]any)
+	if len(q) != 1 || len(q[0].(map[string]any)["entries"].([]any)) != 0 {
+		t.Errorf("merge_queue = %v, want the base with no entry (its run is in a denied repository)", q)
 	}
 }
 

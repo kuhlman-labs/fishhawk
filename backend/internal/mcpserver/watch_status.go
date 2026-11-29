@@ -313,8 +313,9 @@ It reports, for one repository:
     campaign status read's awaiting block and plan_gate: the linked run's own
     plan stage awaits approval with no dispatch hold, whatever the item state),
     rollup, the hotfix dispatch_hold and pending_amendments. An item whose
-    linked run you cannot see keeps its row without run_id, awaiting,
-    plan_gate or pause_reason's run and stage ids.
+    linked run you cannot see (another account's, or in a repository you
+    cannot read) keeps its row without run_id, awaiting, plan_gate or
+    pause_reason's run and stage ids.
   - runs[]: pending and running runs with stages, each stage's REDACTED
     concurrency block, and the effective dispatch_hold.
   - concurrency_groups[]: holders from this repository's visible live runs;
@@ -337,8 +338,9 @@ unavailable[] names every source the read could not use: {source, reason}
 with reason not_implemented (repository_all_stop, dispatch_hold_until_merged,
 merge_queue_wait_statistics: always listed until they land), read_failed or
 unconfigured (concurrency, host_dispatcher_heartbeats, dispatch_hold,
-run_stages, merge_queue, scope_amendments, campaign_items, campaign_account),
-or not_derived (campaign_item_awaiting, and run_stages for an underivable
+run_stages, merge_queue, scope_amendments, campaign_items, campaign_account,
+repository_visibility: a referenced run in another repository whose
+visibility could not be resolved, so it is omitted), or not_derived (campaign_item_awaiting, and run_stages for an underivable
 queue phase). A section derived from a named source
 is OMITTED, never empty: an absent stranded_stages means "could not tell",
 not "nothing is stranded".

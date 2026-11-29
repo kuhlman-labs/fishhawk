@@ -20,7 +20,11 @@ package server
 // entry, amendment, heartbeat) passes watchRowVisible(caller, row account),
 // enforceAccount's ownership predicate, and is dropped otherwise: the list
 // queries treat an empty AccountID filter as no constraint, so an untenanted
-// caller would otherwise read every tenant's rows. Every concurrency block
+// caller would otherwise read every tenant's rows. Every referenced run
+// (linked run, pause-reason run, amendment lineage, queue entry) in ANOTHER
+// repository also passes the request's repoFilter, the repository-visibility
+// half of requireRunAccount readAccess (runRowVisible); a filter fault fails
+// closed and names repository_visibility. Every concurrency block
 // passes watchRedactConcurrency, so a holder outside this repository's
 // visible live runs is a count, never an id.
 //
@@ -134,7 +138,9 @@ type watchStage struct {
 // watch_status_subject_forbidden (the middleware route allow-list refuses the
 // dispatcher first, so that arm is defense in depth); a token missing
 // read:runs, then read:audit, 403 insufficient_scope naming it; a non-UUID
-// account 500; a repository the caller cannot see 403 repo_forbidden.
+// account 500; a repository the caller cannot see 403 repo_forbidden. The
+// resolved repoFilter is kept for the composer, which applies it to every
+// referenced run in another repository.
 func (s *Server) handleGetWatchStatus(w http.ResponseWriter, r *http.Request) {
 	id := IdentityFrom(r.Context())
 	if id.IsAnonymous() {
@@ -158,7 +164,8 @@ func (s *Server) handleGetWatchStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	repo := r.PathValue("owner") + "/" + r.PathValue("name")
-	if !s.enforceRepoVisibility(w, r, repo) {
+	filter, ok := s.requestRepoFilter(w, r)
+	if !ok || !s.repoVisibleOr403(w, r, filter, repo) {
 		return
 	}
 	if s.cfg.CampaignRepo == nil || s.cfg.RunRepo == nil {
@@ -166,7 +173,7 @@ func (s *Server) handleGetWatchStatus(w http.ResponseWriter, r *http.Request) {
 			"the watch status read requires configured campaign and run repositories", nil)
 		return
 	}
-	resp, err := s.composeWatchStatus(r.Context(), id.AccountID, repo)
+	resp, err := s.composeWatchStatus(r.Context(), id.AccountID, repo, filter)
 	if err != nil {
 		s.cfg.Logger.Warn("watch status read failed", "repo", repo, "error", err.Error())
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error", "read the watch status failed", nil)
@@ -187,6 +194,9 @@ type watchComposer struct {
 	ctx    context.Context
 	caller string
 	repo   string
+	// filter is the request's repository-visibility filter (nil when
+	// filtering does not apply: allows then admits every repository).
+	filter *repoFilter
 	now    time.Time
 	// runs and stages cache every read (visible or not).
 	runs   map[uuid.UUID]*run.Run
@@ -219,13 +229,35 @@ func (c *watchComposer) getRun(id uuid.UUID) (*run.Run, error) {
 	return r, nil
 }
 
-// runVisible reads id and applies watchRowVisible; a read error is returned.
+// runVisible reads id and applies runRowVisible; a read error is returned.
 func (c *watchComposer) runVisible(id uuid.UUID) (bool, error) {
 	r, err := c.getRun(id)
 	if err != nil {
 		return false, err
 	}
-	return watchRowVisible(c.caller, r.AccountID), nil
+	return c.runRowVisible(r), nil
+}
+
+// runRowVisible is requireRunAccount readAccess for a referenced run:
+// enforceAccount's ownership predicate (watchRowVisible) and, for a run in
+// another repository, the same repoFilter decision the handler applied to the
+// requested repository. A filter fault fails closed: the run is not visible
+// and repository_visibility is named read_failed (without the run or its
+// repository, either of which would name a row the caller may not see).
+func (c *watchComposer) runRowVisible(r *run.Run) bool {
+	if !watchRowVisible(c.caller, r.AccountID) {
+		return false
+	}
+	if r.Repo == c.repo {
+		return true
+	}
+	ok, err := c.filter.allows(c.ctx, r.Repo)
+	if err != nil {
+		c.addUnavailable(watchUnavailable{Source: watchSourceRepositoryVisibility, Reason: watchReasonReadFailed,
+			Detail: "a referenced run's repository visibility could not be resolved; its data is omitted"})
+		return false
+	}
+	return ok
 }
 
 // listStages reads a run's stages once per call.
@@ -243,9 +275,9 @@ func (c *watchComposer) listStages(id uuid.UUID) ([]*run.Stage, error) {
 
 // composeWatchStatus reads every source; only the campaign and run list reads
 // return an error.
-func (s *Server) composeWatchStatus(ctx context.Context, caller, repo string) (*watchStatusResponse, error) {
+func (s *Server) composeWatchStatus(ctx context.Context, caller, repo string, filter *repoFilter) (*watchStatusResponse, error) {
 	c := &watchComposer{
-		s: s, ctx: ctx, caller: caller, repo: repo, now: watchStatusNow(),
+		s: s, ctx: ctx, caller: caller, repo: repo, filter: filter, now: watchStatusNow(),
 		runs: map[uuid.UUID]*run.Run{}, stages: map[uuid.UUID][]*run.Stage{}, local: map[uuid.UUID]bool{},
 		loader: s.hostDispatcherHeartbeatLoaderForStatus(ctx), unavSeen: map[watchUnavailable]bool{},
 	}
@@ -538,9 +570,11 @@ func (c *watchComposer) composeCampaign(cp *campaign.Campaign) watchCampaign {
 }
 
 // composeItems builds the items, each with its awaiting block and plan_gate
-// for a VISIBLE linked run, and the campaign's pending amendments. A linked
-// run that is foreign or unreadable is dropped silently: the item keeps its
-// row but loses run_id, awaiting, plan_gate and pause_reason's run/stage ids.
+// for a VISIBLE linked run (runRowVisible: account and, in another
+// repository, repository visibility), and the campaign's pending amendments.
+// A linked run that is foreign, in a repository the caller cannot see, or
+// unreadable is dropped: the item keeps its row but loses run_id, awaiting,
+// plan_gate and pause_reason's run/stage ids.
 func (c *watchComposer) composeItems(cp *campaign.Campaign, items []*campaign.Item) (*[]watchCampaignItem, *campaignPendingAmendmentsPayload) {
 	visibleRun := make(map[uuid.UUID]*run.Run, len(items))
 	// K1: the amendment walk is seeded from COPIES whose foreign linked run
@@ -549,7 +583,7 @@ func (c *watchComposer) composeItems(cp *campaign.Campaign, items []*campaign.It
 	for _, it := range items {
 		cp2 := *it
 		if it.RunID != nil {
-			if r, err := c.getRun(*it.RunID); err == nil && watchRowVisible(c.caller, r.AccountID) {
+			if r, err := c.getRun(*it.RunID); err == nil && c.runRowVisible(r) {
 				visibleRun[*it.RunID] = r
 			} else {
 				cp2.RunID = nil
@@ -672,7 +706,7 @@ func (c *watchComposer) amendmentLineageVisible(e campaignPendingAmendmentPayloa
 		if err != nil {
 			return false, err
 		}
-		if !watchRowVisible(c.caller, r.AccountID) {
+		if !c.runRowVisible(r) {
 			return false, nil
 		}
 		if cur == itemRun {

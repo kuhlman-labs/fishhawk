@@ -4382,7 +4382,8 @@ components:
         source:
           type: string
           enum: [repository_all_stop, dispatch_hold_until_merged, merge_queue_wait_statistics, concurrency, host_dispatcher_heartbeats,
-            dispatch_hold, run_stages, merge_queue, scope_amendments, campaign_items, campaign_account, campaign_item_awaiting]
+            dispatch_hold, run_stages, merge_queue, scope_amendments, campaign_items, campaign_account, campaign_item_awaiting,
+            repository_visibility]
         reason: { type: string, enum: [not_implemented, read_failed, unconfigured, not_derived] }
         detail: { type: string }
         campaign_id: { type: string, format: uuid }
@@ -27411,8 +27412,11 @@ paths:
 
         **Visibility.** Every row passes the account ownership predicate (an
         untenanted row, or the caller's own); an untenanted caller sees
-        untenanted rows only. A campaign item whose linked run is not visible
-        keeps its row without `run_id`, `awaiting`, `plan_gate` or
+        untenanted rows only. A referenced run (linked run, pause-reason run,
+        amendment lineage, queue entry) in another repository must also pass
+        repository visibility, as `GET /v0/runs/{run_id}` requires; a
+        visibility read error omits it and names `repository_visibility`.
+        A campaign item whose linked run is not visible keeps its row without `run_id`, `awaiting`, `plan_gate` or
         `pause_reason`'s run and stage ids. A concurrency holder outside this
         repository's visible live runs is a count (`other_holders`), never an
         id; `waiters` lists only this repository's queried stages.

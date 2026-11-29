@@ -822,7 +822,16 @@ allow-list refuses the dispatcher first with `host_dispatcher_route_forbidden`;
 `read:audit`, each `403 insufficient_scope` naming the scope; a non-UUID
 account `500`; repository visibility `403 repo_forbidden`. Pinned by
 `TestWatchStatus_RequiresReadRunsAndReadAudit` and
-`TestWatchStatus_RefusesRunBoundHostDispatcherAndSeat`.
+`TestWatchStatus_RefusesRunBoundHostDispatcherAndSeat`. Every run the read
+references (an item's linked run, a `pause_reason` run, an amendment's run and
+lineage, a queue entry's run) must pass the same `requireRunAccount`
+readAccess decision its source route applies: account ownership, and, for a
+run in a repository other than the requested one, the request's
+repository-visibility filter (the decision `enforceRepoVisibility` made for
+the requested repository). A denied run is omitted exactly as an
+account-foreign run is; a visibility read error fails closed, omits the run
+and names `repository_visibility` `read_failed`
+(`TestWatchStatus_CrossRepoRunRepositoryVisibility`).
 
 **Section-to-source mapping.** Each section shows only what its source route
 would show the same caller.
@@ -888,7 +897,9 @@ slot or stage read. Applied to `entries[]` and `head_of_line`.
 `host_dispatcher_heartbeats`, `dispatch_hold`, `run_stages`, `merge_queue`,
 `scope_amendments`, `campaign_items`, `campaign_account` (`read_failed` or
 `unconfigured`; `run_stages` also `not_derived`, for a queue entry whose
-phase could not be derived); `campaign_item_awaiting` (`not_derived`: a
+phase could not be derived); `repository_visibility` (`read_failed`: a
+referenced run in another repository whose visibility could not be resolved,
+so it is omitted); `campaign_item_awaiting` (`not_derived`: a
 running item with a visible, non-terminal linked run whose awaiting block
 could not be built).
 A section derived from a named source is omitted, never rendered empty.
