@@ -378,6 +378,21 @@ client-supplied by a `host-dispatcher/<label>` token, for its own label and
 account only, and the host label is client-supplied (ADR-094 Q1): both are
 advisory against a hostile caller, not a security boundary.
 
+**Running N implements (ADR-094 A2 item 6).** The server resolves
+`local-implement:<host>` at the spec value, and on an implement stage only the
+bare shorthand `{limit: N}` raises it, so that form is the only way to run N
+implements on a host. The named shorthand `{group: X, limit: N}` holds
+`spec:<owner/repo>:X` at N and `local-implement:<host>` at `DefaultLimit` 1,
+and no spec form raises the implement limit while naming a group: there is no
+in-spec remedy. A fresh `host_implement_limit` is a ceiling, min(spec value,
+declared), never a raise (ADR-094 A5 item 5), so a stage that names a group
+still cannot run N implements. N is also bounded by the host's governing
+capacity on `host:<host>:capacity` (rungs (a) to (c) above: a fresh
+declaration, else fishhawkd's default, else 3) and by any fresh
+`host_implement_limit` ceiling; for example, `{limit: 5}` on a default host
+runs at most 3. The Captain left the gap open and documented (2026-11-27,
+option (c), #5623).
+
 **Rule (b) does not apply to capacity** (Captain ruling 2026-11-20, #4241).
 Nearly every capacity waiter has a multi-group set (an implement also waits
 on `local-implement:<host>`), so strict per-group FIFO on capacity would
@@ -915,6 +930,9 @@ under-count holders.
 - The host key is a client-supplied label, not a security boundary, and so
   is the dispatcher's capacity declaration (§ "Host capacity group"). A
   marker request's own capacity no longer sizes admission (ADR-094 A5).
+- A stage that names a group cannot run N implements on a host: neither the
+  spec nor a host declaration can raise `local-implement:<host>` for it
+  (§ "Host capacity group", "Running N implements").
 - fishhawkd review rounds and specialist jobs hold no capacity slot, so a host
   can run more agent sessions than its capacity (§ "Host capacity group",
   "What capacity does not count").
