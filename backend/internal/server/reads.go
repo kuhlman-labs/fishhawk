@@ -874,7 +874,8 @@ func withholdScopeOverlapFromRunBound(entries []*audit.Entry, subject string) []
 	out := make([]*audit.Entry, 0, len(entries))
 	for _, e := range entries {
 		if e != nil && (e.Category == planScopeOverlapCategory || e.Category == CategoryMergeOverlapOverridden || e.Category == CategoryEscapeRecorded ||
-			e.Category == CategoryScopeAmendmentRefused || e.Category == CategoryRunBudgetOverrideBound || e.Category == CategoryMergeQueueOverlapRefused) {
+			e.Category == CategoryScopeAmendmentRefused || e.Category == CategoryRunBudgetOverrideBound || e.Category == CategoryMergeQueueOverlapRefused ||
+			e.Category == "watch_action_refused" || e.Category == "watch_seat_attached") {
 			continue
 		}
 		out = append(out, e)
