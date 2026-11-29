@@ -2,13 +2,14 @@ id: scenario:issue-5711/mcp-route-withheld-tools-refused
 statement: Over POST /mcp, a tools/call for a withheld tool (for example fishhawk_approve_plan or fishhawk_merge_run) with the watch bearer returns 403 watch_tool_forbidden and adds a watch_action_refused row naming the tool.
 verify_hint: 'HTTP: POST /mcp with Mcp-Protocol-Version, Mcp-Method tools/call and Mcp-Name headers; the 403 envelope and the global audit listing. Hermetic harness: backend/internal/server/watch_seat_mcp_test.go.'
 steps: 'The running target cannot exhibit this criterion (no watch bearer without a human captain credential). Posture B, sanctioned by the verify_hint''s harness: in the sanctioned checkout (HEAD d750cc970, which equals the target git_sha) ran cd backend && go test ./internal/server/ -count=1 -run ''TestWatchSeat_MCPHTTPGate|...'' -v, log saved to /tmp/fhacc5711/posture_b_server.log.'
+steps_carried_from: head d750cc9703301c3e46dfaeee2ae940b946cb36cf recorded_at 2026-11-29T21:17:42Z
 assertions:
-    expected: 403 watch_tool_forbidden with a watch_action_refused row naming the tool
-    observed_at_record: TestWatchSeat_MCPHTTPGate PASS. For every withheld tool (fishhawk_approve_plan, fishhawk_reject_plan, ...) a POST /mcp tools/call with the watch bearer returned 403 watch_tool_forbidden and added exactly one watch_action_refused row naming the tool, the code and the seat_id.
+    expected: 403 watch_tool_forbidden plus a watch_action_refused row naming the tool
+    observed_at_record: TestWatchSeat_MCPHTTPGate PASS. For each of 12 withheld tools (including fishhawk_approve_plan and fishhawk_merge_run), the /mcp gate returned 403 watch_tool_forbidden with exactly one watch_action_refused row naming the tool and seat_id. The registry was never built.
     repro_handle: cd backend && go test ./internal/server/ -count=1 -run TestWatchSeat_MCPHTTPGate -v
 origin:
     issue: 5711
     pr: 5754
     run_id: 26b675cc-f15b-40eb-a859-a0245fb946cf
-    head_sha: d750cc9703301c3e46dfaeee2ae940b946cb36cf
-    recorded_at: 2026-11-29T21:17:42Z
+    head_sha: 984679ca9565bef425dd613ad982869be2303991
+    recorded_at: 2026-11-29T23:10:36Z
