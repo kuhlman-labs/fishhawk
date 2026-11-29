@@ -7,6 +7,7 @@ issue: https://github.com/kuhlman-labs/fishhawk/issues/5641
 supersedes: []
 superseded_by: []
 amends: ["ADR-090", "ADR-092", "ADR-093", "ADR-109", "ADR-112", "ADR-115", "ADR-142"]
+amended_by: ["ADR-156"]
 applies_to: []
 ---
 
