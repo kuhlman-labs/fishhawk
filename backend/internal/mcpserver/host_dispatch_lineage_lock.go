@@ -30,14 +30,15 @@ import (
 // lineageLockStatusSubcommand.
 const hostDispatchLineageLockSubcommand = "lineage-lock-status"
 
-// hostDispatchLineageLockProbeTimeout bounds one probe exec. Every candidate
-// that reaches the probe counts against the per-tick cap, so a tick spends at
-// most PerTickCap × (this + hostDispatchLineageLockWaitDelay) on hung probes:
-// 4 × 6s = 24s at the default cap, well under the server's 60s concurrency
-// QueueTTL that a queued stage's re-POST must beat. PerTickCap has no upper
-// limit, so the bound stays well under the QueueTTL only for a cap of 8 or less
-// (48s); at 10 it reaches 60s (mcpserver README, accepted risks). A var so a
-// test can shorten it.
+// hostDispatchLineageLockProbeTimeout bounds one probe exec. Every NEW
+// candidate that reaches the probe counts against the per-tick cap, so new
+// candidates spend at most PerTickCap × (this + hostDispatchLineageLockWaitDelay)
+// on hung probes per tick: 4 × 6s = 24s at the default cap. Refreshes of this
+// process's queued runs are not charged to the cap (ADR-104 A3 item 3), so a
+// probe they reach adds to that bound: the per-tick cap bounds NEW candidates
+// only, and a tick's duration is not bounded by the cap or the interval.
+// PerTickCap has no upper limit either (mcpserver README, accepted risks). A
+// var so a test can shorten it.
 var hostDispatchLineageLockProbeTimeout = 5 * time.Second
 
 // hostDispatchLineageLockWaitDelay is how long a killed probe's Wait waits for

@@ -298,8 +298,9 @@ group and a stage-type default group to a full declared set (§ "Constants").
 Every stage that reaches the host-dispatch marker's admission arm also holds
 one slot of the host capacity group, `CapacityGroupKey(host)` =
 `host:<host>:capacity` (`IsCapacityGroupKey` recognises it). It bounds how
-many agent sessions one host runs at once, across stage types. The server
-builds every set (`backend/internal/server/stage_concurrency.go`,
+many host-dispatched agent stages one host runs at once, across stage types,
+not every agent session on the machine (§ below, "What capacity does not
+count"). The server builds every set (`backend/internal/server/stage_concurrency.go`,
 `resolveStageConcurrency`); the store sees ordinary keys and limits, and
 differs for capacity only in rule (b), the capacity-bound reservation count
 (ADR-094 A4) and the binding preference.
@@ -316,6 +317,34 @@ stage, holds a capacity slot because it runs an agent session on the host.
 That is separate from ADR-094 D6's review-capacity groups (#4242, the
 reserved `account` scope), which bound a reviewer account rather than a
 host; when D6 lands, a review stage holds both.
+
+**What capacity does not count (Captain ruling 2026-11-27,
+[#5618](https://github.com/kuhlman-labs/fishhawk/issues/5618), option (a)).**
+Neither of these holds a `host:<label>:capacity` slot:
+
+- **fishhawkd's own review rounds.** Plan review runs through `runPlanReviews`
+  (`backend/internal/server/plan.go`) and implement review through
+  `runImplementReviews` (`backend/internal/server/trace.go`); both call the
+  reviewer through `invokeReview`
+  (`backend/internal/server/review_grounding.go`). They run inside fishhawkd
+  and never reach the host-dispatch marker. The CLI adapters start `claude
+  --print` or codex subprocesses on fishhawkd's host; the `anthropic` adapter
+  calls the API.
+- **Specialist jobs.** They admit through `local-verify:<host>` only and hold
+  no capacity row (§ "Specialist-job holders (ADR-097 D6)").
+
+Why reviews stay outside: a gating review runs synchronously before the stage
+advances, so a review waiting for a capacity slot held by stages that cannot
+advance until it finishes is hold-and-wait (deadlock risk). fishhawkd also has
+no host label and may not share the dispatch host, so charging its reviews to
+a dispatch host would then be wrong.
+
+For sizing: capacity N bounds host-dispatched agent stages, not every agent
+session on the machine. On a co-located local stack, review rounds and
+specialist jobs run beside the N stages, so leave headroom for them. Revisit
+only if review load shows up as host memory pressure. A co-located fishhawkd
+host label (option (b)) and folding this into ADR-094 D6 (#4242) (option (c))
+were declined.
 
 A spec declaration ADDS to the default set and never replaces it. No spec
 may declare `{group: capacity, scope: host}`: both validators and
@@ -348,6 +377,21 @@ drops a declared implement ceiling while the read fails. The declaration is
 client-supplied by a `host-dispatcher/<label>` token, for its own label and
 account only, and the host label is client-supplied (ADR-094 Q1): both are
 advisory against a hostile caller, not a security boundary.
+
+**Running N implements (ADR-094 A2 item 6).** The server resolves
+`local-implement:<host>` at the spec value, and on an implement stage only the
+bare shorthand `{limit: N}` raises it, so that form is the only way to run N
+implements on a host. The named shorthand `{group: X, limit: N}` holds
+`spec:<owner/repo>:X` at N and `local-implement:<host>` at `DefaultLimit` 1,
+and no spec form raises the implement limit while naming a group: there is no
+in-spec remedy. A fresh `host_implement_limit` is a ceiling, min(spec value,
+declared), never a raise (ADR-094 A5 item 5), so a stage that names a group
+still cannot run N implements. N is also bounded by the host's governing
+capacity on `host:<host>:capacity` (rungs (a) to (c) above: a fresh
+declaration, else fishhawkd's default, else 3) and by any fresh
+`host_implement_limit` ceiling; for example, `{limit: 5}` on a default host
+runs at most 3. The Captain left the gap open and documented (2026-11-27,
+option (c), #5623).
 
 **Rule (b) does not apply to capacity** (Captain ruling 2026-11-20, #4241).
 Nearly every capacity waiter has a multi-group set (an implement also waits
@@ -886,6 +930,12 @@ under-count holders.
 - The host key is a client-supplied label, not a security boundary, and so
   is the dispatcher's capacity declaration (§ "Host capacity group"). A
   marker request's own capacity no longer sizes admission (ADR-094 A5).
+- A stage that names a group cannot run N implements on a host: neither the
+  spec nor a host declaration can raise `local-implement:<host>` for it
+  (§ "Host capacity group", "Running N implements").
+- fishhawkd review rounds and specialist jobs hold no capacity slot, so a host
+  can run more agent sessions than its capacity (§ "Host capacity group",
+  "What capacity does not count").
 - The per-stage concurrency block and `StatusForStages` do not list specialist
   job holders (ADR-094 D7, #4243): a verify pass queued behind a running job
   shows no holder.

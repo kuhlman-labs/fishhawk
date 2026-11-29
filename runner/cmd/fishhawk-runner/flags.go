@@ -259,6 +259,13 @@ type config struct {
 	// both git_diff emitters measure only the fix-up's own increment — the
 	// parent analogue of #765. Empty everywhere else.
 	fixupIncrementBaseSHA string
+
+	// fixupCheckoutTipSHA is set at runtime (not a flag) by run()'s fix-up block
+	// (#4786): the tip checkoutFixupBase fetched, the pass's TRUE start point.
+	// It is the primary lineage anchor stranded-work probe 1 attributes a
+	// net-new stash entry by (stashLineageAnchors). Empty off the fix-up path
+	// and on any path where this process did not run the checkout.
+	fixupCheckoutTipSHA string
 }
 
 // parseFlags reads args and populates a config. Returns a usage
