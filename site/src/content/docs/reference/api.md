@@ -273,7 +273,7 @@ _Generated from the canonical sources by `scripts/gen-site-reference`; do not ed
 
 ## Operations
 
-The v0 REST API exposes **191 operations** across the paths below, generated from [`docs/api/v0.openapi.yaml`](https://github.com/kuhlman-labs/fishhawk/blob/main/docs/api/v0.openapi.yaml). That document is the source of truth; this table is its published rendering.
+The v0 REST API exposes **194 operations** across the paths below, generated from [`docs/api/v0.openapi.yaml`](https://github.com/kuhlman-labs/fishhawk/blob/main/docs/api/v0.openapi.yaml). That document is the source of truth; this table is its published rendering.
 
 | Method | Path | Summary |
 |---|---|---|
@@ -370,6 +370,9 @@ The v0 REST API exposes **191 operations** across the paths below, generated fro
 | `POST` | `/v0/first-officer-seats` | Attach a first-officer seat to a campaign or run |
 | `GET` | `/v0/first-officer-seats` | Read an anchor's first-officer seat |
 | `POST` | `/v0/first-officer-seats/retire` | Retire (detach) an anchor's first-officer seat |
+| `POST` | `/v0/watch-seats` | Attach the officer-of-the-watch seat to a repository |
+| `GET` | `/v0/watch-seats` | Read a repository's live officer-of-the-watch seat |
+| `POST` | `/v0/watch-seats/retire` | Retire a repository's officer-of-the-watch seat |
 | `POST` | `/v0/specialist-jobs` | Request a specialist job |
 | `GET` | `/v0/specialist-jobs/{job_id}` | Read one specialist job |
 | `POST` | `/v0/specialist-jobs/{job_id}/admission` | Admit, heartbeat or take over a specialist job |

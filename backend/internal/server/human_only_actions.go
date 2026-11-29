@@ -17,7 +17,7 @@ package server
 // the change that adds it, so it is enforced from that change. The list grows
 // only by amendment.
 
-// humanOnlyActionServerCheckClear is the id of the one D2 entry: clearing a
+// humanOnlyActionServerCheckClear is the id of the enforced D2 entry: clearing a
 // server-check concern by any verb.
 const humanOnlyActionServerCheckClear = "server_check_clear"
 
@@ -45,7 +45,7 @@ type humanOnlyExclusion struct {
 	Sites  []string
 }
 
-// serverCheckClearAction is the single D2 entry (ADR-143 D2; ADR-084 rule 5
+// serverCheckClearAction is the server-check clearing D2 entry (ADR-143 D2; ADR-084 rule 5
 // and Amendment A1). Its enabling change is #5228. ADR-143 Amendment A1
 // (#5229) adds the two waive-proposal decisions, confirm and reject, enforced
 // from the change that adds them. Neither has an MCP or CLI tool: only a human
@@ -65,8 +65,23 @@ var serverCheckClearAction = humanOnlyAction{
 	Enforced: true,
 }
 
+// humanOnlyActionWatchSeatAttach is the id of the officer-of-the-watch seat
+// attach entry.
+const humanOnlyActionWatchSeatAttach = "watch_seat_attach"
+
+// watchSeatAttachAction is the D2 entry for attaching an officer-of-the-watch
+// seat (ADR-151 D1, E116.2 / #5711). It is not enforced: until ADR-148
+// adoption step 1 the interim path admits the sitting captain's own
+// write:approvals api token and refuses a cookie session, the reverse of D1.
+var watchSeatAttachAction = humanOnlyAction{
+	ID:       humanOnlyActionWatchSeatAttach,
+	Basis:    "ADR-151 D1; ADR-143 D2",
+	Sites:    []string{"server.handleAttachWatchSeat"},
+	Enforced: false,
+}
+
 // humanOnlyActions is the D2 list.
-var humanOnlyActions = []humanOnlyAction{serverCheckClearAction}
+var humanOnlyActions = []humanOnlyAction{serverCheckClearAction, watchSeatAttachAction}
 
 // humanOnlyExclusions are ADR-143 D2's recorded exclusions (i)–(vii). A site
 // is the package-qualified function name ("pkg.Func"; methods drop the
@@ -107,7 +122,7 @@ var humanOnlyExclusions = []humanOnlyExclusion{
 	},
 	{
 		Clause: "(vii)",
-		Reason: "the captain seat verbs, delegation confirm and lower, and first-officer seat attach and retire: ADR-083 decides captain identity and must be amended (after its record is backfilled) before D1 applies",
+		Reason: "the captain seat verbs, delegation confirm and lower, first-officer seat attach and retire, and watch-seat retire: ADR-083 decides captain identity and must be amended (after its record is backfilled) before D1 applies",
 		Sites: []string{
 			"server.captainActorIsAgent",
 			"server.handleCaptainVerb",
@@ -116,6 +131,7 @@ var humanOnlyExclusions = []humanOnlyExclusion{
 			"server.authorizeSeatCaptainAct",
 			"server.handleAttachFirstOfficerSeat",
 			"server.handleRetireFirstOfficerSeat",
+			"server.handleRetireWatchSeat",
 			"captain.guardActor",
 			"delegationconfirm.GuardActor",
 		},
