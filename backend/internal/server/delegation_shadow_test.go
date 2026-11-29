@@ -81,6 +81,7 @@ func newShadowServer(t *testing.T) (*Server, *approvalRunRepo, *auditFake, *fake
 		AuditRepo:        au,
 		ConcernRepo:      cr,
 		IdentityProvider: &fakeIdentityProvider{perm: identity.PermissionAdmin, member: true},
+		ArtifactRepo:     newGatedPlanArtifactRepo(rr.GetStage),
 	})
 	return s, rr, au, cr
 }
@@ -904,6 +905,7 @@ func TestDelegationShadow_SlashCommandApprove(t *testing.T) {
 		ConcernRepo:  newFakeConcernRepo(),
 		Orchestrator: &orchestrator.Orchestrator{Runs: rr},
 		RoleResolver: legacyCommentResolver(),
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage),
 	})
 	gh := newSlashGitHubRecorder()
 	s.issueNotifier = issuecomment.New(issuecomment.Deps{GitHub: gh, Runs: rr, Audit: au})

@@ -1971,6 +1971,7 @@ func TestImplementReview_ConditionClaim_ResolvesOnConfirmingVerdict(t *testing.T
 		RunRepo:      rr,
 		AuditRepo:    au,
 		ConcernRepo:  cr,
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage),
 	})
 
 	planStage := rr.seedStage(run.StageStateAwaitingApproval)
@@ -2052,6 +2053,7 @@ func TestImplementReview_ConditionClaim_QualifiedWhenConfirmingReviewRaisesFresh
 		RunRepo:      rr,
 		AuditRepo:    au,
 		ConcernRepo:  cr,
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage),
 	})
 
 	planStage := rr.seedStage(run.StageStateAwaitingApproval)
@@ -2142,6 +2144,7 @@ func TestImplementReview_ConditionClaim_RejectLeavesConcernOpen(t *testing.T) {
 		RunRepo:      rr,
 		AuditRepo:    au,
 		ConcernRepo:  cr,
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage),
 	})
 
 	planStage := rr.seedStage(run.StageStateAwaitingApproval)
