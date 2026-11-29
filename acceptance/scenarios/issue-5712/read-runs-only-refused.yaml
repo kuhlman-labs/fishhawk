@@ -1,0 +1,14 @@
+id: scenario:issue-5712/read-runs-only-refused
+statement: A token holding read:runs but not read:audit is refused by the watch-status read with 403 insufficient_scope naming read:audit.
+verify_hint: 'Mint a token with only read:runs and call GET /v0/repos/{owner}/{name}/watch-status: 403, error code insufficient_scope, details.required_scope read:audit. Deciding test: TestWatchStatus_RequiresReadRunsAndReadAudit.'
+steps: 'Live: minted an fhm_ bearer (plan-gate-parked, then signing-key, dev/sign and mcp-token); it lacks read:audit. MCP tools/call fishhawk_get_watch_status {repo: kuhlman-labs/fishhawk}. Posture B: TestWatchStatus_RequiresReadRunsAndReadAudit in the sanctioned checkout.'
+assertions:
+    expected: 403 insufficient_scope naming read:audit
+    observed_at_record: '403 insufficient_scope ''token is missing required scope: read:audit'', details.required_scope read:audit. The deciding test passes.'
+    repro_handle: cd <sanctioned checkout>/backend && go test ./internal/server/ -run TestWatchStatus_RequiresReadRunsAndReadAudit -count=1 -v
+origin:
+    issue: 5712
+    pr: 5749
+    run_id: f1ea8944-edc5-44a8-b401-69f20d903624
+    head_sha: 1dcf79bf8913fbf620444346030ace5c8a1f39c2
+    recorded_at: 2026-11-29T20:40:50Z

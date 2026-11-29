@@ -1,0 +1,14 @@
+id: scenario:issue-5712/read-writes-nothing
+statement: Reading watch status over a repository whose running campaign has an item linked to a terminal run, and an unstarted item with a new tracker edge, writes no audit row and changes no campaign, item or dependency state.
+verify_hint: 'Count entries from GET /v0/runs/{run_id}/audit for the linked run, and read GET /v0/campaigns/{campaign_id}/items, before and after GET /v0/repos/{owner}/{name}/watch-status: both unchanged and the item still running. Deciding test: TestWatchStatus_WritesNothing, which also proves that GET /v0/campaigns/{id}/status records campaign_dependencies_refreshed on the same fixture.'
+steps: 'Live: GET /v0/repos/kuhlman-labs/fishhawk/watch-status returned 401 unauthenticated and 403 run_token_forbidden with an fhm_ bearer. Posture B: in the sanctioned checkout backend, ran go test ./internal/server/ -run ''TestWatch|TestOpenAPI_WatchStatusDocumented'' -count=1 -v. These tests use in-memory fakes and no DB.'
+assertions:
+    expected: watch-status writes no audit row and changes no campaign, item or dependency state
+    observed_at_record: TestWatchStatus_WritesNothing PASS, along with all 27 watch tests.
+    repro_handle: cd <sanctioned checkout>/backend && go test ./internal/server/ -run TestWatchStatus_WritesNothing -count=1 -v
+origin:
+    issue: 5712
+    pr: 5749
+    run_id: f1ea8944-edc5-44a8-b401-69f20d903624
+    head_sha: 1dcf79bf8913fbf620444346030ace5c8a1f39c2
+    recorded_at: 2026-11-29T20:40:50Z
