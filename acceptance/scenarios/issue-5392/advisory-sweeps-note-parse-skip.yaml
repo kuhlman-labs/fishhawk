@@ -1,0 +1,13 @@
+id: scenario:issue-5392/advisory-sweeps-note-parse-skip
+statement: When a shipped plan passes schema validation but fails plan.Parse (for example, a decomposition that scopes one file into two slices), each plan-gate advisory sweep that skips because of it records an explicit plan_advisory_sweep_skipped audit entry. The entry names the sweep (scope_precheck, surface_sweep, test_sweep or scope_regression), skipped=parse_error and the parse error. The sweeps no longer skip silently.
+verify_hint: 'Audit: GET /v0/runs/{run_id}/audit after such a ship carries one plan_advisory_sweep_skipped entry per sweep that ran, with skipped=parse_error. Decided in-repo by the four direct *_ParseError_RecordsSkippedNote tests (backend/internal/server/scope_precheck_test.go) and TestShipPlan_ParseInvalidPlan_RecordsEverySweepSkip (backend/internal/server/plan_test.go).'
+steps: 'Live: GET /v0/runs/{run}/audit?category=plan_advisory_sweep_skipped on a seeded plan-gate-parked run returned 200 (a known category). Posture B: cd backend (sanctioned checkout) && go test ./internal/server/ -count=1 -run ''ParseError_RecordsSkippedNote|TestShipPlan_ParseInvalidPlan_RecordsEverySweepSkip''.'
+assertions:
+    expected: One plan_advisory_sweep_skipped row per sweep, with skipped=parse_error
+    observed_at_record: TestRunScopePrecheck_, TestRunSurfaceSweep_, TestRunTestSweep_ and TestRunScopeRegression_ParseError_RecordsSkippedNote PASS, as does TestShipPlan_ParseInvalidPlan_RecordsEverySweepSkip.
+origin:
+    issue: 5392
+    pr: 5733
+    run_id: 15ed2f4a-2aa4-443b-bb51-315d64afe55f
+    head_sha: 12fd787e1364ccbf9fbc911dc6f03867f926d3c6
+    recorded_at: 2026-11-29T16:47:34Z

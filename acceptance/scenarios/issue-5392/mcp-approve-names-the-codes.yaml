@@ -1,0 +1,13 @@
+id: scenario:issue-5392/mcp-approve-names-the-codes
+statement: The fishhawk_approve_plan MCP tool description names 422 plan_decomposition_with_split_proposal (no override; re-plan with exactly one of the two) and plan_exclusivity_unverifiable among the plan-gate refusals.
+verify_hint: 'MCP: the tools/list result for fishhawk_approve_plan carries a description containing plan_decomposition_with_split_proposal and plan_exclusivity_unverifiable. Decided in-repo by TestApprovePlanTool_DescriptionNamesSplitExclusivityCodes (backend/internal/mcpserver/tools_test.go).'
+steps: POST /v0/dev/fixtures {"scenario":"trace-upload-target"}; POST /v0/runs/{run}/signing-key {}; POST /v0/dev/sign over '{}'; POST /v0/runs/{run}/mcp-token with X-Fishhawk-Signature for an fhm_ bearer. POST http://localhost:8090/mcp tools/list (Mcp-Protocol-Version 2026-07-28, Mcp-Method tools/list, params._meta io.modelcontextprotocol/protocolVersion, clientCapabilities and clientInfo). Read tools[name=fishhawk_approve_plan].description.
+assertions:
+    expected: The description contains plan_decomposition_with_split_proposal and plan_exclusivity_unverifiable
+    observed_at_record: 'The description reads: ''Decomposition / split_proposal exclusivity gate (#5392, PRE-Submit, no override): a plan carrying BOTH ... is refused 422 plan_decomposition_with_split_proposal ... re-plan with exactly one of the two ... fails closed with plan_exclusivity_unverifiable (409 no_plan_artifact, 500 ..., 503 ...)''.'
+origin:
+    issue: 5392
+    pr: 5733
+    run_id: 15ed2f4a-2aa4-443b-bb51-315d64afe55f
+    head_sha: 12fd787e1364ccbf9fbc911dc6f03867f926d3c6
+    recorded_at: 2026-11-29T16:47:34Z
