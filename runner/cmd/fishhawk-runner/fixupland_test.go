@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -56,14 +57,41 @@ func TestGitStashList_EmptyStashIsEmptySliceNilError(t *testing.T) {
 	}
 }
 
+// TestGitStashList_UnbornHeadEmptyStashIsNotAnError isolates the empty-list
+// guard (#4786): `git log --no-walk` with no revision defaults to HEAD, which on
+// an unborn HEAD fails. An empty stash must skip the parent read entirely, so a
+// repository with no commit yet still reads as an empty stash with a nil error.
+func TestGitStashList_UnbornHeadEmptyStashIsNotAnError(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	dir := t.TempDir()
+	fixuplandGit(t, dir, "init", "--initial-branch=main")
+	got, err := gitStashList(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("an empty stash on an unborn HEAD must NOT error, got: %v", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("want an empty slice, got %v", got)
+	}
+}
+
 func TestGitStashList_TwoStashesNewestFirstWithSubjects(t *testing.T) {
-	dir, _ := fixuplandRepo(t)
-	// First stash.
+	dir, firstHead := fixuplandRepo(t)
+	// First stash, made on the initial commit.
 	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("edit one\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	fixuplandGit(t, dir, "stash", "push", "-m", "first")
-	// Second stash.
+	// A commit between the two stashes, so the two entries' first parents differ
+	// and Parent is proven to be the HEAD each entry was made on (#4786).
+	if err := os.WriteFile(filepath.Join(dir, "b.txt"), []byte("second head\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fixuplandGit(t, dir, "add", "-A")
+	fixuplandGit(t, dir, "commit", "-m", "second head")
+	secondHead := fixuplandGit(t, dir, "rev-parse", "HEAD")
+	// Second stash, made on the second commit.
 	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("edit two\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -87,6 +115,64 @@ func TestGitStashList_TwoStashesNewestFirstWithSubjects(t *testing.T) {
 		if len(e.SHA) != 40 {
 			t.Errorf("entry %d SHA %q is not a 40-hex commit sha", i, e.SHA)
 		}
+	}
+	// Parent is the entry's FIRST parent: the HEAD it was stashed on.
+	if got[0].Parent != secondHead {
+		t.Errorf("got[0].Parent = %q, want the HEAD it was stashed on %q", got[0].Parent, secondHead)
+	}
+	if got[1].Parent != firstHead {
+		t.Errorf("got[1].Parent = %q, want the HEAD it was stashed on %q", got[1].Parent, firstHead)
+	}
+}
+
+// TestGitStashList_ParentlessEntryHasEmptyParent: a hand-made entry whose commit
+// has no parent (a root commit pointed at by refs/stash) is listed with Parent
+// "" and a nil error. It is unattributable, not a snapshot failure, so an odd
+// pre-existing operator entry never fails the pre-push snapshot closed (#4786).
+func TestGitStashList_ParentlessEntryHasEmptyParent(t *testing.T) {
+	dir, root := fixuplandRepo(t)
+	fixuplandGit(t, dir, "update-ref", "--create-reflog", "-m", "root", "refs/stash", root)
+
+	got, err := gitStashList(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("a parentless entry must NOT error, got: %v", err)
+	}
+	if len(got) != 1 || got[0].SHA != root {
+		t.Fatalf("want exactly the root-commit entry %s, got %v", root, got)
+	}
+	if got[0].Parent != "" {
+		t.Errorf("a root-commit entry must carry Parent \"\", got %q", got[0].Parent)
+	}
+}
+
+// TestGitStashList_ParentReadFailureIsAnError: when the batched parent read
+// fails, gitStashList returns a wrapped error rather than entries with empty
+// parents, the same fail-closed contract as a failed list read (#4786). A PATH
+// git wrapper fails only the `git log --no-walk=unsorted` call; the list read
+// still runs the real git.
+func TestGitStashList_ParentReadFailureIsAnError(t *testing.T) {
+	dir, _ := fixuplandRepo(t)
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("stashed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fixuplandGit(t, dir, "stash", "push", "-m", "one")
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	wrapper := "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--no-walk=unsorted\" ]; then echo 'injected parent-read failure' >&2; exit 128; fi\ndone\nexec '" + realGit + "' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(wrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	got, err := gitStashList(context.Background(), dir)
+	if err == nil || !strings.Contains(err.Error(), "gitops: stash parents:") {
+		t.Fatalf("a failed parent read must be a wrapped error, got entries=%v err=%v", got, err)
+	}
+	if got != nil {
+		t.Errorf("no entries may be returned on the error path, got %v", got)
 	}
 }
 
@@ -117,7 +203,7 @@ func TestStrandedFixupWork_NetNewStashOnly(t *testing.T) {
 		},
 		func(context.Context, string) (string, error) { return "base", nil },
 	)
-	reasons, err := strandedFixupWork(context.Background(), ".", "base", nil, "")
+	reasons, _, err := strandedFixupWork(context.Background(), ".", "base", "", nil, "")
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
@@ -131,7 +217,7 @@ func TestStrandedFixupWork_AdvancedHeadOnly(t *testing.T) {
 		func(context.Context, string) ([]stashEntry, error) { return nil, nil },
 		func(context.Context, string) (string, error) { return "advancedhead", nil },
 	)
-	reasons, err := strandedFixupWork(context.Background(), ".", "basetip", nil, "")
+	reasons, _, err := strandedFixupWork(context.Background(), ".", "basetip", "", nil, "")
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
@@ -155,7 +241,7 @@ func TestStrandedFixupWork_AllThreeModes(t *testing.T) {
 	withFixupBaseTree(t, func(context.Context, string, string) (string, error) {
 		return "basetree", nil
 	})
-	reasons, err := strandedFixupWork(context.Background(), ".", "basetip", nil, "verifiedtree")
+	reasons, _, err := strandedFixupWork(context.Background(), ".", "basetip", "", nil, "verifiedtree")
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
@@ -182,7 +268,7 @@ func TestStrandedFixupWork_CleanReportsNothing(t *testing.T) {
 		func(context.Context, string) ([]stashEntry, error) { return nil, nil },
 		func(context.Context, string) (string, error) { return "base", nil },
 	)
-	reasons, err := strandedFixupWork(context.Background(), ".", "base", nil, "")
+	reasons, _, err := strandedFixupWork(context.Background(), ".", "base", "", nil, "")
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
@@ -197,9 +283,345 @@ func TestStrandedFixupWork_ProbeErrorPropagates(t *testing.T) {
 		func(context.Context, string) ([]stashEntry, error) { return nil, sentinel },
 		func(context.Context, string) (string, error) { return "base", nil },
 	)
-	_, err := strandedFixupWork(context.Background(), ".", "base", nil, "")
+	_, _, err := strandedFixupWork(context.Background(), ".", "base", "", nil, "")
 	if err == nil || !errors.Is(err, sentinel) {
 		t.Fatalf("want the probe error propagated, got %v", err)
+	}
+}
+
+// --- probe 1 lineage attribution on the shared stash stack (#4786) --------
+
+// stashWorktreeFixture is the #4786 shared-stash fixture, in REAL git: a main
+// worktree on C1; linked worktree A (this fix-up pass's checkout) on its own
+// branch at C2, a child of C1; and linked worktree B (a sibling run) on its own
+// branch from C1 at C3. All three share one refs/stash through $GIT_COMMON_DIR.
+type stashWorktreeFixture struct {
+	main, a, b string
+	c1, c2, c3 string
+}
+
+func newStashWorktreeFixture(t *testing.T) stashWorktreeFixture {
+	t.Helper()
+	var f stashWorktreeFixture
+	f.main, f.c1 = fixuplandRepo(t)
+	root := t.TempDir()
+	f.a, f.b = filepath.Join(root, "a"), filepath.Join(root, "b")
+	commitIn := func(dir, file string) string {
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(file+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fixuplandGit(t, dir, "add", "-A")
+		fixuplandGit(t, dir, "commit", "-m", file)
+		return fixuplandGit(t, dir, "rev-parse", "HEAD")
+	}
+	fixuplandGit(t, f.main, "worktree", "add", "-b", "pass-a", f.a, f.c1)
+	f.c2 = commitIn(f.a, "pass-a.txt")
+	fixuplandGit(t, f.main, "worktree", "add", "-b", "sibling-b", f.b, f.c1)
+	f.c3 = commitIn(f.b, "sibling-b.txt")
+	return f
+}
+
+// stashIn edits the shared tracked file a.txt in dir, stashes it and returns
+// the new entry's SHA.
+func (f stashWorktreeFixture) stashIn(t *testing.T, dir, msg string) string {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte(msg+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fixuplandGit(t, dir, "stash", "push", "-m", msg)
+	return fixuplandGit(t, dir, "rev-parse", "refs/stash")
+}
+
+// assertShared asserts the fixture is not vacuous: A's `git stash list` lists
+// every entry in want, wherever it was made (the stack really is shared), and
+// each entry's first parent is the HEAD it was made on.
+func (f stashWorktreeFixture) assertShared(t *testing.T, want map[string]string) {
+	t.Helper()
+	listed := fixuplandGit(t, f.a, "stash", "list", "--format=%H")
+	for sha, parent := range want {
+		if !strings.Contains(listed, sha) {
+			t.Fatalf("setup: A's stash list must show entry %s made in another worktree (shared refs/stash), got:\n%s", sha, listed)
+		}
+		if got := fixuplandGit(t, f.a, "rev-parse", sha+"^1"); got != parent {
+			t.Fatalf("setup: entry %s first parent = %s, want the HEAD it was made on %s", sha, got, parent)
+		}
+	}
+}
+
+func foreignSHAs(foreign []foreignStashEntry) map[string]foreignStashEntry {
+	m := make(map[string]foreignStashEntry, len(foreign))
+	for _, e := range foreign {
+		m[e.SHA] = e
+	}
+	return m
+}
+
+// TestStrandedFixupWork_SiblingWorktreeStashIgnored decides #4786 AC2: stashes
+// made in a sibling run's worktree (parent C3, its own branch) and in the main
+// worktree (parent C1, an ANCESTOR of the PR branch) during A's pass are both
+// net-new on the shared stack, yet neither strands A. Both are returned as
+// foreign, naming their parents and A's anchor. Real, unseamed probes.
+func TestStrandedFixupWork_SiblingWorktreeStashIgnored(t *testing.T) {
+	f := newStashWorktreeFixture(t)
+	ctx := context.Background()
+	pre, err := gitStashList(ctx, f.a)
+	if err != nil || len(pre) != 0 {
+		t.Fatalf("setup: pre-pass snapshot = %v, %v; want empty", pre, err)
+	}
+	sB := f.stashIn(t, f.b, "sibling-b-stash")
+	sMain := f.stashIn(t, f.main, "main-checkout-stash")
+	f.assertShared(t, map[string]string{sB: f.c3, sMain: f.c1})
+
+	reasons, foreign, err := strandedFixupWork(ctx, f.a, f.c2, f.c2, pre, "")
+	if err != nil {
+		t.Fatalf("strandedFixupWork: %v", err)
+	}
+	if len(reasons) != 0 {
+		t.Fatalf("stashes made in other worktrees must not strand this pass, got %d reasons: %v", len(reasons), reasons)
+	}
+	got := foreignSHAs(foreign)
+	if len(got) != 2 || got[sB].Parent != f.c3 || got[sMain].Parent != f.c1 {
+		t.Fatalf("want both foreign entries with their parents (B %s on %s, main %s on %s), got %+v", sB, f.c3, sMain, f.c1, foreign)
+	}
+	for _, e := range foreign {
+		if !slices.Equal(e.Anchors, []string{f.c2}) {
+			t.Errorf("foreign entry %s anchors = %v, want [%s]", e.SHA, e.Anchors, f.c2)
+		}
+	}
+}
+
+// TestStrandedFixupWork_OwnWorktreeStashStillStrands: the same fixture plus a
+// stash made in A itself (parent C2, the checkout tip). Exactly one reason fires
+// and it names A's stash, never B's or the main worktree's.
+func TestStrandedFixupWork_OwnWorktreeStashStillStrands(t *testing.T) {
+	f := newStashWorktreeFixture(t)
+	ctx := context.Background()
+	pre, err := gitStashList(ctx, f.a)
+	if err != nil || len(pre) != 0 {
+		t.Fatalf("setup: pre-pass snapshot = %v, %v; want empty", pre, err)
+	}
+	sB := f.stashIn(t, f.b, "sibling-b-stash")
+	sMain := f.stashIn(t, f.main, "main-checkout-stash")
+	sA := f.stashIn(t, f.a, "own-pass-stash")
+	f.assertShared(t, map[string]string{sB: f.c3, sMain: f.c1, sA: f.c2})
+
+	reasons, foreign, err := strandedFixupWork(ctx, f.a, f.c2, f.c2, pre, "")
+	if err != nil {
+		t.Fatalf("strandedFixupWork: %v", err)
+	}
+	if len(reasons) != 1 {
+		t.Fatalf("want exactly one reason (A's own stash), got %d: %v", len(reasons), reasons)
+	}
+	if !strings.Contains(reasons[0], sA) || !strings.Contains(reasons[0], f.c2) {
+		t.Errorf("the reason must name A's stash %s and its parent %s, got %q", sA, f.c2, reasons[0])
+	}
+	if strings.Contains(reasons[0], sB) || strings.Contains(reasons[0], sMain) {
+		t.Errorf("the reason must not name B's %s or main's %s stash, got %q", sB, sMain, reasons[0])
+	}
+	if got := foreignSHAs(foreign); len(got) != 2 || got[sA].SHA != "" {
+		t.Errorf("want B's and main's entries foreign and A's not, got %+v", foreign)
+	}
+}
+
+// TestStrandedFixupWork_BaseTipOffCheckoutLineageIsNotAnAnchor pins approval
+// condition RR1: the post-agent base tip is an anchor only when it descends
+// from the checkout tip. The agent ran `git reset --hard` onto C1 (the
+// `git reset --hard origin/main` shape), so the base tip read after it is C1,
+// which is NOT a descendant of the checkout tip C2. A stash whose parent EQUALS
+// that base tip, made in A after the reset, and the main worktree's stash on C1
+// are both foreign: the checkout tip is the sole anchor. An unconditional base
+// anchor would attribute every main-checkout stash to this pass.
+func TestStrandedFixupWork_BaseTipOffCheckoutLineageIsNotAnAnchor(t *testing.T) {
+	f := newStashWorktreeFixture(t)
+	ctx := context.Background()
+	pre, err := gitStashList(ctx, f.a)
+	if err != nil || len(pre) != 0 {
+		t.Fatalf("setup: pre-pass snapshot = %v, %v; want empty", pre, err)
+	}
+	fixuplandGit(t, f.a, "reset", "--hard", f.c1)
+	baseTip := fixuplandGit(t, f.a, "rev-parse", "HEAD")
+	if baseTip != f.c1 {
+		t.Fatalf("setup: base tip after the reset = %s, want C1 %s", baseTip, f.c1)
+	}
+	if err := exec.Command("git", "-C", f.a, "merge-base", "--is-ancestor", f.c2, baseTip).Run(); err == nil {
+		t.Fatalf("setup: base tip %s must NOT descend from the checkout tip %s", baseTip, f.c2)
+	}
+	sA := f.stashIn(t, f.a, "after-reset-stash")
+	sMain := f.stashIn(t, f.main, "main-checkout-stash")
+	f.assertShared(t, map[string]string{sA: baseTip, sMain: f.c1})
+
+	reasons, foreign, err := strandedFixupWork(ctx, f.a, baseTip, f.c2, pre, "")
+	if err != nil {
+		t.Fatalf("strandedFixupWork: %v", err)
+	}
+	if len(reasons) != 0 {
+		t.Fatalf("an off-lineage base tip must not be an anchor: a stash whose parent equals it is not attributed, got %v", reasons)
+	}
+	got := foreignSHAs(foreign)
+	if len(got) != 2 || got[sA].Parent != baseTip || got[sMain].Parent != f.c1 {
+		t.Fatalf("want both entries foreign, got %+v", foreign)
+	}
+	if !slices.Equal(got[sA].Anchors, []string{f.c2}) {
+		t.Errorf("the checkout tip must be the sole anchor, got %v", got[sA].Anchors)
+	}
+}
+
+// withRecordingAncestry installs a fixupIsAncestor fake that records every
+// (ancestor, descendant) pair and answers through fn.
+func withRecordingAncestry(t *testing.T, fn func(ancestor, descendant string) (bool, error)) *[][2]string {
+	t.Helper()
+	var calls [][2]string
+	withStrandedAncestry(t, func(_ context.Context, _, ancestor, descendant string) (bool, error) {
+		calls = append(calls, [2]string{ancestor, descendant})
+		return fn(ancestor, descendant)
+	})
+	return &calls
+}
+
+// TestStrandedFixupWork_NoAnchorsAttributesEveryNetNewEntry: with neither a
+// base tip nor a checkout tip there is no lineage to attribute against, so a
+// net-new entry WITH a parent still strands the pass (the pre-#4786
+// conservative behaviour) and the ancestry probe is never called.
+func TestStrandedFixupWork_NoAnchorsAttributesEveryNetNewEntry(t *testing.T) {
+	withFixupSeams(t,
+		func(context.Context, string) ([]stashEntry, error) {
+			return []stashEntry{{SHA: "stashsha", Subject: "WIP", Parent: "stashparent"}}, nil
+		},
+		func(context.Context, string) (string, error) { return "", nil },
+	)
+	calls := withRecordingAncestry(t, func(string, string) (bool, error) { return false, nil })
+	reasons, foreign, err := strandedFixupWork(context.Background(), ".", "", "", nil, "")
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if len(reasons) != 1 || !strings.Contains(reasons[0], "stashsha") || !strings.Contains(reasons[0], "stashparent") {
+		t.Fatalf("with no anchor the entry must strand the pass, got reasons=%v foreign=%+v", reasons, foreign)
+	}
+	if len(*calls) != 0 {
+		t.Errorf("no anchor means no ancestry probe, got calls %v", *calls)
+	}
+}
+
+// TestStrandedFixupWork_ParentlessNetNewEntryStillStrands: an entry with no
+// first parent is unattributable and still strands the pass, and the ancestry
+// probe is never called with an empty parent. An owned entry WITH a parent is
+// listed first so the anchors are resolved before the parentless entry is
+// judged: the no-parent arm is then the only thing keeping it owned.
+func TestStrandedFixupWork_ParentlessNetNewEntryStillStrands(t *testing.T) {
+	withFixupSeams(t,
+		func(context.Context, string) ([]stashEntry, error) {
+			return []stashEntry{
+				{SHA: "ownedsha", Subject: "WIP", Parent: "ownedparent"},
+				{SHA: "parentlesssha", Subject: "odd"},
+			}, nil
+		},
+		func(context.Context, string) (string, error) { return "tip", nil },
+	)
+	calls := withRecordingAncestry(t, func(_, descendant string) (bool, error) {
+		return descendant == "ownedparent", nil
+	})
+	reasons, _, err := strandedFixupWork(context.Background(), ".", "tip", "tip", nil, "")
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if len(reasons) != 2 || !strings.Contains(reasons[1], "parentlesssha") {
+		t.Fatalf("the parentless entry must strand the pass, got %v", reasons)
+	}
+	for _, c := range *calls {
+		if c[1] == "" {
+			t.Errorf("the ancestry probe must never be called with an empty parent, got calls %v", *calls)
+		}
+	}
+}
+
+// TestStrandedFixupWork_StashOwnershipProbeErrorFailsClosed: an ownership
+// ancestry-probe failure returns a non-nil error (category C at the caller) and
+// no reasons, never a silent clean verdict.
+func TestStrandedFixupWork_StashOwnershipProbeErrorFailsClosed(t *testing.T) {
+	sentinel := errors.New("merge-base: bad object")
+	withFixupSeams(t,
+		func(context.Context, string) ([]stashEntry, error) {
+			return []stashEntry{{SHA: "stashsha", Subject: "WIP", Parent: "stashparent"}}, nil
+		},
+		func(context.Context, string) (string, error) { return "tip", nil },
+	)
+	withRecordingAncestry(t, func(string, string) (bool, error) { return false, sentinel })
+	reasons, foreign, err := strandedFixupWork(context.Background(), ".", "tip", "tip", nil, "")
+	if !errors.Is(err, sentinel) || !strings.Contains(err.Error(), "stash ownership probe:") || !strings.Contains(err.Error(), "stashsha") {
+		t.Fatalf("want the ownership probe error wrapped and naming the stash, got reasons=%v foreign=%+v err=%v", reasons, foreign, err)
+	}
+	if reasons != nil || foreign != nil {
+		t.Errorf("no verdict may be returned on the fail-closed path, got reasons=%v foreign=%+v", reasons, foreign)
+	}
+}
+
+// TestStrandedFixupWork_AnchorProbeErrorFailsClosed: when the base tip differs
+// from the checkout tip, the RR1 descent probe decides whether the base tip is
+// an anchor; its failure fails CLOSED too.
+func TestStrandedFixupWork_AnchorProbeErrorFailsClosed(t *testing.T) {
+	sentinel := errors.New("merge-base: bad object")
+	withFixupSeams(t,
+		func(context.Context, string) ([]stashEntry, error) {
+			return []stashEntry{{SHA: "stashsha", Subject: "WIP", Parent: "stashparent"}}, nil
+		},
+		func(context.Context, string) (string, error) { return "posttip", nil },
+	)
+	withRecordingAncestry(t, func(ancestor, descendant string) (bool, error) {
+		if ancestor == "checkouttip" && descendant == "posttip" {
+			return false, sentinel
+		}
+		return true, nil
+	})
+	reasons, _, err := strandedFixupWork(context.Background(), ".", "posttip", "checkouttip", nil, "")
+	if !errors.Is(err, sentinel) || !strings.Contains(err.Error(), "stash anchor probe:") {
+		t.Fatalf("want the anchor probe error wrapped, got reasons=%v err=%v", reasons, err)
+	}
+}
+
+// TestStrandedFixupWork_BaseTipDescendingFromCheckoutTipIsAnAnchor pins the
+// RR1 inclusion arm: a base tip that descends from the checkout tip is an
+// anchor. In real git this arm never changes a verdict, because ancestry is
+// transitive (a parent that descends from such a base tip also descends from
+// the checkout tip). The fake is deliberately non-transitive so the inclusion
+// is the only thing that makes the entry owned.
+func TestStrandedFixupWork_BaseTipDescendingFromCheckoutTipIsAnAnchor(t *testing.T) {
+	withFixupSeams(t,
+		func(context.Context, string) ([]stashEntry, error) {
+			return []stashEntry{{SHA: "stashsha", Subject: "WIP", Parent: "stashparent"}}, nil
+		},
+		func(context.Context, string) (string, error) { return "posttip", nil },
+	)
+	withRecordingAncestry(t, func(ancestor, descendant string) (bool, error) {
+		return (ancestor == "checkouttip" && descendant == "posttip") ||
+			(ancestor == "posttip" && descendant == "stashparent"), nil
+	})
+	reasons, foreign, err := strandedFixupWork(context.Background(), ".", "posttip", "checkouttip", nil, "")
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if len(reasons) != 1 || !strings.Contains(reasons[0], "stashsha") {
+		t.Fatalf("a base tip in the checkout lineage must be an anchor, got reasons=%v foreign=%+v", reasons, foreign)
+	}
+}
+
+// TestStrandedFixupWork_NoNetNewEntryRunsNoAnchorProbe: the anchors resolve
+// lazily, so a pass with no net-new stash never runs the descent probe and an
+// ancestry fault cannot fail a clean pass closed.
+func TestStrandedFixupWork_NoNetNewEntryRunsNoAnchorProbe(t *testing.T) {
+	pre := []stashEntry{{SHA: "operatorsha", Subject: "operator", Parent: "operatorparent"}}
+	withFixupSeams(t,
+		func(context.Context, string) ([]stashEntry, error) { return pre, nil },
+		func(context.Context, string) (string, error) { return "posttip", nil },
+	)
+	calls := withRecordingAncestry(t, func(string, string) (bool, error) {
+		return false, errors.New("must not be called")
+	})
+	reasons, foreign, err := strandedFixupWork(context.Background(), ".", "posttip", "checkouttip", pre, "")
+	if err != nil || len(reasons) != 0 || len(foreign) != 0 {
+		t.Fatalf("a pass with no net-new stash is clean, got reasons=%v foreign=%+v err=%v", reasons, foreign, err)
+	}
+	if len(*calls) != 0 {
+		t.Errorf("no net-new entry means no ancestry probe, got calls %v", *calls)
 	}
 }
 
@@ -329,7 +751,7 @@ func TestStrandedFixupWork_VerifiedTreeStrandedOnly(t *testing.T) {
 	withFixupBaseTree(t, func(context.Context, string, string) (string, error) {
 		return "basetree", nil
 	})
-	reasons, err := strandedFixupWork(context.Background(), ".", "base", nil, "verifiedtree")
+	reasons, _, err := strandedFixupWork(context.Background(), ".", "base", "", nil, "verifiedtree")
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
@@ -348,7 +770,7 @@ func TestStrandedFixupWork_VerifiedTreeEqualsBaseReportsNothing(t *testing.T) {
 	withFixupBaseTree(t, func(context.Context, string, string) (string, error) {
 		return "basetree", nil
 	})
-	reasons, err := strandedFixupWork(context.Background(), ".", "base", nil, "basetree")
+	reasons, _, err := strandedFixupWork(context.Background(), ".", "base", "", nil, "basetree")
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
@@ -374,7 +796,7 @@ func TestStrandedFixupWork_VerifiedTreeProbeErrorPropagates(t *testing.T) {
 	withFixupBaseTree(t, func(context.Context, string, string) (string, error) {
 		return "", sentinel
 	})
-	_, err := strandedFixupWork(context.Background(), ".", "base", nil, "verifiedtree")
+	_, _, err := strandedFixupWork(context.Background(), ".", "base", "", nil, "verifiedtree")
 	if err == nil || !errors.Is(err, sentinel) {
 		t.Fatalf("want the probe-3 error propagated from the call site, got %v", err)
 	}
@@ -471,7 +893,7 @@ func TestStrandedFixupWork_DanglingCommitResidual(t *testing.T) {
 
 	// (1) The residual. Real (unseamed) probes against the real repo, with NO
 	// verify witness: nothing detects the dangling commit.
-	reasons, err := strandedFixupWork(context.Background(), dir, baseTip, nil, "")
+	reasons, _, err := strandedFixupWork(context.Background(), dir, baseTip, "", nil, "")
 	if err != nil {
 		t.Fatalf("strandedFixupWork: %v", err)
 	}
@@ -480,7 +902,7 @@ func TestStrandedFixupWork_DanglingCommitResidual(t *testing.T) {
 	}
 
 	// (2) The gap is closed when the gate's witness exists: probe 3 fires.
-	reasons, err = strandedFixupWork(context.Background(), dir, baseTip, nil, verifiedTree)
+	reasons, _, err = strandedFixupWork(context.Background(), dir, baseTip, "", nil, verifiedTree)
 	if err != nil {
 		t.Fatalf("strandedFixupWork (with witness): %v", err)
 	}
@@ -489,6 +911,72 @@ func TestStrandedFixupWork_DanglingCommitResidual(t *testing.T) {
 	}
 	if !strings.Contains(reasons[0], verifiedTree) || !strings.Contains(reasons[0], baseTree) {
 		t.Errorf("probe 3 reason must name the certified tree and the base tree, got: %q", reasons[0])
+	}
+}
+
+// TestStrandedFixupWork_MovedBelowCheckoutTipStashResidual pins probe 1's
+// UNDER-attribution residual (#4786, approval condition RR2), in the style of
+// TestStrandedFixupWork_DanglingCommitResidual. The agent does in-scope work on
+// the checkout tip C2 (the verify gate certifies its tree), then moves HEAD
+// BELOW the checkout tip (`git checkout --detach` onto C1, the same shape as
+// `git reset --hard origin/main`) and stashes the work there. The entry's first
+// parent C1 descends from no anchor, so probe 1 reports it as foreign, never as
+// this pass's. Hence:
+//
+//	(1) with NO verify witness (no verify command, or out-of-scope work), the
+//	    pass reports NOTHING. This is the residual: the stash is logged as
+//	    fixup_stash_foreign_ignored and the work is not caught.
+//	(2) with the gate's witness, probe 3 fires: the certified tree differs from
+//	    the base tip's tree, so exactly one reason names both trees.
+func TestStrandedFixupWork_MovedBelowCheckoutTipStashResidual(t *testing.T) {
+	f := newStashWorktreeFixture(t)
+	ctx := context.Background()
+	pre, err := gitStashList(ctx, f.a)
+	if err != nil || len(pre) != 0 {
+		t.Fatalf("setup: pre-pass snapshot = %v, %v; want empty", pre, err)
+	}
+	// The pass's work on the checkout tip, and the tree the gate would certify.
+	if err := os.WriteFile(filepath.Join(f.a, "a.txt"), []byte("in-scope fix work\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fixuplandGit(t, f.a, "add", "a.txt")
+	verifiedTree := fixuplandGit(t, f.a, "write-tree")
+	// Move HEAD below the checkout tip, carrying the work, then stash it there.
+	fixuplandGit(t, f.a, "checkout", "--detach", f.c1)
+	fixuplandGit(t, f.a, "stash", "push", "-m", "agent-work-below-tip")
+	agentStash := fixuplandGit(t, f.a, "rev-parse", "refs/stash")
+	baseTip := fixuplandGit(t, f.a, "rev-parse", "HEAD")
+	baseTree := fixuplandGit(t, f.a, "rev-parse", baseTip+"^{tree}")
+	f.assertShared(t, map[string]string{agentStash: f.c1})
+	if baseTip != f.c1 {
+		t.Fatalf("setup: base tip = %s, want C1 %s", baseTip, f.c1)
+	}
+	if status := fixuplandGit(t, f.a, "status", "--porcelain"); status != "" {
+		t.Fatalf("setup: the work must be on the stash only, status = %q", status)
+	}
+	if verifiedTree == baseTree {
+		t.Fatalf("setup: the certified tree must differ from the base tree (got both %q)", baseTree)
+	}
+
+	// (1) The residual: no verify witness, nothing detects the stashed work.
+	reasons, foreign, err := strandedFixupWork(ctx, f.a, baseTip, f.c2, pre, "")
+	if err != nil {
+		t.Fatalf("strandedFixupWork: %v", err)
+	}
+	if len(reasons) != 0 {
+		t.Fatalf("documented residual: with no verify witness a stash made below the checkout tip is not caught, got %v", reasons)
+	}
+	if len(foreign) != 1 || foreign[0].SHA != agentStash || foreign[0].Parent != f.c1 {
+		t.Fatalf("the agent's stash must be reported as foreign (logged, not silently dropped), got %+v", foreign)
+	}
+
+	// (2) With the gate's witness, probe 3 catches the work.
+	reasons, _, err = strandedFixupWork(ctx, f.a, baseTip, f.c2, pre, verifiedTree)
+	if err != nil {
+		t.Fatalf("strandedFixupWork (with witness): %v", err)
+	}
+	if len(reasons) != 1 || !strings.Contains(reasons[0], verifiedTree) || !strings.Contains(reasons[0], baseTree) {
+		t.Fatalf("want exactly one probe-3 reason naming the certified and base trees, got %v", reasons)
 	}
 }
 
