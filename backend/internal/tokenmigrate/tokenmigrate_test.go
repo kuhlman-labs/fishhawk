@@ -11,6 +11,7 @@ import (
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/hostdispatcher"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
 
 // --- unit tests (no DB) ---
@@ -203,6 +204,48 @@ func TestMigrateScopes_SkipsHostDispatcherToken(t *testing.T) {
 	}
 	// The operator subset token is still promoted, so the skip is
 	// dispatcher-only.
+	if got := queryScopes(t, pool, idB); !equalStringSlices(got, testDefaults) {
+		t.Errorf("operator subset token = %v, want promoted to %v", got, testDefaults)
+	}
+}
+
+// TestMigrateScopes_SkipsWatchSeatToken pins the watch seat exclusion
+// (E116.2 / #5711): a watch/<repository> token's read:runs + read:audit
+// profile is a strict subset of the operator default, so without the skip
+// `--apply` would promote it, and the server would then refuse the
+// over-scoped token (watch_seat_overscoped), bricking the seat. The stored
+// scopes read back unchanged after a dry run AND an apply, and the operator
+// subset token beside it is still promoted, so the skip is watch-only.
+func TestMigrateScopes_SkipsWatchSeatToken(t *testing.T) {
+	profile := watchseat.Scopes()
+	if !isSubset(profile, testDefaults) || len(missingScopes(profile, testDefaults)) == 0 {
+		t.Fatalf("precondition: profile %v must be a strict subset of %v", profile, testDefaults)
+	}
+
+	pool := pgtest.NewPool(t)
+	idW := seedToken(t, pool, "watch/kuhlman-labs/fishhawk", profile)
+	// A malformed watch/ subject is still a watch (prefix match) and skipped.
+	idM := seedToken(t, pool, "watch/owner", profile)
+	idB := seedToken(t, pool, "operator:subset", []string{"read:runs", "read:audit"})
+
+	for _, dry := range []bool{true, false} {
+		var buf bytes.Buffer
+		summary, err := MigrateScopes(context.Background(), pool, testDefaults, dry, &buf)
+		if err != nil {
+			t.Fatalf("dry=%v: %v", dry, err)
+		}
+		if summary.Scanned != 3 || summary.Migrated != 1 || summary.Skipped != 2 {
+			t.Errorf("dry=%v summary = %+v, want Scanned=3 Migrated=1 Skipped=2", dry, summary)
+		}
+		for subj, id := range map[string]string{"watch/kuhlman-labs/fishhawk": idW, "watch/owner": idM} {
+			if !strings.Contains(buf.String(), "skip  subject="+subj+" id="+id+" (watch seat profile)") {
+				t.Errorf("dry=%v output does not name the %s skip:\n%s", dry, subj, buf.String())
+			}
+			if got := queryScopes(t, pool, id); !equalStringSlices(got, profile) {
+				t.Fatalf("dry=%v %s scopes = %v, want unchanged %v", dry, subj, got, profile)
+			}
+		}
+	}
 	if got := queryScopes(t, pool, idB); !equalStringSlices(got, testDefaults) {
 		t.Errorf("operator subset token = %v, want promoted to %v", got, testDefaults)
 	}

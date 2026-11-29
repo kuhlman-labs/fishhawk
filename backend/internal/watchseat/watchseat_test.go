@@ -1,0 +1,399 @@
+package watchseat
+
+import (
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func TestSubject_RoundTrip(t *testing.T) {
+	for _, repo := range []string{
+		"owner/name",
+		"group/sub/project",
+		"Kuhlman-Labs/fish.hawk_2",
+		strings.Repeat("a", 127) + "/" + strings.Repeat("b", 127), // 255 bytes
+	} {
+		subj, err := SubjectFor(repo)
+		if err != nil {
+			t.Fatalf("SubjectFor(%q): %v", repo, err)
+		}
+		if subj != "watch/"+repo {
+			t.Errorf("SubjectFor(%q) = %q", repo, subj)
+		}
+		got, err := ParseSubject(subj)
+		if err != nil || got != repo {
+			t.Errorf("ParseSubject(%q) = %q, %v; want %q (byte-exact round trip)", subj, got, err, repo)
+		}
+		if !IsSubject(subj) {
+			t.Errorf("IsSubject(%q) = false", subj)
+		}
+	}
+}
+
+// TestParseSubject_Malformed pairs each malformed subject with ITSELF: the
+// refusal is the grammar's, not a comparison against a different clean value.
+func TestParseSubject_Malformed(t *testing.T) {
+	for _, subj := range []string{
+		"watch/",
+		"watch/owner",
+		"watch/a//b",
+		"watch/a/../b",
+		"watch/a/./b",
+		"watch/../b",
+		"watch/a/b/",
+		"watch//a/b",
+		"watch/" + strings.Repeat("a", 128) + "/" + strings.Repeat("b", 127), // 256 bytes
+		"watch/a b/c",
+		"watch/a/b%2fc",
+		"watch/a/b\x00",
+		"watch/ä/b",
+		"Watch/a/b",
+		"host-dispatcher/a/b",
+	} {
+		if repo, err := ParseSubject(subj); err == nil || !errors.Is(err, ErrInvalidSubject) {
+			t.Errorf("ParseSubject(%q) = %q, %v; want ErrInvalidSubject", subj, repo, err)
+		}
+	}
+}
+
+// TestIsSubject_PrefixMatch: a malformed watch/ subject is still a watch (so
+// it is classified as an agent and refused); nothing else is.
+func TestIsSubject_PrefixMatch(t *testing.T) {
+	for subj, want := range map[string]bool{
+		"watch/":             true,
+		"watch/owner":        true,
+		"watch/a//b":         true,
+		"watch/o/r":          true,
+		"github:alice":       false,
+		"Watch/o/r":          false,
+		"watchers/o/r":       false,
+		"host-dispatcher/x":  false,
+		"first-officer/o/r":  false,
+		"":                   false,
+		" watch/o/r":         false,
+		"mcp:run:watch/o/r":  false,
+		"operator:watch/o/r": false,
+	} {
+		if got := IsSubject(subj); got != want {
+			t.Errorf("IsSubject(%q) = %v, want %v", subj, got, want)
+		}
+	}
+}
+
+func TestValidateGrant(t *testing.T) {
+	cases := []struct {
+		name     string
+		in       []string
+		sentinel error
+		grant    string
+		requires string
+	}{
+		{name: "empty is a read-only seat", in: nil},
+		{name: "empty slice", in: []string{}},
+		{name: "all five", in: GrantNames()},
+		{name: "maintenance_window with all_stop", in: []string{GrantMaintenanceWindow, GrantAllStop}},
+		{name: "unknown", in: []string{GrantAllStop, "approve"}, sentinel: ErrUnknownGrant, grant: "approve"},
+		{name: "empty name", in: []string{""}, sentinel: ErrUnknownGrant, grant: ""},
+		{name: "case differs", in: []string{"Hold_Dispatch"}, sentinel: ErrUnknownGrant, grant: "Hold_Dispatch"},
+		{name: "duplicate", in: []string{GrantPromotion, GrantPromotion}, sentinel: ErrDuplicateGrant, grant: GrantPromotion},
+		{name: "maintenance_window without all_stop", in: []string{GrantMaintenanceWindow, GrantHoldDispatch},
+			sentinel: ErrGrantDependencyUnmet, grant: GrantMaintenanceWindow, requires: GrantAllStop},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateGrant(tc.in)
+			if tc.sentinel == nil {
+				if err != nil {
+					t.Fatalf("ValidateGrant(%v) = %v, want nil", tc.in, err)
+				}
+				return
+			}
+			var ge *GrantError
+			if !errors.As(err, &ge) || !errors.Is(err, tc.sentinel) {
+				t.Fatalf("ValidateGrant(%v) = %v, want a *GrantError wrapping %v", tc.in, err, tc.sentinel)
+			}
+			if ge.Grant != tc.grant || ge.Requires != tc.requires {
+				t.Errorf("GrantError = {Grant %q Requires %q}, want {%q %q}", ge.Grant, ge.Requires, tc.grant, tc.requires)
+			}
+			if tc.requires != "" && (!strings.Contains(err.Error(), tc.grant) || !strings.Contains(err.Error(), tc.requires)) {
+				t.Errorf("dependency error %q must name both %q and %q", err, tc.grant, tc.requires)
+			}
+		})
+	}
+	if Requires(GrantMaintenanceWindow) != GrantAllStop || Requires(GrantAllStop) != "" {
+		t.Errorf("Requires table drifted")
+	}
+}
+
+func TestValidateParameters(t *testing.T) {
+	cap0, cap5 := 0.0, 5.5
+	neg := -0.01
+	d14, d15, d240, d10080, d10081 := 14, 15, 240, 10080, 10081
+	cases := []struct {
+		name     string
+		grants   []string
+		cap      *float64
+		delay    *int
+		sentinel error
+		param    string
+	}{
+		{name: "read-only seat, no parameters", grants: nil},
+		{name: "verification_jobs with cap 0", grants: []string{GrantVerificationJobs}, cap: &cap0},
+		{name: "verification_jobs with cap", grants: []string{GrantVerificationJobs}, cap: &cap5},
+		{name: "hold_dispatch at the default", grants: []string{GrantHoldDispatch}, delay: &d240},
+		{name: "hold_dispatch at the floor", grants: []string{GrantHoldDispatch}, delay: &d15},
+		{name: "hold_dispatch at the ceiling", grants: []string{GrantHoldDispatch}, delay: &d10080},
+		{name: "cap missing", grants: []string{GrantVerificationJobs}, sentinel: ErrParameterRequired, param: ParamSpendCapUSD},
+		{name: "cap without the grant", grants: []string{GrantHoldDispatch}, cap: &cap5, delay: &d240, sentinel: ErrParameterNotGranted, param: ParamSpendCapUSD},
+		{name: "cap negative", grants: []string{GrantVerificationJobs}, cap: &neg, sentinel: ErrParameterOutOfRange, param: ParamSpendCapUSD},
+		{name: "delay missing", grants: []string{GrantHoldDispatch}, sentinel: ErrParameterRequired, param: ParamDelayThresholdMinutes},
+		{name: "delay without the grant", grants: []string{GrantAllStop}, delay: &d240, sentinel: ErrParameterNotGranted, param: ParamDelayThresholdMinutes},
+		{name: "delay below the floor", grants: []string{GrantHoldDispatch}, delay: &d14, sentinel: ErrParameterOutOfRange, param: ParamDelayThresholdMinutes},
+		{name: "delay above the ceiling", grants: []string{GrantHoldDispatch}, delay: &d10081, sentinel: ErrParameterOutOfRange, param: ParamDelayThresholdMinutes},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateParameters(tc.grants, tc.cap, tc.delay)
+			if tc.sentinel == nil {
+				if err != nil {
+					t.Fatalf("ValidateParameters = %v, want nil", err)
+				}
+				return
+			}
+			var pe *ParameterError
+			if !errors.As(err, &pe) || !errors.Is(err, tc.sentinel) || pe.Parameter != tc.param {
+				t.Fatalf("ValidateParameters = %v, want a *ParameterError wrapping %v for %s", err, tc.sentinel, tc.param)
+			}
+		})
+	}
+	if DefaultDelayThresholdMinutes != 240 || MinDelayThresholdMinutes != 15 || MaxDelayThresholdMinutes != 10080 {
+		t.Errorf("delay threshold default/bounds drifted from 240 in 15..10080 (approval condition C9)")
+	}
+}
+
+func TestScopes_ProfileClampAndOutside(t *testing.T) {
+	if got, want := Scopes(), []string{"read:runs", "read:audit"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("Scopes() = %v, want %v", got, want)
+	}
+	s := Scopes()
+	s[0] = "write:approvals"
+	if Scopes()[0] != "read:runs" {
+		t.Fatal("Scopes() shares its backing array; a caller widened the profile")
+	}
+	in := []string{"write:approvals", "read:audit", "read:runs", "read:audit", "write:runs"}
+	if got, want := ClampScopes(in), []string{"read:audit", "read:runs"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("ClampScopes(%v) = %v, want %v", in, got, want)
+	}
+	if got, want := OutsideProfile(in), []string{"write:approvals", "write:runs"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("OutsideProfile(%v) = %v, want %v", in, got, want)
+	}
+	if got := OutsideProfile(Scopes()); len(got) != 0 {
+		t.Errorf("OutsideProfile(Scopes()) = %v, want none", got)
+	}
+}
+
+// wantRoutes is the literal allow-list. Widening it, or flipping an entry
+// live, must change this pin in the same reviewed change (the hostdispatcher
+// hdWantAllowlist pattern).
+var wantRoutes = []Route{
+	{"GET", "/v0/runs/{run_id}", "", StatusLive, BindingRunPath},
+	{"GET", "/v0/runs/{run_id}/stages", "", StatusLive, BindingRunPath},
+	{"GET", "/v0/runs/{run_id}/audit", "", StatusLive, BindingRunPath},
+	{"GET", "/v0/watch-seats", "", StatusLive, BindingRepositoryQuery},
+	{"POST", "/mcp", "", StatusLive, BindingTransport},
+	{"POST", "/v0/runs/{run_id}/dispatch-hold", "hold_dispatch", StatusPending, BindingRunPath},
+	{"POST", "/v0/stages/{stage_id}/concurrency/promote", "promotion", StatusPending, BindingPayload},
+	{"POST", "/v0/runs/{run_id}/merge-queue/promote", "promotion", StatusPending, BindingRunPath},
+	{"POST", "/v0/specialist-jobs", "verification_jobs", StatusPending, BindingPayload},
+}
+
+var wantTools = []Tool{
+	{"fishhawk_list_audit", "", StatusLive},
+	{"fishhawk_hold_dispatch", "hold_dispatch", StatusPending},
+	{"fishhawk_promote_queued_stage", "promotion", StatusPending},
+	{"fishhawk_promote_merge_queue_entry", "promotion", StatusPending},
+}
+
+func TestAllowLists_Pinned(t *testing.T) {
+	if got := Routes(); !reflect.DeepEqual(got, wantRoutes) {
+		t.Errorf("Routes() drifted from the reviewed allow-list:\n got  %v\n want %v", got, wantRoutes)
+	}
+	if got := Tools(); !reflect.DeepEqual(got, wantTools) {
+		t.Errorf("Tools() drifted from the reviewed allow-list:\n got  %v\n want %v", got, wantTools)
+	}
+	r := Routes()
+	r[0].Status = StatusPending
+	tl := Tools()
+	tl[1].Status = StatusLive
+	if Routes()[0].Status != StatusLive || Tools()[1].Status != StatusPending {
+		t.Fatal("Routes()/Tools() share their backing array")
+	}
+	// Every entry is internally consistent: a known grant (or none), a
+	// pending entry always names a grant, and the always-routes are live.
+	for _, rt := range Routes() {
+		if rt.Grant != "" && !Holds(GrantNames(), rt.Grant) {
+			t.Errorf("route %s names unknown grant %q", rt, rt.Grant)
+		}
+		if (rt.Grant == "") != (rt.Status == StatusLive) {
+			t.Errorf("route %s: grant %q with status %s; today every grant route is pending and every always-route live", rt, rt.Grant, rt.Status)
+		}
+	}
+	if _, ok := MatchTool("fishhawk_request_specialist_job"); ok {
+		t.Error("fishhawk_request_specialist_job is on the watch tool list; it spawns a runner on the daemon host")
+	}
+	for _, name := range []string{"fishhawk_get_run_status", "fishhawk_approve_plan", "fishhawk_merge_run", "", "FISHHAWK_LIST_AUDIT", "fishhawk_list_audit "} {
+		if _, ok := MatchTool(name); ok {
+			t.Errorf("MatchTool(%q) matched; want refused", name)
+		}
+	}
+	if tool, ok := MatchTool("fishhawk_hold_dispatch"); !ok || tool.Grant != GrantHoldDispatch || tool.Status != StatusPending {
+		t.Errorf("MatchTool(fishhawk_hold_dispatch) = %+v, %v", tool, ok)
+	}
+}
+
+// concrete renders a pattern with a value per {param}.
+func concrete(pattern string) string {
+	segs := strings.Split(pattern, "/")
+	for i, s := range segs {
+		if strings.HasPrefix(s, "{") {
+			segs[i] = "0b6a3b8e-0d2f-4a38-9a66-1f5bfb3c2d10"
+		}
+	}
+	return strings.Join(segs, "/")
+}
+
+func TestMatchRoute(t *testing.T) {
+	for _, rt := range Routes() {
+		path := concrete(rt.Pattern)
+		m, ok := MatchRoute(rt.Method, path)
+		if !ok || m.Route != rt {
+			t.Errorf("MatchRoute(%s %s) = %+v, %v; want its own entry", rt.Method, path, m.Route, ok)
+			continue
+		}
+		if strings.Contains(rt.Pattern, "{run_id}") && m.PathValue("run_id") != "0b6a3b8e-0d2f-4a38-9a66-1f5bfb3c2d10" {
+			t.Errorf("%s: PathValue(run_id) = %q", rt, m.PathValue("run_id"))
+		}
+		other := "GET"
+		if rt.Method == "GET" {
+			other = "POST"
+		}
+		if _, ok := MatchRoute(other, path); ok {
+			t.Errorf("MatchRoute(%s %s) matched; want a method mismatch to miss", other, path)
+		}
+		if _, ok := MatchRoute("HEAD", path); ok && rt.Method == "GET" {
+			t.Errorf("MatchRoute(HEAD %s) matched; HEAD is not GET", path)
+		}
+		if _, ok := MatchRoute(rt.Method, path+"/"); ok {
+			t.Errorf("MatchRoute(%s %s/) matched; want a trailing slash to miss", rt.Method, path)
+		}
+	}
+	const run = "/v0/runs/0b6a3b8e-0d2f-4a38-9a66-1f5bfb3c2d10"
+	for _, p := range []string{
+		run + "/./stages",
+		run + "/../x/stages",
+		// A dot segment in a {param} position: only the dot rule refuses it.
+		"/v0/runs/./stages",
+		"/v0/runs/../stages",
+		"/v0/runs/%2e%2e/audit",
+		"/v0/runs/a%2Fb/stages",
+		"/v0/runs/%zz",
+		"/v0/runs//stages",
+		"v0/runs/x",
+		"",
+		"/v0/runs",
+		run + "/stages/x",
+		"/v0/watch-seats/x",
+		"/mcp/",
+	} {
+		if m, ok := MatchRoute("GET", p); ok {
+			t.Errorf("MatchRoute(GET %q) = %s; want a miss", p, m.Route)
+		}
+	}
+	// An escaped literal segment is unescaped before comparison, as ServeMux.
+	if _, ok := MatchRoute("GET", "/v0/runs/x/st%61ges"); !ok {
+		t.Error("MatchRoute(GET /v0/runs/x/st%61ges) missed; an escaped literal unescapes to stages")
+	}
+}
+
+// TestMatchRoute_WithheldVerbsMiss pins that no withheld verb route matches:
+// the fence refuses each watch_route_forbidden before its handler.
+func TestMatchRoute_WithheldVerbsMiss(t *testing.T) {
+	const run, stage = "/v0/runs/r1", "/v0/stages/s1"
+	for _, rq := range []string{
+		"POST " + stage + "/approvals", // approve and reject
+		"POST " + run + "/merge",
+		"POST " + run + "/concerns/waive",
+		"POST /v0/concerns/c1/waive",
+		"POST " + run + "/scope-amendments/a1/decision",
+		"POST /v0/runs",
+		"POST " + run + "/cancel",
+		"POST " + stage + "/retry",
+		"POST " + run + "/stages/s1/reap-failure",
+		"POST " + run + "/stages/s1/host-dispatch",
+		"POST " + run + "/auto-drive/acts",
+		"POST /v0/work-items",
+		"POST /v0/tokens",
+		"GET /v0/tokens",
+		"POST /v0/crew-messages",
+		"GET /v0/crew-messages",
+		"GET /v0/runs",
+		"GET /v0/audit",
+		"GET /mcp",
+		"POST /v0/watch-seats",
+		"POST /v0/watch-seats/retire",
+		"POST /v0/captain/relinquish",
+		"GET " + run + "/gate-view",
+	} {
+		method, path, _ := strings.Cut(rq, " ")
+		if m, ok := MatchRoute(method, path); ok {
+			t.Errorf("withheld %s matched allow-list entry %s", rq, m.Route)
+		}
+	}
+}
+
+func TestRetireReasons(t *testing.T) {
+	want := []string{"captain_assigned", "captain_claimed", "captain_relinquished", "captain_changed", "retired_by_human", "attach_withdrawn"}
+	if got := RetireReasons(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("RetireReasons() = %v, want %v (the watch_seats_retired_reason_check set)", got, want)
+	}
+	for _, r := range want {
+		if !ValidRetireReason(r) {
+			t.Errorf("ValidRetireReason(%q) = false", r)
+		}
+	}
+	for _, r := range []string{"", "captain", "Retired_By_Human"} {
+		if ValidRetireReason(r) {
+			t.Errorf("ValidRetireReason(%q) = true", r)
+		}
+	}
+}
+
+func TestSubjectFor_RefusesInvalidRepository(t *testing.T) {
+	if got, err := SubjectFor("no-slash"); !errors.Is(err, ErrInvalidSubject) || got != "" {
+		t.Errorf("SubjectFor(no-slash) = %q, %v; want ErrInvalidSubject", got, err)
+	}
+}
+
+func TestValidationErrorMessages(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		want string
+	}{
+		{&GrantError{Err: ErrUnknownGrant, Grant: "warp"}, `watchseat: unknown grant: "warp"`},
+		{&GrantError{Err: ErrGrantDependencyUnmet, Grant: GrantMaintenanceWindow, Requires: GrantAllStop},
+			`watchseat: grant dependency unmet: "maintenance_window" requires "all_stop"`},
+		{&ParameterError{Err: ErrParameterRequired, Parameter: ParamSpendCapUSD, Grant: GrantVerificationJobs},
+			`watchseat: parameter required by grant: spend_cap_usd (grant "verification_jobs")`},
+	} {
+		if got := c.err.Error(); got != c.want {
+			t.Errorf("Error() = %q, want %q", got, c.want)
+		}
+	}
+}
+
+func TestRoute_String(t *testing.T) {
+	if got := (Route{Method: "GET", Pattern: "/v0/runs/{run_id}"}).String(); got != "GET /v0/runs/{run_id}" {
+		t.Errorf("Route.String() = %q", got)
+	}
+}

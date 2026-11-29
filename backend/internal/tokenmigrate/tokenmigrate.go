@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/hostdispatcher"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
 
 // DB narrows pgxpool.Pool to the methods MigrateScopes needs so tests
@@ -32,7 +33,7 @@ type Summary struct {
 	// Skipped is the number of tokens left unchanged: already at the full
 	// default set, carrying a scope outside the default set (treated as
 	// intentional — operator must re-issue manually), or a host-dispatcher
-	// token, whose fixed profile is never promoted.
+	// or watch seat token, whose fixed profile is never promoted.
 	Skipped int
 }
 
@@ -40,7 +41,8 @@ type Summary struct {
 // scope set is a strict subset of operatorScopes to the full default.
 // Tokens that contain a scope not in operatorScopes are left untouched;
 // tokens already carrying the full default are counted as Skipped, and so
-// are host-dispatcher/<host> tokens, which are never promoted.
+// are host-dispatcher/<host> and watch/<repository> tokens, which are never
+// promoted.
 //
 // When dryRun is true, the function reports what it would do but writes
 // nothing to the database. Output lines describing each candidate are
@@ -91,6 +93,19 @@ func MigrateScopes(ctx context.Context, db DB, operatorScopes []string, dryRun b
 		// it, so the dry-run inventory shows it was left alone.
 		if hostdispatcher.IsSubject(tok.subject) {
 			_, _ = fmt.Fprintf(w, "skip  subject=%s id=%s (host-dispatcher profile)\n",
+				tok.subject, tok.id)
+			summary.Skipped++
+			continue
+		}
+
+		// A watch seat token (ADR-151 D1, E116.2 / #5711) holds the pinned
+		// read:runs + read:audit profile, also a strict SUBSET of the
+		// operator default. Promoting it would not grant the extra scopes
+		// (the server clamps a watch token), but the server REFUSES a watch
+		// token stored with scopes outside the profile (watch_seat_overscoped),
+		// so promotion would brick the seat. Skip it before the subset rule.
+		if watchseat.IsSubject(tok.subject) {
+			_, _ = fmt.Fprintf(w, "skip  subject=%s id=%s (watch seat profile)\n",
 				tok.subject, tok.id)
 			summary.Skipped++
 			continue

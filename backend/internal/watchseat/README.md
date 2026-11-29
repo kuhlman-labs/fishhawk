@@ -1,0 +1,144 @@
+# watchseat
+
+The ADR-151 D1/D2 officer-of-the-watch seat (E116.2 / #5711). `watchseat.go`
+is standard library only: the subject grammar, the D2 grant names and their
+dependency, the seat parameters, the scope profile, and the route and `/mcp`
+tool allow-lists. `store.go` is the pgx store over `watch_seats` (migration
+0122) with the `WithLiveSeat` retirement-race primitive, plus an in-memory
+`MemoryRepository` for tests. Server enforcement (bearer resolution, the
+fence, the refusal record, the lifecycle routes and the captain-event
+retirement) lives in `backend/internal/server/watch_seat*.go`; the migration
+exclusion lives in `backend/internal/tokenmigrate`.
+
+## Identity
+
+A watch seat is an API token whose subject is `watch/<repository>`, minted
+account-bound when the sitting captain attaches the seat. `<repository>` is
+two or more `/`-separated segments of `[A-Za-z0-9._-]`, with no empty, `.` or
+`..` segment, at most 255 bytes. Two or more segments admit GitLab nested
+groups. `ParseSubject` and `SubjectFor` round-trip byte-exact. `IsSubject` is
+a PREFIX match: a malformed `watch/` subject is still a watch, so it is
+classified as an agent and refused, never treated as a human.
+
+## Grants (ADR-151 D2)
+
+| Grant | D2 | Requires | Parameter |
+|---|---|---|---|
+| `hold_dispatch` | (a) | | `delay_threshold_minutes`: default 240, 15..10080 |
+| `all_stop` | (b) | | |
+| `promotion` | (c) | | |
+| `maintenance_window` | (d) | `all_stop` | |
+| `verification_jobs` | (e) | | `spend_cap_usd`: required, >= 0 |
+
+`ValidateGrant` refuses an unknown name, a duplicate and an unmet dependency
+with a `*GrantError` that names the grant and, for a dependency, what it
+requires. An empty grant is valid: a read-only seat. `ValidateParameters`
+checks the parameters as STORED: each is present exactly when its grant is
+held and is within bounds. A caller that applies the 240-minute default does
+so first. The grant and its parameters are fixed for the seat's life; no
+update verb exists.
+
+## Scope profile
+
+`Scopes()` = `read:runs`, `read:audit` (a fresh slice per call).
+`ClampScopes(in)` returns `in ∩ Scopes()`. `OutsideProfile` names what a
+stored token holds beyond the profile, which the server refuses as
+over-scoped instead of clamping. Later E116 items widen the profile and flip
+their route entries live in the same change, so a widened profile cannot
+expose a sibling grant's unguarded handler.
+
+## Route allow-list
+
+`MatchRoute(method, escapedPath)` matches by `hostdispatcher.RouteAllowed`'s
+rules. A trailing slash, an empty or dot segment, an escaped slash, an
+unparseable escape or a method mismatch (HEAD is not GET) never matches.
+`Match.PathValue` returns a `{name}` segment, because the fence runs before
+the mux.
+
+| Route | Grant | Status | Binding |
+|---|---|---|---|
+| `GET /v0/runs/{run_id}` | | live | `run_path` |
+| `GET /v0/runs/{run_id}/stages` | | live | `run_path` |
+| `GET /v0/runs/{run_id}/audit` | | live | `run_path` |
+| `GET /v0/watch-seats` | | live | `repository_query` |
+| `POST /mcp` | | live | `transport` |
+| `POST /v0/runs/{run_id}/dispatch-hold` | `hold_dispatch` | pending | `run_path` |
+| `POST /v0/stages/{stage_id}/concurrency/promote` | `promotion` | pending | `payload` |
+| `POST /v0/runs/{run_id}/merge-queue/promote` | `promotion` | pending | `run_path` |
+| `POST /v0/specialist-jobs` | `verification_jobs` | pending | `payload` |
+
+- **Status.** `pending` entries are the existing routes of grant verbs that
+  later E116 items ship. They are refused `watch_verb_unavailable` for every
+  seat until that item flips the entry live together with its handler
+  guardrails.
+- **Binding.** `run_path`: the `{run_id}` run must be in the seat's account
+  and repository. `repository_query`: the `repository` query parameter must
+  equal the seat's repository. `transport`: each tool call is fenced by the
+  tool table, and its REST dial-back by this table. `payload`: the handler
+  resolves the target itself (the body's repository, or the stage's run), so
+  the entry may flip live only with a handler-side repository check.
+
+Every route not in the table is refused `watch_route_forbidden` before its
+handler. That covers approve, reject, merge, waive, amendment decisions,
+start, cancel, retry, reap, the host-dispatch marker, work items, tokens and
+crew messages. `TestAllowLists_Pinned` pins the table literally, and
+`TestMatchRoute_WithheldVerbsMiss` pins the withheld verbs. Widening the
+table is a reviewed contract change: update both pins and this README.
+
+## `/mcp` tool allow-list
+
+| Tool | Grant | Status |
+|---|---|---|
+| `fishhawk_list_audit` | | live |
+| `fishhawk_hold_dispatch` | `hold_dispatch` | pending |
+| `fishhawk_promote_queued_stage` | `promotion` | pending |
+| `fishhawk_promote_merge_queue_entry` | `promotion` | pending |
+
+A tool is live only if every REST route it dials is a live route entry.
+`fishhawk_list_audit` dials only `GET /v0/runs/{run_id}/audit`.
+`fishhawk_get_run_status` also reads routes outside the table, so it is not
+listed. `fishhawk_request_specialist_job` stays off the list even after
+`verification_jobs` goes live, because it spawns a runner on the daemon host
+(the first-officer seat precedent).
+
+## Store (`watch_seats`, migration 0122)
+
+- **One live seat** per (account, repository): a partial UNIQUE index over
+  rows with `retired_at IS NULL`. A re-attach inserts a new row with the next
+  `generation`. Both unique indexes key on `COALESCE(account_id, nil UUID)`,
+  so untenanted seats collide too. `Attach` maps either index's violation to
+  `ErrSeatExists`.
+- **Immutable.** The `watch_seats_refuse_update` trigger refuses a change to
+  any attach fact and any change to a retired row. The only legal UPDATE
+  retires a live row once.
+- **Account partition.** Every method takes the caller's account and matches
+  it EXACTLY, inside `postgres.WithTenant` and with an explicit account WHERE
+  (the runtime superuser bypasses RLS). `GetByToken(account, token)` resolves
+  only a seat in the token's own partition.
+- **Revocation input.** `Seat.TokenID` is the seat's own token (UNIQUE). Every
+  retirement path revokes exactly that token. Never sweep the subject: the
+  api-token subject lookup has no account predicate.
+- **Retire.** `Retire` locks the row FOR UPDATE and sets `retired_at` once. An
+  already-retired seat returns that seat and `ErrSeatRetired`, unchanged.
+  `RetireLive(account, repository, eventSequence, ...)` is the captain hook's
+  verb. It retires the live seat only when the seat's `captain_sequence` is
+  BELOW the event's sequence. Otherwise it returns `ErrSeatNewerThanEvent`,
+  so a delayed hook never retires a seat that the new captain attached.
+- **Clock domain.** `attached_at` and `retired_at` come from the database
+  clock (`clock_timestamp()`). `retired_at` is read after the row lock is
+  held.
+
+## `WithLiveSeat`: the ADR-151 D1 retirement race
+
+`WithLiveSeat(account, seatID, fn)` locks the seat FOR SHARE. It returns
+`ErrSeatRetired` when the seat is retired (`ErrNotFound` when absent), and
+otherwise runs `fn(ctx, tx, seat)` in the same transaction, committing on
+success. FOR SHARE conflicts with `Retire`'s FOR UPDATE. A retire waits until
+every in-flight `fn` commits. A call queued behind a retire re-reads the row
+once the retire commits and is refused. So an act committed under
+`WithLiveSeat` either commits before `retired_at` or is refused.
+`TestPostgresRepository_WithLiveSeatRetireRace` proves this.
+
+The grant verbs (#5714, #5715) commit their acts under it. This item has no
+production caller. `MemoryRepository.WithLiveSeat` gives the same exclusion
+with a nil `pgx.Tx`.
