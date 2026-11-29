@@ -1,14 +1,14 @@
 id: scenario:issue-5646/candidate-invalidated-category-readable
 statement: GET /v0/runs/{run_id}/audit?category=merge_queue_candidate_invalidated answers 200 with an entry list (empty on a fresh run) instead of 400 validation_failed naming an unknown category, so a fishhawk_await_audit wait can be armed on it.
 verify_hint: 'HTTP: GET /v0/runs/{run_id}/audit?category=merge_queue_candidate_invalidated on any existing run returns 200, not 400 with field=category.'
-steps: 'POST http://localhost:8090/v0/dev/fixtures {"scenario":"trace-upload-target"} and read run_id (55417c07-...). GET /v0/runs/{run_id}/audit?category=merge_queue_candidate_invalidated. Control 1: GET with category=merge_queue_bogus_cat. Control 2: GET with category=merge_queue_candidate_built.'
+steps: 'POST http://localhost:8090/v0/dev/fixtures {"scenario":"trace-upload-target"} and read runs.target-run.run_id from the 201. GET /v0/runs/{run_id}/audit?category=merge_queue_candidate_invalidated. Control 1: GET with category=merge_queue_bogus_cat. Control 2: GET with category=merge_queue_candidate_built (unregistered by this child).'
 assertions:
     expected: 200 with an entry list (empty on a fresh run), not 400 with field=category
-    observed_at_record: 200 {"items":[],"next_cursor":""}. Both controls returned 400 validation_failed with field=category. The suggestions for the unregistered merge_queue_candidate_built included merge_queue_candidate_invalidated.
+    observed_at_record: 200 {"items":[],"next_cursor":""}. Both controls returned 400 validation_failed with field=category, and the candidate_built control suggests merge_queue_candidate_invalidated.
     repro_handle: curl -s 'http://localhost:8090/v0/runs/<run_id>/audit?category=merge_queue_candidate_invalidated'
 origin:
     issue: 5646
     pr: 5700
     run_id: 476e7d3f-0093-4a7a-82ac-077eb6b52d74
-    head_sha: 0240525586288857b1d4ae36874d4a1663b3fbd7
-    recorded_at: 2026-11-29T02:42:05Z
+    head_sha: d91b6e22f2819dbed0967304da2530c1ff90e0eb
+    recorded_at: 2026-11-29T12:27:40Z
