@@ -62,7 +62,7 @@ Operator rules for drafting and reviewing an ADR before ratification. The Captai
 
 ## Reading "first officer" in older records
 
-Records are verbatim, so older bodies use "first officer" in two senses. ADR-155 D5 decides how to read each use: a use tied to the read-only seat ("first-officer seat", "lease-scoped first officer", a `first_officer` identifier, subject, finding, concern, job or trigger, or a citation of ADR-089 or ADR-097 D3 to D5) names the seat, now the **lookout**. Any other use, such as who drafted, ruled on or confirmed something, names the **first officer**: the operator agent session driving work for the captain.
+Records are verbatim, so older bodies use "first officer" in two senses. ADR-155 D5 decides how to read each use: a use tied to the read-only seat ("first-officer seat", "lease-scoped first officer", a `first_officer` identifier, subject, finding, concern, job or trigger, or a citation of ADR-089 or ADR-097 D3 to D5) names the seat, now the **lookout**. Any other use, such as who drafted, ruled on or confirmed something, names the **first officer**: the operator agent session driving work for the captain. A use that mentions the title itself or the ADR-080 table row, or quotes an older definition or a rejected option (ADR-099's Context and Option A), keeps the meaning its record gave it. Each use is read from its passage, not by keyword.
 
 ## Record layout
 
