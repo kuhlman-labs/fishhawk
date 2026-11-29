@@ -4771,7 +4771,9 @@ components:
         `watch_seat_unverifiable`. Fence: 403 `watch_route_forbidden` (route
         not on the watch allow-list), `watch_grant_not_held`,
         `watch_verb_unavailable` (a grant verb a later release enables),
-        `watch_repository_mismatch`; on `/mcp`, `watch_tool_forbidden`. Each
+        `watch_repository_mismatch`; a read widened past its run (any
+        `include`, or `chain=true`) is `watch_route_forbidden`; on `/mcp`,
+        `watch_tool_forbidden`. Each
         refusal appends one `watch_action_refused` row to the account's
         global chain.
       allOf:
@@ -23635,7 +23637,10 @@ paths:
         (`attach_withdrawn`, token revoked) and answers `409
         watch_attach_captain_changed`. A losing concurrent attach, a store
         failure or an audit failure revokes this request's token (the
-        message states whether the revoke persisted). Appends
+        message states whether the revoke persisted, and names the
+        operator's reviewed-id `UPDATE api_tokens` statement when it did
+        not) and withdraws the seat (the message, and `seat_withdrawn` in a
+        4xx's details, states whether the withdrawal persisted). Appends
         `watch_seat_attached` to the global chain under the account (never
         the plaintext).
       tags: [auth]
@@ -23667,7 +23672,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '500':
-          description: '`internal_error` — the token, seat or audit write failed; the seat is withdrawn and the message states whether its token revoke persisted.'
+          description: '`internal_error` — the token, seat or audit write failed; the message states whether the seat withdrawal and its token revoke persisted.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -23706,7 +23711,7 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
-          description: '`insufficient_scope`, `repo_forbidden`, or a watch fence refusal (`watch_repository_mismatch`).'
+          description: '`insufficient_scope`, `run_token_forbidden` (a run-bound `mcp:run:` token), `repo_forbidden`, or a watch fence refusal (`watch_repository_mismatch`).'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/WatchFenceError' }

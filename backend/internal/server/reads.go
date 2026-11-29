@@ -17,6 +17,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/issuecomment"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
 
 // stageResponse mirrors docs/api/v0.openapi.yaml's `Stage` schema.
@@ -865,17 +866,22 @@ func withholdDelegationShadow(entries []*audit.Entry, requestedCategory string) 
 // of #5604 KEEPS this entry: rows written while it was live name other runs
 // and outlive the revert. A revert that drops it must re-add it by hand.
 //
+// A watch seat identity (`watch/<repository>`, E116.2 / #5711) is withheld
+// the same set: the seat is repository-bound and these rows name other runs.
+// The three watch_* categories are withheld because they name the seat's
+// grant, token id, refused routes or a human's free-text retire note.
+//
 // It returns a NEW slice and never filters in place: the input may be a
 // repository's shared backing array.
 func withholdScopeOverlapFromRunBound(entries []*audit.Entry, subject string) []*audit.Entry {
-	if !isRunBoundSubject(subject) {
+	if !isRunBoundSubject(subject) && !watchseat.IsSubject(subject) {
 		return entries
 	}
 	out := make([]*audit.Entry, 0, len(entries))
 	for _, e := range entries {
 		if e != nil && (e.Category == planScopeOverlapCategory || e.Category == CategoryMergeOverlapOverridden || e.Category == CategoryEscapeRecorded ||
 			e.Category == CategoryScopeAmendmentRefused || e.Category == CategoryRunBudgetOverrideBound || e.Category == CategoryMergeQueueOverlapRefused ||
-			e.Category == "watch_action_refused" || e.Category == "watch_seat_attached") {
+			e.Category == "watch_action_refused" || e.Category == "watch_seat_attached" || e.Category == "watch_seat_retired") {
 			continue
 		}
 		out = append(out, e)

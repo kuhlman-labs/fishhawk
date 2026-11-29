@@ -22,6 +22,8 @@ package watchseat
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"sort"
@@ -374,6 +376,9 @@ func (p *PostgresRepository) Retire(ctx context.Context, accountID, seatID strin
 	}
 	var seat Seat
 	err = postgres.WithTenant(ctx, p.pool, accountID, func(tx pgx.Tx) error {
+		if err := gateSeatByID(ctx, tx, acct, id, gateExclusive); err != nil {
+			return err
+		}
 		cur, err := one(tx.QueryRow(ctx, lockByIDSQL+` FOR UPDATE`, acct, id))
 		if err != nil {
 			return err
@@ -399,6 +404,9 @@ func (p *PostgresRepository) RetireLive(ctx context.Context, accountID, reposito
 	}
 	var seat Seat
 	err = postgres.WithTenant(ctx, p.pool, accountID, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, gateExclusive, seatGateKey(acct, repository)); err != nil {
+			return err
+		}
 		cur, err := one(tx.QueryRow(ctx, lockLiveSQL, acct, repository))
 		if err != nil {
 			return err
@@ -412,6 +420,57 @@ func (p *PostgresRepository) RetireLive(ctx context.Context, accountID, reposito
 		return err
 	})
 	return retireResult(seat, err)
+}
+
+// The seat gate makes the stop live. PostgreSQL row locks are not
+// writer-fair: a new FOR SHARE joins the current share holders while a FOR
+// UPDATE waits, so a continuous run of overlapping WithLiveSeat calls could
+// starve Retire. The heavyweight advisory-lock queue is fair: a shared
+// request that conflicts with a WAITING exclusive one queues behind it. So
+// every Retire and RetireLive takes the (account, repository) gate exclusive,
+// and every WithLiveSeat takes it shared, BEFORE its row lock, in the same
+// transaction. The gate orders access; the row locks still carry the
+// commit-before-retired_at guarantee.
+const (
+	gateShared    = `SELECT pg_advisory_xact_lock_shared($1)`
+	gateExclusive = `SELECT pg_advisory_xact_lock($1)`
+)
+
+// seatGateKey is the gate's pg_advisory_xact_lock key: the first 8 bytes of
+// sha256("fishhawk:watch-seat:" || account-or-"untenanted" || 0x00 ||
+// repository). The domain prefix keeps it disjoint from the captain, chain
+// and queue keys; a residual 1-in-2^64 collision only serializes two
+// unrelated writers.
+func seatGateKey(accountID *uuid.UUID, repository string) int64 {
+	h := sha256.New()
+	h.Write([]byte("fishhawk:watch-seat:"))
+	if accountID != nil {
+		h.Write(accountID[:])
+	} else {
+		h.Write([]byte("untenanted"))
+	}
+	h.Write([]byte{0})
+	h.Write([]byte(repository))
+	sum := h.Sum(nil)
+	return int64(binary.BigEndian.Uint64(sum[:8])) //nolint:gosec // deliberate wrap: advisory-lock keys are opaque int64s
+}
+
+const seatRepositorySQL = `SELECT repository FROM watch_seats WHERE ` + accountMatch + ` AND id = $2`
+
+// gateSeatByID takes seatID's gate in mode. The repository is read
+// unlocked: it is an attach fact the watch_seats_refuse_update trigger keeps
+// immutable, so the key cannot change between this read and the row lock.
+// ErrNotFound when no such seat.
+func gateSeatByID(ctx context.Context, tx pgx.Tx, acct *uuid.UUID, seatID uuid.UUID, mode string) error {
+	var repository string
+	if err := tx.QueryRow(ctx, seatRepositorySQL, acct, seatID).Scan(&repository); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	_, err := tx.Exec(ctx, mode, seatGateKey(acct, repository))
+	return err
 }
 
 func retireResult(seat Seat, err error) (Seat, error) {
@@ -430,7 +489,9 @@ func retireResult(seat Seat, err error) (Seat, error) {
 // WithLiveSeat implements Repository. FOR SHARE conflicts with Retire's FOR
 // UPDATE: a retire waits for every in-flight fn to commit, and a WithLiveSeat
 // that queues behind a retire re-reads the row once it commits and sees it
-// retired (READ COMMITTED re-check of a locked row).
+// retired (READ COMMITTED re-check of a locked row). The shared seat gate is
+// taken first, so a call that starts while a retire waits queues behind it
+// instead of joining the share holders.
 func (p *PostgresRepository) WithLiveSeat(ctx context.Context, accountID, seatID string, fn func(ctx context.Context, tx pgx.Tx, seat Seat) error) error {
 	acct, err := accountParam(accountID)
 	if err != nil {
@@ -441,6 +502,9 @@ func (p *PostgresRepository) WithLiveSeat(ctx context.Context, accountID, seatID
 		return ErrNotFound
 	}
 	return postgres.WithTenant(ctx, p.pool, accountID, func(tx pgx.Tx) error {
+		if err := gateSeatByID(ctx, tx, acct, id, gateShared); err != nil {
+			return err
+		}
 		seat, err := one(tx.QueryRow(ctx, lockByIDSQL+` FOR SHARE`, acct, id))
 		if err != nil {
 			return err

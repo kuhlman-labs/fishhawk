@@ -77,6 +77,15 @@ the mux.
   tool table, and its REST dial-back by this table. `payload`: the handler
   resolves the target itself (the body's repository, or the stage's run), so
   the entry may flip live only with a handler-side repository check.
+- **No query widening.** A live read is bound to its run, not just its path.
+  Any `include` (`campaign_link`, `dispatch_budget`: both walk runs outside
+  the bound run) and any `chain=true` (the complete feed, which carries other
+  runs' scope-overlap records) is refused `watch_route_forbidden` by the
+  server fence, the same widenings a run-bound token is refused. A watch
+  read of a run's audit feed also withholds the cross-run scope-overlap set
+  run-bound reads withhold. A later item that needs one of these reads widens
+  it here with its own pin; `TestWatchSeat_QueryWideningRefused` pins today's
+  refusal.
 
 Every route not in the table is refused `watch_route_forbidden` before its
 handler. That covers approve, reject, merge, waive, amendment decisions,
@@ -118,7 +127,8 @@ listed. `fishhawk_request_specialist_job` stays off the list even after
 - **Revocation input.** `Seat.TokenID` is the seat's own token (UNIQUE). Every
   retirement path revokes exactly that token. Never sweep the subject: the
   api-token subject lookup has no account predicate.
-- **Retire.** `Retire` locks the row FOR UPDATE and sets `retired_at` once. An
+- **Retire.** `Retire` takes the seat gate, locks the row FOR UPDATE and sets
+  `retired_at` once. An
   already-retired seat returns that seat and `ErrSeatRetired`, unchanged.
   `RetireLive(account, repository, eventSequence, ...)` is the captain hook's
   verb. It retires the live seat only when the seat's `captain_sequence` is
@@ -138,6 +148,20 @@ every in-flight `fn` commits. A call queued behind a retire re-reads the row
 once the retire commits and is refused. So an act committed under
 `WithLiveSeat` either commits before `retired_at` or is refused.
 `TestPostgresRepository_WithLiveSeatRetireRace` proves this.
+
+**The stop stays live.** PostgreSQL row locks are not writer-fair: a new FOR
+SHARE joins the current share holders while a FOR UPDATE waits, so gapless
+overlapping acts could starve a retire indefinitely. Every `Retire` and
+`RetireLive` therefore takes a per-(account, repository) advisory gate
+(`pg_advisory_xact_lock`) exclusive, and every `WithLiveSeat` takes it shared
+(`pg_advisory_xact_lock_shared`), BEFORE its row lock and in the same
+transaction. The advisory-lock queue is fair: an act that starts after a
+retire began waiting queues behind the retire, so the retire waits only for
+the acts already in flight. The key is `seatGateKey`
+(sha256 over `fishhawk:watch-seat:`, the account and the repository; the
+repository is an immutable attach fact).
+`TestPostgresRepository_RetireIsNotStarvedByOverlappingActs` proves the
+bound for both verbs.
 
 The grant verbs (#5714, #5715) commit their acts under it. This item has no
 production caller. `MemoryRepository.WithLiveSeat` gives the same exclusion

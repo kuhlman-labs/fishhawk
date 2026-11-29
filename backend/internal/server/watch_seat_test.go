@@ -78,12 +78,21 @@ func (f *watchFixture) allTokens(subject string) []*apitoken.Token {
 }
 
 // requireRevokedBearerRefused: a revoked watch token authenticates as
-// nothing, so the run read is refused (the run's account check answers for
-// the anonymous caller) and the run body never leaks.
-func requireRevokedBearerRefused(t *testing.T, w *httptest.ResponseRecorder) {
+// nothing and degrades to ANONYMOUS, so it is refused exactly where an
+// anonymous caller is. It probes GET /v0/watch-seats, which requires a token
+// (401 authentication_required); a route open to anonymous, such as an
+// untenanted GET /v0/runs/{run_id}, would still answer it as anonymous, so
+// that route proves nothing about revocation. An anonymous refusal is not a
+// watch refusal and writes no watch_action_refused row.
+func requireRevokedBearerRefused(t *testing.T, f *watchFixture, bearer string) {
 	t.Helper()
-	if w.Code < 400 || strings.Contains(w.Body.String(), `"workflow_id"`) {
-		t.Fatalf("revoked watch bearer got %d %s, want a refusal", w.Code, w.Body.String())
+	before := len(f.refusals())
+	w := f.do("GET", "/v0/watch-seats?repository="+watchTestRepo, bearer, "")
+	if w.Code != http.StatusUnauthorized || watchErrCode(t, w) != "authentication_required" {
+		t.Fatalf("revoked watch bearer got %d %s, want 401 authentication_required (anonymous)", w.Code, w.Body.String())
+	}
+	if len(f.refusals()) != before {
+		t.Fatalf("a revoked watch bearer was still treated as a watch identity (a refusal row was written)")
 	}
 }
 
@@ -280,6 +289,12 @@ func TestWatchSeat_AttachWithdrawsOnFailure(t *testing.T) {
 		if !strings.Contains(w.Body.String(), "may still be active") || !strings.Contains(w.Body.String(), `"token_revoked":false`) {
 			t.Errorf("refusal = %s, want the unpersisted revoke stated", w.Body.String())
 		}
+		// The remedy must be one that works: DELETE /v0/tokens revokes only
+		// the caller's own subject, never watch/<repository>.
+		if !strings.Contains(w.Body.String(), "UPDATE api_tokens SET revoked_at = now() WHERE id = '") ||
+			strings.Contains(w.Body.String(), "DELETE /v0/tokens") {
+			t.Errorf("refusal = %s, want the operator revoke statement as the remedy", w.Body.String())
+		}
 	})
 	t.Run("audit append failure withdraws the seat", func(t *testing.T) {
 		f := newWatchFixture(t)
@@ -293,6 +308,184 @@ func TestWatchSeat_AttachWithdrawsOnFailure(t *testing.T) {
 		}
 		if !f.tokenRevoked(seats[0].TokenID) {
 			t.Errorf("the withdrawn seat's token is still active")
+		}
+		// 5xx details are redacted, so the message carries the statement.
+		if !strings.Contains(w.Body.String(), "the seat was withdrawn") {
+			t.Errorf("refusal = %s, want the withdrawal stated", w.Body.String())
+		}
+	})
+	t.Run("a failed withdrawal is not reported as withdrawn", func(t *testing.T) {
+		f := newWatchFixture(t)
+		bearer := f.captainBearer(acct)
+		f.aud.globalErr = errors.New("chain down")
+		f.seats.RetireErr = errors.New("retire down")
+		w := f.do("POST", "/v0/watch-seats", bearer, watchAttachBody)
+		requireWatchStatus(t, w, 500, "internal_error")
+		seats := f.seats.Seats()
+		if len(seats) != 1 || !seats[0].Live() {
+			t.Fatalf("seats = %+v, want the one seat still live (its retire failed)", seats)
+		}
+		body := w.Body.String()
+		if strings.Contains(body, "the seat was withdrawn") || !strings.Contains(body, "may still be live") ||
+			!strings.Contains(body, "POST /v0/watch-seats/retire") || !strings.Contains(body, "this request's token was revoked") {
+			t.Errorf("refusal = %s, want the failed withdrawal stated with the retire route", body)
+		}
+		// The revoke runs even when the retire failed.
+		if !f.tokenRevoked(seats[0].TokenID) {
+			t.Errorf("the un-withdrawn seat's token is still active: %s", body)
+		}
+		// A 4xx withdrawal carries the flag in its details.
+		g := newWatchFixture(t)
+		gb := g.captainBearer(acct)
+		g.watchCaptainSeq(watchCaptainOK, func() (*captain.Record, error) {
+			return &captain.Record{Subject: watchTestCaptain, AssignedSequence: 9}, nil
+		})
+		g.seats.RetireErr = errors.New("retire down")
+		w = g.do("POST", "/v0/watch-seats", gb, watchAttachBody)
+		requireWatchStatus(t, w, 409, "watch_attach_captain_changed")
+		if !strings.Contains(w.Body.String(), `"seat_withdrawn":false`) || !strings.Contains(w.Body.String(), "may still be live") {
+			t.Errorf("409 refusal = %s, want seat_withdrawn false", w.Body.String())
+		}
+	})
+}
+
+// watchCaptainSeq answers the captain reader's calls in order (the last
+// answer repeats), so a test can fail one specific read.
+func (f *watchFixture) watchCaptainSeq(answers ...func() (*captain.Record, error)) {
+	calls := 0
+	f.s.watchCaptainRead = func(context.Context, *uuid.UUID, string) (*captain.Record, error) {
+		i := calls
+		if i >= len(answers) {
+			i = len(answers) - 1
+		}
+		calls++
+		return answers[i]()
+	}
+}
+
+func watchCaptainOK() (*captain.Record, error) {
+	return &captain.Record{Subject: watchTestCaptain, AssignedSequence: 7}, nil
+}
+
+func watchCaptainDown() (*captain.Record, error) { return nil, errors.New("captain store down") }
+
+// TestWatchSeat_FailClosedArms drives each read and write failure of the
+// lifecycle routes. A read failure over a HEALTHY live seat answers 503 and
+// leaves the seat live and its token active: without the captain-read arm in
+// watchLiveSeat, a transient fault would read as a vacant captain and retire
+// the seat.
+func TestWatchSeat_FailClosedArms(t *testing.T) {
+	acct := testOperatorAccountID
+	subject := "watch/" + watchTestRepo
+	getPath := "/v0/watch-seats?repository=" + watchTestRepo
+	retireBody := `{"repository":"` + watchTestRepo + `","reason":"stop"}`
+	requireUntouched := func(t *testing.T, f *watchFixture, seat watchseat.Seat) {
+		t.Helper()
+		if !f.seat(seat.ID).Live() || f.tokenRevoked(seat.TokenID) {
+			t.Fatalf("a failed read changed the healthy seat: %+v (token revoked %v)", f.seat(seat.ID), f.tokenRevoked(seat.TokenID))
+		}
+		if n := len(f.allTokens(subject)); n != 1 || len(f.seats.Seats()) != 1 {
+			t.Fatalf("a failed read minted a token or stored a seat: %d tokens, %d seats", n, len(f.seats.Seats()))
+		}
+	}
+	t.Run("GET: seat read fails", func(t *testing.T) {
+		f := newWatchFixture(t)
+		_, seat := f.attach(acct)
+		f.seats.GetLiveErr = errors.New("seat store down")
+		requireWatchStatus(t, f.do("GET", getPath, f.captainBearer(acct), ""), 503, "watch_seat_unverifiable")
+		f.seats.GetLiveErr = nil
+		requireUntouched(t, f, seat)
+	})
+	t.Run("GET: captain read fails over a live seat", func(t *testing.T) {
+		f := newWatchFixture(t)
+		_, seat := f.attach(acct)
+		bearer := f.captainBearer(acct)
+		f.capErr = errors.New("captain store down")
+		requireWatchStatus(t, f.do("GET", getPath, bearer, ""), 503, "watch_seat_unverifiable")
+		requireUntouched(t, f, seat)
+	})
+	t.Run("attach: seat read fails", func(t *testing.T) {
+		f := newWatchFixture(t)
+		_, seat := f.attach(acct)
+		bearer := f.captainBearer(acct)
+		f.seats.GetLiveErr = errors.New("seat store down")
+		requireWatchStatus(t, f.do("POST", "/v0/watch-seats", bearer, watchAttachBody), 503, "watch_seat_unverifiable")
+		f.seats.GetLiveErr = nil
+		requireUntouched(t, f, seat)
+	})
+	t.Run("attach: live-seat captain read fails", func(t *testing.T) {
+		f := newWatchFixture(t)
+		_, seat := f.attach(acct)
+		bearer := f.captainBearer(acct)
+		// The attach's own captain check passes; the live-seat staleness read fails.
+		f.watchCaptainSeq(watchCaptainOK, watchCaptainDown)
+		requireWatchStatus(t, f.do("POST", "/v0/watch-seats", bearer, watchAttachBody), 503, "watch_seat_unverifiable")
+		requireUntouched(t, f, seat)
+	})
+	t.Run("stale seat whose retire fails", func(t *testing.T) {
+		for _, route := range []string{"GET", "POST"} {
+			f := newWatchFixture(t)
+			_, seat := f.attach(acct)
+			bearer := f.captainBearer(acct)
+			f.captain = &captain.Record{Subject: watchTestCaptain, AssignedSequence: 20}
+			f.seats.RetireErr = errors.New("retire down")
+			var w *httptest.ResponseRecorder
+			if route == "GET" {
+				w = f.do("GET", getPath, bearer, "")
+			} else {
+				w = f.do("POST", "/v0/watch-seats", bearer, watchAttachBody)
+			}
+			requireWatchStatus(t, w, 503, "watch_seat_unverifiable")
+			if strings.Contains(w.Body.String(), `"attached":false`) || !f.seat(seat.ID).Live() {
+				t.Fatalf("%s reported a stale seat whose retire failed as not live: %s", route, w.Body.String())
+			}
+			if len(f.seats.Seats()) != 1 || len(f.allTokens(subject)) != 1 {
+				t.Fatalf("%s attached over a stale seat whose retire failed", route)
+			}
+		}
+	})
+	t.Run("attach: captain re-read fails after the insert", func(t *testing.T) {
+		f := newWatchFixture(t)
+		bearer := f.captainBearer(acct)
+		// Captain check, live-seat step (no seat: not read), then the re-read.
+		f.watchCaptainSeq(watchCaptainOK, watchCaptainDown)
+		w := f.do("POST", "/v0/watch-seats", bearer, watchAttachBody)
+		requireWatchStatus(t, w, 503, "watch_attach_captain_unverifiable")
+		seats := f.seats.Seats()
+		if len(seats) != 1 || seats[0].Live() || seats[0].RetiredReason != watchseat.ReasonAttachWithdrawn || !f.tokenRevoked(seats[0].TokenID) {
+			t.Fatalf("seats = %+v, want the seat withdrawn with its token revoked", seats)
+		}
+		if !strings.Contains(w.Body.String(), "the seat was withdrawn") || len(f.aud.globalOf(auditWatchSeatAttached)) != 0 {
+			t.Errorf("refusal = %s, want the withdrawal stated and no watch_seat_attached", w.Body.String())
+		}
+	})
+	t.Run("attach: token issue fails", func(t *testing.T) {
+		f := newWatchFixture(t)
+		bearer := f.captainBearer(acct)
+		f.tokens.issueErr = errors.New("disk full")
+		requireWatchStatus(t, f.do("POST", "/v0/watch-seats", bearer, watchAttachBody), 500, "internal_error")
+		if len(f.seats.Seats()) != 0 || len(f.allTokens(subject)) != 0 {
+			t.Fatal("a failed token issue stored a seat or a token")
+		}
+	})
+	t.Run("retire: seat read fails", func(t *testing.T) {
+		f := newWatchFixture(t)
+		_, seat := f.attach(acct)
+		b, _ := f.mintWatch("github:crew", acct, "write:runs")
+		f.seats.GetLiveErr = errors.New("seat store down")
+		requireWatchStatus(t, f.do("POST", "/v0/watch-seats/retire", b, retireBody), 503, "watch_seat_unverifiable")
+		f.seats.GetLiveErr = nil
+		requireUntouched(t, f, seat)
+	})
+	t.Run("retire: retire fails", func(t *testing.T) {
+		f := newWatchFixture(t)
+		_, seat := f.attach(acct)
+		b, _ := f.mintWatch("github:crew", acct, "write:runs")
+		f.seats.RetireErr = errors.New("retire down")
+		w := f.do("POST", "/v0/watch-seats/retire", b, retireBody)
+		requireWatchStatus(t, w, 500, "internal_error")
+		if !f.seat(seat.ID).Live() || !strings.Contains(w.Body.String(), "the seat's token was revoked") {
+			t.Fatalf("retire failure = %s (seat live %v)", w.Body.String(), f.seat(seat.ID).Live())
 		}
 	})
 }
@@ -323,6 +516,9 @@ func TestWatchSeat_CaptainChangeInterleavings(t *testing.T) {
 		}
 		if len(f.aud.globalOf(auditWatchSeatAttached)) != 0 {
 			t.Errorf("a withdrawn attach wrote watch_seat_attached")
+		}
+		if !strings.Contains(w.Body.String(), `"seat_withdrawn":true`) || !strings.Contains(w.Body.String(), `"token_revoked":true`) {
+			t.Errorf("refusal = %s, want seat_withdrawn and token_revoked true", w.Body.String())
 		}
 	})
 	t.Run("delayed hook after the new captain attaches", func(t *testing.T) {
@@ -415,6 +611,24 @@ func TestWatchSeat_GetSeat(t *testing.T) {
 	requireWatchStatus(t, f.do("GET", "/v0/watch-seats?repository="+watchTestRepo, f.captainBearer(acct, "write:runs"), ""), 403, "insufficient_scope")
 }
 
+// TestWatchSeat_GetRefusesRunBound: a run-bound agent token holding
+// read:runs is refused before any read, so it neither sees the seat's grant
+// and token id (withheld from its audit reads) nor triggers a stale-seat
+// retirement.
+func TestWatchSeat_GetRefusesRunBound(t *testing.T) {
+	acct := testOperatorAccountID
+	f := newWatchFixture(t)
+	_, seat := f.attach(acct)
+	f.captain = nil // stale: any read would retire it
+	reads := f.capReads
+	w := f.direct(f.s.handleGetWatchSeat, "GET", "/v0/watch-seats?repository="+watchTestRepo, "",
+		Identity{Subject: "mcp:run:" + uuid.NewString(), TokenID: uuid.NewString(), Scopes: []string{"read:runs"}, AccountID: acct})
+	requireWatchStatus(t, w, 403, "run_token_forbidden")
+	if strings.Contains(w.Body.String(), seat.TokenID) || f.capReads != reads || !f.seat(seat.ID).Live() {
+		t.Fatalf("run-bound GET = %s; captain reads %d→%d, seat live %v", w.Body.String(), reads, f.capReads, f.seat(seat.ID).Live())
+	}
+}
+
 // TestWatchSeat_GetAppliesRepoVisibility: a filtered cookie session with no
 // forge read on the repository is refused, as GET /v0/captain refuses it.
 func TestWatchSeat_GetAppliesRepoVisibility(t *testing.T) {
@@ -457,7 +671,7 @@ func TestWatchSeat_Retire(t *testing.T) {
 			t.Errorf("retire = %s", w.Body.String())
 		}
 		check(t, f, seat, "github:crew")
-		requireRevokedBearerRefused(t, f.do("GET", "/v0/runs/"+f.seedRun(watchTestRepo, acct).String(), watchBearer, ""))
+		requireRevokedBearerRefused(t, f, watchBearer)
 	})
 	t.Run("cookie session", func(t *testing.T) {
 		f := newWatchFixture(t)
@@ -525,7 +739,7 @@ func TestWatchSeat_ReattachAfterRetire(t *testing.T) {
 		t.Fatalf("re-attach = %+v", second.Seat)
 	}
 	runID := f.seedRun(watchTestRepo, acct)
-	requireRevokedBearerRefused(t, f.do("GET", "/v0/runs/"+runID.String(), first.Token, ""))
+	requireRevokedBearerRefused(t, f, first.Token)
 	requireWatchStatus(t, f.do("GET", "/v0/runs/"+runID.String(), second.Token, ""), 200, "")
 	if f.tokenRevoked(second.Seat.TokenID) {
 		t.Errorf("retiring generation 1 revoked generation 2's token")

@@ -61,7 +61,11 @@ func (f *watchFixture) build(over Config) {
 	f.s = New(cfg)
 	f.s.watchCaptainRead = func(context.Context, *uuid.UUID, string) (*captain.Record, error) {
 		f.capReads++
-		return f.captain, f.capErr
+		if f.capErr != nil {
+			// As newWatchCaptainReader: an unreadable record is (nil, err).
+			return nil, f.capErr
+		}
+		return f.captain, nil
 	}
 }
 
@@ -577,24 +581,80 @@ func TestWatchSeat_HandlerLevel403RecordedOnce(t *testing.T) {
 	}
 }
 
-// C6 guard: a run-bound (mcp:run:) audit read omits watch_action_refused and
-// watch_seat_attached; a non-run-bound read keeps them. Both audit list reads
-// (reads.go) filter through withholdScopeOverlapFromRunBound.
+// C6 guard: a run-bound (mcp:run:) audit read omits watch_action_refused,
+// watch_seat_attached and watch_seat_retired (its note is a human's free
+// text); a watch read omits them and the cross-run scope-overlap rows; a
+// human read keeps everything. Both audit list reads (reads.go) filter
+// through withholdScopeOverlapFromRunBound.
 func TestWatchSeat_RunBoundAuditReadWithholdsWatchRows(t *testing.T) {
 	entries := []*audit.Entry{
 		{ID: uuid.New(), Category: auditWatchActionRefused},
 		{ID: uuid.New(), Category: "watch_seat_attached"},
 		{ID: uuid.New(), Category: auditWatchSeatRetired},
+		{ID: uuid.New(), Category: planScopeOverlapCategory},
+		{ID: uuid.New(), Category: "stage_started"},
 	}
-	got := withholdScopeOverlapFromRunBound(entries, "mcp:run:"+uuid.NewString())
-	if len(got) != 1 || got[0].Category != auditWatchSeatRetired {
-		var cats []string
-		for _, e := range got {
-			cats = append(cats, e.Category)
+	cats := func(es []*audit.Entry) string {
+		var out []string
+		for _, e := range es {
+			out = append(out, e.Category)
 		}
-		t.Fatalf("run-bound read kept %v, want only watch_seat_retired", cats)
+		return strings.Join(out, ",")
 	}
-	if kept := withholdScopeOverlapFromRunBound(entries, "github:octo"); len(kept) != 3 {
-		t.Fatalf("a non-run-bound read kept %d of 3", len(kept))
+	for _, subject := range []string{"mcp:run:" + uuid.NewString(), "watch/" + watchTestRepo} {
+		if got := cats(withholdScopeOverlapFromRunBound(entries, subject)); got != "stage_started" {
+			t.Errorf("%s read kept %q, want only stage_started", subject, got)
+		}
+	}
+	if kept := withholdScopeOverlapFromRunBound(entries, "github:octo"); len(kept) != len(entries) {
+		t.Fatalf("a human read kept %d of %d", len(kept), len(entries))
+	}
+}
+
+// watchRunAuditFake serves a run feed holding a cross-run scope-overlap row.
+type watchRunAuditFake struct {
+	*foAuditFake
+	entries []*audit.Entry
+}
+
+func (a watchRunAuditFake) ListForRun(context.Context, uuid.UUID) ([]*audit.Entry, error) {
+	return a.entries, nil
+}
+
+// TestWatchSeat_QueryWideningRefused: the fence binds a live run read to the
+// run, so the query values that widen it past the run (include= on the run
+// read, chain=true on the audit feed) are refused watch_route_forbidden with
+// one row naming the parameter, and the plain read passes. The watch's run
+// audit read withholds the cross-run scope-overlap row end to end.
+func TestWatchSeat_QueryWideningRefused(t *testing.T) {
+	f := newWatchFixture(t)
+	bearer, _ := f.attach("", watchseat.GrantAllStop)
+	runID := f.seedRun(watchTestRepo, "")
+	f.s.cfg.AuditRepo = watchRunAuditFake{f.aud, []*audit.Entry{
+		{ID: uuid.New(), RunID: &runID, Sequence: 1, Category: "stage_started", Payload: []byte(`{}`)},
+		{ID: uuid.New(), RunID: &runID, Sequence: 2, Category: planScopeOverlapCategory, Payload: []byte(`{}`)},
+	}}
+	r := "/v0/runs/" + runID.String()
+	for i, tc := range []struct{ path, query string }{
+		{r + "?include=campaign_link", "include"},
+		{r + "?include=dispatch_budget", "include"},
+		{r + "?include=", "include"},
+		{r + "/audit?chain=true", "chain=true"},
+		{r + "/audit?chain=false&chain=true", "chain=true"},
+	} {
+		row := requireWatchRefusal(t, f, i, f.do(http.MethodGet, tc.path, bearer, ""), http.StatusForbidden, "watch_route_forbidden")
+		if row["query"] != tc.query || row["repository"] != watchTestRepo {
+			t.Fatalf("%s: row = %v, want query %q", tc.path, row, tc.query)
+		}
+	}
+	before := len(f.refusals())
+	requireWatchStatus(t, f.do(http.MethodGet, r, bearer, ""), http.StatusOK, "")
+	w := f.do(http.MethodGet, r+"/audit?chain=false", bearer, "")
+	requireWatchStatus(t, w, http.StatusOK, "")
+	if !strings.Contains(w.Body.String(), `"stage_started"`) || strings.Contains(w.Body.String(), planScopeOverlapCategory) {
+		t.Fatalf("watch run audit read = %s, want stage_started without %s", w.Body.String(), planScopeOverlapCategory)
+	}
+	if len(f.refusals()) != before {
+		t.Fatal("a plain run read wrote a refusal row")
 	}
 }

@@ -280,7 +280,8 @@ func TestPostgresRepository_WithLiveSeatRetireRace(t *testing.T) {
 		})
 	}()
 	// Each hammerer runs until it is refused (bounded), with gaps between
-	// acts so the retire is not starved by a continuous run of share locks.
+	// acts so the markers interleave with the retire. Starvation by gapless
+	// acts is TestPostgresRepository_RetireIsNotStarvedByOverlappingActs.
 	const hammerers = 4
 	for i := 0; i < hammerers; i++ {
 		wg.Add(1)
@@ -343,6 +344,92 @@ func TestPostgresRepository_WithLiveSeatRetireRace(t *testing.T) {
 		t.Errorf("markers = %d, want %d (one per successful act, the slow act included; a refused act writes none)", markers, want)
 	}
 	t.Logf("race: %d acts committed, %d refused after retirement", successes.Load()+1, refused.Load())
+}
+
+// TestPostgresRepository_RetireIsNotStarvedByOverlappingActs pins the stop's
+// liveness: workers keep overlapping WithLiveSeat acts in flight with NO gap
+// (staggered, each holding its share lock for actHold), so some act always
+// holds the row FOR SHARE. Row locks alone let each new FOR SHARE join the
+// holders while the retire's FOR UPDATE waits, so the retire would wait for
+// the workers' own deadline; the fair seat gate queues new acts behind the
+// waiting retire, which then completes within a few act lengths. Retire and
+// RetireLive both take the gate.
+func TestPostgresRepository_RetireIsNotStarvedByOverlappingActs(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		retire func(ctx context.Context, repo *PostgresRepository, seat Seat) error
+	}{
+		{"Retire", func(ctx context.Context, repo *PostgresRepository, seat Seat) error {
+			_, err := repo.Retire(ctx, acctX, seat.ID, human)
+			return err
+		}},
+		{"RetireLive", func(ctx context.Context, repo *PostgresRepository, seat Seat) error {
+			_, err := repo.RetireLive(ctx, acctX, repoR, seat.CaptainSequence+1,
+				RetireParams{Reason: "captain_assigned", By: "system"})
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := pgtest.NewPool(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			repo := NewPostgresRepository(pool)
+			seat, err := repo.Attach(ctx, attachParams(acctX, repoR))
+			if err != nil {
+				t.Fatalf("Attach: %v", err)
+			}
+			const (
+				workers   = 4
+				actHold   = 100 * time.Millisecond
+				workerCap = 8 * time.Second // without the gate the retire waits this long
+				bound     = 3 * time.Second
+			)
+			stopAt := time.Now().Add(workerCap)
+			var (
+				wg      sync.WaitGroup
+				refused atomic.Int64
+				acts    atomic.Int64
+			)
+			for i := 0; i < workers; i++ {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					time.Sleep(time.Duration(i) * actHold / workers)
+					for time.Now().Before(stopAt) {
+						err := repo.WithLiveSeat(ctx, acctX, seat.ID, func(context.Context, pgx.Tx, Seat) error {
+							acts.Add(1)
+							time.Sleep(actHold)
+							return nil
+						})
+						if errors.Is(err, ErrSeatRetired) {
+							refused.Add(1)
+							return
+						}
+						if err != nil {
+							t.Errorf("WithLiveSeat: %v", err)
+							return
+						}
+					}
+				}(i)
+			}
+			// Let every worker reach its steady overlapping loop first.
+			time.Sleep(3 * actHold)
+			start := time.Now()
+			err = tc.retire(ctx, repo, seat)
+			elapsed := time.Since(start)
+			wg.Wait()
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			if elapsed > bound {
+				t.Errorf("%s took %s under continuously overlapping acts, want <= %s: the stop was starved by share locks", tc.name, elapsed, bound)
+			}
+			if n := refused.Load(); n != workers {
+				t.Errorf("%d workers were refused ErrSeatRetired, want all %d", n, workers)
+			}
+			t.Logf("%s returned after %s; %d acts ran", tc.name, elapsed, acts.Load())
+		})
+	}
 }
 
 // TestPostgresRepository_RetiredAtIsTakenUnderTheLock pins the clock domain:

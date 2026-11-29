@@ -386,18 +386,34 @@ func watchRevokeClause(revoked bool, id uuid.UUID) string {
 	if revoked {
 		return "this request's token was revoked"
 	}
-	return "revoking this request's token " + id.String() + " also failed, so it may still be active: revoke it (DELETE /v0/tokens/" + id.String() + ")"
+	return "revoking this request's token " + id.String() + " also failed, so it may still be active: " + watchRevokeRemedy(id)
+}
+
+// watchRevokeRemedy names the one path that revokes a watch token after an
+// in-server revoke failed. DELETE /v0/tokens/{id} cannot: it revokes only the
+// caller's own subject, and the watch token itself is fenced off it.
+func watchRevokeRemedy(id uuid.UUID) string {
+	return "an operator revokes it by its reviewed id (backend/internal/apitoken/README.md): " +
+		"UPDATE api_tokens SET revoked_at = now() WHERE id = '" + id.String() + "' AND revoked_at IS NULL;"
 }
 
 // withdrawWatchAttach is an attach's fail-closed exit after the seat row
 // exists: it retires the row (attach_withdrawn), revokes exactly its token,
-// and refuses with a message stating whether the revoke persisted.
+// and refuses with a message stating whether the withdrawal and the revoke
+// each persisted (details seat_withdrawn, token_revoked). A failed withdrawal
+// leaves the row live, so the message names the retire route that clears it.
 func (s *Server) withdrawWatchAttach(w http.ResponseWriter, r *http.Request, seat watchseat.Seat, status int, code, what string, cause error) {
 	out := s.retireWatchSeat(context.WithoutCancel(r.Context()), seat, watchseat.ReasonAttachWithdrawn,
 		IdentityFrom(r.Context()).Subject, what, nil)
 	tid, _ := uuid.Parse(seat.TokenID)
+	withdrawn := out.RetireErr == nil
 	msg := what + "; the seat was withdrawn and " + watchRevokeClause(out.TokenRevoked, tid)
-	details := map[string]any{"repository": seat.Repository, "seat_id": seat.ID, "token_revoked": out.TokenRevoked}
+	if !withdrawn {
+		msg = what + "; withdrawing the seat also failed, so seat " + seat.ID +
+			" may still be live: retire it (POST /v0/watch-seats/retire), and " + watchRevokeClause(out.TokenRevoked, tid)
+	}
+	details := map[string]any{"repository": seat.Repository, "seat_id": seat.ID,
+		"seat_withdrawn": withdrawn, "token_revoked": out.TokenRevoked}
 	if cause != nil {
 		details[internalCauseKey] = cause.Error()
 	}
@@ -405,9 +421,16 @@ func (s *Server) withdrawWatchAttach(w http.ResponseWriter, r *http.Request, sea
 }
 
 // handleGetWatchSeat serves GET /v0/watch-seats?repository=: the live seat
-// (never its token) or attached false. A stale seat is retired first.
+// (never its token) or attached false. A stale seat is retired first. A
+// run-bound agent token is refused before any read: the seat record names
+// the grant and the token id, which the run-bound audit feed withholds.
 func (s *Server) handleGetWatchSeat(w http.ResponseWriter, r *http.Request) {
 	if !s.requireWriteScope(w, r, "read:runs") {
+		return
+	}
+	if isRunBoundSubject(IdentityFrom(r.Context()).Subject) {
+		s.writeError(w, r, http.StatusForbidden, "run_token_forbidden",
+			"a run-bound agent token may not read the watch seat record; it names the seat's grant and token id", nil)
 		return
 	}
 	if !s.watchSeatsConfigured(w, r) {

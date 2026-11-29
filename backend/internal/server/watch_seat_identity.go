@@ -210,6 +210,12 @@ func (s *Server) fenceWatchSeat(w http.ResponseWriter, r *http.Request, id Ident
 			map[string]any{"grant": m.Route.Grant})
 		return id, false
 	}
+	if q := watchQueryWidening(r); q != "" {
+		s.refuseWatch(w, r, id, seat, http.StatusForbidden, "watch_route_forbidden",
+			"a watch seat may not widen a read past its own run with "+q+"; drop that query parameter",
+			map[string]any{"method": r.Method, "path": r.URL.Path, "query": q})
+		return id, false
+	}
 	switch m.Route.Binding {
 	case watchseat.BindingRunPath:
 		return id, s.fenceWatchRun(w, r, id, seat, m.PathValue("run_id"))
@@ -232,6 +238,27 @@ func (s *Server) fenceWatchSeat(w http.ResponseWriter, r *http.Request, id Ident
 			map[string]any{"method": r.Method, "path": r.URL.Path})
 		return id, false
 	}
+}
+
+// watchQueryWidening names a query parameter that widens a live read past
+// the bound run, or "". include= (campaign_link, dispatch_budget) walks runs
+// outside the token's own run, and chain=true is the COMPLETE feed carrying
+// other runs' scope-overlap records: the same widenings a run-bound token is
+// refused (runs.go parseRunIncludes, reads.go handleListRunAudit). Any
+// include value and any chain=true value is refused, so the handler's own
+// parse of the same r.URL.RawQuery cannot select a widening this check
+// passed.
+func watchQueryWidening(r *http.Request) string {
+	q := r.URL.Query()
+	if _, ok := q["include"]; ok {
+		return "include"
+	}
+	for _, v := range q["chain"] {
+		if v == "true" {
+			return "chain=true"
+		}
+	}
+	return ""
 }
 
 // fenceWatchRun binds a {run_id} route to the seat: a run that is missing or
@@ -310,7 +337,7 @@ func (s *Server) appendWatchRefusal(r *http.Request, subject string, seat *watch
 		body["generation"] = seat.Generation
 		body["repository"] = seat.Repository
 	}
-	for _, k := range []string{"grant", "tool", "required_scope"} {
+	for _, k := range []string{"grant", "tool", "required_scope", "query"} {
 		if v, ok := details[k]; ok && v != "" {
 			body[k] = v
 		}

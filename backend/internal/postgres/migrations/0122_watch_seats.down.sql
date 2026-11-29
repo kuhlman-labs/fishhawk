@@ -4,7 +4,10 @@
 -- watch_seat_retired), so dropping it loses no history.
 --
 -- Rollback order: retire every live seat AND revoke every api_tokens row whose
--- subject starts with watch/ (verify each revoked_at is set), then revert or
+-- subject starts with watch/ (review the ids, then UPDATE api_tokens SET
+-- revoked_at = now() WHERE subject LIKE 'watch/%' AND revoked_at IS NULL;
+-- verify with SELECT id FROM api_tokens WHERE subject LIKE 'watch/%' AND
+-- revoked_at IS NULL; returning no row), then revert or
 -- redeploy fishhawkd, then run this down. A reverted binary neither fences a
 -- watch/ token nor reads this table, so a live watch token would otherwise act
 -- as a plain read:runs + read:audit bearer.
