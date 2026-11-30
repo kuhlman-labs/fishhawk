@@ -926,10 +926,244 @@ running item with a visible, non-terminal linked run whose awaiting block
 could not be built).
 A section derived from a named source is omitted, never rendered empty.
 
-**Untrusted text.** These fields are untrusted text and are returned
-unenveloped, as `GET .../merge-queue` returns them: reasons (amendment
-`reason` and `decision_reason`, dispatch-hold `reason`, `yield_detail`,
-`expedite_reason`, ejection `reason`), forge detail (`forge_detail`,
-`current_head_unavailable` is a closed vocabulary) and refusal detail
-(`host_dispatchers[].run_refusals[]`). Treat them as data. ADR-151 D3
-containment is owned by #5716.
+**Untrusted text (ADR-151 D3 containment, #5716).** Every untrusted text
+field is returned only inside one per-purpose envelope, the ADR-081 rule 5
+untrusted-text family (`backend/internal/prompt` keeps the sibling pairs):
+
+```text
+<<<BEGIN UNTRUSTED WATCH TEXT>>>
+| <the value, structure-neutralized, on one line>
+<<<END UNTRUSTED WATCH TEXT>>>
+```
+
+`watchEnvelope` (`watch_containment.go`) runs the value through
+`neutralizeUntrustedFixupText` (control characters, newlines included,
+collapse to spaces; runs of three or more `<`, `>`, backtick or `~` are split
+into pairs) and collapses U+2028 and U+2029 to spaces, so the body can
+neither forge a delimiter nor open a new line. Every word is kept. An empty
+value stays empty, so an omitted field stays omitted. The value is therefore
+NOT the stored bytes; the source route (`GET .../merge-queue`, the run's
+scope amendments, the campaign status read) returns them unenveloped.
+`containWatchStatus` applies the envelope at the end of `composeWatchStatus`,
+so every consumer (this route, `fishhawk_get_watch_status` and the watch
+events snapshots) gets contained text. It copies every slice and pointer on a
+path before rewriting, so the stores and the other response fields keep their
+raw values. The inventory is `watchUntrustedFieldPaths`, one JSON path per
+field (`[]` visits every element):
+
+- `pending_amendments[].reason`
+- `pending_amendments[].decision_reason`
+- `pending_amendments[].paths[].path`
+- `campaigns[].pending_amendments.items[].amendment.reason`
+- `campaigns[].pending_amendments.items[].amendment.decision_reason`
+- `campaigns[].pending_amendments.items[].amendment.paths[].path`
+- `campaigns[].items[].expedite_reason`
+- `campaigns[].items[].awaiting.dispatch_hold.reason`
+- `campaigns[].items[].awaiting.host_dispatcher.refusal_detail`
+- `runs[].dispatch_hold.reason`
+- `host_dispatchers[].run_refusals[].detail`
+- `merge_queue[].entries[].yield_detail`
+- `merge_queue[].entries[].dispatch_claim.reason`
+- `merge_queue[].head_of_line.yield_detail`
+- `merge_queue[].ejections[].reason`
+- `merge_queue[].ejections[].forge_detail`
+
+Not listed, by review: the campaign hotfix hold has no reason field;
+`awaiting.reason` is a closed server vocabulary; `current_head_unavailable`
+is a closed vocabulary. `TestWatchContainment_EveryStringFieldClassified`
+fails on a string field of the response family that is neither inventoried
+nor in its reviewed server-derived list, and
+`TestOpenAPI_WatchStatusUntrustedInventoryMatchesContainment`
+(`watch_events_docs_test.go`) pins this list and the OpenAPI copy to
+`watchUntrustedFieldPaths`.
+
+## Watch events read (`GET /v0/repos/{owner}/{name}/watch-events`)
+
+ADR-151 D3, E116.7 / #5716. Handler `watch_events.go`; the feed is
+`audit.RepositoryFeedReader` (`backend/internal/audit/README.md`
+§ "Repository feed"). It returns the repository's audit-backed changes after
+an opaque cursor, delivered AT LEAST ONCE, plus a `snapshots` block of
+heartbeat-derived state that is never replayed. Query: `cursor` (absent or
+empty initializes) and `limit` (default 100, 1..500). The read writes
+nothing: no append, reconcile or transition (`TestWatchEvents_WritesNothing`).
+
+**Authorization** is the watch status read's prologue, `authorizeWatchRead`,
+shared byte for byte, refusal by refusal: anonymous `401
+authentication_required`; run-bound subject `403 run_token_forbidden`;
+host-dispatcher subject or first-officer seat `403
+watch_status_subject_forbidden`; `read:runs`, then `read:audit`, each `403
+insufficient_scope`; a non-UUID account `500`; repository visibility `403
+repo_forbidden` (`TestWatchEvents_AuthorizationMirrorsWatchStatus`). Then a
+nil campaign repository, run repository or `Config.AuditFeed` is `503
+watch_events_unconfigured` (`TestWatchEvents_UnconfiguredIs503`).
+
+**Cursor.** `w1.` + base64url(JSON `{x, s, r, f}`): the feed position (`x`
+the `xact_id` decimal, `s` the sequence), `r` the first 8 hex of
+sha256(repository) and `f` the snapshot fingerprint when issued. Treat it as
+opaque. Refusals, each with no events and no cursor:
+
+| Condition | Answer |
+|---|---|
+| not `<version>.<base64url>`, bad JSON, unknown key, transaction 0 or a negative sequence | `400 invalid_watch_cursor`, `details.reason` `malformed` |
+| a version other than `w1` | `400 invalid_watch_cursor`, `details.reason` `version` |
+| another repository's cursor | `400 invalid_watch_cursor`, `details.reason` `repo_mismatch` |
+| a position beyond the cluster's next transaction id (a logical dump/restore onto a new cluster) | `400 watch_events_cursor_ahead` |
+| `limit` not an integer in 1..500 | `400 invalid_limit` |
+
+A bad cursor is NEVER read as empty: restarting at the horizon would drop
+every event between the stored position and now
+(`TestWatchEvents_InvalidCursorRefused`, `TestWatchEvents_InvalidLimitRefused`).
+The remedy for every cursor refusal is to re-initialize by reading without a
+cursor and re-reading the watch status for current state.
+
+*Logical dump/restore hazard.* `pg_dump` / `pg_restore` copies `xact_id`
+values but not the transaction counter, which restarts lower on the new
+cluster. A cursor from before the restore is ahead of every new transaction,
+so without the refusal the feed would silently deliver nothing until the
+counter caught up. The feed checks the position against
+`pg_current_xact_id()` and answers `watch_events_cursor_ahead`
+(`TestWatchEvents_CursorAheadRefused`).
+
+**Commit-horizon delivery.** The feed orders rows by `(xact_id, sequence)`
+and delivers only rows whose transaction is below the statement snapshot's
+xmin, so a transaction that commits late holding a lower sequence is never
+skipped (`TestRepositoryFeed_OutOfOrderCommitNeverSkipped`). Residuals:
+
+- *Latency.* The xmin is cluster-wide. A long-running or idle-in-transaction
+  writer anywhere on the cluster holds back delivery: events are delayed,
+  never lost, and while it holds the repository looks QUIET (no events) even
+  though changes are committed. This is an accepted residual; the remedy is
+  `idle_in_transaction_session_timeout`.
+- *Legacy rows.* Rows written before migration 0124 have no `xact_id` and are
+  never delivered. A session starts at the current horizon, and the watch
+  status read covers current state.
+
+**Responses.** An empty cursor answers `initialized: true`, `events: []` and
+the horizon cursor, so a session stores its cursor before it waits. Otherwise
+the page holds the events after the cursor, each with its own `cursor` (the
+position after it), and:
+
+- `next_cursor` is the LAST EXAMINED position, whether that row was delivered
+  or deliberately dropped as not visible (a missing run or campaign, another
+  account's row, a run or repository the caller may not see, an unscoped
+  campaign row). A page of invisible rows therefore never stalls the cursor
+  (`TestWatchEvents_InvisibleTruncatedPageAdvancesCursor`).
+- The page stops BEFORE a row only when that row's visibility READ errored:
+  `events_truncated` is true, `unavailable` names `event_visibility`
+  `read_failed`, and `next_cursor` is the last examined position before it,
+  so the next read retries it (`TestWatchEvents_VisibilityReadErrorStopsPageBeforeEvent`).
+- A page that is not truncated advances `next_cursor` to the feed horizon; a
+  truncated page (`events_truncated`) stops at its last examined row.
+- `next_cursor` never regresses behind the request's position
+  (`TestWatchEvents_NextCursorNeverRegresses`).
+- A feed read error is `500 internal_error` with no cursor
+  (`TestWatchEvents_FeedReadFailureNeverAdvancesCursor`).
+- `snapshot_fingerprint` is the current fingerprint and `snapshot_changed` is
+  true when a non-empty request cursor carried a different one.
+
+Delivery is at least once: dedupe by `entry_id` or `sequence`.
+
+**Event kinds.** `watchEventKinds` is the closed category-to-kind table
+(`TestWatchEvents_KindTableIsTheADRSet`). `fields` carries only the
+category's allow-listed payload keys (`watchEventPayloadAllowList`), each
+validated by class: an id must parse as a UUID, a closed-vocabulary token
+must be a snake_case word, a timestamp must parse as RFC 3339, a SHA must be
+lowercase hex, a number or boolean must have that JSON type; anything else,
+and every unlisted key, is dropped. A key marked *(text)* is untrusted text
+returned inside one watch text envelope (for `paths`, each element's `path`;
+its `operation` is a token). A key marked *(run)* names a run that must pass
+the same visibility as the event's own run (account ownership plus repository
+visibility); a denied run id is omitted with its stage id, and an unreadable
+one is omitted and names `event_run_visibility` `read_failed`. The payload's
+`campaign_id` becomes the event's `campaign_id`, never a field.
+
+| Category | Kind | Allow-listed `fields` |
+|---|---|---|
+| `campaign_issue_started` | `campaign_item_state` | `issue_ref` *(text)*, `run_id` *(run)*, `runner_kind`, `runner_kind_source` |
+| `campaign_issue_settled` | `campaign_item_state` | `issue_ref` *(text)*, `run_id` *(run)*, `outcome`, `settled_via`, `state_reason`, `resolved_by`, `prior_state` |
+| `campaign_issue_restarted` | `campaign_item_state` | `issue_ref` *(text)*, `prior_run_id` *(run)*, `prior_state` |
+| `campaign_paused` | `campaign_item_state` | `issue_ref` *(text)*, `run_id` *(run)*, `page_event`, `policy` |
+| `campaign_item_run_abandoned` | `campaign_item_state` | `issue_ref` *(text)*, `item_id`, `run_id` *(run)*, `starter`, `reason`, `cancelled`, `winner_run_id` *(run)* |
+| `campaign_items_appended` | `campaign_item_state` | `repo` *(text)*, `allow_external_blockers` |
+| `campaign_advanced` | `campaign_item_state` | `from`, `to` |
+| `campaign_cancelled` | `campaign_item_state` | `from`, `items_cancelled` |
+| `campaign_item_added` | `campaign_item_state`; `hold_set` when `hold_dispatch` is true | `repo` *(text)*, `item_id`, `issue_ref` *(text)*, `expedited`, `kind`, `workflow` *(text)*, `reason` *(text)*, `position`, `hold_dispatch`, `hold_held_at`, `hold_expires_at` |
+| `merge_queue_advanced` | `queue_head_transition` | `entry_id`, `base_ref` *(text)*, `prior_head_sha`, `new_head_sha`, `merge_commit_sha`, `base_tip_sha`, `clean`, `clean_verified`, `admission_epoch` |
+| `merge_queue_promoted` | `queue_head_transition` | `entry_id`, `run_id` *(run)*, `repo` *(text)*, `base_ref` *(text)*, `old_position`, `new_position`, `reason` *(text)* |
+| `merge_queue_yielded` | `queue_head_transition` | `entry_id`, `base_ref` *(text)*, `head_sha`, `yield_reason`, `yield_detail` *(text)*, `next_step`, `site`, `precedence_row`, `yielded_at`, `yield_revision`, `transition_from` |
+| `merge_queue_resumed` | `queue_head_transition` | `entry_id`, `base_ref` *(text)*, `step`, `action`, `head_sha`, `admission_epoch`, `reason`, `next_step`, `claim_state`, `claim_path`, `claim_head_sha` |
+| `merge_queue_candidate_invalidated` | `queue_head_transition` | `candidate_id`, `entry_id`, `run_id` *(run)*, `repo` *(text)*, `base_ref` *(text)*, `position`, `train_revision`, `head_sha`, `cause` |
+| `merge_queue_ejected` | `queue_ejection` | `entry_id`, `repo` *(text)*, `base_ref` *(text)*, `reason`, `merge_intent`, `anchored_head_sha`, `next_step`, `fixup_routed`, `refusal` *(text)*, `forge_reason`, `forge_detail` *(text)* |
+| `scope_amendment_requested` | `amendment_pending` | `amendment_id`, `paths` *(text)*, `reason` *(text)*, `remaining_budget`, `amendment_poll_window_seconds`, `stage_deadline_seconds_remaining` |
+| `scope_amendment_decided` | `amendment_settled` | `amendment_id`, `decision`, `reason` *(text)* |
+| `scope_amendment_lapsed` | `amendment_settled` | `amendment_id`, `trigger` *(text)*, `paths` *(text)*, `requested_at`, `decision_reason` *(text)*, `source` |
+| `run_dispatch_hold_set` | `hold_set` | `action`, `reason` *(text)* |
+| `run_dispatch_hold_cleared` | `hold_cleared` | `action`, `reason` *(text)* |
+| `campaign_hold_released` | `hold_cleared` | `hotfix_item_id`, `hotfix_issue_ref` *(text)*, `reason`, `held_at`, `expires_at`, `released_at`, `trigger` |
+| `pr_merged` | `pull_request_merged` | `pr_url` *(text)*, `merger` *(text)*, `head_sha`, `base_sha` |
+| `merge_queue_merged` | `pull_request_merged` | `entry_id`, `base_ref` *(text)*, `head_sha`, `verdict_sequence`, `verdict_head_sha`, `intent_sequence`, `approval_basis`, `observed_merged`, `resumed` |
+| `merge_observation_recorded` | `pull_request_merged` | `run_id` *(run)*, `pull_request_url` *(text)*, `pull_request_number`, `merge_commit_sha`, `merged_at`, `observed_at`, `credential_source`, `pull_request_url_source` |
+
+`merge_queue_candidate_invalidated` has no production writer yet (#5648); its
+row is the intended payload. Reviewed and NOT head transitions, so not
+delivered: `merge_queue_yield_cleared` (the entry rejoins the line at its
+`enqueued_at`; the head moves only on a later `merge_queue_advanced`),
+`merge_queue_intent_withdrawn` (settles an entry already off the head; its
+yield was the transition), `merge_queue_entered` (an enqueue at the tail) and
+`merge_queue_verified` (a head read passed; the head is unchanged until the
+merge or ejection row). `TestOpenAPI_WatchEventsDocumented` pins this table to
+`watchEventKinds` and `watchEventPayloadAllowList`.
+
+**Per-event visibility.** A per-run row passes `watchRowVisible` on its
+account, then its run (cached per request) must be in this repository and
+pass `runRowVisible`; `run.ErrNotFound` reads not visible. A run-less
+campaign row is scoped by its payload `campaign_id`; the campaign's account
+(`GetCampaignAccountID`, cached) must pass `watchRowVisible`. An untenanted
+caller sees untenanted rows only
+(`TestWatchEvents_ForeignAccountAndForeignRepoEventsDropped`,
+`TestWatchEvents_UntenantedCallerSeesNoTenantedRows`). Every run id a field
+names passes the same check (`TestWatchEvents_ReferencedRunsPassVisibility`).
+
+**Snapshots.** Heartbeat-derived state, `delivery: snapshot`, `replayed:
+false`, `observed_at`. One `composeWatchStatus` per request (already
+contained) supplies it; a failed composition omits the block and names
+`watch_status_snapshots` `read_failed`.
+
+- `runners[]` per host: `state` `busy` (work in flight), `quiet`, or
+  `unknown` when the heartbeat is stale; `in_flight`, `last_heartbeat_at`,
+  `age_seconds`, `fresh`.
+- `dispatchers[]` per host: `health` `stale`, `paused`, `tick_failing`,
+  `capped` or `healthy` (checked in that order), `tick_failure_code`,
+  `last_heartbeat_at`, `age_seconds`, `fresh`, `stale_after_seconds`.
+- `host_thresholds.admission_hold` `{configured, held, host, reason}` from
+  `Config.HostAdmissionHold.Held(now)` (its freshness is gated by the hold
+  itself; `reason` is enveloped); unwired names `host_admission_hold`
+  `unconfigured`. `host_thresholds.latest_crossing` `{sequence, at,
+  age_seconds, conditions[], critical}` is the newest `ops_monitor_alert` the
+  caller may see within 24 h, each row re-checked with `watchRowVisible`
+  (an untenanted caller sees untenanted rows only); it is omitted when there
+  is none, and an unwired or failed read names `host_threshold_crossings`.
+- `stranded_stages`, `dispatcher_blocked_stages` and `pending_amendments`
+  (with `age_seconds`) as on the watch status read, omitted together with
+  their source.
+
+Stranded and dispatcher-blocked stages are SNAPSHOT-ONLY: a strand that
+appears and clears between two polls is never observed. No snapshot is ever
+an event, and a snapshot is never replayed from a cursor.
+
+**Snapshot fingerprint.** The first 16 hex of the sha256 of canonical JSON
+over the coarse classes only, never ages: runner states, dispatcher health,
+admission held, the latest crossing's sequence, the stranded and
+dispatcher-blocked stage ids, the pending amendment ids and the snapshot-side
+unavailable source names. An age-only change does not move it
+(`TestWatchEvents_SnapshotChangeFlipsFingerprint`).
+
+**`unavailable`.** The watch status sources the snapshot composition names,
+plus `event_visibility` (`read_failed`: the page stopped before an event),
+`event_run_visibility` (`read_failed`: a referenced run id was omitted),
+`host_admission_hold`, `host_threshold_crossings` and
+`watch_status_snapshots`.
+
+**Untrusted text.** Every free-text event field and the admission hold
+`reason` are watch text envelopes (`TestWatchEvents_EveryEventStringEnveloped`);
+the snapshot sections carry the watch status read's containment.
