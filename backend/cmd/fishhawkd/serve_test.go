@@ -4776,6 +4776,142 @@ func TestServe_ValidDefaultHostCapacityBoots(t *testing.T) {
 	}
 }
 
+// TestResolveDefaultHostGroupLimits covers the pure startup gate on
+// --default-host-group-limit / FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS (ADR-094
+// Amendment A6 item 2(b)): an unset, empty or whitespace env and no flags give
+// no defaults; the env list and the flags form ONE list, so a name given in
+// both is a duplicate; every refusal names the flag, the environment
+// variable, the entry and the 1..64 range. Counterfactual (PR Notes):
+// concatenating nothing from the env passed "cross-source duplicate", RED.
+func TestResolveDefaultHostGroupLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		env   string
+		flags []string
+		want  string
+	}{
+		{name: "unset", want: "map[]"},
+		{name: "whitespace env", env: "  ", want: "map[]"},
+		{name: "env list", env: "verify=2, preview-target=3", want: "map[preview-target:3 verify:2]"},
+		{name: "flags only", flags: []string{"verify=2", "gpu=1"}, want: "map[gpu:1 verify:2]"},
+		{name: "env plus flags", env: "verify=2", flags: []string{"preview-target=4"}, want: "map[preview-target:4 verify:2]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveDefaultHostGroupLimits(tc.env, tc.flags)
+			if err != nil || fmt.Sprint(got) != tc.want {
+				t.Fatalf("resolveDefaultHostGroupLimits(%q, %q) = (%v, %v), want (%s, nil)", tc.env, tc.flags, got, err, tc.want)
+			}
+			if tc.want == "map[]" && got != nil {
+				t.Errorf("no entries returned a non-nil map %v; want nil (unset)", got)
+			}
+		})
+	}
+	seventeen := make([]string, 0, 17)
+	for i := range 17 {
+		seventeen = append(seventeen, fmt.Sprintf("g%02d=1", i))
+	}
+	for _, tc := range []struct {
+		name   string
+		env    string
+		flags  []string
+		naming string
+	}{
+		{name: "cross-source duplicate", env: "verify=2", flags: []string{"verify=3"}, naming: `"verify=3"`},
+		{name: "reserved capacity", env: "capacity=4", naming: `"capacity=4"`},
+		{name: "flag value 0", flags: []string{"verify=0"}, naming: `"verify=0"`},
+		{name: "env empty entry", env: "verify=2,,gpu=1", naming: `""`},
+		{name: "17 entries across sources", env: strings.Join(seventeen[:9], ","), flags: seventeen[9:], naming: "17 entries"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveDefaultHostGroupLimits(tc.env, tc.flags)
+			if err == nil || got != nil {
+				t.Fatalf("resolveDefaultHostGroupLimits(%q, %q) = (%v, %v), want a refusal", tc.env, tc.flags, got, err)
+			}
+			for _, want := range []string{"--default-host-group-limit", "FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS", tc.naming, "1..64"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("refusal %q does not name %s", err.Error(), want)
+				}
+			}
+		})
+	}
+}
+
+// TestServe_InvalidDefaultHostGroupLimitsRefusesStart pins the A6 item 2(b)
+// refusal THROUGH runServe, by flag, by environment variable and across both,
+// so dropping the call site fails even while the pure helper stays green.
+// Each case carries bootstrapAbortFlag, so with the guard gone runServe still
+// exits at the later invalid --review-resolution, but the "invalid
+// --default-host-group-limit" diagnosis is absent. Counterfactual (PR Notes):
+// resolveDefaultHostGroupLimits' error branch returning nil, nil, RED on
+// every case.
+func TestServe_InvalidDefaultHostGroupLimitsRefusesStart(t *testing.T) {
+	seventeen := make([]string, 0, 17)
+	for i := range 17 {
+		seventeen = append(seventeen, fmt.Sprintf("g%02d=1", i))
+	}
+	for _, tc := range []struct {
+		name string
+		env  string
+		args []string
+	}{
+		{name: "env capacity=4", env: "capacity=4"},
+		{name: "flag verify=0", args: []string{"-default-host-group-limit=verify=0"}},
+		{name: "env verify=2 plus flag verify=3", env: "verify=2", args: []string{"-default-host-group-limit=verify=3"}},
+		{name: "env 17 entries", env: strings.Join(seventeen, ",")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS", tc.env)
+			code, log := serveWithProfile(t, append(tc.args, bootstrapAbortFlag)...)
+			if code != exitFailure {
+				t.Fatalf("runServe exit = %d, want %d; log:\n%s", code, exitFailure, log)
+			}
+			if !strings.Contains(log, "invalid --default-host-group-limit") {
+				t.Errorf("an invalid default host group limit did not refuse start-up with its own diagnosis:\n%s", log)
+			}
+		})
+	}
+}
+
+// TestServe_ValidDefaultHostGroupLimitsBoots proves a valid list passes the
+// guard (startup reaches the later --review-resolution abort), is logged, and
+// is handed to server.Config (a source pin, as the capacity test does).
+func TestServe_ValidDefaultHostGroupLimitsBoots(t *testing.T) {
+	t.Setenv("FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS", "verify=2")
+	code, log := serveWithProfile(t, "-default-host-group-limit=preview-target=3", bootstrapAbortFlag)
+	if code != exitFailure {
+		t.Fatalf("runServe exit = %d, want %d (aborts at the invalid --review-resolution, AFTER the group-limit guard); log:\n%s", code, exitFailure, log)
+	}
+	if strings.Contains(log, "invalid --default-host-group-limit") {
+		t.Errorf("a valid default host group limit list was refused:\n%s", log)
+	}
+	if !strings.Contains(log, "review-resolution") {
+		t.Errorf("startup did not reach the later --review-resolution guard:\n%s", log)
+	}
+	if !strings.Contains(log, `"default_host_group_limits":{"preview-target":3,"verify":2}`) {
+		t.Errorf("start-up did not log the resolved default host group limits:\n%s", log)
+	}
+	src, err := os.ReadFile("serve.go")
+	if err != nil {
+		t.Fatalf("read serve.go: %v", err)
+	}
+	if !strings.Contains(string(src), "cfg.DefaultHostGroupLimits = defaultHostGroupLimitsResolved") {
+		t.Error("serve.go does not hand the resolved --default-host-group-limit list to server.Config.DefaultHostGroupLimits; the flag would be validated and then discarded")
+	}
+}
+
+// TestServe_UnsetDefaultHostGroupLimitsLogsUnset: with neither source set,
+// start-up logs the fallback as unset rather than refusing.
+func TestServe_UnsetDefaultHostGroupLimitsLogsUnset(t *testing.T) {
+	t.Setenv("FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS", "")
+	code, log := serveWithProfile(t, bootstrapAbortFlag)
+	if code != exitFailure || strings.Contains(log, "invalid --default-host-group-limit") {
+		t.Fatalf("runServe exit = %d; log:\n%s", code, log)
+	}
+	if !strings.Contains(log, `"default_host_group_limits":"unset"`) {
+		t.Errorf("start-up did not log the unset default host group limits:\n%s", log)
+	}
+}
+
 // TestServe_DispatchWatchdogWithoutLivenessRefusesToBoot pins the #2744
 // CONDITION 3 fail-closed startup refusal THROUGH runServe: enabling the
 // dispatch watchdog on a RunRepo that cannot supply the dispatch-liveness signal
