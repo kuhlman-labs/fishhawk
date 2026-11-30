@@ -20,6 +20,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/approval"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/plan"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
@@ -733,6 +734,52 @@ func TestOpenAPI_SplitFilingResumeRouteDocumented(t *testing.T) {
 	for _, field := range []string{"run_id", "stage_id", "state", "phase_count", "already_filed", "budget_seconds"} {
 		if _, ok := props[field]; !ok {
 			t.Errorf("docs/api/v0.openapi.yaml SplitFilingResumeResponse is missing %q", field)
+		}
+	}
+}
+
+// TestResumeSplitFiling_DecompositionWithSplitProposal_409 pins the #5392
+// resume refusal: the run's own approved plan carries BOTH a decomposition and
+// a split_proposal (a plan approved before the rule), so the verb refuses 409
+// plan_decomposition_with_split_proposal with the counts, before the hold
+// claim and the attribution entry: no split_filing_resume_requested row, no
+// filing (zero File requests, no work_item_filed) and a free registry. The
+// default harness over the same split plan without the decomposition resumes
+// 202 (TestResumeSplitFiling_PartialFilesOnlyMissingPhases), so the refusal is
+// this rung's doing.
+func TestResumeSplitFiling_DecompositionWithSplitProposal_409(t *testing.T) {
+	var p plan.Plan
+	if err := json.Unmarshal(splitPlanBytes(t, true), &p); err != nil {
+		t.Fatalf("decode split plan: %v", err)
+	}
+	p.Decomposition = &plan.Decomposition{
+		Rationale: "two slices",
+		SubPlans: []plan.SubPlanSummary{
+			{Title: "slice one", ScopeHint: "first half", PredictedRuntimeMinutes: 10},
+			{Title: "slice two", ScopeHint: "second half", PredictedRuntimeMinutes: 10},
+		},
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatalf("marshal plan: %v", err)
+	}
+	h := newResumeHarness(t, func(c *splitFilingConfig) { c.planOverride = raw })
+
+	eb := wantResumeRefused(t, h, h.resume(t, resumeOperatorID()), http.StatusConflict, "plan_decomposition_with_split_proposal")
+	if eb.Details["run_id"] != h.runID.String() || eb.Details["stage_id"] != h.planStage.ID.String() {
+		t.Errorf("details ids = %v/%v, want %s/%s", eb.Details["run_id"], eb.Details["stage_id"], h.runID, h.planStage.ID)
+	}
+	if eb.Details["sub_plan_count"] != float64(2) || eb.Details["split_phase_count"] != float64(len(p.SplitProposal.Phases)) {
+		t.Errorf("details counts = (%v, %v), want (2, %d)", eb.Details["sub_plan_count"], eb.Details["split_phase_count"], len(p.SplitProposal.Phases))
+	}
+	if !strings.Contains(eb.Message, "mutually exclusive") || !strings.Contains(eb.Message, "new run") {
+		t.Errorf("message = %q, want the exclusivity and the new-run remedy", eb.Message)
+	}
+	h.au.mu.Lock()
+	defer h.au.mu.Unlock()
+	for _, e := range h.au.appended {
+		if e.Category == categoryWorkItemFiled || e.Category == splitChildrenFiledCategory {
+			t.Errorf("appended %s after a refusal; the resume must file nothing", e.Category)
 		}
 	}
 }

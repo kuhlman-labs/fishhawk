@@ -2131,6 +2131,15 @@ type BudgetCheckEvidence struct {
 	// from len(SubPlans) — so the rendered verdict and the gate agree by
 	// construction even for degenerate decomposition shapes.
 	Decomposed bool
+	// CarriesSplitProposal reports whether the plan carries a split_proposal
+	// with at least one phase (#5392 QQ5), the predicate the orchestrator's
+	// fanoutIfDecomposed reads (len(SplitProposal.Phases) > 0). A split plan
+	// never carries a decomposition (the two are mutually exclusive), so an
+	// over-budget split plan's only remedy at the approval gate is
+	// --override-budget: the verdict line must never tell the reviewer that a
+	// decomposition would clear it. Set by the server's planBudgetEvidence;
+	// false (the zero value) renders the pre-#5392 lines unchanged.
+	CarriesSplitProposal bool
 	// SubPlans carries the decomposition's sub-plan summaries in
 	// sub_plans order: minutes for the verdict arithmetic, title so an
 	// oversized slice can be named in the flag line.
@@ -5309,7 +5318,9 @@ func buildPlan(t Trigger) string {
 			"exceeded the implement-stage budget without a decomposition block. " +
 			"The gate reads the LARGER of predicted_runtime_minutes and raw_predicted_runtime_minutes, so if you reported a " +
 			"pre-calibration raw estimate it is that number the gate compared, and shrinking only the calibrated value will not clear it. " +
-			"You MUST populate decomposition.sub_plans in this plan — omitting it will block approval again.\n\n")
+			"You MUST populate decomposition.sub_plans in this plan — omitting it will block approval again" +
+			" — UNLESS this plan carries a split_proposal: decomposition and split_proposal are mutually exclusive (#5392), so a split plan never adds a decomposition, and the approver acknowledges its estimate at the gate with --override-budget instead" +
+			".\n\n")
 	}
 
 	if t.PriorRejectionFeedback != nil && *t.PriorRejectionFeedback != "" {
@@ -5532,7 +5543,9 @@ func buildPlan(t Trigger) string {
 		"Stage budget (ADR-025): plan stage %d minutes, implement stage %d minutes. "+
 			"Treat overrunning the budget as a scope problem, not a runtime problem — "+
 			"if your work estimate exceeds the implement-stage budget, populate decomposition.sub_plans "+
-			"so the reviewer can split the work into multiple runs.\n\n",
+			"so the reviewer can split the work into multiple runs"+
+			" — never alongside a split_proposal, because decomposition and split_proposal are mutually exclusive (#5392)"+
+			".\n\n",
 		planMins, implMins,
 	)
 
@@ -5554,8 +5567,8 @@ func buildPlan(t Trigger) string {
 				"max_files_changed = %d. Keep scope.files AT OR UNDER %d files — a plan whose scope "+
 				"exceeds the cap will be flagged at the plan gate and is at risk of category-B failure "+
 				"in the implement stage. Treat exceeding the cap as a scope problem: narrow the change, "+
-				"or if the work genuinely cannot be done within the cap, populate decomposition.sub_plans "+
-				"to split it across multiple runs. Only if you must emit a single plan whose scope.files "+
+				"or if the work genuinely cannot be done within the cap, carry a split_proposal whose phases are each at or under the cap, so every phase ships as its own run. "+
+				"Only if you must emit a single plan whose scope.files "+
 				"exceeds %d, set over_cap:true in the plan artifact as a COURTESY self-declaration and "+
 				"flag the over-cap scope explicitly — over_cap is an advisory hint, not the thing that "+
 				"surfaces the over-cap condition (the gate detects it from your scope.files count "+
@@ -5577,6 +5590,17 @@ func buildPlan(t Trigger) string {
 				"ratifies the declaration at the plan gate. It does NOT by itself make the change landable — " +
 				"the implement stage re-checks max_files_changed against the real diff, so an approved " +
 				"irreducible over-cap plan still needs a governed cap raise.\n\n")
+		// Decomposition / split_proposal exclusivity (#5392, HH4 + HH5). The
+		// scope-cap gate counts the plan's TOP-LEVEL scope.files (plus granted
+		// additions) and never sums slices, so a decomposition cannot bring an
+		// over-cap plan under the cap; and a split_proposal suppresses the
+		// fan-out, so a plan carrying both earned the budget gate's
+		// decomposition credit and then ran whole. Rendered inside the cap block
+		// beside the irreducible paragraph, so an uncapped prompt omits it.
+		b.WriteString(
+			"decomposition and split_proposal are MUTUALLY EXCLUSIVE (#5392): a plan carrying both is refused at upload with 422 plan_decomposition_with_split_proposal, after one bounded re-plan with this message fed back, and it is also rejected by plan.Parse and refused at every plan-approval channel. " +
+				"A decomposition splits ONE run's implement stage into slices, while the scope-cap gate counts the plan's top-level scope.files plus any granted additions, so a decomposition never brings an over-cap plan under the cap: the gate does not sum slices. " +
+				"Over the cap by count means split_proposal and NO decomposition, even when the estimate exceeds the implement budget; within the cap but over the budget means decomposition and NO split_proposal.\n\n")
 	}
 
 	// Step zero (#1057): the plannability / needs-direction gate. The planner
@@ -5623,6 +5647,7 @@ func buildPlan(t Trigger) string {
 		"Populate decomposition.sub_plans if and only if your runtime estimate exceeds the implement-stage budget (%d minutes) — measured against the LARGER of predicted_runtime_minutes and raw_predicted_runtime_minutes, which is the number the budget gate reads. ",
 		implMins,
 	)
+	b.WriteString("A plan carrying a split_proposal never populates decomposition.sub_plans, whatever its estimate (the two are mutually exclusive, #5392). ")
 	b.WriteString("Do not echo the plan in your final response — only write it to the file. ")
 	b.WriteString("Do not modify source files in this stage — the implement stage that follows will execute the plan.\n")
 	b.WriteString("\n")
@@ -5913,7 +5938,8 @@ func buildPlan(t Trigger) string {
 			"Report BOTH numbers: write the CALIBRATED value to predicted_runtime_minutes (its meaning is unchanged) "+
 			"and the PRE-calibration number you started from to raw_predicted_runtime_minutes. "+
 			"The implement-budget gate evaluates the LARGER of the two, so applying this factor cannot dissolve a decomposition requirement: "+
-			"if your RAW estimate exceeds the implement-stage budget (%d minutes) you MUST populate decomposition.sub_plans, "+
+			"if your RAW estimate exceeds the implement-stage budget (%d minutes) you MUST populate decomposition.sub_plans "+
+			"— unless the plan carries a split_proposal, which never carries a decomposition — "+
 			"however far below the budget the calibrated value lands. "+
 			"Omitting raw_predicted_runtime_minutes is legal but draws a plan-gate advisory, because the gate then cannot verify calibration did not clear the budget.\n",
 			t.CalibrationHint.CalibrationRatio, implMins)
@@ -7155,8 +7181,20 @@ func writePlanGateEvidence(b *strings.Builder, ev *PlanGateEvidence) {
 		switch {
 		case bc.PredictedMinutes <= bc.ResolvedBudgetMinutes:
 			b.WriteString("- verdict: within budget\n")
+		case !bc.Decomposed && bc.CarriesSplitProposal:
+			// #5392 QQ5: a split plan never adds a decomposition, so the
+			// pre-#5392 "without decomposition or --override-budget" wording
+			// would steer the reviewer toward the refused pairing.
+			b.WriteString("- verdict: over budget (approval will be refused without --override-budget; this plan carries a split_proposal, so only --override-budget applies — a decomposition must NOT be added, because decomposition and split_proposal are mutually exclusive, #5392)\n")
 		case !bc.Decomposed:
 			b.WriteString("- verdict: over budget (approval will be refused without decomposition or --override-budget)\n")
+		case bc.CarriesSplitProposal:
+			// Over budget, decomposed AND split (#5392): the pairing is
+			// refused at approval before the budget gate (no override), so
+			// the decomposition-credit "gate satisfied" wording below would
+			// be false. Reachable only on a re-review of a plan stored before
+			// the upload refusal.
+			b.WriteString("- verdict: over budget, and the plan carries BOTH a decomposition and a split_proposal — approval will be refused with plan_decomposition_with_split_proposal (#5392, no override); the remedy is a re-plan carrying exactly one of the two\n")
 		default:
 			// Over budget with a decomposition: checkPlanBudget is satisfied
 			// by the decomposition's presence alone (#1029), so the refusal

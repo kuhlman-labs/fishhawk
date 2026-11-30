@@ -2631,10 +2631,24 @@ type approvalResult struct {
 //     any terminal state — plan_reviewed / plan_review_failed /
 //     plan_review_skipped. details carry configured_agents +
 //     landed_terminal)
+//   - 422 plan_decomposition_with_split_proposal (#5392: the plan carries
+//     BOTH a decomposition and a split_proposal, which are mutually
+//     exclusive. Checked before remove_scope_files, the scope-cap and the
+//     budget gates, so no trim and no --override-budget / --override-scope-cap
+//     clears it; there is no override. details carry stage_id,
+//     sub_plan_count, split_phase_count. Pre-insert: reject and re-plan with
+//     exactly one of the two)
+//   - 409 / 500 / 503 plan_exclusivity_unverifiable (#5392: the exclusivity
+//     check could not verify the plan under approval and fails closed;
+//     details.reason is no_plan_artifact (409), artifact_read_failed or
+//     plan_artifact_undecodable (500), or artifact_store_unconfigured (503).
+//     Nothing is recorded; ship or repair the plan artifact, then retry)
 //   - 422 plan_violates_budget (plan predicted runtime exceeds the
-//     implement-stage budget; decompose or --override-budget. #986:
-//     refused PRE-insert — no approval row is recorded, so the same
-//     subject's retry with the override flows normally)
+//     implement-stage budget; decompose or --override-budget. A plan
+//     carrying a split_proposal uses --override-budget only and never adds
+//     a decomposition (#5392). #986: refused PRE-insert — no approval row
+//     is recorded, so the same subject's retry with the override flows
+//     normally)
 //   - 422 plan_violates_scope_cap (#983: effective scope.files — plan
 //     scope plus add_scope_files — exceeds the implement stage's
 //     max_files_changed; re-scope the plan or include

@@ -1,10 +1,17 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"reflect"
+	"strings"
 	"testing"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/plan"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/plan/planfixture"
@@ -680,4 +687,195 @@ func TestStrictestAgentInstructionPolicy(t *testing.T) {
 			}
 		})
 	}
+}
+
+// --- Advisory-sweep skip notes (#5392 HH6 / PP2) ---
+
+// sharedFileDecompositionBody returns a SCHEMA-valid but Parse-INVALID plan
+// body: its two decomposition slices both scope one file, which
+// checkCrossSliceSharedFiles rejects inside plan.Parse but plan.Validate (the
+// only check handleShipPlan runs before the sweeps) admits. It is the shape of
+// TestShipPlan_ReviewParseFailure_EmitsPlanReviewFailed. A plan carrying both a
+// decomposition and a split_proposal no longer reaches the sweeps (the upload
+// refuses it first), so the skip notes are decided on this shape.
+func sharedFileDecompositionBody(t *testing.T) []byte {
+	t.Helper()
+	const shared = "backend/internal/server/server.go"
+	m := planfixture.Valid(func(m map[string]any) {
+		m["decomposition"] = map[string]any{
+			"rationale": "split by layer",
+			"sub_plans": []any{
+				map[string]any{
+					"title":      "slice 1",
+					"scope_hint": "first",
+					"scope": map[string]any{"files": []any{
+						map[string]any{"path": shared, "operation": "modify"},
+						map[string]any{"path": "backend/internal/server/a.go", "operation": "modify"},
+					}},
+					"predicted_runtime_minutes":    10,
+					"predicted_runtime_confidence": "medium",
+				},
+				map[string]any{
+					"title":      "slice 2",
+					"scope_hint": "second",
+					"scope": map[string]any{"files": []any{
+						map[string]any{"path": shared, "operation": "modify"},
+						map[string]any{"path": "backend/internal/server/b.go", "operation": "modify"},
+					}},
+					"predicted_runtime_minutes":    10,
+					"predicted_runtime_confidence": "medium",
+				},
+			},
+		}
+	})
+	body, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.Validate(body); err != nil {
+		t.Fatalf("fixture must be schema-valid: %v", err)
+	}
+	if _, err := plan.Parse(body); err == nil {
+		t.Fatal("fixture must be Parse-invalid so the sweep's parse branch is its only exit")
+	}
+	return body
+}
+
+// assertSweepSkippedNote asserts au holds exactly one
+// plan_advisory_sweep_skipped row, for sweep, carrying skipped=parse_error and
+// the shared-file Parse failure, and NO row of the sweep's own category.
+func assertSweepSkippedNote(t *testing.T, au *auditFake, sweep, ownCategory string) {
+	t.Helper()
+	notes := auditPayloadsByCategory(t, au, categoryPlanAdvisorySweepSkipped)
+	if len(notes) != 1 {
+		t.Fatalf("plan_advisory_sweep_skipped rows = %d, want 1", len(notes))
+	}
+	n := notes[0]
+	if n["sweep"] != sweep {
+		t.Errorf("sweep = %v, want %s", n["sweep"], sweep)
+	}
+	if n["skipped"] != "parse_error" {
+		t.Errorf("skipped = %v, want parse_error", n["skipped"])
+	}
+	if e, _ := n["error"].(string); !strings.Contains(e, "scoped by multiple slices") {
+		t.Errorf("error = %q, want the Parse failure", e)
+	}
+	if got := len(auditPayloadsByCategory(t, au, ownCategory)); got != 0 {
+		t.Errorf("%s rows = %d, want 0: a skipped sweep writes no row of its own category", ownCategory, got)
+	}
+}
+
+// TestRunScopePrecheck_ParseError_RecordsSkippedNote: with implement
+// constraints resolvable, plan.Parse is the precheck's only exit, and it
+// records the scope_precheck skip note and returns nil (fail-open).
+func TestRunScopePrecheck_ParseError_RecordsSkippedNote(t *testing.T) {
+	s, au, runRow := newScopePrecheckServer(t, specImplementPathConstraints)
+	if got := s.runScopePrecheck(context.Background(), runRow.ID, uuid.New(), sharedFileDecompositionBody(t)); got != nil {
+		t.Fatalf("runScopePrecheck = %+v, want nil on a parse failure", got)
+	}
+	assertSweepSkippedNote(t, au, advisorySweepScopePrecheck, categoryPlanScopePrecheck)
+}
+
+// TestRunSurfaceSweep_ParseError_RecordsSkippedNote: on a resolvable run the
+// surface sweep reaches plan.Parse, records the surface_sweep skip note and
+// returns nil.
+func TestRunSurfaceSweep_ParseError_RecordsSkippedNote(t *testing.T) {
+	s, au, runRow := newScopePrecheckServer(t, specImplementPathConstraints)
+	if got := s.runSurfaceSweep(context.Background(), runRow.ID, uuid.New(), sharedFileDecompositionBody(t)); got != nil {
+		t.Fatalf("runSurfaceSweep = %+v, want nil on a parse failure", got)
+	}
+	assertSweepSkippedNote(t, au, advisorySweepSurfaceSweep, categoryPlanSurfaceSweep)
+}
+
+// TestRunTestSweep_ParseError_RecordsSkippedNote: with a GitHub client and an
+// installation id wired, the test sweep reaches plan.Parse, records the
+// test_sweep skip note and returns nil.
+func TestRunTestSweep_ParseError_RecordsSkippedNote(t *testing.T) {
+	s, au, runID := newTestSweepServer(t, &contentsFake{dirs: map[string][]string{}})
+	if got := s.runTestSweep(context.Background(), runID, uuid.New(), sharedFileDecompositionBody(t)); got != nil {
+		t.Fatalf("runTestSweep = %+v, want nil on a parse failure", got)
+	}
+	assertSweepSkippedNote(t, au, advisorySweepTestSweep, categoryPlanTestSweep)
+}
+
+// TestRunScopeRegression_ParseError_RecordsSkippedNote: with a non-nil base
+// (a revise pass) and an AuditRepo, the regression sweep reaches plan.Parse,
+// records the scope_regression skip note and returns nil.
+func TestRunScopeRegression_ParseError_RecordsSkippedNote(t *testing.T) {
+	s, au, runRow := newScopePrecheckServer(t, specImplementPathConstraints)
+	base := &plan.Plan{Scope: plan.Scope{Files: []plan.ScopeFile{{Path: "backend/internal/server/a.go", Operation: plan.FileOpModify}}}}
+	if got := s.runScopeRegression(context.Background(), runRow.ID, uuid.New(), base, sharedFileDecompositionBody(t)); got != nil {
+		t.Fatalf("runScopeRegression = %+v, want nil on a parse failure", got)
+	}
+	assertSweepSkippedNote(t, au, advisorySweepScopeRegression, categoryPlanScopeRegression)
+}
+
+// TestRecordAdvisorySweepSkipped_PayloadShape pins the skip note's payload
+// (sweep, skipped, error; actor system; the run and stage), the 1024-byte
+// truncation on a rune boundary, and the append-failure WARN path (logged,
+// never a panic or a block).
+func TestRecordAdvisorySweepSkipped_PayloadShape(t *testing.T) {
+	t.Run("payload and actor", func(t *testing.T) {
+		au := newAuditFake()
+		s := New(Config{Addr: "127.0.0.1:0", AuditRepo: au})
+		runID, stageID := uuid.New(), uuid.New()
+		s.recordAdvisorySweepSkipped(context.Background(), runID, stageID, advisorySweepTestSweep, errors.New("plan: semantic: boom"))
+		if len(au.appended) != 1 {
+			t.Fatalf("rows = %d, want 1", len(au.appended))
+		}
+		e := au.appended[0]
+		if e.Category != categoryPlanAdvisorySweepSkipped || e.RunID != runID || e.StageID == nil || *e.StageID != stageID {
+			t.Errorf("row = %s run %s stage %v, want %s on %s/%s", e.Category, e.RunID, e.StageID, categoryPlanAdvisorySweepSkipped, runID, stageID)
+		}
+		if e.ActorKind == nil || *e.ActorKind != "system" {
+			t.Errorf("actor = %v, want system", e.ActorKind)
+		}
+		var p map[string]any
+		if err := json.Unmarshal(e.Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]any{"sweep": advisorySweepTestSweep, "skipped": "parse_error", "error": "plan: semantic: boom"}
+		if !reflect.DeepEqual(p, want) {
+			t.Errorf("payload = %v, want %v", p, want)
+		}
+	})
+
+	t.Run("error truncated to 1024 bytes on a rune boundary", func(t *testing.T) {
+		au := newAuditFake()
+		s := New(Config{Addr: "127.0.0.1:0", AuditRepo: au})
+		// 1023 ASCII bytes then a 3-byte rune straddling the 1024 cap.
+		long := strings.Repeat("a", maxAdvisorySweepSkipErrorBytes-1) + "€" + strings.Repeat("b", 100)
+		s.recordAdvisorySweepSkipped(context.Background(), uuid.New(), uuid.New(), advisorySweepScopePrecheck, errors.New(long))
+		var p map[string]any
+		if err := json.Unmarshal(au.appended[0].Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		got, _ := p["error"].(string)
+		if len(got) > maxAdvisorySweepSkipErrorBytes {
+			t.Errorf("error length = %d, want <= %d", len(got), maxAdvisorySweepSkipErrorBytes)
+		}
+		if got != strings.Repeat("a", maxAdvisorySweepSkipErrorBytes-1) {
+			t.Errorf("error not cut back to the rune boundary: len %d, valid=%v", len(got), utf8.ValidString(got))
+		}
+	})
+
+	t.Run("append failure WARN-logs and continues", func(t *testing.T) {
+		au := newAuditFake()
+		au.appendErrCategory = categoryPlanAdvisorySweepSkipped
+		var logBuf bytes.Buffer
+		s := New(Config{Addr: "127.0.0.1:0", AuditRepo: au, Logger: slog.New(slog.NewTextHandler(&logBuf, nil))})
+		s.recordAdvisorySweepSkipped(context.Background(), uuid.New(), uuid.New(), advisorySweepSurfaceSweep, errors.New("boom"))
+		if len(au.appended) != 0 {
+			t.Errorf("rows = %d, want 0 on an append failure", len(au.appended))
+		}
+		out := logBuf.String()
+		if !strings.Contains(out, "level=WARN") || !strings.Contains(out, "advisory sweep: append skipped note failed") || !strings.Contains(out, "sweep=surface_sweep") {
+			t.Errorf("log = %q, want a WARN naming the sweep", out)
+		}
+	})
+
+	t.Run("nil AuditRepo writes nothing", func(t *testing.T) {
+		s := New(Config{Addr: "127.0.0.1:0"})
+		s.recordAdvisorySweepSkipped(context.Background(), uuid.New(), uuid.New(), advisorySweepScopeRegression, errors.New("boom"))
+	})
 }

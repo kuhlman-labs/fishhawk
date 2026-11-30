@@ -22,13 +22,15 @@ import (
 )
 
 // CategoryApprovalCommentRefused is the audit category emitted when the
-// issue-comment approval channel refuses a comment before Submit. Two reasons
+// issue-comment approval channel refuses a comment before Submit. Three reasons
 // share it, named by the payload's `reason`: `over_cap_approve_comment` (#2583's
-// over-cap approve refusal, made observable by E67.24 / #2621) and
+// over-cap approve refusal, made observable by E67.24 / #2621),
 // `comment_channel_refused` (ADR-123 D4 / #4755: the channel itself refused,
 // with a `cause` — a workflow-v2 gate, a v0/v1 approval gate not on the legacy
 // `approvers` path (#5300), or a gate whose approval rules could not be
-// verified). It exists for the
+// verified) and `plan_exclusivity` (#5392: a plan-stage approve of a plan
+// carrying both a decomposition and a split_proposal, or of a plan the check
+// could not verify, with the verdict reason as `cause`). It exists for the
 // SILENT branch above all: a reply-comment ("+1") refusal deliberately posts no
 // reply, so without this entry an operator's approval evaporated with no reply,
 // no approval row, and no trace anywhere. The entry is written on the non-silent
@@ -47,9 +49,10 @@ const CategoryApprovalCommentRefused = "approval_comment_refused"
 // #4755 refusal on every workflow-v2 gate (approve and reject), on every
 // v0/v1 approval gate not on the legacy `approvers` path (#5300), and on any
 // gate whose approval rules cannot be verified, then the legacy v0/v1
-// `approvers` role check; (3) the over-cap comment refusal; (4) Submit,
-// advance, orchestrator dispatch. The result is addressed in the issue
-// conversation rather than an HTTP response.
+// `approvers` role check; (3) the over-cap comment refusal; (4) the #5392
+// decomposition / split_proposal exclusivity refusal of a plan-stage approve
+// (fail-closed); (5) Submit, advance, orchestrator dispatch. The result is
+// addressed in the issue conversation rather than an HTTP response.
 //
 // The handler is intentionally conservative on errors: every path
 // posts a reply comment so the reviewer always sees what happened,
@@ -196,6 +199,29 @@ func (s *Server) HandleApprovalCommand(ctx context.Context, p webhook.ApprovalCo
 			s.replyApproval(ctx, p, msg)
 		}
 		return nil
+	}
+
+	// Decomposition / split_proposal exclusivity refusal (#5392): the SAME
+	// classifier the HTTP approve route, the auto-drive may_approve arm and the
+	// split-filing resume verb use. An approve of a plan stage whose plan
+	// carries BOTH fields, or whose plan cannot be verified (fail-closed), is
+	// refused BEFORE captureDelegationShadow and Submit, so it records no
+	// approval row, no shadow and no transition. A reject is never refused: it
+	// is the remedy. The refusal is recorded as an approval_comment_refused
+	// breadcrumb on both channels (E67.24), with reason plan_exclusivity and
+	// the verdict reason as cause; a carries-both verdict also appends the
+	// plan_decomposition_with_split_proposal row with channel issue_comment.
+	// The reply-comment channel stays silent.
+	if decision == approval.DecisionApprove {
+		if v := s.planDecompositionSplitExclusivity(ctx, stage); v.refused {
+			s.appendPlanExclusivityRefusedRow(ctx, stage, v, "issue_comment")
+			s.writeApprovalCommentRefusedAudit(ctx, stage, subject, decision, p.Source, silent,
+				approvalCommentRefusedReasonPlanExclusivity, planExclusivityRefusalExtra(v))
+			if !silent {
+				s.replyApproval(ctx, p, planExclusivityRefusedReply(v, subject))
+			}
+			return nil
+		}
 	}
 
 	var commentPtr *string
@@ -498,6 +524,35 @@ const approvalCommentRefusedReasonChannel = "comment_channel_refused"
 // approvalCommentRefusedReasonOverCap is the approval_comment_refused payload
 // `reason` for the over-cap approve-comment refusal (#2583 / E67.24 / #2621).
 const approvalCommentRefusedReasonOverCap = "over_cap_approve_comment"
+
+// approvalCommentRefusedReasonPlanExclusivity is the approval_comment_refused
+// payload `reason` for the #5392 decomposition / split_proposal exclusivity
+// refusal of a plan-stage approve. The payload's `cause` is the classifier's
+// verdict reason: carries_both, or a fail-closed mode
+// (artifact_store_unconfigured, artifact_read_failed,
+// plan_artifact_undecodable, no_plan_artifact).
+const approvalCommentRefusedReasonPlanExclusivity = "plan_exclusivity"
+
+// planExclusivityRefusalExtra is the approval_comment_refused payload extension
+// for a #5392 exclusivity refusal: the verdict reason as `cause`, plus the
+// counts on a carries-both verdict. The underlying error is never recorded.
+func planExclusivityRefusalExtra(v planExclusivityVerdict) map[string]any {
+	extra := map[string]any{"cause": v.reason}
+	if v.carriesBoth() {
+		extra["sub_plan_count"] = v.subPlans
+		extra["split_phase_count"] = v.phases
+	}
+	return extra
+}
+
+// planExclusivityRefusedReply renders the slash-channel reply for a #5392
+// exclusivity refusal, naming the remedy.
+func planExclusivityRefusedReply(v planExclusivityVerdict, subject string) string {
+	if v.carriesBoth() {
+		return fmt.Sprintf("Cannot approve: this plan carries both a decomposition (%d sub-plans) and a split_proposal (%d phases), which are mutually exclusive (#5392). There is no override. Nothing was recorded; the stage is still awaiting approval. Reject the plan and re-plan with exactly one of the two. (Caller: @%s)", v.subPlans, v.phases, subject)
+	}
+	return fmt.Sprintf("Cannot approve: Fishhawk could not verify that this plan carries at most one of a decomposition and a split_proposal (`%s`, #5392), so nothing was recorded; the stage is still awaiting approval. Ship or repair the plan artifact, then approve again. (Caller: @%s)", v.reason, subject)
+}
 
 // The channel-refusal causes (ADR-123 D4 / #4755), recorded as the
 // approval_comment_refused payload's `cause` and named in the refusal reply.

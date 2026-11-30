@@ -16,6 +16,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/approval"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/budget"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/decisionindex"
@@ -792,6 +793,19 @@ func (s *Server) handleSubmitApproval(w http.ResponseWriter, r *http.Request) {
 	}
 	if decision == approval.DecisionApprove && stage.Type == run.StageTypePlan {
 		if !s.checkPlanReviewSettled(w, r, stage) {
+			return
+		}
+		// Decomposition / split_proposal exclusivity gate (#5392): refuse a
+		// plan carrying BOTH, and fail closed when the plan cannot be read.
+		// Placed FIRST among the plan gates after review-settled because it is
+		// categorical (no override) and must precede every override-able gate.
+		// PRE-Submit for the ADR-036 reason its siblings share: a refused
+		// approve inserts no row. Before checkRemoveScopeFiles so a
+		// remove_scope_files trim cannot launder the shape past the cap gate,
+		// and before checkPlanBudget so the budget gate's decomposition credit
+		// is granted only to a decomposition that WILL fan out (fan-out is
+		// skipped for a plan carrying a split_proposal).
+		if !s.checkPlanDecompositionSplitExclusive(w, r, stage) {
 			return
 		}
 		// Gate-time scope removal (#1726): validate the remove_scope_files
@@ -3369,7 +3383,15 @@ func resolveSpecStageForRun(runRow *run.Run, stageType run.StageType) (spec.Work
 // spec-resolved floor.
 //
 // When ArtifactRepo is nil or no plan is found (race / manual run),
-// the check is skipped and the approval proceeds.
+// the check is skipped and the approval proceeds. On the HTTP approve route
+// those cases never reach this gate: checkPlanDecompositionSplitExclusive
+// runs first and fails closed on them (#5392).
+//
+// A plan reaching this gate never carries BOTH a decomposition and a
+// split_proposal (#5392): checkPlanDecompositionSplitExclusive refuses that
+// shape first, so the decomposition credit below is granted only to a
+// decomposition that will fan out. A split plan over budget is therefore
+// cleared only by --override-budget.
 func (s *Server) checkPlanBudget(w http.ResponseWriter, r *http.Request, stage *run.Stage, comment string) bool {
 	if s.cfg.ArtifactRepo == nil {
 		return true
@@ -3450,7 +3472,9 @@ func (s *Server) checkPlanBudget(w http.ResponseWriter, r *http.Request, stage *
 		return true
 	}
 
-	// Over budget: decomposition satisfies the gate without override.
+	// Over budget: decomposition satisfies the gate without override. Such a
+	// decomposition never rides alongside a split_proposal: the exclusivity
+	// gate refused that shape before this one (#5392), so it will fan out.
 	if approvedPlan.Decomposition != nil {
 		return true
 	}
@@ -3509,7 +3533,7 @@ func (s *Server) checkPlanBudget(w http.ResponseWriter, r *http.Request, stage *
 	}
 
 	s.writeError(w, r, http.StatusUnprocessableEntity, "plan_violates_budget",
-		"plan runtime estimate exceeds the resolved implement-stage budget; the gate reads max(predicted_runtime_minutes, raw_predicted_runtime_minutes) — add decomposition.sub_plans or include --override-budget in the comment",
+		"plan runtime estimate exceeds the resolved implement-stage budget; the gate reads max(predicted_runtime_minutes, raw_predicted_runtime_minutes) — add decomposition.sub_plans or include --override-budget in the comment. A plan carrying a split_proposal must use --override-budget and never add a decomposition: the two are mutually exclusive (#5392)",
 		map[string]any{
 			"stage_id":               stage.ID.String(),
 			"predicted_minutes":      approvedPlan.PredictedRuntimeMinutes,
@@ -3530,7 +3554,9 @@ func (s *Server) checkPlanBudget(w http.ResponseWriter, r *http.Request, stage *
 // unreachable here BY CONSTRUCTION and is deliberately not enumerated: the
 // three returns below are the complete set of outcomes a crossing entry can
 // carry. The precedence mirrors checkPlanBudget's own short-circuit order
-// (decomposition, then --override-budget, then refusal).
+// (decomposition, then --override-budget, then refusal). As there, a plan
+// reaching this point never carries both a decomposition and a split_proposal
+// (#5392), so decomposition_satisfied always names a plan that fans out.
 func planBudgetOutcome(p *plan.Plan, comment string) string {
 	if p.Decomposition != nil {
 		return "decomposition_satisfied"
@@ -5294,6 +5320,206 @@ func (s *Server) checkPlanReviewSettled(w http.ResponseWriter, r *http.Request, 
 	return false
 }
 
+// planExclusivityVerdict is the transport-neutral outcome of the #5392
+// decomposition / split_proposal exclusivity check, shared by every
+// plan-approval channel: the HTTP approve route (checkPlanDecompositionSplitExclusive
+// below), the issue-comment channel (HandleApprovalCommand), the auto-drive
+// may_approve arm (planExclusivityAutoDriveHold) and the split-filing resume
+// verb. refused=false means the approval may proceed.
+//
+// A refusal is one of two shapes, told apart by code:
+//   - code plan_decomposition_with_split_proposal (status 422): the stage's
+//     newest standard_v1 plan carries BOTH a non-empty decomposition and a
+//     non-empty split_proposal. subPlans and phases carry the counts.
+//   - code plan_exclusivity_unverifiable (status 503/500/409): the check
+//     could not establish that the plan carries at most one of the two, so it
+//     FAILS CLOSED. reason names the mode (artifact_store_unconfigured,
+//     artifact_read_failed, plan_artifact_undecodable, no_plan_artifact) and
+//     err carries the underlying error, if any, for the log only.
+type planExclusivityVerdict struct {
+	refused  bool
+	status   int
+	code     string
+	reason   string
+	subPlans int
+	phases   int
+	err      error
+}
+
+// carriesBoth reports whether the verdict is the categorical carries-both
+// refusal (as opposed to a fail-closed unverifiable one).
+func (v planExclusivityVerdict) carriesBoth() bool {
+	return v.refused && v.code == planDecompositionWithSplitProposalCode
+}
+
+const (
+	// planDecompositionWithSplitProposalCode is the error code and the audit
+	// category of the #5392 carries-both refusal.
+	planDecompositionWithSplitProposalCode = "plan_decomposition_with_split_proposal"
+	// planExclusivityUnverifiableCode is the error code of the fail-closed
+	// refusal: the exclusivity check could not read or decode the plan.
+	planExclusivityUnverifiableCode = "plan_exclusivity_unverifiable"
+	// planExclusivityCarriesBothReason is the verdict reason of the
+	// carries-both refusal (the issue-comment channel's breadcrumb cause).
+	planExclusivityCarriesBothReason = "carries_both"
+)
+
+// planDecompositionSplitExclusivity classifies a plan-stage approval against
+// the #5392 rule that a plan carries a decomposition OR a split_proposal,
+// never both. plan.Parse rejects the pairing and the plan upload refuses it,
+// but a plan stored or approved before that rule still exists, and every
+// approved-plan loader decodes with json.Unmarshal rather than plan.Parse, so
+// this check is the binding layer at approval time.
+//
+// It FAILS CLOSED: an approval this check cannot clear is refused, never
+// admitted, because the budget gate's decomposition credit (checkPlanBudget)
+// and the scope-cap trim channel would otherwise admit the very shape the rule
+// exists to stop. The rules, in order:
+//   - a nil stage or a non-plan stage passes (the rule is plan-only);
+//   - no ArtifactRepo → 503, reason artifact_store_unconfigured;
+//   - ArtifactRepo.ListForStage error → 500, reason artifact_read_failed;
+//   - the NEWEST standard_v1 KindPlan artifact (the gatedPlanArtifact pick
+//     rule) is decoded: a decode error → 500, reason
+//     plan_artifact_undecodable; Plan.CarriesDecompositionAndSplit → 422
+//     plan_decomposition_with_split_proposal with the counts; otherwise pass;
+//   - with no standard_v1 plan, a grooming, upkeep or comms report artifact
+//     passes, because report stages cannot carry either field;
+//   - with no standard_v1 plan, a HUMAN-executed plan stage
+//     (ExecutorKind human) passes: the orchestrator walks it to
+//     awaiting_approval with no runner, so it has no channel to ship a plan
+//     artifact, and with no plan there is no decomposition to credit and no
+//     split_proposal to file. A plan stored on such a stage is still
+//     classified first (above);
+//   - otherwise → 409, reason no_plan_artifact.
+//
+// It writes nothing: each channel records its own refusal.
+func (s *Server) planDecompositionSplitExclusivity(ctx context.Context, stage *run.Stage) planExclusivityVerdict {
+	if stage == nil || stage.Type != run.StageTypePlan {
+		return planExclusivityVerdict{}
+	}
+	unverifiable := func(status int, reason string, err error) planExclusivityVerdict {
+		return planExclusivityVerdict{refused: true, status: status, code: planExclusivityUnverifiableCode, reason: reason, err: err}
+	}
+	if s.cfg.ArtifactRepo == nil {
+		return unverifiable(http.StatusServiceUnavailable, "artifact_store_unconfigured", nil)
+	}
+	arts, err := s.cfg.ArtifactRepo.ListForStage(ctx, stage.ID)
+	if err != nil {
+		return unverifiable(http.StatusInternalServerError, "artifact_read_failed", err)
+	}
+	// The pick rule mirrors gatedPlanArtifact (autodrive.go): the newest
+	// standard_v1 KindPlan artifact is the plan under approval.
+	var picked *artifact.Artifact
+	report := false
+	for _, a := range arts {
+		switch a.Kind {
+		case artifact.KindGroomingReport, artifact.KindUpkeepReport, artifact.KindCommsReport:
+			report = true
+		case artifact.KindPlan:
+			if a.SchemaVersion == nil || *a.SchemaVersion != "standard_v1" {
+				continue
+			}
+			if picked == nil || a.CreatedAt.After(picked.CreatedAt) {
+				picked = a
+			}
+		}
+	}
+	if picked == nil {
+		if report || stage.ExecutorKind == run.ExecutorHuman {
+			return planExclusivityVerdict{}
+		}
+		return unverifiable(http.StatusConflict, "no_plan_artifact", nil)
+	}
+	var p plan.Plan
+	if err := json.Unmarshal(picked.Content, &p); err != nil {
+		return unverifiable(http.StatusInternalServerError, "plan_artifact_undecodable", err)
+	}
+	if !p.CarriesDecompositionAndSplit() {
+		return planExclusivityVerdict{}
+	}
+	return planExclusivityVerdict{
+		refused:  true,
+		status:   http.StatusUnprocessableEntity,
+		code:     planDecompositionWithSplitProposalCode,
+		reason:   planExclusivityCarriesBothReason,
+		subPlans: len(p.Decomposition.SubPlans),
+		phases:   len(p.SplitProposal.Phases),
+	}
+}
+
+// appendPlanExclusivityRefusedRow appends the chained
+// plan_decomposition_with_split_proposal audit row for a carries-both verdict
+// on the given approval channel ("api" or "issue_comment"; the plan upload
+// writes its own row with channel plan_upload). Best-effort: an append
+// failure is logged and never changes the refusal. A fail-closed
+// (unverifiable) verdict writes no row (#5392 HH2).
+func (s *Server) appendPlanExclusivityRefusedRow(ctx context.Context, stage *run.Stage, v planExclusivityVerdict, channel string) {
+	if s.cfg.AuditRepo == nil || !v.carriesBoth() {
+		return
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"stage_id":          stage.ID.String(),
+		"sub_plan_count":    v.subPlans,
+		"split_phase_count": v.phases,
+		"channel":           channel,
+	})
+	systemKind := audit.ActorKind("system")
+	if _, err := s.cfg.AuditRepo.AppendChained(ctx, audit.ChainAppendParams{
+		RunID:     stage.RunID,
+		StageID:   &stage.ID,
+		Timestamp: time.Now().UTC(),
+		Category:  "plan_decomposition_with_split_proposal",
+		ActorKind: &systemKind,
+		Payload:   payload,
+	}); err != nil {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "audit append failed for plan_decomposition_with_split_proposal",
+			slog.String("run_id", stage.RunID.String()),
+			slog.String("stage_id", stage.ID.String()),
+			slog.String("channel", channel),
+			slog.String("error", err.Error()),
+		)
+	}
+}
+
+// checkPlanDecompositionSplitExclusive is the HTTP approve route's wrapper
+// over planDecompositionSplitExclusivity (#5392). Returns true to proceed;
+// writes the refusal and returns false otherwise.
+//
+// A carries-both verdict appends a plan_decomposition_with_split_proposal row
+// with channel "api" and writes 422 with the counts. It has NO override: the
+// remedy is to reject the plan and re-plan with exactly one of the two. A
+// fail-closed verdict writes the named status with code
+// plan_exclusivity_unverifiable and details {stage_id, reason}, and records
+// NOTHING (no approval row, no transition, no audit row).
+func (s *Server) checkPlanDecompositionSplitExclusive(w http.ResponseWriter, r *http.Request, stage *run.Stage) bool {
+	v := s.planDecompositionSplitExclusivity(r.Context(), stage)
+	if !v.refused {
+		return true
+	}
+	if v.carriesBoth() {
+		s.appendPlanExclusivityRefusedRow(r.Context(), stage, v, "api")
+		s.writeError(w, r, v.status, v.code,
+			"the plan carries both a decomposition and a split_proposal, which are mutually exclusive (#5392): a decomposition fans one run's implement stage out into slices, while a split_proposal files each phase as its own issue and skips fan-out. There is no override; reject the plan and re-plan with exactly one of the two",
+			map[string]any{
+				"stage_id":          stage.ID.String(),
+				"sub_plan_count":    v.subPlans,
+				"split_phase_count": v.phases,
+			})
+		return false
+	}
+	details := map[string]any{
+		"stage_id": stage.ID.String(),
+		"reason":   v.reason,
+	}
+	if v.err != nil {
+		details[internalCauseKey] = v.err.Error()
+	}
+	s.writeError(w, r, v.status, v.code,
+		"the decomposition / split_proposal exclusivity check (#5392) could not verify the plan under approval, so the approval is refused (fail-closed); ship or repair the plan artifact, or restore the artifact store, and retry",
+		details)
+	return false
+}
+
 // planReviewBackstop computes the hard max-wait bound for the plan-review
 // completion gate (ADR-036). It is ReviewBudget.Cap (the #747 worst-case
 // per-invocation ceiling) multiplied by the configured agent count, because
@@ -5495,7 +5721,10 @@ const delegatedArchitecturalDecisionNextStep = "read the declaration on the plan
 // a non-plan stage, a stage with no standard_v1 plan artifact, a plan without
 // a Declared() declaration, and an unwired ArtifactRepo — the #5265 arm's
 // nil-store convention, kept deliberately so both arms share one predicate
-// (production always wires ArtifactRepo).
+// (production always wires ArtifactRepo). On this REST arm an unwired store
+// is then refused 503 plan_exclusivity_unverifiable by the later #5392
+// exclusivity gate (checkPlanDecompositionSplitExclusive), so the not-held
+// result admits nothing on its own.
 //
 // Called only for delegated submissions, after checkDelegation and before
 // Submit, so a refusal writes no approval row. The message and details never
