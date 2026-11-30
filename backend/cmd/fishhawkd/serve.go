@@ -2764,6 +2764,9 @@ func runServe(args []string, logSink io.Writer) int {
 			return exitFailure
 		}
 		cfg.AuditRepo = auditRepo
+		// The ADR-151 D3 / #5716 repository audit feed behind the watch
+		// events read. Pinned by TestServeGo_WiresWatchEventsAuditFeed.
+		cfg.AuditFeed = audit.NewRepositoryFeedReader(pool)
 		// The E75.6 / #3734 digest reads (GET /v0/digest, POST
 		// /v0/digest/mark-read): the watermark + chain store and the same
 		// decision_index store newAuditRepository projects into.
