@@ -158,6 +158,65 @@ class WorkflowContracts(unittest.TestCase):
         names = [s.get("name", "") for s in job["steps"]]
         self.assertLess(names.index("Every leg delivered profiles"), names.index(gate["name"]))
 
+    # ADR-157 (#5826): the leaf jobs a forge-check declaration may credit. A
+    # declaration names them by check-run name, so a rename here strands it.
+    CREDITED_LEAF_JOBS = {
+        "repository-checks": "Repository validation",
+        "go-test": "Go (test ${{ matrix.leg }})",
+        "go-coverage": "Go (coverage gate)",
+        "ts": "TypeScript (lint + build + test)",
+    }
+    HEAD_REF = "${{ github.event.pull_request.head.sha }}"
+
+    def test_credited_leaf_jobs_check_out_the_pull_request_head(self):
+        jobs = CI["jobs"]
+        for job_id, name in self.CREDITED_LEAF_JOBS.items():
+            with self.subTest(job=job_id):
+                self.assertEqual(jobs[job_id]["name"], name,
+                                 "a credited leaf job was renamed: update the ADR-157 declaration with it")
+                self.assertIn(job_id, jobs["ci-pass"]["needs"])
+                checkouts = [s for s in jobs[job_id]["steps"]
+                             if s.get("uses", "").startswith("actions/checkout@")]
+                self.assertEqual(len(checkouts), 1)
+                self.assertEqual(checkouts[0].get("with", {}).get("ref"), self.HEAD_REF,
+                                 "ADR-157 head_checkout: a credited job must test the PR head SHA")
+        # Every other job keeps the default checkout (the merge ref on PRs).
+        for job_id, job in jobs.items():
+            if job_id in self.CREDITED_LEAF_JOBS:
+                continue
+            for step in job.get("steps", []):
+                if step.get("uses", "").startswith("actions/checkout@"):
+                    self.assertNotIn("ref", step.get("with", {}), job_id)
+
+    def test_no_pull_request_job_can_write_check_runs(self):
+        # ADR-157 D3 attestation: no job that runs PR-controlled code holds a
+        # credential that can create or update a check run. GitHub Actions'
+        # token can only do so with checks: or statuses: write.
+        self.assertEqual(CI["permissions"], {"contents": "read"})
+        pr_workflows = set()
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            data = workflow(path.name)
+            on = data.get("on", {})
+            events = {on} if isinstance(on, str) else set(on)
+            self.assertNotIn("pull_request_target", events, path.name)
+            if "pull_request" in events:
+                pr_workflows.add(path.name)
+            for scope in [data, *data.get("jobs", {}).values()]:
+                perms = scope.get("permissions", {})
+                self.assertNotIn(perms, ("write-all",), path.name)
+                if isinstance(perms, dict):
+                    for scope_name in ("checks", "statuses"):
+                        self.assertNotEqual(perms.get(scope_name), "write", f"{path.name}: {scope_name}")
+        self.assertEqual(
+            pr_workflows, {"ci.yml"},
+            "A new pull_request-triggered workflow changes ADR-157's attestations. "
+            "If a forge-check declaration should credit its jobs, check out "
+            "github.event.pull_request.head.sha, add them to CREDITED_LEAF_JOBS and "
+            "to the declaration (Captain adoption, tier I). Otherwise list the "
+            "workflow here as uncredited and in the declaration's jobs outside the "
+            "verify command. Either way it must not grant checks: or statuses: write.",
+        )
+
     def test_queue_configuration_and_job_timeouts(self):
         for path in (ROOT / ".github/workflows").glob("*.yml"):
             self.assertNotIn("ubuntu-latest", path.read_text(), path.name)
