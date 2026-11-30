@@ -1420,7 +1420,9 @@ func TestMergeCandidateStaleness_WireShape(t *testing.T) {
 // TestGetGateView_ScopeOverlapPassThrough (E83.60 / #4118): the backend's
 // scope_overlap block survives the MCP seam intact through the client mirror,
 // and a body without it (a run-bound caller, a failed compute, an older
-// backend) leaves the mirror nil.
+// backend) leaves the mirror nil. The entry carries the #5584 classification
+// keys, including a stale_reason accompanying class docs_only; renaming any of
+// the four mirror tags leaves its field empty (RED).
 func TestGetGateView_ScopeOverlapPassThrough(t *testing.T) {
 	runID := uuid.New()
 	other := uuid.NewString()
@@ -1428,7 +1430,8 @@ func TestGetGateView_ScopeOverlapPassThrough(t *testing.T) {
 	raw := json.RawMessage(`{"run_id":"` + runID.String() + `","open":[],"settled":[],` +
 		`"suppressed_relitigations":[],"history_incomplete":false,"scope_overlap":{"run_id":"` + runID.String() +
 		`","self_scope_resolved":true,"overlaps":[{"run_id":"` + other + `","issue_ref":"x/y#7","decomposed_from":"` + parent +
-		`","stage":"implement","stage_state":"running","paths":["a.go","b.go"]}],"scanned_runs":4,"unscoped_runs":2,"truncated":true}}`)
+		`","stage":"implement","stage_state":"running","paths":["a.go","b.go"],"class":"docs_only",` +
+		`"updated_at":"2026-11-30T10:00:00Z","pr_state":"merged","stale_reason":"pr_merged"}],"scanned_runs":4,"unscoped_runs":2,"truncated":true}}`)
 	srv, _ := newGateViewBackend(t, http.StatusOK, raw)
 
 	res := callGateView(t, srv, map[string]any{"run_id": runID.String()})
@@ -1454,6 +1457,10 @@ func TestGetGateView_ScopeOverlapPassThrough(t *testing.T) {
 	if o.RunID != other || o.IssueRef != "x/y#7" || o.DecomposedFrom != parent || o.Stage != "implement" ||
 		o.StageState != "running" || len(o.Paths) != 2 || o.Paths[0] != "a.go" || o.Paths[1] != "b.go" {
 		t.Errorf("overlap = %+v, want every member intact", o)
+	}
+	if o.Class != scopeOverlapClassDocsOnly || o.UpdatedAt != "2026-11-30T10:00:00Z" || o.PRState != "merged" || o.StaleReason != "pr_merged" {
+		t.Errorf("overlap classification = class %q updated_at %q pr_state %q stale_reason %q, want docs_only, 2026-11-30T10:00:00Z, merged, pr_merged",
+			o.Class, o.UpdatedAt, o.PRState, o.StaleReason)
 	}
 
 	bare := json.RawMessage(`{"run_id":"` + runID.String() + `","open":[],"settled":[],` +
