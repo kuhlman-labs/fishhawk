@@ -323,3 +323,70 @@ func TestHostDispatcherHeartbeatE2E_DeclarationGatesFirstMarker(t *testing.T) {
 		}
 	})
 }
+
+// TestHostCapacityDoctorE2E_ReadsGoverningDeclaration (#5615, ADR-094 A5
+// item 3) is cross-boundary: the REAL dispatcher heartbeat publish
+// (postHeartbeat, under the harness's host-dispatcher/e2e-host token) into
+// the real server and Postgres host_dispatcher_heartbeats, then the REAL
+// governing read GET /v0/host-dispatchers/{host}/capacity with real bearer
+// authorization, through the MCP client and the production
+// r.hostCapacityRung. The bearer is a token minted for the row's
+// (untenanted) account with read:audit; a bearer without it reads
+// unverified.
+func TestHostCapacityDoctorE2E_ReadsGoverningDeclaration(t *testing.T) {
+	h := newAdE2EHarnessWith(t, adE2EPlanSpecYAML, func(cfg *server.Config, pool *pgxpool.Pool) {
+		cfg.HostDispatcherHeartbeatRepo = dispatcherheartbeat.NewPostgresRepository(pool)
+	})
+	now := time.Now().UTC()
+	hb := func(capacity, implement int) hostdispatcher.Heartbeat {
+		return hostdispatcher.Heartbeat{
+			IntervalSeconds: 30, StartedAt: now.Add(-time.Minute), LastTickAt: now,
+			HostCapacity: &capacity, HostImplementLimit: &implement,
+		}
+	}
+	doctorAs := func(scopes ...string) *hostCapacityRung {
+		t.Helper()
+		tok, err := h.tokens.Issue(h.ctx, "github:e2e-doctor", scopes)
+		if err != nil {
+			t.Fatalf("issue doctor token: %v", err)
+		}
+		r := &runResolver{api: newAPIClient(config{backendURL: h.ts.URL, apiToken: tok.PlainText})}
+		r.api.hostLabel = fixedHostLabel(adE2EHeartbeatHost)
+		r.api.hostCapacity = fixedHostCapacity(hostCapacityResolution{Capacity: 2, Source: hostCapacitySourceEnv, Raw: "2"}, nil)
+		return r.hostCapacityRung(h.ctx, adE2EHeartbeatHost)
+	}
+
+	// (a) a fresh 4/2 declaration governs; this process's 2 is a mismatch.
+	if _, status, err := h.loop.postHeartbeat(h.ctx, hb(4, 2)); err != nil || status != http.StatusOK {
+		t.Fatalf("(a) postHeartbeat: status %d err %v; want 200", status, err)
+	}
+	rung := doctorAs("read:audit")
+	g := rung.Governing
+	if g == nil || g.Capacity != 4 || g.Source != "declaration" || g.DeclaringTokenID == "" ||
+		g.HostImplementLimit == nil || *g.HostImplementLimit != 2 || g.Heartbeat != "fresh" ||
+		g.CapacityGroup != "host:"+adE2EHeartbeatHost+":capacity" {
+		t.Fatalf("(a) governing = %+v (rung %+v); want 4 declaration with declaring_token_id, host_implement_limit 2, fresh", g, rung)
+	}
+	if rung.GoverningCheck != governingCheckMismatch || !strings.Contains(rung.Warning, hostCapacityEnv+"=2") {
+		t.Fatalf("(a) governing_check %q warning %q; want mismatch naming %s=2", rung.GoverningCheck, rung.Warning, hostCapacityEnv)
+	}
+
+	// (b) an out-of-range host_implement_limit drops the whole declaration.
+	if _, status, err := h.loop.postHeartbeat(h.ctx, hb(4, 65)); err != nil || status != http.StatusOK {
+		t.Fatalf("(b) postHeartbeat: status %d err %v; want 200", status, err)
+	}
+	rung = doctorAs("read:audit")
+	if g := rung.Governing; g == nil || g.DroppedDeclaration != hostdispatcher.DeclarationFieldHostImplementLimit ||
+		g.Source == "declaration" || g.HostImplementLimit != nil || !strings.Contains(g.DroppedDeclarationReason, "1..64") {
+		t.Fatalf("(b) governing = %+v; want dropped host_implement_limit with the server's reason, source not declaration", rung.Governing)
+	}
+	if !strings.Contains(rung.Warning, "dropped its declaration (host_implement_limit)") || !strings.Contains(rung.Warning, "was outside 1..64") {
+		t.Fatalf("(b) warning = %q; want the dropped declaration with the server reason", rung.Warning)
+	}
+
+	// (c) a bearer without read:audit is refused by the real handler.
+	rung = doctorAs("read:runs")
+	if rung.GoverningCheck != governingCheckUnverified || rung.Governing != nil || !strings.Contains(rung.GoverningError, "insufficient_scope") {
+		t.Fatalf("(c) rung = %+v; want unverified on insufficient_scope", rung)
+	}
+}
