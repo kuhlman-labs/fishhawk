@@ -582,13 +582,43 @@ func TestWatchRowVisible(t *testing.T) {
 
 func TestWatchNotImplementedSources(t *testing.T) {
 	got := watchNotImplementedSources()
-	want := []string{watchSourceRepositoryAllStop, watchSourceDispatchHoldUntilMerged, watchSourceMergeQueueWaitStatistics}
+	// dispatch_hold_until_merged is projected since #4762, so only the pair
+	// remains not_implemented.
+	want := []string{watchSourceRepositoryAllStop, watchSourceMergeQueueWaitStatistics}
 	if len(got) != len(want) {
 		t.Fatalf("sources = %+v", got)
 	}
 	for i, w := range want {
 		if got[i].Source != w || got[i].Reason != watchReasonNotImplemented {
 			t.Fatalf("sources[%d] = %+v, want %s not_implemented", i, got[i], w)
+		}
+	}
+}
+
+// TestWatchUntilMergedUnavailable (W3, pure): a projected hold with an
+// unknown until_merged target names dispatch_hold_until_merged read_failed
+// for the run; pending, merged and unsatisfiable targets, a plain hold and no
+// hold name nothing.
+func TestWatchUntilMergedUnavailable(t *testing.T) {
+	runID := uuid.New()
+	hold := func(states ...string) *runDispatchHoldPayload {
+		h := &runDispatchHoldPayload{HeldRunID: runID.String()}
+		for _, st := range states {
+			h.UntilMerged = append(h.UntilMerged, untilMergedTargetState{RunID: uuid.NewString(), State: st})
+		}
+		return h
+	}
+	u := watchUntilMergedUnavailable(runID, hold(untilMergedStateMerged, untilMergedStateUnknown))
+	if u == nil || u.Source != watchSourceDispatchHoldUntilMerged || u.Reason != watchReasonReadFailed || u.RunID != runID.String() {
+		t.Fatalf("unknown target = %+v; want dispatch_hold_until_merged read_failed naming %s", u, runID)
+	}
+	for name, h := range map[string]*runDispatchHoldPayload{
+		"no hold":    nil,
+		"plain hold": hold(),
+		"known":      hold(untilMergedStatePending, untilMergedStateMerged, untilMergedStateUnsatisfiable),
+	} {
+		if u := watchUntilMergedUnavailable(runID, h); u != nil {
+			t.Errorf("%s: = %+v, want nil", name, u)
 		}
 	}
 }
