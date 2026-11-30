@@ -335,9 +335,11 @@ It reports, for one repository:
     paused, tick-failing or capped dispatcher; cause names which).
 
 unavailable[] names every source the read could not use: {source, reason}
-with reason not_implemented (repository_all_stop, dispatch_hold_until_merged,
+with reason not_implemented (repository_all_stop,
 merge_queue_wait_statistics: always listed until they land), read_failed or
 unconfigured (concurrency, host_dispatcher_heartbeats, dispatch_hold,
+dispatch_hold_until_merged: an until_merged target of a hold could not be
+read, so that target reads state unknown and the hold block stays,
 run_stages, merge_queue, scope_amendments, campaign_items, campaign_account,
 repository_visibility: a referenced run in another repository whose
 visibility could not be resolved, so it is omitted), or not_derived (campaign_item_awaiting, and run_stages for an underivable

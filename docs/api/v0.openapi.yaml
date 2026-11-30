@@ -2698,7 +2698,12 @@ components:
             is not held. Set with `POST /v0/runs/{run_id}/dispatch-hold`. For a
             run-bound `mcp:run:` caller an INHERITED hold carries `reason` and
             `held_by` as empty strings: they are another run's operator text
-            and actor.
+            and actor, and `until_merged`, `until_merged_unsatisfiable` and
+            `until_merged_satisfied` are omitted on an own or inherited hold
+            (they name other runs). For an authenticated, account-authorized
+            caller the read is write-capable: a satisfied `until_merged` hold
+            is cleared by this read (#4762); an anonymous or other-account
+            read uses the pure projection and writes nothing.
         dispatch_hold_unavailable:
           type: boolean
           description: |
@@ -7525,9 +7530,12 @@ components:
         A run's EFFECTIVE operator dispatch hold (E110.50 / #5486): the run's
         own, or the nearest held `decomposed_from` / `parent_run_id`
         ancestor's (`inherited: true`). Derived from the held run's audit
-        chain: the latest `run_dispatch_hold_set` row newer than the latest
-        `run_dispatch_hold_cleared` row. `reason` is the operator's free
-        text, rendered only as this data field.
+        chain as an EPISODE (#4762): the latest `run_dispatch_hold_set` row,
+        unless a `run_dispatch_hold_cleared` row stamped with its
+        `clears_set_sequence` ended it (or a legacy cleared row with no
+        `clears_set_sequence` is newer). `reason` is the operator's free
+        text, rendered only as this data field. The three `until_merged*`
+        fields are present only on a hold set with `until_merged`.
       required: [held_run_id, inherited, reason, held_by, held_at, audit_sequence]
       properties:
         held_run_id:
@@ -7550,6 +7558,61 @@ components:
           type: integer
           format: int64
           description: The set row's sequence on the held run's chain.
+        until_merged:
+          type: array
+          items: { $ref: '#/components/schemas/RunDispatchHoldTarget' }
+          description: |
+            The hold's `until_merged` release condition (#4762): every target
+            resolved at set time, with its evaluated `state`. The server
+            clears the hold itself once every target is `merged`. Omitted on
+            a plain hold, and for a run-bound `mcp:run:` caller.
+        until_merged_unsatisfiable:
+          type: array
+          items: { $ref: '#/components/schemas/RunDispatchHoldTarget' }
+          description: |
+            The subset of `until_merged` that can no longer merge (`state:
+            unsatisfiable`). The hold STAYS set; one
+            `run_dispatch_hold_until_merged_unsatisfiable` notice per (set
+            row, target) pages the operator. Remedy: clear the hold, or
+            revive the target. Omitted when empty and for a run-bound caller.
+        until_merged_satisfied:
+          type: boolean
+          description: |
+            True only when every target merged but the release was not
+            recorded by this read: a pure (no-write) projection such as the
+            watch status or an anonymous read, or an audit repository without
+            the atomic guarded append. The next write-capable read or merge
+            observation clears the hold. Absent means false.
+
+    RunDispatchHoldTarget:
+      type: object
+      description: |
+        One `until_merged` target of a run dispatch hold (#4762). Per target,
+        in order: `merged` when the target run's chain carries `pr_merged`,
+        `post_merge_observed` or `merge_observation_recorded`;
+        `unsatisfiable` only on positive evidence (the run is cancelled or
+        failed, or its latest `pr_closed_without_merge` row is newer than its
+        latest `run_revived_on_reopen` row); `unknown` when the target could
+        not be read (the hold stays); `pending` otherwise. Unsatisfiable is
+        not sticky: a revived target reads `pending` again.
+      required: [ref, run_id, state]
+      properties:
+        ref:
+          type: string
+          description: The target as named, normalised to a run UUID or `#<PR number>`.
+        run_id:
+          allOf: [{ $ref: '#/components/schemas/UUID' }]
+          description: The Fishhawk run the target resolved to at set time (for a PR, the newest run in the repository carrying it).
+        pr_number:
+          type: integer
+          description: The PR number, when the target was named by PR.
+        state:
+          type: string
+          enum: [pending, merged, unsatisfiable, unknown]
+        reason:
+          type: string
+          enum: [run_cancelled, run_failed, pr_closed_without_merge]
+          description: Why the target is `unsatisfiable`; absent otherwise.
 
     RunDispatchHoldRequest:
       type: object
@@ -7565,6 +7628,23 @@ components:
           minLength: 1
           maxLength: 1000
           description: Why the run's dispatches are held or released; 1..1000 bytes after trimming.
+        until_merged:
+          type: array
+          minItems: 1
+          maxItems: 10
+          items:
+            type: string
+            description: A run UUID, or a PR number (`#123` or `123`) in the held run's repository.
+          description: |
+            Optional, `action: set` only (#4762): release the hold
+            automatically once every named target has merged. Resolved at
+            set time and recorded on the set row; duplicates resolving to
+            the same run collapse. `null`, `[]`, more than 10 entries, a
+            malformed ref, or the field on `action: clear` answer 400
+            `validation_failed` (an empty list is never read as absent). A
+            refused target answers 422 `until_merged_target_invalid`. On a
+            run that is already own-held the set is a `changed: false` no-op
+            and the condition is NOT applied: clear and re-set to change it.
 
     SplitFilingResumeResponse:
       type: object
@@ -7600,7 +7680,10 @@ components:
           type: boolean
           description: |
             False for a no-op (a set while the run is already held by its own
-            hold, or a clear while it has none); nothing was appended.
+            hold, or a clear while it has none), and for a clear whose
+            observed hold episode was already ended or superseded by a newer
+            set (#4762; `dispatch_hold` then names the newer hold); nothing
+            was appended.
         dispatch_hold:
           $ref: '#/components/schemas/RunDispatchHold'
           description: |
@@ -28005,9 +28088,14 @@ paths:
 
         **Degrade.** A source that failed or is unwired is named in
         `unavailable` (`read_failed` or `unconfigured`) and its section is
-        omitted, never rendered empty. `repository_all_stop`,
-        `dispatch_hold_until_merged` and `merge_queue_wait_statistics` are
-        always listed `not_implemented` (#5710, #4762, #5651).
+        omitted, never rendered empty. `repository_all_stop` and
+        `merge_queue_wait_statistics` are always listed `not_implemented`
+        (#5710, #5651). `dispatch_hold_until_merged` is `read_failed` only:
+        an `until_merged` target of a hold could not be read, so that target
+        reads `state: unknown` and the hold block stays. The watch status
+        projects `until_merged` through the pure, no-write projection, so a
+        satisfied hold reads `until_merged_satisfied: true` and is not
+        cleared by the read (#4762).
 
         **Untrusted text.** Reasons (amendment, hold, yield, expedite and
         pause reasons), forge detail (`yield_detail`, `forge_detail`) and
@@ -32404,7 +32492,7 @@ paths:
   /v0/runs/{run_id}/dispatch-hold:
     post:
       operationId: setRunDispatchHold
-      summary: Set or clear an operator dispatch hold on a run
+      summary: Set (optionally until named runs or PRs merge) or clear an operator dispatch hold on a run
       description: |
         The operator per-run dispatch hold (E110.50 / #5486). `action: set`
         parks every NEW host dispatch of the run and of every run below it
@@ -32422,13 +32510,46 @@ paths:
         is no per-dispatch override: the audited clear is the explicit
         override. MCP: `fishhawk_hold_dispatch`.
 
-        **State.** Derived from the run's own audit chain, with no column:
-        the latest `run_dispatch_hold_set` row against the latest
-        `run_dispatch_hold_cleared` row by sequence. A set while the run is
-        already held by its own hold, or a clear while it has none, is a 200
-        `changed: false` no-op that appends nothing. A clear on a child whose
-        hold is inherited is such a no-op too; `dispatch_hold.held_run_id`
-        names the run to clear.
+        **State: episodes (#4762).** Derived from the run's own audit
+        chain, with no column: the latest `run_dispatch_hold_set` row is the
+        active episode unless a `run_dispatch_hold_cleared` row stamped
+        `clears_set_sequence` with its sequence ended it (a legacy cleared
+        row with no `clears_set_sequence` still ends every older set). Set
+        and clear commit through an atomic guarded append under the run-row
+        lock: concurrent sets record ONE set row, and a clear releases the
+        episode it OBSERVED, never a newer one. A set while the run is
+        already held by its own hold, a clear while it has none, and a clear
+        whose observed episode already ended or was superseded are 200
+        `changed: false` no-ops that append nothing (`dispatch_hold` names
+        the current hold). A clear on a child whose hold is inherited is
+        such a no-op too; `dispatch_hold.held_run_id` names the run to
+        clear.
+
+        **Release condition `until_merged` (#4762).** A set may name up to
+        10 targets: run UUIDs or PR numbers in the held run's repository. A
+        PR number resolves through a newest-first scan of at most 500 runs
+        of the repository to the newest run, in any state, carrying that PR.
+        The resolved list is recorded on the set row. The server clears the
+        hold itself, with a `run_dispatch_hold_cleared` row (reason
+        `until_merged_satisfied`, actor `system:dispatch-hold`, actor kind
+        `system`), once every target has merge evidence; an already-merged
+        target counts as satisfied. It evaluates on merge observation and on
+        every write-capable read (the host-dispatch marker, an
+        authenticated account-authorized `GET /v0/runs/{run_id}`, this
+        verb's post-act read, the campaign status for a refresh-authorized
+        caller). A target that can no longer merge (run cancelled or
+        failed, or PR closed without merge and no reopen revive) leaves the
+        hold SET: `dispatch_hold.until_merged_unsatisfiable` names it and one
+        `run_dispatch_hold_until_merged_unsatisfiable` notice per (set row,
+        target) pages the operator (page kind
+        `dispatch_hold_until_merged_unsatisfiable`, fired detached). Remedy:
+        clear the hold, or revive the target. A PR closed and reopened with
+        no `run_revived_on_reopen` row stays unsatisfiable until it merges.
+        Known limits, each remedied by a manual clear: merge evidence
+        attaches to the NEWEST run carrying a PR, a review-less target has
+        no merge reconciler, and cancel and fail transitions are read only
+        on the next write-capable read. The marker's 409 details carry no
+        target list.
 
         **Refusals, each decided before anything is written.**
         `401 authentication_required`; `403 run_token_forbidden` (a run-bound
@@ -32436,18 +32557,30 @@ paths:
         `write:runs`); `403 account_forbidden` (the run belongs to another
         workspace account); `400 validation_failed` (a non-UUID `run_id`, an
         action other than `set` or `clear`, a body that is not exactly one
-        `{"action", "reason"}` object (unknown keys and trailing content are
-        refused), or a reason empty after trimming or over 1000 bytes);
-        `503 dispatch_hold_unavailable` (no run or audit repository);
+        `{"action", "reason", "until_merged"?}` object (unknown keys and
+        trailing content are refused), a reason empty after trimming or over
+        1000 bytes, or an `until_merged` that is `null`, empty, over 10
+        entries, holds a malformed ref or rides on `action: clear`);
+        `503 dispatch_hold_unavailable` (no run or audit repository, or the
+        audit repository lacks the atomic guarded append);
         `404 run_not_found`; `409 run_terminal` (`action: set` on a terminal
-        run; clear is always allowed); `500 dispatch_hold_failed` (a run or
-        hold-state read failed, or the append failed; nothing written).
+        run; clear is always allowed); `422 until_merged_target_invalid` (a
+        named target is refused; `details.targets[]` = `{ref, run_id?,
+        reason, remedy}` with reason `not_found`,
+        `no_run_for_pr_in_repository`, `lineage`, `decomposition_child`,
+        `cannot_merge`, or `already_merged` when EVERY target already
+        merged); `500 dispatch_hold_failed` (a run, target or hold-state
+        read failed, or the append failed; nothing written).
 
-        **Audit.** A change appends a chained `run_dispatch_hold_set` or
-        `run_dispatch_hold_cleared` row `{action, reason, actor}` on the
-        run's own chain (actor_kind `user`, or `agent` for a delegated
-        operator-agent token). Both are internal categories, not
-        issue-comment surfaces.
+        **Audit.** A change appends a chained `run_dispatch_hold_set` row
+        `{action, reason, actor, until_merged?}` or `run_dispatch_hold_cleared`
+        row `{action, reason, actor, clears_set_sequence}` on the run's own
+        chain (actor_kind `user`, or `agent` for a delegated operator-agent
+        token; `system` for the `until_merged` auto-clear). Both are internal
+        categories, not issue-comment surfaces. A run-bound `mcp:run:`
+        reader never sees `run_dispatch_hold_set` or
+        `run_dispatch_hold_until_merged_unsatisfiable` on an audit read
+        (withheld whole); `run_dispatch_hold_cleared` stays readable.
 
         **Authorization.** An authenticated identity with `write:runs` in the
         run's workspace account. A delegated operator-agent token is
@@ -32469,7 +32602,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/RunDispatchHoldResponse' }
         '400':
-          description: '`validation_failed` — a non-UUID `run_id`, an unknown action, a body that is not exactly `{"action", "reason"}`, or a reason empty after trimming or over 1000 bytes (`details.field`).'
+          description: '`validation_failed` — a non-UUID `run_id`, an unknown action, a body that is not exactly `{"action", "reason", "until_merged"?}`, a reason empty after trimming or over 1000 bytes, or an `until_merged` that is `null`, empty, over 10 entries, holds a ref that is neither a run UUID nor a PR number, or rides on `action: clear` (`details.field`).'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -32489,13 +32622,18 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+        '422':
+          description: '`until_merged_target_invalid` — one or more `until_merged` targets cannot be waited on; nothing was written. `details.run_id` names the held run and `details.targets[]` each refused target `{ref, run_id?, reason, remedy}`, reason one of `not_found` (no such run in the held run''s account and repository: a missing, cross-account and other-repository target answer identical details), `no_run_for_pr_in_repository`, `lineage` (the run itself, an ancestor, a descendant or a sibling slice), `decomposition_child` (the remedy names the parent run), `cannot_merge` (already unsatisfiable), or `already_merged` (EVERY target already merged: nothing to wait for).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '500':
-          description: '`dispatch_hold_failed` — the run or its hold state could not be read, or the append failed; nothing was written.'
+          description: '`dispatch_hold_failed` — the run, a target or its hold state could not be read, or the append failed; nothing was written.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: '`dispatch_hold_unavailable` — no run or audit repository is configured.'
+          description: '`dispatch_hold_unavailable` — no run or audit repository is configured, or the audit repository lacks the atomic guarded append (`details.missing`); set and clear fail closed rather than append unguarded. Nothing was written.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
