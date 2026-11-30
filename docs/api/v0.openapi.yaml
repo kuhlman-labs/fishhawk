@@ -4419,6 +4419,145 @@ components:
             active entry are listed, so pass `base_ref` to read the ejections
             of a base whose line is empty.
           items: { $ref: '#/components/schemas/MergeQueueEjection' }
+        effective_depth:
+          allOf: [{ $ref: '#/components/schemas/MergeQueueEffectiveDepth' }]
+          description: |
+            The base's effective merge-train depth (ADR-150 D1/D8, #5651),
+            resolved for the head-of-line entry's run. Always present.
+        train_revision:
+          type: integer
+          format: int64
+          minimum: 0
+          description: |
+            The base's train revision (ADR-150 D7). Always present; 0 when the
+            base has no train row or the store lacks the train read.
+        train:
+          type: array
+          description: |
+            The listed train positions (ADR-150 D8), read with
+            `train_revision` in one snapshot. At effective depth above 1 the
+            first `depth` slots of the derived train; at ANY depth the list
+            extends through the last slot that holds a live candidate or that
+            the unresolved landing reservation names (at most 8), so a clamp
+            never hides live train state. Always present; empty at depth 1
+            with neither, and when the store lacks the train read.
+          items: { $ref: '#/components/schemas/MergeQueueTrainPosition' }
+        unplaced_reservation:
+          allOf: [{ $ref: '#/components/schemas/MergeQueueLandingReservation' }]
+          description: |
+            The base's unresolved landing reservation when it names no listed
+            train position; omitted otherwise (a listed position carries it as
+            `reservation`).
+        wait:
+          allOf: [{ $ref: '#/components/schemas/MergeQueueWait' }]
+          description: The enqueue-to-landing wait statistics (ADR-150 D8). Always present.
+
+    MergeQueueEffectiveDepth:
+      type: object
+      description: |
+        A base's effective merge-train depth (ADR-150 D1), resolved for the
+        head-of-line entry's run's admission spec. `declared` is 1 when no
+        head-of-line run supplies a declaration: an empty base, or a run-read
+        failure (which fails closed to depth 1 with `declaration_unreadable`).
+      required: [declared, depth, reasons]
+      properties:
+        declared: { type: integer, minimum: 1, description: The declared depth after the below-1 floor. }
+        depth: { type: integer, minimum: 1, description: 'The effective depth: 1 when any reason fired, else `declared`.' }
+        reasons:
+          type: array
+          description: Every D1 clamp that fired, in this canonical order; empty when none.
+          items:
+            type: string
+            enum: [merge_method_rebase, forge_unsupported, base_requires_up_to_date, protection_unreadable, capability_absent, base_stopped, declaration_unreadable, train_state_unreadable]
+        stop:
+          allOf: [{ $ref: '#/components/schemas/MergeQueueTrainStop' }]
+          description: |
+            The base's D6 stop, read from the train row; omitted when the base
+            is not stopped. Authoritative for a stop even when `reasons` omits
+            `base_stopped` (a declared depth of 1 reads no train state).
+
+    MergeQueueTrainStop:
+      type: object
+      required: [reason]
+      properties:
+        reason: { type: string, description: The D6 stop reason. }
+        detail:
+          type: string
+          description: |
+            The stop's detail, UNTRUSTED text sanitised server-side (tokens
+            redacted, cut at the first line break, control characters
+            dropped, bounded). Omitted when empty.
+        stopped_at: { type: string, format: date-time }
+
+    MergeQueueTrainPosition:
+      type: object
+      required: [position, entry_id, run_id, head_sha, pass_state, red_held]
+      properties:
+        position: { type: integer, minimum: 1, description: The 1-based slot index of the derived train. }
+        entry_id: { $ref: '#/components/schemas/UUID' }
+        run_id: { $ref: '#/components/schemas/UUID' }
+        head_sha: { type: string, description: 'H_k, the head the slot carries.' }
+        candidate:
+          allOf: [{ $ref: '#/components/schemas/MergeQueueTrainCandidate' }]
+          description: The slot's live candidate; omitted when none.
+        pass_state:
+          type: string
+          enum: [none, pending, passed, failed]
+          description: "Derived from the live candidate: `none` without one, `pending` while building or verifying, `passed`, `failed`."
+        red_held:
+          type: boolean
+          description: |
+            Whether the position FAILED while a position ahead of it has not
+            passed, so the red is held (ADR-150 D6: a red at k is acted on
+            only when positions 1..k-1 have all passed). Always present.
+        reservation:
+          allOf: [{ $ref: '#/components/schemas/MergeQueueLandingReservation' }]
+          description: The unresolved landing reservation when it names this position's entry; omitted otherwise.
+
+    MergeQueueTrainCandidate:
+      type: object
+      required: [candidate_id, train_revision, position, state, predecessor_sha, verdict_reused]
+      properties:
+        candidate_id: { $ref: '#/components/schemas/UUID' }
+        train_revision: { type: integer, format: int64, description: The train revision the candidate was CREATED at. }
+        position: { type: integer, minimum: 1, description: 'The position the candidate was CREATED at; can differ from the slot after a landed entry ahead is filtered out.' }
+        state: { type: string, enum: [building, verifying, passed, failed] }
+        predecessor_sha: { type: string, description: 'C_{k-1}, the commit the candidate builds on (the base tip at position 1).' }
+        candidate_sha: { type: string, description: 'C_k, the built candidate commit; omitted until built.' }
+        verdict_reused: { type: boolean, description: Whether the verdict was reused under the ADR-150 D7 verdict key. }
+
+    MergeQueueLandingReservation:
+      type: object
+      required: [reservation_id, candidate_id, entry_id, run_id, head_sha, candidate_sha, train_revision, reserved_at]
+      properties:
+        reservation_id: { $ref: '#/components/schemas/UUID' }
+        candidate_id: { $ref: '#/components/schemas/UUID' }
+        entry_id: { $ref: '#/components/schemas/UUID' }
+        run_id: { $ref: '#/components/schemas/UUID' }
+        head_sha: { type: string }
+        candidate_sha: { type: string }
+        train_revision: { type: integer, format: int64 }
+        reserved_at: { type: string, format: date-time }
+
+    MergeQueueWait:
+      type: object
+      description: |
+        The enqueue-to-landing wait (enqueued_at to settled_at, database
+        clock) of the base's newest merged entries, at most 20, in the
+        caller's account. Distinct from `eta_basis`, which measures the
+        admission-to-merge line turn.
+      required: [samples, note]
+      properties:
+        samples: { type: integer, minimum: 0, maximum: 20, description: How many merged entries the statistics read; 0 when the store lacks the landing-wait read. }
+        median_seconds:
+          type: integer
+          format: int64
+          description: Their median, rounded to the second (the mean of the middle two for an even count); omitted with no samples.
+        p90_seconds:
+          type: integer
+          format: int64
+          description: The nearest-rank 90th percentile (the ceil(0.9n)-th smallest, no interpolation), rounded to the second; omitted with no samples.
+        note: { type: string, description: A constant sentence stating the basis. }
 
     MergeQueueEjection:
       type: object
@@ -4531,7 +4670,12 @@ components:
           format: int64
           description: |
             A held entry's estimated wait: `position` x
-            `eta_basis.median_seconds`. Omitted for the live entry, for a
+            `eta_basis.median_seconds`. At an effective train depth above 1
+            (ADR-150 D8, #5651), a held, non-yielded entry at listed train
+            position k reads (k-1) x `eta_basis.median_seconds`, counting the
+            train positions ahead of it, so 0 means no train positions ahead,
+            not an immediate landing; every other held entry keeps
+            `position` x the median. Omitted for the live entry, for a
             yielded entry (it waits on the operator's remedy, not the line)
             and when the base has no merged history. An estimate, not a
             promise — see `eta_basis`.
@@ -4672,7 +4816,11 @@ components:
         caller's account, at most 10. Since ADR-093 slice 2 (E87.5 / #4296) a
         line turn ends at the queue's own merge-on-pass, not at the
         operator's merge step. The `note` string still carries the slice-1
-        wording until an operator follow-up.
+        wording until an operator follow-up. At an effective train depth above
+        1 the `note` instead states the train rule (a held entry at listed
+        train position k reads (k-1) x the median, so `eta_seconds` 0 means no
+        train positions ahead, not an immediate landing); at depth 1 it is
+        unchanged.
       required: [samples, note]
       properties:
         samples: { type: integer, minimum: 0, maximum: 10, description: How many merged line turns the median read. }
@@ -9099,7 +9247,7 @@ components:
           example: 3
         outcome:
           type: string
-          enum: [failed, pushed, fixup_pushed, fixup_no_changes, scope_park, conflict_resolution_pushed, merge_candidate_verified, acceptance_scenarios_pushed, acceptance_scenario_retirement_dropped]
+          enum: [failed, pushed, fixup_pushed, fixup_no_changes, scope_park, conflict_resolution_pushed, merge_candidate_verified, acceptance_scenarios_pushed, acceptance_scenario_retirement_dropped, acceptance_scenarios_not_pushed]
           description: |
             Present only on the non-success variants. `failed` (#742)
             reports a commit/push/PR-open failure (PR fields absent;
@@ -9189,6 +9337,31 @@ components:
             `acceptance_scenario_retirement_dropped` audit entry (idempotent
             per `stage_id` + `reason`), refreshes the status comment, 200, no
             transition.
+
+            `acceptance_scenarios_not_pushed` (#5307) reports every NON-push
+            exit of the acceptance runner's post-verdict scenario-corpus
+            persist step: `persist_outcome` (`persist_skipped`,
+            `persist_refused` or `persist_failed`) and a non-empty `reason`
+            are required; `push_attempted` is true only with `persist_failed`
+            and means the runner's push ran and errored, so the push may have
+            landed and the run-branch tip is UNCONFIRMED; `branch` is
+            optional and, when present, must be a valid git branch name of at
+            most 255 bytes with no control, format or separator characters.
+            Acceptance-stage only (400 `validation_failed` elsewhere) and
+            runner-signature only: a bearer caller is refused 403
+            `runner_signature_required`, so every row carries `auth_method`
+            `ed25519`. `reason` is UNTRUSTED runner-reported text
+            (agent-choosable file names and git stderr): the server strips
+            Unicode control, format and separator characters, redacts secret
+            patterns and bounds it to 1 KiB before it appends ONE stage-scoped
+            `acceptance_scenarios_not_pushed` audit entry per acceptance
+            attempt (idempotent on the attempt's newest
+            `acceptance_outcome_recorded` sequence + `persist_outcome` +
+            `push_attempted` + the reason's hash). It returns 200 with no
+            transition, no acceptance reopen and no status-comment refresh.
+            It is NOT a push report: it writes no reported-head row and
+            skips the forge-confirmation admission. The row is WITHHELD from
+            run-bound (`mcp:run:`) audit reads.
 
             `merge_candidate_verified` (ADR-090 D3 / E83.33 / #4018) reports
             the result of a runner VERIFY-ONLY merge-candidate pass: the runner
@@ -9309,6 +9482,19 @@ components:
             `acceptance_scenarios_pushed` only (E72.4 / #3328): the ids of
             the scenarios the commit persisted, each
             `scenario:issue-<N>/<criterion-id>`.
+        persist_outcome:
+          type: string
+          enum: [persist_skipped, persist_refused, persist_failed]
+          description: |
+            `acceptance_scenarios_not_pushed` only (#5307), required there:
+            the acceptance runner's non-push persist outcome.
+        push_attempted:
+          type: boolean
+          description: |
+            `acceptance_scenarios_not_pushed` only (#5307): true when the
+            runner's scenario-corpus push ran and errored, so it may have
+            landed and the run-branch tip is unconfirmed. Valid only with
+            `persist_outcome` `persist_failed`; omitted when false.
         retired:
           type: array
           items:

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -22,6 +25,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/prompt"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/signing"
+	"github.com/kuhlman-labs/fishhawk/redaction"
 )
 
 // maxPullRequestBundleBytes caps the request body. PR artifacts are
@@ -307,6 +311,24 @@ type pullRequestBody struct {
 	ScenarioIDs      []string               `json:"scenario_ids,omitempty"`
 	RetiredScenarios []retiredScenarioEntry `json:"retired,omitempty"`
 
+	// PersistOutcome and PushAttempted form the acceptance-stage not-pushed
+	// persist report (#5307), present only when
+	// Outcome=="acceptance_scenarios_not_pushed": the runner's NON-push persist
+	// outcome (persist_skipped | persist_refused | persist_failed) and whether
+	// its PushCommittedBranch call ran and errored, so the push may have
+	// landed (only with persist_failed). Reason carries the runner-redacted
+	// persist reason (UNTRUSTED: agent-choosable file names and git stderr,
+	// re-stripped, re-redacted and re-bounded here) and Branch the run branch.
+	// Declared here (with omitempty) so the DisallowUnknownFields decoder
+	// accepts the body; absent on every other variant.
+	//
+	// CROSS-MODULE WIRE CONTRACT: the json tags MUST stay byte-identical to the
+	// runner's upload.pullRequestAcceptanceScenariosNotPushedBody (the
+	// ship_acceptance_scenarios_not_pushed pair in backend/internal/wirecontract).
+	PersistOutcome string `json:"persist_outcome,omitempty"`
+	// CROSS-MODULE WIRE CONTRACT: see PersistOutcome.
+	PushAttempted bool `json:"push_attempted,omitempty"`
+
 	// MergeCandidateResult, MergeCandidateReason and MergeCandidateOutputTail
 	// form the verify-only merge-candidate pass report (ADR-090 D3 / #4018),
 	// present only when Outcome=="merge_candidate_verified": the result
@@ -392,6 +414,11 @@ type mergeCandidateFailureSummary struct {
 const (
 	outcomeAcceptanceScenariosPushed           = "acceptance_scenarios_pushed"
 	outcomeAcceptanceScenarioRetirementDropped = "acceptance_scenario_retirement_dropped"
+	// outcomeAcceptanceScenariosNotPushed (#5307) MIRRORS the runner's
+	// upload.OutcomeAcceptanceScenariosNotPushed. It is NOT a push report:
+	// it writes no reported-head row and never reaches
+	// refuseUnverifiedReportedHead.
+	outcomeAcceptanceScenariosNotPushed = "acceptance_scenarios_not_pushed"
 )
 
 // outcomeMergeCandidateVerified is the verify-only merge-candidate pass report
@@ -533,6 +560,23 @@ func (p *pullRequestBody) validate() error {
 		}
 		return nil
 	}
+	// Not-pushed persist report (#5307): persist_outcome in the closed non-push
+	// set, a non-empty reason, push_attempted only with persist_failed (the
+	// only outcome reached after PushCommittedBranch ran), and a branch, when
+	// present, that is a plain ref name with nothing the reason strip removes.
+	if p.Outcome == outcomeAcceptanceScenariosNotPushed {
+		switch {
+		case !validNotPushedPersistOutcome(p.PersistOutcome):
+			return fmt.Errorf("persist_outcome must be \"persist_skipped\", \"persist_refused\" or \"persist_failed\" for an acceptance_scenarios_not_pushed outcome, got %q", p.PersistOutcome)
+		case strings.TrimSpace(p.Reason) == "":
+			return errors.New("reason is required for an acceptance_scenarios_not_pushed outcome")
+		case p.PushAttempted && p.PersistOutcome != "persist_failed":
+			return fmt.Errorf("push_attempted is valid only with persist_outcome \"persist_failed\", got %q", p.PersistOutcome)
+		case p.Branch != "" && !validPersistBranch(p.Branch):
+			return errors.New("branch must be a valid git branch name (at most 255 bytes, no control, format or separator characters) for an acceptance_scenarios_not_pushed outcome")
+		}
+		return nil
+	}
 	// Merge-candidate verify report (ADR-090 D3): require the verified head and
 	// a result in the closed set, so the recorded verdict binds to a named head
 	// and a typo can never read as a pass.
@@ -548,7 +592,7 @@ func (p *pullRequestBody) validate() error {
 		return nil
 	}
 	if p.Outcome != "" {
-		return fmt.Errorf("outcome must be \"failed\", \"pushed\", \"fixup_pushed\", \"fixup_no_changes\", \"scope_park\", \"conflict_resolution_pushed\", \"merge_candidate_verified\", \"acceptance_scenarios_pushed\", or \"acceptance_scenario_retirement_dropped\" when set, got %q", p.Outcome)
+		return fmt.Errorf("outcome must be \"failed\", \"pushed\", \"fixup_pushed\", \"fixup_no_changes\", \"scope_park\", \"conflict_resolution_pushed\", \"merge_candidate_verified\", \"acceptance_scenarios_pushed\", \"acceptance_scenario_retirement_dropped\", or \"acceptance_scenarios_not_pushed\" when set, got %q", p.Outcome)
 	}
 	switch {
 	case p.PRNumber <= 0:
@@ -776,20 +820,25 @@ func (s *Server) handleShipPullRequest(w http.ResponseWriter, r *http.Request) {
 
 	// Acceptance scenario-corpus reports (E72.4 / #3328): the run-authored
 	// scenario commit (a reported-head ledger row, no transition, no acceptance
-	// reopen) and the dropped-retirement marker (audit entry + a status comment
-	// refresh that rebuilds the anchor, rendering the drop — see the handler doc).
-	// Both are refused off an acceptance stage.
-	if pr.Outcome == outcomeAcceptanceScenariosPushed || pr.Outcome == outcomeAcceptanceScenarioRetirementDropped {
+	// reopen), the dropped-retirement marker (audit entry + a status comment
+	// refresh that rebuilds the anchor, rendering the drop — see the handler
+	// doc) and the not-pushed persist outcome (#5307, chain-only). All three
+	// are refused off an acceptance stage.
+	if pr.Outcome == outcomeAcceptanceScenariosPushed || pr.Outcome == outcomeAcceptanceScenarioRetirementDropped ||
+		pr.Outcome == outcomeAcceptanceScenariosNotPushed {
 		if stage.Type != run.StageTypeAcceptance {
 			s.writeError(w, r, http.StatusBadRequest, "validation_failed",
 				pr.Outcome+" is accepted only on an acceptance stage",
 				map[string]any{"stage_id": stageID.String(), "stage_type": string(stage.Type), "outcome": pr.Outcome})
 			return
 		}
-		if pr.Outcome == outcomeAcceptanceScenariosPushed {
+		switch pr.Outcome {
+		case outcomeAcceptanceScenariosPushed:
 			s.recordAcceptanceScenariosPushed(w, r, runID, stage, &pr, authMethod, actorKind, actorSubject)
-		} else {
+		case outcomeAcceptanceScenarioRetirementDropped:
 			s.recordAcceptanceScenarioRetirementDropped(w, r, runID, stage, &pr, authMethod, actorKind, actorSubject)
+		default:
+			s.recordAcceptanceScenariosNotPushed(w, r, runID, stage, &pr, authMethod, actorKind, actorSubject)
 		}
 		return
 	}
@@ -3370,6 +3419,214 @@ func (s *Server) recordAcceptanceScenarioRetirementDropped(w http.ResponseWriter
 	}
 	s.notifyOperatorVisible(r.Context(), runID, outcomeAcceptanceScenarioRetirementDropped)
 	respond()
+}
+
+// maxPersistReasonBytes bounds the stored not-pushed persist reason (#5307),
+// the same 1 KiB the runner's boundPersistReason applies before it ships.
+const maxPersistReasonBytes = 1024
+
+// maxPersistBranchBytes bounds the not-pushed report's branch (#5307 TT7),
+// the conventional 255-byte ref-name ceiling.
+const maxPersistBranchBytes = 255
+
+// validNotPushedPersistOutcome reports whether outcome is one of the three
+// non-push persist outcomes the runner reports. persist_pushed is refused:
+// a push travels as acceptance_scenarios_pushed with forge confirmation.
+func validNotPushedPersistOutcome(outcome string) bool {
+	switch outcome {
+	case "persist_skipped", "persist_refused", "persist_failed":
+		return true
+	}
+	return false
+}
+
+// persistStripRune reports whether r is removed from an UNTRUSTED persist
+// reason or branch before it is stored (#5307 SS5, TT7): every Unicode Cc
+// control (C0 including \n, \t and ESC, DEL, and C1), every Cf format
+// character (the bidi embeddings, overrides and isolates U+202A-U+202E and
+// U+2066-U+2069, the marks U+200E/U+200F/U+061C, the zero-width characters
+// and U+FEFF), the line and paragraph separators Zl/Zp (U+2028/U+2029), and
+// the whole tag block U+E0000-U+E007F (including its unassigned points).
+func persistStripRune(r rune) bool {
+	return unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) ||
+		unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) ||
+		(r >= 0xE0000 && r <= 0xE007F)
+}
+
+// stripPersistRunes removes every persistStripRune rune from s. Invalid UTF-8
+// decodes to U+FFFD, which is kept, so the result is always valid UTF-8.
+func stripPersistRunes(s string) string {
+	return strings.Map(func(r rune) rune {
+		if persistStripRune(r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// sanitizePersistReason prepares the runner's UNTRUSTED persist reason for the
+// acceptance_scenarios_not_pushed row (#5307 SS5): strip control, format and
+// separator runes, apply the default secret patterns as defense in depth (the
+// runner already redacted with the stage's known values), then bound to
+// maxPersistReasonBytes on a rune boundary.
+func sanitizePersistReason(reason string) string {
+	out := stripPersistRunes(reason)
+	red, _ := redaction.RedactDefault([]byte(out))
+	out = string(red)
+	if len(out) > maxPersistReasonBytes {
+		cut := maxPersistReasonBytes
+		for cut > 0 && !utf8.RuneStart(out[cut]) {
+			cut--
+		}
+		out = out[:cut]
+	}
+	return out
+}
+
+// validPersistBranch is the not-pushed report's branch check (#5307 TT7): at
+// most maxPersistBranchBytes, nothing stripPersistRunes would remove, and a
+// name git check-ref-format --branch accepts (no space or ~^:?*[\ , no "..",
+// "@{", "//", leading "-" or "/", trailing "/" or ".", a component starting
+// with "." or ending ".lock", and not the lone "@").
+func validPersistBranch(branch string) bool {
+	if branch == "" || len(branch) > maxPersistBranchBytes || !utf8.ValidString(branch) ||
+		stripPersistRunes(branch) != branch || branch == "@" {
+		return false
+	}
+	if strings.ContainsAny(branch, " ~^:?*[\\\x7f") ||
+		strings.Contains(branch, "..") || strings.Contains(branch, "@{") || strings.Contains(branch, "//") ||
+		strings.HasPrefix(branch, "-") || strings.HasPrefix(branch, "/") ||
+		strings.HasSuffix(branch, "/") || strings.HasSuffix(branch, ".") {
+		return false
+	}
+	for _, comp := range strings.Split(branch, "/") {
+		if strings.HasPrefix(comp, ".") || strings.HasSuffix(comp, ".lock") {
+			return false
+		}
+	}
+	return true
+}
+
+// recordAcceptanceScenariosNotPushed handles
+// Outcome=="acceptance_scenarios_not_pushed" (#5307): the acceptance runner's
+// post-verdict persist step exited WITHOUT a push (persist_skipped,
+// persist_refused or persist_failed; push_attempted when its push ran and
+// errored, so the run-branch tip is unconfirmed). It is the outcome the
+// fishhawk_await_stage acceptance verdict hold waits for.
+//
+// Only the runner's ed25519 signature is admitted (TT4): a bearer caller is
+// refused 403 runner_signature_required and writes nothing, so every
+// acceptance_scenarios_not_pushed row on the chain is runner-authored and its
+// auth_method is always "ed25519".
+//
+// The reason is UNTRUSTED (agent-choosable file names and git stderr): it is
+// stripped, redacted and bounded by sanitizePersistReason before it is
+// stored. The handler appends ONE stage-scoped chained entry {run_id,
+// stage_id, persist_outcome, push_attempted, reason, branch, auth_method,
+// attempt_sequence, report_key} per attempt through
+// appendAcceptanceNotPushedOnce, keyed on report_key
+// "<attempt_sequence>|<persist_outcome>|<push_attempted>|<sha256(reason)[:16]>"
+// where attempt_sequence is the stage's newest acceptance_outcome_recorded
+// sequence (0 when there is none). A replay inside one attempt is a 200
+// no-op; a newer verdict starts a new attempt and appends again. The
+// attempt_sequence read precedes the append's transaction: a new attempt's
+// verdict landing in between is an accepted residual (the runner ships the
+// verdict before this report). A list error fails open (WARN). There is no
+// transition, no acceptance reopen and no status-comment refresh: the row is
+// chain-only and withheld from run-bound reads
+// (withholdScopeOverlapFromRunBound).
+func (s *Server) recordAcceptanceScenariosNotPushed(w http.ResponseWriter, r *http.Request, runID uuid.UUID,
+	stage *run.Stage, pr *pullRequestBody, authMethod string, actorKind audit.ActorKind, actorSubject *string) {
+	stageID := stage.ID
+	if authMethod != "ed25519" {
+		s.writeError(w, r, http.StatusForbidden, "runner_signature_required",
+			outcomeAcceptanceScenariosNotPushed+" is accepted only with the runner's X-Fishhawk-Signature; a bearer token cannot report a persist outcome",
+			map[string]any{"stage_id": stageID.String(), "outcome": pr.Outcome, "auth_method": authMethod})
+		return
+	}
+	reason := sanitizePersistReason(pr.Reason)
+	if strings.TrimSpace(reason) == "" {
+		reason = pr.PersistOutcome
+	}
+	var attemptSequence int64
+	if entries, err := s.cfg.AuditRepo.ListForRunByCategory(r.Context(), runID, CategoryAcceptanceOutcomeRecorded); err != nil {
+		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
+			"acceptance scenarios not-pushed report: list acceptance outcomes failed; keying the report to attempt 0",
+			slog.String("run_id", runID.String()), slog.String("stage_id", stageID.String()), slog.String("error", err.Error()))
+	} else {
+		for _, e := range entries {
+			if e != nil && e.StageID != nil && *e.StageID == stageID && e.Sequence > attemptSequence {
+				attemptSequence = e.Sequence
+			}
+		}
+	}
+	sum := sha256.Sum256([]byte(reason))
+	reportKey := fmt.Sprintf("%d|%s|%t|%s", attemptSequence, pr.PersistOutcome, pr.PushAttempted, hex.EncodeToString(sum[:])[:16])
+	payload, _ := json.Marshal(map[string]any{
+		"run_id":           runID.String(),
+		"stage_id":         stageID.String(),
+		"persist_outcome":  pr.PersistOutcome,
+		"push_attempted":   pr.PushAttempted,
+		"reason":           reason,
+		"branch":           pr.Branch,
+		"auth_method":      authMethod,
+		"attempt_sequence": attemptSequence,
+		"report_key":       reportKey,
+	})
+	if _, err := s.appendAcceptanceNotPushedOnce(r.Context(), runID, stageID, reportKey, audit.ChainAppendParams{
+		RunID:        runID,
+		StageID:      &stageID,
+		Timestamp:    time.Now().UTC(),
+		Category:     CategoryAcceptanceScenariosNotPushed,
+		ActorKind:    &actorKind,
+		ActorSubject: actorSubject,
+		Payload:      payload,
+	}); err != nil {
+		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
+			"append audit entry failed", map[string]any{"error": err.Error()})
+		return
+	}
+	s.writeJSON(w, r, http.StatusOK, pullRequestAcceptanceScenarioResponse{
+		StageID: stageID, Outcome: outcomeAcceptanceScenariosNotPushed, Branch: pr.Branch,
+	})
+}
+
+// appendAcceptanceNotPushedOnce appends p unless an
+// acceptance_scenarios_not_pushed entry for stageID already carries
+// reportKey (#5307), modelled on appendRetirementDropOnce. On a repository
+// implementing audit.DedupedChainAppender (Postgres) the duplicate check and
+// the append run atomically under the run-row lock; otherwise it falls back
+// to a non-atomic list plus audit.CheckDedupeSpec, failing open on a list
+// error. It reports whether a row was appended.
+func (s *Server) appendAcceptanceNotPushedOnce(ctx context.Context, runID, stageID uuid.UUID, reportKey string,
+	p audit.ChainAppendParams) (bool, error) {
+	spec := audit.DedupeSpec{StageID: &stageID, PayloadKey: "report_key", PayloadValue: reportKey}
+	if d, ok := s.cfg.AuditRepo.(audit.DedupedChainAppender); ok {
+		_, err := d.AppendChainedDeduped(ctx, p, spec)
+		var dup *audit.DedupedDuplicateError
+		if errors.As(err, &dup) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if entries, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, CategoryAcceptanceScenariosNotPushed); err != nil {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
+			"acceptance scenarios not-pushed report: list audit entries failed; proceeding without idempotency guard",
+			slog.String("run_id", runID.String()), slog.String("stage_id", stageID.String()), slog.String("error", err.Error()))
+	} else if err := audit.CheckDedupeSpec(entries, &p, spec); err != nil {
+		var dup *audit.DedupedDuplicateError
+		if errors.As(err, &dup) {
+			return false, nil
+		}
+		return false, err
+	}
+	if _, err := s.cfg.AuditRepo.AppendChained(ctx, p); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // CategoryReviewHeadMismatch is the audit category recorded when the

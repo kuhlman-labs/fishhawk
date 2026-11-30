@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/kuhlman-labs/fishhawk/redaction"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/gitops"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/scenario"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/upload"
@@ -213,6 +214,14 @@ type acceptancePersistResult struct {
 	// retired.yaml at HEAD — a re-run after a prior successful persist — so
 	// the drop reporter may disarm even though nothing was pushed this pass.
 	retirementsLedgered bool
+	// pushAttempted is true ONLY on the PushCommittedBranch error branch
+	// (#5307 SS1): that call can land the push and still error (its remote-tip
+	// confirm or tip-mismatch check), and its error does not say which step
+	// failed, so ANY error from it counts as attempted. Its pre-push guards
+	// (destination check, token env) are therefore reported conservatively as
+	// attempted. Every earlier persist_failed, every persist_skipped (including
+	// no_remote after a local commit) and every persist_refused leaves it false.
+	pushAttempted bool
 }
 
 // persistAcceptanceScenarios records the pass and merges the retirements,
@@ -437,7 +446,7 @@ func persistAcceptanceScenarios(ctx context.Context, in acceptancePersistInputs,
 		RepoDir: in.treeDir, Branch: in.runBranch, RemoteURL: in.remoteURL,
 		PushToken: in.pushToken, HeadSHA: headSHA,
 	}); err != nil {
-		return acceptancePersistResult{outcome: persistFailed, reason: "push: " + err.Error(), baseSHA: baseSHA, headSHA: headSHA}
+		return acceptancePersistResult{outcome: persistFailed, reason: "push: " + err.Error(), baseSHA: baseSHA, headSHA: headSHA, pushAttempted: true}
 	}
 	sort.Strings(written)
 	sort.Strings(amended)
@@ -713,15 +722,40 @@ func acceptanceServedVerdictIDs(criteriaIDs []string, set scenario.ReplaySet) []
 	return out
 }
 
+// maxPersistReasonBytes bounds the reason the not-pushed report carries
+// (#5307). The backend re-bounds to the same 1 KiB after its own strip and
+// redaction (maxPersistReasonBytes in backend/internal/server/pullrequest.go).
+const maxPersistReasonBytes = 1024
+
+// boundPersistReason cuts reason to at most maxPersistReasonBytes on a UTF-8
+// rune boundary, so the shipped reason is always valid UTF-8.
+func boundPersistReason(reason string) string {
+	if len(reason) <= maxPersistReasonBytes {
+		return reason
+	}
+	cut := maxPersistReasonBytes
+	for cut > 0 && !utf8.RuneStart(reason[cut]) {
+		cut--
+	}
+	return reason[:cut]
+}
+
 // persistAndReportAcceptanceScenarios is the run() glue around
 // persistAcceptanceScenarios: it resolves the push remote + token, runs the
-// persist step against the provisioned acceptance tree, emits
+// persist step against the provisioned acceptance tree, redacts the persist
+// reason with the stage's known values (#5307 SS5), emits
 // acceptance_scenarios_persisted, ships acceptance_scenarios_pushed on a push
-// and settles the deferred drop reporter — disarmed ONLY by a successful
-// report (or an already-ledgered retirement set); every other outcome is
-// noted as the drop reason. Never changes the stage outcome.
+// and acceptance_scenarios_not_pushed on every other exit (#5307), and settles
+// the deferred drop reporter — disarmed ONLY by a successful pushed report (or
+// an already-ledgered retirement set); every other outcome is noted as the
+// drop reason. Never changes the stage outcome.
+//
+// known is the stage's acceptanceKnown set (the one redactAcceptanceVerdict
+// uses). It is applied BEFORE the log line, the drop-reporter note and the
+// report, because the reason can carry agent-choosable file names
+// (dirty_before_write: <paths>) and git stderr.
 func persistAndReportAcceptanceScenarios(ctx context.Context, cfg config, client uploadClient, issued *upload.IssuedKey,
-	in acceptanceReplayInputs, headSHA string, verdict []byte, drop *retirementDropReporter, logSink io.Writer) {
+	in acceptanceReplayInputs, headSHA string, verdict []byte, drop *retirementDropReporter, known *redaction.KnownValues, logSink io.Writer) {
 	pin := acceptancePersistInputs{
 		treeDir:     acceptanceTreePath(cfg.runID, cfg.stageID),
 		runBranch:   in.runBranch,
@@ -750,11 +784,19 @@ func persistAndReportAcceptanceScenarios(ctx context.Context, cfg config, client
 		}
 	}
 	res := persistAcceptanceScenarios(ctx, pin, newPusher(), logSink)
+	// SS5: redact the reason with the stage's known values and the default
+	// patterns before it reaches any sink — the log line, the drop reporter
+	// and the not-pushed report all carry this one redacted string.
+	if res.reason != "" {
+		red, _ := redaction.RedactDefaultKnown([]byte(res.reason), known)
+		res.reason = string(red)
+	}
 	logEvent(logSink, "acceptance_scenarios_persisted", map[string]string{
 		"run_id": cfg.runID, "stage_id": cfg.stageID, "outcome": res.outcome, "reason": res.reason,
 		"head_sha": res.headSHA, "base_sha": res.baseSHA, "branch": in.runBranch,
 		"scenario_ids": strings.Join(res.scenarioIDs, ","), "amended_ids": strings.Join(res.amended, ","),
-		"retired_ids": strings.Join(retiredIDs(in.retired), ","),
+		"retired_ids":    strings.Join(retiredIDs(in.retired), ","),
+		"push_attempted": strconv.FormatBool(res.pushAttempted),
 	})
 	if res.outcome != persistPushed {
 		if res.retirementsLedgered {
@@ -762,6 +804,7 @@ func persistAndReportAcceptanceScenarios(ctx context.Context, cfg config, client
 		} else {
 			drop.note(res.outcome + ":" + res.reason)
 		}
+		reportAcceptanceScenariosNotPushed(ctx, cfg, client, issued, in.runBranch, res, logSink)
 		return
 	}
 	if client == nil || issued == nil {
@@ -791,6 +834,38 @@ func persistAndReportAcceptanceScenarios(ctx context.Context, cfg config, client
 		"head_sha": res.headSHA, "base_sha": res.baseSHA,
 		"scenario_ids": strings.Join(res.scenarioIDs, ","), "retired_ids": strings.Join(retiredIDs(in.retired), ","),
 	})
+}
+
+// reportAcceptanceScenariosNotPushed ships the acceptance_scenarios_not_pushed
+// report (#5307) for a non-push persist exit, best-effort: the backend records
+// the outcome the fishhawk_await_stage acceptance hold waits for. A nil client
+// or unissued key ships nothing. A ship error logs
+// acceptance_scenarios_not_pushed_report_failed and never changes the stage
+// outcome or the drop reporter. res.reason is already redacted by the caller;
+// an empty reason falls back to the outcome name (the backend requires one).
+func reportAcceptanceScenariosNotPushed(ctx context.Context, cfg config, client uploadClient, issued *upload.IssuedKey,
+	runBranch string, res acceptancePersistResult, logSink io.Writer) {
+	if client == nil || issued == nil {
+		return
+	}
+	reason := res.reason
+	if reason == "" {
+		reason = res.outcome
+	}
+	if _, err := client.ShipPullRequest(ctx, upload.ShipPullRequestArgs{
+		RunID:          cfg.runID,
+		StageID:        cfg.stageID,
+		PrivateKey:     issued.PrivateKey,
+		Outcome:        upload.OutcomeAcceptanceScenariosNotPushed,
+		PersistOutcome: res.outcome,
+		PushAttempted:  res.pushAttempted,
+		Reason:         boundPersistReason(reason),
+		Branch:         runBranch,
+	}); err != nil {
+		logEvent(logSink, "acceptance_scenarios_not_pushed_report_failed", map[string]string{
+			"run_id": cfg.runID, "stage_id": cfg.stageID, "persist_outcome": res.outcome, "detail": err.Error(),
+		})
+	}
 }
 
 // maxReplayCoverageIDs caps each id list logged on acceptance_replay_coverage,

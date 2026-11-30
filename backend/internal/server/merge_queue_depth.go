@@ -6,8 +6,10 @@ package server
 // requirement (a cached forge read), and the D6 stop and D1 capability outcome
 // from the TrainStore — and hands them to the pure mergequeue.ResolveDepth.
 // Every unreadable input fails closed to depth 1 with a named reason. The
-// candidate-building child (#5648) is the caller; no production call site
-// exists yet. docs/merge-queue.md § "Effective train depth" is the contract.
+// production callers are the merge-queue read (mergeQueueBaseViewFor,
+// merge_queue_read.go, ADR-150 D8 #5651), which resolves for the head-of-line
+// entry's run, and the candidate-building child (#5648) once it lands.
+// docs/merge-queue.md § "Effective train depth" is the contract.
 
 import (
 	"context"

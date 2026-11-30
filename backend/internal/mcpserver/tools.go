@@ -68,6 +68,13 @@ type runResolver struct {
 	// exercise the window-elapsed and caller-cap releases without a 120s wait.
 	acceptanceVerdictWindow time.Duration
 
+	// acceptancePersistWindow, when non-zero, OVERRIDES
+	// acceptanceScenariosPersistInFlightWindow for the #5307 scenario-corpus
+	// persist hold and for get_run_status's scenarios_persist classification.
+	// Tests inject a tiny or a huge value to exercise the pending / unknown
+	// releases without a 180s wait.
+	acceptancePersistWindow time.Duration
+
 	// strandProbeTTL is how long fishhawk_await_review reuses one resolved
 	// /healthz process_start before re-probing WITHIN a single call (#2712).
 	// Zero falls back to strandProbeCacheTTL; tests inject a sub-millisecond
@@ -1956,7 +1963,7 @@ type GetRunStatusOutput struct {
 	// FAILED acceptance VERDICT leaves the stage 'succeeded' — this field
 	// tracks stage EXECUTION, not the verdict; read the acceptance_outcome_recorded
 	// audit entry (and next_actions) for the verdict + triage disposition.
-	AcceptanceStageWaitStatus *StageWaitStatus `json:"acceptance_stage_wait_status,omitempty" jsonschema:"execution lifecycle for the acceptance stage (E31.9): status is one of pending, running, succeeded, failed, cancelled, superseded (a coarser BUCKET than the raw stage 'state' the REST API reports; the mapping is total: pending -> pending, awaiting_host_dispatch -> pending, dispatched -> pending, awaiting_approval -> pending, awaiting_children -> pending, awaiting_input -> pending, awaiting_scope_decision -> pending, awaiting_deploy_approval -> pending, awaiting_deployment -> pending, running -> running, succeeded -> succeeded, failed -> failed, cancelled -> cancelled, superseded -> superseded, and any state added later also buckets to pending; superseded is TERMINAL — a merge made the stage unreachable (#3083) — so a wait on it resolves). Re-polling fishhawk_get_run_status is the AUTHORITATIVE way to await terminal; while non-terminal it carries a server-suggested poll_interval_seconds cadence plus (when the agent wall clock is known) elapsed_seconds, agent_timeout_seconds and deadline_seconds_remaining. Omitted when no acceptance stage exists. A FAILED acceptance VERDICT leaves the stage succeeded — this tracks execution, not the verdict; read the acceptance_outcome_recorded audit entry and next_actions for the verdict + deterministic-triage disposition. verdict_pending is true when the stage settled succeeded within the ~2-minute in-flight window and no verdict is visible yet (the runner ships it AFTER the trace upload settles the stage, #4072): wait (fishhawk_await_stage holds for it) — do NOT fishhawk_retry_stage"`
+	AcceptanceStageWaitStatus *StageWaitStatus `json:"acceptance_stage_wait_status,omitempty" jsonschema:"execution lifecycle for the acceptance stage (E31.9): status is one of pending, running, succeeded, failed, cancelled, superseded (a coarser BUCKET than the raw stage 'state' the REST API reports; the mapping is total: pending -> pending, awaiting_host_dispatch -> pending, dispatched -> pending, awaiting_approval -> pending, awaiting_children -> pending, awaiting_input -> pending, awaiting_scope_decision -> pending, awaiting_deploy_approval -> pending, awaiting_deployment -> pending, running -> running, succeeded -> succeeded, failed -> failed, cancelled -> cancelled, superseded -> superseded, and any state added later also buckets to pending; superseded is TERMINAL — a merge made the stage unreachable (#3083) — so a wait on it resolves). Re-polling fishhawk_get_run_status is the AUTHORITATIVE way to await terminal; while non-terminal it carries a server-suggested poll_interval_seconds cadence plus (when the agent wall clock is known) elapsed_seconds, agent_timeout_seconds and deadline_seconds_remaining. Omitted when no acceptance stage exists. A FAILED acceptance VERDICT leaves the stage succeeded — this tracks execution, not the verdict; read the acceptance_outcome_recorded audit entry and next_actions for the verdict + deterministic-triage disposition. verdict_pending is true when the stage settled succeeded within the ~2-minute in-flight window and no verdict is visible yet (the runner ships it AFTER the trace upload settles the stage, #4072): wait (fishhawk_await_stage holds for it) — do NOT fishhawk_retry_stage. scenarios_persist (#5307) is present only on a succeeded stage whose CURRENT attempt's verdict the runner shipped, read through dedicated cursor-followed category reads so audit_limit never hides it: the outcome of the runner's post-verdict scenario-corpus persist step, which may push a commit that moves the run-branch head — pending true (do not merge, rebase or vouch yet), push_attempted true or outcome unknown (the tip is UNCONFIRMED; read fishhawk_list_audit), persist_pushed (read its head_sha). Omitted when a newer dispatch/reopen anchor sits above the verdict, for a short-circuit or bearer verdict, or when a read failed"`
 	// Budget is the workflow's current periodic-budget status (#693 /
 	// ADR-030), fetched best-effort. Omitted when the workflow declares
 	// no budget or the fetch failed — DISPLAY-ONLY, never gates a run.
@@ -2603,9 +2610,16 @@ func (r *runResolver) getRunStatus(ctx context.Context, req *mcp.CallToolRequest
 	// acceptance_outcome_recorded rather than the recent slice, so the block
 	// cannot age out. On any error the field stays nil — never fails the
 	// snapshot.
+	//
+	// E106.64 / #5307: the SAME cursor-followed acceptance_outcome_recorded read
+	// feeds the scenarios_persist block (acceptanceScenariosPersistFor), which
+	// adds its anchor and persist category reads only for a succeeded stage
+	// whose newest verdict the runner shipped.
 	var acceptanceTranscript *AcceptanceTranscriptStatus
 	if acceptanceStageWaitStatus != nil {
-		acceptanceTranscript = r.acceptanceTranscriptFor(ctx, runID)
+		outcomes, outcomesErr := r.listAcceptanceAuditCategory(ctx, runID, auditCategoryAcceptanceOutcomeRecorded, "")
+		acceptanceTranscript = acceptanceTranscriptFrom(outcomes, outcomesErr)
+		acceptanceStageWaitStatus.ScenariosPersist = r.acceptanceScenariosPersistFor(ctx, runID, stages, outcomes, outcomesErr, waitNow)
 	}
 
 	// Best-effort grooming-apply progress (E54.77 / #3232). One small
@@ -2817,7 +2831,7 @@ func (r *runResolver) securityFindingsFor(ctx context.Context, runID uuid.UUID) 
 	return out
 }
 
-// acceptanceTranscriptFor projects the `transcript` block of the NEWEST
+// acceptanceTranscriptFrom projects the `transcript` block of the NEWEST
 // acceptance_outcome_recorded entry (E72.5 / #3329) — a dedicated category
 // read, mirroring securityFindingsFor, so the block never ages out of the
 // recent slice. Returns nil (the field is omitted) on any read/decode error,
@@ -2827,10 +2841,12 @@ func (r *runResolver) securityFindingsFor(ctx context.Context, runID uuid.UUID) 
 // The block is carried as the backend recorded it — including a suppressed
 // summary — because the verdict is authoritative and this surface must not
 // synthesize a per-criterion story the backend refused to record.
-func (r *runResolver) acceptanceTranscriptFor(ctx context.Context, runID uuid.UUID) *AcceptanceTranscriptStatus {
-	entries, _, err := r.api.ListRunAudit(ctx, runID, ListRunAuditFilter{
-		Category: auditCategoryAcceptanceOutcomeRecorded,
-	})
+//
+// The read itself is getRunStatus's cursor-followed
+// listAcceptanceAuditCategory (#5307 TT3), shared with the scenarios_persist
+// block, so the newest outcome is found even past the endpoint's first
+// sequence-ascending page.
+func acceptanceTranscriptFrom(entries []AuditEntry, err error) *AcceptanceTranscriptStatus {
 	if err != nil || len(entries) == 0 {
 		return nil
 	}
