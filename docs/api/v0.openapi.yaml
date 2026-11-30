@@ -4232,7 +4232,7 @@ components:
       description: A stage's concurrency block with every holder outside this repository's visible live runs reduced to `other_holders`.
       required: [status, group, limit, holders, other_holders, enqueued_at, waiter_live, groups]
       properties:
-        status: { type: string, enum: [holding, queued] }
+        status: { type: string, enum: [awaiting_concurrency_slot, holding] }
         group: { type: string }
         limit: { type: integer }
         position: { type: integer }

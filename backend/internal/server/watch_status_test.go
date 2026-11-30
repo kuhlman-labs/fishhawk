@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/scopeamendment"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/workmgmt"
 )
 
 // The watch-status handler fakes (K12: defined here; the existing stubs are
@@ -132,16 +134,33 @@ func (a *wstAudit) seed(id uuid.UUID, cat string, seq int64, at time.Time) {
 		Payload: json.RawMessage(`{"reason":"held for review","actor":"github:op"}`)})
 }
 
-// wstQueue serves seeded bases and entries.
+// wstQueue serves seeded bases, entries and unresolved ejections (it is a
+// mergequeue.EjectionReader), with a per-base view read error.
 type wstQueue struct {
 	mergequeue.Store
-	bases   []mergequeue.Base
-	entries map[mergequeue.Base][]mergequeue.Entry
+	bases     []mergequeue.Base
+	entries   map[mergequeue.Base][]mergequeue.Entry
+	ejections map[mergequeue.Base][]mergequeue.Entry
+	listErr   map[mergequeue.Base]error
+}
+
+func newWstQueue() *wstQueue {
+	return &wstQueue{entries: map[mergequeue.Base][]mergequeue.Entry{}, ejections: map[mergequeue.Base][]mergequeue.Entry{},
+		listErr: map[mergequeue.Base]error{}}
 }
 
 func (q *wstQueue) ActiveBases(context.Context) ([]mergequeue.Base, error) { return q.bases, nil }
 func (q *wstQueue) ListForBase(_ context.Context, b mergequeue.Base) ([]mergequeue.Entry, error) {
+	if err := q.listErr[b]; err != nil {
+		return nil, err
+	}
 	return q.entries[b], nil
+}
+func (q *wstQueue) LatestForRun(context.Context, uuid.UUID) (mergequeue.Entry, bool, error) {
+	return mergequeue.Entry{}, false, nil
+}
+func (q *wstQueue) UnresolvedEjections(_ context.Context, b mergequeue.Base, _ int) ([]mergequeue.Entry, error) {
+	return q.ejections[b], nil
 }
 func (q *wstQueue) RecentLineTurns(context.Context, mergequeue.Base, int) ([]time.Duration, error) {
 	return []time.Duration{10 * time.Minute}, nil
@@ -215,7 +234,7 @@ func newWatchFixture(t *testing.T) *wstFixture {
 		aud:   &wstAudit{},
 		conc:  &wstConc{rows: map[uuid.UUID]concurrency.Status{}},
 		hb:    &wstHeartbeats{},
-		queue: &wstQueue{entries: map[mergequeue.Base][]mergequeue.Entry{}},
+		queue: newWstQueue(),
 		sar:   newFakeScopeAmendmentRepo(),
 	}
 	f.cfg = Config{Addr: "127.0.0.1:0", CampaignRepo: f.camps, RunRepo: f.runs, AuditRepo: f.aud,
@@ -350,18 +369,39 @@ func wstItems(c map[string]any) []map[string]any {
 }
 
 // TestWatchStatus_WritesNothing seeds the states the campaign status read
-// settles (a running item linked to a TERMINAL run) and releases (a DUE
-// campaign dispatch hold), reads watch status, and requires every write
-// counter and row unchanged. The fixture-validity control then calls the
-// campaign status read with the same caller, which settles the item: the
-// fixture is reconcilable, so the no-write result is not vacuous.
+// settles (a running item linked to a TERMINAL run), releases (a DUE campaign
+// dispatch hold) and refreshes (an UNSTARTED item whose tracker reports a new
+// blocked-by edge, with the dependency refresh enabled and a write:campaigns
+// caller), reads watch status, and requires every write counter, row and
+// dependency edge unchanged and the tracker never read. The fixture-validity
+// control then calls the campaign status read with the same caller on the
+// same fixture: it settles the item, releases the hold and records
+// campaign_dependencies_refreshed, so the no-write result is not vacuous.
 func TestWatchStatus_WritesNothing(t *testing.T) {
 	f := newWatchFixture(t)
+	f.cfg.CampaignDependencyRefresh = true
+	res := &appendResolver{name: workmgmt.Default().Provider, deps: map[int][]int{11: {12}}, autonomy: map[int]string{}, satisfied: map[int]bool{}}
+	if prev, err := workmgmt.Get(res.name); err == nil {
+		t.Cleanup(func() { workmgmt.Register(prev) })
+	}
+	workmgmt.Register(res)
 	done := seedRun(f.runs.fakeRepo, wstRepo, "feature_change", run.StateSucceeded, wsNow.Add(-time.Hour))
 	item := &campaign.Item{IssueRef: "issue:10", State: campaign.ItemStateRunning, RunID: &done.ID}
-	c := f.campaign("", campaign.StateRunning, item)
+	unstarted := &campaign.Item{IssueRef: "issue:11", State: campaign.ItemStatePending}
+	blocker := &campaign.Item{IssueRef: "issue:12", State: campaign.ItemStatePending}
+	c := f.campaign("", campaign.StateRunning, item, unstarted, blocker)
 	due := wsNow.Add(-time.Hour)
 	f.camps.holds[c.ID] = &campaign.DispatchHold{CampaignID: c.ID, HotfixItemID: item.ID, HeldAt: due.Add(-time.Hour), ExpiresAt: due}
+	edges := func() map[string][]string {
+		f.camps.mu.Lock()
+		defer f.camps.mu.Unlock()
+		out := map[string][]string{}
+		for _, it := range f.camps.itemsByCmp[c.ID] {
+			out[it.IssueRef] = append([]string{}, it.DependsOn...)
+		}
+		return out
+	}
+	before := edges()
 
 	caller := wstIdentity("", "read:runs", "read:audit", "write:campaigns")
 	_, _ = f.body(caller)
@@ -374,8 +414,15 @@ func TestWatchStatus_WritesNothing(t *testing.T) {
 	if n := len(f.aud.entries); n != 0 || f.aud.appends != 0 {
 		t.Fatalf("watch status appended audit (%d global, %d run)", n, f.aud.appends)
 	}
+	if after := edges(); !reflect.DeepEqual(after, before) {
+		t.Fatalf("watch status changed dependency edges: %v -> %v", before, after)
+	}
+	if n := res.callCount(); n != 0 {
+		t.Fatalf("watch status read the tracker %d time(s); it must never refresh dependencies", n)
+	}
 
-	// Fixture-validity control: the campaign status read settles the same item.
+	// Fixture-validity control: the campaign status read, same caller and
+	// fixture, settles the item, releases the hold and refreshes the edge.
 	req := httptest.NewRequest(http.MethodGet, "/v0/campaigns/"+c.ID.String()+"/status", nil)
 	req.SetPathValue("campaign_id", c.ID.String())
 	w := httptest.NewRecorder()
@@ -385,6 +432,15 @@ func TestWatchStatus_WritesNothing(t *testing.T) {
 	}
 	if item.State == campaign.ItemStateRunning {
 		t.Fatal("fixture invalid: the campaign status read did not settle the item, so the no-write check is vacuous")
+	}
+	if f.camps.holds[c.ID] != nil {
+		t.Fatal("fixture invalid: the campaign status read did not release the due hold, so the hold check is vacuous")
+	}
+	if n := f.aud.count(categoryCampaignDependenciesRefreshed); n != 1 {
+		t.Fatalf("fixture invalid: campaign status recorded %d campaign_dependencies_refreshed rows, want 1", n)
+	}
+	if got := edges()["issue:11"]; !containsRef(got, "issue:12") {
+		t.Fatalf("fixture invalid: campaign status left issue:11's edges %v, want issue:12 added", got)
 	}
 }
 
@@ -457,9 +513,10 @@ func TestWatchStatus_UntenantedCallerSeesNoTenantedRows(t *testing.T) {
 // visibility half of readAccess (runRowVisible's repoFilter) keeps a run in a
 // repository the caller's mirror denies out of the body: as a linked run (its
 // run_id, awaiting, plan_gate and pending amendment), as a pause reason's run
-// and as a queue entry. A linked run in a second repository the mirror admits
-// stays present, and a mirror fault for a repository fails closed and names
-// repository_visibility read_failed.
+// and as a queue entry, and (the lineage walk's arm) as a same-account child
+// of a VISIBLE linked run whose own repository is denied. A linked run in a
+// second repository the mirror admits stays present, and a mirror fault for a
+// repository fails closed and names repository_visibility read_failed.
 func TestWatchStatus_CrossRepoRunRepositoryVisibility(t *testing.T) {
 	const deniedRepo, visibleRepo, brokenRepo = "acme/denied", "acme/visible", "acme/broken"
 	f := newWatchFixture(t)
@@ -473,6 +530,13 @@ func TestWatchStatus_CrossRepoRunRepositoryVisibility(t *testing.T) {
 	f.amendment(denied.ID, deniedPlan.ID, "secret/denied-repo.go", "denied repo reason")
 	f.amendment(visible.ID, visiblePlan.ID, "visible/other-repo.go", "visible repo reason")
 	f.amendment(broken.ID, brokenPlan.ID, "secret/broken-repo.go", "broken repo reason")
+	// A SAME-ACCOUNT child of the visible linked run, in the denied
+	// repository: only the lineage walk's repository arm drops its amendment.
+	child := seedRun(f.runs.fakeRepo, deniedRepo, "feature_change", run.StateRunning, wsNow.Add(-time.Hour))
+	child.AccountID, child.ParentRunID = wstAcctA, &visible.ID
+	childStage := &run.Stage{ID: uuid.New(), RunID: child.ID, Sequence: 1, Type: run.StageTypeImplement, State: run.StageStateRunning}
+	f.runs.stagesByRun[child.ID] = []*run.Stage{childStage}
+	f.amendment(child.ID, childStage.ID, "secret/denied-child.go", "denied child reason")
 	f.campaign(wstAcctA, campaign.StateRunning,
 		&campaign.Item{IssueRef: "issue:60", State: campaign.ItemStateRunning, RunID: &denied.ID},
 		&campaign.Item{IssueRef: "issue:61", State: campaign.ItemStateRunning, RunID: &visible.ID},
@@ -490,7 +554,8 @@ func TestWatchStatus_CrossRepoRunRepositoryVisibility(t *testing.T) {
 		SessionID: "00000000-0000-0000-0000-0000000000a2", AccountID: wstAcctA}
 	raw, m := f.body(caller)
 	for _, leak := range []string{denied.ID.String(), deniedPlan.ID.String(), "secret/denied-repo.go", "denied repo reason",
-		broken.ID.String(), brokenPlan.ID.String(), "secret/broken-repo.go", "broken repo reason", deniedRepo, brokenRepo} {
+		broken.ID.String(), brokenPlan.ID.String(), "secret/broken-repo.go", "broken repo reason", deniedRepo, brokenRepo,
+		child.ID.String(), childStage.ID.String(), "secret/denied-child.go", "denied child reason"} {
 		if strings.Contains(raw, leak) {
 			t.Errorf("body names %q from a repository the caller cannot see:\n%s", leak, raw)
 		}
@@ -525,6 +590,117 @@ func TestWatchStatus_CrossRepoRunRepositoryVisibility(t *testing.T) {
 	if len(q) != 1 || len(q[0].(map[string]any)["entries"].([]any)) != 0 {
 		t.Errorf("merge_queue = %v, want the base with no entry (its run is in a denied repository)", q)
 	}
+}
+
+// TestWatchStatus_RepoVisibilityRefuses: a caller whose repository-visibility
+// mirror denies every repository gets 403 repo_forbidden on the requested
+// repository, before any section is composed.
+func TestWatchStatus_RepoVisibilityRefuses(t *testing.T) {
+	f := newWatchFixture(t)
+	f.cfg.RepoVisibility = &wstRepoVisibility{}
+	r, _ := f.run(wstAcctA, false)
+	caller := Identity{Subject: "github:alice", UserID: "00000000-0000-0000-0000-0000000000a1",
+		SessionID: "00000000-0000-0000-0000-0000000000a2", AccountID: wstAcctA}
+	w := f.get(caller)
+	if w.Code != http.StatusForbidden || hdErrCode(t, w) != "repo_forbidden" || strings.Contains(w.Body.String(), r.ID.String()) {
+		t.Fatalf("deny-all mirror = %d %s, want 403 repo_forbidden naming no run", w.Code, w.Body.String())
+	}
+}
+
+// TestWatchStatus_TruncatedWhenForeignRowsFillBound: the list bound applies
+// BEFORE the visibility filter (endpoints.md), so another account's rows can
+// fill it for an untenanted caller and crowd out the caller's older rows. The
+// truncated flags still report it, and no foreign row reaches the body.
+func TestWatchStatus_TruncatedWhenForeignRowsFillBound(t *testing.T) {
+	f := newWatchFixture(t)
+	own := seedRun(f.runs.fakeRepo, wstRepo, "feature_change", run.StateRunning, wsNow.Add(-48*time.Hour))
+	ownCampaign := f.campaign("", campaign.StateRunning)
+	ownCampaign.CreatedAt = wsNow.Add(-48 * time.Hour)
+	foreignRuns := map[string]bool{}
+	for i := 0; i < watchStatusRunLimit; i++ {
+		r := seedRun(f.runs.fakeRepo, wstRepo, "feature_change", run.StateRunning, wsNow.Add(-time.Duration(i+1)*time.Minute))
+		r.AccountID = wstAcctA
+		foreignRuns[r.ID.String()] = true
+	}
+	for i := 0; i < watchStatusCampaignLimit; i++ {
+		f.campaign(wstAcctA, campaign.StateRunning)
+	}
+	raw, m := f.body(wstIdentity(""))
+	if m["runs_truncated"] != true || m["campaigns_truncated"] != true {
+		t.Fatalf("runs_truncated = %v, campaigns_truncated = %v, want both true (foreign rows fill each bound)",
+			m["runs_truncated"], m["campaigns_truncated"])
+	}
+	for id := range foreignRuns {
+		if strings.Contains(raw, id) {
+			t.Fatalf("body names account A's run %s:\n%s", id, raw)
+		}
+	}
+	if runs, _ := m["runs"].([]any); len(runs) != 0 || strings.Contains(raw, own.ID.String()) {
+		t.Fatalf("runs = %v: the bound applies before the visibility filter, so the older own run is cut", runs)
+	}
+	if len(wstCampaigns(m)) != 0 {
+		t.Fatalf("campaigns = %v, want none (the bound is filled by account A's newer campaigns)", m["campaigns"])
+	}
+}
+
+// TestWatchStatus_DegradedReadsOmitSections: a live run whose stage read
+// fails was never evaluated, so stranded_stages, dispatcher_blocked_stages
+// and concurrency_groups are omitted, never rendered without it (the healthy
+// run would otherwise read stranded); a failed base view omits merge_queue,
+// never a partial or empty list. Each arm's control is the same fixture
+// healthy.
+func TestWatchStatus_DegradedReadsOmitSections(t *testing.T) {
+	t.Run("run stage read fails", func(t *testing.T) {
+		for _, fail := range []bool{false, true} {
+			f := newWatchFixture(t)
+			strand, _ := f.run("", true)
+			broken, _ := f.run("", false)
+			if fail {
+				f.runs.stagesErr[broken.ID] = errors.New("stage read failed")
+			}
+			raw, m := f.body(wstIdentity(""))
+			if !fail {
+				st, _ := m["stranded_stages"].([]any)
+				_, groups := m["concurrency_groups"]
+				if len(st) != 1 || st[0].(map[string]any)["run_id"] != strand.ID.String() || !groups {
+					t.Fatalf("healthy control: want the stranded run and concurrency_groups:\n%s", raw)
+				}
+				continue
+			}
+			for _, k := range []string{"stranded_stages", "dispatcher_blocked_stages", "concurrency_groups"} {
+				if _, ok := m[k]; ok {
+					t.Errorf("%s present although a live run's stages could not be read:\n%s", k, raw)
+				}
+			}
+			if !wstUnavailable(m, watchSourceRunStages, watchReasonReadFailed) {
+				t.Errorf("unavailable does not name run_stages read_failed: %v", m["unavailable"])
+			}
+		}
+	})
+	t.Run("base view read fails", func(t *testing.T) {
+		for _, fail := range []bool{false, true} {
+			f := newWatchFixture(t)
+			mainBase := mergequeue.Base{Repo: wstRepo, BaseRef: "main"}
+			release := mergequeue.Base{Repo: wstRepo, BaseRef: "release"}
+			f.queue.bases = []mergequeue.Base{mainBase, release}
+			if fail {
+				f.queue.listErr[release] = errors.New("queue store down")
+			}
+			raw, m := f.body(wstIdentity(""))
+			if !fail {
+				if q, _ := m["merge_queue"].([]any); len(q) != 2 {
+					t.Fatalf("healthy control: merge_queue = %v, want both bases", m["merge_queue"])
+				}
+				continue
+			}
+			if _, ok := m["merge_queue"]; ok {
+				t.Errorf("merge_queue present although a base could not be read:\n%s", raw)
+			}
+			if !wstUnavailable(m, watchSourceMergeQueue, watchReasonReadFailed) {
+				t.Errorf("unavailable does not name merge_queue read_failed: %v", m["unavailable"])
+			}
+		}
+	})
 }
 
 // TestWatchStatus_ForeignHolderIDsAbsent: holders are account-scoped, not
@@ -826,13 +1002,28 @@ func TestWatchStatusMapping_MergeQueue(t *testing.T) {
 		{ID: uuid.New(), RunID: mine.ID, Repo: wstRepo, BaseRef: "main", State: mergequeue.StateHeld, EnqueuedAt: wsNow},
 	}
 	f.queue.entries[other] = []mergequeue.Entry{{ID: uuid.New(), RunID: uuid.New(), State: mergequeue.StateHeld}}
+	// One unresolved ejection on a foreign run and one on a visible run: only
+	// readMergeQueue's per-run visibility filter keeps the foreign one out.
+	ejectedMine, _ := f.run("", false)
+	settled := wsNow.Add(-time.Minute)
+	foreignEj, mineEj := uuid.New(), uuid.New()
+	f.queue.ejections[base] = []mergequeue.Entry{
+		{ID: foreignEj, RunID: foreign.ID, Repo: wstRepo, BaseRef: "main", State: mergequeue.StateEjected,
+			EjectReason: mergeCandidateQueueReasonVerifyFailed, SettledAt: &settled, EnqueuedAt: wsNow.Add(-time.Hour)},
+		{ID: mineEj, RunID: ejectedMine.ID, Repo: wstRepo, BaseRef: "main", State: mergequeue.StateEjected,
+			EjectReason: mergeCandidateQueueReasonVerifyFailed, SettledAt: &settled, EnqueuedAt: wsNow.Add(-time.Hour)},
+	}
 	raw, m := f.body(wstIdentity(""))
-	if strings.Contains(raw, foreign.ID.String()) || strings.Contains(raw, unreadable.String()) || strings.Contains(raw, `"release"`) {
-		t.Fatalf("body names a foreign or unverifiable queue run, or another account's base:\n%s", raw)
+	if strings.Contains(raw, foreign.ID.String()) || strings.Contains(raw, foreignEj.String()) || strings.Contains(raw, unreadable.String()) || strings.Contains(raw, `"release"`) {
+		t.Fatalf("body names a foreign or unverifiable queue run or ejection, or another account's base:\n%s", raw)
 	}
 	q := m["merge_queue"].([]any)
 	if len(q) != 1 || len(q[0].(map[string]any)["entries"].([]any)) != 1 || q[0].(map[string]any)["head_of_line"] != nil {
 		t.Fatalf("merge_queue = %v, want one base, one entry, no head of line (the head's run is foreign)", q)
+	}
+	ej, _ := q[0].(map[string]any)["ejections"].([]any)
+	if len(ej) != 1 || ej[0].(map[string]any)["entry_id"] != mineEj.String() || ej[0].(map[string]any)["run_id"] != ejectedMine.ID.String() {
+		t.Fatalf("ejections = %v, want only the visible run's ejection %s", ej, mineEj)
 	}
 	if !wstUnavailable(m, watchSourceMergeQueue, watchReasonReadFailed) {
 		t.Fatalf("a run read error must name merge_queue read_failed: %v", m["unavailable"])
@@ -866,5 +1057,18 @@ func TestOpenAPI_WatchStatusDocumented(t *testing.T) {
 		if !strings.Contains(string(b), want) {
 			t.Errorf("docs/api/v0.openapi.yaml lacks %q", want)
 		}
+	}
+	// WatchStageConcurrency.status is exactly what toStageConcurrency emits
+	// (watchRedactConcurrency copies it unchanged).
+	block := string(b)
+	if i := strings.Index(block, "    WatchStageConcurrency:\n"); i >= 0 {
+		block = block[i:]
+		if j := strings.Index(block[1:], "\n    Watch"); j >= 0 {
+			block = block[:j+1]
+		}
+	}
+	want := "status: { type: string, enum: [" + stageConcurrencyStatusQueued + ", " + stageConcurrencyStatusHolding + "] }"
+	if !strings.Contains(block, want) {
+		t.Errorf("WatchStageConcurrency.status must be %q, the values the server emits:\n%s", want, block)
 	}
 }

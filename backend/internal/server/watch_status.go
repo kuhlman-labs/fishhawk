@@ -31,8 +31,10 @@ package server
 // Degrade. The campaign and run list reads fail the request (500). Every other
 // failed or unwired input is named in `unavailable` (read_failed or
 // unconfigured) and its derived section is OMITTED, never rendered empty; a
-// failed concurrency, heartbeat or dispatch-hold read therefore never yields a
-// stranded stage or a verify_not_dispatched phase.
+// failed concurrency, heartbeat, dispatch-hold or live-run stage read therefore
+// never yields a stranded stage (a failed stage read also omits
+// concurrency_groups), and a failed concurrency read never yields a
+// verify_not_dispatched phase. One failed base view omits merge_queue whole.
 //
 // The section projections are pure and live in watch_status_sections.go.
 
@@ -64,7 +66,9 @@ const (
 )
 
 // watchStatusCampaignLimit and watchStatusRunLimit bound each list read; a
-// list that fills its bound sets campaigns_truncated / runs_truncated.
+// list that fills its bound sets campaigns_truncated / runs_truncated. The
+// bound applies BEFORE the visibility filter (an untenanted caller's list
+// query has no account constraint), so other accounts' rows can fill it.
 const (
 	watchStatusCampaignLimit = 50
 	watchStatusRunLimit      = 100
@@ -318,10 +322,15 @@ func (s *Server) composeWatchStatus(ctx context.Context, caller, repo string, fi
 		c.addUnavailable(u)
 		strandedFailed = append(strandedFailed, u)
 	}
+	// A live run whose stages could not be read was never evaluated, so the
+	// stranded lists and concurrency_groups (built from every live run's
+	// stages) are omitted rather than rendered without it.
+	stagesFailed := false
 	for _, r := range live {
 		ls := &liveState{run: r}
 		if st, err := c.listStages(r.ID); err != nil {
-			c.addUnavailable(watchUnavailable{Source: watchSourceRunStages, Reason: watchReasonReadFailed, RunID: r.ID.String()})
+			failHold(watchUnavailable{Source: watchSourceRunStages, Reason: watchReasonReadFailed, RunID: r.ID.String()})
+			stagesFailed = true
 		} else {
 			ls.stages, ls.stagesOK = st, true
 		}
@@ -409,7 +418,7 @@ func (s *Server) composeWatchStatus(ctx context.Context, caller, repo string, fi
 		}
 		resp.Runs = append(resp.Runs, wr)
 	}
-	if slotErr == nil {
+	if slotErr == nil && !stagesFailed {
 		groups := watchConcurrencyGroups(blocks, c.local)
 		resp.ConcurrencyGroups = &groups
 	}
@@ -779,8 +788,9 @@ type watchQueueRead struct {
 // readMergeQueue reads every active base of the caller's account on this
 // repository and applies ONE visibility decision per run to entries[],
 // head_of_line and ejections[] (K4). A run read error names merge_queue
-// unavailable and drops the entry, never silently. nil with the queue
-// unwired or its base listing failed (named unavailable).
+// unavailable and drops the entry, never silently. nil (the section omitted,
+// named unavailable) with the queue unwired, its base listing failed, or any
+// one base's view read failed: a partial list would read as the whole queue.
 func (c *watchComposer) readMergeQueue() []watchQueueRead {
 	if c.s.cfg.MergeQueue == nil {
 		c.addUnavailable(watchUnavailableFor(watchSourceMergeQueue, errWatchSourceUnconfigured))
@@ -792,6 +802,7 @@ func (c *watchComposer) readMergeQueue() []watchQueueRead {
 		return nil
 	}
 	out := []watchQueueRead{}
+	baseFailed := false
 	for _, b := range all {
 		if b.AccountID != c.caller || b.Repo != c.repo {
 			continue
@@ -799,7 +810,8 @@ func (c *watchComposer) readMergeQueue() []watchQueueRead {
 		view, err := c.s.mergeQueueBaseViewFor(c.ctx, b)
 		if err != nil {
 			c.addUnavailable(watchUnavailable{Source: watchSourceMergeQueue, Reason: watchReasonReadFailed,
-				Detail: "base " + b.BaseRef + " could not be read; it is omitted"})
+				Detail: "a base could not be read; merge_queue is omitted"})
+			baseFailed = true
 			continue
 		}
 		visible := func(raw string) bool {
@@ -837,6 +849,11 @@ func (c *watchComposer) readMergeQueue() []watchQueueRead {
 			}
 		}
 		out = append(out, q)
+	}
+	if baseFailed {
+		// A partial list would read as the whole queue (and one failed base
+		// alone as an empty one), so the section is omitted.
+		return nil
 	}
 	return out
 }

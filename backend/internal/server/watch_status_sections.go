@@ -333,7 +333,8 @@ type watchStrandedSection struct {
 }
 
 // watchStrandedStages is the section gate. Any failed or unwired input
-// (concurrency, heartbeats, dispatch holds) omits the WHOLE section and passes
+// (concurrency, heartbeats, dispatch holds, a live run's stages) omits the
+// WHOLE section and passes
 // the entries through: the composer builds candidates even when an input
 // failed, and such a candidate reads exactly like a stranded stage (no slot
 // row, no refusal, no hold), so this guard alone keeps a failed read from

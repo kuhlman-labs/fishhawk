@@ -810,8 +810,12 @@ section projections `watch_status_sections.go`.
 transition, or audit append. Items come from `watchCampaignItems` (a plain
 `ListCampaignItemsForCampaign`) and the hotfix hold from
 `CampaignRepo.GetDispatchHold`, so a due hold is reported and never released.
-Pinned by `TestWatchStatus_WritesNothing`, whose fixture-validity arm shows the
-campaign status read settling the same item.
+Pinned by `TestWatchStatus_WritesNothing`: its fixture also carries an
+unstarted item whose tracker reports a new blocked-by edge (dependency refresh
+enabled, a `write:campaigns` caller), and the read leaves every edge unchanged
+and never reads the tracker. Its fixture-validity arm shows the campaign
+status read, on the same fixture, settling the item, releasing the due hold
+and recording `campaign_dependencies_refreshed`.
 
 **Authorization**, each refusal before any store read: anonymous `401
 authentication_required`; run-bound subject `403 run_token_forbidden`;
@@ -821,8 +825,9 @@ allow-list refuses the dispatcher first with `host_dispatcher_route_forbidden`;
 `writeError`'s ADR-089 D2 hook records the seat's refusal); `read:runs`, then
 `read:audit`, each `403 insufficient_scope` naming the scope; a non-UUID
 account `500`; repository visibility `403 repo_forbidden`. Pinned by
-`TestWatchStatus_RequiresReadRunsAndReadAudit` and
-`TestWatchStatus_RefusesRunBoundHostDispatcherAndSeat`. Every run the read
+`TestWatchStatus_RequiresReadRunsAndReadAudit`,
+`TestWatchStatus_RefusesRunBoundHostDispatcherAndSeat` and
+`TestWatchStatus_RepoVisibilityRefuses`. Every run the read
 references (an item's linked run, a `pause_reason` run, an amendment's run and
 lineage, a queue entry's run) must pass the same `requireRunAccount`
 readAccess decision its source route applies: account ownership, and, for a
@@ -856,13 +861,24 @@ ids; the campaign-wide amendment walk is seeded from item copies with the
 foreign run cleared, and every returned amendment's run, `item_run_id` and
 lineage must be visible. Queue `entries[]`, `head_of_line` and `ejections[]`
 share one visibility decision per run; a run read error names `merge_queue`
-`read_failed` and omits the entry.
+`read_failed` and omits the entry. A base whose view cannot be read names
+`merge_queue` `read_failed` and omits the whole `merge_queue`, never a
+partial or empty list (`TestWatchStatus_DegradedReadsOmitSections`).
+
+**List bounds.** The run lists (100 per state) and campaign lists (50 per
+state) are bounded BEFORE the visibility filter: for an untenanted caller the
+list query has no account constraint, so other accounts' newer rows can fill
+the bound and cut the caller's older rows. `runs_truncated` /
+`campaigns_truncated` are set from the bounded read, so they report it
+(`TestWatchStatus_TruncatedWhenForeignRowsFillBound`); paging past filtered
+rows is not implemented.
 
 **Concurrency.** One `Concurrency.StatusForStages` call over every visible
 live run's stages and every live queue entry's pass stage, error kept. Holders
 outside this repository's visible live runs become `other_holders`.
 `waiters` lists only this repository's queried stages queued in the group; the
-group's full waiter list is not read (remaining scope).
+group's full waiter list is not read (remaining scope). A live run whose
+stages cannot be read omits `concurrency_groups`.
 
 **Stranded.** A live run's active stage (the earliest failed-or-non-terminal
 stage) is stranded when the run is `auto_dispatch` with `runner_kind: local`,
@@ -878,8 +894,10 @@ row's end is not observable once inactive, so a stage whose slot wait ended
 recently can read stranded up to one bound early. A stage excluded only by a
 paused, failing or capped fresh dispatcher is listed in
 `dispatcher_blocked_stages` with that cause instead. Any failed or unwired
-concurrency, heartbeat or dispatch-hold input omits both lists
-(`TestWatchStatus_ReadFailureNeverStrands`).
+concurrency, heartbeat or dispatch-hold input, or a live run whose stages
+cannot be read (`run_stages` `read_failed`), omits both lists
+(`TestWatchStatus_ReadFailureNeverStrands`,
+`TestWatchStatus_DegradedReadsOmitSections`).
 
 **Queue phase overlay.** A live `verifying` entry reads `verifying` only while
 its pass stage (the run's newest implement stage) is dispatched or running;
