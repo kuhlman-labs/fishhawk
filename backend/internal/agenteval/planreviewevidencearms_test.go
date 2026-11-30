@@ -21,12 +21,13 @@ import (
 // ---------------------------------------------------------------------------
 
 // armSender is the all-caught scripted sender whose architect answers follow
-// the rendered prompts of the checkout in.RepoRoot.
+// the rendered prompts of in: the remit of the checkout in.RepoRoot and the
+// frozen decision record at in.DecisionRecordRoot.
 func armSender(t *testing.T, in CatchRateInputs) *scriptedCatchSender {
 	t.Helper()
 	all := committedCatchTrials(t)
 	s := newScriptedCatchSender(t, all, all)
-	s.persona = personaScriptFor(t, in.RepoRoot)
+	s.persona = personaScriptForInputs(t, in)
 	return s
 }
 

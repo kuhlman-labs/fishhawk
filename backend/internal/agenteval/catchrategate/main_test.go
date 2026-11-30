@@ -19,13 +19,15 @@ const (
 	testPersonaCorpus = "../testdata/planreview-persona-corpus/architect"
 	testSecurity      = "../testdata/planreview-persona-corpus/security"
 	testRepoRoot      = "../../../.."
+	// testDecisionRecord is the committed FROZEN decision-record tree.
+	testDecisionRecord = "../testdata/planreview-catchrate/decision-record"
 )
 
 // testInputs is the committed arm-table inputs with the given conventions
 // fixture.
 func testInputs(conventions string) agenteval.CatchRateInputs {
 	return agenteval.CatchRateInputs{CorpusDir: testCorpus, ConventionsPath: conventions, PersonaCorpusDir: testPersonaCorpus,
-		SecurityCorpusDir: testSecurity, RepoRoot: testRepoRoot}
+		SecurityCorpusDir: testSecurity, RepoRoot: testRepoRoot, DecisionRecordRoot: testDecisionRecord}
 }
 
 // allCaughtSender answers every call with a verdict whose ONE concern names
@@ -585,5 +587,160 @@ func TestRun_PassesAfterArmSubsetRePin(t *testing.T) {
 	code, stdout, stderr := runGate("--evidence", path, "--corpus", testCorpus, "--conventions", conv)
 	if code != 0 || !strings.Contains(stdout, "catchrategate: PASS") {
 		t.Fatalf("exit %d after the subset re-pin, stdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+}
+
+// copyTree copies src (a directory) to dst.
+func copyTree(t *testing.T, src, dst string) {
+	t.Helper()
+	err := filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		r, _ := filepath.Rel(src, p)
+		target := filepath.Join(dst, r)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, b, 0o644)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// liveCopy is a temp checkout root holding docs/review and the given docs/adr.
+func liveCopy(t *testing.T, adr string) string {
+	t.Helper()
+	root := t.TempDir()
+	copyTree(t, filepath.Join(testRepoRoot, "docs", "review"), filepath.Join(root, "docs", "review"))
+	copyTree(t, adr, filepath.Join(root, "docs", "adr"))
+	return root
+}
+
+func assertNoRuleLine(t *testing.T, outs ...string) {
+	t.Helper()
+	for _, out := range outs {
+		if strings.Contains(out, "catchrategate: rule:") || strings.Contains(out, "catchrategate: per-arm rule:") {
+			t.Errorf("a decision-record mode printed the catch-rate rule line:\n%s", out)
+		}
+	}
+}
+
+// TestRun_FreezeThenTripwire drives both decision-record modes end to end
+// through the real CLI: a freeze into a temp tree lists every written path and
+// exits 0, the tripwire over it exits 0, and after a byte edit of a selected
+// record in the live root the tripwire exits 1 naming the case, the ADR and
+// the remedy. Neither mode prints the rule line.
+func TestRun_FreezeThenTripwire(t *testing.T) {
+	live := liveCopy(t, filepath.Join(testRepoRoot, "docs", "adr"))
+	frozen := t.TempDir()
+	code, stdout, stderr := runGate("--freeze-decision-record", "--repo-root", live, "--decision-record-root", frozen)
+	if code != 0 {
+		t.Fatalf("freeze: exit %d, stderr:\n%s", code, stderr)
+	}
+	for _, want := range []string{
+		filepath.Join(frozen, "docs", "adr", "index.json"),
+		filepath.Join(frozen, "docs", "adr", "002-postgres-access-layer-sqlc-pgx-vs-orm.md"),
+		"selection-equivalent",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("freeze stdout lacks %q:\n%s", want, stdout)
+		}
+	}
+	assertNoRuleLine(t, stdout, stderr)
+
+	code, stdout, stderr = runGate("--decision-record-tripwire", "--repo-root", live, "--decision-record-root", frozen)
+	if code != 0 || !strings.Contains(stdout, "catchrategate: decision-record tripwire: frozen tree is selection-equivalent to the live tree") {
+		t.Fatalf("tripwire on a fresh freeze: exit %d, stdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	assertNoRuleLine(t, stdout, stderr)
+
+	rec := filepath.Join(live, "docs", "adr", "002-postgres-access-layer-sqlc-pgx-vs-orm.md")
+	b, err := os.ReadFile(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rec, bytes.Replace(b, []byte("needs a way"), []byte("neads a way"), 1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr = runGate("--decision-record-tripwire", "--repo-root", live, "--decision-record-root", frozen)
+	if code != 1 {
+		t.Fatalf("tripwire after a live edit: exit %d, want 1; stderr:\n%s", code, stderr)
+	}
+	for _, want := range []string{"adr002-inline-sql-bypasses-sqlc", "ADR-002", "document bytes", "--freeze-decision-record", "FISHHAWK_AGENTEVAL_PLANREVIEW_ARMS=architect"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("tripwire stderr lacks %q:\n%s", want, stderr)
+		}
+	}
+	if strings.Contains(stdout, "selection-equivalent") {
+		t.Errorf("a tripped tripwire reported equivalence on stdout:\n%s", stdout)
+	}
+	assertNoRuleLine(t, stdout, stderr)
+}
+
+// TestRun_FreezeRefusesTheLiveTree: --decision-record-root naming the live
+// root exits 1 with the target refusal, and the live docs/adr is untouched.
+func TestRun_FreezeRefusesTheLiveTree(t *testing.T) {
+	live := liveCopy(t, filepath.Join(testRepoRoot, "docs", "adr"))
+	readme := filepath.Join(live, "docs", "adr", "README.md")
+	if _, err := os.Stat(readme); err != nil {
+		t.Fatalf("premise: the live docs/adr carries README.md: %v", err)
+	}
+	code, stdout, stderr := runGate("--freeze-decision-record", "--repo-root", live, "--decision-record-root", live)
+	if code != 1 || !strings.Contains(stderr, "live tree") {
+		t.Fatalf("exit %d, stderr:\n%s\nwant exit 1 naming the live tree", code, stderr)
+	}
+	if _, err := os.Stat(readme); err != nil {
+		t.Fatalf("the refused freeze removed the live README.md: %v", err)
+	}
+	assertNoRuleLine(t, stdout, stderr)
+}
+
+// TestRun_DecisionRecordModesAreExclusive: any two of the four modes exit 2
+// naming the conflict, and neither runs.
+func TestRun_DecisionRecordModesAreExclusive(t *testing.T) {
+	for _, pair := range [][2]string{
+		{"--freeze-decision-record", "--decision-record-tripwire"},
+		{"--freeze-decision-record", "--rescore"},
+		{"--freeze-decision-record", "--print-fingerprint"},
+		{"--decision-record-tripwire", "--rescore"},
+		{"--decision-record-tripwire", "--print-fingerprint"},
+	} {
+		code, stdout, stderr := runGate(pair[0], pair[1])
+		if code != 2 || !strings.Contains(stderr, pair[0]+" and "+pair[1]+" are mutually exclusive") {
+			t.Errorf("%v: exit %d, stderr:\n%s\nwant exit 2 naming the conflict", pair, code, stderr)
+		}
+		if stdout != "" {
+			t.Errorf("%v: a usage error printed to stdout:\n%s", pair, stdout)
+		}
+	}
+}
+
+// TestRun_DecisionRecordRootDefault: with no --decision-record-root the CLI
+// reads the committed frozen tree — the tripwire against a live root built
+// FROM that tree is green — and the flag reaches the arm table (an explicit
+// root with no frozen tree fails --print-fingerprint closed).
+func TestRun_DecisionRecordRootDefault(t *testing.T) {
+	live := liveCopy(t, filepath.Join(testDecisionRecord, "docs", "adr"))
+	code, stdout, stderr := runGate("--decision-record-tripwire", "--repo-root", live)
+	if code != 0 || !strings.Contains(stdout, "selection-equivalent") {
+		t.Fatalf("default-root tripwire: exit %d, stdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	empty := t.TempDir()
+	code, _, stderr = runGate("--print-fingerprint", "--decision-record-root", empty)
+	if code != 1 || !strings.Contains(stderr, "assemble decision record") {
+		t.Fatalf("print-fingerprint over an empty --decision-record-root: exit %d, stderr:\n%s\nwant exit 1 naming the decision-record assembly", code, stderr)
+	}
+	var usage bytes.Buffer
+	run([]string{"-h"}, &bytes.Buffer{}, &usage)
+	for _, want := range []string{"-decision-record-root", "planreview-catchrate/decision-record", "-freeze-decision-record", "-decision-record-tripwire"} {
+		if !strings.Contains(usage.String(), want) {
+			t.Errorf("usage lacks %q", want)
+		}
 	}
 }
