@@ -281,6 +281,10 @@ func (s *Server) registerRoutes(mux routeRegistrar) {
 	// repository's campaigns, runs, holds, queue and stranded stages
 	// (watch_status.go).
 	mux.HandleFunc("GET /v0/repos/{owner}/{name}/watch-status", s.handleGetWatchStatus)
+	// Watch events (ADR-151 D3, #5716): the repository's audit-backed
+	// changes after an opaque cursor, at least once, plus never-replayed
+	// heartbeat snapshots (watch_events.go).
+	mux.HandleFunc("GET /v0/repos/{owner}/{name}/watch-events", s.handleGetWatchEvents)
 	mux.HandleFunc("GET /v0/acceptance-triage/stats", s.handleGetAcceptanceTriageStats)
 	// Dev-only seeded-fixture surface (E72.2 / #3326): registered ONLY
 	// when a DevFixtures applier is configured, so a production server
