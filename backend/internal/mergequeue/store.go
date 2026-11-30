@@ -885,12 +885,32 @@ func validateSettle(state State, reason string) error {
 	return nil
 }
 
-// SettleAt is Settle for the admission owner and merge-on-pass decisions: a
-// compare-and-swap on the admission epoch. An already-terminal entry writes
-// nothing and returns that entry (Settled=false), like Settle; a held entry,
-// or a live one re-admitted since epoch, is ErrStateConflict and is not
-// touched.
+// SettleAt is Settle for the admission owner and merge-on-pass resume-branch
+// decisions (the passed branch uses SettlePassed): a compare-and-swap on the
+// admission epoch. An already-terminal entry writes nothing and returns that
+// entry (Settled=false), like Settle; a held entry, or a live one re-admitted
+// since epoch, is ErrStateConflict and is not touched.
 func (s *PostgresStore) SettleAt(ctx context.Context, entryID uuid.UUID, epoch int64, state State, reason string) (SettleResult, error) {
+	return s.settleAt(ctx, entryID, epoch, "", state, reason)
+}
+
+// SettlePassed is SettleAt with one more compare-and-swap condition: the
+// entry's phase is passed (#5154), for a merge-on-pass passed-branch settle
+// applied outside the run's merge-intent lock. SetPhase keeps the admission
+// epoch, so the epoch check alone cannot see a concurrent pump that stamped
+// merging (or settling) and claimed the dispatch; a phase other than passed
+// is ErrStateConflict and writes nothing. The phase check runs before the
+// settle's train step, so a refusal also invalidates nothing (ADR-150 D4): no
+// candidate is invalidated, the train revision does not move and the
+// InvalidationHook is not called. An already-terminal entry is SettleAt's
+// no-op (Settled=false).
+func (s *PostgresStore) SettlePassed(ctx context.Context, entryID uuid.UUID, epoch int64, state State, reason string) (SettleResult, error) {
+	return s.settleAt(ctx, entryID, epoch, PhasePassed, state, reason)
+}
+
+// settleAt is SettleAt and SettlePassed: phase, when non-empty, is the phase
+// the live entry must also be in; empty accepts any phase.
+func (s *PostgresStore) settleAt(ctx context.Context, entryID uuid.UUID, epoch int64, phase Phase, state State, reason string) (SettleResult, error) {
 	if err := validateSettle(state, reason); err != nil {
 		return SettleResult{}, err
 	}
@@ -902,6 +922,9 @@ func (s *PostgresStore) SettleAt(ctx context.Context, entryID uuid.UUID, epoch i
 		}
 		if cur.State != StateLive || cur.AdmissionEpoch != epoch { // SettleAt admission-epoch CAS
 			return epochConflict(cur, epoch)
+		}
+		if phase != "" && cur.Phase != phase { // SettlePassed phase CAS (#5154)
+			return phaseConflict(cur, epoch, phase)
 		}
 		var err error
 		out, err = s.settleStep(ctx, tx, cur, state, reason)
@@ -982,6 +1005,23 @@ func (s *PostgresStore) MarkMergeIntent(ctx context.Context, entryID uuid.UUID, 
 // terminal entry, or one re-admitted since epoch, is ErrStateConflict and is
 // not touched; window <= 0 is ErrInvalidRequest. See README.md § "Yield".
 func (s *PostgresStore) ApprovalWait(ctx context.Context, entryID uuid.UUID, epoch int64, window time.Duration) (ApprovalWaitResult, error) {
+	return s.approvalWait(ctx, entryID, epoch, "", window)
+}
+
+// ApprovalWaitPassed is ApprovalWait with one more compare-and-swap
+// condition: the entry's phase is passed (#5154), for a merge-on-pass
+// await_approval wait applied outside the run's merge-intent lock. SetPhase
+// keeps the admission epoch, so the epoch check alone cannot see a concurrent
+// pump that stamped merging (or settling) and claimed the dispatch; a phase
+// other than passed is ErrStateConflict and writes nothing (no anchor is
+// stamped, approval_wait_open is unchanged and nothing is judged).
+func (s *PostgresStore) ApprovalWaitPassed(ctx context.Context, entryID uuid.UUID, epoch int64, window time.Duration) (ApprovalWaitResult, error) {
+	return s.approvalWait(ctx, entryID, epoch, PhasePassed, window)
+}
+
+// approvalWait is ApprovalWait and ApprovalWaitPassed: phase, when non-empty,
+// is the phase the live entry must also be in; empty accepts any phase.
+func (s *PostgresStore) approvalWait(ctx context.Context, entryID uuid.UUID, epoch int64, phase Phase, window time.Duration) (ApprovalWaitResult, error) {
 	if window <= 0 {
 		return ApprovalWaitResult{}, fmt.Errorf("%w: approval wait window %s, want a positive duration", ErrInvalidRequest, window)
 	}
@@ -989,6 +1029,9 @@ func (s *PostgresStore) ApprovalWait(ctx context.Context, entryID uuid.UUID, epo
 	err := s.withEntry(ctx, entryID, func(tx pgx.Tx, cur Entry) error {
 		if cur.State != StateLive || cur.AdmissionEpoch != epoch { // ApprovalWait admission-epoch CAS
 			return epochConflict(cur, epoch)
+		}
+		if phase != "" && cur.Phase != phase { // ApprovalWaitPassed phase CAS (#5154)
+			return phaseConflict(cur, epoch, phase)
 		}
 		if _, err := tx.Exec(ctx, `UPDATE merge_candidate_queue_entries
 SET approval_wait_started_at = COALESCE(approval_wait_started_at, clock_timestamp()), approval_wait_open = true
