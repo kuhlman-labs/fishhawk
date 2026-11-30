@@ -389,6 +389,27 @@ type pullRequestBody struct {
 	ResolutionPatchUnavailableReason string `json:"resolution_patch_unavailable_reason,omitempty"`
 	// CROSS-MODULE WIRE CONTRACT: see ResolvedPaths.
 	ResolutionPatchUnavailableDetail string `json:"resolution_patch_unavailable_detail,omitempty"`
+
+	// PendingAmendmentIDs, CheckpointRef and CheckpointSHA form the
+	// amendment-pending park report (#5412), present only when
+	// Outcome=="amendment_park": the implement agent phase ended with a
+	// mid-stage scope amendment still pending, the runner skipped the committed
+	// gates and shipped a flagged trace, and now asks the backend to park the
+	// stage in awaiting_scope_decision instead of failing it. PendingAmendmentIDs
+	// is the RUNNER's view, recorded only as reported_amendment_ids: the parked
+	// set is re-derived from the database (parkAmendmentPendingStage).
+	// CheckpointRef/CheckpointSHA name the runner's fail-open pin of the parked
+	// working tree; both are optional but, when present, must be a 40-hex object
+	// id and exactly refs/fishhawk/checkpoints/<run>/<stage>-amendment-park-<n>.
+	//
+	// CROSS-MODULE WIRE CONTRACT: the json tags MUST stay byte-identical to the
+	// runner's upload.pullRequestAmendmentParkBody (the ship_amendment_park pair
+	// in backend/internal/wirecontract; testdata/wire/amendment_park_report.json).
+	PendingAmendmentIDs []string `json:"pending_amendment_ids,omitempty"`
+	// CROSS-MODULE WIRE CONTRACT: see PendingAmendmentIDs.
+	CheckpointRef string `json:"checkpoint_ref,omitempty"`
+	// CROSS-MODULE WIRE CONTRACT: see PendingAmendmentIDs.
+	CheckpointSHA string `json:"checkpoint_sha,omitempty"`
 }
 
 // mergeCandidateFailureSummary is the structured failing-name summary of a
@@ -435,6 +456,27 @@ func (p *pullRequestBody) validate() error {
 	// conflict_resolution_pushed variant.
 	if p.Outcome != "conflict_resolution_pushed" && p.hasConflictResolutionSummaryField() {
 		return errors.New("resolved_paths and resolution_* fields are accepted only on a conflict_resolution_pushed outcome")
+	}
+	// The amendment-park fields (#5412) ride ONLY the amendment_park variant, so
+	// no other outcome can be read as carrying a park.
+	if p.Outcome != outcomeAmendmentPark &&
+		(len(p.PendingAmendmentIDs) > 0 || p.CheckpointRef != "" || p.CheckpointSHA != "") {
+		return errors.New("pending_amendment_ids, checkpoint_ref and checkpoint_sha are accepted only on an amendment_park outcome")
+	}
+	// Amendment-pending park report (#5412): at least one reported pending
+	// amendment id, each a UUID. The checkpoint fields are optional (the
+	// runner's pin is fail-open); their exact shape is checked against the URL's
+	// run and stage ids in parkAmendmentPendingStage.
+	if p.Outcome == outcomeAmendmentPark {
+		if len(p.PendingAmendmentIDs) == 0 {
+			return errors.New("pending_amendment_ids must name at least one amendment for an amendment_park outcome")
+		}
+		for _, id := range p.PendingAmendmentIDs {
+			if _, err := uuid.Parse(id); err != nil {
+				return fmt.Errorf("pending_amendment_ids entry %q is not a UUID", id)
+			}
+		}
+		return nil
 	}
 	// Failure-report variant (#742): no PR was opened, so the PR fields are
 	// absent. Require the outcome marker, a valid failure category, and a
@@ -592,7 +634,7 @@ func (p *pullRequestBody) validate() error {
 		return nil
 	}
 	if p.Outcome != "" {
-		return fmt.Errorf("outcome must be \"failed\", \"pushed\", \"fixup_pushed\", \"fixup_no_changes\", \"scope_park\", \"conflict_resolution_pushed\", \"merge_candidate_verified\", \"acceptance_scenarios_pushed\", \"acceptance_scenario_retirement_dropped\", or \"acceptance_scenarios_not_pushed\" when set, got %q", p.Outcome)
+		return fmt.Errorf("outcome must be \"failed\", \"pushed\", \"fixup_pushed\", \"fixup_no_changes\", \"scope_park\", \"amendment_park\", \"conflict_resolution_pushed\", \"merge_candidate_verified\", \"acceptance_scenarios_pushed\", \"acceptance_scenario_retirement_dropped\", or \"acceptance_scenarios_not_pushed\" when set, got %q", p.Outcome)
 	}
 	switch {
 	case p.PRNumber <= 0:
@@ -748,6 +790,14 @@ func (s *Server) handleShipPullRequest(w http.ResponseWriter, r *http.Request) {
 	// never strands at review:awaiting_approval with a null PR. No artifact
 	// and no pull_request_url backfill — there is no PR.
 	if pr.Outcome == "failed" {
+		// #5412 approval condition 2: a failed report never targets a stage an
+		// amendment park already moved out of running (parked, or resumed to
+		// pending). The runner sends its category-C fallback only after a refused
+		// park, but a park whose 200 was lost reads as a failure on the runner;
+		// failing the parked stage would discard the park the backend recorded.
+		if s.refuseFailedReportOnAmendmentPark(w, r, runID, stage) {
+			return
+		}
 		s.failPullRequestStage(w, r, runID, stage, &pr, authMethod, actorKind, actorSubject)
 		return
 	}
@@ -792,6 +842,16 @@ func (s *Server) handleShipPullRequest(w http.ResponseWriter, r *http.Request) {
 	// in-band operator exempt-or-fail decision. No PR artifact.
 	if pr.Outcome == "scope_park" {
 		s.parkScopeCompletenessStage(w, r, runID, stage, &pr, authMethod, actorKind, actorSubject)
+		return
+	}
+
+	// Amendment-pending park variant (#5412): the implement agent phase ended
+	// with a mid-stage scope amendment still pending. Re-derive the pending set
+	// from the database, park the stage in awaiting_scope_decision with a
+	// stage_amendment_parked entry, and resume it at once if the amendments were
+	// decided in the meantime. Never answers 2xx for a park that did not land.
+	if pr.Outcome == outcomeAmendmentPark {
+		s.parkAmendmentPendingStage(w, r, runID, stage, &pr, authMethod, actorKind, actorSubject)
 		return
 	}
 
