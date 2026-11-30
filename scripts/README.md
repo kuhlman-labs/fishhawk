@@ -1671,6 +1671,9 @@ With the N-container start storm gone, `scripts/test` (default and `coverage`)
 restored `go test -p "${FISHHAWK_TEST_P:-4}"` (the 2→4 bump was gated on a -p 4
 run proving a single shared container via `docker ps`); lower it on a
 constrained daemon with `FISHHAWK_TEST_P=2`; `scripts/test single` is unbounded.
+Inside a CPU-bounded gate container (`FISHHAWK_GATE_CPUS`, #5663) the runner
+pins `FISHHAWK_TEST_P` and `GOMAXPROCS` from the bound, never above this default
+(`gateiso.DefaultTestParallelism` mirrors the 4, so change both together).
 Every loop also passes an explicit `-timeout "${FISHHAWK_TEST_TIMEOUT:-20m}"`
 (see "One test loop, not two" above, #3475).
 
@@ -2278,7 +2281,9 @@ What it runs:
   - the other documented runner variables: `FISHHAWK_HOST_LABEL`,
     `FISHHAWK_RUNNER_BIN`, `FISHHAWK_AGENT_BIN`, `FISHHAWK_CODEX_BIN`,
     `FISHHAWK_DEPLOYMENT_PROFILE`, the `FISHHAWK_ACCEPTANCE_PREVIEW_*` and
-    `FISHHAWK_ACCEPTANCE_REPLAY_*` settings and the `FISHHAWK_GATE_*` variables;
+    `FISHHAWK_ACCEPTANCE_REPLAY_*` settings and the `FISHHAWK_GATE_*` variables,
+    including the container gate bounds `FISHHAWK_GATE_MEMORY` and
+    `FISHHAWK_GATE_CPUS` (#5663, appended to the array; HD-e3b);
   - every `FISHHAWK_AGENT_ENV_*` and `FISHHAWK_ACCEPTANCE_ENV_*` variable, the
     runner's own operator passthrough families.
 
