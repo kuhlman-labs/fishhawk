@@ -2489,3 +2489,47 @@ func TestRunChildren_AdmissionResolveFailureCompensates(t *testing.T) {
 		t.Errorf("child stage = %q, want failed (compensated, retryable)", got)
 	}
 }
+
+// TestRunChildren_SurfacesCapacityWarning (#5615, ADR-094 A5): the marker's
+// capacity_warning reaches the child's warnings on the immediate arm (the
+// child is spawned) and on the queued arm; a warning-free answer adds
+// nothing.
+func TestRunChildren_SurfacesCapacityWarning(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   bool
+	}{
+		{"immediate with warning", http.StatusOK, capacityWarningAdmitBody, true},
+		{"queued with warning", http.StatusConflict, capacityWarningQueuedBody, true},
+		{"immediate without warning", http.StatusOK, capacityPlainAdmitBody, false},
+		{"queued without warning", http.StatusConflict, capacityPlainQueuedBody, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fb, srv := newFakeBackend(t)
+			r := newFixedMarkerResolver(t, srv, tc.status, tc.body)
+			withFakeDetachedSpawn(t)
+			captureSlotWaiterStarts(t)
+			parent, a := uuid.New(), uuid.New()
+			seedChildRun(fb, a, "awaiting_host_dispatch")
+			seedPlanDecomposed(fb, parent, []string{a.String()}, 1)
+
+			_, out, err := r.runChildren(context.Background(), nil, runChildrenIn(parent))
+			if err != nil {
+				t.Fatalf("runChildren: %v", err)
+			}
+			ca := childByID(out)[a.String()]
+			if wantQueued := tc.status == http.StatusConflict; ca.Queued != wantQueued || ca.Dispatched == wantQueued {
+				t.Fatalf("child = %+v, want queued=%v dispatched=%v", ca, wantQueued, !wantQueued)
+			}
+			joined := strings.Join(ca.Warnings, "\n")
+			if got := strings.Contains(joined, capacityWarningWant); got != tc.want {
+				t.Errorf("child warnings carry the capacity_warning = %v, want %v: %q", got, tc.want, ca.Warnings)
+			}
+			if !tc.want && strings.Contains(joined, "capacity_warning") {
+				t.Errorf("warning-free answer added a capacity_warning line: %q", ca.Warnings)
+			}
+		})
+	}
+}

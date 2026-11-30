@@ -138,7 +138,13 @@ var mcpToolScopes = map[string]mcpToolScopeRule{
 
 	// fishhawk_doctor dials GET /v0/onboarding/readiness, an authenticated
 	// read (onboarding.go handleGetOnboardingReadiness 401s anonymous and
-	// checks no scope). fishhawk_init makes NO HTTP call at all — it renders
+	// checks no scope). Its incidental governing-capacity read, GET
+	// /v0/host-dispatchers/{host}/capacity (#5615), follows
+	// campaignAmendmentsReadable (run-bound refused, a token needs
+	// read:audit, a session passes); a refused read degrades the
+	// host_capacity rung to governing_check unverified rather than failing
+	// the tool, so it does not raise this entry. fishhawk_init makes NO HTTP
+	// call at all — it renders
 	// an embedded preset in-process — so authentication is the whole gate.
 	// fishhawk_validate (E45.65 / #3579) likewise makes NO HTTP call — it
 	// runs backend/internal/spec.ParseBytes in-process over the bytes it was

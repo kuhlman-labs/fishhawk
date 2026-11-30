@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1533,6 +1534,7 @@ func TestConcurrencySlot_E2E_RequestCapacityIgnored(t *testing.T) {
 		}
 		return "", false
 	})
+	wantWarning := &hostCapacityWarning{RequestCapacity: 2, GoverningCapacity: concurrency.DefaultHostCapacity, Source: "default"}
 	for i := range concurrency.DefaultHostCapacity {
 		st := f.parkType(t, nil, runpkg.StageTypePlan)
 		res, err := api.HostDispatchStage(f.ctx, st.RunID, st.ID)
@@ -1542,10 +1544,17 @@ func TestConcurrencySlot_E2E_RequestCapacityIgnored(t *testing.T) {
 		if res.Concurrency == nil || res.Concurrency.Group != capKey || res.Concurrency.Limit != concurrency.DefaultHostCapacity {
 			t.Errorf("plan %d admission block = %+v, want %s at %d", i+1, res.Concurrency, capKey, concurrency.DefaultHostCapacity)
 		}
+		// #5615: the 200's capacity_warning decodes through the real client.
+		if !reflect.DeepEqual(res.CapacityWarning, wantWarning) {
+			t.Errorf("plan %d CapacityWarning = %+v, want %+v", i+1, res.CapacityWarning, wantWarning)
+		}
 	}
 	fourth := f.parkType(t, nil, runpkg.StageTypePlan)
 	_, err := api.HostDispatchStage(f.ctx, fourth.RunID, fourth.ID)
 	queuedOnCapacity(t, err, capKey, concurrency.DefaultHostCapacity)
+	if q, ok := asConcurrencySlotQueued(err); !ok || !reflect.DeepEqual(q.CapacityWarning, wantWarning) {
+		t.Errorf("queued CapacityWarning = %+v (queued %v), want %+v", q, ok, wantWarning)
+	}
 	var ae *apiError
 	if errors.As(err, &ae) {
 		w, _ := ae.Details["capacity_warning"].(map[string]any)
@@ -1558,6 +1567,33 @@ func TestConcurrencySlot_E2E_RequestCapacityIgnored(t *testing.T) {
 	}
 	if held, queued := f.slotRows(t, capKey, "held"), f.slotRows(t, capKey, "queued"); held != 3 || queued != 1 {
 		t.Errorf("%s rows: %d held, %d queued; want 3 held, 1 queued", capKey, held, queued)
+	}
+}
+
+// TestConcurrencySlot_E2E_NoCapacityWarningWhenUnset (#5615): with
+// FISHHAWK_HOST_CAPACITY unset nothing is sent, so the real marker attaches no
+// capacity_warning: the decoded 200 and the queued 409 both carry nil.
+func TestConcurrencySlot_E2E_NoCapacityWarningWhenUnset(t *testing.T) {
+	f := newE2ESlotFixture(t)
+	const label = "e2e-cap-unset"
+	capKey := concurrency.CapacityGroupKey(label)
+	api := f.capacityClient(label, func(string) (string, bool) { return "", false })
+	for i := range concurrency.DefaultHostCapacity {
+		st := f.parkType(t, nil, runpkg.StageTypePlan)
+		res, err := api.HostDispatchStage(f.ctx, st.RunID, st.ID)
+		if err != nil || res == nil || !res.Transitioned || res.Concurrency == nil {
+			t.Fatalf("plan %d: HostDispatchStage = %+v, %v; want a grouped admission", i+1, res, err)
+		}
+		if res.CapacityWarning != nil {
+			t.Errorf("plan %d CapacityWarning = %+v, want nil (nothing sent)", i+1, res.CapacityWarning)
+		}
+	}
+	fourth := f.parkType(t, nil, runpkg.StageTypePlan)
+	_, err := api.HostDispatchStage(f.ctx, fourth.RunID, fourth.ID)
+	queuedOnCapacity(t, err, capKey, concurrency.DefaultHostCapacity)
+	q, ok := asConcurrencySlotQueued(err)
+	if !ok || q.CapacityWarning != nil {
+		t.Errorf("queued = %+v (queued %v), want a queued answer with no capacity_warning", q, ok)
 	}
 }
 

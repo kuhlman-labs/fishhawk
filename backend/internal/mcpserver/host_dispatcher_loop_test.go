@@ -2629,3 +2629,98 @@ func TestHostDispatcherConfig_IntervalBound(t *testing.T) {
 		t.Fatal("a negative MaxInFlight was accepted")
 	}
 }
+
+// --- #5615: the marker's capacity_warning in the log and status.json --------
+
+// TestHostDispatchLoop_CapacityWarningStatus (#5615, ADR-094 A5, R3): rows run
+// in sequence on ONE loop, reading status.json after each. A capacity-
+// evaluated warning sets last_capacity_warning and logs once per distinct
+// (request, governing, source) triple; an outcome the server did not evaluate
+// capacity on (the 200 transitioned:false of R3) leaves the record unchanged;
+// an evaluated warning-free admission or queued 409 clears it. The server's
+// source is bounded with hostdispatcher.BoundText (E5).
+func TestHostDispatchLoop_CapacityWarningStatus(t *testing.T) {
+	lh := newHDLoopHarness(t)
+	logs := &hdLockedLog{}
+	l := lh.loop(func(c *HostDispatcherConfig) { c.Log = logs })
+	r := lh.add(0, nil)
+	stageID := r.Stages[0].ID
+	const queuedWarnBody = `{"error":{"code":"concurrency_slot_queued","message":"queued","details":{"group":"host:devbox:capacity","limit":3,"position":1,` +
+		`"capacity_warning":{"request_capacity":2,"governing_capacity":3,"source":"default"}}}}`
+	const queuedPlainBody = `{"error":{"code":"concurrency_slot_queued","message":"queued","details":{"group":"host:devbox:capacity","limit":3,"position":1}}}`
+	lines := func() int { return logs.count("capacity_warning run=") }
+	status := func() *hostDispatchCapacityWarning { return hdMustStatus(t, lh.dir).LastCapacityWarning }
+	step := func(o hostDispatchOutcome) {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.record(o, map[string]bool{})
+		l.writeStatus()
+	}
+	evaluated := func(w *hostCapacityWarning) hostDispatchOutcome {
+		return hostDispatchOutcome{RunID: r.ID, StageID: stageID, StageType: "plan", Spawned: true, CapacityEvaluated: true, CapacityWarning: w}
+	}
+	want := func(row string, got *hostDispatchCapacityWarning, req, gov int, src string) {
+		t.Helper()
+		if got == nil || got.RequestCapacity != req || got.GoverningCapacity != gov || got.Source != src ||
+			got.RunID != r.ID || got.StageID != stageID || got.At.IsZero() {
+			t.Fatalf("%s: last_capacity_warning = %+v; want {%d %d %s} for run %s stage %s", row, got, req, gov, src, r.ID, stageID)
+		}
+	}
+
+	// (1) A real tick whose queued 409 carries the warning: set, one line.
+	lh.b.marker = func(_, _ string) (int, string) { return 409, queuedWarnBody }
+	lh.tick(l)
+	want("row 1", status(), 2, 3, "default")
+	if raw := hdStatusFileRaw(t, lh.dir); raw["last_capacity_warning"] == nil {
+		t.Fatalf("row 1: status.json lacks the last_capacity_warning key: %v", raw)
+	}
+	if n := lines(); n != 1 {
+		t.Fatalf("row 1: capacity_warning log lines = %d; want 1", n)
+	}
+	// (2) The identical triple again: recorded, not re-logged.
+	step(evaluated(&hostCapacityWarning{RequestCapacity: 2, GoverningCapacity: 3, Source: "default"}))
+	want("row 2", status(), 2, 3, "default")
+	if n := lines(); n != 1 {
+		t.Fatalf("row 2: capacity_warning log lines = %d; want still 1 (same triple)", n)
+	}
+	// (3) A different triple: re-logged.
+	step(evaluated(&hostCapacityWarning{RequestCapacity: 4, GoverningCapacity: 3, Source: "declaration"}))
+	want("row 3", status(), 4, 3, "declaration")
+	if n := lines(); n != 2 {
+		t.Fatalf("row 3: capacity_warning log lines = %d; want 2 (new triple)", n)
+	}
+	// (4) Not capacity-evaluated (the 200 transitioned:false of R3), no
+	// warning: the record is UNCHANGED.
+	step(hostDispatchOutcome{RunID: r.ID, StageID: stageID, StageType: "plan", Refusal: hdRefuseMarkerNotTransitioned})
+	want("row 4", status(), 4, 3, "declaration")
+	// (5) An evaluated warning-free admission: cleared, and the key is absent.
+	step(evaluated(nil))
+	if got := status(); got != nil {
+		t.Fatalf("row 5: last_capacity_warning = %+v; want cleared", got)
+	}
+	if raw := hdStatusFileRaw(t, lh.dir); raw["last_capacity_warning"] != nil {
+		t.Fatalf("row 5: status.json still carries last_capacity_warning: %s", raw["last_capacity_warning"])
+	}
+	// (6) A warning, then a real tick whose queued 409 is warning-free:
+	// cleared.
+	step(evaluated(&hostCapacityWarning{RequestCapacity: 2, GoverningCapacity: 3, Source: "default"}))
+	want("row 6 set", status(), 2, 3, "default")
+	lh.b.marker = func(_, _ string) (int, string) { return 409, queuedPlainBody }
+	lh.tick(l)
+	if got := status(); got != nil {
+		t.Fatalf("row 6: last_capacity_warning = %+v; want cleared by the warning-free queued 409", got)
+	}
+	// (7) E5: a hostile server source is bounded in status.json and the log.
+	hostile := "evil\x1b[2J\n" + strings.Repeat("s", 2*hostdispatcher.MaxTextLen)
+	step(evaluated(&hostCapacityWarning{RequestCapacity: 2, GoverningCapacity: 3, Source: hostile}))
+	got := status()
+	if got == nil || got.Source != hostdispatcher.BoundText(hostile) || strings.ContainsAny(got.Source, "\x1b\n") || len(got.Source) > hostdispatcher.MaxTextLen {
+		t.Fatalf("row 7: last_capacity_warning = %+v; want the BoundText form of the source", got)
+	}
+	logs.mu.Lock()
+	logged := logs.b.String()
+	logs.mu.Unlock()
+	if strings.Contains(logged, "\x1b") || strings.Contains(logged, strings.Repeat("s", hostdispatcher.MaxTextLen+1)) {
+		t.Fatalf("row 7: the log carries the unbounded source")
+	}
+}

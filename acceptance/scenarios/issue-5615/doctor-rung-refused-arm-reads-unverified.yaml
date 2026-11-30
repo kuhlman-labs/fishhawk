@@ -1,0 +1,13 @@
+id: scenario:issue-5615/doctor-rung-refused-arm-reads-unverified
+statement: Launch fishhawk_doctor over stdio through fishhawk-mcp-shim against the preview backend, with a fixture-minted run-bound fhm_ token, exactly as acceptance/scenarios/issue-5592/dotenv-host-settings-reach-doctor.yaml does. The result's structuredContent.host_capacity has governing_check == unverified, no governing block, and a warning naming the refused read. It never reads match.
+steps: 'Built fishhawk-mcp-shim and fishhawk-mcp from the sanctioned checkout (cd backend && go build -o /tmp/fh5615/bin/ ./cmd/fishhawk-mcp-shim ./cmd/fishhawk-mcp ./cmd/fishhawkd). Minted an fhm_ token: POST http://localhost:8090/v0/dev/fixtures {"scenario":"plan-gate-parked"}; POST /v0/runs/{run}/signing-key {}; POST /v0/dev/sign ''{}'' with X-Fishhawk-Dev-Private-Key; POST /v0/runs/{run}/mcp-token ''{}'' with X-Fishhawk-Signature. Launched /tmp/fh5615/bin/fishhawk-mcp-shim --env-file <tmp>/.env --state-dir <tmp>/state from an empty temp cwd with an environment of only PATH=/usr/bin:/bin:/usr/sbin:/sbin, HOME, XDG_STATE_HOME, TMPDIR (empty temp dirs), FISHHAWK_BACKEND_URL=http://localhost:8090 and FISHHAWK_API_TOKEN=<fhm_>. The .env (0600) sets FISHHAWK_HOST_LABEL=acc-5615-label and FISHHAWK_HOST_CAPACITY=4. Sent initialize, notifications/initialized and tools/call fishhawk_doctor {repo: kuhlman-labs/fishhawk}, then read structuredContent.host_capacity. Repeated with no FISHHAWK_HOST_CAPACITY in the .env.'
+assertions:
+    expected: governing_check == unverified, no governing block, warning naming the refused read; never match
+    observed_at_record: 'With env 4: host_capacity {capacity 4, source env, capacity_group host:acc-5615-label:capacity, governing_check unverified, governing_error ''fishhawk: HTTP 403 (run_token_forbidden): ...''}. The warning reads ''The governing host capacity could not be read, so this rung does not claim a match: GET /v0/host-dispatchers/{host}/capacity needs a non-run-bound token holding read:audit, or a session; a run-bound or scope-limited bearer cannot read it.'' There is no governing key. The default arm also reads unverified with no governing block, and its note says the process sends NOTHING on the marker.'
+    repro_handle: python3 -I /tmp/fh5615/scripts/doctor.py
+origin:
+    issue: 5615
+    pr: 5775
+    run_id: 8f8e2c06-fabf-442e-b234-920e379a6c8c
+    head_sha: 17cd687546c255cf1f4f47ed86f2ffba0c642bb7
+    recorded_at: 2026-11-30T05:49:15Z

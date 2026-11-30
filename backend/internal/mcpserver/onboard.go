@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/hostdispatcher"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/scaffold"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
 )
@@ -36,12 +38,14 @@ type DoctorInput struct {
 // answered, which is a false claim about provenance. HostLabel (#4212) is the
 // second such locally-computed sibling, under the same rule, Credential and
 // ModelCredential (#5227) are the third and fourth, and HostCapacity (#4241)
-// is the fifth. HostDispatchBudget (#5473) is the sixth.
+// is the fifth; since #5615 it also carries the served governing block, kept
+// in the rung (not in `report`) beside this process's own value.
+// HostDispatchBudget (#5473) is the sixth.
 type DoctorOutput struct {
 	Report            OnboardingReadinessReport `json:"report"`
 	RunnerCredentials *runnerCredentialsRung    `json:"runner_credentials,omitempty" jsonschema:"computed LOCALLY by this MCP server about its OWN process environment (NOT served by fishhawkd): whether the RUNNER-held GitLab push credential a local runner would inherit is present; reports PRESENCE only and says nothing about a gitlab_ci runner"`
 	HostLabel         *hostLabelRung            `json:"host_label,omitempty" jsonschema:"computed LOCALLY by this MCP server (NOT served by fishhawkd): the host label this process sends on the host-dispatch marker, which keys the default local-implement:<label> concurrency group, and which rung of the resolution ladder answered it"`
-	HostCapacity      *hostCapacityRung         `json:"host_capacity,omitempty" jsonschema:"computed LOCALLY by this MCP server (NOT served by fishhawkd): the host capacity this process declares on the host-dispatch marker, sizing the host:<label>:capacity group every host-dispatched agent stage holds one slot of (fishhawkd review rounds and specialist jobs hold no host capacity slot), and whether it came from FISHHAWK_HOST_CAPACITY, the default 3, or an invalid value that fails every marker closed"`
+	HostCapacity      *hostCapacityRung         `json:"host_capacity,omitempty" jsonschema:"the server's GOVERNING value and source for the host:<label>:capacity group (served by fishhawkd for the caller's account, ADR-094 A5) that every host-dispatched agent stage holds one slot of (fishhawkd review rounds and specialist jobs hold no host capacity slot), compared against this process's own FISHHAWK_HOST_CAPACITY (computed locally: env, the retained local default 3 with nothing sent, or an invalid value that fails every marker closed)"`
 	// Credential and ModelCredential (#5227) are the third and fourth
 	// locally-computed siblings, under the same provenance rule. Both are
 	// HOST-LOCAL: they run only when Config.LocalHostRungs is set and the
@@ -391,21 +395,52 @@ func newHostLabelRung(res hostLabelResolution) *hostLabelRung {
 	return rung
 }
 
-// hostCapacityRung is the LOCALLY-computed doctor rung reporting this
-// process's host capacity (FISHHAWK_HOST_CAPACITY, ADR-094 D4 / #4241). A
-// sibling of `report` for the same provenance reason as hostLabelRung: the
-// capacity is per request, so the daemon holds no value to serve.
+// hostCapacityRung is the doctor rung for the host capacity group
+// (ADR-094 D4 / #4241, A5 / #5615). Governing is the server's value and
+// source, read from GET /v0/host-dispatchers/{host}/capacity for the
+// caller's account; it is primary, because since A5 the server admits
+// against it and never against the marker's capacity. Capacity and Source
+// are this process's own FISHHAWK_HOST_CAPACITY, computed locally.
 type hostCapacityRung struct {
-	Capacity      *int   `json:"capacity,omitempty" jsonschema:"the capacity host:<label>:capacity is admitted against for this process's markers: the env value (source env) or the server default 3 (source default); absent on source invalid"`
-	Source        string `json:"source" jsonschema:"env (FISHHAWK_HOST_CAPACITY is set to an integer in 1..64 and sent as the marker's capacity) | default (unset: nothing is sent and the server uses 3) | invalid (set to anything else: every host-dispatch marker from this process fails closed before any request, so nothing spawns)"`
-	CapacityGroup string `json:"capacity_group" jsonschema:"the host capacity group key the server files this process's host-dispatched stages under: host:<label>:capacity, or host:unknown:capacity with no label"`
-	Variable      string `json:"variable" jsonschema:"the env var: FISHHAWK_HOST_CAPACITY"`
-	Note          string `json:"note" jsonschema:"the human sentence on what the capacity means for this process"`
-	Remediation   string `json:"remediation,omitempty" jsonschema:"on source invalid: the operator next step, naming FISHHAWK_HOST_CAPACITY and the accepted range"`
+	Governing      *hostCapacityGoverningView `json:"governing,omitempty" jsonschema:"the server's governing limits for this host label and the CALLER's account (GET /v0/host-dispatchers/{host}/capacity): what admits host:<label>:capacity. Absent when governing_check is unverified. Runs in another account partition may govern differently"`
+	GoverningCheck string                     `json:"governing_check" jsonschema:"match (the sent FISHHAWK_HOST_CAPACITY equals governing.capacity) | mismatch (it differs: every marker from this process earns a capacity_warning) | not_sent (source default or invalid: nothing is sent, so there is nothing to compare; governing is still shown) | unverified (the governing read failed, was refused or timed out: no match is claimed)"`
+	GoverningError string                     `json:"governing_error,omitempty" jsonschema:"on unverified: why the governing read failed, bounded"`
+	Warning        string                     `json:"warning,omitempty" jsonschema:"set on a mismatch, a dropped heartbeat declaration (naming the field and the server's reason) or an unverified read, with the remedy"`
+	Capacity       *int                       `json:"capacity,omitempty" jsonschema:"on source env: this process's marker value (not used for admission since A5), the FISHHAWK_HOST_CAPACITY value; on source default: the retained local default 3, which this process does NOT send, declare or have applied (nothing is sent); absent on source invalid. governing.capacity is what admits"`
+	Source         string                     `json:"source" jsonschema:"env (FISHHAWK_HOST_CAPACITY is set to an integer in 1..64 and sent on the marker, which the server validates and ignores for admission) | default (unset: this process sends nothing on the marker) | invalid (set to anything else: every host-dispatch marker from this process fails closed before any request, so nothing spawns; governing_check is not_sent and governing is still read)"`
+	CapacityGroup  string                     `json:"capacity_group" jsonschema:"the host capacity group key the server files this process's host-dispatched stages under: host:<label>:capacity, or host:unknown:capacity with no label"`
+	Variable       string                     `json:"variable" jsonschema:"the env var: FISHHAWK_HOST_CAPACITY"`
+	Note           string                     `json:"note" jsonschema:"the human sentence: the governing value and source first (or, on source invalid, the fail-closed note first), then this process's own value"`
+	Remediation    string                     `json:"remediation,omitempty" jsonschema:"on source invalid: the operator next step, naming FISHHAWK_HOST_CAPACITY and the accepted range"`
 }
 
-// newHostCapacityRung renders a capacity resolution for label as the doctor
-// rung. Only source invalid carries a remediation.
+// hostCapacityGoverningView is the served governing block, every server
+// string bounded with hostdispatcher.BoundText.
+type hostCapacityGoverningView struct {
+	Capacity                 int        `json:"capacity" jsonschema:"the limit the server admits host:<label>:capacity at"`
+	Source                   string     `json:"source" jsonschema:"declaration (a fresh heartbeat declaration) | fishhawkd_default (--default-host-capacity) | default (3)"`
+	CapacityGroup            string     `json:"capacity_group" jsonschema:"the governed group key"`
+	DeclaringTokenID         string     `json:"declaring_token_id,omitempty" jsonschema:"the declaring heartbeat's token id, on source declaration"`
+	HostImplementLimit       *int       `json:"host_implement_limit,omitempty" jsonschema:"a fresh declared host_implement_limit capping local-implement:<label>"`
+	Heartbeat                string     `json:"heartbeat" jsonschema:"fresh | stale | absent | not_configured"`
+	LastHeartbeatAt          *time.Time `json:"last_heartbeat_at,omitempty" jsonschema:"the heartbeat row's fishhawkd receive time"`
+	DroppedDeclaration       string     `json:"dropped_declaration,omitempty" jsonschema:"the last heartbeat's dropped declaration field"`
+	DroppedDeclarationReason string     `json:"dropped_declaration_reason,omitempty" jsonschema:"the server's reason for the dropped declaration"`
+}
+
+// governing_check values.
+const (
+	governingCheckMatch      = "match"
+	governingCheckMismatch   = "mismatch"
+	governingCheckNotSent    = "not_sent"
+	governingCheckUnverified = "unverified"
+)
+
+// accountResidual is the R4 clause every governed note and warning carries.
+const accountResidual = "the value is for this caller's account, and runs in another account partition may govern differently"
+
+// newHostCapacityRung renders a capacity resolution for label as the
+// rung's local half. Only source invalid carries a remediation.
 func newHostCapacityRung(res hostCapacityResolution, err error, label string) *hostCapacityRung {
 	group := capacityGroupKeyFor(label)
 	rung := &hostCapacityRung{
@@ -423,11 +458,115 @@ func newHostCapacityRung(res hostCapacityResolution, err error, label string) *h
 	rung.Capacity = &n
 	switch res.Source {
 	case hostCapacitySourceEnv:
-		rung.Note = fmt.Sprintf("Set by %s: every host-dispatch marker from this process sends capacity %d, sizing %s for that admission only. Set the same value in every process that dispatches for this host label, because each admits against its own value.", hostCapacityEnv, n, group)
+		rung.Note = fmt.Sprintf("%s=%d is this process's marker value (not used for admission since A5): every host-dispatch marker from this process sends capacity %d, which the server validates and ignores, sizing %s from the governing value instead.", hostCapacityEnv, n, n, group)
 	default:
-		rung.Note = fmt.Sprintf("%s is unset, so the marker sends no capacity and the server sizes %s at its default %d.", hostCapacityEnv, group, defaultHostCapacity)
+		rung.Note = fmt.Sprintf("%s is unset, so this process sends NOTHING on the marker. The %d shown in capacity is only the retained local default: not a value this process declares or the server applies.", hostCapacityEnv, defaultHostCapacity)
 	}
 	return rung
+}
+
+// hostCapacityRung is the doctor's host_capacity rung for label, with the
+// governing read bounded by governingReadTimeout.
+func (r *runResolver) hostCapacityRung(ctx context.Context, label string) *hostCapacityRung {
+	return r.hostCapacityRungWithin(ctx, label, governingReadTimeout)
+}
+
+// hostCapacityRungWithin is hostCapacityRung with an injectable read bound.
+func (r *runResolver) hostCapacityRungWithin(ctx context.Context, label string, bound time.Duration) *hostCapacityRung {
+	res, resErr := r.api.hostCapacityResolution()
+	rung := newHostCapacityRung(res, resErr, label)
+	readCtx, cancel := context.WithTimeout(ctx, bound)
+	defer cancel()
+	gov, readErr := r.api.hostCapacityGoverning(readCtx, label)
+	applyGoverningHostCapacity(rung, res, gov, readErr)
+	return rung
+}
+
+// applyGoverningHostCapacity folds the governing read into rung: the served
+// value is primary, governing_check compares a SENT capacity only (the
+// marker warns only on a sent value), and a dropped declaration warns
+// independently. A failed, refused or hung read is unverified, never a
+// claimed match.
+func applyGoverningHostCapacity(rung *hostCapacityRung, res hostCapacityResolution, gov *hostGoverningLimits, readErr error) {
+	local := rung.Note
+	capEntry, ok := gov.capacityGroup()
+	if readErr != nil || !ok {
+		rung.GoverningCheck = governingCheckUnverified
+		if readErr != nil {
+			rung.GoverningError = hostdispatcher.BoundText(readErr.Error())
+		} else {
+			rung.GoverningError = "the server's answer carried no kind=capacity group"
+		}
+		rung.Warning = "The governing host capacity could not be read, so this rung does not claim a match: " + governingReadRemedy(readErr)
+		rung.Note = leadNote(rung, "The governing value could not be read.", local)
+		return
+	}
+	view := &hostCapacityGoverningView{
+		Capacity:                 capEntry.Limit,
+		Source:                   hostdispatcher.BoundText(capEntry.Source),
+		CapacityGroup:            hostdispatcher.BoundText(capEntry.Group),
+		DeclaringTokenID:         hostdispatcher.BoundText(capEntry.DeclaringTokenID),
+		HostImplementLimit:       gov.HostImplementLimit,
+		Heartbeat:                hostdispatcher.BoundText(gov.Heartbeat),
+		LastHeartbeatAt:          gov.LastHeartbeatAt,
+		DroppedDeclaration:       hostdispatcher.BoundText(gov.DroppedDeclaration),
+		DroppedDeclarationReason: hostdispatcher.BoundText(gov.DroppedDeclarationReason),
+	}
+	rung.Governing = view
+	requested, sent := res.declared()
+	governing := capEntry.Limit
+	var warnings []string
+	switch {
+	case !sent:
+		rung.GoverningCheck = governingCheckNotSent
+	case requested == governing:
+		rung.GoverningCheck = governingCheckMatch
+	default:
+		rung.GoverningCheck = governingCheckMismatch
+		warnings = append(warnings, fmt.Sprintf("%s=%d here differs from the governing %d (source %s) for %s, so every host-dispatch marker from this process earns a capacity_warning. %s Note %s.",
+			hostCapacityEnv, requested, governing, view.Source, view.CapacityGroup, mismatchRemedy(view.Source, governing), accountResidual))
+	}
+	if view.DroppedDeclaration != "" {
+		reason := hostdispatcher.BoundText(gov.DroppedDeclarationReason)
+		warnings = append(warnings, fmt.Sprintf("The host dispatcher's last heartbeat dropped its declaration (%s): %s. Neither declared limit governs; fix the dispatcher's %s / %s and restart it.",
+			view.DroppedDeclaration, reason, hostCapacityEnv, hostImplementLimitEnv))
+	}
+	rung.Warning = strings.Join(warnings, " ")
+	rung.Note = leadNote(rung, fmt.Sprintf("The server admits %s at %d (source %s); %s.", view.CapacityGroup, governing, view.Source, accountResidual), local)
+}
+
+// leadNote orders the note: the governing sentence first, except on source
+// invalid, where the fail-closed note and its remediation lead.
+func leadNote(rung *hostCapacityRung, governing, local string) string {
+	if rung.Source == hostCapacitySourceInvalid {
+		return local + " " + governing
+	}
+	return governing + " " + local
+}
+
+// governingReadRemedy names the remedy for a failed governing read by cause.
+func governingReadRemedy(err error) string {
+	var ae *apiError
+	switch {
+	case err == nil:
+		return "the server answered no kind=capacity group; upgrade this MCP server or fishhawkd so they agree on the read's shape."
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Sprintf("the backend did not answer within %s (slow or hung); check fishhawkd's health and retry.", governingReadTimeout)
+	case errors.As(err, &ae) && ae.StatusCode == http.StatusForbidden && (ae.Code == "run_token_forbidden" || ae.Code == "insufficient_scope"):
+		return "GET /v0/host-dispatchers/{host}/capacity needs a non-run-bound token holding read:audit, or a session; a run-bound or scope-limited bearer cannot read it."
+	case errors.As(err, &ae) && ae.StatusCode == http.StatusNotFound:
+		return "this fishhawkd predates the governing read (#5615); upgrade fishhawkd."
+	default:
+		return "check FISHHAWK_BACKEND_URL and that fishhawkd is reachable."
+	}
+}
+
+// mismatchRemedy is the source-keyed remedy for a mismatch.
+func mismatchRemedy(source string, governing int) string {
+	if source == "declaration" {
+		return fmt.Sprintf("Unset %s here or set it to the dispatcher's declared %d.", hostCapacityEnv, governing)
+	}
+	return fmt.Sprintf("No fresh declaration governs, so fix the host dispatcher's heartbeat (its %s) or fishhawkd's --default-host-capacity; or unset %s here.", hostCapacityEnv, hostCapacityEnv)
 }
 
 // gitLabRunnerPushCredentialEnv is the env var the RUNNER reads its GitLab
@@ -795,7 +934,8 @@ work_item_provider rung (see below):
 Alongside the report key the output carries six rungs, each a SIBLING key,
 never a field inside it: runner_credentials, host_label, host_capacity,
 credential, model_credential and host_dispatch_budget, computed LOCALLY by this
-MCP server about its own process and NOT served by fishhawkd:
+MCP server about its own process and NOT served by fishhawkd. host_capacity
+also carries the served governing block, read from fishhawkd:
 
   - runner_credentials — a GitLab run needs TWO credentials: fishhawkd's
               FISHHAWKD_GITLAB_TOKEN (what the app rung covers) and the RUNNER
@@ -846,21 +986,40 @@ MCP server about its own process and NOT served by fishhawkd:
               file carries no backend or account identity, so on a mismatch
               first confirm that dispatcher serves the same backend and
               account as this process.
-  - host_capacity — the capacity of the host capacity group capacity_group
+  - host_capacity — the host capacity group capacity_group
               (host:<label>:capacity), which every host-dispatched agent stage
               (plan, implement, acceptance, a host-dispatched agent review
               stage, a verify pass) holds one slot of. fishhawkd's own review
               rounds and specialist jobs hold no host capacity slot (Captain
               ruling, #5618), so capacity bounds host-dispatched stages, not
-              every agent session on the host. source is env
-              (FISHHAWK_HOST_CAPACITY is an integer in
-              1..64, sent as the marker's capacity for each request) | default
-              (unset: nothing is sent and the server uses 3) | invalid (any
-              other value, including set-but-empty: every host-dispatch marker
-              from this process fails closed before any request, and
-              remediation names FISHHAWK_HOST_CAPACITY and the range). The
-              capacity is per request, so set the same value in every process
-              that dispatches for one host label. Under the stdio shim
+              every agent session on the host. governing is the server's
+              value: {capacity, source (declaration | fishhawkd_default |
+              default), capacity_group, declaring_token_id?,
+              host_implement_limit?, heartbeat, last_heartbeat_at?,
+              dropped_declaration?, dropped_declaration_reason?}, read from
+              GET /v0/host-dispatchers/{host}/capacity, the marker's own
+              ladder. Since ADR-094 A5 it is what admits. governing_check is
+              match | mismatch | not_sent | unverified: mismatch when the sent
+              FISHHAWK_HOST_CAPACITY differs (every marker from this process
+              then earns a capacity_warning); not_sent when nothing is sent;
+              unverified when the read failed, was refused or timed out
+              (bounded at 10s), never a claimed match. warning names a
+              mismatch, a dropped heartbeat declaration with the server's
+              reason, or an unverified read with its remedy. The read needs a
+              non-run-bound token holding read:audit, or a session; a
+              run-bound or scope-limited bearer reads unverified. The read
+              keys on the CALLER's account and the marker on the run's, so the
+              value is for this caller's account, and runs in another account
+              partition may govern differently. capacity and source are this
+              process's own value: source is env (FISHHAWK_HOST_CAPACITY is an
+              integer in 1..64; capacity is this process's marker value, not
+              used for admission since A5) | default (unset: this process
+              sends nothing on the marker, and capacity shows only the
+              retained local default 3) | invalid (any other value, including
+              set-but-empty: every host-dispatch marker from this process
+              fails closed before any request, the note leads with that,
+              remediation names FISHHAWK_HOST_CAPACITY and the range, and
+              governing_check is not_sent). Under the stdio shim
               (fishhawk-mcp-shim), a FISHHAWK_HOST_CAPACITY (or
               FISHHAWK_HOST_LABEL) absent from the shim's own environment is
               sourced from the checkout .env at each child spawn. The stdio
@@ -1067,10 +1226,11 @@ func (r *runResolver) doctor(ctx context.Context, _ *mcp.CallToolRequest, in Doc
 	// host_label dispatcher check and host_dispatch_budget (#5592 C7).
 	// Host-local, with no run read.
 	r.checkHostLabelAgainstDispatcher(out.HostLabel, hostLabel, hostDispatch)
-	// The fifth LOCALLY-computed rung (#4241): this process's host capacity,
-	// resolved lazily like the label, keyed on the same label.
-	capRes, capErr := r.api.hostCapacityResolution()
-	out.HostCapacity = newHostCapacityRung(capRes, capErr, hostLabel.Label)
+	// The fifth rung (#4241, #5615): the server's governing host capacity
+	// for this label (a bounded read; a refused or failed read degrades the
+	// rung to unverified, never the tool), beside this process's own value,
+	// resolved lazily like the label.
+	out.HostCapacity = r.hostCapacityRung(ctx, hostLabel.Label)
 	// The host-local rungs (#5227): the bearer's source and the model CLI
 	// sign-in. Each reports not_applicable outside the operator's stdio
 	// process or for a run-bound bearer, before anything is read or exec'd.
