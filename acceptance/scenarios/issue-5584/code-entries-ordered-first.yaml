@@ -1,0 +1,14 @@
+id: scenario:issue-5584/code-entries-ordered-first
+statement: overlaps[] lists class code entries before stale entries, and stale entries before docs_only entries.
+verify_hint: 'HTTP: GET /v0/runs/{run_id}/scope-overlap on a run with both a code and a docs-only overlap; the code entry comes first. Decided by TestScopeOverlap_OrderCodeFirst.'
+steps: 'Live: the read is refused 403 for the run-bound token. Posture B: the server test run in the sanctioned checkout.'
+assertions:
+    expected: code, then stale, then docs_only
+    observed_at_record: TestScopeOverlap_OrderCodeFirst PASS (asserts the order code,stale,docs_only).
+    repro_handle: go test ./internal/server/ -run TestScopeOverlap_OrderCodeFirst -v
+origin:
+    issue: 5584
+    pr: 5813
+    run_id: d31fd1e6-3171-4086-a249-b4f8df502807
+    head_sha: 1bd9f6f3e8b08665c6fffbadb7972cf4f0842b5e
+    recorded_at: 2026-11-30T15:45:43Z

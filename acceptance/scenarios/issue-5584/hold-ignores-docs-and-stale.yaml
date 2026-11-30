@@ -1,0 +1,14 @@
+id: scenario:issue-5584/hold-ignores-docs-and-stale
+statement: fishhawk_get_plan on a plan parked at awaiting_approval whose only overlaps are docs_only or stale returns scope_overlap listing those entries with their class and NO scope_overlap_hold; a live code overlap past its plan stage still produces a scope_overlap_hold naming that run.
+verify_hint: 'MCP tool result: the fishhawk_get_plan output. Decided by TestE2E_ScopeOverlap_ClassesAndHold (real server, Postgres and fishhawk-mcp binary) and TestScopeOverlapHoldText_ExcludesDocsOnlyAndStale.'
+steps: 'Live fishhawk_get_plan with the run-bound token returned no scope_overlap block, because the overlap read is refused for that token. Posture B: cd backend && go test ./internal/mcpserver/ -count=1 -run ''TestScopeOverlapHoldText|TestScopeOverlapEntryHolds'' -v.'
+assertions:
+    expected: no scope_overlap_hold for docs_only/stale-only overlaps; a live code overlap past its plan stage still holds
+    observed_at_record: TestScopeOverlapHoldText_ExcludesDocsOnlyAndStale and TestScopeOverlapHoldText_StalePlanStagePeer PASS. The get_plan httptest wiring tests and the Postgres e2e could not run in the sandbox.
+    repro_handle: go test ./internal/mcpserver/ -run TestScopeOverlapHoldText -v
+origin:
+    issue: 5584
+    pr: 5813
+    run_id: d31fd1e6-3171-4086-a249-b4f8df502807
+    head_sha: 1bd9f6f3e8b08665c6fffbadb7972cf4f0842b5e
+    recorded_at: 2026-11-30T15:45:43Z
