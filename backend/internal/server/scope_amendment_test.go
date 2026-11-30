@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -2240,4 +2241,46 @@ func TestDecideScopeAmendment_SliceOwnership(t *testing.T) {
 			t.Fatalf("decide without RunRepo: status = %d, want 200:\n%s", w.Code, w.Body.String())
 		}
 	})
+}
+
+// TestDecideScopeAmendment_ResumeFailure_DecisionResponseUnchanged (#5412
+// (19)): a resume that fails (a repository without the decider capability)
+// leaves the stage parked and the 200 decision body shaped exactly as the
+// no-park case.
+func TestDecideScopeAmendment_ResumeFailure_DecisionResponseUnchanged(t *testing.T) {
+	keys := func(t *testing.T, w *httptest.ResponseRecorder) []string {
+		t.Helper()
+		var m map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &m); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		out := make([]string, 0, len(m))
+		for k := range m {
+			out = append(out, k)
+		}
+		sort.Strings(out)
+		return out
+	}
+
+	plain := amendParkE2ENew(t, amendParkE2EOpts{})
+	pa := plain.amendParkSeedPending(t, "backend/internal/server/extra.go")
+	wPlain := plain.amendParkDecide(t, pa.ID, "approve")
+
+	e := amendParkE2ENew(t, amendParkE2EOpts{wrapRun: func(r run.Repository) run.Repository {
+		real := r.(scopeCompletenessParker)
+		return &amendParkParker{Repository: r, park: real.ParkScopeCompletenessAndAppend}
+	}})
+	a := e.amendParkSeedPending(t, "backend/internal/server/extra.go")
+	e.amendParkParked(t, a.ID)
+	w := e.amendParkDecide(t, a.ID, "approve")
+
+	if w.Code != http.StatusOK || wPlain.Code != http.StatusOK {
+		t.Fatalf("status = %d (plain %d), want 200: %s", w.Code, wPlain.Code, w.Body.String())
+	}
+	if got, want := keys(t, w), keys(t, wPlain); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("decision body keys = %v, want the no-park %v", got, want)
+	}
+	if st := e.amendParkStage(t); st.State != run.StageStateAwaitingScopeDecision {
+		t.Errorf("stage = %q, want awaiting_scope_decision (resume failed)", st.State)
+	}
 }

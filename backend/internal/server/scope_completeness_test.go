@@ -17,6 +17,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/orchestrator"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/scopeamendment"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/signing"
 )
 
@@ -1235,5 +1236,60 @@ func TestScopeCompletenessDecisionAudit_OlderClassesPayloadUnchanged(t *testing.
 				t.Fatalf("want a %s entry, got %+v", tc.category, au.appended)
 			}
 		})
+	}
+}
+
+// TestDecideScopeCompleteness_AmendmentPark_RefusesExemptAndAmend (#5412 (20),
+// constraint A): exempt and amend on an amendment park answer 409 naming
+// fishhawk_decide_scope_amendment and every pending id, leave the stage parked
+// and append no exempted entry; fail is admitted. Counterfactual: delete the
+// guard; exempt resumes the stage.
+func TestDecideScopeCompleteness_AmendmentPark_RefusesExemptAndAmend(t *testing.T) {
+	e := amendParkE2ENew(t, amendParkE2EOpts{})
+	a := e.amendParkSeedPending(t, "backend/internal/server/extra.go")
+	b := e.amendParkSeedPending(t, "docs/extra.md")
+	e.amendParkParked(t, a.ID)
+
+	for _, body := range []string{
+		`{"decision":"exempt","reason":"looks fine"}`,
+		`{"decision":"amend","reason":"widen","paths":[{"path":"docs/extra.md","operation":"modify"}]}`,
+	} {
+		w := postScopeCompletenessDecision(t, e.s, e.runID, body, operatorWriteStages)
+		if w.Code != http.StatusConflict {
+			t.Fatalf("%s: status = %d, want 409: %s", body, w.Code, w.Body.String())
+		}
+		var env struct {
+			Error struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &env)
+		if env.Error.Code != errCodeAmendmentParkRequiresDecision {
+			t.Errorf("%s: code = %q, want %s", body, env.Error.Code, errCodeAmendmentParkRequiresDecision)
+		}
+		for _, want := range []string{"fishhawk_decide_scope_amendment", a.ID.String(), b.ID.String()} {
+			if !strings.Contains(env.Error.Message, want) {
+				t.Errorf("%s: message %q does not name %q", body, env.Error.Message, want)
+			}
+		}
+		if st := e.amendParkStage(t); st.State != run.StageStateAwaitingScopeDecision {
+			t.Fatalf("%s: stage = %q, want awaiting_scope_decision", body, st.State)
+		}
+	}
+	if got := e.amendParkEntries(t, CategoryScopeCompletenessExempted); len(got) != 0 {
+		t.Errorf("scope_completeness_exempted entries = %d, want 0", len(got))
+	}
+
+	w := postScopeCompletenessDecision(t, e.s, e.runID, `{"decision":"fail","reason":"abandon"}`, operatorWriteStages)
+	if w.Code != http.StatusOK {
+		t.Fatalf("fail: status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	st := e.amendParkStage(t)
+	if st.State != run.StageStateFailed || st.FailureCategory == nil || *st.FailureCategory != run.FailureB {
+		t.Fatalf("stage = %q / %v, want failed B", st.State, st.FailureCategory)
+	}
+	if got, err := e.amendRepo.GetByID(context.Background(), a.ID); err != nil || got.Status != scopeamendment.StatusPending {
+		t.Errorf("amendment after fail = %+v / %v, want still pending (#4127)", got, err)
 	}
 }
