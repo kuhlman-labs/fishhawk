@@ -206,7 +206,7 @@ type Entry struct {
 	MergeIntentSequence int64
 	// AdmissionEpoch is bumped by every admission (AdmitNext's admit and its
 	// stale re-claim, 0108; AdmitNextReclaiming's boot re-claim). The admission-owned writes (Unadmit, UnadmitPassed, SetPhase,
-	// ReanchorAt, SettleAt, ApprovalWait, GateWait, Yield, YieldPassed) are compare-and-swaps on it.
+	// ReanchorAt, SettleAt, SettlePassed, ApprovalWait, ApprovalWaitPassed, GateWait, Yield, YieldPassed) are compare-and-swaps on it.
 	AdmissionEpoch int64
 	// YieldReason and YieldDetail are the yield marker (0109, ADR-112 R3):
 	// "" for NULL. YieldReason is the server's closed vocabulary;
@@ -709,6 +709,12 @@ type Store interface {
 	ReanchorAt(ctx context.Context, entryID uuid.UUID, epoch int64, headSHA, baseSHA string) (Entry, error)
 	Settle(ctx context.Context, entryID uuid.UUID, state State, reason string) (SettleResult, error)
 	SettleAt(ctx context.Context, entryID uuid.UUID, epoch int64, state State, reason string) (SettleResult, error)
+	// SettlePassed is SettleAt with one more compare-and-swap condition, phase
+	// passed (#5154): a merge-on-pass passed-branch settle applied outside the
+	// run's merge-intent lock never drops or ejects a merging or settling
+	// entry, which may hold a claimed dispatch. A refusal is ErrStateConflict,
+	// writes nothing and invalidates no train candidate (ADR-150 D4).
+	SettlePassed(ctx context.Context, entryID uuid.UUID, epoch int64, state State, reason string) (SettleResult, error)
 	ActiveForRun(ctx context.Context, runID uuid.UUID) (Status, bool, error)
 	ListForBase(ctx context.Context, base Base) ([]Entry, error)
 	ActiveBases(ctx context.Context) ([]Base, error)
@@ -718,6 +724,12 @@ type Store interface {
 	// approval wait of a live entry at epoch and judges window's expiry on the
 	// database clock (README.md § "Yield").
 	ApprovalWait(ctx context.Context, entryID uuid.UUID, epoch int64, window time.Duration) (ApprovalWaitResult, error)
+	// ApprovalWaitPassed is ApprovalWait with one more compare-and-swap
+	// condition, phase passed (#5154), for a merge-on-pass await_approval wait
+	// applied outside the run's merge-intent lock. A refusal is
+	// ErrStateConflict and writes nothing (no anchor, approval_wait_open
+	// unchanged).
+	ApprovalWaitPassed(ctx context.Context, entryID uuid.UUID, epoch int64, window time.Duration) (ApprovalWaitResult, error)
 	// Yield moves a live entry at epoch to held with the marker, in one
 	// statement (README.md § "Yield").
 	Yield(ctx context.Context, entryID uuid.UUID, epoch int64, marker YieldMarker) (Entry, error)

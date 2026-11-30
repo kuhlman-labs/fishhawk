@@ -3032,3 +3032,48 @@ func TestAwaitStageToolDescription_NamesCampaignAmendmentRelease(t *testing.T) {
 		}
 	}
 }
+
+// TestAwaitStage_AcceptanceHoldsForScenarioPersist is the tool-level (l): the
+// REAL awaitStage over the fake settles on the fast path, the runner verdict is
+// visible from probe 1, and the acceptance_scenarios_pushed row lands only from
+// probe 2. The release must carry scenarios_persist on BOTH the top level and
+// stage_wait_status with the pushed head, plus the static head-advanced
+// advisory. Counterfactual (run): restore the 'Verdict != ""' early return ->
+// RED (scenarios_persist absent).
+func TestAwaitStage_AcceptanceHoldsForScenarioPersist(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	runID := uuid.New()
+	stageID := seedSettledAcceptance(fb, runID, time.Now().UTC())
+	sid := stageID.String()
+	fb.mu.Lock()
+	fb.auditByRun[runID] = append([]AuditEntry{avRunnerOutcome(11, sid, "passed", time.Now().UTC())}, fb.auditByRun[runID]...)
+	fb.mu.Unlock()
+	fb.recentAuditFlip = func(id uuid.UUID, reads int) {
+		if id == runID && reads == 2 {
+			fb.auditByRun[runID] = append([]AuditEntry{avPushed(12, sid, "ed25519")}, fb.auditByRun[runID]...)
+		}
+	}
+	r := newResolver(srv, nil)
+	r.reviewPollInterval = time.Millisecond
+	r.acceptancePersistWindow = time.Hour
+
+	_, out, err := r.awaitStage(context.Background(), nil, AwaitStageInput{RunID: runID.String(), Stage: "acceptance"})
+	if err != nil {
+		t.Fatalf("awaitStage: %v", err)
+	}
+	if out.AcceptanceVerdict != "passed" {
+		t.Fatalf("acceptance_verdict = %q, want passed", out.AcceptanceVerdict)
+	}
+	if out.ScenariosPersist == nil || out.ScenariosPersist.Outcome != scenariosPersistPushed || out.ScenariosPersist.HeadSHA != "head-after-corpus" {
+		t.Errorf("scenarios_persist = %+v, want persist_pushed with the pushed head", out.ScenariosPersist)
+	}
+	if out.StageWaitStatus == nil || out.StageWaitStatus.ScenariosPersist == nil || out.StageWaitStatus.ScenariosPersist.HeadSHA != "head-after-corpus" {
+		t.Errorf("stage_wait_status.scenarios_persist = %+v, want the mirrored block", out.StageWaitStatus)
+	}
+	if !strings.Contains(out.Message, "ADVANCED") {
+		t.Errorf("message = %q, want the head-advanced advisory", out.Message)
+	}
+	if got := recentAuditReads(fb, runID); got < 2 {
+		t.Errorf("audit reads = %d, want >= 2 (the hold re-probed for the persist row)", got)
+	}
+}

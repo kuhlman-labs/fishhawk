@@ -1087,7 +1087,9 @@ func (c *Client) GetBranchProtection(ctx context.Context, scope forge.Credential
 	// with `contexts` (string[]) and `checks` (object[]). v0 reads
 	// only `contexts` — `checks` is the newer per-check-with-app-id
 	// shape that's a superset of `contexts` for our purposes (every
-	// check contributes its `context` to the contexts list).
+	// check contributes its `context` to the contexts list). Its
+	// `strict` bool is "require branches to be up to date before
+	// merging", read by the ADR-150 D1 depth clamp (#5645).
 	//
 	// `enforce_admins` is a sibling object with an `enabled` bool
 	// (#3161). false — including the absent case, which GitHub
@@ -1096,6 +1098,7 @@ func (c *Client) GetBranchProtection(ctx context.Context, scope forge.Credential
 	var body struct {
 		RequiredStatusChecks *struct {
 			Contexts []string `json:"contexts"`
+			Strict   bool     `json:"strict"`
 		} `json:"required_status_checks"`
 		EnforceAdmins *struct {
 			Enabled bool `json:"enabled"`
@@ -1107,6 +1110,7 @@ func (c *Client) GetBranchProtection(ctx context.Context, scope forge.Credential
 	out := &BranchProtection{}
 	if body.RequiredStatusChecks != nil {
 		out.RequiredStatusCheckContexts = body.RequiredStatusChecks.Contexts
+		out.RequiredStatusChecksStrict = body.RequiredStatusChecks.Strict
 	}
 	if body.EnforceAdmins != nil {
 		out.EnforceAdmins = body.EnforceAdmins.Enabled

@@ -279,6 +279,18 @@ func SeedManifest() Manifest {
 				EmitterOnlyUnchecked: true,
 			},
 			{
+				// The acceptance runner's not-pushed persist report (#5307):
+				// persist_outcome, push_attempted, reason and branch. A renamed
+				// tag on either side would 400 the report under
+				// DisallowUnknownFields, so the acceptance verdict hold would
+				// release at its window as unknown on every non-push exit.
+				Name: "ship_acceptance_scenarios_not_pushed", Anchor: "#5307",
+				Emitter:              Endpoint{File: pullRequestGo, Type: "pullRequestBody"},
+				Consumer:             Endpoint{File: uploadFile, Type: "pullRequestAcceptanceScenariosNotPushedBody"},
+				Mode:                 ModeSubset,
+				EmitterOnlyUnchecked: true,
+			},
+			{
 				// The verify-only merge-candidate pass's report (ADR-090 D3 /
 				// #4018). A renamed merge_candidate_* tag on either side would
 				// 400 the report under DisallowUnknownFields and strand the

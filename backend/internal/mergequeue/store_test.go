@@ -4421,3 +4421,222 @@ func TestYieldPassed_PhaseGuard(t *testing.T) {
 		})
 	}
 }
+
+// TestSettlePassed_PhaseGuard (#5154, the `// SettlePassed phase CAS`
+// counterfactual vehicle): SettlePassed lands only on a live entry in phase
+// passed at the epoch. A merging, settling or verifying entry at the SAME
+// epoch (stamped by SetPhase, which keeps the epoch) is ErrStateConflict and
+// the committed row is unchanged, still live with settled_at unset; with the
+// phase guard set to `if false` the read-back shows those rows dropped: RED.
+// An already-terminal entry is SettleAt's no-op, plain SettleAt keeps its
+// any-phase contract (the admission and resume-branch settles), and the train
+// subtests pin the guard BEFORE settleStep: a refusal calls no
+// InvalidationHook, keeps every candidate live and the train revision and
+// clears no train-conflict hold (ADR-150 D4).
+func TestSettlePassed_PhaseGuard(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	const reason = "not_merge_eligible"
+	for _, tc := range []struct {
+		name       string
+		phase      Phase // "" = a held row, never admitted
+		epochDelta int64
+		terminal   bool  // settled dropped (by SettleAt) before the call
+		state      State // the settle state; "" = dropped
+		plain      bool  // plain SettleAt instead of SettlePassed
+		wantErr    error
+	}{
+		{name: "passed_lands_dropped", phase: PhasePassed},
+		{name: "merging_refused", phase: PhaseMerging, wantErr: ErrStateConflict},
+		{name: "settling_refused", phase: PhaseSettling, wantErr: ErrStateConflict},
+		{name: "verifying_refused", phase: PhaseVerifying, wantErr: ErrStateConflict},
+		{name: "passed_other_epoch_refused", phase: PhasePassed, epochDelta: 1, wantErr: ErrStateConflict},
+		{name: "held_refused", wantErr: ErrStateConflict},
+		{name: "terminal_noop", phase: PhasePassed, terminal: true},
+		{name: "live_state_invalid", phase: PhasePassed, state: StateLive, wantErr: ErrInvalidRequest},
+		{name: "plain_settleat_merging_lands", phase: PhaseMerging, plain: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before, epoch := f.phaseGuardEntry("s-"+tc.name, tc.phase)
+			if tc.terminal {
+				if _, err := f.store.SettleAt(ctx, before.ID, epoch, StateDropped, "first_reason"); err != nil {
+					t.Fatalf("seed terminal SettleAt: %v", err)
+				}
+				before = f.entry(before.ID)
+				if before.State != StateDropped || before.SettledAt == nil {
+					t.Fatalf("seeded terminal entry = %+v, want dropped with settled_at", before)
+				}
+			}
+			state := tc.state
+			if state == "" {
+				state = StateDropped
+			}
+			call := f.store.SettlePassed
+			if tc.plain {
+				call = f.store.SettleAt
+			}
+			res, err := call(ctx, before.ID, epoch+tc.epochDelta, state, reason)
+			after := f.entry(before.ID)
+			if tc.terminal {
+				if err != nil || res.Settled || res.Entry.ID != before.ID {
+					t.Fatalf("SettlePassed on a terminal entry = %+v, %v; want a no-op (Settled false, no error)", res, err)
+				}
+				if after.State != StateDropped || after.EjectReason != "first_reason" || !after.SettledAt.Equal(*before.SettledAt) ||
+					!after.UpdatedAt.Equal(before.UpdatedAt) {
+					t.Fatalf("committed row = %+v, want the first settle kept untouched %+v", after, before)
+				}
+				return
+			}
+			if tc.wantErr == nil {
+				if err != nil || !res.Settled {
+					t.Fatalf("settle = %+v, %v; want Settled, no error", res, err)
+				}
+				if after.State != StateDropped || after.EjectReason != reason || after.SettledAt == nil {
+					t.Fatalf("committed row = %+v, want dropped %q with settled_at set", after, reason)
+				}
+				return
+			}
+			// The committed row first: a refusal is judged by what it wrote,
+			// never by the error identity alone.
+			if after.SettledAt != nil || after.EjectReason != before.EjectReason {
+				t.Fatalf("committed row = %+v, want settled_at unset and eject_reason unchanged", after)
+			}
+			requireUntouched(t, before, after)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+
+	// (h) #5646 composition: a refused SettlePassed never reaches the
+	// settle's train step.
+	t.Run("train_merging_refused_invalidates_nothing", func(t *testing.T) {
+		f := newFixture(t)
+		tr := f.abc(StateLive, "building")
+		epoch := f.entry(tr.a).AdmissionEpoch
+		if _, err := f.store.SetPhase(ctx, tr.a, epoch, PhaseMerging); err != nil {
+			t.Fatalf("SetPhase(merging): %v", err)
+		}
+		f.exec(`UPDATE merge_candidate_queue_entries SET train_conflict_at = clock_timestamp() WHERE id = $1`, tr.b)
+		before := f.entry(tr.a)
+		rev := f.trainRevision(tr.trainID)
+		s, h := f.hooked()
+		res, err := s.SettlePassed(ctx, tr.a, epoch, StateDropped, reason)
+		// The hook first: a phase check placed after settleStep would roll
+		// the row back (untouched) but the hook would already have run.
+		f.expectHook(h, res.Invalidated, CauseEntryDropped)
+		requireUntouched(t, before, f.entry(tr.a))
+		f.expectLive(tr.candidates...)
+		if got := f.trainRevision(tr.trainID); got != rev {
+			t.Fatalf("train revision = %d, want %d unchanged (a refusal is no order mutation)", got, rev)
+		}
+		if f.entry(tr.b).TrainConflictAt == nil {
+			t.Fatalf("B's train-conflict hold was cleared, want it kept (a refusal settles nothing)")
+		}
+		if !errors.Is(err, ErrStateConflict) {
+			t.Fatalf("err = %v, want %v", err, ErrStateConflict)
+		}
+	})
+
+	// (i) the same train with A passed: the settle lands and invalidates the
+	// whole suffix, so (h)'s silence is the guard, not a quiet fixture.
+	t.Run("train_passed_lands_invalidates_suffix", func(t *testing.T) {
+		f := newFixture(t)
+		tr := f.abc(StateLive, "building")
+		epoch := f.entry(tr.a).AdmissionEpoch
+		if _, err := f.store.SetPhase(ctx, tr.a, epoch, PhasePassed); err != nil {
+			t.Fatalf("SetPhase(passed): %v", err)
+		}
+		s, h := f.hooked()
+		res, err := s.SettlePassed(ctx, tr.a, epoch, StateDropped, reason)
+		if err != nil || !res.Settled {
+			t.Fatalf("SettlePassed = %+v, %v; want Settled", res, err)
+		}
+		f.expectHook(h, res.Invalidated, CauseEntryDropped, tr.candA, tr.candB, tr.candC)
+	})
+}
+
+// TestApprovalWaitPassed_PhaseGuard (#5154, the `// ApprovalWaitPassed phase
+// CAS` counterfactual vehicle): ApprovalWaitPassed lands only on a live entry
+// in phase passed at the epoch, stamping the anchor (or keeping a retained
+// one, COALESCE) and opening the wait. A merging, settling or verifying entry
+// at the SAME epoch with no anchor, or a merging one with a retained anchor
+// and a closed wait (the A3.7 post-ClearYield shape), is ErrStateConflict:
+// the read-back anchor, approval_wait_open and updated_at are unchanged; with
+// the phase guard set to `if false` the anchor is stamped and the wait reads
+// open: RED. Plain ApprovalWait keeps its any-phase contract (the in-lock
+// expired-wait judgement).
+func TestApprovalWaitPassed_PhaseGuard(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name       string
+		phase      Phase
+		epochDelta int64
+		retained   bool // a retained anchor with the wait closed
+		window     time.Duration
+		plain      bool // plain ApprovalWait instead of ApprovalWaitPassed
+		wantErr    error
+	}{
+		{name: "passed_no_anchor_stamps", phase: PhasePassed},
+		{name: "passed_retained_closed_continues", phase: PhasePassed, retained: true},
+		{name: "merging_refused", phase: PhaseMerging, wantErr: ErrStateConflict},
+		{name: "settling_refused", phase: PhaseSettling, wantErr: ErrStateConflict},
+		{name: "verifying_refused", phase: PhaseVerifying, wantErr: ErrStateConflict},
+		{name: "merging_retained_closed_refused", phase: PhaseMerging, retained: true, wantErr: ErrStateConflict},
+		{name: "passed_other_epoch_refused", phase: PhasePassed, epochDelta: 1, wantErr: ErrStateConflict},
+		{name: "zero_window_invalid", phase: PhasePassed, window: -1, wantErr: ErrInvalidRequest},
+		{name: "plain_approvalwait_merging_lands", phase: PhaseMerging, plain: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seeded, epoch := f.phaseGuardEntry("w-"+tc.name, tc.phase)
+			if tc.retained {
+				f.approvalWait(seeded.ID, epoch, time.Hour)
+				f.exec(`UPDATE merge_candidate_queue_entries SET approval_wait_open = false WHERE id = $1`, seeded.ID)
+			}
+			before := f.entry(seeded.ID)
+			if tc.retained != (before.ApprovalWaitStartedAt != nil) || before.ApprovalWaitOpen {
+				t.Fatalf("seeded wait = anchor %v open=%v, want anchor set=%v and the wait closed",
+					before.ApprovalWaitStartedAt, before.ApprovalWaitOpen, tc.retained)
+			}
+			window := tc.window
+			switch {
+			case window < 0:
+				window = 0
+			case window == 0:
+				window = time.Hour
+			}
+			call := f.store.ApprovalWaitPassed
+			if tc.plain {
+				call = f.store.ApprovalWait
+			}
+			res, err := call(ctx, before.ID, epoch+tc.epochDelta, window)
+			after := f.entry(before.ID)
+			if tc.wantErr == nil {
+				if err != nil {
+					t.Fatalf("err = %v, want nil", err)
+				}
+				if after.ApprovalWaitStartedAt == nil || !after.ApprovalWaitOpen || res.Expired {
+					t.Fatalf("committed wait = anchor %v open=%v (result %+v), want stamped, open and not expired",
+						after.ApprovalWaitStartedAt, after.ApprovalWaitOpen, res)
+				}
+				if tc.retained && !after.ApprovalWaitStartedAt.Equal(*before.ApprovalWaitStartedAt) {
+					t.Fatalf("anchor = %v, want the retained %v kept (COALESCE)", after.ApprovalWaitStartedAt, before.ApprovalWaitStartedAt)
+				}
+				return
+			}
+			// The committed row first: a refusal is judged by what it wrote,
+			// never by the error identity alone.
+			sameAnchor := (after.ApprovalWaitStartedAt == nil) == (before.ApprovalWaitStartedAt == nil) &&
+				(after.ApprovalWaitStartedAt == nil || after.ApprovalWaitStartedAt.Equal(*before.ApprovalWaitStartedAt))
+			if !sameAnchor || after.ApprovalWaitOpen != before.ApprovalWaitOpen {
+				t.Fatalf("committed wait = anchor %v open=%v, want untouched anchor %v open=%v",
+					after.ApprovalWaitStartedAt, after.ApprovalWaitOpen, before.ApprovalWaitStartedAt, before.ApprovalWaitOpen)
+			}
+			requireUntouched(t, before, after)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
