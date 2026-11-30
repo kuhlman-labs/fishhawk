@@ -20,6 +20,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/prompt"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
 
 // The cross-layer crew-message suite (E77.3 / #3737): HTTP payload ->
@@ -913,5 +914,138 @@ func TestRespondToCrewMessage_RefusesEscalation(t *testing.T) {
 		Actor: crewmessage.Actor{Kind: audit.ActorSystem, Subject: "test:historian"},
 	}); err != nil {
 		t.Fatalf("answering a consult in-process: %v", err)
+	}
+}
+
+// crewWatchSeatPG is the untenanted watch seat the PG suite injects: the
+// seeded runs are untenanted kuhlman-labs/fishhawk runs, so they are in seat.
+var crewWatchSeatPG = watchseat.Seat{ID: "seat-pg", Repository: "kuhlman-labs/fishhawk", Generation: 1}
+
+// asWatch injects a watch identity and its resolved seat, as bearerAuth's
+// resolveWatchSeat would.
+func asWatch(seat watchseat.Seat, scopes ...string) func(*http.Request) *http.Request {
+	return func(r *http.Request) *http.Request {
+		id := Identity{Subject: watchseat.SubjectPrefix + seat.Repository, TokenID: "tok-watch-pg",
+			Scopes: scopes, AccountID: seat.AccountID}
+		return r.WithContext(withWatchSeat(context.WithValue(r.Context(), ctxKeyIdentity, id), &seat))
+	}
+}
+
+// TestCrewMessageAPI_WatchSendsNoticeAndEscalationAsWatch (E116.4 / #5713,
+// ADR-151 D2/D7) crosses handler -> mailbox -> Postgres chain -> projection ->
+// read. A watch identity sends a notice to the operators on an in-seat run
+// (N3: an operator message is run-anchored) and an escalation to the captain
+// on the seat's repository: both answer 201 as `watch`, both chain entries
+// carry actor agent + the watch subject, an operator lists the repository
+// escalation through the repository anchor, and the watch reads it back
+// rendered inside the UNTRUSTED CREW MESSAGE envelope.
+func TestCrewMessageAPI_WatchSendsNoticeAndEscalationAsWatch(t *testing.T) {
+	f := newCrewPG(t)
+	ctx := context.Background()
+	runA := f.seedRun(t, run.StageTypePlan)
+	watch := asWatch(crewWatchSeatPG, "read:runs", "read:audit", scopeWriteMessages)
+	subject := watchseat.SubjectPrefix + crewWatchSeatPG.Repository
+
+	notice := f.send(t, crewDoc("notice", "", "operator", runAnchor(runA), `{"summary":"WATCH-NOTICE queue stalled"}`), watch)
+	esc := f.send(t, crewDoc("escalation", "", "captain", `{"repository":"kuhlman-labs/fishhawk"}`,
+		`{"summary":"WATCH-ESC the merge window is closing","recommended_default":"hold the queue","tradeoffs":"a hold delays two merges"}`), watch)
+	for _, m := range []crewMessageResponse{notice, esc} {
+		if m.SenderRole != string(crewmessage.RoleWatch) {
+			t.Fatalf("sender_role = %q, want watch", m.SenderRole)
+		}
+	}
+	if esc.Anchor.Repository != "kuhlman-labs/fishhawk" || esc.Anchor.RunID != nil {
+		t.Fatalf("escalation anchor = %+v, want the repository anchor only", esc.Anchor)
+	}
+
+	// The run chain carries the notice; the global chain the escalation.
+	runEntries, err := f.audit.ListForRunByCategory(ctx, runA, crewmessage.CategorySent)
+	if err != nil || len(runEntries) != 1 {
+		t.Fatalf("run-chain crew_message_sent = %d (err %v), want 1", len(runEntries), err)
+	}
+	category := crewmessage.CategorySent
+	global, err := f.audit.ListAll(ctx, audit.ListAllParams{Category: &category})
+	if err != nil {
+		t.Fatalf("list global: %v", err)
+	}
+	var escEntry *audit.Entry
+	for _, e := range global {
+		if e.Sequence == esc.SentSequence {
+			escEntry = e
+		}
+	}
+	if escEntry == nil || escEntry.RunID != nil {
+		t.Fatalf("the repository escalation is not on the global chain: %+v", escEntry)
+	}
+	for _, e := range []*audit.Entry{runEntries[0], escEntry} {
+		if e.ActorKind == nil || *e.ActorKind != audit.ActorAgent || e.ActorSubject == nil || *e.ActorSubject != subject {
+			t.Fatalf("chain entry %d actor = %v/%v, want agent/%s", e.Sequence, e.ActorKind, e.ActorSubject, subject)
+		}
+	}
+
+	// An operator lists the repository escalation through the repository anchor.
+	w := crewCall(t, f.srv.handleListCrewMessages, http.MethodGet, "/v0/crew-messages?repository=kuhlman-labs/fishhawk", "", "",
+		operator("read:audit"))
+	if w.Code != http.StatusOK {
+		t.Fatalf("operator list = %d; body = %s", w.Code, w.Body.String())
+	}
+	var list crewMessageListResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if len(list.Items) != 1 || list.Items[0].SentSequence != esc.SentSequence {
+		t.Fatalf("operator repository list = %+v, want exactly the escalation", list.Items)
+	}
+
+	// The watch reads its repository escalation rendered; the operator reads
+	// the run notice rendered.
+	got := decodeCrewGet(t, f.get(t, esc.SentSequence, "", watch))
+	requireOnlyInsideEnvelope(t, got.Rendered, "WATCH-ESC")
+	if !strings.Contains(got.Rendered, "repository kuhlman-labs/fishhawk") {
+		t.Errorf("rendered escalation carries no repository attribution:\n%s", got.Rendered)
+	}
+	requireOnlyInsideEnvelope(t, decodeCrewGet(t, f.get(t, notice.SentSequence, "", operator("read:audit"))).Rendered, "WATCH-NOTICE")
+	// The watch may NOT read the run-anchored notice it sent: it reads only
+	// its repository anchor.
+	requireCrewRefusal(t, f.get(t, notice.SentSequence, "", watch), http.StatusNotFound, "crew_message_not_found")
+
+	// A captain reply threaded under the repository escalation is found
+	// through the repository anchor (crewThreadReply) and shown to the watch.
+	root := esc.SentSequence
+	if _, err := f.mailbox.Send(ctx, crewmessage.SendParams{
+		RawMessage: []byte(crewDoc("notice", "captain", "watch", `{"repository":"kuhlman-labs/fishhawk"}`, `{"summary":"CAPTAIN-REPLY hold it"}`)),
+		Actor:      crewmessage.Actor{Kind: audit.ActorUser, Subject: "github:captain"}, ThreadRootSequence: &root,
+	}); err != nil {
+		t.Fatalf("seed captain reply: %v", err)
+	}
+	answered := decodeCrewGet(t, f.get(t, esc.SentSequence, "", watch))
+	if !answered.Answered || answered.Answer == nil || answered.Answer.SenderRole != string(crewmessage.RoleCaptain) {
+		t.Fatalf("watch GET of the answered escalation = answered %v / %+v, want the captain's reply", answered.Answered, answered.Answer)
+	}
+	requireOnlyInsideEnvelope(t, answered.Answer.Rendered, "CAPTAIN-REPLY")
+}
+
+// TestCrewMessageAPI_WatchOwnRepositoryListReturnsOnlyItsRows (N8(c)): with
+// rows on another repository's anchor, on an issue_ref and on a run, the
+// watch's own-repository list returns exactly its repository's rows.
+func TestCrewMessageAPI_WatchOwnRepositoryListReturnsOnlyItsRows(t *testing.T) {
+	f := newCrewPG(t)
+	runA := f.seedRun(t, run.StageTypePlan)
+	watch := asWatch(crewWatchSeatPG, "read:runs", "read:audit", scopeWriteMessages)
+	own := f.send(t, crewDoc("notice", "", "captain", `{"repository":"kuhlman-labs/fishhawk"}`, `{"summary":"own"}`), watch)
+	f.send(t, crewDoc("notice", "", "captain", `{"repository":"kuhlman-labs/other"}`, `{"summary":"other repo"}`), operator("write:stages"))
+	f.send(t, crewDoc("notice", "", "captain", `{"issue_ref":"kuhlman-labs/fishhawk#1"}`, `{"summary":"issue"}`), operator("write:stages"))
+	f.send(t, crewDoc("notice", "", "captain", runAnchor(runA), `{"summary":"run"}`), operator("write:stages"))
+
+	w := crewCall(t, f.srv.handleListCrewMessages, http.MethodGet, "/v0/crew-messages?repository=kuhlman-labs/fishhawk", "", "", watch)
+	if w.Code != http.StatusOK {
+		t.Fatalf("watch list = %d; body = %s", w.Code, w.Body.String())
+	}
+	var list crewMessageListResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if len(list.Items) != 1 || list.Items[0].SentSequence != own.SentSequence || list.Items[0].Anchor.Repository != "kuhlman-labs/fishhawk" {
+		t.Fatalf("watch repository list = %+v, want exactly its own repository row %d", list.Items, own.SentSequence)
 	}
 }
