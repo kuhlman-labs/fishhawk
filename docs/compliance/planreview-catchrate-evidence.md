@@ -131,12 +131,29 @@ committable.
    `git worktree add -b <branch> <dir> origin/main` (or the run branch, when the
    plan says the recording lands there before merge). Set `GOFLAGS=-trimpath`
    in that shell so the worktree shares build-cache entries. A dirty or stale
-   checkout records a fingerprint no reviewer can reproduce.
-2. **One credential, in this shell only.** Export exactly one of
+   checkout records a fingerprint no reviewer can reproduce. Rebase onto the
+   tree that will merge BEFORE recording: the architect arm's decision record
+   is frozen from it in the next step.
+2. **Freeze the decision record and confirm the tripwire (ADR-113 D4 /
+   #4639).** The architect arm renders the committed FROZEN tree
+   `backend/internal/agenteval/testdata/planreview-catchrate/decision-record/`,
+   not the live `docs/adr`. Re-freeze it from this tree, then confirm it is
+   selection-equivalent:
+
+   ```sh
+   (cd backend && go run ./internal/agenteval/catchrategate --freeze-decision-record)
+   (cd backend && go run ./internal/agenteval/catchrategate --decision-record-tripwire)
+   ```
+
+   The freeze prints each written path; the tripwire must print
+   `frozen tree is selection-equivalent to the live tree`. Never hand-edit the
+   frozen tree. When nothing a case selects has changed, the freeze rewrites
+   identical bytes and `git status` shows no change.
+3. **One credential, in this shell only.** Export exactly one of
    `FISHHAWKD_ANTHROPIC_API_KEY` (preferred) or
    `FISHHAWKD_ANTHROPIC_AUTH_TOKEN`, on the command line or in this shell. Never
    put it in the checkout's `.env`; see "Step 2 — run the arms" for why.
-3. **Record with every setting named.** `FISHHAWK_AGENTEVAL_PLANREVIEW_LIVE=1`,
+4. **Record with every setting named.** `FISHHAWK_AGENTEVAL_PLANREVIEW_LIVE=1`,
    `FISHHAWK_AGENTEVAL_PLANREVIEW_RECORD=1`, a
    `FISHHAWK_AGENTEVAL_PLANREVIEW_PIN_REASON` when the recording re-pins (Step
    2 says when), and `FISHHAWK_AGENTEVAL_DIAG_DIR` pointing OUTSIDE the
@@ -154,18 +171,24 @@ committable.
    When the gate names only some arms STALE, re-record just those arms with
    `FISHHAWK_AGENTEVAL_PLANREVIEW_ARMS`, carrying every other arm forward:
    see "Re-record one arm" below.
-4. **Commit the pair.** Add the "Results" row for the recording and commit it
-   with `evidence.json` and `evidence.trials.json` together, signed off (Step
-   3).
-5. **Rebase onto the current `origin/main`.** `git fetch origin` and
+5. **Commit the pair with the frozen tree.** Add the "Results" row for the
+   recording and commit it with `evidence.json`, `evidence.trials.json` and
+   any change under `testdata/planreview-catchrate/decision-record/` in ONE
+   commit, signed off (Step 3). The frozen tree is part of the instrument the
+   architect fingerprint was measured on.
+6. **Rebase onto the current `origin/main`.** `git fetch origin` and
    `git rebase origin/main`. A recording takes hours, and anything that merged
    meanwhile is part of the tree the gate will judge.
-6. **Re-run the gate on the rebased tree.**
+7. **Re-run the tripwire and the gate on the rebased tree.**
+   `(cd backend && go run ./internal/agenteval/catchrategate --decision-record-tripwire)`
+   must stay green, and
    `(cd backend && go run ./internal/agenteval/catchrategate)` must end in
-   `catchrategate: PASS`. A STALE refusal here means a fingerprinted input
-   (a prompt, the corpus, a fixture, `docs/adr/`) moved on `main` during the
-   recording: re-measure on the rebased tree. Never hand-edit the record.
-7. **Scan for secrets before the push.** The diagnostics file stays outside
+   `catchrategate: PASS`. A tripwire failure means a record a corpus case
+   selects changed on `main` during the recording (see "Tripwire red"). A
+   STALE refusal means a fingerprinted input (a prompt, the corpus, a fixture,
+   the frozen tree) moved: re-measure on the rebased tree. Never hand-edit the
+   record.
+8. **Scan for secrets before the push.** The diagnostics file stays outside
    the repository and is never committed, but scan what IS committed. Gate the
    push on a zero count, not on an exit status after a pipe:
 
@@ -179,9 +202,45 @@ committable.
    never appears in a process listing. Use `$FISHHAWKD_ANTHROPIC_AUTH_TOKEN`
    instead when that is the credential you set; an unset variable matches every
    line, so the scan fails closed rather than passing.
-8. **Hand off the PR.** Push the branch and open or update its PR with the
+9. **Hand off the PR.** Push the branch and open or update its PR with the
    gate's PASS output and the Step 4 distribution check in the body, then hand
    it to review. Remove the worktree after the merge.
+
+## Tripwire red
+
+`scripts/test verify` runs `_verify_decision_record_tripwire`
+(`catchrategate --decision-record-tripwire`), which compares the frozen tree
+with the live `docs/adr` for every architect corpus case. A failure names each
+differing case and ADR and the differing half, for example:
+
+```text
+agenteval: decision-record tripwire: the frozen decision-record tree is not selection-equivalent to the live tree (live ..., frozen ...):
+  case "adr002-inline-sql-bypasses-sqlc": ADR-002: entry differs: content hash, document bytes
+Remedy: re-freeze with `catchrategate --freeze-decision-record` ...
+```
+
+It means an ADR landing changed a record a case selects: its bytes, its index
+entry, a newly selected amendment, or text outside an excerpt's Decision
+section. An ADR that changes no selected record (`applies_to: []` and no link
+to a selected record) never trips it. To clear it:
+
+1. On a tree rebased onto what will merge, run
+   `(cd backend && go run ./internal/agenteval/catchrategate --freeze-decision-record)`.
+   It refuses a target that is, contains or resolves onto the live
+   `docs/adr`, and any source outside it; it re-runs the tripwire before it
+   reports success.
+2. Confirm
+   `(cd backend && go run ./internal/agenteval/catchrategate --decision-record-tripwire)`
+   exits 0.
+3. The re-freeze changes the architect arm's rendered prompt, so the arm is
+   now STALE: re-record it (`FISHHAWK_AGENTEVAL_PLANREVIEW_ARMS=architect`,
+   "Re-record one arm") and commit the frozen tree with `evidence.json` and
+   `evidence.trials.json` in one commit.
+
+An implement agent can re-freeze (the tripwire needs no credential), but the
+re-record is an operator step. The digest's inputs and accepted residuals are
+in `backend/internal/agenteval/README.md` § "Frozen decision-record tree
+(ADR-113 D4)".
 
 ## Re-record one arm
 
@@ -265,9 +324,13 @@ FISHHAWK_AGENTEVAL_PLANREVIEW_LIVE=1 FISHHAWKD_ANTHROPIC_API_KEY=... \
 Add `FISHHAWK_AGENTEVAL_PLANREVIEW_PIN_REASON='<issue>: <why>'` when the
 recording re-pins the architect entry.
 
-Then finish as in "The recording sequence", steps 4-8: commit the pair, rebase
-onto `origin/main`, re-run the gate on the rebased tree, scan for secrets and
-hand off the PR. In the Results row, name the measured arms in the "Pinned
+Before an architect re-record, rebase onto the tree that will merge, run
+`catchrategate --freeze-decision-record`, and confirm
+`catchrategate --decision-record-tripwire` is green ("The recording
+sequence", step 2). Then finish as in "The recording sequence", steps 5-9:
+commit the pair with the frozen tree in one commit, rebase onto
+`origin/main`, re-run the tripwire and the gate on the rebased tree, scan for
+secrets and hand off the PR. In the Results row, name the measured arms in the "Pinned
 baseline" column (for example `arm subset: architect measured; other arms
 carried forward`) and copy each carried arm's figures from the row that
 measured it.
@@ -290,7 +353,9 @@ that calibrated in band (Step 1c's results record the five cut). Five are
 The architect arm's corpus (`testdata/planreview-persona-corpus/architect/`)
 holds nine SYNTHETIC cases: six catch and three clean. Three of the catch
 cases are #4453 cases, kept at the ceiling after Step 1d. The corpus loads against the REAL
-`docs/review/architect-remit.md` and `docs/adr/index.json` of the checkout;
+`docs/review/architect-remit.md` and `docs/adr/index.json` of the checkout
+(its premises stay LIVE; the arm's rendered decision record comes from the
+frozen tree, "Tripwire red");
 its schema and fail-closed loader modes are in the agenteval README §
 "The arms":
 
@@ -833,8 +898,11 @@ diagnostics" partition and the committed `false_alarm_partition`.
 
 Commit the v2 pair (Step 3); `catchrategate` then decodes it, and the stale
 message on any later change names the arm whose fingerprint moved. An ADR
-landing stales the architect arm (its prompt embeds `docs/adr/index.json`)
-even though `docs/adr/` is not a trigger path.
+landing no longer stales the architect arm by itself: its prompt renders the
+committed frozen decision-record tree, not `docs/adr/index.json`. Only a
+change to a record a corpus case selects matters, and the
+`_verify_decision_record_tripwire` verify leg reports it ("Tripwire red"):
+re-freeze, then re-record the arm.
 
 Cost: each conventions arm is `ceil(136 / cases) x cases` plan-review
 calls — 2 x 150 with the fifteen committed cases (10 samples per case; 2 x
@@ -891,7 +959,8 @@ count-inconsistent sidecar (the sixteen v1 modes plus the arm-keyed ones:
 `backend/internal/agenteval/README.md` §
 "`CheckCatchRateEvidence` fail-closed modes"). A record goes STALE when the
 corpus, the conventions fixture, the persona corpus, the architect remit or
-decision record (`docs/adr/`), the rendered plan-review or persona prompt, the
+frozen decision-record tree (`testdata/planreview-catchrate/decision-record/`),
+the rendered plan-review or persona prompt, the
 generator model or the catch rule changes — the message names the stale arm; `--print-fingerprint` prints the
 current fingerprint to compare with the record's `prompt_fingerprint`.
 Re-measure on staleness — never hand-edit the record or the sidecar.
