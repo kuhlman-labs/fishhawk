@@ -272,14 +272,16 @@ Response (gate_view):
     (plan scope, approval add/remove, approved amendments) shares exact paths
     with this run, outside its own decomposition/recovery lineage. Carries
     run_id, self_scope_resolved, overlaps[] (run_id, issue_ref,
-    decomposed_from, stage, stage_state, paths[]), scanned_runs,
+    decomposed_from, stage, stage_state, paths[], class, updated_at,
+    pr_state, stale_reason; code entries first), scanned_runs,
     unscoped_runs and truncated. Advisory: it never blocks, but merging one of
     two overlapping runs while the other is mid-implement can strand it.
     When overlaps[] names a live run changing the same paths as a plan at
     its gate, hold that plan and revise it (fishhawk_revise_plan) after the
     overlapping run merges, instead of approving into the conflict. When
     the overlapping run is also still at its plan stage, the lower run_id
-    proceeds and the higher one holds.
+    proceeds and the higher one holds. Only class code entries hold;
+    docs_only and stale entries are listed but never hold.
     Run-level: stage_kind does not filter it. Omitted for a run-bound token,
     when the backend's compute failed, or against an older backend.
 `),

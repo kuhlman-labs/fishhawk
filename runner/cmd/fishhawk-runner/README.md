@@ -756,7 +756,12 @@ entry, cache mode or bound fails startup like a bad mode —
   (a symlinked `go.mod`/`go.sum`/`go.work`/`go.work.sum` at the root, in a
   `use` directory or in a directory `replace` target; a `go.work` `use` or a
   directory `replace` resolving outside the checkout) would let the seed read
-  or write an unrelated host file (`gateiso.ErrSeedCheckout`); THEN, with a
+  or write an unrelated host file (`gateiso.ErrSeedCheckout`); a transient
+  module-proxy transport failure is re-run at most twice
+  (`seedModCacheWithRetry`, `gateseedretry.go`, #5810) after
+  `gateiso.VisibleCaches.ResetGoModCache` empties the partial cache, every
+  attempt sharing the one `gateSeedTimeout` budget (no re-run starts with
+  under 1s left), and `seed_ms` covers every attempt; THEN, with a
   service configured, `provisionGateService` (volume create → `run -d` →
   readiness reading the logs FIRST for the init-complete line, then
   `pg_isready` → the least-privilege role bootstrap), each step under its own

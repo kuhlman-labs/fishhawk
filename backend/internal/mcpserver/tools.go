@@ -451,6 +451,9 @@ func registerTools(srv *mcp.Server, resolver *runResolver) {
 	// ADR-151 D3 (E116.3 / #5712): the side-effect-free repository watch
 	// status read, beside the merge-queue read it composes.
 	registerGetWatchStatus(srv, resolver)
+	// ADR-151 D3 (E116.7 / #5716): the blocking watch events wait, beside
+	// the watch status read it complements.
+	registerAwaitWatchEvents(srv, resolver)
 	registerArbitrateAcceptance(srv, resolver)
 	registerReportProductIssue(srv, resolver)
 	registerReleaseNotes(srv, resolver)
@@ -908,13 +911,13 @@ type GetPlanOutput struct {
 	// call. Fail-open: nil when the read failed (including the backend's 403
 	// for a run-bound token or a token without read:audit) or against an older
 	// backend; the plan is returned regardless.
-	ScopeOverlap *scopeOverlap `json:"scope_overlap,omitempty" jsonschema:"live cross-run scope overlap (#4118) of THIS run's effective scope (plan scope, approval add/remove, approved amendments) with every other non-terminal run in the same repo and tenant, outside this run's decomposition/recovery lineage: overlaps[] names each run_id, issue_ref, decomposed_from, current stage/stage_state and the shared paths; scanned_runs/unscoped_runs/truncated say how complete the scan was. Advisory, never blocks approval — weigh merge order. Absent when the read failed (a run-bound token, a token without read:audit) or against an older backend"`
+	ScopeOverlap *scopeOverlap `json:"scope_overlap,omitempty" jsonschema:"live cross-run scope overlap (#4118) of THIS run's effective scope (plan scope, approval add/remove, approved amendments) with every other non-terminal run in the same repo and tenant, outside this run's decomposition/recovery lineage: overlaps[] names each run_id, issue_ref, decomposed_from, current stage/stage_state and the shared paths, and classifies it (#5584): class (code, docs_only or stale, code first), updated_at, pr_state and stale_reason; scanned_runs/unscoped_runs/truncated say how complete the scan was. Advisory, never blocks approval — weigh merge order. Absent when the read failed (a run-bound token, a token without read:audit) or against an older backend"`
 	// ScopeOverlapHold is the plan-gate hold instruction derived from
 	// ScopeOverlap (#5211 R2/R23): built ONLY from the fields already in the
 	// returned block plus the requested run's plan stage state getPlan already
 	// listed (no further lookup), and absent when that plan stage is not at
 	// awaiting_approval, overlaps[] is empty, or the overlap read failed.
-	ScopeOverlapHold string `json:"scope_overlap_hold,omitempty" jsonschema:"plan-gate hold instruction derived from scope_overlap (#5211), present only while the requested run's plan stage is parked at awaiting_approval: when overlaps[] names a live run changing the same paths, it names each run_id, issue_ref and stage/stage_state and says to keep this plan parked and revise it with fishhawk_revise_plan after that run merges, instead of approving into the conflict. An overlapping run still at its own plan stage is tie-broken by run_id: the lower run_id proceeds and the higher one holds, so two mutually overlapping parked plans get complementary instructions. Built only from the scope_overlap block in this response and the requested run's own plan stage state. Absent when the requested run's plan stage is not at awaiting_approval, overlaps[] is empty, or scope_overlap is absent (a failed read)"`
+	ScopeOverlapHold string `json:"scope_overlap_hold,omitempty" jsonschema:"plan-gate hold instruction derived from scope_overlap (#5211), present only while the requested run's plan stage is parked at awaiting_approval: when overlaps[] names a live class code run changing the same paths, it names each run_id, issue_ref and stage/stage_state and says to keep this plan parked and revise it with fishhawk_revise_plan after that run merges, instead of approving into the conflict. An overlapping run still at its own plan stage is tie-broken by run_id: the lower run_id proceeds and the higher one holds, so two mutually overlapping parked plans never both park. Only class code entries hold (an entry with no class, from an older backend, holds too); docs_only and stale entries are listed but never hold. Staleness is the other run's property, so two runs' hold texts need not mirror each other. Built only from the scope_overlap block in this response and the requested run's own plan stage state. Absent when the requested run's plan stage is not at awaiting_approval, no overlaps[] entry holds, or scope_overlap is absent (a failed read)"`
 }
 
 // PlanSplitFilingChild is one filed phased child decoded from a
@@ -1174,6 +1177,10 @@ non-empty and the requested run's plan stage is parked at awaiting_approval,
 scope_overlap_hold names each overlapping run and says to keep the plan
 parked and revise it after that run merges; an overlapping run still at its
 own plan stage is tie-broken by run_id (the lower proceeds, the higher holds).
+Each overlaps[] entry carries class (code, docs_only or stale), updated_at,
+pr_state and stale_reason, code entries first. Only class code entries hold
+(an entry with no class, from an older backend, holds too); docs_only and
+stale entries are listed but never hold.
 `),
 	}, resolver.getPlan)
 }
@@ -1291,19 +1298,28 @@ func (r *runResolver) getPlan(ctx context.Context, _ *mcp.CallToolRequest, in Ge
 // repository-specific value (ADR-110), and returns "" when the read failed
 // (nil), no run overlaps, or the plan stage is not parked at awaiting_approval
 // (fishhawk_revise_plan refuses any other state), so the omitempty field is
-// absent from the wire then.
+// absent from the wire then. Entries for which scopeOverlapEntryHolds is false
+// (class docs_only or stale, #5584) are skipped first; when none holds the
+// result is "" too.
 //
 // Overlap is symmetric: two runs parked at their plan gates on a shared path
 // each list the other. An overlapping run still at its own plan stage is
-// tie-broken by run_id so the two reads give complementary instructions: the
-// lower run_id proceeds and the higher one holds. A run past its plan stage
-// (or one whose stage read failed) always holds this plan.
+// tie-broken by run_id so the two reads never both park: the lower run_id
+// proceeds and the higher one holds. Staleness is the OTHER run's property,
+// so the two views need not be complementary (a parked stale lower run is
+// skipped by the higher one, which then proceeds too); the "Proceeds first"
+// text therefore never promises that a peer holds. A run past its plan stage
+// (or one whose stage read failed) always holds this plan unless its class
+// exempts it.
 func scopeOverlapHoldText(ov *scopeOverlap, subjectPlanState string) string {
 	if ov == nil || len(ov.Overlaps) == 0 || subjectPlanState != "awaiting_approval" {
 		return ""
 	}
 	var holdFor, yieldTo []string
 	for _, o := range ov.Overlaps {
+		if !scopeOverlapEntryHolds(o) {
+			continue
+		}
 		desc := "run " + o.RunID
 		if o.IssueRef != "" {
 			desc += " (" + o.IssueRef + ")"
@@ -1330,11 +1346,19 @@ func scopeOverlapHoldText(ov *scopeOverlap, subjectPlanState string) string {
 	}
 	if len(yieldTo) > 0 {
 		out = append(out, fmt.Sprintf("Proceeds first: %d run(s) still at their plan stage share paths with this plan: %s. "+
-			"The tie-break is the lower run_id, which is this run, so those runs hold for this one; "+
+			"The tie-break is the lower run_id, which is this run, so this run proceeds first among non-stale code overlaps at their plan stage; "+
 			"this pairing does not hold this plan.",
 			len(yieldTo), strings.Join(yieldTo, "; ")))
 	}
 	return strings.Join(out, " ")
+}
+
+// scopeOverlapEntryHolds reports whether one overlap entry can hold a plan
+// (#5584): docs_only and stale entries are listed but never hold. An empty
+// Class (an older backend) and code both hold, so a newer fishhawk-mcp against
+// an older server holds exactly as before.
+func scopeOverlapEntryHolds(o scopeOverlapRun) bool {
+	return o.Class != scopeOverlapClassDocsOnly && o.Class != scopeOverlapClassStale
 }
 
 // tryGetPlanForRun mirrors prompt.go's tryLoadPlanForRun. Returns
@@ -5051,7 +5075,8 @@ Gate rules — check each before approving:
     this plan parked and revise it with fishhawk_revise_plan after
     that run merges, instead of approving into the conflict. When the
     other run is also still at its plan stage, the lower run_id
-    proceeds and the higher one holds.
+    proceeds and the higher one holds. Only class code entries hold;
+    docs_only and stale entries are listed but never hold.
   - Conditions vs replan: conditions in 'reason' skip plan review, so
     they may only refine the reviewed design. A new design dependency,
     state machine, external read or fail-closed gate needs a replan.

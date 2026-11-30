@@ -1063,7 +1063,8 @@
       "amended_by": [
         "ADR-142",
         "ADR-150",
-        "ADR-152"
+        "ADR-152",
+        "ADR-157"
       ],
       "applies_to": []
     },
@@ -1093,7 +1094,8 @@
       ],
       "amended_by": [
         "ADR-115",
-        "ADR-150"
+        "ADR-150",
+        "ADR-157"
       ],
       "applies_to": []
     },
@@ -1113,7 +1115,8 @@
         "ADR-115",
         "ADR-150",
         "ADR-151",
-        "ADR-152"
+        "ADR-152",
+        "ADR-157"
       ],
       "applies_to": []
     },
@@ -1377,7 +1380,8 @@
       "amended_by": [
         "ADR-115",
         "ADR-121",
-        "ADR-150"
+        "ADR-150",
+        "ADR-157"
       ],
       "applies_to": []
     },
@@ -2050,6 +2054,21 @@
       "amends": [
         "ADR-150",
         "ADR-152"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-157",
+      "title": "Declared forge checks can satisfy a clean base-advance merge candidate, shadow first",
+      "path": "docs/adr/157-forge-checks-satisfy-merge-candidate.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-090",
+        "ADR-092",
+        "ADR-093",
+        "ADR-112"
       ],
       "applies_to": []
     }

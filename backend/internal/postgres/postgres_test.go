@@ -10428,3 +10428,114 @@ func TestMigrate_0124_CrewMessagesRepositoryAnchor(t *testing.T) {
 		t.Error("after rolling back 0124: crew_messages.repository still exists, want it dropped")
 	}
 }
+
+// TestMigrate_0125_AuditEntriesXactID pins 0125 (#5716, ADR-151 D3): after
+// up, audit_entries.xact_id is a nullable xid8 defaulting to
+// pg_current_xact_id(), served by the partial audit_entries_xact_seq_idx; a
+// new row written without naming the column carries its writing
+// transaction's id, and every row of one transaction carries the same id; a
+// row written before 0125 reads NULL (no rewrite). Rolling 0125 back drops
+// the index and the column and lands on 0124.
+func TestMigrate_0125_AuditEntriesXactID(t *testing.T) {
+	t.Parallel()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp: %v", err)
+	}
+	ctx := context.Background()
+	insert := func(pool interface {
+		Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+	}) uuid.UUID {
+		t.Helper()
+		id := uuid.New()
+		if _, err := pool.Exec(ctx,
+			`INSERT INTO audit_entries (id, category, payload, entry_hash) VALUES ($1, 'feed_migration_test', '{}'::jsonb, $2)`,
+			id, id.String()); err != nil {
+			t.Fatalf("insert audit row: %v", err)
+		}
+		return id
+	}
+
+	// A row written while 0125 is not applied.
+	downThrough(t, url, "0125")
+	pre, err := postgres.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	legacy := insert(pre)
+	pre.Close()
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp (re-apply 0125): %v", err)
+	}
+
+	pool, err := postgres.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	var dataType, nullable string
+	var colDefault *string
+	if err := pool.QueryRow(ctx,
+		`SELECT data_type, is_nullable, column_default FROM information_schema.columns
+		  WHERE table_name = 'audit_entries' AND column_name = 'xact_id'`).Scan(&dataType, &nullable, &colDefault); err != nil {
+		t.Fatalf("read xact_id column: %v", err)
+	}
+	if dataType != "xid8" || nullable != "YES" || colDefault == nil || *colDefault != "pg_current_xact_id()" {
+		t.Errorf("xact_id = %s nullable=%s default=%v, want xid8 nullable=YES default=pg_current_xact_id()", dataType, nullable, colDefault)
+	}
+	var indexDef string
+	if err := pool.QueryRow(ctx,
+		`SELECT indexdef FROM pg_indexes WHERE tablename = 'audit_entries' AND indexname = 'audit_entries_xact_seq_idx'`).Scan(&indexDef); err != nil {
+		t.Fatalf("read audit_entries_xact_seq_idx: %v", err)
+	}
+	if !strings.Contains(indexDef, "(xact_id, sequence)") || !strings.Contains(indexDef, "WHERE (xact_id IS NOT NULL)") {
+		t.Errorf("audit_entries_xact_seq_idx = %q, want (xact_id, sequence) WHERE xact_id IS NOT NULL", indexDef)
+	}
+
+	xactOf := func(id uuid.UUID) *string {
+		t.Helper()
+		var x *string
+		if err := pool.QueryRow(ctx, `SELECT xact_id::text FROM audit_entries WHERE id = $1`, id).Scan(&x); err != nil {
+			t.Fatalf("read xact_id of %s: %v", id, err)
+		}
+		return x
+	}
+	if x := xactOf(legacy); x != nil {
+		t.Errorf("row written before 0125 has xact_id %q, want NULL", *x)
+	}
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	first, second := insert(tx), insert(tx)
+	var txXact string
+	if err := tx.QueryRow(ctx, `SELECT pg_current_xact_id()::text`).Scan(&txXact); err != nil {
+		t.Fatalf("read pg_current_xact_id: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	later := insert(pool)
+	for _, id := range []uuid.UUID{first, second} {
+		if x := xactOf(id); x == nil || *x != txXact {
+			t.Errorf("row %s xact_id = %v, want the writing transaction's %s", id, x, txXact)
+		}
+	}
+	if x := xactOf(later); x == nil || *x == txXact {
+		t.Errorf("row of a later transaction xact_id = %v, want non-NULL and distinct from %s", x, txXact)
+	}
+
+	pool.Close()
+	downThrough(t, url, "0125")
+	check, err := postgres.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("Connect after down: %v", err)
+	}
+	defer check.Close()
+	var cols, idx int
+	if err := check.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM information_schema.columns WHERE table_name = 'audit_entries' AND column_name = 'xact_id'),
+		(SELECT count(*) FROM pg_indexes WHERE indexname = 'audit_entries_xact_seq_idx')`).Scan(&cols, &idx); err != nil || cols != 0 || idx != 0 {
+		t.Errorf("after rolling back 0125: xact_id column count %d, index count %d (%v), want both dropped", cols, idx, err)
+	}
+}

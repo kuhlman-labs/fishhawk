@@ -203,6 +203,12 @@ type Config struct {
 	// it 503.
 	AuditRepo audit.Repository
 
+	// AuditFeed is the gapless repository audit feed (ADR-151 D3, #5716;
+	// audit README "Repository feed") behind
+	// GET /v0/repos/{owner}/{name}/watch-events. Wired from serve.go
+	// beside AuditRepo; nil leaves the route 503 watch_events_unconfigured.
+	AuditFeed audit.RepositoryFeedReader
+
 	// ApprovalRepo persists gate decisions. Wired by
 	// POST /v0/stages/{id}/approvals; nil leaves it 503.
 	ApprovalRepo approval.Repository
@@ -1038,6 +1044,13 @@ type Config struct {
 	// from --merge-queue-approval-wait / FISHHAWKD_MERGE_QUEUE_APPROVAL_WAIT
 	// and refuses a non-positive value at startup. See merge_queue_yield.go.
 	MergeQueueApprovalWait time.Duration
+
+	// ScopeOverlapStaleAfter is the idle threshold for classifying a
+	// scope-overlap entry stale/idle (#5584): a run with no activity newer
+	// than this is listed but no longer counts toward scope_overlap_hold.
+	// Zero or negative is DefaultScopeOverlapStaleAfter (7 days). No fishhawkd
+	// flag sets it yet; tests inject it. See scope_overlap.go.
+	ScopeOverlapStaleAfter time.Duration
 
 	// MergeQueueGateWait is docs/adr/112 A3.2's per-admission-epoch
 	// merge-gate window (#4780): a head of line whose required checks are
