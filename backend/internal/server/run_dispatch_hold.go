@@ -6,10 +6,17 @@ package server
 // in its DecomposedFrom / ParentRunID ancestry.
 //
 // State: the hold has no column. It is derived from the run's OWN audit
-// chain, like the campaign decision marker: the latest run_dispatch_hold_set
-// row against the latest run_dispatch_hold_cleared row by Sequence
-// (dispatchHoldActive). No migration; a reverted binary leaves the rows as
-// inert history.
+// chain as an EPISODE (deriveRunDispatchEpisode, #4762): the latest
+// run_dispatch_hold_set row S is active until a run_dispatch_hold_cleared row
+// stamped clears_set_sequence == S.Sequence ends it, or a LEGACY cleared row
+// (no clears_set_sequence) newer than S does (latest-wins, so pre-#4762
+// chains read unchanged). A clear stamped for an older set never ends a newer
+// one. Set and clear commit through audit.GuardedChainAppender, the guard
+// re-deriving the episode under the run-row lock. No migration; a reverted
+// binary reads the same rows latest-wins and ignores the extra payload keys.
+//
+// A set may carry until_merged (run_dispatch_hold_until_merged.go): the hold
+// then releases itself once every named target merged.
 //
 // Placement: guardRunDispatchHold runs in the marker's pre-admission block
 // after the state switch (the idempotent dispatched arm is exempt, so an
@@ -65,27 +72,41 @@ const (
 // dispatch_hold block, the verb's 200 dispatch_hold and the campaign awaiting
 // block's dispatch_hold. The MCP mirror (mcpserver RunDispatchHold) decodes
 // it; the json tags MUST byte-match.
+//
+// until_merged (each target's evaluated state) and until_merged_unsatisfiable
+// (the unsatisfiable subset) are present only on an until_merged hold.
+// until_merged_satisfied is true only when a release was due but not
+// committed (the pure projection, or no guarded append capability).
 type runDispatchHoldPayload struct {
-	HeldRunID     string    `json:"held_run_id"`
-	Inherited     bool      `json:"inherited"`
-	Reason        string    `json:"reason"`
-	HeldBy        string    `json:"held_by"`
-	HeldAt        time.Time `json:"held_at"`
-	AuditSequence int64     `json:"audit_sequence"`
+	HeldRunID                string                   `json:"held_run_id"`
+	Inherited                bool                     `json:"inherited"`
+	Reason                   string                   `json:"reason"`
+	HeldBy                   string                   `json:"held_by"`
+	HeldAt                   time.Time                `json:"held_at"`
+	AuditSequence            int64                    `json:"audit_sequence"`
+	UntilMerged              []untilMergedTargetState `json:"until_merged,omitempty"`
+	UntilMergedUnsatisfiable []untilMergedTargetState `json:"until_merged_unsatisfiable,omitempty"`
+	UntilMergedSatisfied     bool                     `json:"until_merged_satisfied,omitempty"`
 }
 
-// runDispatchHoldAuditPayload is the payload of both audit rows. It carries
-// only this run's own action, the operator's reason and the actor subject.
+// runDispatchHoldAuditPayload is the payload of both audit rows: this run's
+// own action, the reason and the actor subject. A set row may carry the
+// resolved until_merged list (fixed at set time); a cleared row carries
+// clears_set_sequence, the set row it ends (absent on a legacy row).
 type runDispatchHoldAuditPayload struct {
-	Action string `json:"action"`
-	Reason string `json:"reason"`
-	Actor  string `json:"actor"`
+	Action            string              `json:"action"`
+	Reason            string              `json:"reason"`
+	Actor             string              `json:"actor"`
+	UntilMerged       []untilMergedTarget `json:"until_merged,omitempty"`
+	ClearsSetSequence int64               `json:"clears_set_sequence,omitempty"`
 }
 
-// runDispatchHoldRequest is the verb's body: exactly {action, reason}.
+// runDispatchHoldRequest is the verb's body: {action, reason, until_merged?}.
+// until_merged is kept raw so presence (null, []) is detected.
 type runDispatchHoldRequest struct {
-	Action string `json:"action"`
-	Reason string `json:"reason"`
+	Action      string          `json:"action"`
+	Reason      string          `json:"reason"`
+	UntilMerged json.RawMessage `json:"until_merged"`
 }
 
 // runDispatchHoldResponse is the verb's 200 body. dispatch_hold is the
@@ -102,11 +123,30 @@ type runDispatchHoldResponse struct {
 	AuditSequence           int64                   `json:"audit_sequence,omitempty"`
 }
 
-// dispatchHoldActive reports whether the latest set row (by Sequence) is
-// newer than the latest cleared row. set and cleared are the latest rows of
-// each category; nil when the category has none.
-func dispatchHoldActive(set, cleared *audit.Entry) bool {
-	return set != nil && (cleared == nil || set.Sequence > cleared.Sequence)
+// deriveRunDispatchEpisode is the pure episode derivation over a run's set
+// and cleared rows. The active episode is the latest set row S (by Sequence)
+// unless a cleared row stamped clears_set_sequence == S.Sequence exists, or a
+// LEGACY cleared row (no clears_set_sequence) has a Sequence above S's. It
+// returns S, or nil when the run is not held.
+func deriveRunDispatchEpisode(sets, clears []*audit.Entry) *audit.Entry {
+	set := latestBySequence(sets)
+	if set == nil {
+		return nil
+	}
+	for _, c := range clears {
+		if c == nil {
+			continue
+		}
+		var p runDispatchHoldAuditPayload
+		_ = json.Unmarshal(c.Payload, &p)
+		if p.ClearsSetSequence == set.Sequence {
+			return nil
+		}
+		if p.ClearsSetSequence == 0 && c.Sequence > set.Sequence {
+			return nil
+		}
+	}
+	return set
 }
 
 // latestBySequence returns the entry with the highest Sequence (the later one
@@ -124,26 +164,30 @@ func latestBySequence(entries []*audit.Entry) *audit.Entry {
 	return latest
 }
 
-// ownRunDispatchHold reads runID's OWN hold state from its audit chain: two
-// category reads, latest-wins. It returns nil when the run is not itself
-// held. A read error is returned.
-func (s *Server) ownRunDispatchHold(ctx context.Context, runID uuid.UUID) (*runDispatchHoldPayload, error) {
-	sets, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldSet)
+// readRunDispatchEpisode reads runID's set and cleared rows through read (the
+// repository, or a guarded append's tx-bound reader) and derives the active
+// episode's set row (nil when not held).
+func readRunDispatchEpisode(ctx context.Context, read audit.ChainReader, runID uuid.UUID) (*audit.Entry, error) {
+	sets, err := read.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldSet)
 	if err != nil {
 		return nil, fmt.Errorf("list %s for run %s: %w", CategoryRunDispatchHoldSet, runID, err)
 	}
-	clears, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldCleared)
+	clears, err := read.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldCleared)
 	if err != nil {
 		return nil, fmt.Errorf("list %s for run %s: %w", CategoryRunDispatchHoldCleared, runID, err)
 	}
-	set := latestBySequence(sets)
-	if !dispatchHoldActive(set, latestBySequence(clears)) {
-		return nil, nil
-	}
-	// A malformed payload still holds (the set row exists); only the
-	// rendered reason and actor are lost.
+	return deriveRunDispatchEpisode(sets, clears), nil
+}
+
+// runDispatchHoldFromEpisode renders the active set row as the run's own
+// hold. A malformed payload still holds (the set row exists) with no
+// until_merged, so it never auto-clears; only the rendered reason and actor
+// are lost.
+func runDispatchHoldFromEpisode(runID uuid.UUID, set *audit.Entry) (*runDispatchHoldPayload, runDispatchHoldAuditPayload) {
 	var p runDispatchHoldAuditPayload
-	_ = json.Unmarshal(set.Payload, &p)
+	if json.Unmarshal(set.Payload, &p) != nil {
+		p = runDispatchHoldAuditPayload{}
+	}
 	heldBy := p.Actor
 	if heldBy == "" && set.ActorSubject != nil {
 		heldBy = *set.ActorSubject
@@ -154,7 +198,19 @@ func (s *Server) ownRunDispatchHold(ctx context.Context, runID uuid.UUID) (*runD
 		HeldBy:        heldBy,
 		HeldAt:        set.Timestamp,
 		AuditSequence: set.Sequence,
-	}, nil
+	}, p
+}
+
+// ownRunDispatchHold reads runID's OWN active episode without evaluating any
+// until_merged condition and without writing. It returns nil when the run is
+// not itself held. A read error is returned.
+func (s *Server) ownRunDispatchHold(ctx context.Context, runID uuid.UUID) (*runDispatchHoldPayload, error) {
+	set, err := readRunDispatchEpisode(ctx, s.cfg.AuditRepo, runID)
+	if err != nil || set == nil {
+		return nil, err
+	}
+	hold, _ := runDispatchHoldFromEpisode(runID, set)
+	return hold, nil
 }
 
 // resolveRunDispatchHold returns runRow's EFFECTIVE hold: its own, else the
@@ -168,7 +224,28 @@ func (s *Server) ownRunDispatchHold(ctx context.Context, runID uuid.UUID) (*runD
 // would wedge a broken lineage with no remedy. Any other read error is
 // returned (the marker fails closed on it). With no AuditRepo the resolver is
 // inert (nil, nil): no hold can then exist.
+//
+// It is WRITE-CAPABLE (#4762): for each run on the walk whose own episode
+// carries until_merged it evaluates the condition and appends the guarded
+// auto-clear or unsatisfiable notices (evaluateOwnUntilMerged), firing any
+// page detached. It backs the host-dispatch marker, GET /v0/runs/{id} for an
+// authorized caller, the verb's post-act read and the campaign awaiting block
+// for a campaignRefreshAccess caller. Every read that must write nothing (the
+// ADR-151 watch status, an anonymous or other-account read) uses
+// projectRunDispatchHold instead.
 func (s *Server) resolveRunDispatchHold(ctx context.Context, runRow *run.Run) (*runDispatchHoldPayload, error) {
+	return s.walkRunDispatchHold(ctx, runRow, true)
+}
+
+// projectRunDispatchHold is the PURE variant of resolveRunDispatchHold: the
+// same derivation and evaluation, but it never appends and never pages. A due
+// release reads as until_merged_satisfied true; a target whose read failed
+// reads as state unknown.
+func (s *Server) projectRunDispatchHold(ctx context.Context, runRow *run.Run) (*runDispatchHoldPayload, error) {
+	return s.walkRunDispatchHold(ctx, runRow, false)
+}
+
+func (s *Server) walkRunDispatchHold(ctx context.Context, runRow *run.Run, write bool) (*runDispatchHoldPayload, error) {
 	if s.cfg.AuditRepo == nil || runRow == nil {
 		return nil, nil
 	}
@@ -182,7 +259,7 @@ func (s *Server) resolveRunDispatchHold(ctx context.Context, runRow *run.Run) (*
 	cur := runRow
 	seen := map[uuid.UUID]bool{cur.ID: true}
 	for hops := 0; ; hops++ {
-		hold, err := s.ownRunDispatchHold(ctx, cur.ID)
+		hold, err := s.evaluateOwnUntilMerged(ctx, cur.ID, write)
 		if err != nil {
 			return nil, err
 		}
@@ -257,11 +334,13 @@ func (s *Server) guardRunDispatchHold(ctx context.Context, runRow *run.Run, stag
 	}
 }
 
-// parseRunDispatchHoldBody decodes exactly {action, reason}: unknown fields
-// and trailing content are refused, action defaults to set, and the trimmed
-// reason must be 1..promoteReasonMax bytes.
-func (s *Server) parseRunDispatchHoldBody(w http.ResponseWriter, r *http.Request) (action, reason string, ok bool) {
-	const shape = `request body must be a single JSON object {"action": "set"|"clear", "reason": string}`
+// parseRunDispatchHoldBody decodes exactly {action, reason, until_merged?}:
+// unknown fields and trailing content are refused, action defaults to set,
+// the trimmed reason must be 1..promoteReasonMax bytes, and a PRESENT
+// until_merged must be a non-empty list of at most untilMergedMaxTargets run
+// ids or PR numbers on action set (null and [] are refused, never absent).
+func (s *Server) parseRunDispatchHoldBody(w http.ResponseWriter, r *http.Request) (action, reason string, untilMerged []untilMergedRef, ok bool) {
+	const shape = `request body must be a single JSON object {"action": "set"|"clear", "reason": string, "until_merged"?: [string]}`
 	var body runDispatchHoldRequest
 	if r.Body != nil {
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, promoteBodyMax))
@@ -271,13 +350,13 @@ func (s *Server) parseRunDispatchHoldBody(w http.ResponseWriter, r *http.Request
 		case decErr != nil && !errors.Is(decErr, io.EOF):
 			s.writeError(w, r, http.StatusBadRequest, "validation_failed", shape,
 				map[string]any{"field": "body", "error": decErr.Error()})
-			return "", "", false
+			return "", "", nil, false
 		case decErr == nil:
 			var trailing json.RawMessage
 			if tErr := dec.Decode(&trailing); !errors.Is(tErr, io.EOF) {
 				s.writeError(w, r, http.StatusBadRequest, "validation_failed",
 					shape+"; trailing content is refused", map[string]any{"field": "body"})
-				return "", "", false
+				return "", "", nil, false
 			}
 		}
 	}
@@ -289,46 +368,70 @@ func (s *Server) parseRunDispatchHoldBody(w http.ResponseWriter, r *http.Request
 		s.writeError(w, r, http.StatusBadRequest, "validation_failed",
 			`action must be "set" or "clear"`,
 			map[string]any{"field": "action", "got": body.Action})
-		return "", "", false
+		return "", "", nil, false
 	}
 	reason = strings.TrimSpace(body.Reason)
 	if reason == "" {
 		s.writeError(w, r, http.StatusBadRequest, "validation_failed",
 			"reason is required: say why this run's dispatches are held or released",
 			map[string]any{"field": "reason"})
-		return "", "", false
+		return "", "", nil, false
 	}
 	if len(reason) > promoteReasonMax {
 		s.writeError(w, r, http.StatusBadRequest, "validation_failed",
 			fmt.Sprintf("reason must be at most %d bytes", promoteReasonMax),
 			map[string]any{"field": "reason"})
-		return "", "", false
+		return "", "", nil, false
 	}
-	return action, reason, true
+	if body.UntilMerged != nil {
+		if action == runDispatchHoldActionClear {
+			s.writeError(w, r, http.StatusBadRequest, "validation_failed",
+				"until_merged is a release condition of a set; a clear takes none",
+				map[string]any{"field": "until_merged"})
+			return "", "", nil, false
+		}
+		refs, msg := parseUntilMergedRefs(body.UntilMerged)
+		if msg != "" {
+			s.writeError(w, r, http.StatusBadRequest, "validation_failed", msg,
+				map[string]any{"field": "until_merged"})
+			return "", "", nil, false
+		}
+		untilMerged = refs
+	}
+	return action, reason, untilMerged, true
 }
+
+// errRunDispatchHoldAlreadyHeld is the set guard's refusal: the run is
+// already own-held under the run-row lock.
+var errRunDispatchHoldAlreadyHeld = errors.New("dispatch hold: run already held")
 
 // handleRunDispatchHold implements POST /v0/runs/{run_id}/dispatch-hold. The
 // rungs, every one decided before any write:
 //
-//	401 authentication_required   — anonymous.
-//	403 run_token_forbidden       — a run-bound agent token, even its own run.
-//	403 insufficient_scope        — a token without write:runs.
-//	400 validation_failed         — a non-UUID run_id, an unknown action, an
-//	                                empty or over-1000-byte trimmed reason, an
-//	                                unknown body field or trailing content.
-//	503 dispatch_hold_unavailable — no run or audit repository.
-//	404 run_not_found             — no such run.
-//	409 run_terminal              — action set on a terminal run (clear is
-//	                                always allowed).
-//	500 dispatch_hold_failed      — a run or own-state read error, or the
-//	                                append failed; nothing written.
+//	401 authentication_required      — anonymous.
+//	403 run_token_forbidden          — a run-bound agent token, even its own run.
+//	403 insufficient_scope           — a token without write:runs.
+//	400 validation_failed            — a non-UUID run_id, an unknown action, an
+//	                                   empty or over-1000-byte trimmed reason, an
+//	                                   unknown body field, trailing content, or a
+//	                                   malformed until_merged (null, [], over 10
+//	                                   entries, a malformed ref, or on clear).
+//	503 dispatch_hold_unavailable    — no run or audit repository, or the audit
+//	                                   repository lacks the atomic guarded append.
+//	404 run_not_found                — no such run.
+//	409 run_terminal                 — action set on a terminal run (clear is
+//	                                   always allowed).
+//	422 until_merged_target_invalid  — a named target is refused (details.targets
+//	                                   [{ref, reason, remedy}]).
+//	500 dispatch_hold_failed         — a run, target or own-state read error, or
+//	                                   the append failed; nothing written.
 //
-// Then the run's OWN state: a set while own-held or a clear while not
-// own-held is a 200 changed:false no-op that appends nothing. Otherwise the
-// category row is appended (AppendChained, payload {action, reason, actor})
-// and 200 changed:true carries its audit_sequence. A pre-check then append,
-// not a guarded append: a concurrent duplicate can add a redundant row, and
-// latest-wins keeps the state correct under any interleaving.
+// Then the run's OWN episode, under the run-row lock (AppendChainedGuarded):
+// a set while own-held is a 200 changed:false no-op (an until_merged on it is
+// NOT applied); a clear appends a cleared row stamped clears_set_sequence =
+// the set row it observed, and when that episode already ended or a newer set
+// landed it is a 200 changed:false whose dispatch_hold names the current hold.
+// Otherwise 200 changed:true carries the row's audit_sequence.
 //
 // Auth: memberWrite via requireRunAccount. A delegated operator-agent token
 // is admitted: a hold only stops or resumes host dispatch and grants no gate
@@ -359,13 +462,20 @@ func (s *Server) handleRunDispatchHold(w http.ResponseWriter, r *http.Request) {
 			map[string]any{"field": "run_id", "got": r.PathValue("run_id")})
 		return
 	}
-	action, reason, ok := s.parseRunDispatchHoldBody(w, r)
+	action, reason, untilMergedRefs, ok := s.parseRunDispatchHoldBody(w, r)
 	if !ok {
 		return
 	}
 	if s.cfg.RunRepo == nil || s.cfg.AuditRepo == nil {
 		s.writeError(w, r, http.StatusServiceUnavailable, runDispatchHoldCodeUnavailable,
 			"the dispatch hold verb requires the run and audit repositories", nil)
+		return
+	}
+	ga, guarded := s.cfg.AuditRepo.(audit.GuardedChainAppender)
+	if !guarded {
+		s.writeError(w, r, http.StatusServiceUnavailable, runDispatchHoldCodeUnavailable,
+			"the dispatch hold verb requires the audit repository's atomic guarded append; nothing was recorded",
+			map[string]any{"missing": "audit.GuardedChainAppender (atomic lock-then-guard-then-append)"})
 		return
 	}
 	ctx := r.Context()
@@ -387,6 +497,23 @@ func (s *Server) handleRunDispatchHold(w http.ResponseWriter, r *http.Request) {
 			map[string]any{"run_id": runID.String(), "run_state": string(runRow.State)})
 		return
 	}
+	var untilMerged []untilMergedTarget
+	if len(untilMergedRefs) > 0 {
+		targets, refusals, err := s.resolveUntilMergedTargets(ctx, runRow, untilMergedRefs)
+		if err != nil {
+			s.writeError(w, r, http.StatusInternalServerError, runDispatchHoldCodeFailed,
+				"could not resolve the until_merged targets; nothing was recorded",
+				map[string]any{"run_id": runID.String(), internalCauseKey: err.Error()})
+			return
+		}
+		if len(refusals) > 0 {
+			s.writeError(w, r, http.StatusUnprocessableEntity, runDispatchHoldCodeUntilMergedTarget,
+				"one or more until_merged targets cannot be waited on; nothing was recorded",
+				map[string]any{"run_id": runID.String(), "targets": refusals})
+			return
+		}
+		untilMerged = targets
+	}
 	own, err := s.ownRunDispatchHold(ctx, runID)
 	if err != nil {
 		s.writeError(w, r, http.StatusInternalServerError, runDispatchHoldCodeFailed,
@@ -396,36 +523,60 @@ func (s *Server) handleRunDispatchHold(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := runDispatchHoldResponse{RunID: runID.String(), Action: action}
 	if (action == runDispatchHoldActionSet) != (own != nil) {
-		category := CategoryRunDispatchHoldSet
-		if action == runDispatchHoldActionClear {
-			category = CategoryRunDispatchHoldCleared
-		}
 		subject := id.Subject
 		actorKind := actorKindForSubject(subject)
-		raw, err := json.Marshal(runDispatchHoldAuditPayload{Action: action, Reason: reason, Actor: subject})
+		payload := runDispatchHoldAuditPayload{Action: action, Reason: reason, Actor: subject}
+		category := CategoryRunDispatchHoldSet
+		var guard audit.AppendGuard
+		if action == runDispatchHoldActionClear {
+			category = CategoryRunDispatchHoldCleared
+			observed := own.AuditSequence
+			payload.ClearsSetSequence = observed
+			guard = func(ctx context.Context, read audit.ChainReader) error {
+				return episodeStillActive(ctx, read, runID, observed)
+			}
+		} else {
+			payload.UntilMerged = untilMerged
+			guard = func(ctx context.Context, read audit.ChainReader) error {
+				ep, err := readRunDispatchEpisode(ctx, read, runID)
+				if err != nil {
+					return err
+				}
+				if ep != nil {
+					return errRunDispatchHoldAlreadyHeld
+				}
+				return nil
+			}
+		}
+		raw, err := json.Marshal(payload)
 		if err != nil {
 			s.writeError(w, r, http.StatusInternalServerError, runDispatchHoldCodeFailed,
 				"could not encode the dispatch hold record; nothing was recorded",
 				map[string]any{"run_id": runID.String(), internalCauseKey: err.Error()})
 			return
 		}
-		entry, err := s.cfg.AuditRepo.AppendChained(ctx, audit.ChainAppendParams{
+		entry, err := ga.AppendChainedGuarded(ctx, audit.ChainAppendParams{
 			RunID:        runID,
 			Timestamp:    time.Now().UTC(),
 			Category:     category,
 			ActorKind:    &actorKind,
 			ActorSubject: &subject,
 			Payload:      raw,
-		})
-		if err != nil {
+		}, guard)
+		switch {
+		case errors.Is(err, errRunDispatchHoldAlreadyHeld), errors.Is(err, errRunDispatchHoldEpisodeMoved):
+			// The episode moved under the lock: nothing written, changed:false,
+			// and the post-act read below names the current hold.
+		case err != nil:
 			s.writeError(w, r, http.StatusInternalServerError, runDispatchHoldCodeFailed,
 				"could not record the dispatch hold; nothing was changed",
 				map[string]any{"run_id": runID.String(), internalCauseKey: err.Error()})
 			return
-		}
-		resp.Changed = true
-		if entry != nil {
-			resp.AuditSequence = entry.Sequence
+		default:
+			resp.Changed = true
+			if entry != nil {
+				resp.AuditSequence = entry.Sequence
+			}
 		}
 	}
 	effective, err := s.resolveRunDispatchHold(ctx, runRow)

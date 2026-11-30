@@ -194,8 +194,11 @@ type hostDispatchResponse struct {
 // Operator per-run dispatch hold (E110.50 / #5486): a stage of ANY type in
 // either admissible arm whose run, or any DecomposedFrom / ParentRunID
 // ancestor within maxCampaignAncestorDepth hops, carries an active operator
-// dispatch hold (the latest run_dispatch_hold_set row newer than the latest
-// run_dispatch_hold_cleared one) returns a plain 409 run_dispatch_held, right
+// dispatch hold (an active episode: the latest run_dispatch_hold_set row not
+// ended by a run_dispatch_hold_cleared row stamped for it, or by a newer
+// legacy unstamped one; an until_merged hold whose targets all merged is
+// released by the marker's own write-capable read first, #4762) returns a
+// plain 409 run_dispatch_held, right
 // after the state switch and BEFORE the fan-in verify hold, the superseded
 // pass, the host memory hold, the campaign dispatch hold and the CAS / slot
 // admission, so it commits nothing and takes no queue row; an MCP slot waiter
