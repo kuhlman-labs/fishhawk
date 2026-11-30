@@ -8,7 +8,7 @@ package audit
 //
 // The SQL is hand-written pgx, not sqlc, by the same rule as
 // campaign/expedite_postgres.go: the generated audit/db output intentionally
-// omits the migration-0124 xact_id column, which only this file reads.
+// omits the migration-0125 xact_id column, which only this file reads.
 
 import (
 	"context"

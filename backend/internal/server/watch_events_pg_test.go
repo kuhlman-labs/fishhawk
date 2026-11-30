@@ -20,7 +20,7 @@ import (
 )
 
 // Watch events end to end over real Postgres (ADR-151 D3, #5716): the real
-// audit chain writers, migration 0124's xact_id default, the feed SQL, the
+// audit chain writers, migration 0125's xact_id default, the feed SQL, the
 // handler and the JSON body. A "restart" is a fresh server.New on the same
 // pool.
 

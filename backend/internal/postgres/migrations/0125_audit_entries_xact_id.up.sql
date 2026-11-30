@@ -1,4 +1,4 @@
--- 0124: audit_entries.xact_id, the commit-order key of the repository audit
+-- 0125: audit_entries.xact_id, the commit-order key of the repository audit
 -- feed (ADR-151 D3, #5716). The watch events read delivers audit rows after a
 -- resumable cursor, and the table-wide BIGSERIAL sequence alone cannot be that
 -- cursor: a sequence is allocated at INSERT, but transactions commit in any
@@ -33,4 +33,4 @@ CREATE INDEX audit_entries_xact_seq_idx ON audit_entries (xact_id, sequence)
     WHERE xact_id IS NOT NULL;
 
 COMMENT ON COLUMN audit_entries.xact_id IS
-    'Writing transaction id (pg_current_xact_id()). Orders the ADR-151 D3 repository audit feed by commit horizon; outside the entry hash; NULL on rows written before migration 0124.';
+    'Writing transaction id (pg_current_xact_id()). Orders the ADR-151 D3 repository audit feed by commit horizon; outside the entry hash; NULL on rows written before migration 0125.';

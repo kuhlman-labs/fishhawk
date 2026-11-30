@@ -350,7 +350,7 @@ func TestRepositoryFeed_FiltersRepoCategoryAccount(t *testing.T) {
 	// A tenant-A row on an untenanted campaign of the repository.
 	inCampUntenantedAcctA := f.appendRunless(&campUntenanted, &acctA, feedCategory)
 	inCampUntenanted := f.appendRunless(&campUntenanted, nil, feedCategory)
-	// A legacy row with no transaction id (as written before 0124).
+	// A legacy row with no transaction id (as written before 0125).
 	legacy := uuid.New()
 	if _, err := f.pool.Exec(ctx,
 		`INSERT INTO audit_entries (id, run_id, category, payload, entry_hash, account_id, xact_id)

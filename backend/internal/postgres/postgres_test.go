@@ -10297,14 +10297,14 @@ func TestMigrate_0123_WatchSeats_Constraints(t *testing.T) {
 	}
 }
 
-// TestMigrate_0124_AuditEntriesXactID pins 0124 (#5716, ADR-151 D3): after
+// TestMigrate_0125_AuditEntriesXactID pins 0125 (#5716, ADR-151 D3): after
 // up, audit_entries.xact_id is a nullable xid8 defaulting to
 // pg_current_xact_id(), served by the partial audit_entries_xact_seq_idx; a
 // new row written without naming the column carries its writing
 // transaction's id, and every row of one transaction carries the same id; a
-// row written before 0124 reads NULL (no rewrite). Rolling 0124 back drops
-// the index and the column and lands on 0123.
-func TestMigrate_0124_AuditEntriesXactID(t *testing.T) {
+// row written before 0125 reads NULL (no rewrite). Rolling 0125 back drops
+// the index and the column and lands on 0124.
+func TestMigrate_0125_AuditEntriesXactID(t *testing.T) {
 	t.Parallel()
 	url := startContainer(t)
 	if err := postgres.MigrateUp(url); err != nil {
@@ -10324,8 +10324,8 @@ func TestMigrate_0124_AuditEntriesXactID(t *testing.T) {
 		return id
 	}
 
-	// A row written while 0124 is not applied.
-	downThrough(t, url, "0124")
+	// A row written while 0125 is not applied.
+	downThrough(t, url, "0125")
 	pre, err := postgres.Connect(ctx, url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -10333,7 +10333,7 @@ func TestMigrate_0124_AuditEntriesXactID(t *testing.T) {
 	legacy := insert(pre)
 	pre.Close()
 	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp (re-apply 0124): %v", err)
+		t.Fatalf("MigrateUp (re-apply 0125): %v", err)
 	}
 
 	pool, err := postgres.Connect(ctx, url)
@@ -10368,7 +10368,7 @@ func TestMigrate_0124_AuditEntriesXactID(t *testing.T) {
 		return x
 	}
 	if x := xactOf(legacy); x != nil {
-		t.Errorf("row written before 0124 has xact_id %q, want NULL", *x)
+		t.Errorf("row written before 0125 has xact_id %q, want NULL", *x)
 	}
 
 	tx, err := pool.Begin(ctx)
@@ -10394,7 +10394,7 @@ func TestMigrate_0124_AuditEntriesXactID(t *testing.T) {
 	}
 
 	pool.Close()
-	downThrough(t, url, "0124")
+	downThrough(t, url, "0125")
 	check, err := postgres.Connect(ctx, url)
 	if err != nil {
 		t.Fatalf("Connect after down: %v", err)
@@ -10404,6 +10404,6 @@ func TestMigrate_0124_AuditEntriesXactID(t *testing.T) {
 	if err := check.QueryRow(ctx, `SELECT
 		(SELECT count(*) FROM information_schema.columns WHERE table_name = 'audit_entries' AND column_name = 'xact_id'),
 		(SELECT count(*) FROM pg_indexes WHERE indexname = 'audit_entries_xact_seq_idx')`).Scan(&cols, &idx); err != nil || cols != 0 || idx != 0 {
-		t.Errorf("after rolling back 0124: xact_id column count %d, index count %d (%v), want both dropped", cols, idx, err)
+		t.Errorf("after rolling back 0125: xact_id column count %d, index count %d (%v), want both dropped", cols, idx, err)
 	}
 }

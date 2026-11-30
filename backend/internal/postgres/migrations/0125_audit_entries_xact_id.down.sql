@@ -1,4 +1,4 @@
--- Revert 0124: drop the repository-feed index, then the xact_id column.
+-- Revert 0125: drop the repository-feed index, then the xact_id column.
 -- xact_id is derived metadata outside the entry hash that only the watch
 -- events feed reads (backend/internal/audit/feed.go), so dropping it loses no
 -- audit data and breaks no chain. Revert or redeploy fishhawkd first: a binary

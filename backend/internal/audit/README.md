@@ -558,7 +558,7 @@ deployment it is a chain-aware rewrite that re-hashes the affected run's whole
 chain (invalidating any published export) or an explicitly recorded, accepted
 chain break.
 
-## Repository feed (`RepositoryFeedReader`, 0124 / #5716)
+## Repository feed (`RepositoryFeedReader`, 0125 / #5716)
 
 `feed.go` is the gapless, resumable read behind the watch events route
 (`GET /v0/repos/{owner}/{name}/watch-events`, ADR-151 D3). It is a separate
@@ -572,7 +572,7 @@ partition's advisory lock, so two runs' appends commit independently. A
 reader that advanced past sequence N could later see a row with a lower
 sequence commit, and would never deliver it.
 
-**The commit-horizon cursor.** Migration 0124 adds `xact_id xid8 DEFAULT
+**The commit-horizon cursor.** Migration 0125 adds `xact_id xid8 DEFAULT
 pg_current_xact_id()`: the writing transaction's top-level id, the same for
 every row it appends (savepoints included). The feed orders rows by
 `(xact_id, sequence)` and, in ONE statement, delivers only rows whose
@@ -613,7 +613,7 @@ entry id or sequence.
   never loses them. While it is held, the repository looks quiet. The remedy
   is `idle_in_transaction_session_timeout`. Read-only transactions take no
   transaction id and hold nothing back.
-- *Legacy rows.* Rows written before 0124, or while it was rolled back, have
+- *Legacy rows.* Rows written before 0125, or while it was rolled back, have
   a NULL `xact_id` and are never delivered. The partial index
   `audit_entries_xact_seq_idx` skips them.
 - *Logical dump/restore.* `pg_dump` / `pg_restore` copies `xact_id` values
@@ -638,7 +638,7 @@ expanded to explicit column lists at generation time. A future `sqlc generate`
 would add `xact_id` to `AuditEntry` and to every `SELECT *` and `RETURNING *`
 query in `queries.sql`. That change is harmless to the chain (`xact_id` is
 outside `HashInputs`), but it widens every audit row scan, so regenerate
-deliberately. `xact_id` is derived metadata: rolling 0124 back drops it
+deliberately. `xact_id` is derived metadata: rolling 0125 back drops it
 without losing audit data or breaking a chain.
 
 ## Frozen HashInputs (deliberate)

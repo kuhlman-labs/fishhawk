@@ -1041,7 +1041,7 @@ skipped (`TestRepositoryFeed_OutOfOrderCommitNeverSkipped`). Residuals:
   never lost, and while it holds the repository looks QUIET (no events) even
   though changes are committed. This is an accepted residual; the remedy is
   `idle_in_transaction_session_timeout`.
-- *Legacy rows.* Rows written before migration 0124 have no `xact_id` and are
+- *Legacy rows.* Rows written before migration 0125 have no `xact_id` and are
   never delivered. A session starts at the current horizon, and the watch
   status read covers current state.
 
