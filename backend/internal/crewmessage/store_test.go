@@ -115,9 +115,14 @@ func TestStore_UpsertGetRoundTrip(t *testing.T) {
 	bare := openIssueRow(50)
 	bare.IssueRef = ""
 	bare.DecisionRecordID = "dr-7"
-	mustUpsert(t, s, full, bare)
+	// onRepo is the fourth anchor (migration 0124): a column written but not
+	// read back, or scanned into the wrong field, fails the equality.
+	onRepo := openIssueRow(60)
+	onRepo.IssueRef = ""
+	onRepo.Repository = "kuhlman-labs/fishhawk"
+	mustUpsert(t, s, full, bare, onRepo)
 
-	for _, want := range []Row{full, bare} {
+	for _, want := range []Row{full, bare, onRepo} {
 		if got := mustGet(t, s, want.SentSequence); !reflect.DeepEqual(got, want) {
 			t.Errorf("round trip of %d:\n got  %+v\n want %+v", want.SentSequence, got, want)
 		}
@@ -397,8 +402,15 @@ func TestStore_ListByAnchor(t *testing.T) {
 		r.IssueRef = ref
 		return r
 	}
+	onRepository := func(seq int64, repo string) Row {
+		r := openIssueRow(seq)
+		r.IssueRef = ""
+		r.Repository = repo
+		return r
+	}
 	mustUpsert(t, s, onRun(1, runA), onRun(2, runB), onRun(3, runA),
-		onIssue(4, "issue:1"), onIssue(5, "issue:2"), onDecision(6, "dr-1"), onDecision(7, "dr-2"))
+		onIssue(4, "issue:1"), onIssue(5, "issue:2"), onDecision(6, "dr-1"), onDecision(7, "dr-2"),
+		onRepository(8, "o/r"), onRepository(9, "o/s"))
 
 	cases := []struct {
 		name string
@@ -409,6 +421,13 @@ func TestStore_ListByAnchor(t *testing.T) {
 		{"run B", AnchorFilter{RunID: &runB}, []int64{2}},
 		{"issue 1", AnchorFilter{IssueRef: "issue:1"}, []int64{4}},
 		{"decision 2", AnchorFilter{DecisionRecordID: "dr-2"}, []int64{7}},
+		// The repository match is EXACT (migration 0124): the o/s row and the
+		// issue rows also exist, and only the o/r row comes back. Without the
+		// repository predicate both repository rows would.
+		{"repository o/r", AnchorFilter{Repository: "o/r"}, []int64{8}},
+		// No anchor named still matches nothing: a repository-anchored row has
+		// all three other anchor columns unset, so it is told apart only by
+		// the repository predicate.
 		{"no anchor", AnchorFilter{}, []int64{}},
 	}
 	for _, tc := range cases {

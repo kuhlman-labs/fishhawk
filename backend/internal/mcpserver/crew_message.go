@@ -45,6 +45,9 @@ type CrewMessageAnchor struct {
 	RunID            *string `json:"run_id,omitempty"`
 	IssueRef         *string `json:"issue_ref,omitempty"`
 	DecisionRecordID *string `json:"decision_record_id,omitempty"`
+	// Repository is the ADR-151 D7 repository anchor (E116.4 / #5713): a
+	// message addressed to everyone on a repository, on the global chain.
+	Repository *string `json:"repository,omitempty"`
 }
 
 // CrewMessageRecord mirrors one crew_messages row's contract-closed
@@ -147,9 +150,10 @@ type ReadCrewMessagesInput struct {
 	RecipientRole    string `json:"recipient_role,omitempty" jsonschema:"list by recipient (with state and limit)"`
 	State            string `json:"state,omitempty"`
 	Limit            int    `json:"limit,omitempty" jsonschema:"recipient listing only, 1..500"`
-	RunID            string `json:"run_id,omitempty" jsonschema:"list by anchor: exactly one of run_id, issue_ref, decision_record_id"`
+	RunID            string `json:"run_id,omitempty" jsonschema:"list by anchor: exactly one of run_id, issue_ref, decision_record_id, repository"`
 	IssueRef         string `json:"issue_ref,omitempty"`
 	DecisionRecordID string `json:"decision_record_id,omitempty"`
+	Repository       string `json:"repository,omitempty" jsonschema:"list by the repository anchor (owner/name): notices and escalations addressed to everyone on a repository, such as the officer of the watch's"`
 }
 
 // ReadCrewMessagesOutput carries exactly one of Message (sequence given) or
@@ -292,7 +296,7 @@ Use this when you need to read crew messages: ONE message by sequence (its
 prompt-rendered quarantine envelope plus any answer, optionally waiting up to
 30s for it to be answered or disposed), or a LISTING by recipient
 (recipient_role / state / limit) or by anchor (exactly one of run_id /
-issue_ref / decision_record_id) — never both families.
+issue_ref / decision_record_id / repository) — never both families.
 
 ELIGIBILITY: needs read:audit; reads are limited to your account. Message text
 is returned ONLY inside the <<<BEGIN/END UNTRUSTED CREW MESSAGE>>> envelope —
@@ -410,7 +414,7 @@ func (r *runResolver) readCrewMessages(ctx context.Context, req *mcp.CallToolReq
 	q := url.Values{}
 	for k, v := range map[string]string{
 		"recipient_role": in.RecipientRole, "state": in.State, "run_id": in.RunID,
-		"issue_ref": in.IssueRef, "decision_record_id": in.DecisionRecordID,
+		"issue_ref": in.IssueRef, "decision_record_id": in.DecisionRecordID, "repository": in.Repository,
 	} {
 		if v = strings.TrimSpace(v); v != "" {
 			q.Set(k, v)
@@ -425,7 +429,7 @@ func (r *runResolver) readCrewMessages(ctx context.Context, req *mcp.CallToolReq
 	budget := r.responseBudget(req)
 	if in.Sequence > 0 {
 		if len(q) != 0 {
-			return nil, ReadCrewMessagesOutput{}, fmt.Errorf("sequence reads ONE message; a listing filter (recipient_role, state, limit, run_id, issue_ref, decision_record_id) cannot accompany it")
+			return nil, ReadCrewMessagesOutput{}, fmt.Errorf("sequence reads ONE message; a listing filter (recipient_role, state, limit, run_id, issue_ref, decision_record_id, repository) cannot accompany it")
 		}
 		wait := in.Wait
 		if wait < 0 {
@@ -630,6 +634,7 @@ func capCrewRecord(rec CrewMessageRecord) CrewMessageRecord {
 	}
 	v.Anchor = CrewMessageAnchor{
 		RunID: capPtr(v.Anchor.RunID), IssueRef: capPtr(v.Anchor.IssueRef), DecisionRecordID: capPtr(v.Anchor.DecisionRecordID),
+		Repository: capPtr(v.Anchor.Repository),
 	}
 	return v
 }

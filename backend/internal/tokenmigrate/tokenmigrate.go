@@ -99,11 +99,16 @@ func MigrateScopes(ctx context.Context, db DB, operatorScopes []string, dryRun b
 		}
 
 		// A watch seat token (ADR-151 D1, E116.2 / #5711) holds the pinned
-		// read:runs + read:audit profile, also a strict SUBSET of the
-		// operator default. Promoting it would not grant the extra scopes
-		// (the server clamps a watch token), but the server REFUSES a watch
-		// token stored with scopes outside the profile (watch_seat_overscoped),
-		// so promotion would brick the seat. Skip it before the subset rule.
+		// watch profile (watchseat.Scopes()). Since E116.4 / #5713 that
+		// profile carries write:messages, which the operator default lacks,
+		// so a current watch token is no longer a subset of it. A seat
+		// attached BEFORE E116.4 still holds a read:runs + read:audit token,
+		// a strict SUBSET of the operator default. Promoting such a token
+		// would not grant the extra scopes (the server clamps a watch token),
+		// but the server REFUSES a watch token stored with scopes outside the
+		// profile (watch_seat_overscoped), so promotion would brick the seat.
+		// The skip is therefore by SUBJECT, before the subset rule, whatever
+		// the stored scopes.
 		if watchseat.IsSubject(tok.subject) {
 			_, _ = fmt.Fprintf(w, "skip  subject=%s id=%s (watch seat profile)\n",
 				tok.subject, tok.id)

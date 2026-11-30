@@ -18,6 +18,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/firstofficer"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/prompt"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
 
 // The crew-message REST surface (E77.3 / #3737, ADR-081 #3727 D4 and rules
@@ -35,8 +36,10 @@ import (
 //   - The SENDER ROLE is derived server-side from the caller's identity — a
 //     run-bound token's executing stage (plan -> planner, review -> reviewer;
 //     nothing else), `first_officer` for a first-officer seat token (E85.6 /
-//     #4148), or `captain` for an operator identity — and a body naming a
-//     DIFFERENT role is refused (crewmessage.WithSenderRole).
+//     #4148), `watch` for a resolved watch-seat token (ADR-151 D2/D7, E116.4 /
+//     #5713; its lane is watch_crew_message.go), or `captain` for an operator
+//     identity — and a body naming a DIFFERENT role is refused
+//     (crewmessage.WithSenderRole).
 //   - A crew message's TEXT leaves this server only in prompt.RenderCrewMessages'
 //     quarantine envelope. No response carries the raw payload, and every read
 //     route applies the SAME run-bound gate as send (write:messages AND the
@@ -69,6 +72,8 @@ type crewAnchorResponse struct {
 	RunID            *uuid.UUID `json:"run_id,omitempty"`
 	IssueRef         string     `json:"issue_ref,omitempty"`
 	DecisionRecordID string     `json:"decision_record_id,omitempty"`
+	// Repository is the ADR-151 D7 repository anchor (E116.4 / #5713).
+	Repository string `json:"repository,omitempty"`
 }
 
 // crewMessageResponse is one crew_messages row's CONTRACT-CLOSED metadata.
@@ -156,6 +161,7 @@ func crewRowToResponse(row crewmessage.Row) crewMessageResponse {
 		RecipientRole:      string(row.RecipientRole),
 		Anchor: crewAnchorResponse{
 			RunID: row.RunID, IssueRef: row.IssueRef, DecisionRecordID: row.DecisionRecordID,
+			Repository: row.Repository,
 		},
 		ResponseRequired:    row.ResponseRequired,
 		Deadline:            row.Deadline,
@@ -265,6 +271,11 @@ func (s *Server) writeCrossRunCrewMessage(w http.ResponseWriter, r *http.Request
 //   - run-bound token: write:messages (insufficient_scope) AND the row's
 //     anchor is the token's own run — another run's message and every
 //     run-less message are refused (cross_run_crew_message);
+//   - watch-seat token (ADR-151 D7, E116.4 / #5713): its resolved seat (401
+//     watch_seat_invalid), read:audit, account visibility, AND the row is
+//     repository-anchored on the seat's repository — every other row is 404
+//     crew_message_not_found, so existence does not leak; each non-403
+//     refusal writes its one watch_action_refused row explicitly;
 //   - any other identity: read:audit, and the row's account must be the
 //     caller's (404 crew_message_not_found, so existence does not leak).
 func (s *Server) authorizeCrewRead(w http.ResponseWriter, r *http.Request, id Identity, row crewmessage.Row) bool {
@@ -278,6 +289,28 @@ func (s *Server) authorizeCrewRead(w http.ResponseWriter, r *http.Request, id Id
 				anchor = row.RunID.String()
 			}
 			s.writeCrossRunCrewMessage(w, r, tokenRunID, anchor)
+			return false
+		}
+		return true
+	}
+	if watchseat.IsSubject(id.Subject) {
+		seat, ok := watchSeatFrom(r.Context())
+		if !ok {
+			s.writeWatchCrewRefusal(w, r, nil, http.StatusUnauthorized, "watch_seat_invalid",
+				"the watch identity reached the crew-message read without a resolved watch seat", nil)
+			return false
+		}
+		if !s.requireWriteScope(w, r, "read:audit") {
+			return false
+		}
+		if !crewAccountVisible(identityAccountID(r.Context()), row.AccountID) {
+			s.writeWatchCrewRefusal(w, r, &seat, http.StatusNotFound, "crew_message_not_found",
+				"no crew message at that sequence", nil)
+			return false
+		}
+		if row.Repository != seat.Repository {
+			s.writeWatchCrewRefusal(w, r, &seat, http.StatusNotFound, "crew_message_not_found",
+				"no crew message at that sequence", nil)
 			return false
 		}
 		return true
@@ -386,12 +419,17 @@ func (s *Server) handleSendCrewMessage(w http.ResponseWriter, r *http.Request) {
 		actor     crewmessage.Actor
 		execStage *run.Stage
 		seat      firstofficer.Anchor
+		watchSeat watchseat.Seat
 	)
 	// The first-officer seat branch (ADR-089 D4, E85.6 / #4148) comes FIRST: a
 	// seat-subject token sends as first_officer, never as the captain. The
 	// bearer middleware already refuses an unparseable seat subject; this
 	// re-check keeps the handler fail-closed when reached without it.
 	isSeat := firstofficer.IsSeatSubject(id.Subject)
+	// The watch-seat branch (ADR-151 D2/D7, E116.4 / #5713) comes BEFORE the
+	// run-bound and operator branches: without it a watch identity would fall
+	// into the operator branch and send as captain.
+	isWatch := !isSeat && watchseat.IsSubject(id.Subject)
 	tokenRunID, runBound := runBoundTokenRunID(id)
 	if isSeat {
 		var perr error
@@ -404,6 +442,20 @@ func (s *Server) handleSendCrewMessage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		role = crewmessage.RoleFirstOfficer
+		actor = crewmessage.Actor{Kind: audit.ActorAgent, Subject: id.Subject}
+	} else if isWatch {
+		// bearerAuth's resolveWatchSeat puts the live seat on the context; a
+		// watch subject reached without one fails closed.
+		var hasSeat bool
+		if watchSeat, hasSeat = watchSeatFrom(ctx); !hasSeat {
+			s.writeWatchCrewRefusal(w, r, nil, http.StatusUnauthorized, "watch_seat_invalid",
+				"the watch identity reached the crew-message send without a resolved watch seat", nil)
+			return
+		}
+		if !s.requireCrewMessagesScope(w, r, id) {
+			return
+		}
+		role = crewmessage.RoleWatch
 		actor = crewmessage.Actor{Kind: audit.ActorAgent, Subject: id.Subject}
 	} else if runBound {
 		if !s.requireCrewMessagesScope(w, r, id) {
@@ -461,6 +513,12 @@ func (s *Server) handleSendCrewMessage(w http.ResponseWriter, r *http.Request) {
 	var seatRun *run.Run
 	if isSeat {
 		if seatRun, ok = s.authorizeFirstOfficerSend(w, r, seat, msg); !ok {
+			return
+		}
+	} else if isWatch {
+		// Every watch refusal lands here, after Parse and BEFORE the consult
+		// branch and Mailbox.Send, so nothing is appended to a message chain.
+		if !s.authorizeWatchSend(w, r, watchSeat, msg) {
 			return
 		}
 	} else if runBound {
@@ -608,9 +666,11 @@ func (s *Server) handleSendCrewMessage(w http.ResponseWriter, r *http.Request) {
 // the projection never produces — the ping would find nothing new and the log
 // line would be the only trace. threadRoot non-nil therefore notifies NOTHING.
 //
-// A run-less anchor (issue_ref / decision_record_id) has no run chain and no
-// anchor comment, so row.RunID == nil pages nothing; that residual is stated in
-// docs/issue-comment-surfaces.md rather than left implicit.
+// A run-less anchor (issue_ref / decision_record_id / repository) has no run
+// chain and no anchor comment, so row.RunID == nil pages nothing; that residual
+// is stated in docs/issue-comment-surfaces.md rather than left implicit. Every
+// watch escalation is repository-anchored (authorizeWatchSend), so a watch
+// escalation pages nobody until ADR-151 D10 paging lands (#5769).
 func (s *Server) notifyRootEscalationPage(ctx context.Context, msg *crewmessage.Message, threadRoot *int64, row *crewmessage.Row) {
 	if msg == nil || row == nil || row.RunID == nil {
 		return
@@ -702,6 +762,7 @@ func (s *Server) handleGetCrewMessage(w http.ResponseWriter, r *http.Request) {
 func (s *Server) crewThreadReply(ctx context.Context, row crewmessage.Row) (*crewmessage.Row, error) {
 	rows, err := s.cfg.CrewMailbox.Store().ListByAnchor(ctx, crewmessage.AnchorFilter{
 		RunID: row.RunID, IssueRef: row.IssueRef, DecisionRecordID: row.DecisionRecordID,
+		Repository: row.Repository,
 	})
 	if err != nil {
 		return nil, err
@@ -780,6 +841,8 @@ func crewMessageForPrompt(msg *crewmessage.Message) prompt.CrewMessage {
 		anchor = "issue_ref " + msg.Anchor.IssueRef
 	case msg.Anchor.DecisionRecordID != "":
 		anchor = "decision_record_id " + msg.Anchor.DecisionRecordID
+	case msg.Anchor.Repository != "":
+		anchor = "repository " + msg.Anchor.Repository
 	}
 	p := msg.Payload
 	var b strings.Builder
@@ -811,9 +874,11 @@ func crewMessageForPrompt(msg *crewmessage.Message) prompt.CrewMessage {
 
 // handleListCrewMessages implements GET /v0/crew-messages. Exactly one filter
 // family: recipient (?recipient_role, ?state, ?limit) or anchor (?run_id |
-// ?issue_ref | ?decision_record_id). A run-bound token may list only its own
-// run's anchor; every returned row still passes authorizeCrewRead's account
-// predicate for an operator.
+// ?issue_ref | ?decision_record_id | ?repository). A run-bound token may list
+// only its own run's anchor; every returned row still passes
+// authorizeCrewRead's account predicate for an operator. A watch-seat token
+// is bound to ?repository=<seat repository> by the REST fence alone
+// (watchseat BindingRepositoryQuery), so this handler adds no second check.
 func (s *Server) handleListCrewMessages(w http.ResponseWriter, r *http.Request) {
 	if !s.crewConfigured(w, r) {
 		return
@@ -833,10 +898,10 @@ func (s *Server) handleListCrewMessages(w http.ResponseWriter, r *http.Request) 
 
 	q := r.URL.Query()
 	recipientFamily := q.Has("recipient_role") || q.Has("state") || q.Has("limit")
-	anchorFamily := q.Has("run_id") || q.Has("issue_ref") || q.Has("decision_record_id")
+	anchorFamily := q.Has("run_id") || q.Has("issue_ref") || q.Has("decision_record_id") || q.Has("repository")
 	if recipientFamily && anchorFamily {
 		s.writeError(w, r, http.StatusBadRequest, "validation_failed",
-			"name EITHER a recipient filter (recipient_role, state, limit) OR an anchor filter (run_id, issue_ref, decision_record_id), not both", nil)
+			"name EITHER a recipient filter (recipient_role, state, limit) OR an anchor filter (run_id, issue_ref, decision_record_id, repository), not both", nil)
 		return
 	}
 
@@ -901,14 +966,14 @@ func (s *Server) handleListCrewMessages(w http.ResponseWriter, r *http.Request) 
 func (s *Server) parseCrewAnchorFilter(w http.ResponseWriter, r *http.Request) (crewmessage.AnchorFilter, bool) {
 	q := r.URL.Query()
 	named := 0
-	for _, k := range []string{"run_id", "issue_ref", "decision_record_id"} {
+	for _, k := range []string{"run_id", "issue_ref", "decision_record_id", "repository"} {
 		if q.Get(k) != "" {
 			named++
 		}
 	}
 	if named != 1 {
 		s.writeError(w, r, http.StatusBadRequest, "validation_failed",
-			"name exactly one non-empty anchor filter: run_id, issue_ref or decision_record_id", nil)
+			"name exactly one non-empty anchor filter: run_id, issue_ref, decision_record_id or repository", nil)
 		return crewmessage.AnchorFilter{}, false
 	}
 	var f crewmessage.AnchorFilter
@@ -923,6 +988,7 @@ func (s *Server) parseCrewAnchorFilter(w http.ResponseWriter, r *http.Request) (
 	}
 	f.IssueRef = q.Get("issue_ref")
 	f.DecisionRecordID = q.Get("decision_record_id")
+	f.Repository = q.Get("repository")
 	return f, true
 }
 

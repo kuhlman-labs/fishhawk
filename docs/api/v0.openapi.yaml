@@ -5329,7 +5329,11 @@ components:
         `watch_verb_unavailable` (a grant verb a later release enables),
         `watch_repository_mismatch`; a read widened past its run (any
         `include`, or `chain=true`) is `watch_route_forbidden`; on `/mcp`,
-        `watch_tool_forbidden`. Each
+        `watch_tool_forbidden`. The crew-message lane (E116.4) is live for
+        `POST /v0/crew-messages`, `GET /v0/crew-messages` (bound to exactly
+        `?repository=<seat repository>`, else `watch_repository_mismatch`) and
+        `GET /v0/crew-messages/{sequence}`; respond, escalation-decision and
+        convert-to-concern stay `watch_route_forbidden`. Each
         refusal appends one `watch_action_refused` row to the account's
         global chain.
       allOf:
@@ -14035,6 +14039,13 @@ components:
         run_id: { type: string, format: uuid }
         issue_ref: { type: string }
         decision_record_id: { type: string }
+        repository:
+          type: string
+          description: |
+            The ADR-151 D7 repository anchor (E116.4 / #5713): `owner/name`
+            (two or more `/`-separated segments), addressed to everyone on a
+            repository and recorded on the account's global chain like the
+            other run-less anchors.
     CrewMessage:
       type: object
       description: |
@@ -23735,8 +23746,9 @@ paths:
         E77.3 / #3737 (ADR-081 #3727 D4, rules 3-4). The body is a
         `crew-message-v1` document (`docs/spec/crew-message-v1.md`). Its
         `sender_role` is DERIVED server-side — a run-bound token's executing
-        stage (plan -> `planner`, review -> `reviewer`) or `captain` for an
-        operator identity — and may be omitted or equal to the derived role;
+        stage (plan -> `planner`, review -> `reviewer`), `first_officer` for a
+        first-officer seat token, `watch` for a watch-seat token, or `captain`
+        for an operator identity — and may be omitted or equal to the derived role;
         any other value is refused `sender_role_not_settable` with no chain
         entry. Appends one `crew_message_sent` chain entry, then projects the
         derived row. Long-form contract: `backend/internal/server/README.md`.
@@ -23782,6 +23794,31 @@ paths:
         `blocking_concern_id`, or `blocking_conversion_error` when the insert
         failed (the finding stays open and advisory). An evidence read error
         is `503 first_officer_evidence_unreadable` with nothing appended.
+
+        **Watch seat (ADR-151 D2/D7, E116.4 / #5713).** A watch-seat token
+        (`watch/<repository>`, `write:messages`) sends as `watch`. Before
+        anything is recorded the send refuses, in order: a type other than
+        `notice` or `escalation` (`403 watch_type_not_permitted`); a recipient
+        outside the lane — an escalation goes only to `captain`, a notice to
+        `captain` or `operator` (`403 watch_recipient_not_permitted`); an escalation not on the
+        repository anchor (`403 watch_anchor_out_of_seat`, reason
+        `escalation_requires_repository_anchor`); and an anchor outside the
+        seat: another repository (`repository_mismatch`), a run of another
+        repository (`run_outside_repository`), or an `issue_ref` or
+        `decision_record_id` anchor (`anchor_kind_not_permitted`), each `403
+        watch_anchor_out_of_seat`. A run that is missing or in another account
+        is `404 run_not_found`, and an unreadable run is `503
+        watch_seat_unverifiable`. Every refusal writes ONE
+        `watch_action_refused` row. A message to `operator` must be
+        run-anchored (the schema rule); a repository-anchored watch notice or
+        escalation is addressed to `captain`, and any `read:audit` operator
+        lists it with `?repository=`. A captain ruling on a watch escalation
+        is advice to the watch: it is never folded into binding plan text. A
+        watch escalation pages nobody until ADR-151 D10 paging lands (#5769):
+        the root-escalation page needs a run, and a watch escalation is
+        always repository-anchored. A seat attached before this release holds
+        a token without `write:messages`, so its send is `403
+        insufficient_scope` until the captain retires and re-attaches it.
       tags: [runs]
       requestBody:
         required: true
@@ -23805,13 +23842,13 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
           description: |
-            `insufficient_scope` (a run-bound token without `write:messages`, or an operator without `write:stages`), `cross_run_crew_message` (another run's anchor or a run-less anchor on a run-bound token), `crew_sender_not_derivable` (the token's run has no executing plan or review stage), `account_mismatch`, or — for a first-officer seat — `first_officer_type_not_permitted`, `first_officer_recipient_not_permitted` or `first_officer_anchor_out_of_seat`.
+            `insufficient_scope` (a run-bound token without `write:messages`, or an operator without `write:stages`), `cross_run_crew_message` (another run's anchor or a run-less anchor on a run-bound token), `crew_sender_not_derivable` (the token's run has no executing plan or review stage), `account_mismatch`, or — for a first-officer seat — `first_officer_type_not_permitted`, `first_officer_recipient_not_permitted` or `first_officer_anchor_out_of_seat`, or — for a watch seat — `watch_type_not_permitted`, `watch_recipient_not_permitted` or `watch_anchor_out_of_seat`.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '404':
           description: |
-            `run_not_found` — the token's run or the anchor's run does not exist.
+            `run_not_found` — the token's run or the anchor's run does not exist (for a watch seat, also a run in another account).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -23835,7 +23872,7 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
           description: |
-            `crew_message_unconfigured` — no crew mailbox on this instance (the documented partial rollback). `first_officer_evidence_unreadable` — a seat finding's evidence could not be resolved (nothing appended); `first_officer_seat_unverifiable` — whether the anchor run lies inside the seat could not be read.
+            `crew_message_unconfigured` — no crew mailbox on this instance (the documented partial rollback). `first_officer_evidence_unreadable` — a seat finding's evidence could not be resolved (nothing appended); `first_officer_seat_unverifiable` — whether the anchor run lies inside the seat could not be read. `watch_seat_unverifiable` — a watch seat's anchor run could not be read.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -23846,7 +23883,13 @@ paths:
       description: |
         Exactly ONE filter family: recipient (`recipient_role`, `state`,
         `limit`) or anchor (exactly one of `run_id`, `issue_ref`,
-        `decision_record_id`). Metadata only — no message text.
+        `decision_record_id`, `repository`). Metadata only — no message text.
+
+        **Watch seat (E116.4 / #5713).** A watch-seat token lists only its
+        own repository anchor: the REST fence requires exactly
+        `?repository=<seat repository>` (`403 watch_repository_mismatch`
+        otherwise, one `watch_action_refused` row), and that value is also
+        the anchor filter.
 
         **Auth (the read gate, identical on every read route).** A run-bound
         token must hold `write:messages` (minted for plan and review stages
@@ -23867,6 +23910,10 @@ paths:
         - { name: run_id, in: query, schema: { type: string, format: uuid } }
         - { name: issue_ref, in: query, schema: { type: string } }
         - { name: decision_record_id, in: query, schema: { type: string } }
+        - name: repository
+          in: query
+          description: The ADR-151 D7 repository anchor (`owner/name`), matched exactly.
+          schema: { type: string }
       responses:
         '200':
           description: The matching messages, ordered by sent sequence.
@@ -23882,7 +23929,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
           description: |
-            `insufficient_scope` or `cross_run_crew_message` (see Auth).
+            `insufficient_scope` or `cross_run_crew_message` (see Auth), or a watch fence refusal (`watch_repository_mismatch`).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -23920,6 +23967,13 @@ paths:
         reads within its account (another account's message is
         `crew_message_not_found`). This preserves ARCHITECTURE.md §6
         invariant #8: no crew message text reaches an implement agent.
+
+        **Watch seat (E116.4 / #5713).** A watch-seat token needs
+        `read:audit`, and the message must be repository-anchored on the
+        seat's repository; every other message (another repository, a run,
+        issue or decision anchor, another account) is `404
+        crew_message_not_found`, with one `watch_action_refused` row, so
+        existence does not leak.
       tags: [runs]
       parameters:
         - name: sequence
@@ -24345,7 +24399,9 @@ paths:
         ADR-151 D1/D2 (E116.2 / #5711). The sitting captain attaches ONE
         officer-of-the-watch seat per (account, repository). The seat holds an
         api token whose subject is `watch/<repository>`, pinned to
-        `[read:runs, read:audit]` and account-bound. The plaintext `token` is
+        `[read:runs, read:audit, write:messages]` (`write:messages` since
+        E116.4 / #5713; a seat attached earlier holds the two read scopes
+        until the captain retires and re-attaches it) and account-bound. The plaintext `token` is
         returned ONCE. The `grant` subset of D2(a)-(e) (`hold_dispatch`,
         `all_stop`, `promotion`, `maintenance_window`, `verification_jobs`)
         and its parameters are FIXED for the seat's life: there is no update
