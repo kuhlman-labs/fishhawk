@@ -2,13 +2,14 @@ id: scenario:issue-5716/events-authorized-as-watch-status
 statement: 'The watch-events read applies the watch status read''s authorization: a run-bound token is refused 403 run_token_forbidden, and a token without read:audit is refused 403 insufficient_scope naming read:audit.'
 verify_hint: 'HTTP: GET /v0/repos/{owner}/{name}/watch-events with a run-bound fhm_ token returns 403 run_token_forbidden; with a read:runs-only operator token returns 403 insufficient_scope details.required_scope read:audit. Deciding test: TestWatchEvents_AuthorizationMirrorsWatchStatus.'
 steps: 'Minted a run-bound fhm_ token (POST /v0/dev/fixtures trace-upload-target, then signing-key, dev/sign over ''{}'' and mcp-token). It holds read:runs but not read:audit. GET /v0/repos/kuhlman-labs/fishhawk/watch-events with it. POST /mcp tools/call fishhawk_await_watch_events {repo: kuhlman-labs/fishhawk, cursor: ''''} with Mcp-Name fishhawk_await_watch_events. Same calls for watch-status and fishhawk_get_watch_status. Posture B: TestWatchEvents_AuthorizationMirrorsWatchStatus.'
+steps_carried_from: head 801874fc10355ee5a6206780e26cbe8e85f29a98 recorded_at 2026-11-30T10:44:14Z
 assertions:
-    expected: Run-bound token refused with 403 run_token_forbidden; a token missing read:audit refused with 403 insufficient_scope naming read:audit
-    observed_at_record: 'REST watch-events: 403 run_token_forbidden, the same as REST watch-status. MCP await_watch_events: 403 insufficient_scope, details.required_scope read:audit, the same as get_watch_status. Unauthenticated: 401 authentication_required. TestWatchEvents_AuthorizationMirrorsWatchStatus PASS.'
-    repro_handle: curl -H '[REDACTED:authorization-bearer]…' localhost:8090/v0/repos/kuhlman-labs/fishhawk/watch-events
+    expected: run-bound token gets 403 run_token_forbidden; a token without read:audit gets 403 insufficient_scope naming read:audit
+    observed_at_record: 'REST: 403 run_token_forbidden. MCP: HTTP 403 insufficient_scope with details.required_scope read:audit and tool fishhawk_await_watch_events. watch-status gives identical responses.'
+    repro_handle: 'curl -H ''Authorization: Bearer <fhm_>'' http://localhost:8090/v0/repos/kuhlman-labs/fishhawk/watch-events'
 origin:
     issue: 5716
     pr: 5787
     run_id: 9a9a0cd6-a5f3-4f22-8733-5c472de75ec0
-    head_sha: 801874fc10355ee5a6206780e26cbe8e85f29a98
-    recorded_at: 2026-11-30T10:44:14Z
+    head_sha: 2457ebc3fd92176a72e91cac08c9b200f0d80710
+    recorded_at: 2026-11-30T12:29:49Z

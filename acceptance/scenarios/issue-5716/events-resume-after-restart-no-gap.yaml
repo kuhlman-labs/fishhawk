@@ -2,13 +2,14 @@ id: scenario:issue-5716/events-resume-after-restart-no-gap
 statement: A watch-events read with no cursor returns initialized with no events and a next_cursor. After a seeded change on a run of the repository (a dispatch hold placed with a reason), a read with the stored cursor returns that change as a hold_set event with delivery at_least_once. Re-reading with the same stored cursor, as a restarted session would, returns the same event again (at least once, resumable). A read with the returned next_cursor does not return it.
 verify_hint: 'HTTP: GET /v0/repos/{owner}/{name}/watch-events (no cursor) returns 200 initialized:true; POST /v0/runs/{run_id}/dispatch-hold on a fixture run of that repo; GET watch-events?cursor=<stored> shows events[] with kind hold_set, category run_dispatch_hold_set and that run_id; the same GET again returns it again; GET with next_cursor omits it. Deciding test below the surface: TestWatchEventsPG_RestartResumesWithNoGap.'
 steps: 'Live: GET /v0/repos/kuhlman-labs/fishhawk/watch-events unauthenticated returned 401, and with a run-bound fhm_ token returned 403 run_token_forbidden. No read:runs+read:audit operator token can be minted on the preview, so the live sequence was not drivable. Posture B in the sanctioned checkout (HEAD 801874fc1 = target git_sha): cd backend && go test ./internal/server/ -count=1 -v -run ''TestWatch''. The handler tests run over an in-memory feed that honors the After position: InitializeReturnsCursorAndNoEvents; ResumeFromStoredCursorNoGap, where a fresh server reads the stored cursor and delivers hold_set then hold_cleared with delivery at_least_once and the run_id, and the feed is read after the stored position; TruncatedPageCursorIsLastExamined, where next_cursor advances past the delivered events; InvisibleTruncatedPageAdvancesCursor; NextCursorNeverRegresses. The Postgres deciding test TestWatchEventsPG_RestartResumesWithNoGap could not run because the sandbox denies docker.'
+steps_carried_from: head 801874fc10355ee5a6206780e26cbe8e85f29a98 recorded_at 2026-11-30T10:44:14Z
 assertions:
-    expected: Init returns initialized with no events and a cursor; the stored cursor redelivers the hold_set at_least_once; next_cursor skips it
-    observed_at_record: All in-memory handler tests named PASS (server.log sha256:73eb13b2…). The PG variant could not start its container (sandbox).
-    repro_handle: cd backend && go test ./internal/server/ -count=1 -run 'TestWatchEvents_(Initialize|ResumeFromStoredCursorNoGap|TruncatedPageCursorIsLastExamined|InvisibleTruncatedPageAdvancesCursor)' -v
+    expected: initialized read with no events and a next_cursor; the stored cursor returns the hold_set at_least_once, and does so again on re-read; next_cursor omits it
+    observed_at_record: All handler-level cursor and resume tests PASS. TestWatchEventsPG_RestartResumesWithNoGap could not run (docker permission denied in the sandbox).
+    repro_handle: cd backend && go test ./internal/server/ -run 'TestWatchEvents_(Initialize|Resume|Truncated|Invisible|NextCursor)' -v
 origin:
     issue: 5716
     pr: 5787
     run_id: 9a9a0cd6-a5f3-4f22-8733-5c472de75ec0
-    head_sha: 801874fc10355ee5a6206780e26cbe8e85f29a98
-    recorded_at: 2026-11-30T10:44:14Z
+    head_sha: 2457ebc3fd92176a72e91cac08c9b200f0d80710
+    recorded_at: 2026-11-30T12:29:49Z
