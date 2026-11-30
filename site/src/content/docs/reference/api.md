@@ -58,7 +58,8 @@ repository has an implement stage dispatched or running whose planned files
 include a path this pull request changes (409
 `overlapping_implement_in_flight`): merging would move the base under that
 agent. Runs that are only planned or parked do not block, and neither does the
-run's own decomposition lineage. An overlap made only of documentation (paths
+run's own decomposition lineage. Another run's verify-only merge-candidate pass
+does not block either, since it writes nothing. An overlap made only of documentation (paths
 under `docs/` or ending in `.md`) does not block either: the other run meets it
 as a rebase conflict instead. One shared code path still blocks, and the
 refusal then lists every shared path. When a live implement exists elsewhere and the

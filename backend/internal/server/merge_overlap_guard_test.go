@@ -941,6 +941,222 @@ func TestMergeOverlapPathsDocsOnly(t *testing.T) {
 	}
 }
 
+// --- #4803: another run's verify-only pass is not a live implement ---
+
+// overlapVerifyTrigger is a fully populated merge-candidate verify trigger of
+// cause, with the train anchors a train_candidate trigger requires.
+func overlapVerifyTrigger(cause string) mergeCandidateVerifyTrigger {
+	trig := mergeCandidateVerifyTrigger{
+		Branch: "fishhawk/run-b", BaseRef: "main", ExpectedHeadSHA: "b1", Cause: cause,
+		VerifyCommand: "scripts/test verify", PriorState: string(run.StageStateSucceeded),
+	}
+	if cause == mergeCandidateCauseTrainCandidate {
+		trig.CandidateID, trig.DiffBaseSHA = "cand-1", strings.Repeat("a", 40)
+	}
+	return trig
+}
+
+func appendOverlapVerifyTrigger(t *testing.T, s *Server, runID, stageID uuid.UUID, trig mergeCandidateVerifyTrigger) {
+	t.Helper()
+	if err := s.appendMergeCandidateTrigger(context.Background(), runID, stageID, trig, mergeCandidateSystemActor()); err != nil {
+		t.Fatalf("append merge-candidate trigger: %v", err)
+	}
+}
+
+func (f *mergeOverlapFixture) appendStageRow(t *testing.T, runID, stageID uuid.UUID, category, payload string) {
+	t.Helper()
+	if _, err := f.au.AppendChained(context.Background(), audit.ChainAppendParams{
+		RunID: runID, StageID: &stageID, Timestamp: time.Now().UTC(), Category: category, Payload: []byte(payload),
+	}); err != nil {
+		t.Fatalf("append %s: %v", category, err)
+	}
+}
+
+// seedVerifyPass seeds run B on shared.go with its running implement stage
+// serving a live base_advance verify pass.
+func (f *mergeOverlapFixture) seedVerifyPass(t *testing.T) (*run.Run, *run.Stage) {
+	t.Helper()
+	b, st := f.seedOther(t, run.StageStateRunning, "shared.go")
+	appendOverlapVerifyTrigger(t, f.s, b.ID, st.ID, overlapVerifyTrigger(mergeCandidateCauseBaseAdvance))
+	return b, st
+}
+
+// TestMergeRun_OverlapVerifyOnlyPassAdmits: another run's implement stage
+// dispatched or running on a shared path does not block while it serves a
+// verify-only pass of any cause, and the guard excludes it before any forge
+// read. Counterfactual: replacing the helper's call in mergeOverlapGuard with
+// `false` refuses every subtest 409.
+func TestMergeRun_OverlapVerifyOnlyPassAdmits(t *testing.T) {
+	for _, state := range []run.StageState{run.StageStateDispatched, run.StageStateRunning} {
+		for _, cause := range []string{
+			mergeCandidateCauseBaseAdvance, mergeCandidateCauseFanIn,
+			mergeCandidateCauseConflictResolution, mergeCandidateCauseTrainCandidate,
+		} {
+			t.Run(string(state)+"/"+cause, func(t *testing.T) {
+				f := newMergeOverlapFixture(t)
+				b, st := f.seedOther(t, state, "shared.go")
+				appendOverlapVerifyTrigger(t, f.s, b.ID, st.ID, overlapVerifyTrigger(cause))
+				f.assertAdmitted(t, f.post(t, mergeRunRequest{}))
+				if n := f.gh.prCompareCalls(); n != 0 {
+					t.Fatalf("main...head compares = %d, want 0 (the pass is excluded at the candidate step)", n)
+				}
+			})
+		}
+	}
+}
+
+// TestMergeRun_OverlapConsumedVerifyTriggerStillRefuses: a trigger consumed by
+// a later merge_candidate_verified row (the stage re-opened as a fix-up) is an
+// ordinary implement. An exemption keyed on any trigger ever written would
+// admit here.
+func TestMergeRun_OverlapConsumedVerifyTriggerStillRefuses(t *testing.T) {
+	f := newMergeOverlapFixture(t)
+	f.au.stampSequence = true
+	b, st := f.seedVerifyPass(t)
+	f.appendStageRow(t, b.ID, st.ID, CategoryMergeCandidateVerified, `{}`)
+	env := f.assertRefused(t, f.post(t, mergeRunRequest{}), http.StatusConflict, mergeCodeOverlappingImplement)
+	if env.Error.Details["blocking_run_id"] != b.ID.String() || env.Error.Details["stage_id"] != st.ID.String() {
+		t.Fatalf("details = %v, want run %s stage %s", env.Error.Details, b.ID, st.ID)
+	}
+}
+
+// TestMergeRun_OverlapVerifyTriggerUnreadableFailsClosed: a trigger that cannot
+// be read or decoded counts the stage as a live implement. Counterfactual:
+// flipping the helper's fail-closed `return false` to `return true` admits
+// every subtest 200.
+func TestMergeRun_OverlapVerifyTriggerUnreadableFailsClosed(t *testing.T) {
+	const warn = "merge overlap guard: merge-candidate verify trigger unreadable"
+	for name, seed := range map[string]func(t *testing.T, f *mergeOverlapFixture){
+		"read_error": func(t *testing.T, f *mergeOverlapFixture) {
+			b, _ := f.seedVerifyPass(t)
+			f.oa.failCategory[b.ID] = map[string]bool{CategoryStageMergeCandidateVerifyTriggered: true}
+		},
+		"consumption_read_error": func(t *testing.T, f *mergeOverlapFixture) {
+			b, _ := f.seedVerifyPass(t)
+			f.oa.failCategory[b.ID] = map[string]bool{CategoryMergeCandidateVerified: true}
+		},
+		"malformed": func(t *testing.T, f *mergeOverlapFixture) {
+			b, st := f.seedOther(t, run.StageStateRunning, "shared.go")
+			trig := overlapVerifyTrigger(mergeCandidateCauseBaseAdvance)
+			trig.VerifyCommand = ""
+			appendOverlapVerifyTrigger(t, f.s, b.ID, st.ID, trig)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newMergeOverlapFixture(t)
+			seed(t, f)
+			f.assertRefused(t, f.post(t, mergeRunRequest{}), http.StatusConflict, mergeCodeOverlappingImplement)
+			if !strings.Contains(f.log.String(), warn) {
+				t.Fatalf("log = %q, want %q", f.log.String(), warn)
+			}
+		})
+	}
+}
+
+// TestMergeRun_OverlapVerifyPassWithConflictTriggerRefuses (#4803, ADR-115 A2
+// item 2): a stage with BOTH a live merge-candidate trigger and an unconsumed
+// conflict-resolution trigger counts as live, and so does one whose
+// conflict-resolution state cannot be read. An unconsumed malformed or
+// half-populated trigger (liveConflictResolutionTrigger answers nil for both)
+// counts too. Counterfactual: replacing the helper's `return !unconsumed` with
+// `return true` admits the three trigger subtests 200.
+func TestMergeRun_OverlapVerifyPassWithConflictTriggerRefuses(t *testing.T) {
+	const warn = "merge overlap guard: conflict-resolution trigger state unreadable"
+	trigger := func(payload string) func(*testing.T, *mergeOverlapFixture, *run.Run, *run.Stage) {
+		return func(t *testing.T, f *mergeOverlapFixture, b *run.Run, st *run.Stage) {
+			f.appendStageRow(t, b.ID, st.ID, CategoryStageConflictResolutionTriggered, payload)
+		}
+	}
+	readError := func(category string) func(*testing.T, *mergeOverlapFixture, *run.Run, *run.Stage) {
+		return func(_ *testing.T, f *mergeOverlapFixture, b *run.Run, _ *run.Stage) {
+			f.oa.failCategory[b.ID] = map[string]bool{category: true}
+		}
+	}
+	for name, tc := range map[string]struct {
+		seed     func(*testing.T, *mergeOverlapFixture, *run.Run, *run.Stage)
+		wantWarn bool
+	}{
+		"live_conflict_trigger":  {seed: trigger(`{"branch":"fishhawk/run-b","base_ref":"main","expected_head_sha":"b1","pass":1}`)},
+		"malformed_trigger":      {seed: trigger(`"not an object"`)},
+		"half_populated_trigger": {seed: trigger(`{"branch":"fishhawk/run-b"}`)},
+		"trigger_read_error":     {seed: readError(CategoryStageConflictResolutionTriggered), wantWarn: true},
+		"failed_row_read_error":  {seed: readError(CategoryStageConflictResolutionFailed), wantWarn: true},
+		"pushed_row_read_error":  {seed: readError(CategoryConflictResolutionPushed), wantWarn: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newMergeOverlapFixture(t)
+			b, st := f.seedVerifyPass(t)
+			tc.seed(t, f, b, st)
+			env := f.assertRefused(t, f.post(t, mergeRunRequest{}), http.StatusConflict, mergeCodeOverlappingImplement)
+			if env.Error.Details["stage_id"] != st.ID.String() {
+				t.Fatalf("details = %v, want stage %s", env.Error.Details, st.ID)
+			}
+			if got := strings.Contains(f.log.String(), warn); got != tc.wantWarn {
+				t.Fatalf("conflict-state WARN logged = %v, want %v:\n%s", got, tc.wantWarn, f.log.String())
+			}
+		})
+	}
+}
+
+// TestMergeRun_OverlapVerifyPassAfterConsumedConflictTriggerAdmits: a
+// conflict-resolution trigger already consumed (refused or pushed) does not
+// keep the later verify pass live.
+func TestMergeRun_OverlapVerifyPassAfterConsumedConflictTriggerAdmits(t *testing.T) {
+	for _, consumption := range []string{CategoryStageConflictResolutionFailed, CategoryConflictResolutionPushed} {
+		t.Run(consumption, func(t *testing.T) {
+			f := newMergeOverlapFixture(t)
+			f.au.stampSequence = true
+			b, st := f.seedOther(t, run.StageStateRunning, "shared.go")
+			f.appendStageRow(t, b.ID, st.ID, CategoryStageConflictResolutionTriggered,
+				`{"branch":"fishhawk/run-b","base_ref":"main","expected_head_sha":"b1","pass":1}`)
+			f.appendStageRow(t, b.ID, st.ID, consumption, `{}`)
+			appendOverlapVerifyTrigger(t, f.s, b.ID, st.ID, overlapVerifyTrigger(mergeCandidateCauseConflictResolution))
+			f.assertAdmitted(t, f.post(t, mergeRunRequest{}))
+		})
+	}
+}
+
+// TestMergeOverlapGuard_NoAuditRepoCountsStageLive: with no audit repository
+// the live trigger cannot be read, so the stage stays a live implement.
+func TestMergeOverlapGuard_NoAuditRepoCountsStageLive(t *testing.T) {
+	f := newMergeOverlapFixture(t)
+	f.seedVerifyPass(t)
+	f.s.cfg.AuditRepo = nil
+	if o := f.s.mergeOverlapGuard(context.Background(), f.a); o.Code != mergeCodeOverlappingImplement {
+		t.Fatalf("guard code = %q (reason %q), want %s", o.Code, o.Reason, mergeCodeOverlappingImplement)
+	}
+}
+
+// TestMergeRun_OverlapVerifyPassExemptIsPerStage: the exemption covers the one
+// stage serving the pass, never another run's (other_run) or the same run's
+// (same_run) real implement.
+func TestMergeRun_OverlapVerifyPassExemptIsPerStage(t *testing.T) {
+	for _, name := range []string{"other_run", "same_run"} {
+		t.Run(name, func(t *testing.T) {
+			f := newMergeOverlapFixture(t)
+			b, _ := f.seedVerifyPass(t)
+			realRun, realStage := b, (*run.Stage)(nil)
+			if name == "other_run" {
+				realRun, realStage = f.seedOther(t, run.StageStateRunning, "shared.go")
+			} else {
+				realStage = f.rr.seedStage(b.ID, 2, run.StageStateRunning)
+				f.rr.mu.Lock()
+				realStage.Type = run.StageTypeImplement
+				f.rr.mu.Unlock()
+			}
+			env := f.assertRefused(t, f.post(t, mergeRunRequest{}), http.StatusConflict, mergeCodeOverlappingImplement)
+			blocking, _ := env.Error.Details["blocking"].([]any)
+			if len(blocking) != 1 {
+				t.Fatalf("blocking = %v, want one entry", env.Error.Details["blocking"])
+			}
+			first := blocking[0].(map[string]any)
+			if first["run_id"] != realRun.ID.String() || first["stage_id"] != realStage.ID.String() {
+				t.Fatalf("blocking[0] = %v, want run %s stage %s", first, realRun.ID, realStage.ID)
+			}
+		})
+	}
+}
+
 // --- ADR-093 enqueue arm (real Postgres): the guard precedes the enqueue ---
 
 // seedOverlapLiveRun adds a second run in the mcq fixture's repo whose
@@ -1159,5 +1375,24 @@ func TestMergeQueueMergeOnPass_OverlapCodeHeldNamesBlocker(t *testing.T) {
 		strings.Join(row.Blocking[0].Paths, " ") != "docs/api/v0.md shared.go" {
 		t.Fatalf("overlap row = %s, want %s blocking [{run_id %s stage_id %s paths [docs/api/v0.md shared.go]}]",
 			rows[0].Payload, mergeCodeOverlappingImplement, w.other.id, w.other.impl.ID)
+	}
+}
+
+// TestMergeQueueMergeOnPass_OverlapVerifyOnlyPassMerges (#4803): the SAME
+// code overlap TestMergeQueueMergeOnPass_OverlapCodeHeldNamesBlocker holds on
+// (its non-vacuity partner), with the other run's running implement serving a
+// fan_in verify pass, merges across the Postgres run and audit repositories.
+// Counterfactual: replacing the helper's call in mergeOverlapGuard with
+// `false` holds it overlap_refused.
+func TestMergeQueueMergeOnPass_OverlapVerifyOnlyPassMerges(t *testing.T) {
+	w := newMQMOverlapWorld(t, []string{"shared.go", "a.go"}, []string{"shared.go", "o.go"})
+	appendOverlapVerifyTrigger(t, w.srv, w.other.id, w.other.impl.ID, overlapVerifyTrigger(mergeCandidateCauseFanIn))
+	requireOutcome(t, w.decide(w.req), mergeOnPassMerged, mergeCandidateQueueReasonMergedByQueue)
+	w.requireMerges(1)
+	if n := len(w.rows(w.r, CategoryMergeQueueOverlapRefused)); n != 0 {
+		t.Fatalf("merge_queue_overlap_refused rows = %d, want 0 (the guard admitted)", n)
+	}
+	if *w.compares != 0 {
+		t.Fatalf("guard compares = %d, want 0 (the pass is excluded before the forge read)", *w.compares)
 	}
 }
