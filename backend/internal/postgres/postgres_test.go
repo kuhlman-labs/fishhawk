@@ -10296,3 +10296,85 @@ func TestMigrate_0123_WatchSeats_Constraints(t *testing.T) {
 		t.Errorf("after rolling back 0123: watch_seats count %d, function count %d (%v), want both dropped", tables, funcs, err)
 	}
 }
+
+// TestMigrate_0124_CrewMessagesRepositoryAnchor pins 0124 (#5713, E116.4,
+// ADR-151 D7): crew_messages gains a repository TEXT column, NOT NULL with
+// default ”. A row written BEFORE 0124 (at 0123, without the column) reads
+// back ” once 0124 applies, which is the backfill the additive column
+// promises. Rolling 0124 back drops the column and lands on 0123.
+func TestMigrate_0124_CrewMessagesRepositoryAnchor(t *testing.T) {
+	t.Parallel()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp: %v", err)
+	}
+	ctx := context.Background()
+
+	columnState := func(label string) (exists bool, nullable, dataType, def string) {
+		t.Helper()
+		pool, err := postgres.Connect(ctx, url)
+		if err != nil {
+			t.Fatalf("%s: Connect: %v", label, err)
+		}
+		defer pool.Close()
+		var d *string
+		err = pool.QueryRow(ctx, `SELECT is_nullable, data_type, column_default FROM information_schema.columns
+			WHERE table_name = 'crew_messages' AND column_name = 'repository'`).Scan(&nullable, &dataType, &d)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, "", "", ""
+		}
+		if err != nil {
+			t.Fatalf("%s: read column: %v", label, err)
+		}
+		if d != nil {
+			def = *d
+		}
+		return true, nullable, dataType, def
+	}
+	assertColumn := func(label string) {
+		t.Helper()
+		exists, nullable, dataType, def := columnState(label)
+		if !exists || nullable != "NO" || dataType != "text" || def != "''::text" {
+			t.Errorf("%s: crew_messages.repository exists=%v nullable=%q type=%q default=%q, want true/NO/text/''::text",
+				label, exists, nullable, dataType, def)
+		}
+	}
+	assertColumn("after MigrateUp")
+
+	// Seed a pre-0124 row: roll back to 0123, insert without the column,
+	// re-apply 0124 and read the backfilled value.
+	downThrough(t, url, "0124")
+	if exists, _, _, _ := columnState("at 0123"); exists {
+		t.Fatal("at 0123: crew_messages.repository still exists, want it dropped by the 0124 down")
+	}
+	pool, err := postgres.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("Connect at 0123: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO crew_messages (sent_sequence, sent_entry_hash, issue_ref, message_type,
+		sender_role, recipient_role, thread_root_sequence, state, sent_at, last_applied_sequence)
+		VALUES (7, 'hash-7', 'o/r#1', 'notice', 'captain', 'planner', 7, 'open', now(), 7)`); err != nil {
+		pool.Close()
+		t.Fatalf("seed pre-0124 row: %v", err)
+	}
+	pool.Close()
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("re-apply 0124: %v", err)
+	}
+	assertColumn("after re-applying 0124")
+	pool, err = postgres.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("Connect after re-apply: %v", err)
+	}
+	var repo string
+	err = pool.QueryRow(ctx, `SELECT repository FROM crew_messages WHERE sent_sequence = 7`).Scan(&repo)
+	pool.Close()
+	if err != nil || repo != "" {
+		t.Errorf("pre-0124 row repository = %q (%v), want '' (the NOT NULL DEFAULT backfill)", repo, err)
+	}
+
+	downThrough(t, url, "0124")
+	if exists, _, _, _ := columnState("after rolling back 0124"); exists {
+		t.Error("after rolling back 0124: crew_messages.repository still exists, want it dropped")
+	}
+}

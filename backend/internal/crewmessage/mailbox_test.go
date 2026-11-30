@@ -875,3 +875,45 @@ func TestMailbox_Send_StampsStageID(t *testing.T) {
 		t.Fatalf("stamped entry hash does not re-verify: recomputed %s, stored %s", h, got.entryHash)
 	}
 }
+
+// TestMailbox_Send_RepositoryAnchorChainsOnGlobalPartition (E116.4 / #5713):
+// a repository-anchored message is run-less, so it appends on the caller's
+// account GLOBAL chain (run_id NULL) and projects its repository into the
+// derived row, where the store reads it back and the anchor listing finds it.
+func TestMailbox_Send_RepositoryAnchorChainsOnGlobalPartition(t *testing.T) {
+	f := newMailboxFixture(t, 0)
+	ctx := context.Background()
+	const repo = "kuhlman-labs/fishhawk"
+	got := f.send(notice(t, map[string]any{"repository": repo}), &f.account, nil)
+
+	if got.Repository != repo || got.RunID != nil || got.IssueRef != "" || got.DecisionRecordID != "" {
+		t.Fatalf("projected anchor = run %v issue %q decision %q repository %q, want repository %q only",
+			got.RunID, got.IssueRef, got.DecisionRecordID, got.Repository, repo)
+	}
+	if got.AccountID == nil || *got.AccountID != f.account {
+		t.Fatalf("projected account = %v, want %s", got.AccountID, f.account)
+	}
+	if stored := mustGet(t, f.mb.Store(), got.SentSequence); !reflect.DeepEqual(stored, got) {
+		t.Errorf("stored row != returned row:\n %+v\n %+v", stored, got)
+	}
+
+	var (
+		runID   *uuid.UUID
+		account *uuid.UUID
+	)
+	if err := f.pool.QueryRow(ctx, `SELECT run_id, account_id FROM audit_entries WHERE sequence = $1`,
+		got.SentSequence).Scan(&runID, &account); err != nil {
+		t.Fatalf("read chain entry: %v", err)
+	}
+	if runID != nil {
+		t.Errorf("chain entry run_id = %s, want NULL (the global partition)", *runID)
+	}
+	if account == nil || *account != f.account {
+		t.Errorf("chain entry account_id = %v, want %s", account, f.account)
+	}
+
+	listed, err := f.mb.Store().ListByAnchor(ctx, AnchorFilter{Repository: repo})
+	if err != nil || !reflect.DeepEqual(sentSeqsOf(listed), []int64{got.SentSequence}) {
+		t.Errorf("ListByAnchor(repository) = %v (%v), want [%d]", sentSeqsOf(listed), err, got.SentSequence)
+	}
+}
