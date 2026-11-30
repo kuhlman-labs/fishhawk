@@ -1395,9 +1395,14 @@ func auditCategories(rows []audit.ChainAppendParams) []string {
 // stampGitHub is a minimal GitHub stub for the merge-time economics stamp: it
 // serves the PR body on GET and captures the PATCH body on edit.
 type stampGitHub struct {
-	mu          sync.Mutex
-	getBody     string
-	getStatus   int
+	mu        sync.Mutex
+	getBody   string
+	getStatus int
+	// getHeadRef is served as `head.ref` ("" by default, unchanged for the
+	// stamp users). getOpen serves an open, unmerged PR instead of the default
+	// closed-and-merged one (the #5381 ship-time guard reads both).
+	getHeadRef  string
+	getOpen     bool
 	getCalled   bool
 	patchStatus int
 	patchCalled bool
@@ -1411,17 +1416,21 @@ func newStampGitHubClient(t *testing.T, stub *stampGitHub) *githubclient.Client 
 		func(w http.ResponseWriter, _ *http.Request) {
 			stub.mu.Lock()
 			stub.getCalled = true
-			body, st := stub.getBody, stub.getStatus
+			body, st, headRef, open := stub.getBody, stub.getStatus, stub.getHeadRef, stub.getOpen
 			stub.mu.Unlock()
 			if st != 0 && st != http.StatusOK {
 				w.WriteHeader(st)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
+			state, merged := "closed", true
+			if open {
+				state, merged = "open", false
+			}
 			raw, _ := json.Marshal(map[string]any{
-				"node_id": "PR_x", "state": "closed", "merged": true,
+				"node_id": "PR_x", "state": state, "merged": merged,
 				"body": body,
-				"head": map[string]any{"sha": "h"},
+				"head": map[string]any{"sha": "h", "ref": headRef},
 				"base": map[string]any{"ref": "main"},
 			})
 			_, _ = w.Write(raw)

@@ -28931,11 +28931,16 @@ func TestOpenPRAndShipArtifact_NotComposedPerBranch(t *testing.T) {
 				verifiedTreeStageID,
 				string(tc.want),
 				keyed,
-				"will not auto-close the trigger issue",
+				"Fishhawk may append the trigger issue's reference when the PR ships",
 			} {
 				if !strings.Contains(shipped, want) {
 					t.Errorf("marker missing %q:\n%s", want, shipped)
 				}
+			}
+			// #5381: the backend ship-time guard may append the reference, so the
+			// marker must no longer claim the merge will not auto-close.
+			if retired := "will not auto-close the trigger issue"; strings.Contains(shipped, retired) {
+				t.Errorf("marker must not carry the retired claim %q:\n%s", retired, shipped)
 			}
 			var emitted struct {
 				Event       string `json:"event"`
