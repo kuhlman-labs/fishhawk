@@ -1854,6 +1854,36 @@ func TestGetBranchProtection_EmptyContexts(t *testing.T) {
 	}
 }
 
+// TestGetBranchProtection_Strict pins the classic
+// required_status_checks.strict decode the ADR-150 D1 depth clamp reads
+// (#5645): true and false decode as sent, and an absent
+// required_status_checks rule reads false.
+func TestGetBranchProtection_Strict(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"strict true", `{"required_status_checks":{"strict":true,"contexts":["ci"]}}`, true},
+		{"strict false", `{"required_status_checks":{"strict":false,"contexts":["ci"]}}`, false},
+		{"no required_status_checks", `{"enforce_admins":{"enabled":true}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fg, srv := newFakeGitHub(t)
+			fg.getBranchProtectionBody = tc.body
+			c, _ := newTestClient(t, srv, nil)
+			got, err := c.GetBranchProtection(context.Background(), forge.FromGitHubInstallationID(42),
+				RepoRef{Owner: "x", Name: "y"}, "main")
+			if err != nil {
+				t.Fatalf("GetBranchProtection: %v", err)
+			}
+			if got.RequiredStatusChecksStrict != tc.want {
+				t.Errorf("RequiredStatusChecksStrict = %v, want %v", got.RequiredStatusChecksStrict, tc.want)
+			}
+		})
+	}
+}
+
 func TestGetBranchProtection_NotFound(t *testing.T) {
 	fg, srv := newFakeGitHub(t)
 	fg.getBranchProtectionStatus = http.StatusNotFound
