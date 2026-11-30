@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -31,6 +32,16 @@ type overlapRunRepo struct {
 	failStagesRun  uuid.UUID
 	failStagesCall int
 	stagesCalls    int
+	// failGetRun, when set, fails GetRun for that run only: a CI-retry
+	// child's parent read in classifyOverlapEntry (#5584).
+	failGetRun uuid.UUID
+}
+
+func (r *overlapRunRepo) GetRun(ctx context.Context, id uuid.UUID) (*run.Run, error) {
+	if r.failGetRun != uuid.Nil && id == r.failGetRun {
+		return nil, errors.New("injected get run failure")
+	}
+	return r.orchestratorRepo.GetRun(ctx, id)
 }
 
 func (r *overlapRunRepo) ListStagesForRun(ctx context.Context, runID uuid.UUID) ([]*run.Stage, error) {
@@ -56,21 +67,70 @@ func (f *failRunAmendmentRepo) ListByRun(ctx context.Context, runID uuid.UUID) (
 	return f.fakeScopeAmendmentRepo.ListByRun(ctx, runID)
 }
 
+// overlapClassAuditFake is the overlap fixture's audit repo (#5584): the
+// shared auditFake plus a real LastForRun (the newest seeded or appended
+// entry for the run, else audit.ErrNotFound) and failure hooks. failLast
+// fails LastForRun for one run; nilLast returns (nil, nil) for one run;
+// failCategory fails ListForRunByCategory for one (run, category) pair.
+type overlapClassAuditFake struct {
+	*auditFake
+	failLast     uuid.UUID
+	nilLast      uuid.UUID
+	failCategory map[uuid.UUID]map[string]bool
+}
+
+func (a *overlapClassAuditFake) LastForRun(_ context.Context, runID uuid.UUID) (*audit.Entry, error) {
+	if a.failLast != uuid.Nil && runID == a.failLast {
+		return nil, errors.New("injected LastForRun failure")
+	}
+	if a.nilLast != uuid.Nil && runID == a.nilLast {
+		return nil, nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var newest *audit.Entry
+	for _, e := range a.seeded {
+		if e.RunID != nil && *e.RunID == runID && (newest == nil || !e.Timestamp.Before(newest.Timestamp)) {
+			newest = e
+		}
+	}
+	for _, ap := range a.appended {
+		if ap.RunID == runID && (newest == nil || !ap.Timestamp.Before(newest.Timestamp)) {
+			rid := ap.RunID
+			newest = &audit.Entry{RunID: &rid, Category: ap.Category, Timestamp: ap.Timestamp}
+		}
+	}
+	if newest == nil {
+		return nil, audit.ErrNotFound
+	}
+	return newest, nil
+}
+
+func (a *overlapClassAuditFake) ListForRunByCategory(ctx context.Context, runID uuid.UUID, category string) ([]*audit.Entry, error) {
+	if a.failCategory[runID][category] {
+		return nil, errors.New("injected " + category + " read failure")
+	}
+	return a.auditFake.ListForRunByCategory(ctx, runID, category)
+}
+
 type overlapFixture struct {
 	s   *Server
 	rr  *overlapRunRepo
 	art *fakeArtifactRepo
 	au  *auditFake
+	oa  *overlapClassAuditFake
 	sa  *failRunAmendmentRepo
 	log *bytes.Buffer
 }
 
 func newOverlapFixture(t *testing.T) *overlapFixture {
 	t.Helper()
+	oa := &overlapClassAuditFake{auditFake: newAuditFake(), failCategory: map[uuid.UUID]map[string]bool{}}
 	f := &overlapFixture{
 		rr:  &overlapRunRepo{orchestratorRepo: newOrchestratorRepo()},
 		art: newFakeArtifactRepo(),
-		au:  newAuditFake(),
+		au:  oa.auditFake,
+		oa:  oa,
 		sa:  &failRunAmendmentRepo{fakeScopeAmendmentRepo: newFakeScopeAmendmentRepo()},
 		log: &bytes.Buffer{},
 	}
@@ -78,7 +138,7 @@ func newOverlapFixture(t *testing.T) *overlapFixture {
 		Addr:               "127.0.0.1:0",
 		RunRepo:            f.rr,
 		ArtifactRepo:       f.art,
-		AuditRepo:          f.au,
+		AuditRepo:          oa,
 		ScopeAmendmentRepo: f.sa,
 		ConcernRepo:        newFakeConcernRepo(),
 		Logger:             slog.New(slog.NewTextHandler(f.log, nil)),
@@ -513,6 +573,9 @@ func TestShipPlan_RecordsScopeOverlap(t *testing.T) {
 					rows[0].Overlaps[0].RunID != a.ID.String() || strings.Join(rows[0].Overlaps[0].Paths, ",") != "a.go" {
 					t.Fatalf("row = %+v, want stage %s naming %s [a.go]", rows[0], st.ID, a.ID)
 				}
+				if got := rows[0].Overlaps[0]; got.Class != overlapClassCode || got.PRState != overlapPRStateNone || got.UpdatedAt.IsZero() {
+					t.Fatalf("recorded entry class/pr_state/updated_at = %q/%q/%v, want code/none/non-zero", got.Class, got.PRState, got.UpdatedAt)
+				}
 			}
 		})
 	}
@@ -750,6 +813,9 @@ func TestGateView_CarriesScopeOverlap(t *testing.T) {
 			t.Fatal("scope_overlap missing")
 		}
 		assertOverlapPaths(t, resp.ScopeOverlap, other.ID, "shared.go")
+		if e := overlapFor(resp.ScopeOverlap, other.ID); e.Class != overlapClassCode || e.PRState != overlapPRStateNone {
+			t.Fatalf("gate view entry class/pr_state = %q/%q, want code/none", e.Class, e.PRState)
+		}
 	})
 	t.Run("run-bound caller gets no scope_overlap", func(t *testing.T) {
 		w := callGateView(f.s, self.ID, "", Identity{Subject: "mcp:run:" + self.ID.String(), TokenID: "tok-run"})
@@ -787,9 +853,562 @@ func TestOpenAPI_ScopeOverlapRouteDocumented(t *testing.T) {
 		"    ScopeOverlapRun:",
 		"run_token_forbidden",
 		"scope_overlap:",
+		"pr_state:",
+		"stale_reason:",
+		"docs_only",
+		"parent_pr_merged",
 	} {
 		if !strings.Contains(doc, want) {
 			t.Errorf("docs/api/v0.openapi.yaml missing %q", want)
 		}
 	}
+}
+
+// --- Overlap classification (#5584) ---------------------------------------
+
+// overlapClassSeedAudit seeds one pre-existing audit entry for runID.
+func (f *overlapFixture) overlapClassSeedAudit(runID uuid.UUID, category string, seq int64, ts time.Time) {
+	rid := runID
+	f.oa.mu.Lock()
+	f.oa.seeded = append(f.oa.seeded, &audit.Entry{ID: uuid.New(), RunID: &rid, Category: category, Sequence: seq, Timestamp: ts})
+	f.oa.mu.Unlock()
+}
+
+// overlapClassFailCategory fails ListForRunByCategory for one (run, category).
+func (f *overlapFixture) overlapClassFailCategory(runID uuid.UUID, category string) {
+	if f.oa.failCategory[runID] == nil {
+		f.oa.failCategory[runID] = map[string]bool{}
+	}
+	f.oa.failCategory[runID][category] = true
+}
+
+// overlapClassAge sets the run's and every seeded stage's CreatedAt and
+// UpdatedAt to at (the run pointer is seedRun's live handle).
+func (f *overlapFixture) overlapClassAge(r *run.Run, at time.Time) {
+	r.CreatedAt, r.UpdatedAt = at, at
+	f.rr.mu.Lock()
+	defer f.rr.mu.Unlock()
+	for _, st := range f.rr.stagesByRunID[r.ID] {
+		st.CreatedAt, st.UpdatedAt = at, at
+	}
+}
+
+// overlapClassStages returns the run's live seeded stages.
+func (f *overlapFixture) overlapClassStages(runID uuid.UUID) []*run.Stage {
+	f.rr.mu.Lock()
+	defer f.rr.mu.Unlock()
+	return append([]*run.Stage(nil), f.rr.stagesByRunID[runID]...)
+}
+
+// overlapClassPin pins the server clock and returns it.
+func (f *overlapFixture) overlapClassPin() time.Time {
+	now := time.Now().UTC()
+	f.s.nowFunc = func() time.Time { return now }
+	return now
+}
+
+// overlapClassWithPR records a PR URL on the run.
+func overlapClassWithPR(r *run.Run) {
+	u := "https://github.com/x/y/pull/" + r.ID.String()[:6]
+	r.PullRequestURL = &u
+}
+
+// overlapClassEntry fetches the entry for runID and asserts its class,
+// pr_state and stale_reason.
+func overlapClassEntry(t *testing.T, p *scopeOverlapPayload, runID uuid.UUID, class, prState, reason string) *scopeOverlapRun {
+	t.Helper()
+	e := overlapFor(p, runID)
+	if e == nil {
+		t.Fatalf("run %s not reported; overlaps = %+v", runID, p.Overlaps)
+	}
+	if e.Class != class || e.PRState != prState || e.StaleReason != reason {
+		t.Fatalf("run %s class/pr_state/stale_reason = %q/%q/%q, want %q/%q/%q",
+			runID, e.Class, e.PRState, e.StaleReason, class, prState, reason)
+	}
+	return e
+}
+
+// overlapClassOld is the 30-day-old activity used by the failure-contract
+// fixtures: far past the 7-day default, so only the guarded read keeps code.
+const overlapClassOld = 30 * 24 * time.Hour
+
+func TestScopeOverlap_ClassDocsOnly(t *testing.T) {
+	f := newOverlapFixture(t)
+	self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("docs/guide.md", "AGENTS.md", "x.go"))
+	other := f.seedPlannedRun(t, run.StateRunning, overlapPlan("docs/guide.md", "AGENTS.md"))
+	overlapClassEntry(t, f.compute(t, self), other.ID, overlapClassDocsOnly, overlapPRStateNone, "")
+}
+
+func TestScopeOverlap_ClassDocsOnly_PredicateReuse(t *testing.T) {
+	for _, tc := range []struct {
+		shared []string
+		want   string
+	}{
+		{[]string{"docs/a.md", "x.go"}, overlapClassCode},
+		{[]string{"AGENTS.md"}, overlapClassDocsOnly},
+		{[]string{"docs/spec/workflow.json"}, overlapClassDocsOnly},
+		{[]string{"Docs/x.go"}, overlapClassCode},
+		{[]string{"notes.mdx"}, overlapClassCode},
+	} {
+		t.Run(strings.Join(tc.shared, ","), func(t *testing.T) {
+			f := newOverlapFixture(t)
+			self := f.seedPlannedRun(t, run.StateRunning, overlapPlan(append([]string{"self-only.go"}, tc.shared...)...))
+			other := f.seedPlannedRun(t, run.StateRunning, overlapPlan(tc.shared...))
+			overlapClassEntry(t, f.compute(t, self), other.ID, tc.want, overlapPRStateNone, "")
+		})
+	}
+}
+
+func TestScopeOverlap_StalePRMerged(t *testing.T) {
+	f := newOverlapFixture(t)
+	self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+	other := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+	overlapClassWithPR(other)
+	f.overlapClassSeedAudit(other.ID, CategoryPRMerged, 3, time.Now().UTC())
+	overlapClassEntry(t, f.compute(t, self), other.ID, overlapClassStale, overlapPRStateMerged, overlapStaleReasonPRMerged)
+}
+
+func TestScopeOverlap_StalePRClosed(t *testing.T) {
+	f := newOverlapFixture(t)
+	now := f.overlapClassPin()
+	self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+	other := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+	overlapClassWithPR(other)
+	f.overlapClassAge(other, now.Add(-2*time.Hour))
+	f.overlapClassSeedAudit(other.ID, CategoryPRClosedWithoutMerge, 5, now.Add(-time.Hour))
+	overlapClassEntry(t, f.compute(t, self), other.ID, overlapClassStale, overlapPRStateClosed, overlapStaleReasonPRClosed)
+}
+
+func TestScopeOverlap_ClosedThenRevivedIsOpen(t *testing.T) {
+	f := newOverlapFixture(t)
+	now := f.overlapClassPin()
+	self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+	other := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+	overlapClassWithPR(other)
+	f.overlapClassAge(other, now.Add(-2*time.Hour))
+	f.overlapClassSeedAudit(other.ID, CategoryPRClosedWithoutMerge, 5, now.Add(-time.Hour))
+	f.overlapClassSeedAudit(other.ID, CategoryRunRevivedOnReopen, 9, now.Add(-30*time.Minute))
+	overlapClassEntry(t, f.compute(t, self), other.ID, overlapClassCode, overlapPRStateOpen, "")
+}
+
+// TestScopeOverlap_ReopenRefusedIsNotClosed pins approval condition 4: a
+// run_revive_on_reopen_refused row newer than the newest close is reopen
+// evidence, so the run is not closed; a failed read of that list degrades
+// a 30-day-old run to code.
+func TestScopeOverlap_ReopenRefusedIsNotClosed(t *testing.T) {
+	t.Run("refused row newer than the close", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		now := f.overlapClassPin()
+		self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+		other := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+		overlapClassWithPR(other)
+		f.overlapClassAge(other, now.Add(-2*time.Hour))
+		f.overlapClassSeedAudit(other.ID, CategoryPRClosedWithoutMerge, 5, now.Add(-time.Hour))
+		f.overlapClassSeedAudit(other.ID, CategoryRunReviveOnReopenRefused, 9, now.Add(-30*time.Minute))
+		overlapClassEntry(t, f.compute(t, self), other.ID, overlapClassCode, overlapPRStateOpen, "")
+	})
+	t.Run("refused row older than the close", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		now := f.overlapClassPin()
+		self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+		other := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+		overlapClassWithPR(other)
+		f.overlapClassAge(other, now.Add(-2*time.Hour))
+		f.overlapClassSeedAudit(other.ID, CategoryRunReviveOnReopenRefused, 3, now.Add(-90*time.Minute))
+		f.overlapClassSeedAudit(other.ID, CategoryPRClosedWithoutMerge, 5, now.Add(-time.Hour))
+		overlapClassEntry(t, f.compute(t, self), other.ID, overlapClassStale, overlapPRStateClosed, overlapStaleReasonPRClosed)
+	})
+	t.Run("refused list read fails", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		now := f.overlapClassPin()
+		self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+		other := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+		f.overlapClassAge(other, now.Add(-overlapClassOld))
+		f.overlapClassSeedAudit(other.ID, CategoryPRClosedWithoutMerge, 5, now.Add(-overlapClassOld+time.Hour))
+		f.overlapClassFailCategory(other.ID, CategoryRunReviveOnReopenRefused)
+		overlapClassEntry(t, f.compute(t, self), other.ID, overlapClassCode, overlapPRStateUnknown, "")
+	})
+}
+
+func TestScopeOverlap_ClosedWithNewerStageActivityIsCode(t *testing.T) {
+	f := newOverlapFixture(t)
+	now := f.overlapClassPin()
+	self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+	other := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+	closeAt := now.Add(-2 * time.Hour)
+	f.overlapClassAge(other, closeAt.Add(-time.Hour))
+	f.overlapClassSeedAudit(other.ID, CategoryPRClosedWithoutMerge, 5, closeAt)
+	f.overlapClassStages(other.ID)[0].UpdatedAt = closeAt.Add(30 * time.Minute)
+	overlapClassEntry(t, f.compute(t, self), other.ID, overlapClassCode, overlapPRStateClosed, "")
+}
+
+// TestScopeOverlap_OwnPRMergedAndClosedStale pins approval condition 2: a
+// run whose own PR merged is stale/pr_merged, one whose own PR closed with no
+// newer stage activity is stale/pr_closed; neither is class code.
+func TestScopeOverlap_OwnPRMergedAndClosedStale(t *testing.T) {
+	f := newOverlapFixture(t)
+	now := f.overlapClassPin()
+	self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+	merged := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+	closed := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+	overlapClassWithPR(merged)
+	overlapClassWithPR(closed)
+	f.overlapClassSeedAudit(merged.ID, CategoryPRMerged, 4, now)
+	f.overlapClassAge(closed, now.Add(-2*time.Hour))
+	f.overlapClassSeedAudit(closed.ID, CategoryPRClosedWithoutMerge, 5, now.Add(-time.Hour))
+	got := f.compute(t, self)
+	overlapClassEntry(t, got, merged.ID, overlapClassStale, overlapPRStateMerged, overlapStaleReasonPRMerged)
+	overlapClassEntry(t, got, closed.ID, overlapClassStale, overlapPRStateClosed, overlapStaleReasonPRClosed)
+}
+
+// TestScopeOverlap_MergedEvidenceStaleDespiteStageReadFailure pins approval
+// condition 1: positive merged evidence is authoritative and does not depend
+// on the stage or LastForRun read.
+func TestScopeOverlap_MergedEvidenceStaleDespiteStageReadFailure(t *testing.T) {
+	f := newOverlapFixture(t)
+	self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+	other := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+	overlapClassWithPR(other)
+	f.overlapClassSeedAudit(other.ID, CategoryPRMerged, 3, time.Now().UTC())
+	f.rr.failStagesRun, f.rr.failStagesCall = other.ID, 2
+	f.oa.failLast = other.ID
+	e := overlapClassEntry(t, f.compute(t, self), other.ID, overlapClassStale, overlapPRStateMerged, overlapStaleReasonPRMerged)
+	if e.Stage != "" {
+		t.Fatalf("stage = %q, want empty: the stage read failed", e.Stage)
+	}
+}
+
+// overlapClassRetryPair seeds a terminal parent P (PR URL, RetryAttempt
+// parentAttempt) and a pending child K (ParentRunID P, RetryAttempt
+// childAttempt, own plan [x.go]) overlapping self on x.go.
+func (f *overlapFixture) overlapClassRetryPair(t *testing.T, parentAttempt, childAttempt int) (self, parent, child *run.Run) {
+	t.Helper()
+	self = f.seedPlannedRun(t, run.StateRunning, overlapPlan("x.go"))
+	parent = f.seedPlannedRun(t, run.StateSucceeded, overlapPlan("x.go"))
+	parent.RetryAttempt = parentAttempt
+	overlapClassWithPR(parent)
+	child = f.seedPlannedRun(t, run.StatePending, overlapPlan("x.go"))
+	child.ParentRunID = &parent.ID
+	child.RetryAttempt = childAttempt
+	return self, parent, child
+}
+
+func TestScopeOverlap_CIRetryChildParentMerged(t *testing.T) {
+	f := newOverlapFixture(t)
+	self, parent, child := f.overlapClassRetryPair(t, 0, 1)
+	f.overlapClassSeedAudit(parent.ID, CategoryPRMerged, 7, time.Now().UTC())
+	got := f.compute(t, self)
+	assertNotReported(t, got, parent.ID, "terminal parent")
+	overlapClassEntry(t, got, child.ID, overlapClassStale, overlapPRStateMerged, overlapStaleReasonParentPRMerged)
+}
+
+func TestScopeOverlap_CIRetryChildOpenPRParentMerged(t *testing.T) {
+	f := newOverlapFixture(t)
+	self, parent, child := f.overlapClassRetryPair(t, 0, 1)
+	overlapClassWithPR(child)
+	f.overlapClassSeedAudit(parent.ID, CategoryPRMerged, 7, time.Now().UTC())
+	overlapClassEntry(t, f.compute(t, self), child.ID, overlapClassStale, overlapPRStateMerged, overlapStaleReasonParentPRMerged)
+}
+
+func TestScopeOverlap_CIRetryChildParentClosed(t *testing.T) {
+	t.Run("close newer than every child stage", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		now := f.overlapClassPin()
+		self, parent, child := f.overlapClassRetryPair(t, 0, 1)
+		f.overlapClassAge(child, now.Add(-2*time.Hour))
+		f.overlapClassSeedAudit(parent.ID, CategoryPRClosedWithoutMerge, 5, now.Add(-time.Hour))
+		overlapClassEntry(t, f.compute(t, self), child.ID, overlapClassStale, overlapPRStateClosed, overlapStaleReasonParentPRClosed)
+	})
+	t.Run("child stage newer than the parent close", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		now := f.overlapClassPin()
+		self, parent, child := f.overlapClassRetryPair(t, 0, 1)
+		f.overlapClassAge(child, now.Add(-2*time.Hour))
+		f.overlapClassSeedAudit(parent.ID, CategoryPRClosedWithoutMerge, 5, now.Add(-time.Hour))
+		f.overlapClassStages(child.ID)[0].UpdatedAt = now.Add(-30 * time.Minute)
+		overlapClassEntry(t, f.compute(t, self), child.ID, overlapClassCode, overlapPRStateClosed, "")
+	})
+}
+
+func TestScopeOverlap_CIRetryChildParentReadFailure(t *testing.T) {
+	f := newOverlapFixture(t)
+	now := f.overlapClassPin()
+	self, parent, child := f.overlapClassRetryPair(t, 0, 1)
+	f.overlapClassAge(child, now.Add(-overlapClassOld))
+	f.rr.failGetRun = parent.ID
+	overlapClassEntry(t, f.compute(t, self), child.ID, overlapClassCode, overlapPRStateNone, "")
+}
+
+func TestScopeOverlap_RecoveryChildNotParentStale(t *testing.T) {
+	f := newOverlapFixture(t)
+	self, parent, child := f.overlapClassRetryPair(t, 1, 1)
+	f.overlapClassSeedAudit(parent.ID, CategoryPRMerged, 7, time.Now().UTC())
+	overlapClassEntry(t, f.compute(t, self), child.ID, overlapClassCode, overlapPRStateNone, "")
+}
+
+// TestScopeOverlap_ParentAndCloseReadFailuresKeepCode pins approval
+// condition 3: with 30-day-old activity, a failed parent PR-category read, a
+// failed close-list read and a failed revive-list read each keep class code.
+func TestScopeOverlap_ParentAndCloseReadFailuresKeepCode(t *testing.T) {
+	t.Run("parent PR-category read fails", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		now := f.overlapClassPin()
+		self, parent, child := f.overlapClassRetryPair(t, 0, 1)
+		f.overlapClassAge(child, now.Add(-overlapClassOld))
+		f.overlapClassFailCategory(parent.ID, CategoryPRMerged)
+		overlapClassEntry(t, f.compute(t, self), child.ID, overlapClassCode, overlapPRStateNone, "")
+	})
+	t.Run("close-list read fails", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		now := f.overlapClassPin()
+		self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+		other := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+		f.overlapClassAge(other, now.Add(-overlapClassOld))
+		f.overlapClassFailCategory(other.ID, CategoryPRClosedWithoutMerge)
+		overlapClassEntry(t, f.compute(t, self), other.ID, overlapClassCode, overlapPRStateUnknown, "")
+	})
+	t.Run("revive-list read fails", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		now := f.overlapClassPin()
+		self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+		other := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+		f.overlapClassAge(other, now.Add(-overlapClassOld))
+		f.overlapClassSeedAudit(other.ID, CategoryPRClosedWithoutMerge, 5, now.Add(-overlapClassOld+time.Hour))
+		f.overlapClassFailCategory(other.ID, CategoryRunRevivedOnReopen)
+		overlapClassEntry(t, f.compute(t, self), other.ID, overlapClassCode, overlapPRStateUnknown, "")
+	})
+}
+
+func TestScopeOverlap_StaleIdle(t *testing.T) {
+	t.Run("everything 30 days old", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		now := f.overlapClassPin()
+		self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+		other := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+		f.overlapClassAge(other, now.Add(-overlapClassOld))
+		lastAt := now.Add(-overlapClassOld + time.Hour)
+		f.overlapClassSeedAudit(other.ID, "stage_transition", 2, lastAt)
+		e := overlapClassEntry(t, f.compute(t, self), other.ID, overlapClassStale, overlapPRStateNone, overlapStaleReasonIdle)
+		if !e.UpdatedAt.Equal(lastAt) {
+			t.Fatalf("updated_at = %v, want the newest audit entry %v", e.UpdatedAt, lastAt)
+		}
+	})
+	t.Run("audit entry 1 day old", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		now := f.overlapClassPin()
+		self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+		other := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+		f.overlapClassAge(other, now.Add(-overlapClassOld))
+		f.overlapClassSeedAudit(other.ID, "stage_transition", 2, now.Add(-24*time.Hour))
+		overlapClassEntry(t, f.compute(t, self), other.ID, overlapClassCode, overlapPRStateNone, "")
+	})
+}
+
+func TestScopeOverlap_IdleCountsStageTimestamps(t *testing.T) {
+	t.Run("stage UpdatedAt 1 day old", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		now := f.overlapClassPin()
+		self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+		other := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+		f.overlapClassAge(other, now.Add(-overlapClassOld))
+		recent := now.Add(-24 * time.Hour)
+		f.overlapClassStages(other.ID)[0].UpdatedAt = recent
+		e := overlapClassEntry(t, f.compute(t, self), other.ID, overlapClassCode, overlapPRStateNone, "")
+		if !e.UpdatedAt.Equal(recent) {
+			t.Fatalf("updated_at = %v, want the stage UpdatedAt %v", e.UpdatedAt, recent)
+		}
+	})
+	t.Run("stage CreatedAt 1 day old", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		now := f.overlapClassPin()
+		self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+		other := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+		f.overlapClassAge(other, now.Add(-overlapClassOld))
+		f.overlapClassStages(other.ID)[0].CreatedAt = now.Add(-24 * time.Hour)
+		overlapClassEntry(t, f.compute(t, self), other.ID, overlapClassCode, overlapPRStateNone, "")
+	})
+}
+
+func TestScopeOverlap_IdleUndecidedOnStageReadFailure(t *testing.T) {
+	f := newOverlapFixture(t)
+	now := f.overlapClassPin()
+	self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+	other := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+	f.overlapClassAge(other, now.Add(-overlapClassOld))
+	f.rr.failStagesRun, f.rr.failStagesCall = other.ID, 2
+	e := overlapClassEntry(t, f.compute(t, self), other.ID, overlapClassCode, overlapPRStateNone, "")
+	if e.Stage != "" {
+		t.Fatalf("stage = %q, want empty on a stage read failure", e.Stage)
+	}
+}
+
+func TestScopeOverlap_IdleUndecidedOnPRReadFailure(t *testing.T) {
+	f := newOverlapFixture(t)
+	now := f.overlapClassPin()
+	self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+	other := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+	f.overlapClassAge(other, now.Add(-overlapClassOld))
+	f.au.listByCategoryErrCategory = CategoryPRMerged
+	overlapClassEntry(t, f.compute(t, self), other.ID, overlapClassCode, overlapPRStateUnknown, "")
+}
+
+func TestScopeOverlap_IdleUndecidedOnAuditReadFailure(t *testing.T) {
+	f := newOverlapFixture(t)
+	now := f.overlapClassPin()
+	self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+	other := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+	old := now.Add(-overlapClassOld)
+	f.overlapClassAge(other, old)
+	f.oa.failLast = other.ID
+	e := overlapClassEntry(t, f.compute(t, self), other.ID, overlapClassCode, overlapPRStateNone, "")
+	if !e.UpdatedAt.Equal(old) {
+		t.Fatalf("updated_at = %v, want %v from the run and stages", e.UpdatedAt, old)
+	}
+}
+
+func TestScopeOverlap_LastForRunNilEntry(t *testing.T) {
+	t.Run("fresh run", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+		other := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+		f.oa.nilLast = other.ID
+		stamp := time.Now().UTC().Add(-time.Minute)
+		f.overlapClassAge(other, stamp)
+		e := overlapClassEntry(t, f.compute(t, self), other.ID, overlapClassCode, overlapPRStateNone, "")
+		if !e.UpdatedAt.Equal(stamp) {
+			t.Fatalf("updated_at = %v, want %v", e.UpdatedAt, stamp)
+		}
+	})
+	t.Run("every timestamp zero", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+		other := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+		f.oa.nilLast = other.ID
+		f.overlapClassAge(other, time.Time{})
+		got := f.compute(t, self)
+		e := overlapClassEntry(t, got, other.ID, overlapClassCode, overlapPRStateNone, "")
+		if !e.UpdatedAt.IsZero() {
+			t.Fatalf("updated_at = %v, want zero", e.UpdatedAt)
+		}
+		raw, _ := json.Marshal(got)
+		if bytes.Contains(raw, []byte(`"updated_at"`)) {
+			t.Fatalf("a zero updated_at must be absent on the wire: %s", raw)
+		}
+	})
+}
+
+func TestScopeOverlap_AwaitingChildrenNeverIdle(t *testing.T) {
+	f := newOverlapFixture(t)
+	now := f.overlapClassPin()
+	self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+	other := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+	f.rr.seedStage(other.ID, 1, run.StageStateAwaitingChildren)
+	f.overlapClassAge(other, now.Add(-overlapClassOld))
+	overlapClassEntry(t, f.compute(t, self), other.ID, overlapClassCode, overlapPRStateNone, "")
+}
+
+func TestScopeOverlap_DispatchedOrRunningNeverIdle(t *testing.T) {
+	for _, state := range []run.StageState{run.StageStateDispatched, run.StageStateRunning} {
+		t.Run(string(state), func(t *testing.T) {
+			f := newOverlapFixture(t)
+			now := f.overlapClassPin()
+			self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+			other := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+			f.rr.seedStage(other.ID, 1, state)
+			f.overlapClassAge(other, now.Add(-overlapClassOld))
+			overlapClassEntry(t, f.compute(t, self), other.ID, overlapClassCode, overlapPRStateNone, "")
+		})
+	}
+}
+
+func TestScopeOverlap_StaleAfterConfigOverride(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		staleAfter time.Duration
+		class      string
+		reason     string
+	}{
+		{"1h threshold", time.Hour, overlapClassStale, overlapStaleReasonIdle},
+		{"default threshold", 0, overlapClassCode, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOverlapFixture(t)
+			f.s.cfg.ScopeOverlapStaleAfter = tc.staleAfter
+			now := f.overlapClassPin()
+			self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+			other := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+			f.overlapClassAge(other, now.Add(-2*time.Hour))
+			overlapClassEntry(t, f.compute(t, self), other.ID, tc.class, overlapPRStateNone, tc.reason)
+		})
+	}
+}
+
+// TestScopeOverlap_DocsOnlyCarriesStaleReason pins approval condition 6:
+// docs_only outranks stale but the entry keeps its stale_reason.
+func TestScopeOverlap_DocsOnlyCarriesStaleReason(t *testing.T) {
+	f := newOverlapFixture(t)
+	self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("docs/guide.md", "x.go"))
+	other := f.seedPlannedRun(t, run.StateRunning, overlapPlan("docs/guide.md"))
+	overlapClassWithPR(other)
+	f.overlapClassSeedAudit(other.ID, CategoryPRMerged, 3, time.Now().UTC())
+	got := f.compute(t, self)
+	overlapClassEntry(t, got, other.ID, overlapClassDocsOnly, overlapPRStateMerged, overlapStaleReasonPRMerged)
+	raw, _ := json.Marshal(got)
+	if !bytes.Contains(raw, []byte(`"class":"docs_only"`)) || !bytes.Contains(raw, []byte(`"stale_reason":"pr_merged"`)) {
+		t.Fatalf("wire payload lacks docs_only + stale_reason: %s", raw)
+	}
+}
+
+func TestScopeOverlap_OrderCodeFirst(t *testing.T) {
+	f := newOverlapFixture(t)
+	self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("code.go", "docs/x.md"))
+	docs := f.seedPlannedRun(t, run.StateRunning, overlapPlan("docs/x.md"))
+	stale := f.seedPlannedRun(t, run.StateRunning, overlapPlan("code.go"))
+	code := f.seedPlannedRun(t, run.StateRunning, overlapPlan("code.go"))
+	for r, ref := range map[*run.Run]string{docs: "issue:a-docs", stale: "issue:b-stale", code: "issue:c-code"} {
+		r.TriggerRef = &ref
+	}
+	overlapClassWithPR(stale)
+	f.overlapClassSeedAudit(stale.ID, CategoryPRMerged, 3, time.Now().UTC())
+	got := f.compute(t, self)
+	var order []string
+	for _, e := range got.Overlaps {
+		order = append(order, e.Class)
+	}
+	if want := "code,stale,docs_only"; strings.Join(order, ",") != want {
+		t.Fatalf("class order = %v, want %s", order, want)
+	}
+	if got.Overlaps[0].RunID != code.ID.String() {
+		t.Fatalf("first entry = %s, want the code run %s", got.Overlaps[0].RunID, code.ID)
+	}
+}
+
+func TestScopeOverlap_ClassFieldsOnEveryEntry(t *testing.T) {
+	f := newOverlapFixture(t)
+	self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go", "docs/x.md"))
+	f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+	f.seedPlannedRun(t, run.StatePending, overlapPlan("docs/x.md"))
+	got := f.compute(t, self)
+	if len(got.Overlaps) != 2 {
+		t.Fatalf("overlaps = %+v, want 2", got.Overlaps)
+	}
+	for _, e := range got.Overlaps {
+		if e.Class == "" || e.PRState == "" || e.UpdatedAt.IsZero() {
+			t.Fatalf("entry %s class/pr_state/updated_at = %q/%q/%v, want all set", e.RunID, e.Class, e.PRState, e.UpdatedAt)
+		}
+	}
+}
+
+// TestScopeOverlap_ClosedUndecidedOnStageReadFailure: a pr_closed verdict
+// depends on the stage read (approval condition 1), so a fresh closed run
+// whose stage read fails stays code.
+func TestScopeOverlap_ClosedUndecidedOnStageReadFailure(t *testing.T) {
+	f := newOverlapFixture(t)
+	now := f.overlapClassPin()
+	self := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+	other := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+	f.overlapClassAge(other, now.Add(-2*time.Hour))
+	f.overlapClassSeedAudit(other.ID, CategoryPRClosedWithoutMerge, 5, now.Add(-time.Hour))
+	f.rr.failStagesRun, f.rr.failStagesCall = other.ID, 2
+	overlapClassEntry(t, f.compute(t, self), other.ID, overlapClassCode, overlapPRStateClosed, "")
 }

@@ -1,0 +1,14 @@
+id: scenario:issue-5584/overlap-entries-carry-class-and-staleness
+statement: GET /v0/runs/{run_id}/scope-overlap returns 200, and every overlaps[] entry carries class (code, docs_only or stale), pr_state and updated_at; a stale entry also carries stale_reason.
+verify_hint: 'HTTP: GET /v0/runs/{run_id}/scope-overlap with an operator token on a run that shares a path with another live run; read the overlaps[] fields. Also decided by TestScopeOverlap_ClassFieldsOnEveryEntry.'
+steps: 'Live: seeded plan-gate-parked twice and minted an fhm_ token. GET /v0/runs/{run}/scope-overlap -> 403 run_token_forbidden (401 with no bearer); no operator token is mintable. Posture B: in the sanctioned checkout, cd backend && go test ./internal/server/ -count=1 -run ''TestScopeOverlap|TestShipPlan_RecordsScopeOverlap|TestRecordPlanScopeOverlap|TestHandleGetRunScopeOverlap|TestGateView_CarriesScopeOverlap|TestOpenAPI_ScopeOverlap|TestCurrentOverlapStage'' -v.'
+assertions:
+    expected: 200 with class, pr_state and updated_at on every entry; stale_reason on stale entries
+    observed_at_record: 49/49 PASS, including TestScopeOverlap_ClassFieldsOnEveryEntry, TestHandleGetRunScopeOverlap and TestScopeOverlap_DocsOnlyCarriesStaleReason.
+    repro_handle: cd backend && go test ./internal/server/ -run 'TestScopeOverlap_ClassFieldsOnEveryEntry|TestHandleGetRunScopeOverlap' -v
+origin:
+    issue: 5584
+    pr: 5813
+    run_id: d31fd1e6-3171-4086-a249-b4f8df502807
+    head_sha: 1bd9f6f3e8b08665c6fffbadb7972cf4f0842b5e
+    recorded_at: 2026-11-30T15:45:43Z

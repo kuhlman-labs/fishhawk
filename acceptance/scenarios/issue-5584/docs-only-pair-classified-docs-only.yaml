@@ -1,0 +1,14 @@
+id: scenario:issue-5584/docs-only-pair-classified-docs-only
+statement: When every path two live runs share is under docs/ or ends in .md, the entry is class docs_only on GET /v0/runs/{run_id}/scope-overlap and on the gate view's scope_overlap block.
+verify_hint: 'HTTP: GET /v0/runs/{run_id}/scope-overlap and GET /v0/runs/{run_id}/gate-view for a run whose only shared path is a docs/ markdown file; decided by TestScopeOverlap_ClassDocsOnly and TestE2E_ScopeOverlap_ClassesAndHold.'
+steps: 'Live: the scope-overlap read is refused 403 for the run-bound token. Posture B: the same server test run in the sanctioned checkout.'
+assertions:
+    expected: a shared path that is only docs/ or *.md -> class docs_only on the read and on the gate view
+    observed_at_record: TestScopeOverlap_ClassDocsOnly, TestScopeOverlap_ClassDocsOnly_PredicateReuse and TestGateView_CarriesScopeOverlap PASS. The e2e needs Postgres and was not run.
+    repro_handle: go test ./internal/server/ -run 'TestScopeOverlap_ClassDocsOnly|TestGateView_CarriesScopeOverlap' -v
+origin:
+    issue: 5584
+    pr: 5813
+    run_id: d31fd1e6-3171-4086-a249-b4f8df502807
+    head_sha: 1bd9f6f3e8b08665c6fffbadb7972cf4f0842b5e
+    recorded_at: 2026-11-30T15:45:43Z

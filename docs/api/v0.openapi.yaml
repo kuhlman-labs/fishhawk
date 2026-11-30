@@ -4087,7 +4087,9 @@ components:
         run's own decomposition/recovery lineage is excluded. Advisory: nothing
         refuses on it. Live — recomputed on every read; the
         `plan_scope_overlap` audit row is the snapshot the plan saw when it
-        settled.
+        settled. Every entry is classified (#5584): `code`, `docs_only` or
+        `stale`; fishhawk_get_plan's `scope_overlap_hold` counts only `code`
+        entries. The candidate set itself is unchanged and nothing is settled.
       required: [run_id, self_scope_resolved, overlaps, scanned_runs, unscoped_runs, truncated]
       properties:
         run_id:
@@ -4097,7 +4099,7 @@ components:
           description: False when this run's own effective scope did not resolve (no plan yet, or a read failed); no other run is listed and `overlaps` is empty.
         overlaps:
           type: array
-          description: Sorted by `issue_ref` then `run_id`; an empty array (never null) when nothing overlaps.
+          description: Sorted by `class` (`code` first, then `stale`, then `docs_only`), then `issue_ref`, then `run_id`; an empty array (never null) when nothing overlaps. The idle threshold behind `stale_reason` `idle` defaults to 7 days.
           items: { $ref: '#/components/schemas/ScopeOverlapRun' }
         scanned_runs:
           type: integer
@@ -4111,7 +4113,7 @@ components:
 
     ScopeOverlapRun:
       type: object
-      required: [run_id, paths]
+      required: [run_id, paths, class, pr_state]
       properties:
         run_id:
           $ref: '#/components/schemas/UUID'
@@ -4132,6 +4134,44 @@ components:
           type: array
           description: The shared exact paths, sorted.
           items: { type: string }
+        class:
+          type: string
+          enum: [code, docs_only, stale]
+          description: |
+            `docs_only` when every shared path is `docs/**` or `*.md` (the merge
+            overlap guard's case-sensitive predicate, so root `*.md` files such
+            as `AGENTS.md` and all of `docs/spec`, `docs/api` and `docs/review`
+            qualify; `.mdx`, `.markdown` and `.rst` outside `docs/` do not);
+            else `stale` when `stale_reason` is set; else `code`. Only `code`
+            entries count as live work. An entry is stale only on positive
+            evidence: positive merged evidence (`pr_merged`,
+            `parent_pr_merged`) is authoritative, and any failed read another
+            verdict depends on keeps the entry `code`.
+        updated_at:
+          type: string
+          format: date-time
+          description: The run's last activity — the newest of the run's, every stage's and the last audit entry's timestamps. Absent only when no timestamp was readable.
+        pr_state:
+          type: string
+          enum: [open, merged, closed, none, unknown]
+          description: |
+            The run's PR evidence from its audit chain: `merged` on a
+            `pr_merged`, `post_merge_observed` or `merge_observation_recorded`
+            row; `closed` on a `pr_closed_without_merge` row with no newer
+            `run_revived_on_reopen` or `run_revive_on_reopen_refused` row;
+            else `open` when the run records a PR URL, else `none`. A CI-retry
+            child (`retry_attempt` = its parent's + 1) takes its parent's
+            `merged` or `closed` state (one hop). `unknown` when a PR-category
+            read failed.
+        stale_reason:
+          type: string
+          enum: [pr_merged, pr_closed, parent_pr_merged, parent_pr_closed, idle]
+          description: |
+            Absent when no stale evidence exists; may accompany class
+            `docs_only`. `pr_closed` / `parent_pr_closed` need no stage
+            activity newer than the close. `idle` needs every read to succeed,
+            no stage at `awaiting_children`, `dispatched` or `running`, and no
+            activity within the idle threshold (default 7 days).
 
     MergeQueue:
       type: object

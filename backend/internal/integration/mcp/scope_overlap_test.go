@@ -45,19 +45,41 @@ workflows:
 // would, independently of the mcpserver mirror: a tag drift between the
 // server's scopeOverlapPayload and the client mirror drops a field here.
 type e2eScopeOverlap struct {
-	RunID             string `json:"run_id"`
-	SelfScopeResolved bool   `json:"self_scope_resolved"`
-	Overlaps          []struct {
-		RunID          string   `json:"run_id"`
-		IssueRef       string   `json:"issue_ref"`
-		DecomposedFrom string   `json:"decomposed_from"`
-		Stage          string   `json:"stage"`
-		StageState     string   `json:"stage_state"`
-		Paths          []string `json:"paths"`
-	} `json:"overlaps"`
-	ScannedRuns  int  `json:"scanned_runs"`
-	UnscopedRuns int  `json:"unscoped_runs"`
-	Truncated    bool `json:"truncated"`
+	RunID             string                 `json:"run_id"`
+	SelfScopeResolved bool                   `json:"self_scope_resolved"`
+	Overlaps          []e2eScopeOverlapEntry `json:"overlaps"`
+	ScannedRuns       int                    `json:"scanned_runs"`
+	UnscopedRuns      int                    `json:"unscoped_runs"`
+	Truncated         bool                   `json:"truncated"`
+}
+
+// e2eScopeOverlapEntry is one overlaps[] entry, including the #5584
+// classification keys.
+type e2eScopeOverlapEntry struct {
+	RunID          string   `json:"run_id"`
+	IssueRef       string   `json:"issue_ref"`
+	DecomposedFrom string   `json:"decomposed_from"`
+	Stage          string   `json:"stage"`
+	StageState     string   `json:"stage_state"`
+	Paths          []string `json:"paths"`
+	Class          string   `json:"class"`
+	UpdatedAt      string   `json:"updated_at"`
+	PRState        string   `json:"pr_state"`
+	StaleReason    string   `json:"stale_reason"`
+}
+
+// withoutUpdatedAt returns a copy of o with every entry's updated_at blanked,
+// so two reads compare equal even when a write lands between them.
+func (o *e2eScopeOverlap) withoutUpdatedAt() *e2eScopeOverlap {
+	if o == nil {
+		return nil
+	}
+	cp := *o
+	cp.Overlaps = append([]e2eScopeOverlapEntry(nil), o.Overlaps...)
+	for i := range cp.Overlaps {
+		cp.Overlaps[i].UpdatedAt = ""
+	}
+	return &cp
 }
 
 // overlapPaths maps each reported run id to its shared paths.
@@ -275,7 +297,7 @@ func TestE2E_ScopeOverlap_ShipToMCPSurfaces(t *testing.T) {
 		} `json:"gate_view"`
 	}
 	decodeStructured(t, gvRes, &gv)
-	if !reflect.DeepEqual(gv.GateView.ScopeOverlap, aOv) {
+	if !reflect.DeepEqual(gv.GateView.ScopeOverlap.withoutUpdatedAt(), aOv.withoutUpdatedAt()) {
 		t.Errorf("gate-view scope_overlap = %+v, want the same block fishhawk_get_plan reported %+v", gv.GateView.ScopeOverlap, aOv)
 	}
 
@@ -312,5 +334,261 @@ func TestE2E_ScopeOverlap_ShipToMCPSurfaces(t *testing.T) {
 		if strings.Contains(string(bgvRaw), leak) {
 			t.Errorf("run-bound fishhawk_get_gate_view leaks %q", leak)
 		}
+	}
+}
+
+// TestE2E_ScopeOverlap_ClassesAndHold is the #5584 cross-layer test: real
+// signed plans shipped through handleShipPlan into Postgres, PR evidence
+// appended through the real audit repo, a CI-retry child minted with real
+// CreateRunParams, and the classification read back through the REAL
+// fishhawk-mcp binary's fishhawk_get_plan and fishhawk_get_gate_view, plus the
+// subject's plan_scope_overlap row.
+//
+// Fixture (repo acme/overlap-class; every run but S is past its plan stage, so
+// none takes the run_id tie-break and any entry that holds lands in the hold):
+// L[code.go] live code run; M[code.go] own PR merged; P[code.go] PR merged and
+// terminal, with CI-retry child K (RetryAttempt P+1, no plan of its own, scope
+// resolved through P's plan); D[docs/guide.md]. Subject S[code.go,
+// docs/guide.md] ships last. Expected from S: L code/none, M stale/pr_merged,
+// K stale/parent_pr_merged, D docs_only; L first and D last; the hold names L
+// only. COUNTERFACTUAL (the issue's done-means): replacing the server's
+// `if mergeOverlapPathsDocsOnly(paths) {` with `if false {` classifies D code,
+// so it lands in the hold and the "hold must not name D" assertion goes RED.
+func TestE2E_ScopeOverlap_ClassesAndHold(t *testing.T) {
+	t.Parallel()
+	fx := newFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	auditRepo := audit.NewPostgresRepository(fx.pool)
+	signingRepo := signing.NewPostgresRepository(fx.pool)
+	srv := server.New(server.Config{
+		Addr:               "127.0.0.1:0",
+		RunRepo:            fx.runRepo,
+		AuditRepo:          auditRepo,
+		SigningRepo:        signingRepo,
+		ArtifactRepo:       artifact.NewPostgresRepository(fx.pool),
+		ApprovalRepo:       approval.NewPostgresRepository(fx.pool),
+		ConcernRepo:        concern.NewPostgresRepository(fx.pool),
+		ScopeAmendmentRepo: scopeamendment.NewPostgresRepository(fx.pool),
+		MCPTokenRepo:       fx.mcpTokenRepo,
+		APITokenRepo:       fx.apitokenRepo,
+		GitHub:             githubclient.New(nil),
+	})
+	httpSrv := httptest.NewServer(srv.Handler())
+	t.Cleanup(httpSrv.Close)
+
+	const repo = "acme/overlap-class"
+	newRun := func(n string) *overlapRun {
+		t.Helper()
+		ref := repo + "#" + n
+		row, err := fx.runRepo.CreateRun(ctx, runpkg.CreateRunParams{
+			Repo: repo, WorkflowID: "feature_change", WorkflowSHA: "deadbeef",
+			TriggerSource: runpkg.TriggerCLI, TriggerRef: &ref, WorkflowSpec: scopeOverlapWorkflowSpec,
+		})
+		if err != nil {
+			t.Fatalf("CreateRun %s: %v", n, err)
+		}
+		issued, err := signingRepo.Issue(ctx, row.ID, time.Hour)
+		if err != nil {
+			t.Fatalf("Issue signing key %s: %v", n, err)
+		}
+		st, err := fx.runRepo.CreateStage(ctx, runpkg.CreateStageParams{
+			RunID: row.ID, Sequence: 1, Type: runpkg.StageTypePlan, ExecutorKind: runpkg.ExecutorAgent,
+			ExecutorRef: "fishhawk/runner@v1", RequiresApproval: true,
+		})
+		if err != nil {
+			t.Fatalf("CreateStage(plan) %s: %v", n, err)
+		}
+		walkToRunning(t, ctx, fx, st.ID)
+		return &overlapRun{row: row, stage: st, priv: issued.PrivateKey, ref: ref}
+	}
+	ship := func(r *overlapRun, files ...string) {
+		t.Helper()
+		resp := shipPlanSigned(t, ctx, httpSrv.URL, r.row.ID, r.stage.ID, r.priv, regressionPlanJSON("plan "+r.ref, files))
+		_ = resp.Body.Close()
+		if resp.StatusCode != 201 {
+			t.Fatalf("ship plan for %s status = %d, want 201", r.ref, resp.StatusCode)
+		}
+	}
+	// pastPlan approves the run's plan stage and adds a pending implement
+	// stage, so the run's current stage is implement/pending.
+	pastPlan := func(r *overlapRun) {
+		t.Helper()
+		if _, err := fx.runRepo.TransitionStage(ctx, r.stage.ID, runpkg.StageStateSucceeded, nil); err != nil {
+			t.Fatalf("approve plan stage of %s: %v", r.ref, err)
+		}
+		if _, err := fx.runRepo.CreateStage(ctx, runpkg.CreateStageParams{
+			RunID: r.row.ID, Sequence: 2, Type: runpkg.StageTypeImplement, ExecutorKind: runpkg.ExecutorAgent,
+			ExecutorRef: "fishhawk/runner@v1",
+		}); err != nil {
+			t.Fatalf("CreateStage(implement) %s: %v", r.ref, err)
+		}
+	}
+	prMerged := func(r *overlapRun) {
+		t.Helper()
+		if _, err := fx.runRepo.SetRunPullRequestURL(ctx, r.row.ID, "https://github.com/"+repo+"/pull/"+r.ref[len(repo)+1:]); err != nil {
+			t.Fatalf("SetRunPullRequestURL %s: %v", r.ref, err)
+		}
+		if _, err := auditRepo.AppendChained(ctx, audit.ChainAppendParams{
+			RunID: r.row.ID, Timestamp: time.Now().UTC(), Category: server.CategoryPRMerged, Payload: json.RawMessage(`{}`),
+		}); err != nil {
+			t.Fatalf("append pr_merged %s: %v", r.ref, err)
+		}
+	}
+
+	l := newRun("1")
+	ship(l, "code.go")
+	pastPlan(l)
+
+	m := newRun("2")
+	ship(m, "code.go")
+	pastPlan(m)
+	prMerged(m)
+
+	// P merged and went terminal; its CI-retry child K re-executes P's plan.
+	p := newRun("3")
+	ship(p, "code.go")
+	pastPlan(p)
+	prMerged(p)
+	for _, to := range []runpkg.State{runpkg.StateRunning, runpkg.StateSucceeded} {
+		if _, err := fx.runRepo.TransitionRun(ctx, p.row.ID, to); err != nil {
+			t.Fatalf("transition P to %s: %v", to, err)
+		}
+	}
+	pRow, err := fx.runRepo.GetRun(ctx, p.row.ID)
+	if err != nil {
+		t.Fatalf("GetRun P: %v", err)
+	}
+	kRef := p.ref
+	k, err := fx.runRepo.CreateRun(ctx, runpkg.CreateRunParams{
+		Repo: repo, WorkflowID: "feature_change", WorkflowSHA: "deadbeef",
+		TriggerSource: runpkg.TriggerCLI, TriggerRef: &kRef, WorkflowSpec: scopeOverlapWorkflowSpec,
+		ParentRunID: &pRow.ID, RetryAttempt: pRow.RetryAttempt + 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateRun K: %v", err)
+	}
+	if _, err := fx.runRepo.CreateStage(ctx, runpkg.CreateStageParams{
+		RunID: k.ID, Sequence: 1, Type: runpkg.StageTypeImplement, ExecutorKind: runpkg.ExecutorAgent,
+		ExecutorRef: "fishhawk/runner@v1",
+	}); err != nil {
+		t.Fatalf("CreateStage(implement) K: %v", err)
+	}
+
+	d := newRun("5")
+	ship(d, "docs/guide.md")
+	pastPlan(d)
+
+	s := newRun("6")
+	ship(s, "code.go", "docs/guide.md")
+	sPlan, err := fx.runRepo.GetStage(ctx, s.stage.ID)
+	if err != nil {
+		t.Fatalf("GetStage S plan: %v", err)
+	}
+	if sPlan.State != runpkg.StageStateAwaitingApproval {
+		t.Fatalf("S plan stage = %s, want awaiting_approval (the hold is computed only there)", sPlan.State)
+	}
+
+	session := connectMCPClient(t, ctx, fx.mcpBinary, fx.operatorTok, httpSrv.URL)
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "fishhawk_get_plan", Arguments: map[string]any{"run_id": s.row.ID.String()},
+	})
+	if err != nil {
+		t.Fatalf("CallTool fishhawk_get_plan S: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("fishhawk_get_plan S returned error: %s", toolContentString(t, res))
+	}
+	var out struct {
+		Status           string           `json:"status"`
+		ScopeOverlap     *e2eScopeOverlap `json:"scope_overlap"`
+		ScopeOverlapHold string           `json:"scope_overlap_hold"`
+	}
+	decodeStructured(t, res, &out)
+	if out.Status != "available" || out.ScopeOverlap == nil {
+		t.Fatalf("fishhawk_get_plan S = status %q scope_overlap %+v, want an available plan with a block", out.Status, out.ScopeOverlap)
+	}
+
+	type wantEntry struct{ class, prState, staleReason string }
+	want := map[string]wantEntry{
+		l.row.ID.String(): {"code", "none", ""},
+		m.row.ID.String(): {"stale", "merged", "pr_merged"},
+		k.ID.String():     {"stale", "merged", "parent_pr_merged"},
+		d.row.ID.String(): {"docs_only", "none", ""},
+	}
+	got := map[string]wantEntry{}
+	for _, e := range out.ScopeOverlap.Overlaps {
+		got[e.RunID] = wantEntry{e.Class, e.PRState, e.StaleReason}
+		if _, err := time.Parse(time.RFC3339Nano, e.UpdatedAt); err != nil {
+			t.Errorf("entry %s updated_at = %q, want an RFC 3339 time: %v", e.RunID, e.UpdatedAt, err)
+		}
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("S classified overlaps = %v, want %v (L=%s M=%s K=%s D=%s)", got, want, l.row.ID, m.row.ID, k.ID, d.row.ID)
+	}
+	if n := len(out.ScopeOverlap.Overlaps); n != 4 {
+		t.Fatalf("S overlaps = %d entries, want 4", n)
+	}
+	if first, last := out.ScopeOverlap.Overlaps[0].RunID, out.ScopeOverlap.Overlaps[3].RunID; first != l.row.ID.String() || last != d.row.ID.String() {
+		t.Errorf("S overlap order: first %s last %s, want code L %s first and docs_only D %s last", first, last, l.row.ID, d.row.ID)
+	}
+
+	if !strings.Contains(out.ScopeOverlapHold, l.row.ID.String()) || !strings.Contains(out.ScopeOverlapHold, "Hold: 1 live run(s)") {
+		t.Errorf("scope_overlap_hold must hold for code run L %s alone; got %q", l.row.ID, out.ScopeOverlapHold)
+	}
+	for name, id := range map[string]string{"M (stale)": m.row.ID.String(), "K (stale)": k.ID.String(), "D (docs_only)": d.row.ID.String()} {
+		if strings.Contains(out.ScopeOverlapHold, id) {
+			t.Errorf("scope_overlap_hold must not name %s %s; got %q", name, id, out.ScopeOverlapHold)
+		}
+	}
+
+	classesOf := func(ov *e2eScopeOverlap) map[string]wantEntry {
+		byID := map[string]wantEntry{}
+		if ov != nil {
+			for _, e := range ov.Overlaps {
+				byID[e.RunID] = wantEntry{e.Class, e.PRState, e.StaleReason}
+			}
+		}
+		return byID
+	}
+
+	// The plan-gate snapshot carries the same classes.
+	rows, err := auditRepo.ListForRunByCategory(ctx, s.row.ID, "plan_scope_overlap")
+	if err != nil {
+		t.Fatalf("list plan_scope_overlap: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("S plan_scope_overlap rows = %d, want exactly 1", len(rows))
+	}
+	var snap e2eScopeOverlap
+	if err := json.Unmarshal(rows[0].Payload, &snap); err != nil {
+		t.Fatalf("decode plan_scope_overlap payload: %v", err)
+	}
+	if got := classesOf(&snap); !reflect.DeepEqual(got, want) {
+		t.Errorf("S plan_scope_overlap classes = %v, want %v", got, want)
+	}
+
+	// The gate view carries the same block.
+	gvRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "fishhawk_get_gate_view", Arguments: map[string]any{"run_id": s.row.ID.String()},
+	})
+	if err != nil {
+		t.Fatalf("CallTool fishhawk_get_gate_view S: %v", err)
+	}
+	if gvRes.IsError {
+		t.Fatalf("fishhawk_get_gate_view S returned error: %s", toolContentString(t, gvRes))
+	}
+	var gv struct {
+		GateView struct {
+			ScopeOverlap *e2eScopeOverlap `json:"scope_overlap"`
+		} `json:"gate_view"`
+	}
+	decodeStructured(t, gvRes, &gv)
+	if got := classesOf(gv.GateView.ScopeOverlap); !reflect.DeepEqual(got, want) {
+		t.Errorf("S gate-view classes = %v, want %v", got, want)
+	}
+	if !reflect.DeepEqual(gv.GateView.ScopeOverlap.withoutUpdatedAt(), out.ScopeOverlap.withoutUpdatedAt()) {
+		t.Errorf("gate-view scope_overlap = %+v, want the block fishhawk_get_plan reported %+v", gv.GateView.ScopeOverlap, out.ScopeOverlap)
 	}
 }
