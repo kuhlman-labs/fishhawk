@@ -18370,3 +18370,52 @@ func TestGetStagePrompt_RunContextVerifyRule_ConflictResolutionFailsClosed(t *te
 	s.Handler().ServeHTTP(w, req)
 	check("unsigned /prompt-render", w)
 }
+
+// TestPrompt_SupportsAmendmentPark_AdvertisedOnBothServePaths (#5412): the
+// BACKEND half of the amendment-park handshake is a BUILD capability, served as
+// supports_amendment_park:true on the signed /prompt dispatch AND the unsigned
+// /prompt-render preview of an implement stage. Counterfactual: drop the
+// assignment on either path; that path's key is absent.
+func TestPrompt_SupportsAmendmentPark_AdvertisedOnBothServePaths(t *testing.T) {
+	s, runID, stageID, priv := exemptPromptFixture(t, nil, func(uuid.UUID) audit.Repository { return &exemptAuditFake{} })
+	for name, w := range map[string]*httptest.ResponseRecorder{
+		"/prompt":        promptRequest(t, s, runID, stageID, priv, ""),
+		"/prompt-render": promptRenderRequest(t, s, stageID),
+	} {
+		keys := exemptBodyKeys(t, w, name)
+		if raw, ok := keys["supports_amendment_park"]; !ok || string(raw) != "true" {
+			t.Errorf("%s: supports_amendment_park = %s (present %v), want true", name, raw, ok)
+		}
+	}
+}
+
+// TestPrompt_AmendmentParkResumed_InvalidatesStaleExemption (#5412, approval
+// condition 8): a park row carrying a held commit, run branch and base SHA, an
+// OLDER scope_completeness_exempted entry and then a NEWER
+// stage_amendment_park_resumed entry. The resume re-runs the agent from base,
+// so the prompt must carry no held-commit fields. The control (the same fixture
+// without the resumed entry) emits them, so the assertion discriminates the
+// invalidator. Counterfactual: drop CategoryStageAmendmentParkResumed from
+// scopeCompletenessDecisionInvalidatorCategories; the held-commit keys appear.
+func TestPrompt_AmendmentParkResumed_InvalidatesStaleExemption(t *testing.T) {
+	stageID := uuid.New() // placeholder; exemptPromptKeys rewrites StageID
+	park := exemptPark()  // HeldCommitSHA, RunBranch and BaseSHA all set
+	if park.HeldCommitSHA == "" || park.RunBranch == "" || park.BaseSHA == "" {
+		t.Fatal("fixture: the park must carry a held commit, run branch and base SHA")
+	}
+
+	keys := exemptPromptKeys(t, park, []*audit.Entry{
+		scopeDecisionEntry(stageID, CategoryScopeCompletenessParked, 1),
+		scopeDecisionEntry(stageID, CategoryScopeCompletenessExempted, 2),
+		scopeDecisionEntry(stageID, CategoryStageAmendmentParkResumed, 3), // NEWER
+	}, nil)
+	assertNoExemptKeys(t, keys, "an amendment-park resume that supersedes an earlier exempt on the same stage")
+
+	controlKeys := exemptPromptKeys(t, exemptPark(), []*audit.Entry{
+		scopeDecisionEntry(stageID, CategoryScopeCompletenessParked, 1),
+		scopeDecisionEntry(stageID, CategoryScopeCompletenessExempted, 2),
+	}, nil)
+	if _, ok := controlKeys["open_pr_from_held_commit"]; !ok {
+		t.Fatalf("control: the SAME fixture without the resumed entry must still emit the held-commit fields; got keys %v", controlKeys)
+	}
+}

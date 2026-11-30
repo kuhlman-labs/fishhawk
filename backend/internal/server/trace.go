@@ -438,6 +438,15 @@ func (s *Server) handleShipTrace(w http.ResponseWriter, r *http.Request) {
 			if reason == "" {
 				reason = "agent invocation failed (no reason supplied)"
 			}
+			// #5412: a runner-stamped agent_failure_category "C" (a
+			// scope-amendment wait-expired pass that could not park) fails the
+			// stage category C, retryable, for an empty or a non-empty diff
+			// alike. Every other value, including "", keeps today's category A.
+			if manifest.AgentFailureCategory == agentFailureCategoryC {
+				s.failStageCategoryC(r, runID, stageID, reason, body)
+				s.writeTraceAccepted(w, r, runID, stageID, variant, contentHash)
+				return
+			}
 			if _, err := run.FailStage(r.Context(), s.cfg.RunRepo, stageID, run.FailureA, reason); err != nil {
 				// #968: FailStage rejecting the transition means this is a
 				// duplicate/stale failure report (e.g. the stage was already
@@ -466,6 +475,18 @@ func (s *Server) handleShipTrace(w http.ResponseWriter, r *http.Request) {
 			s.writeTraceAccepted(w, r, runID, stageID, variant, contentHash)
 			return
 		}
+	}
+
+	// #5412: a park-bound implement stage's flagged trace is HELD at running.
+	// This sits ahead of the policy re-evaluation below (which would append
+	// policy rows and could fail the stage B) and of advanceStageAfterTrace
+	// (implement review, terminal transition). By here the trace is stored,
+	// trace_uploaded is chained and the raw-guarded cost, gate-isolation and
+	// budget block has run. An unreadable manifest or a non-implement stage
+	// falls through to today's paths.
+	if s.cfg.RunRepo != nil && s.holdTraceForAmendmentPark(r, runID, stageID, body) {
+		s.writeTraceAccepted(w, r, runID, stageID, variant, contentHash)
+		return
 	}
 
 	// #5535: decide bundle readability ONCE, from the bundle bytes alone,
@@ -524,6 +545,79 @@ func (s *Server) handleShipTrace(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.writeTraceAccepted(w, r, runID, stageID, variant, contentHash)
+}
+
+// agentFailureCategoryC is the signed manifest's agent_failure_category value
+// that fails an agent_failed stage category C instead of A (#5412).
+const agentFailureCategoryC = "C"
+
+// holdTraceForAmendmentPark is the #5412 trace hold arm. When the signed
+// manifest reads amendment_park_pending on an implement stage it reports true
+// and the caller answers 202 with nothing further: no policy re-evaluation, no
+// implement review, no transition past running and no runtime-observed emit,
+// so the runner's amendment_park report finds the stage running.
+//
+// The ONLY transition it makes is the liveness walk pending -> dispatched ->
+// running or dispatched -> running, and only while no stage_amendment_parked
+// entry exists for the stage's current attempt (approval condition 3). A
+// running stage (the normal path: the prompt fetch already flipped it), an
+// awaiting_scope_decision park, a resumed pending stage and every other state
+// are left untouched, so a redelivered flagged bundle never re-opens or moves a
+// parked or resumed stage. A manifest read error or a non-implement stage
+// reports false and the caller's existing paths run.
+func (s *Server) holdTraceForAmendmentPark(r *http.Request, runID, stageID uuid.UUID, body []byte) bool {
+	manifest, err := bundle.ExtractManifest(body)
+	if err != nil || !manifest.AmendmentParkPending {
+		return false
+	}
+	stage, err := s.cfg.RunRepo.GetStage(r.Context(), stageID)
+	if err != nil || stage == nil || stage.Type != run.StageTypeImplement {
+		return false
+	}
+	attrs := []slog.Attr{
+		slog.String("run_id", runID.String()),
+		slog.String("stage_id", stageID.String()),
+		slog.String("stage_state", string(stage.State)),
+	}
+	if stage.State == run.StageStatePending || stage.State == run.StageStateDispatched {
+		parked, perr := s.amendmentParkedForAttempt(r.Context(), runID, stage)
+		switch {
+		case perr != nil:
+			// Fail toward not moving the stage: the park report (or the
+			// held-stage backstop) settles it.
+			s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
+				"trace upload: read amendment park entries failed; holding the stage where it is",
+				append(attrs, slog.String("error", perr.Error()))...)
+		case parked:
+			// A resumed stage awaiting re-dispatch: a redelivered flagged
+			// bundle of the parked attempt must not move it.
+		default:
+			s.walkStageToRunningForPark(r, runID, stage)
+		}
+	}
+	s.cfg.Logger.LogAttrs(r.Context(), slog.LevelInfo, "trace_held_for_amendment_park", attrs...)
+	return true
+}
+
+// walkStageToRunningForPark brings a pending or dispatched implement stage to
+// running so the amendment_park CAS (running only) can win. Best-effort: a
+// failed step logs WARN and leaves the stage where it is.
+func (s *Server) walkStageToRunningForPark(r *http.Request, runID uuid.UUID, stage *run.Stage) {
+	steps := []run.StageState{run.StageStateRunning}
+	if stage.State == run.StageStatePending {
+		steps = []run.StageState{run.StageStateDispatched, run.StageStateRunning}
+	}
+	for _, to := range steps {
+		if _, err := s.cfg.RunRepo.TransitionStage(r.Context(), stage.ID, to, nil); err != nil {
+			s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
+				"trace upload: amendment park hold transition failed",
+				slog.String("run_id", runID.String()),
+				slog.String("stage_id", stage.ID.String()),
+				slog.String("to", string(to)),
+				slog.String("error", err.Error()))
+			return
+		}
+	}
 }
 
 // advanceStageAfterTrace walks the stage out of `dispatched`. The

@@ -7551,3 +7551,169 @@ func TestShipPullRequest_SendsRunnerCapabilities(t *testing.T) {
 		})
 	}
 }
+
+// amendParkFixtureBytes reads the shared amendment-park report fixture the
+// backend park handler tests POST (#5412).
+func amendParkFixtureBytes(t *testing.T) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "testdata", "wire", "amendment_park_report.json"))
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	return bytes.TrimSpace(raw)
+}
+
+// amendParkShip ships an OutcomeAmendmentPark report built from the fixture's
+// fields against a server answering status/body, and returns what the server
+// received, how many requests it served and the call's error.
+func amendParkShip(t *testing.T, answers []func(w http.ResponseWriter)) ([]byte, ed25519.PublicKey, string, int, error) {
+	t.Helper()
+	var fx struct {
+		PendingAmendmentIDs []string `json:"pending_amendment_ids"`
+		CheckpointRef       string   `json:"checkpoint_ref"`
+		CheckpointSHA       string   `json:"checkpoint_sha"`
+	}
+	if err := json.Unmarshal(amendParkFixtureBytes(t), &fx); err != nil {
+		t.Fatal(err)
+	}
+	var (
+		mu       sync.Mutex
+		received []byte
+		sig      string
+		hits     int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		received, _ = io.ReadAll(r.Body)
+		sig = r.Header.Get("X-Fishhawk-Signature")
+		answer := answers[min(hits, len(answers)-1)]
+		hits++
+		answer(w)
+	}))
+	t.Cleanup(srv.Close)
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	c := &Client{BaseURL: srv.URL, HTTP: srv.Client(), MaxRetries: 2, Backoff: time.Millisecond}
+	_, err := c.ShipPullRequest(context.Background(), ShipPullRequestArgs{
+		RunID:               "11111111-1111-4111-8111-111111111111",
+		StageID:             "22222222-2222-4222-8222-222222222222",
+		Outcome:             OutcomeAmendmentPark,
+		PrivateKey:          priv,
+		PendingAmendmentIDs: fx.PendingAmendmentIDs,
+		CheckpointRef:       fx.CheckpointRef,
+		CheckpointSHA:       fx.CheckpointSHA,
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	return received, pub, sig, hits, err
+}
+
+func amendParkAnswer(status int, body string) func(w http.ResponseWriter) {
+	return func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}
+}
+
+// TestShipPullRequest_AmendmentPark_MatchesWireFixture pins the runner's
+// amendment-park report bytes to the shared fixture the backend handler tests
+// POST (#5412), and proves the body is signed with the args key.
+func TestShipPullRequest_AmendmentPark_MatchesWireFixture(t *testing.T) {
+	got, pub, sig, hits, err := amendParkShip(t, []func(http.ResponseWriter){
+		amendParkAnswer(http.StatusOK, `{"stage_id":"s","outcome":"amendment_park","resumed":false}`),
+	})
+	if err != nil {
+		t.Fatalf("ShipPullRequest: %v", err)
+	}
+	if hits != 1 {
+		t.Fatalf("hits = %d, want 1", hits)
+	}
+	if want := amendParkFixtureBytes(t); !bytes.Equal(got, want) {
+		t.Fatalf("amendment-park body drifted from testdata/wire/amendment_park_report.json:\n got: %s\nwant: %s", got, want)
+	}
+	digest := sha256.Sum256(got)
+	rawSig, _ := hex.DecodeString(sig)
+	if !ed25519.Verify(pub, digest[:], rawSig) {
+		t.Fatal("amendment-park body is not signed with the args private key")
+	}
+
+	// The pin is fail-open: without it both checkpoint keys are omitted.
+	b, _ := json.Marshal(pullRequestAmendmentParkBody{Outcome: OutcomeAmendmentPark, PendingAmendmentIDs: []string{"a"}})
+	if want := `{"outcome":"amendment_park","pending_amendment_ids":["a"]}`; string(b) != want {
+		t.Fatalf("unpinned body = %s, want %s", b, want)
+	}
+}
+
+// TestShipPullRequest_AmendmentParkNotPending409_IsTypedSentinel: only a 409
+// whose error code is exactly amendment_park_not_pending maps to
+// ErrAmendmentParkNotPending (#5412). Every other 409 keeps the generic error,
+// even one whose message quotes the not-pending code, and no 409 is retried.
+func TestShipPullRequest_AmendmentParkNotPending409_IsTypedSentinel(t *testing.T) {
+	cases := []struct {
+		name     string
+		body     string
+		sentinel bool
+	}{
+		{"not_pending", `{"error":{"code":"amendment_park_not_pending","message":"nothing pending"}}`, true},
+		{"lost", `{"error":{"code":"amendment_park_lost","message":"lost"}}`, false},
+		{"ineligible", `{"error":{"code":"amendment_park_ineligible","message":"fix-up"}}`, false},
+		{"other_code_quoting_not_pending", `{"error":{"code":"amendment_park_lost","message":"not amendment_park_not_pending"}}`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, hits, err := amendParkShip(t, []func(http.ResponseWriter){amendParkAnswer(http.StatusConflict, tc.body)})
+			if err == nil {
+				t.Fatal("a 409 must be an error")
+			}
+			if got := errors.Is(err, ErrAmendmentParkNotPending); got != tc.sentinel {
+				t.Fatalf("errors.Is(err, ErrAmendmentParkNotPending) = %v, want %v (err: %v)", got, tc.sentinel, err)
+			}
+			if hits != 1 {
+				t.Fatalf("hits = %d, want 1: a 409 is not retried", hits)
+			}
+		})
+	}
+}
+
+// TestShipPullRequest_AmendmentPark_RetriesOn5xx: the park report rides the
+// existing backoff on a 5xx like every other outcome (#5412).
+func TestShipPullRequest_AmendmentPark_RetriesOn5xx(t *testing.T) {
+	_, _, _, hits, err := amendParkShip(t, []func(http.ResponseWriter){
+		amendParkAnswer(http.StatusServiceUnavailable, `{"error":{"code":"internal_error"}}`),
+		amendParkAnswer(http.StatusOK, `{"stage_id":"s","outcome":"amendment_park"}`),
+	})
+	if err != nil || hits != 2 {
+		t.Fatalf("err = %v, hits = %d; want nil after one retry", err, hits)
+	}
+}
+
+// TestFetchPrompt_DecodesSupportsAmendmentPark: the runner reads the backend's
+// supports_amendment_park capability bit (#5412), and an old backend that omits
+// it decodes false, which keeps today's path.
+func TestFetchPrompt_DecodesSupportsAmendmentPark(t *testing.T) {
+	for name, tc := range map[string]struct {
+		body string
+		want bool
+	}{
+		"advertised":  {`{"stage_id":"s","stage_type":"implement","prompt":"hi","supports_amendment_park":true}`, true},
+		"old_backend": {`{"stage_id":"s","stage_type":"implement","prompt":"hi"}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			_, priv, _ := ed25519.GenerateKey(nil)
+			c := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
+			got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{StageID: "s", PrivateKey: priv})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.SupportsAmendmentPark != tc.want {
+				t.Fatalf("SupportsAmendmentPark = %v, want %v", got.SupportsAmendmentPark, tc.want)
+			}
+		})
+	}
+}

@@ -197,7 +197,26 @@ var (
 	// 403 — the token is not run-bound, is cross-run, or lacks
 	// write:scope-amendments. Non-retryable; the caller falls open (#2748).
 	ErrScopeAmendmentForbidden = errors.New("upload: token may not request scope amendments for this run")
+	// ErrAmendmentParkNotPending is returned by ShipPullRequest for an
+	// OutcomeAmendmentPark report the backend refused 409 with the error code
+	// amendment_park_not_pending (#5412): every amendment the runner saw
+	// pending was decided between its detect fetch and the report, so there is
+	// nothing to park on. ONLY that code maps here; every other 409 (for
+	// example amendment_park_lost or amendment_park_ineligible) keeps the
+	// generic status error, so a caller can tell "decided meanwhile" from
+	// "refused".
+	ErrAmendmentParkNotPending = errors.New("upload: amendment park refused: no scope amendment is still pending")
 )
+
+// OutcomeAmendmentPark is the /pull-request outcome a park-bound implement
+// stage reports after its flagged trace upload (#5412). It MIRRORS the
+// backend's outcomeAmendmentPark (backend/internal/server/amendment_park.go).
+const OutcomeAmendmentPark = "amendment_park"
+
+// codeAmendmentParkNotPending is the backend's 409 error code for an
+// amendment park with no still-pending amendment (#5412). WIRE VALUE:
+// byte-identical to the backend's errCodeAmendmentParkNotPending.
+const codeAmendmentParkNotPending = "amendment_park_not_pending"
 
 // Client wraps a net/http.Client with a base URL. Construct via
 // New; tests can override HTTP and Backoff for determinism.
@@ -1167,6 +1186,18 @@ type FetchedPrompt struct {
 	// backend's promptResponse.SupportsReviewObligationResume
 	// (backend/internal/server/prompt.go).
 	SupportsReviewObligationResume bool `json:"supports_review_obligation_resume,omitempty"`
+	// SupportsAmendmentPark is the BACKEND half of the #5412 amendment-pending
+	// park handshake: the backend holds a trace whose signed manifest reads
+	// amendment_park_pending at running, accepts the /pull-request outcome
+	// amendment_park, and fails an agent_failure_category "C" manifest
+	// category C. The runner sets the manifest flag and sends the park report
+	// ONLY when this is true. An old backend omits the key and decodes false
+	// here, which keeps today's path; a tag drift fails the same safe way.
+	//
+	// CROSS-MODULE WIRE CONTRACT: the json tag MUST stay byte-identical to the
+	// backend's promptResponse.SupportsAmendmentPark
+	// (backend/internal/server/prompt.go).
+	SupportsAmendmentPark bool `json:"supports_amendment_park,omitempty"`
 	// EgressTargetHosts is the acceptance stage's full spec-declared
 	// egress.target_hosts list (E31.4 / #1532 grammar), served ONLY on
 	// acceptance-stage prompt responses (E31.7 / #1535). It is the
@@ -2681,6 +2712,16 @@ type ShipPullRequestArgs struct {
 	PRTitle string
 	PRBody  string
 
+	// PendingAmendmentIDs, CheckpointRef and CheckpointSHA carry the
+	// OutcomeAmendmentPark report (#5412): the scope-amendment ids the runner
+	// saw pending at agent-phase end (the backend re-derives the parked set from
+	// its own rows and records these only as reported_amendment_ids), and the
+	// fail-open checkpoint ref and commit the parked working tree was pinned at
+	// (both empty when the pin failed). Unused on every other outcome.
+	PendingAmendmentIDs []string
+	CheckpointRef       string
+	CheckpointSHA       string
+
 	// ReviewObligation is the required supplemental review this report's
 	// checkpoint or park retains (ADR-140 (#5047) D9). Nil keeps the legacy bytes.
 	ReviewObligation *ReviewObligation
@@ -3851,6 +3892,25 @@ type HeldCommitPRText struct {
 	PRBody string `json:"body,omitempty"`
 }
 
+// pullRequestAmendmentParkBody is the amendment-pending park-report wire shape
+// ShipPullRequest marshals when Args.Outcome == OutcomeAmendmentPark (#5412).
+// No commit was pushed and no PR opened: the body names the amendment ids the
+// runner saw pending and, when the fail-open pin succeeded, the checkpoint ref
+// and commit the parked tree sits at.
+//
+// CROSS-MODULE WIRE CONTRACT: the json tags MUST stay byte-identical to the
+// backend's pullRequestBody decode struct (backend/internal/server/
+// pullrequest.go: outcome, pending_amendment_ids, checkpoint_ref,
+// checkpoint_sha). Pinned by the shared fixture
+// testdata/wire/amendment_park_report.json and the wirecontract
+// ship_amendment_park row.
+type pullRequestAmendmentParkBody struct {
+	Outcome             string   `json:"outcome"`
+	PendingAmendmentIDs []string `json:"pending_amendment_ids"`
+	CheckpointRef       string   `json:"checkpoint_ref,omitempty"`
+	CheckpointSHA       string   `json:"checkpoint_sha,omitempty"`
+}
+
 // pullRequestScopeParkBody is the scope-completeness park-report wire shape
 // ShipPullRequest marshals when Args.Outcome == "scope_park" (#1231). The held
 // commit is already pushed to the run branch, so the body carries the held
@@ -4130,6 +4190,20 @@ func (c *Client) ShipPullRequest(ctx context.Context, args ShipPullRequestArgs) 
 			return nil, fmt.Errorf("upload: marshal pull-request scope-park body: %w", err)
 		}
 		body = marshalled
+	case OutcomeAmendmentPark:
+		// Amendment-pending park report (#5412): signed with args.PrivateKey
+		// like every other outcome and retried on network errors and 5xx by
+		// the loop below.
+		marshalled, err := json.Marshal(pullRequestAmendmentParkBody{
+			Outcome:             args.Outcome,
+			PendingAmendmentIDs: args.PendingAmendmentIDs,
+			CheckpointRef:       args.CheckpointRef,
+			CheckpointSHA:       args.CheckpointSHA,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("upload: marshal pull-request amendment-park body: %w", err)
+		}
+		body = marshalled
 	}
 	if len(body) == 0 {
 		return nil, errors.New("upload: empty pull-request body")
@@ -4238,6 +4312,15 @@ func (c *Client) ShipPullRequest(ctx context.Context, args ShipPullRequestArgs) 
 		case resp.StatusCode == http.StatusNotFound:
 			_ = resp.Body.Close()
 			return nil, ErrNotFound
+		case resp.StatusCode == http.StatusConflict && args.Outcome == OutcomeAmendmentPark:
+			// #5412: only the exact amendment_park_not_pending code maps to the
+			// typed sentinel; every other 409 keeps the generic status error.
+			detail := readBriefBody(resp)
+			_ = resp.Body.Close()
+			if code, ok := errorEnvelopeCode(detail); ok && code == codeAmendmentParkNotPending {
+				return nil, fmt.Errorf("%w: %s", ErrAmendmentParkNotPending, detail)
+			}
+			return nil, statusErrorFromBody("ship pull-request", resp, detail)
 		case resp.StatusCode >= 500:
 			detail := readBriefBody(resp)
 			lastErr = statusErrorFromBody("ship pull-request", resp, detail)

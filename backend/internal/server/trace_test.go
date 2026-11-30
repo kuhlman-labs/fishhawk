@@ -16453,3 +16453,427 @@ func TestShipTrace_PushAndOpenPR_OversizedEventLine_StaysRunning(t *testing.T) {
 		t.Error("no policy_evaluated row")
 	}
 }
+
+// amendParkGoldenManifest returns one case of the shared manifest golden
+// testdata/wire/amendment_park_manifest_flags.json (#5412), with the given run
+// and stage ids, as a decoded object a test may mutate.
+func amendParkGoldenManifest(t *testing.T, name string, runID, stageID uuid.UUID) map[string]any {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(repoRoot(t), "testdata", "wire", "amendment_park_manifest_flags.json"))
+	if err != nil {
+		t.Fatalf("read amendment_park_manifest_flags.json: %v", err)
+	}
+	var golden map[string]map[string]any
+	if err := json.Unmarshal(raw, &golden); err != nil {
+		t.Fatalf("decode golden: %v", err)
+	}
+	m, ok := golden[name]
+	if !ok {
+		t.Fatalf("golden has no case %q", name)
+	}
+	m["run_id"], m["stage_id"] = runID.String(), stageID.String()
+	return m
+}
+
+// amendParkSignedTrace builds the gzip JSONL bundle the runner ships: line 1
+// is the given manifest object, then a git_diff with fileCount files, an
+// agent_end and the trailer. shipRequest signs it.
+func amendParkSignedTrace(t *testing.T, manifest map[string]any, fileCount int) []byte {
+	t.Helper()
+	mdata, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := make([]map[string]string, 0, fileCount)
+	for i := 0; i < fileCount; i++ {
+		files = append(files, map[string]string{"path": fmt.Sprintf("file%d.go", i), "status": "modified"})
+	}
+	diffData, _ := json.Marshal(map[string]any{"kind": "git_diff", "base_ref": "main", "files": files, "num_files": fileCount})
+	t0 := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	var raw bytes.Buffer
+	for i, l := range []struct {
+		kind string
+		data json.RawMessage
+	}{
+		{bundle.EventKindManifest, mdata},
+		{bundle.EventKindGitDiff, diffData},
+		{"agent_end", json.RawMessage(`{}`)},
+		{"trailer", json.RawMessage(`{}`)},
+	} {
+		b, _ := json.Marshal(map[string]any{"seq": i + 1, "ts": t0.Add(time.Duration(i) * time.Minute), "kind": l.kind, "data": l.data})
+		raw.Write(b)
+		raw.WriteByte('\n')
+	}
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	_, _ = zw.Write(raw.Bytes())
+	_ = zw.Close()
+	return gz.Bytes()
+}
+
+// amendParkFakeTraceServer wires a fake-backed trace server for an implement
+// stage in the given state, with a plan artifact so the policy and runtime
+// paths have what they read.
+func amendParkFakeTraceServer(t *testing.T, state run.StageState) (*Server, *orchestratorRepo, *auditFake, *run.Stage, ed25519.PrivateKey) {
+	t.Helper()
+	rr := newOrchestratorRepo()
+	art := newFakeArtifactRepo()
+	sf := newSigningFake()
+	au := newAuditFake()
+	runRow := rr.seedRun()
+	planStage := rr.seedStage(runRow.ID, 0, run.StageStateSucceeded)
+	seedPlanArtifactForRun(t, art, planStage.ID, 15)
+	impl := rr.seedStage(runRow.ID, 1, state)
+	impl.Type = run.StageTypeImplement
+	impl.RequiresApproval = true
+	priv, _ := sf.issue(t, runRow.ID)
+	s := New(Config{
+		Addr: "127.0.0.1:0", SigningRepo: sf, TraceStore: newTraceStoreFake(), AuditRepo: au,
+		RunRepo: rr, ArtifactRepo: art,
+	})
+	return s, rr, au, impl, priv
+}
+
+// TestShipTrace_AmendmentParkPending_HoldsRunning (#5412, test 22): a signed
+// raw then redacted bundle whose manifest is the golden park_pending case holds
+// the implement stage at running. The trace and cost are recorded, and there is
+// no policy row, no implement review, no runtime-observed emit and no move past
+// running. Mechanism: without the hold arm the empty-diff bundle advances to
+// awaiting_approval, and the non-empty bundle appends policy_evaluated and
+// emits runtime_observed. Counterfactual: delete the hold call in
+// handleShipTrace; both sub-tests go RED.
+func TestShipTrace_AmendmentParkPending_HoldsRunning(t *testing.T) {
+	for name, files := range map[string]int{"EmptyDiff": 0, "NonEmptyDiff": 2} {
+		t.Run(name, func(t *testing.T) {
+			s, rr, au, impl, priv := amendParkFakeTraceServer(t, run.StageStateRunning)
+			body := amendParkSignedTrace(t, amendParkGoldenManifest(t, "park_pending", impl.RunID, impl.ID), files)
+			for _, variant := range []string{"raw", "redacted"} {
+				w := shipRequest(t, s, impl.RunID, impl.ID, variant, priv, body, "")
+				if w.Code != http.StatusAccepted {
+					t.Fatalf("%s status = %d, want 202: %s", variant, w.Code, w.Body.String())
+				}
+				var resp traceUploadResponse
+				_ = json.Unmarshal(w.Body.Bytes(), &resp)
+				if resp.StageState != string(run.StageStateRunning) {
+					t.Fatalf("%s: 202 stage_state = %q, want running", variant, resp.StageState)
+				}
+			}
+			got, _ := rr.GetStage(t.Context(), impl.ID)
+			if got.State != run.StageStateRunning {
+				t.Fatalf("stage = %q, want running (held for the amendment_park report)", got.State)
+			}
+			if n := countAppendedByCategory(au, "trace_uploaded"); n != 2 {
+				t.Errorf("trace_uploaded entries = %d, want 2", n)
+			}
+			if n := countAppendedByCategory(au, "cost_recorded"); n != 1 {
+				t.Errorf("cost_recorded entries = %d, want 1 (raw only)", n)
+			}
+			for _, c := range []string{"policy_evaluated", "implement_review_started", "implement_reviewed", "runtime_observed"} {
+				if n := countAppendedByCategory(au, c); n != 0 {
+					t.Errorf("%s entries = %d, want 0 on a held amendment-park trace", c, n)
+				}
+			}
+		})
+	}
+}
+
+// TestShipTrace_AmendmentParkHold_TransitionsOnlyPendingOrDispatched (#5412,
+// approval condition 3): the hold arm moves ONLY a pending or dispatched stage
+// that has not parked on this attempt, to running. A running stage stays
+// running, and an awaiting_scope_decision park, a resumed pending stage (a
+// stage_amendment_parked entry exists for its attempt) and a terminal stage are
+// untouched. Counterfactual: make the walk unconditional (drop the parked
+// check); the resumed_pending case moves to running.
+func TestShipTrace_AmendmentParkHold_TransitionsOnlyPendingOrDispatched(t *testing.T) {
+	cases := []struct {
+		name    string
+		state   run.StageState
+		resumed bool
+		want    run.StageState
+	}{
+		{"pending", run.StageStatePending, false, run.StageStateRunning},
+		{"dispatched", run.StageStateDispatched, false, run.StageStateRunning},
+		{"running", run.StageStateRunning, false, run.StageStateRunning},
+		{"awaiting_scope_decision", run.StageStateAwaitingScopeDecision, false, run.StageStateAwaitingScopeDecision},
+		{"resumed_pending", run.StageStatePending, true, run.StageStatePending},
+		{"failed", run.StageStateFailed, false, run.StageStateFailed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, rr, au, impl, priv := amendParkFakeTraceServer(t, tc.state)
+			if tc.resumed {
+				at := time.Date(2026, 11, 30, 11, 0, 0, 0, time.UTC)
+				impl.DispatchedAt = &at
+				rid, sid := impl.RunID, impl.ID
+				payload, _ := json.Marshal(map[string]any{"attempt": run.StageAttemptToken(&at)})
+				au.seeded = append(au.seeded, &audit.Entry{ID: uuid.New(), RunID: &rid, StageID: &sid,
+					Category: CategoryStageAmendmentParked, Payload: payload})
+			}
+			body := amendParkSignedTrace(t, amendParkGoldenManifest(t, "park_pending", impl.RunID, impl.ID), 2)
+			if w := shipRequest(t, s, impl.RunID, impl.ID, "raw", priv, body, ""); w.Code != http.StatusAccepted {
+				t.Fatalf("status = %d, want 202: %s", w.Code, w.Body.String())
+			}
+			got, _ := rr.GetStage(t.Context(), impl.ID)
+			if got.State != tc.want {
+				t.Fatalf("stage = %q after a flagged trace, want %q", got.State, tc.want)
+			}
+			if n := countAppendedByCategory(au, "policy_evaluated"); n != 0 {
+				t.Errorf("policy_evaluated entries = %d, want 0", n)
+			}
+		})
+	}
+}
+
+// TestShipTrace_AmendmentParkHold_AuditReadErrorDoesNotMove: a failed read of
+// the stage_amendment_parked entries leaves a pending stage where it is (the
+// hold still answers 202 with no policy run).
+func TestShipTrace_AmendmentParkHold_AuditReadErrorDoesNotMove(t *testing.T) {
+	s, rr, au, impl, priv := amendParkFakeTraceServer(t, run.StageStatePending)
+	au.listByCategoryErrCategory = CategoryStageAmendmentParked
+	body := amendParkSignedTrace(t, amendParkGoldenManifest(t, "park_pending", impl.RunID, impl.ID), 2)
+	if w := shipRequest(t, s, impl.RunID, impl.ID, "raw", priv, body, ""); w.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202: %s", w.Code, w.Body.String())
+	}
+	if got, _ := rr.GetStage(t.Context(), impl.ID); got.State != run.StageStatePending {
+		t.Fatalf("stage = %q, want pending (an unreadable park history must not move it)", got.State)
+	}
+	if n := countAppendedByCategory(au, "policy_evaluated"); n != 0 {
+		t.Errorf("policy_evaluated entries = %d, want 0", n)
+	}
+}
+
+// TestShipTrace_AmendmentParkPending_NonImplementFallsThrough: the flag on a
+// non-implement stage is ignored and today's path runs (a gated review stage
+// advances to awaiting_approval instead of being held at running).
+func TestShipTrace_AmendmentParkPending_NonImplementFallsThrough(t *testing.T) {
+	s, rr, _, impl, priv := amendParkFakeTraceServer(t, run.StageStateRunning)
+	impl.Type = run.StageTypeReview
+	body := amendParkSignedTrace(t, amendParkGoldenManifest(t, "park_pending", impl.RunID, impl.ID), 0)
+	if w := shipRequest(t, s, impl.RunID, impl.ID, "raw", priv, body, ""); w.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202: %s", w.Code, w.Body.String())
+	}
+	if got, _ := rr.GetStage(t.Context(), impl.ID); got.State == run.StageStateRunning {
+		t.Fatalf("a non-implement stage must take today's path, not the hold; stage = %q", got.State)
+	}
+}
+
+// TestShipTrace_AgentFailedCategoryC_EmptyDiff_FailsC (#5412, test 25): the
+// golden wait_expired_failed manifest with an empty diff fails the stage
+// category C with the bound reason. The control sends the same bundle without
+// agent_failed and reads awaiting_approval, which proves an unstamped
+// wait-expired bundle would advance. Counterfactual: change the C branch's
+// failure to category A; the category assertion goes RED.
+func TestShipTrace_AgentFailedCategoryC_EmptyDiff_FailsC(t *testing.T) {
+	s, rr, _, impl, priv := amendParkFakeTraceServer(t, run.StageStateRunning)
+	m := amendParkGoldenManifest(t, "wait_expired_failed", impl.RunID, impl.ID)
+	wantReason, _ := m["agent_failure_reason"].(string)
+	if w := shipRequest(t, s, impl.RunID, impl.ID, "raw", priv, amendParkSignedTrace(t, m, 0), ""); w.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202: %s", w.Code, w.Body.String())
+	}
+	got, _ := rr.GetStage(t.Context(), impl.ID)
+	if got.State != run.StageStateFailed {
+		t.Fatalf("stage = %q, want failed", got.State)
+	}
+	if got.FailureCategory == nil || *got.FailureCategory != run.FailureC {
+		t.Fatalf("failure category = %v, want C", got.FailureCategory)
+	}
+	if got.FailureReason == nil || *got.FailureReason != wantReason {
+		t.Fatalf("failure reason = %v, want %q", got.FailureReason, wantReason)
+	}
+
+	t.Run("control_without_agent_failed_advances", func(t *testing.T) {
+		s, rr, _, impl, priv := amendParkFakeTraceServer(t, run.StageStateRunning)
+		m := amendParkGoldenManifest(t, "wait_expired_failed", impl.RunID, impl.ID)
+		delete(m, "agent_failed")
+		if w := shipRequest(t, s, impl.RunID, impl.ID, "raw", priv, amendParkSignedTrace(t, m, 0), ""); w.Code != http.StatusAccepted {
+			t.Fatalf("status = %d, want 202", w.Code)
+		}
+		if got, _ := rr.GetStage(t.Context(), impl.ID); got.State != run.StageStateAwaitingApproval {
+			t.Fatalf("control stage = %q, want awaiting_approval", got.State)
+		}
+	})
+}
+
+// TestShipTrace_AgentFailedNoCategory_StillA: back-compat. agent_failed with no
+// agent_failure_category, or with any value other than "C", keeps category A.
+func TestShipTrace_AgentFailedNoCategory_StillA(t *testing.T) {
+	for name, category := range map[string]any{"absent": nil, "other_value": "B"} {
+		t.Run(name, func(t *testing.T) {
+			s, rr, _, impl, priv := amendParkFakeTraceServer(t, run.StageStateRunning)
+			m := amendParkGoldenManifest(t, "wait_expired_failed", impl.RunID, impl.ID)
+			if category == nil {
+				delete(m, "agent_failure_category")
+			} else {
+				m["agent_failure_category"] = category
+			}
+			if w := shipRequest(t, s, impl.RunID, impl.ID, "raw", priv, amendParkSignedTrace(t, m, 0), ""); w.Code != http.StatusAccepted {
+				t.Fatalf("status = %d, want 202", w.Code)
+			}
+			got, _ := rr.GetStage(t.Context(), impl.ID)
+			if got.State != run.StageStateFailed || got.FailureCategory == nil || *got.FailureCategory != run.FailureA {
+				t.Fatalf("stage = %q category %v, want failed A", got.State, got.FailureCategory)
+			}
+		})
+	}
+}
+
+// amendParkTraceE2E is slice 0's pgtest amendParkE2E harness (real run, audit,
+// signing and scope-amendment repositories) with a trace store wired, so the
+// real trace and /pull-request handlers run in the runner's order.
+func amendParkTraceE2E(t *testing.T) *amendParkE2E {
+	t.Helper()
+	e := amendParkE2ENew(t, amendParkE2EOpts{})
+	cfg := e.s.cfg
+	cfg.TraceStore = newTraceStoreFake()
+	e.s = New(cfg)
+	// An approved plan with a non-empty scope, so the resumed prompt's
+	// approved-amendment fold is observable (it is a no-op on an empty scope).
+	planStage, err := e.runRepo.CreateStage(context.Background(), run.CreateStageParams{
+		RunID: e.runID, Sequence: 1, Type: run.StageTypePlan, ExecutorKind: run.ExecutorAgent, ExecutorRef: "claude-code",
+	})
+	if err != nil {
+		t.Fatalf("create plan stage: %v", err)
+	}
+	art, ok := cfg.ArtifactRepo.(*fakeArtifactRepo)
+	if !ok {
+		t.Fatal("harness artifact repo is not the fake")
+	}
+	seedBudgetPlanArtifact(t, art, planStage.ID, &plan.Plan{
+		PlanVersion: "standard_v1",
+		Scope:       plan.Scope{Files: []plan.ScopeFile{{Path: "backend/internal/server/trace.go", Operation: plan.FileOpModify}}},
+	})
+	return e
+}
+
+// amendParkShipFlaggedTrace ships the runner's raw then redacted flagged
+// trace for the harness stage and asserts each 202.
+func (e *amendParkE2E) amendParkShipFlaggedTrace(t *testing.T, golden string, files int, variants ...string) {
+	t.Helper()
+	body := amendParkSignedTrace(t, amendParkGoldenManifest(t, golden, e.runID, e.stageID), files)
+	for _, v := range variants {
+		if w := shipRequest(t, e.s, e.runID, e.stageID, v, e.priv, body, ""); w.Code != http.StatusAccepted {
+			t.Fatalf("%s trace status = %d, want 202: %s", v, w.Code, w.Body.String())
+		}
+	}
+}
+
+// TestAmendmentPark_RunnerOrder_TraceThenPark (#5412, test 23): the runner's
+// real order against the real handlers — flagged raw trace, flagged redacted
+// trace, then the signed amendment_park report built from the shared wire
+// fixture — parks the stage with no review, no policy row and no Advance. It
+// continues across the boundary: a redelivered flagged trace leaves the park
+// untouched (approval condition 3), deciding the amendment through the HTTP
+// handler resumes the stage to pending with one Advance, a flagged trace
+// redelivered after the resume still leaves it pending, and the resumed
+// /prompt folds the approved path, advertises supports_amendment_park and
+// carries no held-commit fields.
+func TestAmendmentPark_RunnerOrder_TraceThenPark(t *testing.T) {
+	for name, files := range map[string]int{"EmptyDiff": 0, "NonEmptyDiff": 2} {
+		t.Run(name, func(t *testing.T) {
+			e := amendParkTraceE2E(t)
+			const path = "backend/internal/server/amend_park_extra.go"
+			a := e.amendParkSeedPending(t, path)
+
+			e.amendParkShipFlaggedTrace(t, "park_pending", files, "raw", "redacted")
+			if st := e.amendParkStage(t); st.State != run.StageStateRunning {
+				t.Fatalf("stage = %q after the flagged traces, want running", st.State)
+			}
+			e.amendParkParked(t, a.ID)
+			for _, c := range []string{"policy_evaluated", "implement_review_started", "implement_reviewed"} {
+				if n := len(e.amendParkEntries(t, c)); n != 0 {
+					t.Errorf("%s entries = %d, want 0", c, n)
+				}
+			}
+			if n := len(e.amendParkEntries(t, "trace_uploaded")); n != 2 {
+				t.Errorf("trace_uploaded entries = %d, want 2", n)
+			}
+			if *e.advances != 0 {
+				t.Fatalf("Advance calls = %d before any decision, want 0", *e.advances)
+			}
+
+			// Condition 3: a redelivered flagged trace never moves the park.
+			e.amendParkShipFlaggedTrace(t, "park_pending", files, "raw")
+			if st := e.amendParkStage(t); st.State != run.StageStateAwaitingScopeDecision {
+				t.Fatalf("stage = %q after a redelivered flagged trace, want awaiting_scope_decision", st.State)
+			}
+
+			if w := e.amendParkDecide(t, a.ID, "approve"); w.Code != http.StatusOK {
+				t.Fatalf("decide status = %d: %s", w.Code, w.Body.String())
+			}
+			if st := e.amendParkStage(t); st.State != run.StageStatePending {
+				t.Fatalf("stage = %q after the decision, want pending (resumed)", st.State)
+			}
+			if n := len(e.amendParkEntries(t, CategoryStageAmendmentParkResumed)); n != 1 {
+				t.Fatalf("%s entries = %d, want 1", CategoryStageAmendmentParkResumed, n)
+			}
+			if *e.advances != 1 {
+				t.Fatalf("Advance calls = %d after the resume, want 1", *e.advances)
+			}
+
+			// Condition 3: a flagged trace of the parked attempt redelivered
+			// after the resume leaves the resumed pending stage untouched.
+			e.amendParkShipFlaggedTrace(t, "park_pending", files, "raw")
+			if st := e.amendParkStage(t); st.State != run.StageStatePending {
+				t.Fatalf("stage = %q after a flagged trace redelivered post-resume, want pending", st.State)
+			}
+
+			w := promptRequest(t, e.s, e.runID, e.stageID, e.priv, "")
+			if w.Code != http.StatusOK {
+				t.Fatalf("resumed /prompt status = %d: %s", w.Code, w.Body.String())
+			}
+			var resp struct {
+				ScopeFiles []struct {
+					Path string `json:"path"`
+				} `json:"scope_files"`
+				SupportsAmendmentPark bool  `json:"supports_amendment_park"`
+				OpenPRFromHeldCommit  *bool `json:"open_pr_from_held_commit"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode /prompt: %v", err)
+			}
+			if !slices.ContainsFunc(resp.ScopeFiles, func(f struct {
+				Path string `json:"path"`
+			}) bool {
+				return f.Path == path
+			}) {
+				t.Errorf("resumed scope_files = %v, want the approved path %q folded", resp.ScopeFiles, path)
+			}
+			if !resp.SupportsAmendmentPark {
+				t.Error("resumed /prompt must advertise supports_amendment_park")
+			}
+			if resp.OpenPRFromHeldCommit != nil {
+				t.Error("resumed /prompt must carry no open_pr_from_held_commit")
+			}
+		})
+	}
+}
+
+// TestAmendmentPark_RunnerOrder_ParkRefused_FailedReport_EmptyDiff_FailsC
+// (#5412, test 24): a flagged empty-diff trace holds the stage running, the
+// amendment is decided before the report so the park answers 409
+// amendment_park_not_pending with the stage still running, and the runner's
+// signed category-C failed report then fails it C — never awaiting_approval or
+// succeeded.
+func TestAmendmentPark_RunnerOrder_ParkRefused_FailedReport_EmptyDiff_FailsC(t *testing.T) {
+	e := amendParkTraceE2E(t)
+	a := e.amendParkSeedPending(t, "backend/internal/server/amend_park_extra.go")
+	e.amendParkShipFlaggedTrace(t, "park_pending", 0, "raw", "redacted")
+	e.amendParkDecideRow(t, a.ID)
+
+	w := e.amendParkPost(t, e.amendParkFixture(t, a.ID))
+	if code, _ := amendParkErrorCode(t, w.Body.Bytes()); w.Code != http.StatusConflict || code != errCodeAmendmentParkNotPending {
+		t.Fatalf("park = %d %q, want 409 %s", w.Code, code, errCodeAmendmentParkNotPending)
+	}
+	if st := e.amendParkStage(t); st.State != run.StageStateRunning {
+		t.Fatalf("stage = %q after the refused park, want running", st.State)
+	}
+
+	failed := []byte(`{"outcome":"failed","category":"C","reason":"the pending scope amendment was decided while the stage was parking; fishhawk_retry_stage re-runs it with the decision folded"}`)
+	if w := e.amendParkPost(t, failed); w.Code/100 != 2 {
+		t.Fatalf("failed report status = %d: %s", w.Code, w.Body.String())
+	}
+	st := e.amendParkStage(t)
+	if st.State != run.StageStateFailed || st.FailureCategory == nil || *st.FailureCategory != run.FailureC {
+		t.Fatalf("stage = %q category %v, want failed C", st.State, st.FailureCategory)
+	}
+}
