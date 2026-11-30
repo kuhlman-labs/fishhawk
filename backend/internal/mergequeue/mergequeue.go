@@ -166,7 +166,81 @@ var (
 	// the next held entry's (they are within 2 µs): nothing was written, the
 	// order is unchanged and Record was not called.
 	ErrPromoteNoRoom = errors.New("mergequeue: no order-key room directly behind the protected head of the line")
+	// ErrBaseOwned is a base another run owns (ADR-152 D1): a live or held
+	// entry, an unresolved landing reservation or an occupancy of another
+	// run stands on it. It is returned as a *BaseOwnedError carrying the
+	// snapshot that decided it; nothing was written.
+	ErrBaseOwned = errors.New("mergequeue: another run owns the base")
+	// ErrClaimEntryNotLive is a queue-path ClaimMergeDispatchAt whose entry
+	// is no longer the base's live entry at its admission epoch: nothing was
+	// written and the caller must not call the forge.
+	ErrClaimEntryNotLive = errors.New("mergequeue: the claiming entry is not the base's live entry at its admission epoch")
+	// ErrOccupancyBaseMismatch is a ClaimMergeDispatchAt that would move an
+	// UNCERTAIN occupancy to another repo or base, or drop its base: the
+	// whole claim was rolled back and the occupancy stands where it was.
+	ErrOccupancyBaseMismatch = errors.New("mergequeue: an uncertain base occupancy never moves")
+	// ErrOccupancyGone is a call on an occupancy that no longer stands (ended,
+	// or re-occupied at another instant).
+	ErrOccupancyGone = errors.New("mergequeue: the base occupancy no longer stands")
 )
+
+// Occupancy is one merge_base_occupancies row (0126): the run occupies its
+// base from its base-bound dispatch claim until the dispatch is observed
+// merged or closed (README.md § "Base ownership"). AccountID is "" for the
+// untenanted scope. UncertainAt is set once the dispatch outcome is
+// uncertain; an uncertain occupancy never moves.
+type Occupancy struct {
+	RunID         uuid.UUID
+	AccountID     string
+	Repo          string
+	BaseRef       string
+	Path          string
+	HeadSHA       string
+	OccupiedSince time.Time
+	ClaimedAt     time.Time
+	UncertainAt   *time.Time
+}
+
+// OwnershipSnapshot is one read of who owns a base, taken under the base's
+// advisory lock (BaseRef "": every base of the repository, unlocked, used
+// only to refuse). The Other* lists name OTHER runs in the run's own account;
+// Owned is the one decision every caller uses.
+type OwnershipSnapshot struct {
+	RunID     uuid.UUID
+	AccountID string
+	Repo      string
+	BaseRef   string
+	// OwnClaim is the run's merge-dispatch claim in any state, or nil.
+	OwnClaim *DispatchClaim
+	// OwnLive reports the run's own live entry on the requested base.
+	OwnLive bool
+	// OwnOccupancy is the run's occupancy on the requested base, or nil.
+	OwnOccupancy *Occupancy
+	// OtherLive, OtherHeld and OtherYielded (the held entries carrying a
+	// yield marker, a subset of OtherHeld) are other runs' active entries.
+	OtherLive    []uuid.UUID
+	OtherHeld    []uuid.UUID
+	OtherYielded []uuid.UUID
+	// OtherOccupancies names the other runs occupying the base.
+	OtherOccupancies []uuid.UUID
+	// OtherReservations names the other runs holding an unresolved landing
+	// reservation on the base's train.
+	OtherReservations []uuid.UUID
+}
+
+// BaseOwnedError is ErrBaseOwned with the snapshot that decided it.
+type BaseOwnedError struct {
+	Snapshot OwnershipSnapshot
+}
+
+func (e *BaseOwnedError) Error() string {
+	s := e.Snapshot
+	return fmt.Sprintf("%v: %s %s (live %d, held %d, occupancies %d, reservations %d)", ErrBaseOwned,
+		s.Repo, s.BaseRef, len(s.OtherLive), len(s.OtherHeld), len(s.OtherOccupancies), len(s.OtherReservations))
+}
+
+// Is matches ErrBaseOwned.
+func (*BaseOwnedError) Is(target error) bool { return target == ErrBaseOwned }
 
 // Base is one queue: a repository base ref inside one account. AccountID is
 // the run's runs.account_id as a string ("" for an untenanted run), the same
@@ -502,6 +576,13 @@ type Admission struct {
 	// entry holding the line, or nil when the base has no live and no held
 	// entry.
 	Entry *Entry
+	// Occupied names the other runs whose occupancy kept this admission from
+	// admitting anything (README.md § "Base ownership"); nil otherwise.
+	Occupied []uuid.UUID
+	// Occupant reports the admitted entry belongs to the run occupying the
+	// base, admitted ahead of the line because only it can end the
+	// occupancy.
+	Occupant bool
 }
 
 // SettleResult is Settle's verdict.

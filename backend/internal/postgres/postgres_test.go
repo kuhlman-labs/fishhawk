@@ -10489,3 +10489,74 @@ func TestMigrate_0125_AuditEntriesXactID(t *testing.T) {
 		t.Errorf("after rolling back 0125: xact_id column count %d, index count %d (%v), want both dropped", cols, idx, err)
 	}
 }
+
+// TestMigrate_0126_MergeBaseOwnership pins 0126 (#4832, ADR-152 D1-D2):
+// merge_base_occupancies exists with its CHECKs (a nullable account_id for
+// the untenanted scope, non-empty repo/base/head, the three dispatch paths)
+// and its run_id primary key. Rolling 0126 back drops the table and lands on
+// 0125.
+func TestMigrate_0126_MergeBaseOwnership(t *testing.T) {
+	t.Parallel()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp: %v", err)
+	}
+	ctx := context.Background()
+	tableExists := func(label string) bool {
+		t.Helper()
+		pool, err := postgres.Connect(ctx, url)
+		if err != nil {
+			t.Fatalf("%s: Connect: %v", label, err)
+		}
+		defer pool.Close()
+		var ok bool
+		if err := pool.QueryRow(ctx, `SELECT to_regclass('merge_base_occupancies') IS NOT NULL`).Scan(&ok); err != nil {
+			t.Fatalf("%s: read table: %v", label, err)
+		}
+		return ok
+	}
+	if !tableExists("after MigrateUp") {
+		t.Fatal("after MigrateUp: merge_base_occupancies does not exist")
+	}
+
+	pool, err := postgres.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	var runID string
+	if err := pool.QueryRow(ctx, `INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source)
+VALUES (gen_random_uuid(), 'o/r', 'feature_change', 'sha', 'cli') RETURNING id::text`).Scan(&runID); err != nil {
+		pool.Close()
+		t.Fatalf("seed run: %v", err)
+	}
+	insert := func(repo, base, path, head string) error {
+		_, err := pool.Exec(ctx, `INSERT INTO merge_base_occupancies (run_id, account_id, repo, base_ref, path, head_sha, claimed_at)
+VALUES ($1, NULL, $2, $3, $4, $5, now())`, runID, repo, base, path, head)
+		return err
+	}
+	for name, args := range map[string][4]string{
+		"empty repo": {"", "main", "inline", "h"}, "empty base": {"o/r", "", "inline", "h"},
+		"unknown path": {"o/r", "main", "auto_merge_stage", "h"}, "empty head": {"o/r", "main", "inline", ""},
+	} {
+		if err := insert(args[0], args[1], args[2], args[3]); err == nil || !strings.Contains(err.Error(), "23514") {
+			t.Errorf("%s: insert err = %v, want a CHECK violation (23514)", name, err)
+		}
+	}
+	if err := insert("o/r", "main", "queue", "h"); err != nil {
+		t.Errorf("untenanted (NULL account_id) insert: %v", err)
+	}
+	if err := insert("o/r", "release", "inline", "h"); err == nil || !strings.Contains(err.Error(), "23505") {
+		t.Errorf("second occupancy of one run = %v, want the run_id primary key (23505)", err)
+	}
+	var since, uncertain *string
+	if err := pool.QueryRow(ctx, `SELECT occupied_since::text, uncertain_at::text FROM merge_base_occupancies WHERE run_id = $1`, runID).
+		Scan(&since, &uncertain); err != nil || since == nil || uncertain != nil {
+		t.Errorf("occupied_since %v, uncertain_at %v (%v); want a defaulted instant and NULL", since, uncertain, err)
+	}
+	pool.Close()
+
+	downThrough(t, url, "0126")
+	if tableExists("after rolling back 0126") {
+		t.Error("after rolling back 0126: merge_base_occupancies still exists, want it dropped")
+	}
+}
