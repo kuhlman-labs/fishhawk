@@ -1,0 +1,14 @@
+id: scenario:issue-5818/exit-codes-and-stdout-contracts-unchanged
+statement: 'The verify gate''s exit-code contract is unchanged: a red tree still exits 1, and a lock refusal still exits 73. The stdout `>>>` headers are still printed as before.'
+verify_hint: 'CLI exit code: scripts/test-verify-scope exits 0 with PASS for a13/a13b (exit 1), b1/b14/b17 (exit 73) and the p-cases.'
+steps: 'Posture B: ran scripts/test-verify-scope in the sanctioned checkout (output in /tmp/acc5818/tvs.log), plus the manual fixture verify runs: build the fixture with scripts/test-verify-scope --fixture /tmp/acc5818/fx and run bash scripts/test verify there with PATH=<fx>/bin:$PATH.'
+assertions:
+    expected: a red tree exits 1, a lock refusal exits 73, stdout '>>>' headers unchanged
+    observed_at_record: 'Harness exit 0, 265 passed, 0 failed. a13/a13b: a red tree exits exactly 1. b1/b14/b17: a lock refusal exits 73. p10: a set -u abort under the armed trap exits 1 on /bin/bash 3.2 for both verify and lint. p1 ''the stdout harness header is unchanged'' passed. Manual run: stdout has 20 ''>>>'' headers and no phase lines.'
+    repro_handle: scripts/test-verify-scope
+origin:
+    issue: 5818
+    pr: 5838
+    run_id: cdae9cae-3cb0-40fc-bce6-b7ac2c461f8f
+    head_sha: 7a7e5e0c8d20dbabb3f7b4ed7d1a66dae757fc27
+    recorded_at: 2026-11-30T21:25:43Z
