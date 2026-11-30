@@ -3717,7 +3717,14 @@ func TestToolDescriptions_ConformToHouseStyle(t *testing.T) {
 	// campaigns, runs, holds, queue and stranded stages in one read.
 	// ELIGIBILITY: read:runs and read:audit on an operator token; run-bound,
 	// host-dispatcher and first-officer seat subjects are refused. 89 -> 90.
-	const wantToolCount = 90
+	//
+	// ADR-151 D3 (E116.7 / #5716) adds exactly ONE tool —
+	// fishhawk_await_watch_events, the blocking wait over GET
+	// /v0/repos/{owner}/{name}/watch-events. WHEN: a watch session wants to
+	// block until a repository's audit-backed events or snapshot classes
+	// change. ELIGIBILITY: read:runs and read:audit on an operator token, as
+	// the watch status read. 90 -> 91.
+	const wantToolCount = 91
 
 	if len(res.Tools) != wantToolCount {
 		t.Errorf("registered tool count = %d, want %d (a new tool must be added here with a when/eligibility-leading description)",
@@ -3772,6 +3779,19 @@ func TestToolDescriptions_ConformToHouseStyle(t *testing.T) {
 	}
 	if !sawGetWatchStatus {
 		t.Error("fishhawk_get_watch_status is not in the registered tool list — the ADR-151 D3 watch status read is unreachable")
+	}
+	// fishhawk_await_watch_events (#5716) must likewise be wire-visible: the
+	// 90 -> 91 bump alone would stay green if its registration were dropped
+	// and a DIFFERENT tool added in the same change.
+	var sawAwaitWatchEvents bool
+	for _, tool := range res.Tools {
+		if tool.Name == "fishhawk_await_watch_events" {
+			sawAwaitWatchEvents = true
+			break
+		}
+	}
+	if !sawAwaitWatchEvents {
+		t.Error("fishhawk_await_watch_events is not in the registered tool list — the ADR-151 D3 watch events wait is unreachable")
 	}
 	// fishhawk_request_specialist_job / fishhawk_get_specialist_job (#4300)
 	// must likewise be wire-visible: the 77 -> 79 bump alone would stay green
