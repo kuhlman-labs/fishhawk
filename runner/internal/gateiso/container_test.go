@@ -108,6 +108,55 @@ func TestBuildArgv_Golden(t *testing.T) {
 	})
 }
 
+// TestBuildArgv_Resources (#5663): a bounded spec renders --memory=6g
+// --cpus=4 right after --security-opt=no-new-privileges and right before
+// --workdir, and is otherwise exactly the TestBuildArgv_Golden argv (which,
+// with its zero Resources, pins that an unbounded spec renders neither).
+func TestBuildArgv_Resources(t *testing.T) {
+	m := newMounts(t)
+	policy := MountPolicy{Permitted: []string{m.root}}
+	spec := specFor(m, Runtime{Kind: KindDocker, Safe: true})
+	spec.Resources = Resources{Memory: "6g", CPUs: "4"}
+	got, err := spec.BuildArgv(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"docker", "--host", "unix://" + testSock, "run", "--rm", "--name", "fishhawk-gate-0a1b2c3d4e5f",
+		"--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--memory=6g", "--cpus=4", "--workdir", "/work",
+		"--user", "501:20",
+		"-v", m.checkout + ":/work", "-v", m.gocache + ":/gocache", "-v", m.gomod + ":/gomodcache", "-v", m.lint + ":/lintcache",
+		"-e", "GOFLAGS=-mod=mod", "-e", "GOPROXY=off",
+		"-e", "GIT_CONFIG_COUNT=1", "-e", "GIT_CONFIG_KEY_0=safe.directory", "-e", "GIT_CONFIG_VALUE_0=/work",
+		"--entrypoint", "", "docker.io/alpine/git:v2.47.2", "/bin/sh", "-c", "scripts/test verify",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("argv mismatch\n got %q\nwant %q", got, want)
+	}
+}
+
+// TestBuildArgv_RefusesMalformedResources: a hand-built bound outside the
+// grammar is refused (ErrContainerSpec, naming the value) with NO argv, so
+// '1g,--privileged' can never ride into the runtime command line.
+func TestBuildArgv_RefusesMalformedResources(t *testing.T) {
+	m := newMounts(t)
+	policy := MountPolicy{Permitted: []string{m.root}}
+	for _, tc := range []struct {
+		r    Resources
+		name string
+	}{
+		{Resources{Memory: "1g,--privileged"}, `"1g,--privileged"`},
+		{Resources{CPUs: "0"}, `"0"`},
+		{Resources{Memory: "6G"}, `"6G"`},
+	} {
+		spec := specFor(m, Runtime{Kind: KindDocker, Safe: true})
+		spec.Resources = tc.r
+		argv, err := spec.BuildArgv(policy)
+		if !errors.Is(err, ErrContainerSpec) || argv != nil || !strings.Contains(err.Error(), tc.name) {
+			t.Errorf("%+v: argv %q, err %v; want nil argv and ErrContainerSpec naming %s", tc.r, argv, err, tc.name)
+		}
+	}
+}
+
 func idx(argv []string, tok string) int {
 	for i, a := range argv {
 		if a == tok {

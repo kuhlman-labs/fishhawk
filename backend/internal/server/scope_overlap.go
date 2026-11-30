@@ -27,7 +27,13 @@ import (
 // plan_scope_overlap audit row (written only when an overlap exists, like
 // plan_warnings). The one refusing consumer is the merge overlap guard
 // (merge_overlap_guard.go, #4119), which reuses overlapCandidates and
-// resolveOverlapScope and FAILS CLOSED. Contract:
+// resolveOverlapScope and FAILS CLOSED. Every entry is classified (#5584):
+// code, docs_only (the merge guard's mergeOverlapPathsDocsOnly predicate,
+// reused) or stale (positive merged/closed PR evidence, own or a CI-retry
+// parent's, or idle past scopeOverlapStaleAfter). An entry is stale only on
+// positive evidence: a failed read a verdict depends on keeps it class code.
+// The classification only labels entries; the candidate set is unchanged and
+// nothing is settled. Contract:
 // backend/internal/server/README.md § "Cross-run scope overlap" and
 // § "Merge overlap guard".
 
@@ -56,6 +62,270 @@ type scopeOverlapRun struct {
 	Stage      string   `json:"stage,omitempty"`
 	StageState string   `json:"stage_state,omitempty"`
 	Paths      []string `json:"paths"`
+	// Class is code, docs_only (every shared path is docs/** or *.md, the
+	// merge guard's case-sensitive predicate) or stale (StaleReason is set).
+	// Only code entries count as live work for fishhawk_get_plan's
+	// scope_overlap_hold (#5584).
+	Class string `json:"class"`
+	// UpdatedAt is the run's last activity: the newest of the run's
+	// UpdatedAt/CreatedAt, every stage's UpdatedAt/CreatedAt and the last
+	// audit entry. Absent only when no timestamp was readable.
+	UpdatedAt time.Time `json:"updated_at,omitzero"`
+	// PRState is the run's PR evidence (open, merged, closed, none, unknown);
+	// a CI-retry child takes its parent's merged/closed state. unknown means a
+	// PR-category read failed.
+	PRState string `json:"pr_state"`
+	// StaleReason is pr_merged, pr_closed, parent_pr_merged,
+	// parent_pr_closed or idle. Absent when no stale evidence exists; it may
+	// accompany class docs_only, which outranks stale.
+	StaleReason string `json:"stale_reason,omitempty"`
+}
+
+// The scope-overlap class vocabulary (closed).
+const (
+	overlapClassCode     = "code"
+	overlapClassDocsOnly = "docs_only"
+	overlapClassStale    = "stale"
+)
+
+// The scope-overlap pr_state vocabulary (closed).
+const (
+	overlapPRStateOpen    = "open"
+	overlapPRStateMerged  = "merged"
+	overlapPRStateClosed  = "closed"
+	overlapPRStateNone    = "none"
+	overlapPRStateUnknown = "unknown"
+)
+
+// The scope-overlap stale_reason vocabulary (closed).
+const (
+	overlapStaleReasonPRMerged       = "pr_merged"
+	overlapStaleReasonPRClosed       = "pr_closed"
+	overlapStaleReasonParentPRMerged = "parent_pr_merged"
+	overlapStaleReasonParentPRClosed = "parent_pr_closed"
+	overlapStaleReasonIdle           = "idle"
+)
+
+// DefaultScopeOverlapStaleAfter is the idle threshold past which an overlap
+// entry with no newer activity classifies stale/idle when
+// Config.ScopeOverlapStaleAfter is zero or negative.
+const DefaultScopeOverlapStaleAfter = 7 * 24 * time.Hour
+
+// scopeOverlapStaleAfter resolves the idle threshold: the configured value
+// when positive, else DefaultScopeOverlapStaleAfter.
+func (s *Server) scopeOverlapStaleAfter() time.Duration {
+	if s.cfg.ScopeOverlapStaleAfter > 0 {
+		return s.cfg.ScopeOverlapStaleAfter
+	}
+	return DefaultScopeOverlapStaleAfter
+}
+
+// overlapPREvidence is one run's PR evidence: its state and, when closed,
+// the newest close row's timestamp.
+type overlapPREvidence struct {
+	state   string
+	closeAt time.Time
+}
+
+// overlapPREvidence reads a run's PR state from its audit chain. merged wins
+// (a merge is final). closed needs a pr_closed_without_merge row with no
+// run_revived_on_reopen or run_revive_on_reopen_refused row newer than the
+// newest close (either is evidence of a reopen). Otherwise open when the run
+// records a PR URL, else none. Any failed read, or a nil AuditRepo, gives
+// unknown. Pure evidence: the stale verdict is classifyOverlapEntry's.
+func (s *Server) overlapPREvidence(ctx context.Context, r *run.Run) overlapPREvidence {
+	if s.cfg.AuditRepo == nil || r == nil {
+		return overlapPREvidence{state: overlapPRStateUnknown}
+	}
+	merged, err := s.runPRObservablyMerged(ctx, r.ID)
+	if err != nil {
+		return overlapPREvidence{state: overlapPRStateUnknown}
+	}
+	if merged {
+		return overlapPREvidence{state: overlapPRStateMerged}
+	}
+	closes, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, r.ID, CategoryPRClosedWithoutMerge)
+	if err != nil {
+		return overlapPREvidence{state: overlapPRStateUnknown}
+	}
+	var newestClose *audit.Entry
+	for _, e := range closes {
+		if e != nil && (newestClose == nil || !auditEntryBefore(e, newestClose)) {
+			newestClose = e
+		}
+	}
+	if newestClose != nil {
+		reopened := false
+		for _, category := range []string{CategoryRunRevivedOnReopen, CategoryRunReviveOnReopenRefused} {
+			rows, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, r.ID, category)
+			if err != nil {
+				return overlapPREvidence{state: overlapPRStateUnknown}
+			}
+			for _, rv := range rows {
+				if rv != nil && rv.Sequence > newestClose.Sequence {
+					reopened = true
+				}
+			}
+		}
+		if !reopened {
+			return overlapPREvidence{state: overlapPRStateClosed, closeAt: newestClose.Timestamp}
+		}
+	}
+	if r.PullRequestURL != nil && *r.PullRequestURL != "" {
+		return overlapPREvidence{state: overlapPRStateOpen}
+	}
+	return overlapPREvidence{state: overlapPRStateNone}
+}
+
+// overlapLastActivity is the newest of the run's UpdatedAt and CreatedAt,
+// every non-nil stage's UpdatedAt and CreatedAt, and the last audit entry's
+// Timestamp (last may be nil: no audit activity). It matches
+// stalesweep.lastActivity and adds Stage.CreatedAt.
+func overlapLastActivity(r *run.Run, stages []*run.Stage, last *audit.Entry) time.Time {
+	var newest time.Time
+	bump := func(t time.Time) {
+		if t.After(newest) {
+			newest = t
+		}
+	}
+	if r != nil {
+		bump(r.UpdatedAt)
+		bump(r.CreatedAt)
+	}
+	for _, st := range stages {
+		if st == nil {
+			continue
+		}
+		bump(st.UpdatedAt)
+		bump(st.CreatedAt)
+	}
+	if last != nil {
+		bump(last.Timestamp)
+	}
+	return newest
+}
+
+// overlapStagesActiveAfter reports whether any non-nil stage was created or
+// updated after t: activity newer than a PR close, so the close is not
+// taken as the run's last word (a reopen does not always write a revive row).
+func overlapStagesActiveAfter(stages []*run.Stage, t time.Time) bool {
+	for _, st := range stages {
+		if st != nil && (st.UpdatedAt.After(t) || st.CreatedAt.After(t)) {
+			return true
+		}
+	}
+	return false
+}
+
+// overlapIdleEligible reports whether a run may be judged idle at all: no
+// stage at awaiting_children (the work lives on decomposition children) and
+// none dispatched or running (the merge guard's overlapBlockingStageState: an
+// agent may be writing files).
+func overlapIdleEligible(stages []*run.Stage) bool {
+	for _, st := range stages {
+		if st == nil {
+			continue
+		}
+		if st.State == run.StageStateAwaitingChildren {
+			return false
+		}
+		if overlapBlockingStageState(st.State) {
+			return false
+		}
+	}
+	return true
+}
+
+// classifyOverlapEntry classifies one overlap entry (#5584). stages and
+// stagesOK are computeScopeOverlapFrom's own stage read. The failure contract:
+// an entry is stale only on positive evidence. Merged evidence (own or a
+// CI-retry parent's) is authoritative and needs no stage or activity read: a
+// merged run cannot land further work. Every other verdict keeps the entry
+// class code when a read it depends on fails: closed needs the stage read and
+// the close/revive reads; idle needs the stage, audit and PR reads and, for a
+// CI-retry child, the parent reads. docs_only outranks stale and keeps the
+// entry's pr_state and stale_reason.
+func (s *Server) classifyOverlapEntry(ctx context.Context, other *run.Run, paths []string, stages []*run.Stage, stagesOK bool) (class string, updatedAt time.Time, prState, staleReason string) {
+	degraded := !stagesOK
+	auditOK := false
+	var last *audit.Entry
+	if s.cfg.AuditRepo != nil {
+		got, err := s.cfg.AuditRepo.LastForRun(ctx, other.ID)
+		switch {
+		case err == nil:
+			auditOK, last = true, got
+		case errors.Is(err, audit.ErrNotFound):
+			auditOK = true
+		}
+	}
+	updatedAt = overlapLastActivity(other, stages, last)
+
+	ev := s.overlapPREvidence(ctx, other)
+	prState = ev.state
+	switch ev.state {
+	case overlapPRStateMerged:
+		staleReason = overlapStaleReasonPRMerged
+	case overlapPRStateClosed:
+		if stagesOK && !overlapStagesActiveAfter(stages, ev.closeAt) {
+			staleReason = overlapStaleReasonPRClosed
+		}
+	case overlapPRStateUnknown:
+		degraded = true
+	}
+
+	// CI-retry parent consult: a CI-retry child (RetryAttempt ==
+	// parent.RetryAttempt+1, webhook/dispatcher.go and gitlab_ciretry.go)
+	// re-executes its parent's PR, so the parent's merge or close is its own.
+	// A recovery child copies the parent's RetryAttempt (recover.go) and never
+	// matches. Single hop: a deeper retry chain stays code until idle.
+	if staleReason == "" && (prState == overlapPRStateNone || prState == overlapPRStateOpen) &&
+		other.RetryAttempt > 0 && other.ParentRunID != nil && other.DecomposedFrom == nil {
+		parent, err := s.cfg.RunRepo.GetRun(ctx, *other.ParentRunID)
+		if err != nil || parent == nil {
+			degraded = true
+		} else if other.RetryAttempt == parent.RetryAttempt+1 {
+			pev := s.overlapPREvidence(ctx, parent)
+			switch pev.state {
+			case overlapPRStateMerged:
+				prState, staleReason = overlapPRStateMerged, overlapStaleReasonParentPRMerged
+			case overlapPRStateClosed:
+				prState = overlapPRStateClosed
+				if stagesOK && !overlapStagesActiveAfter(stages, pev.closeAt) {
+					staleReason = overlapStaleReasonParentPRClosed
+				}
+			case overlapPRStateUnknown:
+				degraded = true
+			}
+		}
+	}
+
+	if staleReason == "" && !degraded && auditOK && prState != overlapPRStateUnknown &&
+		!updatedAt.IsZero() && overlapIdleEligible(stages) &&
+		s.nowFunc().Sub(updatedAt) > s.scopeOverlapStaleAfter() {
+		staleReason = overlapStaleReasonIdle
+	}
+
+	if mergeOverlapPathsDocsOnly(paths) {
+		class = overlapClassDocsOnly
+	} else if staleReason != "" {
+		class = overlapClassStale
+	} else {
+		class = overlapClassCode
+	}
+	return class, updatedAt, prState, staleReason
+}
+
+// overlapClassRank orders classes for the overlaps list: code first, then
+// stale, then docs_only.
+func overlapClassRank(class string) int {
+	switch class {
+	case overlapClassStale:
+		return 1
+	case overlapClassDocsOnly:
+		return 2
+	default:
+		return 0
+	}
 }
 
 // scopeOverlapPayload is the GET /v0/runs/{run_id}/scope-overlap body, the
@@ -227,9 +497,11 @@ func currentOverlapStage(stages []*run.Stage) *run.Stage {
 }
 
 // computeScopeOverlap intersects self's effective scope with every other
-// non-terminal run in the same repo and tenant, outside self's lineage. The
-// only returned error is a ListRuns failure; every per-candidate read failure
-// degrades (the candidate counts as unscoped, or its stage stays empty).
+// non-terminal run in the same repo and tenant, outside self's lineage, and
+// classifies each entry (classifyOverlapEntry). The only returned error is a
+// ListRuns failure; every per-candidate read failure degrades (the candidate
+// counts as unscoped, its stage stays empty, or its class stays code).
+// Overlaps sort code first, then stale, then docs_only; then issue_ref, run_id.
 func (s *Server) computeScopeOverlap(ctx context.Context, self *run.Run) (*scopeOverlapPayload, error) {
 	selfSet, ok := s.resolveOverlapScope(ctx, self)
 	return s.computeScopeOverlapFrom(ctx, self, selfSet, ok)
@@ -273,15 +545,20 @@ func (s *Server) computeScopeOverlapFrom(ctx context.Context, self *run.Run, sel
 		if other.DecomposedFrom != nil {
 			entry.DecomposedFrom = other.DecomposedFrom.String()
 		}
-		if stages, err := s.cfg.RunRepo.ListStagesForRun(ctx, other.ID); err == nil {
-			if st := currentOverlapStage(stages); st != nil {
-				entry.Stage = string(st.Type)
-				entry.StageState = string(st.State)
-			}
+		stages, stagesErr := s.cfg.RunRepo.ListStagesForRun(ctx, other.ID)
+		if stagesErr != nil {
+			stages = nil
+		} else if st := currentOverlapStage(stages); st != nil {
+			entry.Stage = string(st.Type)
+			entry.StageState = string(st.State)
 		}
+		entry.Class, entry.UpdatedAt, entry.PRState, entry.StaleReason = s.classifyOverlapEntry(ctx, other, paths, stages, stagesErr == nil)
 		out.Overlaps = append(out.Overlaps, entry)
 	}
 	sort.Slice(out.Overlaps, func(i, j int) bool {
+		if ri, rj := overlapClassRank(out.Overlaps[i].Class), overlapClassRank(out.Overlaps[j].Class); ri != rj {
+			return ri < rj
+		}
 		if out.Overlaps[i].IssueRef != out.Overlaps[j].IssueRef {
 			return out.Overlaps[i].IssueRef < out.Overlaps[j].IssueRef
 		}

@@ -168,6 +168,11 @@ func TestCanReceive_ExcludesImplementStageRoles(t *testing.T) {
 		// RoleFirstOfficer is not implement-executed (E85.6 / #4148): the
 		// captain addresses the seat by role.
 		RoleFirstOfficer: true,
+		// RoleWatch and RoleOperator (E116.4 / #5713) are not
+		// implement-executed: the watch is addressed on its repository
+		// anchor and the operator on a run anchor.
+		RoleWatch:    true,
+		RoleOperator: true,
 		// RoleImplementer is deliberately absent.
 	}
 	for _, r := range AllRoles {
@@ -232,5 +237,22 @@ func TestFirstOfficerRole(t *testing.T) {
 		if _, err := Parse([]byte(doc)); err != nil {
 			t.Fatalf("Parse(%s) = %v, want nil", doc, err)
 		}
+	}
+}
+
+// TestWatchAndOperatorRoles pins the E116.4 (#5713) roles: both are shipped
+// enum members with their schema spellings, both are addressable, and adding
+// them left implementer unaddressable.
+func TestWatchAndOperatorRoles(t *testing.T) {
+	if RoleWatch != "watch" || RoleOperator != "operator" {
+		t.Fatalf("RoleWatch/RoleOperator = %q/%q, want watch/operator (the schema enum members)", RoleWatch, RoleOperator)
+	}
+	for _, r := range []Role{RoleWatch, RoleOperator} {
+		if !CanReceive(r) {
+			t.Errorf("CanReceive(%q) = false, want true: the role is not implement-executed", r)
+		}
+	}
+	if CanReceive(RoleImplementer) {
+		t.Error("CanReceive(implementer) = true, want false (ARCHITECTURE §6 invariant #8)")
 	}
 }

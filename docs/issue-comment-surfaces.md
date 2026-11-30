@@ -991,8 +991,13 @@ Notes:
   the issue thread and it is not in `activityCategories`. It records which
   OTHER non-terminal runs in the repo and tenant share files with the settling
   plan's effective scope, with payload `{run_id, self_scope_resolved,
-  overlaps:[{run_id, issue_ref, decomposed_from, stage, stage_state, paths}],
-  scanned_runs, unscoped_runs, truncated, stage_id}`. Like `plan_warnings` it
+  overlaps:[{run_id, issue_ref, decomposed_from, stage, stage_state, paths,
+  class, updated_at, pr_state, stale_reason}], scanned_runs, unscoped_runs,
+  truncated, stage_id}`. Each entry's `class` is `code`, `docs_only` or
+  `stale` and `pr_state` is `open`, `merged`, `closed`, `none` or `unknown`
+  (#5584); `stale_reason` (`pr_merged`, `pr_closed`, `parent_pr_merged`,
+  `parent_pr_closed` or `idle`) is absent when no stale evidence exists and
+  may accompany class `docs_only`. Like `plan_warnings` it
   is advisory + fail-open and written ONLY when an overlap exists — a clean
   check writes no entry, so the live `GET /v0/runs/{run_id}/scope-overlap`
   (not the audit log) answers "checked and clean". The row is the snapshot the

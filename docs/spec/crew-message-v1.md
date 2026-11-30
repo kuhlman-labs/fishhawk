@@ -26,15 +26,15 @@ There is deliberately **no runner and no CLI mirror**: the runner neither writes
 |---|---|---|---|
 | `schema_version` | string, const `crew-message-v1` | yes | contract discriminator; a future major is a new file, never a break in place |
 | `type` | enum | yes | `consult`, `finding`, `work_request`, `notice`, `escalation` — selects the payload shape |
-| `sender_role` | crew role | yes | on the wire the server **derives** this from the caller's identity (a run token's executing stage, `first_officer` for a first-officer seat token, or `captain` for an operator) and never takes it from a request body: a body may omit it or repeat the derived role, and any other value is refused `sender_role_not_settable` (rule 3) |
+| `sender_role` | crew role | yes | on the wire the server **derives** this from the caller's identity (a run token's executing stage, `first_officer` for a first-officer seat token, `watch` for a watch-seat token, or `captain` for an operator) and never takes it from a request body: a body may omit it or repeat the derived role, and any other value is refused `sender_role_not_settable` (rule 3) |
 | `recipient_role` | crew role | yes | the addressee; see [Invariants](#invariants) — the schema alone does **not** enforce invariant #8 |
-| `anchor` | object | yes | exactly one of `run_id` (uuid), `issue_ref`, `decision_record_id` |
+| `anchor` | object | yes | exactly one of `run_id` (uuid), `issue_ref`, `decision_record_id`, `repository` (`owner/name`: two or more `/`-separated segments of `[A-Za-z0-9._-]`, 3-255 bytes; ADR-151 D7, E116.4 / #5713). `repository` addresses everyone on a repository and, like the other run-less anchors, is recorded on the account's global chain |
 | `payload` | object | yes | narrowed to one closed per-type shape by the `allOf` `if`/`then` arms |
 | `evidence` | array of `{kind, ref}` | no | `kind` ∈ `audit_entry`, `run`, `stage`, `issue`, `decision_record`, `url` — **no** file/path member, by design |
 | `response_required` | boolean (default `false`) | no | legal only on `consult` and `escalation`; enforced in Go, not in the schema |
 | `deadline` | RFC 3339 date-time | no | after it, the sender stops waiting; an unanswered consult times out to "no answer" and never blocks the stage |
 
-The crew-role enum is closed: `captain`, `planner`, `architect`, `historian`, `security`, `reviewer`, `implementer`, `first_officer` (the ADR-089 seat, added additively by E85.6 / #4148). Adding a role is an additive change within this major (AGENTS.md schema-change checklist step 1) and must be added to `crewmessage.AllRoles` in the same change — `TestSchemaRoleEnumMatchesAllRoles` pins the two sides against each other in both directions.
+The crew-role enum is closed: `captain`, `planner`, `architect`, `historian`, `security`, `reviewer`, `implementer`, `first_officer` (the ADR-089 seat, added additively by E85.6 / #4148), `watch` (the ADR-151 officer of the watch, server-derived for a watch-seat token) and `operator` (recipient-only: no identity derives it, and an operator identity still sends as `captain`), both added additively by E116.4 / #5713. Adding a role is an additive change within this major (AGENTS.md schema-change checklist step 1) and must be added to `crewmessage.AllRoles` in the same change — `TestSchemaRoleEnumMatchesAllRoles` pins the two sides against each other in both directions.
 
 ## Payloads
 
@@ -58,7 +58,9 @@ Two layers carry the invariants, and **which layer** matters.
 |---|---|---|
 | Rule 2 — a message cannot express scope paths, constraints, delegation or a gate outcome | **schema** | `additionalProperties: false` on every object-typed subschema, plus the deliberate absence of the authority vocabulary (`scope`, `files`, `constraints`, `forbidden_paths`, `max_files_changed`, `delegation`, `delegated`, `autonomy`, `approval`, `approved`, `gate`, `verdict`, `outcome`) from every property name. Pinned by `TestSchema_ClosedAtEveryLevel` and `TestSchema_DeclaresNoAuthorityVocabulary`, which walk the **shipped** document |
 | Rule 3 — addresses are roles, never model instances | **schema** | the closed `crew-role` enum. `"claude-opus-5"` is not a role, so it is structurally unaddressable |
-| Exactly one anchor | **schema** | the `anchor` `oneOf` over three single-member arms: zero anchors match no arm, two match two |
+| Exactly one anchor | **schema** | the `anchor` `oneOf` over four single-member arms (`run_id`, `issue_ref`, `decision_record_id`, `repository`): zero anchors match no arm, two match two |
+| A message to `operator` is run-anchored; a message to `watch` is repository-anchored | **schema** | two root `allOf` `if`/`then` arms on `recipient_role` (ADR-151 D7, E116.4 / #5713). The `operator` arm follows D7 as ratified: run only, so a repository-wide notice is addressed to `captain` |
+| The watch lane (type, recipient, anchor inside the seat) | **route** | `POST /v0/crew-messages` (`authorizeWatchSend`), like the first-officer lane; see [Watch messages](#watch-messages) |
 | ARCHITECTURE §6 invariant #8 — no message is delivered to an implement stage | **Go only** | `crewmessage.CanReceive`, returning `ErrRecipientNotAddressable` |
 | ADR-081 D1 — `response_required` only on the synchronously-answered types | **Go only** | `ErrResponseNotAnswerable` |
 | No object repeats a member name | **Go only** | `ErrDuplicateMember`. JSON permits a repeated member and every decoder accepts one, but they disagree on its meaning — a generic decode REPLACES, a typed decode into a struct field MERGES — so `{"anchor":{"run_id":…},"anchor":{"issue_ref":…}}` presents ONE anchor to the schema `oneOf` and TWO to the decoded `Message`. Refusing duplicates up front is what keeps exactly-one-anchor true of the typed value |
@@ -94,6 +96,29 @@ The captain can address `first_officer`; the seat reads its mailbox through `GET
 **Blocking conversion.** A seat `finding` is BLOCKING iff one of its `audit_entry` evidence refs is the decimal sequence of a `specialist_job_completed` entry on the anchor run's own chain whose job — re-read through the specialist-job store under the run's account — is completed, verdict `fail`, provenance `runner_attested` (`specialistjob.BlockingEligible`, #4363) and about the anchor run. The server then inserts a concern (`provenance: first_officer`, `category: crew_finding`, `check_key: first_officer:job:<job_id>`, severity = the finding's, default `medium`), THEN disposes the finding `accepted`, and appends `crew_finding_converted` with `provenance` and `blocking_basis {specialist_job_id, completed_sequence}` (actor `system`). The 201 send response carries `blocking_concern_id`, or `blocking_conversion_error` when the insert did not land — the finding then stays OPEN and advisory. Every other seat finding (bearer provenance, a pass/inconclusive verdict, another run's sequence, a non-numeric ref, judgement alone) stays advisory.
 
 While a `first_officer` concern is open, plan approve (plan-kind), review approve (implement-kind) and `POST /v0/runs/{id}/merge` refuse 409 `first_officer_finding_open`; a reject is never held. The captain clears it through the existing concern surface (waive with a reason, defer, or a fix-up naming it).
+
+## Watch messages
+
+E116.4 / #5713 (ADR-151 D2, D7). An officer-of-the-watch **seat** is an API token whose subject is `watch/<repository>` (contract: `backend/internal/watchseat/README.md`; its profile carries `write:messages`). On `POST /v0/crew-messages` the server derives `sender_role: watch` and actor `agent` for it, and refuses — before any append — every send outside the watch lane:
+
+| Refused send | Answer |
+|---|---|
+| type other than `notice` / `escalation` (no `work_request`, `consult`, `finding`) | 403 `watch_type_not_permitted` |
+| an escalation to anyone but `captain`; a notice to anyone but `captain` or `operator` | 403 `watch_recipient_not_permitted` |
+| an escalation not on the `repository` anchor | 403 `watch_anchor_out_of_seat` (`escalation_requires_repository_anchor`) |
+| a `repository` anchor other than the seat's | 403 `watch_anchor_out_of_seat` (`repository_mismatch`) |
+| a run of another repository | 403 `watch_anchor_out_of_seat` (`run_outside_repository`) |
+| an `issue_ref` or `decision_record_id` anchor | 403 `watch_anchor_out_of_seat` (`anchor_kind_not_permitted`) |
+| a run that is missing or in another account | 404 `run_not_found` |
+| the anchor run cannot be read | 503 `watch_seat_unverifiable` |
+
+Every refusal writes one `watch_action_refused` row on the account's global chain. Because a message to `operator` must be run-anchored (the schema rule above), a repository-anchored watch notice or escalation is addressed to `captain`; any `read:audit` operator still lists it with `GET /v0/crew-messages?repository=<owner/name>`.
+
+**Read binding.** The watch lists only `GET /v0/crew-messages?repository=<seat repository>` (the REST fence refuses any other value, `403 watch_repository_mismatch`) and reads one message only when it is repository-anchored on its repository; every other message is `404 crew_message_not_found`, so existence does not leak. The captain addresses the watch on its repository anchor (`recipient_role: watch` requires `repository`).
+
+**Ruling as advice.** A captain ruling on a watch escalation is advice to the watch. It is never folded into binding plan text (`resolveDecidedCrewEscalations` skips a watch-sent root), unlike a planner or reviewer escalation.
+
+**No page yet.** A watch escalation pages nobody until ADR-151 D10 paging lands (#5769): the root-escalation page needs a run anchor, and every watch escalation is repository-anchored. The repository anchor also keeps watch escalations off run chains, where an open escalation would hold that run's auto-drive without the `hold_dispatch` grant.
 
 ## Example
 

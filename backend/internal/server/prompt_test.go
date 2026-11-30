@@ -18370,3 +18370,34 @@ func TestGetStagePrompt_RunContextVerifyRule_ConflictResolutionFailsClosed(t *te
 	s.Handler().ServeHTTP(w, req)
 	check("unsigned /prompt-render", w)
 }
+
+// TestResolveDecidedCrewEscalations_WatchSentRulingIsAdvice (E116.4 / #5713,
+// ADR-151 D2): a captain's ruling on a WATCH-sent escalation is advice to the
+// watch, never binding plan text. Both roots are seeded BY CONSTRUCTION
+// through Mailbox.Send (the schema admits a run-anchored watch escalation; the
+// route never would) and decided over the real decide handler (user actor).
+// The planner ruling is the control arm: the guard discriminates on the
+// sender rather than dropping every ruling. Mutating `if
+// p.Message.SenderRole == crewmessage.RoleWatch {` to `if false {` folds both.
+func TestResolveDecidedCrewEscalations_WatchSentRulingIsAdvice(t *testing.T) {
+	f := newCrewPG(t)
+	ctx := context.Background()
+	runID := f.seedRun(t, run.StageTypePlan)
+	watchRow, err := f.mailbox.Send(ctx, crewmessage.SendParams{
+		RawMessage: []byte(escalationDocFrom("watch", runAnchor(runID), "WATCH-ESCALATION-SUMMARY")),
+		Actor:      crewmessage.Actor{Kind: audit.ActorAgent, Subject: "watch/kuhlman-labs/fishhawk"},
+	})
+	if err != nil {
+		t.Fatalf("seed watch escalation: %v", err)
+	}
+	plannerSeq := seedRootEscalation(t, f, runID, "PLANNER-ESCALATION-SUMMARY")
+	for _, seq := range []int64{watchRow.SentSequence, plannerSeq} {
+		if w := f.decide(t, seq, "accepted", "RULING-REASON"); w.Code != http.StatusOK {
+			t.Fatalf("decide %d status = %d; body = %s", seq, w.Code, w.Body.String())
+		}
+	}
+	got := f.srv.resolveDecidedCrewEscalations(ctx, runID)
+	if len(got) != 1 || got[0].Sequence != plannerSeq {
+		t.Fatalf("folded rulings = %+v, want exactly the planner's (%d), never the watch's (%d)", got, plannerSeq, watchRow.SentSequence)
+	}
+}
