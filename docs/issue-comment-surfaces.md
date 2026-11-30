@@ -484,6 +484,18 @@ Notes:
       a later approval or fix-up never records-and-skips a crew-escalation page.
       Only a reviewer-reject page, the #5308 acceptance dispatch page, the
       two #5497 stall-watch pages and the #5562 driver-act page are resolvable.
+  - **`acceptance_scenarios_not_pushed` (#5307) is CHAIN-ONLY.**
+    `server/pullrequest.go` `recordAcceptanceScenariosNotPushed` appends it on
+    the acceptance runner's signed NON-push persist report
+    `{persist_outcome, push_attempted, reason, branch, auth_method,
+    attempt_sequence, report_key}`, one row per attempt. It has no Notifier
+    method, no `activityCategories` entry and no page-class projection, and it
+    triggers no anchor rebuild: no issue-comment surface renders it. It is
+    WITHHELD from run-bound reads (`withholdScopeOverlapFromRunBound`, an
+    interim ADR-106 entry) because its `reason` is untrusted runner-reported
+    text (agent-choosable file names and git stderr, stripped, redacted and
+    bounded). The operator reads it through `fishhawk_list_audit`, and the
+    `fishhawk_await_stage` acceptance verdict hold reads it.
   - **Acceptance scenario-corpus reports (E72.4, #3328)** — two kinds written
     by `server/pullrequest.go` on the acceptance runner's post-verdict report,
     each followed by an anchor rebuild (no new comment surface, no page-class

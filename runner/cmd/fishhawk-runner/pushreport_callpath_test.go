@@ -210,7 +210,7 @@ func TestPersistAndReport_PushReportFailedThenUploadTrace(t *testing.T) {
 				runBranch: "fishhawk/run-callpath", prNumber: 742, issue: 101,
 				criteria: []upload.AcceptanceCriterionEntry{{ID: "crit-b", Statement: "s", Drivable: true}},
 				retired:  retired,
-			}, head, passedVerdictFor("crit-b"), drop, io.Discard)
+			}, head, passedVerdictFor("crit-b"), drop, nil, io.Discard)
 
 			if got := b.count(routeAcceptPushed); got != tc.attempts {
 				t.Errorf("assert: report attempts = %d, want %d", got, tc.attempts)
