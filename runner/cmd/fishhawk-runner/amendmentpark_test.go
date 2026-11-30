@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agent"
+	"github.com/kuhlman-labs/fishhawk/runner/internal/gitops"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/upload"
 )
 
@@ -112,6 +113,7 @@ func amendParkManifests(t *testing.T, f *amendParkFixture) []map[string]any {
 			"amendment_park_pending": m.AmendmentParkPending,
 			"agent_failed":           m.AgentFailed,
 			"agent_failure_category": m.AgentFailureCategory,
+			"agent_failure_reason":   m.AgentFailureReason,
 		})
 	}
 	return out
@@ -281,19 +283,28 @@ func TestRun_AmendmentWaitExpired_EligiblePending_Parks(t *testing.T) {
 }
 
 // TestRun_AmendmentWaitExpired_NotParkBound_FailsCategoryC is test (36): a
-// wait-expired pass that cannot park ships agent_failed + category C, sends no
-// park report, never self-retries (agent_self_retry with budget left) and is
-// never category A.
+// wait-expired pass that cannot park (capability absent, nothing pending, a
+// decomposition child, a fix-up pass, --no-pr) ships agent_failed + category
+// C, sends no park report, never self-retries (agent_self_retry with budget
+// left) and is never category A. Counterfactual: drop the cfg.fixup leg of
+// amendmentParkEligible; FixupPass parks. The cfg.noPR leg is MASKED here:
+// run() skips undecided-amendment detection under --no-pr, so a no-PR pass is
+// never park-bound whatever eligibility says; TestAmendmentParkEligible's no-pr
+// row pins that leg.
 func TestRun_AmendmentWaitExpired_NotParkBound_FailsCategoryC(t *testing.T) {
 	cases := []struct {
 		name       string
 		capability bool
 		amendments []upload.ScopeAmendment
 		child      bool
+		fixup      bool
+		noPR       bool
 	}{
-		{"CapabilityAbsent", false, amendParkPending(), false},
-		{"NothingPending", true, nil, false},
-		{"DecompositionChild", true, amendParkPending(), true},
+		{name: "CapabilityAbsent", capability: false, amendments: amendParkPending()},
+		{name: "NothingPending", capability: true},
+		{name: "DecompositionChild", capability: true, amendments: amendParkPending(), child: true},
+		{name: "FixupPass", capability: true, amendments: amendParkPending(), fixup: true},
+		{name: "NoPR", capability: true, amendments: amendParkPending(), noPR: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -304,7 +315,15 @@ func TestRun_AmendmentWaitExpired_NotParkBound_FailsCategoryC(t *testing.T) {
 			if tc.child {
 				p.DecomposedFromRunID = "99999999-2222-3333-4444-555555555555"
 			}
-			got, out := f.run(t)
+			if tc.fixup {
+				p.Fixup = true
+				p.FixupBranch = "fishhawk/run-11111111/stage-22222222"
+			}
+			var extra []string
+			if tc.noPR {
+				extra = append(extra, "--no-pr")
+			}
+			got, out := f.run(t, extra...)
 			if got != exitFailure {
 				t.Errorf("run = %d, want exitFailure:\n%s", got, out)
 			}
@@ -339,27 +358,81 @@ func TestRun_AmendmentWaitExpired_NotParkBound_FailsCategoryC(t *testing.T) {
 // approval condition 5: a wait-expired, otherwise park-bound pass still runs
 // the path-constraint evaluation the res.OK-gated agent loop skipped, and a
 // failing evaluation makes it NOT park-bound: no park flag, no park report,
-// category C. The control twin (no constraints flags) parks, which is what
-// makes the evaluation the only thing in the path.
+// category C. "violation" is a VALID constraints file the diff violates (the
+// enforceConstraints arm, told apart from the diff==nil arm by the violation
+// reason on the manifest); "config_invalid" is malformed JSON. The control
+// twin, a valid file the diff satisfies, parks, which makes the violation the
+// only thing in the path. Counterfactual: drop the `parkBound = false` in the
+// enforceConstraints arm; the violation case parks.
 func TestRun_AmendmentWaitExpired_ConstraintFailure_NotParkBound_FailsC(t *testing.T) {
-	f := amendParkSetup(t, true, amendParkPending(), agent.ErrAmendmentWaitExpired)
-	cfgPath := filepath.Join(t.TempDir(), "constraints.json")
-	if err := os.WriteFile(cfgPath, []byte("{not json"), 0o600); err != nil {
-		t.Fatal(err)
+	cases := []struct {
+		name, config, wantReason string
+		wantPark                 bool
+	}{
+		{name: "violation", config: `{"ForbiddenPaths":["mod/**"]}`, wantReason: "constraint violations:"},
+		{name: "config_invalid", config: "{not json", wantReason: "constraints: parse"},
+		{name: "control_valid_no_violation", config: `{"ForbiddenPaths":["nowhere/**"]}`, wantPark: true},
 	}
-	got, out := f.run(t, "--constraints-file", cfgPath, "--check-base-ref", "main")
-	if got != exitFailure {
-		t.Errorf("run = %d, want exitFailure:\n%s", got, out)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := amendParkSetup(t, true, amendParkPending(), agent.ErrAmendmentWaitExpired)
+			cfgPath := filepath.Join(t.TempDir(), "constraints.json")
+			if err := os.WriteFile(cfgPath, []byte(tc.config), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, out := f.run(t, "--constraints-file", cfgPath, "--check-base-ref", "main")
+			ms := amendParkManifests(t, f)
+			if len(ms) == 0 {
+				t.Fatalf("no trace uploaded:\n%s", out)
+			}
+			if tc.wantPark {
+				if got != exitOK || strings.Join(f.prOutcomes(), ",") != upload.OutcomeAmendmentPark {
+					t.Fatalf("control: run = %d, reports = %v; want exitOK and one park report:\n%s", got, f.prOutcomes(), out)
+				}
+				return
+			}
+			if got != exitFailure {
+				t.Errorf("run = %d, want exitFailure:\n%s", got, out)
+			}
+			for _, o := range f.prOutcomes() {
+				if o == upload.OutcomeAmendmentPark {
+					t.Errorf("park report sent although the constraint evaluation failed: %v", f.prOutcomes())
+				}
+			}
+			for _, m := range ms {
+				if m["amendment_park_pending"] != false || m["agent_failed"] != true || m["agent_failure_category"] != "C" {
+					t.Errorf("manifest %v: want agent_failed C and no park flag", m)
+				}
+				if r, _ := m["agent_failure_reason"].(string); !strings.Contains(r, tc.wantReason) {
+					t.Errorf("manifest reason %q, want it to contain %q", r, tc.wantReason)
+				}
+			}
+		})
 	}
-	for _, o := range f.prOutcomes() {
-		if o == upload.OutcomeAmendmentPark {
-			t.Errorf("park report sent although the constraint evaluation failed: %v", f.prOutcomes())
-		}
+}
+
+// TestRun_ParkBound_DiffCoverageDeclared_SkipsGate: a park-bound pass on a
+// stage that declares diff coverage never runs the coverage gate, so a fatal
+// gate failure (its throwaway commit could not be undone) can never be
+// discarded by the park. The pass parks and exits OK with the gate seam
+// uncalled. Counterfactual: drop `!parkBound` from the diff-coverage block; the
+// seam is called once and its fatal demotion is overwritten by the park.
+func TestRun_ParkBound_DiffCoverageDeclared_SkipsGate(t *testing.T) {
+	f := amendParkSetup(t, true, amendParkPending(), nil)
+	f.fu.promptResp.DiffCoverage = &upload.DiffCoverageConfig{Command: "true", ReportPath: "coverage.lcov", MinNewLineCoverage: 80, BaseRef: "main"}
+	calls := 0
+	orig := diffCoverageGate
+	t.Cleanup(func() { diffCoverageGate = orig })
+	diffCoverageGate = func(context.Context, config, *upload.DiffCoverageConfig, string, string) (agent.Event, error) {
+		calls++
+		return agent.Event{Kind: "diff_coverage"}, errors.New("diff coverage: reset of the throwaway commit failed")
 	}
-	for _, m := range amendParkManifests(t, f) {
-		if m["amendment_park_pending"] != false || m["agent_failed"] != true || m["agent_failure_category"] != "C" {
-			t.Errorf("manifest %v: want agent_failed C and no park flag", m)
-		}
+	got, out := f.run(t)
+	if calls != 0 {
+		t.Errorf("diff-coverage gate calls = %d on a park-bound pass, want 0", calls)
+	}
+	if got != exitOK || strings.Join(f.prOutcomes(), ",") != upload.OutcomeAmendmentPark {
+		t.Errorf("run = %d, reports = %v; want exitOK and one park report:\n%s", got, f.prOutcomes(), out)
 	}
 }
 
@@ -384,7 +457,10 @@ func TestRun_AmendmentPark_ExpiredStartKey_ReissuesAndParks(t *testing.T) {
 // TestRun_VerifyFixReinvoke_AmendmentWaitExpired_FailsC is approval
 // condition 4's run()-level test: a verify-fix re-invoke stopped at the
 // wait-poll bound is NOT retried and fails the stage category C with nothing
-// pushed.
+// pushed, and against a supports_push_resume backend the category-C report
+// carries no reverify checkpoint (no ResumeKind, HeadSHA or Branch) and no
+// verify head is pinned. Counterfactual: drop the verifyFixAmendWaitExpired
+// withhold in the verify-head pin block; the red head is pinned and armed.
 func TestRun_VerifyFixReinvoke_AmendmentWaitExpired_FailsC(t *testing.T) {
 	pinAmendmentWatchInterval(t)
 	repo := verifyFixBaseRepo(t)
@@ -403,6 +479,8 @@ func TestRun_VerifyFixReinvoke_AmendmentWaitExpired_FailsC(t *testing.T) {
 	fu := newFakeUploader(t)
 	fu.promptResp = undecidedVerifyFixPrompt()
 	fu.promptResp.SupportsAmendmentPark = true
+	// A backend that decodes resume_kind: a reverify checkpoint MAY be armed.
+	fu.promptResp.SupportsPushResume = true
 	fu.traceStageState = traceStageStateRunning
 	withFakeUploader(t, fu)
 	fp := &fakePusher{}
@@ -413,6 +491,10 @@ func TestRun_VerifyFixReinvoke_AmendmentWaitExpired_FailsC(t *testing.T) {
 	if got := run(verifyFixRunArgs(repo, filepath.Join(t.TempDir(), "trace.jsonl.gz")), &stderr); got != exitFailure {
 		t.Errorf("run = %d, want exitFailure:\n%s", got, stderr.String())
 	}
+	// The verify head is RED and the fix never landed: no verify-head pin and
+	// no reverify checkpoint on the category-C report (the retry must re-run
+	// the agent with the amendment decision folded).
+	assertNoReverifyArmed(t, repo, fu, stderr.String(), verifyPinSkipAmendmentWaitExpired)
 	if invoker.callIdx != 2 {
 		t.Errorf("Invoke calls = %d, want 2 (initial + one fix re-invoke, never retried)", invoker.callIdx)
 	}
@@ -433,6 +515,65 @@ func TestRun_VerifyFixReinvoke_AmendmentWaitExpired_FailsC(t *testing.T) {
 	}
 	if !sawC {
 		t.Errorf("want a category-C failed report, got %+v", fu.gotPRCalls)
+	}
+}
+
+// TestRun_BaseRebaseReinvoke_AmendmentWaitExpired_FailsC is approval
+// condition 4's base-rebase arm: the re-land re-invoke stopped at the
+// wait-poll bound is attempted EXACTLY once (never infra-retried), the stage
+// reports a category-C failure (not the conflict's category B), no park report
+// is sent and nothing is pushed past the conflicting first push.
+// Counterfactuals: drop the early return in reinvokeOnBaseRebaseConflict; the
+// re-invoke is retried. Drop the `prErr = rerr` override; the report is
+// category B.
+func TestRun_BaseRebaseReinvoke_AmendmentWaitExpired_FailsC(t *testing.T) {
+	implementEnv(t, "kuhlman-labs/fishhawk", "main")
+	fi := &fakeInvoker{
+		cannedSeq: []agent.Result{{OK: true}, {OK: false, Events: []agent.Event{{Kind: "amendment_wait_expired"}}}},
+		errSeq:    []error{nil, agent.ErrAmendmentWaitExpired},
+	}
+	withFakeInvoker(t, fi)
+	fu := newFakeUploader(t)
+	fu.promptResp = &upload.FetchedPrompt{
+		StageID:               "22222222-3333-4444-5555-666666666666",
+		StageType:             "implement",
+		Prompt:                "implement",
+		PromptHash:            "h",
+		SupportsAmendmentPark: true,
+	}
+	withFakeUploader(t, fu)
+	fp := &fakePusher{err: gitops.ErrBaseRebaseConflict}
+	fpr := &fakePROpener{}
+	withFakeGitOps(t, fp, fpr)
+
+	var stderr strings.Builder
+	got := run([]string{
+		"--run-id", "11111111-2222-3333-4444-555555555555",
+		"--backend-url", "https://api.fishhawk.test",
+		"--workflow", "feature_change", "--stage", "implement",
+		"--stage-id", "22222222-3333-4444-5555-666666666666",
+		"--fetch-prompt", "--upload-trace",
+	}, &stderr)
+	if got != exitFailure {
+		t.Errorf("run = %d, want exitFailure:\n%s", got, stderr.String())
+	}
+	if fi.callIdx != 2 {
+		t.Errorf("Invoke calls = %d, want 2 (agent pass + exactly one re-land re-invoke)", fi.callIdx)
+	}
+	if fp.calls != 1 || fpr.gotArgs != nil {
+		t.Errorf("CommitAndPush calls = %d, PR opened = %v; want 1 (the conflicting push only) and no PR", fp.calls, fpr.gotArgs != nil)
+	}
+	var failed []upload.ShipPullRequestArgs
+	for _, c := range fu.gotPRCalls {
+		if c.Outcome == upload.OutcomeAmendmentPark {
+			t.Error("a re-invoke must never park")
+		}
+		if c.Outcome == "failed" {
+			failed = append(failed, c)
+		}
+	}
+	if len(failed) != 1 || failed[0].Category != "C" {
+		t.Fatalf("failed reports = %+v, want exactly one category C", failed)
 	}
 }
 

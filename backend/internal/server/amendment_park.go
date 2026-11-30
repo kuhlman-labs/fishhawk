@@ -49,6 +49,7 @@ const (
 	errCodeAmendmentParkLost             = "amendment_park_lost"
 	errCodeAmendmentParkRequiresDecision = "amendment_park_requires_amendment_decision"
 	errCodeAmendmentParked               = "amendment_parked"
+	errCodeAmendmentParkTraceHeld        = "amendment_park_trace_held"
 
 	amendmentParkReason = "the agent phase ended with a mid-stage scope amendment still pending; the stage is parked, not failed"
 	amendmentParkResume = "deciding every pending amendment (approve or deny) with fishhawk_decide_scope_amendment resumes the stage in place: " +
@@ -106,11 +107,13 @@ func validateAmendmentParkCheckpoint(runID, stageID uuid.UUID, ref, sha string) 
 }
 
 // parkAmendmentPendingStage handles the amendment_park /pull-request outcome.
-// Order: checkpoint shape (400), implement stage (409), an existing park for
-// this attempt (200, nothing changes: approval condition 2), eligibility (409:
-// decomposition child, fix-up pass), the server-derived pending set (409 when
-// empty), the park CAS, then the post-CAS re-check that resumes at once when
-// nothing is still pending. It never answers 2xx for a park that did not land.
+// Order: checkpoint shape (400), implement stage (409), an existing park in the
+// stage's current episode (200, nothing changes: approval condition 2; see
+// amendmentParkEpisode), eligibility (409: decomposition child, fix-up pass;
+// 500 when the fix-up ledger is unreadable), the server-derived pending set
+// (409 when empty), the park CAS, then the post-CAS re-check that resumes at
+// once when nothing is still pending. It never answers 2xx for a park that did
+// not land.
 func (s *Server) parkAmendmentPendingStage(w http.ResponseWriter, r *http.Request, runID uuid.UUID,
 	stage *run.Stage, pr *pullRequestBody, authMethod string, actorKind audit.ActorKind, actorSubject *string) {
 	ctx := r.Context()
@@ -134,10 +137,11 @@ func (s *Server) parkAmendmentPendingStage(w http.ResponseWriter, r *http.Reques
 	}
 
 	// Approval condition 2: a redelivered report for a park that already landed
-	// on this attempt (still parked, partially decided, or already resumed)
-	// answers 200 and changes nothing. Checked BEFORE the not-pending 409, which
-	// a resumed park would otherwise draw.
-	parked, err := s.amendmentParkedForAttempt(ctx, runID, stage)
+	// (still parked, partially decided, or already resumed, including after the
+	// resume's Advance re-dispatched the stage) answers 200 and changes nothing.
+	// Checked BEFORE the not-pending 409, which a resumed park would otherwise
+	// draw.
+	parked, err := s.amendmentParkEpisode(ctx, runID, stage, pr.PendingAmendmentIDs)
 	if err != nil {
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
 			"read amendment park entries failed", map[string]any{"error": err.Error()})
@@ -154,7 +158,10 @@ func (s *Server) parkAmendmentPendingStage(w http.ResponseWriter, r *http.Reques
 	// Eligibility (constraint E): a decomposition child and a fix-up pass keep
 	// today's path. The fix-up predicate is the prompt serve's own:
 	// resolveFixupConcerns returns the newest stage-bound stage_fixup_triggered
-	// entry carrying concerns, with no consumption filter.
+	// entry carrying concerns, with no consumption filter. It reads an
+	// unreadable ledger as "no fix-up" (WARN and nil), so the ledger is read
+	// here first with its error surfaced: a read failure answers 500 and parks
+	// nothing, never admitting a fix-up pass on a flapping read.
 	runRow, err := s.cfg.RunRepo.GetRun(ctx, runID)
 	if err != nil {
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
@@ -165,6 +172,11 @@ func (s *Server) parkAmendmentPendingStage(w http.ResponseWriter, r *http.Reques
 		s.writeError(w, r, http.StatusConflict, errCodeAmendmentParkIneligible,
 			"a decomposition child does not park for a pending scope amendment; it keeps the withheld-reinvoke path",
 			map[string]any{"reason": "decomposition_child"})
+		return
+	}
+	if _, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, CategoryStageFixupTriggered); err != nil {
+		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
+			"read fix-up trigger entries failed; the stage was not parked", map[string]any{"error": err.Error()})
 		return
 	}
 	if len(s.resolveFixupConcerns(ctx, runID, stageID)) > 0 {
@@ -299,16 +311,32 @@ func (s *Server) pendingAmendmentsForStage(ctx context.Context, runID, stageID u
 	return out, nil
 }
 
-// amendmentParkedForAttempt reports whether a stage_amendment_parked entry
-// already exists for the stage's current attempt (StageAttemptToken of its
-// dispatched_at, recorded on the entry).
-func (s *Server) amendmentParkedForAttempt(ctx context.Context, runID uuid.UUID, stage *run.Stage) (bool, error) {
-	entries, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, CategoryStageAmendmentParked)
+// amendmentParkEpisode reports whether the stage's CURRENT episode carries an
+// amendment park, so a redelivered park report answers 200 duplicate, a failed
+// report is refused and a redelivered flagged trace moves nothing. It holds
+// when any of these does:
+//
+//   - (a) a stage_amendment_parked entry was recorded on the stage's current
+//     attempt (run.StageAttemptToken of dispatched_at, stored on the entry):
+//     still parked, partially decided, or resumed before any re-dispatch;
+//   - (b) the stage was resumed (a stage_amendment_park_resumed entry exists
+//     for it) and sits in a pre-running state (pending, awaiting_host_dispatch,
+//     dispatched). The resume's Advance re-dispatches the stage and the
+//     migration 0072 trigger re-stamps dispatched_at, so (a) alone misses the
+//     parked attempt from then on; no new attempt has reached running yet,
+//     because the prompt fetch is what flips dispatched -> running;
+//   - (c) reportedIDs (a park report's pending_amendment_ids) name an amendment
+//     a resume already settled. Amendment ids are unique and a decided row never
+//     returns to pending, so a NEW attempt's report never names one: only a
+//     redelivery of the parked attempt's report can, whatever state the resumed
+//     stage has reached since (a running new attempt included).
+func (s *Server) amendmentParkEpisode(ctx context.Context, runID uuid.UUID, stage *run.Stage, reportedIDs []string) (bool, error) {
+	parks, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, CategoryStageAmendmentParked)
 	if err != nil {
 		return false, err
 	}
 	attempt := run.StageAttemptToken(stage.DispatchedAt)
-	for _, e := range entries {
+	for _, e := range parks {
 		if e.StageID == nil || *e.StageID != stage.ID {
 			continue
 		}
@@ -319,13 +347,42 @@ func (s *Server) amendmentParkedForAttempt(ctx context.Context, runID uuid.UUID,
 			return true, nil
 		}
 	}
+	resumes, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, CategoryStageAmendmentParkResumed)
+	if err != nil {
+		return false, err
+	}
+	preRunning := stage.State == run.StageStatePending || stage.State == run.StageStateAwaitingHostDispatch ||
+		stage.State == run.StageStateDispatched
+	for _, e := range resumes {
+		if e.StageID == nil || *e.StageID != stage.ID {
+			continue
+		}
+		if preRunning {
+			return true, nil
+		}
+		var p struct {
+			AmendmentIDs []string `json:"amendment_ids"`
+		}
+		if json.Unmarshal(e.Payload, &p) != nil {
+			continue
+		}
+		for _, id := range reportedIDs {
+			if slices.Contains(p.AmendmentIDs, id) {
+				return true, nil
+			}
+		}
+	}
 	return false, nil
 }
 
 // refuseFailedReportOnAmendmentPark refuses a failed /pull-request report for an
-// implement stage that is no longer running because an amendment park on its
-// current attempt moved it (approval condition 2). It writes the 409 and
-// reports true when it refused; every other stage falls through unchanged.
+// implement stage that is no longer running because an amendment park in its
+// current episode moved it (approval condition 2; see amendmentParkEpisode):
+// parked, or resumed, before or after the resume's re-dispatch. It writes the
+// response and reports true when it refused; every other stage falls through
+// unchanged. An unreadable park ledger FAILS CLOSED: 500, nothing failed, so
+// the runner retries the report rather than failing a stage the ledger may
+// show resumed.
 func (s *Server) refuseFailedReportOnAmendmentPark(w http.ResponseWriter, r *http.Request, runID uuid.UUID, stage *run.Stage) bool {
 	if stage.Type != run.StageTypeImplement || stage.State == run.StageStateRunning {
 		return false
@@ -333,12 +390,11 @@ func (s *Server) refuseFailedReportOnAmendmentPark(w http.ResponseWriter, r *htt
 	parked := stage.State == run.StageStateAwaitingScopeDecision && stage.ScopeCompletenessPark.IsAmendmentPark()
 	if !parked {
 		var err error
-		if parked, err = s.amendmentParkedForAttempt(r.Context(), runID, stage); err != nil {
-			s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
-				"pull-request failure report: read amendment park entries failed; not refusing",
-				slog.String("run_id", runID.String()), slog.String("stage_id", stage.ID.String()),
-				slog.String("error", err.Error()))
-			return false
+		if parked, err = s.amendmentParkEpisode(r.Context(), runID, stage, nil); err != nil {
+			s.writeError(w, r, http.StatusInternalServerError, "internal_error",
+				"read amendment park entries failed; the failed report was not applied",
+				map[string]any{"error": err.Error()})
+			return true
 		}
 	}
 	if !parked {
@@ -348,6 +404,48 @@ func (s *Server) refuseFailedReportOnAmendmentPark(w http.ResponseWriter, r *htt
 		"the stage was parked for a pending scope amendment and has left running; a failed report cannot fail it. "+
 			"Decide its amendments with fishhawk_decide_scope_amendment, or use fishhawk_decide_scope_completeness decision=fail",
 		map[string]any{"stage_state": string(stage.State)})
+	return true
+}
+
+// refuseReportOnHeldAmendmentParkTrace binds a held trace to the amendment_park
+// report. When the stage's NEWEST trace_uploaded entry records
+// amendment_park_pending (the trace handler held that upload at running with no
+// policy re-evaluation and no implement review), every /pull-request outcome
+// other than amendment_park and failed is refused 409 while the implement stage
+// is still running on it, so no success edge can carry an unevaluated,
+// unreviewed tree past running. A resumed attempt re-runs the agent and uploads
+// its own (unflagged) trace before any other report, which lifts the binding.
+// An unreadable ledger fails closed (500). It writes the response and reports
+// true when it refused.
+func (s *Server) refuseReportOnHeldAmendmentParkTrace(w http.ResponseWriter, r *http.Request, runID uuid.UUID, stage *run.Stage, outcome string) bool {
+	if stage.Type != run.StageTypeImplement || stage.State != run.StageStateRunning || s.cfg.AuditRepo == nil {
+		return false
+	}
+	entries, err := s.cfg.AuditRepo.ListForRunByCategory(r.Context(), runID, "trace_uploaded")
+	if err != nil {
+		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
+			"read trace_uploaded entries failed; the report was not applied", map[string]any{"error": err.Error()})
+		return true
+	}
+	held := false
+	for i := len(entries) - 1; i >= 0; i-- {
+		e := entries[i]
+		if e.StageID == nil || *e.StageID != stage.ID {
+			continue
+		}
+		var p struct {
+			AmendmentParkPending bool `json:"amendment_park_pending"`
+		}
+		held = json.Unmarshal(e.Payload, &p) == nil && p.AmendmentParkPending
+		break
+	}
+	if !held {
+		return false
+	}
+	s.writeError(w, r, http.StatusConflict, errCodeAmendmentParkTraceHeld,
+		"the stage's latest trace was held for an amendment park (no policy re-evaluation, no implement review); "+
+			"only an amendment_park or failed report is accepted while it is running on that trace",
+		map[string]any{"outcome": outcome, "stage_state": string(stage.State)})
 	return true
 }
 

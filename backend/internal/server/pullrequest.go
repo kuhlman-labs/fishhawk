@@ -792,13 +792,21 @@ func (s *Server) handleShipPullRequest(w http.ResponseWriter, r *http.Request) {
 	if pr.Outcome == "failed" {
 		// #5412 approval condition 2: a failed report never targets a stage an
 		// amendment park already moved out of running (parked, or resumed to
-		// pending). The runner sends its category-C fallback only after a refused
-		// park, but a park whose 200 was lost reads as a failure on the runner;
-		// failing the parked stage would discard the park the backend recorded.
+		// pending, before or after the resume's re-dispatch). The runner sends
+		// its category-C fallback only after a refused park, but a park whose
+		// 200 was lost reads as a failure on the runner; failing the parked stage
+		// would discard the park the backend recorded.
 		if s.refuseFailedReportOnAmendmentPark(w, r, runID, stage) {
 			return
 		}
 		s.failPullRequestStage(w, r, runID, stage, &pr, authMethod, actorKind, actorSubject)
+		return
+	}
+
+	// #5412: a trace held for an amendment park skipped policy re-evaluation and
+	// the implement review. While the implement stage is still running on that
+	// trace, only the amendment_park report (or a failed one, above) may move it.
+	if pr.Outcome != outcomeAmendmentPark && s.refuseReportOnHeldAmendmentParkTrace(w, r, runID, stage, pr.Outcome) {
 		return
 	}
 

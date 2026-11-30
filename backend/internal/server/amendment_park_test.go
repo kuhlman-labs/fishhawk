@@ -408,6 +408,79 @@ func TestPullRequest_AmendmentPark_DuplicateDelivery_Idempotent200(t *testing.T)
 	}
 }
 
+// TestPullRequest_AmendmentPark_RedeliveryAfterRedispatch (approval condition 2
+// across a REAL re-dispatch): the resume's Advance moves the stage to
+// dispatched, and the migration 0072 trigger re-stamps dispatched_at, so the
+// parked attempt's token no longer matches. The original report redelivered
+// then still answers 200 duplicate and changes nothing, its category-C
+// fallback is refused 409 amendment_parked, and once the new attempt reaches
+// running a redelivered report is still a 200 duplicate (it names an amendment
+// the resume settled). Counterfactuals: drop arm (b) of amendmentParkEpisode
+// (resumed + pre-running); the fallback fails the dispatched stage. Drop arm
+// (c) (reported ids a resume settled); the running-stage redelivery draws 409
+// amendment_park_not_pending.
+func TestPullRequest_AmendmentPark_RedeliveryAfterRedispatch(t *testing.T) {
+	e := amendParkE2ENew(t, amendParkE2EOpts{})
+	a := e.amendParkSeedPending(t, "backend/internal/server/extra.go")
+	body := e.amendParkFixture(t, a.ID)
+	e.amendParkParked(t, a.ID)
+	parkedAttempt := run.StageAttemptToken(e.amendParkStage(t).DispatchedAt)
+
+	// The GitHub Actions Advance path: pending -> dispatched, re-stamping
+	// dispatched_at through the real trigger.
+	advances := 0
+	amendParkAdvance = func(ctx context.Context, _ *Server, _ uuid.UUID) error {
+		advances++
+		_, err := e.runRepo.TransitionStage(ctx, e.stageID, run.StageStateDispatched, nil)
+		return err
+	}
+	if w := e.amendParkDecide(t, a.ID, "approve"); w.Code != http.StatusOK {
+		t.Fatalf("decide: %d %s", w.Code, w.Body.String())
+	}
+	st := e.amendParkStage(t)
+	if advances != 1 || st.State != run.StageStateDispatched {
+		t.Fatalf("after the resume: Advance calls %d, stage %q; want 1 and dispatched", advances, st.State)
+	}
+	if got := run.StageAttemptToken(st.DispatchedAt); got == parkedAttempt || got == "" {
+		t.Fatalf("dispatched_at token %q after the re-dispatch, want a new attempt (parked attempt %q)", got, parkedAttempt)
+	}
+
+	redeliver := func(when string, want run.StageState) {
+		t.Helper()
+		w := e.amendParkPost(t, body)
+		var resp pullRequestAmendmentParkResponse
+		_ = json.Unmarshal(w.Body.Bytes(), &resp)
+		if w.Code != http.StatusOK || !resp.Duplicate || !resp.Resumed {
+			t.Fatalf("%s: redelivery = %d %+v, want 200 duplicate resumed: %s", when, w.Code, resp, w.Body.String())
+		}
+		if got := e.amendParkStage(t).State; got != want {
+			t.Fatalf("%s: stage = %q after the redelivery, want %q", when, got, want)
+		}
+		if got := e.amendParkEntries(t, CategoryStageAmendmentParked); len(got) != 1 {
+			t.Fatalf("%s: stage_amendment_parked entries = %d, want 1", when, len(got))
+		}
+	}
+	redeliver("re-dispatched", run.StageStateDispatched)
+
+	failed := []byte(`{"outcome":"failed","category":"C","reason":"park report failed"}`)
+	w := e.amendParkPost(t, failed)
+	if code, _ := amendParkErrorCode(t, w.Body.Bytes()); w.Code != http.StatusConflict || code != errCodeAmendmentParked {
+		t.Fatalf("fallback on the re-dispatched stage = %d %q, want 409 %s", w.Code, code, errCodeAmendmentParked)
+	}
+	if got := e.amendParkStage(t).State; got != run.StageStateDispatched {
+		t.Fatalf("stage = %q after the refused fallback, want dispatched", got)
+	}
+
+	// The new attempt's prompt fetch flips it to running.
+	if _, err := e.runRepo.TransitionStage(context.Background(), e.stageID, run.StageStateRunning, nil); err != nil {
+		t.Fatalf("new attempt to running: %v", err)
+	}
+	redeliver("new attempt running", run.StageStateRunning)
+	if got := e.amendParkEntries(t, CategoryStageAmendmentParkResumed); len(got) != 1 {
+		t.Errorf("stage_amendment_park_resumed entries = %d, want 1", len(got))
+	}
+}
+
 // TestPullRequest_AmendmentPark_CheckpointValidation (approval condition 6).
 // Each malformed pair is refused 400 with the stage still running.
 // Counterfactual: make validateAmendmentParkCheckpoint return nil.
@@ -729,11 +802,19 @@ func (r *amendParkListFail) ListByRun(ctx context.Context, runID uuid.UUID) ([]*
 	return r.Repository.ListByRun(ctx, runID)
 }
 
-// amendParkAuditFail fails every stage_amendment_parked read.
-type amendParkAuditFail struct{ audit.Repository }
+// amendParkAuditFail fails every read of one category (stage_amendment_parked
+// when category is empty).
+type amendParkAuditFail struct {
+	audit.Repository
+	category string
+}
 
 func (a *amendParkAuditFail) ListForRunByCategory(ctx context.Context, runID uuid.UUID, category string) ([]*audit.Entry, error) {
-	if category == CategoryStageAmendmentParked {
+	want := a.category
+	if want == "" {
+		want = CategoryStageAmendmentParked
+	}
+	if category == want {
 		return nil, errors.New("audit read: connection reset")
 	}
 	return a.Repository.ListForRunByCategory(ctx, runID, category)
@@ -821,7 +902,9 @@ func TestParkAmendmentPendingStage_EarlyRefusals(t *testing.T) {
 
 // TestParkAmendmentPendingStage_ReadErrors: a failed park-entry read and a
 // failed pending-set read answer 500 and never park; a failed park-entry read on
-// a failed report does not refuse it.
+// a failed report for a stage that is not running FAILS CLOSED: 500, nothing
+// failed. Counterfactual: make the guard's read-error arm return false; the
+// audit sub-test's refusal assertion goes RED.
 func TestParkAmendmentPendingStage_ReadErrors(t *testing.T) {
 	t.Run("audit", func(t *testing.T) {
 		e := amendParkE2ENew(t, amendParkE2EOpts{wrapAudit: func(a audit.Repository) audit.Repository {
@@ -839,8 +922,59 @@ func TestParkAmendmentPendingStage_ReadErrors(t *testing.T) {
 		pending.State = run.StageStatePending
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest(http.MethodPost, "/", nil)
-		if e.s.refuseFailedReportOnAmendmentPark(w, r, e.runID, &pending) {
-			t.Errorf("refused a failed report on an unreadable park ledger, want fall-through")
+		refused := e.s.refuseFailedReportOnAmendmentPark(w, r, e.runID, &pending)
+		if !refused || w.Code != http.StatusInternalServerError {
+			t.Errorf("failed report on an unreadable park ledger: refused=%v status=%d, want refused 500 (fail closed)", refused, w.Code)
+		}
+	})
+	t.Run("failed report end to end", func(t *testing.T) {
+		// A resumed (pending) stage and, from then on, an unreadable park
+		// ledger: the failed report is not applied.
+		e := amendParkE2ENew(t, amendParkE2EOpts{})
+		a := e.amendParkSeedPending(t, "backend/internal/server/extra.go")
+		e.amendParkParked(t, a.ID)
+		if w := e.amendParkDecide(t, a.ID, "approve"); w.Code != http.StatusOK {
+			t.Fatalf("decide: %d %s", w.Code, w.Body.String())
+		}
+		cfg := e.s.cfg
+		cfg.AuditRepo = &amendParkAuditFail{Repository: e.auditRepo}
+		failing := New(cfg)
+		w := shipPRRequest(t, failing, e.runID, e.stageID, e.priv, []byte(`{"outcome":"failed","category":"C","reason":"park report failed"}`), "")
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500: %s", w.Code, w.Body.String())
+		}
+		if st := e.amendParkStage(t); st.State != run.StageStatePending {
+			t.Errorf("stage = %q, want pending (a failed report on an unreadable ledger fails nothing)", st.State)
+		}
+	})
+	t.Run("fix-up ledger", func(t *testing.T) {
+		// An unreadable stage_fixup_triggered ledger answers 500 and parks
+		// nothing, even though resolveFixupConcerns would read it as "no
+		// fix-up". The seeded trigger makes the stage a fix-up pass, so a
+		// fall-through would park a pass the design keeps on today's path.
+		// Counterfactual: delete the error-returning ledger read; the report
+		// parks (200) and the stage reads awaiting_scope_decision.
+		e := amendParkE2ENew(t, amendParkE2EOpts{wrapAudit: func(a audit.Repository) audit.Repository {
+			return &amendParkAuditFail{Repository: a, category: CategoryStageFixupTriggered}
+		}})
+		a := e.amendParkSeedPending(t, "backend/internal/server/extra.go")
+		stageID := e.stageID
+		kind := audit.ActorKind("system")
+		if _, err := e.auditRepo.AppendChained(context.Background(), audit.ChainAppendParams{
+			RunID: e.runID, StageID: &stageID, Category: CategoryStageFixupTriggered, ActorKind: &kind,
+			Payload: json.RawMessage(`{"concerns":[{"severity":"high","body":"fix it"}],"concern_ids":["c1"]}`),
+		}); err != nil {
+			t.Fatalf("seed fix-up trigger: %v", err)
+		}
+		w := e.amendParkPost(t, e.amendParkFixture(t, a.ID))
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500: %s", w.Code, w.Body.String())
+		}
+		if st := e.amendParkStage(t); st.State != run.StageStateRunning {
+			t.Errorf("stage = %q, want running", st.State)
+		}
+		if got := e.amendParkEntries(t, CategoryStageAmendmentParked); len(got) != 0 {
+			t.Errorf("stage_amendment_parked entries = %d, want 0", len(got))
 		}
 	})
 	t.Run("pending set", func(t *testing.T) {

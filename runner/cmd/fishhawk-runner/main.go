@@ -2925,6 +2925,10 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	// manifest then carries agent_failed + agent_failure_category "C" so the
 	// trace handler fails the stage C for an empty or a non-empty diff.
 	amendWaitFailC := waitExpired && !parkBound
+	// verifyFixAmendWaitExpired is set when a verify-fix re-invoke hit the
+	// wait-poll bound (approval condition 4): the stage fails category C and the
+	// red verify head is never pinned or armed as a reverify checkpoint.
+	verifyFixAmendWaitExpired := false
 	if amendWaitFailC {
 		res.OK = false
 		res.FailureCategory = "C"
@@ -2969,7 +2973,14 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		// runVerifyGateCommitted's treatment of its post-commit reset failure.
 		var ferr error
 		reinvoked, verifiedTreeSHA, ferr = runVerifyFixLoop(ctx, &cfg, client, mcpBearerToken, invoker, inv, &res, logSink)
-		if ferr != nil {
+		if errors.Is(ferr, agent.ErrAmendmentWaitExpired) {
+			// #5412: the fix re-invoke hit the wait-poll bound. The loop already
+			// failed the stage category C with nothing pushed; it is NOT a
+			// category-B demotion. The head verify judged is RED and the fix
+			// never landed, so the verify-head pin and the reverify checkpoint
+			// below are withheld.
+			verifyFixAmendWaitExpired = true
+		} else if ferr != nil {
 			res.OK = false
 			res.FailureCategory = "B"
 			res.FailureReason = ferr.Error()
@@ -3104,7 +3115,10 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	// pre-verify plumbing failure (#5172, verifyHeadJudgedRedThenUnjudged): that
 	// category-C failure is about the NEXT tree, never judged, so arming a
 	// reverify on the red head would re-verify a known-red commit and drop
-	// the fix re-invoke's work. The retry re-runs the agent instead.
+	// the fix re-invoke's work. The retry re-runs the agent instead. The same
+	// holds when the fix re-invoke stopped at the scope-amendment wait-poll
+	// bound (#5412, verifyFixAmendWaitExpired): the retry must re-run the agent
+	// with the operator's amendment decision folded, never re-verify the red head.
 	committedGateFailed := okBeforeCommittedGates && !res.OK && stageType == "implement" && !cfg.noPR
 	// committedVerifyPassed is the complement the pre-trace pin (#5535) reads:
 	// the committed gates judged the agent pass's tree and passed it. Captured
@@ -3122,6 +3136,9 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		why := verifyHeadNotAgentPass(ctx, repoDir, res.Events, len(cfg.scopeFiles) > scopeFilesAtAgentExit)
 		if why == "" && verifyHeadJudgedRedThenUnjudged(res.Events) {
 			why = verifyPinSkipRedHeadUnjudged
+		}
+		if why == "" && verifyFixAmendWaitExpired {
+			why = verifyPinSkipAmendmentWaitExpired
 		}
 		if why != "" {
 			_, _ = fmt.Fprintf(logSink,
@@ -3147,7 +3164,12 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	// stage. MEASUREMENT ONLY: it never touches res.OK / res.FailureCategory
 	// — the backend re-evaluates the threshold from the uploaded bundle and
 	// owns the category-B verdict.
-	if diffCoverage != nil && stageType == "implement" {
+	//
+	// A park-bound pass (#5412) skips it like the other committed gates: nothing
+	// is committed or pushed, the backend holds the trace without evaluating it,
+	// and the gate's throwaway commit would sit under the park's checkpoint pin.
+	// The resumed attempt re-runs the agent and measures its own tree.
+	if diffCoverage != nil && stageType == "implement" && !parkBound {
 		repoDir := cfg.workingDir
 		if repoDir == "" {
 			repoDir = "."
@@ -6310,7 +6332,10 @@ func verifyFailureExcerpt(out string) string {
 // (#960), captured before the reset, for the pre-push VerifyCommit invariant.
 // A passing verify whose tree cannot be resolved FAILS CLOSED
 // (ErrPushedTreeNotVerified, hard error → category-B at the call site) — an
-// empty tree would silently disable the invariant. Empty is returned only on
+// empty tree would silently disable the invariant. A fix re-invoke stopped at
+// the scope-amendment wait-poll bound (#5412) returns an error wrapping
+// agent.ErrAmendmentWaitExpired with res already failed category C; the call
+// site keeps C and withholds the verify-head pin. Empty is returned only on
 // the no-verdict paths: nothing-staged pass, failure, and exhaustion.
 //
 // cfg is a POINTER (#3434): the mid-loop re-fold writes approved amendment
@@ -7277,7 +7302,10 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 		res.FailureCategory = "C"
 		res.FailureReason = "verify-fix: the fix re-invocation exceeded the sanctioned scope-amendment wait-poll bound; " +
 			"decide the pending amendment, then fishhawk_retry_stage re-runs the stage: " + amendWaitErr.Error()
-		return reinvoked, "", nil
+		// Returned (it wraps agent.ErrAmendmentWaitExpired) so run() can withhold
+		// the verify-head pin and the reverify checkpoint; run() does NOT demote
+		// it to category B.
+		return reinvoked, "", amendWaitErr
 	}
 
 	if reinvokeErr != nil {
@@ -8909,6 +8937,11 @@ func verifyRunEvent(command, headSHA, treeSHA string, exitCode int, output, outc
 // verifyPinSkipRedHeadUnjudged is the verify_head_pin_skipped reason for a
 // head withheld by verifyHeadJudgedRedThenUnjudged (#5172).
 const verifyPinSkipRedHeadUnjudged = "plumbing_failure_after_red_verify"
+
+// verifyPinSkipAmendmentWaitExpired is the verify_head_pin_skipped reason when
+// the verify-fix re-invoke stopped at the scope-amendment wait-poll bound
+// (#5412): the head verify judged is RED, so it is never armed for reverify.
+const verifyPinSkipAmendmentWaitExpired = "amendment_wait_expired_after_red_verify"
 
 // verifyHeadJudgedRedThenUnjudged reports whether the verify-fix loop ended
 // without a verdict (its verify_summary outcome is "skipped") while the last

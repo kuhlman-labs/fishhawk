@@ -8,7 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"sort"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -2245,21 +2245,15 @@ func TestDecideScopeAmendment_SliceOwnership(t *testing.T) {
 
 // TestDecideScopeAmendment_ResumeFailure_DecisionResponseUnchanged (#5412
 // (19)): a resume that fails (a repository without the decider capability)
-// leaves the stage parked and the 200 decision body shaped exactly as the
-// no-park case.
+// leaves the stage parked and the 200 decision body BYTE-IDENTICAL to the
+// no-park case once the run, stage and amendment ids and the timestamps are
+// normalised (they differ between the two harnesses by construction).
 func TestDecideScopeAmendment_ResumeFailure_DecisionResponseUnchanged(t *testing.T) {
-	keys := func(t *testing.T, w *httptest.ResponseRecorder) []string {
-		t.Helper()
-		var m map[string]any
-		if err := json.Unmarshal(w.Body.Bytes(), &m); err != nil {
-			t.Fatalf("decode: %v", err)
-		}
-		out := make([]string, 0, len(m))
-		for k := range m {
-			out = append(out, k)
-		}
-		sort.Strings(out)
-		return out
+	stamp := regexp.MustCompile(`"\d{4}-\d{2}-\d{2}T[0-9:.]+(Z|[+-]\d{2}:\d{2})"`)
+	norm := func(e *amendParkE2E, amendID uuid.UUID, w *httptest.ResponseRecorder) string {
+		return stamp.ReplaceAllString(strings.NewReplacer(
+			e.runID.String(), "<run>", e.stageID.String(), "<stage>", amendID.String(), "<amendment>",
+		).Replace(w.Body.String()), `"<ts>"`)
 	}
 
 	plain := amendParkE2ENew(t, amendParkE2EOpts{})
@@ -2277,8 +2271,8 @@ func TestDecideScopeAmendment_ResumeFailure_DecisionResponseUnchanged(t *testing
 	if w.Code != http.StatusOK || wPlain.Code != http.StatusOK {
 		t.Fatalf("status = %d (plain %d), want 200: %s", w.Code, wPlain.Code, w.Body.String())
 	}
-	if got, want := keys(t, w), keys(t, wPlain); strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Errorf("decision body keys = %v, want the no-park %v", got, want)
+	if got, want := norm(e, a.ID, w), norm(plain, pa.ID, wPlain); got != want {
+		t.Errorf("decision body differs from the no-park case:\n got  %s\n want %s", got, want)
 	}
 	if st := e.amendParkStage(t); st.State != run.StageStateAwaitingScopeDecision {
 		t.Errorf("stage = %q, want awaiting_scope_decision (resume failed)", st.State)

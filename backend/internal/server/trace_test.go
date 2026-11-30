@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -16516,6 +16517,13 @@ func amendParkSignedTrace(t *testing.T, manifest map[string]any, fileCount int) 
 // paths have what they read.
 func amendParkFakeTraceServer(t *testing.T, state run.StageState) (*Server, *orchestratorRepo, *auditFake, *run.Stage, ed25519.PrivateKey) {
 	t.Helper()
+	return amendParkFakeTraceServerWith(t, state, nil)
+}
+
+// amendParkFakeTraceServerWith is amendParkFakeTraceServer with the server's
+// run repository wrapped (nil wrap keeps the fake itself).
+func amendParkFakeTraceServerWith(t *testing.T, state run.StageState, wrap func(*orchestratorRepo) run.Repository) (*Server, *orchestratorRepo, *auditFake, *run.Stage, ed25519.PrivateKey) {
+	t.Helper()
 	rr := newOrchestratorRepo()
 	art := newFakeArtifactRepo()
 	sf := newSigningFake()
@@ -16527,11 +16535,40 @@ func amendParkFakeTraceServer(t *testing.T, state run.StageState) (*Server, *orc
 	impl.Type = run.StageTypeImplement
 	impl.RequiresApproval = true
 	priv, _ := sf.issue(t, runRow.ID)
+	var repo run.Repository = rr
+	if wrap != nil {
+		repo = wrap(rr)
+	}
 	s := New(Config{
 		Addr: "127.0.0.1:0", SigningRepo: sf, TraceStore: newTraceStoreFake(), AuditRepo: au,
-		RunRepo: rr, ArtifactRepo: art,
+		RunRepo: repo, ArtifactRepo: art,
 	})
 	return s, rr, au, impl, priv
+}
+
+// amendParkHoldLookupFails fails GetStage ONLY when called from
+// holdTraceForAmendmentPark; every other read (the policy re-evaluation's,
+// the advance's, the 202's) reaches the fake. It is the flapping lookup the
+// #5535 comment in handleShipTrace names, isolated to the hold's own read.
+type amendParkHoldLookupFails struct {
+	*orchestratorRepo
+	failed int
+}
+
+func (r *amendParkHoldLookupFails) GetStage(ctx context.Context, id uuid.UUID) (*run.Stage, error) {
+	pcs := make([]uintptr, 32)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs)])
+	for {
+		f, more := frames.Next()
+		if strings.HasSuffix(f.Function, ".holdTraceForAmendmentPark") {
+			r.failed++
+			return nil, errors.New("get stage: connection reset")
+		}
+		if !more {
+			break
+		}
+	}
+	return r.orchestratorRepo.GetStage(ctx, id)
 }
 
 // TestShipTrace_AmendmentParkPending_HoldsRunning (#5412, test 22): a signed
@@ -16579,11 +16616,14 @@ func TestShipTrace_AmendmentParkPending_HoldsRunning(t *testing.T) {
 
 // TestShipTrace_AmendmentParkHold_TransitionsOnlyPendingOrDispatched (#5412,
 // approval condition 3): the hold arm moves ONLY a pending or dispatched stage
-// that has not parked on this attempt, to running. A running stage stays
-// running, and an awaiting_scope_decision park, a resumed pending stage (a
-// stage_amendment_parked entry exists for its attempt) and a terminal stage are
-// untouched. Counterfactual: make the walk unconditional (drop the parked
-// check); the resumed_pending case moves to running.
+// whose current episode carries no amendment park, to running. A running stage
+// stays running, and an awaiting_scope_decision park, a resumed pending stage
+// (a stage_amendment_parked entry exists for its attempt), a resumed stage the
+// resume's Advance already re-dispatched (a NEW dispatched_at, so only the
+// resumed entry ties it to the park) and a terminal stage are untouched.
+// Counterfactuals: make the walk unconditional (drop the parked check); the
+// resumed_pending case moves to running. Drop arm (b) of amendmentParkEpisode;
+// the resumed_redispatched case moves to running.
 func TestShipTrace_AmendmentParkHold_TransitionsOnlyPendingOrDispatched(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -16596,6 +16636,7 @@ func TestShipTrace_AmendmentParkHold_TransitionsOnlyPendingOrDispatched(t *testi
 		{"running", run.StageStateRunning, false, run.StageStateRunning},
 		{"awaiting_scope_decision", run.StageStateAwaitingScopeDecision, false, run.StageStateAwaitingScopeDecision},
 		{"resumed_pending", run.StageStatePending, true, run.StageStatePending},
+		{"resumed_redispatched", run.StageStateDispatched, true, run.StageStateDispatched},
 		{"failed", run.StageStateFailed, false, run.StageStateFailed},
 	}
 	for _, tc := range cases {
@@ -16608,6 +16649,13 @@ func TestShipTrace_AmendmentParkHold_TransitionsOnlyPendingOrDispatched(t *testi
 				payload, _ := json.Marshal(map[string]any{"attempt": run.StageAttemptToken(&at)})
 				au.seeded = append(au.seeded, &audit.Entry{ID: uuid.New(), RunID: &rid, StageID: &sid,
 					Category: CategoryStageAmendmentParked, Payload: payload})
+				au.seeded = append(au.seeded, &audit.Entry{ID: uuid.New(), RunID: &rid, StageID: &sid,
+					Category: CategoryStageAmendmentParkResumed, Payload: json.RawMessage(`{"amendment_ids":["a1"]}`)})
+				if tc.state == run.StageStateDispatched {
+					// The resume's Advance re-dispatched it: a NEW attempt token.
+					next := at.Add(time.Minute)
+					impl.DispatchedAt = &next
+				}
 			}
 			body := amendParkSignedTrace(t, amendParkGoldenManifest(t, "park_pending", impl.RunID, impl.ID), 2)
 			if w := shipRequest(t, s, impl.RunID, impl.ID, "raw", priv, body, ""); w.Code != http.StatusAccepted {
@@ -16639,6 +16687,77 @@ func TestShipTrace_AmendmentParkHold_AuditReadErrorDoesNotMove(t *testing.T) {
 	}
 	if n := countAppendedByCategory(au, "policy_evaluated"); n != 0 {
 		t.Errorf("policy_evaluated entries = %d, want 0", n)
+	}
+}
+
+// TestShipTrace_AmendmentParkHold_StageLookupErrorHolds: once the signed
+// manifest reads amendment_park_pending, a failed stage lookup in the hold
+// FAILS CLOSED. The hold's own GetStage fails and every later read succeeds,
+// so a fall-through would reach the policy re-evaluation and the advance with
+// a healthy repository. The stage stays running with no policy row. Mechanism:
+// the empty-diff bundle advances to awaiting_approval on today's path (see
+// TestShipTrace_AgentFailedCategoryC_EmptyDiff_FailsC's control).
+// Counterfactual: make the hold return false on a lookup error; the stage
+// reads awaiting_approval and a policy_evaluated row lands.
+func TestShipTrace_AmendmentParkHold_StageLookupErrorHolds(t *testing.T) {
+	var flaky *amendParkHoldLookupFails
+	s, rr, au, impl, priv := amendParkFakeTraceServerWith(t, run.StageStateRunning, func(r *orchestratorRepo) run.Repository {
+		flaky = &amendParkHoldLookupFails{orchestratorRepo: r}
+		return flaky
+	})
+	body := amendParkSignedTrace(t, amendParkGoldenManifest(t, "park_pending", impl.RunID, impl.ID), 0)
+	if w := shipRequest(t, s, impl.RunID, impl.ID, "raw", priv, body, ""); w.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202: %s", w.Code, w.Body.String())
+	}
+	if flaky.failed != 1 {
+		t.Fatalf("hold lookups failed = %d, want 1 (the fixture must reach the hold's read)", flaky.failed)
+	}
+	if got, _ := rr.GetStage(t.Context(), impl.ID); got.State != run.StageStateRunning {
+		t.Fatalf("stage = %q, want running (a failed hold lookup must not route to policy and advance)", got.State)
+	}
+	for _, c := range []string{"policy_evaluated", "implement_review_started"} {
+		if n := countAppendedByCategory(au, c); n != 0 {
+			t.Errorf("%s entries = %d, want 0", c, n)
+		}
+	}
+}
+
+// TestShipTrace_AmendmentParkPending_DispatchesNoImplementReview: with a real
+// implement reviewer configured (agent: 1) and a recording fake, a flagged
+// bundle never invokes it; the control sends the same bundle without the flag
+// and the reviewer IS invoked, so the zero count is the hold's doing, not an
+// unwired reviewer. Counterfactual: delete the hold call in handleShipTrace;
+// the flagged case invokes the reviewer.
+func TestShipTrace_AmendmentParkPending_DispatchesNoImplementReview(t *testing.T) {
+	for name, flagged := range map[string]bool{"flagged": true, "control_unflagged": false} {
+		t.Run(name, func(t *testing.T) {
+			reviewer := &fakePlanReviewer{verdict: &planreview.ReviewVerdict{Verdict: planreview.VerdictApprove}, model: "m"}
+			s, sf, au, rr, runRow, impl := newImplementReviewServer(t, reviewer, specImplementAdvisoryReviewers)
+			priv, _ := sf.issue(t, runRow.ID)
+			m := amendParkGoldenManifest(t, "park_pending", runRow.ID, impl.ID)
+			if !flagged {
+				delete(m, "amendment_park_pending")
+			}
+			if w := shipRequest(t, s, runRow.ID, impl.ID, "raw", priv, amendParkSignedTrace(t, m, 1), ""); w.Code != http.StatusAccepted {
+				t.Fatalf("status = %d, want 202: %s", w.Code, w.Body.String())
+			}
+			reviewer.mu.Lock()
+			calls := len(reviewer.calls)
+			reviewer.mu.Unlock()
+			started := countAppendedByCategory(au, "implement_review_started")
+			if flagged {
+				if calls != 0 || started != 0 {
+					t.Errorf("flagged: reviewer calls = %d, implement_review_started = %d; want 0 and 0", calls, started)
+				}
+				if got, _ := rr.GetStage(t.Context(), impl.ID); got.State != run.StageStateRunning {
+					t.Errorf("flagged: stage = %q, want running", got.State)
+				}
+				return
+			}
+			if calls != 1 || started == 0 {
+				t.Errorf("control: reviewer calls = %d, implement_review_started = %d; want 1 and >0 (the reviewer must be live)", calls, started)
+			}
+		})
 	}
 }
 
@@ -16845,6 +16964,77 @@ func TestAmendmentPark_RunnerOrder_TraceThenPark(t *testing.T) {
 				t.Error("resumed /prompt must carry no open_pr_from_held_commit")
 			}
 		})
+	}
+}
+
+// TestAmendmentPark_HeldTrace_RefusesOtherSuccessOutcomes binds the held
+// trace to the amendment_park report: after the flagged traces held the stage
+// running, an ordinary PR-opened report is refused 409
+// amendment_park_trace_held and the stage stays running with no
+// pull_request_opened entry. trace_uploaded records the flag durably. The
+// control appends a newer UNFLAGGED trace_uploaded (a resumed attempt's own
+// trace) and the same report is no longer refused for the held trace.
+// Counterfactuals: delete the guard call in handleShipPullRequest, or drop the
+// amendment_park_pending key from the trace_uploaded payload; the refusal
+// assertion goes RED.
+func TestAmendmentPark_HeldTrace_RefusesOtherSuccessOutcomes(t *testing.T) {
+	e := amendParkTraceE2E(t)
+	e.amendParkSeedPending(t, "backend/internal/server/amend_park_extra.go")
+	e.amendParkShipFlaggedTrace(t, "park_pending", 2, "raw", "redacted")
+	for _, ent := range e.amendParkEntries(t, "trace_uploaded") {
+		var p struct {
+			AmendmentParkPending bool `json:"amendment_park_pending"`
+		}
+		if json.Unmarshal(ent.Payload, &p) != nil || !p.AmendmentParkPending {
+			t.Errorf("trace_uploaded payload %s: want amendment_park_pending true", ent.Payload)
+		}
+	}
+	opened := []byte(`{"pr_number":7,"pr_url":"https://github.com/kuhlman-labs/fishhawk/pull/7","branch":"fishhawk/run-x","head_sha":"` +
+		strings.Repeat("a", 40) + `","base_sha":"` + strings.Repeat("b", 40) + `","title":"t"}`)
+	w := e.amendParkPost(t, opened)
+	if code, _ := amendParkErrorCode(t, w.Body.Bytes()); w.Code != http.StatusConflict || code != errCodeAmendmentParkTraceHeld {
+		t.Fatalf("opened after a held trace = %d %q, want 409 %s: %s", w.Code, code, errCodeAmendmentParkTraceHeld, w.Body.String())
+	}
+	if st := e.amendParkStage(t); st.State != run.StageStateRunning {
+		t.Fatalf("stage = %q, want running", st.State)
+	}
+	if n := len(e.amendParkEntries(t, "pull_request_opened")); n != 0 {
+		t.Errorf("pull_request_opened entries = %d, want 0", n)
+	}
+
+	stageID := e.stageID
+	kind := audit.ActorKind("system")
+	if _, err := e.auditRepo.AppendChained(context.Background(), audit.ChainAppendParams{
+		RunID: e.runID, StageID: &stageID, Category: "trace_uploaded", ActorKind: &kind,
+		Payload: json.RawMessage(`{"variant":"raw"}`),
+	}); err != nil {
+		t.Fatalf("seed unflagged trace_uploaded: %v", err)
+	}
+	w = e.amendParkPost(t, opened)
+	if code, _ := amendParkErrorCode(t, w.Body.Bytes()); code == errCodeAmendmentParkTraceHeld {
+		t.Errorf("control: a newer unflagged trace must lift the binding; got %d %q", w.Code, code)
+	}
+}
+
+// TestRefuseReportOnHeldAmendmentParkTrace_ReadErrorFailsClosed: an unreadable
+// trace_uploaded ledger answers 500 for a running implement stage; a stage that
+// is not running is never read. Counterfactual: make the read-error arm return
+// false; the refusal assertion goes RED.
+func TestRefuseReportOnHeldAmendmentParkTrace_ReadErrorFailsClosed(t *testing.T) {
+	e := amendParkE2ENew(t, amendParkE2EOpts{wrapAudit: func(a audit.Repository) audit.Repository {
+		return &amendParkAuditFail{Repository: a, category: "trace_uploaded"}
+	}})
+	stage := e.amendParkStage(t)
+	w := httptest.NewRecorder()
+	refused := e.s.refuseReportOnHeldAmendmentParkTrace(w, httptest.NewRequest(http.MethodPost, "/", nil), e.runID, stage, "")
+	if !refused || w.Code != http.StatusInternalServerError {
+		t.Errorf("running stage, unreadable ledger: refused=%v status=%d, want refused 500", refused, w.Code)
+	}
+	pending := *stage
+	pending.State = run.StageStatePending
+	w = httptest.NewRecorder()
+	if e.s.refuseReportOnHeldAmendmentParkTrace(w, httptest.NewRequest(http.MethodPost, "/", nil), e.runID, &pending, "") {
+		t.Errorf("a stage that is not running must fall through, got %d", w.Code)
 	}
 }
 

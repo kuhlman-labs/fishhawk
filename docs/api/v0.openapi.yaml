@@ -9935,8 +9935,9 @@ components:
         pending amendment was decided between the backend's read and its park,
         so the post-park re-check resumed it to `pending` at once (or a
         redelivery found it already resumed). `duplicate` marks a redelivered
-        report for a park that already landed on this stage attempt; it changes
-        nothing.
+        report for a park that already landed in the stage's current episode
+        (still parked, partly decided, or resumed, before or after the resume
+        re-dispatched the stage); it changes nothing.
       required: [stage_id, outcome, resumed]
       properties:
         stage_id: { $ref: '#/components/schemas/UUID' }
@@ -35143,10 +35144,18 @@ paths:
             state the stage reads.
 
             `amendment_parked` (#5412): a `failed` report arrived for an
-            implement stage an amendment park on its current attempt already
-            moved out of `running` (parked, or resumed to `pending`). The stage
-            is not failed; decide its amendments, or use the scope-completeness
-            decision `fail`.
+            implement stage an amendment park in its current episode already
+            moved out of `running` (parked, or resumed to `pending`, before or
+            after the resume's re-dispatch). The stage is not failed; decide its
+            amendments, or use the scope-completeness decision `fail`. An
+            unreadable park ledger answers 500 instead and fails nothing.
+
+            `amendment_park_trace_held` (#5412): an outcome other than
+            `amendment_park` or `failed` arrived for a `running` implement
+            stage whose newest `trace_uploaded` entry records
+            `amendment_park_pending`. That trace skipped policy re-evaluation
+            and the implement review, so nothing is recorded and the stage stays
+            `running`; `details` carries `outcome` and `stage_state`.
 
             `conflict_resolution_not_live` (#3806): a new
             `conflict_resolution_pushed` report the forge check admitted (or
