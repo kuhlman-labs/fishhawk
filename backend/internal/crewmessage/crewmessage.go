@@ -16,6 +16,16 @@
 // structurally unaddressable), a fully closed object shape at every level
 // (rule 2 — no field can express scope paths, constraints, delegation or gate
 // outcomes), exactly-one-anchor, a closed type enum, and a per-type payload.
+// It also carries the two RECIPIENT-ANCHOR rules (ADR-151 D7): a message to
+// RoleOperator must be run-anchored, and a message to RoleWatch must be
+// repository-anchored. Both are root allOf if/then arms, so a bare
+// check-jsonschema run enforces them too.
+//
+// Which types and recipients a SENDER may use is a ROUTE rule, not a schema or
+// Go-validator rule: the server enforces the first-officer lane (finding and
+// notice to the captain) and the watch lane (notice and escalation to captain
+// or operator, an escalation only to captain on the seat's repository) when it
+// derives the sender role from the token.
 //
 // The GO layer carries the DIRECTIONAL rules JSON Schema cannot:
 //
@@ -139,6 +149,17 @@ const (
 	// and notice messages to the captain. It is not implement-executed, so it
 	// is addressable (the captain consults or notifies the seat by role).
 	RoleFirstOfficer Role = "first_officer"
+	// RoleWatch is the ADR-151 officer of the watch (E116.4 / #5713). The
+	// server derives it for a watch-seat token; the send route admits only
+	// notice and escalation messages from it (ADR-151 D7). It is not
+	// implement-executed, so it is addressable, and the schema requires a
+	// message to it to carry a repository anchor: the watch reads only its
+	// own repository's anchor.
+	RoleWatch Role = "watch"
+	// RoleOperator is RECIPIENT-ONLY: no identity derives it, and an operator
+	// identity still sends as RoleCaptain. A message to it is read by the
+	// driver of one run, so the schema requires a run_id anchor (ADR-151 D7).
+	RoleOperator Role = "operator"
 )
 
 // AllRoles is the full crew vocabulary, in schema order. It INCLUDES
@@ -153,6 +174,8 @@ var AllRoles = []Role{
 	RoleReviewer,
 	RoleImplementer,
 	RoleFirstOfficer,
+	RoleWatch,
+	RoleOperator,
 }
 
 // implementStageRoles is the set of roles an implement stage executes. It is
@@ -233,12 +256,15 @@ const (
 	EvidenceURL            EvidenceKind = "url"
 )
 
-// Anchor carries exactly one of the three anchors. The schema's oneOf enforces
-// the exactly-one rule; the decoded form leaves the other two empty.
+// Anchor carries exactly one of the four anchors. The schema's oneOf enforces
+// the exactly-one rule; the decoded form leaves the other three empty.
+// Repository (ADR-151 D7) addresses everyone on a forge repository and, like
+// IssueRef and DecisionRecordID, is recorded on the account's global chain.
 type Anchor struct {
 	RunID            string `json:"run_id,omitempty"`
 	IssueRef         string `json:"issue_ref,omitempty"`
 	DecisionRecordID string `json:"decision_record_id,omitempty"`
+	Repository       string `json:"repository,omitempty"`
 }
 
 // EvidenceReference is one pointer into recorded state.

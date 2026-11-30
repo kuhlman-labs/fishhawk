@@ -173,7 +173,7 @@ func TestValidateParameters(t *testing.T) {
 }
 
 func TestScopes_ProfileClampAndOutside(t *testing.T) {
-	if got, want := Scopes(), []string{"read:runs", "read:audit"}; !reflect.DeepEqual(got, want) {
+	if got, want := Scopes(), []string{"read:runs", "read:audit", "write:messages"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("Scopes() = %v, want %v", got, want)
 	}
 	s := Scopes()
@@ -181,8 +181,8 @@ func TestScopes_ProfileClampAndOutside(t *testing.T) {
 	if Scopes()[0] != "read:runs" {
 		t.Fatal("Scopes() shares its backing array; a caller widened the profile")
 	}
-	in := []string{"write:approvals", "read:audit", "read:runs", "read:audit", "write:runs"}
-	if got, want := ClampScopes(in), []string{"read:audit", "read:runs"}; !reflect.DeepEqual(got, want) {
+	in := []string{"write:approvals", "read:audit", "write:messages", "read:runs", "read:audit", "write:runs"}
+	if got, want := ClampScopes(in), []string{"read:audit", "write:messages", "read:runs"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("ClampScopes(%v) = %v, want %v", in, got, want)
 	}
 	if got, want := OutsideProfile(in), []string{"write:approvals", "write:runs"}; !reflect.DeepEqual(got, want) {
@@ -202,6 +202,9 @@ var wantRoutes = []Route{
 	{"GET", "/v0/runs/{run_id}/audit", "", StatusLive, BindingRunPath},
 	{"GET", "/v0/watch-seats", "", StatusLive, BindingRepositoryQuery},
 	{"POST", "/mcp", "", StatusLive, BindingTransport},
+	{"POST", "/v0/crew-messages", "", StatusLive, BindingPayload},
+	{"GET", "/v0/crew-messages", "", StatusLive, BindingRepositoryQuery},
+	{"GET", "/v0/crew-messages/{sequence}", "", StatusLive, BindingPayload},
 	{"POST", "/v0/runs/{run_id}/dispatch-hold", "hold_dispatch", StatusPending, BindingRunPath},
 	{"POST", "/v0/stages/{stage_id}/concurrency/promote", "promotion", StatusPending, BindingPayload},
 	{"POST", "/v0/runs/{run_id}/merge-queue/promote", "promotion", StatusPending, BindingRunPath},
@@ -263,6 +266,16 @@ func concrete(pattern string) string {
 	return strings.Join(segs, "/")
 }
 
+// declared reports whether the allow-list has an entry for method + pattern.
+func declared(method, pattern string) bool {
+	for _, rt := range Routes() {
+		if rt.Method == method && rt.Pattern == pattern {
+			return true
+		}
+	}
+	return false
+}
+
 func TestMatchRoute(t *testing.T) {
 	for _, rt := range Routes() {
 		path := concrete(rt.Pattern)
@@ -278,8 +291,11 @@ func TestMatchRoute(t *testing.T) {
 		if rt.Method == "GET" {
 			other = "POST"
 		}
-		if _, ok := MatchRoute(other, path); ok {
-			t.Errorf("MatchRoute(%s %s) matched; want a method mismatch to miss", other, path)
+		// A method mismatch misses this entry; it matches only a sibling entry
+		// the allow-list declares for the other method on the same pattern
+		// (POST and GET /v0/crew-messages).
+		if m, ok := MatchRoute(other, path); ok && (m.Route.Method != other || m.Route.Pattern != rt.Pattern || !declared(other, rt.Pattern)) {
+			t.Errorf("MatchRoute(%s %s) = %s; want a method mismatch to miss", other, path, m.Route)
 		}
 		if _, ok := MatchRoute("HEAD", path); ok && rt.Method == "GET" {
 			t.Errorf("MatchRoute(HEAD %s) matched; HEAD is not GET", path)
@@ -335,8 +351,11 @@ func TestMatchRoute_WithheldVerbsMiss(t *testing.T) {
 		"POST /v0/work-items",
 		"POST /v0/tokens",
 		"GET /v0/tokens",
-		"POST /v0/crew-messages",
-		"GET /v0/crew-messages",
+		// The crew-message lane is live for send, list and read-one only.
+		"POST /v0/crew-messages/1/respond",
+		"POST /v0/crew-messages/1/escalation-decision",
+		"POST /v0/crew-messages/1/convert-to-concern",
+		"GET /v0/crew-messages/1/respond",
 		"GET /v0/runs",
 		"GET /v0/audit",
 		"GET /mcp",
@@ -349,6 +368,34 @@ func TestMatchRoute_WithheldVerbsMiss(t *testing.T) {
 		if m, ok := MatchRoute(method, path); ok {
 			t.Errorf("withheld %s matched allow-list entry %s", rq, m.Route)
 		}
+	}
+}
+
+// TestMatchRoute_CrewMessageRoutesLive pins the watch crew-message lane
+// (E116.4 / #5713): the send and the read-one are live, grant-less and bound
+// by their handlers; the list is live, grant-less and bound to
+// ?repository=<seat repository> by the fence. A pending entry would be
+// refused watch_verb_unavailable for every seat.
+func TestMatchRoute_CrewMessageRoutesLive(t *testing.T) {
+	for _, c := range []struct {
+		method, path string
+		binding      Binding
+	}{
+		{"POST", "/v0/crew-messages", BindingPayload},
+		{"GET", "/v0/crew-messages", BindingRepositoryQuery},
+		{"GET", "/v0/crew-messages/42", BindingPayload},
+	} {
+		m, ok := MatchRoute(c.method, c.path)
+		if !ok {
+			t.Errorf("MatchRoute(%s %s) missed; want the live crew-message entry", c.method, c.path)
+			continue
+		}
+		if m.Route.Status != StatusLive || m.Route.Grant != "" || m.Route.Binding != c.binding {
+			t.Errorf("MatchRoute(%s %s) = %+v; want live, grant-less, %s-bound", c.method, c.path, m.Route, c.binding)
+		}
+	}
+	if m, _ := MatchRoute("GET", "/v0/crew-messages/42"); m.PathValue("sequence") != "42" {
+		t.Errorf("PathValue(sequence) = %q, want 42", m.PathValue("sequence"))
 	}
 }
 

@@ -103,8 +103,11 @@ the catch-rate instrument or fixtures require `scripts/check-review-prompt-eval`
 It runs outside `scripts/test verify` and fails closed on absent, stale,
 under-powered or regressed committed arm-keyed evidence. A changed instrument
 needs an operator re-recording; runner agents cannot record model-key-dependent
-evidence. An ADR record can stale the architect arm because its prompt consumes
-the decision index. Read [the evidence procedure](../compliance/planreview-catchrate-evidence.md)
+evidence. An ADR record stales the architect arm only when it changes a record
+a corpus case selects: the arm renders a frozen decision-record tree, and the
+`scripts/test verify` decision-record tripwire leg reports that drift. Fix it by
+re-freezing (`catchrategate --freeze-decision-record`), then re-pinning the
+architect arm. Read [the evidence procedure](../compliance/planreview-catchrate-evidence.md)
 and [agenteval](../../backend/internal/agenteval/README.md) before changing these
 surfaces; do not treat an offline green as a live behavioral measurement.
 

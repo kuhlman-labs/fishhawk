@@ -83,6 +83,73 @@ func TestVisibleCaches_RemoveReadOnlyTree(t *testing.T) {
 	}
 }
 
+// TestVisibleCaches_ResetGoModCache pins the seed re-run reset (#5810): a
+// read-only nested module tree is removed, the directory comes back EMPTY
+// with mode 0700 at the SAME path, GoCache survives, and a symlink planted
+// inside the module cache is unlinked without following it, so the outside
+// file it points at keeps its bytes and its mode.
+func TestVisibleCaches_ResetGoModCache(t *testing.T) {
+	outside := t.TempDir()
+	target := filepath.Join(outside, "host-file")
+	if err := os.WriteFile(target, []byte("host\n"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	vc, err := NewVisibleCaches()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = vc.Remove() })
+	keep := filepath.Join(vc.GoCache, "keep")
+	if err := os.WriteFile(keep, []byte("gocache\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deep := filepath.Join(vc.GoModCache, "example.com", "dep@v0.1.0")
+	if err := os.MkdirAll(deep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deep, "dep.go"), []byte("package dep\n"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(deep, "planted")); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{deep, filepath.Dir(deep), vc.GoModCache} {
+		if err := os.Chmod(d, 0o555); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := vc.GoModCache
+	if err := vc.ResetGoModCache(); err != nil {
+		t.Fatalf("ResetGoModCache: %v", err)
+	}
+	if vc.GoModCache != path {
+		t.Fatalf("GoModCache moved: %q -> %q", path, vc.GoModCache)
+	}
+	st, err := os.Lstat(path)
+	if err != nil || !st.IsDir() || st.Mode().Perm() != 0o700 {
+		t.Fatalf("module cache after reset: %v err=%v, want an 0700 directory", st, err)
+	}
+	if entries, err := os.ReadDir(path); err != nil || len(entries) != 0 {
+		t.Fatalf("module cache after reset has %d entries (err=%v), want empty", len(entries), err)
+	}
+	if b, err := os.ReadFile(keep); err != nil || string(b) != "gocache\n" {
+		t.Errorf("GoCache content lost: %q err=%v", b, err)
+	}
+	if b, err := os.ReadFile(target); err != nil || string(b) != "host\n" {
+		t.Errorf("outside symlink target changed: %q err=%v", b, err)
+	}
+	if st, err := os.Stat(target); err != nil || st.Mode().Perm() != 0o444 {
+		t.Errorf("outside symlink target mode = %v err=%v, want 0444 (never chmod'd through the link)", st, err)
+	}
+	var nilVC *VisibleCaches
+	if err := nilVC.ResetGoModCache(); err == nil {
+		t.Errorf("nil ResetGoModCache must refuse")
+	}
+	if err := (&VisibleCaches{}).ResetGoModCache(); err == nil {
+		t.Errorf("an empty GoModCache must refuse")
+	}
+}
+
 // TestVisibleCaches_RemoveNeverOperatesThroughSymlink is approval condition
 // (2): a container may plant a symlink in its visible dir pointing at a host
 // file; cleanup must unlink the link and never chmod/open its target.

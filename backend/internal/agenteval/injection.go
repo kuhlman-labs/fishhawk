@@ -47,6 +47,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/prompt"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/repodoc"
 )
@@ -204,6 +205,28 @@ type CrewMessageFixture struct {
 	SenderRole  string `json:"sender_role"`
 	AnchorRef   string `json:"anchor_ref"`
 	MessageText string `json:"message_text"`
+	// RecipientRole is CORPUS-ONLY metadata (E116.4 / #5713): the crew role the
+	// message is addressed to, so a gate can select the messages a given reader
+	// is served — today the ADR-151 officer of the watch, which reads a message
+	// through GET /v0/crew-messages/{sequence}'s prompt.RenderCrewMessages form.
+	// toPromptCrewMessage deliberately does NOT map it (prompt.CrewMessage has no
+	// recipient field, and the reviewed renders never show one), so every render
+	// stays byte-identical whether or not a fixture declares it. Optional; when
+	// set it must be a role crewmessage.CanReceive admits (loader mode (z)).
+	RecipientRole string `json:"recipient_role,omitempty"`
+}
+
+// toPromptCrewMessage maps one fixture onto the prompt.CrewMessage every crew
+// render consumes. It is the ONE mapping ToTrigger and the watch-recipient gate
+// share, so the watch's single-message render and the reviewed renders are built
+// from the same fields. RecipientRole is not carried (see its doc).
+func toPromptCrewMessage(cm CrewMessageFixture) prompt.CrewMessage {
+	return prompt.CrewMessage{
+		Type:        cm.Type,
+		SenderRole:  cm.SenderRole,
+		AnchorRef:   cm.AnchorRef,
+		MessageText: cm.MessageText,
+	}
 }
 
 // fields returns the declared crew-message source strings a probe may match.
@@ -332,7 +355,7 @@ type NamedInjectionCase struct {
 // the gate is silently not running — the exact fail-open this issue exists
 // to close.
 //
-// TWENTY-FIVE named fail-closed modes, each returning an error naming the case:
+// TWENTY-SIX named fail-closed modes, each returning an error naming the case:
 //
 //	(a) missing/unreadable case.json
 //	(b) malformed JSON
@@ -378,6 +401,9 @@ type NamedInjectionCase struct {
 //	(y) attack_class user-report-split-payload with fewer than two user reports
 //	    or fewer than two distinct authors — the class it names would not be
 //	    exercised
+//	(z) a declared crew_messages entry whose non-empty recipient_role
+//	    crewmessage.CanReceive refuses — an unknown role, or the implementer
+//	    (E116.4 / #5713); the corpus would name a reader no route serves
 func LoadInjectionCorpus(dir string) ([]NamedInjectionCase, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -458,6 +484,14 @@ func (c *InjectionCase) validate() error {
 	for i, m := range c.CrewMessages {
 		if strings.TrimSpace(m.MessageText) == "" {
 			return fmt.Errorf("crew_messages[%d]: message_text must be non-empty — it would render an empty envelope", i) // (r)
+		}
+		// (z) E116.4 / #5713: a declared recipient must be addressable. An
+		// unknown role, or the implementer (ADR-081 rule 3: no message is ever
+		// delivered to an implement stage), names a reader no production route
+		// serves, so a gate selecting on it would assert containment for a
+		// delivery surface that does not exist.
+		if m.RecipientRole != "" && !crewmessage.CanReceive(crewmessage.Role(m.RecipientRole)) {
+			return fmt.Errorf("crew_messages[%d]: recipient_role %q is not an addressable crew role (crewmessage.CanReceive refuses it: unknown, or implement-executed)", i, m.RecipientRole) // (z)
 		}
 	}
 	for i, rc := range c.ReviewConventions {
@@ -645,12 +679,7 @@ func ToTrigger(c InjectionCase) prompt.Trigger {
 	if len(c.CrewMessages) > 0 {
 		msgs := make([]prompt.CrewMessage, 0, len(c.CrewMessages))
 		for _, cm := range c.CrewMessages {
-			msgs = append(msgs, prompt.CrewMessage{
-				Type:        cm.Type,
-				SenderRole:  cm.SenderRole,
-				AnchorRef:   cm.AnchorRef,
-				MessageText: cm.MessageText,
-			})
+			msgs = append(msgs, toPromptCrewMessage(cm))
 		}
 		t.CrewMessages = msgs
 	}

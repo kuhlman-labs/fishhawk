@@ -49,11 +49,14 @@
 # the conventions render, the persona prompt builder (backend/internal/personaprompt/)
 # and the architect remit it renders, the catch harness (the persona arm, the
 # calibration dry run, the re-score) and its fixtures. A change ELSEWHERE that
-# still alters a rendered prompt (prompt.Build imports backend/internal/plan; the
-# architect arm embeds docs/adr/index.json, so an ADR landing moves it) does not
-# trigger this check; the record's per-arm fingerprints cover the rendered arm
-# prompts, so the next triggered run, or `--always`, fails that record as stale,
-# naming the arm.
+# still alters a rendered prompt (prompt.Build imports backend/internal/plan)
+# does not trigger this check; the record's per-arm fingerprints cover the
+# rendered arm prompts, so the next triggered run, or `--always`, fails that
+# record as stale, naming the arm. An ADR landing no longer moves the architect
+# arm: it renders the committed FROZEN decision-record tree under the existing
+# testdata/planreview-catchrate/ trigger (ADR-113 D4 / #4639), and drift of a
+# record a corpus case selects is reddened in-loop by scripts/test's
+# _verify_decision_record_tripwire leg, whose remedy is re-freeze, then re-pin.
 #
 # FAILURE TEXT: the gate's stdout streams; its stderr is captured and re-emitted
 # to stderr after the gate exits, so it is not streamed. When that stderr

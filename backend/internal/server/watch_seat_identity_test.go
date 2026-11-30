@@ -16,6 +16,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/captain"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
@@ -224,7 +225,7 @@ func TestWatchSeat_PositiveControls(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/v0/runs/"+runID.String(), nil)
 	req.Header.Set("Authorization", "Bearer "+bearer)
 	h.ServeHTTP(httptest.NewRecorder(), req)
-	if got.AccountID != acct || gotSeat.ID != seat.ID || strings.Join(got.Scopes, ",") != "read:runs,read:audit" {
+	if got.AccountID != acct || gotSeat.ID != seat.ID || strings.Join(got.Scopes, ",") != "read:runs,read:audit,write:messages" {
 		t.Fatalf("identity = %+v seat = %s, want account %s seat %s", got, gotSeat.ID, acct, seat.ID)
 	}
 }
@@ -270,7 +271,13 @@ func TestWatchSeat_IdentityRefusals(t *testing.T) {
 		bearer, tid := f.mintWatch(subj, "", "read:runs", "read:audit", "write:approvals")
 		f.bind("", tid)
 		runID := f.seedRun(watchTestRepo, "")
-		requireWatchRefusal(t, f, 0, f.do(http.MethodGet, "/v0/runs/"+runID.String(), bearer, ""), http.StatusUnauthorized, "watch_seat_overscoped")
+		w := f.do(http.MethodGet, "/v0/runs/"+runID.String(), bearer, "")
+		requireWatchRefusal(t, f, 0, w, http.StatusUnauthorized, "watch_seat_overscoped")
+		// The message names the profile watchseat.Scopes() derives, never a
+		// stale literal.
+		if want := "(read:runs, read:audit, write:messages)"; !strings.Contains(w.Body.String(), want) {
+			t.Fatalf("overscoped message = %s, want the profile %s", w.Body.String(), want)
+		}
 	})
 	t.Run("not attached", func(t *testing.T) {
 		f := newWatchFixture(t)
@@ -437,7 +444,11 @@ func watchWithheldRoutes(runID, stageID uuid.UUID) []watchWithheldRoute {
 		{"host-dispatch marker", "POST", "/v0/runs/" + r + "/stages/" + st + "/host-dispatch", `{}`},
 		{"file an issue", "POST", "/v0/work-items", `{"title":"x"}`},
 		{"mint a token", "POST", "/v0/tokens", `{"scopes":["read:runs"]}`},
-		{"crew message", "POST", "/v0/crew-messages", `{}`},
+		// The crew-message lane is live for send, list and read-one only
+		// (E116.4 / #5713); its three decision verbs stay withheld.
+		{"crew respond", "POST", "/v0/crew-messages/1/respond", `{"response":"x"}`},
+		{"crew escalation decision", "POST", "/v0/crew-messages/1/escalation-decision", `{"decision":"approve"}`},
+		{"crew convert to concern", "POST", "/v0/crew-messages/1/convert-to-concern", `{}`},
 		// Read-only routes the read:runs profile satisfies but the list omits:
 		// the counterfactual vehicle for the allow-list (without the fence
 		// they answer 200).
@@ -656,5 +667,76 @@ func TestWatchSeat_QueryWideningRefused(t *testing.T) {
 	}
 	if len(f.refusals()) != before {
 		t.Fatal("a plain run read wrote a refusal row")
+	}
+}
+
+// TestFenceWatchSeat_CrewMessageRoutes drives fenceWatchSeat directly over
+// the crew-message lane (E116.4 / #5713): the send and the read-one pass the
+// fence to their handler-side bindings; the list passes only with exactly
+// ?repository=<seat repository>, and another repository, none or two values
+// are refused watch_repository_mismatch with one row each; the withheld
+// decision verbs are refused watch_route_forbidden.
+func TestFenceWatchSeat_CrewMessageRoutes(t *testing.T) {
+	f := newWatchFixture(t)
+	acct := uuid.NewString()
+	_, seat := f.attach(acct)
+	id := Identity{Subject: seat.Subject(), TokenID: seat.TokenID, AccountID: acct, Scopes: watchseat.Scopes()}
+	fence := func(method, target string) (*httptest.ResponseRecorder, bool) {
+		w := httptest.NewRecorder()
+		_, ok := f.s.fenceWatchSeat(w, httptest.NewRequest(method, target, nil), id, &seat)
+		return w, ok
+	}
+	for _, target := range []string{
+		"POST /v0/crew-messages",
+		"GET /v0/crew-messages?repository=" + watchTestRepo,
+		"GET /v0/crew-messages/42",
+	} {
+		method, path, _ := strings.Cut(target, " ")
+		if w, ok := fence(method, path); !ok {
+			t.Fatalf("%s refused by the fence: %d %s", target, w.Code, w.Body.String())
+		}
+	}
+	if n := len(f.refusals()); n != 0 {
+		t.Fatalf("admitted crew routes wrote %d refusal rows", n)
+	}
+	for _, q := range []string{"?repository=other/repo", "", "?repository=" + watchTestRepo + "&repository=other/repo", "?run_id=" + uuid.NewString()} {
+		before := len(f.refusals())
+		w, ok := fence(http.MethodGet, "/v0/crew-messages"+q)
+		if ok {
+			t.Fatalf("GET /v0/crew-messages%s admitted; want watch_repository_mismatch", q)
+		}
+		requireWatchRefusal(t, f, before, w, http.StatusForbidden, "watch_repository_mismatch")
+	}
+	for _, path := range []string{"/v0/crew-messages/42/respond", "/v0/crew-messages/42/escalation-decision", "/v0/crew-messages/42/convert-to-concern"} {
+		before := len(f.refusals())
+		w, ok := fence(http.MethodPost, path)
+		if ok {
+			t.Fatalf("POST %s admitted; want watch_route_forbidden", path)
+		}
+		requireWatchRefusal(t, f, before, w, http.StatusForbidden, "watch_route_forbidden")
+	}
+}
+
+// TestWatchSeat_PreProfileTokenReadsButCannotSend: a seat attached before
+// E116.4 holds a read:runs + read:audit token. It is inside the widened
+// profile, so it still authenticates and reads, but its crew-message send
+// answers 403 insufficient_scope (one refusal row) until the captain retires
+// the seat and attaches again.
+func TestWatchSeat_PreProfileTokenReadsButCannotSend(t *testing.T) {
+	f := newWatchFixture(t)
+	subj, _ := watchseat.SubjectFor(watchTestRepo)
+	bearer, tid := f.mintWatch(subj, "", watchseat.ScopeReadRuns, watchseat.ScopeReadAudit)
+	f.bind("", tid)
+	runID := f.seedRun(watchTestRepo, "")
+	requireWatchStatus(t, f.do(http.MethodGet, "/v0/runs/"+runID.String(), bearer, ""), http.StatusOK, "")
+	if n := len(f.refusals()); n != 0 {
+		t.Fatalf("a pre-profile read wrote %d refusal rows", n)
+	}
+	db := &countingCrewDB{}
+	f.s.cfg.CrewMailbox = crewmessage.NewMailbox(db, 0)
+	body := `{"schema_version":"1","type":"notice","sender_role":"watch","recipient_role":"captain","anchor":{"repository":"` + watchTestRepo + `"},"payload":{"text":"x"}}`
+	requireWatchRefusal(t, f, 0, f.do(http.MethodPost, "/v0/crew-messages", bearer, body), http.StatusForbidden, "insufficient_scope")
+	if n := db.count(); n != 0 {
+		t.Fatalf("a send without write:messages reached the mailbox (%d DB calls)", n)
 	}
 }

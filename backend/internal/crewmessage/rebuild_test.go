@@ -15,7 +15,8 @@ import (
 
 var quietLogger = slog.New(slog.NewTextHandler(io.Discard, nil))
 
-// seedMixedCorpus drives the live Mailbox through all three anchor kinds, all
+// seedMixedCorpus drives the live Mailbox through three of the four anchor
+// kinds (the repository anchor has its own rebuild test below), all
 // four states, an exhausted thread with its escalation, and a
 // response_required consult with a deadline.
 func seedMixedCorpus(t *testing.T, f *mbFixture) {
@@ -199,5 +200,21 @@ func TestRebuild_FaultInjection(t *testing.T) {
 		if after := f.rows(); !reflect.DeepEqual(before, after) {
 			t.Errorf("%s: index changed by a failed rebuild (not rolled back): %+v", tc.name, after)
 		}
+	}
+}
+
+// TestRebuild_RepositoryAnchorYieldsIdenticalRow (E116.4 / #5713): a
+// truncate-and-rebuild of a repository-anchored message rebuilds its row
+// field for field AND keeps the repository. The explicit Repository check
+// matters: Send and Rebuild share projectSentRow, so a projection that
+// dropped the field would drop it on both sides and still compare equal.
+func TestRebuild_RepositoryAnchorYieldsIdenticalRow(t *testing.T) {
+	f := newMailboxFixture(t, 0)
+	const repo = "kuhlman-labs/fishhawk"
+	sent := f.send(notice(t, map[string]any{"repository": repo}), &f.account, nil)
+	f.send(issueNotice(t, "x#9"), &f.account, nil)
+	f.assertRebuildIdentity()
+	if got := mustGet(t, f.mb.Store(), sent.SentSequence); got.Repository != repo {
+		t.Errorf("rebuilt row repository = %q, want %q", got.Repository, repo)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -70,7 +71,22 @@ const (
 	// carries no credential and invokes no credential helper). Validated at
 	// startup (gateiso.LoadOperatorDockerConfig) and never removed.
 	gateDockerConfigEnvVar = "FISHHAWK_GATE_DOCKER_CONFIG"
+	// gateMemoryEnvVar bounds each container-path gate container AND each
+	// Postgres gate service, per container, with --memory (E114.9 / #5663;
+	// gateiso.ParseMemory grammar). Unset or empty = unbounded, every argv
+	// unchanged. Ignored off the container path (gate_bounds_ignored).
+	gateMemoryEnvVar = "FISHHAWK_GATE_MEMORY"
+	// gateCPUsEnvVar bounds the same containers with --cpus and, inside the
+	// gate container, lowers GOMAXPROCS / FISHHAWK_TEST_P to the bound's
+	// derived defaults (gateiso.ParseCPUs, Resources.GateEnv). Unset or
+	// empty = unbounded, the argv and container env unchanged.
+	gateCPUsEnvVar = "FISHHAWK_GATE_CPUS"
 )
+
+// gateHostCPUs is the runner host's CPU count FISHHAWK_GATE_CPUS is checked
+// against at startup. It is the RUNNER host's count, not a container VM's
+// (Docker Desktop's can be smaller). A package var SOLELY so a test can pin it.
+var gateHostCPUs = runtime.NumCPU
 
 // gateIsolationRefusedSignature leads every refusal output. It is
 // operator-facing TEXT only: since #3448 the verify gates classify a refusal
@@ -184,7 +200,9 @@ func (d gateDisposition) String() string {
 }
 
 // gateSeedTimeout bounds the host-side module-cache seed before a container
-// exec (gateiso.SeedModCache); the gate's own timeout does not cover it.
+// exec (gateiso.SeedModCache); the gate's own timeout does not cover it. It
+// is the TOTAL budget shared by every seed attempt, including the bounded
+// transient-proxy re-runs (seedModCacheWithRetry, #5810).
 const gateSeedTimeout = 5 * time.Minute
 
 // Container-path provisioning bounds (#2137 approval condition 9). The passwd
@@ -269,6 +287,11 @@ type gateIsolationState struct {
 	// provisions per exec (#2137) and the Postgres service image.
 	services      []gateiso.Service
 	postgresImage string
+
+	// resources are the operator's container-path bounds (#5663), applied
+	// per container to the gate and the Postgres service. The zero value is
+	// unbounded: every argv and the container env stay unchanged.
+	resources gateiso.Resources
 
 	// allowlist / buildAllowed are the operator image allowlist and the
 	// in-repo build posture (E51.3 / #2136), parsed at startup.
@@ -480,7 +503,7 @@ var (
 	dockerFixturesRan      int
 )
 
-// configureGateIsolation parses the nine variables through getenv and
+// configureGateIsolation parses the eleven variables through getenv and
 // applies the startup rule ProfileForbidsFallback. A configuration error names
 // the variable and the valid values (an allowlist error also names the
 // offending entry); run() logs it as runner_failed
@@ -518,6 +541,14 @@ func configureGateIsolation(getenv func(string) string, probes gateiso.Probes, l
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", gateCacheEnvVar, err)
 	}
+	mem, err := gateiso.ParseMemory(getenv(gateMemoryEnvVar))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", gateMemoryEnvVar, err)
+	}
+	cpus, err := gateiso.ParseCPUs(getenv(gateCPUsEnvVar), gateHostCPUs())
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", gateCPUsEnvVar, err)
+	}
 	creds, dockerCfg := gateiso.CredentialsAnonymous, (*gateiso.DockerConfig)(nil)
 	if dir := strings.TrimSpace(getenv(gateDockerConfigEnvVar)); dir != "" {
 		cfg, err := gateiso.LoadOperatorDockerConfig(dir)
@@ -541,6 +572,7 @@ func configureGateIsolation(getenv func(string) string, probes gateiso.Probes, l
 		cacheMode:     cacheMode,
 		credentials:   creds,
 		dockerConfig:  dockerCfg,
+		resources:     gateiso.Resources{Memory: mem, CPUs: cpus},
 	}
 	build := gateiso.BuildPolicyDeny
 	if buildAllowed {
@@ -548,8 +580,8 @@ func configureGateIsolation(getenv func(string) string, probes gateiso.Probes, l
 	}
 	if logSink != nil {
 		_, _ = fmt.Fprintf(logSink,
-			`{"event":"gate_isolation_configured","mode":%q,"profile":%q,"image":%q,"credentials":%q,"services":%q,"postgres_image":%q,"allowlist_entries":%d,"build":%q,"cache":%q}`+"\n",
-			mode, profile, st.image, creds, joinServices(services), pgImage, len(allow), build, cacheMode)
+			`{"event":"gate_isolation_configured","mode":%q,"profile":%q,"image":%q,"credentials":%q,"services":%q,"postgres_image":%q,"memory":%q,"cpus":%q,"allowlist_entries":%d,"build":%q,"cache":%q}`+"\n",
+			mode, profile, st.image, creds, joinServices(services), pgImage, mem, cpus, len(allow), build, cacheMode)
 	}
 	return st, nil
 }
@@ -619,6 +651,15 @@ func (s *gateIsolationState) postgresServiceWanted() bool {
 	return false
 }
 
+// gateResources returns the operator's container-path bounds; a nil state is
+// unbounded.
+func (s *gateIsolationState) gateResources() gateiso.Resources {
+	if s == nil {
+		return gateiso.Resources{}
+	}
+	return s.resources
+}
+
 // hostExecSelection is the nil-state selection: the pre-#2134 host exec.
 func hostExecSelection() gateiso.Selection {
 	return gateiso.Selection{
@@ -684,6 +725,11 @@ func (s *gateIsolationState) selection(ctx context.Context) gateiso.Selection {
 			// Only the container path provisions services; elsewhere the
 			// gate's own tooling (pgtest's host testcontainers) is unchanged.
 			s.logEvent(`{"event":"gate_services_ignored","services":%q,"path":%q}`, joinServices(s.services), s.sel.Path)
+		}
+		if s.resources.Bounded() && s.sel.Path != gateiso.PathContainer {
+			// Only the container path runs the gate under a runtime that
+			// can apply --memory / --cpus; a host exec is unbounded.
+			s.logEvent(`{"event":"gate_bounds_ignored","memory":%q,"cpus":%q,"path":%q}`, s.resources.Memory, s.resources.CPUs, s.sel.Path)
 		}
 	})
 	return s.sel
@@ -1167,7 +1213,9 @@ func materializeGateCheckout(ctx context.Context, repoDir, headSHA, parent strin
 // cannot run git, skips it so the gate's own verdict stands); the host-side module-cache
 // seed under the SANITIZED gate env (no runner credential reaches the
 // `go mod download`, and the checkout's module metadata is refused before any
-// go process runs when it would reach outside the checkout); the gate service
+// go process runs when it would reach outside the checkout), re-run at most
+// twice on a transient module-proxy transport error inside the one
+// gateSeedTimeout budget (seedModCacheWithRetry, #5810); the gate service
 // provisioning (provisionGateService), whose teardown is DEFERRED from the
 // moment `volume create` is attempted so it runs on EVERY later exit; the
 // exec through the host seam (the sanitized gate env crosses into the
@@ -1201,6 +1249,9 @@ func materializeGateCheckout(ctx context.Context, repoDir, headSHA, parent strin
 // and whatever the exec's outcome, for the NEXT exec on the same dir — the
 // deciding verify — which then skips its own seed, so a tree pays one
 // host-side seed. Every other caller is unmarked and byte-unchanged.
+// The operator's FISHHAWK_GATE_MEMORY / FISHHAWK_GATE_CPUS bound (#5663)
+// rides on the gate container, its work-tree preflight and the Postgres
+// service alike, and lowers the gate's GOMAXPROCS / FISHHAWK_TEST_P.
 // Deliberate residual: a legitimate tree whose `replace`
 // target sits outside the checkout draws ErrSeedCheckout too and reaches the
 // fix agent with the refusing message rather than parking category C.
@@ -1284,6 +1335,11 @@ func runGateInContainer(ctx context.Context, sel gateiso.Selection, argv []strin
 	// wins, and before the cache and service env. A distinct key from the
 	// runner's own FISHHAWK_GATE_IMAGE configuration variable.
 	env = gateiso.WithGateImageEnv(env, image)
+	// The CPU bound's GOMAXPROCS / FISHHAWK_TEST_P defaults (#5663): after
+	// extras, so the runner's derived values win (a lower inherited or extra
+	// value is kept, never raised), and before the cache and service env,
+	// which never touch these keys. Unbounded: env unchanged.
+	env = gateiso.WithResourceEnv(env, st.gateResources())
 	passwdFile := st.gatePasswdFile(ctx, sel.Runtime, image, vc.Root, cliEnv, uid, gid)
 	// The per-process cache volume (#3967) for the RESOLVED image — a
 	// declared gate_container's name@digest or FISHHAWK_GATE_IMAGE alike. ""
@@ -1299,6 +1355,7 @@ func runGateInContainer(ctx context.Context, sel gateiso.Selection, argv []strin
 	var svcArgv gateServiceArgv
 	if wantService {
 		s := gateiso.NewPostgresService(st.postgresImage)
+		s.Resources = st.gateResources()
 		if svcArgv, err = buildGateServiceArgv(s, sel.Runtime); err != nil {
 			return "gate container: provision postgres service: argv: " + err.Error(), -1, gateUnavailable
 		}
@@ -1327,6 +1384,7 @@ func runGateInContainer(ctx context.Context, sel gateiso.Selection, argv []strin
 		UID:        uid,
 		GID:        gid,
 	}
+	spec.Resources = st.gateResources()
 	if cacheVolume != "" {
 		spec.CacheVolume = cacheVolume
 	} else {
@@ -1359,7 +1417,7 @@ func runGateInContainer(ctx context.Context, sel gateiso.Selection, argv []strin
 	seedStart := time.Now()
 	var seedErr error
 	if !seeded {
-		_, seedErr = seedModCacheFn(ctx, nil, dir, "", vc, sanitizedEnv, gateSeedTimeout)
+		seedErr = st.seedModCacheWithRetry(ctx, dir, vc, sanitizedEnv, gateSeedTimeout)
 	}
 	seedElapsed := time.Since(seedStart)
 	if seedErr != nil {

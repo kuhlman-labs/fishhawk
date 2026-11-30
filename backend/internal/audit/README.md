@@ -558,6 +558,89 @@ deployment it is a chain-aware rewrite that re-hashes the affected run's whole
 chain (invalidating any published export) or an explicitly recorded, accepted
 chain break.
 
+## Repository feed (`RepositoryFeedReader`, 0125 / #5716)
+
+`feed.go` is the gapless, resumable read behind the watch events route
+(`GET /v0/repos/{owner}/{name}/watch-events`, ADR-151 D3). It is a separate
+optional capability, `RepositoryFeedReader` (`NewRepositoryFeedReader(pool)`),
+kept off `Repository` so no fake or decorator has to implement it.
+
+**Why `sequence` alone cannot be the cursor.** The table-wide BIGSERIAL is
+allocated at INSERT, but transactions commit in any order: per-run appends
+serialize only on their run row lock and run-less appends on their
+partition's advisory lock, so two runs' appends commit independently. A
+reader that advanced past sequence N could later see a row with a lower
+sequence commit, and would never deliver it.
+
+**The commit-horizon cursor.** Migration 0125 adds `xact_id xid8 DEFAULT
+pg_current_xact_id()`: the writing transaction's top-level id, the same for
+every row it appends (savepoints included). The feed orders rows by
+`(xact_id, sequence)` and, in ONE statement, delivers only rows whose
+`xact_id` is below `pg_snapshot_xmin(pg_current_snapshot())`, the xmin of the
+snapshot that same statement scans under. Every transaction below that xmin
+has committed or rolled back, so the set of rows below it is fixed: no later
+commit can add a row behind a cursor. A page that is not truncated resumes
+from `max(After, (horizon, 0))`; a truncated page resumes from its last
+position. PostgreSQL 16 facts relied on:
+[transaction id and snapshot functions](https://www.postgresql.org/docs/16/functions-info.html)
+and [`xid8`](https://www.postgresql.org/docs/16/datatype-oid.html);
+`TestRepositoryFeed_OutOfOrderCommitNeverSkipped` fails if any of them does
+not hold.
+
+**Scope.** A row belongs to the repository when its run's `repo` matches, or
+when it is run-less and its payload `campaign_id` names a campaign of the
+repository. A run-less row with no `campaign_id` is never delivered. The
+account rule: a set `AccountID` selects that account's rows plus untenanted
+(`account_id IS NULL`) rows, the `ListAll` NULL-allow semantics; an EMPTY
+`AccountID` selects untenanted rows ONLY. Unlike `ListAll`, empty never means
+"no constraint", and `''` is never cast to `uuid`. The category set is
+closed per read. `Limit` is 1..`RepositoryFeedMaxLimit` (500); an empty repo,
+no categories, a bad limit or a non-UUID account is refused with
+`ErrInvalidFeedParams` before any statement is sent.
+
+**Start.** A read with the zero `After` returns no entries and only the
+horizon, so a session starts from now. A session started at horizon H can
+still receive a row committed just before it started, if that row's
+transaction id is at or above H (an older transaction was still open). It
+never receives a row below H. The feed is at-least-once; consumers dedupe by
+entry id or sequence.
+
+**Residuals.**
+
+- *Latency.* The snapshot xmin is cluster-wide, so delivery waits for the
+  oldest transaction that has written anything and is still open anywhere on
+  the cluster. A long-running or idle-in-transaction writer delays events but
+  never loses them. While it is held, the repository looks quiet. The remedy
+  is `idle_in_transaction_session_timeout`. Read-only transactions take no
+  transaction id and hold nothing back.
+- *Legacy rows.* Rows written before 0125, or while it was rolled back, have
+  a NULL `xact_id` and are never delivered. The partial index
+  `audit_entries_xact_seq_idx` skips them.
+- *Logical dump/restore.* `pg_dump` / `pg_restore` copies `xact_id` values
+  but not the cluster's transaction counter, which restarts lower on the new
+  cluster. A cursor held from before the restore is past the new cluster's
+  horizon, and the read refuses it with `ErrFeedPositionAhead` (the watch
+  events route answers `400 watch_events_cursor_ahead`; the remedy is to
+  re-initialize without a cursor). New rows on the restored cluster sort
+  BELOW the restored ones until the counter passes the highest restored
+  `xact_id`. A session re-initialized there would see the restored rows
+  delivered again once the counter passes them. Physical backups
+  (`pg_basebackup`, point-in-time recovery) and promoted streaming replicas
+  keep the counter and are not affected. After a logical restore, advance the
+  stopped cluster's next transaction id past `max(xact_id)` (`pg_resetwal
+  --epoch --next-transaction-id`) before serving watch events.
+  `TestRepositoryFeed_CursorAheadRefused` pins the refusal.
+
+**Hand-written SQL, not sqlc.** The feed SQL is hand-written pgx, by the same
+rule as `campaign/expedite_postgres.go`. The generated `audit/db` output
+intentionally omits `xact_id`: its `SELECT *` / `RETURNING *` queries were
+expanded to explicit column lists at generation time. A future `sqlc generate`
+would add `xact_id` to `AuditEntry` and to every `SELECT *` and `RETURNING *`
+query in `queries.sql`. That change is harmless to the chain (`xact_id` is
+outside `HashInputs`), but it widens every audit row scan, so regenerate
+deliberately. `xact_id` is derived metadata: rolling 0125 back drops it
+without losing audit data or breaking a chain.
+
 ## Frozen HashInputs (deliberate)
 
 `account_id` is **not** part of the canonical hash (`chain.go`

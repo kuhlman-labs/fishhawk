@@ -1,0 +1,14 @@
+id: scenario:issue-5716/invalid-cursor-refused
+statement: A malformed watch cursor, or a cursor minted for another repository, is refused with 400 invalid_watch_cursor naming the reason. It is never silently treated as a fresh start.
+verify_hint: 'HTTP: GET /v0/repos/{owner}/{name}/watch-events?cursor=garbage returns 400 error code invalid_watch_cursor with details.reason malformed; a cursor from repo A sent to repo B returns 400 with details.reason repo_mismatch. Deciding test: TestWatchEvents_InvalidCursorRefused.'
+steps: 'Live: GET /v0/repos/kuhlman-labs/fishhawk/watch-events?cursor=garbage returned 403 run_token_forbidden with a run-bound fhm_ token (auth precedes cursor parsing); no operator token is available. Posture B in the sanctioned checkout: cd backend && go test ./internal/server/ -count=1 -v -run ''TestWatchEvents_InvalidCursorRefused|TestWatchEvents_CursorAheadRefused|TestWatchEvents_TokenClassIsBoundedGrammar''. All pass.'
+assertions:
+    expected: 400 invalid_watch_cursor with details.reason malformed / repo_mismatch, never a fresh start
+    observed_at_record: PASS
+    repro_handle: cd backend && go test ./internal/server/ -run TestWatchEvents_InvalidCursorRefused -v
+origin:
+    issue: 5716
+    pr: 5787
+    run_id: 9a9a0cd6-a5f3-4f22-8733-5c472de75ec0
+    head_sha: 2457ebc3fd92176a72e91cac08c9b200f0d80710
+    recorded_at: 2026-11-30T12:29:49Z

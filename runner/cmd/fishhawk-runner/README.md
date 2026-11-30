@@ -707,9 +707,13 @@ the first gate exec from `FISHHAWK_GATE_ISOLATION` × `FISHHAWK_DEPLOYMENT_PROFI
 verdict under `FISHHAWK_GATE_IMAGE_ALLOWLIST` / `FISHHAWK_GATE_BUILD` × the
 detected runtime × the sandbox probe; the
 container path additionally reads `FISHHAWK_GATE_SERVICES` /
-`FISHHAWK_GATE_POSTGRES_IMAGE` / `FISHHAWK_GATE_CACHE`, parsed by
+`FISHHAWK_GATE_POSTGRES_IMAGE` / `FISHHAWK_GATE_CACHE` /
+`FISHHAWK_GATE_MEMORY` / `FISHHAWK_GATE_CPUS` (#5663: the per-container bound
+`runGateInContainer` sets on the gate spec and the Postgres service, plus the
+gate's lowered `GOMAXPROCS` / `FISHHAWK_TEST_P`; `FISHHAWK_GATE_CPUS` is checked
+against `gateHostCPUs`, the runner host's count), parsed by
 `configureGateIsolation` with the others, so an unknown service, allowlist
-entry or cache mode fails startup like a bad mode —
+entry, cache mode or bound fails startup like a bad mode —
 `TestRun_GateIsolationConfigErrorsExitUsage`'s rows) routes:
 
 - **refused** → the refusal text (`gate isolation refused: …`) and `-1`
@@ -752,7 +756,12 @@ entry or cache mode fails startup like a bad mode —
   (a symlinked `go.mod`/`go.sum`/`go.work`/`go.work.sum` at the root, in a
   `use` directory or in a directory `replace` target; a `go.work` `use` or a
   directory `replace` resolving outside the checkout) would let the seed read
-  or write an unrelated host file (`gateiso.ErrSeedCheckout`); THEN, with a
+  or write an unrelated host file (`gateiso.ErrSeedCheckout`); a transient
+  module-proxy transport failure is re-run at most twice
+  (`seedModCacheWithRetry`, `gateseedretry.go`, #5810) after
+  `gateiso.VisibleCaches.ResetGoModCache` empties the partial cache, every
+  attempt sharing the one `gateSeedTimeout` budget (no re-run starts with
+  under 1s left), and `seed_ms` covers every attempt; THEN, with a
   service configured, `provisionGateService` (volume create → `run -d` →
   readiness reading the logs FIRST for the init-complete line, then
   `pg_isready` → the least-privilege role bootstrap), each step under its own

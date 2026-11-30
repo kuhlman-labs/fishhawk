@@ -379,7 +379,7 @@ isolation (ADR-063)"; the hosted half is in
 [`docs/deploy/hosted-regional.md`](../docs/deploy/hosted-regional.md) § "Runner
 gate isolation under hosted".
 
-**Eight startup variables.** `FISHHAWK_GATE_ISOLATION` (`auto` default |
+**Eleven startup variables.** `FISHHAWK_GATE_ISOLATION` (`auto` default |
 `container` | `clone-sandbox` | `clone`), `FISHHAWK_GATE_IMAGE` (empty default
 — the container path is unavailable without it, so a default runner's
 behaviour is unchanged except for the clone materialization below; for this
@@ -403,12 +403,19 @@ declared `gate_container` image and every base of a declared build must pass)
 `FISHHAWK_GATE_BUILD` (`allow` | `deny`; empty = the profile default,
 `hosted` deny), `FISHHAWK_GATE_CACHE` (`process` default | `off`; the
 container path's build-cache posture, E51.18 /
-[#3967](https://github.com/kuhlman-labs/fishhawk/issues/3967), below) and
+[#3967](https://github.com/kuhlman-labs/fishhawk/issues/3967), below),
 `FISHHAWK_GATE_DOCKER_CONFIG` (empty default = a runner-owned credential-free
 docker config; an absolute path names an operator-prepared docker config dir
 for private registries, validated at startup and never removed, E51.26 /
-[#4046](https://github.com/kuhlman-labs/fishhawk/issues/4046), below). A
-bad value (an unknown `FISHHAWK_GATE_SERVICES` member, allowlist entry, `FISHHAWK_GATE_CACHE` value or defective `FISHHAWK_GATE_DOCKER_CONFIG` included), or `hosted`
+[#4046](https://github.com/kuhlman-labs/fishhawk/issues/4046), below), and
+`FISHHAWK_GATE_MEMORY` / `FISHHAWK_GATE_CPUS` (empty default = unbounded; the
+container path's per-container `--memory` / `--cpus` bound on each gate
+container and each Postgres service, a CPU bound also lowering the gate's
+`GOMAXPROCS` / `FISHHAWK_TEST_P` defaults; ignored with a `gate_bounds_ignored`
+line elsewhere, E114.9 /
+[#5663](https://github.com/kuhlman-labs/fishhawk/issues/5663),
+`internal/gateiso/README.md` § "Resource bounds (#5663)"). A
+bad value (an unknown `FISHHAWK_GATE_SERVICES` member, allowlist entry, `FISHHAWK_GATE_CACHE` value, defective `FISHHAWK_GATE_DOCKER_CONFIG`, or a malformed, below-floor or above-host `FISHHAWK_GATE_MEMORY` / `FISHHAWK_GATE_CPUS` included), or `hosted`
 with an explicit fallback mode, fails the runner with
 `runner_failed reason=config` before it contacts the backend; a valid config
 logs `gate_isolation_configured` (including `credentials`: `anonymous` |
@@ -486,7 +493,20 @@ beside the output (#3448) — never by matching the `gate isolation refused:`
 text, which is untrusted verify output and survives only as the operator-facing
 message. A seed refusal of the checkout's OWN metadata
 (`gateiso.ErrSeedCheckout`) is tree-attributable and stays on the fix-agent
-path. `runVerifyCommittedTree` has six production call sites; the four at the
+path. Any other seed failure is `gateUnavailable`, so category C
+(`verify_gate_unavailable` / `errGateContainerUnavailable`) at both classifying
+gates, for an open-PR stage and a decomposition child alike (#5810). A
+transient module-proxy transport error (HTTP/2 stream `INTERNAL_ERROR`,
+`connection reset by peer`, a proxy 5xx, or a network / TLS-handshake /
+response-header timeout) is re-run at most twice with a 2s / 5s backoff inside
+the one 5-minute seed budget, logging `gate_seed_retry`; a failure that
+survives says `persisted through N attempts`. A deterministic seed error
+(`ErrSeedCheckout`, an offline `no such host`, a proxy 4xx, the seed's own
+deadline) is never retried. The stage's RECORDED category can still differ:
+where the workflow requires the `verification_reported` outcome, the backend's
+trace-time policy re-evaluation (`backend/internal/server/trace.go`, default
+arm) files the stage category B for a verify that exited -1 before the
+runner's category-C report arrives (#5812). `runVerifyCommittedTree` has six production call sites; the four at the
 two classifying gates read the disposition, and the #960 strict re-verify pair
 reads it only for its timed-out, exit-code (73 / 75) and launch-failure arms. Long-form: `runner/internal/gateiso/README.md` § "Never-executed
 gates → category C".

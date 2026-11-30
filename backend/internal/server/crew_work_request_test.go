@@ -402,3 +402,73 @@ func TestCrewWorkRequestHelpers(t *testing.T) {
 		}
 	}
 }
+
+// TestCrewWorkRequest_WatchWorkRequestRefusedNothingFiled (E116.4 / #5713,
+// ADR-151 D2, the issue's named counterfactual): a watch work_request to the
+// captain on a run of the seat's repository answers 403
+// watch_type_not_permitted with NOTHING sent, NOTHING filed and ONE
+// watch_action_refused row. The consult arm also goes to the captain, so the
+// recipient rule cannot mask the type rule. Mutating watchSendTypePermitted to
+// `return true` records the work_request and reaches applyAndFileWorkItem.
+func TestCrewWorkRequest_WatchWorkRequestRefusedNothingFiled(t *testing.T) {
+	f := newWorkRequestFixture(t)
+	runID := f.seedRun(t, run.StageTypePlan)
+	watch := asWatch(crewWatchSeatPG, "read:runs", "read:audit", scopeWriteMessages)
+
+	w := crewCall(t, f.srv.handleSendCrewMessage, http.MethodPost, "/v0/crew-messages", "", workRequestDoc(runAnchor(runID)), watch)
+	requireCrewRefusal(t, w, http.StatusForbidden, "watch_type_not_permitted")
+	if n := f.provider.fileCount(); n != 0 {
+		t.Fatalf("provider.File calls = %d, want 0: a watch work_request files nothing", n)
+	}
+	for _, cat := range []string{crewmessage.CategorySent, CategoryCrewWorkRequestFiled} {
+		entries, err := f.audit.ListForRunByCategory(context.Background(), runID, cat)
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("%s entries on the run = %d (err %v), want 0", cat, len(entries), err)
+		}
+	}
+	if n := f.count(t, auditWatchActionRefused); n != 1 {
+		t.Fatalf("watch_action_refused rows = %d, want exactly 1", n)
+	}
+
+	w = crewCall(t, f.srv.handleSendCrewMessage, http.MethodPost, "/v0/crew-messages", "",
+		crewDoc("consult", "", "captain", runAnchor(runID), crewConsultPayload), watch)
+	requireCrewRefusal(t, w, http.StatusForbidden, "watch_type_not_permitted")
+	if n := f.count(t, crewmessage.CategorySent); n != 0 {
+		t.Fatalf("crew_message_sent entries = %d after the refused consult, want 0", n)
+	}
+	if n := f.count(t, auditWatchActionRefused); n != 2 {
+		t.Fatalf("watch_action_refused rows = %d, want 2 (one per refusal)", n)
+	}
+}
+
+// TestCrewWorkRequest_RepositoryAnchorFilesInThatRepository (E116.4 / #5713):
+// a captain's repository-anchored work_request files in the named repository
+// rather than failing crew_work_request_no_repository.
+func TestCrewWorkRequest_RepositoryAnchorFilesInThatRepository(t *testing.T) {
+	f := newWorkRequestFixture(t)
+	resp, _ := sendWorkRequest(t, f.srv, workRequestDoc(`{"repository":"kuhlman-labs/fishhawk"}`), operator("write:stages"))
+	if resp.WorkItemFilingError != nil || resp.WorkItem == nil {
+		t.Fatalf("repository-anchored work request did not file: %+v / %+v", resp.WorkItem, resp.WorkItemFilingError)
+	}
+	if got := f.provider.captured.Target.Repo; got.Owner != "kuhlman-labs" || got.Name != "fishhawk" {
+		t.Fatalf("filing target repo = %+v, want kuhlman-labs/fishhawk", got)
+	}
+	if n := f.count(t, CategoryCrewWorkRequestFiled); n != 1 {
+		t.Errorf("crew_work_request_filed entries = %d, want 1 on the run-less chain", n)
+	}
+}
+
+// TestCrewWorkRequest_RepositoryAnchorDotSegmentRefused (N8(d)): the schema
+// pattern admits a `..` segment, so the filing path validates the repository
+// with watchseat.ValidateRepository and refuses crew_work_request_no_repository
+// with nothing filed. splitRepoFullName alone accepts "kuhlman-labs/..".
+func TestCrewWorkRequest_RepositoryAnchorDotSegmentRefused(t *testing.T) {
+	f := newWorkRequestFixture(t)
+	resp, _ := sendWorkRequest(t, f.srv, workRequestDoc(`{"repository":"kuhlman-labs/.."}`), operator("write:stages"))
+	if resp.WorkItemFilingError == nil || resp.WorkItemFilingError.Code != "crew_work_request_no_repository" {
+		t.Fatalf("filing error = %+v, want crew_work_request_no_repository", resp.WorkItemFilingError)
+	}
+	if n := f.provider.fileCount(); n != 0 {
+		t.Fatalf("provider.File calls = %d, want 0", n)
+	}
+}
