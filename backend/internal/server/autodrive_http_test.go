@@ -559,6 +559,8 @@ func TestAutoDrive_SupplementaryAppendFailure_FailsLoud(t *testing.T) {
 		ConcernRepo:  newFakeConcernRepo(),
 		ApprovalRepo: newFakeApprovalRepo(),
 		Orchestrator: &orchestrator.Orchestrator{Runs: repo},
+		// #5392: see newAutoDriveServer.
+		ArtifactRepo: autoDriveGatedPlanArtifactRepo(repo.GetStage),
 	})
 	runID, stages := startAutoDriveRun(t, s, repo)
 	plan := stages[0]
@@ -843,5 +845,45 @@ func TestHandleAutoDrive_MergeNotReadyOnWire(t *testing.T) {
 	raw, _ = json.Marshal(newAutoDriveResponse(observeOnly("other")))
 	if strings.Contains(string(raw), "merge_not_ready") {
 		t.Fatalf("merge_not_ready present on an unrelated outcome: %s", raw)
+	}
+}
+
+// TestAutoDriveHTTP_DecompositionWithSplitProposal_DecisionRequiredOnTheWire is
+// the server half of #5392 QQ3: the REAL POST /v0/runs/{id}/auto-drive
+// handler, over a clean dual plan approval whose plan carries BOTH a
+// decomposition and a split_proposal, serializes decision_required=true and
+// decision_state=exclusivity_refused under the exact wire keys the MCP client
+// decodes (mcpserver.AutoDriveOutcome's json tags), never plan_-prefixed (PP4,
+// so drive_run's prefix arm cannot suggest fishhawk_approve_plan), submits no
+// approval and appends no run_auto_driven row. The client decode and the
+// drive_run result half lives in backend/internal/mcpserver, whose client is
+// unexported to this package.
+func TestAutoDriveHTTP_DecompositionWithSplitProposal_DecisionRequiredOnTheWire(t *testing.T) {
+	s, repo, au, arts, runID, stages := newArchitecturalDecisionServer(t)
+	seedStandardPlanArtifact(t, arts, stages[0].ID, exclusivityBothPlanJSON(t))
+
+	w := autoDrivePost(t, s, s.handleAutoDrive, runID, "", "{}", autoDriveOperatorIdentity())
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200:\n%s", w.Code, w.Body.String())
+	}
+	var wire map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &wire); err != nil {
+		t.Fatal(err)
+	}
+	if wire["decision_required"] != true || wire["decision_state"] != "exclusivity_refused" ||
+		wire["acted"] != false || wire["action"] != delegation.ActionApprove {
+		t.Fatalf("wire = %v, want decision_required=true decision_state=exclusivity_refused acted=false action=approve", wire)
+	}
+	if st, _ := wire["decision_state"].(string); strings.HasPrefix(st, "plan_") {
+		t.Errorf("decision_state %q is plan_-prefixed; drive_run would suggest fishhawk_approve_plan", st)
+	}
+	if n := countAudit(au, CategoryRunAutoDriven); n != 0 {
+		t.Errorf("run_auto_driven rows = %d, want 0 on a non-acting decline", n)
+	}
+	if n := countAudit(au, "approval_submitted"); n != 0 {
+		t.Errorf("approval_submitted rows = %d, want 0", n)
+	}
+	if st := repo.stagesFor(runID)[0].State; st != run.StageStateAwaitingApproval {
+		t.Errorf("plan stage = %q, want still awaiting_approval", st)
 	}
 }

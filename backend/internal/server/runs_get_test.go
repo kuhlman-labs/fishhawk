@@ -2397,6 +2397,7 @@ func newDriveE2EServer(t *testing.T) (*Server, *driveE2ERepo, *auditFake) {
 		AuditRepo:    au,
 		ApprovalRepo: newFakeApprovalRepo(),
 		Orchestrator: &orchestrator.Orchestrator{Runs: repo},
+		ArtifactRepo: newGatedPlanArtifactRepo(repo.GetStage),
 	})
 	return s, repo, au
 }
@@ -2578,7 +2579,7 @@ func newDelegationServer(t *testing.T) (*Server, *driveE2ERepo, *auditFake, *fak
 	repo := &driveE2ERepo{fakeRepo: newFakeRepo()}
 	au := newAuditFake()
 	cr := newFakeConcernRepo()
-	s := New(Config{Addr: "127.0.0.1:0", RunRepo: repo, AuditRepo: au, ConcernRepo: cr})
+	s := New(Config{Addr: "127.0.0.1:0", RunRepo: repo, AuditRepo: au, ConcernRepo: cr, ArtifactRepo: newGatedPlanArtifactRepo(repo.GetStage)})
 	return s, repo, au, cr
 }
 

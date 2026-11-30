@@ -1138,6 +1138,10 @@ func TestBuild_Plan_FileCountConstraint_Rendered(t *testing.T) {
 		"irreducible object with a rationale",
 		"mutually exclusive with split_proposal",
 		"does NOT by itself make the change landable",
+		// The #5392 decomposition / split_proposal exclusivity paragraph is
+		// rendered inside the cap block.
+		splitExclusivityMarker,
+		"top-level scope.files plus any granted additions",
 	} {
 		if !strings.Contains(got, w) {
 			t.Errorf("plan prompt missing %q\n---\n%s", w, got)
@@ -1164,6 +1168,10 @@ func TestBuild_Plan_FileCountConstraint_OmittedWhenZero(t *testing.T) {
 	}
 	if strings.Contains(got, "irreducible object with a rationale") {
 		t.Errorf("plan prompt should omit the irreducible out when the cap is 0\n---\n%s", got)
+	}
+	// The #5392 exclusivity paragraph lives inside the cap block too.
+	if strings.Contains(got, splitExclusivityMarker) {
+		t.Errorf("plan prompt should omit the #5392 exclusivity paragraph when the cap is 0\n---\n%s", got)
 	}
 }
 
@@ -5922,6 +5930,70 @@ func TestBuild_PlanReview_GateEvidence_BudgetCheckRenders(t *testing.T) {
 	if !strings.Contains(over, "- verdict: over budget (approval will be refused without decomposition or --override-budget)") {
 		t.Errorf("plan_review prompt missing over-budget verdict line:\n%s", over)
 	}
+	// #5392 QQ5: a plan with no split_proposal keeps the pre-#5392 line, and
+	// never carries the split-only wording.
+	if strings.Contains(over, "a decomposition must NOT be added") {
+		t.Errorf("a plan without a split_proposal must not render the split-only verdict:\n%s", over)
+	}
+}
+
+// TestBuild_PlanReview_GateEvidence_BudgetCheckSplitProposal pins #5392 QQ5:
+// an over-budget plan carrying a split_proposal (and no decomposition) is told
+// that only --override-budget applies and that a decomposition must NOT be
+// added, never the pre-#5392 "without decomposition or --override-budget"
+// remedy, which would steer the reviewer toward the refused pairing. A plan
+// carrying BOTH (a pre-rule stored plan on a re-review) renders the
+// exclusivity refusal, never the decomposition-credit "gate satisfied" line.
+func TestBuild_PlanReview_GateEvidence_BudgetCheckSplitProposal(t *testing.T) {
+	render := func(t *testing.T, bc *BudgetCheckEvidence) string {
+		t.Helper()
+		got, err := Build("plan_review", Trigger{
+			Repo:             "x/y",
+			ApprovedPlan:     fixturePlan(),
+			PlanGateEvidence: &PlanGateEvidence{BudgetCheck: bc},
+		})
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		return got
+	}
+	t.Run("split only, over budget", func(t *testing.T) {
+		got := render(t, &BudgetCheckEvidence{
+			ResolvedBudgetMinutes: 30, BudgetSource: "spec", PredictedMinutes: 45, CarriesSplitProposal: true,
+		})
+		want := "- verdict: over budget (approval will be refused without --override-budget; this plan carries a split_proposal, so only --override-budget applies — a decomposition must NOT be added, because decomposition and split_proposal are mutually exclusive, #5392)"
+		if !strings.Contains(got, want) {
+			t.Errorf("plan_review prompt missing split-only over-budget verdict %q:\n%s", want, got)
+		}
+		if strings.Contains(got, "without decomposition or --override-budget") {
+			t.Errorf("a split plan must never be told a decomposition clears the budget gate:\n%s", got)
+		}
+	})
+	t.Run("split only, within budget", func(t *testing.T) {
+		got := render(t, &BudgetCheckEvidence{
+			ResolvedBudgetMinutes: 30, BudgetSource: "spec", PredictedMinutes: 20, CarriesSplitProposal: true,
+		})
+		if !strings.Contains(got, "- verdict: within budget") {
+			t.Errorf("a within-budget split plan must render the within-budget verdict:\n%s", got)
+		}
+		if strings.Contains(got, "will be refused") {
+			t.Errorf("a within-budget split plan must render no refusal:\n%s", got)
+		}
+	})
+	t.Run("decomposition and split, over budget", func(t *testing.T) {
+		got := render(t, &BudgetCheckEvidence{
+			ResolvedBudgetMinutes: 30, BudgetSource: "spec", PredictedMinutes: 45, CarriesSplitProposal: true,
+			Decomposed: true,
+			SubPlans:   []BudgetSubPlanEvidence{{Title: "Part A", PredictedMinutes: 20}, {Title: "Part B", PredictedMinutes: 20}},
+		})
+		want := "- verdict: over budget, and the plan carries BOTH a decomposition and a split_proposal — approval will be refused with plan_decomposition_with_split_proposal (#5392, no override); the remedy is a re-plan carrying exactly one of the two"
+		if !strings.Contains(got, want) {
+			t.Errorf("plan_review prompt missing decomposition-with-split verdict %q:\n%s", want, got)
+		}
+		if strings.Contains(got, "gate satisfied without override") {
+			t.Errorf("a plan carrying both must never render the decomposition-credit gate-satisfied verdict:\n%s", got)
+		}
+	})
 }
 
 // TestBuild_PlanReview_GateEvidence_BudgetCheckDecomposedSatisfied pins
@@ -13729,8 +13801,9 @@ func applyConsultChannelGoldenDelta(t *testing.T, pre string) string {
 	// E83.52 / #4085's delta is chained HERE rather than at each call site:
 	// comms_test.go and upkeep_test.go replay the golden through this helper
 	// too, so every byte-identity caller picks up the partial-delivery section
-	// without each re-deriving the composition.
-	return applyPartialDeliveryGoldenDelta(t, out)
+	// without each re-deriving the composition. #5392's split-exclusivity
+	// delta is chained here for the same reason.
+	return applySplitExclusivityGoldenDelta(t, applyPartialDeliveryGoldenDelta(t, out))
 }
 
 // partialDeliveryGoldenAnchor is the last line of the plan prompt's
@@ -13757,6 +13830,78 @@ func applyPartialDeliveryGoldenDelta(t *testing.T, pre string) string {
 	var section strings.Builder
 	writePartialDeliveryGuidance(&section)
 	return strings.Replace(pre, partialDeliveryGoldenAnchor, partialDeliveryGoldenAnchor+section.String(), 1)
+}
+
+// splitExclusivityMarker is the heading phrase of the #5392 exclusivity
+// paragraph; the pre-change golden must not already carry it.
+const splitExclusivityMarker = "MUTUALLY EXCLUSIVE (#5392)"
+
+// splitExclusivityParagraph is the #5392 paragraph rendered after the
+// irreducible paragraph inside the File-count constraint block. It is
+// hardcoded (not rendered from production code) so the golden replay pins its
+// exact bytes too.
+const splitExclusivityParagraph = "decomposition and split_proposal are MUTUALLY EXCLUSIVE (#5392): a plan carrying both is refused at upload with 422 plan_decomposition_with_split_proposal, after one bounded re-plan with this message fed back, and it is also rejected by plan.Parse and refused at every plan-approval channel. " +
+	"A decomposition splits ONE run's implement stage into slices, while the scope-cap gate counts the plan's top-level scope.files plus any granted additions, so a decomposition never brings an over-cap plan under the cap: the gate does not sum slices. " +
+	"Over the cap by count means split_proposal and NO decomposition, even when the estimate exceeds the implement budget; within the cap but over the budget means decomposition and NO split_proposal.\n\n"
+
+// splitExclusivityGoldenEdits are #5392's deliberate plan-prompt edits (HH4 +
+// HH5), each an exact old -> new replacement on the rendered prompt: (a) the
+// DecomposeRequired block, (b) the stage-budget paragraph, (c) the file-count
+// clause plus the appended exclusivity paragraph, (d) the required-fields line
+// and (e) the calibration text.
+var splitExclusivityGoldenEdits = []struct{ name, old, new string }{
+	{
+		"(a) DecomposeRequired block",
+		"You MUST populate decomposition.sub_plans in this plan — omitting it will block approval again.\n\n",
+		"You MUST populate decomposition.sub_plans in this plan — omitting it will block approval again — UNLESS this plan carries a split_proposal: decomposition and split_proposal are mutually exclusive (#5392), so a split plan never adds a decomposition, and the approver acknowledges its estimate at the gate with --override-budget instead.\n\n",
+	},
+	{
+		"(b) stage-budget paragraph",
+		"so the reviewer can split the work into multiple runs.\n\n",
+		"so the reviewer can split the work into multiple runs — never alongside a split_proposal, because decomposition and split_proposal are mutually exclusive (#5392).\n\n",
+	},
+	{
+		"(c) file-count clause",
+		"or if the work genuinely cannot be done within the cap, populate decomposition.sub_plans to split it across multiple runs. ",
+		"or if the work genuinely cannot be done within the cap, carry a split_proposal whose phases are each at or under the cap, so every phase ships as its own run. ",
+	},
+	{
+		"(c) exclusivity paragraph after the irreducible paragraph",
+		"irreducible over-cap plan still needs a governed cap raise.\n\n",
+		"irreducible over-cap plan still needs a governed cap raise.\n\n" + splitExclusivityParagraph,
+	},
+	{
+		"(d) required-fields line",
+		"which is the number the budget gate reads. Do not echo the plan",
+		"which is the number the budget gate reads. A plan carrying a split_proposal never populates decomposition.sub_plans, whatever its estimate (the two are mutually exclusive, #5392). Do not echo the plan",
+	},
+	{
+		"(e) calibration text",
+		"you MUST populate decomposition.sub_plans, however far below",
+		"you MUST populate decomposition.sub_plans — unless the plan carries a split_proposal, which never carries a decomposition — however far below",
+	},
+}
+
+// applySplitExclusivityGoldenDelta replays #5392's deliberate plan-prompt
+// edits (splitExclusivityGoldenEdits) onto the frozen pre-change golden, so the
+// golden keeps pinning every other byte without being re-captured. Same guards
+// as applyConsultChannelGoldenDelta: each old text must occur EXACTLY once
+// (so a no-op or misplaced edit fails), and the pre-change bytes must not
+// already carry the exclusivity paragraph.
+func applySplitExclusivityGoldenDelta(t *testing.T, pre string) string {
+	t.Helper()
+	if strings.Contains(pre, splitExclusivityMarker) {
+		t.Fatalf("the pre-change golden already carries %q — it was re-captured from post-change code", splitExclusivityMarker)
+	}
+	out := pre
+	for _, e := range splitExclusivityGoldenEdits {
+		if n := strings.Count(out, e.old); n != 1 {
+			t.Fatalf("split-exclusivity golden edit %s: old text %q matched %d times, want exactly 1 — re-derive the delta rather than relaxing the count",
+				e.name, e.old, n)
+		}
+		out = strings.Replace(out, e.old, e.new, 1)
+	}
+	return out
 }
 
 // groomingProseMarkers are strings that appear ONLY in the grooming propose
@@ -13854,6 +13999,14 @@ var groomingProseMarkers = []string{
 // so every golden caller replays it), so the file on disk is still the E78.4
 // capture. The section's own content is pinned independently by
 // TestBuild_Plan_PartialDeliveryGuidance.
+//
+// NOT REGENERATED at #5392, which DELIBERATELY edited five planner-facing
+// decomposition instructions and appended the decomposition / split_proposal
+// exclusivity paragraph to the File-count constraint block. The test replays
+// exactly those edits via applySplitExclusivityGoldenDelta (chained inside
+// applyConsultChannelGoldenDelta), so the file on disk is still the E78.4
+// capture. The edits' content is pinned independently by
+// TestBuild_Plan_DecompositionSplitExclusivity_CombinedRender.
 //
 // Two anti-vacuity guards keep a wrongly-captured golden from passing:
 //   - the golden must contain NONE of groomingProseMarkers, so a golden
@@ -21109,5 +21262,69 @@ func TestBuild_Plan_SurfaceCouplingLockstepRule(t *testing.T) {
 	}
 	if strings.Contains(without, "Lockstep-in-one-slice rule") {
 		t.Errorf("plan prompt without coupling patterns must not render the lockstep rule:\n%s", without)
+	}
+}
+
+// TestBuild_Plan_DecompositionSplitExclusivity_CombinedRender pins #5392's
+// planner-facing edits (HH4 + HH5) on ONE render that reaches all five
+// instruction sites: MaxFilesChanged > 0 (the file-count clause and the
+// exclusivity paragraph), DecomposeRequired (the rejected-plan block) and a
+// CalibrationHint (the calibration text), plus the always-rendered stage-budget
+// paragraph and required-fields line. Every paragraph that instructs the
+// planner to populate decomposition.sub_plans must also name split_proposal as
+// excluded; the exclusivity paragraph and the HH5-corrected cap wording must be
+// present; and the old file-count remedy, which told an over-cap planner to add
+// a decomposition the cap gate never credits, must be absent.
+func TestBuild_Plan_DecompositionSplitExclusivity_CombinedRender(t *testing.T) {
+	got, err := Build("plan", Trigger{
+		IssueNumber:           7,
+		IssueTitle:            "Plan a refactor",
+		Repo:                  "x/y",
+		MaxFilesChanged:       10,
+		DecomposeRequired:     true,
+		ImplementStageTimeout: 60 * time.Minute,
+		CalibrationHint: &CalibrationHint{
+			Samples:          10,
+			ActualP50Minutes: 20,
+			ActualP95Minutes: 40,
+			CalibrationRatio: 0.75,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	instructing := 0
+	for _, para := range strings.Split(got, "\n\n") {
+		if !strings.Contains(strings.ToLower(para), "populate decomposition.sub_plans") {
+			continue
+		}
+		instructing++
+		if !strings.Contains(para, "split_proposal") ||
+			!strings.Contains(para, "mutually exclusive") && !strings.Contains(para, "never carries a decomposition") {
+			t.Errorf("a paragraph instructs the planner to populate decomposition.sub_plans without naming split_proposal as excluded (#5392):\n%s", para)
+		}
+	}
+	// Anti-vacuity: the four decomposition instruction sites that survive
+	// (DecomposeRequired, stage budget, required fields, calibration) must all
+	// have been found, so the sweep above is not vacuously green.
+	if instructing < 4 {
+		t.Errorf("found %d paragraphs instructing decomposition.sub_plans, want at least 4 (the render did not reach every site)", instructing)
+	}
+	for _, want := range []string{
+		splitExclusivityMarker,
+		"refused at upload with 422 plan_decomposition_with_split_proposal",
+		"top-level scope.files plus any granted additions",
+		"the gate does not sum slices",
+		"carry a split_proposal whose phases are each at or under the cap",
+		"A plan carrying a split_proposal never populates decomposition.sub_plans",
+		"unless the plan carries a split_proposal, which never carries a decomposition",
+		"UNLESS this plan carries a split_proposal",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("plan prompt missing #5392 text %q", want)
+		}
+	}
+	if old := "populate decomposition.sub_plans to split it across multiple runs"; strings.Contains(got, old) {
+		t.Errorf("plan prompt still carries the pre-#5392 file-count remedy %q", old)
 	}
 }
