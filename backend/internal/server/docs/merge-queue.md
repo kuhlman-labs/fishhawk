@@ -618,22 +618,54 @@ deadline): `backend/internal/mergequeue/README.md`.
   else holds `merged_claim_head_mismatch` (an unreadable claim holds
   `merged_claim_unread`, #4748 M1). **Released claim → `passed`
   ([#4876](https://github.com/kuhlman-labs/fishhawk/issues/4876)).** After a
-  RELEASED claim, the 409 readvance and the row-4 `forge_review_required`
-  yield first return the entry from `merging` to `passed` at its epoch,
-  under the lock (`mergeOnPassReleasedToPassed`, `SetPhase(passed)`),
-  because the pump applies both outside the lock with the phase-guarded
-  `UnadmitPassed` / `YieldPassed` (§ "Outcomes the pump applies"). It is the
-  rule ADR-109 A2 applies on the resume path (back to `passed` only once no
-  claim stands), applied at a second site. A missed write holds
-  `entry_changed` naming the lost outcome: the entry stays `merging` with no
-  claim and the next pump's D8 resume returns it to `passed` (`no_claim`,
-  `redecide`), so a persistent `SetPhase(passed)` failure costs at most one
-  refused forge PUT per pump cycle. The ejection settle (`SettleAt` is
-  phase-agnostic) and the uncertain arm (`dispatch_failed`, the claim
-  stands) keep `merging`. A `dispatch_failed` claim it reconciles
-  appends ONE `merge_dispatch_settled` `reconciled_merged` row per run
-  (`appendReconciledMergedOnce`, deduped on (run, outcome); a re-decide after
-  a `SettleAt` CAS conflict appends no second row). A lock never taken → hold; a lapse after fn → WARN, its
+  RELEASED claim, the 409 readvance, the row-4 `forge_review_required`
+  yield and the `forge_merge_refused` ejection
+  ([#5154](https://github.com/kuhlman-labs/fishhawk/issues/5154)) first
+  return the entry from `merging` to `passed` at its epoch, under the lock
+  (`mergeOnPassReleasedToPassed`, `SetPhase(passed)`), because the pump
+  applies all three outside the lock with the phase-guarded `UnadmitPassed`
+  / `YieldPassed` / `SettlePassed` (§ "Outcomes the pump applies"). It is
+  the rule ADR-109 A2 applies on the resume path (back to `passed` only once
+  no claim stands), applied at a second site. For the readvance and the
+  yield, a missed write holds `entry_changed` naming the lost outcome: the
+  entry stays `merging` with no claim and the next pump's D8 resume returns
+  it to `passed` (`no_claim`, `redecide`); while `SetPhase(passed)` keeps
+  failing, the resume's own return to `passed` misses too and it holds, so
+  no PUT is retried in a loop. The ejection does NOT hold on a missed
+  reset, because a redecide would PUT the merge the forge just refused:
+  ADR-093 D4 (a forge merge refusal ejects naming the forge's reason and
+  never retries in a loop) is preserved by settling the ejection inside the
+  lock instead (`mergeOnPassEjectInLock`, phase-agnostic `SettleAt`, safe
+  because the lock excludes every `SetPhase(merging)` and claim), with its
+  settled and ONE `merge_queue_ejected` row; the pump's later settle of the
+  terminal entry is a no-op and the next pump makes no PUT
+  (`TestMergeOnPass_EjectionResetFailureEjectsInLock`). Settling inside the
+  lock, rather than routing the missed reset to the D8 resume, is what keeps
+  D4 on a single reset failure, because the resume's `no_claim` arm
+  redecides and would re-dispatch. If the in-lock settle fails too (a double
+  fault: both in-lock writes missed, so the store itself is failing and
+  nothing durable can record the refusal), the decision holds
+  `entry_changed` with the entry `merging` and no claim. A PERSISTENT double
+  fault holds with no re-PUT: the next pump's resume records `redecide`, its
+  own `SetPhase(passed)` misses, and it holds. A TRANSIENT one that clears
+  before the next pump allows at most one re-dispatch: the resume returns
+  the entry to `passed` and ordinary merge-on-pass re-runs every in-lock
+  gate before its PUT, and a second refusal ejects. One bounded re-PUT after
+  a cleared store fault is a single retry, not a loop, so ADR-093 D4 is
+  preserved. A single failed apply-side settle (the reset landed, the pump's
+  `SettlePassed` missed) matches the pre-change baseline, where a failed
+  ejection settle already left the entry for the next pump to redecide.
+  Two ejection behaviour changes follow from the reset: a cross-process
+  claim landing between the reset and the apply refuses A's ejection (its
+  refusal is then recorded only by the `merge_dispatch_settled` released
+  row, and B's own decision re-runs every in-lock gate before its PUT), and
+  a double fault holds `entry_changed` instead of ejecting, with the
+  bounded residual above. The uncertain arm
+  (`dispatch_failed`, the claim stands) keeps `merging`. A
+  `dispatch_failed` claim it reconciles appends ONE `merge_dispatch_settled`
+  `reconciled_merged` row per run (`appendReconciledMergedOnce`, deduped on
+  (run, outcome); a re-decide after a `SettlePassed` / `SettleAt` CAS
+  conflict appends no second row). A lock never taken → hold; a lapse after fn → WARN, its
   writes stand.
 - **D8 step stamps and the in-flight registry (ADR-093 D8 /
   [#4298](https://github.com/kuhlman-labs/fishhawk/issues/4298)).** After
@@ -658,22 +690,35 @@ deadline): `backend/internal/mergequeue/README.md`.
   decision returns the entry to `passed` under the lock, and the mark,
   cleared only after the apply, keeps a concurrent same-process pump from
   claiming or PUTting before this decision's outcome lands.
-- **Outcomes the pump applies.** `merged` → continue; `settle` → `SettleAt`
-  (epoch CAS; a conflict stops the pump); `readvance` → `UnadmitPassed(epoch)`,
+- **Outcomes the pump applies.** `merged` → continue; `settle` →
+  `SettlePassed` on the passed branch (the entry the decision read is in
+  phase `passed`) and `SettleAt` on the D8 resume branch (`merging` /
+  `settling`, whose settles must still land on a merging entry) (epoch CAS;
+  a conflict stops the pump); `readvance` → `UnadmitPassed(epoch)`,
   the only post-readvance continue, capped at `mergeQueueMaxReadvancesPerPump`
-  (3); `held` → stop; `await_approval` → `ApprovalWait(epoch, window)`
+  (3); `held` → stop; `await_approval` → `ApprovalWaitPassed(epoch, window)`
   OUTSIDE the merge-intent lock: not expired → hold and stop, expired →
   `YieldPassed` + `merge_queue_yielded` and continue; `yield` → `YieldPassed` +
   `merge_queue_yielded` and continue (a yield does not count against the
-  readvance cap). The readvance and both yields are applied outside the lock,
-  so they compare-and-swap on phase `passed` as well as the epoch
-  ([#4876](https://github.com/kuhlman-labs/fishhawk/issues/4876)):
+  readvance cap). The passed-branch settle, the readvance, the approval wait
+  and both yields are applied outside the lock, so they compare-and-swap on
+  phase `passed` as well as the epoch
+  ([#4876](https://github.com/kuhlman-labs/fishhawk/issues/4876),
+  [#5154](https://github.com/kuhlman-labs/fishhawk/issues/5154)):
   `SetPhase(merging)` keeps the epoch, and `merging` is stamped under the
   lock before every queue claim, so a stale outcome landing after another
-  pump claimed the dispatch is refused (the pump stops) instead of returning
-  a claimed entry to held. An already-merging entry whose stale-read decision
-  returns a readvance or yield is therefore refused too and converges on the
-  next pump's D8 redecide (a one-pump delay). `expired_yielded` → continue (the expired-wait
+  pump claimed the dispatch is refused (the pump stops) instead of dropping,
+  ejecting, re-opening the wait of or returning a claimed entry to held
+  (`TestMergeOnPassApply_TwoServerStaleApplyAfterClaim`). An
+  already-merging entry whose stale-read decision returns a readvance,
+  yield, approval wait or settle is therefore refused too and converges on
+  the next pump's D8 resume (a one-pump delay): an in-lock `pr_merged` /
+  `pr_closed` settle decided after step 1 accepted a merging entry is
+  re-settled by the resume
+  (`TestApplyMergeOnPassOutcome_PassedSettleOnMergingConvergesViaResume`;
+  `TestApplyMergeOnPassOutcome_ResumeSettleStaysPhaseAgnostic` pins the
+  resume branch). The merge-gate wait's out-of-lock `GateWait`
+  (`mergeOnPassEnforceGateWait`) is NOT phase-guarded (a known residual). `expired_yielded` → continue (the expired-wait
   enforcement, which runs between the decision and this apply, already
   yielded a readvance or transient hold of an anchored entry under the
   run's merge-intent lock, #4748). Otherwise the pump continues only after a settle, a
@@ -1237,8 +1282,9 @@ contract (columns, CAS keys, order): `backend/internal/mergequeue/README.md`
 - **Wait, then yield (merge-on-pass).** `mergeOnPassFoldYield`: vetoed,
   provider_unsupported and identity_provider_unconfigured yield at once;
   review_required, dismissed, absent, undetermined and reviews_truncated
-  WAIT. A wait is `Store.ApprovalWait(entry, epoch, window)` OUTSIDE the
-  merge-intent lock: the anchor `approval_wait_started_at` is persisted
+  WAIT. A wait is `Store.ApprovalWaitPassed(entry, epoch, window)` OUTSIDE
+  the merge-intent lock (#5154: refused, stamping nothing, once another pump
+  stamped the entry `merging`): the anchor `approval_wait_started_at` is persisted
   once per episode (never reset by a readvance, `Unadmit` or a
   re-admission) and expiry is judged on the database clock. Not expired →
   the entry holds and the pump stops; expired → `Store.YieldPassed` (one
@@ -1501,7 +1547,9 @@ contract (columns, CAS keys, `GateWait`, budget): `backend/internal/mergequeue/R
   a refusal holds) and yields `merge_checks_pending` or
   `merge_review_pending` / `retry_after`. Pending beside review reads
   `merge_checks_pending`; red beside any non-retryable determined reason
-  drops `not_merge_eligible`; a GateWait write error holds. The window is
+  drops `not_merge_eligible`; a GateWait write error holds. The out-of-lock
+  `GateWait` is still a live + epoch CAS only (no phase guard, unlike
+  `ApprovalWaitPassed`, #5154): a known residual. The window is
   `Config.MergeQueueGateWait` (fishhawkd `--merge-queue-gate-wait` /
   `FISHHAWKD_MERGE_QUEUE_GATE_WAIT`, default the approval wait;
   `backend/README.md`), opens at the entry's FIRST (b)/(c) hold in an
@@ -2096,6 +2144,19 @@ gate). Store half: `backend/internal/mergequeue/README.md` (`Resumer`,
 | an inline/delegated claim, a GitLab claim, or a non-orphaned `dispatch_failed` claim | hold `merge_already_dispatched`, no ledger write (C1: only a `queue`-path claim is ever reconciled) |
 | `merging`, no claim | `redecide`: back to `passed` at the epoch, ordinary merge-on-pass decides from scratch with the fold and veto in-lock; no dispatch was ever handed to the forge, so this is not a retry |
 
+- **Resume-branch settles stay `SettleAt`
+  ([#5154](https://github.com/kuhlman-labs/fishhawk/issues/5154)).** The
+  pump applies a resume's `settle` outcome outside the lock with the
+  phase-agnostic `SettleAt`, because the entry it decided for is `merging` /
+  `settling`. The run-gone drop (decided BEFORE the lock) is sticky: a
+  deleted run row cannot return under the same id. `pr_merged` is sticky.
+  `pr_closed` is NOT sticky (a PR can be reopened): if the PR reopens and
+  another process resumes the still-merging entry, finds no claim, returns
+  it to `passed`, then stamps `merging` and claims at the same epoch, the
+  stale `pr_closed` drop lands on the claimed entry. The window needs a
+  reopen inside one decision-to-apply interval; it is a narrow accepted
+  residual (a phase guard cannot tell a re-stamped `merging` apart; it
+  needs an in-lock settle or a claim-aware CAS).
 - **ADR-109 governs the ledger.** The resume dispatches NO merge: it makes
   ONE forge re-read (`merged := pr.Merged // ADR-093 D8: the resume re-read`)
   under the run's merge-intent lock. It makes exactly two ledger writes, both
