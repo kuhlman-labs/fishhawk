@@ -1316,7 +1316,23 @@ type scopeOverlapRun struct {
 	Stage          string   `json:"stage,omitempty" jsonschema:"the overlapping run's current stage: the lowest-sequence non-terminal stage, else its last"`
 	StageState     string   `json:"stage_state,omitempty" jsonschema:"that stage's state"`
 	Paths          []string `json:"paths" jsonschema:"the shared exact paths, sorted"`
+	// Class, UpdatedAt, PRState and StaleReason mirror the backend's
+	// classification (#5584). Each is omitempty so a body from an older
+	// backend decodes with them empty; scopeOverlapEntryHolds treats an empty
+	// Class as holding, exactly as before the classification existed.
+	Class       string `json:"class,omitempty" jsonschema:"code, docs_only (every shared path is docs/** or *.md, the merge guard's case-sensitive predicate) or stale (stale_reason says why). Only code entries hold a plan; docs_only and stale entries are listed but never hold. Absent from an older backend, and then the entry holds"`
+	UpdatedAt   string `json:"updated_at,omitempty" jsonschema:"RFC 3339 time of the overlapping run's last activity: the newest of its run row, every stage and its last audit entry"`
+	PRState     string `json:"pr_state,omitempty" jsonschema:"the overlapping run's PR evidence: open, merged, closed, none or unknown (a read failed)"`
+	StaleReason string `json:"stale_reason,omitempty" jsonschema:"pr_merged, pr_closed, parent_pr_merged (a CI-retry child's parent PR merged), parent_pr_closed or idle (no activity past the stale threshold, default 7 days). Absent when no stale evidence exists; may accompany class docs_only"`
 }
+
+// The scopeOverlapRun.Class values the backend emits (#5584). An entry whose
+// Class is empty (an older backend) is treated as code.
+const (
+	scopeOverlapClassCode     = "code"
+	scopeOverlapClassDocsOnly = "docs_only"
+	scopeOverlapClassStale    = "stale"
+)
 
 // gateViewSliceReviewLost mirrors the backend's gateViewSliceReviewLost
 // (backend/internal/server/gateview.go, ADR-140 D6, #5047). UNEXPORTED, like
