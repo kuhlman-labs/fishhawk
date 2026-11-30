@@ -357,9 +357,10 @@ func testDropPolicy() rawDropPolicy {
 // context is cancelled, which ends dropRawDB's loop.
 const runawayGuard = 50
 
-// TestIsRetryableRawDropErr: the classifier table. A transient refusal and every
-// non-PgError failure (the connect-level class) retries; any other SQLSTATE is a
-// definitive answer and does not.
+// TestIsRetryableRawDropErr: the classifier table. A transient refusal
+// (including the terminate-process 42501, #5820) and every non-PgError failure
+// (the connect-level class) retries; any other server answer, among them every
+// other 42501, is definitive and does not.
 func TestIsRetryableRawDropErr(t *testing.T) {
 	cases := []struct {
 		name string
@@ -371,6 +372,9 @@ func TestIsRetryableRawDropErr(t *testing.T) {
 		{"57P03 wrapped", fmt.Errorf("connect: %w", &pgconn.PgError{Code: "57P03"}), true},
 		{"55006 wrapped", fmt.Errorf("connect: %w", &pgconn.PgError{Code: "55006"}), true},
 		{"42501 bare", &pgconn.PgError{Code: "42501"}, false},
+		{"42501 terminate-process bare", &pgconn.PgError{Code: "42501", Message: pgTerminateProcessDenied}, true},
+		{"42501 terminate-process wrapped", fmt.Errorf("drop: %w", &pgconn.PgError{Code: "42501", Message: pgTerminateProcessDenied}), true},
+		{"42501 must be owner of database", &pgconn.PgError{Code: "42501", Message: "must be owner of database fh_raw_x"}, false},
 		{"28P01 wrapped", fmt.Errorf("connect: %w", &pgconn.PgError{Code: "28P01"}), false},
 		{"unix dial EAGAIN", dialErr(syscall.EAGAIN), true},
 		{"unix dial ECONNREFUSED", dialErr(syscall.ECONNREFUSED), true},
@@ -416,29 +420,216 @@ func TestDropRawDB_TransientPgRefusalStillRetried(t *testing.T) {
 	}
 }
 
-// TestDropRawDB_StopsOnNonTransientPgError: a definitive SQLSTATE ends the loop
-// at once and is returned, wrapped and still reachable through errors.As, with a
-// message that says it was NOT a budget exit.
+// TestDropRawDB_StopsOnNonTransientPgError: a definitive server answer ends the
+// loop at once and is returned, wrapped and still reachable through errors.As,
+// with a message that says it was NOT a budget exit. Both rows are 42501s that
+// are not the terminate-process refusal.
 func TestDropRawDB_StopsOnNonTransientPgError(t *testing.T) {
+	for _, tc := range []struct{ name, message string }{
+		{"bare 42501", ""},
+		{"must be owner of database", "must be owner of database fh_raw_x"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			calls := 0
+			err := dropRawDB(ctx, testDropPolicy(), func(context.Context) error {
+				calls++
+				if calls >= runawayGuard {
+					cancel()
+				}
+				return &pgconn.PgError{Code: "42501", Message: tc.message}
+			})
+			if calls != 1 {
+				t.Errorf("42501: calls=%d, want exactly 1 (a definitive answer is not retried)", calls)
+			}
+			var pg *pgconn.PgError
+			if !errors.As(err, &pg) || pg.Code != "42501" {
+				t.Fatalf("err=%v, want it to wrap the 42501 PgError", err)
+			}
+			if !strings.Contains(err.Error(), "non-retryable") || strings.Contains(err.Error(), "budget") {
+				t.Errorf("err=%q, want the non-retryable wording and no budget clause", err)
+			}
+		})
+	}
+}
+
+// TestDropRawDB_RetriesTerminateProcessRefusal (#5820): one terminate-process
+// refusal, then success.
+func TestDropRawDB_RetriesTerminateProcessRefusal(t *testing.T) {
+	calls := 0
+	err := dropRawDB(context.Background(), testDropPolicy(), func(context.Context) error {
+		calls++
+		if calls == 1 {
+			return &pgconn.PgError{Code: "42501", Message: pgTerminateProcessDenied}
+		}
+		return nil
+	})
+	if err != nil || calls != 2 {
+		t.Errorf("one terminate-process refusal then success: err=%v calls=%d, want nil after exactly 2 calls", err, calls)
+	}
+}
+
+// TestDropRawDB_TerminateRefusalIsBudgetBoundedNotCapped: the terminate-process
+// refusal is bounded by the drop budget alone; it never counts against the
+// connect-level failure cap (here 2, below the 3 refusals).
+func TestDropRawDB_TerminateRefusalIsBudgetBoundedNotCapped(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	p := testDropPolicy()
+	p.maxConnectFailures = 2
 	calls := 0
-	err := dropRawDB(ctx, testDropPolicy(), func(context.Context) error {
+	err := dropRawDB(ctx, p, func(context.Context) error {
 		calls++
 		if calls >= runawayGuard {
-			cancel()
+			cancel() // a mutated, never-succeeding loop ends here, as a RED
 		}
-		return &pgconn.PgError{Code: "42501"}
+		if calls <= 3 {
+			return &pgconn.PgError{Code: "42501", Message: pgTerminateProcessDenied}
+		}
+		return nil
 	})
-	if calls != 1 {
-		t.Errorf("42501: calls=%d, want exactly 1 (a definitive answer is not retried)", calls)
+	if err != nil || calls != 4 {
+		t.Errorf("three terminate-process refusals then success: err=%v calls=%d, want nil after exactly 4 calls", err, calls)
 	}
-	var pg *pgconn.PgError
-	if !errors.As(err, &pg) || pg.Code != "42501" {
-		t.Fatalf("err=%v, want it to wrap the 42501 PgError", err)
+}
+
+// TestDropRawDB_RealTerminateRefusalIsRetried (#5820) is a pin against a real
+// server of the classifiers and of pgTerminateProcessDenied, plus a drop that
+// succeeds once the blocking session has closed. With a session of a
+// freshly-created probe role held in the database, ONE DROP ... WITH (FORCE)
+// must be refused with the terminate-process 42501, and both classifiers must
+// accept that real error. It does not exercise refusal-then-retry-then-success
+// in one loop; TestDropRawDB_RetriesTerminateProcessRefusal and
+// TestDropRawDB_TerminateRefusalIsBudgetBoundedNotCapped pin that.
+//
+// It needs a NON-superuser, gate-posture role (createGateRole) on PostgreSQL 16
+// or newer: such a role holds ADMIN but not INHERIT on a role it creates, so it
+// cannot signal that role's backend. A superuser DSN in FISHHAWK_TEST_PG_URL
+// makes the FORCE drop succeed, and the premise then fails by design.
+//
+// Every setup connect and the premise attempt retry what the drop already
+// retries, under the production bound, so a busy shared gate server cannot
+// flake it.
+func TestDropRawDB_RealTerminateRefusalIsRetried(t *testing.T) {
+	if os.Getenv("FISHHAWK_SKIP_INTEGRATION") != "" {
+		t.Skip("FISHHAWK_SKIP_INTEGRATION set; skipping integration test")
 	}
-	if !strings.Contains(err.Error(), "non-retryable") || strings.Contains(err.Error(), "budget") {
-		t.Errorf("err=%q, want the non-retryable wording and no budget clause", err)
+	server := os.Getenv(externalPGURLEnv)
+	if server == "" {
+		server = createGateRole(t, startContainer(t))
+	}
+	policy := rawDropPolicy{
+		delay:              rawCreateDelay,
+		attemptTimeout:     rawDropAttemptTimeout,
+		maxConnectFailures: rawDropMaxConnectFailures,
+	}
+	bounded := func(step func(context.Context) error) error {
+		ctx, cancel := context.WithTimeout(context.Background(), rawDropBudget)
+		defer cancel()
+		return dropRawDB(ctx, policy, step)
+	}
+	connect := func(dsn string) *pgx.Conn {
+		t.Helper()
+		var c *pgx.Conn
+		if err := bounded(func(ctx context.Context) (err error) {
+			c, err = pgx.Connect(ctx, dsn)
+			return err
+		}); err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		return c
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	admin := connect(server)
+	defer func() { _ = admin.Close(context.Background()) }()
+
+	name := "fh_raw_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	if err := retryObjectInUse(rawCreateAttempts, rawCreateDelay, func() error {
+		_, err := admin.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize()+" TEMPLATE template0")
+		return err
+	}); err != nil {
+		t.Fatalf("create database: %v", err)
+	}
+	attempt := rawDropAttempt(server, name)
+	t.Cleanup(rawDropCleanup(t, name, rawDropBudget, policy, attempt))
+
+	probe := "fh_term_probe_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+	pass := strings.ReplaceAll(uuid.NewString(), "-", "")
+	if _, err := admin.Exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER",
+		pgx.Identifier{probe}.Sanitize(), pass)); err != nil {
+		t.Fatalf("create probe role: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := bounded(func(ctx context.Context) error {
+			c, err := pgx.Connect(ctx, server)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = c.Close(ctx) }()
+			_, err = c.Exec(ctx, "DROP ROLE IF EXISTS "+pgx.Identifier{probe}.Sanitize())
+			return err
+		}); err != nil {
+			t.Logf("best-effort drop of probe role %q failed: %v", probe, err)
+		}
+	})
+
+	u, err := url.Parse(server)
+	if err != nil {
+		t.Fatalf("parse server url: %v", err)
+	}
+	u.User = url.UserPassword(probe, pass)
+	u.Path = "/" + name
+	held := connect(u.String()) // PUBLIC holds CONNECT on a new database
+	// Registered last, so it runs first: the session closes before the drops.
+	t.Cleanup(func() { _ = held.Close(context.Background()) })
+
+	// PREMISE. The refusal is the answer being sought, so it ends the retries.
+	var refusal error
+	isTerminateDenied := func(err error) bool {
+		var pg *pgconn.PgError
+		return errors.As(err, &pg) && pg.Code == "42501" && pg.Message == pgTerminateProcessDenied
+	}
+	if err := bounded(func(ctx context.Context) error {
+		refusal = attempt(ctx)
+		if isTerminateDenied(refusal) || !isRetryableRawDropErr(refusal) {
+			return nil
+		}
+		return refusal
+	}); err != nil {
+		t.Fatalf("premise: no definitive answer to the FORCE drop within the bound: %v", err)
+	}
+	if !isTerminateDenied(refusal) {
+		t.Fatalf("premise: DROP DATABASE ... WITH (FORCE) with a probe-role session held returned %v, want SQLSTATE 42501 %q. "+
+			"This test needs a NON-superuser, gate-posture role on PostgreSQL 16 or newer; a superuser DSN in %s makes the drop succeed",
+			refusal, pgTerminateProcessDenied, externalPGURLEnv)
+	}
+	if !isRetryableRawDropErr(refusal) || !isTransientPGRefusal(refusal) {
+		t.Errorf("real refusal %v: isRetryableRawDropErr=%v isTransientPGRefusal=%v, want both true",
+			refusal, isRetryableRawDropErr(refusal), isTransientPGRefusal(refusal))
+	}
+
+	// The backend exits asynchronously after the client closes.
+	if err := held.Close(ctx); err != nil {
+		t.Fatalf("close probe session: %v", err)
+	}
+	if err := bounded(attempt); err != nil {
+		t.Fatalf("drop after the probe session closed: %v", err)
+	}
+	var exists bool
+	if err := bounded(func(ctx context.Context) error {
+		c, err := pgx.Connect(ctx, server)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = c.Close(ctx) }()
+		return c.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)", name).Scan(&exists)
+	}); err != nil {
+		t.Fatalf("probe pg_database: %v", err)
+	}
+	if exists {
+		t.Errorf("database %q still exists after the drop", name)
 	}
 }
 
