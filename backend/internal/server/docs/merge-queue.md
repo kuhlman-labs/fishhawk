@@ -639,13 +639,28 @@ deadline): `backend/internal/mergequeue/README.md`.
   because the lock excludes every `SetPhase(merging)` and claim), with its
   settled and ONE `merge_queue_ejected` row; the pump's later settle of the
   terminal entry is a no-op and the next pump makes no PUT
-  (`TestMergeOnPass_EjectionResetFailureEjectsInLock`). Only if that in-lock
-  settle fails too (a double fault) does it hold `entry_changed`. Two
-  ejection behaviour changes follow from the reset: a cross-process claim
-  landing between the reset and the apply refuses A's ejection (its
+  (`TestMergeOnPass_EjectionResetFailureEjectsInLock`). Settling inside the
+  lock, rather than routing the missed reset to the D8 resume, is what keeps
+  D4 on a single reset failure, because the resume's `no_claim` arm
+  redecides and would re-dispatch. If the in-lock settle fails too (a double
+  fault: both in-lock writes missed, so the store itself is failing and
+  nothing durable can record the refusal), the decision holds
+  `entry_changed` with the entry `merging` and no claim. A PERSISTENT double
+  fault holds with no re-PUT: the next pump's resume records `redecide`, its
+  own `SetPhase(passed)` misses, and it holds. A TRANSIENT one that clears
+  before the next pump allows at most one re-dispatch: the resume returns
+  the entry to `passed` and ordinary merge-on-pass re-runs every in-lock
+  gate before its PUT, and a second refusal ejects. One bounded re-PUT after
+  a cleared store fault is a single retry, not a loop, so ADR-093 D4 is
+  preserved. A single failed apply-side settle (the reset landed, the pump's
+  `SettlePassed` missed) matches the pre-change baseline, where a failed
+  ejection settle already left the entry for the next pump to redecide.
+  Two ejection behaviour changes follow from the reset: a cross-process
+  claim landing between the reset and the apply refuses A's ejection (its
   refusal is then recorded only by the `merge_dispatch_settled` released
   row, and B's own decision re-runs every in-lock gate before its PUT), and
-  a double fault holds instead of ejecting. The uncertain arm
+  a double fault holds `entry_changed` instead of ejecting, with the
+  bounded residual above. The uncertain arm
   (`dispatch_failed`, the claim stands) keeps `merging`. A
   `dispatch_failed` claim it reconciles appends ONE `merge_dispatch_settled`
   `reconciled_merged` row per run (`appendReconciledMergedOnce`, deduped on
