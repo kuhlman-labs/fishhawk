@@ -2854,9 +2854,18 @@ func (o *Orchestrator) fanoutIfDecomposed(ctx context.Context, parent *run.Run, 
 	// dispatchStage, so the parent implement still dispatches at its
 	// approved scope — including when split filing is refused or fails
 	// (split_filing_refused): then there are no split children and no
-	// fan-out. checkPlanBudget admits an over-budget plan because it carries
-	// a decomposition, so that parent runs whole; whether it should run at
-	// all is an operator follow-up (filed at merge).
+	// fan-out.
+	//
+	// After #5392 this guard is a BACKSTOP: decomposition and split_proposal
+	// are mutually exclusive, so it fires only for a plan artifact stored AND
+	// approved, or settled on a gateless stage, before that rule. That holds
+	// because handleShipPlan (server/plan.go), the sole SERVING-path writer of
+	// a plan artifact, refuses the pairing before storing it (pinned by
+	// TestPlanArtifactCreate_SoleWriterIsGuarded; the dev-only fixture seeder
+	// devfixtures/apply.go is that test's one allow-listed exclusion), and
+	// every plan-approval channel refuses a stored plan carrying both. So
+	// checkPlanBudget's decomposition credit can no longer admit an
+	// over-budget plan whose fan-out this guard then skips.
 	if approvedPlan.SplitProposal != nil && len(approvedPlan.SplitProposal.Phases) > 0 {
 		o.logger().LogAttrs(ctx, slog.LevelInfo, "fanout skipped: approved plan carries a split_proposal",
 			slog.String("parent_run_id", parent.ID.String()),

@@ -399,6 +399,19 @@ import "sort"
 // untrusted forge text), so it is run-bound-readable under ADR-106 (no
 // ADR-106 registry flag exists yet) — INTERNAL, actor = the operator, not an
 // issue-comment surface.
+// E115.3 / #5646 (ADR-150 D4, D7) FORWARD-registered
+// merge_queue_candidate_invalidated, the speculative train's record that a
+// live candidate was invalidated: one row per invalidated candidate, appended
+// on the INVALIDATED candidate's own run chain inside the same transaction as
+// the invalidating store write (mergequeue's InvalidationHook; its writer is
+// #5648, so a hook error rolls the mutation back). Its payload names only
+// that run's own candidate_id, entry_id, run_id, repo, base_ref, position,
+// creation train_revision, its own head_sha and the closed-vocabulary D4
+// cause. It never names the triggering entry, run or head, and never the
+// C(k-1) or C(k) SHAs (which carry other runs' content), so it is
+// run-bound-readable under ADR-106 (no ADR-106 registry flag exists yet) and
+// withholdScopeOverlapFromRunBound needs no entry for it — INTERNAL, actor
+// system, not an issue-comment surface.
 // E88.1 / #4525 added campaign_auto_start_refused, the campaign driver's
 // global-chain record that a running campaign cannot be auto-started (its
 // RunStarter returned a campaigndriver.StartRefusal, e.g. a local resolution
@@ -703,11 +716,12 @@ var KnownCategories = map[string]struct{}{
 	"merge_dispatch_settled":                  {}, // E87.5 / #4296 (ADR-093 D1, first-officer ruling R1): what became of a run's merge-dispatch claim after a failed forge dispatch (released, dispatch_failed) or on reconciliation (reconciled_merged), naming path, head and reason (server/merge_queue_merge.go) — INTERNAL, not an issue-comment surface
 	"merge_queue_advanced":                    {}, // E87.5 / #4296 (ADR-093 D3): a merge-intent queue entry's admission auto-advanced its branch, naming prior/new head, merge commit, clean and admission epoch (server/merge_candidate_queue.go) — INTERNAL, not an issue-comment surface
 	"merge_queue_authorized":                  {}, // E89.22 / #4619 (ADR-112 R4): the forge-approval fold's evidence row — qualifying approvals (review id, commit, actor, resolved permission), predicate snapshot, policy version, basis and path — appended in-lock BEFORE any merge verdict row or dispatch claim (server/forge_approval.go) — INTERNAL, not an issue-comment surface
+	"merge_queue_candidate_invalidated":       {}, // E115.3 / #5646 (ADR-150 D4, D7): FORWARD registration — a live speculative-train candidate was invalidated by an order-changing store write, naming only its own candidate, entry, run, position, creation train revision, head and the D4 cause; appended on the invalidated run's chain inside the invalidating transaction (mergequeue InvalidationHook, writer #5648) — run-bound-readable under ADR-106; INTERNAL, not an issue-comment surface
 	"merge_queue_ejected":                     {}, // E87.6 / #4297 (ADR-093 D4): ONE row per ejected merge-queue entry, written only by the settling call, naming reason (verify_failed, advance_conflict, forge_merge_refused, pass_not_startable), next_step from the closed vocabulary, fixup_routed (verify_failed), forge_reason and sanitised forge_detail (server/merge_queue_eject.go) — INTERNAL, not an issue-comment surface
 	"merge_queue_intent_withdrawn":            {}, // E87.17 / #4685 (ADR-112 R3): the operator withdrew a YIELDED merge-queue entry's merge intent, settling it dropped intent_withdrawn, appended INSIDE the withdrawal transaction (server/merge_queue_withdraw.go); payload carries only this run's ids and no yield_detail, so it is run-bound-readable under ADR-106 — INTERNAL, not an issue-comment surface
 	"merge_queue_merged":                      {}, // E87.5 / #4296 (ADR-093 D3): merge-on-pass merged the head of line through the forge pinned to the verified head, naming verdict_head_sha and approval basis (server/merge_queue_merge.go) — INTERNAL, not an issue-comment surface
 	"merge_queue_overlap_refused":             {}, // E87.5 / #4296 (ADR-093 D3): merge-on-pass was held by the merge overlap guard; #5604: names the blocking/undetermined runs and shared paths; withheld from run-bound reads (server/reads.go); one row per distinct decision including the blocker set (server/merge_queue_merge.go) — INTERNAL, not an issue-comment surface
-	"merge_queue_promoted":                    {}, // E87.6 / #4297 (ADR-093 D7): FORWARD registration — the operator promote verb moved an unmarked held entry to the head of its base's line, appended INSIDE the promotion transaction (server/merge_queue_promote.go, a later slice) — INTERNAL, not an issue-comment surface
+	"merge_queue_promoted":                    {}, // E87.6 / #4297 (ADR-093 D7; ADR-150 D4, #5646): the operator promote verb moved an unmarked held entry to the head of its base's held line, or directly behind the last entry it may not displace (a busy held position 1, the derived train head, or an entry whose candidate holds an unresolved landing reservation), appended INSIDE the promotion transaction (server/merge_queue_promote.go) — INTERNAL, not an issue-comment surface
 	"merge_queue_resumed":                     {}, // E87.7 / #4298 (ADR-093 D8): the restart resume's record for a live head-of-line entry, naming step, action (reclaim, apply_verdict, eject, record_unverified, redispatch_pass, settle_merged, settle_pr_merged, drop_pr_closed, redecide, hold), reason, head and admission epoch; appended BEFORE the action it records and fail-closed; only this run's own ids (server/merge_queue_resume_verifying.go) — INTERNAL, not an issue-comment surface
 	"merge_queue_verified":                    {}, // E87.5 / #4296 (ADR-093 D3): a merge-intent queue entry's head read passed (pass, transfer, already_passed or not_required) (server/merge_candidate_queue.go) — INTERNAL, not an issue-comment surface
 	"merge_queue_yield_cleared":               {}, // E89.28 / #4632 (ADR-112 R3): a yielded queue entry's re-probe found a qualifying approval and cleared its marker by compare-and-swap; the entry rejoins the line FIFO at its enqueued_at (server/merge_queue_yield_reprobe.go) — INTERNAL, not an issue-comment surface
@@ -758,6 +772,37 @@ var KnownCategories = map[string]struct{}{
 	"plan_violates_budget":                    {},
 	"plan_violates_periodic_budget":           {},
 	"plan_violates_scope_cap":                 {},
+	// #5392 added plan_decomposition_with_split_proposal, the refusal of a plan
+	// carrying BOTH a decomposition and a split_proposal (the two are mutually
+	// exclusive): at plan UPLOAD, where handleShipPlan refuses it before storing
+	// it (server/plan.go, channel plan_upload, which also carries
+	// retry_scheduled, the actual outcome of the shared #646 schema-retry
+	// budget), or at plan approval for a plan stored before the rule (channel
+	// api or issue_comment). Actor system, INTERNAL: no Notifier method and no
+	// activityCategories entry. Payload {stage_id, sub_plan_count,
+	// split_phase_count, channel}, channel a closed set {plan_upload, api,
+	// issue_comment}. It is run-bound READABLE under ADR-106: the payload names
+	// only this run's own stage id, two counts, a closed-set channel token and
+	// a bool, with no cross-run identifier. This comment is an INTERIM
+	// registration under ADR-106's existing audit-category mechanism, not
+	// ADR-106 registry option B; it takes the mandatory run-bound flag when
+	// #4599 / E89 #4537 lands.
+	"plan_decomposition_with_split_proposal": {},
+	// #5392 (HH6) added plan_advisory_sweep_skipped, the note a plan-gate
+	// advisory sweep (scope_precheck, surface_sweep, test_sweep or
+	// scope_regression) appends when it skipped because plan.Parse failed. The
+	// sweep stays fail-open and writes NO row of its own category, so an absent
+	// plan_scope_precheck / plan_surface_sweep / plan_test_sweep /
+	// plan_scope_regression row still means "never checked". Actor system,
+	// INTERNAL: no Notifier method and no activityCategories entry. Payload
+	// {sweep, skipped: "parse_error", error}, sweep a closed set of those four
+	// tokens and error this run's own plan.Parse error (truncated). It is
+	// run-bound READABLE under ADR-106: the payload names only this run's own
+	// closed-set sweep token and its own parse error, with no cross-run
+	// identifier. This comment is an INTERIM registration under ADR-106's
+	// existing audit-category mechanism, not ADR-106 registry option B; it takes
+	// the mandatory run-bound flag when #4599 / E89 #4537 lands.
+	"plan_advisory_sweep_skipped":             {},
 	"policy_evaluated":                        {},
 	"post_merge_observed":                     {},
 	"pr_approved_on_github":                   {},

@@ -224,17 +224,48 @@ func TestSubmitApproval_DelegatedArchitecturalDecision_WhitespaceDeclarationAdmi
 
 // TestSubmitApproval_DelegatedArchitecturalDecision_NilArtifactRepoAdmitted
 // pins approval condition D2: an unwired ArtifactRepo is architecturalHoldNone
-// on the REST arm, exactly as on the #5265 auto-drive arm (one shared
-// predicate). This is a deliberate choice, not a fail-closed gap: production
-// always wires ArtifactRepo (backend/cmd/fishhawkd/serve.go).
+// for refuseDelegatedArchitecturalDecision, exactly as on the #5265 auto-drive
+// arm (one shared predicate). This is a deliberate choice, not a fail-closed
+// gap: production always wires ArtifactRepo (backend/cmd/fishhawkd/serve.go).
+//
+// #5392: through the handler, the decomposition / split_proposal exclusivity
+// gate (a later plan-block gate) now FAILS CLOSED on an unwired ArtifactRepo,
+// so the REST approve is refused 503 there. The architectural-decision gate's
+// own nil-store contract is therefore pinned by calling it directly, and the
+// handler leg pins the 503 and that nothing was recorded.
 func TestSubmitApproval_DelegatedArchitecturalDecision_NilArtifactRepoAdmitted(t *testing.T) {
-	s, repo, au, _, arts, planStage := newArchitecturalDecisionApprovalServer(t)
+	s, repo, au, ar, arts, planStage := newArchitecturalDecisionApprovalServer(t)
 	// The declared plan is in the store, but the server does not read it.
 	seedStandardPlanArtifact(t, arts, planStage.ID, withNADPlanJSON(t, inBudgetPlanBytes(t)))
 	s.cfg.ArtifactRepo = nil
 
-	w := submitApproval(t, s, planStage.ID, `{"decision":"approve","delegated":true}`)
-	assertDelegatedApprovalAdmitted(t, w, repo, au, planStage)
+	w, req := planGateRecorder(planStage.ID)
+	if !s.refuseDelegatedArchitecturalDecision(w, req, planStage) {
+		t.Fatalf("refuseDelegatedArchitecturalDecision held with an unwired ArtifactRepo; want architecturalHoldNone (D2):\n%s", w.Body.String())
+	}
+	if w.Body.Len() != 0 {
+		t.Errorf("refuseDelegatedArchitecturalDecision wrote a response on the not-held path: %s", w.Body.String())
+	}
+
+	hw := submitApproval(t, s, planStage.ID, `{"decision":"approve","delegated":true}`)
+	assertExclusivityUnverifiable(t, hw, http.StatusServiceUnavailable, "artifact_store_unconfigured")
+	if rows, _ := ar.ListForStage(context.Background(), planStage.ID); len(rows) != 0 {
+		t.Errorf("approval rows = %d, want 0", len(rows))
+	}
+	stored, err := repo.GetStage(context.Background(), planStage.ID)
+	if err != nil {
+		t.Fatalf("GetStage: %v", err)
+	}
+	if stored.State != run.StageStateAwaitingApproval {
+		t.Errorf("stored plan stage = %q, want awaiting_approval", stored.State)
+	}
+	au.mu.Lock()
+	defer au.mu.Unlock()
+	for _, e := range au.appended {
+		if e.Category == "approval_submitted" {
+			t.Errorf("approval_submitted recorded despite the 503 refusal")
+		}
+	}
 }
 
 // TestSubmitApproval_NonDelegated_DeclaredPlanUnchanged: a plain approve (no

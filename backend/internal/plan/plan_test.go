@@ -3463,3 +3463,230 @@ func TestWarnings_CounterfactualsOnDecomposedPlan(t *testing.T) {
 		t.Errorf("decomposed plan without counterfactuals: want no %s advisory", plan.RuleCounterfactualsNotExecutedForDecomposition)
 	}
 }
+
+// --- decomposition / split_proposal exclusivity (#5392) ---
+
+// exclusivityPaths returns n distinct repo paths for the #5392 fixtures.
+func exclusivityPaths(n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = fmt.Sprintf("backend/internal/pkg%02d/file.go", i)
+	}
+	return out
+}
+
+// exclusivityScope builds a scope map over the given paths.
+func exclusivityScope(paths []string) map[string]any {
+	files := make([]any, len(paths))
+	for i, p := range paths {
+		files[i] = map[string]any{"path": p, "operation": "modify"}
+	}
+	return map[string]any{"files": files}
+}
+
+// exclusivityDecompositionOption sets a structurally valid two-slice
+// decomposition partitioning paths into two disjoint halves, slice 1
+// depending on slice 0.
+func exclusivityDecompositionOption(paths []string) planfixture.Option {
+	half := len(paths) / 2
+	return func(m map[string]any) {
+		m["decomposition"] = map[string]any{
+			"rationale": "over the implement budget; split the run's implement stage into slices",
+			"sub_plans": []any{
+				map[string]any{
+					"title":                        "Slice A",
+					"scope_hint":                   "first half",
+					"scope":                        exclusivityScope(paths[:half]),
+					"predicted_runtime_minutes":    30,
+					"predicted_runtime_confidence": "medium",
+				},
+				map[string]any{
+					"title":                        "Slice B",
+					"scope_hint":                   "second half",
+					"scope":                        exclusivityScope(paths[half:]),
+					"depends_on":                   []any{0},
+					"predicted_runtime_minutes":    30,
+					"predicted_runtime_confidence": "medium",
+				},
+			},
+		}
+	}
+}
+
+// exclusivitySplitOption sets a structurally valid two-phase split_proposal
+// over the SAME partition as exclusivityDecompositionOption (the #5392 shape:
+// an identical decomposition and split_proposal), phase 1 depending on phase 0.
+func exclusivitySplitOption(paths []string) planfixture.Option {
+	half := len(paths) / 2
+	return func(m map[string]any) {
+		m["split_proposal"] = map[string]any{
+			"rationale": "over the file cap by count; file each phase as its own issue",
+			"phases": []any{
+				map[string]any{"title": "Slice A", "scope_hint": "first half", "scope": exclusivityScope(paths[:half])},
+				map[string]any{"title": "Slice B", "scope_hint": "second half", "scope": exclusivityScope(paths[half:]), "depends_on": []any{0}},
+			},
+		}
+	}
+}
+
+// exclusivityTopLevelScopeOption sets the plan's top-level scope.files to
+// paths and an over-budget estimate (the #5392 plan was over both).
+func exclusivityTopLevelScopeOption(paths []string) planfixture.Option {
+	return func(m map[string]any) {
+		m["scope"] = exclusivityScope(paths)
+		m["predicted_runtime_minutes"] = 120
+	}
+}
+
+// exclusivityBody builds the #5392 plan body: 46 top-level paths (over a
+// 45-file cap by count) with the given optional decomposition / split_proposal.
+func exclusivityBody(t *testing.T, decomposition, split bool) []byte {
+	t.Helper()
+	paths := exclusivityPaths(46)
+	opts := []planfixture.Option{exclusivityTopLevelScopeOption(paths)}
+	if decomposition {
+		opts = append(opts, exclusivityDecompositionOption(paths))
+	}
+	if split {
+		opts = append(opts, exclusivitySplitOption(paths))
+	}
+	return marshalFixture(t, planfixture.Valid(opts...))
+}
+
+// assertExclusivityMessage fails unless err is a *plan.SemanticError whose
+// message names both fields and the exclusivity rule.
+func assertExclusivityMessage(t *testing.T, err error) *plan.SemanticError {
+	t.Helper()
+	var se *plan.SemanticError
+	if !errors.As(err, &se) {
+		t.Fatalf("err = %T (%v), want *plan.SemanticError", err, err)
+	}
+	for _, want := range []string{"decomposition", "split_proposal", "mutually exclusive"} {
+		if !strings.Contains(se.Message, want) {
+			t.Errorf("SemanticError message missing %q: %s", want, se.Message)
+		}
+	}
+	return se
+}
+
+// TestSemanticCheck_DecompositionWithSplitProposalRejected pins the #5392
+// plan.Parse rule: a plan carrying an identical two-entry decomposition and
+// split_proposal, each structurally valid with every other field valid, is
+// rejected with a *SemanticError naming both fields. With the rule's call
+// neutralized Parse returns (plan, nil), so the RED lands on the error
+// assertion, not on fixture setup.
+func TestSemanticCheck_DecompositionWithSplitProposalRejected(t *testing.T) {
+	body := exclusivityBody(t, true, true)
+	if err := plan.Validate(body); err != nil {
+		t.Fatalf("fixture must be schema-valid so only the semantic rule decides: %v", err)
+	}
+	p, err := plan.Parse(body)
+	if err == nil {
+		t.Fatalf("Parse accepted a plan carrying both decomposition and split_proposal (%d sub-plans, %d phases), want *plan.SemanticError",
+			len(p.Decomposition.SubPlans), len(p.SplitProposal.Phases))
+	}
+	assertExclusivityMessage(t, err)
+}
+
+// TestSemanticCheck_DecompositionAloneAndSplitAloneStillParse guards the
+// #5392 rule against an over-broad reading: the same fixture carrying ONLY the
+// decomposition, or ONLY the split_proposal, still parses.
+func TestSemanticCheck_DecompositionAloneAndSplitAloneStillParse(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		decomposition, split bool
+	}{
+		{"decomposition only", true, false},
+		{"split_proposal only", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := plan.Parse(exclusivityBody(t, tc.decomposition, tc.split))
+			if err != nil {
+				t.Fatalf("Parse: %v, want nil (only one of the two fields is carried)", err)
+			}
+			if (p.Decomposition != nil) != tc.decomposition || (p.SplitProposal != nil) != tc.split {
+				t.Fatalf("decoded decomposition=%v split_proposal=%v, want %v/%v",
+					p.Decomposition != nil, p.SplitProposal != nil, tc.decomposition, tc.split)
+			}
+			if p.CarriesDecompositionAndSplit() {
+				t.Error("CarriesDecompositionAndSplit() = true for a plan carrying one field")
+			}
+		})
+	}
+}
+
+// TestCheckDecompositionSplitExclusive pins the upload-path guard (#5392
+// PP1(a)): the #5392 body returns the SAME *SemanticError message as the Parse
+// rule; a body with one field passes; a body whose decomposition does not
+// decode returns a non-nil error that is NOT a *SemanticError, so the server
+// fails closed.
+func TestCheckDecompositionSplitExclusive(t *testing.T) {
+	t.Run("both fields refused with the Parse rule's message", func(t *testing.T) {
+		body := exclusivityBody(t, true, true)
+		err := plan.CheckDecompositionSplitExclusive(body)
+		if err == nil {
+			t.Fatal("CheckDecompositionSplitExclusive = nil for a plan carrying both, want *plan.SemanticError")
+		}
+		se := assertExclusivityMessage(t, err)
+		_, parseErr := plan.Parse(body)
+		var parseSE *plan.SemanticError
+		if !errors.As(parseErr, &parseSE) {
+			t.Fatalf("Parse err = %v, want *plan.SemanticError", parseErr)
+		}
+		if se.Message != parseSE.Message {
+			t.Errorf("upload guard message differs from the Parse rule:\n guard: %s\n parse: %s", se.Message, parseSE.Message)
+		}
+	})
+	t.Run("one field passes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name                 string
+			decomposition, split bool
+		}{
+			{"decomposition only", true, false},
+			{"split_proposal only", false, true},
+			{"neither", false, false},
+		} {
+			if err := plan.CheckDecompositionSplitExclusive(exclusivityBody(t, tc.decomposition, tc.split)); err != nil {
+				t.Errorf("%s: CheckDecompositionSplitExclusive = %v, want nil", tc.name, err)
+			}
+		}
+	})
+	t.Run("decode failure fails closed as a non-semantic error", func(t *testing.T) {
+		body := []byte(`{"decomposition":"not an object","split_proposal":{"rationale":"r","phases":[]}}`)
+		err := plan.CheckDecompositionSplitExclusive(body)
+		if err == nil {
+			t.Fatal("CheckDecompositionSplitExclusive = nil for an undecodable decomposition, want a non-nil error (fail closed)")
+		}
+		var se *plan.SemanticError
+		if errors.As(err, &se) {
+			t.Fatalf("decode failure returned *plan.SemanticError (%v), want a wrapped non-semantic error", err)
+		}
+	})
+}
+
+// TestCarriesDecompositionAndSplit_TruthTable pins the shared #5392 predicate.
+// The empty-array rows mirror fanoutIfDecomposed: an empty phases array files
+// nothing and does not suppress fan-out, and an empty sub_plans fans nothing
+// out, so neither is the refused pairing.
+func TestCarriesDecompositionAndSplit_TruthTable(t *testing.T) {
+	subPlans := []plan.SubPlanSummary{{Title: "A"}, {Title: "B"}}
+	phases := []plan.SplitPhase{{Title: "A"}, {Title: "B"}}
+	for _, tc := range []struct {
+		name string
+		p    *plan.Plan
+		want bool
+	}{
+		{"nil plan", nil, false},
+		{"decomposition only", &plan.Plan{Decomposition: &plan.Decomposition{SubPlans: subPlans}}, false},
+		{"split only", &plan.Plan{SplitProposal: &plan.SplitProposal{Phases: phases}}, false},
+		{"both", &plan.Plan{Decomposition: &plan.Decomposition{SubPlans: subPlans}, SplitProposal: &plan.SplitProposal{Phases: phases}}, true},
+		{"both, empty sub_plans", &plan.Plan{Decomposition: &plan.Decomposition{}, SplitProposal: &plan.SplitProposal{Phases: phases}}, false},
+		{"both, empty phases", &plan.Plan{Decomposition: &plan.Decomposition{SubPlans: subPlans}, SplitProposal: &plan.SplitProposal{}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.p.CarriesDecompositionAndSplit(); got != tc.want {
+				t.Errorf("CarriesDecompositionAndSplit() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

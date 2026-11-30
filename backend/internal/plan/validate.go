@@ -435,7 +435,13 @@ func Parse(data []byte) (*Plan, error) {
 //   - a file path may be scoped by at most one sub-plan (#1062): the
 //     orchestrator partitions per-slice scope.files for commit bounding and
 //     scope-drift detection, so a path claimed by two slices would have the
-//     non-owning slice's edit drift-excluded, silently shipping inert code.
+//     non-owning slice's edit drift-excluded, silently shipping inert code;
+//   - a plan may carry a decomposition OR a split_proposal, never both
+//     (#5392, checkDecompositionSplitExclusive): a decomposition splits ONE
+//     run's implement stage into slices and the scope-cap gate still counts the
+//     plan's top-level scope.files, while a split_proposal files each phase as
+//     its own issue and suppresses the fan-out, so the pairing earned the
+//     budget gate's decomposition credit and then ran whole and over the cap.
 func semanticCheck(p *Plan) error {
 	// acceptance_criteria ids must be unique — they are the join key across
 	// plan → acceptance execution → evidence → triage → feedback, so a
@@ -488,6 +494,15 @@ func semanticCheck(p *Plan) error {
 	// view of the resolved cap), so no under-cap plan changes behaviour — the
 	// cap-aware relaxation lives at the server gate (overCapSplitRejection).
 	if err := checkIrreducible(p); err != nil {
+		return err
+	}
+	// decomposition / split_proposal MUTUAL EXCLUSIVITY (#5392). Valid on any
+	// plan carrying either field, so it precedes the decomposition early
+	// return. A decomposition fans ONE run's implement stage out into slices,
+	// while a split_proposal files each phase as its own issue and the
+	// orchestrator skips the fan-out; a plan carrying both passed the budget
+	// gate on the decomposition and then ran whole and over the cap.
+	if err := checkDecompositionSplitExclusive(p); err != nil {
 		return err
 	}
 	// new_architectural_decision well-formedness (E78.4 / #3748). Valid on any
@@ -682,6 +697,33 @@ func checkIrreducible(p *Plan) error {
 		}
 	}
 	return nil
+}
+
+// decompositionSplitExclusiveMessage is the ONE message every layer that
+// refuses a plan carrying both a decomposition and a split_proposal reports
+// (#5392): the plan.Parse rule and the plan-upload guard return it verbatim, so
+// the planner's bounded re-plan reads the same remedy either way.
+const decompositionSplitExclusiveMessage = "decomposition and split_proposal are mutually exclusive (#5392): " +
+	"a decomposition fans ONE run's implement stage out into slices, and the scope-cap gate still counts the plan's " +
+	"top-level scope.files plus any granted additions; a split_proposal files each phase as its own issue, and fan-out " +
+	"is skipped for a plan carrying one; carry split_proposal (no decomposition) when scope.files is over the cap by " +
+	"count, or decomposition (no split_proposal) when it is within the cap but over the implement budget"
+
+// checkDecompositionSplitExclusive rejects a plan carrying both a
+// decomposition and a split_proposal (#5392), through the shared
+// Plan.CarriesDecompositionAndSplit predicate. The error names both fields and
+// the remedy (decompositionSplitExclusiveMessage). A plan carrying exactly one
+// of the two, or neither, is a no-op. It adds no cap-aware logic: which of the
+// two a plan should carry depends on the resolved cap and budget, which the
+// message states as the remedy rather than deciding here.
+func checkDecompositionSplitExclusive(p *Plan) error {
+	if !p.CarriesDecompositionAndSplit() {
+		return nil
+	}
+	return &SemanticError{
+		Message: fmt.Sprintf("%s (decomposition.sub_plans: %d, split_proposal.phases: %d)",
+			decompositionSplitExclusiveMessage, len(p.Decomposition.SubPlans), len(p.SplitProposal.Phases)),
+	}
 }
 
 // checkNewArchitecturalDecision validates a plan's optional
@@ -1230,9 +1272,10 @@ func checkAcceptanceSurfaceNone(v Verification) error {
 // (its over-cap gate deliberately decodes with json.Unmarshal so the
 // semanticCheck over_cap ⇒ split_proposal coupling cannot reject a monolith
 // before the count-derived gate sees it; see the cap-gate comment in
-// handleShipPlan), so this is the ONE semantic rule the ship path enforces
-// directly (the delivery and counterfactuals rules reach it through
-// Validate). It decodes ONLY `verification` from the raw
+// handleShipPlan), so this and CheckDecompositionSplitExclusive (#5392) are
+// the semantic rules the ship path enforces directly (the delivery and
+// counterfactuals rules reach it through Validate). It decodes ONLY
+// `verification` from the raw
 // bytes (no DisallowUnknownFields, no other semanticCheck rule) and delegates
 // to the same guard plan.Parse runs, so the two paths cannot disagree.
 //
@@ -1247,4 +1290,32 @@ func CheckAcceptanceSurface(data []byte) error {
 		return fmt.Errorf("acceptance_surface check: decode verification: %w", err)
 	}
 	return checkAcceptanceSurfaceNone(v.Verification)
+}
+
+// CheckDecompositionSplitExclusive is the NARROW exported entry point for the
+// #5392 decomposition / split_proposal exclusivity rule, for the plan-upload
+// path (handleShipPlan), modelled on CheckAcceptanceSurface.
+//
+// checkDecompositionSplitExclusive runs inside semanticCheck, which only
+// plan.Parse reaches, and the ship path validates through plan.Validate, which
+// stays schema-only (plus the delivery and counterfactuals rules) for its other
+// callers. So the upload handler calls this explicitly, before it stores the
+// artifact: a plan carrying both is then never stored, on a gated or a gateless
+// stage alike. It decodes ONLY `decomposition` and `split_proposal` from the raw
+// bytes (no DisallowUnknownFields, no other semanticCheck rule) and delegates to
+// the same guard plan.Parse runs, so it returns the SAME *SemanticError message
+// and the two paths cannot disagree.
+//
+// A decode failure is returned non-nil (wrapped, not a *SemanticError) so the
+// caller FAILS CLOSED: schema-valid bytes cannot fail this decode, so the branch
+// is defensive, not a fail-open leg.
+func CheckDecompositionSplitExclusive(data []byte) error {
+	var v struct {
+		Decomposition *Decomposition `json:"decomposition"`
+		SplitProposal *SplitProposal `json:"split_proposal"`
+	}
+	if err := json.Unmarshal(data, &v); err != nil {
+		return fmt.Errorf("decomposition/split_proposal exclusivity check: decode: %w", err)
+	}
+	return checkDecompositionSplitExclusive(&Plan{Decomposition: v.Decomposition, SplitProposal: v.SplitProposal})
 }

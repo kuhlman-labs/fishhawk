@@ -5,8 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +24,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/issuecomment"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/orchestrator"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/plan"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/prompt"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/role"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
@@ -54,6 +60,7 @@ func TestHandleApprovalCommand_PlanApprove_PostsSlashReplyAndStatus(t *testing.T
 		RoleResolver: legacyCommentResolver(),
 		Addr:         "127.0.0.1:0",
 		RunRepo:      rr,
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage), // #5392: the exclusivity refusal needs a readable plan
 		ApprovalRepo: ar,
 		AuditRepo:    au,
 		Orchestrator: o,
@@ -143,6 +150,9 @@ func TestHandleApprovalCommand_Reject_FailsStageAndReplies(t *testing.T) {
 	gh := newSlashGitHubRecorder()
 	o := &orchestrator.Orchestrator{Runs: rr}
 
+	// No ArtifactRepo: a reject never reaches the #5392 exclusivity refusal
+	// (approve-only), and a wired plan would change the plan-comment render
+	// this test's reply ordering reads.
 	s := New(Config{
 		RoleResolver: legacyCommentResolver(),
 		Addr:         "127.0.0.1:0",
@@ -205,6 +215,7 @@ func TestHandleApprovalCommand_PlanReject_StillPostsSlashReply(t *testing.T) {
 	o := &orchestrator.Orchestrator{Runs: rr}
 
 	s := New(Config{
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage), // #5392: the exclusivity refusal needs a readable plan
 		RoleResolver: legacyCommentResolver(),
 		Addr:         "127.0.0.1:0", RunRepo: rr, ApprovalRepo: ar, AuditRepo: au,
 		Orchestrator: o, ExternalURL: "https://app.fishhawk.example.com",
@@ -267,7 +278,8 @@ func TestHandleApprovalCommand_ReviewStage_PostsHelpReply(t *testing.T) {
 	gh := newSlashGitHubRecorder()
 
 	s := New(Config{
-		Addr: "127.0.0.1:0", RunRepo: rr, ApprovalRepo: ar, AuditRepo: au,
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage), // #5392: the exclusivity refusal needs a readable plan
+		Addr:         "127.0.0.1:0", RunRepo: rr, ApprovalRepo: ar, AuditRepo: au,
 		ExternalURL: "https://app.fishhawk.example.com",
 	})
 	s.issueNotifier = issuecomment.New(issuecomment.Deps{
@@ -321,7 +333,8 @@ func TestHandleApprovalCommand_ReviewStage_RejectAlsoRefused(t *testing.T) {
 	au := newAuditCompleteAuditFake()
 	gh := newSlashGitHubRecorder()
 	s := New(Config{
-		Addr: "127.0.0.1:0", RunRepo: rr, ApprovalRepo: ar, AuditRepo: au,
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage), // #5392: the exclusivity refusal needs a readable plan
+		Addr:         "127.0.0.1:0", RunRepo: rr, ApprovalRepo: ar, AuditRepo: au,
 		ExternalURL: "https://app.fishhawk.example.com",
 	})
 	s.issueNotifier = issuecomment.New(issuecomment.Deps{
@@ -363,7 +376,8 @@ func TestHandleApprovalCommand_NoAwaitingStage_RepliesAndSkips(t *testing.T) {
 	gh := newSlashGitHubRecorder()
 
 	s := New(Config{
-		Addr: "127.0.0.1:0", RunRepo: rr, ApprovalRepo: ar, AuditRepo: au,
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage), // #5392: the exclusivity refusal needs a readable plan
+		Addr:         "127.0.0.1:0", RunRepo: rr, ApprovalRepo: ar, AuditRepo: au,
 		ExternalURL: "https://app.fishhawk.example.com",
 	})
 	s.issueNotifier = issuecomment.New(issuecomment.Deps{
@@ -420,6 +434,7 @@ func TestHandleApprovalCommand_ApproveSucceedsRegardlessOfCheckState(t *testing.
 	o := &orchestrator.Orchestrator{Runs: rr}
 
 	s := New(Config{
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage), // #5392: the exclusivity refusal needs a readable plan
 		RoleResolver: legacyCommentResolver(),
 		Addr:         "127.0.0.1:0", RunRepo: rr, ApprovalRepo: ar, AuditRepo: au,
 		StageCheckRepo: scs, Orchestrator: o,
@@ -470,6 +485,7 @@ func TestHandleApprovalCommand_RepeatAfterAdvance_RepliesNoAwaitingStage(t *test
 	o := &orchestrator.Orchestrator{Runs: rr}
 
 	s := New(Config{
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage), // #5392: the exclusivity refusal needs a readable plan
 		RoleResolver: legacyCommentResolver(),
 		Addr:         "127.0.0.1:0", RunRepo: rr, ApprovalRepo: ar, AuditRepo: au,
 		Orchestrator: o, ExternalURL: "https://app.fishhawk.example.com",
@@ -534,7 +550,8 @@ func TestHandleApprovalCommand_NoNotifier_NoOpReply(t *testing.T) {
 	au := newAuditCompleteAuditFake()
 
 	s := New(Config{
-		Addr: "127.0.0.1:0", RunRepo: rr, ApprovalRepo: ar, AuditRepo: au,
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage), // #5392: the exclusivity refusal needs a readable plan
+		Addr:         "127.0.0.1:0", RunRepo: rr, ApprovalRepo: ar, AuditRepo: au,
 		// No ExternalURL → no issueNotifier.
 	})
 	if err := s.HandleApprovalCommand(context.Background(), webhook.ApprovalCommandParams{
@@ -555,7 +572,8 @@ func TestHandleApprovalCommand_RepoLookupFailure_RepliesGracefully(t *testing.T)
 	gh := newSlashGitHubRecorder()
 
 	s := New(Config{
-		Addr: "127.0.0.1:0", RunRepo: rr, ApprovalRepo: ar, AuditRepo: au,
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage), // #5392: the exclusivity refusal needs a readable plan
+		Addr:         "127.0.0.1:0", RunRepo: rr, ApprovalRepo: ar, AuditRepo: au,
 		ExternalURL: "https://app.fishhawk.example.com",
 	})
 	s.issueNotifier = issuecomment.New(issuecomment.Deps{
@@ -589,7 +607,8 @@ func TestHandleApprovalCommand_ReplyComment_NoAwaitingStage_SkipsSilently(t *tes
 	gh := newSlashGitHubRecorder()
 
 	s := New(Config{
-		Addr: "127.0.0.1:0", RunRepo: rr, ApprovalRepo: ar, AuditRepo: au,
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage), // #5392: the exclusivity refusal needs a readable plan
+		Addr:         "127.0.0.1:0", RunRepo: rr, ApprovalRepo: ar, AuditRepo: au,
 		ExternalURL: "https://app.fishhawk.example.com",
 	})
 	s.issueNotifier = issuecomment.New(issuecomment.Deps{
@@ -641,7 +660,8 @@ func TestHandleApprovalCommand_ReplyComment_ReviewStage_SkipsSilently(t *testing
 	gh := newSlashGitHubRecorder()
 
 	s := New(Config{
-		Addr: "127.0.0.1:0", RunRepo: rr, ApprovalRepo: ar, AuditRepo: au,
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage), // #5392: the exclusivity refusal needs a readable plan
+		Addr:         "127.0.0.1:0", RunRepo: rr, ApprovalRepo: ar, AuditRepo: au,
 		ExternalURL: "https://app.fishhawk.example.com",
 	})
 	s.issueNotifier = issuecomment.New(issuecomment.Deps{
@@ -676,7 +696,8 @@ func TestHandleApprovalCommand_SlashCommand_NoAwaitingStage_StillReplies(t *test
 	gh := newSlashGitHubRecorder()
 
 	s := New(Config{
-		Addr: "127.0.0.1:0", RunRepo: rr, ApprovalRepo: ar, AuditRepo: au,
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage), // #5392: the exclusivity refusal needs a readable plan
+		Addr:         "127.0.0.1:0", RunRepo: rr, ApprovalRepo: ar, AuditRepo: au,
 		ExternalURL: "https://app.fishhawk.example.com",
 	})
 	s.issueNotifier = issuecomment.New(issuecomment.Deps{
@@ -734,6 +755,7 @@ func TestHandleApprovalCommand_ReplyComment_HappyPath(t *testing.T) {
 		RoleResolver: legacyCommentResolver(),
 		Addr:         "127.0.0.1:0",
 		RunRepo:      rr,
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage), // #5392: the exclusivity refusal needs a readable plan
 		ApprovalRepo: ar,
 		AuditRepo:    au,
 		Orchestrator: o,
@@ -839,7 +861,8 @@ workflows:
 	resolver := role.NewResolver(&stubTeamLister{teamMembers: nil})
 
 	s := New(Config{
-		Addr: "127.0.0.1:0", RunRepo: rr, ApprovalRepo: ar, AuditRepo: au,
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage), // #5392: the exclusivity refusal needs a readable plan
+		Addr:         "127.0.0.1:0", RunRepo: rr, ApprovalRepo: ar, AuditRepo: au,
 		RoleResolver: resolver,
 		ExternalURL:  "https://app.fishhawk.example.com",
 	})
@@ -896,6 +919,7 @@ func TestHandleApprovalCommand_ReplyComment_DuplicateIdempotent(t *testing.T) {
 	o := &orchestrator.Orchestrator{Runs: rr}
 
 	s := New(Config{
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage), // #5392: the exclusivity refusal needs a readable plan
 		RoleResolver: legacyCommentResolver(),
 		Addr:         "127.0.0.1:0", RunRepo: rr, ApprovalRepo: ar, AuditRepo: au,
 		Orchestrator: o, ExternalURL: "https://app.fishhawk.example.com",
@@ -995,7 +1019,8 @@ func TestGitLabApproval_CrossForge_DoesNotAdvanceCollidingGitHubRun(t *testing.T
 			o := &orchestrator.Orchestrator{Runs: rr}
 
 			s := New(Config{
-				Addr: "127.0.0.1:0", RunRepo: rr, ApprovalRepo: ar, AuditRepo: au,
+				ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage), // #5392: the exclusivity refusal needs a readable plan
+				Addr:         "127.0.0.1:0", RunRepo: rr, ApprovalRepo: ar, AuditRepo: au,
 				Orchestrator: o, ExternalURL: "https://app.fishhawk.example.com",
 			})
 			s.issueNotifier = issuecomment.New(issuecomment.Deps{
@@ -1087,6 +1112,7 @@ func TestHandleApprovalCommand_GitHubPreservation(t *testing.T) {
 	o := &orchestrator.Orchestrator{Runs: rr}
 
 	s := New(Config{
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage), // #5392: the exclusivity refusal needs a readable plan
 		RoleResolver: legacyCommentResolver(),
 		Addr:         "127.0.0.1:0", RunRepo: rr, ApprovalRepo: ar, AuditRepo: au,
 		Orchestrator: o, ExternalURL: "https://app.fishhawk.example.com",
@@ -1277,6 +1303,18 @@ func (r *orchestratorRepoFailingList) ListRuns(_ context.Context, _ run.ListRuns
 // TestHandleApprovalCommand_PlanApprove_PostsSlashReplyAndStatus's setup.
 func slashApprovalFixture(t *testing.T) (*Server, *fakeApprovalRepo, *slashGitHubRecorder, *auditCompleteAuditFake) {
 	t.Helper()
+	s, ar, gh, au, _, _ := slashApprovalFixtureWithStage(t)
+	return s, ar, gh, au
+}
+
+// slashApprovalFixtureWithStage is slashApprovalFixture that also returns the
+// awaiting plan stage and the wired artifact store (#5392), so a test can seed
+// the plan under approval or swap the store. The store is a
+// gatedPlanArtifactRepo: an artifact-less plan stage reads back the
+// synthesized minimal plan, so the exclusivity refusal passes unless the test
+// seeds a plan carrying both fields.
+func slashApprovalFixtureWithStage(t *testing.T) (*Server, *fakeApprovalRepo, *slashGitHubRecorder, *auditCompleteAuditFake, *run.Stage, *gatedPlanArtifactRepo) {
+	t.Helper()
 	rr := newOrchestratorRepo()
 	r := rr.seedRun()
 	r.TriggerSource = run.TriggerGitHubIssue
@@ -1293,6 +1331,7 @@ func slashApprovalFixture(t *testing.T) (*Server, *fakeApprovalRepo, *slashGitHu
 	au := newAuditCompleteAuditFake()
 	gh := newSlashGitHubRecorder()
 	o := &orchestrator.Orchestrator{Runs: rr}
+	arts := newGatedPlanArtifactRepo(rr.GetStage)
 
 	s := New(Config{
 		RoleResolver: legacyCommentResolver(),
@@ -1301,6 +1340,7 @@ func slashApprovalFixture(t *testing.T) (*Server, *fakeApprovalRepo, *slashGitHu
 		ApprovalRepo: ar,
 		AuditRepo:    au,
 		Orchestrator: o,
+		ArtifactRepo: arts,
 		ExternalURL:  "https://app.fishhawk.example.com",
 	})
 	s.issueNotifier = issuecomment.New(issuecomment.Deps{
@@ -1309,7 +1349,7 @@ func slashApprovalFixture(t *testing.T) (*Server, *fakeApprovalRepo, *slashGitHu
 		Audit:       au,
 		ExternalURL: "https://app.fishhawk.example.com",
 	})
-	return s, ar, gh, au
+	return s, ar, gh, au, stage, arts
 }
 
 // refusalEntries returns the recorded approval_comment_refused audit entries
@@ -1683,6 +1723,7 @@ func slashApprovalReplies(t *testing.T, source webhook.ApprovalSource, advanceEr
 		RoleResolver: legacyCommentResolver(),
 		Addr:         "127.0.0.1:0",
 		RunRepo:      rr,
+		ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage), // #5392: the exclusivity refusal needs a readable plan
 		ApprovalRepo: ar,
 		AuditRepo:    au,
 		Orchestrator: &orchestrator.Orchestrator{Runs: base},
@@ -1880,6 +1921,7 @@ func TestForgeMatchesRun_TwoSignalFailClosed(t *testing.T) {
 			o := &orchestrator.Orchestrator{Runs: rr}
 
 			s := New(Config{
+				ArtifactRepo: newGatedPlanArtifactRepo(rr.GetStage), // #5392: the exclusivity refusal needs a readable plan
 				RoleResolver: legacyCommentResolver(),
 				Addr:         "127.0.0.1:0", RunRepo: rr, ApprovalRepo: ar, AuditRepo: au,
 				Orchestrator: o, ExternalURL: "https://app.fishhawk.example.com",
@@ -1974,5 +2016,337 @@ func TestRunForge_GitLabWinsOnEitherSignal(t *testing.T) {
 				t.Errorf("runForge = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// --- #5392: decomposition / split_proposal exclusivity on the comment channel ---
+
+// seedExclusivityBothArtifact stores the #5392 shape (an identical two-entry
+// decomposition and split_proposal) as the stage's standard_v1 plan artifact,
+// standing for a plan stored before the upload refusal and the parse rule.
+func seedExclusivityBothArtifact(t *testing.T, arts *gatedPlanArtifactRepo, stageID uuid.UUID) {
+	t.Helper()
+	raw, err := json.Marshal(exclusivityBothPlan(10, []plan.ScopeFile{{Path: "README.md", Operation: "modify"}}))
+	if err != nil {
+		t.Fatalf("marshal plan: %v", err)
+	}
+	seedStandardPlanArtifact(t, arts.fakeArtifactRepo, stageID, raw)
+}
+
+// commentAuditPayloads returns the decoded payloads of every recorded audit
+// entry of category, in append order.
+func commentAuditPayloads(t *testing.T, au *auditCompleteAuditFake, category string) []map[string]any {
+	t.Helper()
+	all, err := au.ListForRun(context.Background(), uuid.Nil)
+	if err != nil {
+		t.Fatalf("ListForRun: %v", err)
+	}
+	var out []map[string]any
+	for _, e := range all {
+		if e.Category != category {
+			continue
+		}
+		m := map[string]any{}
+		if err := json.Unmarshal(e.Payload, &m); err != nil {
+			t.Fatalf("decode %s payload: %v", category, err)
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// assertCommentExclusivityRefused asserts the committed state of a #5392
+// comment-channel refusal: zero approval rows, the stage still awaiting
+// approval, no approval_submitted row, and exactly one approval_comment_refused
+// breadcrumb with reason plan_exclusivity, the given cause and silent flag.
+// It returns that breadcrumb's payload.
+func assertCommentExclusivityRefused(t *testing.T, ar *fakeApprovalRepo, au *auditCompleteAuditFake, stage *run.Stage, cause string, silent bool) map[string]any {
+	t.Helper()
+	if len(ar.all) != 0 {
+		t.Fatalf("approval rows = %d, want 0 (the refusal precedes Submit)", len(ar.all))
+	}
+	if stage.State != run.StageStateAwaitingApproval {
+		t.Errorf("stage state = %q, want awaiting_approval (nothing transitioned)", stage.State)
+	}
+	if n := len(commentAuditPayloads(t, au, "approval_submitted")); n != 0 {
+		t.Errorf("approval_submitted rows = %d, want 0", n)
+	}
+	refused := commentAuditPayloads(t, au, CategoryApprovalCommentRefused)
+	if len(refused) != 1 {
+		t.Fatalf("approval_comment_refused rows = %d, want 1", len(refused))
+	}
+	p := refused[0]
+	if p["reason"] != "plan_exclusivity" {
+		t.Errorf("reason = %v, want plan_exclusivity", p["reason"])
+	}
+	if p["cause"] != cause {
+		t.Errorf("cause = %v, want %s", p["cause"], cause)
+	}
+	if p["silent"] != silent {
+		t.Errorf("silent = %v, want %v", p["silent"], silent)
+	}
+	if p["decision"] != string(approval.DecisionApprove) {
+		t.Errorf("decision = %v, want approve", p["decision"])
+	}
+	return p
+}
+
+// TestHandleApprovalCommand_DecompositionWithSplitProposal_Refused pins the
+// #5392 comment-channel refusal: a slash approve of a plan stage whose plan
+// carries BOTH a decomposition and a split_proposal records no approval row and
+// no transition, leaves an approval_comment_refused breadcrumb (reason
+// plan_exclusivity, cause carries_both, the counts) and a
+// plan_decomposition_with_split_proposal row with channel issue_comment, and
+// posts one reply naming the remedy. With the classifier call deleted, Submit
+// inserts a row and advanceStage moves the stage to succeeded.
+func TestHandleApprovalCommand_DecompositionWithSplitProposal_Refused(t *testing.T) {
+	s, ar, gh, au, stage, arts := slashApprovalFixtureWithStage(t)
+	seedExclusivityBothArtifact(t, arts, stage.ID)
+
+	if err := s.HandleApprovalCommand(context.Background(), webhook.ApprovalCommandParams{
+		Repo: "x/y", IssueNumber: 42, InstallationID: 99,
+		SenderLogin: "alice", Decision: webhook.MatchActionApprove,
+	}); err != nil {
+		t.Fatalf("HandleApprovalCommand: %v", err)
+	}
+
+	p := assertCommentExclusivityRefused(t, ar, au, stage, "carries_both", false)
+	if p["sub_plan_count"] != float64(2) || p["split_phase_count"] != float64(2) {
+		t.Errorf("breadcrumb counts = (%v, %v), want (2, 2)", p["sub_plan_count"], p["split_phase_count"])
+	}
+	rows := commentAuditPayloads(t, au, "plan_decomposition_with_split_proposal")
+	if len(rows) != 1 {
+		t.Fatalf("plan_decomposition_with_split_proposal rows = %d, want 1", len(rows))
+	}
+	if rows[0]["channel"] != "issue_comment" || rows[0]["stage_id"] != stage.ID.String() ||
+		rows[0]["sub_plan_count"] != float64(2) || rows[0]["split_phase_count"] != float64(2) {
+		t.Errorf("exclusivity row = %v, want channel issue_comment, this stage, counts (2, 2)", rows[0])
+	}
+	calls := gh.calls()
+	if len(calls) != 1 {
+		t.Fatalf("replies = %d, want 1; bodies %v", len(calls), commentBodies(calls))
+	}
+	if body := calls[0].body; !strings.Contains(body, "mutually exclusive") || !strings.Contains(body, "re-plan with exactly one") ||
+		!strings.Contains(body, "Nothing was recorded") {
+		t.Errorf("reply = %q, want the mutually-exclusive refusal naming the re-plan remedy", body)
+	}
+}
+
+// TestHandleApprovalCommand_DecompositionWithSplitProposal_NilArtifactRepo_Refused
+// pins the fail-closed leg on this channel: with no artifact store the plan
+// cannot be verified, so the approve is refused with cause
+// artifact_store_unconfigured and NO plan_decomposition_with_split_proposal
+// row (that row is the carries-both record only).
+func TestHandleApprovalCommand_DecompositionWithSplitProposal_NilArtifactRepo_Refused(t *testing.T) {
+	s, ar, gh, au, stage, _ := slashApprovalFixtureWithStage(t)
+	s.cfg.ArtifactRepo = nil
+
+	if err := s.HandleApprovalCommand(context.Background(), webhook.ApprovalCommandParams{
+		Repo: "x/y", IssueNumber: 42, InstallationID: 99,
+		SenderLogin: "alice", Decision: webhook.MatchActionApprove,
+	}); err != nil {
+		t.Fatalf("HandleApprovalCommand: %v", err)
+	}
+
+	p := assertCommentExclusivityRefused(t, ar, au, stage, "artifact_store_unconfigured", false)
+	if _, ok := p["sub_plan_count"]; ok {
+		t.Errorf("breadcrumb carries sub_plan_count on a fail-closed refusal: %v", p)
+	}
+	if n := len(commentAuditPayloads(t, au, "plan_decomposition_with_split_proposal")); n != 0 {
+		t.Errorf("plan_decomposition_with_split_proposal rows = %d, want 0 on a fail-closed refusal", n)
+	}
+	calls := gh.calls()
+	if len(calls) != 1 || !strings.Contains(calls[0].body, "artifact_store_unconfigured") {
+		t.Errorf("replies = %v, want one reply naming artifact_store_unconfigured", commentBodies(calls))
+	}
+}
+
+// TestHandleApprovalCommand_DecompositionWithSplitProposal_ReplyComment_Silent
+// pins the silent channel: a reply-comment "+1" on a plan carrying both is
+// refused the same way, recorded with silent=true, and posts NO reply.
+func TestHandleApprovalCommand_DecompositionWithSplitProposal_ReplyComment_Silent(t *testing.T) {
+	s, ar, gh, au, stage, arts := slashApprovalFixtureWithStage(t)
+	seedExclusivityBothArtifact(t, arts, stage.ID)
+
+	if err := s.HandleApprovalCommand(context.Background(), webhook.ApprovalCommandParams{
+		Repo: "x/y", IssueNumber: 42, InstallationID: 99,
+		SenderLogin: "alice", Decision: webhook.MatchActionApprove,
+		Source: webhook.ApprovalSourceReplyComment,
+	}); err != nil {
+		t.Fatalf("HandleApprovalCommand: %v", err)
+	}
+
+	assertCommentExclusivityRefused(t, ar, au, stage, "carries_both", true)
+	if n := len(commentAuditPayloads(t, au, "plan_decomposition_with_split_proposal")); n != 1 {
+		t.Errorf("plan_decomposition_with_split_proposal rows = %d, want 1", n)
+	}
+	if calls := gh.calls(); len(calls) != 0 {
+		t.Errorf("posted %d comments, want 0 on the silent channel; bodies %v", len(calls), commentBodies(calls))
+	}
+}
+
+// TestHandleApprovalCommand_DecompositionWithSplitProposal_RejectNotRefused pins
+// the approve-only guard: a REJECT of a plan carrying both is the remedy, so it
+// is recorded and fails the stage, with no exclusivity breadcrumb.
+func TestHandleApprovalCommand_DecompositionWithSplitProposal_RejectNotRefused(t *testing.T) {
+	s, ar, _, au, stage, arts := slashApprovalFixtureWithStage(t)
+	seedExclusivityBothArtifact(t, arts, stage.ID)
+
+	if err := s.HandleApprovalCommand(context.Background(), webhook.ApprovalCommandParams{
+		Repo: "x/y", IssueNumber: 42, InstallationID: 99,
+		SenderLogin: "alice", Decision: webhook.MatchActionReject,
+		Comment: "carries both; re-plan",
+	}); err != nil {
+		t.Fatalf("HandleApprovalCommand: %v", err)
+	}
+	if len(ar.all) != 1 || ar.all[0].Decision != approval.DecisionReject {
+		t.Fatalf("approval rows = %+v, want one reject", ar.all)
+	}
+	if stage.State == run.StageStateAwaitingApproval {
+		t.Errorf("stage state = %q, want it moved by the reject", stage.State)
+	}
+	if n := len(commentAuditPayloads(t, au, CategoryApprovalCommentRefused)); n != 0 {
+		t.Errorf("approval_comment_refused rows = %d, want 0 on a reject", n)
+	}
+	if n := len(commentAuditPayloads(t, au, "plan_decomposition_with_split_proposal")); n != 0 {
+		t.Errorf("plan_decomposition_with_split_proposal rows = %d, want 0 on a reject", n)
+	}
+}
+
+// TestPlanApproveChannels_EveryApprovalSubmitIsGated is the #5392 channel
+// completeness pin, a go/parser sweep over the server package's non-test files.
+// It asserts that the functions recording an approval (a .Submit call on an
+// ApprovalRepo, or any .Submit call taking an approval.SubmitParams literal)
+// are exactly approveStageAs and HandleApprovalCommand; that
+// HandleApprovalCommand calls planDecompositionSplitExclusivity before its
+// Submit; and that every caller of approveStageAs is a known channel that calls
+// its exclusivity gate (checkPlanDecompositionSplitExclusive on the HTTP route,
+// planExclusivityAutoDriveHold on the auto-drive arm) before that call. A new
+// approval channel then cannot skip the gate unnoticed. devfixtures/apply.go is
+// outside this package: a dev fixture seeder, not a serving channel.
+func TestPlanApproveChannels_EveryApprovalSubmitIsGated(t *testing.T) {
+	fset := token.NewFileSet()
+	pkgFiles, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatalf("glob: %v", err)
+	}
+	type fn struct {
+		name string
+		body *ast.BlockStmt
+	}
+	var funcs []fn
+	for _, path := range pkgFiles {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		for _, d := range f.Decls {
+			if fd, ok := d.(*ast.FuncDecl); ok && fd.Body != nil {
+				funcs = append(funcs, fn{name: fd.Name.Name, body: fd.Body})
+			}
+		}
+	}
+	if len(funcs) == 0 {
+		t.Fatal("no functions parsed; the sweep must run in the server package directory")
+	}
+
+	// firstCall returns the position of the first call in body satisfying match.
+	firstCall := func(body *ast.BlockStmt, match func(*ast.CallExpr) bool) token.Pos {
+		pos := token.NoPos
+		ast.Inspect(body, func(n ast.Node) bool {
+			if c, ok := n.(*ast.CallExpr); ok && match(c) && (pos == token.NoPos || c.Pos() < pos) {
+				pos = c.Pos()
+			}
+			return true
+		})
+		return pos
+	}
+	selName := func(c *ast.CallExpr) (recv, name string) {
+		sel, ok := c.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return "", ""
+		}
+		switch x := sel.X.(type) {
+		case *ast.SelectorExpr:
+			recv = x.Sel.Name
+		case *ast.Ident:
+			recv = x.Name
+		}
+		return recv, sel.Sel.Name
+	}
+	isSubmit := func(c *ast.CallExpr) bool {
+		recv, name := selName(c)
+		if name != "Submit" {
+			return false
+		}
+		if recv == "ApprovalRepo" {
+			return true
+		}
+		for _, a := range c.Args {
+			if cl, ok := a.(*ast.CompositeLit); ok {
+				if sel, ok := cl.Type.(*ast.SelectorExpr); ok && sel.Sel.Name == "SubmitParams" {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	calls := func(name string) func(*ast.CallExpr) bool {
+		return func(c *ast.CallExpr) bool { _, n := selName(c); return n == name }
+	}
+
+	submitters := map[string]token.Pos{}
+	approveCallers := map[string]token.Pos{}
+	for _, f := range funcs {
+		if p := firstCall(f.body, isSubmit); p != token.NoPos {
+			submitters[f.name] = p
+		}
+		if p := firstCall(f.body, calls("approveStageAs")); p != token.NoPos {
+			approveCallers[f.name] = p
+		}
+	}
+
+	wantSubmitters := []string{"HandleApprovalCommand", "approveStageAs"}
+	var got []string
+	for n := range submitters {
+		got = append(got, n)
+	}
+	sort.Strings(got)
+	if strings.Join(got, ",") != strings.Join(wantSubmitters, ",") {
+		t.Fatalf("functions recording an approval = %v, want exactly %v: a new approval channel must call the #5392 exclusivity classifier (planDecompositionSplitExclusivity) before Submit, then be added here", got, wantSubmitters)
+	}
+
+	byName := map[string]*ast.BlockStmt{}
+	for _, f := range funcs {
+		byName[f.name] = f.body
+	}
+	if gate := firstCall(byName["HandleApprovalCommand"], calls("planDecompositionSplitExclusivity")); gate == token.NoPos || gate > submitters["HandleApprovalCommand"] {
+		t.Errorf("HandleApprovalCommand must call planDecompositionSplitExclusivity before ApprovalRepo.Submit (gate at %v, submit at %v)",
+			fset.Position(gate), fset.Position(submitters["HandleApprovalCommand"]))
+	}
+
+	// Every approveStageAs caller is a known channel with its gate before the call.
+	channelGate := map[string]string{
+		"handleSubmitApproval": "checkPlanDecompositionSplitExclusive",
+		"AutoDriveRunGate":     "planExclusivityAutoDriveHold",
+	}
+	for caller, callPos := range approveCallers {
+		gateName, known := channelGate[caller]
+		if !known {
+			t.Errorf("%s calls approveStageAs but is not a known approval channel: gate it on the #5392 exclusivity classifier before the call, then add it to channelGate", caller)
+			continue
+		}
+		if gate := firstCall(byName[caller], calls(gateName)); gate == token.NoPos || gate > callPos {
+			t.Errorf("%s must call %s before approveStageAs (gate at %v, approve at %v)",
+				caller, gateName, fset.Position(gate), fset.Position(callPos))
+		}
+	}
+	for caller := range channelGate {
+		if _, ok := approveCallers[caller]; !ok {
+			t.Errorf("expected %s to call approveStageAs; the channel enumeration is stale", caller)
+		}
 	}
 }
