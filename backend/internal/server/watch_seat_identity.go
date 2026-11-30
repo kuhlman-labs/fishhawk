@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -115,7 +116,7 @@ func (s *Server) resolveWatchSeat(w http.ResponseWriter, r *http.Request, id Ide
 	}
 	if outside := watchseat.OutsideProfile(stored); len(outside) > 0 {
 		s.refuseWatch(w, r, id, nil, http.StatusUnauthorized, "watch_seat_overscoped",
-			"this watch token is stored with scopes outside the watch profile (read:runs, read:audit) and is refused; retire the seat and attach again",
+			"this watch token is stored with scopes outside the watch profile ("+strings.Join(watchseat.Scopes(), ", ")+") and is refused; retire the seat and attach again",
 			map[string]any{"outside_profile": outside})
 		return Identity{}, nil, false
 	}
@@ -229,8 +230,10 @@ func (s *Server) fenceWatchSeat(w http.ResponseWriter, r *http.Request, id Ident
 		return id, true
 	case watchseat.BindingTransport, watchseat.BindingPayload:
 		// Transport: each /mcp tool call is fenced by the tool table and its
-		// REST dial-back by this table. Payload: only pending entries carry it
-		// today; one flips live only with its handler-side repository check.
+		// REST dial-back by this table. Payload: the handler binds the target.
+		// The live payload entries are the crew-message send
+		// (authorizeWatchSend) and read-one (authorizeCrewRead's watch arm);
+		// every other payload entry is pending until its handler check ships.
 		return id, true
 	default:
 		s.refuseWatch(w, r, id, seat, http.StatusForbidden, "watch_route_forbidden",
