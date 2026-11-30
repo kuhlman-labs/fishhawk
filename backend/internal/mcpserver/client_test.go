@@ -26,6 +26,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concern"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concurrency"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/decisionindex"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/hostdispatcher"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mcptoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/precedent"
@@ -5161,6 +5162,94 @@ func TestHostDispatchStage_AdmittedConcurrencyDecoded(t *testing.T) {
 				t.Errorf("Concurrency = %+v, want %+v", res.Concurrency, tc.want)
 			}
 		})
+	}
+}
+
+// TestHostDispatchStage_CapacityWarningDecoded (#5615, ADR-094 A5): the
+// marker's capacity_warning decodes from a literal server-shaped body on the
+// 200 and on the queued 409's details; an answer without one leaves it nil.
+func TestHostDispatchStage_CapacityWarningDecoded(t *testing.T) {
+	serve := func(t *testing.T, status int, body string) (*HostDispatchResult, error) {
+		t.Helper()
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+		}))
+		defer ts.Close()
+		return newAPIClient(config{backendURL: ts.URL}).HostDispatchStage(context.Background(), uuid.New(), uuid.New())
+	}
+	want := &hostCapacityWarning{RequestCapacity: 2, GoverningCapacity: 3, Source: "default"}
+	t.Run("200 present", func(t *testing.T) {
+		res, err := serve(t, http.StatusOK, `{"transitioned":true,"stage_state":"dispatched","concurrency":{"group":"host:h1:capacity","limit":3},`+
+			`"capacity_warning":{"request_capacity":2,"governing_capacity":3,"source":"default"}}`)
+		if err != nil {
+			t.Fatalf("HostDispatchStage: %v", err)
+		}
+		if !reflect.DeepEqual(res.CapacityWarning, want) {
+			t.Errorf("CapacityWarning = %+v, want %+v", res.CapacityWarning, want)
+		}
+	})
+	t.Run("200 absent", func(t *testing.T) {
+		res, err := serve(t, http.StatusOK, `{"transitioned":true,"stage_state":"dispatched","concurrency":{"group":"host:h1:capacity","limit":3}}`)
+		if err != nil {
+			t.Fatalf("HostDispatchStage: %v", err)
+		}
+		if res.CapacityWarning != nil {
+			t.Errorf("CapacityWarning = %+v, want nil", res.CapacityWarning)
+		}
+	})
+	t.Run("queued 409 present", func(t *testing.T) {
+		_, err := serve(t, http.StatusConflict, `{"error":{"code":"concurrency_slot_queued","message":"queued","details":{"group":"host:h1:capacity","limit":3,"position":1,`+
+			`"capacity_warning":{"request_capacity":2,"governing_capacity":3,"source":"default"}}}}`)
+		q, ok := asConcurrencySlotQueued(err)
+		if !ok {
+			t.Fatalf("asConcurrencySlotQueued(%v) = false", err)
+		}
+		if !reflect.DeepEqual(q.CapacityWarning, want) {
+			t.Errorf("queued CapacityWarning = %+v, want %+v", q.CapacityWarning, want)
+		}
+	})
+	t.Run("queued 409 absent", func(t *testing.T) {
+		_, err := serve(t, http.StatusConflict, `{"error":{"code":"concurrency_slot_queued","message":"queued","details":{"group":"host:h1:capacity","limit":3,"position":1}}}`)
+		q, ok := asConcurrencySlotQueued(err)
+		if !ok {
+			t.Fatalf("asConcurrencySlotQueued(%v) = false", err)
+		}
+		if q.CapacityWarning != nil {
+			t.Errorf("queued CapacityWarning = %+v, want nil", q.CapacityWarning)
+		}
+	})
+}
+
+// TestAppendCapacityWarning: nil is a no-op; a warning appends one bounded
+// line naming both values, the source, the host group and the remedy. The
+// server's source passes through hostdispatcher.BoundText (E5).
+func TestAppendCapacityWarning(t *testing.T) {
+	base := []string{"earlier"}
+	if got := appendCapacityWarning(base, nil, "h1"); !reflect.DeepEqual(got, base) {
+		t.Errorf("appendCapacityWarning(nil) = %v, want %v unchanged", got, base)
+	}
+	got := appendCapacityWarning(base, &hostCapacityWarning{RequestCapacity: 2, GoverningCapacity: 3, Source: "default"}, "h1")
+	if len(got) != 2 || got[0] != "earlier" {
+		t.Fatalf("appendCapacityWarning = %v, want one appended line", got)
+	}
+	for _, want := range []string{
+		"capacity_warning", "sent capacity 2 via FISHHAWK_HOST_CAPACITY", "host:h1:capacity against 3",
+		"source default", "ADR-094 A5", "unset FISHHAWK_HOST_CAPACITY here or set it to 3",
+		"fishhawk_doctor's host_capacity rung",
+	} {
+		if !strings.Contains(got[1], want) {
+			t.Errorf("note missing %q: %s", want, got[1])
+		}
+	}
+	if n := (&hostCapacityWarning{RequestCapacity: 2, GoverningCapacity: 3, Source: "x"}).note(""); !strings.Contains(n, "host:"+unknownHostLabel+":capacity") {
+		t.Errorf("empty host note = %s, want the unknown host", n)
+	}
+	hostile := &hostCapacityWarning{RequestCapacity: 2, GoverningCapacity: 3, Source: "evil\x1b[2J\n" + strings.Repeat("s", 2*hostdispatcher.MaxTextLen)}
+	n := hostile.note("h1")
+	if strings.ContainsAny(n, "\x1b\n") || strings.Contains(n, strings.Repeat("s", hostdispatcher.MaxTextLen+1)) ||
+		!strings.Contains(n, "(source "+hostdispatcher.BoundText(hostile.Source)+", ADR-094 A5)") {
+		t.Errorf("hostile note = %q, want the source in its BoundText form (no control rune, <= %d bytes)", n, hostdispatcher.MaxTextLen)
 	}
 }
 

@@ -1,0 +1,17 @@
+id: scenario:issue-5615/governing-read-refuses-run-bound-token
+statement: |-
+    Credential: mint a run-bound fhm_ token ON THE PREVIEW: POST /v0/dev/fixtures, then the signing-key and /v0/dev/sign steps, then POST /v0/runs/{run}/mcp-token, as acceptance/scenarios/issue-5592/dotenv-host-settings-reach-doctor.yaml does.
+
+    GET /v0/host-dispatchers/{host}/capacity on the preview with that fhm_ bearer returns 403 with error code run_token_forbidden and no governing-limits body. It does not return 401.
+verify_hint: 'HTTP: the same GET with the acceptance agent''s own run-bound fhm_ bearer returns 403 run_token_forbidden.'
+steps: 'POST http://localhost:8090/v0/dev/fixtures {"scenario":"plan-gate-parked"} -> run c0c76de2-f265-4c57-a733-7944d66dbf83; POST /v0/runs/{run}/signing-key {}; POST /v0/dev/sign body ''{}'' with X-Fishhawk-Dev-Private-Key; POST /v0/runs/{run}/mcp-token body ''{}'' with X-Fishhawk-Signature -> fhm_ token. GET /v0/host-dispatchers/acceptance-probe-host/capacity (and bad%20host) with Authorization: Bearer <fhm_>.'
+assertions:
+    expected: 403 run_token_forbidden, no governing-limits body, not 401
+    observed_at_record: 403 {"error":{"code":"run_token_forbidden","message":"a run-bound agent token may not read a host's governing limits; they describe other runs' admission"}}; no governing body; not 401.
+    repro_handle: 'curl -s -H ''Authorization: Bearer <fhm_>'' http://localhost:8090/v0/host-dispatchers/acceptance-probe-host/capacity'
+origin:
+    issue: 5615
+    pr: 5775
+    run_id: 8f8e2c06-fabf-442e-b234-920e379a6c8c
+    head_sha: 17cd687546c255cf1f4f47ed86f2ffba0c642bb7
+    recorded_at: 2026-11-30T05:49:15Z

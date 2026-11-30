@@ -18,6 +18,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaign"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concurrency"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/dispatcherheartbeat"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
 )
@@ -320,6 +321,19 @@ type hostLimits struct {
 	implementLimit int
 }
 
+// hostLimitsRead is what readHostLimits read on the way to a hostLimits:
+// configured reports a wired heartbeat repository; rec and found are the
+// exact (account, host) row; fresh is hostDispatcherRecordFresh on it; err is
+// the read's error (read as no fresh row). GET
+// /v0/host-dispatchers/{host}/capacity reports from it (#5615).
+type hostLimitsRead struct {
+	configured bool
+	rec        dispatcherheartbeat.Record
+	found      bool
+	fresh      bool
+	err        error
+}
+
 // resolveHostLimits resolves the host's governing admission limits ONCE per
 // marker request, before Admit (ADR-094 Amendment A5 item 2). Capacity is the
 // first of:
@@ -342,30 +356,43 @@ type hostLimits struct {
 // while the read fails. Holders admitted earlier keep holding whatever the
 // value becomes (the store is unchanged).
 func (s *Server) resolveHostLimits(ctx context.Context, runRow *run.Run, host string) hostLimits {
+	limits, read := s.readHostLimits(ctx, runRow.AccountID, host)
+	if read.err != nil {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
+			"host dispatch: heartbeat declaration read failed; host limits fall back to the fishhawkd default",
+			slog.String("run_id", runRow.ID.String()), slog.String("host", host), slog.String("error", read.err.Error()))
+	}
+	return limits
+}
+
+// readHostLimits is resolveHostLimits' ladder keyed on accountID, with what
+// it read: the marker passes the run's account, GET
+// /v0/host-dispatchers/{host}/capacity the caller's (#5615). It never logs;
+// the caller decides what a read error means.
+func (s *Server) readHostLimits(ctx context.Context, accountID, host string) (hostLimits, hostLimitsRead) {
 	var out hostLimits
+	var read hostLimitsRead
 	if repo := s.cfg.HostDispatcherHeartbeatRepo; repo != nil {
-		rec, found, err := repo.Get(ctx, runRow.AccountID, host)
-		switch {
-		case err != nil:
-			s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
-				"host dispatch: heartbeat declaration read failed; host limits fall back to the fishhawkd default",
-				slog.String("run_id", runRow.ID.String()), slog.String("host", host), slog.String("error", err.Error()))
-		case found && hostDispatcherRecordFresh(rec, s.nowFunc()):
+		read.configured = true
+		rec, found, err := repo.Get(ctx, accountID, host)
+		read.rec, read.found, read.err = rec, found, err
+		read.fresh = err == nil && found && hostDispatcherRecordFresh(rec, s.nowFunc())
+		if read.fresh {
 			if v := rec.Heartbeat.HostImplementLimit; validHostLimit(v) {
 				out.implementLimit = *v
 			}
 			if v := rec.Heartbeat.HostCapacity; validHostLimit(v) {
 				out.capacity, out.source = *v, hostCapacitySourceDeclaration
-				return out
+				return out, read
 			}
 		}
 	}
 	if d := s.cfg.DefaultHostCapacity; d >= 1 && d <= concurrency.MaxLimit {
 		out.capacity, out.source = d, hostCapacitySourceFishhawkdDefault
-		return out
+		return out, read
 	}
 	out.capacity, out.source = concurrency.DefaultHostCapacity, hostCapacitySourceDefault
-	return out
+	return out, read
 }
 
 // validHostLimit reports whether a declared limit is present and within the

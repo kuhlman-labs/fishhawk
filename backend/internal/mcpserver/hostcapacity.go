@@ -9,11 +9,15 @@ import (
 	"sync"
 )
 
-// hostCapacityEnv sizes the host capacity group (ADR-094 D4, #4241): every
+// hostCapacityEnv is this process's host capacity (ADR-094 D4, #4241): every
 // host-dispatched agent stage holds one slot of host:<label>:capacity. When it
 // is set, this process sends its value as the host-dispatch marker's
-// {"capacity"} on every request; when it is unset, nothing is sent and the
-// server uses its default.
+// {"capacity"} on every request; when it is unset, nothing is sent. Since
+// ADR-094 A5 the server only validates a sent value (a differing one earns a
+// capacity_warning) and governs from the host dispatcher's fresh heartbeat
+// declaration, else fishhawkd's --default-host-capacity, else 3, so on the
+// marker the variable sizes nothing. The host dispatcher's heartbeat DECLARES
+// it (resolveHostDeclaration), which is what governs.
 const hostCapacityEnv = "FISHHAWK_HOST_CAPACITY"
 
 // Host-capacity sources, as fishhawk_doctor's host_capacity rung reports them.
@@ -39,9 +43,11 @@ const (
 var errInvalidHostCapacity = errors.New("invalid host capacity")
 
 // hostCapacityResolution is this process's host capacity and where it came
-// from. Capacity is the value the server admits against: the env value for
-// source env, the server default for source default, and 0 for source
-// invalid. Raw is the env value as set (source env and invalid only).
+// from. Capacity is this process's own value, NOT what the server admits
+// against since ADR-094 A5 (fishhawk_doctor reads that governing value from
+// the server): the env value for source env, the retained local default for
+// source default (nothing is sent), and 0 for source invalid. Raw is the env
+// value as set (source env and invalid only).
 type hostCapacityResolution struct {
 	Capacity int
 	Source   string

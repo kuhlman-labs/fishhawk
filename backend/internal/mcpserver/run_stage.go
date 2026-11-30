@@ -720,11 +720,16 @@ func (r *runResolver) runStage(ctx context.Context, req *mcp.CallToolRequest, in
 	// implement, acceptance and review stages alike.
 	hdRes, hderr := r.api.HostDispatchStage(ctx, runUUID, stageUUID)
 	if q, queued := asConcurrencySlotQueued(hderr); queued {
+		// A queued 409 can carry the marker's capacity_warning (ADR-094 A5).
+		warnings = appendCapacityWarning(warnings, q.CapacityWarning, r.api.capacityWarningHost())
 		return r.queueRunStageForSlot(in, resolvedStage, runUUID, stageUUID, repo, baseBranch, pushAndOpenPR, forgeTarget, q, warnings)
 	}
 	if hderr != nil {
 		return nil, RunStageOutput{}, fmt.Errorf(
 			"host-dispatch marker for stage %s failed; NOT spawning (fail-closed): %w", resolvedStageID, hderr)
+	}
+	if hdRes != nil {
+		warnings = appendCapacityWarning(warnings, hdRes.CapacityWarning, r.api.capacityWarningHost())
 	}
 	if liveWaiterOwnsSpawn(hdRes, stageUUID, waiterMark) {
 		warnings = append(warnings, liveWaiterHeldNote("fishhawk_run_stage"))

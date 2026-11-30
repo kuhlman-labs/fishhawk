@@ -1,0 +1,14 @@
+id: scenario:issue-5615/governing-read-refuses-anonymous
+statement: GET /v0/host-dispatchers/{host}/capacity without a credential returns 401 with error code authentication_required and no governing-limits body.
+verify_hint: 'HTTP: the same GET with no Authorization header returns 401 authentication_required.'
+steps: GET http://localhost:8090/v0/host-dispatchers/acceptance-probe-host/capacity with no Authorization header; repeated for /v0/host-dispatchers/bad%20host/capacity and with a bogus 'Bearer fhk_notarealtoken'.
+assertions:
+    expected: 401 authentication_required with no governing-limits body
+    observed_at_record: 401 {"error":{"code":"authentication_required","message":"an authenticated token is required"}} on all three; no groups/host_label body.
+    repro_handle: curl -s -w '%{http_code}' http://localhost:8090/v0/host-dispatchers/acceptance-probe-host/capacity
+origin:
+    issue: 5615
+    pr: 5775
+    run_id: 8f8e2c06-fabf-442e-b234-920e379a6c8c
+    head_sha: 17cd687546c255cf1f4f47ed86f2ffba0c642bb7
+    recorded_at: 2026-11-30T05:49:15Z

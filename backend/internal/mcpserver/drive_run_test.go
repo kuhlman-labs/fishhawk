@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -118,6 +119,10 @@ type driveFakeBackend struct {
 	// counts the 409 answers.
 	hostDispatchQueued  bool
 	hostDispatchQueuedN int
+	// hostDispatchCapacityWarning, when non-nil, rides every marker answer
+	// as capacity_warning: on the 200 and in the queued 409's details
+	// (#5615, ADR-094 A5).
+	hostDispatchCapacityWarning *hostCapacityWarning
 	// reapFailures records every POST .../reap-failure body (the slot
 	// waiter's release after a failed prepare or spawn).
 	reapFailures []reapFailureRequest
@@ -278,6 +283,13 @@ func (f *driveFakeBackend) handler() http.HandlerFunc {
 			if f.hostDispatchQueued {
 				f.hostDispatchQueuedN++
 				w.WriteHeader(http.StatusConflict)
+				if f.hostDispatchCapacityWarning != nil {
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{
+						"code": concurrencySlotQueuedCode, "message": "queued",
+						"details": map[string]any{"group": "local-implement:h1", "limit": 1, "position": 1, "holders": []any{}, "capacity_warning": f.hostDispatchCapacityWarning},
+					}})
+					return
+				}
 				_, _ = w.Write([]byte(slotQueuedBody))
 				return
 			}
@@ -304,7 +316,7 @@ func (f *driveFakeBackend) handler() http.HandlerFunc {
 				}
 				state = f.stages[i].State
 			}
-			_ = json.NewEncoder(w).Encode(HostDispatchResult{Transitioned: transitioned, StageState: state, BaseBranch: f.hostDispatchBaseBranch})
+			_ = json.NewEncoder(w).Encode(HostDispatchResult{Transitioned: transitioned, StageState: state, BaseBranch: f.hostDispatchBaseBranch, CapacityWarning: f.hostDispatchCapacityWarning})
 
 		case r.Method == http.MethodPost && strings.HasSuffix(path, "/reap-failure"):
 			f.mu.Lock()
@@ -6600,4 +6612,83 @@ func TestDriveRun_DependentChild_QueuedSpawnsOnAdmittingBaseBranch(t *testing.T)
 		t.Fatalf("spawns = %d, want exactly one on admission through the drive's spawn closure", len(got))
 	}
 	assertSpawnedOnMarkerBase(t, got[0], "main")
+}
+
+// --- the marker's capacity_warning (#5615, ADR-094 A5) ----------------------
+
+// TestDriveRun_SurfacesCapacityWarning_Immediate: an immediate admission
+// whose 200 carries capacity_warning surfaces it in the drive's warnings,
+// prefixed with the stage record name; a warning-free 200 adds nothing.
+func TestDriveRun_SurfacesCapacityWarning_Immediate(t *testing.T) {
+	for _, withWarning := range []bool{true, false} {
+		t.Run("warning="+strconv.FormatBool(withWarning), func(t *testing.T) {
+			f := gitlabParkedImplementFake("")
+			f.forge, f.forgeBaseURL = "", ""
+			f.defaultBranch, f.defaultBranchUnresolvedReason = "main", ""
+			if withWarning {
+				f.hostDispatchCapacityWarning = &hostCapacityWarning{RequestCapacity: 2, GoverningCapacity: 3, Source: "default"}
+			}
+			rec := &spawnRecorder{}
+			r, srv := newDriveResolver(t, f, rec)
+			defer srv.Close()
+			r.api.hostLabel = fixedHostLabel("h1")
+			r.driveMaxWallclock = 5 * time.Second
+
+			_, out, err := r.driveRun(context.Background(), nil, DriveRunInput{RunID: f.runID.String(), GitHubRepo: "x/y"})
+			if err != nil {
+				t.Fatalf("driveRun: %v", err)
+			}
+			if rec.argvFor("implement") == nil {
+				t.Fatalf("no implement spawn recorded; spawned %v", rec.list())
+			}
+			joined := strings.Join(out.Warnings, "\n")
+			if got := strings.Contains(joined, "implement: capacity_warning: "+capacityWarningWant); got != withWarning {
+				t.Errorf("warnings carry the stage-prefixed capacity_warning = %v, want %v: %q", got, withWarning, out.Warnings)
+			}
+			if !withWarning && strings.Contains(joined, "capacity_warning") {
+				t.Errorf("warning-free answer added a capacity_warning line: %q", out.Warnings)
+			}
+		})
+	}
+}
+
+// TestDriveRun_SurfacesCapacityWarning_Queued: a queued 409 whose details
+// carry capacity_warning surfaces it in the drive's warnings on the
+// awaiting_concurrency_slot stop; a warning-free 409 adds nothing.
+func TestDriveRun_SurfacesCapacityWarning_Queued(t *testing.T) {
+	for _, withWarning := range []bool{true, false} {
+		t.Run("warning="+strconv.FormatBool(withWarning), func(t *testing.T) {
+			f := newDriveFake("running", []Stage{
+				stg(drivePlanID, "plan", "succeeded", 0),
+				stg(driveImplID, "implement", "awaiting_host_dispatch", 1),
+			})
+			f.hostDispatchQueued = true
+			if withWarning {
+				f.hostDispatchCapacityWarning = &hostCapacityWarning{RequestCapacity: 2, GoverningCapacity: 3, Source: "default"}
+			}
+			f.setOnGate(func(f *driveFakeBackend) AutoDriveOutcome { return AutoDriveOutcome{Note: "observe-only"} })
+			r, srv := newDriveResolver(t, f, &spawnRecorder{})
+			t.Cleanup(srv.Close)
+			r.api.hostLabel = fixedHostLabel("h1")
+			saved := startSlotWaiter
+			startSlotWaiter = func(slotWaiterSpec) (string, <-chan struct{}) { return slotWaiterAlreadyWaiting, nil }
+			t.Cleanup(func() { startSlotWaiter = saved })
+			r.driveMaxWallclock = 5 * time.Second
+
+			_, out, err := r.driveRun(context.Background(), nil, DriveRunInput{RunID: f.runID.String(), WorkingDir: t.TempDir(), GitHubRepo: "x/y"})
+			if err != nil {
+				t.Fatalf("driveRun: %v", err)
+			}
+			if out.StoppedReason != stoppedAwaitingConcurrencySlot {
+				t.Fatalf("stopped_reason = %q, want awaiting_concurrency_slot; warnings=%v", out.StoppedReason, out.Warnings)
+			}
+			joined := strings.Join(out.Warnings, "\n")
+			if got := strings.Contains(joined, "implement: capacity_warning: "+capacityWarningWant); got != withWarning {
+				t.Errorf("warnings carry the stage-prefixed capacity_warning = %v, want %v: %q", got, withWarning, out.Warnings)
+			}
+			if !withWarning && strings.Contains(joined, "capacity_warning") {
+				t.Errorf("warning-free answer added a capacity_warning line: %q", out.Warnings)
+			}
+		})
+	}
 }
