@@ -28,6 +28,22 @@ const DefaultLoopThreshold = 8
 // control rather than its removal.
 const DefaultWaitPollThreshold = 60
 
+// DefaultAmendmentWaitPollLimit bounds the CONSECUTIVE sanctioned
+// scope-amendment wait-polls (GET .../scope-amendments?wait=30) an agent may
+// issue before the adapter stops it with ErrAmendmentWaitExpired (#5412). The
+// loop detector exempts that poll entirely (#1273), so without this bound an
+// agent awaiting an undecided amendment polls until the stage budget runs out.
+//
+// Derivation: the backend's amendment poll window (AmendmentPollWindowSeconds,
+// 900 s) divided by the prompt-mandated ?wait=30 hold per poll is 30 polls.
+// The bound trips on the 31st consecutive poll, after the agent has had the
+// whole window. It counts POLLS, not time: a shorter ?wait or a poll the
+// server answers at once reaches 31 sooner. Any other non-empty tool call in
+// between resets the count, because an agent doing real work while it waits
+// is progressing; the implement-stage budget (ADR-025) stays the time
+// backstop.
+const DefaultAmendmentWaitPollLimit = 30
+
 // LoopDetector flags a no-progress / duplicate-action loop by watching the
 // stream of tool-call signatures an agent emits during a single stage
 // invocation. It trips when the SAME signature recurs in an unbroken

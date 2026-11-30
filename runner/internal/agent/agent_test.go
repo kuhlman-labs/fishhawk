@@ -218,11 +218,38 @@ func TestErrors_AreDistinct(t *testing.T) {
 		{ErrSessionResumeFailed, ErrPromptTooLarge},
 		{ErrAgentFailed, ErrSessionResumeFailed},
 		{ErrAgentQuotaUnavailable, ErrSessionResumeFailed},
+		{ErrAmendmentWaitExpired, ErrAgentFailed},
+		{ErrAgentFailed, ErrAmendmentWaitExpired},
+		{ErrAmendmentWaitExpired, ErrLoopDetected},
+		{ErrLoopDetected, ErrAmendmentWaitExpired},
+		{ErrAmendmentWaitExpired, ErrTimeout},
+		{ErrAmendmentWaitExpired, ErrBudgetExceeded},
 	}
 	for _, p := range pairs {
 		if errors.Is(p.a, p.b) {
 			t.Errorf("errors.Is(%v, %v) = true, want false", p.a, p.b)
 		}
+	}
+}
+
+// TestErrAmendmentWaitExpired_IsPeerNotWrapper pins that the #5412 bound
+// sentinel is a PEER of ErrAgentFailed in both directions. If it wrapped
+// ErrAgentFailed the runner's classifyErr would label it agent_failed and the
+// category-A paths keyed off that sentinel would claim a pass the runner must
+// park or fail category C.
+func TestErrAmendmentWaitExpired_IsPeerNotWrapper(t *testing.T) {
+	if errors.Is(ErrAmendmentWaitExpired, ErrAgentFailed) {
+		t.Error("errors.Is(ErrAmendmentWaitExpired, ErrAgentFailed) = true, want false (peer, not wrapper)")
+	}
+	if errors.Is(ErrAgentFailed, ErrAmendmentWaitExpired) {
+		t.Error("errors.Is(ErrAgentFailed, ErrAmendmentWaitExpired) = true, want false")
+	}
+	wrapped := fmt.Errorf("claudecode: %w", ErrAmendmentWaitExpired)
+	if !errors.Is(wrapped, ErrAmendmentWaitExpired) {
+		t.Error("wrapped ErrAmendmentWaitExpired not recognized by errors.Is")
+	}
+	if errors.Is(wrapped, ErrAgentFailed) || errors.Is(wrapped, ErrLoopDetected) {
+		t.Error("wrapped ErrAmendmentWaitExpired matched ErrAgentFailed or ErrLoopDetected, want false")
 	}
 }
 

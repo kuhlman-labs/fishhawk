@@ -67,6 +67,17 @@ The CLI runs in its own process group (`Setpgid`), and `cmd.Cancel` (the deadlin
 
 Tests: `TestInvoke_ResultSuccessThenHang_GraceKillSettlesOnResult`, `TestInvoke_ResultSuccessThenHang_DeadlineSettlesOnResult`, `TestInvoke_ResultSuccessIsErrorThenHang_StaysTimeout`, `TestInvoke_ResultSuccessThenHang_KillsProcessGroup`, `TestInvoke_ResultSuccessThenSelfExit1_TakesWaitErrArm`, `TestInvoke_BudgetKill_KillsProcessGroup`, `TestIsTerminalSuccess`.
 
+## Sanctioned scope-amendment wait-poll bound ([#5412](https://github.com/kuhlman-labs/fishhawk/issues/5412))
+
+The loop detector skips the prompt-mandated `Bash curl .../scope-amendments?wait=30` long-poll (`isSanctionedWaitPoll`, #1273), so that poll is never a category-A `loop_detected`. That skip is now BOUNDED: the scan loop counts CONSECUTIVE sanctioned polls, and when the count exceeds `Invoker.AmendmentWaitPollLimit` (zero or negative means `agent.DefaultAmendmentWaitPollLimit`, 30) it appends one `amendment_wait_expired` event `{count, limit, run_id, stage}`, kills the process tree and breaks the scan exactly like the loop and budget kills. The limit is derived from the backend's 900 s amendment poll window divided by the 30 s `?wait` hold, and the bound trips on poll 31, so 30 polls (the agent's whole window) still pass.
+
+- **Reset rule.** Any other non-empty tool-call signature resets the count to zero: an agent doing real work between polls is progressing. A sanctioned poll still never feeds the loop detector, so the #1273 property is unchanged (`TestInvoke_NoLoopOnSanctionedWaitPoll` sits on exactly 30 polls and stays green at the `>` boundary).
+- **It counts polls, not time.** A shorter `?wait`, or a poll the server answers at once, reaches 31 sooner. The implement-stage budget (ADR-025) stays the time backstop.
+- **Terminal outcome.** `agent.ErrAmendmentWaitExpired`, a peer sentinel that does not wrap `agent.ErrAgentFailed`, with `Result.FailureCategory` left EMPTY and outcome `amendment_wait_expired`. It is not retried. The empty category keeps the runner's ADR-023 self-retry (category A or C) from firing; the runner then parks the stage for the pending amendment or stamps category C itself (see `runner/cmd/fishhawk-runner/README.md`, "Amendment-pending park").
+- Only this adapter is bounded; the codex adapter's bound is follow-up [#5785](https://github.com/kuhlman-labs/fishhawk/issues/5785).
+
+Tests: `TestInvoke_SanctionedAmendmentWaitPoll_BoundEndsWait` (31 polls, then 50 lines and a success result the bound must never reach), `_CompliantAgentNotStopped` (exactly 30), `_InterleavedWorkResets` (20 + Read + 20) and `TestInvoke_AmendmentWaitPollLimit_Seam`.
+
 ## Out-of-tree write detection (#611)
 
 `claudecode.go` surfaces (does not block) agent writes outside the working tree.
