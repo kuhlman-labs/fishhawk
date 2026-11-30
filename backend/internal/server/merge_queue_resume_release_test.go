@@ -180,6 +180,7 @@ func mqrrUnapprovedYield(t *testing.T) (*mqmWorld, *mcqRun, *mcqRun) {
 // (yieldMergeQueueEntry never reads the claim), so the absent-claim
 // assertion goes RED.
 func TestMergeQueueResumeRelease_UnapprovedFoldWaitsThenYieldsUnclaimed(t *testing.T) {
+	t.Parallel()
 	mqrrUnapprovedYield(t)
 }
 
@@ -188,6 +189,7 @@ func TestMergeQueueResumeRelease_UnapprovedFoldWaitsThenYieldsUnclaimed(t *testi
 // pre-yield refusal sees the claim and holds merge_already_dispatched with
 // no marker, RED.
 func TestMergeQueueResumeRelease_RedChecksYield(t *testing.T) {
+	t.Parallel()
 	w, a, b := mqrrSeed(t, mcvUndelegatedSpecYAML, mqrAged)
 	w.mqmRequireCI(a)
 	w.gh.set(func() { w.gh.checks["h1"] = mqmRedCI })
@@ -205,6 +207,7 @@ func TestMergeQueueResumeRelease_RedChecksYield(t *testing.T) {
 // with no claim standing and yields. CF-RELEASE: each row holds
 // merge_already_dispatched instead, RED per row.
 func TestMergeQueueResumeRelease_OtherExpiriesYield(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		spec   string
@@ -280,6 +283,7 @@ func TestMergeQueueResumeRelease_OtherExpiriesYield(t *testing.T) {
 // yields, but withdrawIntentTx finds the claim and answers 409
 // merge_dispatch_claimed, RED.
 func TestMergeQueueResumeRelease_WithdrawIntentSucceeds(t *testing.T) {
+	t.Parallel()
 	w, a, _ := mqrrUnapprovedYield(t)
 	rec := mqwWithdraw(w.srv, a.id.String(), mqwBody("operator withdraw after the A2 release"), &promoteOperator)
 	if resp := decodeMQWithdraw(t, rec); !resp.Withdrawn {
@@ -297,6 +301,7 @@ func TestMergeQueueResumeRelease_WithdrawIntentSucceeds(t *testing.T) {
 // still stands, RED. Mutation B (the helper's append and DELETE swapped): at
 // the DELETE the settled row is absent, RED.
 func TestMergeQueueResumeRelease_Order(t *testing.T) {
+	t.Parallel()
 	w, a, _ := mqrrSeed(t, mcvUndelegatedSpecYAML, mqrAged)
 	w.mqrRestart()
 	var (
@@ -346,6 +351,7 @@ func TestMergeQueueResumeRelease_Order(t *testing.T) {
 // unrecordedReason → the hold reason differs, RED. Mutation (redecide row):
 // ignore record's false → the claim is released with the row absent, RED.
 func TestMergeQueueResumeRelease_AppendFailuresHoldUnrecorded(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		fail    string
 		resumed int
@@ -381,6 +387,7 @@ func TestMergeQueueResumeRelease_AppendFailuresHoldUnrecorded(t *testing.T) {
 // no_dispatch_claim. Mutation: ignore the DELETE error in the helper → the
 // arm proceeds and the phase moves to passed, RED.
 func TestMergeQueueResumeRelease_DeleteFailureHoldsAndReJudges(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		queue    func(w *mqmWorld, a *mcqRun) mergequeue.Store
@@ -427,6 +434,7 @@ func TestMergeQueueResumeRelease_DeleteFailureHoldsAndReJudges(t *testing.T) {
 // no_dispatch_claim, back to passed, no second released row. Mutation:
 // remove the no-claim arm's SetPhase → the entry stays merging, RED.
 func TestMergeQueueResumeRelease_CrashBeforePhaseWriteTakesNoClaimArm(t *testing.T) {
+	t.Parallel()
 	w, a, _ := mqrrSeed(t, mcvUndelegatedSpecYAML, mqrAged)
 	w.mqrRestart()
 	w.srv.cfg.MergeQueue = mqrPhaseErrQueue{PostgresStore: w.store, phase: mergequeue.PhasePassed, err: errors.New("injected phase failure")}
@@ -452,6 +460,7 @@ func TestMergeQueueResumeRelease_CrashBeforePhaseWriteTakesNoClaimArm(t *testing
 // A2: a phase-write CAS conflict after the release holds entry_changed, not
 // redecide. Mutation: ignore the SetPhase error → redecide, RED.
 func TestMergeQueueResumeRelease_PhaseConflictHolds(t *testing.T) {
+	t.Parallel()
 	w, a, _ := mqrrSeed(t, mcvUndelegatedSpecYAML, mqrAged)
 	w.mqrRestart()
 	w.srv.cfg.MergeQueue = mqrPhaseErrQueue{PostgresStore: w.store, phase: mergequeue.PhasePassed, err: mergequeue.ErrStateConflict}
@@ -468,6 +477,7 @@ func TestMergeQueueResumeRelease_PhaseConflictHolds(t *testing.T) {
 // Mutation (`if false && !released`): the arm falls through to SetPhase and
 // the entry reads passed with the claim standing, RED.
 func TestMergeQueueResumeRelease_ClockLostOnReJudgeHolds(t *testing.T) {
+	t.Parallel()
 	w, a, _ := mqrrSeed(t, mcvUndelegatedSpecYAML, mqrAged)
 	seed := w.mqrClaim(a)
 	w.mqrRestart()
@@ -505,6 +515,7 @@ func TestMergeQueueResumeRelease_ClockLostOnReJudgeHolds(t *testing.T) {
 // (`claim.ClaimedAt.After(...)` for `!claim.ClaimedAt.Before(...)`): the
 // boundary claim counts as crash-left and is released, RED.
 func TestMergeQueueResumeRelease_ExactAgeBoundaryHolds(t *testing.T) {
+	t.Parallel()
 	if mergeOnPassForgeCallTimeout >= mergeQueueCrashLeftClaimMargin {
 		t.Fatalf("mergeOnPassForgeCallTimeout %s must stay under mergeQueueCrashLeftClaimMargin %s: the resume reads the PR before judging the claim's age",
 			mergeOnPassForgeCallTimeout, mergeQueueCrashLeftClaimMargin)
@@ -533,6 +544,7 @@ func TestMergeQueueResumeRelease_ExactAgeBoundaryHolds(t *testing.T) {
 // unchanged where it should stand), with its isolating mutation named on the
 // row.
 func TestMergeQueueResumeRelease_Exclusions(t *testing.T) {
+	t.Parallel()
 	type tcase struct {
 		name  string
 		age   string
@@ -656,6 +668,7 @@ func TestMergeQueueResumeRelease_Exclusions(t *testing.T) {
 // s.mergeInFlight.has(e.RunID)`): the resume releases during the in-flight
 // window, RED.
 func TestMergeQueueResumeRelease_InFlightRunSkipped(t *testing.T) {
+	t.Parallel()
 	w, a, _ := mqrrSeed(t, mcvUndelegatedSpecYAML, mqrAged)
 	seed := w.mqrClaim(a)
 	w.srv.mergeInFlight.mark(a.id)
@@ -677,6 +690,7 @@ func TestMergeQueueResumeRelease_InFlightRunSkipped(t *testing.T) {
 // added to the mergeQueueResumeLiveEntry call): the second resume takes the
 // no-claim arm and answers redecide, RED.
 func TestMergeQueueResumeRelease_SecondResumeHoldsEntryChanged(t *testing.T) {
+	t.Parallel()
 	w, a, _ := mqrrSeed(t, mcvUndelegatedSpecYAML, mqrAged)
 	w.mqrRestart()
 	stale := w.active(a)
@@ -695,6 +709,7 @@ func TestMergeQueueResumeRelease_SecondResumeHoldsEntryChanged(t *testing.T) {
 // merge_queue_merged rows. Mutation (mergeOnPassReconcileMergedStrict's
 // `!found` branch holds): with no claim the merged PR stays held, RED.
 func TestMergeQueueResumeRelease_LateMergeSettlesPRMergedNoPut(t *testing.T) {
+	t.Parallel()
 	w, a, _ := mqrrSeed(t, mcvUndelegatedSpecYAML, mqrAged)
 	w.mqrRestart()
 	requireOutcome(t, w.mqrrResume(a), mergeOnPassRedecide, mergeQueueResumeReasonOrphanedClaimOpen)
@@ -718,6 +733,7 @@ func TestMergeQueueResumeRelease_LateMergeSettlesPRMergedNoPut(t *testing.T) {
 // helper call answers false, "", ""): the decision holds
 // merge_already_dispatched with zero PUTs, RED.
 func TestMergeQueueResumeRelease_Step8BackstopOnYieldedPreA2Orphan(t *testing.T) {
+	t.Parallel()
 	w, a, _ := newYieldWorld(t)
 	ctx := context.Background()
 	if _, err := w.store.ClaimMergeDispatch(ctx, a.id, mergeDispatchPathQueue, "a1"); err != nil {
@@ -753,6 +769,7 @@ func TestMergeQueueResumeRelease_Step8BackstopOnYieldedPreA2Orphan(t *testing.T)
 // line. Mutation (`if false && lockErr != nil`): the lapse produces no line,
 // RED.
 func TestMergeQueueResumeRelease_LockLapseWarns(t *testing.T) {
+	t.Parallel()
 	const msg = "merge queue: the restart resume's merge-intent lock lapsed after its judgement ran; its writes stand"
 	for _, lapse := range []bool{true, false} {
 		name := "no lapse"

@@ -29,6 +29,7 @@ import (
 // interval·{1,2,4,8,16} (each due on exactly the tick that crosses it), then
 // every 16 ticks.
 func TestYieldReprobeDue_Table(t *testing.T) {
+	t.Parallel()
 	const i = time.Minute
 	for _, tc := range []struct {
 		age  time.Duration
@@ -59,6 +60,7 @@ func TestYieldReprobeDue_Table(t *testing.T) {
 // window (age − interval, age] never covers a multiple of 16 on that
 // odd-interval stride, and misses the restart row, RED.
 func TestYieldReprobeDue_OverrunStridePastTheCapBecomesDue(t *testing.T) {
+	t.Parallel()
 	const i = time.Minute
 	dueAt := time.Duration(-1)
 	for age := 19*i + 30*time.Second; age <= 19*i+30*time.Second+16*i; age += 2 * i {
@@ -84,6 +86,7 @@ func TestYieldReprobeDue_OverrunStridePastTheCapBecomesDue(t *testing.T) {
 // age it was serviced at; nothing younger than one interval is due; and past
 // the 16-interval cap only multiples of 16 intervals are points.
 func TestYieldReprobeDueAfter_Table(t *testing.T) {
+	t.Parallel()
 	const i = time.Minute
 	for _, tc := range []struct {
 		age, serviced time.Duration
@@ -110,6 +113,7 @@ func TestYieldReprobeDueAfter_Table(t *testing.T) {
 // younger; between serviced rows the lower seq first regardless of
 // yielded_at; equal seq by yielded_at, then by id.
 func TestYieldServicedBefore_Table(t *testing.T) {
+	t.Parallel()
 	t0 := time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)
 	mk := func(id string, ago time.Duration) mergequeue.Entry {
 		at := t0.Add(-ago)
@@ -197,6 +201,7 @@ WHERE state = 'held' AND yielded_at IS NOT NULL`, d.Microseconds())
 // assertion per mode. Each subtest yields A, ages it to 32 intervals (an hour
 // each) and sweeps once, which probes A and records its mark.
 func TestMergeQueueYieldSweep_ServicedMarks(t *testing.T) {
+	t.Parallel()
 	const interval = time.Hour
 	ctx := context.Background()
 	serviced := func(t *testing.T) (*mqmWorld, *mcqRun, mergequeue.Entry) {
@@ -280,6 +285,7 @@ func TestMergeQueueYieldSweep_ServicedMarks(t *testing.T) {
 // approved fold clears it. Counterfactual: the fixed one-interval window
 // (2m, 3m] holds no point, so nothing is probed, RED.
 func TestMergeQueueYieldSweep_FirstSweepAfterStartProbesAPastPointRow(t *testing.T) {
+	t.Parallel()
 	w, a, _ := newYieldWorld(t)
 	w.exec(`UPDATE merge_candidate_queue_entries SET yielded_at = clock_timestamp() - interval '3 minutes' WHERE run_id = $1 AND state = 'held'`, a.id)
 	w.forgeReviews(a, []string{"alice"}, mqmReview(2, "alice", "APPROVED", "a1"))
@@ -317,6 +323,7 @@ func newYieldWorld(t *testing.T) (*mqmWorld, *mcqRun, mergequeue.Entry) {
 // merge_queue_yield_cleared naming the episode, and the detached pump admits
 // the row and merges it pinned to its head.
 func TestMergeQueueYieldReprobe_ApprovedClearsAndTheLineMerges(t *testing.T) {
+	t.Parallel()
 	w, a, y := newYieldWorld(t)
 	w.forgeReviews(a, []string{"alice"}, mqmReview(2, "alice", "APPROVED", "a1"))
 
@@ -341,6 +348,7 @@ func TestMergeQueueYieldReprobe_ApprovedClearsAndTheLineMerges(t *testing.T) {
 // TestMergeQueueYieldReprobe_SameReasonWritesNothing: an unchanged
 // non-approved fold is deduplicated: no row, the marker untouched.
 func TestMergeQueueYieldReprobe_SameReasonWritesNothing(t *testing.T) {
+	t.Parallel()
 	w, a, y := newYieldWorld(t)
 
 	if got := w.srv.reprobeMergeQueueYield(context.Background(), w.active(a), false); got != reprobeUnchanged {
@@ -358,6 +366,7 @@ func TestMergeQueueYieldReprobe_SameReasonWritesNothing(t *testing.T) {
 // replaces the dismissal, so UpdateYield rewrites the stored reason (same
 // episode) and ONE merge_queue_yielded transition row names the prior reason.
 func TestMergeQueueYieldReprobe_ChangedReasonTransitions(t *testing.T) {
+	t.Parallel()
 	w, a, y := newYieldWorld(t)
 	w.forgeReviews(a, []string{"bob"}, mqmReview(2, "bob", "CHANGES_REQUESTED", "a1"))
 
@@ -387,6 +396,7 @@ func TestMergeQueueYieldReprobe_ChangedReasonTransitions(t *testing.T) {
 // again. Counterfactual: dropping the head-moved re-anchor leaves the row
 // anchored at a1 and marked after the approval at a3, RED.
 func TestMergeQueueYieldReprobe_HeadMovedReanchorsKeepingTheMarker(t *testing.T) {
+	t.Parallel()
 	w, a, y := newYieldWorld(t)
 	w.gh.set(func() { w.gh.prs[a.pr].head = "a3" })
 
@@ -432,6 +442,7 @@ func (f yrFailPRRead) RoundTrip(r *http.Request) (*http.Response, error) {
 // run and an entry that is not yielded each write nothing and leave the
 // marker in place.
 func TestMergeQueueYieldReprobe_NothingBranches(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	t.Run("stale revision", func(t *testing.T) {
 		w, a, y := newYieldWorld(t)
@@ -512,6 +523,7 @@ func TestMergeQueueYieldReprobe_NothingBranches(t *testing.T) {
 // merge_queue_yield_cleared append is logged at ERROR naming entry_id and
 // yielded_at and the row is NOT re-marked.
 func TestMergeQueueYieldReprobe_ClearAppendFailureKeepsTheClear(t *testing.T) {
+	t.Parallel()
 	w, a, y := newYieldWorld(t)
 	var logs bytes.Buffer
 	w.srv.cfg.Logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
@@ -541,6 +553,7 @@ func TestMergeQueueYieldReprobe_ClearAppendFailureKeepsTheClear(t *testing.T) {
 // re-appends exactly one row for that (entry_id, yielded_at). Counterfactual:
 // deleting the heal leaves zero rows, RED.
 func TestMergeQueueYieldSurface_HealsAFailedYieldedAppend(t *testing.T) {
+	t.Parallel()
 	w := newMQELineWorld(t)
 	a := w.seed("a", "a1", []byte(mqeSpecYAML))
 	w.mqpHeldIntent(a, "a1", false)
@@ -576,6 +589,7 @@ func TestMergeQueueYieldSurface_HealsAFailedYieldedAppend(t *testing.T) {
 // Counterfactuals: dropping the dedup scan posts twice; dropping the age check
 // posts the fresh yield; both RED.
 func TestMergeQueueYieldSurface_PostedOncePerEpisode(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	w, a, y := newYieldWorld(t)
 
@@ -635,6 +649,7 @@ func (a *yrBarrierAudit) ListForRunByCategory(ctx context.Context, runID uuid.UU
 // scan and append outside the lock lets both barrier-aligned scans miss and
 // both append, RED (two rows).
 func TestMergeQueueYieldSurface_ConcurrentSweepsPostOnce(t *testing.T) {
+	t.Parallel()
 	w, a, y := newYieldWorld(t)
 	ba := &yrBarrierAudit{mqmAudit: w.audit, both: make(chan struct{})}
 	w.srv.cfg.AuditRepo = ba
@@ -663,6 +678,7 @@ func TestMergeQueueYieldSurface_ConcurrentSweepsPostOnce(t *testing.T) {
 // Counterfactual: deleting the yieldedBefore comparison takes the first
 // listed due row (A), RED.
 func TestMergeQueueYieldSweep_ProbesOnlyTheOldestDuePerBase(t *testing.T) {
+	t.Parallel()
 	w := newMQELineWorld(t)
 	a := w.seed("a", "a1", []byte(mqeSpecYAML))
 	b := w.seed("b", "b1", []byte(mqeSpecYAML))
@@ -711,6 +727,7 @@ func TestMergeQueueYieldSweep_ProbesOnlyTheOldestDuePerBase(t *testing.T) {
 // become due together at the 48-interval point, where A wins again, so B is
 // never probed, RED.
 func TestMergeQueueYieldSweep_YoungerDueRowIsProbedUnderContention(t *testing.T) {
+	t.Parallel()
 	const interval = time.Hour
 	ctx := context.Background()
 	w := newMQELineWorld(t)
@@ -774,6 +791,7 @@ func TestMergeQueueYieldSweep_YoungerDueRowIsProbedUnderContention(t *testing.T)
 // MECHANISM: oldest-by-yielded_at (CF8) picks r1 again at sweep 17, so r17 is
 // not probed within 17 sweeps, RED.
 func TestMergeQueueYieldSweep_RoundRobinReachesTheEligibleRowBehindSixteenBlocked(t *testing.T) {
+	t.Parallel()
 	const interval, n = time.Hour, 17
 	ctx := context.Background()
 	w := newMQELineWorld(t)
@@ -831,6 +849,7 @@ WHERE run_id = $1 AND state = 'held'`, r.id, n+1-(i+1))
 // (a yield older than the tick is posted) and returns on cancellation,
 // draining through bgMergeQueuePump.
 func TestRunMergeQueueYieldReprobe_TicksAndStops(t *testing.T) {
+	t.Parallel()
 	w, a, _ := newYieldWorld(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	go w.srv.RunMergeQueueYieldReprobe(ctx, 5*time.Millisecond)
@@ -889,6 +908,7 @@ func (w *mqmWorld) requireRowFourKept(a *mcqRun, y mergequeue.Entry) {
 // accepts the PUT), so the targeted, unforced re-probe clears it and the line
 // merges A pinned to a1.
 func TestMergeQueueYieldReprobe_ForgeReviewRequiredClearsOnceTheSnapshotShowsApproved(t *testing.T) {
+	t.Parallel()
 	w, a, _ := newRowFourYieldWorld(t)
 	w.gh.setReviewSnapshot(a.pr, mcqReviewSnapshot{ReviewDecision: "APPROVED", MergeStateStatus: "CLEAN"})
 	w.gh.set(func() { delete(w.gh.putStatus, a.pr) })
@@ -909,6 +929,7 @@ func TestMergeQueueYieldReprobe_ForgeReviewRequiredClearsOnceTheSnapshotShowsApp
 // nothing is written, fail closed (mergeQueueYieldTier ok=false).
 // Counterfactual: treating a read error as the condition gone clears it, RED.
 func TestMergeQueueYieldReprobe_ForgeReviewRequiredSnapshotErrorKeepsTheYield(t *testing.T) {
+	t.Parallel()
 	w, a, y := newRowFourYieldWorld(t)
 	w.gh.setReviewSnapshot(a.pr, mcqReviewSnapshot{ReviewDecision: "APPROVED", MergeStateStatus: "CLEAN"})
 	w.gh.set(func() { w.gh.graphQLFail[a.pr] = 10 })
@@ -955,6 +976,7 @@ func TestMergeQueueYieldReprobe_ForgeReviewRequiredWebhookWithoutForgeChangeKeep
 // so the row stays yielded and nothing is PUT. Counterfactual: keying tier 3
 // on Row4Flag only skips the snapshot and clears it, RED.
 func TestMergeQueueYieldReprobe_UpgradedForgeReviewRequiredWithoutFlagKeepsTheYield(t *testing.T) {
+	t.Parallel()
 	w, a, y := newRowFourYieldWorld(t)
 	w.exec(`UPDATE merge_candidate_queue_entries SET row4_flag = false WHERE run_id = $1 AND state = 'held'`, a.id)
 	w.gh.set(func() { delete(w.gh.putStatus, a.pr) })
@@ -979,6 +1001,7 @@ func TestMergeQueueYieldReprobe_UpgradedForgeReviewRequiredWithoutFlagKeepsTheYi
 // original episode, and the episode is posted once. Counterfactual: stamping
 // a fresh yielded_at on the same-reason re-yield restarts the age at ~0, RED.
 func TestMergeQueueYieldReprobe_ForgeReviewRequiredReyieldKeepsTheEpisode(t *testing.T) {
+	t.Parallel()
 	w, a, y := newRowFourYieldWorld(t)
 
 	if !w.srv.ReprobeMergeQueueYield(context.Background(), a.id, true) {
@@ -1059,6 +1082,7 @@ func newGatelessRedYieldWorld(t *testing.T) (*mqmWorld, *mcqRun, mergequeue.Entr
 // merge_checks_red / retrigger_ci, and nothing is cleared. MECHANISM: the
 // fold alone approves, so only the merge-gate legs block.
 func TestReprobe_A34_ApprovedFoldWithFailingLegDoesNotClear(t *testing.T) {
+	t.Parallel()
 	w, a, y := newYieldWorld(t)
 	w.yrRequireCI(a)
 	w.yrChecks("a1", "failure")
@@ -1083,6 +1107,7 @@ func TestReprobe_A34_ApprovedFoldWithFailingLegDoesNotClear(t *testing.T) {
 // TestReprobe_A35_TierTransitions (T21): one subtest per A3.5 tier
 // transition.
 func TestReprobe_A35_TierTransitions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	t.Run("veto beats merge-gate", func(t *testing.T) {
 		w, a, _ := newYieldWorld(t)
@@ -1140,6 +1165,7 @@ func TestReprobe_A35_TierTransitions(t *testing.T) {
 // obligation; with UpdateYield assigning row4_flag = marker.Row4 the red
 // transition drops it and the last probe clears, RED.
 func TestReprobe_A36_FlagSurvivesBlockedGoneWhileRed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	w, a, _ := newRowFourYieldWorld(t)
 	w.yrRequireCI(a)
@@ -1169,6 +1195,7 @@ func TestReprobe_A36_FlagSurvivesBlockedGoneWhileRed(t *testing.T) {
 // and its transition both miss the revision CAS, and a READ shows the newer
 // marker and reason intact.
 func TestReprobe_A36_DelayedProbeCannotClearOrOverwriteNewer(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	w, a, _ := newYieldWorld(t)
 	stale := w.active(a)
@@ -1200,6 +1227,7 @@ func TestReprobe_A36_DelayedProbeCannotClearOrOverwriteNewer(t *testing.T) {
 // forced probe with a red leg does NOT clear: force never skips the
 // merge-gate legs.
 func TestReprobe_A39_ForceSkipsOnlySnapshot(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	t.Run("green legs clear without a snapshot and keep the flag", func(t *testing.T) {
 		w, a, y := newRowFourYieldWorld(t)
@@ -1237,6 +1265,7 @@ func TestReprobe_A39_ForceSkipsOnlySnapshot(t *testing.T) {
 // fold is approved without reading the PR, so only the gate-independent PR
 // read discovers a2; without it the legs are judged red at a1, RED.
 func TestReprobe_A34_GatelessRepairPushReanchorsAndClears(t *testing.T) {
+	t.Parallel()
 	w, a, y := newGatelessRedYieldWorld(t)
 	w.gh.set(func() { w.gh.prs[a.pr].head = "a2" })
 
@@ -1262,6 +1291,7 @@ func TestReprobe_A34_GatelessRepairPushReanchorsAndClears(t *testing.T) {
 // the hold budget is untouched by the clear and the re-yield. (2) A head
 // move keeps the episode (yielded_at and the approval anchor).
 func TestReprobe_A37(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	t.Run("a flap continues the episode, the backoff and the budget", func(t *testing.T) {
 		w, a, y := newGatelessRedYieldWorld(t)

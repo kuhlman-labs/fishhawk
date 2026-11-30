@@ -114,6 +114,7 @@ func (w *mqmWorld) mqrCount(want string) int {
 // resume's one re-read (the fake serves merged and state independently), so
 // `merged := false` would run the not-merged arm and HOLD the entry.
 func TestMergeQueueResume_MergingPRAlreadyMerged_SettlesWithoutMerge(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"closed", "open"} {
 		t.Run(state, func(t *testing.T) {
 			w := newMQMWorld(t)
@@ -163,6 +164,7 @@ func TestMergeQueueResume_MergingPRAlreadyMerged_SettlesWithoutMerge(t *testing.
 // and merges ONCE at h1. CF: route the indeterminate read to redecide → the
 // claim stays dispatched, RED.
 func TestMergeQueueResume_IndeterminateRead_HeldRemedyNamed(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	a := w.seed("a", "h1", []byte(mcvUndelegatedSpecYAML))
 	w.mqeRebased(a, "pre-h1", "h1", "h1", false)
@@ -235,6 +237,7 @@ func TestMergeQueueResume_IndeterminateRead_HeldRemedyNamed(t *testing.T) {
 // released_orphaned_claim} row, the claim row gone). CF: restore the pre-A2
 // arm with no release call → the claim row still stands, RED.
 func TestMergeQueueResume_YoungQueueClaimHolds(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	a := w.seed("a", "h1", []byte(mcvUndelegatedSpecYAML))
 	w.mqeRebased(a, "pre-h1", "h1", "h1", false)
@@ -262,6 +265,7 @@ func TestMergeQueueResume_YoungQueueClaimHolds(t *testing.T) {
 // C1: an armed INLINE (or delegated) dispatched claim is never transitioned:
 // the resume holds with no ledger write and the claim reads back unchanged.
 func TestMergeQueueResume_NonQueueClaimUntouched(t *testing.T) {
+	t.Parallel()
 	for _, path := range []string{mergequeue.DispatchPathInline, mergequeue.DispatchPathDelegated} {
 		t.Run(path, func(t *testing.T) {
 			w := newMQMWorld(t)
@@ -287,6 +291,7 @@ func TestMergeQueueResume_NonQueueClaimUntouched(t *testing.T) {
 // TestMergeQueueResume_MergeArms: one row per remaining arm, asserting the
 // outcome and the READ-BACK claim/entry state.
 func TestMergeQueueResume_MergeArms(t *testing.T) {
+	t.Parallel()
 	type arm struct {
 		name   string
 		setup  func(w *mqmWorld, a *mcqRun)
@@ -463,6 +468,7 @@ func (mqrLockErrQueue) WithMergeIntentLock(context.Context, uuid.UUID, func(cont
 // Counterfactual B12: a merging entry with NO claim is returned to passed and
 // ordinary merge-on-pass merges it once at h1.
 func TestMergeQueueResume_MergingNoClaimRedecides(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	a := w.seed("a", "h1", []byte(mcvUndelegatedSpecYAML))
 	w.mqeRebased(a, "pre-h1", "h1", "h1", false)
@@ -495,6 +501,7 @@ func TestMergeQueueResume_MergingNoClaimRedecides(t *testing.T) {
 // (true, "", "") without releasing → step 8's backstop releases after the
 // fold, so the released row follows the fresh R4 row, RED.
 func TestMergeQueueResume_OrphanedOpenClaimReleasedThenMergesOnce(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	a := w.seed("a", "h1", []byte(mqeSpecYAML))
 	w.mqeRebased(a, "pre-h1", "h1", "h1", false)
@@ -553,6 +560,7 @@ func TestMergeQueueResume_OrphanedOpenClaimReleasedThenMergesOnce(t *testing.T) 
 // already exists (a crash after the append, before the settle) → the resume
 // settles with still exactly one row.
 func TestMergeQueueResume_MergedTailDedupsByEntry(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	a := w.seed("a", "h1", []byte(mcvUndelegatedSpecYAML))
 	w.mqeRebased(a, "pre-h1", "h1", "h1", false)
@@ -571,6 +579,7 @@ func TestMergeQueueResume_MergedTailDedupsByEntry(t *testing.T) {
 
 // Ruling R8d (counterfactual B6): every resume append fails closed.
 func TestMergeQueueResume_AppendFailuresHoldUnchanged(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name, fail string
 		merged     bool
@@ -650,6 +659,7 @@ func TestMergeQueueResume_AppendFailuresHoldUnchanged(t *testing.T) {
 // queue, claim head) holds authorization_unrecorded, never settling merged
 // with authorization_sequence 0.
 func TestMergeQueueResume_DeclaredGateWithoutAuthorizationHolds(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	a := w.seed("a", "h1", []byte(mcvUndelegatedSpecYAML))
 	w.mqeRebased(a, "pre-h1", "h1", "h1", false)
@@ -690,6 +700,7 @@ func mqrDeclaredGateSpec(t *testing.T, w *mqmWorld, a *mcqRun) string {
 // C4: a late or duplicate verdict at the anchored head leaves a merging (or
 // settling) entry alone: no phase reset, no unverified, no eject.
 func TestMergeQueueResume_VerdictHookLeavesMergingPhase(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []mergequeue.Phase{mergequeue.PhaseMerging, mergequeue.PhaseSettling} {
 		for _, result := range []string{mergeCandidateResultPassed, mergeCandidateResultNotExecuted, mergeCandidateResultFailed} {
 			t.Run(string(phase)+"/"+result, func(t *testing.T) {
@@ -711,6 +722,7 @@ func TestMergeQueueResume_VerdictHookLeavesMergingPhase(t *testing.T) {
 // pump never resumes the run's merging entry (here: it would otherwise
 // settle a PR the forge reports merged).
 func TestMergeQueueResume_InFlightRunSkipped(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	a := w.seed("a", "h1", []byte(mcvUndelegatedSpecYAML))
 	w.mqeRebased(a, "pre-h1", "h1", "h1", false)
@@ -731,6 +743,7 @@ func TestMergeQueueResume_InFlightRunSkipped(t *testing.T) {
 // entry admitted BEFORE the boot instant (epoch +1, a reclaim row, the
 // admission re-run), and leaves one THIS server admitted after it alone.
 func TestMergeQueueResume_BootReclaimsAdvancing(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	a := w.seed("a", "h1", []byte(mcvUndelegatedSpecYAML))
 	held := w.mqpHeldIntent(a, "h1", false)
@@ -754,6 +767,7 @@ func TestMergeQueueResume_BootReclaimsAdvancing(t *testing.T) {
 }
 
 func TestMergeQueueResume_BootDoesNotReclaimSameProcessAdmission(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	a := w.seed("a", "h1", []byte(mcvUndelegatedSpecYAML))
 	held := w.mqpHeldIntent(a, "h1", false)
@@ -778,6 +792,7 @@ func TestMergeQueueResume_BootDoesNotReclaimSameProcessAdmission(t *testing.T) {
 // plain AdmitNext stale re-claim (no restart, admitted past
 // AdmissionStaleAfter) takes the same gate (adm.Readmitted).
 func TestMergeQueueResume_ReclaimNoAdvanceWhileStageLive(t *testing.T) {
+	t.Parallel()
 	stale := fmt.Sprintf("clock_timestamp() - interval '%d seconds'", int(mergequeue.AdmissionStaleAfter/time.Second)+60)
 	arms := []struct {
 		name      string
@@ -846,6 +861,7 @@ func TestMergeQueueResume_ReclaimNoAdvanceWhileStageLive(t *testing.T) {
 // pump applied the outcome: at UnadmitPassed time (a 409 readvance, #4876) it
 // is still set, and after the pump returns it is gone.
 func TestMergeQueueMergeInFlight_ClearedAfterOutcomeApplied(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	r, req := w.ready("ifl", "h1", mcvUndelegatedSpecYAML)
 	w.merger.err = fmt.Errorf("pinned: %w", forge.ErrMergeConflict)
@@ -874,6 +890,7 @@ func TestMergeQueueMergeInFlight_ClearedAfterOutcomeApplied(t *testing.T) {
 // outcome. Counterfactual: deleting the pump's in-flight skip on the passed
 // arm lets the second pump claim and PUT, RED.
 func TestMergeQueueMergeInFlight_SameProcessPumpSkipsReleasedPassedEntry(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	r, req := w.ready("ifs", "h1", mcvUndelegatedSpecYAML)
 	w.merger.err = fmt.Errorf("pinned: %w", forge.ErrMergeConflict)
@@ -956,6 +973,7 @@ func TestMergeQueueMergeInFlight_SameProcessPumpSkipsReleasedPassedEntry(t *test
 // mark lands after the pump's skip check, during the decision's first forge
 // read (the proxy's onResponse seam): the race window the refcount covers.
 func TestMergeQueueMergeInFlight_OverlappingDecisionKeepsMark(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	r, req := w.ready("ifo", "h1", mcvUndelegatedSpecYAML)
 	// overlapOnce marks the run (the overlapping decision, mid forge call) on
@@ -1004,6 +1022,7 @@ func TestMergeQueueMergeInFlight_OverlappingDecisionKeepsMark(t *testing.T) {
 // no second trigger, and the later recordMergeCandidateVerified(passed)
 // merges once. Deleting the pump's verifying/unverified case reddens (a).
 func TestMergeQueueResume_VerifyingRecoveredAfterRestart(t *testing.T) {
+	t.Parallel()
 	t.Run("lost passed hook", func(t *testing.T) {
 		w := newMQMWorld(t)
 		r, _ := mqrvSeed(w, "a", "a1", mergequeue.PhaseVerifying, true)
@@ -1049,6 +1068,7 @@ func TestMergeQueueResume_VerifyingRecoveredAfterRestart(t *testing.T) {
 // in-lock re-read makes the loser hold, so there is exactly ONE
 // merge_queue_merged row and ONE settle_merged row, with no merge call.
 func TestMergeQueueResume_ConcurrentBootPumpsOneMergedRow(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	a := w.seed("a", "h1", []byte(mcvUndelegatedSpecYAML))
 	w.mqeRebased(a, "pre-h1", "h1", "h1", false)
@@ -1095,6 +1115,7 @@ func TestMergeQueueResume_ConcurrentBootPumpsOneMergedRow(t *testing.T) {
 // The in-flight registry is nil-safe: a Server built without one never marks
 // a run in flight.
 func TestMergeInFlightRegistry_NilSafe(t *testing.T) {
+	t.Parallel()
 	var r *mergeInFlightRegistry
 	id := uuid.New()
 	r.mark(id)
@@ -1144,6 +1165,7 @@ func (a mqrListErrAudit) ListForRunByCategory(ctx context.Context, runID uuid.UU
 // refuses with no audit repository, the boot pass pumps nothing when the
 // queue or its bases cannot be read, and a nil ledger reconciles trivially.
 func TestMergeQueueResume_UnwiredPreconditions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	bare := New(Config{Addr: "127.0.0.1:0"})
 	requireOutcome(t, bare.mergeQueueResumeMerge(ctx, mergequeue.Entry{RunID: uuid.New()}), mergeOnPassHeld, mergeOnPassReasonTransient)
@@ -1179,6 +1201,7 @@ func TestMergeQueueResume_UnwiredPreconditions(t *testing.T) {
 // A resumed entry whose run is gone drops run_terminal; a run with no
 // installation to read its pull request through holds transient.
 func TestMergeQueueResume_RunUnreadable(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	out := w.srv.mergeQueueResumeMerge(context.Background(), mergequeue.Entry{ID: uuid.New(), RunID: uuid.New(), AnchoredHeadSHA: "h1"})
 	requireOutcome(t, out, mergeOnPassSettle, mergeCandidateQueueReasonRunTerminal)
@@ -1201,6 +1224,7 @@ func TestMergeQueueResume_RunUnreadable(t *testing.T) {
 // Ruling R8d on the merged tail's reads: an unreadable verdict, intent,
 // authorization or merge_queue_merged list holds with nothing settled.
 func TestMergeQueueResume_MergedTailReadFailuresHold(t *testing.T) {
+	t.Parallel()
 	cases := []struct{ category, reason string }{
 		{CategoryMergeVerdictRecorded, mergeOnPassReasonTransient},
 		{CategoryMergeQueueEntered, mergeOnPassReasonTransient},
@@ -1235,6 +1259,7 @@ func TestMergeQueueResume_MergedTailReadFailuresHold(t *testing.T) {
 // queue and whose head is the claim head; a row for another path or head is
 // ignored, and the entry settles merged citing the matching row.
 func TestMergeQueueResume_DeclaredGateWithAuthorizationSettles(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	a := w.seed("a", "h1", []byte(mcvUndelegatedSpecYAML))
 	w.mqeRebased(a, "pre-h1", "h1", "h1", false)
@@ -1264,6 +1289,7 @@ func TestMergeQueueResume_DeclaredGateWithAuthorizationSettles(t *testing.T) {
 // behind-probe: a CAS conflict answers stale (another admission owns the
 // entry), any other error returns the entry to held; neither advances.
 func TestMergeCandidateQueue_AdvancingStepUnrecorded(t *testing.T) {
+	t.Parallel()
 	t.Run("conflict", func(t *testing.T) {
 		f := newMCQFixture(t)
 		a, b := f.wave()
@@ -1311,6 +1337,7 @@ func TestMergeCandidateQueue_AdvancingStepUnrecorded(t *testing.T) {
 // dispatch_failed (it heals on the next inline merge_run's
 // claimInlineMergeDispatch).
 func TestMergeQueueResume_UnresolvedNonQueueClaimSettlesMerged(t *testing.T) {
+	t.Parallel()
 	for _, path := range []string{mergequeue.DispatchPathInline, mergequeue.DispatchPathDelegated} {
 		for _, state := range []mergequeue.DispatchState{mergequeue.DispatchDispatched, mergequeue.DispatchFailed} {
 			t.Run(path+"/"+string(state), func(t *testing.T) {
@@ -1359,6 +1386,7 @@ func TestMergeQueueResume_UnresolvedNonQueueClaimSettlesMerged(t *testing.T) {
 // carries exactly one reconciled_merged row, on the atomic Postgres path and
 // the non-atomic fallback alike.
 func TestMergeQueueResume_ReconciledMergedAlreadyRecordedSettles(t *testing.T) {
+	t.Parallel()
 	for _, capable := range []bool{true, false} {
 		t.Run(fmt.Sprintf("capable=%v", capable), func(t *testing.T) {
 			w := newMQMWorld(t)
