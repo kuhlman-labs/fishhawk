@@ -433,7 +433,7 @@ rustfs:
   enabled: false
   # rustfs/rustfs is Apache-2.0; 1.0.6 is a stable 1.0 release.
   # Verified pullable by the operator on 2026-09-13 (#3386).
-  image: rustfs/rustfs:1.0.6
+  image: rustfs/rustfs:1.0.7
   # Image for the bucket-bootstrap hook Job (rustfs-bucket-job.yaml). Pinned
   # INDEPENDENTLY of rustfs.image and MUST be a tag that actually EXISTS in the
   # registry: the bucket Job is a Helm HOOK, so a nonexistent tag ships silently
