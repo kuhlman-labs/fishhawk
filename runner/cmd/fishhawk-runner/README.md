@@ -707,9 +707,13 @@ the first gate exec from `FISHHAWK_GATE_ISOLATION` × `FISHHAWK_DEPLOYMENT_PROFI
 verdict under `FISHHAWK_GATE_IMAGE_ALLOWLIST` / `FISHHAWK_GATE_BUILD` × the
 detected runtime × the sandbox probe; the
 container path additionally reads `FISHHAWK_GATE_SERVICES` /
-`FISHHAWK_GATE_POSTGRES_IMAGE` / `FISHHAWK_GATE_CACHE`, parsed by
+`FISHHAWK_GATE_POSTGRES_IMAGE` / `FISHHAWK_GATE_CACHE` /
+`FISHHAWK_GATE_MEMORY` / `FISHHAWK_GATE_CPUS` (#5663: the per-container bound
+`runGateInContainer` sets on the gate spec and the Postgres service, plus the
+gate's lowered `GOMAXPROCS` / `FISHHAWK_TEST_P`; `FISHHAWK_GATE_CPUS` is checked
+against `gateHostCPUs`, the runner host's count), parsed by
 `configureGateIsolation` with the others, so an unknown service, allowlist
-entry or cache mode fails startup like a bad mode —
+entry, cache mode or bound fails startup like a bad mode —
 `TestRun_GateIsolationConfigErrorsExitUsage`'s rows) routes:
 
 - **refused** → the refusal text (`gate isolation refused: …`) and `-1`
