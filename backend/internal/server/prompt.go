@@ -1201,6 +1201,11 @@ func (s *Server) resolveAnsweredCrewConsults(ctx context.Context, runID, stageID
 //     captain decided via the E77.3 escalation-decision endpoint;
 //   - with the decision and the reason read from the crew_message_disposed CHAIN
 //     entry, the one place the reason prose lives (the row only points at it);
+//   - NOT sent by the officer of the watch: a ruling on a watch-sent
+//     escalation is advice to the watch, never binding plan text (ADR-151 D2,
+//     E116.4 / #5713). The send route refuses a run-anchored watch
+//     escalation, so this is the read-side rung for a chain entry that
+//     reached the run some other way;
 //   - whose disposition entry was recorded by the USER actor
 //     handleDecideCrewEscalation stamps (audit.ActorUser). Any other actor —
 //     system, agent, or absent — is skipped and logged, so a future
@@ -1236,11 +1241,17 @@ func (s *Server) resolveDecidedCrewEscalations(ctx context.Context, runID uuid.U
 	for _, e := range sent {
 		var p struct {
 			Message struct {
-				Type crewmessage.MessageType `json:"type"`
+				Type       crewmessage.MessageType `json:"type"`
+				SenderRole crewmessage.Role        `json:"sender_role"`
 			} `json:"message"`
 			ThreadRootSequence *int64 `json:"thread_root_sequence"`
 		}
 		if json.Unmarshal(e.Payload, &p) != nil {
+			continue
+		}
+		// ADR-151 D2: a captain's ruling on a watch escalation is advice to
+		// the watch, never binding plan text.
+		if p.Message.SenderRole == crewmessage.RoleWatch {
 			continue
 		}
 		if p.ThreadRootSequence == nil && p.Message.Type == crewmessage.TypeEscalation {
