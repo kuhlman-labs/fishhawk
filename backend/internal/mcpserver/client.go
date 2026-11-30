@@ -2898,6 +2898,11 @@ type HostDispatchResult struct {
 	StageState   string            `json:"stage_state"`
 	BaseBranch   string            `json:"base_branch,omitempty"`
 	Concurrency  *StageConcurrency `json:"concurrency,omitempty"`
+
+	// CapacityWarning (ADR-094 A5, #5615) is present only on a grouped
+	// admission whose request sent a capacity that differs from the
+	// governing one.
+	CapacityWarning *hostCapacityWarning `json:"capacity_warning,omitempty"`
 }
 
 // The StageConcurrency.Status values the server emits on the stage block
@@ -2988,6 +2993,7 @@ type concurrencySlotQueuedError struct {
 	Contended           bool
 	QueueTTLSeconds     int
 	PollIntervalSeconds int
+	CapacityWarning     *hostCapacityWarning
 	apiErr              *apiError
 }
 
@@ -3001,6 +3007,9 @@ type concurrencySlotQueuedDetails struct {
 	Contended           bool                `json:"contended"`
 	QueueTTLSeconds     int                 `json:"queue_ttl_seconds"`
 	PollIntervalSeconds int                 `json:"poll_interval_seconds"`
+
+	// CapacityWarning is the marker's details.capacity_warning (ADR-094 A5).
+	CapacityWarning *hostCapacityWarning `json:"capacity_warning"`
 }
 
 // newConcurrencySlotQueuedError decodes ae's details. The code alone makes the
@@ -3025,6 +3034,7 @@ func newConcurrencySlotQueuedError(ae *apiError) *concurrencySlotQueuedError {
 	out.Contended = d.Contended
 	out.QueueTTLSeconds = d.QueueTTLSeconds
 	out.PollIntervalSeconds = d.PollIntervalSeconds
+	out.CapacityWarning = d.CapacityWarning
 	return out
 }
 
@@ -3139,7 +3149,8 @@ func asHostMemoryPressure(err error) bool {
 // sizes admission from it (ADR-094 Amendment A5): host:<host>:capacity is the
 // dispatcher's fresh heartbeat declaration, else fishhawkd's
 // --default-host-capacity, else 3, and a differing request value only earns a
-// capacity_warning (which HostDispatchResult does not decode; #5615). An
+// capacity_warning, decoded as HostDispatchResult.CapacityWarning on the 200
+// and concurrencySlotQueuedError.CapacityWarning on the queued 409 (#5615). An
 // invalid FISHHAWK_HOST_CAPACITY still fails closed here, before any request
 // is made, so no stage is marked and nothing spawns.
 func (c *apiClient) HostDispatchStage(ctx context.Context, runID, stageID uuid.UUID) (*HostDispatchResult, error) {

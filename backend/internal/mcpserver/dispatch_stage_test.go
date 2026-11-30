@@ -2987,6 +2987,53 @@ func TestDispatchStage_QueuedReturnsAwaitingConcurrencySlotNoSpawn(t *testing.T)
 	}
 }
 
+// Marker answers carrying the ADR-094 A5 capacity_warning (#5615): this
+// process sent 2, the server governed at 3 from its default.
+const (
+	capacityWarningAdmitBody  = `{"transitioned":true,"stage_state":"dispatched","concurrency":{"group":"host:h1:capacity","limit":3},"capacity_warning":{"request_capacity":2,"governing_capacity":3,"source":"default"}}`
+	capacityWarningQueuedBody = `{"error":{"code":"concurrency_slot_queued","message":"queued","details":{"group":"host:h1:capacity","limit":3,"position":1,"holders":[],"capacity_warning":{"request_capacity":2,"governing_capacity":3,"source":"default"}}}}`
+	capacityPlainAdmitBody    = `{"transitioned":true,"stage_state":"dispatched","concurrency":{"group":"host:h1:capacity","limit":3}}`
+	capacityPlainQueuedBody   = `{"error":{"code":"concurrency_slot_queued","message":"queued","details":{"group":"host:h1:capacity","limit":3,"position":1,"holders":[]}}}`
+	capacityWarningWant       = "this process sent capacity 2 via FISHHAWK_HOST_CAPACITY, but the server admitted host:h1:capacity against 3 (source default"
+)
+
+// TestDispatchStage_SurfacesCapacityWarning (#5615): the marker's
+// capacity_warning reaches fishhawk_dispatch_stage's warnings on the
+// immediate arm and on the queued arm; a warning-free answer adds nothing.
+func TestDispatchStage_SurfacesCapacityWarning(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   bool
+	}{
+		{"immediate with warning", http.StatusOK, capacityWarningAdmitBody, true},
+		{"queued with warning", http.StatusConflict, capacityWarningQueuedBody, true},
+		{"immediate without warning", http.StatusOK, capacityPlainAdmitBody, false},
+		{"queued without warning", http.StatusConflict, capacityPlainQueuedBody, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, r := newSlotDispatchFake(t, tc.status, tc.body)
+			r.api.hostLabel = fixedHostLabel("h1")
+			countingSpawn(t, nil)
+			saved := startSlotWaiter
+			startSlotWaiter = func(slotWaiterSpec) (string, <-chan struct{}) { return slotWaiterAlreadyWaiting, nil }
+			t.Cleanup(func() { startSlotWaiter = saved })
+			_, out, err := r.dispatchStage(context.Background(), nil, f.input())
+			if err != nil {
+				t.Fatalf("dispatchStage: %v", err)
+			}
+			joined := strings.Join(out.Warnings, "\n")
+			if got := strings.Contains(joined, capacityWarningWant); got != tc.want {
+				t.Errorf("warnings carry the capacity_warning = %v, want %v: %q", got, tc.want, out.Warnings)
+			}
+			if !tc.want && strings.Contains(joined, "capacity_warning") {
+				t.Errorf("warning-free answer added a capacity_warning line: %q", out.Warnings)
+			}
+		})
+	}
+}
+
 // TestDispatchStage_ImmediateAdmissionSpawnFailureReaps: a GROUPED admission
 // (200 with a concurrency block) whose spawn fails releases the slot through
 // reap-failure pinned to dispatched, category C. A capacity-only block is the
@@ -3148,6 +3195,10 @@ func TestDispatchStage_Description_HostCapacity(t *testing.T) {
 		"Every host-spawn verb queues the same way (#3969): fishhawk_run_stage returns outcome awaiting_concurrency_slot, fishhawk_drive_run stops awaiting_concurrency_slot, and fishhawk_run_children marks the child queued",
 		"this session's slot waiter spawns the runner on admission",
 		"For plan and acceptance stages a queue happens only when holders plus earlier capacity-bound reservations reach the limit",
+		// #5615 R8: specialist jobs hold no host capacity slot, and every
+		// host-spawn verb surfaces the marker's capacity_warning.
+		"specialist jobs admit through local-verify:<host> and hold no host capacity slot either",
+		"A differing sent value only earns a capacity_warning, which every host-spawn verb surfaces in its warnings",
 	} {
 		if !strings.Contains(desc, want) {
 			t.Errorf("fishhawk_dispatch_stage description missing %q:\n%s", want, desc)

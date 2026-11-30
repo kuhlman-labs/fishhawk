@@ -210,6 +210,10 @@ func (s *Server) registerRoutes(mux routeRegistrar) {
 	// the host from the host-dispatcher/<host> subject and the account from the
 	// token, never from the body (host_dispatcher_heartbeat.go).
 	mux.HandleFunc("POST /v0/host-dispatchers/heartbeat", s.handleHostDispatcherHeartbeat)
+	// Governing host limits (#5615, ADR-094 A5 item 3): the marker's ladder
+	// for the caller's account, gated like campaignAmendmentsReadable
+	// (host_capacity_read.go).
+	mux.HandleFunc("GET /v0/host-dispatchers/{host}/capacity", s.handleGetHostCapacity)
 	mux.HandleFunc("GET /v0/audit/export", s.handleAuditExport)
 	mux.HandleFunc("GET /v0/audit/export.csv", s.handleAuditExportCSV)
 	mux.HandleFunc("GET /v0/reports/agent-changes", s.handleAgentChangesReport)

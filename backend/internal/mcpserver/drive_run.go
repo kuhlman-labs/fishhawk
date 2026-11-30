@@ -1138,6 +1138,9 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 				})
 				out.StoppedReason = stoppedAwaitingConcurrencySlot
 				out.Warnings = append(out.Warnings, queuedWarning)
+				if q.CapacityWarning != nil {
+					out.Warnings = append(out.Warnings, fmt.Sprintf("%s: %s", recordName, q.CapacityWarning.note(r.api.capacityWarningHost())))
+				}
 				out.NextActions = driveSlotQueuedActions(runUUID, disp.ID, disp.Type, in.WorkingDir)
 				return nil, out, nil
 			}
@@ -1146,6 +1149,9 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 				out.Warnings = append(out.Warnings, fmt.Sprintf(
 					"host-dispatch marker for %s failed; NOT spawning (fail-closed): %v", recordName, hderr))
 				return nil, out, nil
+			}
+			if hdRes != nil && hdRes.CapacityWarning != nil {
+				out.Warnings = append(out.Warnings, fmt.Sprintf("%s: %s", recordName, hdRes.CapacityWarning.note(r.api.capacityWarningHost())))
 			}
 			if liveWaiterOwnsSpawn(hdRes, stageUUID, waiterMark) {
 				out.StepsTaken = append(out.StepsTaken, DriveStep{

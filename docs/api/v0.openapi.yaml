@@ -7413,6 +7413,65 @@ components:
         first_at: { type: string, format: date-time }
         last_at: { type: string, format: date-time }
 
+    HostGoverningLimits:
+      type: object
+      description: |
+        A host's governing admission limits for the caller's exact account
+        (GET /v0/host-dispatchers/{host}/capacity, #5615). The marker keys on
+        the run's account, so a match is not a guarantee for runs in another
+        account partition.
+      required: [host_label, groups, heartbeat]
+      properties:
+        host_label:
+          type: string
+          description: The path label.
+        groups:
+          type: array
+          description: |
+            The governed host groups. This release returns exactly one
+            `kind: capacity` entry; #5746 adds entries for other kinds.
+            Consumers find an entry by `kind` and ignore unknown kinds.
+          items: { $ref: '#/components/schemas/HostGoverningGroup' }
+        host_implement_limit:
+          type: integer
+          minimum: 1
+          maximum: 64
+          description: A fresh valid declared `host_implement_limit`, the ceiling on `local-implement:<host>`. Absent when none governs.
+        heartbeat:
+          type: string
+          enum: [fresh, stale, absent, not_configured]
+          description: The heartbeat row's state for this account and label.
+        last_heartbeat_at:
+          type: string
+          format: date-time
+          description: The row's fishhawkd receive time; absent with no row.
+        dropped_declaration:
+          type: string
+          enum: [host_capacity, host_implement_limit]
+          description: The LAST heartbeat's dropped declaration field (fresh or stale row); absent when none was dropped.
+        dropped_declaration_reason:
+          type: string
+          description: A server-authored sentence on the dropped declaration, built only from the field name, the receive time and the 1..64 range.
+    HostGoverningGroup:
+      type: object
+      required: [kind, group, limit, source]
+      properties:
+        kind:
+          type: string
+          description: Open string. Current value `capacity` (`host:<host>:capacity`); #5746 adds more.
+        group:
+          type: string
+          description: The concurrency group key, e.g. `host:<host>:capacity`.
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 64
+        source:
+          type: string
+          description: Open string. Current capacity values `declaration` (a fresh heartbeat declaration), `fishhawkd_default` (`--default-host-capacity`) and `default` (3).
+        declaring_token_id:
+          type: string
+          description: The declaring heartbeat's token id; present only on `source` `declaration`.
     HostDispatcherHeartbeatResponse:
       type: object
       required: [dropped_refusals]
@@ -22764,6 +22823,82 @@ paths:
           description: |
             `not_configured` — no heartbeat store is wired on this instance;
             or `service_unavailable` — the database is unavailable.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v0/host-dispatchers/{host}/capacity:
+    get:
+      operationId: getHostCapacity
+      summary: A host's governing admission limits for the caller's account
+      description: |
+        ADR-094 Amendment A5 item 3 / #5615. The limits the host-dispatch
+        marker would admit `host:<host>:capacity` against, computed through
+        the SAME ladder the marker uses: a valid `host_capacity` in the
+        FRESH heartbeat row of the caller's EXACT account and this label
+        (`source: declaration`), else fishhawkd's `--default-host-capacity`
+        (`fishhawkd_default`), else 3 (`default`). A fresh valid
+        `host_implement_limit` is reported independently. Read-only; it
+        writes no audit row. `fishhawk_doctor`'s `host_capacity` rung reads
+        it.
+
+        Account residual: the read keys on the CALLER's account, the marker
+        on the RUN's account: a match is not a guarantee for runs in another
+        account partition. An untenanted row never answers a tenanted
+        caller, and a tenanted row never answers another account or the
+        untenanted caller.
+
+        `heartbeat` is `fresh`, `stale` (outside the staleness window, or
+        future-dated beyond the skew), `absent` (no row for this account and
+        label) or `not_configured` (no heartbeat store on this instance).
+        `dropped_declaration` and its server-authored
+        `dropped_declaration_reason` report the LAST heartbeat's dropped
+        declaration, fresh or stale: neither declared limit governs until a
+        heartbeat declares in-range values.
+
+        `groups` is extensible: this release returns one `kind: capacity`
+        entry; #5746 adds the implement and other host groups, and their
+        sources, as new entries. A consumer finds the entry by `kind` and
+        ignores kinds it does not know.
+
+        Auth: the limits describe other runs' admission, so a run-bound
+        `mcp:run:<uuid>` token is refused `403 run_token_forbidden`. Every
+        other token caller must hold `read:audit`; a cookie-session operator
+        passes. A `host-dispatcher/<host>` token is refused `403
+        host_dispatcher_route_forbidden` (the route is not on its allow-list).
+      tags: [runs]
+      parameters:
+        - name: host
+          in: path
+          required: true
+          description: The host label, as the marker's `host`; `unknown` is the marker's no-label host.
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9._-]{1,253}$'
+      responses:
+        '200':
+          description: The governing limits.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HostGoverningLimits' }
+        '400':
+          description: '`validation_failed` — `host` is not a valid host label; `details.field` is `host`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`run_token_forbidden` — a run-bound `mcp:run:<uuid>` token; `insufficient_scope` — a token missing the `read:audit` scope (`details.required_scope`); or `host_dispatcher_route_forbidden` — a `host-dispatcher/<host>` token.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: '`internal_error` — the heartbeat read failed.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`service_unavailable` — the database is unavailable.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
