@@ -491,6 +491,8 @@ var exportBaseline = []string{
 	// E110.50 / #5486: the client mirror of the backend's effective dispatch
 	// hold (run.dispatch_hold, the hold verb's 200 and the awaiting block).
 	"RunDispatchHold",
+	// #4762: one until_merged target of a dispatch hold (its evaluated state).
+	"RunDispatchHoldTarget",
 	"RunHostDispatcher", // E88.2 / #4526
 	"RunLatency",
 	"RunLiveValidation",
