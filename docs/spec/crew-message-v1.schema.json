@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://fishhawk.dev/spec/crew-message-v1.schema.json",
   "title": "Fishhawk crew message (crew-message-v1)",
-  "description": "A typed, addressed message one crew role sends another, implementing ADR-081 (#3727) rules 1-3. NOT a plan ArtifactKind: it is a standalone contract with its own schema and its own Go package (backend/internal/crewmessage), so plan-standard-v1 stays frozen and a crew message never routes through the plan validator. A message is ADVICE, NEVER AN ORDER (rule 2): the shape below can express a question, an observation, a request or an escalation, and it deliberately cannot express a scope path, a constraint, a delegation or a gate outcome — every object closes with additionalProperties:false and no property name anywhere is drawn from the authority vocabulary. Addresses are ROLES, never model instances (rule 3): sender_role and recipient_role draw from a closed enum, so a model identifier or an agent instance name is structurally unaddressable. SCHEMA-ONLY VALIDATION IS NOT SUFFICIENT: the crew-role enum admits 'implementer' because the implementer is a real crew role and a legal SENDER, so this schema ALONE accepts recipient_role: implementer. ARCHITECTURE section 6 invariant #8 (no message is ever delivered to an implement stage) is enforced ONLY by the Go validator crewmessage.Validate, which is the single source of truth for addressability. Every consumer MUST call it; a bare check-jsonschema run does not enforce that rule.",
+  "description": "A typed, addressed message one crew role sends another, implementing ADR-081 (#3727) rules 1-3. NOT a plan ArtifactKind: it is a standalone contract with its own schema and its own Go package (backend/internal/crewmessage), so plan-standard-v1 stays frozen and a crew message never routes through the plan validator. A message is ADVICE, NEVER AN ORDER (rule 2): the shape below can express a question, an observation, a request or an escalation, and it deliberately cannot express a scope path, a constraint, a delegation or a gate outcome — every object closes with additionalProperties:false and no property name anywhere is drawn from the authority vocabulary. Addresses are ROLES, never model instances (rule 3): sender_role and recipient_role draw from a closed enum, so a model identifier or an agent instance name is structurally unaddressable. SCHEMA-ONLY VALIDATION IS NOT SUFFICIENT: the crew-role enum admits 'implementer' because the implementer is a real crew role and a legal SENDER, so this schema ALONE accepts recipient_role: implementer. ARCHITECTURE section 6 invariant #8 (no message is ever delivered to an implement stage) is enforced ONLY by the Go validator crewmessage.Validate, which is the single source of truth for addressability. Every consumer MUST call it; a bare check-jsonschema run does not enforce that rule. Two recipient-anchor rules ARE schema rules and live in the root allOf below: a message to 'operator' must be run-anchored, and a message to 'watch' must be repository-anchored (ADR-151 D7). Which types and recipients the watch may SEND is a route rule enforced by the server, as the first-officer lane is.",
 
   "type": "object",
   "additionalProperties": false,
@@ -28,11 +28,11 @@
     },
     "sender_role": {
       "$ref": "#/$defs/crew-role",
-      "description": "The role that sent the message. On the wire the server DERIVES this from the token's executing stage and never reads it from a request body (ADR-081 rule 3); the field exists so a stored or rendered message is self-describing."
+      "description": "The role that sent the message. On the wire the server DERIVES this from the token's executing stage and never reads it from a request body (ADR-081 rule 3); the field exists so a stored or rendered message is self-describing. 'watch' is server-derived for a watch-seat token (ADR-151 D2), and 'operator' is never a sender: no identity derives it, and an operator identity sends as captain."
     },
     "recipient_role": {
       "$ref": "#/$defs/crew-role",
-      "description": "The role the message is addressed to. Invariant #8 forbids addressing a role an implement stage executes; that rule is NOT expressed here (the enum admits implementer as a legal sender) and lives in crewmessage.CanReceive."
+      "description": "The role the message is addressed to. Invariant #8 forbids addressing a role an implement stage executes; that rule is NOT expressed here (the enum admits implementer as a legal sender) and lives in crewmessage.CanReceive. The anchor a recipient admits IS expressed here, by the two recipient-anchor arms of the root allOf: 'operator' takes only a run_id anchor and 'watch' only a repository anchor."
     },
     "anchor": { "$ref": "#/$defs/anchor" },
     "payload": {
@@ -110,6 +110,28 @@
           }
         }
       }
+    },
+    {
+      "description": "A message to 'operator' is read by the driver of one run, so it must be run-anchored (ADR-151 D7). A notice for everyone on a repository is addressed to the captain on a repository anchor, which any read:audit operator also lists.",
+      "if": {
+        "required": ["recipient_role"],
+        "properties": { "recipient_role": { "const": "operator" } }
+      },
+      "then": {
+        "required": ["anchor"],
+        "properties": { "anchor": { "required": ["run_id"] } }
+      }
+    },
+    {
+      "description": "A message to 'watch' must be repository-anchored: the officer of the watch reads only its own repository's anchor (ADR-151 D2, D7).",
+      "if": {
+        "required": ["recipient_role"],
+        "properties": { "recipient_role": { "const": "watch" } }
+      },
+      "then": {
+        "required": ["anchor"],
+        "properties": { "anchor": { "required": ["repository"] } }
+      }
     }
   ],
 
@@ -124,15 +146,17 @@
         "security",
         "reviewer",
         "implementer",
-        "first_officer"
+        "first_officer",
+        "watch",
+        "operator"
       ],
-      "description": "The closed crew vocabulary (ADR-081 rules 3 and 8, plus E78's plan-fit reviewer persona). An ENUM, never a free string, so a model identifier ('claude-opus-5') or an agent instance name can never be an address. 'implementer' is a member ON PURPOSE: the implementer is a real crew role and a legal sender_role. What invariant #8 forbids is ADDRESSING one, and that refusal lives in crewmessage.CanReceive so it is a live, testable control rather than dead code masked by a narrower enum. 'first_officer' is the ADR-089 seat (E85.6 / #4148): it is server-derived for a seat-subject token, sends only finding and notice messages to the captain, and is addressable by the captain. Adding a role is an additive change within this major."
+      "description": "The closed crew vocabulary (ADR-081 rules 3 and 8, plus E78's plan-fit reviewer persona). An ENUM, never a free string, so a model identifier ('claude-opus-5') or an agent instance name can never be an address. 'implementer' is a member ON PURPOSE: the implementer is a real crew role and a legal sender_role. What invariant #8 forbids is ADDRESSING one, and that refusal lives in crewmessage.CanReceive so it is a live, testable control rather than dead code masked by a narrower enum. 'first_officer' is the ADR-089 seat (E85.6 / #4148): it is server-derived for a seat-subject token, sends only finding and notice messages to the captain, and is addressable by the captain. 'watch' is the ADR-151 officer of the watch (E116.4 / #5713): it is server-derived for a watch-seat token, sends only notice and escalation messages (to captain or operator, an escalation only to captain on its seat repository; route rules), and is addressable on a repository anchor. 'operator' is RECIPIENT-ONLY: no identity derives it (an operator identity sends as captain), and a message to it is read by the run's driver on a run anchor. Adding a role is an additive change within this major."
     },
 
     "anchor": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Exactly one of the three anchors. All three members are declared optional and the oneOf below admits precisely one: a document carrying none matches zero arms, and a document carrying two or three matches more than one, so both are rejected.",
+      "description": "Exactly one of the four anchors. All four members are declared optional and the oneOf below admits precisely one: a document carrying none matches zero arms, and a document carrying two or more matches more than one, so both are rejected.",
       "properties": {
         "run_id": {
           "type": "string",
@@ -148,12 +172,20 @@
           "type": "string",
           "minLength": 1,
           "description": "A settled decision, e.g. \"ADR-081\". The historian's precedent query and the architect's contradiction check both anchor here."
+        },
+        "repository": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 255,
+          "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$",
+          "description": "A forge repository, e.g. \"kuhlman-labs/fishhawk\": addresses everyone on that repository (ADR-151 D7). Anchors a run-less message on the account's global chain (ADR-081 D2 option 2), like issue_ref and decision_record_id. The pattern is the watch-seat repository charset, RE2- and ECMA-safe."
         }
       },
       "oneOf": [
         { "required": ["run_id"] },
         { "required": ["issue_ref"] },
-        { "required": ["decision_record_id"] }
+        { "required": ["decision_record_id"] },
+        { "required": ["repository"] }
       ]
     },
 
