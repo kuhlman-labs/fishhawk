@@ -415,6 +415,7 @@ The v0 REST API exposes **195 operations** across the paths below, generated fro
 | `POST` | `/v0/repos/{owner}/{name}/delegation/confirm` | The sitting captain confirms one workflow's delegation exactly as shown |
 | `POST` | `/v0/repos/{owner}/{name}/delegation/lower` | The sitting captain proposes a strictly lower delegation for one workflow |
 | `GET` | `/v0/repos/{owner}/{name}/merge-queue` | Get a repository's per-base merge queue |
+| `GET` | `/v0/repos/{owner}/{name}/watch-status` | Get a repository's watch status |
 | `GET` | `/v0/acceptance-triage/stats` | Get acceptance-triage statistics |
 | `GET` | `/v0/stages/{stage_id}` | Get a stage |
 | `GET` | `/v0/stages/{stage_id}/artifacts` | List artifacts for a stage |

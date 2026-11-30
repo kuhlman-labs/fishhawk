@@ -660,6 +660,58 @@ func TestMCPToolScopeTable_GetMergeQueueMirrorsHandler(t *testing.T) {
 	}
 }
 
+// TestMCPToolScopeTable_GetWatchStatusMirrorsHandler (#5712):
+// fishhawk_get_watch_status carries read:audit with no runBoundSubjectOK, the
+// stricter of handleGetWatchStatus's two scopes (the table is anyOf only; the
+// inner REST call enforces read:runs). read:runs + read:audit passes both; a
+// token with read:runs only, or other scopes, is refused by both; a run-bound
+// token at its minted vocabulary is refused by both; and a read:audit-only token,
+// which the row admits, is refused by the REST call naming read:runs, so the
+// row never widens what the route serves.
+func TestMCPToolScopeTable_GetWatchStatusMirrorsHandler(t *testing.T) {
+	rule, ok := mcpToolScopeFor("fishhawk_get_watch_status")
+	if !ok {
+		t.Fatal("fishhawk_get_watch_status has no scope rule")
+	}
+	if strings.Join(rule.anyOf, ",") != scopeGateViewRead || rule.runBoundSubjectOK {
+		t.Errorf("rule = %+v, want anyOf [%s], no run-bound subject", rule, scopeGateViewRead)
+	}
+	s := New(Config{Addr: "127.0.0.1:0", CampaignRepo: newFakeCampaignRepo(), RunRepo: newFakeRepo()})
+	get := func(id Identity) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/v0/repos/x/y/watch-status", nil)
+		req.SetPathValue("owner", "x")
+		req.SetPathValue("name", "y")
+		w := httptest.NewRecorder()
+		s.handleGetWatchStatus(w, withIdentity(req, id))
+		return w
+	}
+	both := Identity{Subject: "github:op", TokenID: "tok", Scopes: []string{"read:runs", scopeGateViewRead}}
+	if w := get(both); w.Code != http.StatusOK {
+		t.Errorf("read:runs + read:audit = %d %s, want 200", w.Code, w.Body.String())
+	}
+	if !rule.satisfiedBy(both) {
+		t.Error("row refuses read:runs + read:audit, which the handler admits")
+	}
+	runsOnly := Identity{Subject: "github:op", TokenID: "tok", Scopes: []string{"read:runs", "write:runs", "write:approvals"}}
+	if w := get(runsOnly); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), scopeGateViewRead) {
+		t.Errorf("read:runs only = %d %s, want 403 insufficient_scope naming read:audit", w.Code, w.Body.String())
+	}
+	if rule.satisfiedBy(runsOnly) {
+		t.Error("row admits a token without read:audit, which the handler refuses")
+	}
+	auditOnly := Identity{Subject: "github:op", TokenID: "tok", Scopes: []string{scopeGateViewRead}}
+	if w := get(auditOnly); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "read:runs") {
+		t.Errorf("read:audit only = %d %s, want 403 insufficient_scope naming read:runs (the inner REST check the anyOf row relies on)", w.Code, w.Body.String())
+	}
+	runBound := Identity{Subject: "mcp:run:" + uuid.NewString(), TokenID: "tok-run", Scopes: []string{scopeRunBoundRead}}
+	if w := get(runBound); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "run_token_forbidden") {
+		t.Errorf("run-bound = %d %s, want 403 run_token_forbidden", w.Code, w.Body.String())
+	}
+	if rule.satisfiedBy(runBound) {
+		t.Error("row admits a run-bound token the handler refuses")
+	}
+}
+
 // TestMCPToolScopeTable_RecordEscapeRequiresWriteRuns pins the
 // fishhawk_record_escape row (E94.3 / #4694) to {anyOf: [write:runs]} with no
 // runBoundSubjectOK, mirroring escape.go handleRecordEscape: it refuses every
