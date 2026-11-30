@@ -7310,6 +7310,15 @@ type Stage struct {
 	// distinct from absent. The json tag MUST byte-match the backend or the
 	// field silently decodes to nil — the #371-class wire-mirror trap.
 	ReviewAgentsConfigured *int `json:"review_agents_configured,omitempty" jsonschema:"implement stage only: the workflow-declared agent reviewer count, an expectation signal (greater than 0 means an implement review round is expected), not the round's completeness threshold; it can be lower than a started round's configured_agents when reviewer personas attach. 0 means no agent round will run; absent means unknown"`
+	// AcceptanceProvisioner mirrors the backend
+	// stageResponse.acceptance_provisioner (ADR-086 decision 4 / #3796): the
+	// acceptance stage's declared target.provisioner NAME, or `none` for an
+	// externally managed target; never command text. Empty means undeclared
+	// (a non-acceptance stage, an acceptance stage without a target, an older
+	// backend, an action endpoint). The json tag MUST byte-match the backend or
+	// the field silently decodes to "" and a declared stage reads as
+	// undeclared — the #371-class wire-mirror trap.
+	AcceptanceProvisioner string `json:"acceptance_provisioner,omitempty" jsonschema:"acceptance stage only: the declared target.provisioner name the runner host resolves from its FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD registry, or none for an externally managed target; never command text; absent means the stage declares no target"`
 	// Progress mirrors the backend stageResponse.progress (#2541): the runner's
 	// mid-execution stage_progress heartbeat, so a mid-stage poll projects real
 	// activity (last_event / turns / tokens) onto the stage-wait status instead
