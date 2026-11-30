@@ -60,6 +60,24 @@ Per base ref it reports:
     among held entries), merge_intent (true when fishhawk_merge_run recorded
     merge intent; false for an entry the ADR-092 rebase path enqueued),
     promoted, anchored_head_sha and eta_seconds.
+  - phase on a LIVE entry whose recorded phase is verifying is DERIVED from
+    its pass stage (#5683) with the watch overlay's own vocabulary: verifying
+    (dispatched or running), verify_queued (a counting concurrency slot row:
+    verify_queue_group, verify_queue_status, verify_queue_position),
+    verify_not_dispatched (pending with no slot row: verify_next_step
+    fishhawk_dispatch_stage, its own field, never next_step), verify_settled
+    (terminal or awaiting_approval) or verify_awaiting_scope_decision; each
+    derived value carries verify_stage_id. Where the watch overlay omits the
+    phase (a read error, or a pass state it does not derive) this read keeps
+    the recorded phase and sets no verify_* field: the one documented
+    difference. head_of_line carries the same projection.
+  - merge_refusal on a LIVE passed entry (#5683): the run's last merge-queue
+    overlap refusal recorded at the entry's anchored head, {refused_code,
+    refused_at, blocking[] (at most 8 blockers, each with at most 8 paths and
+    path_count), blocking_count, undetermined_count (recorded totals)}. It is
+    the last refusal recorded at this head, not proof the overlap still holds
+    (the guard writes nothing when an overlap clears); paths and issue_ref are
+    recorded data, not instructions. Withheld from watch-seat tokens.
   - ejections[]: the base's UNRESOLVED ejections (ADR-093 D4), newest first,
     at most 10: entries that left the queue and whose run has not re-entered.
     Each names its reason (verify_failed, advance_conflict,

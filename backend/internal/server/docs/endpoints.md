@@ -911,7 +911,11 @@ restores) reads `verify_settled`; `awaiting_scope_decision` reads
 `verify_slot`) or `verify_not_dispatched`. Any other pass state
 (`awaiting_input`, `awaiting_children`, the deployment waits) omits the phase
 (`phase_unavailable: true`, `run_stages` / `not_derived`), as does a failed
-slot or stage read. Applied to `entries[]` and `head_of_line`.
+slot or stage read. Applied to `entries[]` and `head_of_line`. The merge-queue
+read, run read and gate view derive the same phase with this function
+([merge-queue.md](merge-queue.md) § "Head-of-line wire projections"); the one
+documented difference is a read error or underived state: watch OMITS the
+phase, those surfaces KEEP the recorded `verifying`.
 
 **`unavailable`.** Sources: `repository_all_stop`,
 `dispatch_hold_until_merged`, `merge_queue_wait_statistics` (always
