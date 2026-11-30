@@ -153,8 +153,8 @@ func TestMergeQueueRead_FIFOPositionsIntentHeadOfLineAndETA(t *testing.T) {
 		t.Errorf("head_of_line = %+v, want A live/verifying anchored a1, current a2", hol)
 	}
 	if base.ETABasis.Samples != 3 || base.ETABasis.MedianSeconds == nil || *base.ETABasis.MedianSeconds != 60 ||
-		!strings.Contains(base.ETABasis.Note, "operator's merge step") {
-		t.Errorf("eta_basis = %+v, want 3 samples, median 60, a note naming the operator merge step", base.ETABasis)
+		!strings.Contains(base.ETABasis.Note, "operator's merge step") || base.ETABasis.Note != mergeQueueETABasisNote {
+		t.Errorf("eta_basis = %+v, want 3 samples, median 60, the depth-1 note naming the operator merge step", base.ETABasis)
 	}
 
 	// From the raw bytes: merge_intent is ON the wire as false for B (absent
@@ -180,10 +180,39 @@ func TestMergeQueueRead_FIFOPositionsIntentHeadOfLineAndETA(t *testing.T) {
 	if one := decodeMergeQueue(t, getMergeQueue(t, f.srv, "base_ref="+mcqBase, mqrOperator(""))); len(one.Bases) != 1 || len(one.Bases[0].Entries) != 3 {
 		t.Errorf("base_ref=%s = %+v, want the same three entries", mcqBase, one.Bases)
 	}
-	empty := decodeMergeQueue(t, getMergeQueue(t, f.srv, "base_ref=release", mqrOperator("")))
+	emptyW := getMergeQueue(t, f.srv, "base_ref=release", mqrOperator(""))
+	empty := decodeMergeQueue(t, emptyW)
 	if len(empty.Bases) != 1 || empty.Bases[0].BaseRef != "release" || len(empty.Bases[0].Entries) != 0 ||
 		empty.Bases[0].HeadOfLine != nil || empty.Bases[0].ETABasis.Samples != 0 || empty.Bases[0].ETABasis.MedianSeconds != nil {
 		t.Errorf("base_ref=release = %+v, want one empty block, no head of line, no median", empty.Bases)
+	}
+	// From the empty block's raw bytes (ADR-150 D8, #5651): the additive keys
+	// are ON the wire for a base with no entry, unplaced_reservation is
+	// absent, and an empty base resolves with no run (declared 1, reasons []).
+	var rawEmpty struct {
+		Bases []map[string]json.RawMessage `json:"bases"`
+	}
+	if err := json.Unmarshal(emptyW.Body.Bytes(), &rawEmpty); err != nil || len(rawEmpty.Bases) != 1 {
+		t.Fatalf("decode raw release block: %v\n%s", err, emptyW.Body.String())
+	}
+	for _, k := range []string{"effective_depth", "train_revision", "train", "wait"} {
+		if _, ok := rawEmpty.Bases[0][k]; !ok {
+			t.Errorf("the release block carries no %q key:\n%s", k, emptyW.Body.String())
+		}
+	}
+	if _, ok := rawEmpty.Bases[0]["unplaced_reservation"]; ok {
+		t.Errorf("the release block carries unplaced_reservation, want it absent")
+	}
+	for k, want := range map[string]string{
+		"effective_depth": `{"declared":1,"depth":1,"reasons":[]}`, "train_revision": "0", "train": "[]",
+	} {
+		if got := string(rawEmpty.Bases[0][k]); got != want {
+			t.Errorf("release block %s = %s, want %s", k, got, want)
+		}
+	}
+	var emptyWait mergeQueueWaitView
+	if err := json.Unmarshal(rawEmpty.Bases[0]["wait"], &emptyWait); err != nil || emptyWait.Samples != 0 || emptyWait.Note != mergeQueueWaitNote {
+		t.Errorf("release block wait = %s, want samples 0 and the wait note", rawEmpty.Bases[0]["wait"])
 	}
 }
 

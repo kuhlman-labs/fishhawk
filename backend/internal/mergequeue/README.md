@@ -1095,3 +1095,50 @@ decides.
   `Rebuild(depth_changed)`. `DepthInputs` holds comparable scalars only, and
   `TestDepthSignal_ChangesOnEveryInput` requires a flip per field, so a new
   input cannot be added without reaching the signal.
+
+## Queue read surface (D8)
+
+Two optional read capabilities back ADR-150 D8's per-base queue read
+(#5651). Each is a separate interface like `EjectionReader`, so every
+existing fake keeps compiling and a caller without one degrades. Neither
+writes, takes a row lock or takes an advisory lock. This section extends
+§ "Contract", § "Train", § "Atomicity and lock order" and § "Tenancy" for
+these two reads.
+
+- **`LandingWaitReader.RecentLandingWaits(base, limit)`** → `[]time.Duration`
+  (`landing_wait.go`): the landing wait (`settled_at − enqueued_at`, database
+  clock) of the base's newest `limit` `merged` entries, newest settle first
+  (`settled_at DESC, id DESC`), account-scoped through `runs.account_id` like
+  `ListForBase`. It differs from `RecentLineTurns` in its start: a line turn
+  starts at admission, and a landing wait starts at enqueue, so a merged
+  entry never admitted still counts. Ejected and dropped rows are skipped. A
+  negative interval reads as 0. `limit < 1` is `ErrInvalidRequest`; never
+  nil. One statement.
+  `TestRecentLandingWaits_EnqueueToSettleNewestTwentyAccountScoped` seeds 21
+  merged rows with `admitted_at` distinct from `enqueued_at` on every row (an
+  admission basis reads different durations), a never-admitted merged row
+  among them, a huge wait on the 21st and oldest row (beyond the limit of
+  20), and a newer ejected row, a newer merged row on another base and a
+  newer merged row in a second account on the same base, each of which would
+  lead the list if its predicate were gone.
+- **`TrainViewReader.TrainView(base)`** → `TrainView` (`train_view.go`): the
+  train row, the derived slots, the live candidates and the unresolved
+  landing reservation, read in ONE `RepeatableRead` + `ReadOnly` transaction,
+  so the revision, the positions and their candidates come from one
+  snapshot. `Found=false` (no train row) reads `Revision` 0, and `Slots` are
+  still derived from the queue (`deriveSlots` over `readSnapshotTx`). `Slots`
+  and `Candidates` are never nil; `Reservation` is nil when none is
+  unresolved. `Candidates` are `Candidates`' rows in its order, and the
+  reservation is `UnresolvedReservation`'s row. Every statement is
+  lock-free: the train row is `Train`'s unlocked query, NOT `trainRowTx`,
+  because a read-only transaction refuses `SELECT ... FOR UPDATE` (SQLSTATE
+  25006). The train, candidate and reservation statements each carry the
+  explicit account predicate (`IS NOT DISTINCT FROM`), per § "Tenancy".
+  `TestTrainView_ConsistentSnapshot` runs on the real store, so a locking
+  read inside the transaction fails it. It stops the base through `Stop`
+  BEFORE seeding candidates (a stop invalidates unreserved candidates) and
+  pins the revision, the stop columns, three slots with their live
+  candidates, an invalidated candidate excluded, and the reservation, then a
+  resolved reservation reading as nil. `TestTrainView_NoTrainRowDerivesSlots`
+  pins the no-row read and `TestTrainView_AccountScoped` an untenanted, a
+  tenanted and a third account's view of the same repository and base.
