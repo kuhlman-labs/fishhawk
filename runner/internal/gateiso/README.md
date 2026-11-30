@@ -25,22 +25,28 @@ there is still no second exec path.
 | `FISHHAWK_GATE_IMAGE_ALLOWLIST` | comma/whitespace list of registry hosts, namespace prefixes, repositories, exact digests | empty (no allowlist) | the operator image allowlist a DECLARED `gate_container` image, and every base of a declared build, must pass (`ParseAllowlist`; grammar in § "Declared gate image"). An invalid entry is a startup config error naming it. Never applied to `FISHHAWK_GATE_IMAGE` (operator-chosen) |
 | `FISHHAWK_GATE_BUILD` | `allow` \| `deny` | empty = the profile default (`hosted` deny, `local`/`self-hosted` allow) | whether a declared `gate_container` `dockerfile`/`context` build may run (`ParseBuildPolicy`; any other value is a startup config error) |
 | `FISHHAWK_GATE_CACHE` | `process` \| `off` | `process` | the container path's `GOCACHE` / golangci-lint cache posture (`ParseCacheMode`; any other value is a startup config error naming it and both valid values): `process` keeps them in ONE named volume per runner process, `off` keeps the pre-#3967 per-exec cold caches (also the measurement's cold arm). § "Persistent cache volume" |
+| `FISHHAWK_GATE_MEMORY` | a positive whole number with an optional `b`/`k`/`m`/`g` suffix (case-insensitive), at least `6m`, e.g. `6g` | empty (unbounded) | the CONTAINER path's per-container memory bound (`ParseMemory`; a value outside the grammar, below `6m` or overflowing is a startup config error naming the variable and the value). Applied as `--memory` to EACH gate container AND each Postgres gate service, independently. Ignored, with one `gate_bounds_ignored` log line, on every other path. § "Resource bounds (#5663)" |
+| `FISHHAWK_GATE_CPUS` | a decimal with at most two fractional digits, at least `0.01`, at most the RUNNER host's CPU count, e.g. `4` or `1.5` | empty (unbounded) | the CONTAINER path's per-container CPU bound (`ParseCPUs`; any other value is a startup config error naming the variable and the value). Applied as `--cpus` to each gate container and each Postgres service, and lowers the gate's `GOMAXPROCS` / `FISHHAWK_TEST_P` defaults. The startup check compares against the runner host's CPUs, NOT a container VM's. Ignored off the container path (`gate_bounds_ignored`). § "Resource bounds (#5663)" |
 | `FISHHAWK_GATE_DOCKER_CONFIG` | an absolute path to a docker config dir | empty (the runner-owned anonymous config) | an operator-prepared docker config dir the container path's runtime CLI calls use for registry credentials (`LoadOperatorDockerConfig`: absolute, a directory, a `config.json` whose top level is a JSON object, helper names matching `^[A-Za-z0-9._-]+$`; any defect is a startup config error naming the variable). Validated at startup, never removed. Unset, every runtime call runs credential-free. § "Runtime CLI credentials" |
 
 A config error (bad mode/profile, an unknown `FISHHAWK_GATE_SERVICES` member,
 an invalid `FISHHAWK_GATE_IMAGE_ALLOWLIST` entry, `FISHHAWK_GATE_BUILD` or
-`FISHHAWK_GATE_CACHE` value, a defective `FISHHAWK_GATE_DOCKER_CONFIG`, or
+`FISHHAWK_GATE_CACHE` value, a defective `FISHHAWK_GATE_DOCKER_CONFIG`, an
+invalid `FISHHAWK_GATE_MEMORY` or `FISHHAWK_GATE_CPUS` value, or
 `hosted` with an explicit `clone` / `clone-sandbox` —
 `ProfileForbidsFallback`) fails the runner at startup with
 `runner_failed reason=config` BEFORE any backend contact. A valid config logs
 `gate_isolation_configured` (mode, profile, image, credentials
-(`anonymous` | `operator_config`), services, postgres_image,
+(`anonymous` | `operator_config`), services, postgres_image, memory, cpus
+(the normalized bounds, empty when unbounded),
 allowlist_entries, build, cache — `cache` is the LAST field); the first gate exec logs `gate_isolation_selected`
 carrying the whole `Selection` JSON (path, mode, profile, image, the classified
 runtime including its endpoint, the sandbox probe, the reason, and — on the
 container path only, stamped by the runner, never by `Select` — `credentials`). The same
 selection is recorded on the gate evidence once a gate reaches the exec seam
-(#2135, see § "Evidence" below).
+(#2135, see § "Evidence" below). A bounded runner whose selection is not the
+container path logs `gate_bounds_ignored` (memory, cpus, path) once: only the
+container path can apply the bounds.
 
 **Documented residual (test-pinned, approval condition 6 of #2134): the profile
 is declared, not detected.** A hosted deployment that forgets
@@ -395,7 +401,8 @@ probed under a bound and fail fast as `container_credentials_blocked`.
 ```
 <docker --host | podman --url> unix://<validated socket>
   run --rm --name fishhawk-gate-<hex> --network=none --cap-drop=ALL
-  --security-opt=no-new-privileges --workdir /work (--user <uid>:<gid> | --userns=keep-id)
+  --security-opt=no-new-privileges [--memory=<m>] [--cpus=<c>]
+  --workdir /work (--user <uid>:<gid> | --userns=keep-id)
   -v <checkout>:/work
   ( -v <gocache>:/gocache -v <gomodcache>:/gomodcache -v <lintcache>:/lintcache
   | -v <gomodcache>:/gomodcache -v fishhawk-gate-cache-<run>-<stage>-<hex>:/gatecache )
@@ -568,7 +575,8 @@ into the container narrowed.
 
 | Variable | Container sees | Why |
 |---|---|---|
-| `GODEBUG`, `GOEXPERIMENT`, `GOFIPS140`, `GO111MODULE`, `GOGC`, `GOMAXPROCS`, `GOMEMLIMIT`, `GOTRACEBACK` | the inherited value, verbatim | platform-independent tuning |
+| `GODEBUG`, `GOEXPERIMENT`, `GOFIPS140`, `GO111MODULE`, `GOGC`, `GOMEMLIMIT`, `GOTRACEBACK` | the inherited value, verbatim | platform-independent tuning |
+| `GOMAXPROCS` | unbounded gate: the inherited value, verbatim (an extra wins). CPU-bounded gate (#5663): `min(inherited or extra value, ceil(C))`, pinned after extras and the image ref | platform-independent tuning; a bounded gate's default is sized to its CPU quota (§ "Resource bounds (#5663)") |
 | `GOFLAGS` | the inherited value after `containerGoflags` | see the rules below |
 | `HOME`, `GOPATH`, `GOCACHE`, `GOMODCACHE`, `GOLANGCI_LINT_CACHE`, `GOPROXY`, `GOTOOLCHAIN` | the runner pin, whatever was inherited | cache and toolchain pins (drop-then-append) |
 | `GOROOT`, `GOTOOLDIR`, `GOBIN`, `GOENV`, `GOWORK`, `GOMOD`, `GOCACHEPROG`, `GOCOVERDIR`, `GOTMPDIR`, `GOAUTH` | absent | name host paths or host-only programs that do not exist in the container |
@@ -591,6 +599,73 @@ by `TestContainerEnv_HostGoVarsNeverCross`, `TestContainerGoflags`,
 `cmd/fishhawk-runner`. Because the host `GOROOT` no longer crosses, AGENTS.md's
 `go env -w GOTOOLCHAIN=go1.25.6` remedy is safe on a host that also runs the
 container path.
+
+### Resource bounds (#5663)
+
+Opt-in (`resources.go`, E114.9). With `FISHHAWK_GATE_MEMORY` and
+`FISHHAWK_GATE_CPUS` unset or empty, `ContainerSpec.Resources` and
+`PostgresService.Resources` are zero and every argv and the container env are
+byte-identical to an unbounded runner: the unedited `TestBuildArgv_Golden`,
+`TestBuildArgv_CacheVolumeGolden` and `TestPostgresServiceArgv_Golden` pin it.
+
+When set, the bound renders as `[--memory=<m>] [--cpus=<c>]` right after
+`--security-opt=no-new-privileges` on the gate container's `run`, on its
+work-tree preflight (a copy of the same spec) and on the Postgres service's
+`run -d` (ADR-088 invariant 2's runner ceiling). Each container is bounded
+independently, so one exec's worst case is the SUM of the gate's and the
+service's bounds. `BuildArgv` and the service argv refuse a malformed or
+non-normalized hand-built `Resources` (`ErrContainerSpec`) with no argv.
+
+**The cgroup flags are the control.** A CPU bound also pins two DEFAULTS into
+the gate container's env (`Resources.GateEnv`, applied by `WithResourceEnv`):
+
+| `FISHHAWK_GATE_CPUS` (C) | `GOMAXPROCS` = ceil(C) | `FISHHAWK_TEST_P` = min(4, max(1, floor(C/2))) |
+|---|---|---|
+| 0.25 / 1 | 1 | 1 |
+| 1.5 / 2 | 2 | 1 |
+| 4 | 4 | 2 |
+| 6 | 6 | 3 |
+| 8 / 14 | 8 / 14 | 4 |
+
+`scripts/test` reads `FISHHAWK_TEST_P` as `go test -p` (default 4,
+`DefaultTestParallelism` mirrors it), so the derived value only ever LOWERS the
+default. Precedence: after `ContainerEnv`'s extras and the image ref, before the
+cache-volume env and the service env (which never touch these keys). An
+inherited or extra value ABOVE the derived one is lowered; one BELOW it is kept
+(the bound never raises an operator's own setting); a malformed or non-positive
+one takes the derived value. A memory-only bound derives nothing. These pins are
+defaults, not enforcement: code inside the gate can override them.
+
+**Sizing.** The 2026-10-08 canary's container verify peaked at about 4.2 GiB and
+about 12 cores at `-p 4`. Budget about 1 GiB per derived `FISHHAWK_TEST_P`, plus
+the compile and lint legs. `FISHHAWK_GATE_MEMORY` bounds the Postgres service
+too, and its RAM-backed PGDATA tmpfs is charged to that bound, so the value must
+also hold every database the suite creates (`pgtest` clones a migrated template
+per test). A service OOM surfaces as failing tests (a dropped connection), not
+as a provisioning failure. **Deadline risk (unmeasured).** A CPU bound slows the
+gate, while `scripts/test` gives each test binary the 20m `-timeout` default (the
+gate always uses it) and the implement stage's `verify.timeout` is 40m. The
+slowdown is UNMEASURED: time one bounded full verify before relying on a bound.
+Low CPU values may push the runner package past 20m.
+
+Residuals:
+
+- **OOM kill is a red tree.** A memory bound tighter than the suite needs makes
+  the kernel kill a test binary (`signal: killed`). That classifies as an
+  executed red tree routed to the fix agent, not category C.
+- **`--memory-swap` is unset**, so the runtime lets a container use swap equal to
+  `--memory` when the host has swap.
+- **A `--cpus` value above the container VM's CPUs** (Docker Desktop's VM can
+  have fewer than the runner host, which is what the startup check compares
+  against) is refused by the runtime at `run`. The committed-tree verify then
+  fails at the work-tree preflight (`gateUnavailable`, category C). An exec
+  with a gate service fails at the service `run -d` (also `gateUnavailable`).
+  Only an unmarked exec with no gate service sees the runtime's exit 125
+  output as its result. Size the bound at or below the VM's CPUs.
+- **Helper containers are unbounded:** the passwd read, the cache-volume
+  prepare and check helpers, and the service readiness/bootstrap `exec`s.
+- **An in-repo `gate_container` image BUILD is not bounded:** its `RUN` steps
+  run under the build, which these flags do not reach.
 
 ## Runtime CLI credentials (`dockerconfig.go`, E51.26 / [#4046](https://github.com/kuhlman-labs/fishhawk/issues/4046))
 
@@ -1109,14 +1184,15 @@ and is rendered — and validated — before any of them runs; a runtime with no
   stays as belt and braces should an overriding image declare another
   `VOLUME`. Fixture (m) inspects exactly one mount (type volume, the
   `fishhawk-gate-svc-` name) and a tmpfs at the PGDATA path.
-- **RAM-backed PGDATA (residual).** That tmpfs has no size option and the
-  service container no memory limit, so the databases the gate creates (it
-  holds `CREATEDB`) live in host memory, bounded only by the runtime's tmpfs
-  default. A hostile or simply large suite can pressure the runner host's
-  memory. Host availability only — the service has no egress — and the same
-  posture as the gate container, which sets no `--memory` or pids limit
-  either. A size cap waits on the operator walk showing what the full suite
-  needs.
+- **RAM-backed PGDATA (residual).** That tmpfs has no size option, so the
+  databases the gate creates (it holds `CREATEDB`) live in memory. By default
+  the service container has no memory limit, so they are bounded only by the
+  runtime's tmpfs default, and a hostile or simply large suite can pressure the
+  runner host's memory. With `FISHHAWK_GATE_MEMORY` set (#5663) the tmpfs is
+  charged to the service's `--memory` bound, and exhausting it surfaces as
+  failing tests, not a provisioning failure (§ "Resource bounds (#5663)").
+  Host availability only — the service has no egress. Neither container sets a
+  pids limit, and the tmpfs still has no size cap of its own.
 - **Readiness ordering (approval condition 3).** The image's temporary init
   server answers `pg_isready` before init completes, so the logs are read
   FIRST in every iteration (`PostgresInitComplete`). Pinned by
@@ -1424,6 +1500,7 @@ every host — no runtime skip, no refused-state theater.
 | (o) `TestGateContainer_CacheVolumeWarmWithinProcessFreshAcrossProcesses` | `FISHHAWK_GATE_CACHE=process` (#3967): state A's exec 1 prints the runner uid, `GOCACHE=/gatecache/gocache` and WRITES a marker into it (the prepare helper's ownership, live); A's exec 2 finds the marker (warm within a process); state B — a second runner process, a different run/stage — mounts a different volume and finds nothing (fresh across processes); the positive control C (cache off) does NOT see its own exec-1 marker, so warm discriminates on the volume; A's gate argv mounts `/gatecache` BY NAME (a volume that `BelongsTo` A's run/stage, never an absolute path) beside `--network=none`; a host-side `volume inspect` shows the `org.fishhawk.gate-cache` label before `A.cleanup()` and fails after it |
 | (p) `TestGateContainer_PublicPullIgnoresBlockingCredsStore` | #4046, docker only: with the inherited `DOCKER_CONFIG` naming a `credsStore` whose helper never answers, the PRECONDITION is that a direct `docker pull` under it, in its own process group, has NOT completed within 15s and did invoke the helper (then the group is killed; a completed pull FAILS the fixture as non-discriminating); `DetectRuntime` under the same config stays SAFE with zero helper calls; a declared tag-only image (always pulled) then passes the gate, the pull ran under the runner-owned config, the helper was never invoked, and `cleanup()` removes the minted dir |
 | (q) `TestGateContainer_SafeDirectoryOverRootOwnedMountPoint` | #4390: with `/work` NOT a bind (so the daemon creates the mount point root-owned on every runtime, reproducing Docker Desktop's uid-0 bind root) and `/work/.git` the test uid's repository, the PRECONDITION arm (the production argv minus every `GIT_CONFIG_COUNT`/`KEY_n`/`VALUE_n` pair) prints `detected dubious ownership`, else the fixture skips naming that the runtime presents the mount point as the runner's uid; the PINNED arm (the argv as `BuildArgv` renders it, carrying `GIT_CONFIG_KEY_n=safe.directory` paired with `GIT_CONFIG_VALUE_n=/work`) prints `inside=true` and `status=ok` with no `dubious` line |
+| (s) `TestGateContainer_ResourceBoundsApplied` | #5663: with `FISHHAWK_GATE_MEMORY=512m`, `FISHHAWK_GATE_CPUS=1` and `FISHHAWK_GATE_SERVICES=postgres`, a concurrent `inspect` of the LIVE gate container and an `inspect` of the provisioned Postgres service each show `HostConfig.Memory=536870912` and 1e9 nano-CPUs (`NanoCpus`, or podman's `CpuQuota`/`CpuPeriod`), and the gate prints `GOMAXPROCS=1` and `FISHHAWK_TEST_P=1`; the unbounded control shows `Memory=0`, `NanoCpus=0` and no `FISHHAWK_TEST_P` or `GOMAXPROCS`, so the bounded arm discriminates on the bound |
 | (n) `TestGateContainer_SelfHostPgtestSuite` | OPT-IN (`FISHHAWK_GATE_SELFHOST_IMAGE`, the built `fishhawk-gate` image; counts toward the sentinel only when opted in and run): the REAL `pgtest` suite of the committed HEAD runs in the gate image over the socket DSN — pgx + golang-migrate, template bootstrap, per-test databases — exit 0, the PASS line, no `--- SKIP` |
 | (measure) `TestGateMeasure_ThreeWayFullVerify` (`gatemeasure_test.go`) | OPT-IN (`FISHHAWK_GATE_MEASURE_IMAGE`), NEVER counted toward the sentinel: the three-way full-verify walk of § "Persistent cache volume"; its pure helpers run in-loop via `TestGateMeasureHelpers` |
 | (h) `TestGateClone_PlantedRefNeverReachesPrimary` | clone path: plant never reaches the primary, lock path injected; the `git worktree add` sibling DOES leak the plant |

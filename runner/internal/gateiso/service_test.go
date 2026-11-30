@@ -119,6 +119,27 @@ func TestPostgresServiceRunArgv_Containment(t *testing.T) {
 	}
 }
 
+// TestPostgresServiceRunArgv_Resources (#5663): a bounded service carries
+// --memory=6g --cpus=4 right after no-new-privileges and before --user
+// postgres; the unbounded TestPostgresServiceArgv_Golden carries neither.
+func TestPostgresServiceRunArgv_Resources(t *testing.T) {
+	s := fixedService()
+	s.Resources = Resources{Memory: "6g", CPUs: "4"}
+	got, err := s.RunArgv(dockerRT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"docker", "--host", "unix://" + testSock, "run", "-d", "--name", s.Name,
+		"--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--memory=6g", "--cpus=4", "--user", "postgres",
+		"--label", "org.fishhawk.gate-service=postgres", "--tmpfs", "/var/lib/postgresql/data",
+		"-e", "PGDATA=/var/lib/postgresql/data/pgdata", "-e", "POSTGRES_USER=postgres", "-e", "POSTGRES_PASSWORD=s3cret",
+		"-e", "POSTGRES_INITDB_ARGS=--auth-local=scram-sha-256 --auth-host=scram-sha-256",
+		"-v", s.Name + ":/var/run/postgresql", "postgres:16.16-alpine"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("RunArgv\n got %q\nwant %q", got, want)
+	}
+}
+
 func TestServiceArgv_Refusals(t *testing.T) {
 	builders := func(s PostgresService) map[string]func(Runtime) ([]string, error) {
 		return map[string]func(Runtime) ([]string, error){
@@ -144,6 +165,7 @@ func TestServiceArgv_Refusals(t *testing.T) {
 		{"empty image", bad(func(s *PostgresService) { s.Image = "" }), dockerRT},
 		{"flag image", bad(func(s *PostgresService) { s.Image = "--privileged" }), dockerRT},
 		{"no password", bad(func(s *PostgresService) { s.superPassword = "" }), dockerRT},
+		{"malformed resources", bad(func(s *PostgresService) { s.Resources = Resources{Memory: "1g,--privileged"} }), dockerRT},
 	} {
 		for op, build := range builders(tc.svc) {
 			argv, err := build(tc.rt)

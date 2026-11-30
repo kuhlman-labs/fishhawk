@@ -708,6 +708,9 @@ NO_MODULES_MSG="scripts/test: could not enumerate go.work modules (go/jq unavail
 # fishhawk-test-postgres via `docker ps`. `go test -p n` still caps concurrent
 # test binaries; lower it on a constrained daemon with FISHHAWK_TEST_P (e.g.
 # FISHHAWK_TEST_P=2). `single` runs are unbounded.
+# Inside a bounded gate container (#5663) the runner pins FISHHAWK_TEST_P and
+# GOMAXPROCS from FISHHAWK_GATE_CPUS, never above this default:
+# gateiso.DefaultTestParallelism mirrors the 4 below, so change both together.
 TEST_P="${FISHHAWK_TEST_P:-4}"
 
 # Go's per-package default is 10m ("go test -timeout d" panics the binary past
