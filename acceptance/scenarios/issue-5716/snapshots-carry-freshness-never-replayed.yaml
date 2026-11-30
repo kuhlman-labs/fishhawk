@@ -1,0 +1,13 @@
+id: scenario:issue-5716/snapshots-carry-freshness-never-replayed
+statement: Every watch-events response whose watch-status composition succeeded carries a snapshots block marked delivery snapshot and replayed false, with observed_at and a per-runner and per-dispatcher age_seconds and fresh. When composition fails, the snapshots block is omitted and unavailable names the source; events[] is still served. No snapshot observation ever appears in events[], and a later read reports current state rather than history.
+verify_hint: 'HTTP: GET /v0/repos/{owner}/{name}/watch-events body has snapshots.delivery=snapshot, snapshots.replayed=false, snapshots.observed_at; runners[]/dispatchers[] entries (when a heartbeat exists) carry age_seconds and fresh; no events[] entry has delivery snapshot. Deciding test: TestWatchEvents_SnapshotsCarryFreshnessNeverReplayed.'
+steps: 'Posture B in the sanctioned checkout: cd backend && go test ./internal/server/ -count=1 -v -run ''TestWatch''. Live watch-events reads were refused at authorization (no read:audit token is available).'
+assertions:
+    expected: snapshots.delivery=snapshot, replayed=false, observed_at, and per-runner/per-dispatcher age_seconds and fresh; omitted with unavailable on composition failure
+    observed_at_record: TestWatchEvents_SnapshotsCarryFreshnessNeverReplayed, SnapshotCompositionFailureNamed, HostThresholdsUnavailableNamed and SnapshotChangeFlipsFingerprint PASS. The MCP tool description, seen live in tools/list, states that snapshots carry observed_at, age_seconds and fresh and are never replayed.
+origin:
+    issue: 5716
+    pr: 5787
+    run_id: 9a9a0cd6-a5f3-4f22-8733-5c472de75ec0
+    head_sha: 801874fc10355ee5a6206780e26cbe8e85f29a98
+    recorded_at: 2026-11-30T10:44:14Z

@@ -1,0 +1,13 @@
+id: scenario:issue-5716/invalid-cursor-refused
+statement: A malformed watch cursor, or a cursor minted for another repository, is refused with 400 invalid_watch_cursor naming the reason. It is never silently treated as a fresh start.
+verify_hint: 'HTTP: GET /v0/repos/{owner}/{name}/watch-events?cursor=garbage returns 400 error code invalid_watch_cursor with details.reason malformed; a cursor from repo A sent to repo B returns 400 with details.reason repo_mismatch. Deciding test: TestWatchEvents_InvalidCursorRefused.'
+steps: 'Posture B in the sanctioned checkout: cd backend && go test ./internal/server/ -count=1 -v -run ''TestWatch''. Live: the watch-events route refuses unauthenticated (401) and run-bound (403) callers before cursor parsing, and no read:audit token is available.'
+assertions:
+    expected: 400 invalid_watch_cursor with reason malformed or repo_mismatch
+    observed_at_record: TestWatchEvents_InvalidCursorRefused, CursorAheadRefused and InvalidLimitRefused PASS
+origin:
+    issue: 5716
+    pr: 5787
+    run_id: 9a9a0cd6-a5f3-4f22-8733-5c472de75ec0
+    head_sha: 801874fc10355ee5a6206780e26cbe8e85f29a98
+    recorded_at: 2026-11-30T10:44:14Z
