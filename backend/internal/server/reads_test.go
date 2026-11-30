@@ -2868,6 +2868,70 @@ func TestWithholdScopeOverlapFromRunBound_ScopeAmendmentRefusedWithheld(t *testi
 	}
 }
 
+// TestWithholdScopeOverlapFromRunBound_AcceptanceScenariosNotPushedWithheld
+// pins the #5307 interim ADR-106 deny-list entry: the predicate, then the
+// per-run read and the global feed, each with and without
+// ?category=acceptance_scenarios_not_pushed. A run-bound subject reads zero
+// such rows (their reason is untrusted runner-reported text); an operator
+// reads them. The seeded row is otherwise visible to the run-bound caller, so
+// deleting the category from the deny-list condition returns it.
+func TestWithholdScopeOverlapFromRunBound_AcceptanceScenariosNotPushedWithheld(t *testing.T) {
+	const cat = CategoryAcceptanceScenariosNotPushed
+	t.Run("predicate", func(t *testing.T) {
+		rid := uuid.New()
+		in := []*audit.Entry{
+			{RunID: &rid, Sequence: 1, Category: cat},
+			{RunID: &rid, Sequence: 2, Category: "plan_generated"},
+		}
+		out := withholdScopeOverlapFromRunBound(in, "mcp:run:"+rid.String())
+		if len(out) != 1 || out[0].Category != "plan_generated" {
+			t.Fatalf("run-bound withhold kept %d rows, want only plan_generated", len(out))
+		}
+		if got := withholdScopeOverlapFromRunBound(in, "github:op"); len(got) != 2 {
+			t.Fatalf("operator withhold kept %d rows, want 2 (unchanged)", len(got))
+		}
+	})
+	f := newRunBoundWithholdFixture(t, cat)
+	op := Identity{Subject: "github:op", TokenID: "tok-op", Scopes: []string{scopeGateViewRead}}
+	reads := map[string]func(string, Identity) *httptest.ResponseRecorder{
+		"per-run read": func(c string, id Identity) *httptest.ResponseRecorder {
+			q := ""
+			if c != "" {
+				q = "?category=" + c
+			}
+			return f.listRunAudit(q, id)
+		},
+		"global feed": func(c string, id Identity) *httptest.ResponseRecorder {
+			q := ""
+			if c != "" {
+				q = "&category=" + c
+			}
+			return f.listGlobalAudit(q, id)
+		},
+	}
+	for name, read := range reads {
+		t.Run(name, func(t *testing.T) {
+			for _, subject := range scopeOverlapWithholdSubjects(f.runB) {
+				runBound := Identity{Subject: subject, TokenID: "tok-run", Scopes: []string{"mcp:read", scopeGateViewRead}}
+				for _, c := range []string{"", cat} {
+					w := read(c, runBound)
+					if n := countAuditItemsInCategory(readAuditItems(t, w), cat); n != 0 {
+						t.Fatalf("run-bound %s %s (category=%q): %d acceptance_scenarios_not_pushed rows, want 0 — the entry is missing from withholdScopeOverlapFromRunBound", subject, name, c, n)
+					}
+					if strings.Contains(w.Body.String(), scopeOverlapWithholdMarker) {
+						t.Fatalf("run-bound %s %s (category=%q) leaks the row payload:\n%s", subject, name, c, w.Body.String())
+					}
+				}
+			}
+			for _, c := range []string{"", cat} {
+				if n := countAuditItemsInCategory(readAuditItems(t, read(c, op)), cat); n != 1 {
+					t.Fatalf("operator %s (category=%q): %d acceptance_scenarios_not_pushed rows, want 1", name, c, n)
+				}
+			}
+		})
+	}
+}
+
 // TestListRunAudit_RunBoundWithholdsEscapeRecorded pins A1.6 on GET
 // /v0/runs/{run_id}/audit for every run-bound subject shape (the run's own
 // token, another run's token, a malformed suffix): no escape_recorded row on
