@@ -244,6 +244,15 @@ var mcpToolScopes = map[string]mcpToolScopeRule{
 	// TestMCPToolScopeTable_GetWatchStatusMirrorsHandler.
 	"fishhawk_get_watch_status": {anyOf: []string{scopeGateViewRead}},
 
+	// fishhawk_await_watch_events (ADR-151 D3, E116.7 / #5716) polls GET
+	// /v0/repos/{owner}/{name}/watch-events, whose handleGetWatchEvents runs
+	// the watch status read's authorization prologue (authorizeWatchRead):
+	// the same refusals and the same read:runs AND read:audit. The row
+	// mirrors fishhawk_get_watch_status's: the stricter read:audit, the inner
+	// REST call enforcing read:runs, NO runBoundSubjectOK. Pinned by
+	// TestMCPToolScopeTable_AwaitWatchEventsMirrorsHandler.
+	"fishhawk_await_watch_events": {anyOf: []string{scopeGateViewRead}},
+
 	// product_report.go handleFileProductReport: mutually-exclusive switch —
 	// a run-bound token may file on its OWN run without write:runs; any other
 	// bearer must hold write:runs.
