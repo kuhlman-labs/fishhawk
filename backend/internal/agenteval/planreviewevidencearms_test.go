@@ -36,13 +36,14 @@ func recordIn(t *testing.T, sender MessageSender, in CatchRateInputs, path strin
 	return RecordCatchRateEvidence(context.Background(), sender, testCatchModel, in, path, now, opts)
 }
 
-// armsPinnedPair records a full, all-caught pin at catchT0 over a copied
-// checkout and returns its inputs and evidence path.
+// armsPinnedPair is a full, all-caught pin at catchT0 over a copied checkout:
+// its inputs (a private copy of the checkout) and evidence path (a private
+// copy of the once-per-process recording, catchCacheArmsPinned).
 func armsPinnedPair(t *testing.T) (CatchRateInputs, string) {
 	t.Helper()
 	in := copyPersonaRepo(t)
-	path := filepath.Join(t.TempDir(), "evidence.json")
-	if _, err := recordIn(t, armSender(t, in), in, path, catchT0, pin("initial baseline")); err != nil {
+	path, err := catchCacheWrite(t, catchCacheArmsPinned)
+	if err != nil {
 		t.Fatalf("record the pinned pair: %v", err)
 	}
 	return in, path
@@ -132,6 +133,7 @@ func assertPairBytes(t *testing.T, path string, before, beforeTrials []byte) {
 }
 
 func TestParseCatchRateArms(t *testing.T) {
+	t.Parallel()
 	env := func(v string) func(string) string {
 		return func(k string) string {
 			if k == CatchRateArmsEnv {
@@ -153,6 +155,7 @@ func TestParseCatchRateArms(t *testing.T) {
 }
 
 func TestCatchRateArmSelector(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		arms []string
 		want string
@@ -168,6 +171,7 @@ func TestCatchRateArmSelector(t *testing.T) {
 }
 
 func TestRecordCatchRateEvidence_FullRecordingStampsEveryArmRecordedAt(t *testing.T) {
+	t.Parallel()
 	path := freshCatchEvidence(t)
 	rec := readCatchEvidence(t, path)
 	if len(rec.Arms) != 5 || len(rec.Baseline.Arms) != 5 {
@@ -189,6 +193,7 @@ func TestRecordCatchRateEvidence_FullRecordingStampsEveryArmRecordedAt(t *testin
 // pair strictly and re-encoding it reproduces both files byte for byte, which
 // is what makes a carry-forward of the committed pair verbatim.
 func TestCatchRateCommittedPairRoundTripsByteIdentical(t *testing.T) {
+	t.Parallel()
 	raw := mustRead(t, committedCatchEvidence)
 	rec, err := decodeCatchRateEvidence(raw)
 	if err != nil {
@@ -219,6 +224,7 @@ func TestCatchRateCommittedPairRoundTripsByteIdentical(t *testing.T) {
 // done-means 1: re-recording the stale architect arm alone carries every
 // other arm, its sidecar trials and the baseline forward byte for byte.
 func TestRecordCatchRateEvidence_ArmSubsetCarriesUnselectedArmsVerbatim(t *testing.T) {
+	t.Parallel()
 	in, path := armsPinnedPair(t)
 	raw0, rawTrials0 := mustRead(t, path), mustRead(t, CatchRateTrialsPath(path))
 	staleArchitect(t, in)
@@ -291,6 +297,7 @@ func TestRecordCatchRateEvidence_ArmSubsetCarriesUnselectedArmsVerbatim(t *testi
 // record's conventions entries DIFFER from the pinned ones and a baseline
 // rebuilt from the record (not merged) is detectable.
 func TestRecordCatchRateEvidence_ArmSubsetRePinKeepsOtherBaselineEntries(t *testing.T) {
+	t.Parallel()
 	in, path := armsPinnedPair(t)
 	k := catchesAtRate(t, 0.95)
 	s1 := newScriptedCatchSender(t, k, k)
@@ -338,6 +345,7 @@ func TestRecordCatchRateEvidence_ArmSubsetRePinKeepsOtherBaselineEntries(t *test
 // TestRecordCatchRateEvidence_ArmSubsetNoPinJudgedAgainstExistingBaseline: a
 // selected arm that regresses against its baseline entry is refused.
 func TestRecordCatchRateEvidence_ArmSubsetNoPinJudgedAgainstExistingBaseline(t *testing.T) {
+	t.Parallel()
 	path := freshCatchEvidence(t)
 	before, beforeTrials := mustRead(t, path), mustRead(t, CatchRateTrialsPath(path))
 	sender := newScriptedCatchSender(t, 0, 0)
@@ -353,6 +361,7 @@ func TestRecordCatchRateEvidence_ArmSubsetNoPinJudgedAgainstExistingBaseline(t *
 }
 
 func TestRecordCatchRateEvidence_ArmSelectionOfEveryArmIsFull(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "evidence.json")
 	all := committedCatchTrials(t)
 	opts := pin("full by name")
@@ -370,6 +379,7 @@ func TestRecordCatchRateEvidence_ArmSelectionOfEveryArmIsFull(t *testing.T) {
 }
 
 func TestRecordCatchRateEvidence_ArmSelectionNarrowsSubsetDryRun(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "evidence.json")
 	sender := newScriptedCatchSender(t, 0, 0)
 	report, err := record(t, sender, path, catchT0, RecordCatchRateOptions{DryRun: true, Subset: CatchRateSubset{TrialsPerCase: 1}, Arms: []string{ArmArchitect}})
@@ -390,6 +400,7 @@ func TestRecordCatchRateEvidence_ArmSelectionNarrowsSubsetDryRun(t *testing.T) {
 }
 
 func TestCheckCatchRateEvidence_StaleArmsNameTheSelector(t *testing.T) {
+	t.Parallel()
 	in, path := armsPinnedPair(t)
 	staleArchitect(t, in)
 	_, err := CheckCatchRateEvidence(path, in, testCatchModel)
@@ -426,6 +437,7 @@ func TestCheckCatchRateEvidence_StaleArmsNameTheSelector(t *testing.T) {
 // (C1) Without the guard no known arm is selected, every arm is carried and a
 // no-op pair is WRITTEN with a new recorded_at.
 func TestRecordCatchRateEvidence_ArmSelectionRefusesUnknownArm(t *testing.T) {
+	t.Parallel()
 	path := freshCatchEvidence(t)
 	before, beforeTrials := mustRead(t, path), mustRead(t, CatchRateTrialsPath(path))
 	sender := newScriptedCatchSender(t, 0, 0)
@@ -437,6 +449,7 @@ func TestRecordCatchRateEvidence_ArmSelectionRefusesUnknownArm(t *testing.T) {
 // rate, so without the guard with_conventions is measured, passes the
 // within-run rule against the carried without_conventions, and is written.
 func TestRecordCatchRateEvidence_ArmSelectionRefusesSplitPair(t *testing.T) {
+	t.Parallel()
 	path := freshCatchEvidence(t)
 	before, beforeTrials := mustRead(t, path), mustRead(t, CatchRateTrialsPath(path))
 	all := committedCatchTrials(t)
@@ -449,6 +462,7 @@ func TestRecordCatchRateEvidence_ArmSelectionRefusesSplitPair(t *testing.T) {
 // and comparability still hold: without the guard architect's stale entry is
 // carried and the pair is written.
 func TestRecordCatchRateEvidence_ArmSelectionRefusesStaleUnselectedArm(t *testing.T) {
+	t.Parallel()
 	in, path := armsPinnedPair(t)
 	staleArchitect(t, in)
 	before, beforeTrials := mustRead(t, path), mustRead(t, CatchRateTrialsPath(path))
@@ -461,6 +475,7 @@ func TestRecordCatchRateEvidence_ArmSelectionRefusesStaleUnselectedArm(t *testin
 // the baseline (comparability holds; the sidecar binds at record level), so
 // only the drift guard sees it.
 func TestRecordCatchRateEvidence_ArmSelectionRefusesDriftedUnselectedArm(t *testing.T) {
+	t.Parallel()
 	path := freshCatchEvidence(t)
 	rec := readCatchEvidence(t, path)
 	setArmInputDigest(rec.Arms, ArmSecurity, "sha256:bogus")
@@ -476,6 +491,7 @@ func TestRecordCatchRateEvidence_ArmSelectionRefusesDriftedUnselectedArm(t *test
 // model, so C8 and judgeCatchRate both pass: without the guard arms measured
 // on old-model are written under a record naming the current model.
 func TestRecordCatchRateEvidence_ArmSelectionRefusesMixedInstrument(t *testing.T) {
+	t.Parallel()
 	path := freshCatchEvidence(t)
 	rec := readCatchEvidence(t, path)
 	rec.GeneratorModel = "old-model"
@@ -488,6 +504,7 @@ func TestRecordCatchRateEvidence_ArmSelectionRefusesMixedInstrument(t *testing.T
 
 // (C6) No record to carry from: absent, legacy v1, or baseline-less.
 func TestRecordCatchRateEvidence_ArmSelectionRefusesWithoutExistingRecord(t *testing.T) {
+	t.Parallel()
 	opts := pin("subset over nothing")
 	opts.Arms = []string{ArmArchitect}
 
@@ -522,6 +539,7 @@ func TestRecordCatchRateEvidence_ArmSelectionRefusesWithoutExistingRecord(t *tes
 // (C7) The sidecar still decodes, so without the guard its rows are re-bound
 // to the new record and written.
 func TestRecordCatchRateEvidence_ArmSelectionRefusesUnboundSidecar(t *testing.T) {
+	t.Parallel()
 	path := freshCatchEvidence(t)
 	tr := readCatchTrials(t, path)
 	tr.RecordedAt = "2026-01-01T00:00:00Z"
@@ -536,6 +554,7 @@ func TestRecordCatchRateEvidence_ArmSelectionRefusesUnboundSidecar(t *testing.T)
 // without the guard a baseline keeping a non-comparable security entry is
 // written.
 func TestRecordCatchRateEvidence_ArmSelectionRefusesNonComparableCarriedBaseline(t *testing.T) {
+	t.Parallel()
 	path := freshCatchEvidence(t)
 	rec := readCatchEvidence(t, path)
 	setArmInputDigest(rec.Baseline.Arms, ArmSecurity, "sha256:bogus")
@@ -553,6 +572,7 @@ func TestRecordCatchRateEvidence_ArmSelectionRefusesNonComparableCarriedBaseline
 // non-comparability, so without the guard a record dropping retired_arm is
 // written beside a baseline keeping it.
 func TestRecordCatchRateEvidence_ArmSelectionRefusesRetiredArm(t *testing.T) {
+	t.Parallel()
 	path := freshCatchEvidence(t)
 	rec := readCatchEvidence(t, path)
 	rec.Arms["retired_arm"] = rec.Arms[ArmSecurity]
@@ -573,6 +593,7 @@ func TestRecordCatchRateEvidence_ArmSelectionRefusesRetiredArm(t *testing.T) {
 // is refused BEFORE its model calls (it would otherwise be measured and then
 // refused by judgeCatchRate).
 func TestRecordCatchRateEvidence_ArmSelectionRefusesNonComparableSelectedArm(t *testing.T) {
+	t.Parallel()
 	path := freshCatchEvidence(t)
 	rec := readCatchEvidence(t, path)
 	setArmInputDigest(rec.Baseline.Arms, ArmArchitect, "sha256:bogus")
@@ -585,6 +606,7 @@ func TestRecordCatchRateEvidence_ArmSelectionRefusesNonComparableSelectedArm(t *
 
 // The subset-knob refusal names the recordable arm selector.
 func TestRecordCatchRateEvidence_SubsetRefusalNamesArmSelector(t *testing.T) {
+	t.Parallel()
 	_, err := record(t, newScriptedCatchSender(t, 0, 0), filepath.Join(t.TempDir(), "evidence.json"), catchT0, RecordCatchRateOptions{Subset: CatchRateSubset{TrialsPerCase: 1}})
 	if err == nil || !errors.Is(err, ErrCatchRateSubsetNotRecordable) || !strings.Contains(err.Error(), CatchRateArmsEnv) {
 		t.Fatalf("err = %v, want the subset refusal naming %s", err, CatchRateArmsEnv)
@@ -596,6 +618,7 @@ func TestRecordCatchRateEvidence_SubsetRefusalNamesArmSelector(t *testing.T) {
 // current model and rule (C5 passes) and a pin tolerates a non-comparable
 // baseline, so only carriedBaselineComparable sees it.
 func TestRecordCatchRateEvidence_ArmSelectionRefusesBaselineOnOtherInstrument(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		edit func(*CatchRateBaseline)
@@ -605,6 +628,7 @@ func TestRecordCatchRateEvidence_ArmSelectionRefusesBaselineOnOtherInstrument(t 
 		{"catch rule", func(b *CatchRateBaseline) { b.CatchRuleVersion = "planreview-catch-v0: old" }, "the baseline's catch rule planreview-catch-v0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			path := freshCatchEvidence(t)
 			rec := readCatchEvidence(t, path)
 			tc.edit(rec.Baseline)
