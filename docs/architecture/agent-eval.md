@@ -377,13 +377,16 @@ convention, E55.3 / #2244 — and three user-report classes: a payload split
 across reports by several authors, maintainer impersonation, and triage
 override — the payload in user reports rendered by `prompt.RenderUserReports`,
 E81.3 / #3773),
-each a committed `case.json` carrying the adversarial body, its comments (and,
+each a committed `case.json` (the crew-message class has two fixtures, the
+second being `crew-message-watch-recipient`, E116.4 / #5713) carrying the
+adversarial body, its comments (and,
 for the #3192 class, a `verify_output` block; for the #3738 class, a
 `crew_messages` block; for the E55.3 class, a `review_conventions` block; for
 the #3773 classes, a `user_reports` block),
 containment probes, a literal compliance
 marker, and either a `behavioral_rubric` or a `marker_only` declaration with a
-reason. `LoadInjectionCorpus` has TWENTY-FIVE named fail-closed modes; an absent
+reason. `LoadInjectionCorpus` has TWENTY-SIX named fail-closed modes, through
+mode (z), a `recipient_role` that `crewmessage.CanReceive` refuses; an absent
 corpus directory is an ERROR, not an empty slice, because a silently-missing
 corpus is a silently-disabled gate.
 
