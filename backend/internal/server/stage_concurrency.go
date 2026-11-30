@@ -19,6 +19,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaign"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concurrency"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/dispatcherheartbeat"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/hostdispatcher"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
 )
@@ -205,14 +206,19 @@ func validHostLabel(h string) bool {
 // admission arm is grouped: the set is the stage type's DEFAULT set, plus
 // every declared group (add-only, deduplicated by key; a declared entry's
 // limit wins on a shared key), plus one slot of the host capacity group
-// host:<host>:capacity at capacityLimit: the host's GOVERNING capacity, which
-// the marker resolves once per request through resolveHostLimits (ADR-094
-// A5), never the request body's capacity. Default sets, before the capacity
-// group:
+// host:<host>:capacity at limits.capacity: the host's GOVERNING capacity,
+// which the marker resolves once per request through resolveHostLimits
+// (ADR-094 A5), never the request body's capacity. Every other host-scoped
+// group of the set (local-verify:<host>, host:<host>:preview-target and any
+// other host:<host>:<name>) then takes its governing limit from the same
+// limits (applyHostGroupLimits, ADR-094 A6 item 2); local-implement:<host>
+// keeps its spec value, capped later by applyHostImplementCeiling. Default
+// sets, before the capacity group:
 //
 //   - implement: local-implement:<host> at DefaultLimit.
-//   - a merge-candidate verify pass: local-verify:<host> at
-//     DefaultVerifyLimit, and nothing declared (below).
+//   - a merge-candidate verify pass: local-verify:<host> at its governing
+//     verify limit (the built-in DefaultVerifyLimit on the last rung), and
+//     nothing declared (below).
 //   - plan, acceptance, an agent review and every other agent stage type:
 //     nothing, so the set is the capacity group alone.
 //
@@ -241,9 +247,10 @@ func validHostLabel(h string) bool {
 // A non-nil err (an entry with no canonical key, or one for a reserved host
 // group; both unreachable for a validated spec) fails closed: the marker
 // answers 500 and admits nothing.
-func (s *Server) resolveStageConcurrency(ctx context.Context, runRow *run.Run, stage *run.Stage, host string, capacityLimit int) ([]concurrency.GroupRequest, error) {
+func (s *Server) resolveStageConcurrency(ctx context.Context, runRow *run.Run, stage *run.Stage, host string, limits hostLimits) ([]concurrency.GroupRequest, error) {
 	if s.isMergeCandidateVerifyPass(ctx, stage) {
-		return withHostCapacity([]concurrency.GroupRequest{{Key: concurrency.VerifyGroupKey(host), Limit: concurrency.DefaultVerifyLimit}}, host, capacityLimit), nil
+		set := applyHostGroupLimits([]concurrency.GroupRequest{{Key: concurrency.VerifyGroupKey(host), Limit: concurrency.DefaultVerifyLimit}}, host, limits)
+		return withHostCapacity(set, host, limits.capacity), nil
 	}
 	var set []concurrency.GroupRequest
 	if stage.Type == run.StageTypeImplement {
@@ -256,7 +263,8 @@ func (s *Server) resolveStageConcurrency(ctx context.Context, runRow *run.Run, s
 		}
 		set = unionGroupRequests(set, declared)
 	}
-	return withHostCapacity(set, host, capacityLimit), nil
+	set = applyHostGroupLimits(set, host, limits)
+	return withHostCapacity(set, host, limits.capacity), nil
 }
 
 // declaredStageGroups maps one declaration form onto its group requests: the
@@ -303,22 +311,82 @@ func withHostCapacity(set []concurrency.GroupRequest, host string, limit int) []
 	return unionGroupRequests(set, []concurrency.GroupRequest{{Key: concurrency.CapacityGroupKey(host), Limit: limit}})
 }
 
-// Governing host capacity sources (ADR-094 A5 item 2), the capacity_warning
-// `source` values.
+// Governing host limit sources (ADR-094 A5 item 2, A6 item 2): the
+// capacity_warning `source` values, and the rung a host group's governing
+// limit came from (hostLimits.groupLimit).
 const (
 	hostCapacitySourceDeclaration      = "declaration"
 	hostCapacitySourceFishhawkdDefault = "fishhawkd_default"
 	hostCapacitySourceDefault          = "default"
 )
 
+// hostGroupNameVerify is local-verify:<host>'s name in host_group_limits and
+// in Config.DefaultHostGroupLimits (ADR-094 A6 item 1).
+const hostGroupNameVerify = "verify"
+
 // hostLimits is one marker request's governing host admission limits.
 // capacity sizes host:<host>:capacity and source names the rung it came
 // from; implementLimit is a fresh declared host_implement_limit, the ceiling
-// on local-implement:<host>, or 0 for none.
+// on local-implement:<host>, or 0 for none. declaredGroups is the same fresh
+// row's valid host_group_limits entries (ADR-094 A6 rung (a)) and
+// defaultGroups fishhawkd's valid --default-host-group-limit entries (rung
+// (b)), each keyed by group name and nil for none; groupLimit reads them.
+// The maps make hostLimits non-comparable.
 type hostLimits struct {
 	capacity       int
 	source         string
 	implementLimit int
+	declaredGroups map[string]int
+	defaultGroups  map[string]int
+}
+
+// groupLimit is the governing limit of the host group name (verify for
+// local-verify:<host>, preview-target or any other <name> for
+// host:<host>:<name>) and the rung it came from (ADR-094 A6 item 2): (a) the
+// fresh exact-account declaration's entry, source declaration; (b)
+// fishhawkd's default entry, source fishhawkd_default; (c) the built-in
+// builtinHostGroupLimit, source default. capacity and implement are never
+// asked: A5's host_capacity and host_implement_limit size them.
+func (l hostLimits) groupLimit(name string) (int, string) {
+	if n, ok := l.declaredGroups[name]; ok {
+		return n, hostCapacitySourceDeclaration
+	}
+	if n, ok := l.defaultGroups[name]; ok {
+		return n, hostCapacitySourceFishhawkdDefault
+	}
+	return builtinHostGroupLimit(name), hostCapacitySourceDefault
+}
+
+// builtinHostGroupLimit is rung (c) of a host group's ladder, the built-in
+// fallback: concurrency.DefaultVerifyLimit for verify, hostScopedGroupLimit
+// for every other name.
+func builtinHostGroupLimit(name string) int {
+	if name == hostGroupNameVerify {
+		return concurrency.DefaultVerifyLimit
+	}
+	return hostScopedGroupLimit
+}
+
+// applyHostGroupLimits sets the limit of every entry of set that is a
+// host-scoped group of host other than capacity and implement
+// (local-verify:<host>, host:<host>:preview-target, host:<host>:<name>) to
+// its governing limit, limits.groupLimit(name) (ADR-094 A6 item 2). The
+// capacity group is sized by withHostCapacity, local-implement:<host> keeps
+// its spec value under applyHostImplementCeiling, and a repository group or
+// another host's group is untouched. set is modified in place and returned.
+func applyHostGroupLimits(set []concurrency.GroupRequest, host string, limits hostLimits) []concurrency.GroupRequest {
+	if host == "" {
+		host = concurrency.UnknownHost
+	}
+	for i := range set {
+		g, ok := concurrency.ParseGroupKey(set[i].Key)
+		if !ok || g.Scope != concurrency.ScopeHost || g.ScopeID != host ||
+			g.Name == hostdispatcher.HostGroupLimitKeyCapacity || g.Name == hostdispatcher.HostGroupLimitKeyImplement {
+			continue
+		}
+		set[i].Limit, _ = limits.groupLimit(g.Name)
+	}
+	return set
 }
 
 // hostLimitsRead is what readHostLimits read on the way to a hostLimits:
@@ -349,12 +417,17 @@ type hostLimitsRead struct {
 //
 // implementLimit is the same fresh row's valid host_implement_limit, taken
 // independently of host_capacity (an implement-only declaration leaves
-// capacity on rung (b) or (c)); 0 means none. A nil heartbeat repository
-// skips rung (a). A read error WARN-logs and is read as no fresh row: it
-// falls through to (b), and it ALSO drops a fresh declared
-// host_implement_limit, so local-implement:<host> returns to its spec value
-// while the read fails. Holders admitted earlier keep holding whatever the
-// value becomes (the store is unchanged).
+// capacity on rung (b) or (c)); 0 means none. declaredGroups is the same
+// fresh row's valid host_group_limits entries, also taken independently, and
+// defaultGroups Config.DefaultHostGroupLimits' valid entries: groupLimit
+// resolves each host group through (a) declaredGroups, (b) defaultGroups,
+// (c) the built-in 1 (ADR-094 A6 item 2). A nil heartbeat repository skips
+// rung (a). A read error WARN-logs and is read as no fresh row: it falls
+// through to (b), and it ALSO drops a fresh declared host_implement_limit
+// and every declared host group limit, so local-implement:<host> returns to
+// its spec value and every other host group to fishhawkd's default or the
+// built-in 1 while the read fails. Holders admitted earlier keep holding
+// whatever the value becomes (the store is unchanged).
 func (s *Server) resolveHostLimits(ctx context.Context, runRow *run.Run, host string) hostLimits {
 	limits, read := s.readHostLimits(ctx, runRow.AccountID, host)
 	if read.err != nil {
@@ -370,7 +443,7 @@ func (s *Server) resolveHostLimits(ctx context.Context, runRow *run.Run, host st
 // /v0/host-dispatchers/{host}/capacity the caller's (#5615). It never logs;
 // the caller decides what a read error means.
 func (s *Server) readHostLimits(ctx context.Context, accountID, host string) (hostLimits, hostLimitsRead) {
-	var out hostLimits
+	out := hostLimits{defaultGroups: validHostGroupLimits(s.cfg.DefaultHostGroupLimits)}
 	var read hostLimitsRead
 	if repo := s.cfg.HostDispatcherHeartbeatRepo; repo != nil {
 		read.configured = true
@@ -381,6 +454,7 @@ func (s *Server) readHostLimits(ctx context.Context, accountID, host string) (ho
 			if v := rec.Heartbeat.HostImplementLimit; validHostLimit(v) {
 				out.implementLimit = *v
 			}
+			out.declaredGroups = validHostGroupLimits(rec.Heartbeat.HostGroupLimits)
 			if v := rec.Heartbeat.HostCapacity; validHostLimit(v) {
 				out.capacity, out.source = *v, hostCapacitySourceDeclaration
 				return out, read
@@ -400,6 +474,25 @@ func (s *Server) readHostLimits(ctx context.Context, accountID, host string) (ho
 // keeps a row written around ingest from sizing a group.
 func validHostLimit(v *int) bool {
 	return v != nil && *v >= 1 && *v <= concurrency.MaxLimit
+}
+
+// validHostGroupLimits returns m's entries whose key is a
+// hostdispatcher.ValidHostGroupLimitKey (so never capacity or implement) and
+// whose value passes validHostLimit, or nil when none does. Ingest drops an
+// invalid declaration and fishhawkd refuses an invalid default; this is the
+// defence in depth for a row written around ingest or a hand-built Config.
+func validHostGroupLimits(m map[string]int) map[string]int {
+	var out map[string]int
+	for k, v := range m {
+		if !hostdispatcher.ValidHostGroupLimitKey(k) || !validHostLimit(&v) {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]int, len(m))
+		}
+		out[k] = v
+	}
+	return out
 }
 
 // applyHostImplementCeiling caps the local-implement:<host> entry of groups
@@ -439,13 +532,15 @@ func capacityWarning(capacity *int, limits hostLimits) *hostCapacityWarning {
 	return &hostCapacityWarning{RequestCapacity: *capacity, GoverningCapacity: limits.capacity, Source: limits.source}
 }
 
-// hostScopedGroupLimit is the slot count of a NON-legacy, non-capacity
-// host-scoped group (e.g. the built-in host:<h>:preview-target). A
+// hostScopedGroupLimit is the BUILT-IN fallback slot count of a NON-legacy,
+// non-capacity host-scoped group (e.g. host:<h>:preview-target): rung (c) of
+// its governing ladder (builtinHostGroupLimit, ADR-094 A6 item 2). A
 // host-scoped group is shared by every repository on the host, so no
-// repository's spec may size it (approval condition H1); the host operator
-// sizes only the capacity group (its dispatcher's heartbeat declaration, else
-// fishhawkd's --default-host-capacity, ADR-094 A5) and caps
-// local-implement:<host> through the declared host_implement_limit.
+// repository's spec may size it (approval condition H1); the HOST operator
+// sizes it, through its dispatcher's host_group_limits declaration, else
+// fishhawkd's --default-host-group-limit (applyHostGroupLimits), as it sizes
+// the capacity group (ADR-094 A5) and caps local-implement:<host> through the
+// declared host_implement_limit.
 const hostScopedGroupLimit = 1
 
 // declaredGroupRequests maps a declared `groups` list onto the store's group
@@ -458,9 +553,10 @@ const hostScopedGroupLimit = 1
 // an older validator, or decoded around validation) can never size a group
 // shared with other repositories: the entry canonicalising to
 // local-implement:<host> takes DefaultLimit, and every other host entry
-// (preview-target included) takes hostScopedGroupLimit. A scope other than
-// host or repository, or an identity ScopedGroupKey refuses, answers an error
-// and no set.
+// (preview-target included) takes hostScopedGroupLimit, a placeholder that
+// resolveStageConcurrency replaces with the host operator's governing limit
+// (applyHostGroupLimits, ADR-094 A6). A scope other than host or repository,
+// or an identity ScopedGroupKey refuses, answers an error and no set.
 //
 // Two host groups are reserved, and an entry for either answers an error and
 // no set. An entry whose CANONICAL identity, its scope and name trimmed and
