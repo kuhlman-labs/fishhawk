@@ -13,7 +13,9 @@ import (
 // (backend/internal/server/merge_queue_read.go): every active entry of one
 // repository's merge queue in the caller's account, in queue order, with each
 // entry's position, merge intent and ETA, and the head of line with its PR's
-// current head. READ-ONLY: it writes nothing and records no audit entry.
+// current head; since ADR-150 D8 (#5651) also the base's effective train
+// depth, train positions and enqueue-to-landing wait. READ-ONLY: it writes
+// nothing and records no audit entry.
 //
 // The I/O types are unexported on purpose (the package's exported surface is
 // pinned by export_surface_test.go); the SDK's schema reflection reads their
@@ -79,7 +81,37 @@ Per base ref it reports:
   - eta_basis: samples + median_seconds of the base's newest merged line turns
     (admission to merge). eta_seconds = position x that median, omitted with
     no merged history. A line turn ends at the queue's own merge-on-pass, not
-    at a merge step of yours.
+    at a merge step of yours. At effective depth above 1, a held, non-yielded
+    entry at listed train position k gets eta_seconds = (k-1) x the median,
+    counting the train positions ahead of it, so eta_seconds 0 means no train
+    positions ahead, not an immediate landing; every other held entry keeps
+    position x median, and eta_basis.note says so.
+  - effective_depth (ADR-150 D1/D8): the base's speculative-train depth,
+    resolved for the head-of-line entry's run. declared is the run's declared
+    depth, 1 when no head-of-line run supplies a declaration (an empty base,
+    or a run-read failure); depth is 1 when any reason fired, else declared;
+    reasons[] names every clamp (merge_method_rebase, forge_unsupported,
+    base_requires_up_to_date, protection_unreadable, capability_absent,
+    base_stopped, declaration_unreadable, train_state_unreadable). stop
+    {reason, detail, stopped_at} is the base's D6 stop, AUTHORITATIVE even
+    when reasons omits base_stopped; its detail is UNTRUSTED, sanitised text.
+  - train_revision: the train's revision (0 with no train row).
+  - train[]: the listed train positions in slot order (position, entry_id,
+    run_id, head_sha H_k): at depth above 1 the first min(depth, slots); at
+    any depth the list extends through the last position holding a live
+    candidate or the landing reservation, so a clamp never hides live train
+    state. Each carries its candidate (candidate_id, state, predecessor_sha
+    C_{k-1}, candidate_sha C_k once built), pass_state (none, pending, passed,
+    failed), red_held (failed while a position ahead has not passed: the red
+    is held, ADR-150 D6) and the reservation when it names that position.
+  - unplaced_reservation: the unresolved landing reservation when it names no
+    listed position.
+  - wait: samples, median_seconds and p90_seconds (nearest rank) of the
+    ENQUEUE-to-landing wait of the base's newest 20 merged entries — what a
+    queued run actually waited, distinct from eta_basis's admission-to-merge
+    line turn.
+  An older backend omits effective_depth and wait (absent, never a false
+  depth 0) and train (rendered []).
 
 base_ref (optional) narrows the read to one base. Admission is automatic; a
 held entry needs no verb. Do NOT re-invoke fishhawk_merge_run: your merge
@@ -116,6 +148,13 @@ func (r *runResolver) getMergeQueue(ctx context.Context, _ *mcp.CallToolRequest,
 			// An older backend omits the field; render the empty list, as
 			// the current backend does, rather than null.
 			out.Bases[i].Ejections = []mergeQueueEjection{}
+		}
+		if out.Bases[i].Train == nil {
+			// Likewise train (ADR-150 D8): an older backend omits it.
+			out.Bases[i].Train = []mergeQueueTrainPosition{}
+		}
+		if d := out.Bases[i].EffectiveDepth; d != nil && d.Reasons == nil {
+			d.Reasons = []string{}
 		}
 	}
 	return nil, out, nil
