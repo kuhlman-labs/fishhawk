@@ -5372,3 +5372,71 @@ func TestRunStage_DependentChild_QueuedSpawnsOnAdmittingBaseBranch(t *testing.T)
 	}
 	assertSpawnedOnMarkerBase(t, calls[0].argv, "main")
 }
+
+// --- the marker's capacity_warning (#5615, ADR-094 A5) ----------------------
+
+// newFixedMarkerResolver wraps the shared fake so every host-dispatch POST
+// answers status with body, and returns a resolver against the wrapper with
+// host label h1.
+func newFixedMarkerResolver(t *testing.T, srv *httptest.Server, status int, body string) *runResolver {
+	t.Helper()
+	inner := srv.Config.Handler
+	wrapped := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/host-dispatch") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+			return
+		}
+		inner.ServeHTTP(w, r)
+	}))
+	t.Cleanup(wrapped.Close)
+	r := newResolver(wrapped, nil)
+	r.api.hostLabel = fixedHostLabel("h1")
+	return r
+}
+
+// TestRunStage_SurfacesCapacityWarning (#5615): the marker's capacity_warning
+// reaches fishhawk_run_stage's warnings on the immediate arm (blocking runner
+// spawned) and on the queued arm; a warning-free answer adds nothing.
+func TestRunStage_SurfacesCapacityWarning(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   bool
+	}{
+		{"immediate with warning", http.StatusOK, capacityWarningAdmitBody, true},
+		{"queued with warning", http.StatusConflict, capacityWarningQueuedBody, true},
+		{"immediate without warning", http.StatusOK, capacityPlainAdmitBody, false},
+		{"queued without warning", http.StatusConflict, capacityPlainQueuedBody, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fb, srv := newFakeBackend(t)
+			r := newFixedMarkerResolver(t, srv, tc.status, tc.body)
+			captureArgv(t)
+			saved := startSlotWaiter
+			startSlotWaiter = func(slotWaiterSpec) (string, <-chan struct{}) { return slotWaiterAlreadyWaiting, nil }
+			t.Cleanup(func() { startSlotWaiter = saved })
+			runID, stageID := uuid.New(), uuid.New()
+			seedStageOfType(fb, runID, stageID, "plan", "awaiting_host_dispatch")
+			_, out, err := r.runStage(context.Background(), nil, RunStageInput{
+				RunID: runID.String(), Workflow: "feature_change", Stage: "plan",
+				WorkingDir: t.TempDir(), GitHubRepo: "x/y", PushAndOpenPR: boolPtr(false),
+			})
+			if err != nil {
+				t.Fatalf("runStage: %v", err)
+			}
+			if wantQueued := tc.status == http.StatusConflict; (out.Outcome == "awaiting_concurrency_slot") != wantQueued {
+				t.Fatalf("outcome = %q, want queued=%v", out.Outcome, wantQueued)
+			}
+			joined := strings.Join(out.Warnings, "\n")
+			if got := strings.Contains(joined, capacityWarningWant); got != tc.want {
+				t.Errorf("warnings carry the capacity_warning = %v, want %v: %q", got, tc.want, out.Warnings)
+			}
+			if !tc.want && strings.Contains(joined, "capacity_warning") {
+				t.Errorf("warning-free answer added a capacity_warning line: %q", out.Warnings)
+			}
+		})
+	}
+}

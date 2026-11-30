@@ -183,6 +183,13 @@ type hostDispatchOutcome struct {
 	// markers for the rest of the round.
 	StopMarkers bool
 	LogPath     string
+	// CapacityEvaluated is true only on a marker answer where the server
+	// evaluated capacity: a queued 409, or a transitioned:true 200 carrying a
+	// concurrency block. CapacityWarning is that answer's capacity_warning
+	// (nil when none). Only an evaluated outcome changes status.json's
+	// last_capacity_warning (#5615, R3).
+	CapacityEvaluated bool
+	CapacityWarning   *hostCapacityWarning
 }
 
 // hostDispatcher is the unexported per-run core.
@@ -842,8 +849,10 @@ func (h *hostDispatcher) evaluate(ctx context.Context, runID uuid.UUID) hostDisp
 	// (4) The host-dispatch marker.
 	hdr, hderr := h.r.api.HostDispatchStage(ctx, runID, stageUUID)
 	if hderr != nil {
-		if _, queued := asConcurrencySlotQueued(hderr); queued {
+		if q, queued := asConcurrencySlotQueued(hderr); queued {
 			release()
+			o.CapacityEvaluated = true
+			o.CapacityWarning = q.CapacityWarning
 			o.QueueEpisode = true
 			return h.refuse(o, hdRefuseSlotQueued, releaseRespawn(hderr.Error()))
 		}
@@ -866,6 +875,10 @@ func (h *hostDispatcher) evaluate(ctx context.Context, runID uuid.UUID) hostDisp
 		return fail(code, hderr.Error())
 	}
 	delete(h.recorded, disp.ID)
+	if hdr.Transitioned && hdr.Concurrency != nil {
+		o.CapacityEvaluated = true
+		o.CapacityWarning = hdr.CapacityWarning
+	}
 	if !hdr.Transitioned && !respawn {
 		release()
 		return h.refuse(o, hdRefuseMarkerNotTransitioned, "another dispatcher won the marker")

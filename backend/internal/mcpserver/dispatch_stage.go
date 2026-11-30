@@ -181,11 +181,13 @@ slot of host:<host>:capacity, and so do agent
 review stages and any other agent-executed host-dispatched stage. Beside
 ADR-094 D6 (#4242): D6's account:<provider>/<account>:review group admits
 fishhawkd's own review rounds, which run as fishhawkd goroutines and hold no
-host capacity slot. The server governs the capacity (ADR-094 A5): this
-process's FISHHAWK_HOST_CAPACITY is sent but ignored for admission; the host
-dispatcher's fresh heartbeat declaration governs, else fishhawkd's
+host capacity slot; specialist jobs admit through local-verify:<host> and hold
+no host capacity slot either. The server governs the capacity (ADR-094 A5):
+this process's FISHHAWK_HOST_CAPACITY is sent but ignored for admission; the
+host dispatcher's fresh heartbeat declaration governs, else fishhawkd's
 --default-host-capacity, else 3. A differing sent value only earns a
-capacity_warning. An implement also holds local-implement:<host> (limit 1;
+capacity_warning, which every host-spawn verb surfaces in its warnings. An
+implement also holds local-implement:<host> (limit 1;
 a workflow-v2 stage "concurrency" block raises it with {limit: N}, and a
 dispatcher-declared host_implement_limit caps it, never raising it), and a
 merge-candidate VERIFY-ONLY pass (ADR-090/ADR-092 D3: a live
@@ -641,6 +643,8 @@ func (r *runResolver) dispatchStage(ctx context.Context, _ *mcp.CallToolRequest,
 	hdRes, hderr := r.api.HostDispatchStage(ctx, runUUID, stageUUID)
 	probe := r.stageStateProbe(runUUID, resolvedStageID)
 	if q, queued := asConcurrencySlotQueued(hderr); queued {
+		// A queued 409 can carry the marker's capacity_warning (ADR-094 A5).
+		warnings = appendCapacityWarning(warnings, q.CapacityWarning, r.api.capacityWarningHost())
 		// prepare composes the spawn at admission and then takes the ADMITTING
 		// response's base_branch (#5299): a DEPENDENT decomposition child
 		// spawns against the parent's consolidated branch the server names,
@@ -661,6 +665,9 @@ func (r *runResolver) dispatchStage(ctx context.Context, _ *mcp.CallToolRequest,
 	if hderr != nil {
 		return nil, DispatchStageOutput{}, fmt.Errorf(
 			"host-dispatch marker for stage %s failed; NOT spawning (fail-closed): %w", resolvedStageID, hderr)
+	}
+	if hdRes != nil {
+		warnings = appendCapacityWarning(warnings, hdRes.CapacityWarning, r.api.capacityWarningHost())
 	}
 	// A GROUPED admission carries the concurrency block; the stage now holds
 	// a slot, so a spawn failure below must release it.

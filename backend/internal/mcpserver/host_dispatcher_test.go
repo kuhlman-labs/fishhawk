@@ -790,6 +790,48 @@ func TestHostDispatcher_QueuedStageStaysParked(t *testing.T) {
 	}
 }
 
+// TestHostDispatcher_CapacityEvaluated (#5615, R3): evaluate() marks an
+// outcome capacity-evaluated, with the answer's capacity_warning, only on a
+// grouped transitioned:true 200 or a queued 409. A transitioned:false 200
+// (another dispatcher won, or the stale re-spawn proceed) and an ungrouped
+// 200 leave it false, so they never touch status.json's record.
+func TestHostDispatcher_CapacityEvaluated(t *testing.T) {
+	warn := &hostCapacityWarning{RequestCapacity: 2, GoverningCapacity: 3, Source: "default"}
+	const cw = `"capacity_warning":{"request_capacity":2,"governing_capacity":3,"source":"default"}`
+	for _, tc := range []struct {
+		name          string
+		status        int
+		body          string
+		wantEvaluated bool
+		wantWarning   *hostCapacityWarning
+	}{
+		{"grouped 200 with warning", 200, `{"transitioned":true,"stage_state":"dispatched","concurrency":{"group":"host:devbox:capacity","limit":3},` + cw + `}`, true, warn},
+		{"grouped 200 without warning", 200, `{"transitioned":true,"stage_state":"dispatched","concurrency":{"group":"host:devbox:capacity","limit":3}}`, true, nil},
+		{"queued 409 with warning", 409, `{"error":{"code":"concurrency_slot_queued","message":"queued","details":{"group":"host:devbox:capacity","limit":3,"position":1,` + cw + `}}}`, true, warn},
+		{"queued 409 without warning", 409, `{"error":{"code":"concurrency_slot_queued","message":"queued","details":{"group":"host:devbox:capacity","limit":3,"position":1}}}`, true, nil},
+		{"200 transitioned:false", 200, `{"transitioned":false,"stage_state":"dispatched","concurrency":{"group":"host:devbox:capacity","limit":3},` + cw + `}`, false, nil},
+		{"ungrouped 200", 200, `{"transitioned":true,"stage_state":"dispatched",` + cw + `}`, false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHDHarness(t)
+			r := h.addRun(nil)
+			h.b.marker = func(_, _ string) (int, string) { return tc.status, tc.body }
+			o := h.eval(t, r)
+			if o.CapacityEvaluated != tc.wantEvaluated || !reflect.DeepEqual(o.CapacityWarning, tc.wantWarning) {
+				t.Fatalf("outcome = evaluated %v warning %+v; want %v %+v (%+v)", o.CapacityEvaluated, o.CapacityWarning, tc.wantEvaluated, tc.wantWarning, o)
+			}
+		})
+	}
+	t.Run("stale re-spawn on transitioned:false", func(t *testing.T) {
+		h := newHDHarness(t)
+		r := staleRun(h, time.Hour)
+		o := h.eval(t, r)
+		if !o.Spawned || !o.Respawn || o.CapacityEvaluated || o.CapacityWarning != nil {
+			t.Fatalf("stale re-spawn = %+v; want spawned, respawn, NOT capacity-evaluated", o)
+		}
+	})
+}
+
 func TestHostDispatchSpawnable_DispatchedVsFresh(t *testing.T) {
 	for state, want := range map[string]bool{"dispatched": false, "pending": true, "awaiting_host_dispatch": true} {
 		if got := hostDispatchSpawnable(Stage{State: state}); got != want {
