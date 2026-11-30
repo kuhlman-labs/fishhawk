@@ -184,7 +184,9 @@ func (d gateDisposition) String() string {
 }
 
 // gateSeedTimeout bounds the host-side module-cache seed before a container
-// exec (gateiso.SeedModCache); the gate's own timeout does not cover it.
+// exec (gateiso.SeedModCache); the gate's own timeout does not cover it. It
+// is the TOTAL budget shared by every seed attempt, including the bounded
+// transient-proxy re-runs (seedModCacheWithRetry, #5810).
 const gateSeedTimeout = 5 * time.Minute
 
 // Container-path provisioning bounds (#2137 approval condition 9). The passwd
@@ -1167,7 +1169,9 @@ func materializeGateCheckout(ctx context.Context, repoDir, headSHA, parent strin
 // cannot run git, skips it so the gate's own verdict stands); the host-side module-cache
 // seed under the SANITIZED gate env (no runner credential reaches the
 // `go mod download`, and the checkout's module metadata is refused before any
-// go process runs when it would reach outside the checkout); the gate service
+// go process runs when it would reach outside the checkout), re-run at most
+// twice on a transient module-proxy transport error inside the one
+// gateSeedTimeout budget (seedModCacheWithRetry, #5810); the gate service
 // provisioning (provisionGateService), whose teardown is DEFERRED from the
 // moment `volume create` is attempted so it runs on EVERY later exit; the
 // exec through the host seam (the sanitized gate env crosses into the
@@ -1359,7 +1363,7 @@ func runGateInContainer(ctx context.Context, sel gateiso.Selection, argv []strin
 	seedStart := time.Now()
 	var seedErr error
 	if !seeded {
-		_, seedErr = seedModCacheFn(ctx, nil, dir, "", vc, sanitizedEnv, gateSeedTimeout)
+		seedErr = st.seedModCacheWithRetry(ctx, dir, vc, sanitizedEnv, gateSeedTimeout)
 	}
 	seedElapsed := time.Since(seedStart)
 	if seedErr != nil {

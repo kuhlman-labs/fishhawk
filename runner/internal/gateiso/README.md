@@ -781,7 +781,10 @@ seeding never opens a directory a container has been given.
 - `SeedModCache(ctx, run, checkout, hostModCache, dest, baseEnv, timeout)`
   (1) REFUSES with `ErrDestinationNotEmpty` when `dest.GoModCache` already has
   entries — the invariant's control, so a destination a container has touched
-  is never re-seeded; (2) skips when the checkout has no `go.mod`/`go.work` or
+  is never re-seeded (`VisibleCaches.ResetGoModCache` empties the directory
+  IN PLACE, symlink-safe, so the runner's seed re-run (#5810) can satisfy this
+  control after a failed attempt; it runs only before the container is given
+  the caches, and the control itself is unchanged); (2) skips when the checkout has no `go.mod`/`go.work` or
   no `go` binary; (3) REFUSES with `ErrSeedCheckout`, BEFORE any go process
   runs, when the checkout's module metadata would let the host-side seed read
   or write outside the checkout — `go.mod` / `go.sum` / `go.work` /
@@ -1287,7 +1290,12 @@ The five dispositions, by classification:
   agent. One row per branch, including a stubbed endpoint binder, in
   `TestRunGateInContainer_PreExecFailures`; the classification end to end in
   `TestRunVerifyFixLoop_ContainerUnavailableIsCategoryC` and
-  `TestRunVerifyGateCommitted_ContainerUnavailableIsCategoryC`. Trade-off,
+  `TestRunVerifyGateCommitted_ContainerUnavailableIsCategoryC`. A seed
+  failure with a transient module-proxy transport signature is re-run at most
+  twice inside the one seed budget first (#5810, `gate_seed_retry`); one that
+  survives is still `unavailable`, now with `persisted through N attempts`
+  (`TestRunVerifyGateCommitted_SeedFlakeFailureIsCategoryCForEveryShape`,
+  `TestRunVerifyFixLoop_SeedFlakeFailureIsCategoryCForEveryShape`). Trade-off,
   stated: a `go mod download` failure can in principle be tree-caused (a
   bogus `require`) and now parks category C on the container path where the
   host path fails it category B at build; bounded by the failure-safety
