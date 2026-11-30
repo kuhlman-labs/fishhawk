@@ -413,37 +413,38 @@ func resolveExisting(p string) (string, error) {
 // freezeTargetGuard refuses a freeze whose frozen root equals or contains the
 // live root, or whose <frozenRoot>/docs/adr resolves onto, into or above the
 // live docs/adr (a symlinked frozen docs dir included). It returns the
-// resolved live docs/adr the source guard confines every source to.
-func freezeTargetGuard(liveRoot, frozenRoot string) (string, error) {
+// resolved (absolute, Abs then EvalSymlinks) live root, and the resolved live
+// docs/adr the source guard confines every source to.
+func freezeTargetGuard(liveRoot, frozenRoot string) (string, string, error) {
 	liveAbs, err := filepath.Abs(liveRoot)
 	if err != nil {
-		return "", fmt.Errorf("agenteval: freeze decision record: live root %q: %w", liveRoot, err)
+		return "", "", fmt.Errorf("agenteval: freeze decision record: live root %q: %w", liveRoot, err)
 	}
 	liveR, err := filepath.EvalSymlinks(liveAbs)
 	if err != nil {
-		return "", fmt.Errorf("agenteval: freeze decision record: live root %q: %w", liveRoot, err)
+		return "", "", fmt.Errorf("agenteval: freeze decision record: live root %q: %w", liveRoot, err)
 	}
 	liveADRR, err := filepath.EvalSymlinks(filepath.Join(liveR, filepath.FromSlash(frozenRecordADRDir)))
 	if err != nil {
-		return "", fmt.Errorf("agenteval: freeze decision record: live docs/adr under %q: %w", liveRoot, err)
+		return "", "", fmt.Errorf("agenteval: freeze decision record: live docs/adr under %q: %w", liveRoot, err)
 	}
 	frozenAbs, err := filepath.Abs(frozenRoot)
 	if err != nil {
-		return "", fmt.Errorf("agenteval: freeze decision record: frozen root %q: %w", frozenRoot, err)
+		return "", "", fmt.Errorf("agenteval: freeze decision record: frozen root %q: %w", frozenRoot, err)
 	}
 	frozenR, err := resolveExisting(frozenAbs)
 	if err != nil {
-		return "", fmt.Errorf("agenteval: freeze decision record: frozen root %q: %w", frozenRoot, err)
+		return "", "", fmt.Errorf("agenteval: freeze decision record: frozen root %q: %w", frozenRoot, err)
 	}
 	targetR, err := resolveExisting(filepath.Join(frozenR, filepath.FromSlash(frozenRecordADRDir)))
 	if err != nil {
-		return "", fmt.Errorf("agenteval: freeze decision record: frozen docs/adr under %q: %w", frozenRoot, err)
+		return "", "", fmt.Errorf("agenteval: freeze decision record: frozen docs/adr under %q: %w", frozenRoot, err)
 	}
 	if pathWithin(liveR, frozenR) || pathWithin(targetR, liveADRR) || pathWithin(liveADRR, targetR) {
-		return "", fmt.Errorf("%w: refusing to freeze into %s (its docs/adr resolves to %s): it is, contains or resolves onto the live tree %s (live docs/adr %s)",
+		return "", "", fmt.Errorf("%w: refusing to freeze into %s (its docs/adr resolves to %s): it is, contains or resolves onto the live tree %s (live docs/adr %s)",
 			errFreezeTarget, frozenRoot, targetR, liveR, liveADRR)
 	}
-	return liveADRR, nil
+	return liveR, liveADRR, nil
 }
 
 // recordingFetcher wraps a fetcher and records every path requested of it.
@@ -473,15 +474,18 @@ func FreezeDecisionRecord(corpusDir, liveRoot, frozenRoot string) ([]string, err
 	if frozenRoot == "" {
 		return nil, fmt.Errorf("%w: the frozen root is empty", errFreezeTarget)
 	}
-	liveADRR, err := freezeTargetGuard(liveRoot, frozenRoot)
+	// The guard resolves the live root once (Abs, then EvalSymlinks) and every
+	// later read uses that root: liveADRR is absolute, so a source resolved
+	// from a raw relative root (--repo-root ..) never lies within it.
+	liveR, liveADRR, err := freezeTargetGuard(liveRoot, frozenRoot)
 	if err != nil {
 		return nil, err
 	}
-	cases, err := LoadPersonaCatchCorpus(corpusDir, liveRoot, ArmArchitect)
+	cases, err := LoadPersonaCatchCorpus(corpusDir, liveR, ArmArchitect)
 	if err != nil {
 		return nil, fmt.Errorf("agenteval: freeze decision record: %w", err)
 	}
-	rec := &recordingFetcher{inner: personaFSFetcher{root: liveRoot}, seen: map[string]bool{}}
+	rec := &recordingFetcher{inner: personaFSFetcher{root: liveR}, seen: map[string]bool{}}
 	for _, c := range cases {
 		sel, err := assembleArchitectRecordWith(c, rec)
 		if err != nil {
@@ -503,7 +507,7 @@ func FreezeDecisionRecord(corpusDir, liveRoot, frozenRoot string) ([]string, err
 		if _, ok := strings.CutPrefix(p, frozenRecordADRDir+"/"); !ok {
 			return nil, fmt.Errorf("%w: %s is not under %s/, the only directory the frozen tree holds", errFreezeSource, p, frozenRecordADRDir)
 		}
-		resolved, err := filepath.EvalSymlinks(filepath.Join(liveRoot, filepath.FromSlash(p)))
+		resolved, err := filepath.EvalSymlinks(filepath.Join(liveR, filepath.FromSlash(p)))
 		if err != nil {
 			return nil, fmt.Errorf("agenteval: freeze decision record: source %s: %w", p, err)
 		}
@@ -523,7 +527,7 @@ func FreezeDecisionRecord(corpusDir, liveRoot, frozenRoot string) ([]string, err
 	if err := swapFrozenADR(frozenRoot, contents); err != nil {
 		return nil, err
 	}
-	if err := CheckDecisionRecordTripwire(corpusDir, liveRoot, frozenRoot); err != nil {
+	if err := CheckDecisionRecordTripwire(corpusDir, liveR, frozenRoot); err != nil {
 		return paths, fmt.Errorf("agenteval: freeze decision record: the written tree is not selection-equivalent: %w", err)
 	}
 	return paths, nil

@@ -683,6 +683,56 @@ func TestRun_FreezeThenTripwire(t *testing.T) {
 	assertNoRuleLine(t, stdout, stderr)
 }
 
+// TestRun_FreezeFromARelativeRepoRoot: --freeze-decision-record with a
+// RELATIVE --repo-root exits 0 and writes the frozen tree. The relative path
+// is taken between the symlink-resolved working directory and live root, so
+// it has no symlink component (the `--repo-root ..` from backend/ shape).
+func TestRun_FreezeFromARelativeRepoRoot(t *testing.T) {
+	live := liveCopy(t, filepath.Join(testRepoRoot, "docs", "adr"))
+	liveR, err := filepath.EvalSymlinks(live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cwdR, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(cwdR, liveR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relInfo, err := os.Stat(rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveInfo, err := os.Stat(live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.IsAbs(rel) || !os.SameFile(relInfo, liveInfo) {
+		t.Fatalf("premise: %q is a relative path naming the live root %s", rel, live)
+	}
+	frozen := t.TempDir()
+	code, stdout, stderr := runGate("--freeze-decision-record", "--repo-root", rel, "--decision-record-root", frozen)
+	if code != 0 {
+		t.Fatalf("freeze from --repo-root %s: exit %d, stderr:\n%s", rel, code, stderr)
+	}
+	index := filepath.Join(frozen, "docs", "adr", "index.json")
+	for _, want := range []string{index, "selection-equivalent"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("freeze stdout lacks %q:\n%s", want, stdout)
+		}
+	}
+	if _, err := os.Stat(index); err != nil {
+		t.Errorf("the freeze did not write %s: %v", index, err)
+	}
+	assertNoRuleLine(t, stdout, stderr)
+}
+
 // TestRun_FreezeRefusesTheLiveTree: --decision-record-root naming the live
 // root exits 1 with the target refusal, and the live docs/adr is untouched.
 func TestRun_FreezeRefusesTheLiveTree(t *testing.T) {

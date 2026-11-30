@@ -637,6 +637,152 @@ func TestFreezeDecisionRecord_RefusesAnEmptyRoot(t *testing.T) {
 	}
 }
 
+// chdirForTest makes dir the working directory for the rest of t and restores
+// the previous one at cleanup. A test calling it must not be parallel.
+func chdirForTest(t *testing.T, dir string) {
+	t.Helper()
+	prev, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(prev); err != nil {
+			t.Errorf("restore the working directory %s: %v", prev, err)
+		}
+	})
+}
+
+// relativeLiveRoot is the relative live root these tests freeze from: the
+// working directory is <live>/docs, as `catchrategate --repo-root ..` run from
+// backend/.
+const relativeLiveRoot = ".."
+
+// A freeze from a RELATIVE live root writes exactly the file set and bytes a
+// freeze from the equivalent absolute root writes: every source resolves from
+// the guard's absolute live root, never the raw relative one, which no source
+// could lie within the absolute live docs/adr from. Not parallel: it changes
+// the working directory.
+func TestFreezeDecisionRecord_RelativeLiveRootMatchesAbsolute(t *testing.T) {
+	in := copyPersonaRepo(t)
+	corpus, err := filepath.Abs(committedPersonaCorpus)
+	if err != nil {
+		t.Fatal(err)
+	}
+	absFrozen := t.TempDir()
+	absWritten, err := FreezeDecisionRecord(corpus, in.RepoRoot, absFrozen)
+	if err != nil {
+		t.Fatalf("freeze from the absolute live root %s: %v", in.RepoRoot, err)
+	}
+	chdirForTest(t, filepath.Join(in.RepoRoot, "docs"))
+	relInfo, err := os.Stat(relativeLiveRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	absInfo, err := os.Stat(in.RepoRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.IsAbs(relativeLiveRoot) || !os.SameFile(relInfo, absInfo) {
+		t.Fatalf("premise: %q is a relative path naming the live root %s", relativeLiveRoot, in.RepoRoot)
+	}
+	relFrozen := t.TempDir()
+	relWritten, err := FreezeDecisionRecord(corpus, relativeLiveRoot, relFrozen)
+	if err != nil {
+		t.Fatalf("freeze from the relative live root %q: %v; want the same freeze as from %s", relativeLiveRoot, err, in.RepoRoot)
+	}
+	if !slices.Equal(relWritten, absWritten) {
+		t.Errorf("relative-root freeze wrote %v, absolute-root freeze wrote %v", relWritten, absWritten)
+	}
+	want := dirSnapshot(t, filepath.Join(absFrozen, "docs", "adr"))
+	got := dirSnapshot(t, filepath.Join(relFrozen, "docs", "adr"))
+	if !slices.Equal(sortedKeys(got), sortedKeys(want)) {
+		t.Fatalf("relative-root frozen docs/adr %v != absolute-root %v", sortedKeys(got), sortedKeys(want))
+	}
+	for name := range want {
+		if got[name] != want[name] {
+			t.Errorf("relative-root freeze of %s differs from the absolute-root bytes", name)
+		}
+	}
+	if !slices.Contains(relWritten, personaArchitectIndexPath) || !slices.Contains(relWritten, adr002Rel) {
+		t.Errorf("written %v lacks the index or ADR-002", relWritten)
+	}
+}
+
+// The source-confinement and target refusals still fire from a relative live
+// root, each naming its own offending path, and nothing is written. Not
+// parallel: it changes the working directory.
+func TestFreezeDecisionRecord_RelativeLiveRootKeepsTheRefusals(t *testing.T) {
+	corpus, err := filepath.Abs(committedPersonaCorpus)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const alias = "docs/adr-alias/002-postgres-access-layer-sqlc-pgx-vs-orm.md"
+	for _, tc := range []struct {
+		name string
+		// setup breaks the live copy and returns the frozen root (relative
+		// to <live>/docs when relative).
+		setup func(t *testing.T, live string) string
+		want  error
+		text  []string
+	}{
+		{"a source symlinked outside the live docs/adr", func(t *testing.T, live string) string {
+			src := filepath.Join(live, filepath.FromSlash(adr002Rel))
+			outside := filepath.Join(t.TempDir(), "002-elsewhere.md")
+			if err := os.WriteFile(outside, mustRead(t, src), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(src); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outside, src); err != nil {
+				t.Fatal(err)
+			}
+			return t.TempDir()
+		}, errFreezeSource, []string{adr002Rel, "outside"}},
+		{"a source path outside docs/adr", func(t *testing.T, live string) string {
+			if err := os.MkdirAll(filepath.Join(live, "docs", "adr-alias"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(live, filepath.FromSlash(adr002Rel)), filepath.Join(live, filepath.FromSlash(alias))); err != nil {
+				t.Fatal(err)
+			}
+			replaceOnce(t, filepath.Join(live, filepath.FromSlash(personaArchitectIndexPath)), `"path": "`+adr002Rel+`"`, `"path": "`+alias+`"`)
+			return t.TempDir()
+		}, errFreezeSource, []string{alias, "not under docs/adr/"}},
+		{"the live root as the target", func(t *testing.T, live string) string {
+			return relativeLiveRoot
+		}, errFreezeTarget, []string{"live tree"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := copyPersonaRepo(t)
+			frozen := tc.setup(t, in.RepoRoot)
+			liveADR := filepath.Join(in.RepoRoot, "docs", "adr")
+			before := dirSnapshot(t, liveADR)
+			chdirForTest(t, filepath.Join(in.RepoRoot, "docs"))
+			written, err := FreezeDecisionRecord(corpus, relativeLiveRoot, frozen)
+			if !errors.Is(err, tc.want) || written != nil {
+				t.Fatalf("freeze from %q = %v, %v; want %v and nothing written", relativeLiveRoot, written, err, tc.want)
+			}
+			for _, s := range tc.text {
+				if !strings.Contains(err.Error(), s) {
+					t.Errorf("err = %v, want it to name %q", err, s)
+				}
+			}
+			if filepath.IsAbs(frozen) {
+				if _, err := os.Lstat(filepath.Join(frozen, "docs", "adr")); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("the refused freeze created %s/docs/adr (lstat: %v)", frozen, err)
+				}
+			}
+			if after := dirSnapshot(t, liveADR); !reflect.DeepEqual(after, before) {
+				t.Errorf("the live docs/adr changed: before %v, after %v", sortedKeys(before), sortedKeys(after))
+			}
+		})
+	}
+}
+
 // (16) The freeze replaces the frozen docs/adr wholesale: a stale file is
 // gone, and the tree holds exactly the written set.
 func TestFreezeDecisionRecord_ReplacesStaleFiles(t *testing.T) {
