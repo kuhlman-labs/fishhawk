@@ -922,6 +922,21 @@ var KnownCategories = map[string]struct{}{
 	"partial_delivery_closing_reference_neutralized": {},
 	"partial_delivery_remaining_scope_posted":        {},
 
+	// #5381: the ship-time issue-reference guard
+	// (server/partial_delivery_pr.go reconcileShipIssueReference), system actor,
+	// on the shipped implement stage. Both are INTERNAL: not issue-comment
+	// activity lines (no notifyOperatorVisible, not in activityCategories).
+	// appended {issue_number, pr_number, reference: closes|refs}: the guard
+	// appended the reference to the live PR body after the edit succeeded.
+	// skipped {issue_number, pr_number, reason[, cause]}, reason one of
+	// plan_unreadable, pr_not_run_branch, unclosed_fence, append_not_allowed.
+	// Both are intended to be readable by the run's own run-bound subject under
+	// ADR-106: each payload names only this run's issue and the PR number this
+	// run's own ship reported, never a foreign head ref. They take the ADR-106
+	// per-category registry flag when E89 #4537 lands.
+	"issue_reference_appended": {},
+	"issue_reference_skipped":  {},
+
 	// E87.2 / #4293 (ADR-096 D1/D2/D5, ADR-098 D3): merge-candidate verdict
 	// transfer across a clean base advance (server/merge_candidate_transfer.go).
 	// transferred / transfer_refused / false_transfer are issue-comment activity

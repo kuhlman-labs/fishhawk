@@ -57,7 +57,7 @@ var conventionalCommitHeaderRe = regexp.MustCompile(`^(feat|fix|docs|refactor|te
 // synthesized body is first passed through neutralizeClosingReferences (every
 // active closing reference to the issue becomes `Refs #N`), and `Refs #N` is
 // appended unless the body already carries an active `Refs #N`. The ship-time
-// guard (neutralizePartialDeliveryClosingRef) still re-checks the live body when
+// guard (reconcileShipIssueReference) still re-checks the live body when
 // the resumed runner ships the PR; this keeps the served text honest on its own.
 // partial=false is byte-identical to the pre-#4085 behavior.
 //

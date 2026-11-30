@@ -23,10 +23,21 @@ const (
 	rebuiltMarkerLine = "Rebuilt by the runner from the run-branch commit message"
 	// rebuiltMarkerCost is the CONDITIONAL cost line (approval condition U1):
 	// the marker must not assert facts about the copied commit text.
-	rebuiltMarkerCost = "unless the summary below carries a closing reference, merging will not auto-close the trigger issue"
-	// unconditionalCostClaim is the #3012 placeholder marker's unconditional
-	// claim, which a rebuilt marker must never carry.
-	unconditionalCostClaim = "so merging will not auto-close the trigger issue"
+	rebuiltMarkerCost = "the runner added no test plan and no `Closes #N` reference, and the summary below may or may not carry one"
+	// shipTimeAppendClaim is the conditional ship-time append both markers carry
+	// (#5381): the backend guard MAY append the trigger issue's reference.
+	shipTimeAppendClaim = "Fishhawk may append the trigger issue's reference when the PR ships"
+	// manualCloseInstruction is the remedy both markers carry (#5381).
+	manualCloseInstruction = "check for the line, and close the issue by hand if neither line is present"
+	// placeholderBodyClaim is the #3012 placeholder marker's statement about the
+	// body below it, which a rebuilt marker must never carry: the rebuilt body is
+	// the copied commit text, which may carry a test plan or a closing reference
+	// (approval condition U1).
+	placeholderBodyClaim = "the body below carries no summary, no test plan and no agent-written `Closes #N` reference"
+	// retiredCostClaim is the pre-#5381 unconditional claim. Neither marker may
+	// carry it: the backend ship-time guard may append the reference, so the
+	// merge may well auto-close the trigger issue.
+	retiredCostClaim = "will not auto-close the trigger issue"
 	// placeholderBodyLine is the runner placeholder body a rebuild replaces.
 	placeholderBodyLine = "Opened by Fishhawk for run"
 )
@@ -173,6 +184,8 @@ func TestOpenPRAndShipArtifact_RebuildsBodyFromCommitMessage(t *testing.T) {
 			for _, want := range []string{
 				rebuiltMarkerLine,
 				rebuiltMarkerCost,
+				shipTimeAppendClaim,
+				manualCloseInstruction,
 				"## Summary\n\n" + rebuildSidecarSubject + "\n\n" + rebuildSidecarBody + footer,
 				string(tc.want),
 				got.keyed,
@@ -181,8 +194,8 @@ func TestOpenPRAndShipArtifact_RebuildsBodyFromCommitMessage(t *testing.T) {
 					t.Errorf("rebuilt body missing %q:\n%s", want, got.body)
 				}
 			}
-			if strings.Contains(got.body, unconditionalCostClaim) {
-				t.Errorf("rebuilt marker must not carry the unconditional cost claim:\n%s", got.body)
+			if strings.Contains(got.body, retiredCostClaim) {
+				t.Errorf("rebuilt marker must not carry the retired unconditional cost claim:\n%s", got.body)
 			}
 			if strings.Contains(got.body, placeholderBodyLine) {
 				t.Errorf("rebuilt body must not carry the placeholder:\n%s", got.body)
@@ -217,7 +230,7 @@ func TestOpenPRAndShipArtifact_RebuildsBodyFromCommitMessage(t *testing.T) {
 // TestOpenPRAndShipArtifact_RebuildCarriesClosingReferenceVerbatim is approval
 // condition U1: a sidecar body that DOES carry `Closes #12` and a `## Test plan`
 // lands verbatim under `## Summary`, and the marker still uses the conditional
-// wording rather than claiming the merge will not auto-close.
+// wording rather than claiming the merge will not auto-close (#5381).
 func TestOpenPRAndShipArtifact_RebuildCarriesClosingReferenceVerbatim(t *testing.T) {
 	sidecarBody := "Adds the widget.\n\n## Test plan\n\n- [ ] run the widget test\n\nCloses #12"
 	got := rebuildShip(t, func(*testing.T, string) {}, rebuildSidecarSubject+"\n\n"+sidecarBody+"\n")
@@ -225,13 +238,15 @@ func TestOpenPRAndShipArtifact_RebuildCarriesClosingReferenceVerbatim(t *testing
 	if !strings.Contains(got.body, "## Summary\n\n"+rebuildSidecarSubject+"\n\n"+sidecarBody) {
 		t.Errorf("sidecar body (Test plan + Closes #12) must ride verbatim under ## Summary:\n%s", got.body)
 	}
-	if !strings.Contains(got.body, rebuiltMarkerCost) {
-		t.Errorf("marker must use the conditional cost wording:\n%s", got.body)
+	for _, want := range []string{rebuiltMarkerCost, shipTimeAppendClaim, manualCloseInstruction} {
+		if !strings.Contains(got.body, want) {
+			t.Errorf("marker must use the conditional cost wording %q:\n%s", want, got.body)
+		}
 	}
-	if strings.Contains(got.body, unconditionalCostClaim) {
+	if strings.Contains(got.body, retiredCostClaim) {
 		t.Errorf("marker must not claim unconditionally that merging will not auto-close:\n%s", got.body)
 	}
-	if strings.Contains(got.body, "no summary, no test plan and no `Closes #N`") {
+	if strings.Contains(got.body, placeholderBodyClaim) {
 		t.Errorf("marker must not assert the copied text has no test plan / Closes:\n%s", got.body)
 	}
 }
@@ -255,6 +270,16 @@ func TestOpenPRAndShipArtifact_NoSidecarKeepsPlaceholder(t *testing.T) {
 	}
 	if strings.Contains(got.body, rebuiltMarkerLine) || strings.Contains(got.body, "## Summary") {
 		t.Errorf("no-sidecar body must not claim a rebuild:\n%s", got.body)
+	}
+	// The placeholder marker carries the live text the rebuilt-marker negatives
+	// key on (#5381), so those negatives cannot pass vacuously on a stale key.
+	for _, want := range []string{placeholderBodyClaim, shipTimeAppendClaim, manualCloseInstruction} {
+		if !strings.Contains(got.body, want) {
+			t.Errorf("placeholder marker missing %q:\n%s", want, got.body)
+		}
+	}
+	if strings.Contains(got.body, retiredCostClaim) {
+		t.Errorf("placeholder marker must not carry the retired claim %q:\n%s", retiredCostClaim, got.body)
 	}
 	if strings.Contains(got.logs, "pr_body_rebuilt") {
 		t.Errorf("no-sidecar ship must emit no pr_body_rebuilt:\n%s", got.logs)

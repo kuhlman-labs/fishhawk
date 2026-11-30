@@ -36,7 +36,10 @@ type partialMergeComment struct {
 // and PATCH replaces it (so the body the stub holds at the end is the body the
 // PR would merge with), and issue comments are recorded per issue.
 type partialMergeGitHub struct {
-	mu            sync.Mutex
+	mu sync.Mutex
+	// headRef is served as head.ref: the fixture run's derived branch, so the
+	// #5381 ship-time guard treats the PR as the run's own.
+	headRef       string
 	prBody        string
 	prPatches     int
 	comments      []partialMergeComment
@@ -48,12 +51,12 @@ func newPartialMergeGitHubClient(t *testing.T, stub *partialMergeGitHub) *github
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /repos/{owner}/{repo}/pulls/{number}", func(w http.ResponseWriter, _ *http.Request) {
 		stub.mu.Lock()
-		body := stub.prBody
+		body, headRef := stub.prBody, stub.headRef
 		stub.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		raw, _ := json.Marshal(map[string]any{
 			"node_id": "PR_x", "state": "open", "body": body,
-			"head": map[string]any{"sha": "h"}, "base": map[string]any{"ref": "main"},
+			"head": map[string]any{"sha": "h", "ref": headRef}, "base": map[string]any{"ref": "main"},
 		})
 		_, _ = w.Write(raw)
 	})
@@ -151,6 +154,7 @@ func newPartialMergeFixture(t *testing.T, delivery string, implState run.StageSt
 	f.implStg = f.rr.seedStage(f.runRow.ID, 1, implState)
 	f.implStg.Type = run.StageTypeImplement
 	f.implStg.RequiresApproval = implState == run.StageStateRunning
+	f.gh.headRef = runBranchLiteral(f.runRow.ID, f.implStg.ID)
 	if withReview {
 		rv := f.rr.seedStage(f.runRow.ID, 2, run.StageStateAwaitingApproval)
 		rv.Type = run.StageTypeReview
@@ -288,6 +292,54 @@ func TestPartialDelivery_FullDeliveryStillCloses(t *testing.T) {
 	}
 	if n := f.partialRows(); n != 0 {
 		t.Errorf("partial_delivery_* rows = %d, want 0", n)
+	}
+}
+
+// TestPartialDelivery_StubBodyFullDeliveryClosesOnMerge is the #5381 DONE-MEANS
+// test: a full plan's PR body with no reference (the runner's stub body) ships
+// through the REAL handler, the guard appends `Closes #7` exactly once, and the
+// body the STATEFUL stub merges with actively closes #7.
+func TestPartialDelivery_StubBodyFullDeliveryClosesOnMerge(t *testing.T) {
+	f := newPartialMergeFixture(t, plan.DeliveryFull, run.StageStateRunning, false)
+	// An `issue:7` TriggerRef, as the implement prompt renders its bullet from;
+	// the fixture's IssueContext alone is a fallback number that never appends.
+	ref := "issue:7"
+	f.runRow.TriggerRef = &ref
+	f.runRow.TriggerSource = run.TriggerGitHubIssue
+	f.gh.prBody = stubNoReferenceBody
+	priv, _ := f.sf.issue(t, f.runRow.ID)
+	if w := shipPRRequest(t, f.s, f.runRow.ID, f.implStg.ID, priv, validPRBytes(t), ""); w.Code != http.StatusCreated {
+		t.Fatalf("ship status = %d, want 201:\n%s", w.Code, w.Body.String())
+	}
+	if _, patches, _ := f.gh.snapshot(); patches != 1 {
+		t.Fatalf("ship edited the PR body %d time(s), want exactly 1", patches)
+	}
+	f.merge()
+
+	body, _, comments := f.gh.snapshot()
+	if !hasClosingReference(body, 7) {
+		t.Errorf("the merged PR body must actively close #7:\n%s", body)
+	}
+	// A TriggerRef run also gets the living-anchor status comments; the full
+	// plan's merge must post no remaining-scope comment.
+	for _, c := range comments {
+		if strings.Contains(c.body, partialDeliveryMarkerPrefix) {
+			t.Errorf("a full plan's merge posted a remaining-scope comment on #%d:\n%s", c.issue, c.body)
+		}
+	}
+	if n := f.partialRows(); n != 0 {
+		t.Errorf("partial_delivery_* rows = %d, want 0", n)
+	}
+	appended := f.rows(categoryIssueReferenceAppended)
+	if len(appended) != 1 {
+		t.Fatalf("issue_reference_appended rows = %d, want 1", len(appended))
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(appended[0].Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["reference"] != shipReferenceAppendedCloses || payload["issue_number"] != float64(7) {
+		t.Errorf("appended payload = %v, want reference closes, issue_number 7", payload)
 	}
 }
 
