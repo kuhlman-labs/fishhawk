@@ -267,7 +267,8 @@ jobs:
   # sqlc-generated `/db/` packages — identical to the old
   # `scripts/test coverage`). check-coverage.py merges blocks that recur
   # across profiles (#3881), so the two fishhawk-runner halves count each
-  # statement once. Targets: ARCHITECTURE §9.
+  # statement once. Targets: ARCHITECTURE §9. On pull requests it also applies
+  # the patch gate (≥ 85% of changed lines, #5827) over the same profiles.
   go-coverage:
     name: Go (coverage gate)
     needs: [detect, go-test]
@@ -276,6 +277,11 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The patch gate needs the PR base and its merge base with HEAD.
+          fetch-depth: 0
+          # No later step talks to the remote; keep the token out of .git/config.
+          persist-credentials: false
 
       - uses: actions/setup-go@v7
         with:
@@ -308,6 +314,17 @@ jobs:
 
       - name: Coverage threshold (≥ 80% aggregate, excl. sqlc-generated)
         run: python3 scripts/check-coverage.py --threshold 80 --exclude '/db/' coverage-profiles/*/*.out
+
+      # scripts/test verify's patch gate: same threshold, floor, exclusion and
+      # pre-gate snapshot/digest. It fails closed where local verify skips (no
+      # usable base) and credits per package (the legs use no -coverpkg), so it
+      # is stricter than local verify, never looser. Push runs re-test lines
+      # the PR already gated, so the step runs on pull requests only.
+      - name: Patch coverage (≥ 85% of changed lines)
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: scripts/ci-test-leg --patch-coverage "$BASE_SHA" coverage-profiles/*/*.out
 
   ts:
     name: TypeScript (lint + build + test)

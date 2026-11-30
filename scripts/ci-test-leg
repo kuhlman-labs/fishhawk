@@ -19,6 +19,9 @@
 #                                            go.work module is tested by exactly
 #                                            one leg (see below)
 #   scripts/ci-test-leg <leg> <profile-dir>  run the leg; one profile per part
+#   scripts/ci-test-leg --patch-coverage <base-sha> <profile>...
+#                                            the CI patch-coverage gate (#5827)
+#                                            over the legs' merged profiles
 #
 # The partition is COMPLETE BY CONSTRUCTION, not by a hand-maintained list:
 #   backend-mcp / backend-server / backend-storage: slow packages separately
@@ -36,6 +39,18 @@
 # fishhawk-test-postgres lease, `-race`, -p "$TEST_P" and -timeout "$TEST_TIMEOUT".
 # A failing part does not stop the leg: every part runs and the leg exits 1 at
 # the end naming each failed part, mirroring `scripts/test coverage` (#3403).
+#
+# --patch-coverage is the CI form of `scripts/test verify`'s patch gate: the same
+# change-set bucketing, pre-gate snapshot and digest (#2124), threshold
+# (FISHHAWK_PATCH_COVERAGE_THRESHOLD, default 85), five-statement floor and
+# `/db/` exclusion, because it calls scripts/test's own functions. Two
+# differences are deliberate:
+#   - It FAILS CLOSED where local verify skips: an empty, unresolvable or
+#     unrelated base, an unbucketable change set, or a degraded snapshot.
+#   - Credit is per package. The legs profile without -coverpkg, so only a
+#     package's own tests cover its lines; local verify also credits a sibling
+#     package's tests in the same module. CI is therefore stricter: a CI pass
+#     implies a local pass on the same tree, not the reverse.
 set -euo pipefail
 
 FISHHAWK_TEST_LIB_ONLY=1
@@ -239,6 +254,68 @@ cmd_run() {
   fi
 }
 
+# cmd_patch_coverage <base> <profile>...: gate the change since <base> over the
+# given profiles. Every precondition that local verify degrades to a skip fails
+# here instead; only "no changed non-test Go file" skips, exactly as locally.
+cmd_patch_coverage() {
+  local base="$1" mods snapshot p n=0
+  shift
+  if [ -z "$base" ]; then
+    echo "ci-test-leg: no patch-coverage base SHA — failing closed" >&2
+    exit 1
+  fi
+  if ! git -C "$ROOT" rev-parse --verify --quiet "${base}^{commit}" >/dev/null 2>&1; then
+    echo "ci-test-leg: patch-coverage base $base does not resolve to a commit (is the checkout shallow?) — failing closed" >&2
+    exit 1
+  fi
+  if ! git -C "$ROOT" merge-base "$base" HEAD >/dev/null 2>&1; then
+    echo "ci-test-leg: no merge base between $base and HEAD — failing closed" >&2
+    exit 1
+  fi
+  if ! mods="$(_patch_cov_changed_modules "$base")"; then
+    echo "ci-test-leg: could not bucket the changed Go files against $base — failing closed" >&2
+    exit 1
+  fi
+  if [ -z "$mods" ]; then
+    echo "ci-test-leg: no changed Go packages vs $base — skipping the patch-coverage gate"
+    return 0
+  fi
+  if [ "$#" -eq 0 ]; then
+    echo "ci-test-leg: Go packages changed but no coverage profiles were given — failing closed" >&2
+    exit 1
+  fi
+  if ! _patchcov_mktemp; then
+    echo "ci-test-leg: could not create the patch-coverage scratch dir — failing closed" >&2
+    exit 1
+  fi
+  snapshot="$PATCHCOV_DIR/changed-snapshot.json"
+  if ! _patch_cov_emit_snapshot "$base" "$snapshot"; then
+    echo "ci-test-leg: could not capture the changed-line snapshot — failing closed" >&2
+    exit 1
+  fi
+  # check-coverage.py writes a skip marker when git degrades. Local verify
+  # honors it; CI has already proved the base, so a marker here is a failure.
+  if ! python3 -c 'import json, sys; sys.exit("skip" in json.load(open(sys.argv[1])))' "$snapshot"; then
+    echo "ci-test-leg: the changed-line snapshot degraded to a skip marker against $base — failing closed" >&2
+    exit 1
+  fi
+  if ! PATCHCOV_SNAPSHOT_DIGEST="$(_sha256_file "$snapshot")" || [ -z "$PATCHCOV_SNAPSHOT_DIGEST" ]; then
+    echo "ci-test-leg: could not anchor the snapshot digest — failing closed" >&2
+    exit 1
+  fi
+  # Copy under ordinal names: legs' profile basenames can collide across
+  # artifact dirs, and _verify_patch_coverage reads $PATCHCOV_DIR/*.out.
+  for p in "$@"; do
+    if [ ! -f "$p" ]; then
+      echo "ci-test-leg: coverage profile $p does not exist — failing closed" >&2
+      exit 1
+    fi
+    (( ++n ))
+    cp "$p" "$PATCHCOV_DIR/$n.out"
+  done
+  _verify_patch_coverage "$base"
+}
+
 case "${1:-}" in
   --list)
     for leg in $LEGS; do echo "$leg"; done
@@ -248,6 +325,14 @@ case "${1:-}" in
     ;;
   --check-partition)
     cmd_check_partition
+    ;;
+  --patch-coverage)
+    shift
+    if [ "$#" -lt 1 ]; then
+      echo "usage: scripts/ci-test-leg --patch-coverage <base-sha> <profile>..." >&2
+      exit 2
+    fi
+    cmd_patch_coverage "$@"
     ;;
   ""|-h|--help)
     # The header comment block, from the title line up to `set -euo pipefail`.

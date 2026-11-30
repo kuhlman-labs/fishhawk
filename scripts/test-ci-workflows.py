@@ -133,6 +133,31 @@ class WorkflowContracts(unittest.TestCase):
         self.assertIn("backend-server", legs)
         self.assertIn("backend-mcp", legs)
 
+    def test_pull_requests_gate_patch_coverage_against_their_base(self):
+        # #5827: the coverage job applies scripts/test verify's patch gate.
+        job = CI["jobs"]["go-coverage"]
+        self.assertIn("go-coverage", CI["jobs"]["ci-pass"]["needs"])
+        checkout = job["steps"][0]
+        self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
+        # The base and its merge base must be in the clone; no token persisted.
+        self.assertEqual(checkout["with"]["fetch-depth"], "0")
+        self.assertEqual(checkout["with"]["persist-credentials"], "false")
+        gates = [s for s in job["steps"] if "--patch-coverage" in s.get("run", "")]
+        self.assertEqual(len(gates), 1)
+        gate = gates[0]
+        self.assertEqual(gate["if"], "${{ github.event_name == 'pull_request' }}")
+        self.assertNotIn("continue-on-error", gate)
+        # The base arrives through env, never interpolated into the script.
+        self.assertEqual(gate["env"]["BASE_SHA"], "${{ github.event.pull_request.base.sha }}")
+        self.assertNotIn("${{", gate["run"])
+        self.assertEqual(
+            gate["run"],
+            'scripts/ci-test-leg --patch-coverage "$BASE_SHA" coverage-profiles/*/*.out',
+        )
+        # It gates the profiles only after every leg is proven to have delivered.
+        names = [s.get("name", "") for s in job["steps"]]
+        self.assertLess(names.index("Every leg delivered profiles"), names.index(gate["name"]))
+
     def test_queue_configuration_and_job_timeouts(self):
         for path in (ROOT / ".github/workflows").glob("*.yml"):
             self.assertNotIn("ubuntu-latest", path.read_text(), path.name)
