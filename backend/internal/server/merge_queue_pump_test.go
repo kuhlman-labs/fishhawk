@@ -245,9 +245,9 @@ func TestMergeQueuePump_ReadvanceCapped(t *testing.T) {
 	}
 }
 
-// TestMergeQueuePump_StaleDecisionSettleConflicts: a settle outcome decided
-// against an earlier admission epoch is a SettleAt CAS conflict: the pump
-// stops and the committed entry is untouched.
+// TestMergeQueuePump_StaleDecisionSettleConflicts: a passed-branch settle
+// outcome decided against an earlier admission epoch is a SettlePassed epoch
+// CAS conflict (#5154): the pump stops and the committed entry is untouched.
 func TestMergeQueuePump_StaleDecisionSettleConflicts(t *testing.T) {
 	w := newMQMWorld(t)
 	r, req := w.ready("stale", "h1", mcvUndelegatedSpecYAML)
@@ -267,6 +267,56 @@ func TestMergeQueuePump_StaleDecisionSettleConflicts(t *testing.T) {
 		t.Fatal("a current-epoch settle did not continue the pump")
 	}
 	w.requireState(r, mergequeue.StateDropped, mergeCandidateQueueReasonPRClosed)
+}
+
+// TestApplyMergeOnPassOutcome_ResumeSettleStaysPhaseAgnostic (#5154): the D8
+// resume decides its settles for a merging entry (e.Phase merging), so the
+// pump applies them with SettleAt, not SettlePassed. A ready entry stamped
+// merging at its epoch takes a settle/dropped pr_closed outcome: it must land
+// dropped and continue the pump. Counterfactual: settlePassedOnly true routes
+// it to SettlePassed, which refuses the merging entry, RED.
+func TestApplyMergeOnPassOutcome_ResumeSettleStaysPhaseAgnostic(t *testing.T) {
+	w := newMQMWorld(t)
+	r, req := w.ready("rsp", "h1", mcvUndelegatedSpecYAML)
+	e, err := w.store.SetPhase(context.Background(), req.Entry.ID, req.Entry.AdmissionEpoch, mergequeue.PhaseMerging)
+	if err != nil || e.Phase != mergequeue.PhaseMerging || e.AdmissionEpoch != req.Entry.AdmissionEpoch {
+		t.Fatalf("stamp merging: %+v %v", e, err)
+	}
+	readvances := 0
+	if !w.srv.applyMergeOnPassOutcome(context.Background(), e, mergeOnPassOutcome{
+		Kind: mergeOnPassSettle, State: mergequeue.StateDropped, Reason: mergeCandidateQueueReasonPRClosed}, &readvances) {
+		t.Fatal("a resume-branch settle of a merging entry did not continue the pump")
+	}
+	w.requireState(r, mergequeue.StateDropped, mergeCandidateQueueReasonPRClosed)
+}
+
+// TestApplyMergeOnPassOutcome_PassedSettleOnMergingConvergesViaResume (#5154,
+// approval condition VV4): a passed-branch pr_closed settle decided while
+// the entry read passed, applied after the entry was stamped merging (no
+// claim stands), is refused by SettlePassed: the pump stops and the entry
+// stays live/merging. The next pump routes the merging entry to the D8
+// resume, which re-reads the closed PR with no claim and drops it pr_closed.
+func TestApplyMergeOnPassOutcome_PassedSettleOnMergingConvergesViaResume(t *testing.T) {
+	w := newMQMWorld(t)
+	r, req := w.ready("psm", "h1", mcvUndelegatedSpecYAML)
+	if _, err := w.store.SetPhase(context.Background(), req.Entry.ID, req.Entry.AdmissionEpoch, mergequeue.PhaseMerging); err != nil {
+		t.Fatalf("stamp merging: %v", err)
+	}
+	w.gh.set(func() { w.gh.prs[r.pr].state = "closed" })
+	readvances := 0
+	if w.srv.applyMergeOnPassOutcome(context.Background(), req.Entry, mergeOnPassOutcome{
+		Kind: mergeOnPassSettle, State: mergequeue.StateDropped, Reason: mergeCandidateQueueReasonPRClosed}, &readvances) {
+		t.Fatal("a passed-branch settle of a merging entry continued the pump")
+	}
+	if e := w.storeEntry(r); e.State != mergequeue.StateLive || e.Phase != mergequeue.PhaseMerging || e.SettledAt != nil {
+		t.Fatalf("entry after the refused settle = %s/%s settled_at %v, want untouched live/merging", e.State, e.Phase, e.SettledAt)
+	}
+	if _, ok := w.ledger.claimed[r.id]; ok {
+		t.Fatal("fixture: a dispatch claim stands; the resume would not take the no-claim pr_closed drop")
+	}
+	w.srv.pumpMergeCandidateQueue(context.Background(), req.Entry.Base())
+	w.requireState(r, mergequeue.StateDropped, mergeCandidateQueueReasonPRClosed)
+	w.requireMerges(0)
 }
 
 // TestMergeQueuePump_HeldOutcomeAndMergedSettle pins the other two outcome
@@ -378,6 +428,7 @@ func TestMCQFaultStore_NilEmbeddedReturnsNamedError(t *testing.T) {
 		"ReanchorAt":      func() error { _, err := fs.ReanchorAt(ctx, id, 1, "h", ""); return err },
 		"Settle":          func() error { _, err := fs.Settle(ctx, id, mergequeue.StateMerged, ""); return err },
 		"SettleAt":        func() error { _, err := fs.SettleAt(ctx, id, 1, mergequeue.StateMerged, ""); return err },
+		"SettlePassed":    func() error { _, err := fs.SettlePassed(ctx, id, 1, mergequeue.StateMerged, ""); return err },
 		"ActiveForRun":    func() error { _, _, err := fs.ActiveForRun(ctx, id); return err },
 		"ActiveBases":     func() error { _, err := fs.ActiveBases(ctx); return err },
 		"ListForBase":     func() error { _, err := fs.ListForBase(ctx, b); return err },

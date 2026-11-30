@@ -866,6 +866,18 @@ func withholdDelegationShadow(entries []*audit.Entry, requestedCategory string) 
 // of #5604 KEEPS this entry: rows written while it was live name other runs
 // and outlive the revert. A revert that drops it must re-add it by hand.
 //
+// `acceptance_scenarios_not_pushed` entries (#5307) are withheld because the
+// row's reason is UNTRUSTED runner-reported text: agent-choosable file names
+// (dirty_before_write: <paths>) and git stderr, stripped, redacted and bounded
+// but never safe to hand a run-bound agent. This entry is INTERIM under
+// ADR-106 (it MUST migrate into the per-category registry flag with
+// escape_recorded, owned by E89 #4537) and is guarded by
+// TestWithholdScopeOverlapFromRunBound_AcceptanceScenariosNotPushedWithheld. A
+// rollback of #5307 KEEPS this entry and the category registration: rows
+// written before the revert outlive it. A run-bound fishhawk_await_stage
+// caller therefore never sees the row and its persist hold releases at the
+// window as unknown, which fails toward caution.
+//
 // A watch seat identity (`watch/<repository>`, E116.2 / #5711) is withheld
 // the same set: the seat is repository-bound and these rows name other runs.
 // The three watch_* categories are withheld because they name the seat's
@@ -881,6 +893,7 @@ func withholdScopeOverlapFromRunBound(entries []*audit.Entry, subject string) []
 	for _, e := range entries {
 		if e != nil && (e.Category == planScopeOverlapCategory || e.Category == CategoryMergeOverlapOverridden || e.Category == CategoryEscapeRecorded ||
 			e.Category == CategoryScopeAmendmentRefused || e.Category == CategoryRunBudgetOverrideBound || e.Category == CategoryMergeQueueOverlapRefused ||
+			e.Category == CategoryAcceptanceScenariosNotPushed ||
 			e.Category == "watch_action_refused" || e.Category == "watch_seat_attached" || e.Category == "watch_seat_retired") {
 			continue
 		}

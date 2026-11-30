@@ -1174,13 +1174,13 @@ func TestMergeQueueMergeOnPass_ForgeErrors(t *testing.T) {
 			if _, ok := w.ledger.claimed[r.id]; ok != (tc.released == 0) {
 				t.Fatalf("claim present = %v, want %v", ok, tc.released == 0)
 			}
-			// #4876: the 409 readvance and the row-4 yield return the
-			// released entry to passed under the lock (the pump applies them
-			// with UnadmitPassed / YieldPassed); the ejection settle and the
-			// held arms leave it merging.
+			// #4876 / #5154: the 409 readvance, the row-4 yield and the
+			// forge_merge_refused ejection return the released entry to
+			// passed under the lock (the pump applies them with UnadmitPassed
+			// / YieldPassed / SettlePassed); the held arms leave it merging.
 			if tc.kind != mergeOnPassMerged {
 				want := mergequeue.PhaseMerging
-				if tc.kind == mergeOnPassReadvance || tc.kind == mergeOnPassYield {
+				if tc.kind == mergeOnPassReadvance || tc.kind == mergeOnPassYield || tc.kind == mergeOnPassSettle {
 					want = mergequeue.PhasePassed
 				}
 				if e := w.storeEntry(r); e.State != mergequeue.StateLive || e.Phase != want {
@@ -1249,6 +1249,158 @@ func TestMergeOnPass_ReleasedToPassedFailureHolds(t *testing.T) {
 			if n := len(w.rows(r, CategoryMergeQueueYielded)); n != 0 {
 				t.Fatalf("merge_queue_yielded rows = %d, want 0", n)
 			}
+		})
+	}
+}
+
+// TestMergeOnPass_EjectionResetFailureEjectsInLock is the third reset call
+// site's failure mode (#5154, ADR-093 D4: a forge merge refusal never retries
+// in a loop). A 405 with a null review decision releases the claim, then the
+// in-lock SetPhase(passed) fails. Each row applies the outcome and clears the
+// decision's in-flight mark exactly as the pump does (merge_candidate_queue.go),
+// so the follow-up pump REACHES the D8 resume rather than skipping the entry.
+//   - settle_fails=false: the reset fails once; the decision ejects
+//     forge_merge_refused under the lock (Settled), writing ONE
+//     merge_candidate_queue_settled and ONE merge_queue_ejected row carrying
+//     the forge's reason; the pump applies nothing more and makes ZERO
+//     further PUTs.
+//   - settle_fails=persistent: the reset and the in-lock settle keep failing
+//     into the pump. The decision holds entry_changed (live/merging, no
+//     claim); the resume's no-claim arm records redecide, its own
+//     SetPhase(passed) misses, and it holds: ZERO further PUTs.
+//   - settle_fails=transient: both in-lock writes fail ONCE, then the store
+//     recovers. The resume redecides and ordinary merge-on-pass re-dispatches
+//     EXACTLY ONCE (re-running every in-lock gate); the forge refuses again,
+//     the reset now lands, the pump ejects, and a later pump makes no third.
+//
+// Counterfactuals: returning releasedToPassedHeld instead of
+// mergeOnPassEjectInLock makes settle_fails=false hold and re-PUT (2 merges);
+// skipping the mark clear leaves the pump short of the resume (persistent: no
+// resume SetPhase(passed); transient: 1 merge, not 2); ignoring the resume's
+// SetPhase(passed) error re-PUTs under the persistent fault; all RED.
+func TestMergeOnPass_EjectionResetFailureEjectsInLock(t *testing.T) {
+	const always = -1
+	cases := []struct {
+		name string
+		// passedFaults / settleFaults: how many SetPhase(passed) / settle
+		// calls fail before the store recovers (always: never recovers).
+		passedFaults, settleFaults int
+		// merges: pinned PUTs after the follow-up pump.
+		merges int
+	}{
+		{name: "settle_fails=false", passedFaults: 1, settleFaults: 0, merges: 1},
+		{name: "settle_fails=persistent", passedFaults: always, settleFaults: always, merges: 1},
+		{name: "settle_fails=transient", passedFaults: 1, settleFaults: 1, merges: 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			w := newMQMWorld(t)
+			r, req := w.ready("ejrst", "h1", mcvUndelegatedSpecYAML)
+			w.merger.err = fmt.Errorf("pinned: %w", forge.ErrPullRequestNotMergeable)
+			fails := func(call, faults int) bool { return faults == always || call <= faults }
+			var passedWrites, settles int
+			fs := &mcqFaultStore{Store: w.store}
+			fs.setPhase = func(id uuid.UUID, phase mergequeue.Phase) (mergequeue.Entry, error) {
+				if phase == mergequeue.PhasePassed {
+					passedWrites++
+					if fails(passedWrites, tc.passedFaults) {
+						return mergequeue.Entry{}, errors.New("injected SetPhase(passed) failure")
+					}
+				}
+				return w.store.SetPhase(ctx, id, req.Entry.AdmissionEpoch, phase)
+			}
+			// The override serves Settle, SettleAt and SettlePassed alike; once
+			// recovered it delegates to the epoch CAS SettleAt (the entry is
+			// passed by then, so SettlePassed's phase guard would agree).
+			fs.settle = func(id uuid.UUID, state mergequeue.State, reason string) (mergequeue.SettleResult, error) {
+				settles++
+				if fails(settles, tc.settleFaults) {
+					return mergequeue.SettleResult{}, errors.New("injected settle failure")
+				}
+				return w.store.SettleAt(ctx, id, req.Entry.AdmissionEpoch, state, reason)
+			}
+			w.srv.cfg.MergeQueue = fs
+
+			out := w.decide(req)
+			if passedWrites != 1 {
+				t.Fatalf("SetPhase(passed) attempts = %d, want 1 (the post-release reset)", passedWrites)
+			}
+			if len(w.ledger.released) != 1 {
+				t.Fatalf("releases = %v, want 1 (the typed refusal released the claim)", w.ledger.released)
+			}
+			if _, ok := w.ledger.claimed[r.id]; ok {
+				t.Fatal("the released claim is still present")
+			}
+			if !out.InFlightMarked {
+				t.Fatal("the decision did not mark the run in flight; the fixture no longer reaches the PUT")
+			}
+			if tc.settleFaults == 0 {
+				requireOutcome(t, out, mergeOnPassSettle, mergeCandidateQueueReasonForgeMergeRefused)
+				if !out.Settled {
+					t.Fatal("the in-lock ejection did not report Settled")
+				}
+				w.requireState(r, mergequeue.StateEjected, mergeCandidateQueueReasonForgeMergeRefused)
+				p := w.oneEjection(r, mergeCandidateQueueReasonForgeMergeRefused, mergeQueueEjectNextMergeRun)
+				if p["forge_reason"] != mergeQueueForgeReasonNotMergeable || p["forge_detail"] != w.merger.err.Error() {
+					t.Fatalf("ejection forge_reason %v forge_detail %v, want %s / %q",
+						p["forge_reason"], p["forge_detail"], mergeQueueForgeReasonNotMergeable, w.merger.err.Error())
+				}
+			} else {
+				requireOutcome(t, out, mergeOnPassHeld, mergeOnPassReasonEntryChanged)
+				if !strings.Contains(out.Detail, "could not be returned to passed before the forge_merge_refused ejection") {
+					t.Fatalf("held detail = %q, want it to name the lost ejection", out.Detail)
+				}
+				if e := w.storeEntry(r); e.State != mergequeue.StateLive || e.Phase != mergequeue.PhaseMerging {
+					t.Fatalf("entry = %s/%s, want live/merging", e.State, e.Phase)
+				}
+				if n := len(w.rows(r, CategoryMergeQueueEjected)); n != 0 {
+					t.Fatalf("merge_queue_ejected rows = %d, want 0", n)
+				}
+			}
+
+			// The pump's order (merge_candidate_queue.go): apply the outcome,
+			// then clear only this decision's own mark.
+			var n int
+			if cont := w.srv.applyMergeOnPassOutcome(ctx, req.Entry, out, &n); cont != (tc.settleFaults == 0) {
+				t.Fatalf("apply continued the pump = %v, want %v", cont, tc.settleFaults == 0)
+			}
+			w.srv.mergeInFlight.clear(r.id)
+			if tc.settleFaults == 0 {
+				if n := len(w.rows(r, CategoryMergeQueueEjected)); n != 1 {
+					t.Fatalf("merge_queue_ejected rows after the apply = %d, want still 1", n)
+				}
+				if n := len(w.rows(r, CategoryMergeCandidateQueueSettled)); n != 1 {
+					t.Fatalf("merge_candidate_queue_settled rows after the apply = %d, want 1", n)
+				}
+			}
+
+			w.srv.pumpMergeCandidateQueue(ctx, req.Entry.Base())
+			w.requireMerges(tc.merges)
+			switch tc.name {
+			case "settle_fails=persistent":
+				// REACHED the resume: its no-claim arm recorded redecide and
+				// attempted its own SetPhase(passed), which missed, so it held.
+				if passedWrites != 2 {
+					t.Fatalf("SetPhase(passed) attempts after the pump = %d, want 2 (the resume's no-claim arm)", passedWrites)
+				}
+				if rows := w.rows(r, CategoryMergeQueueResumed); len(rows) != 1 ||
+					w.payload(rows[0])["action"] != mergeQueueResumeActionRedecide || w.payload(rows[0])["reason"] != mergeQueueResumeReasonNoClaim {
+					t.Fatalf("merge_queue_resumed rows = %d, want ONE redecide/%s", len(rows), mergeQueueResumeReasonNoClaim)
+				}
+				if e := w.storeEntry(r); e.State != mergequeue.StateLive || e.Phase != mergequeue.PhaseMerging {
+					t.Fatalf("entry after the pump = %s/%s, want live/merging", e.State, e.Phase)
+				}
+			case "settle_fails=transient":
+				// The single bounded re-dispatch was refused too; the reset
+				// landed this time, so the pump ejected.
+				w.requireState(r, mergequeue.StateEjected, mergeCandidateQueueReasonForgeMergeRefused)
+				if n := len(w.rows(r, CategoryMergeQueueEjected)); n != 1 {
+					t.Fatalf("merge_queue_ejected rows after the pump = %d, want 1", n)
+				}
+			}
+			w.srv.pumpMergeCandidateQueue(ctx, req.Entry.Base())
+			w.requireMerges(tc.merges)
 		})
 	}
 }

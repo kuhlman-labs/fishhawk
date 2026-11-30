@@ -12,6 +12,8 @@ import (
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
 )
 
 // The per-base merge-queue read (ADR-093 slice 1 D7, E87.4 / #4295):
@@ -72,6 +74,24 @@ type mergeQueueBaseView struct {
 	// each projected by mergeQueueEjectionProjectionFor. Never nil; empty
 	// when the store lacks the mergequeue.EjectionReader capability.
 	Ejections []mergeQueueEjectionView `json:"ejections"`
+	// The ADR-150 D8 fields (#5651, merge_queue_train_read.go), all additive:
+	// at effective depth 1 every field above is unchanged.
+	//
+	// EffectiveDepth is resolved for the head-of-line entry's run; a run read
+	// failure fails closed to depth 1, declaration_unreadable.
+	EffectiveDepth mergeQueueEffectiveDepthView `json:"effective_depth"`
+	// TrainRevision is the train row's revision; 0 with no train row or
+	// without the mergequeue.TrainViewReader capability.
+	TrainRevision int64 `json:"train_revision"`
+	// Train is the listed train positions (mergeQueueTrainPositionsFor).
+	// Never nil; empty without the capability.
+	Train []mergeQueueTrainPositionView `json:"train"`
+	// UnplacedReservation is the unresolved landing reservation when it names
+	// no listed position; omitted otherwise.
+	UnplacedReservation *mergeQueueLandingReservationView `json:"unplaced_reservation,omitempty"`
+	// Wait is the enqueue-to-landing wait statistics; samples 0 without the
+	// mergequeue.LandingWaitReader capability.
+	Wait mergeQueueWaitView `json:"wait"`
 }
 
 // mergeQueueEntryView is one active entry.
@@ -99,8 +119,10 @@ type mergeQueueEntryView struct {
 	AnchoredHeadSHA string     `json:"anchored_head_sha"`
 	AnchoredBaseSHA string     `json:"anchored_base_sha,omitempty"`
 	// ETASeconds is a held entry's estimated wait: Position x the median
-	// line turn. Omitted for the live entry, for a YIELDED entry (it waits on
-	// the operator, not the line) and when the base has no merged history.
+	// line turn; at effective train depth above 1, (k-1) x the median for a
+	// held entry at listed train position k (0: no train positions ahead).
+	// Omitted for the live entry, for a YIELDED entry (it waits on the
+	// operator, not the line) and when the base has no merged history.
 	ETASeconds *int64 `json:"eta_seconds,omitempty"`
 	// The ADR-112 R5 yield fields (mergeQueueYieldProjection): omitted on an
 	// entry with no yield marker and no approval-wait anchor.
@@ -366,8 +388,13 @@ func (s *Server) handleGetMergeQueue(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, r, http.StatusOK, resp)
 }
 
+// errMergeQueueRunRepoUnwired is the head-of-line run read's error when no
+// run repository is wired.
+var errMergeQueueRunRepoUnwired = errors.New("merge-queue read: no run repository is wired")
+
 // mergeQueueBaseViewFor projects one base: its entries in queue order, the
-// ETA basis and the head of line. A store read error is returned.
+// ETA basis, the head of line, the ejections and the ADR-150 D8 fields
+// (effective depth, train, wait). A store read error is returned.
 func (s *Server) mergeQueueBaseViewFor(ctx context.Context, b mergequeue.Base) (mergeQueueBaseView, error) {
 	entries, err := s.cfg.MergeQueue.ListForBase(ctx, b)
 	if err != nil {
@@ -381,11 +408,64 @@ func (s *Server) mergeQueueBaseViewFor(ctx context.Context, b mergequeue.Base) (
 		BaseRef:  b.BaseRef,
 		Entries:  make([]mergeQueueEntryView, 0, len(entries)),
 		ETABasis: mergeQueueETABasis{Samples: len(turns), Note: mergeQueueETABasisNote},
+		Train:    []mergeQueueTrainPositionView{},
+		Wait:     mergeQueueWaitView{Note: mergeQueueWaitNote},
 	}
 	median, haveMedian := medianLineTurnSeconds(turns)
 	if haveMedian {
 		view.ETABasis.MedianSeconds = &median
 	}
+
+	// The head-of-line run is read ONCE: the same row, or the same error,
+	// feeds the effective depth and the head of line's current head, so the
+	// two cannot disagree within one request.
+	var holRun *run.Run
+	var holRunErr error
+	var eff mergequeue.EffectiveDepth
+	if len(entries) > 0 {
+		holRun, holRunErr = s.mergeQueueHeadOfLineRun(ctx, entries[0])
+	}
+	switch {
+	case len(entries) == 0:
+		eff = s.mergeQueueResolveDepth(ctx, b, nil)
+	case holRunErr != nil:
+		// Fail closed: the declaration cannot be read.
+		eff = mergequeue.ResolveDepth(mergequeue.DepthInputs{DeclarationUnreadable: true})
+	default:
+		eff = s.mergeQueueResolveDepth(ctx, b, holRun)
+	}
+	view.EffectiveDepth = mergeQueueEffectiveDepthViewFor(eff)
+	if tv, ok := s.cfg.MergeQueue.(mergequeue.TrainViewReader); ok {
+		train, err := tv.TrainView(ctx, b)
+		if err != nil {
+			return mergeQueueBaseView{}, err
+		}
+		view.TrainRevision = train.Revision
+		view.Train, view.UnplacedReservation = mergeQueueTrainPositionsFor(train, eff.Depth)
+		if train.Found && train.Train.Stopped {
+			view.EffectiveDepth.Stop = mergeQueueTrainStopFor(train.Train)
+		}
+	}
+	if lw, ok := s.cfg.MergeQueue.(mergequeue.LandingWaitReader); ok {
+		waits, err := lw.RecentLandingWaits(ctx, b, mergeQueueWaitSamples)
+		if err != nil {
+			return mergeQueueBaseView{}, err
+		}
+		view.Wait.Samples = len(waits)
+		if m, p90, ok := landingWaitStats(waits); ok {
+			view.Wait.MedianSeconds, view.Wait.P90Seconds = &m, &p90
+		}
+	}
+	// At depth above 1 a held entry at listed train position k counts the
+	// positions ahead of it (approval condition C5).
+	trainPos := map[string]int{}
+	if eff.Depth > 1 {
+		view.ETABasis.Note = mergeQueueETABasisTrainNote
+		for _, p := range view.Train {
+			trainPos[p.EntryID] = p.Position
+		}
+	}
+
 	held := 0
 	clock := s.mergeQueueReadClock(ctx)
 	for _, e := range entries {
@@ -423,13 +503,16 @@ func (s *Server) mergeQueueBaseViewFor(ctx context.Context, b mergequeue.Base) (
 			// line, so it carries no ETA (ADR-112 R5).
 			if haveMedian && !e.Yielded() {
 				eta := int64(held) * median
+				if k := trainPos[e.ID.String()]; k > 0 {
+					eta = int64(k-1) * median
+				}
 				ev.ETASeconds = &eta
 			}
 		}
 		view.Entries = append(view.Entries, ev)
 	}
 	if len(entries) > 0 {
-		view.HeadOfLine = s.mergeQueueHeadOfLineFor(ctx, entries[0])
+		view.HeadOfLine = s.mergeQueueHeadOfLineFor(ctx, entries[0], holRun, holRunErr)
 	}
 	view.Ejections, err = s.mergeQueueEjectionsFor(ctx, b)
 	if err != nil {
@@ -454,10 +537,30 @@ func medianLineTurnSeconds(turns []time.Duration) (int64, bool) {
 	return int64(m.Round(time.Second) / time.Second), true
 }
 
+// mergeQueueHeadOfLineRun reads the head-of-line entry's run, once per base
+// view; errMergeQueueRunRepoUnwired without a run repository.
+func (s *Server) mergeQueueHeadOfLineRun(ctx context.Context, e mergequeue.Entry) (*run.Run, error) {
+	if s.cfg.RunRepo == nil {
+		return nil, errMergeQueueRunRepoUnwired
+	}
+	return s.cfg.RunRepo.GetRun(ctx, e.RunID)
+}
+
+// mergeQueueResolveDepth resolves b's effective depth for runRow (nil: no
+// run, declared 1). A Server not built by New (nil trainDepth) gets the
+// nil-run resolution and never panics.
+func (s *Server) mergeQueueResolveDepth(ctx context.Context, b mergequeue.Base, runRow *run.Run) mergequeue.EffectiveDepth {
+	if s.trainDepth == nil {
+		return mergequeue.ResolveDepth(mergequeue.DepthInputs{Declared: spec.DefaultMergeQueueDepth})
+	}
+	return s.resolveTrainDepth(ctx, b, runRow)
+}
+
 // mergeQueueHeadOfLineFor projects the base's first entry and reads its PR's
-// live head, best-effort: every uncertainty leaves CurrentHeadSHA empty and
-// names the reason in CurrentHeadUnavailable.
-func (s *Server) mergeQueueHeadOfLineFor(ctx context.Context, e mergequeue.Entry) *mergeQueueHeadOfLine {
+// live head from runRow (the head-of-line run read once, or its error),
+// best-effort: every uncertainty leaves CurrentHeadSHA empty and names the
+// reason in CurrentHeadUnavailable.
+func (s *Server) mergeQueueHeadOfLineFor(ctx context.Context, e mergequeue.Entry, runRow *run.Run, runErr error) *mergeQueueHeadOfLine {
 	out := &mergeQueueHeadOfLine{
 		RunID:           e.RunID.String(),
 		EntryID:         e.ID.String(),
@@ -468,19 +571,16 @@ func (s *Server) mergeQueueHeadOfLineFor(ctx context.Context, e mergequeue.Entry
 	y := mergeQueueYieldProjectionFor(e)
 	out.YieldReason, out.YieldDetail, out.YieldedAt, out.NextStep, out.ApprovalWaitStartedAt =
 		y.Reason, y.Detail, y.YieldedAt, y.NextStep, y.ApprovalWaitStartedAt
-	head, reason := s.mergeQueueCurrentHead(ctx, e)
+	head, reason := s.mergeQueueCurrentHead(ctx, e, runRow, runErr)
 	out.CurrentHeadSHA, out.CurrentHeadUnavailable = head, reason
 	return out
 }
 
-// mergeQueueCurrentHead reads the entry's PR head from the forge, or returns
-// the degrade reason.
-func (s *Server) mergeQueueCurrentHead(ctx context.Context, e mergequeue.Entry) (string, string) {
-	if s.cfg.RunRepo == nil {
-		return "", mergeQueueHeadRunReadFailed
-	}
-	runRow, err := s.cfg.RunRepo.GetRun(ctx, e.RunID)
-	if err != nil {
+// mergeQueueCurrentHead reads the entry's PR head from the forge for runRow
+// (the head-of-line run read once; runErr its read error), or returns the
+// degrade reason.
+func (s *Server) mergeQueueCurrentHead(ctx context.Context, e mergequeue.Entry, runRow *run.Run, runErr error) (string, string) {
+	if runErr != nil || runRow == nil {
 		return "", mergeQueueHeadRunReadFailed
 	}
 	if s.cfg.GitHub == nil || runRow.InstallationID == nil || *runRow.InstallationID == 0 {

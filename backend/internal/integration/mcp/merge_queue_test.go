@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
@@ -199,6 +200,17 @@ func mqeCall(t *testing.T, ctx context.Context, session *mcp.ClientSession, name
 // held at position 1 with merge_intent true). Counterfactual: a drifted
 // merge_intent / position / eta_seconds tag on either side of any hop decodes
 // to the zero value → RED.
+//
+// ADR-150 D8 (#5651, approval condition C8): the REAL store also carries a
+// stopped train row at revision 7, the blocker's live candidate (passed, with
+// candidate_sha) holding the unresolved landing reservation, and a second
+// merged entry, never admitted, so the line-turn basis keeps its one sample
+// while the enqueue-to-landing wait reads two (3600s and 1800s). The read
+// must decode train_revision, train[0] (head_sha, candidate identity and
+// candidate_sha, pass_state, the placed reservation), effective_depth (the
+// depth-1 fast path names no reason, yet the stop surfaces) and wait
+// (samples 2, median 2700, nearest-rank p90 3600) through every hop, so a
+// drifted tag in any client.go mirror decodes to a zero value → RED.
 func TestE2E_MergeQueue_MergeRunQueuesAndReadsSurviveEveryHop(t *testing.T) {
 	t.Parallel()
 	fx := newFixture(t)
@@ -317,6 +329,41 @@ FROM (SELECT clock_timestamp() AS ts) c`, history.ID, mqeRepo, mqeBase)
 		t.Fatalf("store entry = %+v found=%v err=%v, want entry %s with merge_intent_at set", st.Entry, found, err, merged.EntryID)
 	}
 
+	// ADR-150 D8 train state, BY CONSTRUCTION in the real store (C8). The stop
+	// columns are set by SQL on the train row, so no Store.Stop invalidates
+	// the candidate (C7); the train row's account is the runs' own account,
+	// the scope every queue read uses.
+	var trainID, candID, resID uuid.UUID
+	if err := fx.pool.QueryRow(ctx, `INSERT INTO merge_queue_trains
+  (account_id, repo, base_ref, revision, stopped, stopped_at, stop_reason, stop_detail)
+SELECT r.account_id, $2, $3, 7, true, clock_timestamp(), 'landed_tree_mismatch', 'landed tree mismatch on main'
+FROM runs r WHERE r.id = $1 RETURNING id`, blocker.ID, mqeRepo, mqeBase).Scan(&trainID); err != nil {
+		t.Fatalf("seed train row: %v", err)
+	}
+	if err := fx.pool.QueryRow(ctx, `INSERT INTO merge_queue_candidates
+  (account_id, train_id, entry_id, run_id, position, train_revision, admission_epoch, predecessor_candidate_id,
+   predecessor_sha, predecessor_tree_sha, head_sha, candidate_sha, candidate_tree_sha, verify_config, state)
+SELECT r.account_id, $1, e.id, e.run_id, 1, 6, e.admission_epoch, NULL,
+  'base-tip', 'base-tree', e.anchored_head_sha, 'cand-blk', 'cand-blk-tree', 'scripts/test verify', 'passed'
+FROM merge_candidate_queue_entries e JOIN runs r ON r.id = e.run_id WHERE e.id = $2
+RETURNING id`, trainID, adm.Entry.ID).Scan(&candID); err != nil {
+		t.Fatalf("seed candidate: %v", err)
+	}
+	if err := fx.pool.QueryRow(ctx, `INSERT INTO merge_queue_landing_reservations
+  (account_id, train_id, candidate_id, entry_id, run_id, head_sha, candidate_sha, train_revision)
+SELECT c.account_id, c.train_id, c.id, c.entry_id, c.run_id, c.head_sha, c.candidate_sha, c.train_revision
+FROM merge_queue_candidates c WHERE c.id = $1 RETURNING id`, candID).Scan(&resID); err != nil {
+		t.Fatalf("seed reservation: %v", err)
+	}
+	// A second merged entry, NEVER admitted: it waited exactly 1800s from
+	// enqueue to landing and adds no line turn. With the history entry's
+	// 3600s, wait = {samples 2, median 2700, p90 3600}.
+	landed := seed(4, "h1")
+	exec(`INSERT INTO merge_candidate_queue_entries
+  (run_id, repo, base_ref, state, enqueued_at, anchored_head_sha, settled_at)
+SELECT $1, $2, $3, 'merged', c.ts - interval '3 hours', 'h1', c.ts - interval '3 hours' + interval '1800 seconds'
+FROM (SELECT clock_timestamp() AS ts) c`, landed.ID, mqeRepo, mqeBase)
+
 	// Read 1: the per-base merge-queue read through fishhawk_get_merge_queue.
 	type mqeEntry struct {
 		RunID        string `json:"run_id"`
@@ -345,6 +392,49 @@ FROM (SELECT clock_timestamp() AS ts) c`, history.ID, mqeRepo, mqeBase)
 				MedianSeconds *int64 `json:"median_seconds"`
 				Note          string `json:"note"`
 			} `json:"eta_basis"`
+			EffectiveDepth *struct {
+				Declared int       `json:"declared"`
+				Depth    int       `json:"depth"`
+				Reasons  *[]string `json:"reasons"`
+				Stop     *struct {
+					Reason    string     `json:"reason"`
+					Detail    string     `json:"detail"`
+					StoppedAt *time.Time `json:"stopped_at"`
+				} `json:"stop"`
+			} `json:"effective_depth"`
+			TrainRevision int64 `json:"train_revision"`
+			Train         []struct {
+				Position  int    `json:"position"`
+				EntryID   string `json:"entry_id"`
+				RunID     string `json:"run_id"`
+				HeadSHA   string `json:"head_sha"`
+				Candidate *struct {
+					CandidateID    string `json:"candidate_id"`
+					TrainRevision  int64  `json:"train_revision"`
+					Position       int    `json:"position"`
+					State          string `json:"state"`
+					PredecessorSHA string `json:"predecessor_sha"`
+					CandidateSHA   string `json:"candidate_sha"`
+				} `json:"candidate"`
+				PassState   string `json:"pass_state"`
+				RedHeld     *bool  `json:"red_held"`
+				Reservation *struct {
+					ReservationID string `json:"reservation_id"`
+					CandidateID   string `json:"candidate_id"`
+					EntryID       string `json:"entry_id"`
+					CandidateSHA  string `json:"candidate_sha"`
+					TrainRevision int64  `json:"train_revision"`
+				} `json:"reservation"`
+			} `json:"train"`
+			UnplacedReservation *struct {
+				ReservationID string `json:"reservation_id"`
+			} `json:"unplaced_reservation"`
+			Wait *struct {
+				Samples       int    `json:"samples"`
+				MedianSeconds *int64 `json:"median_seconds"`
+				P90Seconds    *int64 `json:"p90_seconds"`
+				Note          string `json:"note"`
+			} `json:"wait"`
 		} `json:"bases"`
 	}
 	raw = mqeCall(t, ctx, session, "fishhawk_get_merge_queue", map[string]any{"repo": mqeRepo, "base_ref": mqeBase}, &q)
@@ -367,6 +457,45 @@ FROM (SELECT clock_timestamp() AS ts) c`, history.ID, mqeRepo, mqeBase)
 	}
 	if b.ETABasis.Samples != 1 || b.ETABasis.MedianSeconds == nil || *b.ETABasis.MedianSeconds != 90 || b.ETABasis.Note == "" {
 		t.Errorf("eta_basis = %+v, want one 90s sample and the basis note\nraw: %s", b.ETABasis, raw)
+	}
+
+	// ADR-150 D8 (C8): every new field survives MCP → HTTP → the real store.
+	// The blocker's run declares no depth, so the depth-1 fast path names no
+	// reason, yet the stop read from the train row is authoritative (C6).
+	eff := b.EffectiveDepth
+	if eff == nil || eff.Declared != 1 || eff.Depth != 1 || eff.Reasons == nil || len(*eff.Reasons) != 0 {
+		t.Errorf("effective_depth = %+v, want {declared 1, depth 1, reasons []}\nraw: %s", eff, raw)
+	}
+	if eff == nil || eff.Stop == nil || eff.Stop.Reason != "landed_tree_mismatch" || eff.Stop.Detail != "landed tree mismatch on main" || eff.Stop.StoppedAt == nil {
+		t.Errorf("effective_depth.stop = %+v, want landed_tree_mismatch with its detail and stopped_at\nraw: %s", eff, raw)
+	}
+	if b.TrainRevision != 7 {
+		t.Errorf("train_revision = %d, want 7\nraw: %s", b.TrainRevision, raw)
+	}
+	// The listing rule at depth 1: through the last position holding a live
+	// candidate or the reservation, so exactly the blocker's position.
+	if len(b.Train) != 1 {
+		t.Fatalf("train = %+v, want exactly the blocker's position\nraw: %s", b.Train, raw)
+	}
+	p := b.Train[0]
+	if p.Position != 1 || p.EntryID != adm.Entry.ID.String() || p.RunID != blocker.ID.String() || p.HeadSHA != "blk-anchor" ||
+		p.PassState != "passed" || p.RedHeld == nil || *p.RedHeld {
+		t.Errorf("train[0] = %+v, want position 1 = the blocker at H_1 blk-anchor, pass_state passed, red_held false ON THE WIRE\nraw: %s", p, raw)
+	}
+	if c := p.Candidate; c == nil || c.CandidateID != candID.String() || c.CandidateSHA != "cand-blk" || c.State != "passed" ||
+		c.PredecessorSHA != "base-tip" || c.TrainRevision != 6 || c.Position != 1 {
+		t.Errorf("train[0].candidate = %+v, want %s passed, C_0 base-tip, C_1 cand-blk, created at revision 6 position 1\nraw: %s", p.Candidate, candID, raw)
+	}
+	if r := p.Reservation; r == nil || r.ReservationID != resID.String() || r.CandidateID != candID.String() ||
+		r.EntryID != adm.Entry.ID.String() || r.CandidateSHA != "cand-blk" || r.TrainRevision != 6 {
+		t.Errorf("train[0].reservation = %+v, want reservation %s on candidate %s\nraw: %s", p.Reservation, resID, candID, raw)
+	}
+	if b.UnplacedReservation != nil {
+		t.Errorf("unplaced_reservation = %+v, want absent: the reservation names position 1\nraw: %s", b.UnplacedReservation, raw)
+	}
+	if w := b.Wait; w == nil || w.Samples != 2 || w.MedianSeconds == nil || *w.MedianSeconds != 2700 ||
+		w.P90Seconds == nil || *w.P90Seconds != 3600 || w.Note == "" {
+		t.Errorf("wait = %+v, want samples 2, median 2700, p90 3600 and the note\nraw: %s", b.Wait, raw)
 	}
 
 	// Read 2: the run's own merge_candidate_queue block through

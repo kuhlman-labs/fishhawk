@@ -618,22 +618,54 @@ deadline): `backend/internal/mergequeue/README.md`.
   else holds `merged_claim_head_mismatch` (an unreadable claim holds
   `merged_claim_unread`, #4748 M1). **Released claim → `passed`
   ([#4876](https://github.com/kuhlman-labs/fishhawk/issues/4876)).** After a
-  RELEASED claim, the 409 readvance and the row-4 `forge_review_required`
-  yield first return the entry from `merging` to `passed` at its epoch,
-  under the lock (`mergeOnPassReleasedToPassed`, `SetPhase(passed)`),
-  because the pump applies both outside the lock with the phase-guarded
-  `UnadmitPassed` / `YieldPassed` (§ "Outcomes the pump applies"). It is the
-  rule ADR-109 A2 applies on the resume path (back to `passed` only once no
-  claim stands), applied at a second site. A missed write holds
-  `entry_changed` naming the lost outcome: the entry stays `merging` with no
-  claim and the next pump's D8 resume returns it to `passed` (`no_claim`,
-  `redecide`), so a persistent `SetPhase(passed)` failure costs at most one
-  refused forge PUT per pump cycle. The ejection settle (`SettleAt` is
-  phase-agnostic) and the uncertain arm (`dispatch_failed`, the claim
-  stands) keep `merging`. A `dispatch_failed` claim it reconciles
-  appends ONE `merge_dispatch_settled` `reconciled_merged` row per run
-  (`appendReconciledMergedOnce`, deduped on (run, outcome); a re-decide after
-  a `SettleAt` CAS conflict appends no second row). A lock never taken → hold; a lapse after fn → WARN, its
+  RELEASED claim, the 409 readvance, the row-4 `forge_review_required`
+  yield and the `forge_merge_refused` ejection
+  ([#5154](https://github.com/kuhlman-labs/fishhawk/issues/5154)) first
+  return the entry from `merging` to `passed` at its epoch, under the lock
+  (`mergeOnPassReleasedToPassed`, `SetPhase(passed)`), because the pump
+  applies all three outside the lock with the phase-guarded `UnadmitPassed`
+  / `YieldPassed` / `SettlePassed` (§ "Outcomes the pump applies"). It is
+  the rule ADR-109 A2 applies on the resume path (back to `passed` only once
+  no claim stands), applied at a second site. For the readvance and the
+  yield, a missed write holds `entry_changed` naming the lost outcome: the
+  entry stays `merging` with no claim and the next pump's D8 resume returns
+  it to `passed` (`no_claim`, `redecide`); while `SetPhase(passed)` keeps
+  failing, the resume's own return to `passed` misses too and it holds, so
+  no PUT is retried in a loop. The ejection does NOT hold on a missed
+  reset, because a redecide would PUT the merge the forge just refused:
+  ADR-093 D4 (a forge merge refusal ejects naming the forge's reason and
+  never retries in a loop) is preserved by settling the ejection inside the
+  lock instead (`mergeOnPassEjectInLock`, phase-agnostic `SettleAt`, safe
+  because the lock excludes every `SetPhase(merging)` and claim), with its
+  settled and ONE `merge_queue_ejected` row; the pump's later settle of the
+  terminal entry is a no-op and the next pump makes no PUT
+  (`TestMergeOnPass_EjectionResetFailureEjectsInLock`). Settling inside the
+  lock, rather than routing the missed reset to the D8 resume, is what keeps
+  D4 on a single reset failure, because the resume's `no_claim` arm
+  redecides and would re-dispatch. If the in-lock settle fails too (a double
+  fault: both in-lock writes missed, so the store itself is failing and
+  nothing durable can record the refusal), the decision holds
+  `entry_changed` with the entry `merging` and no claim. A PERSISTENT double
+  fault holds with no re-PUT: the next pump's resume records `redecide`, its
+  own `SetPhase(passed)` misses, and it holds. A TRANSIENT one that clears
+  before the next pump allows at most one re-dispatch: the resume returns
+  the entry to `passed` and ordinary merge-on-pass re-runs every in-lock
+  gate before its PUT, and a second refusal ejects. One bounded re-PUT after
+  a cleared store fault is a single retry, not a loop, so ADR-093 D4 is
+  preserved. A single failed apply-side settle (the reset landed, the pump's
+  `SettlePassed` missed) matches the pre-change baseline, where a failed
+  ejection settle already left the entry for the next pump to redecide.
+  Two ejection behaviour changes follow from the reset: a cross-process
+  claim landing between the reset and the apply refuses A's ejection (its
+  refusal is then recorded only by the `merge_dispatch_settled` released
+  row, and B's own decision re-runs every in-lock gate before its PUT), and
+  a double fault holds `entry_changed` instead of ejecting, with the
+  bounded residual above. The uncertain arm
+  (`dispatch_failed`, the claim stands) keeps `merging`. A
+  `dispatch_failed` claim it reconciles appends ONE `merge_dispatch_settled`
+  `reconciled_merged` row per run (`appendReconciledMergedOnce`, deduped on
+  (run, outcome); a re-decide after a `SettlePassed` / `SettleAt` CAS
+  conflict appends no second row). A lock never taken → hold; a lapse after fn → WARN, its
   writes stand.
 - **D8 step stamps and the in-flight registry (ADR-093 D8 /
   [#4298](https://github.com/kuhlman-labs/fishhawk/issues/4298)).** After
@@ -658,22 +690,35 @@ deadline): `backend/internal/mergequeue/README.md`.
   decision returns the entry to `passed` under the lock, and the mark,
   cleared only after the apply, keeps a concurrent same-process pump from
   claiming or PUTting before this decision's outcome lands.
-- **Outcomes the pump applies.** `merged` → continue; `settle` → `SettleAt`
-  (epoch CAS; a conflict stops the pump); `readvance` → `UnadmitPassed(epoch)`,
+- **Outcomes the pump applies.** `merged` → continue; `settle` →
+  `SettlePassed` on the passed branch (the entry the decision read is in
+  phase `passed`) and `SettleAt` on the D8 resume branch (`merging` /
+  `settling`, whose settles must still land on a merging entry) (epoch CAS;
+  a conflict stops the pump); `readvance` → `UnadmitPassed(epoch)`,
   the only post-readvance continue, capped at `mergeQueueMaxReadvancesPerPump`
-  (3); `held` → stop; `await_approval` → `ApprovalWait(epoch, window)`
+  (3); `held` → stop; `await_approval` → `ApprovalWaitPassed(epoch, window)`
   OUTSIDE the merge-intent lock: not expired → hold and stop, expired →
   `YieldPassed` + `merge_queue_yielded` and continue; `yield` → `YieldPassed` +
   `merge_queue_yielded` and continue (a yield does not count against the
-  readvance cap). The readvance and both yields are applied outside the lock,
-  so they compare-and-swap on phase `passed` as well as the epoch
-  ([#4876](https://github.com/kuhlman-labs/fishhawk/issues/4876)):
+  readvance cap). The passed-branch settle, the readvance, the approval wait
+  and both yields are applied outside the lock, so they compare-and-swap on
+  phase `passed` as well as the epoch
+  ([#4876](https://github.com/kuhlman-labs/fishhawk/issues/4876),
+  [#5154](https://github.com/kuhlman-labs/fishhawk/issues/5154)):
   `SetPhase(merging)` keeps the epoch, and `merging` is stamped under the
   lock before every queue claim, so a stale outcome landing after another
-  pump claimed the dispatch is refused (the pump stops) instead of returning
-  a claimed entry to held. An already-merging entry whose stale-read decision
-  returns a readvance or yield is therefore refused too and converges on the
-  next pump's D8 redecide (a one-pump delay). `expired_yielded` → continue (the expired-wait
+  pump claimed the dispatch is refused (the pump stops) instead of dropping,
+  ejecting, re-opening the wait of or returning a claimed entry to held
+  (`TestMergeOnPassApply_TwoServerStaleApplyAfterClaim`). An
+  already-merging entry whose stale-read decision returns a readvance,
+  yield, approval wait or settle is therefore refused too and converges on
+  the next pump's D8 resume (a one-pump delay): an in-lock `pr_merged` /
+  `pr_closed` settle decided after step 1 accepted a merging entry is
+  re-settled by the resume
+  (`TestApplyMergeOnPassOutcome_PassedSettleOnMergingConvergesViaResume`;
+  `TestApplyMergeOnPassOutcome_ResumeSettleStaysPhaseAgnostic` pins the
+  resume branch). The merge-gate wait's out-of-lock `GateWait`
+  (`mergeOnPassEnforceGateWait`) is NOT phase-guarded (a known residual). `expired_yielded` → continue (the expired-wait
   enforcement, which runs between the decision and this apply, already
   yielded a readvance or transient hold of an anchored entry under the
   run's merge-intent lock, #4748). Otherwise the pump continues only after a settle, a
@@ -1237,8 +1282,9 @@ contract (columns, CAS keys, order): `backend/internal/mergequeue/README.md`
 - **Wait, then yield (merge-on-pass).** `mergeOnPassFoldYield`: vetoed,
   provider_unsupported and identity_provider_unconfigured yield at once;
   review_required, dismissed, absent, undetermined and reviews_truncated
-  WAIT. A wait is `Store.ApprovalWait(entry, epoch, window)` OUTSIDE the
-  merge-intent lock: the anchor `approval_wait_started_at` is persisted
+  WAIT. A wait is `Store.ApprovalWaitPassed(entry, epoch, window)` OUTSIDE
+  the merge-intent lock (#5154: refused, stamping nothing, once another pump
+  stamped the entry `merging`): the anchor `approval_wait_started_at` is persisted
   once per episode (never reset by a readvance, `Unadmit` or a
   re-admission) and expiry is judged on the database clock. Not expired →
   the entry holds and the pump stops; expired → `Store.YieldPassed` (one
@@ -1501,7 +1547,9 @@ contract (columns, CAS keys, `GateWait`, budget): `backend/internal/mergequeue/R
   a refusal holds) and yields `merge_checks_pending` or
   `merge_review_pending` / `retry_after`. Pending beside review reads
   `merge_checks_pending`; red beside any non-retryable determined reason
-  drops `not_merge_eligible`; a GateWait write error holds. The window is
+  drops `not_merge_eligible`; a GateWait write error holds. The out-of-lock
+  `GateWait` is still a live + epoch CAS only (no phase guard, unlike
+  `ApprovalWaitPassed`, #5154): a known residual. The window is
   `Config.MergeQueueGateWait` (fishhawkd `--merge-queue-gate-wait` /
   `FISHHAWKD_MERGE_QUEUE_GATE_WAIT`, default the approval wait;
   `backend/README.md`), opens at the entry's FIRST (b)/(c) hold in an
@@ -1664,7 +1712,68 @@ contract (columns, CAS keys, `GateWait`, budget): `backend/internal/mergequeue/R
   base; `current_head_unavailable` = `run_read_failed` | `forge_unwired` |
   `pull_request_unresolvable` | `forge_read_failed`); `eta_basis`
   `{samples, median_seconds?, note}`; `ejections[]` (§ "Ejection, re-entry
-  and promote (ADR-093 slice 3)").
+  and promote (ADR-093 slice 3)"); and the ADR-150 D8 fields (#5651,
+  `merge_queue_train_read.go`) `effective_depth`, `train_revision`,
+  `train[]`, `unplaced_reservation?` and `wait`, below.
+- **Head-of-line run, read once.** `mergeQueueBaseViewFor` reads
+  `entries[0]`'s run ONCE (`mergeQueueHeadOfLineRun`; a nil `RunRepo` is
+  `errMergeQueueRunRepoUnwired`) and hands the same row, or the same error, to
+  the effective-depth resolution and to `mergeQueueCurrentHead`, so the two
+  cannot disagree within one request. The current-head degrade is unchanged
+  (`run_read_failed`).
+- **Effective depth (ADR-150 D1/D8).** `effective_depth {declared, depth,
+  reasons[], stop?}` is `resolveTrainDepth` (§ "Effective train depth") for
+  the head-of-line run. The read resolves for the HEAD-OF-LINE entry's run,
+  not the train head; the two coincide except for a landed-but-unsettled head,
+  and #5648's builder may align or change the choice. A run-read failure fails
+  CLOSED to `mergequeue.ResolveDepth(DepthInputs{DeclarationUnreadable:
+  true})`: depth 1, `declaration_unreadable`, and the read answers 200. An
+  empty base resolves with no run. `declared` is 1 when no head-of-line run
+  supplies a declaration (an empty base, or a run-read failure). A `Server`
+  not built by `New` (nil `trainDepth`) gets the no-run resolution and never
+  panics. `reasons` is never null. `stop {reason, detail?, stopped_at}` is
+  the train row's D6 stop (detail through `mergeQueueYieldDetail`), set when
+  `TrainView` reads a stopped row; it is authoritative for a stop even when
+  `reasons` omits `base_stopped` (the depth-1 fast path reads no train state).
+  The resolver reads `Train` outside `TrainView`'s snapshot, so under a
+  concurrent stop or resume `reasons` and `stop` can disagree for one read.
+- **Train (ADR-150 D8).** When the store implements
+  `mergequeue.TrainViewReader`, `TrainView` (one read-only repeatable-read
+  snapshot, lock-free) gives `train_revision` and the positions
+  (`mergeQueueTrainPositionsFor`). Listing rule: at depth above 1 the first
+  `min(depth, slots)` slots; at ANY depth the list extends through the last
+  slot holding a live candidate or named by the unresolved reservation, capped
+  at `mergequeue.MaxTrainDepth`, so a clamp never hides live train state;
+  otherwise `[]`. Each position carries `head_sha` (H_k), the live
+  `candidate` (identity, creation revision and position, state, C_{k-1},
+  C_k once built, `verdict_reused`), `pass_state` (`none | pending | passed |
+  failed`, `mergeQueuePassState`), `red_held` (D6: a failed position while
+  some position ahead of it has not passed) and the `reservation` when it
+  names the position's entry; a reservation naming no listed position is
+  `unplaced_reservation`. Without the capability: revision 0 and `train []`.
+  In production no writer creates candidates, stops or reservations until
+  #5648, #5649 and #5650 land.
+- **Wait (ADR-150 D8).** When the store implements
+  `mergequeue.LandingWaitReader`, `RecentLandingWaits(base, 20)` gives
+  `wait {samples, median_seconds?, p90_seconds?, note}` (enqueue to settle of
+  the newest merged entries, account-scoped; `landingWaitStats`: the median
+  is `medianLineTurnSeconds`, the p90 nearest-rank, index `(9n+9)/10 - 1`).
+  The note is always set; without the capability `samples` is 0. It is
+  distinct from `eta_basis`'s admission-to-merge line turn.
+- **ETA at depth above 1.** A held, non-yielded entry at listed train
+  position k gets `eta = (k-1) x median` (the train positions ahead of it;
+  0 means none ahead, not an immediate landing); every other held entry keeps
+  `held position x median`, and `eta_basis.note` becomes
+  `mergeQueueETABasisTrainNote`. At depth 1 every value and the note are
+  unchanged.
+- **Watch status (out of scope).** The Watch status read (ADR-151 D3,
+  `watch_status.go` `readMergeQueue`) shares `mergeQueueBaseViewFor`, so it
+  pays the new reads and inherits their fail-closed posture, but
+  `watchOverlayQueueBase` does not pass `effective_depth`, `train[]`,
+  `unplaced_reservation` or `wait` through. A later passthrough of `train[]`
+  / `unplaced_reservation` (both name other runs) MUST apply the same
+  per-run visibility filter (K4) that `entries`, `head_of_line` and
+  `ejections` get in `readMergeQueue`.
 - **ETA basis.** `eta_seconds` = `position` x the median of
   `RecentLineTurns(base, 10)` (admission to merge of the base's newest merged
   entries, database clock, account-scoped), rounded to the second; omitted
@@ -1676,8 +1785,11 @@ contract (columns, CAS keys, `GateWait`, budget): `backend/internal/mergequeue/R
   AFTER the run-bound refusal and the scope check (the sibling merge verb's
   order), so an anonymous or under-scoped caller cannot learn whether a queue
   is wired (`TestMergeQueueRead_Unconfigured`); any store read error is
-  `500 internal_error` with no partial body; the forge read never fails the
-  read.
+  `500 internal_error` with no partial body, including `TrainView` and
+  `RecentLandingWaits`; a store without either capability degrades (train
+  `[]`, revision 0, wait samples 0) and answers 200; a head-of-line run read
+  failure clamps the depth (above) and answers 200; the forge reads (current
+  head, protection) never fail the read.
 - **Tests.** `merge_queue_read_test.go` over the real store (mcq fixture):
   FIFO positions, intent, head of line and ETA together; account isolation
   (A / B / untenanted on one repo and base); the auth ladder (including the
@@ -1685,9 +1797,25 @@ contract (columns, CAS keys, `GateWait`, budget): `backend/internal/mergequeue/R
   forbidden; each store read error; each head-of-line degrade; the held head
   of line; `medianLineTurnSeconds`; the yielded entry (ordered last, no
   ETA, sanitised detail, every yield key on the wire) and the head-of-line
-  yield / wait fields. `runs_get_test.go` / `gateview_test.go` pin
-  `merge_intent` (and `runs_get_test.go` the yield fields and note) on the
-  run read and the gate view.
+  yield / wait fields; the empty `base_ref=release` block's raw keys (the
+  D8 keys present, `unplaced_reservation` absent). `merge_queue_train_read_test.go`
+  (the mcq fixture plus a fake protection reader injected through
+  `newTrainDepthResolver`; trains, candidates and reservations seeded by SQL):
+  `TestMergeQueueRead_DepthOneUnchangedPlusAdditiveFields`,
+  `_ThreePositionTrain`, `_HeldRedUntilAheadPassed`, `_StopClampsWithReason`
+  (the stop applied before candidates are seeded; a token-shaped multi-line
+  detail read sanitised), `_ProtectionUnreadableClampsToOne`,
+  `_EffectiveDepthRunReadFailsClosed`, `_TrainETACountsPositionsAhead` (a
+  conflict-held entry skipped; a held position 1 with nothing live reads 0),
+  `_UnplacedReservation`, `_WaitMedianAndP90`, `_NewStoreReadsFailClosed`,
+  `_CapabilitiesAbsentDegrade`; the pure tables `TestMergeQueuePassState`,
+  `TestMergeQueueTrainPositions_RedHeldUntilAheadPassed`,
+  `TestMergeQueueTrainPositions_ListingRule`,
+  `TestLandingWaitStats_NearestRankP90`; and
+  `TestOpenAPIDocumentsMergeQueueTrainRead`, which pins each D8 schema's
+  OpenAPI property names to the Go json tags. `runs_get_test.go` /
+  `gateview_test.go` pin `merge_intent` (and `runs_get_test.go` the yield
+  fields and note) on the run read and the gate view.
 
 ### Ejection, re-entry and promote (ADR-093 slice 3)
 
@@ -2096,6 +2224,19 @@ gate). Store half: `backend/internal/mergequeue/README.md` (`Resumer`,
 | an inline/delegated claim, a GitLab claim, or a non-orphaned `dispatch_failed` claim | hold `merge_already_dispatched`, no ledger write (C1: only a `queue`-path claim is ever reconciled) |
 | `merging`, no claim | `redecide`: back to `passed` at the epoch, ordinary merge-on-pass decides from scratch with the fold and veto in-lock; no dispatch was ever handed to the forge, so this is not a retry |
 
+- **Resume-branch settles stay `SettleAt`
+  ([#5154](https://github.com/kuhlman-labs/fishhawk/issues/5154)).** The
+  pump applies a resume's `settle` outcome outside the lock with the
+  phase-agnostic `SettleAt`, because the entry it decided for is `merging` /
+  `settling`. The run-gone drop (decided BEFORE the lock) is sticky: a
+  deleted run row cannot return under the same id. `pr_merged` is sticky.
+  `pr_closed` is NOT sticky (a PR can be reopened): if the PR reopens and
+  another process resumes the still-merging entry, finds no claim, returns
+  it to `passed`, then stamps `merging` and claims at the same epoch, the
+  stale `pr_closed` drop lands on the claimed entry. The window needs a
+  reopen inside one decision-to-apply interval; it is a narrow accepted
+  residual (a phase guard cannot tell a re-stamped `merging` apart; it
+  needs an in-lock settle or a claim-aware CAS).
 - **ADR-109 governs the ledger.** The resume dispatches NO merge: it makes
   ONE forge re-read (`merged := pr.Merged // ADR-093 D8: the resume re-read`)
   under the run's merge-intent lock. It makes exactly two ledger writes, both
@@ -2436,9 +2577,9 @@ At a CLEAN base advance Fishhawk performed (the rebase verb's performed forge me
 
 ## Effective train depth (`merge_queue_depth.go`, ADR-150 D1, [#5645](https://github.com/kuhlman-labs/fishhawk/issues/5645))
 
-`(*Server).resolveTrainDepth(ctx, base, runRow)` returns a base's EFFECTIVE merge-train depth as a `mergequeue.EffectiveDepth` (depth, reasons, inputs). It never fails: every input it cannot read clamps to depth 1 with a named reason. It is the hook the candidate builder (#5648) calls; no production caller exists in this change. The D1 evaluator and its reason vocabulary are `mergequeue.ResolveDepth` (`backend/internal/mergequeue/README.md` § "Effective depth (D1)"); this resolver only gathers the inputs.
+`(*Server).resolveTrainDepth(ctx, base, runRow)` returns a base's EFFECTIVE merge-train depth as a `mergequeue.EffectiveDepth` (depth, reasons, inputs). It never fails: every input it cannot read clamps to depth 1 with a named reason. Its production caller is the merge-queue read (§ "Merge queue read", ADR-150 D8 #5651), which resolves for the HEAD-OF-LINE entry's run and fails closed to `declaration_unreadable` (depth 1, `declared` 1) when that run cannot be read; the candidate builder (#5648) is the next caller. The D1 evaluator and its reason vocabulary are `mergequeue.ResolveDepth` (`backend/internal/mergequeue/README.md` § "Effective depth (D1)"); this resolver only gathers the inputs.
 
-- **Which run's spec.** The declared depth (`spec.DeclaredMergeQueueDepth`) and `merge_method` come from the admission spec (`WorkflowSpec`) of the run passed in, following `ResolveRunMergeMethod`'s precedent. The caller chooses the run (for example the train head); runs on one base with different admission specs could disagree, and that choice is the caller's policy. An empty spec declares 1; a spec that does not parse is `declaration_unreadable` and no other read is made.
+- **Which run's spec.** The declared depth (`spec.DeclaredMergeQueueDepth`) and `merge_method` come from the admission spec (`WorkflowSpec`) of the run passed in, following `ResolveRunMergeMethod`'s precedent. The caller chooses the run (the merge-queue read uses the head-of-line entry's run; #5648 may choose the train head); runs on one base with different admission specs could disagree, and that choice is the caller's policy. An empty spec declares 1; a spec that does not parse is `declaration_unreadable` and no other read is made.
 - **Fast path.** A declared depth of 1 (or none) returns `(1, nil)` with NO forge read and NO train-state read: ADR-150 D1's "nothing changes".
 - **Run must match the base.** `trainDepthRequestForRun` marks a run whose `Repo` differs from `base.Repo` or whose `AccountID` differs from `base.AccountID` as a mismatch: with a declared depth above 1 the protection is `protection_unreadable` and no forge read is made. A nil run carries no spec, so it declares nothing and resolves `(1, nil)` on the fast path with no reason and no read; it is still marked a mismatch so no forge read can be made from it.
 - **Forge family and credential.** The family comes from the run's `InstallationRef` (`observationForgeID`); a non-GitHub family is `forge_unsupported` and makes no protection read. The protection-read credential is `mergeObservationScope(runRow)`: a non-empty `InstallationRef` is authoritative and `InstallationID` is the fallback. An empty scope, a nil `cfg.GitHub` or a `Repo` that is not `owner/name` is `protection_unreadable`.

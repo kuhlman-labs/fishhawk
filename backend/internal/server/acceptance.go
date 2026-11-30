@@ -102,6 +102,14 @@ const (
 	// path that pushed no scenario commit. Audit-only plus a status-comment
 	// refresh; it transitions nothing.
 	CategoryAcceptanceScenarioRetirementDropped = "acceptance_scenario_retirement_dropped"
+	// CategoryAcceptanceScenariosNotPushed records the acceptance runner's
+	// NON-push persist outcome (#5307): persist_skipped, persist_refused or
+	// persist_failed, push_attempted when its push ran and errored, and the
+	// stripped, redacted, bounded UNTRUSTED reason. One stage-scoped row per
+	// attempt, runner-signed only (auth_method ed25519). Chain-only (no
+	// Notifier method, no status-comment line) and WITHHELD from run-bound
+	// reads (withholdScopeOverlapFromRunBound).
+	CategoryAcceptanceScenariosNotPushed = "acceptance_scenarios_not_pushed"
 	// CategoryAcceptanceTriageDecided records the deterministic triage of a
 	// failed acceptance verdict (E31.8 / #1536, ADR-049 decision #2). One
 	// chained entry per triage, written AFTER acting so the disposition records
