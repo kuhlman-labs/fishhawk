@@ -25,6 +25,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/hostdispatcher"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/scaffold"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/server"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
@@ -41,16 +42,23 @@ import (
 // tests; rawBody, when set, is written verbatim as a 200 body so a test can
 // serve a payload the Go struct cannot express (a response that OMITS
 // merge_gate, as a pre-#3161 fishhawkd does); resp overrides the default
-// echoed report.
+// echoed report. It also serves GET /v0/host-dispatchers/{host}/capacity
+// (#5615): capHosts records each requested host; capStatus (0: 404, an
+// older fishhawkd) and capBody drive the answer, and capHandler, when set,
+// replaces it.
 type doctorFakeBackend struct {
-	mu        sync.Mutex
-	lastRepo  string
-	lastForge string
-	calls     int
-	status    int
-	errBody   string
-	rawBody   string
-	resp      *OnboardingReadinessReport
+	mu         sync.Mutex
+	lastRepo   string
+	lastForge  string
+	calls      int
+	status     int
+	errBody    string
+	rawBody    string
+	resp       *OnboardingReadinessReport
+	capHosts   []string
+	capStatus  int
+	capBody    string
+	capHandler http.HandlerFunc
 }
 
 func newDoctorFakeBackend(t *testing.T) (*doctorFakeBackend, *httptest.Server) {
@@ -92,6 +100,23 @@ func newDoctorFakeBackend(t *testing.T) (*doctorFakeBackend, *httptest.Server) {
 			}
 		}
 		_ = json.NewEncoder(w).Encode(resp)
+	})
+	mux.HandleFunc("GET /v0/host-dispatchers/{host}/capacity", func(w http.ResponseWriter, r *http.Request) {
+		fb.mu.Lock()
+		fb.capHosts = append(fb.capHosts, r.PathValue("host"))
+		status, body, h := fb.capStatus, fb.capBody, fb.capHandler
+		fb.mu.Unlock()
+		if h != nil {
+			h(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if status == 0 {
+			status = http.StatusNotFound
+			body = `{"error":{"code":"not_found","message":"404 page not found"}}`
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
@@ -2321,9 +2346,11 @@ func TestDoctor_HostCapacityRung(t *testing.T) {
 		wantRemedy   bool
 	}{
 		{"env", "doc-pin", hostCapacityResolution{Capacity: 4, Source: hostCapacitySourceEnv, Raw: "4"}, nil,
-			4, hostCapacitySourceEnv, "host:doc-pin:capacity", []string{hostCapacityEnv, "capacity 4", "same value in every process"}, false},
+			4, hostCapacitySourceEnv, "host:doc-pin:capacity", []string{hostCapacityEnv + "=4", "capacity 4", "this process's marker value (not used for admission since A5)"}, false},
+		// R2 / E2: the default arm keeps capacity 3 and says plainly that
+		// nothing is sent and the 3 is only the retained local default.
 		{"default", "doc-pin", hostCapacityResolution{Capacity: 3, Source: hostCapacitySourceDefault}, nil,
-			3, hostCapacitySourceDefault, "host:doc-pin:capacity", []string{hostCapacityEnv + " is unset", "default 3"}, false},
+			3, hostCapacitySourceDefault, "host:doc-pin:capacity", []string{hostCapacityEnv + " is unset", "sends NOTHING on the marker", "retained local default", "not a value this process declares or the server applies"}, false},
 		{"invalid", "", hostCapacityResolution{Source: hostCapacitySourceInvalid, Raw: "65"}, invalidErr,
 			0, hostCapacitySourceInvalid, "host:unknown:capacity", []string{`"65"`, "fails closed before any request"}, true},
 	} {
@@ -2355,6 +2382,16 @@ func TestDoctor_HostCapacityRung(t *testing.T) {
 					t.Errorf("note = %q, want it to contain %q", hc.Note, want)
 				}
 			}
+			// The A5-stale phrases are gone; the default arm is never called a
+			// marker value (E2).
+			for _, stale := range []string{"same value in every process", "for that admission only", "admits against its own value", "sizes " + tc.wantGroup + " at its default"} {
+				if strings.Contains(hc.Note, stale) {
+					t.Errorf("note = %q, still carries the stale %q", hc.Note, stale)
+				}
+			}
+			if tc.wantSource == hostCapacitySourceDefault && strings.Contains(hc.Note, "marker value") {
+				t.Errorf("default note = %q, calls the retained default a marker value", hc.Note)
+			}
 			if tc.wantRemedy != (hc.Remediation != "") {
 				t.Errorf("remediation = %q, want present=%v", hc.Remediation, tc.wantRemedy)
 			}
@@ -2380,7 +2417,12 @@ func TestDoctorToolDescription_DescribesHostCapacity(t *testing.T) {
 	desc := strings.Join(strings.Fields(registeredToolDescription(t, "fishhawk_doctor")), " ")
 	for _, want := range []string{
 		"host_capacity —", hostCapacityEnv, "host:<label>:capacity", "env (", "default (", "invalid (",
-		"uses 3", "same value in every process", "reads it lazily",
+		"reads it lazily",
+		// #5615: the served governing value is primary.
+		"governing is the server's value", "governing_check is match | mismatch | not_sent | unverified",
+		"read:audit", "runs in another account partition may govern differently",
+		"this process's marker value, not used for admission since A5",
+		"sends nothing on the marker", "retained local default 3",
 		// #5618: "review" is the host-dispatched STAGE, and the negative
 		// clause plus its consequence are pinned whole, not as bare words.
 		"(plan, implement, acceptance, a host-dispatched agent review stage, a verify pass) holds one slot of",
@@ -2389,6 +2431,12 @@ func TestDoctorToolDescription_DescribesHostCapacity(t *testing.T) {
 	} {
 		if !strings.Contains(desc, want) {
 			t.Errorf("fishhawk_doctor description lacks %q", want)
+		}
+	}
+	// The A5-stale claims are gone (#5615 done-means).
+	for _, stale := range []string{"uses 3", "The capacity is per request", "admits against its own value", "for that admission", "same value in every process", "sent as the marker's capacity for each request"} {
+		if strings.Contains(desc, stale) {
+			t.Errorf("fishhawk_doctor description still carries the stale %q", stale)
 		}
 	}
 }
@@ -3103,5 +3151,215 @@ func TestDoctor_HostDispatchRungsShareOneProbe(t *testing.T) {
 	b := out.HostDispatchBudget
 	if b == nil || b.Status != hostDispatchBudgetBlocked || len(b.Refusals) != 1 || b.Refusals[0].RunID != "run-h1" {
 		t.Fatalf("host_dispatch_budget = %+v; want blocked with refusals[0].run_id run-h1", b)
+	}
+}
+
+// --- host_capacity governing read (#5615, ADR-094 A5 item 3) ---
+
+// governingBody is a 200 HostGoverningLimits body with one capacity group.
+func governingBody(group string, limit int, source, extra string) string {
+	tok := ""
+	if source == "declaration" {
+		tok = `,"declaring_token_id":"tok-hd"`
+	}
+	return fmt.Sprintf(`{"host_label":"doc-pin","groups":[{"kind":"capacity","group":%q,"limit":%d,"source":%q%s}],"heartbeat":"fresh","last_heartbeat_at":"2026-11-28T12:00:00Z"%s}`,
+		group, limit, source, tok, extra)
+}
+
+// TestDoctor_HostCapacityServerCheck: one arm per governing mode. The server
+// value is primary (governing), governing_check compares a SENT capacity
+// only, and a failed, refused or shapeless read is unverified with a
+// cause-keyed remedy, never a claimed match.
+func TestDoctor_HostCapacityServerCheck(t *testing.T) {
+	const served = `{"repo": "x/y", "forge": "github",
+	  "app": {"installed": true, "installation_id": 4242}, "spec": {"source": "fetched", "valid": true},
+	  "reviewers": [], "scopes": {"adequate": true, "required": [], "missing": []}}`
+	envRes := func(n int) hostCapacityResolution {
+		return hostCapacityResolution{Capacity: n, Source: hostCapacitySourceEnv, Raw: fmt.Sprint(n)}
+	}
+	defaultRes := hostCapacityResolution{Capacity: 3, Source: hostCapacitySourceDefault}
+	invalidRes, invalidErr := resolveHostCapacity(func(string) (string, bool) { return "65", true })
+	// A JSON-escaped BEL and an over-bound tail: the dropped arm's warning
+	// must carry only the BoundText form (R10).
+	longReason := `host_implement_limit\u0007 was out of range ` + strings.Repeat("x", hostdispatcher.MaxTextLen+50)
+	decodedReason := "host_implement_limit\a was out of range " + strings.Repeat("x", hostdispatcher.MaxTextLen+50)
+	const grp = "host:doc-pin:capacity"
+	for _, tc := range []struct {
+		name        string
+		label       string
+		res         hostCapacityResolution
+		resErr      error
+		status      int
+		body        string
+		wantCheck   string
+		wantGov     int // 0: governing absent
+		wantWarn    []string
+		noWarn      bool
+		wantNoteLed string
+		wantHost    string
+	}{
+		{name: "match", label: "doc-pin", res: envRes(4), status: 200, body: governingBody(grp, 4, "declaration", `,"host_implement_limit":2`),
+			wantCheck: governingCheckMatch, wantGov: 4, noWarn: true, wantNoteLed: "The server admits " + grp + " at 4 (source declaration)", wantHost: "doc-pin"},
+		{name: "mismatch declaration", label: "doc-pin", res: envRes(4), status: 200, body: governingBody(grp, 6, "declaration", ""),
+			wantCheck: governingCheckMismatch, wantGov: 6,
+			wantWarn:    []string{hostCapacityEnv + "=4", "governing 6", "source declaration", grp, "capacity_warning", "set it to the dispatcher's declared 6", "runs in another account partition may govern differently"},
+			wantNoteLed: "The server admits " + grp + " at 6", wantHost: "doc-pin"},
+		{name: "mismatch fishhawkd default", label: "doc-pin", res: envRes(4), status: 200, body: governingBody(grp, 2, "fishhawkd_default", ""),
+			wantCheck: governingCheckMismatch, wantGov: 2,
+			wantWarn: []string{"governing 2", "source fishhawkd_default", "No fresh declaration governs", "--default-host-capacity", "another account partition"}, wantHost: "doc-pin"},
+		{name: "dropped declaration", label: "doc-pin", res: defaultRes, status: 200,
+			body:      governingBody(grp, 3, "default", `,"dropped_declaration":"host_implement_limit","dropped_declaration_reason":"`+longReason+`"`),
+			wantCheck: governingCheckNotSent, wantGov: 3,
+			wantWarn: []string{"dropped its declaration (host_implement_limit)", hostdispatcher.BoundText(decodedReason), "Neither declared limit governs", hostImplementLimitEnv}, wantHost: "doc-pin"},
+		{name: "not sent", label: "doc-pin", res: defaultRes, status: 200, body: governingBody(grp, 3, "default", ""),
+			wantCheck: governingCheckNotSent, wantGov: 3, noWarn: true, wantNoteLed: "The server admits " + grp + " at 3 (source default)", wantHost: "doc-pin"},
+		{name: "invalid env", label: "doc-pin", res: invalidRes, resErr: invalidErr, status: 200, body: governingBody(grp, 5, "fishhawkd_default", ""),
+			wantCheck: governingCheckNotSent, wantGov: 5, noWarn: true, wantNoteLed: "invalid host capacity", wantHost: "doc-pin"},
+		{name: "refused run_token_forbidden", label: "doc-pin", res: envRes(4), status: 403, body: `{"error":{"code":"run_token_forbidden","message":"a run-bound agent token may not read a host's governing limits"}}`,
+			wantCheck: governingCheckUnverified, wantWarn: []string{"does not claim a match", "read:audit", "non-run-bound"}, wantNoteLed: "The governing value could not be read.", wantHost: "doc-pin"},
+		{name: "refused insufficient_scope", label: "doc-pin", res: envRes(4), status: 403, body: `{"error":{"code":"insufficient_scope","message":"token is missing required scope: read:audit","details":{"required_scope":"read:audit"}}}`,
+			wantCheck: governingCheckUnverified, wantWarn: []string{"does not claim a match", "read:audit"}, wantHost: "doc-pin"},
+		{name: "503", label: "doc-pin", res: envRes(4), status: 503, body: `{"error":{"code":"service_unavailable","message":"database unavailable; retry shortly"}}`,
+			wantCheck: governingCheckUnverified, wantWarn: []string{"does not claim a match", "FISHHAWK_BACKEND_URL"}, wantHost: "doc-pin"},
+		{name: "older server 404", label: "doc-pin", res: envRes(4), status: 0,
+			wantCheck: governingCheckUnverified, wantWarn: []string{"does not claim a match", "predates the governing read"}, wantHost: "doc-pin"},
+		{name: "unknown kind only", label: "doc-pin", res: envRes(4), status: 200, body: `{"host_label":"doc-pin","groups":[{"kind":"implement","group":"local-implement:doc-pin","limit":4,"source":"declaration"}],"heartbeat":"fresh"}`,
+			wantCheck: governingCheckUnverified, wantWarn: []string{"does not claim a match", "no kind=capacity group"}, wantHost: "doc-pin"},
+		{name: "empty label reads unknown", label: "", res: envRes(4), status: 200, body: governingBody("host:unknown:capacity", 4, "declaration", ""),
+			wantCheck: governingCheckMatch, wantGov: 4, noWarn: true, wantHost: "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fb, srv := newDoctorFakeBackend(t)
+			fb.rawBody = served
+			fb.capStatus, fb.capBody = tc.status, tc.body
+			r := newResolver(srv, nil)
+			r.api.hostLabel = fixedHostLabel(tc.label)
+			r.api.hostCapacity = fixedHostCapacity(tc.res, tc.resErr)
+			_, out, err := r.doctor(context.Background(), nil, DoctorInput{Repo: "x/y"})
+			if err != nil {
+				t.Fatalf("doctor: %v", err)
+			}
+			hc := out.HostCapacity
+			if hc == nil {
+				t.Fatal("host_capacity is absent")
+			}
+			if len(fb.capHosts) != 1 || fb.capHosts[0] != tc.wantHost {
+				t.Errorf("governing read hosts = %v, want [%s]", fb.capHosts, tc.wantHost)
+			}
+			if hc.GoverningCheck != tc.wantCheck {
+				t.Errorf("governing_check = %q, want %q (rung %+v)", hc.GoverningCheck, tc.wantCheck, hc)
+			}
+			switch {
+			case tc.wantGov == 0 && hc.Governing != nil:
+				t.Errorf("governing = %+v, want absent on %s", hc.Governing, tc.wantCheck)
+			case tc.wantGov != 0 && (hc.Governing == nil || hc.Governing.Capacity != tc.wantGov):
+				t.Errorf("governing = %+v, want capacity %d", hc.Governing, tc.wantGov)
+			}
+			if tc.wantCheck == governingCheckUnverified && hc.GoverningError == "" {
+				t.Error("governing_error is empty on unverified")
+			}
+			if tc.noWarn && hc.Warning != "" {
+				t.Errorf("warning = %q, want none", hc.Warning)
+			}
+			for _, want := range tc.wantWarn {
+				if !strings.Contains(hc.Warning, want) {
+					t.Errorf("warning = %q, want it to contain %q", hc.Warning, want)
+				}
+			}
+			if strings.ContainsRune(hc.Warning, '\a') {
+				t.Errorf("warning carries a control rune: %q", hc.Warning)
+			}
+			if tc.wantNoteLed != "" && !strings.HasPrefix(hc.Note, tc.wantNoteLed) {
+				t.Errorf("note = %q, want it to LEAD with %q", hc.Note, tc.wantNoteLed)
+			}
+			if tc.resErr != nil && (hc.Remediation == "" || !strings.Contains(hc.Note, "The server admits "+grp+" at 5 (source fishhawkd_default)")) {
+				t.Errorf("invalid rung = %+v, want the remediation kept and the governing value after the fail-closed note", hc)
+			}
+			encoded, _ := json.Marshal(hc)
+			if tc.wantGov != 0 && !strings.HasPrefix(string(encoded), `{"governing":{`) {
+				t.Errorf("rung JSON = %s, want governing to lead", encoded)
+			}
+		})
+	}
+}
+
+// TestDoctor_HostCapacityServerCheck_DroppedReasonBounded: the dropped
+// declaration's server reason reaches the warning only in its BoundText
+// form (R10), with no control rune and within MaxTextLen.
+func TestDoctor_HostCapacityServerCheck_DroppedReasonBounded(t *testing.T) {
+	reason := `host_implement_limit\u0007 was out of range ` + strings.Repeat("y", hostdispatcher.MaxTextLen+50)
+	decoded := "host_implement_limit\a was out of range " + strings.Repeat("y", hostdispatcher.MaxTextLen+50)
+	gov := &hostGoverningLimits{}
+	if err := json.Unmarshal([]byte(governingBody("host:h:capacity", 3, "default", `,"dropped_declaration":"host_implement_limit","dropped_declaration_reason":"`+reason+`"`)), gov); err != nil {
+		t.Fatal(err)
+	}
+	if gov.DroppedDeclarationReason != decoded {
+		t.Fatalf("fixture reason = %q, want the raw control-rune form", gov.DroppedDeclarationReason)
+	}
+	rung := newHostCapacityRung(hostCapacityResolution{Capacity: 3, Source: hostCapacitySourceDefault}, nil, "h")
+	applyGoverningHostCapacity(rung, hostCapacityResolution{Capacity: 3, Source: hostCapacitySourceDefault}, gov, nil)
+	bounded := hostdispatcher.BoundText(decoded)
+	if !strings.Contains(rung.Warning, bounded) {
+		t.Errorf("warning = %q, want the BoundText reason %q", rung.Warning, bounded)
+	}
+	if strings.ContainsRune(rung.Warning, '\a') || strings.Contains(rung.Warning, decoded) {
+		t.Errorf("warning = %q, carries the unbounded reason", rung.Warning)
+	}
+	if len(bounded) > hostdispatcher.MaxTextLen+len("…") {
+		t.Errorf("bounded reason is %d bytes, over the bound", len(bounded))
+	}
+}
+
+// TestDoctor_HostCapacityServerCheck_HungBackend (R6): a backend that
+// answers a 200 MATCH only after 3s, unless its request context ends, reads
+// unverified within 2s under a 50ms bound; never match.
+func TestDoctor_HostCapacityServerCheck_HungBackend(t *testing.T) {
+	fb, srv := newDoctorFakeBackend(t)
+	fb.capHandler = func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(3 * time.Second):
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(governingBody("host:doc-pin:capacity", 4, "declaration", "")))
+	}
+	r := newResolver(srv, nil)
+	r.api.hostLabel = fixedHostLabel("doc-pin")
+	r.api.hostCapacity = fixedHostCapacity(hostCapacityResolution{Capacity: 4, Source: hostCapacitySourceEnv, Raw: "4"}, nil)
+	start := time.Now()
+	rung := r.hostCapacityRungWithin(context.Background(), "doc-pin", 50*time.Millisecond)
+	elapsed := time.Since(start)
+	if rung.GoverningCheck != governingCheckUnverified || rung.Governing != nil {
+		t.Errorf("rung = %+v, want unverified with no governing block", rung)
+	}
+	if !strings.Contains(rung.Warning, "did not answer within") {
+		t.Errorf("warning = %q, want the slow-or-hung remedy", rung.Warning)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("rung took %s, want the 50ms bound to cut the read", elapsed)
+	}
+}
+
+// TestGoverningReadTimeout pins the doctor's production read bound.
+func TestGoverningReadTimeout(t *testing.T) {
+	if governingReadTimeout != 10*time.Second {
+		t.Errorf("governingReadTimeout = %s, want 10s", governingReadTimeout)
+	}
+}
+
+// TestHostGoverningLimits_CapacityGroupIgnoresUnknownKinds: #5746's later
+// kinds are skipped, and the capacity entry is found among them.
+func TestHostGoverningLimits_CapacityGroupIgnoresUnknownKinds(t *testing.T) {
+	g := &hostGoverningLimits{Groups: []hostGoverningGroup{
+		{Kind: "implement", Group: "local-implement:h", Limit: 2},
+		{Kind: "capacity", Group: "host:h:capacity", Limit: 5, Source: "declaration"},
+	}}
+	if e, ok := g.capacityGroup(); !ok || e.Limit != 5 {
+		t.Errorf("capacityGroup = %+v %v, want the capacity entry at 5", e, ok)
+	}
+	var nilG *hostGoverningLimits
+	if _, ok := nilG.capacityGroup(); ok {
+		t.Error("capacityGroup on nil reports an entry")
 	}
 }
