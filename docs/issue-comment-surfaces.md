@@ -15,7 +15,7 @@ it.
 | Living anchor | `status_comment_posted` | `status_update` | `Dispatcher.Handle` (run create); `Server.notifyStatusUpdate` (every stage transition); `Server.notifyPlanReady` (plan-stage terminal) | run dispatch | Yes — one comment per run, every transition rebuilds + edits the same comment id |
 | PR status comment | `pr_status_comment_posted` | `pr_status_update` | `Server.notifyStatusUpdate` via `issuecomment.Notifier.NotifyStatusUpdateForRun` (folded in after the anchor edit) | PR first observed / `pull_request_url` stamped | Yes — one comment per PR, rebuilt on every transition + edited in place (identical body skips the edit) |
 | Agent-review PR review | `pr_review_posted` | _(source `implement_reviewed`)_ | `Notifier.maybePostAgentReviewPRReviews` via `NotifyStatusUpdateForRun` (folded in after the anchor edit) | each terminal agent `implement_reviewed` verdict on a PR-owning run EXCEPT one whose review round a later stage retry superseded (#3593) | No — a NEW advisory COMMENT-type PR review per verdict round (deduped on the source `implement_reviewed` audit `Sequence`); a post-fixup re-review round posts a new review; a retry-superseded verdict is skipped and writes no row |
-| Page-class ping | `anchor_ping_posted` | _(payload `event`)_ | `Notifier.firePings` from `NotifyStatusUpdateForRun` AND the pings-only immediate `NotifyPageClassForRun` invoked at each batched append site (#1786) | first crossing of a page-class event (plan gate awaiting human approval, advisory reviewer reject, must_page_human, clarification request / awaiting_input park, CI failure, acceptance triage paged, campaign gate hand-off, crew escalation sent, crew escalation round-bound exhausted, fix-up re-open awaiting an operator dispatch) | No — a one-line NEW comment per source event (deduped on the source audit `Sequence`) linking back to the anchor, addressed to the repo's captain when `Deps.Captain` is wired (#3766); an already-resolved reviewer-reject or acceptance-dispatch page is recorded-and-skipped |
+| Page-class ping | `anchor_ping_posted` | _(payload `event`)_ | `Notifier.firePings` from `NotifyStatusUpdateForRun` AND the pings-only immediate `NotifyPageClassForRun` invoked at each batched append site (#1786) | first crossing of a page-class event (plan gate awaiting human approval, advisory reviewer reject, must_page_human, clarification request / awaiting_input park, CI failure, acceptance triage paged, campaign gate hand-off, crew escalation sent, crew escalation round-bound exhausted, fix-up re-open awaiting an operator dispatch, a dispatch hold `until_merged` target that can no longer merge) | No — a one-line NEW comment per source event (deduped on the source audit `Sequence`) linking back to the anchor, addressed to the repo's captain when `Deps.Captain` is wired (#3766); an already-resolved reviewer-reject, acceptance-dispatch or `until_merged` page is recorded-and-skipped |
 | CI-failure retry | `issue_commented` | `ci_retry` | `Dispatcher.handleCIFailureRetry` (#279) | retry dispatch | No (per-attempt dedup; new attempts post new comments) |
 | Budget alert (advisory) | `issue_commented` | `budget_alert` | `Server.checkBudgetAlerts` → `NotifyBudgetAlert` (#688, #1371) | crossing of an advisory periodic-budget ladder rung — `warn` / `over` / `ack_required` (≥2x) / `page` (≥3x) | No (per-`(period_start, tier)` dedup; each tier posts once per calendar period) |
 | Slash-command reply | _(none — no dedup row)_ | _(none)_ | `Server.HandleApprovalCommand` via `replyApproval` | each `/fishhawk approve` or `/fishhawk reject` command — including the ADR-123 D4 refusal reply on a workflow-v2 gate (#4755), on a v0/v1 approval gate not on the legacy `approvers` path (`cause: approvals_predicate_gate`, #5300), or on an unverifiable gate, which names the supported channels (MCP, CLI, web UI) and records nothing | No (every command gets its own reply) |
@@ -2183,10 +2183,46 @@ Notes:
   `run_dispatch_hold_cleared` (E110.50 / #5486, `server/run_dispatch_hold.go`)
   are **INTERNAL, deliberately-not-a-surface** rows: no Notifier method, NOT
   in `activityCategories`, nothing in `issuecomment` renders or posts them.
-  Each records the operator's set or clear of the run's dispatch hold
-  (`{action, reason, actor}`, same-run payload only); the latest of the pair
-  decides whether the host-dispatch marker refuses the run and its
-  descendants. Read them through `GET /v0/runs/{id}/audit`.
+  Each records a set or clear of the run's dispatch hold (`{action, reason,
+  actor}`). Since #4762 a set row may also carry its resolved `until_merged`
+  targets (other runs' ids), so `run_dispatch_hold_set` is withheld whole from
+  run-bound (`mcp:run:`) readers. A cleared row carries `clears_set_sequence`,
+  the set row whose hold EPISODE it ends: an operator clear stamps the set it
+  observed, and the server's `until_merged_satisfied` auto-clear (actor
+  `system:dispatch-hold`) stamps the episode it evaluated. A legacy cleared row
+  with no `clears_set_sequence` keeps latest-wins and ends every set before
+  it. The active episode decides whether the host-dispatch marker refuses the
+  run and its descendants (`server/docs/dispatch.md`). Read them through
+  `GET /v0/runs/{id}/audit`.
+- The `until_merged` operator page —
+  `run_dispatch_hold_until_merged_unsatisfiable` (#4762) — is a
+  **system-actor audit kind on the HELD run's chain that is PINGS-ONLY: no
+  dedicated Notifier method, no `activityCategories` entry and no anchor
+  timeline render**, withheld from run-bound readers. WRITER: the
+  write-capable dispatch hold resolver (`server/run_dispatch_hold_until_merged.go`)
+  when an `until_merged` target of the active episode can no longer merge,
+  through a guarded append that writes one row per `(set_sequence,
+  target_run_id)`; the hold stays set. The page fires detached, never inline
+  on a read or marker path. PAYLOAD `{set_sequence, target_run_id, target_ref,
+  target_pr_number?, reason}`, with `reason` one of `run_cancelled`,
+  `run_failed` or `pr_closed_without_merge`. PROJECTION:
+  `ping.go::pageClassEvents` turns it into the page-class kind
+  `dispatch_hold_until_merged_unsatisfiable` ("⛔ This run's dispatch hold
+  waits for PR #77 to merge, and it cannot: its run failed (`run_failed`). The
+  hold stays set — clear it with `fishhawk_hold_dispatch` action `clear`, or
+  revive the target with `fishhawk_revive_run`."). The body is built only from
+  server-owned text: the target by `target_pr_number` when positive, else by
+  its canonical run id, the reason phrase and token only for the closed set
+  (otherwise "it can no longer merge"), and a per-reason revive remedy (none
+  for `run_cancelled`). `target_ref` never renders, and the row carries no
+  operator reason. A row without a positive `set_sequence` or a UUID
+  `target_run_id` projects nothing. RESOLUTION: `pageEventResolved`
+  (`untilMergedPageResolved`) treats it as resolved only when its episode
+  ended: a `run_dispatch_hold_cleared` row whose `clears_set_sequence` equals
+  the row's `set_sequence`, or a legacy cleared row (no `clears_set_sequence`,
+  including an undecodable payload) with a later `Sequence`. A clear stamped
+  for another episode never resolves it. Both `firePings` and the push
+  channel's `firePushes` apply it. DEDUP: the ping by the row's `Sequence`.
 
 - The split-filing resume attribution kind `split_filing_resume_requested`
   (#3925, `server/split_filing_resume.go`) is an **INTERNAL,
