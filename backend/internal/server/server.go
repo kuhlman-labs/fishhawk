@@ -1039,6 +1039,13 @@ type Config struct {
 	// and refuses a non-positive value at startup. See merge_queue_yield.go.
 	MergeQueueApprovalWait time.Duration
 
+	// ScopeOverlapStaleAfter is the idle threshold for classifying a
+	// scope-overlap entry stale/idle (#5584): a run with no activity newer
+	// than this is listed but no longer counts toward scope_overlap_hold.
+	// Zero or negative is DefaultScopeOverlapStaleAfter (7 days). No fishhawkd
+	// flag sets it yet; tests inject it. See scope_overlap.go.
+	ScopeOverlapStaleAfter time.Duration
+
 	// MergeQueueGateWait is docs/adr/112 A3.2's per-admission-epoch
 	// merge-gate window (#4780): a head of line whose required checks are
 	// pending, unreported or unreadable (A3.1(b)) or whose implement-review
