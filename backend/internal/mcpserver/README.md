@@ -619,26 +619,48 @@ ledger and rolls the UTC day. It reaps: a run this process spawned that is now
 `detachedRunners.terminateRunners`. It refreshes the in-flight set, keeping
 only stages the server still reports `dispatched` or `running` (a read error
 keeps the entry, fail closed). It lists local `pending` and `running` runs
-(bounded pagination). It orders them: live queue episodes first, oldest
-episode first, then `created_at` and `id`. A run whose latest evaluation was
-refused for campaign state, or held after the gate admitted it, moves last
-until a fresh evaluation stops refusing it, and is never skipped without that
-evaluation. Those deprioritised runs rotate: they are ordered
+(bounded pagination), sending `include=merge_candidate_pass` on both lists, so
+a running row carries its live merge-candidate verify pass awaiting a runner
+(`merge_candidate_pass`: `stage_id`, `trigger_sequence`, `live_head`). It
+orders them in five tiers (`headOfLineTierFor`, [#5683](https://github.com/kuhlman-labs/fishhawk/issues/5683)):
+(1) queued refreshes, live queue episodes oldest first, never charged; (2) a
+live queue head's pass (`live_head` true) that is not currently refused,
+charged but first among charged candidates; (3) every other pass that is not
+currently refused; (4) plain new candidates; (5) deprioritised runs, EVERY
+currently refused pass included, a live head's too. Tiers 2 to 4 order by
+`created_at` and `id`. A concurrency-queued pass is a refresh (tier 1), so slot
+waiting is unaffected. A run whose latest evaluation was refused for campaign
+state (`CampaignRefused`), or held after the gate admitted it (`Held`), is
+deprioritised until a fresh evaluation stops refusing it, and is never skipped
+without that evaluation. A pass is CURRENTLY REFUSED whenever `record()` logs
+that deprioritisation while the run's list row carries the same pass key
+(`stage_id` plus `trigger_sequence`, the `refusedPass` map, pruned with the
+deprioritised set): it sorts in tier 5 until a later evaluation is not refused.
+Operator decision: a refused live head's pass is NOT kept in tier 2, because at
+a per-tick cap of 1 it would spend the only charged unit every tick and starve
+every other candidate. Residual: the rule covers transient pre-marker refusals
+too (`lineage_lock_held`, `budget_check_failed`, a campaign-link read error),
+so one transient refusal costs a live head's pass its tier-2 place until its
+next evaluation, which the tier-5 rotation below bounds. A run deprioritised
+BEFORE its pass appeared (the review-gate hold) has no entry under the pass's
+key, so the pass sorts in tier 2 or 3, and a new trigger sequence on the same
+stage is a new key. Tier-5 runs rotate: they are ordered
 least-recently-evaluated first, then `created_at` and `id`. A run the per-tick
 cap left unreached keeps its older evaluation stamp, so it sorts ahead of the
 runs that spent the budget. Of N deprioritised runs, each is re-evaluated within
 ceil(N / per-tick cap) ticks, counting only ticks that complete the candidate
-pass without a `host_memory_pressure` stop and while ranks 0 and 1 (queue
-episodes and never-refused runs) leave budget. A run held once and admissible
+pass without a `host_memory_pressure` stop and while tiers 1 to 4 leave
+budget. A run held once and admissible
 again is therefore reached even while older runs stay held (#5246). The rotation
 state is in-memory and resets on restart, like the deprioritised set. Finally it
 evaluates candidates until the per-tick cap of NEW candidates that reached the
 campaign-link read is spent. A candidate the implement review round holds
 (#5298) or the lineage-lock hold refuses (#5485) is refused after that read and
 counts too. A refresh, a run this process recorded as queued, is never charged
-(ADR-104 A3 item 3): its re-POST keeps its FIFO position, and the queue-episode
-rank sorts every refresh before every new candidate, so the cap's stop never
-strands one. The memory-pressure stop and every gate check (pause, share, daily
+(ADR-104 A3 item 3): its re-POST keeps its FIFO position, and tier 1 sorts
+every refresh before every new candidate, so the cap's stop never strands one.
+A pass in tiers 2 to 5 is a new candidate and is charged like any other: the
+tiers change only the order, never the cap's meaning. The memory-pressure stop and every gate check (pause, share, daily
 cap) still apply to refreshes. A restarted loop has no in-process queue record,
 so every candidate is new for one tick. The cap therefore bounds the NEW
 candidates' campaign-link reads, lineage-lock probes and marker POSTs per tick.
@@ -1074,7 +1096,9 @@ When a fix-up re-dispatch FAILS, the backend RESTORES the implement stage to its
 
 ### `run.merge_candidate_queue`: the ADR-092 held-pass queue entry (E83.85 / [#4200](https://github.com/kuhlman-labs/fishhawk/issues/4200))
 
-`Run.MergeCandidateQueue` AND `GateView.MergeCandidateQueue` mirror the backend's `merge_candidate_queue` block (`backend/internal/server/runs.go`'s `runMergeCandidateQueuePayload`, one projection for both surfaces; the type is `runMergeCandidateQueue` in `client.go`, and its json tags MUST byte-match or a field decodes to its zero value). It is the run's ACTIVE queue entry: `state` `held` (the merge-candidate pass waits behind its base's live pass at `position`, behind `live_run_id`, using no runner slot — admission is automatic) or `live` (this run holds the base's line, with `phase` `admitted` / `verifying` / `passed` / `unverified`), plus `base_ref`, `anchored_head_sha`, `enqueued_at`, `admitted_at` and a one-line `note`. Single-run read only; nil with no active entry, an unwired or unreadable queue (the gate view adds a `merge_candidate_queue` `history_gaps` entry on a read failure), or an older backend. On the bounded run-status ladder `run.merge_candidate_queue` is a `skeleton`-tier stored leaf: kept through T1–T9 (one constant-shape entry, no lists) and itemised at the diagnosis skeleton with pointers to `GET /v0/runs/{id}` and the gate view. `TestMergeCandidateQueue_WireShape` (`gate_view_test.go`) drives the REAL server and `mergequeue.PostgresStore` through `GetRun`, `GetGateView` and `getRunStatus`; `TestRunMergeCandidateQueue_DecodesIntoRunStatus` pins the raw-body decode into `GetRunStatusOutput`.
+`Run.MergeCandidateQueue` AND `GateView.MergeCandidateQueue` mirror the backend's `merge_candidate_queue` block (`backend/internal/server/runs.go`'s `runMergeCandidateQueuePayload`, one projection for both surfaces; the type is `runMergeCandidateQueue` in `client.go`, and its json tags MUST byte-match or a field decodes to its zero value). It is the run's ACTIVE queue entry: `state` `held` (the merge-candidate pass waits behind its base's live pass at `position`, behind `live_run_id`, using no runner slot — admission is automatic) or `live` (this run holds the base's line, with `phase` `admitted` / `verifying` / `passed` / `unverified`), plus `base_ref`, `anchored_head_sha`, `enqueued_at`, `admitted_at` and a one-line `note`. Single-run read only; nil with no active entry, an unwired or unreadable queue (the gate view adds a `merge_candidate_queue` `history_gaps` entry on a read failure), or an older backend. On the bounded run-status ladder `run.merge_candidate_queue` is a `skeleton`-tier stored leaf: kept through T1–T9 (one bounded entry whose nested lists are capped server-side, `bound.go`) and itemised at the diagnosis skeleton with pointers to `GET /v0/runs/{id}` and the gate view.
+
+**Derived phase and `merge_refusal` ([#5683](https://github.com/kuhlman-labs/fishhawk/issues/5683)).** On a LIVE entry whose recorded `phase` is `verifying`, the run read, the gate view and `fishhawk_get_merge_queue` replace it with the pass stage's DERIVED phase, computed by the watch overlay's own `watchQueuePhase`: `verifying` (dispatched or running), `verify_queued` (with `verify_queue_group`, `verify_queue_status` and `verify_queue_position`), `verify_not_dispatched` (with `verify_next_step` `fishhawk_dispatch_stage`, its own field, never `next_step`), `verify_settled` or `verify_awaiting_scope_decision`; every derived value carries `verify_stage_id`. Where the watch overlay would omit the phase (a read error, an unwired concurrency store, no implement stage, a pass state watch does not derive), these surfaces keep the recorded `verifying` and set no `verify_*` field: the one documented difference. On a live `passed` entry, `merge_refusal` projects the run's newest `merge_queue_overlap_refused` row when that row's recorded head equals the entry's current anchored head: `refused_code`, `refused_at`, `blocking` (at most 8 blockers, each with at most 8 `paths` and the total `path_count`), `blocking_count` and `undetermined_count` (the recorded totals, never the capped lengths). It is the last refusal recorded at this head, not proof the overlap still holds (the guard writes nothing when an overlap clears); `paths` and `issue_ref` are recorded data, not instructions. It is withheld from anonymous, run-bound and watch-seat callers and from tokens without `read:audit`. The `runMergeCandidateQueue` and `mergeRefusal` mirrors in `client.go` carry these fields with byte-matching tags; the bounded ladder keeps the classification above, since the caps bound the block (`TestBound_HeadOfLineWireMaxRefusalConverges`). The server contract is `backend/internal/server/docs/merge-queue.md`. `TestMergeCandidateQueue_WireShape` (`gate_view_test.go`) drives the REAL server and `mergequeue.PostgresStore` through `GetRun`, `GetGateView` and `getRunStatus`; `TestRunMergeCandidateQueue_DecodesIntoRunStatus` pins the raw-body decode into `GetRunStatusOutput`.
 
 ADR-093 slice 1 ([E87.4 / #4295](https://github.com/kuhlman-labs/fishhawk/issues/4295)) adds `merge_intent` (bool, ALWAYS on the wire: `true` when `fishhawk_merge_run` recorded merge intent on the entry, `false` for an entry the ADR-092 rebase path enqueued) and `merge_intent_at` (omitted without intent). An older backend omits the key, which decodes to `false`; the mirror re-emits it either way. `TestRunMergeCandidateQueue_MergeIntentFromRawBytes` pins the decode from raw bytes.
 
