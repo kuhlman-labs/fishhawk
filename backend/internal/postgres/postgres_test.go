@@ -10042,3 +10042,257 @@ DO UPDATE SET outcome = EXCLUDED.outcome, recorded_at = clock_timestamp()`); err
 		t.Errorf("0101 entry row after rolling back 0122: head %q (%v), want the row to survive", head, err)
 	}
 }
+
+// TestMigrate_0123_WatchSeats_Constraints pins 0123 (#5711, ADR-151 D1/D2):
+// every CHECK names its own constraint (repository grammar, generation, grant
+// subset, the maintenance_window -> all_stop dependency, spend-cap and
+// delay-threshold presence and bounds, attach facts, the retired pair and
+// reason set); at most one LIVE seat per (account, repository), with NULL
+// accounts colliding; each generation unique per partition; token_id unique;
+// the BEFORE UPDATE trigger refuses a change to every fixed column (each
+// otherwise CHECK-valid, so the trigger is the only refusal in the path) and
+// any change to a retired row; ENABLE + FORCE RLS with the 0089 predicates;
+// and rolling 0123 back drops the table and its function and lands on 0122.
+func TestMigrate_0123_WatchSeats_Constraints(t *testing.T) {
+	t.Parallel()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp: %v", err)
+	}
+	pool, err := postgres.Connect(context.Background(), url)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer pool.Close()
+	ctx := context.Background()
+
+	type seat struct {
+		account    any
+		repo       string
+		generation int
+		grants     []string
+		spendCap   any
+		delay      any
+		attachedBy string
+		retiredAt  any
+		reason     any
+	}
+	base := func() seat {
+		return seat{repo: "o/r", generation: 1, grants: []string{}, attachedBy: "github:cap"}
+	}
+	insert := func(s seat) (uuid.UUID, error) {
+		id := uuid.New()
+		_, err := pool.Exec(ctx,
+			`INSERT INTO watch_seats (id, account_id, repository, generation, grants, spend_cap_usd,
+			   delay_threshold_minutes, token_id, attached_by, captain_subject, captain_sequence,
+			   unproven, proof_basis, retired_at, retired_reason)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'github:cap', 7, true,
+			   'interim_captain_credential', $10, $11)`,
+			id, s.account, s.repo, s.generation, s.grants, s.spendCap, s.delay, uuid.New(), s.attachedBy,
+			s.retiredAt, s.reason)
+		return id, err
+	}
+	var pgErr *pgconn.PgError
+	wantConstraint := func(label string, err error, name string) {
+		t.Helper()
+		if !errors.As(err, &pgErr) || pgErr.ConstraintName != name {
+			t.Errorf("%s: err = %v, want a %s violation", label, err, name)
+		}
+	}
+
+	for _, repo := range []string{"", "owner", "a//b", "a/../b", "a/./b", "../b", "a/b/", "/a/b", "a b/c", "a/b%2f",
+		strings.Repeat("a", 128) + "/" + strings.Repeat("b", 127)} {
+		s := base()
+		s.repo = repo
+		_, err := insert(s)
+		wantConstraint("repository "+repo, err, "watch_seats_repository_check")
+	}
+	for _, repo := range []string{"group/sub/project", "Kuhlman-Labs/fish.hawk_2", strings.Repeat("a", 127) + "/" + strings.Repeat("b", 127)} {
+		s := base()
+		s.repo, s.account = repo, uuid.New()
+		if _, err := insert(s); err != nil {
+			t.Errorf("repository %q: %v, want accepted", repo, err)
+		}
+	}
+	{
+		s := base()
+		s.generation = 0
+		_, err := insert(s)
+		wantConstraint("generation 0", err, "watch_seats_generation_check")
+	}
+	for label, grants := range map[string][]string{"unknown grant": {"approve"}, "mixed unknown": {"all_stop", "merge"}} {
+		s := base()
+		s.grants = grants
+		_, err := insert(s)
+		wantConstraint(label, err, "watch_seats_grants_check")
+	}
+	{
+		s := base()
+		s.grants = []string{"maintenance_window"}
+		_, err := insert(s)
+		wantConstraint("maintenance_window without all_stop", err, "watch_seats_grant_dependency_check")
+	}
+	for label, mod := range map[string]func(*seat){
+		"verification_jobs without a cap": func(s *seat) { s.grants = []string{"verification_jobs"} },
+		"a cap without verification_jobs": func(s *seat) { s.spendCap = 5 },
+		"a negative cap":                  func(s *seat) { s.grants, s.spendCap = []string{"verification_jobs"}, -1 },
+	} {
+		s := base()
+		mod(&s)
+		_, err := insert(s)
+		wantConstraint(label, err, "watch_seats_spend_cap_check")
+	}
+	for label, mod := range map[string]func(*seat){
+		"hold_dispatch without a threshold": func(s *seat) { s.grants = []string{"hold_dispatch"} },
+		"a threshold without hold_dispatch": func(s *seat) { s.delay = 240 },
+		"a threshold below 15":              func(s *seat) { s.grants, s.delay = []string{"hold_dispatch"}, 14 },
+		"a threshold above 10080":           func(s *seat) { s.grants, s.delay = []string{"hold_dispatch"}, 10081 },
+	} {
+		s := base()
+		mod(&s)
+		_, err := insert(s)
+		wantConstraint(label, err, "watch_seats_delay_threshold_check")
+	}
+	{
+		s := base()
+		s.attachedBy = ""
+		_, err := insert(s)
+		wantConstraint("empty attached_by", err, "watch_seats_attach_facts_check")
+	}
+	{
+		s := base()
+		s.retiredAt = time.Now()
+		_, err := insert(s)
+		wantConstraint("retired_at without a reason", err, "watch_seats_retired_pair_check")
+		s.reason = "bored"
+		_, err = insert(s)
+		wantConstraint("an unknown retire reason", err, "watch_seats_retired_reason_check")
+	}
+
+	// One live seat per (account, repository); NULL accounts collide.
+	acctX, acctY := uuid.New(), uuid.New()
+	live := func(account any, gen int) (uuid.UUID, error) {
+		s := base()
+		s.account, s.repo, s.generation = account, "o/live", gen
+		return insert(s)
+	}
+	if _, err := live(acctX, 1); err != nil {
+		t.Fatalf("live seat under X: %v", err)
+	}
+	_, err = live(acctX, 2)
+	wantConstraint("second live seat under X", err, "watch_seats_live_idx")
+	if _, err := live(acctY, 1); err != nil {
+		t.Errorf("live seat under Y: %v, want a second partition", err)
+	}
+	if _, err := live(nil, 1); err != nil {
+		t.Errorf("untenanted live seat: %v", err)
+	}
+	_, err = live(nil, 2)
+	wantConstraint("second untenanted live seat", err, "watch_seats_live_idx")
+	{
+		s := base()
+		s.account, s.repo, s.generation, s.retiredAt, s.reason = acctX, "o/live", 1, time.Now(), "retired_by_human"
+		_, err := insert(s)
+		wantConstraint("a retired duplicate generation", err, "watch_seats_generation_idx")
+		s.generation = 5
+		if _, err := insert(s); err != nil {
+			t.Errorf("a retired seat beside the live one: %v, want accepted", err)
+		}
+	}
+	{
+		tok := uuid.New()
+		if _, err := pool.Exec(ctx, `INSERT INTO watch_seats (repository, generation, grants, token_id, attached_by, captain_subject, captain_sequence, unproven, proof_basis)
+			VALUES ('o/tok', 1, '{}', $1, 'a', 'a', 1, true, 'p')`, tok); err != nil {
+			t.Fatalf("token seat: %v", err)
+		}
+		_, err := pool.Exec(ctx, `INSERT INTO watch_seats (repository, generation, grants, token_id, attached_by, captain_subject, captain_sequence, unproven, proof_basis)
+			VALUES ('o/tok2', 1, '{}', $1, 'a', 'a', 1, true, 'p')`, tok)
+		wantConstraint("a reused token_id", err, "watch_seats_token_id_key")
+	}
+
+	// The trigger: every fixed column is immutable. Each SET is CHECK-valid on
+	// the fixture row, so only the trigger refuses it (SQLSTATE 23000, not
+	// a 23514 CHECK violation).
+	fixture := seat{account: acctX, repo: "o/fixed", generation: 1, grants: []string{"hold_dispatch", "verification_jobs"},
+		spendCap: 5, delay: 240, attachedBy: "github:cap"}
+	fixedID, err := insert(fixture)
+	if err != nil {
+		t.Fatalf("fixture seat: %v", err)
+	}
+	for _, set := range []string{
+		"id = gen_random_uuid()",
+		"account_id = gen_random_uuid()",
+		"repository = 'o/moved'",
+		"generation = generation + 1",
+		"grants = ARRAY['verification_jobs', 'hold_dispatch']",
+		"spend_cap_usd = 6",
+		"delay_threshold_minutes = 241",
+		"token_id = gen_random_uuid()",
+		"attached_by = 'github:eve'",
+		"captain_subject = 'github:eve'",
+		"captain_sequence = captain_sequence + 1",
+		"unproven = NOT unproven",
+		"proof_basis = 'other'",
+		"attached_at = attached_at + interval '1 second'",
+	} {
+		_, err := pool.Exec(ctx, `UPDATE watch_seats SET `+set+` WHERE id = $1`, fixedID)
+		if !errors.As(err, &pgErr) || pgErr.Code != "23000" || !strings.Contains(pgErr.Message, "attach facts are fixed") {
+			t.Errorf("UPDATE SET %s: err = %v, want the watch_seats_refuse_update refusal", set, err)
+		}
+	}
+	if _, err := pool.Exec(ctx,
+		`UPDATE watch_seats SET retired_at = clock_timestamp(), retired_reason = 'retired_by_human', retired_by = 'github:bob' WHERE id = $1`,
+		fixedID); err != nil {
+		t.Fatalf("retire the fixture seat: %v (the one legal UPDATE)", err)
+	}
+	for _, set := range []string{
+		"retired_at = NULL, retired_reason = NULL",
+		"retired_reason = 'captain_changed'",
+		"retired_by = 'github:eve'",
+		"retire_note = 'rewritten'",
+		"retired_at = retired_at + interval '1 second'",
+	} {
+		_, err := pool.Exec(ctx, `UPDATE watch_seats SET `+set+` WHERE id = $1`, fixedID)
+		if !errors.As(err, &pgErr) || pgErr.Code != "23000" || !strings.Contains(pgErr.Message, "retired and final") {
+			t.Errorf("UPDATE retired SET %s: err = %v, want the retired-is-final refusal", set, err)
+		}
+	}
+
+	var rowSec, forceSec bool
+	if err := pool.QueryRow(ctx,
+		`SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = 'watch_seats'`,
+	).Scan(&rowSec, &forceSec); err != nil {
+		t.Fatalf("read pg_class RLS flags: %v", err)
+	}
+	if !rowSec || !forceSec {
+		t.Errorf("relrowsecurity=%v relforcerowsecurity=%v, want true/true (0123 ENABLE + FORCE)", rowSec, forceSec)
+	}
+	policy := func(tbl, name string) (string, string) {
+		var qual, check string
+		if err := pool.QueryRow(ctx,
+			`SELECT pg_get_expr(polqual, polrelid), pg_get_expr(polwithcheck, polrelid) FROM pg_policy
+			  WHERE polrelid = $1::regclass AND polname = $2`, tbl, name).Scan(&qual, &check); err != nil {
+			t.Fatalf("read policy %s on %s: %v", name, tbl, err)
+		}
+		return qual, check
+	}
+	gotQ, gotC := policy("watch_seats", "watch_seats_tenant_isolation")
+	wantQ, wantC := policy("captain_read_watermarks", "captain_read_watermarks_tenant_isolation")
+	if gotQ != wantQ || gotC != wantC {
+		t.Errorf("0123 policy drifted from 0089's:\n USING %q\n want  %q\n CHECK %q\n want  %q", gotQ, wantQ, gotC, wantC)
+	}
+
+	pool.Close()
+	downThrough(t, url, "0123")
+	check, err := postgres.Connect(context.Background(), url)
+	if err != nil {
+		t.Fatalf("Connect after down: %v", err)
+	}
+	defer check.Close()
+	var tables, funcs int
+	if err := check.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM information_schema.tables WHERE table_name = 'watch_seats'),
+		(SELECT count(*) FROM pg_proc WHERE proname = 'watch_seats_refuse_update')`).Scan(&tables, &funcs); err != nil || tables != 0 || funcs != 0 {
+		t.Errorf("after rolling back 0123: watch_seats count %d, function count %d (%v), want both dropped", tables, funcs, err)
+	}
+}

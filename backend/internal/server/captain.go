@@ -573,6 +573,8 @@ func (s *Server) handleCaptainVerb(w http.ResponseWriter, r *http.Request, verb 
 		s.writeCaptainError(w, r, err, details)
 		return
 	}
+	// A captain change retires the repository's watch seat (ADR-151 D1).
+	s.retireWatchSeatOnCaptainChange(ctx, IdentityFrom(ctx).AccountID, req.Repo, applied.Entry.Category, applied.Entry.Sequence)
 	s.writeJSON(w, r, http.StatusOK, captainVerbResponse{
 		Repo: req.Repo,
 		Event: captainHistoryItem{

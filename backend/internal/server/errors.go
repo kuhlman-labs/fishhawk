@@ -343,6 +343,7 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, status int, 
 	// (ADR-089 D2, E85.6 / #4148). Best-effort; never alters the response.
 	if status == http.StatusForbidden {
 		s.recordFirstOfficerRefusal(r, code, clientDetails)
+		s.recordWatchRefusal(r, code, clientDetails) // ADR-151 D1 (watch_seat_identity.go)
 	}
 }
 
