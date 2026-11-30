@@ -560,6 +560,8 @@ func (r *runResolver) dispatchOneChild(ctx context.Context, p dispatchChildParam
 	// local concurrency slot, which is not a failure.
 	hdr, hderr := r.api.HostDispatchStage(ctx, childUUID, stageUUID)
 	if q, queued := asConcurrencySlotQueued(hderr); queued {
+		// A queued 409 can carry the marker's capacity_warning (ADR-094 A5).
+		res.Warnings = appendCapacityWarning(res.Warnings, q.CapacityWarning, r.api.capacityWarningHost())
 		return r.queueChildForSlot(p, agent, childUUID, stageUUID, q, res)
 	}
 	if hderr != nil {
@@ -578,6 +580,7 @@ func (r *runResolver) dispatchOneChild(ctx context.Context, p dispatchChildParam
 			"host-dispatch marker failed; NOT spawning (fail-closed): %v", hderr))
 		return res
 	}
+	res.Warnings = appendCapacityWarning(res.Warnings, hdr.CapacityWarning, r.api.capacityWarningHost())
 	if !hdr.Transitioned {
 		// Idempotent already-'dispatched' no-op: a concurrent invocation won the
 		// CAS and a runner is already in flight. Do NOT spawn a second one (the
