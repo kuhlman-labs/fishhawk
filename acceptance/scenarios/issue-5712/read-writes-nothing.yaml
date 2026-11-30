@@ -1,15 +1,14 @@
 id: scenario:issue-5712/read-writes-nothing
 statement: Reading watch status over a repository whose running campaign has an item linked to a terminal run, and an unstarted item with a new tracker edge, writes no audit row and changes no campaign, item or dependency state.
 verify_hint: 'Count entries from GET /v0/runs/{run_id}/audit for the linked run, and read GET /v0/campaigns/{campaign_id}/items, before and after GET /v0/repos/{owner}/{name}/watch-status: both unchanged and the item still running. Deciding test: TestWatchStatus_WritesNothing, which also proves that GET /v0/campaigns/{id}/status records campaign_dependencies_refreshed on the same fixture.'
-steps: 'Posture B: cd <checkout>/backend (sanctioned checkout, HEAD 1237ac3db = preview git_sha) && go test ./internal/server/ -run ''TestWatch|TestOpenAPI_WatchStatus'' -count=1 -v; 27/27 PASS, including TestWatchStatus_WritesNothing. Live: GET /v0/repos/kuhlman-labs/fishhawk/watch-status returned 401 unauthenticated and 403 run_token_forbidden with a run-bound fhm_. No read:audit operator token and no campaign fixture are available, so no live before/after count.'
-steps_carried_from: head 1237ac3dbd944a1297f3b3264e19c9e86ef2997d recorded_at 2026-11-29T22:07:28Z
+steps: 'Posture B: in the sanctioned checkout (HEAD 0c72fc9e7 = preview git_sha), cd backend && go test ./internal/server/ -run ''TestWatch|TestOpenAPI_WatchStatus'' -count=1 -v: 31/31 PASS, including TestWatchStatus_WritesNothing. Live: GET /v0/repos/kuhlman-labs/fishhawk/watch-status with a run-bound fhm_ token returned 403 run_token_forbidden. A live before/after count was impossible: there is no campaign fixture, and no operator read:runs+read:audit token without DB access.'
 assertions:
-    expected: no audit row and no campaign/item/dependency change across the read; campaign status records campaign_dependencies_refreshed on the same fixture
-    observed_at_record: 'TestWatchStatus_WritesNothing PASSES, together with all 28 watch tests (sha256:5cb5a49a...). Live, the route exists and refuses with 401 authentication_required and 403 run_token_forbidden. The live before/after audit and items count could not be taken: no read:runs+read:audit operator token can be minted, and no campaign fixture exists in the catalog.'
-    repro_handle: cd backend && go test ./internal/server/ -run TestWatchStatus_WritesNothing -count=1 -v
+    expected: no audit row, no campaign/item/dependency change across the read
+    observed_at_record: TestWatchStatus_WritesNothing PASS (server_tests.log sha256:021051d8a46da1fe0b58d4b04f0e6dffa863d39a9863cc0560d8ca94d22e3792)
+    repro_handle: cd <checkout>/backend && go test ./internal/server/ -run TestWatchStatus_WritesNothing -count=1 -v
 origin:
     issue: 5712
     pr: 5749
     run_id: f1ea8944-edc5-44a8-b401-69f20d903624
-    head_sha: c9dc5c155a9a16f3165d3bb0bedb6efba31f444f
-    recorded_at: 2026-11-29T23:40:28Z
+    head_sha: 0c72fc9e78f9628963207898a3b0d6a1589a718e
+    recorded_at: 2026-11-30T01:18:30Z

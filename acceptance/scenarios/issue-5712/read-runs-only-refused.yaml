@@ -2,13 +2,14 @@ id: scenario:issue-5712/read-runs-only-refused
 statement: A token holding read:runs but not read:audit is refused by the watch-status read with 403 insufficient_scope naming read:audit.
 verify_hint: 'Mint a token with only read:runs and call GET /v0/repos/{owner}/{name}/watch-status: 403, error code insufficient_scope, details.required_scope read:audit. Deciding test: TestWatchStatus_RequiresReadRunsAndReadAudit.'
 steps: 'POST /v0/dev/fixtures {"scenario":"plan-gate-parked"} -> run 94e690cf-.... signing-key, then /v0/dev/sign ''{}'', then mcp-token, giving an fhm_ token with read:runs and no read:audit. GET /v0/runs/{run} returns 200, confirming read:runs. POST /mcp tools/call fishhawk_get_watch_status {repo kuhlman-labs/fishhawk}. GET /v0/repos/kuhlman-labs/fishhawk/watch-status. Posture B: TestWatchStatus_RequiresReadRunsAndReadAudit.'
+steps_carried_from: head c9dc5c155a9a16f3165d3bb0bedb6efba31f444f recorded_at 2026-11-29T23:40:28Z
 assertions:
-    expected: 403 insufficient_scope with required_scope read:audit
-    observed_at_record: 'MCP: HTTP 403 {"error":{"code":"insufficient_scope","message":"token is missing required scope: read:audit","details":{"required_scope":"read:audit","tool":"fishhawk_get_watch_status"}}}. REST with the same token: 403 run_token_forbidden; the run-bound check fires first, since the only read:runs token available is run-bound. TestWatchStatus_RequiresReadRunsAndReadAudit PASSES.'
-    repro_handle: POST http://localhost:8090/mcp tools/call fishhawk_get_watch_status {"repo":"kuhlman-labs/fishhawk"} with a run-minted fhm_ bearer
+    expected: 403 insufficient_scope naming read:audit
+    observed_at_record: 'MCP: HTTP 403 insufficient_scope, details.required_scope read:audit. REST: 403 run_token_forbidden, because the token is run-bound. The deciding test PASS.'
+    repro_handle: POST /mcp tools/call fishhawk_get_watch_status with a run-bound fhm_ token
 origin:
     issue: 5712
     pr: 5749
     run_id: f1ea8944-edc5-44a8-b401-69f20d903624
-    head_sha: c9dc5c155a9a16f3165d3bb0bedb6efba31f444f
-    recorded_at: 2026-11-29T23:40:28Z
+    head_sha: 0c72fc9e78f9628963207898a3b0d6a1589a718e
+    recorded_at: 2026-11-30T01:18:30Z
