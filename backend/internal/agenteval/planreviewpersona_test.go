@@ -794,3 +794,74 @@ func jsonEncodedTitle(t *testing.T, title string) string {
 	}
 	return strings.TrimSuffix(strings.TrimPrefix(strings.TrimSuffix(b.String(), "\n"), `"`), `"`)
 }
+
+// TestPersonaArmPromptWithRecord_RemitLiveRecordsFromRecordRoot: the remit
+// comes from repoRoot and the decision record from recordRoot, and
+// PersonaArmPrompt is the same root for both.
+func TestPersonaArmPromptWithRecord_RemitLiveRecordsFromRecordRoot(t *testing.T) {
+	c := loadCommittedPersona(t)[0]
+	copyTree := func(dst, rel string) {
+		t.Helper()
+		src := filepath.Join(personaTestRepoRoot, filepath.FromSlash(rel))
+		err := filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			r, _ := filepath.Rel(src, p)
+			target := filepath.Join(dst, filepath.FromSlash(rel), r)
+			if d.IsDir() {
+				return os.MkdirAll(target, 0o755)
+			}
+			b, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			return os.WriteFile(target, b, 0o644)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	remitRoot, recordRoot := t.TempDir(), t.TempDir()
+	copyTree(remitRoot, "docs/review")
+	copyTree(recordRoot, "docs/adr")
+	const remitMarker, recordMarker = "REMIT-ROOT-MARKER-4639", "RECORD-ROOT-MARKER-4639"
+	remit := filepath.Join(remitRoot, filepath.FromSlash(personaArchitectRemitPath))
+	if err := os.WriteFile(remit, append(mustReadCatch(t, remit), []byte("\n"+remitMarker+"\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r0, err := PersonaArmPrompt(c, personaTestRepoRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r0.IncludedIDs) == 0 {
+		t.Fatalf("premise: case %q includes a record", c.Name)
+	}
+	var recPath string
+	for _, inc := range r0.Selection.Included {
+		recPath = inc.Record.Path
+		break
+	}
+	rec := filepath.Join(recordRoot, filepath.FromSlash(recPath))
+	if err := os.WriteFile(rec, append(mustReadCatch(t, rec), []byte("\n"+recordMarker+"\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r, err := PersonaArmPromptWithRecord(c, remitRoot, recordRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(r.Prompt, remitMarker) || !strings.Contains(r.Prompt, recordMarker) {
+		t.Fatalf("render lacks the remit marker (%v) or the record marker (%v): the remit must come from repoRoot and the record from recordRoot",
+			strings.Contains(r.Prompt, remitMarker), strings.Contains(r.Prompt, recordMarker))
+	}
+	if _, err := PersonaArmPromptWithRecord(c, recordRoot, remitRoot); err == nil {
+		t.Fatal("roots swapped: the render found a remit under the record root or an index under the remit root")
+	}
+	same, err := PersonaArmPromptWithRecord(c, personaTestRepoRoot, personaTestRepoRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if same.Prompt != r0.Prompt {
+		t.Fatal("PersonaArmPrompt(c, r) != PersonaArmPromptWithRecord(c, r, r)")
+	}
+}
