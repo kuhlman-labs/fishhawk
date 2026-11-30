@@ -21,10 +21,12 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"go.yaml.in/yaml/v3"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/dispatcherheartbeat"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/hostdispatcher"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/scaffold"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/server"
@@ -3210,7 +3212,7 @@ func TestDoctor_HostCapacityServerCheck(t *testing.T) {
 		{name: "dropped declaration", label: "doc-pin", res: defaultRes, status: 200,
 			body:      governingBody(grp, 3, "default", `,"dropped_declaration":"host_implement_limit","dropped_declaration_reason":"`+longReason+`"`),
 			wantCheck: governingCheckNotSent, wantGov: 3,
-			wantWarn: []string{"dropped its declaration (host_implement_limit)", hostdispatcher.BoundText(decodedReason), "Neither declared limit governs", hostImplementLimitEnv}, wantHost: "doc-pin"},
+			wantWarn: []string{"dropped its declaration (host_implement_limit)", hostdispatcher.BoundText(decodedReason), "No declared limit governs: host_capacity, host_implement_limit and host_group_limits all fall back", "fix the dispatcher's " + hostImplementLimitEnv + " and restart it"}, wantHost: "doc-pin"},
 		{name: "not sent", label: "doc-pin", res: defaultRes, status: 200, body: governingBody(grp, 3, "default", ""),
 			wantCheck: governingCheckNotSent, wantGov: 3, noWarn: true, wantNoteLed: "The server admits " + grp + " at 3 (source default)", wantHost: "doc-pin"},
 		{name: "invalid env", label: "doc-pin", res: invalidRes, resErr: invalidErr, status: 200, body: governingBody(grp, 5, "fishhawkd_default", ""),
@@ -3297,7 +3299,7 @@ func TestDoctor_HostCapacityServerCheck_DroppedReasonBounded(t *testing.T) {
 		t.Fatalf("fixture reason = %q, want the raw control-rune form", gov.DroppedDeclarationReason)
 	}
 	rung := newHostCapacityRung(hostCapacityResolution{Capacity: 3, Source: hostCapacitySourceDefault}, nil, "h")
-	applyGoverningHostCapacity(rung, hostCapacityResolution{Capacity: 3, Source: hostCapacitySourceDefault}, gov, nil)
+	applyGoverningHostCapacity(rung, hostCapacityResolution{Capacity: 3, Source: hostCapacitySourceDefault}, gov, nil, false)
 	bounded := hostdispatcher.BoundText(decoded)
 	if !strings.Contains(rung.Warning, bounded) {
 		t.Errorf("warning = %q, want the BoundText reason %q", rung.Warning, bounded)
@@ -3361,5 +3363,293 @@ func TestHostGoverningLimits_CapacityGroupIgnoresUnknownKinds(t *testing.T) {
 	var nilG *hostGoverningLimits
 	if _, ok := nilG.capacityGroup(); ok {
 		t.Error("capacityGroup on nil reports an entry")
+	}
+}
+
+// hostGroupsGoverningBody is a governing body with a capacity entry, then
+// verify at verifyLimit from verifySource and preview-target at 1 (default).
+func hostGroupsGoverningBody(verifyLimit int, verifySource string) string {
+	tok := ""
+	if verifySource == "declaration" {
+		tok = `,"declaring_token_id":"tok-hd"`
+	}
+	return fmt.Sprintf(`{"host_label":"doc-pin","groups":[`+
+		`{"kind":"capacity","group":"host:doc-pin:capacity","limit":3,"source":"default"},`+
+		`{"kind":"host_group","name":"verify","group":"local-verify:doc-pin","limit":%d,"source":%q%s},`+
+		`{"kind":"host_group","name":"preview-target","group":"host:doc-pin:preview-target","limit":1,"source":"default"}`+
+		`],"heartbeat":"fresh","last_heartbeat_at":"2026-11-28T12:00:00Z"}`, verifyLimit, verifySource, tok)
+}
+
+// TestDoctor_HostGroupsGoverningAndGateImageWarning (approval condition F5)
+// drives the REAL fishhawk_doctor tool path (r.doctor -> hostCapacityRung ->
+// the HTTP governing read -> applyGoverningHostCapacity) against an
+// httptest backend whose governing read returns verify 2 from a declaration
+// and preview-target, with FISHHAWK_GATE_IMAGE unset in the process
+// environment (t.Setenv, read through the production os.Getenv seam). The
+// serialized rung carries each host group's value and source and the
+// gate-image warning naming whose environment was read. The control arms
+// (an image set; verify 1) isolate the warning's two conditions.
+func TestDoctor_HostGroupsGoverningAndGateImageWarning(t *testing.T) {
+	const served = `{"repo": "x/y", "forge": "github",
+	  "app": {"installed": true, "installation_id": 4242}, "spec": {"source": "fetched", "valid": true},
+	  "reviewers": [], "scopes": {"adequate": true, "required": [], "missing": []}}`
+	for _, tc := range []struct {
+		name        string
+		verifyLimit int
+		gateImage   string // "": unset
+		wantWarn    bool
+	}{
+		{"verify 2 without a gate image warns", 2, "", true},
+		{"verify 2 with a gate image is quiet", 2, "ghcr.io/example/gate:1", false},
+		{"verify 1 without a gate image is quiet", 1, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(gateImageEnv, tc.gateImage)
+			if tc.gateImage == "" {
+				if err := os.Unsetenv(gateImageEnv); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fb, srv := newDoctorFakeBackend(t)
+			fb.rawBody = served
+			fb.capStatus, fb.capBody = http.StatusOK, hostGroupsGoverningBody(tc.verifyLimit, "declaration")
+			r := newResolver(srv, nil)
+			r.getenv = os.Getenv
+			r.api.hostLabel = fixedHostLabel("doc-pin")
+			r.api.hostCapacity = fixedHostCapacity(hostCapacityResolution{Capacity: 3, Source: hostCapacitySourceDefault}, nil)
+			_, out, err := r.doctor(context.Background(), nil, DoctorInput{Repo: "x/y"})
+			if err != nil {
+				t.Fatalf("doctor: %v", err)
+			}
+			encoded, err := json.Marshal(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wire struct {
+				HostCapacity struct {
+					Governing struct {
+						HostGroups []map[string]any `json:"host_groups"`
+					} `json:"governing"`
+					Warning string `json:"warning"`
+					Note    string `json:"note"`
+				} `json:"host_capacity"`
+			}
+			if err := json.Unmarshal(encoded, &wire); err != nil {
+				t.Fatal(err)
+			}
+			want := []map[string]any{
+				{"name": "verify", "group": "local-verify:doc-pin", "limit": float64(tc.verifyLimit), "source": "declaration"},
+				{"name": "preview-target", "group": "host:doc-pin:preview-target", "limit": float64(1), "source": "default"},
+			}
+			if !reflect.DeepEqual(wire.HostCapacity.Governing.HostGroups, want) {
+				t.Errorf("serialized host_groups = %v, want %v\n%s", wire.HostCapacity.Governing.HostGroups, want, encoded)
+			}
+			for _, part := range []string{fmt.Sprintf("local-verify:doc-pin at %d (source declaration)", tc.verifyLimit), "host:doc-pin:preview-target at 1 (source default)"} {
+				if !strings.Contains(wire.HostCapacity.Note, part) {
+					t.Errorf("note = %q, want it to contain %q", wire.HostCapacity.Note, part)
+				}
+			}
+			warned := strings.Contains(wire.HostCapacity.Warning, gateImageEnv)
+			if warned != tc.wantWarn {
+				t.Fatalf("gate-image warning present = %v, want %v: %q", warned, tc.wantWarn, wire.HostCapacity.Warning)
+			}
+			if tc.wantWarn {
+				for _, part := range []string{"The governing verify limit is 2 (source declaration)", "local-verify:doc-pin", gateImageEnv + " is unset in this MCP process's environment", "Advisory", "gate_container", hostGroupLimitsEnv} {
+					if !strings.Contains(wire.HostCapacity.Warning, part) {
+						t.Errorf("warning = %q, want it to contain %q", wire.HostCapacity.Warning, part)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestApplyGoverningHostCapacity_VerifyAboveOneWithoutGateImageWarns pins
+// the warning's condition (ADR-094 A6 item 5) on the pure fold: it fires
+// only for a verify entry above 1 with no gate image, never without a
+// verify entry, and an unverified read claims no host group at all.
+func TestApplyGoverningHostCapacity_VerifyAboveOneWithoutGateImageWarns(t *testing.T) {
+	res := hostCapacityResolution{Capacity: 3, Source: hostCapacitySourceDefault}
+	decode := func(body string) *hostGoverningLimits {
+		t.Helper()
+		gov := &hostGoverningLimits{}
+		if err := json.Unmarshal([]byte(body), gov); err != nil {
+			t.Fatal(err)
+		}
+		return gov
+	}
+	for _, tc := range []struct {
+		name         string
+		body         string
+		gateImageSet bool
+		wantWarn     bool
+	}{
+		{"verify 2, no image", hostGroupsGoverningBody(2, "fishhawkd_default"), false, true},
+		{"verify 64, no image", hostGroupsGoverningBody(64, "declaration"), false, true},
+		{"verify 2, image set", hostGroupsGoverningBody(2, "fishhawkd_default"), true, false},
+		{"verify 1, no image", hostGroupsGoverningBody(1, "default"), false, false},
+		{"no verify entry (older server)", governingBody("host:doc-pin:capacity", 3, "default", ""), false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rung := newHostCapacityRung(res, nil, "doc-pin")
+			applyGoverningHostCapacity(rung, res, decode(tc.body), nil, tc.gateImageSet)
+			if got := strings.Contains(rung.Warning, gateImageEnv); got != tc.wantWarn {
+				t.Errorf("warning = %q, want gate-image warning %v", rung.Warning, tc.wantWarn)
+			}
+		})
+	}
+	rung := newHostCapacityRung(res, nil, "doc-pin")
+	applyGoverningHostCapacity(rung, res, decode(hostGroupsGoverningBody(2, "declaration")), errors.New("backend unreachable"), false)
+	if rung.GoverningCheck != governingCheckUnverified || rung.Governing != nil || strings.Contains(rung.Warning, gateImageEnv) {
+		t.Errorf("unverified rung = %+v, want no governing block, no host groups and no gate-image warning", rung)
+	}
+}
+
+// TestApplyGoverningHostCapacity_DroppedDeclarationNamesInput (approval
+// condition F3): the dropped-declaration warning covers all three parts and
+// names the dispatcher input that produced the dropped field.
+func TestApplyGoverningHostCapacity_DroppedDeclarationNamesInput(t *testing.T) {
+	res := hostCapacityResolution{Capacity: 3, Source: hostCapacitySourceDefault}
+	for _, tc := range []struct {
+		field   string
+		want    string
+		notWant []string
+	}{
+		{"host_group_limits.capacity", hostGroupLimitsEnv, []string{hostCapacityEnv + " and", hostImplementLimitEnv}},
+		{"host_group_limits", hostGroupLimitsEnv, []string{hostImplementLimitEnv}},
+		{"host_capacity", hostCapacityEnv, []string{hostGroupLimitsEnv, hostImplementLimitEnv}},
+		{"host_implement_limit", hostImplementLimitEnv, []string{hostGroupLimitsEnv}},
+		{"something_newer", hostCapacityEnv + " / " + hostImplementLimitEnv + " / " + hostGroupLimitsEnv, nil},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			gov := &hostGoverningLimits{}
+			if err := json.Unmarshal([]byte(governingBody("host:doc-pin:capacity", 3, "default", `,"dropped_declaration":"`+tc.field+`","dropped_declaration_reason":"the reason"`)), gov); err != nil {
+				t.Fatal(err)
+			}
+			rung := newHostCapacityRung(res, nil, "doc-pin")
+			applyGoverningHostCapacity(rung, res, gov, nil, true)
+			for _, want := range []string{"dropped its declaration (" + tc.field + "): the reason", "host_capacity, host_implement_limit and host_group_limits all fall back", "fix the dispatcher's " + tc.want + " and restart it"} {
+				if !strings.Contains(rung.Warning, want) {
+					t.Errorf("warning = %q, want it to contain %q", rung.Warning, want)
+				}
+			}
+			for _, bad := range tc.notWant {
+				if strings.Contains(rung.Warning, bad) {
+					t.Errorf("warning = %q, names %q for a %s drop", rung.Warning, bad, tc.field)
+				}
+			}
+		})
+	}
+}
+
+// TestGoverningHostGroupViews_Bounded: at most maxGoverningHostGroups
+// entries are kept, and every served string is BoundText'd.
+func TestGoverningHostGroupViews_Bounded(t *testing.T) {
+	var groups []hostGoverningGroup
+	for i := 0; i < maxGoverningHostGroups+6; i++ {
+		groups = append(groups, hostGoverningGroup{Kind: governingGroupKindHostGroup, Name: fmt.Sprintf("g%02d\a", i), Group: "host:h:g\a", Limit: 1, Source: "default\a"})
+	}
+	views := governingHostGroupViews(groups)
+	if len(views) != maxGoverningHostGroups || maxGoverningHostGroups != 34 {
+		t.Fatalf("kept %d views (cap %d), want 34", len(views), maxGoverningHostGroups)
+	}
+	for _, v := range views {
+		if strings.ContainsRune(v.Name+v.Group+v.Source, '\a') {
+			t.Errorf("view %+v carries a control rune", v)
+		}
+	}
+}
+
+// TestHostGoverningLimits_HostGroupsIgnoresUnknownKinds: hostGroups returns
+// only kind=host_group entries, in order; nil is safe.
+func TestHostGoverningLimits_HostGroupsIgnoresUnknownKinds(t *testing.T) {
+	g := &hostGoverningLimits{Groups: []hostGoverningGroup{
+		{Kind: "capacity", Group: "host:h:capacity", Limit: 5},
+		{Kind: "host_group", Name: "verify", Group: "local-verify:h", Limit: 2},
+		{Kind: "implement", Group: "local-implement:h", Limit: 2},
+		{Kind: "host_group", Name: "preview-target", Group: "host:h:preview-target", Limit: 1},
+	}}
+	got := g.hostGroups()
+	if len(got) != 2 || got[0].Name != "verify" || got[1].Name != "preview-target" {
+		t.Errorf("hostGroups = %+v, want verify then preview-target", got)
+	}
+	var nilG *hostGoverningLimits
+	if nilG.hostGroups() != nil {
+		t.Error("hostGroups on nil returned entries")
+	}
+}
+
+// TestHostCapacityDoctorE2E_HostGroupLimits (approval condition F3, one
+// host_group_limits.<key> case end to end): the REAL dispatcher heartbeat
+// publish into the real server and Postgres host_dispatcher_heartbeats,
+// then the REAL governing read through the MCP client and the production
+// r.hostCapacityRung. (a) a fresh {"verify":2} reads as host group verify 2,
+// source declaration; (b) a reserved {"capacity":4} key drops the whole
+// declaration: dropped_declaration host_group_limits.capacity with the
+// server's reserved-key reason, the warning names FISHHAWK_HOST_GROUP_LIMITS,
+// and verify falls back to the built-in 1.
+func TestHostCapacityDoctorE2E_HostGroupLimits(t *testing.T) {
+	h := newAdE2EHarnessWith(t, adE2EPlanSpecYAML, func(cfg *server.Config, pool *pgxpool.Pool) {
+		cfg.HostDispatcherHeartbeatRepo = dispatcherheartbeat.NewPostgresRepository(pool)
+	})
+	now := time.Now().UTC()
+	capacity := 4
+	hb := func(groups map[string]int) hostdispatcher.Heartbeat {
+		return hostdispatcher.Heartbeat{
+			IntervalSeconds: 30, StartedAt: now.Add(-time.Minute), LastTickAt: now,
+			HostCapacity: &capacity, HostGroupLimits: groups,
+		}
+	}
+	tok, err := h.tokens.Issue(h.ctx, "github:e2e-doctor", []string{"read:audit"})
+	if err != nil {
+		t.Fatalf("issue doctor token: %v", err)
+	}
+	doctor := func() *hostCapacityRung {
+		r := &runResolver{api: newAPIClient(config{backendURL: h.ts.URL, apiToken: tok.PlainText}), getenv: func(string) string { return "" }}
+		r.api.hostLabel = fixedHostLabel(adE2EHeartbeatHost)
+		r.api.hostCapacity = fixedHostCapacity(hostCapacityResolution{Capacity: 3, Source: hostCapacitySourceDefault}, nil)
+		return r.hostCapacityRung(h.ctx, adE2EHeartbeatHost)
+	}
+	verifyOf := func(rung *hostCapacityRung) hostGroupGoverningView {
+		t.Helper()
+		if rung.Governing == nil {
+			t.Fatalf("rung = %+v, want a governing block", rung)
+		}
+		for _, g := range rung.Governing.HostGroups {
+			if g.Name == "verify" {
+				return g
+			}
+		}
+		t.Fatalf("host_groups = %+v, want a verify entry", rung.Governing.HostGroups)
+		return hostGroupGoverningView{}
+	}
+
+	if resp, status, err := h.loop.postHeartbeat(h.ctx, hb(map[string]int{"verify": 2})); err != nil || status != http.StatusOK || resp.DroppedDeclaration != "" {
+		t.Fatalf("(a) postHeartbeat: status %d err %v resp %+v; want 200 with nothing dropped", status, err, resp)
+	}
+	rung := doctor()
+	if v := verifyOf(rung); v != (hostGroupGoverningView{Name: "verify", Group: "local-verify:" + adE2EHeartbeatHost, Limit: 2, Source: "declaration"}) {
+		t.Fatalf("(a) verify = %+v; want local-verify:%s 2 from the declaration", v, adE2EHeartbeatHost)
+	}
+	if !strings.Contains(rung.Warning, gateImageEnv) {
+		t.Fatalf("(a) warning = %q; want the gate-image advisory at verify 2", rung.Warning)
+	}
+
+	if resp, status, err := h.loop.postHeartbeat(h.ctx, hb(map[string]int{"capacity": 4})); err != nil || status != http.StatusOK || resp.DroppedDeclaration != "host_group_limits.capacity" {
+		t.Fatalf("(b) postHeartbeat: status %d err %v resp %+v; want 200 dropping host_group_limits.capacity", status, err, resp)
+	}
+	rung = doctor()
+	g := rung.Governing
+	if g == nil || g.DroppedDeclaration != "host_group_limits.capacity" || g.Source == "declaration" ||
+		!strings.Contains(g.DroppedDeclarationReason, "names a reserved key") {
+		t.Fatalf("(b) governing = %+v; want dropped host_group_limits.capacity with the reserved-key reason, capacity source not declaration", g)
+	}
+	if v := verifyOf(rung); v.Limit != 1 || v.Source != "default" {
+		t.Fatalf("(b) verify = %+v; want the built-in 1 after the drop", v)
+	}
+	for _, want := range []string{"dropped its declaration (host_group_limits.capacity)", "names a reserved key", "fix the dispatcher's " + hostGroupLimitsEnv} {
+		if !strings.Contains(rung.Warning, want) {
+			t.Errorf("(b) warning = %q; want it to contain %q", rung.Warning, want)
+		}
 	}
 }
