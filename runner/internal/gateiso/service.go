@@ -130,6 +130,11 @@ var serviceNamePattern = regexp.MustCompile(`^fishhawk-gate-svc-[0-9a-f]{12}$`)
 type PostgresService struct {
 	Name  string
 	Image string
+	// Resources is the runner's per-container ceiling (ADR-088 invariant 2,
+	// #5663): the same --memory / --cpus values as the gate container, and
+	// the RAM-backed PGDATA tmpfs is charged to the memory bound. The zero
+	// value leaves RunArgv unchanged; a malformed value renders no argv.
+	Resources Resources
 	// superPassword is the per-service random superuser password.
 	superPassword string
 }
@@ -157,7 +162,8 @@ func randomHex(n int) string {
 
 // argv validates the service and returns `<bin> <endpoint…> <args…>`. A
 // runtime with no validated socket, a malformed name, an empty or
-// flag-shaped image, or a missing superuser password renders nothing.
+// flag-shaped image, a missing superuser password, or a malformed Resources
+// renders nothing.
 func (s PostgresService) argv(rt Runtime, args ...string) ([]string, error) {
 	bin := rt.Kind.Binary()
 	if bin == "" {
@@ -175,6 +181,9 @@ func (s PostgresService) argv(rt Runtime, args ...string) ([]string, error) {
 	case s.superPassword == "":
 		return nil, fmt.Errorf("%w: service %q has no superuser password (use NewPostgresService)", ErrContainerSpec, s.Name)
 	}
+	if err := s.Resources.validate(); err != nil {
+		return nil, fmt.Errorf("%w: service %q: %v", ErrContainerSpec, s.Name, err)
+	}
 	out := append([]string{bin}, endpoint...)
 	return append(out, args...), nil
 }
@@ -187,10 +196,13 @@ func (s PostgresService) VolumeCreateArgv(rt Runtime) ([]string, error) {
 // RunArgv starts the detached service: no network, all capabilities dropped,
 // no-new-privileges, the image's non-root postgres user, no published port,
 // no host path — only the socket volume and a tmpfs PGDATA (so no anonymous
-// data volume is created). Local connections require scram passwords.
+// data volume is created). Local connections require scram passwords. A
+// bounded service carries [--memory=<m>] [--cpus=<c>] right after
+// no-new-privileges (#5663).
 func (s PostgresService) RunArgv(rt Runtime) ([]string, error) {
-	return s.argv(rt, "run", "-d", "--name", s.Name,
-		"--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+	args := []string{"run", "-d", "--name", s.Name, "--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges"}
+	args = append(args, s.Resources.Args()...)
+	args = append(args,
 		"--user", "postgres",
 		"--label", ServiceLabel+"="+string(ServicePostgres),
 		"--tmpfs", PostgresDataDir,
@@ -201,6 +213,7 @@ func (s PostgresService) RunArgv(rt Runtime) ([]string, error) {
 		"-v", s.Name+":"+PostgresSocketDir,
 		s.Image,
 	)
+	return s.argv(rt, args...)
 }
 
 // LogsArgv reads the service log (PostgresInitComplete scans it).

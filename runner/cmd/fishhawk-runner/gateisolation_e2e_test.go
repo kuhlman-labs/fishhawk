@@ -31,7 +31,7 @@ import (
 //
 // These cross gateiso → the runner wiring (runBoundedGateArgv,
 // runVerifyCommittedTree, runVerifyFixLoop) → a REAL container runtime and
-// the pinned image. Every docker-gated fixture (a)–(g), (k)–(m), (o)–(r) skips with
+// the pinned image. Every docker-gated fixture (a)–(g), (k)–(m), (o)–(s) skips with
 // the detected reason when no safe runtime or the image is unavailable, and
 // increments dockerFixturesRan at its END so main_test.go's TestMain
 // sentinel (approval condition 3) turns an all-skipped run on a docker host
@@ -945,9 +945,20 @@ func requirePostgresImage(t *testing.T, rt gateiso.Runtime) string {
 // Postgres images, logging to logSink (cache off, like liveContainerState).
 func liveServiceState(t *testing.T, rt gateiso.Runtime, image, services string, logSink io.Writer) *gateIsolationState {
 	t.Helper()
-	st, err := configureGateIsolation(fakeEnv(map[string]string{
+	return liveServiceStateEnv(t, rt, image, services, logSink, nil)
+}
+
+// liveServiceStateEnv is liveServiceState with extra startup env (e.g. the
+// #5663 bounds) overriding the defaults.
+func liveServiceStateEnv(t *testing.T, rt gateiso.Runtime, image, services string, logSink io.Writer, extra map[string]string) *gateIsolationState {
+	t.Helper()
+	env := map[string]string{
 		gateIsolationModeEnvVar: "container", gateImageEnvVar: image, gateCacheEnvVar: "off",
-		gateServicesEnvVar: services, gatePostgresImageEnvVar: gateiso.DefaultPostgresImage}), gateiso.DefaultProbes(), logSink)
+		gateServicesEnvVar: services, gatePostgresImageEnvVar: gateiso.DefaultPostgresImage}
+	for k, v := range extra {
+		env[k] = v
+	}
+	st, err := configureGateIsolation(fakeEnv(env), gateiso.DefaultProbes(), logSink)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1815,5 +1826,173 @@ func TestGateContainer_WorkTreePreflight(t *testing.T) {
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("unmarked control did not create the marker, so its absence above is vacuous: %v", err)
 	}
+	dockerFixturesRan++
+}
+
+// boundsInspect is the subset of `<runtime> inspect` fixture (s) asserts.
+type boundsInspect struct {
+	HostConfig struct {
+		Memory    int64
+		NanoCpus  int64
+		CpuQuota  int64
+		CpuPeriod int64
+	}
+}
+
+// nanoCPUs is the effective CPU bound in nano-CPUs: NanoCpus, or under
+// podman (which may record the bound as a CFS quota instead) the quota over
+// its period.
+func (b boundsInspect) nanoCPUs() int64 {
+	if b.HostConfig.NanoCpus == 0 && b.HostConfig.CpuQuota > 0 && b.HostConfig.CpuPeriod > 0 {
+		return b.HostConfig.CpuQuota * 1_000_000_000 / b.HostConfig.CpuPeriod
+	}
+	return b.HostConfig.NanoCpus
+}
+
+// inspectBounds runs `<bin> <endpoint> inspect <name>` under the bound CLI
+// env and decodes the container's memory and CPU bounds. Safe off the test
+// goroutine: it reports errors instead of failing the test.
+func inspectBounds(ctx context.Context, rt gateiso.Runtime, cliEnv []string, name string) (boundsInspect, error) {
+	endpoint, err := rt.EndpointArgs()
+	if err != nil {
+		return boundsInspect{}, err
+	}
+	cmd := exec.CommandContext(ctx, rt.Kind.Binary(), append(endpoint, "inspect", name)...)
+	cmd.Env = cliEnv
+	raw, err := cmd.Output()
+	if err != nil {
+		return boundsInspect{}, fmt.Errorf("inspect %s: %w", name, err)
+	}
+	var got []boundsInspect
+	if err := json.Unmarshal(raw, &got); err != nil || len(got) != 1 {
+		return boundsInspect{}, fmt.Errorf("inspect %s: decode: %v (%d objects)", name, err, len(got))
+	}
+	return got[0], nil
+}
+
+// (s) TestGateContainer_ResourceBoundsApplied (E114.9 / #5663): the
+// cross-boundary proof that FISHHAWK_GATE_MEMORY / FISHHAWK_GATE_CPUS reach
+// the REAL runtime. Bounded (512m, 1 CPU): a concurrent `inspect` of the live
+// gate container and an `inspect` of the provisioned Postgres service each
+// show Memory=536870912 and 1e9 nano-CPUs, and the gate's own env prints
+// GOMAXPROCS=1 and FISHHAWK_TEST_P=1. Unbounded control: Memory=0 and
+// NanoCpus=0 on both, and no FISHHAWK_TEST_P — so the bounded arm
+// discriminates on the bound, not on a runtime default.
+func TestGateContainer_ResourceBoundsApplied(t *testing.T) {
+	rt, image := requireGateImage(t)
+	requirePostgresImage(t, rt)
+	// The gate's GOMAXPROCS must come from the runner alone (a runner-host
+	// value would cross the allow-list): unset for both arms.
+	t.Setenv("GOMAXPROCS", "")
+	if err := os.Unsetenv("GOMAXPROCS"); err != nil {
+		t.Fatal(err)
+	}
+	type armResult struct {
+		gate, svc       boundsInspect
+		gateErr, svcErr error
+		out             string
+		code            int
+		observed        int
+	}
+	runArm := func(t *testing.T, extra map[string]string) armResult {
+		t.Helper()
+		var logBuf strings.Builder
+		liveServiceStateEnv(t, rt, image, "postgres", &logBuf, extra)
+		var res armResult
+		var svcName string
+		prevObs := gateServiceObserver
+		gateServiceObserver = func(ctx context.Context, r gateiso.Runtime, cliEnv []string, s gateiso.PostgresService) {
+			res.observed++
+			svcName = s.Name
+			res.svc, res.svcErr = inspectBounds(ctx, r, cliEnv, s.Name)
+		}
+		t.Cleanup(func() { gateServiceObserver = prevObs })
+		t.Cleanup(func() {
+			if svcName != "" { // belt and braces should an assertion fail first
+				_, _ = runtimeHostCmd(t, rt, "rm", "-f", "-v", svcName)
+				_, _ = runtimeHostCmd(t, rt, "volume", "rm", "-f", svcName)
+			}
+		})
+		prevExec := execBoundedHostArgvFn
+		execBoundedHostArgvFn = func(ctx context.Context, argv []string, dir string, env []string, timeout time.Duration) (string, int, bool) {
+			if len(argv) < 7 || argv[3] != "run" || argv[4] != "--rm" || argv[5] != "--name" {
+				return prevExec(ctx, argv, dir, env, timeout)
+			}
+			name := argv[6]
+			done := make(chan struct{})
+			type polled struct {
+				in  boundsInspect
+				err error
+			}
+			ch := make(chan polled, 1)
+			go func() {
+				deadline := time.Now().Add(scaledD(30 * time.Second))
+				var last error
+				for {
+					pctx, cancel := context.WithTimeout(context.Background(), scaledD(10*time.Second))
+					in, err := inspectBounds(pctx, rt, env, name)
+					cancel()
+					if err == nil {
+						ch <- polled{in: in}
+						return
+					}
+					last = err
+					select {
+					case <-done:
+						ch <- polled{err: fmt.Errorf("gate container exited before inspect answered: %w", last)}
+						return
+					case <-time.After(100 * time.Millisecond):
+					}
+					if time.Now().After(deadline) {
+						ch <- polled{err: fmt.Errorf("inspect deadline: %w", last)}
+						return
+					}
+				}
+			}()
+			out, code, timedOut := prevExec(ctx, argv, dir, env, timeout)
+			close(done)
+			p := <-ch
+			res.gate, res.gateErr = p.in, p.err
+			return out, code, timedOut
+		}
+		t.Cleanup(func() { execBoundedHostArgvFn = prevExec })
+		cmd := "sleep " + strconv.Itoa(int(scaledD(3*time.Second)/time.Second)) +
+			"; echo GOMAXPROCS=$GOMAXPROCS; echo FISHHAWK_TEST_P=$FISHHAWK_TEST_P"
+		res.out, res.code = runBoundedGateCommand(context.Background(), cmd, t.TempDir(), filepath.Join(t.TempDir(), "lc"), scaledD(3*time.Minute))
+		if res.code != 0 || res.observed != 1 || res.gateErr != nil || res.svcErr != nil {
+			t.Fatalf("exit %d, observer %d, gate inspect err %v, service inspect err %v:\n%s\nlog:\n%s",
+				res.code, res.observed, res.gateErr, res.svcErr, res.out, logBuf.String())
+		}
+		return res
+	}
+	const wantMem, wantNano = int64(512 * 1024 * 1024), int64(1_000_000_000)
+	t.Run("bounded", func(t *testing.T) {
+		res := runArm(t, map[string]string{gateMemoryEnvVar: "512m", gateCPUsEnvVar: "1"})
+		for name, in := range map[string]boundsInspect{"gate": res.gate, "service": res.svc} {
+			if in.HostConfig.Memory != wantMem || in.nanoCPUs() != wantNano {
+				t.Errorf("%s container Memory = %d, nano-CPUs = %d; want %d / %d", name, in.HostConfig.Memory, in.nanoCPUs(), wantMem, wantNano)
+			}
+		}
+		if got := outputField(res.out, "GOMAXPROCS"); got != "1" {
+			t.Errorf("gate GOMAXPROCS = %q, want 1:\n%s", got, res.out)
+		}
+		if got := outputField(res.out, "FISHHAWK_TEST_P"); got != "1" {
+			t.Errorf("gate FISHHAWK_TEST_P = %q, want 1:\n%s", got, res.out)
+		}
+	})
+	t.Run("unbounded", func(t *testing.T) {
+		res := runArm(t, nil)
+		for name, in := range map[string]boundsInspect{"gate": res.gate, "service": res.svc} {
+			if in.HostConfig.Memory != 0 || in.nanoCPUs() != 0 {
+				t.Errorf("unbounded %s container Memory = %d, nano-CPUs = %d; want 0 / 0", name, in.HostConfig.Memory, in.nanoCPUs())
+			}
+		}
+		if got := outputField(res.out, "FISHHAWK_TEST_P"); got != "" {
+			t.Errorf("unbounded gate FISHHAWK_TEST_P = %q, want empty:\n%s", got, res.out)
+		}
+		if got := outputField(res.out, "GOMAXPROCS"); got != "" {
+			t.Errorf("unbounded gate GOMAXPROCS = %q, want empty (nothing pins it):\n%s", got, res.out)
+		}
+	})
 	dockerFixturesRan++
 }

@@ -379,7 +379,7 @@ isolation (ADR-063)"; the hosted half is in
 [`docs/deploy/hosted-regional.md`](../docs/deploy/hosted-regional.md) § "Runner
 gate isolation under hosted".
 
-**Eight startup variables.** `FISHHAWK_GATE_ISOLATION` (`auto` default |
+**Eleven startup variables.** `FISHHAWK_GATE_ISOLATION` (`auto` default |
 `container` | `clone-sandbox` | `clone`), `FISHHAWK_GATE_IMAGE` (empty default
 — the container path is unavailable without it, so a default runner's
 behaviour is unchanged except for the clone materialization below; for this
@@ -403,12 +403,19 @@ declared `gate_container` image and every base of a declared build must pass)
 `FISHHAWK_GATE_BUILD` (`allow` | `deny`; empty = the profile default,
 `hosted` deny), `FISHHAWK_GATE_CACHE` (`process` default | `off`; the
 container path's build-cache posture, E51.18 /
-[#3967](https://github.com/kuhlman-labs/fishhawk/issues/3967), below) and
+[#3967](https://github.com/kuhlman-labs/fishhawk/issues/3967), below),
 `FISHHAWK_GATE_DOCKER_CONFIG` (empty default = a runner-owned credential-free
 docker config; an absolute path names an operator-prepared docker config dir
 for private registries, validated at startup and never removed, E51.26 /
-[#4046](https://github.com/kuhlman-labs/fishhawk/issues/4046), below). A
-bad value (an unknown `FISHHAWK_GATE_SERVICES` member, allowlist entry, `FISHHAWK_GATE_CACHE` value or defective `FISHHAWK_GATE_DOCKER_CONFIG` included), or `hosted`
+[#4046](https://github.com/kuhlman-labs/fishhawk/issues/4046), below), and
+`FISHHAWK_GATE_MEMORY` / `FISHHAWK_GATE_CPUS` (empty default = unbounded; the
+container path's per-container `--memory` / `--cpus` bound on each gate
+container and each Postgres service, a CPU bound also lowering the gate's
+`GOMAXPROCS` / `FISHHAWK_TEST_P` defaults; ignored with a `gate_bounds_ignored`
+line elsewhere, E114.9 /
+[#5663](https://github.com/kuhlman-labs/fishhawk/issues/5663),
+`internal/gateiso/README.md` § "Resource bounds (#5663)"). A
+bad value (an unknown `FISHHAWK_GATE_SERVICES` member, allowlist entry, `FISHHAWK_GATE_CACHE` value, defective `FISHHAWK_GATE_DOCKER_CONFIG`, or a malformed, below-floor or above-host `FISHHAWK_GATE_MEMORY` / `FISHHAWK_GATE_CPUS` included), or `hosted`
 with an explicit fallback mode, fails the runner with
 `runner_failed reason=config` before it contacts the backend; a valid config
 logs `gate_isolation_configured` (including `credentials`: `anonymous` |

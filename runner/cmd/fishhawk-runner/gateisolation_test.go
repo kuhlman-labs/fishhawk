@@ -67,6 +67,15 @@ func captureHostExec(t *testing.T, fail bool, code int) *[][]string {
 	return &calls
 }
 
+// pinGateHostCPUs pins the runner host CPU count FISHHAWK_GATE_CPUS is
+// checked against (approval G1), so no row depends on the machine's cores.
+func pinGateHostCPUs(t *testing.T, n int) {
+	t.Helper()
+	prev := gateHostCPUs
+	gateHostCPUs = func() int { return n }
+	t.Cleanup(func() { gateHostCPUs = prev })
+}
+
 func fakeEnv(kv map[string]string) func(string) string {
 	return func(k string) string { return kv[k] }
 }
@@ -123,6 +132,7 @@ func containerStateEnv(t *testing.T, image, sock string, logSink io.Writer, extr
 }
 
 func TestConfigureGateIsolation_Rows(t *testing.T) {
+	pinGateHostCPUs(t, 8)
 	validDockerCfg, emptyDockerCfg := t.TempDir(), t.TempDir()
 	mustWrite(t, filepath.Join(validDockerCfg, "config.json"), `{"credsStore":"desktop"}`)
 	rows := []struct {
@@ -164,6 +174,20 @@ func TestConfigureGateIsolation_Rows(t *testing.T) {
 		{"docker config without config.json", map[string]string{gateDockerConfigEnvVar: emptyDockerCfg},
 			[]string{gateDockerConfigEnvVar, "no readable config.json"}},
 		{"operator docker config", map[string]string{gateDockerConfigEnvVar: " " + validDockerCfg + " "}, nil},
+		// E114.9 / #5663: the container gate bounds are startup config; the
+		// host check runs against the PINNED count (8).
+		{"invalid gate memory", map[string]string{gateMemoryEnvVar: "lots"},
+			[]string{gateMemoryEnvVar, `"lots"`, "positive whole number"}},
+		{"gate memory below floor", map[string]string{gateMemoryEnvVar: "5m"},
+			[]string{gateMemoryEnvVar, `"5m"`, "6m minimum"}},
+		{"invalid gate cpus", map[string]string{gateCPUsEnvVar: "abc"},
+			[]string{gateCPUsEnvVar, `"abc"`, "decimal number"}},
+		{"gate cpus zero", map[string]string{gateCPUsEnvVar: "0"},
+			[]string{gateCPUsEnvVar, `"0"`, "below 0.01"}},
+		{"gate cpus above host", map[string]string{gateCPUsEnvVar: "9"},
+			[]string{gateCPUsEnvVar, `"9"`, "above the runner host's 8 CPUs"}},
+		{"gate bounds", map[string]string{gateMemoryEnvVar: " 6G ", gateCPUsEnvVar: " 1 "}, nil},
+		{"gate cpus at host", map[string]string{gateCPUsEnvVar: "8"}, nil},
 	}
 	for _, r := range rows {
 		t.Run(r.name, func(t *testing.T) {
@@ -222,6 +246,15 @@ func TestConfigureGateIsolation_Rows(t *testing.T) {
 				if st.cacheMode != gateiso.CacheModeOff || !strings.Contains(log.String(), `"build":"allow","cache":"off"}`) {
 					t.Errorf("cache = %q, want off (the LAST configured field):\n%s", st.cacheMode, log.String())
 				}
+			case "gate bounds":
+				if st.resources != (gateiso.Resources{Memory: "6g", CPUs: "1"}) ||
+					!strings.Contains(log.String(), `"postgres_image":"postgres:16.16-alpine","memory":"6g","cpus":"1","allowlist_entries"`) {
+					t.Errorf("resources = %+v, want {6g 1} on the configured line:\n%s", st.resources, log.String())
+				}
+			case "gate cpus at host":
+				if st.resources != (gateiso.Resources{CPUs: "8"}) {
+					t.Errorf("resources = %+v, want {CPUs:8} (equal to the pinned host count is accepted)", st.resources)
+				}
 			case "operator docker config":
 				if st.credentials != gateiso.CredentialsOperatorConfig || st.dockerConfig == nil || st.dockerConfig.Dir != validDockerCfg ||
 					st.dockerConfig.Owned() || !strings.Contains(log.String(), `"credentials":"operator_config"`) {
@@ -236,6 +269,12 @@ func TestConfigureGateIsolation_Rows(t *testing.T) {
 			}
 			// The shipped default (#3967): an UNSET FISHHAWK_GATE_CACHE is
 			// process, logged as the configured line's LAST field.
+			// The shipped default (#5663): unset bounds are unbounded, logged
+			// empty, and cache stays the LAST field.
+			if r.name == "defaults" && (st.resources != (gateiso.Resources{}) || st.resources.Bounded() ||
+				!strings.Contains(log.String(), `"memory":"","cpus":"","allowlist_entries":0`)) {
+				t.Errorf("default resources = %+v, want unbounded:\n%s", st.resources, log.String())
+			}
 			if r.name == "defaults" && (st.cacheMode != gateiso.CacheModeProcess || !strings.Contains(log.String(), `"build":"allow","cache":"process"}`)) {
 				t.Errorf("default cache = %q, want process:\n%s", st.cacheMode, log.String())
 			}
@@ -268,12 +307,14 @@ func TestRun_GateIsolationConfigErrorsExitUsage(t *testing.T) {
 		{"bad cache mode", map[string]string{gateCacheEnvVar: "bogus"}, exitUsage},
 		{"relative docker config", map[string]string{gateDockerConfigEnvVar: "rel/cfg"}, exitUsage},
 		{"docker config without config.json", map[string]string{gateDockerConfigEnvVar: t.TempDir()}, exitUsage},
+		{"bad gate memory", map[string]string{gateMemoryEnvVar: "lots"}, exitUsage},
+		{"bad gate cpus", map[string]string{gateCPUsEnvVar: "abc"}, exitUsage},
 		{"valid", map[string]string{gateIsolationModeEnvVar: "clone"}, exitOK},
 		{"valid operator docker config", map[string]string{gateIsolationModeEnvVar: "clone", gateDockerConfigEnvVar: validDockerCfg}, exitOK},
 	}
 	for _, r := range rows {
 		t.Run(r.name, func(t *testing.T) {
-			for _, k := range []string{gateIsolationModeEnvVar, deploymentProfileEnvVar, gateImageEnvVar, gateServicesEnvVar, gatePostgresImageEnvVar, gateImageAllowlistEnvVar, gateBuildEnvVar, gateCacheEnvVar, gateDockerConfigEnvVar} {
+			for _, k := range []string{gateIsolationModeEnvVar, deploymentProfileEnvVar, gateImageEnvVar, gateServicesEnvVar, gatePostgresImageEnvVar, gateImageAllowlistEnvVar, gateBuildEnvVar, gateCacheEnvVar, gateDockerConfigEnvVar, gateMemoryEnvVar, gateCPUsEnvVar} {
 				t.Setenv(k, r.env[k])
 			}
 			var out strings.Builder
@@ -287,7 +328,7 @@ func TestRun_GateIsolationConfigErrorsExitUsage(t *testing.T) {
 				if !strings.Contains(out.String(), `"event":"runner_started"`) {
 					t.Errorf("the config check must run AFTER the startup line:\n%s", out.String())
 				}
-				for _, k := range []string{gateServicesEnvVar, gateImageAllowlistEnvVar, gateBuildEnvVar, gateCacheEnvVar, gateDockerConfigEnvVar} {
+				for _, k := range []string{gateServicesEnvVar, gateImageAllowlistEnvVar, gateBuildEnvVar, gateCacheEnvVar, gateDockerConfigEnvVar, gateMemoryEnvVar, gateCPUsEnvVar} {
 					if r.env[k] != "" && !strings.Contains(out.String(), k) {
 						t.Errorf("config error must name %s:\n%s", k, out.String())
 					}
@@ -2692,6 +2733,136 @@ func TestGateIsolationState_ServicesIgnoredOffContainerPath(t *testing.T) {
 	if len(aux.order) != 0 {
 		t.Errorf("auxiliary runtime calls off the container path: %q", aux.order)
 	}
+}
+
+// TestGateIsolationState_BoundsIgnoredOffContainerPath (#5663): a bounded
+// state whose selection falls back to clone logs gate_bounds_ignored ONCE,
+// carrying the bounds and the path; a container-path selection logs none.
+func TestGateIsolationState_BoundsIgnoredOffContainerPath(t *testing.T) {
+	pinGateHostCPUs(t, 8)
+	bounds := map[string]string{gateMemoryEnvVar: "6g", gateCPUsEnvVar: "4"}
+	var log strings.Builder
+	st, err := configureGateIsolation(fakeEnv(bounds), gateiso.Probes{}, &log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.detect = func(context.Context, gateiso.Probes) gateiso.Runtime {
+		return gateiso.Runtime{Kind: gateiso.KindNone, Reason: "no container runtime"}
+	}
+	st.probeSandbox = func(context.Context) (bool, string) { return false, "no sandbox" }
+	installGateState(t, st)
+	aux := scriptAuxExec(t, nil)
+	for i := 0; i < 2; i++ {
+		if _, code := runBoundedGateCommand(context.Background(), "true", t.TempDir(), filepath.Join(t.TempDir(), "lc"), time.Minute); code != 0 {
+			t.Fatalf("clone exec %d: exit %d", i, code)
+		}
+	}
+	if n := strings.Count(log.String(), `"event":"gate_bounds_ignored","memory":"6g","cpus":"4","path":"clone"`); n != 1 {
+		t.Errorf("gate_bounds_ignored logged %d times, want 1:\n%s", n, log.String())
+	}
+	if len(aux.order) != 0 {
+		t.Errorf("auxiliary runtime calls off the container path: %q", aux.order)
+	}
+
+	var clog strings.Builder
+	cst := containerStateEnv(t, "img:1", "/nonexistent/daemon.sock", &clog, bounds)
+	if sel := cst.selection(context.Background()); sel.Path != gateiso.PathContainer {
+		t.Fatalf("selection path = %q, want container", sel.Path)
+	}
+	if strings.Contains(clog.String(), `"event":"gate_bounds_ignored"`) {
+		t.Errorf("the container path must not log gate_bounds_ignored:\n%s", clog.String())
+	}
+}
+
+// TestRunGateInContainer_ResourceBounds (#5663) crosses the layers through
+// the real runGateInContainer with only the exec seams scripted: the startup
+// env → state → ContainerSpec / PostgresService → rendered argv and container
+// env. Bounded: the gate run and the service run both carry --memory=6g and
+// --cpus=4 before their image, and the gate's GOMAXPROCS / FISHHAWK_TEST_P are
+// lowered from the extras' 64 / 16 to the derived 4 / 2 (the runner wins), or
+// a LOWER extra is kept (approval G2). Unbounded (approval G0): no --memory /
+// --cpus token anywhere, the extras' values survive verbatim, and with no
+// extra FISHHAWK_TEST_P is absent.
+func TestRunGateInContainer_ResourceBounds(t *testing.T) {
+	pinGateHostCPUs(t, 8)
+	run := func(t *testing.T, extra map[string]string, extraEnv ...string) *gateExecScript {
+		t.Helper()
+		serviceContainerState(t, "/nonexistent/daemon.sock", io.Discard, extra)
+		g := scriptGateExec(t, nil)
+		out, code, disp := runBoundedGateArgvDisposed(context.Background(), []string{"sh", "-c", "true"}, t.TempDir(),
+			filepath.Join(t.TempDir(), "lc"), time.Minute, extraEnv...)
+		if code != 0 || disp != gateExecuted || out != "gate ok" {
+			t.Fatalf("(out, code, disp) = (%q, %d, %s), want the gate's own verdict", out, code, disp)
+		}
+		return g
+	}
+	bounds := map[string]string{gateMemoryEnvVar: "6g", gateCPUsEnvVar: "4"}
+	envCount := func(argv []string, key string) int {
+		n := 0
+		for i := 0; i+1 < len(argv); i++ {
+			if argv[i] == "-e" && strings.HasPrefix(argv[i+1], key+"=") {
+				n++
+			}
+		}
+		return n
+	}
+	t.Run("bounded", func(t *testing.T) {
+		g := run(t, bounds, "GOMAXPROCS=64", "FISHHAWK_TEST_P=16")
+		gate := g.argv["gate_run"]
+		for _, l := range []string{"gate_run", "service_run"} {
+			argv := g.argv[l]
+			mem, cpus := slices.Index(argv, "--memory=6g"), slices.Index(argv, "--cpus=4")
+			nnp := slices.Index(argv, "--security-opt=no-new-privileges")
+			if mem < 0 || cpus != mem+1 || nnp < 0 || mem != nnp+1 {
+				t.Errorf("%s argv lacks --memory=6g --cpus=4 right after no-new-privileges: %q", l, argv)
+			}
+		}
+		if img := gateRunImage(gate); img != "img:1" || slices.Index(gate, "--memory=6g") > slices.Index(gate, img) {
+			t.Errorf("gate_run bound must precede the image: %q", gate)
+		}
+		if v, _ := lastEnvValue(gate, "GOMAXPROCS"); v != "4" || envCount(gate, "GOMAXPROCS") != 1 {
+			t.Errorf("gate GOMAXPROCS = %q (x%d), want exactly one 4 (the runner lowers the extra's 64)", v, envCount(gate, "GOMAXPROCS"))
+		}
+		if v, _ := lastEnvValue(gate, gateiso.TestParallelismEnvKey); v != "2" || envCount(gate, gateiso.TestParallelismEnvKey) != 1 {
+			t.Errorf("gate FISHHAWK_TEST_P = %q, want exactly one 2 (the runner lowers the extra's 16)", v)
+		}
+		if pre := g.argv["worktree_preflight"]; pre != nil && slices.Index(pre, "--memory=6g") < 0 {
+			t.Errorf("the work-tree preflight must inherit the bound: %q", pre)
+		}
+	})
+	t.Run("bounded keeps a lower extra", func(t *testing.T) {
+		g := run(t, bounds, "GOMAXPROCS=3", "FISHHAWK_TEST_P=1")
+		gate := g.argv["gate_run"]
+		if v, _ := lastEnvValue(gate, "GOMAXPROCS"); v != "3" {
+			t.Errorf("gate GOMAXPROCS = %q, want the extra's lower 3 kept", v)
+		}
+		if v, _ := lastEnvValue(gate, gateiso.TestParallelismEnvKey); v != "1" {
+			t.Errorf("gate FISHHAWK_TEST_P = %q, want the extra's lower 1 kept", v)
+		}
+	})
+	t.Run("unbounded", func(t *testing.T) {
+		g := run(t, nil, "GOMAXPROCS=64", "FISHHAWK_TEST_P=16")
+		for _, l := range []string{"gate_run", "service_run"} {
+			for _, tok := range g.argv[l] {
+				if strings.HasPrefix(tok, "--memory") || strings.HasPrefix(tok, "--cpus") {
+					t.Errorf("unbounded %s argv carries %q: %q", l, tok, g.argv[l])
+				}
+			}
+		}
+		gate := g.argv["gate_run"]
+		if v, _ := lastEnvValue(gate, "GOMAXPROCS"); v != "64" || envCount(gate, "GOMAXPROCS") != 1 {
+			t.Errorf("unbounded gate GOMAXPROCS = %q, want the extra's 64 untouched", v)
+		}
+		if v, _ := lastEnvValue(gate, gateiso.TestParallelismEnvKey); v != "16" || envCount(gate, gateiso.TestParallelismEnvKey) != 1 {
+			t.Errorf("unbounded gate FISHHAWK_TEST_P = %q, want the extra's 16 untouched", v)
+		}
+	})
+	t.Run("unbounded without extras", func(t *testing.T) {
+		g := run(t, nil)
+		if v, ok := lastEnvValue(g.argv["gate_run"], gateiso.TestParallelismEnvKey); ok {
+			t.Errorf("unbounded gate carries FISHHAWK_TEST_P=%q, want none (scripts/test's default applies)", v)
+		}
+	})
 }
 
 // TestGateOutputTail_Bounds: runtime CLI output carried into a provisioning

@@ -8,7 +8,10 @@
 # $STUB_GO_STDOUT to stdout and $STUB_GO_STDERR to stderr when set, and exits
 # $STUB_GO_EXIT. `origin/main` is seeded with `git update-ref`, not a push into
 # a bare repo, so no detached `git maintenance` child outlives a fixture
-# (AGENTS.md Traps, #3503). House style follows scripts/test-site-voice:
+# (AGENTS.md Traps, #3503). Cases c31-c35 also drive scripts/test's
+# _verify_decision_record_tripwire leg (ADR-113 D4 / #4639) under the same stub
+# go: its skip and fail keys, its exact invocation, failure propagation, and its
+# place in the REAL cmd_verify. House style follows scripts/test-site-voice:
 # PASS/FAIL counters, non-zero exit on any FAIL. Run by `scripts/test verify`
 # via _verify_gate_harnesses, and standalone.
 set -uo pipefail
@@ -414,6 +417,124 @@ done
 new_repo; commit_change "$repo" backend/internal/agenteval/testdata/planreview-persona-corpus/security/new-case/persona_case.json
 run_check "$repo" "$WITHGO" 0
 expect "c30 security corpus case" 0 "planreview-persona-corpus/security/new-case/persona_case.json" invoked
+
+# c31-c35 — scripts/test's _verify_decision_record_tripwire leg (ADR-113 D4 /
+# #4639). scripts/test is sourced lib-only (the c27 seam) and the leg runs
+# against a fixture ROOT under the stub go, which logs "$PWD|$*" and exits
+# $STUB_GO_EXIT. Its skip key is the catchrategate package DIRECTORY: absent
+# skips (c31), present without main.go fails (c35). c34 drives the REAL
+# cmd_verify --no-tests with every other leg and test loop stubbed, so the stub
+# go's log can only come from the tripwire call.
+TRIP_ARGV='run ./internal/agenteval/catchrategate --decision-record-tripwire'
+trip_out=""
+trip_status=0
+trip_calls=""
+# run_trip <root> <go-exit>: run the leg alone under `set -e` and PATH=bin-go.
+run_trip() {
+  : > "$tmproot/go.log"
+  trip_out="$(
+    FISHHAWK_TEST_LIB_ONLY=1 source "$REPO_ROOT/scripts/test" >/dev/null 2>&1
+    set +e
+    ( set -e; ROOT="$1"; PATH="$WITHGO"; export STUB_GO_LOG="$tmproot/go.log" STUB_GO_EXIT="$2"
+      _verify_decision_record_tripwire ) 2>&1
+    printf 'STATUS=%s\n' "$?"
+  )"
+  trip_status="${trip_out##*STATUS=}"
+  trip_calls="$(cat "$tmproot/go.log")"
+}
+# mk_trip_root <dir> <with-main.go: yes|no>: a fixture ROOT with the
+# catchrategate package directory, holding main.go or not.
+mk_trip_root() {
+  mkdir -p "$1/backend/internal/agenteval/catchrategate"
+  if [ "$2" = yes ]; then echo 'package main' > "$1/backend/internal/agenteval/catchrategate/main.go"; fi
+}
+
+# c31 — the catchrategate DIRECTORY absent: 0, the skip reason, go never run.
+mkdir -p "$tmproot/trip-absent/backend"
+run_trip "$tmproot/trip-absent" 0
+if [ "$trip_status" = 0 ] && [[ "$trip_out" == *"skipping the decision-record tripwire"* ]] && [ -z "$trip_calls" ]; then
+  pass "c31 tripwire leg skips only when the catchrategate directory is absent"
+else
+  fail "c31 tripwire absent-directory skip (status=$trip_status go=[$trip_calls] out=$trip_out)"
+fi
+
+# c32 — main.go present: the stub go runs ONCE from $ROOT/backend with exactly
+# the tripwire argv, and the leg returns 0.
+mk_trip_root "$tmproot/trip-ok" yes
+run_trip "$tmproot/trip-ok" 0
+if [ "$trip_status" = 0 ] && [ "$trip_calls" = "$tmproot/trip-ok/backend|$TRIP_ARGV" ] &&
+  [[ "$trip_out" == *">>> catchrategate --decision-record-tripwire"* ]]; then
+  pass "c32 tripwire leg runs catchrategate --decision-record-tripwire from backend/"
+else
+  fail "c32 tripwire invocation (status=$trip_status go=[$trip_calls] out=$trip_out)"
+fi
+
+# c33 — a tripping gate (stub go exits 1) fails the leg under `set -e`.
+run_trip "$tmproot/trip-ok" 1
+if [ "$trip_status" != 0 ] && [ "$trip_calls" = "$tmproot/trip-ok/backend|$TRIP_ARGV" ]; then
+  pass "c33 a tripping gate fails the tripwire leg"
+else
+  fail "c33 tripwire failure propagation (status=$trip_status go=[$trip_calls] out=$trip_out)"
+fi
+
+# c34 — the REAL cmd_verify --no-tests runs the leg after the ADR record gate
+# and before the gate-image pins and the --no-tests return. A harness-owned
+# lock path with OWNER unset keeps it off any inherited verify lock (#3451).
+# The stub go is FIRST on PATH so the lock helpers keep their tools.
+mk_trip_root "$tmproot/trip-verify" yes
+: > "$tmproot/go.log"
+c34out="$(
+  FISHHAWK_TEST_LIB_ONLY=1 source "$REPO_ROOT/scripts/test" >/dev/null 2>&1
+  set +e
+  (
+    ROOT="$tmproot/trip-verify"
+    PATH="$WITHGO:$PATH"
+    export STUB_GO_LOG="$tmproot/go.log" STUB_GO_EXIT=0 FISHHAWK_VERIFY_LOCK_PATH="$tmproot/c34-verify.lock"
+    unset FISHHAWK_VERIFY_LOCK_OWNER
+    cmd_lint() { :; }
+    _verify_doc_line_budget() { :; }
+    _verify_schema_sync() { :; }
+    _verify_gate_harnesses() { :; }
+    _verify_site_voice() { :; }
+    _verify_site_ia() { :; }
+    _verify_adr_records() { echo LEG:adr; }
+    _verify_gate_image_pins() { echo LEG:pins; }
+    _verify_pipefail_grep() { :; }
+    _verify_agent_context() { :; }
+    _verify_skill_facts() { :; }
+    cmd_test() { echo LEG:test; }
+    cmd_test_scoped() { echo LEG:test; }
+    cmd_test_with_patch_coverage() { echo LEG:test; }
+    _verify_patch_coverage() { echo LEG:test; }
+    _parse_verify_args --no-tests
+    ( set -e; cmd_verify )
+  ) 2>&1
+  printf 'STATUS=%s\n' "$?"
+)"
+c34calls="$(cat "$tmproot/go.log")"
+c34order=""
+while IFS= read -r l; do
+  if [ "$l" = LEG:adr ] || [ "$l" = LEG:pins ] || [ "$l" = ">>> catchrategate --decision-record-tripwire" ]; then
+    c34order="$c34order$l;"
+  fi
+done <<< "$c34out"
+if [[ "$c34out" == *"STATUS=0"* ]] && [ "$c34calls" = "$tmproot/trip-verify/backend|$TRIP_ARGV" ] &&
+  [ "$c34order" = "LEG:adr;>>> catchrategate --decision-record-tripwire;LEG:pins;" ] &&
+  [[ "$c34out" != *"LEG:test"* ]]; then
+  pass "c34 cmd_verify --no-tests runs the tripwire leg between the ADR gate and the pin check"
+else
+  fail "c34 cmd_verify wiring (go=[$c34calls] order=[$c34order] out=$c34out)"
+fi
+
+# c35 — the directory PRESENT without main.go: the leg FAILS naming the refusal
+# and never runs go (a deleted gate must not read as a skip).
+mk_trip_root "$tmproot/trip-nomain" no
+run_trip "$tmproot/trip-nomain" 0
+if [ "$trip_status" != 0 ] && [[ "$trip_out" == *"refusing to skip"* ]] && [ -z "$trip_calls" ]; then
+  pass "c35 a catchrategate directory without main.go fails the tripwire leg"
+else
+  fail "c35 tripwire missing-main.go refusal (status=$trip_status go=[$trip_calls] out=$trip_out)"
+fi
 
 # s1-s3 — the failure text (#5566). The gate's stderr is captured and
 # re-emitted; a STALE (4b) refusal followed by its selector hint gets a FAIL
