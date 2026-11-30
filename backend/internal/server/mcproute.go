@@ -770,6 +770,11 @@ func (s *Server) authorizeMCPToolCall(w http.ResponseWriter, r *http.Request, id
 		return false
 	}
 
+	// (4a) Watch seat tool table (ADR-151 D1, watch_seat_identity.go).
+	if !s.authorizeWatchMCPTool(w, r, id, name) {
+		return false
+	}
+
 	// (5) Unmapped tool. Fail CLOSED: a tool registered without a
 	// mcpToolScopes entry is refused rather than defaulted to
 	// authenticated-only.

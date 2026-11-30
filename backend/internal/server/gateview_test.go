@@ -5290,6 +5290,65 @@ func assertFenced(t *testing.T, p *pgRouteSeam, base fenceBaseline) {
 	}
 }
 
+// TestShipPullRequest_RequiredPass_RetryReentryReconcilesIssueReference (II2,
+// #5381) follows retry_reentry: the resumed upload of a stage retry takes the
+// re-entry arm, and only that arm's guard call can append. The first upload's
+// head ref is foreign, so its create-path call writes pr_not_run_branch and edits
+// nothing; the ref is corrected only before the resumed upload (CF3).
+func auditRowsOf(au *auditFake, category string) []audit.ChainAppendParams {
+	au.mu.Lock()
+	defer au.mu.Unlock()
+	var out []audit.ChainAppendParams
+	for _, e := range au.appended {
+		if e.Category == category {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func TestShipPullRequest_RequiredPass_RetryReentryReconcilesIssueReference(t *testing.T) {
+	started := make(chan struct{})
+	p := newRequiredPassSeam(t, blockStep(started))
+	// The carrier's failure report failed the run, and the seam's retry resets
+	// only the stage; a real stage retry revives the run, so the guard's run
+	// liveness check (UU6) would otherwise refuse every append here.
+	p.rr.mu.Lock()
+	p.rr.runs[p.runRow.ID].State = run.StateRunning
+	p.rr.mu.Unlock()
+	p.closes.setPRHead("", stubNoReferenceBody)
+	u1 := p.postAsync(t.Context(), p.u1(t))
+	waitFor(t, started, "setup: U1's reviewer")
+	p.s.reviewers.closeAndCancel()
+	assertInterrupted(t, awaitResponse(t, u1, "U1"), http.StatusServiceUnavailable)
+	if n, _ := p.closes.edits(); n != 0 {
+		t.Fatalf("setup: the first upload edited the PR body %d time(s); the re-entry call would not be isolated", n)
+	}
+	if rows := auditRowsOf(p.au, categoryIssueReferenceSkipped); len(rows) != 1 || !strings.Contains(string(rows[0].Payload), shipSkipPRNotRunBranch) {
+		t.Fatalf("setup: skipped rows = %d, want the first upload's one pr_not_run_branch row", len(rows))
+	}
+	p.nextProcess(approveStep)
+	p.retry()
+	p.closes.setPRHead(runBranchLiteral(p.runRow.ID, p.stage.ID), stubNoReferenceBody)
+	if w := p.post(t, p.u1(t)); w.Code != http.StatusOK && w.Code != http.StatusCreated {
+		t.Fatalf("resumed upload = %d:\n%s", w.Code, w.Body.String())
+	}
+	if n := p.rev.calls.Load(); n != 1 {
+		t.Errorf("reviewer calls = %d, want the new attempt's one", n)
+	}
+	p.assertAdvancedOnce(t)
+	n, body := p.closes.edits()
+	if n != 1 || !strings.HasSuffix(body, "Closes #7\n") {
+		t.Errorf("body edits = %d (last %q), want exactly one ending `Closes #7`", n, body)
+	}
+	if n := countAuditCategory(p.au, categoryIssueReferenceAppended); n != 1 {
+		t.Errorf("issue_reference_appended rows = %d, want 1", n)
+	}
+	if n := p.closeCalls(); n != 0 {
+		t.Errorf("PR closes = %d, want 0: a body edit is not a close", n)
+	}
+}
+
 // TestShipPullRequest_SupplementalTerminalFence_PG drives real handlers over real run
 // and audit stores. The old handler parks at entry to its terminal store call, after
 // its last read of the old attempt. At release the row is running, so FailStage or a
@@ -5334,7 +5393,12 @@ func TestShipPullRequest_SupplementalTerminalFence_PG(t *testing.T) {
 		// The forge close is the observable that must follow the failed edge.
 		var stateAtClose atomic.Pointer[run.StageState]
 		closeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodPatch {
+			// Only a state-closed PATCH is a close; the #5381 ship-time guard's
+			// body-only edit is not.
+			var patch struct {
+				State string `json:"state"`
+			}
+			if r.Method == http.MethodPatch && json.NewDecoder(r.Body).Decode(&patch) == nil && patch.State == "closed" {
 				if st, err := p.realRuns.GetStage(context.Background(), p.stageID); err == nil {
 					stateAtClose.Store(&st.State)
 				}

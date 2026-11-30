@@ -104,10 +104,10 @@ var completenessCloseVetoes = []struct {
 // backend/internal/delegationconfirm and flags every function that calls
 // isAgentSubject, operatorrole.IsTokenSubject or captainActorIsAgent, or that
 // reads a delegated refusal flag (ActorIsDelegated, refusedActorDelegated).
-// Each flagged function must appear in EXACTLY one place: the D2 entry's
+// Each flagged function must appear in EXACTLY one place: a D2 entry's
 // sites, one exclusion's sites, or completenessNonRefusing. Every listed site
 // must still be flagged. Every refuseNonHumanServerCheckClear call must pass a
-// verb in the D2 entry's verbs.
+// verb in the server_check_clear entry's verbs.
 //
 // COUNTERFACTUAL (hand-run, #5228): deleting exclusion (vii)'s seat sites
 // (server.authorizeSeatCaptainAct, server.handleAttachFirstOfficerSeat,
@@ -163,8 +163,10 @@ func TestHumanOnlyActions_CompletenessOverAgentRefusals(t *testing.T) {
 	}
 
 	where := map[string][]string{}
-	for _, site := range serverCheckClearAction.Sites {
-		where[site] = append(where[site], "D2 "+serverCheckClearAction.ID)
+	for _, a := range humanOnlyActions {
+		for _, site := range a.Sites {
+			where[site] = append(where[site], "D2 "+a.ID)
+		}
 	}
 	for _, ex := range humanOnlyExclusions {
 		for _, site := range ex.Sites {

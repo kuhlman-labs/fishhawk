@@ -673,6 +673,9 @@ var KnownCategories = map[string]struct{}{
 	"first_officer_action_refused":            {}, // E85.6 / #4148 (ADR-089 D2): a 403 served to a first-officer seat identity, written from writeError on the global chain (server/first_officer_identity.go) — INTERNAL, not an issue-comment surface
 	"first_officer_seat_attached":             {}, // E85.6 / #4148 (ADR-089 D1): the captain attached a first-officer seat (token id, scopes; never the plaintext) — INTERNAL, not an issue-comment surface
 	"first_officer_seat_retired":              {}, // E85.6 / #4148 (ADR-089 D2): a seat's tokens were revoked because its anchor is terminal/gone (server/first_officer_identity.go) or the captain detached it — INTERNAL, not an issue-comment surface
+	"watch_action_refused":                    {}, // E116.2 / #5711 (ADR-151 D1): a refusal served to a watch seat identity (the bearerAuth fence, resolveWatchSeat, or writeError's 403 hook incl. the /mcp tool gate), global chain (server/watch_seat_identity.go) — INTERNAL, not an issue-comment surface; WITHHELD from run-bound audit reads (it names the seat, repository and refused route) by an interim deny-list entry in server/reads.go's withholdScopeOverlapFromRunBound, owned by E89 #4537, that MUST migrate to ADR-106's per-category registry flag when that lands
+	"watch_seat_attached":                     {}, // E116.2 / #5711 (ADR-151 D1/D2): the sitting captain attached a watch seat (seat id, generation, token id, grant, spend cap, delay threshold, captain binding, unproven; never the plaintext), global chain (server/watch_seat.go) — INTERNAL, not an issue-comment surface; WITHHELD from run-bound audit reads (it names the grant and the token id) by the same interim withholdScopeOverlapFromRunBound deny-list entry
+	"watch_seat_retired":                      {}, // E116.2 / #5711 (ADR-151 D1): a watch seat retired (captain_assigned|captain_claimed|captain_relinquished|captain_changed|retired_by_human|attach_withdrawn) and its OWN token revoked, stating token_revoked (server/watch_seat_identity.go) — INTERNAL, not an issue-comment surface; global chain; payload {seat_id, generation, repository, seat_subject, reason, retired_by, token_id, token_revoked, note?, captain_event_sequence?} (note is a human's free-text retire reason, up to 1000 chars); WITHHELD from run-bound audit reads (the free-text note is an unquarantined channel into an agent) by the same interim withholdScopeOverlapFromRunBound deny-list entry
 	"fixup_no_changes":                        {},
 	"fixup_pushed":                            {},
 	"gate_isolation_recorded":                 {}, // E51.2 / #2135: which ADR-063 gate isolation path a stage's gates ran under, recorded at raw trace upload (server/gate_isolation.go) — INTERNAL, read by the gate view
@@ -772,6 +775,37 @@ var KnownCategories = map[string]struct{}{
 	"plan_violates_budget":                    {},
 	"plan_violates_periodic_budget":           {},
 	"plan_violates_scope_cap":                 {},
+	// #5392 added plan_decomposition_with_split_proposal, the refusal of a plan
+	// carrying BOTH a decomposition and a split_proposal (the two are mutually
+	// exclusive): at plan UPLOAD, where handleShipPlan refuses it before storing
+	// it (server/plan.go, channel plan_upload, which also carries
+	// retry_scheduled, the actual outcome of the shared #646 schema-retry
+	// budget), or at plan approval for a plan stored before the rule (channel
+	// api or issue_comment). Actor system, INTERNAL: no Notifier method and no
+	// activityCategories entry. Payload {stage_id, sub_plan_count,
+	// split_phase_count, channel}, channel a closed set {plan_upload, api,
+	// issue_comment}. It is run-bound READABLE under ADR-106: the payload names
+	// only this run's own stage id, two counts, a closed-set channel token and
+	// a bool, with no cross-run identifier. This comment is an INTERIM
+	// registration under ADR-106's existing audit-category mechanism, not
+	// ADR-106 registry option B; it takes the mandatory run-bound flag when
+	// #4599 / E89 #4537 lands.
+	"plan_decomposition_with_split_proposal": {},
+	// #5392 (HH6) added plan_advisory_sweep_skipped, the note a plan-gate
+	// advisory sweep (scope_precheck, surface_sweep, test_sweep or
+	// scope_regression) appends when it skipped because plan.Parse failed. The
+	// sweep stays fail-open and writes NO row of its own category, so an absent
+	// plan_scope_precheck / plan_surface_sweep / plan_test_sweep /
+	// plan_scope_regression row still means "never checked". Actor system,
+	// INTERNAL: no Notifier method and no activityCategories entry. Payload
+	// {sweep, skipped: "parse_error", error}, sweep a closed set of those four
+	// tokens and error this run's own plan.Parse error (truncated). It is
+	// run-bound READABLE under ADR-106: the payload names only this run's own
+	// closed-set sweep token and its own parse error, with no cross-run
+	// identifier. This comment is an INTERIM registration under ADR-106's
+	// existing audit-category mechanism, not ADR-106 registry option B; it takes
+	// the mandatory run-bound flag when #4599 / E89 #4537 lands.
+	"plan_advisory_sweep_skipped":             {},
 	"policy_evaluated":                        {},
 	"post_merge_observed":                     {},
 	"pr_approved_on_github":                   {},
@@ -890,6 +924,21 @@ var KnownCategories = map[string]struct{}{
 	// the issue, and is its dedup key (server/partial_delivery_merge.go).
 	"partial_delivery_closing_reference_neutralized": {},
 	"partial_delivery_remaining_scope_posted":        {},
+
+	// #5381: the ship-time issue-reference guard
+	// (server/partial_delivery_pr.go reconcileShipIssueReference), system actor,
+	// on the shipped implement stage. Both are INTERNAL: not issue-comment
+	// activity lines (no notifyOperatorVisible, not in activityCategories).
+	// appended {issue_number, pr_number, reference: closes|refs}: the guard
+	// appended the reference to the live PR body after the edit succeeded.
+	// skipped {issue_number, pr_number, reason[, cause]}, reason one of
+	// plan_unreadable, pr_not_run_branch, unclosed_fence, append_not_allowed.
+	// Both are intended to be readable by the run's own run-bound subject under
+	// ADR-106: each payload names only this run's issue and the PR number this
+	// run's own ship reported, never a foreign head ref. They take the ADR-106
+	// per-category registry flag when E89 #4537 lands.
+	"issue_reference_appended": {},
+	"issue_reference_skipped":  {},
 
 	// E87.2 / #4293 (ADR-096 D1/D2/D5, ADR-098 D3): merge-candidate verdict
 	// transfer across a clean base advance (server/merge_candidate_transfer.go).

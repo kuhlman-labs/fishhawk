@@ -452,7 +452,8 @@ func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
 	// NOT a wholesale switch to plan.Parse: the over-cap gate below decodes
 	// with json.Unmarshal so the semanticCheck over_cap ⇒ split_proposal
 	// coupling cannot pre-empt the count-derived reject, and that reasoning
-	// stands — this is the ONE semantic rule enforced directly here.
+	// stands — this and the #5392 decomposition / split_proposal exclusivity
+	// guard below are the only semantic rules enforced directly here.
 	//
 	// Placement: after Validate/coercion (so the post-coercion body is
 	// checked) and BEFORE contentHash/GetByHash/ArtifactRepo.Create and every
@@ -471,6 +472,31 @@ func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
 	// over-cap gate's documented fail-open.
 	if err := plan.CheckAcceptanceSurface(body); err != nil {
 		s.refusePlanInvalid(w, r, runID, stageID, err)
+		return
+	}
+
+	// Ship-path decomposition / split_proposal exclusivity guard (#5392 PP1).
+	// A plan carrying BOTH is refused 422 plan_decomposition_with_split_proposal
+	// here, so it is never stored. The rule also lives in plan.Parse
+	// (semanticCheck), but a parse-only rule never blocked a GATELESS stage:
+	// dispatchPlanReviews records plan_review_failed and returns unblocked, and
+	// advancePlanStageTerminal settles a RequiresApproval=false stage to
+	// succeeded and fires Orchestrator.Advance, so the parent implement
+	// dispatched whole (fanoutIfDecomposed skips a split_proposal plan's
+	// fan-out). So the guard is UNCONDITIONAL: it does not depend on
+	// RequiresApproval, reviewer config or a reviewer backend.
+	//
+	// Placement mirrors the acceptance_surface guard above: after
+	// Validate/coercion and BEFORE contentHash/GetByHash/ArtifactRepo.Create, so
+	// a refused plan leaves no artifact, no plan_generated row and no sweep
+	// rows, and a byte-identical re-upload of a pre-rule artifact is refused
+	// rather than served from the hash cache. This Create is the sole
+	// serving-path KindPlan writer (the dev-only fixture seeder is the one
+	// exclusion), pinned by TestPlanArtifactCreate_SoleWriterIsGuarded, which is
+	// what makes the orchestrator's #5222 fan-out guard a backstop for plans
+	// stored before this rule only.
+	if err := plan.CheckDecompositionSplitExclusive(body); err != nil {
+		s.refusePlanDecompositionSplit(w, r, runID, stageID, body, err)
 		return
 	}
 
@@ -1137,6 +1163,108 @@ func (s *Server) refusePlanInvalid(w http.ResponseWriter, r *http.Request, runID
 	s.writeError(w, r, http.StatusBadRequest, "plan_invalid",
 		"plan does not validate against standard_v1",
 		map[string]any{"error": reportErr.Error()})
+}
+
+// refusePlanDecompositionSplit is handleShipPlan's refusal tail for a plan
+// carrying BOTH a decomposition and a split_proposal (#5392 PP1(a)). guardErr
+// is plan.CheckDecompositionSplitExclusive's error.
+//
+// A guardErr that is NOT a *plan.SemanticError is the guard's decode failure,
+// which cannot happen on schema-valid bytes; it FAILS CLOSED through
+// refusePlanInvalid (400 plan_invalid), exactly like the acceptance_surface
+// guard.
+//
+// For the carries-both SemanticError, in order:
+//  1. trySchemaRetry FIRST (#5392 QQ2): the refusal shares the #646 bounded
+//     schema-retry budget, so a planner that produced the pairing gets one
+//     in-run re-plan with the exclusivity message fed back as the
+//     plan_schema_retry validation_error (read back by
+//     loadPriorSchemaValidationError).
+//  2. Append a chained plan_decomposition_with_split_proposal row {stage_id,
+//     sub_plan_count, split_phase_count, channel: plan_upload,
+//     retry_scheduled}, retry_scheduled carrying step 1's ACTUAL outcome. An
+//     append failure is WARN-logged and the refusal still stands.
+//  3. On a granted retry, 422 with retry_scheduled: true. Otherwise fail the
+//     stage category-B, advance the run, and 422 without retry_scheduled.
+func (s *Server) refusePlanDecompositionSplit(w http.ResponseWriter, r *http.Request, runID, stageID uuid.UUID, body []byte, guardErr error) {
+	var semErr *plan.SemanticError
+	if !errors.As(guardErr, &semErr) {
+		s.refusePlanInvalid(w, r, runID, stageID, guardErr)
+		return
+	}
+
+	// Best-effort counts for the audit row and the response details. The
+	// guard decoded these same bytes successfully, so this decode does too.
+	var counts struct {
+		Decomposition *struct {
+			SubPlans []json.RawMessage `json:"sub_plans"`
+		} `json:"decomposition"`
+		SplitProposal *struct {
+			Phases []json.RawMessage `json:"phases"`
+		} `json:"split_proposal"`
+	}
+	_ = json.Unmarshal(body, &counts)
+	subPlans, phases := 0, 0
+	if counts.Decomposition != nil {
+		subPlans = len(counts.Decomposition.SubPlans)
+	}
+	if counts.SplitProposal != nil {
+		phases = len(counts.SplitProposal.Phases)
+	}
+
+	retryScheduled := s.trySchemaRetry(r, runID, stageID, guardErr)
+
+	rowPayload, _ := json.Marshal(map[string]any{
+		"stage_id":          stageID.String(),
+		"sub_plan_count":    subPlans,
+		"split_phase_count": phases,
+		"channel":           "plan_upload",
+		"retry_scheduled":   retryScheduled,
+	})
+	systemKind := audit.ActorKind("system")
+	if _, aerr := s.cfg.AuditRepo.AppendChained(r.Context(), audit.ChainAppendParams{
+		RunID:     runID,
+		StageID:   &stageID,
+		Timestamp: time.Now().UTC(),
+		Category:  planDecompositionWithSplitProposalCode,
+		ActorKind: &systemKind,
+		Payload:   rowPayload,
+	}); aerr != nil {
+		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
+			"plan upload: append plan_decomposition_with_split_proposal entry failed; refusal stands",
+			slog.String("run_id", runID.String()),
+			slog.String("stage_id", stageID.String()),
+			slog.String("error", aerr.Error()))
+	}
+
+	const msg = "plan carries both a decomposition and a split_proposal, which are mutually exclusive (#5392); " +
+		"re-plan with exactly one of the two"
+	details := map[string]any{
+		"stage_id":          stageID.String(),
+		"sub_plan_count":    subPlans,
+		"split_phase_count": phases,
+		"error":             guardErr.Error(),
+	}
+	if retryScheduled {
+		details["retry_scheduled"] = true
+		s.writeError(w, r, http.StatusUnprocessableEntity, planDecompositionWithSplitProposalCode,
+			msg+"; a bounded in-run re-plan was scheduled", details)
+		return
+	}
+
+	// Budget exhausted or unavailable: the terminal fail-B path, the same
+	// shape refusePlanInvalid takes. Best-effort: a transition error logs but
+	// does not change the response.
+	if _, ferr := run.FailStage(r.Context(), s.cfg.RunRepo, stageID, run.FailureB,
+		planDecompositionWithSplitProposalCode+": "+guardErr.Error()); ferr != nil {
+		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
+			"plan upload: transition to failed-B after decomposition/split_proposal refusal failed",
+			slog.String("run_id", runID.String()),
+			slog.String("stage_id", stageID.String()),
+			slog.String("error", ferr.Error()))
+	}
+	s.advanceAfterFailure(r, runID, stageID)
+	s.writeError(w, r, http.StatusUnprocessableEntity, planDecompositionWithSplitProposalCode, msg, details)
 }
 
 // trySchemaRetry attempts a bounded in-run re-dispatch of a plan stage
@@ -2085,6 +2213,10 @@ func (s *Server) planBudgetEvidence(ctx context.Context, runRow *run.Run, parsed
 		// (#1029): any non-nil decomposition satisfies the over-budget
 		// branch, so the rendered verdict must agree by construction.
 		Decomposed: parsedPlan.Decomposition != nil,
+		// #5392 QQ5: the orchestrator's fanoutIfDecomposed predicate, so an
+		// over-budget split plan's verdict line names --override-budget as
+		// the only remedy and never suggests adding a decomposition.
+		CarriesSplitProposal: parsedPlan.SplitProposal != nil && len(parsedPlan.SplitProposal.Phases) > 0,
 	}
 	if parsedPlan.Decomposition != nil {
 		for _, sp := range parsedPlan.Decomposition.SubPlans {

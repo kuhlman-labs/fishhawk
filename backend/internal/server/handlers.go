@@ -191,6 +191,10 @@ func (s *Server) registerRoutes(mux routeRegistrar) {
 	mux.HandleFunc("POST /v0/first-officer-seats", s.handleAttachFirstOfficerSeat)
 	mux.HandleFunc("GET /v0/first-officer-seats", s.handleGetFirstOfficerSeat)
 	mux.HandleFunc("POST /v0/first-officer-seats/retire", s.handleRetireFirstOfficerSeat)
+	// Officer-of-the-watch seat (ADR-151 D1/D2, E116.2 / #5711): watch_seat.go.
+	mux.HandleFunc("POST /v0/watch-seats", s.handleAttachWatchSeat)
+	mux.HandleFunc("GET /v0/watch-seats", s.handleGetWatchSeat)
+	mux.HandleFunc("POST /v0/watch-seats/retire", s.handleRetireWatchSeat)
 	// Handover brief (E76.4 / #3767): composed on demand from the digest,
 	// captain record, campaign/run reads and the cached-spec delegation view;
 	// never writes.
@@ -273,6 +277,10 @@ func (s *Server) registerRoutes(mux routeRegistrar) {
 	// the repo-visibility point-read DENY inside the handler
 	// (merge_queue_read.go).
 	mux.HandleFunc("GET /v0/repos/{owner}/{name}/merge-queue", s.handleGetMergeQueue)
+	// Watch status (ADR-151 D3, #5712): one side-effect-free read of the
+	// repository's campaigns, runs, holds, queue and stranded stages
+	// (watch_status.go).
+	mux.HandleFunc("GET /v0/repos/{owner}/{name}/watch-status", s.handleGetWatchStatus)
 	mux.HandleFunc("GET /v0/acceptance-triage/stats", s.handleGetAcceptanceTriageStats)
 	// Dev-only seeded-fixture surface (E72.2 / #3326): registered ONLY
 	// when a DevFixtures applier is configured, so a production server

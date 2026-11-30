@@ -1,10 +1,12 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"reflect"
 	"strings"
@@ -160,8 +162,26 @@ func newAutoDriveServer(t *testing.T) (*Server, *autoDriveRepo, *auditFake, *fak
 		ConcernRepo:  cr,
 		ApprovalRepo: newFakeApprovalRepo(),
 		Orchestrator: &orchestrator.Orchestrator{Runs: repo},
+		// #5392: the may_approve arm's exclusivity hold fails closed on a plan
+		// stage with no readable plan; see autoDriveGatedPlanArtifactRepo.
+		ArtifactRepo: autoDriveGatedPlanArtifactRepo(repo.GetStage),
 	})
 	return s, repo, au, cr
+}
+
+// autoDriveGatedPlanArtifactRepo is the auto-drive builders' artifact store
+// (#5392): a gatedPlanArtifactRepo that synthesizes the minimal plan ONLY for
+// a plan stage parked at awaiting_approval, the one stage an approval channel
+// classifies. Every other stage reads back exactly what was seeded, so a
+// fixture that walks the plan stage past its gate (a merge, fix-up or
+// counterfactual test, whose approved-plan read must find no plan) keeps its
+// premise.
+func autoDriveGatedPlanArtifactRepo(stageOf func(context.Context, uuid.UUID) (*run.Stage, error)) *gatedPlanArtifactRepo {
+	g := newGatedPlanArtifactRepo(stageOf)
+	g.withholdFor = func(_ context.Context, st *run.Stage) bool {
+		return st.State != run.StageStateAwaitingApproval
+	}
+	return g
 }
 
 // fakeMerger records GitHubMerger.MergePullRequest calls and can inject a
@@ -3991,6 +4011,13 @@ func TestAutoDriveRunGate_ArchitecturalDecision_WhitespaceDeclarationNotHeld(t *
 // only artifact is plan-kind with a NON-NIL SchemaVersion "standard_v2" and a
 // declared body, so the Kind and nil legs both pass it and only the
 // standard_v1 comparison keeps it from being read and declined.
+//
+// The architectural hold is called DIRECTLY (#5392): through AutoDriveRunGate
+// the later exclusivity hold now fails closed on a plan stage with no
+// standard_v1 plan, so the end-to-end pass declines exclusivity_unverifiable
+// whatever this leg does. Both halves are asserted: the architectural hold
+// does not hold, and the arm then declines on the exclusivity hold, with no
+// approval submitted.
 func TestAutoDriveRunGate_ArchitecturalDecision_NonStandardSchemaVersionNotHeld(t *testing.T) {
 	s, repo, au, arts, runID, stages := newArchitecturalDecisionServer(t)
 	planStage := stages[0]
@@ -4002,15 +4029,19 @@ func TestAutoDriveRunGate_ArchitecturalDecision_NonStandardSchemaVersionNotHeld(
 		t.Fatalf("seed plan artifact: %v", err)
 	}
 
+	if out, held := s.architecturalDecisionAutoDriveHold(context.Background(), planStage); held {
+		t.Fatalf("architectural hold = (%+v, held), want not held (a non-standard_v1 artifact is not read)", out)
+	}
+
 	out, err := s.AutoDriveRunGate(context.Background(), getRun(t, repo, runID), campaignOperatorIdentity(), nil, nil)
 	if err != nil {
 		t.Fatalf("AutoDriveRunGate: %v", err)
 	}
-	if !out.Acted || out.Action != delegation.ActionApprove || out.DecisionRequired {
-		t.Fatalf("outcome = %+v, want acted approve (a non-standard_v1 artifact is not read)", out)
+	if !out.DecisionRequired || out.DecisionState != autoDriveDecisionStateExclusivityUnverifiable || out.Acted {
+		t.Fatalf("outcome = %+v, want decision_required exclusivity_unverifiable (no standard_v1 plan, fail-closed)", out)
 	}
-	if n := countAudit(au, "approval_submitted"); n != 1 {
-		t.Errorf("approval_submitted entries = %d, want 1", n)
+	if n := countAudit(au, "approval_submitted"); n != 0 {
+		t.Errorf("approval_submitted entries = %d, want 0", n)
 	}
 }
 
@@ -4078,5 +4109,140 @@ func TestArchitecturalDecisionAutoDriveHold_NilStageNotHeld(t *testing.T) {
 	out, held := s.architecturalDecisionAutoDriveHold(context.Background(), nil)
 	if held || !reflect.DeepEqual(out, AutoDriveOutcome{}) {
 		t.Fatalf("hold(nil) = (%+v, %v), want (zero outcome, false)", out, held)
+	}
+}
+
+// --- #5392: may_approve hold on a plan carrying decomposition + split_proposal ---
+
+// exclusivityBothPlanJSON is the #5392 shape (an identical two-entry
+// decomposition and split_proposal) as plan artifact content.
+func exclusivityBothPlanJSON(t *testing.T) []byte {
+	t.Helper()
+	raw, err := json.Marshal(exclusivityBothPlan(10, []plan.ScopeFile{{Path: "README.md", Operation: "modify"}}))
+	if err != nil {
+		t.Fatalf("marshal plan: %v", err)
+	}
+	return raw
+}
+
+// assertExclusivityDecline asserts the #5392 may_approve decline with the
+// exact decision state: decision_required on the approve arm, never
+// plan_-prefixed (PP4), no action, no approval row, no approval_submitted, no
+// plan_decomposition_with_split_proposal row (the hold appends nothing), and
+// the plan stage still parked at its gate.
+func assertExclusivityDecline(t *testing.T, s *Server, out AutoDriveOutcome, au *auditFake, planStage *run.Stage, wantState string) {
+	t.Helper()
+	if out.Acted || out.Paged || out.Reported {
+		t.Fatalf("outcome = %+v, want no action on a declined approve", out)
+	}
+	if !out.DecisionRequired || out.DecisionState != wantState || out.Action != delegation.ActionApprove {
+		t.Fatalf("outcome = %+v, want decision_required %s approve", out, wantState)
+	}
+	// PP4: drive_run.go maps any plan_-prefixed state to a
+	// fishhawk_approve_plan suggestion, which would tell the operator to
+	// approve the very plan this hold refused.
+	if strings.HasPrefix(out.DecisionState, "plan_") {
+		t.Errorf("DecisionState %q is plan_-prefixed; drive_run would suggest fishhawk_approve_plan", out.DecisionState)
+	}
+	if ar, ok := s.cfg.ApprovalRepo.(*fakeApprovalRepo); !ok {
+		t.Fatalf("ApprovalRepo = %T, want *fakeApprovalRepo", s.cfg.ApprovalRepo)
+	} else if len(ar.all) != 0 {
+		t.Errorf("approval rows = %d, want 0 (the decline submits nothing)", len(ar.all))
+	}
+	if n := countAudit(au, "approval_submitted"); n != 0 {
+		t.Errorf("approval_submitted entries = %d, want 0", n)
+	}
+	if n := countAudit(au, "plan_decomposition_with_split_proposal"); n != 0 {
+		t.Errorf("plan_decomposition_with_split_proposal entries = %d, want 0 (a polling driver must not append one per pass)", n)
+	}
+	if planStage.State != run.StageStateAwaitingApproval {
+		t.Errorf("plan stage = %q, want still awaiting_approval", planStage.State)
+	}
+}
+
+// TestAutoDriveRunGate_DecompositionWithSplitProposal_Declines is the #5392
+// auto-drive done-means: a clean dual plan approval over a plan carrying BOTH a
+// decomposition and a split_proposal is NOT auto-approved. The fixture's
+// delegation is met (TestAutoDriveRunGate_ArchitecturalDecision_ControlApproves
+// auto-approves the same fixture over a clean plan), so with the hold deleted
+// approveStageAs records a delegated approval and the stage advances.
+func TestAutoDriveRunGate_DecompositionWithSplitProposal_Declines(t *testing.T) {
+	s, repo, au, arts, runID, stages := newArchitecturalDecisionServer(t)
+	planStage := stages[0]
+	seedStandardPlanArtifact(t, arts, planStage.ID, exclusivityBothPlanJSON(t))
+
+	out, err := s.AutoDriveRunGate(context.Background(), getRun(t, repo, runID), campaignOperatorIdentity(), nil, nil)
+	if err != nil {
+		t.Fatalf("AutoDriveRunGate: %v", err)
+	}
+	assertExclusivityDecline(t, s, out, au, planStage, "exclusivity_refused")
+	if !strings.Contains(out.Note, "mutually exclusive") || !strings.Contains(out.Note, "exactly one") {
+		t.Errorf("Note = %q, want it to name the exclusivity and the re-plan remedy", out.Note)
+	}
+}
+
+// TestAutoDriveRunGate_DecompositionWithSplitProposal_ArtifactStoreUnconfigured_Declines
+// pins the fail-closed leg on this arm: with no artifact store the plan cannot
+// be verified, so the arm declines exclusivity_unverifiable. The architectural
+// hold passes an unwired store (its nil-store convention), so the exclusivity
+// hold is the only thing that declines here.
+func TestAutoDriveRunGate_DecompositionWithSplitProposal_ArtifactStoreUnconfigured_Declines(t *testing.T) {
+	s, repo, au, _, runID, stages := newArchitecturalDecisionServer(t)
+	s.cfg.ArtifactRepo = nil
+	planStage := stages[0]
+
+	out, err := s.AutoDriveRunGate(context.Background(), getRun(t, repo, runID), campaignOperatorIdentity(), nil, nil)
+	if err != nil {
+		t.Fatalf("AutoDriveRunGate: %v", err)
+	}
+	assertExclusivityDecline(t, s, out, au, planStage, "exclusivity_unverifiable")
+	if !strings.Contains(out.Note, "artifact_store_unconfigured") {
+		t.Errorf("Note = %q, want it to name artifact_store_unconfigured", out.Note)
+	}
+}
+
+// TestPlanExclusivityAutoDriveHold_WarnLogNamesRunStageState pins #5392 QQ8:
+// the HTTP auto-drive route appends no attribution row for a non-acting
+// outcome, so the hold WARN-logs the run, stage and decision state on every
+// refusal. A passing plan logs nothing and is not held.
+func TestPlanExclusivityAutoDriveHold_WarnLogNamesRunStageState(t *testing.T) {
+	s, _, _, arts, _, stages := newArchitecturalDecisionServer(t)
+	planStage := stages[0]
+	var buf bytes.Buffer
+	s.cfg.Logger = slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	seedStandardPlanArtifact(t, arts, planStage.ID, validPlanBytes(t))
+	if out, held := s.planExclusivityAutoDriveHold(context.Background(), planStage); held {
+		t.Fatalf("hold over a clean plan = (%+v, held), want not held", out)
+	}
+	if strings.Contains(buf.String(), "plan exclusivity") {
+		t.Errorf("a passing plan logged a refusal: %s", buf.String())
+	}
+
+	seedStandardPlanArtifact(t, arts, planStage.ID, exclusivityBothPlanJSON(t))
+	out, held := s.planExclusivityAutoDriveHold(context.Background(), planStage)
+	if !held || out.DecisionState != autoDriveDecisionStateExclusivityRefused {
+		t.Fatalf("hold = (%+v, %v), want held exclusivity_refused", out, held)
+	}
+	logged := buf.String()
+	for _, want := range []string{
+		"level=WARN", "plan exclusivity check refused",
+		"run_id=" + planStage.RunID.String(), "stage_id=" + planStage.ID.String(),
+		"decision_state=exclusivity_refused", "reason=carries_both",
+	} {
+		if !strings.Contains(logged, want) {
+			t.Errorf("log %q missing %q", logged, want)
+		}
+	}
+}
+
+// TestPlanExclusivityAutoDriveHold_ImplementGateNotHeld: the hold is plan-gate
+// only; an implement gate (whose plan already passed its own plan gate) is not
+// held, even with no artifact store.
+func TestPlanExclusivityAutoDriveHold_ImplementGateNotHeld(t *testing.T) {
+	s, _, _, _, _, stages := newArchitecturalDecisionServer(t)
+	s.cfg.ArtifactRepo = nil
+	if out, held := s.planExclusivityAutoDriveHold(context.Background(), stages[1]); held {
+		t.Fatalf("hold over an implement gate = (%+v, held), want not held", out)
 	}
 }

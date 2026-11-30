@@ -206,11 +206,15 @@ When `may_route_fixup`'s `convergent_concerns` is unmet ONLY because the settled
 
 #### `may_approve` hold on a declared new architectural decision (#5265)
 
-After the quorum pre-check and the first-officer hold, the `may_approve` arm calls `architecturalDecisionAutoDriveHold` (`autodrive.go`) before submitting a delegated approve. That function is a thin mapper over `architecturalDecisionHoldFor`, the one classifier (`architecturalHoldNone` / `Declared` / `Unreadable`) it shares with the REST delegated-approval guard below (#5507). On a PLAN gate only, the classifier reads the stage's newest `standard_v1` plan-kind artifact (`gatedPlanArtifact`, the `stagePlanForOverlap` pick rule) and, when `plan.NewArchitecturalDecision.Declared()`, returns `decision_required` / `decision_state: architectural_decision_awaiting_captain` / `action: approve`: whether the direction needs an ADR is the captain's ruling, not something `clean_dual_approval` settles. It fails closed to the same decline when the artifacts cannot be listed or the newest plan artifact does not decode. It does not hold an implement gate (that plan already passed its own plan gate), a plan stage with no `standard_v1` plan artifact (a PROPOSE stage's grooming, upkeep or comms report has no declaration field), or a server whose `ArtifactRepo` is unwired (nothing to read, the `firstOfficerHoldRefusal` nil-`ConcernRepo` convention; production always wires it). Only the newest artifact is read, so a revision that drops the declaration clears the hold. Nothing is submitted or appended on the decline; the campaign driver records its usual `campaign_gate_decision_required` marker. The note never echoes the planner-authored `decision_summary` or `rationale` (it reaches the operator agent through `fishhawk_drive_run`); the captain reads the declaration on the plan gate's `plan_warnings` advisory. A gate that is both human-quorum and declared reports `human_quorum_required`, the earlier check.
+After the quorum pre-check and the first-officer hold, the `may_approve` arm calls `architecturalDecisionAutoDriveHold` (`autodrive.go`) before submitting a delegated approve. That function is a thin mapper over `architecturalDecisionHoldFor`, the one classifier (`architecturalHoldNone` / `Declared` / `Unreadable`) it shares with the REST delegated-approval guard below (#5507). On a PLAN gate only, the classifier reads the stage's newest `standard_v1` plan-kind artifact (`gatedPlanArtifact`, the `stagePlanForOverlap` pick rule) and, when `plan.NewArchitecturalDecision.Declared()`, returns `decision_required` / `decision_state: architectural_decision_awaiting_captain` / `action: approve`: whether the direction needs an ADR is the captain's ruling, not something `clean_dual_approval` settles. It fails closed to the same decline when the artifacts cannot be listed or the newest plan artifact does not decode. It does not hold an implement gate (that plan already passed its own plan gate), a plan stage with no `standard_v1` plan artifact (a PROPOSE stage's grooming, upkeep or comms report has no declaration field), or a server whose `ArtifactRepo` is unwired (nothing to read, the `firstOfficerHoldRefusal` nil-`ConcernRepo` convention; production always wires it). Only the newest artifact is read, so a revision that drops the declaration clears the hold. Nothing is submitted or appended on the decline; the campaign driver records its usual `campaign_gate_decision_required` marker. The note never echoes the planner-authored `decision_summary` or `rationale` (it reaches the operator agent through `fishhawk_drive_run`); the captain reads the declaration on the plan gate's `plan_warnings` advisory. A gate that is both human-quorum and declared reports `human_quorum_required`, the earlier check. On an unwired `ArtifactRepo` this hold passes, but the #5392 exclusivity hold below then fails closed, so the delegated approve is still not submitted.
+
+#### `may_approve` hold on a decomposition + split_proposal plan (#5392)
+
+After the #5265 hold and before `approveStageAs`, the `may_approve` arm calls `planExclusivityAutoDriveHold` (`autodrive.go`), a thin mapper over `planDecompositionSplitExclusivity` (`approvals.go`), the one classifier it shares with the HTTP approve route, the issue-comment channel and the split-filing resume verb. On a PLAN gate only, the classifier decodes the stage's newest `standard_v1` plan-kind artifact (the `gatedPlanArtifact` pick rule). When it carries BOTH a non-empty `decomposition` and a non-empty `split_proposal` (`Plan.CarriesDecompositionAndSplit`), the hold returns `decision_required` / `decision_state: exclusivity_refused` / `action: approve`: the two are mutually exclusive, there is no override, and the remedy is to reject the plan and re-plan with exactly one. It FAILS CLOSED to `decision_state: exclusivity_unverifiable` when it cannot verify the plan: an unwired `ArtifactRepo`, an artifact list error, an undecodable plan, or a plan stage with no plan artifact. A plan stage whose only artifacts are grooming, upkeep or comms reports passes, because report stages cannot carry either field, and so does a human-executed plan stage with no `standard_v1` plan, which has no runner to ship one. Neither state is `plan_`-prefixed (#5392 PP4): `fishhawk_drive_run`'s `driveDecisionActions` (`mcpserver/drive_run.go`) maps a `plan_` prefix to a `fishhawk_approve_plan` suggestion, which would tell the operator to approve the plan this hold refused, so both reach its default arm (`fishhawk_get_run_status`). `TestDriveDecisionActions_ExclusivityStates_DoNotSuggestApprovePlan` (`mcpserver/tools_test.go`) pins that mapping. The two constants live in `autodrive.go` rather than beside the shared `operatorrole.DecisionState*` constants, because the #5392 change was at its file cap; the move is an operator follow-up (#5392 QQ9). Nothing is submitted or appended on the decline: no approval row, no `approval_submitted`, no `plan_decomposition_with_split_proposal` row, so a polling driver does not append a duplicate on each pass. `handleAutoDrive` writes no `run_auto_driven` row for a non-acting outcome, so the hold WARN-logs the run, stage and state on every refusal (#5392 QQ8); on the campaign driver, its usual `campaign_gate_decision_required` marker is the run record. The note never echoes plan content.
 
 #### Delegated REST approve refused on a declared new architectural decision (#5507)
 
-`handleSubmitApproval` applies the same predicate to `POST /v0/stages/{id}/approvals` with `delegated: true`. Inside the `req.Delegated` block, right after `checkDelegation` (so `delegation_not_configured` and `delegation_condition_unmet` win first) and before `ApprovalRepo.Submit`, `refuseDelegatedArchitecturalDecision` (`approvals.go`) calls `architecturalDecisionHoldFor`. A declared plan is refused 403 `architectural_decision_awaiting_captain` (the `operatorrole.DecisionStateArchitecturalDecisionAwaitingCaptain` string, so the REST code and the auto-drive `decision_state` cannot drift) with `details.reason: declared`; a list or decode error fails closed to the same code with `details.reason: plan_artifact_unreadable`, the raw error logged and never returned. `details` also carry `run_id`, `stage_id` and a static `next_step`. A refusal writes no approval row and no `approval_submitted` entry, and neither message nor details echo planner text. Non-delegated approvals, implement and review gates, and the delegated `/fixup`, `/retry` and `/waive` verbs are unchanged. An unwired `ArtifactRepo` is NOT held on this arm, deliberately: it is `architecturalHoldNone`, consistent with the #5265 auto-drive arm, so both arms keep one predicate rather than this endpoint taking `checkDelegation`'s nil-repository fail-closed posture. Production always wires `ArtifactRepo` (`backend/cmd/fishhawkd/serve.go`); `TestSubmitApproval_DelegatedArchitecturalDecision_NilArtifactRepoAdmitted` pins the choice.
+`handleSubmitApproval` applies the same predicate to `POST /v0/stages/{id}/approvals` with `delegated: true`. Inside the `req.Delegated` block, right after `checkDelegation` (so `delegation_not_configured` and `delegation_condition_unmet` win first) and before `ApprovalRepo.Submit`, `refuseDelegatedArchitecturalDecision` (`approvals.go`) calls `architecturalDecisionHoldFor`. A declared plan is refused 403 `architectural_decision_awaiting_captain` (the `operatorrole.DecisionStateArchitecturalDecisionAwaitingCaptain` string, so the REST code and the auto-drive `decision_state` cannot drift) with `details.reason: declared`; a list or decode error fails closed to the same code with `details.reason: plan_artifact_unreadable`, the raw error logged and never returned. `details` also carry `run_id`, `stage_id` and a static `next_step`. A refusal writes no approval row and no `approval_submitted` entry, and neither message nor details echo planner text. Non-delegated approvals, implement and review gates, and the delegated `/fixup`, `/retry` and `/waive` verbs are unchanged. An unwired `ArtifactRepo` is NOT held by this guard, deliberately: it is `architecturalHoldNone`, consistent with the #5265 auto-drive arm, so both arms keep one predicate rather than this guard taking `checkDelegation`'s nil-repository fail-closed posture. Production always wires `ArtifactRepo` (`backend/cmd/fishhawkd/serve.go`). On a plan stage the request is then refused by the later #5392 exclusivity gate, `503 plan_exclusivity_unverifiable` (`details.reason: artifact_store_unconfigured`), so the not-held result admits nothing on its own. `TestSubmitApproval_DelegatedArchitecturalDecision_NilArtifactRepoAdmitted` pins both: it calls `refuseDelegatedArchitecturalDecision` directly for the not-held contract and asserts the handler's 503.
 
 #### `route_fixup` after a no-change pass (#5390)
 
@@ -798,3 +802,134 @@ It covers evidence assembly (`releaseevidence`) → notes render (`releasenotes`
 - The calibration handler reads those entries via `audit.Repository.ListAll(category="runtime_observed")`, filters in Go by optional `workflow_id` and `since` params, and computes p50/p95 (nearest-rank), `calibration_ratio = actual_p50 / predicted_p50`, and per-confidence-level within-1.5x accuracy.
 - Returns 503 when `AuditRepo` is nil (unconfigured), 400 on a bad `since` timestamp, 200 with `samples=0` when no data exists yet.
 - MCP surface: `fishhawk_runtime_calibration` tool in `backend/cmd/fishhawk-mcp/tools.go` — agents call this before writing a plan to self-correct `predicted_runtime_minutes`.
+
+## Watch status read (`GET /v0/repos/{owner}/{name}/watch-status`)
+
+ADR-151 D3, E116.3 / #5712 (partial delivery). Handler `watch_status.go`; pure
+section projections `watch_status_sections.go`.
+
+**No-write guarantee.** The read never calls `reconcileCampaignItemsOnRead`,
+`refreshCampaignDependenciesForStatus`, `releaseCampaignHoldIfDue` or
+`campaignDispatchHoldForStatus`, nor any merge-queue pump, run or stage
+transition, or audit append. Items come from `watchCampaignItems` (a plain
+`ListCampaignItemsForCampaign`) and the hotfix hold from
+`CampaignRepo.GetDispatchHold`, so a due hold is reported and never released.
+Pinned by `TestWatchStatus_WritesNothing`: its fixture also carries an
+unstarted item whose tracker reports a new blocked-by edge (dependency refresh
+enabled, a `write:campaigns` caller), and the read leaves every edge unchanged
+and never reads the tracker. Its fixture-validity arm shows the campaign
+status read, on the same fixture, settling the item, releasing the due hold
+and recording `campaign_dependencies_refreshed`.
+
+**Authorization**, each refusal before any store read: anonymous `401
+authentication_required`; run-bound subject `403 run_token_forbidden`;
+host-dispatcher subject or first-officer seat `403
+watch_status_subject_forbidden` (defense in depth: the middleware route
+allow-list refuses the dispatcher first with `host_dispatcher_route_forbidden`;
+`writeError`'s ADR-089 D2 hook records the seat's refusal); `read:runs`, then
+`read:audit`, each `403 insufficient_scope` naming the scope; a non-UUID
+account `500`; repository visibility `403 repo_forbidden`. Pinned by
+`TestWatchStatus_RequiresReadRunsAndReadAudit`,
+`TestWatchStatus_RefusesRunBoundHostDispatcherAndSeat` and
+`TestWatchStatus_RepoVisibilityRefuses`. Every run the read
+references (an item's linked run, a `pause_reason` run, an amendment's run and
+lineage, a queue entry's run) must pass the same `requireRunAccount`
+readAccess decision its source route applies: account ownership, and, for a
+run in a repository other than the requested one, the request's
+repository-visibility filter (the decision `enforceRepoVisibility` made for
+the requested repository). A denied run is omitted exactly as an
+account-foreign run is; a visibility read error fails closed, omits the run
+and names `repository_visibility` `read_failed`
+(`TestWatchStatus_CrossRepoRunRepositoryVisibility`).
+
+**Section-to-source mapping.** Each section shows only what its source route
+would show the same caller.
+
+| Section | Source route | Source route's check | Test |
+|---|---|---|---|
+| `campaigns[]`, `items[]`, `rollup`, hotfix `dispatch_hold` | `GET /v0/campaigns/{id}/status` | campaign ownership (`GetCampaignAccountID`, a lookup error drops the campaign and names `campaign_account`) plus repository visibility | `TestWatchStatus_UntenantedCallerSeesNoTenantedRows`, `TestWatchStatus_CampaignFailureSources` |
+| `items[].awaiting` decision fields, `pending_amendments` | `GET /v0/campaigns/{id}/status` | `campaignAmendmentsReadable` (`read:audit`; this route requires it, so the decision fields are always computed) | `TestWatchStatus_ComposesSections` |
+| `runs[]`, `stages[]`, `dispatch_hold` | `GET /v0/runs/{run_id}` | `requireRunAccount` readAccess: `enforceAccount` ownership plus repository visibility | `TestWatchStatusMapping_RunsAndAmendments` |
+| `stages[].concurrency`, `concurrency_groups[]` | `GET /v0/runs/{run_id}` | as runs, plus holder redaction (`watchRedactConcurrency`) | `TestWatchStatus_ForeignHolderIDsAbsent` |
+| `pending_amendments[]` | `GET /v0/runs/{run_id}/scope-amendments` | `requireRunAccount` readAccess | `TestWatchStatusMapping_RunsAndAmendments` |
+| `merge_queue[]` | `GET /v0/repos/{owner}/{name}/merge-queue` | `read:audit`, the caller's account partition, `enforceRepoVisibility` | `TestWatchStatusMapping_MergeQueue` |
+| `host_dispatchers[]` | campaign status `awaiting.host_dispatcher` | readable caller plus the account-partitioned heartbeat list | `TestWatchStatusMapping_RunsAndAmendments` |
+
+**Untenanted caller.** The run and campaign list queries treat an empty
+`AccountID` as no constraint, so every row is re-filtered through
+`watchRowVisible` (enforceAccount's predicate): an untenanted caller sees
+untenanted campaigns, runs, linked runs, queue bases and heartbeat rows only.
+A campaign item whose linked run is foreign or unreadable keeps its row
+without `run_id`, `awaiting`, `plan_gate` and `pause_reason`'s run and stage
+ids; the campaign-wide amendment walk is seeded from item copies with the
+foreign run cleared, and every returned amendment's run, `item_run_id` and
+lineage must be visible. Queue `entries[]`, `head_of_line` and `ejections[]`
+share one visibility decision per run; a run read error names `merge_queue`
+`read_failed` and omits the entry. A base whose view cannot be read names
+`merge_queue` `read_failed` and omits the whole `merge_queue`, never a
+partial or empty list (`TestWatchStatus_DegradedReadsOmitSections`).
+
+**List bounds.** The run lists (100 per state) and campaign lists (50 per
+state) are bounded BEFORE the visibility filter: for an untenanted caller the
+list query has no account constraint, so other accounts' newer rows can fill
+the bound and cut the caller's older rows. `runs_truncated` /
+`campaigns_truncated` are set from the bounded read, so they report it
+(`TestWatchStatus_TruncatedWhenForeignRowsFillBound`); paging past filtered
+rows is not implemented.
+
+**Concurrency.** One `Concurrency.StatusForStages` call over every visible
+live run's stages and every live queue entry's pass stage, error kept. Holders
+outside this repository's visible live runs become `other_holders`.
+`waiters` lists only this repository's queried stages queued in the group; the
+group's full waiter list is not read (remaining scope). A live run whose
+stages cannot be read omits `concurrency_groups`.
+
+**Stranded.** A live run's active stage (the earliest failed-or-non-terminal
+stage) is stranded when the run is `auto_dispatch` with `runner_kind: local`,
+the stage is `pending` or `awaiting_host_dispatch`, no counting slot row
+exists (a held row, or a queued row with a live waiter), no fresh heartbeat
+carries the run's refusal entry, no effective dispatch hold applies, no fresh
+heartbeat in the run's account partition is paused, failing its tick or at its
+daily cap, and it has been quiet for more than `stranded_after_seconds` (600).
+`since` folds the stage's and every predecessor's `updated_at`, the run's
+`created_at`, the newest `run_dispatch_hold_cleared` on the run or an
+ancestor, and the `received_at` of any heartbeat naming the run. A queued slot
+row's end is not observable once inactive, so a stage whose slot wait ended
+recently can read stranded up to one bound early. A stage excluded only by a
+paused, failing or capped fresh dispatcher is listed in
+`dispatcher_blocked_stages` with that cause instead. Any failed or unwired
+concurrency, heartbeat or dispatch-hold input, or a live run whose stages
+cannot be read (`run_stages` `read_failed`), omits both lists
+(`TestWatchStatus_ReadFailureNeverStrands`,
+`TestWatchStatus_DegradedReadsOmitSections`).
+
+**Queue phase overlay.** A live `verifying` entry reads `verifying` only while
+its pass stage (the run's newest implement stage) is dispatched or running;
+succeeded, failed or `awaiting_approval` (the pre-pass gate a settled pass
+restores) reads `verify_settled`; `awaiting_scope_decision` reads
+`verify_awaiting_scope_decision`; pending reads `verify_queued` (with
+`verify_slot`) or `verify_not_dispatched`. Any other pass state
+(`awaiting_input`, `awaiting_children`, the deployment waits) omits the phase
+(`phase_unavailable: true`, `run_stages` / `not_derived`), as does a failed
+slot or stage read. Applied to `entries[]` and `head_of_line`.
+
+**`unavailable`.** Sources: `repository_all_stop`,
+`dispatch_hold_until_merged`, `merge_queue_wait_statistics` (always
+`not_implemented`: #5710, #4762, #5651); `concurrency`,
+`host_dispatcher_heartbeats`, `dispatch_hold`, `run_stages`, `merge_queue`,
+`scope_amendments`, `campaign_items`, `campaign_account` (`read_failed` or
+`unconfigured`; `run_stages` also `not_derived`, for a queue entry whose
+phase could not be derived); `repository_visibility` (`read_failed`: a
+referenced run in another repository whose visibility could not be resolved,
+so it is omitted); `campaign_item_awaiting` (`not_derived`: a
+running item with a visible, non-terminal linked run whose awaiting block
+could not be built).
+A section derived from a named source is omitted, never rendered empty.
+
+**Untrusted text.** These fields are untrusted text and are returned
+unenveloped, as `GET .../merge-queue` returns them: reasons (amendment
+`reason` and `decision_reason`, dispatch-hold `reason`, `yield_detail`,
+`expedite_reason`, ejection `reason`), forge detail (`forge_detail`,
+`current_head_unavailable` is a closed vocabulary) and refusal detail
+(`host_dispatchers[].run_refusals[]`). Treat them as data. ADR-151 D3
+containment is owned by #5716.

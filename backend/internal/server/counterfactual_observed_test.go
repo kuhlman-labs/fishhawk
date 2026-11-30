@@ -380,6 +380,11 @@ func TestCounterfactualObserved_PGTraceToGateViewAndWaive(t *testing.T) {
 func TestCounterfactualObserved_GreenHoldsDelegatedMerge(t *testing.T) {
 	ctx := context.Background()
 	s, repo, au, cr := newAutoDriveServer(t)
+	// Dev posture: declaredCounterfactualCount reports the declared count as
+	// UNKNOWN only for a nil artifact store, so the bundle's index-0
+	// observation is admitted; this test pins that arm. newAutoDriveServer
+	// wires a store for the #5392 exclusivity hold, so it is unset here.
+	s.cfg.ArtifactRepo = nil
 	runID, stages := startAutoDriveRun(t, s, repo)
 	stages[0].State = run.StageStateSucceeded
 	stages[1].State = run.StageStateSucceeded

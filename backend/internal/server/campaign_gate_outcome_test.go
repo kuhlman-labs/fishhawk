@@ -77,6 +77,8 @@ func newCountingAutoDriveServer(t *testing.T) (*Server, *stagesReadCountingRepo,
 		ConcernRepo:  newFakeConcernRepo(),
 		ApprovalRepo: newFakeApprovalRepo(),
 		Orchestrator: &orchestrator.Orchestrator{Runs: repo},
+		// #5392: see newAutoDriveServer.
+		ArtifactRepo: autoDriveGatedPlanArtifactRepo(inner.GetStage),
 	})
 	return s, repo, au
 }

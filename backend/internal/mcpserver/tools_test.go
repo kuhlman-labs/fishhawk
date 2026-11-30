@@ -32,8 +32,10 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/approval"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/concern"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/orchestrator"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
@@ -3708,7 +3710,14 @@ func TestToolDescriptions_ConformToHouseStyle(t *testing.T) {
 	// ELIGIBILITY: write:approvals on a NON-run-bound credential
 	// (run_token_forbidden otherwise). It files only phases with no durable
 	// marker, from the run's own approved plan artifact. 88 -> 89.
-	const wantToolCount = 89
+	//
+	// ADR-151 D3 (E116.3 / #5712) adds exactly ONE tool —
+	// fishhawk_get_watch_status, the wrapper over GET
+	// /v0/repos/{owner}/{name}/watch-status. WHEN: watching a repository's
+	// campaigns, runs, holds, queue and stranded stages in one read.
+	// ELIGIBILITY: read:runs and read:audit on an operator token; run-bound,
+	// host-dispatcher and first-officer seat subjects are refused. 89 -> 90.
+	const wantToolCount = 90
 
 	if len(res.Tools) != wantToolCount {
 		t.Errorf("registered tool count = %d, want %d (a new tool must be added here with a when/eligibility-leading description)",
@@ -3750,6 +3759,19 @@ func TestToolDescriptions_ConformToHouseStyle(t *testing.T) {
 	}
 	if !sawGetMergeQueue {
 		t.Error("fishhawk_get_merge_queue is not in the registered tool list — the merge-queue read fishhawk_merge_run's status=queued names is unreachable")
+	}
+	// fishhawk_get_watch_status (#5712) must likewise be wire-visible: the
+	// 89 -> 90 bump alone would stay green if its registration were dropped
+	// and a DIFFERENT tool added in the same change.
+	var sawGetWatchStatus bool
+	for _, tool := range res.Tools {
+		if tool.Name == "fishhawk_get_watch_status" {
+			sawGetWatchStatus = true
+			break
+		}
+	}
+	if !sawGetWatchStatus {
+		t.Error("fishhawk_get_watch_status is not in the registered tool list — the ADR-151 D3 watch status read is unreachable")
 	}
 	// fishhawk_request_specialist_job / fishhawk_get_specialist_job (#4300)
 	// must likewise be wire-visible: the 77 -> 79 bump alone would stay green
@@ -20572,5 +20594,289 @@ func TestGetRunStatus_HostDispatchBlock(t *testing.T) {
 				t.Fatalf("wire host_dispatch.state = %q; want %q", got, tc.wantState)
 			}
 		})
+	}
+}
+
+// wireApprovePlanDescription returns the fishhawk_approve_plan description
+// exactly as an MCP client reads it from tools/list, whitespace-normalized
+// because the description hard-wraps mid-phrase.
+func wireApprovePlanDescription(t *testing.T) string {
+	t.Helper()
+	ctx := context.Background()
+	srv := mcp.NewServer(&mcp.Implementation{Name: "fishhawk", Version: "test"}, nil)
+	registerApprovePlan(srv, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	serverSession, err := srv.Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	defer func() { _ = serverSession.Close() }()
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer func() { _ = clientSession.Close() }()
+	res, err := clientSession.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	for _, tool := range res.Tools {
+		if tool.Name == "fishhawk_approve_plan" {
+			return strings.Join(strings.Fields(tool.Description), " ")
+		}
+	}
+	t.Fatalf("fishhawk_approve_plan not served")
+	return ""
+}
+
+// TestApprovePlanTool_DescriptionNamesSplitExclusivityCodes pins (#5392) that
+// the WIRE-VISIBLE fishhawk_approve_plan description names the two new approve
+// refusals: 422 plan_decomposition_with_split_proposal (no override, re-plan
+// with exactly one) and the fail-closed plan_exclusivity_unverifiable.
+// Counterfactual: deleting the "Decomposition / split_proposal exclusivity
+// gate" paragraph from the description → every phrase below vanishes → RED.
+func TestApprovePlanTool_DescriptionNamesSplitExclusivityCodes(t *testing.T) {
+	desc := wireApprovePlanDescription(t)
+	for _, want := range []string{
+		"422 plan_decomposition_with_split_proposal",
+		"no override",
+		"re-plan with exactly one of the two",
+		"plan_exclusivity_unverifiable",
+		"artifact_store_unconfigured",
+		"An over-budget split plan is cleared only by --override-budget, never by adding a decomposition",
+	} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("fishhawk_approve_plan description missing %q:\n%s", want, desc)
+		}
+	}
+}
+
+// TestDriveDecisionActions_ExclusivityStates_DoNotSuggestApprovePlan pins the
+// consumer side of the #5392 PP4 cross-package string contract: the auto-drive
+// may_approve arm's exclusivity hold hands back exclusivity_refused /
+// exclusivity_unverifiable, and drive_run's decision-action mapper must NOT
+// turn either into a fishhawk_approve_plan suggestion (the plan_ prefix arm),
+// which would tell the operator to approve the plan the hold refused. The
+// positive control proves the assertion can see the prefix arm: a plan_ state
+// DOES map to fishhawk_approve_plan.
+func TestDriveDecisionActions_ExclusivityStates_DoNotSuggestApprovePlan(t *testing.T) {
+	runID := uuid.New()
+	for _, state := range []string{"exclusivity_refused", "exclusivity_unverifiable"} {
+		na := driveDecisionActions(state, runID, "/work")
+		if na == nil || len(na.Actions) == 0 {
+			t.Fatalf("%s: no next actions: %+v", state, na)
+		}
+		for _, a := range na.Actions {
+			if a.Action == "fishhawk_approve_plan" {
+				t.Errorf("%s: suggests fishhawk_approve_plan; the exclusivity hold refused this plan", state)
+			}
+		}
+		if lead := na.Actions[0].Action; lead != "fishhawk_get_run_status" {
+			t.Errorf("%s: lead action = %q, want fishhawk_get_run_status", state, lead)
+		}
+	}
+	control := driveDecisionActions("plan_awaiting_approval", runID, "/work")
+	if control == nil || len(control.Actions) == 0 || control.Actions[0].Action != "fishhawk_approve_plan" {
+		t.Fatalf("positive control: plan_awaiting_approval = %+v, want a fishhawk_approve_plan lead (the prefix arm this test guards against)", control)
+	}
+}
+
+// exclusivityRealServerSpec delegates may_approve (clean_dual_approval) on a
+// plan stage with two advisory agent reviewers and no approvals block, so the
+// delegated approve passes the quorum pre-check and reaches the #5392 hold.
+const exclusivityRealServerSpec = `version: "0.5"
+workflows:
+  feature_change:
+    operator_agent:
+      may_approve: clean_dual_approval
+    stages:
+      - id: plan
+        type: plan
+        executor:
+          agent: claude-code
+        reviewers:
+          agent: 2
+          human: 1
+        produces:
+          - artifact: plan
+            schema: standard_v1
+      - id: implement
+        type: implement
+        executor:
+          agent: claude-code
+        produces:
+          - artifact: pull_request
+`
+
+// exclusivityBothPlanContent is a stored plan artifact carrying BOTH a
+// two-entry decomposition and a two-phase split_proposal (the #5392 shape),
+// seeded directly to stand for a plan stored before the upload refusal.
+func exclusivityBothPlanContent(t *testing.T) []byte {
+	t.Helper()
+	body := map[string]any{
+		"summary":                   "pre-rule plan carrying both shapes",
+		"predicted_runtime_minutes": 30,
+		"scope":                     map[string]any{"files": []map[string]any{{"path": "a.go", "operation": "modify"}, {"path": "b.go", "operation": "modify"}}},
+		"decomposition": map[string]any{"sub_plans": []map[string]any{
+			{"title": "slice a", "scope_hint": "a", "scope": map[string]any{"files": []map[string]any{{"path": "a.go", "operation": "modify"}}}},
+			{"title": "slice b", "scope_hint": "b", "scope": map[string]any{"files": []map[string]any{{"path": "b.go", "operation": "modify"}}}},
+		}},
+		"split_proposal": map[string]any{"phases": []map[string]any{
+			{"title": "phase a", "summary": "a", "scope": map[string]any{"files": []map[string]any{{"path": "a.go", "operation": "modify"}}}},
+			{"title": "phase b", "summary": "b", "depends_on": []int{0}, "scope": map[string]any{"files": []map[string]any{{"path": "b.go", "operation": "modify"}}}},
+		}},
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// TestDriveRun_CrossBoundary_RealServerExclusivityRefused (#5392 QQ3) drives
+// the new decline across every boundary: the REAL server's AutoDriveRunGate
+// (server.New over httptest and the Postgres repos, a clean dual plan review,
+// delegated may_approve) → handleAutoDrive's JSON → this package's client
+// decode (AutoDriveRunGate) → fishhawk_drive_run's decision_required stop.
+// drive_run's own apiClient sends its gate call to the real handler (the drive
+// fake serves only the surrounding reads and fails the test if its gate
+// handler is reached), so the drive half is one path, not a hand relay. It
+// asserts the outcome names exclusivity_refused, that drive_run never suggests
+// fishhawk_approve_plan for it, and that the server submitted no approval.
+// The server half of the wire shape is also pinned in-package by
+// server.TestAutoDriveHTTP_DecompositionWithSplitProposal_DecisionRequiredOnTheWire.
+func TestDriveRun_CrossBoundary_RealServerExclusivityRefused(t *testing.T) {
+	ctx := context.Background()
+	pool := pgtest.NewPool(t)
+	runRepo := runpkg.NewPostgresRepository(pool)
+	auditRepo := audit.NewPostgresRepository(pool)
+	artifactRepo := artifact.NewPostgresRepository(pool)
+	approvalRepo := approval.NewPostgresRepository(pool)
+	row, err := runRepo.CreateRun(ctx, runpkg.CreateRunParams{
+		Repo: "x/y", WorkflowID: "feature_change", WorkflowSHA: "abc", TriggerSource: runpkg.TriggerCLI,
+		WorkflowSpec: []byte(exclusivityRealServerSpec),
+	})
+	if err != nil {
+		t.Fatalf("create run: %v", err)
+	}
+	if _, err := runRepo.TransitionRun(ctx, row.ID, runpkg.StateRunning); err != nil {
+		t.Fatalf("transition running: %v", err)
+	}
+	planStage, err := runRepo.CreateStage(ctx, runpkg.CreateStageParams{RunID: row.ID, Sequence: 1, Type: runpkg.StageTypePlan,
+		ExecutorKind: runpkg.ExecutorAgent, ExecutorRef: "claude-code"})
+	if err != nil {
+		t.Fatalf("create plan stage: %v", err)
+	}
+	if _, err := runRepo.CreateStage(ctx, runpkg.CreateStageParams{RunID: row.ID, Sequence: 2, Type: runpkg.StageTypeImplement,
+		ExecutorKind: runpkg.ExecutorAgent, ExecutorRef: "claude-code"}); err != nil {
+		t.Fatalf("create implement stage: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE stages SET state = 'awaiting_approval' WHERE id = $1`, planStage.ID); err != nil {
+		t.Fatalf("park plan stage: %v", err)
+	}
+	content := exclusivityBothPlanContent(t)
+	sum := sha256.Sum256(content)
+	schema := "standard_v1"
+	if _, err := artifactRepo.Create(ctx, artifact.CreateParams{
+		StageID: planStage.ID, Kind: artifact.KindPlan, SchemaVersion: &schema,
+		Content: content, ContentHash: hex.EncodeToString(sum[:]),
+	}); err != nil {
+		t.Fatalf("seed plan artifact: %v", err)
+	}
+	sid := planStage.ID
+	appendRow := func(category string, payload any) {
+		raw, _ := json.Marshal(payload)
+		if _, err := auditRepo.AppendChained(ctx, audit.ChainAppendParams{
+			RunID: row.ID, StageID: &sid, Timestamp: time.Now().UTC(), Category: category, Payload: raw,
+		}); err != nil {
+			t.Fatalf("append %s: %v", category, err)
+		}
+	}
+	appendRow("plan_review_started", planreview.ReviewStartedPayload{ConfiguredAgents: 2})
+	for range 2 {
+		appendRow("plan_reviewed", planreview.PlanReviewedPayload{ReviewerKind: "agent", Verdict: planreview.VerdictApprove})
+	}
+
+	const bearer = "fhk_drive_exclusivity_e2e"
+	tokRepo := &stubMCPAPITokens{tok: &apitoken.Token{
+		ID: uuid.New(), Subject: "github:op", Scopes: []string{"write:approvals"}, PlainText: bearer,
+	}}
+	s := server.New(server.Config{
+		RunRepo: runRepo, AuditRepo: auditRepo, ArtifactRepo: artifactRepo, ApprovalRepo: approvalRepo,
+		ConcernRepo: concern.NewPostgresRepository(pool), APITokenRepo: tokRepo,
+		Orchestrator: &orchestrator.Orchestrator{Runs: runRepo, Audit: auditRepo, Artifacts: artifactRepo},
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	ts := httptest.NewServer(s.Handler())
+	t.Cleanup(ts.Close)
+	real := newAPIClient(config{backendURL: ts.URL, apiToken: bearer})
+	gate, err := real.AutoDriveRunGate(ctx, row.ID)
+	if err != nil {
+		t.Fatalf("real AutoDriveRunGate: %v", err)
+	}
+	if !gate.DecisionRequired || gate.DecisionState != "exclusivity_refused" || gate.Acted || gate.Action != "approve" {
+		t.Fatalf("real handleAutoDrive outcome = %+v, want decision_required exclusivity_refused (action approve, not acted)", gate)
+	}
+	if strings.HasPrefix(gate.DecisionState, "plan_") {
+		t.Fatalf("decision_state %q is plan_-prefixed", gate.DecisionState)
+	}
+
+	// Nothing was submitted: no approval row, no approval_submitted, the
+	// plan stage still awaiting approval.
+	if rows, err := approvalRepo.ListForStage(ctx, planStage.ID); err != nil || len(rows) != 0 {
+		t.Errorf("approval rows = %d (err %v), want 0", len(rows), err)
+	}
+	if entries, err := auditRepo.ListForRunByCategory(ctx, row.ID, "approval_submitted"); err != nil || len(entries) != 0 {
+		t.Errorf("approval_submitted rows = %d (err %v), want 0", len(entries), err)
+	}
+	if st, err := runRepo.GetStage(ctx, planStage.ID); err != nil || st.State != runpkg.StageStateAwaitingApproval {
+		t.Errorf("plan stage after decline = %+v (err %v), want awaiting_approval", st, err)
+	}
+
+	// One path for the drive half: drive_run's own apiClient sends its gate
+	// call (POST /v0/runs/{id}/auto-drive) to the REAL handleAutoDrive, so
+	// the real response body is decoded by the adapter drive_run uses and
+	// nothing is relayed by hand. The drive fake serves only the
+	// surrounding reads (run, stages, audit), keyed on the real run id; its
+	// own gate handler must never be reached.
+	f := newDriveFake("running", []Stage{stg(drivePlanID, "plan", "awaiting_approval", 0)})
+	f.runID = row.ID
+	f.setOnGate(func(*driveFakeBackend) AutoDriveOutcome {
+		t.Error("the drive fake's gate handler was reached; the gate call must go to the real server")
+		return AutoDriveOutcome{}
+	})
+	fakeH, realH := f.handler(), s.Handler()
+	var realGateCalls atomic.Int32
+	joined := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/auto-drive") {
+			realGateCalls.Add(1)
+			realH.ServeHTTP(w, req)
+			return
+		}
+		fakeH.ServeHTTP(w, req)
+	}))
+	defer joined.Close()
+	r, srv := newDriveResolver(t, f, &spawnRecorder{})
+	defer srv.Close()
+	r.api = newAPIClient(config{backendURL: joined.URL, apiToken: bearer})
+	_, out, err := r.driveRun(ctx, nil, DriveRunInput{RunID: row.ID.String(), GitHubRepo: "x/y"})
+	if err != nil {
+		t.Fatalf("driveRun: %v", err)
+	}
+	if out.StoppedReason != "decision_required:exclusivity_refused" || realGateCalls.Load() != 1 || f.gateCalls != 0 {
+		t.Fatalf("stopped_reason = %q after %d real gate calls (%d fake), want decision_required:exclusivity_refused after 1 real, 0 fake",
+			out.StoppedReason, realGateCalls.Load(), f.gateCalls)
+	}
+	if out.NextActions == nil || len(out.NextActions.Actions) == 0 {
+		t.Fatalf("drive_run returned no next actions on decision_required: %+v", out)
+	}
+	for _, a := range out.NextActions.Actions {
+		if a.Action == "fishhawk_approve_plan" {
+			t.Errorf("drive_run suggests fishhawk_approve_plan for a plan the exclusivity hold refused: %+v", out.NextActions)
+		}
+	}
+	if lead := out.NextActions.Actions[0].Action; lead != "fishhawk_get_run_status" {
+		t.Errorf("drive_run lead action = %q, want fishhawk_get_run_status", lead)
 	}
 }

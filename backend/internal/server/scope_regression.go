@@ -179,14 +179,16 @@ func (s *Server) runScopeRegression(ctx context.Context, runID, stageID uuid.UUI
 		return nil
 	}
 
-	// Validation already passed in handleShipPlan; a parse failure here is
-	// an internal inconsistency — log and skip rather than block.
+	// handleShipPlan validates SCHEMA only, so a semanticCheck rule plan.Parse
+	// adds fails here: log, record the skip note (#5392 HH6) and skip rather
+	// than block. No plan_scope_regression row is written.
 	parsedNew, err := plan.Parse(newBody)
 	if err != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "scope regression: parse plan failed",
 			slog.String("run_id", runID.String()),
 			slog.String("error", err.Error()),
 		)
+		s.recordAdvisorySweepSkipped(ctx, runID, stageID, advisorySweepScopeRegression, err)
 		return nil
 	}
 

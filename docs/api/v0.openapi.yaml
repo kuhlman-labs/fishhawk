@@ -4150,6 +4150,246 @@ components:
             caller's account. Empty when nothing is queued.
           items: { $ref: '#/components/schemas/MergeQueueBase' }
 
+    WatchStatus:
+      type: object
+      description: The watch status (ADR-151 D3). An optional section is omitted when its source is named in `unavailable`; the stranded fields are omitted together.
+      required: [repo, generated_at, campaigns, campaigns_truncated, runs, runs_truncated, unavailable]
+      properties:
+        repo: { type: string }
+        generated_at: { type: string, format: date-time }
+        campaigns: { type: array, items: { $ref: '#/components/schemas/WatchCampaign' } }
+        campaigns_truncated: { type: boolean }
+        runs: { type: array, items: { $ref: '#/components/schemas/WatchRun' } }
+        runs_truncated: { type: boolean }
+        concurrency_groups: { type: array, items: { $ref: '#/components/schemas/WatchConcurrencyGroup' } }
+        host_dispatchers: { type: array, items: { $ref: '#/components/schemas/WatchHostDispatcher' } }
+        merge_queue: { type: array, items: { $ref: '#/components/schemas/WatchQueueBase' } }
+        pending_amendments: { type: array, items: { $ref: '#/components/schemas/WatchPendingAmendment' } }
+        stranded_after_seconds: { type: integer, description: The quiet bound (600). }
+        stranded_stages: { type: array, items: { $ref: '#/components/schemas/WatchStrandedStage' } }
+        dispatcher_blocked_stages: { type: array, items: { $ref: '#/components/schemas/WatchDispatcherBlockedStage' } }
+        unavailable: { type: array, items: { $ref: '#/components/schemas/WatchUnavailable' } }
+
+    WatchCampaign:
+      type: object
+      required: [campaign]
+      properties:
+        campaign: { $ref: '#/components/schemas/Campaign' }
+        items:
+          type: array
+          description: Omitted when the item read failed (`campaign_items` unavailable).
+          items: { $ref: '#/components/schemas/WatchCampaignItem' }
+        rollup: { $ref: '#/components/schemas/CampaignRollup' }
+        dispatch_hold: { $ref: '#/components/schemas/CampaignDispatchHold' }
+        pending_amendments: { $ref: '#/components/schemas/CampaignPendingAmendments' }
+
+    WatchCampaignItem:
+      allOf:
+        - { $ref: '#/components/schemas/CampaignItem' }
+        - type: object
+          properties:
+            plan_gate: { $ref: '#/components/schemas/WatchPlanGate' }
+
+    WatchPlanGate:
+      type: object
+      description: The linked run's plan stage awaits approval and no dispatch hold applies; derived from the run's own stages, whatever the item state.
+      required: [run_id, stage_id, since]
+      properties:
+        run_id: { type: string, format: uuid }
+        stage_id: { type: string, format: uuid }
+        since: { type: string, format: date-time }
+
+    WatchRun:
+      type: object
+      required: [run_id, workflow_id, state, runner_kind, auto_dispatch, created_at, updated_at]
+      properties:
+        run_id: { type: string, format: uuid }
+        workflow_id: { type: string }
+        state: { type: string }
+        runner_kind: { type: string }
+        auto_dispatch: { type: boolean }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        stages:
+          type: array
+          description: Omitted when the stage read failed (`run_stages` unavailable).
+          items: { $ref: '#/components/schemas/WatchStage' }
+        dispatch_hold: { $ref: '#/components/schemas/RunDispatchHold' }
+
+    WatchStage:
+      type: object
+      required: [id, type, state, sequence, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        type: { type: string }
+        state: { type: string }
+        sequence: { type: integer }
+        updated_at: { type: string, format: date-time }
+        concurrency: { $ref: '#/components/schemas/WatchStageConcurrency' }
+
+    WatchStageConcurrency:
+      type: object
+      description: A stage's concurrency block with every holder outside this repository's visible live runs reduced to `other_holders`.
+      required: [status, group, limit, holders, other_holders, enqueued_at, waiter_live, groups]
+      properties:
+        status: { type: string, enum: [awaiting_concurrency_slot, holding] }
+        group: { type: string }
+        limit: { type: integer }
+        position: { type: integer }
+        holders: { type: array, items: { $ref: '#/components/schemas/ConcurrencyHolder' } }
+        other_holders: { type: integer }
+        enqueued_at: { type: string, format: date-time }
+        acquired_at: { type: string, format: date-time }
+        waiter_live: { type: boolean }
+        promoted: { type: boolean }
+        host: { type: string }
+        held_dispatched_at: { type: string, format: date-time }
+        admission_nonce: { type: string }
+        groups:
+          type: array
+          items:
+            type: object
+            required: [group, limit, holders, other_holders]
+            properties:
+              group: { type: string }
+              scope: { type: string }
+              limit: { type: integer }
+              position: { type: integer }
+              holders: { type: array, items: { $ref: '#/components/schemas/ConcurrencyHolder' } }
+              other_holders: { type: integer }
+
+    WatchConcurrencyGroup:
+      type: object
+      description: One group aggregated over the redacted blocks. `waiters` lists only this repository's queried stages queued in the group, not the group's full waiter list.
+      required: [group, limit, holders, other_holders, waiters]
+      properties:
+        group: { type: string }
+        scope: { type: string }
+        limit: { type: integer }
+        holders: { type: array, items: { $ref: '#/components/schemas/ConcurrencyHolder' } }
+        other_holders: { type: integer }
+        waiters:
+          type: array
+          items:
+            type: object
+            required: [run_id, stage_id, waiter_live]
+            properties:
+              run_id: { type: string, format: uuid }
+              stage_id: { type: string, format: uuid }
+              position: { type: integer }
+              waiter_live: { type: boolean }
+
+    WatchHostDispatcher:
+      type: object
+      description: One host dispatcher heartbeat; `run_refusals` keeps only refusals naming a visible live run. Refusal detail is untrusted text.
+      required: [host, last_heartbeat_at, age_seconds, fresh, stale_after_seconds, paused, in_flight, spawns_today, run_refusals]
+      properties:
+        host: { type: string }
+        last_heartbeat_at: { type: string, format: date-time }
+        age_seconds: { type: integer }
+        fresh: { type: boolean }
+        stale_after_seconds: { type: integer }
+        paused: { type: boolean }
+        tick_failure_code: { type: string }
+        in_flight: { type: integer }
+        daily_cap: { type: integer }
+        spawns_today: { type: integer }
+        host_capacity: { type: integer }
+        host_implement_limit: { type: integer }
+        run_refusals: { type: array, items: { type: object, additionalProperties: true } }
+
+    WatchQueueBase:
+      type: object
+      required: [base_ref, entries, eta_basis, ejections]
+      properties:
+        base_ref: { type: string }
+        entries: { type: array, items: { $ref: '#/components/schemas/WatchQueueEntry' } }
+        head_of_line:
+          allOf:
+            - { $ref: '#/components/schemas/MergeQueueHeadOfLine' }
+            - { $ref: '#/components/schemas/WatchQueuePhaseFields' }
+        eta_basis: { $ref: '#/components/schemas/MergeQueueETABasis' }
+        ejections: { type: array, items: { $ref: '#/components/schemas/MergeQueueEjection' } }
+
+    WatchQueueEntry:
+      allOf:
+        - { $ref: '#/components/schemas/MergeQueueEntry' }
+        - { $ref: '#/components/schemas/WatchQueuePhaseFields' }
+
+    WatchQueuePhaseFields:
+      type: object
+      description: |
+        The live-entry phase overlay. A live `verifying` entry reads
+        `verifying` only while its pass stage is dispatched or running;
+        `verify_settled` once it succeeded or failed, or was restored to
+        `awaiting_approval`;
+        `verify_awaiting_scope_decision` while it awaits a scope decision;
+        `verify_queued` (with `verify_slot`) or `verify_not_dispatched` while
+        it is pending. Any other pass state, or a failed pass-stage or slot
+        read, omits the phase and sets `phase_unavailable`.
+      properties:
+        stored_phase: { type: string }
+        phase_unavailable: { type: boolean }
+        pass_stage_id: { type: string, format: uuid }
+        pass_stage_state: { type: string }
+        verify_slot:
+          type: object
+          required: [group, status]
+          properties:
+            group: { type: string }
+            status: { type: string }
+            position: { type: integer }
+
+    WatchPendingAmendment:
+      allOf:
+        - { $ref: '#/components/schemas/ScopeAmendment' }
+        - type: object
+          required: [age_seconds, poll_window_seconds_remaining]
+          properties:
+            age_seconds: { type: integer }
+            poll_window_seconds_remaining: { type: integer, description: 'max(0, 900 - age_seconds).' }
+
+    WatchStrandedStage:
+      type: object
+      required: [run_id, stage_id, stage_type, stage_state, since, quiet_seconds]
+      properties:
+        run_id: { type: string, format: uuid }
+        stage_id: { type: string, format: uuid }
+        stage_type: { type: string }
+        stage_state: { type: string }
+        since: { type: string, format: date-time }
+        quiet_seconds: { type: integer }
+
+    WatchDispatcherBlockedStage:
+      type: object
+      description: A stage that would read stranded but for a fresh dispatcher that is paused, failing its tick or at its daily cap.
+      required: [run_id, stage_id, stage_type, stage_state, since, host, cause]
+      properties:
+        run_id: { type: string, format: uuid }
+        stage_id: { type: string, format: uuid }
+        stage_type: { type: string }
+        stage_state: { type: string }
+        since: { type: string, format: date-time }
+        host: { type: string }
+        cause: { type: string, enum: [paused, tick_failure, daily_cap] }
+        tick_failure_code: { type: string }
+
+    WatchUnavailable:
+      type: object
+      description: A source the read could not use; its section is omitted.
+      required: [source, reason]
+      properties:
+        source:
+          type: string
+          enum: [repository_all_stop, dispatch_hold_until_merged, merge_queue_wait_statistics, concurrency, host_dispatcher_heartbeats,
+            dispatch_hold, run_stages, merge_queue, scope_amendments, campaign_items, campaign_account, campaign_item_awaiting,
+            repository_visibility]
+        reason: { type: string, enum: [not_implemented, read_failed, unconfigured, not_derived] }
+        detail: { type: string }
+        campaign_id: { type: string, format: uuid }
+        item_id: { type: string, format: uuid }
+        run_id: { type: string, format: uuid }
+
     MergeQueueBase:
       type: object
       required: [base_ref, entries, eta_basis]
@@ -4702,6 +4942,82 @@ components:
       properties:
         kind: { type: string, enum: [campaign, run] }
         id: { type: string, format: uuid }
+    WatchSeatAttachRequest:
+      type: object
+      additionalProperties: false
+      required: [repository, grant]
+      properties:
+        repository: { type: string, maxLength: 255, description: '`<owner>/<name>` (GitLab nested groups allowed).' }
+        grant:
+          type: array
+          description: 'The D2 grant subset, fixed for the seat life. Empty is a read-only seat.'
+          items: { type: string, enum: [hold_dispatch, all_stop, promotion, maintenance_window, verification_jobs] }
+        spend_cap_usd: { type: number, minimum: 0, description: 'Required exactly when verification_jobs is granted.' }
+        delay_threshold_minutes: { type: integer, minimum: 15, maximum: 10080, description: 'Only with hold_dispatch; default 240.' }
+    WatchSeatRetireRequest:
+      type: object
+      additionalProperties: false
+      required: [repository, reason]
+      properties:
+        repository: { type: string }
+        reason: { type: string, minLength: 1, maxLength: 1000 }
+    WatchSeat:
+      type: object
+      required: [seat_id, seat_subject, repository, generation, grant, spend_cap_usd, delay_threshold_minutes, token_id, attached_by, captain_subject, captain_sequence, unproven, proof_basis, attached_at]
+      properties:
+        seat_id: { type: string, format: uuid }
+        seat_subject: { type: string, description: '`watch/<repository>`.' }
+        repository: { type: string }
+        generation: { type: integer, minimum: 1, description: 'Per (account, repository) attach count.' }
+        grant: { type: array, items: { type: string } }
+        spend_cap_usd: { type: [number, "null"] }
+        delay_threshold_minutes: { type: [integer, "null"] }
+        token_id: { type: string, format: uuid }
+        attached_by: { type: string }
+        captain_subject: { type: string }
+        captain_sequence: { type: integer, format: int64, description: 'The assigned sequence of the captain record the seat was attached under.' }
+        unproven: { type: boolean, description: 'True on the interim captain-credential path (ADR-151 D1).' }
+        proof_basis: { type: string, enum: [interim_captain_credential] }
+        attached_at: { type: string, format: date-time }
+        retired_at: { type: string, format: date-time }
+        retired_reason: { type: string, enum: [captain_assigned, captain_claimed, captain_relinquished, captain_changed, retired_by_human, attach_withdrawn] }
+        retired_by: { type: string }
+    WatchSeatAttachResponse:
+      type: object
+      required: [token, seat]
+      properties:
+        token: { type: string, description: 'The watch bearer, returned ONCE.' }
+        seat: { $ref: '#/components/schemas/WatchSeat' }
+    WatchSeatGetResponse:
+      type: object
+      required: [repository, attached]
+      properties:
+        repository: { type: string }
+        attached: { type: boolean }
+        seat: { $ref: '#/components/schemas/WatchSeat' }
+    WatchSeatRetireResponse:
+      type: object
+      required: [seat, already_retired, token_revoked]
+      properties:
+        seat: { $ref: '#/components/schemas/WatchSeat' }
+        already_retired: { type: boolean }
+        token_revoked: { type: boolean, description: 'Whether the revoke of the seat token persisted.' }
+    WatchFenceError:
+      description: |
+        The error envelope a `watch/<repository>` token receives from the
+        bearer fence (ADR-151 D1/D2, E116.2). Identity: 401
+        `watch_seat_invalid`, `watch_seat_overscoped`,
+        `watch_seat_not_attached`, `watch_seat_retired`; 503
+        `watch_seat_unverifiable`. Fence: 403 `watch_route_forbidden` (route
+        not on the watch allow-list), `watch_grant_not_held`,
+        `watch_verb_unavailable` (a grant verb a later release enables),
+        `watch_repository_mismatch`; a read widened past its run (any
+        `include`, or `chain=true`) is `watch_route_forbidden`; on `/mcp`,
+        `watch_tool_forbidden`. Each
+        refusal appends one `watch_action_refused` row to the account's
+        global chain.
+      allOf:
+        - $ref: '#/components/schemas/Error'
     FirstOfficerSeatAttachResponse:
       type: object
       required: [seat_subject, token, token_id, scopes, anchor]
@@ -19386,6 +19702,17 @@ paths:
         decoded (fail-closed): whether the direction needs an ADR is the
         captain's ruling, so no approval is submitted and no `run_auto_driven`
         row is appended. The note never echoes the planner's declaration text.
+        A plan gate also declines (#5392) with
+        `decision_state: exclusivity_refused` when the newest `standard_v1`
+        plan artifact carries BOTH a non-empty `decomposition` and a non-empty
+        `split_proposal` (mutually exclusive, no override: reject the plan and
+        re-plan with exactly one), or `decision_state: exclusivity_unverifiable`
+        when the check cannot verify the plan (no artifact store, a list error,
+        an undecodable plan, or no plan artifact; fail-closed). Neither state is
+        `plan_`-prefixed, so `fishhawk_drive_run` never suggests
+        `fishhawk_approve_plan` for it. No approval is submitted, no audit row
+        is appended and no `run_auto_driven` row is written; the server
+        WARN-logs the run, stage and state.
 
         The `may_merge` arm runs the merge overlap guard (#4119) after the
         first-officer hold and before the merge-candidate gate (#4582): a
@@ -19435,7 +19762,7 @@ paths:
                   paged: { type: boolean, description: 'True when a must_page_human condition was refused.' }
                   page_event: { type: string, description: 'The page event name, set when paged.' }
                   decision_required: { type: boolean, description: 'True when the actor could not auto-act on a well-defined, expected gate state and hands it to the operator (distinct from observe-only, which keeps polling). #2091.' }
-                  decision_state: { type: string, description: 'The decision state naming the operator hand-off, set when decision_required. One of: fixup_budget_exhausted, fixup_ceiling_reached (#2091), fixup_concerns_overflow (#4284); human_quorum_required (a delegated approve could never advance the gate — an approvals block, or a firing/unevaluable escalation, or an unreadable block), delegated_approval_no_progress (a delegated approve came back a duplicate) (#2381); overlapping_implement_in_flight, overlap_undetermined (the may_merge arm was refused by the merge overlap guard) (#4582); server_check_awaiting_human (the route_fixup arm is unmet only because every open concern of the settled round is a human-only server_check finding: a human waives or defers it from the Web UI, and no fix-up is routed) (#5477); fixup_no_changes_unaddressed (the last fix-up pass routed exactly the routable open set and produced no commit, so no fix-up is re-routed; concern_ids names the ids) (#5390); architectural_decision_awaiting_captain (the may_approve arm declined a plan gate whose newest plan artifact declares a new_architectural_decision, or whose plan artifact could not be read, fail-closed: the captain rules whether the direction needs an ADR, and no approval is submitted) (#5265).' }
+                  decision_state: { type: string, description: 'The decision state naming the operator hand-off, set when decision_required. One of: fixup_budget_exhausted, fixup_ceiling_reached (#2091), fixup_concerns_overflow (#4284); human_quorum_required (a delegated approve could never advance the gate — an approvals block, or a firing/unevaluable escalation, or an unreadable block), delegated_approval_no_progress (a delegated approve came back a duplicate) (#2381); overlapping_implement_in_flight, overlap_undetermined (the may_merge arm was refused by the merge overlap guard) (#4582); server_check_awaiting_human (the route_fixup arm is unmet only because every open concern of the settled round is a human-only server_check finding: a human waives or defers it from the Web UI, and no fix-up is routed) (#5477); fixup_no_changes_unaddressed (the last fix-up pass routed exactly the routable open set and produced no commit, so no fix-up is re-routed; concern_ids names the ids) (#5390); architectural_decision_awaiting_captain (the may_approve arm declined a plan gate whose newest plan artifact declares a new_architectural_decision, or whose plan artifact could not be read, fail-closed: the captain rules whether the direction needs an ADR, and no approval is submitted) (#5265); exclusivity_refused (the may_approve arm declined a plan gate whose newest plan artifact carries both a decomposition and a split_proposal, which are mutually exclusive: no override, reject and re-plan with exactly one), exclusivity_unverifiable (the same check could not verify the plan, fail-closed: no artifact store, a list error, an undecodable plan or no plan artifact); neither is plan_-prefixed and no approval is submitted (#5392).' }
                   concern_ids:
                     type: array
                     items: { type: string }
@@ -23521,6 +23848,180 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
 
+  /v0/watch-seats:
+    post:
+      operationId: attachWatchSeat
+      summary: Attach the officer-of-the-watch seat to a repository
+      description: |
+        ADR-151 D1/D2 (E116.2 / #5711). The sitting captain attaches ONE
+        officer-of-the-watch seat per (account, repository). The seat holds an
+        api token whose subject is `watch/<repository>`, pinned to
+        `[read:runs, read:audit]` and account-bound. The plaintext `token` is
+        returned ONCE. The `grant` subset of D2(a)-(e) (`hold_dispatch`,
+        `all_stop`, `promotion`, `maintenance_window`, `verification_jobs`)
+        and its parameters are FIXED for the seat's life: there is no update
+        verb, and the stored row refuses any change.
+
+        **Captain act, interim path.** `write:approvals` on the sitting
+        captain's OWN human api token. An agent identity is refused
+        `watch_attach_requires_human` before any read; a cookie session is
+        refused `watch_attach_session_not_enabled` until ADR-148 Direction
+        (e); a session with no account is `account_unresolved`. A vacant seat
+        is `watch_attach_requires_captain`, another subject
+        `watch_attach_not_captain`, an unreadable captain record `503
+        watch_attach_captain_unverifiable`. The seat is recorded
+        `unproven: true`, `proof_basis: interim_captain_credential`.
+
+        **Grant rules.** `grant` is required (empty = a read-only seat);
+        unknown or duplicate names are `validation_failed`;
+        `maintenance_window` without `all_stop` is
+        `watch_grant_dependency_unmet {grant, requires}`. `spend_cap_usd` is
+        required exactly when `verification_jobs` is granted;
+        `delay_threshold_minutes` applies only with `hold_dispatch` (default
+        240, bounds 15..10080). A parameter of an ungranted grant is
+        `validation_failed`.
+
+        **One live seat.** A live seat is `409 watch_seat_exists`; a live
+        seat attached under a captain who no longer sits is retired
+        (`captain_changed`) first. After the insert the captain record is
+        re-read: a changed (subject, assigned sequence) withdraws the seat
+        (`attach_withdrawn`, token revoked) and answers `409
+        watch_attach_captain_changed`. A losing concurrent attach, a store
+        failure or an audit failure revokes this request's token (the
+        message states whether the revoke persisted, and names the
+        operator's reviewed-id `UPDATE api_tokens` statement when it did
+        not) and withdraws the seat (the message, and `seat_withdrawn` in a
+        4xx's details, states whether the withdrawal persisted). Appends
+        `watch_seat_attached` to the global chain under the account (never
+        the plaintext).
+      tags: [auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WatchSeatAttachRequest' }
+      responses:
+        '201':
+          description: The watch token, returned once, and the seat record.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WatchSeatAttachResponse' }
+        '400':
+          description: '`validation_failed` (repository grammar, grant names, parameters, unknown fields) or `watch_grant_dependency_unmet`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`insufficient_scope`, `watch_attach_requires_human`, `account_unresolved`, `watch_attach_session_not_enabled`, `watch_attach_requires_captain` or `watch_attach_not_captain`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: '`watch_seat_exists` (a live seat, or a concurrent attach won) or `watch_attach_captain_changed`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: '`internal_error` — the token, seat or audit write failed; the message states whether the seat withdrawal and its token revoke persisted.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`watch_seats_unconfigured`, `watch_attach_captain_unverifiable` or `watch_seat_unverifiable`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    get:
+      operationId: getWatchSeat
+      summary: Read a repository's live officer-of-the-watch seat
+      description: |
+        ADR-151 D1 (E116.2 / #5711). `read:runs`. Returns the live seat in the
+        caller's account (never its token), or `attached: false`.
+        Repository-visibility filtered like `GET /v0/captain`
+        (`repo_forbidden`). A live seat whose captain no longer sits is
+        retired (`captain_changed`) before the answer. A watch token may call
+        this route only for its own repository (`403
+        watch_repository_mismatch`).
+      tags: [auth]
+      parameters:
+        - name: repository
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: The live seat, or attached false.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WatchSeatGetResponse' }
+        '400':
+          description: '`validation_failed` — repository missing or malformed.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`insufficient_scope`, `run_token_forbidden` (a run-bound `mcp:run:` token), `repo_forbidden`, or a watch fence refusal (`watch_repository_mismatch`).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WatchFenceError' }
+        '503':
+          description: '`watch_seats_unconfigured` or `watch_seat_unverifiable` (seat or captain record unreadable).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /v0/watch-seats/retire:
+    post:
+      operationId: retireWatchSeat
+      summary: Retire a repository's officer-of-the-watch seat
+      description: |
+        ADR-151 D1 (E116.2 / #5711). Retirement is a stop: `write:runs` on
+        any human credential, a cookie session included (ADR-148 D5); an
+        agent identity is `watch_retire_requires_human`, a session with no
+        account `account_unresolved`. Retires the live seat
+        (`retired_by_human`, with `reason` as its note), revokes exactly the
+        seat's own token and appends `watch_seat_retired`. Holds and stops
+        are untouched. The seat also retires on `captain_assigned`,
+        `captain_claimed` and `captain_relinquished`.
+      tags: [auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WatchSeatRetireRequest' }
+      responses:
+        '200':
+          description: The retired seat and whether its token revoke persisted.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WatchSeatRetireResponse' }
+        '400':
+          description: '`validation_failed` — repository malformed, reason missing or over 1000 characters.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`insufficient_scope`, `watch_retire_requires_human` or `account_unresolved`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: '`watch_seat_not_attached` — the repository has no live seat.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: '`internal_error` — the retire failed; the message states whether the token revoke persisted.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`watch_seats_unconfigured` or `watch_seat_unverifiable`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
   /v0/specialist-jobs:
     post:
       operationId: requestSpecialistJob
@@ -27151,6 +27652,81 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
 
+  /v0/repos/{owner}/{name}/watch-status:
+    get:
+      operationId: getRepoWatchStatus
+      summary: Get a repository's watch status
+      description: |
+        ADR-151 D3 (E116.3 / #5712). One side-effect-free read of a
+        repository: its running and paused campaigns (items, rollup, per-item
+        `awaiting` block, `plan_gate`, hotfix `dispatch_hold`, campaign-wide
+        `pending_amendments`), live runs with their stages, each stage's
+        redacted concurrency block and effective `dispatch_hold`, concurrency
+        groups, the host dispatchers' heartbeats with freshness, the merge
+        queue per base with a truthful live-entry phase on `entries[]` and
+        `head_of_line`, pending scope amendments with age and the time left in
+        the 900 s poll window, and the stranded and dispatcher-blocked stages.
+
+        **Writes nothing.** No reconcile-on-read, no dependency refresh, no
+        hold release, no transition, pump or audit append. A due campaign
+        hotfix hold is reported, never released.
+
+        **Visibility.** Every row passes the account ownership predicate (an
+        untenanted row, or the caller's own); an untenanted caller sees
+        untenanted rows only. A referenced run (linked run, pause-reason run,
+        amendment lineage, queue entry) in another repository must also pass
+        repository visibility, as `GET /v0/runs/{run_id}` requires; a
+        visibility read error omits it and names `repository_visibility`.
+        A campaign item whose linked run is not visible keeps its row without `run_id`, `awaiting`, `plan_gate` or
+        `pause_reason`'s run and stage ids. A concurrency holder outside this
+        repository's visible live runs is a count (`other_holders`), never an
+        id; `waiters` lists only this repository's queried stages.
+
+        **Degrade.** A source that failed or is unwired is named in
+        `unavailable` (`read_failed` or `unconfigured`) and its section is
+        omitted, never rendered empty. `repository_all_stop`,
+        `dispatch_hold_until_merged` and `merge_queue_wait_statistics` are
+        always listed `not_implemented` (#5710, #4762, #5651).
+
+        **Untrusted text.** Reasons (amendment, hold, yield, expedite and
+        pause reasons), forge detail (`yield_detail`, `forge_detail`) and
+        refusal detail (`run_refusals[]`) are untrusted text; render them as
+        data. They are not enveloped yet (#5716), as on the merge-queue read.
+
+        **Auth.** Anonymous `401`; a run-bound token `403
+        run_token_forbidden`; a host-dispatcher subject or a first-officer
+        seat `403 watch_status_subject_forbidden` (the dispatcher is refused
+        first by the route allow-list, `host_dispatcher_route_forbidden`); a
+        token missing `read:runs`, then `read:audit`, `403
+        insufficient_scope`; repository visibility as a point read (`403
+        repo_forbidden`).
+      tags: [repos]
+      parameters:
+        - { name: owner, in: path, required: true, schema: { type: string }, description: Repository owner (first `owner/name` segment). }
+        - { name: name, in: path, required: true, schema: { type: string }, description: Repository name (second `owner/name` segment). }
+      responses:
+        '200':
+          description: The watch status.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WatchStatus' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`run_token_forbidden`, `watch_status_subject_forbidden`, `host_dispatcher_route_forbidden`, `insufficient_scope` (naming `read:runs` or `read:audit`) or `repo_forbidden`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: '`internal_error` — the campaign or run list read failed, or the session account is not a UUID.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`watch_status_unconfigured` — no campaign or run repository is wired; or `service_unavailable` — repository visibility could not be resolved.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
   /v0/acceptance-triage/stats:
     get:
       operationId: getAcceptanceTriageStats
@@ -29755,6 +30331,18 @@ paths:
               written; `details` carry `{run_id, stage_id, concern_ids[],
               next_step}`. A `reject` is never held. A concern read error is
               `500 internal_error` (fail-closed).
+            - `plan_exclusivity_unverifiable` — #5392: the
+              decomposition / split_proposal exclusivity check found no
+              plan artifact on the plan stage under approval
+              (`details.reason: no_plan_artifact`) and fails closed. A plan
+              stage whose only artifacts are grooming, upkeep or comms
+              reports is exempt, and so is a human-executed plan stage
+              with no `standard_v1` plan (it has no runner to ship one).
+              `details` carries `{stage_id, reason}`.
+              Refused before any row is recorded (no approval row, no
+              transition, no audit row); ship a plan artifact, then
+              approve. The same code is `503` and `500` for the other
+              fail-closed modes (below).
             - `invalid_state_transition` — stage isn't in
               awaiting_approval. (Pre-#253 the handler also returned
               409 with `blocking_checks_not_passed` when any declared
@@ -29833,10 +30421,31 @@ paths:
           description: |
             Possible error codes:
 
+            - `plan_decomposition_with_split_proposal` — #5392: the plan
+              stage's newest `standard_v1` plan artifact carries BOTH a
+              non-empty `decomposition` and a non-empty `split_proposal`,
+              which are mutually exclusive (a decomposition fans one run's
+              implement stage out into slices; a split_proposal files each
+              phase as its own issue and skips the fan-out). Such a plan
+              predates the rule: the plan upload now refuses it. Checked
+              right after the review-settled gate and BEFORE
+              `remove_scope_files`, the scope-cap gate and the budget gate,
+              so neither a trim nor `--override-budget` /
+              `--override-scope-cap` clears it. There is no override; reject
+              the plan and re-plan with exactly one of the two. `details`
+              carries `{stage_id, sub_plan_count, split_phase_count}`.
+              Refused BEFORE any approval row is recorded; appends a
+              `plan_decomposition_with_split_proposal` audit entry with
+              `channel: api`.
             - `plan_violates_budget` — the plan's runtime estimate
               exceeds the resolved implement-stage budget and neither
               a `decomposition.sub_plans` block nor an
               `--override-budget` marker in the comment is present.
+              The decomposition credit applies only to a plan with no
+              `split_proposal` (#5392): a plan carrying both is refused
+              `plan_decomposition_with_split_proposal` first, so an
+              over-budget split plan is cleared only by
+              `--override-budget` and must never add a decomposition.
               The estimate the gate reads is
               `max(predicted_runtime_minutes,
               raw_predicted_runtime_minutes)`, NOT the calibrated
@@ -29870,8 +30479,9 @@ paths:
               the same subject's retry with the override flows
               normally rather than dead-ending as an idempotent
               duplicate. To unblock: either re-plan with a
-              decomposition block, or re-submit the approval with
-              `--override-budget` in the comment.
+              decomposition block (a plan with no `split_proposal`), or
+              re-submit the approval with `--override-budget` in the
+              comment.
             - `plan_violates_scope_cap` — #983: the effective scope —
               the plan's `scope.files` unioned with the request's
               `add_scope_files`, prior approve-time folds, and
@@ -30058,10 +30668,31 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: |
+            Possible error codes:
+
+            - `plan_exclusivity_unverifiable` — #5392: the
+              decomposition / split_proposal exclusivity check could not
+              read the plan under approval and fails closed.
+              `details.reason` is `artifact_read_failed` (listing the
+              stage's artifacts errored) or `plan_artifact_undecodable`
+              (the newest `standard_v1` plan artifact does not decode).
+              `details` carries `{stage_id, reason}`. Refused before any row
+              is recorded (no approval row, no transition, no audit row).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '503':
           description: |
             Possible error codes:
 
+            - `plan_exclusivity_unverifiable` — #5392: a plan-stage
+              approve on a deployment with no artifact store wired
+              (`details.reason: artifact_store_unconfigured`). The
+              decomposition / split_proposal exclusivity check fails
+              closed; `details` carries `{stage_id, reason}`, and nothing is
+              recorded (no approval row, no transition, no audit row).
             - `forge_unavailable` — E39.5 / #1710: the stage's gate
               declares an `approvals` block with `min_permission` and/or
               `member_of`, but the forge permission/membership API could
@@ -31606,7 +32237,12 @@ paths:
         `plan_stage_not_succeeded`, `gateless_plan_stage` or
         `no_approve_decision`); `409 no_split_proposal` (`details.reason`
         `no_plan_artifact`, `plan_artifact_undecodable` or
-        `no_split_proposal`); `409 plan_changed_since_approval`
+        `no_split_proposal`); `409 plan_decomposition_with_split_proposal`
+        (#5392: the approved plan carries both a decomposition and a
+        split_proposal, which are mutually exclusive; it predates the rule,
+        so nothing is filed and nothing recorded, and the remedy is a new run
+        whose plan carries exactly one; `details` `{run_id, stage_id,
+        sub_plan_count, split_phase_count}`); `409 plan_changed_since_approval`
         (`details.artifact_id`, `artifact_created_at`, `stage_ended_at`
         when recorded); `409 split_filing_repo_malformed`; `409 split_filing_no_parent_issue`;
         `409 split_filing_in_progress` (`details.budget_seconds`); `409
@@ -31663,7 +32299,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
-          description: '`plan_not_approved`, `no_split_proposal`, `plan_changed_since_approval`, `run_terminal`, `split_filing_repo_malformed`, `split_filing_no_parent_issue`, `split_filing_in_progress` or `split_filing_refused`; each names its remedy. Nothing was written.'
+          description: '`plan_not_approved`, `no_split_proposal`, `plan_decomposition_with_split_proposal` (#5392), `plan_changed_since_approval`, `run_terminal`, `split_filing_repo_malformed`, `split_filing_no_parent_issue`, `split_filing_in_progress` or `split_filing_refused`; each names its remedy. Nothing was written.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -33879,6 +34515,27 @@ paths:
               `/issues/N` / `/-/issues/N`). `details` carry `artifact_kind`,
               `claimed_id`, `claimed_url`, `run_trigger_ref` and `run_repo`.
               Fails the stage category-B; not retried in-run.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422':
+          description: |
+            `plan_decomposition_with_split_proposal` — #5392: the plan carries
+            BOTH a `decomposition` with at least one sub-plan and a
+            `split_proposal` with at least one phase, which are mutually
+            exclusive. Refused on every plan stage, whatever its gate or
+            reviewer configuration, after schema validation and BEFORE the
+            artifact is stored: no plan artifact, no `plan_generated` row and
+            no sweep rows (a byte-identical re-upload of a plan stored before
+            the rule is refused too). The refusal shares the #646 schema-retry
+            budget: one bounded in-run re-plan with the exclusivity message
+            fed back, then the plan stage fails category-B. `details` carries
+            `stage_id`, `sub_plan_count`, `split_phase_count`, `error` (the
+            validator's message naming both fields and the remedy) and, when
+            the bounded re-plan was set up, `retry_scheduled: true`. Appends a
+            `plan_decomposition_with_split_proposal` audit entry with
+            `channel: plan_upload` and `retry_scheduled` (the actual retry
+            outcome).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
