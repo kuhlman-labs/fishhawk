@@ -1412,6 +1412,9 @@ type Server struct {
 	// stage-live gate is holding (entry id → admission epoch), so the
 	// periodic pump re-checks the gate for them (approval condition C5).
 	mergeQueueGateHolds *mergeQueueGateHoldRegistry
+	// trainDepth resolves a base's effective merge-train depth (ADR-150 D1,
+	// #5645, merge_queue_depth.go) through resolveTrainDepth.
+	trainDepth *trainDepthResolver
 	// yieldServiced is THIS process's per-entry yield re-probe service mark
 	// (sweepMergeQueueYields, ADR-112 Amendment A2.1, #4622/#4748): the
 	// yield episode and age at which the sweep last probed the entry, and its
@@ -1653,6 +1656,15 @@ func New(cfg Config) *Server {
 	// The /readyz probe reads the clock through the same closure, so a test
 	// that reassigns s.nowFunc after New drives its cache TTL.
 	s.readiness = newReadinessProbe(cfg.DBPing, func() time.Time { return s.nowFunc() }, cfg.Logger)
+	// The train-depth resolver (ADR-150 D1, #5645) reads the clock through the
+	// same closure. cfg.GitHub is passed only when non-nil, so the resolver
+	// never holds a typed-nil reader.
+	var trainProtection trainProtectionReader
+	if cfg.GitHub != nil {
+		trainProtection = cfg.GitHub
+	}
+	s.trainDepth = newTrainDepthResolver(trainProtection, trainDepthStateReaderFor(cfg.MergeQueue),
+		func() time.Time { return s.nowFunc() }, cfg.Logger)
 	// Stamp the boot marker the startup orphaned-review reconcile compares
 	// audit timestamps against (#1781). Default to now; a test-injected
 	// Config.ProcessStart lets the boot-marker gate be exercised deterministically.
@@ -2928,6 +2940,13 @@ func (s *Server) configuredIdentityProviderNames() []string {
 	}
 	sort.Strings(rest)
 	return append(names, rest...)
+}
+
+// resolveTrainDepth returns base's effective merge-train depth (ADR-150 D1,
+// #5645), reading the declaration from runRow's admission spec. It is the hook
+// the candidate builder (#5648) calls; it never fails.
+func (s *Server) resolveTrainDepth(ctx context.Context, base mergequeue.Base, runRow *run.Run) mergequeue.EffectiveDepth {
+	return s.trainDepth.Resolve(ctx, trainDepthRequestForRun(base, runRow))
 }
 
 // identityProviderFor resolves a provider name through the same filtered
