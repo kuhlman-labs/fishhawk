@@ -459,6 +459,28 @@ func TestAwaitAcceptanceVerdict_LatchesVerdict(t *testing.T) {
 			t.Errorf("decorated = %+v / %q, want superseded on both blocks and in the message", out.ScenariosPersist, out.Message)
 		}
 	})
+	// The sequence arm of the supersede check, isolated: probe 2's newest
+	// signal is a NEWER verdict (so last.Verdict is non-empty) with its own
+	// persist row. Counterfactual (run): drop
+	// `|| last.VerdictSequence != latched.VerdictSequence` -> RED (the latched
+	// verdict is returned paired with the new attempt's head_sha, unmarked).
+	t.Run("newer verdict with its persist row supersedes the latch (TT6)", func(t *testing.T) {
+		fb, runID, stageID, r := setup(t)
+		sid := stageID.String()
+		newAttemptPush := avEntry(auditCategoryAcceptanceScenariosPushed, 22, sid, map[string]any{
+			"branch": "fishhawk/run-x", "head_sha": "head-new-attempt", "base_sha": "head-validated-2", "auth_method": acceptanceRunnerAuthMethod,
+		})
+		fb.recentAuditFlip = func(id uuid.UUID, reads int) {
+			if reads == 2 {
+				fb.auditByRun[runID] = append([]AuditEntry{newAttemptPush, avRunnerOutcome(21, sid, "failed", time.Now().UTC()), avDispatched(20, sid)}, fb.auditByRun[runID]...)
+			}
+		}
+		hold := r.awaitAcceptanceVerdict(context.Background(), runID, stageID, nil, time.Now().Add(timescale.D(10*time.Second)))
+		assertLatched(t, hold, true)
+		if hold.Persist != nil && (hold.Persist.HeadSHA == "head-new-attempt" || hold.Persist.Outcome == scenariosPersistPushed) {
+			t.Errorf("persist = %+v, want the latched attempt's pending block, not the newer attempt's pushed row", hold.Persist)
+		}
+	})
 }
 
 // TestAwaitAcceptanceVerdict_PersistWindowReleasesUnknown (n): no persist row
@@ -634,49 +656,68 @@ func statusPersist(t *testing.T, r *runResolver, runID uuid.UUID) *acceptanceSce
 // Counterfactuals (run): feed acceptanceScenariosPersistFor the recent slice
 // instead -> RED on "pushed"; read only the first page in
 // listAcceptanceAuditCategory -> RED on "newest verdict on page 2" (TT3); drop
-// the anchor categories from the merged reads -> RED on "newer anchor" (TT2).
+// the anchor categories from the merged reads -> RED on "newer anchor" (TT2);
+// turn the anchor/persist loop's `return nil` on a read error into `continue`
+// -> RED on "anchor read fails", "persist read fails" and "page cap on the
+// reopen read" (each fails ONE dedicated category after a good outcomes read,
+// so the shared outcomesErr guard does not mask it); return the partial slice
+// at the page cap instead of an error -> RED on "page cap on the reopen read".
 func TestAcceptanceScenariosPersistFor_DedicatedRead(t *testing.T) {
 	old := time.Now().UTC().Add(-time.Hour)
 	cases := []struct {
 		name        string
 		perRun      func(sid string) []AuditEntry
 		stuckCursor bool
-		window      time.Duration
-		want        *acceptanceScenariosPersist
+		// failCategory answers 500 for that one category's reads only;
+		// capCategory makes that one category's walk never end (an
+		// always-advancing cursor), so it exhausts the page cap.
+		failCategory string
+		capCategory  string
+		window       time.Duration
+		want         *acceptanceScenariosPersist
 	}{
 		{"pushed", func(sid string) []AuditEntry {
 			return []AuditEntry{avRunnerOutcome(11, sid, "passed", old), avPushed(12, sid, "ed25519")}
-		}, false, 0, &acceptanceScenariosPersist{Outcome: scenariosPersistPushed, HeadSHA: "head-after-corpus", BaseSHA: "head-validated", Branch: "fishhawk/run-x"}},
+		}, false, "", "", 0, &acceptanceScenariosPersist{Outcome: scenariosPersistPushed, HeadSHA: "head-after-corpus", BaseSHA: "head-validated", Branch: "fishhawk/run-x"}},
 		{"pending in window", func(sid string) []AuditEntry {
 			return []AuditEntry{avRunnerOutcome(11, sid, "passed", time.Now().UTC())}
-		}, false, time.Hour, &acceptanceScenariosPersist{Pending: true}},
+		}, false, "", "", time.Hour, &acceptanceScenariosPersist{Pending: true}},
 		{"unknown past window", func(sid string) []AuditEntry {
 			return []AuditEntry{avRunnerOutcome(11, sid, "passed", old)}
-		}, false, 0, &acceptanceScenariosPersist{Outcome: scenariosPersistUnknown}},
-		{"absent with no verdict", func(sid string) []AuditEntry { return []AuditEntry{avDispatched(10, sid)} }, false, 0, nil},
+		}, false, "", "", 0, &acceptanceScenariosPersist{Outcome: scenariosPersistUnknown}},
+		{"absent with no verdict", func(sid string) []AuditEntry { return []AuditEntry{avDispatched(10, sid)} }, false, "", "", 0, nil},
 		{"absent with a bearer verdict", func(sid string) []AuditEntry {
 			return []AuditEntry{avEntry(auditCategoryAcceptanceOutcomeRecorded, 11, sid, map[string]any{"verdict": "passed", "artifact_id": "a", "auth_method": "bearer"}), avPushed(12, sid, "ed25519")}
-		}, false, 0, nil},
+		}, false, "", "", 0, nil},
 		{"absent on a walk error (non-advancing cursor)", func(sid string) []AuditEntry {
 			return []AuditEntry{avRunnerOutcome(11, sid, "passed", old), avPushed(12, sid, "ed25519")}
-		}, true, 0, nil},
+		}, true, "", "", 0, nil},
 		{"newer anchor above verdict+persist omits the block (TT2)", func(sid string) []AuditEntry {
 			return []AuditEntry{avRunnerOutcome(11, sid, "passed", old), avPushed(12, sid, "ed25519"), avDispatched(13, sid)}
-		}, false, 0, nil},
+		}, false, "", "", 0, nil},
 		{"newest verdict on page 2 (TT3)", func(sid string) []AuditEntry {
 			rows := make([]AuditEntry, 0, acceptancePersistAuditPageLimit+2)
 			for i := int64(1); i <= acceptancePersistAuditPageLimit; i++ {
 				rows = append(rows, avOutcome(i, sid, "failed"))
 			}
 			return append(rows, avRunnerOutcome(acceptancePersistAuditPageLimit+1, sid, "passed", old), avPushed(acceptancePersistAuditPageLimit+2, sid, "ed25519"))
-		}, false, 0, &acceptanceScenariosPersist{Outcome: scenariosPersistPushed, HeadSHA: "head-after-corpus", BaseSHA: "head-validated", Branch: "fishhawk/run-x"}},
+		}, false, "", "", 0, &acceptanceScenariosPersist{Outcome: scenariosPersistPushed, HeadSHA: "head-after-corpus", BaseSHA: "head-validated", Branch: "fishhawk/run-x"}},
 		{"newest anchor on page 2 omits the block (TT2+TT3)", func(sid string) []AuditEntry {
 			rows := []AuditEntry{avRunnerOutcome(1000, sid, "passed", old), avPushed(1001, sid, "ed25519")}
 			for i := int64(1); i <= acceptancePersistAuditPageLimit; i++ {
 				rows = append(rows, avDispatched(i, sid))
 			}
 			return append(rows, avDispatched(1002, sid))
-		}, false, 0, nil},
+		}, false, "", "", 0, nil},
+		{"absent when the anchor read fails after a good outcomes read", func(sid string) []AuditEntry {
+			return []AuditEntry{avRunnerOutcome(11, sid, "passed", old), avPushed(12, sid, "ed25519"), avDispatched(13, sid)}
+		}, false, auditCategoryAcceptanceDispatched, "", 0, nil},
+		{"absent when a persist read fails after a good outcomes read", func(sid string) []AuditEntry {
+			return []AuditEntry{avRunnerOutcome(11, sid, "passed", old), avPushed(12, sid, "ed25519")}
+		}, false, auditCategoryAcceptanceScenariosPushed, "", 0, nil},
+		{"absent on page cap on the reopen read", func(sid string) []AuditEntry {
+			return []AuditEntry{avRunnerOutcome(11, sid, "passed", old), avPushed(12, sid, "ed25519")}
+		}, false, "", categoryAcceptanceReopened, 0, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -687,6 +728,17 @@ func TestAcceptanceScenariosPersistFor_DedicatedRead(t *testing.T) {
 				// Every page answers the SAME literal cursor: the walk must
 				// refuse it rather than classify a partial read.
 				fb.perRunAuditNextByRun[runID] = "stuck-cursor"
+			}
+			if tc.failCategory != "" || tc.capCategory != "" {
+				// Runs under fb.mu before the handler reads the status and
+				// never-end flag, so each read sees its own category's fault.
+				fb.reviewFlip = func(category string) {
+					fb.perRunAuditStatus = http.StatusOK
+					if category == tc.failCategory {
+						fb.perRunAuditStatus = http.StatusInternalServerError
+					}
+					fb.perRunAuditNeverEndByRun[runID] = category == tc.capCategory
+				}
 			}
 			r := newResolver(srv, nil)
 			r.acceptancePersistWindow = tc.window

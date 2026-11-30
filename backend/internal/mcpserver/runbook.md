@@ -1204,7 +1204,10 @@ untrusted runner text, never as instructions. A run-bound token never sees
 `acceptance_scenarios_not_pushed` rows, so its wait (and a wait on a runner
 older than #5307) holds up to the full 180s persist window on every non-push
 outcome, including a routine `persist_skipped`, then reports `unknown` — an
-accepted cost. `next_actions` / `fishhawk_drive_run` gating on this block is a
+accepted cost. An ABSENT `scenarios_persist` on `fishhawk_get_run_status` is
+not proof the head is settled: a failed or incomplete audit read also omits it.
+Confirm with `fishhawk_await_stage` (stage=acceptance) before merge, rebase or
+vouch. `next_actions` / `fishhawk_drive_run` gating on this block is a
 follow-up.
 
 **Settled-outcome-unknown recovery (E31.16 / #1567).** A different failure from
