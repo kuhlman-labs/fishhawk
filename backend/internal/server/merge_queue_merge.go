@@ -478,7 +478,10 @@ const (
 	// observed merged after its dispatch). Settled reports the decision
 	// settled the entry merged inside the lock (D3).
 	mergeOnPassMerged mergeOnPassKind = "merged"
-	// mergeOnPassSettle: settle the entry State/Reason (SettleAt).
+	// mergeOnPassSettle: settle the entry State/Reason (SettlePassed on the
+	// passed branch, #5154; SettleAt on the D8 resume). Settled reports the
+	// forge_merge_refused ejection was settled inside the lock because its
+	// released-claim reset missed (ADR-093 D4).
 	mergeOnPassSettle mergeOnPassKind = "settle"
 	// mergeOnPassReadvance: return the entry to held at its place
 	// (UnadmitPassed, #4876) so its next admission re-advances it onto the
@@ -486,7 +489,7 @@ const (
 	mergeOnPassReadvance mergeOnPassKind = "readvance"
 	// mergeOnPassAwaitApproval (ADR-112 R3 row 3): the fold is not approved
 	// and the reason waits at the head. The pump starts or continues the
-	// persisted approval wait (Store.ApprovalWait) outside the lock: before
+	// persisted approval wait (Store.ApprovalWaitPassed, #5154) outside the lock: before
 	// expiry the entry holds the line; at expiry it yields Yield.
 	mergeOnPassAwaitApproval mergeOnPassKind = "await_approval"
 	// mergeOnPassYield (ADR-112 R3 rows 2-4): yield Yield now
@@ -1246,8 +1249,14 @@ func (s *Server) mergeOnPassLocked(ctx context.Context, req mergeOnPassRequest, 
 	// claim, and the next pump's D8 resume returns it to passed (no_claim,
 	// redecide). This process's in-flight mark stays until the pump applied
 	// the outcome (ruling R8c), so a concurrent same-process pump skips the
-	// passed entry meanwhile. The ejection settle below needs no reset
-	// (SettleAt is phase-agnostic).
+	// passed entry meanwhile. #5154: the forge_merge_refused ejection is
+	// applied with SettlePassed, so it resets too. A cross-process claim
+	// landing between the reset and the apply then refuses the ejection
+	// (only the merge_dispatch_settled released row records the refusal).
+	// A missed ejection reset does NOT hold: the D8 resume's redecide would
+	// PUT the refused merge again (ADR-093 D4: a forge refusal never
+	// retries), so the ejection settles here under the lock instead
+	// (mergeOnPassEjectInLock).
 	releasedToPassedHeld := func(outcome string) mergeOnPassOutcome {
 		return held(mergeOnPassReasonEntryChanged, "the forge refused the pinned merge and its claim was released, but the entry could not be "+
 			"returned to passed before the "+outcome+"; the next pump's resume returns it to passed: "+mergeErr.Error())
@@ -1296,6 +1305,9 @@ func (s *Server) mergeOnPassLocked(ctx context.Context, req mergeOnPassRequest, 
 		if out.ForgeReason == mergeQueueForgeReasonChecksNotSettled {
 			out.ForgeDetail = mergeQueueChecksNotSettledDetail + mergeQueueYieldDetail(mergeErr.Error())
 		}
+		if !s.mergeOnPassReleasedToPassed(ctx, e) { // #5154: the ejection settle (SettlePassed) moves only a passed entry
+			return s.mergeOnPassEjectInLock(ctx, e, out, releasedToPassedHeld("forge_merge_refused ejection"))
+		}
 		return out
 	}
 	return held(mergeOnPassReasonTransient, "the pinned merge failed: "+mergeErr.Error())
@@ -1303,10 +1315,13 @@ func (s *Server) mergeOnPassLocked(ctx context.Context, req mergeOnPassRequest, 
 
 // mergeOnPassReleasedToPassed returns e from merging to passed at its
 // admission epoch after merge-on-pass RELEASED its own dispatch claim, so the
-// pump's out-of-lock UnadmitPassed / YieldPassed can apply the 409 readvance
-// or the row-4 yield (#4876). Called ONLY under the run's merge-intent lock,
-// the lock that guards SetPhase(merging) and ClaimMergeDispatch. false: the
-// write missed (logged); the caller holds entry_changed.
+// pump's out-of-lock UnadmitPassed / YieldPassed / SettlePassed can apply its
+// three call sites' outcomes: the 409 readvance, the row-4 yield (#4876) and
+// the forge_merge_refused ejection (#5154). Called ONLY under the run's
+// merge-intent lock, the lock that guards SetPhase(merging) and
+// ClaimMergeDispatch. false: the write missed (logged); the readvance and
+// yield callers hold entry_changed, the ejection settles in the lock
+// (mergeOnPassEjectInLock).
 func (s *Server) mergeOnPassReleasedToPassed(ctx context.Context, e mergequeue.Entry) bool {
 	if _, err := s.cfg.MergeQueue.SetPhase(ctx, e.ID, e.AdmissionEpoch, mergequeue.PhasePassed); err != nil { // #4876: the released claim returns the entry to passed
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
@@ -1316,6 +1331,33 @@ func (s *Server) mergeOnPassReleasedToPassed(ctx context.Context, e mergequeue.E
 		return false
 	}
 	return true
+}
+
+// mergeOnPassEjectInLock settles the forge_merge_refused ejection out under
+// the run's merge-intent lock when its released-claim reset missed (ADR-093
+// D4, #5154). Holding would leave the entry merging with no claim, and the
+// next pump's D8 resume would return it to passed and PUT the refused merge
+// again. SettleAt is phase-agnostic and safe here: the lock excludes every
+// SetPhase(merging) and ClaimMergeDispatch, so no other pump's claim can
+// stand on the entry. It writes the settled audit row and the ONE
+// merge_queue_ejected row and returns out with Settled set (the pump's
+// settle of the terminal entry is a no-op); a failed settle returns hold (the
+// double-fault residual: both in-lock writes missed).
+func (s *Server) mergeOnPassEjectInLock(ctx context.Context, e mergequeue.Entry, out, hold mergeOnPassOutcome) mergeOnPassOutcome {
+	res, err := s.cfg.MergeQueue.SettleAt(ctx, e.ID, e.AdmissionEpoch, out.State, out.Reason)
+	if err != nil {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
+			"merge queue: the forge_merge_refused ejection could not be settled inside the lock; merge-on-pass holds entry_changed",
+			slog.String("run_id", e.RunID.String()), slog.Int64("admission_epoch", e.AdmissionEpoch), slog.String("error", err.Error()))
+		return hold
+	}
+	out.Settled = true
+	if res.Settled {
+		s.writeMergeCandidateQueueAudit(ctx, CategoryMergeCandidateQueueSettled, res.Entry,
+			map[string]any{"from_state": string(e.State)})
+		s.recordMergeQueueEjection(ctx, res.Entry, &mergeQueueEjection{ForgeReason: out.ForgeReason, ForgeDetail: out.ForgeDetail})
+	}
+	return out
 }
 
 // mergeOnPassReleaseOrphanedClaim is ADR-109's one release body for a

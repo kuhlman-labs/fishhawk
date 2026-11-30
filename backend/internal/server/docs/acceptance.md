@@ -249,6 +249,29 @@ new preview head (`runner/internal/scenario`). The backend half is four seams:
   `issuecomment`'s `activityCategories` admits the kind and
   `renderAcceptanceRetirementDroppedLine` names every dropped scenario id and
   reason unconditionally, see `docs/issue-comment-surfaces.md`).
+
+  `acceptance_scenarios_not_pushed` (#5307, `recordAcceptanceScenariosNotPushed`)
+  is the corpus-commit contract's NON-push half: the runner reports every
+  persist exit that pushed nothing (`persist_skipped`, `persist_refused`,
+  `persist_failed`, with `push_attempted` only when its push ran and errored,
+  so the run-branch tip is unconfirmed). Acceptance stage only, runner
+  ed25519 signature only (a bearer caller is 403
+  `runner_signature_required`, so every row's `auth_method` is `ed25519`),
+  `branch` a valid ref name of at most 255 bytes. The UNTRUSTED `reason`
+  (agent-choosable file names, git stderr) is stripped of Unicode Cc, Cf, Zl,
+  Zp and tag-block runes, redacted with the default patterns and bounded to
+  1 KiB (`sanitizePersistReason`). ONE stage-scoped row per attempt through
+  `appendAcceptanceNotPushedOnce` (`DedupedChainAppender` under the run-row
+  lock, a list + `audit.CheckDedupeSpec` fallback), keyed on `report_key` =
+  the stage's newest `acceptance_outcome_recorded` sequence, the outcome,
+  `push_attempted` and the reason's hash. No transition, no reopen, no status
+  comment: the row is chain-only and withheld from run-bound reads. It is
+  not a push report, so it never reaches `refuseUnverifiedReportedHead` and
+  writes no reported-head row. The `fishhawk_await_stage` acceptance verdict
+  hold reads it (or `acceptance_scenarios_pushed`) to learn the persist
+  outcome. Pinned by `TestShipPullRequest_AcceptanceScenariosNotPushed*`
+  (`pullrequest_test.go`).
+
   `acceptance_scenario_retirement_dropped` has a SECOND writer (#3396): the
   dispatch prompt path (`prompt.go` `fillAcceptanceReplayFields(…,
   recordDrop=true)` → `recordAcceptanceRetirementsUnserved`) appends it with
