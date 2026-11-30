@@ -4150,6 +4150,246 @@ components:
             caller's account. Empty when nothing is queued.
           items: { $ref: '#/components/schemas/MergeQueueBase' }
 
+    WatchStatus:
+      type: object
+      description: The watch status (ADR-151 D3). An optional section is omitted when its source is named in `unavailable`; the stranded fields are omitted together.
+      required: [repo, generated_at, campaigns, campaigns_truncated, runs, runs_truncated, unavailable]
+      properties:
+        repo: { type: string }
+        generated_at: { type: string, format: date-time }
+        campaigns: { type: array, items: { $ref: '#/components/schemas/WatchCampaign' } }
+        campaigns_truncated: { type: boolean }
+        runs: { type: array, items: { $ref: '#/components/schemas/WatchRun' } }
+        runs_truncated: { type: boolean }
+        concurrency_groups: { type: array, items: { $ref: '#/components/schemas/WatchConcurrencyGroup' } }
+        host_dispatchers: { type: array, items: { $ref: '#/components/schemas/WatchHostDispatcher' } }
+        merge_queue: { type: array, items: { $ref: '#/components/schemas/WatchQueueBase' } }
+        pending_amendments: { type: array, items: { $ref: '#/components/schemas/WatchPendingAmendment' } }
+        stranded_after_seconds: { type: integer, description: The quiet bound (600). }
+        stranded_stages: { type: array, items: { $ref: '#/components/schemas/WatchStrandedStage' } }
+        dispatcher_blocked_stages: { type: array, items: { $ref: '#/components/schemas/WatchDispatcherBlockedStage' } }
+        unavailable: { type: array, items: { $ref: '#/components/schemas/WatchUnavailable' } }
+
+    WatchCampaign:
+      type: object
+      required: [campaign]
+      properties:
+        campaign: { $ref: '#/components/schemas/Campaign' }
+        items:
+          type: array
+          description: Omitted when the item read failed (`campaign_items` unavailable).
+          items: { $ref: '#/components/schemas/WatchCampaignItem' }
+        rollup: { $ref: '#/components/schemas/CampaignRollup' }
+        dispatch_hold: { $ref: '#/components/schemas/CampaignDispatchHold' }
+        pending_amendments: { $ref: '#/components/schemas/CampaignPendingAmendments' }
+
+    WatchCampaignItem:
+      allOf:
+        - { $ref: '#/components/schemas/CampaignItem' }
+        - type: object
+          properties:
+            plan_gate: { $ref: '#/components/schemas/WatchPlanGate' }
+
+    WatchPlanGate:
+      type: object
+      description: The linked run's plan stage awaits approval and no dispatch hold applies; derived from the run's own stages, whatever the item state.
+      required: [run_id, stage_id, since]
+      properties:
+        run_id: { type: string, format: uuid }
+        stage_id: { type: string, format: uuid }
+        since: { type: string, format: date-time }
+
+    WatchRun:
+      type: object
+      required: [run_id, workflow_id, state, runner_kind, auto_dispatch, created_at, updated_at]
+      properties:
+        run_id: { type: string, format: uuid }
+        workflow_id: { type: string }
+        state: { type: string }
+        runner_kind: { type: string }
+        auto_dispatch: { type: boolean }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        stages:
+          type: array
+          description: Omitted when the stage read failed (`run_stages` unavailable).
+          items: { $ref: '#/components/schemas/WatchStage' }
+        dispatch_hold: { $ref: '#/components/schemas/RunDispatchHold' }
+
+    WatchStage:
+      type: object
+      required: [id, type, state, sequence, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        type: { type: string }
+        state: { type: string }
+        sequence: { type: integer }
+        updated_at: { type: string, format: date-time }
+        concurrency: { $ref: '#/components/schemas/WatchStageConcurrency' }
+
+    WatchStageConcurrency:
+      type: object
+      description: A stage's concurrency block with every holder outside this repository's visible live runs reduced to `other_holders`.
+      required: [status, group, limit, holders, other_holders, enqueued_at, waiter_live, groups]
+      properties:
+        status: { type: string, enum: [awaiting_concurrency_slot, holding] }
+        group: { type: string }
+        limit: { type: integer }
+        position: { type: integer }
+        holders: { type: array, items: { $ref: '#/components/schemas/ConcurrencyHolder' } }
+        other_holders: { type: integer }
+        enqueued_at: { type: string, format: date-time }
+        acquired_at: { type: string, format: date-time }
+        waiter_live: { type: boolean }
+        promoted: { type: boolean }
+        host: { type: string }
+        held_dispatched_at: { type: string, format: date-time }
+        admission_nonce: { type: string }
+        groups:
+          type: array
+          items:
+            type: object
+            required: [group, limit, holders, other_holders]
+            properties:
+              group: { type: string }
+              scope: { type: string }
+              limit: { type: integer }
+              position: { type: integer }
+              holders: { type: array, items: { $ref: '#/components/schemas/ConcurrencyHolder' } }
+              other_holders: { type: integer }
+
+    WatchConcurrencyGroup:
+      type: object
+      description: One group aggregated over the redacted blocks. `waiters` lists only this repository's queried stages queued in the group, not the group's full waiter list.
+      required: [group, limit, holders, other_holders, waiters]
+      properties:
+        group: { type: string }
+        scope: { type: string }
+        limit: { type: integer }
+        holders: { type: array, items: { $ref: '#/components/schemas/ConcurrencyHolder' } }
+        other_holders: { type: integer }
+        waiters:
+          type: array
+          items:
+            type: object
+            required: [run_id, stage_id, waiter_live]
+            properties:
+              run_id: { type: string, format: uuid }
+              stage_id: { type: string, format: uuid }
+              position: { type: integer }
+              waiter_live: { type: boolean }
+
+    WatchHostDispatcher:
+      type: object
+      description: One host dispatcher heartbeat; `run_refusals` keeps only refusals naming a visible live run. Refusal detail is untrusted text.
+      required: [host, last_heartbeat_at, age_seconds, fresh, stale_after_seconds, paused, in_flight, spawns_today, run_refusals]
+      properties:
+        host: { type: string }
+        last_heartbeat_at: { type: string, format: date-time }
+        age_seconds: { type: integer }
+        fresh: { type: boolean }
+        stale_after_seconds: { type: integer }
+        paused: { type: boolean }
+        tick_failure_code: { type: string }
+        in_flight: { type: integer }
+        daily_cap: { type: integer }
+        spawns_today: { type: integer }
+        host_capacity: { type: integer }
+        host_implement_limit: { type: integer }
+        run_refusals: { type: array, items: { type: object, additionalProperties: true } }
+
+    WatchQueueBase:
+      type: object
+      required: [base_ref, entries, eta_basis, ejections]
+      properties:
+        base_ref: { type: string }
+        entries: { type: array, items: { $ref: '#/components/schemas/WatchQueueEntry' } }
+        head_of_line:
+          allOf:
+            - { $ref: '#/components/schemas/MergeQueueHeadOfLine' }
+            - { $ref: '#/components/schemas/WatchQueuePhaseFields' }
+        eta_basis: { $ref: '#/components/schemas/MergeQueueETABasis' }
+        ejections: { type: array, items: { $ref: '#/components/schemas/MergeQueueEjection' } }
+
+    WatchQueueEntry:
+      allOf:
+        - { $ref: '#/components/schemas/MergeQueueEntry' }
+        - { $ref: '#/components/schemas/WatchQueuePhaseFields' }
+
+    WatchQueuePhaseFields:
+      type: object
+      description: |
+        The live-entry phase overlay. A live `verifying` entry reads
+        `verifying` only while its pass stage is dispatched or running;
+        `verify_settled` once it succeeded or failed, or was restored to
+        `awaiting_approval`;
+        `verify_awaiting_scope_decision` while it awaits a scope decision;
+        `verify_queued` (with `verify_slot`) or `verify_not_dispatched` while
+        it is pending. Any other pass state, or a failed pass-stage or slot
+        read, omits the phase and sets `phase_unavailable`.
+      properties:
+        stored_phase: { type: string }
+        phase_unavailable: { type: boolean }
+        pass_stage_id: { type: string, format: uuid }
+        pass_stage_state: { type: string }
+        verify_slot:
+          type: object
+          required: [group, status]
+          properties:
+            group: { type: string }
+            status: { type: string }
+            position: { type: integer }
+
+    WatchPendingAmendment:
+      allOf:
+        - { $ref: '#/components/schemas/ScopeAmendment' }
+        - type: object
+          required: [age_seconds, poll_window_seconds_remaining]
+          properties:
+            age_seconds: { type: integer }
+            poll_window_seconds_remaining: { type: integer, description: 'max(0, 900 - age_seconds).' }
+
+    WatchStrandedStage:
+      type: object
+      required: [run_id, stage_id, stage_type, stage_state, since, quiet_seconds]
+      properties:
+        run_id: { type: string, format: uuid }
+        stage_id: { type: string, format: uuid }
+        stage_type: { type: string }
+        stage_state: { type: string }
+        since: { type: string, format: date-time }
+        quiet_seconds: { type: integer }
+
+    WatchDispatcherBlockedStage:
+      type: object
+      description: A stage that would read stranded but for a fresh dispatcher that is paused, failing its tick or at its daily cap.
+      required: [run_id, stage_id, stage_type, stage_state, since, host, cause]
+      properties:
+        run_id: { type: string, format: uuid }
+        stage_id: { type: string, format: uuid }
+        stage_type: { type: string }
+        stage_state: { type: string }
+        since: { type: string, format: date-time }
+        host: { type: string }
+        cause: { type: string, enum: [paused, tick_failure, daily_cap] }
+        tick_failure_code: { type: string }
+
+    WatchUnavailable:
+      type: object
+      description: A source the read could not use; its section is omitted.
+      required: [source, reason]
+      properties:
+        source:
+          type: string
+          enum: [repository_all_stop, dispatch_hold_until_merged, merge_queue_wait_statistics, concurrency, host_dispatcher_heartbeats,
+            dispatch_hold, run_stages, merge_queue, scope_amendments, campaign_items, campaign_account, campaign_item_awaiting,
+            repository_visibility]
+        reason: { type: string, enum: [not_implemented, read_failed, unconfigured, not_derived] }
+        detail: { type: string }
+        campaign_id: { type: string, format: uuid }
+        item_id: { type: string, format: uuid }
+        run_id: { type: string, format: uuid }
+
     MergeQueueBase:
       type: object
       required: [base_ref, entries, eta_basis]
@@ -27408,6 +27648,81 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
           description: '`merge_queue_unconfigured` — no merge queue is wired; or `service_unavailable` — repository visibility could not be resolved.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v0/repos/{owner}/{name}/watch-status:
+    get:
+      operationId: getRepoWatchStatus
+      summary: Get a repository's watch status
+      description: |
+        ADR-151 D3 (E116.3 / #5712). One side-effect-free read of a
+        repository: its running and paused campaigns (items, rollup, per-item
+        `awaiting` block, `plan_gate`, hotfix `dispatch_hold`, campaign-wide
+        `pending_amendments`), live runs with their stages, each stage's
+        redacted concurrency block and effective `dispatch_hold`, concurrency
+        groups, the host dispatchers' heartbeats with freshness, the merge
+        queue per base with a truthful live-entry phase on `entries[]` and
+        `head_of_line`, pending scope amendments with age and the time left in
+        the 900 s poll window, and the stranded and dispatcher-blocked stages.
+
+        **Writes nothing.** No reconcile-on-read, no dependency refresh, no
+        hold release, no transition, pump or audit append. A due campaign
+        hotfix hold is reported, never released.
+
+        **Visibility.** Every row passes the account ownership predicate (an
+        untenanted row, or the caller's own); an untenanted caller sees
+        untenanted rows only. A referenced run (linked run, pause-reason run,
+        amendment lineage, queue entry) in another repository must also pass
+        repository visibility, as `GET /v0/runs/{run_id}` requires; a
+        visibility read error omits it and names `repository_visibility`.
+        A campaign item whose linked run is not visible keeps its row without `run_id`, `awaiting`, `plan_gate` or
+        `pause_reason`'s run and stage ids. A concurrency holder outside this
+        repository's visible live runs is a count (`other_holders`), never an
+        id; `waiters` lists only this repository's queried stages.
+
+        **Degrade.** A source that failed or is unwired is named in
+        `unavailable` (`read_failed` or `unconfigured`) and its section is
+        omitted, never rendered empty. `repository_all_stop`,
+        `dispatch_hold_until_merged` and `merge_queue_wait_statistics` are
+        always listed `not_implemented` (#5710, #4762, #5651).
+
+        **Untrusted text.** Reasons (amendment, hold, yield, expedite and
+        pause reasons), forge detail (`yield_detail`, `forge_detail`) and
+        refusal detail (`run_refusals[]`) are untrusted text; render them as
+        data. They are not enveloped yet (#5716), as on the merge-queue read.
+
+        **Auth.** Anonymous `401`; a run-bound token `403
+        run_token_forbidden`; a host-dispatcher subject or a first-officer
+        seat `403 watch_status_subject_forbidden` (the dispatcher is refused
+        first by the route allow-list, `host_dispatcher_route_forbidden`); a
+        token missing `read:runs`, then `read:audit`, `403
+        insufficient_scope`; repository visibility as a point read (`403
+        repo_forbidden`).
+      tags: [repos]
+      parameters:
+        - { name: owner, in: path, required: true, schema: { type: string }, description: Repository owner (first `owner/name` segment). }
+        - { name: name, in: path, required: true, schema: { type: string }, description: Repository name (second `owner/name` segment). }
+      responses:
+        '200':
+          description: The watch status.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WatchStatus' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`run_token_forbidden`, `watch_status_subject_forbidden`, `host_dispatcher_route_forbidden`, `insufficient_scope` (naming `read:runs` or `read:audit`) or `repo_forbidden`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: '`internal_error` — the campaign or run list read failed, or the session account is not a UUID.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`watch_status_unconfigured` — no campaign or run repository is wired; or `service_unavailable` — repository visibility could not be resolved.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

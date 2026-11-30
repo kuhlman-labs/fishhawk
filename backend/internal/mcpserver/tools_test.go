@@ -3710,7 +3710,14 @@ func TestToolDescriptions_ConformToHouseStyle(t *testing.T) {
 	// ELIGIBILITY: write:approvals on a NON-run-bound credential
 	// (run_token_forbidden otherwise). It files only phases with no durable
 	// marker, from the run's own approved plan artifact. 88 -> 89.
-	const wantToolCount = 89
+	//
+	// ADR-151 D3 (E116.3 / #5712) adds exactly ONE tool —
+	// fishhawk_get_watch_status, the wrapper over GET
+	// /v0/repos/{owner}/{name}/watch-status. WHEN: watching a repository's
+	// campaigns, runs, holds, queue and stranded stages in one read.
+	// ELIGIBILITY: read:runs and read:audit on an operator token; run-bound,
+	// host-dispatcher and first-officer seat subjects are refused. 89 -> 90.
+	const wantToolCount = 90
 
 	if len(res.Tools) != wantToolCount {
 		t.Errorf("registered tool count = %d, want %d (a new tool must be added here with a when/eligibility-leading description)",
@@ -3752,6 +3759,19 @@ func TestToolDescriptions_ConformToHouseStyle(t *testing.T) {
 	}
 	if !sawGetMergeQueue {
 		t.Error("fishhawk_get_merge_queue is not in the registered tool list — the merge-queue read fishhawk_merge_run's status=queued names is unreachable")
+	}
+	// fishhawk_get_watch_status (#5712) must likewise be wire-visible: the
+	// 89 -> 90 bump alone would stay green if its registration were dropped
+	// and a DIFFERENT tool added in the same change.
+	var sawGetWatchStatus bool
+	for _, tool := range res.Tools {
+		if tool.Name == "fishhawk_get_watch_status" {
+			sawGetWatchStatus = true
+			break
+		}
+	}
+	if !sawGetWatchStatus {
+		t.Error("fishhawk_get_watch_status is not in the registered tool list — the ADR-151 D3 watch status read is unreachable")
 	}
 	// fishhawk_request_specialist_job / fishhawk_get_specialist_job (#4300)
 	// must likewise be wire-visible: the 77 -> 79 bump alone would stay green
