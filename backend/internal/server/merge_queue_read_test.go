@@ -135,9 +135,12 @@ func TestMergeQueueRead_FIFOPositionsIntentHeadOfLineAndETA(t *testing.T) {
 		t.Fatalf("entries = %+v, want A, B, C", base.Entries)
 	}
 	ea, eb, ec := base.Entries[0], base.Entries[1], base.Entries[2]
-	if ea.RunID != a.id.String() || ea.State != "live" || ea.Phase != string(mergequeue.PhaseVerifying) ||
+	// A's recorded phase is verifying, but its pass is a re-opened pending
+	// implement with no slot row, so the read derives verify_not_dispatched
+	// (#5683).
+	if ea.RunID != a.id.String() || ea.State != "live" || ea.Phase != watchQueuePhaseVerifyNotDispatched ||
 		ea.Position != 0 || ea.ETASeconds != nil || ea.AdmittedAt == nil || ea.AnchoredHeadSHA != "a1" {
-		t.Errorf("A = %+v, want live/verifying at a1, no position, no eta", ea)
+		t.Errorf("A = %+v, want live/verify_not_dispatched at a1, no position, no eta", ea)
 	}
 	if eb.RunID != b.id.String() || eb.State != "held" || eb.Phase != "" || eb.Position != 1 ||
 		eb.MergeIntent || eb.MergeIntentAt != nil || eb.ETASeconds == nil || *eb.ETASeconds != 60 {
@@ -148,9 +151,9 @@ func TestMergeQueueRead_FIFOPositionsIntentHeadOfLineAndETA(t *testing.T) {
 		t.Errorf("C = %+v, want held position 2 with intent, eta 120", ec)
 	}
 	hol := base.HeadOfLine
-	if hol == nil || hol.RunID != a.id.String() || hol.State != "live" || hol.Phase != string(mergequeue.PhaseVerifying) ||
+	if hol == nil || hol.RunID != a.id.String() || hol.State != "live" || hol.Phase != watchQueuePhaseVerifyNotDispatched ||
 		hol.AnchoredHeadSHA != "a1" || hol.CurrentHeadSHA != "a2" || hol.CurrentHeadUnavailable != "" {
-		t.Errorf("head_of_line = %+v, want A live/verifying anchored a1, current a2", hol)
+		t.Errorf("head_of_line = %+v, want A live/verify_not_dispatched anchored a1, current a2", hol)
 	}
 	if base.ETABasis.Samples != 3 || base.ETABasis.MedianSeconds == nil || *base.ETABasis.MedianSeconds != 60 ||
 		!strings.Contains(base.ETABasis.Note, "operator's merge step") || base.ETABasis.Note != mergeQueueETABasisNote {
@@ -1398,5 +1401,106 @@ func TestMergeQueueRead_DispatchClaimOrphanDegrades(t *testing.T) {
 	f.srv.cfg.MergeQueue = clock
 	if got := mqrReadOrphan(t, f.srv, a.id); got.queue != mergeQueueClaimOrphanedByRestart || got.run != mergeQueueClaimOrphanedByRestart || clock.calls != 0 {
 		t.Errorf("failed clock, dispatch_failed claims: queue %q run %q clock reads %d, want orphaned_by_restart with no clock read", got.queue, got.run, clock.calls)
+	}
+}
+
+// headOfLineWirePassedRefused makes A's live entry passed and records an
+// overlap refusal at head through the REAL writer
+// (recordMergeQueueOverlapRefusal), naming blocker b.
+func headOfLineWirePassedRefused(f *mcqFixture, a, b *mcqRun, head string) {
+	f.t.Helper()
+	f.exec(`UPDATE merge_candidate_queue_entries SET phase = 'passed' WHERE id = $1`, f.entry(a).ID)
+	headOfLineWireRefuse(f, a, b, head)
+}
+
+func headOfLineWireRefuse(f *mcqFixture, a, b *mcqRun, head string) {
+	f.t.Helper()
+	runRow, err := f.repo.GetRun(context.Background(), a.id)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := f.srv.recordMergeQueueOverlapRefusal(context.Background(), runRow, mergeOverlapResult{
+		Status: http.StatusConflict, Code: mergeCodeOverlappingImplement, HeadSHA: head,
+		Blockers: []mergeOverlapBlocker{{RunID: b.id.String(), StageID: b.impl.ID.String(), StageType: "implement",
+			StageState: "running", Paths: []string{"backend/shared.go"}}},
+	}); err != nil {
+		f.t.Fatalf("record refusal: %v", err)
+	}
+}
+
+// headOfLineWireQueueRefusal reads A's merge_refusal from the queue read's
+// entry and head of line (they must agree).
+func headOfLineWireQueueRefusal(t *testing.T, f *mcqFixture, a *mcqRun, id Identity) *headOfLineWireRefusal {
+	t.Helper()
+	resp := decodeMergeQueue(t, getMergeQueue(t, f.srv, "", id))
+	var entry *mergeQueueEntryView
+	for i := range resp.Bases[0].Entries {
+		if resp.Bases[0].Entries[i].RunID == a.id.String() {
+			entry = &resp.Bases[0].Entries[i]
+		}
+	}
+	h := resp.Bases[0].HeadOfLine
+	if entry == nil || h == nil || h.RunID != a.id.String() {
+		t.Fatalf("A is not the live head of line: %+v", resp.Bases[0])
+	}
+	if (entry.MergeRefusal == nil) != (h.MergeRefusal == nil) {
+		t.Fatalf("entries[] and head_of_line disagree on merge_refusal: %+v vs %+v", entry.MergeRefusal, h.MergeRefusal)
+	}
+	return entry.MergeRefusal
+}
+
+// TestMergeQueueRead_HeadOfLineWireMergeRefusal (#5683 constraint 2, r4) on the
+// real stores and the REAL writer: merge_refusal projects the run's newest
+// merge_queue_overlap_refused row only when the live entry's recorded phase
+// is passed AND the row's head_sha equals the entry's anchored head. Cases: a
+// refusal at an older head is absent; at the current head it shows; a
+// re-verify (phase verifying) hides it; back at passed, the same decision
+// refused again is DEDUPLICATED by the writer (no new row) and the block is
+// still present; a held entry never carries it. Counterfactuals: drop the
+// head comparison → the older-head case RED; drop the phase-passed check →
+// the verifying case RED; the projection body returns nil → present RED.
+func TestMergeQueueRead_HeadOfLineWireMergeRefusal(t *testing.T) {
+	f := newMCQFixture(t)
+	a, b := f.wave()
+	op := mqrOperator("")
+	head := f.entry(a).AnchoredHeadSHA
+	if head == "" {
+		t.Fatal("A's live entry has no anchored head")
+	}
+
+	headOfLineWirePassedRefused(f, a, b, "older-head")
+	if mr := headOfLineWireQueueRefusal(t, f, a, op); mr != nil {
+		t.Fatalf("a refusal at an older head projects: %+v", mr)
+	}
+
+	headOfLineWireRefuse(f, a, b, head)
+	mr := headOfLineWireQueueRefusal(t, f, a, op)
+	if mr == nil || mr.RefusedCode != mergeCodeOverlappingImplement || mr.BlockingCount != 1 || mr.UndeterminedCount != 0 ||
+		len(mr.Blocking) != 1 || mr.Blocking[0].RunID != b.id.String() || mr.Blocking[0].StageID != b.impl.ID.String() ||
+		len(mr.Blocking[0].Paths) != 1 || mr.Blocking[0].Paths[0] != "backend/shared.go" || mr.Blocking[0].PathCount != 1 {
+		t.Fatalf("refusal at the current head = %+v, want the recorded block", mr)
+	}
+
+	f.exec(`UPDATE merge_candidate_queue_entries SET phase = 'verifying' WHERE id = $1`, f.entry(a).ID)
+	if mr := headOfLineWireQueueRefusal(t, f, a, op); mr != nil {
+		t.Fatalf("a verifying entry carries merge_refusal: %+v", mr)
+	}
+
+	rowsBefore := len(f.rows(a, CategoryMergeQueueOverlapRefused))
+	headOfLineWirePassedRefused(f, a, b, head)
+	if got := len(f.rows(a, CategoryMergeQueueOverlapRefused)); got != rowsBefore {
+		t.Fatalf("the unchanged second refusal appended a row (%d -> %d), want the writer's dedupe", rowsBefore, got)
+	}
+	if mr := headOfLineWireQueueRefusal(t, f, a, op); mr == nil {
+		t.Fatal("the deduplicated second refusal at the same head hides merge_refusal, want it present")
+	}
+
+	// B is held: a refusal at its anchored head never projects.
+	headOfLineWireRefuse(f, b, a, f.entry(b).AnchoredHeadSHA)
+	resp := decodeMergeQueue(t, getMergeQueue(t, f.srv, "", op))
+	for _, e := range resp.Bases[0].Entries {
+		if e.RunID == b.id.String() && e.MergeRefusal != nil {
+			t.Fatalf("held entry B carries merge_refusal: %+v", e.MergeRefusal)
+		}
 	}
 }

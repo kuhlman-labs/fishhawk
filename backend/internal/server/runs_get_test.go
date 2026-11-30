@@ -32,6 +32,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/securityscan"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
 
 func TestGetRun_HappyPath(t *testing.T) {
@@ -4235,9 +4236,12 @@ func TestGetRun_MergeCandidateQueue(t *testing.T) {
 	if !ok {
 		t.Fatal("merge_candidate_queue omitted for the live run")
 	}
-	if q.State != "live" || q.Phase != string(mergequeue.PhaseVerifying) || q.Position != 0 ||
+	// A's recorded phase is verifying; its pass is a re-opened pending
+	// implement with no slot row, so the read derives verify_not_dispatched
+	// (#5683).
+	if q.State != "live" || q.Phase != watchQueuePhaseVerifyNotDispatched || q.Position != 0 ||
 		q.LiveRunID != a.id.String() || q.AdmittedAt == nil || !strings.HasPrefix(q.Note, "live:") {
-		t.Fatalf("A block = %+v, want live/verifying, no position, admitted", q)
+		t.Fatalf("A block = %+v, want live/verify_not_dispatched, no position, admitted", q)
 	}
 
 	if q, ok := runQueueBlock(t, getRunRaw(t, f.srv, never.id)); ok {
@@ -4568,4 +4572,129 @@ func TestGetRun_DispatchHold(t *testing.T) {
 			t.Fatal("a terminal run projected a dispatch hold")
 		}
 	})
+}
+
+// headOfLineWireGetRun drives handleGetRun with id.
+func headOfLineWireGetRun(t *testing.T, s *Server, runID uuid.UUID, id Identity) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/v0/runs/"+runID.String(), nil)
+	req.SetPathValue("run_id", runID.String())
+	w := httptest.NewRecorder()
+	s.handleGetRun(w, withIdentity(req, id))
+	return w
+}
+
+// TestGetRun_HeadOfLineWireRefusalVisibility (#5683 constraint 3, r5): one
+// fixture with a projectable refusal; only a caller
+// headOfLineWireRefusalVisible admits sees merge_refusal and the note's
+// refusal clause. The run-bound and watch-seat fixtures HOLD read:audit, so
+// only their own arm withholds. Counterfactual: delete any arm of
+// headOfLineWireRefusalVisible → its row RED.
+func TestGetRun_HeadOfLineWireRefusalVisibility(t *testing.T) {
+	f := newMCQFixture(t)
+	a, b := f.wave()
+	headOfLineWirePassedRefused(f, a, b, f.entry(a).AnchoredHeadSHA)
+	audit := []string{"read:runs", "read:audit"}
+	cases := []struct {
+		name string
+		id   Identity
+		want bool
+	}{
+		{"anonymous", Identity{Subject: "anonymous"}, false},
+		{"watch seat with read:audit", Identity{Subject: watchseat.SubjectPrefix + "x/y", TokenID: "t-seat", Scopes: audit}, false},
+		{"operator token without read:audit", Identity{Subject: "github:op", TokenID: "t-op", Scopes: []string{"read:runs"}}, false},
+		{"run-bound on the run with read:audit", Identity{Subject: "mcp:run:" + a.id.String(), TokenID: "t-run", Scopes: audit}, false},
+		{"operator token with read:audit", Identity{Subject: "github:op", TokenID: "t-op2", Scopes: audit}, true},
+		{"cookie-session operator", mqrOperator(""), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := headOfLineWireGetRun(t, f.srv, a.id, tc.id)
+			if w.Code != http.StatusOK {
+				if tc.want {
+					t.Fatalf("GET run = %d, want 200:\n%s", w.Code, w.Body.String())
+				}
+				return // refused outright: nothing is shown
+			}
+			q, ok := runQueueBlock(t, w)
+			if !ok {
+				t.Fatalf("merge_candidate_queue omitted:\n%s", w.Body.String())
+			}
+			clause := strings.Contains(q.Note, "was refused")
+			if (q.MergeRefusal != nil) != tc.want || clause != tc.want {
+				t.Fatalf("merge_refusal present %v, note clause %v; want %v (note %q)", q.MergeRefusal != nil, clause, tc.want, q.Note)
+			}
+			if tc.want && q.Phase != string(mergequeue.PhasePassed) {
+				t.Fatalf("phase = %q, want passed", q.Phase)
+			}
+		})
+	}
+}
+
+// TestGetRun_HeadOfLineWireDerivedPhase: the run read's merge_candidate_queue
+// carries the derived phase (A's pass is a re-opened pending implement with
+// no slot row: verify_not_dispatched, verify_next_step and verify_stage_id),
+// and the live note names it; dispatched reads verifying; succeeded
+// verify_settled. Counterfactual: the projection keeps the recorded phase →
+// RED.
+func TestGetRun_HeadOfLineWireDerivedPhase(t *testing.T) {
+	f := newMCQFixture(t)
+	a, _ := f.wave()
+	for _, tc := range []struct {
+		state run.StageState
+		phase string
+		next  string
+	}{
+		{run.StageStatePending, watchQueuePhaseVerifyNotDispatched, headOfLineWireVerifyNextStep},
+		{run.StageStateDispatched, watchQueuePhaseVerifying, ""},
+		{run.StageStateSucceeded, watchQueuePhaseVerifySettled, ""},
+	} {
+		f.setStage(a.impl.ID, tc.state)
+		f.exec(`UPDATE merge_candidate_queue_entries SET phase = 'verifying' WHERE id = $1`, f.entry(a).ID)
+		q, ok := runQueueBlock(t, getRunRaw(t, f.srv, a.id))
+		if !ok || q.Phase != tc.phase || q.VerifyNextStep != tc.next || q.VerifyStageID != a.impl.ID.String() || q.NextStep != "" {
+			t.Fatalf("%s: block = %+v, want phase %s, verify_next_step %q, verify_stage_id %s", tc.state, q, tc.phase, tc.next, a.impl.ID)
+		}
+		if !strings.Contains(q.Note, "phase "+tc.phase) {
+			t.Fatalf("%s: note %q does not name the derived phase", tc.state, q.Note)
+		}
+	}
+}
+
+// TestGateView_HeadOfLineWireMergeRefusalWithheld (#5683 r6): the gate view's
+// merge_candidate_queue carries merge_refusal for an operator and withholds
+// it from a run-bound token and a watch seat that both hold read:audit.
+// Counterfactual: pass refusalVisible=true unconditionally in
+// gateViewMergeCandidateQueueFor → RED.
+func TestGateView_HeadOfLineWireMergeRefusalWithheld(t *testing.T) {
+	f := newMCQFixture(t)
+	a, b := f.wave()
+	headOfLineWirePassedRefused(f, a, b, f.entry(a).AnchoredHeadSHA)
+	audit := []string{"read:runs", "read:audit"}
+	for _, tc := range []struct {
+		name string
+		id   Identity
+		want bool
+	}{
+		{"operator", mqrOperator(""), true},
+		{"run-bound with read:audit", Identity{Subject: "mcp:run:" + a.id.String(), TokenID: "t-run", Scopes: audit}, false},
+		{"watch seat with read:audit", Identity{Subject: watchseat.SubjectPrefix + "x/y", TokenID: "t-seat", Scopes: audit}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := callGateView(f.srv, a.id, "", tc.id)
+			if w.Code != http.StatusOK {
+				if tc.want {
+					t.Fatalf("gate view = %d:\n%s", w.Code, w.Body.String())
+				}
+				return
+			}
+			gv := decodeGateView(t, w)
+			if gv.MergeCandidateQueue == nil {
+				t.Fatalf("gate view merge_candidate_queue omitted:\n%s", w.Body.String())
+			}
+			if (gv.MergeCandidateQueue.MergeRefusal != nil) != tc.want {
+				t.Fatalf("merge_refusal present %v, want %v", gv.MergeCandidateQueue.MergeRefusal != nil, tc.want)
+			}
+		})
+	}
 }

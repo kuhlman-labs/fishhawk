@@ -509,3 +509,118 @@ func TestListRuns_RepoVisibilityShortPagesFollowCursor(t *testing.T) {
 		}
 	}
 }
+
+// --- include=merge_candidate_pass (#5683) ---
+
+// headOfLineWireListPass drives GET /v0/runs with id and returns the
+// recorder plus each row's merge_candidate_pass block by run id.
+func headOfLineWireListPass(t *testing.T, s *Server, query string, id Identity) (*httptest.ResponseRecorder, map[uuid.UUID]*runMergeCandidatePassPayload) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	s.handleListRuns(rec, withIdentity(httptest.NewRequest(http.MethodGet, "/v0/runs"+query, nil), id))
+	if rec.Code != http.StatusOK {
+		return rec, nil
+	}
+	var got struct {
+		Items []runResponse `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	out := map[uuid.UUID]*runMergeCandidatePassPayload{}
+	for _, it := range got.Items {
+		out[it.ID] = it.MergeCandidatePass
+	}
+	return rec, out
+}
+
+// TestListRuns_HeadOfLineWireIncludeMergeCandidatePass (#5683 r1) on the real
+// stores: A is live with a re-opened pending implement and a live trigger
+// (live_head true); B is held with a live trigger on a pending implement
+// (live_head false); C has a pending implement and no trigger (no block); D's
+// trigger was consumed by a merge_candidate_verified row (no block). Without
+// the include no row carries a block. Counterfactual: the resolver body
+// returns nil → A and B RED.
+func TestListRuns_HeadOfLineWireIncludeMergeCandidatePass(t *testing.T) {
+	f := newMCQFixture(t)
+	a, b := f.wave()
+	f.setStage(a.impl.ID, run.StageStatePending)
+	f.setStage(b.impl.ID, run.StageStatePending)
+	f.seedTrigger(b, "b0")
+	c := f.seed("c", "c0", []byte(mcvUndelegatedSpecYAML))
+	f.setStage(c.impl.ID, run.StageStatePending)
+	d := f.seed("d", "d0", []byte(mcvUndelegatedSpecYAML))
+	f.seedTrigger(d, "d0")
+	f.verdict(d, mergeCandidateResultPassed)
+	f.setStage(d.impl.ID, run.StageStatePending)
+	op := mqrOperator("")
+
+	rec, blocks := headOfLineWireListPass(t, f.srv, "?include=merge_candidate_pass", op)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list = %d:\n%s", rec.Code, rec.Body.String())
+	}
+	if p := blocks[a.id]; p == nil || p.StageID != a.impl.ID.String() || p.TriggerSequence <= 0 || !p.LiveHead {
+		t.Fatalf("A block = %+v, want stage %s, a trigger sequence and live_head true", p, a.impl.ID)
+	}
+	if p := blocks[b.id]; p == nil || p.StageID != b.impl.ID.String() || p.LiveHead {
+		t.Fatalf("B block = %+v, want stage %s with live_head false", p, b.impl.ID)
+	}
+	if p := blocks[c.id]; p != nil {
+		t.Fatalf("C block = %+v, want none (no trigger)", p)
+	}
+	if p := blocks[d.id]; p != nil {
+		t.Fatalf("D block = %+v, want none (consumed trigger)", p)
+	}
+	if !strings.Contains(rec.Body.String(), `"live_head":false`) {
+		t.Fatalf("live_head false must be on the wire:\n%s", rec.Body.String())
+	}
+
+	_, plain := headOfLineWireListPass(t, f.srv, "", op)
+	for id, p := range plain {
+		if p != nil {
+			t.Fatalf("run %s carries merge_candidate_pass without the include: %+v", id, p)
+		}
+	}
+	// Comma-separated and repeated forms parse the same.
+	if _, again := headOfLineWireListPass(t, f.srv, "?include=merge_candidate_pass,&include=merge_candidate_pass", op); again[a.id] == nil {
+		t.Fatal("repeated / comma-separated include dropped A's block")
+	}
+}
+
+// TestListRuns_HeadOfLineWireIncludeRefusals (#5683 r2): with a real run
+// present, include=merge_candidate_pass refuses an anonymous caller 401
+// authentication_required and a run-bound mcp:run token 403
+// run_token_forbidden, and include=bogus is 400 validation_failed naming the
+// field, the value and the allowed set. Counterfactual: delete each check in
+// turn → 200 → RED.
+func TestListRuns_HeadOfLineWireIncludeRefusals(t *testing.T) {
+	f := newMCQFixture(t)
+	f.wave()
+	cases := []struct {
+		name   string
+		query  string
+		id     Identity
+		status int
+		code   string
+	}{
+		{"anonymous", "?include=merge_candidate_pass", Identity{Subject: "anonymous"}, http.StatusUnauthorized, "authentication_required"},
+		{"run-bound", "?include=merge_candidate_pass", Identity{Subject: "mcp:run:" + uuid.NewString(), TokenID: "t-run", Scopes: []string{"read:runs", "read:audit"}}, http.StatusForbidden, "run_token_forbidden"},
+		{"bogus include", "?include=bogus", mqrOperator(""), http.StatusBadRequest, "validation_failed"},
+		{"bogus beside a good include", "?include=merge_candidate_pass,bogus", mqrOperator(""), http.StatusBadRequest, "validation_failed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec, _ := headOfLineWireListPass(t, f.srv, tc.query, tc.id)
+			requireErrorCode(t, rec, tc.status, tc.code)
+			if tc.status == http.StatusBadRequest && (!strings.Contains(rec.Body.String(), `"field":"include"`) || !strings.Contains(rec.Body.String(), `"got":"bogus"`)) {
+				t.Fatalf("400 details = %s, want field include and got bogus", rec.Body.String())
+			}
+		})
+	}
+	// Without the include, an anonymous and a run-bound caller list as before.
+	for _, id := range []Identity{{Subject: "anonymous"}, {Subject: "mcp:run:" + uuid.NewString(), TokenID: "t-run"}} {
+		if rec, _ := headOfLineWireListPass(t, f.srv, "", id); rec.Code != http.StatusOK {
+			t.Fatalf("plain list for %s = %d, want 200", id.Subject, rec.Code)
+		}
+	}
+}

@@ -500,3 +500,41 @@ func TestGetMergeQueue_DescriptionDefinesTrainFields(t *testing.T) {
 		}
 	}
 }
+
+// TestGetMergeQueue_HeadOfLineWireDescriptionNamesDerivedPhase (#5683 r7): the
+// REGISTERED fishhawk_get_merge_queue description names the derived phase
+// values, verify_next_step, merge_refusal with its caps and the watch
+// fail-open difference. Counterfactual: revert the description → RED.
+func TestGetMergeQueue_HeadOfLineWireDescriptionNamesDerivedPhase(t *testing.T) {
+	ctx := context.Background()
+	server := mcp.NewServer(&mcp.Implementation{Name: "test-server", Version: "0"}, nil)
+	registerGetMergeQueue(server, newMergeRunResolver(newMergeQueueFake(t, &mergeQueueFake{})))
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	serverSession, err := server.Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	t.Cleanup(func() { _ = serverSession.Close() })
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	t.Cleanup(func() { _ = clientSession.Close() })
+	tools, err := clientSession.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	var desc string
+	for _, tl := range tools.Tools {
+		if tl.Name == "fishhawk_get_merge_queue" {
+			desc = strings.Join(strings.Fields(tl.Description), " ")
+		}
+	}
+	for _, want := range []string{"verify_queued", "verify_not_dispatched", "verify_settled", "verify_awaiting_scope_decision",
+		"verify_next_step", "verify_stage_id", "merge_refusal", "at most 8", "not proof the overlap still holds", "keeps the recorded phase"} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("fishhawk_get_merge_queue description lacks %q", want)
+		}
+	}
+}

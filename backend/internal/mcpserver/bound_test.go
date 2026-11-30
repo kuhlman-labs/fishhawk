@@ -1843,3 +1843,49 @@ func TestSkeletonRunStatus_RetainsHostDispatch(t *testing.T) {
 		}
 	}
 }
+
+// TestBound_HeadOfLineWireMaxRefusalConverges (#5683 r7): a merge_candidate_queue
+// carrying a cap-sized merge_refusal (8 blockers x 8 paths of 200-byte paths)
+// converges under every budget, and the diagnosis skeleton itemises
+// run.merge_candidate_queue as a stored field with the run-read and gate-view
+// pointers (bounded nested lists, not an oversized class).
+func TestBound_HeadOfLineWireMaxRefusalConverges(t *testing.T) {
+	runID := uuid.NewString()
+	in := maximalRunStatusOutput(runID)
+	path := strings.Repeat("p", 200)
+	mr := &mergeRefusal{RefusedCode: "overlapping_implement_in_flight", RefusedAt: time.Unix(0, 0).UTC(), BlockingCount: 11, UndeterminedCount: 3}
+	for i := 0; i < 8; i++ {
+		paths := make([]string, 8)
+		for j := range paths {
+			paths[j] = fmt.Sprintf("%s/%d/%d", path, i, j)
+		}
+		mr.Blocking = append(mr.Blocking, mergeRefusalBlocker{RunID: uuid.NewString(), StageID: uuid.NewString(), StageType: "implement", StageState: "running", Paths: paths, PathCount: 12})
+	}
+	in.Run.MergeCandidateQueue = &runMergeCandidateQueue{State: "live", Phase: "passed", Repo: "o/r", BaseRef: "main", Note: "live", MergeRefusal: mr}
+	if n := len(mustMarshal(t, in.Run.MergeCandidateQueue)); n < 8*8*200 {
+		t.Fatalf("fixture block is %d bytes, want a cap-sized refusal", n)
+	}
+	for _, b := range []int{0, 1024, 6 * 1024, 16 * 1024, mcpResponseByteBudgetDefault} {
+		out, err := boundRunStatusOutput(in, runID, fixedBudget(b))
+		if err != nil {
+			t.Fatalf("budget %d: %v", b, err)
+		}
+		limit := max(b, minimalRunStatusMaxBytes)
+		if n := len(mustMarshal(t, out)); n > limit {
+			t.Fatalf("budget %d: bounded response = %d bytes, want <= %d", b, n, limit)
+		}
+	}
+	sk, _, err := skeletonRunStatus(in, runID, fixedBudget(1))
+	if err != nil {
+		t.Fatalf("skeleton: %v", err)
+	}
+	for _, f := range sk.Elisions.Fields {
+		if f.Field == "run.merge_candidate_queue" {
+			if f.Class != string(classStored) || !strings.Contains(f.Pointer, "/v0/runs/"+runID) {
+				t.Fatalf("skeleton entry = %+v, want stored with the run-read pointer", f)
+			}
+			return
+		}
+	}
+	t.Fatal("skeleton did not itemise run.merge_candidate_queue")
+}
