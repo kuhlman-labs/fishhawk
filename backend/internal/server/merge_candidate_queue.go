@@ -54,8 +54,8 @@ import (
 //     run's entry so it stops holding the line; the run re-enters at the TAIL
 //     on its next serialized pass (ADR-093 Q2).
 //   - ADR-093 slice 2 (E87.5 / #4296): every admission-owned write carries
-//     the entry's admission epoch (Unadmit, UnadmitPassed, SetPhase, ReanchorAt, SettleAt
-//     are compare-and-swaps), so a decision made against an earlier admission
+//     the entry's admission epoch (Unadmit, UnadmitPassed, SetPhase, ReanchorAt, SettleAt,
+//     SettlePassed are compare-and-swaps), so a decision made against an earlier admission
 //     changes nothing. The pump's live-entry branch runs MERGE-ON-PASS
 //     (mergeQueueMergeOnPass, merge_queue_merge.go) for a live, passed,
 //     intent-bearing entry and applies its outcome; it continues only after
@@ -485,16 +485,22 @@ func (s *Server) pumpMergeCandidateQueueWith(ctx context.Context, base mergequeu
 // entry e and reports whether the pump continues:
 //   - merged: the decision settled it inside the lock (D3); otherwise the
 //     merge is a fact and it is settled merged here. Continue.
-//   - settle: SettleAt with the epoch the decision read. Continue on a
-//     settle; a CAS conflict (another admission owns it) stops.
+//   - settle: SettlePassed with the epoch the decision read when e is in
+//     phase passed (the passed branch, #5154), SettleAt when the D8 resume
+//     decided it for a merging or settling entry (resume-branch settles
+//     must still land on a merging entry). Continue on a settle; a CAS
+//     conflict (another admission owns it, or on the passed branch its
+//     phase moved past passed) stops. A forge_merge_refused ejection the
+//     decision already settled under the lock (Settled: its released-claim
+//     reset missed, ADR-093 D4) is a terminal no-op here and continues.
 //   - readvance: UnadmitPassed at the epoch read, returning it to held at
 //     its place so its next admission re-advances it. Continue, bounded by
 //     mergeQueueMaxReadvancesPerPump; a CAS conflict (another admission owns
 //     it, or its phase moved past passed: a concurrent pump stamped merging
 //     and may hold the dispatch claim, #4876) stops.
 //   - await_approval (ADR-112 R3 row 3): start or continue the persisted
-//     approval wait (Store.ApprovalWait, expiry judged on the database
-//     clock). Before expiry the entry holds the line and the pump stops (it
+//     approval wait (Store.ApprovalWaitPassed, expiry judged on the database
+//     clock; #5154: refused once the phase moved past passed). Before expiry the entry holds the line and the pump stops (it
 //     admits nothing else; the next pump re-decides); at expiry it yields as
 //     below. A CAS conflict or a failed write stops.
 //   - yield (ADR-112 R3 rows 2 and 4, or an expired wait): Store.YieldPassed
@@ -514,13 +520,18 @@ func (s *Server) pumpMergeCandidateQueueWith(ctx context.Context, base mergequeu
 //
 // It runs OUTSIDE the merge-intent lock (the pump's detached context): an
 // approval or merge-gate wait is an outcome repeated across pumps, never
-// held inside the lock. So the readvance and both yields compare-and-swap on
-// phase passed as well as the epoch (UnadmitPassed, YieldPassed; #4876):
-// SetPhase(merging) keeps the epoch, and merging is stamped under the lock
-// before every queue claim, so a stale outcome landing after another pump
-// claimed the dispatch is refused instead of returning a claimed entry to
-// held. A decision that released its own claim returns the entry to passed
-// under the lock first (mergeOnPassReleasedToPassed).
+// held inside the lock. So the passed-branch settle, the readvance, the
+// approval wait and both yields compare-and-swap on phase passed as well as
+// the epoch (SettlePassed, UnadmitPassed, ApprovalWaitPassed, YieldPassed;
+// #4876, #5154): SetPhase(merging) keeps the epoch, and merging is stamped
+// under the lock before every queue claim, so a stale outcome landing after
+// another pump claimed the dispatch is refused instead of dropping, ejecting,
+// re-opening or returning a claimed entry. A decision that released its own
+// claim returns the entry to passed under the lock first
+// (mergeOnPassReleasedToPassed). Resume-branch settles stay SettleAt. Not
+// every out-of-lock write is phase-guarded: the merge-gate wait's GateWait
+// (mergeOnPassEnforceGateWait) is still a live + epoch CAS only, a known
+// residual.
 func (s *Server) applyMergeOnPassOutcome(ctx context.Context, e mergequeue.Entry, o mergeOnPassOutcome, readvances *int) bool {
 	log := func(msg string, attrs ...slog.Attr) {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelInfo, msg, append([]slog.Attr{
@@ -549,7 +560,10 @@ func (s *Server) applyMergeOnPassOutcome(ctx context.Context, e mergequeue.Entry
 			// forge's (sanitised) reason on the ejection row.
 			ej = &mergeQueueEjection{ForgeReason: o.ForgeReason, ForgeDetail: o.ForgeDetail}
 		}
-		return s.settleMergeCandidateQueueEntryAtWith(ctx, e, o.State, o.Reason, ej) == admitSettled
+		// #5154: the passed branch moves only a passed entry; the D8
+		// resume's settles (e.Phase merging or settling) stay phase-agnostic.
+		settlePassedOnly := e.Phase == mergequeue.PhasePassed
+		return s.settleMergeCandidateQueueEntryAtPhaseWith(ctx, e, o.State, o.Reason, ej, settlePassedOnly) == admitSettled
 	case mergeOnPassReadvance:
 		if *readvances >= mergeQueueMaxReadvancesPerPump {
 			log("merge queue: merge-on-pass readvance bound reached; the next pump re-decides")
@@ -564,7 +578,7 @@ func (s *Server) applyMergeOnPassOutcome(ctx context.Context, e mergequeue.Entry
 		log("merge queue: merge-on-pass readvances the entry at its place")
 		return true
 	case mergeOnPassAwaitApproval:
-		res, err := s.cfg.MergeQueue.ApprovalWait(ctx, e.ID, e.AdmissionEpoch, s.mergeQueueApprovalWait())
+		res, err := s.cfg.MergeQueue.ApprovalWaitPassed(ctx, e.ID, e.AdmissionEpoch, s.mergeQueueApprovalWait())
 		if err != nil {
 			log("merge queue: the approval wait could not be recorded; the next pump re-decides",
 				slog.String("error", err.Error()))
@@ -1175,8 +1189,8 @@ func (s *Server) setMergeCandidateQueuePhaseAt(ctx context.Context, e mergequeue
 }
 
 // settleMergeCandidateQueueEntryAt is settleMergeCandidateQueueEntry for an
-// admission-owned or merge-on-pass decision: SettleAt at e's admission
-// epoch. admitSettled when the entry is terminal after the call (this call
+// admission-owned decision: SettleAt at e's admission epoch (merge-on-pass
+// settles go through settleMergeCandidateQueueEntryAtPhaseWith, #5154). admitSettled when the entry is terminal after the call (this call
 // settled it, or it already was); admitStale on a CAS conflict or a failed
 // write, with nothing written. An ejection this call settled writes the ONE
 // merge_queue_ejected row with the default detail
