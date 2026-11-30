@@ -27,7 +27,9 @@ verification remains `scripts/verify-change`.
 `cmd_verify` takes the verify lock (see "Scoped verify + the per-repository
 verify lock" below), then runs, in order: `cmd_lint`, the ARCHITECTURE.md
 doc-line budget, `_verify_schema_sync`, `_verify_gate_harnesses`, the site voice
-gate, the site IA gate, the ADR record gate, the gate-image pin check
+gate, the site IA gate, the ADR record gate, the decision-record tripwire
+(`_verify_decision_record_tripwire`, ADR-113 D4 / #4639; see "Decision-record
+tripwire" below), the gate-image pin check
 (`_verify_gate_image_pins`, E51.17), the pipefail grep guard
 (`_verify_pipefail_grep`, #4233; see "Pipefail grep guard" below), the agent-context
 gate (`_verify_agent_context`, #4886), the offline skill-fact warning check
@@ -1025,7 +1027,7 @@ in `deploy/gate-image/README.md`; this section covers the `scripts/test` side.
 
 - **`_verify_gate_image_pins`** runs `scripts/check-gate-image --root $ROOT`
   (STATIC mode: files only, no Docker, no network) right after
-  `_verify_adr_records`. It skips with a printed reason when the script is
+  `_verify_decision_record_tripwire`. It skips with a printed reason when the script is
   missing or not executable, which keeps the fixture ROOT of
   `test-patch-coverage` from running it against a fixture
   (`test-verify-scope`'s fixture ships a recording stub instead, because the
@@ -5064,6 +5066,42 @@ touches a trigger path for a step only an operator can take. Only its
 hermetic harness, `scripts/test-review-prompt-eval`, runs in verify
 (`_verify_gate_harnesses`), proving the control still works.
 
+### Decision-record tripwire (`_verify_decision_record_tripwire`, ADR-113 D4 / [#4639](https://github.com/kuhlman-labs/fishhawk/issues/4639))
+
+The architect arm renders its decision record from the committed FROZEN tree
+`backend/internal/agenteval/testdata/planreview-catchrate/decision-record/`
+(`docs/adr/index.json` plus every record an architect corpus case selects),
+so an unrelated ADR landing leaves its fingerprint, and the evidence record,
+current. `scripts/test verify` holds that tree to the live `docs/adr` with
+`_verify_decision_record_tripwire`, right after `_verify_adr_records` and
+before the `--no-tests` return. It runs
+`(cd backend && go run ./internal/agenteval/catchrategate --decision-record-tripwire)`,
+which assembles each case's decision record over both trees and compares a
+selection digest of every rendered-block input
+(`backend/internal/agenteval/README.md` § "Frozen decision-record tree
+(ADR-113 D4)"). A difference exits 1 naming the case, each differing ADR and
+the differing half, and the remedy: re-freeze with
+`catchrategate --freeze-decision-record`, confirm the tripwire is green, then
+re-record the architect arm
+(`docs/compliance/planreview-catchrate-evidence.md` § "Tripwire red").
+
+Contrast "Why it runs OUTSIDE `scripts/test verify`" above: the tripwire
+needs no model, no credential, no network and no Docker, so it runs IN verify
+(and under `--no-tests` and `--in-gate-image`), and an implement agent can
+clear it by re-freezing. Re-pinning the arm stays an operator step, which is
+why the tripwire reddens drift early rather than waiting for the evidence
+check to read STALE.
+
+Skip key: only an ABSENT `backend/internal/agenteval/catchrategate` package
+directory skips, with a printed reason. That is the fixture ROOT of
+`test-patch-coverage`, `test-verify-scope`, `test-in-gate-image` and
+`test-check-pipefail-grep`, none of which needs an edit. A directory without
+`main.go` FAILS (`refusing to skip`), and a missing `go` fails as a non-zero
+`go run`, so a deleted or unbuildable gate is never read as a skip. Its
+`backend/internal/basedelta` row (`realLegTable`) declares the Go test inputs
+plus `docs/adr/**`; the frozen tree and the corpus are package data under
+`backend/internal/agenteval`.
+
 ### Residuals, stated
 
 - **Standing only once the CI job is installed.** `.github/workflows/**` is
@@ -5072,11 +5110,15 @@ hermetic harness, `scripts/test-review-prompt-eval`, runs in verify
 - **The trigger list is not the whole prompt dependency graph.**
   `prompt.Build` imports `backend/internal/plan` (and
   `backend/internal/securityscan`); a change there that alters the rendered
-  plan-review prompt does not trigger the check. Likewise `docs/adr/` is not
-  a trigger, yet the architect arm embeds `docs/adr/index.json`, so an ADR
-  landing moves its rendered prompt. The record's per-arm fingerprints cover
-  the rendered arm prompts, so the next triggered run, or `--always`, fails
-  that record as stale, naming the arm.
+  plan-review prompt does not trigger the check. The record's per-arm
+  fingerprints cover the rendered arm prompts, so the next triggered run, or
+  `--always`, fails that record as stale, naming the arm. `docs/adr/` is not
+  a trigger either, but an ADR landing no longer moves the architect arm: it
+  renders the committed FROZEN decision-record tree under the
+  `testdata/planreview-catchrate/` trigger, not the live
+  `docs/adr/index.json` (ADR-113 D4 / #4639). A landing that changes a record
+  a corpus case selects is reported in-loop by the decision-record tripwire
+  below, whose remedy is re-freeze, then re-pin the architect arm.
 - **The matcher's Go source is not fingerprinted.** A `ClassifyCatch` change
   without a `catchRuleVersion` bump leaves the record fresh;
   `planreviewcatch.go` is a trigger path, so the gate still runs on it.
@@ -5124,7 +5166,7 @@ runs (`bash`, `git`, `mktemp`, `rm`) plus, where a case wants one, a stub
 `$STUB_GO_STDERR` when set and exits as told. No network, no
 Docker, no model, never the real `go`; `origin/main` is seeded with
 `git update-ref`, not a push into a bare repo, so no detached
-`git maintenance` child outlives a fixture (docs/agents/testing.md, #3503). 68
+`git maintenance` child outlives a fixture (docs/agents/testing.md, #3503). 73
 assertions: c1 no trigger → 0, gate not run; c2 committed trigger change +
 passing gate → 0, gate run from `backend/` as
 `run ./internal/agenteval/catchrategate`; c3 failing gate → 1 naming the
@@ -5158,6 +5200,17 @@ selector-shaped line BEFORE the STALE list is not the one named; s2 a
 non-STALE failure and s2b a STALE list with no selector → the generic line,
 no `re-record only`; s3 run WITHOUT merging the streams, a passing gate's
 stdout stays on the script's stdout and its stderr on the script's stderr.
+The decision-record tripwire leg (ADR-113 D4 / #4639), with `scripts/test`
+sourced lib-only under the same stub `go`: c31 the catchrategate directory
+absent → 0 with the skip reason, `go` never run; c32 `main.go` present → the
+stub runs once from `$ROOT/backend` as
+`run ./internal/agenteval/catchrategate --decision-record-tripwire` and the
+leg returns 0; c33 a stub exiting 1 fails the leg under `set -e`; c34 the REAL
+`cmd_verify --no-tests`, every other leg and test loop stubbed, a
+harness-owned `FISHHAWK_VERIFY_LOCK_PATH` and OWNER unset, runs the stub
+between the ADR gate and the pin check and never reaches the test loop; c35
+the directory present without `main.go` → non-zero, `refusing to skip`, `go`
+never run.
 
 Counterfactuals (each run by mutating a branch BODY, never deleting a
 referenced declaration): every exit-2 guard replaced with a fall-through to
@@ -5172,7 +5225,12 @@ the gate's exit reddens c3, and removing `test-review-prompt-eval` from the
 the STALE branch reddens s1, s1b and s1c, matching the selector over the
 whole stderr reddens s1c, dropping the selector requirement reddens s2b,
 dropping the stderr re-emit reddens s1 and s3, and opening fd 3 INSIDE the
-command substitution (which captures the gate's stdout too) reddens s3. The mktemp and flag-shaped-base
+command substitution (which captures the gate's stdout too) reddens s3.
+Deleting the `_verify_decision_record_tripwire` call from `cmd_verify`
+reddens c34 and `TestVerifyLegsCoveredByDeclaration` (a stale table entry);
+replacing the directory check with `false` reddens c31, the `main.go` check
+with `false` reddens c35, and appending `|| true` to the `go run` line
+reddens c33. The mktemp and flag-shaped-base
 guards stay exit 2 under deletion (a downstream redirect or ref-resolution
 failure also exits 2), so c19 and c23 assert the guard's own message.
 

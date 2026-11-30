@@ -2077,6 +2077,36 @@ _verify_adr_records() {
   "$ROOT/scripts/check-adr"
 }
 
+# _verify_decision_record_tripwire: hold the architect catch-rate arm's FROZEN
+# decision-record tree (backend/internal/agenteval/testdata/planreview-catchrate/
+# decision-record/) selection-equivalent to the live docs/adr (ADR-113 D4 /
+# #4639). It runs `catchrategate --decision-record-tripwire`, which assembles
+# every architect corpus case's decision record over both trees and compares a
+# digest of every rendered-block input. An ADR that changes no record a case
+# selects leaves it green; a change to a selected record (bytes, index entry,
+# a newly selected amendment) exits 1 naming the case, the ADR and the
+# differing half, with the remedy: re-freeze (`catchrategate
+# --freeze-decision-record`), then re-record the architect arm. It needs no
+# Docker, no network and no credential, so it runs before the --no-tests
+# return and in the gate image. Only an ABSENT catchrategate package directory
+# skips (the fixture ROOTs of scripts/test-patch-coverage, test-verify-scope,
+# test-in-gate-image and test-check-pipefail-grep); a directory without main.go
+# FAILS, and a missing `go` fails too, so neither can hide a deleted gate. Long
+# form: scripts/README.md § "Decision-record tripwire".
+_verify_decision_record_tripwire() {
+  local cg_dir="$ROOT/backend/internal/agenteval/catchrategate"
+  if [ ! -d "$cg_dir" ]; then
+    echo "scripts/test: no backend/internal/agenteval/catchrategate package — skipping the decision-record tripwire" >&2
+    return 0
+  fi
+  if [ ! -f "$cg_dir/main.go" ]; then
+    echo "scripts/test: decision-record tripwire: $cg_dir exists but has no main.go; refusing to skip" >&2
+    return 1
+  fi
+  printf '>>> catchrategate --decision-record-tripwire\n'
+  ( cd "$ROOT/backend" && go run ./internal/agenteval/catchrategate --decision-record-tripwire )
+}
+
 # _verify_gate_image_pins: run scripts/check-gate-image in STATIC mode over the
 # COMMITTED tree (E51.17 / #3966). It holds deploy/gate-image/Dockerfile's ARG
 # pins to go.work / */go.mod, the workflow go-version and golangci-lint pins,
@@ -2664,8 +2694,9 @@ _release_verify_lock() {
 # slow test loop. The doc line budget and schema-sync drift are checked NEXT
 # (each <1s) so a docs defect fails in-loop, still ahead of the slow test loop,
 # as are the gate harnesses, the site voice gate (#2261), the site IA gate
-# (E12.7 / #2318), the ADR record gate (E78.1 / #3722), the gate-image pin
-# check (E51.17 / #3966), and the pipefail grep guard (#4233). `--no-tests`
+# (E12.7 / #2318), the ADR record gate (E78.1 / #3722), the decision-record
+# tripwire (ADR-113 D4 / #4639), the gate-image pin check (E51.17 / #3966),
+# and the pipefail grep guard (#4233). `--no-tests`
 # stops right after those legs. The legs
 # stay INLINE here rather than behind a helper: scripts/test-patch-coverage and
 # scripts/test-schema-sync-verify assert their order by reading this function's
@@ -2686,6 +2717,7 @@ cmd_verify() {
   _verify_site_voice
   _verify_site_ia
   _verify_adr_records
+  _verify_decision_record_tripwire
   _verify_gate_image_pins
   _verify_pipefail_grep
   _verify_agent_context

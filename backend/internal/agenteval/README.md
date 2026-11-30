@@ -565,7 +565,9 @@ conventions arms it carries the `architect` persona arm, which renders each
 case through the production persona builder (`backend/internal/personaprompt`)
 over the REAL `docs/review/architect-remit.md` and the ADR-084 D4(b)
 (ADR-084 has no `docs/adr` record yet; it is read from the tracker)
-decision-record selection from the REAL `docs/adr/index.json`, and measures
+decision-record selection from the committed FROZEN decision-record tree
+(`testdata/planreview-catchrate/decision-record/`, ADR-113 D4; § "Frozen
+decision-record tree (ADR-113 D4)"), and measures
 both a catch rate (plans conflicting with a recorded decision) and a
 false-alarm rate (conforming plans) before the architect is enabled.
 
@@ -573,14 +575,16 @@ false-alarm rate (conforming plans) before the architect is enabled.
 |---|---|
 | `planreviewcatch.go` | the catch corpus loader, the two conventions arms, catch rule v5 (attribution-AND-probe plus the per-rule category predicate, step anchor and clean kind; `ClassifyCatch`, `ClassifyCatchTrial`, the shared `classifyCatchConcerns`), `RunCatchRateArm`, `CompareCatchRateArms`, the tolerance and the power floor |
 | `planreviewpersona.go` | the architect persona arm: the fixed declaration, the filesystem document fetcher, `PersonaArmPrompt`, the strict persona-case loader (`LoadPersonaCatchCorpus`), `ClassifyPersonaTrial` (production decode + persona-ingest controls), `RunPersonaCatchArm`, `SamplesPerCaseForPersona` (E78.11 / #4313) |
+| `planreviewfrozenrecord.go` | the frozen decision-record tree (ADR-113 D4 / #4639): `DecisionRecordSelectionDigest`, the tripwire `CheckDecisionRecordTripwire` and the freeze `FreezeDecisionRecord` |
 | `planreviewevidence.go` | the arm table (`catchRateArmTable`), the arm-keyed v2 evidence record, per-arm and record fingerprints, the pinned per-arm baseline, the v2 trial sidecar, `RecordCatchRateEvidence`, `CheckCatchRateEvidence`, the legacy v1 reader |
 | `planreviewrescore.go` | the offline re-score of a recorded trial sidecar (v2, or a legacy v1 sidecar's two conventions arms) under the CURRENT corpora and catch rule (`RescoreCatchRateTrials`, `CatchRateRescore.Render`): a diagnostic per-arm lower bound that never writes (E55.22 / #4355) |
 | `planreviewcalibrate.go` | the calibration dry run (`CalibrateCatchRateArm`): one arm's per-case 30–80% band table, never written as evidence (E78.11 / #4313) |
 | `planreviewdiag.go` | the live-run diagnostics file (`planreview-diag.jsonl`: per-trial lines, miss classes, arm summaries, credential redaction), the subset dry-run knobs and `RecordCatchRateEvidenceWithDiagnostics`; diagnostic only and NOT a trigger path (E55.21 / #4350) |
-| `catchrategate/` | the offline gate command (`go run ./internal/agenteval/catchrategate` from `backend/`), and its `--rescore` diagnostic |
+| `catchrategate/` | the offline gate command (`go run ./internal/agenteval/catchrategate` from `backend/`), its `--rescore` diagnostic, and the `--freeze-decision-record` / `--decision-record-tripwire` modes |
 | `planreviewcatchlive_test.go` | the double-gated live measurement of EVERY arm, or of the arms `FISHHAWK_AGENTEVAL_PLANREVIEW_ARMS` selects (`TestPlanReviewCatchRateLive`, which writes the diagnostics file on every run) plus the offline wiring test (`TestPlanReviewCatchRateLive_WiresCatchRateGeneratorModel`) that runs in every verify |
 | `planreviewpersonalive_test.go` | the double-gated live calibration dry run (`TestCatchRateCalibrationLive`) plus its offline knob and wiring tests |
 | `testdata/planreview-catchrate/` | the representative conventions fixture, the operator-recorded `evidence.json` (first baseline pinned 2026-10-10) and, from E55.18 / #4253 on, its trial sidecar `evidence.trials.json` |
+| `testdata/planreview-catchrate/decision-record/` | the FROZEN decision-record tree the architect arm renders: `docs/adr/index.json` plus every record a corpus case selects, written only by `catchrategate --freeze-decision-record` (ADR-113 D4 / #4639) |
 | `testdata/planreview-persona-corpus/architect/` | the nine architect cases, six catch and three clean (`persona_case.json` + a SYNTHETIC-provenance `case.md` each); the E55.26 / #4453 calibration cut none (run-book Step 1d "Results") |
 
 ### Generator model
@@ -1086,8 +1090,12 @@ conventions cases and three architect catch cases; the operator's Step 1d
 calibration (2026-10-16) cut none and kept all eight at the ceiling, so both
 counts stand. A later cut changes the conventions arms' `samples_per_case`
 again. `CatchRateInputs` names the
-miss corpus, the conventions fixture, the persona corpus and the checkout root
-the persona arm reads its documents from.
+miss corpus, the conventions fixture, the persona corpus, the checkout root
+the persona arm reads its remit and LIVE corpus premises from, and
+`DecisionRecordRoot`, the frozen tree its decision record renders from.
+`catchRateArmTable` refuses an unset `DecisionRecordRoot`
+(`CatchRateInputs.DecisionRecordRoot is unset`) before building the table, so
+an empty root never falls back to the live `docs/adr`.
 
 **The conventions arms.** Each case renders through the REAL `prompt.Build("plan_review")` twice:
 `ArmWithoutConventions` (no conventions section) and `ArmWithConventions` (the
@@ -1107,8 +1115,12 @@ case through `personaprompt.Build` — the SAME builder the review loop uses —
 under a fixed declaration (persona `architect`, remit
 `docs/review/architect-remit.md`, severity cap `medium`, decision record
 `docs/adr/index.json`, category `decision_record`, repository
-`kuhlman-labs/fishhawk`, a fixed 40-hex fixture commit label). Documents come
-from the checkout through a filesystem fetcher (any other ref is refused; a
+`kuhlman-labs/fishhawk`, a fixed 40-hex fixture commit label). The arm table
+renders through `PersonaArmPromptWithRecord(c, repoRoot, recordRoot)`: the
+remit from the checkout, the decision record from the FROZEN tree
+(`PersonaArmPrompt(c, r)` is the same call with `recordRoot = r`, the live
+tree, which the committed-corpus checks below use). Documents come
+from each root through a filesystem fetcher (any other ref is refused; a
 missing file is `forge.ErrNotFound`) inside a real `repodoc.Resolver` at the
 production `DefaultMaxBytes` cap, and the decision record is
 `decisionrecord.Assemble` over `personaprompt.ChangePaths(plan scope, nil)`.
@@ -1202,9 +1214,119 @@ pins the body floor as a deliberate #4399 tripwire. **The 2026-10-14 architect
 evidence record was measured index-only and is stale** (the rendered persona
 prompt changed) until an operator re-records the arm.
 
-**ADR churn stales the architect arm.** Its fingerprint covers the rendered
-persona prompt, which embeds the real index, so an ADR landing stales THAT arm
-(the stale message names it) even though `docs/adr/` is not a trigger path.
+**ADR churn no longer stales the architect arm by itself.** Its fingerprint
+covers the rendered persona prompt, whose decision record comes from the
+frozen tree, so an ADR landing leaves the fingerprint unchanged. Only a change
+to a record a corpus case selects matters, and the decision-record tripwire
+below reports that in-loop; the fix is re-freeze, then re-pin the arm.
+
+### Frozen decision-record tree (ADR-113 D4)
+
+ADR-113 D4, as amended by ADR-120 (#4639), freezes the architect arm's
+decision record. `testdata/planreview-catchrate/decision-record/docs/adr/`
+holds `index.json` plus every record an architect corpus case's selection
+fetches (17 records when frozen). Only the freeze tool writes it.
+
+**What is frozen and what stays live.** FROZEN: the decision record the arm
+renders (`CatchRateInputs.DecisionRecordRoot`; catchrategate
+`--decision-record-root`, default the committed tree). LIVE, from the checkout:
+the architect remit; the corpus premises and `min_matched_records`
+(`LoadPersonaCatchCorpus` over `RepoRoot`, so a governing premise broken in
+the live index fails the load and one broken only in the frozen index does not,
+`TestCatchRateArmTable_PremisesReadTheLiveIndex`); the committed-corpus checks
+above (governing entries after truncation, matched record bodies, no leak);
+and index-size headroom (`decisionrecord` `TestShippedIndex_WithinInjectionCap`).
+Production plan reviews read the live tree; `decisionrecord` and `repodoc` are
+unchanged. The arm, the tripwire and the freeze share one assembly
+(`assembleArchitectRecord`: the arm's fixed request over
+`personaprompt.ChangePaths(plan scope, nil)`), so they cannot drift apart.
+
+**The selection digest** (`DecisionRecordSelectionDigest`, `sha256:<hex>`,
+domain tag `architect-decision-record-selection-v2`) covers
+`PromotedAmendments` and, per section (included, excerpted, dropped) in rank
+order, each record's id and these inputs, each put separately:
+
+- every record: its rendered index entry (`decisionrecord.RenderIndex` over a
+  one-record index, which carries status, `amended_by` and `superseded_by`),
+  `Rank`, `MatchedPaths`, `RankPaths`, `Via` and `AmendsVia`;
+- a shown (included or excerpted) record: its Document's `Path`, `Commit`,
+  `ContentHash`, `Rendering`, `Truncated` and shown `Content`, which are every
+  Document field repodoc `renderBody` reads, so with the match fields they are
+  every input of the record and excerpt framing (`grounded = false`, as the
+  arm renders);
+- a dropped record: the record path the dropped-record framing renders.
+
+It EXCLUDES, as ADR-113 D4's accepted residual, the whole index
+(`Index.Content`, `Index.ContentHash`), `TotalRecords` and
+`RecordPathConvention`, and the measurement-only fields `OriginalBytes`,
+`RenderedBytes`, `DroppedBytes`, `RenderingBytes`, `DeclarationSite`,
+`BaseSource` and `Selection.CapBytes` / `IncludedBytes`. **`CapBytes` is
+excluded on `Assemble`'s invariant that no record Document is truncated**:
+`renderBody` reads `CapBytes` only on a truncated document.
+`TestDecisionRecordSelectionDigest_RecordBlocksDependOnlyOnDigestedFields`
+asserts that invariant (no shown record in any committed selection has
+`Truncated` set). It also perturbs every non-digested Document field on every
+shown record and asserts that the record blocks exactly as the arm renders them
+(`Selection.PromptDocuments(false)[1:]`) are byte-identical and the digest is
+unchanged, so a renderer that starts reading an omitted field goes red.
+`TestDecisionRecordSelectionDigest_CoversEachRenderedField` moves the digest by
+changing each digested field alone, and its `excluded-residual` subtest pins
+the exclusions.
+
+**Accepted residual: index-only governing records.** A case's governing
+records with `applies_to: []` reach the arm only as index lines, and the
+digest excludes the whole index, so a change to such an entry does not trip
+the tripwire. Examples are ADR-091 and ADR-095 for
+`adr091-merge-without-review-coverage`. Their premises stay live: the loader
+still checks their status, `superseded_by` and `amended_by` against the live
+index. A non-conforming record path, which changes the production framing
+through `RecordPathConvention`, is the same residual (`scripts/check-adr`'s
+path convention makes it unlikely).
+
+**The tripwire** (`CheckDecisionRecordTripwire(corpusDir, liveRoot,
+frozenRoot)`; `catchrategate --decision-record-tripwire`; the
+`scripts/test verify` leg `_verify_decision_record_tripwire`) assembles every
+architect case over both trees and compares the digests. On a mismatch it
+returns ONE error (`ErrDecisionRecordTripwire`) naming each differing case and
+ADR with one of: `selected live but not frozen`, `selected frozen but not
+live`, `section or rank differs (live <section>#<rank>, frozen
+<section>#<rank>)`, or `entry differs:` and each differing half (`index
+entry`, `rank keys`, `record path`, `path`, `commit`, `content hash`,
+`rendering`, `truncated`, `document bytes`; `entry digest differs` when the
+digests differ but no half does, never green). The error ends with the remedy:
+re-freeze, confirm the tripwire is green, re-record the architect arm
+(`FISHHAWK_AGENTEVAL_PLANREVIEW_ARMS=architect`, the run-book). So an
+`applies_to: []` ADR touching no selected record leaves both the tripwire and
+the fingerprint unchanged, while a byte or index-entry change to a selected
+record, a newly selected amendment, or a change outside an excerpt's Decision
+section (its `ContentHash` moves) trips it (`TestFrozenDecisionRecord_*`). It
+fails closed, with distinct wrapped errors, on an absent corpus, a frozen root
+with no `docs/adr/index.json`, a missing frozen record and a live assembly
+error (`TestDecisionRecordTripwire_FailsClosed`). The verify leg skips only
+when the `catchrategate` package directory is absent; a present directory
+without `main.go` fails (`scripts/README.md` § "Decision-record tripwire").
+
+**The freeze** (`FreezeDecisionRecord`; `catchrategate
+--freeze-decision-record`) replaces only `<frozenRoot>/docs/adr` with the
+paths the assembly fetches for any case (the index, and the topics file once
+ADR-120 D2 lands) plus every matched record. It refuses, before anything is
+written:
+
+- an empty frozen root;
+- a frozen root that is or contains the live root, and a frozen `docs/adr` that
+  resolves (symlinks evaluated on its longest existing ancestor) onto, into or
+  above the live `docs/adr`;
+- a source path outside `docs/adr/`, and a source that is not a regular file or
+  resolves outside the live `docs/adr`.
+
+It writes to a temp dir beside the target and swaps it in, so stale files go,
+then re-runs the tripwire and returns its error: a freeze is never reported
+done unless it is selection-equivalent.
+`TestFreezeDecisionRecord_CommittedTreeIsItsOwnFreeze` pins the committed
+tree's exact file set and bytes. Tests that mutate either tree build their own
+temp freeze (`frozenPersonaRepo`) and never write under the committed tree.
+The operator's recording sequence (freeze, tripwire, record, one commit) is in
+`docs/compliance/planreview-catchrate-evidence.md`.
 
 ### Security persona arms (E80.17 / #4314)
 
@@ -1804,16 +1926,25 @@ unavailable corpus or fixture, a usage error, `--print-fingerprint` — ends
 with the rule line (`agenteval.CatchRateRule`: the 0.10 tolerance, the
 pinned-baseline rule, the 136-trial floor and its derivation), on stdout for
 a pass and on stderr otherwise, so `--print-fingerprint`'s stdout stays the
-bare digest.
+bare digest. The two decision-record modes are the exception: they are not
+catch-rate verdicts and print no rule line.
 `--print-fingerprint` prints the current fingerprint so an operator can confirm
 staleness against the record's `prompt_fingerprint`. `--persona-corpus` and
 `--repo-root` (E78.11 / #4313) point the architect arm at a persona corpus and
-at the checkout its documents (`docs/review/architect-remit.md`, `docs/adr/`)
-are read from; they default to the committed persona corpus and the parent of
-the backend module root. `--rescore` runs the
+at the checkout its remit (`docs/review/architect-remit.md`) and LIVE corpus
+premises (`docs/adr/index.json`) are read from; they default to the committed
+persona corpus and the parent of the backend module root.
+`--decision-record-root` (ADR-113 D4 / #4639) is the frozen tree the arm's
+decision record renders from, defaulting to the committed
+`testdata/planreview-catchrate/decision-record`. `--freeze-decision-record`
+rewrites that tree from the live `docs/adr` and prints each written path (exit
+0; 1 refused or not selection-equivalent), and `--decision-record-tripwire`
+exits 0 when it is selection-equivalent, or 1 naming each differing case and
+ADR (§ "Frozen decision-record tree (ADR-113 D4)"). `--rescore` runs the
 offline re-score below (exit 0, report on stdout, the rule line on stderr,
-never `catchrategate: PASS`; exit 1 when it cannot re-score); it is mutually
-exclusive with `--print-fingerprint` (exit 2). Defaults resolve to the
+never `catchrategate: PASS`; exit 1 when it cannot re-score).
+`--freeze-decision-record`, `--decision-record-tripwire`, `--rescore` and
+`--print-fingerprint` are mutually exclusive (exit 2). Defaults resolve to the
 committed testdata paths under the backend module root, found by walking up
 from the working directory. It makes no model call and opens no network.
 
@@ -2097,6 +2228,8 @@ FISHHAWK_AGENTEVAL_CALIBRATION_LIVE=1 FISHHAWKD_ANTHROPIC_API_KEY=... \
 scripts/test single -run 'TestLoadPlanReviewCatch|TestCatchRate|TestCatchCorpus|TestCommittedCatch|TestCatchRuleV4|TestCatchRuleV5|TestCatchRule_|TestRescoreCatchRateTrials|TestClassifyCatch|TestRunCatchRateArm|TestCompareCatchRateArms|TestMinCatchRateTrials|TestCheckCatchRateEvidence|TestRecordCatchRateEvidence|TestREADMEMinimalCatchRateEvidence|Persona|Security|TestCalibrat' ./backend/internal/agenteval/
 (cd backend && go run ./internal/agenteval/catchrategate)
 (cd backend && go run ./internal/agenteval/catchrategate --rescore)   # diagnostic lower bound, never a PASS
+(cd backend && go run ./internal/agenteval/catchrategate --decision-record-tripwire)   # frozen vs live decision record
+(cd backend && go run ./internal/agenteval/catchrategate --freeze-decision-record)     # re-freeze, then re-record the architect arm
 
 # Live plan-review catch-rate arms (opt-in; makes real model calls; dry run unless RECORD=1):
 FISHHAWK_AGENTEVAL_PLANREVIEW_LIVE=1 FISHHAWKD_ANTHROPIC_API_KEY=... \

@@ -133,7 +133,8 @@ var (
 )
 
 // committedPersonaScript maps each committed persona case's RENDERED persona
-// prompt to its scripted answers. Computed once per test process.
+// prompt — the live remit, the committed frozen decision record, as the arm
+// renders it — to its scripted answers. Computed once per test process.
 func committedPersonaScript(t *testing.T) map[string]personaScriptCase {
 	t.Helper()
 	personaScriptOnce.Do(func() {
@@ -144,7 +145,7 @@ func committedPersonaScript(t *testing.T) map[string]personaScriptCase {
 		}
 		personaScript = make(map[string]personaScriptCase, len(cases))
 		for _, c := range cases {
-			r, err := PersonaArmPrompt(c, personaTestRepoRoot)
+			r, err := PersonaArmPromptWithRecord(c, personaTestRepoRoot, committedFrozenRecordRoot)
 			if err != nil {
 				personaScriptErr = err
 				return
@@ -293,13 +294,18 @@ func setArmSamples(arms CatchRateEvidenceArms, name string, n int) {
 // committedCatchInputs is the committed arm-table inputs.
 func committedCatchInputs() CatchRateInputs {
 	return CatchRateInputs{
-		CorpusDir:         committedCatchCorpus,
-		ConventionsPath:   committedCatchConventions,
-		PersonaCorpusDir:  committedPersonaCorpus,
-		SecurityCorpusDir: committedSecurityCorpus,
-		RepoRoot:          personaTestRepoRoot,
+		CorpusDir:          committedCatchCorpus,
+		ConventionsPath:    committedCatchConventions,
+		PersonaCorpusDir:   committedPersonaCorpus,
+		SecurityCorpusDir:  committedSecurityCorpus,
+		RepoRoot:           personaTestRepoRoot,
+		DecisionRecordRoot: committedFrozenRecordRoot,
 	}
 }
+
+// committedFrozenRecordRoot is the committed FROZEN decision-record tree
+// (ADR-113 D4) from this package directory. No test writes under it.
+const committedFrozenRecordRoot = "testdata/planreview-catchrate/decision-record"
 
 const testCatchModel = "fixture-generator-model"
 
@@ -1902,7 +1908,8 @@ func TestCatchRatePromptFingerprint_RenderErrorPropagates(t *testing.T) {
 
 // copyPersonaRepo copies the documents the architect arm reads (docs/review
 // and docs/adr) into a temp checkout root and returns the committed inputs
-// pointed at it.
+// pointed at it. DecisionRecordRoot stays the committed frozen tree, read-only:
+// a test that mutates either tree uses frozenPersonaRepo.
 func copyPersonaRepo(t *testing.T) CatchRateInputs {
 	t.Helper()
 	root := t.TempDir()
@@ -1929,6 +1936,21 @@ func copyPersonaRepo(t *testing.T) CatchRateInputs {
 	}
 	in := committedCatchInputs()
 	in.RepoRoot = root
+	return in
+}
+
+// frozenPersonaRepo is copyPersonaRepo with DecisionRecordRoot a fresh temp
+// frozen tree written by FreezeDecisionRecord from that copy, so a test may
+// mutate the live copy (L = RepoRoot) or the frozen tree (F =
+// DecisionRecordRoot) and does not depend on whether the committed freeze is
+// current.
+func frozenPersonaRepo(t *testing.T) CatchRateInputs {
+	t.Helper()
+	in := copyPersonaRepo(t)
+	in.DecisionRecordRoot = t.TempDir()
+	if _, err := FreezeDecisionRecord(committedPersonaCorpus, in.RepoRoot, in.DecisionRecordRoot); err != nil {
+		t.Fatalf("freeze the copied checkout: %v", err)
+	}
 	return in
 }
 
@@ -2163,13 +2185,21 @@ func TestCheckCatchRateEvidence_PerArmStaleness(t *testing.T) {
 	}
 }
 
-// personaScriptFor is committedPersonaScript over another checkout root (the
-// rendered prompts differ only by that checkout's documents).
+// personaScriptFor is committedPersonaScript over another checkout root's
+// remit, with the decision record from the committed frozen tree — the bytes
+// copyPersonaRepo's inputs render.
 func personaScriptFor(t *testing.T, repoRoot string) map[string]personaScriptCase {
+	t.Helper()
+	return personaScriptForInputs(t, CatchRateInputs{RepoRoot: repoRoot, DecisionRecordRoot: committedFrozenRecordRoot})
+}
+
+// personaScriptForInputs is committedPersonaScript over in's checkout root
+// (remit) and in's frozen decision-record tree, as the arm renders them.
+func personaScriptForInputs(t *testing.T, in CatchRateInputs) map[string]personaScriptCase {
 	t.Helper()
 	out := map[string]personaScriptCase{}
 	for _, c := range loadCommittedPersona(t) {
-		r, err := PersonaArmPrompt(c, repoRoot)
+		r, err := PersonaArmPromptWithRecord(c, in.RepoRoot, in.DecisionRecordRoot)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2674,4 +2704,46 @@ func TestCatchRateFalseAlarmPartition_RoundTrips(t *testing.T) {
 			}
 		})
 	}
+}
+
+// ---------------------------------------------------------------------------
+// ADR-113 D4 (#4639): the arm table's frozen decision-record root.
+// ---------------------------------------------------------------------------
+
+// TestCatchRateArmTable_RefusesAnUnsetDecisionRecordRoot: an empty
+// DecisionRecordRoot is refused by name, never read as the live tree.
+func TestCatchRateArmTable_RefusesAnUnsetDecisionRecordRoot(t *testing.T) {
+	in := committedCatchInputs()
+	in.DecisionRecordRoot = ""
+	if _, err := catchRateArmTable(in); err == nil || !strings.Contains(err.Error(), "CatchRateInputs.DecisionRecordRoot is unset") {
+		t.Fatalf("err = %v, want the unset-root refusal", err)
+	}
+	if _, err := CatchRatePromptFingerprint(in, testCatchModel); err == nil || !strings.Contains(err.Error(), "CatchRateInputs.DecisionRecordRoot is unset") {
+		t.Fatalf("fingerprint err = %v, want the unset-root refusal", err)
+	}
+}
+
+// TestCatchRateArmTable_PremisesReadTheLiveIndex: the corpus premises are
+// checked against the LIVE index (RepoRoot), never the frozen one — a premise
+// broken in L alone fails the load naming it; broken in F alone it does not.
+func TestCatchRateArmTable_PremisesReadTheLiveIndex(t *testing.T) {
+	const old = `"path": "docs/adr/002-postgres-access-layer-sqlc-pgx-vs-orm.md",
+      "status": "accepted",`
+	const broken = `"path": "docs/adr/002-postgres-access-layer-sqlc-pgx-vs-orm.md",
+      "status": "proposed",`
+	t.Run("broken in the live tree", func(t *testing.T) {
+		in := frozenPersonaRepo(t)
+		replaceOnce(t, filepath.Join(in.RepoRoot, filepath.FromSlash(personaArchitectIndexPath)), old, broken)
+		_, err := catchRateArmTable(in)
+		if err == nil || !strings.Contains(err.Error(), "persona corpus unavailable") || !strings.Contains(err.Error(), "governing record ADR-002") {
+			t.Fatalf("err = %v, want the live premise refusal naming ADR-002", err)
+		}
+	})
+	t.Run("broken in the frozen tree", func(t *testing.T) {
+		in := frozenPersonaRepo(t)
+		replaceOnce(t, filepath.Join(in.DecisionRecordRoot, filepath.FromSlash(personaArchitectIndexPath)), old, broken)
+		if _, err := catchRateArmTable(in); err != nil {
+			t.Fatalf("a frozen-only premise break failed the arm table: %v (the premises must read the live index)", err)
+		}
+	})
 }
