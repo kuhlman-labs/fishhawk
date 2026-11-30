@@ -134,6 +134,7 @@ func TestCrewMessageTools_LocalRefusals(t *testing.T) {
 		"negative sequence":     {Sequence: -1},
 		"sequence with filter":  {Sequence: 7, RunID: "11111111-1111-1111-1111-111111111111"},
 		"sequence with limit":   {Sequence: 7, Limit: 5},
+		"sequence with repo":    {Sequence: 7, Repository: "kuhlman-labs/fishhawk"},
 		"wait without sequence": {Wait: 5, RecipientRole: "captain"},
 	} {
 		if _, _, err := r.readCrewMessages(ctx, nil, in); err == nil {
@@ -194,6 +195,7 @@ func TestReadCrewMessages_RoutesByInput(t *testing.T) {
 	for _, in := range []ReadCrewMessagesInput{
 		{RecipientRole: "captain", State: "open", Limit: 10},
 		{RunID: "11111111-1111-1111-1111-111111111111"},
+		{Repository: "kuhlman-labs/fishhawk"},
 		{},
 	} {
 		_, out, err := lr.readCrewMessages(ctx, nil, in)
@@ -207,6 +209,7 @@ func TestReadCrewMessages_RoutesByInput(t *testing.T) {
 	wantList := []string{
 		"GET /v0/crew-messages?limit=10&recipient_role=captain&state=open",
 		"GET /v0/crew-messages?run_id=11111111-1111-1111-1111-111111111111",
+		"GET /v0/crew-messages?repository=kuhlman-labs%2Ffishhawk",
 		"GET /v0/crew-messages",
 	}
 	for i, w := range wantList {
@@ -434,5 +437,49 @@ func TestConvertCrewFinding_FloorOverBudget(t *testing.T) {
 	if len(raw) > budget || out.Elisions == nil || out.Elisions.Tier != floorTierName ||
 		out.Message.SentSequence != 7 || out.Concern.ID != "22222222-2222-2222-2222-222222222222" {
 		t.Errorf("out (%d bytes) = %+v, want the floor within %d bytes", len(raw), out.Elisions, budget)
+	}
+}
+
+// crewRepositoryRecordBody is a watch-sent escalation on the ADR-151 D7
+// repository anchor (E116.4 / #5713).
+const crewRepositoryRecordBody = `{"sent_sequence":9,"thread_root_sequence":9,"message_type":"escalation","sender_role":"watch","recipient_role":"captain","anchor":{"repository":"kuhlman-labs/fishhawk"},"response_required":true,"state":"open","round":0,"sent_at":"2026-11-30T00:00:00Z"}`
+
+// TestCrewMessageRecord_RepositoryAnchorDecodes: a repository-anchored record
+// decodes with its anchor and no other anchor member.
+func TestCrewMessageRecord_RepositoryAnchorDecodes(t *testing.T) {
+	b := &crewStub{body: crewRepositoryRecordBody}
+	r := digestResolver(b.serve(t).URL, nil)
+	_, out, err := r.decideCrewEscalation(context.Background(), nil, DecideCrewEscalationInput{Sequence: 9, Decision: "accepted"})
+	if err != nil {
+		t.Fatalf("decide: %v", err)
+	}
+	a := out.Message.Anchor
+	if a.Repository == nil || *a.Repository != "kuhlman-labs/fishhawk" || a.RunID != nil || a.IssueRef != nil || a.DecisionRecordID != nil {
+		t.Fatalf("anchor = %+v, want the repository anchor only", a)
+	}
+	if out.Message.SenderRole != "watch" {
+		t.Fatalf("sender_role = %q, want watch", out.Message.SenderRole)
+	}
+}
+
+// TestCrewRecordOutput_FloorKeepsRepositoryAnchor (N8(b)): over budget, the
+// floor tier's capCrewRecord carries anchor.repository, capped, rather than
+// dropping the only anchor a repository message has.
+func TestCrewRecordOutput_FloorKeepsRepositoryAnchor(t *testing.T) {
+	const budget = mcpConvergenceFloorBytes
+	body := strings.Replace(crewRepositoryRecordBody, `"repository":"kuhlman-labs/fishhawk"`, `"repository":"kuhlman-labs/`+strings.Repeat("r", 9000)+`"`, 1)
+	b := &crewStub{body: body}
+	r := digestResolver(b.serve(t).URL, map[string]string{mcpResponseBudgetEnvVar: strconv.Itoa(budget)})
+	_, out, err := r.decideCrewEscalation(context.Background(), nil, DecideCrewEscalationInput{Sequence: 9, Decision: "accepted"})
+	if err != nil {
+		t.Fatalf("decide: %v", err)
+	}
+	raw, _ := json.Marshal(out)
+	if len(raw) > budget || out.Elisions == nil || out.Elisions.Tier != floorTierName {
+		t.Fatalf("out (%d bytes) = %+v, want the floor within %d bytes", len(raw), out.Elisions, budget)
+	}
+	a := out.Message.Anchor
+	if a.Repository == nil || !strings.HasPrefix(*a.Repository, "kuhlman-labs/rrr") || len(*a.Repository) > floorFieldCap+16 {
+		t.Fatalf("floor anchor = %+v, want the capped repository anchor", a)
 	}
 }
