@@ -151,13 +151,21 @@ const (
 // CatchRateInputs names everything the arm table is built from: the miss
 // corpus and the conventions fixture (the conventions arms), the architect
 // persona corpus, the security persona corpus (the two security arms, #4314),
-// and the checkout root the persona documents are read from.
+// the checkout root the persona remits and the LIVE corpus premises are read
+// from, and the frozen decision-record tree the architect arm renders
+// (ADR-113 D4).
 type CatchRateInputs struct {
 	CorpusDir         string
 	ConventionsPath   string
 	PersonaCorpusDir  string
 	SecurityCorpusDir string
 	RepoRoot          string
+	// DecisionRecordRoot is the root of the committed FROZEN decision-record
+	// tree: it holds docs/adr/index.json and every record a corpus case
+	// selects (backend/internal/agenteval/testdata/planreview-catchrate/decision-record,
+	// written by catchrategate --freeze-decision-record). Required: the arm
+	// table refuses an unset root rather than fall back to the live docs/adr.
+	DecisionRecordRoot string
 }
 
 const (
@@ -437,8 +445,11 @@ func conventionsArmFingerprint(cases []PlanReviewCatchCase, conv prompt.ReviewCo
 // catchRuleVersion, the persona generator system prompt, the fixed
 // declaration (remit, severity cap, index, category predicate, repository,
 // fixture commit), and per case in name order its name, its exact
-// persona_case.json bytes and its rendered persona prompt — so a remit, ADR,
-// builder or corpus edit stales THIS arm, by name.
+// persona_case.json bytes and its rendered persona prompt — so a remit,
+// builder or corpus edit stales THIS arm, by name. The decision record the
+// rendered prompt covers is the FROZEN tree's (CatchRateInputs.DecisionRecordRoot,
+// ADR-113 D4): an ADR landing in the live docs/adr moves it only after a
+// re-freeze, and the decision-record tripwire reports when one is due.
 func personaArmFingerprint(cases []PersonaCatchCase, repoRoot string, render personaArmRenderer) (string, error) {
 	f := newFingerprintHasher()
 	f.put([]byte(ArmArchitect))
@@ -534,10 +545,16 @@ func armInputDigest(cases []catchRateArmCase) string {
 
 // catchRateArmTable builds THE arm table from inputs, in arm-name order. It
 // fails closed on an unavailable corpus, conventions fixture, persona corpus,
-// security corpus (or its markers) or document checkout, and on a render
-// error.
+// security corpus (or its markers) or document checkout, on an unset
+// DecisionRecordRoot (never a fall-back to the live docs/adr), and on a render
+// error. The architect arm renders the decision record from the frozen tree
+// at DecisionRecordRoot; its corpus premises are still loaded from RepoRoot.
 func catchRateArmTable(in CatchRateInputs) ([]catchRateArmRow, error) {
-	return catchRateArmTableWith(in, PersonaArmPrompt, SecurityArmPrompt)
+	if in.DecisionRecordRoot == "" {
+		return nil, fmt.Errorf("agenteval: CatchRateInputs.DecisionRecordRoot is unset: the architect arm renders the committed frozen decision-record tree (%s, holding docs/adr/index.json and every selected record), never the live docs/adr", committedFrozenRecordRel)
+	}
+	render := frozenPersonaArmRenderer(in.DecisionRecordRoot)
+	return catchRateArmTableWith(in, render, SecurityArmPrompt)
 }
 
 func catchRateArmTableWith(in CatchRateInputs, render personaArmRenderer, secRender securityArmRenderer) ([]catchRateArmRow, error) {
