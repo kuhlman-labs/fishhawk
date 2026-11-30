@@ -77,6 +77,11 @@ type ContainerSpec struct {
 	// Argv is the gate command executed after `--entrypoint ''` resets the
 	// image's ENTRYPOINT.
 	Argv []string
+	// Resources are the optional runtime bounds (#5663), rendered as
+	// --memory=<m> / --cpus=<c> after --security-opt=no-new-privileges. The
+	// zero value renders no token, so the argv is byte-identical to an
+	// unbounded runner; BuildArgv refuses a malformed value (ErrContainerSpec).
+	Resources Resources
 }
 
 // ServiceMount is one read-only service volume in the gate container.
@@ -351,7 +356,7 @@ func (r Runtime) BindEndpointEnv(base []string, dockerConfigDir string) ([]strin
 // returns the refusal with no argv. The exact shape is:
 //
 //	<runtime> <endpoint…> run --rm --name <name> --network=none --cap-drop=ALL
-//	  --security-opt=no-new-privileges --workdir /work
+//	  --security-opt=no-new-privileges [--memory=<m>] [--cpus=<c>] --workdir /work
 //	  (--user uid:gid | --userns=keep-id)
 //	  -v checkout:/work
 //	  ( -v gocache:/gocache -v gomodcache:/gomodcache -v lintcache:/lintcache
@@ -407,15 +412,17 @@ func (s ContainerSpec) BuildArgv(policy MountPolicy) ([]string, error) {
 			return nil, err
 		}
 	}
+	if err := s.Resources.validate(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrContainerSpec, err)
+	}
 	env, err := withGitSafeDirectory(s.Env, MountWork)
 	if err != nil {
 		return nil, err
 	}
 	argv := append([]string{bin}, endpoint...)
-	argv = append(argv, "run", "--rm", "--name", s.Name,
-		"--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-		"--workdir", MountWork,
-	)
+	argv = append(argv, "run", "--rm", "--name", s.Name, "--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges")
+	argv = append(argv, s.Resources.Args()...)
+	argv = append(argv, "--workdir", MountWork)
 	argv = append(argv, userArgs(s.Runtime, s.UID, s.GID)...)
 	if s.CacheVolume != "" {
 		argv = append(argv,
@@ -547,9 +554,11 @@ func containerGoflags(value string) (string, bool) {
 // GOMODCACHE, GOLANGCI_LINT_CACHE, GOPROXY=off, GOTOOLCHAIN=local,
 // GIT_CONFIG_GLOBAL/SYSTEM=/dev/null, FISHHAWK_GATE_CONTAINER=1), then extras
 // drop-then-append so a caller-supplied value wins over both. The runner's
-// image ref (WithGateImageEnv), the volume form's cache env
-// (WithCacheVolumeEnv) and then the service env (WithServiceEnv) are applied
-// after all of it, in that order.
+// image ref (WithGateImageEnv), a bounded gate's GOMAXPROCS / FISHHAWK_TEST_P
+// pins (WithResourceEnv, #5663: lowered to the CPU bound's derived values,
+// never raised), the volume form's cache env (WithCacheVolumeEnv) and then the
+// service env (WithServiceEnv) are applied after all of it, in that order. An
+// unbounded gate gets no resource pin: GOMAXPROCS stays the inherited value.
 func ContainerEnv(sanitized []string, extras []string) []string {
 	var out []string
 	for _, kv := range sanitized {

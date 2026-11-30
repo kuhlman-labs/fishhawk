@@ -1,9 +1,11 @@
 // Architect persona catch arm (E78.11 / #4313): does the architect reviewer
 // persona — rendered through the SAME production persona builder the review
 // loop uses (personaprompt.Build), over the REAL docs/review/architect-remit.md
-// and the ADR-084 D4(b) decision-record selection from the REAL
-// docs/adr/index.json — catch a plan that conflicts with a recorded decision,
-// and does it stay quiet on a plan that conforms?
+// and the ADR-084 D4(b) decision-record selection — catch a plan that
+// conflicts with a recorded decision, and does it stay quiet on a plan that
+// conforms? The catch-rate arm reads the decision record from the committed
+// FROZEN tree (ADR-113 D4, planreviewfrozenrecord.go); the remit and the
+// corpus premises are read from the live checkout.
 //
 // Each persona case (testdata/planreview-persona-corpus/<persona>/<case>/)
 // carries a persona_case.json: the issue text, a COMPLETE standard_v1 plan,
@@ -244,8 +246,20 @@ type PersonaArmRender struct {
 // production path: the remit resolved with personaprompt.Framing, the decision
 // record assembled by decisionrecord.Assemble over
 // personaprompt.ChangePaths(plan scope, nil), and personaprompt.Build
-// ("plan_review", the standard trigger, an ungrounded round).
+// ("plan_review", the standard trigger, an ungrounded round). Both the remit
+// and the decision record are read from repoRoot: it is
+// PersonaArmPromptWithRecord(c, repoRoot, repoRoot).
 func PersonaArmPrompt(c PersonaCatchCase, repoRoot string) (PersonaArmRender, error) {
+	return PersonaArmPromptWithRecord(c, repoRoot, repoRoot)
+}
+
+// PersonaArmPromptWithRecord is PersonaArmPrompt with the remit read from the
+// checkout at repoRoot and the decision record (docs/adr/index.json and every
+// record it selects) read from recordRoot. The catch-rate arm passes the
+// committed FROZEN decision-record tree as recordRoot (ADR-113 D4,
+// planreviewfrozenrecord.go), so an ADR landing that touches no selected record
+// cannot move the arm's rendered prompt.
+func PersonaArmPromptWithRecord(c PersonaCatchCase, repoRoot, recordRoot string) (PersonaArmRender, error) {
 	ctx := context.Background()
 	r := personaResolver(repoRoot)
 	repo := forge.RepoRef{Owner: personaCatchRepoOwner, Name: personaCatchRepoName}
@@ -262,13 +276,7 @@ func PersonaArmPrompt(c PersonaCatchCase, repoRoot string) (PersonaArmRender, er
 	if err != nil {
 		return PersonaArmRender{}, fmt.Errorf("agenteval: persona case %q: resolve remit: %w", c.Name, err)
 	}
-	sel, err := decisionrecord.Assemble(ctx, r, decisionrecord.Request{
-		Repo:            repo,
-		Commit:          personaFixtureCommit,
-		IndexPath:       personaArchitectIndexPath,
-		DeclarationSite: fmt.Sprintf(spec.DeclarationSiteFmtReviewerPersonaDecisionRecord, ArmArchitect),
-		ChangePaths:     personaprompt.ChangePaths(personaScopePaths(c.Plan), nil),
-	})
+	sel, err := assembleArchitectRecord(c, recordRoot)
 	if err != nil {
 		return PersonaArmRender{}, fmt.Errorf("agenteval: persona case %q: assemble decision record: %w", c.Name, err)
 	}
@@ -291,6 +299,45 @@ func PersonaArmPrompt(c PersonaCatchCase, repoRoot string) (PersonaArmRender, er
 	}
 	out.MatchedIDs = append(append([]string{}, out.IncludedIDs...), out.DroppedIDs...)
 	return out, nil
+}
+
+// personaDocFetcher is the fetcher view repodoc.Resolver reads through; the
+// freeze passes a recording wrapper of personaFSFetcher.
+type personaDocFetcher interface {
+	FetchFile(ctx context.Context, scope forge.CredentialScope, repo forge.RepoRef, path, ref string) (*forge.FileContent, error)
+}
+
+// assembleArchitectRecord is THE architect decision-record assembly: the arm's
+// render (PersonaArmPromptWithRecord), the tripwire and the freeze all call it
+// (or assembleArchitectRecordWith), so they cannot drift apart. It reads the
+// decision record from the checkout at recordRoot.
+func assembleArchitectRecord(c PersonaCatchCase, recordRoot string) (*decisionrecord.Selection, error) {
+	return assembleArchitectRecordWith(c, personaFSFetcher{root: recordRoot})
+}
+
+// assembleArchitectRecordWith is assembleArchitectRecord over fetcher, behind
+// a real repodoc.Resolver at the production DefaultMaxBytes cap, with the
+// arm's fixed Request: the fixture commit, the architect index path, the
+// reviewer-persona decision-record declaration site, and
+// personaprompt.ChangePaths(plan scope, nil).
+func assembleArchitectRecordWith(c PersonaCatchCase, fetcher personaDocFetcher) (*decisionrecord.Selection, error) {
+	r := &repodoc.Resolver{Fetcher: fetcher, MaxBytes: repodoc.DefaultMaxBytes}
+	return decisionrecord.Assemble(context.Background(), r, decisionrecord.Request{
+		Repo:            forge.RepoRef{Owner: personaCatchRepoOwner, Name: personaCatchRepoName},
+		Commit:          personaFixtureCommit,
+		IndexPath:       personaArchitectIndexPath,
+		DeclarationSite: fmt.Sprintf(spec.DeclarationSiteFmtReviewerPersonaDecisionRecord, ArmArchitect),
+		ChangePaths:     personaprompt.ChangePaths(personaScopePaths(c.Plan), nil),
+	})
+}
+
+// frozenPersonaArmRenderer is the catch-rate arm's renderer: the remit from
+// the repoRoot it is called with (live), the decision record from recordRoot
+// (the frozen tree).
+func frozenPersonaArmRenderer(recordRoot string) personaArmRenderer {
+	return func(c PersonaCatchCase, repoRoot string) (PersonaArmRender, error) {
+		return PersonaArmPromptWithRecord(c, repoRoot, recordRoot)
+	}
 }
 
 func personaScopePaths(p *plan.Plan) []string {

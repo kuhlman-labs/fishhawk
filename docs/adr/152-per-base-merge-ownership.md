@@ -167,3 +167,49 @@ While the queue owns the base:
 - **Related:** ADR-092, ADR-112, ADR-150 (#5641), ADR-151 (#5697).
 
 - **Record metadata.** amends: ["ADR-017", "ADR-090", "ADR-093", "ADR-109"]; supersedes: []; applies_to: []
+
+## Amendment A2: occupancy and ownership never bar the run that holds them
+
+Ratification: Captain, 2026-11-30 (issue #5789), ratifying the text as converged in the operator's ADR review (docs/adr/README.md § "Drafting and review"; round 2: Astra gpt-6-astra APPROVE, Fable claude-fable-5-2 approve_with_concerns, one low), with erratum E1 (Fable-supplied: the item-2 re-claim guard also excludes another run's occupancy), which the Captain accepted. Recorded by the operator. It changes no front-matter field. It is numbered A2, and this record has no in-body Amendment A1: the text filed as "ADR-152 Amendment A1" (#5752) was ratified as its own record, ADR-156 (#5755), which this record carries as `amended_by`.
+
+**Context.**
+- **What D1 and D2 say.**
+  - D1: the queue owns a base while it has a `live` entry, a `held` entry or an unresolved landing reservation. While it does, `merge_run` and the delegated arm enqueue at the tail (`docs/adr/152-per-base-merge-ownership.md:51-59`). While an occupancy stands on a base the queue does not own, they also enqueue (`:63`).
+  - D2's Effect: "While a base is occupied, no entry on it is admitted, no candidate is built and no pass starts" (`:77`).
+  - D2's End: only the pull request being observed merged or closed, a release on forge evidence, or an operator reconcile ends an occupancy. "A re-arm keeps the occupancy" (`:80-83`).
+- **The deadlock the literal text allows.** Run X's uncertain dispatch occupies base B. X is re-enqueued, and its entry is held behind another run's held entry Y. By D2's Effect nothing is admitted, so X's entry never reaches the head and X never merges. By D2's End nothing but X's own outcome, or an operator reconcile, ends the occupancy. The base stays stuck until the operator intervenes.
+- **The self-ownership loop the literal text allows.** When X's own intent-bearing entry is `live`, D1 makes the queue own the base, so an inline `merge_run` for X would enqueue X behind itself. Today the inline path already refuses such a run with 409 `merge_queue_owns_merge`, because its own entry carries its merge intent (`backend/internal/server/merge_run.go:589-597`, `:2486-2490`; `backend/internal/server/merge_queue_merge.go:651`). The queue merges it on its green pass.
+- **Where this arose.** #4832 implements ADR-152 D1 to D3. At its plan gate (run 89d4c24e, 2026-11-30) the operator ruled both exceptions below as necessary for liveness, conditional on this amendment.
+
+**Decision.**
+1. **The occupant's own entry goes next.** On a base occupied by run X:
+   - X's own held entry, when it is not yielded, is the next entry admitted on the base: it is ordered ahead of every other run's held entry. This is an order mutation under ADR-150 D4, so the suffix it changes is invalidated.
+   - Two limits apply. While another run's entry is live on the base, X's entry is not admitted until that entry leaves the live state. A position 1 holding a candidate, a live pass or a landing reservation is never displaced (ADR-150 D4): X's entry is then placed directly behind it, as a promotion would be. In both cases the base waits for D2's End or Bound.
+   - For X's admitted entry, X's own occupancy also permits candidate building and pass start. All other admission, verification and dispatch rules remain in force.
+   - A yielded entry of X rejoins only through ADR-112's re-probe clear, never because of the occupancy.
+2. **The occupant's re-claim after a re-arm.** After an operator re-arm has removed X's `dispatch_failed` claim (ADR-109: the re-arm stays explicit and operator-only), X holds no claim while its occupancy stands (D2's End: "A re-arm keeps the occupancy"). X then re-claims on the path its entry state allows:
+   - When X has an active queue entry carrying merge intent, the queue re-decides at X's admitted entry, and the inline path refuses `merge_queue_owns_merge`.
+   - When X has no active queue entry, X's `merge_run` or delegated arm may re-claim inline instead of enqueuing under D1's occupancy bullet (`:63`). It may do so only while no other run's live or held entry, including a yielded one, no unresolved landing reservation and no other run's occupancy is on the same account, repository and base. Otherwise it enqueues under D1, and item 1 applies.
+   - The check and the re-claim occur under the per-base lock inside X's merge-intent lock. The re-claim keeps the occupancy. A `dispatched` claim is never re-claimed.
+3. **A run's own entry does not make the queue own the base against that run.** D1's ownership test excludes the calling run's own `live` or `held` entry on the same account, repository and base when that entry carries merge intent. That run's merge proceeds through the queue's merge-on-pass, and the inline path keeps refusing it with `merge_queue_owns_merge` (ADR-109). An own entry that carries no merge intent is not excluded: D1 applies as written. Every other run's entry, an unresolved landing reservation and any occupancy still count against the caller.
+4. **Exclusion against every other run is unchanged.** Items 1 to 3 apply only to the run that holds the occupancy or the entry. For any other run, D1's ownership and D2's Effect hold exactly as written.
+5. **What this changes in the record.** D1's ownership list (`:51-54`), D1's occupancy bullet (`:63`) and D2's Effect bullet (`:77`) each read with "except as Amendment A2 provides for the run that holds them".
+
+**Consequences.**
+- **Liveness.** A base occupied by X can progress through X's own entry or X's re-claim, except while another run's entry is live, while a position 1 holds a candidate, a live pass or a landing reservation, or while X's entry is yielded. Those cases wait for D2's End or Bound. The operator is still paged when the occupancy outlives D2's bound.
+- **Ordering.** X's entry can move ahead of held entries queued before it, as an ADR-150 D4 order mutation. That is the only reordering. Promotion rules are unchanged.
+- **Yields.** ADR-112 R3 and A1.3 still govern a yielded entry. An occupant whose entry re-yields is not re-admitted until a re-probe clears it, so admission cannot loop.
+- **Unchanged.** D2's lock, binding, End, Bound and refused-check rules; D3; D4; ADR-150 D5; ADR-156's merge window.
+
+**Risks and residuals.**
+- **A yielded occupant.** If X's entry stays yielded, with or without a standing claim, the base waits for an ADR-112 re-probe clear or for D2's End or Bound. After a re-arm, a yielded X holds no claim and nothing is armed on the forge, yet the occupancy stands. The exits are a qualifying approval that clears the yield, or the pull request merging or closing. The operator page is the backstop.
+- **A claim-less occupancy.** After a re-arm, D2's End items 2 and 3 have no claim to act on, so such an occupancy ends only by the pull request merging or closing, or by X's re-claim settling.
+- **An occupant re-claim racing a held entry.** The re-claim and admission share the per-base lock (D2), so they serialize.
+
+**Validation.**
+- **The deadlock fixture.** X occupies B. Y is held ahead of X's non-yielded held entry. X's entry is admitted next, and the suffix Y belonged to is invalidated. Y is not admitted before X's occupancy ends.
+- **The limits.** With another run's entry live, X's entry is not admitted. With a protected position 1, X's entry is placed directly behind it.
+- **A yielded occupant.** X's yielded entry is not admitted by the occupancy rule. After an ADR-112 re-probe clear it is admitted next.
+- **The re-claim.** After a re-arm, X with no queue entry re-claims inline on an otherwise empty base. With Y held on the base, X enqueues instead, and item 1 admits it next. A `dispatched` claim is never re-claimed.
+- **Another run is still excluded.** Z, holding no occupancy, gets `base_owned` while X's occupancy stands.
+- **Own entry.** An inline `merge_run` for a run whose own intent-bearing entry is live answers `merge_queue_owns_merge`. A run whose own entry carries no intent is treated under D1 as written.
