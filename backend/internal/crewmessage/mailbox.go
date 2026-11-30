@@ -121,8 +121,8 @@ type Mailbox struct {
 	now        func() time.Time
 
 	// appendRun / appendGlobal are the chain writers: audit.AppendChainedTx
-	// for a run anchor and audit.AppendGlobalChainedTx for the two run-less
-	// anchors. Fields only so a test can inject an append failure.
+	// for a run anchor and audit.AppendGlobalChainedTx for the three run-less
+	// anchors (issue_ref, decision_record_id, repository). Fields only so a test can inject an append failure.
 	appendRun    func(context.Context, pgx.Tx, audit.ChainAppendParams) (*audit.Entry, error)
 	appendGlobal func(context.Context, pgx.Tx, audit.GlobalChainAppendParams) (*audit.Entry, error)
 
@@ -158,8 +158,8 @@ type SendParams struct {
 	// Parse, so every Go-layer rule (invariant #8 included) gates it.
 	RawMessage []byte
 	Actor      Actor
-	// AccountID is the chain partition for a RUN-LESS anchor (issue_ref or
-	// decision_record_id). It is ignored for a run anchor, whose entry is
+	// AccountID is the chain partition for a RUN-LESS anchor (issue_ref,
+	// decision_record_id or repository). It is ignored for a run anchor, whose entry is
 	// stamped with the run's own account.
 	AccountID *uuid.UUID
 	// ThreadRootSequence makes this message a reply in the thread rooted at
@@ -487,6 +487,7 @@ func projectSentRow(e *audit.Entry, msg *Message, threadRoot *int64) (Row, error
 		AccountID:           e.AccountID,
 		IssueRef:            msg.Anchor.IssueRef,
 		DecisionRecordID:    msg.Anchor.DecisionRecordID,
+		Repository:          msg.Anchor.Repository,
 		MessageType:         msg.Type,
 		SenderRole:          msg.SenderRole,
 		RecipientRole:       msg.RecipientRole,

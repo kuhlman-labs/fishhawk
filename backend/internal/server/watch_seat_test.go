@@ -765,7 +765,8 @@ func TestWatchSeat_LiveRoutesRegistered(t *testing.T) {
 }
 
 // TestOpenAPI_WatchSeatRoutesDocumented pins the three lifecycle routes and
-// the watch error codes in docs/api/v0.openapi.yaml.
+// the watch error codes, the crew-message lane's included, in
+// docs/api/v0.openapi.yaml.
 func TestOpenAPI_WatchSeatRoutesDocumented(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "docs", "api", "v0.openapi.yaml"))
 	if err != nil {
@@ -791,6 +792,8 @@ func TestOpenAPI_WatchSeatRoutesDocumented(t *testing.T) {
 		"watch_seat_not_attached", "watch_seat_unverifiable", "watch_seat_invalid", "watch_seat_overscoped",
 		"watch_seat_retired", "watch_route_forbidden", "watch_grant_not_held", "watch_verb_unavailable",
 		"watch_repository_mismatch", "watch_tool_forbidden",
+		// The watch crew-message lane (E116.4 / #5713).
+		"watch_type_not_permitted", "watch_recipient_not_permitted", "watch_anchor_out_of_seat",
 	} {
 		if !strings.Contains(string(raw), code) {
 			t.Errorf("openapi does not document %s", code)

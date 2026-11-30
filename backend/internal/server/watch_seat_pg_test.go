@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/captain"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
@@ -301,3 +303,134 @@ func TestWatchSeatPG_UniqueViolationsMapToSeatExists(t *testing.T) {
 		t.Fatalf("generation-index violation = %v, want ErrSeatExists", err)
 	}
 }
+
+// TestWatchSeatPG_CrewMessagesEndToEnd is the cross-boundary walk for the
+// watch crew-message lane (E116.4 / #5713, ADR-151 D2/D7). A real
+// watch/<repository> api token, minted by the captain's attach with
+// watchseat.Scopes(), drives s.Handler() through bearerAuth,
+// resolveWatchSeat, fenceWatchSeat and the crew handlers into the Postgres
+// chain and projection. Per approval condition N3 the repository notice is
+// addressed to captain; an operator still lists it through the repository
+// anchor.
+func TestWatchSeatPG_CrewMessagesEndToEnd(t *testing.T) {
+	f := newWatchPG(t)
+	ctx := context.Background()
+	f.srv = New(Config{
+		Addr:          "127.0.0.1:0",
+		APITokenRepo:  f.tokens,
+		RunRepo:       run.NewPostgresRepository(f.pool),
+		AuditRepo:     audit.NewPostgresRepository(f.pool),
+		CaptainStore:  captain.NewStore(f.pool),
+		WatchSeatRepo: f.seats,
+		CrewMailbox:   crewmessage.NewMailbox(f.pool, 0),
+	})
+	// The captain claim derives the repository's approval predicate from a run.
+	f.exec(`INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, state, runner_kind, workflow_spec)
+		VALUES ($1, $2, 'feature_change', 'sha', 'cli', 'running', 'local', $3)`, uuid.New(), watchPGRepo, trivialSpec)
+	capB := f.bearer("github:captain", "write:approvals", "write:runs", "read:runs")
+	f.mustStatus(f.do("POST", "/v0/captain/claim", capB, `{"repo":"`+watchPGRepo+`"}`), http.StatusOK, "captain claim")
+	seat := f.attach(capB, `{"repository":"`+watchPGRepo+`","grant":[]}`)
+	watchSubject := watchseat.SubjectPrefix + watchPGRepo
+	opB := f.bearer("github:operator", "read:runs", "read:audit", "write:stages")
+
+	countSent := func() int {
+		t.Helper()
+		var n int
+		if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM audit_entries WHERE category = $1`, crewmessage.CategorySent).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	refusals := func(code string) int {
+		t.Helper()
+		var n int
+		if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM audit_entries WHERE category = $1 AND payload->>'code' = $2 AND payload->>'seat_id' = $3`,
+			auditWatchActionRefused, code, seat.Seat.SeatID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	sendAs := func(bearer, doc string) crewMessageResponse {
+		t.Helper()
+		w := f.do("POST", "/v0/crew-messages", bearer, doc)
+		f.mustStatus(w, http.StatusCreated, "crew send")
+		var resp crewMessageResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	list := func(bearer, query string) []crewMessageResponse {
+		t.Helper()
+		w := f.do("GET", "/v0/crew-messages"+query, bearer, "")
+		f.mustStatus(w, http.StatusOK, "crew list "+query)
+		var resp crewMessageListResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp.Items
+	}
+
+	// 1. The watch bearer sends a repository-anchored notice to captain: 201,
+	// sender_role watch, on the global chain with the watch as agent actor.
+	notice := sendAs(seat.Token, crewDoc("notice", "", "captain", `{"repository":"`+watchPGRepo+`"}`, `{"summary":"WATCH-E2E queue stalled"}`))
+	if notice.SenderRole != string(crewmessage.RoleWatch) || notice.Anchor.Repository != watchPGRepo || notice.Anchor.RunID != nil {
+		t.Fatalf("notice = %+v, want sender_role watch on the repository anchor", notice)
+	}
+	var actorKind, actorSubject string
+	var runID *uuid.UUID
+	if err := f.pool.QueryRow(ctx, `SELECT actor_kind, actor_subject, run_id FROM audit_entries WHERE sequence = $1`, notice.SentSequence).
+		Scan(&actorKind, &actorSubject, &runID); err != nil {
+		t.Fatal(err)
+	}
+	if actorKind != string(audit.ActorAgent) || actorSubject != watchSubject || runID != nil {
+		t.Fatalf("chain entry = %s/%s run %v, want agent/%s on the global chain", actorKind, actorSubject, runID, watchSubject)
+	}
+	// Another repository holds a row (an operator's captain-sent notice).
+	other := sendAs(opB, crewDoc("notice", "", "captain", `{"repository":"acme/other"}`, `{"summary":"OTHER-REPO"}`))
+
+	// 2. An operator lists the watch notice through the repository anchor and
+	// reads it rendered inside the envelope.
+	if items := list(opB, "?repository="+watchPGRepo); len(items) != 1 || items[0].SentSequence != notice.SentSequence {
+		t.Fatalf("operator repository list = %+v, want exactly the watch notice", items)
+	}
+	requireOnlyInsideEnvelope(t, decodeCrewGet(t, f.do("GET", seqPath(notice.SentSequence), opB, "")).Rendered, "WATCH-E2E")
+
+	// 3. The watch lists its own repository (only its rows) and reads its
+	// notice; the other repository's row is 404 with ONE refusal row (N7).
+	if items := list(seat.Token, "?repository="+watchPGRepo); len(items) != 1 || items[0].SentSequence != notice.SentSequence {
+		t.Fatalf("watch own-repository list = %+v, want exactly its notice", items)
+	}
+	requireOnlyInsideEnvelope(t, decodeCrewGet(t, f.do("GET", seqPath(notice.SentSequence), seat.Token, "")).Rendered, "WATCH-E2E")
+	w := f.do("GET", seqPath(other.SentSequence), seat.Token, "")
+	requireCrewRefusal(t, w, http.StatusNotFound, "crew_message_not_found")
+	if strings.Contains(w.Body.String(), "OTHER-REPO") {
+		t.Fatal("the 404 leaked the other repository's message")
+	}
+	if n := refusals("crew_message_not_found"); n != 1 {
+		t.Fatalf("crew_message_not_found refusal rows = %d, want 1", n)
+	}
+
+	// 4. The fence binds the watch's list to its repository.
+	for i, q := range []string{"?repository=acme/other", ""} {
+		requireCrewRefusal(t, f.do("GET", "/v0/crew-messages"+q, seat.Token, ""), http.StatusForbidden, "watch_repository_mismatch")
+		if n := refusals("watch_repository_mismatch"); n != i+1 {
+			t.Fatalf("watch_repository_mismatch refusal rows = %d, want %d", n, i+1)
+		}
+	}
+
+	// 5. A watch work_request is refused before the mailbox: nothing sent,
+	// exactly one watch_action_refused row.
+	before := countSent()
+	requireCrewRefusal(t, f.do("POST", "/v0/crew-messages", seat.Token,
+		workRequestDoc(`{"repository":"`+watchPGRepo+`"}`)),
+		http.StatusForbidden, "watch_type_not_permitted")
+	if got := countSent(); got != before {
+		t.Fatalf("crew_message_sent entries %d -> %d after a refused watch work_request", before, got)
+	}
+	if n := refusals("watch_type_not_permitted"); n != 1 {
+		t.Fatalf("watch_type_not_permitted refusal rows = %d, want 1", n)
+	}
+}
+
+func seqPath(n int64) string { return "/v0/crew-messages/" + strconv.FormatInt(n, 10) }
