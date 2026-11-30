@@ -77,7 +77,7 @@ export FISHHAWK_DEV_HOST_DISPATCH=0
 # A developer shell's dispatcher sizing (#5530), host declaration (ADR-104 A3)
 # and fishhawkd host-capacity default (ADR-094 A5) must not change any row's
 # argv or env assertions.
-unset FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT FISHHAWK_HOST_DISPATCH_PER_TICK_CAP FISHHAWK_HOST_DISPATCH_DAILY_CAP FISHHAWK_HOST_CAPACITY FISHHAWK_HOST_IMPLEMENT_LIMIT FISHHAWKD_DEFAULT_HOST_CAPACITY
+unset FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT FISHHAWK_HOST_DISPATCH_PER_TICK_CAP FISHHAWK_HOST_DISPATCH_DAILY_CAP FISHHAWK_HOST_CAPACITY FISHHAWK_HOST_IMPLEMENT_LIMIT FISHHAWKD_DEFAULT_HOST_CAPACITY FISHHAWK_HOST_GROUP_LIMITS FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS
 
 # A high port with no LISTEN socket, for the port-preflight fixtures (#965,
 # E69.6 / #2917). Prints nothing when it cannot find one in five tries, so
@@ -7097,6 +7097,47 @@ if ! typeset -f cmd_up | grep_q -- '--default-host-capacity'; then
   pass "HC4 cmd_up never passes --default-host-capacity as a flag"
 else
   fail "HC4 cmd_up passes --default-host-capacity as a flag; a reverted fishhawkd would refuse the unknown flag"
+fi
+
+# HG. fishhawkd's host-group fallback (ADR-094 Amendment A6 item 2(b)): cmd_up
+# feeds FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS into the spawned fishhawkd's
+# ENVIRONMENT from .env FISHHAWK_HOST_GROUP_LIMITS. Driven through the real
+# cmd_up with the fake fishhawkd recording its own environment.
+# HG1: only FISHHAWK_HOST_GROUP_LIMITS is set -> it reaches fishhawkd verbatim.
+TS_BOOTSTRAP_RC=0 _ts_run_up "FISHHAWK_HOST_GROUP_LIMITS=verify=2,preview-target=2"
+if (( ts_rc == 0 )) && [[ "$(_ts_envval FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS)" == "verify=2,preview-target=2" ]]; then
+  pass "HG1 .env FISHHAWK_HOST_GROUP_LIMITS reaches the spawned fishhawkd as FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS"
+else
+  fail "HG1 FISHHAWK_HOST_GROUP_LIMITS -> fishhawkd default (rc=${ts_rc} got=$(_ts_envval FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS) err=${ts_err})"
+fi
+rm -rf "$ts_dir"
+
+# HG2: an explicit FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS wins over FISHHAWK_HOST_GROUP_LIMITS.
+TS_BOOTSTRAP_RC=0 _ts_run_up "FISHHAWK_HOST_GROUP_LIMITS=verify=2
+FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS=verify=3"
+if (( ts_rc == 0 )) && [[ "$(_ts_envval FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS)" == "verify=3" ]]; then
+  pass "HG2 an explicit FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS=verify=3 wins over FISHHAWK_HOST_GROUP_LIMITS=verify=2"
+else
+  fail "HG2 explicit fishhawkd default (rc=${ts_rc} got=$(_ts_envval FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS) err=${ts_err})"
+fi
+rm -rf "$ts_dir"
+
+# HG3: neither is set -> fishhawkd's environment carries no default at all (the
+# server's ladder then falls to the built-in 1).
+TS_BOOTSTRAP_RC=0 _ts_run_up -
+if (( ts_rc == 0 )) && [[ -f "$ts_env" ]] && ! _ts_has FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS; then
+  pass "HG3 with neither variable set, the spawned fishhawkd's environment carries no FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS"
+else
+  fail "HG3 neither set (rc=${ts_rc} got=$(_ts_envval FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS) err=${ts_err})"
+fi
+rm -rf "$ts_dir"
+
+# HG4: the value travels as an env var, never a flag, so a reverted fishhawkd
+# binary without --default-host-group-limit still boots under the new scripts/dev.
+if ! typeset -f cmd_up | grep_q -- '--default-host-group-limit'; then
+  pass "HG4 cmd_up never passes --default-host-group-limit as a flag"
+else
+  fail "HG4 cmd_up passes --default-host-group-limit as a flag; a reverted fishhawkd would refuse the unknown flag"
 fi
 
 # ---------------------------------------------------------------------------

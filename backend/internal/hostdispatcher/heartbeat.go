@@ -3,6 +3,8 @@ package hostdispatcher
 import (
 	"fmt"
 	"math"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -17,8 +19,9 @@ import (
 // definition. The body carries no host and no account: the server takes both
 // from the bearer token. Since ADR-094 Amendment A5 (#5614) the heartbeat also
 // DECLARES the host's admission limits (host_capacity, host_implement_limit)
-// for the token's own label and account. Long-form contract: README.md §
-// Server heartbeat.
+// for the token's own label and account, and since Amendment A6 (#5661) the
+// limits of the other host-scoped groups (host_group_limits). Long-form
+// contract: README.md § Server heartbeat.
 
 // HeartbeatRoute is the heartbeat write path (POST).
 const HeartbeatRoute = "/v0/host-dispatchers/heartbeat"
@@ -29,9 +32,12 @@ const HeartbeatRoute = "/v0/host-dispatchers/heartbeat"
 // logs a non-zero count, because a dropped entry's run reads live on the
 // server while the dispatcher refuses it.
 //
-// DroppedDeclaration names the declaration field (DeclarationFieldHostCapacity
-// or DeclarationFieldHostImplementLimit) whose out-of-range value dropped the
-// whole declaration (DropInvalidDeclaration); it is omitted when none dropped.
+// DroppedDeclaration names the declaration field whose invalid value dropped
+// the whole three-part declaration (DropDeclaration): host_capacity,
+// host_implement_limit, host_group_limits (more than MaxHostGroupLimits
+// entries, or an offending key that is not echo-safe) or
+// host_group_limits.<key> (HostGroupLimitField). It is omitted when none
+// dropped.
 // HostLabel is the label the server stored the row under: the token subject's
 // host-dispatcher/<host>, never a body value. A declaration governs only
 // markers whose host label equals it exactly (ADR-094 A5), so the dispatcher
@@ -54,11 +60,52 @@ const (
 )
 
 // The declaration field names, as they appear on the wire and in
-// HeartbeatResponse.DroppedDeclaration.
+// HeartbeatResponse.DroppedDeclaration. A host_group_limits entry is named
+// DeclarationFieldHostGroupLimits + "." + key (HostGroupLimitField).
 const (
 	DeclarationFieldHostCapacity       = "host_capacity"
 	DeclarationFieldHostImplementLimit = "host_implement_limit"
+	DeclarationFieldHostGroupLimits    = "host_group_limits"
 )
+
+// host_group_limits rules (ADR-094 Amendment A6 item 1). MaxHostGroupLimits
+// caps the entries (raw keys, duplicates included). The reserved keys name the
+// two groups A5's host_capacity and host_implement_limit already declare, so
+// they are refused as host_group_limits keys. MaxHostGroupLimitKeyLen is the
+// workflow-v2 group-name pattern's length bound (^[a-z0-9][a-z0-9._-]{0,62}$).
+const (
+	MaxHostGroupLimits         = 16
+	HostGroupLimitKeyCapacity  = "capacity"
+	HostGroupLimitKeyImplement = "implement"
+	MaxHostGroupLimitKeyLen    = 63
+	// maxEchoSafeKeyLen bounds the key echoed in host_group_limits.<key>.
+	maxEchoSafeKeyLen = 64
+)
+
+// DeclarationDropCause says WHY a declaration dropped, for a reader that must
+// state the cause (a valid key like verify drops for an out-of-range value OR
+// a duplicate, and a bare host_group_limits drops for too many entries OR a
+// key that is not echo-safe). The row stores it beside dropped_declaration;
+// the wire response does not carry it.
+type DeclarationDropCause string
+
+// The closed drop-cause set.
+const (
+	DropCauseOutOfRange     DeclarationDropCause = "out_of_range"
+	DropCauseReservedKey    DeclarationDropCause = "reserved_key"
+	DropCauseInvalidKey     DeclarationDropCause = "invalid_key"
+	DropCauseDuplicateKey   DeclarationDropCause = "duplicate_key"
+	DropCauseTooManyEntries DeclarationDropCause = "too_many_entries"
+)
+
+// Valid reports whether c is in the closed set.
+func (c DeclarationDropCause) Valid() bool {
+	switch c {
+	case DropCauseOutOfRange, DropCauseReservedKey, DropCauseInvalidKey, DropCauseDuplicateKey, DropCauseTooManyEntries:
+		return true
+	}
+	return false
+}
 
 // TickFailureCodeInvalid replaces an off-grammar tick_failure_code at ingest
 // (BoundFields): the tick still reads as failing, but no dispatcher-authored
@@ -159,6 +206,15 @@ type Heartbeat struct {
 	// heartbeat. A non-integer value is a structural 400 at ingest.
 	HostCapacity       *int `json:"host_capacity,omitempty"`
 	HostImplementLimit *int `json:"host_implement_limit,omitempty"`
+	// HostGroupLimits declares the limit of every other host-scoped group
+	// (ADR-094 A6 item 1), keyed by group NAME: verify sizes
+	// local-verify:<label>, preview-target and any other name <n> size
+	// host:<label>:<n>. Optional; absent, JSON null and {} all mean no
+	// declaration. A reserved or invalid key, a value outside
+	// [MinDeclaredLimit, MaxDeclaredLimit] or more than MaxHostGroupLimits
+	// entries drops the WHOLE three-part declaration (DropInvalidDeclaration);
+	// a value of the wrong JSON type is a structural 400 at ingest.
+	HostGroupLimits map[string]int `json:"host_group_limits,omitempty"`
 }
 
 // RunRefusal is one candidate run's latest refusal.
@@ -239,26 +295,200 @@ func (h Heartbeat) Validate() error {
 	return nil
 }
 
-// DropInvalidDeclaration applies ADR-094 A5 item 1: when either supplied
-// declaration value lies outside [MinDeclaredLimit, MaxDeclaredLimit] it
-// clears BOTH fields (the whole declaration drops, the rest of the heartbeat
-// stays) and returns the first offending field name, host_capacity checked
-// first. It returns "" and changes nothing when every supplied value is in
-// range or none is supplied. Validate does not range-check these fields: an
-// out-of-range declaration is dropped, never a 400.
+// DropInvalidDeclaration applies ADR-094 A5 item 1 and A6 item 1 to a decoded
+// heartbeat: when InvalidDeclarationField(nil) names an offender, it clears
+// all three declaration parts through DropDeclaration and returns the field
+// name; otherwise it normalises an empty host_group_limits to nil (the same as
+// absent) and returns "". Validate does not check the declaration: an invalid
+// declaration is dropped, never a 400. The server's ingest, which can see
+// duplicate keys the decoded map cannot hold, calls InvalidDeclarationField
+// with the raw keys and then DropDeclaration itself.
 func (h *Heartbeat) DropInvalidDeclaration() string {
-	field := ""
-	switch {
-	case !declaredLimitInRange(h.HostCapacity):
-		field = DeclarationFieldHostCapacity
-	case !declaredLimitInRange(h.HostImplementLimit):
-		field = DeclarationFieldHostImplementLimit
-	default:
-		return ""
+	if field, _ := h.InvalidDeclarationField(nil); field != "" {
+		return h.DropDeclaration(field)
 	}
+	if len(h.HostGroupLimits) == 0 {
+		h.HostGroupLimits = nil
+	}
+	return ""
+}
+
+// DropDeclaration is the SINGLE clearing point of the declaration (ADR-094 A6
+// item 1: "the whole declaration" means all three parts): it clears
+// host_capacity, host_implement_limit and host_group_limits together, so a
+// half-applied declaration never governs, and returns field, the offending
+// field name the caller reports as dropped_declaration.
+func (h *Heartbeat) DropDeclaration(field string) string {
 	h.HostCapacity = nil
 	h.HostImplementLimit = nil
+	h.HostGroupLimits = nil
 	return field
+}
+
+// InvalidDeclarationField returns the first invalid declaration part and why,
+// or ("", "") when the declaration is valid or absent. Precedence (A6 item 1,
+// approval condition F2): host_capacity, then host_implement_limit (each
+// outside [MinDeclaredLimit, MaxDeclaredLimit]), then host_group_limits: more
+// than MaxHostGroupLimits RAW entries names bare host_group_limits; otherwise
+// the first offending key in sorted byte order (a duplicate, a reserved key,
+// a key outside ValidHostGroupLimitKey, or a value outside the range) names
+// HostGroupLimitField(key).
+//
+// rawGroupKeys is the host_group_limits keys exactly as decoded, duplicates
+// included; nil means the map's own keys (a decoded map holds no duplicate).
+// A raw key the map lacks reads as value 0, out of range, so an inconsistent
+// caller fails closed.
+func (h Heartbeat) InvalidDeclarationField(rawGroupKeys []string) (string, DeclarationDropCause) {
+	if !declaredLimitInRange(h.HostCapacity) {
+		return DeclarationFieldHostCapacity, DropCauseOutOfRange
+	}
+	if !declaredLimitInRange(h.HostImplementLimit) {
+		return DeclarationFieldHostImplementLimit, DropCauseOutOfRange
+	}
+	keys := rawGroupKeys
+	if keys == nil {
+		keys = make([]string, 0, len(h.HostGroupLimits))
+		for k := range h.HostGroupLimits {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) > MaxHostGroupLimits {
+		return DeclarationFieldHostGroupLimits, DropCauseTooManyEntries
+	}
+	sorted := append([]string(nil), keys...)
+	sort.Strings(sorted)
+	for i, k := range sorted {
+		var cause DeclarationDropCause
+		switch {
+		case i+1 < len(sorted) && sorted[i+1] == k:
+			cause = DropCauseDuplicateKey
+		case k == HostGroupLimitKeyCapacity || k == HostGroupLimitKeyImplement:
+			cause = DropCauseReservedKey
+		case !validGroupName(k):
+			cause = DropCauseInvalidKey
+		default:
+			if v, ok := h.HostGroupLimits[k]; !ok || v < MinDeclaredLimit || v > MaxDeclaredLimit {
+				cause = DropCauseOutOfRange
+			}
+		}
+		if cause != "" {
+			return HostGroupLimitField(k), cause
+		}
+	}
+	return "", ""
+}
+
+// ValidHostGroupLimitKey reports whether key may name a host_group_limits
+// entry (ADR-094 A6 item 1): it matches the workflow-v2 group-name pattern
+// ^[a-z0-9][a-z0-9._-]{0,62}$ exactly, with no case or whitespace folding,
+// and is not a reserved key (capacity, implement).
+func ValidHostGroupLimitKey(key string) bool {
+	return key != HostGroupLimitKeyCapacity && key != HostGroupLimitKeyImplement && validGroupName(key)
+}
+
+// validGroupName is the workflow-v2 group-name pattern, as a byte loop.
+func validGroupName(key string) bool {
+	if key == "" || len(key) > MaxHostGroupLimitKeyLen {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9':
+		case i > 0 && (c == '.' || c == '_' || c == '-'):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// EchoSafeHostGroupLimitKey reports whether key may be echoed inside
+// host_group_limits.<key>: 1..64 bytes of [A-Za-z0-9._-]. It is deliberately
+// WIDER than ValidHostGroupLimitKey, so an offending key such as capacity,
+// Verify or a 64-byte key is named in full, and narrow enough that no
+// arbitrary dispatcher text reaches the row or a reader. A reader that
+// re-validates a stored dropped_declaration uses this grammar
+// (ValidDroppedDeclaration), never ValidHostGroupLimitKey.
+func EchoSafeHostGroupLimitKey(key string) bool {
+	if key == "" || len(key) > maxEchoSafeKeyLen {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '.', c == '_', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// HostGroupLimitField names a host_group_limits entry in dropped_declaration
+// and in a 400's details.field: host_group_limits.<key> when the key is
+// echo-safe, else bare host_group_limits.
+func HostGroupLimitField(key string) string {
+	if EchoSafeHostGroupLimitKey(key) {
+		return DeclarationFieldHostGroupLimits + "." + key
+	}
+	return DeclarationFieldHostGroupLimits
+}
+
+// ValidDroppedDeclaration reports whether field is a dropped_declaration value
+// this package can produce: host_capacity, host_implement_limit,
+// host_group_limits, or host_group_limits.<key> with an echo-safe key. A
+// reader re-validates a stored value with it before rendering.
+func ValidDroppedDeclaration(field string) bool {
+	switch field {
+	case DeclarationFieldHostCapacity, DeclarationFieldHostImplementLimit, DeclarationFieldHostGroupLimits:
+		return true
+	}
+	key, ok := strings.CutPrefix(field, DeclarationFieldHostGroupLimits+".")
+	return ok && EchoSafeHostGroupLimitKey(key)
+}
+
+// ParseHostGroupLimitList parses a `<name>=<n>` host group-limit list
+// (fishhawkd's --default-host-group-limit / FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS,
+// ADR-094 A6 item 2(b), under ADR-104 A4 item 1's entry rules). Each entry is
+// trimmed and must be <name>=<n>, with a ValidHostGroupLimitKey name and a
+// value strconv.Atoi parses into [MinDeclaredLimit, MaxDeclaredLimit]. An
+// empty entry, a missing `=`, a duplicate, reserved or invalid name, an
+// invalid value, or more than MaxHostGroupLimits entries is an error naming
+// the entry. No entries returns (nil, nil).
+func ParseHostGroupLimitList(entries []string) (map[string]int, error) {
+	if len(entries) > MaxHostGroupLimits {
+		return nil, fmt.Errorf("holds %d entries; at most %d are allowed", len(entries), MaxHostGroupLimits)
+	}
+	var out map[string]int
+	for _, raw := range entries {
+		entry := strings.TrimSpace(raw)
+		name, value, ok := strings.Cut(entry, "=")
+		if entry == "" {
+			return nil, fmt.Errorf("entry %q is empty; each entry is <name>=<n>", raw)
+		}
+		if !ok {
+			return nil, fmt.Errorf("entry %q is not <name>=<n>", raw)
+		}
+		if name == HostGroupLimitKeyCapacity || name == HostGroupLimitKeyImplement {
+			return nil, fmt.Errorf("entry %q names the reserved group %q; host_capacity and host_implement_limit size it", raw, name)
+		}
+		if !ValidHostGroupLimitKey(name) {
+			return nil, fmt.Errorf("entry %q has an invalid name; a name matches ^[a-z0-9][a-z0-9._-]{0,62}$", raw)
+		}
+		n, err := strconv.Atoi(value)
+		if err != nil || n < MinDeclaredLimit || n > MaxDeclaredLimit {
+			return nil, fmt.Errorf("entry %q has an invalid value; it must be an integer in %d..%d", raw, MinDeclaredLimit, MaxDeclaredLimit)
+		}
+		if _, dup := out[name]; dup {
+			return nil, fmt.Errorf("entry %q duplicates an earlier %q entry", raw, name)
+		}
+		if out == nil {
+			out = make(map[string]int, len(entries))
+		}
+		out[name] = n
+	}
+	return out, nil
 }
 
 // declaredLimitInRange reports whether v is absent or within
