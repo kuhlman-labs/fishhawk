@@ -442,6 +442,75 @@ func TestValidate_SchemaLayerRejections(t *testing.T) {
 			wantIn: []string{"/deadline", "date-time"},
 		},
 		{
+			// CONTROL 9 (E116.4 / #5713): the anchor oneOf over the FOURTH
+			// member. Both values are individually valid, so only oneOf
+			// refuses the pair.
+			name: "repository plus run_id",
+			base: "notice.json",
+			mutate: func(m map[string]any) {
+				m["anchor"].(map[string]any)["repository"] = "kuhlman-labs/fishhawk"
+			},
+			wantIn: []string{"oneOf"},
+		},
+		{
+			// CONTROL 9b: the repository pattern. Length is legal, so only
+			// the pattern refuses a value with no owner/name separator.
+			name:   "repository without a slash",
+			base:   "notice.json",
+			mutate: func(m map[string]any) { m["anchor"] = map[string]any{"repository": "noslash"} },
+			wantIn: []string{"/anchor/repository", "noslash"},
+		},
+		{
+			// CONTROL 9c: the repository maxLength. The value matches the
+			// pattern, so only the 255-byte cap refuses 256 bytes.
+			name: "repository over 255 bytes",
+			base: "notice.json",
+			mutate: func(m map[string]any) {
+				m["anchor"] = map[string]any{"repository": "a/" + strings.Repeat("b", 254)}
+			},
+			wantIn: []string{"/anchor/repository", "maxLength"},
+		},
+		{
+			// CONTROL 10: the operator recipient-anchor arm (ADR-151 D7). The
+			// issue_ref anchor is otherwise legal (finding.json carries one),
+			// so only the arm requiring run_id refuses it.
+			name: "operator on an issue_ref anchor",
+			base: "notice.json",
+			mutate: func(m map[string]any) {
+				m["recipient_role"] = "operator"
+				m["anchor"] = map[string]any{"issue_ref": "kuhlman-labs/fishhawk#5713"}
+			},
+			wantIn: []string{"/anchor", "run_id"},
+		},
+		{
+			name: "operator on a decision_record_id anchor",
+			base: "notice.json",
+			mutate: func(m map[string]any) {
+				m["recipient_role"] = "operator"
+				m["anchor"] = map[string]any{"decision_record_id": "ADR-151"}
+			},
+			wantIn: []string{"/anchor", "run_id"},
+		},
+		{
+			// Approval condition N3: a message to operator must be
+			// run-anchored, so the repository anchor is refused too.
+			name: "operator on a repository anchor",
+			base: "notice.json",
+			mutate: func(m map[string]any) {
+				m["recipient_role"] = "operator"
+				m["anchor"] = map[string]any{"repository": "kuhlman-labs/fishhawk"}
+			},
+			wantIn: []string{"/anchor", "run_id"},
+		},
+		{
+			// CONTROL 11: the watch recipient-anchor arm. The run anchor is
+			// otherwise legal, so only the arm requiring repository refuses it.
+			name:   "watch on a run_id anchor",
+			base:   "notice.json",
+			mutate: func(m map[string]any) { m["recipient_role"] = "watch" },
+			wantIn: []string{"/anchor", "repository"},
+		},
+		{
 			// A per-type payload arm rejects a payload belonging to another
 			// type, so consult prose cannot ride on a notice.
 			name: "notice carrying a consult payload",
@@ -644,5 +713,69 @@ func TestParse_AcceptsRepeatedNameInSiblingObjects(t *testing.T) {
 		if len(msg.Evidence) < 2 {
 			t.Fatalf("%s must carry two evidence elements so the sibling-name arm is exercised, got %d", f, len(msg.Evidence))
 		}
+	}
+}
+
+// TestValidate_AcceptsWatchAndOperatorAddressing is the accept table for the
+// E116.4 (#5713) contract additions: the repository anchor, the watch and
+// operator roles on either side the schema admits, and each recipient-anchor
+// arm's permitted anchor. Each row is a notice.json mutation, so a row that
+// fails names the one addition it exercises. Parse fidelity of the anchor is
+// asserted too, so a wrong json tag on Anchor.Repository fails here.
+func TestValidate_AcceptsWatchAndOperatorAddressing(t *testing.T) {
+	const runID = "b2c3d4e5-f607-4819-a2b3-c4d5e6f70819"
+	repoAnchor := map[string]any{"repository": "kuhlman-labs/fishhawk"}
+	cases := []struct {
+		name       string
+		mutate     func(m map[string]any)
+		wantAnchor Anchor
+	}{
+		{
+			name:       "repository-anchored notice",
+			mutate:     func(m map[string]any) { m["recipient_role"] = "captain"; m["anchor"] = repoAnchor },
+			wantAnchor: Anchor{Repository: "kuhlman-labs/fishhawk"},
+		},
+		{
+			name:       "operator on a run anchor",
+			mutate:     func(m map[string]any) { m["recipient_role"] = "operator" },
+			wantAnchor: Anchor{RunID: runID},
+		},
+		{
+			name: "watch on a repository anchor",
+			mutate: func(m map[string]any) {
+				m["sender_role"] = "captain"
+				m["recipient_role"] = "watch"
+				m["anchor"] = repoAnchor
+			},
+			wantAnchor: Anchor{Repository: "kuhlman-labs/fishhawk"},
+		},
+		{
+			name: "watch sender",
+			mutate: func(m map[string]any) {
+				m["sender_role"] = "watch"
+				m["recipient_role"] = "captain"
+				m["anchor"] = repoAnchor
+			},
+			wantAnchor: Anchor{Repository: "kuhlman-labs/fishhawk"},
+		},
+		{
+			// operator is a schema-legal sender_role (the enum is the role
+			// vocabulary); no identity derives it, which is a route fact.
+			name:       "operator sender",
+			mutate:     func(m map[string]any) { m["sender_role"] = "operator"; m["recipient_role"] = "captain" },
+			wantAnchor: Anchor{RunID: runID},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data := mutateFixture(t, "notice.json", tc.mutate)
+			msg, err := Parse(data)
+			if err != nil {
+				t.Fatalf("Parse = %v, want nil", err)
+			}
+			if msg.Anchor != tc.wantAnchor {
+				t.Errorf("anchor = %+v, want %+v", msg.Anchor, tc.wantAnchor)
+			}
+		})
 	}
 }

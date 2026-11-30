@@ -688,3 +688,53 @@ func TestCrewMessageAPI_ConsultRefusesCorruptedAccountID(t *testing.T) {
 	// the registry.
 	requireCrewRefusal(t, send(""), http.StatusUnprocessableEntity, "crew_responder_unavailable")
 }
+
+// E116.4 (#5713): the repository anchor (ADR-151 D7) renders into the prompt
+// attribution and the response anchor, and counts as an anchor filter.
+func TestCrewMessageForPrompt_RepositoryAnchor(t *testing.T) {
+	msg, err := crewmessage.Parse([]byte(crewDoc("notice", "watch", "captain",
+		`{"repository":"o/r"}`, `{"summary":"S"}`)))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if cm := crewMessageForPrompt(msg); cm.AnchorRef != "repository o/r" || cm.SenderRole != "watch" {
+		t.Errorf("metadata = %+v, want anchor %q from sender watch", cm, "repository o/r")
+	}
+	raw, _ := json.Marshal(crewRowToResponse(crewmessage.Row{Repository: "o/r"}))
+	var resp struct {
+		Anchor map[string]any `json:"anchor"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Anchor) != 1 || resp.Anchor["repository"] != "o/r" {
+		t.Errorf("response anchor = %v, want exactly {repository: o/r}", resp.Anchor)
+	}
+}
+
+// TestCrewMessageAPI_ListRepositoryFilterValidation400: repository is one of
+// the exactly-one anchor filters, so it cannot be combined with another
+// anchor, and it is an anchor-family member, so it cannot be combined with a
+// recipient filter (recipient_role, state or limit).
+func TestCrewMessageAPI_ListRepositoryFilterValidation400(t *testing.T) {
+	s, planRun, _ := crewNoDBServer(t)
+	op := operator("read:audit")
+	for name, target := range map[string]string{
+		"repository_and_run_id":         "/v0/crew-messages?repository=o/r&run_id=" + planRun.ID.String(),
+		"repository_and_issue_ref":      "/v0/crew-messages?repository=o/r&issue_ref=o/r%231",
+		"repository_and_recipient_role": "/v0/crew-messages?repository=o/r&recipient_role=captain",
+		"repository_and_state":          "/v0/crew-messages?repository=o/r&state=open",
+		"repository_and_limit":          "/v0/crew-messages?repository=o/r&limit=5",
+		"empty_repository":              "/v0/crew-messages?repository=",
+	} {
+		t.Run(name, func(t *testing.T) {
+			requireCrewRefusal(t, crewCall(t, s.handleListCrewMessages, http.MethodGet, target, "", "", op),
+				http.StatusBadRequest, "validation_failed")
+		})
+	}
+	// A run-bound token may list only its own run: a repository filter is
+	// refused cross_run_crew_message.
+	w := crewCall(t, s.handleListCrewMessages, http.MethodGet, "/v0/crew-messages?repository=o/r", "", "",
+		runBound(planRun.ID, scopeWriteMessages))
+	requireCrewRefusal(t, w, http.StatusForbidden, "cross_run_crew_message")
+}

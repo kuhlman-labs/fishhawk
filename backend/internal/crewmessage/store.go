@@ -25,7 +25,7 @@ type DBTX interface {
 	Begin(ctx context.Context) (pgx.Tx, error)
 }
 
-// Row is one crew_messages row (migration 0090): the DERIVED projection of a
+// Row is one crew_messages row (migrations 0090 and 0124): the DERIVED projection of a
 // message's crew_message_sent chain entry plus, once disposed, its
 // disposition entry. Every field is reconstructable from the chain; there is
 // deliberately no operational-metadata field (no indexed_at), because one
@@ -37,10 +37,12 @@ type Row struct {
 	// SentEntryHash cites that entry's entry_hash.
 	SentEntryHash string
 	AccountID     *uuid.UUID
-	// Exactly one of RunID / IssueRef / DecisionRecordID is set: the anchor.
+	// Exactly one of RunID / IssueRef / DecisionRecordID / Repository is set:
+	// the anchor.
 	RunID            *uuid.UUID
 	IssueRef         string
 	DecisionRecordID string
+	Repository       string
 	MessageType      MessageType
 	SenderRole       Role
 	RecipientRole    Role
@@ -80,7 +82,7 @@ func NewStore(db DBTX) *Store {
 // rowColumns is the full column list, in Row field order. Every read and write
 // names it so a column cannot be written but not read (or vice versa).
 const rowColumns = `sent_sequence, sent_entry_hash, account_id, run_id, issue_ref,
-	decision_record_id, message_type, sender_role, recipient_role, response_required,
+	decision_record_id, repository, message_type, sender_role, recipient_role, response_required,
 	deadline, thread_root_sequence, state, disposition_sequence, reason_sequence,
 	round, sent_at, disposed_at, last_applied_sequence`
 
@@ -92,13 +94,14 @@ const rowColumns = `sent_sequence, sent_entry_hash, account_id, run_id, issue_re
 // regression of a terminal row back to open. A replay of the same entry is
 // likewise a no-op, which is what makes a rebuild idempotent.
 const upsertSQL = `INSERT INTO crew_messages (` + rowColumns + `)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
 ON CONFLICT (sent_sequence) DO UPDATE SET
 	sent_entry_hash       = EXCLUDED.sent_entry_hash,
 	account_id            = EXCLUDED.account_id,
 	run_id                = EXCLUDED.run_id,
 	issue_ref             = EXCLUDED.issue_ref,
 	decision_record_id    = EXCLUDED.decision_record_id,
+	repository            = EXCLUDED.repository,
 	message_type          = EXCLUDED.message_type,
 	sender_role           = EXCLUDED.sender_role,
 	recipient_role        = EXCLUDED.recipient_role,
@@ -125,7 +128,7 @@ func utcPtr(t *time.Time) *time.Time {
 func upsertArgs(r Row) []any {
 	return []any{
 		r.SentSequence, r.SentEntryHash, r.AccountID, r.RunID, r.IssueRef,
-		r.DecisionRecordID, string(r.MessageType), string(r.SenderRole), string(r.RecipientRole), r.ResponseRequired,
+		r.DecisionRecordID, r.Repository, string(r.MessageType), string(r.SenderRole), string(r.RecipientRole), r.ResponseRequired,
 		utcPtr(r.Deadline), r.ThreadRootSequence, string(r.State), r.DispositionSequence, r.ReasonSequence,
 		r.Round, r.SentAt.UTC(), utcPtr(r.DisposedAt), r.LastAppliedSequence,
 	}
@@ -244,13 +247,14 @@ func (s *Store) ListByRecipient(ctx context.Context, f ListFilter) ([]Row, error
 		LIMIT $3`, string(f.RecipientRole), string(f.State), limit)
 }
 
-// AnchorFilter names ONE anchor. The match is EXACT on all three anchor
+// AnchorFilter names ONE anchor. The match is EXACT on all four anchor
 // columns (the unset ones must be unset on the row too), so a filter naming
 // nothing matches no valid message rather than every message.
 type AnchorFilter struct {
 	RunID            *uuid.UUID
 	IssueRef         string
 	DecisionRecordID string
+	Repository       string
 }
 
 // ListByAnchor returns the rows on the anchor f names, ordered by sent sequence.
@@ -259,7 +263,8 @@ func (s *Store) ListByAnchor(ctx context.Context, f AnchorFilter) ([]Row, error)
 		WHERE run_id IS NOT DISTINCT FROM $1
 		  AND issue_ref = $2
 		  AND decision_record_id = $3
-		ORDER BY sent_sequence`, f.RunID, f.IssueRef, f.DecisionRecordID)
+		  AND repository = $4
+		ORDER BY sent_sequence`, f.RunID, f.IssueRef, f.DecisionRecordID, f.Repository)
 }
 
 // CountThreadRejections counts the thread's messages the INDEX records as
@@ -304,7 +309,7 @@ func scanRow(row pgx.CollectableRow) (Row, error) {
 	)
 	if err := row.Scan(
 		&r.SentSequence, &r.SentEntryHash, &r.AccountID, &r.RunID, &r.IssueRef,
-		&r.DecisionRecordID, &msgType, &sender, &recip, &r.ResponseRequired,
+		&r.DecisionRecordID, &r.Repository, &msgType, &sender, &recip, &r.ResponseRequired,
 		&r.Deadline, &r.ThreadRootSequence, &state, &r.DispositionSequence, &r.ReasonSequence,
 		&r.Round, &r.SentAt, &r.DisposedAt, &r.LastAppliedSequence,
 	); err != nil {

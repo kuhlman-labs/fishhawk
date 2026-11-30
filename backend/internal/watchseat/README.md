@@ -40,7 +40,15 @@ update verb exists.
 
 ## Scope profile
 
-`Scopes()` = `read:runs`, `read:audit` (a fresh slice per call).
+`Scopes()` = `read:runs`, `read:audit`, `write:messages` (a fresh slice per
+call). `write:messages` (E116.4 / #5713, ADR-151 D7; the first-officer seat
+precedent, ADR-089) admits only the crew-message send, which the route table
+and the server's watch lane confine to a notice or an escalation, to captain
+or operator, anchored inside the seat's repository
+(`backend/internal/server/docs/crew.md` § "Watch seat"). A seat attached
+before E116.4 holds a `read:runs` + `read:audit` token: it is inside the
+profile, so it still reads, but its send is `insufficient_scope` until the
+captain retires the seat and attaches again.
 `ClampScopes(in)` returns `in ∩ Scopes()`. `OutsideProfile` names what a
 stored token holds beyond the profile, which the server refuses as
 over-scoped instead of clamping. Later E116 items widen the profile and flip
@@ -62,6 +70,9 @@ the mux.
 | `GET /v0/runs/{run_id}/audit` | | live | `run_path` |
 | `GET /v0/watch-seats` | | live | `repository_query` |
 | `POST /mcp` | | live | `transport` |
+| `POST /v0/crew-messages` | | live | `payload` |
+| `GET /v0/crew-messages` | | live | `repository_query` |
+| `GET /v0/crew-messages/{sequence}` | | live | `payload` |
 | `POST /v0/runs/{run_id}/dispatch-hold` | `hold_dispatch` | pending | `run_path` |
 | `POST /v0/stages/{stage_id}/concurrency/promote` | `promotion` | pending | `payload` |
 | `POST /v0/runs/{run_id}/merge-queue/promote` | `promotion` | pending | `run_path` |
@@ -75,8 +86,12 @@ the mux.
   and repository. `repository_query`: the `repository` query parameter must
   equal the seat's repository. `transport`: each tool call is fenced by the
   tool table, and its REST dial-back by this table. `payload`: the handler
-  resolves the target itself (the body's repository, or the stage's run), so
-  the entry may flip live only with a handler-side repository check.
+  resolves the target itself (the body's anchor, the stored row, or the
+  stage's run), so the entry may flip live only with a handler-side
+  repository check. The crew-message send is bound by `authorizeWatchSend`
+  and the read-one by `authorizeCrewRead`'s watch arm; the crew list's
+  `repository_query` binding is also its anchor filter, so the watch lists
+  only its own repository anchor.
 - **No query widening.** A live read is bound to its run, not just its path.
   Any `include` (`campaign_link`, `dispatch_budget`: both walk runs outside
   the bound run) and any `chain=true` (the complete feed, which carries other
@@ -90,7 +105,8 @@ the mux.
 Every route not in the table is refused `watch_route_forbidden` before its
 handler. That covers approve, reject, merge, waive, amendment decisions,
 start, cancel, retry, reap, the host-dispatch marker, work items, tokens and
-crew messages. `TestAllowLists_Pinned` pins the table literally, and
+the crew-message decision verbs (respond, escalation-decision,
+convert-to-concern). `TestAllowLists_Pinned` pins the table literally, and
 `TestMatchRoute_WithheldVerbsMiss` pins the withheld verbs. Widening the
 table is a reviewed contract change: update both pins and this README.
 

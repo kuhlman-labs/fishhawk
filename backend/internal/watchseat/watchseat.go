@@ -283,18 +283,23 @@ func ValidRetireReason(reason string) bool {
 // D1 path, recorded unproven until ADR-148 Direction (e).
 const ProofBasisInterimCaptainCredential = "interim_captain_credential"
 
-// The pinned watch scope profile: read runs and their audit chain. Nothing
-// that writes. Later E116 items widen it together with flipping their route
-// entries live.
+// The pinned watch scope profile: read runs and their audit chain, and send
+// crew messages (E116.4 / #5713, ADR-151 D7; the first-officer seat
+// precedent, ADR-089). write:messages admits only the crew-message send: the
+// route table below and the handler's watch lane confine it to a notice or
+// an escalation, to captain or operator, anchored inside the seat's
+// repository. Later E116 items widen the profile together with flipping
+// their route entries live.
 const (
-	ScopeReadRuns  = "read:runs"
-	ScopeReadAudit = "read:audit"
+	ScopeReadRuns      = "read:runs"
+	ScopeReadAudit     = "read:audit"
+	ScopeWriteMessages = "write:messages"
 )
 
 // Scopes returns the fixed watch scope profile. A fresh slice per call, so no
 // caller can widen the profile for every other caller by appending.
 func Scopes() []string {
-	return []string{ScopeReadRuns, ScopeReadAudit}
+	return []string{ScopeReadRuns, ScopeReadAudit, ScopeWriteMessages}
 }
 
 // ClampScopes returns in ∩ Scopes(), in in's order with duplicates dropped.
@@ -357,9 +362,12 @@ const (
 	// is fenced by the tool table and its REST dial-back by this table.
 	BindingTransport Binding = "transport"
 	// BindingPayload means the target is resolved by the handler from its request
-	// (the body's repository, or the stage's run), so the fence cannot bind
-	// it. Such an entry may flip live only together with a handler-side
-	// repository check.
+	// (the body's anchor, the stored row, or the stage's run), so the fence
+	// cannot bind it. Such an entry may flip live only together with a
+	// handler-side repository check: POST /v0/crew-messages is bound by
+	// authorizeWatchSend and GET /v0/crew-messages/{sequence} by
+	// authorizeCrewRead's watch arm (server/watch_crew_message.go,
+	// server/crewmessage.go).
 	BindingPayload Binding = "payload"
 )
 
@@ -386,6 +394,13 @@ var routes = []Route{
 	{Method: "GET", Pattern: "/v0/runs/{run_id}/audit", Status: StatusLive, Binding: BindingRunPath},
 	{Method: "GET", Pattern: "/v0/watch-seats", Status: StatusLive, Binding: BindingRepositoryQuery},
 	{Method: "POST", Pattern: "/mcp", Status: StatusLive, Binding: BindingTransport},
+	// The crew-message lane (E116.4 / #5713, ADR-151 D2/D7). The send and the
+	// read-one are bound by their handlers (payload); the list is bound here to
+	// ?repository=<seat repository>, which is also its anchor filter. Respond,
+	// escalation-decision and convert-to-concern stay withheld.
+	{Method: "POST", Pattern: "/v0/crew-messages", Status: StatusLive, Binding: BindingPayload},
+	{Method: "GET", Pattern: "/v0/crew-messages", Status: StatusLive, Binding: BindingRepositoryQuery},
+	{Method: "GET", Pattern: "/v0/crew-messages/{sequence}", Status: StatusLive, Binding: BindingPayload},
 	{Method: "POST", Pattern: "/v0/runs/{run_id}/dispatch-hold", Grant: GrantHoldDispatch, Status: StatusPending, Binding: BindingRunPath},
 	{Method: "POST", Pattern: "/v0/stages/{stage_id}/concurrency/promote", Grant: GrantPromotion, Status: StatusPending, Binding: BindingPayload},
 	{Method: "POST", Pattern: "/v0/runs/{run_id}/merge-queue/promote", Grant: GrantPromotion, Status: StatusPending, Binding: BindingRunPath},

@@ -13,6 +13,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/workmgmt"
 	workmgmtgithub "github.com/kuhlman-labs/fishhawk/backend/internal/workmgmt/github"
 )
@@ -65,8 +66,11 @@ func crewFilingError(code, msg string, details map[string]any) *crewWorkItemFili
 //     provider-independent posture handleFileWorkItem applies: the run-absent
 //     path is operator-only. (The send path already refuses a run-bound token
 //     a run-less anchor, so this is the defence-in-depth rung.) An operator's
-//     issue_ref anchor ("owner/name#N") names the repository; a
-//     decision_record_id anchor names none and cannot be filed.
+//     repository anchor (ADR-151 D7, E116.4 / #5713) names the repository
+//     directly, validated with watchseat.ValidateRepository (no `.` or `..`
+//     segment) before anything is filed; an issue_ref anchor ("owner/name#N")
+//     names it otherwise; a decision_record_id anchor names none and cannot
+//     be filed.
 func (s *Server) fileCrewWorkRequest(ctx context.Context, id Identity, msg *crewmessage.Message, row *crewmessage.Row) (*deferFiledIssue, *crewWorkItemFilingError) {
 	var anchorRun *run.Run
 	if row.RunID != nil && s.cfg.RunRepo != nil {
@@ -85,12 +89,21 @@ func (s *Server) fileCrewWorkRequest(ctx context.Context, id Identity, msg *crew
 			return nil, crewFilingError("run_scoped_filing_required",
 				"a run-bound agent token may file a work request only through its own run; the run-absent filing path is operator-only", nil)
 		}
-		repo = crewIssueRefRepo(row.IssueRef)
+		if row.Repository != "" {
+			if err := watchseat.ValidateRepository(row.Repository); err != nil {
+				return nil, crewFilingError("crew_work_request_no_repository",
+					"the work request's repository anchor is not a valid owner/name repository; nothing was filed",
+					map[string]any{"repository": row.Repository, "error": err.Error()})
+			}
+			repo = row.Repository
+		} else {
+			repo = crewIssueRefRepo(row.IssueRef)
+		}
 	}
 	owner, name, ok := splitRepoFullName(repo)
 	if !ok {
 		return nil, crewFilingError("crew_work_request_no_repository",
-			"the work request's anchor names no repository to file in; anchor it on a run or on an owner/name#N issue_ref", nil)
+			"the work request's anchor names no repository to file in; anchor it on a run, a repository or an owner/name#N issue_ref", nil)
 	}
 
 	conv, err := conventionsLoader(ctx, owner+"/"+name)
