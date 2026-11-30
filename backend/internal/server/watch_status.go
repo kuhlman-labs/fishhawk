@@ -36,6 +36,9 @@ package server
 // concurrency_groups), and a failed concurrency read never yields a
 // verify_not_dispatched phase. One failed base view omits merge_queue whole.
 //
+// Containment. Every untrusted text field is returned inside a watch text
+// envelope (watchUntrustedFieldPaths, watch_containment.go).
+//
 // The section projections are pure and live in watch_status_sections.go.
 
 import (
@@ -135,41 +138,12 @@ type watchStage struct {
 }
 
 // handleGetWatchStatus implements GET /v0/repos/{owner}/{name}/watch-status.
-//
-// Authorization, each refusal before any store read: anonymous 401
-// authentication_required; a run-bound token 403 run_token_forbidden; a
-// host-dispatcher subject or a first-officer seat 403
-// watch_status_subject_forbidden (the middleware route allow-list refuses the
-// dispatcher first, so that arm is defense in depth); a token missing
-// read:runs, then read:audit, 403 insufficient_scope naming it; a non-UUID
-// account 500; a repository the caller cannot see 403 repo_forbidden. The
+// authorizeWatchRead decides every refusal before any store read; the
 // resolved repoFilter is kept for the composer, which applies it to every
 // referenced run in another repository.
 func (s *Server) handleGetWatchStatus(w http.ResponseWriter, r *http.Request) {
-	id := IdentityFrom(r.Context())
-	if id.IsAnonymous() {
-		s.writeError(w, r, http.StatusUnauthorized, "authentication_required", "an authenticated token is required", nil)
-		return
-	}
-	if isRunBoundSubject(id.Subject) {
-		s.writeError(w, r, http.StatusForbidden, "run_token_forbidden",
-			"a run-bound agent token may not read the watch status; it names other runs, holds and amendments", nil)
-		return
-	}
-	if watchStatusSubjectRestricted(id.Subject) {
-		s.writeError(w, r, http.StatusForbidden, "watch_status_subject_forbidden",
-			"a host-dispatcher or first-officer seat subject may not read the watch status; use an operator token", nil)
-		return
-	}
-	if !s.requireWriteScope(w, r, scopeWatchStatusRuns) || !s.requireWriteScope(w, r, scopeWatchStatusAudit) {
-		return
-	}
-	if _, ok := s.callerAccountUUID(w, r); !ok {
-		return
-	}
-	repo := r.PathValue("owner") + "/" + r.PathValue("name")
-	filter, ok := s.requestRepoFilter(w, r)
-	if !ok || !s.repoVisibleOr403(w, r, filter, repo) {
+	caller, repo, filter, ok := s.authorizeWatchRead(w, r)
+	if !ok {
 		return
 	}
 	if s.cfg.CampaignRepo == nil || s.cfg.RunRepo == nil {
@@ -177,13 +151,54 @@ func (s *Server) handleGetWatchStatus(w http.ResponseWriter, r *http.Request) {
 			"the watch status read requires configured campaign and run repositories", nil)
 		return
 	}
-	resp, err := s.composeWatchStatus(r.Context(), id.AccountID, repo, filter)
+	resp, err := s.composeWatchStatus(r.Context(), caller, repo, filter)
 	if err != nil {
 		s.cfg.Logger.Warn("watch status read failed", "repo", repo, "error", err.Error())
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error", "read the watch status failed", nil)
 		return
 	}
 	s.writeJSON(w, r, http.StatusOK, resp)
+}
+
+// authorizeWatchRead is the watch reads' shared authorization prologue (the
+// watch status read and the ADR-151 D3 watch events read), each refusal
+// written before any store read: anonymous 401 authentication_required; a
+// run-bound token 403 run_token_forbidden; a host-dispatcher subject or a
+// first-officer seat 403 watch_status_subject_forbidden (the middleware route
+// allow-list refuses the dispatcher first, so that arm is defense in depth);
+// a token missing read:runs, then read:audit, 403 insufficient_scope naming
+// it; a non-UUID account 500; a repository the caller cannot see 403
+// repo_forbidden. ok is false once a refusal is written; otherwise it returns
+// the caller's account, the requested owner/name and the request's
+// repository-visibility filter.
+func (s *Server) authorizeWatchRead(w http.ResponseWriter, r *http.Request) (caller, repo string, filter *repoFilter, ok bool) {
+	id := IdentityFrom(r.Context())
+	if id.IsAnonymous() {
+		s.writeError(w, r, http.StatusUnauthorized, "authentication_required", "an authenticated token is required", nil)
+		return "", "", nil, false
+	}
+	if isRunBoundSubject(id.Subject) {
+		s.writeError(w, r, http.StatusForbidden, "run_token_forbidden",
+			"a run-bound agent token may not read the watch status; it names other runs, holds and amendments", nil)
+		return "", "", nil, false
+	}
+	if watchStatusSubjectRestricted(id.Subject) {
+		s.writeError(w, r, http.StatusForbidden, "watch_status_subject_forbidden",
+			"a host-dispatcher or first-officer seat subject may not read the watch status; use an operator token", nil)
+		return "", "", nil, false
+	}
+	if !s.requireWriteScope(w, r, scopeWatchStatusRuns) || !s.requireWriteScope(w, r, scopeWatchStatusAudit) {
+		return "", "", nil, false
+	}
+	if _, ok := s.callerAccountUUID(w, r); !ok {
+		return "", "", nil, false
+	}
+	repo = r.PathValue("owner") + "/" + r.PathValue("name")
+	filter, ok = s.requestRepoFilter(w, r)
+	if !ok || !s.repoVisibleOr403(w, r, filter, repo) {
+		return "", "", nil, false
+	}
+	return id.AccountID, repo, filter, true
 }
 
 // watchStatusSubjectRestricted is the in-handler subject refusal: a
@@ -278,7 +293,10 @@ func (c *watchComposer) listStages(id uuid.UUID) ([]*run.Stage, error) {
 }
 
 // composeWatchStatus reads every source; only the campaign and run list reads
-// return an error.
+// return an error. The result is contained (containWatchStatus,
+// watch_containment.go) just before it returns, so every consumer (the REST
+// read, the MCP mirror and the watch events snapshots) gets enveloped
+// untrusted text.
 func (s *Server) composeWatchStatus(ctx context.Context, caller, repo string, filter *repoFilter) (*watchStatusResponse, error) {
 	c := &watchComposer{
 		s: s, ctx: ctx, caller: caller, repo: repo, filter: filter, now: watchStatusNow(),
@@ -470,6 +488,7 @@ func (s *Server) composeWatchStatus(ctx context.Context, caller, repo string, fi
 	resp.watchStrandedSection, _ = watchStrandedStages(cands, strandedFailed)
 
 	resp.Unavailable = append(c.unavail, watchNotImplementedSources()...)
+	containWatchStatus(resp)
 	return resp, nil
 }
 
