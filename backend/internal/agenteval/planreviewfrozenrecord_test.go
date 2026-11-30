@@ -3,12 +3,14 @@ package agenteval
 import (
 	"bytes"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/decisionrecord"
@@ -696,4 +698,312 @@ func TestFreezeDecisionRecord_CommittedTreeIsItsOwnFreeze(t *testing.T) {
 			t.Errorf("re-freeze of %s differs from the committed bytes", name)
 		}
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Fail-closed and diagnosis branches. Each case pins the branch's own error
+// (errors.Is, the *fs.PathError it wraps, or its own message) or diagnosis
+// line, never "some error".
+// ---------------------------------------------------------------------------
+
+// A nil selection is refused, never digested as empty.
+func TestDecisionRecordSelectionDigest_NilSelectionFailsClosed(t *testing.T) {
+	d, err := DecisionRecordSelectionDigest(nil)
+	if err == nil || !strings.Contains(err.Error(), "decision-record selection digest: no selection") || d != "" {
+		t.Fatalf("DecisionRecordSelectionDigest(nil) = %q, %v; want the no-selection refusal", d, err)
+	}
+}
+
+// An invalid FROZEN index is a frozen-assembly failure carrying the remedy,
+// never a live-assembly failure or a selection mismatch.
+func TestDecisionRecordTripwire_InvalidFrozenIndexIsAFrozenAssemblyFailure(t *testing.T) {
+	in := frozenPersonaRepo(t)
+	writeRecordFile(t, in.DecisionRecordRoot, personaArchitectIndexPath, "{not json")
+	err := CheckDecisionRecordTripwire(committedPersonaCorpus, in.RepoRoot, in.DecisionRecordRoot)
+	if !errors.Is(err, errFrozenAssembly) || !strings.Contains(err.Error(), "--freeze-decision-record") {
+		t.Fatalf("err = %v, want errFrozenAssembly carrying the re-freeze remedy", err)
+	}
+	if errors.Is(err, errLiveAssembly) || errors.Is(err, ErrDecisionRecordTripwire) {
+		t.Errorf("an invalid frozen index read as a live failure or a selection mismatch: %v", err)
+	}
+}
+
+func syntheticMatch(id string, rank int) decisionrecord.Match {
+	return decisionrecord.Match{
+		Record:       decisionrecord.Record{ID: id, Title: "Record " + id, Path: "docs/adr/" + id + ".md", Status: decisionrecord.StatusAccepted},
+		Rank:         rank,
+		MatchedPaths: 1,
+		RankPaths:    1,
+	}
+}
+
+func syntheticShown(m decisionrecord.Match) decisionrecord.Included {
+	return decisionrecord.Included{Match: m, Document: repodoc.Document{
+		Path: m.Record.Path, Commit: "commit", ContentHash: "sha256:" + m.Record.ID, Content: "# " + m.Record.ID + "\n",
+	}}
+}
+
+// syntheticSelection is one included and one dropped record.
+func syntheticSelection() *decisionrecord.Selection {
+	return &decisionrecord.Selection{
+		Included: []decisionrecord.Included{syntheticShown(syntheticMatch("ADR-001", 1))},
+		Dropped:  []decisionrecord.Match{syntheticMatch("ADR-002", 2)},
+	}
+}
+
+// diagnoseSelectionDiff names a record selected only on the frozen side, a
+// rank-key difference, a record-path difference and a promoted-amendment
+// difference, each of which also moves the selection digest.
+func TestDiagnoseSelectionDiff_NamesEachDifference(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(frozen *decisionrecord.Selection)
+		want   string
+	}{
+		{"selected frozen but not live", func(f *decisionrecord.Selection) {
+			f.Dropped = append(f.Dropped, syntheticMatch("ADR-003", 3))
+		}, "ADR-003: selected frozen but not live"},
+		{"rank keys", func(f *decisionrecord.Selection) { f.Included[0].MatchedPaths = 2 }, "ADR-001: entry differs: rank keys"},
+		{"record path", func(f *decisionrecord.Selection) { f.Included[0].Record.Path = "docs/adr/001-moved.md" }, "ADR-001: entry differs: record path"},
+		{"promoted amendments", func(f *decisionrecord.Selection) { f.PromotedAmendments = 1 }, "promoted amendments differ (live 0, frozen 1)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			live, frozen := syntheticSelection(), syntheticSelection()
+			tc.mutate(frozen)
+			if mustDigest(t, live) == mustDigest(t, frozen) {
+				t.Fatalf("premise: the %s difference leaves the selection digest unchanged", tc.name)
+			}
+			got, err := diagnoseSelectionDiff(live, frozen)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got, []string{tc.want}) {
+				t.Errorf("diagnosis = %q, want exactly [%q]", got, tc.want)
+			}
+		})
+	}
+}
+
+// With no ADR-level difference (a shown and a dropped record, both
+// identical), the diagnosis still reports the digest difference, never an
+// empty list.
+func TestDiagnoseSelectionDiff_UnexplainedDifferenceIsNeverDropped(t *testing.T) {
+	got, err := diagnoseSelectionDiff(syntheticSelection(), syntheticSelection())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"entry digest differs (no ADR-level half explains the selection digest difference)"}
+	if !slices.Equal(got, want) {
+		t.Errorf("diagnosis = %q, want %q", got, want)
+	}
+}
+
+// A record shown on one side and dropped on the other is named as such, and
+// two dropped entries compare on their Match alone.
+func TestDifferingHalves_ShownVersusDropped(t *testing.T) {
+	shown := syntheticShown(syntheticMatch("ADR-001", 1))
+	got, err := differingHalves(selectionEntry{m: shown.Match, doc: &shown.Document}, selectionEntry{m: shown.Match})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, []string{"shown vs dropped"}) {
+		t.Errorf("shown vs dropped halves = %q, want [shown vs dropped]", got)
+	}
+	got, err = differingHalves(selectionEntry{m: shown.Match}, selectionEntry{m: shown.Match})
+	if err != nil || len(got) != 0 {
+		t.Errorf("two identical dropped entries: halves = %q, err = %v; want none", got, err)
+	}
+}
+
+// requirePathError asserts err wraps an *fs.PathError with op and path whose
+// cause is cause.
+func requirePathError(t *testing.T, err error, op, path string, cause error) {
+	t.Helper()
+	var pe *fs.PathError
+	if !errors.As(err, &pe) || pe.Op != op || pe.Path != path || !errors.Is(err, cause) {
+		t.Fatalf("err = %v, want a %s %s path error caused by %v", err, op, path, cause)
+	}
+	if !strings.HasPrefix(err.Error(), "agenteval: freeze decision record: ") {
+		t.Errorf("err = %v, want the freeze prefix", err)
+	}
+}
+
+// The target guard fails closed, naming the root it could not resolve, on an
+// absent live root, a live root with no docs/adr, a frozen root under a
+// regular file and a frozen root whose docs is a regular file; nothing is
+// written.
+func TestFreezeDecisionRecord_FailsClosedOnUnresolvableRoots(t *testing.T) {
+	in := copyPersonaRepo(t)
+	plainFile := filepath.Join(t.TempDir(), "plain-file")
+	if err := os.WriteFile(plainFile, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	docsIsAFile := t.TempDir()
+	writeRecordFile(t, docsIsAFile, "docs", "not a directory\n")
+	for _, tc := range []struct {
+		name, live, frozen, want string
+		cause                    error
+	}{
+		{"live root absent", filepath.Join(t.TempDir(), "no-live"), t.TempDir(), "freeze decision record: live root", os.ErrNotExist},
+		{"live root without docs/adr", t.TempDir(), t.TempDir(), "freeze decision record: live docs/adr under", os.ErrNotExist},
+		{"frozen root under a regular file", in.RepoRoot, filepath.Join(plainFile, "frozen"), "freeze decision record: frozen root", syscall.ENOTDIR},
+		{"frozen docs is a regular file", in.RepoRoot, docsIsAFile, "freeze decision record: frozen docs/adr under", syscall.ENOTDIR},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			written, err := FreezeDecisionRecord(committedPersonaCorpus, tc.live, tc.frozen)
+			if !errors.Is(err, tc.cause) || !strings.Contains(err.Error(), tc.want) || written != nil {
+				t.Fatalf("freeze = %v, %v; want %q caused by %v and nothing written", written, err, tc.want, tc.cause)
+			}
+			if errors.Is(err, errFreezeTarget) || errors.Is(err, errFreezeSource) {
+				t.Errorf("an unresolvable root read as a guard refusal: %v", err)
+			}
+		})
+	}
+	if b := mustRead(t, filepath.Join(docsIsAFile, "docs")); string(b) != "not a directory\n" {
+		t.Errorf("the refused freeze rewrote %s/docs", docsIsAFile)
+	}
+}
+
+// An absent corpus fails the freeze after the guard and before anything is
+// written.
+func TestFreezeDecisionRecord_AbsentCorpusFailsBeforeWriting(t *testing.T) {
+	in := copyPersonaRepo(t)
+	frozen := t.TempDir()
+	_, err := FreezeDecisionRecord(filepath.Join(t.TempDir(), "no-corpus"), in.RepoRoot, frozen)
+	if err == nil || !strings.HasPrefix(err.Error(), "agenteval: freeze decision record: ") || !strings.Contains(err.Error(), "is absent") {
+		t.Fatalf("err = %v, want the freeze's corpus-load failure naming the absent corpus", err)
+	}
+	if errors.Is(err, errFreezeTarget) || errors.Is(err, errFreezeSource) {
+		t.Errorf("an absent corpus read as a guard refusal: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(frozen, "docs")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the failed freeze created %s/docs (lstat: %v)", frozen, err)
+	}
+}
+
+// skipUnlessModeBitsEnforced skips when a write into a 0o555 directory
+// succeeds (a root test process), where the permission branches cannot fire.
+func skipUnlessModeBitsEnforced(t *testing.T) {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "ro")
+	if err := os.Mkdir(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(dir, 0o755) }()
+	if err := os.WriteFile(filepath.Join(dir, "probe"), nil, 0o644); err == nil {
+		t.Skip("permission bits are not enforced for this process")
+	}
+}
+
+// restoreWritable makes every directory under root writable again at cleanup,
+// so t.TempDir's own cleanup can remove a tree a test left read-only.
+func restoreWritable(t *testing.T, root string) {
+	t.Cleanup(func() {
+		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err == nil && d.IsDir() {
+				_ = os.Chmod(p, 0o755)
+			}
+			return nil
+		})
+	})
+}
+
+// A freeze whose swap cannot create its temp dir fails, and the previous tree
+// is untouched.
+func TestFreezeDecisionRecord_SwapFailureFailsTheFreeze(t *testing.T) {
+	skipUnlessModeBitsEnforced(t)
+	in := copyPersonaRepo(t)
+	frozen := t.TempDir()
+	docs := filepath.Join(frozen, "docs")
+	if err := os.Mkdir(docs, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	restoreWritable(t, frozen)
+	written, err := FreezeDecisionRecord(committedPersonaCorpus, in.RepoRoot, frozen)
+	if written != nil {
+		t.Errorf("a failed swap reported written paths %v", written)
+	}
+	var pe *fs.PathError
+	if !errors.As(err, &pe) || pe.Op != "mkdir" || filepath.Dir(pe.Path) != docs || !strings.HasPrefix(filepath.Base(pe.Path), ".adr-freeze-") || !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("err = %v, want the swap's temp-dir creation under %s refused", err, docs)
+	}
+	if _, err := os.Lstat(filepath.Join(docs, "adr")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the failed swap created %s/adr (lstat: %v)", docs, err)
+	}
+}
+
+// swapFrozenADR fails closed on each write error and leaves the previous
+// frozen docs/adr in place.
+func TestSwapFrozenADR_FailsClosedOnWriteErrors(t *testing.T) {
+	t.Run("frozen root is a regular file", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "plain-file")
+		if err := os.WriteFile(root, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		err := swapFrozenADR(root, map[string][]byte{personaArchitectIndexPath: []byte("{}")})
+		requirePathError(t, err, "mkdir", root, syscall.ENOTDIR)
+	})
+	// seedPrevious is a frozen root holding a previous docs/adr/keep.md.
+	seedPrevious := func(t *testing.T) (root, keep string) {
+		root = t.TempDir()
+		keep = filepath.Join(root, "docs", "adr", "keep.md")
+		if err := os.MkdirAll(filepath.Dir(keep), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(keep, []byte("previous\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return root, keep
+	}
+	requirePrevious := func(t *testing.T, root, keep string) {
+		t.Helper()
+		if b, err := os.ReadFile(keep); err != nil || string(b) != "previous\n" {
+			t.Errorf("the previous tree did not survive the failed swap: %q, %v", b, err)
+		}
+		left, err := filepath.Glob(filepath.Join(root, "docs", ".adr-freeze-*"))
+		if err != nil || len(left) != 0 {
+			t.Errorf("the failed swap left %v (glob err %v)", left, err)
+		}
+	}
+	t.Run("a record directory collides with a regular file", func(t *testing.T) {
+		root, keep := seedPrevious(t)
+		blocker := filepath.Join(root, "docs", "blocker")
+		if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		err := swapFrozenADR(root, map[string][]byte{"docs/adr/../blocker/x.md": []byte("x")})
+		requirePathError(t, err, "mkdir", blocker, syscall.ENOTDIR)
+		requirePrevious(t, root, keep)
+	})
+	t.Run("a record path names the tree itself", func(t *testing.T) {
+		root, keep := seedPrevious(t)
+		err := swapFrozenADR(root, map[string][]byte{"docs/adr/": []byte("x")})
+		var pe *fs.PathError
+		if !errors.As(err, &pe) || pe.Op != "open" || !strings.HasPrefix(filepath.Base(pe.Path), ".adr-freeze-") || !errors.Is(err, syscall.EISDIR) {
+			t.Fatalf("err = %v, want the record write onto the temp dir refused (EISDIR)", err)
+		}
+		requirePrevious(t, root, keep)
+	})
+	t.Run("the previous tree cannot be removed", func(t *testing.T) {
+		skipUnlessModeBitsEnforced(t)
+		root, _ := seedPrevious(t)
+		sealed := filepath.Join(root, "docs", "adr", "sealed")
+		if err := os.Mkdir(sealed, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sealed, "f.md"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(sealed, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		restoreWritable(t, root)
+		err := swapFrozenADR(root, map[string][]byte{personaArchitectIndexPath: []byte("{}\n")})
+		if err == nil || !strings.Contains(err.Error(), "freeze decision record: remove the previous tree: ") || !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("err = %v, want the previous-tree removal refused", err)
+		}
+		if b := mustRead(t, filepath.Join(root, filepath.FromSlash(personaArchitectIndexPath))); string(b) != "{}\n" {
+			t.Errorf("the new tree was not swapped in before the removal failed: %q", b)
+		}
+	})
 }
