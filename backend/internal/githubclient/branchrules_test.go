@@ -29,6 +29,11 @@ type rulesFakeGitHub struct {
 	// rulesNextUntil, when non-zero, makes every page below it advertise
 	// rel="next", so the listing is exactly rulesNextUntil pages long.
 	rulesNextUntil int
+	// rulesPageStatus overrides rulesStatus for one page number.
+	rulesPageStatus map[int]int
+	// rulesHangup closes the connection on a rules request without a
+	// response: a transport error.
+	rulesHangup bool
 
 	protectionCalls int
 	rulesCalls      int
@@ -56,14 +61,25 @@ func newRulesFakeGitHub(t *testing.T) (*rulesFakeGitHub, *httptest.Server) {
 		case strings.Contains(path, "/rules/branches/"):
 			f.rulesCalls++
 			f.rulesPaths = append(f.rulesPaths, r.URL.RequestURI())
-			if f.rulesStatus != http.StatusOK {
-				w.WriteHeader(f.rulesStatus)
-				_, _ = w.Write([]byte(`{"message":"refused"}`))
+			if f.rulesHangup {
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err == nil {
+					_ = conn.Close()
+				}
 				return
 			}
 			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 			if page < 1 {
 				page = 1
+			}
+			status := f.rulesStatus
+			if s, ok := f.rulesPageStatus[page]; ok {
+				status = s
+			}
+			if status != http.StatusOK {
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(`{"message":"refused"}`))
+				return
 			}
 			body := `[]`
 			if page <= len(f.rulesPages) {
@@ -140,6 +156,47 @@ func TestGetBranchRules_ForbiddenAndNotFoundAreErrors(t *testing.T) {
 			}
 			if got != nil {
 				t.Errorf("rules = %+v, want nil on error", got)
+			}
+		})
+	}
+}
+
+// TestGetBranchRules_UnreadableListingIsError pins that a listing the read
+// cannot fully decode is an error with nil rules, never "no strict rule".
+func TestGetBranchRules_UnreadableListingIsError(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		setup     func(f *rulesFakeGitHub)
+		wantSubst string
+		wantCalls int
+	}{
+		{"malformed 200 body", func(f *rulesFakeGitHub) {
+			f.rulesPages = []string{`{"not":"a list"}`}
+		}, "decode branch rules", 1},
+		{"page 2 non-2xx after a good page 1", func(f *rulesFakeGitHub) {
+			f.rulesPages = []string{
+				`[{"type":"deletion","ruleset_id":1}]`,
+				`[{"type":"required_status_checks","ruleset_id":2,"parameters":{"strict_required_status_checks_policy":true}}]`,
+			}
+			f.rulesPageStatus = map[int]int{2: http.StatusInternalServerError}
+		}, "get branch rules: 500", 2},
+		{"transport error", func(f *rulesFakeGitHub) {
+			f.rulesHangup = true
+		}, "githubclient: get branch rules: ", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, srv := newRulesFakeGitHub(t)
+			tc.setup(f)
+			c, _ := newTestClient(t, srv, nil)
+			got, err := c.GetBranchRules(context.Background(), forge.FromGitHubInstallationID(42), rulesTestRepo, "main")
+			if err == nil || !strings.Contains(err.Error(), tc.wantSubst) {
+				t.Fatalf("err = %v, want containing %q", err, tc.wantSubst)
+			}
+			if got != nil {
+				t.Errorf("rules = %+v, want nil (never a partial listing)", got)
+			}
+			if _, rules := f.calls(); rules < tc.wantCalls {
+				t.Errorf("rules requests = %d, want at least %d", rules, tc.wantCalls)
 			}
 		})
 	}

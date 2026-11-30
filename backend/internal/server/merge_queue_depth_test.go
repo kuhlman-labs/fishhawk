@@ -1,8 +1,10 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -11,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
@@ -72,6 +75,13 @@ func (f *depthFakeGitHub) calls() (protection, rules int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.protectionCalls, f.rulesCalls
+}
+
+// requested returns every request path served, in order.
+func (f *depthFakeGitHub) requested() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.paths...)
 }
 
 // depthTokens records every installation id a token was minted for.
@@ -231,6 +241,14 @@ func TestTrainDepth_RulesForbiddenUnreadable(t *testing.T) {
 		f.rulesStatus = http.StatusForbidden
 		f.rulesBody = `{"message":"forbidden"}`
 	})
+	assertDepth(t, fx.resolve(t, depthBase, depthRun(depthSpec3)), 1, mergequeue.DepthReasonProtectionUnreadable)
+}
+
+// TestTrainDepth_RulesUndecodableUnreadable: a 200 rules listing that does not
+// decode is protection_unreadable, never "no strict rule".
+func TestTrainDepth_RulesUndecodableUnreadable(t *testing.T) {
+	fx := newDepthFixture(t)
+	fx.gh.set(func(f *depthFakeGitHub) { f.rulesBody = `{"not":"a list"}` })
 	assertDepth(t, fx.resolve(t, depthBase, depthRun(depthSpec3)), 1, mergequeue.DepthReasonProtectionUnreadable)
 }
 
@@ -458,6 +476,8 @@ func TestTrainDepth_RepoMismatchFailsClosed(t *testing.T) {
 			}
 		})
 	}
+	// A nil run declares nothing, so it resolves (1, nil) on the fast path:
+	// no reason and no read. It is still marked a mismatch.
 	t.Run("nil run", func(t *testing.T) {
 		fx := newDepthFixture(t)
 		req := trainDepthRequestForRun(depthBase, nil)
@@ -465,6 +485,10 @@ func TestTrainDepth_RepoMismatchFailsClosed(t *testing.T) {
 			t.Fatalf("nil run request = %+v, want RunMismatch", req)
 		}
 		assertDepth(t, fx.r.Resolve(context.Background(), req), 1)
+		if protection, rules := fx.gh.calls(); protection != 0 || rules != 0 || fx.state.trainCalls != 0 || fx.state.readCalls != 0 {
+			t.Errorf("a nil run made reads (protection %d, rules %d, train %d, capability %d)",
+				protection, rules, fx.state.trainCalls, fx.state.readCalls)
+		}
 	})
 }
 
@@ -481,6 +505,13 @@ func TestTrainDepth_ProtectionReadCachedPerBase(t *testing.T) {
 	assertDepth(t, fx.resolve(t, other, runRow), 3)
 	if protection, rules := fx.gh.calls(); protection != 2 || rules != 2 {
 		t.Fatalf("a different base: requests = (protection %d, rules %d), want (2, 2)", protection, rules)
+	}
+	// The read targets the base's own branch: reading a fixed or wrong branch
+	// would let an unprotected main unclamp a strict release.
+	paths := fx.gh.requested()
+	wantPaths := []string{"/repos/o/r/branches/release/protection", "/repos/o/r/rules/branches/release"}
+	if got := paths[len(paths)-2:]; !reflect.DeepEqual(got, wantPaths) {
+		t.Fatalf("release base read paths = %v, want %v", got, wantPaths)
 	}
 
 	otherInstall := depthRun(depthSpec3)
@@ -528,6 +559,126 @@ func TestTrainDepth_CancelledContextNotCached(t *testing.T) {
 	assertDepth(t, fx.resolve(t, depthBase, runRow), 3)
 	if protection, rules := fx.gh.calls(); protection != 1 || rules != 1 {
 		t.Fatalf("live call after a cancelled one: requests = (protection %d, rules %d), want (1, 1)", protection, rules)
+	}
+}
+
+// TestTrainDepth_FailureLoggedOncePerFill: a protection read failure logs one
+// WARN when it fills the cache, none when served from the negative cache, and
+// none for the caller's own cancellation.
+func TestTrainDepth_FailureLoggedOncePerFill(t *testing.T) {
+	gh, client, _ := newDepthFakeGitHub(t)
+	gh.set(func(f *depthFakeGitHub) { f.rulesStatus = http.StatusInternalServerError })
+	var buf bytes.Buffer
+	clock := newDepthClock()
+	r := newTrainDepthResolver(client, &depthState{}, clock.now, slog.New(slog.NewTextHandler(&buf, nil)))
+	req := trainDepthRequestForRun(depthBase, depthRun(depthSpec3))
+	const msg = "merge train: base protection unreadable"
+	warns := func() int { return strings.Count(buf.String(), msg) }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	assertDepth(t, r.Resolve(ctx, req), 1, mergequeue.DepthReasonProtectionUnreadable)
+	if n := warns(); n != 0 {
+		t.Fatalf("WARNs after a cancelled call = %d, want 0:\n%s", n, buf.String())
+	}
+
+	assertDepth(t, r.Resolve(context.Background(), req), 1, mergequeue.DepthReasonProtectionUnreadable)
+	assertDepth(t, r.Resolve(context.Background(), req), 1, mergequeue.DepthReasonProtectionUnreadable)
+	if n := warns(); n != 1 {
+		t.Fatalf("WARNs after one fill and one cache hit = %d, want 1:\n%s", n, buf.String())
+	}
+	if out := buf.String(); !strings.Contains(out, "level=WARN") || !strings.Contains(out, "repo=o/r") || !strings.Contains(out, "base_ref=main") {
+		t.Errorf("WARN line lacks level, repo or base_ref:\n%s", out)
+	}
+
+	clock.t = clock.t.Add(trainProtectionNegativeCacheTTL + time.Second)
+	assertDepth(t, r.Resolve(context.Background(), req), 1, mergequeue.DepthReasonProtectionUnreadable)
+	if n := warns(); n != 2 {
+		t.Fatalf("WARNs after a second fill = %d, want 2:\n%s", n, buf.String())
+	}
+}
+
+// depthStaticReader answers every protection read with req, err. It takes no
+// lock, so between concurrent Resolves the resolver's own mutex is the only
+// synchronization the race detector sees (an HTTP fake's I/O would mask it).
+type depthStaticReader struct {
+	req githubclient.UpToDateRequirement
+	err error
+}
+
+func (d depthStaticReader) ReadBaseUpToDateRequirement(context.Context, forge.CredentialScope, forge.RepoRef, string) (githubclient.UpToDateRequirement, error) {
+	return d.req, d.err
+}
+
+// TestTrainDepth_ConcurrentResolve drives Resolve from many goroutines over
+// several bases, so the race detector exercises the cache's locking.
+// Concurrent misses on one key may each read (no single-flight); afterwards
+// every key is cached.
+func TestTrainDepth_ConcurrentResolve(t *testing.T) {
+	clock := newDepthClock()
+	r := newTrainDepthResolver(depthStaticReader{}, &depthState{}, clock.now, nil)
+	runRow := depthRun(depthSpec3)
+	var bases []mergequeue.Base
+	for _, ref := range []string{"main", "release", "dev", "next"} {
+		bases = append(bases, mergequeue.Base{Repo: "o/r", BaseRef: ref})
+	}
+	const workers, rounds = 16, 8
+	results := make([][]mergequeue.EffectiveDepth, workers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for j := range rounds {
+				base := bases[(i+j)%len(bases)]
+				results[i] = append(results[i], r.Resolve(context.Background(), trainDepthRequestForRun(base, runRow)))
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	for _, perWorker := range results {
+		for _, got := range perWorker {
+			assertDepth(t, got, 3)
+		}
+	}
+	if n := len(r.cache); n != len(bases) {
+		t.Fatalf("cache entries = %d, want %d", n, len(bases))
+	}
+	// A read now fails, so a depth-3 answer proves each base is served from
+	// the cache the fan-out filled.
+	r.protection = depthStaticReader{err: errors.New("must be served from cache")}
+	for _, b := range bases {
+		assertDepth(t, r.Resolve(context.Background(), trainDepthRequestForRun(b, runRow)), 3)
+	}
+}
+
+// TestTrainDepth_StorePrunesExpiredEntries: a store drops entries already past
+// their expiry and keeps live ones.
+func TestTrainDepth_StorePrunesExpiredEntries(t *testing.T) {
+	fx := newDepthFixture(t)
+	runRow := depthRun(depthSpec3)
+	release := mergequeue.Base{Repo: "o/r", BaseRef: "release"}
+	dev := mergequeue.Base{Repo: "o/r", BaseRef: "dev"}
+	assertDepth(t, fx.resolve(t, depthBase, runRow), 3) // expires t0+5m
+	fx.clock.t = fx.clock.t.Add(time.Minute)
+	assertDepth(t, fx.resolve(t, release, runRow), 3) // expires t0+6m
+	fx.clock.t = fx.clock.t.Add(trainProtectionCacheTTL - time.Minute + time.Second)
+	assertDepth(t, fx.resolve(t, dev, runRow), 3) // main is now expired
+
+	scope := mergeObservationScope(runRow).Ref()
+	for _, tc := range []struct {
+		base mergequeue.Base
+		want bool
+	}{{depthBase, false}, {release, true}, {dev, true}} {
+		if _, ok := fx.r.cache[trainProtectionCacheKey{base: tc.base, scope: scope}]; ok != tc.want {
+			t.Errorf("cache has %s = %v, want %v", tc.base.BaseRef, ok, tc.want)
+		}
+	}
+	if n := len(fx.r.cache); n != 2 {
+		t.Errorf("cache entries = %d, want 2", n)
 	}
 }
 

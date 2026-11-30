@@ -115,8 +115,11 @@ type trainDepthRequest struct {
 	RunMismatch bool
 }
 
-// trainDepthRequestForRun builds base's request from runRow. A nil run, or a
-// run whose repository or account differs from base's, is a mismatch.
+// trainDepthRequestForRun builds base's request from runRow. A run whose
+// repository or account differs from base's is a mismatch: with a declared
+// depth above 1 it is protection_unreadable. A nil run carries no spec, so it
+// declares nothing and Resolve returns (1, nil) on the fast path; it is still
+// marked a mismatch so no forge read can ever be made from it.
 func trainDepthRequestForRun(base mergequeue.Base, runRow *run.Run) trainDepthRequest {
 	if runRow == nil {
 		return trainDepthRequest{Base: base, RunMismatch: true}
