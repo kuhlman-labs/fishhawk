@@ -10654,6 +10654,26 @@ else
   fail "HD-e3a implement-limit env word (got=${hd_got})"
 fi
 
+# HD-e3b (#5663) library mode, no ps needed: FISHHAWK_GATE_MEMORY and
+# FISHHAWK_GATE_CPUS are in _HD_ENV_PASSTHROUGH, so _host_dispatch_env carries
+# both when set and omits each when unset or empty.
+hd_got="$(
+  export FISHHAWK_GATE_MEMORY=6g FISHHAWK_GATE_CPUS=4
+  _host_dispatch_env hd-token
+  print -r -- "set=${(j:|:)${(@M)_HD_ENV:#FISHHAWK_GATE_(MEMORY|CPUS)=*}}"
+  unset FISHHAWK_GATE_MEMORY FISHHAWK_GATE_CPUS
+  _host_dispatch_env hd-token
+  print -r -- "unset=${(j:|:)${(@M)_HD_ENV:#FISHHAWK_GATE_(MEMORY|CPUS)=*}}"
+  export FISHHAWK_GATE_MEMORY= FISHHAWK_GATE_CPUS=
+  _host_dispatch_env hd-token
+  print -r -- "empty=${(j:|:)${(@M)_HD_ENV:#FISHHAWK_GATE_(MEMORY|CPUS)=*}}"
+)"
+if [[ "$hd_got" == $'set=FISHHAWK_GATE_MEMORY=6g|FISHHAWK_GATE_CPUS=4\nunset=\nempty=' ]]; then
+  pass "HD-e3b _host_dispatch_env carries FISHHAWK_GATE_MEMORY=6g and FISHHAWK_GATE_CPUS=4 when set and nothing for either when unset or empty"
+else
+  fail "HD-e3b gate bounds env words (got=${hd_got})"
+fi
+
 # HD-n0 (ADR-104 A3 item 1) library mode: _host_dispatch_share_notice prints the
 # notice once while the share is unset and creates the marker; a second call,
 # an explicit share and an existing entry (even a dangling symlink) print

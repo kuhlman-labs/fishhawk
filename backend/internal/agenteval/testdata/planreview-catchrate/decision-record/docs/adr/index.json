@@ -1,0 +1,2057 @@
+{
+  "schema_version": "adr-index-v1",
+  "records": [
+    {
+      "id": "ADR-001",
+      "title": "Cloud target (AWS / GCP / Other)",
+      "path": "docs/adr/001-cloud-target-aws-gcp-other.md",
+      "status": "superseded",
+      "supersedes": [],
+      "superseded_by": [
+        "ADR-138"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-002",
+      "title": "Postgres access layer (sqlc + pgx vs. ORM)",
+      "path": "docs/adr/002-postgres-access-layer-sqlc-pgx-vs-orm.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": [
+        "backend/internal/*/queries.sql",
+        "backend/internal/*/db/**",
+        "backend/sqlc.yaml"
+      ]
+    },
+    {
+      "id": "ADR-003",
+      "title": "Object storage choice + dev-loop strategy",
+      "path": "docs/adr/003-object-storage-choice-dev-loop-strategy.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-138"
+      ],
+      "applies_to": [
+        "docker-compose.yml"
+      ]
+    },
+    {
+      "id": "ADR-004",
+      "title": "Frontend styling system",
+      "path": "docs/adr/004-frontend-styling-system.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": [
+        "frontend/src/components/ui/**"
+      ]
+    },
+    {
+      "id": "ADR-005",
+      "title": "API auth/session model",
+      "path": "docs/adr/005-api-auth-session-model.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-006",
+      "title": "DB migration tool",
+      "path": "docs/adr/006-db-migration-tool.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": [
+        "backend/internal/db/migrations/**"
+      ]
+    },
+    {
+      "id": "ADR-007",
+      "title": "Trace bundle wire format",
+      "path": "docs/adr/007-trace-bundle-wire-format.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-008",
+      "title": "Signing scheme (Ed25519, canonicalization, issuance protocol)",
+      "path": "docs/adr/008-signing-scheme-ed25519.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-009",
+      "title": "Hosted deployment target",
+      "path": "docs/adr/009-hosted-deployment-target.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-073",
+        "ADR-138"
+      ],
+      "applies_to": [
+        "backend/Dockerfile"
+      ]
+    },
+    {
+      "id": "ADR-010",
+      "title": "Marketplace billing path (GitHub vs. direct)",
+      "path": "docs/adr/010-marketplace-billing-path-github-vs-direct.md",
+      "status": "proposed",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-011",
+      "title": "Pricing model (per-engineer vs. per-run)",
+      "path": "docs/adr/011-pricing-model-per-engineer-vs-per-run.md",
+      "status": "proposed",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-012",
+      "title": "Design partner sourcing strategy",
+      "path": "docs/adr/012-design-partner-sourcing-strategy.md",
+      "status": "proposed",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-013",
+      "title": "Apache 2.0 / BSL boundary for enterprise modules",
+      "path": "docs/adr/013-apache-bsl-enterprise-boundary.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": [
+        "LICENSE.md",
+        "cli/**",
+        "runner/**",
+        "verifier/**",
+        "docs/spec/**",
+        "backend/internal/account/**",
+        "backend/internal/identity/**"
+      ]
+    },
+    {
+      "id": "ADR-014",
+      "title": "Linter/formatter/CI config for Go and TS",
+      "path": "docs/adr/014-linter-formatter-ci-config-for-go-and-ts.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": [
+        ".golangci.yml",
+        ".github/workflows/ci.yml",
+        "go.work"
+      ]
+    },
+    {
+      "id": "ADR-015",
+      "title": "Slack notification approach (v0.x scope)",
+      "path": "docs/adr/015-slack-notification-approach.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": [
+        "backend/internal/issuecomment/**",
+        "docs/issue-comment-surfaces.md"
+      ]
+    },
+    {
+      "id": "ADR-016",
+      "title": "IaC tool — Terraform vs AWS CDK",
+      "path": "docs/adr/016-iac-tool-terraform-vs-aws-cdk.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-138"
+      ],
+      "applies_to": [
+        "infra/terraform/**"
+      ]
+    },
+    {
+      "id": "ADR-017",
+      "title": "CI gating: defer to GitHub branch protection, decouple approval from merge",
+      "path": "docs/adr/017-ci-gating-defer-to-github-branch-protection.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-152"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-018",
+      "title": "Review-stage approval defers to GitHub PR merge",
+      "path": "docs/adr/018-review-stage-approval-defers-to-github-pr-merge.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [
+        "ADR-031"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-019",
+      "title": "Fishhawk as coordination layer, not destination",
+      "path": "docs/adr/019-fishhawk-as-coordination-layer-not-destination.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-148"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-020",
+      "title": "Plan review surface: post the plan on the originating issue",
+      "path": "docs/adr/020-plan-review-surface-on-originating-issue.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-123"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-021",
+      "title": "Claude Code integration: ship a Fishhawk MCP server",
+      "path": "docs/adr/021-claude-code-integration-mcp-server.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-022",
+      "title": "Pluggable runner backends + runner_kind audit dimension",
+      "path": "docs/adr/022-pluggable-runner-backends-runner-kind-audit.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-045",
+        "ADR-104"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-023",
+      "title": "Agent self-retry on transient stage failure",
+      "path": "docs/adr/023-agent-self-retry-on-transient-stage-failure.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-024",
+      "title": "MCP server spawning runner subprocesses",
+      "path": "docs/adr/024-mcp-server-spawning-runner-subprocesses.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-104"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-025",
+      "title": "Scope-policy: workflow-spec timeouts, predicted runtime, and plan-driven decomposition",
+      "path": "docs/adr/025-scope-policy-timeouts-runtime-decomposition.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-107"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-026",
+      "title": "Backward-compatibility discipline for schema-extension PRs",
+      "path": "docs/adr/026-backward-compatibility-for-schema-extension-prs.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-027",
+      "title": "Review-agent stage primitive: per-stage agent + human reviewer counts",
+      "path": "docs/adr/027-review-agent-stage-primitive.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-147"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-028",
+      "title": "Agent filesystem confinement requires an OS-level sandbox",
+      "path": "docs/adr/028-agent-filesystem-confinement-os-level-sandbox.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-149"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-029",
+      "title": "Rule-of-Two / lethal-trifecta audit + network egress allow-listing",
+      "path": "docs/adr/029-rule-of-two-audit-network-egress-allow-listing.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-149"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-030",
+      "title": "Periodic cost budgets in the workflow spec (advisory + admission-time blocking)",
+      "path": "docs/adr/030-periodic-cost-budgets-in-workflow-spec.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-031",
+      "title": "Review gate succeeds only on verified landing (platform-neutral, delivery-agnostic)",
+      "path": "docs/adr/031-review-gate-succeeds-only-on-verified-landing.md",
+      "status": "accepted",
+      "supersedes": [
+        "ADR-018"
+      ],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-032",
+      "title": "Decomposition delivery model: one consolidated PR per decomposition",
+      "path": "docs/adr/032-decomposition-one-consolidated-pr.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-041"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-033",
+      "title": "MCP transport: stdio-only vs. add streamable-HTTP (relationship to the #655 gateway)",
+      "path": "docs/adr/033-mcp-transport-stdio-vs-streamable-http.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [
+        "ADR-076"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-034",
+      "title": "Kubernetes deployment model — relationship to ECS, deps, secrets, worker model",
+      "path": "docs/adr/034-kubernetes-deployment-model.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-073"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-035",
+      "title": "Own and enforce the git contract of a run (declared base + sole-writer branch lineage)",
+      "path": "docs/adr/035-run-git-contract-declared-base-sole-writer.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-141"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-036",
+      "title": "Gate plan approval on agent-review completion (block-on-completion, unblock-on-terminal)",
+      "path": "docs/adr/036-gate-plan-approval-on-agent-review-completion.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-037",
+      "title": "Agent-facing waits follow the MCP Tasks / long-running-operation contract (durable handle + authoritative poll)",
+      "path": "docs/adr/037-agent-facing-waits-follow-mcp-tasks-contract.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-038",
+      "title": "Add a deploy stage type for post-merge release governance",
+      "path": "docs/adr/038-deploy-stage-type-post-merge-release-governance.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-132"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-039",
+      "title": "Agentic deploy execution (skills perform the rollout)",
+      "path": "docs/adr/039-agentic-deploy-execution.md",
+      "status": "proposed",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-040",
+      "title": "Operator agent as a product-defined role contract: versioned playbook, gate-delegation knobs, thin-by-design",
+      "path": "docs/adr/040-operator-agent-role-contract.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-066",
+        "ADR-097",
+        "ADR-101",
+        "ADR-132"
+      ],
+      "applies_to": [
+        "docs/spec/operator-role.schema.json",
+        ".fishhawk/operator.yaml"
+      ]
+    },
+    {
+      "id": "ADR-041",
+      "title": "Per-child branch isolation + fan-in integration for parallel decomposition",
+      "path": "docs/adr/041-per-child-branch-isolation-fan-in-integration.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-032"
+      ],
+      "amended_by": [
+        "ADR-116"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-042",
+      "title": "Fix-up session continuity: resume the prior implement agent session vs. prompt-level continuity",
+      "path": "docs/adr/042-fixup-session-continuity.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-119"
+      ],
+      "applies_to": [
+        "runner/cmd/fishhawk-runner/fixupresume.go",
+        "runner/internal/agent/claudecode/**"
+      ]
+    },
+    {
+      "id": "ADR-043",
+      "title": "Stale-base integration policy for concurrent agent branches (runner merges base before PR; clean verdict-transfer vs conflict re-invoke+re-review; merge not rebase)",
+      "path": "docs/adr/043-stale-base-integration-policy.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [
+        "ADR-090"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-044",
+      "title": "model cost observability — warn-not-fail price drift-check, 3-bucket fresh/read/write cache cost model with separate capture, split cost-accuracy from efficiency-metric, daily cadence",
+      "path": "docs/adr/044-model-cost-observability.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-045",
+      "title": "runner-backend identification — derive runner_kind from the execution channel (host-dispatch ⇒ local, runner self-report, mismatch guardrail), not an operator declaration",
+      "path": "docs/adr/045-runner-backend-identification.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-022"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-046",
+      "title": "Workflow schema major-version coexistence model — how workflow-v1 (deploy stage) coexists with and routes against workflow-v0",
+      "path": "docs/adr/046-workflow-schema-major-version-coexistence.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": [
+        "docs/spec/workflow-v1.schema.json",
+        "backend/internal/spec/schemas/workflow-v1.schema.json",
+        "cli/internal/spec/schemas/workflow-v1.schema.json",
+        "backend/internal/spec/**"
+      ]
+    },
+    {
+      "id": "ADR-047",
+      "title": "Campaign primitive — dependency-ordered multi-run sprint driving, generalizing the decomposition fan-out engine to the epic/issue level",
+      "path": "docs/adr/047-campaign-primitive.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-048",
+      "title": "Repository onboarding — `fishhawk init` + `doctor` (CLI engine), MCP/skill wrapper, and App-PR scaffolding, preset-driven from typed specs",
+      "path": "docs/adr/048-repository-onboarding-init-doctor.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-049",
+      "title": "Acceptance-validation stage: agent-driven behavioral validation against intent before release",
+      "path": "docs/adr/049-acceptance-validation-stage.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-132"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-050",
+      "title": "Acceptance-agent egress + credential posture (runner-embedded default-deny proxy)",
+      "path": "docs/adr/050-acceptance-agent-egress-credential-posture.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-103"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-051",
+      "title": "Release governance: evidence-derived release notes + delegating publish",
+      "path": "docs/adr/051-release-governance-release-notes-delegating-publish.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-132"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-052",
+      "title": "Intake and refinement: natural-language brief to gated epic/children drafts",
+      "path": "docs/adr/052-intake-and-refinement-brief-to-drafts.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-053",
+      "title": "Post-deploy verification + incident intake (closing the ops-to-dev loop)",
+      "path": "docs/adr/053-post-deploy-verification-incident-intake.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-132",
+        "ADR-133"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-054",
+      "title": "Compliance export surface posture (auth scope, redaction, filtering semantics)",
+      "path": "docs/adr/054-compliance-export-surface-posture.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-055",
+      "title": "Approval identity: quorum + eligibility predicates + forge-verified identity (GitHub/GitLab-agnostic)",
+      "path": "docs/adr/055-approval-identity-quorum-eligibility-forge-verified.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-113",
+        "ADR-132"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-056",
+      "title": "External anchoring of the audit head: tamper-evidence beyond the exported chain",
+      "path": "docs/adr/056-external-anchoring-of-the-audit-head.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-057",
+      "title": "Multi-tenancy model and tenant isolation for hosted deployment",
+      "path": "docs/adr/057-multi-tenancy-model-tenant-isolation.md",
+      "status": "accepted",
+      "supersedes": [
+        "ADR-061"
+      ],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-105",
+        "ADR-147"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-058",
+      "title": "Second-forge support: GitLab repositories, work items, and GitLab CI",
+      "path": "docs/adr/058-second-forge-support-gitlab.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [
+        "ADR-061"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-059",
+      "title": "Evidence-gated correctness lens in implement-review",
+      "path": "docs/adr/059-evidence-gated-correctness-lens-implement-review.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-060",
+      "title": "MCP session-survival shim: stdio supervisor as gateway phase 0",
+      "path": "docs/adr/060-mcp-session-survival-shim.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": [
+        "cmd/fishhawk-mcp-shim/**"
+      ]
+    },
+    {
+      "id": "ADR-061",
+      "title": "Multi-tenancy foundation: workspace-scoped tenancy with Postgres RLS isolation",
+      "path": "docs/adr/061-multi-tenancy-foundation-workspace-rls.md",
+      "status": "superseded",
+      "supersedes": [
+        "ADR-058"
+      ],
+      "superseded_by": [
+        "ADR-057"
+      ],
+      "amended_by": [
+        "ADR-105"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-062",
+      "title": "Regional-cells control plane: fishhawk-directory service, directory-first region pinning, per-cell inference config",
+      "path": "docs/adr/062-regional-cells-control-plane.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-147"
+      ],
+      "applies_to": [
+        "directory/**"
+      ]
+    },
+    {
+      "id": "ADR-063",
+      "title": "Isolate untrusted gate-command execution: container sandbox for .git-metadata, egress, and host-filesystem containment",
+      "path": "docs/adr/063-isolate-untrusted-gate-command-execution.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-115",
+        "ADR-149"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-064",
+      "title": "Forge project board as declarative work-queue input and derived status projection",
+      "path": "docs/adr/064-forge-project-board-work-queue-input.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-065",
+      "title": "Backlog grooming / prioritization agent with workflow-declared tunable autonomy",
+      "path": "docs/adr/065-backlog-grooming-prioritization-agent.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-135"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-066",
+      "title": "Workflow-declared autonomy tier and path-scoped control surface",
+      "path": "docs/adr/066-workflow-declared-autonomy-tier.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-040"
+      ],
+      "amended_by": [
+        "ADR-147"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-067",
+      "title": "Workflow spec grammar consolidation: break the duplicate surfaces and add reuse before the first external consumer",
+      "path": "docs/adr/067-workflow-spec-grammar-consolidation.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": [
+        "docs/spec/workflow-v2.schema.json"
+      ]
+    },
+    {
+      "id": "ADR-068",
+      "title": "Repo-declared review conventions: workflow-declared, server-injected supplemental criteria for plan and implement review",
+      "path": "docs/adr/068-repo-declared-review-conventions.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-118"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-069",
+      "title": "Separate execution eligibility from autonomy: an `execution:` namespace, type-derived workflow eligibility, and the emergency bypass as an audited action",
+      "path": "docs/adr/069-separate-execution-eligibility-from-autonomy.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-070",
+      "title": "Cost forecasting as a planning input: interval forecasts at the plan gate, an in-flight circuit-breaker, and budget-aware grooming",
+      "path": "docs/adr/070-cost-forecasting-as-planning-input.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-071",
+      "title": "Beta hardening for external operators: intake sanitization, gate notification and SLA, and per-tenant limits",
+      "path": "docs/adr/071-beta-hardening-for-external-operators.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-072",
+      "title": "Customers bring their own model credentials (BYOK): inference cost sits with the customer, Fishhawk charges for the governance layer",
+      "path": "docs/adr/072-customers-bring-own-model-credentials-byok.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-074",
+        "ADR-147"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-073",
+      "title": "Kubernetes and the Helm chart are the single deployment substrate; retire the unexercised ECS path",
+      "path": "docs/adr/073-kubernetes-helm-single-deployment-substrate.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-009",
+        "ADR-034"
+      ],
+      "amended_by": [
+        "ADR-131",
+        "ADR-137",
+        "ADR-138"
+      ],
+      "applies_to": [
+        "infra/terraform/**"
+      ]
+    },
+    {
+      "id": "ADR-074",
+      "title": "Reviewer agents run on customer infrastructure: fishhawkd orchestrates and records but never executes an agent",
+      "path": "docs/adr/074-reviewer-agents-run-on-customer-infrastructure.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-072"
+      ],
+      "amended_by": [
+        "ADR-147"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-075",
+      "title": "Kubernetes runner backend: run agent stages in the customer's own cluster instead of their CI platform",
+      "path": "docs/adr/075-kubernetes-runner-backend.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-076",
+      "title": "MCP over HTTP served by fishhawkd, with fishhawkd as the OAuth authorization server — supersedes ADR-033's loopback gate",
+      "path": "docs/adr/076-mcp-over-http-fishhawkd-oauth-authorization-server.md",
+      "status": "accepted",
+      "supersedes": [
+        "ADR-033"
+      ],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-077",
+      "title": "Bounding the get_run_status response: what limit, which boundary, and what an elision pointer honestly promises",
+      "path": "docs/adr/077-bounding-get-run-status-response.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-078",
+      "title": "Ground the review agents by widening context and narrowing capability: export the reviewed tree, scrub the inherited environment, grant read and search only",
+      "path": "docs/adr/078-ground-review-agents-widen-context-narrow-capability.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-147"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-079",
+      "title": "Product and program management agent for human-ratified charters, release strategy, and readiness",
+      "path": "docs/adr/079-product-and-program-management-agent.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-132",
+        "ADR-136"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-080",
+      "title": "Solo-captain alpha: the repository is the unit, one developer commands the full crew locally from the bridge",
+      "path": "docs/adr/080-solo-captain-alpha.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [
+        "ADR-099"
+      ],
+      "amended_by": [
+        "ADR-130",
+        "ADR-151",
+        "ADR-153",
+        "ADR-155"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-081",
+      "title": "Crew messages: a closed set of typed, role-addressed messages on the audit chain, with consults answered mid-stage and disagreement escalated to the captain",
+      "path": "docs/adr/081-crew-messages.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-151",
+        "ADR-155"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-082",
+      "title": "Historian: a derived decision index over the audit chain, deterministic precedent at the gate for the captain, and a thresholded divergence question",
+      "path": "docs/adr/082-historian-precedent.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-125"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-083",
+      "title": "Captain semantics: approvals stay predicate-governed; the captain record routes pages, owns the digest, and confirms delegation, and changes hands by a recorded two-step handover",
+      "path": "docs/adr/083-captain-semantics.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-148"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-084",
+      "title": "Reviewer personas: a separate reviewer invocation with a declared remit, attached per stage or by an escalation, advisory with ingest-time checks, plus deterministic security checks as concern sources",
+      "path": "docs/adr/084-reviewer-personas.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-118",
+        "ADR-120",
+        "ADR-139",
+        "ADR-143",
+        "ADR-147"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-085",
+      "title": "Earned autonomy: recommendations only, from server-attested evidence and a blind shadow record, with asymmetric thresholds (lower fast, raise slowly) and captain ratification through a human-authored spec change",
+      "path": "docs/adr/085-earned-autonomy-recommendations-only.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-101",
+        "ADR-122"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-086",
+      "title": "Acceptance validation-environment contract: operator instructions, declared credential bindings, named provisioners, per-run side-effect namespace",
+      "path": "docs/adr/086-acceptance-validation-environment-contract.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-087",
+      "title": "Local stage concurrency groups: server-coordinated admission of host-dispatched stages",
+      "path": "docs/adr/087-local-stage-concurrency-groups.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [
+        "ADR-094"
+      ],
+      "amended_by": [
+        "ADR-100"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-088",
+      "title": "Declarative gate services: a closed, Fishhawk-owned `services:` schema under workflow-v2 `gate_container`, joined to the gate by a shared --network=none namespace (not raw compose, not a bridge network)",
+      "path": "docs/adr/088-declarative-gate-services.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-089",
+      "title": "First officer: a structurally read-only crew seat whose evidence-backed findings gate actions",
+      "path": "docs/adr/089-first-officer-read-only-crew-seat.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-097",
+        "ADR-101",
+        "ADR-148",
+        "ADR-155"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-090",
+      "title": "Verify the merge candidate: a Fishhawk-dispatched merge requires an up-to-date head, and a base-advanced head must pass the project's declared verify command in a runner verify-only pass",
+      "path": "docs/adr/090-verify-the-merge-candidate.md",
+      "status": "accepted",
+      "supersedes": [
+        "ADR-043"
+      ],
+      "superseded_by": [
+        "ADR-092",
+        "ADR-093",
+        "ADR-096"
+      ],
+      "amended_by": [
+        "ADR-142",
+        "ADR-150",
+        "ADR-152"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-091",
+      "title": "Restart recovery re-dispatches orphaned advisory review rounds from a durable round-source descriptor instead of terminating them as failed",
+      "path": "docs/adr/091-restart-recovery-redispatches-advisory-review-rounds.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-095",
+        "ADR-140"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-092",
+      "title": "Serialize merge-candidate verify passes per repository, re-anchor a queued pass at admission, and admit passes through a local-verify group (amends ADR-090)",
+      "path": "docs/adr/092-serialize-merge-candidate-verify-passes.md",
+      "status": "accepted",
+      "supersedes": [
+        "ADR-090"
+      ],
+      "superseded_by": [
+        "ADR-093"
+      ],
+      "amended_by": [
+        "ADR-115",
+        "ADR-150"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-093",
+      "title": "A Fishhawk-owned merge queue: extend ADR-092's per-base serializer so the queue advances, verifies and MERGES the head of line, provider-agnostic, batch size 1",
+      "path": "docs/adr/093-fishhawk-owned-merge-queue.md",
+      "status": "accepted",
+      "supersedes": [
+        "ADR-090",
+        "ADR-092"
+      ],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-109",
+        "ADR-112",
+        "ADR-115",
+        "ADR-150",
+        "ADR-151",
+        "ADR-152"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-094",
+      "title": "Resource-keyed admission: one admission path for every spawning verb, stages hold a scoped SET of resource groups including a host capacity group, and review rounds admit through provider-account groups that park on quota (amends ADR-087)",
+      "path": "docs/adr/094-resource-keyed-admission.md",
+      "status": "accepted",
+      "supersedes": [
+        "ADR-087"
+      ],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-100",
+        "ADR-115",
+        "ADR-151",
+        "ADR-154"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-095",
+      "title": "Review-coverage hold for decomposed parents, plus an operator re-run verb with its own same-head dedup bypass marker, distinct from ADR-091 D6's boot-only marker (amends ADR-091)",
+      "path": "docs/adr/095-review-coverage-hold-and-operator-rerun.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-091"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-096",
+      "title": "Merge-candidate verdict transfer across an independent base delta, plus a single verification point for decomposed parents (amends ADR-090)",
+      "path": "docs/adr/096-merge-candidate-verdict-transfer.md",
+      "status": "accepted",
+      "supersedes": [
+        "ADR-090"
+      ],
+      "superseded_by": [
+        "ADR-098"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-097",
+      "title": "Operator as orchestrator: the driver delegates evidence work to stateless specialist jobs; the first officer keeps a standing trigger-driven watch the operator cannot silence (amends ADR-089, ADR-040)",
+      "path": "docs/adr/097-operator-as-orchestrator.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-040",
+        "ADR-089"
+      ],
+      "amended_by": [
+        "ADR-101",
+        "ADR-148",
+        "ADR-151",
+        "ADR-155"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-098",
+      "title": "Amend ADR-096 D3: split the global surface into verdict-wide and doc-check inputs, add data-read edges, and enable verdict transfer only after a shadow measurement",
+      "path": "docs/adr/098-split-global-surface-shadow-transfer.md",
+      "status": "accepted",
+      "supersedes": [
+        "ADR-096"
+      ],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-124"
+      ],
+      "applies_to": [
+        "backend/internal/basedelta/**"
+      ]
+    },
+    {
+      "id": "ADR-099",
+      "title": "Crew role naming: operator drives, first officer oversees (amends ADR-080 glossary), nautical titles only for command and oversight, functional names for working roles",
+      "path": "docs/adr/099-crew-role-naming.md",
+      "status": "accepted",
+      "supersedes": [
+        "ADR-080"
+      ],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-153",
+        "ADR-155"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-100",
+      "title": "Adaptive, bounded concurrency for host-dispatched stages: a product-owned headroom controller beside the integer limit, operator override, staged shadow→canary→enforce (amends ADR-087 limit rule and ADR-094 D4/Q1)",
+      "path": "docs/adr/100-adaptive-bounded-concurrency.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-087",
+        "ADR-094"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-101",
+      "title": "Charter authorization mode: lease-based, bounded autonomous operation by a product-spawned operator under a deterministic engine, intersected with delegation; captain seat stays human (amends ADR-040/085/089/097)",
+      "path": "docs/adr/101-charter-authorization-mode.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-040",
+        "ADR-085",
+        "ADR-089",
+        "ADR-097"
+      ],
+      "amended_by": [
+        "ADR-121",
+        "ADR-122",
+        "ADR-148",
+        "ADR-149"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-102",
+      "title": "Verify-command exit-code contract: 0 pass, 75 temp-fail, 73 lock-refused, other = change failed, as the primary verify classifier in place of tool-text scraping",
+      "path": "docs/adr/102-verify-exit-code-contract.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-103",
+      "title": "Adversarial security probe: a scheduled acceptance-stage variant drives a disposable target under ADR-050 containment, emits a runner-replayed security_probe artifact, and files findings through a captain gate on a confidential channel (amends ADR-050)",
+      "path": "docs/adr/103-adversarial-security-probe.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-050"
+      ],
+      "amended_by": [
+        "ADR-126"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-104",
+      "title": "Host dispatcher: a host-side, dispatch-only process spawns the parked local stages of auto-started campaign runs",
+      "path": "docs/adr/104-host-dispatcher.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-022",
+        "ADR-024"
+      ],
+      "amended_by": [
+        "ADR-151"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-105",
+      "title": "Repository identity keyed on the forge's immutable repository id; names resolve through a time-bounded history; an owner change re-establishes trust (amends ADR-057, ADR-061)",
+      "path": "docs/adr/105-repository-identity-forge-id.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-057",
+        "ADR-061"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-106",
+      "title": "Run-bound agent tokens get a subject-filtered audit read: how cross-run audit categories are withheld",
+      "path": "docs/adr/106-run-bound-subject-filtered-audit-read.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": [
+        "backend/internal/audit/categories.go"
+      ]
+    },
+    {
+      "id": "ADR-107",
+      "title": "Amend ADR-025: split the stage timeout into an agent budget and a project-derived verify-gate budget",
+      "path": "docs/adr/107-split-stage-timeout-agent-and-gate-budgets.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-025"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-108",
+      "title": "Shared Postgres lock-holder budget: one pool-wide pglock budget with reserved headroom and enforced no-nesting for every connection-holding advisory-lock helper",
+      "path": "docs/adr/108-shared-postgres-lock-holder-budget.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": [
+        "backend/internal/pglock/**"
+      ]
+    },
+    {
+      "id": "ADR-109",
+      "title": "Amend ADR-093 D1: the merge queue owns the merge — one database-enforced per-run dispatch ledger across inline, delegated and queue merges, plus the admission-epoch CAS protocol",
+      "path": "docs/adr/109-merge-queue-owns-the-merge.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-093"
+      ],
+      "amended_by": [
+        "ADR-150",
+        "ADR-152"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-110",
+      "title": "Product features are repository-agnostic: repository specifics are declared configuration, and this repository is a configured instance, not a special case",
+      "path": "docs/adr/110-repository-agnostic-product-features.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-111",
+      "title": "Documentation freshness for the published site: a PR-time site job, a reference-integrity check, a stated site obligation, and a narrow definition of up to date",
+      "path": "docs/adr/111-documentation-freshness-for-the-published-site.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-112",
+      "title": "Amend ADR-093 D6: a transferred approval needs a fresh, trusted forge approval at the verified head; an undeterminable or missing one HOLDS rather than ejects on a non-blocked PR",
+      "path": "docs/adr/112-queue-merge-forge-approval-predicate.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-093"
+      ],
+      "amended_by": [
+        "ADR-115",
+        "ADR-121",
+        "ADR-150"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-113",
+      "title": "ADR ratification as a forge-verified, hash-bound approval in the plan-gate approvals shape, a deterministic record writer, and catch-rate decoupling (Option B′)",
+      "path": "docs/adr/113-forge-verified-adr-ratification.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-055"
+      ],
+      "amended_by": [
+        "ADR-120",
+        "ADR-123",
+        "ADR-139",
+        "ADR-148"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-114",
+      "title": "Refinement sessions are optionally repo-scoped at open, and drafting/preview resolve that repo's conventions per repo (not the shipped default)",
+      "path": "docs/adr/114-repo-scoped-refinement-sessions.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-115",
+      "title": "Every stage runs in parallel up to the merge: the merge queue is the only serial point, capacity is the only bound, and a moving base is reconciled at merge time",
+      "path": "docs/adr/115-parallel-stages-up-to-merge.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-063",
+        "ADR-092",
+        "ADR-093",
+        "ADR-094",
+        "ADR-112"
+      ],
+      "amended_by": [
+        "ADR-116",
+        "ADR-149",
+        "ADR-150"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-116",
+      "title": "A slice conflict at fan-in parks and is recovered in place (conflict probe, mechanical union, then a hunk-confined resolution pass, then a scoped parent fix-up, with a verified operator resolution always available), never by restarting the whole run",
+      "path": "docs/adr/116-fan-in-conflict-recovered-in-place.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-041",
+        "ADR-115"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-117",
+      "title": "Live review effectiveness is measured: concern outcomes and human judgements, child-slice concerns imported into the parent, an escape record attributed to the rounds that saw the code, and a presence-conditioned per-reviewer scorecard",
+      "path": "docs/adr/117-live-review-effectiveness.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-118",
+        "ADR-126"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-118",
+      "title": "Review changes are judged, not re-pinned: a per-arm eval gate (standing, experiment and monitor arms; model changes as paired experiments), reviewer configuration as a gate trigger, and one pre-registered offline+live decision rule",
+      "path": "docs/adr/118-review-changes-judged-not-repinned.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-068",
+        "ADR-084",
+        "ADR-117"
+      ],
+      "amended_by": [
+        "ADR-121",
+        "ADR-122",
+        "ADR-129"
+      ],
+      "applies_to": [
+        "backend/internal/agenteval/**",
+        "scripts/check-review-prompt-eval"
+      ]
+    },
+    {
+      "id": "ADR-119",
+      "title": "Fix-up session resume is opt-in and local-only, bound to the reported head and a signed anchor",
+      "path": "docs/adr/119-fixup-session-resume-opt-in.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-042"
+      ],
+      "amended_by": [
+        "ADR-149"
+      ],
+      "applies_to": [
+        "runner/cmd/fishhawk-runner/fixupresume.go",
+        "runner/internal/agent/claudecode/**"
+      ]
+    },
+    {
+      "id": "ADR-120",
+      "title": "The decision record scales: lean index lines, a topic map beside the record, a partitioned index",
+      "path": "docs/adr/120-decision-record-scaling.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-084",
+        "ADR-113"
+      ],
+      "applies_to": [
+        "backend/internal/decisionrecord/**",
+        "scripts/check-adr",
+        "docs/adr/index.json",
+        "docs/adr/README.md",
+        "docs/adr/topics.json"
+      ]
+    },
+    {
+      "id": "ADR-121",
+      "title": "The protected judge: agents cannot change what judges their work without a human",
+      "path": "docs/adr/121-protected-judge.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-101",
+        "ADR-112",
+        "ADR-118"
+      ],
+      "amended_by": [
+        "ADR-148"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-122",
+      "title": "Recursive self-improvement is an opt-in, leased capability that only a human can widen",
+      "path": "docs/adr/122-self-improvement-charter.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-085",
+        "ADR-101",
+        "ADR-118"
+      ],
+      "amended_by": [
+        "ADR-149"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-123",
+      "title": "Amend ADR-113: stage approval gates admit only forge-verified credentials, on every channel",
+      "path": "docs/adr/123-forge-verified-stage-approvals.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-020",
+        "ADR-113"
+      ],
+      "amended_by": [
+        "ADR-132",
+        "ADR-148"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-124",
+      "title": "Amend ADR-098: the verdict-transfer surface is a repository declaration; absent refuses",
+      "path": "docs/adr/124-verdict-transfer-surface-declaration.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-098"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-125",
+      "title": "The captain's log: evidence-bound lessons, confirmed by a human, read back to the driver",
+      "path": "docs/adr/125-captains-log.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-082"
+      ],
+      "amended_by": [
+        "ADR-128"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-126",
+      "title": "Security findings are confidential records from intake to fix, with human-only disposition",
+      "path": "docs/adr/126-security-finding-record.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-103",
+        "ADR-117"
+      ],
+      "amended_by": [
+        "ADR-148"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-127",
+      "title": "Measure captain interventions by cause, with evidence and honest effort limits",
+      "path": "docs/adr/127-captain-interventions-by-cause.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-128",
+      "title": "Surface evidence-bound process improvement proposals through existing governance",
+      "path": "docs/adr/128-process-improvement-proposals.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-125"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-129",
+      "title": "Recommend crew configurations from comparable evidence, with human-approved experiments",
+      "path": "docs/adr/129-crew-configuration-suggestions.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-118"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-130",
+      "title": "Coordinate projects across repositories while preserving repository-local authority",
+      "path": "docs/adr/130-cross-repository-project-coordination.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-080"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-131",
+      "title": "Distinct dev, stage, and production delivery environments",
+      "path": "docs/adr/131-dev-stage-production-environments.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-073"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-132",
+      "title": "Immutable release candidates and environment promotion",
+      "path": "docs/adr/132-release-candidates-and-promotion.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-038",
+        "ADR-040",
+        "ADR-049",
+        "ADR-051",
+        "ADR-053",
+        "ADR-055",
+        "ADR-079",
+        "ADR-123"
+      ],
+      "amended_by": [
+        "ADR-148"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-133",
+      "title": "Deterministic production smoke verification",
+      "path": "docs/adr/133-production-smoke-verification.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-053"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-134",
+      "title": "Retirement governance and separate data disposition authority",
+      "path": "docs/adr/134-retirement-governance.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-135",
+      "title": "A Captain-approved public roadmap, published first to the site",
+      "path": "docs/adr/135-public-roadmap.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-065"
+      ],
+      "applies_to": [
+        "backend/internal/roadmap/**",
+        "backend/internal/workmgmt/**",
+        "backend/internal/server/*roadmap*",
+        "docs/spec/*roadmap*"
+      ]
+    },
+    {
+      "id": "ADR-136",
+      "title": "Experiments and lifecycle evidence in product planning (amends ADR-079)",
+      "path": "docs/adr/136-planning-experiments-and-lifecycle-evidence.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-079"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-137",
+      "title": "One build produces the release candidate (amends ADR-073)",
+      "path": "docs/adr/137-one-build-release-candidate.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-073"
+      ],
+      "applies_to": [
+        ".github/workflows/backend-build.yml",
+        ".github/workflows/backend-release.yml",
+        "backend/internal/version/version.go"
+      ]
+    },
+    {
+      "id": "ADR-138",
+      "title": "Azure with single-node K3s as the hosting substrate (supersedes ADR-001)",
+      "path": "docs/adr/138-azure-k3s-hosting-substrate.md",
+      "status": "accepted",
+      "supersedes": [
+        "ADR-001"
+      ],
+      "superseded_by": [],
+      "amends": [
+        "ADR-003",
+        "ADR-009",
+        "ADR-016",
+        "ADR-073"
+      ],
+      "applies_to": [
+        "infra/terraform/**",
+        ".github/workflows/infra-apply.yml",
+        "deploy/helm/fishhawk/**"
+      ]
+    },
+    {
+      "id": "ADR-139",
+      "title": "Direction C adopted: the adr_change workflow (amends ADR-113)",
+      "path": "docs/adr/139-adr-change-workflow.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-084",
+        "ADR-113"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-140",
+      "title": "Bound terminal-run review recovery by consumer lifetime (amends ADR-091)",
+      "path": "docs/adr/140-terminal-run-review-consumer-lifetime.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-091"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-141",
+      "title": "Require forge-confirmed push reports and isolate their retries (amends ADR-035)",
+      "path": "docs/adr/141-forge-confirmed-push-reports.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-035"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-142",
+      "title": "Keep merge verification requirements across acceptance scenario commits",
+      "path": "docs/adr/142-merge-verification-after-scenario-commits.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-090"
+      ],
+      "amended_by": [
+        "ADR-150"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-143",
+      "title": "Human-only actions are refused on agent-drivable channels (amends ADR-084)",
+      "path": "docs/adr/143-human-only-actions-credential-kind.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-084"
+      ],
+      "amended_by": [
+        "ADR-148",
+        "ADR-151"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-144",
+      "title": "Proof of presence: a passkey step-up for decisions only a human may take",
+      "path": "docs/adr/144-proof-of-presence.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amended_by": [
+        "ADR-145"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-145",
+      "title": "Recovery and the response to an unowned enrolment for the proof of presence (amends ADR-144)",
+      "path": "docs/adr/145-proof-of-presence-recovery.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-144"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-146",
+      "title": "The workflow catalogue: five families, presets, and cross-cutting controls",
+      "path": "docs/adr/146-workflow-catalogue.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-147",
+      "title": "Execution and data boundary: where agents run, what a control plane stores, what reviewers read",
+      "path": "docs/adr/147-execution-and-data-boundary.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-027",
+        "ADR-057",
+        "ADR-062",
+        "ADR-066",
+        "ADR-072",
+        "ADR-074",
+        "ADR-078",
+        "ADR-084"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-148",
+      "title": "The human-authority ladder: three credential tiers and the first presence adoptions",
+      "path": "docs/adr/148-human-authority-ladder.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-019",
+        "ADR-083",
+        "ADR-089",
+        "ADR-097",
+        "ADR-101",
+        "ADR-113",
+        "ADR-121",
+        "ADR-123",
+        "ADR-126",
+        "ADR-132",
+        "ADR-143"
+      ],
+      "amended_by": [
+        "ADR-151"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-149",
+      "title": "Confinement before charter operation: a charter operator cannot reach human credentials",
+      "path": "docs/adr/149-confinement-before-charter-operation.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-028",
+        "ADR-029",
+        "ADR-063",
+        "ADR-101",
+        "ADR-115",
+        "ADR-119",
+        "ADR-122"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-150",
+      "title": "Speculative merge queue: each entry verifies on the base plus every entry ahead of it",
+      "path": "docs/adr/150-speculative-merge-queue.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-090",
+        "ADR-092",
+        "ADR-093",
+        "ADR-109",
+        "ADR-112",
+        "ADR-115",
+        "ADR-142"
+      ],
+      "amended_by": [
+        "ADR-156"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-151",
+      "title": "Officer of the watch: a Captain-attached repository seat with a closed traffic grant",
+      "path": "docs/adr/151-officer-of-the-watch.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-080",
+        "ADR-081",
+        "ADR-093",
+        "ADR-094",
+        "ADR-097",
+        "ADR-104",
+        "ADR-143",
+        "ADR-148"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-152",
+      "title": "Per-base merge ownership: every merge Fishhawk dispatches or arms goes through the queue",
+      "path": "docs/adr/152-per-base-merge-ownership.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-017",
+        "ADR-090",
+        "ADR-093",
+        "ADR-109"
+      ],
+      "amended_by": [
+        "ADR-156"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-153",
+      "title": "Watch and fleet vocabulary: officer of the watch, and reserved fleet titles",
+      "path": "docs/adr/153-watch-and-fleet-vocabulary.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-080",
+        "ADR-099"
+      ],
+      "amended_by": [
+        "ADR-155"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-154",
+      "title": "Concurrency limits: the workflow declares policy, the execution environment declares capacity",
+      "path": "docs/adr/154-concurrency-policy-and-capacity.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-094"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-155",
+      "title": "First officer is the delegated driver's title; the read-only seat becomes the lookout",
+      "path": "docs/adr/155-first-officer-title-and-lookout-seat.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-080",
+        "ADR-081",
+        "ADR-089",
+        "ADR-097",
+        "ADR-099",
+        "ADR-153"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-156",
+      "title": "Operator merge window: a run-less pull request's outside merge waits for a line turn",
+      "path": "docs/adr/156-operator-merge-window.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-150",
+        "ADR-152"
+      ],
+      "applies_to": []
+    }
+  ]
+}

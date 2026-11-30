@@ -1,0 +1,14 @@
+id: scenario:issue-5663/bad-bound-refused-at-startup
+statement: The runner refuses an invalid FISHHAWK_GATE_MEMORY (e.g. 'lots' or '5m') or FISHHAWK_GATE_CPUS (e.g. '0', 'abc', or more than the host's CPU count) at startup. It exits with the usage exit code and prints a runner_failed reason=config line naming the offending variable and value, before any backend contact and without a gate_isolation_configured line.
+verify_hint: 'CLI surface: build runner/cmd/fishhawk-runner and run it with `--run-id 11111111-2222-3333-4444-555555555555 --backend-url https://api.fishhawk.test --workflow feature_change --stage plan` and FISHHAWK_GATE_CPUS=abc (then FISHHAWK_GATE_MEMORY=5m). Observe exit code 2 and the runner_failed reason=config line naming the variable on its output.'
+steps: 'Built runner from the sanctioned checkout: cd runner && go build -o /tmp/fh5663/bin/ ./cmd/fishhawk-runner. For each of FISHHAWK_GATE_CPUS=abc, =0, =999, =15 (host has 14 CPUs), FISHHAWK_GATE_MEMORY=lots, =5m, =17179869185g, ran env -i PATH=/usr/bin:/bin HOME=$HOME <VAR>=<value> /tmp/fh5663/bin/fishhawk-runner --run-id 11111111-2222-3333-4444-555555555555 --backend-url https://api.fishhawk.test --workflow feature_change --stage plan, then recorded the exit code and the JSON events.'
+assertions:
+    expected: Exit 2, a runner_failed reason=config line naming the variable and value, before backend contact and without gate_isolation_configured
+    observed_at_record: 'Every case exited 2. Output was runner_started followed by a runner_failed line with reason=config naming the variable and value, e.g. ''FISHHAWK_GATE_CPUS: cpu bound "abc" refused: want a decimal number of CPUs ...'', ''cpu bound "999" refused: above the runner host''s 14 CPUs'', ''FISHHAWK_GATE_MEMORY: memory bound "5m" refused: below the runtime''s 6m minimum ...'', ''"17179869185g" refused: the byte count overflows''. No gate_isolation_configured line and no forge_writes_healthz_probe line (no backend contact) appeared in any case.'
+    repro_handle: env -i PATH=/usr/bin:/bin HOME=$HOME FISHHAWK_GATE_CPUS=abc fishhawk-runner --run-id 11111111-2222-3333-4444-555555555555 --backend-url https://api.fishhawk.test --workflow feature_change --stage plan; echo $?
+origin:
+    issue: 5663
+    pr: 5805
+    run_id: 3bf7811f-d3c5-4ec9-89b6-185015114d9e
+    head_sha: 4b64ef64439994b9f8f1b0d121e1f9500def50ce
+    recorded_at: 2026-11-30T14:09:35Z
