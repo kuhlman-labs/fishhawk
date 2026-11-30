@@ -225,6 +225,9 @@ type HostDispatcherStatus struct {
 	// by run id. cap_reached:per_tick is global-only (last_refusal_code) and
 	// never an entry here.
 	RunRefusals map[string]hostDispatchRunRefusal `json:"run_refusals,omitempty"`
+	// LastCapacityWarning is the latest marker capacity_warning (#5615,
+	// ADR-094 A5), cleared only by a capacity-evaluated answer without one.
+	LastCapacityWarning *hostDispatchCapacityWarning `json:"last_capacity_warning,omitempty"`
 }
 
 // interval is the staleness unit: interval_seconds clamped to
@@ -1309,6 +1312,7 @@ func (l *hostDispatchLoop) tick(ctx context.Context) error {
 }
 
 func (l *hostDispatchLoop) record(o hostDispatchOutcome, refused map[string]bool) {
+	l.noteCapacityWarning(o)
 	l.outcomes = append(l.outcomes, o)
 	if o.QueueEpisode {
 		if _, ok := l.queued[o.RunID]; !ok {
