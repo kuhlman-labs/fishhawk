@@ -192,10 +192,25 @@ func (s *Server) settleMergeCandidateQueueEntryWith(ctx context.Context, e merge
 }
 
 // settleMergeCandidateQueueEntryAtWith is settleMergeCandidateQueueEntryAt
-// with the ejection detail (see settleMergeCandidateQueueEntryWith).
+// with the ejection detail (see settleMergeCandidateQueueEntryWith): the
+// phase-agnostic SettleAt its admission callers use.
 func (s *Server) settleMergeCandidateQueueEntryAtWith(ctx context.Context, e mergequeue.Entry, state mergequeue.State, reason string,
 	ej *mergeQueueEjection) admitOutcome {
-	res, err := s.cfg.MergeQueue.SettleAt(ctx, e.ID, e.AdmissionEpoch, state, reason)
+	return s.settleMergeCandidateQueueEntryAtPhaseWith(ctx, e, state, reason, ej, false)
+}
+
+// settleMergeCandidateQueueEntryAtPhaseWith is
+// settleMergeCandidateQueueEntryAtWith for the merge-on-pass pump's settle
+// arm: passedOnly settles with SettlePassed (#5154: refused, writing nothing,
+// once another pump stamped the entry merging), otherwise SettleAt. A CAS
+// refusal logs "settle failed" and answers admitStale, so the pump stops.
+func (s *Server) settleMergeCandidateQueueEntryAtPhaseWith(ctx context.Context, e mergequeue.Entry, state mergequeue.State, reason string,
+	ej *mergeQueueEjection, passedOnly bool) admitOutcome {
+	settle := s.cfg.MergeQueue.SettleAt
+	if passedOnly {
+		settle = s.cfg.MergeQueue.SettlePassed
+	}
+	res, err := settle(ctx, e.ID, e.AdmissionEpoch, state, reason)
 	if err != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
 			"merge-candidate queue: settle failed",

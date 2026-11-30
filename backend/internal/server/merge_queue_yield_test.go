@@ -247,9 +247,11 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 	return l.w.Write(p)
 }
 
-// mqyLockProbe records whether ApprovalWait and Yield (or YieldPassed, the
-// pump's out-of-lock yield since #4876, recorded as "yield" too) ran inside a
-// pglock lock; every other method is the real store.
+// mqyLockProbe records whether ApprovalWait (or ApprovalWaitPassed, the
+// pump's out-of-lock wait since #5154, recorded as "approval_wait" too) and
+// Yield (or YieldPassed, the pump's out-of-lock yield since #4876, recorded
+// as "yield" too) ran inside a pglock lock; every other method is the real
+// store.
 type mqyLockProbe struct {
 	mergequeue.Store
 	mu     sync.Mutex
@@ -269,6 +271,11 @@ func (p *mqyLockProbe) note(op string, ctx context.Context) {
 func (p *mqyLockProbe) ApprovalWait(ctx context.Context, id uuid.UUID, epoch int64, window time.Duration) (mergequeue.ApprovalWaitResult, error) {
 	p.note("approval_wait", ctx)
 	return p.Store.ApprovalWait(ctx, id, epoch, window)
+}
+
+func (p *mqyLockProbe) ApprovalWaitPassed(ctx context.Context, id uuid.UUID, epoch int64, window time.Duration) (mergequeue.ApprovalWaitResult, error) {
+	p.note("approval_wait", ctx)
+	return p.Store.ApprovalWaitPassed(ctx, id, epoch, window)
 }
 
 func (p *mqyLockProbe) Yield(ctx context.Context, id uuid.UUID, epoch int64, m mergequeue.YieldMarker) (mergequeue.Entry, error) {
