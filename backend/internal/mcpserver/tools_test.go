@@ -20080,6 +20080,167 @@ func TestGetPlan_ScopeOverlap_HoldText(t *testing.T) {
 	})
 }
 
+// --- #5584: scope-overlap classes and the scope_overlap_hold filter ---
+
+// overlapClassEntry builds one classified overlap entry at implement/pending.
+// A run past its plan stage never takes the run_id tie-break, so an entry that
+// holds always lands in the "Hold" sentence, and a docs_only or stale entry
+// that wrongly held would land there too.
+func overlapClassEntry(runID, issueRef, class, staleReason string) scopeOverlapRun {
+	return scopeOverlapRun{RunID: runID, IssueRef: issueRef, Stage: "implement", StageState: "pending",
+		Paths: []string{"a.go"}, Class: class, StaleReason: staleReason}
+}
+
+// TestScopeOverlapHoldText_ExcludesDocsOnlyAndStale: with the subject parked
+// at awaiting_approval and every entry past its plan stage, only class code
+// entries and entries with no class (an older backend) hold. COUNTERFACTUALS:
+// dropping the docs_only clause of scopeOverlapEntryHolds makes both docs
+// cases hold (RED); dropping the stale clause makes the stale case hold (RED).
+func TestScopeOverlapHoldText_ExcludesDocsOnlyAndStale(t *testing.T) {
+	subject := uuid.NewString()
+	docsID, staleID, codeID, legacyID := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
+	for _, tc := range []struct {
+		name     string
+		overlaps []scopeOverlapRun
+		holds    []string
+		absent   []string
+	}{
+		{"docs_only alone never holds",
+			[]scopeOverlapRun{overlapClassEntry(docsID, "x/y#1", scopeOverlapClassDocsOnly, "")}, nil, nil},
+		{"docs_only carrying stale evidence never holds",
+			[]scopeOverlapRun{overlapClassEntry(docsID, "x/y#1", scopeOverlapClassDocsOnly, "pr_merged")}, nil, nil},
+		{"stale alone never holds",
+			[]scopeOverlapRun{overlapClassEntry(staleID, "x/y#2", scopeOverlapClassStale, "idle")}, nil, nil},
+		{"mixed holds for the code entry only",
+			[]scopeOverlapRun{
+				overlapClassEntry(codeID, "x/y#3", scopeOverlapClassCode, ""),
+				overlapClassEntry(staleID, "x/y#2", scopeOverlapClassStale, "parent_pr_merged"),
+				overlapClassEntry(docsID, "x/y#1", scopeOverlapClassDocsOnly, ""),
+			},
+			[]string{codeID, "x/y#3", "Hold: 1 live run(s)"}, []string{staleID, docsID, "x/y#2", "x/y#1"}},
+		{"an entry with no class (older backend) holds",
+			[]scopeOverlapRun{overlapClassEntry(legacyID, "x/y#4", "", "")}, []string{legacyID, "Hold: 1 live run(s)"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := scopeOverlapHoldText(&scopeOverlap{RunID: subject, SelfScopeResolved: true, Overlaps: tc.overlaps}, "awaiting_approval")
+			if len(tc.holds) == 0 {
+				if got != "" {
+					t.Errorf("hold text = %q, want empty: no entry holds", got)
+				}
+				return
+			}
+			for _, want := range append(tc.holds, "Keep this plan parked") {
+				if !strings.Contains(got, want) {
+					t.Errorf("hold text must contain %q; got %q", want, got)
+				}
+			}
+			for _, bad := range tc.absent {
+				if strings.Contains(got, bad) {
+					t.Errorf("hold text must not name %q (docs_only/stale never hold); got %q", bad, got)
+				}
+			}
+		})
+	}
+}
+
+// TestScopeOverlapHoldText_StalePlanStagePeer (#5584 approval condition 5):
+// staleness is the OTHER run's property, so two plan-stage runs' views are not
+// complementary. The lower run_id has been parked at its plan gate for over 7
+// days, so the fresh higher run reads it stale and proceeds; the lower run
+// reads the fresh higher run as code and is told it proceeds first. Neither
+// text may claim that a peer holds. COUNTERFACTUALS: removing the
+// scopeOverlapEntryHolds skip tells the higher run to park for a stale peer
+// (RED); restoring the "those runs hold for this one" wording promises the
+// lower run a hold the higher run never makes (RED).
+func TestScopeOverlapHoldText_StalePlanStagePeer(t *testing.T) {
+	ids := []string{uuid.NewString(), uuid.NewString()}
+	sort.Strings(ids)
+	low, high := ids[0], ids[1]
+	parkedSince := time.Now().Add(-10 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	lowView := &scopeOverlap{RunID: low, SelfScopeResolved: true, Overlaps: []scopeOverlapRun{{
+		RunID: high, IssueRef: "x/y#2", Stage: "plan", StageState: "awaiting_approval", Paths: []string{"a.go"},
+		Class: scopeOverlapClassCode, PRState: "none", UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+	}}}
+	highView := &scopeOverlap{RunID: high, SelfScopeResolved: true, Overlaps: []scopeOverlapRun{{
+		RunID: low, IssueRef: "x/y#1", Stage: "plan", StageState: "awaiting_approval", Paths: []string{"a.go"},
+		Class: scopeOverlapClassStale, PRState: "none", StaleReason: "idle", UpdatedAt: parkedSince,
+	}}}
+	lowText := scopeOverlapHoldText(lowView, "awaiting_approval")
+	highText := scopeOverlapHoldText(highView, "awaiting_approval")
+	if highText != "" {
+		t.Errorf("higher run must not hold for a stale peer; got %q", highText)
+	}
+	if !strings.Contains(lowText, "Proceeds first") || !strings.Contains(lowText, high) {
+		t.Errorf("lower run must be told it proceeds ahead of %s; got %q", high, lowText)
+	}
+	if strings.Contains(lowText, "Keep this plan parked") {
+		t.Errorf("lower run must not be told to park; got %q", lowText)
+	}
+	for _, claim := range []string{"hold for this", "runs hold", "will hold", "they hold"} {
+		if strings.Contains(lowText, claim) {
+			t.Errorf("lower run's text claims a peer holds (%q), but the higher run reads it stale and proceeds; got %q", claim, lowText)
+		}
+	}
+}
+
+// TestGetPlan_ScopeOverlap_HoldText_OnlyStaleAndDocs drives getPlan through
+// the fake HTTP backend: a parked plan whose only overlaps are stale and
+// docs_only marshals no scope_overlap_hold key, while scope_overlap still lists
+// both entries with their class, pr_state and stale_reason. COUNTERFACTUAL:
+// removing the scopeOverlapEntryHolds skip puts the key back (RED).
+func TestGetPlan_ScopeOverlap_HoldText_OnlyStaleAndDocs(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	runID := seedAvailablePlanRunWithID(fb, uuid.New(), "awaiting_approval")
+	staleID, docsID := uuid.NewString(), uuid.NewString()
+	stale := overlapClassEntry(staleID, "x/y#2", scopeOverlapClassStale, "pr_merged")
+	stale.PRState = "merged"
+	docs := overlapClassEntry(docsID, "x/y#3", scopeOverlapClassDocsOnly, "")
+	docs.PRState = "none"
+	fb.scopeOverlapByRun[runID] = scopeOverlap{RunID: runID.String(), SelfScopeResolved: true,
+		Overlaps: []scopeOverlapRun{stale, docs}}
+	_, out, err := newResolver(srv, nil).getPlan(context.Background(), nil, GetPlanInput{RunID: runID.String()})
+	if err != nil {
+		t.Fatalf("getPlan: %v", err)
+	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if strings.Contains(string(raw), `"scope_overlap_hold"`) {
+		t.Errorf("scope_overlap_hold key must be absent when only stale and docs_only entries overlap; got %s", raw)
+	}
+	if out.ScopeOverlap == nil || len(out.ScopeOverlap.Overlaps) != 2 {
+		t.Fatalf("scope_overlap = %+v, want both entries still listed", out.ScopeOverlap)
+	}
+	got := map[string]scopeOverlapRun{}
+	for _, o := range out.ScopeOverlap.Overlaps {
+		got[o.RunID] = o
+	}
+	if o := got[staleID]; o.Class != scopeOverlapClassStale || o.PRState != "merged" || o.StaleReason != "pr_merged" {
+		t.Errorf("stale entry = %+v, want class stale, pr_state merged, stale_reason pr_merged", o)
+	}
+	if o := got[docsID]; o.Class != scopeOverlapClassDocsOnly || o.PRState != "none" {
+		t.Errorf("docs entry = %+v, want class docs_only, pr_state none", o)
+	}
+}
+
+// TestScopeOverlapDescriptions_ClassExclusion pins the class-exclusion rule on
+// the three wire-visible descriptions that state the overlap hold. Whitespace
+// is collapsed so a rewrap does not redden it; deleting the sentence from any
+// one description does.
+func TestScopeOverlapDescriptions_ClassExclusion(t *testing.T) {
+	const want = "docs_only and stale entries are listed but never hold"
+	for _, tool := range []string{"fishhawk_get_plan", "fishhawk_approve_plan", "fishhawk_get_gate_view"} {
+		desc := strings.Join(strings.Fields(registeredToolDescription(t, tool)), " ")
+		if !strings.Contains(desc, want) {
+			t.Errorf("%s description must state %q:\n%s", tool, want, desc)
+		}
+		if !strings.Contains(desc, "Only class code entries hold") {
+			t.Errorf("%s description must state that only class code entries hold:\n%s", tool, desc)
+		}
+	}
+}
+
 // --- fishhawk_approve_plan acting identity (#5227) ---
 
 // TestApprovePlan_EchoesActingSubject_E2E drives fishhawk_approve_plan
