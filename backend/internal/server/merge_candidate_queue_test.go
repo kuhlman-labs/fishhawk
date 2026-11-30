@@ -1603,6 +1603,20 @@ func (s *mcqFaultStore) SettleAt(ctx context.Context, id uuid.UUID, epoch int64,
 	return s.Store.SettleAt(ctx, id, epoch, state, reason)
 }
 
+// SettlePassed records as "Settle" and honours the settle override, so a test
+// counting or failing settles sees the merge-on-pass pump's passed-branch
+// settle (#5154).
+func (s *mcqFaultStore) SettlePassed(ctx context.Context, id uuid.UUID, epoch int64, state mergequeue.State, reason string) (mergequeue.SettleResult, error) {
+	s.record(ctx, "Settle", id)
+	if s.settle != nil {
+		return s.settle(id, state, reason)
+	}
+	if s.Store == nil {
+		return mergequeue.SettleResult{}, errMCQNilStore
+	}
+	return s.Store.SettlePassed(ctx, id, epoch, state, reason)
+}
+
 func (s *mcqFaultStore) ListForBase(ctx context.Context, base mergequeue.Base) ([]mergequeue.Entry, error) {
 	s.record(ctx, "ListForBase", uuid.Nil)
 	if s.Store == nil {

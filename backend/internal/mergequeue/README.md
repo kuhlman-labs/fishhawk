@@ -10,7 +10,7 @@ one-live-per-base rule and the lock order UNCHANGED; it adds only the
 operator's recorded merge intent and the line-turn read below. The SQL is hand-written pgx, with no sqlc (same precedent as
 `backend/internal/concurrency`).
 
-This package is persistence only. It never reads stage, PR or forge state and
+This package is persistence plus one pure evaluator (§ "Effective depth (D1)"). It never reads stage, PR or forge state and
 never writes audit rows. The server's serializer (pump, auto-advance, pass
 start, verdict/merge/close hooks, audit categories) owns when each method is
 called and what reason a settle carries.
@@ -33,13 +33,13 @@ One row per queue EPISODE of a run.
 | `merge_intent_sequence` | The audit sequence of the `merge_queue_entered` row that recorded the intent (0108, ADR-093 slice 2). Stamped in the SAME statement as `merge_intent_at` (`EnqueueRequest.IntentSequence`, `MergeIntentRequest.IntentSequence`), only on the NULL-to-set transition, never overwritten. NULL (read as `Entry.MergeIntentSequence` 0) = no intent, or an intent recorded before 0108; merge-on-pass then resolves the newest `merge_queue_entered` row naming the base. |
 | `admission_epoch` | `BIGINT NOT NULL DEFAULT 0` (0108). Bumped by every admission: `AdmitNext`'s admit AND its stale re-claim, and `AdmitNextReclaiming`'s boot re-claim. The admission-owned writes are compare-and-swaps on it (§ "Admission-epoch CAS"). |
 | `yield_reason` / `yield_detail` / `yielded_at` | The YIELD MARKER (0109, ADR-112 R3; § "Yield"). NULL = not marked. `yield_reason` is the server's closed vocabulary (`backend/internal/server/merge_queue_yield.go`); `yield_detail` is untrusted forge-derived text every read surface sanitises (`Entry.YieldDetail`, `""` for NULL). DB CHECKs: `yielded_at` is set exactly when a non-empty `yield_reason` is, and a `live` row never carries a marker; a terminal row keeps it as history. `AdmitNext` skips a marked row. |
-| `approval_wait_started_at` | The persisted head-of-line approval-wait anchor (0109): stamped ONCE per yield episode by `ApprovalWait` (COALESCE), never reset by `Unadmit`, a re-admission, a stale re-claim, the boot re-claim or (docs/adr/112 A3.7, 0115) `ClearYield`: RETAINED for the whole episode, so a later approval-fold block in the same episode judges expired at once. |
-| `approval_wait_open` | `BOOLEAN NOT NULL DEFAULT false` (0115, A3.7): an approval wait is open. Set by `ApprovalWait`, cleared by `ClearYield`; 0115 backfills it `true` on every row whose anchor is set (pre-0115 `ClearYield` nulled the anchor, so every set anchor was an open wait). The server's #4748 readvance deadline fires only while it is set (`Entry.ApprovalWaitOpen`). |
+| `approval_wait_started_at` | The persisted head-of-line approval-wait anchor (0109): stamped ONCE per yield episode by `ApprovalWait` or `ApprovalWaitPassed` (COALESCE), never reset by `Unadmit`, a re-admission, a stale re-claim, the boot re-claim or (docs/adr/112 A3.7, 0115) `ClearYield`: RETAINED for the whole episode, so a later approval-fold block in the same episode judges expired at once. |
+| `approval_wait_open` | `BOOLEAN NOT NULL DEFAULT false` (0115, A3.7): an approval wait is open. Set by `ApprovalWait` and `ApprovalWaitPassed`, cleared by `ClearYield`; 0115 backfills it `true` on every row whose anchor is set (pre-0115 `ClearYield` nulled the anchor, so every set anchor was an open wait). The server's #4748 readvance deadline fires only while it is set (`Entry.ApprovalWaitOpen`). |
 | `yield_revision` | `BIGINT NOT NULL DEFAULT 0` (0115, A3.6): bumped by EVERY marker write (`Yield`, `Enqueue`'s mark, a marked insert = 1, `UpdateYield`, `ClearYield`, `ReanchorYielded`); a marker-less re-anchor does not. The yielded-row compare-and-swap key with `anchored_head_sha` (`Entry.YieldRevision`). |
 | `row4_flag` | `BOOLEAN NOT NULL DEFAULT false` (0115, A3.6): the row-4 obligation. ORed in by a marker write whose `YieldMarker.Row4` is true (no reason transition clears it); cleared only by `ClearYield(clearRow4=true)` (`Entry.Row4Flag`). 0115 backfills it `true` on every row yielded `forge_review_required` (pre-0115 the obligation was that stored reason). |
 | `gate_wait_started_at` / `gate_wait_epoch` | The per-admission-epoch merge-gate window (0115, A3.2): its start and the admission epoch that opened it; both NULL or both set (DB CHECK). Written only by `GateWait`. |
 | `gate_hold_tokens` / `gate_tokens_refilled_at` | The merge-gate hold budget (0115, A3.7): `SMALLINT NOT NULL DEFAULT 3`, CHECK `BETWEEN 0 AND 3` (`GateHoldBudget`), and its refill clock (NULL = never spent). Written only by `GateWait`; kept by every other write, a clear and a head move included. |
-| `train_conflict_at` | The ADR-150 D6 train-conflict hold (0122): set by `HoldForConflict` when the entry's candidate conflicts with Cₖ₋₁. The entry keeps its queue position but is skipped by the derived train (never a slot, never a predecessor). Cleared, in the settle path every settle reaches, when an entry AHEAD of it settles: `Settle`, `SettleAt`, `Enqueue`'s base-change drop and `WithdrawIntent`, with "ahead" in queue order `(COALESCE(order_key, enqueued_at), id)` INCLUDING yielded entries (`Entry.TrainConflictAt`). |
+| `train_conflict_at` | The ADR-150 D6 train-conflict hold (0122): set by `HoldForConflict` when the entry's candidate conflicts with Cₖ₋₁. The entry keeps its queue position but is skipped by the derived train (never a slot, never a predecessor). Cleared, in the settle path every settle reaches, when an entry AHEAD of it settles: `Settle`, `SettleAt`, `SettlePassed`, `Enqueue`'s base-change drop and `WithdrawIntent`, with "ahead" in queue order `(COALESCE(order_key, enqueued_at), id)` INCLUDING yielded entries (`Entry.TrainConflictAt`). |
 | `train_barrier` | The ADR-150 D2 train barrier (0122): NULL, or a non-empty reason from the closed set `{no_verify_command}` (`TrainBarrier`). The first barred entry TRUNCATES the derived train: no candidate is built for or across it. Written only by `SetTrainBarrier` (`Entry.TrainBarrier`, `""` for NULL). |
 | `updated_at` | `fishhawk_set_updated_at()` trigger; a call that "writes nothing" leaves it unchanged. |
 
@@ -146,9 +146,22 @@ untenanted); a non-UUID account is `ErrInvalidRequest`.
 - **`ReanchorAt(id, epoch, head, base)`**: `Reanchor` under the epoch CAS, for
   the admission owner.
 - **`SettleAt(id, epoch, state, reason)`**: `Settle` under the epoch CAS, for
-  the admission owner and merge-on-pass decisions. An already-terminal row
-  answers `Settled=false` like `Settle`; held, or live at another epoch →
-  `ErrStateConflict`.
+  the admission owner and merge-on-pass's resume-branch settles. An
+  already-terminal row answers `Settled=false` like `Settle`; held, or live at
+  another epoch → `ErrStateConflict`.
+- **`SettlePassed(id, epoch, state, reason)`** (#5154): `SettleAt` with one
+  more compare-and-swap condition, phase `passed`. Caller: merge-on-pass's
+  passed-branch settles, applied by the pump OUTSIDE the run's merge-intent
+  lock. `SetPhase` keeps the admission epoch, so the epoch check alone cannot
+  see a concurrent pump that stamped `merging` (or `settling`) under the lock
+  and claimed the dispatch; a live entry at `epoch` in any other phase →
+  `ErrStateConflict`, nothing written (`phaseConflict`). The phase check runs
+  BEFORE the settle's train step, so a refusal also invalidates nothing
+  (ADR-150 D4): no candidate, no train revision, no `InvalidationHook` call,
+  no train-conflict hold cleared. An already-terminal row is `SettleAt`'s
+  no-op (`Settled=false`); held, or another epoch → `ErrStateConflict` as
+  `SettleAt` (`TestSettlePassed_PhaseGuard`, asserted on read-back and, for
+  the train, on the hook capture, the committed candidates and the revision).
 - **`Reanchor(id, head, base)`**: active entries only; same in-place semantics
   as the Enqueue re-anchor arm.
 - **`Settle(id, state, reason)`**: `state` ∈ `merged|ejected|dropped`
@@ -310,7 +323,19 @@ Go `time.Now()` is compared against a stored instant.
   (`TestApprovalWait_AnchorSurvivesUnadmitAndReadmission`) and, docs/adr/112
   A3.7, a `ClearYield`: a later epoch's call on a retained anchor past the
   window reports `Expired` at once (`TestApprovalWait_RetainedAnchorAfterClear`).
-  It sets `approval_wait_open`. Call it OUTSIDE the merge-intent lock.
+  It sets `approval_wait_open`. Plain `ApprovalWait` keeps its any-phase
+  contract for the in-lock expired-wait judgement, which re-reads the phase
+  under the merge-intent lock.
+- **`ApprovalWaitPassed(id, epoch, window)`** (#5154): `ApprovalWait` with one
+  more compare-and-swap condition, phase `passed`, for the merge-on-pass
+  `await_approval` wait the pump applies OUTSIDE the run's merge-intent lock.
+  `SetPhase` keeps the admission epoch, so the epoch check alone cannot see a
+  concurrent pump that stamped `merging` (or `settling`) under the lock and
+  claimed the dispatch; a live entry at `epoch` in any other phase →
+  `ErrStateConflict` and nothing is written (no anchor stamped,
+  `approval_wait_open` and `updated_at` unchanged, nothing judged). `window <=
+  0` is `ErrInvalidRequest`; a landed write is `ApprovalWait`'s
+  (`TestApprovalWaitPassed_PhaseGuard`, asserted on read-back).
 - **`GateWait(id, epoch, window)`** → `GateWaitResult{Entry, Opened, Expired,
   NoToken, Remaining}` (docs/adr/112 A3.2/A3.7): live at `epoch` only (epoch
   CAS; `ErrStateConflict`, nothing written); `window <= 0` is
@@ -502,8 +527,10 @@ change nothing (ADR-093 slice 2, rejection item 1):
 | `UnadmitPassed` | live AND epoch AND phase `passed` (#4876) | merge-on-pass readvance, applied outside the merge-intent lock |
 | `SetPhase` | live AND epoch | admission (incl. the D8 `advancing` stamp), verdict hook, transfer re-anchor, merge-on-pass's `merging` / `settling` stamps, the D8 resume |
 | `ReanchorAt` | live AND epoch | admission re-anchor |
-| `SettleAt` | live AND epoch (terminal: no-op) | admission settles, merge-on-pass settle outcomes |
-| `ApprovalWait` / `GateWait` / `Yield` | live AND epoch | merge-on-pass approval and merge-gate waits, the in-lock wait enforcements' yields, admission yields |
+| `SettleAt` | live AND epoch (terminal: no-op) | admission settles, merge-on-pass resume-branch settle outcomes |
+| `SettlePassed` | live AND epoch AND phase `passed` (#5154) (terminal: no-op) | merge-on-pass passed-branch settles applied outside the merge-intent lock |
+| `ApprovalWait` / `GateWait` / `Yield` | live AND epoch | the in-lock expired-wait judgement, the merge-gate wait (`GateWait`, out of the lock and its in-lock re-judgement; not phase-guarded), the in-lock wait enforcements' yields, admission yields |
+| `ApprovalWaitPassed` | live AND epoch AND phase `passed` (#5154) | merge-on-pass `await_approval` wait applied outside the merge-intent lock |
 | `YieldPassed` | live AND epoch AND phase `passed` (#4876) | merge-on-pass yields applied outside the merge-intent lock (expired `await_approval`, immediate yield) |
 | `ClearYield` / `UpdateYield` / `ReanchorYielded` | held AND marked AND `anchored_head_sha` AND `yield_revision` | the yield re-probe |
 | `Settle` / `Reanchor` | active (unconditional) | EXTERNAL facts only: PR resolved, cancel / re-open release, run terminal, the rebase transfer re-anchor, the merged settle after the forge accepted a queue merge |
@@ -771,7 +798,7 @@ train state (`TestReorderStep_NoTrainRowFastPath`).
 - **Order-changing writes** (each through `reorderStep`): `Enqueue`'s insert
   (`entry_joined`), base-change drop on the old base (`base_changed`), and
   same-base re-anchor arm (`head_changed`, then the held-entry yield mark,
-  `entry_yielded`); `Settle` and `SettleAt` (`entry_merged`,
+  `entry_yielded`); `Settle`, `SettleAt` and `SettlePassed` (`entry_merged`,
   `entry_ejected`, `entry_dropped`); `Unadmit`, `UnadmitPassed`
   (`entry_unadmitted`); `Yield`, `YieldPassed` (`entry_yielded`);
   `ClearYield` (`yield_cleared`); `Promote` (`promoted`); `WithdrawIntent`
@@ -782,9 +809,9 @@ train state (`TestReorderStep_NoTrainRowFastPath`).
   `Rebuild` (`base_tree_changed`, `depth_changed`) invalidate every
   unreserved live candidate (`invalidateAllTx`).
 - **Deliberately NOT order-changing:** `SetPhase`, `MarkMergeIntent`,
-  `ApprovalWait`, `GateWait`, `UpdateYield`, the dispatch ledger, `AdmitNext`
-  and `AdmitNextReclaiming`. Admission picks the entry that is already
-  first, so it changes no slot; it only rebinds the admitted entry's
+  `ApprovalWait`, `ApprovalWaitPassed`, `GateWait`, `UpdateYield`, the
+  dispatch ledger, `AdmitNext` and `AdmitNextReclaiming`. Admission picks the
+  entry that is already first, so it changes no slot; it only rebinds the admitted entry's
   candidates to the new epoch (§ "Admission-epoch CAS").
 - **Stop and resume (D6).** `Stop(StopRequest{Base, Reason, Detail})`
   ensures the train row and stamps `stopped`, `stopped_at` (database clock),
@@ -872,8 +899,8 @@ first 8 bytes of `sha256("fishhawk:mergequeue:" + account-or-"untenanted" +
   only stay put or be settled by a by-entry mutation; a settled one is treated
   as absent (fresh row), never re-anchored
   (`TestEnqueue_EntrySettledBetweenPeekAndLockGetsFreshRow`).
-- By-entry mutations (`Unadmit`, `UnadmitPassed`, `SetPhase`, `Reanchor`, `Settle`,
-  `MarkMergeIntent`, `ApprovalWait`, `GateWait`, `Yield`, `YieldPassed`, `ClearYield`, `UpdateYield`,
+- By-entry mutations (`Unadmit`, `UnadmitPassed`, `SetPhase`, `Reanchor`, `Settle`, `SettlePassed`,
+  `MarkMergeIntent`, `ApprovalWait`, `ApprovalWaitPassed`, `GateWait`, `Yield`, `YieldPassed`, `ClearYield`, `UpdateYield`,
   `ReanchorYielded`): read the entry's base → its base lock → the row
   `FOR UPDATE`. `repo`/`base_ref` never change on a row, so the derived key
   stays correct.
@@ -1029,3 +1056,42 @@ first.
   operator who never merges stalls the base. Exception: a re-open of the run
   (fix-up, conflict resolution) or a head reset drops it (#4352), and the run
   re-enters at the tail. ADR-093 merge-on-pass removes the stall.
+
+## Effective depth (D1)
+
+`depth.go` is ADR-150 D1's effective-depth evaluator (#5645). It is PURE:
+`ResolveDepth(DepthInputs) EffectiveDepth` performs no I/O. The caller reads
+every input (the server's `trainDepthResolver`, `merge_queue_depth.go`, owns
+the forge read, its cache and the `TrainStore` read) and this package only
+decides.
+
+| Reason (`DepthReason`) | Input (`DepthInputs`) | Source the caller reads |
+|---|---|---|
+| `merge_method_rebase` | `MergeMethodRebase` | the admission spec's `merge_method: rebase` |
+| `forge_unsupported` | `ForgeUnsupported` | the run's forge family is not GitHub |
+| `base_requires_up_to_date` | `ClassicStrict`, `RulesetStrict`, `MergeQueueRule` (any) | classic `required_status_checks.strict`; an active ruleset's `strict_required_status_checks_policy`; an active `merge_queue` rule |
+| `protection_unreadable` | `ProtectionUnreadable` | the protection read failed or could not be made |
+| `capability_absent` | `CapabilityAbsent` | `CapabilityOutcome`'s newest outcome is `absent` |
+| `base_stopped` | `Stopped` | `Train(base).Stopped` (D6) |
+| `declaration_unreadable` | `DeclarationUnreadable` | the admission spec does not parse — extension beyond ADR-150 D1's list |
+| `train_state_unreadable` | `TrainStateUnreadable` | the `Train` or `CapabilityOutcome` read failed — extension beyond ADR-150 D1's list |
+
+- **Order.** `Reasons` lists every reason that fired in the table's order
+  (`DepthReasons()` is the closed list); `nil` when none fired.
+- **Depth.** 1 when any reason fired, else `Declared`. A `Declared` below 1 is
+  treated as 1.
+- **Declared 1 carries no reason.** A declared depth of 1 is the declaration,
+  not a clamp, so it resolves `(1, nil)` whatever else is set.
+- **Fail closed.** `declaration_unreadable` short-circuits: the result is
+  `(1, [declaration_unreadable])` and no other reason is listed, because no
+  declaration was read. `train_state_unreadable` extends D1's
+  `protection_unreadable` rule to the train-state inputs.
+- **Capability lift.** The store keeps only the newest outcome per base, and
+  `CapabilityOutcome` reads the newest across the repository's bases, so a
+  newer `present` lifts an `absent` clamp.
+- **Rebuild signal.** `EffectiveDepth.Signal()` returns `DepthSignal{Depth,
+  Inputs}`, comparable with `==`. A caller keeps the signal it built against
+  and compares it with the current one; a change is the caller's
+  `Rebuild(depth_changed)`. `DepthInputs` holds comparable scalars only, and
+  `TestDepthSignal_ChangesOnEveryInput` requires a flip per field, so a new
+  input cannot be added without reaching the signal.
