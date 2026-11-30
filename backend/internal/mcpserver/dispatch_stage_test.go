@@ -1092,6 +1092,10 @@ type dispatchAutoDriveFake struct {
 	// admission POST — used to fail the post-short-circuit stage fetch while the
 	// pre-admission reads succeed (#1928 untested-error-path concern).
 	stagesFailAfterAdmission bool
+	// hostDispatchBaseBranch is the 200 marker's base_branch (#5299): the
+	// server names a DEPENDENT decomposition child's consolidated base there.
+	// Empty (every pre-existing fixture) leaves the key absent.
+	hostDispatchBaseBranch string
 	// runnerKind / runnerKindResolved seed GET /v0/runs/{id}'s runner-kind lock
 	// so guardHostDispatch's known-non-host-dispatched refusal can be driven
 	// (E68.43 / #3321). Zero values keep the run UNLOCKED, which is what every
@@ -1187,8 +1191,9 @@ func (f *dispatchAutoDriveFake) handler() http.HandlerFunc {
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/host-dispatch"):
 			f.mu.Lock()
 			f.hostDispatchCalledN++
+			markerBase := f.hostDispatchBaseBranch
 			f.mu.Unlock()
-			_ = json.NewEncoder(w).Encode(HostDispatchResult{Transitioned: true, StageState: "dispatched"})
+			_ = json.NewEncoder(w).Encode(HostDispatchResult{Transitioned: true, StageState: "dispatched", BaseBranch: markerBase})
 		default:
 			// guardHostDispatch's GET /v0/runs/{id}: unlocked by default so the
 			// guard passes; the runnerKind* fixtures lock it when set.
@@ -3169,5 +3174,141 @@ func TestDispatchStage_Description_HostCapacity(t *testing.T) {
 		if strings.Contains(desc, gone) {
 			t.Errorf("fishhawk_dispatch_stage description still says %q", gone)
 		}
+	}
+}
+
+// --- marker base for a dependent decomposition child (#5299) ---------------
+
+// TestDispatchStage_DependentChild_SpawnsOnMarkerBaseBranch: an IMMEDIATE
+// admission whose 200 marker names the parent's consolidated branch spawns
+// against it, not the run's default branch "main" (the #5214 failure), and
+// warns naming the override. base_branch is omitted.
+func TestDispatchStage_DependentChild_SpawnsOnMarkerBaseBranch(t *testing.T) {
+	f, r := newBaseBranchDispatchFake(t, "main", "")
+	f.hostDispatchBaseBranch = markerBaseFixture
+	calls := captureAllArgv(t)
+
+	_, out, err := r.dispatchStage(context.Background(), nil, DispatchStageInput{
+		RunID: f.runID.String(), Workflow: "feature_change", Stage: "implement",
+		GitHubRepo: "x/y", PushAndOpenPR: boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("dispatchStage: %v", err)
+	}
+	if len(*calls) != 1 {
+		t.Fatalf("expected exactly one spawn, got %d", len(*calls))
+	}
+	assertSpawnedOnMarkerBase(t, (*calls)[0], "main")
+	if joined := strings.Join(out.Warnings, "\n"); !strings.Contains(joined, "DEPENDENT decomposition child") || !strings.Contains(joined, markerBaseFixture) {
+		t.Errorf("warnings = %q, want the marker-base override warning", out.Warnings)
+	}
+}
+
+// TestDispatchStage_DependentChild_MarkerBaseOverridesExplicitBaseBranch: an
+// explicit base_branch is NOT authoritative for a dependent child; the
+// marker's consolidated branch still wins.
+func TestDispatchStage_DependentChild_MarkerBaseOverridesExplicitBaseBranch(t *testing.T) {
+	f, r := newBaseBranchDispatchFake(t, "main", "")
+	f.hostDispatchBaseBranch = markerBaseFixture
+	calls := captureAllArgv(t)
+
+	_, out, err := r.dispatchStage(context.Background(), nil, DispatchStageInput{
+		RunID: f.runID.String(), Workflow: "feature_change", Stage: "implement",
+		GitHubRepo: "x/y", BaseBranch: "main", PushAndOpenPR: boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("dispatchStage: %v", err)
+	}
+	if len(*calls) != 1 {
+		t.Fatalf("expected exactly one spawn, got %d", len(*calls))
+	}
+	assertSpawnedOnMarkerBase(t, (*calls)[0], "main")
+	if !strings.Contains(strings.Join(out.Warnings, "\n"), "DEPENDENT decomposition child") {
+		t.Errorf("warnings = %q, want the marker-base override warning", out.Warnings)
+	}
+}
+
+// TestDispatchStage_DependentChild_QueuedSpawnsOnAdmittingBaseBranch: the
+// queue-time 409 carries no base, so the ADMITTING 200 (a RAW JSON body
+// carrying "base_branch", approval condition NN6) is the one that counts. The
+// waiter's detached spawn carries the consolidated branch; without the
+// queued-arm call it carries "main", which prepareSpawn composed.
+func TestDispatchStage_DependentChild_QueuedSpawnsOnAdmittingBaseBranch(t *testing.T) {
+	f, r := newSlotDispatchFake(t, http.StatusConflict, slotQueuedBody)
+	r.api.hostLabel = fixedHostLabel("h1")
+	rec, _ := queuedRunStageSeams(t) // shrinks the poll BEFORE the call; records the detached spawn
+	var captured []slotWaiterSpec
+	saved := startSlotWaiter
+	startSlotWaiter = func(spec slotWaiterSpec) (string, <-chan struct{}) {
+		captured = append(captured, spec)
+		return slotWaiterStarted, nil
+	}
+	t.Cleanup(func() { startSlotWaiter = saved })
+
+	_, out, err := r.dispatchStage(context.Background(), nil, f.input())
+	if err != nil {
+		t.Fatalf("dispatchStage on a queued marker: %v", err)
+	}
+	if out.ConcurrencySlot == nil || len(captured) != 1 || len(rec.snapshot()) != 0 {
+		t.Fatalf("concurrency_slot = %+v, waiter starts %d, spawns %d; want one queued waiter and no spawn yet", out.ConcurrencySlot, len(captured), len(rec.snapshot()))
+	}
+	f.mu.Lock()
+	f.markerStatus = http.StatusOK
+	f.markerBody = `{"transitioned":true,"stage_state":"dispatched","base_branch":"fishhawk/run-p-consolidated"}`
+	f.mu.Unlock()
+	_, done := slotWaiters.start(captured[0])
+	waitDone(t, done)
+	calls := rec.snapshot()
+	if len(calls) != 1 {
+		t.Fatalf("detached spawns = %d, want exactly one on admission", len(calls))
+	}
+	assertSpawnedOnMarkerBase(t, calls[0].argv, "main")
+}
+
+// TestDispatchStage_DependentChild_WaveNotIntegratedRefusesNoSpawn pins the
+// EXISTING fail-closed marker branch that completes the #5299 done-means: a
+// dependent child whose predecessors are not merged is refused 409
+// wave_not_integrated, the tool returns an error naming it, and NO runner is
+// spawned or queued. Unchanged behaviour, so it has no counterfactual.
+func TestDispatchStage_DependentChild_WaveNotIntegratedRefusesNoSpawn(t *testing.T) {
+	f, r := newSlotDispatchFake(t, http.StatusConflict,
+		`{"error":{"code":"wave_not_integrated","message":"dependency slices have succeeded but are not yet integrated onto the consolidated branch"}}`)
+	spawns := countingSpawn(t, nil)
+	waiters := 0
+	saved := startSlotWaiter
+	startSlotWaiter = func(slotWaiterSpec) (string, <-chan struct{}) {
+		waiters++
+		return slotWaiterStarted, nil
+	}
+	t.Cleanup(func() { startSlotWaiter = saved })
+
+	_, _, err := r.dispatchStage(context.Background(), nil, f.input())
+	if err == nil || !strings.Contains(err.Error(), "wave_not_integrated") || !strings.Contains(err.Error(), "NOT spawning") {
+		t.Fatalf("err = %v, want the fail-closed wave_not_integrated refusal", err)
+	}
+	if *spawns != 0 || waiters != 0 {
+		t.Fatalf("spawns = %d, waiter starts = %d; want neither on a wave_not_integrated refusal", *spawns, waiters)
+	}
+}
+
+// TestDispatchStage_Description_DependentChildBase pins the #5299 tool
+// description paragraph: prefer fishhawk_run_children for a decomposition
+// child, and a dependent child dispatched here spawns against the marker's
+// consolidated base_branch when the server names one, or is refused
+// wave_not_integrated. It never overclaims "never against main" (NN1).
+func TestDispatchStage_Description_DependentChildBase(t *testing.T) {
+	desc := strings.Join(strings.Fields(listToolDescriptions(t)["fishhawk_dispatch_stage"]), " ")
+	for _, want := range []string{
+		"prefer fishhawk_run_children, the parent's fan-out verb, for a decomposition child",
+		"a DEPENDENT child (a non-empty depends_on) spawns against the host-dispatch marker's base_branch, the parent's consolidated branch, when the server names one, or is refused",
+		"the marker answers wave_not_integrated until the predecessor slices are merged",
+		"The marker's base wins over the base_branch input and over the run's default branch",
+	} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("fishhawk_dispatch_stage description missing %q:\n%s", want, desc)
+		}
+	}
+	if strings.Contains(strings.ToLower(desc), "never against main") {
+		t.Errorf("fishhawk_dispatch_stage description overclaims %q (NN1):\n%s", "never against main", desc)
 	}
 }

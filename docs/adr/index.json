@@ -1953,6 +1953,9 @@
         "ADR-115",
         "ADR-142"
       ],
+      "amended_by": [
+        "ADR-156"
+      ],
       "applies_to": []
     },
     {
@@ -1986,6 +1989,9 @@
         "ADR-090",
         "ADR-093",
         "ADR-109"
+      ],
+      "amended_by": [
+        "ADR-156"
       ],
       "applies_to": []
     },
@@ -2031,6 +2037,19 @@
         "ADR-097",
         "ADR-099",
         "ADR-153"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-156",
+      "title": "Operator merge window: a run-less pull request's outside merge waits for a line turn",
+      "path": "docs/adr/156-operator-merge-window.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-150",
+        "ADR-152"
       ],
       "applies_to": []
     }

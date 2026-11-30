@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -263,12 +264,23 @@ workflows:
 		}
 	})
 
-	// No plan artifact → effectiveScopePathSet returns ok=false.
+	// No plan artifact → effectiveScopePathSet returns ok=false. #5392: the
+	// handler's exclusivity gate now fails closed on a plan stage with no plan
+	// artifact BEFORE this gate is reached, so this gate's fail-open leg is
+	// pinned by calling it directly, and the handler leg pins the 409.
 	t.Run("no plan artifact", func(t *testing.T) {
-		s, _, _, _, stage := newScopeCapServer(t, specImplementPathConstraints, nil)
-		w := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
-		if w.Code != http.StatusOK {
-			t.Fatalf("status = %d, want 200 (fail open):\n%s", w.Code, w.Body.String())
+		s, app, _, _, stage := newScopeCapServer(t, specImplementPathConstraints, nil)
+		w, req := planGateRecorder(stage.ID)
+		if !s.checkPlanRequiredTests(w, req, stage, "", nil, nil) {
+			t.Fatalf("checkPlanRequiredTests refused with no plan artifact; want fail open:\n%s", w.Body.String())
+		}
+		if w.Body.Len() != 0 {
+			t.Errorf("checkPlanRequiredTests wrote a response on the fail-open leg: %s", w.Body.String())
+		}
+		hw := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
+		assertExclusivityUnverifiable(t, hw, http.StatusConflict, "no_plan_artifact")
+		if rows, _ := app.ListForStage(context.Background(), stage.ID); len(rows) != 0 {
+			t.Errorf("approval rows = %d, want 0", len(rows))
 		}
 	})
 }

@@ -7,9 +7,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -3283,6 +3289,92 @@ func TestShipPlan_ReviewAgents_BudgetEvidenceDecomposedReachesReviewPrompt(t *te
 	}
 	if strings.Contains(got, "will be refused") {
 		t.Errorf("dispatched prompt claims refusal for a decomposed plan — phantom refusal (#1029):\n%s", got)
+	}
+}
+
+// TestShipPlan_ReviewAgents_BudgetEvidenceSplitReachesReviewPrompt is the
+// #5392 QQ5 seam check: planBudgetEvidence sets CarriesSplitProposal from the
+// orchestrator's fan-out predicate (len(SplitProposal.Phases) > 0), so an
+// over-budget split-only plan's dispatched reviewer prompt names
+// --override-budget as the only remedy and never suggests a decomposition (the
+// pairing the upload refuses). The control leg ships the within-cap
+// planfixture.Valid() plan (same 20-minute prediction, no split_proposal; the
+// four-file split fixture without its split would be over the 3-file cap and
+// never reach review) and expects the pre-#5392 line, so the split line is
+// keyed on the field and not on the budget arithmetic.
+func TestShipPlan_ReviewAgents_BudgetEvidenceSplitReachesReviewPrompt(t *testing.T) {
+	const splitLine = "- verdict: over budget (approval will be refused without --override-budget; this plan carries a split_proposal, so only --override-budget applies — a decomposition must NOT be added"
+	const legacyLine = "- verdict: over budget (approval will be refused without decomposition or --override-budget)"
+	for _, tc := range []struct {
+		name            string
+		split           bool
+		want, wantNotIn string
+	}{
+		{"split-only plan", true, splitLine, legacyLine},
+		{"no split_proposal (control)", false, legacyLine, splitLine},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runID, stageID := uuid.New(), uuid.New()
+			reviewer := &fakePlanReviewer{
+				verdict: &planreview.ReviewVerdict{Verdict: planreview.VerdictApprove},
+				model:   "claude-sonnet-4-6",
+			}
+			s, sf, _, _, _ := newPlanServerWithReviewer(t, runID, stageID, reviewer, specGatingReviewersWithConstraints)
+			priv, _ := sf.issue(t, runID)
+
+			body := validPlanBytes(t)
+			if tc.split {
+				body = uploadExclusivityBody(t, false, true)
+			}
+			w := shipPlanRequest(t, s, runID, stageID, priv, body, "")
+			if w.Code != http.StatusCreated {
+				t.Fatalf("status = %d, want 201:\n%s", w.Code, w.Body.String())
+			}
+			reviewer.mu.Lock()
+			defer reviewer.mu.Unlock()
+			if len(reviewer.calls) != 1 {
+				t.Fatalf("reviewer calls = %d, want 1", len(reviewer.calls))
+			}
+			got := reviewer.calls[0]
+			if !strings.Contains(got, "- plan predicted_runtime_minutes: 20") || !strings.Contains(got, "- resolved implement budget: 15 minutes") {
+				t.Fatalf("fixture is not over budget (20 > 15), so the verdict branch is not under test:\n%s", got)
+			}
+			if !strings.Contains(got, tc.want) {
+				t.Errorf("plan-review prompt missing verdict %q — planBudgetEvidence does not carry the split_proposal (#5392 QQ5):\n%s", tc.want, got)
+			}
+			if strings.Contains(got, tc.wantNotIn) {
+				t.Errorf("plan-review prompt carries the wrong verdict %q:\n%s", tc.wantNotIn, got)
+			}
+		})
+	}
+}
+
+// TestPlanBudgetEvidence_CarriesSplitProposal pins the field's predicate on
+// planBudgetEvidence directly: true only for a split_proposal with at least
+// one phase (the orchestrator's fan-out predicate), false for a
+// decomposition-only plan, a plan carrying neither, and an empty phases array.
+func TestPlanBudgetEvidence_CarriesSplitProposal(t *testing.T) {
+	phases := []plan.SplitPhase{{Title: "A"}, {Title: "B"}}
+	for _, tc := range []struct {
+		name string
+		p    *plan.Plan
+		want bool
+	}{
+		{"split-only", &plan.Plan{PredictedRuntimeMinutes: 20, SplitProposal: &plan.SplitProposal{Phases: phases}}, true},
+		{"decomposition-only", &plan.Plan{PredictedRuntimeMinutes: 20, Decomposition: &plan.Decomposition{SubPlans: []plan.SubPlanSummary{{Title: "A"}}}}, false},
+		{"neither", &plan.Plan{PredictedRuntimeMinutes: 20}, false},
+		{"empty phases", &plan.Plan{PredictedRuntimeMinutes: 20, SplitProposal: &plan.SplitProposal{}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, rr, _, _ := newBudgetCheckServer(t, newFakeArtifactRepo())
+			ev := s.planBudgetEvidence(context.Background(), rr.seedRun(), tc.p)
+			if ev == nil {
+				t.Fatal("planBudgetEvidence = nil, want evidence")
+			}
+			if ev.CarriesSplitProposal != tc.want {
+				t.Errorf("CarriesSplitProposal = %v, want %v", ev.CarriesSplitProposal, tc.want)
+			}
+		})
 	}
 }
 
@@ -6597,4 +6689,675 @@ func TestShipPlan_NewArchitecturalDecision_OnePlanWarning(t *testing.T) {
 			t.Errorf("plan_warnings entries = %d, want 0 on a refused plan", len(entries))
 		}
 	})
+}
+
+// --- Plan-upload decomposition / split_proposal exclusivity (#5392 PP1(a)) ---
+
+// uploadExclusivityPaths returns n distinct scope paths for the upload
+// exclusivity fixtures.
+func uploadExclusivityPaths(n int) []any {
+	out := make([]any, n)
+	for i := range out {
+		out[i] = map[string]any{"path": fmt.Sprintf("backend/internal/pkg%02d/file.go", i), "operation": "modify"}
+	}
+	return out
+}
+
+// uploadExclusivityBody returns a SCHEMA-valid plan body over four paths
+// carrying an identical two-entry decomposition and/or split_proposal (the
+// #5392 shape when both are set). plan.Validate admits it either way, so on the
+// upload path only plan.CheckDecompositionSplitExclusive decides.
+func uploadExclusivityBody(t *testing.T, decomposition, split bool) []byte {
+	t.Helper()
+	files := uploadExclusivityPaths(4)
+	m := planfixture.Valid(func(m map[string]any) {
+		m["scope"] = map[string]any{"files": files}
+		if decomposition {
+			m["decomposition"] = map[string]any{
+				"rationale": "over the implement budget",
+				"sub_plans": []any{
+					map[string]any{
+						"title": "Slice A", "scope_hint": "first half",
+						"scope":                        map[string]any{"files": files[:2]},
+						"predicted_runtime_minutes":    10,
+						"predicted_runtime_confidence": "medium",
+					},
+					map[string]any{
+						"title": "Slice B", "scope_hint": "second half",
+						"scope":                        map[string]any{"files": files[2:]},
+						"depends_on":                   []any{0},
+						"predicted_runtime_minutes":    10,
+						"predicted_runtime_confidence": "medium",
+					},
+				},
+			}
+		}
+		if split {
+			m["split_proposal"] = map[string]any{
+				"rationale": "over the file cap by count",
+				"phases": []any{
+					map[string]any{"title": "Slice A", "scope_hint": "first half", "scope": map[string]any{"files": files[:2]}},
+					map[string]any{"title": "Slice B", "scope_hint": "second half", "scope": map[string]any{"files": files[2:]}, "depends_on": []any{0}},
+				},
+			}
+		}
+	})
+	body, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.Validate(body); err != nil {
+		t.Fatalf("fixture must be schema-valid so only the exclusivity guard decides: %v", err)
+	}
+	return body
+}
+
+// exclusivityUploadRows returns the decoded plan_decomposition_with_split_proposal
+// payloads the audit fake captured.
+func exclusivityUploadRows(t *testing.T, au *auditFake) []map[string]any {
+	t.Helper()
+	return auditPayloadsByCategory(t, au, planDecompositionWithSplitProposalCode)
+}
+
+// decodeUploadRefusal decodes the error envelope of an upload refusal.
+func decodeUploadRefusal(t *testing.T, w *httptest.ResponseRecorder) (string, map[string]any) {
+	t.Helper()
+	var resp struct {
+		Error struct {
+			Code    string         `json:"code"`
+			Details map[string]any `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v\n%s", err, w.Body.String())
+	}
+	return resp.Error.Code, resp.Error.Details
+}
+
+// seedGatelessPlanSequence seeds a run with a gateless plan stage (seq 0,
+// running, RequiresApproval=false) and a pending implement stage (seq 1)
+// behind it on the sequence server. With no upload guard, a stored plan on
+// this shape settles the plan stage succeeded and Orchestrator.Advance
+// dispatches the implement stage — the #5392 gateless hole.
+func seedGatelessPlanSequence(t *testing.T, rr *recordingOrchestratorRepo) (*run.Run, *run.Stage, *run.Stage) {
+	t.Helper()
+	runRow := rr.seedRun()
+	planStage := rr.seedStage(runRow.ID, 0, run.StageStateRunning)
+	planStage.RequiresApproval = false
+	implStage := rr.seedStage(runRow.ID, 1, run.StageStatePending)
+	implStage.Type = run.StageTypeImplement
+	return runRow, planStage, implStage
+}
+
+// assertUploadExclusivityRefused asserts the committed state every
+// carries-both upload refusal leaves: the 422 code and counts, NO plan
+// artifact, NO plan_generated row, NO sweep rows, exactly one
+// plan_decomposition_with_split_proposal row with channel plan_upload whose
+// retry_scheduled is wantRetry, the plan stage NOT succeeded, and the
+// implement stage never dispatched.
+func assertUploadExclusivityRefused(t *testing.T, w *httptest.ResponseRecorder, rr *recordingOrchestratorRepo, art *fakeArtifactRepo, au *storingAuditFake, planStage, implStage *run.Stage, wantRetry bool) {
+	t.Helper()
+	// Committed state first, so a missing guard reddens on what it let
+	// through (a stored artifact, a settled stage, a dispatched implement),
+	// not only on the status code.
+	arts, _ := art.ListForStage(context.Background(), planStage.ID)
+	if len(arts) != 0 {
+		t.Errorf("plan artifacts stored = %d, want 0: a refused plan is never stored", len(arts))
+	}
+	if got := rr.stagesByID[planStage.ID].State; got == run.StageStateSucceeded {
+		t.Errorf("plan stage state = succeeded; a refused plan must never settle the gateless stage")
+	}
+	if rr.sawTransitionTo(run.StageStateSucceeded) {
+		t.Errorf("a stage transitioned to succeeded on a refused upload")
+	}
+	if got := rr.stagesByID[implStage.ID].State; got == run.StageStateDispatched || got == run.StageStateRunning || got == run.StageStateSucceeded {
+		t.Errorf("implement stage state = %q; the implement stage must not be dispatched behind a refused plan", got)
+	}
+	for _, cat := range []string{"plan_generated", categoryPlanScopePrecheck, categoryPlanSurfaceSweep,
+		categoryPlanTestSweep, categoryPlanScopeRegression, categoryPlanAdvisorySweepSkipped, "plan_reviewed", "plan_review_failed"} {
+		if n := countPlanAudit(au.appended, cat); n != 0 {
+			t.Errorf("%s rows = %d, want 0 on a refused upload", cat, n)
+		}
+	}
+
+	if w.Code != http.StatusUnprocessableEntity {
+		t.Errorf("status = %d, want 422:\n%s", w.Code, w.Body.String())
+	}
+	code, details := decodeUploadRefusal(t, w)
+	if code != planDecompositionWithSplitProposalCode {
+		t.Errorf("code = %q, want %s", code, planDecompositionWithSplitProposalCode)
+	}
+	if details["sub_plan_count"] != float64(2) || details["split_phase_count"] != float64(2) {
+		t.Errorf("details counts = %v/%v, want 2/2", details["sub_plan_count"], details["split_phase_count"])
+	}
+	if details["stage_id"] != planStage.ID.String() {
+		t.Errorf("details.stage_id = %v, want %s", details["stage_id"], planStage.ID)
+	}
+	if e, _ := details["error"].(string); !strings.Contains(e, "mutually exclusive") {
+		t.Errorf("details.error = %q, want the exclusivity message", e)
+	}
+	if got, present := details["retry_scheduled"]; wantRetry && got != true {
+		t.Errorf("details.retry_scheduled = %v, want true", got)
+	} else if !wantRetry && present {
+		t.Errorf("details.retry_scheduled = %v, want absent on the fail-B path", got)
+	}
+
+	rows := exclusivityUploadRows(t, au.auditFake)
+	if len(rows) != 1 {
+		t.Fatalf("plan_decomposition_with_split_proposal rows = %d, want 1", len(rows))
+	}
+	row := rows[0]
+	if row["channel"] != "plan_upload" {
+		t.Errorf("row channel = %v, want plan_upload", row["channel"])
+	}
+	if row["stage_id"] != planStage.ID.String() || row["sub_plan_count"] != float64(2) || row["split_phase_count"] != float64(2) {
+		t.Errorf("row = %v, want stage_id %s and counts 2/2", row, planStage.ID)
+	}
+	if row["retry_scheduled"] != wantRetry {
+		t.Errorf("row retry_scheduled = %v, want %v (the ACTUAL retry outcome, QQ2)", row["retry_scheduled"], wantRetry)
+	}
+}
+
+// TestShipPlan_DecompositionWithSplitProposal_Gateless_Refused pins the #5392
+// PP1(a) upload refusal on a GATELESS plan stage (RequiresApproval=false, no
+// reviewers): the hole a parse-only rule left open. Subtest (a) is the granted
+// #646 retry (422 retry_scheduled, a plan_schema_retry row carrying the
+// exclusivity message, the stage re-opened); (b) is the exhausted budget (422,
+// the stage failed-B). Both assert the plan_decomposition_with_split_proposal
+// row's retry_scheduled equals the actual outcome (QQ2). With the guard
+// neutralized the plan is stored (201), the stage settles succeeded and the
+// implement stage dispatches.
+func TestShipPlan_DecompositionWithSplitProposal_Gateless_Refused(t *testing.T) {
+	t.Run("retry granted", func(t *testing.T) {
+		s, rr, art, sf, au := newPlanSequenceServer(t)
+		runRow, planStage, implStage := seedGatelessPlanSequence(t, rr)
+		priv, _ := sf.issue(t, runRow.ID)
+
+		w := shipPlanRequest(t, s, runRow.ID, planStage.ID, priv, uploadExclusivityBody(t, true, true), "")
+		assertUploadExclusivityRefused(t, w, rr, art, au, planStage, implStage, true)
+
+		retries, _ := au.ListForRunByCategory(context.Background(), runRow.ID, "plan_schema_retry")
+		if len(retries) != 1 {
+			t.Fatalf("plan_schema_retry rows = %d, want 1 (the shared #646 budget)", len(retries))
+		}
+		var rp map[string]any
+		_ = json.Unmarshal(retries[0].Payload, &rp)
+		if ve, _ := rp["validation_error"].(string); !strings.Contains(ve, "mutually exclusive") {
+			t.Errorf("plan_schema_retry validation_error = %q, want the exclusivity message fed back", ve)
+		}
+		if got := rr.stagesByID[planStage.ID].State; got == run.StageStateFailed {
+			t.Errorf("plan stage state = failed; a granted retry re-opens it")
+		}
+	})
+
+	t.Run("retry refused, budget exhausted", func(t *testing.T) {
+		s, rr, art, sf, au := newPlanSequenceServer(t)
+		runRow, planStage, implStage := seedGatelessPlanSequence(t, rr)
+		priv, _ := sf.issue(t, runRow.ID)
+		seedSchemaRetryEntry(t, au, runRow.ID, planStage.ID, "prior validation error")
+
+		w := shipPlanRequest(t, s, runRow.ID, planStage.ID, priv, uploadExclusivityBody(t, true, true), "")
+		assertUploadExclusivityRefused(t, w, rr, art, au, planStage, implStage, false)
+
+		st := rr.stagesByID[planStage.ID]
+		if st.State != run.StageStateFailed {
+			t.Errorf("plan stage state = %q, want failed (budget exhausted → fail-B)", st.State)
+		}
+		if st.FailureCategory == nil || *st.FailureCategory != run.FailureB {
+			t.Errorf("plan stage failure category = %v, want B", st.FailureCategory)
+		}
+		if st.FailureReason == nil || !strings.HasPrefix(*st.FailureReason, planDecompositionWithSplitProposalCode+": ") {
+			t.Errorf("plan stage failure reason = %v, want the %s: prefix", st.FailureReason, planDecompositionWithSplitProposalCode)
+		}
+	})
+
+	t.Run("row append failure does not lift the refusal", func(t *testing.T) {
+		s, rr, art, sf, au := newPlanSequenceServer(t)
+		runRow, planStage, implStage := seedGatelessPlanSequence(t, rr)
+		priv, _ := sf.issue(t, runRow.ID)
+		au.appendErrCategory = planDecompositionWithSplitProposalCode
+
+		w := shipPlanRequest(t, s, runRow.ID, planStage.ID, priv, uploadExclusivityBody(t, true, true), "")
+		if w.Code != http.StatusUnprocessableEntity {
+			t.Errorf("status = %d, want 422 even when the audit row fails to append:\n%s", w.Code, w.Body.String())
+		}
+		if code, _ := decodeUploadRefusal(t, w); code != planDecompositionWithSplitProposalCode {
+			t.Errorf("code = %q, want %s", code, planDecompositionWithSplitProposalCode)
+		}
+		if arts, _ := art.ListForStage(context.Background(), planStage.ID); len(arts) != 0 {
+			t.Errorf("plan artifacts stored = %d, want 0", len(arts))
+		}
+		if got := rr.stagesByID[implStage.ID].State; got != run.StageStatePending {
+			t.Errorf("implement stage state = %q, want pending", got)
+		}
+	})
+
+	t.Run("one field alone is stored", func(t *testing.T) {
+		for _, tc := range []struct {
+			name                 string
+			decomposition, split bool
+		}{{"decomposition only", true, false}, {"split_proposal only", false, true}} {
+			t.Run(tc.name, func(t *testing.T) {
+				s, rr, art, sf, au := newPlanSequenceServer(t)
+				runRow, planStage, _ := seedGatelessPlanSequence(t, rr)
+				priv, _ := sf.issue(t, runRow.ID)
+				w := shipPlanRequest(t, s, runRow.ID, planStage.ID, priv, uploadExclusivityBody(t, tc.decomposition, tc.split), "")
+				if w.Code != http.StatusCreated {
+					t.Fatalf("status = %d, want 201 (one field alone is valid):\n%s", w.Code, w.Body.String())
+				}
+				if arts, _ := art.ListForStage(context.Background(), planStage.ID); len(arts) != 1 {
+					t.Errorf("plan artifacts stored = %d, want 1", len(arts))
+				}
+				if n := len(exclusivityUploadRows(t, au.auditFake)); n != 0 {
+					t.Errorf("plan_decomposition_with_split_proposal rows = %d, want 0", n)
+				}
+			})
+		}
+	})
+}
+
+// TestShipPlan_DecompositionWithSplitProposal_GatingReviewerOnly_Refused pins
+// the upload refusal on a plan stage gated by agent reviewers only (agent>0,
+// human=0, RequiresApproval=false) with an APPROVING reviewer wired. Without
+// the guard the plan is stored, runPlanReviews' plan.Parse rejects it and
+// records plan_review_failed, which settles the review gate unblocked, so the
+// stage settles succeeded and the implement stage dispatches. With the guard
+// the reviewers are never reached.
+func TestShipPlan_DecompositionWithSplitProposal_GatingReviewerOnly_Refused(t *testing.T) {
+	s, rr, art, sf, au := newPlanSequenceServer(t)
+	runRow, planStage, implStage := seedGatelessPlanSequence(t, rr)
+	runRow.WorkflowID = "feature_change"
+	runRow.WorkflowSpec = specGatingReviewers
+	reviewer := &fakePlanReviewer{
+		verdict: &planreview.ReviewVerdict{Verdict: planreview.VerdictApprove},
+		model:   "claude-sonnet-4-6",
+	}
+	s.cfg.PlanReviewers = singleReviewerSet{reviewer}
+	priv, _ := sf.issue(t, runRow.ID)
+
+	w := shipPlanRequest(t, s, runRow.ID, planStage.ID, priv, uploadExclusivityBody(t, true, true), "")
+	assertUploadExclusivityRefused(t, w, rr, art, au, planStage, implStage, true)
+
+	reviewer.mu.Lock()
+	defer reviewer.mu.Unlock()
+	if len(reviewer.calls) != 0 {
+		t.Errorf("reviewer calls = %d, want 0: a refused plan never reaches review", len(reviewer.calls))
+	}
+}
+
+// TestRefusePlanDecompositionSplit_DecodeFailure_FailsClosedAsPlanInvalid pins
+// the guard's fail-closed decode leg: a non-*plan.SemanticError from
+// plan.CheckDecompositionSplitExclusive (unreachable on schema-valid bytes)
+// routes through refusePlanInvalid as 400 plan_invalid, never a pass, and
+// writes no plan_decomposition_with_split_proposal row.
+func TestRefusePlanDecompositionSplit_DecodeFailure_FailsClosedAsPlanInvalid(t *testing.T) {
+	s, rr, _, _, au := newPlanSequenceServer(t)
+	runRow, planStage, _ := seedGatelessPlanSequence(t, rr)
+	decodeErr := plan.CheckDecompositionSplitExclusive([]byte(`{"decomposition":"not-an-object"}`))
+	if decodeErr == nil {
+		t.Fatal("CheckDecompositionSplitExclusive accepted a non-object decomposition")
+	}
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	w := httptest.NewRecorder()
+	s.refusePlanDecompositionSplit(w, req, runRow.ID, planStage.ID, []byte(`{}`), decodeErr)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400:\n%s", w.Code, w.Body.String())
+	}
+	if code, _ := decodeUploadRefusal(t, w); code != "plan_invalid" {
+		t.Errorf("code = %q, want plan_invalid", code)
+	}
+	if n := len(exclusivityUploadRows(t, au.auditFake)); n != 0 {
+		t.Errorf("plan_decomposition_with_split_proposal rows = %d, want 0 on the decode leg", n)
+	}
+}
+
+// soleKindPlanWriterAllowList names the non-test files allowed to build an
+// artifact.CreateParams whose Kind is NOT a constant artifact.Kind* selector
+// (#5392 QQ7). devfixtures/apply.go is the dev-only fixture seeder: it writes
+// whatever kind a fixture file names, and it is not a serving path.
+var soleKindPlanWriterAllowList = map[string]bool{
+	"devfixtures/apply.go": true,
+}
+
+// TestPlanArtifactCreate_SoleWriterIsGuarded is the #5392 sole-writer pin. It
+// sweeps every non-test .go file under backend/internal and asserts:
+//   - exactly ONE artifact.CreateParams composite literal sets
+//     Kind: artifact.KindPlan, and it lies in handleShipPlan;
+//   - every artifact.CreateParams literal outside the allow-list sets Kind,
+//     through a constant artifact.Kind* selector (a computed Kind could be
+//     KindPlan at run time), and none is positional (QQ7);
+//   - no code outside the allow-list assigns .Kind on an identifier bound to
+//     an artifact.CreateParams (a literal, &literal, new(), a var of that type
+//     or a parameter) after construction (QQ7);
+//   - handleShipPlan calls plan.CheckDecompositionSplitExclusive from an if
+//     statement directly in its body (so unconditionally) at a source position
+//     BEFORE its ArtifactRepo.Create call.
+//
+// This is what makes the orchestrator's #5222 fan-out guard a backstop for
+// plans stored before the rule only: handleShipPlan is the sole serving-path
+// KindPlan writer and it refuses the shape. A new plan writer, or the guard
+// moved after Create, turns this RED.
+func TestPlanArtifactCreate_SoleWriterIsGuarded(t *testing.T) {
+	const artifactImport = "github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
+	const planImport = "github.com/kuhlman-labs/fishhawk/backend/internal/plan"
+	root := ".."
+	fset := token.NewFileSet()
+
+	type planWriter struct {
+		file, fn string
+		pos      token.Pos
+	}
+	var kindPlanWriters []planWriter
+	var violations []string
+	var shipPlanFn *ast.FuncDecl
+	var shipPlanFile *ast.File
+
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if d.Name() == "testdata" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		f, perr := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+		if perr != nil {
+			return perr
+		}
+		rel := filepath.ToSlash(strings.TrimPrefix(path, root+string(filepath.Separator)))
+		inArtifactPkg := f.Name.Name == "artifact" && strings.HasPrefix(rel, "artifact/")
+		artName := ""
+		for _, imp := range f.Imports {
+			if strings.Trim(imp.Path.Value, `"`) == artifactImport {
+				artName = "artifact"
+				if imp.Name != nil {
+					artName = imp.Name.Name
+				}
+			}
+		}
+		if artName == "" && !inArtifactPkg {
+			return nil
+		}
+		isArtifactSel := func(e ast.Expr, prefix string) (string, bool) {
+			switch x := e.(type) {
+			case *ast.SelectorExpr:
+				if id, ok := x.X.(*ast.Ident); ok && artName != "" && id.Name == artName && strings.HasPrefix(x.Sel.Name, prefix) {
+					return x.Sel.Name, true
+				}
+			case *ast.Ident:
+				if inArtifactPkg && strings.HasPrefix(x.Name, prefix) {
+					return x.Name, true
+				}
+			}
+			return "", false
+		}
+		for _, decl := range f.Decls {
+			fd, _ := decl.(*ast.FuncDecl)
+			fnName := ""
+			if fd != nil {
+				fnName = fd.Name.Name
+				if rel == "server/plan.go" && fnName == "handleShipPlan" {
+					shipPlanFn, shipPlanFile = fd, f
+				}
+			}
+			// A CreateParams VARIABLE whose Kind is assigned after
+			// construction bypasses the literal check, so collect every
+			// identifier this declaration binds to a CreateParams (a literal,
+			// &literal, new(), a var of that type or a parameter) and flag any
+			// assignment to its .Kind (#5392 QQ7). Per-declaration names, so
+			// shadowing over-approximates, which only errs toward RED.
+			isCPType := func(e ast.Expr) bool {
+				if st, ok := e.(*ast.StarExpr); ok {
+					e = st.X
+				}
+				name, ok := isArtifactSel(e, "CreateParams")
+				return ok && name == "CreateParams"
+			}
+			isCPValue := func(e ast.Expr) bool {
+				switch x := e.(type) {
+				case *ast.CompositeLit:
+					return x.Type != nil && isCPType(x.Type)
+				case *ast.UnaryExpr:
+					if cl, ok := x.X.(*ast.CompositeLit); ok && x.Op == token.AND {
+						return cl.Type != nil && isCPType(cl.Type)
+					}
+				case *ast.CallExpr:
+					if id, ok := x.Fun.(*ast.Ident); ok && id.Name == "new" && len(x.Args) == 1 {
+						return isCPType(x.Args[0])
+					}
+				}
+				return false
+			}
+			cpVars := map[string]bool{}
+			ast.Inspect(decl, func(n ast.Node) bool {
+				switch x := n.(type) {
+				case *ast.AssignStmt:
+					if len(x.Lhs) != len(x.Rhs) {
+						return true
+					}
+					for i, rhs := range x.Rhs {
+						if id, ok := x.Lhs[i].(*ast.Ident); ok && isCPValue(rhs) {
+							cpVars[id.Name] = true
+						}
+					}
+				case *ast.ValueSpec:
+					for i, nm := range x.Names {
+						if (x.Type != nil && isCPType(x.Type)) || (i < len(x.Values) && isCPValue(x.Values[i])) {
+							cpVars[nm.Name] = true
+						}
+					}
+				case *ast.Field:
+					if isCPType(x.Type) {
+						for _, nm := range x.Names {
+							cpVars[nm.Name] = true
+						}
+					}
+				}
+				return true
+			})
+			ast.Inspect(decl, func(n ast.Node) bool {
+				as, ok := n.(*ast.AssignStmt)
+				if !ok || soleKindPlanWriterAllowList[rel] {
+					return true
+				}
+				for _, lhs := range as.Lhs {
+					sel, ok := lhs.(*ast.SelectorExpr)
+					if !ok || sel.Sel.Name != "Kind" {
+						continue
+					}
+					if id, ok := sel.X.(*ast.Ident); ok && cpVars[id.Name] {
+						violations = append(violations, fmt.Sprintf("%s (%s): assignment to %s.Kind on an artifact.CreateParams; set Kind in the literal through a constant artifact.Kind* selector", fset.Position(as.Pos()), fnName, id.Name))
+					}
+				}
+				return true
+			})
+			ast.Inspect(decl, func(n ast.Node) bool {
+				cl, ok := n.(*ast.CompositeLit)
+				if !ok || cl.Type == nil {
+					return true
+				}
+				if name, ok := isArtifactSel(cl.Type, "CreateParams"); !ok || name != "CreateParams" {
+					return true
+				}
+				where := fmt.Sprintf("%s (%s)", fset.Position(cl.Pos()), fnName)
+				var kindExpr ast.Expr
+				for _, el := range cl.Elts {
+					kv, ok := el.(*ast.KeyValueExpr)
+					if !ok {
+						violations = append(violations, where+": positional artifact.CreateParams literal; key every field so Kind is checkable")
+						return true
+					}
+					if k, ok := kv.Key.(*ast.Ident); ok && k.Name == "Kind" {
+						kindExpr = kv.Value
+					}
+				}
+				if kindExpr == nil {
+					// A literal without a Kind key could have its Kind set
+					// later (p.Kind = artifact.KindPlan), so it is a
+					// violation outside the allow-list (#5392 QQ7).
+					if !soleKindPlanWriterAllowList[rel] {
+						violations = append(violations, where+": artifact.CreateParams literal without a Kind key; set Kind in the literal through a constant artifact.Kind* selector")
+					}
+					return true
+				}
+				kindName, constant := isArtifactSel(kindExpr, "Kind")
+				if !constant {
+					if !soleKindPlanWriterAllowList[rel] {
+						violations = append(violations, where+": artifact.CreateParams Kind is not a constant artifact.Kind* selector; a computed Kind could write a KindPlan artifact unguarded")
+					}
+					return true
+				}
+				if kindName == "KindPlan" {
+					kindPlanWriters = append(kindPlanWriters, planWriter{file: rel, fn: fnName, pos: cl.Pos()})
+				}
+				return true
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk backend/internal: %v", err)
+	}
+	for _, v := range violations {
+		t.Error(v)
+	}
+	if len(kindPlanWriters) != 1 {
+		t.Fatalf("artifact.CreateParams literals with Kind: artifact.KindPlan = %d (%v), want exactly 1 (handleShipPlan): "+
+			"a new KindPlan writer must call plan.CheckDecompositionSplitExclusive before Create (#5392)", len(kindPlanWriters), kindPlanWriters)
+	}
+	w := kindPlanWriters[0]
+	if w.file != "server/plan.go" || w.fn != "handleShipPlan" {
+		t.Fatalf("the KindPlan writer is %s in %s, want handleShipPlan in server/plan.go", w.fn, w.file)
+	}
+	if shipPlanFn == nil {
+		t.Fatal("handleShipPlan not found in server/plan.go")
+	}
+
+	planName := "plan"
+	for _, imp := range shipPlanFile.Imports {
+		if strings.Trim(imp.Path.Value, `"`) == planImport && imp.Name != nil {
+			planName = imp.Name.Name
+		}
+	}
+	isGuardCall := func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return false
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "CheckDecompositionSplitExclusive" {
+			return false
+		}
+		id, ok := sel.X.(*ast.Ident)
+		return ok && id.Name == planName
+	}
+	guardPos := token.NoPos
+	for _, stmt := range shipPlanFn.Body.List {
+		ifs, ok := stmt.(*ast.IfStmt)
+		if !ok || ifs.Init == nil {
+			continue
+		}
+		ast.Inspect(ifs.Init, func(n ast.Node) bool {
+			if isGuardCall(n) && guardPos == token.NoPos {
+				guardPos = n.Pos()
+			}
+			return true
+		})
+	}
+	if guardPos == token.NoPos {
+		t.Fatal("handleShipPlan does not call plan.CheckDecompositionSplitExclusive from an if statement directly in its body; the upload guard must be unconditional (#5392 PP1)")
+	}
+	if guardPos >= w.pos {
+		t.Errorf("plan.CheckDecompositionSplitExclusive (%s) is not before the KindPlan ArtifactRepo.Create (%s): a refused plan would be stored",
+			fset.Position(guardPos), fset.Position(w.pos))
+	}
+}
+
+// TestShipPlan_ParseInvalidPlan_RecordsEverySweepSkip is the ship-level #5392
+// HH6/PP2 pin: a SCHEMA-valid but Parse-invalid plan (one file scoped into two
+// slices, which checkCrossSliceSharedFiles rejects) shipped as a REVISE pass
+// with every sweep's preconditions met records a plan_advisory_sweep_skipped
+// note for EVERY advisory sweep that runs on the path, and no row of any
+// sweep's own category. The token set must EQUAL all four, so deleting any one
+// sweep's recordAdvisorySweepSkipped call turns this RED. The existing
+// plan_review_failed row (the reviewer's Parse failure) is still recorded.
+func TestShipPlan_ParseInvalidPlan_RecordsEverySweepSkip(t *testing.T) {
+	runID, stageID := uuid.New(), uuid.New()
+	reviewer := &fakePlanReviewer{
+		verdict: &planreview.ReviewVerdict{Verdict: planreview.VerdictApprove},
+		model:   "claude-sonnet-4-6",
+	}
+	s, sf, ar, au, rr := newPlanServerWithReviewer(t, runID, stageID, reviewer, specGatingReviewersWithConstraints)
+	// test_sweep reaches Parse only with a GitHub client and an installation.
+	instID := int64(42)
+	rr.getRuns[runID].InstallationID = &instID
+	s.cfg.GitHub = newTestSweepGitHub(t, &contentsFake{dirs: map[string][]string{}})
+	// scope_regression reaches Parse only on a REVISE pass with a base: seed a
+	// prior plan artifact and a plan_revised row, and expose the plan stage so
+	// loadApprovedPlanForRun resolves the base.
+	planStage := &run.Stage{ID: stageID, RunID: runID, Type: run.StageTypePlan, State: run.StageStateRunning}
+	rr.getStages[stageID] = planStage
+	if rr.stagesByRunID == nil {
+		rr.stagesByRunID = map[uuid.UUID][]*run.Stage{}
+	}
+	rr.stagesByRunID[runID] = []*run.Stage{planStage}
+	sv := "standard_v1"
+	if _, err := ar.Create(context.Background(), artifact.CreateParams{
+		StageID: stageID, Kind: artifact.KindPlan, SchemaVersion: &sv,
+		Content: validPlanBytes(t), ContentHash: "revise-base",
+	}); err != nil {
+		t.Fatalf("seed base plan artifact: %v", err)
+	}
+	humanKind := audit.ActorKind("human")
+	if _, err := au.AppendChained(context.Background(), audit.ChainAppendParams{
+		RunID: runID, StageID: &stageID, Category: CategoryPlanRevised, ActorKind: &humanKind,
+		Payload: json.RawMessage(`{"conditions":"keep everything else"}`),
+	}); err != nil {
+		t.Fatalf("seed plan_revised: %v", err)
+	}
+	priv, _ := sf.issue(t, runID)
+
+	w := shipPlanRequest(t, s, runID, stageID, priv, sharedFileDecompositionBody(t), "")
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (schema-valid; only plan.Parse rejects it):\n%s", w.Code, w.Body.String())
+	}
+
+	got := map[string]int{}
+	for _, p := range auditPayloadsByCategory(t, au, categoryPlanAdvisorySweepSkipped) {
+		sweep, _ := p["sweep"].(string)
+		got[sweep]++
+		if p["skipped"] != "parse_error" {
+			t.Errorf("%s note skipped = %v, want parse_error", sweep, p["skipped"])
+		}
+		if e, _ := p["error"].(string); !strings.Contains(e, "scoped by multiple slices") {
+			t.Errorf("%s note error = %q, want the Parse failure", sweep, e)
+		}
+	}
+	want := map[string]int{
+		advisorySweepScopePrecheck:   1,
+		advisorySweepSurfaceSweep:    1,
+		advisorySweepTestSweep:       1,
+		advisorySweepScopeRegression: 1,
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("plan_advisory_sweep_skipped sweep tokens = %v, want exactly %v (every advisory sweep on the ship path)", got, want)
+	}
+	for _, cat := range []string{categoryPlanScopePrecheck, categoryPlanSurfaceSweep, categoryPlanTestSweep, categoryPlanScopeRegression} {
+		if n := countPlanAudit(au.appended, cat); n != 0 {
+			t.Errorf("%s rows = %d, want 0: a skipped sweep writes no row of its own category", cat, n)
+		}
+	}
+	failed := auditPayloadsByCategory(t, au, "plan_review_failed")
+	if len(failed) != 1 {
+		t.Fatalf("plan_review_failed rows = %d, want 1", len(failed))
+	}
+	if r, _ := failed[0]["reason"].(string); !strings.Contains(r, "scoped by multiple slices") {
+		t.Errorf("plan_review_failed reason = %q, want the shared-file Parse failure", r)
+	}
 }

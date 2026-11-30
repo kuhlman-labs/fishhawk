@@ -1,0 +1,13 @@
+id: scenario:issue-5392/split-only-over-cap-refused-unless-fits-or-overridden
+statement: An over-cap plan carrying only a split_proposal is refused at approval with 422 plan_violates_scope_cap UNLESS its effective scope (after any remove_scope_files trim) fits the cap, or the approval carries the documented --override-scope-cap. That override is honoured only when the scope's minimum physical changed-file count fits the cap, and the implement stage then re-checks the real diff against the run's cap. It is never refused with plan_decomposition_with_split_proposal.
+verify_hint: 'HTTP: POST /v0/stages/{plan_stage_id}/approvals on a split-only over-cap plan with {"decision":"approve"} returns 422 error.code = plan_violates_scope_cap; the same call with comment --override-scope-cap on a plan whose minimum physical file count fits the cap returns 200; GET /v0/runs/{run_id}/audit carries no plan_decomposition_with_split_proposal entry in either case. Decided in-repo by TestSubmitApproval_SplitProposalOnly_OverCap_RefusedByCapGate and ..._OverrideScopeCapApproves.'
+steps: 'No seeded fixture carries a split-only over-cap plan, and the approve route needs an operator token (401 live). Posture B: cd backend (sanctioned checkout) && go test ./internal/server/ -count=1 -run ''SplitProposalOnly_OverCap|SplitProposalOnly_UnderCap''.'
+assertions:
+    expected: 422 plan_violates_scope_cap unless the scope fits or a fitting --override-scope-cap is given, and never plan_decomposition_with_split_proposal
+    observed_at_record: TestSubmitApproval_SplitProposalOnly_OverCap_RefusedByCapGate (422 plan_violates_scope_cap), _OverrideScopeCapApproves (200) and _UnderCap_NotRefusedByExclusivityGate all PASS.
+origin:
+    issue: 5392
+    pr: 5733
+    run_id: 15ed2f4a-2aa4-443b-bb51-315d64afe55f
+    head_sha: 12fd787e1364ccbf9fbc911dc6f03867f926d3c6
+    recorded_at: 2026-11-29T16:47:34Z

@@ -204,6 +204,22 @@ func (s *Server) handleResumeSplitFiling(w http.ResponseWriter, r *http.Request)
 		s.splitFilingResumeNoSplit(w, r, runID, planStage, "no_split_proposal")
 		return
 	}
+	// #5392: a plan carrying BOTH a decomposition and a split_proposal is
+	// refused at upload and at every approval channel, so one reaching here was
+	// approved before that rule. Filing its phases would ride the very pairing
+	// the rule forbids, so refuse before the repo check, the hold claim and the
+	// attribution entry, recording nothing.
+	if src.plan.CarriesDecompositionAndSplit() {
+		s.writeError(w, r, http.StatusConflict, planDecompositionWithSplitProposalCode,
+			"the approved plan carries both a decomposition and a split_proposal, which are mutually exclusive (#5392); it predates that rule, so nothing is filed from it and nothing was recorded. Start a new run whose plan carries exactly one of the two",
+			map[string]any{
+				"run_id":            runID.String(),
+				"stage_id":          planStage.ID.String(),
+				"sub_plan_count":    len(src.plan.Decomposition.SubPlans),
+				"split_phase_count": len(src.plan.SplitProposal.Phases),
+			})
+		return
+	}
 	phaseCount := len(src.plan.SplitProposal.Phases)
 
 	// S5: the hook returns silently on both, so refuse loudly here.

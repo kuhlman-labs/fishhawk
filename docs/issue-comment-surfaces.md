@@ -677,8 +677,8 @@ Notes:
 - The typed-reply approval path (`+1` / `lgtm` per E17.4) does NOT post its
   own slash reply (`silent=true`) — the user's typed reply *is* the
   acknowledgment. The plan-on-issue comment edit covers the broadcast.
-- **The two cases where the slash-command reply surface deliberately posts
-  NOTHING at all**, both refusals on the typed-reply (`silent=true`) channel
+- **The three cases where the slash-command reply surface deliberately posts
+  NOTHING at all**, all refusals on the typed-reply (`silent=true`) channel
   before `Submit`, because a passer-by `+1` should not draw an unsolicited bot
   comment: (1) an over-cap approve comment (E67.24 / #2621; #2583 — the
   comment would become a binding approval condition, so it must not be
@@ -689,8 +689,16 @@ Notes:
   payload `reason:"comment_channel_refused"` with `cause` ∈
   `workflow_v2_gate` / `spec_unreadable` / `role_resolver_unconfigured` /
   `approvals_predicate_gate` / `role_resolution_failed` (plus `spec_major`
-  except on `spec_unreadable`).
-  The standing-in machine record for both is the `approval_comment_refused`
+  except on `spec_unreadable`); (3) the #5392 decomposition / split_proposal
+  exclusivity refusal of a plan-stage approve — the plan's newest
+  `standard_v1` artifact carries both a decomposition and a split_proposal,
+  or the check cannot verify the plan (fail-closed) — payload
+  `reason:"plan_exclusivity"` with `cause` ∈ `carries_both` /
+  `artifact_store_unconfigured` / `artifact_read_failed` /
+  `plan_artifact_undecodable` / `no_plan_artifact` (plus `sub_plan_count`
+  and `split_phase_count` on `carries_both`, which also appends a
+  `plan_decomposition_with_split_proposal` row with `channel:"issue_comment"`).
+  The standing-in machine record for all three is the `approval_comment_refused`
   audit category (`Server.writeApprovalCommentRefusedAudit`, also written on
   the non-silent slash variant with `silent:false`, which additionally posts
   the refusal reply) — so the drop is visible in the run record even though
@@ -1458,20 +1466,24 @@ Notes:
   (`status_template.go`), each marked by `notifyOperatorVisible` at its writer
   (the #3406 intent marker). They are not new comment surfaces of their own.
   - `partial_delivery_closing_reference_neutralized` is written by the ship-time
-    guard `server/partial_delivery_pr.go::neutralizePartialDeliveryClosingRef`,
-    called from `handleShipPullRequest` on every successful implement ship
-    (after the branch-lineage guard, outside the running-stage terminal drive).
-    When the run carries a triggering issue and its approved plan declares
-    `delivery: partial`, it re-reads the LIVE PR body and rewrites every active
-    closing reference to the issue (`Closes/Fixes/Resolves #N`, outside code
-    spans and fences, the #2570 `hasClosingReference` rules) to `Refs #N` via
-    `EditPullRequest`, appending the row ONLY after the edit succeeds. Payload
+    guard `server/partial_delivery_pr.go::reconcileShipIssueReference`, called
+    from `handleShipPullRequest` at three sites: every successful implement
+    ship (after the branch-lineage guard, outside the running-stage terminal
+    drive), the stage-retry re-entry arm after `settleClaimedUpload` succeeds,
+    and the final idempotent replay of an implement stage that is not failed.
+    When the run names a trigger issue (an `issue:N` TriggerRef first, else the
+    cached IssueContext), its plan declares `delivery: partial`, and the live
+    PR's `head.ref` is the run's server-derived branch, it re-reads the LIVE PR
+    body and rewrites every active closing reference to the issue
+    (`Closes/Fixes/Resolves #N`, outside code spans and fences, the #2570
+    `hasClosingReference` rules) to `Refs #N` via `EditPullRequest`, appending
+    the row ONLY after the edit succeeds. Payload
     `{issue_number, pr_number, rewritten}`; rendered as "Partial delivery:
     closing reference rewritten to `Refs #N`". Named residuals: a later fix-up
     push or operator PR-body edit that reintroduces `Closes #N` is not
     re-checked before merge, and the guard is GitHub-only (GitLab, or a run
     with no installation, is an INFO skip) while the merge-time comment still
-    posts there.
+    posts there. The full residual list is in the guard's file comment.
   - `partial_delivery_remaining_scope_posted` is written by the merge-time
     remaining-scope comment (the "Partial-delivery remaining scope" table row
     above) after the comment posts, and is that comment's dedup record. Rendered
@@ -1480,6 +1492,28 @@ Notes:
     guard and the unchecked later edit above): it states that the remaining
     scope was not delivered by the merged PR rather than asserting the issue
     stays open.
+- The ship-time issue-reference audit kinds (#5381) —
+  `issue_reference_appended` and `issue_reference_skipped` — are
+  **system-actor audit kinds that are NOT issue-comment surfaces**: they have no
+  Notifier method, are not in `activityCategories`, and their writer never calls
+  `notifyOperatorVisible`. Both are written by the same guard,
+  `server/partial_delivery_pr.go::reconcileShipIssueReference`, at the same
+  three call sites as the neutralized row above.
+  - `issue_reference_appended` `{issue_number, pr_number, reference}` records
+    that the guard appended `Closes #N` (`reference: closes`, a full or legacy
+    plan whose live body had no active closing reference) or `Refs #N`
+    (`reference: refs`, a partial plan whose body had no active `Refs #N`) to
+    the live PR body, written only after `EditPullRequest` succeeded.
+  - `issue_reference_skipped` `{issue_number, pr_number, reason[, cause]}`
+    records why nothing was appended: `plan_unreadable` (cause `repo_unset`,
+    `load_error`, `plan_artifact_missing`, `plan_undecodable` or `depth_cap`),
+    `pr_not_run_branch` (the PR's `head.ref` is not the run branch; no edit at
+    all), `unclosed_fence` (the appended line would sit inside an unclosed
+    trailing fence) or `append_not_allowed` (cause `trigger_scheduled`,
+    `trigger_on_demand`, `issue_context_fallback`, `run_not_live`,
+    `stage_not_live` or `pr_not_open`). It is de-duplicated on
+    (stage, reason, pr_number), so an identical replay or re-entry writes no
+    second row.
 - The PR-reopen revive audit kind (E83.49 / #4082) — `run_revived_on_reopen`
   — is a **user-actor audit kind with no dedicated Notifier method** that
   renders **data-drivenly** on the living-anchor / status-comment timeline
@@ -2107,10 +2141,12 @@ Notes:
   transition) and `merge_queue_yield_cleared` (the resolution) rows are
   DELIBERATELY not registered.
 
-- The merge-queue ejection, promote and withdraw-intent audit kinds
-  `merge_queue_ejected` (ADR-093 D4, E87.6 / #4297), `merge_queue_promoted`
-  (ADR-093 D7, same issue; forward-registered, its writer is the promote
-  verb) and `merge_queue_intent_withdrawn` (ADR-112 R3, E87.17 / #4685) are
+- The merge-queue ejection, promote, withdraw-intent and train-invalidation
+  audit kinds `merge_queue_ejected` (ADR-093 D4, E87.6 / #4297),
+  `merge_queue_promoted` (ADR-093 D7, same issue; forward-registered, its
+  writer is the promote verb), `merge_queue_intent_withdrawn` (ADR-112 R3,
+  E87.17 / #4685) and `merge_queue_candidate_invalidated` (ADR-150 D4 and D7,
+  E115.3 / #5646; forward-registered, its writer is #5648) are
   **INTERNAL, deliberately-not-a-surface** rows: no Notifier method, NOT in
   `activityCategories`, nothing in `issuecomment` renders or posts them.
   `merge_queue_ejected` (`server/merge_queue_eject.go`) is written ONCE per
@@ -2123,6 +2159,12 @@ Notes:
   appended INSIDE the withdraw-intent transaction when the operator settles a
   YIELDED entry `dropped` `intent_withdrawn`; its payload carries only this
   run's ids, intent and yield reason, never the untrusted `yield_detail`.
+  `merge_queue_candidate_invalidated` is appended once per invalidated
+  speculative-train candidate, on that candidate's own run chain, inside the
+  invalidating store transaction (mergequeue's `InvalidationHook`); its
+  payload names only that run's candidate, entry, position, creation train
+  revision and head plus the closed D4 cause, never the triggering run or
+  the C(k-1) / C(k) SHAs.
   Read them through `GET /v0/runs/{id}/audit`.
 
 - The operator per-run dispatch hold kinds `run_dispatch_hold_set` and

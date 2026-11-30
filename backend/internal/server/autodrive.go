@@ -97,7 +97,8 @@ type AutoDriveOutcome struct {
 	// DecisionStateDelegatedApprovalNoProgress; the #5477 route_fixup state
 	// DecisionStateServerCheckAwaitingHuman; the #5390 route_fixup state
 	// DecisionStateFixupNoChangesUnaddressed; the #5265 may_approve state
-	// DecisionStateArchitecturalDecisionAwaitingCaptain) and Action names the
+	// DecisionStateArchitecturalDecisionAwaitingCaptain; the #5392 may_approve
+	// states exclusivity_refused / exclusivity_unverifiable) and Action names the
 	// delegated verb whose arm surfaced it. Set with Acted=false and
 	// Paged=false. Introduced by the E48.41 / #2091 fix so an exhausted
 	// fix-up budget on the delegated route_fixup arm parks the operator with
@@ -244,6 +245,13 @@ func (s *Server) AutoDriveRunGate(ctx context.Context, runRow *run.Run, id Ident
 			// ruling for the captain, not a clean-dual-approval auto-approve.
 			// An unreadable plan artifact fails closed to the same decline.
 			if out, held := s.architecturalDecisionAutoDriveHold(ctx, gated); held {
+				return out, nil
+			}
+			// #5392: a plan carrying BOTH a decomposition and a split_proposal
+			// is refused on every approval channel, this one included, and an
+			// unverifiable plan fails closed to the same hand-off. No approval
+			// is submitted either way.
+			if out, held := s.planExclusivityAutoDriveHold(ctx, gated); held {
 				return out, nil
 			}
 			result, aerr := s.approveStageAs(ctx, id, approveActionParams{
@@ -528,6 +536,82 @@ func (s *Server) architecturalDecisionAutoDriveHold(ctx context.Context, stage *
 	default:
 		return AutoDriveOutcome{}, false
 	}
+}
+
+// The auto-drive decision states of the #5392 exclusivity hold
+// (planExclusivityAutoDriveHold), handed back on the may_approve arm.
+//
+// NEITHER may start with "plan_" (#5392 PP4): the drive verb's decision-action
+// mapper (backend/internal/mcpserver/drive_run.go driveDecisionActions, the
+// strings.HasPrefix(state, "plan_") arm at ~:2179) turns any plan_-prefixed
+// state into a fishhawk_approve_plan suggestion, which would tell the operator
+// to approve the very plan this hold refused. Both fall through to that
+// mapper's default arm (fishhawk_get_run_status).
+//
+// Placement deviation (#5392 QQ9): these belong beside the shared
+// operatorrole.DecisionState* constants (backend/internal/operatorrole/
+// operatorrole.go), which the driver side can import. They live here because
+// the #5392 change was already at its 45-file scope cap, so operatorrole.go
+// could not be added; the move to operatorrole is an operator follow-up.
+const (
+	// autoDriveDecisionStateExclusivityRefused: the gated plan carries both a
+	// decomposition and a split_proposal. There is no override; the remedy is
+	// to reject the plan and re-plan with exactly one of the two.
+	autoDriveDecisionStateExclusivityRefused = "exclusivity_refused"
+	// autoDriveDecisionStateExclusivityUnverifiable: the exclusivity check
+	// could not read or decode the gated plan, so it fails closed.
+	autoDriveDecisionStateExclusivityUnverifiable = "exclusivity_unverifiable"
+)
+
+// planExclusivityAutoDriveHold declines a delegated approve of a PLAN gate that
+// the #5392 exclusivity classifier (planDecompositionSplitExclusivity, shared
+// with the HTTP approve route, the issue-comment channel and the split-filing
+// resume verb) refuses. A plan carrying both a decomposition and a
+// split_proposal returns decision_required exclusivity_refused; a plan the
+// classifier cannot verify (no artifact store, a list error, an undecodable
+// plan, no plan artifact on an agent-executed stage) returns decision_required
+// exclusivity_unverifiable. Action is approve in both cases.
+//
+// It submits nothing and appends nothing: no approval row, no
+// approval_submitted, and no plan_decomposition_with_split_proposal row, so a
+// polling driver does not append a duplicate on each pass. It WARN-logs the
+// run, stage and state on every refusal (#5392 QQ8), because the HTTP
+// auto-drive route (handleAutoDrive) appends no run_auto_driven attribution
+// row for a non-acting outcome and the campaign driver's decision row is the
+// only other record. held=false (the arm proceeds) when the classifier passes,
+// including for a non-plan gate.
+//
+// The Note never echoes plan content: it reaches the operator agent through
+// fishhawk_drive_run, where planner text is an injection surface.
+func (s *Server) planExclusivityAutoDriveHold(ctx context.Context, stage *run.Stage) (AutoDriveOutcome, bool) {
+	v := s.planDecompositionSplitExclusivity(ctx, stage)
+	if !v.refused {
+		return AutoDriveOutcome{}, false
+	}
+	state := autoDriveDecisionStateExclusivityUnverifiable
+	note := "the decomposition / split_proposal exclusivity check (#5392) could not verify the gated plan (" + v.reason +
+		", fail-closed); no delegated approval was submitted. Ship or repair the plan artifact, then decide the gate"
+	if v.carriesBoth() {
+		state = autoDriveDecisionStateExclusivityRefused
+		note = "the gated plan carries both a decomposition and a split_proposal, which are mutually exclusive (#5392); " +
+			"there is no override and no delegated approval was submitted. Reject the plan and re-plan with exactly one of the two"
+	}
+	attrs := []slog.Attr{
+		slog.String("run_id", stage.RunID.String()),
+		slog.String("stage_id", stage.ID.String()),
+		slog.String("decision_state", state),
+		slog.String("reason", v.reason),
+	}
+	if v.err != nil {
+		attrs = append(attrs, slog.String("error", v.err.Error()))
+	}
+	s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "auto-drive: plan exclusivity check refused the delegated approve", attrs...)
+	return AutoDriveOutcome{
+		DecisionRequired: true,
+		DecisionState:    state,
+		Action:           delegation.ActionApprove,
+		Note:             note,
+	}, true
 }
 
 // architecturalHold classifies a gated stage for the delegated-approval

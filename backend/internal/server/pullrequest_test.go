@@ -4596,6 +4596,39 @@ func wireGoldenOrdinaryBytes(t *testing.T) []byte {
 	return b
 }
 
+// TestShipPullRequest_OrdinaryGoldenAppendsClosingReference is the #5381
+// CROSS-BOUNDARY test: the runner's real ordinary wire golden (the handoff_absent
+// stub body openPRAndShipArtifact emits) ships through the real handler against a
+// GitHub stub serving the golden's own body and the run's derived head ref, and
+// the live body is PATCHed to end with `Closes #7`, recorded by one appended row.
+func TestShipPullRequest_OrdinaryGoldenAppendsClosingReference(t *testing.T) {
+	golden := wireGoldenOrdinaryBytes(t)
+	var fields struct {
+		Body string `json:"body"`
+	}
+	if err := json.Unmarshal(golden, &fields); err != nil {
+		t.Fatalf("decode golden: %v", err)
+	}
+	if !strings.Contains(fields.Body, "Fishhawk may append the trigger issue's reference when the PR ships") {
+		t.Errorf("ordinary golden body lacks the runner's conditional ship-time append claim:\n%s", fields.Body)
+	}
+	if strings.Contains(fields.Body, "will not auto-close the trigger issue") {
+		t.Errorf("ordinary golden body still carries the retired claim:\n%s", fields.Body)
+	}
+	if hasClosingReference(fields.Body, 7) {
+		t.Fatalf("fixture guard: the golden body already closes #7; the append is not exercised")
+	}
+	f := newPartialDeliveryFixture(t, plan.DeliveryFull, fields.Body)
+	if code := f.shipBytes(t, golden); code != http.StatusCreated {
+		t.Fatalf("ordinary golden ship = %d, want 201", code)
+	}
+	_, patched, body := f.github()
+	if !patched || !strings.HasPrefix(body, fields.Body) || !strings.HasSuffix(body, "Closes #7\n") {
+		t.Fatalf("live body must keep the golden body byte-for-byte and end with `Closes #7` (patched=%v):\n%s", patched, body)
+	}
+	f.assertGuardRows(t, shipReferenceAppendedCloses, 0)
+}
+
 // TestShipPullRequest_OrdinaryGoldenCarriesFallbackReason is the BACKEND half of
 // the ordinary-path seam (#3012): the exact bytes the runner ships when the
 // agent composed no PR body MUST decode through the real DisallowUnknownFields +
@@ -9318,10 +9351,18 @@ func (c *closeRecorder) reportedHeadAdmittingServer(t *testing.T) *httptest.Serv
 	c.setReportedHeadTip(prSeamHead)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /repos/{owner}/{repo}/pulls/{number}", func(w http.ResponseWriter, _ *http.Request) {
+		// The default head ref is not a derived run branch, so the #5381 ship-time
+		// guard reads the PR and never edits it unless a test sets the ref.
+		c.mu.Lock()
+		ref, body := c.headRef, c.prBody
+		c.mu.Unlock()
+		if ref == "" {
+			ref = "fishhawk/run/stage"
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"number": 42, "node_id": "PR_seam", "state": "open",
-			"head": map[string]string{"sha": prSeamHead, "ref": "fishhawk/run/stage"},
+			"number": 42, "node_id": "PR_seam", "state": "open", "body": body,
+			"head": map[string]string{"sha": prSeamHead, "ref": ref},
 		})
 	})
 	mux.HandleFunc("GET /repos/{owner}/{repo}/git/ref/heads/{branch...}", func(w http.ResponseWriter, _ *http.Request) {

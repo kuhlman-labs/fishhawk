@@ -222,7 +222,7 @@ type wstFixture struct {
 	sar   *fakeScopeAmendmentRepo
 }
 
-func newWatchFixture(t *testing.T) *wstFixture {
+func newWatchStatusFixture(t *testing.T) *wstFixture {
 	t.Helper()
 	prev := watchStatusNow
 	watchStatusNow = func() time.Time { return wsNow }
@@ -378,7 +378,7 @@ func wstItems(c map[string]any) []map[string]any {
 // same fixture: it settles the item, releases the hold and records
 // campaign_dependencies_refreshed, so the no-write result is not vacuous.
 func TestWatchStatus_WritesNothing(t *testing.T) {
-	f := newWatchFixture(t)
+	f := newWatchStatusFixture(t)
 	f.cfg.CampaignDependencyRefresh = true
 	res := &appendResolver{name: workmgmt.Default().Provider, deps: map[int][]int{11: {12}}, autonomy: map[int]string{}, satisfied: map[int]bool{}}
 	if prev, err := workmgmt.Get(res.name); err == nil {
@@ -448,7 +448,7 @@ func TestWatchStatus_WritesNothing(t *testing.T) {
 // every row for an empty AccountID, so only watchRowVisible keeps account A's
 // rows out of an untenanted caller's body.
 func TestWatchStatus_UntenantedCallerSeesNoTenantedRows(t *testing.T) {
-	f := newWatchFixture(t)
+	f := newWatchStatusFixture(t)
 	mine, mineImpl := f.run("", false)
 	foreign, foreignImpl := f.run(wstAcctA, false)
 	// A foreign child of a visible run (K1).
@@ -519,7 +519,7 @@ func TestWatchStatus_UntenantedCallerSeesNoTenantedRows(t *testing.T) {
 // repository fails closed and names repository_visibility read_failed.
 func TestWatchStatus_CrossRepoRunRepositoryVisibility(t *testing.T) {
 	const deniedRepo, visibleRepo, brokenRepo = "acme/denied", "acme/visible", "acme/broken"
-	f := newWatchFixture(t)
+	f := newWatchStatusFixture(t)
 	f.cfg.RepoVisibility = &wstRepoVisibility{
 		visible: map[string]bool{wstRepo: true, visibleRepo: true},
 		err:     map[string]error{brokenRepo: errors.New("mirror store down")},
@@ -596,7 +596,7 @@ func TestWatchStatus_CrossRepoRunRepositoryVisibility(t *testing.T) {
 // mirror denies every repository gets 403 repo_forbidden on the requested
 // repository, before any section is composed.
 func TestWatchStatus_RepoVisibilityRefuses(t *testing.T) {
-	f := newWatchFixture(t)
+	f := newWatchStatusFixture(t)
 	f.cfg.RepoVisibility = &wstRepoVisibility{}
 	r, _ := f.run(wstAcctA, false)
 	caller := Identity{Subject: "github:alice", UserID: "00000000-0000-0000-0000-0000000000a1",
@@ -612,7 +612,7 @@ func TestWatchStatus_RepoVisibilityRefuses(t *testing.T) {
 // fill it for an untenanted caller and crowd out the caller's older rows. The
 // truncated flags still report it, and no foreign row reaches the body.
 func TestWatchStatus_TruncatedWhenForeignRowsFillBound(t *testing.T) {
-	f := newWatchFixture(t)
+	f := newWatchStatusFixture(t)
 	own := seedRun(f.runs.fakeRepo, wstRepo, "feature_change", run.StateRunning, wsNow.Add(-48*time.Hour))
 	ownCampaign := f.campaign("", campaign.StateRunning)
 	ownCampaign.CreatedAt = wsNow.Add(-48 * time.Hour)
@@ -652,7 +652,7 @@ func TestWatchStatus_TruncatedWhenForeignRowsFillBound(t *testing.T) {
 func TestWatchStatus_DegradedReadsOmitSections(t *testing.T) {
 	t.Run("run stage read fails", func(t *testing.T) {
 		for _, fail := range []bool{false, true} {
-			f := newWatchFixture(t)
+			f := newWatchStatusFixture(t)
 			strand, _ := f.run("", true)
 			broken, _ := f.run("", false)
 			if fail {
@@ -679,7 +679,7 @@ func TestWatchStatus_DegradedReadsOmitSections(t *testing.T) {
 	})
 	t.Run("base view read fails", func(t *testing.T) {
 		for _, fail := range []bool{false, true} {
-			f := newWatchFixture(t)
+			f := newWatchStatusFixture(t)
 			mainBase := mergequeue.Base{Repo: wstRepo, BaseRef: "main"}
 			release := mergequeue.Base{Repo: wstRepo, BaseRef: "release"}
 			f.queue.bases = []mergequeue.Base{mainBase, release}
@@ -707,7 +707,7 @@ func TestWatchStatus_DegradedReadsOmitSections(t *testing.T) {
 // repository-scoped, so a slot's group can carry another repository's run;
 // only the redactor keeps its ids out.
 func TestWatchStatus_ForeignHolderIDsAbsent(t *testing.T) {
-	f := newWatchFixture(t)
+	f := newWatchStatusFixture(t)
 	mine, impl := f.run("", false)
 	otherRepo, otherAcct := uuid.New(), uuid.New()
 	otherRepoStage, otherAcctStage := uuid.New(), uuid.New()
@@ -751,7 +751,7 @@ func TestWatchStatus_ReadFailureNeverStrands(t *testing.T) {
 	}
 	for _, arm := range arms {
 		t.Run(arm.name, func(t *testing.T) {
-			f := newWatchFixture(t)
+			f := newWatchStatusFixture(t)
 			r, _ := f.run("", true)
 			head, _ := f.run("", false)
 			f.queue.bases = []mergequeue.Base{{Repo: wstRepo, BaseRef: "main"}}
@@ -774,7 +774,7 @@ func TestWatchStatus_ReadFailureNeverStrands(t *testing.T) {
 		})
 	}
 	// Control: with every input healthy the same fixture strands the stage.
-	f := newWatchFixture(t)
+	f := newWatchStatusFixture(t)
 	r, _ := f.run("", true)
 	_, m := f.body(wstIdentity(""))
 	st, _ := m["stranded_stages"].([]any)
@@ -787,7 +787,7 @@ func TestWatchStatus_ReadFailureNeverStrands(t *testing.T) {
 // gate and a PAUSED item whose run is at a plan gate both report plan_gate,
 // whatever the awaiting block says; a dispatch hold suppresses it.
 func TestWatchStatus_PlainPlanGateShowsAwaiting(t *testing.T) {
-	f := newWatchFixture(t)
+	f := newWatchStatusFixture(t)
 	runningRun, runningPlan := f.planGateRun("")
 	pausedRun, pausedPlan := f.planGateRun("")
 	heldRun, _ := f.planGateRun("")
@@ -813,7 +813,7 @@ func TestWatchStatus_PlainPlanGateShowsAwaiting(t *testing.T) {
 // TestWatchStatus_RunningItemNilAwaitingIsUnavailable: a running item whose
 // linked run's stage read fails names campaign_item_awaiting not_derived.
 func TestWatchStatus_RunningItemNilAwaitingIsUnavailable(t *testing.T) {
-	f := newWatchFixture(t)
+	f := newWatchStatusFixture(t)
 	r, _ := f.run("", false)
 	item := &campaign.Item{IssueRef: "issue:40", State: campaign.ItemStateRunning, RunID: &r.ID}
 	c := f.campaign("", campaign.StateRunning, item)
@@ -831,7 +831,7 @@ func TestWatchStatus_RunningItemNilAwaitingIsUnavailable(t *testing.T) {
 // dispatch_hold. None renders as empty.
 func TestWatchStatus_CampaignFailureSources(t *testing.T) {
 	t.Run("account lookup error drops the campaign", func(t *testing.T) {
-		f := newWatchFixture(t)
+		f := newWatchStatusFixture(t)
 		c := f.campaign("", campaign.StateRunning)
 		f.camps.accountErr[c.ID] = errors.New("lookup failed")
 		raw, m := f.body(wstIdentity(""))
@@ -840,7 +840,7 @@ func TestWatchStatus_CampaignFailureSources(t *testing.T) {
 		}
 	})
 	t.Run("item read error", func(t *testing.T) {
-		f := newWatchFixture(t)
+		f := newWatchStatusFixture(t)
 		f.campaign("", campaign.StateRunning, &campaign.Item{IssueRef: "issue:50", State: campaign.ItemStatePending})
 		f.camps.itemsErr = errors.New("items failed")
 		_, m := f.body(wstIdentity(""))
@@ -850,7 +850,7 @@ func TestWatchStatus_CampaignFailureSources(t *testing.T) {
 		}
 	})
 	t.Run("hotfix hold read error", func(t *testing.T) {
-		f := newWatchFixture(t)
+		f := newWatchStatusFixture(t)
 		f.campaign("", campaign.StateRunning)
 		f.camps.holdErr = errors.New("hold failed")
 		_, m := f.body(wstIdentity(""))
@@ -862,7 +862,7 @@ func TestWatchStatus_CampaignFailureSources(t *testing.T) {
 
 // TestWatchStatus_RequiresReadRunsAndReadAudit: each scope is required.
 func TestWatchStatus_RequiresReadRunsAndReadAudit(t *testing.T) {
-	f := newWatchFixture(t)
+	f := newWatchStatusFixture(t)
 	for _, tc := range []struct {
 		scopes []string
 		want   int
@@ -886,7 +886,7 @@ func TestWatchStatus_RequiresReadRunsAndReadAudit(t *testing.T) {
 // holds both scopes, so only the subject checks refuse; the mux arm shows the
 // route allow-list refusing the dispatcher first.
 func TestWatchStatus_RefusesRunBoundHostDispatcherAndSeat(t *testing.T) {
-	f := newWatchFixture(t)
+	f := newWatchStatusFixture(t)
 	for _, tc := range []struct{ subject, code string }{
 		{"mcp:run:" + uuid.NewString(), "run_token_forbidden"},
 		{hdSubject, "watch_status_subject_forbidden"},
@@ -919,7 +919,7 @@ func TestWatchStatus_RefusesRunBoundHostDispatcherAndSeat(t *testing.T) {
 // TestWatchStatus_ComposesSections (K10): every section is populated from
 // seeded state.
 func TestWatchStatus_ComposesSections(t *testing.T) {
-	f := newWatchFixture(t)
+	f := newWatchStatusFixture(t)
 	strandRun, _ := f.run("", true)
 	blockedRun, _ := f.run(wstAcctB, true)
 	heldRun, heldImpl := f.run("", false)
@@ -988,7 +988,7 @@ func TestWatchStatus_ComposesSections(t *testing.T) {
 // entry, head of line and ejection whose run is foreign, are absent from the
 // WHOLE body; a run read error names merge_queue unavailable.
 func TestWatchStatusMapping_MergeQueue(t *testing.T) {
-	f := newWatchFixture(t)
+	f := newWatchStatusFixture(t)
 	mine, _ := f.run("", false)
 	foreign, _ := f.run(wstAcctA, false)
 	unreadable := uuid.New()
@@ -1034,7 +1034,7 @@ func TestWatchStatusMapping_MergeQueue(t *testing.T) {
 // repository, its pending amendment, its dispatch hold and its heartbeat row
 // are absent for a tenanted caller.
 func TestWatchStatusMapping_RunsAndAmendments(t *testing.T) {
-	f := newWatchFixture(t)
+	f := newWatchStatusFixture(t)
 	mine, _ := f.run(wstAcctB, false)
 	foreign, foreignImpl := f.run(wstAcctA, false)
 	f.amendment(foreign.ID, foreignImpl.ID, "secret/a.go", "foreign")

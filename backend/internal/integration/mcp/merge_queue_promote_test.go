@@ -162,3 +162,103 @@ func TestE2E_PromoteMergeQueueEntry(t *testing.T) {
 		t.Errorf("payload actor = %v, want the operator subject", payload["actor"])
 	}
 }
+
+// TestE2E_PromoteMergeQueueEntryBehindBusyHeldHead is the ADR-150 D4
+// cross-boundary pin (#5646, approval condition 5): A, B and C are held, and
+// A, the held position 1, holds a SQL-seeded speculative-train candidate.
+// Promoting C through the REAL fishhawk-mcp binary and the promote route
+// places it DIRECTLY BEHIND A (3 -> 2), never displacing A, whose order_key
+// stays NULL and whose candidate stays building; the queue read lists A, C,
+// B. The promote pumps the base detached, so A may be admitted live by the
+// time of the read: the read asserts order and promoted flags, not
+// positions.
+func TestE2E_PromoteMergeQueueEntryBehindBusyHeldHead(t *testing.T) {
+	t.Parallel()
+	fx := newFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	store := mergequeue.NewPostgresStore(fx.pool)
+	srv := server.New(server.Config{
+		Addr:         "127.0.0.1:0",
+		RunRepo:      fx.runRepo,
+		AuditRepo:    audit.NewPostgresRepository(fx.pool),
+		APITokenRepo: fx.apitokenRepo,
+		MergeQueue:   store,
+	})
+	httpSrv := httptest.NewServer(srv.Handler())
+	t.Cleanup(httpSrv.Close)
+
+	const repo, base = "x/promote-train", "main"
+	requiresCharter := false
+	runs := make([]*runpkg.Run, 0, 3)
+	for _, head := range []string{"a0", "b0", "c0"} {
+		r, err := fx.runRepo.CreateRun(ctx, runpkg.CreateRunParams{
+			Repo: repo, WorkflowID: "feature_change", WorkflowSHA: "deadbeef", TriggerSource: runpkg.TriggerCLI,
+			RequiresCharter: &requiresCharter,
+		})
+		if err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+		if _, err := fx.pool.Exec(ctx, `UPDATE runs SET state = 'running' WHERE id = $1`, r.ID); err != nil {
+			t.Fatalf("set running: %v", err)
+		}
+		if _, err := store.Enqueue(ctx, mergequeue.EnqueueRequest{RunID: r.ID, BaseRef: base, HeadSHA: head}); err != nil {
+			t.Fatalf("Enqueue %s: %v", head, err)
+		}
+		runs = append(runs, r)
+	}
+	a, b, c := runs[0], runs[1], runs[2]
+	// By construction: the base's train row and A's building candidate at
+	// position 1 on the base tip.
+	var candA string
+	if err := fx.pool.QueryRow(ctx, `WITH e AS (
+  SELECT e.id, e.run_id, e.repo, e.base_ref, e.anchored_head_sha, e.admission_epoch, r.account_id
+  FROM merge_candidate_queue_entries e JOIN runs r ON r.id = e.run_id WHERE e.run_id = $1 AND e.state = 'held'),
+t AS (INSERT INTO merge_queue_trains (account_id, repo, base_ref) SELECT account_id, repo, base_ref FROM e RETURNING id)
+INSERT INTO merge_queue_candidates (account_id, train_id, entry_id, run_id, position, train_revision, admission_epoch,
+  predecessor_sha, predecessor_tree_sha, head_sha, verify_config)
+SELECT e.account_id, t.id, e.id, e.run_id, 1, 0, e.admission_epoch, 'base-tip', 'base-tree', e.anchored_head_sha, 'scripts/test verify'
+FROM e, t RETURNING id::text`, a.ID).Scan(&candA); err != nil {
+		t.Fatalf("seed A's candidate: %v", err)
+	}
+
+	session := connectMCPClient(t, ctx, fx.mcpBinary, fx.operatorTok, httpSrv.URL)
+	var out struct {
+		Result struct {
+			Promoted      bool   `json:"promoted"`
+			OldPosition   int    `json:"old_position"`
+			NewPosition   int    `json:"new_position"`
+			AuditSequence *int64 `json:"audit_sequence"`
+		} `json:"result"`
+	}
+	raw := mqeCall(t, ctx, session, "fishhawk_promote_merge_queue_entry", map[string]any{"run_id": c.ID.String(), "reason": "C unblocks B"}, &out)
+	if r := out.Result; !r.Promoted || r.OldPosition != 3 || r.NewPosition != 2 || r.AuditSequence == nil {
+		t.Fatalf("promote result = %+v, want C promoted 3 -> 2 directly behind A\nraw: %s", r, raw)
+	}
+
+	var q struct {
+		Bases []struct {
+			Entries []struct {
+				RunID    string `json:"run_id"`
+				Promoted bool   `json:"promoted"`
+			} `json:"entries"`
+		} `json:"bases"`
+	}
+	raw = mqeCall(t, ctx, session, "fishhawk_get_merge_queue", map[string]any{"repo": repo, "base_ref": base}, &q)
+	if len(q.Bases) != 1 || len(q.Bases[0].Entries) != 3 {
+		t.Fatalf("fishhawk_get_merge_queue = %+v, want one base with three entries\nraw: %s", q, raw)
+	}
+	for i, w := range []struct {
+		id       string
+		promoted bool
+	}{{a.ID.String(), false}, {c.ID.String(), true}, {b.ID.String(), false}} {
+		if e := q.Bases[0].Entries[i]; e.RunID != w.id || e.Promoted != w.promoted {
+			t.Errorf("entry %d = %+v, want run %s promoted %v (order A, C, B; A's order key never written)\nraw: %s", i, e, w.id, w.promoted, raw)
+		}
+	}
+	var candState string
+	if err := fx.pool.QueryRow(ctx, `SELECT state FROM merge_queue_candidates WHERE id = $1`, candA).Scan(&candState); err != nil || candState != "building" {
+		t.Fatalf("A's candidate = %q, %v; want it still building (A is never displaced)", candState, err)
+	}
+}

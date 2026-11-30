@@ -59,6 +59,9 @@ func channelServer(rr run.Repository, base *orchestratorRepo, resolver *role.Res
 		AuditRepo:    au,
 		Orchestrator: &orchestrator.Orchestrator{Runs: base},
 		ExternalURL:  "https://app.fishhawk.example.com",
+		// #5392: the exclusivity refusal fails closed on an unreadable plan,
+		// so an artifact-less plan stage reads back the synthesized one.
+		ArtifactRepo: newGatedPlanArtifactRepo(base.GetStage),
 	}
 	if resolver != nil {
 		cfg.RoleResolver = resolver

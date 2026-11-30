@@ -9730,3 +9730,569 @@ func TestMigrate_0121_HostDispatcherHeartbeats_Constraints(t *testing.T) {
 		t.Errorf("host_dispatcher_heartbeats after rolling back 0121: count %d (%v), want dropped", n, err)
 	}
 }
+
+// TestMigrate_0122_MergeQueueTrain_Constraints pins 0122 (#5646, ADR-150 D2,
+// D4, D6, D7). Every CHECK names its constraint; the COALESCE keys make two
+// untenanted trains on one (repo, base) and two untenanted verdicts on one
+// three-part key collide on their key index while the same key under two
+// accounts inserts twice (and the verdict key is inferable by ON CONFLICT);
+// the partial uniques allow one LIVE candidate per entry and one UNRESOLVED
+// reservation per train while terminal rows coexist; all four tables are
+// under ENABLE + FORCE row-level security with 0121's predicates; deleting a
+// run is never blocked by its train rows; and rolling 0122 back drops the four
+// tables and both entry columns while a 0101 entry row survives.
+func TestMigrate_0122_MergeQueueTrain_Constraints(t *testing.T) {
+	t.Parallel()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp: %v", err)
+	}
+	pool, err := postgres.Connect(context.Background(), url)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer pool.Close()
+	ctx := context.Background()
+
+	seedRun := func() uuid.UUID {
+		t.Helper()
+		var id uuid.UUID
+		if err := pool.QueryRow(ctx, `INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, state)
+VALUES (gen_random_uuid(), 'o/r', 'w', 'sha', 'cli', 'running') RETURNING id`).Scan(&id); err != nil {
+			t.Fatalf("seed run: %v", err)
+		}
+		return id
+	}
+	seedEntry := func(run uuid.UUID) uuid.UUID {
+		t.Helper()
+		var id uuid.UUID
+		if err := pool.QueryRow(ctx, `INSERT INTO merge_candidate_queue_entries (run_id, repo, base_ref, state, anchored_head_sha)
+VALUES ($1, 'o/r', 'main', 'held', 'h1') RETURNING id`, run).Scan(&id); err != nil {
+			t.Fatalf("seed entry: %v", err)
+		}
+		return id
+	}
+	doomedRun, survivorRun := seedRun(), seedRun()
+	doomedEntry, survivorEntry := seedEntry(doomedRun), seedEntry(survivorRun)
+
+	var pgErr *pgconn.PgError
+	violates := func(arm, wantConstraint, sql string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql, args...); !errors.As(err, &pgErr) || pgErr.ConstraintName != wantConstraint {
+			t.Errorf("%s: err = %v, want a %s violation", arm, err, wantConstraint)
+		}
+	}
+	mustInsertID := func(arm, sql string, args ...any) uuid.UUID {
+		t.Helper()
+		var id uuid.UUID
+		if err := pool.QueryRow(ctx, sql+` RETURNING id`, args...).Scan(&id); err != nil {
+			t.Fatalf("%s: %v", arm, err)
+		}
+		return id
+	}
+
+	// The entry columns.
+	violates("empty train_barrier", "merge_candidate_queue_entries_train_barrier_check",
+		`UPDATE merge_candidate_queue_entries SET train_barrier = '' WHERE id = $1`, survivorEntry)
+	if _, err := pool.Exec(ctx, `UPDATE merge_candidate_queue_entries SET train_barrier = 'no_verify_command', train_conflict_at = now() WHERE id = $1`, survivorEntry); err != nil {
+		t.Errorf("set a barrier and a conflict hold: %v", err)
+	}
+
+	// merge_queue_trains.
+	const trainCols = `INSERT INTO merge_queue_trains (account_id, repo, base_ref, revision, stopped, stopped_at, stop_reason, resumed_at, resumed_by, capability_outcome, capability_recorded_at)`
+	for _, c := range []struct {
+		arm, want string
+		sql       string
+	}{
+		{"empty repo", "merge_queue_trains_repo_check", trainCols + ` VALUES (NULL, '', 'x', 0, false, NULL, NULL, NULL, NULL, NULL, NULL)`},
+		{"empty base_ref", "merge_queue_trains_base_ref_check", trainCols + ` VALUES (NULL, 'o/r', '', 0, false, NULL, NULL, NULL, NULL, NULL, NULL)`},
+		{"negative revision", "merge_queue_trains_revision_check", trainCols + ` VALUES (NULL, 'o/r', 'x', -1, false, NULL, NULL, NULL, NULL, NULL, NULL)`},
+		{"stopped without stopped_at", "merge_queue_trains_stop_check", trainCols + ` VALUES (NULL, 'o/r', 'x', 0, true, NULL, 'r', NULL, NULL, NULL, NULL)`},
+		{"stopped with empty reason", "merge_queue_trains_stop_check", trainCols + ` VALUES (NULL, 'o/r', 'x', 0, true, now(), '', NULL, NULL, NULL, NULL)`},
+		{"stopped with no reason", "merge_queue_trains_stop_check", trainCols + ` VALUES (NULL, 'o/r', 'x', 0, true, now(), NULL, NULL, NULL, NULL, NULL)`},
+		{"resumed_at without resumed_by", "merge_queue_trains_resume_check", trainCols + ` VALUES (NULL, 'o/r', 'x', 0, false, NULL, NULL, now(), NULL, NULL, NULL)`},
+		{"resumed_by without resumed_at", "merge_queue_trains_resume_check", trainCols + ` VALUES (NULL, 'o/r', 'x', 0, false, NULL, NULL, NULL, 'op', NULL, NULL)`},
+		{"empty resumed_by", "merge_queue_trains_resume_check", trainCols + ` VALUES (NULL, 'o/r', 'x', 0, false, NULL, NULL, now(), '', NULL, NULL)`},
+		{"outcome without stamp", "merge_queue_trains_capability_check", trainCols + ` VALUES (NULL, 'o/r', 'x', 0, false, NULL, NULL, NULL, NULL, 'present', NULL)`},
+		{"stamp without outcome", "merge_queue_trains_capability_check", trainCols + ` VALUES (NULL, 'o/r', 'x', 0, false, NULL, NULL, NULL, NULL, NULL, now())`},
+		{"unknown outcome", "merge_queue_trains_capability_check", trainCols + ` VALUES (NULL, 'o/r', 'x', 0, false, NULL, NULL, NULL, NULL, 'maybe', now())`},
+	} {
+		violates("train "+c.arm, c.want, c.sql)
+	}
+	// A resumed train retains its stop history (stopped=false, stop columns set).
+	mustInsertID("resumed train with retained stop history",
+		trainCols+` VALUES (NULL, 'o/r', 'resumed', 3, false, now(), 'merge_conflict', now(), 'op', 'absent', now())`)
+	const insertTrain = `INSERT INTO merge_queue_trains (account_id, repo, base_ref) VALUES ($1, 'o/r', 'main')`
+	train := mustInsertID("untenanted train", insertTrain, nil)
+	violates("second untenanted train on one base", "merge_queue_trains_key_idx", insertTrain, nil)
+	acctX, acctY := uuid.New(), uuid.New()
+	mustInsertID("train under account X", insertTrain, acctX)
+	mustInsertID("train under account Y (the key is per account)", insertTrain, acctY)
+	violates("second train under account X", "merge_queue_trains_key_idx", insertTrain, acctX)
+
+	// merge_queue_candidates. Each CHECK arm targets survivorEntry, which holds
+	// no live candidate, so the live-entry index cannot fire first.
+	const candCols = `INSERT INTO merge_queue_candidates (train_id, entry_id, run_id, position, train_revision, admission_epoch,
+ predecessor_candidate_id, predecessor_sha, predecessor_tree_sha, head_sha, candidate_sha, candidate_tree_sha, verify_config,
+ state, invalidation_cause, invalidated_at)`
+	type cand struct {
+		position                int
+		rev, epoch              int64
+		pred                    *uuid.UUID
+		predSHA, predTree, head string
+		candSHA, candTree       *string
+		verifyConfig, state     string
+		cause                   *string
+		invalidated             bool
+	}
+	insertCand := func(entry, run uuid.UUID, c cand) (uuid.UUID, error) {
+		var at *time.Time
+		if c.invalidated {
+			now := time.Now()
+			at = &now
+		}
+		var id uuid.UUID
+		err := pool.QueryRow(ctx, candCols+` VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id`,
+			train, entry, run, c.position, c.rev, c.epoch, c.pred, c.predSHA, c.predTree, c.head,
+			c.candSHA, c.candTree, c.verifyConfig, c.state, c.cause, at).Scan(&id)
+		return id, err
+	}
+	str := func(s string) *string { return &s }
+	valid := func() cand {
+		return cand{position: 1, predSHA: "b", predTree: "bt", head: "h1", verifyConfig: "vc", state: "building"}
+	}
+	someID := uuid.New()
+	for _, c := range []struct {
+		arm, want string
+		mut       func(*cand)
+	}{
+		{"position 0", "merge_queue_candidates_position_check", func(c *cand) { c.position = 0; c.pred = &someID }},
+		{"position 9", "merge_queue_candidates_position_check", func(c *cand) { c.position = 9; c.pred = &someID }},
+		{"negative train_revision", "merge_queue_candidates_train_revision_check", func(c *cand) { c.rev = -1 }},
+		{"negative admission_epoch", "merge_queue_candidates_admission_epoch_check", func(c *cand) { c.epoch = -1 }},
+		{"position 1 with a predecessor", "merge_queue_candidates_predecessor_check", func(c *cand) { c.pred = &someID }},
+		{"position 2 without a predecessor", "merge_queue_candidates_predecessor_check", func(c *cand) { c.position = 2 }},
+		{"empty predecessor_sha", "merge_queue_candidates_predecessor_sha_check", func(c *cand) { c.predSHA = "" }},
+		{"empty predecessor_tree_sha", "merge_queue_candidates_predecessor_tree_check", func(c *cand) { c.predTree = "" }},
+		{"empty head_sha", "merge_queue_candidates_head_check", func(c *cand) { c.head = "" }},
+		{"empty verify_config", "merge_queue_candidates_verify_config_check", func(c *cand) { c.verifyConfig = "" }},
+		{"unknown state", "merge_queue_candidates_state_check", func(c *cand) { c.state, c.candSHA, c.candTree = "queued", str("c"), str("ct") }},
+		{"candidate_sha without tree", "merge_queue_candidates_built_pair_check", func(c *cand) { c.candSHA = str("c") }},
+		{"tree without candidate_sha", "merge_queue_candidates_built_pair_check", func(c *cand) { c.candTree = str("ct") }},
+		{"empty built pair", "merge_queue_candidates_built_pair_check", func(c *cand) { c.candSHA, c.candTree = str(""), str("") }},
+		{"verifying unbuilt", "merge_queue_candidates_built_state_check", func(c *cand) { c.state = "verifying" }},
+		{"passed unbuilt", "merge_queue_candidates_built_state_check", func(c *cand) { c.state = "passed" }},
+		{"landed unbuilt", "merge_queue_candidates_built_state_check", func(c *cand) { c.state = "landed" }},
+		{"invalidated without invalidated_at", "merge_queue_candidates_invalidated_check", func(c *cand) { c.state = "invalidated" }},
+		{"building with invalidated_at", "merge_queue_candidates_invalidated_check", func(c *cand) { c.invalidated, c.cause = true, str("promoted") }},
+		{"invalidated without a cause", "merge_queue_candidates_invalidation_cause_check", func(c *cand) { c.state, c.invalidated = "invalidated", true }},
+		{"invalidated with an empty cause", "merge_queue_candidates_invalidation_cause_check", func(c *cand) { c.state, c.invalidated, c.cause = "invalidated", true, str("") }},
+		{"cause on a live candidate", "merge_queue_candidates_invalidation_cause_check", func(c *cand) { c.cause = str("promoted") }},
+	} {
+		v := valid()
+		c.mut(&v)
+		if _, err := insertCand(survivorEntry, survivorRun, v); !errors.As(err, &pgErr) || pgErr.ConstraintName != c.want {
+			t.Errorf("candidate %s: err = %v, want a %s violation", c.arm, err, c.want)
+		}
+	}
+	built := valid()
+	built.state, built.candSHA, built.candTree = "passed", str("c1"), str("ct1")
+	live, err := insertCand(doomedEntry, doomedRun, built)
+	if err != nil {
+		t.Fatalf("insert a live passed candidate: %v", err)
+	}
+	if _, err := insertCand(doomedEntry, doomedRun, valid()); !errors.As(err, &pgErr) || pgErr.ConstraintName != "merge_queue_candidates_live_entry_idx" {
+		t.Errorf("second live candidate for one entry: err = %v, want a merge_queue_candidates_live_entry_idx violation", err)
+	}
+	gone := valid()
+	gone.state, gone.cause, gone.invalidated = "invalidated", str("promoted"), true
+	if _, err := insertCand(doomedEntry, doomedRun, gone); err != nil {
+		t.Errorf("an invalidated candidate beside the live one: %v, want inserted (only LIVE candidates are unique per entry)", err)
+	}
+	landed := built
+	landed.state = "landed"
+	if _, err := insertCand(doomedEntry, doomedRun, landed); err != nil {
+		t.Errorf("a landed candidate beside the live one: %v, want inserted (landed is terminal)", err)
+	}
+	behind := valid()
+	behind.position, behind.pred = 2, &live
+	if _, err := insertCand(survivorEntry, survivorRun, behind); err != nil {
+		t.Errorf("a position-2 building candidate naming its predecessor: %v", err)
+	}
+
+	// merge_queue_verdicts.
+	const verdictCols = `INSERT INTO merge_queue_verdicts (account_id, repo, verify_config, predecessor_tree_sha, candidate_tree_sha, outcome, source_candidate_id)`
+	for _, c := range []struct{ arm, want, sql string }{
+		{"empty repo", "merge_queue_verdicts_repo_check", verdictCols + ` VALUES (NULL, '', 'vc', 'pt', 'ct', 'passed', NULL)`},
+		{"empty verify_config", "merge_queue_verdicts_verify_config_check", verdictCols + ` VALUES (NULL, 'o/r', '', 'pt', 'ct', 'passed', NULL)`},
+		{"empty predecessor tree", "merge_queue_verdicts_predecessor_tree_check", verdictCols + ` VALUES (NULL, 'o/r', 'vc', '', 'ct', 'passed', NULL)`},
+		{"empty candidate tree", "merge_queue_verdicts_candidate_tree_check", verdictCols + ` VALUES (NULL, 'o/r', 'vc', 'pt', '', 'passed', NULL)`},
+		{"not_required outcome", "merge_queue_verdicts_outcome_check", verdictCols + ` VALUES (NULL, 'o/r', 'vc', 'pt', 'ct', 'not_required', NULL)`},
+	} {
+		violates("verdict "+c.arm, c.want, c.sql)
+	}
+	const insertVerdict = verdictCols + ` VALUES ($1, 'o/r', 'vc', 'pt', 'ct', 'passed', $2)`
+	verdict := mustInsertID("untenanted verdict", insertVerdict, nil, live)
+	violates("second untenanted verdict on one key", "merge_queue_verdicts_key_idx", insertVerdict, nil, nil)
+	mustInsertID("verdict under account X", insertVerdict, acctX, nil)
+	mustInsertID("verdict under account Y (the key is per account)", insertVerdict, acctY, nil)
+	mustInsertID("verdict in another repo", verdictCols+` VALUES (NULL, 'o/other', 'vc', 'pt', 'ct', 'passed', NULL)`)
+	// The key index is inferable as an ON CONFLICT target, and the latest
+	// outcome wins on the untenanted key.
+	if _, err := pool.Exec(ctx, verdictCols+` VALUES (NULL, 'o/r', 'vc', 'pt', 'ct', 'failed', NULL)
+ON CONFLICT (repo, verify_config, predecessor_tree_sha, candidate_tree_sha, COALESCE(account_id, '00000000-0000-0000-0000-000000000000'::uuid))
+DO UPDATE SET outcome = EXCLUDED.outcome, recorded_at = clock_timestamp()`); err != nil {
+		t.Errorf("verdict upsert on the expression key: %v, want merge_queue_verdicts_key_idx inferred", err)
+	}
+	var outcome string
+	var untenanted int
+	if err := pool.QueryRow(ctx, `SELECT (SELECT outcome FROM merge_queue_verdicts WHERE id = $1),
+ (SELECT count(*) FROM merge_queue_verdicts WHERE account_id IS NULL AND repo = 'o/r')`, verdict).Scan(&outcome, &untenanted); err != nil {
+		t.Fatalf("read untenanted verdict: %v", err)
+	}
+	if outcome != "failed" || untenanted != 1 {
+		t.Errorf("untenanted verdict after upsert: outcome %q rows %d, want failed / 1 (one row, latest outcome wins)", outcome, untenanted)
+	}
+
+	// merge_queue_landing_reservations.
+	const resCols = `INSERT INTO merge_queue_landing_reservations (train_id, candidate_id, entry_id, run_id, head_sha, candidate_sha, train_revision, resolved_at, resolution)`
+	for _, c := range []struct {
+		arm, want, sql string
+	}{
+		{"empty head", "merge_queue_landing_reservations_head_check", resCols + ` VALUES ($1, $2, $3, $4, '', 'c1', 0, NULL, NULL)`},
+		{"empty candidate_sha", "merge_queue_landing_reservations_candidate_sha_check", resCols + ` VALUES ($1, $2, $3, $4, 'h1', '', 0, NULL, NULL)`},
+		{"negative train_revision", "merge_queue_landing_reservations_train_revision_check", resCols + ` VALUES ($1, $2, $3, $4, 'h1', 'c1', -1, NULL, NULL)`},
+		{"resolved without a resolution", "merge_queue_landing_reservations_resolution_check", resCols + ` VALUES ($1, $2, $3, $4, 'h1', 'c1', 0, now(), NULL)`},
+		{"resolution without resolved_at", "merge_queue_landing_reservations_resolution_check", resCols + ` VALUES ($1, $2, $3, $4, 'h1', 'c1', 0, NULL, 'landed')`},
+		{"empty resolution", "merge_queue_landing_reservations_resolution_check", resCols + ` VALUES ($1, $2, $3, $4, 'h1', 'c1', 0, now(), '')`},
+	} {
+		violates("reservation "+c.arm, c.want, c.sql, train, live, doomedEntry, doomedRun)
+	}
+	const insertRes = resCols + ` VALUES ($1, $2, $3, $4, 'h1', 'c1', 0, NULL, NULL)`
+	mustInsertID("resolved reservation", resCols+` VALUES ($1, $2, $3, $4, 'h1', 'c1', 0, now(), 'landed')`, train, live, doomedEntry, doomedRun)
+	mustInsertID("unresolved reservation beside a resolved one", insertRes, train, live, doomedEntry, doomedRun)
+	violates("second unresolved reservation on one train", "merge_queue_landing_reservations_unresolved_idx", insertRes, train, live, doomedEntry, doomedRun)
+
+	// Row-level security: ENABLE + FORCE, with 0121's predicates byte-for-byte.
+	policy := func(tbl, name string) (string, string) {
+		t.Helper()
+		var qual, check string
+		if err := pool.QueryRow(ctx,
+			`SELECT pg_get_expr(polqual, polrelid), pg_get_expr(polwithcheck, polrelid) FROM pg_policy
+			  WHERE polrelid = $1::regclass AND polname = $2`, tbl, name).Scan(&qual, &check); err != nil {
+			t.Fatalf("read policy %s on %s: %v", name, tbl, err)
+		}
+		return qual, check
+	}
+	wantQ, wantC := policy("host_dispatcher_heartbeats", "host_dispatcher_heartbeats_tenant_isolation")
+	trainTables := []string{"merge_queue_trains", "merge_queue_candidates", "merge_queue_verdicts", "merge_queue_landing_reservations"}
+	for _, tbl := range trainTables {
+		var rowSec, forceSec bool
+		if err := pool.QueryRow(ctx,
+			`SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = $1`, tbl,
+		).Scan(&rowSec, &forceSec); err != nil {
+			t.Fatalf("read pg_class RLS flags for %s: %v", tbl, err)
+		}
+		if !rowSec || !forceSec {
+			t.Errorf("%s relrowsecurity=%v relforcerowsecurity=%v, want true/true (0122 ENABLE + FORCE)", tbl, rowSec, forceSec)
+		}
+		gotQ, gotC := policy(tbl, tbl+"_tenant_isolation")
+		if gotQ != wantQ || gotC != wantC {
+			t.Errorf("%s policy drifted from 0121's:\n USING %q\n want  %q\n CHECK %q\n want  %q", tbl, gotQ, wantQ, gotC, wantC)
+		}
+	}
+
+	// Deleting a run is never blocked by its train rows: its entry, candidates
+	// and reservations cascade, and a verdict it sourced keeps its key.
+	if _, err := pool.Exec(ctx, `DELETE FROM runs WHERE id = $1`, doomedRun); err != nil {
+		t.Fatalf("delete a run holding candidates and reservations: %v", err)
+	}
+	var cands, reservations int
+	var source *uuid.UUID
+	if err := pool.QueryRow(ctx, `SELECT
+ (SELECT count(*) FROM merge_queue_candidates WHERE run_id = $1),
+ (SELECT count(*) FROM merge_queue_landing_reservations WHERE run_id = $1),
+ (SELECT source_candidate_id FROM merge_queue_verdicts WHERE id = $2)`, doomedRun, verdict).Scan(&cands, &reservations, &source); err != nil {
+		t.Fatalf("read rows after the run delete: %v", err)
+	}
+	if cands != 0 || reservations != 0 || source != nil {
+		t.Errorf("after deleting the run: candidates %d reservations %d verdict source %v, want 0 / 0 / NULL", cands, reservations, source)
+	}
+
+	pool.Close()
+	downThrough(t, url, "0122")
+	check, err := postgres.Connect(context.Background(), url)
+	if err != nil {
+		t.Fatalf("Connect after down: %v", err)
+	}
+	defer check.Close()
+	for _, tbl := range trainTables {
+		var n int
+		if err := check.QueryRow(ctx, `SELECT count(*) FROM information_schema.tables WHERE table_name = $1`, tbl).Scan(&n); err != nil || n != 0 {
+			t.Errorf("%s after rolling back 0122: count %d (%v), want dropped", tbl, n, err)
+		}
+	}
+	var cols int
+	if err := check.QueryRow(ctx, `SELECT count(*) FROM information_schema.columns
+ WHERE table_name = 'merge_candidate_queue_entries' AND column_name IN ('train_conflict_at', 'train_barrier')`).Scan(&cols); err != nil || cols != 0 {
+		t.Errorf("entry train columns after rolling back 0122: count %d (%v), want dropped", cols, err)
+	}
+	var head string
+	if err := check.QueryRow(ctx, `SELECT anchored_head_sha FROM merge_candidate_queue_entries WHERE id = $1`, survivorEntry).Scan(&head); err != nil || head != "h1" {
+		t.Errorf("0101 entry row after rolling back 0122: head %q (%v), want the row to survive", head, err)
+	}
+}
+
+// TestMigrate_0123_WatchSeats_Constraints pins 0123 (#5711, ADR-151 D1/D2):
+// every CHECK names its own constraint (repository grammar, generation, grant
+// subset, the maintenance_window -> all_stop dependency, spend-cap and
+// delay-threshold presence and bounds, attach facts, the retired pair and
+// reason set); at most one LIVE seat per (account, repository), with NULL
+// accounts colliding; each generation unique per partition; token_id unique;
+// the BEFORE UPDATE trigger refuses a change to every fixed column (each
+// otherwise CHECK-valid, so the trigger is the only refusal in the path) and
+// any change to a retired row; ENABLE + FORCE RLS with the 0089 predicates;
+// and rolling 0123 back drops the table and its function and lands on 0122.
+func TestMigrate_0123_WatchSeats_Constraints(t *testing.T) {
+	t.Parallel()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp: %v", err)
+	}
+	pool, err := postgres.Connect(context.Background(), url)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer pool.Close()
+	ctx := context.Background()
+
+	type seat struct {
+		account    any
+		repo       string
+		generation int
+		grants     []string
+		spendCap   any
+		delay      any
+		attachedBy string
+		retiredAt  any
+		reason     any
+	}
+	base := func() seat {
+		return seat{repo: "o/r", generation: 1, grants: []string{}, attachedBy: "github:cap"}
+	}
+	insert := func(s seat) (uuid.UUID, error) {
+		id := uuid.New()
+		_, err := pool.Exec(ctx,
+			`INSERT INTO watch_seats (id, account_id, repository, generation, grants, spend_cap_usd,
+			   delay_threshold_minutes, token_id, attached_by, captain_subject, captain_sequence,
+			   unproven, proof_basis, retired_at, retired_reason)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'github:cap', 7, true,
+			   'interim_captain_credential', $10, $11)`,
+			id, s.account, s.repo, s.generation, s.grants, s.spendCap, s.delay, uuid.New(), s.attachedBy,
+			s.retiredAt, s.reason)
+		return id, err
+	}
+	var pgErr *pgconn.PgError
+	wantConstraint := func(label string, err error, name string) {
+		t.Helper()
+		if !errors.As(err, &pgErr) || pgErr.ConstraintName != name {
+			t.Errorf("%s: err = %v, want a %s violation", label, err, name)
+		}
+	}
+
+	for _, repo := range []string{"", "owner", "a//b", "a/../b", "a/./b", "../b", "a/b/", "/a/b", "a b/c", "a/b%2f",
+		strings.Repeat("a", 128) + "/" + strings.Repeat("b", 127)} {
+		s := base()
+		s.repo = repo
+		_, err := insert(s)
+		wantConstraint("repository "+repo, err, "watch_seats_repository_check")
+	}
+	for _, repo := range []string{"group/sub/project", "Kuhlman-Labs/fish.hawk_2", strings.Repeat("a", 127) + "/" + strings.Repeat("b", 127)} {
+		s := base()
+		s.repo, s.account = repo, uuid.New()
+		if _, err := insert(s); err != nil {
+			t.Errorf("repository %q: %v, want accepted", repo, err)
+		}
+	}
+	{
+		s := base()
+		s.generation = 0
+		_, err := insert(s)
+		wantConstraint("generation 0", err, "watch_seats_generation_check")
+	}
+	for label, grants := range map[string][]string{"unknown grant": {"approve"}, "mixed unknown": {"all_stop", "merge"}} {
+		s := base()
+		s.grants = grants
+		_, err := insert(s)
+		wantConstraint(label, err, "watch_seats_grants_check")
+	}
+	{
+		s := base()
+		s.grants = []string{"maintenance_window"}
+		_, err := insert(s)
+		wantConstraint("maintenance_window without all_stop", err, "watch_seats_grant_dependency_check")
+	}
+	for label, mod := range map[string]func(*seat){
+		"verification_jobs without a cap": func(s *seat) { s.grants = []string{"verification_jobs"} },
+		"a cap without verification_jobs": func(s *seat) { s.spendCap = 5 },
+		"a negative cap":                  func(s *seat) { s.grants, s.spendCap = []string{"verification_jobs"}, -1 },
+	} {
+		s := base()
+		mod(&s)
+		_, err := insert(s)
+		wantConstraint(label, err, "watch_seats_spend_cap_check")
+	}
+	for label, mod := range map[string]func(*seat){
+		"hold_dispatch without a threshold": func(s *seat) { s.grants = []string{"hold_dispatch"} },
+		"a threshold without hold_dispatch": func(s *seat) { s.delay = 240 },
+		"a threshold below 15":              func(s *seat) { s.grants, s.delay = []string{"hold_dispatch"}, 14 },
+		"a threshold above 10080":           func(s *seat) { s.grants, s.delay = []string{"hold_dispatch"}, 10081 },
+	} {
+		s := base()
+		mod(&s)
+		_, err := insert(s)
+		wantConstraint(label, err, "watch_seats_delay_threshold_check")
+	}
+	{
+		s := base()
+		s.attachedBy = ""
+		_, err := insert(s)
+		wantConstraint("empty attached_by", err, "watch_seats_attach_facts_check")
+	}
+	{
+		s := base()
+		s.retiredAt = time.Now()
+		_, err := insert(s)
+		wantConstraint("retired_at without a reason", err, "watch_seats_retired_pair_check")
+		s.reason = "bored"
+		_, err = insert(s)
+		wantConstraint("an unknown retire reason", err, "watch_seats_retired_reason_check")
+	}
+
+	// One live seat per (account, repository); NULL accounts collide.
+	acctX, acctY := uuid.New(), uuid.New()
+	live := func(account any, gen int) (uuid.UUID, error) {
+		s := base()
+		s.account, s.repo, s.generation = account, "o/live", gen
+		return insert(s)
+	}
+	if _, err := live(acctX, 1); err != nil {
+		t.Fatalf("live seat under X: %v", err)
+	}
+	_, err = live(acctX, 2)
+	wantConstraint("second live seat under X", err, "watch_seats_live_idx")
+	if _, err := live(acctY, 1); err != nil {
+		t.Errorf("live seat under Y: %v, want a second partition", err)
+	}
+	if _, err := live(nil, 1); err != nil {
+		t.Errorf("untenanted live seat: %v", err)
+	}
+	_, err = live(nil, 2)
+	wantConstraint("second untenanted live seat", err, "watch_seats_live_idx")
+	{
+		s := base()
+		s.account, s.repo, s.generation, s.retiredAt, s.reason = acctX, "o/live", 1, time.Now(), "retired_by_human"
+		_, err := insert(s)
+		wantConstraint("a retired duplicate generation", err, "watch_seats_generation_idx")
+		s.generation = 5
+		if _, err := insert(s); err != nil {
+			t.Errorf("a retired seat beside the live one: %v, want accepted", err)
+		}
+	}
+	{
+		tok := uuid.New()
+		if _, err := pool.Exec(ctx, `INSERT INTO watch_seats (repository, generation, grants, token_id, attached_by, captain_subject, captain_sequence, unproven, proof_basis)
+			VALUES ('o/tok', 1, '{}', $1, 'a', 'a', 1, true, 'p')`, tok); err != nil {
+			t.Fatalf("token seat: %v", err)
+		}
+		_, err := pool.Exec(ctx, `INSERT INTO watch_seats (repository, generation, grants, token_id, attached_by, captain_subject, captain_sequence, unproven, proof_basis)
+			VALUES ('o/tok2', 1, '{}', $1, 'a', 'a', 1, true, 'p')`, tok)
+		wantConstraint("a reused token_id", err, "watch_seats_token_id_key")
+	}
+
+	// The trigger: every fixed column is immutable. Each SET is CHECK-valid on
+	// the fixture row, so only the trigger refuses it (SQLSTATE 23000, not
+	// a 23514 CHECK violation).
+	fixture := seat{account: acctX, repo: "o/fixed", generation: 1, grants: []string{"hold_dispatch", "verification_jobs"},
+		spendCap: 5, delay: 240, attachedBy: "github:cap"}
+	fixedID, err := insert(fixture)
+	if err != nil {
+		t.Fatalf("fixture seat: %v", err)
+	}
+	for _, set := range []string{
+		"id = gen_random_uuid()",
+		"account_id = gen_random_uuid()",
+		"repository = 'o/moved'",
+		"generation = generation + 1",
+		"grants = ARRAY['verification_jobs', 'hold_dispatch']",
+		"spend_cap_usd = 6",
+		"delay_threshold_minutes = 241",
+		"token_id = gen_random_uuid()",
+		"attached_by = 'github:eve'",
+		"captain_subject = 'github:eve'",
+		"captain_sequence = captain_sequence + 1",
+		"unproven = NOT unproven",
+		"proof_basis = 'other'",
+		"attached_at = attached_at + interval '1 second'",
+	} {
+		_, err := pool.Exec(ctx, `UPDATE watch_seats SET `+set+` WHERE id = $1`, fixedID)
+		if !errors.As(err, &pgErr) || pgErr.Code != "23000" || !strings.Contains(pgErr.Message, "attach facts are fixed") {
+			t.Errorf("UPDATE SET %s: err = %v, want the watch_seats_refuse_update refusal", set, err)
+		}
+	}
+	if _, err := pool.Exec(ctx,
+		`UPDATE watch_seats SET retired_at = clock_timestamp(), retired_reason = 'retired_by_human', retired_by = 'github:bob' WHERE id = $1`,
+		fixedID); err != nil {
+		t.Fatalf("retire the fixture seat: %v (the one legal UPDATE)", err)
+	}
+	for _, set := range []string{
+		"retired_at = NULL, retired_reason = NULL",
+		"retired_reason = 'captain_changed'",
+		"retired_by = 'github:eve'",
+		"retire_note = 'rewritten'",
+		"retired_at = retired_at + interval '1 second'",
+	} {
+		_, err := pool.Exec(ctx, `UPDATE watch_seats SET `+set+` WHERE id = $1`, fixedID)
+		if !errors.As(err, &pgErr) || pgErr.Code != "23000" || !strings.Contains(pgErr.Message, "retired and final") {
+			t.Errorf("UPDATE retired SET %s: err = %v, want the retired-is-final refusal", set, err)
+		}
+	}
+
+	var rowSec, forceSec bool
+	if err := pool.QueryRow(ctx,
+		`SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = 'watch_seats'`,
+	).Scan(&rowSec, &forceSec); err != nil {
+		t.Fatalf("read pg_class RLS flags: %v", err)
+	}
+	if !rowSec || !forceSec {
+		t.Errorf("relrowsecurity=%v relforcerowsecurity=%v, want true/true (0123 ENABLE + FORCE)", rowSec, forceSec)
+	}
+	policy := func(tbl, name string) (string, string) {
+		var qual, check string
+		if err := pool.QueryRow(ctx,
+			`SELECT pg_get_expr(polqual, polrelid), pg_get_expr(polwithcheck, polrelid) FROM pg_policy
+			  WHERE polrelid = $1::regclass AND polname = $2`, tbl, name).Scan(&qual, &check); err != nil {
+			t.Fatalf("read policy %s on %s: %v", name, tbl, err)
+		}
+		return qual, check
+	}
+	gotQ, gotC := policy("watch_seats", "watch_seats_tenant_isolation")
+	wantQ, wantC := policy("captain_read_watermarks", "captain_read_watermarks_tenant_isolation")
+	if gotQ != wantQ || gotC != wantC {
+		t.Errorf("0123 policy drifted from 0089's:\n USING %q\n want  %q\n CHECK %q\n want  %q", gotQ, wantQ, gotC, wantC)
+	}
+
+	pool.Close()
+	downThrough(t, url, "0123")
+	check, err := postgres.Connect(context.Background(), url)
+	if err != nil {
+		t.Fatalf("Connect after down: %v", err)
+	}
+	defer check.Close()
+	var tables, funcs int
+	if err := check.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM information_schema.tables WHERE table_name = 'watch_seats'),
+		(SELECT count(*) FROM pg_proc WHERE proname = 'watch_seats_refuse_update')`).Scan(&tables, &funcs); err != nil || tables != 0 || funcs != 0 {
+		t.Errorf("after rolling back 0123: watch_seats count %d, function count %d (%v), want both dropped", tables, funcs, err)
+	}
+}

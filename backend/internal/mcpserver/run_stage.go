@@ -96,7 +96,7 @@ type RunStageInput struct {
 	Stage         string `json:"stage" jsonschema:"stage type: plan | implement | review | acceptance. The acceptance stage (E31.9) validates the merged change against a running preview/target instance; prefer fishhawk_dispatch_stage for it (it runs long, non-blocking) and it takes neither --plan-out nor --check-base-ref"`
 	WorkingDir    string `json:"working_dir,omitempty" jsonschema:"checkout the agent runs in. OPTIONAL when the run carries a start_run binding (E66.42 / #2482): omit it to INHERIT the bound checkout. An explicit value is an override and must match the binding after path cleaning — a conflicting value is refused. Over the HTTP MCP transport (fishhawkd's /mcp route, or fishhawk-mcp --transport http) an omitted-and-unbound or relative value is refused — the server's cwd is the daemon's own checkout. On the stdio transport an omitted-and-unbound value defaults to the client-spawned process's own directory (resolved to an absolute path) Over the HTTP MCP transport the path must resolve inside an operator-configured allowed checkout root (fishhawkd --mcp-allowed-roots / FISHHAWKD_MCP_ALLOWED_ROOTS, fishhawk-mcp --allowed-roots / FISHHAWK_MCP_ALLOWED_ROOTS); a path outside every root — or any path at all when no root is configured — is refused path_outside_allowed_roots. The INHERITED binding is confined identically, so a bound checkout stays usable exactly when it is itself inside a root."`
 	GitHubRepo    string `json:"github_repo,omitempty" jsonschema:"repo slug (owner/name, or the GitLab path_with_namespace); defaults to the run row's repo for a gitlab run, else auto-detected from working_dir's origin remote when empty"`
-	BaseBranch    string `json:"base_branch,omitempty" jsonschema:"base branch for the stage; when omitted, the run's forge default_branch (GET /v0/runs/{run_id}); an omitted base_branch on a run whose default branch is unresolved is REFUSED naming default_branch_unresolved_reason (a gitlab run always reports forge_unsupported, so pass it). It applies even when push_and_open_pr is false — the runner passes --base-branch (and --check-base-ref for every implement stage) unconditionally and provisions the run worktree from it"`
+	BaseBranch    string `json:"base_branch,omitempty" jsonschema:"base branch for the stage; when omitted, the run's forge default_branch (GET /v0/runs/{run_id}); an omitted base_branch on a run whose default branch is unresolved is REFUSED naming default_branch_unresolved_reason (a gitlab run always reports forge_unsupported, so pass it). It applies even when push_and_open_pr is false — the runner passes --base-branch (and --check-base-ref for every implement stage) unconditionally and provisions the run worktree from it. On a DEPENDENT decomposition child the host-dispatch marker's base_branch (the parent's consolidated branch, #2363) wins over this value and over the default branch, and the marker refuses wave_not_integrated until the predecessor slices are merged"`
 	PushAndOpenPR *bool  `json:"push_and_open_pr,omitempty" jsonschema:"when true, the implement stage pushes and opens a PR. Defaults to TRUE for the MCP-driven local loop (ADR-031 Phase 1) so every run carries a pull_request_url for the review gate + merge reconciler. A bare omitted value resolves to true. On a STANDALONE implement stage false is supported and unchanged (the E22.8/#406 commit-yourself flow): the agent's work is left in the working tree for the operator to commit, and the stage settles on its trace upload. On a DECOMPOSITION CHILD or a FIX-UP pass false is REFUSED (#2691), because those stages settle on a push this flag suppresses — use fishhawk_run_children for a decomposition child, and re-dispatch without push_and_open_pr=false for a fix-up"`
 	RunnerBinary  string `json:"runner_binary,omitempty" jsonschema:"path to fishhawk-runner; on stdio resolved in order: this input, FISHHAWK_RUNNER_BIN env, fishhawk-runner sibling to this binary (os.Executable dir), then PATH. Over the HTTP MCP transport a supplied value is refused runner_binary_not_allowed_over_http and the daemon resolves only from its own FISHHAWK_RUNNER_BIN, sibling, then PATH"`
 	Verbose       bool   `json:"verbose,omitempty" jsonschema:"when true, return the full runner event list including every stage_progress heartbeat; default false returns a compact result that omits routine heartbeats"`
@@ -730,6 +730,14 @@ func (r *runResolver) runStage(ctx context.Context, req *mcp.CallToolRequest, in
 		warnings = append(warnings, liveWaiterHeldNote("fishhawk_run_stage"))
 		return r.runStageQueuedOutput(in, runUUID, stageUUID, &StageConcurrency{Waiter: slotWaiterAlreadyWaiting}, warnings)
 	}
+	// A DEPENDENT decomposition child spawns against the marker's base_branch
+	// (the parent's consolidated branch, #2363 / #5299), not the input or the
+	// run's default branch; an empty value keeps the composed base.
+	var markerWarning string
+	argv, markerWarning = markerSpawnArgv(argv, hdRes)
+	if markerWarning != "" {
+		warnings = append(warnings, markerWarning)
+	}
 
 	// (5)+(6)+(7) Spawn the runner in its own process group, parse its
 	// JSONL stream, watch ctx for cancellation (SIGTERM→grace→SIGKILL the
@@ -1218,11 +1226,14 @@ func acceptanceShortCircuitWarning(res *AcceptanceAdmissionResult, noSpawnEviden
 // context and progress token, neither of which outlives the return. prepare
 // runs AT ADMISSION (ADR-087): it re-resolves the runner binary, re-composes
 // the argv and rebuilds the env with the token current at that moment, so a
-// binary or token change while queued is picked up. The acceptance pre-marker
+// binary or token change while queued is picked up. prepare also takes the
+// ADMITTING response's base_branch through markerSpawnArgv (#5299), so a
+// dependent decomposition child queued here spawns against the parent's
+// consolidated branch the server named at admission. The acceptance pre-marker
 // gates ran at queue time and are not re-run, matching fishhawk_dispatch_stage.
 func (r *runResolver) queueRunStageForSlot(in RunStageInput, resolvedStage Stage, runUUID, stageUUID uuid.UUID, repo, baseBranch string, pushAndOpenPR bool, forgeTarget runForgeTarget, q *concurrencySlotQueuedError, warnings []string) (*mcp.CallToolResult, RunStageOutput, error) {
 	stageID := stageUUID.String()
-	prepare := func(*HostDispatchResult) (slotSpawnInputs, error) {
+	prepare := func(admit *HostDispatchResult) (slotSpawnInputs, error) {
 		binary, err := r.resolveRunnerBinary(in.RunnerBinary)
 		if err != nil {
 			return slotSpawnInputs{}, err
@@ -1231,6 +1242,9 @@ func (r *runResolver) queueRunStageForSlot(in RunStageInput, resolvedStage Stage
 		if err != nil {
 			return slotSpawnInputs{}, err
 		}
+		// The waiter has no output channel, so the override warning is dropped;
+		// the runner log's child_base_established line is the trace.
+		argv, _ = markerSpawnArgv(argv, admit)
 		return slotSpawnInputs{binary: binary, argv: argv, env: append(os.Environ(), "FISHHAWK_API_TOKEN="+r.api.token)}, nil
 	}
 	report := func(ctx context.Context, category, reason, detail string, exitCode int) error {
@@ -1381,6 +1395,50 @@ func (t runForgeTarget) resolveSpawnBaseBranch(runID uuid.UUID, explicit string)
 		reason = baseBranchNotReported
 	}
 	return "", fmt.Errorf("base_branch_unresolved: run %s has no resolvable default branch (default_branch_unresolved_reason: %s) and base_branch was omitted; NOT spawning. Pass base_branch explicitly, or fix the cause the reason names", runID, reason)
+}
+
+// markerSpawnArgv applies the host-dispatch marker's base_branch to a composed
+// runner argv (#5299). The server is the authority on a DEPENDENT
+// decomposition child's base (#2363): for a child whose depends_on is
+// non-empty the marker admits with the parent's consolidated branch, or
+// refuses wave_not_integrated / dependency_not_satisfied before any spawn.
+// fishhawk_run_children already honours it; this is the same rule for the
+// single-run host-spawn verbs (fishhawk_dispatch_stage, fishhawk_run_stage,
+// fishhawk_drive_run), on both their immediate arm and the slot waiter's
+// admitting response.
+//
+// A nil response or an empty base_branch means "keep the base you composed":
+// a run that is not a dependent child (or whose parent plan did not resolve,
+// or a pre-#2363 backend) gets its argv back unchanged. Otherwise the result
+// is a COPY of argv with the value after --base-branch and, on an implement
+// argv, after --check-base-ref set to the marker's branch; the input is never
+// mutated. The second return is an operator warning when the composed
+// --base-branch differed, and "" when it already matched.
+func markerSpawnArgv(argv []string, hdr *HostDispatchResult) ([]string, string) {
+	if hdr == nil || hdr.BaseBranch == "" {
+		return argv, ""
+	}
+	composed := ""
+	for i := 0; i+1 < len(argv); i++ {
+		if argv[i] == "--base-branch" {
+			composed = argv[i+1]
+			break
+		}
+	}
+	if composed == hdr.BaseBranch {
+		return argv, ""
+	}
+	out := make([]string, len(argv))
+	copy(out, argv)
+	for i := 0; i+1 < len(out); i++ {
+		if out[i] == "--base-branch" || out[i] == "--check-base-ref" {
+			out[i+1] = hdr.BaseBranch
+			i++
+		}
+	}
+	return out, fmt.Sprintf(
+		"base branch overridden by the host-dispatch marker: this run is a DEPENDENT decomposition child, and the server named its parent's consolidated branch %q as the base (#2363, #5299), so the runner spawns against %q instead of the composed base %q. fishhawk_run_children is the fan-out verb for decomposition children.",
+		hdr.BaseBranch, hdr.BaseBranch, composed)
 }
 
 // resolveRunForgeTarget is the ONLY forge-target derivation for every

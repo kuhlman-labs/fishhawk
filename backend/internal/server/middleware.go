@@ -22,6 +22,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/oauthas"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/oauthstore"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
 
 // apitokenAuthenticator is the slice of apitoken.Repository
@@ -283,6 +284,7 @@ func (s *Server) bearerAuth(tokens apitokenAuthenticator, mcpTokens mcptokenAuth
 			// id: the ONLY branch allowed to carry a host-dispatcher subject
 			// (ADR-104 Q4, E88.2 / #4526). See the post-resolution guard below.
 			fromTokenStore := false
+			var watch *watchseat.Seat // the live watch seat (ADR-151 D1, watch_seat_identity.go)
 
 			// Cookie session first. Tied to a real forge user, so
 			// handlers that index on Subject get a stable
@@ -433,6 +435,12 @@ func (s *Server) bearerAuth(tokens apitokenAuthenticator, mcpTokens mcptokenAuth
 								}
 								id = seat
 							}
+							if watchseat.IsSubject(rec.Subject) {
+								var ok bool
+								if id, watch, ok = s.resolveWatchSeat(w, r, id); !ok {
+									return
+								}
+							}
 							// A host-dispatcher token (ADR-104 Q4, E88.2 /
 							// #4526) must carry a valid host-dispatcher/<host>
 							// subject and is ALWAYS clamped to the dispatcher
@@ -479,7 +487,12 @@ func (s *Server) bearerAuth(tokens apitokenAuthenticator, mcpTokens mcptokenAuth
 				return
 			}
 
-			ctx := context.WithValue(r.Context(), ctxKeyIdentity, id)
+			var watchOK bool
+			if id, watchOK = s.fenceWatchSeat(w, r, id, watch); !watchOK {
+				return
+			}
+
+			ctx := withWatchSeat(context.WithValue(r.Context(), ctxKeyIdentity, id), watch)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}

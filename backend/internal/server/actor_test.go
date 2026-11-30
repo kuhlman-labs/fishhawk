@@ -125,3 +125,19 @@ func TestIsAgentSubject_HostDispatcher(t *testing.T) {
 		}
 	}
 }
+
+// A watch seat subject (ADR-151 D1, E116.2 / #5711) classifies as an agent in
+// BOTH classifiers, valid or malformed (a prefix match).
+func TestActorClassifiers_WatchSeatIsAgent(t *testing.T) {
+	for _, subj := range []string{"watch/kuhlman-labs/fishhawk", "watch/", "watch/owner", "watch/a//b"} {
+		if got := actorKindForSubject(subj); got != audit.ActorAgent {
+			t.Errorf("actorKindForSubject(%q) = %q, want agent", subj, got)
+		}
+		if !isAgentSubject(subj) {
+			t.Errorf("isAgentSubject(%q) = false, want true", subj)
+		}
+	}
+	if isAgentSubject("github:watch") || actorKindForSubject("watchers/x") != audit.ActorUser {
+		t.Error("a non-watch subject classified as a watch agent")
+	}
+}

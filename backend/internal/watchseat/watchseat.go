@@ -1,0 +1,500 @@
+// Package watchseat defines the ADR-151 D1/D2 officer-of-the-watch seat
+// (E116.2 / #5711): the watch/<repository> token subject grammar, the D2(a)-(e)
+// grant names and their dependency, the pinned scope profile, the route and
+// /mcp tool allow-lists that fence a watch token, and (store.go) the pgx store
+// over the watch_seats table with the WithLiveSeat retirement-race primitive.
+// This file is standard library only, so the server, `fishhawkd token migrate`
+// and the verb items that follow share ONE definition of what a watch seat
+// may do. Long-form contract: README.md.
+package watchseat
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"net/url"
+	"strings"
+)
+
+// SubjectPrefix is the token-subject prefix every watch seat token carries.
+const SubjectPrefix = "watch/"
+
+// MaxRepositoryLen bounds the <repository> of a watch/<repository> subject.
+const MaxRepositoryLen = 255
+
+// ErrInvalidSubject is returned for a subject that carries the watch prefix
+// but not a valid watch/<repository>.
+var ErrInvalidSubject = errors.New("watchseat: invalid watch subject")
+
+// ErrInvalidRepository is returned for a repository outside the grammar.
+var ErrInvalidRepository = errors.New("watchseat: invalid repository")
+
+// IsSubject reports whether subject is a watch subject. It is a PREFIX match
+// on purpose: a malformed watch/ subject is still a watch, so it is
+// classified as an agent and refused, never treated as a human.
+func IsSubject(subject string) bool {
+	return strings.HasPrefix(subject, SubjectPrefix)
+}
+
+// ParseSubject returns the <repository> of a valid watch/<repository>
+// subject, byte-exact (SubjectFor(ParseSubject(s)) == s).
+func ParseSubject(subject string) (string, error) {
+	repo, ok := strings.CutPrefix(subject, SubjectPrefix)
+	if !ok {
+		return "", fmt.Errorf("%w: %q lacks the %q prefix", ErrInvalidSubject, subject, SubjectPrefix)
+	}
+	if err := ValidateRepository(repo); err != nil {
+		return "", fmt.Errorf("%w: %q: %v", ErrInvalidSubject, subject, err)
+	}
+	return repo, nil
+}
+
+// SubjectFor renders the subject for repository, validating it.
+func SubjectFor(repository string) (string, error) {
+	if err := ValidateRepository(repository); err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalidSubject, err)
+	}
+	return SubjectPrefix + repository, nil
+}
+
+// ValidateRepository reports whether repository is two or more
+// '/'-separated segments of [A-Za-z0-9._-], with no empty, '.' or '..'
+// segment, at most MaxRepositoryLen bytes. Two or more segments admit a
+// GitLab nested group (group/sub/project) as well as owner/name. The
+// watch_seats_repository_check CHECK (migration 0123) is the same grammar.
+func ValidateRepository(repository string) error {
+	if repository == "" {
+		return fmt.Errorf("%w: empty", ErrInvalidRepository)
+	}
+	if len(repository) > MaxRepositoryLen {
+		return fmt.Errorf("%w: exceeds %d characters", ErrInvalidRepository, MaxRepositoryLen)
+	}
+	segs := strings.Split(repository, "/")
+	if len(segs) < 2 {
+		return fmt.Errorf("%w: %q needs at least two '/'-separated segments", ErrInvalidRepository, repository)
+	}
+	for _, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("%w: %q has an empty, '.' or '..' segment", ErrInvalidRepository, repository)
+		}
+		for _, r := range seg {
+			switch {
+			case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
+			default:
+				return fmt.Errorf("%w: %q contains %q (allowed: A-Z a-z 0-9 . _ - and '/' between segments)", ErrInvalidRepository, repository, r)
+			}
+		}
+	}
+	return nil
+}
+
+// The ADR-151 D2(a)-(e) grant names. A seat holds a subset, fixed at attach.
+const (
+	// GrantHoldDispatch is D2(a): hold a run's dispatch.
+	GrantHoldDispatch = "hold_dispatch"
+	// GrantAllStop is D2(b): the repository all-stop.
+	GrantAllStop = "all_stop"
+	// GrantPromotion is D2(c): promote a queued stage or merge-queue entry.
+	GrantPromotion = "promotion"
+	// GrantMaintenanceWindow is D2(d): open a maintenance window. It requires
+	// GrantAllStop.
+	GrantMaintenanceWindow = "maintenance_window"
+	// GrantVerificationJobs is D2(e): request verification jobs, under the
+	// seat's spend cap.
+	GrantVerificationJobs = "verification_jobs"
+)
+
+// GrantNames returns the five grant names in D2 order (a fresh slice per
+// call).
+func GrantNames() []string {
+	return []string{GrantHoldDispatch, GrantAllStop, GrantPromotion, GrantMaintenanceWindow, GrantVerificationJobs}
+}
+
+// grantRequires maps a grant to the grant it requires. The
+// watch_seats_grant_dependency_check CHECK is the same rule.
+var grantRequires = map[string]string{
+	GrantMaintenanceWindow: GrantAllStop,
+}
+
+// Requires returns the grant that grant requires, or "" when it has none.
+func Requires(grant string) string {
+	return grantRequires[grant]
+}
+
+// Grant validation sentinels; a *GrantError wraps exactly one.
+var (
+	ErrUnknownGrant         = errors.New("watchseat: unknown grant")
+	ErrDuplicateGrant       = errors.New("watchseat: duplicate grant")
+	ErrGrantDependencyUnmet = errors.New("watchseat: grant dependency unmet")
+)
+
+// GrantError names the grant a validation refused and, for
+// ErrGrantDependencyUnmet, the grant it requires.
+type GrantError struct {
+	Err      error
+	Grant    string
+	Requires string
+}
+
+func (e *GrantError) Error() string {
+	if e.Requires != "" {
+		return fmt.Sprintf("%v: %q requires %q", e.Err, e.Grant, e.Requires)
+	}
+	return fmt.Sprintf("%v: %q", e.Err, e.Grant)
+}
+
+// Unwrap returns the sentinel.
+func (e *GrantError) Unwrap() error { return e.Err }
+
+// ValidateGrant reports whether names is a valid grant: every name is one of
+// GrantNames(), none repeats, and every grant's requirement is also granted.
+// An empty grant is valid (a read-only seat). The error is a *GrantError.
+func ValidateGrant(names []string) error {
+	known := map[string]bool{}
+	for _, g := range GrantNames() {
+		known[g] = true
+	}
+	seen := map[string]bool{}
+	for _, g := range names {
+		if !known[g] {
+			return &GrantError{Err: ErrUnknownGrant, Grant: g}
+		}
+		if seen[g] {
+			return &GrantError{Err: ErrDuplicateGrant, Grant: g}
+		}
+		seen[g] = true
+	}
+	for _, g := range names {
+		if req := grantRequires[g]; req != "" && !seen[req] {
+			return &GrantError{Err: ErrGrantDependencyUnmet, Grant: g, Requires: req}
+		}
+	}
+	return nil
+}
+
+// Holds reports whether grant is in names.
+func Holds(names []string, grant string) bool {
+	for _, g := range names {
+		if g == grant {
+			return true
+		}
+	}
+	return false
+}
+
+// Delay threshold bounds for GrantHoldDispatch, in minutes (ADR-151 D2: "a
+// few hours by default, set at attach"). The watch_seats_delay_threshold_check
+// CHECK carries the same bounds.
+const (
+	DefaultDelayThresholdMinutes = 240
+	MinDelayThresholdMinutes     = 15
+	MaxDelayThresholdMinutes     = 10080
+)
+
+// Parameter names, as the attach request and the seat record name them.
+const (
+	ParamSpendCapUSD           = "spend_cap_usd"
+	ParamDelayThresholdMinutes = "delay_threshold_minutes"
+)
+
+// Parameter validation sentinels; a *ParameterError wraps exactly one.
+var (
+	ErrParameterRequired   = errors.New("watchseat: parameter required by grant")
+	ErrParameterNotGranted = errors.New("watchseat: parameter of an ungranted grant")
+	ErrParameterOutOfRange = errors.New("watchseat: parameter out of range")
+)
+
+// ParameterError names the parameter a validation refused and its grant.
+type ParameterError struct {
+	Err       error
+	Parameter string
+	Grant     string
+}
+
+func (e *ParameterError) Error() string {
+	return fmt.Sprintf("%v: %s (grant %q)", e.Err, e.Parameter, e.Grant)
+}
+
+// Unwrap returns the sentinel.
+func (e *ParameterError) Unwrap() error { return e.Err }
+
+// ValidateParameters checks the seat parameters as they will be STORED: the
+// spend cap is present exactly when GrantVerificationJobs is granted and is a
+// finite value >= 0; the delay threshold is present exactly when
+// GrantHoldDispatch is granted and is within [MinDelayThresholdMinutes,
+// MaxDelayThresholdMinutes]. A caller applying DefaultDelayThresholdMinutes
+// does so before calling. The watch_seats spend-cap and delay-threshold
+// CHECKs are the same rule. The error is a *ParameterError.
+func ValidateParameters(grants []string, spendCapUSD *float64, delayThresholdMinutes *int) error {
+	switch held := Holds(grants, GrantVerificationJobs); {
+	case held && spendCapUSD == nil:
+		return &ParameterError{Err: ErrParameterRequired, Parameter: ParamSpendCapUSD, Grant: GrantVerificationJobs}
+	case !held && spendCapUSD != nil:
+		return &ParameterError{Err: ErrParameterNotGranted, Parameter: ParamSpendCapUSD, Grant: GrantVerificationJobs}
+	case held && (math.IsNaN(*spendCapUSD) || math.IsInf(*spendCapUSD, 0) || *spendCapUSD < 0):
+		return &ParameterError{Err: ErrParameterOutOfRange, Parameter: ParamSpendCapUSD, Grant: GrantVerificationJobs}
+	}
+	switch held := Holds(grants, GrantHoldDispatch); {
+	case held && delayThresholdMinutes == nil:
+		return &ParameterError{Err: ErrParameterRequired, Parameter: ParamDelayThresholdMinutes, Grant: GrantHoldDispatch}
+	case !held && delayThresholdMinutes != nil:
+		return &ParameterError{Err: ErrParameterNotGranted, Parameter: ParamDelayThresholdMinutes, Grant: GrantHoldDispatch}
+	case held && (*delayThresholdMinutes < MinDelayThresholdMinutes || *delayThresholdMinutes > MaxDelayThresholdMinutes):
+		return &ParameterError{Err: ErrParameterOutOfRange, Parameter: ParamDelayThresholdMinutes, Grant: GrantHoldDispatch}
+	}
+	return nil
+}
+
+// Retire reasons. The watch_seats_retired_reason_check CHECK is this set.
+const (
+	ReasonCaptainAssigned     = "captain_assigned"
+	ReasonCaptainClaimed      = "captain_claimed"
+	ReasonCaptainRelinquished = "captain_relinquished"
+	// ReasonCaptainChanged is the lazy per-request retirement: the captain
+	// record no longer names the seat's (captain_subject, captain_sequence).
+	ReasonCaptainChanged = "captain_changed"
+	// ReasonRetiredByHuman is POST /v0/watch-seats/retire.
+	ReasonRetiredByHuman = "retired_by_human"
+	// ReasonAttachWithdrawn is an attach that could not be completed (its
+	// audit append failed, or the captain changed under it).
+	ReasonAttachWithdrawn = "attach_withdrawn"
+)
+
+// RetireReasons returns the closed set of retire reasons (a fresh slice).
+func RetireReasons() []string {
+	return []string{
+		ReasonCaptainAssigned, ReasonCaptainClaimed, ReasonCaptainRelinquished,
+		ReasonCaptainChanged, ReasonRetiredByHuman, ReasonAttachWithdrawn,
+	}
+}
+
+// ValidRetireReason reports whether reason is in RetireReasons().
+func ValidRetireReason(reason string) bool {
+	for _, r := range RetireReasons() {
+		if r == reason {
+			return true
+		}
+	}
+	return false
+}
+
+// ProofBasisInterimCaptainCredential is the proof basis of an attach made by
+// the sitting captain's own human write:approvals bearer: the interim ADR-151
+// D1 path, recorded unproven until ADR-148 Direction (e).
+const ProofBasisInterimCaptainCredential = "interim_captain_credential"
+
+// The pinned watch scope profile: read runs and their audit chain. Nothing
+// that writes. Later E116 items widen it together with flipping their route
+// entries live.
+const (
+	ScopeReadRuns  = "read:runs"
+	ScopeReadAudit = "read:audit"
+)
+
+// Scopes returns the fixed watch scope profile. A fresh slice per call, so no
+// caller can widen the profile for every other caller by appending.
+func Scopes() []string {
+	return []string{ScopeReadRuns, ScopeReadAudit}
+}
+
+// ClampScopes returns in ∩ Scopes(), in in's order with duplicates dropped.
+func ClampScopes(in []string) []string {
+	allowed := map[string]bool{}
+	for _, sc := range Scopes() {
+		allowed[sc] = true
+	}
+	out := make([]string, 0, len(allowed))
+	for _, sc := range in {
+		if allowed[sc] {
+			out = append(out, sc)
+			allowed[sc] = false
+		}
+	}
+	return out
+}
+
+// OutsideProfile returns the members of requested that are not in Scopes(),
+// in requested's order. A watch token stored with any of them is over-scoped
+// and refused, not silently clamped.
+func OutsideProfile(requested []string) []string {
+	allowed := map[string]bool{}
+	for _, sc := range Scopes() {
+		allowed[sc] = true
+	}
+	var out []string
+	for _, sc := range requested {
+		if !allowed[sc] {
+			out = append(out, sc)
+		}
+	}
+	return out
+}
+
+// Status is an allow-list entry's state.
+type Status string
+
+const (
+	// StatusLive entries are served (after the grant and binding checks).
+	StatusLive Status = "live"
+	// StatusPending entries belong to a grant verb a later E116 item ships.
+	// They are refused watch_verb_unavailable for EVERY seat until that item
+	// flips them live together with its handler guardrails.
+	StatusPending Status = "pending"
+)
+
+// Binding names how the fence binds a route's target to the seat's
+// repository.
+type Binding string
+
+const (
+	// BindingRunPath means the {run_id} path segment names a run that must be in
+	// the seat's account and repository.
+	BindingRunPath Binding = "run_path"
+	// BindingRepositoryQuery means the `repository` query parameter must equal the
+	// seat's repository.
+	BindingRepositoryQuery Binding = "repository_query"
+	// BindingTransport means the route is a transport (POST /mcp); each tool call
+	// is fenced by the tool table and its REST dial-back by this table.
+	BindingTransport Binding = "transport"
+	// BindingPayload means the target is resolved by the handler from its request
+	// (the body's repository, or the stage's run), so the fence cannot bind
+	// it. Such an entry may flip live only together with a handler-side
+	// repository check.
+	BindingPayload Binding = "payload"
+)
+
+// Route is one allow-list entry.
+type Route struct {
+	Method  string
+	Pattern string
+	// Grant is the grant the route needs; empty means every seat may call it.
+	Grant   string
+	Status  Status
+	Binding Binding
+}
+
+// String renders "METHOD /pattern".
+func (r Route) String() string { return r.Method + " " + r.Pattern }
+
+// routes is the closed set of REST routes a watch subject may reach. Every
+// other route is refused 403 watch_route_forbidden before its handler.
+// Widening it, or flipping an entry live, is a reviewed contract change:
+// update README.md and the pin in watchseat_test.go together.
+var routes = []Route{
+	{Method: "GET", Pattern: "/v0/runs/{run_id}", Status: StatusLive, Binding: BindingRunPath},
+	{Method: "GET", Pattern: "/v0/runs/{run_id}/stages", Status: StatusLive, Binding: BindingRunPath},
+	{Method: "GET", Pattern: "/v0/runs/{run_id}/audit", Status: StatusLive, Binding: BindingRunPath},
+	{Method: "GET", Pattern: "/v0/watch-seats", Status: StatusLive, Binding: BindingRepositoryQuery},
+	{Method: "POST", Pattern: "/mcp", Status: StatusLive, Binding: BindingTransport},
+	{Method: "POST", Pattern: "/v0/runs/{run_id}/dispatch-hold", Grant: GrantHoldDispatch, Status: StatusPending, Binding: BindingRunPath},
+	{Method: "POST", Pattern: "/v0/stages/{stage_id}/concurrency/promote", Grant: GrantPromotion, Status: StatusPending, Binding: BindingPayload},
+	{Method: "POST", Pattern: "/v0/runs/{run_id}/merge-queue/promote", Grant: GrantPromotion, Status: StatusPending, Binding: BindingRunPath},
+	{Method: "POST", Pattern: "/v0/specialist-jobs", Grant: GrantVerificationJobs, Status: StatusPending, Binding: BindingPayload},
+}
+
+// Routes returns the route allow-list (a fresh slice per call).
+func Routes() []Route {
+	return append([]Route(nil), routes...)
+}
+
+// Match is a matched route and its path parameters.
+type Match struct {
+	Route  Route
+	params map[string]string
+}
+
+// PathValue returns the unescaped value of the {name} segment, or "".
+func (m Match) PathValue(name string) string { return m.params[name] }
+
+// MatchRoute returns the allow-list entry that method and escapedPath (the
+// request's URL.EscapedPath(), no query) match. Segments split on "/" as
+// http.ServeMux splits them: a {name} segment matches one non-empty segment,
+// a literal segment must equal the unescaped segment. A trailing slash, an
+// empty or dot segment, an escaped slash or an unparseable escape never
+// matches, and the method must match exactly (HEAD is not GET): it fails
+// closed. The rules are hostdispatcher.RouteAllowed's.
+func MatchRoute(method, escapedPath string) (Match, bool) {
+	segs, ok := splitPath(escapedPath)
+	if !ok {
+		return Match{}, false
+	}
+	for _, rt := range routes {
+		if rt.Method != method {
+			continue
+		}
+		want, _ := splitPath(rt.Pattern)
+		if len(want) != len(segs) {
+			continue
+		}
+		params := map[string]string{}
+		match := true
+		for i, w := range want {
+			if strings.HasPrefix(w, "{") && strings.HasSuffix(w, "}") {
+				params[w[1:len(w)-1]] = segs[i]
+				continue
+			}
+			if w != segs[i] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return Match{Route: rt, params: params}, true
+		}
+	}
+	return Match{}, false
+}
+
+func splitPath(p string) ([]string, bool) {
+	if !strings.HasPrefix(p, "/") {
+		return nil, false
+	}
+	raw := strings.Split(p[1:], "/")
+	out := make([]string, 0, len(raw))
+	for _, seg := range raw {
+		u, err := url.PathUnescape(seg)
+		if err != nil || u == "" || u == "." || u == ".." || strings.Contains(u, "/") {
+			return nil, false
+		}
+		out = append(out, u)
+	}
+	return out, true
+}
+
+// Tool is one /mcp tool allow-list entry.
+type Tool struct {
+	Name string
+	// Grant is the grant the tool needs; empty means every seat may call it.
+	Grant  string
+	Status Status
+}
+
+// tools is the closed set of /mcp tools a watch subject may call. A tool is
+// live only if every REST route it dials is a live route entry:
+// fishhawk_list_audit dials GET /v0/runs/{run_id}/audit and nothing else
+// (mcpserver registerListAudit). fishhawk_get_run_status is NOT listed: it
+// also reads the cross-chain audit and other routes outside the list.
+// fishhawk_request_specialist_job is NOT listed, and stays off even when
+// verification_jobs flips live: it spawns a runner on the daemon host, as for
+// the first-officer seat.
+var tools = []Tool{
+	{Name: "fishhawk_list_audit", Status: StatusLive},
+	{Name: "fishhawk_hold_dispatch", Grant: GrantHoldDispatch, Status: StatusPending},
+	{Name: "fishhawk_promote_queued_stage", Grant: GrantPromotion, Status: StatusPending},
+	{Name: "fishhawk_promote_merge_queue_entry", Grant: GrantPromotion, Status: StatusPending},
+}
+
+// Tools returns the /mcp tool allow-list (a fresh slice per call).
+func Tools() []Tool {
+	return append([]Tool(nil), tools...)
+}
+
+// MatchTool returns the tool allow-list entry named name (exact match).
+func MatchTool(name string) (Tool, bool) {
+	for _, t := range tools {
+		if t.Name == name {
+			return t, true
+		}
+	}
+	return Tool{}, false
+}

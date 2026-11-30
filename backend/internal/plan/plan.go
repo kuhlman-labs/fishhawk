@@ -243,6 +243,28 @@ func (p *Plan) IsPartialDelivery() bool {
 	return p != nil && p.Delivery == DeliveryPartial
 }
 
+// CarriesDecompositionAndSplit reports whether the plan carries BOTH a
+// decomposition with at least one sub-plan AND a split_proposal with at least
+// one phase (#5392). The two are mutually exclusive: a decomposition fans ONE
+// run's implement stage out into slices, while a split_proposal files each phase
+// as its own issue and makes the orchestrator skip the fan-out. A plan carrying
+// both passed the budget gate on the decomposition's credit and then ran whole,
+// over the cap, with no override.
+//
+// This is the ONE shared predicate behind every layer that refuses the pairing:
+// the plan.Parse semantic rule (checkDecompositionSplitExclusive), the
+// plan-upload guard (CheckDecompositionSplitExclusive) and the approval-time
+// classifier, so the layers cannot drift. The len() guards mirror the
+// orchestrator's fanoutIfDecomposed: an empty phases array files nothing and
+// does not suppress fan-out (TestFanout_EmptySplitProposalStillFansOut), so a
+// plan with an empty split_proposal is not refused here. A nil receiver reports
+// false.
+func (p *Plan) CarriesDecompositionAndSplit() bool {
+	return p != nil &&
+		p.Decomposition != nil && len(p.Decomposition.SubPlans) > 0 &&
+		p.SplitProposal != nil && len(p.SplitProposal.Phases) > 0
+}
+
 // GateRuntimeMinutes returns the runtime estimate the implement-budget gate must
 // evaluate: max(PredictedRuntimeMinutes, RawPredictedRuntimeMinutes) (#2862).
 //

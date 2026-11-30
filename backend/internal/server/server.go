@@ -66,6 +66,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/stagecheck"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/tracestore"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/userreport"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/webhook"
 )
 
@@ -956,6 +957,11 @@ type Config struct {
 	// projected from the newest run's cached spec).
 	CaptainStore *captain.Store
 
+	// WatchSeatRepo is the officer-of-the-watch seat store (ADR-151 D1/D2,
+	// E116.2 / #5711; watch_seat_identity.go). Wired from serve.go; nil
+	// refuses every watch token 503 watch_seat_unverifiable.
+	WatchSeatRepo watchseat.Repository
+
 	// UserReportCursors is the E81.1 user-report cursor store (#3771): the
 	// per-repository, per-source watermark over the forge's user-report
 	// feed. The comms gather (#3775 phase 4) reads it through a deferring
@@ -1236,6 +1242,10 @@ type Config struct {
 type Server struct {
 	cfg  Config
 	http *http.Server
+
+	// watchCaptainRead is the watch seat's captain-record seam (ADR-151 D1,
+	// watch_seat_identity.go), defaulted from cfg.CaptainStore in New.
+	watchCaptainRead watchCaptainReader
 
 	// promptIssueGetterOverride lets tests substitute a stub for
 	// the GitHub issue lookup the prompt handler depends on without
@@ -1625,6 +1635,7 @@ func New(cfg Config) *Server {
 	s := &Server{cfg: cfg, p95Cache: map[string]p95CacheEntry{}, transferSem: make(chan struct{}, 1),
 		mergeQueueBootAt: cfg.MergeQueueBootAt, mergeInFlight: newMergeInFlightRegistry(),
 		mergeQueueGateHolds: newMergeQueueGateHoldRegistry()}
+	s.watchCaptainRead = newWatchCaptainReader(cfg.CaptainStore)
 	s.logMergeCandidateTransferStartup()
 	if s.nowFunc == nil {
 		s.nowFunc = time.Now
