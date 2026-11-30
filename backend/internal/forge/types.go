@@ -467,6 +467,14 @@ type BranchProtection struct {
 	// and its results are classified `unknown` by mergegate rather
 	// than read as a bypass finding.
 	EnforceAdmins bool
+	// RequiredStatusChecksStrict mirrors classic protection's
+	// `required_status_checks.strict`: branches must be up to date
+	// with the base before merging. FALSE when the branch has no
+	// required-status-checks rule. Only the GitHub client populates
+	// it; the GitLab adapter leaves it false, and the ADR-150 D1
+	// depth clamp never reads it for a non-GitHub forge (that forge
+	// clamps as forge_unsupported first).
+	RequiredStatusChecksStrict bool
 }
 
 // RulesetRequiredCheck is one ruleset's contribution to a branch's

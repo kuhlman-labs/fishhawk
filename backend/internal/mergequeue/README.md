@@ -10,7 +10,7 @@ one-live-per-base rule and the lock order UNCHANGED; it adds only the
 operator's recorded merge intent and the line-turn read below. The SQL is hand-written pgx, with no sqlc (same precedent as
 `backend/internal/concurrency`).
 
-This package is persistence only. It never reads stage, PR or forge state and
+This package is persistence plus one pure evaluator (§ "Effective depth (D1)"). It never reads stage, PR or forge state and
 never writes audit rows. The server's serializer (pump, auto-advance, pass
 start, verdict/merge/close hooks, audit categories) owns when each method is
 called and what reason a settle carries.
@@ -1029,3 +1029,42 @@ first.
   operator who never merges stalls the base. Exception: a re-open of the run
   (fix-up, conflict resolution) or a head reset drops it (#4352), and the run
   re-enters at the tail. ADR-093 merge-on-pass removes the stall.
+
+## Effective depth (D1)
+
+`depth.go` is ADR-150 D1's effective-depth evaluator (#5645). It is PURE:
+`ResolveDepth(DepthInputs) EffectiveDepth` performs no I/O. The caller reads
+every input (the server's `trainDepthResolver`, `merge_queue_depth.go`, owns
+the forge read, its cache and the `TrainStore` read) and this package only
+decides.
+
+| Reason (`DepthReason`) | Input (`DepthInputs`) | Source the caller reads |
+|---|---|---|
+| `merge_method_rebase` | `MergeMethodRebase` | the admission spec's `merge_method: rebase` |
+| `forge_unsupported` | `ForgeUnsupported` | the run's forge family is not GitHub |
+| `base_requires_up_to_date` | `ClassicStrict`, `RulesetStrict`, `MergeQueueRule` (any) | classic `required_status_checks.strict`; an active ruleset's `strict_required_status_checks_policy`; an active `merge_queue` rule |
+| `protection_unreadable` | `ProtectionUnreadable` | the protection read failed or could not be made |
+| `capability_absent` | `CapabilityAbsent` | `CapabilityOutcome`'s newest outcome is `absent` |
+| `base_stopped` | `Stopped` | `Train(base).Stopped` (D6) |
+| `declaration_unreadable` | `DeclarationUnreadable` | the admission spec does not parse — extension beyond ADR-150 D1's list |
+| `train_state_unreadable` | `TrainStateUnreadable` | the `Train` or `CapabilityOutcome` read failed — extension beyond ADR-150 D1's list |
+
+- **Order.** `Reasons` lists every reason that fired in the table's order
+  (`DepthReasons()` is the closed list); `nil` when none fired.
+- **Depth.** 1 when any reason fired, else `Declared`. A `Declared` below 1 is
+  treated as 1.
+- **Declared 1 carries no reason.** A declared depth of 1 is the declaration,
+  not a clamp, so it resolves `(1, nil)` whatever else is set.
+- **Fail closed.** `declaration_unreadable` short-circuits: the result is
+  `(1, [declaration_unreadable])` and no other reason is listed, because no
+  declaration was read. `train_state_unreadable` extends D1's
+  `protection_unreadable` rule to the train-state inputs.
+- **Capability lift.** The store keeps only the newest outcome per base, and
+  `CapabilityOutcome` reads the newest across the repository's bases, so a
+  newer `present` lifts an `absent` clamp.
+- **Rebuild signal.** `EffectiveDepth.Signal()` returns `DepthSignal{Depth,
+  Inputs}`, comparable with `==`. A caller keeps the signal it built against
+  and compares it with the current one; a change is the caller's
+  `Rebuild(depth_changed)`. `DepthInputs` holds comparable scalars only, and
+  `TestDepthSignal_ChangesOnEveryInput` requires a flip per field, so a new
+  input cannot be added without reaching the signal.
