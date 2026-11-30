@@ -1,0 +1,14 @@
+id: scenario:issue-5663/configured-line-reports-bounds
+statement: With FISHHAWK_GATE_MEMORY=6G and FISHHAWK_GATE_CPUS=1 set (and FISHHAWK_GATE_ISOLATION=clone, so no runtime is needed), the runner's gate_isolation_configured log line carries "memory":"6g","cpus":"1", and the cache field is still the line's last field. With both unset, it carries "memory":"","cpus":"".
+verify_hint: 'CLI surface: run the built fishhawk-runner with the env above and the same flags as the previous criterion. Read the gate_isolation_configured JSON line from its output; it is printed before backend contact.'
+steps: With the runner built from the sanctioned checkout, ran env -i PATH=/usr/bin:/bin HOME=$HOME FISHHAWK_GATE_ISOLATION=clone FISHHAWK_GATE_MEMORY=6G FISHHAWK_GATE_CPUS=1 fishhawk-runner --run-id 11111111-2222-3333-4444-555555555555 --backend-url https://api.fishhawk.test --workflow feature_change --stage plan. Then ran it with only FISHHAWK_GATE_ISOLATION=clone, and again with both bound variables set to the empty string.
+assertions:
+    expected: '"memory":"6g","cpus":"1" with cache last; "memory":"","cpus":"" when unset'
+    observed_at_record: 'Bounded: {"event":"gate_isolation_configured","mode":"clone",...,"memory":"6g","cpus":"1","allowlist_entries":0,"build":"allow","cache":"process"}. Unset and empty: "memory":"","cpus":"". In both, cache is the last field.'
+    repro_handle: env -i PATH=/usr/bin:/bin HOME=$HOME FISHHAWK_GATE_ISOLATION=clone FISHHAWK_GATE_MEMORY=6G FISHHAWK_GATE_CPUS=1 fishhawk-runner --run-id 11111111-2222-3333-4444-555555555555 --backend-url https://api.fishhawk.test --workflow feature_change --stage plan | grep gate_isolation_configured
+origin:
+    issue: 5663
+    pr: 5805
+    run_id: 3bf7811f-d3c5-4ec9-89b6-185015114d9e
+    head_sha: 4b64ef64439994b9f8f1b0d121e1f9500def50ce
+    recorded_at: 2026-11-30T14:09:35Z
