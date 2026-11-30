@@ -44,7 +44,12 @@ const (
 	// verify-only pass joins (ADR-092 D3 / #4200): "local-verify:<host>". A
 	// pass runs no agent, so it never waits behind a queued full implement.
 	VerifyGroupPrefix = "local-verify:"
-	// DefaultVerifyLimit is the verify group's slot count.
+	// DefaultVerifyLimit is the verify group's BUILT-IN slot count: rung (c)
+	// of the server's governing ladder for local-verify:<host> (ADR-094
+	// Amendment A6), used when no fresh host-dispatcher host_group_limits
+	// declaration for the run's account and the marker's label names verify
+	// and fishhawkd's --default-host-group-limit does not either. Specialist
+	// jobs fall back to it too (specialistjob AdmitParams.VerifyLimit).
 	DefaultVerifyLimit = 1
 	// MaxLimit bounds a declared limit (matches the 0097 CHECK).
 	MaxLimit = 64
@@ -60,8 +65,11 @@ const (
 	DefaultHostCapacity = 3
 	// PreviewTargetGroupName is the built-in host-scoped group a stage that
 	// drives the host's one preview target declares (key
-	// "host:<host>:preview-target", PreviewTargetGroupKey). It is held at
-	// limit 1: a host group's limit is never spec-set.
+	// "host:<host>:preview-target", PreviewTargetGroupKey). A host group's
+	// limit is never spec-set: the HOST operator sizes it (its dispatcher's
+	// host_group_limits declaration, else fishhawkd's
+	// --default-host-group-limit; ADR-094 Amendment A6), and the built-in
+	// fallback is 1.
 	PreviewTargetGroupName = "preview-target"
 	// QueueTTL is how long a queued row stays live without a refresh. A row
 	// older than this is skipped by everyone behind it and, when its owner

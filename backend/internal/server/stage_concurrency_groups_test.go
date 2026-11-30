@@ -345,7 +345,10 @@ func TestConcurrencyQueuedMessage_KeepsSubstrings(t *testing.T) {
 // on host entries. The host implement group takes the host default, every
 // other host group takes hostScopedGroupLimit, and only a repository entry
 // keeps its own limit. (Host verify is refused outright:
-// TestDeclaredGroupRequests_HostVerifyReserved.)
+// TestDeclaredGroupRequests_HostVerifyReserved.) The spec's own limit never
+// reaches a host group after resolution either: applyHostGroupLimits then
+// replaces preview-target's placeholder with the HOST operator's governing
+// limit (ADR-094 A6), leaving implement and the repository entries alone.
 func TestDeclaredGroupRequests_HostKeyLimitOverrideUnconditional(t *testing.T) {
 	decl := &spec.StageConcurrency{Groups: []spec.StageConcurrencyGroup{
 		{Group: "implement", Scope: spec.ConcurrencyScopeHost, Limit: 2},
@@ -365,6 +368,69 @@ func TestDeclaredGroupRequests_HostKeyLimitOverrideUnconditional(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("declaredGroupRequests =\n%+v\nwant\n%+v", got, want)
+	}
+	sized := applyHostGroupLimits(got, "h1", hostLimits{declaredGroups: map[string]int{"preview-target": 3, "deploy-target": 5, "docs": 5}})
+	want[1].Limit = 3
+	if !slices.Equal(sized, want) {
+		t.Errorf("applyHostGroupLimits(declared) =\n%+v\nwant\n%+v (preview-target at the host's 3, the spec's 2 never used)", sized, want)
+	}
+}
+
+// TestApplyHostGroupLimits (ADR-094 A6 item 2): every host-scoped group of
+// the host other than capacity and implement takes its governing limit from
+// the ladder: a declared entry (local-verify:h1, preview-target) beats a
+// fishhawkd default, a default (gpu) beats the built-in, and an absent name
+// (docs) takes the built-in 1. The capacity group, local-implement:h1, a
+// repository group and another host's group keep their limits, even though
+// the maps carry capacity, implement and the repository group's name, so each
+// skip is isolated. An empty host is the unknown host.
+func TestApplyHostGroupLimits(t *testing.T) {
+	limits := hostLimits{capacity: 3,
+		declaredGroups: map[string]int{"verify": 2, "preview-target": 4, "implement": 9, "capacity": 9},
+		defaultGroups:  map[string]int{"verify": 7, "gpu": 5, "capacity": 9, "implement": 9},
+	}
+	set := []concurrency.GroupRequest{
+		{Key: "local-implement:h1", Limit: 1},
+		{Key: "local-verify:h1", Limit: 1},
+		{Key: "host:h1:preview-target", Limit: 1},
+		{Key: "host:h1:gpu", Limit: 1},
+		{Key: "host:h1:docs", Limit: 6},
+		{Key: "host:h1:capacity", Limit: 3},
+		{Key: "host:h2:preview-target", Limit: 1},
+		{Key: "spec:o/r:gpu", Limit: 2},
+	}
+	want := []concurrency.GroupRequest{
+		{Key: "local-implement:h1", Limit: 1},
+		{Key: "local-verify:h1", Limit: 2},
+		{Key: "host:h1:preview-target", Limit: 4},
+		{Key: "host:h1:gpu", Limit: 5},
+		{Key: "host:h1:docs", Limit: hostScopedGroupLimit},
+		{Key: "host:h1:capacity", Limit: 3},
+		{Key: "host:h2:preview-target", Limit: 1},
+		{Key: "spec:o/r:gpu", Limit: 2},
+	}
+	if got := applyHostGroupLimits(slices.Clone(set), "h1", limits); !slices.Equal(got, want) {
+		t.Errorf("applyHostGroupLimits =\n%+v\nwant\n%+v", got, want)
+	}
+	unknown := []concurrency.GroupRequest{{Key: concurrency.VerifyGroupKey(""), Limit: 1}}
+	if got := applyHostGroupLimits(unknown, "", limits); got[0].Limit != 2 {
+		t.Errorf("applyHostGroupLimits(unknown host) = %+v, want local-verify:unknown at 2", got)
+	}
+	for _, tc := range []struct {
+		limits     hostLimits
+		name       string
+		wantLimit  int
+		wantSource string
+	}{
+		{limits, "verify", 2, hostCapacitySourceDeclaration},
+		{limits, "gpu", 5, hostCapacitySourceFishhawkdDefault},
+		{limits, "docs", hostScopedGroupLimit, hostCapacitySourceDefault},
+		{hostLimits{}, "verify", concurrency.DefaultVerifyLimit, hostCapacitySourceDefault},
+		{hostLimits{}, concurrency.PreviewTargetGroupName, hostScopedGroupLimit, hostCapacitySourceDefault},
+	} {
+		if n, src := tc.limits.groupLimit(tc.name); n != tc.wantLimit || src != tc.wantSource {
+			t.Errorf("groupLimit(%q) = %d, %q; want %d, %q", tc.name, n, src, tc.wantLimit, tc.wantSource)
+		}
 	}
 }
 
