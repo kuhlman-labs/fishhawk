@@ -957,6 +957,7 @@ field (`[]` visits every element):
 - `campaigns[].pending_amendments.items[].amendment.reason`
 - `campaigns[].pending_amendments.items[].amendment.decision_reason`
 - `campaigns[].pending_amendments.items[].amendment.paths[].path`
+- `campaigns[].campaign.working_dir`
 - `campaigns[].items[].expedite_reason`
 - `campaigns[].items[].awaiting.dispatch_hold.reason`
 - `campaigns[].items[].awaiting.host_dispatcher.refusal_detail`
@@ -968,7 +969,11 @@ field (`[]` visits every element):
 - `merge_queue[].ejections[].reason`
 - `merge_queue[].ejections[].forge_detail`
 
-Not listed, by review: the campaign hotfix hold has no reason field;
+`campaigns[].campaign.operator_agent` is OMITTED on the watch read
+(`composeCampaign` clears it): it is caller-written delegation JSON whose
+string members are not grammar-bounded, and an envelope cannot be applied
+inside raw JSON. The campaign status read still returns it. Not listed, by
+review: the campaign hotfix hold has no reason field;
 `awaiting.reason` is a closed server vocabulary; `current_head_unavailable`
 is a closed vocabulary. `TestWatchContainment_EveryStringFieldClassified`
 fails on a string field of the response family that is neither inventoried
@@ -1004,7 +1009,7 @@ opaque. Refusals, each with no events and no cursor:
 
 | Condition | Answer |
 |---|---|
-| not `<version>.<base64url>`, bad JSON, unknown key, transaction 0 or a negative sequence | `400 invalid_watch_cursor`, `details.reason` `malformed` |
+| not `<version>.<base64url>`, bad JSON, unknown key, transaction 0, a negative sequence, or an `f` that is neither empty nor 16 lowercase hex | `400 invalid_watch_cursor`, `details.reason` `malformed` |
 | a version other than `w1` | `400 invalid_watch_cursor`, `details.reason` `version` |
 | another repository's cursor | `400 invalid_watch_cursor`, `details.reason` `repo_mismatch` |
 | a position beyond the cluster's next transaction id (a logical dump/restore onto a new cluster) | `400 watch_events_cursor_ahead` |
@@ -1021,7 +1026,9 @@ values but not the transaction counter, which restarts lower on the new
 cluster. A cursor from before the restore is ahead of every new transaction,
 so without the refusal the feed would silently deliver nothing until the
 counter caught up. The feed checks the position against
-`pg_current_xact_id()` and answers `watch_events_cursor_ahead`
+`pg_snapshot_xmax(pg_current_snapshot())`, the cluster's next transaction id
+(never `pg_current_xact_id()`, which would assign a transaction id on every
+read), and answers `watch_events_cursor_ahead`
 (`TestWatchEvents_CursorAheadRefused`).
 
 **Commit-horizon delivery.** The feed orders rows by `(xact_id, sequence)`
@@ -1069,7 +1076,12 @@ category's allow-listed payload keys (`watchEventPayloadAllowList`), each
 validated by class: an id must parse as a UUID, a closed-vocabulary token
 must be a snake_case word, a timestamp must parse as RFC 3339, a SHA must be
 lowercase hex, a number or boolean must have that JSON type; anything else,
-and every unlisted key, is dropped. A key marked *(text)* is untrusted text
+and every unlisted key, is dropped. A token is checked by GRAMMAR
+(lowercase snake_case, at most 64 characters), not by membership in its
+vocabulary, so a grammar-conforming value outside the vocabulary is emitted
+raw. That bounded grammar is the accepted exemption from enveloping: every
+token key is written from a server vocabulary today
+(`TestWatchEvents_TokenClassIsBoundedGrammar`). A key marked *(text)* is untrusted text
 returned inside one watch text envelope (for `paths`, each element's `path`;
 its `operation` is a token). A key marked *(run)* names a run that must pass
 the same visibility as the event's own run (account ownership plus repository
@@ -1118,7 +1130,15 @@ merge or ejection row). `TestOpenAPI_WatchEventsDocumented` pins this table to
 account, then its run (cached per request) must be in this repository and
 pass `runRowVisible`; `run.ErrNotFound` reads not visible. A run-less
 campaign row is scoped by its payload `campaign_id`; the campaign's account
-(`GetCampaignAccountID`, cached) must pass `watchRowVisible`. An untenanted
+(`GetCampaignAccountID`, cached) must pass `watchRowVisible`, and a failed
+account read (not `campaign.ErrNotFound`) stops the page before the row
+(`TestWatchEvents_CampaignVisibilityReadErrorStopsPageBeforeEvent`). The
+REPOSITORY scoping of a run-less campaign row is the feed statement's
+responsibility alone (`campaigns.repo`, joined on the payload `campaign_id`;
+`TestRepositoryFeed_FiltersRepoCategoryAccount`): the handler re-checks a
+per-run row's repository but not a campaign's. A per-run row's
+`campaign_id` is the id the visible run's payload carries; the campaign is
+not read for it. An untenanted
 caller sees untenanted rows only
 (`TestWatchEvents_ForeignAccountAndForeignRepoEventsDropped`,
 `TestWatchEvents_UntenantedCallerSeesNoTenantedRows`). Every run id a field

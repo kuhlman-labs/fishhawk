@@ -14,7 +14,8 @@ package server
 //
 // Cursor. `w1.` + base64url(JSON {x, s, r, f}): the feed position (x the
 // xact_id decimal, s the sequence), r the first 8 hex of sha256(repo), and f
-// the snapshot fingerprint at issue time. A malformed, unknown-version or
+// the snapshot fingerprint at issue time (empty or 16 lowercase hex; any
+// other f is malformed). A malformed, unknown-version or
 // other-repository cursor is a 400 invalid_watch_cursor; it is NEVER read as
 // empty, because restarting at the horizon would drop the events between the
 // stored position and now. A cursor beyond the cluster's transaction horizon
@@ -31,7 +32,8 @@ package server
 //
 // Projection. Every event carries only the allow-listed payload keys of its
 // category (watchEventPayloadAllowList), each validated by class: an id must
-// parse as a UUID, a token must be a snake_case word, a timestamp must parse,
+// parse as a UUID, a token must be a bounded snake_case word (a grammar, not a
+// closed-set check), a timestamp must parse,
 // a SHA must be hex; anything else is dropped. Free text is returned only
 // inside a watch text envelope (watchEnvelope). Every run id an event names
 // (its own run_id or an allow-listed run-id field) passes runRowVisible; a
@@ -190,8 +192,12 @@ const (
 	// watchFieldStageID names a stage; it must parse as a UUID and is
 	// omitted with its paired run (watchFieldSpec.Run).
 	watchFieldStageID
-	// watchFieldToken is a closed server vocabulary value; it must be a
-	// snake_case word (watchTokenPattern).
+	// watchFieldToken is a server vocabulary value, validated by GRAMMAR
+	// (watchTokenPattern: lowercase snake_case, at most 64 characters), not
+	// by membership in its vocabulary, so a grammar-conforming value outside
+	// the vocabulary is emitted raw. This bounded grammar is the accepted
+	// exemption from the E7 envelope: every token key is written from a
+	// server vocabulary today (TestWatchEvents_TokenClassIsBoundedGrammar).
 	watchFieldToken
 	// watchFieldBool and watchFieldNumber must be a JSON bool / number.
 	watchFieldBool
@@ -219,6 +225,11 @@ type watchFieldSpec struct {
 var (
 	watchTokenPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_]{0,63}$`)
 	watchSHAPattern   = regexp.MustCompile(`^[0-9a-f]{7,64}$`)
+	// watchFingerprintPattern is the only non-empty cursor fingerprint the
+	// read issues (watchSnapshotFingerprint). The cursor is unsigned, so a
+	// forged f of any other shape is refused rather than copied into every
+	// event cursor of the page.
+	watchFingerprintPattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
 )
 
 // Shorthand field specs for the allow-list.
@@ -346,6 +357,11 @@ func decodeWatchCursor(raw, repo string) (audit.FeedPosition, string, string) {
 	// An issued cursor is never at transaction 0 (the zero position is "no
 	// cursor"), so such a body is malformed, never an implicit restart.
 	if err != nil || xact == 0 || c.S < 0 {
+		return audit.FeedPosition{}, "", watchCursorMalformed
+	}
+	// f is re-encoded into every delivered event's cursor, so an unbounded
+	// client-supplied value would multiply into the response body.
+	if c.F != "" && !watchFingerprintPattern.MatchString(c.F) {
 		return audit.FeedPosition{}, "", watchCursorMalformed
 	}
 	if c.R != watchRepoTag(repo) {
@@ -613,6 +629,10 @@ func (c *watchComposer) watchEventFor(fe audit.FeedEntry, campAccts map[uuid.UUI
 			ev.StageID = e.StageID.String()
 		}
 	} else {
+		// A run-less campaign row's REPOSITORY scoping is the feed
+		// statement's responsibility alone (its payload campaign_id joined
+		// to campaigns.repo, TestRepositoryFeed_FiltersRepoCategoryAccount);
+		// only the campaign's account is re-checked here.
 		raw, _ := payload["campaign_id"].(string)
 		id, err := uuid.Parse(raw)
 		if err != nil {
@@ -633,12 +653,14 @@ func (c *watchComposer) watchEventFor(fe audit.FeedEntry, campAccts map[uuid.UUI
 			return watchEvent{}, false, nil
 		}
 	}
+	// On a per-run row, campaign_id is an id the visible run's own payload
+	// carries; the campaign itself is not read or visibility-checked.
 	if raw, ok := payload["campaign_id"].(string); ok {
 		if id, err := uuid.Parse(raw); err == nil {
 			ev.CampaignID = id.String()
 		}
 	}
-	ev.Fields = c.watchEventFields(e.Category, payload)
+	ev.Fields = c.watchEventFields(watchEventPayloadAllowList[e.Category], payload)
 	return ev, true, nil
 }
 
@@ -651,11 +673,13 @@ func watchEntryAccount(e *audit.Entry) string {
 	return e.AccountID.String()
 }
 
-// watchEventFields projects payload through the category's allow-list. A run
-// id that is not visible (or unreadable) is omitted with its paired stage id.
-func (c *watchComposer) watchEventFields(category string, payload map[string]any) map[string]any {
+// watchEventFields projects payload through allow, one category's
+// allow-list row. A run id that is not visible (or unreadable) is omitted with
+// its paired stage id (watchFieldSpec.Run). No production row pairs a stage
+// id yet; TestWatchEventFields_DeniedRunOmitsPairedStage drives the pairing
+// through a synthetic row so the rule holds before a payload relies on it.
+func (c *watchComposer) watchEventFields(allow map[string]watchFieldSpec, payload map[string]any) map[string]any {
 	out := map[string]any{}
-	allow := watchEventPayloadAllowList[category]
 	denied := map[string]bool{}
 	for key, spec := range allow {
 		if spec.Class != watchFieldRunID {

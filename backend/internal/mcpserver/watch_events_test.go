@@ -381,7 +381,7 @@ func TestAwaitWatchEvents_InitializedReturnsImmediately(t *testing.T) {
 	r.reviewPollInterval = time.Hour
 	// TimeoutSeconds bounds the test if the early return were lost (the
 	// tool would then poll to a timeout instead of initializing).
-	_, out, err := r.awaitWatchEvents(context.Background(), nil, awaitWatchEventsInput{Repo: "acme/widgets", Cursor: "  ", TimeoutSeconds: 1})
+	_, out, err := r.awaitWatchEvents(context.Background(), nil, awaitWatchEventsInput{Repo: "acme/widgets", Cursor: "", TimeoutSeconds: 1})
 	if err != nil {
 		t.Fatalf("await: %v", err)
 	}
@@ -478,6 +478,10 @@ func TestAwaitWatchEvents_RefusalIsToolError(t *testing.T) {
 	}{
 		{"400 invalid_watch_cursor", func(*server.Config) {}, map[string]any{"repo": wsmRepo, "cursor": "w1.!!!"}, "invalid_watch_cursor"},
 		{"400 version", func(*server.Config) {}, map[string]any{"repo": wsmRepo, "cursor": "w9.e30"}, "invalid_watch_cursor"},
+		// A non-empty whitespace-only cursor is malformed, never an empty
+		// one: the tool sends it verbatim and the backend refuses it, where
+		// trimming it would silently re-initialize at the horizon.
+		{"400 whitespace-only cursor", func(*server.Config) {}, map[string]any{"repo": wsmRepo, "cursor": "  "}, "invalid_watch_cursor"},
 		{"403 insufficient_scope", func(c *server.Config) {
 			c.APITokenRepo.(*stubMCPAPITokens).tok.Scopes = []string{"read:runs"}
 		}, map[string]any{"repo": wsmRepo}, "insufficient_scope"},

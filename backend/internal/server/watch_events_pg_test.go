@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"testing"
 	"time"
 
@@ -130,10 +131,30 @@ func (f *wevPG) pollFor(s *Server, acct uuid.UUID, cursor string, want ...uuid.U
 	}
 }
 
+// xactOf reads an audit row's writing transaction id.
+func (f *wevPG) xactOf(id uuid.UUID) uint64 {
+	f.t.Helper()
+	var raw string
+	if err := f.pool.QueryRow(context.Background(), `SELECT xact_id::text FROM audit_entries WHERE id = $1`, id).Scan(&raw); err != nil {
+		f.t.Fatalf("read xact_id of %s: %v", id, err)
+	}
+	x, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		f.t.Fatalf("xact_id %q: %v", raw, err)
+	}
+	return x
+}
+
 // TestWatchEventsPG_RestartResumesWithNoGap: a session stores its cursor, rows
 // are appended (in-repository run and campaign rows, plus a foreign-repository
 // and a foreign-account row), and a fresh server reading with the stored
-// cursor returns exactly the post-cursor in-repository rows.
+// cursor returns the post-cursor in-repository rows in order and never the
+// foreign or unlisted ones. The pre-session row is tolerated only as the
+// documented at-least-once start overlap (audit README, "Start"): the
+// test cluster is shared across test binaries, so another binary's open
+// writing transaction can hold the init horizon at or below that row's
+// transaction. It must be absent when its transaction is below the init
+// cursor's position (as TestRepositoryFeed_ZeroAfterStartsAtHorizon).
 func TestWatchEventsPG_RestartResumesWithNoGap(t *testing.T) {
 	f := newWevPG(t)
 	acctA, acctB := f.account(), f.account()
@@ -154,17 +175,34 @@ func TestWatchEventsPG_RestartResumesWithNoGap(t *testing.T) {
 	inCamp := f.appendCampaign(campA, acctA, "campaign_advanced")
 	unlisted := f.appendRun(runA, "plan_approved") // not a watch category
 
+	initPos, _, reason := decodeWatchCursor(init.NextCursor, wevPGRepo)
+	if reason != "" {
+		t.Fatalf("init cursor %q: %s", init.NextCursor, reason)
+	}
+	beforeXact := f.xactOf(before)
+
 	restarted := New(f.cfg)
 	resp := f.pollFor(restarted, acctA, init.NextCursor, inRun, inCamp)
-	got := wevEntryIDs(resp)
-	want := []string{inRun.String(), inCamp.String()}
-	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
-		t.Fatalf("restart read = %v, want exactly %v (before %s, foreign repo %s, foreign account %s, unlisted %s)",
-			got, want, before, foreignRepo, foreignAcct, unlisted)
+	var rest []watchEvent
+	for _, ev := range resp.Events {
+		switch ev.EntryID {
+		case before.String():
+			if beforeXact < initPos.Xact {
+				t.Fatalf("the pre-session row %s (xact %d) below the init horizon %d was delivered", before, beforeXact, initPos.Xact)
+			}
+			continue // the documented start overlap
+		case foreignRepo.String(), foreignAcct.String(), unlisted.String():
+			t.Fatalf("restart read delivered %s (foreign repo %s, foreign account %s, unlisted %s)",
+				ev.EntryID, foreignRepo, foreignAcct, unlisted)
+		}
+		rest = append(rest, ev)
 	}
-	if resp.Events[0].Kind != watchKindHoldSet || resp.Events[0].RunID != runA.String() ||
-		resp.Events[1].Kind != watchKindCampaignItemState || resp.Events[1].CampaignID != campA.String() {
-		t.Fatalf("events = %+v", resp.Events)
+	if len(rest) != 2 || rest[0].EntryID != inRun.String() || rest[1].EntryID != inCamp.String() {
+		t.Fatalf("restart read = %v, want %s then %s (before %s)", wevEntryIDs(resp), inRun, inCamp, before)
+	}
+	if rest[0].Kind != watchKindHoldSet || rest[0].RunID != runA.String() ||
+		rest[1].Kind != watchKindCampaignItemState || rest[1].CampaignID != campA.String() {
+		t.Fatalf("events = %+v", rest)
 	}
 	// Re-reading from the returned cursor does not re-deliver them (single
 	// shot: a negative assertion).

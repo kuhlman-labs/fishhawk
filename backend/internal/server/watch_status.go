@@ -573,6 +573,10 @@ func (s *Server) watchCampaignItems(ctx context.Context, c *campaign.Campaign) (
 // composeCampaign builds one campaign's section.
 func (c *watchComposer) composeCampaign(cp *campaign.Campaign) watchCampaign {
 	out := watchCampaign{Campaign: toCampaignResponse(cp)}
+	// operator_agent is caller-written delegation JSON stored verbatim; its
+	// string members are unbounded and raw JSON cannot be enveloped, so the
+	// watch read omits it (the campaign status read still returns it).
+	out.Campaign.OperatorAgent = nil
 	items, err := c.s.watchCampaignItems(c.ctx, cp)
 	if err != nil {
 		c.addUnavailable(watchUnavailable{Source: watchSourceCampaignItems, Reason: watchReasonReadFailed, CampaignID: cp.ID.String()})

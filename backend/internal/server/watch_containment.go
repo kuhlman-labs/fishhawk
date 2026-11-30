@@ -65,7 +65,10 @@ func watchEnvelope(s string) string {
 // so only the run holds are listed; the awaiting block's reason
 // (campaign_item_awaiting.go) is a closed server vocabulary set through
 // setAwaitingReason, and campaigns.go's next-action detail is server-constant
-// text that the watch read does not carry, so neither is listed.
+// text that the watch read does not carry, so neither is listed. The
+// campaign's operator_agent is caller-written delegation JSON whose string
+// members are not grammar-bounded and which an envelope cannot be applied
+// inside, so composeCampaign omits it from the watch read instead.
 var watchUntrustedFieldPaths = []string{
 	// Top-level pending scope amendments.
 	"pending_amendments[].reason",
@@ -75,6 +78,9 @@ var watchUntrustedFieldPaths = []string{
 	"campaigns[].pending_amendments.items[].amendment.reason",
 	"campaigns[].pending_amendments.items[].amendment.decision_reason",
 	"campaigns[].pending_amendments.items[].amendment.paths[].path",
+	// The campaign row: working_dir is caller-written at campaign create
+	// and checked only for being absolute, so it can carry any text.
+	"campaigns[].campaign.working_dir",
 	// Campaign items.
 	"campaigns[].items[].expedite_reason",
 	"campaigns[].items[].awaiting.dispatch_hold.reason",

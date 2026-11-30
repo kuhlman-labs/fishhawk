@@ -245,7 +245,11 @@ watch_events_unconfigured. A refusal is a tool error, never an empty result.
 func (r *runResolver) awaitWatchEvents(ctx context.Context, req *mcp.CallToolRequest, in awaitWatchEventsInput) (*mcp.CallToolResult, awaitWatchEventsOutput, error) {
 	// GetWatchEvents validates repo as owner/name before the HTTP hop.
 	repo := strings.TrimSpace(in.Repo)
-	cursor := strings.TrimSpace(in.Cursor)
+	// The cursor is opaque and passed VERBATIM: only a genuinely empty one
+	// initializes. Trimming would turn a non-empty malformed cursor (a
+	// whitespace-only one) into a silent restart at the horizon instead of
+	// the backend's 400 invalid_watch_cursor.
+	cursor := in.Cursor
 
 	// Progress heartbeat and caps exactly as fishhawk_await_audit: a
 	// client progressToken unlocks the 7200s cap AND a per-tick keep-alive;

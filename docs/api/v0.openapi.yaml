@@ -4167,6 +4167,7 @@ components:
         - `campaigns[].pending_amendments.items[].amendment.reason`
         - `campaigns[].pending_amendments.items[].amendment.decision_reason`
         - `campaigns[].pending_amendments.items[].amendment.paths[].path`
+        - `campaigns[].campaign.working_dir`
         - `campaigns[].items[].expedite_reason`
         - `campaigns[].items[].awaiting.dispatch_hold.reason`
         - `campaigns[].items[].awaiting.host_dispatcher.refusal_detail`
@@ -4177,6 +4178,10 @@ components:
         - `merge_queue[].head_of_line.yield_detail`
         - `merge_queue[].ejections[].reason`
         - `merge_queue[].ejections[].forge_detail`
+
+        `campaigns[].campaign.operator_agent` is omitted on this read: it is
+        caller-written delegation JSON that an envelope cannot contain. The
+        campaign status read returns it.
       required: [repo, generated_at, campaigns, campaigns_truncated, runs, runs_truncated, unavailable]
       properties:
         repo: { type: string }
@@ -4449,8 +4454,10 @@ components:
       type: object
       description: |
         One audit-backed change. `fields` carries only the category's
-        allow-listed payload keys, each validated by class (UUID, closed
-        token, RFC 3339 time, hex SHA, number, boolean); every free-text value
+        allow-listed payload keys, each validated by class (UUID, token,
+        RFC 3339 time, hex SHA, number, boolean; a token is checked by a
+        bounded snake_case grammar, not against its vocabulary, and is not
+        enveloped); every free-text value
         is a watch text envelope, and every run id passes the caller's run
         visibility (a denied run id is omitted with its stage id).
       required: [cursor, entry_id, sequence, kind, category, at, delivery, fields]
