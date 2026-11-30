@@ -2694,6 +2694,15 @@ type ShipPullRequestArgs struct {
 	ScenarioIDs      []string
 	RetiredScenarios []scenario.RetiredEntry
 
+	// PersistOutcome and PushAttempted carry the
+	// OutcomeAcceptanceScenariosNotPushed report (#5307): the non-push persist
+	// outcome (persist_skipped | persist_refused | persist_failed) and whether
+	// gitops.PushCommittedBranch was invoked and errored, so the push may have
+	// landed. Reason carries the redacted, bounded persist reason and Branch
+	// the run branch. Unused on every other outcome.
+	PersistOutcome string
+	PushAttempted  bool
+
 	// MergeCandidateResult, MergeCandidateReason and MergeCandidateOutputTail
 	// carry the OutcomeMergeCandidateVerified report (ADR-090 D3 / #4018):
 	// the result (passed | failed | not_executed), why a pass did not reach a
@@ -2996,6 +3005,11 @@ type AcceptanceCriterionEntry struct {
 const (
 	OutcomeAcceptanceScenariosPushed           = "acceptance_scenarios_pushed"
 	OutcomeAcceptanceScenarioRetirementDropped = "acceptance_scenario_retirement_dropped"
+	// OutcomeAcceptanceScenariosNotPushed (#5307) reports every NON-push exit
+	// of the post-verdict persist step, so the backend records the outcome the
+	// acceptance verdict hold waits for. It is NOT a push report: it writes no
+	// reported-head row and isPushReportOutcome leaves it on the default budget.
+	OutcomeAcceptanceScenariosNotPushed = "acceptance_scenarios_not_pushed"
 )
 
 // pullRequestAcceptanceScenariosPushedBody is the wire shape for
@@ -3021,6 +3035,23 @@ type pullRequestAcceptanceRetirementDroppedBody struct {
 	Outcome string                  `json:"outcome"`
 	Retired []scenario.RetiredEntry `json:"retired"`
 	Reason  string                  `json:"reason"`
+}
+
+// pullRequestAcceptanceScenariosNotPushedBody is the wire shape for
+// Outcome=="acceptance_scenarios_not_pushed" (#5307): the persist step's
+// non-push outcome, whether a push was attempted (true only when
+// PushCommittedBranch was invoked and errored, so the push may have landed),
+// the redacted bounded reason and the run branch. No head fields.
+//
+// CROSS-MODULE WIRE CONTRACT: the json tags MUST stay byte-identical to the
+// backend's server.pullRequestBody fields of the same name (the
+// ship_acceptance_scenarios_not_pushed pair in backend/internal/wirecontract).
+type pullRequestAcceptanceScenariosNotPushedBody struct {
+	Outcome        string `json:"outcome"`
+	PersistOutcome string `json:"persist_outcome"`
+	PushAttempted  bool   `json:"push_attempted,omitempty"`
+	Reason         string `json:"reason"`
+	Branch         string `json:"branch,omitempty"`
 }
 
 // MaxAcceptanceVerdictBytes is the runner-side bound on the acceptance
@@ -4056,6 +4087,20 @@ func (c *Client) ShipPullRequest(ctx context.Context, args ShipPullRequestArgs) 
 		})
 		if err != nil {
 			return nil, fmt.Errorf("upload: marshal acceptance retirement-dropped body: %w", err)
+		}
+		body = marshalled
+	case OutcomeAcceptanceScenariosNotPushed:
+		// Not-pushed persist report (#5307): the non-push outcome, whether a
+		// push was attempted, the caller-redacted reason and the run branch.
+		marshalled, err := json.Marshal(pullRequestAcceptanceScenariosNotPushedBody{
+			Outcome:        args.Outcome,
+			PersistOutcome: args.PersistOutcome,
+			PushAttempted:  args.PushAttempted,
+			Reason:         args.Reason,
+			Branch:         args.Branch,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("upload: marshal acceptance scenarios-not-pushed body: %w", err)
 		}
 		body = marshalled
 	case "scope_park":

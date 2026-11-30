@@ -539,6 +539,18 @@ import "sort"
 // the entry migrates into the per-category registry flag when E89 #4537
 // lands. A revert of #5473 KEEPS this registration and the deny-list entry,
 // because rows persisted before the revert outlive it.
+// #5307 added acceptance_scenarios_not_pushed, the stage-scoped row the
+// acceptance runner's signed NON-push persist report writes (persist_outcome,
+// push_attempted, reason, branch, attempt_sequence, report_key). It is
+// INTERNAL and chain-only, not an issue-comment surface (no Notifier method,
+// no activityCategories entry), and WITHHELD from run-bound reads: its reason
+// carries agent-choosable file names and git stderr (stripped, redacted and
+// bounded, still untrusted), so server/reads.go withholdScopeOverlapFromRunBound
+// carries a deny-list entry for it. Both this comment and that entry are
+// INTERIM under ADR-106's existing audit-category mechanism, not ADR-106
+// registry option B; the entry MUST migrate into the per-category registry
+// flag when E89 #4537 lands. A revert of #5307 KEEPS this registration and the
+// deny-list entry, because rows persisted before the revert outlive it.
 var KnownCategories = map[string]struct{}{
 	"acceptance_dispatched":                   {},
 	"acceptance_outcome_recorded":             {},
@@ -547,6 +559,7 @@ var KnownCategories = map[string]struct{}{
 	"acceptance_reopened":                     {},
 	"acceptance_scenario_regression":          {},
 	"acceptance_scenario_retirement_dropped":  {},
+	"acceptance_scenarios_not_pushed":         {},
 	"acceptance_scenarios_pushed":             {},
 	"acceptance_skipped_out_of_scope":         {},
 	"acceptance_stage_omitted":                {},

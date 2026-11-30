@@ -1347,7 +1347,7 @@ func TestShipPullRequest_PushReport_LeavesArmedPhaseUntouched(t *testing.T) {
 // The push-report values are set so a widened budget changes both the attempt
 // count (seven) and the sleep (a 10ms cap would give 30ms, not the blip's 70ms).
 func TestShipPullRequest_OtherOutcomes_KeepShortBudget(t *testing.T) {
-	for _, outcome := range []string{"", "pushed", "failed", "fixup_no_changes", OutcomeAcceptanceScenarioRetirementDropped} {
+	for _, outcome := range []string{"", "pushed", "failed", "fixup_no_changes", OutcomeAcceptanceScenarioRetirementDropped, OutcomeAcceptanceScenariosNotPushed} {
 		t.Run("outcome="+outcome, func(t *testing.T) {
 			st, c := newPushReportStub(t, http.StatusServiceUnavailable)
 			c.Backoff = 10 * time.Millisecond
@@ -1521,6 +1521,69 @@ func TestShipPullRequest_ConflictResolutionSummaryFitsCap(t *testing.T) {
 		}
 		if len(sent.ResolvedPaths) == 0 || len(sent.ResolvedPaths) >= len(paths) || !sent.ResolvedPathsTruncated || sent.ResolvedPaths[0] != paths[0] {
 			t.Errorf("paths = %d (truncated %t), want a non-empty head cut with the flag", len(sent.ResolvedPaths), sent.ResolvedPathsTruncated)
+		}
+	})
+}
+
+// TestShipPullRequest_AcceptanceScenariosNotPushed_WireBody pins the exact
+// wire keys of the not-pushed persist report (#5307) against an httptest
+// server's captured body: outcome, persist_outcome, push_attempted, reason and
+// branch, with branch and push_attempted omitted when empty or false. The
+// backend's pullRequestBody decodes it with DisallowUnknownFields, so a key
+// drift here is a 400 there (the ship_acceptance_scenarios_not_pushed pair).
+func TestShipPullRequest_AcceptanceScenariosNotPushed_WireBody(t *testing.T) {
+	var raw []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"stage_id":"s","outcome":"acceptance_scenarios_not_pushed"}`))
+	}))
+	defer srv.Close()
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("setup: keygen: %v", err)
+	}
+	c := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
+	keys := func(t *testing.T) map[string]any {
+		t.Helper()
+		var got map[string]any
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatalf("assert: body %q is not JSON: %v", raw, err)
+		}
+		return got
+	}
+
+	t.Run("full", func(t *testing.T) {
+		if _, err := c.ShipPullRequest(context.Background(), ShipPullRequestArgs{
+			RunID: "r", StageID: "s", PrivateKey: priv,
+			Outcome: OutcomeAcceptanceScenariosNotPushed, PersistOutcome: "persist_failed",
+			PushAttempted: true, Reason: "push: gitops: confirm pushed tip", Branch: "fishhawk/run-1",
+		}); err != nil {
+			t.Fatalf("ShipPullRequest: %v", err)
+		}
+		got := keys(t)
+		want := map[string]any{
+			"outcome": "acceptance_scenarios_not_pushed", "persist_outcome": "persist_failed",
+			"push_attempted": true, "reason": "push: gitops: confirm pushed tip", "branch": "fishhawk/run-1",
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("assert: body = %v, want exactly %v", got, want)
+		}
+	})
+	t.Run("omits_empty_branch_and_false_push_attempted", func(t *testing.T) {
+		if _, err := c.ShipPullRequest(context.Background(), ShipPullRequestArgs{
+			RunID: "r", StageID: "s", PrivateKey: priv,
+			Outcome: OutcomeAcceptanceScenariosNotPushed, PersistOutcome: "persist_skipped",
+			Reason: "no_run_branch",
+		}); err != nil {
+			t.Fatalf("ShipPullRequest: %v", err)
+		}
+		got := keys(t)
+		want := map[string]any{
+			"outcome": "acceptance_scenarios_not_pushed", "persist_outcome": "persist_skipped", "reason": "no_run_branch",
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("assert: body = %v, want exactly %v (branch and push_attempted omitted)", got, want)
 		}
 	})
 }

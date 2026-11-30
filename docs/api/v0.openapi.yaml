@@ -8855,7 +8855,7 @@ components:
           example: 3
         outcome:
           type: string
-          enum: [failed, pushed, fixup_pushed, fixup_no_changes, scope_park, conflict_resolution_pushed, merge_candidate_verified, acceptance_scenarios_pushed, acceptance_scenario_retirement_dropped]
+          enum: [failed, pushed, fixup_pushed, fixup_no_changes, scope_park, conflict_resolution_pushed, merge_candidate_verified, acceptance_scenarios_pushed, acceptance_scenario_retirement_dropped, acceptance_scenarios_not_pushed]
           description: |
             Present only on the non-success variants. `failed` (#742)
             reports a commit/push/PR-open failure (PR fields absent;
@@ -8945,6 +8945,31 @@ components:
             `acceptance_scenario_retirement_dropped` audit entry (idempotent
             per `stage_id` + `reason`), refreshes the status comment, 200, no
             transition.
+
+            `acceptance_scenarios_not_pushed` (#5307) reports every NON-push
+            exit of the acceptance runner's post-verdict scenario-corpus
+            persist step: `persist_outcome` (`persist_skipped`,
+            `persist_refused` or `persist_failed`) and a non-empty `reason`
+            are required; `push_attempted` is true only with `persist_failed`
+            and means the runner's push ran and errored, so the push may have
+            landed and the run-branch tip is UNCONFIRMED; `branch` is
+            optional and, when present, must be a valid git branch name of at
+            most 255 bytes with no control, format or separator characters.
+            Acceptance-stage only (400 `validation_failed` elsewhere) and
+            runner-signature only: a bearer caller is refused 403
+            `runner_signature_required`, so every row carries `auth_method`
+            `ed25519`. `reason` is UNTRUSTED runner-reported text
+            (agent-choosable file names and git stderr): the server strips
+            Unicode control, format and separator characters, redacts secret
+            patterns and bounds it to 1 KiB before it appends ONE stage-scoped
+            `acceptance_scenarios_not_pushed` audit entry per acceptance
+            attempt (idempotent on the attempt's newest
+            `acceptance_outcome_recorded` sequence + `persist_outcome` +
+            `push_attempted` + the reason's hash). It returns 200 with no
+            transition, no acceptance reopen and no status-comment refresh.
+            It is NOT a push report: it writes no reported-head row and
+            skips the forge-confirmation admission. The row is WITHHELD from
+            run-bound (`mcp:run:`) audit reads.
 
             `merge_candidate_verified` (ADR-090 D3 / E83.33 / #4018) reports
             the result of a runner VERIFY-ONLY merge-candidate pass: the runner
@@ -9065,6 +9090,19 @@ components:
             `acceptance_scenarios_pushed` only (E72.4 / #3328): the ids of
             the scenarios the commit persisted, each
             `scenario:issue-<N>/<criterion-id>`.
+        persist_outcome:
+          type: string
+          enum: [persist_skipped, persist_refused, persist_failed]
+          description: |
+            `acceptance_scenarios_not_pushed` only (#5307), required there:
+            the acceptance runner's non-push persist outcome.
+        push_attempted:
+          type: boolean
+          description: |
+            `acceptance_scenarios_not_pushed` only (#5307): true when the
+            runner's scenario-corpus push ran and errored, so it may have
+            landed and the run-branch tip is unconfirmed. Valid only with
+            `persist_outcome` `persist_failed`; omitted when false.
         retired:
           type: array
           items:
