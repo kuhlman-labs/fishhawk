@@ -120,7 +120,8 @@ This README is an INDEX (split 2026-10-29). Each section below lives, verbatim, 
 - Merge-candidate verdict transfer (ADR-096 D1/D2/D5, ADR-098 D3, E87.2 / #4293)
 - Consolidated fan-in verify hold (`fanin_verify.go`, ADR-090 D5 / #4018, #4812)
 - Effective train depth (`merge_queue_depth.go`, ADR-150 D1 / [#5645](https://github.com/kuhlman-labs/fishhawk/issues/5645))
-- Watch status read (`watch_status.go`, `watch_status_sections.go`, ADR-151 D3 / [#5712](https://github.com/kuhlman-labs/fishhawk/issues/5712)): contract in [endpoints.md](docs/endpoints.md#watch-status-read-get-v0reposownernamewatch-status)
+- Watch status read (`watch_status.go`, `watch_status_sections.go`, ADR-151 D3 / [#5712](https://github.com/kuhlman-labs/fishhawk/issues/5712)), untrusted text contained by `watch_containment.go` ([#5716](https://github.com/kuhlman-labs/fishhawk/issues/5716)): contract in [endpoints.md](docs/endpoints.md#watch-status-read-get-v0reposownernamewatch-status)
+- Watch events read (`watch_events.go`, ADR-151 D3 / [#5716](https://github.com/kuhlman-labs/fishhawk/issues/5716)): audit-backed events at least once after an opaque cursor from `audit.RepositoryFeedReader`, plus never-replayed heartbeat snapshots; contract in [endpoints.md](docs/endpoints.md#watch-events-read-get-v0reposownernamewatch-events)
 
 ### [Host dispatch, decomposition, stage lifecycle and fix-ups](docs/dispatch.md)
 
