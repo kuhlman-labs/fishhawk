@@ -3817,7 +3817,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			// on the deferred drop reporter, which only a successful report (or
 			// an already-ledgered retirement set) disarms.
 			persistAndReportAcceptanceScenarios(ctx, cfg, client, issuedKey, acceptanceReplayIn,
-				acceptanceExpectedHeadSHA, acceptanceVerdictRedacted, retirementDrop, logSink)
+				acceptanceExpectedHeadSHA, acceptanceVerdictRedacted, retirementDrop, acceptanceKnown, logSink)
 		}
 
 		// COMMITTED-GATE FAILURE REPORT (#4190). A push-gated implement stage
