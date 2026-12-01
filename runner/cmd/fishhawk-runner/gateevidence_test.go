@@ -564,6 +564,52 @@ func TestVerifyRunEvidence_MatchesSharedWireGolden(t *testing.T) {
 	}
 }
 
+// gateVerifyRunNoVerdictEvent is the ONE fixed refused committed-tree
+// verify_run the shared golden testdata/wire/gate_verify_run_no_verdict.json
+// pins (#5812): the event runVerifyCommittedTreeEnv's final return builds for
+// a gateRefused disposition, stamped by stampVerifyRunNoVerdict.
+func gateVerifyRunNoVerdictEvent() agent.Event {
+	return stampVerifyRunNoVerdict(verifyRunEvent("scripts/verify-change",
+		"0123456789abcdef0123456789abcdef01234567",
+		"89abcdef0123456789abcdef0123456789abcdef", -1,
+		gateIsolationRefusedSignature+" the hosted deployment profile has no safe gate runtime (mode=auto profile=hosted image=\"\" runtime=none safe=false)",
+		"failed"), gateRefused)
+}
+
+// TestVerifyRunEvidence_NoVerdict_MatchesSharedWireGolden pins the runner half
+// of the #5812 wire seam on FIXED BYTES: composeGateEvidence carries the
+// stamped no_verdict into the verify run, byte-equal to the shared golden the
+// backend's bundle test decodes; an executed failed run carries no key.
+func TestVerifyRunEvidence_NoVerdict_MatchesSharedWireGolden(t *testing.T) {
+	want, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", "gate_verify_run_no_verdict.json"))
+	if err != nil {
+		t.Fatalf("read shared golden: %v", err)
+	}
+	p := decodeEvidence(t, composeGateEvidence([]agent.Event{gateVerifyRunNoVerdictEvent()}, 1))
+	if len(p.VerifyRuns) != 1 {
+		t.Fatalf("verify_runs = %d, want 1", len(p.VerifyRuns))
+	}
+	got, err := json.Marshal(p.VerifyRuns[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, bytes.TrimSpace(want)) {
+		t.Fatalf("verify run bytes drifted from the shared golden:\n got %s\nwant %s", got, bytes.TrimSpace(want))
+	}
+	if p.VerifyRuns[0].NoVerdict != noVerdictRefused {
+		t.Errorf("NoVerdict = %q, want %q", p.VerifyRuns[0].NoVerdict, noVerdictRefused)
+	}
+
+	executed := decodeEvidence(t, composeGateEvidence([]agent.Event{gateVerifyRunFailuresEvent()}, 1))
+	raw, err := json.Marshal(executed.VerifyRuns[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte(`"no_verdict"`)) {
+		t.Errorf("an executed failed run carries no_verdict: %s", raw)
+	}
+}
+
 func TestComposeGateEvidence_AbsorbedRunMarkedSuperseded(t *testing.T) {
 	// Absorbed-then-passed: the verify-fix loop ran the gate, it failed, the
 	// agent fixed the tree, and the re-run passed (#1205). The first

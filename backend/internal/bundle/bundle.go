@@ -702,8 +702,9 @@ type BindingAssertionEvidence struct {
 // CROSS-MODULE WIRE CONTRACT: mirrors the runner's verifyRunEvidence
 // (runner/cmd/fishhawk-runner/gateevidence.go). The json tags MUST stay
 // identical; the pair is registered in backend/internal/wirecontract's
-// manifest and the marshaled bytes are pinned by the shared golden
-// testdata/wire/gate_verify_run_failures.json.
+// manifest and the marshaled bytes are pinned by the shared goldens
+// testdata/wire/gate_verify_run_failures.json and (for no_verdict, #5812)
+// testdata/wire/gate_verify_run_no_verdict.json.
 type VerifyRunEvidence struct {
 	Command  string `json:"command"`
 	HeadSHA  string `json:"head_sha,omitempty"`
@@ -724,6 +725,20 @@ type VerifyRunEvidence struct {
 	// verify output, like the tail. Additive/omitempty: older bundles decode
 	// to "".
 	Failures string `json:"failures,omitempty"`
+	// NoVerdict is the runner-declared no-verdict disposition (#5812) of a
+	// committed-tree verify that reached no verdict: one value of a CLOSED
+	// vocabulary (refused, unavailable, launch_failed, timed_out,
+	// lock_contended; oom_killed reserved for ADR-102 A2 / #5807) that the
+	// runner stamps out of band, never from the verify output. This package
+	// does NOT interpret it; the backend's trace-time policy re-evaluation
+	// (backend/internal/server/trace.go) validates it against its own mirror
+	// of the vocabulary, and both sides are pinned to the shared golden
+	// testdata/wire/verify_no_verdict_values.json. Mirrors the runner's
+	// verifyRunEvidence — the json tag MUST stay identical (same lockstep wire
+	// contract; the bytes are pinned by
+	// testdata/wire/gate_verify_run_no_verdict.json). Additive/omitempty:
+	// older bundles decode to "" (no declaration).
+	NoVerdict string `json:"no_verdict,omitempty"`
 	// Superseded is true when a LATER verify_run iteration superseded this
 	// one in the verify-fix loop (#1205): an earlier absorbed iteration that
 	// ran on a stale tree and was followed by a passing terminal run, so it

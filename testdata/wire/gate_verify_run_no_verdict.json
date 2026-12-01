@@ -1,0 +1,1 @@
+{"command":"scripts/verify-change","exit_code":-1,"outcome":"failed","head_sha":"0123456789abcdef0123456789abcdef01234567","tree_sha":"89abcdef0123456789abcdef0123456789abcdef","output_tail":"gate isolation refused: the hosted deployment profile has no safe gate runtime (mode=auto profile=hosted image=\"\" runtime=none safe=false)","no_verdict":"refused"}
