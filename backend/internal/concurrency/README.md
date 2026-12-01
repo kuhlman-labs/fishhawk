@@ -180,7 +180,7 @@ k` for every accepted key (`TestGroupKey_RoundTrip`).
 | host / `<host>` / `verify` | `local-verify:<host>` (`VerifyGroupKey`; reserved for merge-candidate verify passes and specialist jobs, so no spec declares it: § "Verify group") |
 | repository / `<owner/repo>` / `<name>` | `spec:<owner/repo>:<name>` (`NamedGroupKey`) |
 | host / `<host>` / `capacity` | `host:<host>:capacity` (`CapacityGroupKey`; server-added to every host-dispatched agent stage, so no spec declares it: § "Host capacity group") |
-| host / `<host>` / `preview-target` | `host:<host>:preview-target` (`PreviewTargetGroupKey`; built in, held at limit 1) |
+| host / `<host>` / `preview-target` | `host:<host>:preview-target` (`PreviewTargetGroupKey`; built in, sized by the host operator, built-in fallback 1: § "Host capacity group") |
 | host / `<host>` / any other name | `host:<host>:<name>` |
 | account / `<id>` / `<name>` | `account:<id>:<name>` (reserved for review capacity, #4242; no spec declares it) |
 
@@ -350,7 +350,16 @@ A spec declaration ADDS to the default set and never replaces it. No spec
 may declare `{group: capacity, scope: host}`: both validators and
 `declaredGroupRequests` refuse it under a case- and whitespace-folded
 compare. `preview-target` (`PreviewTargetGroupKey(host)`) is a built-in
-host-scoped group a spec declares without a limit; it is held at limit 1.
+host-scoped group a spec declares without a limit. A spec never sizes a
+host group: the server sizes every host group other than capacity and
+implement (`local-verify:<host>`, `preview-target` and any other
+`host:<host>:<name>`) from the host operator's governing limit (ADR-094
+Amendment A6, #5661), resolved once per marker request with the capacity: the
+fresh exact-account heartbeat's `host_group_limits` entry for the name (`verify`
+for `local-verify:<host>`), else fishhawkd's `--default-host-group-limit`,
+else the built-in fallback (`DefaultVerifyLimit` for verify, 1 otherwise).
+`preview-target` above 1 is the host operator's statement that the host has
+that many independent preview targets.
 
 **The server governs the limit (ADR-094 Amendment A5, #5614).** The
 capacity limit is resolved once per marker request, before `Admit`
@@ -708,8 +717,10 @@ A merge-candidate VERIFY-ONLY pass (ADR-090: an implement stage re-opened by a
 LIVE `stage_merge_candidate_verify_triggered` row) runs no agent, so it does
 not take a `local-implement` slot. The server
 (`backend/internal/server/stage_concurrency.go`, `resolveStageConcurrency`)
-admits it through `VerifyGroupKey(host)` = `local-verify:<host>` at
-`DefaultVerifyLimit`, and decides this BEFORE the spec-declared lookup, so a
+admits it through `VerifyGroupKey(host)` = `local-verify:<host>` at the host's
+governing verify limit (ADR-094 A6: the declared `host_group_limits` verify
+entry, else fishhawkd's default, else the built-in `DefaultVerifyLimit`), and
+decides this BEFORE the spec-declared lookup, so a
 declared implement `group`/`limit` never captures a pass. The rule mirrors
 what the prompt endpoint serves: a pass is served exactly when an implement
 stage has a live (unconsumed) trigger. So:
@@ -761,7 +772,9 @@ the `Store` interface is unchanged:
   admission of one group contend on one advisory lock. It never waits.
 - `GroupOccupancyTx(ctx, tx, acct, group)` returns `Occupancy{StageHolders,
   FreshStageWaiters, JobHolders}`, read under that lock. `specialistjob.AdmitJob`
-  admits a job only when `StageHolders + JobHolders < DefaultVerifyLimit`,
+  admits a job only when `StageHolders + JobHolders` is below the governing
+  verify limit the server passes as `AdmitParams.VerifyLimit` (ADR-094 A6
+  item 3; `DefaultVerifyLimit` when unset or out of range),
   `FreshStageWaiters == 0` (a job yields to merge-candidate passes) and no
   fresh queued job of the group and account is older.
 - `admitTx` counts `jobHoldersSQL` in each group's condition (a):
@@ -840,8 +853,8 @@ effective key (§ "Ordering and `order_key`") sorts before the caller's.
 | `DefaultLimit` / `MaxLimit` | 1 / 64 | One local implement per host by default. 64 matches the 0097 CHECK and the spec bound. |
 | `MaxGroups` | 16 | The largest group set one admission may name. Deliberately ABOVE the workflow-v2 schema's `concurrency.groups` `maxItems` of 8, so the server can add the host capacity group and a stage-type default group (ADR-094 D4/D5, #4241) to a full declared set (`TestMaxGroupsAboveSchemaMaxItems`). |
 | `CapacityGroupName` / `DefaultHostCapacity` | `capacity` / 3 | ADR-094 D4 (#4241): every host-dispatched agent stage holds one slot of `host:<host>:capacity`. 3 is the capacity's last rung (ADR-094 A5): no fresh dispatcher declaration for the run's account and the marker's label, and no fishhawkd `--default-host-capacity`. A marker request's own `capacity` never selects it. § "Host capacity group". |
-| `PreviewTargetGroupName` | `preview-target` | The built-in host-scoped group for the host's one preview target, held at limit 1. |
-| `VerifyGroupPrefix` / `DefaultVerifyLimit` | `local-verify:` / 1 | ADR-092 D3 (#4200): a merge-candidate verify-only pass is admitted through `local-verify:<host>`, separate from `local-implement:<host>`. One pass per host at a time, because each pass runs the full verify gate. |
+| `PreviewTargetGroupName` | `preview-target` | The built-in host-scoped group for the host's preview target. The host operator sizes it (ADR-094 A6); its built-in fallback is 1, one preview target per host. |
+| `VerifyGroupPrefix` / `DefaultVerifyLimit` | `local-verify:` / 1 | ADR-092 D3 (#4200): a merge-candidate verify-only pass is admitted through `local-verify:<host>`, separate from `local-implement:<host>`. `DefaultVerifyLimit` is the BUILT-IN fallback (ADR-094 A6 rung (c)): one pass per host at a time, because each pass runs the full verify gate, unless the host operator declares `verify` above 1 (a statement that that many gates fit, ideally isolated by `FISHHAWK_GATE_IMAGE`). |
 | `JobHeartbeatTTL` | 2m | A running specialist job counts as a `local-verify` holder only while its runner re-POSTs admission (every 15s) within this window, so a crashed job blocks verify passes for at most about two minutes, not its whole runtime. |
 | `QueueTTL` | 60s | 12× the waiter poll interval, so a live waiter never goes stale. A dead waiter stops blocking the queue within a minute. |
 | `WaiterPollInterval` | 5s | The cadence of the MCP slot waiter. Also the marker's `Retry-After`. |

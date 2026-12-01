@@ -205,6 +205,9 @@ var realLegTable = legTable{
 		`elif [ -z "$mods" ]; then`,
 		`echo "scripts/test: no changed Go packages vs $base — skipping the patch-coverage gate" >&2`,
 		`else`,
+		// Phase timing lines (#5818): informational stderr only, no leg.
+		`_phase_begin patch-coverage`,
+		`_phase_end`,
 	},
 	harnessPlumbing: []string{
 		`local h`,
@@ -217,6 +220,9 @@ var realLegTable = legTable{
 		`printf '>>> scripts/%s\n' "$h"`,
 		`( unset FISHHAWK_VERIFY_LOCK_PATH FISHHAWK_VERIFY_LOCK_OWNER FISHHAWK_LINT_CACHE_HERMETIC_ONLY; "$ROOT/scripts/$h" )`,
 		`done`,
+		// Phase timing lines (#5818).
+		`_phase_begin "harness scripts/$h"`,
+		`_phase_end`,
 	},
 }
 

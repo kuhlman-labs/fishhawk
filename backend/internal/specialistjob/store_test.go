@@ -512,6 +512,66 @@ func TestAdmitJob_QueuesBehindVerifyStageHolder(t *testing.T) {
 	}
 }
 
+// TestAdmitJob_VerifyLimit (ADR-094 A6 item 3): a queued job is compared
+// against the GOVERNING verify limit the server passes as VerifyLimit. Beside
+// one live verify-stage holder, VerifyLimit 2 admits the job and a second job
+// then queues (1 stage + 1 job holder); VerifyLimit 0, -1 and one above
+// concurrency.MaxLimit fall back to concurrency.DefaultVerifyLimit (1), so the
+// job queues. With NO stage holder, VerifyLimit 0 still admits (the fallback
+// 1, not 0). Comparing against DefaultVerifyLimit regardless queues the
+// VerifyLimit 2 job; dropping the upper range arm admits the 65 job; dropping
+// the lower arm queues the no-holder 0 job.
+func TestAdmitJob_VerifyLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		verifyLimit int
+		noHolder    bool
+		admitted    bool
+	}{
+		{"declared 2 admits", 2, false, true},
+		{"zero falls back to 1", 0, false, false},
+		{"above max falls back to 1", concurrency.MaxLimit + 1, false, false},
+		{"negative falls back to 1", -1, false, false},
+		{"zero without a holder admits at the fallback 1", 0, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStoreFixture(t)
+			if !tc.noHolder {
+				if a := f.admitStage(f.verifyStage()); !a.Admitted {
+					t.Fatalf("verify stage not admitted: %+v", a)
+				}
+			}
+			admit := func(id uuid.UUID, nonce string) *Admission {
+				t.Helper()
+				a, err := f.store.AdmitJob(context.Background(), AdmitParams{AccountID: nil, JobID: id, Host: "h1", Nonce: nonce,
+					Actor: Actor{Kind: audit.ActorUser, Subject: "github:captain"}, VerifyLimit: tc.verifyLimit})
+				if err != nil {
+					t.Fatalf("AdmitJob: %v", err)
+				}
+				return a
+			}
+			job := f.create(nil, KindInventory, "")
+			if a := admit(job.ID, "n1"); a.Admitted != tc.admitted {
+				t.Fatalf("AdmitJob(VerifyLimit %d) = %+v, want admitted=%v", tc.verifyLimit, a, tc.admitted)
+			}
+			wantState := StateQueued
+			if tc.admitted {
+				wantState = StateRunning
+			}
+			if s := f.jobState(job.ID); s != wantState {
+				t.Fatalf("job state = %s, want %s", s, wantState)
+			}
+			if !tc.admitted {
+				return
+			}
+			second := f.create(nil, KindInventory, "")
+			if a := admit(second.ID, "n2"); a.Admitted || a.Position != 1 {
+				t.Fatalf("second AdmitJob(VerifyLimit %d) = %+v, want queued at position 1 behind the group's full holders", tc.verifyLimit, a)
+			}
+		})
+	}
+}
+
 func TestAdmitJob_ImplementHolderDoesNotBlock(t *testing.T) {
 	f := newStoreFixture(t)
 	r := f.verifyStage()
