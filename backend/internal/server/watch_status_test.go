@@ -1191,3 +1191,39 @@ func TestWatchStatus_UntrustedFieldsEnveloped(t *testing.T) {
 		t.Fatalf("two reads against the same fakes differ (containment rewrote shared state):\n%s\n%s", raw, raw2)
 	}
 }
+
+// TestWatchStatus_HeadOfLineWireStoredPhaseUnprojected (#5683 constraint 1c):
+// the #5683 projections run outside mergeQueueBaseViewFor, so the watch
+// composer still sees the RECORDED phase: a live verifying entry whose pass is
+// pending with a fresh queued slot row carries stored_phase verifying, phase
+// verify_queued and verify_slot on the entry AND head_of_line, and no
+// verify_stage_id, verify_queue_group, verify_next_step or merge_refusal key.
+// Counterfactual: move the overlay call into mergeQueueBaseViewFor →
+// stored_phase reads verify_queued, verify_slot is absent and
+// verify_stage_id appears → RED.
+func TestWatchStatus_HeadOfLineWireStoredPhaseUnprojected(t *testing.T) {
+	f := newWatchStatusFixture(t)
+	_, impl, _ := headOfLineWireLive(f, run.StageStatePending, mergequeue.PhaseVerifying)
+	f.conc.rows[impl.ID] = concurrency.Status{State: concurrency.SlotQueued, GroupKey: headOfLineWireVerifyGroup, Limit: 1, Position: 2, WaiterLive: true}
+	raw, m := f.body(wstIdentity(""))
+	q, _ := m["merge_queue"].([]any)
+	if len(q) != 1 {
+		t.Fatalf("merge_queue = %v, want one base:\n%s", q, raw)
+	}
+	base := q[0].(map[string]any)
+	entries, _ := base["entries"].([]any)
+	head, _ := base["head_of_line"].(map[string]any)
+	if len(entries) != 1 || head == nil {
+		t.Fatalf("base = %v, want one entry and a head of line", base)
+	}
+	for where, e := range map[string]map[string]any{"entries[0]": entries[0].(map[string]any), "head_of_line": head} {
+		if e["stored_phase"] != watchQueuePhaseVerifying || e["phase"] != watchQueuePhaseVerifyQueued || e["verify_slot"] == nil {
+			t.Fatalf("%s = %v, want stored_phase verifying, phase verify_queued and verify_slot", where, e)
+		}
+		for _, k := range []string{"verify_stage_id", "verify_queue_group", "verify_next_step", "merge_refusal"} {
+			if _, ok := e[k]; ok {
+				t.Fatalf("%s carries %s: the watch composer must see the unprojected base view\n%s", where, k, raw)
+			}
+		}
+	}
+}

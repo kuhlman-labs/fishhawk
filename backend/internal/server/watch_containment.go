@@ -95,6 +95,12 @@ var watchUntrustedFieldPaths = []string{
 	"merge_queue[].head_of_line.yield_detail",
 	"merge_queue[].ejections[].reason",
 	"merge_queue[].ejections[].forge_detail",
+	// Merge-queue merge_refusal (#5683): copied from the recorded overlap
+	// refusal; issue_ref and paths are recorded free text.
+	"merge_queue[].entries[].merge_refusal.blocking[].issue_ref",
+	"merge_queue[].entries[].merge_refusal.blocking[].paths[]",
+	"merge_queue[].head_of_line.merge_refusal.blocking[].issue_ref",
+	"merge_queue[].head_of_line.merge_refusal.blocking[].paths[]",
 }
 
 // containWatchStatus envelopes every inventoried field of resp. resp's own
