@@ -35,8 +35,9 @@ import (
 //  2. the server's POST /v0/runs/{id}/merge → mergeOverlapGuard: the #4118
 //     candidate enumeration and the blocking run's effective scope read from
 //     Postgres (a plan shipped through the real signed handleShipPlan path),
-//     its implement stage state, and this PR's changed paths from the GitHub
-//     stub's three-dot compare;
+//     its implement stage state and its conflict-resolution trigger audit row
+//     (ADR-115 A2: only a conflict pass blocks), and this PR's changed paths
+//     from the GitHub stub's three-dot compare;
 //  3. the audit chain in Postgres: no verdict on the refusal; on the override
 //     the merge_overlap_overridden row (reason verbatim) lands BEFORE the
 //     merge_verdict_recorded row; a re-invoke of the same judgement dedupes.
@@ -140,7 +141,7 @@ type moOverridePayload struct {
 
 // TestE2E_MergeRun_OverlapGuard: run A (merge-ready, PR 1 changing shared.go
 // and a.go) and run B in the same repository, whose shipped plan scopes
-// shared.go and whose implement stage is RUNNING.
+// shared.go and whose implement stage is RUNNING a conflict-resolution pass.
 //
 //	(1) fishhawk_merge_run on A → status overlapping_implement_in_flight,
 //	    next_action fishhawk_await_stage naming B's run and implement stage,
@@ -237,6 +238,13 @@ func TestE2E_MergeRun_OverlapGuard(t *testing.T) {
 	}
 	bImpl := stage(b, 2, runpkg.StageTypeImplement)
 	walkToRunning(t, ctx, fx, bImpl.ID)
+	if _, err := auditRepo.AppendChained(ctx, audit.ChainAppendParams{
+		RunID: b.ID, StageID: &bImpl.ID, Timestamp: time.Now().UTC(),
+		Category: server.CategoryStageConflictResolutionTriggered,
+		Payload:  []byte(`{"branch":"fishhawk/run-b","base_ref":"main","expected_head_sha":"b1","pass":1,"prior_state":"succeeded"}`),
+	}); err != nil {
+		t.Fatalf("append conflict-resolution trigger: %v", err)
+	}
 
 	session := connectMCPClient(t, ctx, fx.mcpBinary, fx.operatorTok, httpSrv.URL)
 	callMerge := func(args map[string]any) moMergeView {
@@ -281,7 +289,7 @@ func TestE2E_MergeRun_OverlapGuard(t *testing.T) {
 	}
 	if bl := out.Overlap.Blocking[0]; bl.RunID != b.ID.String() || bl.StageID != bImpl.ID.String() || bl.StageState != "running" ||
 		bl.StageType != "implement" || bl.IssueRef != moRepo+"#2" || len(bl.Paths) != 1 || bl.Paths[0] != "shared.go" {
-		t.Errorf("blocker = %+v, want B's running implement on [shared.go]", bl)
+		t.Errorf("blocker = %+v, want B's running conflict pass on [shared.go]", bl)
 	}
 	if n := mergeVerdictRowCount(t, ctx, fx.pool, a.ID); n != 0 {
 		t.Errorf("merge_verdict_recorded rows = %d after the refusal, want 0", n)
