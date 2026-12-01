@@ -35349,9 +35349,11 @@ paths:
                       Present only with `stage_state: failed` (#5535).
                       `trace_rejected`: the backend failed the stage at trace
                       time (an unreadable bundle, an empty captured diff, an
-                      exit-75-only verify, or a policy violation on backend
-                      re-evaluation); a current runner keeps its verify pin and
-                      does not push, and the stage's `failure_reason` ends with
+                      exit-75-only verify, a committed verify gate whose runner
+                      declared it reached no verdict (#5812), or a policy
+                      violation on backend re-evaluation); a current runner
+                      keeps its verify pin and does not push, and the stage's
+                      `failure_reason` ends with
                       `; verified head <sha> pinned at
                       refs/fishhawk/checkpoints/<run>/<stage>-verify` when the
                       signed manifest declared `verify_pin_head_sha`.

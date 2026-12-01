@@ -8311,6 +8311,21 @@ func runVerifyCommittedTree(ctx context.Context, verifyCmd, repoDir, headSHA str
 // "KEY=VALUE" entries appended after the scope and lock entries (#4229: the
 // absorb nonce on the deciding full-form verify). runVerifyCommittedTree
 // delegates here with none, so every existing caller is unchanged.
+//
+// No-verdict declaration (#5812): every verify_run event this function returns
+// with a no-verdict disposition — the pre-spawn gate-budget exhaustion, the
+// clipped and the per-exec timeout (gateTimedOut), and the final return's
+// gateRefused / gateUnavailable / gateLaunchFailed / gateLockRefused — carries
+// `no_verdict` from the closed vocabulary in verifynoverdict.go, stamped by
+// stampVerifyRunNoVerdict. An executed verdict (gateExecuted, including the
+// tolerant tmp-dir / clone "skipped" returns), gateCheckoutRefused and
+// gateTempFail (exit 75) never carry it. Every committed-tree caller inherits
+// the declaration with no per-site edit, but only the events a caller appends
+// to the stage's trace reach the bundle's gate_evidence: the verify-fix loop
+// (including the slice gate's deciding verify) and the single-shot committed
+// gate do. The #960 strict re-verify records its run on the log sink after the
+// bundle is sealed, and the merge-candidate verify reports through its own
+// report, so neither reaches gate_evidence.
 func runVerifyCommittedTreeEnv(ctx context.Context, verifyCmd, repoDir, headSHA string, timeout time.Duration, scopePkgs []string, extra ...string) (agent.Event, string, string, gateDisposition) {
 	// Best-effort tree identity for the trace event: the enforcement-grade
 	// capture is the gates' fail-closed gitRevParseTreeOf; an empty tree_sha
@@ -8325,7 +8340,7 @@ func runVerifyCommittedTreeEnv(ctx context.Context, verifyCmd, repoDir, headSHA 
 	runTimeout, clipped := phases.gateVerifyTimeout(timeout)
 	if clipped && runTimeout <= 0 {
 		output := gateBudgetTimeoutTrailer(verifyCmd, verifyFormName(scopePkgs), phases.gateBudgetTotal(), 0, 0, "")
-		return verifyRunEventGateBudgetExhausted(verifyCmd, headSHA, treeSHA, output, 0, 0, phases.gateBudgetTotal()), output, "failed", gateTimedOut
+		return stampVerifyRunNoVerdict(verifyRunEventGateBudgetExhausted(verifyCmd, headSHA, treeSHA, output, 0, 0, phases.gateBudgetTotal()), gateTimedOut), output, "failed", gateTimedOut
 	}
 	parent, err := os.MkdirTemp("", "fishhawk-verify-*")
 	if err != nil {
@@ -8385,10 +8400,10 @@ func runVerifyCommittedTreeEnv(ctx context.Context, verifyCmd, repoDir, headSHA 
 		elapsed := time.Since(start)
 		if clipped {
 			output += gateBudgetTimeoutTrailer(verifyCmd, verifyFormName(scopePkgs), phases.gateBudgetTotal(), runTimeout, elapsed, output)
-			return verifyRunEventGateBudgetExhausted(verifyCmd, headSHA, treeSHA, output, runTimeout, elapsed, phases.gateBudgetTotal()), output, "failed", gateTimedOut
+			return stampVerifyRunNoVerdict(verifyRunEventGateBudgetExhausted(verifyCmd, headSHA, treeSHA, output, runTimeout, elapsed, phases.gateBudgetTotal()), gateTimedOut), output, "failed", gateTimedOut
 		}
 		output += verifyTimeoutTrailer(verifyCmd, verifyFormName(scopePkgs), timeout, elapsed, output)
-		return verifyRunEventTimedOut(verifyCmd, headSHA, treeSHA, output, timeout, elapsed), output, "failed", gateTimedOut
+		return stampVerifyRunNoVerdict(verifyRunEventTimedOut(verifyCmd, headSHA, treeSHA, output, timeout, elapsed), gateTimedOut), output, "failed", gateTimedOut
 	}
 	outcome := "passed"
 	if exitCode != 0 {
@@ -8396,9 +8411,13 @@ func runVerifyCommittedTreeEnv(ctx context.Context, verifyCmd, repoDir, headSHA 
 	}
 	// The verify exit-code contract (#4022, verifyexit.go): an executed gate
 	// that exited 75 / 73 is gateTempFail / gateLockRefused. The outcome stays
-	// "failed" (neither is a pass) and the verify_run payload is unchanged.
+	// "failed" (neither is a pass).
 	disp = verifyExitDisposition(exitCode, disp)
-	return verifyRunEvent(verifyCmd, headSHA, treeSHA, exitCode, output, outcome), output, outcome, disp
+	// #5812: a no-verdict disposition (refused / unavailable / launch_failed /
+	// lock_contended, the last being exit 73) is declared on the payload as
+	// no_verdict; gateExecuted, gateCheckoutRefused and gateTempFail (exit 75)
+	// leave it byte-identical.
+	return stampVerifyRunNoVerdict(verifyRunEvent(verifyCmd, headSHA, treeSHA, exitCode, output, outcome), disp), output, outcome, disp
 }
 
 // runBoundedGateCommand executes `sh -c command` in dir under the runner's

@@ -502,11 +502,14 @@ response-header timeout) is re-run at most twice with a 2s / 5s backoff inside
 the one 5-minute seed budget, logging `gate_seed_retry`; a failure that
 survives says `persisted through N attempts`. A deterministic seed error
 (`ErrSeedCheckout`, an offline `no such host`, a proxy 4xx, the seed's own
-deadline) is never retried. The stage's RECORDED category can still differ:
-where the workflow requires the `verification_reported` outcome, the backend's
-trace-time policy re-evaluation (`backend/internal/server/trace.go`, default
-arm) files the stage category B for a verify that exited -1 before the
-runner's category-C report arrives (#5812). `runVerifyCommittedTree` has six production call sites; the four at the
+deadline) is never retried. Where the workflow requires the
+`verification_reported` outcome, the backend's trace-time policy
+re-evaluation (`backend/internal/server/trace.go`, the
+`verify_gate_no_verdict` arm) reads the `no_verdict` the runner declares on
+that gate's `verify_run` and records the same category C before the runner's
+own `/pull-request` failure report arrives, and that report keeps it (#5812).
+A never-executed `skipped` gate (tmp-dir / clone) declares nothing and is
+still filed category B (#5833). `runVerifyCommittedTree` has six production call sites; the four at the
 two classifying gates read the disposition, and the #960 strict re-verify pair
 reads it only for its timed-out, exit-code (73 / 75) and launch-failure arms. Long-form: `runner/internal/gateiso/README.md` § "Never-executed
 gates → category C".

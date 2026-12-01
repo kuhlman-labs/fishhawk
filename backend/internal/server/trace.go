@@ -101,27 +101,28 @@ type traceUploadResponse struct {
 // Closed stage_failure_kind values in the trace 202 body (#5535).
 const (
 	// traceFailureKindTraceRejected: the trace handler itself failed the
-	// stage (bundle_unreadable, no_diff_captured, verify_infra_tempfail or a
-	// backend policy re-evaluation violation).
+	// stage (bundle_unreadable, no_diff_captured, verify_infra_tempfail,
+	// verify_gate_no_verdict or a backend policy re-evaluation violation).
 	traceFailureKindTraceRejected = "trace_rejected"
 	// traceFailureKindImplementReviewRejected: a gating agent implement
 	// review rejected the stage during the raw-trace upload (#877).
 	traceFailureKindImplementReviewRejected = "implement_review_rejected"
 )
 
-// traceRejectedReasonPrefixes are the stored-reason prefixes of the four
+// traceRejectedReasonPrefixes are the stored-reason prefixes of the five
 // trace-time failure arms of handleShipTrace. traceStageFailureKind maps a
 // failed stage whose reason starts with one of them to trace_rejected.
 var traceRejectedReasonPrefixes = []string{
 	bundleUnreadableReasonPrefix,
 	noDiffCapturedTraceReasonPrefix,
 	verifyInfraTempFailTraceReason,
+	verifyGateNoVerdictTraceReasonPrefix,
 	policyViolationsTraceReason,
 }
 
 // traceStageFailureKind classifies a FAILED stage's stored failure reason
 // by prefix for the trace 202's stage_failure_kind (#5535 W1): one of the
-// trace handler's four trace-time arms is trace_rejected, the #877 gating
+// trace handler's five trace-time arms is trace_rejected, the #877 gating
 // implement-review reject (implementReviewGatingRejectPrefix, the same key
 // handleShipPullRequest's PR close matches) is implement_review_rejected,
 // and anything else, a non-failed stage or a nil reason is "". The kind is
@@ -548,6 +549,15 @@ func (s *Server) handleShipTrace(w http.ResponseWriter, r *http.Request) {
 			// category C so the orchestrator parks the run
 			// retry-eligible instead of failing it on a B.
 			s.failStageCategoryC(r, runID, stageID, verifyInfraTempFailTraceReason, body)
+		case s.verifyGateNoVerdictOnly(r.Context(), stageID, body, violations):
+			// #5812: every non-passing committed-tree verify run declares
+			// a closed-set runner no_verdict disposition (the gate never
+			// executed, its deadline killed it or it could not take the
+			// verify lock), no executed red exists for the same head or
+			// tree, and that verification_reported violation is the SOLE
+			// violation. The change was never judged, so route it to
+			// retryable category C, matching the runner's own category C.
+			s.failStageCategoryC(r, runID, stageID, verifyGateNoVerdictTraceReason(declaredVerifyNoVerdict(body)), body)
 		default:
 			s.failStageCategoryB(r, runID, stageID, policyViolationsTraceReason, body)
 		}
@@ -1764,14 +1774,16 @@ func (s *Server) failStageCategoryB(r *http.Request, runID, stageID uuid.UUID, r
 // (infrastructure/transient per MVP_SPEC §6), which — unlike B — is
 // retryable via the existing failed → pending path
 // (run.RetryStage + orchestrator re-dispatch). The trace handler uses
-// it for its two category-C reclassification arms: the #691 staging-bug
-// signature (an implement stage's present-but-empty diff, noDiffCaptured)
-// and the #5264 exit-75 verify signature (verifyInfraTempFailOnly), so
-// operators get an escape hatch instead of an un-redrivable B. Same
+// it for its three category-C reclassification arms: the #691 staging-bug
+// signature (an implement stage's present-but-empty diff, noDiffCaptured),
+// the #5264 exit-75 verify signature (verifyInfraTempFailOnly) and the
+// #5812 runner-declared no-verdict verify gate (verifyGateNoVerdictOnly),
+// so operators get an escape hatch instead of an un-redrivable B. Same
 // best-effort posture as the B helper:
 // failures log at WARN and never unwind the already-stored upload. Its
-// callers are the no_diff_captured, verify_infra_tempfail and
-// bundle_unreadable arms; like the B helper it appends verifyPinClause.
+// callers are the no_diff_captured, verify_infra_tempfail,
+// verify_gate_no_verdict and bundle_unreadable arms; like the B helper it
+// appends verifyPinClause.
 func (s *Server) failStageCategoryC(r *http.Request, runID, stageID uuid.UUID, reason string, bundleBytes []byte) {
 	reason += verifyPinClause(bundleBytes, runID, stageID)
 	if _, err := run.FailStage(r.Context(), s.cfg.RunRepo, stageID, run.FailureC, reason); err != nil {
@@ -1789,7 +1801,8 @@ func (s *Server) failStageCategoryC(r *http.Request, runID, stageID uuid.UUID, r
 	}
 	s.advanceAfterFailure(r, runID, stageID)
 	// Best-effort: emit runtime calibration for implement stages that
-	// failed with an empty captured diff or an exit-75 verify.
+	// failed with an empty captured diff or a verify that reached no
+	// verdict (exit 75 or a runner-declared no_verdict).
 	s.emitRuntimeObserved(r.Context(), runID, stageID, bundleBytes, "failed")
 }
 
@@ -2099,6 +2112,177 @@ func (s *Server) verifyInfraTempFailOnly(ctx context.Context, stageID uuid.UUID,
 	}
 	if failing == 0 {
 		return false
+	}
+	want := policy.VerificationNotPassedDetail(sig)
+	for _, v := range violations {
+		if v.Constraint != "required_outcomes" || v.Detail != want {
+			return false
+		}
+	}
+	return len(violations) > 0
+}
+
+// The runner-declared no-verdict vocabulary (#5812) of a committed-tree
+// verify_run's no_verdict field, mirrored from the runner's constants in
+// runner/cmd/fishhawk-runner/verifynoverdict.go. Both sides are pinned to
+// the shared golden testdata/wire/verify_no_verdict_values.json
+// (TestVerifyNoVerdictValues_MatchSharedWireGolden here); adding a value is
+// a lockstep change on both sides plus that file.
+const (
+	// verifyNoVerdictRefused: gate isolation refused to run the verify.
+	verifyNoVerdictRefused = "refused"
+	// verifyNoVerdictUnavailable: no gate runtime was available.
+	verifyNoVerdictUnavailable = "unavailable"
+	// verifyNoVerdictLaunchFailed: the verify process could not be launched.
+	verifyNoVerdictLaunchFailed = "launch_failed"
+	// verifyNoVerdictTimedOut: the gate budget was spent before the spawn,
+	// or the verify was killed at its (clipped or per-exec) deadline.
+	verifyNoVerdictTimedOut = "timed_out"
+	// verifyNoVerdictLockContended: the verify exited 73 (EX_CANTCREAT),
+	// it could not take the verify lock.
+	verifyNoVerdictLockContended = "lock_contended"
+	// verifyNoVerdictOOMKilled: the ADR-102 A2 attested OOM kill, reserved
+	// for #5807. The runner has no producer for it yet.
+	verifyNoVerdictOOMKilled = "oom_killed"
+)
+
+// verifyNoVerdictDispositions is the CLOSED set verifyGateNoVerdictOnly
+// accepts. An empty or unknown no_verdict is not a declaration and keeps
+// the genuine category B.
+var verifyNoVerdictDispositions = map[string]struct{}{
+	verifyNoVerdictRefused:       {},
+	verifyNoVerdictUnavailable:   {},
+	verifyNoVerdictLaunchFailed:  {},
+	verifyNoVerdictTimedOut:      {},
+	verifyNoVerdictLockContended: {},
+	verifyNoVerdictOOMKilled:     {},
+}
+
+// verifyGateNoVerdictTraceReasonPrefix starts the verify_gate_no_verdict
+// trace-time failure reason (#5812); traceStageFailureKind keys on it.
+const verifyGateNoVerdictTraceReasonPrefix = "verify_gate_no_verdict:"
+
+// verifyGateNoVerdictTraceReason is the category-C reason the trace handler
+// stamps when verifyGateNoVerdictOnly reclassifies a backend policy
+// re-evaluation failure (#5812). The caller passes declaredVerifyNoVerdict,
+// which returns only closed-set values, so no runner free text reaches the
+// stored reason.
+func verifyGateNoVerdictTraceReason(disposition string) string {
+	return verifyGateNoVerdictTraceReasonPrefix +
+		" the committed-tree verify gate reached no verdict (runner-declared disposition " + disposition +
+		": it never executed, the runner's deadline or memory bound killed it, or it could not take the verify lock)" +
+		" and backend policy re-evaluation found no other violation; the change was NOT judged. Retry the stage in place (#5812)"
+}
+
+// declaredVerifyNoVerdict returns the closed-set no_verdict of the LAST
+// non-superseded, non-passing verify run in the bundle's gate_evidence, or
+// "" when there is none or its value is outside the closed set. The trace
+// handler calls it only after verifyGateNoVerdictOnly returned true.
+func declaredVerifyNoVerdict(bundleBytes []byte) string {
+	ev, err := bundle.ExtractGateEvidence(bundleBytes)
+	if err != nil {
+		return ""
+	}
+	out := ""
+	for _, vr := range ev.VerifyRuns {
+		if vr.Superseded || vr.Outcome == "passed" {
+			continue
+		}
+		if _, known := verifyNoVerdictDispositions[vr.NoVerdict]; known {
+			out = vr.NoVerdict
+		} else {
+			out = ""
+		}
+	}
+	return out
+}
+
+// verifyRunExecutedRed reports whether a verify run is an EXECUTED red for
+// verifyGateNoVerdictOnly's guard (#5812, binding condition C1): a failed
+// run that is NOT a known no-verdict. An undeclared run judged the tree
+// unless it exited 75 (EX_TEMPFAIL, itself no-verdict under the ADR-102
+// exit-code contract). A run whose no_verdict is outside the closed set is
+// counted as an executed red, so an unknown value fails closed.
+func verifyRunExecutedRed(vr bundle.VerifyRunEvidence) bool {
+	if vr.Outcome != "failed" {
+		return false
+	}
+	if vr.NoVerdict == "" {
+		return vr.ExitCode != verifyExitTempFail
+	}
+	_, known := verifyNoVerdictDispositions[vr.NoVerdict]
+	return !known
+}
+
+// verifyGateNoVerdictOnly reports whether a failed policy re-evaluation is
+// the #5812 runner-declared no-verdict signature: an implement stage whose
+// committed-tree verify reported `failed` because every non-passing,
+// non-superseded verify run declares a closed-set no_verdict (the gate
+// never executed, its deadline killed it, or it could not take the verify
+// lock), and where the resulting verification_reported violation is the
+// SOLE cause of the failure. The caller routes it to a retryable category C
+// instead of an un-redrivable B, agreeing with the runner's own category C.
+//
+// It fails closed — returning false and preserving the category B — when:
+//   - the stage can't be read or isn't an implement stage,
+//   - the bundle carries no verification signal, or its outcome is anything
+//     but `failed`,
+//   - gate_evidence can't be extracted,
+//   - any non-passing, non-superseded run has an empty or unknown
+//     no_verdict (an undeclared exit -1 stays B),
+//   - any such declared run has an empty head_sha,
+//   - no run declared at all,
+//   - an EXECUTED red (verifyRunExecutedRed; superseded runs included)
+//     shares a declared run's head_sha, or its non-empty tree_sha equals a
+//     declared run's tree_sha (binding condition C1): that tree was judged
+//     red, so the later no-verdict does not make it unjudged, or
+//   - any violation is not exactly the verification_reported violation for
+//     this signal (exact Detail equality against
+//     policy.VerificationNotPassedDetail), or there is none.
+func (s *Server) verifyGateNoVerdictOnly(ctx context.Context, stageID uuid.UUID, bundleBytes []byte, violations []policy.Violation) bool {
+	stage, err := s.cfg.RunRepo.GetStage(ctx, stageID)
+	if err != nil || stage.Type != run.StageTypeImplement {
+		return false
+	}
+	sig := verificationSignalFromBundle(bundleBytes)
+	if sig == nil || sig.Outcome != "failed" {
+		return false
+	}
+	ev, err := bundle.ExtractGateEvidence(bundleBytes)
+	if err != nil {
+		return false
+	}
+	heads := map[string]struct{}{}
+	trees := map[string]struct{}{}
+	for _, vr := range ev.VerifyRuns {
+		if vr.Superseded || vr.Outcome == "passed" {
+			continue
+		}
+		if _, known := verifyNoVerdictDispositions[vr.NoVerdict]; !known {
+			return false
+		}
+		if vr.HeadSHA == "" {
+			return false
+		}
+		heads[vr.HeadSHA] = struct{}{}
+		if vr.TreeSHA != "" {
+			trees[vr.TreeSHA] = struct{}{}
+		}
+	}
+	if len(heads) == 0 {
+		return false
+	}
+	for _, vr := range ev.VerifyRuns {
+		if !verifyRunExecutedRed(vr) {
+			continue
+		}
+		if _, same := heads[vr.HeadSHA]; same {
+			return false
+		}
+		// trees never holds "": an empty tree_sha matches nothing.
+		if _, same := trees[vr.TreeSHA]; same {
+			return false
+		}
 	}
 	want := policy.VerificationNotPassedDetail(sig)
 	for _, v := range violations {

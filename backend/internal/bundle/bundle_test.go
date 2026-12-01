@@ -1380,6 +1380,53 @@ func TestExtractGateEvidence_DecodesVerifyRunFailures(t *testing.T) {
 	}
 }
 
+// TestExtractGateEvidence_DecodesVerifyRunNoVerdict is the BACKEND half of the
+// #5812 wire seam: the runner's refused committed-tree verify run, carrying
+// the runner-declared `no_verdict`, decodes with NoVerdict "refused" and
+// re-encodes to the SAME members (a renamed or dropped tag would lose it). An
+// older runner's run with no key decodes "" (no declaration).
+func TestExtractGateEvidence_DecodesVerifyRunNoVerdict(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", "gate_verify_run_no_verdict.json"))
+	if err != nil {
+		t.Fatalf("read shared wire fixture: %v", err)
+	}
+	golden := bytes.TrimSpace(b)
+	got, err := ExtractGateEvidence(gateEvidenceBundle(t, `{"verify_runs":[`+string(golden)+`]}`))
+	if err != nil {
+		t.Fatalf("ExtractGateEvidence: %v", err)
+	}
+	if len(got.VerifyRuns) != 1 {
+		t.Fatalf("verify_runs = %d, want 1", len(got.VerifyRuns))
+	}
+	vr := got.VerifyRuns[0]
+	if vr.NoVerdict != "refused" || vr.ExitCode != -1 || vr.Outcome != "failed" || vr.HeadSHA == "" {
+		t.Errorf("VerifyRun = %+v, want a failed exit -1 run with NoVerdict refused and a head", vr)
+	}
+	re, err := json.Marshal(vr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotObj, wantObj map[string]any
+	if err := json.Unmarshal(re, &gotObj); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(golden, &wantObj); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(gotObj, wantObj) {
+		t.Errorf("round trip drifted from the shared golden:\n got %s\nwant %s", re, golden)
+	}
+
+	older, err := ExtractGateEvidence(gateEvidenceBundle(t,
+		`{"verify_runs":[{"command":"scripts/verify-change","exit_code":-1,"outcome":"failed","head_sha":"h"}]}`))
+	if err != nil {
+		t.Fatalf("ExtractGateEvidence: %v", err)
+	}
+	if len(older.VerifyRuns) != 1 || older.VerifyRuns[0].NoVerdict != "" {
+		t.Errorf("older run VerifyRuns = %+v, want one run with NoVerdict empty", older.VerifyRuns)
+	}
+}
+
 // TestExtractGateEvidence_OlderBundleWithoutVerifyRunFailures: a verify run
 // from an older runner (no `failures` key) decodes Failures "" — the field is
 // additive/omitempty.
