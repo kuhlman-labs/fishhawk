@@ -147,6 +147,24 @@ func TestPinAgentKillCheckpoint_CleanTreeSkips(t *testing.T) {
 	}
 }
 
+// TestPinAgentKillCheckpoint_AmendmentParkKindUsesItsOwnLeaf pins the #5412
+// amendment-park leaf: the kind maps to <stage>-amendment-park-<n>, never the
+// -killed- leaf every other non-timeout kind uses, and the backend's exact
+// checkpoint_ref shape check depends on it. The repo is dirty by construction.
+func TestPinAgentKillCheckpoint_AmendmentParkKindUsesItsOwnLeaf(t *testing.T) {
+	repo, _ := agentKillRepo(t)
+	pin, pinned, err := pinAgentKillCheckpoint(context.Background(), repo, akRunID, akStageID, checkpointAmendmentParkKind)
+	if err != nil || !pinned {
+		t.Fatalf("pin = %+v, pinned = %v, err = %v; want a written pin", pin, pinned, err)
+	}
+	if want := checkpointRef(akRunID, akStageID) + "-amendment-park-1"; pin.ref != want {
+		t.Errorf("ref = %q, want %q", pin.ref, want)
+	}
+	if sha, ok := refTarget(repo, pin.ref); !ok || sha != pin.commitSHA {
+		t.Errorf("ref %s resolves to %q (exists %v), want %s", pin.ref, sha, ok, pin.commitSHA)
+	}
+}
+
 func TestAgentKillCheckpointKind(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -158,6 +176,8 @@ func TestAgentKillCheckpointKind(t *testing.T) {
 		{"wrapped timeout", fmt.Errorf("x: %w", agent.ErrTimeout), nil, "timeout"},
 		{"loop", agent.ErrLoopDetected, nil, "killed"},
 		{"budget", agent.ErrBudgetExceeded, nil, "killed"},
+		{"amendment wait bound (#5412)", agent.ErrAmendmentWaitExpired, nil, "killed"},
+		{"wrapped amendment wait bound", fmt.Errorf("x: %w", agent.ErrAmendmentWaitExpired), nil, "killed"},
 		{"runner cancel", agent.ErrAgentFailed, context.Canceled, "killed"},
 		{"plain crash", agent.ErrAgentFailed, nil, ""},
 		{"nil", nil, nil, ""},

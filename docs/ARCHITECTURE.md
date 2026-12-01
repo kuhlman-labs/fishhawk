@@ -269,7 +269,7 @@ The same machinery reviews the **implement** stage's diff. It runs in the trace 
 (`backend/internal/server/trace.go::advanceStageAfterTrace`) — the diff arrives via the trace bundle
 (`bundle.ExtractDiff`), so it works in local `--no-pr` mode too. Ordering within the trace handler:
 
-1. Manifest `agent_failed` check (fail-A short-circuit) → policy re-evaluation.
+1. Manifest `agent_failed` check (fail-A short-circuit; category C when `agent_failure_category` is `C`, #5412) → amendment-park hold (a signed `amendment_park_pending` implement trace answers 202 held at `running`) → policy re-evaluation.
 2. `advanceStageAfterTrace`: `dispatched → running`.
 3. **Implement-review hook** (implement stages only): extract the diff; on extraction error skip review and proceed;
    else `runImplementReviews`.

@@ -248,6 +248,34 @@ type ManifestData struct {
 	// golden testdata/wire/bundle_manifest_verify_pin.json, which the runner
 	// bundle test writes and the backend bundle test decodes.
 	VerifyPinHeadSHA string `json:"verify_pin_head_sha,omitempty"`
+
+	// AmendmentParkPending signals a park-bound implement stage (#5412): the
+	// agent phase ended with a mid-stage scope amendment still pending, the
+	// runner skipped the committed gates, and it will POST /pull-request
+	// outcome amendment_park AFTER this upload. The backend's trace handler
+	// records the trace and the cost, then HOLDS the stage at running (no
+	// policy re-evaluation, no implement review, no transition past running)
+	// so the park report finds it running. It is set only when the prompt
+	// advertised supports_amendment_park, so a backend that would ignore the
+	// flag never sees it. omitempty: false keeps the manifest byte-identical
+	// to the pre-field shape.
+	//
+	// CROSS-MODULE WIRE CONTRACT: the json tag MUST stay byte-identical to
+	// backend/internal/bundle.Manifest.AmendmentParkPending. Pinned by the
+	// shared golden testdata/wire/amendment_park_manifest_flags.json, which
+	// this package's test packs against and the backend bundle and trace
+	// tests decode.
+	AmendmentParkPending bool `json:"amendment_park_pending,omitempty"`
+
+	// AgentFailureCategory qualifies AgentFailed (#5412). "C" makes the
+	// backend fail the stage category C at trace time (a scope-amendment
+	// wait-expired pass that could not park); "" or any other value keeps the
+	// historical category A. Meaningful only with AgentFailed. omitempty.
+	//
+	// CROSS-MODULE WIRE CONTRACT: the json tag MUST stay byte-identical to
+	// backend/internal/bundle.Manifest.AgentFailureCategory. Pinned by the
+	// shared golden testdata/wire/amendment_park_manifest_flags.json.
+	AgentFailureCategory string `json:"agent_failure_category,omitempty"`
 }
 
 // TrailerData is the payload of the last line of every bundle. The
@@ -328,6 +356,16 @@ type PackInputs struct {
 	// VerifyPinHeadSHA is the commit pinned at the stage's -verify checkpoint
 	// ref before the trace upload (#5535). Empty omits the field.
 	VerifyPinHeadSHA string
+
+	// AmendmentParkPending flags a park-bound implement stage (#5412) so the
+	// backend holds it running for the amendment_park report. False omits the
+	// field.
+	AmendmentParkPending bool
+
+	// AgentFailureCategory qualifies AgentFailed: "C" fails the stage
+	// category C at trace time (#5412); "" omits the field and keeps
+	// category A.
+	AgentFailureCategory string
 
 	// Log receives one JSON line per elided event or trimmed verify_run
 	// output (kind, seq, original_bytes, sha256). nil writes to os.Stderr,
@@ -447,6 +485,8 @@ func pack(w io.Writer, in PackInputs, events []agent.Event, lim packLimits) (int
 		PushToSharedBranch:    in.PushToSharedBranch,
 		PushFixup:             in.PushFixup,
 		VerifyPinHeadSHA:      in.VerifyPinHeadSHA,
+		AmendmentParkPending:  in.AmendmentParkPending,
+		AgentFailureCategory:  in.AgentFailureCategory,
 	})
 	if err != nil {
 		return 0, fmt.Errorf("bundle: marshal manifest: %w", err)
