@@ -2890,6 +2890,192 @@ func TestMergeRun_QueueOwnsMergeStatus(t *testing.T) {
 	}
 }
 
+// TestMergeRun_QueueOwnsBaseStatus pins the ADR-152 D1-D2 (#4832) 409
+// merge_queue_owns_base as an IMMEDIATE status, not a tool error, in each of
+// its forms: one POST, zero terminal-await audit reads, every merge flag
+// false, the backend message verbatim, next_action fishhawk_get_merge_queue
+// on the repo and the owned base, and base_ownership decoded (owner ids
+// only on a read:audit body, counts plus details_withheld otherwise). The
+// backstop form alone carries the durable verdict_sequence.
+// Counterfactual: delete the isQueueOwnsBase arm in mergeRunCore → every
+// form surfaces as a tool error → RED.
+func TestMergeRun_QueueOwnsBaseStatus(t *testing.T) {
+	const prURL = "https://github.com/x/y/pull/7"
+	live, held, occ := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	for _, tc := range []struct {
+		name       string
+		details    map[string]any
+		wantBase   string
+		wantIDs    bool
+		wantSeq    int64
+		wantInelig string
+		check      func(t *testing.T, own *mergeBaseOwnership)
+	}{
+		{
+			name: "ineligible with read:audit",
+			details: map[string]any{"run_id": "r", "pr_url": prURL, "base_ref": "main", "next_step": "fishhawk_get_merge_queue",
+				"live_count": 1, "held_count": 1, "occupancy_count": 1, "reservation_count": 0,
+				"live_run_ids": []string{live}, "held_run_ids": []string{held}, "occupying_run_ids": []string{occ}, "reservation_run_ids": []string{},
+				"merge_queue_ineligible": []string{"checks_not_green"}},
+			wantBase: "main", wantIDs: true, wantInelig: "checks_not_green",
+			check: func(t *testing.T, own *mergeBaseOwnership) {
+				if own.LiveCount != 1 || own.HeldCount != 1 || own.OccupancyCount != 1 || own.ReservationCount != 0 {
+					t.Errorf("counts = %+v, want 1/1/1/0", own)
+				}
+				if own.Backstop || own.BaseUnknown || own.DetailsWithheld {
+					t.Errorf("flags = %+v, want the plain form", own)
+				}
+			},
+		},
+		{
+			name: "base unknown withheld",
+			details: map[string]any{"run_id": "r", "pr_url": prURL, "base_ref": "", "next_step": "fishhawk_get_merge_queue",
+				"live_count": 2, "held_count": 0, "occupancy_count": 0, "reservation_count": 1,
+				"details_withheld": true, "required_scope": "read:audit", "base_unknown": true},
+			check: func(t *testing.T, own *mergeBaseOwnership) {
+				if !own.BaseUnknown || !own.DetailsWithheld || own.RequiredScope != "read:audit" || own.LiveCount != 2 || own.ReservationCount != 1 {
+					t.Errorf("own = %+v, want base_unknown, withheld read:audit, live 2, reservation 1", own)
+				}
+			},
+		},
+		{
+			name: "backstop",
+			details: map[string]any{"run_id": "r", "pr_url": prURL, "base_ref": "main", "next_step": "fishhawk_get_merge_queue",
+				"live_count": 1, "held_count": 0, "occupancy_count": 0, "reservation_count": 0,
+				"details_withheld": true, "required_scope": "read:audit", "backstop": true, "retryable": true, "verdict_sequence": 88},
+			wantBase: "main", wantSeq: 88,
+			check: func(t *testing.T, own *mergeBaseOwnership) {
+				if !own.Backstop || !own.Retryable || own.BaseUnknown {
+					t.Errorf("own = %+v, want backstop + retryable", own)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runID := uuid.New()
+			fb := &mergeRunFakeBackend{
+				prURL: prURL, repo: "x/y", stateBeforeMerge: "succeeded",
+				mergeStickyStatus: http.StatusConflict, mergeErrBody: mergeCandidateErrBody("merge_queue_owns_base", "another run owns the base main", tc.details),
+				auditEntries: []AuditEntry{{Sequence: 99, Category: "pr_merged"}},
+			}
+			r := newMergeRunResolver(newMergeRunFakeBackend(t, fb))
+			start := time.Now()
+			_, out, err := r.mergeRun(context.Background(), nil, MergeRunInput{RunID: runID.String(), Verdict: "ship it", TimeoutSeconds: 600})
+			if err != nil {
+				t.Fatalf("mergeRun: %v — merge_queue_owns_base must be a status, not a tool error", err)
+			}
+			if out.Status != "merge_queue_owns_base" || out.Message != "another run owns the base main" || out.PRURL != prURL {
+				t.Fatalf("out = %+v, want status merge_queue_owns_base with the backend message", out)
+			}
+			if out.MergeQueued || out.VerdictRecorded || out.AlreadyRecorded || out.AlreadyMerged {
+				t.Errorf("merge flags = %+v, want all false", out)
+			}
+			if out.VerdictSequence != tc.wantSeq || out.BaseRef != tc.wantBase {
+				t.Errorf("verdict_sequence/base_ref = %d/%q, want %d/%q", out.VerdictSequence, out.BaseRef, tc.wantSeq, tc.wantBase)
+			}
+			if got := strings.Join(out.MergeQueueIneligible, ","); got != tc.wantInelig {
+				t.Errorf("merge_queue_ineligible = %q, want %q", got, tc.wantInelig)
+			}
+			own := out.BaseOwnership
+			if own == nil {
+				t.Fatal("base_ownership is nil")
+			}
+			gotIDs := strings.Join(append(append(own.LiveRunIDs, own.HeldRunIDs...), own.OccupyingRunIDs...), ",")
+			if tc.wantIDs && gotIDs != live+","+held+","+occ {
+				t.Errorf("owner ids = %q, want live, held, occupying", gotIDs)
+			}
+			if !tc.wantIDs && gotIDs != "" {
+				t.Errorf("owner ids = %q, want none on a withheld body", gotIDs)
+			}
+			tc.check(t, own)
+			na := out.NextAction
+			if na == nil || na.Action != "fishhawk_get_merge_queue" || na.Params["run_id"] != runID.String() || na.Params["repo"] != "x/y" || na.Consumes != consumesNone {
+				t.Fatalf("next_action = %+v, want fishhawk_get_merge_queue {run_id, repo}", na)
+			}
+			if b, ok := na.Params["base_ref"]; (tc.wantBase == "" && ok) || b != tc.wantBase {
+				t.Errorf("next_action base_ref = %q (present %v), want %q", b, ok, tc.wantBase)
+			}
+			if strings.Contains(na.Reason, "backstop") != own.Backstop {
+				t.Errorf("next_action reason = %q, want the backstop wording only on the backstop form", na.Reason)
+			}
+			fb.mu.Lock()
+			calls, reads := fb.mergeCalls, fb.auditReadCalls
+			fb.mu.Unlock()
+			if calls != 1 || reads != 0 {
+				t.Errorf("POSTs = %d, audit reads = %d; want 1 and 0", calls, reads)
+			}
+			if time.Since(start) > 5*time.Second {
+				t.Error("mergeRun did not return immediately")
+			}
+		})
+	}
+}
+
+// TestQueueOwnsBase_DefensiveDecode pins the classifier and the decode of a
+// detail map that crossed an HTTP JSON boundary: only a 409 with the exact
+// code classifies; wrong-typed members read as zero values; an absent count
+// falls back to its decoded list; a blank message falls back to a constant.
+func TestQueueOwnsBase_DefensiveDecode(t *testing.T) {
+	if _, ok := isQueueOwnsBase(errors.New("plain")); ok {
+		t.Error("a non-API error classified as merge_queue_owns_base")
+	}
+	if _, ok := isQueueOwnsBase(&apiError{StatusCode: http.StatusServiceUnavailable, Code: "merge_queue_owns_base"}); ok {
+		t.Error("a 503 classified as merge_queue_owns_base")
+	}
+	if _, ok := isQueueOwnsBase(&apiError{StatusCode: http.StatusConflict, Code: "merge_queue_owns_merge"}); ok {
+		t.Error("merge_queue_owns_merge classified as merge_queue_owns_base")
+	}
+	own := mergeBaseOwnershipFrom(map[string]any{
+		"base_ref": 7, "backstop": "yes", "live_count": "two", "held_count": -1,
+		"live_run_ids": []any{"a", 3, " ", "b"}, "held_run_ids": []any{"h"}, "occupying_run_ids": "x",
+	})
+	if own.BaseRef != "" || own.Backstop || own.OccupyingRunIDs != nil {
+		t.Errorf("own = %+v, want wrong-typed members zeroed", own)
+	}
+	if strings.Join(own.LiveRunIDs, ",") != "a,b" || own.LiveCount != 2 || own.HeldCount != 1 || own.OccupancyCount != 0 {
+		t.Errorf("own = %+v, want live ids a,b and counts falling back to the decoded lists", own)
+	}
+	start := time.Now()
+	out := queueOwnsBaseOutput(&apiError{StatusCode: http.StatusConflict, Code: "merge_queue_owns_base"}, "", uuid.New(), start)
+	if !strings.Contains(out.Message, "fishhawk_get_merge_queue") || out.BaseOwnership == nil {
+		t.Errorf("fallback = %+v, want the constant message and a non-nil base_ownership", out)
+	}
+	if _, ok := out.NextAction.Params["repo"]; ok {
+		t.Errorf("next_action params = %v, want no repo when the run carries none", out.NextAction.Params)
+	}
+}
+
+// TestMergeRun_QueuedBaseOwnedKeepsQueued: the ADR-152 D1-D2 (#4832) 202 of
+// a level run queued on an owned base (base_owned true, live_run_id withheld
+// from a token without read:audit) stays status=queued with the backend
+// message passed through verbatim and no terminal await.
+func TestMergeRun_QueuedBaseOwnedKeepsQueued(t *testing.T) {
+	runID := uuid.New()
+	body := `{"queued":true,"base_owned":true,"queue_state":"held","queue_position":1,"entry_id":"e1","base_ref":"main","anchored_head_sha":"H","intent_sequence":12,"message":"another run owns the base main (ADR-152 D1), so this level run was queued at position 1"}`
+	fb := &mergeRunFakeBackend{
+		prURL: "https://github.com/x/y/pull/7", repo: "x/y", stateBeforeMerge: "succeeded",
+		mergeStatuses: []int{http.StatusAccepted}, mergeRawBody: body,
+		auditEntries: []AuditEntry{{Sequence: 99, Category: "pr_merged"}},
+	}
+	r := newMergeRunResolver(newMergeRunFakeBackend(t, fb))
+	_, out, err := r.mergeRun(context.Background(), nil, MergeRunInput{RunID: runID.String(), Verdict: "ship it"})
+	if err != nil || out.Status != "queued" {
+		t.Fatalf("mergeRun = %q, %v; want status=queued", out.Status, err)
+	}
+	if out.Message != "another run owns the base main (ADR-152 D1), so this level run was queued at position 1" || out.LiveRunID != "" || out.QueuePosition != 1 {
+		t.Errorf("out = %+v, want the backend message verbatim, no live_run_id, position 1", out)
+	}
+	if out.NextAction == nil || out.NextAction.Action != "fishhawk_get_merge_queue" || out.NextAction.Params["base_ref"] != "main" {
+		t.Errorf("next_action = %+v, want fishhawk_get_merge_queue on main", out.NextAction)
+	}
+	fb.mu.Lock()
+	reads := fb.auditReadCalls
+	fb.mu.Unlock()
+	if reads != 0 {
+		t.Errorf("terminal-await audit reads = %d, want 0", reads)
+	}
+}
+
 // TestMergeRun_ForgeApprovalRequired_NextStepMapping pins the ADR-112 (#4619)
 // 409 forge_approval_required: an immediate status whose next_action follows
 // details.next_step. Counterfactual: removing the readinessStatuses entry

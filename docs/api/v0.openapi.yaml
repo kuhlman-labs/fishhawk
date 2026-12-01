@@ -18677,6 +18677,30 @@ paths:
         merged or the operator re-arms it
         (`backend/internal/mergequeue/README.md` § "Merge-dispatch ledger").
 
+        **Base ownership (ADR-152 D1-D2, #4832).** Inside the merge-intent
+        lock, after the per-run `merge_queue_owns_merge` check and the
+        blocking-concern hold and BEFORE the forge-approval fold and every
+        write, a READ-ONLY pre-check asks whether ANOTHER run owns the pull
+        request's base: a live or held (yielded included) merge-queue entry,
+        an unresolved landing reservation, or another run's merge dispatch
+        still occupying the base (an inline or queue claim not yet observed
+        merged or closed). A run is never owned by its own live entry on that
+        base, so a level merge on it behaves as before. An owned base queues
+        the level run at the tail with merge intent instead of merging: `202`
+        with `base_owned: true`, recording only `merge_queue_entered` (and
+        `merge_overlap_overridden` when overridden); no verdict, no
+        `merge_queue_authorized`, no claim, no republish, no forge call. An
+        approval-only ineligibility enqueues it yielded, as the enqueue arm
+        does; any other ineligibility is `409 merge_queue_owns_base` with
+        `merge_queue_ineligible` and nothing recorded. The inline dispatch
+        claim is bound to the base and is the atomic backstop: a base taken
+        between the pre-check and the claim is `409 merge_queue_owns_base`
+        with `backstop: true`, and because the `fishhawk_audit_complete`
+        republish now FOLLOWS the claim, nothing is written to the forge. A
+        pre-check read error is `503 merge_queue_unreadable` with nothing
+        recorded and no forge call. The delegated `may_merge` arm and the
+        `auto_merge` stage are not yet gated (#5737).
+
         **Head-pinned dispatch (#4641, ADR-112 residual H3).** The inline
         dispatch, like the delegated `may_merge` one, is PINNED to the head
         the merge-candidate gate admitted: the head the dispatch claim
@@ -18835,6 +18859,18 @@ paths:
             inline re-invoke answers `409 merge_queue_owns_merge`); without
             the seam, re-invoke once the pass is green. Every field the 200
             path does not set is omitted.
+
+            ADR-152 D1-D2 (#4832): the same `202` answers a LEVEL run whose
+            base another run owns (see "Base ownership" above), with
+            `base_owned: true` and a message naming why admission waits
+            (behind the live holder, a held line, an unresolved landing
+            reservation, or until another run's merge dispatch on the base is
+            observed merged or closed). On that form only, `live_run_id` and
+            the holder named in the message render only to a caller holding
+            `read:audit` (or a cookie session; never a run-bound subject); any
+            other caller gets "another run" and no `live_run_id`. The
+            enqueue-arm `202` above is unchanged: `base_owned` is omitted and
+            `live_run_id` is not redacted.
           content:
             application/json:
               schema:
@@ -18849,10 +18885,13 @@ paths:
                   queued: { type: boolean, description: 'True: the run is in the merge queue.' }
                   queue_state: { type: string, enum: [held, live], description: '`live` — the run holds the base line now; `held` — it waits behind the live entry.' }
                   queue_position: { type: integer, minimum: 1, description: "1-based place among the base's held entries; omitted for a live entry." }
-                  live_run_id: { $ref: '#/components/schemas/UUID' }
+                  live_run_id:
+                    allOf: [{ $ref: '#/components/schemas/UUID' }]
+                    description: "The run holding the base's live entry, when one does. On a `base_owned` answer it is omitted unless the caller holds `read:audit`; the enqueue-arm answer never redacts it."
                   entry_id: { $ref: '#/components/schemas/UUID' }
                   base_ref: { type: string }
                   anchored_head_sha: { type: string, description: The PR head the entry is anchored to. }
+                  base_owned: { type: boolean, description: "ADR-152 D1-D2 (#4832): true when the run was queued because ANOTHER run owns its base (a live or held entry, an unresolved landing reservation, or a merge-dispatch occupancy) instead of merging inline. Omitted on the enqueue-arm answer." }
                   intent_sequence: { type: integer, format: int64, description: "The chain sequence of the run's merge_queue_entered audit row." }
                   already_queued: { type: boolean, description: 'True when the entry already carried merge intent, so nothing was written (an idempotent re-POST).' }
                   message: { type: string, description: 'Where the run stands and the next step; names the gate code that triggered the enqueue.' }
@@ -18882,7 +18921,7 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
           description: |
-            One of fifteen cases. (1) The run cannot be merged: no PR url or a
+            One of the cases below. (1) The run cannot be merged: no PR url or a
             failed/cancelled run (`run_not_mergeable`). (2) The acceptance gate
             does not admit a merge (`acceptance_gate_not_passed`). (3) The pull
             request's required checks have NOT all passed, so GitHub reports it
@@ -19199,7 +19238,35 @@ paths:
             (`merge_observation_recorded` true only when this call appended
             the row; no verdict appended, nothing dispatched). A
             `first_officer` concern open before the lock still answers case
-            (11) first.
+            (11) first. (18) `merge_queue_owns_base` (ADR-152 D1-D2, #4832):
+            another run owns the pull request's base (a live or held entry, an
+            unresolved landing reservation, or a merge-dispatch occupancy) and
+            the run could not join its line. Nothing merged and nothing was
+            written to the forge. `details` carry `{run_id, pr_url, base_ref,
+            next_step: "fishhawk_get_merge_queue", live_count, held_count,
+            occupancy_count, reservation_count}`, plus the owner ids
+            `live_run_ids`, `held_run_ids`, `occupying_run_ids` and
+            `reservation_run_ids` ONLY for a caller holding `read:audit` (or a
+            cookie session; never a run-bound subject). Any other caller gets
+            `details_withheld: true` and `required_scope: "read:audit"`, and
+            the message names no other run. Three forms. The first two come
+            from the read-only pre-check, after case (17) and before case (9):
+            the plain form, an owned base where the run is
+            not merge-queue eligible for a reason other than the approval leg,
+            adds `merge_queue_ineligible` and records nothing; the
+            `base_unknown: true` form, where the merge-candidate gate could not
+            resolve the base of an ungated run and another run owns a base of
+            the repository (`base_ref` empty), records nothing; the
+            `backstop: true` form (with `retryable: true` and
+            `verdict_sequence`), checked at the base-bound dispatch claim after
+            the verdict append and the readiness pre-read, where another run
+            took the base after the pre-check, so the verdict is durable but
+            nothing was claimed and the `fishhawk_audit_complete` republish
+            never ran (it also carries `base_unknown: true` when the base was
+            unresolved). Re-invoke: an owned base then queues the run
+            at the tail (`202`, `base_owned`). This redaction applies to
+            these `merge_queue_owns_base` forms only; `merge_candidate_held`
+            (case 7a) keeps its unredacted `live_run_id`.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -19286,7 +19353,11 @@ paths:
             commit); re-invoke to retry. ADR-093 slice 2 (E87.5 / #4296), all
             retryable (`details.retryable: true`): `merge_queue_unreadable` —
             the merge queue could not be read, so whether it owns the merge is
-            unknown; nothing recorded. `merge_lock_unavailable` — the run's
+            unknown; nothing recorded. ADR-152 D1-D2 (#4832) adds two causes:
+            the base-ownership pre-check could not be read (on a resolved base
+            and on an ungated run's empty base alike), or another run owns the
+            base but the run's queue entry could not be read back after the
+            enqueue; both record nothing and make no forge call. `merge_lock_unavailable` — the run's
             merge-intent lock was not taken within its bounded acquire wait;
             nothing recorded. `merge_dispatch_unclaimed` — the verdict is
             recorded but the dispatch could not be claimed on the
