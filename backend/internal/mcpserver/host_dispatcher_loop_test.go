@@ -3113,6 +3113,42 @@ func TestTick_HeadOfLineTierRefusedLivePassDropsToDeprioritised(t *testing.T) {
 	}
 }
 
+// d5b: the CampaignRefused arm keys the pass too (approval condition 1's
+// lineage_lock_held, budget_check_failed and campaign-link refusals; the
+// marker 409 fixtures above reach only fail(), which sets Held). PerTickCap 1:
+// tick 1 refuses the live pass for a held lineage lock (CampaignRefused, not
+// Held) with no marker posted; tick 2 reaches a plain candidate created AFTER
+// the pass and does not evaluate the pass. Mechanism: kept in tier 2, the
+// refused live pass would spend the only charged unit on every tick while
+// its lock stays held. Counterfactual: narrow the refusedPass keying in
+// record() to o.Held → the pass stays tier 2 and takes tick 2's unit → RED.
+func TestTick_HeadOfLineTierLineageLockRefusedLivePassDropsToDeprioritised(t *testing.T) {
+	lh := newHDLoopHarness(t)
+	pass := lh.add(-2*time.Hour, nil)
+	headOfLineTierSetPass(lh, pass, true, 31)
+	l := lh.loop(func(c *HostDispatcherConfig) { c.PerTickCap = 1 })
+	l.core.lineageLock = func(ctx context.Context, in hostDispatchLineageLockInput) hostDispatchLineageLock {
+		if in.RunID == pass.ID {
+			return hdHeldLock
+		}
+		return lh.lineageLock(ctx, in)
+	}
+	lh.tick(l)
+	o, ok := outcomeFor(l, pass.ID)
+	if !ok || !o.CampaignRefused || o.Held || o.Refusal != hdRefuseLineageLockHeld || markersFor(lh.b, pass.ID) != 0 {
+		t.Fatalf("fixture: tick 1 outcome %+v (present %v) markers=%d; want a lineage_lock_held CampaignRefused (not Held) refusal and no marker",
+			o, ok, markersFor(lh.b, pass.ID))
+	}
+	plain := lh.add(time.Hour, nil)
+	lh.tick(l)
+	if markersFor(lh.b, plain.ID) != 1 {
+		t.Fatalf("tick 2 plain markers = %d; want 1 (the lock-refused live pass sorts in tier 5, behind the plain candidate)", markersFor(lh.b, plain.ID))
+	}
+	if n := len(l.outcomes); n != 1 || l.outcomes[0].RunID != plain.ID {
+		t.Fatalf("tick 2 outcomes = %+v; want only the plain candidate (the refused pass is not charged the unit)", l.outcomes)
+	}
+}
+
 // d6: queued refreshes stay first and uncharged: one refresh and a live pass
 // at PerTickCap 1 are BOTH reached (the refresh first).
 func TestTick_HeadOfLineTierRefreshesStillFirst(t *testing.T) {

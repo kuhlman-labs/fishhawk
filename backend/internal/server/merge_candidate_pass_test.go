@@ -74,8 +74,11 @@ type headOfLineWirePhaseCase struct {
 	wantPhase string
 	wantGroup string
 	wantPos   int
-	wantNext  string
-	wantStage bool
+	// wantStatus is the verify_queue_status of a verify_queued case
+	// ("" reads as awaiting_concurrency_slot).
+	wantStatus string
+	wantNext   string
+	wantStage  bool
 	// watchOmits: the watch overlay omits the phase (phase_unavailable)
 	// while the queue read keeps the recorded one.
 	watchOmits bool
@@ -102,6 +105,13 @@ func headOfLineWirePhaseCases() []headOfLineWirePhaseCase {
 		{name: "10 concurrency store unwired, pass pending", state: run.StageStatePending, unwired: true,
 			wantPhase: watchQueuePhaseVerifying, watchOmits: true},
 		{name: "11 awaiting_children", state: run.StageStateAwaitingChildren, wantPhase: watchQueuePhaseVerifying, watchOmits: true},
+		// A HELD slot row counts (watchSlotCounts) with no live waiter: the
+		// pass reads verify_queued with status holding and NO position,
+		// although the row carries one (toStageConcurrency omits it on a
+		// held row).
+		{name: "12 held slot row", state: run.StageStatePending,
+			slot:      &concurrency.Status{State: concurrency.SlotHeld, GroupKey: headOfLineWireVerifyGroup, Limit: 1, Position: 3},
+			wantPhase: watchQueuePhaseVerifyQueued, wantGroup: headOfLineWireVerifyGroup, wantStatus: stageConcurrencyStatusHolding, wantStage: true},
 	}
 }
 
@@ -119,6 +129,7 @@ var headOfLineWirePhaseWire = map[string]string{
 	"9 awaiting_input":                           "verifying",
 	"10 concurrency store unwired, pass pending": "verifying",
 	"11 awaiting_children":                       "verifying",
+	"12 held slot row":                           "verify_queued",
 }
 
 func headOfLineWireSetup(t *testing.T, tc headOfLineWirePhaseCase) (*wstFixture, *run.Stage) {
@@ -176,8 +187,18 @@ func TestMergeQueueRead_HeadOfLineWireDerivedPhase(t *testing.T) {
 				if got.fields.VerifyQueueGroup != tc.wantGroup || got.fields.VerifyQueuePosition != tc.wantPos {
 					t.Errorf("%s verify_queue = %q/%d, want %q/%d", got.where, got.fields.VerifyQueueGroup, got.fields.VerifyQueuePosition, tc.wantGroup, tc.wantPos)
 				}
-				if tc.wantGroup != "" && got.fields.VerifyQueueStatus != stageConcurrencyStatusQueued {
-					t.Errorf("%s verify_queue_status = %q, want queued", got.where, got.fields.VerifyQueueStatus)
+				wantStatus := ""
+				if tc.wantGroup != "" {
+					wantStatus = tc.wantStatus
+					if wantStatus == "" {
+						wantStatus = stageConcurrencyStatusQueued
+					}
+				}
+				if got.fields.VerifyQueueStatus != wantStatus {
+					t.Errorf("%s verify_queue_status = %q, want %q", got.where, got.fields.VerifyQueueStatus, wantStatus)
+				}
+				if tc.wantGroup != "" && tc.wantPos == 0 && strings.Contains(raw, `"verify_queue_position"`) {
+					t.Errorf("%s: verify_queue_position present, want it omitted:\n%s", got.where, raw)
 				}
 				if got.fields.VerifyNextStep != tc.wantNext || got.next != "" {
 					t.Errorf("%s verify_next_step = %q next_step = %q, want %q and none", got.where, got.fields.VerifyNextStep, got.next, tc.wantNext)

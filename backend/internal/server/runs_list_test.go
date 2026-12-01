@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/mcptoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
@@ -622,5 +623,38 @@ func TestListRuns_HeadOfLineWireIncludeRefusals(t *testing.T) {
 		if rec, _ := headOfLineWireListPass(t, f.srv, "", id); rec.Code != http.StatusOK {
 			t.Fatalf("plain list for %s = %d, want 200", id.Subject, rec.Code)
 		}
+	}
+}
+
+// TestListRuns_HeadOfLineWireIncludeRunBoundMintedToken (#5683 criterion
+// include-run-bound-403): a run-bound token MINTED by the real mcptoken store
+// for a seeded run, presented as a bearer through bearerAuth, is refused 403
+// run_token_forbidden under include=merge_candidate_pass with no pass block
+// in the body, while the same bearer lists 200 without the include (so the
+// 403 is the include check, not an authentication failure). Counterfactual:
+// delete the run-bound check in handleListRuns → 200 → RED.
+func TestListRuns_HeadOfLineWireIncludeRunBoundMintedToken(t *testing.T) {
+	f := newMCQFixture(t)
+	a, _ := f.wave()
+	tok, err := mcptoken.NewPostgresRepository(f.pool).Issue(context.Background(), mcptoken.IssueParams{
+		RunID: a.id, Scopes: []string{"mcp:read", "read:runs", "read:audit"}})
+	if err != nil {
+		t.Fatalf("mint run-bound token: %v", err)
+	}
+	h := f.srv.bearerAuth(nil, mcptoken.NewPostgresRepository(f.pool), nil)(http.HandlerFunc(f.srv.handleListRuns))
+	call := func(query string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/v0/runs"+query, nil)
+		req.Header.Set("Authorization", "Bearer "+tok.PlainText)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := call(""); rec.Code != http.StatusOK {
+		t.Fatalf("fixture: plain list with the minted run-bound bearer = %d, want 200:\n%s", rec.Code, rec.Body.String())
+	}
+	rec := call("?include=merge_candidate_pass")
+	requireErrorCode(t, rec, http.StatusForbidden, "run_token_forbidden")
+	if body := rec.Body.String(); strings.Contains(body, "merge_candidate_pass\":{") || strings.Contains(body, a.impl.ID.String()) {
+		t.Fatalf("refusal body leaks a pass block:\n%s", body)
 	}
 }
