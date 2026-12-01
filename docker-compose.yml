@@ -38,8 +38,8 @@ services:
     # with path-style addressing; production points the same SDK at
     # AWS S3.
     #
-    # rustfs/rustfs:1.0.6 is a 1.0.0 release candidate (Apache-2.0),
-    # verified pullable on 2026-09-13 (#3386). No `command:` override: the
+    # rustfs/rustfs:1.0.7 is a stable 1.0 release (Apache-2.0),
+    # verified pullable on 2026-12-01 (#5797). No `command:` override: the
     # image Cmd is `rustfs` and RUSTFS_VOLUMES defaults to /data.
     image: rustfs/rustfs:1.0.7
     container_name: fishhawk-rustfs

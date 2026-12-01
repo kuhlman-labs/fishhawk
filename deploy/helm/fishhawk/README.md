@@ -840,8 +840,8 @@ An out-of-tree values file written against 0.3.0 must be updated:
 | 0.3.0 (`minio.*`) | 0.4.0 (`rustfs.*`) |
 |---|---|
 | `minio.enabled` | `rustfs.enabled` |
-| `minio.image` | `rustfs.image` (`rustfs/rustfs:1.0.6`) |
-| `minio.mcImage` | `rustfs.bootstrapImage` (`amazon/aws-cli:2.40.3`) |
+| `minio.image` | `rustfs.image` (`rustfs/rustfs:1.0.7`) |
+| `minio.mcImage` | `rustfs.bootstrapImage` (`amazon/aws-cli:2.42.4`) |
 | `minio.rootUser` / `minio.rootPassword` | `rustfs.accessKey` / `rustfs.secretKey` |
 | `minio.{pullPolicy,apiPort,consolePort,bucket,createBucket,persistence,resources}` | same keys under `rustfs.` |
 | Service / PVC / Deployment `<fullname>-minio` | `<fullname>-rustfs` (`config.s3Endpoint` must follow) |

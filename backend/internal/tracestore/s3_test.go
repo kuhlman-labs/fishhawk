@@ -31,7 +31,7 @@ const (
 	rustfsPass = "fishhawk-test-secret-key"
 	// rustfs/rustfs replaced the MinIO image after it was deleted from
 	// Docker Hub (#3386). Keep this stable release aligned with Compose and Helm.
-	rustfsImage = "rustfs/rustfs:1.0.6"
+	rustfsImage = "rustfs/rustfs:1.0.7"
 	rustfsPort  = "9000/tcp"
 )
 
