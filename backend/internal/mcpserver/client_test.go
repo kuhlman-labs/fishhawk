@@ -5915,3 +5915,59 @@ func TestAutoDriveOutcome_DecodesMergeNotReady(t *testing.T) {
 		t.Fatalf("merge_not_ready = %+v on a body without it, want nil", out.MergeNotReady)
 	}
 }
+
+// TestListRuns_HeadOfLineWireIncludeSentOnlyWhenSet (#5683 r7): ListRuns sends
+// include= only when listRunsFilter.Include is set, and Run.merge_candidate_pass
+// decodes from server-shaped JSON. Counterfactual: drop the Include query
+// arm → RED.
+func TestListRuns_HeadOfLineWireIncludeSentOnlyWhenSet(t *testing.T) {
+	var queries []url.Values
+	c := releaseTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		queries = append(queries, r.URL.Query())
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"items":[{"id":"r1","state":"running","merge_candidate_pass":{"stage_id":"s1","trigger_sequence":42,"live_head":true}}],"next_cursor":""}`)
+	})
+	if _, err := c.ListRuns(context.Background(), listRunsFilter{State: "running"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.ListRuns(context.Background(), listRunsFilter{State: "running", Include: "merge_candidate_pass"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(queries) != 2 || queries[0].Has("include") || queries[1].Get("include") != "merge_candidate_pass" {
+		t.Fatalf("queries = %v, want include absent then include=merge_candidate_pass", queries)
+	}
+	if len(got.Items) != 1 || got.Items[0].MergeCandidatePass == nil ||
+		*got.Items[0].MergeCandidatePass != (runMergeCandidatePass{StageID: "s1", TriggerSequence: 42, LiveHead: true}) {
+		t.Fatalf("decoded items = %+v, want merge_candidate_pass {s1 42 true}", got.Items)
+	}
+}
+
+// TestRunMergeCandidateQueue_HeadOfLineWireFieldsDecode (#5683 r7): every new
+// mirror field on runMergeCandidateQueue, mergeQueueEntry and
+// mergeQueueHeadOfLine decodes from server-shaped JSON (the tags byte-match
+// the server's headOfLineWireFields; x1 pins them against a REAL server).
+func TestRunMergeCandidateQueue_HeadOfLineWireFieldsDecode(t *testing.T) {
+	const blob = `{"state":"live","phase":"verify_queued","verify_stage_id":"s1","verify_queue_group":"g","verify_queue_status":"queued","verify_queue_position":2,"verify_next_step":"fishhawk_dispatch_stage","merge_refusal":{"refused_code":"overlapping_implement_in_flight","refused_at":"2026-11-30T10:00:00Z","blocking":[{"run_id":"r2","issue_ref":"issue:7","stage_id":"s2","stage_type":"implement","stage_state":"running","paths":["a.go"],"path_count":3}],"blocking_count":4,"undetermined_count":1}}`
+	check := func(name, stageID, group, status string, pos int, next string, mr *mergeRefusal) {
+		t.Helper()
+		if stageID != "s1" || group != "g" || status != "queued" || pos != 2 || next != "fishhawk_dispatch_stage" {
+			t.Fatalf("%s verify fields = %q %q %q %d %q", name, stageID, group, status, pos, next)
+		}
+		if mr == nil || mr.RefusedCode != "overlapping_implement_in_flight" || mr.BlockingCount != 4 || mr.UndeterminedCount != 1 ||
+			len(mr.Blocking) != 1 || mr.Blocking[0].RunID != "r2" || mr.Blocking[0].IssueRef != "issue:7" || mr.Blocking[0].PathCount != 3 || mr.Blocking[0].Paths[0] != "a.go" {
+			t.Fatalf("%s merge_refusal = %+v", name, mr)
+		}
+	}
+	var q runMergeCandidateQueue
+	var e mergeQueueEntry
+	var h mergeQueueHeadOfLine
+	for _, v := range []any{&q, &e, &h} {
+		if err := json.Unmarshal([]byte(blob), v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check("run.merge_candidate_queue", q.VerifyStageID, q.VerifyQueueGroup, q.VerifyQueueStatus, q.VerifyQueuePosition, q.VerifyNextStep, q.MergeRefusal)
+	check("entries[]", e.VerifyStageID, e.VerifyQueueGroup, e.VerifyQueueStatus, e.VerifyQueuePosition, e.VerifyNextStep, e.MergeRefusal)
+	check("head_of_line", h.VerifyStageID, h.VerifyQueueGroup, h.VerifyQueueStatus, h.VerifyQueuePosition, h.VerifyNextStep, h.MergeRefusal)
+}

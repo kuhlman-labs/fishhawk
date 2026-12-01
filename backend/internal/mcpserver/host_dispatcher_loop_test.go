@@ -50,6 +50,9 @@ type hdLoopHarness struct {
 	// heartbeat, when set, answers POST /v0/host-dispatchers/heartbeat (the
 	// request is still recorded in b.reqs); nil answers 200.
 	heartbeat http.HandlerFunc
+	// passes is served as a list row's merge_candidate_pass ONLY when the list
+	// request carries include=merge_candidate_pass (#5683), as the server does.
+	passes map[string]*runMergeCandidatePass
 }
 
 func newHDLoopHarness(t *testing.T) *hdLoopHarness {
@@ -58,6 +61,7 @@ func newHDLoopHarness(t *testing.T) *hdLoopHarness {
 	lh := &hdLoopHarness{
 		hdHarness: h, t: t, dir: filepath.Join(t.TempDir(), "state"),
 		clock: time.Now().UTC(), probe: runnerDead, created: map[string]time.Time{},
+		passes: map[string]*runMergeCandidatePass{},
 	}
 	lh.srv = httptest.NewServer(http.HandlerFunc(lh.serve))
 	t.Cleanup(lh.srv.Close)
@@ -92,6 +96,12 @@ func (lh *hdLoopHarness) serve(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		state := req.URL.Query().Get("state")
+		includePass := false
+		for _, v := range req.URL.Query()["include"] {
+			for _, part := range strings.Split(v, ",") {
+				includePass = includePass || part == "merge_candidate_pass"
+			}
+		}
 		lh.b.mu.Lock()
 		ids := make([]string, 0, len(lh.b.runs))
 		for id := range lh.b.runs {
@@ -108,6 +118,9 @@ func (lh *hdLoopHarness) serve(w http.ResponseWriter, req *http.Request) {
 			_ = json.Unmarshal([]byte(lh.b.runJSON(r, "")), &m)
 			lh.mu.Lock()
 			m["created_at"] = lh.created[id].Format(time.RFC3339Nano)
+			if p := lh.passes[id]; p != nil && includePass {
+				m["merge_candidate_pass"] = p
+			}
 			lh.mu.Unlock()
 			items = append(items, m)
 		}
@@ -974,14 +987,14 @@ func TestTick_HeldOlderRunsDoNotStarveNewer(t *testing.T) {
 	}
 }
 
-// #5246: within the deprioritised rank, a run held once and admissible again
+// #5246: within the deprioritised tier (tier 5), a run held once and admissible again
 // is reached even while older runs stay held. PerTickCap+1 older runs are held
-// forever and one newer run is held until the test clears it. Rank 2 rotates
+// forever and one newer run is held until the test clears it. Tier 5 rotates
 // least-recently-evaluated first, so after the hold clears the newer run is
 // re-evaluated within ceil((held+1)/PerTickCap) = 2 ticks (the bound holds over
 // ticks that COMPLETE the candidate pass without a host_memory_pressure stop
-// and while ranks 0 and 1 leave budget; this fixture has neither). Under a
-// created_at-only rank 2 the first PerTickCap older runs take the whole budget
+// and while tiers 1 to 4 leave budget; this fixture has neither). Under a
+// created_at-only tier 5 the first PerTickCap older runs take the whole budget
 // on every tick and the newer run is never evaluated.
 // Counterfactuals run by hand, each RED: `if la != lb {` -> `if false {` in
 // order (the newer run is starved); deleting the `l.lastEvaluated[run.ID] =
@@ -1054,9 +1067,9 @@ func TestTick_OnceHeldNewerRunReachedWithinDeprioritisedRank(t *testing.T) {
 	}
 }
 
-// #5246: order's rank 2 is least-recently-evaluated first, then created_at and
+// #5246: order's tier 5 is least-recently-evaluated first, then created_at and
 // id. The seeded lastEvaluated values deliberately invert created_at order, so
-// a created_at-only rank 2 fails the assertion.
+// a created_at-only tier 5 fails the assertion.
 func TestOrder_DeprioritisedLeastRecentlyEvaluatedFirst(t *testing.T) {
 	base := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 	run := func(id string, createdOffset time.Duration) Run {
@@ -1087,9 +1100,9 @@ func TestOrder_DeprioritisedLeastRecentlyEvaluatedFirst(t *testing.T) {
 		got = append(got, r.ID)
 	}
 	want := []string{
-		"q-early", "q-late", // rank 0: oldest queue episode first
-		"n-old", "n-new", // rank 1: created_at
-		"d-mid", "d-new", // rank 2: lastEvaluated 2, then created_at
+		"q-early", "q-late", // tier 1: oldest queue episode first
+		"n-old", "n-new", // tier 4: created_at
+		"d-mid", "d-new", // tier 5: lastEvaluated 2, then created_at
 		"d-old",              // lastEvaluated 5, though it is the oldest run
 		"d-tie-x", "d-tie-y", // lastEvaluated 7, same created_at: id
 	}
@@ -1224,7 +1237,7 @@ func TestHostDispatchLoop_RunRefusals_RecordedPerRun(t *testing.T) {
 
 	// The writer bound: a long detail with control characters.
 	long := strings.Repeat("x", 2500) + "\n\x1b[31m" + strings.Repeat("y", 2490)
-	l.record(hostDispatchOutcome{RunID: capped.ID, StageID: capped.Stages[0].ID, Refusal: "marker_refused_by_test", Detail: long}, map[string]bool{})
+	l.record(hostDispatchOutcome{RunID: capped.ID, StageID: capped.Stages[0].ID, Refusal: "marker_refused_by_test", Detail: long}, map[string]bool{}, nil)
 	l.writeStatus()
 	st = hdMustStatus(t, lh.dir)
 	d := st.RunRefusals[capped.ID].Detail
@@ -2855,7 +2868,7 @@ func TestHostDispatchLoop_CapacityWarningStatus(t *testing.T) {
 	step := func(o hostDispatchOutcome) {
 		l.mu.Lock()
 		defer l.mu.Unlock()
-		l.record(o, map[string]bool{})
+		l.record(o, map[string]bool{}, nil)
 		l.writeStatus()
 	}
 	evaluated := func(w *hostCapacityWarning) hostDispatchOutcome {
@@ -2924,5 +2937,316 @@ func TestHostDispatchLoop_CapacityWarningStatus(t *testing.T) {
 	logs.mu.Unlock()
 	if strings.Contains(logged, "\x1b") || strings.Contains(logged, strings.Repeat("s", hostdispatcher.MaxTextLen+1)) {
 		t.Fatalf("row 7: the log carries the unbounded source")
+	}
+}
+
+// #5683 slice 1: the five candidate tiers (headOfLineTierFor). The fake list
+// serves lh.passes as merge_candidate_pass ONLY under
+// include=merge_candidate_pass, so dropping the include from listCandidates
+// leaves every pass run a plain or deprioritised candidate.
+
+// headOfLineTierSetPass makes r's list row carry a merge-candidate pass on its
+// implement stage under trigger sequence seq.
+func headOfLineTierSetPass(lh *hdLoopHarness, r *hdRun, live bool, seq int64) {
+	lh.mu.Lock()
+	defer lh.mu.Unlock()
+	lh.passes[r.ID] = &runMergeCandidatePass{StageID: r.Stages[1].ID, TriggerSequence: seq, LiveHead: live}
+}
+
+// headOfLineTierMarker answers a held 409 (dependency_not_satisfied, an
+// after-gate refusal that sets Held) for every run in held, and admits the
+// rest.
+func headOfLineTierMarker(mu *sync.Mutex, held map[string]bool) func(runID, _ string) (int, string) {
+	return func(runID, _ string) (int, string) {
+		mu.Lock()
+		defer mu.Unlock()
+		if held[runID] {
+			return 409, apiErrBody("dependency_not_satisfied", "wave 1 is not integrated")
+		}
+		return 200, `{"transitioned":true,"stage_state":"dispatched"}`
+	}
+}
+
+// d1 (done-means 1): a live head's pass is reached in the tick its row first
+// carries the pass, ahead of PerTickCap+1 OLDER plain candidates, although an
+// earlier held refusal (recorded while its row carried NO pass, the review-gate
+// case) left the run deprioritised. Mechanism: today's order puts the
+// deprioritised run behind every plain candidate, so the cap is spent first.
+// Counterfactuals (each RED): the live-head arm of headOfLineTierFor returns
+// headOfLineTierPlain (the pass sorts by created_at behind the older plain
+// runs); Include dropped from listCandidates (no pass reaches order).
+func TestTick_HeadOfLineTierLivePassReachedSameTick(t *testing.T) {
+	for _, perTick := range []int{1, 2, 4} {
+		t.Run(fmt.Sprintf("per_tick_cap_%d", perTick), func(t *testing.T) {
+			lh := newHDLoopHarness(t)
+			pass := lh.add(0, nil)
+			var mu sync.Mutex
+			held := map[string]bool{pass.ID: true}
+			lh.b.marker = headOfLineTierMarker(&mu, held)
+			l := lh.loop(func(c *HostDispatcherConfig) { c.PerTickCap = perTick })
+			lh.tick(l)
+			if o, _ := outcomeFor(l, pass.ID); !o.Held || !l.deprioritised[pass.ID] || len(l.refusedPass) != 0 {
+				t.Fatalf("fixture: tick 1 outcome %+v deprioritised=%v refusedPass=%v; want held, deprioritised, no pass key", o, l.deprioritised[pass.ID], l.refusedPass)
+			}
+			plain := make([]*hdRun, 0, perTick+1)
+			for i := 0; i < perTick+1; i++ {
+				plain = append(plain, lh.add(-time.Duration(i+1)*time.Hour, nil))
+			}
+			mu.Lock()
+			delete(held, pass.ID)
+			mu.Unlock()
+			headOfLineTierSetPass(lh, pass, true, 41)
+			before := markersFor(lh.b, pass.ID)
+			lh.tick(l)
+			if got := markersFor(lh.b, pass.ID) - before; got != 1 {
+				t.Fatalf("live pass markers this tick = %d; want 1 (tier 2 ahead of %d older plain candidates)", got, len(plain))
+			}
+			if lh.spawner.n() == 0 || lh.spawner.spawns[0].Run != pass.ID {
+				t.Fatalf("spawns = %+v; want the live pass first", lh.spawner.spawns)
+			}
+			reached := 0
+			for _, p := range plain {
+				reached += markersFor(lh.b, p.ID)
+			}
+			if reached != perTick-1 {
+				t.Fatalf("plain candidates reached = %d; want %d (the pass is charged one unit of %d)", reached, perTick-1, perTick)
+			}
+			for _, q := range lh.listQuery {
+				if !strings.Contains(q, "include=merge_candidate_pass") {
+					t.Fatalf("list query %q lacks include=merge_candidate_pass", q)
+				}
+			}
+		})
+	}
+}
+
+// d2: the live-head pass is CHARGED (ADR-104 A3 item 3 unchanged): at
+// PerTickCap 1 with an older plain candidate, only the pass is reached.
+// Counterfactual: exempt a pass from attempts in tick → the plain candidate
+// is reached too → RED.
+func TestTick_HeadOfLineTierLivePassCharged(t *testing.T) {
+	lh := newHDLoopHarness(t)
+	plain := lh.add(-time.Hour, nil)
+	pass := lh.add(0, nil)
+	headOfLineTierSetPass(lh, pass, true, 7)
+	l := lh.loop(func(c *HostDispatcherConfig) { c.PerTickCap = 1 })
+	lh.tick(l)
+	if markersFor(lh.b, pass.ID) != 1 || markersFor(lh.b, plain.ID) != 0 {
+		t.Fatalf("markers pass=%d plain=%d; want 1, 0 (the pass spends the only charged unit)", markersFor(lh.b, pass.ID), markersFor(lh.b, plain.ID))
+	}
+}
+
+// d3: an unrefused NON-live pass (tier 3) sorts ahead of an older plain
+// candidate (tier 4). Counterfactual: collapse tier 3 into tier 4 → the older
+// plain run takes the unit → RED.
+func TestTick_HeadOfLineTierOtherPassAheadOfPlainNew(t *testing.T) {
+	lh := newHDLoopHarness(t)
+	plain := lh.add(-time.Hour, nil)
+	pass := lh.add(0, nil)
+	headOfLineTierSetPass(lh, pass, false, 9)
+	l := lh.loop(func(c *HostDispatcherConfig) { c.PerTickCap = 1 })
+	lh.tick(l)
+	if markersFor(lh.b, pass.ID) != 1 || markersFor(lh.b, plain.ID) != 0 {
+		t.Fatalf("markers pass=%d plain=%d; want 1, 0 (tier 3 ahead of tier 4)", markersFor(lh.b, pass.ID), markersFor(lh.b, plain.ID))
+	}
+}
+
+// d4 (addendum fix 3): passes refused on their OWN evaluation (held while
+// their rows carried the same pass key) sort with deprioritised runs, so they
+// cannot starve a plain candidate. Three refused non-live passes and a plain
+// candidate created last, PerTickCap 2: the plain candidate is reached.
+// Counterfactual: headOfLineTierPassRefused returns false → the passes sort in
+// tier 3 and spend both units → RED.
+func TestTick_HeadOfLineTierRefusedPassesDoNotStarvePlain(t *testing.T) {
+	lh := newHDLoopHarness(t)
+	var mu sync.Mutex
+	held := map[string]bool{}
+	for i := 0; i < 3; i++ {
+		r := lh.add(-time.Duration(3-i)*time.Hour, nil)
+		headOfLineTierSetPass(lh, r, false, int64(10+i))
+		held[r.ID] = true
+	}
+	lh.b.marker = headOfLineTierMarker(&mu, held)
+	l := lh.loop(func(c *HostDispatcherConfig) { c.PerTickCap = 10 })
+	lh.tick(l)
+	if len(l.refusedPass) != 3 {
+		t.Fatalf("fixture: refusedPass = %v; want the three pass keys refused on their own evaluation", l.refusedPass)
+	}
+	plain := lh.add(time.Hour, nil)
+	l.cfg.PerTickCap = 2
+	lh.tick(l)
+	if markersFor(lh.b, plain.ID) != 1 {
+		t.Fatalf("plain candidate markers = %d; want 1 (refused passes sort in tier 5)", markersFor(lh.b, plain.ID))
+	}
+}
+
+// d5 (operator decision): a LIVE head's pass refused on its own evaluation
+// drops to tier 5. PerTickCap 1: tick 1 holds the live pass (its row carries
+// the key); tick 2 reaches a plain candidate and not the pass. A NEW trigger
+// sequence on the same stage is a new key, so tick 3 reaches the pass ahead
+// of a fresh plain candidate. Mechanism: kept in tier 2, the refused live pass
+// would take the one charged unit every tick. Counterfactuals: as d4 (tick 2
+// RED); keying refusedPass by stage id alone (tick 3 RED).
+func TestTick_HeadOfLineTierRefusedLivePassDropsToDeprioritised(t *testing.T) {
+	lh := newHDLoopHarness(t)
+	pass := lh.add(-2*time.Hour, nil)
+	headOfLineTierSetPass(lh, pass, true, 21)
+	var mu sync.Mutex
+	held := map[string]bool{pass.ID: true}
+	lh.b.marker = headOfLineTierMarker(&mu, held)
+	l := lh.loop(func(c *HostDispatcherConfig) { c.PerTickCap = 1 })
+	lh.tick(l)
+	if o, _ := outcomeFor(l, pass.ID); !o.Held || len(l.refusedPass) != 1 {
+		t.Fatalf("fixture: tick 1 outcome %+v refusedPass=%v; want the live pass held under its key", o, l.refusedPass)
+	}
+	plain := lh.add(time.Hour, nil)
+	lh.tick(l)
+	if markersFor(lh.b, plain.ID) != 1 || markersFor(lh.b, pass.ID) != 1 {
+		t.Fatalf("tick 2 markers plain=%d pass=%d; want 1, 1 (the refused live pass sorts after the plain candidate)", markersFor(lh.b, plain.ID), markersFor(lh.b, pass.ID))
+	}
+	// A later pass on the same stage (new trigger sequence) is not refused.
+	plain2 := lh.add(-3*time.Hour, nil)
+	headOfLineTierSetPass(lh, pass, true, 22)
+	lh.tick(l)
+	if markersFor(lh.b, pass.ID) != 2 || markersFor(lh.b, plain2.ID) != 0 {
+		t.Fatalf("tick 3 markers pass=%d plain2=%d; want 2, 0 (a new pass key is tier 2)", markersFor(lh.b, pass.ID), markersFor(lh.b, plain2.ID))
+	}
+}
+
+// d5b: the CampaignRefused arm keys the pass too (approval condition 1's
+// lineage_lock_held, budget_check_failed and campaign-link refusals; the
+// marker 409 fixtures above reach only fail(), which sets Held). PerTickCap 1:
+// tick 1 refuses the live pass for a held lineage lock (CampaignRefused, not
+// Held) with no marker posted; tick 2 reaches a plain candidate created AFTER
+// the pass and does not evaluate the pass. Mechanism: kept in tier 2, the
+// refused live pass would spend the only charged unit on every tick while
+// its lock stays held. Counterfactual: narrow the refusedPass keying in
+// record() to o.Held → the pass stays tier 2 and takes tick 2's unit → RED.
+func TestTick_HeadOfLineTierLineageLockRefusedLivePassDropsToDeprioritised(t *testing.T) {
+	lh := newHDLoopHarness(t)
+	pass := lh.add(-2*time.Hour, nil)
+	headOfLineTierSetPass(lh, pass, true, 31)
+	l := lh.loop(func(c *HostDispatcherConfig) { c.PerTickCap = 1 })
+	l.core.lineageLock = func(ctx context.Context, in hostDispatchLineageLockInput) hostDispatchLineageLock {
+		if in.RunID == pass.ID {
+			return hdHeldLock
+		}
+		return lh.lineageLock(ctx, in)
+	}
+	lh.tick(l)
+	o, ok := outcomeFor(l, pass.ID)
+	if !ok || !o.CampaignRefused || o.Held || o.Refusal != hdRefuseLineageLockHeld || markersFor(lh.b, pass.ID) != 0 {
+		t.Fatalf("fixture: tick 1 outcome %+v (present %v) markers=%d; want a lineage_lock_held CampaignRefused (not Held) refusal and no marker",
+			o, ok, markersFor(lh.b, pass.ID))
+	}
+	plain := lh.add(time.Hour, nil)
+	lh.tick(l)
+	if markersFor(lh.b, plain.ID) != 1 {
+		t.Fatalf("tick 2 plain markers = %d; want 1 (the lock-refused live pass sorts in tier 5, behind the plain candidate)", markersFor(lh.b, plain.ID))
+	}
+	if n := len(l.outcomes); n != 1 || l.outcomes[0].RunID != plain.ID {
+		t.Fatalf("tick 2 outcomes = %+v; want only the plain candidate (the refused pass is not charged the unit)", l.outcomes)
+	}
+}
+
+// d6: queued refreshes stay first and uncharged: one refresh and a live pass
+// at PerTickCap 1 are BOTH reached (the refresh first).
+func TestTick_HeadOfLineTierRefreshesStillFirst(t *testing.T) {
+	lh := newHDLoopHarness(t)
+	queued := lh.add(time.Hour, nil)
+	lh.b.marker = func(runID, _ string) (int, string) {
+		if runID == queued.ID {
+			return 409, queuedBody()
+		}
+		return 200, `{"transitioned":true,"stage_state":"dispatched"}`
+	}
+	l := lh.loop(func(c *HostDispatcherConfig) { c.PerTickCap = 1 })
+	lh.tick(l)
+	if _, ok := l.queued[queued.ID]; !ok {
+		t.Fatalf("fixture: run %s not recorded as queued after tick 1", queued.ID)
+	}
+	pass := lh.add(-time.Hour, nil)
+	headOfLineTierSetPass(lh, pass, true, 5)
+	lh.tick(l)
+	if markersFor(lh.b, queued.ID) != 2 || markersFor(lh.b, pass.ID) != 1 {
+		t.Fatalf("markers queued=%d pass=%d; want 2 (re-POSTed uncharged), 1", markersFor(lh.b, queued.ID), markersFor(lh.b, pass.ID))
+	}
+	if len(l.outcomes) < 2 || l.outcomes[0].RunID != queued.ID || l.outcomes[1].RunID != pass.ID {
+		t.Fatalf("tick 2 outcomes = %+v; want the refresh, then the live pass", l.outcomes)
+	}
+}
+
+// d7: every evaluation forgets the run's older pass keys
+// (headOfLineTierForgetRun in record), so a refusal logged while the row
+// carried NO pass replaces the earlier keyed one. PerTickCap 1: tick 1 holds
+// the live pass under its key; tick 2 holds the run again while its row
+// carries no pass (a best-effort include that omitted the block); tick 3 the
+// row carries the SAME key again and the hold clears. The latest
+// deprioritisation was not logged under that key, so the pass is tier 2 and
+// is reached ahead of an older plain candidate (plan step 8: a run
+// deprioritised before its pass appeared). This fixture isolates the forget:
+// on the planned c1-5 fixture (a NON-refused re-evaluation) the end-of-tick
+// prune also drops the key, which masks the deletion. Counterfactual: delete
+// the headOfLineTierForgetRun call in record() → the stale key keeps the pass
+// in tier 5 and the plain candidate takes the only unit → RED.
+func TestTick_HeadOfLineTierReRefusedWithoutPassForgetsKey(t *testing.T) {
+	lh := newHDLoopHarness(t)
+	pass := lh.add(-2*time.Hour, nil)
+	headOfLineTierSetPass(lh, pass, true, 51)
+	var mu sync.Mutex
+	held := map[string]bool{pass.ID: true}
+	lh.b.marker = headOfLineTierMarker(&mu, held)
+	l := lh.loop(func(c *HostDispatcherConfig) { c.PerTickCap = 1 })
+	lh.tick(l)
+	if o, _ := outcomeFor(l, pass.ID); !o.Held || len(l.refusedPass) != 1 {
+		t.Fatalf("fixture: tick 1 outcome %+v refusedPass=%v; want the live pass held under its key", o, l.refusedPass)
+	}
+	lh.mu.Lock()
+	delete(lh.passes, pass.ID)
+	lh.mu.Unlock()
+	lh.tick(l)
+	if o, _ := outcomeFor(l, pass.ID); !o.Held || !l.deprioritised[pass.ID] {
+		t.Fatalf("fixture: tick 2 outcome %+v deprioritised=%v; want the run held again without a pass", o, l.deprioritised[pass.ID])
+	}
+	if len(l.refusedPass) != 0 {
+		t.Fatalf("tick 2 refusedPass = %v; want empty (the re-evaluation forgot the run's older key)", l.refusedPass)
+	}
+	mu.Lock()
+	delete(held, pass.ID)
+	mu.Unlock()
+	plain := lh.add(-3*time.Hour, nil)
+	headOfLineTierSetPass(lh, pass, true, 51)
+	lh.tick(l)
+	if markersFor(lh.b, pass.ID) != 3 || markersFor(lh.b, plain.ID) != 0 {
+		t.Fatalf("tick 3 markers pass=%d plain=%d; want 3, 0 (the pass key was forgotten, so the pass is tier 2)", markersFor(lh.b, pass.ID), markersFor(lh.b, plain.ID))
+	}
+}
+
+// d8: refusedPass is bounded by the deprioritised set. A held pass run that
+// leaves the candidate list (it went terminal) is never evaluated again, so
+// only the end-of-tick prune drops its key. Counterfactual: delete the prune
+// loop in tick → the key outlives the run → RED.
+func TestTick_HeadOfLineTierRefusedPassPrunedWithDeprioritised(t *testing.T) {
+	lh := newHDLoopHarness(t)
+	pass := lh.add(-time.Hour, nil)
+	headOfLineTierSetPass(lh, pass, false, 61)
+	other := lh.add(0, nil)
+	var mu sync.Mutex
+	held := map[string]bool{pass.ID: true}
+	lh.b.marker = headOfLineTierMarker(&mu, held)
+	l := lh.loop(nil)
+	lh.tick(l)
+	if len(l.refusedPass) != 1 || !l.deprioritised[pass.ID] {
+		t.Fatalf("fixture: tick 1 refusedPass=%v deprioritised=%v; want the pass key held", l.refusedPass, l.deprioritised)
+	}
+	lh.b.mu.Lock()
+	lh.b.runs[pass.ID].State = "succeeded"
+	lh.b.mu.Unlock()
+	lh.tick(l)
+	if _, ok := outcomeFor(l, other.ID); !ok {
+		t.Fatalf("fixture: tick 2 did not complete a candidate pass (outcomes %+v)", l.outcomes)
+	}
+	if l.deprioritised[pass.ID] || len(l.refusedPass) != 0 {
+		t.Fatalf("tick 2 deprioritised=%v refusedPass=%v; want both empty (the run left the list)", l.deprioritised, l.refusedPass)
 	}
 }

@@ -693,9 +693,11 @@ var runStatusPathTable = []pathClassification{
 	// them (skeletonRetainedPaths); absent when the run is not held.
 	{Path: "run.dispatch_hold", Tier: tierNever},
 	{Path: "run.dispatch_hold_unavailable", Tier: tierNever},
-	// merge_candidate_queue (ADR-092 / #4200) is one constant-shape entry (no
-	// lists): kept through every tier and itemised at the diagnosis skeleton,
-	// where GET /v0/runs/{id} (and the gate view) return it whole.
+	// merge_candidate_queue (ADR-092 / #4200) is one bounded entry whose
+	// nested lists are capped server-side (#5683 merge_refusal: at most 8
+	// blockers with at most 8 paths each, plus recorded totals): kept through
+	// every tier and itemised at the diagnosis skeleton, where GET
+	// /v0/runs/{id} (and the gate view) return it whole.
 	{Path: "run.merge_candidate_queue", Tier: "skeleton", Class: classStored, Surfaces: func(runID string) []retrievalPointer {
 		return append(restRun(runID), gateView(runID)...)
 	}},

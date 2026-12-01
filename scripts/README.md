@@ -2306,7 +2306,13 @@ What it runs:
   does not spend the cap, so a refresh keeps the stage's FIFO position whatever
   the cap's value, and an admitted refresh spawns without spending it. Pause,
   the share and the daily cap still apply to refreshes. After a restart every
-  candidate is new for one tick.
+  candidate is new for one tick. The ORDER is five tiers (#5683): queued
+  refreshes; a live merge-queue head's verify pass that is not currently
+  refused (charged, but first among charged candidates); other unrefused
+  passes; plain new candidates; deprioritised runs, including every pass
+  refused on its own evaluation, a live head's too. The tiers change the order
+  only: what the cap counts is unchanged. Contract:
+  `backend/internal/mcpserver/README.md` "Tick and caps".
 
   `FISHHAWK_HOST_CAPACITY` (1 to 64, default 3) is the host's capacity. The
   server, not the request, governs that limit (ADR-094 Amendment A5): a

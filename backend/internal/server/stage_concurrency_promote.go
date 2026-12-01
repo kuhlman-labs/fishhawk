@@ -222,14 +222,18 @@ func (s *Server) handlePromoteQueuedStage(w http.ResponseWriter, r *http.Request
 	s.writeJSON(w, r, http.StatusOK, resp)
 }
 
-// promoteQueuedStageRecorded is the promote core shared by the operator verb
-// and the campaign hotfix auto-promote (#4234, campaign_dispatch_hold.go): it
-// runs the store's single promote transaction with a Record callback that
-// appends the stage_concurrency_promoted row INSIDE it, so a failed append
-// rolls the promotion back. reason is recorded verbatim; the caller owns its
-// rules. auditSeq names the row and is meaningful only when p.Changed (a
-// stage already first is a no-op: nothing appended).
-func (s *Server) promoteQueuedStageRecorded(ctx context.Context, stageID uuid.UUID, reason string, actorKind audit.ActorKind, subject string) (p concurrency.Promotion, auditSeq int64, err error) {
+// promoteQueuedStageRecorded is the promote core shared by three callers: the
+// operator verb, the campaign hotfix auto-promote (#4234,
+// campaign_dispatch_hold.go) and the merge-queue head-of-line admission
+// (ADR-094 A7, stage_concurrency_head_of_line.go). It runs the store's single
+// promote transaction with a Record callback that appends the
+// stage_concurrency_promoted row INSIDE it, so a failed append rolls the
+// promotion back. reason is recorded verbatim; the caller owns its rules.
+// placement is optional (at most one; default concurrency.PlaceAheadOfAll):
+// the head-of-line caller passes concurrency.PlaceBehindPromoted. auditSeq
+// names the row and is meaningful only when p.Changed (a default-mode stage
+// already first is a no-op: nothing appended).
+func (s *Server) promoteQueuedStageRecorded(ctx context.Context, stageID uuid.UUID, reason string, actorKind audit.ActorKind, subject string, placement ...concurrency.PromotePlacement) (p concurrency.Promotion, auditSeq int64, err error) {
 	record := func(ctx context.Context, tx pgx.Tx, p concurrency.Promotion) error {
 		raw, err := json.Marshal(stageConcurrencyPromotedPayload{
 			StageID:     p.StageID.String(),
@@ -260,7 +264,11 @@ func (s *Server) promoteQueuedStageRecorded(ctx context.Context, stageID uuid.UU
 		auditSeq = entry.Sequence
 		return nil
 	}
-	p, err = s.cfg.Concurrency.Promote(ctx, concurrency.PromoteRequest{StageID: stageID, Record: record})
+	req := concurrency.PromoteRequest{StageID: stageID, Record: record}
+	if len(placement) > 0 {
+		req.Placement = placement[0]
+	}
+	p, err = s.cfg.Concurrency.Promote(ctx, req)
 	return p, auditSeq, err
 }
 
