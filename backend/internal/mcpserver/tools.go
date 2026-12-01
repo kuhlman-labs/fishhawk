@@ -451,6 +451,9 @@ func registerTools(srv *mcp.Server, resolver *runResolver) {
 	// ADR-151 D3 (E116.3 / #5712): the side-effect-free repository watch
 	// status read, beside the merge-queue read it composes.
 	registerGetWatchStatus(srv, resolver)
+	// ADR-151 D3 (E116.7 / #5716): the blocking watch events wait, beside
+	// the watch status read it complements.
+	registerAwaitWatchEvents(srv, resolver)
 	registerArbitrateAcceptance(srv, resolver)
 	registerReportProductIssue(srv, resolver)
 	registerReleaseNotes(srv, resolver)

@@ -1326,6 +1326,66 @@ func TestServeGo_EnablesCampaignDependencyRefresh(t *testing.T) {
 	}
 }
 
+// TestServeGo_WiresWatchEventsAuditFeed pins the ADR-151 D3 / #5716 watch
+// events read's feed wiring: serve.go must assign
+// `cfg.AuditFeed = audit.NewRepositoryFeedReader(pool)` in the SAME block that
+// assigns cfg.AuditRepo, so the route is live whenever the audit log is. Without
+// it GET /v0/repos/{owner}/{name}/watch-events answers 503
+// watch_events_unconfigured in production and no server-package test can see
+// it. It walks the parsed file, so a comment naming the call cannot satisfy it.
+func TestServeGo_WiresWatchEventsAuditFeed(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "serve.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse serve.go: %v", err)
+	}
+	isCfgField := func(e ast.Expr, field string) bool {
+		sel, ok := e.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != field {
+			return false
+		}
+		id, ok := sel.X.(*ast.Ident)
+		return ok && id.Name == "cfg"
+	}
+	found := false
+	ast.Inspect(file, func(n ast.Node) bool {
+		block, ok := n.(*ast.BlockStmt)
+		if !ok {
+			return true
+		}
+		var repo, feed bool
+		for _, st := range block.List {
+			as, ok := st.(*ast.AssignStmt)
+			if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+				continue
+			}
+			if isCfgField(as.Lhs[0], "AuditRepo") {
+				repo = true
+			}
+			if !isCfgField(as.Lhs[0], "AuditFeed") {
+				continue
+			}
+			call, ok := as.Rhs[0].(*ast.CallExpr)
+			if !ok || len(call.Args) != 1 {
+				continue
+			}
+			fn, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || fn.Sel.Name != "NewRepositoryFeedReader" {
+				continue
+			}
+			if pkg, ok := fn.X.(*ast.Ident); ok && pkg.Name == "audit" {
+				feed = true
+			}
+		}
+		if repo && feed {
+			found = true
+		}
+		return true
+	})
+	if !found {
+		t.Fatal("serve.go does not assign cfg.AuditFeed = audit.NewRepositoryFeedReader(pool) beside cfg.AuditRepo; the watch events read would answer 503 watch_events_unconfigured")
+	}
+}
+
 // TestServeGo_StartsMergeCandidateQueuePump pins the ADR-092 held-pass queue's
 // liveness wiring (#4302, M3): runServe must START the periodic pump, in its own
 // goroutine, as `go srv.RunMergeCandidateQueuePump(ctx,

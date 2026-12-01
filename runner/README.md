@@ -493,7 +493,20 @@ beside the output (#3448) — never by matching the `gate isolation refused:`
 text, which is untrusted verify output and survives only as the operator-facing
 message. A seed refusal of the checkout's OWN metadata
 (`gateiso.ErrSeedCheckout`) is tree-attributable and stays on the fix-agent
-path. `runVerifyCommittedTree` has six production call sites; the four at the
+path. Any other seed failure is `gateUnavailable`, so category C
+(`verify_gate_unavailable` / `errGateContainerUnavailable`) at both classifying
+gates, for an open-PR stage and a decomposition child alike (#5810). A
+transient module-proxy transport error (HTTP/2 stream `INTERNAL_ERROR`,
+`connection reset by peer`, a proxy 5xx, or a network / TLS-handshake /
+response-header timeout) is re-run at most twice with a 2s / 5s backoff inside
+the one 5-minute seed budget, logging `gate_seed_retry`; a failure that
+survives says `persisted through N attempts`. A deterministic seed error
+(`ErrSeedCheckout`, an offline `no such host`, a proxy 4xx, the seed's own
+deadline) is never retried. The stage's RECORDED category can still differ:
+where the workflow requires the `verification_reported` outcome, the backend's
+trace-time policy re-evaluation (`backend/internal/server/trace.go`, default
+arm) files the stage category B for a verify that exited -1 before the
+runner's category-C report arrives (#5812). `runVerifyCommittedTree` has six production call sites; the four at the
 two classifying gates read the disposition, and the #960 strict re-verify pair
 reads it only for its timed-out, exit-code (73 / 75) and launch-failure arms. Long-form: `runner/internal/gateiso/README.md` § "Never-executed
 gates → category C".

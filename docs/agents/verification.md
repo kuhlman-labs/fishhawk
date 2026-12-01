@@ -36,6 +36,12 @@ verification for offline dependencies and infrastructure exit 75.
   floor; untracked Go files count. Its pre-test snapshot prevents tree rewrites
   from converting a real failure into a skip. Never use dev bypass knobs to
   claim a passing gate. See scripts/README for precondition versus integrity failures.
+- CI gates patch coverage too, on pull requests (`Go (coverage gate)`, #5827),
+  with the same threshold, floor, exclusion and snapshot, against the PR base
+  SHA. It is stricter than local verify in two ways. It fails closed where local
+  verify skips: no usable base, or Go changes with no profiles. And it credits
+  per package, because the legs use no `-coverpkg`, so a sibling package's
+  test does not count. A CI pass implies a local pass; the reverse does not hold.
 
 ### Run-context rule
 
@@ -107,10 +113,13 @@ owns the full contract (#4885). Pin hosted runners to `ubuntu-24.04` /
 
 `CI Pass` depends on always-on `repository-checks` (`verify --no-tests`,
 recorded review-prompt evidence, workflow lint/contracts), the filtered Go
-matrix/coverage, frontend/OpenAPI/site builds, and reusable Helm/Terraform/
+matrix/coverage (aggregate and, on pull requests, patch), frontend/OpenAPI/site
+builds, and reusable Helm/Terraform/
 gate-image checks. Filters must include embedded schemas, migrations, fixtures
 and canonical inputs, not just source extensions. Keep new validation jobs in
-`ci-pass.needs` and update `scripts/test-ci-workflows.py`.
+`ci-pass.needs` and update `scripts/test-ci-workflows.py`. The four ADR-157 leaf
+jobs check out the PR head SHA, not the merge ref. Renaming one strands the
+forge-check declaration (scripts/README § "ADR-157 head checkout").
 
 Main image publishing runs only after that gate for the same push, with
 serialized, freshness-checked promotion. Gate images publish the tested

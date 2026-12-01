@@ -716,3 +716,40 @@ func TestGetWatchStatus_RejectsMalformedRepo(t *testing.T) {
 		t.Errorf("well-formed repo hits = %d, want 1", hits.Load())
 	}
 }
+
+// TestGetWatchStatus_DescriptionNamesEnvelopeAndInventory pins the
+// registered description's UNTRUSTED TEXT paragraph to the ADR-151 D3
+// containment (#5716): it names the watch text delimiter pair and every
+// enveloped field, and no longer claims the fields are unenveloped.
+func TestGetWatchStatus_DescriptionNamesEnvelopeAndInventory(t *testing.T) {
+	cs := wsmSession(t, seedWatchWorld(time.Now().UTC()).config([]string{"read:runs", "read:audit"}), &wsmBodyRecorder{})
+	list, err := cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var desc string
+	for _, tool := range list.Tools {
+		if tool.Name == "fishhawk_get_watch_status" {
+			desc = tool.Description
+		}
+	}
+	if desc == "" {
+		t.Fatal("fishhawk_get_watch_status is not registered")
+	}
+	flat := strings.Join(strings.Fields(desc), " ")
+	for _, want := range []string{
+		"<<<BEGIN UNTRUSTED WATCH TEXT>>>", "<<<END UNTRUSTED WATCH TEXT>>>",
+		"pending_amendments[] reason, decision_reason and paths[].path",
+		"campaigns[].pending_amendments.items[].amendment",
+		"expedite_reason", "awaiting.dispatch_hold.reason", "awaiting.host_dispatcher.refusal_detail",
+		"runs[].dispatch_hold.reason", "host_dispatchers[].run_refusals[].detail",
+		"yield_detail and dispatch_claim.reason", "head_of_line.yield_detail", "ejections[] reason and forge_detail",
+	} {
+		if !strings.Contains(flat, want) {
+			t.Errorf("description lacks %q", want)
+		}
+	}
+	if strings.Contains(flat, "unenveloped") {
+		t.Error("description still says the untrusted fields are unenveloped")
+	}
+}

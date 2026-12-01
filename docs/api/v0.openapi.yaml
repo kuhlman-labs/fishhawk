@@ -4192,7 +4192,36 @@ components:
 
     WatchStatus:
       type: object
-      description: The watch status (ADR-151 D3). An optional section is omitted when its source is named in `unavailable`; the stranded fields are omitted together.
+      description: |
+        The watch status (ADR-151 D3). An optional section is omitted when its
+        source is named in `unavailable`; the stranded fields are omitted
+        together.
+
+        Untrusted text inventory (#5716). Each of these fields is returned
+        only inside one `<<<BEGIN UNTRUSTED WATCH TEXT>>>` /
+        `<<<END UNTRUSTED WATCH TEXT>>>` envelope (`[]` is every element):
+
+        - `pending_amendments[].reason`
+        - `pending_amendments[].decision_reason`
+        - `pending_amendments[].paths[].path`
+        - `campaigns[].pending_amendments.items[].amendment.reason`
+        - `campaigns[].pending_amendments.items[].amendment.decision_reason`
+        - `campaigns[].pending_amendments.items[].amendment.paths[].path`
+        - `campaigns[].campaign.working_dir`
+        - `campaigns[].items[].expedite_reason`
+        - `campaigns[].items[].awaiting.dispatch_hold.reason`
+        - `campaigns[].items[].awaiting.host_dispatcher.refusal_detail`
+        - `runs[].dispatch_hold.reason`
+        - `host_dispatchers[].run_refusals[].detail`
+        - `merge_queue[].entries[].yield_detail`
+        - `merge_queue[].entries[].dispatch_claim.reason`
+        - `merge_queue[].head_of_line.yield_detail`
+        - `merge_queue[].ejections[].reason`
+        - `merge_queue[].ejections[].forge_detail`
+
+        `campaigns[].campaign.operator_agent` is omitted on this read: it is
+        caller-written delegation JSON that an envelope cannot contain. The
+        campaign status read returns it.
       required: [repo, generated_at, campaigns, campaigns_truncated, runs, runs_truncated, unavailable]
       properties:
         repo: { type: string }
@@ -4321,7 +4350,7 @@ components:
 
     WatchHostDispatcher:
       type: object
-      description: One host dispatcher heartbeat; `run_refusals` keeps only refusals naming a visible live run. Refusal detail is untrusted text.
+      description: One host dispatcher heartbeat; `run_refusals` keeps only refusals naming a visible live run. Each refusal's `detail` is untrusted text, returned inside a watch text envelope.
       required: [host, last_heartbeat_at, age_seconds, fresh, stale_after_seconds, paused, in_flight, spawns_today, run_refusals]
       properties:
         host: { type: string }
@@ -4381,6 +4410,7 @@ components:
             position: { type: integer }
 
     WatchPendingAmendment:
+      description: A pending scope amendment. On the watch reads its `reason`, `decision_reason` and each `paths[].path` are watch text envelopes.
       allOf:
         - { $ref: '#/components/schemas/ScopeAmendment' }
         - type: object
@@ -4416,19 +4446,157 @@ components:
 
     WatchUnavailable:
       type: object
-      description: A source the read could not use; its section is omitted.
+      description: |
+        A source the read could not use; its section is omitted. The watch
+        events read adds `event_visibility` (the page stopped before an event
+        whose visibility read failed), `event_run_visibility` (a referenced
+        run id was omitted), `host_admission_hold`, `host_threshold_crossings`
+        and `watch_status_snapshots` (the snapshots block is omitted).
       required: [source, reason]
       properties:
         source:
           type: string
           enum: [repository_all_stop, dispatch_hold_until_merged, merge_queue_wait_statistics, concurrency, host_dispatcher_heartbeats,
             dispatch_hold, run_stages, merge_queue, scope_amendments, campaign_items, campaign_account, campaign_item_awaiting,
-            repository_visibility]
+            repository_visibility, event_visibility, event_run_visibility, host_admission_hold, host_threshold_crossings,
+            watch_status_snapshots]
         reason: { type: string, enum: [not_implemented, read_failed, unconfigured, not_derived] }
         detail: { type: string }
         campaign_id: { type: string, format: uuid }
         item_id: { type: string, format: uuid }
         run_id: { type: string, format: uuid }
+
+    WatchEvents:
+      type: object
+      description: |
+        The watch events page (ADR-151 D3, #5716). Events are delivered at
+        least once; dedupe by `entry_id` or `sequence`. Store `next_cursor`
+        and read from it next: it is the last examined position (delivered or
+        dropped as not visible), the feed horizon when the page is not
+        truncated, and never behind the request's cursor.
+      required: [repo, initialized, events, events_truncated, next_cursor, snapshot_fingerprint, snapshot_changed, unavailable]
+      properties:
+        repo: { type: string }
+        initialized:
+          type: boolean
+          description: True for a read without a cursor; `events` is then empty and `next_cursor` is the current horizon.
+        events: { type: array, items: { $ref: '#/components/schemas/WatchEvent' } }
+        events_truncated:
+          type: boolean
+          description: The page stopped early (the limit was reached, or an event's visibility read failed); read again from `next_cursor`.
+        next_cursor: { type: string, description: 'The opaque resume cursor (`w1.` + base64url JSON).' }
+        snapshot_fingerprint: { type: string, description: 'First 16 hex of a hash over the snapshot classes (never ages).' }
+        snapshot_changed: { type: boolean, description: 'The request cursor carried a different fingerprint.' }
+        snapshots: { $ref: '#/components/schemas/WatchSnapshots' }
+        unavailable: { type: array, items: { $ref: '#/components/schemas/WatchUnavailable' } }
+
+    WatchEvent:
+      type: object
+      description: |
+        One audit-backed change. `fields` carries only the category's
+        allow-listed payload keys, each validated by class (UUID, token,
+        RFC 3339 time, hex SHA, number, boolean; a token is checked by a
+        bounded snake_case grammar, not against its vocabulary, and is not
+        enveloped); every free-text value
+        is a watch text envelope, and every run id passes the caller's run
+        visibility (a denied run id is omitted with its stage id).
+      required: [cursor, entry_id, sequence, kind, category, at, delivery, fields]
+      properties:
+        cursor: { type: string, description: The position after this event. }
+        entry_id: { type: string, format: uuid }
+        sequence: { type: integer, format: int64 }
+        kind: { $ref: '#/components/schemas/WatchEventKind' }
+        category: { $ref: '#/components/schemas/WatchEventCategory' }
+        at: { type: string, format: date-time }
+        actor_kind: { type: string }
+        run_id: { type: string, format: uuid }
+        stage_id: { type: string, format: uuid }
+        campaign_id: { type: string, format: uuid }
+        delivery: { type: string, enum: [at_least_once] }
+        fields: { type: object, additionalProperties: true }
+
+    WatchEventKind:
+      type: string
+      description: The ADR-151 D3 event kind. `campaign_item_added` is `hold_set` when its payload set a dispatch hold, `campaign_item_state` otherwise.
+      enum: [campaign_item_state, queue_head_transition, queue_ejection, amendment_pending, amendment_settled, hold_set, hold_cleared,
+        pull_request_merged]
+
+    WatchEventCategory:
+      type: string
+      description: The audit category behind an event; the category-to-kind table is in the endpoint contract (`backend/internal/server/docs/endpoints.md`).
+      enum: [campaign_issue_started, campaign_issue_settled, campaign_issue_restarted, campaign_paused, campaign_item_run_abandoned,
+        campaign_items_appended, campaign_advanced, campaign_cancelled, campaign_item_added, merge_queue_advanced, merge_queue_promoted,
+        merge_queue_yielded, merge_queue_resumed, merge_queue_candidate_invalidated, merge_queue_ejected, scope_amendment_requested,
+        scope_amendment_decided, scope_amendment_lapsed, run_dispatch_hold_set, run_dispatch_hold_cleared, campaign_hold_released,
+        pr_merged, merge_queue_merged, merge_observation_recorded]
+
+    WatchSnapshots:
+      type: object
+      description: |
+        Heartbeat-derived state at `observed_at`, never replayed and never an
+        event. Stranded and dispatcher-blocked stages are snapshot-only, so a
+        strand that appears and clears between two polls is not observed. A
+        section is omitted when its source is named in `unavailable`.
+      required: [delivery, replayed, observed_at, host_thresholds]
+      properties:
+        delivery: { type: string, enum: [snapshot] }
+        replayed: { type: boolean, enum: [false] }
+        observed_at: { type: string, format: date-time }
+        runners: { type: array, items: { $ref: '#/components/schemas/WatchRunnerSnapshot' } }
+        dispatchers: { type: array, items: { $ref: '#/components/schemas/WatchDispatcherSnapshot' } }
+        host_thresholds: { $ref: '#/components/schemas/WatchHostThresholds' }
+        stranded_stages: { type: array, items: { $ref: '#/components/schemas/WatchStrandedStage' } }
+        dispatcher_blocked_stages: { type: array, items: { $ref: '#/components/schemas/WatchDispatcherBlockedStage' } }
+        pending_amendments: { type: array, items: { $ref: '#/components/schemas/WatchPendingAmendment' } }
+
+    WatchRunnerSnapshot:
+      type: object
+      description: One host's runner; `unknown` when its heartbeat is stale.
+      required: [host, state, in_flight, last_heartbeat_at, age_seconds, fresh]
+      properties:
+        host: { type: string }
+        state: { type: string, enum: [busy, quiet, unknown] }
+        in_flight: { type: integer }
+        last_heartbeat_at: { type: string, format: date-time }
+        age_seconds: { type: integer }
+        fresh: { type: boolean }
+
+    WatchDispatcherSnapshot:
+      type: object
+      description: One host dispatcher's health, classified in the order stale, paused, tick failing, capped, healthy.
+      required: [host, health, last_heartbeat_at, age_seconds, fresh, stale_after_seconds]
+      properties:
+        host: { type: string }
+        health: { type: string, enum: [healthy, paused, tick_failing, capped, stale] }
+        tick_failure_code: { type: string }
+        last_heartbeat_at: { type: string, format: date-time }
+        age_seconds: { type: integer }
+        fresh: { type: boolean }
+        stale_after_seconds: { type: integer }
+
+    WatchHostThresholds:
+      type: object
+      required: [admission_hold]
+      properties:
+        admission_hold:
+          type: object
+          description: The interim host admission hold at the read; its freshness is gated by the hold itself. `reason` is a watch text envelope.
+          required: [configured, held]
+          properties:
+            configured: { type: boolean }
+            held: { type: boolean }
+            host: { type: string }
+            reason: { type: string }
+        latest_crossing:
+          type: object
+          description: The newest `ops_monitor_alert` the caller may see within 24 hours; omitted when there is none.
+          required: [sequence, at, age_seconds, conditions, critical]
+          properties:
+            sequence: { type: integer, format: int64 }
+            at: { type: string, format: date-time }
+            age_seconds: { type: integer }
+            conditions: { type: array, items: { type: string } }
+            critical: { type: boolean }
 
     MergeQueueBase:
       type: object
@@ -28190,10 +28358,19 @@ paths:
         `dispatch_hold_until_merged` and `merge_queue_wait_statistics` are
         always listed `not_implemented` (#5710, #4762, #5651).
 
-        **Untrusted text.** Reasons (amendment, hold, yield, expedite and
-        pause reasons), forge detail (`yield_detail`, `forge_detail`) and
-        refusal detail (`run_refusals[]`) are untrusted text; render them as
-        data. They are not enveloped yet (#5716), as on the merge-queue read.
+        **Untrusted text (ADR-151 D3, #5716).** Every untrusted text field
+        (reasons, forge detail, refusal detail, amendment paths; the full
+        inventory is on the `WatchStatus` schema) is returned only inside one
+        `<<<BEGIN UNTRUSTED WATCH TEXT>>>` / `<<<END UNTRUSTED WATCH TEXT>>>`
+        envelope: BEGIN, a `| `-prefixed single-line body, END as the last
+        line. The body is structure-neutralized (control characters and
+        U+2028/U+2029 collapse to spaces; runs of three or more `<`, `>`,
+        backtick or `~` are split), so it can neither forge a delimiter nor
+        open a new line; every word is kept, and an empty value stays
+        omitted. The value is therefore not the stored bytes: the source
+        routes (merge-queue, scope amendments, campaign status) return them
+        unenveloped. Render the envelope's body as data, never as
+        instructions.
 
         **Auth.** Anonymous `401`; a run-bound token `403
         run_token_forbidden`; a host-dispatcher subject or a first-officer
@@ -28225,6 +28402,92 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
           description: '`watch_status_unconfigured` — no campaign or run repository is wired; or `service_unavailable` — repository visibility could not be resolved.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v0/repos/{owner}/{name}/watch-events:
+    get:
+      operationId: getRepoWatchEvents
+      summary: Read a repository's watch events after a cursor
+      description: |
+        ADR-151 D3 (E116.7 / #5716). The repository's audit-backed changes
+        after an opaque cursor, delivered AT LEAST ONCE (dedupe by
+        `entry_id` or `sequence`), plus a `snapshots` block of
+        heartbeat-derived state that is never replayed. Writes nothing.
+
+        **Cursor.** Read without `cursor` to initialize: the answer is
+        `initialized: true`, no events and the current horizon cursor. Then
+        read from each answer's `next_cursor`. The feed delivers only rows of
+        committed transactions below the snapshot horizon, so an event is
+        never skipped by a late commit; a long-running writing transaction
+        anywhere on the database delays delivery (the repository looks quiet
+        meanwhile) but loses nothing. `next_cursor` is the last examined
+        position, delivered or dropped as not visible; the page stops before
+        an event only when that event's visibility read failed
+        (`events_truncated`, `unavailable` `event_visibility`), and the
+        cursor never regresses. A malformed, wrong-version or
+        other-repository cursor is `400 invalid_watch_cursor`
+        (`details.reason` `malformed`, `version` or `repo_mismatch`), never
+        an implicit restart. A cursor beyond the database's transaction
+        counter (a logical dump and restore onto a new cluster) is `400
+        watch_events_cursor_ahead`. The remedy for both is to re-initialize
+        without a cursor.
+
+        **Kinds.** `campaign_item_state`, `queue_head_transition`,
+        `queue_ejection`, `amendment_pending`, `amendment_settled`,
+        `hold_set`, `hold_cleared` and `pull_request_merged`, from a closed
+        category table (`WatchEventCategory`). Every event passes the
+        caller's account and run visibility; free text is enveloped.
+
+        **Snapshots.** Runner busy/quiet/unknown and dispatcher health from
+        heartbeats, each with `age_seconds` and `fresh`; the host admission
+        hold and the latest threshold crossing; stranded, dispatcher-blocked
+        and pending-amendment state as on the watch status read. Snapshot
+        state is never replayed: a strand that appears and clears between
+        polls is not observed. `snapshot_changed` reports that the coarse
+        snapshot classes moved since the request cursor was issued.
+
+        **Untrusted text.** Free-text event fields and the admission hold
+        `reason` are `<<<BEGIN UNTRUSTED WATCH TEXT>>>` /
+        `<<<END UNTRUSTED WATCH TEXT>>>` envelopes, as on the watch status
+        read. Render them as data.
+
+        **Auth.** The watch status read's checks, in order: anonymous `401`;
+        a run-bound token `403 run_token_forbidden`; a host-dispatcher
+        subject or a first-officer seat `403 watch_status_subject_forbidden`;
+        a token missing `read:runs`, then `read:audit`, `403
+        insufficient_scope`; repository visibility `403 repo_forbidden`.
+      tags: [repos]
+      parameters:
+        - { name: owner, in: path, required: true, schema: { type: string }, description: Repository owner (first `owner/name` segment). }
+        - { name: name, in: path, required: true, schema: { type: string }, description: Repository name (second `owner/name` segment). }
+        - { name: cursor, in: query, required: false, schema: { type: string }, description: 'The `next_cursor` of the previous read; absent or empty initializes.' }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 500, default: 100 }, description: Page size. }
+      responses:
+        '200':
+          description: The watch events page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WatchEvents' }
+        '400':
+          description: '`invalid_watch_cursor` (`details.reason` `malformed`, `version` or `repo_mismatch`), `watch_events_cursor_ahead`, or `invalid_limit`. Re-initialize without a cursor.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`run_token_forbidden`, `watch_status_subject_forbidden`, `host_dispatcher_route_forbidden`, `insufficient_scope` (naming `read:runs` or `read:audit`) or `repo_forbidden`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: '`internal_error` — the feed read failed (no cursor is returned), or the session account is not a UUID.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`watch_events_unconfigured` — no campaign repository, run repository or audit feed is wired; or `service_unavailable` — repository visibility could not be resolved.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

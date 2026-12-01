@@ -203,6 +203,12 @@ type Config struct {
 	// it 503.
 	AuditRepo audit.Repository
 
+	// AuditFeed is the gapless repository audit feed (ADR-151 D3, #5716;
+	// audit README "Repository feed") behind
+	// GET /v0/repos/{owner}/{name}/watch-events. Wired from serve.go
+	// beside AuditRepo; nil leaves the route 503 watch_events_unconfigured.
+	AuditFeed audit.RepositoryFeedReader
+
 	// ApprovalRepo persists gate decisions. Wired by
 	// POST /v0/stages/{id}/approvals; nil leaves it 503.
 	ApprovalRepo approval.Repository
