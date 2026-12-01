@@ -1111,12 +1111,12 @@ func TestOrder_DeprioritisedLeastRecentlyEvaluatedFirst(t *testing.T) {
 	}
 }
 
-// hdUnsetDeclarationEnv unsets both host-declaration variables for the test
-// (restored at cleanup), so a value in the developer's shell cannot arm the
-// startup gate of a RunHostDispatcher-level test.
+// hdUnsetDeclarationEnv unsets the three host-declaration variables for the
+// test (restored at cleanup), so a value in the developer's shell cannot arm
+// the startup gate of a RunHostDispatcher-level test.
 func hdUnsetDeclarationEnv(t *testing.T) {
 	t.Helper()
-	for _, k := range []string{hostCapacityEnv, hostImplementLimitEnv} {
+	for _, k := range []string{hostCapacityEnv, hostImplementLimitEnv, hostGroupLimitsEnv} {
 		t.Setenv(k, "")
 		if err := os.Unsetenv(k); err != nil {
 			t.Fatal(err)
@@ -2191,18 +2191,21 @@ func (lh *hdLoopHarness) listCount() int {
 
 // TestHostDispatchLoop_HeartbeatDeclarationFields (#5616 test 1): the raw
 // heartbeat JSON omits an unset declaration key, and each field is sent
-// independently of the other. Mutation run: always assigning HostCapacity
-// put host_capacity on the "neither" row, RED.
+// independently of the others (host_group_limits since #5662). Mutation run:
+// always assigning HostCapacity put host_capacity on the "neither" row, RED.
 func TestHostDispatchLoop_HeartbeatDeclarationFields(t *testing.T) {
 	for _, c := range []struct {
 		name           string
 		decl           hostDeclaration
 		wantCap, wantI string // "" = key absent
+		wantG          string // "" = key absent
 	}{
 		{name: "neither"},
 		{name: "capacity only", decl: hostDeclaration{Capacity: hdIntp(4)}, wantCap: "4"},
 		{name: "implement only", decl: hostDeclaration{ImplementLimit: hdIntp(2)}, wantI: "2"},
 		{name: "both", decl: hostDeclaration{Capacity: hdIntp(4), ImplementLimit: hdIntp(2)}, wantCap: "4", wantI: "2"},
+		{name: "group limits only", decl: hostDeclaration{GroupLimits: map[string]int{"verify": 2}}, wantG: `{"verify":2}`},
+		{name: "all three", decl: hostDeclaration{Capacity: hdIntp(4), ImplementLimit: hdIntp(2), GroupLimits: map[string]int{"verify": 2}}, wantCap: "4", wantI: "2", wantG: `{"verify":2}`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			lh := newHDLoopHarness(t)
@@ -2217,7 +2220,7 @@ func TestHostDispatchLoop_HeartbeatDeclarationFields(t *testing.T) {
 			if err := json.Unmarshal(raw, &m); err != nil {
 				t.Fatal(err)
 			}
-			for key, want := range map[string]string{hostdispatcher.DeclarationFieldHostCapacity: c.wantCap, hostdispatcher.DeclarationFieldHostImplementLimit: c.wantI} {
+			for key, want := range map[string]string{hostdispatcher.DeclarationFieldHostCapacity: c.wantCap, hostdispatcher.DeclarationFieldHostImplementLimit: c.wantI, hostdispatcher.DeclarationFieldHostGroupLimits: c.wantG} {
 				got, present := m[key]
 				if want == "" && present {
 					t.Errorf("%s present (%s) in %s; want the key absent", key, got, raw)
@@ -2233,6 +2236,12 @@ func TestHostDispatchLoop_HeartbeatDeclarationFields(t *testing.T) {
 			}
 			if hb.HostImplementLimit != nil && hb.HostImplementLimit == c.decl.ImplementLimit {
 				t.Error("snapshot aliases the declaration's implement-limit pointer")
+			}
+			if hb.HostGroupLimits != nil {
+				hb.HostGroupLimits["verify"] = 9
+				if l.declaration.GroupLimits["verify"] != 2 {
+					t.Error("snapshot aliases the declaration's group-limits map")
+				}
 			}
 		})
 	}
@@ -2505,8 +2514,201 @@ func TestHostDispatchLoop_HeartbeatLogsDroppedDeclaration(t *testing.T) {
 	if !strings.Contains(out, "dropped_declaration=host_implement_limit") || !strings.Contains(out, "dropped_declaration=evilX") || strings.Contains(out, "\x07") {
 		t.Fatalf("log does not name the bounded dropped field:\n%q", out)
 	}
+	// #5662: a dropped host_group_limits.<key> logs once per distinct value,
+	// names the dispatcher variable to fix and claims no range violation.
+	before := len(out)
+	lh.setHeartbeat(http.StatusOK, `{"dropped_refusals":0,"dropped_declaration":"host_group_limits.verify","host_label":"devbox"}`)
+	for range 2 {
+		if l.publishOnce(context.Background(), l.heartbeatSnapshot()) {
+			t.Fatal("a dropped host_group_limits.verify reported retained")
+		}
+	}
+	if n := log.count(line); n != 4 {
+		t.Fatalf("two host_group_limits.verify drops: %d lines in total; want 4\n%s", n, log.b.String())
+	}
+	added := log.b.String()[before:]
+	if !strings.Contains(added, "dropped_declaration=host_group_limits.verify; fix "+hostGroupLimitsEnv+" ") {
+		t.Fatalf("log does not name %s for a host_group_limits drop:\n%q", hostGroupLimitsEnv, added)
+	}
+	if strings.Contains(added, "outside 1..64") {
+		t.Fatalf("log claims a range violation the server did not report:\n%q", added)
+	}
 	if l.declarationAcked.Load() {
 		t.Fatal("a dropped declaration latched the acknowledgement")
+	}
+}
+
+// TestRunHostDispatcher_InvalidHostGroupLimitsRefusesStart (#5662, ADR-104 A4
+// item 1): through the PRODUCTION RunHostDispatcher, every refusal mode of
+// FISHHAWK_HOST_GROUP_LIMITS refuses the start naming the variable and the
+// entry, before the state dir is created. Mechanism: without the check the
+// pre-cancelled dispatcher ticks once, creates the dir and returns nil.
+func TestRunHostDispatcher_InvalidHostGroupLimitsRefusesStart(t *testing.T) {
+	for _, c := range hdInvalidGroupLimits() {
+		t.Run(c.name, func(t *testing.T) {
+			hdUnsetDeclarationEnv(t)
+			t.Setenv(hostGroupLimitsEnv, c.raw)
+			dir := filepath.Join(t.TempDir(), "state")
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			err := RunHostDispatcher(ctx, HostDispatcherConfig{StateDir: dir, AllowedRoots: []string{"/tmp"}, BackendURL: "http://127.0.0.1:1", RunnerBinary: "/bin/true", Log: io.Discard})
+			if !errors.Is(err, errInvalidHostGroupLimits) || !strings.Contains(err.Error(), hostGroupLimitsEnv) || !strings.Contains(err.Error(), c.names) {
+				t.Fatalf("%q: err = %v, want a refusal naming %s and %q", c.raw, err, hostGroupLimitsEnv, c.names)
+			}
+			if _, serr := os.Stat(dir); !errors.Is(serr, os.ErrNotExist) {
+				t.Fatalf("%q: a refused start created the state dir: %v", c.raw, serr)
+			}
+		})
+	}
+}
+
+// TestRunHostDispatcher_GroupLimitsOnlyGatesBeforeAck (#5662, ADR-104 A4): the
+// PRODUCTION wiring with ONLY FISHHAWK_HOST_GROUP_LIMITS set and a heartbeat
+// route that fails. The one tick POSTs host_group_limits alone, then lists no
+// runs and fails declaration_unacknowledged. Mechanism: with configured() not
+// counting group limits the gate is unarmed and the tick lists runs.
+func TestRunHostDispatcher_GroupLimitsOnlyGatesBeforeAck(t *testing.T) {
+	hdUnsetDeclarationEnv(t)
+	t.Setenv(hostGroupLimitsEnv, "verify=2")
+	var mu sync.Mutex
+	var heartbeats []string
+	lists, other := 0, 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body, _ := io.ReadAll(req.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case req.Method == http.MethodPost && req.URL.Path == hostdispatcher.HeartbeatRoute:
+			heartbeats = append(heartbeats, string(body))
+			writeJSON(w, http.StatusServiceUnavailable, apiErrBody("unavailable", "down"))
+		case req.Method == http.MethodGet && req.URL.Path == "/v0/runs":
+			lists++
+			writeJSON(w, http.StatusOK, `{"items":[]}`)
+		default:
+			other++
+			writeJSON(w, http.StatusNotFound, apiErrBody("not_found", "no"))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	dir := filepath.Join(t.TempDir(), "state")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := RunHostDispatcher(ctx, HostDispatcherConfig{StateDir: dir, AllowedRoots: []string{"/tmp"}, BackendURL: srv.URL, RunnerBinary: "/bin/true", Log: io.Discard}); err != nil {
+		t.Fatalf("RunHostDispatcher: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if lists != 0 || other != 0 {
+		t.Fatalf("GET /v0/runs = %d, other requests = %d before a retained acknowledgement; want 0, 0", lists, other)
+	}
+	if len(heartbeats) == 0 {
+		t.Fatal("no heartbeat POST before the candidate pass")
+	}
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(heartbeats[0]), &body); err != nil {
+		t.Fatal(err)
+	}
+	_, hasCap := body[hostdispatcher.DeclarationFieldHostCapacity]
+	_, hasImpl := body[hostdispatcher.DeclarationFieldHostImplementLimit]
+	if string(body[hostdispatcher.DeclarationFieldHostGroupLimits]) != `{"verify":2}` || hasCap || hasImpl {
+		t.Fatalf("first heartbeat body = %s; want host_group_limits {\"verify\":2} alone", heartbeats[0])
+	}
+	if st, err := ReadHostDispatcherStatus(dir); err != nil || st.LastTickFailure == nil || st.LastTickFailure.Code != hdRefuseDeclarationUnacked {
+		t.Fatalf("status = %+v, %v; want last_tick_failure %s", st.LastTickFailure, err, hdRefuseDeclarationUnacked)
+	}
+}
+
+// TestHostDispatchLoop_DeclarationGate_GroupLimitsOnlyOpensOnRetainedAck
+// (#5662): a group-limits-only declaration's retained 200 opens the gate.
+// Mechanism: with heartbeatRetainedDeclaration ignoring host_group_limits the
+// same 200 reads not retained and a group-only dispatcher deadlocks.
+func TestHostDispatchLoop_DeclarationGate_GroupLimitsOnlyOpensOnRetainedAck(t *testing.T) {
+	lh := newHDLoopHarness(t)
+	run := lh.add(0, nil)
+	lh.setHeartbeat(http.StatusOK, hdRetainedBody)
+	l := lh.loop(nil)
+	l.declaration = hostDeclaration{GroupLimits: map[string]int{"verify": 2}}
+	if !l.declarationGateClosed() {
+		t.Fatal("a group-limits-only declaration armed no gate")
+	}
+	lh.tick(l)
+	if !l.declarationAcked.Load() || lh.spawner.n() != 1 || markersFor(lh.b, run.ID) != 1 {
+		t.Fatalf("after a retained 200: acked=%v spawns=%d markers=%d; want true, 1, 1", l.declarationAcked.Load(), lh.spawner.n(), markersFor(lh.b, run.ID))
+	}
+	if st := hdMustStatus(t, lh.dir); st.LastTickFailure != nil {
+		t.Fatalf("after a retained 200: last_tick_failure = %+v; want none", st.LastTickFailure)
+	}
+}
+
+// TestHostDispatchLoop_UnsetGroupLimitsPassPreA6Server (#5662, ADR-104 A4
+// Consequences): a strict fake of the pre-A6 heartbeat shape (every field but
+// host_group_limits, unknown fields refused) retains a dispatcher that sets no
+// group limits, which therefore sends no host_group_limits key, and 400s one
+// that declares them.
+func TestHostDispatchLoop_UnsetGroupLimitsPassPreA6Server(t *testing.T) {
+	type preA6Heartbeat struct {
+		IntervalSeconds    float64                     `json:"interval_seconds"`
+		StartedAt          time.Time                   `json:"started_at"`
+		LastTickAt         time.Time                   `json:"last_tick_at"`
+		LastCompleteTickAt time.Time                   `json:"last_complete_tick_at"`
+		Paused             bool                        `json:"paused"`
+		TickFailureCode    string                      `json:"tick_failure_code"`
+		DailyCap           int                         `json:"daily_cap"`
+		SpawnsToday        int                         `json:"spawns_today"`
+		SpawnsDay          string                      `json:"spawns_day"`
+		InFlight           int                         `json:"in_flight"`
+		RunRefusals        []hostdispatcher.RunRefusal `json:"run_refusals"`
+		HostCapacity       *int                        `json:"host_capacity"`
+		HostImplementLimit *int                        `json:"host_implement_limit"`
+	}
+	lh := newHDLoopHarness(t)
+	var mu sync.Mutex
+	var last string
+	lh.mu.Lock()
+	lh.heartbeat = func(w http.ResponseWriter, req *http.Request) {
+		body, _ := io.ReadAll(req.Body)
+		mu.Lock()
+		last = string(body)
+		mu.Unlock()
+		dec := json.NewDecoder(bytes.NewReader(body))
+		dec.DisallowUnknownFields()
+		var hb preA6Heartbeat
+		if err := dec.Decode(&hb); err != nil {
+			writeJSON(w, http.StatusBadRequest, apiErrBody("invalid_heartbeat", "unknown field"))
+			return
+		}
+		writeJSON(w, http.StatusOK, hdRetainedBody)
+	}
+	lh.mu.Unlock()
+	lastBody := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return last
+	}
+	publish := func(decl hostDeclaration) bool {
+		l := lh.loop(nil)
+		l.declaration = decl
+		l.status.LastTickAt = lh.clock
+		return l.publishOnce(context.Background(), l.heartbeatSnapshot())
+	}
+
+	// The unset side comes from the production resolver.
+	unset, err := resolveHostDeclaration(declEnv(map[string]string{hostCapacityEnv: "4"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !publish(unset) {
+		t.Fatalf("a capacity-only dispatcher was refused by a pre-A6 server: %s", lastBody())
+	}
+	if body := lastBody(); !strings.Contains(body, `"host_capacity":4`) || strings.Contains(body, hostdispatcher.DeclarationFieldHostGroupLimits) {
+		t.Fatalf("heartbeat body = %s; want host_capacity 4 and no host_group_limits key", body)
+	}
+	// The fake really does refuse the field.
+	if publish(hostDeclaration{GroupLimits: map[string]int{"verify": 2}}) {
+		t.Fatalf("a pre-A6 server retained host_group_limits: %s", lastBody())
+	}
+	if body := lastBody(); !strings.Contains(body, `"host_group_limits":{"verify":2}`) {
+		t.Fatalf("heartbeat body = %s; want host_group_limits {\"verify\":2}", body)
 	}
 }
 

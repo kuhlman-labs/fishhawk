@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -390,11 +391,11 @@ func SetHostDispatcherPaused(stateDir string, paused bool) error {
 // RunHostDispatcher runs the dispatcher until ctx is cancelled. It ticks once
 // immediately and then every Interval; a cancel finishes the in-flight tick
 // before returning. It returns an error when the configuration, an invalid
-// FISHHAWK_HOST_CAPACITY (#4241) or FISHHAWK_HOST_IMPLEMENT_LIMIT (ADR-104
-// A3) or the state dir is refused at start, when another dispatcher holds the
-// state-dir lock, or when the lock file is replaced underneath it. The
-// declaration check runs before the state dir is touched, so a refused start
-// creates and locks nothing.
+// FISHHAWK_HOST_CAPACITY (#4241), FISHHAWK_HOST_IMPLEMENT_LIMIT (ADR-104
+// A3) or FISHHAWK_HOST_GROUP_LIMITS (ADR-104 A4) or the state dir is refused
+// at start, when another dispatcher holds the state-dir lock, or when the
+// lock file is replaced underneath it. The declaration check runs before the
+// state dir is touched, so a refused start creates and locks nothing.
 func RunHostDispatcher(ctx context.Context, cfg HostDispatcherConfig) error {
 	cfg, err := cfg.withDefaults()
 	if err != nil {
@@ -961,8 +962,9 @@ func (l *hostDispatchLoop) heartbeatSnapshot() hostdispatcher.Heartbeat {
 	if st.LastTickFailure != nil {
 		hb.TickFailureCode = st.LastTickFailure.Code
 	}
-	// The declaration (ADR-104 A3 item 2): each field is a fresh copy, absent
-	// on the wire when unset, and sent independently of the other.
+	// The declaration (ADR-104 A3 item 2, A4): capacity, implement limit and
+	// group limits are each a fresh copy, absent on the wire when unset, and
+	// sent independently of the others.
 	if c := l.declaration.Capacity; c != nil {
 		n := *c
 		hb.HostCapacity = &n
@@ -970,6 +972,9 @@ func (l *hostDispatchLoop) heartbeatSnapshot() hostdispatcher.Heartbeat {
 	if il := l.declaration.ImplementLimit; il != nil {
 		n := *il
 		hb.HostImplementLimit = &n
+	}
+	if g := l.declaration.GroupLimits; len(g) > 0 {
+		hb.HostGroupLimits = maps.Clone(g)
 	}
 	refs := make([]hostDispatchRunRefusal, 0, len(l.runRefusals))
 	for _, ref := range l.runRefusals {
@@ -1076,7 +1081,7 @@ func (l *hostDispatchLoop) publishOnce(ctx context.Context, hb hostdispatcher.He
 		if dd := hostdispatcher.BoundText(resp.DroppedDeclaration); dd != l.heartbeatLastDroppedDeclaration {
 			l.heartbeatLastDroppedDeclaration = dd
 			if dd != "" {
-				l.logf("heartbeat stored but the server dropped this host's declaration (dropped_declaration=%s is outside %d..%d); markers stay held until a declaration is retained (logged once per distinct value)", dd, hostdispatcher.MinDeclaredLimit, hostdispatcher.MaxDeclaredLimit)
+				l.logf("heartbeat stored but the server dropped this host's declaration (dropped_declaration=%s; fix %s and restart the dispatcher); markers stay held until a declaration is retained (logged once per distinct value)", dd, droppedDeclarationInput(dd))
 			}
 		}
 		l.warnTokenLabelMismatch(resp.HostLabel)
@@ -1089,13 +1094,15 @@ func (l *hostDispatchLoop) publishOnce(ctx context.Context, hb hostdispatcher.He
 
 // heartbeatRetainedDeclaration is the strict retained-acknowledgement rule
 // (ADR-104 A3 item 2, #5616 condition C2): the snapshot carried a
-// declaration, the POST answered HTTP 200 exactly with a decodable body
-// (err nil), the server echoed a non-empty host_label (an A5 server always
-// does; a pre-A5 server refuses the declaration fields with a 400), and the
-// server dropped no declaration field. Any other 2xx, an empty object or a
-// missing echo is not an acknowledgement.
+// declaration (host_capacity, host_implement_limit or, since A4,
+// host_group_limits), the POST answered HTTP 200 exactly with a decodable
+// body (err nil), the server echoed a non-empty host_label (an A5 server
+// always does; a pre-A5 server refuses the declaration fields with a 400, as
+// a pre-A6 server does host_group_limits), and the server dropped no
+// declaration field. Any other 2xx, an empty object or a missing echo is not
+// an acknowledgement.
 func heartbeatRetainedDeclaration(hb hostdispatcher.Heartbeat, resp hostdispatcher.HeartbeatResponse, status int, err error) bool {
-	if hb.HostCapacity == nil && hb.HostImplementLimit == nil {
+	if hb.HostCapacity == nil && hb.HostImplementLimit == nil && len(hb.HostGroupLimits) == 0 {
 		return false
 	}
 	return err == nil && status == http.StatusOK && resp.HostLabel != "" && resp.DroppedDeclaration == ""

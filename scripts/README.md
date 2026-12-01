@@ -2220,11 +2220,12 @@ The subject must be `host-dispatcher/<resolved host label>`: the label the
 dispatcher's markers send, resolved as `FISHHAWK_HOST_LABEL`, else the
 persisted per-machine host id, else the hostname
 (`backend/internal/mcpserver/README.md`). The server stores the heartbeat under
-the token's label and matches its host declaration (`host_capacity` and
-`host_implement_limit`, below) to the marker's label exactly (ADR-094
-Amendment A5), so a token minted under another label never governs this host's
-`host:<label>:*` groups: this host's capacity falls back to fishhawkd's default
-and no `FISHHAWK_HOST_IMPLEMENT_LIMIT` ceiling applies to it. The heartbeat
+the token's label and matches its host declaration (`host_capacity`,
+`host_implement_limit` and `host_group_limits`, below) to the marker's label
+exactly (ADR-094 Amendment A5), so a token minted under another label never
+governs this host's groups: this host's capacity and group limits fall back to
+fishhawkd's defaults, and no `FISHHAWK_HOST_IMPLEMENT_LIMIT` ceiling or
+`FISHHAWK_HOST_GROUP_LIMITS` declaration applies to it. The heartbeat
 response echoes the token's label, and `fishhawk-mcp host-dispatch` logs one
 warning when it differs from the resolved label, naming both and the remedy:
 re-mint with `--subject host-dispatcher/<resolved label>`, or align
@@ -2248,7 +2249,7 @@ banner, which stays last. In order:
 | `bin/fishhawk-mcp` not executable | one line saying to run `scripts/dev reload` |
 | an invalid `FISHHAWK_HOST_DISPATCH_*` sizing value (below) | one line naming the variable, the flag and the remedy; nothing is started and the state dir is untouched. On a reload the dispatcher already stopped stays stopped until the value is fixed and a reload runs again |
 | `FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT` unset and no `.fishhawk/cache/host-dispatch-share-default-notice` | one `notice:` line saying the share default changed from 2 to unset (ADR-104 A3) and that an operator who wants headroom for interactive sessions sets the share explicitly; the marker is then created, so the next `up` prints none. Start-up continues |
-| the process exits during the readiness window (for example an invalid `FISHHAWK_HOST_CAPACITY` or `FISHHAWK_HOST_IMPLEMENT_LIMIT`) | one line plus the last 15 lines of `logs/host-dispatch.log`; the pid file is removed |
+| the process exits during the readiness window (for example an invalid `FISHHAWK_HOST_CAPACITY`, `FISHHAWK_HOST_IMPLEMENT_LIMIT` or `FISHHAWK_HOST_GROUP_LIMITS`) | one line plus the last 15 lines of `logs/host-dispatch.log`; the pid file is removed |
 | alive, `status.json` names the spawned pid | `host dispatcher started (pid N) — logs: …; status: bin/fishhawk-mcp host-dispatch --status --state-dir …` (`with <flags>` follows the pid when sizing flags were passed) |
 | alive, no matching `status.json` after 10 s (50 polls of 0.2 s) | a warning naming the `--status` command; the pid file is kept |
 
@@ -2348,8 +2349,19 @@ What it runs:
   (a duplicate, reserved or invalid name, a value outside 1 to 64, or more
   than 16 entries) refuses fishhawkd start-up, naming the entry.
   scripts/test-dev pins the three arms (HG1-HG3) and the no-flag rule (HG4).
-  Until the dispatcher declares it in its heartbeat (#5662), it is not in the
-  dispatcher's environment passthrough and sets only fishhawkd's fallback.
+
+  The same variable is in the dispatcher's environment passthrough
+  (scripts/test-dev HD-e3c), and the heartbeat declares it as
+  `host_group_limits` (ADR-104 Amendment A4), omitted when unset. The
+  dispatcher parses it with fishhawkd's entry rules and exits at start on an
+  invalid list, before it creates or locks its state dir. The two differ on a
+  blank value: a set-but-empty or whitespace-only
+  `FISHHAWK_HOST_GROUP_LIMITS` REFUSES the dispatcher's start-up, while
+  fishhawkd reads an empty or whitespace-only value as unset. On the local
+  stack an empty `.env` value is not carried, so the dispatcher reads it as
+  unset; a whitespace-only one such as `" "` IS carried, so the dispatcher
+  exits while fishhawkd boots. A fishhawkd that predates ADR-094 Amendment A6
+  refuses `host_group_limits`, so update fishhawkd first.
   `verify=2` is the operator's statement that two verify gates fit on the host
   at once (ADR-094 A6 item 5): prefer it with `FISHHAWK_GATE_IMAGE` set, so
   each gate runs in its own container; on the clone paths a repository's own
@@ -2368,8 +2380,9 @@ What it runs:
   start, and an empty `.env` value is not carried, so it reads as unset. No
   runner and no stdio `fishhawk-mcp` reads it.
 
-  **Startup prerequisite (ADR-104 A3 item 2).** With either
-  `FISHHAWK_HOST_CAPACITY` or `FISHHAWK_HOST_IMPLEMENT_LIMIT` set, the
+  **Startup prerequisite (ADR-104 A3 item 2, A4).** With any of
+  `FISHHAWK_HOST_CAPACITY`, `FISHHAWK_HOST_IMPLEMENT_LIMIT` or
+  `FISHHAWK_HOST_GROUP_LIMITS` set, the
   dispatcher's first tick publishes its heartbeat synchronously before its
   first candidate pass, waiting up to the 5 s heartbeat timeout, and it POSTs
   no marker until one acknowledgement has retained its declaration: an HTTP
@@ -2384,7 +2397,7 @@ What it runs:
   fishhawkd is updated; on the local stack a reload rebuilds both. After the
   first retained acknowledgement a later heartbeat failure does not close the
   gate again, and ADR-094 A5's freshness and fallback rules apply. With
-  neither variable set there is no prerequisite. The identity proof's 10 s
+  none of the three variables set there is no prerequisite. The identity proof's 10 s
   window covers the synchronous heartbeat; a hung fishhawkd makes `up` print
   the `--status` warning row instead of failing.
 
@@ -2431,6 +2444,12 @@ What it runs:
     value (ADR-094 A5). No runner reads either. An invalid value makes the
     dispatcher exit at start (the exit-at-start row above). An empty value is
     not carried, like every allowlisted name;
+  - `FISHHAWK_HOST_GROUP_LIMITS`: the heartbeat declares it as
+    `host_group_limits` (ADR-104 A4), and each listed group is sized from that
+    entry while it is fresh, else from fishhawkd's
+    `FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS`, else 1. No runner reads it. An
+    invalid list, a whitespace-only value included, makes the dispatcher exit
+    at start; an empty value is not carried (HD-e3c);
   - the other documented runner variables: `FISHHAWK_HOST_LABEL`,
     `FISHHAWK_RUNNER_BIN`, `FISHHAWK_AGENT_BIN`, `FISHHAWK_CODEX_BIN`,
     `FISHHAWK_DEPLOYMENT_PROFILE`, the `FISHHAWK_ACCEPTANCE_PREVIEW_*` and
