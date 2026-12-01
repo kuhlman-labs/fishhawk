@@ -696,13 +696,24 @@ type hostDispatchLoop struct {
 	queued map[string]time.Time
 	// deprioritised holds the runs whose latest evaluation was refused for
 	// campaign state (CampaignRefused) or after the gate admitted it (Held):
-	// moved last until a fresh evaluation stops refusing. Rank-2 runs rotate
-	// least-recently-evaluated first, so neither older held runs nor same-rank
-	// peers can spend every tick's budget. Of N deprioritised runs, each is
-	// re-evaluated within ceil(N / PerTickCap) ticks that COMPLETE the candidate
-	// pass without a host_memory_pressure stop and while ranks 0 and 1 leave
-	// budget.
+	// moved to the last tier (tier 5, headOfLineTierFor) until a fresh
+	// evaluation stops refusing. Tier-5 runs rotate least-recently-evaluated
+	// first, so neither older held runs nor same-tier peers can spend every
+	// tick's budget. Of N deprioritised runs, each is re-evaluated within
+	// ceil(N / PerTickCap) ticks that COMPLETE the candidate pass without a
+	// host_memory_pressure stop and while tiers 1 to 4 leave budget.
 	deprioritised map[string]bool
+	// refusedPass records, per merge-candidate pass key (stage_id plus
+	// trigger_sequence, #5683), the run whose deprioritisation record() logged
+	// while the run's list row carried that pass. A pass is CURRENTLY REFUSED
+	// while its run is deprioritised and its key maps to the run: it sorts in
+	// tier 5, a live head's included (operator decision), until a later
+	// evaluation is not refused. That covers every CampaignRefused or Held
+	// outcome, transient pre-marker refusals such as lineage_lock_held,
+	// budget_check_failed and campaign-link read errors included. A run
+	// deprioritised BEFORE its pass appeared has no entry under the pass's key,
+	// so the pass sorts in tier 2 or 3. Pruned with deprioritised.
+	refusedPass map[headOfLineTierPassKey]string
 	// evalTick counts the ticks that reached the candidate pass; lastEvaluated
 	// maps run id -> the evalTick of the last tick that evaluated it. It is
 	// pruned to the deprioritised set at the end of each completed pass.
@@ -775,6 +786,7 @@ func newHostDispatchLoop(cfg HostDispatcherConfig, r *runResolver, binary string
 		writeFile:     writeHostDispatchFile,
 		queued:        map[string]time.Time{},
 		deprioritised: map[string]bool{},
+		refusedPass:   map[headOfLineTierPassKey]string{},
 		lastEvaluated: map[string]uint64{},
 		ownRuns:       map[string]bool{},
 		runRefusals:   map[string]hostDispatchRunRefusal{},
@@ -1240,7 +1252,7 @@ func (l *hostDispatchLoop) tick(ctx context.Context) error {
 
 	// A campaign-state or held refusal deprioritises the run until a fresh
 	// evaluation of it stops refusing; a run this tick does not reach keeps
-	// its rank AND its older lastEvaluated, so it sorts ahead of the runs that
+	// its tier AND its older lastEvaluated, so it sorts ahead of the runs that
 	// spent the budget next tick.
 	refused := make(map[string]bool, len(l.deprioritised))
 	for id := range l.deprioritised {
@@ -1250,7 +1262,7 @@ func (l *hostDispatchLoop) tick(ctx context.Context) error {
 	// this process recorded as queued is a refresh, and its re-POST keeps its
 	// queue row's FIFO position, so it never increments attempts. refresh is
 	// read BEFORE evaluate, because record mutates l.queued during the pass.
-	// order sorts every refresh (rank 0) ahead of every new candidate, so
+	// order sorts every refresh (tier 1) ahead of every new candidate, so
 	// attempts is still 0 when the refreshes are done and the cap's break can
 	// only ever be reached on a new candidate: it never strands a refresh
 	// (TestTick_QueuedRefreshesExemptFromPerTickCap). The
@@ -1278,7 +1290,7 @@ func (l *hostDispatchLoop) tick(ctx context.Context) error {
 		if !refresh && (o.CampaignRefused || l.gateCalls != before) {
 			attempts++
 		}
-		l.record(o, refused)
+		l.record(o, refused, run.MergeCandidatePass)
 		if o.StopMarkers {
 			l.logf("host memory pressure: no more markers this tick")
 			break
@@ -1300,8 +1312,13 @@ func (l *hostDispatchLoop) tick(ctx context.Context) error {
 		}
 	}
 	l.deprioritised = refused
+	for k, runID := range l.refusedPass {
+		if !refused[runID] {
+			delete(l.refusedPass, k)
+		}
+	}
 	// The rotation state is bounded by the deprioritised set, and so by the live
-	// candidates: a run that left rank 2 is re-stamped by the evaluation that
+	// candidates: a run that left tier 5 is re-stamped by the evaluation that
 	// puts it back.
 	for id := range l.lastEvaluated {
 		if !refused[id] {
@@ -1311,7 +1328,12 @@ func (l *hostDispatchLoop) tick(ctx context.Context) error {
 	return nil
 }
 
-func (l *hostDispatchLoop) record(o hostDispatchOutcome, refused map[string]bool) {
+// record folds one evaluation into the loop state. pass is the run's list
+// row's merge-candidate pass (nil without one): a deprioritisation logged
+// while the row carries a pass marks that pass currently refused under its
+// key (refusedPass), and any evaluation of the run first forgets the run's
+// older keys.
+func (l *hostDispatchLoop) record(o hostDispatchOutcome, refused map[string]bool, pass *runMergeCandidatePass) {
 	l.noteCapacityWarning(o)
 	l.outcomes = append(l.outcomes, o)
 	if o.QueueEpisode {
@@ -1321,8 +1343,12 @@ func (l *hostDispatchLoop) record(o hostDispatchOutcome, refused map[string]bool
 	} else {
 		delete(l.queued, o.RunID)
 	}
+	l.headOfLineTierForgetRun(o.RunID)
 	if o.CampaignRefused || o.Held {
 		refused[o.RunID] = true
+		if pass != nil {
+			l.refusedPass[headOfLineTierKeyOf(pass)] = o.RunID
+		}
 	} else {
 		delete(refused, o.RunID)
 	}
@@ -1436,7 +1462,7 @@ func (l *hostDispatchLoop) listCandidates(ctx context.Context) ([]Run, error) {
 	for _, state := range []string{"pending", "running"} {
 		cursor := ""
 		for page := 0; page < hostDispatchListMaxPages; page++ {
-			res, err := l.api.ListRuns(ctx, listRunsFilter{RunnerKind: driveRunnerKindLocal, State: state, Limit: hostDispatchListPageLimit, Cursor: cursor})
+			res, err := l.api.ListRuns(ctx, listRunsFilter{RunnerKind: driveRunnerKindLocal, State: state, Limit: hostDispatchListPageLimit, Cursor: cursor, Include: headOfLineTierListInclude})
 			if err != nil {
 				return nil, err
 			}
@@ -1455,35 +1481,106 @@ func (l *hostDispatchLoop) listCandidates(ctx context.Context) ([]Run, error) {
 	return out, nil
 }
 
-// order sorts candidates: live queue episodes first (oldest episode first),
-// then created_at and id, with runs whose latest evaluation was refused for
-// campaign state or after the gate admitted it moved last (deprioritised,
-// never skipped without a fresh evaluation). The deprioritised rank is ordered
-// least-recently-evaluated first, then created_at and id, so a run the per-tick
-// cap left unreached sorts ahead of the runs that spent the budget.
-func (l *hostDispatchLoop) order(runs []Run) {
-	rank := func(r Run) int {
-		if _, ok := l.queued[r.ID]; ok {
-			return 0
+// headOfLineTierListInclude is the list include listCandidates sends on both
+// state lists (#5683): the server then carries a running row's live
+// merge-candidate verify pass awaiting a runner as merge_candidate_pass.
+const headOfLineTierListInclude = "merge_candidate_pass"
+
+// The five candidate tiers order() ranks (#5683). The per-tick cap's meaning
+// is unchanged (ADR-104 A3 item 3): it bounds NEW candidates only, so tier 1
+// is never charged and tiers 2 to 5 are.
+const (
+	// headOfLineTierRefresh: a run this process recorded as queued (a live
+	// concurrency-queue episode), re-POSTed uncharged. A concurrency-queued
+	// merge-candidate pass is a refresh, so slot waiting is unaffected.
+	headOfLineTierRefresh = 1
+	// headOfLineTierLiveHeadPass: a live queue head's pass that is not
+	// currently refused; charged, but first among charged candidates.
+	headOfLineTierLiveHeadPass = 2
+	// headOfLineTierOtherPass: any other pass that is not currently refused.
+	headOfLineTierOtherPass = 3
+	// headOfLineTierPlain: a plain new candidate.
+	headOfLineTierPlain = 4
+	// headOfLineTierDeprioritised: a deprioritised run, EVERY currently
+	// refused pass included, a live head's too (operator decision: kept in
+	// tier 2, a refused live head would spend the only charged unit at cap 1
+	// every tick and starve every other candidate).
+	headOfLineTierDeprioritised = 5
+)
+
+// headOfLineTierPassKey identifies one merge-candidate pass: the implement
+// stage plus the live trigger row's chain sequence, so a later pass on the
+// same stage is a new key.
+type headOfLineTierPassKey struct {
+	StageID         string
+	TriggerSequence int64
+}
+
+func headOfLineTierKeyOf(p *runMergeCandidatePass) headOfLineTierPassKey {
+	return headOfLineTierPassKey{StageID: p.StageID, TriggerSequence: p.TriggerSequence}
+}
+
+// headOfLineTierForgetRun drops every refusedPass entry of runID (a fresh
+// evaluation replaces them).
+func (l *hostDispatchLoop) headOfLineTierForgetRun(runID string) {
+	for k, id := range l.refusedPass {
+		if id == runID {
+			delete(l.refusedPass, k)
 		}
-		if l.deprioritised[r.ID] {
-			return 2
-		}
-		return 1
 	}
+}
+
+// headOfLineTierPassRefused reports whether r's pass is currently refused:
+// r is deprioritised AND record() logged that deprioritisation while r's row
+// carried this same pass key.
+func (l *hostDispatchLoop) headOfLineTierPassRefused(r Run) bool {
+	if r.MergeCandidatePass == nil || !l.deprioritised[r.ID] {
+		return false
+	}
+	return l.refusedPass[headOfLineTierKeyOf(r.MergeCandidatePass)] == r.ID
+}
+
+// headOfLineTierFor is r's candidate tier (headOfLineTierRefresh ..
+// headOfLineTierDeprioritised).
+func (l *hostDispatchLoop) headOfLineTierFor(r Run) int {
+	if _, ok := l.queued[r.ID]; ok {
+		return headOfLineTierRefresh
+	}
+	if p := r.MergeCandidatePass; p != nil && !l.headOfLineTierPassRefused(r) {
+		if p.LiveHead {
+			return headOfLineTierLiveHeadPass
+		}
+		return headOfLineTierOtherPass
+	}
+	if l.deprioritised[r.ID] {
+		return headOfLineTierDeprioritised
+	}
+	return headOfLineTierPlain
+}
+
+// order sorts candidates into five tiers (headOfLineTierFor, #5683): queued
+// refreshes (oldest episode first); a live queue head's merge-candidate pass
+// that is not currently refused; other unrefused passes; plain new
+// candidates; and deprioritised runs — refused for campaign state or after
+// the gate admitted them, every currently refused pass included, a live
+// head's too — moved last, never skipped without a fresh evaluation. Tiers 2
+// to 4 order by created_at and id. The deprioritised tier is ordered
+// least-recently-evaluated first, then created_at and id, so a run the
+// per-tick cap left unreached sorts ahead of the runs that spent the budget.
+func (l *hostDispatchLoop) order(runs []Run) {
 	sort.SliceStable(runs, func(i, j int) bool {
 		a, b := runs[i], runs[j]
-		ra, rb := rank(a), rank(b)
+		ra, rb := l.headOfLineTierFor(a), l.headOfLineTierFor(b)
 		if ra != rb {
 			return ra < rb
 		}
-		if ra == 0 {
+		if ra == headOfLineTierRefresh {
 			ea, eb := l.queued[a.ID], l.queued[b.ID]
 			if !ea.Equal(eb) {
 				return ea.Before(eb)
 			}
 		}
-		if ra == 2 {
+		if ra == headOfLineTierDeprioritised {
 			la, lb := l.lastEvaluated[a.ID], l.lastEvaluated[b.ID]
 			if la != lb {
 				return la < lb
