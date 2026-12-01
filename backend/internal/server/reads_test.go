@@ -3090,3 +3090,187 @@ func TestEscapeRecorded_RunBoundEgressCarriesNoPayload(t *testing.T) {
 		assertClean(t, "product report response", rec.Body.String())
 	})
 }
+
+// acceptanceProvisionerSpec is a v2 spec whose acceptance stage declares the
+// given target block ("" = no target).
+func acceptanceProvisionerSpec(targetBlock string) string {
+	return `version: "2"
+workflows:
+  feature_change:
+    stages:
+      - id: implement
+        type: implement
+        executor: {agent: claude-code}
+      - id: acceptance
+        type: acceptance
+        executor: {agent: claude-code}
+` + targetBlock
+}
+
+const devPreviewTargetBlock = "        target:\n          provisioner: dev_preview\n"
+
+// TestAcceptanceProvisionerFromSpec is the pure table for the ADR-086
+// decision 4 / #3796 resolver shared by the stage read and both prompt
+// handlers: the declared name (or `none`) of the workflow's first acceptance
+// stage, "" on every degrade.
+func TestAcceptanceProvisionerFromSpec(t *testing.T) {
+	noAcceptance := `version: "2"
+workflows:
+  feature_change:
+    stages:
+      - id: implement
+        type: implement
+        executor: {agent: claude-code}
+`
+	for _, c := range []struct {
+		name   string
+		runRow *run.Run
+		want   string
+	}{
+		{"declared name", &run.Run{WorkflowID: "feature_change", WorkflowSpec: []byte(acceptanceProvisionerSpec(devPreviewTargetBlock))}, "dev_preview"},
+		{"declared none", &run.Run{WorkflowID: "feature_change", WorkflowSpec: []byte(acceptanceProvisionerSpec("        target:\n          provisioner: none\n"))}, "none"},
+		{"no target", &run.Run{WorkflowID: "feature_change", WorkflowSpec: []byte(acceptanceProvisionerSpec(""))}, ""},
+		{"no acceptance stage", &run.Run{WorkflowID: "feature_change", WorkflowSpec: []byte(noAcceptance)}, ""},
+		{"nil run", nil, ""},
+		{"nil spec", &run.Run{WorkflowID: "feature_change"}, ""},
+		{"unparseable spec", &run.Run{WorkflowID: "feature_change", WorkflowSpec: []byte("version: [")}, ""},
+		{"unknown workflow", &run.Run{WorkflowID: "other", WorkflowSpec: []byte(acceptanceProvisionerSpec(devPreviewTargetBlock))}, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := acceptanceProvisionerFromSpec(c.runRow); got != c.want {
+				t.Errorf("acceptanceProvisionerFromSpec = %q, want %q", got, c.want)
+			}
+		})
+	}
+	// The stage-read wrapper serves it on the acceptance stage only.
+	declared := &run.Run{WorkflowID: "feature_change", WorkflowSpec: []byte(acceptanceProvisionerSpec(devPreviewTargetBlock))}
+	if got := stageAcceptanceProvisioner(declared, &run.Stage{Type: run.StageTypeImplement}); got != "" {
+		t.Errorf("stageAcceptanceProvisioner(implement) = %q, want empty", got)
+	}
+	if got := stageAcceptanceProvisioner(declared, nil); got != "" {
+		t.Errorf("stageAcceptanceProvisioner(nil stage) = %q, want empty", got)
+	}
+	if got := stageAcceptanceProvisioner(declared, &run.Stage{Type: run.StageTypeAcceptance}); got != "dev_preview" {
+		t.Errorf("stageAcceptanceProvisioner(acceptance) = %q, want dev_preview", got)
+	}
+}
+
+// TestStageAcceptanceProvisioner_OnBothReadHandlers drives GET
+// /v0/stages/{stage_id} and GET /v0/runs/{run_id}/stages: a declaring run
+// serves acceptance_provisioner on the acceptance row only; an undeclaring run
+// omits the key everywhere.
+func TestStageAcceptanceProvisioner_OnBothReadHandlers(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	const key = `"acceptance_provisioner"`
+	for _, c := range []struct {
+		name   string
+		target string
+		want   string // "" = key absent on the acceptance row
+	}{
+		{"declared", devPreviewTargetBlock, `"dev_preview"`},
+		{"undeclared", "", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			repo := newStagesRunRepo()
+			runID := uuid.New()
+			implID, accID := uuid.New(), uuid.New()
+			repo.stages[runID] = []*run.Stage{
+				{ID: implID, RunID: runID, Sequence: 0, Type: run.StageTypeImplement,
+					ExecutorKind: run.ExecutorAgent, ExecutorRef: "claude-code",
+					State: run.StageStateSucceeded, CreatedAt: now, UpdatedAt: now},
+				{ID: accID, RunID: runID, Sequence: 1, Type: run.StageTypeAcceptance,
+					ExecutorKind: run.ExecutorAgent, ExecutorRef: "claude-code",
+					State: run.StageStatePending, CreatedAt: now, UpdatedAt: now},
+			}
+			repo.runForGet = &run.Run{ID: runID, WorkflowID: "feature_change",
+				WorkflowSpec: []byte(acceptanceProvisionerSpec(c.target))}
+			s := New(Config{Addr: "127.0.0.1:0", RunRepo: &stageGetRepo{stagesRunRepo: repo}})
+			get := func(path string) []byte {
+				t.Helper()
+				w := httptest.NewRecorder()
+				s.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+				if w.Code != http.StatusOK {
+					t.Fatalf("GET %s = %d:\n%s", path, w.Code, w.Body.String())
+				}
+				return w.Body.Bytes()
+			}
+			check := func(where string, obj map[string]json.RawMessage, want string) {
+				t.Helper()
+				got, ok := obj["acceptance_provisioner"]
+				switch {
+				case want == "" && ok:
+					t.Errorf("%s: acceptance_provisioner = %s, want the key absent", where, got)
+				case want != "" && string(got) != want:
+					t.Errorf("%s: acceptance_provisioner = %s (present=%v), want %s", where, got, ok, want)
+				}
+			}
+
+			var single map[string]json.RawMessage
+			if err := json.Unmarshal(get(fmt.Sprintf("/v0/stages/%s", accID)), &single); err != nil {
+				t.Fatal(err)
+			}
+			check("GET stage acceptance", single, c.want)
+			if implBody := get(fmt.Sprintf("/v0/stages/%s", implID)); strings.Contains(string(implBody), key) {
+				t.Errorf("GET stage implement carries %s, want absent:\n%s", key, implBody)
+			}
+
+			var list struct {
+				Items []map[string]json.RawMessage `json:"items"`
+			}
+			if err := json.Unmarshal(get(fmt.Sprintf("/v0/runs/%s/stages", runID)), &list); err != nil {
+				t.Fatal(err)
+			}
+			if len(list.Items) != 2 {
+				t.Fatalf("got %d stages, want 2", len(list.Items))
+			}
+			for _, it := range list.Items {
+				switch string(it["type"]) {
+				case `"acceptance"`:
+					check("list acceptance", it, c.want)
+				case `"implement"`:
+					check("list implement", it, "")
+				}
+			}
+		})
+	}
+}
+
+// TestPromptAcceptanceProvisioner_BothPromptHandlers drives the signed
+// /prompt (handleGetStagePrompt) and the unsigned /prompt-render
+// (handleGetStagePromptRender) for the acceptance stage: a declaring run
+// serves acceptance_provisioner under the runner's decoder tag on BOTH; an
+// undeclaring run omits it on both.
+func TestPromptAcceptanceProvisioner_BothPromptHandlers(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		target string
+		want   string // "" = key absent
+	}{
+		{"declared", devPreviewTargetBlock, `"acceptance_provisioner":"dev_preview"`},
+		{"undeclared", "", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, runID, acceptanceStageID, priv, _ := newAcceptancePromptServer(t)
+			runRow, err := s.cfg.RunRepo.GetRun(context.Background(), runID)
+			if err != nil {
+				t.Fatalf("GetRun: %v", err)
+			}
+			runRow.WorkflowSpec = []byte(acceptanceProvisionerSpec(c.target))
+			for name, w := range map[string]*httptest.ResponseRecorder{
+				"/prompt":        promptRequest(t, s, runID, acceptanceStageID, priv, ""),
+				"/prompt-render": promptRenderRequest(t, s, acceptanceStageID),
+			} {
+				if w.Code != http.StatusOK {
+					t.Fatalf("%s status = %d, want 200:\n%s", name, w.Code, w.Body.String())
+				}
+				body := w.Body.String()
+				switch {
+				case c.want != "" && !strings.Contains(body, c.want):
+					t.Errorf("%s does not serve %s:\n%s", name, c.want, body)
+				case c.want == "" && strings.Contains(body, `"acceptance_provisioner"`):
+					t.Errorf("%s serves acceptance_provisioner for an undeclared stage:\n%s", name, body)
+				}
+			}
+		})
+	}
+}

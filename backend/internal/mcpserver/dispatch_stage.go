@@ -31,7 +31,7 @@ type DispatchStageInput struct {
 	BaseBranch    string `json:"base_branch,omitempty" jsonschema:"base branch for the stage; when omitted, the run's forge default_branch (GET /v0/runs/{run_id}); an omitted base_branch on a run whose default branch is unresolved is REFUSED naming default_branch_unresolved_reason (a gitlab run always reports forge_unsupported, so pass it). It applies even when push_and_open_pr is false — the runner passes --base-branch (and --check-base-ref for every implement stage) unconditionally and provisions the run worktree from it. On a DEPENDENT decomposition child the host-dispatch marker's base_branch (the parent's consolidated branch, #2363) wins over this value and over the default branch, and the marker refuses wave_not_integrated until the predecessor slices are merged"`
 	PushAndOpenPR *bool  `json:"push_and_open_pr,omitempty" jsonschema:"when true, the implement stage pushes and opens a PR. Defaults to TRUE for the MCP-driven local loop (ADR-031 Phase 1), same as fishhawk_run_stage. A bare omitted value resolves to true. On a STANDALONE implement stage false is supported and unchanged (the E22.8/#406 commit-yourself flow): the agent's work is left in the working tree for the operator to commit, and the stage settles on its trace upload. On a DECOMPOSITION CHILD or a FIX-UP pass false is REFUSED (#2691), because those stages settle on a push this flag suppresses — use fishhawk_run_children for a decomposition child, and re-dispatch without push_and_open_pr=false for a fix-up"`
 	RunnerBinary  string `json:"runner_binary,omitempty" jsonschema:"path to fishhawk-runner; on stdio resolved in order: this input, FISHHAWK_RUNNER_BIN env, fishhawk-runner sibling to this binary, then PATH. Over the HTTP MCP transport a supplied value is refused runner_binary_not_allowed_over_http and the daemon resolves only from its own FISHHAWK_RUNNER_BIN, sibling, then PATH"`
-	AutoPreview   bool   `json:"auto_preview,omitempty" jsonschema:"ACCEPTANCE STAGE ONLY (inert on every other stage): stand the acceptance preview target up as part of this dispatch instead of provisioning it by hand first. It sets FISHHAWK_ACCEPTANCE_PREVIEW_CMD=\"scripts/dev preview\" AND FISHHAWK_ACCEPTANCE_PREVIEW_TEARDOWN_CMD=\"scripts/dev preview-down\" on the SPAWNED RUNNER, so the runner performs the bring-up through its existing provision -> readiness -> identity -> teardown pipeline (docs/acceptance-preview.md) and tears the preview down on every exit path, and this verb still returns the durable handle immediately. An operator-set value of EITHER variable in this process ALWAYS wins and is passed through unchanged; the teardown default is injected only when the provision default is (an operator provision hook keeps ownership of its own teardown). Defaults to false, which resolves the preview command from the environment exactly as before"`
+	AutoPreview   bool   `json:"auto_preview,omitempty" jsonschema:"ACCEPTANCE STAGE ONLY (inert on every other stage): dispatch without provisioning the acceptance target by hand first. Nothing is injected into the spawned runner: when the acceptance stage declares a registered target.provisioner (FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD set on this host), or this host sets the legacy FISHHAWK_ACCEPTANCE_PREVIEW_CMD, the runner provisions and tears down the target itself and the dispatch proceeds with or without this flag. With neither, this flag refuses preview_unconfigured instead of probing; declare target.provisioner and register it, or declare target: {provisioner: none} for an externally managed target (which is probed only). Defaults to false, which probes an undeclared stage's target"`
 }
 
 // DispatchStageOutput is the non-blocking dispatch handle (#1232). Unlike
@@ -162,18 +162,16 @@ loop, and since #2588 it OBSERVES that amendment channel — it releases with
 status "amendment_pending" carrying the amendment row, so the channel this verb
 exists to enable no longer requires hand-polling to see.
 
-For a local ACCEPTANCE stage, auto_preview=true collapses the
-provision-then-re-dispatch dance into ONE call (E68.43 / #3321): it sets
-FISHHAWK_ACCEPTANCE_PREVIEW_CMD and its teardown counterpart
-FISHHAWK_ACCEPTANCE_PREVIEW_TEARDOWN_CMD on the spawned runner (#3394), which
-brings the target up itself through its existing provision/readiness/identity
-pipeline and tears it down afterwards, so a dispatch against a stale or absent
-preview returns a spawned handle instead of a needs_target park. An
-operator-set value of either variable wins over the built-in default, the
-teardown default is injected only alongside the provision default, and the
-flag is inert on every non-acceptance stage. When
-a dispatch DOES park at needs_target, the refusal now names the exact bring-up
-command to run.
+For a local ACCEPTANCE stage, provisioning comes from the stage's declared
+target.provisioner, a NAME the dispatch host registers as
+FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD (and _TEARDOWN_CMD), or from the
+legacy FISHHAWK_ACCEPTANCE_PREVIEW_CMD; the spawned runner provisions and tears
+down the target itself and nothing is injected (ADR-086 decision 4). A declared
+but unregistered provisioner refuses acceptance_provisioner_unregistered.
+auto_preview=true refuses preview_unconfigured when neither exists, instead of
+probing; target: {provisioner: none} marks an externally managed target, which
+is probed only. When a dispatch parks at needs_target, the refusal names the
+provisioning source and registry variable, never a command.
 
 Local concurrency slots (#3964 / ADR-087, host capacity ADR-094 D4 / #4241):
 every host-dispatched plan, implement, acceptance and verify pass holds one
@@ -416,59 +414,31 @@ func (r *runResolver) dispatchStage(ctx context.Context, _ *mcp.CallToolRequest,
 		}
 		plan.env = append(os.Environ(), "FISHHAWK_API_TOKEN="+r.api.token)
 
-		// (5a') auto_preview (E68.43 / #3321). ONE resolution feeds BOTH the gate's
-		// proceed decision (5b' below) and the spawn-env injection here, so the gate
-		// can never proceed on a command the runner was never handed. The
-		// acceptance-stage conjunct confines the flag: it is inert on every other
-		// stage type. An operator-set FISHHAWK_ACCEPTANCE_PREVIEW_CMD resolves with
-		// source "env" and is ALREADY in os.Environ() above, so nothing is appended
-		// and the operator's value is passed through unchanged.
+		// (5a') Acceptance provisioning (ADR-086 decision 4 / #3796, #4659).
+		// ONE resolution feeds the gate's decision (5b' below). NOTHING is
+		// appended to the spawn env: a declared provisioner's registry
+		// variables and the legacy FISHHAWK_ACCEPTANCE_PREVIEW_CMD already ride
+		// os.Environ() above, and the runner resolves them itself. There is no
+		// built-in default any more; auto_preview's remaining effect is to
+		// refuse preview_unconfigured when neither a declaration nor the legacy
+		// variable exists. The acceptance-stage conjunct confines the flag: it
+		// is inert on every other stage type.
 		//
-		// The TEARDOWN counterpart rides the same resolution (#3394): the built-in
-		// `scripts/dev preview-down` is injected ONLY when the provision resolved to
-		// the built-in default (provisionSource "auto_preview"), never keyed on the
-		// raw flag — an operator provision hook keeps ownership of its own teardown,
-		// because the default teardown only knows how to take down what the default
-		// provision stood up. An operator-set teardown resolves with source "env",
-		// is already in os.Environ(), and passes through unchanged. Without this
-		// pairing the runner emitted acceptance_preview_teardown_missing and leaked
-		// the preview fishhawkd on the target port (observed on #3328).
-		//
-		// LOCAL-ONLY BY CONSTRUCTION — recorded here so the next reader need not
-		// re-derive it (#3321 operator constraint item 2). This verb's ONLY spawn is
-		// dispatchSpawnDetached (below), whose production value is
-		// spawnRunnerStageDetached, which opens `cmd := runStageCommand(binary,
-		// argv...)` / `cmd.Env = env` (run_stage.go) — an os/exec of the runner
-		// binary on the MCP server's OWN host. There is no remote-dispatch branch
-		// anywhere in this verb; its tool description says so ("this tool is
-		// local-only by design, ADR-024 Q5"), and guardHostDispatch already REFUSED,
-		// before any spawn, a run locked to a KNOWN non-host-dispatched kind
-		// (KindHostDispatched returns (false, true) for github_actions and
-		// gitlab_ci). So a runner_kind conjunct here would be redundant: "local" is a
-		// property of the SPAWN PATH, not of the run's runner_kind field. RESIDUAL,
-		// stated rather than glossed: guardHostDispatch deliberately ALLOWS an
-		// un-resolved run (so #1346's first-dispatch auto-resolve can fire) and an
-		// unknown locked kind — but in BOTH cases the spawn is still the local exec
-		// above, so the injected command still reaches a local runner running from
-		// workingDir. TestDispatchStage_AutoPreviewCannotReachNonLocalRunnerKind is
-		// the regression alarm if a remote-dispatch branch is ever added here.
-		previewCmd, previewSource := resolveAcceptancePreviewCmd(r.getenv, in.AutoPreview && in.Stage == "acceptance")
-		plan.previewCmd, plan.previewSource = previewCmd, previewSource
-		if previewSource == "auto_preview" {
-			plan.env = append(plan.env, acceptancePreviewCmdEnv+"="+previewCmd)
-			teardownCmd, teardownSource := resolveAcceptancePreviewTeardownCmd(r.getenv, previewSource)
-			teardownNote := fmt.Sprintf("%s was not set in this process, so the built-in default applies", acceptancePreviewCmdEnv)
-			switch teardownSource {
-			case "auto_preview":
-				plan.env = append(plan.env, acceptancePreviewTeardownCmdEnv+"="+teardownCmd)
-				teardownNote += fmt.Sprintf("; %s was not set either, so its built-in counterpart is injected alongside", acceptancePreviewTeardownCmdEnv)
-			case "env":
-				teardownNote += fmt.Sprintf("; the operator-set %s is passed through unchanged", acceptancePreviewTeardownCmdEnv)
+		// LOCAL-ONLY BY CONSTRUCTION (#3321 operator constraint item 2): this
+		// verb's ONLY spawn is dispatchSpawnDetached, an os/exec of the runner
+		// binary on the MCP server's OWN host, so the registry this process
+		// reads is the one the spawned runner inherits.
+		// TestDispatchStage_AutoPreviewCannotReachNonLocalRunnerKind is the
+		// regression alarm if a remote-dispatch branch is ever added here.
+		if in.Stage == "acceptance" {
+			plan.provisioning = resolveAcceptanceProvisioning(r.getenv, resolvedStage.AcceptanceProvisioner)
+			if plan.provisioning.LegacyShadowed {
+				plan.warnings = append(plan.warnings, fmt.Sprintf(
+					"acceptance: the stage's declared target.provisioner %s takes precedence over %s, which is set on this host and ignored for this stage.",
+					plan.provisioning.quotedName(), acceptancePreviewCmdEnv))
 			}
-			plan.warnings = append(plan.warnings, fmt.Sprintf(
-				"auto_preview: the spawned runner will run %q in %s to provision the acceptance target before validating, and %q to tear it down afterwards on every exit path (%s).",
-				previewCmd, workingDir, teardownCmd, teardownNote))
 		}
+		plan.autoPreview = in.AutoPreview && in.Stage == "acceptance"
 		return plan, nil
 	}
 	spawnPlan, err := prepareSpawn()
@@ -476,7 +446,6 @@ func (r *runResolver) dispatchStage(ctx context.Context, _ *mcp.CallToolRequest,
 		return nil, DispatchStageOutput{}, err
 	}
 	warnings = append(warnings, spawnPlan.warnings...)
-	previewCmd, previewSource := spawnPlan.previewCmd, spawnPlan.previewSource
 
 	// (6) Spawn DETACHED — start and return; the runner outlives this call. The
 	// reporter closure binds the backend client + durable handle so the detached
@@ -560,7 +529,7 @@ func (r *runResolver) dispatchStage(ctx context.Context, _ *mcp.CallToolRequest,
 		// Every proceed outcome (verified / unverifiable / no hosts /
 		// preview-cmd-set) returns nil and falls through.
 		if refusal, gwarn := r.checkAcceptanceTarget(ctx, admission, acceptanceTargetOpts{
-			workingDir: workingDir, previewCmd: previewCmd, previewSource: previewSource,
+			workingDir: workingDir, provisioning: spawnPlan.provisioning, autoPreview: spawnPlan.autoPreview,
 		}); refusal != nil {
 			var stageWaitStatus *StageWaitStatus
 			if fetchErr := func() error {
@@ -744,11 +713,12 @@ func (r *runResolver) dispatchStage(ctx context.Context, _ *mcp.CallToolRequest,
 }
 
 // dispatchSpawnPlan is prepareSpawn's result: the spawn inputs plus the
-// warnings and acceptance-preview resolution the dispatch call reports.
+// warnings and acceptance provisioning resolution the dispatch call reports.
 type dispatchSpawnPlan struct {
 	slotSpawnInputs
-	warnings                  []string
-	previewCmd, previewSource string
+	warnings     []string
+	provisioning acceptanceProvisioning
+	autoPreview  bool
 }
 
 // queueDispatchForSlot is the queued arm of fishhawk_dispatch_stage (#3964 /

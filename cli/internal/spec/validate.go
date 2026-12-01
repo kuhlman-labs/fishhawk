@@ -45,6 +45,9 @@ import (
 //   - a stage's concurrency.groups (ADR-094 / #4240; A2 / #4241): the
 //     reserved host verify and host capacity entries, a duplicate (scope,
 //     group) pair, and a limit on any scope-host entry.
+//   - a stage's acceptance `target` (ADR-086 decision 4 / #3796):
+//     acceptance-only, no `_teardown` / `_ready` provisioner suffix, and one
+//     target across every acceptance stage of a workflow.
 //
 // It operates on the yaml.v3-decoded map[string]any / []any tree (never
 // structs — this package carries no typed decode; the stage-reference
@@ -108,7 +111,9 @@ func validateAgentVersions(raw any) error {
 			checkStageReviewerPersonas(st, wfName, i, declaredPersonas, &errs)
 			checkStagePermissions(st, base, wfName, &errs)
 			checkStageConcurrencyGroups(st, base, &errs)
+			checkStageTarget(st, base, wfName, &errs)
 		}
+		checkAcceptanceTargetsAgree(stages, wfName, &errs)
 	}
 	checkReviewConventionsReferenced(root, &errs)
 	checkReviewerPersonasReferenced(root, &errs)
@@ -224,6 +229,114 @@ func checkStagePermissions(stage map[string]any, base, wfName string, errs *[]Va
 				Message: strings.Replace(err.Error(), ptr+"/paths/", ptr+"/write/", 1),
 			})
 		}
+	}
+}
+
+// The acceptance target rules (ADR-086 decision 4 / #3796). Byte-identical to
+// backend/internal/spec/validate.go's constants of the same names: the two Go
+// modules are deliberately separate (see this package's doc comment), so
+// TestTargetMessageParity reads both source files and requires each
+// declaration verbatim. They must therefore stay single-line `const … = "…"`
+// declarations. Both modules validate the RESOLVED document, so a stage that
+// inherits `target` through `extends` is checked too.
+
+// MsgFmtTargetNotAcceptance rejects a `target` block on a non-acceptance stage.
+const MsgFmtTargetNotAcceptance = "workflow %q stage %q: `target` (target.provisioner) is valid only on an acceptance stage, not a %q stage: it names the operator-registered provisioner that brings up the acceptance target (ADR-086 decision 4)"
+
+// MsgFmtTargetProvisionerReservedSuffix rejects a provisioner name ending in `_teardown` or `_ready`.
+const MsgFmtTargetProvisionerReservedSuffix = "workflow %q stage %q: target.provisioner %q ends in the reserved suffix `_teardown` or `_ready`: its runner-host registry variables would alias another provisioner's (`x_teardown`'s FISHHAWK_ACCEPTANCE_PROVISIONER_X_TEARDOWN_CMD is `x`'s teardown command, and `x_ready`'s _TIMEOUT_SECS is `x`'s _READY_TIMEOUT_SECS), so choose a name without that suffix"
+
+// MsgFmtTargetAcceptanceStagesDiffer rejects a workflow whose acceptance stages declare different targets.
+const MsgFmtTargetAcceptanceStagesDiffer = "workflow %q: acceptance stage %q declares %s but the first acceptance stage %q declares %s: every acceptance stage of a workflow must declare the same `target`, because a run's acceptance provisioner is resolved from the workflow's first acceptance stage"
+
+// targetReservedSuffixes mirrors the backend's list: a provisioner name ending
+// in one of these has registry variables that alias another name's.
+var targetReservedSuffixes = []string{"_teardown", "_ready"}
+
+// provisionerHasReservedSuffix reports whether name ends in a reserved suffix.
+// The schema's not-pattern refuses the same names; this is the semantic copy.
+func provisionerHasReservedSuffix(name string) bool {
+	for _, suffix := range targetReservedSuffixes {
+		if strings.HasSuffix(name, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkStageTarget mirrors the backend's validateStageTarget: a `target`
+// block is valid only on an acceptance stage (reported at base+"/target"),
+// and its provisioner must not end in a reserved suffix (reported at
+// base+"/target/provisioner"). Shape mismatches are skipped, as everywhere in
+// this file — the schema already rejected genuinely malformed structure.
+func checkStageTarget(stage map[string]any, base, wfName string, errs *[]ValidationErrorEntry) {
+	target, ok := stage["target"].(map[string]any)
+	if !ok {
+		return
+	}
+	stageID, _ := stage["id"].(string)
+	stageType, _ := stage["type"].(string)
+	if stageType != "acceptance" {
+		*errs = append(*errs, ValidationErrorEntry{
+			Path:    base + "/target",
+			Message: fmt.Sprintf(MsgFmtTargetNotAcceptance, wfName, stageID, stageType),
+		})
+		return
+	}
+	if name, _ := target["provisioner"].(string); provisionerHasReservedSuffix(name) {
+		*errs = append(*errs, ValidationErrorEntry{
+			Path:    base + "/target/provisioner",
+			Message: fmt.Sprintf(MsgFmtTargetProvisionerReservedSuffix, wfName, stageID, name),
+		})
+	}
+}
+
+// targetDeclLabel renders a raw stage's target declaration exactly as the
+// backend's targetDeclLabel renders the typed one.
+func targetDeclLabel(stage map[string]any) string {
+	target, ok := stage["target"].(map[string]any)
+	if !ok {
+		return "no target"
+	}
+	name, _ := target["provisioner"].(string)
+	return fmt.Sprintf("target.provisioner %q", name)
+}
+
+// checkAcceptanceTargetsAgree mirrors the backend's
+// validateAcceptanceTargetsAgree: every acceptance stage of a workflow must
+// declare the same target (an absent target included), because a run's
+// acceptance provisioner is resolved from the first acceptance stage. It
+// reports the first differing stage at its `target` key, or at the stage
+// itself when it declares none.
+func checkAcceptanceTargetsAgree(stages []any, wfName string, errs *[]ValidationErrorEntry) {
+	var first map[string]any
+	for i, stRaw := range stages {
+		st, ok := stRaw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if stType, _ := st["type"].(string); stType != "acceptance" {
+			continue
+		}
+		if first == nil {
+			first = st
+			continue
+		}
+		got, want := targetDeclLabel(st), targetDeclLabel(first)
+		if got == want {
+			continue
+		}
+		ptr := fmt.Sprintf("/workflows/%s/stages/%d", wfName, i)
+		if _, declared := st["target"].(map[string]any); declared {
+			ptr += "/target"
+		}
+		stageID, _ := st["id"].(string)
+		firstID, _ := first["id"].(string)
+		*errs = append(*errs, ValidationErrorEntry{
+			Path:    ptr,
+			Message: fmt.Sprintf(MsgFmtTargetAcceptanceStagesDiffer, wfName, stageID, got, firstID, want),
+		})
+		return
 	}
 }
 

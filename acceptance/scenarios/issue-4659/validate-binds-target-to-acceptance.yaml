@@ -1,0 +1,14 @@
+id: scenario:issue-4659/validate-binds-target-to-acceptance
+statement: '`fishhawk validate` exits 0 for a workflow-v2 document whose acceptance stage declares target.provisioner dev_preview, and for one declaring none; it exits non-zero naming the path /workflows/<workflow>/stages/<index>/target for a document declaring the block on a non-acceptance stage, and exits non-zero for a provisioner name outside ^[a-z][a-z0-9_]{0,31}$ and for a block without provisioner.'
+verify_hint: 'CLI: run `fishhawk validate` on five small v2 YAML documents (acceptance dev_preview, acceptance none, implement-stage target, provisioner Dev-Preview, target without provisioner) and read the exit codes and stderr paths.'
+steps: 'Built the CLI from the sanctioned checkout: cd cli && go build -o /tmp/fhacc/bin/ ./cmd/fishhawk. Wrote v2 docs, each with version "2" and workflow wf containing an implement stage (executor agent claude-code) and an acceptance stage (executor agent claude-code, egress target_hosts [localhost:8090], produces artifact acceptance). The target blocks were: acceptance provisioner dev_preview; acceptance none; dev_preview on the implement stage; acceptance Dev-Preview; acceptance target {}. Extra docs: dev_preview_teardown, x_ready, no target. Ran fishhawk validate on each. Cross-checked the server validator with the preview''s MCP fishhawk_validate on the same docs.'
+assertions:
+    expected: 0, 0, non-zero naming /workflows/<wf>/stages/<i>/target, non-zero, non-zero
+    observed_at_record: 'CLI exit codes: dev_preview 0, none 0, implement-stage 1 (''/workflows/wf/stages/0/target: ... valid only on an acceptance stage''), Dev-Preview 1 (pattern ^[a-z][a-z0-9_]{0,31}$ at /workflows/wf/stages/1/target/provisioner), {} 1 (''missing property provisioner''). The _teardown and _ready names exit 1, and no-target exits 0. The live server fishhawk_validate returns empty diagnostics for dev_preview and none, and diagnostics at the same paths for the implement-stage and _teardown cases.'
+    repro_handle: /tmp/fhacc/bin/fishhawk validate /tmp/fhacc/v/bad_impl.yaml; echo $?
+origin:
+    issue: 4659
+    pr: 5849
+    run_id: f16c881e-146f-40ac-8a39-312294b347a1
+    head_sha: abedcc121e12d8b9a9345d8ac9117d6c23b6c8ee
+    recorded_at: 2026-12-01T03:49:43Z

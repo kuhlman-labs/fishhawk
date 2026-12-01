@@ -24,3 +24,8 @@ retired:
       run_id: 6b7476bf-5ffe-48ee-86f6-5ebfdfd8a7a6
       pr: 5628
       retired_at: "2026-11-28T03:47:09Z"
+    - id: scenario:issue-3394/auto-preview-tool-description-names-teardown
+      reason: '#4659 (ADR-086 decision 4) removes the repo-specific built-in `scripts/dev preview` / `preview-down` default from auto_preview and rewrites the fishhawk_dispatch_stage auto_preview description tool-neutrally. This scenario asserts the old text names `scripts/dev preview-down`, a contract this change deliberately retires. Fable and both Sonnets flagged it.'
+      run_id: f16c881e-146f-40ac-8a39-312294b347a1
+      pr: 5849
+      retired_at: "2026-11-30T13:10:27Z"

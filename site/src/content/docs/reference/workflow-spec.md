@@ -239,6 +239,15 @@ One workflow stage. The `required: [id, type, executor]` list is enforced on the
 | `permissions` | `stage_permissions` | optional |  |  |
 | `concurrency` | `stage_concurrency` | optional |  |  |
 | `gate_container` | `gate_container` | optional |  | PER-STAGE gate container override (E51.3 / #2136): replaces the workflow-level `gate_container` for this stage's gate commands. Resolved by stage IDENTITY, so two stages of one type may declare different images. Under `extends`, a deriving stage that names a source (image, or dockerfile + context) REPLACES the base stage's source rather than blending with it. See docs/spec/workflow-v2.md § 'Gate container (gate_container)'. |
+| `target` | `stage_target` | optional |  |  |
+
+##### `stage_target`
+
+The acceptance target declaration (ADR-086 decision 4 / #3796). Valid ONLY on an acceptance stage: `fishhawk validate` and fishhawkd reject it on any other stage type with an error naming the stage's `target` key, and reject a workflow whose acceptance stages declare different targets. `provisioner` NAMES an operator-registered provisioner, resolved on the runner host from FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD / _TEARDOWN_CMD / _TIMEOUT_SECS / _READY_TIMEOUT_SECS (NAME uppercased); the reserved literal `none` declares an externally managed target (no provisioning; the target-identity gate still runs). Command text is never declared here and never repo-committed (#1953). A declaration takes precedence over the runner host's legacy FISHHAWK_ACCEPTANCE_PREVIEW_CMD; an absent `target` keeps that legacy behaviour. Under `extends` a deriving stage's `target` is taken WHOLE, never blended with the base stage's. The object is reserved to carry ADR-115's per-stage environment opt-in (#4019) as a future additive key. See docs/spec/workflow-v2.md § 'Acceptance target (target)'.
+
+| Field | Type | Required | Constraints | Description |
+|---|---|---|---|---|
+| `provisioner` | string | required | pattern: `^[a-z][a-z0-9_]{0,31}$` | The provisioner NAME (lowercase letter first, then lowercase letters, digits and underscores; at most 32 characters), or the reserved `none` for an externally managed target. A name ending in `_teardown` or `_ready` is rejected: its registry variables would alias another name's (`x_teardown`'s _CMD is `x`'s _TEARDOWN_CMD; `x_ready`'s _TIMEOUT_SECS is `x`'s _READY_TIMEOUT_SECS). |
 
 ##### `gate_container`
 
@@ -963,6 +972,7 @@ Shape deltas only — a field whose description changed but whose type, required
 | `/$defs/stage/properties/gate_container` | added | new at the newer major |
 | `/$defs/stage/properties/needs` | added | new at the newer major |
 | `/$defs/stage/properties/permissions` | added | new at the newer major |
+| `/$defs/stage/properties/target` | added | new at the newer major |
 | `/$defs/stage_concurrency` | added | new at the newer major |
 | `/$defs/stage_concurrency/properties/group` | added | new at the newer major |
 | `/$defs/stage_concurrency/properties/groups` | added | new at the newer major |
@@ -971,6 +981,8 @@ Shape deltas only — a field whose description changed but whose type, required
 | `/$defs/stage_permissions/properties/network` | added | new at the newer major |
 | `/$defs/stage_permissions/properties/shell` | added | new at the newer major |
 | `/$defs/stage_permissions/properties/write` | added | new at the newer major |
+| `/$defs/stage_target` | added | new at the newer major |
+| `/$defs/stage_target/properties/provisioner` | added | new at the newer major |
 | `/$defs/verdict_transfer` | added | new at the newer major |
 | `/$defs/verdict_transfer/properties/completeness_check` | added | new at the newer major |
 | `/$defs/verdict_transfer/properties/doc_check_inputs` | added | new at the newer major |
@@ -1094,6 +1106,7 @@ Shape deltas only — a field whose description changed but whose type, required
 | `/$defs/stage/properties/gate_container` | added | new at the newer major |
 | `/$defs/stage/properties/needs` | added | new at the newer major |
 | `/$defs/stage/properties/permissions` | added | new at the newer major |
+| `/$defs/stage/properties/target` | added | new at the newer major |
 | `/$defs/stage/properties/type` | changed | enum members differ |
 | `/$defs/stage_concurrency` | added | new at the newer major |
 | `/$defs/stage_concurrency/properties/group` | added | new at the newer major |
@@ -1105,6 +1118,8 @@ Shape deltas only — a field whose description changed but whose type, required
 | `/$defs/stage_permissions/properties/network` | added | new at the newer major |
 | `/$defs/stage_permissions/properties/shell` | added | new at the newer major |
 | `/$defs/stage_permissions/properties/write` | added | new at the newer major |
+| `/$defs/stage_target` | added | new at the newer major |
+| `/$defs/stage_target/properties/provisioner` | added | new at the newer major |
 | `/$defs/verdict_transfer` | added | new at the newer major |
 | `/$defs/verdict_transfer/properties/completeness_check` | added | new at the newer major |
 | `/$defs/verdict_transfer/properties/doc_check_inputs` | added | new at the newer major |

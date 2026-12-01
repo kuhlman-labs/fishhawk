@@ -8940,6 +8940,24 @@ components:
             (`GET /v0/stages/{stage_id}` and
             `GET /v0/runs/{run_id}/stages`).
           example: 2
+        acceptance_provisioner:
+          type: string
+          pattern: '^[a-z][a-z0-9_]{0,31}$'
+          description: |
+            Acceptance stages only (ADR-086 decision 4 / #3796): the
+            run's workflow-declared `target.provisioner` — the NAME of
+            the operator-registered provisioner the runner host resolves
+            from its `FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD`
+            registry, or `none` for an externally managed target. Never
+            command text. Resolved from the workflow's first acceptance
+            stage. Omitted on a non-acceptance stage, a run without a
+            `workflow_spec`, an unparseable spec, an acceptance stage
+            that declares no target, an older backend, and every
+            action-endpoint response that builds a Stage. Populated only
+            on the observability read paths
+            (`GET /v0/stages/{stage_id}` and
+            `GET /v0/runs/{run_id}/stages`).
+          example: dev_preview
         progress:
           oneOf:
             - type: "null"
@@ -29268,6 +29286,20 @@ paths:
                       stage type, and on an acceptance stage whose spec
                       declares no egress block — the proxy then admits only
                       model + backend hosts (fail-closed).
+                  acceptance_provisioner:
+                    type: string
+                    pattern: '^[a-z][a-z0-9_]{0,31}$'
+                    description: |
+                      The acceptance stage's declared `target.provisioner`
+                      (ADR-086 decision 4 / #3796), served ONLY on acceptance
+                      stages: the NAME of the operator-registered provisioner
+                      the runner resolves from its own
+                      `FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_*` registry, or
+                      `none` for an externally managed target. Never command
+                      text. Absent on every other stage type and on an
+                      acceptance stage whose spec declares no target — the
+                      runner then keeps its legacy
+                      `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` behaviour.
                   acceptance_criteria_ids:
                     type: array
                     items: { type: string }
@@ -30011,6 +30043,10 @@ paths:
                     type: array
                     items: { type: string }
                     description: The acceptance stage's FULL spec-declared egress target-host list (E31.4/#1532 grammar), served ONLY on acceptance stages (E31.7 / #1535) — the runner's ADR-050 egress-proxy allow-list input. Absent on every other stage type and on an acceptance stage whose spec declares no egress block.
+                  acceptance_provisioner:
+                    type: string
+                    pattern: '^[a-z][a-z0-9_]{0,31}$'
+                    description: The acceptance stage's declared `target.provisioner` (ADR-086 decision 4 / #3796), served ONLY on acceptance stages — a registered provisioner NAME the runner resolves from its `FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_*` registry, or `none` for an externally managed target; never command text. Absent on every other stage type and on an acceptance stage whose spec declares no target (the runner keeps its legacy `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` behaviour).
                   acceptance_criteria_ids:
                     type: array
                     items: { type: string }

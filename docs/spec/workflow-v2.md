@@ -74,6 +74,7 @@ Chains resolve transitively (`c` extends `b` extends `a`), and a deriving workfl
 | `reviewers` | taken **WHOLE** from exactly one rung — never blended |
 | `executor` | key-wise, **except** the branch rule below |
 | `gate_container` | key-wise, **except** the source rule: a deriving stage naming a source **replaces** the base stage's source — see [Gate container](#gate-container-gate_container) |
+| `target` | taken **WHOLE** from the deriving stage — never blended — see [Acceptance target](#acceptance-target-target) |
 
 **Arrays replace, they never concatenate.** This is a governance rule, not a convenience: a `reviewers.agents` or `approvals` list that accumulated entries by inheritance would give a stage an approver or a reviewer **its author did not write**. Declaring one agent reviewer where the base declared two resolves to exactly one — the deriving one.
 
@@ -470,6 +471,7 @@ stages:
     permissions: {...}        # optional; declared network/write/shell (declaration-only)
     concurrency: {...}        # optional; dispatch concurrency group or group set (host-dispatched agent stages)
     gate_container: {...}     # optional; the image this stage's gates run in (overrides the workflow's)
+    target: {...}             # optional; acceptance only: the registered provisioner that brings the target up
 ```
 
 Stage `id` is unique within the workflow and is what `inputs[].from_stage` and `needs` reference. `type` is the closed five-token enum below. `executor` names who runs the stage and is required on the **resolved** document — a stage may omit it and inherit one from a `defaults` block or an `extends` base.
@@ -542,6 +544,7 @@ General reading: an `acceptance` stage emits a **verdict** with evidence. It add
 - **Inputs:** may consume an earlier deploy stage's `deployment` artifact to validate a deployed environment — see [Post-deploy acceptance](#post-deploy-acceptance-acceptance-after-deploy).
 - **Constraints:** the pre-flight deploy kinds are not valid here.
 - **`egress`:** the egress allowance below. On an acceptance stage it is **enforced** today by the runner's default-deny proxy; the same block is declarable on any other agent stage as a declaration only (see [Permissions](#permissions-network--write--shell)).
+- **`target`:** acceptance-only — names the operator-registered provisioner that brings the acceptance target up, or `none` for an externally managed target (see [Acceptance target](#acceptance-target-target)).
 
 #### `egress.target_hosts`
 
@@ -564,6 +567,35 @@ The `egress` block (ADR-050; generalized E53.5 / #2228) declares the **target-in
 - On an **acceptance** stage these entries are the **single customer-controlled slot** of the acceptance agent's default-deny egress allow-list, and they are **enforced** today: the runner adds the model API endpoint and the Fishhawk backend itself (neither declarable here), the acceptance invocation is forced through the runner-embedded egress proxy, destinations outside the composed allow-list are refused `403`, hostname resolutions are DNS-pinned against rebinding, and a public hostname resolving into loopback or private space is refused outright.
 - On **any other** agent stage (v2 loosened the acceptance-only binding) an `egress` block — equivalently the `permissions.network` spelling below — is **declaration-only**: surfaced and audited but **not enforced until E51 (#2133)**. Below major 2 the block stays acceptance-stage-only.
 - The first acceptance-stage `target_hosts` entry is also rendered into the acceptance prompt's target-instance section in full URL form — a schemeless `host:port` gains an `http://` prefix. That prefix applies to the **prompt seam only**; the allow-list itself keeps the verbatim `host:port` grammar. A spec with no `egress` block renders an explicit not-declared line.
+
+#### Acceptance target (`target`)
+
+```yaml
+- id: acceptance
+  type: acceptance
+  executor:
+    agent: claude-code
+  egress:
+    target_hosts: [localhost:8090]
+  target:
+    provisioner: dev_preview      # a registered NAME, or `none`
+```
+
+The optional `target` block (ADR-086 decision 4 / #3796) declares **how the acceptance target is brought up** at the run's expected head, without putting any command text in the spec. Command text stays runner-deployment configuration and is never repo-committed or agent-editable (#1953); the spec carries only a name.
+
+- **`target.provisioner`** is required within the block. It is either a **name** matching `^[a-z][a-z0-9_]{0,31}$`, or the reserved literal **`none`**.
+- **A name** is resolved on the runner host from its own registry: `FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD` (required), `_TEARDOWN_CMD`, `_TIMEOUT_SECS` and `_READY_TIMEOUT_SECS`, with `<NAME>` the name uppercased (`dev_preview` → `FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD`). The hook contract is the legacy preview hook's: the command runs through `sh -c` in the dispatch working directory with `FISHHAWK_PREVIEW_SHA` and `FISHHAWK_PREVIEW_TARGET_HOST` set, and the registry variables never reach the acceptance agent. A declared name whose `_CMD` is unset on the runner host fails the stage before any agent spawns (`acceptance_provisioner_unregistered`, naming the missing variable), and the MCP dispatch surfaces refuse it the same way before spawning a runner.
+- **A name ending in `_teardown` or `_ready` is rejected** (schema and both validators): its registry variables would alias another name's — `x_teardown`'s `_CMD` is `x`'s `_TEARDOWN_CMD`, and `x_ready`'s `_TIMEOUT_SECS` is `x`'s `_READY_TIMEOUT_SECS`.
+- **`none`** declares an **externally managed** target: nothing is provisioned, and the target-identity gate still runs. That gate binds the verdict to the expected head only when the target's `/healthz` exposes `git_sha`; an unverifiable probe proceeds, as before. A declared `none` overrides the runner host's legacy `FISHHAWK_ACCEPTANCE_PREVIEW_CMD`.
+- **Precedence.** A declaration (a name or `none`) takes precedence over the runner host's legacy `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` / `_TEARDOWN_CMD`, which the runner then ignores with a logged note naming the variable, never its value. A stage **without** `target` keeps the legacy behaviour unchanged, so keeping the legacy pair set on a host is safe: it serves runs whose pinned spec predates the declaration.
+- **`auto_preview` and the host dispatcher.** Neither carries a built-in provisioning command. With no declaration and no legacy variable, `auto_preview` and the host dispatcher refuse the acceptance dispatch with `preview_unconfigured`, naming the declaration and the registration; declare `target: {provisioner: none}` for a target you manage yourself.
+- **Logging.** The runner records the resolved provisioner name and its source (`spec`, `legacy_env`, `none` or `unconfigured`), never the command. A registered hook that **fails** still has its own stdout/stderr tail recorded in the stage-failure or teardown-failure record, and that output may echo the command — so never put a secret inline in a registered command; use environment indirection.
+- **Acceptance-only.** `target` on any other stage type is rejected with an error naming that stage's `target` key. All acceptance stages of one workflow must declare the **same** `target` (an absent one included), because a run's provisioner is resolved from the workflow's **first** acceptance stage.
+- **Reuse.** Under `extends` a deriving stage's `target` is taken **whole**; a silent deriving stage inherits the base block. `target` is not a `defaults` key.
+- **Reserved.** The object is reserved to carry ADR-115's per-stage environment opt-in (#4019) as a future additive key; today any key other than `provisioner` is rejected.
+- **Trust.** A run's pinned spec can come from a caller-supplied inline spec or a working-tree checkout, not only the base branch. That is safe because the spec carries only a pattern-bounded name that resolves against commands the host operator registered: a hostile spec can choose among registered provisioners, choose `none` (still identity-gated as above), or name an unregistered one (which fails closed). On a shared host any run may select any registered provisioner; per-repository scoping is not provided.
+
+The declared name reaches the runner on the acceptance stage's prompt response and the MCP surfaces on the stage read, both as `acceptance_provisioner`.
 
 #### Post-deploy acceptance (acceptance after deploy)
 
@@ -1821,6 +1853,7 @@ The schema enforces structure. Layers above it enforce what JSON Schema cannot e
 - A stage producing `plan` declares `schema: standard_v1`.
 - A `deploy` stage uses `executor.delegate`; no other stage type may.
 - The `deployment` artifact and the three pre-flight constraint kinds are deploy-only; the `acceptance` artifact and the `egress` block are acceptance-only.
+- A stage's `target` is acceptance-only, its `provisioner` may not end in `_teardown` or `_ready`, and every acceptance stage of a workflow declares the same `target` (see [Acceptance target](#acceptance-target-target)).
 - A post-hoc diff constraint requires the `pull_request` artifact; `diff_coverage` and `agent_instruction_paths` additionally require stage type `implement`, and each `agent_instruction_paths.writable` entry must be a canonical, `..`-free agent-instruction path (see [`agent_instruction_paths`](#agent_instruction_paths)).
 - A `deployment` **input** is valid only on an `acceptance` stage, its `from_stage` must name a `deploy` stage whose `allowed_environments` does not include `production`, and the consuming stage must declare an egress allowance (see [Post-deploy acceptance](#post-deploy-acceptance-acceptance-after-deploy)).
 - `mode: auto` requires that class's own `when`; `min_severity` is `fixup`-only; an extension class may not be `auto`; a non-delegable backlog-grooming class (`ordering`, `dedup`, `scoping`, `milestone`) may not be `auto`.
@@ -1833,7 +1866,7 @@ The schema enforces structure. Layers above it enforce what JSON Schema cannot e
 - `merge_method` carries **no** rule here: the schema's closed enum is the whole check. Whether a forge can apply the declared method is decided at merge time, per run, never at admission (see [Merge method](#merge-method-merge_method)).
 - `verdict_transfer` carries **no** rule here, deliberately: an empty, incomplete or malformed declaration still validates, and the merge-candidate classifier refuses transfer for it instead (see [Verdict transfer](#verdict-transfer-verdict_transfer)), so a bad declaration never blocks a repository's unrelated runs.
 
-`fishhawk validate` (the CLI) validates in two tiers. It reports schema errors, the removed-form messages, the reuse-resolution rejections, the workflow/stage semantic sweeps (agent_version, reviewers.authority, applies_to, schedule, escalations, review_conventions, reviewer_personas), and — since E52.13 / #2323 — **stage-reference resolution**: duplicate stage ids, the `needs:` shorthand, and `inputs[].from_stage` referent/ordering, reported at the identical paths the backend uses. What remains backend-only is the stage-BINDING class: the ADR-038 type/executor/constraint bindings, the plan `schema: standard_v1` rule, the produces-artifact bindings (deployment / acceptance / grooming_report / upkeep_report / comms_report and the E52.7 post-hoc-constraint↔pull_request rule), the `agent_instruction_paths` implement-only and `writable`-entry rules (E80.12 / #3942), the post-deploy acceptance `deployment`-input bindings (E35.1 / #1598), and the `max_autonomy` no-op check that needs the autonomy resolver the CLI deliberately does not carry — these surface server-side at run creation.
+`fishhawk validate` (the CLI) validates in two tiers. It reports schema errors, the removed-form messages, the reuse-resolution rejections, the workflow/stage semantic sweeps (agent_version, reviewers.authority, applies_to, schedule, escalations, review_conventions, reviewer_personas, the acceptance `target` rules), and — since E52.13 / #2323 — **stage-reference resolution**: duplicate stage ids, the `needs:` shorthand, and `inputs[].from_stage` referent/ordering, reported at the identical paths the backend uses. What remains backend-only is the stage-BINDING class: the ADR-038 type/executor/constraint bindings, the plan `schema: standard_v1` rule, the produces-artifact bindings (deployment / acceptance / grooming_report / upkeep_report / comms_report and the E52.7 post-hoc-constraint↔pull_request rule), the `agent_instruction_paths` implement-only and `writable`-entry rules (E80.12 / #3942), the post-deploy acceptance `deployment`-input bindings (E35.1 / #1598), and the `max_autonomy` no-op check that needs the autonomy resolver the CLI deliberately does not carry — these surface server-side at run creation.
 
 ## Version routing
 

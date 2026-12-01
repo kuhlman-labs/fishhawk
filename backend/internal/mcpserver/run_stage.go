@@ -610,14 +610,13 @@ func (r *runResolver) runStage(ctx context.Context, req *mcp.CallToolRequest, in
 		// Verified / unverifiable / no-hosts / preview-cmd-set all proceed
 		// (checkAcceptanceTarget returns nil), preserving runner parity and the
 		// #1928 fail-open contract for the branches that remain fail-open.
-		// E68.43 (#3321): the preview cmd is resolved from the ENV ONLY here
-		// (autoPreview false) — fishhawk_run_stage carries no auto_preview flag,
-		// so this verb's PROCEED behaviour is byte-identical to today. What
-		// changes is the REFUSAL, which now carries the concrete bring-up
-		// command the renderer defaults.
-		previewCmd, previewSource := resolveAcceptancePreviewCmd(r.getenv, false)
+		// #4659 / #3796: the dispatched stage's declared provisioner (or the
+		// legacy variable) resolves the provisioning. autoPreview is false:
+		// fishhawk_run_stage carries no auto_preview flag, so an undeclared
+		// stage is probed rather than refused preview_unconfigured.
 		if refusal, gwarn := r.checkAcceptanceTarget(ctx, admission, acceptanceTargetOpts{
-			workingDir: workingDir, previewCmd: previewCmd, previewSource: previewSource,
+			workingDir:   workingDir,
+			provisioning: resolveAcceptanceProvisioning(r.getenv, resolvedStage.AcceptanceProvisioner),
 		}); refusal != nil {
 			stageState := ""
 			var stageWaitStatus *StageWaitStatus
@@ -1009,11 +1008,10 @@ func (r *runResolver) runStage(ctx context.Context, req *mcp.CallToolRequest, in
 		// E68.43 (#3321): the same display-only acceptance-preview fold
 		// getRunStatus applies, off the SAME recentAudit slice, so the
 		// post-stage snapshot and the status snapshot cannot diverge on whether
-		// the acceptance dispatch's preview precondition was named. autoPreview
-		// is false for the same reason it is in getRunStatus — this renders a
-		// snapshot, it does not dispatch.
-		previewCmd, _ := resolveAcceptancePreviewCmd(r.getenv, false)
-		foldAcceptancePreviewAdvisory(&runView.Run, previewCmd, latestReportedHeadSHA(recentAudit), nextActions)
+		// the acceptance dispatch's preview precondition was named. The
+		// provisioning resolves from the acceptance stage row's declared
+		// provisioner exactly as getRunStatus resolves it.
+		foldAcceptancePreviewAdvisory(&runView.Run, resolveAcceptanceProvisioning(r.getenv, acceptanceProvisionerOf(postStages)), latestReportedHeadSHA(recentAudit), nextActions)
 	}
 
 	out := RunStageOutput{
