@@ -26,6 +26,12 @@ import (
 // entry, landing reservation or merge dispatch owns the base of.
 const mergeCodeQueueOwnsBase = "merge_queue_owns_base"
 
+// mergeCodeOccupancyUncertain is the 409 for a claim the run's own UNCERTAIN
+// occupancy refuses (mergequeue.ErrOccupancyBaseMismatch): an earlier
+// dispatch of this run has an unknown outcome on another base (or the claim
+// is base-less), and that occupancy never moves.
+const mergeCodeOccupancyUncertain = "merge_occupancy_uncertain"
+
 // mergeBaseEndSourceInlineMerge is the merge_base_occupancy_ended source of an
 // inline merge_run ending: a synchronous pinned merge, or an observed merge.
 const mergeBaseEndSourceInlineMerge = "merge_run"
@@ -212,12 +218,42 @@ func (s *Server) inlineBaseClaim(ctx context.Context, runRow *run.Run, gate merg
 func (s *Server) writeInlineBackstopRefusal(w http.ResponseWriter, r *http.Request, runID uuid.UUID, prURL string,
 	verdictSequence int64, owned *mergequeue.BaseOwnedError) {
 	extra := map[string]any{"backstop": true, "retryable": true, "verdict_sequence": verdictSequence}
+	next := "Re-invoke the merge: it then joins the line behind that run."
 	if owned.Snapshot.BaseRef == "" {
 		extra["base_unknown"] = true
+		next = "The merge-candidate gate could not resolve this pull request's base, so a re-invoke does not join a line: it is refused while any base of " +
+			owned.Snapshot.Repo + " is owned. Re-invoke once fishhawk_get_merge_queue shows the line empty."
 	}
 	s.writeMergeQueueOwnsBase(w, r, runID, prURL, owned.Snapshot,
-		"another run took this pull request's base between the ownership pre-check and the merge-dispatch claim (ADR-152 D1 backstop), so nothing was claimed and nothing was written to the forge. Re-invoke the merge: it then joins the line behind that run.",
+		"another run took this pull request's base between the ownership pre-check and the merge-dispatch claim (ADR-152 D1 backstop), so nothing was claimed and nothing was written to the forge. "+next,
 		extra)
+}
+
+// writeOccupancyBaseMismatch renders 409 merge_occupancy_uncertain: the
+// claim was refused (nothing claimed, nothing written to the forge) because
+// the run's own uncertain occupancy stands on another base. A re-invoke is
+// refused the same way until the run's pull request is observed merged or
+// closed, so it is NOT retryable; the message names the occupied base and
+// the remedy. The base is the caller's own run's, so nothing is withheld.
+func (s *Server) writeOccupancyBaseMismatch(w http.ResponseWriter, r *http.Request, runID uuid.UUID, prURL string,
+	verdictSequence int64, err error) {
+	d := map[string]any{"run_id": runID.String(), "pr_url": prURL, "verdict_sequence": verdictSequence,
+		"retryable": false, "next_step": "fishhawk_get_run_status"}
+	at := "a base the server could not read back"
+	var mm *mergequeue.OccupancyBaseMismatchError
+	if errors.As(err, &mm) {
+		if mm.Occupied != nil {
+			d["occupied_repo"], d["occupied_base_ref"] = mm.Occupied.Repo, mm.Occupied.BaseRef
+			at = mm.Occupied.Repo + " " + mm.Occupied.BaseRef
+		}
+		d["claim_base_ref"] = mm.ClaimBaseRef
+	}
+	s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn, "merge: the run's uncertain base occupancy refused the claim; nothing dispatched",
+		slog.String("run_id", runID.String()), slog.String("error", err.Error()))
+	s.writeError(w, r, http.StatusConflict, mergeCodeOccupancyUncertain,
+		"an earlier merge dispatch of this run has an UNCERTAIN outcome, so the run's base occupancy stands on "+at+
+			" (ADR-152 D2) and never moves to another base, so this merge was not claimed and nothing was written to the forge. A re-invoke is refused the same way: the occupancy ends only when the run's pull request is observed merged or closed (the webhook or the pump self-heal). Merge or close the pull request, or point it back at "+at+", then re-invoke.",
+		d)
 }
 
 // releaseInlineClaimAfterRefusal releases the claim an inline merge_run took

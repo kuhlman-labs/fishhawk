@@ -417,8 +417,11 @@ func TestBaseOwnClaimAt_UncertainOccupancyNeverMoves(t *testing.T) {
 			f.exec(`DELETE FROM merge_dispatch_claims WHERE run_id = $1`, me) // the operator re-arm
 			req := mk(f, me)
 			req.RequireBaseFree = false
-			if _, err := f.store.ClaimMergeDispatchAt(ctx, req); !errors.Is(err, ErrOccupancyBaseMismatch) {
-				t.Fatalf("ClaimMergeDispatchAt = %v, want ErrOccupancyBaseMismatch", err)
+			_, err := f.store.ClaimMergeDispatchAt(ctx, req)
+			var mm *OccupancyBaseMismatchError
+			if !errors.Is(err, ErrOccupancyBaseMismatch) || !errors.As(err, &mm) || mm.Occupied == nil ||
+				mm.Occupied.Repo != testRepo || mm.Occupied.BaseRef != "main" || mm.ClaimBaseRef != req.BaseRef {
+				t.Fatalf("ClaimMergeDispatchAt = %v (%+v), want *OccupancyBaseMismatchError naming the occupancy on main", err, mm)
 			}
 			o := f.baseOwnOccupancy(me)
 			if n := f.baseOwnCount("merge_dispatch_claims", me); n != 0 || o == nil || o.Repo != testRepo || o.BaseRef != "main" || o.UncertainAt == nil {

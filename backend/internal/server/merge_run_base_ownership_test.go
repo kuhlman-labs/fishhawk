@@ -7,11 +7,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/uuid"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/pglock"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
@@ -125,6 +128,41 @@ func TestBaseOwnMergeRun_HeldEnqueues(t *testing.T) {
 	w.baseOwnRequireNothingMerged(m, a)
 }
 
+// T4b yielded half (1877ee17): behind another run's held entry that is
+// YIELDED (no live holder) the level run is queued too (no inline merge),
+// then admitted past the yielded entry and merged by the queue. CF: the snapshot's held leg excluding yielded entries
+// (store_ownership.go otherEntriesTx) → A merges inline, RED.
+func TestBaseOwnMergeRun_HeldAndYieldedEnqueues(t *testing.T) {
+	w, m := newMQEWorld(t)
+	b := w.verified("b", "hb")
+	w.intentEntry(b, "hb", mergequeue.PhaseVerifying)
+	eb := w.active(b)
+	if _, err := w.store.Unadmit(context.Background(), eb.ID, eb.AdmissionEpoch); err != nil {
+		t.Fatalf("unadmit: %v", err)
+	}
+	// B yielded on a red required check, so no re-probe clears it here.
+	w.exec(`UPDATE runs SET required_checks_snapshot = '{"contexts":["ci"]}' WHERE id = $1`, b.id)
+	w.gh.set(func() {
+		w.gh.checks["hb"] = `[{"id":1,"name":"ci","status":"completed","conclusion":"failure","started_at":"2026-01-01T00:00:00Z","completed_at":"2026-01-01T00:01:00Z","check_suite":{"id":1},"app":{"slug":"github-actions"}}]`
+	})
+	w.exec(`UPDATE merge_candidate_queue_entries SET yield_reason = $2, yielded_at = clock_timestamp() WHERE id = $1`, eb.ID, mergeQueueYieldMergeChecksRed)
+	a := w.verified("a", "ha")
+	resp := w.mergeRun(a)
+	if resp.Code != http.StatusAccepted || baseOwnBody(t, resp)["base_owned"] != true {
+		t.Fatalf("merge = %d %s, want 202 base_owned behind the yielded entry", resp.Code, resp.Body.String())
+	}
+	if m.inlineCalls() != 0 {
+		t.Fatalf("inline merges = %d, want 0 (queued, not merged inline)", m.inlineCalls())
+	}
+	w.srv.bgMergeQueuePump.Wait() // the enqueue's detached pump admits A past B's marked entry
+	if e := w.storeEntry(a); e.State != mergequeue.StateMerged || w.mqrCount("ha") != 1 {
+		t.Fatalf("A = %s with %d queue merges, want admitted past B's yielded entry and merged by the queue", e.State, w.mqrCount("ha"))
+	}
+	if e := w.active(b); e.State != mergequeue.StateHeld || e.YieldedAt == nil {
+		t.Fatalf("B = %s yielded=%v, want still held and marked", e.State, e.YieldedAt)
+	}
+}
+
 // T4c: a free base merges inline (200) and the synchronous pinned merge ends
 // the occupancy in-lock. CF: the success end removed → the occupancy
 // stands, RED.
@@ -171,7 +209,10 @@ func TestBaseOwnMergeRun_OccupancyOnlyEnqueues(t *testing.T) {
 }
 
 // T4e (Q6): a run is never owned by its own live entry, so a level
-// merge_run on it behaves as today (merges inline).
+// merge_run on it behaves as today (merges inline), even with another run's
+// held entry behind it on the base (52bf3e16). CF: the OwnLive guard in
+// OwnershipSnapshot.Owned removed → B's held entry owns the base and A is
+// queued (202), RED.
 func TestBaseOwnMergeRun_OwnLiveEntryAsToday(t *testing.T) {
 	w, m := newMQEWorld(t)
 	a := w.verified("a", "ha")
@@ -182,6 +223,13 @@ func TestBaseOwnMergeRun_OwnLiveEntryAsToday(t *testing.T) {
 	}
 	if adm, err := w.store.AdmitNext(ctx, res.Entry.Base()); err != nil || !adm.Admitted {
 		t.Fatalf("admit: %+v %v", adm, err)
+	}
+	b := w.verified("b", "hb")
+	if _, err := w.store.Enqueue(ctx, mergequeue.EnqueueRequest{RunID: b.id, BaseRef: mcqBase, HeadSHA: "hb"}); err != nil {
+		t.Fatalf("enqueue B behind A: %v", err)
+	}
+	if e := w.active(b); e.State != mergequeue.StateHeld {
+		t.Fatalf("B = %s, want held behind A's live entry", e.State)
 	}
 	resp := w.mergeRun(a)
 	if resp.Code != http.StatusOK || m.inlineCalls() != 1 {
@@ -260,12 +308,15 @@ func TestBaseOwnMergeRun_DetailsFollowReadAudit(t *testing.T) {
 
 // T4i: run B is enqueued and admitted between A's pre-check and A's claim:
 // the base-bound claim refuses 409 merge_queue_owns_base backstop, nothing is
-// claimed or occupied and the forge is never called. CF: RequireBaseFree
-// false in inlineBaseClaim → A merges inline, RED.
+// claimed or occupied and the forge is never called: no merge and no
+// fishhawk_audit_complete check run (7007ca46). CF: RequireBaseFree false in
+// inlineBaseClaim → A merges inline, RED. CF: the republish moved back above
+// claimInlineMergeDispatch → one check run posted on the 409, RED.
 func TestBaseOwnMergeRun_BackstopRefusesWithNoForgeWrite(t *testing.T) {
 	w, m := newMQEWorld(t)
 	b := w.verified("b", "hb")
 	a := w.verified("a", "ha")
+	gh := w.nmrWirePublisher()
 	testHookInlineAfterBasePreCheck = func(id uuid.UUID) {
 		if id == a.id {
 			w.intentEntry(b, "hb", mergequeue.PhaseVerifying)
@@ -287,6 +338,9 @@ func TestBaseOwnMergeRun_BackstopRefusesWithNoForgeWrite(t *testing.T) {
 	}
 	if m.inlineCalls() != 0 || len(w.merger.calls()) != 0 {
 		t.Fatalf("forge merges: inline %d pinned %v, want none", m.inlineCalls(), w.merger.calls())
+	}
+	if calls := gh.calls(); len(calls) != 0 {
+		t.Fatalf("fishhawk_audit_complete check runs posted = %d, want 0 (the republish follows the claim): %+v", len(calls), calls)
 	}
 }
 
@@ -371,5 +425,465 @@ func TestBaseOwnInlinePreCheckBase(t *testing.T) {
 		if base != c.base || applies != c.applies {
 			t.Fatalf("%s: (%q, %v), want (%q, %v)", c.name, base, applies, c.base, c.applies)
 		}
+	}
+}
+
+// baseOwnSeedReservation seeds another run's unresolved landing reservation
+// on mcqBase's train. The reserving entry sits on another base, so the
+// reservation is the ONLY leg standing on mcqBase.
+func (w *mqmWorld) baseOwnSeedReservation(owner *mcqRun) {
+	w.t.Helper()
+	ctx := context.Background()
+	var train, entry, cand uuid.UUID
+	if err := w.pool.QueryRow(ctx, `INSERT INTO merge_queue_trains (account_id, repo, base_ref)
+SELECT account_id, repo, $2 FROM runs WHERE id = $1 RETURNING id`, owner.id, mcqBase).Scan(&train); err != nil {
+		w.t.Fatalf("seed train: %v", err)
+	}
+	if err := w.pool.QueryRow(ctx, `INSERT INTO merge_candidate_queue_entries (id, run_id, repo, base_ref, state, enqueued_at, anchored_head_sha)
+SELECT gen_random_uuid(), id, repo, 'side', 'held', clock_timestamp(), 'hr' FROM runs WHERE id = $1 RETURNING id`, owner.id).Scan(&entry); err != nil {
+		w.t.Fatalf("seed side entry: %v", err)
+	}
+	if err := w.pool.QueryRow(ctx, `INSERT INTO merge_queue_candidates
+  (account_id, train_id, entry_id, run_id, position, train_revision, admission_epoch, predecessor_candidate_id,
+   predecessor_sha, predecessor_tree_sha, head_sha, candidate_sha, candidate_tree_sha, verify_config, state)
+SELECT r.account_id, $1, e.id, e.run_id, 1, 0, e.admission_epoch, NULL, 'pred', 'pred-tree', e.anchored_head_sha,
+  'c-' || e.id, 't-' || e.id, 'scripts/test verify', 'passed'
+FROM merge_candidate_queue_entries e JOIN runs r ON r.id = e.run_id WHERE e.id = $2 RETURNING id`, train, entry).Scan(&cand); err != nil {
+		w.t.Fatalf("seed candidate: %v", err)
+	}
+	w.exec(`INSERT INTO merge_queue_landing_reservations (account_id, train_id, candidate_id, entry_id, run_id, head_sha, candidate_sha, train_revision)
+SELECT r.account_id, $1, $2, $3, $4, 'hr', 'c', 0 FROM runs r WHERE r.id = $4`, train, cand, entry, owner.id)
+}
+
+// T4d reservation leg (1877ee17): another run's unresolved landing
+// reservation on the base (no entry, no occupancy there) owns it: the level
+// run is queued 202 base_owned with the reservation reason, nothing merged.
+// CF: Owned() ignoring OtherReservations → A merges inline, RED.
+func TestBaseOwnMergeRun_ReservationEnqueues(t *testing.T) {
+	w, m := newMQEWorld(t)
+	c := w.verified("c", "hc")
+	w.baseOwnSeedReservation(c)
+	a := w.verified("a", "ha")
+	resp := w.mergeRun(a)
+	body := baseOwnBody(t, resp)
+	if resp.Code != http.StatusAccepted || body["base_owned"] != true {
+		t.Fatalf("merge = %d %s, want 202 base_owned", resp.Code, resp.Body.String())
+	}
+	if msg, _ := body["message"].(string); !strings.Contains(msg, "until an unresolved landing reservation on the base resolves") {
+		t.Fatalf("message = %q, want the reservation reason", msg)
+	}
+	w.baseOwnRequireNothingMerged(m, a)
+}
+
+// T4e (1877ee17, ADR-112 R6 inline leg under the new order): a GitLab run
+// with a declared approval gate is ungated (its base unresolved), so the
+// pre-check reads every base of the repository before the fold. On a free
+// repository the fold still refuses 409 forge_approval_required
+// provider_unsupported; with another run owning a base it is refused 409
+// merge_queue_owns_base (here the fake forge still resolves its base, so
+// the plain form: undeterminable eligibility). Neither records, queues nor
+// merges anything. CF: the pre-check's free result skipping the fold
+// (inlineForgeApproval bypassed) → the free row merges, RED.
+func TestBaseOwnMergeRun_ProviderUnsupportedStaysRefused(t *testing.T) {
+	gitlab := func(w *mqmWorld, name string) *mcqRun {
+		r := w.faeInline(name, faeGateSpecYAML)
+		w.forgeReviews(r, []string{"carol"}, mqmReview(1, "carol", "APPROVED", "h1"))
+		w.exec(`UPDATE runs SET installation_ref = 'gitlab:5' WHERE id = $1`, r.id)
+		return r
+	}
+	t.Run("free repository: the fold refuses", func(t *testing.T) {
+		w, m := newMQEWorld(t)
+		r := gitlab(w, "gl")
+		resp := w.mergeRun(r)
+		if resp.Code != http.StatusConflict {
+			t.Fatalf("merge = %d %s, want 409", resp.Code, resp.Body.String())
+		}
+		if d := faeRefusal(t, resp.Body.Bytes()); d["fold"] != forgeApprovalProviderUnsupported {
+			t.Fatalf("details = %v, want fold provider_unsupported", d)
+		}
+		w.requireNothingRecorded(r, m)
+	})
+	t.Run("owned base: refused, never queued", func(t *testing.T) {
+		w, m := newMQEWorld(t)
+		b := w.verified("b", "hb")
+		w.intentEntry(b, "hb", mergequeue.PhaseVerifying)
+		r := gitlab(w, "gl")
+		resp := w.mergeRun(r)
+		if resp.Code != http.StatusConflict || mqeCode(t, resp.Body.Bytes()) != mergeCodeQueueOwnsBase {
+			t.Fatalf("merge = %d %s, want 409 merge_queue_owns_base", resp.Code, resp.Body.String())
+		}
+		w.requireNothingRecorded(r, m)
+		if n := len(w.rows(r, CategoryMergeQueueEntered)); n != 0 {
+			t.Fatalf("merge_queue_entered rows = %d, want 0", n)
+		}
+		if _, found, err := w.store.ActiveForRun(context.Background(), r.id); err != nil || found {
+			t.Fatalf("entry found=%v err=%v, want none", found, err)
+		}
+	})
+}
+
+// baseOwnFailEntryReadStore fails ActiveForRun once the pre-check has read
+// ownership: the owned-base enqueue's entry read (recordMergeQueueIntent).
+type baseOwnFailEntryReadStore struct {
+	*mergequeue.PostgresStore
+	armed *atomic.Bool
+}
+
+func (s baseOwnFailEntryReadStore) BaseOwnership(ctx context.Context, req mergequeue.OwnershipRequest) (mergequeue.OwnershipSnapshot, error) {
+	snap, err := s.PostgresStore.BaseOwnership(ctx, req)
+	s.armed.Store(true)
+	return snap, err
+}
+
+func (s baseOwnFailEntryReadStore) ActiveForRun(ctx context.Context, runID uuid.UUID) (mergequeue.Status, bool, error) {
+	if s.armed.Load() {
+		return mergequeue.Status{}, false, errors.New("injected entry read failure")
+	}
+	return s.PostgresStore.ActiveForRun(ctx, runID)
+}
+
+// T4f (e236ef0f): enqueueOnOwnedBase's ineligible arms and its 503 arm,
+// each behind another run's live entry.
+func TestBaseOwnMergeRun_OwnedBaseIneligibleArms(t *testing.T) {
+	// (a) An approval-only ineligibility enqueues YIELDED (res.marked) and
+	// re-probes it detached (the fold's review snapshot is read). CF: the
+	// detached re-probe call removed → no snapshot read, RED.
+	t.Run("approval-only ineligibility enqueues yielded and re-probes", func(t *testing.T) {
+		w, m := newMQEWorld(t)
+		b := w.verified("b", "hb")
+		w.intentEntry(b, "hb", mergequeue.PhaseVerifying)
+		a := w.seed("a", "ha", []byte(mqeSpecYAML))
+		w.mqeRebased(a, "pre-ha", "ha", "ha", false)
+		w.mqePassed(a, "ha")
+		before := w.gh.snapshotCalls()
+		resp := w.mergeRun(a)
+		w.srv.bgMergeQueuePump.Wait()
+		body := baseOwnBody(t, resp)
+		if msg, _ := body["message"].(string); resp.Code != http.StatusAccepted || body["base_owned"] != true || !strings.Contains(msg, "YIELDED") {
+			t.Fatalf("merge = %d %s, want 202 base_owned naming the yield", resp.Code, resp.Body.String())
+		}
+		e := w.active(a)
+		if e.State != mergequeue.StateHeld || e.YieldedAt == nil || e.YieldReason != mergeCandidateQueueReasonForgeApprovalAbsent || e.MergeIntentAt == nil {
+			t.Fatalf("entry = %s yielded=%v reason=%q intent=%v, want held, yielded forge_approval_absent, with intent", e.State, e.YieldedAt, e.YieldReason, e.MergeIntentAt)
+		}
+		entered := w.rows(a, CategoryMergeQueueEntered)
+		if len(entered) != 1 || w.payload(entered[0])["yielded"] != true {
+			t.Fatalf("merge_queue_entered rows = %d, want one yielded", len(entered))
+		}
+		if y := w.rows(a, CategoryMergeQueueYielded); len(y) == 0 || w.payload(y[0])["site"] != mergeQueueYieldSiteMergeRun {
+			t.Fatalf("merge_queue_yielded rows = %d, want one at site merge_run", len(y))
+		}
+		// B (the live holder) may merge in the detached pump; A must not.
+		w.requireNothingRecorded(a, m)
+		if n := w.mqrCount("ha"); n != 0 {
+			t.Fatalf("A pinned merges = %d, want 0", n)
+		}
+		if got := w.gh.snapshotCalls(); got <= before {
+			t.Fatalf("review snapshot reads = %d (was %d), want the detached re-probe's fold read", got, before)
+		}
+	})
+	// (b) Any other ineligibility answers 409 merge_queue_owns_base with
+	// merge_queue_ineligible and records NOTHING. CF: the ineligibility
+	// check skipped (treated eligible) → the run is enqueued 202, RED.
+	t.Run("other ineligibility refuses and records nothing", func(t *testing.T) {
+		w, m := newMQEWorld(t)
+		b := w.verified("b", "hb")
+		w.intentEntry(b, "hb", mergequeue.PhaseVerifying)
+		a := w.verified("a", "ha")
+		w.exec(`UPDATE runs SET required_checks_snapshot = '{"contexts":["build"]}' WHERE id = $1`, a.id)
+		resp := w.mergeRun(a)
+		_, _, d := mqeErrorDetails(t, resp.Body.Bytes())
+		inelig, _ := d["merge_queue_ineligible"].([]any)
+		if resp.Code != http.StatusConflict || mqeCode(t, resp.Body.Bytes()) != mergeCodeQueueOwnsBase || len(inelig) == 0 || inelig[0] != mergeQueueReasonChecksNotGreen {
+			t.Fatalf("merge = %d %s, want 409 merge_queue_owns_base with merge_queue_ineligible [checks_not_green]", resp.Code, resp.Body.String())
+		}
+		for _, c := range []string{CategoryMergeQueueEntered, CategoryMergeOverlapOverridden, CategoryMergeQueueYielded} {
+			if n := len(w.rows(a, c)); n != 0 {
+				t.Fatalf("%s rows = %d, want 0", c, n)
+			}
+		}
+		if _, found, err := w.store.ActiveForRun(context.Background(), a.id); err != nil || found {
+			t.Fatalf("entry found=%v err=%v, want none", found, err)
+		}
+		w.baseOwnRequireNothingMerged(m, a)
+	})
+	// (c) The entry cannot be read under the lock: 503 merge_queue_unreadable
+	// naming that the run was NOT queued, nothing recorded. CF: the
+	// `!handled` 503 write removed → no error body, RED.
+	t.Run("unreadable entry answers 503 and records nothing", func(t *testing.T) {
+		w, m := newMQEWorld(t)
+		b := w.verified("b", "hb")
+		w.intentEntry(b, "hb", mergequeue.PhaseVerifying)
+		a := w.verified("a", "ha")
+		w.srv.cfg.MergeQueue = baseOwnFailEntryReadStore{PostgresStore: w.store, armed: &atomic.Bool{}}
+		resp := w.mergeRun(a)
+		_, msg, d := mqeErrorDetails(t, resp.Body.Bytes())
+		if resp.Code != http.StatusServiceUnavailable || mqeCode(t, resp.Body.Bytes()) != "merge_queue_unreadable" || d["retryable"] != true ||
+			!strings.Contains(msg, "was NOT queued") {
+			t.Fatalf("merge = %d %s, want 503 merge_queue_unreadable naming the unqueued run", resp.Code, resp.Body.String())
+		}
+		if n := len(w.rows(a, CategoryMergeQueueEntered)); n != 0 {
+			t.Fatalf("merge_queue_entered rows = %d, want 0", n)
+		}
+		w.srv.cfg.MergeQueue = w.store
+		if _, found, err := w.store.ActiveForRun(context.Background(), a.id); err != nil || found {
+			t.Fatalf("entry found=%v err=%v, want none", found, err)
+		}
+		w.baseOwnRequireNothingMerged(m, a)
+	})
+}
+
+// 860c5e25: the inline handler binds its claim to the gate's base. An
+// uncertain pinned dispatch observes, from inside the merge call, A's
+// occupancy on mcqBase; afterwards it stands uncertain there and another
+// run's entry is not admitted. CF: inlineBaseClaim's BaseRef emptied → no
+// occupancy is written, RED.
+func TestBaseOwnMergeRun_InlineClaimOccupiesGateBase(t *testing.T) {
+	w, m := newMQEWorld(t)
+	a := w.verified("a", "ha")
+	var mu sync.Mutex
+	var seen []string
+	m.inlineHook = func(context.Context) error {
+		var base string
+		err := w.pool.QueryRow(context.Background(), `SELECT base_ref FROM merge_base_occupancies WHERE run_id = $1`, a.id).Scan(&base)
+		mu.Lock()
+		seen = append(seen, base+"|"+map[bool]string{true: "ok", false: "none"}[err == nil])
+		mu.Unlock()
+		return errors.New("github: 502 bad gateway")
+	}
+	w.mergeRun(a)
+	mu.Lock()
+	got := strings.Join(seen, ",")
+	mu.Unlock()
+	if got != mcqBase+"|ok" {
+		t.Fatalf("occupancy seen inside the merge call = %q, want %s|ok", got, mcqBase)
+	}
+	if st, _ := w.claim(a); st != string(mergequeue.DispatchFailed) {
+		t.Fatalf("claim = %q, want dispatch_failed (uncertain)", st)
+	}
+	var base string
+	if err := w.pool.QueryRow(context.Background(), `SELECT base_ref FROM merge_base_occupancies WHERE run_id = $1 AND uncertain_at IS NOT NULL`, a.id).Scan(&base); err != nil || base != mcqBase {
+		t.Fatalf("uncertain occupancy base = %q err=%v, want %s", base, err, mcqBase)
+	}
+	b := w.verified("b", "hb")
+	anchor := w.mqeIntent(b, "hb")
+	if _, err := w.store.Enqueue(context.Background(), mergequeue.EnqueueRequest{RunID: b.id, BaseRef: mcqBase, HeadSHA: "hb",
+		MergeIntent: true, IntentSequence: anchor.Sequence}); err != nil {
+		t.Fatalf("enqueue B: %v", err)
+	}
+	w.pumpBase(b)
+	if e := w.active(b); e.State != mergequeue.StateHeld {
+		t.Fatalf("B = %s while A's uncertain inline dispatch occupies the base, want held", e.State)
+	}
+}
+
+// baseOwnCtxStore records, for every pump admission, whether its context
+// still carries a merge-intent lock's nesting marker.
+type baseOwnCtxStore struct {
+	*mergequeue.PostgresStore
+	mu     sync.Mutex
+	inLock []bool
+}
+
+func (s *baseOwnCtxStore) AdmitNext(ctx context.Context, base mergequeue.Base) (mergequeue.Admission, error) {
+	s.mu.Lock()
+	s.inLock = append(s.inLock, pglock.InLock(ctx))
+	s.mu.Unlock()
+	return s.PostgresStore.AdmitNext(ctx, base)
+}
+
+// 236478e4: A's pinned inline dispatch gets a typed refusal while B waits on
+// the base; the release ends A's first-dispatch occupancy, and the ender's
+// detached pump, started from pglock.Detach, admits B on a context free of
+// the lock's nesting marker. CF: context.WithoutCancel instead of
+// pglock.Detach in endMergeBaseOccupancy → the pump's admission runs on a
+// marked context, RED.
+func TestBaseOwnMergeRun_TypedReleasePumpAdmitsWaitingRun(t *testing.T) {
+	w, m := newMQEWorld(t)
+	a := w.verified("a", "ha")
+	b := w.verified("b", "hb")
+	cs := &baseOwnCtxStore{PostgresStore: w.store}
+	w.srv.cfg.MergeQueue = cs
+	m.inlineHook = func(context.Context) error {
+		// B joins the line while A's dispatch is in flight; A occupies.
+		anchor := w.mqeIntent(b, "hb")
+		if _, err := w.store.Enqueue(context.Background(), mergequeue.EnqueueRequest{RunID: b.id, BaseRef: mcqBase, HeadSHA: "hb",
+			MergeIntent: true, IntentSequence: anchor.Sequence}); err != nil {
+			t.Errorf("enqueue B: %v", err)
+		}
+		return errBaseOwnTypedRefusal
+	}
+	w.mergeRun(a)
+	w.srv.bgMergeQueuePump.Wait()
+	if found, _ := w.baseOwnOcc(a); found {
+		t.Fatal("A's first-dispatch occupancy stands after a typed refusal")
+	}
+	if e := w.storeEntry(b); e.State == mergequeue.StateHeld {
+		t.Fatalf("B = %s, want admitted by the ender's pump", e.State)
+	}
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	if len(cs.inLock) == 0 {
+		t.Fatal("no pump admission ran")
+	}
+	for i, marked := range cs.inLock {
+		if marked {
+			t.Fatalf("admission %d ran on a context carrying the merge-intent lock's marker (%v)", i, cs.inLock)
+		}
+	}
+}
+
+// a868d0d2 / 39a5f346 (inline caller): A's own UNCERTAIN occupancy stands on
+// another base (an uncertain dispatch, the operator re-arm, then the PR
+// retargeted), so the base-bound claim is refused: 409
+// merge_occupancy_uncertain, NOT retryable, naming the occupied base; no
+// claim, no forge call, the occupancy unmoved. CF: the
+// ErrOccupancyBaseMismatch arm in claimInlineMergeDispatch dropped → 503
+// merge_dispatch_unclaimed retryable, RED.
+func TestBaseOwnMergeRun_OccupancyMismatch409(t *testing.T) {
+	w, m := newMQEWorld(t)
+	a := w.verified("a", "ha")
+	w.exec(`INSERT INTO merge_base_occupancies (run_id, account_id, repo, base_ref, path, head_sha, claimed_at, uncertain_at)
+SELECT id, account_id, repo, 'release', 'inline', 'h0', clock_timestamp(), clock_timestamp() FROM runs WHERE id = $1`, a.id)
+	resp := w.mergeRun(a)
+	_, msg, d := mqeErrorDetails(t, resp.Body.Bytes())
+	if resp.Code != http.StatusConflict || mqeCode(t, resp.Body.Bytes()) != mergeCodeOccupancyUncertain || d["retryable"] != false ||
+		d["occupied_base_ref"] != "release" || d["claim_base_ref"] != mcqBase || !strings.Contains(msg, "release") {
+		t.Fatalf("merge = %d %s, want 409 merge_occupancy_uncertain naming release, not retryable", resp.Code, resp.Body.String())
+	}
+	if st, _ := w.claim(a); st != "" {
+		t.Fatalf("claim = %q, want none (rolled back)", st)
+	}
+	if m.inlineCalls() != 0 || len(w.merger.calls()) != 0 {
+		t.Fatalf("forge merges: inline %d pinned %v, want none", m.inlineCalls(), w.merger.calls())
+	}
+	var base string
+	if err := w.pool.QueryRow(context.Background(), `SELECT base_ref FROM merge_base_occupancies WHERE run_id = $1 AND uncertain_at IS NOT NULL`, a.id).Scan(&base); err != nil || base != "release" {
+		t.Fatalf("occupancy base = %q err=%v, want it unmoved on release", base, err)
+	}
+}
+
+// T4l (920396e6, criterion race-never-merges-during-live-pass): an enqueue
+// and admission of another run racing a handler-level inline merge never
+// lets the inline merge call run while another run's entry is live on the
+// base. The merger asserts that invariant from inside the forge call.
+func TestBaseOwnRace_EnqueueVersusInline(t *testing.T) {
+	liveOthers := func(w *mqmWorld, self uuid.UUID) int {
+		var n int
+		if err := w.pool.QueryRow(context.Background(), `SELECT count(*) FROM merge_candidate_queue_entries
+WHERE base_ref = $1 AND state = 'live' AND run_id <> $2`, mcqBase, self).Scan(&n); err != nil {
+			return -1
+		}
+		return n
+	}
+	enqueueAndPump := func(w *mqmWorld, b *mcqRun) error {
+		anchor := w.mqeIntent(b, "hb")
+		if _, err := w.store.Enqueue(context.Background(), mergequeue.EnqueueRequest{RunID: b.id, BaseRef: mcqBase, HeadSHA: "hb",
+			MergeIntent: true, IntentSequence: anchor.Sequence}); err != nil {
+			return err
+		}
+		runRow, err := w.repo.GetRun(context.Background(), b.id)
+		if err != nil {
+			return err
+		}
+		w.srv.pumpMergeCandidateQueue(context.Background(), mergequeue.Base{AccountID: runRow.AccountID, Repo: runRow.Repo, BaseRef: mcqBase})
+		return nil
+	}
+
+	// Deterministic interleaving: B enqueues and a pump runs while A's
+	// dispatch is in flight; B is neither admitted nor merged until A's
+	// dispatch ends. CF: admit's occupancy gate (admitOccupiedTx) bypassed →
+	// B is admitted and merged by the queue during A's dispatch, RED.
+	t.Run("enqueue and pump during the inline dispatch", func(t *testing.T) {
+		w, m := newMQEWorld(t)
+		a := w.verified("a", "ha")
+		b := w.verified("b", "hb")
+		var during int
+		var bState mergequeue.State
+		var bMerges int
+		m.inlineHook = func(context.Context) error {
+			if err := enqueueAndPump(w, b); err != nil {
+				t.Errorf("enqueue B: %v", err)
+			}
+			during, bState, bMerges = liveOthers(w, a.id), w.storeEntry(b).State, w.mqrCount("hb")
+			return nil
+		}
+		resp := w.mergeRun(a)
+		if resp.Code != http.StatusOK || m.inlineCalls() != 1 {
+			t.Fatalf("merge = %d %s inline %d, want 200 and one inline merge", resp.Code, resp.Body.String(), m.inlineCalls())
+		}
+		if during != 0 || bState != mergequeue.StateHeld || bMerges != 0 {
+			t.Fatalf("during A's inline dispatch: other live entries %d, B %s, B merges %d; want 0, held, 0", during, bState, bMerges)
+		}
+		w.srv.bgMergeQueuePump.Wait()
+		if e := w.storeEntry(b); e.State == mergequeue.StateHeld {
+			t.Fatalf("B = %s, want admitted once A's in-lock success ended its occupancy", e.State)
+		}
+	})
+
+	// Concurrent rounds: A's POST and B's enqueue+pump start together.
+	// Whatever wins, the inline merge call never runs during B's live pass.
+	t.Run("concurrent rounds", func(t *testing.T) {
+		for round := 0; round < 4; round++ {
+			w, m := newMQEWorld(t)
+			a := w.verified("a", "ha")
+			b := w.verified("b", "hb")
+			var violations atomic.Int32
+			m.inlineHook = func(context.Context) error {
+				if n := liveOthers(w, a.id); n != 0 {
+					violations.Add(1)
+				}
+				return nil
+			}
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(2)
+			var enqErr error
+			go func() {
+				defer wg.Done()
+				<-start
+				w.mergeRun(a)
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				enqErr = enqueueAndPump(w, b)
+			}()
+			close(start)
+			wg.Wait()
+			w.srv.bgMergeQueuePump.Wait()
+			if enqErr != nil {
+				t.Fatalf("round %d: enqueue B: %v", round, enqErr)
+			}
+			if n := violations.Load(); n != 0 {
+				t.Fatalf("round %d: the inline merge ran %d time(s) while B's entry was live", round, n)
+			}
+		}
+	})
+}
+
+// cd7f1ac5 (server text): an ungated run (base unresolved) refused at the
+// backstop is NOT told a re-invoke joins a line: it is refused while any
+// base of the repository is owned. CF: the base_unknown wording branch in
+// writeInlineBackstopRefusal removed → "joins the line behind that run",
+// RED.
+func TestBaseOwnMergeRun_BackstopBaseUnknownWording(t *testing.T) {
+	w, _ := newMQEWorld(t)
+	b := w.verified("b", "hb")
+	a := w.verified("a", "ha")
+	w.srv.cfg.GitHub = nil // ungated: the pre-check reads every base of the repository
+	testHookInlineAfterBasePreCheck = func(id uuid.UUID) {
+		if id == a.id {
+			w.intentEntry(b, "hb", mergequeue.PhaseVerifying)
+		}
+	}
+	t.Cleanup(func() { testHookInlineAfterBasePreCheck = nil })
+	resp := w.mergeRun(a)
+	_, msg, d := mqeErrorDetails(t, resp.Body.Bytes())
+	if resp.Code != http.StatusConflict || d["backstop"] != true || d["base_unknown"] != true {
+		t.Fatalf("merge = %d %s, want 409 merge_queue_owns_base backstop base_unknown", resp.Code, resp.Body.String())
+	}
+	if strings.Contains(msg, "joins the line") || !strings.Contains(msg, "does not join a line") {
+		t.Fatalf("message = %q, want no join-the-line promise on the base_unknown form", msg)
 	}
 }

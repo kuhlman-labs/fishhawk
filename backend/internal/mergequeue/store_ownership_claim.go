@@ -110,8 +110,7 @@ func claimAtTx(ctx context.Context, tx pgx.Tx, req ClaimRequest) (DispatchClaim,
 			return DispatchClaim{}, err
 		}
 		if occ != nil && occ.UncertainAt != nil {
-			return DispatchClaim{}, fmt.Errorf("run %s occupies %s %s with an uncertain outcome: %w",
-				req.RunID, occ.Repo, occ.BaseRef, ErrOccupancyBaseMismatch)
+			return DispatchClaim{}, &OccupancyBaseMismatchError{RunID: req.RunID, Occupied: occ, ClaimRepo: sc.repo}
 		}
 	}
 	if afterOwnershipReadHook != nil {
@@ -174,11 +173,39 @@ RETURNING `+claimCols, req.RunID, req.Path, req.HeadSHA))
 	return DispatchClaim{}, fmt.Errorf("mergequeue: claim merge dispatch at base: %w", err)
 }
 
+// OccupancyBaseMismatchError is ErrOccupancyBaseMismatch (errors.Is matches
+// it) naming the run's UNCERTAIN occupancy that refused to move: Occupied is
+// where it stands (nil only when it could not be read back), ClaimRepo and
+// ClaimBaseRef what the refused claim named ("" base: a base-less claim).
+// Nothing was written; only an observed merge or close of the run's pull
+// request ends that occupancy.
+type OccupancyBaseMismatchError struct {
+	RunID        uuid.UUID
+	Occupied     *Occupancy
+	ClaimRepo    string
+	ClaimBaseRef string
+}
+
+func (e *OccupancyBaseMismatchError) Error() string {
+	at := "an unreadable base"
+	if e.Occupied != nil {
+		at = e.Occupied.Repo + " " + e.Occupied.BaseRef
+	}
+	claim := "a base-less claim"
+	if e.ClaimBaseRef != "" {
+		claim = "a claim on " + e.ClaimRepo + " " + e.ClaimBaseRef
+	}
+	return fmt.Sprintf("run %s's uncertain occupancy of %s refused %s: %v", e.RunID, at, claim, ErrOccupancyBaseMismatch)
+}
+
+// Is matches ErrOccupancyBaseMismatch.
+func (*OccupancyBaseMismatchError) Is(target error) bool { return target == ErrOccupancyBaseMismatch }
+
 // occupyTx UPSERTs the run's occupancy of req.BaseRef for claim c. The account
 // is read from runs inside the statement. occupied_since and uncertain_at are
 // kept on the same base (occupied_since restarts on a certain occupancy's
 // move); the WHERE guard refuses to move an UNCERTAIN occupancy, which
-// returns no row: ErrOccupancyBaseMismatch.
+// returns no row: *OccupancyBaseMismatchError naming the standing occupancy.
 func occupyTx(ctx context.Context, tx pgx.Tx, sc runScope, req ClaimRequest, c DispatchClaim) error {
 	var runID uuid.UUID
 	err := tx.QueryRow(ctx, `INSERT INTO merge_base_occupancies (run_id, account_id, repo, base_ref, path, head_sha, claimed_at)
@@ -192,7 +219,8 @@ WHERE merge_base_occupancies.uncertain_at IS NULL
    OR (merge_base_occupancies.repo = EXCLUDED.repo AND merge_base_occupancies.base_ref = EXCLUDED.base_ref)
 RETURNING run_id`, req.RunID, sc.repo, req.BaseRef, req.Path, req.HeadSHA, c.ClaimedAt).Scan(&runID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("run %s: claim on %s %s: %w", req.RunID, sc.repo, req.BaseRef, ErrOccupancyBaseMismatch)
+		cur, _ := occupancyTx(ctx, tx, req.RunID) // best effort: the refusal stands either way
+		return &OccupancyBaseMismatchError{RunID: req.RunID, Occupied: cur, ClaimRepo: sc.repo, ClaimBaseRef: req.BaseRef}
 	}
 	if err != nil {
 		return fmt.Errorf("mergequeue: occupy base: %w", err)

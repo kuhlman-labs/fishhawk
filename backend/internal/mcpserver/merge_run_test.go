@@ -2909,7 +2909,10 @@ func TestMergeRun_QueueOwnsBaseStatus(t *testing.T) {
 		wantIDs    bool
 		wantSeq    int64
 		wantInelig string
-		check      func(t *testing.T, own *mergeBaseOwnership)
+		// wantReason / notReason: next_action.reason wording (cd7f1ac5):
+		// only a resolved base's re-invoke joins a line.
+		wantReason, notReason string
+		check                 func(t *testing.T, own *mergeBaseOwnership)
 	}{
 		{
 			name: "ineligible with read:audit",
@@ -2918,6 +2921,7 @@ func TestMergeRun_QueueOwnsBaseStatus(t *testing.T) {
 				"live_run_ids": []string{live}, "held_run_ids": []string{held}, "occupying_run_ids": []string{occ}, "reservation_run_ids": []string{},
 				"merge_queue_ineligible": []string{"checks_not_green"}},
 			wantBase: "main", wantIDs: true, wantInelig: "checks_not_green",
+			wantReason: "merge_queue_ineligible) and re-invoke fishhawk_merge_run, which then joins the line", notReason: "does NOT queue",
 			check: func(t *testing.T, own *mergeBaseOwnership) {
 				if own.LiveCount != 1 || own.HeldCount != 1 || own.OccupancyCount != 1 || own.ReservationCount != 0 {
 					t.Errorf("counts = %+v, want 1/1/1/0", own)
@@ -2932,6 +2936,7 @@ func TestMergeRun_QueueOwnsBaseStatus(t *testing.T) {
 			details: map[string]any{"run_id": "r", "pr_url": prURL, "base_ref": "", "next_step": "fishhawk_get_merge_queue",
 				"live_count": 2, "held_count": 0, "occupancy_count": 0, "reservation_count": 1,
 				"details_withheld": true, "required_scope": "read:audit", "base_unknown": true},
+			wantReason: "does NOT queue the run; wait until fishhawk_get_merge_queue shows the repository's lines empty", notReason: "joins the line",
 			check: func(t *testing.T, own *mergeBaseOwnership) {
 				if !own.BaseUnknown || !own.DetailsWithheld || own.RequiredScope != "read:audit" || own.LiveCount != 2 || own.ReservationCount != 1 {
 					t.Errorf("own = %+v, want base_unknown, withheld read:audit, live 2, reservation 1", own)
@@ -2944,9 +2949,23 @@ func TestMergeRun_QueueOwnsBaseStatus(t *testing.T) {
 				"live_count": 1, "held_count": 0, "occupancy_count": 0, "reservation_count": 0,
 				"details_withheld": true, "required_scope": "read:audit", "backstop": true, "retryable": true, "verdict_sequence": 88},
 			wantBase: "main", wantSeq: 88,
+			wantReason: "backstop: another run took the base after the pre-check", notReason: "does NOT queue",
 			check: func(t *testing.T, own *mergeBaseOwnership) {
 				if !own.Backstop || !own.Retryable || own.BaseUnknown {
 					t.Errorf("own = %+v, want backstop + retryable", own)
+				}
+			},
+		},
+		{
+			name: "backstop base unknown",
+			details: map[string]any{"run_id": "r", "pr_url": prURL, "base_ref": "", "next_step": "fishhawk_get_merge_queue",
+				"live_count": 1, "held_count": 0, "occupancy_count": 0, "reservation_count": 0,
+				"details_withheld": true, "required_scope": "read:audit", "backstop": true, "retryable": true, "base_unknown": true, "verdict_sequence": 89},
+			wantSeq:    89,
+			wantReason: "does NOT queue the run; wait until fishhawk_get_merge_queue shows the repository's lines empty", notReason: "joins the line",
+			check: func(t *testing.T, own *mergeBaseOwnership) {
+				if !own.Backstop || !own.BaseUnknown {
+					t.Errorf("own = %+v, want backstop + base_unknown", own)
 				}
 			},
 		},
@@ -2995,8 +3014,8 @@ func TestMergeRun_QueueOwnsBaseStatus(t *testing.T) {
 			if b, ok := na.Params["base_ref"]; (tc.wantBase == "" && ok) || b != tc.wantBase {
 				t.Errorf("next_action base_ref = %q (present %v), want %q", b, ok, tc.wantBase)
 			}
-			if strings.Contains(na.Reason, "backstop") != own.Backstop {
-				t.Errorf("next_action reason = %q, want the backstop wording only on the backstop form", na.Reason)
+			if !strings.Contains(na.Reason, tc.wantReason) || strings.Contains(na.Reason, tc.notReason) {
+				t.Errorf("next_action reason = %q, want %q and not %q", na.Reason, tc.wantReason, tc.notReason)
 			}
 			fb.mu.Lock()
 			calls, reads := fb.mergeCalls, fb.auditReadCalls

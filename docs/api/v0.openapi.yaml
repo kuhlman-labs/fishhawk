@@ -19320,10 +19320,26 @@ paths:
             took the base after the pre-check, so the verdict is durable but
             nothing was claimed and the `fishhawk_audit_complete` republish
             never ran (it also carries `base_unknown: true` when the base was
-            unresolved). Re-invoke: an owned base then queues the run
-            at the tail (`202`, `base_owned`). This redaction applies to
-            these `merge_queue_owns_base` forms only; `merge_candidate_held`
-            (case 7a) keeps its unredacted `live_run_id`.
+            unresolved). Re-invoke: on a resolved base (the plain form once its
+            `merge_queue_ineligible` reasons clear, and the backstop form) an
+            owned base then queues the run at the tail (`202`, `base_owned`).
+            With `base_unknown: true` (either form) a re-invoke never queues:
+            it is refused the same way while any base of the repository is
+            owned, so wait until the repository's lines are empty. This
+            redaction applies to these `merge_queue_owns_base` forms only;
+            `merge_candidate_held` (case 7a) keeps its unredacted
+            `live_run_id`. (19) `merge_occupancy_uncertain` (ADR-152 D2,
+            #4832): an earlier merge dispatch of THIS run has an uncertain
+            outcome, so its base occupancy stands on another base (or the
+            claim is base-less) and never moves; the base-bound dispatch claim
+            is refused after the verdict append. Nothing was claimed and
+            nothing written to the forge. NOT retryable: a re-invoke is refused
+            the same way until the run's pull request is observed merged or
+            closed. `details` carry `{run_id, pr_url, verdict_sequence,
+            retryable: false, next_step: "fishhawk_get_run_status",
+            occupied_repo, occupied_base_ref, claim_base_ref}`; the message
+            names the occupied base and the remedy (merge or close the pull
+            request, or point it back at that base).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

@@ -583,6 +583,12 @@ const (
 	mergeOnPassReasonVerifyNotPassed     = "verify_not_passed"
 	mergeOnPassReasonNotMergeable        = "not_mergeable_yet"
 	mergeOnPassReasonEntryChanged        = "entry_changed"
+	// mergeOnPassReasonOccupancyUncertain (ADR-152 D2): the run's own
+	// UNCERTAIN base occupancy stands on another base, so its queue claim is
+	// refused (mergequeue.ErrOccupancyBaseMismatch) until the run's pull
+	// request is observed merged or closed. Not transient: no approval-wait
+	// ExpiryYield, and a re-decide is refused the same way.
+	mergeOnPassReasonOccupancyUncertain = "occupancy_uncertain"
 	mergeOnPassReasonMergedClaimMismatch = "merged_claim_head_mismatch"
 	// mergeOnPassReasonMergedClaimUnread (#4748 M1): the pull request merged
 	// and the run's dispatch claim could not be read. Not transient: the
@@ -1206,6 +1212,9 @@ func (s *Server) mergeOnPassLocked(ctx context.Context, req mergeOnPassRequest, 
 	if errors.Is(err, mergequeue.ErrClaimEntryNotLive) {
 		return held(mergeOnPassReasonEntryChanged, "the queue entry is no longer the base's live entry, so the merge was not claimed: "+err.Error())
 	}
+	if errors.Is(err, mergequeue.ErrOccupancyBaseMismatch) {
+		return held(mergeOnPassReasonOccupancyUncertain, mergeOnPassOccupancyUncertainDetail(err))
+	}
 	if err != nil {
 		return held(mergeOnPassReasonTransient, "the merge dispatch could not be claimed: "+err.Error())
 	}
@@ -1228,6 +1237,9 @@ func (s *Server) mergeOnPassLocked(ctx context.Context, req mergeOnPassRequest, 
 			claim, claimed, err = mergeOnPassClaim(ctx, req.Ledger, e, head)
 			if errors.Is(err, mergequeue.ErrClaimEntryNotLive) {
 				return held(mergeOnPassReasonEntryChanged, "the queue entry is no longer the base's live entry, so the merge was not re-claimed: "+err.Error())
+			}
+			if errors.Is(err, mergequeue.ErrOccupancyBaseMismatch) {
+				return held(mergeOnPassReasonOccupancyUncertain, mergeOnPassOccupancyUncertainDetail(err))
 			}
 			if err != nil {
 				return held(mergeOnPassReasonTransient, "the merge dispatch could not be claimed after the orphaned claim's release: "+err.Error())
@@ -1773,4 +1785,12 @@ func (s *Server) recordMergeQueueOverlapRefusal(ctx context.Context, runRow *run
 		Payload:      payload,
 	})
 	return err
+}
+
+// mergeOnPassOccupancyUncertainDetail is the occupancy_uncertain hold's
+// detail: the occupied base and the remedy (the hold repeats every pump
+// until the run's pull request is observed merged or closed).
+func mergeOnPassOccupancyUncertainDetail(err error) string {
+	return "an earlier merge dispatch of this run has an uncertain outcome and its base occupancy never moves (ADR-152 D2), so the queue claim was refused: " +
+		err.Error() + ". It ends only when the run's pull request is observed merged or closed; merge or close it, or point it back at the occupied base"
 }

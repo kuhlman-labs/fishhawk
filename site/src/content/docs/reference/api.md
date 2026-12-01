@@ -99,7 +99,11 @@ nothing. A run that cannot join the line answers 409 `merge_queue_owns_base`
 with nothing recorded, and so does a run whose base Fishhawk could not
 resolve. If another run takes the base between the ownership read and the
 merge claim, the 409 carries `backstop: true`; nothing is written to the
-forge, and calling the merge verb again queues the run. A failed ownership
+forge, and calling the merge verb again queues the run, unless Fishhawk could
+not resolve the run's base: then a retry is refused the same way until no
+base of the repository is owned. A run whose own earlier merge has an
+uncertain outcome on another base answers 409 `merge_occupancy_uncertain`
+until its pull request is observed merged or closed. A failed ownership
 read refuses with 503 `merge_queue_unreadable`. Without `read:audit`, these
 answers give counts in place of the other runs' ids. The delegated merge and
 the `auto_merge` stage do not take this check yet.

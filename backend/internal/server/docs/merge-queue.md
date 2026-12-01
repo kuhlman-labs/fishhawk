@@ -2352,8 +2352,10 @@ stage keep their base-less behaviour until #5737.
 
 - **Lifecycle.** Every base-bound claim occupies its base in the claim's own
   transaction. While the occupancy stands, admission admits nothing on that
-  base except the occupant's own non-yielded held entry, ahead of the line.
-  A yielded occupant entry rejoins only through the ADR-112 re-probe clear
+  base except the occupant's own non-yielded held entry, ahead of the line
+  (a train reorder recorded as `promoted` only when another unmarked held
+  entry is actually ahead of it; an entry already first is a plain
+  admission and invalidates no candidate). A yielded occupant entry rejoins only through the ADR-112 re-probe clear
   (operator ruling, ADR-152 D1 and D2 departure). The admission pump logs the
   base and its occupants when admission answers `Occupied`. An uncertain
   dispatch (`dispatch_failed`, or an orphan release) marks the occupancy
@@ -2367,14 +2369,20 @@ stage keep their base-less behaviour until #5737.
   entry's id at its admission epoch. Under the same base lock, the store
   claims only while that entry is still the base's live entry.
   `ErrClaimEntryNotLive` holds `entry_changed`, writes nothing and never
-  calls the forge. A ledger without the capability (test fakes) keeps the
-  legacy base-less claim.
+  calls the forge. `ErrOccupancyBaseMismatch` (the run's own UNCERTAIN
+  occupancy stands on another base) holds the distinct, non-transient
+  `occupancy_uncertain` reason naming the occupied base; it repeats each pump
+  until the run's PR is observed merged or closed. A ledger without the
+  capability (test fakes) keeps the legacy base-less claim.
 - **The single ender.** Every ending goes through `endMergeBaseOccupancy`:
   `context.WithoutCancel` bounded by `mergeDispatchRecordTimeout`, the store's
   `EndMergeBaseOccupancy` with `recordMergeBaseOccupancyEndedTx` as its
   in-transaction `Record` (an ended row only when the occupancy was paged
   overdue). A failure logs at ERROR and the occupancy keeps standing. An
-  ended occupancy pumps its base detached. Callers already inside a pump of
+  ended occupancy pumps its base detached, starting from `pglock.Detach`: a
+  caller inside a merge-intent lock fn (the inline typed release) passes a
+  context carrying the lock's nesting marker, which `WithoutCancel` alone
+  keeps. Callers already inside a pump of
   the base (merge-on-pass, the self-heal and the sweep) use
   `endMergeBaseOccupancyInPump`, which skips the detached pump so that a
   second pump does not race the one that is running.
@@ -2394,25 +2402,41 @@ stage keep their base-less behaviour until #5737.
   It never calls the ender.
 - **Self-heal and crash-left inline sweep (P1, P2).**
   `healMergeBaseOccupancies` runs at boot (`resumeMergeCandidateQueues`) and
-  on every `PumpMergeCandidateQueues` tick, before the bases are pumped. It
-  makes at most ONE forge PR read per occupying run per tick, and the
-  self-heal and the sweep share that read.
+  on every `PumpMergeCandidateQueues` tick, before the bases are pumped: the
+  sweep FIRST, then the self-heal. It makes at most ONE forge PR read per
+  occupying run per tick, shared between them, and every read is taken
+  inside that run's merge-intent lock (the sweep's or the self-heal's), so a
+  read reused later in the tick was never taken while a handler of that run
+  was mid-dispatch.
   - The self-heal walks `OccupiedBases`, because an occupied base may have no
-    active entry. It ends an occupancy on a merged or closed PR and keeps it
-    on an open PR or a read error.
+    active entry. For each occupancy it takes the run's merge-intent lock
+    with the same bounded acquire, so an in-flight inline or queue dispatch
+    finishes first, then reads the PR (or reuses the sweep's read). It ends
+    the occupancy on a merged or closed PR and keeps it on an open PR. A PR
+    closed and reopened during a dispatch is judged on what it reads after
+    the dispatch. A lock timeout or a PR read error keeps it and logs a WARN
+    naming the run, repository and base.
   - The sweep judges ONLY an inline claim still `dispatched` that has a
     standing occupancy. A claim with no occupancy is never touched: this
     includes a successfully merged inline claim and every pre-migration
     shape.
   - The sweep judges age on the database clock BEFORE the lock
     (`mergeQueueClaimCrashLeft`). It takes the run's merge-intent lock with a
-    bounded acquire, re-reads the claim, and reads the PR.
-  - A merged or closed PR ends the occupancy and records nothing else.
-    Otherwise the sweep appends the strict `merge_dispatch_settled`
-    {`dispatch_failed`, `orphaned_by_restart`} row FIRST, then
-    `MarkMergeDispatchFailed`, which marks the occupancy uncertain.
-  - A young claim, an unreadable clock, a lock timeout, a PR read error or an
-    append failure changes nothing.
+    bounded acquire (`mergeBaseSweepLockAcquireBound`), re-reads the claim
+    (it must be the same `dispatched` inline claim), and reads the PR under
+    the lock: this is the tick's first read of that run, which the self-heal
+    then reuses.
+  - A merged or closed PR ends the occupancy (source `crash_sweep`) and
+    records nothing else. Otherwise, only while the listed occupancy still
+    stands unchanged (the webhook ends an occupancy without the lock and
+    leaves the claim `dispatched`; P1 then forbids touching it), the sweep
+    appends the strict `merge_dispatch_settled` {`dispatch_failed`,
+    `orphaned_by_restart`} row FIRST, then `MarkMergeDispatchFailed`, which
+    marks the occupancy uncertain. The residual window between that re-check
+    and the mark is the forge's own: a PR that merges after the read is
+    reconciled like any uncertain dispatch.
+  - A young claim, an unreadable clock, a lock timeout, a PR read error, an
+    ended occupancy or an append failure changes nothing.
 - **Remedy.** The operator re-arms the claim (mergequeue README §
   "Merge-dispatch ledger") and re-invokes `fishhawk_merge_run`, or merges or
   closes the PR. An occupancy past the ADR-112 approval wait pages the

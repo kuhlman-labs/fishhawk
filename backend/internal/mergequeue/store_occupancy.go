@@ -107,8 +107,10 @@ FROM merge_base_occupancies WHERE repo = $1 AND base_ref = $2 AND account_id IS 
 // false: today's held select runs. An occupied base admits only its ONE
 // occupant's own UNMARKED held entry, ahead of the line (operator ruling: the
 // occupant exemption, since only the occupant can end its occupancy); it
-// never clears a yield marker. Otherwise nothing is admitted and Occupied
-// names the occupants.
+// never clears a yield marker. Only an admission that actually jumps another
+// unmarked held entry reorders through trainStep (cause promoted); an entry
+// already first is admitted plainly and invalidates nothing. Otherwise
+// nothing is admitted and Occupied names the occupants.
 func (s *PostgresStore) admitOccupiedTx(ctx context.Context, tx pgx.Tx, base Base, out *Admission) (bool, error) {
 	occupants, err := occupantsTx(ctx, tx, base)
 	if err != nil || len(occupants) == 0 {
@@ -129,6 +131,22 @@ FOR UPDATE OF e`, base.Repo, base.BaseRef, acctArg(base.AccountID), occupants[0]
 	if err != nil {
 		return false, fmt.Errorf("mergequeue: read occupant held entry: %w", err)
 	}
+	ahead, err := heldEntryAheadTx(ctx, tx, base, next.ID)
+	if err != nil {
+		return false, err
+	}
+	if !ahead {
+		// Already first unmarked held entry: exactly today's plain admission,
+		// which changes no order, so no candidate is invalidated and the
+		// train revision is untouched (as Promote records nothing for an
+		// entry already first).
+		e, err := admitHeldTx(ctx, tx, next.ID)
+		if err != nil {
+			return false, err
+		}
+		*out = Admission{Admitted: true, Occupant: true, Entry: &e}
+		return true, nil
+	}
 	// Admitted ahead of the line, the occupant's entry changes the train's
 	// order like a promotion.
 	var steps trainSteps
@@ -144,6 +162,21 @@ FOR UPDATE OF e`, base.Repo, base.BaseRef, acctArg(base.AccountID), occupants[0]
 	}
 	*out = Admission{Admitted: true, Occupant: true, Entry: &e}
 	return true, nil
+}
+
+// heldEntryAheadTx reports whether another UNMARKED held entry of base sorts
+// ahead of entry id by (effective key, id): the order today's admission
+// takes, under the caller's base lock.
+func heldEntryAheadTx(ctx context.Context, tx pgx.Tx, base Base, id uuid.UUID) (bool, error) {
+	var first uuid.UUID
+	err := tx.QueryRow(ctx, `SELECT e.id`+entryFrom+`
+WHERE `+basePredicate+` AND e.state = 'held' AND e.yielded_at IS NULL
+ORDER BY `+effectiveKeySQL+`, e.id
+LIMIT 1`, base.Repo, base.BaseRef, acctArg(base.AccountID)).Scan(&first)
+	if err != nil {
+		return false, fmt.Errorf("mergequeue: read first held entry: %w", err)
+	}
+	return first != id, nil
 }
 
 // MarkMergeBaseOccupancyUncertain marks the run's occupancy uncertain (the

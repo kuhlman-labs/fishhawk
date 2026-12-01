@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/pglock"
 )
 
 // Merge-base occupancy, server side (ADR-152 D1-D2, #4832; docs/merge-queue.md
@@ -35,13 +37,16 @@ const (
 // as its in-transaction Record. A failure is logged at ERROR and the
 // occupancy keeps standing (fail closed: the next ending attempt, the pump
 // self-heal or the overdue page covers it). An ended occupancy pumps its
-// base detached, so a waiting entry is admitted. A store without the
-// occupancy capability is a no-op. ended reports whether a row was deleted.
+// base detached, so a waiting entry is admitted; that pump starts from
+// pglock.Detach, because a caller inside a merge-intent lock fn (the inline
+// typed release) hands over a context carrying the lock's nesting marker,
+// which context.WithoutCancel alone keeps. A store without the occupancy
+// capability is a no-op. ended reports whether a row was deleted.
 func (s *Server) endMergeBaseOccupancy(ctx context.Context, runID uuid.UUID, reason mergequeue.EndReason,
 	source string, onlyIfCertain bool) (ended bool) {
 	o, ended := s.endMergeBaseOccupancyInPump(ctx, runID, reason, source, onlyIfCertain)
 	if ended {
-		s.pumpMergeCandidateQueueDetached(context.WithoutCancel(ctx), mergequeue.Base{AccountID: o.AccountID, Repo: o.Repo, BaseRef: o.BaseRef})
+		s.pumpMergeCandidateQueueDetached(pglock.Detach(ctx), mergequeue.Base{AccountID: o.AccountID, Repo: o.Repo, BaseRef: o.BaseRef})
 	}
 	return ended
 }
@@ -113,7 +118,10 @@ func mergeOnPassClaim(ctx context.Context, ledger mergeDispatchLedger, e mergequ
 }
 
 // mergeBasePRReads is one tick's forge PR reads, ONE per occupying run,
-// shared by the self-heal and the crash-left sweep (R10).
+// shared by the crash-left sweep and the self-heal (R10). Each read is taken
+// inside the run's merge-intent lock (the sweep's or the self-heal's), so a
+// read reused later in the tick was never taken while a handler of that run
+// was mid-dispatch.
 type mergeBasePRReads map[uuid.UUID]mergeBasePRRead
 
 type mergeBasePRRead struct {
@@ -155,22 +163,30 @@ func mergeBaseResolvedReason(pr *forge.PullRequest, err error) (mergequeue.EndRe
 }
 
 // healMergeBaseOccupancies runs at boot and on every pump tick, before the
-// bases are pumped: the self-heal, then the crash-left inline sweep, sharing
-// one PR read per occupying run.
+// bases are pumped: the crash-left inline sweep FIRST, then the self-heal,
+// sharing one PR read per occupying run. The sweep goes first so its judgement
+// reads the PR inside the claim's lock rather than reusing a read the
+// self-heal took earlier in the tick, and so its own merged-or-closed guard is
+// the one that sees a resolved crash-left claim.
 func (s *Server) healMergeBaseOccupancies(ctx context.Context) {
 	occ, ok := s.cfg.MergeQueue.(mergequeue.OccupancyStore)
 	if !ok {
 		return
 	}
 	reads := mergeBasePRReads{}
-	s.selfHealMergeBaseOccupancies(ctx, occ, reads)
 	s.sweepCrashLeftInlineClaims(ctx, occ, reads)
+	s.selfHealMergeBaseOccupancies(ctx, occ, reads)
 }
 
 // selfHealMergeBaseOccupancies walks every occupied base (an occupied base
 // may have no active entry, so ActiveBases alone would miss it) and ends each
 // occupancy whose PR reads merged or closed; open or a read error keeps it.
-// A list error is logged and the next tick retries.
+// Each run is judged inside its merge-intent lock, taken with a bounded
+// acquire (mergeBaseSweepLockAcquireBound): an in-flight inline or queue
+// dispatch finishes first, and the PR is read under the lock, so a PR closed
+// and reopened during that dispatch is judged on what it reads after it.
+// A lock timeout, a PR read error or a list error is logged at WARN with the
+// run and base, and the next tick retries.
 func (s *Server) selfHealMergeBaseOccupancies(ctx context.Context, occ mergequeue.OccupancyStore, reads mergeBasePRReads) {
 	bases, err := occ.OccupiedBases(ctx)
 	if err != nil {
@@ -186,17 +202,44 @@ func (s *Server) selfHealMergeBaseOccupancies(ctx context.Context, occ mergequeu
 			continue
 		}
 		for _, st := range sts {
-			pr, rerr := s.mergeBaseReadPR(ctx, reads, st.RunID)
-			if reason, ok := mergeBaseResolvedReason(pr, rerr); ok {
-				s.endMergeBaseOccupancyInPump(ctx, st.RunID, reason, mergeBaseEndSourceSelfHeal, false)
+			err := s.withBoundedRunMergeLock(ctx, st.RunID, func(fctx context.Context) error {
+				pr, rerr := s.mergeBaseReadPR(fctx, reads, st.RunID)
+				if rerr != nil {
+					return fmt.Errorf("the run's pull request could not be read: %w", rerr)
+				}
+				if reason, ok := mergeBaseResolvedReason(pr, nil); ok {
+					s.endMergeBaseOccupancyInPump(fctx, st.RunID, reason, mergeBaseEndSourceSelfHeal, false)
+				}
+				return nil
+			})
+			if err != nil {
+				s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "merge-base occupancy self-heal: the occupancy was kept; the next tick retries",
+					slog.String("run_id", st.RunID.String()), slog.String("repo", st.Repo), slog.String("base_ref", st.BaseRef),
+					slog.String("error", err.Error()))
 			}
 		}
 	}
 }
 
-// mergeBaseSweepLockAcquireBound bounds the crash-left sweep's merge-intent
-// lock acquire, so one busy run cannot stall the tick (R10).
-const mergeBaseSweepLockAcquireBound = 5 * time.Second
+// mergeBaseSweepLockAcquireBound bounds the sweep's and the self-heal's
+// merge-intent lock acquire, so one busy run cannot stall the tick (R10). A
+// var only so tests can shorten it (reset with t.Cleanup); never set in
+// production.
+var mergeBaseSweepLockAcquireBound = 5 * time.Second
+
+// withBoundedRunMergeLock runs fn under the run's merge-intent lock, refusing
+// with errMergeLockAcquireTimedOut when the acquire outlasts
+// mergeBaseSweepLockAcquireBound (fn then never runs).
+func (s *Server) withBoundedRunMergeLock(ctx context.Context, runID uuid.UUID, fn func(context.Context) error) error {
+	lctx, started, stop := boundMergeLockAcquire(ctx, mergeBaseSweepLockAcquireBound)
+	defer stop()
+	return s.withRunMergeLock(lctx, runID, func(fctx context.Context) error {
+		if !started() {
+			return errMergeLockAcquireTimedOut
+		}
+		return fn(fctx)
+	})
+}
 
 // sweepCrashLeftInlineClaims is the crash-left inline sweep (P1, P2, R10).
 // It judges ONLY an inline claim still 'dispatched' that has a standing
@@ -205,12 +248,15 @@ const mergeBaseSweepLockAcquireBound = 5 * time.Second
 // on the database clock BEFORE the lock (mergeQueueClaimCrashLeft); an aged
 // claim's run merge-intent lock is taken with a bounded acquire, so an
 // in-flight handler finishes first, then the claim is re-read and must be
-// the same dispatched claim, and the PR is read once (shared with the
-// self-heal): merged or closed ends the occupancy and records nothing else;
-// otherwise the strict merge_dispatch_settled {dispatch_failed,
+// the same dispatched claim, and the PR is read under that lock (the read the
+// self-heal then reuses): merged or closed ends the occupancy and records
+// nothing else; otherwise, only while the listed occupancy still stands
+// unchanged (the webhook ends an occupancy without the lock and leaves the
+// claim dispatched, P1), the strict merge_dispatch_settled {dispatch_failed,
 // orphaned_by_restart} row FIRST, then MarkMergeDispatchFailed (which marks
 // the occupancy uncertain). A young claim, an unreadable clock, a lock
-// timeout, a PR read error or an append failure changes nothing.
+// timeout, a PR read error, an ended occupancy or an append failure changes
+// nothing.
 func (s *Server) sweepCrashLeftInlineClaims(ctx context.Context, occ mergequeue.OccupancyStore, reads mergeBasePRReads) {
 	claims, err := occ.DispatchedClaims(ctx, mergequeue.DispatchPathInline)
 	if err != nil {
@@ -225,14 +271,9 @@ func (s *Server) sweepCrashLeftInlineClaims(ctx context.Context, occ mergequeue.
 		if aged, _ := s.mergeQueueClaimCrashLeft(ctx, dc.Claim); !aged {
 			continue
 		}
-		lctx, started, stop := boundMergeLockAcquire(ctx, mergeBaseSweepLockAcquireBound)
-		err := s.withRunMergeLock(lctx, dc.Claim.RunID, func(fctx context.Context) error {
-			if !started() {
-				return errMergeLockAcquireTimedOut
-			}
-			return s.sweepCrashLeftInlineClaimLocked(fctx, dc.Claim, reads)
+		err := s.withBoundedRunMergeLock(ctx, dc.Claim.RunID, func(fctx context.Context) error {
+			return s.sweepCrashLeftInlineClaimLocked(fctx, occ, dc, reads)
 		})
-		stop()
 		if err != nil {
 			s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "merge-base crash sweep: the claim was left unchanged",
 				slog.String("run_id", dc.Claim.RunID.String()), slog.String("error", err.Error()))
@@ -240,14 +281,16 @@ func (s *Server) sweepCrashLeftInlineClaims(ctx context.Context, occ mergequeue.
 	}
 }
 
-// sweepCrashLeftInlineClaimLocked is the sweep's locked half.
-func (s *Server) sweepCrashLeftInlineClaimLocked(ctx context.Context, seen mergequeue.DispatchClaim, reads mergeBasePRReads) error {
+// sweepCrashLeftInlineClaimLocked is the sweep's locked half; seen is the
+// listed claim with its (non-nil) occupancy.
+func (s *Server) sweepCrashLeftInlineClaimLocked(ctx context.Context, occ mergequeue.OccupancyStore, seen mergequeue.DispatchedClaim,
+	reads mergeBasePRReads) error {
 	ledger := s.mergeDispatchLedger()
-	cur, found, err := ledger.MergeDispatch(ctx, seen.RunID)
+	cur, found, err := ledger.MergeDispatch(ctx, seen.Claim.RunID)
 	if err != nil {
 		return err
 	}
-	if !found || cur.State != mergequeue.DispatchDispatched || cur.Path != mergequeue.DispatchPathInline || !cur.ClaimedAt.Equal(seen.ClaimedAt) {
+	if !found || cur.State != mergequeue.DispatchDispatched || cur.Path != mergequeue.DispatchPathInline || !cur.ClaimedAt.Equal(seen.Claim.ClaimedAt) {
 		return nil // settled or re-armed meanwhile: the handler owned it
 	}
 	pr, rerr := s.mergeBaseReadPR(ctx, reads, cur.RunID)
@@ -257,6 +300,13 @@ func (s *Server) sweepCrashLeftInlineClaimLocked(ctx context.Context, seen merge
 	if reason, ok := mergeBaseResolvedReason(pr, nil); ok {
 		s.endMergeBaseOccupancyInPump(ctx, cur.RunID, reason, mergeBaseEndSourceCrashSweep, false)
 		return nil
+	}
+	stands, err := mergeBaseOccupancyStands(ctx, occ, *seen.Occupancy)
+	if err != nil {
+		return err
+	}
+	if !stands {
+		return nil // P1: the occupancy ended meanwhile (the webhook ends it without the lock); never touched
 	}
 	if err := s.appendMergeDispatchSettledStrict(ctx, cur, string(mergeDispatchUncertain), mergeQueueResumeReasonOrphanedByRestart); err != nil {
 		return err
@@ -268,4 +318,19 @@ func (s *Server) sweepCrashLeftInlineClaimLocked(ctx context.Context, seen merge
 		"merge-base crash sweep: a crash-left inline claim is now dispatch_failed; its occupancy stands uncertain until the PR merges or closes, or the operator re-arms",
 		slog.String("run_id", cur.RunID.String()), slog.String("head_sha", cur.HeadSHA))
 	return nil
+}
+
+// mergeBaseOccupancyStands reports whether o, the run's occupancy as listed,
+// still stands unchanged (same base and occupied_since).
+func mergeBaseOccupancyStands(ctx context.Context, occ mergequeue.OccupancyStore, o mergequeue.Occupancy) (bool, error) {
+	sts, err := occ.OccupanciesForBase(ctx, mergequeue.Base{AccountID: o.AccountID, Repo: o.Repo, BaseRef: o.BaseRef})
+	if err != nil {
+		return false, err
+	}
+	for _, st := range sts {
+		if st.RunID == o.RunID && st.OccupiedSince.Equal(o.OccupiedSince) {
+			return true, nil
+		}
+	}
+	return false, nil
 }

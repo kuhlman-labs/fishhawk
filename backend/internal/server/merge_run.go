@@ -2593,6 +2593,10 @@ func (s *Server) claimInlineMergeDispatch(w http.ResponseWriter, r *http.Request
 		s.writeInlineBackstopRefusal(w, r, runID, prURL, verdictSequence, owned)
 		return mergequeue.DispatchClaim{}, false, true
 	}
+	if errors.Is(err, mergequeue.ErrOccupancyBaseMismatch) {
+		s.writeOccupancyBaseMismatch(w, r, runID, prURL, verdictSequence, err)
+		return mergequeue.DispatchClaim{}, false, true
+	}
 	if !errors.Is(err, mergequeue.ErrAlreadyDispatched) {
 		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn, "merge: merge dispatch could not be claimed; not dispatching",
 			slog.String("run_id", runID.String()), slog.String("error", err.Error()))

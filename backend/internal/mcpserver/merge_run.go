@@ -515,7 +515,10 @@ Statuses:
                      between the pre-check and the merge-dispatch claim:
                      nothing claimed, nothing written to the forge, the
                      verdict is recorded at verdict_sequence; re-invoke and
-                     the run joins the line). base_ownership carries the
+                     the run joins the line, unless base_unknown is also
+                     set: then, as on the base_unknown form, a re-invoke is
+                     refused until no base of the repository is owned and
+                     never queues). base_ownership carries the
                      owner counts, and the owner run ids ONLY when your
                      token holds read:audit (otherwise details_withheld).
                      next_action names fishhawk_get_merge_queue.
@@ -619,7 +622,12 @@ Tool errors:
     Re-invoke once the head settles and, on a declared approval gate, is
     re-approved: the re-invoke re-gates at the new head),
     merge_dispatch_unclaimed (503 — the dispatch claim could not be written;
-    nothing dispatched; retryable),
+    nothing dispatched; retryable), merge_occupancy_uncertain (409 — ADR-152
+    D2: an earlier merge dispatch of this run has an uncertain outcome, so
+    its base occupancy stands on the base the message names and never moves;
+    nothing claimed or written to the forge; NOT retryable until the pull
+    request is observed merged or closed: merge or close it, or point it back
+    at that base),
     overlap_check_failed (502 — the merge overlap guard could not read the
     forge, the live runs or a run's stages, so it refused; retryable;
     re-invoke, or override with allow_overlap), overlap_override_unrecorded
@@ -929,9 +937,9 @@ func isQueueOwnsBase(err error) (*apiError, bool) {
 // other caller gets the counts, details_withheld and required_scope.
 type mergeBaseOwnership struct {
 	BaseRef           string   `json:"base_ref,omitempty" jsonschema:"the base ref another run owns; empty with base_unknown"`
-	BaseUnknown       bool     `json:"base_unknown,omitempty" jsonschema:"true when the merge-candidate gate could not resolve the pull request's base and another run owns a base of the repository: the inline merge is refused, nothing recorded"`
-	Backstop          bool     `json:"backstop,omitempty" jsonschema:"true when another run took the base between the ownership pre-check and the merge-dispatch claim: nothing was claimed and nothing written to the forge, but the merge verdict is recorded (verdict_sequence); re-invoke fishhawk_merge_run to join the line"`
-	Retryable         bool     `json:"retryable,omitempty" jsonschema:"true on the backstop form: a re-invoke joins the line behind the owner"`
+	BaseUnknown       bool     `json:"base_unknown,omitempty" jsonschema:"true when the merge-candidate gate could not resolve the pull request's base and another run owns a base of the repository: the inline merge is refused, nothing recorded; a re-invoke is refused the same way and never queues the run until no base of the repository is owned"`
+	Backstop          bool     `json:"backstop,omitempty" jsonschema:"true when another run took the base between the ownership pre-check and the merge-dispatch claim: nothing was claimed and nothing written to the forge, but the merge verdict is recorded (verdict_sequence); re-invoke fishhawk_merge_run to join the line (with base_unknown the re-invoke does not queue: wait until no base of the repository is owned)"`
+	Retryable         bool     `json:"retryable,omitempty" jsonschema:"true on the backstop form: a re-invoke joins the line behind the owner, except with base_unknown, where it is refused until no base of the repository is owned"`
 	LiveCount         int      `json:"live_count" jsonschema:"other runs' live queue entries on the base"`
 	HeldCount         int      `json:"held_count" jsonschema:"other runs' held queue entries (yielded included) on the base"`
 	OccupancyCount    int      `json:"occupancy_count" jsonschema:"other runs' merge-dispatch occupancies on the base"`
@@ -1006,9 +1014,17 @@ func queueOwnsBaseOutput(ae *apiError, repo string, runID uuid.UUID, start time.
 	if strings.TrimSpace(msg) == "" {
 		msg = "another run owns this pull request's base (ADR-152 D1), so the run was neither merged nor queued. Watch the line with fishhawk_get_merge_queue, then re-invoke fishhawk_merge_run."
 	}
-	reason := "ADR-152 D1: another run's queue entry, landing reservation or merge dispatch owns the base; clear what the message names (merge_queue_ineligible) and re-invoke fishhawk_merge_run, which then joins the line"
-	if own.Backstop {
+	var reason string
+	switch {
+	case own.BaseUnknown:
+		// Checked first: with the base unresolved a re-invoke never queues;
+		// it is refused the same way while any base of the repository is
+		// owned (the backstop form included).
+		reason = "ADR-152 D1: the merge-candidate gate could not resolve this pull request's base and another run owns a base of the repository, so a re-invoke is refused the same way and does NOT queue the run; wait until fishhawk_get_merge_queue shows the repository's lines empty, then re-invoke fishhawk_merge_run"
+	case own.Backstop:
 		reason = "ADR-152 D1 backstop: another run took the base after the pre-check; nothing was claimed or written to the forge, so re-invoke fishhawk_merge_run, which then joins the line behind that run"
+	default:
+		reason = "ADR-152 D1: another run's queue entry, landing reservation or merge dispatch owns the base; clear what the message names (merge_queue_ineligible) and re-invoke fishhawk_merge_run, which then joins the line"
 	}
 	return MergeRunOutput{
 		Status:               "merge_queue_owns_base",

@@ -88,7 +88,8 @@ func TestBaseOwnAdmit_OccupiedBaseAdmitsNothing(t *testing.T) {
 
 // TestBaseOwnAdmit_OccupantEntryAdmittedAhead (T1b, P3 as refined by R4):
 // X occupies main (uncertain) and B is held AHEAD of X's held entry. X's
-// unmarked entry is admitted ahead of the line; a yielded X entry is NOT
+// unmarked entry is admitted ahead of the line; an X entry already first is
+// admitted plainly and invalidates nothing; a yielded X entry is NOT
 // admitted and keeps its marker (the store never clears one); two occupants
 // admit nothing.
 func TestBaseOwnAdmit_OccupantEntryAdmittedAhead(t *testing.T) {
@@ -111,6 +112,34 @@ func TestBaseOwnAdmit_OccupantEntryAdmittedAhead(t *testing.T) {
 		if st, cause := f.candidateState(candB); st != "invalidated" || cause != string(CausePromoted) {
 			t.Fatalf("B's candidate = %s/%s, want invalidated/promoted (X jumped it)", st, cause)
 		}
+	})
+	// The occupant already first: a plain admission. CF: the ahead check
+	// dropped (always trainStep promoted) → rule (b) invalidates X's own
+	// candidate and B's behind it and bumps the revision, RED.
+	t.Run("occupant already first keeps every candidate", func(t *testing.T) {
+		f := newFixture(t)
+		x, b := f.run(), f.run()
+		train := f.seedTrainRow(mainBase())
+		ex := f.baseOwnSeedEntry(x, "main", StateHeld, 2*time.Minute)
+		eb := f.baseOwnSeedEntry(b, "main", StateHeld, time.Minute)
+		candX := f.seedCandidate(train, ex, 1, "building")
+		candB := f.seedCandidate(train, eb, 2, "building")
+		f.baseOwnSeedOccupancy(x, "main", true)
+		rev := f.trainRevision(train)
+		s, h := f.hooked()
+		adm := f.baseOwnAdmit(s)
+		if !adm.Admitted || !adm.Occupant || adm.Entry.ID != ex {
+			t.Fatalf("AdmitNext = %+v, want X's entry admitted as the occupant", adm)
+		}
+		for name, c := range map[string]uuid.UUID{"X": candX, "B": candB} {
+			if st, cause := f.candidateState(c); st != "building" || cause != "" {
+				t.Fatalf("%s's candidate = %s/%q, want still building (nothing moved)", name, st, cause)
+			}
+		}
+		if got := f.trainRevision(train); got != rev {
+			t.Fatalf("train revision = %d, want %d unchanged", got, rev)
+		}
+		f.expectHook(h, nil, CausePromoted)
 	})
 	t.Run("yielded occupant entry is not admitted and keeps its marker", func(t *testing.T) {
 		f := newFixture(t)
