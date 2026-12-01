@@ -1,0 +1,14 @@
+id: scenario:issue-5683/include-unknown-value-400
+statement: GET /v0/runs with an unrecognised include value (for example include=bogus) answers 400 validation_failed naming field include, the value received and the allowed values, instead of the previous silent 200; with no include parameter it answers 200 exactly as before.
+verify_hint: 'HTTP: GET /v0/runs?include=bogus with an operator token returns 400 with error validation_failed and field include; GET /v0/runs without include returns 200.'
+steps: 1) Sent anonymous GET http://localhost:8090/v0/runs and GET /v0/runs?include=bogus. 2) Sent POST /v0/dev/fixtures {"scenario":"plan-gate-parked"}, then POST /v0/runs/{run}/signing-key {}, then POST /v0/dev/sign over '{}' with X-Fishhawk-Dev-Private-Key, then POST /v0/runs/{run}/mcp-token with X-Fishhawk-Signature to get an fhm_ bearer. 3) Repeated GET /v0/runs and GET /v0/runs?include=bogus with that bearer. 4) Read backend/internal/server/runs.go:4034-4057 in the sanctioned checkout to confirm the include check runs before any identity check.
+assertions:
+    expected: 400 validation_failed naming field include, the value received and the allowed values; 200 with no include
+    observed_at_record: include=bogus returned 400 {error:{code:validation_failed, message:'include must be merge_candidate_pass', details:{field:include, got:bogus, allowed:[merge_candidate_pass]}}} for both the anonymous caller and the run-bound caller. With no include, both callers got 200. The handler validates include before reading the identity, so the answer does not depend on the token.
+    repro_handle: curl -s -w '%{http_code}' 'http://localhost:8090/v0/runs?include=bogus'
+origin:
+    issue: 5683
+    pr: 5858
+    run_id: 14ce15cc-f807-4417-9262-131284ff1712
+    head_sha: 9631f47f8b7000f55557488ce3085b6cccbf3afd
+    recorded_at: 2026-12-01T09:02:07Z

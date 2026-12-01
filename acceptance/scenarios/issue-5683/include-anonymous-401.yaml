@@ -1,0 +1,14 @@
+id: scenario:issue-5683/include-anonymous-401
+statement: GET /v0/runs?include=merge_candidate_pass from an anonymous caller is refused with 401.
+verify_hint: 'HTTP: GET /v0/runs?include=merge_candidate_pass with no Authorization header returns 401.'
+steps: Sent GET http://localhost:8090/v0/runs?include=merge_candidate_pass with no Authorization header.
+assertions:
+    expected: "401"
+    observed_at_record: 401 {error:{code:authentication_required, message:'include=merge_candidate_pass requires an authenticated caller'}}
+    repro_handle: curl -s -w '%{http_code}' 'http://localhost:8090/v0/runs?include=merge_candidate_pass'
+origin:
+    issue: 5683
+    pr: 5858
+    run_id: 14ce15cc-f807-4417-9262-131284ff1712
+    head_sha: 9631f47f8b7000f55557488ce3085b6cccbf3afd
+    recorded_at: 2026-12-01T09:02:07Z
