@@ -1,0 +1,13 @@
+id: scenario:issue-4659/validate-binds-target-to-acceptance
+statement: '`fishhawk validate` exits 0 for a workflow-v2 document whose acceptance stage declares target.provisioner dev_preview, and for one declaring none; it exits non-zero naming the path /workflows/<workflow>/stages/<index>/target for a document declaring the block on a non-acceptance stage, and exits non-zero for a provisioner name outside ^[a-z][a-z0-9_]{0,31}$ and for a block without provisioner.'
+verify_hint: 'CLI: run `fishhawk validate` on five small v2 YAML documents (acceptance dev_preview, acceptance none, implement-stage target, provisioner Dev-Preview, target without provisioner) and read the exit codes and stderr paths.'
+steps: 'Built the fishhawk CLI from the sanctioned checkout (cd cli && go build ./cmd/fishhawk). Wrote v2 docs, each with workflow wf, an implement stage and an acceptance stage (egress localhost:8090, produces acceptance), varying the target block: acceptance target.provisioner dev_preview; acceptance none; implement-stage target dev_preview; acceptance provisioner Dev-Preview; acceptance target {}. Ran fishhawk validate <file> on each.'
+assertions:
+    expected: 0,0, non-zero naming /workflows/<wf>/stages/<i>/target, non-zero, non-zero
+    observed_at_record: 'dev_preview exit 0 OK; none exit 0 OK; implement-stage exit 1 ''.../workflows/wf/stages/0/target: ... `target` (target.provisioner) is valid only on an acceptance stage''; Dev-Preview exit 1 ''does not match pattern ^[a-z][a-z0-9_]{0,31}$''; {} exit 1 ''.../stages/1/target: missing property provisioner''. Also: dev_preview_teardown exit 1.'
+origin:
+    issue: 4659
+    pr: 5849
+    run_id: f16c881e-146f-40ac-8a39-312294b347a1
+    head_sha: 49279624a178a8beaa9560230a5a2ef565f67fab
+    recorded_at: 2026-12-01T02:22:52Z
