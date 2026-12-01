@@ -105,8 +105,8 @@ func assertNamesNoOtherRun(t *testing.T, what, text string, b *run.Run, st *run.
 	}
 }
 
-// TestAutoDriveRunGate_MergeOverlap_RefusesAndParks: B's implement stage
-// dispatched or running on shared.go, which A's PR changes, parks the
+// TestAutoDriveRunGate_MergeOverlap_RefusesAndParks: B's conflict-resolution
+// pass dispatched or running on shared.go, which A's PR changes, parks the
 // delegated merge decision_required overlapping_implement_in_flight with the
 // merger never called. Counterfactual (a): replacing the may_merge call line
 // with a constant not-held init lets the merge-candidate gate admit and the
@@ -139,8 +139,8 @@ func TestAutoDriveRunGate_MergeOverlap_RefusesAndParks(t *testing.T) {
 }
 
 // TestAutoDriveRunGate_MergeOverlap_UndeterminedParks (approval condition
-// C4): A's changed paths are unreadable (no installation) while B's implement
-// runs, so the delegated merge parks decision_required overlap_undetermined
+// C4): A's changed paths are unreadable (no installation) while B's conflict
+// pass runs, so the delegated merge parks decision_required overlap_undetermined
 // and records the decision with counts only.
 func TestAutoDriveRunGate_MergeOverlap_UndeterminedParks(t *testing.T) {
 	f := newDelegatedOverlapFixture(t)
@@ -183,12 +183,31 @@ func TestAutoDriveRunGate_MergeOverlap_CheckFailedObservesOnly(t *testing.T) {
 }
 
 // TestAutoDriveRunGate_MergeOverlap_NoOverlapMerges: on the SAME fixture, a
-// disjoint or settled implement elsewhere admits and the delegated merge runs
-// as before — which is what makes the fixture isolate the guard.
+// disjoint or settled pass elsewhere, and (ADR-115 A2) a running ordinary
+// implement, fix-up, verify-only pass or consumed conflict trigger on the shared
+// path, admit and the delegated merge runs — which is what makes the fixture
+// isolate the guard. Counterfactual: the predicate's `return unconsumed` as
+// `return unconsumed || true` parks the A2 subcases.
 func TestAutoDriveRunGate_MergeOverlap_NoOverlapMerges(t *testing.T) {
 	for name, seed := range map[string]func(t *testing.T, f *mergeOverlapFixture){
 		"disjoint":            func(t *testing.T, f *mergeOverlapFixture) { f.seedOther(t, run.StageStateRunning, "disjoint.go") },
 		"implement_succeeded": func(t *testing.T, f *mergeOverlapFixture) { f.seedOther(t, run.StageStateSucceeded, "shared.go") },
+		"ordinary_implement_running": func(t *testing.T, f *mergeOverlapFixture) {
+			f.seedOtherOrdinary(t, run.StageStateRunning, "shared.go")
+		},
+		"fixup_running": func(t *testing.T, f *mergeOverlapFixture) {
+			b, st := f.seedOtherOrdinary(t, run.StageStateRunning, "shared.go")
+			f.appendStageRow(t, b.ID, st.ID, CategoryStageFixupTriggered, `{"pass":1}`)
+		},
+		"verify_base_advance_running": func(t *testing.T, f *mergeOverlapFixture) {
+			b, st := f.seedOtherOrdinary(t, run.StageStateRunning, "shared.go")
+			appendOverlapVerifyTrigger(t, f.s, b.ID, st.ID, overlapVerifyTrigger(mergeCandidateCauseBaseAdvance))
+		},
+		"conflict_trigger_consumed_running": func(t *testing.T, f *mergeOverlapFixture) {
+			f.au.stampSequence = true
+			b, st := f.seedOther(t, run.StageStateRunning, "shared.go")
+			f.appendStageRow(t, b.ID, st.ID, CategoryStageConflictResolutionFailed, `{}`)
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newDelegatedOverlapFixture(t)
@@ -202,6 +221,43 @@ func TestAutoDriveRunGate_MergeOverlap_NoOverlapMerges(t *testing.T) {
 			}
 			if n := len(overlapRows(f.au, CategoryDelegatedMergeOverlapRefused)); n != 0 {
 				t.Fatalf("delegated_merge_overlap_refused rows = %d, want 0 (the guard admitted)", n)
+			}
+		})
+	}
+}
+
+// TestAutoDriveRunGate_MergeOverlap_UndeterminableTriggerParks (ADR-115 A2
+// item 2): an otherwise ordinary implement whose trigger state is
+// undeterminable parks the delegated merge, with the merger never called and a
+// delegated_merge_overlap_refused row.
+func TestAutoDriveRunGate_MergeOverlap_UndeterminableTriggerParks(t *testing.T) {
+	trigger := func(payload string) func(*testing.T, *mergeOverlapFixture, *run.Run, *run.Stage) {
+		return func(t *testing.T, f *mergeOverlapFixture, b *run.Run, st *run.Stage) {
+			f.appendStageRow(t, b.ID, st.ID, CategoryStageConflictResolutionTriggered, payload)
+		}
+	}
+	for name, tc := range map[string]struct {
+		state run.StageState
+		seed  func(*testing.T, *mergeOverlapFixture, *run.Run, *run.Stage)
+	}{
+		"malformed_trigger_dispatched": {run.StageStateDispatched, trigger(`"not an object"`)},
+		"half_populated_trigger":       {run.StageStateRunning, trigger(`{"branch":"fishhawk/run-b"}`)},
+		"trigger_read_error": {run.StageStateRunning, func(_ *testing.T, f *mergeOverlapFixture, b *run.Run, _ *run.Stage) {
+			f.oa.failCategory[b.ID] = map[string]bool{CategoryStageConflictResolutionTriggered: true}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newDelegatedOverlapFixture(t)
+			b, st := f.seedOtherOrdinary(t, tc.state, "shared.go")
+			tc.seed(t, f, b, st)
+			out := f.driveGate(t, campaignOperatorIdentity())
+			if !out.DecisionRequired || out.DecisionState != mergeCodeOverlappingImplement || out.Action != delegation.ActionMerge || out.Acted {
+				t.Fatalf("outcome = %+v, want decision_required %s", out, mergeCodeOverlappingImplement)
+			}
+			f.assertNoMergeRows(t)
+			_, fields := f.delegatedRefusalRow(t)
+			if fields["refused_code"] != mergeCodeOverlappingImplement || fields["blocking_count"] != float64(1) {
+				t.Fatalf("delegated refusal row = %v", fields)
 			}
 		})
 	}

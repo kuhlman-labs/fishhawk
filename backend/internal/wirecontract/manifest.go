@@ -349,9 +349,13 @@ func SeedManifest() Manifest {
 			{
 				// One digested verify_run attempt in gate_evidence (#5529): the
 				// non-passed run's failure-signal excerpt (`failures`) rides
-				// beside the tail. ModeExact: both sides are flat leaves with
-				// identical tag sets. The marshaled bytes are ALSO pinned by the
-				// shared golden testdata/wire/gate_verify_run_failures.json.
+				// beside the tail. The row also carries `no_verdict` (#5812),
+				// the runner-declared closed-vocabulary disposition of a
+				// committed-tree verify that reached no verdict. ModeExact: both
+				// sides are flat leaves with identical tag sets. The marshaled
+				// bytes are ALSO pinned by the shared goldens
+				// testdata/wire/gate_verify_run_failures.json and
+				// testdata/wire/gate_verify_run_no_verdict.json.
 				Name: "verify_run_evidence", Anchor: "#5529",
 				Emitter:  Endpoint{File: runnerGateEvidenceGo, Type: "verifyRunEvidence"},
 				Consumer: Endpoint{File: bundleGo, Type: "VerifyRunEvidence"},
