@@ -135,6 +135,7 @@ This README is an INDEX (split 2026-10-29). Each section below lives, verbatim, 
 - Decomposed-parent fix-up policy increment (#4391)
 - Decomposed-parent review scope baseline (#4425)
 - Concurrency-group promote (`stage_concurrency_promote.go`, E83.81 / [#4191](https://github.com/kuhlman-labs/fishhawk/issues/4191))
+- Head-of-line admission (`stage_concurrency_head_of_line.go`, ADR-094 A7 / [#5683](https://github.com/kuhlman-labs/fishhawk/issues/5683))
 - Stage terminal-wait long-poll (#1252, E24.X)
 - Runner terminal-failure self-report on reap-failure (`reap_failure.go`, E45.73 / #3598)
 - Verify-failure (reverify) held-commit resume (`prompt.go` / `pullrequest.go`, E83.80 / [#4190](https://github.com/kuhlman-labs/fishhawk/issues/4190))
