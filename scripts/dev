@@ -2972,6 +2972,25 @@ _fishhawkd_default_host_capacity() {
   return 0
 }
 
+# Prints the value fishhawkd's FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS should carry
+# (ADR-094 Amendment A6 item 2(b)): an explicit
+# FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS when set, else FISHHAWK_HOST_GROUP_LIMITS
+# when set, else nothing. One .env FISHHAWK_HOST_GROUP_LIMITS (a
+# comma-separated <name>=<n> list, e.g. verify=2) thus sizes the server's
+# host-group fallback, and the dispatcher's declaration once it sends one
+# (#5662), so the two cannot drift. cmd_up exports it for the fishhawkd spawn
+# only, never as a flag, so a reverted fishhawkd binary that lacks
+# --default-host-group-limit still boots. The value is not validated here:
+# fishhawkd refuses an invalid list at start-up, naming the entry.
+_fishhawkd_default_host_group_limits() {
+  if [[ -n "${FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS:-}" ]]; then
+    print -r -- "$FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS"
+  elif [[ -n "${FISHHAWK_HOST_GROUP_LIMITS:-}" ]]; then
+    print -r -- "$FISHHAWK_HOST_GROUP_LIMITS"
+  fi
+  return 0
+}
+
 # PURE. Arg: one `ps -o args=` line. True only when the FIRST token's basename,
 # with any extension stripped, EQUALS fishhawk-mcp AND the SECOND token EQUALS
 # host-dispatch — the exact-token rule of _parse_live_runs, never substring
@@ -3856,6 +3875,19 @@ cmd_up() {
   fishhawkd_default_host_capacity="$(_fishhawkd_default_host_capacity)"
   if [[ -n "$fishhawkd_default_host_capacity" ]]; then
     export FISHHAWKD_DEFAULT_HOST_CAPACITY="$fishhawkd_default_host_capacity"
+  fi
+  #
+  # FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS (ADR-094 A6 item 2(b)): the server's
+  # host-group fallback (verify=2, preview-target=2, ...), from an explicit
+  # FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS or else .env FISHHAWK_HOST_GROUP_LIMITS.
+  # Exported for this spawn as an ENV VAR, never a flag, so a reverted
+  # fishhawkd still boots; unset when neither is set. FISHHAWK_HOST_GROUP_LIMITS
+  # is NOT in _HD_ENV_PASSTHROUGH yet: the dispatcher's declaration is #5662.
+  # scripts/test-dev pins all arms (HG1-HG4).
+  local fishhawkd_default_host_group_limits
+  fishhawkd_default_host_group_limits="$(_fishhawkd_default_host_group_limits)"
+  if [[ -n "$fishhawkd_default_host_group_limits" ]]; then
+    export FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS="$fishhawkd_default_host_group_limits"
   fi
   FISHHAWKD_START_NONCE="$start_nonce" "${BIN}" serve --enable-child-completion-sweeper "${ops_monitor_flags[@]}" "${scheduler_flags[@]}" "${auto_start_flags[@]}" "${merge_outcome_flags[@]}" "${campaign_driver_flags[@]}" "${stall_watch_flags[@]}" >> "$LOG_FILE" 2>&1 &
   local pid=$!

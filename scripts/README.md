@@ -2249,6 +2249,32 @@ What it runs:
   invalid value refuses fishhawkd start-up, naming the knob. scripts/test-dev
   pins the three arms (HC1-HC3) and the no-flag rule (HC4).
 
+  `FISHHAWK_HOST_GROUP_LIMITS` (optional; a comma-separated `<name>=<n>` list,
+  `n` 1 to 64, at most 16 entries) sizes the host's OTHER host-scoped groups
+  (ADR-094 Amendment A6): `verify` sizes `local-verify:<host>` (merge-candidate
+  verify passes and specialist jobs), `preview-target` sizes
+  `host:<host>:preview-target`, and any other name `<n>` sizes
+  `host:<host>:<n>`. `capacity` and `implement` are reserved: the two
+  variables above size them. The server governs each group from a valid entry
+  in the fresh heartbeat declaration, else fishhawkd's
+  `FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS` / `--default-host-group-limit`, else
+  the built-in 1. `cmd_up` exports `FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS` into
+  the fishhawkd spawn's environment (`_fishhawkd_default_host_group_limits`):
+  an explicit `FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS` when set, else
+  `FISHHAWK_HOST_GROUP_LIMITS` when set, else nothing; as an environment
+  variable, never a flag, so a reverted fishhawkd still boots. An invalid list
+  (a duplicate, reserved or invalid name, a value outside 1 to 64, or more
+  than 16 entries) refuses fishhawkd start-up, naming the entry.
+  scripts/test-dev pins the three arms (HG1-HG3) and the no-flag rule (HG4).
+  Until the dispatcher declares it in its heartbeat (#5662), it is not in the
+  dispatcher's environment passthrough and sets only fishhawkd's fallback.
+  `verify=2` is the operator's statement that two verify gates fit on the host
+  at once (ADR-094 A6 item 5): prefer it with `FISHHAWK_GATE_IMAGE` set, so
+  each gate runs in its own container; on the clone paths a repository's own
+  verify serialisation (this repository's verify lock, § "The verify lock")
+  still applies inside the gate. `preview-target` above 1 needs that many
+  independent preview targets.
+
   `FISHHAWK_HOST_IMPLEMENT_LIMIT` (1 to 64, optional) is the host's ceiling on
   its `local-implement:<host>` group. The heartbeat declares it as
   `host_implement_limit` (ADR-104 A3 item 2), and the server caps the group at

@@ -158,16 +158,22 @@ row also DECLARES the host's admission limits (`host_capacity` up to 64, and
 the `host_implement_limit` ceiling) for the token's own label and account, so
 the route carries admission reach for that one host: a stolen dispatcher token
 can size its own host's `host:<label>:capacity` up to 64 while its heartbeat
-stays fresh. It cannot start, approve or dispatch a stage, and it reaches no
-other host's or account's limits. It writes no audit row, because a heartbeat
+stays fresh. Since Amendment A6 (#5661) it also declares `host_group_limits`,
+so the same token can size its own host's `local-verify:<label>`,
+`host:<label>:preview-target` and other host groups up to 64 each. It cannot
+start, approve or dispatch a stage, and it reaches no other host's or
+account's limits. It writes no audit row, because a heartbeat
 is state, not an event.
 
 Fields: `interval_seconds`, `started_at`, `last_tick_at`,
 `last_complete_tick_at` (omitted when unknown), `paused`, `tick_failure_code`,
 `daily_cap`, `spawns_today`, `spawns_day` (UTC `YYYY-MM-DD`), `in_flight`,
-`run_refusals`, and the optional declaration `host_capacity` and
-`host_implement_limit` (ADR-094 A5; omitted when not declared, JSON `null`
-reads absent). Each refusal carries `run_id`, `stage_id`, `code`, `detail`,
+`run_refusals`, and the optional three-part declaration: `host_capacity` and
+`host_implement_limit` (ADR-094 A5) and `host_group_limits` (A6, an object
+mapping a host group NAME to its limit: `verify` sizes `local-verify:<label>`,
+`preview-target` and any other name `<n>` size `host:<label>:<n>`). Each part
+is omitted when not declared; JSON `null` reads absent, and so does `{}` for
+`host_group_limits`. Each refusal carries `run_id`, `stage_id`, `code`, `detail`,
 `disposition`, `budget_source`, `first_at` and `last_at`.
 
 - `disposition` is the dispatcher's reading of the refusal, a closed set:
@@ -187,7 +193,10 @@ Ingest rules, applied in this order:
    field `body`. A `host_capacity` or `host_implement_limit` that is not an
    integer literal (a string, `4.5`, `4.0`, `4e0`, a boolean, an object or an
    array) is a 400 naming that field: a type error is structural (ADR-104 A2
-   item 5).
+   item 5). So is a `host_group_limits` that is not an object (field
+   `host_group_limits`) or an entry that is not an integer literal, JSON
+   `null` included (field `host_group_limits.<key>`, bare `host_group_limits`
+   when the key is not echo-safe, below). The A5 fields are named first.
 2. **One bad entry never blanks a dispatcher** (`DropInvalidRefusals`): an
    entry whose `code` is not 1–64 bytes of `[a-z0-9_:.-]`, whose
    `disposition` is outside its set, or whose `budget_source` is outside its
@@ -202,19 +211,45 @@ Ingest rules, applied in this order:
    grammar after that is stored as `invalid_tick_failure_code`
    (`TickFailureCodeInvalid`): the field reaches every item the record decides,
    so it carries a code, never free text.
-4. **An out-of-range declaration drops, the heartbeat stays**
-   (`DropInvalidDeclaration`, ADR-094 A5 item 1): when either declared value
-   is outside 1–64 (`MinDeclaredLimit`, `MaxDeclaredLimit`), an integer
-   literal that overflows `int` included, BOTH fields are cleared. The 200
-   reports `"dropped_declaration": "<field>"` (host_capacity checked first) and
-   the row records the same field name. The rest of the heartbeat is stored.
+4. **An invalid declaration drops WHOLE, the heartbeat stays** (ADR-094 A5
+   item 1, A6 item 1): any invalid part clears ALL THREE parts at one
+   clearing point (`DropDeclaration`), so a half-applied declaration never
+   governs. Invalid means a `host_capacity` or `host_implement_limit` outside
+   1–64 (`MinDeclaredLimit`, `MaxDeclaredLimit`, an integer literal that
+   overflows `int` included), or a `host_group_limits` with more than 16
+   (`MaxHostGroupLimits`) RAW keys, or with a reserved key (`capacity`,
+   `implement`), a key outside the workflow-v2 group-name pattern
+   `^[a-z0-9][a-z0-9._-]{0,62}$` compared exactly (`ValidHostGroupLimitKey`),
+   a DUPLICATE key, or a value outside 1–64. The server's ingest walks the
+   object token by token, so it sees a duplicate key a map decode would
+   collapse, and passes the raw keys to `InvalidDeclarationField`.
+   Precedence: `host_capacity`, then `host_implement_limit`, then
+   `host_group_limits` (the entry cap first, then the first offending key in
+   sorted byte order). The 200 reports `"dropped_declaration": "<field>"`:
+   `host_capacity`, `host_implement_limit`, bare `host_group_limits` (too many
+   entries), or `host_group_limits.<key>` (`HostGroupLimitField`). The key is
+   echoed only when it is echo-safe (`EchoSafeHostGroupLimitKey`: 1–64 bytes
+   of `[A-Za-z0-9._-]`, wider than the key grammar so `capacity`, `Verify` and
+   a 64-byte key are named in full); otherwise the field is bare
+   `host_group_limits`, so no arbitrary dispatcher text reaches the row. A
+   reader re-validates a stored value with `ValidDroppedDeclaration`. The row
+   records the field and its cause (`DeclarationDropCause`: `out_of_range`,
+   `reserved_key`, `invalid_key`, `duplicate_key` or `too_many_entries`); the
+   cause is not on the wire. The rest of the heartbeat is stored.
 
 Each upsert replaces the whole payload, so a heartbeat that omits a
-declaration field removes that field's earlier declaration, and an
-out-of-range heartbeat carries no earlier declaration forward. The row's
-payload holds the server-only `dropped_declaration` beside the heartbeat
-fields (`dispatcherheartbeat.storedPayload`); the wire type never gains that
-key.
+declaration field removes that field's earlier declaration, and a dropped
+declaration carries no earlier declaration forward. The row's payload holds
+the server-only `dropped_declaration` and `dropped_declaration_cause` beside
+the heartbeat fields (`dispatcherheartbeat.storedPayload`); the wire type
+never gains those keys.
+
+`ParseHostGroupLimitList` parses a `<name>=<n>` list under the same key and
+value rules (whitespace around entries ignored; an empty entry, a duplicate,
+reserved or invalid name, an invalid value or more than 16 entries is an
+error naming the entry). fishhawkd uses it for `--default-host-group-limit` /
+`FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS` (`backend/README.md`), and the
+dispatcher's `FISHHAWK_HOST_GROUP_LIMITS` declaration is to use it (#5662).
 
 The 200 also echoes `host_label`: the label the server stored the row under,
 which is the token subject's `host-dispatcher/<host>`, never a body value. A

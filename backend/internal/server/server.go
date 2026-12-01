@@ -996,6 +996,20 @@ type Config struct {
 	// concurrency.DefaultHostCapacity. See resolveHostLimits.
 	DefaultHostCapacity int
 
+	// DefaultHostGroupLimits is fishhawkd's repeatable
+	// --default-host-group-limit <name>=<n> / FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS
+	// (ADR-094 Amendment A6 item 2(b)), keyed by host group NAME (verify for
+	// local-verify:<host>, preview-target and any other <n> for
+	// host:<host>:<n>): rung (b) of a host-scoped group's governing limit,
+	// used when no FRESH dispatcher heartbeat for the run's exact account and
+	// the marker's label declares a valid host_group_limits entry for that
+	// name, applied to every label. Nil means unset, and the ladder falls to
+	// the built-in 1 (concurrency.DefaultVerifyLimit for verify, the
+	// host-scoped group fallback otherwise). fishhawkd refuses start-up on an
+	// invalid list (hostdispatcher.ParseHostGroupLimitList); a reader
+	// re-checks each entry as defence in depth.
+	DefaultHostGroupLimits map[string]int
+
 	// HostAdmissionHold is the optional, default-off INTERIM dispatch hold
 	// (E85.11 / #4330): while it reads held, the host-dispatch marker
 	// refuses a NEW admission — a stage at pending OR

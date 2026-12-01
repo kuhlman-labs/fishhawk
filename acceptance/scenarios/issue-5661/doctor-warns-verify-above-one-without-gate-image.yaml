@@ -1,0 +1,14 @@
+id: scenario:issue-5661/doctor-warns-verify-above-one-without-gate-image
+statement: When the server's governing verify limit for this host label is above 1 and this MCP process has FISHHAWK_GATE_IMAGE unset, the fishhawk_doctor tool result's host_capacity rung lists the governing host groups (verify, preview-target) with limit and source. Its warning names FISHHAWK_GATE_IMAGE; with verify at 1, or with a gate image set, there is no such warning.
+verify_hint: 'MCP tool result: the fishhawk_doctor tool''s host_capacity.governing.host_groups and host_capacity.warning; the deciding hermetic test is TestApplyGoverningHostCapacity_VerifyAboveOneWithoutGateImageWarns in backend/internal/mcpserver/onboard_test.go. Non-blocking because raising the governing verify limit on the preview needs a restart or a dispatcher declaration.'
+steps: 'Live: ran the fishhawk_doctor tool through fishhawk-mcp-shim (built from the sanctioned checkout) against http://localhost:8090 with a run-bound fhm_ and FISHHAWK_HOST_LABEL=acc-5615-label. host_capacity reads governing_check=unverified (403), with no host_groups and no gate-image warning, so the verify>1 arm cannot be raised live. Posture B in the sanctioned checkout with FISHHAWK_GATE_IMAGE unset: cd backend && go test ./internal/mcpserver/ -count=1 -v -run ''TestApplyGoverningHostCapacity|TestGoverningHostGroupViews_Bounded|TestHostGoverningLimits_HostGroupsIgnoresUnknownKinds''.'
+assertions:
+    expected: rung lists verify/preview-target with limit and source; FISHHAWK_GATE_IMAGE warning only when verify>1 and image unset
+    observed_at_record: 'The deciding test TestApplyGoverningHostCapacity_VerifyAboveOneWithoutGateImageWarns PASSES: it warns at verify 2 and 64 with no image, and is quiet at verify 2 with an image, at verify 1, with no verify entry, and when the read is unverified. TestApplyGoverningHostCapacity_DroppedDeclarationNamesInput, TestGoverningHostGroupViews_Bounded and TestHostGoverningLimits_HostGroupsIgnoresUnknownKinds also pass: host_groups lists verify then preview-target, capped at 34. TestDoctor_HostGroupsGoverningAndGateImageWarning could not run: the sandbox refuses loopback dials to httptest.'
+    repro_handle: cd backend && go test ./internal/mcpserver/ -count=1 -run 'TestApplyGoverningHostCapacity|TestHostGoverningLimits_HostGroupsIgnoresUnknownKinds'
+origin:
+    issue: 5661
+    pr: 5831
+    run_id: 86cdfe55-072d-4da5-b274-101e11c2114b
+    head_sha: 3c5ef3c31fc6e92e4150c160e3d6ab8823bd64d0
+    recorded_at: 2026-12-01T00:51:58Z

@@ -706,10 +706,13 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 	// Every stage that reaches this arm with a slot store wired is grouped
 	// (ADR-094 D4/D5, #4241): it holds one slot of host:<host>:capacity at
 	// the host's governing capacity, resolved ONCE here before Admit
-	// (ADR-094 A5, resolveHostLimits). A fresh declared host_implement_limit
-	// caps local-implement:<host> (applyHostImplementCeiling), and a request
-	// capacity that differs from the governing one is answered with
-	// capacity_warning on the 200 and on the queued 409.
+	// (ADR-094 A5, resolveHostLimits). The same resolved limits size every
+	// other host-scoped group of the set (local-verify:<host>,
+	// host:<host>:preview-target, ...; ADR-094 A6, applyHostGroupLimits). A
+	// fresh declared host_implement_limit caps local-implement:<host>
+	// (applyHostImplementCeiling), and a request capacity that differs from
+	// the governing one is answered with capacity_warning on the 200 and on
+	// the queued 409.
 	var groups []concurrency.GroupRequest
 	var capWarning *hostCapacityWarning
 	grouped := false
@@ -717,7 +720,7 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 		limits := s.resolveHostLimits(r.Context(), runRow, host)
 		capWarning = capacityWarning(body.capacity, limits)
 		var rerr error
-		groups, rerr = s.resolveStageConcurrency(r.Context(), runRow, stage, host, limits.capacity)
+		groups, rerr = s.resolveStageConcurrency(r.Context(), runRow, stage, host, limits)
 		groups = applyHostImplementCeiling(groups, host, limits.implementLimit)
 		grouped = true
 		if rerr != nil {
