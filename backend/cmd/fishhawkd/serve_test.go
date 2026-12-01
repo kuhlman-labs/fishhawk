@@ -9211,6 +9211,11 @@ func TestServeRegistersStallWatchFlags(t *testing.T) {
 	if !strings.Contains(enable, "Off by default") || !strings.Contains(enable, "never retries") {
 		t.Errorf("--enable-stall-watch usage lost its off-by-default / page-only text; got %q", enable)
 	}
+	// ADR-152 D2 (#4832): the third condition's bound is the merge-queue
+	// approval wait, not --stall-watch-threshold.
+	if !strings.Contains(enable, "merge-queue approval wait") || !strings.Contains(enable, "not --stall-watch-threshold") {
+		t.Errorf("--enable-stall-watch usage does not name the merge-base condition's approval-wait bound; got %q", enable)
+	}
 	for flagName, want := range map[string]time.Duration{
 		"stall-watch-threshold": 30 * time.Minute,
 		"stall-watch-interval":  5 * time.Minute,
@@ -9357,6 +9362,7 @@ func TestServeGo_StallWatchTickerWiring(t *testing.T) {
 	want := map[string]string{
 		"FailedStages": "stallWatchScanner(srv.ScanFailedStageStalls)",
 		"Children":     "stallWatchScanner(srv.ScanUndispatchedChildStalls)",
+		"MergeBase":    "stallWatchScanner(srv.ScanMergeBaseOverdue)",
 		"Threshold":    "*stallWatchThreshold",
 		"Lookback":     "*stallWatchLookback",
 		"Interval":     "*stallWatchInterval",
