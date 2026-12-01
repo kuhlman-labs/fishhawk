@@ -1362,6 +1362,15 @@ func seedScopedImplementRun(ctx context.Context, t *testing.T, fx *localRunnerFi
 // and the exit error.
 func runImplementRunner(ctx context.Context, t *testing.T, fx *localRunnerFixture, r *runpkg.Run, stage *runpkg.Stage, workDir, fakeDir string, extraArgs ...string) (string, error) {
 	t.Helper()
+	return runImplementRunnerEnv(ctx, t, fx, r, stage, workDir, fakeDir, nil, extraArgs...)
+}
+
+// runImplementRunnerEnv is runImplementRunner with extraEnv appended to the
+// runner SUBPROCESS's environment only (a later KEY= wins over the inherited
+// one). The test process's own environment is untouched, so forcing env can
+// never reach pgtest's process-wide container setup.
+func runImplementRunnerEnv(ctx context.Context, t *testing.T, fx *localRunnerFixture, r *runpkg.Run, stage *runpkg.Stage, workDir, fakeDir string, extraEnv []string, extraArgs ...string) (string, error) {
+	t.Helper()
 	args := []string{
 		"--run-id", r.ID.String(),
 		"--backend-url", fx.url,
@@ -1388,6 +1397,7 @@ func runImplementRunner(ctx context.Context, t *testing.T, fx *localRunnerFixtur
 		runnerEnv = append(runnerEnv, e)
 	}
 	runnerEnv = append(runnerEnv, "GH_TOKEN=", "GITHUB_TOKEN=", "GH_CONFIG_DIR="+ghConfigDir)
+	runnerEnv = append(runnerEnv, extraEnv...)
 	cmd.Env = runnerEnv
 	var out bytes.Buffer
 	cmd.Stdout = &out
@@ -1674,6 +1684,176 @@ func TestE2E_LocalRunner_ImplementTraceTimeFailure_KeepsVerifyPin(t *testing.T) 
 	}
 	if gotRun.PullRequestURL != nil {
 		t.Errorf("run.PullRequestURL = %q, want nil", *gotRun.PullRequestURL)
+	}
+}
+
+// gateNoVerdictSpecYAML opts the implement stage into the workflow-v1.5
+// verification_reported required outcome. Like traceTimeForbiddenSpecYAML it
+// lives ONLY on the run row's cached spec, so only the backend's trace-time
+// policy re-evaluation reads it (#5812).
+const gateNoVerdictSpecYAML = `version: "1.5"
+workflows:
+  feature_change:
+    stages:
+      - id: plan
+        type: plan
+        executor:
+          agent: claude-code
+        produces:
+          - artifact: plan
+            schema: standard_v1
+      - id: implement
+        type: implement
+        executor:
+          agent: claude-code
+        constraints:
+          - required_outcomes:
+              - verification_reported
+        produces:
+          - artifact: pull_request
+`
+
+// TestE2E_LocalRunner_ImplementGateRefused_TraceTimeFailsC_Retryable is the
+// real-runner cross-boundary test for #5812. The runner SUBPROCESS alone
+// runs with FISHHAWK_GATE_ISOLATION=container and no gate image, so
+// gateiso.Select refuses every committed-tree verify gate (mode=container
+// with the container path unavailable) and the verify never executes. The
+// test process's environment is never changed, so pgtest's process-wide
+// setup cannot see the forcing env (binding condition C3). It asserts,
+// across the real runner's no_verdict stamp and gate_evidence composer, the
+// real trace handler's policy re-evaluation and switch, and real Postgres:
+//
+//   - the runner exits non-zero and its log carries the
+//     `gate isolation refused:` signature, so the forcing assumption held
+//     and the test cannot pass vacuously;
+//   - the stored RAW bundle's gate_evidence carries a failed verify run
+//     declaring no_verdict "refused";
+//   - the implement stage is failed category C with a
+//     verify_gate_no_verdict: reason naming refused (before #5812 it was
+//     category B);
+//   - the runner's own /pull-request failure report still arrives
+//     (pull_request_failed) and keeps that C, with no verify_resume_checkpoint;
+//   - run.RetryStage (the decision fishhawk_retry_stage ->
+//     POST /v0/stages/{id}/retry makes) admits the stage back to pending.
+func TestE2E_LocalRunner_ImplementGateRefused_TraceTimeFailsC_Retryable(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available; skipping gate-refused no-verdict E2E")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("sh claude shim; skipping on windows")
+	}
+	fx := newLocalRunnerFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	r, implStage := seedScopedImplementRun(ctx, t, fx, "deadbeef-gatenoverdict", gateNoVerdictSpecYAML)
+	workDir := t.TempDir()
+	gitRepoInit(t, workDir)
+	fakeDir := writeClaudeShim(t, "printf '{\"type\":\"result\"}\\n'\necho 'package main' > added.txt\n")
+
+	// Forcing env for the runner subprocess ONLY: mode=container with no
+	// image and no build makes every committed-tree gate refuse
+	// (runner/internal/gateiso/select.go, the ModeContainer arm).
+	forceRefusal := []string{
+		"FISHHAWK_GATE_ISOLATION=container",
+		"FISHHAWK_GATE_IMAGE=",
+		"FISHHAWK_GATE_BUILD=",
+		"FISHHAWK_DEPLOYMENT_PROFILE=",
+	}
+	out, runErr := runImplementRunnerEnv(ctx, t, fx, r, implStage, workDir, fakeDir, forceRefusal, "--verify-cmd", "true")
+	logs := runnerLogLines(out)
+	if runErr == nil {
+		t.Fatalf("runner exited 0; expected a failure on the refused verify gate\noutput:\n%s", logs)
+	}
+	if !strings.Contains(out, "gate isolation refused:") {
+		t.Fatalf("runner log carries no `gate isolation refused:` signature; the forced refusal did not happen, "+
+			"so this test no longer exercises a never-executed gate\noutput:\n%s", logs)
+	}
+	if os.Getenv("FISHHAWK_GATE_ISOLATION") == "container" {
+		t.Errorf("the test process carries FISHHAWK_GATE_ISOLATION=container; the forcing env must reach the runner subprocess only")
+	}
+
+	// The signed RAW bundle carries the runner's declaration.
+	var rawHash string
+	for _, e := range stageAudit(ctx, t, fx, r.ID, implStage.ID, "trace_uploaded") {
+		var p struct {
+			Variant     string `json:"variant"`
+			ContentHash string `json:"content_hash"`
+		}
+		if err := json.Unmarshal(e.Payload, &p); err == nil && p.Variant == string(tracestore.VariantRaw) {
+			rawHash = p.ContentHash
+		}
+	}
+	if rawHash == "" {
+		t.Fatalf("no raw trace_uploaded audit row for the stage\noutput:\n%s", logs)
+	}
+	rc, err := fx.traceStore.Get(ctx, tracestore.BundleRef{RunID: r.ID, Variant: tracestore.VariantRaw, ContentHash: rawHash})
+	if err != nil {
+		t.Fatalf("get raw bundle: %v", err)
+	}
+	raw, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatalf("read raw bundle: %v", err)
+	}
+	ev, err := bundle.ExtractGateEvidence(raw)
+	if err != nil {
+		t.Fatalf("ExtractGateEvidence: %v\noutput:\n%s", err, logs)
+	}
+	declared := false
+	for _, vr := range ev.VerifyRuns {
+		if !vr.Superseded && vr.Outcome == "failed" && vr.NoVerdict == "refused" && vr.HeadSHA != "" {
+			declared = true
+		}
+	}
+	if !declared {
+		t.Fatalf("gate_evidence.verify_runs = %+v, want a failed terminal run declaring no_verdict refused with a head_sha\noutput:\n%s",
+			ev.VerifyRuns, logs)
+	}
+
+	got, err := fx.runRepo.GetStage(ctx, implStage.ID)
+	if err != nil {
+		t.Fatalf("GetStage: %v", err)
+	}
+	if got.State != runpkg.StageStateFailed {
+		t.Fatalf("implement stage State = %q, want failed\noutput:\n%s", got.State, logs)
+	}
+	if got.FailureCategory == nil || *got.FailureCategory != runpkg.FailureC {
+		cat, reason := "<nil>", "<nil>"
+		if got.FailureCategory != nil {
+			cat = string(*got.FailureCategory)
+		}
+		if got.FailureReason != nil {
+			reason = *got.FailureReason
+		}
+		t.Errorf("FailureCategory = %s (reason %q), want C (the verify gate never executed)", cat, reason)
+	}
+	if got.FailureReason == nil {
+		t.Fatalf("FailureReason is nil, want the verify_gate_no_verdict reason")
+	}
+	reason := *got.FailureReason
+	if !strings.HasPrefix(reason, "verify_gate_no_verdict:") || !strings.Contains(reason, "runner-declared disposition refused:") {
+		t.Errorf("FailureReason = %q, want the verify_gate_no_verdict: reason naming refused", reason)
+	}
+
+	// The runner's committed gate failed, so the #5535 trace-time
+	// short-circuit (OK passes only) does not apply: it still sends its own
+	// /pull-request failure report. failPullRequestStageWith sees the stage
+	// already failed, so the trace-time C and reason above survive it and no
+	// #4190 reverify checkpoint arms.
+	if prFails := stageAudit(ctx, t, fx, r.ID, implStage.ID, "pull_request_failed"); len(prFails) != 1 {
+		t.Errorf("pull_request_failed audit rows = %d, want 1 (the runner's own failure report for the failed committed gate)\noutput:\n%s", len(prFails), logs)
+	}
+	if cps := stageAudit(ctx, t, fx, r.ID, implStage.ID, "verify_resume_checkpoint"); len(cps) != 0 {
+		t.Errorf("verify_resume_checkpoint audit rows = %d, want 0 (a trace-time C never arms a reverify checkpoint)", len(cps))
+	}
+
+	dec, err := runpkg.RetryStage(ctx, fx.runRepo, implStage.ID, runpkg.RetryOptions{})
+	if err != nil {
+		t.Fatalf("RetryStage on the verify_gate_no_verdict stage = %v, want nil (category C is retryable)", err)
+	}
+	if dec.Stage.State != runpkg.StageStatePending {
+		t.Errorf("post-retry stage State = %q, want pending", dec.Stage.State)
 	}
 }
 

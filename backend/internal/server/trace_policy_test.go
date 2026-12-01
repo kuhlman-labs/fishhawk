@@ -946,6 +946,405 @@ func TestShipTrace_VerifyInfraTempFail_ParkBudgetExhaustsToTerminal(t *testing.T
 	}
 }
 
+// noVerdictHead and noVerdictTree are the committed-tree identity the #5812
+// no-verdict fixtures declare; noVerdictOtherHead / noVerdictOtherTree name
+// a different commit and tree.
+const (
+	noVerdictHead      = "0123456789abcdef0123456789abcdef01234567"
+	noVerdictTree      = "89abcdef0123456789abcdef0123456789abcdef"
+	noVerdictOtherHead = "fedcba9876543210fedcba9876543210fedcba98"
+	noVerdictOtherTree = "76543210fedcba9876543210fedcba9876543210"
+)
+
+// noVerdictRun is a runner-shaped committed-tree verify_run over
+// noVerdictHead / noVerdictTree. A non-empty disposition is the runner's
+// no_verdict declaration; "" omits the key, as the runner does.
+func noVerdictRun(exit int, disposition string) map[string]any {
+	r := map[string]any{
+		"command":     "scripts/verify-change",
+		"exit_code":   exit,
+		"outcome":     "failed",
+		"head_sha":    noVerdictHead,
+		"tree_sha":    noVerdictTree,
+		"output_tail": "gate isolation refused: no safe gate runtime",
+	}
+	if disposition != "" {
+		r["no_verdict"] = disposition
+	}
+	return r
+}
+
+// noVerdictEvidence is the runner-shaped gate_evidence of a committed-tree
+// verify gate that reached no verdict: a failed verify_summary over one
+// terminal run carrying exit and (when non-empty) the no_verdict value.
+func noVerdictEvidence(exit int, disposition string) *gateEvidenceSpec {
+	return &gateEvidenceSpec{
+		verifySummary: map[string]any{"outcome": "failed", "iterations": 1, "max_iterations": 3},
+		verifyRuns:    []map[string]any{noVerdictRun(exit, disposition)},
+	}
+}
+
+// shipNoVerdictTrace ships one no-verdict trace through a server wired with
+// the real orchestrator and returns the policy fixture's repo and audit.
+func shipNoVerdictTrace(t *testing.T, ev *gateEvidenceSpec) (*policyRunRepo, *auditFake) {
+	t.Helper()
+	changed := []map[string]string{{"path": "backend/main.go", "status": "M"}}
+	s, sf, repo, au := newVerifyTempFailTraceServer(t, testWorkflowSpecRequireVerification, changed)
+	b := makeTestBundleWithGateEvidence(t, changed, ev)
+	priv, _ := sf.issue(t, repo.runRow.ID)
+	w := shipRequest(t, s, repo.runRow.ID, repo.stage.ID, "raw", priv, b, "")
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("status = %d:\n%s", w.Code, w.Body.String())
+	}
+	pl := decodePolicyPayload(t, au)
+	if pl.Passed || len(pl.Violations) != 1 || pl.Violations[0].Constraint != "required_outcomes" {
+		t.Fatalf("policy payload passed=%v violations=%+v, want exactly the one verification_reported violation",
+			pl.Passed, pl.Violations)
+	}
+	return repo, au
+}
+
+// assertNoVerdictFailedC asserts the #5812 arm's committed state: the stage
+// failed category C with the verify_gate_no_verdict reason naming
+// disposition, the run parked (never failed), and run.RetryStage (the seam
+// behind fishhawk_retry_stage / POST /v0/stages/{id}/retry) admitting the
+// stage back to pending.
+func assertNoVerdictFailedC(t *testing.T, repo *policyRunRepo, au *auditFake, disposition string) {
+	t.Helper()
+	if repo.stage.State != run.StageStateFailed {
+		t.Fatalf("stage state = %q, want failed", repo.stage.State)
+	}
+	if repo.stage.FailureCategory == nil || *repo.stage.FailureCategory != run.FailureC {
+		t.Fatalf("FailureCategory = %v (reason %v), want C (the gate reached no verdict)",
+			repo.stage.FailureCategory, derefReason(repo.stage.FailureReason))
+	}
+	reason := derefReason(repo.stage.FailureReason)
+	if reason != verifyGateNoVerdictTraceReason(disposition) ||
+		!strings.HasPrefix(reason, "verify_gate_no_verdict:") ||
+		!strings.Contains(reason, "runner-declared disposition "+disposition+":") {
+		t.Errorf("FailureReason = %q, want verifyGateNoVerdictTraceReason(%q)", reason, disposition)
+	}
+	if n := countRunTransitionsTo(repo, run.StateFailed); n != 0 {
+		t.Errorf("run transitions to failed = %d, want 0 (category-C implement failure parks the run)", n)
+	}
+	if n := countTraceAuditCategory(au, run.CategoryStageInfraParked); n != 1 {
+		t.Errorf("%s rows = %d, want 1", run.CategoryStageInfraParked, n)
+	}
+	dec, err := run.RetryStage(context.Background(), repo, repo.stage.ID, run.RetryOptions{})
+	if err != nil {
+		t.Fatalf("RetryStage on the verify_gate_no_verdict stage = %v, want nil", err)
+	}
+	if dec.Stage.State != run.StageStatePending {
+		t.Errorf("post-retry state = %q, want pending", dec.Stage.State)
+	}
+}
+
+// assertNoVerdictTwinFailedB asserts the undeclared twin's committed state:
+// the genuine category B, the run failed, and retry refused.
+func assertNoVerdictTwinFailedB(t *testing.T, repo *policyRunRepo) {
+	t.Helper()
+	if repo.stage.State != run.StageStateFailed {
+		t.Fatalf("stage state = %q, want failed", repo.stage.State)
+	}
+	if repo.stage.FailureCategory == nil || *repo.stage.FailureCategory != run.FailureB {
+		t.Fatalf("FailureCategory = %v (reason %v), want B (no runner declaration)",
+			repo.stage.FailureCategory, derefReason(repo.stage.FailureReason))
+	}
+	if reason := derefReason(repo.stage.FailureReason); reason != policyViolationsTraceReason {
+		t.Errorf("FailureReason = %q, want the category-B re-evaluation reason", reason)
+	}
+	if n := countRunTransitionsTo(repo, run.StateFailed); n != 1 {
+		t.Errorf("run transitions to failed = %d, want 1", n)
+	}
+	if _, err := run.RetryStage(context.Background(), repo, repo.stage.ID, run.RetryOptions{}); !errors.Is(err, run.ErrRetryNotApplicable) {
+		t.Errorf("RetryStage on a category-B stage = %v, want ErrRetryNotApplicable", err)
+	}
+}
+
+// TestShipTrace_PolicyReEval_VerifyGateNoVerdict_FailedC_Retryable is the
+// #5812 cross-boundary assertion: a real trace upload whose committed-tree
+// verify gate declared a runner no_verdict disposition, and whose ONLY
+// policy violation is the resulting verification_reported one, crosses the
+// bundle extractor, the policy evaluator, the trace switch, run.FailStage,
+// the real orchestrator's infra-park decision and run.RetryStage. Each row's
+// twin ships the SAME bundle minus no_verdict and stays category B, so the
+// declaration alone decides C. Counterfactual vehicle for the trace.go
+// switch arm: neutralise it and every row records B.
+func TestShipTrace_PolicyReEval_VerifyGateNoVerdict_FailedC_Retryable(t *testing.T) {
+	for _, tc := range []struct {
+		disposition string
+		exit        int
+	}{
+		{verifyNoVerdictRefused, -1},
+		{verifyNoVerdictUnavailable, -1},
+		{verifyNoVerdictLaunchFailed, -1},
+		{verifyNoVerdictTimedOut, -1},
+		{verifyNoVerdictLockContended, 73},
+	} {
+		t.Run(tc.disposition, func(t *testing.T) {
+			repo, au := shipNoVerdictTrace(t, noVerdictEvidence(tc.exit, tc.disposition))
+			assertNoVerdictFailedC(t, repo, au, tc.disposition)
+		})
+		t.Run(tc.disposition+"/undeclared_twin", func(t *testing.T) {
+			repo, _ := shipNoVerdictTrace(t, noVerdictEvidence(tc.exit, ""))
+			assertNoVerdictTwinFailedB(t, repo)
+		})
+	}
+}
+
+// TestShipTrace_PolicyReEval_VerifyGateNoVerdict_OOMKilled_FailedC pins the
+// reserved ADR-102 A2 value (#5807): a declared oom_killed is a member of
+// the closed set and records C; the same trace without it records B.
+func TestShipTrace_PolicyReEval_VerifyGateNoVerdict_OOMKilled_FailedC(t *testing.T) {
+	t.Run("declared", func(t *testing.T) {
+		repo, au := shipNoVerdictTrace(t, noVerdictEvidence(-1, verifyNoVerdictOOMKilled))
+		assertNoVerdictFailedC(t, repo, au, "oom_killed")
+	})
+	t.Run("undeclared_twin", func(t *testing.T) {
+		repo, _ := shipNoVerdictTrace(t, noVerdictEvidence(-1, ""))
+		assertNoVerdictTwinFailedB(t, repo)
+	})
+}
+
+// TestVerifyGateNoVerdictOnly_Refusals is the predicate's fail-closed table
+// (#5812, binding condition C1). Each false row isolates ONE check: with
+// that check deleted the row's bundle otherwise satisfies every other
+// check, so the row flips to true. The true rows pin what the guard must
+// NOT refuse (an executed red on another commit and tree, an exit-75
+// no-verdict on the same head, empty trees that must not match).
+func TestVerifyGateNoVerdictOnly_Refusals(t *testing.T) {
+	changed := []map[string]string{{"path": "backend/main.go", "status": "M"}}
+	withRun := func(r map[string]any, kv ...any) map[string]any {
+		out := map[string]any{}
+		for k, v := range r {
+			out[k] = v
+		}
+		for i := 0; i+1 < len(kv); i += 2 {
+			k := kv[i].(string)
+			if kv[i+1] == nil {
+				delete(out, k)
+				continue
+			}
+			out[k] = kv[i+1]
+		}
+		return out
+	}
+	declared := noVerdictRun(-1, verifyNoVerdictRefused)
+	failedSummary := map[string]any{"outcome": "failed", "iterations": 2, "max_iterations": 3}
+	for _, tc := range []struct {
+		name           string
+		evidence       *gateEvidenceSpec
+		stageType      run.StageType
+		unknownStage   bool
+		extraViolation bool
+		noViolations   bool
+		want           bool
+	}{
+		{name: "declared_control", evidence: noVerdictEvidence(-1, verifyNoVerdictRefused), want: true},
+		// Closed-set check: no declaration.
+		{name: "undeclared_exit_minus_1", evidence: noVerdictEvidence(-1, ""), want: false},
+		// Closed-set check: a value outside the vocabulary. (The executed-red
+		// guard also refuses it: an unknown value counts as an executed red
+		// on its own head.)
+		{name: "unknown_value", evidence: noVerdictEvidence(-1, "bogus"), want: false},
+		// Closed-set check, isolated for an unknown value: on a run that did
+		// not fail (`skipped`) the executed-red guard does not apply, so only
+		// the closed-set membership check refuses "bogus".
+		{name: "unknown_value_skipped_terminal", evidence: &gateEvidenceSpec{
+			verifySummary: failedSummary,
+			verifyRuns:    []map[string]any{withRun(declared, "outcome", "skipped", "no_verdict", "bogus")},
+		}, want: false},
+		// Closed-set check, isolated: an undeclared terminal exit 75 is not an
+		// executed red, so only the closed-set check refuses it here (the
+		// verify_infra_tempfail arm owns that signature).
+		{name: "undeclared_exit_75_terminal", evidence: noVerdictEvidence(75, ""), want: false},
+		// C5: a never-executed `skipped` gate declares nothing and stays B
+		// (#5833).
+		{name: "undeclared_skipped_terminal", evidence: &gateEvidenceSpec{
+			verifySummary: failedSummary,
+			verifyRuns:    []map[string]any{withRun(declared, "outcome", "skipped", "no_verdict", nil)},
+		}, want: false},
+		// Empty-head check.
+		{name: "empty_head_sha", evidence: &gateEvidenceSpec{
+			verifySummary: failedSummary,
+			verifyRuns:    []map[string]any{withRun(declared, "head_sha", "")},
+		}, want: false},
+		// Zero-declared check: a failed summary over a passing run.
+		{name: "failed_summary_no_failing_run", evidence: &gateEvidenceSpec{
+			verifySummary: failedSummary,
+			verifyRuns:    []map[string]any{withRun(declared, "exit_code", 0, "outcome", "passed", "no_verdict", nil)},
+		}, want: false},
+		// Executed-red guard, head match: a superseded real red on the SAME
+		// head. It records no tree_sha, so only the head match can refuse it.
+		{name: "superseded_executed_red_same_head", evidence: &gateEvidenceSpec{
+			verifySummary: failedSummary,
+			verifyRuns: []map[string]any{
+				withRun(declared, "exit_code", 1, "no_verdict", nil, "superseded", true, "tree_sha", nil),
+				declared,
+			},
+		}, want: false},
+		// Executed-red guard, tree match (C1): the same tree judged red under
+		// a different head.
+		{name: "superseded_executed_red_same_tree_other_head", evidence: &gateEvidenceSpec{
+			verifySummary: failedSummary,
+			verifyRuns: []map[string]any{
+				withRun(declared, "exit_code", 1, "no_verdict", nil, "superseded", true, "head_sha", noVerdictOtherHead),
+				declared,
+			},
+		}, want: false},
+		// Executed-red guard, unknown value (C1): a superseded run on the
+		// same head whose no_verdict is outside the closed set fails closed.
+		{name: "superseded_unknown_value_same_head", evidence: &gateEvidenceSpec{
+			verifySummary: failedSummary,
+			verifyRuns: []map[string]any{
+				withRun(declared, "no_verdict", "bogus", "superseded", true),
+				declared,
+			},
+		}, want: false},
+		// Closed-set check on the terminal run: a declared superseded run
+		// does not cover an undeclared failing terminal run.
+		{name: "declared_superseded_undeclared_terminal", evidence: &gateEvidenceSpec{
+			verifySummary: failedSummary,
+			verifyRuns: []map[string]any{
+				withRun(declared, "superseded", true),
+				withRun(declared, "exit_code", 1, "no_verdict", nil),
+			},
+		}, want: false},
+		// Sole-violation check.
+		{name: "second_violation_forbidden_paths", evidence: noVerdictEvidence(-1, verifyNoVerdictRefused), extraViolation: true, want: false},
+		// Defense in depth: the switch only reaches the predicate with a
+		// non-empty violation list.
+		{name: "no_violations", evidence: noVerdictEvidence(-1, verifyNoVerdictRefused), noViolations: true, want: false},
+		// Stage guards.
+		{name: "plan_stage", evidence: noVerdictEvidence(-1, verifyNoVerdictRefused), stageType: run.StageTypePlan, want: false},
+		{name: "stage_read_error", evidence: noVerdictEvidence(-1, verifyNoVerdictRefused), unknownStage: true, want: false},
+		// Outcome check: a passed signal (a passed summary over a declared
+		// run) is not a failed gate.
+		{name: "passed_signal", evidence: &gateEvidenceSpec{
+			verifySummary: map[string]any{"outcome": "passed", "iterations": 1, "max_iterations": 3},
+			verifyRuns:    []map[string]any{declared},
+		}, want: false},
+		// The guard is commit-scoped: a real red on a different head AND a
+		// different tree was a different change, superseded by the fix.
+		{name: "executed_red_other_head_other_tree", evidence: &gateEvidenceSpec{
+			verifySummary: failedSummary,
+			verifyRuns: []map[string]any{
+				withRun(declared, "exit_code", 1, "no_verdict", nil, "superseded", true,
+					"head_sha", noVerdictOtherHead, "tree_sha", noVerdictOtherTree),
+				declared,
+			},
+		}, want: true},
+		// Empty trees never match: a real red on another head where both
+		// runs carry no tree_sha.
+		{name: "executed_red_other_head_both_trees_empty", evidence: &gateEvidenceSpec{
+			verifySummary: failedSummary,
+			verifyRuns: []map[string]any{
+				withRun(declared, "exit_code", 1, "no_verdict", nil, "superseded", true,
+					"head_sha", noVerdictOtherHead, "tree_sha", nil),
+				withRun(declared, "tree_sha", nil),
+			},
+		}, want: true},
+		// Only a FAILED run is an executed red: a superseded never-executed
+		// `skipped` run on the same head judged nothing.
+		{name: "superseded_skipped_same_head", evidence: &gateEvidenceSpec{
+			verifySummary: failedSummary,
+			verifyRuns: []map[string]any{
+				withRun(declared, "outcome", "skipped", "no_verdict", nil, "superseded", true),
+				declared,
+			},
+		}, want: true},
+		// Exit 75 is itself no-verdict (ADR-102 exit-code contract), so a
+		// superseded undeclared exit 75 on the same head is not an executed
+		// red.
+		{name: "superseded_exit_75_same_head", evidence: &gateEvidenceSpec{
+			verifySummary: failedSummary,
+			verifyRuns: []map[string]any{
+				withRun(declared, "exit_code", 75, "no_verdict", nil, "superseded", true),
+				declared,
+			},
+		}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, repo, _ := newPolicyTraceServer(t, changed)
+			if tc.stageType != "" {
+				repo.stage.Type = tc.stageType
+			}
+			b := makeTestBundleWithGateEvidence(t, changed, tc.evidence)
+			sig := verificationSignalFromBundle(b)
+			if sig == nil {
+				t.Fatal("fixture: verificationSignalFromBundle = nil, want a signal")
+			}
+			var vs []policy.Violation
+			if !tc.noViolations {
+				vs = append(vs, policy.Violation{Constraint: "required_outcomes", Detail: policy.VerificationNotPassedDetail(sig)})
+			}
+			if tc.extraViolation {
+				vs = append(vs, policy.Violation{Constraint: "forbidden_paths", Detail: "infra/terraform.tf matches infra/**"})
+			}
+			id := repo.stage.ID
+			if tc.unknownStage {
+				id = uuid.New()
+			}
+			if got := s.verifyGateNoVerdictOnly(context.Background(), id, b, vs); got != tc.want {
+				t.Errorf("verifyGateNoVerdictOnly = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestDeclaredVerifyNoVerdict pins the reason's value source: the LAST
+// non-superseded non-passing run's closed-set value, never an unknown one.
+func TestDeclaredVerifyNoVerdict(t *testing.T) {
+	changed := []map[string]string{{"path": "backend/main.go", "status": "M"}}
+	for _, tc := range []struct {
+		name string
+		runs []map[string]any
+		want string
+	}{
+		{"terminal", []map[string]any{noVerdictRun(-1, verifyNoVerdictRefused)}, "refused"},
+		{"last wins", []map[string]any{noVerdictRun(-1, verifyNoVerdictRefused), noVerdictRun(73, verifyNoVerdictLockContended)}, "lock_contended"},
+		{"unknown renders nothing", []map[string]any{noVerdictRun(-1, "refused; rm -rf /")}, ""},
+		{"undeclared", []map[string]any{noVerdictRun(-1, "")}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := makeTestBundleWithGateEvidence(t, changed, &gateEvidenceSpec{verifyRuns: tc.runs})
+			if got := declaredVerifyNoVerdict(b); got != tc.want {
+				t.Errorf("declaredVerifyNoVerdict = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	if got := declaredVerifyNoVerdict([]byte("not gzip")); got != "" {
+		t.Errorf("declaredVerifyNoVerdict(unreadable) = %q, want \"\"", got)
+	}
+}
+
+// TestVerifyNoVerdictValues_MatchSharedWireGolden pins trace.go's mirror of
+// the runner's no_verdict vocabulary to the shared golden the runner's
+// TestNoVerdictValues_MatchSharedWireGolden reads (#5812): the closed set
+// equals the golden's values exactly.
+func TestVerifyNoVerdictValues_MatchSharedWireGolden(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", "verify_no_verdict_values.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var g struct {
+		Values []string `json:"values"`
+	}
+	if err := json.Unmarshal(raw, &g); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]struct{}{}
+	for _, v := range g.Values {
+		want[v] = struct{}{}
+	}
+	if len(want) != len(g.Values) || len(want) == 0 {
+		t.Fatalf("golden values %q are empty or carry duplicates", g.Values)
+	}
+	if !reflect.DeepEqual(verifyNoVerdictDispositions, want) {
+		t.Errorf("verifyNoVerdictDispositions = %v, want the golden's values %v", verifyNoVerdictDispositions, want)
+	}
+}
+
 func TestShipTrace_PolicyReEval_NoDiffEvent_EmitsSkippedAndAdvances(t *testing.T) {
 	// Older-runner case (or stage that doesn't produce a diff): no
 	// git_diff event in the bundle. The trace handler emits a
@@ -2955,7 +3354,7 @@ func setTraceIDs(t *testing.T, repo *policyRunRepo, runID, stageID string) {
 	repo.stage.ID = uuid.MustParse(stageID)
 }
 
-// traceTimeArmFixture builds one of the four trace-time failure arms of
+// traceTimeArmFixture builds one of the five trace-time failure arms of
 // handleShipTrace over the fixed golden ids, returning the server and the
 // bundle (with no verify pin declared) that drives that arm.
 func traceTimeArmFixture(t *testing.T, arm string, g traceTimeFailureGolden) (*Server, *signingFake, *policyRunRepo, []byte) {
@@ -2981,6 +3380,10 @@ func traceTimeArmFixture(t *testing.T, arm string, g traceTimeFailureGolden) (*S
 		changed := []map[string]string{{"path": "backend/main.go", "status": "M"}}
 		s, sf, repo, _ = newVerifyTempFailTraceServer(t, testWorkflowSpecRequireVerification, changed)
 		b = makeTestBundleWithGateEvidence(t, changed, verifyTempFailEvidence())
+	case "verify_gate_no_verdict":
+		changed := []map[string]string{{"path": "backend/main.go", "status": "M"}}
+		s, sf, repo, _ = newVerifyTempFailTraceServer(t, testWorkflowSpecRequireVerification, changed)
+		b = makeTestBundleWithGateEvidence(t, changed, noVerdictEvidence(-1, verifyNoVerdictRefused))
 	case "policy_violations":
 		violating := []map[string]string{{"path": "infra/terraform.tf", "status": "M"}}
 		s, sf, repo, _ = newPolicyTraceServer(t, violating)
@@ -3001,7 +3404,7 @@ func traceTimeArmFixture(t *testing.T, arm string, g traceTimeFailureGolden) (*S
 // rendered only because verifyPinClause reads line 1 alone (PeekManifest).
 func TestShipTrace_TraceTimeFailure_ReasonsMatchWireGolden(t *testing.T) {
 	g := readTraceTimeFailureGolden(t)
-	for _, arm := range []string{"bundle_unreadable", "no_diff_captured", "verify_infra_tempfail", "policy_violations"} {
+	for _, arm := range []string{"bundle_unreadable", "no_diff_captured", "verify_infra_tempfail", "verify_gate_no_verdict", "policy_violations"} {
 		want, wantCat := g.reason(t, arm)
 		if !strings.HasSuffix(want, g.clause()) {
 			t.Fatalf("%s: golden reason does not end with the clause %q", arm, g.clause())
@@ -3121,7 +3524,7 @@ func TestVerifyPinClause_Shapes(t *testing.T) {
 	}
 }
 
-// TestTraceStageFailureKind pins the W1 classification table: the four
+// TestTraceStageFailureKind pins the W1 classification table: the five
 // trace-time arms are trace_rejected, the #877 gating reject is
 // implement_review_rejected, and anything else (an agent category-A reason, a
 // runner /pull-request reason, a non-failed stage, a nil reason) is "".
@@ -3138,6 +3541,7 @@ func TestTraceStageFailureKind(t *testing.T) {
 		{"bundle_unreadable", failed(bundleUnreadableTraceReason(errors.New("bundle: x"))), traceFailureKindTraceRejected},
 		{"no_diff_captured", failed(noDiffCapturedTraceReason), traceFailureKindTraceRejected},
 		{"verify_infra_tempfail", failed(verifyInfraTempFailTraceReason), traceFailureKindTraceRejected},
+		{"verify_gate_no_verdict", failed(verifyGateNoVerdictTraceReason(verifyNoVerdictRefused)), traceFailureKindTraceRejected},
 		{"policy violations with clause", failed(policyViolationsTraceReason + "; verified head " + strings.Repeat("a", 40) + " pinned at x"), traceFailureKindTraceRejected},
 		{"gating reject", failed(implementReviewGatingRejectReason), traceFailureKindImplementReviewRejected},
 		{"agent category A", failed(`verify command "scripts/verify-change" still failing after 2 iteration(s): boom`), ""},
