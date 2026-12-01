@@ -152,8 +152,22 @@ func createExternalRawDB(f fataler, cleanup func(func()), base string) string {
 	// every package in the test loop, so a connect can meet 53300
 	// too_many_connections or a connect-level failure (a unix-socket dial EAGAIN,
 	// ECONNREFUSED, a dial timeout, an EOF), and a single attempt silently leaked
-	// the database. A give-up is logged and recorded, never Fatalf'd.
-	attempt := func(ctx context.Context) error {
+	// the database. The DROP itself can meet the terminate-process 42501
+	// (pgTerminateProcessDenied, #5820). A give-up is logged and recorded, never
+	// Fatalf'd.
+	cleanup(rawDropCleanup(f, name, rawDropBudget, rawDropPolicy{
+		delay:              rawCreateDelay,
+		attemptTimeout:     rawDropAttemptTimeout,
+		maxConnectFailures: rawDropMaxConnectFailures,
+	}, rawDropAttempt(base, name)))
+	u.Path = "/" + name
+	return u.String()
+}
+
+// rawDropAttempt returns one drop attempt for the raw database name: connect to
+// base and run DROP DATABASE IF EXISTS ... WITH (FORCE).
+func rawDropAttempt(base, name string) func(context.Context) error {
+	return func(ctx context.Context) error {
 		c, err := pgx.Connect(ctx, base)
 		if err != nil {
 			return err
@@ -162,13 +176,6 @@ func createExternalRawDB(f fataler, cleanup func(func()), base string) string {
 		_, err = c.Exec(ctx, "DROP DATABASE IF EXISTS "+pgx.Identifier{name}.Sanitize()+" WITH (FORCE)")
 		return err
 	}
-	cleanup(rawDropCleanup(f, name, rawDropBudget, rawDropPolicy{
-		delay:              rawCreateDelay,
-		attemptTimeout:     rawDropAttemptTimeout,
-		maxConnectFailures: rawDropMaxConnectFailures,
-	}, attempt))
-	u.Path = "/" + name
-	return u.String()
 }
 
 // rawDropPolicy bounds one raw-database drop: delay is the wait between
@@ -186,8 +193,10 @@ type rawDropPolicy struct {
 // another attempt: the transient server refusals (isTransientPGRefusal) and
 // every non-PgError failure — the connect-level class (a unix-socket dial
 // EAGAIN or ECONNREFUSED, a dial or connect timeout, io.ErrUnexpectedEOF, a
-// closed conn). Any OTHER *pgconn.PgError is a definitive server answer (42501
-// insufficient_privilege, 28P01 invalid_password) that no retry changes. Context
+// closed conn). Any OTHER *pgconn.PgError is a definitive server answer (28P01
+// invalid_password, or a 42501 insufficient_privilege such as the DROP's own
+// "must be owner of database ...") that no retry changes; the one transient
+// 42501 is the terminate-process refusal isTransientPGRefusal names. Context
 // errors are not special-cased: retries end when the loop's OWN context ends.
 func isRetryableRawDropErr(err error) bool {
 	if err == nil {
@@ -291,6 +300,25 @@ func rawDropErr(name string) string {
 //   - connect-failure cap check removed       -> TestDropRawDB_ConnectFailureCap
 //   - per-attempt context.WithTimeout replaced by a plain cancel context
 //     -> TestDropRawDB_AttemptTimeoutIsRetried
+//
+// The terminate-process 42501 arm (#5820), each mutation run by hand against only
+// the tests it was predicted to redden; the sets below are the ones OBSERVED RED:
+//   - M1: isTransientPGRefusal's `case "42501"` arm deleted
+//     -> TestIsRetryableRawDropErr, TestIsTransientPGRefusal,
+//     TestDropRawDB_RetriesTerminateProcessRefusal,
+//     TestDropRawDB_TerminateRefusalIsBudgetBoundedNotCapped,
+//     TestDropRawDB_RealTerminateRefusalIsRetried (its classifier assertion on
+//     the real error; the premise itself still holds)
+//   - M2: that arm returns true for every 42501 (message comparison dropped)
+//     -> TestIsRetryableRawDropErr, TestIsTransientPGRefusal,
+//     TestDropRawDB_StopsOnNonTransientPgError (both rows, calls=50)
+//   - M3: the arm moved out of isTransientPGRefusal into isRetryableRawDropErr
+//     only (the refusals then count against the connect-failure cap)
+//     -> TestIsTransientPGRefusal,
+//     TestDropRawDB_TerminateRefusalIsBudgetBoundedNotCapped
+//   - M4: pgTerminateProcessDenied's text changed ("process" dropped)
+//     -> TestDropRawDB_RealTerminateRefusalIsRetried (its premise)
+//     The unit rows share the constant, so only the real-server test can see it.
 func rawDropCleanup(f fataler, name string, budget time.Duration, p rawDropPolicy, attempt func(context.Context) error) func() {
 	return func() {
 		ctx, cancel := context.WithTimeout(context.Background(), budget)
@@ -302,8 +330,18 @@ func rawDropCleanup(f fataler, name string, budget time.Duration, p rawDropPolic
 	}
 }
 
+// pgTerminateProcessDenied is PostgreSQL 16's message for the refusal DROP
+// DATABASE ... WITH (FORCE) raises (SQLSTATE 42501) when another backend in the
+// database belongs to a role the caller cannot signal (TerminateOtherDBBackends).
+const pgTerminateProcessDenied = "permission denied to terminate process"
+
 // isTransientPGRefusal reports whether err is a server refusal worth retrying:
-// 53300 too_many_connections, 57P03 cannot_connect_now or 55006 object_in_use.
+// 53300 too_many_connections, 57P03 cannot_connect_now, 55006 object_in_use, or
+// a 42501 whose message is exactly pgTerminateProcessDenied (#5820): the backend
+// the gate role cannot signal (an autovacuum worker, or the closing session of a
+// role it created) exits shortly. Every other 42501 is definitive, including
+// dropdb's ownership check that precedes the termination ("must be owner of
+// database ...").
 func isTransientPGRefusal(err error) bool {
 	var pg *pgconn.PgError
 	if !errors.As(err, &pg) {
@@ -312,6 +350,8 @@ func isTransientPGRefusal(err error) bool {
 	switch pg.Code {
 	case "53300", "57P03", "55006":
 		return true
+	case "42501":
+		return pg.Message == pgTerminateProcessDenied
 	}
 	return false
 }
@@ -8992,8 +9032,9 @@ func TestMigrateDown_CampaignsRunnerKindReversal(t *testing.T) {
 }
 
 // TestIsTransientPGRefusal: isTransientPGRefusal identifies the retryable
-// server refusals (also through a connect error's wrap) and nothing else; the
-// drop's wider retry policy, which adds the connect-level class, is
+// server refusals (also through a connect error's wrap) and nothing else — of
+// the 42501s only the terminate-process refusal (#5820), never a bare one or the
+// ownership check; the drop's wider retry policy, which adds the connect-level class, is
 // isRetryableRawDropErr (TestIsRetryableRawDropErr).
 func TestIsTransientPGRefusal(t *testing.T) {
 	t.Parallel()
@@ -9002,7 +9043,16 @@ func TestIsTransientPGRefusal(t *testing.T) {
 			t.Errorf("wrapped SQLSTATE %s: got false, want true", code)
 		}
 	}
-	for _, err := range []error{nil, errors.New("dial unix: no such file"), &pgconn.PgError{Code: "42501"}} {
+	terminate := &pgconn.PgError{Code: "42501", Message: pgTerminateProcessDenied}
+	if err := fmt.Errorf("drop: %w", terminate); !isTransientPGRefusal(err) {
+		t.Errorf("wrapped terminate-process 42501: got false, want true")
+	}
+	for _, err := range []error{
+		nil,
+		errors.New("dial unix: no such file"),
+		&pgconn.PgError{Code: "42501"},
+		&pgconn.PgError{Code: "42501", Message: "must be owner of database fh_raw_x"},
+	} {
 		if isTransientPGRefusal(err) {
 			t.Errorf("%v: got true, want false", err)
 		}

@@ -1,0 +1,14 @@
+id: scenario:issue-5818/failed-phase-prints-elapsed-before-summary
+statement: When a test module fails, `scripts/test verify` still exits 1, and the failing module's `phase test <module>` line comes before the `N of M modules failed` summary on stderr, followed by a `phase total` line. When a lint module fails, verify exits non-zero and stderr still carries that module's `phase lint <module>` line and a total.
+verify_hint: 'CLI exit code and stderr: rerun the fixture verify with FIXTURE_GO_FAIL=backend, then with FIXTURE_LINT_FAIL=backend. Alternatively, observe scripts/test-verify-scope''s p3/p4 PASS lines.'
+steps: 'Posture B: in the /tmp/acc5818/fx fixture built from the sanctioned checkout, ran FIXTURE_GO_FAIL=backend PATH=$PWD/bin:$PATH FISHHAWK_TEST_LEASE_DIR=$PWD/leases bash scripts/test verify, then the same with FIXTURE_LINT_FAIL=backend, and checked exit codes and stderr order.'
+assertions:
+    expected: the test module line before the summary and the total after it; a lint failure exits non-zero with the lint line and a total
+    observed_at_record: 'GO_FAIL: exit 1; stderr ''phase test ./backend 0s'', ''phase test ./cli 0s'', then ''scripts/test: 1 of 2 modules failed:'', then ''phase total 1s''. LINT_FAIL: exit 1; ''phase lint ./backend 0s'' then ''phase total 0s''. Harness p3, p4 and p9 (standalone lint: non-zero exit, lint line, no total) passed.'
+    repro_handle: cd /tmp/acc5818/fx; FIXTURE_GO_FAIL=backend PATH=$PWD/bin:$PATH FISHHAWK_TEST_LEASE_DIR=$PWD/leases bash scripts/test verify
+origin:
+    issue: 5818
+    pr: 5838
+    run_id: cdae9cae-3cb0-40fc-bce6-b7ac2c461f8f
+    head_sha: 7a7e5e0c8d20dbabb3f7b4ed7d1a66dae757fc27
+    recorded_at: 2026-11-30T21:25:43Z

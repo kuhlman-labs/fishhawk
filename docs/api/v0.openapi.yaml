@@ -7581,9 +7581,10 @@ components:
             `host:<label>:capacity` for the token's own label and account
             while this heartbeat is fresh. Valid values are 1 to 64, but an
             out-of-range integer (including one that overflows) is NOT a 400:
-            it drops the whole declaration (`host_capacity` and
-            `host_implement_limit`), the rest of the heartbeat is stored, and
-            `dropped_declaration` names the field. A string, fraction,
+            it drops the whole declaration (`host_capacity`,
+            `host_implement_limit` and `host_group_limits`), the rest of the
+            heartbeat is stored, and `dropped_declaration` names the field. A
+            string, fraction,
             exponent or boolean is a structural 400 naming this field. `null`
             means absent. Omitting it removes an earlier declaration, because
             each heartbeat replaces the stored payload.
@@ -7596,6 +7597,33 @@ components:
             this one; it never raises it. Independent of `host_capacity`.
             Valid values are 1 to 64, with the same drop rule, structural
             400s, `null` and omission semantics as `host_capacity`.
+        host_group_limits:
+          type: object
+          additionalProperties: { type: integer }
+          description: |
+            ADR-094 Amendment A6: the declared limit of every other
+            host-scoped group for the token's own label and account while
+            this heartbeat is fresh, keyed by group NAME. `verify` sizes
+            `local-verify:<label>` (merge-candidate verify passes and
+            specialist jobs); `preview-target` sizes
+            `host:<label>:preview-target`; any other `<n>` sizes
+            `host:<label>:<n>`. `null`, `{}` and omission all mean no
+            declaration. The schema types only the structural boundary:
+            a value that is not a JSON object is a 400 naming
+            `host_group_limits`, and an entry whose value is not an integer
+            literal (`null`, a string, fraction, exponent or boolean) is a
+            400 naming `host_group_limits.<key>` (bare `host_group_limits`
+            when the key is not 1-64 bytes of `[A-Za-z0-9._-]`). The value
+            rules are drops, never 400s: more than 16 raw keys (duplicates
+            counted), a duplicate key, a reserved key (`capacity`,
+            `implement`), a key that does not match
+            `^[a-z0-9][a-z0-9._-]{0,62}$` exactly, or a value outside 1 to
+            64 (including one that overflows) drops the WHOLE declaration
+            (all three parts) and stores the rest of the heartbeat.
+            Precedence: `host_capacity`, then `host_implement_limit`, then
+            `host_group_limits` (more than 16 entries names bare
+            `host_group_limits`; otherwise the first offending key in sorted
+            byte order names `host_group_limits.<key>`).
 
     HostDispatcherHeartbeatRunRefusal:
       type: object
@@ -7636,9 +7664,13 @@ components:
         groups:
           type: array
           description: |
-            The governed host groups. This release returns exactly one
-            `kind: capacity` entry; #5746 adds entries for other kinds.
-            Consumers find an entry by `kind` and ignore unknown kinds.
+            The governed host groups: one `kind: capacity` entry first, then
+            one `kind: host_group` entry per host group sized by ADR-094
+            Amendment A6: `verify` (`local-verify:<host>`) and
+            `preview-target` (`host:<host>:preview-target`) always, then every
+            other name in the fresh declaration or fishhawkd's
+            `--default-host-group-limit`, sorted. #5746 adds the implement
+            group. Consumers find an entry by `kind` and ignore unknown kinds.
           items: { $ref: '#/components/schemas/HostGoverningGroup' }
         host_implement_limit:
           type: integer
@@ -7655,28 +7687,43 @@ components:
           description: The row's fishhawkd receive time; absent with no row.
         dropped_declaration:
           type: string
-          enum: [host_capacity, host_implement_limit]
-          description: The LAST heartbeat's dropped declaration field (fresh or stale row); absent when none was dropped.
+          pattern: '^(host_capacity|host_implement_limit|host_group_limits(\.[A-Za-z0-9._-]{1,64})?)$'
+          description: |
+            The LAST heartbeat's dropped declaration field (fresh or stale
+            row): `host_capacity`, `host_implement_limit`, `host_group_limits`
+            or `host_group_limits.<key>`. The stored value is re-checked
+            before it is rendered: a `host_group_limits.<key>` whose key is
+            not 1-64 bytes of `[A-Za-z0-9._-]` renders bare
+            `host_group_limits`, and any other value is omitted. Absent when
+            none was dropped.
         dropped_declaration_reason:
           type: string
-          description: A server-authored sentence on the dropped declaration, built only from the field name, the receive time and the 1..64 range.
+          description: |
+            A server-authored sentence on the dropped declaration, built only
+            from the field name, the recorded cause, the receive time and the
+            fixed bounds. It states the cause (a value outside 1..64, a
+            reserved key, an invalid key, a duplicate key, or more than 16
+            entries) and that all three declaration parts were dropped.
     HostGoverningGroup:
       type: object
       required: [kind, group, limit, source]
       properties:
         kind:
           type: string
-          description: Open string. Current value `capacity` (`host:<host>:capacity`); #5746 adds more.
+          description: Open string. Current values `capacity` (`host:<host>:capacity`) and `host_group` (a host group sized by ADR-094 A6); #5746 adds more.
+        name:
+          type: string
+          description: On `kind` `host_group`, the group's `host_group_limits` name (`verify`, `preview-target` or `<n>`); absent on `capacity`.
         group:
           type: string
-          description: The concurrency group key, e.g. `host:<host>:capacity`.
+          description: The concurrency group key, e.g. `host:<host>:capacity`, `local-verify:<host>` or `host:<host>:preview-target`.
         limit:
           type: integer
           minimum: 1
           maximum: 64
         source:
           type: string
-          description: Open string. Current capacity values `declaration` (a fresh heartbeat declaration), `fishhawkd_default` (`--default-host-capacity`) and `default` (3).
+          description: Open string. Current values `declaration` (a fresh heartbeat declaration), `fishhawkd_default` (`--default-host-capacity` for capacity, `--default-host-group-limit` for a host group) and `default` (the built-in value, 3 for capacity and 1 for a host group).
         declaring_token_id:
           type: string
           description: The declaring heartbeat's token id; present only on `source` `declaration`.
@@ -7692,12 +7739,17 @@ components:
             `code`, `disposition` or `budget_source`; the rest was stored.
         dropped_declaration:
           type: string
-          enum: [host_capacity, host_implement_limit]
+          pattern: '^(host_capacity|host_implement_limit|host_group_limits(\.[A-Za-z0-9._-]{1,64})?)$'
           description: |
-            ADR-094 Amendment A5: the first out-of-range declaration field
-            (`host_capacity` checked first). Both declared limits were
-            dropped and the rest of the heartbeat was stored; the stored row
-            records the same field. Absent when nothing was dropped.
+            ADR-094 Amendments A5 and A6: the first invalid declaration part,
+            checked in order `host_capacity`, `host_implement_limit`,
+            `host_group_limits`: bare `host_group_limits` for more than 16
+            entries (or an offending key that is not 1-64 bytes of
+            `[A-Za-z0-9._-]`), else `host_group_limits.<key>` for the first
+            offending key in sorted byte order. All three declaration parts
+            were dropped and the rest of the heartbeat was stored; the stored
+            row records the same field and its cause. Absent when nothing was
+            dropped.
         host_label:
           type: string
           description: |
@@ -8969,8 +9021,9 @@ components:
         label and an absent one), and it keys the host groups:
         the host capacity group `host:<host>:capacity` every admitted stage
         holds (ADR-094 D4, #4241), the default implement group
-        `local-implement:<host>`, and the `local-verify:<host>` group (limit
-        1) for an ADR-090 merge-candidate verify-only pass (ADR-092 / #4200).
+        `local-implement:<host>`, and the `local-verify:<host>` group (at its
+        governing verify limit, ADR-094 A6, built-in 1) for an ADR-090
+        merge-candidate verify-only pass (ADR-092 / #4200).
         The MCP resolves it by a ladder
         (#4212): `FISHHAWK_HOST_LABEL` when set, else the machine's persisted
         host-id file (seeded once from the hostname, so the label survives a
@@ -9077,13 +9130,16 @@ components:
             it); `local-implement:<host>` is the host's
             implement group (the default for a local implement stage, and a
             declared `{group: implement, scope: host}`);
-            `local-verify:<host>` is the host's verify group (limit 1: a
+            `local-verify:<host>` is the host's verify group (a
             merge-candidate verify-only pass, ADR-092 / #4200; reserved, so
             no spec declares it); `host:<host>:preview-target` is the built-in
             host-scoped group a stage driving the host's one preview target
-            declares (limit 1); `spec:<repo>:<name>` is a repository-scoped
-            group; and `host:<host>:<name>` is any other host-scoped group
-            (limit 1).
+            declares; `spec:<repo>:<name>` is a repository-scoped group; and
+            `host:<host>:<name>` is any other host-scoped group. The verify,
+            preview-target and other host-scoped groups take their governing
+            limit (ADR-094 Amendment A6): the fresh dispatcher declaration's
+            `host_group_limits` entry, else fishhawkd's
+            `--default-host-group-limit`, else the built-in 1.
         scope:
           type: string
           enum: [host, repository, account]
@@ -9151,7 +9207,8 @@ components:
             The binding group's key: `host:<host>:capacity` (a stage whose
             set is the host capacity group alone, such as an undeclared plan
             or acceptance stage), `local-implement:<host>` (the default
-            for a local implement stage), `local-verify:<host>` (limit 1: an
+            for a local implement stage), `local-verify:<host>` (at its
+            governing limit, ADR-094 A6, built-in 1: an
             implement stage re-opened for an ADR-090 merge-candidate
             verify-only pass, ADR-092 / #4200 — never a `local-implement`
             slot), `spec:<repo>:<name>` (a repository-scoped group, which
@@ -21430,9 +21487,18 @@ paths:
         host-dispatched stage (review capacity per account is ADR-094 D6,
         #4242, and is separate). Default sets per stage type, before the
         capacity group: implement `local-implement:<host>` at limit 1; a
-        merge-candidate verify pass `local-verify:<host>` at limit 1 (ADR-092
-        D3's host verify group, never a declared group); every other type
-        nothing. A workflow-v2 stage `concurrency` declaration ADDS to that
+        merge-candidate verify pass `local-verify:<host>` at its governing
+        verify limit (ADR-092 D3's host verify group, never a declared
+        group); every other type nothing. Every host-scoped group other than
+        capacity and implement (`local-verify:<host>`,
+        `host:<host>:preview-target`, any `host:<host>:<name>`) is sized from
+        the first of (ADR-094 Amendment A6): the FRESH heartbeat's
+        `host_group_limits` entry for the run's exact account and this
+        `host` (`verify` names `local-verify:<host>`); fishhawkd's
+        `--default-host-group-limit`; the built-in 1. It is resolved once
+        per request, before admission; a heartbeat read error drops the
+        declared entries while it lasts. A changed limit never evicts a
+        holder and never re-queues a waiter. A workflow-v2 stage `concurrency` declaration ADDS to that
         default (ADR-094 A2): `{limit: N}` declares `local-implement:<host>`
         at N (resizing an implement stage's default); `{group, limit}` adds
         the repository-scoped `spec:<repo>:<name>`; a `concurrency.groups`
@@ -21440,9 +21506,9 @@ paths:
         `local-implement:<host>` at the host default limit, `{group: verify,
         scope: host}` and `{group: capacity, scope: host}` are refused
         (reserved), `{group: preview-target, scope: host}` is the built-in
-        `host:<host>:preview-target` at limit 1, any other host-scoped group
-        is `host:<host>:<name>` at limit 1 (a spec never sizes a host-scoped
-        group), and a repository-scoped group is `spec:<repo>:<name>` at its
+        `host:<host>:preview-target` at its governing limit, any other
+        host-scoped group is `host:<host>:<name>` at its governing limit (a
+        spec never sizes a host-scoped group), and a repository-scoped group is `spec:<repo>:<name>` at its
         declared limit. The stage is admitted into every group of its set at
         once or queued in all of them (no partial hold), FIFO per group
         except that the capacity group is exempt from the multi-group FIFO
@@ -23038,9 +23104,10 @@ paths:
         **Auth.** Only a valid `host-dispatcher/<host>` token holding
         `write:runs` (the ADR-104 Q4 profile grants it) may write. This is
         the dispatcher's only server write that is not run-scoped. It
-        DECLARES the host's admission limits (ADR-094 Amendment A5):
-        `host_capacity` up to 64 and the `host_implement_limit` ceiling, for
-        the token's own label and account only. The marker reads a
+        DECLARES the host's admission limits (ADR-094 Amendments A5 and A6):
+        `host_capacity` up to 64, the `host_implement_limit` ceiling and the
+        `host_group_limits` of every other host-scoped group, for the
+        token's own label and account only. The marker reads a
         declaration only from a fresh row whose account exactly equals the
         run's account, so an untenanted row never governs a tenanted run.
 
@@ -23062,9 +23129,16 @@ paths:
         count. A `host_capacity` or `host_implement_limit` that is not an
         integer literal (a string, fraction, exponent, boolean, object or
         array) is a 400 naming that field; an out-of-range or overflowing
-        integer instead drops both declared limits, stores the rest and
-        names the field in `dropped_declaration`. `dropped_declaration` is
-        server-only: a client that sends it gets the unknown-key 400.
+        integer instead drops the whole declaration, stores the rest and
+        names the field in `dropped_declaration`. A `host_group_limits` that
+        is not an object is a 400 naming `host_group_limits`, and an entry
+        that is not an integer literal (`null` included) is a 400 naming
+        `host_group_limits.<key>`; a reserved, invalid or duplicate key, an
+        out-of-range value or more than 16 entries instead drops the whole
+        declaration (`host_capacity`, `host_implement_limit` and
+        `host_group_limits` together) and names the first offender (see
+        `HostDispatcherHeartbeat.host_group_limits`). `dropped_declaration`
+        is server-only: a client that sends it gets the unknown-key 400.
 
         **Response.** The 200 echoes `host_label`, the token subject's label.
       tags: [runs]
@@ -23117,9 +23191,14 @@ paths:
         FRESH heartbeat row of the caller's EXACT account and this label
         (`source: declaration`), else fishhawkd's `--default-host-capacity`
         (`fishhawkd_default`), else 3 (`default`). A fresh valid
-        `host_implement_limit` is reported independently. Read-only; it
-        writes no audit row. `fishhawk_doctor`'s `host_capacity` rung reads
-        it.
+        `host_implement_limit` is reported independently. Every other host
+        group (ADR-094 Amendment A6) is reported as a `kind: host_group`
+        entry with its `name`, governing `limit` and `source`, through the
+        marker's own ladder: the fresh row's `host_group_limits` entry
+        (`declaration`, with `declaring_token_id`), else fishhawkd's
+        `--default-host-group-limit` (`fishhawkd_default`), else the
+        built-in 1 (`default`). Read-only; it writes no audit row.
+        `fishhawk_doctor`'s `host_capacity` rung reads it.
 
         Account residual: the read keys on the CALLER's account, the marker
         on the RUN's account: a match is not a guarantee for runs in another
@@ -23132,13 +23211,16 @@ paths:
         label) or `not_configured` (no heartbeat store on this instance).
         `dropped_declaration` and its server-authored
         `dropped_declaration_reason` report the LAST heartbeat's dropped
-        declaration, fresh or stale: neither declared limit governs until a
-        heartbeat declares in-range values.
+        declaration, fresh or stale, and its cause: no declared limit
+        (`host_capacity`, `host_implement_limit` or any `host_group_limits`
+        entry) governs until a heartbeat declares a valid one.
 
         `groups` is extensible: this release returns one `kind: capacity`
-        entry; #5746 adds the implement and other host groups, and their
-        sources, as new entries. A consumer finds the entry by `kind` and
-        ignores kinds it does not know.
+        entry, then one `kind: host_group` entry each for `verify` and
+        `preview-target` and for every other name in the fresh declaration
+        or the fishhawkd default, sorted; #5746 adds the implement group as
+        a new entry. A consumer finds an entry by `kind` and ignores kinds
+        it does not know.
 
         Auth: the limits describe other runs' admission, so a run-bound
         `mcp:run:<uuid>` token is refused `403 run_token_forbidden`. Every
@@ -24833,7 +24915,10 @@ paths:
         Admits a queued runner-executed job through the
         `local-verify:<host>` concurrency group (never an implement slot):
         admitted only when the group's live stage holders plus live job
-        holders are below the verify limit, no fresh verify-stage waiter
+        holders are below the governing verify limit (ADR-094 A6, resolved
+        for the CALLER's account and `host`: the fresh heartbeat's
+        `host_group_limits` `verify` entry, else fishhawkd's
+        `--default-host-group-limit`, else 1), no fresh verify-stage waiter
         exists (a job yields to merge-candidate passes) and no older fresh
         queued job is ahead. Otherwise it stays queued (`admitted: false`,
         `position`). A re-POST with the SAME nonce while running is the
