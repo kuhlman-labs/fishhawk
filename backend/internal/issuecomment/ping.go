@@ -102,6 +102,10 @@ const (
 // category so each case label in this file stays unique.
 const pageKindDriverActAwaitingOperator = "driver_act_awaiting_operator_dispatch"
 
+// pageKindMergeBaseOverdue is the ADR-152 D2 (#4832) page kind projected from
+// server.CategoryMergeBaseOccupancyOverdue (ping_merge_base.go).
+const pageKindMergeBaseOverdue = "merge_base_overdue"
+
 // stallNextActions is the closed next-action set a stall row may name. A
 // payload next_action outside it renders the generic remedy line instead, so
 // no payload string reaches the comment body.
@@ -314,6 +318,11 @@ func pageClassEvents(entries []*audit.Entry, stages []*run.Stage) []pageEvent {
 			// server writes the row only for the stage the act itself parked, once
 			// per park episode. Pings-only, like acceptance_reopen_awaiting_operator.
 			if ev, ok := driverActPageEvent(e, stages); ok {
+				out = append(out, ev)
+			}
+		case "merge_base_occupancy_overdue":
+			// ADR-152 D2 (#4832): see ping_merge_base.go.
+			if ev, ok := mergeBaseOverduePageEvent(e); ok {
 				out = append(out, ev)
 			}
 		case "stage_failed_awaiting_operator":
@@ -677,6 +686,8 @@ func pageEventResolved(ev pageEvent, entries []*audit.Entry, stages []*run.Stage
 			hasLaterCategory(entries, ev.sequence, "acceptance_outcome_recorded")
 	case pageKindDriverActAwaitingOperator:
 		return driverActPageResolved(ev, stages, r)
+	case pageKindMergeBaseOverdue:
+		return mergeBaseOverduePageResolved(ev, entries)
 	default:
 		return false
 	}
