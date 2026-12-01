@@ -16,6 +16,22 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# ADR-157 head_checkout (#5826). The leaf jobs that a forge-check declaration
+# may credit test the pull request's HEAD SHA, not refs/pull/N/merge:
+#   Repository validation, Go (test <leg>), Go (coverage gate),
+#   TypeScript (lint + build + test).
+# Each checkout passes ref: github.event.pull_request.head.sha, which is empty
+# on push, so a push still tests github.sha. scripts/test-ci-workflows.py pins
+# these names and refs; renaming one strands the declaration.
+# Decided for every PR, not only Fishhawk runs (the Captain, 2026-11-30):
+#   - A Fishhawk merge loses nothing: ADR-090 D1 refuses a behind head.
+#   - Other PRs: the main ruleset does not require an up-to-date branch, and
+#     the merge ref was only ever main as of the last push. Testing the head
+#     drops that partial check.
+#   - CI on the push to main remains the backstop for a bad merge.
+# Jobs outside the verify command (detect, openapi, docker-build, site, helm,
+# infra, gate-image) keep the default merge-ref checkout.
+
 jobs:
   detect:
     name: Detect changed paths
@@ -125,6 +141,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.pull_request.head.sha }}  # ADR-157 head_checkout
           fetch-depth: 0
 
       - uses: actions/setup-go@v7
@@ -220,7 +237,11 @@ jobs:
       matrix:
         leg: [backend-mcp, backend-server, backend-storage, backend-rest, runner-main-a, runner-main-b, rest]
     steps:
+      # ADR-157 head_checkout. go-coverage must check out the same tree: its
+      # patch gate maps these profiles' line numbers onto its own diff.
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
 
       - uses: actions/setup-go@v7
         with:
@@ -278,6 +299,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          # ADR-157 head_checkout: the same tree go-test profiled.
+          ref: ${{ github.event.pull_request.head.sha }}
           # The patch gate needs the PR base and its merge base with HEAD.
           fetch-depth: 0
           # No later step talks to the remote; keep the token out of .git/config.
@@ -337,6 +360,8 @@ jobs:
         working-directory: frontend
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}  # ADR-157 head_checkout
 
       # pnpm version is pinned via `packageManager` in frontend/package.json;
       # action-setup defaults to reading the *root* package.json, so we
