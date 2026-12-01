@@ -152,8 +152,22 @@ func createExternalRawDB(f fataler, cleanup func(func()), base string) string {
 	// every package in the test loop, so a connect can meet 53300
 	// too_many_connections or a connect-level failure (a unix-socket dial EAGAIN,
 	// ECONNREFUSED, a dial timeout, an EOF), and a single attempt silently leaked
-	// the database. A give-up is logged and recorded, never Fatalf'd.
-	attempt := func(ctx context.Context) error {
+	// the database. The DROP itself can meet the terminate-process 42501
+	// (pgTerminateProcessDenied, #5820). A give-up is logged and recorded, never
+	// Fatalf'd.
+	cleanup(rawDropCleanup(f, name, rawDropBudget, rawDropPolicy{
+		delay:              rawCreateDelay,
+		attemptTimeout:     rawDropAttemptTimeout,
+		maxConnectFailures: rawDropMaxConnectFailures,
+	}, rawDropAttempt(base, name)))
+	u.Path = "/" + name
+	return u.String()
+}
+
+// rawDropAttempt returns one drop attempt for the raw database name: connect to
+// base and run DROP DATABASE IF EXISTS ... WITH (FORCE).
+func rawDropAttempt(base, name string) func(context.Context) error {
+	return func(ctx context.Context) error {
 		c, err := pgx.Connect(ctx, base)
 		if err != nil {
 			return err
@@ -162,13 +176,6 @@ func createExternalRawDB(f fataler, cleanup func(func()), base string) string {
 		_, err = c.Exec(ctx, "DROP DATABASE IF EXISTS "+pgx.Identifier{name}.Sanitize()+" WITH (FORCE)")
 		return err
 	}
-	cleanup(rawDropCleanup(f, name, rawDropBudget, rawDropPolicy{
-		delay:              rawCreateDelay,
-		attemptTimeout:     rawDropAttemptTimeout,
-		maxConnectFailures: rawDropMaxConnectFailures,
-	}, attempt))
-	u.Path = "/" + name
-	return u.String()
 }
 
 // rawDropPolicy bounds one raw-database drop: delay is the wait between
@@ -186,8 +193,10 @@ type rawDropPolicy struct {
 // another attempt: the transient server refusals (isTransientPGRefusal) and
 // every non-PgError failure — the connect-level class (a unix-socket dial
 // EAGAIN or ECONNREFUSED, a dial or connect timeout, io.ErrUnexpectedEOF, a
-// closed conn). Any OTHER *pgconn.PgError is a definitive server answer (42501
-// insufficient_privilege, 28P01 invalid_password) that no retry changes. Context
+// closed conn). Any OTHER *pgconn.PgError is a definitive server answer (28P01
+// invalid_password, or a 42501 insufficient_privilege such as the DROP's own
+// "must be owner of database ...") that no retry changes; the one transient
+// 42501 is the terminate-process refusal isTransientPGRefusal names. Context
 // errors are not special-cased: retries end when the loop's OWN context ends.
 func isRetryableRawDropErr(err error) bool {
 	if err == nil {
@@ -291,6 +300,25 @@ func rawDropErr(name string) string {
 //   - connect-failure cap check removed       -> TestDropRawDB_ConnectFailureCap
 //   - per-attempt context.WithTimeout replaced by a plain cancel context
 //     -> TestDropRawDB_AttemptTimeoutIsRetried
+//
+// The terminate-process 42501 arm (#5820), each mutation run by hand against only
+// the tests it was predicted to redden; the sets below are the ones OBSERVED RED:
+//   - M1: isTransientPGRefusal's `case "42501"` arm deleted
+//     -> TestIsRetryableRawDropErr, TestIsTransientPGRefusal,
+//     TestDropRawDB_RetriesTerminateProcessRefusal,
+//     TestDropRawDB_TerminateRefusalIsBudgetBoundedNotCapped,
+//     TestDropRawDB_RealTerminateRefusalIsRetried (its classifier assertion on
+//     the real error; the premise itself still holds)
+//   - M2: that arm returns true for every 42501 (message comparison dropped)
+//     -> TestIsRetryableRawDropErr, TestIsTransientPGRefusal,
+//     TestDropRawDB_StopsOnNonTransientPgError (both rows, calls=50)
+//   - M3: the arm moved out of isTransientPGRefusal into isRetryableRawDropErr
+//     only (the refusals then count against the connect-failure cap)
+//     -> TestIsTransientPGRefusal,
+//     TestDropRawDB_TerminateRefusalIsBudgetBoundedNotCapped
+//   - M4: pgTerminateProcessDenied's text changed ("process" dropped)
+//     -> TestDropRawDB_RealTerminateRefusalIsRetried (its premise)
+//     The unit rows share the constant, so only the real-server test can see it.
 func rawDropCleanup(f fataler, name string, budget time.Duration, p rawDropPolicy, attempt func(context.Context) error) func() {
 	return func() {
 		ctx, cancel := context.WithTimeout(context.Background(), budget)
@@ -302,8 +330,18 @@ func rawDropCleanup(f fataler, name string, budget time.Duration, p rawDropPolic
 	}
 }
 
+// pgTerminateProcessDenied is PostgreSQL 16's message for the refusal DROP
+// DATABASE ... WITH (FORCE) raises (SQLSTATE 42501) when another backend in the
+// database belongs to a role the caller cannot signal (TerminateOtherDBBackends).
+const pgTerminateProcessDenied = "permission denied to terminate process"
+
 // isTransientPGRefusal reports whether err is a server refusal worth retrying:
-// 53300 too_many_connections, 57P03 cannot_connect_now or 55006 object_in_use.
+// 53300 too_many_connections, 57P03 cannot_connect_now, 55006 object_in_use, or
+// a 42501 whose message is exactly pgTerminateProcessDenied (#5820): the backend
+// the gate role cannot signal (an autovacuum worker, or the closing session of a
+// role it created) exits shortly. Every other 42501 is definitive, including
+// dropdb's ownership check that precedes the termination ("must be owner of
+// database ...").
 func isTransientPGRefusal(err error) bool {
 	var pg *pgconn.PgError
 	if !errors.As(err, &pg) {
@@ -312,6 +350,8 @@ func isTransientPGRefusal(err error) bool {
 	switch pg.Code {
 	case "53300", "57P03", "55006":
 		return true
+	case "42501":
+		return pg.Message == pgTerminateProcessDenied
 	}
 	return false
 }
@@ -8992,8 +9032,9 @@ func TestMigrateDown_CampaignsRunnerKindReversal(t *testing.T) {
 }
 
 // TestIsTransientPGRefusal: isTransientPGRefusal identifies the retryable
-// server refusals (also through a connect error's wrap) and nothing else; the
-// drop's wider retry policy, which adds the connect-level class, is
+// server refusals (also through a connect error's wrap) and nothing else — of
+// the 42501s only the terminate-process refusal (#5820), never a bare one or the
+// ownership check; the drop's wider retry policy, which adds the connect-level class, is
 // isRetryableRawDropErr (TestIsRetryableRawDropErr).
 func TestIsTransientPGRefusal(t *testing.T) {
 	t.Parallel()
@@ -9002,7 +9043,16 @@ func TestIsTransientPGRefusal(t *testing.T) {
 			t.Errorf("wrapped SQLSTATE %s: got false, want true", code)
 		}
 	}
-	for _, err := range []error{nil, errors.New("dial unix: no such file"), &pgconn.PgError{Code: "42501"}} {
+	terminate := &pgconn.PgError{Code: "42501", Message: pgTerminateProcessDenied}
+	if err := fmt.Errorf("drop: %w", terminate); !isTransientPGRefusal(err) {
+		t.Errorf("wrapped terminate-process 42501: got false, want true")
+	}
+	for _, err := range []error{
+		nil,
+		errors.New("dial unix: no such file"),
+		&pgconn.PgError{Code: "42501"},
+		&pgconn.PgError{Code: "42501", Message: "must be owner of database fh_raw_x"},
+	} {
 		if isTransientPGRefusal(err) {
 			t.Errorf("%v: got true, want false", err)
 		}
@@ -10376,5 +10426,116 @@ func TestMigrate_0124_CrewMessagesRepositoryAnchor(t *testing.T) {
 	downThrough(t, url, "0124")
 	if exists, _, _, _ := columnState("after rolling back 0124"); exists {
 		t.Error("after rolling back 0124: crew_messages.repository still exists, want it dropped")
+	}
+}
+
+// TestMigrate_0125_AuditEntriesXactID pins 0125 (#5716, ADR-151 D3): after
+// up, audit_entries.xact_id is a nullable xid8 defaulting to
+// pg_current_xact_id(), served by the partial audit_entries_xact_seq_idx; a
+// new row written without naming the column carries its writing
+// transaction's id, and every row of one transaction carries the same id; a
+// row written before 0125 reads NULL (no rewrite). Rolling 0125 back drops
+// the index and the column and lands on 0124.
+func TestMigrate_0125_AuditEntriesXactID(t *testing.T) {
+	t.Parallel()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp: %v", err)
+	}
+	ctx := context.Background()
+	insert := func(pool interface {
+		Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+	}) uuid.UUID {
+		t.Helper()
+		id := uuid.New()
+		if _, err := pool.Exec(ctx,
+			`INSERT INTO audit_entries (id, category, payload, entry_hash) VALUES ($1, 'feed_migration_test', '{}'::jsonb, $2)`,
+			id, id.String()); err != nil {
+			t.Fatalf("insert audit row: %v", err)
+		}
+		return id
+	}
+
+	// A row written while 0125 is not applied.
+	downThrough(t, url, "0125")
+	pre, err := postgres.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	legacy := insert(pre)
+	pre.Close()
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp (re-apply 0125): %v", err)
+	}
+
+	pool, err := postgres.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	var dataType, nullable string
+	var colDefault *string
+	if err := pool.QueryRow(ctx,
+		`SELECT data_type, is_nullable, column_default FROM information_schema.columns
+		  WHERE table_name = 'audit_entries' AND column_name = 'xact_id'`).Scan(&dataType, &nullable, &colDefault); err != nil {
+		t.Fatalf("read xact_id column: %v", err)
+	}
+	if dataType != "xid8" || nullable != "YES" || colDefault == nil || *colDefault != "pg_current_xact_id()" {
+		t.Errorf("xact_id = %s nullable=%s default=%v, want xid8 nullable=YES default=pg_current_xact_id()", dataType, nullable, colDefault)
+	}
+	var indexDef string
+	if err := pool.QueryRow(ctx,
+		`SELECT indexdef FROM pg_indexes WHERE tablename = 'audit_entries' AND indexname = 'audit_entries_xact_seq_idx'`).Scan(&indexDef); err != nil {
+		t.Fatalf("read audit_entries_xact_seq_idx: %v", err)
+	}
+	if !strings.Contains(indexDef, "(xact_id, sequence)") || !strings.Contains(indexDef, "WHERE (xact_id IS NOT NULL)") {
+		t.Errorf("audit_entries_xact_seq_idx = %q, want (xact_id, sequence) WHERE xact_id IS NOT NULL", indexDef)
+	}
+
+	xactOf := func(id uuid.UUID) *string {
+		t.Helper()
+		var x *string
+		if err := pool.QueryRow(ctx, `SELECT xact_id::text FROM audit_entries WHERE id = $1`, id).Scan(&x); err != nil {
+			t.Fatalf("read xact_id of %s: %v", id, err)
+		}
+		return x
+	}
+	if x := xactOf(legacy); x != nil {
+		t.Errorf("row written before 0125 has xact_id %q, want NULL", *x)
+	}
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	first, second := insert(tx), insert(tx)
+	var txXact string
+	if err := tx.QueryRow(ctx, `SELECT pg_current_xact_id()::text`).Scan(&txXact); err != nil {
+		t.Fatalf("read pg_current_xact_id: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	later := insert(pool)
+	for _, id := range []uuid.UUID{first, second} {
+		if x := xactOf(id); x == nil || *x != txXact {
+			t.Errorf("row %s xact_id = %v, want the writing transaction's %s", id, x, txXact)
+		}
+	}
+	if x := xactOf(later); x == nil || *x == txXact {
+		t.Errorf("row of a later transaction xact_id = %v, want non-NULL and distinct from %s", x, txXact)
+	}
+
+	pool.Close()
+	downThrough(t, url, "0125")
+	check, err := postgres.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("Connect after down: %v", err)
+	}
+	defer check.Close()
+	var cols, idx int
+	if err := check.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM information_schema.columns WHERE table_name = 'audit_entries' AND column_name = 'xact_id'),
+		(SELECT count(*) FROM pg_indexes WHERE indexname = 'audit_entries_xact_seq_idx')`).Scan(&cols, &idx); err != nil || cols != 0 || idx != 0 {
+		t.Errorf("after rolling back 0125: xact_id column count %d, index count %d (%v), want both dropped", cols, idx, err)
 	}
 }

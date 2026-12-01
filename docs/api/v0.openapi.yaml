@@ -4192,7 +4192,36 @@ components:
 
     WatchStatus:
       type: object
-      description: The watch status (ADR-151 D3). An optional section is omitted when its source is named in `unavailable`; the stranded fields are omitted together.
+      description: |
+        The watch status (ADR-151 D3). An optional section is omitted when its
+        source is named in `unavailable`; the stranded fields are omitted
+        together.
+
+        Untrusted text inventory (#5716). Each of these fields is returned
+        only inside one `<<<BEGIN UNTRUSTED WATCH TEXT>>>` /
+        `<<<END UNTRUSTED WATCH TEXT>>>` envelope (`[]` is every element):
+
+        - `pending_amendments[].reason`
+        - `pending_amendments[].decision_reason`
+        - `pending_amendments[].paths[].path`
+        - `campaigns[].pending_amendments.items[].amendment.reason`
+        - `campaigns[].pending_amendments.items[].amendment.decision_reason`
+        - `campaigns[].pending_amendments.items[].amendment.paths[].path`
+        - `campaigns[].campaign.working_dir`
+        - `campaigns[].items[].expedite_reason`
+        - `campaigns[].items[].awaiting.dispatch_hold.reason`
+        - `campaigns[].items[].awaiting.host_dispatcher.refusal_detail`
+        - `runs[].dispatch_hold.reason`
+        - `host_dispatchers[].run_refusals[].detail`
+        - `merge_queue[].entries[].yield_detail`
+        - `merge_queue[].entries[].dispatch_claim.reason`
+        - `merge_queue[].head_of_line.yield_detail`
+        - `merge_queue[].ejections[].reason`
+        - `merge_queue[].ejections[].forge_detail`
+
+        `campaigns[].campaign.operator_agent` is omitted on this read: it is
+        caller-written delegation JSON that an envelope cannot contain. The
+        campaign status read returns it.
       required: [repo, generated_at, campaigns, campaigns_truncated, runs, runs_truncated, unavailable]
       properties:
         repo: { type: string }
@@ -4321,7 +4350,7 @@ components:
 
     WatchHostDispatcher:
       type: object
-      description: One host dispatcher heartbeat; `run_refusals` keeps only refusals naming a visible live run. Refusal detail is untrusted text.
+      description: One host dispatcher heartbeat; `run_refusals` keeps only refusals naming a visible live run. Each refusal's `detail` is untrusted text, returned inside a watch text envelope.
       required: [host, last_heartbeat_at, age_seconds, fresh, stale_after_seconds, paused, in_flight, spawns_today, run_refusals]
       properties:
         host: { type: string }
@@ -4381,6 +4410,7 @@ components:
             position: { type: integer }
 
     WatchPendingAmendment:
+      description: A pending scope amendment. On the watch reads its `reason`, `decision_reason` and each `paths[].path` are watch text envelopes.
       allOf:
         - { $ref: '#/components/schemas/ScopeAmendment' }
         - type: object
@@ -4416,19 +4446,157 @@ components:
 
     WatchUnavailable:
       type: object
-      description: A source the read could not use; its section is omitted.
+      description: |
+        A source the read could not use; its section is omitted. The watch
+        events read adds `event_visibility` (the page stopped before an event
+        whose visibility read failed), `event_run_visibility` (a referenced
+        run id was omitted), `host_admission_hold`, `host_threshold_crossings`
+        and `watch_status_snapshots` (the snapshots block is omitted).
       required: [source, reason]
       properties:
         source:
           type: string
           enum: [repository_all_stop, dispatch_hold_until_merged, merge_queue_wait_statistics, concurrency, host_dispatcher_heartbeats,
             dispatch_hold, run_stages, merge_queue, scope_amendments, campaign_items, campaign_account, campaign_item_awaiting,
-            repository_visibility]
+            repository_visibility, event_visibility, event_run_visibility, host_admission_hold, host_threshold_crossings,
+            watch_status_snapshots]
         reason: { type: string, enum: [not_implemented, read_failed, unconfigured, not_derived] }
         detail: { type: string }
         campaign_id: { type: string, format: uuid }
         item_id: { type: string, format: uuid }
         run_id: { type: string, format: uuid }
+
+    WatchEvents:
+      type: object
+      description: |
+        The watch events page (ADR-151 D3, #5716). Events are delivered at
+        least once; dedupe by `entry_id` or `sequence`. Store `next_cursor`
+        and read from it next: it is the last examined position (delivered or
+        dropped as not visible), the feed horizon when the page is not
+        truncated, and never behind the request's cursor.
+      required: [repo, initialized, events, events_truncated, next_cursor, snapshot_fingerprint, snapshot_changed, unavailable]
+      properties:
+        repo: { type: string }
+        initialized:
+          type: boolean
+          description: True for a read without a cursor; `events` is then empty and `next_cursor` is the current horizon.
+        events: { type: array, items: { $ref: '#/components/schemas/WatchEvent' } }
+        events_truncated:
+          type: boolean
+          description: The page stopped early (the limit was reached, or an event's visibility read failed); read again from `next_cursor`.
+        next_cursor: { type: string, description: 'The opaque resume cursor (`w1.` + base64url JSON).' }
+        snapshot_fingerprint: { type: string, description: 'First 16 hex of a hash over the snapshot classes (never ages).' }
+        snapshot_changed: { type: boolean, description: 'The request cursor carried a different fingerprint.' }
+        snapshots: { $ref: '#/components/schemas/WatchSnapshots' }
+        unavailable: { type: array, items: { $ref: '#/components/schemas/WatchUnavailable' } }
+
+    WatchEvent:
+      type: object
+      description: |
+        One audit-backed change. `fields` carries only the category's
+        allow-listed payload keys, each validated by class (UUID, token,
+        RFC 3339 time, hex SHA, number, boolean; a token is checked by a
+        bounded snake_case grammar, not against its vocabulary, and is not
+        enveloped); every free-text value
+        is a watch text envelope, and every run id passes the caller's run
+        visibility (a denied run id is omitted with its stage id).
+      required: [cursor, entry_id, sequence, kind, category, at, delivery, fields]
+      properties:
+        cursor: { type: string, description: The position after this event. }
+        entry_id: { type: string, format: uuid }
+        sequence: { type: integer, format: int64 }
+        kind: { $ref: '#/components/schemas/WatchEventKind' }
+        category: { $ref: '#/components/schemas/WatchEventCategory' }
+        at: { type: string, format: date-time }
+        actor_kind: { type: string }
+        run_id: { type: string, format: uuid }
+        stage_id: { type: string, format: uuid }
+        campaign_id: { type: string, format: uuid }
+        delivery: { type: string, enum: [at_least_once] }
+        fields: { type: object, additionalProperties: true }
+
+    WatchEventKind:
+      type: string
+      description: The ADR-151 D3 event kind. `campaign_item_added` is `hold_set` when its payload set a dispatch hold, `campaign_item_state` otherwise.
+      enum: [campaign_item_state, queue_head_transition, queue_ejection, amendment_pending, amendment_settled, hold_set, hold_cleared,
+        pull_request_merged]
+
+    WatchEventCategory:
+      type: string
+      description: The audit category behind an event; the category-to-kind table is in the endpoint contract (`backend/internal/server/docs/endpoints.md`).
+      enum: [campaign_issue_started, campaign_issue_settled, campaign_issue_restarted, campaign_paused, campaign_item_run_abandoned,
+        campaign_items_appended, campaign_advanced, campaign_cancelled, campaign_item_added, merge_queue_advanced, merge_queue_promoted,
+        merge_queue_yielded, merge_queue_resumed, merge_queue_candidate_invalidated, merge_queue_ejected, scope_amendment_requested,
+        scope_amendment_decided, scope_amendment_lapsed, run_dispatch_hold_set, run_dispatch_hold_cleared, campaign_hold_released,
+        pr_merged, merge_queue_merged, merge_observation_recorded]
+
+    WatchSnapshots:
+      type: object
+      description: |
+        Heartbeat-derived state at `observed_at`, never replayed and never an
+        event. Stranded and dispatcher-blocked stages are snapshot-only, so a
+        strand that appears and clears between two polls is not observed. A
+        section is omitted when its source is named in `unavailable`.
+      required: [delivery, replayed, observed_at, host_thresholds]
+      properties:
+        delivery: { type: string, enum: [snapshot] }
+        replayed: { type: boolean, enum: [false] }
+        observed_at: { type: string, format: date-time }
+        runners: { type: array, items: { $ref: '#/components/schemas/WatchRunnerSnapshot' } }
+        dispatchers: { type: array, items: { $ref: '#/components/schemas/WatchDispatcherSnapshot' } }
+        host_thresholds: { $ref: '#/components/schemas/WatchHostThresholds' }
+        stranded_stages: { type: array, items: { $ref: '#/components/schemas/WatchStrandedStage' } }
+        dispatcher_blocked_stages: { type: array, items: { $ref: '#/components/schemas/WatchDispatcherBlockedStage' } }
+        pending_amendments: { type: array, items: { $ref: '#/components/schemas/WatchPendingAmendment' } }
+
+    WatchRunnerSnapshot:
+      type: object
+      description: One host's runner; `unknown` when its heartbeat is stale.
+      required: [host, state, in_flight, last_heartbeat_at, age_seconds, fresh]
+      properties:
+        host: { type: string }
+        state: { type: string, enum: [busy, quiet, unknown] }
+        in_flight: { type: integer }
+        last_heartbeat_at: { type: string, format: date-time }
+        age_seconds: { type: integer }
+        fresh: { type: boolean }
+
+    WatchDispatcherSnapshot:
+      type: object
+      description: One host dispatcher's health, classified in the order stale, paused, tick failing, capped, healthy.
+      required: [host, health, last_heartbeat_at, age_seconds, fresh, stale_after_seconds]
+      properties:
+        host: { type: string }
+        health: { type: string, enum: [healthy, paused, tick_failing, capped, stale] }
+        tick_failure_code: { type: string }
+        last_heartbeat_at: { type: string, format: date-time }
+        age_seconds: { type: integer }
+        fresh: { type: boolean }
+        stale_after_seconds: { type: integer }
+
+    WatchHostThresholds:
+      type: object
+      required: [admission_hold]
+      properties:
+        admission_hold:
+          type: object
+          description: The interim host admission hold at the read; its freshness is gated by the hold itself. `reason` is a watch text envelope.
+          required: [configured, held]
+          properties:
+            configured: { type: boolean }
+            held: { type: boolean }
+            host: { type: string }
+            reason: { type: string }
+        latest_crossing:
+          type: object
+          description: The newest `ops_monitor_alert` the caller may see within 24 hours; omitted when there is none.
+          required: [sequence, at, age_seconds, conditions, critical]
+          properties:
+            sequence: { type: integer, format: int64 }
+            at: { type: string, format: date-time }
+            age_seconds: { type: integer }
+            conditions: { type: array, items: { type: string } }
+            critical: { type: boolean }
 
     MergeQueueBase:
       type: object
@@ -7413,9 +7581,10 @@ components:
             `host:<label>:capacity` for the token's own label and account
             while this heartbeat is fresh. Valid values are 1 to 64, but an
             out-of-range integer (including one that overflows) is NOT a 400:
-            it drops the whole declaration (`host_capacity` and
-            `host_implement_limit`), the rest of the heartbeat is stored, and
-            `dropped_declaration` names the field. A string, fraction,
+            it drops the whole declaration (`host_capacity`,
+            `host_implement_limit` and `host_group_limits`), the rest of the
+            heartbeat is stored, and `dropped_declaration` names the field. A
+            string, fraction,
             exponent or boolean is a structural 400 naming this field. `null`
             means absent. Omitting it removes an earlier declaration, because
             each heartbeat replaces the stored payload.
@@ -7428,6 +7597,33 @@ components:
             this one; it never raises it. Independent of `host_capacity`.
             Valid values are 1 to 64, with the same drop rule, structural
             400s, `null` and omission semantics as `host_capacity`.
+        host_group_limits:
+          type: object
+          additionalProperties: { type: integer }
+          description: |
+            ADR-094 Amendment A6: the declared limit of every other
+            host-scoped group for the token's own label and account while
+            this heartbeat is fresh, keyed by group NAME. `verify` sizes
+            `local-verify:<label>` (merge-candidate verify passes and
+            specialist jobs); `preview-target` sizes
+            `host:<label>:preview-target`; any other `<n>` sizes
+            `host:<label>:<n>`. `null`, `{}` and omission all mean no
+            declaration. The schema types only the structural boundary:
+            a value that is not a JSON object is a 400 naming
+            `host_group_limits`, and an entry whose value is not an integer
+            literal (`null`, a string, fraction, exponent or boolean) is a
+            400 naming `host_group_limits.<key>` (bare `host_group_limits`
+            when the key is not 1-64 bytes of `[A-Za-z0-9._-]`). The value
+            rules are drops, never 400s: more than 16 raw keys (duplicates
+            counted), a duplicate key, a reserved key (`capacity`,
+            `implement`), a key that does not match
+            `^[a-z0-9][a-z0-9._-]{0,62}$` exactly, or a value outside 1 to
+            64 (including one that overflows) drops the WHOLE declaration
+            (all three parts) and stores the rest of the heartbeat.
+            Precedence: `host_capacity`, then `host_implement_limit`, then
+            `host_group_limits` (more than 16 entries names bare
+            `host_group_limits`; otherwise the first offending key in sorted
+            byte order names `host_group_limits.<key>`).
 
     HostDispatcherHeartbeatRunRefusal:
       type: object
@@ -7468,9 +7664,13 @@ components:
         groups:
           type: array
           description: |
-            The governed host groups. This release returns exactly one
-            `kind: capacity` entry; #5746 adds entries for other kinds.
-            Consumers find an entry by `kind` and ignore unknown kinds.
+            The governed host groups: one `kind: capacity` entry first, then
+            one `kind: host_group` entry per host group sized by ADR-094
+            Amendment A6: `verify` (`local-verify:<host>`) and
+            `preview-target` (`host:<host>:preview-target`) always, then every
+            other name in the fresh declaration or fishhawkd's
+            `--default-host-group-limit`, sorted. #5746 adds the implement
+            group. Consumers find an entry by `kind` and ignore unknown kinds.
           items: { $ref: '#/components/schemas/HostGoverningGroup' }
         host_implement_limit:
           type: integer
@@ -7487,28 +7687,43 @@ components:
           description: The row's fishhawkd receive time; absent with no row.
         dropped_declaration:
           type: string
-          enum: [host_capacity, host_implement_limit]
-          description: The LAST heartbeat's dropped declaration field (fresh or stale row); absent when none was dropped.
+          pattern: '^(host_capacity|host_implement_limit|host_group_limits(\.[A-Za-z0-9._-]{1,64})?)$'
+          description: |
+            The LAST heartbeat's dropped declaration field (fresh or stale
+            row): `host_capacity`, `host_implement_limit`, `host_group_limits`
+            or `host_group_limits.<key>`. The stored value is re-checked
+            before it is rendered: a `host_group_limits.<key>` whose key is
+            not 1-64 bytes of `[A-Za-z0-9._-]` renders bare
+            `host_group_limits`, and any other value is omitted. Absent when
+            none was dropped.
         dropped_declaration_reason:
           type: string
-          description: A server-authored sentence on the dropped declaration, built only from the field name, the receive time and the 1..64 range.
+          description: |
+            A server-authored sentence on the dropped declaration, built only
+            from the field name, the recorded cause, the receive time and the
+            fixed bounds. It states the cause (a value outside 1..64, a
+            reserved key, an invalid key, a duplicate key, or more than 16
+            entries) and that all three declaration parts were dropped.
     HostGoverningGroup:
       type: object
       required: [kind, group, limit, source]
       properties:
         kind:
           type: string
-          description: Open string. Current value `capacity` (`host:<host>:capacity`); #5746 adds more.
+          description: Open string. Current values `capacity` (`host:<host>:capacity`) and `host_group` (a host group sized by ADR-094 A6); #5746 adds more.
+        name:
+          type: string
+          description: On `kind` `host_group`, the group's `host_group_limits` name (`verify`, `preview-target` or `<n>`); absent on `capacity`.
         group:
           type: string
-          description: The concurrency group key, e.g. `host:<host>:capacity`.
+          description: The concurrency group key, e.g. `host:<host>:capacity`, `local-verify:<host>` or `host:<host>:preview-target`.
         limit:
           type: integer
           minimum: 1
           maximum: 64
         source:
           type: string
-          description: Open string. Current capacity values `declaration` (a fresh heartbeat declaration), `fishhawkd_default` (`--default-host-capacity`) and `default` (3).
+          description: Open string. Current values `declaration` (a fresh heartbeat declaration), `fishhawkd_default` (`--default-host-capacity` for capacity, `--default-host-group-limit` for a host group) and `default` (the built-in value, 3 for capacity and 1 for a host group).
         declaring_token_id:
           type: string
           description: The declaring heartbeat's token id; present only on `source` `declaration`.
@@ -7524,12 +7739,17 @@ components:
             `code`, `disposition` or `budget_source`; the rest was stored.
         dropped_declaration:
           type: string
-          enum: [host_capacity, host_implement_limit]
+          pattern: '^(host_capacity|host_implement_limit|host_group_limits(\.[A-Za-z0-9._-]{1,64})?)$'
           description: |
-            ADR-094 Amendment A5: the first out-of-range declaration field
-            (`host_capacity` checked first). Both declared limits were
-            dropped and the rest of the heartbeat was stored; the stored row
-            records the same field. Absent when nothing was dropped.
+            ADR-094 Amendments A5 and A6: the first invalid declaration part,
+            checked in order `host_capacity`, `host_implement_limit`,
+            `host_group_limits`: bare `host_group_limits` for more than 16
+            entries (or an offending key that is not 1-64 bytes of
+            `[A-Za-z0-9._-]`), else `host_group_limits.<key>` for the first
+            offending key in sorted byte order. All three declaration parts
+            were dropped and the rest of the heartbeat was stored; the stored
+            row records the same field and its cause. Absent when nothing was
+            dropped.
         host_label:
           type: string
           description: |
@@ -8801,8 +9021,9 @@ components:
         label and an absent one), and it keys the host groups:
         the host capacity group `host:<host>:capacity` every admitted stage
         holds (ADR-094 D4, #4241), the default implement group
-        `local-implement:<host>`, and the `local-verify:<host>` group (limit
-        1) for an ADR-090 merge-candidate verify-only pass (ADR-092 / #4200).
+        `local-implement:<host>`, and the `local-verify:<host>` group (at its
+        governing verify limit, ADR-094 A6, built-in 1) for an ADR-090
+        merge-candidate verify-only pass (ADR-092 / #4200).
         The MCP resolves it by a ladder
         (#4212): `FISHHAWK_HOST_LABEL` when set, else the machine's persisted
         host-id file (seeded once from the hostname, so the label survives a
@@ -8909,13 +9130,16 @@ components:
             it); `local-implement:<host>` is the host's
             implement group (the default for a local implement stage, and a
             declared `{group: implement, scope: host}`);
-            `local-verify:<host>` is the host's verify group (limit 1: a
+            `local-verify:<host>` is the host's verify group (a
             merge-candidate verify-only pass, ADR-092 / #4200; reserved, so
             no spec declares it); `host:<host>:preview-target` is the built-in
             host-scoped group a stage driving the host's one preview target
-            declares (limit 1); `spec:<repo>:<name>` is a repository-scoped
-            group; and `host:<host>:<name>` is any other host-scoped group
-            (limit 1).
+            declares; `spec:<repo>:<name>` is a repository-scoped group; and
+            `host:<host>:<name>` is any other host-scoped group. The verify,
+            preview-target and other host-scoped groups take their governing
+            limit (ADR-094 Amendment A6): the fresh dispatcher declaration's
+            `host_group_limits` entry, else fishhawkd's
+            `--default-host-group-limit`, else the built-in 1.
         scope:
           type: string
           enum: [host, repository, account]
@@ -8983,7 +9207,8 @@ components:
             The binding group's key: `host:<host>:capacity` (a stage whose
             set is the host capacity group alone, such as an undeclared plan
             or acceptance stage), `local-implement:<host>` (the default
-            for a local implement stage), `local-verify:<host>` (limit 1: an
+            for a local implement stage), `local-verify:<host>` (at its
+            governing limit, ADR-094 A6, built-in 1: an
             implement stage re-opened for an ADR-090 merge-candidate
             verify-only pass, ADR-092 / #4200 — never a `local-implement`
             slot), `spec:<repo>:<name>` (a repository-scoped group, which
@@ -21195,9 +21420,18 @@ paths:
         host-dispatched stage (review capacity per account is ADR-094 D6,
         #4242, and is separate). Default sets per stage type, before the
         capacity group: implement `local-implement:<host>` at limit 1; a
-        merge-candidate verify pass `local-verify:<host>` at limit 1 (ADR-092
-        D3's host verify group, never a declared group); every other type
-        nothing. A workflow-v2 stage `concurrency` declaration ADDS to that
+        merge-candidate verify pass `local-verify:<host>` at its governing
+        verify limit (ADR-092 D3's host verify group, never a declared
+        group); every other type nothing. Every host-scoped group other than
+        capacity and implement (`local-verify:<host>`,
+        `host:<host>:preview-target`, any `host:<host>:<name>`) is sized from
+        the first of (ADR-094 Amendment A6): the FRESH heartbeat's
+        `host_group_limits` entry for the run's exact account and this
+        `host` (`verify` names `local-verify:<host>`); fishhawkd's
+        `--default-host-group-limit`; the built-in 1. It is resolved once
+        per request, before admission; a heartbeat read error drops the
+        declared entries while it lasts. A changed limit never evicts a
+        holder and never re-queues a waiter. A workflow-v2 stage `concurrency` declaration ADDS to that
         default (ADR-094 A2): `{limit: N}` declares `local-implement:<host>`
         at N (resizing an implement stage's default); `{group, limit}` adds
         the repository-scoped `spec:<repo>:<name>`; a `concurrency.groups`
@@ -21205,9 +21439,9 @@ paths:
         `local-implement:<host>` at the host default limit, `{group: verify,
         scope: host}` and `{group: capacity, scope: host}` are refused
         (reserved), `{group: preview-target, scope: host}` is the built-in
-        `host:<host>:preview-target` at limit 1, any other host-scoped group
-        is `host:<host>:<name>` at limit 1 (a spec never sizes a host-scoped
-        group), and a repository-scoped group is `spec:<repo>:<name>` at its
+        `host:<host>:preview-target` at its governing limit, any other
+        host-scoped group is `host:<host>:<name>` at its governing limit (a
+        spec never sizes a host-scoped group), and a repository-scoped group is `spec:<repo>:<name>` at its
         declared limit. The stage is admitted into every group of its set at
         once or queued in all of them (no partial hold), FIFO per group
         except that the capacity group is exempt from the multi-group FIFO
@@ -22803,9 +23037,10 @@ paths:
         **Auth.** Only a valid `host-dispatcher/<host>` token holding
         `write:runs` (the ADR-104 Q4 profile grants it) may write. This is
         the dispatcher's only server write that is not run-scoped. It
-        DECLARES the host's admission limits (ADR-094 Amendment A5):
-        `host_capacity` up to 64 and the `host_implement_limit` ceiling, for
-        the token's own label and account only. The marker reads a
+        DECLARES the host's admission limits (ADR-094 Amendments A5 and A6):
+        `host_capacity` up to 64, the `host_implement_limit` ceiling and the
+        `host_group_limits` of every other host-scoped group, for the
+        token's own label and account only. The marker reads a
         declaration only from a fresh row whose account exactly equals the
         run's account, so an untenanted row never governs a tenanted run.
 
@@ -22827,9 +23062,16 @@ paths:
         count. A `host_capacity` or `host_implement_limit` that is not an
         integer literal (a string, fraction, exponent, boolean, object or
         array) is a 400 naming that field; an out-of-range or overflowing
-        integer instead drops both declared limits, stores the rest and
-        names the field in `dropped_declaration`. `dropped_declaration` is
-        server-only: a client that sends it gets the unknown-key 400.
+        integer instead drops the whole declaration, stores the rest and
+        names the field in `dropped_declaration`. A `host_group_limits` that
+        is not an object is a 400 naming `host_group_limits`, and an entry
+        that is not an integer literal (`null` included) is a 400 naming
+        `host_group_limits.<key>`; a reserved, invalid or duplicate key, an
+        out-of-range value or more than 16 entries instead drops the whole
+        declaration (`host_capacity`, `host_implement_limit` and
+        `host_group_limits` together) and names the first offender (see
+        `HostDispatcherHeartbeat.host_group_limits`). `dropped_declaration`
+        is server-only: a client that sends it gets the unknown-key 400.
 
         **Response.** The 200 echoes `host_label`, the token subject's label.
       tags: [runs]
@@ -22882,9 +23124,14 @@ paths:
         FRESH heartbeat row of the caller's EXACT account and this label
         (`source: declaration`), else fishhawkd's `--default-host-capacity`
         (`fishhawkd_default`), else 3 (`default`). A fresh valid
-        `host_implement_limit` is reported independently. Read-only; it
-        writes no audit row. `fishhawk_doctor`'s `host_capacity` rung reads
-        it.
+        `host_implement_limit` is reported independently. Every other host
+        group (ADR-094 Amendment A6) is reported as a `kind: host_group`
+        entry with its `name`, governing `limit` and `source`, through the
+        marker's own ladder: the fresh row's `host_group_limits` entry
+        (`declaration`, with `declaring_token_id`), else fishhawkd's
+        `--default-host-group-limit` (`fishhawkd_default`), else the
+        built-in 1 (`default`). Read-only; it writes no audit row.
+        `fishhawk_doctor`'s `host_capacity` rung reads it.
 
         Account residual: the read keys on the CALLER's account, the marker
         on the RUN's account: a match is not a guarantee for runs in another
@@ -22897,13 +23144,16 @@ paths:
         label) or `not_configured` (no heartbeat store on this instance).
         `dropped_declaration` and its server-authored
         `dropped_declaration_reason` report the LAST heartbeat's dropped
-        declaration, fresh or stale: neither declared limit governs until a
-        heartbeat declares in-range values.
+        declaration, fresh or stale, and its cause: no declared limit
+        (`host_capacity`, `host_implement_limit` or any `host_group_limits`
+        entry) governs until a heartbeat declares a valid one.
 
         `groups` is extensible: this release returns one `kind: capacity`
-        entry; #5746 adds the implement and other host groups, and their
-        sources, as new entries. A consumer finds the entry by `kind` and
-        ignores kinds it does not know.
+        entry, then one `kind: host_group` entry each for `verify` and
+        `preview-target` and for every other name in the fresh declaration
+        or the fishhawkd default, sorted; #5746 adds the implement group as
+        a new entry. A consumer finds an entry by `kind` and ignores kinds
+        it does not know.
 
         Auth: the limits describe other runs' admission, so a run-bound
         `mcp:run:<uuid>` token is refused `403 run_token_forbidden`. Every
@@ -24598,7 +24848,10 @@ paths:
         Admits a queued runner-executed job through the
         `local-verify:<host>` concurrency group (never an implement slot):
         admitted only when the group's live stage holders plus live job
-        holders are below the verify limit, no fresh verify-stage waiter
+        holders are below the governing verify limit (ADR-094 A6, resolved
+        for the CALLER's account and `host`: the fresh heartbeat's
+        `host_group_limits` `verify` entry, else fishhawkd's
+        `--default-host-group-limit`, else 1), no fresh verify-stage waiter
         exists (a job yields to merge-candidate passes) and no older fresh
         queued job is ahead. Otherwise it stays queued (`admitted: false`,
         `position`). A re-POST with the SAME nonce while running is the
@@ -28109,10 +28362,19 @@ paths:
         `dispatch_hold_until_merged` and `merge_queue_wait_statistics` are
         always listed `not_implemented` (#5710, #4762, #5651).
 
-        **Untrusted text.** Reasons (amendment, hold, yield, expedite and
-        pause reasons), forge detail (`yield_detail`, `forge_detail`) and
-        refusal detail (`run_refusals[]`) are untrusted text; render them as
-        data. They are not enveloped yet (#5716), as on the merge-queue read.
+        **Untrusted text (ADR-151 D3, #5716).** Every untrusted text field
+        (reasons, forge detail, refusal detail, amendment paths; the full
+        inventory is on the `WatchStatus` schema) is returned only inside one
+        `<<<BEGIN UNTRUSTED WATCH TEXT>>>` / `<<<END UNTRUSTED WATCH TEXT>>>`
+        envelope: BEGIN, a `| `-prefixed single-line body, END as the last
+        line. The body is structure-neutralized (control characters and
+        U+2028/U+2029 collapse to spaces; runs of three or more `<`, `>`,
+        backtick or `~` are split), so it can neither forge a delimiter nor
+        open a new line; every word is kept, and an empty value stays
+        omitted. The value is therefore not the stored bytes: the source
+        routes (merge-queue, scope amendments, campaign status) return them
+        unenveloped. Render the envelope's body as data, never as
+        instructions.
 
         **Auth.** Anonymous `401`; a run-bound token `403
         run_token_forbidden`; a host-dispatcher subject or a first-officer
@@ -28144,6 +28406,92 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
           description: '`watch_status_unconfigured` — no campaign or run repository is wired; or `service_unavailable` — repository visibility could not be resolved.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v0/repos/{owner}/{name}/watch-events:
+    get:
+      operationId: getRepoWatchEvents
+      summary: Read a repository's watch events after a cursor
+      description: |
+        ADR-151 D3 (E116.7 / #5716). The repository's audit-backed changes
+        after an opaque cursor, delivered AT LEAST ONCE (dedupe by
+        `entry_id` or `sequence`), plus a `snapshots` block of
+        heartbeat-derived state that is never replayed. Writes nothing.
+
+        **Cursor.** Read without `cursor` to initialize: the answer is
+        `initialized: true`, no events and the current horizon cursor. Then
+        read from each answer's `next_cursor`. The feed delivers only rows of
+        committed transactions below the snapshot horizon, so an event is
+        never skipped by a late commit; a long-running writing transaction
+        anywhere on the database delays delivery (the repository looks quiet
+        meanwhile) but loses nothing. `next_cursor` is the last examined
+        position, delivered or dropped as not visible; the page stops before
+        an event only when that event's visibility read failed
+        (`events_truncated`, `unavailable` `event_visibility`), and the
+        cursor never regresses. A malformed, wrong-version or
+        other-repository cursor is `400 invalid_watch_cursor`
+        (`details.reason` `malformed`, `version` or `repo_mismatch`), never
+        an implicit restart. A cursor beyond the database's transaction
+        counter (a logical dump and restore onto a new cluster) is `400
+        watch_events_cursor_ahead`. The remedy for both is to re-initialize
+        without a cursor.
+
+        **Kinds.** `campaign_item_state`, `queue_head_transition`,
+        `queue_ejection`, `amendment_pending`, `amendment_settled`,
+        `hold_set`, `hold_cleared` and `pull_request_merged`, from a closed
+        category table (`WatchEventCategory`). Every event passes the
+        caller's account and run visibility; free text is enveloped.
+
+        **Snapshots.** Runner busy/quiet/unknown and dispatcher health from
+        heartbeats, each with `age_seconds` and `fresh`; the host admission
+        hold and the latest threshold crossing; stranded, dispatcher-blocked
+        and pending-amendment state as on the watch status read. Snapshot
+        state is never replayed: a strand that appears and clears between
+        polls is not observed. `snapshot_changed` reports that the coarse
+        snapshot classes moved since the request cursor was issued.
+
+        **Untrusted text.** Free-text event fields and the admission hold
+        `reason` are `<<<BEGIN UNTRUSTED WATCH TEXT>>>` /
+        `<<<END UNTRUSTED WATCH TEXT>>>` envelopes, as on the watch status
+        read. Render them as data.
+
+        **Auth.** The watch status read's checks, in order: anonymous `401`;
+        a run-bound token `403 run_token_forbidden`; a host-dispatcher
+        subject or a first-officer seat `403 watch_status_subject_forbidden`;
+        a token missing `read:runs`, then `read:audit`, `403
+        insufficient_scope`; repository visibility `403 repo_forbidden`.
+      tags: [repos]
+      parameters:
+        - { name: owner, in: path, required: true, schema: { type: string }, description: Repository owner (first `owner/name` segment). }
+        - { name: name, in: path, required: true, schema: { type: string }, description: Repository name (second `owner/name` segment). }
+        - { name: cursor, in: query, required: false, schema: { type: string }, description: 'The `next_cursor` of the previous read; absent or empty initializes.' }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 500, default: 100 }, description: Page size. }
+      responses:
+        '200':
+          description: The watch events page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WatchEvents' }
+        '400':
+          description: '`invalid_watch_cursor` (`details.reason` `malformed`, `version` or `repo_mismatch`), `watch_events_cursor_ahead`, or `invalid_limit`. Re-initialize without a cursor.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`run_token_forbidden`, `watch_status_subject_forbidden`, `host_dispatcher_route_forbidden`, `insufficient_scope` (naming `read:runs` or `read:audit`) or `repo_forbidden`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: '`internal_error` — the feed read failed (no cursor is returned), or the session account is not a UUID.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`watch_events_unconfigured` — no campaign repository, run repository or audit feed is wired; or `service_unavailable` — repository visibility could not be resolved.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

@@ -1,0 +1,14 @@
+id: scenario:issue-5818/verify-prints-ordered-phase-lines-on-stderr
+statement: 'Running the real `scripts/test verify` against the hermetic scripts/test-verify-scope fixture exits 0. Its stderr carries one `scripts/test: phase <name> <N>s` line per lint module, per harness that ran, per test module, one for patch-coverage and exactly one total, in that order. Its stdout carries no phase line.'
+verify_hint: 'CLI stderr/stdout: build the fixture with `scripts/test-verify-scope --fixture <tmpdir>`, run `bash <tmpdir>/scripts/test verify` there with PATH=<tmpdir>/bin:$PATH and FISHHAWK_TEST_LEASE_DIR=<tmpdir>/leases, capturing stdout and stderr separately, and read the phase lines. Alternatively, observe scripts/test-verify-scope''s p1 PASS line.'
+steps: 'Posture B (the verify_hint names this repo-local check; the HTTP target cannot show shell-script output). In the sanctioned checkout (HEAD 7a7e5e0c8 = target git_sha): built the fixture with scripts/test-verify-scope --fixture /tmp/acc5818/fx, then from /tmp/acc5818/fx ran PATH=/tmp/acc5818/fx/bin:$PATH FISHHAWK_TEST_LEASE_DIR=/tmp/acc5818/fx/leases bash scripts/test verify, capturing stdout and stderr separately. Also ran the full scripts/test-verify-scope harness.'
+assertions:
+    expected: one line per lint module, per harness that ran, per test module, one for patch-coverage and exactly one total, in that order, on stderr only
+    observed_at_record: 'exit 0. stderr in order: phase lint ./backend, lint ./cli, 11 harness lines, test ./backend, test ./cli, patch-coverage, then total 4s (one total, last). stdout: 0 phase lines, 20 ''>>>'' headers. Harness p1 passed all of its assertions; overall 265 passed, 0 failed, exit 0.'
+    repro_handle: scripts/test-verify-scope --fixture /tmp/acc5818/fx; cd /tmp/acc5818/fx; PATH=$PWD/bin:$PATH FISHHAWK_TEST_LEASE_DIR=$PWD/leases bash scripts/test verify >out 2>err
+origin:
+    issue: 5818
+    pr: 5838
+    run_id: cdae9cae-3cb0-40fc-bce6-b7ac2c461f8f
+    head_sha: 7a7e5e0c8d20dbabb3f7b4ed7d1a66dae757fc27
+    recorded_at: 2026-11-30T21:25:43Z

@@ -1293,6 +1293,117 @@ func TestRunVerifyGateCommitted_ContainerUnavailableIsCategoryC(t *testing.T) {
 	}
 }
 
+// seedFlakeShapes are the two stage shapes a persistent seed flake must park
+// category C for (#5810): an open-PR stage and a decomposition child whose
+// slice gate is offered (its reach exec seeds too, fails and widens).
+var seedFlakeShapes = []struct {
+	name  string
+	apply func(*config)
+}{
+	{"open_pr", func(c *config) { c.decomposedFromRunID = "" }},
+	{"decomposition_child", func(c *config) {
+		c.decomposedFromRunID, c.fixup, c.sliceGate = "parent-run", false, sliceGateOffered
+	}},
+}
+
+// seedFlakeAlwaysFailingState installs a container state whose host-side
+// seed ALWAYS fails with the run 1c207c6a error, with zero retry backoff, and
+// fails the test if the gate run is reached.
+func seedFlakeAlwaysFailingState(t *testing.T) *seedFlakeCalls {
+	t.Helper()
+	installGateState(t, containerState("img:1", "/nonexistent/daemon.sock", io.Discard))
+	scriptAuxExec(t, nil)
+	captureHostExec(t, true, 0)
+	seedFlakeNoBackoff(t)
+	return seedFlakeScript(t, errors.New(seedFlakeIncidentErr))
+}
+
+// seedFlakeReason asserts a persisted seed flake's failure text.
+func seedFlakeReason(t *testing.T, reason string) {
+	t.Helper()
+	for _, want := range []string{"gate container: seed module cache:", "persisted through 3 attempts", "INTERNAL_ERROR"} {
+		if !strings.Contains(reason, want) {
+			t.Errorf("reason lacks %q: %s", want, reason)
+		}
+	}
+}
+
+// TestRunVerifyGateCommitted_SeedFlakeFailureIsCategoryCForEveryShape: a
+// transient seed failure that survives the retries is category C at the
+// single-shot committed-tree gate, for an open-PR stage and a decomposition
+// child, with no absorb and no verified tree.
+func TestRunVerifyGateCommitted_SeedFlakeFailureIsCategoryCForEveryShape(t *testing.T) {
+	for _, shape := range seedFlakeShapes {
+		t.Run(shape.name, func(t *testing.T) {
+			calls := seedFlakeAlwaysFailingState(t)
+			repo, _, _ := verifiedTreeRepo(t)
+			cfg := verifiedTreeCfg(repo, "true")
+			shape.apply(&cfg)
+			var log strings.Builder
+			events, tree, err := runVerifyGateCommitted(context.Background(), cfg, &log)
+			if got := committedGateFailureCategory(err); got != "C" {
+				t.Fatalf("committedGateFailureCategory(%v) = %q, want C", err, got)
+			}
+			seedFlakeReason(t, fmt.Sprint(err))
+			if tree != "" {
+				t.Errorf("a never-executed gate must not yield a verified tree")
+			}
+			if n := calls.n(); n == 0 || n%3 != 0 {
+				t.Errorf("seed calls = %d, want 3 per seeding exec", n)
+			} else {
+				t.Logf("seed calls = %d", n)
+			}
+			for _, ev := range events {
+				if ev.Kind == "verify_infra_flake_retry" {
+					t.Errorf("absorb fired on a never-executed gate")
+				}
+			}
+			if strings.Contains(log.String(), "verify_infra_flake_retry") {
+				t.Errorf("absorb fired on a never-executed gate:\n%s", log.String())
+			}
+		})
+	}
+}
+
+// TestRunVerifyFixLoop_SeedFlakeFailureIsCategoryCForEveryShape: the same
+// persistent seed flake through the verify-fix loop is category C for both
+// shapes, never reaching the fix agent and never absorbed.
+func TestRunVerifyFixLoop_SeedFlakeFailureIsCategoryCForEveryShape(t *testing.T) {
+	for _, shape := range seedFlakeShapes {
+		t.Run(shape.name, func(t *testing.T) {
+			calls := seedFlakeAlwaysFailingState(t)
+			cfg, logPath := verifyFixLoopScopeFixture(t, verifyScopeGoFiles, 0, 0)
+			cfg.verifyMaxIterations = 2
+			shape.apply(&cfg)
+			res := agent.Result{OK: true}
+			var log strings.Builder
+			invoker := &fakeInvoker{canned: agent.Result{OK: true}}
+			_, tree, err := runVerifyFixLoop(context.Background(), &cfg, nil, "", invoker, agent.Invocation{}, &res, &log)
+			if err != nil || tree != "" {
+				t.Fatalf("err=%v tree=%q", err, tree)
+			}
+			if res.OK || res.FailureCategory != "C" {
+				t.Fatalf("res = OK:%t cat:%q reason:%q, want category C", res.OK, res.FailureCategory, res.FailureReason)
+			}
+			seedFlakeReason(t, res.FailureReason)
+			if invoker.callIdx != 0 {
+				t.Errorf("fix agent invoked %d times, want 0", invoker.callIdx)
+			}
+			if n := calls.n(); n == 0 || n%3 != 0 {
+				t.Errorf("seed calls = %d, want 3 per seeding exec", n)
+			} else {
+				t.Logf("seed calls = %d", n)
+			}
+			if lines := readVerifyFormLog(t, logPath); len(lines) != 0 {
+				t.Errorf("the verify command executed %d time(s) despite the failed seed", len(lines))
+			}
+			if strings.Contains(log.String(), "verify_infra_flake_retry") {
+				t.Errorf("absorb fired on a never-executed gate:\n%s", log.String())
+			}
+		})
+	}
+}
+
 // TestRunVerifyFixLoop_SeedCheckoutRefusedReachesFixAgent pins the other half
 // of the #3448 decision: a seed failure wrapping gateiso.ErrSeedCheckout is
 // the checkout's OWN metadata being refused — tree-attributable — so it stays

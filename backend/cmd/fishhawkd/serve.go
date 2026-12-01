@@ -62,6 +62,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githuboidc"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/gitlabclient"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/hostdispatcher"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/invariantmonitor"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/issuecomment"
@@ -1537,6 +1538,33 @@ func resolveDefaultHostCapacity(raw string) (int, error) {
 	return n, nil
 }
 
+// resolveDefaultHostGroupLimits is the startup gate on the repeatable
+// --default-host-group-limit <name>=<n> and FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS
+// (a comma-separated <name>=<n> list), ADR-094 Amendment A6 item 2(b),
+// extracted so the refusal is assertable without booting a server.
+//
+// An unset, empty or whitespace-only environment variable contributes no
+// entries. Otherwise the environment's entries and then the flags' entries
+// form ONE list for hostdispatcher.ParseHostGroupLimitList (ADR-104 A4 item
+// 1's entry rules), so a name given in both is a duplicate. No entries at all
+// returns (nil, nil): the server's ladder then falls to the built-in 1. Any
+// invalid entry is refused naming the flag, the environment variable, the
+// entry and the 1..64 range, so start-up never silently sizes a host group at
+// 1 when an operator asked for more.
+func resolveDefaultHostGroupLimits(env string, flags []string) (map[string]int, error) {
+	var entries []string
+	if strings.TrimSpace(env) != "" {
+		entries = append(entries, strings.Split(env, ",")...)
+	}
+	entries = append(entries, flags...)
+	limits, err := hostdispatcher.ParseHostGroupLimitList(entries)
+	if err != nil {
+		return nil, fmt.Errorf("--default-host-group-limit / FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS: %w (each entry is <name>=<n> with n in %d..%d, at most %d entries; capacity and implement are reserved)",
+			err, hostdispatcher.MinDeclaredLimit, hostdispatcher.MaxDeclaredLimit, hostdispatcher.MaxHostGroupLimits)
+	}
+	return limits, nil
+}
+
 // resolveRepoVisibility is the BOTH-REQUIRED config gate for the per-identity
 // repo-ACL mirror (ADR-057 Amendment A2, E44.10 / #2071), extracted from the
 // wiring for the same reason resolveIdentityProvider is: the gate is the
@@ -2289,6 +2317,18 @@ func runServe(args []string, logSink io.Writer) int {
 			"The governing order is: that declaration, then this value, then 3. Unset uses 3. A value "+
 			"outside 1..64, or a non-integer, REFUSES startup. A marker request's own capacity is "+
 			"validated but never sizes admission")
+	// Repeatable, and read beside FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS as ONE
+	// list (ADR-094 Amendment A6 item 2(b)); resolveDefaultHostGroupLimits
+	// parses it and refuses start-up on any invalid entry.
+	var defaultHostGroupLimits stringSlice
+	fs.Var(&defaultHostGroupLimits, "default-host-group-limit",
+		"repeatable <name>=<n>: the limit of host group <name> (verify sizes local-verify:<host>, "+
+			"preview-target and any other name size host:<host>:<name>) when no fresh host-dispatcher heartbeat "+
+			"for the run's exact account and the marker's label declares a valid host_group_limits entry for it "+
+			"(ADR-094 Amendment A6 item 2(b)). The governing order is: that declaration, then this value, then 1. "+
+			"Also read from FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS (comma-separated); the flag and the variable form one "+
+			"list, so a name in both is a duplicate. A duplicate, reserved (capacity, implement) or invalid name, a "+
+			"value outside 1..64, or more than 16 entries REFUSES startup")
 	reviewBudgetCap := fs.Duration("review-budget-cap",
 		envOrDuration("FISHHAWKD_REVIEW_BUDGET_CAP", planreview.DefaultReviewBudget.Cap),
 		"hard ceiling on the size-aware review budget (#747), bounding the worst-case "+
@@ -2524,6 +2564,24 @@ func runServe(args []string, logSink io.Writer) int {
 			slog.String("ref", "ADR-094 A5"))
 	}
 
+	// Default host group limits (ADR-094 Amendment A6 item 2(b)). Refuse
+	// rather than fall back, as --default-host-capacity does, and before the
+	// database pool opens.
+	defaultHostGroupLimitsResolved, err := resolveDefaultHostGroupLimits(os.Getenv("FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS"), defaultHostGroupLimits)
+	if err != nil {
+		logger.Error("invalid --default-host-group-limit", slog.String("error", err.Error()))
+		return exitFailure
+	}
+	if len(defaultHostGroupLimitsResolved) > 0 {
+		logger.Info("fishhawkd default host group limits",
+			slog.Any("default_host_group_limits", defaultHostGroupLimitsResolved),
+			slog.String("ref", "ADR-094 A6"))
+	} else {
+		logger.Info("fishhawkd default host group limits unset; an undeclared host group governs at the built-in 1",
+			slog.String("default_host_group_limits", "unset"),
+			slog.String("ref", "ADR-094 A6"))
+	}
+
 	// E75.5 / #3733 divergence threshold. DISABLED unless
 	// FISHHAWKD_PRECEDENT_DIVERGENCE_ENABLED is set; a malformed knob REFUSES
 	// startup rather than silently falling back (envOr*'s posture), because a
@@ -2578,6 +2636,7 @@ func runServe(args []string, logSink io.Writer) int {
 	cfg := server.Config{Addr: *addr, StartNonce: *startNonce, Logger: logger, ExternalURL: *externalURL, SpendAlertMultiple: *spendAlertMultiple, BudgetLocation: budgetLocation, BudgetLimitOverrideUSD: *budgetLimitOverrideUSD, BudgetAckMultiple: *budgetAckMultiple, BudgetPageMultiple: *budgetPageMultiple, ReviewBudget: reviewBudget, MaxParallelChildren: *maxParallelChildren, ImplementModelDefault: *implementModelDefault, ImplementAllowedModels: server.ParseAllowedModels(*implementAllowedModels), PlanAllowedModels: server.ParseAllowedModels(*planAllowedModels), ReviewAllowedModels: server.ParseAllowedModels(*reviewAllowedModels), ReviewResolution: *reviewResolution, ModelOracle: modelOracle, MCPRoute: mcpRouteMode, IssueSetResolutionBudget: *issueSetResolutionBudget}
 	cfg.DivergenceConfig = divergenceConfig
 	cfg.DefaultHostCapacity = defaultHostCapacityResolved
+	cfg.DefaultHostGroupLimits = defaultHostGroupLimitsResolved
 	// server.New logs the boot attribution: a WARN naming a non-shadow mode
 	// and, outside off, a WARN per missing git / go binary.
 	cfg.MergeCandidateTransfer = transferCfg
@@ -2764,6 +2823,9 @@ func runServe(args []string, logSink io.Writer) int {
 			return exitFailure
 		}
 		cfg.AuditRepo = auditRepo
+		// The ADR-151 D3 / #5716 repository audit feed behind the watch
+		// events read. Pinned by TestServeGo_WiresWatchEventsAuditFeed.
+		cfg.AuditFeed = audit.NewRepositoryFeedReader(pool)
 		// The E75.6 / #3734 digest reads (GET /v0/digest, POST
 		// /v0/digest/mark-read): the watermark + chain store and the same
 		// decision_index store newAuditRepository projects into.

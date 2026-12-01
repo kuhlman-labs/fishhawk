@@ -127,6 +127,30 @@ func (v *VisibleCaches) Remove() error {
 	return nil
 }
 
+// ResetGoModCache empties GoModCache IN PLACE: the same symlink-safe chmod
+// walk Remove uses, os.RemoveAll, then a fresh EMPTY 0700 directory at the
+// SAME path (the container argv and the mount guard were built before the
+// seed and already name it). GoCache and the seed's own GOCACHE are left
+// untouched. It exists only so a seed RE-RUN (#5810) can satisfy
+// SeedModCache's empty-destination control (ErrDestinationNotEmpty) after a
+// failed attempt left a partly filled module cache; that control itself is
+// unchanged.
+func (v *VisibleCaches) ResetGoModCache() error {
+	if v == nil || v.GoModCache == "" {
+		return errors.New("gateiso: reset module cache: no module cache directory")
+	}
+	if err := makeOwnerWritableNoFollow(v.GoModCache); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("gateiso: prepare module cache reset: %w", err)
+	}
+	if err := os.RemoveAll(v.GoModCache); err != nil {
+		return fmt.Errorf("gateiso: reset module cache: %w", err)
+	}
+	if err := os.Mkdir(v.GoModCache, 0o700); err != nil {
+		return fmt.Errorf("gateiso: recreate module cache dir: %w", err)
+	}
+	return nil
+}
+
 // makeOwnerWritableNoFollow chmods regular files and directories under
 // root to be owner-writable without ever following a symlink.
 func makeOwnerWritableNoFollow(root string) error {

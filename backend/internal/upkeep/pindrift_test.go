@@ -86,7 +86,7 @@ func TestDetectPinDrift_GoMajorMinor(t *testing.T) {
 	}
 
 	drifting := realRepoGoFiles()
-	drifting[".golangci.yml"] = "version: \"2\"\n\nrun:\n  timeout: 5m\n  go: \"1.22\"\n\nlinters:\n  default: standard\n"
+	drifting[".golangci.yml"] = "version: \"2\"\n\nrun:\n  timeout: 15m\n  go: \"1.22\"\n\nlinters:\n  default: standard\n"
 	got := upkeep.DetectPinDrift(drifting)
 	d := findFamily(t, got, upkeep.PinFamilyGo)
 	if want := []string{"1.22", "1.25"}; !reflect.DeepEqual(d.DistinctValues, want) {
@@ -169,7 +169,7 @@ func TestDetectPinDrift_GolangciRunGoScoping(t *testing.T) {
 	files := map[string]string{
 		"go.work": "go 1.25.0\n",
 		".golangci.yml": "linters-settings:\n  go: \"1.10\"\n" +
-			"run:\n  timeout: 5m\n  build:\n    go: \"1.11\"\n  go: \"1.25\"\n" +
+			"run:\n  timeout: 15m\n  build:\n    go: \"1.11\"\n  go: \"1.25\"\n" +
 			"output:\n  go: \"1.12\"\n",
 		"backend/.golangci.yml": "run:\n  go: \"1.13\"\n",
 	}

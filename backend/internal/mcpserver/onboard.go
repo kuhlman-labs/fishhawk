@@ -45,7 +45,7 @@ type DoctorOutput struct {
 	Report            OnboardingReadinessReport `json:"report"`
 	RunnerCredentials *runnerCredentialsRung    `json:"runner_credentials,omitempty" jsonschema:"computed LOCALLY by this MCP server about its OWN process environment (NOT served by fishhawkd): whether the RUNNER-held GitLab push credential a local runner would inherit is present; reports PRESENCE only and says nothing about a gitlab_ci runner"`
 	HostLabel         *hostLabelRung            `json:"host_label,omitempty" jsonschema:"computed LOCALLY by this MCP server (NOT served by fishhawkd): the host label this process sends on the host-dispatch marker, which keys the default local-implement:<label> concurrency group, and which rung of the resolution ladder answered it"`
-	HostCapacity      *hostCapacityRung         `json:"host_capacity,omitempty" jsonschema:"the server's GOVERNING value and source for the host:<label>:capacity group (served by fishhawkd for the caller's account, ADR-094 A5) that every host-dispatched agent stage holds one slot of (fishhawkd review rounds and specialist jobs hold no host capacity slot), compared against this process's own FISHHAWK_HOST_CAPACITY (computed locally: env, the retained local default 3 with nothing sent, or an invalid value that fails every marker closed)"`
+	HostCapacity      *hostCapacityRung         `json:"host_capacity,omitempty" jsonschema:"the server's GOVERNING value and source for the host:<label>:capacity group (served by fishhawkd for the caller's account, ADR-094 A5) that every host-dispatched agent stage holds one slot of (fishhawkd review rounds and specialist jobs hold no host capacity slot), with every other host group's governing limit and source (governing.host_groups, ADR-094 A6), compared against this process's own FISHHAWK_HOST_CAPACITY (computed locally: env, the retained local default 3 with nothing sent, or an invalid value that fails every marker closed)"`
 	// Credential and ModelCredential (#5227) are the third and fourth
 	// locally-computed siblings, under the same provenance rule. Both are
 	// HOST-LOCAL: they run only when Config.LocalHostRungs is set and the
@@ -405,28 +405,53 @@ type hostCapacityRung struct {
 	Governing      *hostCapacityGoverningView `json:"governing,omitempty" jsonschema:"the server's governing limits for this host label and the CALLER's account (GET /v0/host-dispatchers/{host}/capacity): what admits host:<label>:capacity. Absent when governing_check is unverified. Runs in another account partition may govern differently"`
 	GoverningCheck string                     `json:"governing_check" jsonschema:"match (the sent FISHHAWK_HOST_CAPACITY equals governing.capacity) | mismatch (it differs: every marker from this process earns a capacity_warning) | not_sent (source default or invalid: nothing is sent, so there is nothing to compare; governing is still shown) | unverified (the governing read failed, was refused or timed out: no match is claimed)"`
 	GoverningError string                     `json:"governing_error,omitempty" jsonschema:"on unverified: why the governing read failed, bounded"`
-	Warning        string                     `json:"warning,omitempty" jsonschema:"set on a mismatch, a dropped heartbeat declaration (naming the field and the server's reason) or an unverified read, with the remedy"`
+	Warning        string                     `json:"warning,omitempty" jsonschema:"set on a mismatch, a dropped heartbeat declaration (naming the field, the server's reason and the dispatcher input to fix), a governing verify limit above 1 while this MCP process's environment sets no FISHHAWK_GATE_IMAGE (advisory, ADR-094 A6 item 5), or an unverified read, with the remedy"`
 	Capacity       *int                       `json:"capacity,omitempty" jsonschema:"on source env: this process's marker value (not used for admission since A5), the FISHHAWK_HOST_CAPACITY value; on source default: the retained local default 3, which this process does NOT send, declare or have applied (nothing is sent); absent on source invalid. governing.capacity is what admits"`
 	Source         string                     `json:"source" jsonschema:"env (FISHHAWK_HOST_CAPACITY is set to an integer in 1..64 and sent on the marker, which the server validates and ignores for admission) | default (unset: this process sends nothing on the marker) | invalid (set to anything else: every host-dispatch marker from this process fails closed before any request, so nothing spawns; governing_check is not_sent and governing is still read)"`
 	CapacityGroup  string                     `json:"capacity_group" jsonschema:"the host capacity group key the server files this process's host-dispatched stages under: host:<label>:capacity, or host:unknown:capacity with no label"`
 	Variable       string                     `json:"variable" jsonschema:"the env var: FISHHAWK_HOST_CAPACITY"`
-	Note           string                     `json:"note" jsonschema:"the human sentence: the governing value and source first (or, on source invalid, the fail-closed note first), then this process's own value"`
+	Note           string                     `json:"note" jsonschema:"the human sentence: the governing value and source first, with each host group's governing limit and source (or, on source invalid, the fail-closed note first), then this process's own value"`
 	Remediation    string                     `json:"remediation,omitempty" jsonschema:"on source invalid: the operator next step, naming FISHHAWK_HOST_CAPACITY and the accepted range"`
 }
 
 // hostCapacityGoverningView is the served governing block, every server
 // string bounded with hostdispatcher.BoundText.
 type hostCapacityGoverningView struct {
-	Capacity                 int        `json:"capacity" jsonschema:"the limit the server admits host:<label>:capacity at"`
-	Source                   string     `json:"source" jsonschema:"declaration (a fresh heartbeat declaration) | fishhawkd_default (--default-host-capacity) | default (3)"`
-	CapacityGroup            string     `json:"capacity_group" jsonschema:"the governed group key"`
-	DeclaringTokenID         string     `json:"declaring_token_id,omitempty" jsonschema:"the declaring heartbeat's token id, on source declaration"`
-	HostImplementLimit       *int       `json:"host_implement_limit,omitempty" jsonschema:"a fresh declared host_implement_limit capping local-implement:<label>"`
-	Heartbeat                string     `json:"heartbeat" jsonschema:"fresh | stale | absent | not_configured"`
-	LastHeartbeatAt          *time.Time `json:"last_heartbeat_at,omitempty" jsonschema:"the heartbeat row's fishhawkd receive time"`
-	DroppedDeclaration       string     `json:"dropped_declaration,omitempty" jsonschema:"the last heartbeat's dropped declaration field"`
-	DroppedDeclarationReason string     `json:"dropped_declaration_reason,omitempty" jsonschema:"the server's reason for the dropped declaration"`
+	Capacity                 int                      `json:"capacity" jsonschema:"the limit the server admits host:<label>:capacity at"`
+	Source                   string                   `json:"source" jsonschema:"declaration (a fresh heartbeat declaration) | fishhawkd_default (--default-host-capacity) | default (3)"`
+	CapacityGroup            string                   `json:"capacity_group" jsonschema:"the governed group key"`
+	DeclaringTokenID         string                   `json:"declaring_token_id,omitempty" jsonschema:"the declaring heartbeat's token id, on source declaration"`
+	HostImplementLimit       *int                     `json:"host_implement_limit,omitempty" jsonschema:"a fresh declared host_implement_limit capping local-implement:<label>"`
+	Heartbeat                string                   `json:"heartbeat" jsonschema:"fresh | stale | absent | not_configured"`
+	LastHeartbeatAt          *time.Time               `json:"last_heartbeat_at,omitempty" jsonschema:"the heartbeat row's fishhawkd receive time"`
+	DroppedDeclaration       string                   `json:"dropped_declaration,omitempty" jsonschema:"the last heartbeat's dropped declaration field"`
+	DroppedDeclarationReason string                   `json:"dropped_declaration_reason,omitempty" jsonschema:"the server's reason for the dropped declaration"`
+	HostGroups               []hostGroupGoverningView `json:"host_groups,omitempty" jsonschema:"every other host group's governing limit (ADR-094 A6): verify (local-verify:<label>, which merge-candidate verify passes and specialist jobs hold), preview-target, then each other name in the fresh declaration or fishhawkd's default, in the server's order; at most 34 entries are kept"`
 }
+
+// hostGroupGoverningView is one served kind=host_group entry, every string
+// bounded with hostdispatcher.BoundText.
+type hostGroupGoverningView struct {
+	Name   string `json:"name" jsonschema:"the host_group_limits name: verify, preview-target or <n>"`
+	Group  string `json:"group" jsonschema:"the governed group key: local-verify:<label>, host:<label>:preview-target or host:<label>:<n>"`
+	Limit  int    `json:"limit" jsonschema:"the limit the server admits the group at"`
+	Source string `json:"source" jsonschema:"declaration (the dispatcher's fresh host_group_limits, from its FISHHAWK_HOST_GROUP_LIMITS) | fishhawkd_default (--default-host-group-limit) | default (the built-in 1)"`
+}
+
+// maxGoverningHostGroups bounds governing.host_groups: verify and
+// preview-target plus at most MaxHostGroupLimits names from each of the
+// declaration and the fishhawkd default, the most a server can list.
+const maxGoverningHostGroups = 2 + 2*hostdispatcher.MaxHostGroupLimits
+
+// The env vars the host-group warnings name. gateImageEnv is read from THIS
+// MCP process's environment only (ADR-094 A6 item 5): the doctor cannot see
+// a repository's gate_container or the runner's environment, so its warning
+// is advisory. hostGroupLimitsEnv is the dispatcher's host_group_limits
+// input (ADR-104 A4).
+const (
+	gateImageEnv       = "FISHHAWK_GATE_IMAGE"
+	hostGroupLimitsEnv = "FISHHAWK_HOST_GROUP_LIMITS"
+)
 
 // governing_check values.
 const (
@@ -478,7 +503,9 @@ func (r *runResolver) hostCapacityRungWithin(ctx context.Context, label string, 
 	readCtx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
 	gov, readErr := r.api.hostCapacityGoverning(readCtx, label)
-	applyGoverningHostCapacity(rung, res, gov, readErr)
+	// hostDispatchEnv is the nil-safe getenv seam (os.Getenv when unset).
+	gateImageSet := strings.TrimSpace(r.hostDispatchEnv(gateImageEnv)) != ""
+	applyGoverningHostCapacity(rung, res, gov, readErr, gateImageSet)
 	return rung
 }
 
@@ -486,8 +513,10 @@ func (r *runResolver) hostCapacityRungWithin(ctx context.Context, label string, 
 // value is primary, governing_check compares a SENT capacity only (the
 // marker warns only on a sent value), and a dropped declaration warns
 // independently. A failed, refused or hung read is unverified, never a
-// claimed match.
-func applyGoverningHostCapacity(rung *hostCapacityRung, res hostCapacityResolution, gov *hostGoverningLimits, readErr error) {
+// claimed match, and claims no host-group value. gateImageSet reports
+// whether this MCP process's environment sets FISHHAWK_GATE_IMAGE: a
+// governing verify limit above 1 without it warns (ADR-094 A6 item 5).
+func applyGoverningHostCapacity(rung *hostCapacityRung, res hostCapacityResolution, gov *hostGoverningLimits, readErr error, gateImageSet bool) {
 	local := rung.Note
 	capEntry, ok := gov.capacityGroup()
 	if readErr != nil || !ok {
@@ -511,6 +540,7 @@ func applyGoverningHostCapacity(rung *hostCapacityRung, res hostCapacityResoluti
 		LastHeartbeatAt:          gov.LastHeartbeatAt,
 		DroppedDeclaration:       hostdispatcher.BoundText(gov.DroppedDeclaration),
 		DroppedDeclarationReason: hostdispatcher.BoundText(gov.DroppedDeclarationReason),
+		HostGroups:               governingHostGroupViews(gov.hostGroups()),
 	}
 	rung.Governing = view
 	requested, sent := res.declared()
@@ -528,11 +558,84 @@ func applyGoverningHostCapacity(rung *hostCapacityRung, res hostCapacityResoluti
 	}
 	if view.DroppedDeclaration != "" {
 		reason := hostdispatcher.BoundText(gov.DroppedDeclarationReason)
-		warnings = append(warnings, fmt.Sprintf("The host dispatcher's last heartbeat dropped its declaration (%s): %s. Neither declared limit governs; fix the dispatcher's %s / %s and restart it.",
-			view.DroppedDeclaration, reason, hostCapacityEnv, hostImplementLimitEnv))
+		warnings = append(warnings, fmt.Sprintf("The host dispatcher's last heartbeat dropped its declaration (%s): %s. No declared limit governs: host_capacity, host_implement_limit and host_group_limits all fall back to fishhawkd's default or the built-in value; fix the dispatcher's %s and restart it.",
+			view.DroppedDeclaration, reason, droppedDeclarationInput(view.DroppedDeclaration)))
+	}
+	if w := gateImageWarning(view, gateImageSet); w != "" {
+		warnings = append(warnings, w)
 	}
 	rung.Warning = strings.Join(warnings, " ")
-	rung.Note = leadNote(rung, fmt.Sprintf("The server admits %s at %d (source %s); %s.", view.CapacityGroup, governing, view.Source, accountResidual), local)
+	rung.Note = leadNote(rung, fmt.Sprintf("The server admits %s at %d (source %s)%s; %s.", view.CapacityGroup, governing, view.Source, hostGroupsClause(view.HostGroups), accountResidual), local)
+}
+
+// governingHostGroupViews bounds the served kind=host_group entries: at
+// most maxGoverningHostGroups, every string through BoundText.
+func governingHostGroupViews(groups []hostGoverningGroup) []hostGroupGoverningView {
+	if len(groups) > maxGoverningHostGroups {
+		groups = groups[:maxGoverningHostGroups]
+	}
+	var out []hostGroupGoverningView
+	for _, g := range groups {
+		out = append(out, hostGroupGoverningView{
+			Name:   hostdispatcher.BoundText(g.Name),
+			Group:  hostdispatcher.BoundText(g.Group),
+			Limit:  g.Limit,
+			Source: hostdispatcher.BoundText(g.Source),
+		})
+	}
+	return out
+}
+
+// hostGroupsClause renders the host groups for the note: ", and <group> at
+// <n> (source <s>), ..." or "" when the server listed none.
+func hostGroupsClause(groups []hostGroupGoverningView) string {
+	if len(groups) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(groups))
+	for _, g := range groups {
+		parts = append(parts, fmt.Sprintf("%s at %d (source %s)", g.Group, g.Limit, g.Source))
+	}
+	return ", and " + strings.Join(parts, ", ")
+}
+
+// droppedDeclarationInput names the dispatcher input that produced a
+// dropped declaration field (approval condition F3): FISHHAWK_HOST_CAPACITY
+// for host_capacity, FISHHAWK_HOST_IMPLEMENT_LIMIT for host_implement_limit,
+// FISHHAWK_HOST_GROUP_LIMITS for host_group_limits and
+// host_group_limits.<key>, and all three for anything else.
+func droppedDeclarationInput(field string) string {
+	switch {
+	case field == hostdispatcher.DeclarationFieldHostCapacity:
+		return hostCapacityEnv
+	case field == hostdispatcher.DeclarationFieldHostImplementLimit:
+		return hostImplementLimitEnv
+	case field == hostdispatcher.DeclarationFieldHostGroupLimits,
+		strings.HasPrefix(field, hostdispatcher.DeclarationFieldHostGroupLimits+"."):
+		return hostGroupLimitsEnv
+	}
+	return hostCapacityEnv + " / " + hostImplementLimitEnv + " / " + hostGroupLimitsEnv
+}
+
+// gateImageWarning is ADR-094 A6 item 5's advisory: the governing verify
+// limit is above 1 and this MCP process's environment sets no
+// FISHHAWK_GATE_IMAGE. It returns "" when the server listed no verify entry,
+// the limit is 1 or less, or a gate image is set.
+func gateImageWarning(view *hostCapacityGoverningView, gateImageSet bool) string {
+	if gateImageSet {
+		return ""
+	}
+	for _, g := range view.HostGroups {
+		if g.Name != governingHostGroupVerify {
+			continue
+		}
+		if g.Limit <= 1 {
+			return ""
+		}
+		return fmt.Sprintf("The governing verify limit is %d (source %s), so up to %d merge-candidate verify gates and specialist jobs may run at once on %s, but %s is unset in this MCP process's environment. Advisory: the doctor cannot see a repository's gate_container or the runner's environment; a limit above 1 is the host operator's statement that that many gates fit, so set %s where the runner runs (container-isolated gates) or lower verify in the dispatcher's %s or fishhawkd's --default-host-group-limit.",
+			g.Limit, g.Source, g.Limit, g.Group, gateImageEnv, gateImageEnv, hostGroupLimitsEnv)
+	}
+	return ""
 }
 
 // leadNote orders the note: the governing sentence first, except on source
@@ -1010,8 +1113,17 @@ also carries the served governing block, read from fishhawkd:
               run-bound or scope-limited bearer reads unverified. The read
               keys on the CALLER's account and the marker on the run's, so the
               value is for this caller's account, and runs in another account
-              partition may govern differently. capacity and source are this
-              process's own value: source is env (FISHHAWK_HOST_CAPACITY is an
+              partition may govern differently. governing.host_groups lists
+              every other host group's governing {name, group, limit,
+              source} (ADR-094 A6): verify (local-verify:<label>),
+              preview-target, then each other declared or defaulted name;
+              source is declaration (the dispatcher's host_group_limits, from
+              FISHHAWK_HOST_GROUP_LIMITS) | fishhawkd_default
+              (--default-host-group-limit) | default (the built-in 1). warning
+              also names a verify limit above 1 while this MCP process's
+              environment sets no FISHHAWK_GATE_IMAGE (advisory: the doctor
+              cannot see a repository's gate_container). capacity and source
+              are this process's own value: source is env (FISHHAWK_HOST_CAPACITY is an
               integer in 1..64; capacity is this process's marker value, not
               used for admission since A5) | default (unset: this process
               sends nothing on the marker, and capacity shows only the
