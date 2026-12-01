@@ -307,8 +307,8 @@ func (h *adE2EHarness) requireNoAcceptanceSpawn(when string) {
 	}
 }
 
-// requireAcceptanceSpawned asserts the acceptance spawn, its auto-preview env
-// pair, the cleared refusal entry and the dispatcher's run_auto_driven act.
+// requireAcceptanceSpawned asserts the acceptance spawn, the absence of any
+// injected preview env entry, the cleared refusal entry and the dispatcher's run_auto_driven act.
 func (h *adE2EHarness) requireAcceptanceSpawned(runID, accID uuid.UUID) {
 	h.t.Helper()
 	spawns := h.spawner.recorded()
@@ -319,13 +319,12 @@ func (h *adE2EHarness) requireAcceptanceSpawned(runID, accID uuid.UUID) {
 	if acc.StageID != accID.String() {
 		h.t.Fatalf("acceptance spawn stage = %s, want %s", acc.StageID, accID)
 	}
-	env := strings.Join(acc.Env, "\n")
-	for _, want := range []string{
-		acceptancePreviewCmdEnv + "=" + acceptancePreviewDefaultCmd,
-		acceptancePreviewTeardownCmdEnv + "=" + acceptancePreviewDefaultTeardownCmd,
-	} {
-		if !strings.Contains("\n"+env+"\n", "\n"+want+"\n") {
-			h.t.Fatalf("acceptance spawn env = %v, want %q (the auto-preview pair)", acc.Env, want)
+	// #4659: nothing is injected any more. The dispatcher's environ is
+	// PATH only, so any FISHHAWK_ACCEPTANCE_PREVIEW_* entry would be an
+	// injected built-in default.
+	for _, kv := range acc.Env {
+		if strings.HasPrefix(kv, "FISHHAWK_ACCEPTANCE_PREVIEW_") {
+			h.t.Fatalf("acceptance spawn env carries %q, want no injected preview entry (env %v)", kv, acc.Env)
 		}
 	}
 	if ref, ok := h.dispatcherStatus().RunRefusals[runID.String()]; ok {
@@ -383,7 +382,7 @@ func (h *adE2EHarness) startAcceptanceLeg(started bool) (uuid.UUID, uuid.UUID, u
 // cross-boundary leg: acceptance is held while the implement review round is
 // in flight or expected but unrecorded, the hold reaches status.json and the
 // overlay, and the next tick after the round settles spawns acceptance with
-// the auto-preview pair, with and without an open implement concern.
+// no injected preview env, with and without an open implement concern.
 func TestAutoDriveE2E_AcceptanceDispatchedAfterImplementReview(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

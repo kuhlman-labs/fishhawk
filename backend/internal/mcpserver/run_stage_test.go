@@ -4131,7 +4131,7 @@ func TestRunStage_AcceptanceParkNamesDefaultPreviewCommand(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runStage(implement): %v", err)
 	}
-	assertPreviewFoldedBeforeAcceptanceDispatch(t, out.NextActions, "scripts/dev preview "+headSHA)
+	assertPreviewFoldedBeforeAcceptanceDispatch(t, out.NextActions, headSHA)
 }
 
 // --- forge target (E45.46 / #3463) -------------------------------------------
