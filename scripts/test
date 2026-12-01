@@ -1421,10 +1421,12 @@ EOF
 # --------------------------------------------------------------------------
 # Patch-scoped coverage gate (#1887 / ADR-059)
 #
-# CI enforces only the whole-repo AGGREGATE floor, and it runs AFTER the agent
-# is terminal — so a new 0%-covered function barely moves the aggregate and
-# lands anyway. These helpers add a diff-scoped coverage check to the verify
-# gate so an uncovered new path fails IN-LOOP (#1064).
+# CI runs AFTER the agent is terminal, so a coverage miss found only there costs
+# a fix-up round. These helpers add a diff-scoped coverage check to the verify
+# gate so an uncovered new path fails IN-LOOP (#1064). CI applies the same gate
+# on pull requests through `scripts/ci-test-leg --patch-coverage` (#5827): it
+# reuses these functions, fails closed where they degrade, and credits per
+# package, so it is stricter, never looser.
 #
 # FAIL-OPEN BY CONSTRUCTION: every git/go/jq call below runs in a TESTED context
 # (`if !`, `if [ ... ]`), so none of them can abort verify under `set -e`. Any

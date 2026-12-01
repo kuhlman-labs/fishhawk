@@ -117,7 +117,9 @@ matrix/coverage (aggregate and, on pull requests, patch), frontend/OpenAPI/site
 builds, and reusable Helm/Terraform/
 gate-image checks. Filters must include embedded schemas, migrations, fixtures
 and canonical inputs, not just source extensions. Keep new validation jobs in
-`ci-pass.needs` and update `scripts/test-ci-workflows.py`.
+`ci-pass.needs` and update `scripts/test-ci-workflows.py`. The four ADR-157 leaf
+jobs check out the PR head SHA, not the merge ref. Renaming one strands the
+forge-check declaration (scripts/README § "ADR-157 head checkout").
 
 Main image publishing runs only after that gate for the same push, with
 serialized, freshness-checked promotion. Gate images publish the tested
