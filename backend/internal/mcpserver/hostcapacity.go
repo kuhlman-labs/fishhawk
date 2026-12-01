@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/hostdispatcher"
 )
 
 // hostCapacityEnv is this process's host capacity (ADR-094 D4, #4241): every
@@ -111,26 +113,58 @@ func resolveHostImplementLimit(lookupEnv func(string) (string, bool)) (limit int
 	return n, true, nil
 }
 
+// errInvalidHostGroupLimits is wrapped by every FISHHAWK_HOST_GROUP_LIMITS
+// refusal.
+var errInvalidHostGroupLimits = errors.New("invalid host group limits")
+
+// resolveHostGroupLimits reads FISHHAWK_HOST_GROUP_LIMITS (hostGroupLimitsEnv,
+// a comma-separated <name>=<n> list, ADR-104 A4 item 1) through lookupEnv,
+// with fishhawkd's entry grammar (hostdispatcher.ParseHostGroupLimitList).
+// Unset is (nil, nil). A set-but-empty or whitespace-only value is refused,
+// unlike fishhawkd's fallback, which reads it as unset. Every refusal wraps
+// errInvalidHostGroupLimits and names the variable.
+func resolveHostGroupLimits(lookupEnv func(string) (string, bool)) (map[string]int, error) {
+	raw, ok := lookupEnv(hostGroupLimitsEnv)
+	if !ok {
+		return nil, nil
+	}
+	if strings.TrimSpace(raw) == "" {
+		return nil, fmt.Errorf("%w: %s=%q is set but empty (unset it to declare no host group limits)",
+			errInvalidHostGroupLimits, hostGroupLimitsEnv, raw)
+	}
+	limits, err := hostdispatcher.ParseHostGroupLimitList(strings.Split(raw, ","))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s=%q: %v (each entry is <name>=<n> with n in %d..%d, at most %d entries; capacity and implement are reserved; unset it to declare no host group limits)",
+			errInvalidHostGroupLimits, hostGroupLimitsEnv, raw, err,
+			hostdispatcher.MinDeclaredLimit, hostdispatcher.MaxDeclaredLimit, hostdispatcher.MaxHostGroupLimits)
+	}
+	return limits, nil
+}
+
 // hostDeclaration is what the dispatcher's heartbeat declares for its host
-// (ADR-104 A3 item 2): Capacity from FISHHAWK_HOST_CAPACITY and
-// ImplementLimit from FISHHAWK_HOST_IMPLEMENT_LIMIT, each nil when its
+// (ADR-104 A3 item 2, A4): Capacity from FISHHAWK_HOST_CAPACITY,
+// ImplementLimit from FISHHAWK_HOST_IMPLEMENT_LIMIT and GroupLimits from
+// FISHHAWK_HOST_GROUP_LIMITS (sent as host_group_limits), each nil when its
 // variable is unset. An unset FISHHAWK_HOST_CAPACITY is nil, never the
 // default 3: the server applies its own default to an undeclared host.
 type hostDeclaration struct {
 	Capacity       *int
 	ImplementLimit *int
+	GroupLimits    map[string]int
 }
 
-// configured reports whether the dispatcher declares either field: such a
-// dispatcher must have its declaration retained by the server before its
-// first marker POST (ADR-104 A3 item 2).
+// configured reports whether the dispatcher declares any of the three parts
+// (capacity, implement limit, group limits): such a dispatcher must have its
+// declaration retained by the server before its first marker POST (ADR-104
+// A3 item 2, A4).
 func (d hostDeclaration) configured() bool {
-	return d.Capacity != nil || d.ImplementLimit != nil
+	return d.Capacity != nil || d.ImplementLimit != nil || len(d.GroupLimits) > 0
 }
 
-// resolveHostDeclaration reads both declaration variables through lookupEnv
-// (os.LookupEnv in production). An invalid value of either is an error, so
-// RunHostDispatcher refuses to start before it touches the state dir.
+// resolveHostDeclaration reads all three declaration variables through
+// lookupEnv (os.LookupEnv in production). An invalid value of any of them is
+// an error, so RunHostDispatcher refuses to start before it touches the state
+// dir.
 func resolveHostDeclaration(lookupEnv func(string) (string, bool)) (hostDeclaration, error) {
 	var d hostDeclaration
 	capRes, err := resolveHostCapacity(lookupEnv)
@@ -147,6 +181,11 @@ func resolveHostDeclaration(lookupEnv func(string) (string, bool)) (hostDeclarat
 	if set {
 		d.ImplementLimit = &limit
 	}
+	groups, err := resolveHostGroupLimits(lookupEnv)
+	if err != nil {
+		return hostDeclaration{}, err
+	}
+	d.GroupLimits = groups
 	return d, nil
 }
 
