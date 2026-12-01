@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auditcomplete"
@@ -87,8 +88,14 @@ func acceptanceProvisionerRegistryVar(name string) string {
 // It deliberately carries NO command: only the name, the source, and the name
 // of the variable that registers it.
 type acceptanceProvisioning struct {
-	// Provisioner is the declared name (or `none`); empty when undeclared.
+	// Provisioner is the declared name (or `none`); empty when undeclared AND
+	// when the declaration is not a valid name (NameInvalid), whose raw value
+	// is never kept, so no renderer can echo it.
 	Provisioner string
+	// NameInvalid is true when the stage declares a provisioner that fails the
+	// name pattern or ends in a reserved suffix. Defence in depth behind the
+	// schema: such a value is arbitrary spec-supplied text.
+	NameInvalid bool
 	// Source is one of the acceptanceProvisionerSource* values.
 	Source string
 	// RegistryVar names the variable that registers the command: the
@@ -108,7 +115,9 @@ type acceptanceProvisioning struct {
 // acceptance_provisioner.
 //
 //   - declared name -> spec; Registered when its _CMD variable is set. A name
-//     failing the pattern or ending in a reserved suffix is never Registered.
+//     failing the pattern or ending in a reserved suffix is never Registered,
+//     and is DROPPED (NameInvalid, Provisioner empty) rather than kept, so
+//     untrusted spec text never reaches a refusal, reason, param or warning.
 //   - `none` -> none (FISHHAWK_ACCEPTANCE_PROVISIONER_NONE_* is never read).
 //   - undeclared -> legacy_env when FISHHAWK_ACCEPTANCE_PREVIEW_CMD is set,
 //     else unconfigured.
@@ -129,13 +138,27 @@ func resolveAcceptanceProvisioning(getenv func(string) string, declared string) 
 	case acceptanceProvisionerNone:
 		return acceptanceProvisioning{Provisioner: declared, Source: acceptanceProvisionerSourceNone, LegacyShadowed: legacy}
 	default:
-		p := acceptanceProvisioning{Provisioner: declared, Source: acceptanceProvisionerSourceSpec, LegacyShadowed: legacy}
-		if acceptanceProvisionerNameValid(declared) {
-			p.RegistryVar = acceptanceProvisionerRegistryVar(declared)
-			p.Registered = get(p.RegistryVar) != ""
+		if !acceptanceProvisionerNameValid(declared) {
+			return acceptanceProvisioning{Source: acceptanceProvisionerSourceSpec, NameInvalid: true, LegacyShadowed: legacy}
 		}
+		p := acceptanceProvisioning{Provisioner: declared, Source: acceptanceProvisionerSourceSpec, LegacyShadowed: legacy}
+		p.RegistryVar = acceptanceProvisionerRegistryVar(declared)
+		p.Registered = get(p.RegistryVar) != ""
 		return p
 	}
+}
+
+// acceptanceProvisionerInvalidNameText is the fixed prose an invalid
+// declaration renders as: the pattern it fails, never its value.
+const acceptanceProvisionerInvalidNameText = "the acceptance stage declares a target.provisioner that is not a valid provisioner name (it fails ^[a-z][a-z0-9_]{0,31}$ or ends in _teardown or _ready; the value is not shown)"
+
+// quotedName renders the declared name for prose: the quoted name (or
+// `none`), or a fixed placeholder for an invalid declaration.
+func (p acceptanceProvisioning) quotedName() string {
+	if p.NameInvalid {
+		return "(an invalid name, not shown)"
+	}
+	return strconv.Quote(p.Provisioner)
 }
 
 // acceptanceProvisionerOf returns the declared provisioner of the run's first
@@ -173,8 +196,8 @@ const acceptancePreviewNoneHint = "for an externally managed target, declare `ta
 func acceptancePreviewReason(prov acceptanceProvisioning) string {
 	switch prov.Source {
 	case acceptanceProvisionerSourceSpec:
-		if prov.RegistryVar == "" {
-			return fmt.Sprintf("the acceptance stage declares target.provisioner %q, which is not a valid provisioner name (it fails ^[a-z][a-z0-9_]{0,31}$ or ends in _teardown or _ready); correct the declaration, then re-dispatch", prov.Provisioner)
+		if prov.NameInvalid {
+			return acceptanceProvisionerInvalidNameText + "; correct the declaration, then re-dispatch"
 		}
 		if !prov.Registered {
 			return fmt.Sprintf("the acceptance stage declares target.provisioner %q but %s (and its _TEARDOWN_CMD) is not registered on the dispatch host; register it there, or bring the target up at the expected head by your own means, then re-dispatch", prov.Provisioner, prov.RegistryVar)
@@ -190,9 +213,10 @@ func acceptancePreviewReason(prov acceptanceProvisioning) string {
 }
 
 // acceptancePreviewAction builds the run_preview suggested action. Its params
-// name the provisioning (provisioner_source always; provisioner for a declared
-// name or `none`; registered_in for a declared name), never a command;
-// expected_head_sha, working_dir and target_host are omitted when empty.
+// name the provisioning (provisioner_source always; provisioner for a valid
+// declared name or `none`; registered_in for a valid declared name), never a
+// command and never an invalid declaration's value; expected_head_sha,
+// working_dir and target_host are omitted when empty.
 func acceptancePreviewAction(prov acceptanceProvisioning, sha, workingDir, targetHost string) SuggestedAction {
 	params := map[string]string{"provisioner_source": prov.Source}
 	if prov.Provisioner != "" {

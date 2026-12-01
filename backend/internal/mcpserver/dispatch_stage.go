@@ -434,8 +434,8 @@ func (r *runResolver) dispatchStage(ctx context.Context, _ *mcp.CallToolRequest,
 			plan.provisioning = resolveAcceptanceProvisioning(r.getenv, resolvedStage.AcceptanceProvisioner)
 			if plan.provisioning.LegacyShadowed {
 				plan.warnings = append(plan.warnings, fmt.Sprintf(
-					"acceptance: the stage's declared target.provisioner %q takes precedence over %s, which is set on this host and ignored for this stage.",
-					plan.provisioning.Provisioner, acceptancePreviewCmdEnv))
+					"acceptance: the stage's declared target.provisioner %s takes precedence over %s, which is set on this host and ignored for this stage.",
+					plan.provisioning.quotedName(), acceptancePreviewCmdEnv))
 			}
 		}
 		plan.autoPreview = in.AutoPreview && in.Stage == "acceptance"

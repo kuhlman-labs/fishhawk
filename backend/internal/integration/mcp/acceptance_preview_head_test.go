@@ -1,9 +1,12 @@
 package mcpe2e_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,14 +35,20 @@ import (
 // expected_head_sha is absent, a declared `target: {provisioner: none}` leg
 // that names the declaration (#3796),
 // a server-verified vouch S -> V (the payload shape #4856's handler writes)
-// that names V, and a legacy vouch with no advance keys that keeps S.
+// that names V, a legacy vouch with no advance keys that keeps S, and a
+// legacy_env leg whose binary is spawned WITH FISHHAWK_ACCEPTANCE_PREVIEW_CMD.
+//
+// The binary's environment is deterministic: every head leg runs in a session
+// whose env has the legacy pair SCRUBBED (connectPreviewMCPClient), so an
+// ambient FISHHAWK_ACCEPTANCE_PREVIEW_CMD on a dev host cannot turn the
+// unconfigured legs' expected_head_sha assertions vacuous.
 func TestE2E_AcceptancePreview_NamesAdvancedHead(t *testing.T) {
 	t.Parallel()
 	fx := newFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	auditRepo := audit.NewPostgresRepository(fx.pool)
-	session := connectMCPClient(t, ctx, fx.mcpBinary, fx.operatorTok, fx.url)
+	session := connectPreviewMCPClient(t, ctx, fx.mcpBinary, fx.operatorTok, fx.url)
 
 	const (
 		seedS  = "5eed000000000000000000000000000000000001"
@@ -121,6 +130,63 @@ func TestE2E_AcceptancePreview_NamesAdvancedHead(t *testing.T) {
 		appendBranchRebased(t, ctx, auditRepo, runID, seedS, mergeM, mergeM, baseB)
 		assertPreviewHead(t, ctx, session, runID, 1, "")
 	})
+
+	// legacy_env: a SECOND binary spawned with the legacy variable set
+	// explicitly on cmd.Env (t.Setenv is illegal beside t.Parallel). The
+	// spawned runner provisions, so the acceptance dispatch is still offered
+	// and NO run_preview is folded ahead of it; the variable's value never
+	// reaches any rendered action.
+	t.Run("legacy_env: dispatch offered, no run_preview, no command text", func(t *testing.T) {
+		legacy := connectPreviewMCPClient(t, ctx, fx.mcpBinary, fx.operatorTok, fx.url,
+			previewLegacyCmdEnv+"="+previewLegacySentinel)
+		runID := seedPreviewRun(t, ctx, fx.runRepo, auditRepo)
+		appendPreviewLedger(t, ctx, auditRepo, runID, "pull_request_opened", map[string]any{"head_sha": seedS})
+		appendBranchRebased(t, ctx, auditRepo, runID, seedS, mergeM, mergeM, baseB)
+		assertPreviewLegacyEnv(t, ctx, legacy, runID)
+	})
+}
+
+// previewLegacyCmdEnv / previewLegacyTeardownEnv are the legacy runner-host
+// pair. previewLegacySentinel is the legacy leg's command value: it must never
+// appear in any rendered action.
+const (
+	previewLegacyCmdEnv      = "FISHHAWK_ACCEPTANCE_PREVIEW_CMD"
+	previewLegacyTeardownEnv = "FISHHAWK_ACCEPTANCE_PREVIEW_TEARDOWN_CMD"
+	previewLegacySentinel    = "SENTINEL-legacy-preview-up"
+)
+
+// connectPreviewMCPClient is connectMCPClient with a DETERMINISTIC legacy
+// environment: os.Environ() with the legacy pair scrubbed, then extraEnv
+// appended. Every head leg uses it with no extras, so the binary resolves an
+// undeclared stage as unconfigured whatever the test host's shell carries; the
+// legacy_env leg passes the variable explicitly.
+func connectPreviewMCPClient(t *testing.T, ctx context.Context, binary, token, backendURL string, extraEnv ...string) *mcp.ClientSession {
+	t.Helper()
+	env := make([]string, 0, len(os.Environ())+2+len(extraEnv))
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, previewLegacyCmdEnv+"=") || strings.HasPrefix(kv, previewLegacyTeardownEnv+"=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env, "FISHHAWK_API_TOKEN="+token, "FISHHAWK_BACKEND_URL="+backendURL)
+	env = append(env, extraEnv...)
+	cmd := exec.Command(binary)
+	cmd.Env = env
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	client := mcp.NewClient(&mcp.Implementation{Name: "fishhawk-e2e-test", Version: "v0.0.1"}, nil)
+	session, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
+	if err != nil {
+		t.Fatalf("connect MCP client: %v\nstderr: %s", err, stderr.String())
+	}
+	t.Cleanup(func() {
+		_ = session.Close()
+		if t.Failed() && stderr.Len() > 0 {
+			t.Logf("fishhawk-mcp stderr:\n%s", stderr.String())
+		}
+	})
+	return session
 }
 
 // seedPreviewRun creates a LOCAL run whose next_actions offers the acceptance
@@ -235,30 +301,15 @@ workflows:
               count: 1
 `
 
-// previewLegacyEnvSet reports whether the MCP binary this test spawns
-// inherits the legacy FISHHAWK_ACCEPTANCE_PREVIEW_CMD (connectMCPClient passes
-// os.Environ() through): an undeclared stage then resolves legacy_env.
-func previewLegacyEnvSet() bool { return os.Getenv("FISHHAWK_ACCEPTANCE_PREVIEW_CMD") != "" }
-
 // assertPreviewHead reads fishhawk_get_run_status through the real binary
 // (auditLimit 0 keeps the default window) for an UNDECLARED acceptance stage.
-// Unconfigured (no legacy variable in the binary's environment): the
+// The session's binary has the legacy variable scrubbed
+// (connectPreviewMCPClient), so the stage resolves unconfigured: the
 // run_preview step sits immediately before the acceptance dispatch with
 // provisioner_source unconfigured, no provisioner and expected_head_sha ==
-// want (absent for want ""). legacy_env: the spawned runner provisions, so no
-// run_preview is folded at all. Neither leg carries a command param (#3796).
+// want (absent for want ""). It never carries a command param (#3796).
 func assertPreviewHead(t *testing.T, ctx context.Context, session *mcp.ClientSession, runID uuid.UUID, auditLimit int, want string) {
 	t.Helper()
-	if previewLegacyEnvSet() {
-		if na := previewNextActions(t, ctx, session, runID, auditLimit); na != nil {
-			for _, a := range na.Actions {
-				if a.Action == "run_preview" {
-					t.Fatalf("run_preview folded under legacy_env: %+v", a)
-				}
-			}
-		}
-		return
-	}
 	params := previewParams(t, ctx, session, runID, auditLimit)
 	if got := params["provisioner_source"]; got != "unconfigured" {
 		t.Errorf("run_preview provisioner_source = %q, want unconfigured (params %v)", got, params)
@@ -267,6 +318,37 @@ func assertPreviewHead(t *testing.T, ctx context.Context, session *mcp.ClientSes
 		t.Errorf("run_preview provisioner = %q on an undeclared stage, want it absent", got)
 	}
 	assertPreviewSHA(t, params, want)
+}
+
+// assertPreviewLegacyEnv is the legacy_env leg: next_actions is present, still
+// suggests the acceptance dispatch, folds NO run_preview (the spawned runner
+// provisions), and no action's params or reason carry the legacy value.
+func assertPreviewLegacyEnv(t *testing.T, ctx context.Context, session *mcp.ClientSession, runID uuid.UUID) {
+	t.Helper()
+	na := previewNextActions(t, ctx, session, runID, 0)
+	if na == nil {
+		t.Fatal("next_actions absent under legacy_env")
+	}
+	dispatch := false
+	for _, a := range na.Actions {
+		if a.Action == "run_preview" {
+			t.Errorf("run_preview folded under legacy_env: %+v", a)
+		}
+		if (a.Action == "fishhawk_dispatch_stage" || a.Action == "fishhawk_run_stage") && a.Params["stage"] == "acceptance" {
+			dispatch = true
+		}
+		if strings.Contains(a.Reason, previewLegacySentinel) {
+			t.Errorf("action %s reason carries the legacy command value: %q", a.Action, a.Reason)
+		}
+		for k, v := range a.Params {
+			if strings.Contains(v, previewLegacySentinel) {
+				t.Errorf("action %s param %s carries the legacy command value: %q", a.Action, k, v)
+			}
+		}
+	}
+	if !dispatch {
+		t.Errorf("no acceptance dispatch suggested under legacy_env (actions %+v)", na.Actions)
+	}
 }
 
 // assertPreviewDeclared is the declared leg: the acceptance stage declares

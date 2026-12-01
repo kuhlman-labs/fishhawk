@@ -316,14 +316,15 @@ func (*runResolver) checkAcceptanceTarget(ctx context.Context, admission *Accept
 
 	prov := opts.provisioning
 	if prov.Source == acceptanceProvisionerSourceSpec && !prov.Registered {
-		detail := fmt.Sprintf("%s: the acceptance stage declares target.provisioner %q but %s is not set on the dispatch host, so the spawned runner could not provision the target",
-			acceptanceProvisionerUnregisteredCode, prov.Provisioner, prov.RegistryVar)
-		remediation := fmt.Sprintf("register %s (and %s%s_TEARDOWN_CMD) in the environment of the process that dispatches the runner (this MCP server, or the host dispatcher), then re-dispatch; %s",
-			prov.RegistryVar, acceptanceProvisionerVarPrefix, strings.ToUpper(prov.Provisioner), acceptancePreviewNoneHint)
-		if prov.RegistryVar == "" {
-			detail = fmt.Sprintf("%s: the acceptance stage declares target.provisioner %q, which is not a valid provisioner name (it fails ^[a-z][a-z0-9_]{0,31}$ or ends in _teardown or _ready)",
-				acceptanceProvisionerUnregisteredCode, prov.Provisioner)
-			remediation = "correct the acceptance stage's target.provisioner declaration, then start a new run"
+		// An invalid declaration renders fixed text: its value is arbitrary
+		// spec-supplied text the resolver already dropped.
+		detail := acceptanceProvisionerUnregisteredCode + ": " + acceptanceProvisionerInvalidNameText
+		remediation := "correct the acceptance stage's target.provisioner declaration, then start a new run"
+		if !prov.NameInvalid {
+			detail = fmt.Sprintf("%s: the acceptance stage declares target.provisioner %q but %s is not set on the dispatch host, so the spawned runner could not provision the target",
+				acceptanceProvisionerUnregisteredCode, prov.Provisioner, prov.RegistryVar)
+			remediation = fmt.Sprintf("register %s (and %s%s_TEARDOWN_CMD) in the environment of the process that dispatches the runner (this MCP server, or the host dispatcher), then re-dispatch; %s",
+				prov.RegistryVar, acceptanceProvisionerVarPrefix, strings.ToUpper(prov.Provisioner), acceptancePreviewNoneHint)
 		}
 		return &AcceptanceNeedsTarget{
 			TargetHost:      host,
