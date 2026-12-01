@@ -1,0 +1,14 @@
+id: scenario:issue-5661/fishhawkd-refuses-invalid-default-host-group-limits
+statement: fishhawkd serve started with FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS set to `capacity=4`, `verify=0`, `Verify=2` or a 17-entry list, with `--default-host-group-limit verify=0`, or with env `verify=2` plus flag `--default-host-group-limit verify=3`, exits non-zero before opening the database. Its log names --default-host-group-limit, FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS, the offending entry and 1..64. `verify=2,preview-target=1` is accepted, and an empty value sets no default.
+verify_hint: 'CLI surface (posture B, as scenario issue-5614): build fishhawkd, run `serve --addr 127.0.0.1:0` with no database for each invalid case and observe a non-zero exit code and the `invalid --default-host-group-limit` log line; run the valid case briefly and observe no such line.'
+steps: Built fishhawkd from the sanctioned checkout (cd backend && go build ./cmd/fishhawkd). With env -i PATH HOME and no database, ran fishhawkd serve --addr 127.0.0.1:0 with FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS set to capacity=4; verify=0; Verify=2; g1=1,...,g17=1 (17 entries); then with flag --default-host-group-limit verify=0; then env verify=2 plus flag --default-host-group-limit verify=3; then valid verify=2,preview-target=1, an empty value, and unset (each observed for 3s).
+assertions:
+    expected: non-zero exit before DB for each invalid case, with a log naming the flag, the env var, the entry and 1..64; valid list accepted; empty sets no default
+    observed_at_record: 'All six invalid cases exited 1 immediately with ERROR ''invalid --default-host-group-limit''. Each error begins ''--default-host-group-limit / FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS:'' and names the cause: entry "capacity=4" names the reserved group; entry "verify=0" must be an integer in 1..64; entry "Verify=2" has an invalid name; holds 17 entries, at most 16 allowed; entry "verify=3" duplicates an earlier "verify". Each also gives the rule ''(n in 1..64, at most 16 entries ...)''. None opened a DB. The valid case keeps serving and logs default_host_group_limits {preview-target:1, verify:2} with no invalid line. Empty and unset log ''default host group limits unset ... built-in 1''.'
+    repro_handle: FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS=verify=0 fishhawkd serve --addr 127.0.0.1:0; echo $?
+origin:
+    issue: 5661
+    pr: 5831
+    run_id: 86cdfe55-072d-4da5-b274-101e11c2114b
+    head_sha: 3c5ef3c31fc6e92e4150c160e3d6ab8823bd64d0
+    recorded_at: 2026-12-01T00:51:58Z
