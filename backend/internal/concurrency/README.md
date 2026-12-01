@@ -3,7 +3,10 @@
 Slot store for local stage concurrency groups (#3964 / ADR-087 #3968). The
 host-dispatch spawn marker asks `Admit` for a slot before it moves a
 host-dispatched stage to `dispatched`. Read surfaces call `StatusForStages`.
-An operator moves one queued waiter to the front with `Promote` (#4191).
+An operator moves one queued waiter to the front with `Promote` (#4191); the
+server's head-of-line admission places a live merge-queue head's verify pass
+behind every promoted waiter with the second placement mode (ADR-094 A7,
+§ "Placement modes").
 Table: `stage_concurrency_slots` (migration 0097; `order_key` added by 0102;
 one row per (stage, group) since 0118, § "Migration 0118: deploy and rollback
 order"). A stage is admitted into a SET of groups, all or nothing (ADR-094
@@ -583,7 +586,8 @@ promotion therefore means "move to the front for the next admission", and it
 ends with the waiter's current episode
 (`TestPromote_EpisodeRestartClearsPromotion`).
 
-**Two promotions: the newest wins.** `Promote` sets `order_key` to the minimum
+**Two promotions: the newest wins** (the default placement mode; § "Placement
+modes" for `PlaceBehindPromoted`). `Promote` sets `order_key` to the minimum
 effective key over every OTHER fresh waiter minus 1 ms, so promoting C and then
 B orders the queue B, C, A (`TestPromote_NewestPromotionWins`). `timestamptz`
 has microsecond resolution, so the promoted key is strictly first.
@@ -602,13 +606,15 @@ expedited-hotfix auto-promote.
 
 ## Promote
 
-`Promote(ctx, PromoteRequest{StageID, Record}) (Promotion, error)` moves one
-queued waiter ahead of every other fresh waiter in EVERY group of its set, in
+`Promote(ctx, PromoteRequest{StageID, Record, Placement}) (Promotion, error)`
+moves one queued waiter (in the default placement mode, § "Placement modes")
+ahead of every other fresh waiter in EVERY group of its set, in
 its account.
 `Record` is REQUIRED: a nil `Record` or a nil `StageID` is refused with
 `ErrInvalidRequest` before any SQL runs. `Record` runs inside the promotion
 transaction after the order key is written and before COMMIT, and only when
-the order changed. A non-nil error rolls the whole promotion back. The server
+the order changed (or, in `PlaceBehindPromoted`, when a key was written in
+place, § "Placement modes"). A non-nil error rolls the whole promotion back. The server
 appends the `stage_concurrency_promoted` audit row through it, so a promotion
 never commits unaudited (`TestPromote_RecordErrorRollsBack` reads the
 committed `order_key` back as NULL).
@@ -617,7 +623,8 @@ committed `order_key` back as NULL).
 NewPosition, Holders, Groups}`. `Groups` lists every group of the set in
 canonical key order as `{Key, Limit, OldPosition, NewPosition, Holders}`; the
 top-level fields describe the binding group, chosen by the OLD positions (§
-"Group sets and scoped keys"). `Holders` is never nil. A stage already first
+"Group sets and scoped keys"). `Holders` is never nil. In the default
+placement mode, a stage already first
 in every group answers `Changed=false` with positions 1/1, writes nothing and
 does not call `Record`; so does a stage whose last competitor ahead vanished
 between the position read and the write (step 6).
@@ -691,6 +698,51 @@ Step by step (one transaction, one pooled connection):
 8. `Record(ctx, tx, promotion)`; an error rolls back.
 
 Every time comparison uses `clock_timestamp()`.
+
+### Placement modes
+
+`PromoteRequest.Placement` selects the keying (`promote_placement.go`):
+
+- `PlaceAheadOfAll`, the zero value: steps 5 to 8 above. The operator verb and
+  the campaign-hotfix auto-promote use it, and it is byte-for-byte the
+  pre-A7 behaviour (`promote_test.go` and `promote_multigroup_test.go`).
+- `PlaceBehindPromoted` (ADR-094 A7, #5683): behind every fresh waiter carrying
+  a promotion and ahead of every fresh unpromoted waiter, in every group of
+  the set. After step 5, and BEFORE the already-first short-circuit, the
+  store branches to `promoteBehindPromotedTx`:
+  1. A row of the stage already carrying an `order_key` (any mode, this
+     episode) answers `ErrAlreadyPromoted`: nothing written, `Record` not
+     called. At most one such promotion per episode, and an operator's
+     promote is never re-keyed (`TestPromote_HeadOfLineAdmitAlreadyPromotedNoop`).
+     It also keeps a later operator promote winning in the other order: a
+     pass keyed first and then overtaken by a default-mode promote is not
+     re-keyed behind the newest promotion
+     (`TestPromote_HeadOfLineAdmitLaterOperatorPromoteWins`).
+  2. One guarded statement (`promoteBehindPromotedSQL`) reads, over the
+     `aheadSQL` freshness predicate on any group of the set, `lo` = the
+     latest `order_key` among the OTHER promoted waiters and `hi` = the
+     earliest `enqueued_at` among the OTHER unpromoted waiters. The key is
+     `lo + 1 µs` when `lo` exists, else `COALESCE(hi, own enqueued_at) - 1 ms`.
+     It is written to every row of the stage only when `lo < key < hi` (a
+     NULL bound passes); otherwise the answer is `ErrNoPlacement`, with
+     nothing written (`TestPromote_HeadOfLineAdmitNoRepresentableKey`).
+  3. **In-place keying.** The key is written EVEN WHEN no position changes,
+     and the answer is `Changed=true` with `OldPosition == NewPosition`, so
+     `Record` runs and the stage carries a promotion: a later
+     `PlaceBehindPromoted` pass for another base lands behind it, not ahead
+     (`TestPromote_HeadOfLineAdmitInPlaceKeyed`,
+     `TestPromote_HeadOfLineAdmitInPlaceBehindPromoted`,
+     `TestPromote_HeadOfLineAdmitSecondPassBehindFirst`).
+  4. The new positions are read back and `Record` runs inside the same
+     transaction, as in steps 7 and 8. `enqueued_at`, `last_seen_at`, the
+     episode-restart clearing of `order_key` and the stale-restart path are
+     unchanged, so the promotion still ends with the queue episode.
+
+  `TestPromote_HeadOfLineAdmitBehindOperatorPromoted` (behind a default-mode
+  promote, ahead of an older unpromoted waiter),
+  `TestPromote_HeadOfLineAdmitFirstWhenNonePromoted` and
+  `TestPromote_HeadOfLineAdmitMultiGroupSet` cover the placement across one-
+  and two-group sets.
 
 "Never more than `Limit` holders" is enforced by `Admit`'s try-lock and the
 derived holders, not by `Promote`, which never admits anything.
