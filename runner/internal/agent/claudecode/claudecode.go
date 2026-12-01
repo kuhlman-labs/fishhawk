@@ -161,6 +161,23 @@ type Invoker struct {
 	// process group and settles on that result (#5147). Zero means
 	// defaultResultExitGrace. A TEST seam, a peer of HeartbeatInterval.
 	ResultExitGrace time.Duration
+
+	// AmendmentWaitPollLimit bounds the CONSECUTIVE sanctioned
+	// scope-amendment wait-polls (see isSanctionedWaitPoll) the agent may
+	// issue (#5412). The adapter kills the agent on the poll that exceeds it
+	// and returns agent.ErrAmendmentWaitExpired with Result.FailureCategory
+	// left empty. Zero or negative means agent.DefaultAmendmentWaitPollLimit.
+	// A per-Invoker field so tests can lower it deterministically.
+	AmendmentWaitPollLimit int
+}
+
+// amendmentWaitPollLimit applies the AmendmentWaitPollLimit seam, defaulting a
+// non-positive value to agent.DefaultAmendmentWaitPollLimit.
+func (i *Invoker) amendmentWaitPollLimit() int {
+	if i.AmendmentWaitPollLimit > 0 {
+		return i.AmendmentWaitPollLimit
+	}
+	return agent.DefaultAmendmentWaitPollLimit
 }
 
 // resultExitGrace applies the ResultExitGrace seam, defaulting a non-positive
@@ -599,6 +616,14 @@ func (i *Invoker) invokeOnce(ctx context.Context, inv agent.Invocation) (agent.R
 	// payload and failure reason can name it.
 	loopWait := false
 	loopThreshold := 0
+	// Sanctioned scope-amendment wait-poll bound (#5412). amendPolls counts
+	// the CONSECUTIVE sanctioned polls; any other non-empty tool-call
+	// signature resets it. amendWaitHit latches when the count exceeds
+	// amendLimit, and the terminal switch maps it to
+	// agent.ErrAmendmentWaitExpired.
+	amendLimit := i.amendmentWaitPollLimit()
+	amendPolls := 0
+	amendWaitHit := false
 	// resultPayload retains the terminal type=="result" event so a
 	// post-mortem can inspect is_error / api_error_status for
 	// thinking-block detection (see isThinkingBlock400).
@@ -796,8 +821,34 @@ func (i *Invoker) invokeOnce(ctx context.Context, inv agent.Invocation) (agent.R
 			// nor resets a real one — so a bounded amendment wait reaches
 			// the agent's own decision/EXPIRY branch instead of being
 			// killed early as a category-A loop_detected.
+			//
+			// The skip is not unbounded (#5412): CONSECUTIVE sanctioned polls
+			// are counted, and past the limit the agent is stopped with
+			// agent.ErrAmendmentWaitExpired (never a category-A loop) so the
+			// runner can park the stage for the pending amendment.
 			if isSanctionedWaitPoll(sig) {
+				amendPolls++
+				if amendPolls > amendLimit {
+					amendWaitHit = true
+					res.Events = append(res.Events, agent.Event{
+						Kind:      "amendment_wait_expired",
+						Timestamp: now(),
+						Payload: agent.MakePayload(map[string]any{
+							"count":  amendPolls,
+							"limit":  amendLimit,
+							"run_id": inv.RunID,
+							"stage":  inv.Stage,
+						}),
+					})
+					_ = killProcessTree(cmd.Process)
+					break
+				}
 				continue
+			}
+			// Any other non-empty signature is real work between polls: the
+			// agent is progressing, so the consecutive-poll count restarts.
+			if sig != "" {
+				amendPolls = 0
 			}
 			// Classify the signature so an agent legitimately AWAITING a
 			// long-running backgrounded command is held to the much higher
@@ -826,7 +877,7 @@ func (i *Invoker) invokeOnce(ctx context.Context, inv agent.Invocation) (agent.R
 				break
 			}
 		}
-		if loopHit {
+		if loopHit || amendWaitHit {
 			break
 		}
 		progMu.Lock()
@@ -941,6 +992,18 @@ func (i *Invoker) invokeOnce(ctx context.Context, inv agent.Invocation) (agent.R
 				loopCount, kind, truncateSignature(loopSig)),
 			"loop_detected",
 		), false, agent.ErrLoopDetected
+
+	case amendWaitHit:
+		// The sanctioned scope-amendment wait-poll bound (#5412). Terminal and
+		// NOT retried (false). FailureCategory is deliberately EMPTY: the
+		// runner parks the stage for the pending amendment, or stamps
+		// category C itself after the ADR-023 self-retry loop, so this is
+		// never a category-A failure and never self-retried.
+		return failureResult(res, now(), "",
+			fmt.Sprintf("agent exceeded the sanctioned scope-amendment wait-poll bound (%d consecutive polls, limit %d)",
+				amendPolls, amendLimit),
+			"amendment_wait_expired",
+		), false, agent.ErrAmendmentWaitExpired
 
 	case settleOnResult:
 		// Settle on the captured terminal result: fall out of the switch to the

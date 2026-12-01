@@ -576,6 +576,11 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		// handshake, read off the prompt response and handed to the pre-push
 		// arming site via the checkpoint out-parameter.
 		supportsPushResume bool
+		// supportsAmendmentPark is the BACKEND half of the #5412 park
+		// handshake (prompt supports_amendment_park): the runner sets the
+		// amendment_park_pending manifest flag and sends the park report only
+		// when it is true.
+		supportsAmendmentPark bool
 	)
 
 	// bindingAssertions is the fetched prompt's binding_assertions (#1171):
@@ -721,7 +726,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			return exitFailure
 		}
 		issuedKey = key
-		path, sType, agentTimeoutSecs, specVerifyCmd, specVerifyTimeoutSecs, specVerifyMaxIterations, decomposedFromRunID, minRunnerVersion, agentVersionRange, agentSelfRetry, maxRetriesSnapshot, retryAttempt, scopeFiles, commitAuthorName, commitAuthorEmail, fixup, fixupBranch, expectedHeadSHA, promptBindingAssertions, applyPatches, sliceIndex, promptScopeExemptions, openPRFromHeldCommit, heldCommitSHA, heldCommitBranch, heldCommitBaseSHA, heldCommitResumeKind, heldCommitVerifiedTreeSHA, promptSupportsPushResume, heldCommitPRTitle, heldCommitPRBody, promptImplementModel, promptPlanModel, promptEgressTargetHosts, promptAcceptanceCriteriaIDs, promptAcceptanceExpectedHeadSHA, promptDiffCoverage, promptConflictResolution, promptAcceptanceReplay, promptForgeWrites, promptStageAttempt, promptReasoningEffort, promptGateContainer, promptMergeCandidateVerify, fetchedCounterfactuals, promptFixupPolicyIncrement, promptHeldCommitReviewObligation, promptSupportsReviewObligationResume, promptPlanRevision, promptSliceGate, promptAcceptanceProvisioner, fetchErr := fetchPromptToFile(ctx, client, cfg, key, logSink)
+		path, sType, agentTimeoutSecs, specVerifyCmd, specVerifyTimeoutSecs, specVerifyMaxIterations, decomposedFromRunID, minRunnerVersion, agentVersionRange, agentSelfRetry, maxRetriesSnapshot, retryAttempt, scopeFiles, commitAuthorName, commitAuthorEmail, fixup, fixupBranch, expectedHeadSHA, promptBindingAssertions, applyPatches, sliceIndex, promptScopeExemptions, openPRFromHeldCommit, heldCommitSHA, heldCommitBranch, heldCommitBaseSHA, heldCommitResumeKind, heldCommitVerifiedTreeSHA, promptSupportsPushResume, heldCommitPRTitle, heldCommitPRBody, promptImplementModel, promptPlanModel, promptEgressTargetHosts, promptAcceptanceCriteriaIDs, promptAcceptanceExpectedHeadSHA, promptDiffCoverage, promptConflictResolution, promptAcceptanceReplay, promptForgeWrites, promptStageAttempt, promptReasoningEffort, promptGateContainer, promptMergeCandidateVerify, fetchedCounterfactuals, promptFixupPolicyIncrement, promptHeldCommitReviewObligation, promptSupportsReviewObligationResume, promptPlanRevision, promptSliceGate, promptAcceptanceProvisioner, promptSupportsAmendmentPark, fetchErr := fetchPromptToFile(ctx, client, cfg, key, logSink)
 		stageAttempt = promptStageAttempt
 		// Arm the retirement-drop reporter IMMEDIATELY (E72.4 / #3328, binding
 		// condition 1) — and BEFORE the fetchErr check (#3396): the guarantee
@@ -828,6 +833,8 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		exemptResumeKind = heldCommitResumeKind
 		exemptHeldVerifiedTreeSHA = heldCommitVerifiedTreeSHA
 		supportsPushResume = promptSupportsPushResume
+		// #5412: the backend half of the amendment-pending park handshake.
+		supportsAmendmentPark = promptSupportsAmendmentPark
 		// Required-review retention (ADR-140 (#5047) D9): what the backend served and
 		// whether it advertised the capability, plus this dispatch's attempt token
 		// the reports bind to. Held on cfg so every arming site reads one answer.
@@ -2890,6 +2897,63 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	}
 	amendmentsUndecided := len(undecidedAmendments) > 0
 
+	// Amendment-pending park (#5412). A standalone implement pass that ends
+	// with a scope amendment still pending — either the agent finished (res.OK)
+	// or the claudecode adapter stopped it at the sanctioned wait-poll bound
+	// (agent.ErrAmendmentWaitExpired) — is PARK-BOUND when the backend
+	// advertised supports_amendment_park: the committed gates, reinvokes,
+	// re-emit and push below are skipped, the tree is pinned, the trace ships
+	// with the amendment_park_pending flag and the signed amendment_park report
+	// follows it. On a wait-expired pass res.OK is false, so the res.OK-gated
+	// settle wait and fold above did not run and detect made one fetch: the
+	// agent's own polls already spanned the window.
+	waitExpired := errors.Is(invokeErr, agent.ErrAmendmentWaitExpired)
+	parkBound := cfg.uploadTrace && amendmentParkEligible(cfg, stageType, appliedFixup, supportsAmendmentPark) &&
+		amendmentsUndecided && (res.OK || waitExpired)
+	// Approval condition 5: a wait-expired pass skipped the in-loop constraint
+	// evaluation (it is res.OK-gated), so run it here. A violation, or a diff
+	// that could not be computed, makes the pass NOT park-bound; it then fails
+	// category C below like every other wait-expired pass that cannot park.
+	if parkBound && waitExpired && cfg.constraintsFile != "" && cfg.checkBaseRef != "" {
+		if diff == nil {
+			parkBound = false
+			res.Events = append(res.Events, agent.Event{
+				Kind: "policy_event", Timestamp: time.Now(),
+				Payload: agent.MakePayload(map[string]string{
+					"check": "amendment_park", "outcome": "not_park_bound_constraint_diff_failed",
+				}),
+			})
+		} else if evs, demote := enforceConstraints(cfg, stageType, *diff); demote != nil {
+			res.Events = append(res.Events, evs...)
+			parkBound = false
+			res.FailureReason = demote.Error() + "; " + amendmentWaitExpiredReason(res)
+		} else {
+			res.Events = append(res.Events, evs...)
+		}
+	}
+	// amendWaitFailC marks a wait-expired pass that does NOT park (fix-up,
+	// decomposed child, --no-pr, nothing pending, capability absent, or a
+	// constraint violation): it fails category C, never A, and never
+	// self-retries — the adapter left the category empty, so the ADR-023
+	// loop above never fired, and C is stamped only here, after it. The
+	// manifest then carries agent_failed + agent_failure_category "C" so the
+	// trace handler fails the stage C for an empty or a non-empty diff.
+	amendWaitFailC := waitExpired && !parkBound
+	// verifyFixAmendWaitExpired is set when a verify-fix re-invoke hit the
+	// wait-poll bound (approval condition 4): the stage fails category C and the
+	// red verify head is never pinned or armed as a reverify checkpoint.
+	verifyFixAmendWaitExpired := false
+	if amendWaitFailC {
+		res.OK = false
+		res.FailureCategory = "C"
+		res.FailureReason = annotateUndecidedAmendmentFailure(amendmentWaitExpiredReason(res), undecidedAmendments, "C")
+	}
+	if parkBound {
+		_, _ = fmt.Fprintf(logSink,
+			`{"event":"stage_amendment_park_bound","run_id":%q,"stage_id":%q,"wait_expired":%t,"amendment_ids":%q}`+"\n",
+			cfg.runID, cfg.stageID, waitExpired, strings.Join(pendingAmendmentIDs(undecidedAmendments), ","))
+	}
+
 	// Committed-tree verify-fix loop (#651). On the implement push path,
 	// when executor.verify.max_iterations > 0, run the verify command
 	// against the isolated committed SCOPE-ONLY tree (the same drift-
@@ -2916,14 +2980,21 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	// apply path (appliedFixup) already ran its gate and set it, so the two
 	// committed-tree gates below are skipped for that path.
 	if res.OK && !appliedFixup && stageType == "implement" && !cfg.noPR &&
-		cfg.verifyCmd != "" && cfg.verifyMaxIterations > 0 && !amendmentsUndecided {
+		cfg.verifyCmd != "" && cfg.verifyMaxIterations > 0 && !amendmentsUndecided && !parkBound {
 		// A POST-commit reset failure (#816) is fatal: the throwaway commit is
 		// still on HEAD, so the stage must NOT proceed to the real push. Demote
 		// to category-B (park for re-scope/re-plan; no self-retry), mirroring
 		// runVerifyGateCommitted's treatment of its post-commit reset failure.
 		var ferr error
 		reinvoked, verifiedTreeSHA, ferr = runVerifyFixLoop(ctx, &cfg, client, mcpBearerToken, invoker, inv, &res, logSink)
-		if ferr != nil {
+		if errors.Is(ferr, agent.ErrAmendmentWaitExpired) {
+			// #5412: the fix re-invoke hit the wait-poll bound. The loop already
+			// failed the stage category C with nothing pushed; it is NOT a
+			// category-B demotion. The head verify judged is RED and the fix
+			// never landed, so the verify-head pin and the reverify checkpoint
+			// below are withheld.
+			verifyFixAmendWaitExpired = true
+		} else if ferr != nil {
 			res.OK = false
 			res.FailureCategory = "B"
 			res.FailureReason = ferr.Error()
@@ -2949,7 +3020,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	// single-shot gate (#802) still emit exactly one git_diff. checkBaseRef must be
 	// set too — it is the same condition that gated computeAndEmitDiff's original
 	// git_diff above, so without it there is no first event to supersede.
-	if res.OK && stageType == "implement" && !cfg.noPR && (reinvoked || amendmentsFolded) && cfg.checkBaseRef != "" {
+	if res.OK && !parkBound && stageType == "implement" && !cfg.noPR && (reinvoked || amendmentsFolded) && cfg.checkBaseRef != "" {
 		res.Events = append(res.Events, reemitScopedGitDiff(cfg, logSink)...)
 	}
 
@@ -2983,7 +3054,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	// fail open to exactly the class #802 closed), only the agent REINVOCATION
 	// is withheld, because a fix requiring a path the operator never granted
 	// cannot converge.
-	if res.OK && !appliedFixup && stageType == "implement" && !cfg.noPR &&
+	if res.OK && !appliedFixup && !parkBound && stageType == "implement" && !cfg.noPR &&
 		cfg.verifyCmd != "" && (cfg.verifyMaxIterations == 0 || amendmentsUndecided) {
 		evs, tree, demote := runVerifyGateCommitted(ctx, cfg, logSink)
 		res.Events = append(res.Events, evs...)
@@ -3058,7 +3129,10 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	// pre-verify plumbing failure (#5172, verifyHeadJudgedRedThenUnjudged): that
 	// category-C failure is about the NEXT tree, never judged, so arming a
 	// reverify on the red head would re-verify a known-red commit and drop
-	// the fix re-invoke's work. The retry re-runs the agent instead.
+	// the fix re-invoke's work. The retry re-runs the agent instead. The same
+	// holds when the fix re-invoke stopped at the scope-amendment wait-poll
+	// bound (#5412, verifyFixAmendWaitExpired): the retry must re-run the agent
+	// with the operator's amendment decision folded, never re-verify the red head.
 	committedGateFailed := okBeforeCommittedGates && !res.OK && stageType == "implement" && !cfg.noPR
 	// committedVerifyPassed is the complement the pre-trace pin (#5535) reads:
 	// the committed gates judged the agent pass's tree and passed it. Captured
@@ -3076,6 +3150,9 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		why := verifyHeadNotAgentPass(ctx, repoDir, res.Events, len(cfg.scopeFiles) > scopeFilesAtAgentExit)
 		if why == "" && verifyHeadJudgedRedThenUnjudged(res.Events) {
 			why = verifyPinSkipRedHeadUnjudged
+		}
+		if why == "" && verifyFixAmendWaitExpired {
+			why = verifyPinSkipAmendmentWaitExpired
 		}
 		if why != "" {
 			_, _ = fmt.Fprintf(logSink,
@@ -3101,7 +3178,12 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	// stage. MEASUREMENT ONLY: it never touches res.OK / res.FailureCategory
 	// — the backend re-evaluates the threshold from the uploaded bundle and
 	// owns the category-B verdict.
-	if diffCoverage != nil && stageType == "implement" {
+	//
+	// A park-bound pass (#5412) skips it like the other committed gates: nothing
+	// is committed or pushed, the backend holds the trace without evaluating it,
+	// and the gate's throwaway commit would sit under the park's checkpoint pin.
+	// The resumed attempt re-runs the agent and measures its own tree.
+	if diffCoverage != nil && stageType == "implement" && !parkBound {
 		repoDir := cfg.workingDir
 		if repoDir == "" {
 			repoDir = "."
@@ -3373,8 +3455,25 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	pushReportSent := false
 
 	var rawBundle, redactedBundle []byte
+	// Amendment-park pin (#5412): pin the parked working tree BEFORE packing so
+	// its event rides the bundle. Fail-open: the report omits the checkpoint
+	// fields when the pin was skipped or failed.
+	var amendParkPin amendmentParkPin
+	if parkBound {
+		var pinEv *agent.Event
+		amendParkPin, pinEv = pinAmendmentParkTree(ctx, cfg, logSink)
+		if pinEv != nil {
+			res.Events = append(res.Events, *pinEv)
+		}
+	}
 	if cfg.bundleOut != "" || cfg.uploadTrace {
-		agentFailed := res.FailureCategory == "A"
+		// A wait-expired pass that cannot park ships agent_failed with
+		// category C (#5412); a park-bound pass never ships agent_failed.
+		agentFailed := (res.FailureCategory == "A" || amendWaitFailC) && !parkBound
+		agentFailureCategory := ""
+		if agentFailed && amendWaitFailC {
+			agentFailureCategory = "C"
+		}
 		agentFailureReason := ""
 		if agentFailed {
 			agentFailureReason = res.FailureReason
@@ -3406,6 +3505,11 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			CacheWriteInputTokens: res.CacheWriteInputTokens,
 			AgentFailed:           agentFailed,
 			AgentFailureReason:    agentFailureReason,
+			// #5412: the park flag holds the stage running for the
+			// amendment_park report; the category qualifies agent_failed.
+			// manifestRedacted copies both verbatim.
+			AmendmentParkPending: parkBound,
+			AgentFailureCategory: agentFailureCategory,
 			// Self-observed execution channel (#1346 / ADR-045). Set on the
 			// raw manifest; manifestRedacted copies it verbatim below (it is
 			// a provenance tag, not a secret). The backend reconciles it
@@ -3441,7 +3545,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		// counterfactual_observed events go to the trace only. The
 		// merge-candidate verify-only pass is routed off long before here.
 		var cfObservations []counterfactualObservationEvidence
-		if stageType == "implement" && res.OK && len(planCounterfactuals) > 0 {
+		if stageType == "implement" && res.OK && !parkBound && len(planCounterfactuals) > 0 {
 			repoDir := cfg.workingDir
 			if repoDir == "" {
 				repoDir = "."
@@ -3621,6 +3725,52 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 				logCompletion(logSink, res, invokeErr)
 				return exitFailure
 			}
+		}
+
+		// AMENDMENT-PENDING PARK REPORT (#5412). The flagged trace held the stage
+		// running; now send the signed amendment_park report with the key the
+		// #1182 reissue refreshed above, and RETURN on every outcome so the
+		// plan, acceptance and PR post-processing and the held-stage backstop
+		// never run on this path. The category-C fallback report is sent ONLY
+		// when the park was POSITIVELY refused and the trace 202 reported the
+		// stage still running (approval condition 2): an indeterminate failure
+		// (transport, exhausted 5xx) may have parked the stage behind a lost
+		// response, and amendment_park_lost means it already left running, so
+		// neither is followed by a report; the held-stage SLA watchdog and the
+		// reaper backstop cover a stage that is in fact still running.
+		if parkBound {
+			outcome, perr := parkForPendingAmendment(ctx, client, cfg, issuedKey, undecidedAmendments, amendParkPin, logSink)
+			if outcome == amendParkParked {
+				_, _ = fmt.Fprintf(logSink,
+					`{"event":"stage_parked_amendment_pending","run_id":%q,"stage_id":%q,"checkpoint_ref":%q,"amendment_ids":%q}`+"\n",
+					cfg.runID, cfg.stageID, amendParkPin.ref, strings.Join(pendingAmendmentIDs(undecidedAmendments), ","))
+				// The stage is parked, not failed: a wait-expired pass exits OK too.
+				res.OK = true
+				res.FailureCategory = ""
+				res.FailureReason = ""
+				logCompletion(logSink, res, nil)
+				return exitOK
+			}
+			res.OK = false
+			res.FailureCategory = "C"
+			if outcome == amendParkNotPending {
+				res.FailureReason = "the pending scope amendment was decided while the stage was parking; fishhawk_retry_stage re-runs it with the decision folded"
+			} else {
+				res.FailureReason = annotateUndecidedAmendmentFailure(
+					fmt.Sprintf("amendment park report %s: %v", outcome, perr), undecidedAmendments, "C")
+			}
+			if (outcome == amendParkNotPending || outcome == amendParkRefused) && traceStageState == traceStageStateRunning {
+				if rerr := reportPullRequestFailure(ctx, cfg, logSink, client, issuedKey, "C", res.FailureReason, nil); rerr != nil {
+					_, _ = fmt.Fprintf(logSink,
+						`{"event":"amendment_park_failure_report_failed","run_id":%q,"stage_id":%q,"detail":%q}`+"\n",
+						cfg.runID, cfg.stageID, rerr.Error())
+				}
+			}
+			if perr == nil {
+				perr = errors.New(res.FailureReason)
+			}
+			logCompletion(logSink, res, perr)
+			return exitFailure
 		}
 
 		// TRACE-TIME FAILURE SHORT-CIRCUIT (#5535, W1/W2). The backend refused a
@@ -4032,6 +4182,13 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 					_, _ = fmt.Fprintf(logSink,
 						`{"event":"base_rebase_reinvoke_aborted","run_id":%q,"stage_id":%q,"detail":%q}`+"\n",
 						cfg.runID, cfg.stageID, rerr.Error())
+					// #5412 (approval condition 4): a re-invoke stopped at the
+					// sanctioned scope-amendment wait-poll bound fails category
+					// C (pushFailureCategory maps it there) with nothing pushed;
+					// a re-invoke never parks.
+					if errors.Is(rerr, agent.ErrAmendmentWaitExpired) {
+						prErr = rerr
+					}
 				}
 			}
 			if err := prErr; err != nil {
@@ -4458,13 +4615,13 @@ type reasoningEffort struct {
 // The temp file is 0o600 — bundle-style defense in depth, since prompts
 // may include issue bodies that the customer would prefer not to leave on
 // the runner's filesystem world-readable.
-func fetchPromptToFile(ctx context.Context, client uploadClient, cfg config, key *upload.IssuedKey, logSink io.Writer) (path string, stageType string, agentTimeoutSecs int, verifyCmd string, verifyTimeoutSecs int, verifyMaxIterations int, decomposedFromRunID string, minRunnerVersion string, agentVersionRange string, agentSelfRetry bool, maxRetriesSnapshot int, retryAttempt int, scopeFiles []upload.ScopeFile, commitAuthorName string, commitAuthorEmail string, fixup bool, fixupBranch string, fixupExpectedHeadSHA string, bindingAssertions []upload.BindingAssertion, fixupApplyPatches []upload.FixupApplyPatch, sliceIndex int, scopeExemptions []upload.ScopeExemption, openPRFromHeldCommit bool, heldCommitSHA string, heldCommitBranch string, heldCommitBaseSHA string, heldCommitResumeKind string, heldCommitVerifiedTreeSHA string, supportsPushResume bool, heldCommitPRTitle string, heldCommitPRBody string, implementModel string, planModel string, egressTargetHosts []string, acceptanceCriteriaIDs []string, acceptanceExpectedHeadSHA string, diffCoverage *upload.DiffCoverageConfig, conflictResolution *conflictResolutionRequest, acceptanceReplay acceptanceReplayInputs, forgeWrites string, stageAttempt string, effort reasoningEffort, gateContainer *upload.GateContainerConfig, mergeCandidate *mergeCandidateVerifyRequest, counterfactuals []upload.CounterfactualSpec, fixupPolicyIncrement bool, heldCommitReviewObligation *upload.ReviewObligation, supportsReviewObligationResume bool, planRevision bool, sliceGate *upload.SliceGateConfig, acceptanceProvisioner string, err error) {
+func fetchPromptToFile(ctx context.Context, client uploadClient, cfg config, key *upload.IssuedKey, logSink io.Writer) (path string, stageType string, agentTimeoutSecs int, verifyCmd string, verifyTimeoutSecs int, verifyMaxIterations int, decomposedFromRunID string, minRunnerVersion string, agentVersionRange string, agentSelfRetry bool, maxRetriesSnapshot int, retryAttempt int, scopeFiles []upload.ScopeFile, commitAuthorName string, commitAuthorEmail string, fixup bool, fixupBranch string, fixupExpectedHeadSHA string, bindingAssertions []upload.BindingAssertion, fixupApplyPatches []upload.FixupApplyPatch, sliceIndex int, scopeExemptions []upload.ScopeExemption, openPRFromHeldCommit bool, heldCommitSHA string, heldCommitBranch string, heldCommitBaseSHA string, heldCommitResumeKind string, heldCommitVerifiedTreeSHA string, supportsPushResume bool, heldCommitPRTitle string, heldCommitPRBody string, implementModel string, planModel string, egressTargetHosts []string, acceptanceCriteriaIDs []string, acceptanceExpectedHeadSHA string, diffCoverage *upload.DiffCoverageConfig, conflictResolution *conflictResolutionRequest, acceptanceReplay acceptanceReplayInputs, forgeWrites string, stageAttempt string, effort reasoningEffort, gateContainer *upload.GateContainerConfig, mergeCandidate *mergeCandidateVerifyRequest, counterfactuals []upload.CounterfactualSpec, fixupPolicyIncrement bool, heldCommitReviewObligation *upload.ReviewObligation, supportsReviewObligationResume bool, planRevision bool, sliceGate *upload.SliceGateConfig, acceptanceProvisioner string, supportsAmendmentPark bool, err error) {
 	got, fetchErr := client.FetchPrompt(ctx, upload.FetchPromptArgs{
 		StageID:    cfg.stageID,
 		PrivateKey: key.PrivateKey,
 	})
 	if fetchErr != nil {
-		return "", "", 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplayInputs{}, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", fetchErr
+		return "", "", 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplayInputs{}, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, fetchErr
 	}
 	_, _ = fmt.Fprintf(logSink,
 		`{"event":"prompt_fetched","stage_id":%q,"stage_type":%q,"prompt_hash":%q,"prompt_bytes":%d}`+"\n",
@@ -4479,20 +4636,20 @@ func fetchPromptToFile(ctx context.Context, client uploadClient, cfg config, key
 	acceptanceReplay = acceptanceReplayInputsFromPrompt(got)
 	tmp, tmpErr := os.CreateTemp("", "fishhawk-prompt-*.txt")
 	if tmpErr != nil {
-		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", fmt.Errorf("create prompt temp file: %w", tmpErr)
+		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, fmt.Errorf("create prompt temp file: %w", tmpErr)
 	}
 	if err := os.Chmod(tmp.Name(), 0o600); err != nil {
 		_ = tmp.Close()
-		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", fmt.Errorf("chmod prompt temp file: %w", err)
+		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, fmt.Errorf("chmod prompt temp file: %w", err)
 	}
 	if _, err := tmp.WriteString(got.Prompt); err != nil {
 		_ = tmp.Close()
-		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", fmt.Errorf("write prompt temp file: %w", err)
+		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, fmt.Errorf("write prompt temp file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", fmt.Errorf("close prompt temp file: %w", err)
+		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, fmt.Errorf("close prompt temp file: %w", err)
 	}
-	return tmp.Name(), got.StageType, got.AgentTimeoutSeconds, got.VerifyCommand, got.VerifyTimeoutSeconds, got.VerifyMaxIterations, got.DecomposedFromRunID, got.MinRunnerVersion, got.AgentVersionRange, got.AgentSelfRetry, got.MaxRetriesSnapshot, got.RetryAttempt, got.ScopeFiles, got.CommitAuthorName, got.CommitAuthorEmail, got.Fixup, got.FixupBranch, got.FixupExpectedHeadSHA, got.BindingAssertions, got.FixupApplyPatches, got.SliceIndex, got.ScopeExemptions, got.OpenPRFromHeldCommit, got.HeldCommitSHA, got.HeldCommitBranch, got.HeldCommitBaseSHA, got.HeldCommitResumeKind, got.HeldCommitVerifiedTreeSHA, got.SupportsPushResume, got.HeldCommitPRTitle, got.HeldCommitPRBody, got.ImplementModel, got.PlanModel, got.EgressTargetHosts, got.AcceptanceCriteriaIDs, got.AcceptanceExpectedHeadSHA, got.DiffCoverage, conflictResolutionFromPrompt(got), acceptanceReplayInputsFromPrompt(got), got.ForgeWrites, got.StageAttempt, reasoningEffort{value: got.ReasoningEffort, source: got.ReasoningEffortSource}, got.GateContainer, mergeCandidateVerifyFromPrompt(got), got.Counterfactuals, got.FixupPolicyIncrement, got.HeldCommitReviewObligation, got.SupportsReviewObligationResume, got.PlanRevision, got.SliceGate, got.AcceptanceProvisioner, nil
+	return tmp.Name(), got.StageType, got.AgentTimeoutSeconds, got.VerifyCommand, got.VerifyTimeoutSeconds, got.VerifyMaxIterations, got.DecomposedFromRunID, got.MinRunnerVersion, got.AgentVersionRange, got.AgentSelfRetry, got.MaxRetriesSnapshot, got.RetryAttempt, got.ScopeFiles, got.CommitAuthorName, got.CommitAuthorEmail, got.Fixup, got.FixupBranch, got.FixupExpectedHeadSHA, got.BindingAssertions, got.FixupApplyPatches, got.SliceIndex, got.ScopeExemptions, got.OpenPRFromHeldCommit, got.HeldCommitSHA, got.HeldCommitBranch, got.HeldCommitBaseSHA, got.HeldCommitResumeKind, got.HeldCommitVerifiedTreeSHA, got.SupportsPushResume, got.HeldCommitPRTitle, got.HeldCommitPRBody, got.ImplementModel, got.PlanModel, got.EgressTargetHosts, got.AcceptanceCriteriaIDs, got.AcceptanceExpectedHeadSHA, got.DiffCoverage, conflictResolutionFromPrompt(got), acceptanceReplayInputsFromPrompt(got), got.ForgeWrites, got.StageAttempt, reasoningEffort{value: got.ReasoningEffort, source: got.ReasoningEffortSource}, got.GateContainer, mergeCandidateVerifyFromPrompt(got), got.Counterfactuals, got.FixupPolicyIncrement, got.HeldCommitReviewObligation, got.SupportsReviewObligationResume, got.PlanRevision, got.SliceGate, got.AcceptanceProvisioner, got.SupportsAmendmentPark, nil
 }
 
 func logStartup(w io.Writer, cfg config) {
@@ -4668,6 +4825,10 @@ func classifyErr(err error) string {
 		// peer that does not wrap ErrAgentFailed (agent_test pins that), so the
 		// switch reads correctly either way, but ordering makes the intent plain.
 		return "trace_stream_read"
+	case errors.Is(err, agent.ErrAmendmentWaitExpired):
+		// #5412: the sanctioned scope-amendment wait-poll bound. A peer
+		// sentinel, classified ahead of the ErrAgentFailed arm.
+		return "amendment_wait_expired"
 	case errors.Is(err, agent.ErrAgentFailed):
 		return "agent_failed"
 	default:
@@ -6189,7 +6350,10 @@ func verifyFailureExcerpt(out string) string {
 // (#960), captured before the reset, for the pre-push VerifyCommit invariant.
 // A passing verify whose tree cannot be resolved FAILS CLOSED
 // (ErrPushedTreeNotVerified, hard error → category-B at the call site) — an
-// empty tree would silently disable the invariant. Empty is returned only on
+// empty tree would silently disable the invariant. A fix re-invoke stopped at
+// the scope-amendment wait-poll bound (#5412) returns an error wrapping
+// agent.ErrAmendmentWaitExpired with res already failed category C; the call
+// site keeps C and withholds the verify-head pin. Empty is returned only on
 // the no-verdict paths: nothing-staged pass, failure, and exhaustion.
 //
 // cfg is a POINTER (#3434): the mid-loop re-fold writes approved amendment
@@ -6262,6 +6426,11 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 		sliceReach = newSliceGateReach(scopeFiles, sliceGateInert(*cfg))
 	}
 
+	// amendWaitErr is non-nil when a fix re-invoke hit the sanctioned
+	// scope-amendment wait-poll bound (#5412, approval condition 4): never
+	// retried, and the stage fails category C with nothing pushed (a re-invoke
+	// never parks).
+	var amendWaitErr error
 	var (
 		passed          bool
 		reinvoked       bool
@@ -6993,11 +7162,20 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 			if errors.Is(fixErr, agent.ErrPromptTooLarge) {
 				break
 			}
+			// #5412: the wait-poll bound is NOT an infra blip — a retry would
+			// wait on the same undecided amendment again.
+			if errors.Is(fixErr, agent.ErrAmendmentWaitExpired) {
+				break
+			}
 		}
 		// #4023: the fix agent has exited, so a FRESH gate phase begins: the
 		// next iteration's verifies (or, when every attempt failed, the strict
 		// re-verify before push) are charged to a full gate budget.
 		stagePhasesFrom(ctx).beginGate()
+		if errors.Is(fixErr, agent.ErrAmendmentWaitExpired) {
+			amendWaitErr = fixErr
+			break
+		}
 		if fixErr != nil {
 			// Every fix-Invoke attempt for this iteration failed. The verify
 			// already ran and was counted (red), so this is recorded as
@@ -7129,6 +7307,23 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 		// Abort the stage hard — the call site demotes to category-B so the real
 		// push never ships an unverified or throwaway-stacked commit.
 		return reinvoked, "", fatalErr
+	}
+
+	if amendWaitErr != nil {
+		// #5412 (approval condition 4): the fix agent waited past the
+		// sanctioned scope-amendment wait-poll bound. Fail category C with
+		// nothing pushed; a re-invoke never parks the stage.
+		_, _ = fmt.Fprintf(logSink,
+			`{"event":"verify_fix_amendment_wait_expired","run_id":%q,"stage_id":%q,"detail":%q}`+"\n",
+			cfg.runID, cfg.stageID, amendWaitErr.Error())
+		res.OK = false
+		res.FailureCategory = "C"
+		res.FailureReason = "verify-fix: the fix re-invocation exceeded the sanctioned scope-amendment wait-poll bound; " +
+			"decide the pending amendment, then fishhawk_retry_stage re-runs the stage: " + amendWaitErr.Error()
+		// Returned (it wraps agent.ErrAmendmentWaitExpired) so run() can withhold
+		// the verify-head pin and the reverify checkpoint; run() does NOT demote
+		// it to category B.
+		return reinvoked, "", amendWaitErr
 	}
 
 	if reinvokeErr != nil {
@@ -8012,6 +8207,10 @@ func reinvokeOnBaseRebaseConflict(ctx context.Context, cfg config, invoker agent
 				"detail":  reErr.Error(),
 			}),
 		})
+		// #5412 (approval condition 4): never retry the wait-poll bound.
+		if errors.Is(reErr, agent.ErrAmendmentWaitExpired) {
+			return fmt.Errorf("base-rebase re-invoke: the agent exceeded the sanctioned scope-amendment wait-poll bound: %w", reErr)
+		}
 	}
 	// #4023: the re-land agent has exited, so the retried push's #960 strict
 	// re-verify runs in a FRESH gate phase with its full budget.
@@ -8756,6 +8955,11 @@ func verifyRunEvent(command, headSHA, treeSHA string, exitCode int, output, outc
 // verifyPinSkipRedHeadUnjudged is the verify_head_pin_skipped reason for a
 // head withheld by verifyHeadJudgedRedThenUnjudged (#5172).
 const verifyPinSkipRedHeadUnjudged = "plumbing_failure_after_red_verify"
+
+// verifyPinSkipAmendmentWaitExpired is the verify_head_pin_skipped reason when
+// the verify-fix re-invoke stopped at the scope-amendment wait-poll bound
+// (#5412): the head verify judged is RED, so it is never armed for reverify.
+const verifyPinSkipAmendmentWaitExpired = "amendment_wait_expired_after_red_verify"
 
 // verifyHeadJudgedRedThenUnjudged reports whether the verify-fix loop ended
 // without a verdict (its verify_summary outcome is "skipped") while the last

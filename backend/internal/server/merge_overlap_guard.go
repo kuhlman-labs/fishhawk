@@ -43,6 +43,12 @@ import (
 // code path still blocks, and a docs-only overlap on an INCOMPLETE changed set
 // is still undetermined (fail closed). Inline merge_run, merge-on-pass and the
 // delegated may_merge arm all call this one guard, so all three exempt alike.
+//
+// #4803: another run's merge-candidate verify-only pass, of any cause
+// including fan_in, is not a blocker (ADR-115 D4 "Live"): it re-opens the
+// implement row but never commits or pushes. Inline merge_run, merge-on-pass
+// and the delegated may_merge arm all exempt alike
+// (overlapStageIsVerifyOnlyPass states the fail-closed cases and the residual).
 
 // CategoryDelegatedMergeOverlapRefused is the chained audit row the delegated
 // may_merge arm appends when the merge overlap guard refuses it (#4582,
@@ -90,12 +96,91 @@ const (
 // 400 before anything is read.
 const mergeOverlapReasonMaxBytes = 2000
 
-// overlapBlockingStageState is the stage-state filter of the guard: only an
-// implement-type stage row actually running an agent blocks. pending,
+// overlapBlockingStageState is the stage-state filter of the guard: only a
+// dispatched or running implement-type stage row can block. pending,
 // awaiting_host_dispatch, awaiting_approval, awaiting_scope_decision and every
-// terminal state do not — a planned or parked run is not writing files.
+// terminal state do not — a planned or parked run is not writing files. A row
+// in a blocking state is still exempt while it serves a verify-only pass
+// (overlapStageIsVerifyOnlyPass).
 func overlapBlockingStageState(st run.StageState) bool {
 	return st == run.StageStateDispatched || st == run.StageStateRunning
+}
+
+// overlapStageIsVerifyOnlyPass reports whether the implement stage st is
+// serving a merge-candidate verify-only pass, which the merge overlap guard
+// does not count as a live implement (#4803, ADR-115 D4 "Live"). A LIVE
+// (unconsumed) stage_merge_candidate_verify_triggered row of any cause is what
+// makes the prompt endpoint serve the pass
+// (resolveMergeCandidateVerifyTrigger), and the runner's pass never commits or
+// pushes. A consumed trigger is an ordinary implement (a later fix-up re-open).
+//
+// Fail closed, the stage stays LIVE, on:
+//   - a nil AuditRepo, a read error or a malformed or half-populated
+//     merge-candidate trigger (mirroring isMergeCandidateVerifyPass's
+//     fallback);
+//   - an unconsumed conflict-resolution trigger beside the merge-candidate one,
+//     or conflict-resolution state that cannot be read (ADR-115 A2 item 2).
+//
+// Residual: the guard reads the trigger at MERGE time, not what the runner was
+// served. A transient read error at prompt time makes
+// resolveMergeCandidateVerifyTrigger return nil, so the runner can be served an
+// ordinary implement prompt while the trigger stays live, and the guard then
+// exempts a stage that is writing. The two reads are not exactly equivalent.
+//
+// All three merge paths reach this through mergeOverlapGuard's single call.
+// The delegated may_merge arm (AutoDriveRunGate → mergeOverlapAutoDriveHold)
+// is covered by sharing that call, not by a test of its own.
+func (s *Server) overlapStageIsVerifyOnlyPass(ctx context.Context, st *run.Stage) bool {
+	if s.cfg.AuditRepo == nil {
+		return false
+	}
+	live, err := s.liveMergeCandidateTrigger(ctx, st.RunID, st.ID)
+	if err != nil {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
+			"merge overlap guard: merge-candidate verify trigger unreadable; counting the stage as a live implement",
+			slog.String("run_id", st.RunID.String()),
+			slog.String("stage_id", st.ID.String()),
+			slog.String("error", err.Error()))
+		return false // fail closed (#4803): an unreadable or malformed trigger serves no pass
+	}
+	if live == nil {
+		return false
+	}
+	unconsumed, err := s.overlapConflictTriggerUnconsumed(ctx, st.RunID, st.ID)
+	if err != nil {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
+			"merge overlap guard: conflict-resolution trigger state unreadable; counting the stage as a live implement",
+			slog.String("run_id", st.RunID.String()),
+			slog.String("stage_id", st.ID.String()),
+			slog.String("error", err.Error()))
+		return false // fail closed (ADR-115 A2 item 2): conflict state undeterminable
+	}
+	return !unconsumed
+}
+
+// overlapConflictTriggerUnconsumed reports whether the stage's newest
+// stage_conflict_resolution_triggered row has no consumption row at or after
+// it. It deliberately does not use liveConflictResolutionTrigger, whose nil
+// result also covers an unconsumed trigger that is malformed or half-populated:
+// the payload is never read here, so such a row is unconsumed like any other.
+// A failed read of the triggers or of either consumption category is returned,
+// even when no trigger exists.
+func (s *Server) overlapConflictTriggerUnconsumed(ctx context.Context, runID, stageID uuid.UUID) (bool, error) {
+	triggers, err := s.stageEntriesStrict(ctx, runID, stageID, CategoryStageConflictResolutionTriggered)
+	if err != nil {
+		return false, fmt.Errorf("read %s: %w", CategoryStageConflictResolutionTriggered, err)
+	}
+	unconsumed := len(triggers) > 0
+	for _, category := range []string{CategoryStageConflictResolutionFailed, CategoryConflictResolutionPushed} {
+		settled, err := s.stageEntriesStrict(ctx, runID, stageID, category)
+		if err != nil {
+			return false, fmt.Errorf("read %s: %w", category, err)
+		}
+		if unconsumed && len(settled) > 0 && settled[len(settled)-1].Sequence >= triggers[len(triggers)-1].Sequence {
+			unconsumed = false
+		}
+	}
+	return unconsumed, nil
 }
 
 // isMergeOverlapDocumentationPath reports whether p is documentation for the
@@ -291,7 +376,9 @@ func overlapUndetermined(reason, headSHA string, undetermined []mergeOverlapBloc
 //	(a) overlapCandidates (the #4118 enumeration): a ListRuns error → 502
 //	    run_list; a truncated listing → 409 run_list_truncated;
 //	(b) every candidate's stages: a read error → 502 stage_read; a candidate
-//	    is LIVE when an implement-type stage is overlapBlockingStageState;
+//	    is LIVE when an implement-type stage is overlapBlockingStageState AND
+//	    not serving a verify-only pass (overlapStageIsVerifyOnlyPass; an
+//	    unreadable trigger counts as live);
 //	(c) no live candidate → admit with NO forge read;
 //	(d) the PR's changed paths: GitHub anchors unresolved → 409
 //	    changed_paths_unavailable; GetPullRequest error, empty head/base or a
@@ -329,6 +416,9 @@ func (s *Server) mergeOverlapGuard(ctx context.Context, runRow *run.Run) mergeOv
 		for _, st := range stages {
 			if st == nil || st.Type != run.StageTypeImplement || !overlapBlockingStageState(st.State) {
 				continue
+			}
+			if s.overlapStageIsVerifyOnlyPass(ctx, st) {
+				continue // #4803, ADR-115 D4: a verify-only pass writes nothing
 			}
 			if blocking == nil || st.Sequence < blocking.Sequence {
 				blocking = st

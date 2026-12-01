@@ -9589,7 +9589,7 @@ components:
           example: 3
         outcome:
           type: string
-          enum: [failed, pushed, fixup_pushed, fixup_no_changes, scope_park, conflict_resolution_pushed, merge_candidate_verified, acceptance_scenarios_pushed, acceptance_scenario_retirement_dropped, acceptance_scenarios_not_pushed]
+          enum: [failed, pushed, fixup_pushed, fixup_no_changes, scope_park, amendment_park, conflict_resolution_pushed, merge_candidate_verified, acceptance_scenarios_pushed, acceptance_scenario_retirement_dropped, acceptance_scenarios_not_pushed]
           description: |
             Present only on the non-success variants. `failed` (#742)
             reports a commit/push/PR-open failure (PR fields absent;
@@ -9617,6 +9617,18 @@ components:
             `base_sha` + `verified_tree_sha` required, plus AT LEAST ONE of
             non-empty `missing_paths` / `unsatisfied_assertions` /
             `build_required_paths`; `pr_number`/`pr_url`/`title` absent).
+            `amendment_park` (#5412) reports an implement agent phase that
+            ended with a mid-stage scope amendment still pending: the runner
+            skipped its committed gates, shipped a trace whose signed manifest
+            carries `amendment_park_pending: true` (which holds the stage
+            `running`), and asks the backend to park the stage in
+            `awaiting_scope_decision` instead of failing it
+            (`pending_amendment_ids` required; `checkpoint_ref` +
+            `checkpoint_sha` optional; every PR and commit field absent). The
+            parked set is re-derived from the database; deciding every pending
+            amendment with `POST .../scope-amendments/{amendment_id}/decision`
+            resumes the stage in place to `pending`, and the agent re-runs from
+            base with the approved paths folded.
 
             On the `failed` variant, `branch`, `head_sha`, `base_sha`, and
             `verified_tree_sha` are OPTIONAL and together form the PR-OPEN
@@ -9933,6 +9945,31 @@ components:
             The backend resolves each path's OWNING sibling slice from the parent
             plan's `decomposition.sub_plans[i].scope.files` and records it as
             `owning_slices` on the park and its audit entries.
+        pending_amendment_ids:
+          type: array
+          items: { $ref: '#/components/schemas/UUID' }
+          description: |
+            Present only on the `amendment_park` variant (#5412), and required
+            there (at least one). The runner's view of the stage's pending
+            scope-amendment ids, recorded on the `stage_amendment_parked` entry
+            as `reported_amendment_ids`. The parked set is the stage's pending
+            rows as the database reads them, never this list. Any other outcome
+            carrying it is refused 400.
+        checkpoint_ref:
+          type: string
+          description: |
+            Optional on the `amendment_park` variant (#5412): the ref pinning the
+            parked working tree. When present it must be exactly
+            `refs/fishhawk/checkpoints/<run_id>/<stage_id>-amendment-park-<n>`
+            for the URL's run and stage, with `checkpoint_sha` beside it;
+            otherwise 400. The parked tree is never restored. Any other outcome
+            carrying it is refused 400.
+        checkpoint_sha:
+          type: string
+          pattern: '^[0-9a-f]{40}$'
+          description: |
+            Optional on the `amendment_park` variant (#5412): the 40-hex commit
+            `checkpoint_ref` points at. Present exactly when `checkpoint_ref` is.
         apply_path:
           type: string
           enum: [applied, agent, apply_failed_fellback, apply_failed_reset_failed]
@@ -10176,6 +10213,24 @@ components:
         idempotent: { type: boolean, description: 'True when the result was already recorded for this trigger; nothing new was appended, settled or routed.' }
         fixup_routed: { type: boolean, description: 'On a failed result: true when ONE bounded fix-up was routed because the workflow delegates fix-up routing (ADR-090 D6).' }
         fixup_refusal: { type: string, description: 'On a failed result with no fix-up routed: why (not delegated, budget spent, unevaluable delegation), naming fishhawk_fixup_stage.' }
+    PullRequestAmendmentParkResponse:
+      type: object
+      description: |
+        Echoed by `POST /v0/runs/{run_id}/pull-request` for the amendment-pending
+        park variant (`outcome: amendment_park`, #5412). `resumed` is true when
+        the stage is no longer parked by the time the handler answers: every
+        pending amendment was decided between the backend's read and its park,
+        so the post-park re-check resumed it to `pending` at once (or a
+        redelivery found it already resumed). `duplicate` marks a redelivered
+        report for a park that already landed in the stage's current episode
+        (still parked, partly decided, or resumed, before or after the resume
+        re-dispatched the stage); it changes nothing.
+      required: [stage_id, outcome, resumed]
+      properties:
+        stage_id: { $ref: '#/components/schemas/UUID' }
+        outcome: { type: string, enum: [amendment_park] }
+        resumed: { type: boolean }
+        duplicate: { type: boolean }
     PullRequestScopeParkResponse:
       type: object
       description: |
@@ -18785,11 +18840,14 @@ paths:
         overlapping_implement_in_flight` when ANOTHER non-terminal run in the
         same repository and tenant, outside this run's lineage (self,
         decomposition parent/child/sibling slices, a recovery pair), has an
-        implement-type stage (an implement, fix-up, conflict-resolution or
-        merge-candidate verify pass) `dispatched` or `running` whose effective
-        scope shares a path with what THIS pull request changes at its head
-        (the forge's three-dot compare `base_ref...head_sha`, rename sources
-        included). **Docs-only exemption (#5604, a partial relaxation of
+        implement-type stage (an implement, fix-up or conflict-resolution
+        pass) `dispatched` or `running` whose effective scope shares a path
+        with what THIS pull request changes at its head (the forge's three-dot
+        compare `base_ref...head_sha`, rename sources included).
+        **Verify-only exemption (#4803):** a stage serving a merge-candidate
+        verify-only pass, of any cause, writes nothing and does not refuse; an
+        unreadable or malformed trigger, or an unconsumed or unreadable
+        conflict-resolution trigger beside it, still refuses. **Docs-only exemption (#5604, a partial relaxation of
         ADR-115 D4):** an overlap whose every shared path is documentation —
         `docs/**` or `*.md`, matched case-sensitively after `path.Clean`
         (an absolute, `.`, `..` or `../` path never qualifies, and `.mdx`,
@@ -19167,7 +19225,8 @@ paths:
             another live run's implement-type stage scopes a path this pull
             request changes, at least one of them not documentation (an
             overlap of only `docs/**` or `*.md` paths does not refuse,
-            #5604). `overlap_undetermined`: the guard could not rule
+            #5604, and a stage serving a merge-candidate verify-only pass is
+            not live, #4803). `overlap_undetermined`: the guard could not rule
             that out and fails closed; `details.reason` is
             `changed_files_capped` (the forge's compare was truncated — the
             300-file cap or an omitted patch body), `rename_source_unknown`
@@ -29389,6 +29448,18 @@ paths:
                       report) ONLY when it saw this, so against an older
                       backend the failure-report body is byte-identical to the
                       pre-#3621 shape.
+                  supports_amendment_park:
+                    type: boolean
+                    description: |
+                      The BACKEND half of the #5412 amendment-park capability,
+                      `true` on every implement-stage response from a build
+                      that holds a trace whose signed manifest carries
+                      `amendment_park_pending: true` and accepts the
+                      `amendment_park` /pull-request outcome. It describes the
+                      BUILD, not a per-run decision. A runner sets the flag and
+                      sends the park report ONLY when it saw this; against an
+                      older backend it keeps the pre-#5412 path, and a pass that
+                      hit the wait-poll bound fails rather than parks.
                   supports_review_obligation_resume:
                     type: boolean
                     description: |
@@ -29930,6 +30001,9 @@ paths:
                   supports_push_resume:
                     type: boolean
                     description: The BACKEND half of the E45.86 / #3621 capability handshake, `true` on every implement-stage response from a build that understands `held_commit_resume_kind: push`. It describes the build, not a per-run decision.
+                  supports_amendment_park:
+                    type: boolean
+                    description: The BACKEND half of the #5412 amendment-park capability, `true` on every implement-stage response from a build that holds an `amendment_park_pending` trace and accepts the `amendment_park` /pull-request outcome. It describes the build, not a per-run decision.
                   supports_review_obligation_resume:
                     type: boolean
                     description: The BACKEND half of the ADR-140 D9 (#5047) capability handshake, `true` on every implement-stage response from a build that retains a required supplemental review across a held-commit resume.
@@ -35495,6 +35569,12 @@ paths:
               accepted and the implement stage was parked in
               `awaiting_scope_decision` for an operator exempt-or-fail
               decision (#1231), or
+            - the amendment-pending park variant (`outcome: amendment_park`)
+              was accepted and the implement stage was parked in
+              `awaiting_scope_decision` until its pending scope amendments are
+              decided (#5412), resumed at once when none was still pending
+              after the park, or a redelivery found the park already landed on
+              this attempt and changed nothing, or
             - the merge-candidate verify variant
               (`outcome: merge_candidate_verified`, ADR-090 / #4018) was
               accepted: the head-bound result was recorded (or an idempotent
@@ -35519,6 +35599,7 @@ paths:
                   - $ref: '#/components/schemas/PullRequestFixupPushResponse'
                   - $ref: '#/components/schemas/PullRequestFixupNoChangesResponse'
                   - $ref: '#/components/schemas/PullRequestScopeParkResponse'
+                  - $ref: '#/components/schemas/PullRequestAmendmentParkResponse'
                   - $ref: '#/components/schemas/PullRequestMergeCandidateResponse'
         '409':
           description: |
@@ -35526,6 +35607,39 @@ paths:
             report arrived for a stage with no live (unconsumed, fully
             populated) merge-candidate verify trigger, so it cannot be bound to
             a head. Nothing is recorded.
+
+            `amendment_park_not_pending` (#5412): an `amendment_park` report
+            found no scope amendment of this stage still pending (it was
+            decided after the runner read it). The stage was not parked and is
+            still `running`; `details.reported_amendment_ids` echoes the
+            runner's list. The runner follows with a category-C `failed`
+            report; `fishhawk_retry_stage` re-runs with the decision folded.
+
+            `amendment_park_ineligible` (#5412): `details.reason` is
+            `decomposition_child` (the run is a decomposition child),
+            `fixup_pass` (the stage's newest stage-bound `stage_fixup_triggered`
+            entry carries concerns, the prompt serve's own fix-up predicate) or
+            `not_implement_stage`. Nothing is recorded; the stage keeps today's
+            path.
+
+            `amendment_park_lost` (#5412): the stage left `running` before the
+            park's compare-and-set, and it is not already parked on the same
+            amendment set. Nothing is recorded; `details.stage_state` names the
+            state the stage reads.
+
+            `amendment_parked` (#5412): a `failed` report arrived for an
+            implement stage an amendment park in its current episode already
+            moved out of `running` (parked, or resumed to `pending`, before or
+            after the resume's re-dispatch). The stage is not failed; decide its
+            amendments, or use the scope-completeness decision `fail`. An
+            unreadable park ledger answers 500 instead and fails nothing.
+
+            `amendment_park_trace_held` (#5412): an outcome other than
+            `amendment_park` or `failed` arrived for a `running` implement
+            stage whose newest `trace_uploaded` entry records
+            `amendment_park_pending`. That trace skipped policy re-evaluation
+            and the implement review, so nothing is recorded and the stage stays
+            `running`; `details` carries `outcome` and `stage_state`.
 
             `conflict_resolution_not_live` (#3806): a new
             `conflict_resolution_pushed` report the forge check admitted (or
@@ -36961,6 +37075,15 @@ paths:
             awaiting a scope-completeness decision, or this `exempt` or `fail`
             lost to a concurrent decision or to a newer attempt of the stage
             (#2559). A losing decision records nothing.
+
+            `amendment_park_requires_amendment_decision` (#5412) — `exempt` or
+            `amend` was requested for an amendment-pending park. That park has no
+            held commit to open a PR from, and a widening belongs on the pending
+            amendment. The message names `fishhawk_decide_scope_amendment` and
+            every pending amendment id; `details` carries
+            `pending_amendment_ids`, `admissible_decisions: [fail]` and
+            `decide_with`. The stage stays parked. `fail` stays admissible
+            (category B), and the pending rows stay pending.
 
             `exempt_refused_build_required` (#2548) — `decision: exempt` was
             requested for a build-required scope-drift park. The held commit's

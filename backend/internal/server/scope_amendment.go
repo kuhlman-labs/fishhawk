@@ -784,6 +784,10 @@ func (s *Server) handleDecideScopeAmendment(w http.ResponseWriter, r *http.Reque
 				})
 			return
 		case errors.Is(err, scopeamendment.ErrAlreadyDecided):
+			// #5412: a re-POST retries an amendment-park resume that failed after
+			// the row was decided. Idempotent through the resume CAS; it never
+			// changes this refusal.
+			s.resumeAmendmentParkIfSettled(r.Context(), existing.RunID, existing.StageID, id.Subject)
 			s.writeError(w, r, http.StatusConflict, "amendment_already_decided",
 				"this scope amendment has already been decided",
 				map[string]any{"status": string(existing.Status)})
@@ -800,6 +804,11 @@ func (s *Server) handleDecideScopeAmendment(w http.ResponseWriter, r *http.Reque
 
 	effective, maxFiles := s.amendmentHeadroom(r.Context(), decided)
 	s.writeScopeAmendmentDecidedAudit(r, decided, reqBody.Decision, effective, maxFiles, sliceOwnership)
+
+	// #5412: deciding the last pending amendment of an amendment-pending park
+	// resumes the stage in place (approve and deny alike). A no-op for every
+	// other stage; a failure logs and never changes the decision response.
+	s.resumeAmendmentParkIfSettled(r.Context(), decided.RunID, decided.StageID, id.Subject)
 
 	resp := amendmentToResponse(decided)
 	resp.EffectiveScopeFilesAfterApproval = effective

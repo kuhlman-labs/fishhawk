@@ -646,6 +646,19 @@ type promptResponse struct {
 	// CROSS-MODULE WIRE CONTRACT: the json tag MUST stay byte-identical to the
 	// runner's upload.FetchedPrompt.SupportsReviewObligationResume.
 	SupportsReviewObligationResume bool `json:"supports_review_obligation_resume,omitempty"`
+	// SupportsAmendmentPark is the BACKEND half of the #5412 amendment-pending
+	// park handshake. Like SupportsPushResume it advertises the BUILD, so it is
+	// set on every implement-stage response: this backend holds a trace whose
+	// signed manifest reads amendment_park_pending at running, accepts the
+	// /pull-request outcome amendment_park, and fails an agent_failed manifest
+	// with agent_failure_category "C" category C. The runner sets the manifest
+	// flag and sends the park report ONLY when it saw this, so a new runner
+	// against an old backend keeps today's path. A tag drift decodes false on
+	// the runner, which disables the park: the safe direction.
+	//
+	// CROSS-MODULE WIRE CONTRACT: the json tag (supports_amendment_park) MUST
+	// stay byte-identical to the runner's upload.FetchedPrompt.SupportsAmendmentPark.
+	SupportsAmendmentPark bool `json:"supports_amendment_park,omitempty"`
 	// ScopeConstraint is the decomposed child's agent-facing narrowing (#1669,
 	// slice-move gained/lost fold #2596), served ONLY for a fan-out slice child
 	// whose sub-plan resolved (trigger.ScopeConstraint != nil). Its ScopeFiles
@@ -2305,6 +2318,9 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 		// unconditionally on every implement-stage response.
 		resp.SupportsPushResume = true
 		resp.SupportsReviewObligationResume = true
+		// BACKEND half of the #5412 amendment-park handshake; a BUILD
+		// capability, set unconditionally like SupportsPushResume.
+		resp.SupportsAmendmentPark = true
 		// Scope-completeness EXEMPT resolution (#2501): emit the held-commit
 		// fields ONLY for a park whose newest decision entry is `exempted`, so the
 		// re-dispatched runner opens the PR from the held commit with no agent
@@ -3129,6 +3145,9 @@ func (s *Server) handleGetStagePromptRender(w http.ResponseWriter, r *http.Reque
 		// unconditional derivation as the dispatch path.
 		resp.SupportsPushResume = true
 		resp.SupportsReviewObligationResume = true
+		// BACKEND half of the #5412 amendment-park handshake; a BUILD
+		// capability, set unconditionally like SupportsPushResume.
+		resp.SupportsAmendmentPark = true
 		// Scope-completeness EXEMPT resolution (#2501), same derivation as the
 		// dispatch path so the rendered (SPA-readable) prompt response stays
 		// byte-consistent with the runner-facing one. A fix-up dispatch is refused
@@ -5488,11 +5507,17 @@ func (s *Server) resolveAcceptanceExpectedHeadSHAWalkingParents(ctx context.Cont
 // fields on a later dispatch (the #2630 sticky re-entry). The newestParked walk
 // below stays restricted to CategoryScopeCompletenessParked, so widening this
 // list does NOT change which entry supplies the #2563 base-SHA fallback.
+//
+// CategoryStageAmendmentParkResumed (#5412) is an invalidator too: an
+// amendment-park resume re-runs the agent from base, so a stale
+// scope_completeness_exempted entry from an earlier episode on the same stage
+// must never make the resumed dispatch open a PR from an old held commit.
 var scopeCompletenessDecisionInvalidatorCategories = []string{
 	CategoryScopeCompletenessParked,
 	CategoryScopeCompletenessExempted,
 	CategoryScopeCompletenessFailed,
 	CategoryScopeCompletenessAmended,
+	CategoryStageAmendmentParkResumed,
 	"pull_request_opened",
 	"fixup_pushed",
 	"child_pushed",

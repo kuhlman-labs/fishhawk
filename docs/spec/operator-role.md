@@ -104,3 +104,4 @@ operator-agent/<role-spec-version>      e.g. operator-agent/operator-role-v0
 - ADR-040 (#997) — decision record: artifact topology (D1), delegation knobs (D2), parallel-track prerequisites (D3), identity + paging (D4).
 - `docs/spec/workflow-v0.md` — where the `operator_agent` delegation knobs will live (#1026).
 - `docs/METHODOLOGY.md` — autonomy tiers, which map to knob presets.
+- [`watch-role.md`](watch-role.md) — the officer of the watch's role spec (ADR-151): a separate role surface with its own schema and shipped default, and no overlay.

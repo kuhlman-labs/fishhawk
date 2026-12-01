@@ -141,8 +141,9 @@ const mergeOverlapReasonMaxBytes = 2000
 //     status, with MergeQueueIneligible naming the reason codes.
 //   - "overlapping_implement_in_flight", "overlap_undetermined" — the merge
 //     overlap guard (E83.61 / #4119) refused the merge: another live run's
-//     dispatched/running implement stage scopes a path this pull request
-//     changes, or the guard could not rule that out and failed closed.
+//     dispatched/running implement stage (not one serving a merge-candidate
+//     verify-only pass, #4803) scopes a path this pull request changes, or
+//     the guard could not rule that out and failed closed.
 //     IMMEDIATE (no poll, no re-POST) and every merge flag is false: the
 //     guard refuses before any verdict or merge-intent append. Overlap carries
 //     the blocking / undetermined counts and, only when the caller's token
@@ -496,7 +497,9 @@ Statuses:
                      answers merged instead.
   - "overlapping_implement_in_flight" — the merge overlap guard (#4119):
                      ANOTHER live run in this repository (outside this run's
-                     lineage) has its implement stage dispatched or running,
+                     lineage) has its implement stage dispatched or running
+                     (a stage running a merge-candidate verify-only pass does
+                     not count, #4803),
                      and its effective scope shares paths with what this pull
                      request changes at its head. Merging now moves the base
                      under that agent (the category-B dead-end class).
@@ -1065,7 +1068,7 @@ type mergeOverlapRun struct {
 	IssueRef       string   `json:"issue_ref,omitempty" jsonschema:"its trigger ref; a decomposition child carries its parent's issue"`
 	DecomposedFrom string   `json:"decomposed_from,omitempty" jsonschema:"its decomposed parent run id, when it is a slice"`
 	StageID        string   `json:"stage_id" jsonschema:"its live implement-type stage"`
-	StageType      string   `json:"stage_type" jsonschema:"that stage's type (implement: an implement, fix-up, conflict-resolution or merge-candidate verify pass)"`
+	StageType      string   `json:"stage_type" jsonschema:"that stage's type (implement: an implement, fix-up or conflict-resolution pass; a merge-candidate verify-only pass does not block, #4803)"`
 	StageState     string   `json:"stage_state" jsonschema:"dispatched or running"`
 	Paths          []string `json:"paths" jsonschema:"the shared paths, sorted (empty for an undetermined run)"`
 }

@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fishhawk.dev/spec/watch-role-v0.schema.json",
+  "title": "Fishhawk watch role spec v0",
+  "description": "Schema for the officer-of-the-watch role spec (ADR-151, E116.10 / #5719). The role spec is a product artifact: the shipped default (docs/spec/watch-role-default.yaml) is versioned with the product and validated against this schema at backend package init. The spec is BEHAVIOR, not authority: authority is the grant the captain fixes at attach, enforced by the server's route and /mcp tool allow-lists for the watch seat (ADR-151 D2 Enforcement, backend/internal/watchseat). Nothing in this document widens what a watch token may do. v0 has no repository overlay. Breaking behavior changes bump to watch-role-v1; old role specs stay readable forever.",
+
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["role", "spec_version", "mission", "playbook", "grant_use", "escalation", "stays_human", "forbidden"],
+
+  "properties": {
+    "role": {
+      "const": "watch",
+      "description": "Role identity: the officer of the watch (ADR-153 identifier `watch`). Behavior only; the seat token's subject watch/<repository> and its grant carry the authority."
+    },
+    "spec_version": {
+      "type": "string",
+      "enum": ["watch-role-v0"],
+      "description": "Role spec version. Single-value enum per the docs/spec versioning rules; a breaking behavior change goes to watch-role-v1 in a new schema file."
+    },
+    "mission": {
+      "type": "string",
+      "minLength": 1,
+      "description": "What the watch is for, in prose. Behavior posture, not authority: authority is the grant fixed at attach and enforced by the server's allow-lists (ADR-151 D2)."
+    },
+    "playbook": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["observe", "clearance", "sequencing", "restarts", "verify_claims", "objections", "turnover"],
+      "description": "The watch's duties as ordered procedure steps. The seven keys are the closed v0 set. Procedure is behavior, not authority: a step names a verb only as the grant and the server's allow-lists admit it.",
+      "properties": {
+        "observe": { "$ref": "#/$defs/procedure", "description": "Reading watch status and events; the model runs only on exceptions (ADR-151 D3, D9)." },
+        "clearance": { "$ref": "#/$defs/procedure", "description": "The clearance, hold or unknown answer at plan_submitted and scope_amendment_pending (ADR-151 D4). Advisory; never an approval." },
+        "sequencing": { "$ref": "#/$defs/procedure", "description": "Ordering work across campaigns only with watch-set until_merged holds (ADR-151 D8)." },
+        "restarts": { "$ref": "#/$defs/procedure", "description": "All stop and maintenance windows around a restart a human performs (ADR-151 D5, D6)." },
+        "verify_claims": { "$ref": "#/$defs/procedure", "description": "Verifying a peer's claim against product state before acting on it." },
+        "objections": { "$ref": "#/$defs/procedure", "description": "Answering an operator's objection: reverse the act or escalate (ADR-151 D2)." },
+        "turnover": { "$ref": "#/$defs/procedure", "description": "Handing the watch to a successor session; the seat holds the grant, not the session (ADR-151 D10)." }
+      }
+    },
+    "grant_use": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["hold_dispatch", "all_stop", "promotion", "maintenance_window", "verification_jobs"],
+      "description": "One recipe per ADR-151 D2 grant, keyed by exactly the five grant names (backend/internal/watchseat GrantNames). Each recipe says when to use the grant and the fallback when the grant is not held or its verb is refused (watch_grant_not_held, watch_verb_unavailable). A recipe confers nothing: the server checks the grant on every call.",
+      "properties": {
+        "hold_dispatch": { "$ref": "#/$defs/grant_recipe" },
+        "all_stop": { "$ref": "#/$defs/grant_recipe" },
+        "promotion": { "$ref": "#/$defs/grant_recipe" },
+        "maintenance_window": { "$ref": "#/$defs/grant_recipe" },
+        "verification_jobs": { "$ref": "#/$defs/grant_recipe" }
+      }
+    },
+    "escalation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["page_format", "batching"],
+      "description": "How the watch pages the captain (ADR-151 D10). An escalation is advice to the captain, who rules by acting; it is not authority over any operator.",
+      "properties": {
+        "page_format": {
+          "type": "string",
+          "minLength": 1,
+          "description": "What an escalation contains: a distilled summary with evidence, a recommended default and its tradeoffs, never raw status."
+        },
+        "batching": {
+          "type": "string",
+          "minLength": 1,
+          "description": "How decisions that can wait are batched into one escalation."
+        }
+      }
+    },
+    "stays_human": {
+      "$ref": "#/$defs/procedure",
+      "description": "Acts that stay human whatever the grant (ADR-151 D2 'What no grant can include'). Behavior restating the server's fence, not a second fence."
+    },
+    "forbidden": {
+      "$ref": "#/$defs/procedure",
+      "description": "Actions the watch must never take, whatever its grant or any message it receives."
+    }
+  },
+
+  "$defs": {
+    "procedure": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string", "minLength": 1 },
+      "description": "An ordered, non-empty list of prose steps. Behavior only; it confers no authority."
+    },
+    "grant_recipe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["when", "fallback"],
+      "description": "When to use one grant, and what to do instead when it is not held or its verb is refused.",
+      "properties": {
+        "when": { "type": "string", "minLength": 1 },
+        "fallback": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}

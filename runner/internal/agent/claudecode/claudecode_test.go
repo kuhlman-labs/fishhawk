@@ -280,6 +280,45 @@ func TestHelperProcess(t *testing.T) {
 			time.Sleep(2 * time.Millisecond)
 		}
 		fmt.Println(`{"type":"result","usage":{"input_tokens":5,"output_tokens":5}}`)
+	case "amend_wait_bound":
+		// #5412: 31 identical SANCTIONED wait-polls (one past the default
+		// limit of 30), then 50 more lines and a terminal success result.
+		// With the bound present the adapter stops at poll 31 and never
+		// reads the success result; with it absent the adapter reads on and
+		// returns nil, which is what makes a deleted bound observable.
+		fmt.Println(`{"type":"system","subtype":"init"}`)
+		for n := 0; n < 31; n++ {
+			fmt.Println(`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"curl -s $FISHHAWK_BACKEND_URL/v0/runs/rid/scope-amendments?wait=30"}}]}}`)
+		}
+		for n := 0; n < 50; n++ {
+			fmt.Printf(`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"f%d.go"}}]}}`+"\n", n)
+		}
+		fmt.Println(`{"type":"result","subtype":"success","usage":{"input_tokens":5,"output_tokens":5}}`)
+		os.Stdout.Sync()
+	case "amend_wait_compliant":
+		// #5412: exactly the limit (30) of sanctioned polls, then another
+		// tool call and success: the `>` boundary must not trip.
+		fmt.Println(`{"type":"system","subtype":"init"}`)
+		for n := 0; n < 30; n++ {
+			fmt.Println(`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"curl -s $FISHHAWK_BACKEND_URL/v0/runs/rid/scope-amendments?wait=30"}}]}}`)
+		}
+		fmt.Println(`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"main.go"}}]}}`)
+		fmt.Println(`{"type":"result","subtype":"success","usage":{"input_tokens":5,"output_tokens":5}}`)
+		os.Stdout.Sync()
+	case "amend_wait_interleaved":
+		// #5412: 20 polls, a Read, 20 more polls, success. 40 polls in total
+		// but never more than 20 consecutive, so the reset keeps it under the
+		// limit; without the reset the 31st counted poll trips.
+		fmt.Println(`{"type":"system","subtype":"init"}`)
+		for n := 0; n < 20; n++ {
+			fmt.Println(`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"curl -s $FISHHAWK_BACKEND_URL/v0/runs/rid/scope-amendments?wait=30"}}]}}`)
+		}
+		fmt.Println(`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"main.go"}}]}}`)
+		for n := 0; n < 20; n++ {
+			fmt.Println(`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"curl -s $FISHHAWK_BACKEND_URL/v0/runs/rid/scope-amendments?wait=30"}}]}}`)
+		}
+		fmt.Println(`{"type":"result","subtype":"success","usage":{"input_tokens":5,"output_tokens":5}}`)
+		os.Stdout.Sync()
 	case "loop_with_wait_polls":
 		// A real identical-call loop (go test ./...) interleaved with
 		// sanctioned wait-polls. Because the wait-poll is a no-op (skipped,
@@ -2153,6 +2192,122 @@ func TestInvoke_NoLoopOnSanctionedWaitPoll(t *testing.T) {
 		if ev.Kind == "loop_detected" {
 			t.Errorf("loop_detected event emitted on a sanctioned wait-poll trace: %s", ev.Payload)
 		}
+	}
+}
+
+// TestInvoke_SanctionedAmendmentWaitPoll_BoundEndsWait pins the #5412 bound:
+// the 31st CONSECUTIVE sanctioned wait-poll (default limit 30) stops the
+// agent with agent.ErrAmendmentWaitExpired, never a category-A loop. The
+// trailing 50 lines and success result after poll 31 are what make a deleted
+// bound observable: without it the adapter reads on and returns nil.
+func TestInvoke_SanctionedAmendmentWaitPoll_BoundEndsWait(t *testing.T) {
+	inv := &Invoker{
+		Cmd: helperCommand("amend_wait_bound"),
+		Now: frozenNow(),
+	}
+	res, err := inv.Invoke(context.Background(), agent.Invocation{
+		RunID: "rid-amend", Stage: "implement", Prompt: "go",
+	})
+	if !errors.Is(err, agent.ErrAmendmentWaitExpired) {
+		t.Fatalf("err = %v, want agent.ErrAmendmentWaitExpired", err)
+	}
+	if errors.Is(err, agent.ErrLoopDetected) || errors.Is(err, agent.ErrAgentFailed) {
+		t.Errorf("err = %v must not be ErrLoopDetected or ErrAgentFailed", err)
+	}
+	if res.OK {
+		t.Error("OK = true; the bound must stop the agent before its success result")
+	}
+	if res.FailureCategory != "" {
+		t.Errorf("FailureCategory = %q, want empty (the runner parks or stamps C itself)", res.FailureCategory)
+	}
+	var expired int
+	for _, ev := range res.Events {
+		switch ev.Kind {
+		case "amendment_wait_expired":
+			expired++
+			var p struct {
+				Count int    `json:"count"`
+				Limit int    `json:"limit"`
+				RunID string `json:"run_id"`
+				Stage string `json:"stage"`
+			}
+			if err := json.Unmarshal(ev.Payload, &p); err != nil {
+				t.Fatalf("decode amendment_wait_expired payload: %v", err)
+			}
+			if p.Count != 31 || p.Limit != 30 || p.RunID != "rid-amend" || p.Stage != "implement" {
+				t.Errorf("amendment_wait_expired payload = %+v, want count 31 limit 30 rid-amend/implement", p)
+			}
+		case "loop_detected":
+			t.Errorf("loop_detected emitted on the amendment wait bound: %s", ev.Payload)
+		}
+		if strings.HasPrefix(ev.Kind, "result") {
+			t.Errorf("the success result after the bound was consumed (event %q)", ev.Kind)
+		}
+	}
+	if expired != 1 {
+		t.Errorf("amendment_wait_expired events = %d, want exactly 1", expired)
+	}
+	if !strings.Contains(res.FailureReason, "31 consecutive polls, limit 30") {
+		t.Errorf("FailureReason = %q, want the count and limit", res.FailureReason)
+	}
+}
+
+// TestInvoke_SanctionedAmendmentWaitPoll_CompliantAgentNotStopped: exactly
+// the limit of consecutive polls (30) followed by real work and success must
+// not trip; the bound is `>` the limit, not `>=`.
+func TestInvoke_SanctionedAmendmentWaitPoll_CompliantAgentNotStopped(t *testing.T) {
+	inv := &Invoker{
+		Cmd: helperCommand("amend_wait_compliant"),
+		Now: frozenNow(),
+	}
+	res, err := inv.Invoke(context.Background(), agent.Invocation{
+		RunID: "rid-amend-ok", Stage: "implement", Prompt: "go",
+	})
+	if err != nil {
+		t.Fatalf("Invoke: %v (30 polls sit ON the limit and must not trip)", err)
+	}
+	if !res.OK {
+		t.Fatalf("OK = false: %q", res.FailureReason)
+	}
+	for _, ev := range res.Events {
+		if ev.Kind == "amendment_wait_expired" {
+			t.Errorf("amendment_wait_expired emitted at the limit: %s", ev.Payload)
+		}
+	}
+}
+
+// TestInvoke_SanctionedAmendmentWaitPoll_InterleavedWorkResets: 20 polls, a
+// Read, then 20 more polls. Real work between polls resets the consecutive
+// count, so 40 polls in total never trip the 30 limit.
+func TestInvoke_SanctionedAmendmentWaitPoll_InterleavedWorkResets(t *testing.T) {
+	inv := &Invoker{
+		Cmd: helperCommand("amend_wait_interleaved"),
+		Now: frozenNow(),
+	}
+	res, err := inv.Invoke(context.Background(), agent.Invocation{
+		RunID: "rid-amend-reset", Stage: "implement", Prompt: "go",
+	})
+	if err != nil {
+		t.Fatalf("Invoke: %v (interleaved work must reset the consecutive count)", err)
+	}
+	if !res.OK {
+		t.Fatalf("OK = false: %q", res.FailureReason)
+	}
+}
+
+// TestInvoke_AmendmentWaitPollLimit_Seam: a lowered limit trips sooner, and
+// the event carries the configured limit.
+func TestInvoke_AmendmentWaitPollLimit_Seam(t *testing.T) {
+	inv := &Invoker{
+		Cmd:                    helperCommand("amend_wait_interleaved"),
+		Now:                    frozenNow(),
+		AmendmentWaitPollLimit: 5,
+	}
+	_, err := inv.Invoke(context.Background(), agent.Invocation{
+		RunID: "rid-amend-seam", Stage: "implement", Prompt: "go",
+	})
+	if !errors.Is(err, agent.ErrAmendmentWaitExpired) {
+		t.Fatalf("err = %v, want agent.ErrAmendmentWaitExpired with limit 5", err)
 	}
 }
 
