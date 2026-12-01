@@ -619,6 +619,11 @@ WHERE id = $1`, live.ID); err != nil {
 		if s.afterLiveCheck != nil {
 			s.afterLiveCheck(ctx)
 		}
+		// ADR-152 D2: an occupied base admits only its occupant's own entry
+		// (README.md § "Base ownership").
+		if occupied, err := s.admitOccupiedTx(ctx, tx, base, &out); err != nil || occupied {
+			return err
+		}
 		// A yielded (marked) held entry is skipped entirely: clearing its
 		// marker is the only way back in (ADR-112 R3).
 		next, err := scanEntry(tx.QueryRow(ctx, `SELECT `+entryCols+entryFrom+`
@@ -632,16 +637,8 @@ FOR UPDATE OF e`, base.Repo, base.BaseRef, acct))
 		if err != nil {
 			return fmt.Errorf("mergequeue: read next held entry: %w", err)
 		}
-		if _, err := tx.Exec(ctx, `UPDATE merge_candidate_queue_entries
-SET state = 'live', phase = $2, admitted_at = clock_timestamp(), admission_epoch = admission_epoch + 1
-WHERE id = $1 AND state = 'held'`, next.ID, string(PhaseAdmitted)); err != nil {
-			return fmt.Errorf("mergequeue: admit entry: %w", err)
-		}
-		e, err := getEntryTx(ctx, tx, next.ID)
+		e, err := admitHeldTx(ctx, tx, next.ID)
 		if err != nil {
-			return err
-		}
-		if err := rebindCandidateEpochTx(ctx, tx, e); err != nil { // admission candidate epoch rebind
 			return err
 		}
 		out = Admission{Admitted: true, Entry: &e}
@@ -653,12 +650,31 @@ WHERE id = $1 AND state = 'held'`, next.ID, string(PhaseAdmitted)); err != nil {
 	return out, nil
 }
 
+// admitHeldTx makes the held entry id live at a new admission epoch and
+// rebinds its candidates to that epoch, under the caller's base lock.
+func admitHeldTx(ctx context.Context, tx pgx.Tx, id uuid.UUID) (Entry, error) {
+	if _, err := tx.Exec(ctx, `UPDATE merge_candidate_queue_entries
+SET state = 'live', phase = $2, admitted_at = clock_timestamp(), admission_epoch = admission_epoch + 1
+WHERE id = $1 AND state = 'held'`, id, string(PhaseAdmitted)); err != nil {
+		return Entry{}, fmt.Errorf("mergequeue: admit entry: %w", err)
+	}
+	e, err := getEntryTx(ctx, tx, id)
+	if err != nil {
+		return Entry{}, err
+	}
+	if err := rebindCandidateEpochTx(ctx, tx, e); err != nil { // admission candidate epoch rebind
+		return Entry{}, err
+	}
+	return e, nil
+}
+
 // rebindCandidateEpochTx rebinds the admitted entry's LIVE candidates to its
 // new admission epoch, in the admission's own transaction (ADR-150 D7,
 // approval condition 2): a candidate result committed with the pre-bump epoch
 // then changes nothing, while a candidate built while its entry was held
-// still commits after admission. Admission changes no order, so no candidate
-// is invalidated and the train revision is untouched.
+// still commits after admission. A plain admission changes no order, so no
+// candidate is invalidated and the train revision is untouched; the occupant
+// admission ahead of the line reorders through trainStep (admitOccupiedTx).
 func rebindCandidateEpochTx(ctx context.Context, tx pgx.Tx, e Entry) error {
 	if _, err := tx.Exec(ctx, `UPDATE merge_queue_candidates SET admission_epoch = $2
 WHERE entry_id = $1 AND account_id IS NOT DISTINCT FROM $3 AND state IN `+liveCandidateStatesSQL,
@@ -1407,21 +1423,28 @@ RETURNING `+claimCols, runID, path, headSHA))
 // for an UNCERTAIN forge outcome, recording cause and the database-clock
 // instant. The claim is UPDATED, never deleted, so a later dispatch is still
 // refused until reconciliation or the operator re-arm (README.md §
-// "Merge-dispatch ledger"). A repeat keeps the first failure. A
-// run with no claim is ErrNotFound.
+// "Merge-dispatch ledger"). A repeat keeps the first failure. In the SAME
+// statement the run's base occupancy, if any, is marked uncertain (README.md
+// § "Base ownership"): it never moves and no typed release ends it. A run
+// with no claim is ErrNotFound.
 func (s *PostgresStore) MarkMergeDispatchFailed(ctx context.Context, runID uuid.UUID, cause string) error {
 	if runID == uuid.Nil {
 		return fmt.Errorf("%w: run id is required", ErrInvalidRequest)
 	}
-	tag, err := s.pool.Exec(ctx, `UPDATE merge_dispatch_claims
+	var marked int
+	err := s.pool.QueryRow(ctx, `WITH c AS (UPDATE merge_dispatch_claims
 SET state = 'dispatch_failed',
     failed_at = COALESCE(failed_at, clock_timestamp()),
     failure_cause = COALESCE(failure_cause, NULLIF($2, ''))
-WHERE run_id = $1`, runID, cause)
+WHERE run_id = $1
+RETURNING run_id),
+o AS (UPDATE merge_base_occupancies SET uncertain_at = COALESCE(uncertain_at, clock_timestamp())
+WHERE run_id IN (SELECT run_id FROM c))
+SELECT count(*) FROM c`, runID, cause).Scan(&marked)
 	if err != nil {
 		return fmt.Errorf("mergequeue: mark merge dispatch failed: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
+	if marked == 0 {
 		return fmt.Errorf("run %s has no merge dispatch claim: %w", runID, ErrNotFound)
 	}
 	return nil
