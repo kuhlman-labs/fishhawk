@@ -430,6 +430,23 @@ type promptResponse struct {
 	// silently empties the proxy allow-list and the agent cannot reach the
 	// target instance.
 	EgressTargetHosts []string `json:"egress_target_hosts,omitempty"`
+	// AcceptanceProvisioner is the acceptance stage's declared
+	// target.provisioner (ADR-086 decision 4 / #3796), served ONLY on
+	// acceptance stages: the NAME of the operator-registered provisioner the
+	// runner resolves from its own FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_*
+	// registry, or `none` for an externally managed target. Never command
+	// text. Absent on every other stage type and on an acceptance stage whose
+	// spec declares no target — the runner then keeps its legacy
+	// FISHHAWK_ACCEPTANCE_PREVIEW_CMD behaviour. Resolved by
+	// acceptanceProvisionerFromSpec (reads.go), shared with the stage read.
+	//
+	// CROSS-MODULE WIRE CONTRACT: the json tag (`acceptance_provisioner`)
+	// MUST stay byte-identical to the runner's
+	// upload.FetchedPrompt.AcceptanceProvisioner decoder
+	// (runner/internal/upload/upload.go) — the same independent-struct-by-tag
+	// convention as EgressTargetHosts above. A tag drift here silently drops
+	// the declaration and the runner falls back to the legacy variable.
+	AcceptanceProvisioner string `json:"acceptance_provisioner,omitempty"`
 	// AcceptanceCriteriaIDs is the approved plan's
 	// verification.acceptance_criteria id list (the E31.1 join keys) plus every
 	// operator-added id (#3181, the effective seam's AllIDs superset), served
@@ -629,6 +646,19 @@ type promptResponse struct {
 	// CROSS-MODULE WIRE CONTRACT: the json tag MUST stay byte-identical to the
 	// runner's upload.FetchedPrompt.SupportsReviewObligationResume.
 	SupportsReviewObligationResume bool `json:"supports_review_obligation_resume,omitempty"`
+	// SupportsAmendmentPark is the BACKEND half of the #5412 amendment-pending
+	// park handshake. Like SupportsPushResume it advertises the BUILD, so it is
+	// set on every implement-stage response: this backend holds a trace whose
+	// signed manifest reads amendment_park_pending at running, accepts the
+	// /pull-request outcome amendment_park, and fails an agent_failed manifest
+	// with agent_failure_category "C" category C. The runner sets the manifest
+	// flag and sends the park report ONLY when it saw this, so a new runner
+	// against an old backend keeps today's path. A tag drift decodes false on
+	// the runner, which disables the park: the safe direction.
+	//
+	// CROSS-MODULE WIRE CONTRACT: the json tag (supports_amendment_park) MUST
+	// stay byte-identical to the runner's upload.FetchedPrompt.SupportsAmendmentPark.
+	SupportsAmendmentPark bool `json:"supports_amendment_park,omitempty"`
 	// ScopeConstraint is the decomposed child's agent-facing narrowing (#1669,
 	// slice-move gained/lost fold #2596), served ONLY for a fan-out slice child
 	// whose sub-plan resolved (trigger.ScopeConstraint != nil). Its ScopeFiles
@@ -2288,6 +2318,9 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 		// unconditionally on every implement-stage response.
 		resp.SupportsPushResume = true
 		resp.SupportsReviewObligationResume = true
+		// BACKEND half of the #5412 amendment-park handshake; a BUILD
+		// capability, set unconditionally like SupportsPushResume.
+		resp.SupportsAmendmentPark = true
 		// Scope-completeness EXEMPT resolution (#2501): emit the held-commit
 		// fields ONLY for a park whose newest decision entry is `exempted`, so the
 		// re-dispatched runner opens the PR from the held commit with no agent
@@ -2354,6 +2387,7 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 	// omitempty, so every non-acceptance response is byte-identical to today.
 	if stage.Type == run.StageTypeAcceptance {
 		resp.EgressTargetHosts = s.resolveAcceptanceEgressTargetHosts(r.Context(), runRow)
+		resp.AcceptanceProvisioner = acceptanceProvisionerFromSpec(runRow)
 		resp.AcceptanceCriteriaIDs = acceptanceCriteriaIDsFromPlan(trigger.ApprovedPlan)
 		resp.AcceptanceExpectedHeadSHA = s.resolveAcceptanceExpectedHeadSHA(r.Context(), runRow.ID, stage.ID)
 		s.fillAcceptanceReplayFields(r.Context(), runRow.ID, stage.ID, trigger.ApprovedPlan, &resp, true)
@@ -3111,6 +3145,9 @@ func (s *Server) handleGetStagePromptRender(w http.ResponseWriter, r *http.Reque
 		// unconditional derivation as the dispatch path.
 		resp.SupportsPushResume = true
 		resp.SupportsReviewObligationResume = true
+		// BACKEND half of the #5412 amendment-park handshake; a BUILD
+		// capability, set unconditionally like SupportsPushResume.
+		resp.SupportsAmendmentPark = true
 		// Scope-completeness EXEMPT resolution (#2501), same derivation as the
 		// dispatch path so the rendered (SPA-readable) prompt response stays
 		// byte-consistent with the runner-facing one. A fix-up dispatch is refused
@@ -3162,6 +3199,7 @@ func (s *Server) handleGetStagePromptRender(w http.ResponseWriter, r *http.Reque
 	// rendered response stays byte-consistent.
 	if stage.Type == run.StageTypeAcceptance {
 		resp.EgressTargetHosts = s.resolveAcceptanceEgressTargetHosts(r.Context(), runRow)
+		resp.AcceptanceProvisioner = acceptanceProvisionerFromSpec(runRow)
 		resp.AcceptanceCriteriaIDs = acceptanceCriteriaIDsFromPlan(trigger.ApprovedPlan)
 		resp.AcceptanceExpectedHeadSHA = s.resolveAcceptanceExpectedHeadSHA(r.Context(), runRow.ID, stage.ID)
 		s.fillAcceptanceReplayFields(r.Context(), runRow.ID, stage.ID, trigger.ApprovedPlan, &resp, false)
@@ -5469,11 +5507,17 @@ func (s *Server) resolveAcceptanceExpectedHeadSHAWalkingParents(ctx context.Cont
 // fields on a later dispatch (the #2630 sticky re-entry). The newestParked walk
 // below stays restricted to CategoryScopeCompletenessParked, so widening this
 // list does NOT change which entry supplies the #2563 base-SHA fallback.
+//
+// CategoryStageAmendmentParkResumed (#5412) is an invalidator too: an
+// amendment-park resume re-runs the agent from base, so a stale
+// scope_completeness_exempted entry from an earlier episode on the same stage
+// must never make the resumed dispatch open a PR from an old held commit.
 var scopeCompletenessDecisionInvalidatorCategories = []string{
 	CategoryScopeCompletenessParked,
 	CategoryScopeCompletenessExempted,
 	CategoryScopeCompletenessFailed,
 	CategoryScopeCompletenessAmended,
+	CategoryStageAmendmentParkResumed,
 	"pull_request_opened",
 	"fixup_pushed",
 	"child_pushed",

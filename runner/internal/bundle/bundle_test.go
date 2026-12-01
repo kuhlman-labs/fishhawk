@@ -1203,3 +1203,75 @@ func TestPack_ManifestVerifyPinGolden(t *testing.T) {
 		t.Fatalf("manifest line = %s\nwant %s", first, want)
 	}
 }
+
+// amendParkGoldenInputs is the fixed PackInputs each case of the shared golden
+// testdata/wire/amendment_park_manifest_flags.json is packed from (#5412).
+func amendParkGoldenInputs() PackInputs {
+	return PackInputs{
+		RunID:         "11111111-1111-4111-8111-111111111111",
+		StageID:       "22222222-2222-4222-8222-222222222222",
+		Agent:         "claude-code",
+		Model:         "claude-opus-4-7",
+		RunnerKind:    "local",
+		PushAndOpenPR: true,
+		Now:           func() time.Time { return time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC) },
+		Log:           io.Discard,
+	}
+}
+
+// TestPack_AmendmentParkFlags_MatchGoldenAndOmitByDefault pins the
+// amendment_park_pending and agent_failure_category wire tags against the
+// shared golden the backend bundle and trace tests decode (#5412), and proves
+// both omit when unset so every existing manifest stays byte-identical.
+func TestPack_AmendmentParkFlags_MatchGoldenAndOmitByDefault(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "testdata", "wire", "amendment_park_manifest_flags.json"))
+	if err != nil {
+		t.Fatalf("read golden: %v", err)
+	}
+	var golden map[string]any
+	if err := json.Unmarshal(raw, &golden); err != nil {
+		t.Fatalf("golden: %v", err)
+	}
+	cases := map[string]func(*PackInputs){
+		"park_pending": func(in *PackInputs) { in.AmendmentParkPending = true },
+		"wait_expired_failed": func(in *PackInputs) {
+			in.AgentFailed = true
+			in.AgentFailureReason = "agent exceeded the sanctioned scope-amendment wait-poll bound (31 consecutive polls, limit 30)"
+			in.AgentFailureCategory = "C"
+		},
+	}
+	for name, set := range cases {
+		t.Run(name, func(t *testing.T) {
+			in := amendParkGoldenInputs()
+			set(&in)
+			data, _, err := PackBytes(in, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, _, _, err := Open(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, _ := json.Marshal(m)
+			var gotV any
+			_ = json.Unmarshal(got, &gotV)
+			if want, ok := golden[name]; !ok || !reflect.DeepEqual(gotV, want) {
+				t.Fatalf("manifest data = %s\nwant golden[%q] = %v", got, name, want)
+			}
+		})
+	}
+
+	// Unset: neither key is serialized.
+	data, _, err := PackBytes(amendParkGoldenInputs(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zr, _ := gzip.NewReader(bytes.NewReader(data))
+	all, _ := io.ReadAll(zr)
+	first := all[:bytes.IndexByte(all, '\n')]
+	for _, key := range []string{"amendment_park_pending", "agent_failure_category"} {
+		if bytes.Contains(first, []byte(key)) {
+			t.Fatalf("unset %s serialized: %s", key, first)
+		}
+	}
+}

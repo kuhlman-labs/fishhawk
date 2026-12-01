@@ -154,6 +154,30 @@ type Manifest struct {
 	// runner bundle test writes and this package's test decodes, and by the
 	// wirecontract bundle_manifest pair.
 	VerifyPinHeadSHA string `json:"verify_pin_head_sha,omitempty"`
+	// AmendmentParkPending signals an implement stage whose agent phase ended
+	// with a mid-stage scope amendment still pending and which the runner will
+	// PARK (#5412): it skipped the committed gates and will POST /pull-request
+	// outcome amendment_park after this upload. The trace handler records the
+	// trace, the trace_uploaded entry and the cost, then HOLDS the stage at
+	// running: no policy re-evaluation, no implement review and no transition
+	// past running, so the park CAS (running only) can win. Older bundles omit
+	// it and decode to false.
+	//
+	// CROSS-MODULE WIRE CONTRACT: the json tag MUST stay byte-identical to
+	// runner/internal/bundle.ManifestData.AmendmentParkPending. Pinned by the
+	// shared golden testdata/wire/amendment_park_manifest_flags.json and by the
+	// wirecontract bundle_manifest pair.
+	AmendmentParkPending bool `json:"amendment_park_pending,omitempty"`
+	// AgentFailureCategory qualifies AgentFailed (#5412). "C" makes the trace
+	// handler fail the stage category C (a wait-expired pass that could not
+	// park); "" or any other value keeps the historical category A. It is
+	// meaningless without AgentFailed. Older bundles omit it and decode to "".
+	//
+	// CROSS-MODULE WIRE CONTRACT: the json tag MUST stay byte-identical to
+	// runner/internal/bundle.ManifestData.AgentFailureCategory. Pinned by the
+	// shared golden testdata/wire/amendment_park_manifest_flags.json and by the
+	// wirecontract bundle_manifest pair.
+	AgentFailureCategory string `json:"agent_failure_category,omitempty"`
 }
 
 // Errors callers may want to switch on.
@@ -678,8 +702,9 @@ type BindingAssertionEvidence struct {
 // CROSS-MODULE WIRE CONTRACT: mirrors the runner's verifyRunEvidence
 // (runner/cmd/fishhawk-runner/gateevidence.go). The json tags MUST stay
 // identical; the pair is registered in backend/internal/wirecontract's
-// manifest and the marshaled bytes are pinned by the shared golden
-// testdata/wire/gate_verify_run_failures.json.
+// manifest and the marshaled bytes are pinned by the shared goldens
+// testdata/wire/gate_verify_run_failures.json and (for no_verdict, #5812)
+// testdata/wire/gate_verify_run_no_verdict.json.
 type VerifyRunEvidence struct {
 	Command  string `json:"command"`
 	HeadSHA  string `json:"head_sha,omitempty"`
@@ -700,6 +725,20 @@ type VerifyRunEvidence struct {
 	// verify output, like the tail. Additive/omitempty: older bundles decode
 	// to "".
 	Failures string `json:"failures,omitempty"`
+	// NoVerdict is the runner-declared no-verdict disposition (#5812) of a
+	// committed-tree verify that reached no verdict: one value of a CLOSED
+	// vocabulary (refused, unavailable, launch_failed, timed_out,
+	// lock_contended; oom_killed reserved for ADR-102 A2 / #5807) that the
+	// runner stamps out of band, never from the verify output. This package
+	// does NOT interpret it; the backend's trace-time policy re-evaluation
+	// (backend/internal/server/trace.go) validates it against its own mirror
+	// of the vocabulary, and both sides are pinned to the shared golden
+	// testdata/wire/verify_no_verdict_values.json. Mirrors the runner's
+	// verifyRunEvidence — the json tag MUST stay identical (same lockstep wire
+	// contract; the bytes are pinned by
+	// testdata/wire/gate_verify_run_no_verdict.json). Additive/omitempty:
+	// older bundles decode to "" (no declaration).
+	NoVerdict string `json:"no_verdict,omitempty"`
 	// Superseded is true when a LATER verify_run iteration superseded this
 	// one in the verify-fix loop (#1205): an earlier absorbed iteration that
 	// ran on a stale tree and was followed by a passing terminal run, so it

@@ -279,6 +279,15 @@ func (s *Server) handleDecideScopeCompleteness(w http.ResponseWriter, r *http.Re
 			nil)
 		return
 	}
+	// #5412 constraint A: an amendment-pending park has no held commit to open a
+	// PR from, and a widening belongs on the pending amendment, so exempt and
+	// amend are refused with a message naming fishhawk_decide_scope_amendment and
+	// the pending ids. `fail` stays admissible (category B); the pending rows stay
+	// pending and recoverable.
+	if reqBody.Decision != "fail" && stage.ScopeCompletenessPark.IsAmendmentPark() {
+		s.writeAmendmentParkRequiresDecision(w, r, stage.ScopeCompletenessPark)
+		return
+	}
 
 	switch reqBody.Decision {
 	case "exempt":

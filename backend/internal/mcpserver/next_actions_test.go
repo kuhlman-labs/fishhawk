@@ -8943,8 +8943,7 @@ func naApplyFinalSurfaceFolds(t *testing.T, run *Run, stages []Stage, recent []A
 	}
 	foldAcceptanceRedispatchAdvisory(run, stages, recent, na)
 	foldConflictResolutionAdvisory(run, recent, na)
-	previewCmd, _ := resolveAcceptancePreviewCmd(func(string) string { return "" }, false)
-	foldAcceptancePreviewAdvisory(run, previewCmd, latestReportedHeadSHA(recent), na)
+	foldAcceptancePreviewAdvisory(run, resolveAcceptanceProvisioning(func(string) string { return "" }, acceptanceProvisionerOf(stages)), latestReportedHeadSHA(recent), na)
 }
 
 // TestNextActions_CICancelled_FinalSurfaceFoldsNeverReintroduceMerge (N4, the
@@ -10041,7 +10040,7 @@ func TestNextActions_ImplementReviewNotStarted(t *testing.T) {
 			t.Fatalf("actions = %v; a fan-out child is never a parent: want the hand acceptance dispatch", names)
 		}
 	})
-	t.Run("non_decomposed_offers_dispatch_with_auto_preview", func(t *testing.T) {
+	t.Run("non_decomposed_offers_dispatch_without_auto_preview", func(t *testing.T) {
 		run := naRun("running")
 		run.RunnerKind = "local"
 		na := implementReviewNotStartedNextActions(run, implementReviewShapeNotDecomposed)
@@ -10050,8 +10049,19 @@ func TestNextActions_ImplementReviewNotStarted(t *testing.T) {
 			t.Fatalf("actions = %v; fishhawk_rerun_review refuses no_review_round on a non-decomposed run", names)
 		}
 		d := findAction(t, na, "fishhawk_dispatch_stage")
-		if d.Params["stage"] != "acceptance" || d.Params["auto_preview"] != "true" {
-			t.Fatalf("dispatch params = %v; want stage acceptance with auto_preview", d.Params)
+		// #4659 (TestNextActions_NotDecomposedHandDispatchCarriesNoAutoPreview):
+		// auto_preview no longer injects a default, so the suggestion carries
+		// no auto_preview param and its Reason names when the flag applies.
+		if _, ok := d.Params["auto_preview"]; ok || d.Params["stage"] != "acceptance" {
+			t.Fatalf("dispatch params = %v; want stage acceptance and NO auto_preview", d.Params)
+		}
+		for _, want := range []string{"target.provisioner", "preview_unconfigured", "target: {provisioner: none}", "host dispatcher refuses an undeclared stage"} {
+			if !strings.Contains(d.Reason, want) {
+				t.Errorf("reason = %q; want it to name %q", d.Reason, want)
+			}
+		}
+		if strings.Contains(d.Reason, "scripts/dev") {
+			t.Errorf("reason names scripts/dev: %q", d.Reason)
 		}
 		if !strings.Contains(d.Precondition, "implement_review_started") {
 			t.Fatalf("precondition = %q; want it to name the missing round", d.Precondition)

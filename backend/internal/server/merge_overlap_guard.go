@@ -23,12 +23,11 @@ import (
 
 // Merge overlap guard (E83.61 / #4119): POST /v0/runs/{run_id}/merge refuses
 // while ANOTHER live run in the same repository and tenant, outside this run's
-// lineage, has an implement-type stage dispatched or running whose effective
+// lineage, has a conflict-resolution pass live (ADR-115 A2) whose effective
 // scope intersects the paths THIS pull request changes at the head being
-// merged. Merging then moves the base under that agent, which lands it in the
-// category-B conflict class. Unlike the advisory #4118 surfaces it FAILS
-// CLOSED: every undeterminable state refuses once a live implement exists
-// elsewhere. allow_overlap + overlap_reason overrides any refusal and is
+// merged. Merging then moves the base under that pass and leaves its resolution
+// stale. Unlike the advisory #4118 surfaces it FAILS CLOSED: every
+// undeterminable state refuses once a live pass exists elsewhere. allow_overlap + overlap_reason overrides any refusal and is
 // recorded record-before-commit as a merge_overlap_overridden audit row.
 // Contract: backend/internal/server/README.md § "Merge overlap guard".
 //
@@ -43,6 +42,25 @@ import (
 // code path still blocks, and a docs-only overlap on an INCOMPLETE changed set
 // is still undetermined (fail closed). Inline merge_run, merge-on-pass and the
 // delegated may_merge arm all call this one guard, so all three exempt alike.
+//
+// ADR-115 A2 (#5751): only a live conflict-resolution pass blocks, meaning an
+// implement row dispatched or running with an unconsumed
+// stage_conflict_resolution_triggered row. An ordinary implement, a fix-up and a
+// verify-only pass of any cause do not block. The stage stays LIVE (fail closed,
+// A2 item 2) with no audit repository, a failed trigger or consumption read, an
+// unconsumed newest trigger that is malformed or lacks anchors, and a stage
+// where a merge-candidate trigger and a conflict-resolution trigger are both
+// live. Inline merge_run, merge-on-pass and the delegated may_merge arm share
+// this one guard, so all three change together.
+//
+// Residuals (A2 Risks):
+//   - the unpinned implement arms (advance skip, a child without a wave base,
+//     the held-commit resume) fetch the base at commit and cannot be told apart
+//     server-side, so they are admitted (#4651 pins them);
+//   - the guard reads trigger state at MERGE time. After a pushed resolution the
+//     trigger is consumed, so that run's conflict-resolution verify pass no
+//     longer blocks, and an overlapping merge in that window can need a second
+//     resolution beyond the budget of one.
 
 // CategoryDelegatedMergeOverlapRefused is the chained audit row the delegated
 // may_merge arm appends when the merge overlap guard refuses it (#4582,
@@ -90,12 +108,81 @@ const (
 // 400 before anything is read.
 const mergeOverlapReasonMaxBytes = 2000
 
-// overlapBlockingStageState is the stage-state filter of the guard: only an
-// implement-type stage row actually running an agent blocks. pending,
+// overlapBlockingStageState is the stage-state filter of the guard: only a
+// dispatched or running implement-type stage row can block. pending,
 // awaiting_host_dispatch, awaiting_approval, awaiting_scope_decision and every
-// terminal state do not — a planned or parked run is not writing files.
+// terminal state do not — a planned or parked run is not writing files. A row
+// in a blocking state counts only while it serves a conflict-resolution pass
+// (overlapStageIsConflictResolutionPass).
 func overlapBlockingStageState(st run.StageState) bool {
 	return st == run.StageStateDispatched || st == run.StageStateRunning
+}
+
+// overlapStageIsConflictResolutionPass reports whether the dispatched or running
+// implement stage st counts as a live candidate: ADR-115 A2 item 1 counts it
+// only while it has an unconsumed stage_conflict_resolution_triggered row. The
+// trigger is appended before the stage re-opens
+// (conflictresolution_trigger.go), so no conflict-resolution pass runs without
+// one. An ordinary implement, a fix-up and a verify-only pass of any cause have
+// none, and do not block.
+//
+// A2 item 2 fails closed (the stage stays LIVE) when the state cannot be
+// determined: no audit repository; a failed read of the triggers or of either
+// consumption category; an unconsumed newest trigger that is malformed or lacks
+// anchors; and a stage whose merge-candidate and conflict-resolution triggers
+// are both live (the merge-candidate trigger is never read here, so it cannot
+// mask the conflict pass).
+//
+// It reads overlapConflictTriggerUnconsumed, not liveConflictResolutionTrigger:
+// the latter answers nil for an unconsumed malformed or half-populated trigger
+// too, and A2 item 2 says that nil alone does not establish absence.
+//
+// Residuals: the unpinned implement arms (advance skip, a child without a wave
+// base, the held-commit resume) cannot be told apart server-side and are
+// admitted (#4651 pins them); and the state is read at MERGE time, so after a
+// pushed resolution the trigger is consumed and that run's conflict-resolution
+// verify pass no longer blocks (an overlapping merge in that window can need a
+// second resolution beyond the budget of one). A trigger left unconsumed after a
+// failed stage re-open counts as live.
+func (s *Server) overlapStageIsConflictResolutionPass(ctx context.Context, st *run.Stage) bool {
+	if s.cfg.AuditRepo == nil {
+		return true // fail closed (ADR-115 A2 item 2): no audit access
+	}
+	unconsumed, err := s.overlapConflictTriggerUnconsumed(ctx, st.RunID, st.ID)
+	if err != nil {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
+			"merge overlap guard: conflict-resolution trigger state unreadable; counting the stage as a live candidate",
+			slog.String("run_id", st.RunID.String()),
+			slog.String("stage_id", st.ID.String()),
+			slog.String("error", err.Error()))
+		return true // fail closed (ADR-115 A2 item 2): trigger state undeterminable
+	}
+	return unconsumed // ADR-115 A2 item 1: only a live conflict-resolution pass blocks
+}
+
+// overlapConflictTriggerUnconsumed reports whether the stage's newest
+// stage_conflict_resolution_triggered row has no consumption row at or after
+// it. It deliberately does not use liveConflictResolutionTrigger, whose nil
+// result also covers an unconsumed trigger that is malformed or half-populated:
+// the payload is never read here, so such a row is unconsumed like any other.
+// A failed read of the triggers or of either consumption category is returned,
+// even when no trigger exists.
+func (s *Server) overlapConflictTriggerUnconsumed(ctx context.Context, runID, stageID uuid.UUID) (bool, error) {
+	triggers, err := s.stageEntriesStrict(ctx, runID, stageID, CategoryStageConflictResolutionTriggered)
+	if err != nil {
+		return false, fmt.Errorf("read %s: %w", CategoryStageConflictResolutionTriggered, err)
+	}
+	unconsumed := len(triggers) > 0
+	for _, category := range []string{CategoryStageConflictResolutionFailed, CategoryConflictResolutionPushed} {
+		settled, err := s.stageEntriesStrict(ctx, runID, stageID, category)
+		if err != nil {
+			return false, fmt.Errorf("read %s: %w", category, err)
+		}
+		if unconsumed && len(settled) > 0 && settled[len(settled)-1].Sequence >= triggers[len(triggers)-1].Sequence {
+			unconsumed = false
+		}
+	}
+	return unconsumed, nil
 }
 
 // isMergeOverlapDocumentationPath reports whether p is documentation for the
@@ -199,7 +286,7 @@ func (o mergeOverlapResult) withheld() mergeOverlapResult {
 		details["reason"] = o.Reason
 	} else {
 		details["next_step"] = "fishhawk_await_stage"
-		out.Message = fmt.Sprintf("%d live run(s) elsewhere have an implement-type stage dispatched or running on path(s) this pull request changes at head %s. Merging now moves the base under that agent and risks a category-B conflict for its run. The blocking runs, their stages and the shared paths are withheld: reading them requires read:audit (GET /v0/runs/{run_id}/scope-overlap). Wait for the stage to settle with fishhawk_await_stage, then re-invoke the merge; or pass allow_overlap:true with an overlap_reason to merge deliberately (audited as merge_overlap_overridden). No new merge verdict was recorded.",
+		out.Message = fmt.Sprintf("%d live run(s) elsewhere have a conflict-resolution pass dispatched or running on path(s) this pull request changes at head %s. Merging now moves the base under that pass and leaves its resolution stale (ADR-115 A2). The blocking runs, their stages and the shared paths are withheld: reading them requires read:audit (GET /v0/runs/{run_id}/scope-overlap). Wait for the stage to settle with fishhawk_await_stage, then re-invoke the merge; or pass allow_overlap:true with an overlap_reason to merge deliberately (audited as merge_overlap_overridden). No new merge verdict was recorded.",
 			len(o.Blockers), o.HeadSHA)
 	}
 	out.Details = details
@@ -277,7 +364,7 @@ func overlapUndetermined(reason, headSHA string, undetermined []mergeOverlapBloc
 		Status: http.StatusConflict,
 		Code:   mergeCodeOverlapUndetermined,
 		Reason: reason,
-		Message: fmt.Sprintf("the merge overlap guard cannot rule out that this pull request overlaps an implement stage live on another run (%d undetermined): %s. It fails closed. Clear the cause and re-invoke the merge, or pass allow_overlap:true with an overlap_reason to merge deliberately (an audited operator judgement, recorded as merge_overlap_overridden). No new merge verdict was recorded.",
+		Message: fmt.Sprintf("the merge overlap guard cannot rule out that this pull request overlaps a conflict-resolution pass live on another run (%d undetermined): %s. It fails closed. Clear the cause and re-invoke the merge, or pass allow_overlap:true with an overlap_reason to merge deliberately (an audited operator judgement, recorded as merge_overlap_overridden). No new merge verdict was recorded.",
 			len(undetermined), why),
 		Details:      details,
 		HeadSHA:      headSHA,
@@ -286,12 +373,16 @@ func overlapUndetermined(reason, headSHA string, undetermined []mergeOverlapBloc
 }
 
 // mergeOverlapGuard decides whether runRow's merge must be refused because
-// another live run's implement stage overlaps the PR's changed paths. Order:
+// another live run's conflict-resolution pass overlaps the PR's changed paths.
+// Order:
 //
 //	(a) overlapCandidates (the #4118 enumeration): a ListRuns error → 502
 //	    run_list; a truncated listing → 409 run_list_truncated;
 //	(b) every candidate's stages: a read error → 502 stage_read; a candidate
-//	    is LIVE when an implement-type stage is overlapBlockingStageState;
+//	    is LIVE when an implement-type stage is overlapBlockingStageState AND
+//	    serving a conflict-resolution pass (ADR-115 A2,
+//	    overlapStageIsConflictResolutionPass; an undeterminable trigger state
+//	    counts as live);
 //	(c) no live candidate → admit with NO forge read;
 //	(d) the PR's changed paths: GitHub anchors unresolved → 409
 //	    changed_paths_unavailable; GetPullRequest error, empty head/base or a
@@ -329,6 +420,9 @@ func (s *Server) mergeOverlapGuard(ctx context.Context, runRow *run.Run) mergeOv
 		for _, st := range stages {
 			if st == nil || st.Type != run.StageTypeImplement || !overlapBlockingStageState(st.State) {
 				continue
+			}
+			if !s.overlapStageIsConflictResolutionPass(ctx, st) {
+				continue // ADR-115 A2: an ordinary implement, a fix-up or a verify-only pass never blocks
 			}
 			if blocking == nil || st.Sequence < blocking.Sequence {
 				blocking = st
@@ -438,8 +532,8 @@ func (s *Server) mergeOverlapGuard(ctx context.Context, runRow *run.Run) mergeOv
 		}
 		out.Status = http.StatusConflict
 		out.Code = mergeCodeOverlappingImplement
-		out.Message = fmt.Sprintf("run %s has its %s stage %s %s on %d path(s) this pull request changes at head %s%s. Merging now moves the base under that agent and risks a category-B conflict for its run. Wait for the stage to settle with fishhawk_await_stage, then re-invoke the merge; or pass allow_overlap:true with an overlap_reason to merge deliberately (audited as merge_overlap_overridden). No new merge verdict was recorded.",
-			first.RunID, first.StageType, first.StageID, first.StageState, len(first.Paths), pr.HeadSHA, more)
+		out.Message = fmt.Sprintf("run %s has a conflict-resolution pass %s on its %s stage %s, sharing %d path(s) this pull request changes at head %s%s. Merging now moves the base under that pass and leaves its resolution stale (ADR-115 A2). Wait for the stage to settle with fishhawk_await_stage, then re-invoke the merge; or pass allow_overlap:true with an overlap_reason to merge deliberately (audited as merge_overlap_overridden). No new merge verdict was recorded.",
+			first.RunID, first.StageState, first.StageType, first.StageID, len(first.Paths), pr.HeadSHA, more)
 		out.Details = map[string]any{
 			"blocking":        out.Blockers,
 			"undetermined":    und,

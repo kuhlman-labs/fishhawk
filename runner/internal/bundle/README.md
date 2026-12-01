@@ -6,7 +6,7 @@
 
 The runner stamps category-A failures into the bundle manifest: `ManifestData` carries `AgentFailed bool` + `AgentFailureReason string` (both `omitempty`, so older bundles parse as `AgentFailed=false`); `runner/cmd/fishhawk-runner/main.go` sets them when `agent.Result.FailureCategory == "A"`.
 
-The backend's `bundle.ExtractManifest` reads the field; the trace handler in `server/trace.go` routes to `run.FailStage(stageID, run.FailureA, reason)` when `AgentFailed` is true, skipping both the policy re-evaluation and the `awaiting_approval` advance (no plan exists when the agent fails).
+The backend's `bundle.ExtractManifest` reads the field; the trace handler in `server/trace.go` routes to `run.FailStage(stageID, run.FailureA, reason)` when `AgentFailed` is true, skipping both the policy re-evaluation and the `awaiting_approval` advance (no plan exists when the agent fails). The one exception is `AgentFailureCategory == "C"`, which fails the stage category C instead (#5412; see "Amendment-park flags" below).
 
 ADR-007 (#71) records the additive change.
 
@@ -36,3 +36,12 @@ The tests inject small bounds through the unexported `pack`/`open` (`packLimits`
 ## Verify pin claim (#5535)
 
 `ManifestData.VerifyPinHeadSHA` (`verify_pin_head_sha`, `omitempty`) is the commit the runner pinned at `refs/fishhawk/checkpoints/<run>/<stage>-verify` before the trace upload. It is a CROSS-MODULE WIRE CONTRACT with `backend/internal/bundle.Manifest.VerifyPinHeadSHA`, pinned by the shared golden `testdata/wire/bundle_manifest_verify_pin.json`: `TestPack_ManifestVerifyPinGolden` packs a fixed `PackInputs` and asserts the manifest data equals it, and asserts the manifest line is unchanged when the field is empty.
+
+## Amendment-park flags (#5412)
+
+Two `omitempty` manifest fields, set through `PackInputs`, carry the amendment-pending park. Unset, neither key is written, so every existing manifest (and the verify-pin golden above) is byte-identical.
+
+- `AmendmentParkPending` (`amendment_park_pending`) marks a park-bound implement stage: its agent phase ended with a mid-stage scope amendment still pending, the runner skipped the committed gates, and it will POST `/pull-request` outcome `amendment_park` after this upload. The backend's trace handler records the trace, `trace_uploaded` and the cost, then HOLDS the stage at `running`: no policy re-evaluation, no implement review, no transition past `running`. The runner sets it only when the prompt advertised `supports_amendment_park`, so a backend that would ignore the flag never sees it. Like `push_fixup`, it defers the stage's terminal transition onto a later `/pull-request` report.
+- `AgentFailureCategory` (`agent_failure_category`) qualifies `agent_failed`. `"C"` makes the backend fail the stage category C at trace time, for an empty or a non-empty diff; this is the scope-amendment wait-expired pass that could not park. `""` or any other value keeps the historical category A.
+
+Both are CROSS-MODULE WIRE CONTRACTS with `backend/internal/bundle.Manifest`, pinned by the wirecontract `bundle_manifest` pair (ModeExact) and the shared golden `testdata/wire/amendment_park_manifest_flags.json` (`park_pending` and `wait_expired_failed`). `TestPack_AmendmentParkFlags_MatchGoldenAndOmitByDefault` packs each case and asserts the manifest data equals it; the backend's `TestExtractManifest_AmendmentParkFlags` and its trace-handler tests decode the same golden.

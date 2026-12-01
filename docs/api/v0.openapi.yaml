@@ -2698,7 +2698,12 @@ components:
             is not held. Set with `POST /v0/runs/{run_id}/dispatch-hold`. For a
             run-bound `mcp:run:` caller an INHERITED hold carries `reason` and
             `held_by` as empty strings: they are another run's operator text
-            and actor.
+            and actor, and `until_merged`, `until_merged_unsatisfiable` and
+            `until_merged_satisfied` are omitted on an own or inherited hold
+            (they name other runs). For an authenticated, account-authorized
+            caller the read is write-capable: a satisfied `until_merged` hold
+            is cleared by this read (#4762); an anonymous or other-account
+            read uses the pure projection and writes nothing.
         dispatch_hold_unavailable:
           type: boolean
           description: |
@@ -4210,8 +4215,16 @@ components:
         - `campaigns[].campaign.working_dir`
         - `campaigns[].items[].expedite_reason`
         - `campaigns[].items[].awaiting.dispatch_hold.reason`
+        - `campaigns[].items[].awaiting.dispatch_hold.until_merged[].ref`
+        - `campaigns[].items[].awaiting.dispatch_hold.until_merged[].reason`
+        - `campaigns[].items[].awaiting.dispatch_hold.until_merged_unsatisfiable[].ref`
+        - `campaigns[].items[].awaiting.dispatch_hold.until_merged_unsatisfiable[].reason`
         - `campaigns[].items[].awaiting.host_dispatcher.refusal_detail`
         - `runs[].dispatch_hold.reason`
+        - `runs[].dispatch_hold.until_merged[].ref`
+        - `runs[].dispatch_hold.until_merged[].reason`
+        - `runs[].dispatch_hold.until_merged_unsatisfiable[].ref`
+        - `runs[].dispatch_hold.until_merged_unsatisfiable[].reason`
         - `host_dispatchers[].run_refusals[].detail`
         - `merge_queue[].entries[].yield_detail`
         - `merge_queue[].entries[].dispatch_claim.reason`
@@ -7789,9 +7802,12 @@ components:
         A run's EFFECTIVE operator dispatch hold (E110.50 / #5486): the run's
         own, or the nearest held `decomposed_from` / `parent_run_id`
         ancestor's (`inherited: true`). Derived from the held run's audit
-        chain: the latest `run_dispatch_hold_set` row newer than the latest
-        `run_dispatch_hold_cleared` row. `reason` is the operator's free
-        text, rendered only as this data field.
+        chain as an EPISODE (#4762): the latest `run_dispatch_hold_set` row,
+        unless a `run_dispatch_hold_cleared` row stamped with its
+        `clears_set_sequence` ended it (or a legacy cleared row with no
+        `clears_set_sequence` is newer). `reason` is the operator's free
+        text, rendered only as this data field. The three `until_merged*`
+        fields are present only on a hold set with `until_merged`.
       required: [held_run_id, inherited, reason, held_by, held_at, audit_sequence]
       properties:
         held_run_id:
@@ -7814,6 +7830,61 @@ components:
           type: integer
           format: int64
           description: The set row's sequence on the held run's chain.
+        until_merged:
+          type: array
+          items: { $ref: '#/components/schemas/RunDispatchHoldTarget' }
+          description: |
+            The hold's `until_merged` release condition (#4762): every target
+            resolved at set time, with its evaluated `state`. The server
+            clears the hold itself once every target is `merged`. Omitted on
+            a plain hold, and for a run-bound `mcp:run:` caller.
+        until_merged_unsatisfiable:
+          type: array
+          items: { $ref: '#/components/schemas/RunDispatchHoldTarget' }
+          description: |
+            The subset of `until_merged` that can no longer merge (`state:
+            unsatisfiable`). The hold STAYS set; one
+            `run_dispatch_hold_until_merged_unsatisfiable` notice per (set
+            row, target) pages the operator. Remedy: clear the hold, or
+            revive the target. Omitted when empty and for a run-bound caller.
+        until_merged_satisfied:
+          type: boolean
+          description: |
+            True only when every target merged but the release was not
+            recorded by this read: a pure (no-write) projection such as the
+            watch status or an anonymous read, or an audit repository without
+            the atomic guarded append. The next write-capable read or merge
+            observation clears the hold. Absent means false.
+
+    RunDispatchHoldTarget:
+      type: object
+      description: |
+        One `until_merged` target of a run dispatch hold (#4762). Per target,
+        in order: `merged` when the target run's chain carries `pr_merged`,
+        `post_merge_observed` or `merge_observation_recorded`;
+        `unsatisfiable` only on positive evidence (the run is cancelled or
+        failed, or its latest `pr_closed_without_merge` row is newer than its
+        latest `run_revived_on_reopen` row); `unknown` when the target could
+        not be read (the hold stays); `pending` otherwise. Unsatisfiable is
+        not sticky: a revived target reads `pending` again.
+      required: [ref, run_id, state]
+      properties:
+        ref:
+          type: string
+          description: The target as named, normalised to a run UUID or `#<PR number>`.
+        run_id:
+          allOf: [{ $ref: '#/components/schemas/UUID' }]
+          description: The Fishhawk run the target resolved to at set time (for a PR, the newest run in the repository carrying it).
+        pr_number:
+          type: integer
+          description: The PR number, when the target was named by PR.
+        state:
+          type: string
+          enum: [pending, merged, unsatisfiable, unknown]
+        reason:
+          type: string
+          enum: [run_cancelled, run_failed, pr_closed_without_merge]
+          description: Why the target is `unsatisfiable`; absent otherwise.
 
     RunDispatchHoldRequest:
       type: object
@@ -7829,6 +7900,25 @@ components:
           minLength: 1
           maxLength: 1000
           description: Why the run's dispatches are held or released; 1..1000 bytes after trimming.
+        until_merged:
+          type: array
+          minItems: 1
+          maxItems: 10
+          items:
+            type: string
+            description: A run UUID, or a PR number (`#123` or `123`) in the held run's repository.
+          description: |
+            Optional, `action: set` only (#4762): release the hold
+            automatically once every named target has merged. Resolved at
+            set time and recorded on the set row; duplicates resolving to
+            the same run collapse. `null`, `[]`, more than 10 entries, a
+            malformed ref, or the field on `action: clear` answer 400
+            `validation_failed` (an empty list is never read as absent). A
+            refused target answers 422 `until_merged_target_invalid`. A set
+            first commits a due `until_merged` release of the run's own
+            hold, so it lands as a new hold. On a run still own-held the set
+            is a `changed: false` no-op and the condition is NOT applied:
+            clear and re-set to change it.
 
     SplitFilingResumeResponse:
       type: object
@@ -7864,7 +7954,10 @@ components:
           type: boolean
           description: |
             False for a no-op (a set while the run is already held by its own
-            hold, or a clear while it has none); nothing was appended.
+            hold, or a clear while it has none), and for a clear whose
+            observed hold episode was already ended or superseded by a newer
+            set (#4762; `dispatch_hold` then names the newer hold); nothing
+            was appended.
         dispatch_hold:
           $ref: '#/components/schemas/RunDispatchHold'
           description: |
@@ -8847,6 +8940,24 @@ components:
             (`GET /v0/stages/{stage_id}` and
             `GET /v0/runs/{run_id}/stages`).
           example: 2
+        acceptance_provisioner:
+          type: string
+          pattern: '^[a-z][a-z0-9_]{0,31}$'
+          description: |
+            Acceptance stages only (ADR-086 decision 4 / #3796): the
+            run's workflow-declared `target.provisioner` — the NAME of
+            the operator-registered provisioner the runner host resolves
+            from its `FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD`
+            registry, or `none` for an externally managed target. Never
+            command text. Resolved from the workflow's first acceptance
+            stage. Omitted on a non-acceptance stage, a run without a
+            `workflow_spec`, an unparseable spec, an acceptance stage
+            that declares no target, an older backend, and every
+            action-endpoint response that builds a Stage. Populated only
+            on the observability read paths
+            (`GET /v0/stages/{stage_id}` and
+            `GET /v0/runs/{run_id}/stages`).
+          example: dev_preview
         progress:
           oneOf:
             - type: "null"
@@ -9571,7 +9682,7 @@ components:
           example: 3
         outcome:
           type: string
-          enum: [failed, pushed, fixup_pushed, fixup_no_changes, scope_park, conflict_resolution_pushed, merge_candidate_verified, acceptance_scenarios_pushed, acceptance_scenario_retirement_dropped, acceptance_scenarios_not_pushed]
+          enum: [failed, pushed, fixup_pushed, fixup_no_changes, scope_park, amendment_park, conflict_resolution_pushed, merge_candidate_verified, acceptance_scenarios_pushed, acceptance_scenario_retirement_dropped, acceptance_scenarios_not_pushed]
           description: |
             Present only on the non-success variants. `failed` (#742)
             reports a commit/push/PR-open failure (PR fields absent;
@@ -9599,6 +9710,18 @@ components:
             `base_sha` + `verified_tree_sha` required, plus AT LEAST ONE of
             non-empty `missing_paths` / `unsatisfied_assertions` /
             `build_required_paths`; `pr_number`/`pr_url`/`title` absent).
+            `amendment_park` (#5412) reports an implement agent phase that
+            ended with a mid-stage scope amendment still pending: the runner
+            skipped its committed gates, shipped a trace whose signed manifest
+            carries `amendment_park_pending: true` (which holds the stage
+            `running`), and asks the backend to park the stage in
+            `awaiting_scope_decision` instead of failing it
+            (`pending_amendment_ids` required; `checkpoint_ref` +
+            `checkpoint_sha` optional; every PR and commit field absent). The
+            parked set is re-derived from the database; deciding every pending
+            amendment with `POST .../scope-amendments/{amendment_id}/decision`
+            resumes the stage in place to `pending`, and the agent re-runs from
+            base with the approved paths folded.
 
             On the `failed` variant, `branch`, `head_sha`, `base_sha`, and
             `verified_tree_sha` are OPTIONAL and together form the PR-OPEN
@@ -9915,6 +10038,31 @@ components:
             The backend resolves each path's OWNING sibling slice from the parent
             plan's `decomposition.sub_plans[i].scope.files` and records it as
             `owning_slices` on the park and its audit entries.
+        pending_amendment_ids:
+          type: array
+          items: { $ref: '#/components/schemas/UUID' }
+          description: |
+            Present only on the `amendment_park` variant (#5412), and required
+            there (at least one). The runner's view of the stage's pending
+            scope-amendment ids, recorded on the `stage_amendment_parked` entry
+            as `reported_amendment_ids`. The parked set is the stage's pending
+            rows as the database reads them, never this list. Any other outcome
+            carrying it is refused 400.
+        checkpoint_ref:
+          type: string
+          description: |
+            Optional on the `amendment_park` variant (#5412): the ref pinning the
+            parked working tree. When present it must be exactly
+            `refs/fishhawk/checkpoints/<run_id>/<stage_id>-amendment-park-<n>`
+            for the URL's run and stage, with `checkpoint_sha` beside it;
+            otherwise 400. The parked tree is never restored. Any other outcome
+            carrying it is refused 400.
+        checkpoint_sha:
+          type: string
+          pattern: '^[0-9a-f]{40}$'
+          description: |
+            Optional on the `amendment_park` variant (#5412): the 40-hex commit
+            `checkpoint_ref` points at. Present exactly when `checkpoint_ref` is.
         apply_path:
           type: string
           enum: [applied, agent, apply_failed_fellback, apply_failed_reset_failed]
@@ -10158,6 +10306,24 @@ components:
         idempotent: { type: boolean, description: 'True when the result was already recorded for this trigger; nothing new was appended, settled or routed.' }
         fixup_routed: { type: boolean, description: 'On a failed result: true when ONE bounded fix-up was routed because the workflow delegates fix-up routing (ADR-090 D6).' }
         fixup_refusal: { type: string, description: 'On a failed result with no fix-up routed: why (not delegated, budget spent, unevaluable delegation), naming fishhawk_fixup_stage.' }
+    PullRequestAmendmentParkResponse:
+      type: object
+      description: |
+        Echoed by `POST /v0/runs/{run_id}/pull-request` for the amendment-pending
+        park variant (`outcome: amendment_park`, #5412). `resumed` is true when
+        the stage is no longer parked by the time the handler answers: every
+        pending amendment was decided between the backend's read and its park,
+        so the post-park re-check resumed it to `pending` at once (or a
+        redelivery found it already resumed). `duplicate` marks a redelivered
+        report for a park that already landed in the stage's current episode
+        (still parked, partly decided, or resumed, before or after the resume
+        re-dispatched the stage); it changes nothing.
+      required: [stage_id, outcome, resumed]
+      properties:
+        stage_id: { $ref: '#/components/schemas/UUID' }
+        outcome: { type: string, enum: [amendment_park] }
+        resumed: { type: boolean }
+        duplicate: { type: boolean }
     PullRequestScopeParkResponse:
       type: object
       description: |
@@ -18790,12 +18956,19 @@ paths:
         enqueue an overlap-blocked run), the merge is refused `409
         overlapping_implement_in_flight` when ANOTHER non-terminal run in the
         same repository and tenant, outside this run's lineage (self,
-        decomposition parent/child/sibling slices, a recovery pair), has an
-        implement-type stage (an implement, fix-up, conflict-resolution or
-        merge-candidate verify pass) `dispatched` or `running` whose effective
-        scope shares a path with what THIS pull request changes at its head
-        (the forge's three-dot compare `base_ref...head_sha`, rename sources
-        included). **Docs-only exemption (#5604, a partial relaxation of
+        decomposition parent/child/sibling slices, a recovery pair), has a
+        live conflict-resolution pass whose effective scope shares a path
+        with what THIS pull request changes at its head (the forge's three-dot
+        compare `base_ref...head_sha`, rename sources included).
+        **Only a conflict-resolution pass blocks (ADR-115 A2, #5751):** the
+        pass is live while its implement stage is `dispatched` or `running`
+        with an unconsumed `stage_conflict_resolution_triggered` row. An
+        ordinary implement, a fix-up and a verify-only merge-candidate pass of
+        any cause do not refuse. The stage counts as live (fail closed) with no
+        audit access, on a failed trigger or consumption read, on an
+        unconsumed newest trigger that is malformed or lacks anchors, and when
+        a merge-candidate trigger and a conflict-resolution trigger are both
+        live. **Docs-only exemption (#5604, a partial relaxation of
         ADR-115 D4):** an overlap whose every shared path is documentation —
         `docs/**` or `*.md`, matched case-sensitively after `path.Clean`
         (an absolute, `.`, `..` or `../` path never qualifies, and `.mdx`,
@@ -18808,10 +18981,10 @@ paths:
         planned or parked (`pending`,
         `awaiting_host_dispatch`, `awaiting_approval`,
         `awaiting_scope_decision`) or terminal does not block. It FAILS
-        CLOSED once a live implement exists elsewhere: `409
+        CLOSED once a live conflict-resolution pass exists elsewhere: `409
         overlap_undetermined` when the overlap cannot be decided, `502
-        overlap_check_failed` on a read failure. With no live implement
-        elsewhere it admits without any forge read; a pull request the forge
+        overlap_check_failed` on a read failure. With no live
+        conflict-resolution pass elsewhere it admits without any forge read; a pull request the forge
         reports already merged is admitted (the `already_merged` resume).
         `allow_overlap: true` with a non-empty `overlap_reason` overrides any
         of those refusals: the merge proceeds and a chained
@@ -19185,10 +19358,12 @@ paths:
             (12) The merge overlap guard (#4119) refused, checked after case
             (4) and before case (7a), with NO new verdict row, nothing
             dispatched or enqueued. `overlapping_implement_in_flight`:
-            another live run's implement-type stage scopes a path this pull
-            request changes, at least one of them not documentation (an
+            another live run's conflict-resolution pass scopes a path this
+            pull request changes, at least one of them not documentation (an
             overlap of only `docs/**` or `*.md` paths does not refuse,
-            #5604). `overlap_undetermined`: the guard could not rule
+            #5604; an ordinary implement, a fix-up and a verify-only pass do
+            not count, ADR-115 A2, unless the trigger state is
+            undeterminable). `overlap_undetermined`: the guard could not rule
             that out and fails closed; `details.reason` is
             `changed_files_capped` (the forge's compare was truncated — the
             300-file cap or an omitted patch body), `rename_source_unknown`
@@ -20334,7 +20509,8 @@ paths:
         There is no delegated override: `allow_overlap` is operator-only
         (`POST /v0/runs/{run_id}/merge`). A deployment that cannot read the
         run's changed paths (every GitLab run) therefore parks the delegated
-        merge whenever another same-repo implement is live.
+        merge whenever another same-repo conflict-resolution pass is live
+        (ADR-115 A2).
 
         **Authorization.** Requires `write:approvals` — the strictest action
         the gate can dispatch (approve); operator and operator-agent tokens
@@ -22181,9 +22357,9 @@ paths:
         merge-order signal for overlapping in-flight work. Advisory and
         read-only: this endpoint refuses nothing. The one refusing consumer
         of the same computation is the merge overlap guard on
-        `POST /v0/runs/{run_id}/merge` (#4119), which judges only runs whose
-        implement stage is live against the pull request's actual changed
-        paths. Recomputed on every read; the
+        `POST /v0/runs/{run_id}/merge` (#4119), which judges only runs with a
+        live conflict-resolution pass (ADR-115 A2) against the pull request's
+        actual changed paths. Recomputed on every read; the
         `plan_scope_overlap` audit row records what the plan saw when it
         settled.
 
@@ -28441,9 +28617,14 @@ paths:
 
         **Degrade.** A source that failed or is unwired is named in
         `unavailable` (`read_failed` or `unconfigured`) and its section is
-        omitted, never rendered empty. `repository_all_stop`,
-        `dispatch_hold_until_merged` and `merge_queue_wait_statistics` are
-        always listed `not_implemented` (#5710, #4762, #5651).
+        omitted, never rendered empty. `repository_all_stop` and
+        `merge_queue_wait_statistics` are always listed `not_implemented`
+        (#5710, #5651). `dispatch_hold_until_merged` is `read_failed` only:
+        an `until_merged` target of a hold could not be read, so that target
+        reads `state: unknown` and the hold block stays. The watch status
+        projects `until_merged` through the pure, no-write projection, so a
+        satisfied hold reads `until_merged_satisfied: true` and is not
+        cleared by the read (#4762).
 
         **Untrusted text (ADR-151 D3, #5716).** Every untrusted text field
         (reasons, forge detail, refusal detail, amendment paths; the full
@@ -29192,6 +29373,20 @@ paths:
                       stage type, and on an acceptance stage whose spec
                       declares no egress block — the proxy then admits only
                       model + backend hosts (fail-closed).
+                  acceptance_provisioner:
+                    type: string
+                    pattern: '^[a-z][a-z0-9_]{0,31}$'
+                    description: |
+                      The acceptance stage's declared `target.provisioner`
+                      (ADR-086 decision 4 / #3796), served ONLY on acceptance
+                      stages: the NAME of the operator-registered provisioner
+                      the runner resolves from its own
+                      `FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_*` registry, or
+                      `none` for an externally managed target. Never command
+                      text. Absent on every other stage type and on an
+                      acceptance stage whose spec declares no target — the
+                      runner then keeps its legacy
+                      `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` behaviour.
                   acceptance_criteria_ids:
                     type: array
                     items: { type: string }
@@ -29444,6 +29639,18 @@ paths:
                       report) ONLY when it saw this, so against an older
                       backend the failure-report body is byte-identical to the
                       pre-#3621 shape.
+                  supports_amendment_park:
+                    type: boolean
+                    description: |
+                      The BACKEND half of the #5412 amendment-park capability,
+                      `true` on every implement-stage response from a build
+                      that holds a trace whose signed manifest carries
+                      `amendment_park_pending: true` and accepts the
+                      `amendment_park` /pull-request outcome. It describes the
+                      BUILD, not a per-run decision. A runner sets the flag and
+                      sends the park report ONLY when it saw this; against an
+                      older backend it keeps the pre-#5412 path, and a pass that
+                      hit the wait-poll bound fails rather than parks.
                   supports_review_obligation_resume:
                     type: boolean
                     description: |
@@ -29923,6 +30130,10 @@ paths:
                     type: array
                     items: { type: string }
                     description: The acceptance stage's FULL spec-declared egress target-host list (E31.4/#1532 grammar), served ONLY on acceptance stages (E31.7 / #1535) — the runner's ADR-050 egress-proxy allow-list input. Absent on every other stage type and on an acceptance stage whose spec declares no egress block.
+                  acceptance_provisioner:
+                    type: string
+                    pattern: '^[a-z][a-z0-9_]{0,31}$'
+                    description: The acceptance stage's declared `target.provisioner` (ADR-086 decision 4 / #3796), served ONLY on acceptance stages — a registered provisioner NAME the runner resolves from its `FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_*` registry, or `none` for an externally managed target; never command text. Absent on every other stage type and on an acceptance stage whose spec declares no target (the runner keeps its legacy `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` behaviour).
                   acceptance_criteria_ids:
                     type: array
                     items: { type: string }
@@ -29981,6 +30192,9 @@ paths:
                   supports_push_resume:
                     type: boolean
                     description: The BACKEND half of the E45.86 / #3621 capability handshake, `true` on every implement-stage response from a build that understands `held_commit_resume_kind: push`. It describes the build, not a per-run decision.
+                  supports_amendment_park:
+                    type: boolean
+                    description: The BACKEND half of the #5412 amendment-park capability, `true` on every implement-stage response from a build that holds an `amendment_park_pending` trace and accepts the `amendment_park` /pull-request outcome. It describes the build, not a per-run decision.
                   supports_review_obligation_resume:
                     type: boolean
                     description: The BACKEND half of the ADR-140 D9 (#5047) capability handshake, `true` on every implement-stage response from a build that retains a required supplemental review across a held-commit resume.
@@ -32935,7 +33149,7 @@ paths:
   /v0/runs/{run_id}/dispatch-hold:
     post:
       operationId: setRunDispatchHold
-      summary: Set or clear an operator dispatch hold on a run
+      summary: Set (optionally until named runs or PRs merge) or clear an operator dispatch hold on a run
       description: |
         The operator per-run dispatch hold (E110.50 / #5486). `action: set`
         parks every NEW host dispatch of the run and of every run below it
@@ -32953,13 +33167,46 @@ paths:
         is no per-dispatch override: the audited clear is the explicit
         override. MCP: `fishhawk_hold_dispatch`.
 
-        **State.** Derived from the run's own audit chain, with no column:
-        the latest `run_dispatch_hold_set` row against the latest
-        `run_dispatch_hold_cleared` row by sequence. A set while the run is
-        already held by its own hold, or a clear while it has none, is a 200
-        `changed: false` no-op that appends nothing. A clear on a child whose
-        hold is inherited is such a no-op too; `dispatch_hold.held_run_id`
-        names the run to clear.
+        **State: episodes (#4762).** Derived from the run's own audit
+        chain, with no column: the latest `run_dispatch_hold_set` row is the
+        active episode unless a `run_dispatch_hold_cleared` row stamped
+        `clears_set_sequence` with its sequence ended it (a legacy cleared
+        row with no `clears_set_sequence` still ends every older set). Set
+        and clear commit through an atomic guarded append under the run-row
+        lock: concurrent sets record ONE set row, and a clear releases the
+        episode it OBSERVED, never a newer one. A set while the run is
+        already held by its own hold, a clear while it has none, and a clear
+        whose observed episode already ended or was superseded are 200
+        `changed: false` no-ops that append nothing (`dispatch_hold` names
+        the current hold). A clear on a child whose hold is inherited is
+        such a no-op too; `dispatch_hold.held_run_id` names the run to
+        clear.
+
+        **Release condition `until_merged` (#4762).** A set may name up to
+        10 targets: run UUIDs or PR numbers in the held run's repository. A
+        PR number resolves through a newest-first scan of at most 500 runs
+        of the repository to the newest run, in any state, carrying that PR.
+        The resolved list is recorded on the set row. The server clears the
+        hold itself, with a `run_dispatch_hold_cleared` row (reason
+        `until_merged_satisfied`, actor `system:dispatch-hold`, actor kind
+        `system`), once every target has merge evidence; an already-merged
+        target counts as satisfied. It evaluates on merge observation and on
+        every write-capable read (the host-dispatch marker, an
+        authenticated account-authorized `GET /v0/runs/{run_id}`, this
+        verb's post-act read, the campaign status for a refresh-authorized
+        caller). A target that can no longer merge (run cancelled or
+        failed, or PR closed without merge and no reopen revive) leaves the
+        hold SET: `dispatch_hold.until_merged_unsatisfiable` names it and one
+        `run_dispatch_hold_until_merged_unsatisfiable` notice per (set row,
+        target) pages the operator (page kind
+        `dispatch_hold_until_merged_unsatisfiable`, fired detached). Remedy:
+        clear the hold, or revive the target. A PR closed and reopened with
+        no `run_revived_on_reopen` row stays unsatisfiable until it merges.
+        Known limits, each remedied by a manual clear: merge evidence
+        attaches to the NEWEST run carrying a PR, a review-less target has
+        no merge reconciler, and cancel and fail transitions are read only
+        on the next write-capable read. The marker's 409 details carry no
+        target list.
 
         **Refusals, each decided before anything is written.**
         `401 authentication_required`; `403 run_token_forbidden` (a run-bound
@@ -32967,18 +33214,30 @@ paths:
         `write:runs`); `403 account_forbidden` (the run belongs to another
         workspace account); `400 validation_failed` (a non-UUID `run_id`, an
         action other than `set` or `clear`, a body that is not exactly one
-        `{"action", "reason"}` object (unknown keys and trailing content are
-        refused), or a reason empty after trimming or over 1000 bytes);
-        `503 dispatch_hold_unavailable` (no run or audit repository);
+        `{"action", "reason", "until_merged"?}` object (unknown keys and
+        trailing content are refused), a reason empty after trimming or over
+        1000 bytes, or an `until_merged` that is `null`, empty, over 10
+        entries, holds a malformed ref or rides on `action: clear`);
+        `503 dispatch_hold_unavailable` (no run or audit repository, or the
+        audit repository lacks the atomic guarded append);
         `404 run_not_found`; `409 run_terminal` (`action: set` on a terminal
-        run; clear is always allowed); `500 dispatch_hold_failed` (a run or
-        hold-state read failed, or the append failed; nothing written).
+        run; clear is always allowed); `422 until_merged_target_invalid` (a
+        named target is refused; `details.targets[]` = `{ref, run_id?,
+        reason, remedy}` with reason `not_found`,
+        `no_run_for_pr_in_repository`, `lineage`, `decomposition_child`,
+        `cannot_merge`, or `already_merged` when EVERY target already
+        merged); `500 dispatch_hold_failed` (a run, target or hold-state
+        read failed, or the append failed; nothing written).
 
-        **Audit.** A change appends a chained `run_dispatch_hold_set` or
-        `run_dispatch_hold_cleared` row `{action, reason, actor}` on the
-        run's own chain (actor_kind `user`, or `agent` for a delegated
-        operator-agent token). Both are internal categories, not
-        issue-comment surfaces.
+        **Audit.** A change appends a chained `run_dispatch_hold_set` row
+        `{action, reason, actor, until_merged?}` or `run_dispatch_hold_cleared`
+        row `{action, reason, actor, clears_set_sequence}` on the run's own
+        chain (actor_kind `user`, or `agent` for a delegated operator-agent
+        token; `system` for the `until_merged` auto-clear). Both are internal
+        categories, not issue-comment surfaces. A run-bound `mcp:run:`
+        reader never sees `run_dispatch_hold_set` or
+        `run_dispatch_hold_until_merged_unsatisfiable` on an audit read
+        (withheld whole); `run_dispatch_hold_cleared` stays readable.
 
         **Authorization.** An authenticated identity with `write:runs` in the
         run's workspace account. A delegated operator-agent token is
@@ -33000,7 +33259,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/RunDispatchHoldResponse' }
         '400':
-          description: '`validation_failed` — a non-UUID `run_id`, an unknown action, a body that is not exactly `{"action", "reason"}`, or a reason empty after trimming or over 1000 bytes (`details.field`).'
+          description: '`validation_failed` — a non-UUID `run_id`, an unknown action, a body that is not exactly `{"action", "reason", "until_merged"?}`, a reason empty after trimming or over 1000 bytes, or an `until_merged` that is `null`, empty, over 10 entries, holds a ref that is neither a run UUID nor a PR number, or rides on `action: clear` (`details.field`).'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -33020,13 +33279,18 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+        '422':
+          description: '`until_merged_target_invalid` — one or more `until_merged` targets cannot be waited on; nothing was written. `details.run_id` names the held run and `details.targets[]` each refused target `{ref, run_id?, reason, remedy}`, reason one of `not_found` (no such run in the held run''s account and repository: a missing, cross-account and other-repository target answer identical details), `no_run_for_pr_in_repository`, `lineage` (the run itself, an ancestor, a descendant or a sibling slice), `decomposition_child` (the remedy names the parent run), `cannot_merge` (already unsatisfiable), or `already_merged` (EVERY target already merged: nothing to wait for).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '500':
-          description: '`dispatch_hold_failed` — the run or its hold state could not be read, or the append failed; nothing was written.'
+          description: '`dispatch_hold_failed` — the run, a target or its hold state could not be read, or the append failed; nothing was written.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: '`dispatch_hold_unavailable` — no run or audit repository is configured.'
+          description: '`dispatch_hold_unavailable` — no run or audit repository is configured, or the audit repository lacks the atomic guarded append (`details.missing`); set and clear fail closed rather than append unguarded. Nothing was written.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -35172,9 +35436,11 @@ paths:
                       Present only with `stage_state: failed` (#5535).
                       `trace_rejected`: the backend failed the stage at trace
                       time (an unreadable bundle, an empty captured diff, an
-                      exit-75-only verify, or a policy violation on backend
-                      re-evaluation); a current runner keeps its verify pin and
-                      does not push, and the stage's `failure_reason` ends with
+                      exit-75-only verify, a committed verify gate whose runner
+                      declared it reached no verdict (#5812), or a policy
+                      violation on backend re-evaluation); a current runner
+                      keeps its verify pin and does not push, and the stage's
+                      `failure_reason` ends with
                       `; verified head <sha> pinned at
                       refs/fishhawk/checkpoints/<run>/<stage>-verify` when the
                       signed manifest declared `verify_pin_head_sha`.
@@ -35546,6 +35812,12 @@ paths:
               accepted and the implement stage was parked in
               `awaiting_scope_decision` for an operator exempt-or-fail
               decision (#1231), or
+            - the amendment-pending park variant (`outcome: amendment_park`)
+              was accepted and the implement stage was parked in
+              `awaiting_scope_decision` until its pending scope amendments are
+              decided (#5412), resumed at once when none was still pending
+              after the park, or a redelivery found the park already landed on
+              this attempt and changed nothing, or
             - the merge-candidate verify variant
               (`outcome: merge_candidate_verified`, ADR-090 / #4018) was
               accepted: the head-bound result was recorded (or an idempotent
@@ -35570,6 +35842,7 @@ paths:
                   - $ref: '#/components/schemas/PullRequestFixupPushResponse'
                   - $ref: '#/components/schemas/PullRequestFixupNoChangesResponse'
                   - $ref: '#/components/schemas/PullRequestScopeParkResponse'
+                  - $ref: '#/components/schemas/PullRequestAmendmentParkResponse'
                   - $ref: '#/components/schemas/PullRequestMergeCandidateResponse'
         '409':
           description: |
@@ -35577,6 +35850,39 @@ paths:
             report arrived for a stage with no live (unconsumed, fully
             populated) merge-candidate verify trigger, so it cannot be bound to
             a head. Nothing is recorded.
+
+            `amendment_park_not_pending` (#5412): an `amendment_park` report
+            found no scope amendment of this stage still pending (it was
+            decided after the runner read it). The stage was not parked and is
+            still `running`; `details.reported_amendment_ids` echoes the
+            runner's list. The runner follows with a category-C `failed`
+            report; `fishhawk_retry_stage` re-runs with the decision folded.
+
+            `amendment_park_ineligible` (#5412): `details.reason` is
+            `decomposition_child` (the run is a decomposition child),
+            `fixup_pass` (the stage's newest stage-bound `stage_fixup_triggered`
+            entry carries concerns, the prompt serve's own fix-up predicate) or
+            `not_implement_stage`. Nothing is recorded; the stage keeps today's
+            path.
+
+            `amendment_park_lost` (#5412): the stage left `running` before the
+            park's compare-and-set, and it is not already parked on the same
+            amendment set. Nothing is recorded; `details.stage_state` names the
+            state the stage reads.
+
+            `amendment_parked` (#5412): a `failed` report arrived for an
+            implement stage an amendment park in its current episode already
+            moved out of `running` (parked, or resumed to `pending`, before or
+            after the resume's re-dispatch). The stage is not failed; decide its
+            amendments, or use the scope-completeness decision `fail`. An
+            unreadable park ledger answers 500 instead and fails nothing.
+
+            `amendment_park_trace_held` (#5412): an outcome other than
+            `amendment_park` or `failed` arrived for a `running` implement
+            stage whose newest `trace_uploaded` entry records
+            `amendment_park_pending`. That trace skipped policy re-evaluation
+            and the implement review, so nothing is recorded and the stage stays
+            `running`; `details` carries `outcome` and `stage_state`.
 
             `conflict_resolution_not_live` (#3806): a new
             `conflict_resolution_pushed` report the forge check admitted (or
@@ -37012,6 +37318,15 @@ paths:
             awaiting a scope-completeness decision, or this `exempt` or `fail`
             lost to a concurrent decision or to a newer attempt of the stage
             (#2559). A losing decision records nothing.
+
+            `amendment_park_requires_amendment_decision` (#5412) — `exempt` or
+            `amend` was requested for an amendment-pending park. That park has no
+            held commit to open a PR from, and a widening belongs on the pending
+            amendment. The message names `fishhawk_decide_scope_amendment` and
+            every pending amendment id; `details` carries
+            `pending_amendment_ids`, `admissible_decisions: [fail]` and
+            `decide_with`. The stage stays parked. `fail` stays admissible
+            (category B), and the pending rows stay pending.
 
             `exempt_refused_build_required` (#2548) — `decision: exempt` was
             requested for a build-required scope-drift park. The held commit's

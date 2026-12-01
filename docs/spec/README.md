@@ -17,6 +17,7 @@ Machine-readable schemas and reference docs for the v0 surfaces that span the ru
 | Comms report artifact (plan-stage sibling, E81.5 / #4015) | [`comms-report-v1.md`](comms-report-v1.md) | [`comms-report-v1.schema.json`](comms-report-v1.schema.json) | [`examples/comms-report-v1-example.json`](examples/comms-report-v1-example.json) (one draft clustering two issue reports under rubric `U1`, one `n_drift` entry against non-goal `N2`, one `not_drafted` question). The schema covers SHAPE only: the semantic rules (`plan.CheckCommsReportSemantics`) and the ingest's gather-anchored checks are not run by `check-jsonschema` |
 | Crew message (`crew-message-v1`, ADR-081 rule 1) — a standalone contract, NOT a plan `ArtifactKind` | [`crew-message-v1.md`](crew-message-v1.md) | [`crew-message-v1.schema.json`](crew-message-v1.schema.json) | one valid fixture per type in `backend/internal/crewmessage/testdata/valid/`; inline example in [`crew-message-v1.md`](crew-message-v1.md#example) |
 | Operator role spec v0 (shipped default + `.fishhawk/operator.yaml` overlay, ADR-040) | [`operator-role.md`](operator-role.md) | [`operator-role.schema.json`](operator-role.schema.json), [`operator-role-overlay.schema.json`](operator-role-overlay.schema.json) | [`operator-role-default.yaml`](operator-role-default.yaml) (shipped default — a product artifact, synced like the schemas), [`examples/operator-role-overlay-example.yaml`](examples/operator-role-overlay-example.yaml) |
+| Watch role spec v0 (the officer of the watch's shipped playbook, no overlay, ADR-151) | [`watch-role.md`](watch-role.md) | [`watch-role.schema.json`](watch-role.schema.json) | [`watch-role-default.yaml`](watch-role-default.yaml) (shipped default — a product artifact, synced like the schemas) |
 
 All schemas are JSON Schema Draft 2020-12.
 
@@ -100,6 +101,9 @@ check-jsonschema --schemafile docs/spec/operator-role.schema.json \
 
 check-jsonschema --schemafile docs/spec/operator-role-overlay.schema.json \
     docs/spec/examples/operator-role-overlay-example.yaml
+
+check-jsonschema --schemafile docs/spec/watch-role.schema.json \
+    docs/spec/watch-role-default.yaml
 ```
 
 The Go-based validators that ship in the runner and backend (E1.3 / #18, E1.5 / #20) are the canonical enforcement point; this CLI is for local sanity-checks and review.

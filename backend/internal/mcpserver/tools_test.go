@@ -16773,7 +16773,7 @@ func acceptanceParkFixture(t *testing.T, fb *fakeBackend, runID uuid.UUID, headS
 // assertion (#3321 operator condition 1). Both nextActionsFor call sites route
 // through foldAcceptancePreviewAdvisory, and BOTH are asserted — deleting
 // either wire reddens the corresponding test.
-func assertPreviewFoldedBeforeAcceptanceDispatch(t *testing.T, na *NextActions, wantCommand string) {
+func assertPreviewFoldedBeforeAcceptanceDispatch(t *testing.T, na *NextActions, wantSHA string) {
 	t.Helper()
 	if na == nil {
 		t.Fatal("next_actions absent")
@@ -16798,26 +16798,26 @@ func assertPreviewFoldedBeforeAcceptanceDispatch(t *testing.T, na *NextActions, 
 		t.Errorf("%s at index %d, acceptance dispatch at %d — want the preview IMMEDIATELY BEFORE its dispatch",
 			acceptancePreviewActionName, previewIdx, dispatchIdx)
 	}
-	got := na.Actions[previewIdx].Params["command"]
-	if got == "" {
-		t.Fatal("preview params.command is EMPTY; the renderer must always name a concrete command")
+	params := na.Actions[previewIdx].Params
+	if _, ok := params["command"]; ok {
+		t.Errorf("preview params carry a command (%v); the MCP surface never renders command text (#3796)", params)
 	}
-	if got != wantCommand {
-		t.Errorf("preview params.command = %q, want %q", got, wantCommand)
+	if got := params["provisioner_source"]; got != acceptanceProvisionerSourceUnconfigured {
+		t.Errorf("preview provisioner_source = %q, want %q", got, acceptanceProvisionerSourceUnconfigured)
+	}
+	if got, ok := params["expected_head_sha"]; wantSHA == "" && ok {
+		t.Errorf("preview expected_head_sha = %q, want it absent", got)
+	} else if got != wantSHA {
+		t.Errorf("preview expected_head_sha = %q, want %q", got, wantSHA)
 	}
 }
 
-// TestGetRunStatus_AcceptanceParkNamesDefaultPreviewCommand is the REVISION-1
-// PRIMARY-PATH done-means (#3321 failure mode (a)): with NO
-// FISHHAWK_ACCEPTANCE_PREVIEW_CMD configured and auto_preview false — the most
-// common configuration — the get_run_status next_actions block carries a
-// run_preview action, positioned immediately BEFORE the acceptance dispatch,
-// whose params.command is EXACTLY `scripts/dev preview <head sha>`.
-//
-// The counterfactual is removing the default from
-// acceptancePreviewCommandOrDefault, which empties the command and reddens the
-// exact-string assertion.
-func TestGetRunStatus_AcceptanceParkNamesDefaultPreviewCommand(t *testing.T) {
+// TestGetRunStatus_AcceptanceParkNamesProvisioning (#3321, re-pointed by
+// #3796): with neither a declared provisioner nor
+// FISHHAWK_ACCEPTANCE_PREVIEW_CMD, the get_run_status next_actions block
+// carries a run_preview action immediately BEFORE the acceptance dispatch,
+// naming the unconfigured source and the head, never a command.
+func TestGetRunStatus_AcceptanceParkNamesProvisioning(t *testing.T) {
 	const headSHA = "abc1234def5678"
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
@@ -16829,12 +16829,12 @@ func TestGetRunStatus_AcceptanceParkNamesDefaultPreviewCommand(t *testing.T) {
 	if err != nil {
 		t.Fatalf("getRunStatus: %v", err)
 	}
-	assertPreviewFoldedBeforeAcceptanceDispatch(t, out.NextActions, "scripts/dev preview "+headSHA)
+	assertPreviewFoldedBeforeAcceptanceDispatch(t, out.NextActions, headSHA)
 }
 
 // TestGetRunStatus_AcceptanceParkPreviewOmitsAgedOutSHA pins the bounded-window
-// degrade: with no reported-head entry in the recent slice the fold renders the
-// CONCRETE command with NO sha appended — it degrades the SHA, never the command.
+// degrade: with no reported-head entry in the recent slice the fold still
+// renders, with NO expected_head_sha.
 func TestGetRunStatus_AcceptanceParkPreviewOmitsAgedOutSHA(t *testing.T) {
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
@@ -16853,24 +16853,37 @@ func TestGetRunStatus_AcceptanceParkPreviewOmitsAgedOutSHA(t *testing.T) {
 	if err != nil {
 		t.Fatalf("getRunStatus: %v", err)
 	}
-	assertPreviewFoldedBeforeAcceptanceDispatch(t, out.NextActions, acceptancePreviewDefaultCmd)
+	assertPreviewFoldedBeforeAcceptanceDispatch(t, out.NextActions, "")
 }
 
-// TestGetRunStatus_AcceptanceParkPreviewHonoursOperatorEnv pins that a
-// configured FISHHAWK_ACCEPTANCE_PREVIEW_CMD overrides the built-in default on
-// this surface too.
-func TestGetRunStatus_AcceptanceParkPreviewHonoursOperatorEnv(t *testing.T) {
+// TestGetRunStatus_AcceptanceParkPreviewFoldsBySource pins the per-source
+// fold on this surface (#3796): with the legacy FISHHAWK_ACCEPTANCE_PREVIEW_CMD
+// set the spawned runner provisions, so no run_preview step is folded and no
+// action carries the command text.
+func TestGetRunStatus_AcceptanceParkPreviewFoldsBySource(t *testing.T) {
 	const headSHA = "abc1234def5678"
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	acceptanceParkFixture(t, fb, runID, headSHA)
 
-	r := newResolver(srv, map[string]string{acceptancePreviewCmdEnv: "make preview"})
+	r := newResolver(srv, map[string]string{acceptancePreviewCmdEnv: "SENTINEL-make-preview"})
 	_, out, err := r.getRunStatus(context.Background(), nil, GetRunStatusInput{RunID: runID.String()})
 	if err != nil {
 		t.Fatalf("getRunStatus: %v", err)
 	}
-	assertPreviewFoldedBeforeAcceptanceDispatch(t, out.NextActions, "make preview "+headSHA)
+	if out.NextActions == nil {
+		t.Fatal("next_actions absent")
+	}
+	for _, a := range out.NextActions.Actions {
+		if a.Action == acceptancePreviewActionName {
+			t.Errorf("run_preview folded under legacy_env: %+v", a)
+		}
+		for k, v := range a.Params {
+			if strings.Contains(v, "SENTINEL") {
+				t.Errorf("action %s param %s carries command text %q", a.Action, k, v)
+			}
+		}
+	}
 }
 
 // TestApprovePlan_ClaimsAllOpenPlanConcerns_PlumbedToSubmitApproval pins the

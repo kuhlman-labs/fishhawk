@@ -1443,6 +1443,195 @@ func TestStallEpisodeHelpers(t *testing.T) {
 	}
 }
 
+// untilMergedNoticeEntry builds a #4762 run_dispatch_hold_until_merged_unsatisfiable
+// entry with the given payload fields.
+func untilMergedNoticeEntry(seq int64, fields map[string]any) *audit.Entry {
+	payload, _ := json.Marshal(fields)
+	return &audit.Entry{Sequence: seq, Category: "run_dispatch_hold_until_merged_unsatisfiable", Payload: payload}
+}
+
+// untilMergedClearEntry builds a run_dispatch_hold_cleared entry. A nil
+// clearsSetSequence writes a LEGACY row with no clears_set_sequence key.
+func untilMergedClearEntry(seq int64, clearsSetSequence *int64) *audit.Entry {
+	fields := map[string]any{"action": "clear", "reason": "operator cleared", "actor": "brett@local-mcp"}
+	if clearsSetSequence != nil {
+		fields["clears_set_sequence"] = *clearsSetSequence
+	}
+	payload, _ := json.Marshal(fields)
+	return &audit.Entry{Sequence: seq, Category: "run_dispatch_hold_cleared", Payload: payload}
+}
+
+// TestPageClassEvents_UntilMergedUnsatisfiable (G1) pins the #4762 projection:
+// a notice row yields exactly one dispatch_hold_until_merged_unsatisfiable
+// event whose message names the closed reason token and the target (by PR
+// number when present, else by its canonical run id), says the hold stays set,
+// names the remedy, and never renders target_ref, the operator's hold reason
+// or any other payload string. A row without a positive set_sequence or a UUID
+// target_run_id projects nothing.
+func TestPageClassEvents_UntilMergedUnsatisfiable(t *testing.T) {
+	target := uuid.MustParse("5f0c3a52-9d1e-4b7a-8e43-2a6b1c9d0e7f")
+	const leak = "LEAK-OPERATOR-TEXT"
+	base := func(extra map[string]any) map[string]any {
+		m := map[string]any{
+			"set_sequence":    int64(20),
+			"target_run_id":   strings.ToUpper(target.String()),
+			"target_ref":      "#77 " + leak,
+			"reason":          "run_cancelled",
+			"operator_reason": leak,
+			"hold_reason":     leak,
+		}
+		for k, v := range extra {
+			m[k] = v
+		}
+		return m
+	}
+
+	cases := []struct {
+		name         string
+		fields       map[string]any
+		wantContains []string
+		wantAbsent   []string
+	}{
+		{
+			name:         "PR target, run_cancelled has no revive remedy",
+			fields:       base(map[string]any{"target_pr_number": 77}),
+			wantContains: []string{"PR #77", "its run was cancelled", "`run_cancelled`", "hold stays set", "`fishhawk_hold_dispatch` action `clear`"},
+			wantAbsent:   []string{target.String(), "fishhawk_revive_run", "reopen"},
+		},
+		{
+			name:         "run target named by canonical run id, run_failed names revive",
+			fields:       base(map[string]any{"reason": "run_failed"}),
+			wantContains: []string{"run " + target.String(), "its run failed", "`run_failed`", "`fishhawk_revive_run`", "`fishhawk_hold_dispatch` action `clear`"},
+			wantAbsent:   []string{"PR #", strings.ToUpper(target.String())},
+		},
+		{
+			name:         "pr_closed_without_merge names the reopen remedy",
+			fields:       base(map[string]any{"reason": "pr_closed_without_merge", "target_pr_number": 12}),
+			wantContains: []string{"PR #12", "closed without merging", "`pr_closed_without_merge`", "reopen the target's PR"},
+		},
+		{
+			name:         "reason outside the closed set renders no token",
+			fields:       base(map[string]any{"reason": "`injected` " + leak}),
+			wantContains: []string{"it can no longer merge", "`fishhawk_hold_dispatch` action `clear`"},
+			wantAbsent:   []string{"injected", "fishhawk_revive_run"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := pageClassEvents([]*audit.Entry{untilMergedNoticeEntry(31, tc.fields)}, nil)
+			if len(got) != 1 {
+				t.Fatalf("events = %+v, want exactly one", got)
+			}
+			ev := got[0]
+			if ev.kind != "dispatch_hold_until_merged_unsatisfiable" || ev.sequence != 31 || ev.setSequence != 20 {
+				t.Errorf("event = %+v, want dispatch_hold_until_merged_unsatisfiable at 31 for set sequence 20", ev)
+			}
+			for _, want := range tc.wantContains {
+				if !strings.Contains(ev.message, want) {
+					t.Errorf("message %q does not contain %q", ev.message, want)
+				}
+			}
+			for _, absent := range append(tc.wantAbsent, leak) {
+				if strings.Contains(ev.message, absent) {
+					t.Errorf("message %q must not contain %q", ev.message, absent)
+				}
+			}
+		})
+	}
+
+	for name, fields := range map[string]map[string]any{
+		"zero set_sequence":     base(map[string]any{"set_sequence": 0}),
+		"missing set_sequence":  {"target_run_id": target.String(), "reason": "run_failed"},
+		"non-UUID target":       base(map[string]any{"target_run_id": "#77"}),
+		"missing target_run_id": {"set_sequence": 20, "reason": "run_failed"},
+	} {
+		t.Run("no event: "+name, func(t *testing.T) {
+			if got := pageClassEvents([]*audit.Entry{untilMergedNoticeEntry(31, fields)}, nil); len(got) != 0 {
+				t.Errorf("events = %+v, want none", got)
+			}
+		})
+	}
+	if got := pageClassEvents([]*audit.Entry{{Sequence: 31, Category: "run_dispatch_hold_until_merged_unsatisfiable", Payload: []byte("{not json")}}, nil); len(got) != 0 {
+		t.Errorf("undecodable payload: events = %+v, want none", got)
+	}
+	if got := PageClassEventKinds([]*audit.Entry{
+		{Sequence: 20, Category: "run_dispatch_hold_set"},
+		untilMergedClearEntry(21, nil),
+	}, nil); len(got) != 0 {
+		t.Errorf("set and cleared rows are not page-class; got %v", got)
+	}
+}
+
+// TestPageEventResolved_UntilMergedMatchesSetSequence (G2) pins the episode
+// match: the notice for set sequence S2 is NOT resolved by a clear stamped for
+// S1 (an older episode, even one landing after the notice), and IS resolved by
+// a clear stamped for S2. UnresolvedPageClassEventKinds crosses the same
+// projection the push channel and firePings read.
+func TestPageEventResolved_UntilMergedMatchesSetSequence(t *testing.T) {
+	const s1, s2 = int64(10), int64(20)
+	notice := untilMergedNoticeEntry(22, map[string]any{
+		"set_sequence": s2, "target_run_id": uuid.NewString(), "reason": "run_failed",
+	})
+	chain := []*audit.Entry{
+		{Sequence: s1, Category: "run_dispatch_hold_set"},
+		{Sequence: s2, Category: "run_dispatch_hold_set"},
+		notice,
+	}
+	ev, ok := untilMergedPageEvent(notice)
+	if !ok {
+		t.Fatal("notice did not project")
+	}
+
+	s1Clear := append(append([]*audit.Entry{}, chain...), untilMergedClearEntry(23, untilMergedSeqPtr(s1)))
+	if pageEventResolved(ev, s1Clear, nil, nil, nil) {
+		t.Error("a clear stamped clears_set_sequence=S1 resolved S2's notice; only S2's own episode end may resolve it")
+	}
+	if got := UnresolvedPageClassEventKinds(s1Clear, nil); len(got) != 1 || got[0] != "dispatch_hold_until_merged_unsatisfiable" {
+		t.Errorf("unresolved kinds after an S1 clear = %v, want [dispatch_hold_until_merged_unsatisfiable]", got)
+	}
+
+	s2Clear := append(append([]*audit.Entry{}, s1Clear...), untilMergedClearEntry(24, untilMergedSeqPtr(s2)))
+	if !pageEventResolved(ev, s2Clear, nil, nil, nil) {
+		t.Error("a clear stamped clears_set_sequence=S2 did not resolve S2's notice")
+	}
+	if got := UnresolvedPageClassEventKinds(s2Clear, nil); len(got) != 0 {
+		t.Errorf("unresolved kinds after the S2 clear = %v, want none", got)
+	}
+}
+
+// TestPageEventResolved_UntilMergedLegacyClear (G3) pins the legacy arm: a
+// cleared row with no clears_set_sequence ends every episode it follows
+// (latest-wins, the pre-#4762 derivation), so it resolves the notice when its
+// Sequence is after set_sequence and not when it precedes it. An undecodable
+// cleared payload reads as legacy, and an unrelated category never resolves.
+func TestPageEventResolved_UntilMergedLegacyClear(t *testing.T) {
+	ev := pageEvent{sequence: 22, kind: "dispatch_hold_until_merged_unsatisfiable", setSequence: 20}
+	cases := []struct {
+		name    string
+		entries []*audit.Entry
+		want    bool
+	}{
+		{"no clear", nil, false},
+		{"legacy clear after the set resolves", []*audit.Entry{untilMergedClearEntry(25, nil)}, true},
+		{"legacy clear between set and notice resolves", []*audit.Entry{untilMergedClearEntry(21, nil)}, true},
+		{"legacy clear before the set does not resolve", []*audit.Entry{untilMergedClearEntry(19, nil)}, false},
+		{"legacy clear AT the set sequence does not resolve", []*audit.Entry{untilMergedClearEntry(20, nil)}, false},
+		{"undecodable clear after the set reads as legacy", []*audit.Entry{{Sequence: 25, Category: "run_dispatch_hold_cleared", Payload: []byte("{bad")}}, true},
+		{"null clears_set_sequence reads as legacy", []*audit.Entry{{Sequence: 25, Category: "run_dispatch_hold_cleared", Payload: []byte(`{"clears_set_sequence":null}`)}}, true},
+		{"stamped clear of a LATER episode does not resolve", []*audit.Entry{untilMergedClearEntry(40, untilMergedSeqPtr(30))}, false},
+		{"a later set row is not a clear", []*audit.Entry{{Sequence: 30, Category: "run_dispatch_hold_set"}}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := pageEventResolved(ev, tc.entries, nil, nil, nil); got != tc.want {
+				t.Errorf("pageEventResolved = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func untilMergedSeqPtr(v int64) *int64 { return &v }
+
 // mergeBaseOverdueEntry is a server-shaped merge_base_occupancy_overdue row
 // (server/stall_watch_merge_base.go) carrying the closed fields.
 func mergeBaseOverdueEntry(seq int64, since, remedy string, extra map[string]any) *audit.Entry {

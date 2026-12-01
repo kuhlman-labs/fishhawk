@@ -84,9 +84,17 @@ var watchUntrustedFieldPaths = []string{
 	// Campaign items.
 	"campaigns[].items[].expedite_reason",
 	"campaigns[].items[].awaiting.dispatch_hold.reason",
+	"campaigns[].items[].awaiting.dispatch_hold.until_merged[].ref",
+	"campaigns[].items[].awaiting.dispatch_hold.until_merged[].reason",
+	"campaigns[].items[].awaiting.dispatch_hold.until_merged_unsatisfiable[].ref",
+	"campaigns[].items[].awaiting.dispatch_hold.until_merged_unsatisfiable[].reason",
 	"campaigns[].items[].awaiting.host_dispatcher.refusal_detail",
 	// Live runs.
 	"runs[].dispatch_hold.reason",
+	"runs[].dispatch_hold.until_merged[].ref",
+	"runs[].dispatch_hold.until_merged[].reason",
+	"runs[].dispatch_hold.until_merged_unsatisfiable[].ref",
+	"runs[].dispatch_hold.until_merged_unsatisfiable[].reason",
 	// Host-dispatcher heartbeats.
 	"host_dispatchers[].run_refusals[].detail",
 	// Merge queue.

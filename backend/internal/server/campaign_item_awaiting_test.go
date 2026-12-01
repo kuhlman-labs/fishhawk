@@ -1145,3 +1145,48 @@ func TestCampaignStatus_HostDispatcherHeartbeat_AccountIsolation(t *testing.T) {
 		t.Fatalf("untenanted run with an untenanted heartbeat reads %q, want %q", r, awaitingReasonHostDispatchPaused)
 	}
 }
+
+// TestCampaignStatus_UntilMergedNonOwnerPureProjection (#4762, approval
+// condition 4): the awaiting block reads the item run's dispatch hold
+// write-capable only for a campaignRefreshAccess caller. A read:audit caller
+// from another account reads a SATISFIED until_merged hold through the pure
+// projection (until_merged_satisfied, no clear row); the owner's read of the
+// same fixture commits the release, so the no-write result is not vacuous.
+func TestCampaignStatus_UntilMergedNonOwnerPureProjection(t *testing.T) {
+	const owner = "acct-a"
+	for _, tc := range []struct {
+		name, acct string
+		write      bool
+	}{{"other account", "acct-b", false}, {"owner", owner, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAwaitingFixture(t)
+			h := newHoldAudit()
+			f.s.cfg.AuditRepo = h
+			cr := f.s.cfg.CampaignRepo.(*holdCampaignRepo)
+			cr.mu.Lock()
+			cr.accounts[f.c.ID] = owner
+			cr.mu.Unlock()
+			target := seedPARun(f.rr.pendingAmendRunRepo, "acme/widgets", nil, nil)
+			target.State = run.StateSucceeded
+			h.untilMergedSeedPayload(t, f.host.ID, CategoryRunDispatchHoldSet, runDispatchHoldAuditPayload{
+				Action: "set", Reason: "wait", Actor: "github:op",
+				UntilMerged: []untilMergedTarget{{Ref: target.ID.String(), RunID: target.ID.String()}},
+			})
+			h.untilMergedSeedPayload(t, target.ID, CategoryPRMerged, map[string]any{"pr_url": "u"})
+			id := gateViewReadIdentity()
+			id.AccountID = tc.acct
+			got, _ := statusAwaitingByRef(t, callCampaignStatusAs(f.s, f.c.ID, id))
+			blk := got["issue:1"]
+			cleared := len(h.untilMergedRowsOf(f.host.ID, CategoryRunDispatchHoldCleared))
+			if tc.write {
+				if cleared != 1 || blk == nil || blk.DispatchHold != nil {
+					t.Fatalf("owner read: cleared rows = %d, awaiting = %+v; want the release committed", cleared, blk)
+				}
+				return
+			}
+			if cleared != 0 || blk == nil || blk.DispatchHold == nil || !blk.DispatchHold.UntilMergedSatisfied {
+				t.Fatalf("other-account read: cleared rows = %d, awaiting = %+v; want the pure projection, nothing written", cleared, blk)
+			}
+		})
+	}
+}

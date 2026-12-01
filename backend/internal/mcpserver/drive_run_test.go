@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -5010,15 +5011,98 @@ func TestDriveRun_AcceptanceNeedsTarget_StepNamesPreviewCommand(t *testing.T) {
 	if out.StoppedReason != stoppedAcceptanceNeedsTarget {
 		t.Fatalf("stopped_reason = %q, want acceptance_needs_target", out.StoppedReason)
 	}
-	want := "scripts/dev preview " + probeExpectedSHA
+	// #3796: the refusal names the head and the provisioning, never a command.
 	var found bool
 	for _, s := range out.StepsTaken {
-		if s.Kind == "dispatch" && s.Stage == "acceptance" && strings.Contains(s.Note, want) {
+		if s.Kind == "dispatch" && s.Stage == "acceptance" && strings.Contains(s.Note, probeExpectedSHA) &&
+			strings.Contains(s.Note, "target.provisioner") {
 			found = true
+			if strings.Contains(s.Note, "scripts/dev") {
+				t.Errorf("drive step names scripts/dev: %q", s.Note)
+			}
 		}
 	}
 	if !found {
-		t.Errorf("no drive step names the concrete bring-up command %q; steps: %+v", want, out.StepsTaken)
+		t.Errorf("no drive step names the head and target.provisioner; steps: %+v", out.StepsTaken)
+	}
+	for _, a := range out.NextActions.Actions {
+		if strings.Contains(a.Reason, "scripts/dev") {
+			t.Errorf("next action %s names scripts/dev: %q", a.Action, a.Reason)
+		}
+	}
+}
+
+// TestDriveRun_AcceptanceDeclaredUnregistered_StopsWithoutProbe pins the drive
+// loop's provisioning wire (#4659 / #3796): the acceptance stage row declares
+// target.provisioner "sandbox" and nothing registers it, so the drive stops
+// acceptance_needs_target on acceptance_provisioner_unregistered with NO probe,
+// act or spawn. The target serves the EXPECTED sha: were the stage row's
+// declaration not passed into the gate, the stage would resolve unconfigured
+// (the drive carries no auto_preview), the probe would verify and the drive
+// would spawn.
+func TestDriveRun_AcceptanceDeclaredUnregistered_StopsWithoutProbe(t *testing.T) {
+	shrinkProbeAttempts(t)
+	targetHost, hits := countingHealthz(t, probeExpectedSHA)
+
+	acc := stg(driveAccID, "acceptance", "pending", 2)
+	acc.AcceptanceProvisioner = "sandbox"
+	f := newDriveFake("running", []Stage{
+		stg(drivePlanID, "plan", "succeeded", 0),
+		stg(driveImplID, "implement", "succeeded", 1),
+		acc,
+	})
+	f.admissionNeedsTarget = true
+	f.admissionTargetHosts = []string{targetHost}
+	f.admissionExpectedHeadSHA = probeExpectedSHA
+	f.setOnGate(func(f *driveFakeBackend) AutoDriveOutcome {
+		if f.allSucceeded("plan", "implement", "acceptance") {
+			f.runState = "succeeded"
+			return AutoDriveOutcome{Acted: true, Action: "merge", Note: "enabled auto-merge"}
+		}
+		return AutoDriveOutcome{Note: "observe-only"}
+	})
+	f.setOnSpawn(func(f *driveFakeBackend, stageType string) {
+		if stageType == "acceptance" {
+			f.setState("acceptance", "succeeded")
+		}
+	})
+	rec := &spawnRecorder{}
+	r, srv := newDriveResolver(t, f, rec)
+	defer srv.Close()
+
+	_, out, err := r.driveRun(context.Background(), nil, DriveRunInput{RunID: f.runID.String(), GitHubRepo: "x/y"})
+	if err != nil {
+		t.Fatalf("driveRun: %v", err)
+	}
+	if out.StoppedReason != stoppedAcceptanceNeedsTarget {
+		t.Fatalf("stopped_reason = %q, want acceptance_needs_target (declared provisioner not wired into the gate?):\n%+v", out.StoppedReason, out)
+	}
+	for _, typ := range rec.list() {
+		if typ == "acceptance" {
+			t.Errorf("an unregistered declaration must NOT spawn a runner; spawned: %v", rec.list())
+		}
+	}
+	f.mu.Lock()
+	acts := append([]RecordAutoDriveAct(nil), f.recordedActs...)
+	f.mu.Unlock()
+	for _, a := range acts {
+		if a.Stage == "acceptance" {
+			t.Errorf("an unregistered declaration must record NO dispatch act; acts: %+v", acts)
+		}
+	}
+	var noted bool
+	for _, s := range out.StepsTaken {
+		if s.Kind == "dispatch" && s.Stage == "acceptance" &&
+			strings.Contains(s.Note, acceptanceProvisionerUnregisteredCode) &&
+			strings.Contains(s.Note, "FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_CMD") {
+			noted = true
+		}
+	}
+	if !noted {
+		t.Errorf("no drive step names %s and the registry variable; steps: %+v", acceptanceProvisionerUnregisteredCode, out.StepsTaken)
+	}
+	if n := atomic.LoadInt64(hits); n != 0 {
+		t.Errorf("probe requests = %d, want 0 (the unregistered refusal fires before any probe)", n)
 	}
 }
 

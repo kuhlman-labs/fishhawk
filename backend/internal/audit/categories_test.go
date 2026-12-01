@@ -1029,3 +1029,28 @@ func TestKnownCategories_ConcernLabelled(t *testing.T) {
 		}
 	}
 }
+
+// TestKnownCategories_AmendmentPark pins the two #5412 amendment-park kinds
+// (approval condition 1: the stage_amendment_* names, not scope_amendment_*).
+// The stage_ prefix keeps both FARTHER from the wrong-surface string
+// "scope_amendment_pending" (Levenshtein 9 and 13) than scope_amendment_requested
+// (8), so SuggestCategories(..., 4) still returns today's four scope_amendment_*
+// siblings and TestSuggestCategories_RanksNearest keeps max 4 unedited.
+func TestKnownCategories_AmendmentPark(t *testing.T) {
+	for _, c := range []string{"stage_amendment_parked", "stage_amendment_park_resumed"} {
+		if !IsKnownCategory(c) {
+			t.Errorf("%q is not registered in KnownCategories", c)
+		}
+	}
+	got := SuggestCategories("scope_amendment_pending", 4)
+	want := []string{"scope_amendment_decided", "scope_amendment_refused", "scope_amendment_lapsed", "scope_amendment_requested"}
+	gotSet := map[string]bool{}
+	for _, c := range got {
+		gotSet[c] = true
+	}
+	for _, c := range want {
+		if !gotSet[c] {
+			t.Errorf("SuggestCategories(scope_amendment_pending, 4) = %v, want it to keep %q", got, c)
+		}
+	}
+}

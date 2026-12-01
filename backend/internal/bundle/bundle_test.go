@@ -1380,6 +1380,53 @@ func TestExtractGateEvidence_DecodesVerifyRunFailures(t *testing.T) {
 	}
 }
 
+// TestExtractGateEvidence_DecodesVerifyRunNoVerdict is the BACKEND half of the
+// #5812 wire seam: the runner's refused committed-tree verify run, carrying
+// the runner-declared `no_verdict`, decodes with NoVerdict "refused" and
+// re-encodes to the SAME members (a renamed or dropped tag would lose it). An
+// older runner's run with no key decodes "" (no declaration).
+func TestExtractGateEvidence_DecodesVerifyRunNoVerdict(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", "gate_verify_run_no_verdict.json"))
+	if err != nil {
+		t.Fatalf("read shared wire fixture: %v", err)
+	}
+	golden := bytes.TrimSpace(b)
+	got, err := ExtractGateEvidence(gateEvidenceBundle(t, `{"verify_runs":[`+string(golden)+`]}`))
+	if err != nil {
+		t.Fatalf("ExtractGateEvidence: %v", err)
+	}
+	if len(got.VerifyRuns) != 1 {
+		t.Fatalf("verify_runs = %d, want 1", len(got.VerifyRuns))
+	}
+	vr := got.VerifyRuns[0]
+	if vr.NoVerdict != "refused" || vr.ExitCode != -1 || vr.Outcome != "failed" || vr.HeadSHA == "" {
+		t.Errorf("VerifyRun = %+v, want a failed exit -1 run with NoVerdict refused and a head", vr)
+	}
+	re, err := json.Marshal(vr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotObj, wantObj map[string]any
+	if err := json.Unmarshal(re, &gotObj); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(golden, &wantObj); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(gotObj, wantObj) {
+		t.Errorf("round trip drifted from the shared golden:\n got %s\nwant %s", re, golden)
+	}
+
+	older, err := ExtractGateEvidence(gateEvidenceBundle(t,
+		`{"verify_runs":[{"command":"scripts/verify-change","exit_code":-1,"outcome":"failed","head_sha":"h"}]}`))
+	if err != nil {
+		t.Fatalf("ExtractGateEvidence: %v", err)
+	}
+	if len(older.VerifyRuns) != 1 || older.VerifyRuns[0].NoVerdict != "" {
+		t.Errorf("older run VerifyRuns = %+v, want one run with NoVerdict empty", older.VerifyRuns)
+	}
+}
+
 // TestExtractGateEvidence_OlderBundleWithoutVerifyRunFailures: a verify run
 // from an older runner (no `failures` key) decodes Failures "" — the field is
 // additive/omitempty.
@@ -2717,5 +2764,54 @@ func TestManifest_DecodesVerifyPinGolden(t *testing.T) {
 		if err != nil || got.VerifyPinHeadSHA != want || !got.PushAndOpenPR {
 			t.Errorf("%s = %+v, %v; want the golden's verify pin and push_and_open_pr", name, got, err)
 		}
+	}
+}
+
+// TestExtractManifest_AmendmentParkFlags is the backend end of the shared
+// golden testdata/wire/amendment_park_manifest_flags.json (#5412): the runner
+// bundle test packs each case and asserts its manifest data equals the golden;
+// this decodes the same bytes into Manifest through ExtractManifest and
+// PeekManifest and reads amendment_park_pending and agent_failure_category.
+func TestExtractManifest_AmendmentParkFlags(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", "amendment_park_manifest_flags.json"))
+	if err != nil {
+		t.Fatalf("read golden: %v", err)
+	}
+	var golden map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &golden); err != nil {
+		t.Fatalf("golden: %v", err)
+	}
+	want := map[string]struct {
+		park     bool
+		failed   bool
+		category string
+	}{
+		"park_pending":        {park: true},
+		"wait_expired_failed": {failed: true, category: "C"},
+	}
+	if len(golden) != len(want) {
+		t.Fatalf("golden has %d cases, want %d", len(golden), len(want))
+	}
+	for name, w := range want {
+		t.Run(name, func(t *testing.T) {
+			var compact bytes.Buffer
+			if err := json.Compact(&compact, golden[name]); err != nil {
+				t.Fatal(err)
+			}
+			b := packLines(t, []Line{
+				{Seq: 1, Kind: EventKindManifest, Data: compact.Bytes()},
+				{Seq: 2, Kind: "trailer", Data: json.RawMessage(`{}`)},
+			})
+			for reader, read := range map[string]func([]byte) (Manifest, error){"ExtractManifest": ExtractManifest, "PeekManifest": PeekManifest} {
+				m, err := read(b)
+				if err != nil {
+					t.Fatalf("%s: %v", reader, err)
+				}
+				if m.AmendmentParkPending != w.park || m.AgentFailed != w.failed || m.AgentFailureCategory != w.category {
+					t.Fatalf("%s = park %v failed %v category %q; want %v %v %q: a json tag drifted from the runner's",
+						reader, m.AmendmentParkPending, m.AgentFailed, m.AgentFailureCategory, w.park, w.failed, w.category)
+				}
+			}
+		})
 	}
 }

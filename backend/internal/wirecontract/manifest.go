@@ -265,6 +265,15 @@ func SeedManifest() Manifest {
 				EmitterOnlyUnchecked: true,
 			},
 			{
+				// The amendment-pending park report (#5412). The bytes are ALSO
+				// pinned by the shared fixture testdata/wire/amendment_park_report.json.
+				Name: "ship_amendment_park", Anchor: "#5412",
+				Emitter:              Endpoint{File: pullRequestGo, Type: "pullRequestBody"},
+				Consumer:             Endpoint{File: uploadFile, Type: "pullRequestAmendmentParkBody"},
+				Mode:                 ModeSubset,
+				EmitterOnlyUnchecked: true,
+			},
+			{
 				Name: "ship_failure", Anchor: "#742/#2169",
 				Emitter:              Endpoint{File: pullRequestGo, Type: "pullRequestBody"},
 				Consumer:             Endpoint{File: uploadFile, Type: "pullRequestFailureBody"},
@@ -340,9 +349,13 @@ func SeedManifest() Manifest {
 			{
 				// One digested verify_run attempt in gate_evidence (#5529): the
 				// non-passed run's failure-signal excerpt (`failures`) rides
-				// beside the tail. ModeExact: both sides are flat leaves with
-				// identical tag sets. The marshaled bytes are ALSO pinned by the
-				// shared golden testdata/wire/gate_verify_run_failures.json.
+				// beside the tail. The row also carries `no_verdict` (#5812),
+				// the runner-declared closed-vocabulary disposition of a
+				// committed-tree verify that reached no verdict. ModeExact: both
+				// sides are flat leaves with identical tag sets. The marshaled
+				// bytes are ALSO pinned by the shared goldens
+				// testdata/wire/gate_verify_run_failures.json and
+				// testdata/wire/gate_verify_run_no_verdict.json.
 				Name: "verify_run_evidence", Anchor: "#5529",
 				Emitter:  Endpoint{File: runnerGateEvidenceGo, Type: "verifyRunEvidence"},
 				Consumer: Endpoint{File: bundleGo, Type: "VerifyRunEvidence"},
@@ -486,8 +499,10 @@ func SeedManifest() Manifest {
 				// backend decodes every field the runner writes (the package
 				// rule is lockstep), so ModeExact, options included. The
 				// verify_pin_head_sha bytes (#5535) are ALSO pinned by the
-				// shared golden testdata/wire/bundle_manifest_verify_pin.json.
-				Name: "bundle_manifest", Anchor: "#5535",
+				// shared golden testdata/wire/bundle_manifest_verify_pin.json,
+				// and the amendment_park_pending / agent_failure_category bytes
+				// (#5412) by testdata/wire/amendment_park_manifest_flags.json.
+				Name: "bundle_manifest", Anchor: "#5535/#5412",
 				Emitter:  Endpoint{File: runnerBundleGo, Type: "ManifestData"},
 				Consumer: Endpoint{File: bundleGo, Type: "Manifest"},
 				Mode:     ModeExact,

@@ -1660,9 +1660,9 @@ contract (columns, CAS keys, `GateWait`, budget): `backend/internal/mergequeue/R
   acceptance or concern reads keep the unbounded hold; a re-opened round
   that posts a blocking concern drops as row 2 of A3.3; the posted-once
   notice is keyed on `yielded_at` (widens #4675); a hold that ends early is
-  charged as holding for up to its full window, so the refill can lag A3.7, never lead it. Out of scope: #4803 (no
-  verify-only exemption is added to the merge overlap guard,
-  `merge_overlap_guard.go` is unchanged), #4832, #4835.
+  charged as holding for up to its full window, so the refill can lag A3.7, never lead it. Out of scope for A3: #4832,
+  #4835. #4803 since added the guard's verify-only exemption, and ADR-115 A2 (#5751)
+  then narrowed the guard to conflict-resolution passes (§ "Merge overlap guard").
 - **Tests.** Classifier: `mergeoutcome`'s `TestClassifyMergeGateCI`,
   `TestClassifyMergeCI_UnchangedByGateRules`. Legs:
   `TestMergeQueueChecksLeg_A31`, `TestMergeGateLegsOf`. Store
@@ -2453,11 +2453,12 @@ stage keep their base-less behaviour until #5737.
 
 ## Merge overlap guard (`merge_overlap_guard.go`, E83.61 / [#4119](https://github.com/kuhlman-labs/fishhawk/issues/4119))
 
-`POST /v0/runs/{run_id}/merge` refuses while ANOTHER live run's implement
-stage is writing files this pull request changes (unless every shared path
-is documentation, #5604, § Decision): merging moves the base under that
-agent and lands its run in the category-B dead-end class. Unlike
-the advisory #4118 surfaces it FAILS CLOSED.
+`POST /v0/runs/{run_id}/merge` refuses while ANOTHER live run's
+conflict-resolution pass shares a path this pull request changes (ADR-115 A2,
+[#5751](https://github.com/kuhlman-labs/fishhawk/issues/5751); unless every
+shared path is documentation, #5604, § Decision): merging moves the base under
+that pass and leaves its resolution stale. Unlike the advisory #4118 surfaces
+it FAILS CLOSED.
 
 - **Placement (`handleMergeRun`).** AFTER the #3109 conflict guard (a
   conflicting PR keeps its own, more specific refusal) and BEFORE the ADR-090
@@ -2485,23 +2486,45 @@ the advisory #4118 surfaces it FAILS CLOSED.
   decision, not per tick; a failed read or append is WARN-logged and the
   refusal stands. `decision_required` stops `fishhawk_drive_run`; the campaign
   `GateActor` does not carry it and keeps polling, merging once the other
-  implement settles. Registered in `audit/categories.go`; NOT an
+  run's conflict-resolution pass settles. Registered in `audit/categories.go`; NOT an
   issue-comment activity category.
 - **Candidates.** `overlapCandidates` — the #4118 enumeration (`ListRuns` per
   live state, same repo and tenant, lineage and one-hop recovery exclusions).
   A `ListRuns` error is 502 `run_list`; a page at `scopeOverlapListLimit`
   (truncated listing) is 409 `run_list_truncated`.
-- **Stage-state filter.** A candidate is LIVE when a stage of type
-  `implement` is `dispatched` or `running` (`overlapBlockingStageState`).
-  Fix-up, conflict-resolution and verify-only merge-candidate passes re-open
-  that same implement row, so they block too (a verify-only pass writes no
-  code; it is conservative, and it settles on its own). `pending`,
-  `awaiting_host_dispatch`, `awaiting_approval`, `awaiting_scope_decision`
-  and every terminal state do not block — a planned or parked run is not
-  writing files. A stage-list error is 502 `stage_read`. A candidate with no
-  implement stage (or no stages at all) is simply not live. A stranded
-  `running` implement (runner died, not reaped) blocks until
-  `fishhawk_reap_stage` or an override; the refusal names its stage id.
+- **Stage-state filter (ADR-115 A2, #5751).** A candidate is LIVE when a stage
+  of type `implement` is `dispatched` or `running`
+  (`overlapBlockingStageState`) AND has an unconsumed
+  `stage_conflict_resolution_triggered` row
+  (`overlapStageIsConflictResolutionPass` over
+  `overlapConflictTriggerUnconsumed`). So only a conflict-resolution pass
+  blocks: an ordinary implement, a fix-up and a verify-only merge-candidate
+  pass of any cause do not. The rebase verb appends the trigger BEFORE it
+  re-opens the stage (`conflictresolution_trigger.go`), so no conflict pass
+  runs without one. **Fail closed (A2 item 2):** the stage stays LIVE with no
+  audit repository, on a failed read of the triggers or of either consumption
+  category, on an unconsumed newest trigger that is malformed or lacks anchors,
+  and on a stage whose merge-candidate and conflict-resolution triggers are both
+  live (the merge-candidate trigger is not read here, so it cannot mask the
+  conflict pass). The predicate does not use `liveConflictResolutionTrigger`,
+  whose nil result also covers an unconsumed malformed or half-populated
+  trigger, which A2 item 2 says does not establish absence. The check is per
+  stage and runs before any forge read. **Residuals:** (1) the unpinned
+  implement arms (advance skip, a child without a wave base, the held-commit
+  resume) fetch the base at commit and cannot be told apart server-side, so a
+  merge over them is admitted and can land that run in category B
+  ([#4651](https://github.com/kuhlman-labs/fishhawk/issues/4651) pins them).
+  (2) The guard reads trigger state at merge time. After a pushed resolution the
+  trigger is consumed, so the run's conflict-resolution verify pass no longer
+  blocks, and an overlapping merge in that window can need a second resolution
+  beyond the budget of one. (3) A trigger left unconsumed after a failed
+  re-open counts as live; the next fix-up on that stage would be served that
+  pass. `pending`, `awaiting_host_dispatch`, `awaiting_approval`,
+  `awaiting_scope_decision` and every terminal state do not block — a planned
+  or parked run is not writing files. A stage-list error is 502 `stage_read`. A
+  candidate with no implement stage (or no stages at all) is simply not live. A
+  stranded `running` conflict-resolution pass (runner died, not reaped) blocks
+  until `fishhawk_reap_stage` or an override; the refusal names its stage id.
 - **No live candidate → admit with ZERO forge reads.** Only past that point
   does the guard read the forge, so a quiet repo pays nothing and fixtures
   without a compare stub keep their outcome.
@@ -2542,7 +2565,8 @@ the advisory #4118 surfaces it FAILS CLOSED.
   partial relaxation of ADR-115 D4 for documentation-only overlaps: such an
   overlap now surfaces at the other run's rebase as a mechanical union
   conflict instead of holding this merge. Inline merge, merge-on-pass and the
-  delegated `may_merge` arm call this one guard, so all three exempt alike. Blockers → 409 `overlapping_implement_in_flight` (wins;
+  delegated `may_merge` arm call this one guard, so all three exempt alike.
+  Blockers → 409 `overlapping_implement_in_flight` (wins;
   `undetermined` is still carried). Else, with an incomplete changed set,
   every non-blocking live candidate is undetermined → 409
   `overlap_undetermined` reason `changed_files_capped` /
@@ -2604,7 +2628,7 @@ the advisory #4118 surfaces it FAILS CLOSED.
   under the run's merge-intent lock with no override, recording a refusal as
   `merge_queue_overlap_refused` (§ "Merge-on-pass (ADR-093 D3/D6)");
   `dispatchAcceptanceGatedMerge` does not run it (its delegated caller runs
-  it first). TOCTOU: a push or a newly dispatched implement
+  it first). TOCTOU: a push or a newly dispatched conflict-resolution pass
   between the guard read and GitHub's merge is not caught. Cost per POST (or
   delegated pass) with a live candidate elsewhere: one stage list per
   candidate plus one `GetPullRequest` and one compare. **Fail-closed
@@ -2612,14 +2636,25 @@ the advisory #4118 surfaces it FAILS CLOSED.
   C1):** a deployment where the guard cannot read this run's changed paths
   (no GitHub client, no installation, an unparseable repo, no PR number;
   GitLab runs land here) LOSES the delegated `may_merge` arm whenever another
-  same-repo run has a live implement stage: the run parks `decision_required`
+  same-repo run has a live conflict-resolution pass (or one whose state cannot
+  be determined): the run parks `decision_required`
   `overlap_undetermined`, the campaign `GateActor` keeps polling it, and only
   an operator `fishhawk_merge_run` with `allow_overlap` clears it. This is
-  accepted under the issue's no-delegated-override rule.
+  accepted under the issue's no-delegated-override rule. Out of scope for
+  #4803: showing an overlap hold in `get_merge_queue`
+  ([#5837](https://github.com/kuhlman-labs/fishhawk/issues/5837)).
 - **Counterfactual anchors** (`merge_overlap_guard_test.go` unless noted):
   the call `overlap := s.mergeOverlapGuard(r.Context(), runRow)`
   (`TestMergeRun_OverlappingImplementRefused`); `overlapBlockingStageState`
-  (`TestMergeRun_OverlapNonLiveStageAdmits`, pending subcase); `return
+  (`TestMergeRun_OverlapNonLiveStageAdmits`, pending subcase);
+  `overlapStageIsConflictResolutionPass`'s `return unconsumed`
+  (`TestMergeRun_OverlapNonConflictPassAdmits` and
+  `TestMergeRun_OverlappingImplementRefused`, plus
+  `TestMergeQueueMergeOnPass_OverlapNonConflictPassMerges` and
+  `TestAutoDriveRunGate_MergeOverlap_NoOverlapMerges`), its fail-closed
+  branches (`TestMergeRun_OverlapConflictTriggerUndeterminableFailsClosed`,
+  `TestMergeOverlapGuard_NoAuditRepoCountsStageLive`) and its per-stage scope
+  (`TestMergeRun_OverlapConflictPassIsPerStage`); `return
   appendErr` (`TestMergeRun_OverlapOverrideAppendFailureRefuses`); the
   empty-rename-source check (`TestMergeRun_OverlapRenameSourceUnknownFailsClosed`);
   the `Truncated` read (`TestMergeRun_OverlapCompareTruncatedFailsClosed`);

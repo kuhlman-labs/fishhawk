@@ -143,27 +143,123 @@ below it in its lineage, so a decomposition wave cannot be spawned in the
 same tick its predecessor integrates.
 
 - **Verb.** `POST /v0/runs/{run_id}/dispatch-hold` `{"action": "set"|"clear"
-  (default set), "reason": string}` (MCP `fishhawk_hold_dispatch`). Rungs,
-  each decided before any write: 401 `authentication_required`, 403
-  `run_token_forbidden` (a run-bound agent token), 403 `insufficient_scope`
-  (no `write:runs`), 400 `validation_failed` (non-UUID run id, unknown
-  action, unknown field or trailing content, a trimmed reason empty or over
-  1000 bytes), 503 `dispatch_hold_unavailable` (no run or audit repository),
-  404 `run_not_found`, 409 `run_terminal` (set on a terminal run; clear is
-  always allowed), 500 `dispatch_hold_failed` (a read or the append failed;
-  nothing written). A set while own-held, or a clear while not own-held, is a
-  200 `changed:false` no-op that appends nothing. The 200 body carries the
-  EFFECTIVE hold after the act, so a clear on a child that still inherits a
-  parent's hold says which run to clear. Tier: `requireRunAccount(memberWrite)`;
-  a delegated operator-agent token is admitted (a hold grants no gate act), and
-  a host-dispatcher token is refused by its route allowlist.
-- **State.** No column and no migration. The run's OWN chain carries a
-  `run_dispatch_hold_set` / `run_dispatch_hold_cleared` pair (payload
-  `{action, reason, actor}`); `dispatchHoldActive` holds while the latest set
-  row's sequence is newer than the latest cleared row's. Set and clear are a
-  pre-check then `AppendChained`, not a guarded append: a concurrent duplicate
-  can add a redundant row, and latest-wins keeps the state right under any
-  interleaving.
+  (default set), "reason": string, "until_merged"?: [string]}` (MCP
+  `fishhawk_hold_dispatch`). Rungs, each decided before any write: 401
+  `authentication_required`, 403 `run_token_forbidden` (a run-bound agent
+  token), 403 `insufficient_scope` (no `write:runs`), 400 `validation_failed`
+  (non-UUID run id, unknown action, unknown field or trailing content, a
+  trimmed reason empty or over 1000 bytes, or an `until_merged` that is null,
+  empty, over 10 entries, holds a ref that is neither a run UUID nor a PR
+  number `#123` / `123`, or rides on `clear`), 503 `dispatch_hold_unavailable`
+  (no run or audit repository, or the audit repository lacks
+  `audit.GuardedChainAppender`: set and clear fail closed rather than append
+  unguarded), 404 `run_not_found`, 409 `run_terminal` (set on a terminal run;
+  clear is always allowed), 422 `until_merged_target_invalid` (below), 500
+  `dispatch_hold_failed` (a read or the append failed; nothing written). A set
+  first runs the write-capable own-episode `until_merged` evaluation
+  (`evaluateOwnUntilMerged`), so an episode whose release is due but not yet
+  committed is auto-cleared BEFORE the own-state pre-check and the set lands
+  as a fresh episode (200 `changed:true`), rather than being skipped as
+  already held and then lost to the post-act read's auto-clear. A set while
+  still own-held is a 200 `changed:false` no-op (an `until_merged` on it is
+  NOT applied: clear and re-set to change the release condition), as is a
+  clear while not own-held; a clear runs no pre-evaluation. The 200 body
+  carries the EFFECTIVE hold after the act, so a clear on a child that still
+  inherits a parent's hold says which run to clear. Tier: `requireRunAccount(memberWrite)`; a delegated operator-agent
+  token is admitted (a hold grants no gate act), and a host-dispatcher token is
+  refused by its route allowlist.
+- **State: episodes (#4762).** No column and no migration. The run's OWN
+  chain carries `run_dispatch_hold_set` (payload `{action, reason, actor,
+  until_merged?}`) and `run_dispatch_hold_cleared` (payload `{action, reason,
+  actor, clears_set_sequence}`) rows. `deriveRunDispatchEpisode` is the pure
+  derivation: the latest set row S is the active episode unless a cleared row
+  stamped `clears_set_sequence == S.sequence` ends it, or a LEGACY cleared row
+  (no `clears_set_sequence`, written before #4762) is newer than S
+  (latest-wins, so old chains read unchanged). A clear stamped for an older set
+  never ends a newer one. Set and clear commit through
+  `AppendChainedGuarded`, the guard re-deriving the episode under the run-row
+  lock: a set refuses when the run is already own-held, so concurrent sets
+  produce ONE set row; a clear is stamped with the set row it OBSERVED and its
+  guard refuses when that episode already ended or a newer set landed, so **a
+  clear releases the episode it observed** and never a newer one (200
+  `changed:false`, `dispatch_hold` naming the newer hold). This replaces the
+  pre-#4762 latest-wins clear. The set row's actor is the full authenticated
+  subject (a watch seat is `watch/<repository>`).
+- **Release condition: `until_merged`** (`run_dispatch_hold_until_merged.go`).
+  A set may name up to 10 targets: run ids, or PR numbers in the held run's
+  repository. The list is resolved at set time and recorded on the set row as
+  `[{ref, run_id, pr_number?}]`. A PR ref resolves through a newest-first scan
+  of at most 500 runs of the repository (the same account) to the NEWEST run,
+  in any state, whose PR URL carries that number and project path; a PR whose
+  run is older than the bound, or that has no Fishhawk run (an
+  operator-authored PR), is refused `no_run_for_pr_in_repository` (name the run
+  id instead). Every target must match the held run's account and repository;
+  a missing, cross-account or other-repository target answers the IDENTICAL
+  `not_found` detail. Refusals answer 422 `until_merged_target_invalid` with
+  `details.targets[] = [{ref, run_id?, reason, remedy}]` and write nothing:
+  `not_found`, `no_run_for_pr_in_repository`, `lineage` (the held run itself,
+  an ancestor or descendant within 8 hops, or a sibling slice sharing its
+  DecomposedFrom parent: the hold would never release), `decomposition_child`
+  (the remedy names the parent run, whose consolidated PR carries the merge),
+  `cannot_merge` (the target is already unsatisfiable, for a run ref and a PR
+  ref alike), and `already_merged` only when EVERY target already merged
+  (nothing to wait for). An already-merged target among pending ones counts as
+  satisfied and reads `merged`. Duplicates resolving to the same run collapse.
+- **Evaluation.** Per target, in order: `merged` when the run's own chain
+  carries `pr_merged`, `post_merge_observed` or `merge_observation_recorded`
+  (`runPRObservablyMerged`; checked first, so a cancelled run whose PR merged
+  still counts); `unsatisfiable` only on positive evidence: the run is
+  cancelled (`run_cancelled`) or failed (`run_failed`), or its latest
+  `pr_closed_without_merge` row is newer than its latest
+  `run_revived_on_reopen` row (`pr_closed_without_merge`, read whatever the
+  run's state); `pending` otherwise, including a succeeded run with a PR and
+  no close row; `unknown` when a read fails (the hold stays). Unsatisfiable is
+  not sticky: a revive re-evaluates as pending. The episode releases only when
+  EVERY target merged.
+- **Release and notices.** `resolveRunDispatchHold` is WRITE-CAPABLE: for each
+  run on the ancestry walk whose own episode carries `until_merged` it
+  evaluates the condition; when satisfied it appends, through
+  `AppendChainedGuarded` (guard: the episode is still active),
+  `run_dispatch_hold_cleared {reason: until_merged_satisfied, actor:
+  system:dispatch-hold, clears_set_sequence}` (actor kind system), so
+  concurrent evaluations and a racing manual clear produce exactly one cleared
+  row per episode. For each unsatisfiable target it appends one guarded
+  `run_dispatch_hold_until_merged_unsatisfiable {set_sequence, target_run_id,
+  target_ref, target_pr_number?, reason}` per (set_sequence, target), and the
+  hold STAYS set. After any append attempt it re-derives the episode (at most 3
+  passes), so a clear plus a re-set racing in returns the NEWER hold from the
+  same evaluation. A committed notice fires the page DETACHED (a goroutine in
+  `bgHoldNotices`, 30 s budget, drained at shutdown), never inline on a read or
+  marker path. Without the guarded capability the resolver writes nothing
+  (WARN) and the hold stays. Writers: the host-dispatch marker guard, the
+  verb's post-act read, `GET /v0/runs/{id}` for an authenticated
+  account-authorized caller, the campaign status `awaiting` block for a
+  `campaignRefreshAccess` caller, and the merge-observation sweep in
+  `pullrequest_review_events.go`. `projectRunDispatchHold` is the PURE variant
+  (same derivation and evaluation, never appends or pages; a due release reads
+  `until_merged_satisfied: true`): the ADR-151 watch status, an anonymous or
+  other-account read and every other no-write path use it. The projection adds
+  `until_merged` (`[{ref, run_id, pr_number?, state, reason?}]`),
+  `until_merged_unsatisfiable` and `until_merged_satisfied`. The marker's 409
+  details are unchanged and carry no target list. The ADR-151 D8 release
+  notice (a notice when a hold clears itself) is out of scope here; the
+  ADR-151 watch work owns it.
+- **Known limits, each with the manual-clear remedy** (`fishhawk_hold_dispatch`
+  action `clear`): merge evidence attaches to the NEWEST run carrying a PR URL
+  (`findRunByPullRequestURL`), so a target whose PR later gains a newer run may
+  never see its own `pr_merged` row and never self-release; a review-less
+  target has no merge reconciler, so its merge is seen only when a webhook or
+  `record-merge-observation` writes the evidence; cancel and fail transitions
+  are not swept, only read on the next write-capable read (the read backstop);
+  the `record-merge-observation` verb, the ADR-036 implement-review hold and
+  the members hold are not swept either (the latter two return before
+  `pr_merged` is written; the reconciler re-poll that writes it runs the
+  sweep). A **reopen without a revive row**: a live review-less target whose PR
+  is closed and then reopened stays unsatisfiable until it merges, because only
+  a `run_revived_on_reopen` row clears the close evidence; clear the hold by
+  hand, or revive the target. A mutual hold (A until B merges, B until A
+  merges, across lineages) is not detected. A target older than the 500-run PR
+  scan must be named by run id.
 - **Ancestry.** `resolveRunDispatchHold` checks the run, then walks
   `runParentID` (DecomposedFrom, else ParentRunID) up to
   `maxCampaignAncestorDepth` (8) hops; the first held run wins and
@@ -188,8 +284,12 @@ same tick its predecessor integrates.
   inherited) for a non-terminal run, or `dispatch_hold_unavailable` on a read
   error (the read still answers 200; the marker re-checks fail closed). For a
   run-bound `mcp:run:` caller an INHERITED hold's `reason` and `held_by` are
-  emptied: they come from another run's chain, and the hold's audit categories
-  are run-bound readable as same-run payload only. The
+  emptied (they come from another run's chain), and `until_merged` /
+  `until_merged_unsatisfiable` are emptied on an own or inherited hold (they
+  name other runs). `run_dispatch_hold_set` and
+  `run_dispatch_hold_until_merged_unsatisfiable` are withheld WHOLE from
+  run-bound audit reads (per category, no payload decode);
+  `run_dispatch_hold_cleared` stays run-bound readable (no target ids). The
   campaign status `awaiting` block attaches it for a readable caller and reads
   `human`/`dispatch_held` for a block waiting on a dispatch or on its
   children; a running stage keeps `in_flight`.
@@ -202,12 +302,18 @@ same tick its predecessor integrates.
 - **Tests** (`run_dispatch_hold_test.go`): `TestRunDispatchHold_*` (set/clear
   audited, one row per refusal rung with a committed-chain read, no-op
   idempotency, inherited clear, the end-to-end parent-holds-child-marker
-  test over HTTP), `TestResolveRunDispatchHold_Ancestry`,
-  `TestHostDispatch_RunDispatchHold*` (every stage type, the decomposed child,
-  clear readmits, read fails closed, the queued waiter refused before Admit,
-  the dispatched arm unaffected); `TestGetRun_DispatchHold`
-  (`runs_get_test.go`); `TestCampaignItemAwaiting_DispatchHeld`
-  (`campaign_item_awaiting_test.go`).
+  test over HTTP, the episode tests: concurrent sets one episode, a manual
+  clear racing a re-set, the observed-sequence stamp, legacy latest-wins, the
+  fail-closed 503 without the guarded append),
+  `TestResolveRunDispatchHold_Ancestry`, `TestHostDispatch_RunDispatchHold*`
+  (every stage type, the decomposed child, clear readmits, read fails closed,
+  the queued waiter refused before Admit, the dispatched arm unaffected);
+  `TestUntilMerged_*` (`run_dispatch_hold_until_merged_test.go`: request
+  shape, every target refusal, PR-ref resolution, the evaluator modes,
+  auto-clear, raced episodes, concurrent evaluations, the detached page, the
+  pure projection); `TestRunDispatchHoldPG_*` (`run_dispatch_hold_pg_test.go`,
+  the real run-row lock); `TestGetRun_DispatchHold` (`runs_get_test.go`);
+  `TestCampaignItemAwaiting_DispatchHeld` (`campaign_item_awaiting_test.go`).
 
 ## Blocking budget at host dispatch (`dispatch_budget.go`, ADR-030 Amendment A1 / [#5473](https://github.com/kuhlman-labs/fishhawk/issues/5473))
 
@@ -705,7 +811,7 @@ The #788 fix-up recovery (`fixup.go::maybeRecoverFixupFailure`) had two callers:
 
 A verify failure after a SUCCESSFUL implement agent pass used to discard the agent's work: the retry re-ran the whole agent. The runner now pins the last `verify_run` head (the throwaway `fishhawk verify wip` commit) at `refs/fishhawk/checkpoints/<run>/<stage>-verify` when it is the agent pass's own change (no fix-iteration edit, no scope fold), and a standalone open-PR stage whose committed gate failed category C reports it as a third held-commit resume kind, `reverify`. The backend half is a sibling of the #3621 push resume, and every decision mirrors that kind's.
 
-- **Recording (`pullrequest.go`).** A `/pull-request` failure report with `resume_kind: "reverify"` records `{branch, head_sha, base_sha}` (+ the optional agent PR text) under its OWN audit category, `verify_resume_checkpoint` (`CategoryVerifyResumeCheckpoint`), appended AFTER `pull_request_failed` so it wins newest-wins — and ONLY when the report newly fails the stage category C (`newlyFailedC`: the handler-loaded state is not `failed` and `FailStage` succeeded). A stage the trace upload already failed (a category-B policy violation or gating-review reject, or a trace-time category C: `no_diff_captured` or the #5264 `verify_infra_tempfail` exit-75 reclassification), a category-B report, or a `FailStage` error records nothing, so a later override retry is never served a rejected tree. A trace-time `verify_infra_tempfail` stage therefore retries as a full agent re-run with the full review path, never a reverify resume. It cannot loop: each failure is one infra-park episode, and once `run.InfraFailureParkRetryBudget` parks are spent the next exit-75 failure fails the run with a `stage_infra_park_budget_exhausted` row (`TestShipTrace_VerifyInfraTempFail_ParkBudgetExhaustsToTerminal`). The loaded state decides because `FailStage` on an already-failed stage is a same-state no-op that returns nil. `recordPushResumeCheckpoint` is generalized over `(category, kind)`; the push call's payload is byte-identical. A reverify checkpoint records NO `verified_tree_sha`, even when the report sends one: the held tree is the one that FAILED verify, and a recorded tree would be named as "verified" by any later `verified_tree_discarded` row. The empty-kind allow-list on the `pull_request_failed` payload is unchanged, so `reverify` can never be laundered into a `pr_open` `push_checkpoint`.
+- **Recording (`pullrequest.go`).** A `/pull-request` failure report with `resume_kind: "reverify"` records `{branch, head_sha, base_sha}` (+ the optional agent PR text) under its OWN audit category, `verify_resume_checkpoint` (`CategoryVerifyResumeCheckpoint`), appended AFTER `pull_request_failed` so it wins newest-wins — and ONLY when the report newly fails the stage category C (`newlyFailedC`: the handler-loaded state is not `failed` and `FailStage` succeeded). A stage the trace upload already failed (a category-B policy violation or gating-review reject, or a trace-time category C: `no_diff_captured`, the #5264 `verify_infra_tempfail` exit-75 reclassification or the #5812 `verify_gate_no_verdict` runner-declared no-verdict reclassification), a category-B report, or a `FailStage` error records nothing, so a later override retry is never served a rejected tree. A trace-time `verify_infra_tempfail` or `verify_gate_no_verdict` stage therefore retries as a full agent re-run with the full review path, never a reverify resume: for `verify_gate_no_verdict` the runner still sends its `/pull-request` failure report (its committed gate failed, so the #5535 short-circuit does not apply), but `failPullRequestStageWith` sees the stage already failed, keeps the trace-time C and arms no checkpoint. It cannot loop: each failure is one infra-park episode, and once `run.InfraFailureParkRetryBudget` parks are spent the next exit-75 failure fails the run with a `stage_infra_park_budget_exhausted` row (`TestShipTrace_VerifyInfraTempFail_ParkBudgetExhaustsToTerminal`). The loaded state decides because `FailStage` on an already-failed stage is a same-state no-op that returns nil. `recordPushResumeCheckpoint` is generalized over `(category, kind)`; the push call's payload is byte-identical. A reverify checkpoint records NO `verified_tree_sha`, even when the report sends one: the held tree is the one that FAILED verify, and a recorded tree would be named as "verified" by any later `verified_tree_discarded` row. The empty-kind allow-list on the `pull_request_failed` payload is unchanged, so `reverify` can never be laundered into a `pr_open` `push_checkpoint`.
 - **Rollback property.** Same as `push_resume_checkpoint`: a backend that predates the category never queries it, so a reverted resolver sees only a checkpoint-less `pull_request_failed` and the retry is a full agent re-run. An OLD backend receiving `resume_kind: reverify` records nothing (the allow-list skips it and the post-append switch has no default).
 - **Resolution (`prompt.go`).** `newestPushCheckpoint` walks the category as a carrier AND an invalidator (`pushCheckpointCategories`) and derives `resumeKindReverify` from the category alone. `resolvePushCheckpointResume` serves it as `held_commit_resume_kind: reverify` with the held coordinates and PR text and NO `held_commit_verified_tree_sha`. TOTAL DECLINES (no held-commit fields; the retry is an ordinary agent re-run): no `reverify-resume` token in `X-Fishhawk-Runner-Capabilities` → `runner_capability_absent`; a decomposition child → `child_resume_kind_unsupported` (the runner never arms reverify for a child, and its consume arm ends in the standalone PR-open tail); a fix-up dispatch → declined by the fix-up arm after the newest-wins read (reason `fixup_dispatch`, #3641). With no recorded tree, a decline writes no `verified_tree_discarded` row.
 - **Retry.** `retryStageAs`' keep-concerns decision reads `newestPushCheckpoint`, so a resumable reverify checkpoint keeps the prior round's implement-review concerns exactly like a push one (the optimistic #3621 rule: if the dispatch later falls back to an agent pass, the concerns are stale and get waived — for example, an OLD runner claims the dispatch and the prompt gate declines it, recording `verified_tree_discarded`; and when `maybeRecoverFixupFailure` returns false the stage stays failed, a retry keeps the concerns, and the re-dispatch is a fix-up that now declines with `fixup_dispatch`). Ahead of it, the #4816 gate (`retryReplaysLiveMergeCandidatePass`): a retry (ordinary or override) of an implement stage whose newest merge-candidate verify trigger is still live and populated replays that verify-only pass (the prompt resolves the trigger first and exclusively, ADR-090 D3), so it keeps the concerns, writes no `verified_tree_discarded` row, and records `replay_kept_reviewed_tree: true` on its `stage_retried` / `stage_override_retried` receipt (the key is present only when true). An unreadable, malformed or consumed trigger falls back fail-safe to today's supersede.
