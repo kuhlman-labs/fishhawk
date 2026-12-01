@@ -95,6 +95,11 @@ type mergeRunResponse struct {
 	AnchoredHeadSHA string `json:"anchored_head_sha,omitempty"`
 	IntentSequence  int64  `json:"intent_sequence,omitempty"`
 	AlreadyQueued   bool   `json:"already_queued,omitempty"`
+
+	// BaseOwned is true on the ADR-152 D1-D2 202 of a level run queued
+	// because another run owns its base (enqueueOnOwnedBase); live_run_id
+	// is then shown only to a read:audit caller (overlapDetailsVisible).
+	BaseOwned bool `json:"base_owned,omitempty"`
 }
 
 // handleMergeRun implements POST /v0/runs/{run_id}/merge (E48.7 / #1954): the
@@ -640,6 +645,16 @@ func (s *Server) handleMergeRun(w http.ResponseWriter, r *http.Request) {
 			return nil
 		}
 
+		// ADR-152 D1-D2 (#4832): the READ-ONLY base pre-check, AFTER the
+		// per-run ownership check and the hold and BEFORE the fold and every
+		// write below. Another run's live or held entry, unresolved landing
+		// reservation or occupancy on the base queues this level run at the
+		// tail with merge intent (202 base_owned) instead of merging; a read
+		// error is 503 with nothing recorded (inlineBasePreCheck).
+		if s.inlineBasePreCheck(w, r, runRow, prURL, verdict, subject, gate, recordOverlapOverride) {
+			return nil
+		}
+
 		// ADR-112 (#4619): the forge-approval fold, AFTER the ownership check
 		// and BEFORE every write below (override, verdict, observe,
 		// republish, claim), so a refusal records nothing.
@@ -767,6 +782,7 @@ func (s *Server) handleMergeRun(w http.ResponseWriter, r *http.Request) {
 		//       verdict row, i.e. the shape this issue reports). A first POST pays
 		//       ZERO forge requests.
 		if obs := s.observeMergeAlreadyLanded(r.Context(), runID, runRow, subject, alreadyRecorded); obs.Landed {
+			s.endInlineOccupancyOnMerged(r.Context(), runID)
 			s.writeAlreadyMergedResponse(w, r, runID, prURL, verdictSequence, alreadyRecorded, obs)
 			return nil
 		}
@@ -810,25 +826,22 @@ func (s *Server) handleMergeRun(w http.ResponseWriter, r *http.Request) {
 		//
 		// #4676: on a head-pinned dispatch the readiness pre-read
 		// (pinnedMergeReadiness) runs FIRST, after the verdict and the observe
-		// and BEFORE this republish and the claim. A non-resumable refusal
-		// answers at once (no republish, no claim, no settle row). A resumable
-		// one runs the forced republish first, because a stranded
+		// and BEFORE the claim and this republish. A non-resumable refusal
+		// answers at once (no republish, no claim, no settle row). ADR-152
+		// (#4832) moved the republish AFTER the base-bound claim: a resumable
+		// refusal claims, runs the forced republish (a stranded
 		// fishhawk_audit_complete required check itself reads as blocked or
-		// unstable (#3159, #4397), then answers with no claim. A fall-through
-		// continues as before, and the leaf re-checks as the TOCTOU backstop.
+		// unstable, #3159, #4397), then releases the claim it took and answers.
+		// A fall-through continues as before, and the leaf re-checks as the
+		// TOCTOU backstop.
 		var inlineLedger mergeDispatchClaimReader
 		if s.cfg.MergeQueue != nil {
 			inlineLedger = mergeQueueDispatchLedger{s.cfg.MergeQueue}
 		}
 		ready := s.pinnedMergeReadiness(r.Context(), runRow, gate.HeadSHA, inlineLedger)
-		var auditRes auditcomplete.Result
-		var auditRecomputed bool
-		if ready.Refusal == nil || ready.Resumable {
-			auditRes, auditRecomputed = s.republishAuditCheckBeforeMergeAtHead(r.Context(), runID, gate.HeadSHA)
-		}
-		if ready.Refusal != nil {
+		if ready.Refusal != nil && !ready.Resumable {
 			s.logNotMergeReady(r.Context(), runRow, gate.HeadSHA, ready.Refusal, "pre_claim")
-			s.writeInlineMergeDispatchFailure(w, r, runRow, prURL, verdictSequence, gate, ready.Refusal, false, "", "", mergeObserveResult{}, auditRes, auditRecomputed)
+			s.writeInlineMergeDispatchFailure(w, r, runRow, prURL, verdictSequence, gate, ready.Refusal, false, "", "", mergeObserveResult{}, auditcomplete.Result{}, false)
 			return nil
 		}
 
@@ -839,8 +852,25 @@ func (s *Server) handleMergeRun(w http.ResponseWriter, r *http.Request) {
 		// called: already_merged when the PR landed, else 409
 		// merge_already_dispatched. Without a wired queue there is no ledger
 		// and no queue dispatcher to race, so the dispatch proceeds unclaimed.
+		// ADR-152 D1 (#4832): the claim is bound to the pre-check's base and
+		// is the atomic backstop (409 merge_queue_owns_base, backstop), so it
+		// precedes the republish below and a refusal writes nothing to the
+		// forge.
 		claim, claimed, handled := s.claimInlineMergeDispatch(w, r, runID, runRow, prURL, subject, verdictSequence, alreadyRecorded, gate)
 		if handled {
+			return nil
+		}
+		auditRes, auditRecomputed := s.republishAuditCheckBeforeMergeAtHead(r.Context(), runID, gate.HeadSHA)
+		if ready.Refusal != nil {
+			// A resumable refusal: the republish ran (a stranded required
+			// check itself reads as blocked or unstable), then the claim
+			// just taken is released and its first-dispatch occupancy ends,
+			// both detached from the request (P5).
+			if claimed {
+				s.releaseInlineClaimAfterRefusal(r.Context(), claim, ready.Refusal)
+			}
+			s.logNotMergeReady(r.Context(), runRow, gate.HeadSHA, ready.Refusal, "pre_claim")
+			s.writeInlineMergeDispatchFailure(w, r, runRow, prURL, verdictSequence, gate, ready.Refusal, false, "", "", mergeObserveResult{}, auditRes, auditRecomputed)
 			return nil
 		}
 
@@ -870,6 +900,7 @@ func (s *Server) handleMergeRun(w http.ResponseWriter, r *http.Request) {
 			if !checksPending {
 				obs = s.observeMergeAlreadyLanded(r.Context(), runID, runRow, subject, true)
 				if obs.Landed {
+					s.endInlineOccupancyOnMerged(r.Context(), runID)
 					s.writeAlreadyMergedResponse(w, r, runID, prURL, verdictSequence, alreadyRecorded, obs)
 					return nil
 				}
@@ -892,6 +923,14 @@ func (s *Server) handleMergeRun(w http.ResponseWriter, r *http.Request) {
 			}
 			s.writeInlineMergeDispatchFailure(w, r, runRow, prURL, verdictSequence, gate, merr, claimed, settled, rearm, obs, auditRes, auditRecomputed)
 			return nil
+		}
+
+		// ADR-152 D2 (#4832): a pinned dispatch that returned nil is GitHub's
+		// synchronous REST merge, so the run's occupancy ends in-lock
+		// (pr_merged) before answering. An unpinned dispatch's claim is
+		// base-less and occupies nothing.
+		if claimed && gate.HeadSHA != "" {
+			s.endInlineOccupancyOnMerged(r.Context(), runID)
 		}
 
 		s.writeJSON(w, r, http.StatusOK, mergeRunResponse{
@@ -1501,6 +1540,9 @@ type mergeCandidateGateResult struct {
 	// anchors its entry to them (E87.4 / #4295).
 	prHeadSHA string
 	prBaseRef string
+	// prMerged marks the merged-PR admit (ADR-152: nothing is dispatched, so
+	// the inline base pre-check skips it).
+	prMerged bool
 }
 
 func (g mergeCandidateGateResult) admits() bool { return g.Code == "" }
@@ -1580,7 +1622,7 @@ func (s *Server) mergeCandidateGate(ctx context.Context, runRow *run.Run) mergeC
 		return mergeCandidateCheckFailed(mergeCandidateCheckForgeRead, err)
 	}
 	if pr.Merged {
-		return mergeCandidateGateResult{}
+		return mergeCandidateGateResult{prMerged: true}
 	}
 	headSHA, baseRef := pr.HeadSHA, pr.BaseRef
 	if headSHA == "" || baseRef == "" {
@@ -1664,7 +1706,9 @@ func (s *Server) mergeCandidateGate(ctx context.Context, runRow *run.Run) mergeC
 			},
 		}
 	}
-	return mergeCandidateGateResult{HeadSHA: headSHA}
+	// The final admit also records the live head and base the inline base
+	// pre-check and the base-bound claim read (ADR-152 D1).
+	return mergeCandidateGateResult{HeadSHA: headSHA, prHeadSHA: headSHA, prBaseRef: baseRef}
 }
 
 // mergeCandidateHeldRefusal is the gate's ADR-092 held arm: nil unless the
@@ -2063,7 +2107,7 @@ func (s *Server) mergeQueueEnqueueArm(w http.ResponseWriter, r *http.Request, ru
 	if res == nil {
 		return handled, nil
 	}
-	st, intentSeq, alreadyQueued := res.status, res.intentSeq, res.alreadyQueued
+	st := res.status
 	s.pumpMergeCandidateQueueDetached(ctx, st.Entry.Base())
 	if res.marked && (!found || !routed.Entry.Yielded()) {
 		// A freshly yielded entry is re-probed at once (an already-yielded
@@ -2072,6 +2116,19 @@ func (s *Server) mergeQueueEnqueueArm(w http.ResponseWriter, r *http.Request, ru
 		s.reprobeMergeQueueYieldDetached(ctx, runID, true)
 	}
 
+	s.writeMergeRunQueued(w, r, runID, prURL, gate, res, nil)
+	return true, nil
+}
+
+// writeMergeRunQueued renders the 202 queued answer shared by the enqueue
+// arm and the ADR-152 owned-base enqueue (enqueueOnOwnedBase). owned is nil
+// on the enqueue arm, whose answer is unchanged; non-nil marks base_owned,
+// names why admission waits, and shows live_run_id and the holder only to a
+// read:audit caller (overlapDetailsVisible).
+func (s *Server) writeMergeRunQueued(w http.ResponseWriter, r *http.Request, runID uuid.UUID, prURL string,
+	gate mergeCandidateGateResult, res *mergeQueueIntent, owned *mergequeue.OwnershipSnapshot) {
+	ctx := r.Context()
+	st, intentSeq, alreadyQueued := res.status, res.intentSeq, res.alreadyQueued
 	resp := mergeRunResponse{
 		RunID:           runID.String(),
 		PRURL:           prURL,
@@ -2089,6 +2146,12 @@ func (s *Server) mergeQueueEnqueueArm(w http.ResponseWriter, r *http.Request, ru
 		resp.LiveRunID = st.LiveRunID.String()
 		holder = "run " + resp.LiveRunID
 	}
+	if owned != nil {
+		resp.BaseOwned = true
+		if !overlapDetailsVisible(IdentityFrom(ctx)) {
+			resp.LiveRunID, holder = "", "another run"
+		}
+	}
 	switch {
 	case st.Entry.Yielded():
 		next := mergeQueueYieldNextStep(st.Entry.YieldReason)
@@ -2101,6 +2164,8 @@ func (s *Server) mergeQueueEnqueueArm(w http.ResponseWriter, r *http.Request, ru
 		}
 		resp.Message = fmt.Sprintf("the run was queued on %s with your merge intent but YIELDED its place (ADR-112 R3, yield_reason %s, gate %s): %s, so the queue skips the entry and the rest of the line keeps merging. Next step: %s. The queue re-probes %s on its own schedule (and at once on an approval review, a completed required check run or a merge re-invoke); %s the yield clears and the entry rejoins the line at its original place, then merges pinned to the verified head (ADR-093 D3). Watch it with fishhawk_get_merge_queue or fishhawk_get_run_status. Nothing merged yet.",
 			st.Entry.BaseRef, st.Entry.YieldReason, gate.Code, blocked, mergeRunYieldNextStepText(st.Entry.YieldReason, next), probes, clears)
+	case owned != nil:
+		resp.Message = s.baseOwnedMessage(st, baseOwnedWhy(*owned, holder))
 	case s.headPinnedMerger() != nil && st.Entry.State == mergequeue.StateLive:
 		resp.Message = fmt.Sprintf("the run is merge-queue eligible and holds the %s line (ADR-093 D2, gate %s); its merge-candidate pass runs there. Your merge intent persists until the entry settles: the queue merges the run pinned to the verified head on its green pass (ADR-093 D3), so you do not re-invoke the merge. Watch it with fishhawk_get_merge_queue or fishhawk_get_run_status. Nothing merged yet.",
 			st.Entry.BaseRef, gate.Code)
@@ -2119,7 +2184,6 @@ func (s *Server) mergeQueueEnqueueArm(w http.ResponseWriter, r *http.Request, ru
 		slog.String("queue_state", resp.QueueState), slog.Int("queue_position", resp.QueuePosition),
 		slog.Bool("already_queued", alreadyQueued), slog.String("yield_reason", st.Entry.YieldReason))
 	s.writeJSON(w, r, http.StatusAccepted, resp)
-	return true, nil
 }
 
 // mergeRunApprovalYield decides whether an INELIGIBLE queue-entry result
@@ -2521,9 +2585,13 @@ func (s *Server) claimInlineMergeDispatch(w http.ResponseWriter, r *http.Request
 		// the unresolved head is recorded as such.
 		head = mergeDispatchClaimHeadUnresolved
 	}
-	existing, err := s.cfg.MergeQueue.ClaimMergeDispatch(r.Context(), runID, mergequeue.DispatchPathInline, head)
+	existing, err := s.inlineBaseClaim(r.Context(), runRow, gate, head)
 	if err == nil {
 		return existing, true, false
+	}
+	if owned, ok := isBaseOwnedRefusal(err); ok {
+		s.writeInlineBackstopRefusal(w, r, runID, prURL, verdictSequence, owned)
+		return mergequeue.DispatchClaim{}, false, true
 	}
 	if !errors.Is(err, mergequeue.ErrAlreadyDispatched) {
 		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn, "merge: merge dispatch could not be claimed; not dispatching",
@@ -2543,6 +2611,7 @@ func (s *Server) claimInlineMergeDispatch(w http.ResponseWriter, r *http.Request
 					slog.String("run_id", runID.String()), slog.String("error", aerr.Error()))
 			}
 		}
+		s.endInlineOccupancyOnMerged(r.Context(), runID)
 		s.writeAlreadyMergedResponse(w, r, runID, prURL, verdictSequence, alreadyRecorded, obs)
 		return mergequeue.DispatchClaim{}, false, true
 	}
