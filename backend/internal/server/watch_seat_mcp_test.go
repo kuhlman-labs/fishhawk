@@ -4,9 +4,12 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -78,14 +81,19 @@ func (r watchStagedRunRepo) ListStagesForRun(_ context.Context, id uuid.UUID) ([
 	return r.stagesByRun[id], nil
 }
 
-// watchStdioLocalRefusals are the withheld tools the stdio server refuses
-// LOCALLY, before it dials the tool's verb route. Every other withheld tool
-// reaches its verb route and is refused there by the REST fence.
+// watchStdioLocalRefusals are the withheld tools that, on THIS test's
+// fixture, the stdio server refuses LOCALLY before it dials the tool's verb
+// route. Every other withheld tool reaches its verb route and is refused there
+// by the REST fence.
 var watchStdioLocalRefusals = map[string]string{
-	// It spawns a LOCAL runner: with no runner binary it fails in the stdio
-	// process after a fenced read (one row for that read), and the dispatch
-	// verb is never dialed.
-	"fishhawk_dispatch_stage": "spawns a local runner; refused locally after a fenced read",
+	// It prepares a LOCAL runner spawn before it dials its verb routes. This
+	// fixture's run has no resolvable default branch and passes no base_branch,
+	// so it fails in the stdio process with base_branch_unresolved after its
+	// fenced reads (one row per refused read). With a resolvable base branch it
+	// dials the run_auto_driven record and the host-dispatch marker, each
+	// refused by the REST fence, and the refused marker stops the spawn:
+	// TestWatchSeat_MCPStdioDispatchStageMarkerRefused.
+	"fishhawk_dispatch_stage": "base_branch_unresolved on this fixture; refused locally after its fenced reads",
 }
 
 // stdio: mcpserver.NewServer on the SDK in-memory transport dials the REAL
@@ -195,5 +203,101 @@ func TestWatchSeat_MCPStdioRefusedByRESTFence(t *testing.T) {
 	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "fishhawk_list_audit", Arguments: map[string]any{"run_id": a}})
 	if err != nil || res.IsError {
 		t.Fatalf("fishhawk_list_audit failed for the watch bearer: %q", toolFailureText(res, err))
+	}
+}
+
+// watchDispatchSentinelRunner writes an executable stand-in for
+// fishhawk-runner that creates sentinel when it runs, so a test can tell
+// whether the stdio dispatch spawned a runner.
+func watchDispatchSentinelRunner(t *testing.T) (binary, sentinel string) {
+	t.Helper()
+	dir := t.TempDir()
+	sentinel = filepath.Join(dir, "spawned")
+	binary = filepath.Join(dir, "fishhawk-runner")
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\ntouch '"+sentinel+"'\n"), 0o755); err != nil {
+		t.Fatalf("write sentinel runner: %v", err)
+	}
+	return binary, sentinel
+}
+
+// stdio fishhawk_dispatch_stage on a host where every local precondition
+// resolves (a runner binary, the repository, an explicit base_branch and a
+// working directory): the verb dials the host-dispatch marker, the REST fence
+// refuses it 403 watch_route_forbidden with exactly ONE watch_action_refused
+// row naming it, the stage stays pending and no runner is spawned. This pins
+// the fact the mcpserver README's withheld-verbs row, docs/OPERATING_MODEL.md
+// § 1 and crew.md § "Watch seat" (Refusal record) state for this verb.
+func TestWatchSeat_MCPStdioDispatchStageMarkerRefused(t *testing.T) {
+	f := newWatchFixture(t)
+	bearer, _ := f.attach("", watchseat.GrantAllStop)
+	runA := f.seedRun(watchTestRepo, "")
+	plan := &run.Stage{ID: uuid.New(), RunID: runA, Sequence: 0, Type: run.StageTypePlan, State: run.StageStateSucceeded}
+	impl := &run.Stage{ID: uuid.New(), RunID: runA, Sequence: 1, Type: run.StageTypeImplement, State: run.StageStatePending}
+	f.runs.mu.Lock()
+	f.runs.stagesByRun = map[uuid.UUID][]*run.Stage{runA: {plan, impl}}
+	f.runs.mu.Unlock()
+	f.s.cfg.RunRepo = watchStagedRunRepo{f.runs}
+
+	type hit struct{ method, path string }
+	var (
+		mu   sync.Mutex
+		hits []hit
+	)
+	h := f.s.Handler()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits = append(hits, hit{r.Method, r.URL.EscapedPath()})
+		mu.Unlock()
+		h.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+	cs := stdioSession(t, ts.URL, bearer)
+
+	binary, sentinel := watchDispatchSentinelRunner(t)
+	marker := "/v0/runs/" + runA.String() + "/stages/" + impl.ID.String() + "/host-dispatch"
+	before := len(f.refusals())
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "fishhawk_dispatch_stage", Arguments: map[string]any{
+		"run_id": runA.String(), "workflow": "feature_change", "stage": "implement", "stage_id": impl.ID.String(),
+		"runner_binary": binary, "github_repo": watchTestRepo, "base_branch": "main", "working_dir": t.TempDir(),
+	}})
+	if err == nil && !res.IsError {
+		t.Fatal("fishhawk_dispatch_stage SUCCEEDED for a watch bearer")
+	}
+	if text := toolFailureText(res, err); !strings.Contains(text, "watch_route_forbidden") || !strings.Contains(text, "host-dispatch") {
+		t.Fatalf("fishhawk_dispatch_stage failure = %q, want the host-dispatch marker refused watch_route_forbidden", text)
+	}
+	mu.Lock()
+	dialed := 0
+	for _, h := range hits {
+		if h.method == http.MethodPost && h.path == marker {
+			dialed++
+		}
+	}
+	mu.Unlock()
+	if dialed != 1 {
+		t.Fatalf("the host-dispatch marker POST %s was dialed %d time(s), want 1", marker, dialed)
+	}
+	markerRows := 0
+	for _, row := range f.refusals()[before:] {
+		if row["method"] == http.MethodPost && row["path"] == marker {
+			markerRows++
+			if row["code"] != "watch_route_forbidden" {
+				t.Fatalf("the marker's watch_action_refused row = %v, want code watch_route_forbidden", row)
+			}
+		}
+	}
+	if markerRows != 1 {
+		t.Fatalf("%d watch_action_refused rows name POST %s, want exactly 1", markerRows, marker)
+	}
+	f.runs.mu.Lock()
+	state := impl.State
+	f.runs.mu.Unlock()
+	if state != run.StageStatePending {
+		t.Fatalf("implement stage state = %s, want pending: the refused marker must leave it parked", state)
+	}
+	// The spawn is detached, so give a runner that did start time to land.
+	time.Sleep(300 * time.Millisecond)
+	if _, statErr := os.Stat(sentinel); statErr == nil {
+		t.Fatal("a runner was spawned although the host-dispatch marker was refused")
 	}
 }

@@ -35,6 +35,7 @@ const (
 	operatingModelS1Heading = "## 1. Bridge-crew pattern"
 	operatingModelS11       = "## 11. The officer of the watch"
 	operatingModelHumanSub  = "### What stays human"
+	operatingModelGrantSub  = "### The grant"
 	watchStatusOffTable     = "off-table"
 	watchRefusalAuditCat    = "watch_action_refused"
 )
@@ -64,7 +65,23 @@ var operatingModelMayNotCodes = []string{
 var (
 	backtickedToken = regexp.MustCompile("`([^`]+)`")
 	snakeCaseCode   = regexp.MustCompile(`^[a-z][a-z0-9]*(_[a-z0-9]+)+$`)
+	// refusalWriterCode matches the code argument of a refusal-writer call:
+	// the quoted literal that follows the http.Status* argument of
+	// writeError, refuseWatch or writeWatchCrewRefusal. Only these call sites
+	// serve a code, so an audit category, a config label or a JSON tag that
+	// merely appears as a quoted literal does not count.
+	refusalWriterCode = regexp.MustCompile(`\b(?:writeError|refuseWatch|writeWatchCrewRefusal)\((?:[^()"]|\([^()]*\))*?http\.Status[A-Za-z]+,\s*"([a-z][a-z0-9_]*)"`)
 )
+
+// watchDocsServedCodes returns every code a refusal writer serves in corpus
+// (see refusalWriterCode).
+func watchDocsServedCodes(corpus string) map[string]bool {
+	codes := map[string]bool{}
+	for _, m := range refusalWriterCode.FindAllStringSubmatch(corpus, -1) {
+		codes[m[1]] = true
+	}
+	return codes
+}
 
 // watchRefusalCodes returns the refusal codes a doc cell names: every
 // backticked snake_case token except a tool name (fishhawk_*), a watch grant
@@ -180,8 +197,10 @@ func tableCells(line string) []string {
 // TestWatchToolsReadme_EveryVerbHasRefusal pins the README's watch-seat tool
 // table: every watchseat.Tools() entry and every watchToolsExtraRows tool has
 // a row; every row names at least one refusal code, and every code it names is
-// a quoted literal in non-test Go of the server, this package or watchseat
-// (no invented code); every fishhawk_* name in the table is a tool this
+// served by a refusal-writer call (writeError, refuseWatch or
+// writeWatchCrewRefusal) in non-test Go of the server, this package or
+// watchseat, so neither an invented code nor a non-code identifier (an audit
+// category, a config label, a JSON tag) satisfies it; every fishhawk_* name in the table is a tool this
 // package registers; and each row's status cell is pinned to
 // watchseat.Tools(): `live` or `pending` exactly as the tool table says, or
 // `off-table` for a tool the table does not list. A verb that goes live, or
@@ -190,6 +209,8 @@ func tableCells(line string) []string {
 // COUNTERFACTUALS (run by hand with -count=1, observed RED and restored, the
 // #5719 slice-1 record): emptying the fishhawk_hold_dispatch Refusals cell →
 // "names no refusal code"; renaming one code to watch_not_a_real_code →
+// "names no code the server defines"; renaming one code to the audit category
+// watch_seat_attached (a quoted literal, but no refusal writer serves it) →
 // "names no code the server defines"; deleting the
 // fishhawk_promote_merge_queue_entry row → "has no row"; renaming a tool to
 // fishhawk_not_a_tool → "registers no such tool"; the hold_dispatch status
@@ -227,7 +248,7 @@ func TestWatchToolsReadme_EveryVerbHasRefusal(t *testing.T) {
 		t.Fatalf("README § %q has no table rows", watchToolsHeadingPrefix)
 	}
 
-	codeCorpus := goSourceCorpus(t, "../server", ".", "../watchseat")
+	servedCodes := watchDocsServedCodes(goSourceCorpus(t, "../server", ".", "../watchseat"))
 	toolCorpus := goSourceCorpus(t, ".")
 	covered := map[string]bool{}
 	for _, cells := range rows {
@@ -250,8 +271,8 @@ func TestWatchToolsReadme_EveryVerbHasRefusal(t *testing.T) {
 			t.Errorf("README § %q: row %v names no refusal code in its Refusals cell; name the code each transport answers", watchToolsHeadingPrefix, rowTools)
 		}
 		for _, code := range codes {
-			if !hasQuotedLiteral(codeCorpus, code) {
-				t.Errorf("README § %q: row %v names `%s`, which names no code the server defines (no quoted literal in non-test Go of backend/internal/server, mcpserver or watchseat)", watchToolsHeadingPrefix, rowTools, code)
+			if !servedCodes[code] {
+				t.Errorf("README § %q: row %v names `%s`, which names no code the server defines (no writeError, refuseWatch or writeWatchCrewRefusal call serves it in non-test Go of backend/internal/server, mcpserver or watchseat)", watchToolsHeadingPrefix, rowTools, code)
 			}
 		}
 		status := firstBacktickedToken(cells[3])
@@ -291,17 +312,18 @@ func TestWatchRefusalCodes_ExcludesNonCodes(t *testing.T) {
 
 // TestOperatingModel_WatchRow pins docs/OPERATING_MODEL.md: § 1's role table
 // carries an "officer of the watch" row with four non-empty cells whose
-// May-not cell names the real refusal codes (and only codes the server
-// defines), and § 11 "The officer of the watch" exists, names each of the five
-// ADR-151 D2 grants, and keeps the restart and credentials in its "What stays
-// human" list.
+// May-not cell names the real refusal codes (and only codes a refusal writer
+// serves), and § 11 "The officer of the watch" exists, its "The grant" table
+// has a row whose first cell is each of the five ADR-151 D2 grants, and it
+// keeps the restart and credentials in its "What stays human" list.
 //
 // COUNTERFACTUALS (run by hand with -count=1, observed RED and restored, the
-// #5719 slice-1 record): deleting the § 1 officer-of-the-watch row; removing
-// `watch_type_not_permitted` from its May-not cell; renaming a May-not code to
-// watch_not_a_real_code; deleting the § 11 heading; deleting the
-// `maintenance_window` grant row from § 11; deleting the restart line from
-// "What stays human".
+// #5719 slice-1 record and its fix-up): deleting the § 1 officer-of-the-watch
+// row; removing `watch_type_not_permitted` from its May-not cell; renaming a
+// May-not code to watch_not_a_real_code; deleting the § 11 heading; deleting
+// the `maintenance_window` row from § 11's "The grant" table (the grant names
+// also appear elsewhere in § 11, so only the row check catches it); deleting
+// the restart line from "What stays human".
 func TestOperatingModel_WatchRow(t *testing.T) {
 	raw, err := os.ReadFile(operatingModelPath)
 	if err != nil {
@@ -337,9 +359,9 @@ func TestOperatingModel_WatchRow(t *testing.T) {
 			t.Errorf("docs/OPERATING_MODEL.md § 1: the officer-of-the-watch May-not cell does not name `%s`", code)
 		}
 	}
-	codeCorpus := goSourceCorpus(t, "../server", ".", "../watchseat")
+	servedCodes := watchDocsServedCodes(goSourceCorpus(t, "../server", ".", "../watchseat"))
 	for _, code := range watchRefusalCodes(mayNot) {
-		if !hasQuotedLiteral(codeCorpus, code) {
+		if !servedCodes[code] {
 			t.Errorf("docs/OPERATING_MODEL.md § 1: the officer-of-the-watch May-not cell names `%s`, which names no code the server defines", code)
 		}
 	}
@@ -348,9 +370,19 @@ func TestOperatingModel_WatchRow(t *testing.T) {
 	if !ok {
 		t.Fatalf("docs/OPERATING_MODEL.md has no %q heading (ADR-151, #5719)", operatingModelS11)
 	}
+	grantSec, ok := markdownSection(s11, operatingModelGrantSub)
+	if !ok {
+		t.Fatalf("docs/OPERATING_MODEL.md § 11 has no %q subsection", operatingModelGrantSub)
+	}
+	grantRows := map[string]bool{}
+	for _, line := range strings.Split(grantSec, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "|") {
+			grantRows[tableCells(line)[0]] = true
+		}
+	}
 	for _, g := range watchseat.GrantNames() {
-		if !strings.Contains(s11, "`"+g+"`") {
-			t.Errorf("docs/OPERATING_MODEL.md § 11 does not name the grant `%s` (watchseat.GrantNames())", g)
+		if !grantRows["`"+g+"`"] {
+			t.Errorf("docs/OPERATING_MODEL.md § 11 %q has no table row whose first cell is `%s` (watchseat.GrantNames())", operatingModelGrantSub, g)
 		}
 	}
 	human, ok := markdownSection(s11, operatingModelHumanSub)
@@ -361,6 +393,30 @@ func TestOperatingModel_WatchRow(t *testing.T) {
 	for _, anchor := range []string{"the restart", "credentials"} {
 		if !strings.Contains(lower, anchor) {
 			t.Errorf("docs/OPERATING_MODEL.md § 11 %q no longer keeps %q human", operatingModelHumanSub, anchor)
+		}
+	}
+}
+
+// TestWatchDocsServedCodes_OnlyRefusalWriterArguments pins the served-code
+// classifier: the code argument of each refusal writer counts, a multi-line
+// call included, and a quoted literal anywhere else (an audit category, a
+// config label, a JSON tag) does not.
+// COUNTERFACTUAL: matching every quoted literal turns this RED.
+func TestWatchDocsServedCodes_OnlyRefusalWriterArguments(t *testing.T) {
+	corpus := "const auditWatchSeatAttached = \"watch_seat_attached\"\n" +
+		"var label = \"watch_seat_repo\"\n" +
+		"type x struct{ RunID string `json:\"run_id\"` }\n" +
+		"s.writeError(w, r, http.StatusForbidden, \"real_forbidden\", \"a message\")\n" +
+		"s.refuseWatch(w, r, id, &seat, http.StatusUnauthorized,\n\t\"real_unauthorized\", fmt.Sprintf(\"x %s\", y))\n" +
+		"s.writeWatchCrewRefusal(w, r, &seat, http.StatusNotFound, \"real_not_found\", \"m\")\n"
+	got := watchDocsServedCodes(corpus)
+	want := map[string]bool{"real_forbidden": true, "real_unauthorized": true, "real_not_found": true}
+	if len(got) != len(want) {
+		t.Fatalf("watchDocsServedCodes = %v, want exactly %v", got, want)
+	}
+	for code := range want {
+		if !got[code] {
+			t.Fatalf("watchDocsServedCodes = %v, want it to carry %q", got, code)
 		}
 	}
 }

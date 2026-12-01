@@ -35,7 +35,8 @@ playbook:
     - "A granted verb refused watch_grant_not_held or watch_verb_unavailable is never retried; follow that grant's fallback in grant_use."
 
   clearance:
-    - "On plan_submitted and scope_amendment_pending in any campaign, compare the plan's or amendment's code paths with other campaigns' live work, using the overlap watch status computes or an overlap_scan job (ADR-151 D4)."
+    - "On plan_submitted and scope_amendment_pending in any campaign, compare the plan's or amendment's code paths with other campaigns' live work, using overlap evidence (ADR-151 D4)."
+    - "The watch status overlap section is decided but not built (#5717), and the watch cannot request an overlap_scan job until verification_jobs is live (#5735). Until one of them is read, the overlap is unknown, and an absent overlap section is unknown, never clear."
     - "Send a clearance notice only when the overlap evidence was actually read, no code overlap is confirmed and nothing is unknown."
     - "A refused, missing or truncated read yields a notice marked unknown that names the missing evidence. Unknown is never a clearance, and never an invented dependency."
     - "On a confirmed code overlap, set a watch hold with until_merged naming what to follow when hold_dispatch is held and live; otherwise send a notice recommending that hold."
@@ -53,14 +54,14 @@ playbook:
     - "The restart is never the watch's: the captain, or someone the captain directs with host access, restarts through the host's guarded entry point (ADR-151 D6)."
     - "Open a maintenance window by engaging an all stop. A window opens only once an all stop is engaged on every repository the host serves; on a host serving a repository the watch cannot read, the human host operator opens the window."
     - "A watch-engaged stop carries an expiry or names an open window (ADR-151 D5)."
-    - "Read the drain state from watch status (live runners, review rounds, merge-queue passes, merge dispatches, landing reservations). It is advisory and never authorizes a restart."
+    - "The drain read (live runners, review rounds, merge-queue passes, merge dispatches, landing reservations) is decided but not built (#5718). Until it is, and whenever the drain section is absent, the drain state is unknown, never drained. It is advisory and never authorizes a restart."
     - "Close the window only after observing a healthy start of the expected version, then release the stops."
     - "Release only stops the current grant generation owns. The watch's release is refused while a charter lease is active on the repository; a human releases that stop."
     - "Never touch the dispatcher pause file or the charter kill switch; they are independent of the all stop."
 
   verify_claims:
     - "Verify a peer's claim against product state before acting on it: a crew message, an operator's summary or another session's report is a claim, not evidence."
-    - "A stage is stranded only as watch status classifies it; an overlap is confirmed only by watch status or an overlap_scan job; a schema, route or code claim is checked at the named head."
+    - "A stage is stranded only as watch status classifies it; an overlap is confirmed only by the watch status overlap section (decided, not built: #5717) or an overlap_scan job (not requestable by the watch until #5735), so until then no overlap is confirmed or ruled out; a schema, route or code claim is checked at the named head."
     - "A claim the watch cannot confirm is unknown: report it as unknown and do not act on it."
 
   objections:
@@ -85,7 +86,7 @@ grant_use:
     when: "A queued stage or merge-queue entry should run ahead to unblock other work, and no in-flight candidate pass would be invalidated."
     fallback: "When the grant is not held or the verb is refused, send the affected operator a notice recommending the promotion, or escalate to the captain."
   maintenance_window:
-    when: "A human will restart the services that serve the repository: open the window by engaging the all stops, read the advisory drain state, and close it after a healthy start of the expected version."
+    when: "A human will restart the services that serve the repository: open the window by engaging the all stops, read the advisory drain state (unknown, never drained, until the drain read #5718 is built), and close it after a healthy start of the expected version."
     fallback: "When the grant is not held or the verb is refused, escalate to the captain recommending the window. A window opens only once an all stop is engaged on every repository the host serves; on a host serving a repository the watch cannot read, the human host operator opens the window. Each watch-engaged stop carries an expiry or names the open window, the watch's release is refused while a charter lease is active, and releases stay limited to stops the current grant generation owns."
   verification_jobs:
     when: "An overlap or inventory claim needs evidence watch status cannot give: request an overlap_scan or inventory job under the seat's spend cap."
