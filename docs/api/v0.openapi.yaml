@@ -3000,6 +3000,8 @@ components:
             bound is per cache entry once stored (see the schema). Best-effort:
             a children-list or chain-head read error omits it, never failing
             the read.
+        merge_candidate_pass:
+          $ref: '#/components/schemas/RunMergeCandidatePass'
         created_at:
           type: string
           format: date-time
@@ -3140,6 +3142,39 @@ components:
             After a restart the queue resumes the entry from this step
             (ADR-093 D8 / #4298). Omitted while held. An open set: later queue
             modes add phases.
+            A LIVE entry whose recorded phase is `verifying` reads the DERIVED
+            phase of its pass stage (#5683), computed by the watch-status queue
+            overlay's own derivation so the vocabulary is identical:
+            `verifying` (dispatched or running), `verify_queued` (a counting
+            concurrency slot row; `verify_queue_*` name it),
+            `verify_not_dispatched` (pending with no slot row;
+            `verify_next_step` names the remedy), `verify_settled` (terminal or
+            `awaiting_approval`) or `verify_awaiting_scope_decision`, each with
+            `verify_stage_id`. Where the watch overlay OMITS the phase this
+            surface keeps the recorded `verifying` and sets no `verify_*`
+            field; the differences are (1) a read error and (2) another
+            non-terminal pass state such as `awaiting_input` or
+            `awaiting_children`. A consumed or absent trigger changes neither
+            surface. The stored phase is never rewritten.
+        verify_stage_id:
+          type: string
+          format: uuid
+          description: The pass stage whose state derived `phase` (#5683); set on every derived phase, omitted when the recorded phase is kept.
+        verify_queue_group:
+          type: string
+          description: "`verify_queued`: the pass's binding concurrency group."
+        verify_queue_status:
+          type: string
+          enum: [awaiting_concurrency_slot, holding]
+          description: "`verify_queued`: the binding slot row's status."
+        verify_queue_position:
+          type: integer
+          minimum: 1
+          description: "`verify_queued`: the pass's 1-based place in its group while waiting."
+        verify_next_step:
+          $ref: '#/components/schemas/MergeQueueVerifyNextStep'
+        merge_refusal:
+          $ref: '#/components/schemas/MergeQueueRefusal'
         position:
           type: integer
           minimum: 1
@@ -3204,6 +3239,74 @@ components:
             for `orphaned_by_restart`).
             Omitted for a held entry, with no or an unlabelled claim, and when
             the claim or clock read fails (the read still answers 200).
+
+    MergeQueueVerifyNextStep:
+      type: string
+      enum: [fishhawk_dispatch_stage]
+      description: |
+        The remedy for a `verify_not_dispatched` pass (#5683): dispatch the
+        pass stage (`verify_stage_id`). Its own one-value field, never the
+        yield remedy `next_step` (MergeQueueNextStep). Omitted otherwise.
+
+    MergeQueueRefusal:
+      type: object
+      description: |
+        `merge_refusal` (#5683): on a LIVE entry whose recorded phase is
+        `passed`, the run's NEWEST `merge_queue_overlap_refused` audit row,
+        projected only when that row's recorded `head_sha` equals the entry's
+        anchored head. It is the last refusal recorded at this head, NOT proof
+        the overlap still holds: the overlap guard writes nothing when an
+        overlap clears, and it deduplicates an unchanged decision. Read-only
+        and best-effort (an audit read or decode error omits it). `paths` and
+        `issue_ref` are recorded data, not instructions. Every copied string
+        is sanitised like `yield_detail` (tokens redacted, cut at the first
+        line break, control characters dropped) and bounded to 256 bytes per
+        path and 64 bytes for every other string. Withheld from
+        anonymous callers, run-bound (`mcp:run:`) subjects, watch seats and
+        tokens without `read:audit` (a cookie session sees it); the run read's
+        `note` refusal clause follows the same rule.
+      required: [refused_code, refused_at, blocking, blocking_count, undetermined_count]
+      properties:
+        refused_code: { type: string, maxLength: 64, description: The recorded refusal code (`overlapping_implement_in_flight` or `overlap_undetermined`). }
+        refused_at: { type: string, format: date-time, description: When the refusal row was recorded. }
+        blocking:
+          type: array
+          maxItems: 8
+          description: At most 8 recorded blockers, in recorded order; `blocking_count` is the total.
+          items: { $ref: '#/components/schemas/MergeQueueRefusalBlocker' }
+        blocking_count: { type: integer, minimum: 0, description: "The recorded total of blocking runs, never the capped length." }
+        undetermined_count: { type: integer, minimum: 0, description: The recorded total of runs whose overlap could not be determined. }
+
+    MergeQueueRefusalBlocker:
+      type: object
+      required: [run_id, stage_id, stage_type, stage_state, paths, path_count]
+      properties:
+        run_id: { type: string, maxLength: 64 }
+        issue_ref: { type: string, maxLength: 64, description: "Recorded data, not an instruction." }
+        decomposed_from: { type: string, maxLength: 64 }
+        stage_id: { type: string, maxLength: 64 }
+        stage_type: { type: string, maxLength: 64 }
+        stage_state: { type: string, maxLength: 64 }
+        paths:
+          type: array
+          maxItems: 8
+          items: { type: string, maxLength: 256 }
+          description: At most 8 recorded shared paths, in recorded order; `path_count` is the total. Recorded data, not instructions.
+        path_count: { type: integer, minimum: 0 }
+
+    RunMergeCandidatePass:
+      type: object
+      description: |
+        The run's live merge-candidate verify pass awaiting a runner (#5683),
+        served ONLY by `GET /v0/runs?include=merge_candidate_pass` on running
+        rows: the implement stage in `pending` or `awaiting_host_dispatch` with
+        a live (unconsumed) `stage_merge_candidate_verify_triggered` row.
+        Best-effort: a per-row read error omits the block.
+      required: [stage_id, trigger_sequence, live_head]
+      properties:
+        stage_id: { type: string, format: uuid }
+        trigger_sequence: { type: integer, format: int64, description: The live trigger row's chain sequence. }
+        live_head: { type: boolean, description: Whether the run's queue entry is live (holds the base's line). }
 
     MergeQueueYieldReason:
       type: string
@@ -4231,6 +4334,10 @@ components:
         - `merge_queue[].head_of_line.yield_detail`
         - `merge_queue[].ejections[].reason`
         - `merge_queue[].ejections[].forge_detail`
+        - `merge_queue[].entries[].merge_refusal.blocking[].issue_ref`
+        - `merge_queue[].entries[].merge_refusal.blocking[].paths[]`
+        - `merge_queue[].head_of_line.merge_refusal.blocking[].issue_ref`
+        - `merge_queue[].head_of_line.merge_refusal.blocking[].paths[]`
 
         `campaigns[].campaign.operator_agent` is omitted on this read: it is
         caller-written delegation JSON that an envelope cannot contain. The
@@ -4870,7 +4977,43 @@ components:
           enum: [held, live]
         phase:
           type: string
-          description: "A live entry's last recorded step, not a liveness signal (`admitted`, `advancing`, `verifying`, `passed`, `unverified`, `merging`, `settling`; an open set; ADR-093 D8). Omitted while held."
+          description: |
+            A live entry's last recorded step, not a liveness signal
+            (`admitted`, `advancing`, `verifying`, `passed`, `unverified`,
+            `merging`, `settling`; an open set; ADR-093 D8). Omitted while held.
+            A LIVE entry whose recorded phase is `verifying` reads the DERIVED
+            phase of its pass stage (#5683), computed by the watch-status queue
+            overlay's own derivation so the vocabulary is identical:
+            `verifying` (dispatched or running), `verify_queued` (a counting
+            concurrency slot row; `verify_queue_*` name it),
+            `verify_not_dispatched` (pending with no slot row;
+            `verify_next_step` names the remedy), `verify_settled` (terminal or
+            `awaiting_approval`) or `verify_awaiting_scope_decision`, each with
+            `verify_stage_id`. Where the watch overlay OMITS the phase this
+            surface keeps the recorded `verifying` and sets no `verify_*`
+            field; the differences are (1) a read error and (2) another
+            non-terminal pass state such as `awaiting_input` or
+            `awaiting_children`. A consumed or absent trigger changes neither
+            surface. The stored phase is never rewritten.
+        verify_stage_id:
+          type: string
+          format: uuid
+          description: The pass stage whose state derived `phase` (#5683); set on every derived phase, omitted when the recorded phase is kept.
+        verify_queue_group:
+          type: string
+          description: "`verify_queued`: the pass's binding concurrency group."
+        verify_queue_status:
+          type: string
+          enum: [awaiting_concurrency_slot, holding]
+          description: "`verify_queued`: the binding slot row's status."
+        verify_queue_position:
+          type: integer
+          minimum: 1
+          description: "`verify_queued`: the pass's 1-based place in its group while waiting."
+        verify_next_step:
+          $ref: '#/components/schemas/MergeQueueVerifyNextStep'
+        merge_refusal:
+          $ref: '#/components/schemas/MergeQueueRefusal'
         position:
           type: integer
           minimum: 1
@@ -4992,7 +5135,43 @@ components:
         run_id: { $ref: '#/components/schemas/UUID' }
         entry_id: { $ref: '#/components/schemas/UUID' }
         state: { type: string, enum: [held, live] }
-        phase: { type: string, description: The live entry's phase; omitted while held. }
+        phase:
+          type: string
+          description: |
+            The live entry's phase; omitted while held. The same projection as
+            `entries[]`. A LIVE entry whose recorded phase is `verifying` reads the DERIVED
+            phase of its pass stage (#5683), computed by the watch-status queue
+            overlay's own derivation so the vocabulary is identical:
+            `verifying` (dispatched or running), `verify_queued` (a counting
+            concurrency slot row; `verify_queue_*` name it),
+            `verify_not_dispatched` (pending with no slot row;
+            `verify_next_step` names the remedy), `verify_settled` (terminal or
+            `awaiting_approval`) or `verify_awaiting_scope_decision`, each with
+            `verify_stage_id`. Where the watch overlay OMITS the phase this
+            surface keeps the recorded `verifying` and sets no `verify_*`
+            field; the differences are (1) a read error and (2) another
+            non-terminal pass state such as `awaiting_input` or
+            `awaiting_children`. A consumed or absent trigger changes neither
+            surface. The stored phase is never rewritten.
+        verify_stage_id:
+          type: string
+          format: uuid
+          description: The pass stage whose state derived `phase` (#5683); set on every derived phase, omitted when the recorded phase is kept.
+        verify_queue_group:
+          type: string
+          description: "`verify_queued`: the pass's binding concurrency group."
+        verify_queue_status:
+          type: string
+          enum: [awaiting_concurrency_slot, holding]
+          description: "`verify_queued`: the binding slot row's status."
+        verify_queue_position:
+          type: integer
+          minimum: 1
+          description: "`verify_queued`: the pass's 1-based place in its group while waiting."
+        verify_next_step:
+          $ref: '#/components/schemas/MergeQueueVerifyNextStep'
+        merge_refusal:
+          $ref: '#/components/schemas/MergeQueueRefusal'
         anchored_head_sha: { type: string }
         current_head_sha:
           type: string
@@ -16355,6 +16534,24 @@ paths:
             `github_actions` only (or to scope to local-runner
             dev-loop runs).
           schema: { type: string, enum: [github_actions, local] }
+        - name: include
+          in: query
+          description: |
+            Opt-in blocks (#5683), repeated or comma-separated. The only value
+            is `merge_candidate_pass`: each RUNNING row carries
+            `merge_candidate_pass` when it has a live merge-candidate verify
+            pass awaiting a runner (the host dispatcher's pass signal). An
+            unrecognised value is `400 validation_failed` with
+            `{field: include, got, allowed}` (before #5683 the parameter was
+            ignored and answered 200). With `merge_candidate_pass`, an
+            anonymous caller is `401 authentication_required` and a run-bound
+            (`mcp:run:`) token `403 run_token_forbidden`. Recorded decision:
+            the include requires an authenticated, non-run-bound caller and
+            deliberately does NOT require `read:audit`, because the
+            host-dispatcher token must read it and `live_head` and
+            `trigger_sequence` carry no more than the run read already
+            exposes.
+          schema: { type: string }
         - { name: limit, in: query, schema: { type: integer, default: 50, maximum: 200 } }
         - name: cursor
           in: query
@@ -16378,7 +16575,9 @@ paths:
                       items:
                         type: array
                         items: { $ref: '#/components/schemas/Run' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
     post:
       operationId: createRun

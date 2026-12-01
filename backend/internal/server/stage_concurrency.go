@@ -47,7 +47,9 @@ const (
 	// CategoryStageConcurrencyPromoted is written when an operator promotes a
 	// queued waiter (#4191, stage_concurrency_promote.go), or when the marker
 	// auto-promotes an expedited campaign hotfix's implement waiter under the
-	// system actor (#4234, campaign_dispatch_hold.go). Unlike the two
+	// system actor (#4234, campaign_dispatch_hold.go), or when the marker
+	// promotes a live merge-queue head's verify pass behind every promoted
+	// waiter (ADR-094 A7, stage_concurrency_head_of_line.go). Unlike the two
 	// above it is NOT best-effort: it is appended inside the promotion
 	// transaction, so a failed append rolls the promotion back.
 	CategoryStageConcurrencyPromoted = "stage_concurrency_promoted"
@@ -1054,6 +1056,7 @@ func (s *Server) admitGroupedStage(w http.ResponseWriter, r *http.Request, stage
 		if expedited != nil {
 			adm = s.autoPromoteExpeditedWaiter(r.Context(), stage, expedited, adm)
 		}
+		adm = s.headOfLineAdmitPromote(r.Context(), stage, groups, host, adm) // ADR-094 A7, after the hotfix promote
 		s.writeConcurrencySlotQueued(w, r, stage.ID, groups, adm, warning)
 		return nil, nil, true, nil
 	}
