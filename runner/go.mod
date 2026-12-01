@@ -3,7 +3,7 @@ module github.com/kuhlman-labs/fishhawk/runner
 go 1.27.0
 
 require (
-	github.com/bmatcuk/doublestar/v4 v4.10.4
+	github.com/bmatcuk/doublestar/v4 v4.10.7
 	github.com/kuhlman-labs/fishhawk/pricing v0.0.0-20261116012739-a1acfdb4c7b4
 	github.com/kuhlman-labs/fishhawk/redaction v0.0.0-20261116012739-a1acfdb4c7b4
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
