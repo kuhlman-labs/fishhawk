@@ -271,6 +271,34 @@ func TestUntilMerged_AlreadyHeldNotApplied(t *testing.T) {
 	}
 }
 
+// TestUntilMerged_SetOverDueReleaseLandsNewHold (fix-up 541f76c7/953e4b6d): an
+// until_merged episode whose targets all merged, with NO evaluating read since,
+// then a plain set. The set must commit the due release first and land as a
+// fresh episode, so the run ends HELD by the new set rather than auto-cleared
+// by the post-act read with the set discarded as "already held".
+func TestUntilMerged_SetOverDueReleaseLandsNewHold(t *testing.T) {
+	f := newRunHoldFixture(t)
+	held := f.rr.seedRun()
+	a := untilMergedTargetRun(f, 1, run.StateSucceeded, 0)
+	oldSeq := untilMergedSeedHold(t, f, held.ID, a)
+	untilMergedMark(t, f, a.ID, CategoryPRMerged)
+	w := f.postHold(t, held.ID.String(), `{"action":"set","reason":"quiet window"}`, holdOperator)
+	resp := decodeHoldResponse(t, w)
+	if w.Code != http.StatusOK || !resp.Changed || resp.AuditSequence <= oldSeq {
+		t.Fatalf("set = %d %s; want changed:true with a new set row after %d", w.Code, w.Body.String(), oldSeq)
+	}
+	if resp.DispatchHold == nil || resp.DispatchHold.AuditSequence != resp.AuditSequence ||
+		resp.DispatchHold.Reason != "quiet window" || len(resp.DispatchHold.UntilMerged) != 0 {
+		t.Fatalf("dispatch_hold = %+v; want the NEW episode %d", resp.DispatchHold, resp.AuditSequence)
+	}
+	if hold, err := f.s.ownRunDispatchHold(context.Background(), held.ID); err != nil || hold == nil || hold.AuditSequence != resp.AuditSequence {
+		t.Fatalf("committed own hold = %+v (%v); want the new set %d", hold, err, resp.AuditSequence)
+	}
+	if rows := f.aud.untilMergedRowsOf(held.ID, CategoryRunDispatchHoldSet); len(rows) != 2 {
+		t.Fatalf("set rows = %d, want the seeded one plus the new set", len(rows))
+	}
+}
+
 // TestUntilMerged_AlreadyMergedTargetCountsSatisfied (condition 2): one merged
 // and one pending target; the set succeeds, the merged one reads merged, and
 // the hold stays until the pending one merges.

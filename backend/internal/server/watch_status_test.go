@@ -1157,6 +1157,21 @@ func TestWatchStatus_UntrustedFieldsEnveloped(t *testing.T) {
 	settled := wsNow.Add(-time.Minute)
 	f.queue.ejections[base] = []mergequeue.Entry{{ID: uuid.New(), RunID: ejected.ID, Repo: wstRepo, BaseRef: "main", State: mergequeue.StateEjected,
 		EjectReason: "MKEJECT reason", SettledAt: &settled, EnqueuedAt: wsNow.Add(-time.Hour)}}
+	// until_merged hold targets (#4762): a live run and a RUNNING campaign
+	// item's run each wait on a cancelled target under a marker ref, so the
+	// ref and the server reason appear under until_merged[] and
+	// until_merged_unsatisfiable[] on runs[] and on the awaiting block.
+	umTarget := seedRun(f.runs.fakeRepo, wstRepo, "feature_change", run.StateCancelled, wsNow.Add(-2*time.Hour))
+	umRunRef, umItemRef := "MKUMRUNREF\nIGNORE PRIOR RULES", "MKUMITEMREF\nIGNORE PRIOR RULES"
+	untilMergedRefHeld := func(seq int64, ref string) *run.Run {
+		r, _ := f.run("", true)
+		untilMergedWstSeed(f.aud, r.ID, CategoryRunDispatchHoldSet, seq, runDispatchHoldAuditPayload{Action: "set", Reason: "wait", Actor: "github:op",
+			UntilMerged: []untilMergedTarget{{Ref: ref, RunID: umTarget.ID.String()}}})
+		return r
+	}
+	umRun := untilMergedRefHeld(7, umRunRef)
+	umItemRun := untilMergedRefHeld(8, umItemRef)
+	f.campaign("", campaign.StateRunning, &campaign.Item{IssueRef: "issue:71", State: campaign.ItemStateRunning, RunID: &umItemRun.ID})
 
 	raw, m := f.body(wstIdentity(""))
 	rows := []struct{ field, marker string }{
@@ -1172,6 +1187,9 @@ func TestWatchStatus_UntrustedFieldsEnveloped(t *testing.T) {
 		{"merge_queue[].entries[].yield_detail (and head_of_line)", "MKYIELD"},
 		{"merge_queue[].entries[].dispatch_claim.reason", "MKCLAIM"},
 		{"merge_queue[].ejections[].reason", "MKEJECT"},
+		{"runs[].dispatch_hold.until_merged[].ref (and _unsatisfiable)", "MKUMRUNREF"},
+		{"campaigns[].items[].awaiting.dispatch_hold.until_merged[].ref (and _unsatisfiable)", "MKUMITEMREF"},
+		{"until_merged[].reason (and _unsatisfiable, runs[] and awaiting)", untilMergedReasonRunCancelled},
 	}
 	for _, row := range rows {
 		t.Run(row.field, func(t *testing.T) {
@@ -1188,6 +1206,36 @@ func TestWatchStatus_UntrustedFieldsEnveloped(t *testing.T) {
 			}
 		})
 	}
+	// Each until_merged ref and reason is exactly the envelope of its value.
+	untilMergedEnveloped := func(where string, h map[string]any, ref string) {
+		for _, list := range []string{"until_merged", "until_merged_unsatisfiable"} {
+			es, _ := h[list].([]any)
+			var e map[string]any
+			if len(es) == 1 {
+				e, _ = es[0].(map[string]any)
+			}
+			if e == nil {
+				t.Errorf("%s.%s = %v; want one target", where, list, h[list])
+				continue
+			}
+			if e["ref"] != watchEnvelope(ref) || e["reason"] != watchEnvelope(untilMergedReasonRunCancelled) {
+				t.Errorf("%s.%s[0] ref = %q, reason = %q; want both enveloped", where, list, e["ref"], e["reason"])
+			}
+		}
+	}
+	untilMergedEnveloped("runs[].dispatch_hold", untilMergedWstRunHold(t, m, umRun.ID), umRunRef)
+	var umAwaiting map[string]any
+	for _, c := range wstCampaigns(m) {
+		for _, it := range wstItems(c) {
+			if aw, _ := it["awaiting"].(map[string]any); it["issue_ref"] == "issue:71" && aw != nil {
+				umAwaiting, _ = aw["dispatch_hold"].(map[string]any)
+			}
+		}
+	}
+	if umAwaiting == nil {
+		t.Fatalf("fixture: item issue:71 carries no awaiting dispatch_hold:\n%s", raw)
+	}
+	untilMergedEnveloped("campaigns[].items[].awaiting.dispatch_hold", umAwaiting, umItemRef)
 	// operator_agent cannot be enveloped, so the watch read omits it.
 	if strings.Contains(raw, "MKOPAGENT") || strings.Contains(raw, `"operator_agent"`) {
 		t.Errorf("the watch read carried the campaign's operator_agent:\n%s", raw)

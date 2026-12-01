@@ -156,11 +156,16 @@ same tick its predecessor integrates.
   unguarded), 404 `run_not_found`, 409 `run_terminal` (set on a terminal run;
   clear is always allowed), 422 `until_merged_target_invalid` (below), 500
   `dispatch_hold_failed` (a read or the append failed; nothing written). A set
-  while own-held is a 200 `changed:false` no-op (an `until_merged` on it is NOT
-  applied: clear and re-set to change the release condition), as is a clear
-  while not own-held. The 200 body carries the EFFECTIVE hold after the act,
-  so a clear on a child that still inherits a parent's hold says which run to
-  clear. Tier: `requireRunAccount(memberWrite)`; a delegated operator-agent
+  first runs the write-capable own-episode `until_merged` evaluation
+  (`evaluateOwnUntilMerged`), so an episode whose release is due but not yet
+  committed is auto-cleared BEFORE the own-state pre-check and the set lands
+  as a fresh episode (200 `changed:true`), rather than being skipped as
+  already held and then lost to the post-act read's auto-clear. A set while
+  still own-held is a 200 `changed:false` no-op (an `until_merged` on it is
+  NOT applied: clear and re-set to change the release condition), as is a
+  clear while not own-held; a clear runs no pre-evaluation. The 200 body
+  carries the EFFECTIVE hold after the act, so a clear on a child that still
+  inherits a parent's hold says which run to clear. Tier: `requireRunAccount(memberWrite)`; a delegated operator-agent
   token is admitted (a hold grants no gate act), and a host-dispatcher token is
   refused by its route allowlist.
 - **State: episodes (#4762).** No column and no migration. The run's OWN

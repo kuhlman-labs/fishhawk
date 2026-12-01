@@ -426,9 +426,11 @@ var errRunDispatchHoldAlreadyHeld = errors.New("dispatch hold: run already held"
 //	500 dispatch_hold_failed         — a run, target or own-state read error, or
 //	                                   the append failed; nothing written.
 //
-// Then the run's OWN episode, under the run-row lock (AppendChainedGuarded):
-// a set while own-held is a 200 changed:false no-op (an until_merged on it is
-// NOT applied); a clear appends a cleared row stamped clears_set_sequence =
+// Then the run's OWN episode, under the run-row lock (AppendChainedGuarded).
+// A set first runs the write-capable own-episode until_merged evaluation, so
+// a due release commits and the set lands as a fresh episode; a set while
+// still own-held is a 200 changed:false no-op (an until_merged on it is NOT
+// applied); a clear appends a cleared row stamped clears_set_sequence =
 // the set row it observed, and when that episode already ended or a newer set
 // landed it is a 200 changed:false whose dispatch_hold names the current hold.
 // Otherwise 200 changed:true carries the row's audit_sequence.
@@ -513,6 +515,18 @@ func (s *Server) handleRunDispatchHold(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		untilMerged = targets
+	}
+	if action == runDispatchHoldActionSet {
+		// A set first commits any DUE until_merged release of the run's own
+		// episode, so a due-but-unevaluated episode cannot read as "already
+		// held" here and then be auto-cleared by the post-act read, losing the
+		// new set (#4762 fix-up). Clear and every read path are unchanged.
+		if _, err := s.evaluateOwnUntilMerged(ctx, runID, true); err != nil {
+			s.writeError(w, r, http.StatusInternalServerError, runDispatchHoldCodeFailed,
+				"could not evaluate the run's own dispatch hold before the set; the set was not recorded",
+				map[string]any{"run_id": runID.String(), internalCauseKey: err.Error()})
+			return
+		}
 	}
 	own, err := s.ownRunDispatchHold(ctx, runID)
 	if err != nil {

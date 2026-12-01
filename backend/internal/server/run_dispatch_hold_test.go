@@ -458,7 +458,9 @@ func TestRunDispatchHold_PostActReadFailureReportsUnavailable(t *testing.T) {
 	t.Run("set, hold re-read fails", func(t *testing.T) {
 		f := newRunHoldFixture(t)
 		r := f.rr.seedRun()
-		f.aud.holdListFailAfter = 2 // the own-state pre-check's two category reads
+		// The set's until_merged pre-evaluation and its own-state pre-check
+		// each read the two hold categories; the post-act re-read then fails.
+		f.aud.holdListFailAfter = 4
 		check(t, f, r.ID, `{"action":"set","reason":"hold"}`, 0, CategoryRunDispatchHoldSet)
 	})
 	t.Run("clear on a child, ancestor re-read fails", func(t *testing.T) {
