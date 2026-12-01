@@ -158,11 +158,12 @@ type mergeRunResponse struct {
 //   - the merge overlap guard (E83.61 / #4119, merge_overlap_guard.go), AFTER
 //     the conflict guard and BEFORE the merge-candidate gate — so the ADR-093
 //     enqueue arm (#4295) can never enqueue an overlap-blocked run: 409
-//     overlapping_implement_in_flight when another live run's implement-type
-//     stage (dispatched / running) has an effective scope intersecting this
-//     PR's changed paths, 409 overlap_undetermined and 502
-//     overlap_check_failed when that cannot be decided once a live implement
-//     exists elsewhere (FAIL-CLOSED). allow_overlap with a non-empty
+//     overlapping_implement_in_flight when another live run's
+//     conflict-resolution pass (ADR-115 A2; an implement row dispatched or
+//     running with an unconsumed stage_conflict_resolution_triggered row) has
+//     an effective scope intersecting this PR's changed paths, 409
+//     overlap_undetermined and 502 overlap_check_failed when that cannot be
+//     decided once such a pass is live elsewhere (FAIL-CLOSED). allow_overlap with a non-empty
 //     overlap_reason (400 when empty or over 2000 bytes) admits the merge and
 //     records a merge_overlap_overridden row RECORD-BEFORE-COMMIT — before
 //     the merge-intent append on the enqueue path and before the verdict
@@ -517,8 +518,9 @@ func (s *Server) handleMergeRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Merge overlap guard (E83.61 / #4119): another live run's implement
-	// stage writing files this PR changes refuses the merge. AFTER the #3109
+	// Merge overlap guard (E83.61 / #4119): another live run's
+	// conflict-resolution pass (ADR-115 A2) over files this PR changes refuses
+	// the merge. AFTER the #3109
 	// conflict guard and BEFORE the merge-candidate gate, so the ADR-093
 	// enqueue arm below can never enqueue an overlap-blocked run, and before
 	// any verdict append. FAILS CLOSED; see mergeOverlapGuard. An override

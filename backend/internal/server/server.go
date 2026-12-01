@@ -1372,6 +1372,13 @@ type Server struct {
 	// budget. Shutdown drains it alongside bgReviews / bgGroomingApply.
 	bgBranchSweeps sync.WaitGroup
 
+	// bgHoldNotices tracks the DETACHED until_merged unsatisfiable page
+	// (#4762, run_dispatch_hold_until_merged.go): a committed notice row's
+	// page runs on a goroutine in this group under untilMergedPageBudget, never
+	// inline on a read or marker path. Shutdown drains it alongside
+	// bgBranchSweeps, bounded by the shutdown context.
+	bgHoldNotices sync.WaitGroup
+
 	// bgCampaignBoardSweeps tracks the DETACHED campaign_started board sweep
 	// (#5266): the pending -> running edge moves the campaign's still-queued
 	// items onto the board's Up Next column on a goroutine in this group under
@@ -1915,6 +1922,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		s.bgReportApply.Wait()
 		s.bgUpkeepInflight.Wait()
 		s.bgBranchSweeps.Wait()
+		s.bgHoldNotices.Wait()
 		s.bgCampaignBoardSweeps.Wait()
 		s.bgRefinementFiling.Wait()
 		s.bgSplitFiling.Wait()
@@ -1972,6 +1980,10 @@ func (s *Server) waitUpkeepInflight() { s.bgUpkeepInflight.Wait() }
 // (E68.67 / #3562) has finished — the deterministic sync point tests use to
 // assert on the run_branches_swept row. Production code never calls it.
 func (s *Server) waitBranchSweeps() { s.bgBranchSweeps.Wait() }
+
+// waitHoldNotices blocks until every detached until_merged unsatisfiable page
+// (#4762) has finished — the test sync point. Production code never calls it.
+func (s *Server) waitHoldNotices() { s.bgHoldNotices.Wait() }
 
 // waitCampaignBoardSweeps blocks until every detached campaign_started board
 // sweep (#5266) has finished — the deterministic sync point tests use to
