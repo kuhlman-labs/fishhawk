@@ -35,8 +35,11 @@ import (
 // The response echoes it as stranded_after_seconds.
 const watchStatusStrandedAfter = 10 * time.Minute
 
-// `unavailable` sources. The first three have no code on main yet and are
-// always listed with reason not_implemented (the remaining scope of #5712).
+// `unavailable` sources. repository_all_stop and merge_queue_wait_statistics
+// have no code on main yet and are always listed with reason not_implemented
+// (the remaining scope of #5712). dispatch_hold_until_merged is listed only
+// read_failed, when an until_merged target of a projected hold could not be
+// evaluated (#4762).
 const (
 	watchSourceRepositoryAllStop        = "repository_all_stop"
 	watchSourceDispatchHoldUntilMerged  = "dispatch_hold_until_merged"
@@ -87,15 +90,31 @@ func watchUnavailableFor(source string, err error) watchUnavailable {
 	return watchUnavailable{Source: source, Reason: watchReasonReadFailed}
 }
 
-// watchNotImplementedSources is the always-listed trio with no source on
-// main: repository all stops (#5710), until_merged holds (#4762) and the
-// ADR-150 D8 wait statistics (#5651).
+// watchNotImplementedSources is the always-listed pair with no source on
+// main: repository all stops (#5710) and the ADR-150 D8 wait statistics
+// (#5651). until_merged holds (#4762) are projected now (watchUntilMergedUnavailable).
 func watchNotImplementedSources() []watchUnavailable {
 	return []watchUnavailable{
 		{Source: watchSourceRepositoryAllStop, Reason: watchReasonNotImplemented},
-		{Source: watchSourceDispatchHoldUntilMerged, Reason: watchReasonNotImplemented},
 		{Source: watchSourceMergeQueueWaitStatistics, Reason: watchReasonNotImplemented},
 	}
+}
+
+// watchUntilMergedUnavailable names dispatch_hold_until_merged read_failed for
+// runID when hold (projectRunDispatchHold, which writes nothing) carries an
+// until_merged target whose evaluation failed (state unknown). The hold block
+// itself is kept: an unknown target fails toward held. nil otherwise.
+func watchUntilMergedUnavailable(runID uuid.UUID, hold *runDispatchHoldPayload) *watchUnavailable {
+	if hold == nil {
+		return nil
+	}
+	for _, t := range hold.UntilMerged {
+		if t.State == untilMergedStateUnknown {
+			return &watchUnavailable{Source: watchSourceDispatchHoldUntilMerged, Reason: watchReasonReadFailed, RunID: runID.String(),
+				Detail: "an until_merged target of the run's dispatch hold could not be evaluated; it reads as state unknown and the hold stays"}
+		}
+	}
+	return nil
 }
 
 // watchRowVisible is enforceAccount's ownership predicate (middleware.go): a

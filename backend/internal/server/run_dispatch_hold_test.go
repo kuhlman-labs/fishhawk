@@ -27,6 +27,13 @@ import (
 // every later one (the verb's post-act re-read). beforeAppend runs before
 // each verb append; appends are serialized so a concurrent append's Sequence
 // is its own.
+//
+// It implements audit.GuardedChainAppender (#4762): appendMu stands in for
+// the run-row lock, the guard reads the COMMITTED chain through the inner
+// fake (the tx-bound reader), and the one-shot beforeGuard hook fires for its
+// category AFTER the caller's pre-check and BEFORE the guard, so a competing
+// row can be injected into that window (waive_proposal_test's
+// guardedAuditWrapper shape).
 type holdAudit struct {
 	*auditFake
 	holdListErr       error
@@ -34,6 +41,84 @@ type holdAudit struct {
 	holdReads         int
 	beforeAppend      func()
 	appendMu          sync.Mutex
+
+	hookMu       sync.Mutex
+	hookCategory string
+	hook         func()
+	// guardCalls counts guard evaluations (a guard returning nil included).
+	guardCalls int
+}
+
+// untilMergedArmHook arms the one-shot pre-guard hook for category.
+func (h *holdAudit) untilMergedArmHook(category string, hook func()) {
+	h.hookMu.Lock()
+	defer h.hookMu.Unlock()
+	h.hookCategory, h.hook = category, hook
+}
+
+func (h *holdAudit) AppendChainedGuarded(ctx context.Context, p audit.ChainAppendParams, guard audit.AppendGuard) (*audit.Entry, error) {
+	if guard == nil {
+		return nil, audit.ErrNilAppendGuard
+	}
+	if h.beforeAppend != nil {
+		h.beforeAppend()
+	}
+	h.hookMu.Lock()
+	var hook func()
+	if h.hook != nil && h.hookCategory == p.Category {
+		hook, h.hook = h.hook, nil
+	}
+	h.hookMu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	h.appendMu.Lock()
+	defer h.appendMu.Unlock()
+	h.mu.Lock()
+	h.guardCalls++
+	h.mu.Unlock()
+	if err := guard(ctx, h.auditFake); err != nil {
+		return nil, err
+	}
+	e, err := h.auditFake.AppendChained(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	h.mu.Lock()
+	e.Sequence = int64(len(h.appended))
+	h.mu.Unlock()
+	return e, nil
+}
+
+// untilMergedSeedPayload appends one row with payload for runID BY
+// CONSTRUCTION, outside any guard, and returns its Sequence.
+func (h *holdAudit) untilMergedSeedPayload(t *testing.T, runID uuid.UUID, category string, payload any) int64 {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.auditFake.AppendChained(context.Background(), audit.ChainAppendParams{
+		RunID: runID, Timestamp: time.Now().UTC(), Category: category, Payload: raw,
+	}); err != nil {
+		t.Fatalf("seed %s: %v", category, err)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return int64(len(h.appended))
+}
+
+// untilMergedRowsOf returns runID's committed rows of category.
+func (h *holdAudit) untilMergedRowsOf(runID uuid.UUID, category string) []audit.ChainAppendParams {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []audit.ChainAppendParams
+	for _, p := range h.appended {
+		if p.RunID == runID && p.Category == category {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func newHoldAudit() *holdAudit { return &holdAudit{auditFake: &auditFake{stampSequence: true}} }
@@ -373,7 +458,9 @@ func TestRunDispatchHold_PostActReadFailureReportsUnavailable(t *testing.T) {
 	t.Run("set, hold re-read fails", func(t *testing.T) {
 		f := newRunHoldFixture(t)
 		r := f.rr.seedRun()
-		f.aud.holdListFailAfter = 2 // the own-state pre-check's two category reads
+		// The set's until_merged pre-evaluation and its own-state pre-check
+		// each read the two hold categories; the post-act re-read then fails.
+		f.aud.holdListFailAfter = 4
 		check(t, f, r.ID, `{"action":"set","reason":"hold"}`, 0, CategoryRunDispatchHoldSet)
 	})
 	t.Run("clear on a child, ancestor re-read fails", func(t *testing.T) {
@@ -386,17 +473,17 @@ func TestRunDispatchHold_PostActReadFailureReportsUnavailable(t *testing.T) {
 	})
 }
 
-// TestRunDispatchHold_ConcurrentSetsLatestRowDecides: two simultaneous sets
-// both pass the own-state pre-check before either appends (a barrier on the
-// append), so the chain gains a redundant second set row, the accepted
-// pre-check-then-append race. The hold stays active and the LATEST row
-// decides: the effective hold is the higher-sequence row, with its reason. A
-// later clear then releases it.
-func TestRunDispatchHold_ConcurrentSetsLatestRowDecides(t *testing.T) {
+// TestRunDispatchHold_ConcurrentSetsOneEpisode (E4, #4762; replaces the
+// pre-#4762 latest-row-decides race): 16 simultaneous sets all pass the
+// out-of-lock own-state pre-check (a barrier before the guarded append), and
+// the in-lock guard lets exactly one append. The chain holds ONE set row and
+// every other caller reads changed:false.
+func TestRunDispatchHold_ConcurrentSetsOneEpisode(t *testing.T) {
+	const n = 16
 	f := newRunHoldFixture(t)
 	r := f.rr.seedRun()
 	var arrived sync.WaitGroup
-	arrived.Add(2)
+	arrived.Add(n)
 	release := make(chan struct{})
 	go func() { arrived.Wait(); close(release) }()
 	f.aud.beforeAppend = func() {
@@ -407,7 +494,7 @@ func TestRunDispatchHold_ConcurrentSetsLatestRowDecides(t *testing.T) {
 		}
 	}
 	var wg sync.WaitGroup
-	got := make([]*httptest.ResponseRecorder, 2)
+	got := make([]*httptest.ResponseRecorder, n)
 	for i := range got {
 		wg.Add(1)
 		go func() {
@@ -417,28 +504,124 @@ func TestRunDispatchHold_ConcurrentSetsLatestRowDecides(t *testing.T) {
 	}
 	wg.Wait()
 	f.aud.beforeAppend = nil
+	changed := 0
 	for i, w := range got {
-		if w.Code != http.StatusOK || !decodeHoldResponse(t, w).Changed {
-			t.Fatalf("set %d = %d %s; want 200 changed:true (both passed the pre-check)", i, w.Code, w.Body.String())
+		if w.Code != http.StatusOK {
+			t.Fatalf("set %d = %d %s", i, w.Code, w.Body.String())
+		}
+		if decodeHoldResponse(t, w).Changed {
+			changed++
 		}
 	}
 	rows := f.aud.holdRows(r.ID)
-	if len(rows) != 2 || rows[0].Category != CategoryRunDispatchHoldSet || rows[1].Category != CategoryRunDispatchHoldSet {
-		t.Fatalf("chain = %+v; want two set rows", rows)
+	if len(rows) != 1 || changed != 1 {
+		t.Fatalf("chain = %d set rows, %d changed:true responses; want exactly one of each", len(rows), changed)
 	}
-	var latest runDispatchHoldAuditPayload
-	if err := json.Unmarshal(rows[1].Payload, &latest); err != nil {
-		t.Fatal(err)
+}
+
+// TestRunDispatchHold_ManualClearRacingReSetLeavesReSetHeld (E1): the clear
+// observes S1; the hook, firing before the clear's guard, appends a clear of
+// S1 and a new set S2. The guard refuses (S1 no longer active): 200
+// changed:false naming S2, S2 still held, and no extra cleared row.
+func TestRunDispatchHold_ManualClearRacingReSetLeavesReSetHeld(t *testing.T) {
+	f := newRunHoldFixture(t)
+	r := f.rr.seedRun()
+	s1 := f.aud.untilMergedSeedPayload(t, r.ID, CategoryRunDispatchHoldSet, runDispatchHoldAuditPayload{Action: "set", Reason: "S1", Actor: "github:seed"})
+	var s2 int64
+	f.aud.untilMergedArmHook(CategoryRunDispatchHoldCleared, func() {
+		f.aud.untilMergedSeedPayload(t, r.ID, CategoryRunDispatchHoldCleared, runDispatchHoldAuditPayload{Action: "clear", Reason: "racer", Actor: "github:racer", ClearsSetSequence: s1})
+		s2 = f.aud.untilMergedSeedPayload(t, r.ID, CategoryRunDispatchHoldSet, runDispatchHoldAuditPayload{Action: "set", Reason: "S2", Actor: "github:racer"})
+	})
+	w := f.postHold(t, r.ID.String(), `{"action":"clear","reason":"release S1"}`, holdOperator)
+	resp := decodeHoldResponse(t, w)
+	if w.Code != http.StatusOK || resp.Changed || resp.DispatchHold == nil || resp.DispatchHold.AuditSequence != s2 || resp.DispatchHold.Reason != "S2" {
+		t.Fatalf("racing clear = %d %+v / %+v; want changed:false naming S2 (seq %d)", w.Code, resp, resp.DispatchHold, s2)
 	}
-	hold, err := f.s.resolveRunDispatchHold(context.Background(), r)
-	if err != nil || hold == nil || hold.AuditSequence != 2 || hold.Reason != latest.Reason {
-		t.Fatalf("effective hold = %+v (%v); want active at sequence 2 with the latest row's reason %q", hold, err, latest.Reason)
+	if hold, err := f.s.resolveRunDispatchHold(context.Background(), r); err != nil || hold == nil || hold.AuditSequence != s2 {
+		t.Fatalf("after the race hold = %+v (%v); want S2 held", hold, err)
 	}
+	if n := len(f.aud.untilMergedRowsOf(r.ID, CategoryRunDispatchHoldCleared)); n != 1 {
+		t.Fatalf("cleared rows = %d, want only the racer's one", n)
+	}
+}
+
+// TestRunDispatchHold_ClearStampsObservedSetSequence (E2).
+func TestRunDispatchHold_ClearStampsObservedSetSequence(t *testing.T) {
+	f := newRunHoldFixture(t)
+	r := f.rr.seedRun()
+	f.aud.untilMergedSeedPayload(t, uuid.New(), CategoryRunDispatchHoldSet, runDispatchHoldAuditPayload{Action: "set"}) // offset sequences
+	s1 := f.aud.untilMergedSeedPayload(t, r.ID, CategoryRunDispatchHoldSet, runDispatchHoldAuditPayload{Action: "set", Reason: "S1"})
 	if w := f.postHold(t, r.ID.String(), `{"action":"clear","reason":"release"}`, holdOperator); w.Code != http.StatusOK || !decodeHoldResponse(t, w).Changed {
 		t.Fatalf("clear = %d %s", w.Code, w.Body.String())
 	}
-	if hold, err := f.s.resolveRunDispatchHold(context.Background(), r); err != nil || hold != nil {
-		t.Fatalf("after clear = %+v (%v); want not held", hold, err)
+	rows := f.aud.untilMergedRowsOf(r.ID, CategoryRunDispatchHoldCleared)
+	var p runDispatchHoldAuditPayload
+	if len(rows) != 1 || json.Unmarshal(rows[0].Payload, &p) != nil || p.ClearsSetSequence != s1 {
+		t.Fatalf("cleared rows = %+v (payload %+v); want one stamped clears_set_sequence %d", rows, p, s1)
+	}
+}
+
+// TestRunDispatchHold_LegacyClearRowsStillLatestWins (E3): a legacy cleared
+// row (no clears_set_sequence) after S ends S; one before S does not; a
+// stamped clear for an OLDER set never ends a newer one.
+func TestRunDispatchHold_LegacyClearRowsStillLatestWins(t *testing.T) {
+	legacyClear := runDispatchHoldAuditPayload{Action: "clear", Reason: "legacy"}
+	set := runDispatchHoldAuditPayload{Action: "set", Reason: "S"}
+	t.Run("legacy clear after S ends it", func(t *testing.T) {
+		f := newRunHoldFixture(t)
+		r := f.rr.seedRun()
+		f.aud.untilMergedSeedPayload(t, r.ID, CategoryRunDispatchHoldSet, set)
+		f.aud.untilMergedSeedPayload(t, r.ID, CategoryRunDispatchHoldCleared, legacyClear)
+		if hold, err := f.s.resolveRunDispatchHold(context.Background(), r); err != nil || hold != nil {
+			t.Fatalf("hold = %+v (%v); want not held", hold, err)
+		}
+	})
+	t.Run("legacy clear before S does not", func(t *testing.T) {
+		f := newRunHoldFixture(t)
+		r := f.rr.seedRun()
+		f.aud.untilMergedSeedPayload(t, r.ID, CategoryRunDispatchHoldCleared, legacyClear)
+		f.aud.untilMergedSeedPayload(t, r.ID, CategoryRunDispatchHoldSet, set)
+		if hold, err := f.s.resolveRunDispatchHold(context.Background(), r); err != nil || hold == nil {
+			t.Fatalf("hold = %+v (%v); want held", hold, err)
+		}
+	})
+	t.Run("stamped clear of an older set does not end a newer one", func(t *testing.T) {
+		f := newRunHoldFixture(t)
+		r := f.rr.seedRun()
+		s1 := f.aud.untilMergedSeedPayload(t, r.ID, CategoryRunDispatchHoldSet, set)
+		f.aud.untilMergedSeedPayload(t, r.ID, CategoryRunDispatchHoldCleared, legacyClear)
+		f.aud.untilMergedSeedPayload(t, r.ID, CategoryRunDispatchHoldSet, set)
+		f.aud.untilMergedSeedPayload(t, r.ID, CategoryRunDispatchHoldCleared, runDispatchHoldAuditPayload{Action: "clear", ClearsSetSequence: s1})
+		if hold, err := f.s.resolveRunDispatchHold(context.Background(), r); err != nil || hold == nil {
+			t.Fatalf("hold = %+v (%v); want the newer set held", hold, err)
+		}
+	})
+}
+
+// untilMergedNoGuardRepo hides audit.GuardedChainAppender: only the
+// Repository method set is promoted.
+type untilMergedNoGuardRepo struct{ audit.Repository }
+
+// TestRunDispatchHold_GuardedAppendUnavailableFailsClosed (E5): without the
+// atomic guarded append, set and clear answer 503 and append nothing.
+func TestRunDispatchHold_GuardedAppendUnavailableFailsClosed(t *testing.T) {
+	for _, body := range []string{`{"action":"set","reason":"hold"}`, `{"action":"clear","reason":"release"}`} {
+		f := newRunHoldFixture(t)
+		r := f.rr.seedRun()
+		if strings.Contains(body, "clear") {
+			f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, "held")
+		}
+		before := len(f.aud.holdRows(r.ID))
+		f.s = New(Config{Addr: "127.0.0.1:0", RunRepo: f.rr, AuditRepo: untilMergedNoGuardRepo{f.aud}})
+		w := f.postHold(t, r.ID.String(), body, holdOperator)
+		code, _ := decodeCampaignErrorDetails(t, w)
+		if w.Code != http.StatusServiceUnavailable || code != runDispatchHoldCodeUnavailable ||
+			!strings.Contains(decodeCampaignErrorMessage(t, w), "atomic guarded append") {
+			t.Fatalf("%s = %d %s; want 503 dispatch_hold_unavailable naming the missing append", body, w.Code, w.Body.String())
+		}
+		if n := len(f.aud.holdRows(r.ID)); n != before {
+			t.Fatalf("%s appended %d rows without the guarded capability", body, n-before)
+		}
 	}
 }
 
