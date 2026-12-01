@@ -109,9 +109,12 @@ SIGINT/SIGTERM lets the
 in-flight tick finish, then exits. `RunHostDispatcher` also reads the host
 declaration (`resolveHostDeclaration`, `hostcapacity.go`):
 `FISHHAWK_HOST_CAPACITY` and `FISHHAWK_HOST_IMPLEMENT_LIMIT`, each an integer
-in 1..64 with the same parse rules, each declared only when set (an unset
-capacity is never the default 3). An invalid value of either refuses the start
-before the state dir is created or locked.
+in 1..64 with the same parse rules, and `FISHHAWK_HOST_GROUP_LIMITS`
+(`resolveHostGroupLimits`, ADR-104 A4), a comma-separated `<name>=<n>` list
+parsed by `hostdispatcher.ParseHostGroupLimitList`. Each is declared only when
+set (an unset capacity is never the default 3). An invalid value of any of
+them, a set-but-empty one included, refuses the start before the state dir is
+created or locked.
 The scripts/dev wiring and its operator documentation are
 [E88.3 / #4527](https://github.com/kuhlman-labs/fishhawk/issues/4527).
 
@@ -391,9 +394,10 @@ subject and the account from the token, so the body names neither.
   server dropped those entries as off-grammar and reads their runs as `live`.
 - *Declaration and startup gate (ADR-104 Amendment A3 item 2,
   [#5616](https://github.com/kuhlman-labs/fishhawk/issues/5616)).* The snapshot
-  carries `host_capacity` and `host_implement_limit` from the resolved
-  declaration, each omitted when unset. A dispatcher that declares either
-  field publishes a heartbeat SYNCHRONOUSLY in its tick, after the ledger
+  carries `host_capacity`, `host_implement_limit` and (ADR-104 A4,
+  [#5662](https://github.com/kuhlman-labs/fishhawk/issues/5662))
+  `host_group_limits` from the resolved declaration, each omitted when unset.
+  A dispatcher that declares any of them publishes a heartbeat SYNCHRONOUSLY in its tick, after the ledger
   persist and before the candidate list, bounded by the 5s timeout and
   serialised with the publisher by `pubMu` (lock order: the tick's lock, then
   `pubMu`; the publisher never takes the tick's lock). Until one
@@ -402,13 +406,15 @@ subject and the account from the token, so the body names neither.
   until the host declaration is acknowledged" once. A retained acknowledgement
   is strict (`heartbeatRetainedDeclaration`): HTTP 200 exactly, a decodable
   body, a non-empty `host_label` echo, and an empty `dropped_declaration`. A
-  202, an empty object, a missing echo, a 400 from a pre-A5 server, a 5xx and a
+  202, an empty object, a missing echo, a 400 from a pre-A5 server (or from a
+  pre-A6 one to `host_group_limits`), a 5xx and a
   timeout all keep the gate closed. The gate (`declarationGateClosed`, the one
   reading of declaration-configured and not-acknowledged) latches open and
   never re-closes; later failures follow A5's freshness and fallback rules. An
   undeclared dispatcher is never gated. A 200 whose `dropped_declaration` is
   non-empty is logged once per distinct value, bounded by
-  `hostdispatcher.BoundText`. Because `run`'s first tick is immediate, the
+  `hostdispatcher.BoundText`, naming the variable to fix
+  (`droppedDeclarationInput`). Because `run`'s first tick is immediate, the
   first heartbeat, and its token-label check below, precede the first
   candidate pass.
 - *Token-label mismatch (ADR-094 Amendment A5).* The 200 echoes `host_label`,
