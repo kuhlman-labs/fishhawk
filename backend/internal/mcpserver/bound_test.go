@@ -1843,3 +1843,54 @@ func TestSkeletonRunStatus_RetainsHostDispatch(t *testing.T) {
 		}
 	}
 }
+
+// TestBound_HeadOfLineWireMaxRefusalConverges (#5683 r7, approval condition
+// 2): a merge_candidate_queue carrying a cap-sized merge_refusal (8 blockers
+// x 8 maximum-length 256-byte paths, one of them multi-line, and a 64-byte
+// issue_ref each) converges under every budget, and the diagnosis skeleton
+// itemises run.merge_candidate_queue as a stored field with the run-read and
+// gate-view pointers (bounded nested lists, not an oversized class).
+func TestBound_HeadOfLineWireMaxRefusalConverges(t *testing.T) {
+	runID := uuid.NewString()
+	in := maximalRunStatusOutput(runID)
+	mr := &mergeRefusal{RefusedCode: "overlapping_implement_in_flight", RefusedAt: time.Unix(0, 0).UTC(), BlockingCount: 11, UndeterminedCount: 3}
+	for i := 0; i < 8; i++ {
+		paths := make([]string, 8)
+		for j := range paths {
+			prefix := fmt.Sprintf("%d/%d/", i, j)
+			paths[j] = prefix + strings.Repeat("p", 256-len(prefix))
+		}
+		paths[7] = "multi/line.go\n" + strings.Repeat("q", 256-len("multi/line.go\n"))
+		mr.Blocking = append(mr.Blocking, mergeRefusalBlocker{RunID: uuid.NewString(), IssueRef: strings.Repeat("i", 64), StageID: uuid.NewString(), StageType: "implement", StageState: "running", Paths: paths, PathCount: 12})
+	}
+	if len(mr.Blocking[0].Paths[0]) != 256 || len(mr.Blocking[0].Paths[7]) != 256 {
+		t.Fatalf("fixture paths = %d/%d bytes, want maximum-length 256", len(mr.Blocking[0].Paths[0]), len(mr.Blocking[0].Paths[7]))
+	}
+	in.Run.MergeCandidateQueue = &runMergeCandidateQueue{State: "live", Phase: "passed", Repo: "o/r", BaseRef: "main", Note: "live", MergeRefusal: mr}
+	if n := len(mustMarshal(t, in.Run.MergeCandidateQueue)); n < 8*8*256 {
+		t.Fatalf("fixture block is %d bytes, want a cap-sized refusal", n)
+	}
+	for _, b := range []int{0, 1024, 6 * 1024, 16 * 1024, mcpResponseByteBudgetDefault} {
+		out, err := boundRunStatusOutput(in, runID, fixedBudget(b))
+		if err != nil {
+			t.Fatalf("budget %d: %v", b, err)
+		}
+		limit := max(b, minimalRunStatusMaxBytes)
+		if n := len(mustMarshal(t, out)); n > limit {
+			t.Fatalf("budget %d: bounded response = %d bytes, want <= %d", b, n, limit)
+		}
+	}
+	sk, _, err := skeletonRunStatus(in, runID, fixedBudget(1))
+	if err != nil {
+		t.Fatalf("skeleton: %v", err)
+	}
+	for _, f := range sk.Elisions.Fields {
+		if f.Field == "run.merge_candidate_queue" {
+			if f.Class != string(classStored) || !strings.Contains(f.Pointer, "/v0/runs/"+runID) {
+				t.Fatalf("skeleton entry = %+v, want stored with the run-read pointer", f)
+			}
+			return
+		}
+	}
+	t.Fatal("skeleton did not itemise run.merge_candidate_queue")
+}

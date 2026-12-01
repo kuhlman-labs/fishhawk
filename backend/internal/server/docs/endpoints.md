@@ -911,7 +911,14 @@ restores) reads `verify_settled`; `awaiting_scope_decision` reads
 `verify_slot`) or `verify_not_dispatched`. Any other pass state
 (`awaiting_input`, `awaiting_children`, the deployment waits) omits the phase
 (`phase_unavailable: true`, `run_stages` / `not_derived`), as does a failed
-slot or stage read. Applied to `entries[]` and `head_of_line`.
+slot or stage read. Applied to `entries[]` and `head_of_line`. The merge-queue
+read, run read and gate view derive the same phase with this function
+([merge-queue.md](merge-queue.md) § "Head-of-line wire projections"). They
+differ only where watch OMITS the phase and those surfaces KEEP the recorded
+`verifying`: (1) a stage, slot or store read error, or an unwired store; (2)
+any other non-terminal pass state (`awaiting_input`, `awaiting_children`, the
+deployment waits). (3) A consumed or absent trigger changes neither: both read
+the newest implement stage, not the trigger.
 
 **`unavailable`.** Sources: `repository_all_stop`,
 `dispatch_hold_until_merged`, `merge_queue_wait_statistics` (always
@@ -968,6 +975,10 @@ field (`[]` visits every element):
 - `merge_queue[].head_of_line.yield_detail`
 - `merge_queue[].ejections[].reason`
 - `merge_queue[].ejections[].forge_detail`
+- `merge_queue[].entries[].merge_refusal.blocking[].issue_ref`
+- `merge_queue[].entries[].merge_refusal.blocking[].paths[]`
+- `merge_queue[].head_of_line.merge_refusal.blocking[].issue_ref`
+- `merge_queue[].head_of_line.merge_refusal.blocking[].paths[]`
 
 `campaigns[].campaign.operator_agent` is OMITTED on the watch read
 (`composeCampaign` clears it): it is caller-written delegation JSON whose

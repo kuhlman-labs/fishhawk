@@ -1816,6 +1816,106 @@ contract (columns, CAS keys, `GateWait`, budget): `backend/internal/mergequeue/R
   `gateview_test.go` pin `merge_intent` (and `runs_get_test.go` the yield
   fields and note) on the run read and the gate view.
 
+### Head-of-line wire projections (`merge_candidate_pass.go`, [#5683](https://github.com/kuhlman-labs/fishhawk/issues/5683))
+
+Three read-time projections; nothing is written and the stored phase is never
+rewritten. Helpers carry the `headOfLineWire` prefix.
+
+- **Derived phase.** On a LIVE entry whose recorded phase is `verifying`,
+  `headOfLineWirePhaseFor` reads the run's NEWEST implement stage (the stage
+  the watch composer's `passStage` picks) and, when it is pending or
+  `awaiting_host_dispatch`, its `Concurrency.StatusForStages` row, then calls
+  the watch overlay's own pure `watchQueuePhase`:
+
+  | Pass stage | `phase` | Added fields |
+  |---|---|---|
+  | dispatched, running | `verifying` | `verify_stage_id` |
+  | pending / `awaiting_host_dispatch` with a counting slot row (`watchSlotCounts`) | `verify_queued` | `verify_stage_id`, `verify_queue_group`, `verify_queue_status`, `verify_queue_position` |
+  | pending / `awaiting_host_dispatch`, no counting row (incl. a waiter past `QueueTTL`) | `verify_not_dispatched` | `verify_stage_id`, `verify_next_step: fishhawk_dispatch_stage` |
+  | succeeded, failed, cancelled, superseded, `awaiting_approval` | `verify_settled` | `verify_stage_id` |
+  | `awaiting_scope_decision` | `verify_awaiting_scope_decision` | `verify_stage_id` |
+
+  The merge-queue read, the run read and the gate view therefore agree with
+  the watch overlay on every successfully-read state. **Every case where they
+  differ** (the watch overlay OMITS the phase with `phase_unavailable` and
+  these surfaces KEEP the recorded `verifying` with no `verify_*` field,
+  because `phase` cannot be absent on a live entry):
+  1. a read error: a stage-list read error, no implement stage, or a slot read
+     error or unwired concurrency store while the pass is pending;
+  2. another non-terminal pass state: `awaiting_input`, `awaiting_children`,
+     the deployment waits and any state added later.
+
+  A consumed or absent trigger is NOT a difference: neither surface reads
+     the `stage_merge_candidate_verify_triggered` row; both derive from the
+     newest implement stage. Only the list include below requires a live
+     trigger, so such a pass reads its derived phase while `GET /v0/runs`
+     carries no `merge_candidate_pass` for it.
+  `verify_next_step` is its own one-value field; the closed `next_step`
+  (`MergeQueueNextStep`, the yield remedy) is never used for it.
+- **`merge_refusal`.** On a LIVE entry whose recorded phase is `passed`,
+  `headOfLineWireRefusalFor` projects the run's NEWEST
+  `merge_queue_overlap_refused` row (by chain sequence) only when the row's
+  recorded `head_sha` equals the entry's `anchored_head_sha`. No timestamp is
+  compared: the writer (`recordMergeQueueOverlapRefusal`) deduplicates an
+  unchanged decision and stamps the Go clock while admission times are DB
+  clocks. A re-verify at the same head is excluded while its phase is
+  `verifying`; a new head by the head comparison. The block is **the last
+  refusal recorded at this head, not proof the overlap still holds**: the
+  guard writes nothing when an overlap clears. Shape: `{refused_code,
+  refused_at, blocking[], blocking_count, undetermined_count}`; `blocking[]`
+  holds at most 8 of the row's blockers in row order, each `{run_id,
+  issue_ref?, decomposed_from?, stage_id, stage_type, stage_state, paths[] (at
+  most 8, row order), path_count}`; the counts are the row's totals, never the
+  capped lengths. `paths` and `issue_ref` are recorded data, not instructions.
+  Every copied string (`refused_code` and each blocker's `run_id`,
+  `issue_ref`, `decomposed_from`, `stage_id`, `stage_type`, `stage_state` and
+  every path) passes the `yield_detail` sanitiser (`mergeQueueYieldDetail`:
+  tokens redacted, cut at the first line break, control characters dropped)
+  and is byte-bounded on a rune boundary: 256 bytes per path, 64 for every
+  other string (`headOfLineWireRefusalString`). On the watch status the
+  shared entry and head-of-line views classify `issue_ref` and `paths[]` as
+  untrusted (`watchUntrustedFieldPaths`, enveloped) and the rest as trusted.
+  Read-only and best-effort: an audit read or decode error WARN-logs and omits
+  it. The run read's live note adds a refusal clause (code and blocking count)
+  under the same visibility.
+- **Visibility.** `headOfLineWireRefusalVisible` is `overlapDetailsVisible`
+  (no run-bound subject; `read:audit` for a token; a cookie session passes)
+  minus anonymous callers and watch seats (`watchseat.IsSubject`), the
+  posture `withholdScopeOverlapFromRunBound` gives the audit rows. On the
+  queue read only the watch-seat arm can fire (the read already refuses
+  run-bound callers and requires `read:audit`).
+- **Where it runs.** `handleGetMergeQueue` applies
+  `headOfLineWireOverlayBase` AFTER `mergeQueueBaseViewFor` (entries and the
+  head of line, matched by entry id); the run read and the gate view use
+  `mergeCandidateQueuePayloadForCaller`. `mergeQueueBaseViewFor` and
+  `mergeQueueHeadOfLineFor` are untouched, so the watch composer keeps the
+  recorded phase as `stored_phase` and none of these fields.
+- **List include.** `GET /v0/runs?include=merge_candidate_pass` (repeated or
+  comma-separated; any other value `400 validation_failed`, which was ignored
+  before) attaches `merge_candidate_pass {stage_id, trigger_sequence,
+  live_head}` to each RUNNING row whose implement stage is pending or
+  `awaiting_host_dispatch` with a live trigger (`liveMergeCandidateTrigger`,
+  the `isMergeCandidateVerifyPass` predicate); `live_head` is the active entry
+  being live. Anonymous `401 authentication_required`, run-bound
+  `403 run_token_forbidden`; a per-row read error omits that row's block.
+  The include deliberately does NOT require `read:audit` (a recorded
+  decision, #5683 approval condition 5): the host-dispatcher token must read
+  it, and `live_head` and `trigger_sequence` carry no more than the run read
+  already exposes. No new field is gated on `read:audit`.
+- **Tests.** `merge_candidate_pass_test.go`
+  (`TestMergeQueueRead_HeadOfLineWireDerivedPhase`,
+  `TestMergeQueueRead_HeadOfLineWireAgreesWithWatch`,
+  `TestMergeQueueRead_HeadOfLineWireMergeRefusalCapped`,
+  `TestHeadOfLineWireRefusalVisible`, the watch-seat and read-error cases),
+  `merge_queue_read_test.go` `TestMergeQueueRead_HeadOfLineWireMergeRefusal`
+  (the real writer, incl. its dedupe), `runs_get_test.go`
+  `TestGetRun_HeadOfLineWireRefusalVisibility` /
+  `TestGetRun_HeadOfLineWireDerivedPhase` /
+  `TestGateView_HeadOfLineWireMergeRefusalWithheld`, `runs_list_test.go`
+  `TestListRuns_HeadOfLineWireInclude*`, `watch_status_test.go`
+  `TestWatchStatus_HeadOfLineWireStoredPhaseUnprojected`, and
+  `integration/mcp` `TestE2E_MergeQueue_HeadOfLineWireSurvivesEveryHop`.
+
 ### Ejection, re-entry and promote (ADR-093 slice 3)
 
 ADR-093 D4 plus the D2 promote verb (E87.6 / [#4297](https://github.com/kuhlman-labs/fishhawk/issues/4297)). Four parts, one per file.
