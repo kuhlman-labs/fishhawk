@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -603,5 +604,224 @@ func TestHostDispatcherHeartbeat_EchoesHostLabel(t *testing.T) {
 	}
 	if resp := hbDecl(t, w); resp.HostLabel == nil || *resp.HostLabel != "Bretts-MacBook-Pro" {
 		t.Errorf("host_label = %v, want Bretts-MacBook-Pro (%s)", resp.HostLabel, w.Body.String())
+	}
+}
+
+// host_group_limits ingest tests (#5661, ADR-094 Amendment A6 item 1).
+
+// hbGroupPost POSTs body as host-dispatcher/<hbGroupLabel> (untenanted)
+// through the real ingest handler of f, whose heartbeat repository is the
+// Postgres one, and returns the response plus the row read back through a
+// FRESH Postgres repository Get: the drop is committed state, so the test
+// reads the table, not the handler's error.
+const hbGroupLabel = "hg-host"
+
+func hbGroupPost(t *testing.T, f *hcdFixture, body string) (*httptest.ResponseRecorder, dispatcherheartbeat.Record, bool) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, hbPath, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req = req.WithContext(context.WithValue(req.Context(), ctxKeyIdentity, Identity{
+		Subject: hostdispatcher.SubjectPrefix + hbGroupLabel, TokenID: "tok-hg",
+		Scopes: []string{hostdispatcher.ScopeWriteRuns},
+	}))
+	w := httptest.NewRecorder()
+	f.srv.handleHostDispatcherHeartbeat(w, req)
+	rec, ok, err := dispatcherheartbeat.NewPostgresRepository(f.pool).Get(context.Background(), "", hbGroupLabel)
+	if err != nil {
+		t.Fatalf("read back the heartbeat row: %v", err)
+	}
+	return w, rec, ok
+}
+
+// hbGroupBody is a valid heartbeat body with raw `"key":value` members.
+func hbGroupBody(t *testing.T, members string) string {
+	t.Helper()
+	return hbWithRaw(t, members)
+}
+
+func hbManyGroups(n int, extra ...string) string {
+	parts := make([]string, 0, n+len(extra))
+	for i := range n {
+		parts = append(parts, fmt.Sprintf(`"g%02d":1`, i))
+	}
+	parts = append(parts, extra...)
+	return `{` + strings.Join(parts, ",") + `}`
+}
+
+// TestHeartbeat_HostGroupLimitsDropWholeDeclaration (A6 item 1, approval
+// condition F2) drives the REAL handler into the REAL Postgres heartbeat
+// table. Each row first stores a full valid declaration, then POSTs a body
+// carrying all three parts with one or more invalid; the 200 names the first
+// offender under the precedence host_capacity, host_implement_limit,
+// host_group_limits (16-entry cap on RAW keys, then the first offending key
+// in sorted order), and the row read back has ALL THREE parts nil, the
+// dropped field and its cause, and the liveness fields. A duplicate key is
+// seen by the ingest's token walk, which a map decode would collapse.
+// Counterfactuals (PR Notes): no duplicate detection in the walk stored
+// verify on "duplicate key alone", RED; no HostGroupLimits clearing in
+// DropDeclaration stored verify 2 on "invalid capacity drops the groups",
+// RED; no reserved check stored capacity on "reserved capacity", RED; no 16
+// cap stored 17 entries, RED; counting decoded keys stored 16 on "16 distinct
+// plus a duplicate", RED.
+func TestHeartbeat_HostGroupLimitsDropWholeDeclaration(t *testing.T) {
+	f := newHCD(t, 0, nil)
+	long64 := strings.Repeat("a", 64)
+	const a5 = `"host_capacity":4,"host_implement_limit":2,`
+	for _, c := range []struct {
+		name, members string
+		field         string
+		cause         hostdispatcher.DeclarationDropCause
+	}{
+		{"duplicate key alone", a5 + `"host_group_limits":{"verify":2,"verify":2}`, "host_group_limits.verify", hostdispatcher.DropCauseDuplicateKey},
+		{"duplicate key plus out-of-range host_capacity", `"host_capacity":65,"host_implement_limit":2,"host_group_limits":{"verify":2,"verify":3}`, "host_capacity", hostdispatcher.DropCauseOutOfRange},
+		{"duplicate key plus out-of-range host_implement_limit", `"host_capacity":4,"host_implement_limit":0,"host_group_limits":{"verify":2,"verify":3}`, "host_implement_limit", hostdispatcher.DropCauseOutOfRange},
+		{"bad key upper case", a5 + `"host_group_limits":{"Verify":2}`, "host_group_limits.Verify", hostdispatcher.DropCauseInvalidKey},
+		{"bad key with a space", a5 + `"host_group_limits":{"bad key":2}`, "host_group_limits", hostdispatcher.DropCauseInvalidKey},
+		{"bad key leading dash", a5 + `"host_group_limits":{"-x":2}`, "host_group_limits.-x", hostdispatcher.DropCauseInvalidKey},
+		{"bad key 64 bytes", a5 + `"host_group_limits":{"` + long64 + `":2}`, "host_group_limits." + long64, hostdispatcher.DropCauseInvalidKey},
+		{"reserved capacity", a5 + `"host_group_limits":{"capacity":4}`, "host_group_limits.capacity", hostdispatcher.DropCauseReservedKey},
+		{"reserved implement", a5 + `"host_group_limits":{"implement":2}`, "host_group_limits.implement", hostdispatcher.DropCauseReservedKey},
+		{"17th entry", a5 + `"host_group_limits":` + hbManyGroups(17), "host_group_limits", hostdispatcher.DropCauseTooManyEntries},
+		{"16 distinct plus a duplicate", a5 + `"host_group_limits":` + hbManyGroups(16, `"g00":1`), "host_group_limits", hostdispatcher.DropCauseTooManyEntries},
+		{"value 0", a5 + `"host_group_limits":{"verify":0}`, "host_group_limits.verify", hostdispatcher.DropCauseOutOfRange},
+		{"value 65", a5 + `"host_group_limits":{"verify":65}`, "host_group_limits.verify", hostdispatcher.DropCauseOutOfRange},
+		{"value overflows int", a5 + `"host_group_limits":{"verify":99999999999999999999}`, "host_group_limits.verify", hostdispatcher.DropCauseOutOfRange},
+		{"first sorted offender", a5 + `"host_group_limits":{"zz":0,"preview-target":2,"aa":65}`, "host_group_limits.aa", hostdispatcher.DropCauseOutOfRange},
+		{"invalid capacity drops the groups", `"host_capacity":0,"host_group_limits":{"verify":2}`, "host_capacity", hostdispatcher.DropCauseOutOfRange},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if w, rec, ok := hbGroupPost(t, f, hbGroupBody(t, a5+`"host_group_limits":{"verify":2}`)); w.Code != http.StatusOK || !ok ||
+				rec.Heartbeat.HostGroupLimits["verify"] != 2 || hbLimit(rec.Heartbeat.HostCapacity) != "4" {
+				t.Fatalf("seed POST = %d %s; stored %+v", w.Code, w.Body.String(), rec.Heartbeat)
+			}
+			w, rec, ok := hbGroupPost(t, f, hbGroupBody(t, c.members))
+			if w.Code != http.StatusOK || !ok {
+				t.Fatalf("POST = %d %s (row %v); want 200 (an invalid declaration keeps the heartbeat)", w.Code, w.Body.String(), ok)
+			}
+			if resp := hbDecl(t, w); resp.DroppedDeclaration == nil || *resp.DroppedDeclaration != c.field {
+				t.Errorf("dropped_declaration wrong, want %q (%s)", c.field, w.Body.String())
+			}
+			if rec.Heartbeat.HostCapacity != nil || rec.Heartbeat.HostImplementLimit != nil || rec.Heartbeat.HostGroupLimits != nil {
+				t.Errorf("stored declaration = %s/%s/%v, want all three parts nil",
+					hbLimit(rec.Heartbeat.HostCapacity), hbLimit(rec.Heartbeat.HostImplementLimit), rec.Heartbeat.HostGroupLimits)
+			}
+			if rec.DroppedDeclaration != c.field || rec.DroppedDeclarationCause != c.cause {
+				t.Errorf("stored dropped = (%q, %q), want (%q, %q)", rec.DroppedDeclaration, rec.DroppedDeclarationCause, c.field, c.cause)
+			}
+			if !rec.Heartbeat.Paused || rec.Heartbeat.IntervalSeconds != 30 || len(rec.Heartbeat.RunRefusals) != 1 {
+				t.Errorf("liveness fields not stored: %+v", rec.Heartbeat)
+			}
+		})
+	}
+}
+
+// TestHostDispatcherHeartbeat_StoresHostGroupLimits: a valid map is stored
+// beside the A5 fields with no dropped_declaration; JSON null and {} read
+// absent (200, no drop, no map stored); an omitted map removes an earlier
+// one. Postgres read-back.
+func TestHostDispatcherHeartbeat_StoresHostGroupLimits(t *testing.T) {
+	f := newHCD(t, 0, nil)
+	w, rec, _ := hbGroupPost(t, f, hbGroupBody(t, `"host_capacity":4,"host_group_limits":{"verify":2,"preview-target":3,"gpu":64}`))
+	if w.Code != http.StatusOK || hbDecl(t, w).DroppedDeclaration != nil {
+		t.Fatalf("POST = %d %s; want 200 without dropped_declaration", w.Code, w.Body.String())
+	}
+	if got := fmt.Sprint(rec.Heartbeat.HostGroupLimits); got != "map[gpu:64 preview-target:3 verify:2]" || hbLimit(rec.Heartbeat.HostCapacity) != "4" || rec.DroppedDeclaration != "" {
+		t.Errorf("stored %s / capacity %s / dropped %q", got, hbLimit(rec.Heartbeat.HostCapacity), rec.DroppedDeclaration)
+	}
+	for _, members := range []string{`"host_group_limits":null`, `"host_group_limits":{}`, `"host_capacity":4`} {
+		w, rec, _ := hbGroupPost(t, f, hbGroupBody(t, members))
+		if w.Code != http.StatusOK || hbDecl(t, w).DroppedDeclaration != nil {
+			t.Errorf("%s: POST = %d %s; want 200 without dropped_declaration", members, w.Code, w.Body.String())
+		}
+		if rec.Heartbeat.HostGroupLimits != nil || rec.DroppedDeclaration != "" {
+			t.Errorf("%s: stored host_group_limits %v dropped %q, want absent", members, rec.Heartbeat.HostGroupLimits, rec.DroppedDeclaration)
+		}
+	}
+}
+
+// TestHostDispatcherHeartbeat_HostGroupLimitsWrongTypeIs400 (A6 item 1: a
+// value of the wrong JSON type is structural): a non-object answers 400
+// field host_group_limits; a non-integer entry (JSON null included) answers
+// 400 field host_group_limits.<key>, bare when the key is not echo-safe; the
+// A5 fields' type errors are named first; nothing is stored. Counterfactual
+// (PR Notes): with the host_group_limits arm deleted from
+// wrongTypeDeclaration, the body stored as absent and answered 200, RED.
+func TestHostDispatcherHeartbeat_HostGroupLimitsWrongTypeIs400(t *testing.T) {
+	f, mem := newHBFixture(t)
+	tok := f.mint(hbE2EHost, hostdispatcher.Scopes()...)
+	for _, c := range []struct{ members, field string }{
+		{`"host_group_limits":"verify=2"`, "host_group_limits"},
+		{`"host_group_limits":[]`, "host_group_limits"},
+		{`"host_group_limits":[{"verify":2}]`, "host_group_limits"},
+		{`"host_group_limits":3`, "host_group_limits"},
+		{`"host_group_limits":true`, "host_group_limits"},
+		{`"host_group_limits":{"verify":"2"}`, "host_group_limits.verify"},
+		{`"host_group_limits":{"verify":2.0}`, "host_group_limits.verify"},
+		{`"host_group_limits":{"verify":2e0}`, "host_group_limits.verify"},
+		{`"host_group_limits":{"verify":true}`, "host_group_limits.verify"},
+		{`"host_group_limits":{"verify":null}`, "host_group_limits.verify"},
+		{`"host_group_limits":{"verify":{}}`, "host_group_limits.verify"},
+		{`"host_group_limits":{"verify":[2]}`, "host_group_limits.verify"},
+		{`"host_group_limits":{"preview-target":2,"verify":"x","aa":"y"}`, "host_group_limits.verify"},
+		{`"host_group_limits":{"bad key":"x"}`, "host_group_limits"},
+		{`"host_capacity":"4","host_group_limits":"x"`, "host_capacity"},
+		{`"host_implement_limit":true,"host_group_limits":{"verify":"x"}`, "host_implement_limit"},
+	} {
+		w := f.do(http.MethodPost, hbPath, tok, hbWithRaw(t, c.members))
+		if w.Code != http.StatusBadRequest || hdErrCode(t, w) != "validation_failed" || hbErrField(t, w) != c.field {
+			t.Errorf("%s: %d %s; want 400 validation_failed field %q", c.members, w.Code, w.Body.String(), c.field)
+		}
+	}
+	// An unknown key after host_group_limits is still caught: the literal
+	// records and never fails, so the decoder reaches it.
+	w := f.do(http.MethodPost, hbPath, tok, hbWithRaw(t, `"host_group_limits":{"verify":"x"},"host":"x"`))
+	if w.Code != http.StatusBadRequest || hbErrField(t, w) != "body" {
+		t.Errorf("wrong type + unknown key: %d %s; want 400 field body", w.Code, w.Body.String())
+	}
+	if n := len(mem.Records()); n != 0 {
+		t.Fatalf("records = %d, want 0 (a structural 400 stores nothing)", n)
+	}
+}
+
+// TestHostDispatcherHeartbeat_MemoryRepositoryCopiesHostGroupLimits (approval
+// condition F6): MemoryRepository deep-copies host_group_limits on Upsert and
+// Get, so neither the caller's map nor a read result aliases the stored row.
+// Counterfactual (PR Notes): without the Upsert clone, mutating the caller's
+// map changed the stored row, RED; without the Get clone, mutating a read
+// result changed the next read, RED.
+func TestHostDispatcherHeartbeat_MemoryRepositoryCopiesHostGroupLimits(t *testing.T) {
+	mem := dispatcherheartbeat.NewMemoryRepository()
+	ctx := context.Background()
+	in := map[string]int{"verify": 2}
+	if err := mem.Upsert(ctx, dispatcherheartbeat.Record{HostLabel: "h", Heartbeat: hostdispatcher.Heartbeat{HostGroupLimits: in}}); err != nil {
+		t.Fatal(err)
+	}
+	in["verify"] = 9
+	got, _, _ := mem.Get(ctx, "", "h")
+	if got.Heartbeat.HostGroupLimits["verify"] != 2 {
+		t.Fatalf("stored verify = %d after mutating the caller's map, want 2", got.Heartbeat.HostGroupLimits["verify"])
+	}
+	got.Heartbeat.HostGroupLimits["verify"] = 7
+	again, _, _ := mem.Get(ctx, "", "h")
+	if again.Heartbeat.HostGroupLimits["verify"] != 2 {
+		t.Errorf("stored verify = %d after mutating a Get result, want 2", again.Heartbeat.HostGroupLimits["verify"])
+	}
+}
+
+// TestHostDispatcherHeartbeat_EmptyHostGroupLimitsReadsAbsent (A6 item 1:
+// {} is the same as an absent field): the record handed to the store carries
+// a nil map, not an empty one. The MemoryRepository keeps what it is given,
+// so it sees the difference the Postgres payload's omitempty hides.
+// Counterfactual (PR Notes): heartbeat() cloning an empty map stored map[],
+// RED.
+func TestHostDispatcherHeartbeat_EmptyHostGroupLimitsReadsAbsent(t *testing.T) {
+	f, mem := newHBFixture(t)
+	tok := f.mint(hbE2EHost, hostdispatcher.Scopes()...)
+	w := f.do(http.MethodPost, hbPath, tok, hbWithRaw(t, `"host_group_limits":{}`))
+	if w.Code != http.StatusOK || hbDecl(t, w).DroppedDeclaration != nil {
+		t.Fatalf("POST = %d %s; want 200 without dropped_declaration", w.Code, w.Body.String())
+	}
+	if rec := hbOnlyRecord(t, mem); rec.Heartbeat.HostGroupLimits != nil {
+		t.Errorf("stored host_group_limits = %#v, want nil (absent)", rec.Heartbeat.HostGroupLimits)
 	}
 }

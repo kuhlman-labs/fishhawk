@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -389,16 +390,21 @@ func TestHostCapacityDeclaration_EarlierHoldersKeepHolding(t *testing.T) {
 // seeded BY CONSTRUCTION (bypassing ingest's drop rule): a stored
 // host_capacity or host_implement_limit outside 1..64 never sizes a group, a
 // fishhawkd default outside 1..64 is read as unset, a stale row is skipped,
-// and a nil heartbeat repository skips rung (a).
+// and a nil heartbeat repository skips rung (a). host_group_limits (ADR-094
+// A6): a stored or default entry with a reserved or invalid key or a value
+// outside 1..64 is dropped entry by entry, a fresh row's valid entries are
+// taken even without host_capacity, and a stale row contributes none.
 func TestResolveHostLimits_Guards(t *testing.T) {
 	runRow := &run.Run{ID: uuid.New()}
+	badGroups := map[string]int{"verify": 2, "capacity": 4, "implement": 2, "Verify": 2, "preview-target": 65, "zero": 0}
 	for _, tc := range []struct {
-		name       string
-		nilRepo    bool
-		rec        *hostdispatcher.Heartbeat
-		receivedAt time.Time
-		defaultCap int
-		want       hostLimits
+		name          string
+		nilRepo       bool
+		rec           *hostdispatcher.Heartbeat
+		receivedAt    time.Time
+		defaultCap    int
+		defaultGroups map[string]int
+		want          hostLimits
 	}{
 		{name: "nil repo, no default", nilRepo: true, want: hostLimits{capacity: 3, source: hostCapacitySourceDefault}},
 		{name: "nil repo, fishhawkd default", nilRepo: true, defaultCap: 5, want: hostLimits{capacity: 5, source: hostCapacitySourceFishhawkdDefault}},
@@ -415,9 +421,19 @@ func TestResolveHostLimits_Guards(t *testing.T) {
 			want: hostLimits{capacity: 2, source: hostCapacitySourceFishhawkdDefault}},
 		{name: "stale row", rec: &hostdispatcher.Heartbeat{IntervalSeconds: 30, HostCapacity: hcdIntp(7), HostImplementLimit: hcdIntp(2)}, receivedAt: hcdT0.Add(-2 * time.Minute), defaultCap: 2,
 			want: hostLimits{capacity: 2, source: hostCapacitySourceFishhawkdDefault}},
+		{name: "fresh group limits without capacity", rec: &hostdispatcher.Heartbeat{IntervalSeconds: 30, HostGroupLimits: map[string]int{"verify": 2, "preview-target": 3}}, receivedAt: hcdT0, defaultCap: 2,
+			want: hostLimits{capacity: 2, source: hostCapacitySourceFishhawkdDefault, declaredGroups: map[string]int{"verify": 2, "preview-target": 3}}},
+		{name: "stored group limits filtered", rec: &hostdispatcher.Heartbeat{IntervalSeconds: 30, HostCapacity: hcdIntp(5), HostGroupLimits: badGroups}, receivedAt: hcdT0,
+			want: hostLimits{capacity: 5, source: hostCapacitySourceDeclaration, declaredGroups: map[string]int{"verify": 2}}},
+		{name: "stored group limits all invalid", rec: &hostdispatcher.Heartbeat{IntervalSeconds: 30, HostGroupLimits: map[string]int{"capacity": 4, "verify": 65}}, receivedAt: hcdT0,
+			want: hostLimits{capacity: 3, source: hostCapacitySourceDefault}},
+		{name: "stale group limits", rec: &hostdispatcher.Heartbeat{IntervalSeconds: 30, HostGroupLimits: map[string]int{"verify": 2}}, receivedAt: hcdT0.Add(-2 * time.Minute), defaultGroups: map[string]int{"verify": 3},
+			want: hostLimits{capacity: 3, source: hostCapacitySourceDefault, defaultGroups: map[string]int{"verify": 3}}},
+		{name: "fishhawkd default groups filtered", nilRepo: true, defaultGroups: badGroups,
+			want: hostLimits{capacity: 3, source: hostCapacitySourceDefault, defaultGroups: map[string]int{"verify": 2}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := Config{Addr: "127.0.0.1:0", DefaultHostCapacity: tc.defaultCap}
+			cfg := Config{Addr: "127.0.0.1:0", DefaultHostCapacity: tc.defaultCap, DefaultHostGroupLimits: tc.defaultGroups}
 			if !tc.nilRepo {
 				mem := dispatcherheartbeat.NewMemoryRepository()
 				if tc.rec != nil {
@@ -429,11 +445,18 @@ func TestResolveHostLimits_Guards(t *testing.T) {
 			}
 			s := New(cfg)
 			s.nowFunc = func() time.Time { return hcdT0 }
-			if got := s.resolveHostLimits(context.Background(), runRow, "h1"); got != tc.want {
+			if got := s.resolveHostLimits(context.Background(), runRow, "h1"); !sameHostLimits(got, tc.want) {
 				t.Fatalf("resolveHostLimits = %+v, want %+v", got, tc.want)
 			}
 		})
 	}
+}
+
+// sameHostLimits compares two hostLimits field by field: the group maps make
+// the struct non-comparable. A nil and an empty map are equal.
+func sameHostLimits(got, want hostLimits) bool {
+	return got.capacity == want.capacity && got.source == want.source && got.implementLimit == want.implementLimit &&
+		maps.Equal(got.declaredGroups, want.declaredGroups) && maps.Equal(got.defaultGroups, want.defaultGroups)
 }
 
 // TestApplyHostImplementCeiling: no ceiling (0) leaves every limit alone; a

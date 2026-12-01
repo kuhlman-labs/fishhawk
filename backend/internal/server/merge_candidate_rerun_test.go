@@ -672,7 +672,7 @@ func TestRerunQueuedFixup_ConvertsInPlace(t *testing.T) {
 			ctx := context.Background()
 			runRow := sd.rr.getRuns[sd.runID]
 			wantBefore := []concurrency.GroupRequest{{Key: "local-implement:h1", Limit: 1}, {Key: "host:h1:capacity", Limit: concurrency.DefaultHostCapacity}}
-			if groups, _ := sd.s.resolveStageConcurrency(ctx, runRow, impl, "h1", concurrency.DefaultHostCapacity); !slices.Equal(groups, wantBefore) {
+			if groups, _ := sd.s.resolveStageConcurrency(ctx, runRow, impl, "h1", hostLimits{capacity: concurrency.DefaultHostCapacity}); !slices.Equal(groups, wantBefore) {
 				t.Fatalf("fixture: groups before = %+v, want %+v", groups, wantBefore)
 			}
 			before := chainLen(sd.au)
@@ -716,7 +716,7 @@ func TestRerunQueuedFixup_ConvertsInPlace(t *testing.T) {
 				t.Errorf("note = %q, want the in-place conversion named", resp.MergeCandidateVerifyNote)
 			}
 			wantAfter := []concurrency.GroupRequest{{Key: "local-verify:h1", Limit: 1}, {Key: "host:h1:capacity", Limit: concurrency.DefaultHostCapacity}}
-			if groups, _ := sd.s.resolveStageConcurrency(ctx, runRow, impl, "h1", concurrency.DefaultHostCapacity); !slices.Equal(groups, wantAfter) {
+			if groups, _ := sd.s.resolveStageConcurrency(ctx, runRow, impl, "h1", hostLimits{capacity: concurrency.DefaultHostCapacity}); !slices.Equal(groups, wantAfter) {
 				t.Errorf("groups after = %+v, want %+v", groups, wantAfter)
 			}
 		})

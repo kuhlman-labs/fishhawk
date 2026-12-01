@@ -190,7 +190,9 @@ a workflow-v2 stage "concurrency" block raises it with {limit: N}, and a
 dispatcher-declared host_implement_limit caps it, never raising it), and a
 merge-candidate VERIFY-ONLY pass (ADR-090/ADR-092 D3: a live
 stage_merge_candidate_verify_triggered row, no agent) holds local-verify:<host>
-(limit 1), never behind a queued full implement on that group; fix-ups and
+(its governing limit, ADR-094 A6: the dispatcher's declared host_group_limits
+verify entry, else fishhawkd's --default-host-group-limit, else 1), never
+behind a queued full implement on that group; fix-ups and
 conflict-resolution re-opens stay in local-implement. A declared concurrency
 block ADDS groups to these defaults. On capacity an earlier queued stage
 reserves a slot only while it is capacity-bound (every other group of its

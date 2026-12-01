@@ -60,7 +60,12 @@ amendment.
 A runner-executed job is admitted through the `local-verify:<host>` concurrency
 group (`concurrency.VerifyGroupKey`), never an implement slot, contending on the
 SAME advisory lock key as verify stages. It is admitted only when stage holders
-plus live job holders are below `concurrency.DefaultVerifyLimit`, no fresh
+plus live job holders are below the group's GOVERNING verify limit
+(`AdmitParams.VerifyLimit`, ADR-094 Amendment A6 item 3): the server resolves it
+for the caller's exact account and the job's host through the marker's ladder
+(the fresh heartbeat's `host_group_limits` `verify` entry, else fishhawkd's
+`--default-host-group-limit`, else 1), and 0 or a value outside
+1..`concurrency.MaxLimit` falls back to `concurrency.DefaultVerifyLimit`; no fresh
 verify-stage waiter exists (a job yields to merge-candidate passes, which may
 starve jobs under a stream of verifies — deliberate), and no older fresh queued
 job of the same group and account is ahead. A running job holds only while its
