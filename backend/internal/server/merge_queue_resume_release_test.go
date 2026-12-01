@@ -131,12 +131,29 @@ func (w *mqmWorld) mqrrRequirePhase(a *mcqRun, phase mergequeue.Phase) {
 	}
 }
 
-// mqrrRequireAdmitted asserts b was admitted after A yielded.
+// mqrrRequireAdmitted asserts b was admitted after A yielded and its
+// occupancy ended.
 func (w *mqmWorld) mqrrRequireAdmitted(b *mcqRun) {
 	w.t.Helper()
 	if e := w.storeEntry(b); e.State != mergequeue.StateLive && e.State != mergequeue.StateMerged {
 		w.t.Fatalf("B = %s, want admitted after A yielded", e.State)
 	}
+}
+
+// mqrrRequireAdmittedAfterEnd is the ADR-152 D2 hand-off (Amendment A2 item
+// 4): crash-left A's dispatch is uncertain (the fixture's 502), so its base
+// occupancy stands and B must still be HELD where the line used to pass it
+// on; A's occupancy then ends through a D2 End path (the PR-resolution
+// webhook's closed observation, never a direct row delete) and B is
+// admitted by the ender's pump.
+func (w *mqmWorld) mqrrRequireAdmittedAfterEnd(a, b *mcqRun) {
+	w.t.Helper()
+	if e := w.storeEntry(b); e.State != mergequeue.StateHeld {
+		w.t.Fatalf("B = %s, want held while A's uncertain base occupancy stands (ADR-152 D2)", e.State)
+	}
+	w.srv.endMergeBaseOccupancyOnPRResolved(context.Background(), a.id, false)
+	w.srv.bgMergeQueuePump.Wait()
+	w.mqrrRequireAdmitted(b)
 }
 
 // mqrrUnapprovedYield restarts over a crash-left, now-unapproved A: the
@@ -167,7 +184,7 @@ func mqrrUnapprovedYield(t *testing.T) (*mqmWorld, *mcqRun, *mcqRun) {
 	w.srv.PumpMergeCandidateQueues(context.Background())
 	w.requireYielded(a, mergeCandidateQueueReasonForgeApprovalAbsent, forgeApprovalNextApprovePR, mergeQueueYieldSiteMergeOnPass)
 	w.requireClaim(a, "")
-	w.mqrrRequireAdmitted(b)
+	w.mqrrRequireAdmittedAfterEnd(a, b)
 	if got := w.mqrCount("h1"); got != before {
 		t.Fatalf("pinned merges at h1 = %d, want %d (A never merged)", got, before)
 	}
@@ -198,7 +215,7 @@ func TestMergeQueueResumeRelease_RedChecksYield(t *testing.T) {
 	if n := w.mqmReleasedRows(a); n != 1 {
 		t.Fatalf("released rows = %d, want 1", n)
 	}
-	w.mqrrRequireAdmitted(b)
+	w.mqrrRequireAdmittedAfterEnd(a, b)
 }
 
 // A2 point 3, the other expiries: each reaches mergeOnPassPreYieldRefusal
@@ -267,7 +284,7 @@ func TestMergeQueueResumeRelease_OtherExpiriesYield(t *testing.T) {
 			w.srv.PumpMergeCandidateQueues(context.Background())
 			w.requireYielded(a, tc.reason, tc.next, mergeQueueYieldSiteMergeOnPass)
 			w.requireClaim(a, "")
-			w.mqrrRequireAdmitted(b)
+			w.mqrrRequireAdmittedAfterEnd(a, b)
 			if got := w.mqrCount("h1"); got != before {
 				t.Fatalf("pinned merges at h1 = %d, want %d", got, before)
 			}

@@ -625,6 +625,9 @@ func (s *Server) resumeMergeCandidateQueues(ctx context.Context) int {
 	if s.cfg.MergeQueue == nil {
 		return 0
 	}
+	// ADR-152 D2 (P2): the occupancy self-heal and the crash-left inline
+	// sweep run at boot too, before the bases are resumed.
+	s.healMergeBaseOccupancies(ctx)
 	bases, err := s.cfg.MergeQueue.ActiveBases(ctx)
 	if err != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,

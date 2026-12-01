@@ -2321,7 +2321,7 @@ func TestMergeQueueMergeOnPass_OrphanReleaseGuards(t *testing.T) {
 }
 
 // mqmReleaseErrQueue fails ReleaseMergeDispatch; mqmReclaimErrQueue fails
-// every ClaimMergeDispatch after the first.
+// every ClaimMergeDispatch or ClaimMergeDispatchAt after the first.
 type mqmReleaseErrQueue struct{ *mergequeue.PostgresStore }
 
 func (mqmReleaseErrQueue) ReleaseMergeDispatch(context.Context, mergequeue.DispatchClaim) error {
@@ -2338,6 +2338,16 @@ func (q mqmReclaimErrQueue) ClaimMergeDispatch(ctx context.Context, runID uuid.U
 		return mergequeue.DispatchClaim{}, errors.New("injected re-claim failure")
 	}
 	return q.PostgresStore.ClaimMergeDispatch(ctx, runID, path, head)
+}
+
+// ClaimMergeDispatchAt shares ClaimMergeDispatch's call count and injected
+// failure (R3): merge-on-pass reaches the base-bound claim through the
+// capability, so the re-claim after the release must fail here too.
+func (q mqmReclaimErrQueue) ClaimMergeDispatchAt(ctx context.Context, req mergequeue.ClaimRequest) (mergequeue.DispatchClaim, error) {
+	if q.calls.Add(1) > 1 {
+		return mergequeue.DispatchClaim{}, errors.New("injected re-claim failure")
+	}
+	return q.PostgresStore.ClaimMergeDispatchAt(ctx, req)
 }
 
 // TestMergeQueueMergeOnPass_OrphanReleaseFailsClosed: (a) the strict
