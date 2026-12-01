@@ -96,6 +96,17 @@ var watchTrustedStringPaths = map[string]string{
 	"runs[].stages[].concurrency.groups[].scope":  "closed enum",
 	"runs[].dispatch_hold.held_run_id":            "uuid",
 	"runs[].dispatch_hold.held_by":                "token subject",
+
+	// until_merged hold targets (#4762); ref and reason are inventoried.
+	"runs[].dispatch_hold.until_merged[].run_id":                                     "uuid validated at set (resolveUntilMergedTargets)",
+	"runs[].dispatch_hold.until_merged[].state":                                      "closed enum (untilMergedState*)",
+	"runs[].dispatch_hold.until_merged_unsatisfiable[].run_id":                       "uuid validated at set (resolveUntilMergedTargets)",
+	"runs[].dispatch_hold.until_merged_unsatisfiable[].state":                        "closed enum (untilMergedState*)",
+	"campaigns[].items[].awaiting.dispatch_hold.until_merged[].run_id":               "uuid validated at set (resolveUntilMergedTargets)",
+	"campaigns[].items[].awaiting.dispatch_hold.until_merged[].state":                "closed enum (untilMergedState*)",
+	"campaigns[].items[].awaiting.dispatch_hold.until_merged_unsatisfiable[].run_id": "uuid validated at set (resolveUntilMergedTargets)",
+	"campaigns[].items[].awaiting.dispatch_hold.until_merged_unsatisfiable[].state":  "closed enum (untilMergedState*)",
+
 	// Concurrency groups.
 	"concurrency_groups[].group": "group key from the spec or a validated host label",
 	"concurrency_groups[].scope": "closed enum",

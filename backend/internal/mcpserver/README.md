@@ -109,9 +109,12 @@ SIGINT/SIGTERM lets the
 in-flight tick finish, then exits. `RunHostDispatcher` also reads the host
 declaration (`resolveHostDeclaration`, `hostcapacity.go`):
 `FISHHAWK_HOST_CAPACITY` and `FISHHAWK_HOST_IMPLEMENT_LIMIT`, each an integer
-in 1..64 with the same parse rules, each declared only when set (an unset
-capacity is never the default 3). An invalid value of either refuses the start
-before the state dir is created or locked.
+in 1..64 with the same parse rules, and `FISHHAWK_HOST_GROUP_LIMITS`
+(`resolveHostGroupLimits`, ADR-104 A4), a comma-separated `<name>=<n>` list
+parsed by `hostdispatcher.ParseHostGroupLimitList`. Each is declared only when
+set (an unset capacity is never the default 3). An invalid value of any of
+them, a set-but-empty one included, refuses the start before the state dir is
+created or locked.
 The scripts/dev wiring and its operator documentation are
 [E88.3 / #4527](https://github.com/kuhlman-labs/fishhawk/issues/4527).
 
@@ -391,9 +394,10 @@ subject and the account from the token, so the body names neither.
   server dropped those entries as off-grammar and reads their runs as `live`.
 - *Declaration and startup gate (ADR-104 Amendment A3 item 2,
   [#5616](https://github.com/kuhlman-labs/fishhawk/issues/5616)).* The snapshot
-  carries `host_capacity` and `host_implement_limit` from the resolved
-  declaration, each omitted when unset. A dispatcher that declares either
-  field publishes a heartbeat SYNCHRONOUSLY in its tick, after the ledger
+  carries `host_capacity`, `host_implement_limit` and (ADR-104 A4,
+  [#5662](https://github.com/kuhlman-labs/fishhawk/issues/5662))
+  `host_group_limits` from the resolved declaration, each omitted when unset.
+  A dispatcher that declares any of them publishes a heartbeat SYNCHRONOUSLY in its tick, after the ledger
   persist and before the candidate list, bounded by the 5s timeout and
   serialised with the publisher by `pubMu` (lock order: the tick's lock, then
   `pubMu`; the publisher never takes the tick's lock). Until one
@@ -402,13 +406,15 @@ subject and the account from the token, so the body names neither.
   until the host declaration is acknowledged" once. A retained acknowledgement
   is strict (`heartbeatRetainedDeclaration`): HTTP 200 exactly, a decodable
   body, a non-empty `host_label` echo, and an empty `dropped_declaration`. A
-  202, an empty object, a missing echo, a 400 from a pre-A5 server, a 5xx and a
+  202, an empty object, a missing echo, a 400 from a pre-A5 server (or from a
+  pre-A6 one to `host_group_limits`), a 5xx and a
   timeout all keep the gate closed. The gate (`declarationGateClosed`, the one
   reading of declaration-configured and not-acknowledged) latches open and
   never re-closes; later failures follow A5's freshness and fallback rules. An
   undeclared dispatcher is never gated. A 200 whose `dropped_declaration` is
   non-empty is logged once per distinct value, bounded by
-  `hostdispatcher.BoundText`. Because `run`'s first tick is immediate, the
+  `hostdispatcher.BoundText`, naming the variable to fix
+  (`droppedDeclarationInput`). Because `run`'s first tick is immediate, the
   first heartbeat, and its token-label check below, precede the first
   candidate pass.
 - *Token-label mismatch (ADR-094 Amendment A5).* The 200 echoes `host_label`,
@@ -1689,13 +1695,14 @@ The #3969 queued arms: `TestSlotWaiter_PrepareReceivesAdmittingResponse` (prepar
 
 ### Holding a run's dispatches (`fishhawk_hold_dispatch`, [#5486](https://github.com/kuhlman-labs/fishhawk/issues/5486))
 
-`fishhawk_hold_dispatch` (`dispatch_hold.go`) wraps `POST /v0/runs/{run_id}/dispatch-hold` (route contract: `backend/internal/server/docs/dispatch.md` § "Operator per-run dispatch hold"). WHEN: a run's next dispatch, or a decomposed parent's next child wave, must wait for the operator — for example a dependent wave that must not spawn in the same tick its predecessor integrates. The backend records the hold on the run's own audit chain (`run_dispatch_hold_set` / `run_dispatch_hold_cleared`, latest row wins) and enforces it at the host-dispatch marker for the run and every `decomposed_from` / `parent_run_id` descendant (at most 8 hops), so it binds every spawner: the host dispatcher, a queued slot waiter, `fishhawk_run_children`, `fishhawk_drive_run`, `fishhawk_run_stage` and a hand `fishhawk_dispatch_stage`. It never stops an in-flight stage. The audited clear is the only override; there is no per-dispatch bypass. This also dequeues a queued slot waiter (#4826): the waiter stops on the plain 409 `run_dispatch_held`, and its stale queue row stops counting after the concurrency `QueueTTL`.
+`fishhawk_hold_dispatch` (`dispatch_hold.go`) wraps `POST /v0/runs/{run_id}/dispatch-hold` (route contract: `backend/internal/server/docs/dispatch.md` § "Operator per-run dispatch hold"). WHEN: a run's next dispatch, or a decomposed parent's next child wave, must wait for the operator — for example a dependent wave that must not spawn in the same tick its predecessor integrates. The backend records the hold on the run's own audit chain as an EPISODE (`run_dispatch_hold_set` / `run_dispatch_hold_cleared`; since [#4762](https://github.com/kuhlman-labs/fishhawk/issues/4762) a clear releases the episode it observed, never a newer one) and enforces it at the host-dispatch marker for the run and every `decomposed_from` / `parent_run_id` descendant (at most 8 hops), so it binds every spawner: the host dispatcher, a queued slot waiter, `fishhawk_run_children`, `fishhawk_drive_run`, `fishhawk_run_stage` and a hand `fishhawk_dispatch_stage`. It never stops an in-flight stage. The audited clear is the only override; there is no per-dispatch bypass. This also dequeues a queued slot waiter (#4826): the waiter stops on the plain 409 `run_dispatch_held`, and its stale queue row stops counting after the concurrency `QueueTTL`.
 
-- **Input.** `run_id` (UUID), `action` (`set`, the default, or `clear`) and `reason` (required; trimmed, at most 1000 bytes, recorded on the audit row). Each is checked BEFORE the HTTP hop (`validateHoldDispatchInput`).
-- **Output.** `{run_id, action, changed, dispatch_hold, dispatch_hold_unavailable, audit_sequence, next_step}`. `dispatch_hold` is the EFFECTIVE hold after the act (`RunDispatchHold`, a byte-matched mirror of the server's `runDispatchHoldPayload`), so a clear on a child that still inherits a parent's hold reports `inherited: true` and the parent's `held_run_id`, and `next_step` names the clear on that run. A set while held and a clear while the run carries no own hold are `changed: false` no-ops. `next_step` is built from ids, flags and sequences only: the reason is DATA, never rendered into it (`holdDispatchNextStep`).
-- **Refusals.** Every backend refusal is a tool error carrying the code and `details` plus a remedy hint (`holdDispatchRefusalHint`): `run_not_found`, `run_terminal` (set on a terminal run; clear is always allowed), `run_token_forbidden`, `insufficient_scope`, `validation_failed`, `dispatch_hold_failed` (nothing recorded) and `dispatch_hold_unavailable` (no run or audit store).
+- **Input.** `run_id` (UUID), `action` (`set`, the default, or `clear`), `reason` (required; trimmed, at most 1000 bytes, recorded on the audit row) and the optional `until_merged` release condition ([#4762](https://github.com/kuhlman-labs/fishhawk/issues/4762)). Each is checked BEFORE the HTTP hop (`validateHoldDispatchInput`): a present `until_merged` must ride on `set` and hold 1 to 10 run UUIDs or PR numbers (`#123` / `123`); a non-nil EMPTY list is refused, never treated as absent (`validateHoldDispatchUntilMerged`, mirroring the backend's `parseUntilMergedRefs`).
+- **`until_merged`.** The handler calls `SetRunDispatchHoldUntilMerged` (body `{action: set, reason, until_merged}`) only when the list is given; otherwise `SetRunDispatchHold` sends its unchanged `{action, reason}` body. The backend resolves each target at set time (a PR number to the newest run in the held run's repository carrying it), records the list on the set row and clears the hold itself (reason `until_merged_satisfied`, actor `system:dispatch-hold`) once every target has merge evidence; an already-merged target counts as satisfied. A target that can no longer merge (run cancelled or failed, PR closed without merge) leaves the hold set, is listed in `dispatch_hold.until_merged_unsatisfiable` and pages once (`dispatch_hold_until_merged_unsatisfiable`); the remedy is a manual clear or reviving the target. A set on an already-held run does NOT apply the condition. Route contract: `backend/internal/server/docs/dispatch.md` § "Operator per-run dispatch hold".
+- **Output.** `{run_id, action, changed, dispatch_hold, dispatch_hold_unavailable, audit_sequence, next_step}`. `dispatch_hold` is the EFFECTIVE hold after the act (`RunDispatchHold`, a byte-matched mirror of the server's `runDispatchHoldPayload`, with `until_merged` / `until_merged_unsatisfiable` as `RunDispatchHoldTarget` lists `{ref, run_id, pr_number?, state, reason?}` and `until_merged_satisfied`), so a clear on a child that still inherits a parent's hold reports `inherited: true` and the parent's `held_run_id`, and `next_step` names the clear on that run. A set while held and a clear while the run carries no own hold are `changed: false` no-ops; `next_step` says when a given `until_merged` was NOT applied (clear and re-set to change the release condition), and when a clear did not release a newer hold that landed in between (naming its audit sequence). `next_step` is built from ids, flags and sequences only: the reason is DATA, never rendered into it (`holdDispatchNextStep`).
+- **Refusals.** Every backend refusal is a tool error carrying the code and `details` plus a remedy hint (`holdDispatchRefusalHint`): `run_not_found`, `run_terminal` (set on a terminal run; clear is always allowed), `run_token_forbidden`, `insufficient_scope`, `validation_failed`, `until_merged_target_invalid` (422; `details.targets` names each refused ref with its reason and remedy; nothing recorded), `dispatch_hold_failed` (nothing recorded) and `dispatch_hold_unavailable` (no run or audit store, or no atomic guarded append).
 - **Auth.** `write:runs` (scope table `server/mcpscopes.go`, no `runBoundSubjectOK`). The backend refuses a run-bound agent token; a delegated operator-agent token is admitted, since a hold only stops or resumes host dispatch and grants no gate act. Any `write:runs` operator can clear a hold; the audit row records the actor.
-- **Read side.** `Run.DispatchHold` / `Run.DispatchHoldUnavailable` mirror `run.dispatch_hold` / `run.dispatch_hold_unavailable` on the single-run read (three states: held, not held, unknown); both are `tierNever` and retained by the diagnosis skeleton, like `host_dispatch`. The campaign status awaiting block's `dispatch_hold` (`campaignItemAwaiting.DispatchHold`) rides with the server's `human` / `dispatch_held` reason. Pinned by `TestHoldDispatch_ForwardsSetAndClear`, `TestHoldDispatch_ValidatesBeforeHTTP`, `TestHoldDispatch_RefusalHints`, `TestHoldDispatch_NextStepNeverEmbedsReason` and `TestRunMirror_DispatchHoldDecodes` (`dispatch_hold_test.go`).
+- **Read side.** `Run.DispatchHold` / `Run.DispatchHoldUnavailable` mirror `run.dispatch_hold` / `run.dispatch_hold_unavailable` on the single-run read (three states: held, not held, unknown); both are `tierNever` and retained by the diagnosis skeleton, like `host_dispatch`. The campaign status awaiting block's `dispatch_hold` (`campaignItemAwaiting.DispatchHold`) rides with the server's `human` / `dispatch_held` reason. Pinned by `TestHoldDispatch_ForwardsSetAndClear`, `TestHoldDispatch_ValidatesBeforeHTTP`, `TestHoldDispatch_UntilMergedValidatedBeforeHTTP`, `TestHoldDispatch_ForwardsUntilMerged`, `TestHoldDispatch_UntilMergedNextSteps`, `TestHoldDispatch_RefusalHints`, `TestHoldDispatch_NextStepNeverEmbedsReason`, `TestRunMirror_DispatchHoldDecodes` and the real-server `TestRunDispatchHold_RealServerUntilMergedAutoReleases` (`dispatch_hold_test.go`).
 
 ### Promoting a queued waiter (`fishhawk_promote_queued_stage`, [#4191](https://github.com/kuhlman-labs/fishhawk/issues/4191))
 

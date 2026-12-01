@@ -434,7 +434,7 @@ The v0 REST API exposes **197 operations** across the paths below, generated fro
 | `POST` | `/v0/stages/{stage_id}/fixup` | Route advisory implement-review concerns back to the agent |
 | `POST` | `/v0/runs/{run_id}/merge-queue/promote` | Promote a held merge-queue entry to the head of its base's line, or directly behind an entry it may never displace |
 | `POST` | `/v0/runs/{run_id}/merge-queue/withdraw` | Withdraw the merge intent of a yielded merge-queue entry |
-| `POST` | `/v0/runs/{run_id}/dispatch-hold` | Set or clear an operator dispatch hold on a run |
+| `POST` | `/v0/runs/{run_id}/dispatch-hold` | Set (optionally until named runs or PRs merge) or clear an operator dispatch hold on a run |
 | `POST` | `/v0/runs/{run_id}/split-filing/resume` | Resume a stopped split-proposal child filing |
 | `POST` | `/v0/stages/{stage_id}/concurrency/promote` | Promote a queued waiter to the front of its concurrency group |
 | `POST` | `/v0/concerns/{concern_id}/waive` | Waive an open review concern with an audited reason |

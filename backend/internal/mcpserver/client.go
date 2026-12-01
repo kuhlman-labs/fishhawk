@@ -5237,6 +5237,23 @@ type RunDispatchHold struct {
 	HeldBy        string    `json:"held_by" jsonschema:"the subject that set the hold"`
 	HeldAt        time.Time `json:"held_at" jsonschema:"when the hold was set"`
 	AuditSequence int64     `json:"audit_sequence" jsonschema:"the sequence of the run_dispatch_hold_set audit row on the held run's chain"`
+	// UntilMerged, UntilMergedUnsatisfiable and UntilMergedSatisfied mirror
+	// the until_merged release condition (#4762): present only on a hold set
+	// with until_merged, and emptied by the backend for a run-bound reader.
+	UntilMerged              []RunDispatchHoldTarget `json:"until_merged,omitempty" jsonschema:"the hold's until_merged release condition: each named target with its evaluated state (pending, merged, unsatisfiable or unknown). The backend clears the hold itself once every target merged"`
+	UntilMergedUnsatisfiable []RunDispatchHoldTarget `json:"until_merged_unsatisfiable,omitempty" jsonschema:"the targets that can no longer merge (reason run_cancelled, run_failed or pr_closed_without_merge): the hold stays set until a manual clear or the target is revived"`
+	UntilMergedSatisfied     bool                    `json:"until_merged_satisfied,omitempty" jsonschema:"true when every target merged but the release has not been recorded yet (a no-write read); the next write-capable read or merge observation clears the hold"`
+}
+
+// RunDispatchHoldTarget mirrors the backend's untilMergedTargetState
+// (backend/internal/server/run_dispatch_hold_until_merged.go, #4762): one
+// until_merged target of a dispatch hold. The json tags MUST byte-match.
+type RunDispatchHoldTarget struct {
+	Ref      string `json:"ref" jsonschema:"the target as the operator named it, normalised: a run UUID or #<PR number>"`
+	RunID    string `json:"run_id" jsonschema:"the Fishhawk run the target resolved to at set time"`
+	PRNumber int    `json:"pr_number,omitempty" jsonschema:"the PR number, when the target was named by PR"`
+	State    string `json:"state" jsonschema:"pending, merged, unsatisfiable, or unknown (the target could not be read; the hold stays)"`
+	Reason   string `json:"reason,omitempty" jsonschema:"why the target is unsatisfiable: run_cancelled, run_failed or pr_closed_without_merge"`
 }
 
 // runDispatchHoldResult mirrors the 200 body of POST
@@ -5268,6 +5285,29 @@ func (c *apiClient) SetRunDispatchHold(ctx context.Context, runID uuid.UUID, act
 		Action string `json:"action"`
 		Reason string `json:"reason"`
 	}{Action: action, Reason: reason})
+	if err != nil {
+		return nil, fmt.Errorf("marshal dispatch hold body: %w", err)
+	}
+	var res runDispatchHoldResult
+	if err := c.do(ctx, http.MethodPost, "/v0/runs/"+runID.String()+"/dispatch-hold", body, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// SetRunDispatchHoldUntilMerged calls POST /v0/runs/{run_id}/dispatch-hold
+// with body exactly {"action": "set", "reason", "until_merged"} (#4762): a
+// hold the backend releases itself once every named target (run UUIDs or PR
+// numbers in the held run's repository) merged. A separate method so
+// SetRunDispatchHold keeps its exact {action, reason} body. Beyond
+// SetRunDispatchHold's refusals it surfaces 422 until_merged_target_invalid
+// (details.targets [{ref, run_id?, reason, remedy}], nothing recorded).
+func (c *apiClient) SetRunDispatchHoldUntilMerged(ctx context.Context, runID uuid.UUID, reason string, untilMerged []string) (*runDispatchHoldResult, error) {
+	body, err := json.Marshal(struct {
+		Action      string   `json:"action"`
+		Reason      string   `json:"reason"`
+		UntilMerged []string `json:"until_merged"`
+	}{Action: "set", Reason: reason, UntilMerged: untilMerged})
 	if err != nil {
 		return nil, fmt.Errorf("marshal dispatch hold body: %w", err)
 	}
