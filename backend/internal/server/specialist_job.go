@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -500,6 +501,14 @@ func (s *Server) handleGetSpecialistJob(w http.ResponseWriter, r *http.Request) 
 // local-verify:<host> concurrency group. write:stages (or
 // attest:specialist-jobs). An attester's admission that moves the job to
 // running carries the job-scoped attestation key, once.
+//
+// The group's limit is its GOVERNING verify limit (ADR-094 Amendment A6 item
+// 3), resolved through readHostLimits for the CALLER's exact account (the
+// job's own account partition, since the store reads the job and its group
+// there) and the body's host: a fresh declaration's host_group_limits verify
+// entry, else fishhawkd's default, else concurrency.DefaultVerifyLimit. An
+// untenanted declaration never sizes a tenanted caller's group. A read error
+// WARN-logs and falls back as the marker does.
 func (s *Server) handleAdmitSpecialistJob(w http.ResponseWriter, r *http.Request) {
 	if !s.specialistJobsConfigured(w, r) {
 		return
@@ -533,9 +542,17 @@ func (s *Server) handleAdmitSpecialistJob(w http.ResponseWriter, r *http.Request
 		return
 	}
 	id := IdentityFrom(r.Context())
+	limits, read := s.readHostLimits(r.Context(), id.AccountID, in.Host)
+	if read.err != nil {
+		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
+			"specialist job admission: heartbeat declaration read failed; the verify limit falls back to the fishhawkd default",
+			slog.String("job_id", jobID.String()), slog.String("host", in.Host), slog.String("error", read.err.Error()))
+	}
+	verifyLimit, _ := limits.groupLimit(hostGroupNameVerify)
 	adm, err := s.cfg.SpecialistJobs.AdmitJob(r.Context(), specialistjob.AdmitParams{
 		AccountID: acct, JobID: jobID, Host: in.Host, Nonce: in.Nonce,
 		Actor: specialistJobActor(id), Attester: attesterFor(id),
+		VerifyLimit: verifyLimit,
 	})
 	if err != nil {
 		s.writeSpecialistJobStoreError(w, r, err)

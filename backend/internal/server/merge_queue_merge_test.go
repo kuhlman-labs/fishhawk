@@ -877,6 +877,25 @@ func TestMergeQueueMergeOnPass_OverlapRefusalHoldsUnmerged(t *testing.T) {
 	}
 }
 
+// TestMergeQueueMergeOnPass_OverlapHeldMergesAfterSettle (#4803): an overlap
+// hold keeps the entry and its merge intent, and the SAME request merges once
+// the overlapping implement settles.
+func TestMergeQueueMergeOnPass_OverlapHeldMergesAfterSettle(t *testing.T) {
+	w := newMQMWorld(t)
+	r, req := w.ready("ov", "h1", mcvUndelegatedSpecYAML)
+	other := w.seed("other", "o1", []byte(mcvUndelegatedSpecYAML))
+	w.setStage(other.impl.ID, run.StageStateRunning)
+	requireOutcome(t, w.decide(req), mergeOnPassHeld, mergeOnPassReasonOverlapRefused)
+	w.requireMerges(0)
+	if n := len(w.rows(r, CategoryMergeCandidateQueueSettled)); n != 0 {
+		t.Fatalf("merge_candidate_queue_settled rows while held = %d, want 0 (never dropped)", n)
+	}
+
+	w.setStage(other.impl.ID, run.StageStateSucceeded)
+	requireOutcome(t, w.decide(req), mergeOnPassMerged, mergeCandidateQueueReasonMergedByQueue)
+	w.requireMerges(1)
+}
+
 // TestRecordMergeQueueOverlapRefusal_NamesBlockersAndDedupes pins the
 // merge_queue_overlap_refused payload and its dedupe key (#5604): the row
 // names each blocking run with its stage, issue ref and shared paths, and the
