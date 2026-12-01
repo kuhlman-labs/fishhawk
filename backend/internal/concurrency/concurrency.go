@@ -9,9 +9,10 @@
 // multi-group FIFO rule, and its reservation formula counts only
 // capacity-bound earlier waiters: those every other group of whose set would
 // admit them now (ADR-094 A4).
-// Admission is FIFO except for a waiter an operator
-// PROMOTED (#4191), which is ordered just ahead of every other fresh waiter for
-// the rest of its queue episode. Holding is derived from stage state, so a
+// Admission is FIFO except for a PROMOTED waiter
+// (#4191; ADR-094 A7's PlaceBehindPromoted mode, promote_placement.go), which
+// is ordered ahead of every unpromoted fresh waiter for the rest of its queue
+// episode. Holding is derived from stage state, so a
 // settled, parked or crashed holder releases without a write here. README.md
 // is the contract.
 package concurrency
@@ -278,6 +279,9 @@ type PromoteRequest struct {
 	// appends the audit row through it, so a promotion never commits
 	// unaudited.
 	Record func(ctx context.Context, tx pgx.Tx, p Promotion) error
+	// Placement is the keying mode (promote_placement.go); the zero value,
+	// PlaceAheadOfAll, is the operator promote's.
+	Placement PromotePlacement
 }
 
 // Promotion is Promote's verdict. Its top-level GroupKey, Limit, positions

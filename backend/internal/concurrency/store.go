@@ -1035,6 +1035,9 @@ FROM stage_concurrency_slots WHERE stage_id = $1 FOR UPDATE`, req.StageID)
 			OldPosition: bg.OldPosition, NewPosition: bg.NewPosition, Holders: bg.Holders, Groups: pgs,
 		}
 	}
+	if req.Placement == PlaceBehindPromoted {
+		return s.promoteBehindPromotedTx(ctx, tx, req, groups, acct, enqueuedAt, pgs, position, result) // ADR-094 A7, promote_placement.go
+	}
 	if first {
 		return result(false), nil // already first in every group: write nothing, record nothing
 	}
