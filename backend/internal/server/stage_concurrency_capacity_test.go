@@ -434,7 +434,7 @@ func TestResolveStageConcurrency_DefaultSets(t *testing.T) {
 		if err != nil {
 			t.Fatalf("get run: %v", err)
 		}
-		got, err := f.srv.resolveStageConcurrency(ctx, runRow, st, "h1", capLimit)
+		got, err := f.srv.resolveStageConcurrency(ctx, runRow, st, "h1", hostLimits{capacity: capLimit})
 		if err != nil || !slices.Equal(got, wantSet) {
 			t.Errorf("%s: resolveStageConcurrency = %+v, %v; want %+v", name, got, err, wantSet)
 		}

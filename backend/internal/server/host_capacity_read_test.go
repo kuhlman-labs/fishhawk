@@ -49,6 +49,14 @@ func newHCR(t *testing.T, defaultCap int, repo dispatcherheartbeat.Repository) *
 // capacity and impl (0: absent) through the real ingest handler.
 func (f *hcrFixture) declare(label, account string, capacity, impl int) {
 	f.t.Helper()
+	f.declareGroups(label, account, capacity, impl, "")
+}
+
+// declareGroups is declare with groupsJSON (empty: absent) spliced in
+// verbatim as host_group_limits, so a test can send what a Go map cannot
+// hold (a duplicate key). It returns the 200 response.
+func (f *hcrFixture) declareGroups(label, account string, capacity, impl int, groupsJSON string) hostdispatcher.HeartbeatResponse {
+	f.t.Helper()
 	hb := hostdispatcher.Heartbeat{
 		IntervalSeconds: 30, StartedAt: f.now.Add(-time.Hour), LastTickAt: f.now,
 		SpawnsDay: f.now.Format("2006-01-02"), DailyCap: 3,
@@ -63,6 +71,9 @@ func (f *hcrFixture) declare(label, account string, capacity, impl int) {
 	if err != nil {
 		f.t.Fatal(err)
 	}
+	if groupsJSON != "" {
+		raw = append(append(raw[:len(raw)-1], `,"host_group_limits":`+groupsJSON...), '}')
+	}
 	req := httptest.NewRequest(http.MethodPost, "/v0/host-dispatchers/heartbeat", strings.NewReader(string(raw)))
 	req.Header.Set("Content-Type", "application/json")
 	req = req.WithContext(context.WithValue(req.Context(), ctxKeyIdentity, Identity{
@@ -74,6 +85,11 @@ func (f *hcrFixture) declare(label, account string, capacity, impl int) {
 	if w.Code != http.StatusOK {
 		f.t.Fatalf("heartbeat %s = %d, want 200:\n%s", label, w.Code, w.Body.String())
 	}
+	var resp hostdispatcher.HeartbeatResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		f.t.Fatal(err)
+	}
+	return resp
 }
 
 // callHostCapacity calls the read handler for host as id.
@@ -105,12 +121,45 @@ func (f *hcrFixture) read(id Identity, host string) (hostGoverningLimitsResponse
 	return body, raw
 }
 
+// onlyCapacityGroup returns groups[0], which must be the ONE kind=capacity
+// entry; every later entry must be kind=host_group (ADR-094 A6).
 func onlyCapacityGroup(t *testing.T, body hostGoverningLimitsResponse) hostGoverningGroup {
 	t.Helper()
-	if len(body.Groups) != 1 || body.Groups[0].Kind != hostGoverningGroupKindCapacity {
-		t.Fatalf("groups = %+v, want exactly one kind=capacity entry", body.Groups)
+	if len(body.Groups) == 0 || body.Groups[0].Kind != hostGoverningGroupKindCapacity {
+		t.Fatalf("groups = %+v, want a leading kind=capacity entry", body.Groups)
+	}
+	for _, g := range body.Groups[1:] {
+		if g.Kind != hostGoverningGroupKindHostGroup {
+			t.Fatalf("groups = %+v, want exactly one kind=capacity entry, then kind=host_group entries", body.Groups)
+		}
 	}
 	return body.Groups[0]
+}
+
+// hostGroupsOf is groups[]'s kind=host_group entries, in order.
+func hostGroupsOf(body hostGoverningLimitsResponse) []hostGoverningGroup {
+	var out []hostGoverningGroup
+	for _, g := range body.Groups {
+		if g.Kind == hostGoverningGroupKindHostGroup {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// wantHostGroups compares the kind=host_group entries exactly, in order.
+func wantHostGroups(t *testing.T, body hostGoverningLimitsResponse, want ...hostGoverningGroup) {
+	t.Helper()
+	got := hostGroupsOf(body)
+	if len(got) != len(want) {
+		t.Fatalf("host groups = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		want[i].Kind = hostGoverningGroupKindHostGroup
+		if got[i] != want[i] {
+			t.Errorf("host group %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
 }
 
 func readIdentityIn(account string) Identity {
@@ -186,7 +235,7 @@ func TestGetHostCapacity_DeclaredReadAnswer(t *testing.T) {
 	if body.DroppedDeclaration != hostdispatcher.DeclarationFieldHostImplementLimit {
 		t.Errorf("dropped_declaration = %q, want host_implement_limit", body.DroppedDeclaration)
 	}
-	for _, want := range []string{"host_implement_limit", "1..64", hcdT0.Format(time.RFC3339), "neither declared limit governs"} {
+	for _, want := range []string{"host_implement_limit", "was outside 1..64", hcdT0.Format(time.RFC3339), "(host_capacity, host_implement_limit and host_group_limits)", "no declared limit governs"} {
 		if !strings.Contains(body.DroppedDeclarationReason, want) {
 			t.Errorf("dropped_declaration_reason = %q, want it to contain %q", body.DroppedDeclarationReason, want)
 		}
@@ -423,7 +472,7 @@ func TestOpenAPI_HostCapacityReadDocumented(t *testing.T) {
 	}
 	for name, props := range map[string][]string{
 		"HostGoverningLimits": {"host_label", "groups", "host_implement_limit", "heartbeat", "last_heartbeat_at", "dropped_declaration", "dropped_declaration_reason"},
-		"HostGoverningGroup":  {"kind", "group", "limit", "source", "declaring_token_id"},
+		"HostGoverningGroup":  {"kind", "name", "group", "limit", "source", "declaring_token_id"},
 	} {
 		sch, ok := doc.Components.Schemas[name]
 		if !ok {
@@ -451,5 +500,160 @@ func TestHostGoverningLimitsBody_UnknownDroppedFieldOmitted(t *testing.T) {
 	read.rec.DroppedDeclaration = hostdispatcher.DeclarationFieldHostCapacity
 	if body := hostGoverningLimitsBody("h1", hostLimits{capacity: 3, source: hostCapacitySourceDefault}, read); body.DroppedDeclaration != hostdispatcher.DeclarationFieldHostCapacity {
 		t.Errorf("body = %+v, want dropped_declaration host_capacity", body)
+	}
+}
+
+// TestGetHostCapacity_HostGroupsBuiltinDefault (ADR-094 A6 item 5): with no
+// row and no fishhawkd default, verify and preview-target are still listed,
+// each at the built-in 1, source default, after the capacity entry.
+func TestGetHostCapacity_HostGroupsBuiltinDefault(t *testing.T) {
+	f := newHCR(t, 0, dispatcherheartbeat.NewMemoryRepository())
+	body, _ := f.read(gateViewReadIdentity(), "h1")
+	onlyCapacityGroup(t, body)
+	wantHostGroups(t, body,
+		hostGoverningGroup{Name: "verify", Group: "local-verify:h1", Limit: 1, Source: hostCapacitySourceDefault},
+		hostGoverningGroup{Name: "preview-target", Group: "host:h1:preview-target", Limit: 1, Source: hostCapacitySourceDefault},
+	)
+}
+
+// TestGetHostCapacity_HostGroupsFishhawkdDefault: fishhawkd's
+// --default-host-group-limit entries are rung (b), source
+// fishhawkd_default; a name only the default carries is listed after
+// verify and preview-target.
+func TestGetHostCapacity_HostGroupsFishhawkdDefault(t *testing.T) {
+	f := newHCR(t, 0, dispatcherheartbeat.NewMemoryRepository())
+	f.srv.cfg.DefaultHostGroupLimits = map[string]int{"verify": 2, "alpha": 3}
+	body, _ := f.read(gateViewReadIdentity(), "h1")
+	wantHostGroups(t, body,
+		hostGoverningGroup{Name: "verify", Group: "local-verify:h1", Limit: 2, Source: hostCapacitySourceFishhawkdDefault},
+		hostGoverningGroup{Name: "preview-target", Group: "host:h1:preview-target", Limit: 1, Source: hostCapacitySourceDefault},
+		hostGoverningGroup{Name: "alpha", Group: "host:h1:alpha", Limit: 3, Source: hostCapacitySourceFishhawkdDefault},
+	)
+}
+
+// TestGetHostCapacity_HostGroupsDeclaration: a fresh declaration is rung
+// (a), source declaration with the declaring token; names from the
+// declaration and the default are merged and sorted after verify and
+// preview-target. The same row read stale, or by another account, falls
+// back to the default and drops the declared-only name.
+func TestGetHostCapacity_HostGroupsDeclaration(t *testing.T) {
+	f := newHCR(t, 0, dispatcherheartbeat.NewMemoryRepository())
+	f.srv.cfg.DefaultHostGroupLimits = map[string]int{"verify": 2, "alpha": 3}
+	acct := uuid.NewString()
+	if resp := f.declareGroups("h1", acct, 0, 0, `{"zeta":5,"verify":4,"preview-target":2}`); resp.DroppedDeclaration != "" {
+		t.Fatalf("declaration dropped %q, want kept", resp.DroppedDeclaration)
+	}
+	body, _ := f.read(readIdentityIn(acct), "h1")
+	onlyCapacityGroup(t, body)
+	wantHostGroups(t, body,
+		hostGoverningGroup{Name: "verify", Group: "local-verify:h1", Limit: 4, Source: hostCapacitySourceDeclaration, DeclaringTokenID: "tok-hd-h1"},
+		hostGoverningGroup{Name: "preview-target", Group: "host:h1:preview-target", Limit: 2, Source: hostCapacitySourceDeclaration, DeclaringTokenID: "tok-hd-h1"},
+		hostGoverningGroup{Name: "alpha", Group: "host:h1:alpha", Limit: 3, Source: hostCapacitySourceFishhawkdDefault},
+		hostGoverningGroup{Name: "zeta", Group: "host:h1:zeta", Limit: 5, Source: hostCapacitySourceDeclaration, DeclaringTokenID: "tok-hd-h1"},
+	)
+	fallback := []hostGoverningGroup{
+		{Name: "verify", Group: "local-verify:h1", Limit: 2, Source: hostCapacitySourceFishhawkdDefault},
+		{Name: "preview-target", Group: "host:h1:preview-target", Limit: 1, Source: hostCapacitySourceDefault},
+		{Name: "alpha", Group: "host:h1:alpha", Limit: 3, Source: hostCapacitySourceFishhawkdDefault},
+	}
+	body, _ = f.read(readIdentityIn(uuid.NewString()), "h1")
+	wantHostGroups(t, body, append([]hostGoverningGroup(nil), fallback...)...)
+	f.now = hcdT0.Add(2 * time.Minute)
+	body, _ = f.read(readIdentityIn(acct), "h1")
+	if body.Heartbeat != hostGoverningHeartbeatStale {
+		t.Fatalf("heartbeat = %q, want stale", body.Heartbeat)
+	}
+	wantHostGroups(t, body, append([]hostGoverningGroup(nil), fallback...)...)
+}
+
+// TestGetHostCapacity_DroppedHostGroupLimits (approval condition F3): each
+// host_group_limits drop, declared through the REAL ingest handler, renders
+// the offending field and a reason stating the ACTUAL cause, naming all
+// three declaration parts; no declared limit governs afterwards.
+func TestGetHostCapacity_DroppedHostGroupLimits(t *testing.T) {
+	var many []string
+	for i := 0; i <= hostdispatcher.MaxHostGroupLimits; i++ {
+		many = append(many, fmt.Sprintf(`"g%02d":1`, i))
+	}
+	for _, tc := range []struct {
+		name      string
+		groups    string
+		wantField string
+		wantCause string
+	}{
+		{"reserved capacity", `{"capacity":4}`, "host_group_limits.capacity", "names a reserved key"},
+		{"invalid key echoed", `{"Verify":2}`, "host_group_limits.Verify", "has an invalid key"},
+		{"invalid key not echo-safe", `{"bad key":2}`, "host_group_limits", "has an invalid key"},
+		{"out of range", `{"verify":65}`, "host_group_limits.verify", "was outside 1..64"},
+		{"duplicate key", `{"verify":2,"verify":3}`, "host_group_limits.verify", "has a duplicate key"},
+		{"17 entries", "{" + strings.Join(many, ",") + "}", "host_group_limits", "held more than 16 entries"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHCR(t, 2, dispatcherheartbeat.NewMemoryRepository())
+			f.declareGroups("h1", "", 4, 2, `{"verify":3}`)
+			if resp := f.declareGroups("h1", "", 4, 2, tc.groups); resp.DroppedDeclaration != tc.wantField {
+				t.Fatalf("heartbeat dropped_declaration = %q, want %q", resp.DroppedDeclaration, tc.wantField)
+			}
+			body, raw := f.read(gateViewReadIdentity(), "h1")
+			if body.DroppedDeclaration != tc.wantField {
+				t.Errorf("dropped_declaration = %q, want %q", body.DroppedDeclaration, tc.wantField)
+			}
+			for _, want := range []string{tc.wantField + " in the last heartbeat", tc.wantCause, "(host_capacity, host_implement_limit and host_group_limits)", "no declared limit governs"} {
+				if !strings.Contains(body.DroppedDeclarationReason, want) {
+					t.Errorf("dropped_declaration_reason = %q, want it to contain %q", body.DroppedDeclarationReason, want)
+				}
+			}
+			if g := onlyCapacityGroup(t, body); g.Source != hostCapacitySourceFishhawkdDefault || g.Limit != 2 {
+				t.Errorf("capacity group = %+v, want fishhawkd_default 2 after the drop", g)
+			}
+			if _, ok := raw["host_implement_limit"]; ok {
+				t.Errorf("host_implement_limit present after the drop: %v", raw)
+			}
+			for _, g := range hostGroupsOf(body) {
+				if g.Source == hostCapacitySourceDeclaration {
+					t.Errorf("host group %+v still governs from the dropped declaration", g)
+				}
+			}
+		})
+	}
+}
+
+// TestHostGoverningLimitsBody_DroppedHostGroupLimitsRendering: a stored
+// dropped_declaration is re-validated with the ECHO-SAFE grammar (approval
+// condition F3), so host_group_limits.capacity and .Verify render in full;
+// an unsafe stored key renders bare host_group_limits; a row with no
+// recorded cause still gets a reason; an off-set cause is not trusted.
+func TestHostGoverningLimitsBody_DroppedHostGroupLimitsRendering(t *testing.T) {
+	limits := hostLimits{capacity: 3, source: hostCapacitySourceDefault}
+	for _, tc := range []struct {
+		name      string
+		field     string
+		cause     hostdispatcher.DeclarationDropCause
+		wantField string
+		wantIn    string
+		wantOut   string
+	}{
+		{"reserved renders in full", "host_group_limits.capacity", hostdispatcher.DropCauseReservedKey, "host_group_limits.capacity", "names a reserved key", ""},
+		{"upper-case renders in full", "host_group_limits.Verify", hostdispatcher.DropCauseInvalidKey, "host_group_limits.Verify", "has an invalid key", ""},
+		{"unsafe key renders bare", "host_group_limits.bad key\x07<script>", hostdispatcher.DropCauseInvalidKey, "host_group_limits", "has an invalid key", "<script>"},
+		{"no cause on an older row", "host_group_limits.verify", "", "host_group_limits.verify", "was invalid (a reserved, invalid or duplicate key", ""},
+		{"off-set cause not trusted", "host_group_limits.verify", "bogus\x07", "host_group_limits.verify", "was invalid (", "bogus"},
+		{"A5 field with no cause is out of range", "host_capacity", "", "host_capacity", "was outside 1..64", ""},
+		{"A5 field ignores a group cause", "host_implement_limit", hostdispatcher.DropCauseDuplicateKey, "host_implement_limit", "was outside 1..64", "duplicate"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			read := hostLimitsRead{configured: true, found: true, fresh: true,
+				rec: dispatcherheartbeat.Record{HostLabel: "h1", ReceivedAt: hcdT0, DroppedDeclaration: tc.field, DroppedDeclarationCause: tc.cause}}
+			body := hostGoverningLimitsBody("h1", limits, read)
+			if body.DroppedDeclaration != tc.wantField {
+				t.Errorf("dropped_declaration = %q, want %q", body.DroppedDeclaration, tc.wantField)
+			}
+			if !strings.Contains(body.DroppedDeclarationReason, tc.wantField+" in the last heartbeat") || !strings.Contains(body.DroppedDeclarationReason, tc.wantIn) {
+				t.Errorf("dropped_declaration_reason = %q, want %q and %q", body.DroppedDeclarationReason, tc.wantField, tc.wantIn)
+			}
+			if tc.wantOut != "" && strings.Contains(body.DroppedDeclarationReason, tc.wantOut) {
+				t.Errorf("dropped_declaration_reason = %q, carries %q", body.DroppedDeclarationReason, tc.wantOut)
+			}
+		})
 	}
 }
