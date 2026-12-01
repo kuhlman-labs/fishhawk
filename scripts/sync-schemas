@@ -66,6 +66,15 @@ for schema in "$REPO_ROOT"/docs/spec/*.schema.json; do
     operator-role*.schema.json)
       cp "$schema" "$REPO_ROOT/backend/internal/operatorrole/schemas/$base"
       ;;
+    watch-role*.schema.json)
+      # The officer-of-the-watch role spec (ADR-151, E116.10 / #5719) shares
+      # the operator role package's embed: backend/internal/operatorrole
+      # validates the shipped watch default against it at package init. Both
+      # its mirrors (this schema and the default copied below) stay inside
+      # the directories the _verify_schema_sync leg and the verdict-transfer
+      # declaration already cover, so no declaration change is needed.
+      cp "$schema" "$REPO_ROOT/backend/internal/operatorrole/schemas/$base"
+      ;;
     work-management-v*.schema.json)
       cp "$schema" "$REPO_ROOT/backend/internal/workmgmt/schemas/$base"
       # The CLI is a second CONSUMER of the canonical work-management schema
@@ -86,6 +95,11 @@ done
 # artifact synced like the schemas, not just an example.
 cp "$REPO_ROOT/docs/spec/operator-role-default.yaml" \
   "$REPO_ROOT/backend/internal/operatorrole/defaults/operator-role-default.yaml"
+
+# The shipped default watch role spec (ADR-151, E116.10 / #5719) is the
+# officer of the watch's product playbook, synced beside the operator's.
+cp "$REPO_ROOT/docs/spec/watch-role-default.yaml" \
+  "$REPO_ROOT/backend/internal/operatorrole/defaults/watch-role-default.yaml"
 
 # The shipped default work-management conventions (#1005) are likewise a
 # product artifact synced alongside the schema, not just an example.

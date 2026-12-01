@@ -10703,3 +10703,34 @@ func TestShipPullRequest_AcceptanceScenariosNotPushed_PG_DedupesReportKey(t *tes
 		t.Errorf("assert: new-attempt row attempt_sequence = %v, want the verdict's sequence %d", newest["attempt_sequence"], verdict.Sequence)
 	}
 }
+
+// TestPullRequestBody_Validate_AmendmentPark pins the #5412 amendment_park
+// shape: at least one UUID id, and the three park fields refused on every other
+// outcome. Counterfactual: drop either arm; the matching case reads nil.
+func TestPullRequestBody_Validate_AmendmentPark(t *testing.T) {
+	id := "33333333-3333-4333-8333-333333333333"
+	cases := []struct {
+		name    string
+		body    pullRequestBody
+		wantErr string
+	}{
+		{"ok", pullRequestBody{Outcome: "amendment_park", PendingAmendmentIDs: []string{id}}, ""},
+		{"no ids", pullRequestBody{Outcome: "amendment_park"}, "at least one amendment"},
+		{"non-uuid id", pullRequestBody{Outcome: "amendment_park", PendingAmendmentIDs: []string{"nope"}}, "not a UUID"},
+		{"ids on failed", pullRequestBody{Outcome: "failed", Category: "C", Reason: "x", PendingAmendmentIDs: []string{id}}, "only on an amendment_park"},
+		{"ref on failed", pullRequestBody{Outcome: "failed", Category: "C", Reason: "x", CheckpointRef: "refs/x"}, "only on an amendment_park"},
+		{"sha on success", pullRequestBody{PRNumber: 1, PRURL: "https://x", CheckpointSHA: "ab"}, "only on an amendment_park"},
+	}
+	for _, c := range cases {
+		err := c.body.validate()
+		if c.wantErr == "" {
+			if err != nil {
+				t.Errorf("%s: validate() = %v, want nil", c.name, err)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), c.wantErr) {
+			t.Errorf("%s: validate() = %v, want an error containing %q", c.name, err, c.wantErr)
+		}
+	}
+}

@@ -231,9 +231,68 @@ diverging worktrees with `GOFLAGS=-trimpath`, and skip with a printed reason
 when the pinned toolchain is absent. `FISHHAWK_LINT_CACHE_HERMETIC_ONLY=1`
 skips the R arms for local iteration only; `_verify_gate_harnesses` unsets it.
 
+### Phase timing lines (#5818)
+
+`scripts/test verify` and `scripts/test lint` print one stderr line as each
+phase ends, so a gate's wall time can be split into lint, harnesses,
+per-module tests and patch coverage:
+
+```
+scripts/test: phase lint ./backend 41s
+scripts/test: phase harness scripts/test-patch-coverage 12s
+scripts/test: phase test ./backend 380s
+scripts/test: phase patch-coverage 3s
+scripts/test: phase total 512s
+```
+
+- **Names.** `lint <module>` per lint module; `harness scripts/<h>` per gate
+  harness that runs (a skipped harness prints none); `test <module>` per
+  module of whichever test loop runs (plain, scoped or patch-coverage; a
+  module the scoped loop skips prints none); `patch-coverage` for
+  `_verify_patch_coverage`; and `total` once per `scripts/test verify`
+  invocation. `scripts/test lint` prints no total. N is whole elapsed seconds
+  from bash's `$SECONDS`: the helpers use only builtins, because the legs also
+  run under an empty PATH.
+- **Armed only by the dispatch.** Lines appear only on a `scripts/test verify`
+  or `scripts/test lint` invocation, never under lib-only sourcing.
+  `_phase_arm` (called only by the bottom dispatch) sets `PHASE_ARMED=1`;
+  `_phase_begin`, `_phase_end` and `_phase_at_exit` are no-ops without it. The
+  harnesses that source `scripts/test` and call `cmd_lint`, `cmd_test*` or
+  `cmd_verify` directly (`test-lint-cache`, `test-patch-coverage`,
+  `ci-test-leg`) therefore print nothing new. `--in-gate-image` arms nothing on
+  the host; the inner `scripts/test` in the container prints its own lines.
+- **Informational, not a contract.** The lines are stderr only and nothing
+  parses them: the runner's failure parser matches `--- FAIL:` / `FAIL` lines,
+  and the absorb attest is selected by its nonce. They never change stdout
+  (`>>>` headers, go test output) or the exit status.
+- **Failures.** A test loop prints each module's line inside the loop, before
+  the `N of M modules failed` summary. A failing lint module or harness still
+  aborts under `set -e`; the shared EXIT trap's LAST step, `_phase_at_exit`
+  (after the lock release and the container reap), prints the aborted phase
+  and then the total. On a red verify, the `phase total` line therefore
+  follows the summary.
+- **Reading the total.** The total starts at the dispatch, so it includes the
+  verify-lock wait and the trap's cleanup, like the runner's `exec_ms`. Total
+  minus the listed phases is the lock wait, the doc-line budget, schema sync,
+  the site, ADR, tripwire, pin, pipefail, agent-context and skill-fact legs,
+  the patch-coverage snapshot emit, and the cleanup. A harness that runs a
+  real `scripts/test lint` or `verify` as a child can surface that child's
+  lines between its `>>> scripts/<h>` header and its own `phase harness`
+  line. The outer invocation's total is the last `phase total` line.
+- **bash 3.2 exit status.** `/bin/bash` 3.2 exits 0 on a `set -u` (nounset)
+  abort whenever an EXIT trap is armed, and the trap sees `$?` = 0. `verify`
+  already armed one at the verify lock, and `lint` now arms one. The trap
+  records the exiting status first (`PHASE_EXIT_RC`). An armed invocation
+  that exits 0 before the dispatch calls `_phase_finish` exits 1 with a
+  one-line reason. `scripts/test` has no explicit `exit 0`; an armed path that
+  adds one must call `_phase_finish` first.
+
+Pinned by `scripts/test-verify-scope` p1–p12 (§ "Scoped verify + the
+per-repository verify lock", Testing).
+
 ### Leg registration: the base-delta global surface (ADR-096 D3 / [#4292](https://github.com/kuhlman-labs/fishhawk/issues/4292))
 
-`backend/internal/basedelta/verifylegs_test.go` parses this script's `cmd_verify` and `_verify_gate_harnesses` bodies and `scripts/sync-schemas`' destinations. Every code line there must be a registered leg call or an exact allow-listed plumbing line, each `_verify_*` leg's `$ROOT/scripts/<x>` calls must match its row, and every input a leg reads as data must be covered by the verdict-wide (G) or doc-check class of this repository's `verdict_transfer` declaration (ADR-124 / #4657) — `backend/internal/basedelta/testdata/fishhawk-verdict-transfer.yaml` until the operator's `.fishhawk/workflows.yaml` block lands, which the harness then reads; an inert class never covers an input. Adding a leg, a harness, an inline script call, a plumbing line or a sync mirror therefore fails verify until the table (and, for a new input, the declaration) is updated; the live declaration is operator-only, so a run flags that change rather than making it. Contract: `backend/internal/basedelta/README.md` § "Adding a verify leg".
+`backend/internal/basedelta/verifylegs_test.go` parses this script's `cmd_verify` and `_verify_gate_harnesses` bodies and `scripts/sync-schemas`' destinations. Every code line there must be a registered leg call or an exact allow-listed plumbing line, each `_verify_*` leg's `$ROOT/scripts/<x>` calls must match its row, and every input a leg reads as data must be covered by the verdict-wide (G) or doc-check class of this repository's `verdict_transfer` declaration (ADR-124 / #4657) — `backend/internal/basedelta/testdata/fishhawk-verdict-transfer.yaml` until the operator's `.fishhawk/workflows.yaml` block lands, which the harness then reads; an inert class never covers an input. Adding a leg, a harness, an inline script call, a plumbing line or a sync mirror therefore fails verify until the table (and, for a new input, the declaration) is updated; the live declaration is operator-only, so a run flags that change rather than making it. The phase timing calls (#5818) are plumbing: `_phase_begin patch-coverage` and `_phase_end` in `cmd_verify`, and `_phase_begin "harness scripts/$h"` and `_phase_end` in `_verify_gate_harnesses`. Contract: `backend/internal/basedelta/README.md` § "Adding a verify leg".
 
 ### Schema-sync drift check (`_verify_schema_sync`)
 
@@ -819,7 +878,9 @@ modules. Only `coverage` CLASSIFIES each failure as BUILD vs TEST, plus
 the verify loop in nonce mode (§ "Flake-absorption attest", #4229). In
 the full verify a failed patch-coverage loop exits BEFORE
 `_verify_patch_coverage` gates anything: the verdict is already red and
-the summary stays the last thing printed. In nonce mode the attest line
+the summary is the last verdict line printed. Under `scripts/test verify`
+only the informational `scripts/test: phase total <N>s` line follows it
+(§ "Phase timing lines (#5818)"). In nonce mode the attest line
 (which reads the surviving profiles) is printed just before it. The
 fail-closed paths are unchanged (`NO_MODULES_MSG` on an unavailable or
 empty module list, the scoped loop's ran-nothing refusal, the #2124
@@ -885,8 +946,9 @@ The contract, in loop order:
 - **The verdict** is a stderr summary — `scripts/test: 2 of 8 modules
   failed:` followed by one `  - ./backend (tests failed)` line per entry —
   then `exit 1`. It comes AFTER the coverage gate's own output so it is the
-  last thing a reader sees, and it names every failed module rather than
-  only the first. With no failures `cmd_coverage` returns the gate's status.
+  last thing a reader sees (`scripts/test coverage` arms no phase timing
+  lines, § "Phase timing lines (#5818)", so nothing follows it), and it names
+  every failed module rather than only the first. With no failures `cmd_coverage` returns the gate's status.
 
 Pinned by `scripts/test-patch-coverage`'s (k) block, which drives the REAL
 `cmd_coverage` inside a `set -euo pipefail` subshell (the pre-fix abort only
@@ -1488,9 +1550,23 @@ no Go toolchain) is wired into `_verify_gate_harnesses`, so a regression fails
   refusal case (`b1`, `b3g`, `b5e`, `b5f`, `b6`, `b14`) asserts exactly 73,
   and `a13`/`a13b` assert a red tree exits exactly 1, so the two stay
   distinguishable by exit code alone.
-- There is deliberately **no wall-clock assertion anywhere**. The issue's "under
-  10 minutes" outcome is established by measurement recorded in the #3315 PR
-  notes, not by a timing bound that would be a flake risk.
+- **p1–p12** pin the phase timing lines (#5818) against the real copied
+  `scripts/test`, stdout and stderr captured apart: the full verify's order
+  (lint per module < harnesses < test per module < patch-coverage < total),
+  format, stderr-only output, no duplicate phase, exactly one total, last
+  (p1); the plain loop (p2); a red test loop's module lines before the
+  summary and the total after it (p3); a lint abort (p4) and a harness abort
+  (p5) printed by the EXIT trap with exit 1 kept; the scoped loop over both
+  modules and a skipped module's silence (p6, p6b); real elapsed time (p7);
+  `--no-tests` (p8); standalone `scripts/test lint` with no total, failing
+  and green (p9, p9b); a `set -u` abort on `/bin/bash` still exiting 1 for
+  both `verify` and `lint` (p10); a closed stderr never aborting a print
+  (p11); and the unarmed helpers printing nothing (p12).
+- There is deliberately **no wall-clock UPPER bound anywhere**. The issue's
+  "under 10 minutes" outcome is established by measurement recorded in the
+  #3315 PR notes, not by a timing bound that would be a flake risk. p7 asserts
+  only a lower bound (N >= 1 after the go stub's real 2s sleep), which a slow
+  host can only satisfy more easily, so it cannot flake.
 
 `scripts/test-verify-scope --fixture <dir>` builds the standard fixture and exits,
 printing a manifest (`root=`, `script=`, `bin=`, `go_log=`, `lease_dir=`,

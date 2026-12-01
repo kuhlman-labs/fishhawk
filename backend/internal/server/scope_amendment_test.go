@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -2240,4 +2241,40 @@ func TestDecideScopeAmendment_SliceOwnership(t *testing.T) {
 			t.Fatalf("decide without RunRepo: status = %d, want 200:\n%s", w.Code, w.Body.String())
 		}
 	})
+}
+
+// TestDecideScopeAmendment_ResumeFailure_DecisionResponseUnchanged (#5412
+// (19)): a resume that fails (a repository without the decider capability)
+// leaves the stage parked and the 200 decision body BYTE-IDENTICAL to the
+// no-park case once the run, stage and amendment ids and the timestamps are
+// normalised (they differ between the two harnesses by construction).
+func TestDecideScopeAmendment_ResumeFailure_DecisionResponseUnchanged(t *testing.T) {
+	stamp := regexp.MustCompile(`"\d{4}-\d{2}-\d{2}T[0-9:.]+(Z|[+-]\d{2}:\d{2})"`)
+	norm := func(e *amendParkE2E, amendID uuid.UUID, w *httptest.ResponseRecorder) string {
+		return stamp.ReplaceAllString(strings.NewReplacer(
+			e.runID.String(), "<run>", e.stageID.String(), "<stage>", amendID.String(), "<amendment>",
+		).Replace(w.Body.String()), `"<ts>"`)
+	}
+
+	plain := amendParkE2ENew(t, amendParkE2EOpts{})
+	pa := plain.amendParkSeedPending(t, "backend/internal/server/extra.go")
+	wPlain := plain.amendParkDecide(t, pa.ID, "approve")
+
+	e := amendParkE2ENew(t, amendParkE2EOpts{wrapRun: func(r run.Repository) run.Repository {
+		real := r.(scopeCompletenessParker)
+		return &amendParkParker{Repository: r, park: real.ParkScopeCompletenessAndAppend}
+	}})
+	a := e.amendParkSeedPending(t, "backend/internal/server/extra.go")
+	e.amendParkParked(t, a.ID)
+	w := e.amendParkDecide(t, a.ID, "approve")
+
+	if w.Code != http.StatusOK || wPlain.Code != http.StatusOK {
+		t.Fatalf("status = %d (plain %d), want 200: %s", w.Code, wPlain.Code, w.Body.String())
+	}
+	if got, want := norm(e, a.ID, w), norm(plain, pa.ID, wPlain); got != want {
+		t.Errorf("decision body differs from the no-park case:\n got  %s\n want %s", got, want)
+	}
+	if st := e.amendParkStage(t); st.State != run.StageStateAwaitingScopeDecision {
+		t.Errorf("stage = %q, want awaiting_scope_decision (resume failed)", st.State)
+	}
 }
