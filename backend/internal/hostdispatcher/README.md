@@ -249,7 +249,8 @@ value rules (whitespace around entries ignored; an empty entry, a duplicate,
 reserved or invalid name, an invalid value or more than 16 entries is an
 error naming the entry). fishhawkd uses it for `--default-host-group-limit` /
 `FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS` (`backend/README.md`), and the
-dispatcher's `FISHHAWK_HOST_GROUP_LIMITS` declaration is to use it (#5662).
+dispatcher uses it for `FISHHAWK_HOST_GROUP_LIMITS`
+(`mcpserver.resolveHostGroupLimits`, #5662).
 
 The 200 also echoes `host_label`: the label the server stored the row under,
 which is the token subject's `host-dispatcher/<host>`, never a body value. A
@@ -267,16 +268,18 @@ naming the remedy: re-mint with
 `FISHHAWK_HOST_LABEL`. It is a warning, not a refusal; an older server that
 omits `host_label` is silent.
 
-**What the dispatcher sends (ADR-104 Amendment A3 item 2, #5616).**
-`fishhawk-mcp host-dispatch` declares `host_capacity` from
-`FISHHAWK_HOST_CAPACITY` and `host_implement_limit` from
-`FISHHAWK_HOST_IMPLEMENT_LIMIT`, each only when its variable is set (an unset
-capacity is never the default 3). A dispatcher that declares either field
+**What the dispatcher sends (ADR-104 Amendment A3 item 2, #5616; A4,
+#5662).** `fishhawk-mcp host-dispatch` declares `host_capacity` from
+`FISHHAWK_HOST_CAPACITY`, `host_implement_limit` from
+`FISHHAWK_HOST_IMPLEMENT_LIMIT` and `host_group_limits` from
+`FISHHAWK_HOST_GROUP_LIMITS`, each only when its variable is set (an unset
+capacity is never the default 3). A dispatcher that declares any of them
 treats the heartbeat as a startup prerequisite: it POSTs no marker until one
 acknowledgement RETAINED the declaration, which is HTTP 200 exactly, a
 decodable body, a non-empty `host_label` echo and an empty
 `dropped_declaration`. Any other 2xx, an empty object, a missing echo, a 400
-from a pre-A5 server (which refuses the declaration fields as unknown) or a
+from a pre-A5 server (which refuses the declaration fields as unknown, as a
+pre-A6 server does `host_group_limits`) or a
 5xx keeps it holding markers, with tick failure `declaration_unacknowledged`.
 After the first retained acknowledgement it no longer gates on the heartbeat;
 later failures follow the freshness and fallback rules below. A non-empty

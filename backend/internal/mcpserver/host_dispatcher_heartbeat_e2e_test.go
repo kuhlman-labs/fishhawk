@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -317,6 +318,71 @@ func TestHostDispatcherHeartbeatE2E_DeclarationGatesFirstMarker(t *testing.T) {
 		}
 		if st := h.stageOf(runID, runpkg.StageTypePlan); st.State != before {
 			t.Fatalf("(b) plan stage moved %s -> %s behind a dropped declaration; want it parked", before, st.State)
+		}
+		if st := hdMustStatus(t, h.loop.cfg.StateDir); st.LastTickFailure == nil || st.LastTickFailure.Code != hdRefuseDeclarationUnacked {
+			t.Fatalf("(b) last_tick_failure = %+v; want %s", st.LastTickFailure, hdRefuseDeclarationUnacked)
+		}
+	})
+}
+
+// TestHostDispatcherHeartbeatE2E_DeclaresHostGroupLimits (#5662, ADR-104 A4)
+// is cross-boundary: FISHHAWK_HOST_GROUP_LIMITS parsed by the production
+// resolveHostDeclaration, snapshotted by the REAL loop, POSTed over real HTTP
+// to the real fishhawkd handler and stored in Postgres. (a) verify=2 alone
+// lands in the row, opens the startup gate and spawns the parked plan. (b) A
+// reserved key sent past the client parse gets the server's real
+// dropped_declaration, so the gate stays closed.
+func TestHostDispatcherHeartbeatE2E_DeclaresHostGroupLimits(t *testing.T) {
+	newHarness := func(t *testing.T) (*adE2EHarness, *dispatcherheartbeat.PostgresRepository) {
+		t.Helper()
+		var repo *dispatcherheartbeat.PostgresRepository
+		h := newAdE2EHarnessWith(t, adE2EPlanSpecYAML, func(cfg *server.Config, pool *pgxpool.Pool) {
+			repo = dispatcherheartbeat.NewPostgresRepository(pool)
+			cfg.HostDispatcherHeartbeatRepo = repo
+		})
+		return h, repo
+	}
+	t.Run("group-limits-only declaration is stored and opens the gate", func(t *testing.T) {
+		h, repo := newHarness(t)
+		decl, err := resolveHostDeclaration(declEnv(map[string]string{hostGroupLimitsEnv: "verify=2"}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.loop.declaration = decl
+		h.driverTick()
+		runID := h.runID()
+		h.dispatcherTick()
+		rec, found, err := repo.Get(context.Background(), "", adE2EHeartbeatHost)
+		if err != nil || !found || !reflect.DeepEqual(rec.Heartbeat.HostGroupLimits, map[string]int{"verify": 2}) ||
+			rec.Heartbeat.HostCapacity != nil || rec.Heartbeat.HostImplementLimit != nil || rec.DroppedDeclaration != "" {
+			t.Fatalf("(a) stored row = %+v dropped %q found=%v err=%v; want host_group_limits {verify:2} alone", rec.Heartbeat, rec.DroppedDeclaration, found, err)
+		}
+		if !h.loop.declarationAcked.Load() {
+			t.Fatal("(a) the first tick's synchronous heartbeat did not acknowledge the declaration")
+		}
+		if got := spawnTypes(h.spawner.recorded()); strings.Join(got, ",") != "plan" {
+			t.Fatalf("(a) spawns after the first tick = %v; want the plan", got)
+		}
+		if st := h.stageOf(runID, runpkg.StageTypePlan); st.State != runpkg.StageStateAwaitingApproval {
+			t.Fatalf("(a) plan stage = %s; want awaiting_approval", st.State)
+		}
+	})
+	t.Run("dropped group limits keep the gate closed", func(t *testing.T) {
+		h, repo := newHarness(t)
+		h.loop.declaration = hostDeclaration{GroupLimits: map[string]int{hostdispatcher.HostGroupLimitKeyCapacity: 2}}
+		h.driverTick()
+		h.runID()
+		h.dispatcherTick()
+		want := hostdispatcher.HostGroupLimitField(hostdispatcher.HostGroupLimitKeyCapacity)
+		rec, found, err := repo.Get(context.Background(), "", adE2EHeartbeatHost)
+		if err != nil || !found || rec.DroppedDeclaration != want {
+			t.Fatalf("(b) stored row dropped=%q found=%v err=%v; want %s", rec.DroppedDeclaration, found, err, want)
+		}
+		if h.loop.declarationAcked.Load() {
+			t.Fatal("(b) a dropped declaration acknowledged the gate")
+		}
+		if n := len(h.spawner.recorded()); n != 0 {
+			t.Fatalf("(b) spawns = %d behind a dropped declaration; want 0", n)
 		}
 		if st := hdMustStatus(t, h.loop.cfg.StateDir); st.LastTickFailure == nil || st.LastTickFailure.Code != hdRefuseDeclarationUnacked {
 			t.Fatalf("(b) last_tick_failure = %+v; want %s", st.LastTickFailure, hdRefuseDeclarationUnacked)

@@ -325,7 +325,32 @@ func latestAuditEntry(entries []*audit.Entry) *audit.Entry {
 // (hostDispatcherHeartbeatLoaderForStatus; nil when unwired). It is called
 // for a READABLE caller only, after the dispatch hold, and only while the
 // block still reads host_dispatcher/host_dispatch.
+//
+// The item run's dispatch hold is read WRITE-CAPABLE (resolveRunDispatchHold,
+// which may commit a due until_merged auto-clear or notice, #4762) only for
+// a caller with campaignRefreshAccess (account owner + repository visible),
+// the gate campaignDispatchHoldForStatus applies to the campaign hotfix
+// hold's release. Any other caller reads the pure projection and drives no
+// write. The ADR-151 watch status uses campaignItemAwaitingProjected.
 func (s *Server) campaignItemAwaitingForStatus(ctx context.Context, c *campaign.Campaign, it *campaign.Item, readable bool, pending *campaignPendingAmendmentsPayload, loadHeartbeats hostDispatcherHeartbeatLoader) *campaignItemAwaitingPayload {
+	return s.campaignItemAwaiting(ctx, c, it, readable, pending, loadHeartbeats, func() bool {
+		ok, _ := s.campaignRefreshAccess(ctx, c)
+		return ok
+	})
+}
+
+// campaignItemAwaitingProjected is campaignItemAwaitingForStatus with the
+// item run's dispatch hold read through the PURE projection for every caller
+// (projectRunDispatchHold): the ADR-151 D3 watch status writes nothing.
+func (s *Server) campaignItemAwaitingProjected(ctx context.Context, c *campaign.Campaign, it *campaign.Item, readable bool, pending *campaignPendingAmendmentsPayload, loadHeartbeats hostDispatcherHeartbeatLoader) *campaignItemAwaitingPayload {
+	return s.campaignItemAwaiting(ctx, c, it, readable, pending, loadHeartbeats, func() bool { return false })
+}
+
+// campaignItemAwaiting is the shared body. writeHold is consulted only when
+// the dispatch hold is read (a readable caller, a running item with a live
+// run), so a status read pays no access lookup otherwise; true selects the
+// write-capable resolver.
+func (s *Server) campaignItemAwaiting(ctx context.Context, c *campaign.Campaign, it *campaign.Item, readable bool, pending *campaignPendingAmendmentsPayload, loadHeartbeats hostDispatcherHeartbeatLoader, writeHold func() bool) *campaignItemAwaitingPayload {
 	if s.cfg.RunRepo == nil || it.State != campaign.ItemStateRunning || it.RunID == nil {
 		return nil
 	}
@@ -352,7 +377,11 @@ func (s *Server) campaignItemAwaitingForStatus(ctx context.Context, c *campaign.
 	// read for a READABLE caller only, after the overlay. The walk reads the
 	// item run's own chain and its DecomposedFrom / ParentRunID ancestors'.
 	if readable {
-		hold, herr := s.resolveRunDispatchHold(ctx, r)
+		readHold := s.projectRunDispatchHold
+		if writeHold() {
+			readHold = s.resolveRunDispatchHold
+		}
+		hold, herr := readHold(ctx, r)
 		if herr != nil {
 			s.cfg.Logger.Warn("campaign status: dispatch hold read failed; awaiting decision unavailable",
 				"campaign_id", c.ID.String(), "run_id", runID.String(), "error", herr.Error())

@@ -2556,6 +2556,19 @@ func (s *Server) resolveRunForgeBaseURL(ctx context.Context, got *run.Run) strin
 	return s.cfg.GitLabBaseURL
 }
 
+// runDispatchHoldReadWrites reports whether GET /v0/runs/{id} may drive the
+// until_merged backstop's writes (#4762): an authenticated caller that is not
+// a run-bound agent token (whose read would otherwise write onto an
+// ancestor's chain) and whose account owns runRow, or runRow is untenanted
+// (enforceAccount's ownership predicate). Anyone else reads the pure
+// projection.
+func runDispatchHoldReadWrites(id Identity, runRow *run.Run) bool {
+	if id.IsAnonymous() || isRunBoundSubject(id.Subject) {
+		return false
+	}
+	return runRow.AccountID == "" || runRow.AccountID == id.AccountID
+}
+
 func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.RunRepo == nil {
 		s.writeError(w, r, http.StatusServiceUnavailable, "run_repo_unconfigured",
@@ -2647,15 +2660,32 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	// on another run's chain, and the run-bound audit categories are readable
 	// as same-run payload only (audit/categories.go). The held state,
 	// held_run_id, held_at and audit_sequence stay.
+	//
+	// until_merged (#4762): the read is the write-capable backstop
+	// (resolveRunDispatchHold commits a due auto-clear or unsatisfiable
+	// notice) only for runDispatchHoldReadWrites' caller; an anonymous, a
+	// run-bound or an other-account caller reads the pure projection and
+	// drives no write. A run-bound mcp:run: caller sees no until_merged
+	// detail on an OWN or inherited hold: the targets name other runs, the
+	// reason the run_dispatch_hold_set category is withheld from it whole
+	// (reads.go).
 	if !got.State.IsTerminal() {
-		hold, herr := s.resolveRunDispatchHold(r.Context(), got)
+		id := IdentityFrom(r.Context())
+		readHold := s.projectRunDispatchHold
+		if runDispatchHoldReadWrites(id, got) {
+			readHold = s.resolveRunDispatchHold
+		}
+		hold, herr := readHold(r.Context(), got)
 		if herr != nil {
 			s.cfg.Logger.Warn("dispatch hold read failed; reporting dispatch_hold_unavailable",
 				"run_id", runID.String(), "error", herr.Error())
 			resp.DispatchHoldUnavailable = true
 		} else {
-			if hold != nil && hold.Inherited && strings.HasPrefix(IdentityFrom(r.Context()).Subject, "mcp:run:") {
-				hold.Reason, hold.HeldBy = "", ""
+			if hold != nil && isRunBoundSubject(id.Subject) {
+				if hold.Inherited {
+					hold.Reason, hold.HeldBy = "", ""
+				}
+				hold.UntilMerged, hold.UntilMergedUnsatisfiable, hold.UntilMergedSatisfied = nil, nil, false
 			}
 			resp.DispatchHold = hold
 		}
