@@ -2078,8 +2078,161 @@ fi
 unset AGO_FULL AGO_PARTIAL AGO_SMALL AGO_NOMODE AGO_TESTFAIL AGO_BUILDFAIL AGO_OTHERFAIL
 
 # ---------------------------------------------------------------------------
+# (u) CI's patch gate, `scripts/ci-test-leg --patch-coverage` (#5827). Runs the
+#     real script out of a fixture repo that carries copies of ci-test-leg,
+#     test and check-coverage.py, so ROOT is the fixture. Asserts:
+#       - it fails CLOSED where local verify skips (no / unresolvable /
+#         unrelated base, Go changes with no profiles);
+#       - it credits per package: (j)'s sibling-only test, which passes
+#         locally, FAILS in CI (stricter, never looser);
+#       - an own-package test passes at 100%, and a non-Go change skips.
+# ---------------------------------------------------------------------------
+if ! command -v go >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+  echo "SKIP: (u) go or jq absent — CI patch-gate e2e not run"
+else
+  U="$tmproot/cigate"
+  rm -rf "$U"
+  mkdir -p "$U/scripts" "$U/svc/foo" "$U/svc/bar"
+  git init -q -b main "$U"
+  git -C "$U" config user.email test@example.com
+  git -C "$U" config user.name test
+  cp "$REPO_ROOT/scripts/ci-test-leg" "$REPO_ROOT/scripts/test" \
+    "$REPO_ROOT/scripts/check-coverage.py" "$U/scripts/"
+  # The module sits under check-coverage.py's default prefix, as CI's do.
+  printf 'module github.com/kuhlman-labs/fishhawk/svc\n\ngo 1.21\n' > "$U/svc/go.mod"
+  printf 'go 1.21\n\nuse ./svc\n' > "$U/go.work"
+  printf 'package foo\n' > "$U/svc/foo/foo.go"
+  printf 'package bar\n' > "$U/svc/bar/bar.go"
+  git -C "$U" add -A
+  git -C "$U" commit -q -m base
+  u_base="$(git -C "$U" rev-parse HEAD)"
+  git -C "$U" checkout -q -b feature
+  cat > "$U/svc/foo/foo.go" <<'EOF'
+package foo
+
+func Classify(n int) string {
+	if n < 0 {
+		return "neg"
+	}
+	if n == 0 {
+		return "zero"
+	}
+	return "pos"
+}
+EOF
+  cat > "$U/svc/bar/bar_test.go" <<'EOF'
+package bar
+
+import (
+	"testing"
+
+	"github.com/kuhlman-labs/fishhawk/svc/foo"
+)
+
+func TestClassify(t *testing.T) {
+	for in, want := range map[int]string{-1: "neg", 0: "zero", 1: "pos"} {
+		if got := foo.Classify(in); got != want {
+			t.Fatalf("Classify(%d) = %q, want %q", in, got, want)
+		}
+	}
+}
+EOF
+  git -C "$U" add -A
+  git -C "$U" commit -q -m feature
+
+  # u_profile <name>: a leg-style profile (per package, no -coverpkg).
+  u_profile() {
+    (cd "$U/svc" && GOFLAGS='' go test -covermode=atomic -coverprofile="$tmproot/$1" ./... >/dev/null 2>&1)
+  }
+  # u_gate <base> [profile...]: run CI's gate from the fixture; sets u_rc, u_out.
+  u_gate() {
+    u_out="$(cd "$U" && TMPDIR="$tmproot" GOFLAGS='' scripts/ci-test-leg --patch-coverage "$@" 2>&1)"
+    u_rc=$?
+  }
+
+  u_gate ""
+  if [ "$u_rc" -ne 0 ] && printf '%s' "$u_out" | grep_q 'no patch-coverage base SHA'; then
+    pass "(u1) an empty base fails closed"
+  else
+    fail "(u1) empty base (rc=$u_rc out='$u_out')"
+  fi
+
+  u_gate 0123456789abcdef0123456789abcdef01234567
+  if [ "$u_rc" -ne 0 ] && printf '%s' "$u_out" | grep_q 'does not resolve to a commit'; then
+    pass "(u2) an unresolvable base fails closed (local verify would skip)"
+  else
+    fail "(u2) unresolvable base (rc=$u_rc out='$u_out')"
+  fi
+
+  u_orphan="$(git -C "$U" commit-tree "$(git -C "$U" mktree </dev/null)" -m orphan)"
+  u_gate "$u_orphan"
+  if [ "$u_rc" -ne 0 ] && printf '%s' "$u_out" | grep_q 'no merge base'; then
+    pass "(u3) a base with no merge base fails closed"
+  else
+    fail "(u3) unrelated base (rc=$u_rc out='$u_out')"
+  fi
+
+  u_gate "$u_base"
+  if [ "$u_rc" -ne 0 ] && printf '%s' "$u_out" | grep_q 'no coverage profiles were given'; then
+    pass "(u4) Go changes with no profiles fail closed"
+  else
+    fail "(u4) no profiles (rc=$u_rc out='$u_out')"
+  fi
+
+  u_profile u-sibling.out
+  u_gate "$u_base" "$tmproot/u-sibling.out"
+  if [ "$u_rc" -ne 0 ] && printf '%s' "$u_out" | grep_q 'below diff threshold 85.0%' \
+     && printf '%s' "$u_out" | grep_q 'svc/foo/foo.go:4'; then
+    pass "(u5) per-package credit: a sibling-only test (passes locally, see (j)) fails CI at 0%"
+  else
+    fail "(u5) sibling-only coverage (rc=$u_rc out='$u_out')"
+  fi
+
+  cat > "$U/svc/foo/foo_test.go" <<'EOF'
+package foo
+
+import "testing"
+
+func TestClassify(t *testing.T) {
+	for in, want := range map[int]string{-1: "neg", 0: "zero", 1: "pos"} {
+		if got := Classify(in); got != want {
+			t.Fatalf("Classify(%d) = %q, want %q", in, got, want)
+		}
+	}
+}
+EOF
+  git -C "$U" add -A
+  git -C "$U" commit -q -m own-test
+  u_profile u-own.out
+  u_gate "$u_base" "$tmproot/u-own.out"
+  if [ "$u_rc" -eq 0 ] && printf '%s' "$u_out" | grep_q 'PATCH PASS' \
+     && printf '%s' "$u_out" | grep_q -E 'Patch coverage: ([0-9]+)/\1 = 100\.0%'; then
+    pass "(u6) an own-package test passes the CI gate at 100%"
+  else
+    fail "(u6) own-package coverage (rc=$u_rc out='$u_out')"
+  fi
+
+  git -C "$U" checkout -q -b docs-only "$u_base"
+  echo '# readme' > "$U/README.md"
+  git -C "$U" add -A
+  git -C "$U" commit -q -m docs
+  u_gate "$u_base"
+  if [ "$u_rc" -eq 0 ] && printf '%s' "$u_out" | grep_q 'no changed Go packages'; then
+    pass "(u7) a change with no Go package skips, as local verify does"
+  else
+    fail "(u7) non-Go change (rc=$u_rc out='$u_out')"
+  fi
+  unset -f u_profile u_gate
+fi
+
+# ---------------------------------------------------------------------------
 # (h) parse-clean.
 # ---------------------------------------------------------------------------
+if bash -n "$REPO_ROOT/scripts/ci-test-leg" 2>/dev/null; then
+  pass "(h) bash -n scripts/ci-test-leg parses clean"
+else
+  fail "(h) bash -n scripts/ci-test-leg reported a syntax error"
+fi
 if bash -n "$REPO_ROOT/scripts/test" 2>/dev/null; then
   pass "(h) bash -n scripts/test parses clean"
 else
