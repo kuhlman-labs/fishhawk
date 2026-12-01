@@ -1,0 +1,24 @@
+id: scenario:issue-5662/invalid-group-limits-refuse-dispatcher-start
+statement: 'fishhawk-mcp host-dispatch refuses to start, exiting non-zero with a stderr line prefixed ''fishhawk-mcp host-dispatch:'' that names FISHHAWK_HOST_GROUP_LIMITS, for each invalid value: a duplicate name, a reserved name (capacity, implement), an invalid group name, a value outside 1..64, or a missing ''=''. For those, the line also quotes the offending entry. For a set-but-empty value, the line names the variable and says it is set but empty, with no entry to quote. For more than 16 entries, the line names the variable, the entry count and the 16-entry bound.'
+verify_hint: 'CLI surface: run the built fishhawk-mcp binary''s host-dispatch subcommand with each invalid value; observe exit code 1, the stderr line naming FISHHAWK_HOST_GROUP_LIMITS and the entry text (e.g. "capacity=2"), and that the --state-dir path does not exist afterwards. The refusal happens before any network call, so no backend needs to be reachable.'
+steps: 'Built fishhawk-mcp from the sanctioned checkout (cd backend && go build -o /tmp/fh5662/bin/ ./cmd/fishhawk-mcp). For each value, ran env -i PATH=/usr/bin:/bin HOME=$HOME FISHHAWK_HOST_GROUP_LIMITS=<value> FISHHAWK_BACKEND_URL=http://127.0.0.1:1 FISHHAWK_API_TOKEN=dummy timeout 4 fishhawk-mcp host-dispatch --allowed-roots /tmp --state-dir /tmp/fh5662/c1/s<N> --runner-binary /bin/true --interval 1s. Recorded the exit code and stderr, and checked whether the state dir exists. Values tested: ''verify=2,verify=3''; ''capacity=2''; ''implement=1''; ''Verify=2''; ''-verify=2''; ''a.b/c=2''; ''verify=0''; ''verify=65''; ''verify=abc''; ''verify'' (no ''=''); '''' (set but empty); '' '' (whitespace only); and a 17-entry list g1=1..g17=1.'
+assertions:
+    expected: exit non-zero with a 'fishhawk-mcp host-dispatch:' stderr line naming FISHHAWK_HOST_GROUP_LIMITS. The line quotes the entry for duplicate, reserved, invalid-name, out-of-range and missing-'=' values, says set-but-empty for an empty value, and names the count and the 16 bound for more than 16 entries. No state dir is created.
+    observed_at_record: |-
+        Every case exited 1 at once, with no state dir created. Each stderr line starts 'fishhawk-mcp host-dispatch: host-dispatch refused to start: invalid host group limits: FISHHAWK_HOST_GROUP_LIMITS="<value>": ...'. The reasons by case:
+        - duplicate: 'entry "verify=3" duplicates an earlier "verify" entry'
+        - reserved names: 'entry "capacity=2" names the reserved group "capacity"', and the same form for implement=1
+        - invalid names: 'entry "Verify=2" has an invalid name; a name matches ^[a-z0-9][a-z0-9._-]{0,62}$', and the same for -verify=2 and a.b/c=2
+        - values: 'entry "verify=0" has an invalid value; it must be an integer in 1..64', and the same for 65 and abc
+        - missing '=': 'entry "verify" is not <name>=<n>'
+        - empty: 'FISHHAWK_HOST_GROUP_LIMITS="" is set but empty (unset it to declare no host group limits)', with no entry quoted
+        - whitespace only: 'FISHHAWK_HOST_GROUP_LIMITS=" " is set but empty'
+        - 17 entries: 'holds 17 entries; at most 16 are allowed'
+        Sanity case: my first attempt at an invalid name, 'bad_name=2', was accepted. That is correct, because '_' is in the documented name class [a-z0-9._-].
+    repro_handle: env -i PATH=/usr/bin:/bin HOME=$HOME FISHHAWK_HOST_GROUP_LIMITS=capacity=2 FISHHAWK_BACKEND_URL=http://127.0.0.1:1 FISHHAWK_API_TOKEN=dummy fishhawk-mcp host-dispatch --allowed-roots /tmp --state-dir $(mktemp -u) --runner-binary /bin/true --interval 1s; echo $?
+origin:
+    issue: 5662
+    pr: 5854
+    run_id: 7aafff3c-60ca-48e0-97f7-bef491eee200
+    head_sha: ec41ec8b2f3da236d7b0878a37e16f242e90f6ee
+    recorded_at: 2026-12-01T03:41:39Z
