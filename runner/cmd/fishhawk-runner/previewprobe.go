@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,16 +26,32 @@ import (
  * orchestrating fishhawkd running current main). Before the acceptance
  * agent spawns, the runner:
  *
- *   provision — when FISHHAWK_ACCEPTANCE_PREVIEW_CMD is set, runs it via
- *               `sh -c` in the operator's dispatch working_dir (falling back
- *               to the runner cwd when none was dispatched) with
+ *   resolve   — picks the provisioner (ADR-086 decision 4 / #3796). The
+ *               acceptance stage's declared target.provisioner, served on
+ *               the prompt as acceptance_provisioner, NAMES an
+ *               operator-registered provisioner this runner resolves from
+ *               its own env: FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD /
+ *               _TEARDOWN_CMD / _TIMEOUT_SECS / _READY_TIMEOUT_SECS (NAME
+ *               uppercased). The reserved `none` declares an externally
+ *               managed target: nothing is provisioned, the identity gate
+ *               still runs. A declaration beats the legacy
+ *               FISHHAWK_ACCEPTANCE_PREVIEW_* variables (logged
+ *               acceptance_provisioner_legacy_ignored); an undeclared stage
+ *               keeps the legacy variables exactly as before. The
+ *               resolution is logged acceptance_provisioner_resolved with the
+ *               provisioner NAME and source only, never a command; a declared
+ *               name with no registered _CMD (or a malformed / reserved-suffix
+ *               name) fails category-C acceptance_provisioner_unregistered
+ *               naming the missing variable.
+ *   provision — when a provision command resolved, runs it via `sh -c` in
+ *               the operator's dispatch working_dir (falling back to the
+ *               runner cwd when none was dispatched) with
  *               FISHHAWK_PREVIEW_SHA / FISHHAWK_PREVIEW_TARGET_HOST in its
  *               env so the operator's hook can build+serve the merge
- *               candidate (e.g. `scripts/dev preview`). Anchoring to the
- *               dispatch checkout (not the runner-inherited fishhawk-mcp cwd)
- *               is what makes a RELATIVE hook command resolve the operator's
- *               .env-carrying checkout from a worktree-launched session
- *               (#1746).
+ *               candidate. Anchoring to the dispatch checkout (not the
+ *               runner-inherited fishhawk-mcp cwd) is what makes a RELATIVE
+ *               hook command resolve the operator's .env-carrying checkout
+ *               from a worktree-launched session (#1746).
  *   readiness — polls probeTargetIdentity until the target serves the
  *               expected head SHA or the ready budget expires.
  *   gate      — verified proceeds; stale/unreachable (and a provision
@@ -44,7 +61,7 @@ import (
  *               acceptance_expected_head_unresolved before provisioning
  *               (#3091); unverifiable (the target answered but exposes no
  *               build identifier) still warns and proceeds.
- *   teardown  — FISHHAWK_ACCEPTANCE_PREVIEW_TEARDOWN_CMD runs best-effort
+ *   teardown  — the resolved teardown command runs best-effort
  *               and at most ONCE (sync.Once). On the spawn path the call site
  *               runs it SYNCHRONOUSLY as soon as the agent exits and BEFORE
  *               the runner's first terminal egress (trace, transcript,
@@ -66,15 +83,19 @@ import (
  *               and WaitDelay stops a pipe-holding grandchild from holding
  *               the output read past the bound. The residual is a
  *               SIGKILL of the runner process itself, which no defer survives
- *               — covered by `scripts/dev preview`'s pre-provision port
- *               reclaim on the NEXT provision. A teardown failure logs an
+ *               — covered only when the operator's provision hook reclaims the
+ *               target slot on the NEXT provision. A teardown failure logs an
  *               event and never changes the stage outcome.
  *
  * The probe dials DIRECT from the runner process, never through the
  * ADR-050 egress proxy — the proxy contains the agent, not the runner.
- * The FISHHAWK_ACCEPTANCE_PREVIEW_* variables are runner-process config
- * and never reach the agent: acceptenv's default-deny allow-list drops
- * them by omission (asserted in acceptance_test.go).
+ * The FISHHAWK_ACCEPTANCE_PREVIEW_* and FISHHAWK_ACCEPTANCE_PROVISIONER_*
+ * variables are runner-process config and never reach the agent:
+ * acceptenv's default-deny allow-list drops them by omission (asserted in
+ * acceptance_test.go). Command text never leaves this process through the
+ * gate's own events; a FAILING hook's output tail (which may echo its
+ * command) is the documented residual, so a registered command must reach
+ * secrets through env indirection, never inline.
  */
 
 // Pre-spawn category-C failure reasons the gate maps probe/provision
@@ -102,6 +123,71 @@ const (
 	defaultPreviewQuickPollInterval  = 500 * time.Millisecond
 	defaultPreviewQuickProbeAttempts = 3
 )
+
+// Named-provisioner registry (ADR-086 decision 4 / #3796). The acceptance
+// stage's declared target.provisioner is a NAME; the runner host registers
+// the commands under FISHHAWK_ACCEPTANCE_PROVISIONER_<UPPER(name)>_<suffix>.
+const (
+	provisionerRegistryPrefix         = "FISHHAWK_ACCEPTANCE_PROVISIONER_"
+	provisionerCmdSuffix              = "_CMD"
+	provisionerTeardownCmdSuffix      = "_TEARDOWN_CMD"
+	provisionerTimeoutSecsSuffix      = "_TIMEOUT_SECS"
+	provisionerReadyTimeoutSecsSuffix = "_READY_TIMEOUT_SECS"
+	// provisionerNone is the reserved declaration for an externally managed
+	// target: nothing is provisioned and no registry variable is consulted.
+	provisionerNone = "none"
+
+	// provisionerSource* name where the gate's provisioning came from; the
+	// acceptance_provisioner_resolved event carries exactly one of them.
+	provisionerSourceSpec         = "spec"
+	provisionerSourceLegacyEnv    = "legacy_env"
+	provisionerSourceNone         = "none"
+	provisionerSourceUnconfigured = "unconfigured"
+
+	// acceptanceReasonProvisionerUnregistered fails a stage whose declared
+	// target.provisioner has no registered _CMD on this runner host (or is
+	// not a valid provisioner name) pre-spawn (ADR-086 decision 4 / #3796).
+	// It byte-mirrors the MCP-side acceptanceProvisionerUnregisteredCode in
+	// backend/internal/mcpserver/acceptance_preview.go.
+	acceptanceReasonProvisionerUnregistered = "acceptance_provisioner_unregistered"
+
+	// Runner-log events (not audit categories) the resolution emits. Both
+	// carry a provisioner NAME and variable NAMES, never a command.
+	acceptanceEventProvisionerResolved      = "acceptance_provisioner_resolved"
+	acceptanceEventProvisionerLegacyIgnored = "acceptance_provisioner_legacy_ignored"
+)
+
+// provisionerNamePattern is the workflow-v2 $defs/stage_target provisioner
+// pattern. The schema and both validators already enforce it; the runner
+// re-checks it (defence in depth) because the name selects which env
+// variables this process reads.
+var provisionerNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
+
+// provisionerReservedSuffixes are refused (H2): `x_teardown`'s _CMD variable
+// is `x`'s _TEARDOWN_CMD, and `x_ready`'s _TIMEOUT_SECS is `x`'s
+// _READY_TIMEOUT_SECS, so such a name would run another provisioner's
+// teardown as a provision command or read its readiness budget.
+var provisionerReservedSuffixes = []string{"_teardown", "_ready"}
+
+// validProvisionerName reports whether a declared name may select registry
+// variables: the schema pattern and no reserved suffix.
+func validProvisionerName(name string) bool {
+	if !provisionerNamePattern.MatchString(name) {
+		return false
+	}
+	for _, suffix := range provisionerReservedSuffixes {
+		if strings.HasSuffix(name, suffix) {
+			return false
+		}
+	}
+	return true
+}
+
+// provisionerRegistryVar names a provisioner's registry variable, e.g.
+// ("dev_preview", "_CMD") → FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD.
+func provisionerRegistryVar(name, suffix string) string {
+	return provisionerRegistryPrefix + strings.ToUpper(name) + suffix
+}
 
 // acceptanceEventPreviewReleased is the RUNNER-LOG event (not an audit
 // category) main.go emits after the synchronous post-agent teardown (#4308),
@@ -261,8 +347,9 @@ func probeOnce(ctx context.Context, url, expectedSHA string) probeResult {
 }
 
 // previewGateConfig is the operator-configurable knob set for the gate.
-// Read from the runner-process env in production (previewGateConfigFromEnv);
-// tests inject the struct directly to bound timing.
+// Resolved from the runner-process env in production (previewGateConfigFor,
+// keyed by the stage's declared target.provisioner); tests inject the struct
+// directly to bound timing.
 type previewGateConfig struct {
 	provisionCmd     string
 	teardownCmd      string
@@ -277,33 +364,118 @@ type previewGateConfig struct {
 	quickAttempts int
 	// hookDir anchors the provision/teardown hooks to the operator's
 	// dispatch working_dir (the checkout that carries the untracked .env),
-	// so a RELATIVE FISHHAWK_ACCEPTANCE_PREVIEW_CMD like `scripts/dev
-	// preview` resolves that checkout instead of the runner-inherited
-	// fishhawk-mcp cwd (#1746). NOT an env var — it is set by the
+	// so a RELATIVE registered command resolves that checkout instead of
+	// the runner-inherited fishhawk-mcp cwd (#1746). NOT an env var — it is set by the
 	// acceptance call site from the captured dispatch working_dir, so it
 	// defaults to "" (runner cwd, os/exec semantics) everywhere else.
 	hookDir string
+	// provisioner is the declared target.provisioner NAME ("" when the
+	// stage declares none; "none" for an externally managed target), and
+	// provisionerSource one of the provisionerSource* values. A hand-built
+	// config (tests) leaves the source empty; the gate then derives
+	// legacy_env / unconfigured from provisionCmd.
+	provisioner       string
+	provisionerSource string
+	// unregisteredVar is the exact registry variable a declared provisioner
+	// needs and this host lacks; non-empty fails the gate category-C
+	// acceptance_provisioner_unregistered before any hook runs.
+	// invalidProvisioner marks the same failure for a declared name that is
+	// not a valid provisioner name (pattern or reserved suffix), so no
+	// registry variable was consulted at all.
+	unregisteredVar    string
+	invalidProvisioner bool
+	// legacyIgnored names the set legacy FISHHAWK_ACCEPTANCE_PREVIEW_*
+	// command variables a declaration shadows (names only, never values).
+	legacyIgnored []string
 }
 
-// previewGateConfigFromEnv reads the FISHHAWK_ACCEPTANCE_PREVIEW_* knobs
-// off the runner-process env. These are runner-deployment config, never
-// agent env — acceptenv's default-deny allow-list excludes them.
+// previewGateConfigFromEnv reads the legacy FISHHAWK_ACCEPTANCE_PREVIEW_*
+// knobs off the runner-process env: the undeclared arm of
+// previewGateConfigFor (a stage with no target.provisioner keeps exactly
+// this behaviour, #3796). These are runner-deployment config, never agent
+// env — acceptenv's default-deny allow-list excludes them.
 func previewGateConfigFromEnv() previewGateConfig {
-	return previewGateConfig{
-		provisionCmd:     os.Getenv(previewCmdEnv),
-		teardownCmd:      os.Getenv(previewTeardownCmdEnv),
-		provisionTimeout: envSeconds(previewProvisionTimeoutSecsEnv, defaultPreviewProvisionTimeout),
-		readyTimeout:     envSeconds(previewReadyTimeoutSecsEnv, defaultPreviewReadyTimeout),
+	return previewGateConfigFor(os.Getenv, "")
+}
+
+// previewGateConfigFor resolves the gate config for the acceptance stage's
+// declared target.provisioner (ADR-086 decision 4 / #3796). PURE over
+// getenv (production passes os.Getenv):
+//
+//   - declared "" → the legacy FISHHAWK_ACCEPTANCE_PREVIEW_* values, source
+//     legacy_env when FISHHAWK_ACCEPTANCE_PREVIEW_CMD is set, else
+//     unconfigured (no provisioning, the identity gate probes a fixed
+//     target);
+//   - declared `none` → no provision or teardown command, source none; no
+//     registry variable (FISHHAWK_ACCEPTANCE_PROVISIONER_NONE_*) and no
+//     legacy command is consulted;
+//   - any other declared name → the provision / teardown commands and
+//     timeouts from FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD /
+//     _TEARDOWN_CMD / _TIMEOUT_SECS / _READY_TIMEOUT_SECS (same defaults as
+//     the legacy pair), source spec, the legacy values ignored. An unset
+//     _CMD — or a name failing the schema pattern or ending in a reserved
+//     suffix, whose registry variables are never read — sets
+//     unregisteredVar so the gate refuses acceptance_provisioner_unregistered.
+func previewGateConfigFor(getenv func(string) string, declared string) previewGateConfig {
+	gcfg := previewGateConfig{
+		provisionTimeout: defaultPreviewProvisionTimeout,
+		readyTimeout:     defaultPreviewReadyTimeout,
 		pollInterval:     defaultPreviewPollInterval,
 		quickInterval:    defaultPreviewQuickPollInterval,
 		quickAttempts:    defaultPreviewQuickProbeAttempts,
+		provisioner:      declared,
 	}
+	if declared == "" {
+		gcfg.provisionCmd = getenv(previewCmdEnv)
+		gcfg.teardownCmd = getenv(previewTeardownCmdEnv)
+		gcfg.provisionTimeout = envSecondsFrom(getenv, previewProvisionTimeoutSecsEnv, defaultPreviewProvisionTimeout)
+		gcfg.readyTimeout = envSecondsFrom(getenv, previewReadyTimeoutSecsEnv, defaultPreviewReadyTimeout)
+		gcfg.provisionerSource = provisionerSourceUnconfigured
+		if gcfg.provisionCmd != "" {
+			gcfg.provisionerSource = provisionerSourceLegacyEnv
+		}
+		return gcfg
+	}
+
+	// A declaration shadows the legacy commands; name the set ones so the
+	// gate can log that they were ignored (names only, never values).
+	for _, name := range []string{previewCmdEnv, previewTeardownCmdEnv} {
+		if getenv(name) != "" {
+			gcfg.legacyIgnored = append(gcfg.legacyIgnored, name)
+		}
+	}
+	if declared == provisionerNone {
+		gcfg.provisionerSource = provisionerSourceNone
+		return gcfg
+	}
+
+	gcfg.provisionerSource = provisionerSourceSpec
+	cmdVar := provisionerRegistryVar(declared, provisionerCmdSuffix)
+	if !validProvisionerName(declared) {
+		gcfg.unregisteredVar = cmdVar
+		gcfg.invalidProvisioner = true
+		return gcfg
+	}
+	gcfg.provisionCmd = getenv(cmdVar)
+	if gcfg.provisionCmd == "" {
+		gcfg.unregisteredVar = cmdVar
+		return gcfg
+	}
+	gcfg.teardownCmd = getenv(provisionerRegistryVar(declared, provisionerTeardownCmdSuffix))
+	gcfg.provisionTimeout = envSecondsFrom(getenv, provisionerRegistryVar(declared, provisionerTimeoutSecsSuffix), defaultPreviewProvisionTimeout)
+	gcfg.readyTimeout = envSecondsFrom(getenv, provisionerRegistryVar(declared, provisionerReadyTimeoutSecsSuffix), defaultPreviewReadyTimeout)
+	return gcfg
 }
 
 // envSeconds parses an integer-seconds env var, falling back to def on
 // unset, unparsable, or non-positive values.
 func envSeconds(name string, def time.Duration) time.Duration {
-	v := os.Getenv(name)
+	return envSecondsFrom(os.Getenv, name, def)
+}
+
+// envSecondsFrom is envSeconds over an injected getenv.
+func envSecondsFrom(getenv func(string) string, name string, def time.Duration) time.Duration {
+	v := getenv(name)
 	if v == "" {
 		return def
 	}
@@ -317,7 +489,7 @@ func envSeconds(name string, def time.Duration) time.Duration {
 // previewCommandWaitDelay bounds how long runPreviewCommand waits for the
 // hook's output pipe to close after the hook exits or is killed (exec.Cmd
 // WaitDelay). Without it a backgrounded grandchild that inherited the pipe
-// (a wedged `scripts/dev` child) holds CombinedOutput open indefinitely —
+// (a wedged hook child) holds CombinedOutput open indefinitely —
 // even past the timeout, because once the shell has exited there is nothing
 // left for the context to cancel. A var only so tests can shrink it.
 var previewCommandWaitDelay = 5 * time.Second
@@ -334,9 +506,9 @@ var errPreviewCommandTimedOut = errors.New("timed out")
 // exit or timeout it returns an error carrying the exit state and an
 // output tail.
 //
-// The provisioning hook (in the dogfood spec, `scripts/dev preview`) builds
-// and RUNS the merge candidate's fishhawkd (`migrate up` / `serve`) — i.e.
-// untrusted, committed, agent-authored code — before the ADR-050 acceptance
+// The provisioning hook (this repository registers one that builds and RUNS
+// the merge candidate's fishhawkd, `migrate up` / `serve`) executes
+// untrusted, committed, agent-authored code before the ADR-050 acceptance
 // proxy contains anything. If that hook inherited os.Environ() it would run
 // branch code while holding the runner's secrets (FISHHAWK_GITHUB_TOKEN /
 // GITHUB_TOKEN / GH_TOKEN, ANTHROPIC_API_KEY / OPENAI_API_KEY,
@@ -348,7 +520,7 @@ var errPreviewCommandTimedOut = errors.New("timed out")
 //
 // The command is HARD-bounded (#4308, where the teardown came to gate the
 // verdict ship): Setpgid puts the hook in its own process group and Cancel
-// SIGKILLs the whole group on timeout, so a `scripts/dev` grandchild dies with
+// SIGKILLs the whole group on timeout, so a hook's grandchild dies with
 // the shell, and WaitDelay closes the output pipe a surviving pipe-holder
 // still has open. A hook that exits 0 but leaves such a holder therefore
 // returns exec.ErrWaitDelay (a failure) after previewCommandWaitDelay instead
@@ -415,7 +587,12 @@ func outputTail(out []byte) string {
 // acceptance_expected_head_unresolved BEFORE any provision command runs
 // (#3091): with no expectation the target's identity cannot be verified
 // against anything, so proceeding would validate whatever build answers at
-// the shared slot and record a verdict bound to no tree.
+// the shared slot and record a verdict bound to no tree. Past both, the
+// provisioner resolution is logged (acceptance_provisioner_resolved: name and
+// source, never a command), a declaration's shadowing of the legacy commands
+// is logged (acceptance_provisioner_legacy_ignored), and a declared
+// provisioner this host has not registered fails category-C
+// acceptance_provisioner_unregistered before any hook runs (#3796).
 func acceptanceTargetGate(ctx context.Context, gcfg previewGateConfig, targetHosts []string, expectedSHA, runID string, logSink io.Writer) (teardown func() string, failReason, failDetail string) {
 	if len(targetHosts) == 0 {
 		return nil, "", ""
@@ -435,24 +612,62 @@ func acceptanceTargetGate(ctx context.Context, gcfg previewGateConfig, targetHos
 			host)
 	}
 
+	// Provisioner resolution (#3796), AFTER the two early returns so a
+	// skipped gate stays silent and BEFORE any hook runs. Name and source
+	// only: the event never carries a command (H3).
+	source := gcfg.provisionerSource
+	if source == "" {
+		source = provisionerSourceUnconfigured
+		if gcfg.provisionCmd != "" {
+			source = provisionerSourceLegacyEnv
+		}
+	}
+	_, _ = fmt.Fprintf(logSink,
+		`{"event":%q,"run_id":%q,"host":%q,"provisioner":%q,"source":%q}`+"\n",
+		acceptanceEventProvisionerResolved, runID, host, gcfg.provisioner, source)
+	if len(gcfg.legacyIgnored) > 0 {
+		names, _ := json.Marshal(gcfg.legacyIgnored)
+		_, _ = fmt.Fprintf(logSink,
+			`{"event":%q,"run_id":%q,"host":%q,"provisioner":%q,"variables":%s,"reason":%q}`+"\n",
+			acceptanceEventProvisionerLegacyIgnored, runID, host, gcfg.provisioner, names,
+			fmt.Sprintf("the acceptance stage declares target.provisioner %q, which takes precedence over the runner host's legacy %s; the legacy commands are not run", gcfg.provisioner, strings.Join(gcfg.legacyIgnored, " / ")))
+	}
+	if gcfg.unregisteredVar != "" {
+		if gcfg.invalidProvisioner {
+			return nil, acceptanceReasonProvisionerUnregistered, fmt.Sprintf(
+				"acceptance stage declares target.provisioner %q, which is not a valid provisioner name (it must match %s and must not end in `_teardown` or `_ready`), so no runner-host registry variable such as %s is consulted; declare a valid name and register it on the runner host",
+				gcfg.provisioner, provisionerNamePattern.String(), gcfg.unregisteredVar)
+		}
+		return nil, acceptanceReasonProvisionerUnregistered, fmt.Sprintf(
+			"acceptance stage declares target.provisioner %q but %s is not set on the runner host; register it there (with %s to tear the target down), or declare `none` for an externally managed target",
+			gcfg.provisioner, gcfg.unregisteredVar,
+			provisionerRegistryVar(gcfg.provisioner, provisionerTeardownCmdSuffix))
+	}
+
 	// Advisory diagnostic: a provision command with NO teardown command
 	// leaks the provisioned preview instance — nothing tears it down after
 	// the verdict ships. Warn (never fail) so an operator who intentionally
 	// runs a self-tearing-down provision command is not blocked. Placed AFTER
 	// the no-hosts and empty-expectedSHA early returns so it fires only on the
 	// path where provisioning actually runs — it never false-warns on a
-	// skipped gate.
+	// skipped gate. The text names the variables of the source in use, never
+	// a command or a tool.
 	if gcfg.provisionCmd != "" && gcfg.teardownCmd == "" {
+		cmdVar, teardownVar := previewCmdEnv, previewTeardownCmdEnv
+		if source == provisionerSourceSpec {
+			cmdVar = provisionerRegistryVar(gcfg.provisioner, provisionerCmdSuffix)
+			teardownVar = provisionerRegistryVar(gcfg.provisioner, provisionerTeardownCmdSuffix)
+		}
 		_, _ = fmt.Fprintf(logSink,
 			`{"event":%q,"run_id":%q,"host":%q,"reason":%q}`+"\n",
 			acceptanceEventTeardownMissing, runID, host,
-			previewCmdEnv+" is set but "+previewTeardownCmdEnv+" is not — the provisioned preview instance will not be torn down; set it (an operator-supplied provision command never receives a default teardown, even under auto_preview:true), or leave "+previewCmdEnv+" unset and dispatch with auto_preview:true, which injects both defaults")
+			cmdVar+" is set but "+teardownVar+" is not — the provisioned preview instance will not be torn down; set "+teardownVar+" on the runner host (a provision command never receives a default teardown), or make the provision command release the target itself")
 	}
 
 	if gcfg.teardownCmd != "" {
 		// sync.Once (#4308): the caller both defers the teardown (fallback)
 		// and calls it synchronously after the agent exits, so without the
-		// guard the happy path would fork `scripts/dev preview-down` twice.
+		// guard the happy path would fork the teardown hook twice.
 		var once sync.Once
 		outcome := ""
 		teardown = func() string {
