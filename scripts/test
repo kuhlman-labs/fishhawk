@@ -11,6 +11,12 @@
 # agent, so each ~20-minute iteration could fix at most one module. `coverage`
 # additionally classifies each failure as BUILD or TESTS.
 #
+# `test` and the full verify's test loop overlap the modules (#5819): backend
+# runs at -p FISHHAWK_TEST_P while one background lane runs every other module
+# at -p 1, buffered and replayed after backend in go.work order.
+# FISHHAWK_TEST_OVERLAP is an operator-facing knob the runner pins into every
+# gate: exactly "0" runs the old sequential loop. See "Module lanes (#5819)".
+#
 # Usage:
 #   scripts/test              run `go test -race ./...` in every module (a failing
 #                             module does not stop the rest; see above)
@@ -595,7 +601,12 @@ _covlog_mktemp() {
 # identical handler. It first records the status the shell is exiting with
 # (PHASE_EXIT_RC), and its LAST step is _phase_at_exit (#5818, below), so the
 # lock release and the container reap always run before any timing line.
-EXIT_TRAP='PHASE_EXIT_RC=$?; _release_verify_lock; _patchcov_cleanup; _covlog_cleanup; if [ "${LEASE_ARMED:-0}" = "1" ]; then _reap_shared_container; fi; _phase_at_exit'
+#
+# Module lanes (#5819) add three steps. _stop_module_lane runs FIRST, so a live
+# narrow lane can never outlive the lock release or the container reap; then
+# _lane_abort_replay prints the lane's buffered output, BEFORE _covlog_cleanup
+# and _lane_cleanup delete the files it reads.
+EXIT_TRAP='PHASE_EXIT_RC=$?; _stop_module_lane; _lane_abort_replay; _release_verify_lock; _patchcov_cleanup; _covlog_cleanup; _lane_cleanup; if [ "${LEASE_ARMED:-0}" = "1" ]; then _reap_shared_container; fi; _phase_at_exit'
 
 # --------------------------------------------------------------------------
 # Phase timing lines (#5818)
@@ -650,6 +661,13 @@ _phase_end() {
   printf 'scripts/test: phase %s %ss\n' "$PHASE_NAME" "$((SECONDS - PHASE_T0))" >&2 || true
   PHASE_NAME=""
   PHASE_T0=""
+}
+
+# _phase_line <name> <secs>: print one phase line for a phase timed elsewhere
+# (the concurrent narrow lane's modules, the whole test loop). No-op unarmed.
+_phase_line() {
+  [ "$PHASE_ARMED" = "1" ] || return 0
+  printf 'scripts/test: phase %s %ss\n' "$1" "$2" >&2 || true
 }
 
 # _phase_finish: the dispatch's subcommand returned normally. See below.
@@ -793,6 +811,9 @@ NO_MODULES_MSG="scripts/test: could not enumerate go.work modules (go/jq unavail
 # Inside a bounded gate container (#5663) the runner pins FISHHAWK_TEST_P and
 # GOMAXPROCS from FISHHAWK_GATE_CPUS, never above this default:
 # gateiso.DefaultTestParallelism mirrors the 4 below, so change both together.
+# With module lanes on (#5819, below) the full loops run backend at -p TEST_P
+# and, concurrently, one other module at -p 1: the peak is TEST_P + 1 test
+# binaries, a measured assumption, not TEST_P.
 TEST_P="${FISHHAWK_TEST_P:-4}"
 
 # Go's per-package default is 10m ("go test -timeout d" panics the binary past
@@ -802,6 +823,611 @@ TEST_P="${FISHHAWK_TEST_P:-4}"
 # runner's gate env is a default-deny allow-list (gateenv.go), so the verify
 # gate always runs with the 20m default. `single` stays a raw passthrough.
 TEST_TIMEOUT="${FISHHAWK_TEST_TIMEOUT:-20m}"
+
+# --------------------------------------------------------------------------
+# Module lanes (#5819)
+#
+# The two full loops (cmd_test, cmd_test_with_patch_coverage) run the WIDE
+# module (the one named backend, else the first in go.work order) in the
+# foreground at -p TEST_P, live, while ONE background NARROW lane runs every
+# other module, one at a time in go.work order, at -p 1. The narrow lane's
+# output is buffered to files and replayed after the wide module, in go.work
+# order. cmd_test_scoped and cmd_coverage stay sequential.
+#
+# FISHHAWK_TEST_OVERLAP is operator-facing and runner-pinned: the runner
+# validates the operator value (0 or 1) and pins it into every gate. Only an
+# exact "0" turns the lanes off here; any other value, empty included, leaves
+# them on (scripts/test stays permissive). The lanes are also off, with one
+# stderr reason line, when TEST_P < 2 or more than LANE_MASK_CAPACITY narrow
+# modules exist. A single module prints no line.
+#
+# Verdict channels (a narrow module passes only when ALL agree): its <k>.rc
+# file reads a numeric 0, AND its bit is clear in the lane's exit status (a
+# 7-bit mask the lane keeps in its own memory; >= 128 means the lane was
+# killed), AND, with a measurer, both the measurer's exit and bash's inner
+# status file are 0. In overlapped mode every failed narrow module is
+# attested `unclassified`, so a flake absorb is never driven by replayed text
+# (an operator-accepted exception to #4229's absorb, for the narrow modules).
+# Long form: scripts/README.md § "Module lanes (#5819)".
+# --------------------------------------------------------------------------
+TEST_OVERLAP=1
+if [ "${FISHHAWK_TEST_OVERLAP:-}" = "0" ]; then
+  TEST_OVERLAP=0
+fi
+LANE_MASK_CAPACITY=7
+# Seconds _stop_module_lane gives TERMed children before KILL (0.1 s steps).
+LANE_STOP_GRACE=3
+LANE_DIR=""
+LANE_PID=""
+LANE_PENDING_REPLAY=0
+LANE_WIDE_IDX=0
+LANE_WIDE_STATUS=0
+LOOP_KIND=plain
+LOOP_MODS=()
+LOOP_PKGS=()
+LOOP_PROF=()
+LOOP_LOG=()
+LOOP_ARGV=()
+CGROUP_MEMORY_PEAK_FILES="/sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory/memory.max_usage_in_bytes"
+
+# Source-time probes, in plain variables a lib-mode harness may override.
+# LANE_PGREP is set only when pgrep WORKS: the probe runs `pgrep -P` against a
+# known child (a bash that stopped itself) and requires that child's pid back.
+# A pgrep that is absent, fails or returns nothing leaves it empty, and
+# _stop_module_lane then uses its current.pid arm.
+LANE_PGREP=""
+_lane_probe_pgrep() {
+  local p r
+  LANE_PGREP=""
+  p="$(command -v pgrep 2>/dev/null)" || return 0
+  case "$p" in /*) ;; *) return 0 ;; esac
+  r="$("$BASH" -c '"$BASH" -c "kill -STOP \$\$" & c=$!
+o="$("$1" -P "$$" 2>/dev/null)"
+kill -KILL "$c" 2>/dev/null; wait "$c" 2>/dev/null
+for x in $o; do if [ "$x" = "$c" ]; then echo ok; fi; done' _ "$p" 2>/dev/null)" || r=""
+  if [ "$r" = "ok" ]; then
+    LANE_PGREP="$p"
+  fi
+  return 0
+}
+_lane_probe_pgrep
+
+# The lane-rss measurer: /usr/bin/time only (never a PATH lookup), mode
+# detected by RUNNING it. `gnu` = `-f %M -o <file>` (max RSS in KiB); `bsd` =
+# `-l -o <file>` (a `maximum resident set size` line, in bytes). Anything else,
+# or FISHHAWK_TEST_LANE_TIME=off, leaves both empty: no measurer.
+LANE_TIME_BIN=""
+LANE_TIME_MODE=""
+_lane_probe_time() {
+  local f line=""
+  LANE_TIME_BIN=""
+  LANE_TIME_MODE=""
+  [ "${FISHHAWK_TEST_LANE_TIME:-}" != "off" ] || return 0
+  [ -x /usr/bin/time ] || return 0
+  f="$(mktemp "${TMPDIR:-/tmp}/fishhawk-lane-time.XXXXXX" 2>/dev/null)" || return 0
+  if [ -z "$f" ] || [ ! -f "$f" ]; then
+    return 0
+  fi
+  if /usr/bin/time -f %M -o "$f" true >/dev/null 2>&1; then
+    { IFS= read -r line < "$f"; } 2>/dev/null || true
+    case "$line" in
+      ""|*[!0-9]*) ;;
+      *) LANE_TIME_BIN=/usr/bin/time; LANE_TIME_MODE=gnu ;;
+    esac
+  fi
+  if [ -z "$LANE_TIME_MODE" ] && /usr/bin/time -l -o "$f" true >/dev/null 2>&1 \
+     && grep -q 'maximum resident set size' "$f" 2>/dev/null; then
+    LANE_TIME_BIN=/usr/bin/time
+    LANE_TIME_MODE=bsd
+  fi
+  rm -f "$f" 2>/dev/null || true
+  return 0
+}
+_lane_probe_time
+
+# _lanes_wanted <module-count>: 0 when the loop runs overlapped. Every fallback
+# except a single module prints exactly one reason line.
+_lanes_wanted() {
+  local n="$1" narrow reason=""
+  [ "$n" -ge 2 ] 2>/dev/null || return 1
+  narrow=$((n - 1))
+  if [ "$TEST_OVERLAP" != "1" ]; then
+    reason="FISHHAWK_TEST_OVERLAP=0"
+  elif ! [ "$TEST_P" -ge 2 ] 2>/dev/null; then
+    reason="FISHHAWK_TEST_P=$TEST_P"
+  elif [ "$narrow" -gt "$LANE_MASK_CAPACITY" ]; then
+    reason="$narrow narrow modules exceed the 7-bit verdict mask"
+  fi
+  if [ -n "$reason" ]; then
+    printf 'scripts/test: module lanes off (%s): sequential loop\n' "$reason" >&2
+    return 1
+  fi
+  return 0
+}
+
+# _lane_mktemp: the lane's scratch dir (mktemp -d, as _covlog_mktemp). Arms the
+# EXIT trap, so a lease-less run still stops, replays and cleans up. Returns
+# non-zero (never aborts); the caller then runs the sequential loop.
+_lane_mktemp() {
+  if ! LANE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/fishhawk-lane-$$.XXXXXX" 2>/dev/null)"; then
+    LANE_DIR=""
+    return 1
+  fi
+  if [ -z "$LANE_DIR" ] || [ ! -d "$LANE_DIR" ]; then
+    LANE_DIR=""
+    return 1
+  fi
+  trap "$EXIT_TRAP" EXIT
+  return 0
+}
+
+_lane_cleanup() {
+  if [ -n "${LANE_DIR:-}" ]; then
+    rm -rf "$LANE_DIR" 2>/dev/null || true
+  fi
+  LANE_DIR=""
+}
+
+# _loop_argv <i> <p>: set LOOP_ARGV to module i's exact go test argv at -p <p>.
+# Both modes share it, so the sequential argv is today's, byte for byte.
+_loop_argv() {
+  local i="$1" p="$2"
+  if [ "$LOOP_KIND" != "cov" ]; then
+    LOOP_ARGV=(go test -race -p "$p" -timeout "$TEST_TIMEOUT" ./...)
+  elif [ -n "${LOOP_PKGS[$i]:-}" ]; then
+    LOOP_ARGV=(go test -race -p "$p" -timeout "$TEST_TIMEOUT" -covermode=atomic \
+      "-coverprofile=${LOOP_PROF[$i]}" "-coverpkg=${LOOP_PKGS[$i]}" ./...)
+  else
+    LOOP_ARGV=(go test -race -p "$p" ./... -timeout "$TEST_TIMEOUT")
+  fi
+}
+
+# _lane_launch <rssfile> <statusfile> <cmd...>: exec one module's command. Run
+# it in a subshell (`&` or `( )`), which it replaces. Without a measurer it
+# execs cmd, so the status comes from `wait`. With one, the system time binary
+# runs bash, which runs cmd and records cmd's OWN status in <statusfile>.
+_lane_launch() {
+  local rssf="$1" stf="$2"
+  shift 2
+  case "$LANE_TIME_MODE" in
+    gnu) exec "$LANE_TIME_BIN" -f %M -o "$rssf" "$BASH" -c '"$@"; s=$?; printf "%s\n" "$s" >"$0"; exit "$s"' "$stf" "$@" ;;
+    bsd) exec "$LANE_TIME_BIN" -l -o "$rssf" "$BASH" -c '"$@"; s=$?; printf "%s\n" "$s" >"$0"; exit "$s"' "$stf" "$@" ;;
+  esac
+  exec "$@"
+}
+
+# _lane_module_status <wait_rc> <statusfile>: a module's status. Without a
+# measurer it is wait_rc. With one: 0 only when wait_rc is 0 AND the status
+# file reads a numeric 0; `none` when the file is missing or non-numeric (the
+# measurer never ran the command); else the non-zero inner value, or wait_rc.
+_lane_module_status() {
+  local wrc="$1" inner=""
+  if [ -z "$LANE_TIME_MODE" ]; then
+    printf '%s\n' "$wrc"
+    return 0
+  fi
+  { IFS= read -r inner < "$2"; } 2>/dev/null || true
+  case "$inner" in
+    ""|*[!0-9]*) printf 'none\n'; return 0 ;;
+  esac
+  if [ "$wrc" = "0" ] && [ "$inner" = "0" ]; then
+    printf '0\n'
+  elif [ "$inner" != "0" ]; then
+    printf '%s\n' "$inner"
+  else
+    printf '%s\n' "$wrc"
+  fi
+}
+
+# _lane_rss_kib <file>: the max RSS (KiB) a measurer wrote, or non-zero.
+_lane_rss_kib() {
+  local f="$1" line v="" first
+  [ -f "$f" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    first="${line#"${line%%[![:space:]]*}"}"
+    first="${first%%[[:space:]]*}"
+    case "$first" in ""|*[!0-9]*) continue ;; esac
+    case "$LANE_TIME_MODE" in
+      gnu) v="$first" ;;
+      bsd) case "$line" in *"maximum resident set size"*) v=$((first / 1024)) ;; esac ;;
+    esac
+  done < "$f"
+  [ -n "$v" ] || return 1
+  printf '%s' "$v"
+}
+
+# _lane_pid_gone <pid>: 0 when the pid is gone OR a zombie. A direct child that
+# died while its parent lane is SIGSTOPped stays a zombie, and `kill -0` still
+# succeeds on it.
+_lane_pid_gone() {
+  local st=""
+  kill -0 "$1" 2>/dev/null || return 0
+  if [ -r "/proc/$1/stat" ]; then
+    # Linux: the state is the field after the parenthesised command name.
+    { IFS= read -r st < "/proc/$1/stat"; } 2>/dev/null || st=""
+    st="${st##*) }"
+  else
+    st="$(ps -o stat= -p "$1" 2>/dev/null)" || st=""
+    st="${st#"${st%%[! ]*}"}"
+  fi
+  case "$st" in Z*) return 0 ;; esac
+  return 1
+}
+
+# _lane_grace_steps: LANE_STOP_GRACE in 0.1 s steps (default 30).
+_lane_grace_steps() {
+  local g="${LANE_STOP_GRACE:-3}" i f
+  case "$g" in
+    *.*) i="${g%%.*}"; f="${g#*.}"; f="${f:0:1}" ;;
+    *) i="$g"; f=0 ;;
+  esac
+  [ -n "$i" ] || i=0
+  [ -n "$f" ] || f=0
+  case "$i$f" in *[!0-9]*) echo 30; return 0 ;; esac
+  echo $((10#$i * 10 + 10#$f))
+}
+
+# _stop_module_lane: EXIT-trap step 1. Stops a live narrow lane: STOP the lane
+# (it can neither start its next module nor fork), enumerate its children while
+# it is stopped (pgrep -P plus descendants to depth 4, best effort; without a
+# working pgrep, current.pid only — a declared best-effort arm), TERM them,
+# KILL survivors after LANE_STOP_GRACE, then KILL and reap the lane. Processes
+# a child forks after the enumeration (go's compile and test binaries) are
+# bounded by -timeout and the container reap. Never fails the run.
+_stop_module_lane() {
+  local kids="" front next p c depth=0 steps n=0 alive="" cur=""
+  [ -n "${LANE_PID:-}" ] || return 0
+  case "$LANE_PID" in *[!0-9]*) LANE_PID=""; return 0 ;; esac
+  if [ "$LANE_PID" -le 1 ] || ! kill -0 "$LANE_PID" 2>/dev/null; then
+    wait "$LANE_PID" 2>/dev/null || true
+    LANE_PID=""
+    return 0
+  fi
+  kill -STOP "$LANE_PID" 2>/dev/null || true
+  if [ -n "${LANE_PGREP:-}" ]; then
+    front="$("$LANE_PGREP" -P "$LANE_PID" 2>/dev/null)" || front=""
+    kids="$front"
+    # One pgrep per depth level: -P takes a comma-separated parent list.
+    while [ -n "$front" ] && [ "$depth" -lt 4 ]; do
+      depth=$((depth + 1))
+      c="$(printf '%s,' $front)"
+      next="$("$LANE_PGREP" -P "${c%,}" 2>/dev/null)" || next=""
+      kids="$kids $next"
+      front="$next"
+    done
+  else
+    { IFS= read -r cur < "$LANE_DIR/current.pid"; } 2>/dev/null || cur=""
+    case "$cur" in ""|*[!0-9]*) cur="" ;; esac
+    if [ -n "$cur" ] && [ "$cur" -gt 1 ]; then
+      kids="$cur"
+    fi
+  fi
+  if [ -n "${kids// /}" ]; then
+    for p in $kids; do kill -TERM "$p" 2>/dev/null || true; done
+    steps="$(_lane_grace_steps)"
+    while :; do
+      alive=""
+      for p in $kids; do
+        _lane_pid_gone "$p" || alive="$alive $p"
+      done
+      if [ -z "$alive" ] || [ "$n" -ge "$steps" ]; then
+        break
+      fi
+      sleep 0.1 2>/dev/null || true
+      n=$((n + 1))
+    done
+    for p in $alive; do kill -KILL "$p" 2>/dev/null || true; done
+  fi
+  kill -KILL "$LANE_PID" 2>/dev/null || true
+  wait "$LANE_PID" 2>/dev/null || true
+  LANE_PID=""
+  return 0
+}
+
+# _lane_replay_module <i> <k>: print narrow module i's buffered output (its
+# nonce-mode log, or .out on stdout and .err on stderr). 0 when it left any.
+_lane_replay_module() {
+  local i="$1" k="$2" log="${LOOP_LOG[$1]:-}"
+  if [ -n "$log" ]; then
+    [ -f "$log" ] || return 1
+    printf '>>> %s\n' "${LOOP_MODS[$i]}"
+    cat "$log" 2>/dev/null || true
+    return 0
+  fi
+  if [ ! -f "$LANE_DIR/$k.out" ] && [ ! -f "$LANE_DIR/$k.err" ]; then
+    return 1
+  fi
+  printf '>>> %s\n' "${LOOP_MODS[$i]}"
+  cat "$LANE_DIR/$k.out" 2>/dev/null || true
+  cat "$LANE_DIR/$k.err" >&2 2>/dev/null || true
+  return 0
+}
+
+# _lane_abort_replay: EXIT-trap step 2. A loop aborted while the lane's output
+# was still buffered (LANE_PENDING_REPLAY=1): replay what each narrow module
+# left, with its exit status or `none`.
+_lane_abort_replay() {
+  local i=0 k=0 n rc
+  [ "${LANE_PENDING_REPLAY:-0}" = "1" ] || return 0
+  LANE_PENDING_REPLAY=0
+  if [ -z "${LANE_DIR:-}" ] || [ ! -d "$LANE_DIR" ]; then
+    return 0
+  fi
+  echo "scripts/test: loop aborted — replaying the concurrent lane's buffered output" >&2 || true
+  n="${#LOOP_MODS[@]}"
+  while [ "$i" -lt "$n" ]; do
+    if [ "$i" != "$LANE_WIDE_IDX" ]; then
+      k=$((k + 1))
+      if _lane_replay_module "$i" "$k"; then
+        rc=""
+        { IFS= read -r rc < "$LANE_DIR/$k.rc"; } 2>/dev/null || true
+        case "$rc" in ""|*[!0-9]*) rc=none ;; esac
+        printf 'scripts/test: %s exit status: %s (aborted)\n' "${LOOP_MODS[$i]}" "$rc" >&2 || true
+      fi
+    fi
+    i=$((i + 1))
+  done
+  return 0
+}
+
+# _lane_collect <lane_dir> <lane_status>: append the failed modules, in go.work
+# order, to the CALLER's failed / failed_logs arrays (bash dynamic scope). The
+# wide module fails on LANE_WIDE_STATUS and keeps its live log. A narrow module
+# fails on a missing/non-numeric or non-zero .rc, on its mask bit, or on a lane
+# status >= 128; its failed_logs entry is EMPTY, so the absorb attest renders it
+# `unclassified`.
+_lane_collect() {
+  local dir="$1" status="$2" n="${#LOOP_MODS[@]}" i=0 k=0 m rc bad
+  case "$status" in ""|*[!0-9]*) status=255 ;; esac
+  if [ "$status" -ge 128 ]; then
+    printf 'scripts/test: concurrent lane ended with status %s — counting its modules failed\n' "$status" >&2
+  fi
+  while [ "$i" -lt "$n" ]; do
+    m="${LOOP_MODS[$i]}"
+    if [ "$i" = "$LANE_WIDE_IDX" ]; then
+      if [ "$LANE_WIDE_STATUS" != "0" ]; then
+        failed+=("$m")
+        failed_logs+=("${LOOP_LOG[$i]:-}")
+      fi
+      i=$((i + 1))
+      continue
+    fi
+    k=$((k + 1))
+    bad=0
+    rc=""
+    { IFS= read -r rc < "$dir/$k.rc"; } 2>/dev/null || true
+    case "$rc" in
+      ""|*[!0-9]*)
+        printf 'scripts/test: %s left no exit status (concurrent lane died) — counted as failed\n' "$m" >&2
+        bad=1
+        ;;
+      0)
+        if [ "$status" -lt 128 ] && [ $(( (status >> (k - 1)) & 1 )) -eq 1 ]; then
+          printf 'scripts/test: %s exit-status file reads 0 but the lane recorded a failure — counted as failed\n' "$m" >&2
+          bad=1
+        fi
+        ;;
+      *) bad=1 ;;
+    esac
+    if [ "$status" -ge 128 ]; then
+      bad=1
+    fi
+    if [ "$bad" = "1" ]; then
+      failed+=("$m")
+      failed_logs+=("")
+    fi
+    i=$((i + 1))
+  done
+}
+
+# _lane_run_narrow <root>: the narrow lane's body, run as `_lane_run_narrow &`.
+# One module at a time, in go.work order, at -p 1, output to files. It exits
+# with its failure mask (bit k-1 for narrow ordinal k) and never touches the
+# parent's arrays, phase lines or traps.
+_lane_run_narrow() {
+  local root="$1" i=0 k=0 n="${#LOOP_MODS[@]}" m abs log pid wrc st t0 mask=0
+  trap - EXIT
+  set +e
+  while [ "$i" -lt "$n" ]; do
+    if [ "$i" = "$LANE_WIDE_IDX" ]; then
+      i=$((i + 1))
+      continue
+    fi
+    k=$((k + 1))
+    m="${LOOP_MODS[$i]}"
+    log="${LOOP_LOG[$i]:-}"
+    case "$m" in /*) abs="$m" ;; *) abs="$root/${m#./}" ;; esac
+    t0=$SECONDS
+    _loop_argv "$i" 1
+    if [ -n "$log" ]; then
+      (cd "$abs" && _lane_launch "$LANE_DIR/$k.rss" "$LANE_DIR/$k.status" "${LOOP_ARGV[@]}") >"$log" 2>&1 &
+    else
+      (cd "$abs" && _lane_launch "$LANE_DIR/$k.rss" "$LANE_DIR/$k.status" "${LOOP_ARGV[@]}") \
+        >"$LANE_DIR/$k.out" 2>"$LANE_DIR/$k.err" &
+    fi
+    pid=$!
+    printf '%s\n' "$pid" > "$LANE_DIR/current.pid"
+    if wait "$pid"; then wrc=0; else wrc=$?; fi
+    rm -f "$LANE_DIR/current.pid"
+    st="$(_lane_module_status "$wrc" "$LANE_DIR/$k.status")"
+    printf '%s\n' "$st" > "$LANE_DIR/$k.rc"
+    printf '%s\n' "$((SECONDS - t0))" > "$LANE_DIR/$k.secs"
+    if [ "$st" != "0" ]; then
+      mask=$((mask | (1 << (k - 1))))
+    fi
+    i=$((i + 1))
+  done
+  exit "$mask"
+}
+
+# _cgroup_memory_peak_line: inside a gate container only, the whole container's
+# peak memory from the first readable numeric CGROUP_MEMORY_PEAK_FILES entry
+# (v2 memory.peak, else v1 max_usage_in_bytes), in KiB. Otherwise nothing.
+_cgroup_memory_peak_line() {
+  local f v
+  [ "${FISHHAWK_GATE_CONTAINER:-}" = "1" ] || return 0
+  for f in $CGROUP_MEMORY_PEAK_FILES; do
+    [ -r "$f" ] || continue
+    v=""
+    { IFS= read -r v < "$f"; } 2>/dev/null || continue
+    case "$v" in ""|*[!0-9]*) continue ;; esac
+    printf 'scripts/test: cgroup-memory-peak %s\n' "$((v / 1024))" >&2 || true
+    return 0
+  done
+  return 0
+}
+
+# _lane_rss_lines: the lane-rss stderr lines (narrow = max over its modules).
+# Each is omitted when no valid value exists.
+_lane_rss_lines() {
+  local v max="" k=1 n="${#LOOP_MODS[@]}"
+  if v="$(_lane_rss_kib "$LANE_DIR/wide.rss")"; then
+    printf 'scripts/test: lane-rss wide %s\n' "$v" >&2
+  fi
+  while [ "$k" -lt "$n" ]; do
+    if v="$(_lane_rss_kib "$LANE_DIR/$k.rss")"; then
+      if [ -z "$max" ] || [ "$v" -gt "$max" ]; then max="$v"; fi
+    fi
+    k=$((k + 1))
+  done
+  if [ -n "$max" ]; then
+    printf 'scripts/test: lane-rss narrow %s\n' "$max" >&2
+  fi
+  return 0
+}
+
+# _lane_drive: the overlapped loop over LOOP_MODS (see the block above).
+# Appends to the caller's ran / failed / failed_logs.
+_lane_drive() {
+  local w="$LANE_WIDE_IDX" n="${#LOOP_MODS[@]}" i=0 k=0 wm wlog wrc=0 lane_status=0 narrow="" secs
+  wm="${LOOP_MODS[$w]}"
+  wlog="${LOOP_LOG[$w]:-}"
+  while [ "$i" -lt "$n" ]; do
+    if [ "$i" != "$w" ]; then narrow="$narrow ${LOOP_MODS[$i]}"; fi
+    i=$((i + 1))
+  done
+  LANE_PENDING_REPLAY=1
+  _lane_run_narrow "$PWD" &
+  LANE_PID=$!
+  printf 'scripts/test: module lanes: %s at -p %s; concurrently at -p 1:%s\n' "$wm" "$TEST_P" "$narrow" >&2
+  printf '>>> %s\n' "$wm"
+  _phase_begin "test $wm"
+  _loop_argv "$w" "$TEST_P"
+  if [ -n "$wlog" ]; then
+    # `pipefail` keeps the module's status (tee exits 0).
+    (cd "$wm" && _lane_launch "$LANE_DIR/wide.rss" "$LANE_DIR/wide.status" "${LOOP_ARGV[@]}") 2>&1 | tee "$wlog" || wrc=$?
+  else
+    (cd "$wm" && _lane_launch "$LANE_DIR/wide.rss" "$LANE_DIR/wide.status" "${LOOP_ARGV[@]}") || wrc=$?
+  fi
+  LANE_WIDE_STATUS="$(_lane_module_status "$wrc" "$LANE_DIR/wide.status")"
+  _phase_end
+  if wait "$LANE_PID"; then lane_status=0; else lane_status=$?; fi
+  LANE_PID=""
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    if [ "$i" != "$w" ]; then
+      k=$((k + 1))
+      _lane_replay_module "$i" "$k" || true
+    fi
+    i=$((i + 1))
+  done
+  LANE_PENDING_REPLAY=0
+  ran=$((ran + n))
+  _lane_collect "$LANE_DIR" "$lane_status"
+  i=0
+  k=0
+  while [ "$i" -lt "$n" ]; do
+    if [ "$i" != "$w" ]; then
+      k=$((k + 1))
+      secs=""
+      { IFS= read -r secs < "$LANE_DIR/$k.secs"; } 2>/dev/null || true
+      case "$secs" in ""|*[!0-9]*) ;; *) _phase_line "test ${LOOP_MODS[$i]}" "$secs" ;; esac
+    fi
+    i=$((i + 1))
+  done
+  _lane_rss_lines
+  _lane_cleanup
+}
+
+# _module_loop <plain|cov> <mods> <mlist> [tee]: the shared driver of cmd_test
+# (plain) and cmd_test_with_patch_coverage (cov). A parent pre-pass, in go.work
+# order, assigns each module's pkgs, coverage ordinal, profile path (appended
+# to the caller's expected_profiles) and, with `tee`, its nonce-mode log. Then
+# the overlapped or the sequential loop runs, appending to the caller's ran /
+# failed / failed_logs. The callers' epilogues are unchanged.
+_module_loop() {
+  local kind="$1" mods="$2" mlist="$3" tee="${4:-}" m mm pp pkgs slug log cov_idx=0 i=0 n use_lanes=0 loop_t0=$SECONDS
+  LOOP_KIND="$kind"
+  LOOP_MODS=()
+  LOOP_PKGS=()
+  LOOP_PROF=()
+  LOOP_LOG=()
+  LANE_WIDE_IDX=""
+  LANE_WIDE_STATUS=0
+  while IFS= read -r m; do
+    pkgs=""
+    if [ "$kind" = "cov" ]; then
+      while IFS=$'\t' read -r mm pp; do
+        if [ "${mm#./}" = "${m#./}" ]; then pkgs="$pp"; fi
+      done <<< "$mods"
+    fi
+    LOOP_MODS[$i]="$m"
+    LOOP_PKGS[$i]="$pkgs"
+    LOOP_PROF[$i]=""
+    LOOP_LOG[$i]=""
+    # The profile filename is keyed by a per-loop ORDINAL, not a slug of the
+    # module path (#2124): `a/b` and `a_b` both slug to `a_b`. The slug is a
+    # provenance suffix only. `(( ++cov_idx ))` is pre-increment: `(( 0 ))` is
+    # false and would abort under `set -e`.
+    if [ -n "$pkgs" ]; then
+      (( ++cov_idx ))
+      slug="$(printf '%s' "${m#./}" | tr '/' '_')"
+      LOOP_PROF[$i]="$PATCHCOV_DIR/$cov_idx-$slug.out"
+      expected_profiles+=("${LOOP_PROF[$i]}")
+    fi
+    if [ "$tee" = "tee" ]; then
+      LOOP_LOG[$i]="$COVLOG_DIR/$((i + 1)).log"
+    fi
+    if [ -z "$LANE_WIDE_IDX" ] && [ "$(_absorb_norm_dir "$m")" = "backend" ]; then
+      LANE_WIDE_IDX=$i
+    fi
+    i=$((i + 1))
+  done <<< "$mlist"
+  n=$i
+  if [ -z "$LANE_WIDE_IDX" ]; then LANE_WIDE_IDX=0; fi
+  if _lanes_wanted "$n"; then
+    if _lane_mktemp; then
+      use_lanes=1
+    else
+      echo "scripts/test: could not create the module-lane dir — sequential loop" >&2
+    fi
+  fi
+  if [ "$use_lanes" = "1" ]; then
+    _lane_drive
+  else
+    i=0
+    while [ "$i" -lt "$n" ]; do
+      m="${LOOP_MODS[$i]}"
+      log="${LOOP_LOG[$i]}"
+      printf '>>> %s\n' "$m"
+      ran=$((ran + 1))
+      _phase_begin "test $m"
+      _loop_argv "$i" "$TEST_P"
+      if [ -n "$log" ]; then
+        # `pipefail` keeps go test's status (tee exits 0).
+        if ! (cd "$m" && "${LOOP_ARGV[@]}") 2>&1 | tee "$log"; then
+          failed+=("$m"); failed_logs+=("$log")
+        fi
+      elif ! (cd "$m" && "${LOOP_ARGV[@]}"); then
+        failed+=("$m"); failed_logs+=("")
+      fi
+      _phase_end
+      i=$((i + 1))
+    done
+  fi
+  _phase_line test-loop "$((SECONDS - loop_t0))"
+  _cgroup_memory_peak_line
+}
 
 # _report_failed_modules <ran> <module>...: the shared epilogue of every test
 # loop (#3403, #4036) — `scripts/test: N of M modules failed:` plus one
@@ -820,24 +1446,18 @@ _report_failed_modules() {
 
 # cmd_test: every module runs even when an earlier one fails (#4036). Each
 # per-module `go test` is a TESTED command, so `set -e` cannot end the loop at
-# the first red module; the failures are collected and reported together.
+# the first red module; the failures are collected and reported together. The
+# loop is _module_loop's: backend at -p TEST_P beside a -p 1 lane of the other
+# modules (#5819), or the sequential loop when the lanes are off.
 cmd_test() {
-  local mlist m ran=0
-  local failed=()
+  local mlist ran=0
+  local failed=() failed_logs=() expected_profiles=()
   if ! mlist="$(_module_list)"; then
     echo "$NO_MODULES_MSG" >&2
     exit 1
   fi
   _arm_container_lease
-  while IFS= read -r m; do
-    printf '>>> %s\n' "$m"
-    ran=$((ran + 1))
-    _phase_begin "test $m"
-    if ! (cd "$m" && go test -race -p "$TEST_P" -timeout "$TEST_TIMEOUT" ./...); then
-      failed+=("$m")
-    fi
-    _phase_end
-  done <<< "$mlist"
+  _module_loop plain "" "$mlist"
   if [ "${#failed[@]}" -gt 0 ]; then
     _report_failed_modules "$ran" "${failed[@]}"
     exit 1
@@ -1661,67 +2281,29 @@ cmd_test_with_patch_coverage() {
     echo "scripts/test: could not anchor the snapshot digest (no sha256 tool, or snapshot unreadable) — failing the patch-coverage gate closed" >&2
     return 1
   fi
-  # The profile filename is keyed by a per-loop ORDINAL, not by a slug derived
-  # from the module path. A slug (`tr '/' '_'`) is NOT injective — the distinct
-  # valid module paths `a/b` and `a_b` both map to `a_b.out`, so the later
-  # module's `go test` would overwrite the earlier module's profile and every
-  # changed line in the overwritten module would fall inside no remaining
-  # profile block, silently leaving that module's new code ungated. The ordinal
-  # is unique by construction (the loop is sequential); the slug is retained
-  # only as a human-readable SUFFIX for provenance, where a collision is
-  # harmless. `(( ++cov_idx ))` is pre-increment: post-increment returns the old
-  # value, and `(( 0 ))` is false, which aborts under `set -e`.
+  # The per-module loop is _module_loop's (#5819): backend at -p TEST_P beside
+  # a -p 1 lane of the other modules, or the sequential loop when the lanes are
+  # off. Each module that owns changed packages writes its profile under an
+  # ORDINAL name (#2124; see _module_loop).
   #
   # NONCE MODE (#4229): only when the runner handed a valid absorb nonce, each
-  # module's output is ALSO tee'd (stderr folded, as cmd_coverage does) to a
+  # module's output is ALSO captured (stderr folded, as cmd_coverage does) to a
   # per-ordinal log so a failed module can be classified, and a failed loop
   # prints the absorb attest before the summary. `failed_logs` runs parallel to
   # `failed`; `expected_profiles` names the profile every instrumented module
-  # SHOULD have written. Without a nonce the loop runs exactly as before.
-  local m mm pp pkgs slug log cov_idx=0 ran=0 tee_logs=0
+  # SHOULD have written. In overlapped mode a failed NARROW module's log entry
+  # is empty, so it is attested `unclassified` and never absorbed. Without a
+  # nonce the loop runs exactly as before.
+  local ran=0 tee_logs=""
   local failed=() failed_logs=() expected_profiles=()
   if [ -n "$VERIFY_ABSORB_NONCE" ]; then
     if _covlog_mktemp; then
-      tee_logs=1
+      tee_logs=tee
     else
       echo "scripts/test: could not create the per-module log dir — the absorb attest will report failed modules unclassified" >&2
     fi
   fi
-  while IFS= read -r m; do
-    printf '>>> %s\n' "$m"
-    ran=$((ran + 1))
-    pkgs=""
-    while IFS=$'\t' read -r mm pp; do
-      if [ "${mm#./}" = "${m#./}" ]; then pkgs="$pp"; fi
-    done <<< "$mods"
-    log=""
-    if [ "$tee_logs" = "1" ]; then log="$COVLOG_DIR/$ran.log"; fi
-    _phase_begin "test $m"
-    if [ -n "$pkgs" ]; then
-      (( ++cov_idx ))
-      slug="$(printf '%s' "${m#./}" | tr '/' '_')"
-      expected_profiles+=("$PATCHCOV_DIR/$cov_idx-$slug.out")
-      if [ -n "$log" ]; then
-        # `pipefail` keeps go test's status (tee exits 0).
-        if ! (cd "$m" && go test -race -p "$TEST_P" -timeout "$TEST_TIMEOUT" -covermode=atomic \
-          -coverprofile="$PATCHCOV_DIR/$cov_idx-$slug.out" -coverpkg="$pkgs" ./...) 2>&1 | tee "$log"; then
-          failed+=("$m"); failed_logs+=("$log")
-        fi
-      elif ! (cd "$m" && go test -race -p "$TEST_P" -timeout "$TEST_TIMEOUT" -covermode=atomic \
-        -coverprofile="$PATCHCOV_DIR/$cov_idx-$slug.out" -coverpkg="$pkgs" ./...); then
-        failed+=("$m"); failed_logs+=("")
-      fi
-    else
-      if [ -n "$log" ]; then
-        if ! (cd "$m" && go test -race -p "$TEST_P" ./... -timeout "$TEST_TIMEOUT") 2>&1 | tee "$log"; then
-          failed+=("$m"); failed_logs+=("$log")
-        fi
-      elif ! (cd "$m" && go test -race -p "$TEST_P" ./... -timeout "$TEST_TIMEOUT"); then
-        failed+=("$m"); failed_logs+=("")
-      fi
-    fi
-    _phase_end
-  done <<< "$mlist"
+  _module_loop cov "$mods" "$mlist" "$tee_logs"
   if [ "${#failed[@]}" -gt 0 ]; then
     if [ -n "$VERIFY_ABSORB_NONCE" ]; then
       _emit_absorb_attest "$base" "$mods"
@@ -3045,6 +3627,7 @@ EOF
     -e GOLANGCI_LINT_CACHE=/lintcache
     -e GOTOOLCHAIN=local
     -e FISHHAWK_VERIFY_LOCK_PATH=/tmp/fishhawk-verify.lock
+    -e "FISHHAWK_TEST_OVERLAP=$TEST_OVERLAP"
     -e GIT_CONFIG_COUNT=1
     -e GIT_CONFIG_KEY_0=safe.directory
     -e GIT_CONFIG_VALUE_0='*'

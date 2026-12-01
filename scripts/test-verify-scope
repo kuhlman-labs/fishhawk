@@ -87,7 +87,10 @@ assert_ne() { # <desc> <not-expected> <actual>
 #                             pair and exit 1; unset, every `go test` passes.
 #                             FIXTURE_GO_SLEEP=<s> makes every `go test` REALLY
 #                             sleep <s> seconds first, for the phase-timing
-#                             lower bound, #5818; unset, no sleep)
+#                             lower bound, #5818; unset, no sleep.
+#                             FIXTURE_GO_RENDEZVOUS=1: cli touches
+#                             logs/started.cli and backend waits up to 3 s for
+#                             it, writing logs/overlap=yes|no, #5819)
 # <dir>/logs/lint.log         one line per golangci-lint run
 #                             (FIXTURE_LINT_FAIL="backend" makes the listed
 #                             module basenames fail lint with exit 1)
@@ -140,6 +143,18 @@ if [ "\$1" = "test" ]; then
   mod="\$(basename "\$PWD")"
   printf '%s\t%s\n' "\$mod" "\$*" >> "\$FX/logs/go.log"
   if [ -n "\${FIXTURE_GO_SLEEP:-}" ]; then "$REAL_SLEEP" "\$FIXTURE_GO_SLEEP"; fi
+  if [ -n "\${FIXTURE_GO_RENDEZVOUS:-}" ]; then
+    if [ "\$mod" = backend ]; then
+      i=0; res=no
+      while [ "\$i" -lt 60 ]; do
+        if [ -e "\$FX/logs/started.cli" ]; then res=yes; break; fi
+        "$REAL_SLEEP" 0.05; i=\$((i + 1))
+      done
+      printf '%s\n' "\$res" > "\$FX/logs/overlap"
+    else
+      : > "\$FX/logs/started.\$mod"
+    fi
+  fi
   case " \${FIXTURE_GO_FAIL:-} " in
     *" \$mod "*) printf -- '--- FAIL: TestX\nFAIL\texample.com/%s\t0.1s\n' "\$mod"; exit 1 ;;
   esac
@@ -255,6 +270,7 @@ reset_logs() {
   : > "$dir/logs/go.log"; : > "$dir/logs/lint.log"; : > "$dir/logs/gate.log"
   : > "$dir/logs/cov.log"; : > "$dir/logs/sleep.log"
   : > "$dir/logs/stdout.log"; : > "$dir/logs/stderr.log"
+  rm -f "$dir/logs/overlap" "$dir/logs/started."* 2>/dev/null
   rm -rf "$dir/leases" "$dir/leases.lock" "$dir/leases.snapshot" 2>/dev/null
   # Deliberately does NOT touch the verify lock: the B cases SEED a holder before
   # calling run_verify, and clearing it here would silently defeat every one of
@@ -282,8 +298,10 @@ run_fixture() {
         -u FISHHAWK_VERIFY_LOCK_SELF_PID -u FISHHAWK_SKIP_PATCH_COVERAGE \
         -u FISHHAWK_DIFF_BASE -u FISHHAWK_VERIFY_LOCK_WAIT_SECONDS \
         -u FISHHAWK_VERIFY_LOCK_PATH \
+        -u FISHHAWK_TEST_OVERLAP -u FISHHAWK_TEST_LANE_TIME \
         PATH="$fx/bin:$PATH" \
         FISHHAWK_TEST_P=4 \
+        FISHHAWK_TEST_LANE_TIME=off \
         FISHHAWK_TEST_LEASE_DIR="$fx/leases" \
         "${RV_ENV[@]}" \
         "$sh" "$script" "$@"
@@ -369,7 +387,10 @@ rc=$?
 assert_eq "a2 unscoped verify exits 0" "0" "$rc"
 assert_eq "a2 unscoped verify runs a go test per module" "2" "$(go_log_lines "$FX")"
 assert_contains "a2 unscoped backend runs ./..." "$FX/logs/go.log" "backend	test -race"
-assert_contains "a2 unscoped cli runs ./..." "$FX/logs/go.log" "cli	test -race -p 4 ./..."
+# cli is the NARROW module lane since #5819, so it runs at -p 1 (an intended
+# change; backend, the wide lane, keeps -p FISHHAWK_TEST_P).
+assert_contains "a2 unscoped cli runs ./... in the narrow lane at -p 1" "$FX/logs/go.log" "cli	test -race -p 1 ./..."
+assert_contains "a2 unscoped backend runs ./... in the wide lane at -p 4" "$FX/logs/go.log" "backend	test -race -p 4 "
 assert_not_contains "a2 an all-green loop prints no module failure summary" \
   "$FX/logs/stderr.log" "modules failed"
 
@@ -767,6 +788,88 @@ assert_eq "p11 a phase print into a closed stderr never aborts the set -e shell"
 # on stderr, no total, and _phase_at_exit never exits.
 p12_err="$(/bin/bash -c 'FISHHAWK_TEST_LIB_ONLY=1 source "$1"; _phase_begin "lint ./x"; _phase_end; PHASE_TOTAL_T0=$SECONDS; _phase_at_exit; echo survived >&2' _ "$FX/scripts/test" 2>&1 >/dev/null)"
 assert_eq "p12 unarmed helpers print nothing and _phase_at_exit returns" "survived" "$p12_err"
+
+echo "=== L. module lanes (#5819) ==="
+
+# The REAL copied scripts/test through `verify`, on both loops. The go stub's
+# FIXTURE_GO_RENDEZVOUS mode: cli touches logs/started.cli on entry, and
+# backend polls up to 3 s (real sleep) for it, recording logs/overlap=yes|no.
+# In a sequential loop backend runs first, so the marker cannot appear during
+# its wait. run_fixture pins FISHHAWK_TEST_P=4 and no measurer, and scrubs any
+# exported FISHHAWK_TEST_OVERLAP; RV_ENV sets the arm's values.
+lane_overlap() { cat "$FX/logs/overlap" 2>/dev/null; }
+RV_ENV=(FIXTURE_GO_RENDEZVOUS=1)
+run_verify "$FX"
+rc=$?
+assert_eq "L1 full verify (patch-coverage loop) exits 0" "0" "$rc"
+assert_eq "L1 full verify: cli ran concurrently with backend (overlap=yes)" "yes" "$(lane_overlap)"
+assert_contains "L1 the lanes note names both lanes" "$E" \
+  "scripts/test: module lanes: ./backend at -p 4; concurrently at -p 1: ./cli"
+RV_ENV=(FIXTURE_GO_RENDEZVOUS=1 FISHHAWK_SKIP_PATCH_COVERAGE=1)
+run_verify "$FX"
+rc=$?
+assert_eq "L2 plain-loop verify exits 0" "0" "$rc"
+assert_eq "L2 plain loop: cli ran concurrently with backend (overlap=yes)" "yes" "$(lane_overlap)"
+RV_ENV=(FIXTURE_GO_RENDEZVOUS=1 FISHHAWK_TEST_P=1)
+run_verify "$FX"
+rc=$?
+assert_eq "L3 FISHHAWK_TEST_P=1 verify exits 0" "0" "$rc"
+assert_eq "L3 FISHHAWK_TEST_P=1: sequential (overlap=no)" "no" "$(lane_overlap)"
+assert_contains "L3 the TEST_P reason line" "$E" "scripts/test: module lanes off (FISHHAWK_TEST_P=1): sequential loop"
+RV_ENV=(FIXTURE_GO_RENDEZVOUS=1 FISHHAWK_TEST_OVERLAP=0)
+run_verify "$FX"
+rc=$?
+assert_eq "L4 FISHHAWK_TEST_OVERLAP=0 verify exits 0" "0" "$rc"
+assert_eq "L4 FISHHAWK_TEST_OVERLAP=0: sequential (overlap=no)" "no" "$(lane_overlap)"
+assert_contains "L4 cli back at -p 4" "$FX/logs/go.log" "cli	test -race -p 4 ./..."
+assert_contains "L4 the switch reason line" "$E" "scripts/test: module lanes off (FISHHAWK_TEST_OVERLAP=0): sequential loop"
+
+# L5 — per-position failure through verify, on both loops: wide (backend),
+# narrow (cli), both. Exit exactly 1, the right summary, the module's own FAIL
+# output in stdout, and the patch gate never reached.
+for lane_path in cov plain; do
+  for lane_fail in backend cli "backend cli"; do
+    if [ "$lane_path" = plain ]; then
+      RV_ENV=(FISHHAWK_SKIP_PATCH_COVERAGE=1 FIXTURE_GO_FAIL="$lane_fail")
+    else
+      RV_ENV=(FIXTURE_GO_FAIL="$lane_fail")
+    fi
+    run_verify "$FX"
+    rc=$?
+    lane_n=0; lane_exp=""
+    for m in backend cli; do
+      case " $lane_fail " in *" $m "*) lane_n=$((lane_n + 1)); lane_exp="$lane_exp  - ./$m " ;; esac
+    done
+    lane_got="$(grep -E '^  - ' "$E" | tr '\n' ' ')"
+    assert_eq "L5 $lane_path fail=[$lane_fail]: exits exactly 1" "1" "$rc"
+    assert_eq "L5 $lane_path fail=[$lane_fail]: every module ran" "2" "$(go_log_lines "$FX")"
+    assert_contains "L5 $lane_path fail=[$lane_fail]: summary count" "$E" "scripts/test: $lane_n of 2 modules failed:"
+    assert_eq "L5 $lane_path fail=[$lane_fail]: exactly the failed modules are named" "$lane_exp" "$lane_got"
+    assert_contains "L5 $lane_path fail=[$lane_fail]: the module's FAIL output is in stdout" "$O" "--- FAIL: TestX"
+    assert_not_contains "L5 $lane_path fail=[$lane_fail]: the patch gate is never reached" \
+      "$FX/logs/cov.log" "--diff-threshold"
+  done
+done
+
+# L6 — phase lines (#5818 + #5819): the full verify prints exactly one
+# `test ./cli` line and one `test-loop` line, both before the total.
+run_verify "$FX"
+rc=$?
+assert_eq "L6 full verify exits 0" "0" "$rc"
+assert_eq "L6 exactly one 'test ./cli' line" "1" "$(grep -c -E '^scripts/test: phase test \./cli [0-9]+s$' "$E")"
+assert_eq "L6 exactly one 'test-loop' line" "1" "$(grep -c -E '^scripts/test: phase test-loop [0-9]+s$' "$E")"
+assert_order "L6 test ./cli and test-loop precede the total" "$E" "test ./backend" "test ./cli" "test-loop" "total"
+# L7 — the narrow module's line reports REAL elapsed time from its .secs file.
+RV_ENV=(FIXTURE_GO_SLEEP=2 FISHHAWK_SKIP_PATCH_COVERAGE=1)
+run_verify "$FX"
+rc=$?
+assert_eq "L7 plain-loop verify with a sleeping go stub exits 0" "0" "$rc"
+lane_cli_n="$(phase_secs "$E" "test ./cli")"
+if [ -n "$lane_cli_n" ] && [ "$lane_cli_n" -ge 1 ]; then
+  pass "L7 the narrow lane's 2s cli test reports N >= 1 (got ${lane_cli_n}s)"
+else
+  fail "L7 the narrow lane's 2s cli test reports N >= 1 (got '${lane_cli_n}')"
+fi
 
 echo "=== B. verify lock ==="
 

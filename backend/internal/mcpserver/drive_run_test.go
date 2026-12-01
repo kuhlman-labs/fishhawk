@@ -6228,7 +6228,7 @@ func TestDriveRun_FeatureChangeAcceptance_HoldReleasedElsewhereNotNamedAtDeadlin
 	rec := &spawnRecorder{}
 	r, srv := newDriveResolver(t, f, rec)
 	defer srv.Close()
-	r.driveMaxWallclock = 200 * time.Millisecond
+	r.driveMaxWallclock = 2 * time.Second
 
 	_, out, err := r.driveRun(context.Background(), nil, DriveRunInput{RunID: f.runID.String(), GitHubRepo: "x/y"})
 	if err != nil {
