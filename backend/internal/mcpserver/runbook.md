@@ -544,6 +544,27 @@ restarts the clock. A page whose episode has ended, for example because the
 stage was retried or dispatched or the run was cancelled, is never posted. The
 contract and residuals are in `backend/internal/stallwatch/README.md`.
 
+### Merge-base occupancy overdue (`merge_base_overdue` page)
+
+ADR-152 D2 (#4832). With `--enable-stall-watch` (off by default in
+fishhawkd), the watch pages when a run's merge dispatch has occupied its base
+past the ADR-112 merge-queue approval wait (not `--stall-watch-threshold`).
+While it stands, no other queue entry on that base is admitted. The page names
+the remedy by `claim_state` and path:
+
+- inline `dispatched`: the crash-left sweep marks a lost dispatch
+  `dispatch_failed`; otherwise merge or close the pull request.
+- queue or delegated `dispatched` (an orphan with no active entry included):
+  `fishhawk_reconcile_merge`, or merge or close the pull request.
+- `dispatch_failed`: re-arm the claim (mergequeue README § Merge-dispatch
+  ledger) and re-invoke `fishhawk_merge_run`, or merge or close the pull
+  request.
+- no claim: merge or close the pull request.
+
+The page resolves when the occupancy ends (a later
+`merge_base_occupancy_ended` row for the same `occupied_since`); cancelling
+the run does not resolve it.
+
 ### Dispatch hold that will not release itself (`until_merged` page)
 
 A `fishhawk_hold_dispatch` set with `until_merged` releases itself once every

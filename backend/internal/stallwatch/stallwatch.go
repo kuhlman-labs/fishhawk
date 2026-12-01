@@ -1,14 +1,16 @@
 // Package stallwatch runs the background ticker that pages the operator when a
 // failed stage, or a dispatchable decomposition child, has seen no operator or
-// driver act past a threshold (#5497).
+// driver act past a threshold (#5497), or when a merge dispatch has occupied
+// its base past the ADR-112 merge-queue approval wait (ADR-152 D2, #4832).
 //
-// The ticker only schedules. Both scanners live in the server package
-// (Server.ScanFailedStageStalls and Server.ScanUndispatchedChildStalls), which
-// write the stall audit rows and fire the page; this package does not import
-// server, and fishhawkd adapts the two methods to the Scanner signature. The
-// watch never retries, revives, resumes or dispatches anything.
+// The ticker only schedules. The three scanners live in the server package
+// (Server.ScanFailedStageStalls, Server.ScanUndispatchedChildStalls and
+// Server.ScanMergeBaseOverdue), which write the audit rows and fire the page;
+// this package does not import server, and fishhawkd adapts the methods to
+// the Scanner signature. The watch never retries, revives, resumes, merges or
+// dispatches anything.
 //
-// Mirrors the dispatchwatchdog.Ticker pattern. See README.md for both
+// Mirrors the dispatchwatchdog.Ticker pattern. See README.md for the three
 // conditions, every exclusion and the residuals.
 package stallwatch
 
@@ -27,7 +29,8 @@ const (
 	DefaultLookback  = 168 * time.Hour
 )
 
-// Params are one scan's inputs, passed to both scanners.
+// Params are one scan's inputs, passed to every scanner. The merge-base
+// scanner reads its own bound (the approval wait) and ignores Threshold.
 type Params struct {
 	Threshold time.Duration
 	Lookback  time.Duration
@@ -45,12 +48,14 @@ type Report struct {
 // Scanner is one stall scan. An error fails that scan only.
 type Scanner func(ctx context.Context, p Params) (Report, error)
 
-// Ticker runs both scanners immediately and then every Interval.
+// Ticker runs the three scanners immediately and then every Interval.
 type Ticker struct {
 	// FailedStages pages failed stages. Required.
 	FailedStages Scanner
 	// Children pages undispatched decomposition children. Required.
 	Children Scanner
+	// MergeBase pages merge-base occupancies past the approval wait. Required.
+	MergeBase Scanner
 	// Threshold is the quiet period a condition must reach. Required, > 0.
 	Threshold time.Duration
 	// Lookback bounds the failed-run scan. Must be >= Threshold.
@@ -69,8 +74,8 @@ type Ticker struct {
 // refuses to start rather than run a never- or always-firing watch.
 func (t *Ticker) Validate() error {
 	switch {
-	case t.FailedStages == nil || t.Children == nil:
-		return errors.New("stallwatch: both the failed-stage and the child scanner are required")
+	case t.FailedStages == nil || t.Children == nil || t.MergeBase == nil:
+		return errors.New("stallwatch: the failed-stage, child and merge-base scanners are all required")
 	case t.Threshold <= 0:
 		return fmt.Errorf("stallwatch: threshold must be positive, got %s", t.Threshold)
 	case t.Interval <= 0:
@@ -100,8 +105,9 @@ func (t *Ticker) Run(ctx context.Context) error {
 	}
 }
 
-// Tick runs both scanners once with the same Params. Each runs under its own
-// recover, and an error or panic in one WARN-logs without stopping the other.
+// Tick runs the three scanners once with the same Params. Each runs under its
+// own recover, and an error or panic in one WARN-logs without stopping the
+// others.
 func (t *Ticker) Tick(ctx context.Context) {
 	now := time.Now().UTC()
 	if t.Now != nil {
@@ -110,6 +116,7 @@ func (t *Ticker) Tick(ctx context.Context) {
 	p := Params{Threshold: t.Threshold, Lookback: t.Lookback, Now: now}
 	t.runOne(ctx, "failed_stage", t.FailedStages, p)
 	t.runOne(ctx, "child_dispatch", t.Children, p)
+	t.runOne(ctx, "merge_base_overdue", t.MergeBase, p)
 }
 
 func (t *Ticker) runOne(ctx context.Context, name string, scan Scanner, p Params) {
@@ -119,7 +126,7 @@ func (t *Ticker) runOne(ctx context.Context, name string, scan Scanner, p Params
 	}
 	defer func() {
 		if r := recover(); r != nil {
-			logger.LogAttrs(ctx, slog.LevelWarn, "stallwatch: scanner panicked; the other scanner still runs",
+			logger.LogAttrs(ctx, slog.LevelWarn, "stallwatch: scanner panicked; the other scanners still run",
 				slog.String("scanner", name), slog.String("panic", fmt.Sprint(r)))
 		}
 	}()

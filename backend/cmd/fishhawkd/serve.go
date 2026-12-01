@@ -2058,7 +2058,7 @@ func runServe(args []string, logSink io.Writer) int {
 	// Stall watch (#5497): page-only, beside the dispatch watchdog's knobs.
 	enableStallWatch := fs.Bool("enable-stall-watch",
 		envOr("FISHHAWKD_ENABLE_STALL_WATCH", "false") == "true",
-		"start the stall watch ticker (#5497); pages the operator when a failed stage, or a dispatchable decomposition child, has seen no operator or driver act past --stall-watch-threshold. Page-only: it never retries, revives or dispatches. Off by default")
+		"start the stall watch ticker (#5497); pages the operator when a failed stage, or a dispatchable decomposition child, has seen no operator or driver act past --stall-watch-threshold, or when a merge dispatch has occupied its base past the merge-queue approval wait (ADR-112, not --stall-watch-threshold; ADR-152 D2). Page-only: it never retries, revives, merges or dispatches. Off by default")
 	stallWatchThreshold := fs.Duration("stall-watch-threshold",
 		stallwatch.DefaultThreshold,
 		"how long a failed stage or an undispatched decomposition child may go with no operator or driver act before the stall watch pages")
@@ -4001,6 +4001,7 @@ func runServe(args []string, logSink io.Writer) int {
 			ticker := &stallwatch.Ticker{
 				FailedStages: stallWatchScanner(srv.ScanFailedStageStalls),
 				Children:     stallWatchScanner(srv.ScanUndispatchedChildStalls),
+				MergeBase:    stallWatchScanner(srv.ScanMergeBaseOverdue),
 				Threshold:    *stallWatchThreshold,
 				Lookback:     *stallWatchLookback,
 				Interval:     *stallWatchInterval,
@@ -5816,7 +5817,7 @@ func crewResponderRegistry(index *decisionindex.Store) (server.CrewResponderRegi
 // ticker's own Validate, so the boot refusal and the ticker agree (#5497).
 func stallWatchConfigError(threshold, interval, lookback time.Duration) error {
 	noop := func(context.Context, stallwatch.Params) (stallwatch.Report, error) { return stallwatch.Report{}, nil }
-	return (&stallwatch.Ticker{FailedStages: noop, Children: noop,
+	return (&stallwatch.Ticker{FailedStages: noop, Children: noop, MergeBase: noop,
 		Threshold: threshold, Interval: interval, Lookback: lookback}).Validate()
 }
 

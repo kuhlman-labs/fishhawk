@@ -122,6 +122,11 @@ func (s *Server) mergeOnPassReconcileMerged(ctx context.Context, ledger mergeDis
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "merge dispatch: the merge_dispatch_settled row did not land",
 			slog.String("run_id", runID.String()), slog.String("error", err.Error()))
 	}
+	if ok {
+		// ADR-152 D2: the PR is observed merged, so the run's base
+		// occupancy ends in-lock (the single ender).
+		s.endMergeBaseOccupancyInPump(ctx, runID, mergequeue.EndReasonPRMerged, mergeBaseEndSourceMergeOnPass, false)
+	}
 	return ok, reason, detail
 }
 
@@ -312,6 +317,16 @@ func (s *Server) settleMergeDispatchClaim(ctx context.Context, ledger mergeDispa
 				"merge dispatch: releasing the claim did not land; marking it dispatch_failed instead",
 				slog.String("run_id", claim.RunID.String()), slog.String("error", err.Error()))
 			outcome = mergeDispatchUncertain
+		} else {
+			// ADR-152 D2: a typed refusal applied nothing, so a FIRST
+			// dispatch's occupancy ends; an uncertain one (a re-armed
+			// retry, or an orphan release) keeps standing.
+			// The queue path is inside a pump that continues the line.
+			if claim.Path == mergeDispatchPathQueue {
+				s.endMergeBaseOccupancyInPump(wctx, claim.RunID, mergequeue.EndReasonReleased, mergeBaseEndSourceTypedRelease, true)
+			} else {
+				s.endMergeBaseOccupancy(wctx, claim.RunID, mergequeue.EndReasonReleased, mergeBaseEndSourceTypedRelease, true)
+			}
 		}
 	}
 	if outcome == mergeDispatchUncertain {
@@ -560,14 +575,20 @@ type mergeOnPassOutcome struct {
 // Merge-on-pass reasons. Hold reasons leave the entry; eject/drop reasons are
 // the queue's (mergequeue README § "Reasons").
 const (
-	mergeOnPassReasonNoIntent            = "no_merge_intent"
-	mergeOnPassReasonNotLive             = "not_live"
-	mergeOnPassReasonNotPassed           = "not_passed"
-	mergeOnPassReasonNoPinnedMerge       = "no_pinned_merge"
-	mergeOnPassReasonTransient           = "transient"
-	mergeOnPassReasonVerifyNotPassed     = "verify_not_passed"
-	mergeOnPassReasonNotMergeable        = "not_mergeable_yet"
-	mergeOnPassReasonEntryChanged        = "entry_changed"
+	mergeOnPassReasonNoIntent        = "no_merge_intent"
+	mergeOnPassReasonNotLive         = "not_live"
+	mergeOnPassReasonNotPassed       = "not_passed"
+	mergeOnPassReasonNoPinnedMerge   = "no_pinned_merge"
+	mergeOnPassReasonTransient       = "transient"
+	mergeOnPassReasonVerifyNotPassed = "verify_not_passed"
+	mergeOnPassReasonNotMergeable    = "not_mergeable_yet"
+	mergeOnPassReasonEntryChanged    = "entry_changed"
+	// mergeOnPassReasonOccupancyUncertain (ADR-152 D2): the run's own
+	// UNCERTAIN base occupancy stands on another base, so its queue claim is
+	// refused (mergequeue.ErrOccupancyBaseMismatch) until the run's pull
+	// request is observed merged or closed. Not transient: no approval-wait
+	// ExpiryYield, and a re-decide is refused the same way.
+	mergeOnPassReasonOccupancyUncertain  = "occupancy_uncertain"
 	mergeOnPassReasonMergedClaimMismatch = "merged_claim_head_mismatch"
 	// mergeOnPassReasonMergedClaimUnread (#4748 M1): the pull request merged
 	// and the run's dispatch claim could not be read. Not transient: the
@@ -1187,7 +1208,13 @@ func (s *Server) mergeOnPassLocked(ctx context.Context, req mergeOnPassRequest, 
 		p, rerr := s.mergeOnPassReadPR(ctx, target)
 		return rerr == nil && p.Merged
 	}
-	claim, claimed, err := req.Ledger.ClaimMergeDispatch(ctx, e.RunID, mergeDispatchPathQueue, head)
+	claim, claimed, err := mergeOnPassClaim(ctx, req.Ledger, e, head)
+	if errors.Is(err, mergequeue.ErrClaimEntryNotLive) {
+		return held(mergeOnPassReasonEntryChanged, "the queue entry is no longer the base's live entry, so the merge was not claimed: "+err.Error())
+	}
+	if errors.Is(err, mergequeue.ErrOccupancyBaseMismatch) {
+		return held(mergeOnPassReasonOccupancyUncertain, mergeOnPassOccupancyUncertainDetail(err))
+	}
 	if err != nil {
 		return held(mergeOnPassReasonTransient, "the merge dispatch could not be claimed: "+err.Error())
 	}
@@ -1207,7 +1234,13 @@ func (s *Server) mergeOnPassLocked(ctx context.Context, req mergeOnPassRequest, 
 			return held(reason, detail)
 		}
 		if released {
-			claim, claimed, err = req.Ledger.ClaimMergeDispatch(ctx, e.RunID, mergeDispatchPathQueue, head)
+			claim, claimed, err = mergeOnPassClaim(ctx, req.Ledger, e, head)
+			if errors.Is(err, mergequeue.ErrClaimEntryNotLive) {
+				return held(mergeOnPassReasonEntryChanged, "the queue entry is no longer the base's live entry, so the merge was not re-claimed: "+err.Error())
+			}
+			if errors.Is(err, mergequeue.ErrOccupancyBaseMismatch) {
+				return held(mergeOnPassReasonOccupancyUncertain, mergeOnPassOccupancyUncertainDetail(err))
+			}
 			if err != nil {
 				return held(mergeOnPassReasonTransient, "the merge dispatch could not be claimed after the orphaned claim's release: "+err.Error())
 			}
@@ -1392,6 +1425,15 @@ func (s *Server) mergeOnPassReleaseOrphanedClaim(ctx context.Context, ledger mer
 	if err := s.appendMergeDispatchSettledStrict(ctx, claim, string(mergeDispatchRelease), mergeDispatchReasonReleasedOrphanedClaim); err != nil {
 		return false, unrecordedReason,
 			"the orphaned queue claim's merge_dispatch_settled row could not be recorded, so the claim was not released: " + err.Error()
+	}
+	if occ, ok := s.cfg.MergeQueue.(mergequeue.OccupancyStore); ok {
+		// Q2: an orphan's outcome is unknown, so its occupancy is marked
+		// uncertain BEFORE the release: a later typed refusal of the
+		// re-claim cannot end it, and it never moves.
+		if err := occ.MarkMergeBaseOccupancyUncertain(ctx, claim.RunID); err != nil {
+			return false, mergeOnPassReasonOrphanReleaseFailed,
+				"the orphaned queue claim's base occupancy could not be marked uncertain, so the claim was not released: " + err.Error()
+		}
 	}
 	if err := ledger.ReleaseMergeDispatch(ctx, claim); err != nil {
 		return false, mergeOnPassReasonOrphanReleaseFailed,
@@ -1579,6 +1621,9 @@ func (s *Server) mergeOnPassMerged(ctx context.Context, e mergequeue.Entry, head
 	refs mergeOnPassMergedRefs, opts mergeOnPassTailOpts) mergeOnPassOutcome {
 	out := mergeOnPassOutcome{Kind: mergeOnPassMerged, State: mergequeue.StateMerged,
 		Reason: mergeCandidateQueueReasonMergedByQueue, HeadSHA: head, ApprovalBasis: basis}
+	// ADR-152 D2: the merge is a fact, so the base occupancy ends in-lock
+	// first (the single ender; a failure keeps it for the self-heal).
+	s.endMergeBaseOccupancyInPump(ctx, e.RunID, mergequeue.EndReasonPRMerged, mergeBaseEndSourceMergeOnPass, false)
 	resumeHeld := func(detail string) mergeOnPassOutcome {
 		return mergeOnPassOutcome{Kind: mergeOnPassHeld, Reason: mergeQueueResumeReasonUnrecorded, Detail: detail, HeadSHA: head, ApprovalBasis: basis}
 	}
@@ -1740,4 +1785,12 @@ func (s *Server) recordMergeQueueOverlapRefusal(ctx context.Context, runRow *run
 		Payload:      payload,
 	})
 	return err
+}
+
+// mergeOnPassOccupancyUncertainDetail is the occupancy_uncertain hold's
+// detail: the occupied base and the remedy (the hold repeats every pump
+// until the run's pull request is observed merged or closed).
+func mergeOnPassOccupancyUncertainDetail(err error) string {
+	return "an earlier merge dispatch of this run has an uncertain outcome and its base occupancy never moves (ADR-152 D2), so the queue claim was refused: " +
+		err.Error() + ". It ends only when the run's pull request is observed merged or closed; merge or close it, or point it back at the occupied base"
 }

@@ -278,6 +278,7 @@ func (s *Server) resolveReviewStageOnMerge(ctx context.Context, target *run.Run,
 	// review bookkeeping. A forge-side merge (or close) is a fact whatever
 	// the ADR-036 gate below decides, so a held implement review must never
 	// keep the next held pass waiting on a PR that already merged.
+	s.endMergeBaseOccupancyOnPRResolved(ctx, target.ID, merged) // ADR-152 D2: a forge merge or close ends the base occupancy
 	s.mergeCandidateQueueOnPRResolved(ctx, target.ID, merged)
 
 	if merged {

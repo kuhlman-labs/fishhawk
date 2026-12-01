@@ -155,7 +155,7 @@ const mergeOverlapReasonMaxBytes = 2000
 //     overlap_check_failed and 503 overlap_override_unrecorded stay TOOL
 //     ERRORS: both are retryable failures, not preconditions.
 type MergeRunOutput struct {
-	Status string `json:"status" jsonschema:"one of merged, timeout, run_terminal, checks_pending, conflicting, behind_base, merge_candidate_unverified, merge_candidate_verify_failed, merge_candidate_held, acceptance_stale, approval_dismissed, forge_approval_required, review_coverage_incomplete, queued, overlapping_implement_in_flight, overlap_undetermined"`
+	Status string `json:"status" jsonschema:"one of merged, timeout, run_terminal, checks_pending, conflicting, behind_base, merge_candidate_unverified, merge_candidate_verify_failed, merge_candidate_held, acceptance_stale, approval_dismissed, forge_approval_required, review_coverage_incomplete, queued, merge_queue_owns_merge, merge_queue_owns_base, overlapping_implement_in_flight, overlap_undetermined"`
 	// RunState is the run's lifecycle state at resolution (succeeded on a
 	// settled merge; failed/cancelled on the run_terminal backstop).
 	RunState string `json:"run_state,omitempty" jsonschema:"the run's lifecycle state at resolution"`
@@ -179,7 +179,7 @@ type MergeRunOutput struct {
 	// server reports details.verdict_recorded.
 	VerdictRecorded bool  `json:"verdict_recorded" jsonschema:"true when this call appended the chained merge_verdict_recorded audit entry; false on checks_pending, either reason (provenance is not inferred there); on conflicting, true only for the post-verdict variant (the pull request turned conflicting after the conflict guard read it, so the verdict is recorded)"`
 	AlreadyRecorded bool  `json:"already_recorded" jsonschema:"true when the endpoint found an existing merge_verdict_recorded row (idempotent resume) and re-dispatched the merge without a duplicate append; false on checks_pending (either reason) and conflicting"`
-	VerdictSequence int64 `json:"verdict_sequence,omitempty" jsonschema:"the merge_verdict_recorded row's audit sequence — the anchor the terminal await polls past; on checks_pending (either reason) and on the post-verdict conflicting variant it is the durable verdict row's sequence when the server surfaced it"`
+	VerdictSequence int64 `json:"verdict_sequence,omitempty" jsonschema:"the merge_verdict_recorded row's audit sequence — the anchor the terminal await polls past; on checks_pending (either reason), on the post-verdict conflicting variant and on merge_queue_owns_base's backstop form it is the durable verdict row's sequence when the server surfaced it"`
 	// ChecksPendingReason / MergeableState / BlockedBy / Resumable ride
 	// status checks_pending only (#4676), from the 409's details.
 	ChecksPendingReason string `json:"checks_pending_reason,omitempty" jsonschema:"on checks_pending only: checks_pending (GitHub reports the pull request in unstable status) or not_merge_ready (a head-pinned GitHub dispatch refused before any merge request because GitHub does not report the pull request merge-ready at the verified head; nothing was merged or armed). Absent from an older backend"`
@@ -201,19 +201,19 @@ type MergeRunOutput struct {
 	// NextAction surfaces the operator post-merge dev-host step (the reused
 	// postMergeStep) on status=merged. Per ADR-038 the MCP surface never
 	// mutates the host, so this is SURFACED, not invoked.
-	NextAction *SuggestedAction `json:"next_action,omitempty" jsonschema:"on status=merged, the operator post-merge dev-host step (scripts/dev post-merge) — surfaced for you to run, never invoked by the tool (ADR-038); on behind_base / merge_candidate_unverified / merge_candidate_verify_failed, the verb that clears the merge-candidate refusal (fishhawk_rebase_run_branch, fishhawk_await_stage or fishhawk_fixup_stage); on merge_candidate_held, fishhawk_get_run_status (admission is automatic; watch merge_candidate_queue); on acceptance_stale, the acceptance re-run verb with the stage_id; on approval_dismissed, the approve_pr ritual; on forge_approval_required, details.next_step (approve_pr ritual, dismiss_review naming the CHANGES_REQUESTED reviewer, fishhawk_merge_run for retry_after, none for configure_identity_provider or a forge without approval binding); on review_coverage_incomplete, fishhawk_rerun_review or fishhawk_await_review; on queued and merge_queue_owns_merge, fishhawk_get_merge_queue (watch the base's line); on overlapping_implement_in_flight, fishhawk_await_stage on the blocking run's stage; on overlap_undetermined, fishhawk_merge_run with allow_overlap (an audited override)"`
+	NextAction *SuggestedAction `json:"next_action,omitempty" jsonschema:"on status=merged, the operator post-merge dev-host step (scripts/dev post-merge) — surfaced for you to run, never invoked by the tool (ADR-038); on behind_base / merge_candidate_unverified / merge_candidate_verify_failed, the verb that clears the merge-candidate refusal (fishhawk_rebase_run_branch, fishhawk_await_stage or fishhawk_fixup_stage); on merge_candidate_held, fishhawk_get_run_status (admission is automatic; watch merge_candidate_queue); on acceptance_stale, the acceptance re-run verb with the stage_id; on approval_dismissed, the approve_pr ritual; on forge_approval_required, details.next_step (approve_pr ritual, dismiss_review naming the CHANGES_REQUESTED reviewer, fishhawk_merge_run for retry_after, none for configure_identity_provider or a forge without approval binding); on review_coverage_incomplete, fishhawk_rerun_review or fishhawk_await_review; on queued, merge_queue_owns_merge and merge_queue_owns_base, fishhawk_get_merge_queue (watch the base's line); on overlapping_implement_in_flight, fishhawk_await_stage on the blocking run's stage; on overlap_undetermined, fishhawk_merge_run with allow_overlap (an audited override)"`
 	Message    string           `json:"message,omitempty" jsonschema:"actionable explanation on the timeout / run_terminal / checks_pending (including reason not_merge_ready, which names mergeable_state and the remedy) / conflicting (including the post-verdict variant) / merge-candidate / merge-readiness / merge-overlap statuses"`
 	// QueuePosition / AnchoredHeadSHA / LiveRunID ride status
 	// merge_candidate_held (ADR-092 / #4200), from the 409's details, and
 	// status queued (ADR-093 slice 1, E87.4 / #4295), from the 202 body.
 	QueuePosition   int    `json:"queue_position,omitempty" jsonschema:"on merge_candidate_held and queued: the run's 1-based place among its base's held entries (omitted when the run holds the line)"`
 	AnchoredHeadSHA string `json:"anchored_head_sha,omitempty" jsonschema:"on merge_candidate_held and queued: the PR head the entry is anchored to (admission re-reads and may auto-advance it)"`
-	LiveRunID       string `json:"live_run_id,omitempty" jsonschema:"on merge_candidate_held and queued: the run holding the base's merge-candidate line, when one does"`
+	LiveRunID       string `json:"live_run_id,omitempty" jsonschema:"on merge_candidate_held and queued: the run holding the base's merge-candidate line, when one does; on an ADR-152 owned-base queued answer it is shown only when your token holds read:audit"`
 	// QueueState / EntryID / BaseRef / AlreadyQueued / IntentSequence ride
 	// status queued only (ADR-093 slice 1), from the 202 body.
 	QueueState     string `json:"queue_state,omitempty" jsonschema:"on queued: live (the run holds its base's line; its merge-candidate pass runs there) or held (waiting at queue_position)"`
 	EntryID        string `json:"entry_id,omitempty" jsonschema:"on queued: the merge-queue entry id"`
-	BaseRef        string `json:"base_ref,omitempty" jsonschema:"on queued: the base ref whose queue the run entered"`
+	BaseRef        string `json:"base_ref,omitempty" jsonschema:"on queued: the base ref whose queue the run entered; on merge_queue_owns_base: the owned base (empty with base_unknown)"`
 	AlreadyQueued  bool   `json:"already_queued,omitempty" jsonschema:"on queued: true when the entry already carried merge intent, so this call wrote nothing"`
 	IntentSequence int64  `json:"intent_sequence,omitempty" jsonschema:"on queued: the audit sequence of the merge_queue_entered row that recorded your merge intent and verdict"`
 	// MergeQueueIneligible rides the behind_base / merge_candidate_unverified
@@ -221,7 +221,7 @@ type MergeRunOutput struct {
 	// details.merge_queue_ineligible, the eligibility reason codes that kept
 	// the run OUT of the merge queue. Absent when the endpoint did not
 	// evaluate eligibility (no queue wired, or an older backend).
-	MergeQueueIneligible []string `json:"merge_queue_ineligible,omitempty" jsonschema:"on behind_base / merge_candidate_unverified / merge_candidate_held: why the run was NOT enqueued (not_approved, changes_requested, review_pending, review_coverage_incomplete, acceptance_not_eligible, acceptance_stale, checks_not_green, checks_red, blocking_concern_open, undeterminable); nothing was written. Clear each, then re-invoke"`
+	MergeQueueIneligible []string `json:"merge_queue_ineligible,omitempty" jsonschema:"on behind_base / merge_candidate_unverified / merge_candidate_held / merge_queue_owns_base: why the run was NOT enqueued (not_approved, changes_requested, review_pending, review_coverage_incomplete, acceptance_not_eligible, acceptance_stale, checks_not_green, checks_red, blocking_concern_open, undeterminable); nothing was written. Clear each, then re-invoke"`
 	// Note restates the split-identity contract: the PR-approval review stays a
 	// gh step under the operator's OWN GitHub identity (option a, App-identity
 	// approval deferred to E39). Approve BEFORE merging: on GitHub a head-pinned
@@ -241,7 +241,10 @@ type MergeRunOutput struct {
 	// sharing files with the run being merged, from a best-effort live read
 	// made after the merge flow returns. Never refuses; nil when the read
 	// failed (a token without read:audit) or against an older backend.
-	ScopeOverlap *scopeOverlap `json:"scope_overlap,omitempty" jsonschema:"informational (#4118): every OTHER non-terminal run in the repo whose effective scope shares exact paths with the run being merged (overlaps[] with run_id, issue_ref, decomposed_from, stage, stage_state, paths). Merging while one of them is mid-implement can leave it in a category-B dead end — check it before its next stage. This informational field never refuses the merge (the merge overlap guard, status overlapping_implement_in_flight, does — #4119); absent when the read failed (a token without read:audit) or against an older backend"`
+	// BaseOwnership rides status merge_queue_owns_base (ADR-152 D1-D2,
+	// #4832), decoded from the 409's details.
+	BaseOwnership *mergeBaseOwnership `json:"base_ownership,omitempty" jsonschema:"on merge_queue_owns_base: who owns the pull request's base — base_ref (empty with base_unknown), backstop and retryable (the claim backstop refused after the verdict was recorded; re-invoke), the live/held/occupancy/reservation counts and, ONLY when the caller's token holds read:audit, the owner run ids. Without read:audit details_withheld is true and required_scope names read:audit"`
+	ScopeOverlap  *scopeOverlap       `json:"scope_overlap,omitempty" jsonschema:"informational (#4118): every OTHER non-terminal run in the repo whose effective scope shares exact paths with the run being merged (overlaps[] with run_id, issue_ref, decomposed_from, stage, stage_state, paths). Merging while one of them is mid-implement can leave it in a category-B dead end — check it before its next stage. This informational field never refuses the merge (the merge overlap guard, status overlapping_implement_in_flight, does — #4119); absent when the read failed (a token without read:audit) or against an older backend"`
 }
 
 // mergeRunNote is the split-identity reminder surfaced on every response.
@@ -486,7 +489,14 @@ Statuses:
                      re-invoke once the pass is green. An INELIGIBLE
                      run keeps the behind_base / merge_candidate_unverified /
                      merge_candidate_held status and nothing is written;
-                     merge_queue_ineligible names the reason codes.
+                     merge_queue_ineligible names the reason codes. ADR-152
+                     D1-D2 (#4832) also answers queued for a LEVEL run whose
+                     base another run owns (a live or held entry, an
+                     unresolved landing reservation, or another run's merge
+                     dispatch still occupying the base): it joins the tail
+                     with your merge intent instead of merging inline, and
+                     the message names why admission waits. live_run_id is
+                     then shown only when your token holds read:audit.
   - "merge_queue_owns_merge" — ADR-093 D2/D3 (E87.5 / #4296): the run has
                      an active merge-queue entry (live or held, any phase)
                      carrying your merge intent and a head-pinned merge seam
@@ -495,6 +505,24 @@ Statuses:
                      Immediate: nothing recorded, nothing merged. next_action
                      names fishhawk_get_merge_queue. A PR that already merged
                      answers merged instead.
+  - "merge_queue_owns_base" — ADR-152 D1-D2 (#4832): another run owns this
+                     pull request's base and the run could NOT join its
+                     line. Immediate. Three forms: the run is not
+                     merge-queue eligible (merge_queue_ineligible names the
+                     reasons; nothing recorded); base_ownership.base_unknown
+                     (the gate could not resolve the base and another run
+                     owns a base of the repository; nothing recorded); or
+                     base_ownership.backstop (another run took the base
+                     between the pre-check and the merge-dispatch claim:
+                     nothing claimed, nothing written to the forge, the
+                     verdict is recorded at verdict_sequence; re-invoke and
+                     the run joins the line, unless base_unknown is also
+                     set: then, as on the base_unknown form, a re-invoke is
+                     refused until no base of the repository is owned and
+                     never queues). base_ownership carries the
+                     owner counts, and the owner run ids ONLY when your
+                     token holds read:audit (otherwise details_withheld).
+                     next_action names fishhawk_get_merge_queue.
   - "overlapping_implement_in_flight" — the merge overlap guard (#4119):
                      ANOTHER live run in this repository (outside this run's
                      lineage) has a conflict-resolution pass dispatched or
@@ -571,8 +599,9 @@ Tool errors:
     NOT queued and the call is retryable; re-invoke),
     merge_queue_unreadable / merge_lock_unavailable (503 — ADR-093
     slice 2: the queue's ownership of the merge could not be read, or the
-    run's merge-intent lock could not be taken within its bound; nothing was
-    recorded and the call is retryable; re-invoke),
+    run's merge-intent lock could not be taken within its bound; ADR-152
+    #4832: whether another run owns the pull request's base could not be
+    read; nothing was recorded and the call is retryable; re-invoke),
     merge_already_dispatched (409 — ADR-093 approval condition D1: the run's
     ONE merge dispatch is already claimed by the queue, the delegated arm or
     an earlier inline dispatch, so the forge was not called; a dispatched
@@ -597,7 +626,12 @@ Tool errors:
     Re-invoke once the head settles and, on a declared approval gate, is
     re-approved: the re-invoke re-gates at the new head),
     merge_dispatch_unclaimed (503 — the dispatch claim could not be written;
-    nothing dispatched; retryable),
+    nothing dispatched; retryable), merge_occupancy_uncertain (409 — ADR-152
+    D2: an earlier merge dispatch of this run has an uncertain outcome, so
+    its base occupancy stands on the base the message names and never moves;
+    nothing claimed or written to the forge; NOT retryable until the pull
+    request is observed merged or closed: merge or close it, or point it back
+    at that base),
     overlap_check_failed (502 — the merge overlap guard could not read the
     forge, the live runs or a run's stages, so it refused; retryable;
     re-invoke, or override with allow_overlap), overlap_override_unrecorded
@@ -886,6 +920,132 @@ func queueOwnsMergeOutput(ae *apiError, repo string, runID uuid.UUID, start time
 			Precondition: "the run's merge-queue entry carries your merge intent (merge_queue_owns_merge)",
 			Consumes:     consumesNone,
 			Reason:       "ADR-093 D3: the queue merges the run itself, pinned to the verified head, on its green pass; watch the line instead of re-invoking fishhawk_merge_run",
+		},
+	}
+}
+
+// isQueueOwnsBase reports whether err is the backend's 409
+// merge_queue_owns_base (ADR-152 D1-D2, #4832): another run's live or held
+// queue entry, unresolved landing reservation or merge-dispatch occupancy
+// owns the pull request's base, and this run could not join the line.
+func isQueueOwnsBase(err error) (*apiError, bool) {
+	var ae *apiError
+	if errors.As(err, &ae) && ae.StatusCode == http.StatusConflict && ae.Code == "merge_queue_owns_base" {
+		return ae, true
+	}
+	return nil, false
+}
+
+// mergeBaseOwnership rides status merge_queue_owns_base, decoded from the
+// 409's details. The owner run ids render only to a read:audit caller; any
+// other caller gets the counts, details_withheld and required_scope.
+type mergeBaseOwnership struct {
+	BaseRef           string   `json:"base_ref,omitempty" jsonschema:"the base ref another run owns; empty with base_unknown"`
+	BaseUnknown       bool     `json:"base_unknown,omitempty" jsonschema:"true when the merge-candidate gate could not resolve the pull request's base and another run owns a base of the repository: the inline merge is refused, nothing recorded; a re-invoke is refused the same way and never queues the run until no base of the repository is owned"`
+	Backstop          bool     `json:"backstop,omitempty" jsonschema:"true when another run took the base between the ownership pre-check and the merge-dispatch claim: nothing was claimed and nothing written to the forge, but the merge verdict is recorded (verdict_sequence); re-invoke fishhawk_merge_run to join the line (with base_unknown the re-invoke does not queue: wait until no base of the repository is owned)"`
+	Retryable         bool     `json:"retryable,omitempty" jsonschema:"true on the backstop form: a re-invoke joins the line behind the owner, except with base_unknown, where it is refused until no base of the repository is owned"`
+	LiveCount         int      `json:"live_count" jsonschema:"other runs' live queue entries on the base"`
+	HeldCount         int      `json:"held_count" jsonschema:"other runs' held queue entries (yielded included) on the base"`
+	OccupancyCount    int      `json:"occupancy_count" jsonschema:"other runs' merge-dispatch occupancies on the base"`
+	ReservationCount  int      `json:"reservation_count" jsonschema:"other runs' unresolved landing reservations on the base"`
+	LiveRunIDs        []string `json:"live_run_ids,omitempty" jsonschema:"read:audit only: the runs holding the base's live entry"`
+	HeldRunIDs        []string `json:"held_run_ids,omitempty" jsonschema:"read:audit only: the runs with a held entry on the base"`
+	OccupyingRunIDs   []string `json:"occupying_run_ids,omitempty" jsonschema:"read:audit only: the runs whose merge dispatch occupies the base"`
+	ReservationRunIDs []string `json:"reservation_run_ids,omitempty" jsonschema:"read:audit only: the runs owning an unresolved landing reservation on the base"`
+	DetailsWithheld   bool     `json:"details_withheld,omitempty" jsonschema:"true when the caller's token lacks read:audit: only the counts are known"`
+	RequiredScope     string   `json:"required_scope,omitempty" jsonschema:"with details_withheld: the scope that unlocks the owner run ids (read:audit)"`
+}
+
+// detailStringList reads a string array from a detail map that crossed an
+// HTTP JSON boundary; a wrong-typed value is nil and a non-string or blank
+// member is skipped.
+func detailStringList(details map[string]any, key string) []string {
+	raw, _ := details[key].([]any)
+	var out []string
+	for _, v := range raw {
+		if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// mergeBaseOwnershipFrom decodes merge_queue_owns_base's details
+// DEFENSIVELY: a member that does not decode reads as its zero value, and an
+// absent count falls back to the length of its decoded list.
+func mergeBaseOwnershipFrom(details map[string]any) *mergeBaseOwnership {
+	out := &mergeBaseOwnership{}
+	out.BaseRef, _ = details["base_ref"].(string)
+	out.BaseUnknown, _ = details["base_unknown"].(bool)
+	out.Backstop, _ = details["backstop"].(bool)
+	out.Retryable, _ = details["retryable"].(bool)
+	out.DetailsWithheld, _ = details["details_withheld"].(bool)
+	out.RequiredScope, _ = details["required_scope"].(string)
+	out.LiveRunIDs = detailStringList(details, "live_run_ids")
+	out.HeldRunIDs = detailStringList(details, "held_run_ids")
+	out.OccupyingRunIDs = detailStringList(details, "occupying_run_ids")
+	out.ReservationRunIDs = detailStringList(details, "reservation_run_ids")
+	count := func(key string, decoded int) int {
+		if n, ok := detailInt(details, key); ok && n >= 0 {
+			return n
+		}
+		return decoded
+	}
+	out.LiveCount = count("live_count", len(out.LiveRunIDs))
+	out.HeldCount = count("held_count", len(out.HeldRunIDs))
+	out.OccupancyCount = count("occupancy_count", len(out.OccupyingRunIDs))
+	out.ReservationCount = count("reservation_count", len(out.ReservationRunIDs))
+	return out
+}
+
+// queueOwnsBaseOutput builds the IMMEDIATE status=merge_queue_owns_base
+// checkpoint (ADR-152 D1-D2, #4832). Nothing merged and nothing was written
+// to the forge, so every merge flag is false; the backstop form alone carries
+// the durable verdict's sequence (provenance is not inferred, as on
+// checks_pending). NextAction names fishhawk_get_merge_queue on the run's
+// repository and the owned base.
+func queueOwnsBaseOutput(ae *apiError, repo string, runID uuid.UUID, start time.Time) MergeRunOutput {
+	prURL, _ := ae.Details["pr_url"].(string)
+	own := mergeBaseOwnershipFrom(ae.Details)
+	params := map[string]string{"run_id": runID.String()}
+	if repo != "" {
+		params["repo"] = repo
+	}
+	if own.BaseRef != "" {
+		params["base_ref"] = own.BaseRef
+	}
+	msg := ae.Message
+	if strings.TrimSpace(msg) == "" {
+		msg = "another run owns this pull request's base (ADR-152 D1), so the run was neither merged nor queued. Watch the line with fishhawk_get_merge_queue, then re-invoke fishhawk_merge_run."
+	}
+	var reason string
+	switch {
+	case own.BaseUnknown:
+		// Checked first: with the base unresolved a re-invoke never queues;
+		// it is refused the same way while any base of the repository is
+		// owned (the backstop form included).
+		reason = "ADR-152 D1: the merge-candidate gate could not resolve this pull request's base and another run owns a base of the repository, so a re-invoke is refused the same way and does NOT queue the run; wait until fishhawk_get_merge_queue shows the repository's lines empty, then re-invoke fishhawk_merge_run"
+	case own.Backstop:
+		reason = "ADR-152 D1 backstop: another run took the base after the pre-check; nothing was claimed or written to the forge, so re-invoke fishhawk_merge_run, which then joins the line behind that run"
+	default:
+		reason = "ADR-152 D1: another run's queue entry, landing reservation or merge dispatch owns the base; clear what the message names (merge_queue_ineligible) and re-invoke fishhawk_merge_run, which then joins the line"
+	}
+	return MergeRunOutput{
+		Status:               "merge_queue_owns_base",
+		PRURL:                prURL,
+		WaitedSeconds:        time.Since(start).Seconds(),
+		Note:                 mergeRunNote,
+		Message:              msg,
+		VerdictSequence:      mergeVerdictSequenceFrom(ae.Details),
+		BaseRef:              own.BaseRef,
+		MergeQueueIneligible: mergeQueueIneligibleFrom(ae.Details),
+		BaseOwnership:        own,
+		NextAction: &SuggestedAction{
+			Action:       "fishhawk_get_merge_queue",
+			Params:       params,
+			Precondition: "another run owns this pull request's base (merge_queue_owns_base)",
+			Consumes:     consumesNone,
+			Reason:       reason,
 		},
 	}
 }
@@ -1754,6 +1914,13 @@ func (r *runResolver) mergeRunCore(ctx context.Context, _ *mcp.CallToolRequest, 
 		// here cannot change that, so return at once.
 		if qae, owned := isQueueOwnsMerge(merr); owned {
 			return nil, queueOwnsMergeOutput(qae, run.Repo, runID, start), nil
+		}
+		// ADR-152 D1-D2 (#4832): another run owns the pull request's base
+		// and this run could not join its line (ineligible, base unknown) or
+		// lost the base to the claim backstop; waiting here cannot change
+		// that, so return at once.
+		if bae, owned := isQueueOwnsBase(merr); owned {
+			return nil, queueOwnsBaseOutput(bae, run.Repo, runID, start), nil
 		}
 		ae, pending := isChecksPending(merr)
 		if !pending {

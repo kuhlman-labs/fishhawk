@@ -126,6 +126,12 @@ untenanted); a non-UUID account is `ErrInvalidRequest`.
     (`TestAdmitNext_SkipsYieldedRows`).
   - Empty base, or a base holding only yielded entries → zero `Admission`
     (`Entry` nil).
+  - No live entry on an OCCUPIED base (§ "Base ownership") → only the one
+    occupant's own UNMARKED held entry is admitted, ahead of the line
+    (`Occupant=true`); otherwise nothing is admitted and `Occupied` names the
+    occupants (`Entry` nil)
+    (`TestBaseOwnAdmit_OccupiedBaseAdmitsNothing`,
+    `TestBaseOwnAdmit_OccupantEntryAdmittedAhead`).
 - **`Unadmit(id, epoch)`**: `live` → `held` at its ORIGINAL place
   (`enqueued_at` kept), phase and `admitted_at` cleared. Caller: the pump's
   transient admission failure
@@ -543,8 +549,11 @@ transaction (`rebindCandidateEpochTx`). A commit carrying the pre-bump epoch
 then changes nothing, and a candidate built while its entry was held still
 commits after admission
 (`TestRecordVerdict_HeldBuiltCandidateCommitsAfterAdmission`,
-`TestAdmitNext_RebindsWithoutInvalidating`). Admission changes no order, so
-it invalidates nothing and leaves the train revision alone.
+`TestAdmitNext_RebindsWithoutInvalidating`). A plain admission changes no
+order, so it invalidates nothing and leaves the train revision alone. The
+occupant admission (§ "Base ownership") is the exception: it admits the
+occupant's entry AHEAD of held entries, so it runs through `reorderStep` with
+cause `promoted` like a `Promote`.
 
 ### Merge-dispatch ledger
 
@@ -613,7 +622,10 @@ it invalidates nothing and leaves the train revision alone.
     cancel, 403 that may be a rate limit, 404, a generic GraphQL error):
     **`MarkMergeDispatchFailed(runID, cause)`** moves the claim to
     `dispatch_failed` (first cause and time kept). It is UPDATED, never
-    deleted, so nothing re-dispatches on its own.
+    deleted, so nothing re-dispatches on its own. The SAME statement marks
+    the run's base occupancy, if any, uncertain (§ "Base ownership"), so it
+    never moves and no typed release ends it
+    (`TestBaseOwnMarkFailed_SetsUncertainAt`).
   - The ledger write runs on `context.WithoutCancel` with a bounded timeout,
     so a cancelled request cannot strand a `dispatched` claim; a release
     that does not land is recorded as `dispatch_failed` instead. Each
@@ -884,6 +896,108 @@ serializer): dropped `run_terminal`, `run_cancelled`, `pr_merged_externally`,
 `pass_not_startable`. Re-open releases (#4352, server-owned, dropped):
 `reopened_for_fixup`, `reopened_for_conflict_resolution`, `head_reset`.
 
+## Base ownership
+
+ADR-152 D1-D2 (#4832, migration 0126). `merge_base_occupancies` holds one
+row per run whose merge-dispatch claim is bound to a base: the run OCCUPIES
+that (account, repo, base) until its dispatch is observed merged or closed,
+or a first dispatch's typed refusal ends it. Two capabilities, each pinned on
+`PostgresStore` and reached by type assertion: `BaseOwnershipStore`
+(`store_ownership.go`, `store_ownership_claim.go`) and `OccupancyStore`
+(`store_occupancy.go`).
+
+**Who owns a base.** `OwnershipSnapshot.Owned()` is the ONE decision the
+read-only pre-check (`BaseOwnership`) and the claim (`ClaimMergeDispatchAt`
+with `RequireBaseFree`) share. It follows ADR-152 D1 as amended by
+Amendment A2 (docs/adr/152-per-base-merge-ownership.md), in this order:
+
+1. the run's own claim in any state → not owned (the claim's UNIQUE `run_id`
+   answers, so a `dispatch_failed` claim is `merge_already_dispatched`);
+2. the run's own live or held entry on THIS account, repo and base that
+   carries NO merge intent → owned (A2 item 3: only an intent-bearing own
+   entry is excluded; that run is refused `merge_queue_owns_merge` before the
+   pre-check and merges through the queue's merge-on-pass);
+3. another run's live entry → owned;
+4. another run's unresolved landing reservation on the base's train → owned;
+5. another run's occupancy → owned;
+6. another run's held entry, yielded included → owned, for the occupant too
+   (A2 item 2: an occupant re-claims inline only on an otherwise empty base;
+   otherwise it enqueues and admission admits its entry next);
+7. otherwise not owned.
+
+**The occupant's own entry goes next (A2 item 1).** On a base the run X
+occupies, admission admits only X's own non-yielded held entry, ahead of
+other runs' held entries (an ADR-150 D4 order mutation: a reorder recorded as
+`promoted` invalidates the suffix it changes; an entry already first is a
+plain admission). It is not admitted while another run's entry is live, and a
+protected position (`promoteTarget`: a busy position 1, the derived train's
+head holding a live candidate, or an entry a landing reservation names) is
+never displaced: X's entry is placed directly behind the last protected
+entry, as a promotion would place it, and the base waits for D2's End or
+Bound. A yielded X entry rejoins only through ADR-112's re-probe clear.
+
+**The claim.** `ClaimMergeDispatchAt` runs ONE transaction under the base
+lock: the run's existing claim → `ErrAlreadyDispatched`; on path `queue` the
+claiming entry must still be the base's live entry at its admission epoch
+(`ErrClaimEntryNotLive`, nothing written, the forge never called); with
+`RequireBaseFree` an owned base → `*BaseOwnedError` (`errors.Is
+ErrBaseOwned`); then the claim INSERT and the occupancy UPSERT commit
+together. `occupied_since` is kept across re-claims of the same base.
+
+**Uncertain never moves.** `uncertain_at` is set when the dispatch outcome
+is unknown: `MarkMergeDispatchFailed` (in its own statement) and
+`MarkMergeBaseOccupancyUncertain` (the orphan release). An uncertain
+occupancy never moves: a re-claim on another repo or base, or a base-less
+one, is `ErrOccupancyBaseMismatch` and rolls the whole claim back. The typed
+release (`ReleaseMergeDispatch`) and the operator re-arm DELETE never touch
+the occupancy, so a re-arm keeps the base occupied with no admission gap
+(`TestBaseOwnRearm_KeepsOccupancy`).
+
+**Admission.** Inside admit's base lock, after the live check: an
+unoccupied base runs today's held select. On a base occupied by exactly one
+run X, X's own UNMARKED held entry is admitted ahead of the first held entry
+(`Admission.Occupant`), reordering the train like a `Promote`. The store
+admit NEVER clears a yield marker: a yielded occupant entry rejoins only
+through the ADR-112 re-probe clear (`ClearYield` and its
+`merge_queue_yield_cleared` row). Otherwise (X has no unmarked held entry,
+or two runs occupy the base) nothing is admitted and `Admission.Occupied`
+names the occupants. This occupancy predicate (`admitOccupiedTx`) is the
+extension point ADR-156's merge window
+([#5753](https://github.com/kuhlman-labs/fishhawk/issues/5753)) will widen.
+
+**Ending.** `EndMergeBaseOccupancy(EndRequest{RunID, Reason, OnlyIfCertain,
+Record})` is the ONE ending (`pr_merged` | `pr_closed` | `released`): it
+reads the occupancy unlocked, takes its base lock, re-reads it `FOR UPDATE`
+(a move in between is `ErrStateConflict`, nothing written), DELETEs it (only
+a certain one with `OnlyIfCertain`) and calls `Record` in the same
+transaction before COMMIT, so a failed record keeps the occupancy standing
+(fail closed). `ended=false` with no error when there is nothing to end; a
+repeat is a no-op (`TestBaseOwnEnd_Lifecycle`). The server's single ender
+calls it; nothing else deletes an occupancy (a run deletion cascades).
+
+**Reads** (database clock): `OccupiedBases` (an occupied base may have no
+active entry), `OccupanciesForBase` and `OccupanciesOlderThan(bound)` (each
+with its run's claim state, `""` for none, its stored failure cause and its
+age; a non-positive bound is `ErrInvalidRequest`), and
+`DispatchedClaims(path)` (each claim still `dispatched` with its occupancy or
+nil, and its age). `WithStandingOccupancy(run, occupiedSince, fn)` runs fn in
+one transaction holding the base lock and the occupancy row lock only while
+the occupancy with exactly that `occupied_since` stands, else
+`ErrOccupancyGone` with fn not run (`TestBaseOwnWithStandingOccupancy`).
+
+**Tenancy.** `account_id` is NULL for the untenanted scope, written from
+`runs.account_id` inside the claim transaction, never from caller input. RLS
+is OFF by design, as for the entries and the dispatch ledger: every read and
+write scopes by account with `IS NOT DISTINCT FROM`, so another account's
+occupancy neither blocks nor is disclosed.
+
+**Lock order.** The server's merge-intent SESSION lock (§ "Merge-intent
+lock"), then the base xact lock, then rows: `BaseOwnership`,
+`ClaimMergeDispatchAt` and admit take the base lock before any occupancy row
+lock; `EndMergeBaseOccupancy` and `WithStandingOccupancy` read the
+occupancy's base UNLOCKED first, so they too take no row lock before the
+advisory lock.
+
 ## Atomicity and lock order
 
 Every mutation is ONE transaction on ONE pooled connection under
@@ -906,8 +1020,12 @@ first 8 bytes of `sha256("fishhawk:mergequeue:" + account-or-"untenanted" +
   stays correct.
 - `AdmitNext` / `AdmitNextReclaiming` (one shared admit transaction): the
   base lock → the live check (and its re-claim, whose `Record` runs under the
-  base lock and the live row's lock, before COMMIT) → the first unmarked held
-  row by effective key.
+  base lock and the live row's lock, before COMMIT) → the occupancy gate
+  (§ "Base ownership") → the first unmarked held row by effective key.
+- `ClaimMergeDispatchAt` and `BaseOwnership`: the base lock (none for a
+  base-less read or claim) → the occupancy row `FOR UPDATE`;
+  `EndMergeBaseOccupancy` and `WithStandingOccupancy`: an unlocked read of
+  the occupancy's base → its base lock → the row `FOR UPDATE`.
 - `Promote` and `WithdrawIntent`: per-run lock → peek → the entry's base
   lock → the row `FOR UPDATE` (Enqueue's order with one base).
 - Train writes: `Stop`, `Resume`, `RecordCapabilityOutcome` and `Rebuild`

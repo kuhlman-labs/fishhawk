@@ -1631,3 +1631,106 @@ func TestPageEventResolved_UntilMergedLegacyClear(t *testing.T) {
 }
 
 func untilMergedSeqPtr(v int64) *int64 { return &v }
+
+// mergeBaseOverdueEntry is a server-shaped merge_base_occupancy_overdue row
+// (server/stall_watch_merge_base.go) carrying the closed fields.
+func mergeBaseOverdueEntry(seq int64, since, remedy string, extra map[string]any) *audit.Entry {
+	p := map[string]any{
+		"path": "inline", "claim_state": "dispatched", "uncertain": false, "failure_class": "none",
+		"remedy": remedy, "age_seconds": 1200, "bound_seconds": 600, "occupied_since": since,
+		"repo": "x/y", "base_ref": "main", "pr_url": "https://github.com/x/y/pull/1",
+	}
+	for k, v := range extra {
+		p[k] = v
+	}
+	return stallEntry(seq, "merge_base_occupancy_overdue", p)
+}
+
+func mergeBaseEndedEntry(seq int64, since string) *audit.Entry {
+	return stallEntry(seq, "merge_base_occupancy_ended", map[string]any{
+		"reason": "pr_merged", "source": "webhook", "occupied_since": since,
+	})
+}
+
+// TestPageEventResolved_MergeBaseOccupancy pins the ADR-152 D2 (#4832)
+// resolution rule: the overdue page is resolved ONLY by a later
+// merge_base_occupancy_ended row naming the SAME occupied_since (the
+// occupancy being gone, by construction of the single ender). An ended row
+// for an earlier instant, an earlier ended row and a terminal run (cancelled
+// or succeeded) leave it unresolved.
+func TestPageEventResolved_MergeBaseOccupancy(t *testing.T) {
+	const since, older = "2026-11-30T12:00:00.123456Z", "2026-11-30T11:00:00Z"
+	page := mergeBaseOverdueEntry(5, since, "await_crash_sweep", nil)
+	for _, tc := range []struct {
+		name    string
+		entries []*audit.Entry
+		state   run.State
+		want    bool
+	}{
+		{"standing", []*audit.Entry{page}, run.StateRunning, false},
+		{"ended same instant", []*audit.Entry{page, mergeBaseEndedEntry(6, since)}, run.StateRunning, true},
+		{"ended older instant only", []*audit.Entry{mergeBaseEndedEntry(3, older), page, mergeBaseEndedEntry(6, older)}, run.StateRunning, false},
+		{"ended row before the page", []*audit.Entry{mergeBaseEndedEntry(4, since), page}, run.StateRunning, false},
+		{"run cancelled, occupancy standing", []*audit.Entry{page}, run.StateCancelled, false},
+		{"run succeeded, occupancy standing", []*audit.Entry{page}, run.StateSucceeded, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &run.Run{ID: uuid.New(), State: tc.state}
+			got := UnresolvedPageClassEventKindsForRun(r, tc.entries, nil)
+			resolved := len(got) == 0
+			if resolved != tc.want {
+				t.Errorf("resolved = %v (unresolved kinds %v), want %v", resolved, got, tc.want)
+			}
+			if kinds := PageClassEventKinds(tc.entries, nil); len(kinds) != 1 || kinds[0] != pageKindMergeBaseOverdue {
+				t.Errorf("projected kinds = %v, want [%s]", kinds, pageKindMergeBaseOverdue)
+			}
+		})
+	}
+}
+
+// TestPingRender_MergeBaseOverdueClosedFields pins that the overdue page body
+// is server-owned text chosen by the closed remedy token: repo, base_ref,
+// pr_url, failure_class and an injected extra key never reach it, an unknown
+// remedy renders the generic line, each remedy renders its own sentence, and
+// a payload without occupied_since projects nothing.
+func TestPingRender_MergeBaseOverdueClosedFields(t *testing.T) {
+	const since = "2026-11-30T12:00:00Z"
+	inject := map[string]any{
+		"repo": "evil/**repo**", "base_ref": "main](https://evil)", "pr_url": "https://evil.example/x",
+		"failure_class": "<script>", "injected": "@everyone PWNED",
+	}
+	seen := map[string]bool{}
+	for _, remedy := range []string{"await_crash_sweep", "reconcile_merge", "rearm_and_reinvoke", "merge_or_close", "bogus"} {
+		ev, ok := mergeBaseOverduePageEvent(mergeBaseOverdueEntry(1, since, remedy, inject))
+		if !ok {
+			t.Fatalf("%s: no event", remedy)
+		}
+		for _, bad := range []string{"evil", "PWNED", "<script>", "main]", since} {
+			if strings.Contains(ev.message, bad) {
+				t.Errorf("%s: body %q interpolates payload text %q", remedy, ev.message, bad)
+			}
+		}
+		if seen[ev.message] {
+			t.Errorf("%s: body %q repeats another remedy's", remedy, ev.message)
+		}
+		seen[ev.message] = true
+		if ev.episodeKey != since || ev.kind != pageKindMergeBaseOverdue {
+			t.Errorf("%s: event = %+v", remedy, ev)
+		}
+	}
+	if ev, _ := mergeBaseOverduePageEvent(mergeBaseOverdueEntry(1, since, "bogus", nil)); !strings.Contains(ev.message, "open the run for the remedy") {
+		t.Errorf("unknown remedy body = %q, want the generic line", ev.message)
+	}
+	if ev, _ := mergeBaseOverduePageEvent(mergeBaseOverdueEntry(1, since, "reconcile_merge", map[string]any{"uncertain": true})); !strings.Contains(ev.message, "uncertain") {
+		t.Errorf("uncertain body = %q, want the uncertain clause", ev.message)
+	}
+	for name, e := range map[string]*audit.Entry{
+		"no occupied_since": mergeBaseOverdueEntry(1, "", "merge_or_close", nil),
+		"empty payload":     {Sequence: 1, Category: "merge_base_occupancy_overdue"},
+		"malformed":         {Sequence: 1, Category: "merge_base_occupancy_overdue", Payload: []byte("{")},
+	} {
+		if kinds := PageClassEventKinds([]*audit.Entry{e}, nil); len(kinds) != 0 {
+			t.Errorf("%s: projected %v, want none", name, kinds)
+		}
+	}
+}
