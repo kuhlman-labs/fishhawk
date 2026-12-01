@@ -16726,8 +16726,10 @@ func TestShipTrace_AmendmentParkHold_StageLookupErrorHolds(t *testing.T) {
 // implement reviewer configured (agent: 1) and a recording fake, a flagged
 // bundle never invokes it; the control sends the same bundle without the flag
 // and the reviewer IS invoked, so the zero count is the hold's doing, not an
-// unwired reviewer. Counterfactual: delete the hold call in handleShipTrace;
-// the flagged case invokes the reviewer.
+// unwired reviewer. Both arms drain background reviews before asserting, so in
+// the flagged arm a late reviewer goroutine cannot slip past the zero-call
+// assertion. Counterfactual: delete the hold call in handleShipTrace; the
+// flagged case invokes the reviewer.
 func TestShipTrace_AmendmentParkPending_DispatchesNoImplementReview(t *testing.T) {
 	for name, flagged := range map[string]bool{"flagged": true, "control_unflagged": false} {
 		t.Run(name, func(t *testing.T) {
@@ -16741,6 +16743,9 @@ func TestShipTrace_AmendmentParkPending_DispatchesNoImplementReview(t *testing.T
 			if w := shipRequest(t, s, runRow.ID, impl.ID, "raw", priv, amendParkSignedTrace(t, m, 1), ""); w.Code != http.StatusAccepted {
 				t.Fatalf("status = %d, want 202: %s", w.Code, w.Body.String())
 			}
+			// The advisory implement reviewer runs on a detached bgReviews
+			// goroutine after the 202; this drain is the sync point for both arms.
+			s.waitBackgroundReviews()
 			reviewer.mu.Lock()
 			calls := len(reviewer.calls)
 			reviewer.mu.Unlock()
