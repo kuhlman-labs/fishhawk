@@ -1103,6 +1103,7 @@ Evaluated **after** the stage runs, against the produced diff. A hit is a catego
 | committed-tree verify reported `passed` | satisfied |
 | committed-tree verify reported `failed` | violation, naming the outcome and the failing command |
 | committed-tree verify reported `failed` and every failing command exited `75` | still a violation, but when it is the stage's **only** violation the backend fails the stage category C (reason lead `verify_infra_tempfail`, retryable in place) instead of B, matching the [exit-code contract](#verify-exit-code-contract); any other exit code or any other violation stays B (#5264) |
+| committed-tree verify reported `failed` and every failing, non-superseded run carries a runner-declared `no_verdict` from the closed set (`refused`, `unavailable`, `launch_failed`, `timed_out`, `lock_contended`, `oom_killed`): the gate reached no verdict | still a violation, but when it is the stage's **only** violation and no executed red verify (failed, undeclared, not exit `75`) shares a declared run's head or tree, the backend fails the stage category C (reason lead `verify_gate_no_verdict`, retryable in place) instead of B. An undeclared exit `-1`, an unknown value, or a never-executed `skipped` gate stays B (#5812; skipped gates: #5833) |
 | committed-tree verify reported `skipped` | violation — a skipped gate is not a passed gate |
 | no verification evidence in the trace | violation (`no verification evidence in trace`) |
 
