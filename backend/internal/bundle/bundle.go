@@ -154,6 +154,30 @@ type Manifest struct {
 	// runner bundle test writes and this package's test decodes, and by the
 	// wirecontract bundle_manifest pair.
 	VerifyPinHeadSHA string `json:"verify_pin_head_sha,omitempty"`
+	// AmendmentParkPending signals an implement stage whose agent phase ended
+	// with a mid-stage scope amendment still pending and which the runner will
+	// PARK (#5412): it skipped the committed gates and will POST /pull-request
+	// outcome amendment_park after this upload. The trace handler records the
+	// trace, the trace_uploaded entry and the cost, then HOLDS the stage at
+	// running: no policy re-evaluation, no implement review and no transition
+	// past running, so the park CAS (running only) can win. Older bundles omit
+	// it and decode to false.
+	//
+	// CROSS-MODULE WIRE CONTRACT: the json tag MUST stay byte-identical to
+	// runner/internal/bundle.ManifestData.AmendmentParkPending. Pinned by the
+	// shared golden testdata/wire/amendment_park_manifest_flags.json and by the
+	// wirecontract bundle_manifest pair.
+	AmendmentParkPending bool `json:"amendment_park_pending,omitempty"`
+	// AgentFailureCategory qualifies AgentFailed (#5412). "C" makes the trace
+	// handler fail the stage category C (a wait-expired pass that could not
+	// park); "" or any other value keeps the historical category A. It is
+	// meaningless without AgentFailed. Older bundles omit it and decode to "".
+	//
+	// CROSS-MODULE WIRE CONTRACT: the json tag MUST stay byte-identical to
+	// runner/internal/bundle.ManifestData.AgentFailureCategory. Pinned by the
+	// shared golden testdata/wire/amendment_park_manifest_flags.json and by the
+	// wirecontract bundle_manifest pair.
+	AgentFailureCategory string `json:"agent_failure_category,omitempty"`
 }
 
 // Errors callers may want to switch on.

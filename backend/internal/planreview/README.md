@@ -260,7 +260,7 @@ interface change. The single new prompt variant is `implement_review` (`buildImp
 **Where the hook runs.** Unlike plan-review (which runs in `handleShipPlan`), implement-review runs in the **trace handler** (`backend/internal/server/trace.go::advanceStageAfterTrace`), because the diff is what's reviewed and it arrives via the trace bundle (the same `bundle.ExtractDiff` the policy re-eval uses, so it works in local `--no-pr` mode too — the diff lives in the
 trace regardless of whether a PR was opened). Ordering within the trace handler:
 
-1. Manifest `agent_failed` check (fail-A short-circuit) → policy re-evaluation (`reEvaluatePolicy`).
+1. Manifest `agent_failed` check (fail-A short-circuit; category C when `agent_failure_category` is `C`, #5412) → amendment-park hold (a signed `amendment_park_pending` implement trace answers 202 held at `running`) → policy re-evaluation (`reEvaluatePolicy`).
 2. `advanceStageAfterTrace`: `dispatched → running`.
 3. **Implement-review hook** (guarded by `stage.Type == implement`): extract the diff via `bundle.ExtractDiff`; if extraction errors, skip review and proceed. Otherwise call `runImplementReviews`.
 4. Terminal transition: `running → awaiting_approval` (or `succeeded` for gateless).

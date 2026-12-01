@@ -403,6 +403,20 @@ var (
 	// zero tokens for any OTHER reason (a quota cap) keeps its own sentinel and
 	// never triggers a doomed fresh re-spawn. Not retried in-driver.
 	ErrSessionResumeFailed = errors.New("agent: session resume failed")
+
+	// ErrAmendmentWaitExpired marks an agent the runner stopped because it
+	// issued more than its bound of CONSECUTIVE sanctioned scope-amendment
+	// wait-polls (GET .../scope-amendments?wait=30; see
+	// DefaultAmendmentWaitPollLimit, #5412). The loop detector exempts that
+	// poll (#1273), so without this bound an agent can wait on an undecided
+	// amendment until the stage budget runs out. It is a PEER sentinel and
+	// does NOT wrap ErrAgentFailed, so err_class classification stays
+	// unambiguous. Unlike every other agent sentinel the adapter leaves
+	// Result.FailureCategory EMPTY: the runner either parks the stage for
+	// the pending amendment or stamps category C itself after the ADR-023
+	// self-retry loop, so a wait-expired pass is never failed category A and
+	// never self-retried. Not retried in-driver.
+	ErrAmendmentWaitExpired = errors.New("agent: scope-amendment wait-poll bound exceeded")
 )
 
 // ArgvBytes returns the execve accounting size of args: the length of each
