@@ -5010,15 +5010,24 @@ func TestDriveRun_AcceptanceNeedsTarget_StepNamesPreviewCommand(t *testing.T) {
 	if out.StoppedReason != stoppedAcceptanceNeedsTarget {
 		t.Fatalf("stopped_reason = %q, want acceptance_needs_target", out.StoppedReason)
 	}
-	want := "scripts/dev preview " + probeExpectedSHA
+	// #3796: the refusal names the head and the provisioning, never a command.
 	var found bool
 	for _, s := range out.StepsTaken {
-		if s.Kind == "dispatch" && s.Stage == "acceptance" && strings.Contains(s.Note, want) {
+		if s.Kind == "dispatch" && s.Stage == "acceptance" && strings.Contains(s.Note, probeExpectedSHA) &&
+			strings.Contains(s.Note, "target.provisioner") {
 			found = true
+			if strings.Contains(s.Note, "scripts/dev") {
+				t.Errorf("drive step names scripts/dev: %q", s.Note)
+			}
 		}
 	}
 	if !found {
-		t.Errorf("no drive step names the concrete bring-up command %q; steps: %+v", want, out.StepsTaken)
+		t.Errorf("no drive step names the head and target.provisioner; steps: %+v", out.StepsTaken)
+	}
+	for _, a := range out.NextActions.Actions {
+		if strings.Contains(a.Reason, "scripts/dev") {
+			t.Errorf("next action %s names scripts/dev: %q", a.Action, a.Reason)
+		}
 	}
 }
 
