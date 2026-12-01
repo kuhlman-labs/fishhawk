@@ -2,8 +2,13 @@
 // heartbeat (#5489, ADR-104 Amendment A2) in host_dispatcher_heartbeats
 // (migration 0121): one row per (account, host label), written by
 // POST /v0/host-dispatchers/heartbeat and read by the campaign status awaiting
-// block and, through Get, by the marker's host-capacity resolution (ADR-094
-// Amendment A5). The wire type is hostdispatcher.Heartbeat.
+// block and, through Get, by the marker's host-limit resolution (ADR-094
+// Amendments A5 and A6). The wire type is hostdispatcher.Heartbeat.
+//
+// THE DECLARATION has three parts: host_capacity, host_implement_limit (A5)
+// and host_group_limits (A6). Ingest drops them together
+// (hostdispatcher.Heartbeat.DropDeclaration), so a stored row carries either a
+// whole valid declaration or none, plus the dropped field and its cause.
 //
 // ACCOUNT PARTITION: a write lands in the token's account partition (empty =
 // the untenanted partition). A List read for account X sees the untenanted
@@ -17,8 +22,8 @@
 // control and the 0121 policy is defense in depth.
 //
 // The payload column holds the heartbeat plus the server-only
-// dropped_declaration (storedPayload), so the strict wire type gains no key a
-// client could send.
+// dropped_declaration and dropped_declaration_cause (storedPayload), so the
+// strict wire type gains no key a client could send.
 //
 // Hand-written pgx, not sqlc: a local `sqlc generate` regenerates every
 // package in backend/sqlc.yaml (the userreport / digest precedent).
@@ -28,6 +33,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"sort"
 	"sync"
 	"time"
@@ -53,11 +59,17 @@ type Record struct {
 	// TokenID is the authenticating token's id (empty when unknown).
 	TokenID   string
 	Heartbeat hostdispatcher.Heartbeat
-	// DroppedDeclaration names the declaration field whose out-of-range value
-	// dropped the whole declaration at ingest (hostdispatcher
-	// DeclarationField*); empty when none dropped. Heartbeat's declaration
-	// fields are then both nil, so no earlier declaration carries forward.
+	// DroppedDeclaration names the declaration field whose invalid value
+	// dropped the whole three-part declaration at ingest: host_capacity,
+	// host_implement_limit, host_group_limits or host_group_limits.<key>
+	// (hostdispatcher.ValidDroppedDeclaration); empty when none dropped.
+	// Heartbeat's three declaration fields are then all nil, so no earlier
+	// declaration carries forward.
 	DroppedDeclaration string
+	// DroppedDeclarationCause says why it dropped (out_of_range, reserved_key,
+	// invalid_key, duplicate_key or too_many_entries); empty when none
+	// dropped, and on a row written before the cause was recorded.
+	DroppedDeclarationCause hostdispatcher.DeclarationDropCause
 	// ReceivedAt is fishhawkd's clock at ingest, never the dispatcher's.
 	ReceivedAt time.Time
 }
@@ -68,7 +80,8 @@ type Record struct {
 // an unknown-key 400 when a client sends it.
 type storedPayload struct {
 	hostdispatcher.Heartbeat
-	DroppedDeclaration string `json:"dropped_declaration,omitempty"`
+	DroppedDeclaration      string                              `json:"dropped_declaration,omitempty"`
+	DroppedDeclarationCause hostdispatcher.DeclarationDropCause `json:"dropped_declaration_cause,omitempty"`
 }
 
 // Repository is the heartbeat store seam.
@@ -126,7 +139,7 @@ func (p *PostgresRepository) Upsert(ctx context.Context, rec Record) error {
 	if err != nil {
 		return err
 	}
-	payload, err := json.Marshal(storedPayload{Heartbeat: rec.Heartbeat, DroppedDeclaration: rec.DroppedDeclaration})
+	payload, err := json.Marshal(storedPayload{Heartbeat: rec.Heartbeat, DroppedDeclaration: rec.DroppedDeclaration, DroppedDeclarationCause: rec.DroppedDeclarationCause})
 	if err != nil {
 		return fmt.Errorf("dispatcherheartbeat: encode payload: %w", err)
 	}
@@ -231,6 +244,7 @@ func scanRecord(rows pgx.Rows) (Record, error) {
 	}
 	rec.Heartbeat = sp.Heartbeat
 	rec.DroppedDeclaration = sp.DroppedDeclaration
+	rec.DroppedDeclarationCause = sp.DroppedDeclarationCause
 	rec.ReceivedAt = rec.ReceivedAt.UTC()
 	return rec, nil
 }
@@ -272,6 +286,7 @@ func (m *MemoryRepository) Upsert(_ context.Context, rec Record) error {
 	}
 	rec.ReceivedAt = rec.ReceivedAt.UTC()
 	rec.Heartbeat.RunRefusals = append([]hostdispatcher.RunRefusal(nil), rec.Heartbeat.RunRefusals...)
+	rec.Heartbeat.HostGroupLimits = maps.Clone(rec.Heartbeat.HostGroupLimits)
 	m.rows[memoryKey{rec.AccountID, rec.HostLabel}] = rec
 	return nil
 }
@@ -317,6 +332,7 @@ func (m *MemoryRepository) Get(_ context.Context, accountID, hostLabel string) (
 		return Record{}, false, nil
 	}
 	rec.Heartbeat.RunRefusals = append([]hostdispatcher.RunRefusal(nil), rec.Heartbeat.RunRefusals...)
+	rec.Heartbeat.HostGroupLimits = maps.Clone(rec.Heartbeat.HostGroupLimits)
 	return rec, true, nil
 }
 

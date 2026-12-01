@@ -452,6 +452,23 @@ type AdmitParams struct {
 	// Attester and CLEARS any previous key otherwise; a same-nonce heartbeat
 	// refreshes the key's expiry only when Attester is the minting subject.
 	Attester string
+	// VerifyLimit is the governing limit of local-verify:<Host> (ADR-094
+	// Amendment A6 item 3): the server resolves it through the same ladder
+	// the host-dispatch marker sizes a merge-candidate verify pass with (the
+	// fresh exact-account host_group_limits verify entry, else fishhawkd's
+	// default, else concurrency.DefaultVerifyLimit). 0 or a value outside
+	// 1..concurrency.MaxLimit falls back to concurrency.DefaultVerifyLimit
+	// (effectiveVerifyLimit).
+	VerifyLimit int
+}
+
+// effectiveVerifyLimit is p.VerifyLimit when it is in 1..concurrency.MaxLimit,
+// else the built-in concurrency.DefaultVerifyLimit.
+func (p AdmitParams) effectiveVerifyLimit() int {
+	if p.VerifyLimit < 1 || p.VerifyLimit > concurrency.MaxLimit {
+		return concurrency.DefaultVerifyLimit
+	}
+	return p.VerifyLimit
 }
 
 // Admission is AdmitJob's verdict.
@@ -487,8 +504,9 @@ type Admission struct {
 //     re-decided like a queued job and, when admitted, TAKEN OVER under the
 //     new nonce with a specialist_job_taken_over entry (approval condition C1).
 //   - A queued job is admitted only under the group lock, when the group's
-//     live stage holders plus live job holders are below
-//     concurrency.DefaultVerifyLimit, no fresh verify-stage waiter exists
+//     live stage holders plus live job holders are below the governing
+//     verify limit (p.VerifyLimit, else concurrency.DefaultVerifyLimit;
+//     effectiveVerifyLimit), no fresh verify-stage waiter exists
 //     (a job yields to merge-candidate passes), and no fresh queued job of
 //     the same group and account is older. Otherwise it stays queued with a
 //     refreshed last_seen_at.
@@ -565,7 +583,7 @@ WHERE admission_group = $1 AND state = 'queued' AND id <> $2
 		return nil, fmt.Errorf("specialistjob: count jobs ahead: %w", err)
 	}
 	admit := hit &&
-		occ.StageHolders+occ.JobHolders < concurrency.DefaultVerifyLimit &&
+		occ.StageHolders+occ.JobHolders < p.effectiveVerifyLimit() &&
 		occ.FreshStageWaiters == 0 &&
 		jobsAhead == 0
 	if !admit {
