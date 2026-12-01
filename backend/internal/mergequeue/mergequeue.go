@@ -212,8 +212,13 @@ type OwnershipSnapshot struct {
 	BaseRef   string
 	// OwnClaim is the run's merge-dispatch claim in any state, or nil.
 	OwnClaim *DispatchClaim
-	// OwnLive reports the run's own live entry on the requested base.
-	OwnLive bool
+	// OwnLive and OwnHeld report the run's own live or held entry on the
+	// requested base; OwnEntryIntent whether that entry carries merge intent
+	// (an own entry without intent owns the base against the run, ADR-152
+	// Amendment A2 item 3).
+	OwnLive        bool
+	OwnHeld        bool
+	OwnEntryIntent bool
 	// OwnOccupancy is the run's occupancy on the requested base, or nil.
 	OwnOccupancy *Occupancy
 	// OtherLive, OtherHeld and OtherYielded (the held entries carrying a
@@ -235,8 +240,12 @@ type BaseOwnedError struct {
 
 func (e *BaseOwnedError) Error() string {
 	s := e.Snapshot
-	return fmt.Sprintf("%v: %s %s (live %d, held %d, occupancies %d, reservations %d)", ErrBaseOwned,
-		s.Repo, s.BaseRef, len(s.OtherLive), len(s.OtherHeld), len(s.OtherOccupancies), len(s.OtherReservations))
+	own := ""
+	if (s.OwnLive || s.OwnHeld) && !s.OwnEntryIntent {
+		own = ", own entry without merge intent"
+	}
+	return fmt.Sprintf("%v: %s %s (live %d, held %d, occupancies %d, reservations %d%s)", ErrBaseOwned,
+		s.Repo, s.BaseRef, len(s.OtherLive), len(s.OtherHeld), len(s.OtherOccupancies), len(s.OtherReservations), own)
 }
 
 // Is matches ErrBaseOwned.

@@ -92,7 +92,8 @@ line; admission is automatic, so the next step is a status read.
 A pull request that is level with its base still does not merge inline while
 another run owns that base: a live or held merge-queue entry, an unresolved
 landing reservation, or another run's merge that has not yet been observed
-merged or closed (ADR-152). A run's own live entry never counts. The merge
+merged or closed (ADR-152). A run's own queue entry counts only when it
+carries no merge intent (ADR-152 Amendment A2). The merge
 verb then queues the run at the tail with merge intent and answers 202 with
 `base_owned: true`, recording no merge verdict and calling the forge for
 nothing. A run that cannot join the line answers 409 `merge_queue_owns_base`

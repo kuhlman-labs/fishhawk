@@ -148,17 +148,42 @@ FOR UPDATE OF e`, base.Repo, base.BaseRef, acctArg(base.AccountID), occupants[0]
 		return true, nil
 	}
 	// Admitted ahead of the line, the occupant's entry changes the train's
-	// order like a promotion.
+	// order like a promotion (ADR-152 Amendment A2 item 1). A PROTECTED held
+	// entry ahead (promoteTarget: a busy position 1, the derived train's head
+	// holding a live candidate, or an entry a landing reservation names) is
+	// never displaced: the occupant's entry is then placed directly behind
+	// the last protected one, as a promotion would place it, and is NOT
+	// admitted; the base waits for D2's End or Bound.
 	var steps trainSteps
 	var e Entry
-	if err := trainStep(ctx, tx, &steps, base, next.ID, CausePromoted, func(trainSnapshot) (bool, error) {
-		e, err = admitHeldTx(ctx, tx, next.ID)
-		return true, err
+	admitted := false
+	if err := trainStep(ctx, tx, &steps, base, next.ID, CausePromoted, func(old trainSnapshot) (bool, error) {
+		switch behind, target := promoteTarget(old, next.ID); {
+		case behind == uuid.Nil:
+			e, err = admitHeldTx(ctx, tx, next.ID)
+			admitted = err == nil
+			return true, err
+		case target == next.ID:
+			return false, nil // already directly behind the protected entries
+		default:
+			var written uuid.UUID
+			werr := tx.QueryRow(ctx, promoteBehindSQL, behind, target, next.ID).Scan(&written)
+			if errors.Is(werr, pgx.ErrNoRows) {
+				return false, nil // no key room: the order stands, the base waits
+			}
+			if werr != nil {
+				return false, fmt.Errorf("mergequeue: place occupant entry behind the protected entry: %w", werr)
+			}
+			return true, nil
+		}
 	}); err != nil {
 		return false, err
 	}
 	if err := s.recordInvalidations(ctx, tx, &steps); err != nil {
 		return false, err
+	}
+	if !admitted {
+		return true, nil // Occupied names the occupant; nothing admitted
 	}
 	*out = Admission{Admitted: true, Occupant: true, Entry: &e}
 	return true, nil

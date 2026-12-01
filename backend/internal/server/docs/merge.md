@@ -1095,7 +1095,7 @@ The merge-candidate gate's final admit now also records the PR's base and head (
 - **Read error**: 503 `merge_queue_unreadable`, `retryable: true`. Nothing is recorded and the forge is not called. This holds on both the resolved-base and the empty-base paths (P5).
 - **Owned base** (another run's live or held entry, yielded included, an unresolved landing reservation, or an occupancy): `enqueueOnOwnedBase` runs under the lock already held. It evaluates queue eligibility and calls `recordMergeQueueIntent` with a gate copy anchored at the gate-admitted head (never the raw PR head), with the overlap override as the pre-commit step. The answer is 202 `queued` with `base_owned: true` and a message that says why admission waits: behind the live holder, behind a held line, until an unresolved landing reservation resolves, or until another run's merge dispatch on this base is observed merged or closed. Only `merge_queue_entered` (and `merge_overlap_overridden` when overridden) is recorded: no verdict, no `merge_queue_authorized`, no claim, no republish, no forge call. An approval-only ineligibility enqueues YIELDED, as the enqueue arm does. Any other ineligibility answers 409 `merge_queue_owns_base` with `merge_queue_ineligible` and records nothing.
 - **Owned, base unknown**: an ungated admit whose repo parses reads ownership across every base of the repository. If any base is owned, it answers 409 `merge_queue_owns_base` with `base_unknown: true` and records nothing. A re-invoke never queues: it is refused the same way while any base of the repository is owned, and the message and `fishhawk_merge_run`'s `next_action.reason` say to wait for the repository's lines to empty.
-- **Not owned**: continues. The run's own live entry never owns the base (Q6), so a level `merge_run` on it behaves as before.
+- **Not owned**: continues. Under ADR-152 Amendment A2 item 3 only an intent-bearing own entry is excluded from ownership (that run is refused `merge_queue_owns_merge` before the pre-check). A run whose own live or held entry carries no merge intent is owned by it, so a level `merge_run` records intent on that entry (202 `queued`) and the queue merges it on its green pass.
 
 ### Backstop, release and endings
 
@@ -1128,12 +1128,12 @@ NOT ENFORCED, each with its reason:
 7. an absent `BaseOwnershipStore` capability: test fakes and wrappers only, since `PostgresStore` is pinned;
 8. claims taken before the migration: no occupancy row, no backfill.
 
-### Operator rulings (P7): departures from ADR-152
+### ADR-152 Amendment A2: the run that holds the occupancy or the entry
 
-These two departures depart from ADR-152 **D1** (ownership) and **D2's Effect** (admission). They were ruled by the operator under ADR-152 D3's "resolves it under ADR-150 D5 or ADR-109". The operator raises an amending ADR with the Captain.
+ADR-152 Amendment A2 (ratified 2026-11-30, #5789) replaces the two operator rulings recorded at this run's plan gate:
 
-- **The occupant exemption past held entries**: an occupying run re-claims past other runs' HELD entries, and its own held entry is admitted ahead of the line (P3, as refined by R4), because only the occupant can end its occupancy.
-- **The own-live-entry rule** (Q6): a run is never owned by its own live entry, so a level `merge_run` on it behaves as before.
+- **Re-claim (A2 item 2)**: an occupying run re-claims inline only when no other run's live or held entry (yielded included), unresolved landing reservation or occupancy is on the same account, repository and base. Otherwise it enqueues, and admission admits its non-yielded held entry next (A2 item 1), never displacing another run's live entry or a protected position 1.
+- **Own entry (A2 item 3)**: only an intent-bearing own entry is excluded from ownership. An own entry without merge intent owns the base against the run, and every other run's entry, reservation and occupancy still counts.
 
 The `provider_unsupported` validation legs for the delegated and queue paths stay with #5737.
 

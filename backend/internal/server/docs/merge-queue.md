@@ -2355,8 +2355,11 @@ stage keep their base-less behaviour until #5737.
   base except the occupant's own non-yielded held entry, ahead of the line
   (a train reorder recorded as `promoted` only when another unmarked held
   entry is actually ahead of it; an entry already first is a plain
-  admission and invalidates no candidate). A yielded occupant entry rejoins only through the ADR-112 re-probe clear
-  (operator ruling, ADR-152 D1 and D2 departure). The admission pump logs the
+  admission and invalidates no candidate). It is not admitted while another
+  run's entry is live, and a protected position 1 is never displaced: the
+  occupant's entry is placed directly behind it and the base waits. A yielded
+  occupant entry rejoins only through the ADR-112 re-probe clear (ADR-152
+  Amendment A2 item 1). The admission pump logs the
   base and its occupants when admission answers `Occupied`. An uncertain
   dispatch (`dispatch_failed`, or an orphan release) marks the occupancy
   uncertain. An uncertain occupancy never moves and a typed release cannot

@@ -93,13 +93,15 @@ func TestBaseOwnAdmit_OccupiedBaseAdmitsNothing(t *testing.T) {
 // admitted and keeps its marker (the store never clears one); two occupants
 // admit nothing.
 func TestBaseOwnAdmit_OccupantEntryAdmittedAhead(t *testing.T) {
-	t.Run("unmarked occupant entry admitted ahead, train reordered", func(t *testing.T) {
+	// ADR-152 Amendment A2 item 1: X's entry goes next, ahead of an
+	// unprotected held entry. CF: the occupancy gate dropped (admitOccupiedTx
+	// returns false) → today's select admits B first, RED.
+	t.Run("unmarked occupant entry admitted ahead of an unprotected entry", func(t *testing.T) {
 		f := newFixture(t)
 		x, b := f.run(), f.run()
-		train := f.seedTrainRow(mainBase())
+		f.seedTrainRow(mainBase())
 		eb := f.baseOwnSeedEntry(b, "main", StateHeld, 2*time.Minute)
 		ex := f.baseOwnSeedEntry(x, "main", StateHeld, time.Minute)
-		candB := f.seedCandidate(train, eb, 1, "building")
 		f.baseOwnSeedOccupancy(x, "main", true)
 		s, _ := f.hooked()
 		adm := f.baseOwnAdmit(s)
@@ -109,8 +111,61 @@ func TestBaseOwnAdmit_OccupantEntryAdmittedAhead(t *testing.T) {
 		if got := f.entry(eb).State; got != StateHeld {
 			t.Fatalf("B = %s, want still held", got)
 		}
+	})
+	// A2 item 1 limit: a busy position 1 (B holds a candidate) is never
+	// displaced; X is already directly behind it, so nothing is admitted and
+	// nothing is invalidated. CF: promoteTarget not consulted (always admit)
+	// → X admitted past B and B's candidate invalidated, RED.
+	t.Run("A2 limit: a busy position 1 is never displaced", func(t *testing.T) {
+		f := newFixture(t)
+		x, b := f.run(), f.run()
+		train := f.seedTrainRow(mainBase())
+		eb := f.baseOwnSeedEntry(b, "main", StateHeld, 2*time.Minute)
+		ex := f.baseOwnSeedEntry(x, "main", StateHeld, time.Minute)
+		candB := f.seedCandidate(train, eb, 1, "building")
+		f.baseOwnSeedOccupancy(x, "main", true)
+		s, _ := f.hooked()
+		adm := f.baseOwnAdmit(s)
+		if adm.Admitted || !slices.Equal(adm.Occupied, []uuid.UUID{x}) {
+			t.Fatalf("AdmitNext = %+v, want nothing admitted, Occupied [X] (protected position 1)", adm)
+		}
+		if f.entry(ex).State != StateHeld || f.entry(eb).State != StateHeld {
+			t.Fatalf("X = %s, B = %s; want both held", f.entry(ex).State, f.entry(eb).State)
+		}
+		if st, cause := f.candidateState(candB); st != "building" || cause != "" {
+			t.Fatalf("B's candidate = %s/%q, want still building", st, cause)
+		}
+	})
+	// A2 item 1 limit: X is placed directly behind the last protected entry,
+	// as a promotion would place it, and is NOT admitted. A (busy position 1)
+	// keeps its candidate; B, jumped, has its candidate invalidated (promoted).
+	t.Run("A2 limit: occupant placed directly behind the protected entry", func(t *testing.T) {
+		f := newFixture(t)
+		x, a, b := f.run(), f.run(), f.run()
+		train := f.seedTrainRow(mainBase())
+		ea := f.baseOwnSeedEntry(a, "main", StateHeld, 3*time.Minute)
+		eb := f.baseOwnSeedEntry(b, "main", StateHeld, 2*time.Minute)
+		ex := f.baseOwnSeedEntry(x, "main", StateHeld, time.Minute)
+		candA := f.seedCandidate(train, ea, 1, "building")
+		candB := f.seedCandidate(train, eb, 2, "building")
+		f.baseOwnSeedOccupancy(x, "main", true)
+		s, _ := f.hooked()
+		adm := f.baseOwnAdmit(s)
+		if adm.Admitted || !slices.Equal(adm.Occupied, []uuid.UUID{x}) {
+			t.Fatalf("AdmitNext = %+v, want nothing admitted, Occupied [X]", adm)
+		}
+		if st, _ := f.candidateState(candA); st != "building" {
+			t.Fatalf("A's candidate = %s, want still building (never displaced)", st)
+		}
 		if st, cause := f.candidateState(candB); st != "invalidated" || cause != string(CausePromoted) {
-			t.Fatalf("B's candidate = %s/%s, want invalidated/promoted (X jumped it)", st, cause)
+			t.Fatalf("B's candidate = %s/%s, want invalidated/promoted (X placed ahead of it)", st, cause)
+		}
+		kx := f.entry(ex).OrderKey
+		if kx == nil {
+			t.Fatal("X carries no order key; want it placed behind A")
+		}
+		if !kx.After(f.entry(ea).EnqueuedAt) || !kx.Before(f.entry(eb).EnqueuedAt) {
+			t.Fatalf("X order key %v, want between A (%v) and B (%v)", kx, f.entry(ea).EnqueuedAt, f.entry(eb).EnqueuedAt)
 		}
 	})
 	// The occupant already first: a plain admission. CF: the ahead check
@@ -222,10 +277,17 @@ func TestBaseOwnRearm_KeepsOccupancy(t *testing.T) {
 	if adm := f.baseOwnAdmit(f.store); adm.Admitted {
 		t.Fatalf("AdmitNext after release = %+v, want nothing admitted", adm)
 	}
-	// Re-claim (the occupant exemption past held B), fail, re-arm.
-	if _, err := f.store.ClaimMergeDispatchAt(ctx, baseOwnInline(a, "main")); err != nil {
-		t.Fatalf("re-claim: %v", err)
+	// ADR-152 Amendment A2 item 2: with B held, the occupant does NOT
+	// re-claim inline (it would enqueue instead).
+	if _, err := f.store.ClaimMergeDispatchAt(ctx, baseOwnInline(a, "main")); !errors.Is(err, ErrBaseOwned) {
+		t.Fatalf("re-claim past held B = %v, want ErrBaseOwned (A2 item 2)", err)
 	}
+	// Re-claim on an otherwise empty base (B's entry gone), fail, re-arm.
+	f.exec(`DELETE FROM merge_candidate_queue_entries WHERE run_id = $1`, b)
+	if _, err := f.store.ClaimMergeDispatchAt(ctx, baseOwnInline(a, "main")); err != nil {
+		t.Fatalf("re-claim on an empty base: %v", err)
+	}
+	f.enqueue(b, "main", "hb")
 	if err := f.store.MarkMergeDispatchFailed(ctx, a, "x"); err != nil {
 		t.Fatalf("mark failed: %v", err)
 	}
@@ -505,10 +567,14 @@ func TestBaseOwnStoreB_ErrorArms(t *testing.T) {
 	}
 	// The invalidation hook's error on an occupant admission rolls back.
 	f.baseOwnInTx(func(tx pgx.Tx) {
+		// A2 item 1: A is a busy position 1, so X is placed directly behind
+		// it, ahead of B, which invalidates B's candidate through the hook.
 		train := f.seedTrainRow(mainBase())
-		b := f.run()
+		a, b := f.run(), f.run()
+		ea := f.baseOwnSeedEntry(a, "main", StateHeld, 3*time.Minute)
 		eb := f.baseOwnSeedEntry(b, "main", StateHeld, 2*time.Minute)
-		f.seedCandidate(train, eb, 1, "building")
+		f.seedCandidate(train, ea, 1, "building")
+		f.seedCandidate(train, eb, 2, "building")
 		s := NewPostgresStore(f.pool, WithInvalidationHook(func(context.Context, pgx.Tx, Base, int64, []Invalidation) error { return boom }))
 		if _, err := s.admitOccupiedTx(ctx, tx, mainBase(), &Admission{}); !errors.Is(err, ErrInvalidationUnrecorded) {
 			t.Errorf("admitOccupiedTx with a failing hook = %v, want ErrInvalidationUnrecorded", err)

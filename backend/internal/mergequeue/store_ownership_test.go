@@ -3,6 +3,7 @@ package mergequeue
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -52,6 +53,12 @@ SELECT r.account_id, $1, $2, $3, $4, 'h', 'c', 0 FROM runs r WHERE r.id = $4`, t
 func (f *fixture) baseOwnCount(table string, runID uuid.UUID) int {
 	f.t.Helper()
 	return f.countWhere(table, "run_id = $1", runID)
+}
+
+// baseOwnA2Intent records merge intent on entry id, as an intent-bearing
+// enqueue does (ADR-152 Amendment A2 item 3 fixtures).
+func (f *fixture) baseOwnA2Intent(id uuid.UUID) {
+	f.exec(`UPDATE merge_candidate_queue_entries SET merge_intent_at = now(), merge_intent_sequence = 1 WHERE id = $1`, id)
 }
 
 func (f *fixture) baseOwnOccupancy(runID uuid.UUID) *Occupancy {
@@ -113,19 +120,49 @@ func TestBaseOwnOwned_Legs(t *testing.T) {
 			f.exec(`INSERT INTO merge_dispatch_claims (run_id, state, path, head_sha) VALUES ($1, 'dispatch_failed', 'inline', 'h')`, me)
 			return "main"
 		}, false},
-		{"own live entry", func(f *fixture, me uuid.UUID) string {
+		// ADR-152 Amendment A2 item 3: only an intent-bearing own entry is
+		// excluded; an own entry without intent owns the base against the run.
+		{"own live entry without intent (A2 item 3)", func(f *fixture, me uuid.UUID) string {
 			f.baseOwnSeedEntry(me, "main", StateLive, time.Minute)
-			f.baseOwnSeedEntry(f.run(), "main", StateHeld, time.Second)
+			return "main"
+		}, true},
+		{"own held entry without intent (A2 item 3)", func(f *fixture, me uuid.UUID) string {
+			f.baseOwnSeedEntry(me, "main", StateHeld, time.Minute)
+			return "main"
+		}, true},
+		{"own live entry with intent, nothing else (A2 item 3)", func(f *fixture, me uuid.UUID) string {
+			f.baseOwnA2Intent(f.baseOwnSeedEntry(me, "main", StateLive, time.Minute))
 			return "main"
 		}, false},
+		{"own held entry with intent, nothing else (A2 item 3)", func(f *fixture, me uuid.UUID) string {
+			f.baseOwnA2Intent(f.baseOwnSeedEntry(me, "main", StateHeld, time.Minute))
+			return "main"
+		}, false},
+		{"own live entry with intent still owned by another run's held entry (A2 item 3)", func(f *fixture, me uuid.UUID) string {
+			f.baseOwnA2Intent(f.baseOwnSeedEntry(me, "main", StateLive, time.Minute))
+			f.baseOwnSeedEntry(f.run(), "main", StateHeld, time.Second)
+			return "main"
+		}, true},
 		{"own live on another base while another run owns this one (R5)", func(f *fixture, me uuid.UUID) string {
 			f.baseOwnSeedEntry(me, "release", StateLive, time.Minute)
 			f.baseOwnSeedEntry(f.run(), "main", StateLive, time.Minute)
 			return "main"
 		}, true},
-		{"occupant past held entries", func(f *fixture, me uuid.UUID) string {
+		// ADR-152 Amendment A2 item 2: an occupant re-claims inline only on an
+		// otherwise empty base; another run's held entry (yielded included)
+		// owns the base against it, so it enqueues instead.
+		{"occupant does not re-claim past another run's held entry (A2 item 2)", func(f *fixture, me uuid.UUID) string {
 			f.baseOwnSeedOccupancy(me, "main", true)
 			f.baseOwnSeedEntry(f.run(), "main", StateHeld, time.Minute)
+			return "main"
+		}, true},
+		{"occupant does not re-claim past another run's yielded entry (A2 item 2)", func(f *fixture, me uuid.UUID) string {
+			f.baseOwnSeedOccupancy(me, "main", true)
+			f.markYielded(f.baseOwnSeedEntry(f.run(), "main", StateHeld, time.Minute), "approval_wait", time.Second)
+			return "main"
+		}, true},
+		{"occupant re-claims on an otherwise empty base (A2 item 2)", func(f *fixture, me uuid.UUID) string {
+			f.baseOwnSeedOccupancy(me, "main", true)
 			return "main"
 		}, false},
 		{"occupant behind another live entry", func(f *fixture, me uuid.UUID) string {
@@ -208,11 +245,14 @@ func TestBaseOwnClaimAt_RefusesWhenBaseOwned(t *testing.T) {
 	}
 }
 
-// TestBaseOwnClaimAt_OccupantExemption (T0d, P3, P6 g2): an occupant with no
-// standing claim re-claims past a HELD entry, never past a LIVE one.
+// TestBaseOwnClaimAt_OccupantExemption (T0d, ADR-152 Amendment A2 item 2):
+// an occupant with no standing claim re-claims inline ONLY on an otherwise
+// empty base; another run's held (or live) entry owns the base against it,
+// and a re-claim writes nothing. CF: rule 6's occupant exemption restored
+// (OtherHeld owned only when OwnOccupancy is nil) → fixture 1 claims, RED.
 func TestBaseOwnClaimAt_OccupantExemption(t *testing.T) {
 	ctx := context.Background()
-	t.Run("fixture 1: held", func(t *testing.T) {
+	t.Run("fixture 1: held entry refuses the re-claim (A2 item 2)", func(t *testing.T) {
 		f := newFixture(t)
 		a := f.run()
 		c, err := f.store.ClaimMergeDispatchAt(ctx, baseOwnInline(a, "main"))
@@ -222,9 +262,29 @@ func TestBaseOwnClaimAt_OccupantExemption(t *testing.T) {
 		if err := f.store.ReleaseMergeDispatch(ctx, c); err != nil {
 			t.Fatalf("release: %v", err)
 		}
-		f.baseOwnSeedEntry(f.run(), "main", StateHeld, time.Minute)
+		other := f.run()
+		f.baseOwnSeedEntry(other, "main", StateHeld, time.Minute)
+		_, err = f.store.ClaimMergeDispatchAt(ctx, baseOwnInline(a, "main"))
+		var owned *BaseOwnedError
+		if !errors.As(err, &owned) || !slices.Equal(owned.Snapshot.OtherHeld, []uuid.UUID{other}) {
+			t.Fatalf("occupant re-claim past a held entry = %v, want *BaseOwnedError naming the held run", err)
+		}
+		if n := f.baseOwnCount("merge_dispatch_claims", a); n != 0 {
+			t.Fatalf("claims = %d, want 0", n)
+		}
+	})
+	t.Run("fixture 1b: otherwise empty base admits the re-claim (A2 item 2)", func(t *testing.T) {
+		f := newFixture(t)
+		a := f.run()
+		c, err := f.store.ClaimMergeDispatchAt(ctx, baseOwnInline(a, "main"))
+		if err != nil {
+			t.Fatalf("first claim: %v", err)
+		}
+		if err := f.store.ReleaseMergeDispatch(ctx, c); err != nil {
+			t.Fatalf("release: %v", err)
+		}
 		if _, err := f.store.ClaimMergeDispatchAt(ctx, baseOwnInline(a, "main")); err != nil {
-			t.Fatalf("occupant re-claim past a held entry = %v, want claimed", err)
+			t.Fatalf("occupant re-claim on an empty base = %v, want claimed", err)
 		}
 		if n := f.baseOwnCount("merge_dispatch_claims", a); n != 1 {
 			t.Fatalf("claims = %d, want 1", n)
@@ -562,8 +622,8 @@ func TestBaseOwnStoreA_ErrorArms(t *testing.T) {
 	wantWrap(t, "ownClaimTx", err, "mergequeue: read own dispatch claim:")
 	_, err = occupancyTx(ctx, ftx, me)
 	wantWrap(t, "occupancyTx", err, "mergequeue: read own occupancy:")
-	_, err = ownLiveTx(ctx, ftx, sc, "main")
-	wantWrap(t, "ownLiveTx", err, "mergequeue: read own live entry:")
+	_, _, _, err = ownEntryTx(ctx, ftx, sc, "main")
+	wantWrap(t, "ownEntryTx", err, "mergequeue: read own entry:")
 	_, _, _, err = otherEntriesTx(ctx, ftx, sc, "main")
 	wantWrap(t, "otherEntriesTx", err, "mergequeue: read other entries:")
 	_, err = otherOccupanciesTx(ctx, ftx, sc, "main")

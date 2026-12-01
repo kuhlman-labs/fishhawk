@@ -908,32 +908,33 @@ or a first dispatch's typed refusal ends it. Two capabilities, each pinned on
 
 **Who owns a base.** `OwnershipSnapshot.Owned()` is the ONE decision the
 read-only pre-check (`BaseOwnership`) and the claim (`ClaimMergeDispatchAt`
-with `RequireBaseFree`) share, in this order:
+with `RequireBaseFree`) share. It follows ADR-152 D1 as amended by
+Amendment A2 (docs/adr/152-per-base-merge-ownership.md), in this order:
 
 1. the run's own claim in any state → not owned (the claim's UNIQUE `run_id`
    answers, so a `dispatch_failed` claim is `merge_already_dispatched`);
-2. the run's own live entry on THIS account, repo and base → not owned;
+2. the run's own live or held entry on THIS account, repo and base that
+   carries NO merge intent → owned (A2 item 3: only an intent-bearing own
+   entry is excluded; that run is refused `merge_queue_owns_merge` before the
+   pre-check and merges through the queue's merge-on-pass);
 3. another run's live entry → owned;
 4. another run's unresolved landing reservation on the base's train → owned;
 5. another run's occupancy → owned;
-6. another run's held entry, yielded included → owned, UNLESS the run itself
-   occupies this base;
+6. another run's held entry, yielded included → owned, for the occupant too
+   (A2 item 2: an occupant re-claims inline only on an otherwise empty base;
+   otherwise it enqueues and admission admits its entry next);
 7. otherwise not owned.
 
-**Operator rulings (departures from ADR-152).** Two rules depart from
-ADR-152 D1 (ownership: any other run's live or held entry, reservation or
-occupancy owns the base) AND from D2's Effect (admission refuses an occupied
-base). They were recorded as operator rulings at run 5416dcaa's plan gate
-under ADR-152 D3's "resolves it under ADR-150 D5 or ADR-109"; the operator
-raises an amending ADR with the Captain.
-
-- **The occupant exemption** (rule 6, and admission below): an occupying run
-  re-claims past other runs' HELD entries, and its own unmarked held entry is
-  admitted ahead of the line, because only the occupant can end its
-  occupancy; without it the occupant would deadlock behind the entries its
-  occupancy blocks.
-- **The own-live-entry rule** (rule 2): a run is never owned by its own live
-  entry, so a level `merge_run` on it behaves as before ADR-152.
+**The occupant's own entry goes next (A2 item 1).** On a base the run X
+occupies, admission admits only X's own non-yielded held entry, ahead of
+other runs' held entries (an ADR-150 D4 order mutation: a reorder recorded as
+`promoted` invalidates the suffix it changes; an entry already first is a
+plain admission). It is not admitted while another run's entry is live, and a
+protected position (`promoteTarget`: a busy position 1, the derived train's
+head holding a live candidate, or an entry a landing reservation names) is
+never displaced: X's entry is placed directly behind the last protected
+entry, as a promotion would place it, and the base waits for D2's End or
+Bound. A yielded X entry rejoins only through ADR-112's re-probe clear.
 
 **The claim.** `ClaimMergeDispatchAt` runs ONE transaction under the base
 lock: the run's existing claim → `ErrAlreadyDispatched`; on path `queue` the

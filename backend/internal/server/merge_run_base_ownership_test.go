@@ -208,11 +208,12 @@ func TestBaseOwnMergeRun_OccupancyOnlyEnqueues(t *testing.T) {
 	}
 }
 
-// T4e (Q6): a run is never owned by its own live entry, so a level
-// merge_run on it behaves as today (merges inline), even with another run's
-// held entry behind it on the base (52bf3e16). CF: the OwnLive guard in
-// OwnershipSnapshot.Owned removed → B's held entry owns the base and A is
-// queued (202), RED.
+// T4e (ADR-152 Amendment A2 item 3): only an intent-bearing own entry is
+// excluded from ownership. A level merge_run on a run whose own live entry
+// carries NO merge intent is owned by that entry: it is not merged inline;
+// the call records intent on the run's own entry (202 queued) and the queue
+// merges it on its green pass. CF: the pre-A2 rule restored (OwnLive → not
+// owned) → today's 200 inline merge, RED.
 func TestBaseOwnMergeRun_OwnLiveEntryAsToday(t *testing.T) {
 	w, m := newMQEWorld(t)
 	a := w.verified("a", "ha")
@@ -228,12 +229,15 @@ func TestBaseOwnMergeRun_OwnLiveEntryAsToday(t *testing.T) {
 	if _, err := w.store.Enqueue(ctx, mergequeue.EnqueueRequest{RunID: b.id, BaseRef: mcqBase, HeadSHA: "hb"}); err != nil {
 		t.Fatalf("enqueue B behind A: %v", err)
 	}
-	if e := w.active(b); e.State != mergequeue.StateHeld {
-		t.Fatalf("B = %s, want held behind A's live entry", e.State)
+	if e := w.active(a); e.MergeIntentAt != nil {
+		t.Fatalf("A's live entry carries intent %v before the merge; the fixture needs an intent-less entry", e.MergeIntentAt)
 	}
 	resp := w.mergeRun(a)
-	if resp.Code != http.StatusOK || m.inlineCalls() != 1 {
-		t.Fatalf("merge = %d %s inline %d, want today's 200 inline merge", resp.Code, resp.Body.String(), m.inlineCalls())
+	if resp.Code != http.StatusAccepted || m.inlineCalls() != 0 {
+		t.Fatalf("merge = %d %s inline %d, want 202 queued with no inline merge (A2 item 3)", resp.Code, resp.Body.String(), m.inlineCalls())
+	}
+	if e := w.active(a); e.State != mergequeue.StateLive || e.MergeIntentAt == nil {
+		t.Fatalf("A's entry = %s intent=%v, want still live and now carrying merge intent", e.State, e.MergeIntentAt)
 	}
 }
 

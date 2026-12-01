@@ -38,26 +38,30 @@ type OwnershipRequest struct {
 	BaseRef string
 }
 
-// Owned is the ONE ownership decision the pre-check and the claim share, in
-// this order (README.md § "Base ownership"):
+// Owned is the ONE ownership decision the pre-check and the claim share
+// (ADR-152 D1 as amended by Amendment A2; README.md § "Base ownership"), in
+// this order:
 //
 //  1. the run's own claim in any state: not owned (the claim's UNIQUE run_id
 //     answers, so a dispatch_failed claim is merge_already_dispatched);
-//  2. the run's own live entry on this base: not owned (operator ruling: a
-//     run is never owned by its own live entry);
+//  2. the run's own live or held entry on this base WITHOUT merge intent:
+//     owned (A2 item 3: only an intent-bearing own entry is excluded; that
+//     run is refused merge_queue_owns_merge before this check and merges
+//     through the queue's merge-on-pass);
 //  3. another run's live entry: owned;
 //  4. another run's unresolved landing reservation: owned;
 //  5. another run's occupancy: owned;
-//  6. another run's held entry, yielded included: owned, UNLESS the run
-//     occupies this base itself (operator ruling: the occupant exemption,
-//     because only the occupant can end its occupancy);
+//  6. another run's held entry, yielded included: owned, even for the run
+//     that occupies this base (A2 item 2: an occupant re-claims inline only
+//     on an otherwise empty base; with another run's entry held it enqueues
+//     and admission admits its entry next, A2 item 1);
 //  7. otherwise not owned.
 func (s OwnershipSnapshot) Owned() bool {
 	switch {
 	case s.OwnClaim != nil:
 		return false
-	case s.OwnLive:
-		return false
+	case (s.OwnLive || s.OwnHeld) && !s.OwnEntryIntent:
+		return true
 	case len(s.OtherLive) > 0:
 		return true
 	case len(s.OtherReservations) > 0:
@@ -65,7 +69,7 @@ func (s OwnershipSnapshot) Owned() bool {
 	case len(s.OtherOccupancies) > 0:
 		return true
 	case len(s.OtherHeld) > 0:
-		return s.OwnOccupancy == nil
+		return true
 	}
 	return false
 }
@@ -135,7 +139,7 @@ func snapshotTx(ctx context.Context, tx pgx.Tx, sc runScope, baseRef string) (Ow
 	if occ != nil && occ.AccountID == sc.account && occ.Repo == sc.repo && (baseRef == "" || occ.BaseRef == baseRef) {
 		snap.OwnOccupancy = occ
 	}
-	if snap.OwnLive, err = ownLiveTx(ctx, tx, sc, baseRef); err != nil {
+	if snap.OwnLive, snap.OwnHeld, snap.OwnEntryIntent, err = ownEntryTx(ctx, tx, sc, baseRef); err != nil {
 		return OwnershipSnapshot{}, err
 	}
 	if snap.OtherLive, snap.OtherHeld, snap.OtherYielded, err = otherEntriesTx(ctx, tx, sc, baseRef); err != nil {
@@ -186,16 +190,20 @@ func occupancyTx(ctx context.Context, tx pgx.Tx, runID uuid.UUID) (*Occupancy, e
 // anyBaseSQL matches base_ref column c against $2, where "" is any base.
 func anyBaseSQL(c string) string { return `($2 = '' OR ` + c + ` = $2)` }
 
-// ownLiveTx reports the run's own live entry on baseRef (R5: base-scoped).
-func ownLiveTx(ctx context.Context, tx pgx.Tx, sc runScope, baseRef string) (bool, error) {
-	var live bool
-	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1`+entryFrom+`
+// ownEntryTx reports the run's own active entry on baseRef (R5:
+// base-scoped): whether it is live or held, and whether it carries merge
+// intent (ADR-152 Amendment A2 item 3).
+func ownEntryTx(ctx context.Context, tx pgx.Tx, sc runScope, baseRef string) (live, held, intent bool, err error) {
+	err = tx.QueryRow(ctx, `SELECT
+  COALESCE(bool_or(e.state = 'live'), false),
+  COALESCE(bool_or(e.state = 'held'), false),
+  COALESCE(bool_or(e.merge_intent_at IS NOT NULL), false)`+entryFrom+`
 WHERE e.repo = $1 AND `+anyBaseSQL("e.base_ref")+` AND r.account_id IS NOT DISTINCT FROM $3
-  AND e.state = 'live' AND e.run_id = $4)`, sc.repo, baseRef, acctArg(sc.account), sc.runID).Scan(&live)
+  AND e.state IN ('live', 'held') AND e.run_id = $4`, sc.repo, baseRef, acctArg(sc.account), sc.runID).Scan(&live, &held, &intent)
 	if err != nil {
-		return false, fmt.Errorf("mergequeue: read own live entry: %w", err)
+		return false, false, false, fmt.Errorf("mergequeue: read own entry: %w", err)
 	}
-	return live, nil
+	return live, held, intent, nil
 }
 
 // otherEntriesTx lists other runs' live, held and yielded-held entries.

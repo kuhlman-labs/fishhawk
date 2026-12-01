@@ -629,15 +629,18 @@ func TestBaseOwnCrashSweep_HandlerLock(t *testing.T) {
 	}
 
 	// Nothing is written while the handler holds the lock; the claim is
-	// judged once it is released. CF: the sweep's lock dropped (the locked
-	// half called directly) → the claim is dispatch_failed while the handler
-	// still holds the lock, RED.
+	// judged once it is released. Deterministic: with a short acquire bound
+	// the locked tick COMPLETES (lock timeout) while the handler still holds
+	// the lock, and only then is the claim inspected; no sleep. CF: the
+	// sweep's lock dropped (the locked half called directly) → that tick
+	// writes dispatch_failed while the handler holds the lock, RED.
 	t.Run("judged only after the handler releases the lock", func(t *testing.T) {
+		baseOwnShortLockBound(t, 200*time.Millisecond)
 		w, r, listed := agedClaim(t)
 		release, wait := w.baseOwnHoldLock(r)
 		done := w.baseOwnPumpAsync()
 		baseOwnAwait(t, listed, 10*time.Second, "the sweep's listing")
-		time.Sleep(500 * time.Millisecond) // an unlocked sweep finishes well within this
+		baseOwnAwait(t, done, 10*time.Second, "the tick bounded by the held lock")
 		w.requireClaim(r, mergequeue.DispatchDispatched)
 		if got := w.settledOutcomes(r); len(got) != 0 {
 			t.Fatalf("settled rows while the handler holds the lock = %v, want none", got)
@@ -646,7 +649,8 @@ func TestBaseOwnCrashSweep_HandlerLock(t *testing.T) {
 		if err := wait(); err != nil {
 			t.Fatalf("handler lock: %v", err)
 		}
-		baseOwnAwait(t, done, 30*time.Second, "the pump tick")
+		w.srv.PumpMergeCandidateQueues(context.Background())
+		w.srv.bgMergeQueuePump.Wait()
 		w.requireClaim(r, mergequeue.DispatchFailed)
 		if got := w.settledOutcomes(r); fmt.Sprint(got) != "[dispatch_failed]" {
 			t.Fatalf("settled rows after the release = %v, want [dispatch_failed]", got)

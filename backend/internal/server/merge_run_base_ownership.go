@@ -162,7 +162,7 @@ func (s *Server) baseOwnedMessage(st mergequeue.Status, why string) string {
 	if s.headPinnedMerger() != nil {
 		tail = "Admission is automatic; your merge intent persists until the entry settles, and the queue merges the run pinned to the verified head on its green pass (ADR-093 D3), so you do not re-invoke the merge. Watch it with fishhawk_get_merge_queue or fishhawk_get_run_status. Nothing merged yet; no merge verdict was recorded."
 	}
-	return fmt.Sprintf("another run owns the base %s (ADR-152 D1), so this level run was queued at position %d with your merge intent instead of merging inline; admission waits %s. %s",
+	return fmt.Sprintf("the base %s is owned (ADR-152 D1 as amended by A2: by another run, or by this run's own queue entry carrying no merge intent), so this level run was queued at position %d with your merge intent instead of merging inline; admission waits %s. %s",
 		st.Entry.BaseRef, st.Position, why, tail)
 }
 

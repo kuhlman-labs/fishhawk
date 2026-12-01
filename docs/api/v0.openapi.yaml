@@ -18741,8 +18741,8 @@ paths:
         request's base: a live or held (yielded included) merge-queue entry,
         an unresolved landing reservation, or another run's merge dispatch
         still occupying the base (an inline or queue claim not yet observed
-        merged or closed). A run is never owned by its own live entry on that
-        base, so a level merge on it behaves as before. An owned base queues
+        merged or closed), or the run's OWN live or held entry when it carries
+        no merge intent (ADR-152 Amendment A2 item 3). An owned base queues
         the level run at the tail with merge intent instead of merging: `202`
         with `base_owned: true`, recording only `merge_queue_entered` (and
         `merge_overlap_overridden` when overridden); no verdict, no

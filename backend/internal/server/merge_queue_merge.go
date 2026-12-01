@@ -575,20 +575,20 @@ type mergeOnPassOutcome struct {
 // Merge-on-pass reasons. Hold reasons leave the entry; eject/drop reasons are
 // the queue's (mergequeue README § "Reasons").
 const (
-	mergeOnPassReasonNoIntent            = "no_merge_intent"
-	mergeOnPassReasonNotLive             = "not_live"
-	mergeOnPassReasonNotPassed           = "not_passed"
-	mergeOnPassReasonNoPinnedMerge       = "no_pinned_merge"
-	mergeOnPassReasonTransient           = "transient"
-	mergeOnPassReasonVerifyNotPassed     = "verify_not_passed"
-	mergeOnPassReasonNotMergeable        = "not_mergeable_yet"
-	mergeOnPassReasonEntryChanged        = "entry_changed"
+	mergeOnPassReasonNoIntent        = "no_merge_intent"
+	mergeOnPassReasonNotLive         = "not_live"
+	mergeOnPassReasonNotPassed       = "not_passed"
+	mergeOnPassReasonNoPinnedMerge   = "no_pinned_merge"
+	mergeOnPassReasonTransient       = "transient"
+	mergeOnPassReasonVerifyNotPassed = "verify_not_passed"
+	mergeOnPassReasonNotMergeable    = "not_mergeable_yet"
+	mergeOnPassReasonEntryChanged    = "entry_changed"
 	// mergeOnPassReasonOccupancyUncertain (ADR-152 D2): the run's own
 	// UNCERTAIN base occupancy stands on another base, so its queue claim is
 	// refused (mergequeue.ErrOccupancyBaseMismatch) until the run's pull
 	// request is observed merged or closed. Not transient: no approval-wait
 	// ExpiryYield, and a re-decide is refused the same way.
-	mergeOnPassReasonOccupancyUncertain = "occupancy_uncertain"
+	mergeOnPassReasonOccupancyUncertain  = "occupancy_uncertain"
 	mergeOnPassReasonMergedClaimMismatch = "merged_claim_head_mismatch"
 	// mergeOnPassReasonMergedClaimUnread (#4748 M1): the pull request merged
 	// and the run's dispatch claim could not be read. Not transient: the
