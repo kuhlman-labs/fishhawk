@@ -992,7 +992,8 @@ The prompt check uses the PR base SHA or the push's BEFORE SHA, with full
 history; comparing a main push to `origin/main` would compare the commit to
 itself and incorrectly skip evidence validation. No model key is needed.
 
-Path-filtered Go tests include module assets (embedded JSON, migrations and
+`go-coverage` applies the aggregate gate and, on pull requests, the patch gate
+(§ "CI test legs"). Path-filtered Go tests include module assets (embedded JSON, migrations and
 fixtures), canonical schemas/API/ADR inputs, scripts, and workflow changes.
 Site builds, Helm render, Terraform fmt/validate and gate-image builds feed
 `CI Pass` through job dependencies; reusable workflows have no independent PR
@@ -1072,11 +1073,30 @@ and the leg exits 1 naming each failed part. A part whose package list came
 back empty is refused rather than run (`go test` with no packages would test
 only the module root).
 
+**Patch coverage in CI ([#5827](https://github.com/kuhlman-labs/fishhawk/issues/5827)).**
+On pull requests `go-coverage` also runs `--patch-coverage` over the merged
+profiles. The base is `github.event.pull_request.base.sha`, passed through env.
+The mode calls `scripts/test`'s own bucketing, snapshot, digest and
+`_verify_patch_coverage`, so the 85% threshold, five-statement floor and `/db/`
+exclusion cannot drift from local verify. Two differences are deliberate:
+
+- It fails closed where local verify skips: an empty, unresolvable or unrelated
+  base, an unbucketable change set, a skip-marker snapshot, or Go changes with no
+  profiles. Only "no changed non-test Go file" skips, as locally. The checkout
+  uses `fetch-depth: 0` so the base and the merge base are present.
+- Credit is per package. The legs profile without `-coverpkg`, which would
+  replace per-package instrumentation and change the aggregate gate. So only a
+  package's own tests cover its lines, where local verify also credits sibling
+  packages (`test-patch-coverage` case (j) versus (u5)). CI is stricter, never
+  looser. Replayed over the 20 PRs merged in the 26 hours before 2026-11-30
+  23:00 UTC, it would have failed none; 16 had gated lines, the lowest at 86.1%.
+
 ```sh
 scripts/ci-test-leg --list                 # the matrix
 scripts/ci-test-leg --plan backend-rest    # the go test parts of one leg
 scripts/ci-test-leg --check-partition      # the proof
 scripts/ci-test-leg rest /tmp/profiles     # run one leg locally
+scripts/ci-test-leg --patch-coverage origin/main /tmp/profiles/*.out  # CI's patch gate
 ```
 
 Rebalancing is a one-line change to `HEAVY_BACKEND` or `RUNNER_SPLIT`, plus the
