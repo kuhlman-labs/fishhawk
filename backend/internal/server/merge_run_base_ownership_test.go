@@ -212,32 +212,46 @@ func TestBaseOwnMergeRun_OccupancyOnlyEnqueues(t *testing.T) {
 // excluded from ownership. A level merge_run on a run whose own live entry
 // carries NO merge intent is owned by that entry: it is not merged inline;
 // the call records intent on the run's own entry (202 queued) and the queue
-// merges it on its green pass. CF: the pre-A2 rule restored (OwnLive → not
-// owned) → today's 200 inline merge, RED.
+// merges it on its green pass.
+//
+// "alone on the base" isolates the own-entry leg (52bf3e16): nothing else
+// stands on the base, so that leg is the ONLY thing owning it. CF (run): the
+// leg disabled in Owned() (`case false && (s.OwnLive ...`) → 200 inline
+// merge, RED on this row only; "with another run's held entry behind" stays
+// green under that mutation because B's held entry owns the base too.
+// "with another run's held entry behind" pins that the pre-A2 exemption is
+// gone. CF: the pre-A2 rule restored (OwnLive → not owned, checked first) →
+// today's 200 inline merge, RED on both rows.
 func TestBaseOwnMergeRun_OwnLiveEntryAsToday(t *testing.T) {
-	w, m := newMQEWorld(t)
-	a := w.verified("a", "ha")
-	ctx := context.Background()
-	res, err := w.store.Enqueue(ctx, mergequeue.EnqueueRequest{RunID: a.id, BaseRef: mcqBase, HeadSHA: "ha"})
-	if err != nil {
-		t.Fatalf("enqueue: %v", err)
-	}
-	if adm, err := w.store.AdmitNext(ctx, res.Entry.Base()); err != nil || !adm.Admitted {
-		t.Fatalf("admit: %+v %v", adm, err)
-	}
-	b := w.verified("b", "hb")
-	if _, err := w.store.Enqueue(ctx, mergequeue.EnqueueRequest{RunID: b.id, BaseRef: mcqBase, HeadSHA: "hb"}); err != nil {
-		t.Fatalf("enqueue B behind A: %v", err)
-	}
-	if e := w.active(a); e.MergeIntentAt != nil {
-		t.Fatalf("A's live entry carries intent %v before the merge; the fixture needs an intent-less entry", e.MergeIntentAt)
-	}
-	resp := w.mergeRun(a)
-	if resp.Code != http.StatusAccepted || m.inlineCalls() != 0 {
-		t.Fatalf("merge = %d %s inline %d, want 202 queued with no inline merge (A2 item 3)", resp.Code, resp.Body.String(), m.inlineCalls())
-	}
-	if e := w.active(a); e.State != mergequeue.StateLive || e.MergeIntentAt == nil {
-		t.Fatalf("A's entry = %s intent=%v, want still live and now carrying merge intent", e.State, e.MergeIntentAt)
+	for _, withHeldBehind := range []bool{false, true} {
+		t.Run(map[bool]string{false: "alone on the base", true: "with another run's held entry behind"}[withHeldBehind], func(t *testing.T) {
+			w, m := newMQEWorld(t)
+			a := w.verified("a", "ha")
+			ctx := context.Background()
+			res, err := w.store.Enqueue(ctx, mergequeue.EnqueueRequest{RunID: a.id, BaseRef: mcqBase, HeadSHA: "ha"})
+			if err != nil {
+				t.Fatalf("enqueue: %v", err)
+			}
+			if adm, err := w.store.AdmitNext(ctx, res.Entry.Base()); err != nil || !adm.Admitted {
+				t.Fatalf("admit: %+v %v", adm, err)
+			}
+			if withHeldBehind {
+				b := w.verified("b", "hb")
+				if _, err := w.store.Enqueue(ctx, mergequeue.EnqueueRequest{RunID: b.id, BaseRef: mcqBase, HeadSHA: "hb"}); err != nil {
+					t.Fatalf("enqueue B behind A: %v", err)
+				}
+			}
+			if e := w.active(a); e.MergeIntentAt != nil {
+				t.Fatalf("A's live entry carries intent %v before the merge; the fixture needs an intent-less entry", e.MergeIntentAt)
+			}
+			resp := w.mergeRun(a)
+			if resp.Code != http.StatusAccepted || m.inlineCalls() != 0 {
+				t.Fatalf("merge = %d %s inline %d, want 202 queued with no inline merge (A2 item 3)", resp.Code, resp.Body.String(), m.inlineCalls())
+			}
+			if e := w.active(a); e.State != mergequeue.StateLive || e.MergeIntentAt == nil {
+				t.Fatalf("A's entry = %s intent=%v, want still live and now carrying merge intent", e.State, e.MergeIntentAt)
+			}
+		})
 	}
 }
 
