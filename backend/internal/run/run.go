@@ -1018,6 +1018,36 @@ type ScopeCompletenessPark struct {
 	// issue-context fallback instead.
 	PRTitle string `json:"pr_title,omitempty"`
 	PRBody  string `json:"pr_body,omitempty"`
+
+	// PendingAmendmentIDs, CheckpointRef and CheckpointSHA form the
+	// AMENDMENT-PENDING park (#5412): an implement stage whose agent phase ended
+	// with a mid-stage scope amendment still undecided parks here instead of
+	// failing. PendingAmendmentIDs is the SERVER-derived set of the stage's
+	// pending amendment ids at park time (never the runner's list); deciding
+	// every one through fishhawk_decide_scope_amendment resumes the stage in
+	// place, and the agent re-runs from base with the approved paths folded.
+	// There is NO held commit on this park: HeldCommitSHA and every shortfall
+	// class are empty, so it is never exemptible (server/scope_completeness.go
+	// refuses exempt and amend). CheckpointRef/CheckpointSHA name the runner's
+	// fail-open pin of the parked working tree; it is never restored.
+	//
+	// All three are omitempty and additive (the column is JSONB, no migration),
+	// so every older park row round-trips byte-identically.
+	//
+	// ROLLBACK PRECONDITION (#5412): a reverted backend drops these keys on
+	// decode, and an outstanding amendment park would then read as an
+	// exemptible scope-completeness park with an empty held commit. Resolve
+	// every amendment park (decide its amendments, or decision=fail) BEFORE
+	// such a revert lands — see backend/internal/server/README.md.
+	PendingAmendmentIDs []string `json:"pending_amendment_ids,omitempty"`
+	CheckpointRef       string   `json:"checkpoint_ref,omitempty"`
+	CheckpointSHA       string   `json:"checkpoint_sha,omitempty"`
+}
+
+// IsAmendmentPark reports whether the park is an amendment-pending park
+// (#5412) rather than a held-commit scope-completeness shortfall. Nil-safe.
+func (p *ScopeCompletenessPark) IsAmendmentPark() bool {
+	return p != nil && len(p.PendingAmendmentIDs) > 0
 }
 
 // BuildRequiredOwner attributes one build-required path to the decomposition

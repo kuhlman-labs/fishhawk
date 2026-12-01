@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -246,10 +247,81 @@ func TestResolveHostImplementLimit(t *testing.T) {
 	}
 }
 
+// TestResolveHostGroupLimits (#5662, ADR-104 A4 item 1): unset is (nil, nil);
+// a valid list parses with whitespace around entries ignored; every named
+// refusal mode wraps errInvalidHostGroupLimits, returns no map and names the
+// variable and the offending entry (for too many entries, the bound; for a
+// set-but-empty value, the dedicated "set but empty" wording, which is what
+// pins that branch: the shared parser would refuse the empty entry anyway).
+func TestResolveHostGroupLimits(t *testing.T) {
+	if got, err := resolveHostGroupLimits(declEnv(nil)); err != nil || got != nil {
+		t.Fatalf("unset = %v, %v; want nil, nil", got, err)
+	}
+	sixteen, wantSixteen := hdGroupLimitEntries(16)
+	for raw, want := range map[string]map[string]int{
+		"verify=2":                      {"verify": 2},
+		" verify=2 , preview-target=3 ": {"verify": 2, "preview-target": 3},
+		"verify=64":                     {"verify": 64},
+		sixteen:                         wantSixteen,
+	} {
+		got, err := resolveHostGroupLimits(declEnv(map[string]string{hostGroupLimitsEnv: raw}))
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%q = %v, %v; want %v, nil", raw, got, err, want)
+		}
+	}
+	for _, c := range hdInvalidGroupLimits() {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := resolveHostGroupLimits(declEnv(map[string]string{hostGroupLimitsEnv: c.raw}))
+			if !errors.Is(err, errInvalidHostGroupLimits) || got != nil {
+				t.Fatalf("%q = %v, %v; want nil and errInvalidHostGroupLimits", c.raw, got, err)
+			}
+			for _, want := range []string{hostGroupLimitsEnv, c.names} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("%q: err = %q; want it to contain %q", c.raw, err, want)
+				}
+			}
+		})
+	}
+}
+
+// hdGroupLimitEntries builds a list of n distinct valid entries g0=1,g1=1,...
+// and the map it parses to.
+func hdGroupLimitEntries(n int) (string, map[string]int) {
+	entries := make([]string, 0, n)
+	want := make(map[string]int, n)
+	for i := range n {
+		name := "g" + strconv.Itoa(i)
+		entries = append(entries, name+"=1")
+		want[name] = 1
+	}
+	return strings.Join(entries, ","), want
+}
+
+// hdInvalidGroupLimits is one row per FISHHAWK_HOST_GROUP_LIMITS refusal mode;
+// names is the text the refusal must carry besides the variable.
+func hdInvalidGroupLimits() []struct{ name, raw, names string } {
+	seventeen, _ := hdGroupLimitEntries(17)
+	return []struct{ name, raw, names string }{
+		{"duplicate", "verify=2,verify=3", `entry "verify=3" duplicates`},
+		{"reserved capacity", "capacity=2", `entry "capacity=2" names the reserved group`},
+		{"reserved implement", "verify=2,implement=2", `entry "implement=2" names the reserved group`},
+		{"uppercase name", "Verify=2", `entry "Verify=2" has an invalid name`},
+		{"leading dash name", "-x=2", `entry "-x=2" has an invalid name`},
+		{"value zero", "verify=0", `entry "verify=0" has an invalid value`},
+		{"value 65", "verify=65", `entry "verify=65" has an invalid value`},
+		{"non-integer", "verify=x", `entry "verify=x" has an invalid value`},
+		{"missing equals", "verify", `entry "verify" is not <name>=<n>`},
+		{"trailing comma", "verify=2,", `entry "" is empty`},
+		{"seventeen entries", seventeen, "holds 17 entries; at most 16 are allowed"},
+		{"set but empty", "", `="" is set but empty`},
+		{"whitespace only", "  ", `="  " is set but empty`},
+	}
+}
+
 // TestResolveHostDeclaration (#5616 condition C1b): unset, capacity only,
-// implement only and both. An unset value is a nil pointer, and an unset
-// FISHHAWK_HOST_CAPACITY never declares the default 3. An invalid value of
-// either variable is an error.
+// implement only, group limits only (#5662) and combinations. An unset value is
+// a nil pointer or map, and an unset FISHHAWK_HOST_CAPACITY never declares the
+// default 3. An invalid value of any variable is an error.
 func TestResolveHostDeclaration(t *testing.T) {
 	deref := func(p *int) string {
 		if p == nil {
@@ -261,27 +333,30 @@ func TestResolveHostDeclaration(t *testing.T) {
 		name            string
 		env             map[string]string
 		wantCap, wantIm string
+		wantGroups      map[string]int
 		configured      bool
 	}{
 		{name: "unset", env: nil, wantCap: "nil", wantIm: "nil"},
 		{name: "capacity only", env: map[string]string{hostCapacityEnv: "4"}, wantCap: "4", wantIm: "nil", configured: true},
 		{name: "implement only", env: map[string]string{hostImplementLimitEnv: "2"}, wantCap: "nil", wantIm: "2", configured: true},
 		{name: "both", env: map[string]string{hostCapacityEnv: "4", hostImplementLimitEnv: "2"}, wantCap: "4", wantIm: "2", configured: true},
+		{name: "group limits only", env: map[string]string{hostGroupLimitsEnv: "verify=2"}, wantCap: "nil", wantIm: "nil", wantGroups: map[string]int{"verify": 2}, configured: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			d, err := resolveHostDeclaration(declEnv(c.env))
 			if err != nil {
 				t.Fatalf("resolveHostDeclaration: %v", err)
 			}
-			if deref(d.Capacity) != c.wantCap || deref(d.ImplementLimit) != c.wantIm || d.configured() != c.configured {
-				t.Fatalf("declaration = capacity %s implement %s configured %v; want %s, %s, %v",
-					deref(d.Capacity), deref(d.ImplementLimit), d.configured(), c.wantCap, c.wantIm, c.configured)
+			if deref(d.Capacity) != c.wantCap || deref(d.ImplementLimit) != c.wantIm || !reflect.DeepEqual(d.GroupLimits, c.wantGroups) || d.configured() != c.configured {
+				t.Fatalf("declaration = capacity %s implement %s groups %v configured %v; want %s, %s, %v, %v",
+					deref(d.Capacity), deref(d.ImplementLimit), d.GroupLimits, d.configured(), c.wantCap, c.wantIm, c.wantGroups, c.configured)
 			}
 		})
 	}
 	for name, env := range map[string]map[string]string{
-		"invalid capacity":  {hostCapacityEnv: "0", hostImplementLimitEnv: "2"},
-		"invalid implement": {hostCapacityEnv: "4", hostImplementLimitEnv: "65"},
+		"invalid capacity":     {hostCapacityEnv: "0", hostImplementLimitEnv: "2"},
+		"invalid implement":    {hostCapacityEnv: "4", hostImplementLimitEnv: "65"},
+		"invalid group limits": {hostCapacityEnv: "4", hostGroupLimitsEnv: "capacity=2"},
 	} {
 		if d, err := resolveHostDeclaration(declEnv(env)); err == nil || d.configured() {
 			t.Errorf("%s: declaration %+v err %v; want an error and no declaration", name, d, err)

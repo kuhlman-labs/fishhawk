@@ -2412,6 +2412,19 @@ Notes:
   `scope_completeness_amend` (user actor, `{phase, paths, reason,
   slice_ownership}`, no row created). It is internal-only: no Notifier method, NOT in
   `activityCategories`, and withheld from run-bound audit reads.
+- The amendment-pending park kinds (#5412) — `stage_amendment_parked` and
+  `stage_amendment_park_resumed` — are **INTERNAL audit kinds, not issue-comment
+  surfaces**: no Notifier method, NOT in `activityCategories`, nothing in
+  `issuecomment` posts them. `server/amendment_park.go` writes the parked entry
+  (system actor on the signed runner path; payload `{run_id, stage_id, attempt,
+  pending_amendment_ids, reported_amendment_ids, amendments, checkpoint_ref,
+  checkpoint_sha, reason, resume, auth_method}`) in the same transaction as the
+  running → `awaiting_scope_decision` park, and the resumed entry (payload
+  `{run_id, stage_id, amendment_ids, decisions, decided_by}`) in the same
+  transaction as the move to `pending` when the last pending amendment is
+  decided. Both are run-bound-readable (ADR-106 interim intent). The park adds
+  no issue-comment surface; the existing `scope_amendment_decided` activity line
+  already records each decision.
 - The scope-completeness park/decision audit kinds — `scope_completeness_parked`,
   `scope_completeness_exempted`, `scope_completeness_amended`, and
   `scope_completeness_failed` (#1231/#2501/#2548/#2591) — are

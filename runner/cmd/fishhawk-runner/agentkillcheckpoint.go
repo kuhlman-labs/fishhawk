@@ -11,6 +11,12 @@ package main
 //
 //	refs/fishhawk/checkpoints/<run>/<stage>-timeout-<n>
 //	refs/fishhawk/checkpoints/<run>/<stage>-killed-<n>
+//	refs/fishhawk/checkpoints/<run>/<stage>-amendment-park-<n>
+//
+// The amendment-park leaf (#5412) is not a kill: it pins the working tree of
+// an implement stage that parks for a still-pending scope amendment
+// (amendmentpark.go) through the same seam, so the parked tree survives the
+// working_tree_restored defer and the park report can name it.
 //
 // The suffixes are LEAF siblings of -stash / -verify / -fixup-: a child path
 // <stage>/timeout-<n> would be a git directory/file conflict with the existing
@@ -43,6 +49,13 @@ const (
 	checkpointTimeoutSuffix = "-timeout-"
 	checkpointKilledSuffix  = "-killed-"
 
+	// checkpointAmendmentParkKind / checkpointAmendmentParkSuffix name the
+	// amendment-park pin (#5412): refs/fishhawk/checkpoints/<run>/<stage>
+	// -amendment-park-<n>. The backend accepts a park report's checkpoint_ref
+	// only in exactly this shape for the URL's run and stage.
+	checkpointAmendmentParkKind   = "amendment-park"
+	checkpointAmendmentParkSuffix = "-amendment-park-"
+
 	// agentKillCheckpointTimeout bounds the pin, run under a context detached
 	// from the (possibly cancelled) runner context.
 	agentKillCheckpointTimeout = 30 * time.Second
@@ -53,12 +66,14 @@ const (
 
 // agentKillCheckpointKind maps the primary invocation's error (and the runner
 // context's error) to the checkpoint kind: "timeout" for agent.ErrTimeout,
-// "killed" for a loop / budget kill or a runner cancellation, "" otherwise.
+// "killed" for a loop / budget kill, the sanctioned scope-amendment wait-poll
+// bound (#5412) or a runner cancellation, "" otherwise.
 func agentKillCheckpointKind(invokeErr, ctxErr error) string {
 	switch {
 	case errors.Is(invokeErr, agent.ErrTimeout):
 		return "timeout"
-	case errors.Is(invokeErr, agent.ErrLoopDetected), errors.Is(invokeErr, agent.ErrBudgetExceeded), ctxErr != nil:
+	case errors.Is(invokeErr, agent.ErrLoopDetected), errors.Is(invokeErr, agent.ErrBudgetExceeded),
+		errors.Is(invokeErr, agent.ErrAmendmentWaitExpired), ctxErr != nil:
 		return "killed"
 	}
 	return ""
@@ -132,9 +147,12 @@ func pinAgentKillCheckpoint(ctx context.Context, repoDir, runID, stageID, kind s
 		return agentKillPin{}, false, fmt.Errorf("commit-tree: %w", err)
 	}
 
-	suffix := checkpointTimeoutSuffix
-	if kind != "timeout" {
-		suffix = checkpointKilledSuffix
+	suffix := checkpointKilledSuffix
+	switch kind {
+	case "timeout":
+		suffix = checkpointTimeoutSuffix
+	case checkpointAmendmentParkKind:
+		suffix = checkpointAmendmentParkSuffix
 	}
 	prefix := checkpointRef(runID, stageID) + suffix
 	n, err := nextAgentKillIndex(ctx, repoDir, prefix)

@@ -2719,3 +2719,52 @@ func TestManifest_DecodesVerifyPinGolden(t *testing.T) {
 		}
 	}
 }
+
+// TestExtractManifest_AmendmentParkFlags is the backend end of the shared
+// golden testdata/wire/amendment_park_manifest_flags.json (#5412): the runner
+// bundle test packs each case and asserts its manifest data equals the golden;
+// this decodes the same bytes into Manifest through ExtractManifest and
+// PeekManifest and reads amendment_park_pending and agent_failure_category.
+func TestExtractManifest_AmendmentParkFlags(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", "amendment_park_manifest_flags.json"))
+	if err != nil {
+		t.Fatalf("read golden: %v", err)
+	}
+	var golden map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &golden); err != nil {
+		t.Fatalf("golden: %v", err)
+	}
+	want := map[string]struct {
+		park     bool
+		failed   bool
+		category string
+	}{
+		"park_pending":        {park: true},
+		"wait_expired_failed": {failed: true, category: "C"},
+	}
+	if len(golden) != len(want) {
+		t.Fatalf("golden has %d cases, want %d", len(golden), len(want))
+	}
+	for name, w := range want {
+		t.Run(name, func(t *testing.T) {
+			var compact bytes.Buffer
+			if err := json.Compact(&compact, golden[name]); err != nil {
+				t.Fatal(err)
+			}
+			b := packLines(t, []Line{
+				{Seq: 1, Kind: EventKindManifest, Data: compact.Bytes()},
+				{Seq: 2, Kind: "trailer", Data: json.RawMessage(`{}`)},
+			})
+			for reader, read := range map[string]func([]byte) (Manifest, error){"ExtractManifest": ExtractManifest, "PeekManifest": PeekManifest} {
+				m, err := read(b)
+				if err != nil {
+					t.Fatalf("%s: %v", reader, err)
+				}
+				if m.AmendmentParkPending != w.park || m.AgentFailed != w.failed || m.AgentFailureCategory != w.category {
+					t.Fatalf("%s = park %v failed %v category %q; want %v %v %q: a json tag drifted from the runner's",
+						reader, m.AmendmentParkPending, m.AgentFailed, m.AgentFailureCategory, w.park, w.failed, w.category)
+				}
+			}
+		})
+	}
+}

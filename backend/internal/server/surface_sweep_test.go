@@ -252,6 +252,26 @@ func TestEvaluateSurfaceSweep(t *testing.T) {
 			want:  nil,
 		},
 		{
+			// #5719: the watch role schema without its embedded mirror flags it.
+			name:  "watch role schema without mirror flags it",
+			scope: []string{"docs/spec/watch-role.schema.json"},
+			want: []SurfaceSweepFinding{
+				{
+					Pattern:         "watch-role schema requires every mirror",
+					TriggerPath:     "docs/spec/watch-role.schema.json",
+					MissingSiblings: []string{"backend/internal/operatorrole/schemas/watch-role.schema.json"},
+				},
+			},
+		},
+		{
+			name: "watch role schema with mirror no finding",
+			scope: []string{
+				"docs/spec/watch-role.schema.json",
+				"backend/internal/operatorrole/schemas/watch-role.schema.json",
+			},
+			want: nil,
+		},
+		{
 			// #1077: a canonical workflow schema edited with its backend
 			// mirror but not the cli mirror flags the missing cli copy.
 			name: "workflow schema without cli mirror flags it",

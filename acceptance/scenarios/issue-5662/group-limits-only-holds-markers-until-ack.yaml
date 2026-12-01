@@ -1,0 +1,13 @@
+id: scenario:issue-5662/group-limits-only-holds-markers-until-ack
+statement: A dispatcher started with only FISHHAWK_HOST_GROUP_LIMITS set (FISHHAWK_HOST_CAPACITY and FISHHAWK_HOST_IMPLEMENT_LIMIT unset) against an unreachable backend (for example FISHHAWK_URL=http://127.0.0.1:1) reports, through `fishhawk-mcp host-dispatch --status` after one tick, tick_failure=declaration_unacknowledged, and never list_runs_failed. That shows it holds markers until a heartbeat acknowledgement retains the declaration, as acceptance/scenarios/issue-5616/unacked-declaration-holds-markers.yaml does for FISHHAWK_HOST_CAPACITY.
+steps: 'With fishhawk-mcp built from the sanctioned checkout, and with FISHHAWK_HOST_CAPACITY and FISHHAWK_HOST_IMPLEMENT_LIMIT unset, ran in the background: env -i PATH=/usr/bin:/bin HOME=$HOME FISHHAWK_HOST_GROUP_LIMITS=verify=2 FISHHAWK_URL=http://127.0.0.1:1 FISHHAWK_BACKEND_URL=http://127.0.0.1:1 FISHHAWK_API_TOKEN=dummy fishhawk-mcp host-dispatch --allowed-roots /tmp --state-dir /tmp/fh5662/c4/state --runner-binary /bin/true --interval 1s 2>err.log. Ran fishhawk-mcp host-dispatch --status --state-dir /tmp/fh5662/c4/state once a second for 6s, then killed the dispatcher and grepped err.log. Control: the same command with FISHHAWK_HOST_GROUP_LIMITS also unset, using state dir state2, with --status read after 3s.'
+assertions:
+    expected: --status reports tick_failure=declaration_unacknowledged and never list_runs_failed
+    observed_at_record: All 6 polls exited 1 with 'state=failing ... last_refusal=declaration_unacknowledged ... tick_failure=declaration_unacknowledged'. list_runs_failed never appeared (grep count 0 in err.log). Stderr held the heartbeat publish failure and, once, 'markers held until the host declaration is acknowledged (declaration_unacknowledged) ... (logged once)'. The control, with nothing declared, reported tick_failure=list_runs_failed and logged 'list local runs failed'. This shows the group-limits-only declaration is what engages the acknowledgement gate.
+    repro_handle: FISHHAWK_HOST_GROUP_LIMITS=verify=2 FISHHAWK_BACKEND_URL=http://127.0.0.1:1 FISHHAWK_API_TOKEN=dummy fishhawk-mcp host-dispatch --allowed-roots /tmp --state-dir <fresh> --runner-binary /bin/true --interval 1s & sleep 2; fishhawk-mcp host-dispatch --status --state-dir <fresh>
+origin:
+    issue: 5662
+    pr: 5854
+    run_id: 7aafff3c-60ca-48e0-97f7-bef491eee200
+    head_sha: ec41ec8b2f3da236d7b0878a37e16f242e90f6ee
+    recorded_at: 2026-12-01T03:41:39Z
