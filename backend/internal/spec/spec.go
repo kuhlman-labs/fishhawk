@@ -943,7 +943,31 @@ type Stage struct {
 	// ParseBytes' DisallowUnknownFields decode. Read it through
 	// EffectiveGateContainer.
 	GateContainer *GateContainer `json:"gate_container,omitempty" yaml:"gate_container,omitempty"`
+	// Target is the workflow-v2 acceptance target declaration (ADR-086
+	// decision 4 / #3796): the NAME of the operator-registered provisioner
+	// that brings the acceptance target up, or ProvisionerNone. Nil means
+	// the stage declared none (the runner host's legacy
+	// FISHHAWK_ACCEPTANCE_PREVIEW_CMD behaviour). Valid only on an
+	// acceptance stage (Validate). REQUIRED for the schema-permitted key to
+	// survive ParseBytes' DisallowUnknownFields decode.
+	Target *StageTarget `json:"target,omitempty" yaml:"target,omitempty"`
 }
+
+// StageTarget is an acceptance stage's target declaration (ADR-086 decision
+// 4 / #3796). It carries a provisioner NAME, never command text: the name is
+// resolved on the runner host from FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD
+// and its siblings, so command text stays runner-deployment config (#1953).
+// The schema pins the name shape (^[a-z][a-z0-9_]{0,31}$, no `_teardown` /
+// `_ready` suffix). The block is reserved to carry ADR-115's per-stage
+// environment opt-in (#4019) as a future additive key.
+type StageTarget struct {
+	Provisioner string `json:"provisioner" yaml:"provisioner"`
+}
+
+// ProvisionerNone is the reserved provisioner name declaring an externally
+// managed acceptance target: nothing is provisioned, and the target-identity
+// gate still runs.
+const ProvisionerNone = "none"
 
 // StageConcurrency is a stage's declared concurrency groups (#3964 /
 // ADR-087; group sets ADR-094 D2/D3 / #4240; add-only ADR-094 A2 / #4241).

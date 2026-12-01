@@ -54,18 +54,20 @@ merge-ready merges nothing and answers 409 `merge_checks_pending` with reason
 `not_merge_ready`, naming the state and whether waiting can clear it.
 
 Before that check, the merge verb refuses while another run in the same
-repository has an implement stage dispatched or running whose planned files
-include a path this pull request changes (409
-`overlapping_implement_in_flight`): merging would move the base under that
-agent. Runs that are only planned or parked do not block, and neither does the
-run's own decomposition lineage. Another run's verify-only merge-candidate pass
-does not block either, since it writes nothing. An overlap made only of documentation (paths
-under `docs/` or ending in `.md`) does not block either: the other run meets it
-as a rebase conflict instead. One shared code path still blocks, and the
-refusal then lists every shared path. When a live implement exists elsewhere and the
-overlap cannot be decided (a truncated forge compare, a run whose scope does
-not resolve, a GitLab run whose changed paths cannot be read), the verb refuses
-409 `overlap_undetermined`; a read failure is 502 `overlap_check_failed`.
+repository has a conflict-resolution pass live whose planned files include a
+path this pull request changes (409 `overlapping_implement_in_flight`): merging
+would move the base under that pass and leave its resolution stale. A pass is
+live while its implement stage is dispatched or running and its trigger is not
+yet consumed; if that state cannot be determined, the stage counts as live. An
+ordinary implement, a fix-up and a verify-only merge-candidate pass do not
+block, and neither does the run's own decomposition lineage. An overlap made
+only of documentation (paths under `docs/` or ending in `.md`) does not block
+either: the other run meets it as a rebase conflict instead. One shared code
+path still blocks, and the refusal then lists every shared path. When a live
+conflict-resolution pass exists elsewhere and the overlap cannot be decided (a
+truncated forge compare, a run whose scope does not resolve, a GitLab run whose
+changed paths cannot be read), the verb refuses 409 `overlap_undetermined`; a
+read failure is 502 `overlap_check_failed`.
 To a caller holding `read:audit`, the refusal names the blocking run and
 stage; otherwise it gives counts. To merge anyway, send
 `allow_overlap: true` with an `overlap_reason`: the override is recorded on the

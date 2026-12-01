@@ -762,6 +762,11 @@ var runStatusPathTable = []pathClassification{
 	// entry, so it neither bypasses the budget nor perturbs the
 	// diagnosis-skeleton size the floor assertions pin.
 	{Path: "stages[].review_agents_configured", Tier: tierNever},
+	// acceptance_provisioner (ADR-086 decision 4 / #3796) is a small
+	// spec-resolved scalar (a pattern-bounded provisioner name of at most 32
+	// characters, or `none`), a decode-mirror like the adjacent
+	// review_agents_configured row, so it rides along tierNever.
+	{Path: "stages[].acceptance_provisioner", Tier: tierNever},
 	{Path: "stages[].failure_reason", Tier: "T7", Class: classOversizedCapable, Surfaces: restStages, Unbounded: unboundedStages},
 	{Path: "stages[].id", Tier: "skeleton", Class: classStored, Surfaces: restStages},
 	{Path: "stages[].run_id", Tier: "skeleton", Class: classStored, Surfaces: restStages},

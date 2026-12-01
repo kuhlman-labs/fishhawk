@@ -640,6 +640,14 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	// produced and consumed within run().
 	var acceptanceExpectedHeadSHA string
 
+	// acceptanceProvisioner is the acceptance stage's declared
+	// target.provisioner (ADR-086 decision 4 / #3796), served only on
+	// acceptance-stage prompt responses: a NAME the pre-spawn gate resolves
+	// against this host's FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_* registry,
+	// or `none`. Empty (no declaration, older backend, or no --fetch-prompt)
+	// keeps the legacy FISHHAWK_ACCEPTANCE_PREVIEW_* behaviour.
+	var acceptanceProvisioner string
+
 	// Replayable scenario corpus (E72.4 / #3328), acceptance stage only.
 	// acceptanceReplayIn is the prompt-served input bundle (run branch, PR +
 	// issue numbers, effective criteria, served FULL retirement entries);
@@ -718,7 +726,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			return exitFailure
 		}
 		issuedKey = key
-		path, sType, agentTimeoutSecs, specVerifyCmd, specVerifyTimeoutSecs, specVerifyMaxIterations, decomposedFromRunID, minRunnerVersion, agentVersionRange, agentSelfRetry, maxRetriesSnapshot, retryAttempt, scopeFiles, commitAuthorName, commitAuthorEmail, fixup, fixupBranch, expectedHeadSHA, promptBindingAssertions, applyPatches, sliceIndex, promptScopeExemptions, openPRFromHeldCommit, heldCommitSHA, heldCommitBranch, heldCommitBaseSHA, heldCommitResumeKind, heldCommitVerifiedTreeSHA, promptSupportsPushResume, heldCommitPRTitle, heldCommitPRBody, promptImplementModel, promptPlanModel, promptEgressTargetHosts, promptAcceptanceCriteriaIDs, promptAcceptanceExpectedHeadSHA, promptDiffCoverage, promptConflictResolution, promptAcceptanceReplay, promptForgeWrites, promptStageAttempt, promptReasoningEffort, promptGateContainer, promptMergeCandidateVerify, fetchedCounterfactuals, promptFixupPolicyIncrement, promptHeldCommitReviewObligation, promptSupportsReviewObligationResume, promptPlanRevision, promptSliceGate, promptSupportsAmendmentPark, fetchErr := fetchPromptToFile(ctx, client, cfg, key, logSink)
+		path, sType, agentTimeoutSecs, specVerifyCmd, specVerifyTimeoutSecs, specVerifyMaxIterations, decomposedFromRunID, minRunnerVersion, agentVersionRange, agentSelfRetry, maxRetriesSnapshot, retryAttempt, scopeFiles, commitAuthorName, commitAuthorEmail, fixup, fixupBranch, expectedHeadSHA, promptBindingAssertions, applyPatches, sliceIndex, promptScopeExemptions, openPRFromHeldCommit, heldCommitSHA, heldCommitBranch, heldCommitBaseSHA, heldCommitResumeKind, heldCommitVerifiedTreeSHA, promptSupportsPushResume, heldCommitPRTitle, heldCommitPRBody, promptImplementModel, promptPlanModel, promptEgressTargetHosts, promptAcceptanceCriteriaIDs, promptAcceptanceExpectedHeadSHA, promptDiffCoverage, promptConflictResolution, promptAcceptanceReplay, promptForgeWrites, promptStageAttempt, promptReasoningEffort, promptGateContainer, promptMergeCandidateVerify, fetchedCounterfactuals, promptFixupPolicyIncrement, promptHeldCommitReviewObligation, promptSupportsReviewObligationResume, promptPlanRevision, promptSliceGate, promptAcceptanceProvisioner, promptSupportsAmendmentPark, fetchErr := fetchPromptToFile(ctx, client, cfg, key, logSink)
 		stageAttempt = promptStageAttempt
 		// Arm the retirement-drop reporter IMMEDIATELY (E72.4 / #3328, binding
 		// condition 1) — and BEFORE the fetchErr check (#3396): the guarantee
@@ -871,6 +879,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		egressTargetHosts = promptEgressTargetHosts
 		acceptanceCriteriaIDs = promptAcceptanceCriteriaIDs
 		acceptanceExpectedHeadSHA = promptAcceptanceExpectedHeadSHA
+		acceptanceProvisioner = promptAcceptanceProvisioner
 		// Diff-coverage constraint (#1888): held for the measurement block
 		// that runs after the committed-tree verify gate.
 		diffCoverage = promptDiffCoverage
@@ -1558,8 +1567,11 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		inv.ExecWrapper = sandboxWrapper
 
 		// Pre-spawn target-identity gate + preview provisioning hook
-		// (E31.18 / #1569): provision (FISHHAWK_ACCEPTANCE_PREVIEW_CMD) →
-		// readiness poll → /healthz git_sha identity check against the
+		// (E31.18 / #1569): provisioner resolution (the declared
+		// target.provisioner against this host's
+		// FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_* registry, or the legacy
+		// FISHHAWK_ACCEPTANCE_PREVIEW_CMD when none is declared, #3796) →
+		// provision → readiness poll → /healthz git_sha identity check against the
 		// backend-resolved merge-candidate head. Stale, unreachable, or a
 		// provision failure fails the stage category-C BEFORE any spawn —
 		// acceptance must never validate the wrong build. Unverifiable
@@ -1576,12 +1588,14 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		// idempotent, so the defer is a no-op after the release.
 		// The probe dials direct from the runner process, not through the
 		// egress proxy — the proxy contains the agent, not the runner.
-		// A relative FISHHAWK_ACCEPTANCE_PREVIEW_CMD must resolve against
+		// A relative provision command must resolve against
 		// the operator's dispatch checkout (which carries .env), not the
 		// runner-inherited fishhawk-mcp cwd nor the lineage worktree
 		// (#1746). hookDir rides inside the gate config; empty falls back
 		// to the runner cwd (os/exec semantics), preserving prior behavior.
-		gcfg := previewGateConfigFromEnv()
+		// A declared but unregistered provisioner fails category-C
+		// acceptance_provisioner_unregistered here, before any spawn.
+		gcfg := previewGateConfigFor(os.Getenv, acceptanceProvisioner)
 		gcfg.hookDir = dispatchWorkingDir
 		gateTeardown, gateFailReason, gateFailDetail := acceptanceTargetGate(
 			ctx, gcfg, egressTargetHosts, acceptanceExpectedHeadSHA, cfg.runID, logSink)
@@ -2694,7 +2708,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	// settles a failed stage), ShipAcceptanceTranscript, ShipAcceptance and
 	// every post-invoke reportTerminalRunnerFailure. Each can settle the
 	// stage and free the shared local-acceptance slot, and the next queued
-	// acceptance's `scripts/dev preview` must find the shared preview path
+	// acceptance's provision hook must find the shared preview path
 	// already clean. Nothing after this point needs the preview: verdict
 	// capture, transcript capture and scenario persistence read the per-run
 	// acceptance tree, not the shared slot. The teardown is hard-bounded
@@ -4594,16 +4608,20 @@ type reasoningEffort struct {
 // planRevision (#4867) is true only on a plan dispatch of a run holding a
 // durable plan_revised constraint: run() then fast-forwards the reused lineage
 // worktree to the declared base before capturing the plan seed.
+// acceptanceProvisioner (ADR-086 decision 4 / #3796) is the acceptance
+// stage's declared target.provisioner NAME (or `none`); empty on every other
+// stage and when the spec declares no target, which keeps the legacy
+// FISHHAWK_ACCEPTANCE_PREVIEW_* gate config.
 // The temp file is 0o600 — bundle-style defense in depth, since prompts
 // may include issue bodies that the customer would prefer not to leave on
 // the runner's filesystem world-readable.
-func fetchPromptToFile(ctx context.Context, client uploadClient, cfg config, key *upload.IssuedKey, logSink io.Writer) (path string, stageType string, agentTimeoutSecs int, verifyCmd string, verifyTimeoutSecs int, verifyMaxIterations int, decomposedFromRunID string, minRunnerVersion string, agentVersionRange string, agentSelfRetry bool, maxRetriesSnapshot int, retryAttempt int, scopeFiles []upload.ScopeFile, commitAuthorName string, commitAuthorEmail string, fixup bool, fixupBranch string, fixupExpectedHeadSHA string, bindingAssertions []upload.BindingAssertion, fixupApplyPatches []upload.FixupApplyPatch, sliceIndex int, scopeExemptions []upload.ScopeExemption, openPRFromHeldCommit bool, heldCommitSHA string, heldCommitBranch string, heldCommitBaseSHA string, heldCommitResumeKind string, heldCommitVerifiedTreeSHA string, supportsPushResume bool, heldCommitPRTitle string, heldCommitPRBody string, implementModel string, planModel string, egressTargetHosts []string, acceptanceCriteriaIDs []string, acceptanceExpectedHeadSHA string, diffCoverage *upload.DiffCoverageConfig, conflictResolution *conflictResolutionRequest, acceptanceReplay acceptanceReplayInputs, forgeWrites string, stageAttempt string, effort reasoningEffort, gateContainer *upload.GateContainerConfig, mergeCandidate *mergeCandidateVerifyRequest, counterfactuals []upload.CounterfactualSpec, fixupPolicyIncrement bool, heldCommitReviewObligation *upload.ReviewObligation, supportsReviewObligationResume bool, planRevision bool, sliceGate *upload.SliceGateConfig, supportsAmendmentPark bool, err error) {
+func fetchPromptToFile(ctx context.Context, client uploadClient, cfg config, key *upload.IssuedKey, logSink io.Writer) (path string, stageType string, agentTimeoutSecs int, verifyCmd string, verifyTimeoutSecs int, verifyMaxIterations int, decomposedFromRunID string, minRunnerVersion string, agentVersionRange string, agentSelfRetry bool, maxRetriesSnapshot int, retryAttempt int, scopeFiles []upload.ScopeFile, commitAuthorName string, commitAuthorEmail string, fixup bool, fixupBranch string, fixupExpectedHeadSHA string, bindingAssertions []upload.BindingAssertion, fixupApplyPatches []upload.FixupApplyPatch, sliceIndex int, scopeExemptions []upload.ScopeExemption, openPRFromHeldCommit bool, heldCommitSHA string, heldCommitBranch string, heldCommitBaseSHA string, heldCommitResumeKind string, heldCommitVerifiedTreeSHA string, supportsPushResume bool, heldCommitPRTitle string, heldCommitPRBody string, implementModel string, planModel string, egressTargetHosts []string, acceptanceCriteriaIDs []string, acceptanceExpectedHeadSHA string, diffCoverage *upload.DiffCoverageConfig, conflictResolution *conflictResolutionRequest, acceptanceReplay acceptanceReplayInputs, forgeWrites string, stageAttempt string, effort reasoningEffort, gateContainer *upload.GateContainerConfig, mergeCandidate *mergeCandidateVerifyRequest, counterfactuals []upload.CounterfactualSpec, fixupPolicyIncrement bool, heldCommitReviewObligation *upload.ReviewObligation, supportsReviewObligationResume bool, planRevision bool, sliceGate *upload.SliceGateConfig, acceptanceProvisioner string, supportsAmendmentPark bool, err error) {
 	got, fetchErr := client.FetchPrompt(ctx, upload.FetchPromptArgs{
 		StageID:    cfg.stageID,
 		PrivateKey: key.PrivateKey,
 	})
 	if fetchErr != nil {
-		return "", "", 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplayInputs{}, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, false, fetchErr
+		return "", "", 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplayInputs{}, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, fetchErr
 	}
 	_, _ = fmt.Fprintf(logSink,
 		`{"event":"prompt_fetched","stage_id":%q,"stage_type":%q,"prompt_hash":%q,"prompt_bytes":%d}`+"\n",
@@ -4618,20 +4636,20 @@ func fetchPromptToFile(ctx context.Context, client uploadClient, cfg config, key
 	acceptanceReplay = acceptanceReplayInputsFromPrompt(got)
 	tmp, tmpErr := os.CreateTemp("", "fishhawk-prompt-*.txt")
 	if tmpErr != nil {
-		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, false, fmt.Errorf("create prompt temp file: %w", tmpErr)
+		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, fmt.Errorf("create prompt temp file: %w", tmpErr)
 	}
 	if err := os.Chmod(tmp.Name(), 0o600); err != nil {
 		_ = tmp.Close()
-		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, false, fmt.Errorf("chmod prompt temp file: %w", err)
+		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, fmt.Errorf("chmod prompt temp file: %w", err)
 	}
 	if _, err := tmp.WriteString(got.Prompt); err != nil {
 		_ = tmp.Close()
-		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, false, fmt.Errorf("write prompt temp file: %w", err)
+		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, fmt.Errorf("write prompt temp file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, false, fmt.Errorf("close prompt temp file: %w", err)
+		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, fmt.Errorf("close prompt temp file: %w", err)
 	}
-	return tmp.Name(), got.StageType, got.AgentTimeoutSeconds, got.VerifyCommand, got.VerifyTimeoutSeconds, got.VerifyMaxIterations, got.DecomposedFromRunID, got.MinRunnerVersion, got.AgentVersionRange, got.AgentSelfRetry, got.MaxRetriesSnapshot, got.RetryAttempt, got.ScopeFiles, got.CommitAuthorName, got.CommitAuthorEmail, got.Fixup, got.FixupBranch, got.FixupExpectedHeadSHA, got.BindingAssertions, got.FixupApplyPatches, got.SliceIndex, got.ScopeExemptions, got.OpenPRFromHeldCommit, got.HeldCommitSHA, got.HeldCommitBranch, got.HeldCommitBaseSHA, got.HeldCommitResumeKind, got.HeldCommitVerifiedTreeSHA, got.SupportsPushResume, got.HeldCommitPRTitle, got.HeldCommitPRBody, got.ImplementModel, got.PlanModel, got.EgressTargetHosts, got.AcceptanceCriteriaIDs, got.AcceptanceExpectedHeadSHA, got.DiffCoverage, conflictResolutionFromPrompt(got), acceptanceReplayInputsFromPrompt(got), got.ForgeWrites, got.StageAttempt, reasoningEffort{value: got.ReasoningEffort, source: got.ReasoningEffortSource}, got.GateContainer, mergeCandidateVerifyFromPrompt(got), got.Counterfactuals, got.FixupPolicyIncrement, got.HeldCommitReviewObligation, got.SupportsReviewObligationResume, got.PlanRevision, got.SliceGate, got.SupportsAmendmentPark, nil
+	return tmp.Name(), got.StageType, got.AgentTimeoutSeconds, got.VerifyCommand, got.VerifyTimeoutSeconds, got.VerifyMaxIterations, got.DecomposedFromRunID, got.MinRunnerVersion, got.AgentVersionRange, got.AgentSelfRetry, got.MaxRetriesSnapshot, got.RetryAttempt, got.ScopeFiles, got.CommitAuthorName, got.CommitAuthorEmail, got.Fixup, got.FixupBranch, got.FixupExpectedHeadSHA, got.BindingAssertions, got.FixupApplyPatches, got.SliceIndex, got.ScopeExemptions, got.OpenPRFromHeldCommit, got.HeldCommitSHA, got.HeldCommitBranch, got.HeldCommitBaseSHA, got.HeldCommitResumeKind, got.HeldCommitVerifiedTreeSHA, got.SupportsPushResume, got.HeldCommitPRTitle, got.HeldCommitPRBody, got.ImplementModel, got.PlanModel, got.EgressTargetHosts, got.AcceptanceCriteriaIDs, got.AcceptanceExpectedHeadSHA, got.DiffCoverage, conflictResolutionFromPrompt(got), acceptanceReplayInputsFromPrompt(got), got.ForgeWrites, got.StageAttempt, reasoningEffort{value: got.ReasoningEffort, source: got.ReasoningEffortSource}, got.GateContainer, mergeCandidateVerifyFromPrompt(got), got.Counterfactuals, got.FixupPolicyIncrement, got.HeldCommitReviewObligation, got.SupportsReviewObligationResume, got.PlanRevision, got.SliceGate, got.AcceptanceProvisioner, got.SupportsAmendmentPark, nil
 }
 
 func logStartup(w io.Writer, cfg config) {
@@ -8293,6 +8311,21 @@ func runVerifyCommittedTree(ctx context.Context, verifyCmd, repoDir, headSHA str
 // "KEY=VALUE" entries appended after the scope and lock entries (#4229: the
 // absorb nonce on the deciding full-form verify). runVerifyCommittedTree
 // delegates here with none, so every existing caller is unchanged.
+//
+// No-verdict declaration (#5812): every verify_run event this function returns
+// with a no-verdict disposition — the pre-spawn gate-budget exhaustion, the
+// clipped and the per-exec timeout (gateTimedOut), and the final return's
+// gateRefused / gateUnavailable / gateLaunchFailed / gateLockRefused — carries
+// `no_verdict` from the closed vocabulary in verifynoverdict.go, stamped by
+// stampVerifyRunNoVerdict. An executed verdict (gateExecuted, including the
+// tolerant tmp-dir / clone "skipped" returns), gateCheckoutRefused and
+// gateTempFail (exit 75) never carry it. Every committed-tree caller inherits
+// the declaration with no per-site edit, but only the events a caller appends
+// to the stage's trace reach the bundle's gate_evidence: the verify-fix loop
+// (including the slice gate's deciding verify) and the single-shot committed
+// gate do. The #960 strict re-verify records its run on the log sink after the
+// bundle is sealed, and the merge-candidate verify reports through its own
+// report, so neither reaches gate_evidence.
 func runVerifyCommittedTreeEnv(ctx context.Context, verifyCmd, repoDir, headSHA string, timeout time.Duration, scopePkgs []string, extra ...string) (agent.Event, string, string, gateDisposition) {
 	// Best-effort tree identity for the trace event: the enforcement-grade
 	// capture is the gates' fail-closed gitRevParseTreeOf; an empty tree_sha
@@ -8307,7 +8340,7 @@ func runVerifyCommittedTreeEnv(ctx context.Context, verifyCmd, repoDir, headSHA 
 	runTimeout, clipped := phases.gateVerifyTimeout(timeout)
 	if clipped && runTimeout <= 0 {
 		output := gateBudgetTimeoutTrailer(verifyCmd, verifyFormName(scopePkgs), phases.gateBudgetTotal(), 0, 0, "")
-		return verifyRunEventGateBudgetExhausted(verifyCmd, headSHA, treeSHA, output, 0, 0, phases.gateBudgetTotal()), output, "failed", gateTimedOut
+		return stampVerifyRunNoVerdict(verifyRunEventGateBudgetExhausted(verifyCmd, headSHA, treeSHA, output, 0, 0, phases.gateBudgetTotal()), gateTimedOut), output, "failed", gateTimedOut
 	}
 	parent, err := os.MkdirTemp("", "fishhawk-verify-*")
 	if err != nil {
@@ -8367,10 +8400,10 @@ func runVerifyCommittedTreeEnv(ctx context.Context, verifyCmd, repoDir, headSHA 
 		elapsed := time.Since(start)
 		if clipped {
 			output += gateBudgetTimeoutTrailer(verifyCmd, verifyFormName(scopePkgs), phases.gateBudgetTotal(), runTimeout, elapsed, output)
-			return verifyRunEventGateBudgetExhausted(verifyCmd, headSHA, treeSHA, output, runTimeout, elapsed, phases.gateBudgetTotal()), output, "failed", gateTimedOut
+			return stampVerifyRunNoVerdict(verifyRunEventGateBudgetExhausted(verifyCmd, headSHA, treeSHA, output, runTimeout, elapsed, phases.gateBudgetTotal()), gateTimedOut), output, "failed", gateTimedOut
 		}
 		output += verifyTimeoutTrailer(verifyCmd, verifyFormName(scopePkgs), timeout, elapsed, output)
-		return verifyRunEventTimedOut(verifyCmd, headSHA, treeSHA, output, timeout, elapsed), output, "failed", gateTimedOut
+		return stampVerifyRunNoVerdict(verifyRunEventTimedOut(verifyCmd, headSHA, treeSHA, output, timeout, elapsed), gateTimedOut), output, "failed", gateTimedOut
 	}
 	outcome := "passed"
 	if exitCode != 0 {
@@ -8378,9 +8411,13 @@ func runVerifyCommittedTreeEnv(ctx context.Context, verifyCmd, repoDir, headSHA 
 	}
 	// The verify exit-code contract (#4022, verifyexit.go): an executed gate
 	// that exited 75 / 73 is gateTempFail / gateLockRefused. The outcome stays
-	// "failed" (neither is a pass) and the verify_run payload is unchanged.
+	// "failed" (neither is a pass).
 	disp = verifyExitDisposition(exitCode, disp)
-	return verifyRunEvent(verifyCmd, headSHA, treeSHA, exitCode, output, outcome), output, outcome, disp
+	// #5812: a no-verdict disposition (refused / unavailable / launch_failed /
+	// lock_contended, the last being exit 73) is declared on the payload as
+	// no_verdict; gateExecuted, gateCheckoutRefused and gateTempFail (exit 75)
+	// leave it byte-identical.
+	return stampVerifyRunNoVerdict(verifyRunEvent(verifyCmd, headSHA, treeSHA, exitCode, output, outcome), disp), output, outcome, disp
 }
 
 // runBoundedGateCommand executes `sh -c command` in dir under the runner's

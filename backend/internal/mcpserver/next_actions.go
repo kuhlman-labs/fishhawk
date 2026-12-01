@@ -1594,10 +1594,10 @@ func implementReviewNotStartedNextActions(run *Run, shape implementReviewRoundSh
 	case implementReviewShapeNotDecomposed:
 		actions = append(actions, SuggestedAction{
 			Action:       "fishhawk_dispatch_stage",
-			Params:       map[string]string{"run_id": run.ID, "stage": "acceptance", "auto_preview": "true"},
+			Params:       map[string]string{"run_id": run.ID, "stage": "acceptance"},
 			Precondition: "the implement review round was never recorded for the implement stage's current head (no implement_review_started row: the plan failed to load or the review prompt build failed at trace time), so no round will start on its own and fishhawk_rerun_review refuses no_review_round. Read the run status first and accept that acceptance then runs with no implement agent review",
 			Consumes:     consumesNone,
-			Reason:       "dispatches the held acceptance stage by hand with the auto-preview pair; the host dispatcher keeps holding it while the round is missing",
+			Reason:       "dispatches the held acceptance stage by hand; the host dispatcher keeps holding it while the round is missing. Pass auto_preview=true only when the acceptance stage declares a registered target.provisioner or FISHHAWK_ACCEPTANCE_PREVIEW_CMD is set on this host: otherwise auto_preview refuses preview_unconfigured (declare target: {provisioner: none} for an externally managed target), and the host dispatcher refuses an undeclared stage the same way",
 		})
 	default:
 		actions = append(actions, SuggestedAction{

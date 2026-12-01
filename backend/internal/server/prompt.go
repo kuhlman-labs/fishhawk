@@ -430,6 +430,23 @@ type promptResponse struct {
 	// silently empties the proxy allow-list and the agent cannot reach the
 	// target instance.
 	EgressTargetHosts []string `json:"egress_target_hosts,omitempty"`
+	// AcceptanceProvisioner is the acceptance stage's declared
+	// target.provisioner (ADR-086 decision 4 / #3796), served ONLY on
+	// acceptance stages: the NAME of the operator-registered provisioner the
+	// runner resolves from its own FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_*
+	// registry, or `none` for an externally managed target. Never command
+	// text. Absent on every other stage type and on an acceptance stage whose
+	// spec declares no target — the runner then keeps its legacy
+	// FISHHAWK_ACCEPTANCE_PREVIEW_CMD behaviour. Resolved by
+	// acceptanceProvisionerFromSpec (reads.go), shared with the stage read.
+	//
+	// CROSS-MODULE WIRE CONTRACT: the json tag (`acceptance_provisioner`)
+	// MUST stay byte-identical to the runner's
+	// upload.FetchedPrompt.AcceptanceProvisioner decoder
+	// (runner/internal/upload/upload.go) — the same independent-struct-by-tag
+	// convention as EgressTargetHosts above. A tag drift here silently drops
+	// the declaration and the runner falls back to the legacy variable.
+	AcceptanceProvisioner string `json:"acceptance_provisioner,omitempty"`
 	// AcceptanceCriteriaIDs is the approved plan's
 	// verification.acceptance_criteria id list (the E31.1 join keys) plus every
 	// operator-added id (#3181, the effective seam's AllIDs superset), served
@@ -2370,6 +2387,7 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 	// omitempty, so every non-acceptance response is byte-identical to today.
 	if stage.Type == run.StageTypeAcceptance {
 		resp.EgressTargetHosts = s.resolveAcceptanceEgressTargetHosts(r.Context(), runRow)
+		resp.AcceptanceProvisioner = acceptanceProvisionerFromSpec(runRow)
 		resp.AcceptanceCriteriaIDs = acceptanceCriteriaIDsFromPlan(trigger.ApprovedPlan)
 		resp.AcceptanceExpectedHeadSHA = s.resolveAcceptanceExpectedHeadSHA(r.Context(), runRow.ID, stage.ID)
 		s.fillAcceptanceReplayFields(r.Context(), runRow.ID, stage.ID, trigger.ApprovedPlan, &resp, true)
@@ -3181,6 +3199,7 @@ func (s *Server) handleGetStagePromptRender(w http.ResponseWriter, r *http.Reque
 	// rendered response stays byte-consistent.
 	if stage.Type == run.StageTypeAcceptance {
 		resp.EgressTargetHosts = s.resolveAcceptanceEgressTargetHosts(r.Context(), runRow)
+		resp.AcceptanceProvisioner = acceptanceProvisionerFromSpec(runRow)
 		resp.AcceptanceCriteriaIDs = acceptanceCriteriaIDsFromPlan(trigger.ApprovedPlan)
 		resp.AcceptanceExpectedHeadSHA = s.resolveAcceptanceExpectedHeadSHA(r.Context(), runRow.ID, stage.ID)
 		s.fillAcceptanceReplayFields(r.Context(), runRow.ID, stage.ID, trigger.ApprovedPlan, &resp, false)

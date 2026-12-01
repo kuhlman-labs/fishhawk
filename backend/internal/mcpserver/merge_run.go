@@ -41,7 +41,7 @@ type MergeRunInput struct {
 	// AllowOverlap / OverlapReason are the merge overlap guard override
 	// (E83.61 / #4119), forwarded on every (re-)POST. OverlapReason is sent
 	// VERBATIM: the trim only rejects a blank reason locally.
-	AllowOverlap  bool   `json:"allow_overlap,omitempty" jsonschema:"override the merge overlap guard (#4119): merge even though another live run's implement stage scopes a path this pull request changes (overlapping_implement_in_flight), or the guard could not rule that out (overlap_undetermined / overlap_check_failed). An AUDITED operator judgement: it requires overlap_reason and is recorded as a merge_overlap_overridden audit row before any merge verdict or merge intent"`
+	AllowOverlap  bool   `json:"allow_overlap,omitempty" jsonschema:"override the merge overlap guard (#4119): merge even though another live run's conflict-resolution pass scopes a path this pull request changes (overlapping_implement_in_flight), or the guard could not rule that out (overlap_undetermined / overlap_check_failed). An AUDITED operator judgement: it requires overlap_reason and is recorded as a merge_overlap_overridden audit row before any merge verdict or merge intent"`
 	OverlapReason string `json:"overlap_reason,omitempty" jsonschema:"required non-empty (at most 2000 bytes) when allow_overlap is true: why merging over the overlap is safe. Recorded verbatim on the merge_overlap_overridden audit row"`
 }
 
@@ -141,9 +141,9 @@ const mergeOverlapReasonMaxBytes = 2000
 //     status, with MergeQueueIneligible naming the reason codes.
 //   - "overlapping_implement_in_flight", "overlap_undetermined" — the merge
 //     overlap guard (E83.61 / #4119) refused the merge: another live run's
-//     dispatched/running implement stage (not one serving a merge-candidate
-//     verify-only pass, #4803) scopes a path this pull request changes, or
-//     the guard could not rule that out and failed closed.
+//     conflict-resolution pass (ADR-115 A2; an ordinary implement, a fix-up
+//     and a verify-only pass do not count) scopes a path this pull request
+//     changes, or the guard could not rule that out and failed closed.
 //     IMMEDIATE (no poll, no re-POST) and every merge flag is false: the
 //     guard refuses before any verdict or merge-intent append. Overlap carries
 //     the blocking / undetermined counts and, only when the caller's token
@@ -236,7 +236,7 @@ type MergeRunOutput struct {
 	Note string `json:"note" jsonschema:"the PR-approval review stays a gh step under your own GitHub identity; approve BEFORE merging. On GitHub a head-pinned merge (the merge-candidate gate verified the head) is one synchronous merge at that head and never queues an auto-merge (#4676), so a merge invoked before GitHub reports the pull request merge-ready answers checks_pending (reason not_merge_ready) and merges nothing; an unpinned dispatch (a GitLab-family run, or an ungated GitHub admit) still queues the forge merge, which fires once branch protection is satisfied. Fishhawk PUBLISHES the fishhawk_audit_complete check; whether it gates the merge depends on this repository's branch protection — fishhawk_doctor's merge_gate rung reports what the forge enforces"`
 	// Overlap rides status overlapping_implement_in_flight / overlap_undetermined
 	// (E83.61 / #4119), decoded from the 409's details.
-	Overlap *mergeOverlapRefusal `json:"overlap,omitempty" jsonschema:"on overlapping_implement_in_flight / overlap_undetermined: the merge overlap guard's refusal — reason (overlap_undetermined: why the guard could not decide), head_sha, blocking_count / undetermined_count, and ONLY when the caller's token holds read:audit (#4582) blocking[] (runs whose live implement stage scopes a path this pull request changes, with the shared paths) and undetermined[] (live runs the guard could not judge). Without read:audit details_withheld is true, required_scope names read:audit and both lists are empty: the refusal carries counts plus next_step only"`
+	Overlap *mergeOverlapRefusal `json:"overlap,omitempty" jsonschema:"on overlapping_implement_in_flight / overlap_undetermined: the merge overlap guard's refusal — reason (overlap_undetermined: why the guard could not decide), head_sha, blocking_count / undetermined_count, and ONLY when the caller's token holds read:audit (#4582) blocking[] (runs whose live conflict-resolution pass scopes a path this pull request changes, with the shared paths) and undetermined[] (live runs the guard could not judge). Without read:audit details_withheld is true, required_scope names read:audit and both lists are empty: the refusal carries counts plus next_step only"`
 	// ScopeOverlap is informational (E83.60 / #4118): every non-terminal run
 	// sharing files with the run being merged, from a best-effort live read
 	// made after the merge flow returns. Never refuses; nil when the read
@@ -497,12 +497,12 @@ Statuses:
                      answers merged instead.
   - "overlapping_implement_in_flight" — the merge overlap guard (#4119):
                      ANOTHER live run in this repository (outside this run's
-                     lineage) has its implement stage dispatched or running
-                     (a stage running a merge-candidate verify-only pass does
-                     not count, #4803),
-                     and its effective scope shares paths with what this pull
-                     request changes at its head. Merging now moves the base
-                     under that agent (the category-B dead-end class).
+                     lineage) has a conflict-resolution pass dispatched or
+                     running (ADR-115 A2; an ordinary implement, a fix-up and
+                     a verify-only pass do not count), and its effective scope
+                     shares paths with what this pull request changes at its
+                     head. Merging now moves the base under that pass and
+                     leaves its resolution stale.
                      Immediate, no new verdict row, nothing merged or queued.
                      overlap.blocking names each run, its stage and the shared
                      paths ONLY when your token holds read:audit (#4582);
@@ -516,9 +516,10 @@ Statuses:
                      is queued the merge queue re-runs this overlap guard at
                      merge-on-pass (with no override on that path), so a live
                      overlap that appears later holds the queued merge instead of
-                     moving the base under that agent.
+                     moving the base under that pass.
   - "overlap_undetermined" — the guard could not rule an overlap out while a
-                     live implement exists elsewhere and FAILS CLOSED:
+                     conflict-resolution pass is live elsewhere and FAILS
+                     CLOSED:
                      overlap.reason is changed_files_capped (the forge
                      truncated this PR's comparison), rename_source_unknown,
                      run_list_truncated, changed_paths_unavailable (no GitHub
@@ -635,7 +636,7 @@ best-effort): the other non-terminal runs whose effective scope shares files
 with this run. A run there that is mid-implement may need a rebase or a re-plan
 once this merge lands. The scope_overlap field itself never refuses; the
 refusing consumer is the merge overlap guard above, which judges only runs
-whose implement stage is live against this PR's actual changed paths.
+with a live conflict-resolution pass against this PR's actual changed paths.
 `),
 	}, resolver.mergeRun)
 }
@@ -1067,8 +1068,8 @@ type mergeOverlapRun struct {
 	RunID          string   `json:"run_id" jsonschema:"the other live run"`
 	IssueRef       string   `json:"issue_ref,omitempty" jsonschema:"its trigger ref; a decomposition child carries its parent's issue"`
 	DecomposedFrom string   `json:"decomposed_from,omitempty" jsonschema:"its decomposed parent run id, when it is a slice"`
-	StageID        string   `json:"stage_id" jsonschema:"its live implement-type stage"`
-	StageType      string   `json:"stage_type" jsonschema:"that stage's type (implement: an implement, fix-up or conflict-resolution pass; a merge-candidate verify-only pass does not block, #4803)"`
+	StageID        string   `json:"stage_id" jsonschema:"its implement stage serving the live conflict-resolution pass"`
+	StageType      string   `json:"stage_type" jsonschema:"that stage's type (implement). Only a conflict-resolution pass blocks (ADR-115 A2); an ordinary implement, a fix-up and a verify-only pass do not"`
 	StageState     string   `json:"stage_state" jsonschema:"dispatched or running"`
 	Paths          []string `json:"paths" jsonschema:"the shared paths, sorted (empty for an undetermined run)"`
 }
@@ -1084,7 +1085,7 @@ type mergeOverlapRefusal struct {
 	UndeterminedCount int               `json:"undetermined_count" jsonschema:"how many live runs the guard could not judge (always present)"`
 	DetailsWithheld   bool              `json:"details_withheld,omitempty" jsonschema:"true when the caller's token lacks read:audit (#4582): blocking[] and undetermined[] are empty and only the counts are known"`
 	RequiredScope     string            `json:"required_scope,omitempty" jsonschema:"with details_withheld: the scope that unlocks the runs' details (read:audit)"`
-	Blocking          []mergeOverlapRun `json:"blocking" jsonschema:"runs whose live implement stage scopes a path this pull request changes; empty when details_withheld"`
+	Blocking          []mergeOverlapRun `json:"blocking" jsonschema:"runs whose live conflict-resolution pass scopes a path this pull request changes; empty when details_withheld"`
 	Undetermined      []mergeOverlapRun `json:"undetermined" jsonschema:"live runs the guard could not judge; empty when details_withheld"`
 }
 
@@ -1181,7 +1182,7 @@ func mergeOverlapOutput(ae *apiError, status string, runID uuid.UUID, start time
 		next = &SuggestedAction{
 			Action:       "fishhawk_await_stage",
 			Params:       params,
-			Precondition: "another live run's implement stage scopes a path this pull request changes (overlapping_implement_in_flight)",
+			Precondition: "another live run's conflict-resolution pass scopes a path this pull request changes (overlapping_implement_in_flight)",
 			Consumes:     consumesNone,
 			Reason:       "wait for the overlapping stage to settle, then re-invoke fishhawk_merge_run the moment it does (or pass allow_overlap with overlap_reason to merge deliberately). Once a merge intent is queued the merge queue re-runs this overlap guard at merge-on-pass, so a later overlap holds that queued merge instead of moving the base",
 		}
@@ -1193,7 +1194,7 @@ func mergeOverlapOutput(ae *apiError, status string, runID uuid.UUID, start time
 		next = &SuggestedAction{
 			Action:       "fishhawk_merge_run",
 			Params:       map[string]string{"run_id": runID.String(), "allow_overlap": "true"},
-			Precondition: "the merge overlap guard could not rule out an overlap with a live implement stage elsewhere (overlap_undetermined: " + reason + ")",
+			Precondition: "the merge overlap guard could not rule out an overlap with a live conflict-resolution pass elsewhere (overlap_undetermined: " + reason + ")",
 			Consumes:     consumesNone,
 			Reason:       "clear the cause (" + reason + ") and re-invoke, or re-invoke with allow_overlap and an overlap_reason: overriding is an audited operator judgement recorded as merge_overlap_overridden",
 		}
@@ -1743,7 +1744,7 @@ func (r *runResolver) mergeRunCore(ctx context.Context, _ *mcp.CallToolRequest, 
 			return nil, mergeReadinessOutput(rae, status, runID, start), nil
 		}
 		// The merge overlap guard (E83.61 / #4119) clears only when the other
-		// run's implement settles or the operator overrides: never by waiting
+		// run's conflict-resolution pass settles or the operator overrides: never by waiting
 		// out the budget. Checked on every POST, like the readiness arm.
 		if oae, status, refused := isMergeOverlapRefusal(merr); refused {
 			return nil, mergeOverlapOutput(oae, status, runID, start), nil
