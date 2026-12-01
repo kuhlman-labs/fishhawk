@@ -1072,3 +1072,70 @@ ONE chained system-actor entry per sweep: `trigger` (`pr_merged` | `cancelled`),
 
 - **No terminal-FAILURE sweep.** `POST /v0/runs/{run_id}/revive` re-admits a failed run and resumes on exactly these branches, so `sweepRunBranches` returns early on `run.StateFailed`. The failed-run sweep is deferred to #3678.
 - **No retroactive sweep** of refs that predate this change.
+
+## Base ownership on the inline merge (`merge_run_base_ownership.go`, ADR-152 D1-D2, [#4832](https://github.com/kuhlman-labs/fishhawk/issues/4832))
+
+A level PR's inline `merge_run` must not merge ahead of another run that holds or waits on the same base. The store side (the ownership snapshot, the base-bound claim and the occupancy table) is in [mergequeue README § "Base ownership"](../../mergequeue/README.md); the queue side (the queue claim, the single ender, the endings and the crash-left sweep) is in [merge-queue.md](merge-queue.md). This section is the inline path and the authoritative inventory of merge paths.
+
+### Order inside the merge-intent lock
+
+1. Per-run `mergeQueueOwnsMerge` (unchanged: the run's own entry with merge intent answers 409 `merge_queue_owns_merge`).
+2. `inlineBlockingConcernHold` (unchanged).
+3. **Base pre-check** (`inlineBasePreCheck`): `BaseOwnership(run, gate base)`, read-only under the base lock. It writes nothing.
+4. `inlineForgeApproval` (unchanged; it runs only on the not-owned path, so `merge_queue_authorized` is never written for an owned base; `provider_unsupported` keeps refusing as before, ADR-112 R6).
+5. Overlap override record, `merge_verdict_recorded`, observe, `pinnedMergeReadiness` (read-only; a non-resumable refusal answers here with no claim and no republish).
+6. **Base-bound claim** (`claimInlineMergeDispatch` → `ClaimMergeDispatchAt`, path `inline`, the gate's base, `RequireBaseFree`): the atomic backstop.
+7. `republishAuditCheckBeforeMergeAtHead`, moved AFTER the claim, so a backstop refusal writes nothing to the forge.
+8. Dispatch.
+
+The merge-candidate gate's final admit now also records the PR's base and head (`prBaseRef`, `prHeadSHA`); the merged-PR admit is marked (`prMerged`) so the pre-check skips it.
+
+### Pre-check answers
+
+- **Read error**: 503 `merge_queue_unreadable`, `retryable: true`. Nothing is recorded and the forge is not called. This holds on both the resolved-base and the empty-base paths (P5).
+- **Owned base** (another run's live or held entry, yielded included, an unresolved landing reservation, or an occupancy): `enqueueOnOwnedBase` runs under the lock already held. It evaluates queue eligibility and calls `recordMergeQueueIntent` with a gate copy anchored at the gate-admitted head (never the raw PR head), with the overlap override as the pre-commit step. The answer is 202 `queued` with `base_owned: true` and a message that says why admission waits: behind the live holder, behind a held line, until an unresolved landing reservation resolves, or until another run's merge dispatch on this base is observed merged or closed. Only `merge_queue_entered` (and `merge_overlap_overridden` when overridden) is recorded: no verdict, no `merge_queue_authorized`, no claim, no republish, no forge call. An approval-only ineligibility enqueues YIELDED, as the enqueue arm does. Any other ineligibility answers 409 `merge_queue_owns_base` with `merge_queue_ineligible` and records nothing.
+- **Owned, base unknown**: an ungated admit whose repo parses reads ownership across every base of the repository. If any base is owned, it answers 409 `merge_queue_owns_base` with `base_unknown: true` and records nothing.
+- **Not owned**: continues. The run's own live entry never owns the base (Q6), so a level `merge_run` on it behaves as before.
+
+### Backstop, release and endings
+
+- **Backstop**: a claim that finds the base owned (another run took it between the pre-check and the claim) answers 409 `merge_queue_owns_base` with `backstop: true` and `retryable: true`. No claim or occupancy is written, and nothing reaches the forge. A re-invoke then queues behind that run.
+- **Resumable readiness refusal**: the handler claims, republishes, then releases the claim it just took and ends its first-dispatch occupancy (`released`, only if certain). Both steps run on `context.WithoutCancel` (via `pglock.Detach`) bounded by `mergeDispatchRecordTimeout`, so a cancelled request still releases. If the release fails, the claim is marked `dispatch_failed` (and the occupancy uncertain). No `merge_dispatch_settled` row is written, as before.
+- **Success**: a pinned dispatch that returns nil is GitHub's synchronous REST merge, so the occupancy ends in-lock (`pr_merged`, source `merge_run`) before the 200. The three in-lock `already_merged` observes end it too. An unpinned dispatch's claim is base-less (empty gate head) and occupies nothing.
+- **Owners' identity**: the holder in the 202 message, `live_run_id` on the `base_owned` 202, and the owner run ids on every 409 `merge_queue_owns_base` follow `overlapDetailsVisible` (`read:audit`). Any other caller gets counts, `another run`, `details_withheld: true` and `required_scope: read:audit`. This redaction applies ONLY to the new `base_owned` forms. The enqueue arm's 202 and the `merge_candidate_held` 409 are unchanged (R6).
+- **Crash-left inline claim**: an inline claim left `dispatched` with a standing occupancy is marked `dispatch_failed` by the crash-left sweep at boot and on every pump tick ([merge-queue.md](merge-queue.md)). The remedy is the operator re-arm (mergequeue README § "Merge-dispatch ledger") and a re-invoke, or merging or closing the PR.
+- **Stall-watch gap**: an occupancy past the ADR-112 approval wait pages the operator only with `--enable-stall-watch`, which is off by default in fishhawkd.
+
+### Inventory of merge paths (ADR-152 D2 "every interceptable path")
+
+ENFORCED:
+
+- inline `merge_run`: the read-only pre-check under the base lock, then the base-bound claim as the atomic backstop (this section);
+- queue merge-on-pass: it IS the queue. Its claim is bound to the base and confirms, under the same lock, that its entry is still the base's live entry at its admission epoch;
+- admission (`AdmitNext` / `AdmitNextReclaiming`) and enqueue: both take the per-base lock, and admission refuses an occupied base.
+
+NEVER ADVANCE THE BASE (out of scope): the ADR-092 auto-advance and `fishhawk_rebase_run_branch` (base into head), fan-in and `consolidate_slices` (parent branch), `reconcile_merge` and `record_merge_observation` (observe only).
+
+NOT ENFORCED, each with its reason:
+
+1. the delegated `may_merge` arm (`autodrive.go`): deferred to #5737; it keeps its base-less claim with no occupancy;
+2. the orchestrator `auto_merge` stage: deferred to #5737; it claims nothing. Until #5737 lands, an auto-driven delegated merge or an armed `routine_change` auto-merge can still stale a live head;
+3. human forge merges, operator `gh` merges and non-run PRs: not interceptable; D4 (#5721) records them;
+4. the merged-PR admit: nothing is dispatched;
+5. an ungated admit whose repo does not parse: the forge merge cannot address it either;
+6. **an ungated, unpinned admit whose repo parses**: the pre-check reads every base and refuses an owned one (`base_unknown`), but its claim is base-less and occupies nothing, because no base is known to bind. So it does not hold off admission while its unpinned dispatch is in flight (R12);
+7. an absent `BaseOwnershipStore` capability: test fakes and wrappers only, since `PostgresStore` is pinned;
+8. claims taken before the migration: no occupancy row, no backfill.
+
+### Operator rulings (P7): departures from ADR-152
+
+These two departures depart from ADR-152 **D1** (ownership) and **D2's Effect** (admission). They were ruled by the operator under ADR-152 D3's "resolves it under ADR-150 D5 or ADR-109". The operator raises an amending ADR with the Captain.
+
+- **The occupant exemption past held entries**: an occupying run re-claims past other runs' HELD entries, and its own held entry is admitted ahead of the line (P3, as refined by R4), because only the occupant can end its occupancy.
+- **The own-live-entry rule** (Q6): a run is never owned by its own live entry, so a level `merge_run` on it behaves as before.
+
+The `provider_unsupported` validation legs for the delegated and queue paths stay with #5737.
+
+### Tests
+
+`merge_run_base_ownership_test.go`: behind a live entry (T4a), a held entry (T4b), a free base merging inline and ending the occupancy (T4c), an occupancy-only base (T4d), the own live entry (T4e), the pre-check read error on both base paths (T4g), the empty-base 409 and its read:audit visibility (T4h, T4k), the backstop through `testHookInlineAfterBasePreCheck` (T4i), the detached release and its `dispatch_failed` fallback (T4j), and an uncertain inline dispatch blocking admission (T4m).
