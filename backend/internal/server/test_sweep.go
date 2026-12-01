@@ -271,6 +271,14 @@ var testSweepPathTriggerRules = []testSweepPathTriggerRule{
 		Generator:     testSweepGeneratorSyncSchemas,
 	},
 	{
+		// watch-role*.schema.json case arm (ADR-151, #5719): the watch role
+		// spec shares the operator role package's embed.
+		Rule:          testSweepRuleGeneratedSurface,
+		TriggerGlob:   "docs/spec/watch-role.schema.json",
+		RequiredPaths: []string{"backend/internal/operatorrole/schemas/watch-role.schema.json"},
+		Generator:     testSweepGeneratorSyncSchemas,
+	},
+	{
 		// work-management-v*.schema.json case arm: the CLI is a second
 		// CONSUMER since E54.11 / #2801, so both mirrors are required.
 		Rule:        testSweepRuleGeneratedSurface,
@@ -286,6 +294,13 @@ var testSweepPathTriggerRules = []testSweepPathTriggerRule{
 		Rule:          testSweepRuleGeneratedSurface,
 		TriggerGlob:   "docs/spec/operator-role-default.yaml",
 		RequiredPaths: []string{"backend/internal/operatorrole/defaults/operator-role-default.yaml"},
+		Generator:     testSweepGeneratorSyncSchemas,
+	},
+	{
+		// Explicit cp: the shipped default watch role spec (ADR-151, #5719).
+		Rule:          testSweepRuleGeneratedSurface,
+		TriggerGlob:   "docs/spec/watch-role-default.yaml",
+		RequiredPaths: []string{"backend/internal/operatorrole/defaults/watch-role-default.yaml"},
 		Generator:     testSweepGeneratorSyncSchemas,
 	},
 	{

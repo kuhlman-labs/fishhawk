@@ -553,6 +553,35 @@ func TestEvaluateTestSweep(t *testing.T) {
 			},
 		},
 		{
+			// #5719: the watch role schema alone flags its sync-schemas
+			// mirror and names the generator.
+			name:     "watch role schema alone flags its mirror",
+			scope:    []plan.ScopeFile{{Path: "docs/spec/watch-role.schema.json", Operation: plan.FileOpModify}},
+			listings: map[string][]string{},
+			want: []TestSweepFinding{
+				{
+					Rule:         testSweepRuleGeneratedSurface,
+					TriggerPath:  "docs/spec/watch-role.schema.json",
+					MissingTests: []string{"backend/internal/operatorrole/schemas/watch-role.schema.json"},
+					Generator:    testSweepGeneratorSyncSchemas,
+				},
+			},
+		},
+		{
+			// #5719: the shipped watch role default alone flags its mirror.
+			name:     "watch role default alone flags its mirror",
+			scope:    []plan.ScopeFile{{Path: "docs/spec/watch-role-default.yaml", Operation: plan.FileOpModify}},
+			listings: map[string][]string{},
+			want: []TestSweepFinding{
+				{
+					Rule:         testSweepRuleGeneratedSurface,
+					TriggerPath:  "docs/spec/watch-role-default.yaml",
+					MissingTests: []string{"backend/internal/operatorrole/defaults/watch-role-default.yaml"},
+					Generator:    testSweepGeneratorSyncSchemas,
+				},
+			},
+		},
+		{
 			// A docs/spec/ path with no row draws no generated_surface
 			// finding — the triggers are literals, not a docs/spec/* glob.
 			name:     "unrelated docs/spec path draws no generated_surface finding",
