@@ -325,6 +325,20 @@ var surfacePatterns = []surfacePattern{
 		},
 	},
 	{
+		// ADR-151 / #5719: the watch role schema's canonical and embedded
+		// mirror move in lockstep (scripts/sync-schemas' watch-role* arm),
+		// self-referential like the operator-role entries.
+		Name: "watch-role schema requires every mirror",
+		Triggers: []string{
+			"docs/spec/watch-role.schema.json",
+			"backend/internal/operatorrole/schemas/watch-role.schema.json",
+		},
+		Siblings: []string{
+			"docs/spec/watch-role.schema.json",
+			"backend/internal/operatorrole/schemas/watch-role.schema.json",
+		},
+	},
+	{
 		// E77.1 / #3735 (ADR-081 #3727): the crew-message-v1 schema's
 		// canonical and embedded-mirror copies must move in lockstep
 		// (scripts/sync-schemas' crew-message-* case arm routes the canonical

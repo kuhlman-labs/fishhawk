@@ -5,7 +5,7 @@
 // docs/spec/, mirrored by scripts/sync-schemas and kept in lockstep by
 // the schema-sync gate.
 //
-// Two surfaces:
+// Three surfaces:
 //
 //   - The full role spec (operator-role.schema.json) describes the
 //     product-shipped role: mission, gate procedures, escalation,
@@ -20,6 +20,12 @@
 //     fields (including the orchestration remit) are structurally
 //     excluded — ValidateOverlay surfaces a violation as a
 //     *ThinnessError naming the offending field.
+//   - The watch role spec (watch-role.schema.json, watchrole.go) is the
+//     officer of the watch's product playbook (ADR-151, #5719): behavior
+//     only, since a watch seat's authority is its grant, enforced by the
+//     server's allow-lists. DefaultWatchRole() returns the embedded
+//     default, validated against its schema at package init. It has no
+//     overlay.
 package operatorrole
 
 import (
