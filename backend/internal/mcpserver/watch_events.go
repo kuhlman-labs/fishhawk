@@ -49,7 +49,7 @@ type watchEvents struct {
 	SnapshotFingerprint string                   `json:"snapshot_fingerprint" jsonschema:"a hash of the snapshots' coarse classes (never ages)"`
 	SnapshotChanged     bool                     `json:"snapshot_changed" jsonschema:"true when the fingerprint differs from the one the request cursor carried"`
 	Snapshots           *watchEventsSnapshots    `json:"snapshots,omitempty" jsonschema:"heartbeat-derived state, NEVER replayed; omitted when the watch status composition failed (unavailable names watch_status_snapshots)"`
-	Unavailable         []watchStatusUnavailable `json:"unavailable" jsonschema:"every source the read could not use and why"`
+	Unavailable         []watchStatusUnavailable `json:"unavailable" jsonschema:"every source the read could not use and why; reason not_implemented, read_failed, unconfigured, not_derived or withheld (a watch seat token: account- or host-wide state, read it as unknown, never healthy)"`
 }
 
 // watchEventsEvent mirrors the server's watchEvent.
@@ -76,8 +76,8 @@ type watchEventsSnapshots struct {
 	Delivery                string                               `json:"delivery" jsonschema:"always snapshot"`
 	Replayed                bool                                 `json:"replayed" jsonschema:"always false: a snapshot is current state, never a replayed change"`
 	ObservedAt              time.Time                            `json:"observed_at"`
-	Runners                 *[]watchEventsRunner                 `json:"runners,omitempty" jsonschema:"per host: busy, quiet or unknown (stale heartbeat); omitted when the heartbeat read is unavailable"`
-	Dispatchers             *[]watchEventsDispatcher             `json:"dispatchers,omitempty" jsonschema:"per host: healthy, paused, tick_failing, capped or stale; omitted when the heartbeat read is unavailable"`
+	Runners                 *[]watchEventsRunner                 `json:"runners,omitempty" jsonschema:"per host: busy, quiet or unknown (stale heartbeat); omitted when the heartbeat read is unavailable, and always omitted for a watch seat token, which has it withheld (unavailable names host_dispatchers with reason withheld)"`
+	Dispatchers             *[]watchEventsDispatcher             `json:"dispatchers,omitempty" jsonschema:"per host: healthy, paused, tick_failing, capped or stale; omitted when the heartbeat read is unavailable, and always omitted for a watch seat token, which has it withheld (unavailable names host_dispatchers with reason withheld); the seat keeps dispatcher_blocked_stages for its own stages"`
 	HostThresholds          *watchEventsHostThresholds           `json:"host_thresholds,omitempty" jsonschema:"the deployment admission hold and the latest threshold crossing; omitted for a watch seat token, which has them withheld (unavailable names host_admission_hold and host_threshold_crossings with reason withheld)"`
 	StrandedStages          *[]watchStatusStrandedStage          `json:"stranded_stages,omitempty" jsonschema:"snapshot-only: a strand that appears and clears between polls is not observed"`
 	DispatcherBlockedStages *[]watchStatusDispatcherBlockedStage `json:"dispatcher_blocked_stages,omitempty"`
@@ -167,7 +167,8 @@ func watchRepoPath(repo, suffix string) (string, error) {
 //   - 401 authentication_required
 //   - 403 run_token_forbidden / watch_status_subject_forbidden /
 //     host_dispatcher_route_forbidden / insufficient_scope (read:runs, then
-//     read:audit) / repo_forbidden
+//     read:audit) / repo_forbidden / watch_repository_mismatch (a watch seat
+//     token reading another repository, refused at the REST fence)
 //   - 500 internal_error (the feed read failed; no cursor is returned)
 //   - 503 watch_events_unconfigured
 func (c *apiClient) GetWatchEvents(ctx context.Context, repo, cursor string) (*watchEvents, error) {
@@ -198,8 +199,22 @@ horizon; store that cursor, then call again with it to wait.
 
 ELIGIBILITY: an operator token with read:runs AND read:audit, the same as
 fishhawk_get_watch_status. Refused: a run-bound agent token (403
-run_token_forbidden), a host-dispatcher subject and a first-officer seat (403).
+run_token_forbidden), a host-dispatcher subject and a lookout seat, either
+anchor (first_officer/ subjects; 403 watch_status_subject_forbidden).
 READ-ONLY: it writes nothing. Rows of another account are never shown.
+
+A watch seat token (watch/<repository>) reads its own repository only:
+another repository is 403 watch_repository_mismatch. The run and campaign
+each event is bound to need an exact account match, and a referenced run in
+another repository is omitted from the event's fields (winner_run_id,
+prior_run_id) and the snapshots. snapshots.runners, snapshots.dispatchers
+and snapshots.host_thresholds are withheld: omitted and named in
+unavailable[] with reason withheld (sources host_dispatchers,
+host_admission_hold, host_threshold_crossings), with the status read's
+withheld entries (awaiting_host_dispatcher_counts, concurrency_host_groups).
+The seat's OWN stages keep stranded_stages and dispatcher_blocked_stages
+(host and cause): not all dispatcher health is withheld. A withheld snapshot
+reads as unknown, never healthy.
 
 Statuses:
   - "initialized"      — no cursor was given; events is empty. Store
@@ -237,7 +252,8 @@ cap 600, or 7200 with long_wait=true or a client progressToken); long_wait.
 Tool errors: repo not owner/name (caught before the HTTP hop); 400
 invalid_watch_cursor (malformed, version or repo_mismatch: re-initialize with
 no cursor); 400 watch_events_cursor_ahead (a restore onto a new cluster:
-re-initialize); the 401 / 403 refusals above; 500 (the feed read failed); 503
+re-initialize); the 401 / 403 refusals above (403 watch_repository_mismatch
+included); 500 (the feed read failed); 503
 watch_events_unconfigured. A refusal is a tool error, never an empty result.
 `),
 	}, resolver.awaitWatchEvents)
