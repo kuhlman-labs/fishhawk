@@ -374,6 +374,11 @@ func registerTools(srv *mcp.Server, resolver *runResolver) {
 	// controls. The backend enforces it at the host-dispatch marker, so it
 	// binds every spawner; the audited clear is the only override.
 	registerHoldDispatch(srv, resolver)
+	// ADR-151 D5 (E116.1 / #5710): the repository all stop, beside the
+	// per-run hold. The backend refuses new work for the repository at every
+	// admission point while a stop binds; this verb reads, engages and
+	// releases stops. It never touches the host dispatcher's pause file.
+	registerAllStop(srv, resolver)
 	registerReconcileReviews(srv, resolver)
 	// #3925 (E50.25): the operator resume of a stopped on-approval split
 	// filing. Like reconcile it completes work the server started and lost;

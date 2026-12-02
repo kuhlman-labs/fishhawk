@@ -517,7 +517,12 @@ func TestImplementReviewsElidedIsClassifiedTierNever(t *testing.T) {
 // rows, and the re-measured fit window moved to [15424, 17792) bytes (the
 // skeleton tier engages at a 15424-byte budget, T9 at 17792), so 15 KiB
 // (15360) fell to the floor tier — hence 16 KiB (16384), ~960 bytes above the
-// floor and ~1.4 KiB below the ceiling. Re-measured, not relaxed.
+// floor and ~1.4 KiB below the ceiling. Re-measured, not relaxed. #5710
+// (ADR-151 D5) classified run.all_stop and run.all_stop_unavailable as
+// skeleton rows, and the re-measured fit window moved to [16589, 18094) bytes
+// (the skeleton tier engages at a 16589-byte budget, T9 at 18094), so 16 KiB
+// (16384) fell to the floor tier — hence 17 KiB (17408), ~820 bytes above the
+// floor and ~690 bytes below the ceiling. Re-measured, not relaxed.
 // Without a band in that window no probe would engage the skeleton tier at all,
 // and the skeleton-ONLY next_actions.actions computed elision — which
 // TestElisions_ComputedCarryNoPointer requires — would vanish from the matrix.
@@ -526,7 +531,7 @@ func TestImplementReviewsElidedIsClassifiedTierNever(t *testing.T) {
 func bandedElisions(t *testing.T, runID string) map[int]*Elisions {
 	t.Helper()
 	out := map[int]*Elisions{}
-	for _, b := range []int{28 * 1024, 20 * 1024, 16 * 1024, 12 * 1024, 8 * 1024, 6 * 1024, 5 * 1024, minimalRunStatusMaxBytes} {
+	for _, b := range []int{28 * 1024, 20 * 1024, 17 * 1024, 12 * 1024, 8 * 1024, 6 * 1024, 5 * 1024, minimalRunStatusMaxBytes} {
 		bounded, err := boundRunStatusOutput(maximalRunStatusOutput(runID), runID, fixedBudget(b))
 		if err != nil {
 			t.Fatalf("budget %d: %v", b, err)
@@ -553,11 +558,14 @@ func bandedElisions(t *testing.T, runID string) map[int]*Elisions {
 // skeleton was then a constant 13650 bytes in a [~13650, ~17511] window. #4758's
 // run.default_branch / run.default_branch_unresolved_reason rows moved the
 // re-measured window to [15424, 17792) bytes, dropping 15 KiB (15360) to the
-// floor tier, so the band is now 16 KiB (16384): ~960 bytes above the floor
-// and ~1.4 KiB below the T9 ceiling — inside, one band suffices.
+// floor tier, so the band became 16 KiB (16384). #5710's run.all_stop /
+// run.all_stop_unavailable rows moved the re-measured window to
+// [16589, 18094) bytes, dropping 16 KiB to the floor tier, so the band is now
+// 17 KiB (17408): ~820 bytes above the floor and ~690 bytes below the T9
+// ceiling — inside, one band suffices.
 func TestElisions_SkeletonBandEngagesSkeletonTier(t *testing.T) {
 	runID := uuid.NewString()
-	const band = 16 * 1024
+	const band = 17 * 1024
 	bounded, err := boundRunStatusOutput(maximalRunStatusOutput(runID), runID, fixedBudget(band))
 	if err != nil {
 		t.Fatalf("band %d: %v", band, err)
@@ -567,7 +575,7 @@ func TestElisions_SkeletonBandEngagesSkeletonTier(t *testing.T) {
 	}
 	if bounded.Elisions.Tier != "skeleton" {
 		raw, _ := json.Marshal(bounded)
-		t.Fatalf("band %d engaged tier %q, want \"skeleton\"; the skeleton fit window shifted (measured fit window [15424, 17792) bytes, serialized here %dB) — re-pick the band inside the new window",
+		t.Fatalf("band %d engaged tier %q, want \"skeleton\"; the skeleton fit window shifted (measured fit window [16589, 18094) bytes, serialized here %dB) — re-pick the band inside the new window",
 			band, bounded.Elisions.Tier, len(raw))
 	}
 	found := false
@@ -1728,7 +1736,9 @@ func TestNextActionsSignature_SurvivesEveryTier(t *testing.T) {
 // retention.
 func TestElisions_SkeletonItemisesSupersededImplement(t *testing.T) {
 	runID := uuid.NewString()
-	const band = 16 * 1024
+	// The skeleton band, inside the [16589, 18094) fit window re-measured for
+	// #5710 (see TestElisions_SkeletonBandEngagesSkeletonTier).
+	const band = 17 * 1024
 	bounded, err := boundRunStatusOutput(maximalRunStatusOutput(runID), runID, fixedBudget(band))
 	if err != nil {
 		t.Fatalf("band %d: %v", band, err)
