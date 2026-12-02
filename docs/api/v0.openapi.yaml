@@ -24689,12 +24689,20 @@ paths:
       summary: The captain's decision on a crew escalation
       description: |
         Disposes an open escalation `accepted` or `rejected`, appending one
-        `crew_message_disposed` chain entry (the reason lives there only). A
-        refusal appends nothing. A rejection past the thread's round bound
-        records the thread's `crew_message_escalated` entry and is refused.
+        `crew_message_disposed` chain entry (the reason lives there only),
+        attributed with the actor kind derived from the caller's subject. A
+        refusal appends nothing to the message chain; an agent-identity
+        refusal (`self_decision` included) appends one
+        `crew_escalation_decision_refused` row to the caller account's global
+        audit chain. A rejection past the thread's round bound records the
+        thread's `crew_message_escalated` entry and is refused.
 
-        **Auth.** A run-bound token is refused `self_decision`; any other
-        identity needs `write:stages`.
+        **Auth.** Ruling on a crew escalation is the captain's decision
+        (ADR-081 rule 2) and is not delegable. A run-bound token is refused
+        `self_decision`, and any other agent identity (operator-agent,
+        first-officer seat, host-dispatcher or watch seat)
+        `crew_escalation_requires_human`, both before the scope check and
+        before any read; a human identity needs `write:stages`.
       tags: [runs]
       parameters:
         - name: sequence
@@ -24722,7 +24730,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
           description: |
-            `self_decision` (a run-bound token) or `insufficient_scope` (lacks `write:stages`).
+            `self_decision` (a run-bound token), `crew_escalation_requires_human` (any other agent identity; refused before the scope check and before any read; `details.subject` names the caller) or `insufficient_scope` (a human identity lacking `write:stages`).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
