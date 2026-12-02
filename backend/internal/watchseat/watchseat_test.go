@@ -3,6 +3,7 @@ package watchseat
 import (
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -201,6 +202,8 @@ var wantRoutes = []Route{
 	{"GET", "/v0/runs/{run_id}/stages", "", StatusLive, BindingRunPath},
 	{"GET", "/v0/runs/{run_id}/audit", "", StatusLive, BindingRunPath},
 	{"GET", "/v0/watch-seats", "", StatusLive, BindingRepositoryQuery},
+	{"GET", "/v0/repos/{owner}/{name}/watch-status", "", StatusLive, BindingRepositoryPath},
+	{"GET", "/v0/repos/{owner}/{name}/watch-events", "", StatusLive, BindingRepositoryPath},
 	{"POST", "/mcp", "", StatusLive, BindingTransport},
 	{"POST", "/v0/crew-messages", "", StatusLive, BindingPayload},
 	{"GET", "/v0/crew-messages", "", StatusLive, BindingRepositoryQuery},
@@ -213,6 +216,10 @@ var wantRoutes = []Route{
 
 var wantTools = []Tool{
 	{"fishhawk_list_audit", "", StatusLive},
+	{"fishhawk_get_watch_status", "", StatusLive},
+	{"fishhawk_await_watch_events", "", StatusLive},
+	{"fishhawk_send_crew_message", "", StatusLive},
+	{"fishhawk_read_crew_messages", "", StatusLive},
 	{"fishhawk_hold_dispatch", "hold_dispatch", StatusPending},
 	{"fishhawk_promote_queued_stage", "promotion", StatusPending},
 	{"fishhawk_promote_merge_queue_entry", "promotion", StatusPending},
@@ -225,11 +232,17 @@ func TestAllowLists_Pinned(t *testing.T) {
 	if got := Tools(); !reflect.DeepEqual(got, wantTools) {
 		t.Errorf("Tools() drifted from the reviewed allow-list:\n got  %v\n want %v", got, wantTools)
 	}
+	// The aliasing arm mutates the first PENDING tool, found by name: its
+	// index moves as tools go live (#5845 made Tools()[1] live).
+	pendingIdx := slices.IndexFunc(Tools(), func(tool Tool) bool { return tool.Name == "fishhawk_hold_dispatch" })
+	if pendingIdx < 0 || Tools()[pendingIdx].Status != StatusPending {
+		t.Fatalf("fishhawk_hold_dispatch is not a pending tool entry: %v", Tools())
+	}
 	r := Routes()
 	r[0].Status = StatusPending
 	tl := Tools()
-	tl[1].Status = StatusLive
-	if Routes()[0].Status != StatusLive || Tools()[1].Status != StatusPending {
+	tl[pendingIdx].Status = StatusLive
+	if Routes()[0].Status != StatusLive || Tools()[pendingIdx].Status != StatusPending {
 		t.Fatal("Routes()/Tools() share their backing array")
 	}
 	// Every entry is internally consistent: a known grant (or none), a
@@ -286,6 +299,9 @@ func TestMatchRoute(t *testing.T) {
 		}
 		if strings.Contains(rt.Pattern, "{run_id}") && m.PathValue("run_id") != "0b6a3b8e-0d2f-4a38-9a66-1f5bfb3c2d10" {
 			t.Errorf("%s: PathValue(run_id) = %q", rt, m.PathValue("run_id"))
+		}
+		if rt.Binding == BindingRepositoryPath && (m.PathValue("owner") != "0b6a3b8e-0d2f-4a38-9a66-1f5bfb3c2d10" || m.PathValue("name") != "0b6a3b8e-0d2f-4a38-9a66-1f5bfb3c2d10") {
+			t.Errorf("%s: PathValue(owner) = %q, PathValue(name) = %q", rt, m.PathValue("owner"), m.PathValue("name"))
 		}
 		other := "GET"
 		if rt.Method == "GET" {
@@ -396,6 +412,35 @@ func TestMatchRoute_CrewMessageRoutesLive(t *testing.T) {
 	}
 	if m, _ := MatchRoute("GET", "/v0/crew-messages/42"); m.PathValue("sequence") != "42" {
 		t.Errorf("PathValue(sequence) = %q, want 42", m.PathValue("sequence"))
+	}
+}
+
+// TestMatchRoute_WatchReadsRepositoryPath pins the watch's own D3 reads
+// (#5845): both are live, grant-less and bound to the path's owner/name,
+// whose values the match carries unescaped for the fence's byte-exact
+// comparison. An escaped slash never smuggles a third segment into a match,
+// and a nested-group path (three segments) misses.
+func TestMatchRoute_WatchReadsRepositoryPath(t *testing.T) {
+	for _, suffix := range []string{"watch-status", "watch-events"} {
+		m, ok := MatchRoute("GET", "/v0/repos/kuhlman-labs/fishhawk/"+suffix)
+		if !ok || m.Route.Status != StatusLive || m.Route.Grant != "" || m.Route.Binding != BindingRepositoryPath {
+			t.Fatalf("MatchRoute(GET %s) = %+v, %v; want live, grant-less, repository_path-bound", suffix, m.Route, ok)
+		}
+		if m.PathValue("owner") != "kuhlman-labs" || m.PathValue("name") != "fishhawk" {
+			t.Errorf("%s: owner %q name %q, want kuhlman-labs fishhawk", suffix, m.PathValue("owner"), m.PathValue("name"))
+		}
+		for _, p := range []string{
+			"/v0/repos/kuhlman-labs%2Ffishhawk/x/" + suffix,
+			"/v0/repos/group/sub/project/" + suffix,
+			"/v0/repos/kuhlman-labs/" + suffix,
+		} {
+			if m, ok := MatchRoute("GET", p); ok {
+				t.Errorf("MatchRoute(GET %s) = %s; want a miss", p, m.Route)
+			}
+		}
+		if _, ok := MatchRoute("POST", "/v0/repos/kuhlman-labs/fishhawk/"+suffix); ok {
+			t.Errorf("MatchRoute(POST %s) matched; the reads are GET only", suffix)
+		}
 	}
 }
 

@@ -4593,7 +4593,10 @@ func TestRunnerCapabilityWireValues(t *testing.T) {
 	if CapabilityMergeCandidateTrainVerify != "merge-candidate-train-verify" {
 		t.Errorf("CapabilityMergeCandidateTrainVerify = %q, want %q", CapabilityMergeCandidateTrainVerify, "merge-candidate-train-verify")
 	}
-	const want = "push-resume,merge-candidate-verify,child-push-resume,reverify-resume,review-obligation-resume,merge-candidate-train-verify"
+	if CapabilityStageEnvironment != "stage-environment" {
+		t.Errorf("CapabilityStageEnvironment = %q, want %q", CapabilityStageEnvironment, "stage-environment")
+	}
+	const want = "push-resume,merge-candidate-verify,child-push-resume,reverify-resume,review-obligation-resume,merge-candidate-train-verify,stage-environment"
 	if got := RunnerCapabilitiesValue(); got != want {
 		t.Errorf("RunnerCapabilitiesValue() = %q, want %q", got, want)
 	}

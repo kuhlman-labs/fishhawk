@@ -4351,7 +4351,10 @@ components:
         runs: { type: array, items: { $ref: '#/components/schemas/WatchRun' } }
         runs_truncated: { type: boolean }
         concurrency_groups: { type: array, items: { $ref: '#/components/schemas/WatchConcurrencyGroup' } }
-        host_dispatchers: { type: array, items: { $ref: '#/components/schemas/WatchHostDispatcher' } }
+        host_dispatchers:
+          type: array
+          items: { $ref: '#/components/schemas/WatchHostDispatcher' }
+          description: The account's host-dispatcher heartbeats. Omitted for a watch seat token, which has it withheld (`unavailable` source `host_dispatchers`, reason `withheld`, #5845).
         merge_queue: { type: array, items: { $ref: '#/components/schemas/WatchQueueBase' } }
         pending_amendments: { type: array, items: { $ref: '#/components/schemas/WatchPendingAmendment' } }
         stranded_after_seconds: { type: integer, description: The quiet bound (600). }
@@ -4418,7 +4421,7 @@ components:
 
     WatchStageConcurrency:
       type: object
-      description: A stage's concurrency block with every holder outside this repository's visible live runs reduced to `other_holders`.
+      description: A stage's concurrency block with every holder outside this repository's visible live runs reduced to `other_holders`. For a watch seat token (#5845), `limit`, `position` and `other_holders` of a host-scoped group (`host:*`, `local-implement:*`, `local-verify:*`) are withheld (`0` or omitted; `unavailable` source `concurrency_host_groups`, reason `withheld`); its own `holders` and `status` stay.
       required: [status, group, limit, holders, other_holders, enqueued_at, waiter_live, groups]
       properties:
         status: { type: string, enum: [awaiting_concurrency_slot, holding] }
@@ -4449,7 +4452,7 @@ components:
 
     WatchConcurrencyGroup:
       type: object
-      description: One group aggregated over the redacted blocks. `waiters` lists only this repository's queried stages queued in the group, not the group's full waiter list.
+      description: One group aggregated over the redacted blocks. `waiters` lists only this repository's queried stages queued in the group, not the group's full waiter list. For a watch seat token, a host-scoped group's `limit`, `other_holders` and waiter `position` are withheld (`0` or omitted, #5845).
       required: [group, limit, holders, other_holders, waiters]
       properties:
         group: { type: string }
@@ -4572,6 +4575,22 @@ components:
         whose visibility read failed), `event_run_visibility` (a referenced
         run id was omitted), `host_admission_hold`, `host_threshold_crossings`
         and `watch_status_snapshots` (the snapshots block is omitted).
+
+        Reason `withheld` (#5845) is listed only on a watch seat token's read:
+        account- or host-wide state that spans repositories, which a seat
+        (its own repository only) may not see. Sources:
+        `host_dispatchers` (the `host_dispatchers` section; on the events
+        read also `snapshots.runners` and `snapshots.dispatchers`),
+        `awaiting_host_dispatcher_counts` (an item's
+        `awaiting.host_dispatcher` `daily_cap`, `spawns_today`,
+        `last_heartbeat_at` and `budget_source`; its `state`, `host`,
+        refusal fields, `tick_failure_code` and `cap_resets_at` stay, and a
+        capped item's `next_step` may still name the withheld `daily_cap`),
+        `concurrency_host_groups` (`limit`, `position` and `other_holders`
+        of host-scoped concurrency groups), and on the events read
+        `host_admission_hold` and `host_threshold_crossings`
+        (`snapshots.host_thresholds`). A withheld section reads as unknown,
+        never as healthy or empty.
       required: [source, reason]
       properties:
         source:
@@ -4579,8 +4598,8 @@ components:
           enum: [repository_all_stop, dispatch_hold_until_merged, merge_queue_wait_statistics, concurrency, host_dispatcher_heartbeats,
             dispatch_hold, run_stages, merge_queue, scope_amendments, campaign_items, campaign_account, campaign_item_awaiting,
             repository_visibility, event_visibility, event_run_visibility, host_admission_hold, host_threshold_crossings,
-            watch_status_snapshots]
-        reason: { type: string, enum: [not_implemented, read_failed, unconfigured, not_derived] }
+            watch_status_snapshots, host_dispatchers, awaiting_host_dispatcher_counts, concurrency_host_groups]
+        reason: { type: string, enum: [not_implemented, read_failed, unconfigured, not_derived, withheld] }
         detail: { type: string }
         campaign_id: { type: string, format: uuid }
         item_id: { type: string, format: uuid }
@@ -4657,14 +4676,26 @@ components:
         event. Stranded and dispatcher-blocked stages are snapshot-only, so a
         strand that appears and clears between two polls is not observed. A
         section is omitted when its source is named in `unavailable`.
-      required: [delivery, replayed, observed_at, host_thresholds]
+        `host_thresholds` is present on every read except a watch seat
+        token's, where it is withheld with `runners` and `dispatchers`
+        (#5845).
+      required: [delivery, replayed, observed_at]
       properties:
         delivery: { type: string, enum: [snapshot] }
         replayed: { type: boolean, enum: [false] }
         observed_at: { type: string, format: date-time }
-        runners: { type: array, items: { $ref: '#/components/schemas/WatchRunnerSnapshot' } }
-        dispatchers: { type: array, items: { $ref: '#/components/schemas/WatchDispatcherSnapshot' } }
-        host_thresholds: { $ref: '#/components/schemas/WatchHostThresholds' }
+        runners:
+          type: array
+          items: { $ref: '#/components/schemas/WatchRunnerSnapshot' }
+          description: Omitted when the heartbeat read is unavailable, and for a watch seat token (withheld, source `host_dispatchers`).
+        dispatchers:
+          type: array
+          items: { $ref: '#/components/schemas/WatchDispatcherSnapshot' }
+          description: Omitted when the heartbeat read is unavailable, and for a watch seat token (withheld, source `host_dispatchers`).
+        host_thresholds:
+          allOf:
+            - { $ref: '#/components/schemas/WatchHostThresholds' }
+          description: The deployment admission hold and the latest threshold crossing. Omitted only for a watch seat token (withheld, sources `host_admission_hold` and `host_threshold_crossings`).
         stranded_stages: { type: array, items: { $ref: '#/components/schemas/WatchStrandedStage' } }
         dispatcher_blocked_stages: { type: array, items: { $ref: '#/components/schemas/WatchDispatcherBlockedStage' } }
         pending_amendments: { type: array, items: { $ref: '#/components/schemas/WatchPendingAmendment' } }
@@ -5565,7 +5596,11 @@ components:
         `POST /v0/crew-messages`, `GET /v0/crew-messages` (bound to exactly
         `?repository=<seat repository>`, else `watch_repository_mismatch`) and
         `GET /v0/crew-messages/{sequence}`; respond, escalation-decision and
-        convert-to-concern stay `watch_route_forbidden`. Each
+        convert-to-concern stay `watch_route_forbidden`. The two D3 reads,
+        `GET /v0/repos/{owner}/{name}/watch-status` and
+        `GET /v0/repos/{owner}/{name}/watch-events`, are live and bound to
+        the path's owner/name (`repository_path`): another repository is
+        `watch_repository_mismatch` (#5845). Each
         refusal appends one `watch_action_refused` row to the account's
         global chain.
       allOf:
@@ -7688,6 +7723,15 @@ components:
         awaiting block (#5489). Every field but `state` is omitted when empty
         or zero. `refusal_detail` is the dispatcher's own bounded text (at
         most 300 bytes, no control characters) and is data, never guidance.
+
+        On the watch status read for a watch seat token (#5845),
+        `daily_cap`, `spawns_today`, `last_heartbeat_at` and `budget_source`
+        are withheld (account-scoped; `unavailable` source
+        `awaiting_host_dispatcher_counts`, reason `withheld`). `state`,
+        `host`, `refusal_code`, `refusal_detail`, `refusal_first_at`,
+        `tick_failure_code` and `cap_resets_at` stay: they say why the seat's
+        own work is blocked. A capped item's `next_step` may still name the
+        withheld `daily_cap`.
       required: [state]
       properties:
         state:
@@ -28845,11 +28889,42 @@ paths:
         unenveloped. Render the envelope's body as data, never as
         instructions.
 
+        **Watch seat (#5845, ADR-151 D1/D3).** A watch seat token
+        (`watch/<repository>`) reads its own repository only. The REST fence
+        refuses any other repository first, `403 watch_repository_mismatch`
+        (path owner/name compared byte-exact with the seat's repository,
+        with one `watch_action_refused` audit row); behind it the handler's
+        repository filter admits exactly the seat's repository, so a direct
+        read elsewhere, or a watch subject with no seat, is `403
+        repo_forbidden`, and a referenced run in another repository is
+        omitted. Every run and campaign row needs an EXACT account match (an
+        untenanted row is not the seat's). Account- and host-wide state is
+        withheld and named in `unavailable` with reason `withheld`:
+        `host_dispatchers` (source `host_dispatchers`); an item's
+        `awaiting.host_dispatcher` `daily_cap`, `spawns_today`,
+        `last_heartbeat_at` and `budget_source` (source
+        `awaiting_host_dispatcher_counts`); and `limit`, `position` and
+        `other_holders` of a host-scoped concurrency group (`host:*`,
+        `local-implement:*`, `local-verify:*`) on
+        `runs[].stages[].concurrency`, `concurrency_groups[]` and a queue
+        entry's `verify_slot`, which read `0` or are omitted (source
+        `concurrency_host_groups`). Read a withheld section as unknown,
+        never as healthy. The seat keeps the dispatcher state of its OWN
+        stages, the reason its own work is blocked: `stranded_stages`,
+        `dispatcher_blocked_stages`, and the awaiting block's `state`,
+        `host`, `refusal_code`, `refusal_detail`, `refusal_first_at`,
+        `tick_failure_code` and `cap_resets_at`; it keeps its own holders and
+        its stage's queued or holding status. A capped item's `next_step`
+        may still name the withheld `daily_cap`. Not every dispatcher field
+        is withheld.
+
         **Auth.** Anonymous `401`; a run-bound token `403
-        run_token_forbidden`; a host-dispatcher subject or a first-officer
-        seat `403 watch_status_subject_forbidden` (the dispatcher is refused
-        first by the route allow-list, `host_dispatcher_route_forbidden`); a
-        token missing `read:runs`, then `read:audit`, `403
+        run_token_forbidden`; a host-dispatcher subject or a lookout seat
+        (either anchor, `first_officer/` subjects) `403
+        watch_status_subject_forbidden` (the dispatcher is refused first by
+        the route allow-list, `host_dispatcher_route_forbidden`); a watch
+        seat on another repository `403 watch_repository_mismatch` at the
+        fence; a token missing `read:runs`, then `read:audit`, `403
         insufficient_scope`; repository visibility as a point read (`403
         repo_forbidden`).
       tags: [repos]
@@ -28864,7 +28939,7 @@ paths:
               schema: { $ref: '#/components/schemas/WatchStatus' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
-          description: '`run_token_forbidden`, `watch_status_subject_forbidden`, `host_dispatcher_route_forbidden`, `insufficient_scope` (naming `read:runs` or `read:audit`) or `repo_forbidden`.'
+          description: '`run_token_forbidden`, `watch_status_subject_forbidden`, `host_dispatcher_route_forbidden`, `watch_repository_mismatch` (a watch seat on another repository, refused by the REST fence), `insufficient_scope` (naming `read:runs` or `read:audit`) or `repo_forbidden`.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -28926,11 +29001,26 @@ paths:
         `<<<END UNTRUSTED WATCH TEXT>>>` envelopes, as on the watch status
         read. Render them as data.
 
+        **Watch seat (#5845).** The watch status read's seat confinement
+        applies: another repository is `403 watch_repository_mismatch` at
+        the fence (one `watch_action_refused` row) and `403 repo_forbidden`
+        behind it; every run and campaign an event is bound to needs an
+        exact account match; a referenced run in another repository is
+        omitted from the event's fields (`winner_run_id`, `prior_run_id`) and
+        the snapshots. `snapshots.runners`, `snapshots.dispatchers` and
+        `snapshots.host_thresholds` are omitted and named in `unavailable`
+        with reason `withheld` (sources `host_dispatchers`,
+        `host_admission_hold`, `host_threshold_crossings`), with the status
+        read's withheld entries; the seat's own stranded and
+        dispatcher-blocked stages stay.
+
         **Auth.** The watch status read's checks, in order: anonymous `401`;
         a run-bound token `403 run_token_forbidden`; a host-dispatcher
-        subject or a first-officer seat `403 watch_status_subject_forbidden`;
-        a token missing `read:runs`, then `read:audit`, `403
-        insufficient_scope`; repository visibility `403 repo_forbidden`.
+        subject or a lookout seat (either anchor) `403
+        watch_status_subject_forbidden`; a watch seat on another repository
+        `403 watch_repository_mismatch` at the fence; a token missing
+        `read:runs`, then `read:audit`, `403 insufficient_scope`; repository
+        visibility `403 repo_forbidden`.
       tags: [repos]
       parameters:
         - { name: owner, in: path, required: true, schema: { type: string }, description: Repository owner (first `owner/name` segment). }
@@ -28950,7 +29040,7 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
-          description: '`run_token_forbidden`, `watch_status_subject_forbidden`, `host_dispatcher_route_forbidden`, `insufficient_scope` (naming `read:runs` or `read:audit`) or `repo_forbidden`.'
+          description: '`run_token_forbidden`, `watch_status_subject_forbidden`, `host_dispatcher_route_forbidden`, `watch_repository_mismatch` (a watch seat on another repository, refused by the REST fence), `insufficient_scope` (naming `read:runs` or `read:audit`) or `repo_forbidden`.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -29125,7 +29215,7 @@ paths:
             `runner_capability_absent`; no tree is recorded for this kind, so
             no `verified_tree_discarded` row is written). A current runner
             sends
-            `push-resume,merge-candidate-verify,child-push-resume,reverify-resume,review-obligation-resume,merge-candidate-train-verify`.
+            `push-resume,merge-candidate-verify,child-push-resume,reverify-resume,review-obligation-resume,merge-candidate-train-verify,stage-environment`.
             `review-obligation-resume` (ADR-140 D9, #5047) — this runner retains
             a required supplemental review across a held-commit resume. A
             non-empty `held_commit_review_obligation` served to a request
@@ -29148,6 +29238,13 @@ paths:
             on `POST /v0/runs/{run_id}/pull-request`; there it is the
             self-asserted `runner_train_capability: present` observation
             recorded on a `merge_candidate_verified` row, not proof.
+            `stage-environment` (ADR-115, #4019) — this runner decodes
+            `acceptance_stage_environment`, allocates a per-stage port block
+            and rebinds the declared target to it. A request WITHOUT it for
+            an acceptance stage whose target opts in is REFUSED
+            `409 stage_environment_capability_missing`: no prompt is built,
+            one WARN is logged and the stage is failed category C, so an
+            older runner never provisions it at the declared fixed port.
       responses:
         '200':
           description: Constructed prompt for the stage.
@@ -29592,6 +29689,21 @@ paths:
                       acceptance stage whose spec declares no target — the
                       runner then keeps its legacy
                       `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` behaviour.
+                  acceptance_stage_environment:
+                    type: boolean
+                    description: |
+                      True ONLY on an acceptance stage whose target opts into
+                      ADR-115's per-stage environment
+                      (`target.stage_environment: true`, #4019). The runner
+                      allocates a host-local port block, exports
+                      `FISHHAWK_STAGE_PORT_BASE`, `FISHHAWK_STAGE_NAMESPACE`
+                      and `FISHHAWK_STAGE_ID` to the named provisioner's hooks
+                      and the agent, and rebinds the declared target host to
+                      the allocated port. Absent (never `false`) on every other
+                      stage type and on an acceptance stage that has not opted
+                      in. Served only to a runner advertising
+                      `stage-environment`; any other runner is refused
+                      `409 stage_environment_capability_missing`.
                   acceptance_criteria_ids:
                     type: array
                     items: { type: string }
@@ -29926,6 +30038,7 @@ paths:
                       - `stage_not_runnable` — the stage is awaiting_approval, awaiting_children, succeeded, failed, or cancelled. `error.details.current_state` holds the stage's current state string and `error.details.stage_id` holds the stage UUID.
                       - `decomposed_scope_unresolved` — the run is a decomposed child of a plan that declares a decomposition, but its slice scope could not be resolved (its persisted `slice_index` is out of range for the parent plan's sub_plans, or the matched sub-plan declares no scope files). The dispatch fails closed rather than serving the parent's full scope (#1721). `error.details.run_id` holds the child run UUID, `error.details.slice_index` the child's 0-based slice index (`-1` when the row carries none), and `error.details.parent_run_id` the parent (decomposed_from) run UUID.
                       - `capability_absent` — the implement stage carries a live ADR-150 D3 TRAIN candidate verify trigger (cause `train_candidate`) and the request's `X-Fishhawk-Runner-Capabilities` does not carry both `merge-candidate-verify` and `merge-candidate-train-verify` (#5647). Checked before the depth-1 `runner_capability_missing` gate: no prompt is built, the pass is settled as `merge_candidate_verified{result: not_executed, runner_train_capability: absent}` (FailStage C, then restore to the pre-pass gate), and the candidate is never re-triggered (ADR-150 D1 clamps the base to depth 1). `error.details` carries `run_id`, `stage_id`, `required_capability`, `candidate_id`, `expected_head_sha`, `diff_base_sha` and `settled`. Remedy: rebuild the runner or bump the runner action pin.
+                      - `stage_environment_capability_missing` — the acceptance stage's target opts into ADR-115's per-stage environment (`target.stage_environment`, #4019) and the request's `X-Fishhawk-Runner-Capabilities` does not carry `stage-environment`. Checked right after the signature, before the liveness flip and any prompt construction: no prompt is built, one WARN `acceptance_stage_environment_runner_capability_missing` is logged, and the stage is failed category C with a reason led by `stage_environment_capability_missing`. `error.details` carries `run_id`, `stage_id`, `required_capability` and `failed` (false when the transition did not complete). Remedy: rebuild the runner from a release that advertises `stage-environment`, then retry the stage.
                       - `runner_capability_missing` — the implement stage carries a live ADR-090 merge-candidate verify trigger and the request's `X-Fishhawk-Runner-Capabilities` does not carry `merge-candidate-verify` (#4183). Checked right after the signature, before the liveness flip and any prompt construction: no prompt is built, the pass is settled as `merge_candidate_verified{result: not_executed}` (FailStage C, then restore to the pre-pass gate), and the head stays re-triggerable. `error.details` carries `run_id`, `stage_id`, `required_capability`, `expected_head_sha` and `settled` (false when the settlement did not complete; if the row could not be appended, nothing was transitioned and the trigger stays live). Remedy: rebuild the runner, then re-trigger the pass with `fishhawk_rebase_run_branch`.
         '422':
           description: |
@@ -30339,6 +30452,9 @@ paths:
                     type: string
                     pattern: '^[a-z][a-z0-9_]{0,31}$'
                     description: The acceptance stage's declared `target.provisioner` (ADR-086 decision 4 / #3796), served ONLY on acceptance stages — a registered provisioner NAME the runner resolves from its `FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_*` registry, or `none` for an externally managed target; never command text. Absent on every other stage type and on an acceptance stage whose spec declares no target (the runner keeps its legacy `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` behaviour).
+                  acceptance_stage_environment:
+                    type: boolean
+                    description: True ONLY on an acceptance stage whose target opts into ADR-115's per-stage environment (`target.stage_environment`, #4019), same derivation as the signed `/prompt`. Absent (never `false`) on every other stage type and on an acceptance stage that has not opted in. `/prompt-render` is never a runner, so it is not capability-gated.
                   acceptance_criteria_ids:
                     type: array
                     items: { type: string }

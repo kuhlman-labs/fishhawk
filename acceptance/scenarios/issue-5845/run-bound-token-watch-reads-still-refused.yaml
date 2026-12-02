@@ -1,0 +1,14 @@
+id: scenario:issue-5845/run-bound-token-watch-reads-still-refused
+statement: 'authorizeWatchRead''s earliest refusal is unchanged: a run-bound token is refused 403 run_token_forbidden on both GET /v0/repos/{owner}/{name}/watch-status and GET /v0/repos/{owner}/{name}/watch-events.'
+verify_hint: 'HTTP: POST /v0/dev/fixtures for a run, mint its run-bound fhm_ token, then GET /v0/repos/kuhlman-labs/fishhawk/watch-status and /watch-events with it: both 403 with error code run_token_forbidden.'
+steps: 'POST http://localhost:8090/v0/dev/fixtures {"scenario":"plan-gate-parked"} returned the run_id. POST /v0/runs/{run}/signing-key {}; POST /v0/dev/sign over ''{}'' with X-Fishhawk-Dev-Private-Key; POST /v0/runs/{run}/mcp-token with X-Fishhawk-Signature returned an fhm_ bearer. Then sent GET /v0/repos/kuhlman-labs/fishhawk/watch-status and GET /v0/repos/kuhlman-labs/fishhawk/watch-events with Authorization: Bearer <fhm_>. Control: watch-status with no bearer.'
+assertions:
+    expected: 403 run_token_forbidden on both reads
+    observed_at_record: Both reads returned 403 {"error":{"code":"run_token_forbidden","message":"a run-bound agent token may not read the watch status; it names other runs, holds and amendments"}}. The no-bearer control returned 401 authentication_required.
+    repro_handle: 'curl -H ''Authorization: Bearer <fhm_>'' http://localhost:8090/v0/repos/kuhlman-labs/fishhawk/watch-events'
+origin:
+    issue: 5845
+    pr: 5915
+    run_id: 207e2ece-47cf-4f64-9a98-8c567d0ca22e
+    head_sha: 2f51d0471e5b88abfeba1c93d680043aa07ef14c
+    recorded_at: 2026-12-02T15:46:54Z

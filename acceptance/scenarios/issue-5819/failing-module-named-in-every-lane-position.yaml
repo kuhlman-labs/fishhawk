@@ -1,0 +1,14 @@
+id: scenario:issue-5819/failing-module-named-in-every-lane-position
+statement: 'In the scripts/test-verify-scope fixture, a failing module in either lane position is named in `scripts/test: N of 2 modules failed:` and verify exits 1. This holds for the wide module (backend), the narrow module (cli) and both, on the patch-coverage verify path and on the plain path (FISHHAWK_SKIP_PATCH_COVERAGE=1).'
+verify_hint: 'CLI surface, the issue-4036 scenario shape: run `scripts/test-verify-scope --fixture <dir>`. Then, from <dir>, run `bash <dir>/scripts/test verify` with PATH=<dir>/bin:$PATH, FISHHAWK_TEST_LEASE_DIR=<dir>/leases and FIXTURE_GO_FAIL=backend, then FIXTURE_GO_FAIL=cli, then FIXTURE_GO_FAIL=''backend cli'', each with and without FISHHAWK_SKIP_PATCH_COVERAGE=1. Observe exit code 1 and the stderr summary `N of 2 modules failed:` followed by the matching `  - ./<module>` lines.'
+steps: 'Posture B: ran bash scripts/test-verify-scope --fixture /tmp/acc5819v/fx from the sanctioned checkout. In the fixture, with FISHHAWK_TEST_OVERLAP unset (lanes on by default), ran PATH=$PWD/bin:$PATH FISHHAWK_TEST_LEASE_DIR=$PWD/leases FIXTURE_GO_FAIL=<f> bash scripts/test verify for f = backend, cli and ''backend cli''. Each ran with FISHHAWK_SKIP_PATCH_COVERAGE unset and with it set to 1.'
+assertions:
+    expected: Exit 1, with 'N of 2 modules failed:' naming each failing module, on both paths.
+    observed_at_record: 'All six runs exited rc=1 and printed the module lanes note. backend: ''scripts/test: 1 of 2 modules failed:'' then ''  - ./backend''. cli: ''1 of 2 modules failed:'' then ''  - ./cli''. backend cli: ''2 of 2 modules failed:'' then ''  - ./backend'' and ''  - ./cli''. The results were identical on the patch-coverage path and the plain path.'
+    repro_handle: cd <fx>; PATH=$PWD/bin:$PATH FISHHAWK_TEST_LEASE_DIR=$PWD/leases FIXTURE_GO_FAIL=cli bash scripts/test verify; echo $?
+origin:
+    issue: 5819
+    pr: 5891
+    run_id: 8f085177-50f5-47c8-a058-30c8a033b022
+    head_sha: 0995dc4c40b5e9f87eb0eef970104b7998afa7ba
+    recorded_at: 2026-12-02T09:56:14Z

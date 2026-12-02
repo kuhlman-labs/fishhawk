@@ -434,3 +434,154 @@ func TestWatchSeatPG_CrewMessagesEndToEnd(t *testing.T) {
 }
 
 func seqPath(n int64) string { return "/v0/crew-messages/" + strconv.FormatInt(n, 10) }
+
+// wpgToolResult posts one tools/call body to /mcp with bearer and decodes
+// the raw response (a JSON body or an SSE "data:" frame) into the tool
+// result's error flag, structured output and text content.
+func wpgToolResult(t *testing.T, mf *mcpFixture, bearer, call string) (isError bool, structured json.RawMessage, text string) {
+	t.Helper()
+	status, body := mf.postMCP(t, bearer, "", call)
+	if status != http.StatusOK {
+		t.Fatalf("/mcp status = %d, want 200:\n%s", status, body)
+	}
+	payload := strings.TrimSpace(body)
+	for _, line := range strings.Split(body, "\n") {
+		if d, ok := strings.CutPrefix(line, "data:"); ok {
+			payload = strings.TrimSpace(d)
+			break
+		}
+	}
+	var env struct {
+		Result *struct {
+			IsError           bool            `json:"isError"`
+			StructuredContent json.RawMessage `json:"structuredContent"`
+			Content           []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(payload), &env); err != nil {
+		t.Fatalf("decode /mcp response: %v\n%s", err, body)
+	}
+	if env.Error != nil || env.Result == nil {
+		t.Fatalf("/mcp JSON-RPC error or no result:\n%s", body)
+	}
+	var b strings.Builder
+	for _, c := range env.Result.Content {
+		b.WriteString(c.Text)
+	}
+	return env.Result.IsError, env.Result.StructuredContent, b.String()
+}
+
+// TestWatchSeat_ReadsOverMCPHTTPCrewRoundTrip is the SUCCESSFUL crew round
+// trip over /mcp for a watch seat (#5845): a real watch/<repository> api
+// token, minted by the captain's attach, calls fishhawk_send_crew_message
+// over /mcp (the watch tool gate, the real mcpserver tool, the REST dial-back
+// through bearerAuth, resolveWatchSeat and fenceWatchSeat, the crew handler,
+// the Postgres chain and projection), then fishhawk_read_crew_messages with
+// its own repository lists that message's sequence. No watch_action_refused
+// row is appended. It needs Postgres because crewmessage.Mailbox is concrete
+// over a pgx DBTX; the refused /mcp crew arms that never reach the mailbox
+// are in TestWatchSeat_ReadsOverMCPHTTP (watch_seat_reads_test.go), whose
+// name prefix this test shares.
+func TestWatchSeat_ReadsOverMCPHTTPCrewRoundTrip(t *testing.T) {
+	f := newWatchPG(t)
+	ctx := context.Background()
+	ts := httptest.NewUnstartedServer(nil)
+	t.Cleanup(ts.Close)
+	addr := ts.Listener.Addr().String()
+	f.srv = New(Config{
+		Addr:             addr,
+		MCPSelfURL:       "http://" + addr,
+		MCPServerFactory: testMCPServerFactory,
+		APITokenRepo:     f.tokens,
+		RunRepo:          run.NewPostgresRepository(f.pool),
+		AuditRepo:        audit.NewPostgresRepository(f.pool),
+		CaptainStore:     captain.NewStore(f.pool),
+		WatchSeatRepo:    f.seats,
+		CrewMailbox:      crewmessage.NewMailbox(f.pool, 0),
+	})
+	if f.srv.mcpRoute.mode != mcpRouteEnabled {
+		t.Fatalf("route mode = %v (reason %q), want mcpRouteEnabled on a loopback httptest listener", f.srv.mcpRoute.mode, f.srv.mcpRoute.reason)
+	}
+	ts.Config.Handler = f.srv.Handler()
+	ts.Start()
+	mf := &mcpFixture{ts: ts, server: f.srv}
+
+	// The captain claim derives the repository's approval predicate from a run.
+	f.exec(`INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, state, runner_kind, workflow_spec)
+		VALUES ($1, $2, 'feature_change', 'sha', 'cli', 'running', 'local', $3)`, uuid.New(), watchPGRepo, trivialSpec)
+	capB := f.bearer("github:captain", "write:approvals", "write:runs", "read:runs")
+	f.mustStatus(f.do("POST", "/v0/captain/claim", capB, `{"repo":"`+watchPGRepo+`"}`), http.StatusOK, "captain claim")
+	seat := f.attach(capB, `{"repository":"`+watchPGRepo+`","grant":[]}`)
+
+	refusals := func() int {
+		t.Helper()
+		var n int
+		if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM audit_entries WHERE category = $1 AND payload->>'seat_id' = $2`,
+			auditWatchActionRefused, seat.Seat.SeatID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	isErr, structured, text := wpgToolResult(t, mf, seat.Token, callToolBody(1, "fishhawk_send_crew_message", map[string]any{
+		"message": map[string]any{
+			"schema_version": "crew-message-v1",
+			"type":           "notice",
+			"recipient_role": "captain",
+			"anchor":         map[string]any{"repository": watchPGRepo},
+			"payload":        map[string]any{"summary": "WATCH-MCP round trip"},
+		},
+	}))
+	if isErr {
+		t.Fatalf("fishhawk_send_crew_message over /mcp failed for the watch bearer: %s", text)
+	}
+	var sent struct {
+		Message struct {
+			SentSequence int64  `json:"sent_sequence"`
+			SenderRole   string `json:"sender_role"`
+			Anchor       struct {
+				Repository string `json:"repository"`
+			} `json:"anchor"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(structured, &sent); err != nil {
+		t.Fatalf("decode send output: %v\n%s", err, structured)
+	}
+	if sent.Message.SentSequence <= 0 || sent.Message.SenderRole != string(crewmessage.RoleWatch) || sent.Message.Anchor.Repository != watchPGRepo {
+		t.Fatalf("send output = %s, want a watch notice on %s with a sequence", structured, watchPGRepo)
+	}
+	var onChain int
+	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM audit_entries WHERE sequence = $1 AND category = $2`,
+		sent.Message.SentSequence, crewmessage.CategorySent).Scan(&onChain); err != nil {
+		t.Fatal(err)
+	}
+	if onChain != 1 {
+		t.Fatalf("crew_message_sent entries at sequence %d = %d, want 1 (the send reached the Postgres chain)", sent.Message.SentSequence, onChain)
+	}
+
+	isErr, structured, text = wpgToolResult(t, mf, seat.Token, callToolBody(2, "fishhawk_read_crew_messages", map[string]any{
+		"repository": watchPGRepo,
+	}))
+	if isErr {
+		t.Fatalf("fishhawk_read_crew_messages over /mcp failed for the watch bearer: %s", text)
+	}
+	var listed struct {
+		Messages []struct {
+			SentSequence int64 `json:"sent_sequence"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(structured, &listed); err != nil {
+		t.Fatalf("decode read output: %v\n%s", err, structured)
+	}
+	if len(listed.Messages) != 1 || listed.Messages[0].SentSequence != sent.Message.SentSequence {
+		t.Fatalf("watch repository listing over /mcp = %s, want exactly sequence %d", structured, sent.Message.SentSequence)
+	}
+	if n := refusals(); n != 0 {
+		t.Fatalf("the /mcp crew round trip appended %d watch_action_refused rows for the seat, want 0", n)
+	}
+}

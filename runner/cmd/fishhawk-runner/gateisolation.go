@@ -81,6 +81,13 @@ const (
 	// derived defaults (gateiso.ParseCPUs, Resources.GateEnv). Unset or
 	// empty = unbounded, the argv and container env unchanged.
 	gateCPUsEnvVar = "FISHHAWK_GATE_CPUS"
+	// gateTestOverlapEnvVar is scripts/test's module-lane switch (#5819;
+	// gateiso.ParseTestOverlap: 0 or 1, unset or empty = 0, the sequential
+	// loop; 1 is the operator's opt-in to the lanes). The runner reads
+	// the OPERATOR's value here, at startup, and pins it into every gate on
+	// every path (runBoundedGateArgvDisposed, runVerifyGate), so an ambient or
+	// caller-supplied value never decides it. A bad value fails startup.
+	gateTestOverlapEnvVar = gateiso.TestOverlapEnvKey
 )
 
 // gateHostCPUs is the runner host's CPU count FISHHAWK_GATE_CPUS is checked
@@ -306,6 +313,10 @@ type gateIsolationState struct {
 	// unbounded: every argv and the container env stay unchanged.
 	resources gateiso.Resources
 
+	// testOverlap is the operator's validated FISHHAWK_TEST_OVERLAP ("0" or
+	// "1", #5819), pinned into every gate. Read through testOverlapValue.
+	testOverlap string
+
 	// allowlist / buildAllowed are the operator image allowlist and the
 	// in-repo build posture (E51.3 / #2136), parsed at startup.
 	allowlist    gateiso.Allowlist
@@ -516,7 +527,7 @@ var (
 	dockerFixturesRan      int
 )
 
-// configureGateIsolation parses the eleven variables through getenv and
+// configureGateIsolation parses the twelve variables through getenv and
 // applies the startup rule ProfileForbidsFallback. A configuration error names
 // the variable and the valid values (an allowlist error also names the
 // offending entry); run() logs it as runner_failed
@@ -562,6 +573,12 @@ func configureGateIsolation(getenv func(string) string, probes gateiso.Probes, l
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", gateCPUsEnvVar, err)
 	}
+	// Through the INJECTED getenv, never os.Getenv (#5819): the operator's
+	// value is the one the runner pins, whatever the ambient env says.
+	testOverlap, err := gateiso.ParseTestOverlap(getenv(gateTestOverlapEnvVar))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", gateTestOverlapEnvVar, err)
+	}
 	creds, dockerCfg := gateiso.CredentialsAnonymous, (*gateiso.DockerConfig)(nil)
 	if dir := strings.TrimSpace(getenv(gateDockerConfigEnvVar)); dir != "" {
 		cfg, err := gateiso.LoadOperatorDockerConfig(dir)
@@ -586,6 +603,7 @@ func configureGateIsolation(getenv func(string) string, probes gateiso.Probes, l
 		credentials:   creds,
 		dockerConfig:  dockerCfg,
 		resources:     gateiso.Resources{Memory: mem, CPUs: cpus},
+		testOverlap:   testOverlap,
 	}
 	build := gateiso.BuildPolicyDeny
 	if buildAllowed {
@@ -671,6 +689,22 @@ func (s *gateIsolationState) gateResources() gateiso.Resources {
 		return gateiso.Resources{}
 	}
 	return s.resources
+}
+
+// testOverlapValue returns the FISHHAWK_TEST_OVERLAP value the runner pins
+// into every gate (#5819): the operator's validated value, or
+// gateiso.DefaultTestOverlap ("0", the sequential loop) for a nil state (an
+// unconfigured runner, and direct callers in tests) or an empty field.
+func (s *gateIsolationState) testOverlapValue() string {
+	if s == nil || s.testOverlap == "" {
+		return gateiso.DefaultTestOverlap
+	}
+	return s.testOverlap
+}
+
+// testOverlapPin is the gate env entry testOverlapValue pins.
+func (s *gateIsolationState) testOverlapPin() string {
+	return gateiso.TestOverlapEnvKey + "=" + s.testOverlapValue()
 }
 
 // hostExecSelection is the nil-state selection: the pre-#2134 host exec.

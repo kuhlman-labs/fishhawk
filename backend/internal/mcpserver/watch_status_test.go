@@ -384,8 +384,15 @@ func (w *wsmWorld) config(scopes []string) server.Config {
 // client session over in-memory transports whose tools call it.
 func wsmSession(t *testing.T, cfg server.Config, rec *wsmBodyRecorder) *mcp.ClientSession {
 	t.Helper()
+	return wsmSessionFor(t, rec.wrap(server.New(cfg).Handler()))
+}
+
+// wsmSessionFor serves backend behind httptest and returns an MCP client
+// session over in-memory transports whose tools call it.
+func wsmSessionFor(t *testing.T, backend http.Handler) *mcp.ClientSession {
+	t.Helper()
 	ctx := context.Background()
-	httpSrv := httptest.NewServer(rec.wrap(server.New(cfg).Handler()))
+	httpSrv := httptest.NewServer(backend)
 	t.Cleanup(httpSrv.Close)
 	mcfg := config{backendURL: httpSrv.URL, apiToken: wsmBearer}
 	srv := buildServer(mcfg)
@@ -751,5 +758,129 @@ func TestGetWatchStatus_DescriptionNamesEnvelopeAndInventory(t *testing.T) {
 	}
 	if strings.Contains(flat, "unenveloped") {
 		t.Error("description still says the untrusted fields are unenveloped")
+	}
+}
+
+// wsmCannedSession serves body for every request (a canned REST reply) and
+// returns an MCP client session whose registered tools call it. A watch seat
+// cannot be resolved by a real server.New from this package (its captain
+// reader is the Postgres captain.Store), so the seat-shaped arms below feed
+// the seat's REST shape, as the server package's handler tests pin it
+// (TestWatchStatus_WatchSeatConfinedToItsRepository), through the tool.
+func wsmCannedSession(t *testing.T, body string) *mcp.ClientSession {
+	t.Helper()
+	backend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	})
+	return wsmSessionFor(t, backend)
+}
+
+// wsmSeatStatusBody is the REST body of the populated world (seedWatchWorld)
+// reshaped as a watch seat receives it (#5845): host_dispatchers withheld;
+// the gate item's awaiting.host_dispatcher carries its own capped state and
+// cap_resets_at but not daily_cap, spawns_today, last_heartbeat_at or
+// budget_source; the three withheld unavailable entries. seat false keeps
+// the operator shape (host_dispatchers and the awaiting counts present) as
+// the fixture-validity control.
+func wsmSeatStatusBody(t *testing.T, seat bool) string {
+	t.Helper()
+	w := seedWatchWorld(time.Now().UTC())
+	rec := &wsmBodyRecorder{}
+	if res := wsmCall(t, wsmSession(t, w.config([]string{"read:runs", "read:audit"}), rec), wsmRepo); res.IsError {
+		t.Fatalf("seed read: %+v", res.Content)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(rec.last, &m); err != nil {
+		t.Fatal(err)
+	}
+	hd := map[string]any{"state": "capped", "host": "devbox", "cap_resets_at": "2026-12-02T00:00:00Z"}
+	if !seat {
+		hd["daily_cap"], hd["spawns_today"], hd["last_heartbeat_at"] = 10, 10, "2026-12-01T11:59:50Z"
+	}
+	wsmPath(t, m, "campaigns", 0, "items", 0, "awaiting").(map[string]any)["host_dispatcher"] = hd
+	if seat {
+		delete(m, "host_dispatchers")
+		un := m["unavailable"].([]any)
+		for _, src := range []string{"host_dispatchers", "awaiting_host_dispatcher_counts", "concurrency_host_groups"} {
+			un = append(un, map[string]any{"source": src, "reason": "withheld", "detail": "withheld from a watch seat"})
+		}
+		m["unavailable"] = un
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
+}
+
+// wsmStructured decodes a tool result's structured output.
+func wsmStructured(t *testing.T, res *mcp.CallToolResult) map[string]any {
+	t.Helper()
+	if res.IsError {
+		t.Fatalf("tool error: %+v", res.Content)
+	}
+	raw, err := json.Marshal(res.StructuredContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// wsmHasWithheld reports whether unavailable[] names source with reason
+// withheld.
+func wsmHasWithheld(m map[string]any, source string) bool {
+	list, _ := m["unavailable"].([]any)
+	for _, u := range list {
+		if e, _ := u.(map[string]any); e["source"] == source && e["reason"] == "withheld" {
+			return true
+		}
+	}
+	return false
+}
+
+// TestGetWatchStatus_SeatShapedRoundTrip (#5845, K2): a watch seat's
+// withheld sections stay withheld through the MCP tool. The structured
+// output has no host_dispatchers and no awaiting.host_dispatcher daily_cap or
+// spawns_today (the mirror never re-renders an absent field as a zero), keeps
+// the seat's own awaiting state, and carries the withheld unavailable
+// entries; it equals the REST body field for field. The operator-shaped
+// control proves the mirror carries those fields when they are present.
+func TestGetWatchStatus_SeatShapedRoundTrip(t *testing.T) {
+	seatBody := wsmSeatStatusBody(t, true)
+	out := wsmStructured(t, wsmCall(t, wsmCannedSession(t, seatBody), wsmRepo))
+	if v, ok := out["host_dispatchers"]; ok {
+		t.Errorf("seat output carries host_dispatchers: %v", v)
+	}
+	hd, _ := wsmPath(t, out, "campaigns", 0, "items", 0, "awaiting", "host_dispatcher").(map[string]any)
+	if hd == nil || hd["state"] != "capped" || hd["cap_resets_at"] == nil {
+		t.Fatalf("seat output lost the item's own awaiting.host_dispatcher state: %v", hd)
+	}
+	for _, k := range []string{"daily_cap", "spawns_today", "last_heartbeat_at", "budget_source"} {
+		if v, ok := hd[k]; ok {
+			t.Errorf("seat output awaiting.host_dispatcher carries withheld %s = %v", k, v)
+		}
+	}
+	for _, src := range []string{"host_dispatchers", "awaiting_host_dispatcher_counts", "concurrency_host_groups"} {
+		if !wsmHasWithheld(out, src) {
+			t.Errorf("seat output unavailable lacks {%s, withheld}: %v", src, out["unavailable"])
+		}
+	}
+	var rest map[string]any
+	if err := json.Unmarshal([]byte(seatBody), &rest); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(out, rest) {
+		t.Errorf("seat MCP output differs from the REST body:\n%s", wsmDiff("", out, rest))
+	}
+
+	ctl := wsmStructured(t, wsmCall(t, wsmCannedSession(t, wsmSeatStatusBody(t, false)), wsmRepo))
+	chd, _ := wsmPath(t, ctl, "campaigns", 0, "items", 0, "awaiting", "host_dispatcher").(map[string]any)
+	if ctl["host_dispatchers"] == nil || chd["daily_cap"] != float64(10) || chd["spawns_today"] != float64(10) {
+		t.Fatalf("fixture invalid: the operator-shaped output lacks host_dispatchers or the awaiting counts: %v", chd)
 	}
 }

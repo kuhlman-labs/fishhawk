@@ -25,6 +25,14 @@ tmproot=$(mktemp -d)
 cleanup_trap='rm -rf "$tmproot"'
 trap "$cleanup_trap" EXIT
 
+# Hermeticity (#5819): the module-lane knobs are pinned, never inherited. An
+# operator's exported FISHHAWK_TEST_OVERLAP / FISHHAWK_TEST_P would otherwise
+# flip the loop shape every case below asserts, and the lane-rss measurer
+# (FISHHAWK_TEST_LANE_TIME) is off unless a case turns it on. Every re-source
+# below therefore sees TEST_P=4, TEST_OVERLAP=1 and no measurer.
+unset FISHHAWK_TEST_OVERLAP FISHHAWK_TEST_P FISHHAWK_TEST_LANE_TIME
+export FISHHAWK_TEST_LANE_TIME=off
+
 # Source the lib. scripts/test enables `set -e`; turn it back off so assertions
 # that run commands expected to fail don't abort the test.
 FISHHAWK_TEST_LIB_ONLY=1 source "$REPO_ROOT/scripts/test"
@@ -905,15 +913,21 @@ _arm_container_lease() { :; }
 
 # (g3 static) a future loop line added to cmd_test / cmd_test_scoped /
 # cmd_coverage without -timeout must fail this harness rather than only prose.
-g3_test_body="$(declare -f cmd_test)"
+# Since #5819 cmd_test and cmd_test_with_patch_coverage build every argv in
+# _loop_argv (one line per branch: plain, instrumented, uninstrumented), so
+# that body must carry the flag three times and both loops must call it.
+g3_argv_body="$(declare -f _loop_argv)"
 g3_scoped_body="$(declare -f cmd_test_scoped)"
 g3_coverage_body="$(declare -f cmd_coverage)"
-if printf '%s' "$g3_test_body" | grep_q -- '-timeout "\$TEST_TIMEOUT"' \
+g3_argv_n="$(printf '%s\n' "$g3_argv_body" | grep -c -- '-timeout "\$TEST_TIMEOUT"')"
+if [ "$g3_argv_n" -eq 3 ] \
+   && declare -f cmd_test | grep_q '_module_loop plain' \
+   && declare -f cmd_test_with_patch_coverage | grep_q '_module_loop cov' \
    && printf '%s' "$g3_scoped_body" | grep_q -- '-timeout "\$TEST_TIMEOUT"' \
    && printf '%s' "$g3_coverage_body" | grep_q -- '-timeout "\$TEST_TIMEOUT"'; then
-  pass "(g3 static) cmd_test / cmd_test_scoped / cmd_coverage all carry -timeout \"\$TEST_TIMEOUT\""
+  pass "(g3 static) _loop_argv (3 branches) / cmd_test_scoped / cmd_coverage all carry -timeout \"\$TEST_TIMEOUT\""
 else
-  fail "(g3 static) missing -timeout \"\$TEST_TIMEOUT\" in cmd_test/cmd_test_scoped/cmd_coverage"
+  fail "(g3 static) missing -timeout \"\$TEST_TIMEOUT\" (_loop_argv count=$g3_argv_n) or a loop not on _module_loop"
 fi
 
 # ---------------------------------------------------------------------------
@@ -1542,7 +1556,7 @@ fi
 # the gate consume passes --changed-snapshot + --expected-snapshot-digest.
 covbody="$(declare -f cmd_test_with_patch_coverage)"
 emit_ln=$(printf '%s\n' "$covbody" | grep -n '_patch_cov_emit_snapshot' | head -1 | cut -d: -f1)
-loop_ln=$(printf '%s\n' "$covbody" | grep -n 'go test' | head -1 | cut -d: -f1)
+loop_ln=$(printf '%s\n' "$covbody" | grep -n '_module_loop cov' | head -1 | cut -d: -f1)
 vbody="$(declare -f _verify_patch_coverage)"
 if [ -n "$emit_ln" ] && [ -n "$loop_ln" ] && [ "$emit_ln" -lt "$loop_ln" ] \
    && printf '%s' "$vbody" | grep_q -- '--changed-snapshot' \
@@ -1804,6 +1818,10 @@ a_run() {
           TMPDIR="$tmproot"
           export PATH TMPDIR
           VERIFY_ABSORB_NONCE="$ABSORB_NONCE"
+          # The attest cases pin the SEQUENTIAL loop (#5819): in overlapped
+          # mode every failed narrow module is `unclassified` by design, so the
+          # classifier is proven on sequential logs. A_OVERLAP=1 runs a twin.
+          TEST_OVERLAP="${A_OVERLAP:-0}"
           modules() { printf '%s\n' "$amodules"; }
           _arm_container_lease() { :; }
           cmd_test_with_patch_coverage "$amods" main 2>&1 )"
@@ -1899,6 +1917,17 @@ a_run "$(printf 'moda\t./p\n')" moda modb modc
 case "$attest" in
   *" failed_modules=moda:build,modb:other,modc:tests changed_dirs=moda/p") pass "(h6) failed modules classify as build / other / tests from their tee'd logs" ;;
   *) fail "(h6) classification (rc=$rc attest='$attest' out='$out')" ;;
+esac
+# (h6-lanes) the OVERLAPPED twin of (h6) (#5819, operator decision): moda is
+#       the wide lane (no backend: the first module) and keeps its live tee'd
+#       log and classification; the failed NARROW modules modb and modc are
+#       attested `unclassified`, so the runner never absorbs them.
+A_OVERLAP=1
+a_run "$(printf 'moda\t./p\n')" moda modb modc
+A_OVERLAP=0
+case "$attest" in
+  *" failed_modules=moda:build,modb:unclassified,modc:unclassified changed_dirs=moda/p") pass "(h6-lanes) overlapped: the wide module classifies, failed narrow modules render unclassified" ;;
+  *) fail "(h6-lanes) overlapped classification (rc=$rc attest='$attest' out='$out')" ;;
 esac
 AGO_BUILDFAIL="" AGO_OTHERFAIL=""
 
@@ -2224,6 +2253,364 @@ EOF
   fi
   unset -f u_profile u_gate
 fi
+
+# ---------------------------------------------------------------------------
+# (L) module lanes (#5819). The REAL cmd_test / cmd_test_with_patch_coverage,
+#     re-sourced inside a `set -euo pipefail` subshell under PINNED knobs
+#     (LV_P -> FISHHAWK_TEST_P, LV_OVERLAP -> FISHHAWK_TEST_OVERLAP, measurer
+#     off), against a stub go over ./backend ./mid ./last. The stub logs
+#     `<module>|<argv>`, fails the modules in STUB_FAIL with
+#     `--- FAIL: TestX_<module>` + a `FAIL<TAB>` line, and has three modes:
+#       rendezvous — every non-backend module touches started.<m>; backend
+#                    polls up to 3 s for started.mid and records overlap=yes|no.
+#                    In a sequential loop backend runs first, so the marker
+#                    cannot appear during its wait.
+#       tamper     — backend waits for the failing mid's lane `1.rc` and
+#                    rewrites it to 0 (the mask must still fail mid).
+#       forge      — backend waits for mid to finish, then rewrites mid's
+#                    nonce-mode log to name another package.
+# ---------------------------------------------------------------------------
+REAL_SLEEP="$(command -v sleep)"
+lroot="$tmproot/lanes"
+lbin="$tmproot/lanesbin"
+ltmp="$tmproot/lanestmp"
+export LGO_DIR="$tmproot/lgo"
+export LGO_LOG="$LGO_DIR/go.log"
+rm -rf "$lroot" "$lbin" "$LGO_DIR"
+mkdir -p "$lbin" "$LGO_DIR"
+for d in backend mid last api n1 n2 n3 n4 n5 n6 n7 n8; do mkdir -p "$lroot/$d"; done
+cat > "$lbin/go" <<EOF
+#!/usr/bin/env bash
+m="\$(basename "\$PWD")"
+printf '%s|%s\n' "\$m" "\$*" >> "\$LGO_LOG"
+prof=""
+for a in "\$@"; do case "\$a" in -coverprofile=*) prof="\${a#-coverprofile=}" ;; esac; done
+if [ -n "\$prof" ]; then printf 'mode: atomic\n' > "\$prof"; fi
+if [ "\$m" != backend ]; then : > "\$LGO_DIR/started.\$m"; fi
+if [ "\$m" = backend ]; then
+  case "\${LGO_MODE:-}" in
+    rendezvous)
+      i=0; res=no
+      while [ "\$i" -lt 60 ]; do
+        if [ -e "\$LGO_DIR/started.mid" ]; then res=yes; break; fi
+        "$REAL_SLEEP" 0.05; i=\$((i + 1))
+      done
+      echo "\$res" > "\$LGO_DIR/overlap" ;;
+    tamper|forge)
+      i=0
+      while [ "\$i" -lt 60 ]; do
+        for f in "\$TMPDIR"/fishhawk-lane-*/1.rc; do
+          if [ -s "\$f" ]; then
+            if [ "\$LGO_MODE" = tamper ]; then printf '0\n' > "\$f"; echo "\$f" > "\$LGO_DIR/tampered"; fi
+            if [ "\$LGO_MODE" = forge ]; then
+              for g in "\$TMPDIR"/fishhawk-covlog-*/2.log; do
+                printf -- '--- FAIL: TestOther\nFAIL\texample.com/other/pkg\t0.1s\n' > "\$g"; echo "\$g" > "\$LGO_DIR/forged"
+              done
+            fi
+            break 2
+          fi
+        done
+        "$REAL_SLEEP" 0.05; i=\$((i + 1))
+      done ;;
+  esac
+fi
+case " \${STUB_FAIL:-} " in
+  *" \$m "*) printf -- '--- FAIL: TestX_%s\nFAIL\texample.com/%s/pkg\t0.1s\n' "\$m" "\$m"; exit 1 ;;
+esac
+printf 'ok\texample.com/%s/pkg\t0.1s\n' "\$m"
+EOF
+chmod +x "$lbin/go"
+lo="$tmproot/lanes.out"
+le="$tmproot/lanes.err"
+
+# l_run <fn> [args...]: run the real loop (and, for the patch-coverage loop,
+# the stubbed gate after it). Sets $rc; stdout in $lo, stderr in $le.
+l_run() {
+  : > "$LGO_LOG"
+  rm -f "$LGO_DIR"/started.* "$LGO_DIR/overlap" "$LGO_DIR/tampered" "$LGO_DIR/forged"
+  rm -rf "$ltmp"; mkdir -p "$ltmp"
+  ( if [ -n "${LV_OVERLAP+x}" ]; then export FISHHAWK_TEST_OVERLAP="$LV_OVERLAP"; else unset FISHHAWK_TEST_OVERLAP; fi
+    export FISHHAWK_TEST_P="${LV_P:-4}" FISHHAWK_TEST_LANE_TIME=off
+    FISHHAWK_TEST_LIB_ONLY=1 source "$REPO_ROOT/scripts/test"
+    cd "$lroot" || exit 99
+    ROOT="$lroot"; PATH="$lbin:$PATH"; TMPDIR="$ltmp"; export PATH TMPDIR
+    VERIFY_ABSORB_NONCE="${LV_NONCE:-}"
+    modules() { printf '%s\n' $LMODS; }
+    _arm_container_lease() { :; }
+    _patch_cov_emit_snapshot() { printf '{"schema":1,"skip":"harness"}' > "$2"; }
+    _verify_patch_coverage() { echo "PATCH_GATE_REACHED:$1"; }
+    if [ -n "${LV_HOOK:-}" ]; then eval "$LV_HOOK"; fi
+    "$@"
+    if [ "$1" = "cmd_test_with_patch_coverage" ]; then _verify_patch_coverage main; fi
+  ) >"$lo" 2>"$le"
+  rc=$?
+}
+# l_p <module>: the -p value of that module's logged go test argv.
+l_p() { grep "^$1|" "$LGO_LOG" | head -1 | sed -n 's/.* -p \([0-9]*\) .*/\1/p'; }
+l_dump() { printf 'rc=%s\n--- stdout\n%s\n--- stderr\n%s\n--- go\n%s' "$rc" "$(cat "$lo")" "$(cat "$le")" "$(cat "$LGO_LOG")"; }
+l_cov_mods="$(printf 'backend\t./internal/foo\n')"
+LMODS="./backend ./mid ./last"
+
+# (L-d) per-position failures, BOTH loops: wide alone, first narrow alone, last
+#       narrow alone, all three, and the all-green control.
+for l_fn in cmd_test cmd_test_with_patch_coverage; do
+  for l_case in "backend" "mid" "last" "backend mid last" ""; do
+    l_args=()
+    if [ "$l_fn" = cmd_test_with_patch_coverage ]; then l_args=("$l_cov_mods" main); fi
+    STUB_FAIL="$l_case" LV_P=4 LV_OVERLAP=1 l_run "$l_fn" ${l_args[@]+"${l_args[@]}"}
+    l_label="(L-d) $l_fn fail=[${l_case:-none}]"
+    l_ok=1; l_why=""
+    for m in backend mid last; do
+      grep -q "^$m|" "$LGO_LOG" || { l_ok=0; l_why="$l_why $m-did-not-run"; }
+    done
+    hb="$(grep -n -x -F '>>> ./backend' "$lo" | cut -d: -f1)"
+    hm="$(grep -n -x -F '>>> ./mid' "$lo" | cut -d: -f1)"
+    hl="$(grep -n -x -F '>>> ./last' "$lo" | cut -d: -f1)"
+    if [ -z "$hb" ] || [ -z "$hm" ] || [ -z "$hl" ] || [ "$hb" -ge "$hm" ] || [ "$hm" -ge "$hl" ]; then
+      l_ok=0; l_why="$l_why header-order($hb,$hm,$hl)"
+    fi
+    if [ -z "$l_case" ]; then
+      [ "$rc" -eq 0 ] || { l_ok=0; l_why="$l_why rc=$rc"; }
+      ! grep -q 'modules failed' "$le" || { l_ok=0; l_why="$l_why summary"; }
+      if [ "$l_fn" = cmd_test_with_patch_coverage ]; then
+        grep -q 'PATCH_GATE_REACHED:main' "$lo" || { l_ok=0; l_why="$l_why gate-not-reached"; }
+      fi
+    else
+      l_n=0; l_exp=""
+      for m in backend mid last; do
+        case " $l_case " in *" $m "*) l_n=$((l_n + 1)); l_exp="$l_exp  - ./$m " ;; esac
+      done
+      l_got="$(grep -E '^  - ' "$le" | tr '\n' ' ')"
+      [ "$rc" -ne 0 ] || { l_ok=0; l_why="$l_why rc=0"; }
+      grep -q -x -F "scripts/test: $l_n of 3 modules failed:" "$le" || { l_ok=0; l_why="$l_why no-'$l_n of 3'"; }
+      [ "$l_got" = "$l_exp" ] || { l_ok=0; l_why="$l_why list='$l_got'"; }
+      for m in $l_case; do
+        grep -q -x -F -- "--- FAIL: TestX_$m" "$lo" || { l_ok=0; l_why="$l_why no-FAIL-$m-in-stdout"; }
+      done
+      ! grep -q 'PATCH_GATE_REACHED' "$lo" || { l_ok=0; l_why="$l_why gate-reached"; }
+    fi
+    if [ "$l_ok" = 1 ]; then pass "$l_label"; else fail "$l_label:$l_why $(l_dump)"; fi
+  done
+done
+
+# (L-e) overlap and -p arms. Each pins BOTH knobs through the real parse.
+LGO_MODE=rendezvous; export LGO_MODE
+for l_fn in cmd_test cmd_test_with_patch_coverage; do
+  l_args=()
+  if [ "$l_fn" = cmd_test_with_patch_coverage ]; then l_args=("$l_cov_mods" main); fi
+  LV_P=4 LV_OVERLAP=1 l_run "$l_fn" ${l_args[@]+"${l_args[@]}"}
+  if [ "$rc" -eq 0 ] && [ "$(cat "$LGO_DIR/overlap" 2>/dev/null)" = yes ] \
+     && [ "$(l_p backend)" = 4 ] && [ "$(l_p mid)" = 1 ] && [ "$(l_p last)" = 1 ] \
+     && grep -q -x -F 'scripts/test: module lanes: ./backend at -p 4; concurrently at -p 1: ./mid ./last' "$le"; then
+    pass "(L-e1) $l_fn TEST_P=4 OVERLAP=1: backend -p 4, mid/last -p 1, overlap=yes, lanes note"
+  else
+    fail "(L-e1) $l_fn overlapped arm (overlap=$(cat "$LGO_DIR/overlap" 2>/dev/null)) $(l_dump)"
+  fi
+done
+LV_P=1 LV_OVERLAP=1 l_run cmd_test
+if [ "$rc" -eq 0 ] && [ "$(cat "$LGO_DIR/overlap" 2>/dev/null)" = no ] \
+   && [ "$(l_p backend)" = 1 ] && [ "$(l_p mid)" = 1 ] && [ "$(l_p last)" = 1 ] \
+   && grep -q -x -F 'scripts/test: module lanes off (FISHHAWK_TEST_P=1): sequential loop' "$le"; then
+  pass "(L-e2) TEST_P=1: every module -p 1, overlap=no, the FISHHAWK_TEST_P=1 reason line"
+else
+  fail "(L-e2) TEST_P=1 arm (overlap=$(cat "$LGO_DIR/overlap" 2>/dev/null)) $(l_dump)"
+fi
+LV_P=4 LV_OVERLAP=0 l_run cmd_test
+if [ "$rc" -eq 0 ] && [ "$(cat "$LGO_DIR/overlap" 2>/dev/null)" = no ] \
+   && [ "$(l_p backend)" = 4 ] && [ "$(l_p mid)" = 4 ] && [ "$(l_p last)" = 4 ] \
+   && grep -q -x -F 'scripts/test: module lanes off (FISHHAWK_TEST_OVERLAP=0): sequential loop' "$le" \
+   && ! grep -q 'module lanes:' "$le"; then
+  pass "(L-e3) OVERLAP=0 at TEST_P=4: every module -p 4, overlap=no, the FISHHAWK_TEST_OVERLAP=0 reason line"
+else
+  fail "(L-e3) OVERLAP=0 arm (overlap=$(cat "$LGO_DIR/overlap" 2>/dev/null)) $(l_dump)"
+fi
+LV_P=4 LV_OVERLAP=junk l_run cmd_test
+if [ "$rc" -eq 0 ] && [ "$(cat "$LGO_DIR/overlap" 2>/dev/null)" = yes ] && [ "$(l_p mid)" = 1 ]; then
+  pass "(L-e4) OVERLAP=junk leaves the lanes on (only exact 0 is off): overlap=yes"
+else
+  fail "(L-e4) junk arm (overlap=$(cat "$LGO_DIR/overlap" 2>/dev/null)) $(l_dump)"
+fi
+unset LGO_MODE
+
+# (L-f) wide-lane selection is by NAME: api is listed first, backend is wide.
+LMODS="./api ./backend"
+LV_P=4 LV_OVERLAP=1 l_run cmd_test
+if [ "$rc" -eq 0 ] && [ "$(l_p backend)" = 4 ] && [ "$(l_p api)" = 1 ]; then
+  pass "(L-f) ./api ./backend: backend is the wide lane (-p 4), api narrow (-p 1)"
+else
+  fail "(L-f) wide-by-name $(l_dump)"
+fi
+LMODS="./backend ./mid ./last"
+
+# (L-g) _lane_collect units on constructed lane dirs (status 0 isolates .rc).
+lcdir="$tmproot/lc"
+lc_run() { # <status>: sets lc_failed (space-joined), lc_logs (|-joined), lc_err
+  local failed=() failed_logs=() e
+  _lane_collect "$lcdir" "$1" 2>"$tmproot/lc.err"
+  lc_failed=""; lc_logs=""
+  if [ "${#failed[@]}" -gt 0 ]; then
+    lc_failed="${failed[*]}"
+    for e in "${failed_logs[@]}"; do lc_logs="$lc_logs|$e"; done
+  fi
+  lc_err="$(cat "$tmproot/lc.err")"
+}
+lc_reset() { rm -rf "$lcdir"; mkdir -p "$lcdir"; }
+LOOP_MODS=(./backend ./mid ./last); LOOP_LOG=(); LANE_WIDE_IDX=0; LANE_WIDE_STATUS=0
+for lc_bad in missing empty x; do
+  lc_reset; printf '0\n' > "$lcdir/2.rc"
+  case "$lc_bad" in empty) : > "$lcdir/1.rc" ;; x) printf 'x\n' > "$lcdir/1.rc" ;; esac
+  lc_run 0
+  if [ "$lc_failed" = "./mid" ] && [ "$lc_logs" = "|" ] \
+     && [ "$lc_err" = "scripts/test: ./mid left no exit status (concurrent lane died) — counted as failed" ]; then
+    pass "(L-g1) .rc $lc_bad, status 0: mid fails with the no-status line and an EMPTY log entry"
+  else
+    fail "(L-g1) .rc $lc_bad (failed='$lc_failed' logs='$lc_logs' err='$lc_err')"
+  fi
+done
+lc_reset; printf '1\n' > "$lcdir/1.rc"; printf '0\n' > "$lcdir/2.rc"
+lc_run 0
+if [ "$lc_failed" = "./mid" ] && [ "$lc_logs" = "|" ]; then
+  pass "(L-g2) .rc 1, status 0: mid fails"
+else
+  fail "(L-g2) .rc 1 (failed='$lc_failed' err='$lc_err')"
+fi
+lc_reset; printf '0\n' > "$lcdir/1.rc"; printf '0\n' > "$lcdir/2.rc"
+lc_run 1
+if [ "$lc_failed" = "./mid" ] \
+   && [ "$lc_err" = "scripts/test: ./mid exit-status file reads 0 but the lane recorded a failure — counted as failed" ]; then
+  pass "(L-g3) every .rc 0, lane status 1: mid fails on its mask bit with the mismatch line"
+else
+  fail "(L-g3) mask (failed='$lc_failed' err='$lc_err')"
+fi
+LOOP_MODS=(./backend ./n1 ./n2 ./n3 ./n4 ./n5)
+lc_reset; for k in 1 2 3 4 5; do printf '0\n' > "$lcdir/$k.rc"; done
+lc_run 143
+if [ "$lc_failed" = "./n1 ./n2 ./n3 ./n4 ./n5" ] && [ "$lc_logs" = "|||||" ] \
+   && printf '%s\n' "$lc_err" | grep_q -x -F 'scripts/test: concurrent lane ended with status 143 — counting its modules failed'; then
+  pass "(L-g4) 5 narrow modules, every .rc 0, lane status 143: all five fail (n5 included), status line"
+else
+  fail "(L-g4) killed lane (failed='$lc_failed' err='$lc_err')"
+fi
+lc_run 0
+if [ -z "$lc_failed" ] && [ -z "$lc_err" ]; then
+  pass "(L-g5) control: every .rc 0 and status 0: nothing fails, nothing printed"
+else
+  fail "(L-g5) control (failed='$lc_failed' err='$lc_err')"
+fi
+LOOP_MODS=(); LANE_WIDE_IDX=0
+
+# (L-h) TAMPER end to end: backend rewrites the failing mid's 1.rc to 0.
+STUB_FAIL=mid LGO_MODE=tamper LV_P=4 LV_OVERLAP=1 l_run cmd_test
+if [ "$rc" -ne 0 ] && [ -s "$LGO_DIR/tampered" ] \
+   && grep -q -x -F 'scripts/test: 1 of 3 modules failed:' "$le" \
+   && grep -q -x -F '  - ./mid' "$le" \
+   && grep -q -F 'scripts/test: ./mid exit-status file reads 0 but the lane recorded a failure' "$le"; then
+  pass "(L-h) TAMPER: mid's .rc rewritten to 0 mid-loop still fails mid (the lane's mask)"
+else
+  fail "(L-h) TAMPER (tampered=$(cat "$LGO_DIR/tampered" 2>/dev/null)) $(l_dump)"
+fi
+
+# (L-i) FORGE in nonce mode: backend rewrites mid's buffered log to name another
+#       package; overlapped, mid is attested `unclassified`, never `tests`.
+#       OVERLAP=0 on the same fixture (no forge) attests mid:tests.
+STUB_FAIL=mid LGO_MODE=forge LV_NONCE="$ABSORB_NONCE" LV_P=4 LV_OVERLAP=1 l_run cmd_test_with_patch_coverage "$l_cov_mods" main
+l_att="$(grep '^fishhawk-verify-absorb-attest ' "$le")"
+case "$l_att" in
+  *" failed_modules=mid:unclassified "*)
+    if [ -s "$LGO_DIR/forged" ] && grep -q -x -F -- '--- FAIL: TestOther' "$lo"; then
+      pass "(L-i) FORGE: a forged narrow log is replayed but mid is attested unclassified"
+    else
+      fail "(L-i) FORGE did not land (forged=$(cat "$LGO_DIR/forged" 2>/dev/null)) $(l_dump)"
+    fi ;;
+  *) fail "(L-i) FORGE attest '$l_att' $(l_dump)" ;;
+esac
+STUB_FAIL=mid LV_NONCE="$ABSORB_NONCE" LV_P=4 LV_OVERLAP=0 l_run cmd_test_with_patch_coverage "$l_cov_mods" main
+l_att="$(grep '^fishhawk-verify-absorb-attest ' "$le")"
+case "$l_att" in
+  *" failed_modules=mid:tests "*) pass "(L-i0) OVERLAP=0: the same failure is classified mid:tests from its sequential log" ;;
+  *) fail "(L-i0) sequential attest '$l_att' $(l_dump)" ;;
+esac
+
+# (L-j) mask capacity: 8 narrow modules exceed the 7-bit mask -> sequential.
+LMODS="./backend ./n1 ./n2 ./n3 ./n4 ./n5 ./n6 ./n7 ./n8"
+LV_P=4 LV_OVERLAP=1 l_run cmd_test
+l_allp4=1
+for m in backend n1 n2 n3 n4 n5 n6 n7 n8; do [ "$(l_p "$m")" = 4 ] || l_allp4=0; done
+if [ "$rc" -eq 0 ] && [ "$l_allp4" = 1 ] \
+   && grep -q -x -F 'scripts/test: module lanes off (8 narrow modules exceed the 7-bit verdict mask): sequential loop' "$le"; then
+  pass "(L-j1) 8 narrow modules: the mask-capacity reason line, every module sequential at -p 4"
+else
+  fail "(L-j1) mask capacity $(l_dump)"
+fi
+LMODS="./backend ./mid ./last"
+# Live guard: this repo's go.work must not exceed the mask, or the overlap is
+# silently lost. Remedy: widen the verdict channel before adding a module.
+gowork_narrow() { # <go.work>: the narrow-module count (use entries - 1)
+  local n=0 line in_use=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%%//*}"
+    case "$line" in
+      "use ("*) in_use=1; continue ;;
+      ")"*) in_use=0; continue ;;
+      "use "*) n=$((n + 1)); continue ;;
+    esac
+    if [ "$in_use" = 1 ] && [ -n "${line//[[:space:]]/}" ]; then n=$((n + 1)); fi
+  done < "$1"
+  echo $((n - 1))
+}
+lane_capacity_ok() { [ "$(gowork_narrow "$1")" -le "$LANE_MASK_CAPACITY" ]; }
+if lane_capacity_ok "$REPO_ROOT/go.work"; then
+  pass "(L-j2) live go.work: $(gowork_narrow "$REPO_ROOT/go.work") narrow modules fit the $LANE_MASK_CAPACITY-bit lane mask"
+else
+  fail "(L-j2) live go.work has $(gowork_narrow "$REPO_ROOT/go.work") narrow modules, over the $LANE_MASK_CAPACITY-bit lane mask: module lanes are OFF for every gate. Remedy: widen scripts/test's lane verdict channel (LANE_MASK_CAPACITY, _lane_run_narrow's exit mask) before adding a module"
+fi
+printf 'go 1.27\n\nuse (\n\t./backend\n\t./n1\n\t./n2\n\t./n3\n\t./n4\n\t./n5\n\t./n6\n\t./n7\n\t./n8\n)\n' > "$tmproot/go.work.8narrow"
+if ! lane_capacity_ok "$tmproot/go.work.8narrow" && [ "$(gowork_narrow "$tmproot/go.work.8narrow")" = 8 ]; then
+  pass "(L-j3) negative control: the live guard fails on an 8-narrow go.work"
+else
+  fail "(L-j3) the capacity guard did not fire on 8 narrow modules ($(gowork_narrow "$tmproot/go.work.8narrow"))"
+fi
+
+# (L-k) the lane dir cannot be created: reason line, sequential at -p 4, rc 0.
+LV_HOOK='_lane_mktemp() { return 1; }' LV_P=4 LV_OVERLAP=1 l_run cmd_test
+if [ "$rc" -eq 0 ] && [ "$(l_p backend)" = 4 ] && [ "$(l_p mid)" = 4 ] && [ "$(l_p last)" = 4 ] \
+   && grep -q -x -F 'scripts/test: could not create the module-lane dir — sequential loop' "$le"; then
+  pass "(L-k) an uncreatable lane dir degrades to the sequential loop (every module, -p 4, rc 0)"
+else
+  fail "(L-k) lane-dir degrade $(l_dump)"
+fi
+if [ -z "$(find "$ltmp" -maxdepth 1 -name 'fishhawk-lane-*' 2>/dev/null)" ]; then
+  pass "(L-k2) no fishhawk-lane-* dir survives the loops"
+else
+  fail "(L-k2) leftover lane dirs: $(find "$ltmp" -maxdepth 1 -name 'fishhawk-lane-*')"
+fi
+
+# (L-b) static order: the EXIT trap stops the lane before the lock release and
+#       the reap, and replays before the cleanups; _stop_module_lane STOPs the
+#       lane before enumerating, enumerates before TERM, and TERMs before the
+#       lane KILL.
+l_pos() { local h="${1%%"$2"*}"; if [ "$h" = "$1" ]; then echo 99999; else echo "${#h}"; fi; }
+if [ "$(l_pos "$EXIT_TRAP" _stop_module_lane)" -lt "$(l_pos "$EXIT_TRAP" _release_verify_lock)" ] \
+   && [ "$(l_pos "$EXIT_TRAP" _stop_module_lane)" -lt "$(l_pos "$EXIT_TRAP" _reap_shared_container)" ] \
+   && [ "$(l_pos "$EXIT_TRAP" _lane_abort_replay)" -lt "$(l_pos "$EXIT_TRAP" _covlog_cleanup)" ] \
+   && [ "$(l_pos "$EXIT_TRAP" _lane_abort_replay)" -lt "$(l_pos "$EXIT_TRAP" _lane_cleanup)" ] \
+   && [ "$(l_pos "$EXIT_TRAP" _stop_module_lane)" -lt "$(l_pos "$EXIT_TRAP" _lane_abort_replay)" ]; then
+  pass "(L-b1) EXIT_TRAP order: stop < replay < lock release / cleanups / reap"
+else
+  fail "(L-b1) EXIT_TRAP order ('$EXIT_TRAP')"
+fi
+sbody="$(declare -f _stop_module_lane)"
+s_stop="$(printf '%s\n' "$sbody" | grep -n -F 'kill -STOP "$LANE_PID"' | head -1 | cut -d: -f1)"
+s_enum="$(printf '%s\n' "$sbody" | grep -n -F -- '-P "$LANE_PID"' | head -1 | cut -d: -f1)"
+s_term="$(printf '%s\n' "$sbody" | grep -n -F 'kill -TERM' | head -1 | cut -d: -f1)"
+s_kill="$(printf '%s\n' "$sbody" | grep -n -F 'kill -KILL "$LANE_PID"' | head -1 | cut -d: -f1)"
+if [ -n "$s_stop" ] && [ -n "$s_enum" ] && [ -n "$s_term" ] && [ -n "$s_kill" ] \
+   && [ "$s_stop" -lt "$s_enum" ] && [ "$s_enum" -lt "$s_term" ] && [ "$s_term" -lt "$s_kill" ]; then
+  pass "(L-b2) _stop_module_lane: STOP lane < enumerate children < TERM children < KILL lane"
+else
+  fail "(L-b2) _stop_module_lane order (stop=$s_stop enum=$s_enum term=$s_term kill=$s_kill)"
+fi
+unset STUB_FAIL LV_P LV_OVERLAP LV_NONCE LV_HOOK
 
 # ---------------------------------------------------------------------------
 # (h) parse-clean.
