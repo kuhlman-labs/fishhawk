@@ -367,10 +367,10 @@ var errRunDispatchHoldEpisodeMoved = errors.New("dispatch hold: the observed epi
 var errRunDispatchHoldNoticeExists = errors.New("dispatch hold: until_merged notice already recorded")
 
 // episodeStillActive is the guard shared by the auto-clear, the notice and the
-// manual clear: the run's active episode, read under the run-row lock, must
-// still be the set row at setSeq.
-func episodeStillActive(ctx context.Context, read audit.ChainReader, runID uuid.UUID, setSeq int64) error {
-	ep, err := readRunDispatchEpisode(ctx, read, runID)
+// manual clear: the run's active episode at now (lapse applied), read under
+// the run-row lock, must still be the set row at setSeq.
+func episodeStillActive(ctx context.Context, read audit.ChainReader, runID uuid.UUID, setSeq int64, now time.Time) error {
+	ep, err := readRunDispatchEpisode(ctx, read, runID, now)
 	if err != nil {
 		return err
 	}
@@ -395,29 +395,93 @@ func untilMergedNoticeRecorded(notices []*audit.Entry, setSeq int64, targetRunID
 	return false
 }
 
-// evaluateOwnUntilMerged runs the until_merged evaluation for runID's own
-// episode. With write, it appends the guarded auto-clear when every target
-// merged and one guarded notice per newly unsatisfiable target, firing the
-// page DETACHED; after any append attempt it re-derives the episode (at most
-// untilMergedMaxPasses passes, then the latest read state stands as held).
-// Without write (the pure projection, or no guarded capability) it never
-// appends and reports until_merged_satisfied instead. A nil payload means the
-// run is not itself held.
+// evaluateOwnUntilMerged runs the write-capable (or, without write, pure)
+// evaluation of runID's own episode; see evaluateOwnDispatchHold. A nil
+// payload means the run is not itself held. It is the shared per-run
+// evaluator of the walk, the verb, the merge sweep and the watch sweep.
 func (s *Server) evaluateOwnUntilMerged(ctx context.Context, runID uuid.UUID, write bool) (*runDispatchHoldPayload, error) {
+	hold, _, err := s.evaluateOwnDispatchHold(ctx, runID, write)
+	return hold, err
+}
+
+// evaluateOwnDispatchHold evaluates runID's own episode. Terminal runs are
+// NOT skipped (#5714 R6): a lapsed or superseded episode on a finished run
+// still owes its release and notice. With write (and a guarded append) it:
+//
+//   - REPAIRS a supersede whose second append was lost (R9): the latest set
+//     carries supersedes_watch_set_sequence S and S has no stamped clear, so
+//     it appends {release superseded, superseded_by_set_sequence} for S,
+//     guarded on S still having no clear;
+//   - RELEASES a lapsed episode: the open set's effective expiry is <= now
+//     and no clear ended it, so it appends {release expired}, guarded under
+//     the run-row lock on S still being the open set and its effective expiry
+//     (renewals re-read) still being <= now, so a racing renewal and the
+//     release cannot both commit;
+//   - releases a satisfied until_merged episode, and records one notice per
+//     newly unsatisfiable target, firing the page DETACHED;
+//
+// and after each committed release fires the detached hold notices and, for
+// a watch-set episode, the bounded-delay evaluation. After any append attempt
+// it re-derives (at most untilMergedMaxPasses passes, then the latest read
+// state stands as held). Without write it never appends: a lapsed episode
+// reads as not held (lapse is by derivation), and a due until_merged release
+// reads until_merged_satisfied. protected reports that the run's chain holds
+// a watch-protected set row (the walk then retries any owed notice).
+func (s *Server) evaluateOwnDispatchHold(ctx context.Context, runID uuid.UUID, write bool) (*runDispatchHoldPayload, bool, error) {
 	ga, guarded := s.cfg.AuditRepo.(audit.GuardedChainAppender)
-	var last *runDispatchHoldPayload
+	canWrite := write && guarded
+	if write && !guarded {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
+			"dispatch hold: release writes skipped; the audit repository has no atomic guarded append, so the hold stays set",
+			slog.String("run_id", runID.String()))
+	}
+	var (
+		last      *runDispatchHoldPayload
+		protected bool
+		repaired  bool
+	)
 	for pass := 0; pass < untilMergedMaxPasses; pass++ {
-		ep, err := readRunDispatchEpisode(ctx, s.cfg.AuditRepo, runID)
+		chain, err := readRunDispatchChain(ctx, s.cfg.AuditRepo, runID)
 		if err != nil {
-			return nil, err
+			return nil, protected, err
 		}
+		for _, e := range chain.sets {
+			if e != nil && watchProtectedEpisode(e) {
+				protected = true
+				break
+			}
+		}
+		if canWrite && !repaired {
+			repaired = true
+			s.repairSupersedeRelease(ctx, ga, runID, chain)
+		}
+		now := s.nowFunc()
+		ep := chain.open()
 		if ep == nil {
-			return nil, nil
+			return nil, protected, nil
 		}
-		hold, setP := runDispatchHoldFromEpisode(runID, ep)
+		if episodeLapsed(ep, chain.renewals, now) {
+			if !canWrite {
+				return nil, protected, nil
+			}
+			err := s.appendExpiryRelease(ctx, ga, runID, ep)
+			switch {
+			case err == nil:
+				s.afterHoldRelease(ctx, runID, ep)
+				continue
+			case errors.Is(err, errRunDispatchHoldEpisodeMoved):
+				continue // renewed, cleared or superseded under the lock: re-derive
+			default:
+				s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
+					"dispatch hold: expiry release failed; the episode reads unheld by derivation and the sweep retries the release",
+					slog.String("run_id", runID.String()), slog.String("error", err.Error()))
+				return nil, protected, nil
+			}
+		}
+		hold, setP := runDispatchHoldFromEpisode(runID, ep, chain.renewals)
 		last = hold
 		if len(setP.UntilMerged) == 0 {
-			return hold, nil
+			return hold, protected, nil
 		}
 		states, all := s.evaluateUntilMerged(ctx, setP.UntilMerged)
 		hold.UntilMerged = states
@@ -426,35 +490,32 @@ func (s *Server) evaluateOwnUntilMerged(ctx context.Context, runID uuid.UUID, wr
 				hold.UntilMergedUnsatisfiable = append(hold.UntilMergedUnsatisfiable, st)
 			}
 		}
-		canWrite := write && guarded
-		if write && !guarded {
-			s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
-				"dispatch hold: until_merged writes skipped; the audit repository has no atomic guarded append, so the hold stays set",
-				slog.String("run_id", runID.String()))
-		}
 		if all {
 			if !canWrite {
 				hold.UntilMergedSatisfied = true
-				return hold, nil
+				return hold, protected, nil
 			}
-			if err := s.appendUntilMergedClear(ctx, ga, runID, ep.Sequence); err != nil &&
-				!errors.Is(err, errRunDispatchHoldEpisodeMoved) {
+			err := s.appendUntilMergedClear(ctx, ga, runID, ep)
+			if err != nil && !errors.Is(err, errRunDispatchHoldEpisodeMoved) {
 				s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
 					"dispatch hold: until_merged auto-clear failed; the hold stays set",
 					slog.String("run_id", runID.String()), slog.String("error", err.Error()))
-				return hold, nil
+				return hold, protected, nil
+			}
+			if err == nil {
+				s.afterHoldRelease(ctx, runID, ep)
 			}
 			continue // re-derive: the clear committed, or a newer episode raced in
 		}
 		if !canWrite || len(hold.UntilMergedUnsatisfiable) == 0 {
-			return hold, nil
+			return hold, protected, nil
 		}
 		notices, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldUntilMergedUnsatisfiable)
 		if err != nil {
 			s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
 				"dispatch hold: until_merged notice read failed; no notice recorded this pass",
 				slog.String("run_id", runID.String()), slog.String("error", err.Error()))
-			return hold, nil
+			return hold, protected, nil
 		}
 		attempted := false
 		for _, st := range hold.UntilMergedUnsatisfiable {
@@ -473,36 +534,119 @@ func (s *Server) evaluateOwnUntilMerged(ctx context.Context, runID uuid.UUID, wr
 			}
 		}
 		if !attempted {
-			return hold, nil
+			return hold, protected, nil
 		}
 	}
-	return last, nil
+	return last, protected, nil
 }
 
-// appendUntilMergedClear appends the system auto-clear stamped for setSeq,
-// guarded on setSeq still being the active episode.
-func (*Server) appendUntilMergedClear(ctx context.Context, ga audit.GuardedChainAppender, runID uuid.UUID, setSeq int64) error {
-	raw, err := json.Marshal(runDispatchHoldAuditPayload{
-		Action: runDispatchHoldActionClear, Reason: runDispatchHoldReasonUntilMerged,
-		Actor: runDispatchHoldSystemActor, ClearsSetSequence: setSeq,
-	})
-	if err != nil {
-		return err
+// repairSupersedeRelease appends the missing {release superseded} clear of
+// the watch-protected episode the latest set superseded (R9). A failure is
+// logged; the next evaluation retries.
+func (s *Server) repairSupersedeRelease(ctx context.Context, ga audit.GuardedChainAppender, runID uuid.UUID, chain runDispatchChain) {
+	latest := latestBySequence(chain.sets)
+	f, ok := decodeHoldSetFields(latest)
+	if !ok || f.SupersedesWatchSetSequence <= 0 || chain.clearStampedFor(f.SupersedesWatchSetSequence) {
+		return
 	}
-	kind, subject := audit.ActorSystem, runDispatchHoldSystemActor
-	_, err = ga.AppendChainedGuarded(ctx, audit.ChainAppendParams{
-		RunID: runID, Timestamp: time.Now().UTC(), Category: CategoryRunDispatchHoldCleared,
-		ActorKind: &kind, ActorSubject: &subject, Payload: raw,
-	}, func(ctx context.Context, read audit.ChainReader) error {
-		return episodeStillActive(ctx, read, runID, setSeq)
+	var superseded *audit.Entry
+	for _, e := range chain.sets {
+		if e != nil && e.Sequence == f.SupersedesWatchSetSequence {
+			superseded = e
+		}
+	}
+	if superseded == nil {
+		return
+	}
+	err := s.appendSupersedeRelease(ctx, ga, runID, superseded, latest.Sequence)
+	switch {
+	case err == nil:
+		s.afterHoldRelease(ctx, runID, superseded)
+	case errors.Is(err, errHoldSupersedeRepaired):
+	default:
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
+			"dispatch hold: supersede release repair failed; retried on the next evaluation",
+			slog.String("run_id", runID.String()), slog.String("error", err.Error()))
+	}
+}
+
+// appendExpiryRelease appends the system {release expired} clear of set,
+// guarded on set still being the open episode and its effective expiry
+// (renewals re-read under the lock) still being at or before now.
+func (s *Server) appendExpiryRelease(ctx context.Context, ga audit.GuardedChainAppender, runID uuid.UUID, set *audit.Entry) error {
+	payload := runDispatchHoldAuditPayload{Action: runDispatchHoldActionClear, Reason: dispatchHoldReasonExpired,
+		Actor: runDispatchHoldSystemActor, ClearsSetSequence: set.Sequence}
+	payload.Release = dispatchHoldReleaseExpired
+	payload.ClearedSetterKind = setterOf(set).Kind
+	return s.appendHoldSystemRelease(ctx, ga, runID, payload, func(ctx context.Context, read audit.ChainReader) error {
+		c, err := readRunDispatchChain(ctx, read, runID)
+		if err != nil {
+			return err
+		}
+		open := c.open()
+		if open == nil || open.Sequence != set.Sequence || !episodeLapsed(open, c.renewals, s.nowFunc()) {
+			return errRunDispatchHoldEpisodeMoved
+		}
+		return nil
 	})
-	return err
+}
+
+// afterHoldRelease fires the post-release triggers of a committed system
+// release of set: the hold notices (detached) for a watch-protected episode,
+// and the bounded-delay evaluation for a watch-set one.
+func (s *Server) afterHoldRelease(ctx context.Context, runID uuid.UUID, set *audit.Entry) {
+	if !watchProtectedEpisode(set) {
+		return
+	}
+	s.deliverHoldNoticesDetached(ctx, runID)
+	s.triggerHoldDelay(ctx, set)
+}
+
+// retryHoldNoticesIfOwed fires a detached delivery when runID's chain owes a
+// hold notice that is neither sent nor exhausted (the walk's write path). A
+// read error is logged; the sweep retries.
+func (s *Server) retryHoldNoticesIfOwed(ctx context.Context, runID uuid.UUID) {
+	chain, err := readRunDispatchChain(ctx, s.cfg.AuditRepo, runID)
+	if err != nil {
+		return
+	}
+	obligations := holdNoticeObligations(chain.sets, chain.clears, chain.renewals)
+	if len(obligations) == 0 {
+		return
+	}
+	notices, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldNotice)
+	if err != nil {
+		return
+	}
+	for _, ob := range obligations {
+		st := holdNoticeStateOf(notices, ob.ActSequence, ob.Recipient)
+		if !st.sent && !st.exhausted {
+			s.deliverHoldNoticesDetached(ctx, runID)
+			return
+		}
+	}
+}
+
+// appendUntilMergedClear appends the system auto-clear stamped for set,
+// {release until_merged_satisfied}, guarded on set still being the active
+// episode.
+func (s *Server) appendUntilMergedClear(ctx context.Context, ga audit.GuardedChainAppender, runID uuid.UUID, set *audit.Entry) error {
+	payload := runDispatchHoldAuditPayload{
+		Action: runDispatchHoldActionClear, Reason: runDispatchHoldReasonUntilMerged,
+		Actor: runDispatchHoldSystemActor, ClearsSetSequence: set.Sequence,
+	}
+	payload.Release = dispatchHoldReleaseUntilMergedSatisfied
+	payload.ClearedSetterKind = setterOf(set).Kind
+	setSeq := set.Sequence
+	return s.appendHoldSystemRelease(ctx, ga, runID, payload, func(ctx context.Context, read audit.ChainReader) error {
+		return episodeStillActive(ctx, read, runID, setSeq, s.nowFunc())
+	})
 }
 
 // appendUntilMergedNotice appends one notice for (setSeq, st), guarded on the
 // episode still being active and no such notice existing. committed reports
 // a written row.
-func (*Server) appendUntilMergedNotice(ctx context.Context, ga audit.GuardedChainAppender, runID uuid.UUID, setSeq int64, st untilMergedTargetState) (bool, error) {
+func (s *Server) appendUntilMergedNotice(ctx context.Context, ga audit.GuardedChainAppender, runID uuid.UUID, setSeq int64, st untilMergedTargetState) (bool, error) {
 	raw, err := json.Marshal(untilMergedNoticePayload{
 		SetSequence: setSeq, TargetRunID: st.RunID, TargetRef: st.Ref, TargetPRNumber: st.PRNumber, Reason: st.Reason,
 	})
@@ -514,7 +658,7 @@ func (*Server) appendUntilMergedNotice(ctx context.Context, ga audit.GuardedChai
 		RunID: runID, Timestamp: time.Now().UTC(), Category: CategoryRunDispatchHoldUntilMergedUnsatisfiable,
 		ActorKind: &kind, ActorSubject: &subject, Payload: raw,
 	}, func(ctx context.Context, read audit.ChainReader) error {
-		if err := episodeStillActive(ctx, read, runID, setSeq); err != nil {
+		if err := episodeStillActive(ctx, read, runID, setSeq, s.nowFunc()); err != nil {
 			return err
 		}
 		existing, err := read.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldUntilMergedUnsatisfiable)
