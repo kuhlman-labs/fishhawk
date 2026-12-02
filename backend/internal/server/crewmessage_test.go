@@ -1,10 +1,12 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -857,6 +859,49 @@ func TestDecideCrewEscalation_AgentSubjectsRefusedAndAudited(t *testing.T) {
 			if raw == oversized && strings.Contains(string(rows[0].Payload), "zqQ7") {
 				t.Fatalf("refusal row payload carries the raw request segment: %s", rows[0].Payload)
 			}
+		}
+	})
+
+	// The agent refusal precedes the scope check: an agent identity WITHOUT
+	// write:stages (the operator-agent identity with its scopes stripped) is
+	// refused crew_escalation_requires_human with one refusal row, not
+	// insufficient_scope with none. Hand-run counterfactual: moving the
+	// refuseAgentCrewEscalationDecision call below requireWriteScope in
+	// handleDecideCrewEscalation turned this subtest RED ("error code =
+	// \"insufficient_scope\", want \"crew_escalation_requires_human\""); the
+	// file was then restored byte-identically.
+	t.Run("agent without write:stages refused before the scope check", func(t *testing.T) {
+		s, fake, _ := newServer()
+		stripped := operatorAgentIdentity()
+		stripped.Scopes = []string{"read:runs", "read:audit"}
+		w := crewCall(t, s.handleDecideCrewEscalation, http.MethodPost, target, seq, invalid, asIdentity(stripped))
+		requireCrewRefusal(t, w, http.StatusForbidden, errCodeCrewEscalationRequiresHuman)
+		rows := crewEscalationRefusalRows(fake)
+		if len(rows) != 1 {
+			t.Fatalf("crew_escalation_decision_refused rows = %d, want exactly 1", len(rows))
+		}
+		requireRefusalRow(t, rows[0], stripped.Subject, refusedActorAgentToken, errCodeCrewEscalationRequiresHuman, 42)
+	})
+
+	// The refusal row is best-effort: a failed append is logged at WARN and
+	// the 403 stands unchanged. Hand-run counterfactual: lowering the level
+	// of the log call in appendCrewEscalationDecisionRefused's failed-append
+	// branch below the handler's threshold (so no WARN record is emitted)
+	// turned this subtest RED ("failed append not logged at WARN"); the file
+	// was then restored byte-identically.
+	t.Run("failed refusal-row append leaves the refusal unchanged", func(t *testing.T) {
+		s, fake, _ := newServer()
+		fake.appendErr = errors.New("chain append failed")
+		var logs bytes.Buffer
+		s.cfg.Logger = slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		w := crewCall(t, s.handleDecideCrewEscalation, http.MethodPost, target, seq, invalid, asIdentity(operatorAgentIdentity()))
+		requireCrewRefusal(t, w, http.StatusForbidden, errCodeCrewEscalationRequiresHuman)
+		if rows := crewEscalationRefusalRows(fake); len(rows) != 0 {
+			t.Fatalf("crew_escalation_decision_refused rows = %d after a failed append, want 0", len(rows))
+		}
+		if !strings.Contains(logs.String(), `"level":"WARN"`) ||
+			!strings.Contains(logs.String(), "crew escalation decision refusal: audit append failed") {
+			t.Fatalf("failed append not logged at WARN; logs = %s", logs.String())
 		}
 	})
 
