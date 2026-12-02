@@ -778,8 +778,9 @@ train state (`TestReorderStep_NoTrainRowFastPath`).
   the unchanged prefix `new[:firstChange]`; (b) for D4's per-entry events
   (`head_changed`, `base_changed`, `entry_merged`, `entry_ejected`,
   `entry_dropped`, `entry_yielded`, `promoted`, `intent_withdrawn`,
-  `merge_conflict`, `branch_missing`), the mutated entry's own live
-  candidate and everything behind it even when the order diff is empty.
+  `merge_conflict`, `branch_missing`, `operator_window`), the mutated
+  entry's own live candidate and everything behind it even when the order
+  diff is empty.
   `entry_unadmitted` is NOT a rule-(b) cause: `Unadmit` and `UnadmitPassed`
   invalidate only what their order diff does. A candidate an unresolved
   landing reservation names is NEVER invalidated, and nothing in this
@@ -915,6 +916,9 @@ Amendment A2 (docs/adr/152-per-base-merge-ownership.md), in this order:
 
 1. the run's own claim in any state → not owned (the claim's UNIQUE `run_id`
    answers, so a `dispatch_failed` claim is `merge_already_dispatched`);
+   then an operator merge window IN EFFECT on the base
+   (`MergeWindowInEffect`) → owned (ADR-156 D5; a waiting window owns
+   nothing; § "Operator merge window");
 2. the run's own live or held entry on THIS account, repo and base that
    carries NO merge intent → owned (A2 item 3: only an intent-bearing own
    entry is excluded; that run is refused `merge_queue_owns_merge` before the
@@ -1074,6 +1078,48 @@ type assertion, so fakes are untouched.
   compare-and-swap. `ErrMergeWindowBarrier` is their refusal;
   `ErrMergeWindowInEffect` is the in-effect claim refusal; `Admission.Window`
   names the window that kept an admission from admitting.
+- **Barrier wiring (D3, D5).** Each check runs under the base lock in the
+  write's own transaction and writes nothing when it refuses:
+  - *Admission* (`admit`): after the live check and BEFORE the occupancy
+    gate, so the A2 occupant exemption is barred too; a standing window
+    answers `Admission{Window}` with nothing admitted. A stale live re-claim
+    and a live entry holding the line are untouched.
+  - *Atomic pass start (W2).* `StartEntryPass` refuses a standing window
+    (`*MergeWindowBarrierError`, `errors.Is ErrMergeWindowBarrier`, naming
+    the window; `Record` is not called), then calls `Record` (the server's
+    trigger append), then compare-and-swaps the run's live entry on the
+    base to `verifying` from ANY pre-pass phase (`admitted`, `advancing`,
+    `unverified` and `passed`: a same-base rebase keeps `passed`, approval
+    condition C2), then commits. A non-live entry, or one `verifying`,
+    `merging` or `settling`, commits the trigger alone. A `Record` error or
+    a crash before COMMIT rolls both back, so a committed `verifying` phase
+    always has its trigger; take-effect blocker (a) also counts a live
+    non-`fan_in` trigger whatever the phase, so a started pass is visible
+    from its trigger append until it settles. `StartCandidatePass` is the
+    same shape for a candidate in state `verifying`, stamping
+    `pass_started_at` (kept when already set).
+  - *Return to place (W1).* `ReturnEntryToPrePass` is `Unadmit` with a
+    `verifying` phase compare-and-swap: the entry returns to held at its
+    ORIGINAL `enqueued_at`, phase and `admitted_at` cleared, so the next
+    admission after close re-admits it first. Its `entry_unadmitted` step
+    invalidates only what the order diff does: none for the FIFO-first
+    entry; an entry admitted ahead of its FIFO place (a promote or the A2
+    occupant admission) can move back, which is an accepted residual.
+    `ReturnCandidateToPrePass` clears `pass_started_at` and never
+    invalidates.
+  - *Candidates.* `CreateCandidate` refuses after the stopped-train check.
+    A late `MarkBuilt` (the build result commits while a window stands)
+    records no `Cₖ`: it invalidates the candidate and everything behind it
+    with `operator_window`, COMMITS that, and then answers
+    `*MergeWindowBarrierError`. `ReserveLanding`, `RecordVerdict`,
+    `AdoptVerdict`, `InvalidateCandidate`, `Rebuild`, `Stop` and the sweeps
+    are NOT gated.
+  - *In-effect claim refusal (D5).* `ClaimMergeDispatchAt`, after the
+    run's own-claim check, refuses every base-bound claim while a window is
+    IN EFFECT: `*BaseOwnedError` with `RequireBaseFree`, else
+    `ErrMergeWindowInEffect`. The server's earlier merge-on-pass hold is the
+    primary stop; this is the backstop. `MergeWindowPassStarter` names the
+    four pass methods for the server's type assertion.
 - **Reads.** `StandingMergeWindows` (the pump tick, so a window-only base is
   covered); `MergeWindowForBase` (unlocked: the queue read and #5721's
   ADR-152 D4 record); `MergeWindowStands` and `MergeWindowInEffect` (their
