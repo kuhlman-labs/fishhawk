@@ -225,6 +225,11 @@ func (s *Server) rerunIneligibleSlug(ctx context.Context, runID uuid.UUID, lates
 // and verdict checks. Refusals, in order, each decided before anything is
 // written:
 //
+//	409 repository_all_stop      — a repository all stop binds the run's
+//	                               repository (ADR-151 D5); checked right after
+//	                               the run is read, ahead of every arm. A failed
+//	                               stop read is 503
+//	                               repository_all_stop_unavailable.
 //	409 no_review_round          — the run has no implement_review_started, no
 //	                               unreviewed conflict-resolution head, and is
 //	                               not a decomposed parent.
@@ -296,6 +301,22 @@ func (s *Server) handleRerunReview(w http.ResponseWriter, r *http.Request) {
 		}
 		s.writeError(w, r, http.StatusNotFound, "run_not_found",
 			"no run with that id", map[string]any{"run_id": runID.String()})
+		return
+	}
+
+	// Repository all stop (ADR-151 D5, #5710): refused right after the run is
+	// read, before the pending-claim, the round reads and ALL three arms (the
+	// re-run, the conflict-head arm and the first consolidated round), so one
+	// guard covers every write this verb makes. Only this operator verb is
+	// refused: rounds that complete an admitted stage drain (trace and plan
+	// upload, supplemental passes, fix-up re-review, consolidated,
+	// conflict-resolution and boot re-dispatch rounds), by the operator's
+	// reading of D5. A failed stop read fails closed with 503.
+	if stops, err := s.repositoryAllStop(r.Context(), runRow.AccountID, runRow.Repo); err != nil {
+		s.writeRepositoryAllStopUnavailable(w, r, runRow.Repo, err)
+		return
+	} else if len(stops) > 0 {
+		s.writeRepositoryAllStop(w, r, runRow.Repo, stops)
 		return
 	}
 

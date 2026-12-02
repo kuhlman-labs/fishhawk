@@ -6,12 +6,14 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"gopkg.in/yaml.v3"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/allstop"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
@@ -650,5 +652,68 @@ func TestCampaignStatus_AllStopUnavailableOnAccountReadError(t *testing.T) {
 	body := f.status(t, humanIn(""))
 	if body["all_stop_unavailable"] != true || body["all_stop"] != nil {
 		t.Fatalf("account read error: all_stop=%v unavailable=%v; want unavailable true and no block", body["all_stop"], body["all_stop_unavailable"])
+	}
+}
+
+// TestOpenAPI_RepositoryAllStopDocumented is the wire pin (V6(a)): it ties
+// docs/api/v0.openapi.yaml to the repository all stop's wire. It pins the
+// three /v0/all-stop routes, the AllStopBlock / AllStopStop /
+// AllStopReleaseBy schemas to the json tags of the Go types every render
+// marshals (allStopBlock, allStopStopPayload, allStopReleaseBy), the
+// all_stop / all_stop_unavailable fields on Run, CampaignStatus and the
+// host-dispatch marker's 200, and both refusal codes on every admission
+// route. The mcpserver decode tests assert the same literal field names.
+func TestOpenAPI_RepositoryAllStopDocumented(t *testing.T) {
+	doc, _ := escapeOpenAPIDoc(t)
+	for _, route := range []struct{ path, method, opID string }{
+		{"/v0/all-stop", "get", "getRepositoryAllStop"},
+		{"/v0/all-stop/engage", "post", "engageRepositoryAllStop"},
+		{"/v0/all-stop/release", "post", "releaseRepositoryAllStop"},
+	} {
+		op := escapeMapAt(t, doc, "paths", route.path, route.method)
+		if op["operationId"] != route.opID {
+			t.Errorf("docs/api/v0.openapi.yaml %s %s operationId = %v, want %s", route.method, route.path, op["operationId"], route.opID)
+		}
+	}
+	schemas := escapeMapAt(t, doc, "components", "schemas")
+	for schema, goType := range map[string]any{
+		"AllStopBlock":     allStopBlock{},
+		"AllStopStop":      allStopStopPayload{},
+		"AllStopReleaseBy": allStopReleaseBy{},
+	} {
+		props := escapeMapAt(t, schemas, schema, "properties")
+		rt := reflect.TypeOf(goType)
+		for i := range rt.NumField() {
+			name, _, _ := strings.Cut(rt.Field(i).Tag.Get("json"), ",")
+			if _, ok := props[name]; !ok {
+				t.Errorf("docs/api/v0.openapi.yaml %s is missing %q (%s)", schema, name, rt.Name())
+			}
+		}
+	}
+	for _, at := range [][]string{
+		{"components", "schemas", "Run", "properties"},
+		{"components", "schemas", "CampaignStatus", "properties"},
+		{"paths", "/v0/runs/{run_id}/stages/{stage_id}/host-dispatch", "post", "responses", "200", "content", "application/json", "schema", "properties"},
+	} {
+		props := escapeMapAt(t, doc, at...)
+		for _, field := range []string{"all_stop", "all_stop_unavailable"} {
+			if _, ok := props[field]; !ok {
+				t.Errorf("docs/api/v0.openapi.yaml %s is missing %q", strings.Join(at, "."), field)
+			}
+		}
+	}
+	for _, path := range []string{
+		"/v0/runs/{run_id}/stages/{stage_id}/host-dispatch",
+		"/v0/runs/{run_id}/merge",
+		"/v0/specialist-jobs",
+		"/v0/specialist-jobs/{job_id}/admission",
+		"/v0/runs/{run_id}/reviews/rerun",
+	} {
+		opYAML, _ := yaml.Marshal(escapeMapAt(t, doc, "paths", path, "post"))
+		for _, code := range []string{allStopCode, allStopUnavailableCode} {
+			if !strings.Contains(string(opYAML), code) {
+				t.Errorf("docs/api/v0.openapi.yaml POST %s does not name %q", path, code)
+			}
+		}
 	}
 }
