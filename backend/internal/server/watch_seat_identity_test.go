@@ -59,6 +59,10 @@ func (f *watchFixture) build(over Config) {
 	if over.WatchSeatRepo != nil {
 		cfg.WatchSeatRepo = over.WatchSeatRepo
 	}
+	// The watch reads' sources (#5845): zero keeps them unwired.
+	cfg.CampaignRepo = over.CampaignRepo
+	cfg.AuditFeed = over.AuditFeed
+	cfg.HostDispatcherHeartbeatRepo = over.HostDispatcherHeartbeatRepo
 	f.s = New(cfg)
 	f.s.watchCaptainRead = func(context.Context, *uuid.UUID, string) (*captain.Record, error) {
 		f.capReads++
@@ -714,6 +718,61 @@ func TestFenceWatchSeat_CrewMessageRoutes(t *testing.T) {
 			t.Fatalf("POST %s admitted; want watch_route_forbidden", path)
 		}
 		requireWatchRefusal(t, f, before, w, http.StatusForbidden, "watch_route_forbidden")
+	}
+}
+
+// TestFenceWatchSeat_RepositoryPathBinding drives fenceWatchSeat directly over
+// the watch's own D3 reads (#5845): both pass the fence when the path's
+// owner/name is byte-exactly the seat's repository; another owner, another
+// name or a case variant is refused 403 watch_repository_mismatch with
+// exactly one watch_action_refused row each, on both routes. An escaped
+// slash never matches a route (watch_route_forbidden), and include= is the
+// fence's query widening (watch_route_forbidden).
+func TestFenceWatchSeat_RepositoryPathBinding(t *testing.T) {
+	f := newWatchFixture(t)
+	acct := uuid.NewString()
+	_, seat := f.attach(acct)
+	id := Identity{Subject: seat.Subject(), TokenID: seat.TokenID, AccountID: acct, Scopes: watchseat.Scopes()}
+	fence := func(target string) (*httptest.ResponseRecorder, bool) {
+		w := httptest.NewRecorder()
+		_, ok := f.s.fenceWatchSeat(w, httptest.NewRequest(http.MethodGet, target, nil), id, &seat)
+		return w, ok
+	}
+	for _, target := range []string{
+		"/v0/repos/" + watchTestRepo + "/watch-status",
+		"/v0/repos/" + watchTestRepo + "/watch-events?cursor=x&limit=5",
+	} {
+		if w, ok := fence(target); !ok {
+			t.Fatalf("GET %s refused by the fence: %d %s", target, w.Code, w.Body.String())
+		}
+	}
+	if n := len(f.refusals()); n != 0 {
+		t.Fatalf("the seat's own repository reads wrote %d refusal rows", n)
+	}
+	for _, suffix := range []string{"watch-status", "watch-events"} {
+		for _, repo := range []string{"other-owner/fishhawk", "kuhlman-labs/other", "Kuhlman-Labs/fishhawk"} {
+			target := "/v0/repos/" + repo + "/" + suffix
+			before := len(f.refusals())
+			w, ok := fence(target)
+			if ok {
+				t.Fatalf("GET %s admitted; want watch_repository_mismatch", target)
+			}
+			row := requireWatchRefusal(t, f, before, w, http.StatusForbidden, "watch_repository_mismatch")
+			if row["method"] != http.MethodGet || row["path"] != target || row["repository"] != watchTestRepo {
+				t.Fatalf("GET %s: row = %v", target, row)
+			}
+		}
+		for _, target := range []string{
+			"/v0/repos/kuhlman-labs%2Ffishhawk/x/" + suffix,
+			"/v0/repos/" + watchTestRepo + "/" + suffix + "?include=x",
+		} {
+			before := len(f.refusals())
+			w, ok := fence(target)
+			if ok {
+				t.Fatalf("GET %s admitted; want watch_route_forbidden", target)
+			}
+			requireWatchRefusal(t, f, before, w, http.StatusForbidden, "watch_route_forbidden")
+		}
 	}
 }
 
