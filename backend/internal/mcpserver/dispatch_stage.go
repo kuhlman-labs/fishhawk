@@ -187,7 +187,7 @@ host dispatcher's fresh heartbeat declaration governs, else fishhawkd's
 capacity_warning, which every host-spawn verb surfaces in its warnings. An
 implement also holds local-implement:<host> (limit 1;
 a workflow-v2 stage "concurrency" block raises it with {limit: N}, and a
-dispatcher-declared host_implement_limit caps it, never raising it), and a
+dispatcher-declared host_implement_limit, else fishhawkd's --default-host-implement-limit, caps it, never raising it), and a
 merge-candidate VERIFY-ONLY pass (ADR-090/ADR-092 D3: a live
 stage_merge_candidate_verify_triggered row, no agent) holds local-verify:<host>
 (its governing limit, ADR-094 A6: the dispatcher's declared host_group_limits
