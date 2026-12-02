@@ -378,6 +378,21 @@ func (s *Server) handleMergeRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Repository all stop (ADR-151 D5, #5710): refused right after the run is
+	// read and found mergeable, BEFORE the acceptance gate, every hold, the
+	// merge verdict, the queue intent (mergeQueueEnqueueArm), the ledger claim
+	// and the forge call, so a refused merge records nothing on any ADR-109
+	// path. Keyed on the run's account through the admission scope (an
+	// untenanted run sees every partition's stops). A read failure answers 503
+	// repository_all_stop_unavailable: fail closed.
+	if stops, aerr := s.repositoryAllStop(r.Context(), runRow.AccountID, runRow.Repo); aerr != nil {
+		s.writeRepositoryAllStopUnavailable(w, r, runRow.Repo, aerr)
+		return
+	} else if len(stops) > 0 {
+		s.writeRepositoryAllStop(w, r, runRow.Repo, stops)
+		return
+	}
+
 	// Fail-closed guard: the acceptance gate must admit the merge (ADR-049
 	// decision #6). Read the stages once and classify, then defer the admitted
 	// set to the SHARED acceptanceGateAdmitsMerge predicate so this endpoint, the
