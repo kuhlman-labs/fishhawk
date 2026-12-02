@@ -341,9 +341,14 @@ type fakeBackend struct {
 	// read 'pending' before the winner's marker landed, so run_children's
 	// transitioned:false skip branch (#1945) can be pinned deterministically
 	// instead of relying on goroutine interleaving.
-	hostDispatchStatus     int
-	hostDispatchErrBody    string
-	hostDispatchForceNoop  bool
+	hostDispatchStatus    int
+	hostDispatchErrBody   string
+	hostDispatchForceNoop bool
+	// hostDispatchOKBody, when set, is written verbatim as the marker's 200
+	// body (after the stage flip above), so a test can serve a server-shaped
+	// answer the HostDispatchResult encoder cannot, such as the #5710
+	// idempotent arm carrying the all_stop block.
+	hostDispatchOKBody     string
 	hostDispatchCalledByID map[uuid.UUID]int
 	// E50.13 / #2363 fixtures. hostDispatchBaseBranch is echoed on the 200 body
 	// as base_branch (the per-wave re-base the SERVER is authoritative for).
@@ -1145,6 +1150,7 @@ func newFakeBackend(t *testing.T) (*fakeBackend, *httptest.Server) {
 		status := fb.hostDispatchStatus
 		errBody := fb.hostDispatchErrBody
 		forceNoop := fb.hostDispatchForceNoop
+		okBody := fb.hostDispatchOKBody
 		baseBranch := fb.hostDispatchBaseBranch
 		if b, has := fb.hostDispatchBaseBranchByStage[id.String()]; has {
 			baseBranch = b
@@ -1184,6 +1190,10 @@ func newFakeBackend(t *testing.T) (*fakeBackend, *httptest.Server) {
 			} else {
 				_, _ = w.Write([]byte(`{"error":{"code":"internal_error","message":"host-dispatch boom"}}`))
 			}
+			return
+		}
+		if okBody != "" {
+			_, _ = w.Write([]byte(okBody))
 			return
 		}
 		_ = json.NewEncoder(w).Encode(HostDispatchResult{Transitioned: transitioned, StageState: state, BaseBranch: baseBranch})
@@ -3724,7 +3734,18 @@ func TestToolDescriptions_ConformToHouseStyle(t *testing.T) {
 	// block until a repository's audit-backed events or snapshot classes
 	// change. ELIGIBILITY: read:runs and read:audit on an operator token, as
 	// the watch status read. 90 -> 91.
-	const wantToolCount = 91
+	//
+	// ADR-151 D5 (E116.1 / #5710) adds exactly ONE tool — fishhawk_all_stop,
+	// the wrapper over GET /v0/all-stop, POST /v0/all-stop/engage and POST
+	// /v0/all-stop/release. WHEN: nothing new may start on a whole
+	// repository, typically before a local stack restart. ELIGIBILITY:
+	// status needs read:runs; engage and release need write:runs on a HUMAN
+	// credential (run_token_forbidden for a run-bound token,
+	// all_stop_agent_forbidden for every other agent subject). Any human
+	// credential may engage (#5742 tracks the residual); a release needs the
+	// engager or captain tier in a partition the stop binds. Its own tool,
+	// not a hold mode: it binds a repository, not a run. 91 -> 92.
+	const wantToolCount = 92
 
 	if len(res.Tools) != wantToolCount {
 		t.Errorf("registered tool count = %d, want %d (a new tool must be added here with a when/eligibility-leading description)",
@@ -3779,6 +3800,19 @@ func TestToolDescriptions_ConformToHouseStyle(t *testing.T) {
 	}
 	if !sawGetWatchStatus {
 		t.Error("fishhawk_get_watch_status is not in the registered tool list — the ADR-151 D3 watch status read is unreachable")
+	}
+	// fishhawk_all_stop (#5710) must likewise be wire-visible: the 91 -> 92
+	// bump alone would stay green if its registration were dropped and a
+	// DIFFERENT tool added in the same change.
+	var sawAllStop bool
+	for _, tool := range res.Tools {
+		if tool.Name == "fishhawk_all_stop" {
+			sawAllStop = true
+			break
+		}
+	}
+	if !sawAllStop {
+		t.Error("fishhawk_all_stop is not in the registered tool list — the ADR-151 D5 repository all stop is unreachable")
 	}
 	// fishhawk_await_watch_events (#5716) must likewise be wire-visible: the
 	// 90 -> 91 bump alone would stay green if its registration were dropped
