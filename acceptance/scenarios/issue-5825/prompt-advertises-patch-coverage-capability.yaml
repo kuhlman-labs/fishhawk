@@ -1,14 +1,14 @@
 id: scenario:issue-5825/prompt-advertises-patch-coverage-capability
 statement: 'An implement-stage prompt response from the backend carries supports_patch_coverage_outcome: true, so a runner knows it may send patch_coverage_outcome; a non-implement stage''s prompt response does not carry it.'
 verify_hint: 'HTTP: GET the implement stage''s prompt (`GET /v0/stages/{stage_id}/prompt`) on the localhost preview and read supports_patch_coverage_outcome in the JSON body; compare with a plan stage''s prompt.'
-steps: POST http://localhost:8090/v0/dev/fixtures {"scenario":"implement-running"} -> run, implement stage. POST /v0/runs/{run}/signing-key {}; POST /v0/dev/sign over 'prompt:<implement_stage_id>' with X-Fishhawk-Dev-Private-Key; GET /v0/stages/{implement}/prompt with X-Fishhawk-Signature. Same for POST /v0/dev/fixtures {"scenario":"trace-upload-target"} plan stage.
+steps: POST http://localhost:8090/v0/dev/fixtures {"scenario":"implement-running"} returned the run and implement stage ids. POST /v0/runs/{run}/signing-key {}. POST /v0/dev/sign with body 'prompt:<implement_stage_id>' and header X-Fishhawk-Dev-Private-Key. GET /v0/stages/{implement}/prompt with X-Fishhawk-Signature. Repeated the same steps for the plan stage of POST /v0/dev/fixtures {"scenario":"trace-upload-target"}.
 assertions:
-    expected: 'implement: true; non-implement: absent'
-    observed_at_record: 'Implement prompt 200 carries supports_patch_coverage_outcome: true (beside supports_push_resume etc.); plan prompt 200 has no supports_patch_coverage_outcome key'
-    repro_handle: GET /v0/stages/{implement_stage_id}/prompt with X-Fishhawk-Signature over 'prompt:<stage_id>'
+    expected: 'implement stage carries supports_patch_coverage_outcome: true; non-implement stage omits it'
+    observed_at_record: 'Implement prompt: 200, keys include supports_patch_coverage_outcome = true. Plan prompt: 200, keys stage_id, stage_type, prompt, prompt_hash, agent_timeout_seconds, min_runner_version, max_retries_snapshot, stage_attempt and forge_writes, with no supports_patch_coverage_outcome.'
+    repro_handle: GET /v0/stages/{stage_id}/prompt with X-Fishhawk-Signature over 'prompt:<stage_id>'
 origin:
     issue: 5825
     pr: 5928
     run_id: a1464b5d-3af8-4e6f-9353-bfb632d125a3
-    head_sha: de45c19510c18ee4eee84c2c30225d2ca227834f
-    recorded_at: 2026-12-02T17:55:05Z
+    head_sha: e8ec0838a7c1d11153db5ecfe27b6279be13d206
+    recorded_at: 2026-12-02T22:19:30Z
