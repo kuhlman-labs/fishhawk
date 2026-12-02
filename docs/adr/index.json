@@ -217,7 +217,8 @@
       "supersedes": [],
       "superseded_by": [],
       "amended_by": [
-        "ADR-148"
+        "ADR-148",
+        "ADR-159"
       ],
       "applies_to": []
     },
@@ -2069,6 +2070,18 @@
         "ADR-092",
         "ADR-093",
         "ADR-112"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-159",
+      "title": "Captain requests: typed asks with an ID, a state, blockers and one reply, in one inbox",
+      "path": "docs/adr/159-captain-requests.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-019"
       ],
       "applies_to": []
     }
