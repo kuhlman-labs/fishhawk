@@ -963,6 +963,14 @@ type Config struct {
 	// projected from the newest run's cached spec).
 	CaptainStore *captain.Store
 
+	// AllStopStore is the repository all stop record (ADR-151 D5, E116.1 /
+	// #5710; repository_all_stop.go, backend/internal/allstop): the
+	// admission read every admission point enforces and the record the
+	// /v0/all-stop verbs append to. Wired from serve.go next to CaptainStore
+	// (allstop.NewStore(pool)); nil is inert: no stop binds, no admission
+	// point refuses on it and the status reads carry no all_stop block.
+	AllStopStore AllStopStore
+
 	// WatchSeatRepo is the officer-of-the-watch seat store (ADR-151 D1/D2,
 	// E116.2 / #5711; watch_seat_identity.go). Wired from serve.go; nil
 	// refuses every watch token 503 watch_seat_unverifiable.
