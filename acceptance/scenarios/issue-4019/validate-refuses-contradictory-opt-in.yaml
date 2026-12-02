@@ -1,0 +1,14 @@
+id: scenario:issue-4019/validate-refuses-contradictory-opt-in
+statement: '`fishhawk validate` exits non-zero, naming the stage''s `target/stage_environment` path, for an opted-in acceptance stage that declares provisioner `none`; or declares two egress target hosts; or declares a non-loopback host such as `staging.example.com:443`; or a loopback literal other than 127.0.0.1 such as `127.0.0.2:9000`; or declares `localhost` without a port; or declares a concurrency.groups entry `{group: preview-target, scope: host}`. The same stage without `stage_environment` exits 0 in each case.'
+verify_hint: CLI exit code and stderr path from `fishhawk validate` on one document per refused shape, and the paired document without the opt-in; cross-check with the preview's MCP fishhawk_validate diagnostics.
+steps: 'Used the same v2 doc shape (implement stage plus an acceptance stage at index 1). With target {provisioner: dev_preview, stage_environment: true}, wrote six variants: provisioner none; target_hosts [localhost:8090, 127.0.0.1:9000]; [staging.example.com:443]; [127.0.0.2:9000]; [localhost]; and [localhost:8090] plus concurrency {groups: [{group: preview-target, scope: host}]}. Wrote paired docs without stage_environment. Ran fishhawk validate on all twelve and cross-checked a subset with the preview''s MCP fishhawk_validate.'
+assertions:
+    expected: Non-zero naming target/stage_environment for each refused shape; exit 0 without the opt-in.
+    observed_at_record: 'All six opted-in docs exited 1 with stderr at ''wf/stages/1/target/stage_environment''. The messages named, in turn, the provisioner none, ''requires exactly one egress target host localhost:<port> or 127.0.0.1:<port>'' (for the two-host, staging, 127.0.0.2 and portless cases), and ''cannot be combined with the concurrency group {group: preview-target, scope: host}''. All six paired docs exited 0. The server returned valid=false at /workflows/wf/stages/1/target/stage_environment for r1, r4 and r6, and valid=true for r6 without the opt-in.'
+    repro_handle: fishhawk validate r1_true.yaml ... r6_true.yaml r1_off.yaml ... r6_off.yaml
+origin:
+    issue: 4019
+    pr: 5918
+    run_id: f0376976-6ada-45c6-9331-f1441c92ccb1
+    head_sha: 249252581d090be34b1000f813d67d4d7d8567d9
+    recorded_at: 2026-12-02T15:56:19Z

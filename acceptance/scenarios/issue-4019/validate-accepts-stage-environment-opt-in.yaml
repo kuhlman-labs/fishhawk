@@ -1,0 +1,14 @@
+id: scenario:issue-4019/validate-accepts-stage-environment-opt-in
+statement: '`fishhawk validate` exits 0 for a workflow-v2 document whose acceptance stage declares `target: {provisioner: dev_preview, stage_environment: true}` with exactly one egress target host `localhost:8090`, and also with exactly one `127.0.0.1:9000`; it also exits 0 when `stage_environment` is false.'
+verify_hint: 'CLI exit code and stderr: build the CLI from the sanctioned checkout and run `fishhawk validate` on the small v2 YAML documents; cross-check with the preview''s MCP fishhawk_validate.'
+steps: 'Built the CLI from the sanctioned checkout (cd cli && go build ./cmd/fishhawk). Wrote v2 docs (version "2", workflow wf) holding an implement stage (id implement, executor {agent: claude-code}) and an acceptance stage (id acceptance, executor {agent: claude-code}, produces artifact acceptance). The acceptance stage declared target {provisioner: dev_preview, stage_environment: true} with egress target_hosts [localhost:8090] (ok1), the same with [127.0.0.1:9000] (ok2), and stage_environment: false with [localhost:8090] (ok3). Ran fishhawk validate on each. Cross-checked by POST http://localhost:8090/mcp tools/call fishhawk_validate {workflow_spec: <doc>}.'
+assertions:
+    expected: Exit 0 for all three.
+    observed_at_record: ok1, ok2 and ok3 each exited 0 with 'OK checked locally'. The preview's fishhawk_validate returned valid=true for each.
+    repro_handle: fishhawk validate ok1.yaml ok2.yaml ok3.yaml
+origin:
+    issue: 4019
+    pr: 5918
+    run_id: f0376976-6ada-45c6-9331-f1441c92ccb1
+    head_sha: 249252581d090be34b1000f813d67d4d7d8567d9
+    recorded_at: 2026-12-02T15:56:19Z
