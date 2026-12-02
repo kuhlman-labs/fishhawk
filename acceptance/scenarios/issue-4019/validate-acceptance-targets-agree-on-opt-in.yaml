@@ -1,0 +1,14 @@
+id: scenario:issue-4019/validate-acceptance-targets-agree-on-opt-in
+statement: '`fishhawk validate` exits non-zero for a workflow whose two acceptance stages declare the same provisioner but only one declares `stage_environment: true`, naming the later stage; it exits 0 when one says false and the other omits the key.'
+verify_hint: CLI exit code and stderr from `fishhawk validate` on the two two-acceptance-stage documents.
+steps: 'Wrote v2 docs with an implement stage and two acceptance stages acc_a and acc_b (each with egress [localhost:8090] and produces acceptance). t1: acc_a {provisioner: dev_preview}, acc_b {provisioner: dev_preview, stage_environment: true}. t3: the reverse. t2: acc_a stage_environment: false, acc_b with the key omitted. Ran fishhawk validate on each and cross-checked with the preview''s MCP fishhawk_validate.'
+assertions:
+    expected: Non-zero naming the later stage; 0 when false vs omitted.
+    observed_at_record: 't1 exited 1 at /workflows/wf/stages/2/target, naming acceptance stage acc_b and stage_environment true against the first stage acc_a. t3 exited 1, also naming acc_b. t2 exited 0. The server agreed: t1 valid=false at /workflows/wf/stages/2/target, t2 valid=true.'
+    repro_handle: fishhawk validate t1.yaml t2.yaml
+origin:
+    issue: 4019
+    pr: 5918
+    run_id: f0376976-6ada-45c6-9331-f1441c92ccb1
+    head_sha: 249252581d090be34b1000f813d67d4d7d8567d9
+    recorded_at: 2026-12-02T15:56:19Z
