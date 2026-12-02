@@ -976,12 +976,14 @@ field (`[]` visits every element):
 - `campaigns[].campaign.working_dir`
 - `campaigns[].items[].expedite_reason`
 - `campaigns[].items[].awaiting.dispatch_hold.reason`
+- `campaigns[].items[].awaiting.dispatch_hold.evidence_paths[]`
 - `campaigns[].items[].awaiting.dispatch_hold.until_merged[].ref`
 - `campaigns[].items[].awaiting.dispatch_hold.until_merged[].reason`
 - `campaigns[].items[].awaiting.dispatch_hold.until_merged_unsatisfiable[].ref`
 - `campaigns[].items[].awaiting.dispatch_hold.until_merged_unsatisfiable[].reason`
 - `campaigns[].items[].awaiting.host_dispatcher.refusal_detail`
 - `runs[].dispatch_hold.reason`
+- `runs[].dispatch_hold.evidence_paths[]`
 - `runs[].dispatch_hold.until_merged[].ref`
 - `runs[].dispatch_hold.until_merged[].reason`
 - `runs[].dispatch_hold.until_merged_unsatisfiable[].ref`
