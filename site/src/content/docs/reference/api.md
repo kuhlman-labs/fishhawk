@@ -297,7 +297,7 @@ _Generated from the canonical sources by `scripts/gen-site-reference`; do not ed
 
 ## Operations
 
-The v0 REST API exposes **197 operations** across the paths below, generated from [`docs/api/v0.openapi.yaml`](https://github.com/kuhlman-labs/fishhawk/blob/main/docs/api/v0.openapi.yaml). That document is the source of truth; this table is its published rendering.
+The v0 REST API exposes **199 operations** across the paths below, generated from [`docs/api/v0.openapi.yaml`](https://github.com/kuhlman-labs/fishhawk/blob/main/docs/api/v0.openapi.yaml). That document is the source of truth; this table is its published rendering.
 
 | Method | Path | Summary |
 |---|---|---|
@@ -439,6 +439,8 @@ The v0 REST API exposes **197 operations** across the paths below, generated fro
 | `POST` | `/v0/repos/{owner}/{name}/delegation/confirm` | The sitting captain confirms one workflow's delegation exactly as shown |
 | `POST` | `/v0/repos/{owner}/{name}/delegation/lower` | The sitting captain proposes a strictly lower delegation for one workflow |
 | `GET` | `/v0/repos/{owner}/{name}/merge-queue` | Get a repository's per-base merge queue |
+| `POST` | `/v0/repos/{owner}/{name}/merge-windows` | Open an operator merge window for a run-less pull request |
+| `POST` | `/v0/repos/{owner}/{name}/merge-windows/{window_id}/release` | Release an operator merge window |
 | `GET` | `/v0/repos/{owner}/{name}/watch-status` | Get a repository's watch status |
 | `GET` | `/v0/repos/{owner}/{name}/watch-events` | Read a repository's watch events after a cursor |
 | `GET` | `/v0/acceptance-triage/stats` | Get acceptance-triage statistics |

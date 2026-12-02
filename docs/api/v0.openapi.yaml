@@ -4779,6 +4779,77 @@ components:
         wait:
           allOf: [{ $ref: '#/components/schemas/MergeQueueWait' }]
           description: The enqueue-to-landing wait statistics (ADR-150 D8). Always present.
+        merge_window:
+          allOf: [{ $ref: '#/components/schemas/MergeWindow' }]
+          description: |
+            The base's STANDING operator merge window (ADR-156, #5753):
+            `waiting` or `in_effect`. Omitted when no window stands. A base
+            with a standing window and no active entry is listed too.
+            `last_forge_error` is sanitised again on this read.
+
+    MergeWindow:
+      type: object
+      description: |
+        An operator merge window (ADR-156, #5753): one run-less pull request
+        scheduled to merge between line turns on a base. `state` is
+        `waiting` (barrier raised, not yet in effect), `in_effect` (an
+        ADR-152 D2 base occupancy) or `closed`.
+      required: [window_id, repo, base_ref, pr_number, pr_url, state, opened_by, opened_at, age_seconds, wait_bound_seconds, open_bound_seconds]
+      properties:
+        window_id: { type: string, format: uuid }
+        repo: { type: string }
+        base_ref: { type: string }
+        pr_number: { type: integer, format: int64 }
+        pr_url: { type: string }
+        state: { type: string, enum: [waiting, in_effect, closed] }
+        opened_by: { type: string, description: The opening operator's subject. }
+        opened_at: { type: string, format: date-time }
+        age_seconds: { type: integer, format: int64, description: Seconds since opened_at. }
+        effective_at: { type: string, format: date-time, description: When the window took effect; omitted while waiting. }
+        wait_paged_at: { type: string, format: date-time, description: When the wait bound recorded merge_window_wait_overdue (once); omitted until then. }
+        wait_bound_seconds: { type: integer, format: int64 }
+        open_bound_seconds: { type: integer, format: int64 }
+        last_forge_error: { type: string, description: The last failed read of the named pull request, sanitised (credentials redacted, first line only, bounded); omitted after a good read. }
+        last_forge_error_at: { type: string, format: date-time }
+        closed_at: { type: string, format: date-time }
+        close_reason: { type: string, enum: [pr_merged, pr_closed, released, open_bound_expired] }
+        closed_by: { type: string, description: The releasing operator (close_reason released). }
+        merge_commit_sha: { type: string, description: The named PR's merge commit (close_reason pr_merged). }
+
+    MergeWindowOpenRequest:
+      type: object
+      additionalProperties: false
+      required: [base_ref, pr_number]
+      properties:
+        base_ref: { type: string, maxLength: 255, description: The base the named pull request targets. }
+        pr_number: { type: integer, format: int64, minimum: 1 }
+        wait_bound_seconds: { type: integer, minimum: 60, maximum: 86400, description: 'Overrides `--merge-window-wait-bound` (default 30m).' }
+        open_bound_seconds: { type: integer, minimum: 60, maximum: 86400, description: 'Overrides `--merge-window-open-bound` (default 15m).' }
+        reason: { type: string, maxLength: 256, description: Operator text, one line with no control characters, stored as audit data only. }
+
+    MergeWindowOpenResponse:
+      allOf:
+        - { $ref: '#/components/schemas/MergeWindow' }
+        - type: object
+          required: [blockers]
+          properties:
+            blockers:
+              type: array
+              description: The take-effect blockers the immediate try saw (empty when it took effect at once).
+              items: { type: string, enum: [running_pass, landing_head, green_prefix, landing_reservation, outstanding_dispatch] }
+
+    MergeWindowReleaseRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason: { type: string, maxLength: 256, description: Operator text, one line with no control characters, stored as audit data only. }
+
+    MergeWindowReleaseResponse:
+      type: object
+      required: [released, window]
+      properties:
+        released: { type: boolean, description: false when the window had already closed (idempotent). }
+        window: { $ref: '#/components/schemas/MergeWindow' }
 
     MergeQueueEffectiveDepth:
       type: object
@@ -28780,6 +28851,115 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
           description: '`merge_queue_unconfigured` — no merge queue is wired; or `service_unavailable` — repository visibility could not be resolved.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v0/repos/{owner}/{name}/merge-windows:
+    post:
+      operationId: openMergeWindow
+      summary: Open an operator merge window for a run-less pull request
+      description: |
+        ADR-156 (E115.18 / #5753). Opens a window on the named pull
+        request's base: admission, candidate creation and every pass start
+        on the base are barred while it stands, and it takes effect once no
+        running pass, landing head, green prefix, reservation or outstanding
+        dispatch remains. It closes when the named PR is observed merged or
+        closed, on release, or on its open bound. Requires `write:runs`
+        (merge_run's run-queue authority; a delegated operator-agent token
+        is admitted). The named PR is read before any write. Contract:
+        `backend/internal/server/docs/merge-queue.md` § "Operator merge window".
+      tags: [repos]
+      parameters:
+        - { name: owner, in: path, required: true, schema: { type: string }, description: Repository owner. }
+        - { name: name, in: path, required: true, schema: { type: string }, description: Repository name. }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MergeWindowOpenRequest' }
+      responses:
+        '201':
+          description: The window, waiting or already in effect.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MergeWindowOpenResponse' }
+        '400':
+          description: '`validation_failed` — an invalid or unknown body field (bounds 60..86400; reason at most 256 bytes, one line).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`run_token_forbidden` — a run-bound token; `insufficient_scope` — a token missing `write:runs`; `account_unresolved` — a cookie session bound to no workspace account (member-write bound); `repo_forbidden` — the caller cannot read the repository; `watch_route_forbidden` — a watch seat.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: '`merge_window_exists` — a window already stands on the base; `merge_window_pr_has_run` — the PR belongs to a run (merge it with merge_run); `merge_window_pr_not_open` — the PR is merged or closed; `merge_window_pr_base_mismatch` — the PR targets another base.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: '`internal_error` — a store write failed.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`merge_queue_unconfigured` — no window-capable merge queue is wired; `merge_window_forge_unavailable` — the installation or pull-request read failed (sanitised detail); `merge_window_forge_unsupported` — no GitHub App is wired.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v0/repos/{owner}/{name}/merge-windows/{window_id}/release:
+    post:
+      operationId: releaseMergeWindow
+      summary: Release an operator merge window
+      description: |
+        ADR-156 (E115.18 / #5753). Closes a standing window with reason
+        `released`; admission on the base resumes. Any `write:runs` operator
+        may release any window in its account and repository, not only the
+        opener (a deliberate trust decision). Idempotent: an already-closed
+        window answers `released: false`.
+      tags: [repos]
+      parameters:
+        - { name: owner, in: path, required: true, schema: { type: string }, description: Repository owner. }
+        - { name: name, in: path, required: true, schema: { type: string }, description: Repository name. }
+        - { name: window_id, in: path, required: true, schema: { type: string, format: uuid }, description: The window id. }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MergeWindowReleaseRequest' }
+      responses:
+        '200':
+          description: The window after release.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MergeWindowReleaseResponse' }
+        '400':
+          description: '`validation_failed` — window_id is not a UUID, or an invalid body.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`run_token_forbidden` — a run-bound token; `insufficient_scope` — a token missing `write:runs`; `account_unresolved` — a cookie session bound to no workspace account (member-write bound); `repo_forbidden` — the caller cannot read the repository; `watch_route_forbidden` — a watch seat.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: '`merge_window_not_found` — no window with this id in the caller''s account and repository.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: '`internal_error` — a store write failed.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`merge_queue_unconfigured` — no window-capable merge queue is wired.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

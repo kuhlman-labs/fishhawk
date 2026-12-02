@@ -1504,3 +1504,47 @@ func TestMergeQueueRead_HeadOfLineWireMergeRefusal(t *testing.T) {
 		}
 	}
 }
+
+// TestMergeQueueRead_MergeWindowBlock (ADR-156, #5753): a standing window is
+// shown on its base, a window-only base (no queue entry) is listed, and no
+// block is rendered once the window closes. The stored last_forge_error is
+// sanitised again on this egress (X8a): a row written by a direct UPDATE with
+// credential text renders redacted.
+func TestMergeQueueRead_MergeWindowBlock(t *testing.T) {
+	f := newMCQFixture(t)
+	if v := mwQueueWindowOn(t, f, "release"); v != nil {
+		t.Fatalf("window block with no window = %+v, want omitted", v)
+	}
+	win := f.openWindow(mergequeue.Base{Repo: "x/y", BaseRef: "release"}, 701)
+	f.exec(`UPDATE merge_windows SET last_forge_error = $2, last_forge_error_at = clock_timestamp() WHERE id = $1`,
+		win.ID, "GET /pulls/701: 401 Authorization: Bearer ghs_leak and github_pat_XYZ")
+	v := mwQueueWindowOn(t, f, "release")
+	if v == nil || v.WindowID != win.ID.String() || v.State != mergeWindowStateWaiting || v.PRNumber != 701 || v.OpenedBy != "github:ops" ||
+		v.LastForgeErrorAt == nil {
+		t.Fatalf("window-only base block = %+v, want waiting window %s with its forge error", v, win.ID)
+	}
+	for _, leak := range []string{"ghs_leak", "github_pat_XYZ"} {
+		if strings.Contains(v.LastForgeError, leak) {
+			t.Fatalf("last_forge_error = %q renders %q; the read must sanitise on egress", v.LastForgeError, leak)
+		}
+	}
+	if _, _, err := f.store.ReleaseMergeWindow(context.Background(), win.ID, mergequeue.Base{Repo: "x/y"}, "github:ops", nil); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	if v := mwQueueWindowOn(t, f, "release"); v != nil {
+		t.Fatalf("window block after release = %+v, want omitted", v)
+	}
+}
+
+// mwQueueWindowOn reads the unfiltered queue's merge_window block for ref
+// (nil when the base is not listed or has no window).
+func mwQueueWindowOn(t *testing.T, f *mcqFixture, ref string) *mergeWindowView {
+	t.Helper()
+	resp := decodeMergeQueue(t, getMergeQueue(t, f.srv, "", mqrOperator("")))
+	for _, b := range resp.Bases {
+		if b.BaseRef == ref {
+			return b.MergeWindow
+		}
+	}
+	return nil
+}
