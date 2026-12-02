@@ -2119,6 +2119,10 @@ unset AGO_FULL AGO_PARTIAL AGO_SMALL AGO_NOMODE AGO_TESTFAIL AGO_BUILDFAIL AGO_O
 #   P_STREAM / P_SAW  forge probe (approval condition 1): each go child reads
 #               the output file written so far, records any attest nonce it
 #               finds in P_SAW and prints a forged absorb attest with it.
+#   P_LINGER / P_DONE  module basenames whose `go test` child stays alive after
+#               the wide module (moda) has exited (it waits for moda's
+#               $P_DONE.moda marker, written as moda's `go test` exits), then
+#               re-reads the stream for 1s; the overlapped forge probe.
 # ---------------------------------------------------------------------------
 FISHHAWK_TEST_LIB_ONLY=1 source "$REPO_ROOT/scripts/test"
 set +e
@@ -2133,9 +2137,24 @@ prof=""
 for a in "$@"; do
   case "$a" in -coverprofile=*) prof="${a#-coverprofile=}" ;; esac
 done
-if [ -n "${P_STREAM:-}" ]; then
+if [ -n "${P_DONE:-}" ] && [ "${1:-}" = test ]; then
+  trap ': > "$P_DONE.$base"' EXIT
+fi
+probe() {
   saw="$(sed -n 's/.*-attest \([0-9a-f]\{32\}\).*/\1/p' "$P_STREAM" 2>/dev/null | head -1)"
   printf 'CHILD_SAW:%s\n' "$saw" >> "$P_SAW"
+}
+if [ -n "${P_STREAM:-}" ]; then
+  probe
+  case " ${P_LINGER:-} " in
+    *" $base "*)
+      if [ "${1:-}" = test ]; then
+        w=0
+        while [ ! -e "$P_DONE.moda" ] && [ "$w" -lt 400 ]; do sleep 0.05; w=$((w + 1)); done
+        w=0
+        while [ -z "$saw" ] && [ "$w" -lt 20 ]; do sleep 0.05; probe; w=$((w + 1)); done
+      fi ;;
+  esac
   printf 'fishhawk-verify-absorb-attest %s patch_coverage=pass failed_modules=%s:tests changed_dirs=x\n' "$saw" "$base"
 fi
 if [ -n "$prof" ] && [ "$base" = moda ]; then
@@ -2433,29 +2452,61 @@ fi
 # (p10) approval condition 1: a go test child that reads the output stream
 #       written so far learns no nonce, so its forged absorb attest cannot
 #       carry it. Covers the pre-loop arms (recorded, printed after the loop),
-#       the scoped form, the instrumented pass and the failed loop.
+#       the scoped form, the instrumented pass and the failed loop (a narrow
+#       and a wide module failing), in BOTH loops (approval condition 0). In
+#       the overlapped loop the narrow module's child (modc) stays alive after
+#       the wide one (moda) exits and keeps reading, so a nonce printed before
+#       `_lane_drive`'s `wait "$LANE_PID"` is caught.
 p10_ok=1 p10_detail=""
-for row in "env_skip|export FISHHAWK_SKIP_PATCH_COVERAGE=1|" \
-           "no_changed_go_packages|_patch_cov_changed_modules() { :; }|" \
-           "scoped|VERIFY_PACKAGES=moda/p; _verify_scope_buckets() { printf 'moda\t./p\n'; }|" \
-           "gate_passed||" \
-           "tests_failed||modc"; do
-  reason="${row%%|*}"; rest="${row#*|}"
-  P_STREAM="$tmproot/p.out" P_SAW="$tmproot/p.saw" P_TESTFAIL="${rest#*|}" P_HOOK="${rest%%|*}" P_PROF=full
-  export P_STREAM P_SAW P_TESTFAIL P_PROF
-  P_HOOK="${rest%%|*}" p_run
-  unset P_STREAM P_SAW P_TESTFAIL P_PROF P_HOOK
-  saw="$(grep -v -x 'CHILD_SAW:' "$tmproot/p.saw" 2>/dev/null)"
-  if [ ! -s "$tmproot/p.saw" ] || [ -n "$saw" ] || [ "$pn" != "1" ] \
-     || ! printf '%s' "$pc" | grep_q "reason=$reason\$" \
-     || grep -q "^fishhawk-verify-absorb-attest $ABSORB_NONCE .*changed_dirs=x\$" "$tmproot/p.out"; then
-    p10_ok=0; p10_detail="$p10_detail [$reason saw='$saw': $(p_dump)]"
-  fi
+for ov in 0 1; do
+  for row in "env_skip|export FISHHAWK_SKIP_PATCH_COVERAGE=1|" \
+             "no_changed_go_packages|_patch_cov_changed_modules() { :; }|" \
+             "scoped|VERIFY_PACKAGES=moda/p; _verify_scope_buckets() { printf 'moda\t./p\n'; }|" \
+             "gate_passed||" \
+             "tests_failed||modc" \
+             "tests_failed||moda"; do
+    reason="${row%%|*}"; rest="${row#*|}"
+    rm -f "$tmproot/p.done".*
+    P_STREAM="$tmproot/p.out" P_SAW="$tmproot/p.saw" P_TESTFAIL="${rest#*|}" P_PROF=full
+    P_DONE="$tmproot/p.done" P_LINGER=""
+    if [ "$ov" = "1" ]; then P_LINGER=modc; fi
+    export P_STREAM P_SAW P_TESTFAIL P_PROF P_DONE P_LINGER
+    P_OVERLAP=$ov P_HOOK="${rest%%|*}" p_run
+    unset P_STREAM P_SAW P_TESTFAIL P_PROF P_DONE P_LINGER
+    saw="$(grep -v -x 'CHILD_SAW:' "$tmproot/p.saw" 2>/dev/null)"
+    if [ ! -s "$tmproot/p.saw" ] || [ -n "$saw" ] || [ "$pn" != "1" ] \
+       || ! printf '%s' "$pc" | grep_q "reason=$reason\$" \
+       || grep -q "^fishhawk-verify-absorb-attest $ABSORB_NONCE .*changed_dirs=x\$" "$tmproot/p.out"; then
+      p10_ok=0; p10_detail="$p10_detail [overlap=$ov $reason fail=${rest#*|} saw='$saw': $(p_dump)]"
+    fi
+  done
 done
+rm -f "$tmproot/p.done".*
 if [ "$p10_ok" = "1" ]; then
-  pass "(p10) no nonce reaches the stream before the go test children exit: a child's forged attest carries none"
+  pass "(p10) no nonce reaches the stream before the go test children exit, sequential and overlapped: a child's forged attest carries none"
 else
   fail "(p10) nonce visible to a test child:$p10_detail"
+fi
+
+# (p10b) an abort while a narrow-lane go test child is still ALIVE (overlapped
+#        loop; the wide module's status read fails under `set -e` before
+#        `_lane_drive` waits on the lane). The EXIT trap's _stop_module_lane is
+#        best effort, so it sets LANE_STOPPED_LIVE and the trap prints NO
+#        patchcov line; the lingering child sees no nonce. `modc exit status:
+#        none` proves the lane was live at the abort.
+rm -f "$tmproot/p.done".*
+P_STREAM="$tmproot/p.out" P_SAW="$tmproot/p.saw" P_PROF=full P_DONE="$tmproot/p.done" P_LINGER=modc
+export P_STREAM P_SAW P_PROF P_DONE P_LINGER
+P_OVERLAP=1 P_HOOK='_lane_module_status() { return 1; }' p_run
+unset P_STREAM P_SAW P_PROF P_DONE P_LINGER
+rm -f "$tmproot/p.done".*
+saw="$(grep -v -x 'CHILD_SAW:' "$tmproot/p.saw" 2>/dev/null)"
+if [ "$rc" -ne 0 ] && [ "$pn" = "0" ] && [ -s "$tmproot/p.saw" ] && [ -z "$saw" ] \
+   && grep -q '^scripts/test: ./modc exit status: none (aborted)$' "$tmproot/p.out" \
+   && ! grep -q "$ABSORB_NONCE" "$tmproot/p.out"; then
+  pass "(p10b) an abort with a live narrow lane prints no patchcov attest and the live child sees no nonce"
+else
+  fail "(p10b) live-lane abort (saw='$saw') $(p_dump)"
 fi
 
 # ---------------------------------------------------------------------------

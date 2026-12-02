@@ -188,7 +188,9 @@ var gateEnvAllowPrefix = []string{"CGO_", "LC_"}
 // printed output forge either attest. scripts/test captures and unsets the
 // variable before any child runs, and prints no nonce-bearing line until
 // every `go test` child of the run has exited (#5825 approval condition 1):
-// a test that reads the output stream back cannot learn the nonce from it
+// a test that reads the output stream back cannot learn the nonce from it.
+// Its EXIT trap stops a live narrow lane only best effort, so an abort that
+// had to stop one prints NO patchcov line rather than risk a surviving child
 // (scripts/README.md § "Patch-coverage attest (#5825)").
 var gateEnvDeny = map[string]struct{}{
 	"FISHHAWK_GITHUB_TOKEN": {},

@@ -948,7 +948,8 @@ ADR-157 D2(b) needs to know, for a head the runner verified, whether the
 patch-coverage gate ran and passed or found no applicable lines. With a
 valid `FISHHAWK_VERIFY_ABSORB_NONCE` (the same nonce, capture-and-unset
 and shape check as § "Flake-absorption attest"; no new env var), every
-`scripts/test verify` prints exactly ONE line on stderr:
+`scripts/test verify` prints exactly ONE line on stderr, except an abort
+that finds a live narrow lane, which prints none (below):
 
 ```
 fishhawk-verify-patchcov-attest <nonce> outcome=<passed|not_applicable|skipped|failed> reason=<token>
@@ -981,11 +982,17 @@ each after every `go test` child of the run has exited:
 `_patchcov_gate` (after the instrumented gate), `_report_failed_modules`
 (the shared failed-loop epilogue: after the absorb attest, before the
 summary, so § "Phase timing lines (#5818)" ordering holds) or the EXIT
-trap (after `_stop_module_lane`, before `_phase_at_exit`). A test that
+trap (after `_stop_module_lane`, before `_phase_at_exit`). The EXIT trap
+cannot prove that: `_stop_module_lane` is best effort (descendants to
+depth 4, or `current.pid` alone without `pgrep`, and a child forked after
+its enumeration can outlive it). So when it had to stop a LIVE narrow
+lane it sets `LANE_STOPPED_LIVE=1` and the trap prints NO patchcov line;
+that abort exits non-zero and the runner records `skipped`. A test that
 reads the output stream back therefore cannot learn the nonce and forge
-a line; (p10) pins this with a `go` child that tries. The once-guard
-makes the EXIT-trap backstop a no-op after an earlier print. The line
-holds in both the sequential and the overlapped (#5819) loop.
+a line; (p10) pins this with a `go` child that tries, in both the
+sequential and the overlapped (#5819) loop, and (p10b) with an abort
+while a narrow-lane child is still alive. The once-guard makes the
+EXIT-trap backstop a no-op after an earlier print.
 
 `_patchcov_gate` captures the gate's stderr to a `.log` file under
 `PATCHCOV_DIR` (never `.out`, which the profile glob consumes), replays it,

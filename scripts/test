@@ -615,8 +615,12 @@ _covlog_mktemp() {
 # after those two steps: a no-op unless cmd_verify armed it and nothing printed
 # it yet, so a passing verify, a pre-loop skip arm and an early `set -e` abort
 # (lint, a doc or harness leg) each still print exactly one line. It sits AFTER
-# _stop_module_lane, so no narrow-lane go test child is alive when the nonce
-# reaches the stream, and before _phase_at_exit, so the phase total stays last.
+# _stop_module_lane and before _phase_at_exit, so the phase total stays last.
+# That stop is best effort (a child forked after its enumeration can outlive
+# it), so when it had to stop a LIVE lane (LANE_STOPPED_LIVE=1) the trap
+# prints NO patchcov line: the nonce never reaches the stream beside a go test
+# child that may still be alive. That abort exits non-zero, and the runner
+# reads the missing line as `skipped`.
 EXIT_TRAP='PHASE_EXIT_RC=$?; _stop_module_lane; _lane_abort_replay; _emit_patchcov_attest; _release_verify_lock; _patchcov_cleanup; _covlog_cleanup; _lane_cleanup; if [ "${LEASE_ARMED:-0}" = "1" ]; then _reap_shared_container; fi; _phase_at_exit'
 
 # --------------------------------------------------------------------------
@@ -871,6 +875,9 @@ LANE_MASK_CAPACITY=7
 LANE_STOP_GRACE=3
 LANE_DIR=""
 LANE_PID=""
+# Set by _stop_module_lane when it stopped a LIVE lane; suppresses the EXIT-trap
+# patch-coverage attest (see EXIT_TRAP above).
+LANE_STOPPED_LIVE=0
 LANE_PENDING_REPLAY=0
 LANE_WIDE_IDX=0
 LANE_WIDE_STATUS=0
@@ -1085,7 +1092,9 @@ _lane_grace_steps() {
 # working pgrep, current.pid only — a declared best-effort arm), TERM them,
 # KILL survivors after LANE_STOP_GRACE, then KILL and reap the lane. Processes
 # a child forks after the enumeration (go's compile and test binaries) are
-# bounded by -timeout and the container reap. Never fails the run.
+# bounded by -timeout and the container reap. Because of that bound it sets
+# LANE_STOPPED_LIVE=1 on a live lane, and _emit_patchcov_attest then prints
+# nothing (#5825). Never fails the run.
 _stop_module_lane() {
   local kids="" front next p c depth=0 steps n=0 alive="" cur=""
   [ -n "${LANE_PID:-}" ] || return 0
@@ -1095,6 +1104,7 @@ _stop_module_lane() {
     LANE_PID=""
     return 0
   fi
+  LANE_STOPPED_LIVE=1
   kill -STOP "$LANE_PID" 2>/dev/null || true
   if [ -n "${LANE_PGREP:-}" ]; then
     front="$("$LANE_PGREP" -P "$LANE_PID" 2>/dev/null)" || front=""
@@ -2505,7 +2515,7 @@ _emit_absorb_attest() {
 # Patch-coverage attest (#5825, ADR-157 D2(b))
 #
 # Every armed `scripts/test verify` in nonce mode prints exactly ONE line on
-# stderr:
+# stderr (none on an abort that had to stop a live narrow lane: EXIT_TRAP):
 #
 #   fishhawk-verify-patchcov-attest <nonce> outcome=<passed|not_applicable|skipped|failed> reason=<token>
 #
@@ -2541,11 +2551,13 @@ _patchcov_record() {
 }
 
 # _emit_patchcov_attest: print the recorded outcome (default `skipped
-# not_reached`) once. A no-op without a valid nonce, when unarmed, or when the
-# line was already printed. Never fails: it also runs inside the EXIT trap.
+# not_reached`) once. A no-op without a valid nonce, when unarmed, when the
+# line was already printed, or when _stop_module_lane had to stop a live lane
+# (its stop is best effort, so a go test child may outlive it). Never fails:
+# it also runs inside the EXIT trap.
 _emit_patchcov_attest() {
   if [ -z "$VERIFY_ABSORB_NONCE" ] || [ "$PATCHCOV_ATTEST_ARMED" != "1" ] \
-     || [ "$PATCHCOV_ATTEST_EMITTED" = "1" ]; then
+     || [ "$PATCHCOV_ATTEST_EMITTED" = "1" ] || [ "${LANE_STOPPED_LIVE:-0}" = "1" ]; then
     return 0
   fi
   PATCHCOV_ATTEST_EMITTED=1

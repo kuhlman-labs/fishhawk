@@ -14,13 +14,14 @@ import (
 //
 // line whenever the runner supplied a valid FISHHAWK_VERIFY_ABSORB_NONCE (the
 // SAME per-invocation nonce as the #4229 absorb attest; contract:
-// scripts/README.md § "Patch-coverage attest (#5825)"). The verify output is
-// UNTRUSTED, so the runner trusts only the line carrying the nonce IT injected
-// into the deciding verify, and every other shape falls back to `skipped`:
-// fail closed, never a pass the gate did not attest. The selected outcome
-// rides the success PR artifact, the fixup_pushed report and the
-// merge-candidate report as patch_coverage_outcome, and only to a backend that
-// advertised supports_patch_coverage_outcome. The reason stays in the runner
+// scripts/README.md § "Patch-coverage attest (#5825)"), except on an abort
+// that had to stop a live narrow lane, which prints none and exits non-zero.
+// The verify output is UNTRUSTED, so the runner trusts only the line carrying
+// the nonce IT injected into the deciding verify, and every other shape falls
+// back to `skipped`: fail closed, never a pass the gate did not attest. The
+// selected outcome rides the success PR artifact, the fixup_pushed report and
+// the merge-candidate report as patch_coverage_outcome, and only to a backend
+// that advertised supports_patch_coverage_outcome. The reason stays in the runner
 // log (verify_patch_coverage_recorded); it is not shipped.
 
 const (
