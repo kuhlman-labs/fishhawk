@@ -414,8 +414,14 @@ container and each Postgres service, a CPU bound also lowering the gate's
 `GOMAXPROCS` / `FISHHAWK_TEST_P` defaults; ignored with a `gate_bounds_ignored`
 line elsewhere, E114.9 /
 [#5663](https://github.com/kuhlman-labs/fishhawk/issues/5663),
-`internal/gateiso/README.md` § "Resource bounds (#5663)"). A
-bad value (an unknown `FISHHAWK_GATE_SERVICES` member, allowlist entry, `FISHHAWK_GATE_CACHE` value, defective `FISHHAWK_GATE_DOCKER_CONFIG`, or a malformed, below-floor or above-host `FISHHAWK_GATE_MEMORY` / `FISHHAWK_GATE_CPUS` included), or `hosted`
+`internal/gateiso/README.md` § "Resource bounds (#5663)"), and
+`FISHHAWK_TEST_OVERLAP` (`0` | `1`, empty default = `1`; `scripts/test`'s
+module-lane switch, #5819: the runner validates it at startup and pins its
+value into EVERY gate on every path, after the caller's extras, so neither an
+ambient value nor a caller extra decides it; the host dispatcher carries it
+from `.env` and a change takes effect at the next stack reload;
+`scripts/README.md` § "Module lanes (#5819)"). A
+bad value (an unknown `FISHHAWK_GATE_SERVICES` member, allowlist entry, `FISHHAWK_GATE_CACHE` value, defective `FISHHAWK_GATE_DOCKER_CONFIG`, a malformed, below-floor or above-host `FISHHAWK_GATE_MEMORY` / `FISHHAWK_GATE_CPUS`, or a `FISHHAWK_TEST_OVERLAP` other than `0` / `1` included), or `hosted`
 with an explicit fallback mode, fails the runner with
 `runner_failed reason=config` before it contacts the backend; a valid config
 logs `gate_isolation_configured` (including `credentials`: `anonymous` |
