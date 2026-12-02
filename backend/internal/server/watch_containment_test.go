@@ -162,6 +162,28 @@ var watchTrustedStringPaths = map[string]string{
 	"merge_queue[].ejections[].anchored_head_sha":         "git sha",
 	"merge_queue[].ejections[].forge_reason":              "closed enum; an off-set value is dropped",
 	"merge_queue[].ejections[].reentry":                   "closed enum",
+	// Merge-queue head-of-line wire fields (#5683): the merge-queue read's
+	// projections embedded in the shared entry and head-of-line views.
+	"merge_queue[].entries[].verify_stage_id":                             "uuid",
+	"merge_queue[].entries[].verify_queue_group":                          "server-derived concurrency group key",
+	"merge_queue[].entries[].verify_queue_status":                         "closed enum",
+	"merge_queue[].entries[].verify_next_step":                            "closed value (fishhawk_dispatch_stage)",
+	"merge_queue[].entries[].merge_refusal.refused_code":                  "closed vocabulary (overlap refusal code), sanitised and bounded",
+	"merge_queue[].entries[].merge_refusal.blocking[].run_id":             "uuid, sanitised and bounded",
+	"merge_queue[].entries[].merge_refusal.blocking[].decomposed_from":    "uuid, sanitised and bounded",
+	"merge_queue[].entries[].merge_refusal.blocking[].stage_id":           "uuid, sanitised and bounded",
+	"merge_queue[].entries[].merge_refusal.blocking[].stage_type":         "closed vocabulary, sanitised and bounded",
+	"merge_queue[].entries[].merge_refusal.blocking[].stage_state":        "closed vocabulary, sanitised and bounded",
+	"merge_queue[].head_of_line.verify_stage_id":                          "uuid",
+	"merge_queue[].head_of_line.verify_queue_group":                       "server-derived concurrency group key",
+	"merge_queue[].head_of_line.verify_queue_status":                      "closed enum",
+	"merge_queue[].head_of_line.verify_next_step":                         "closed value (fishhawk_dispatch_stage)",
+	"merge_queue[].head_of_line.merge_refusal.refused_code":               "closed vocabulary (overlap refusal code), sanitised and bounded",
+	"merge_queue[].head_of_line.merge_refusal.blocking[].run_id":          "uuid, sanitised and bounded",
+	"merge_queue[].head_of_line.merge_refusal.blocking[].decomposed_from": "uuid, sanitised and bounded",
+	"merge_queue[].head_of_line.merge_refusal.blocking[].stage_id":        "uuid, sanitised and bounded",
+	"merge_queue[].head_of_line.merge_refusal.blocking[].stage_type":      "closed vocabulary, sanitised and bounded",
+	"merge_queue[].head_of_line.merge_refusal.blocking[].stage_state":     "closed vocabulary, sanitised and bounded",
 	// Pending amendments.
 	"pending_amendments[].paths[].operation": "closed enum (modify|create)",
 	"pending_amendments[].status":            "closed enum",
@@ -502,5 +524,44 @@ func TestWatchContainment_ContainsByCopy(t *testing.T) {
 	}
 	if hold.Reason != "shared hold" || paths[0].Path != "shared/path.go" {
 		t.Fatalf("the shared store values were rewritten: hold %q, path %q", hold.Reason, paths[0].Path)
+	}
+}
+
+// TestWatchContainment_HeadOfLineWireMergeRefusalEnveloped (#5683 approval
+// condition 1): watchQueueEntry and watchQueueHeadOfLine embed the shared
+// merge-queue views, so a merge_refusal reaching the watch status has its
+// issue_ref and every path enveloped, on entries[] AND head_of_line, while
+// its trusted leaves (run_id, refused_code) are unchanged. Marker-seeded.
+// Counterfactual: drop the four merge_refusal inventory paths → RED.
+func TestWatchContainment_HeadOfLineWireMergeRefusalEnveloped(t *testing.T) {
+	refusal := func(tag string) *headOfLineWireRefusal {
+		return &headOfLineWireRefusal{RefusedCode: "MK-CODE-" + tag, Blocking: []headOfLineWireRefusalBlocker{{
+			RunID: "MK-RUN-" + tag, IssueRef: "MK-ISSUE-" + tag, Paths: []string{"MK-PATH-A-" + tag, "MK-PATH-B-" + tag},
+		}}}
+	}
+	entry := watchQueueEntry{}
+	entry.MergeRefusal = refusal("E")
+	head := &watchQueueHeadOfLine{}
+	head.MergeRefusal = refusal("H")
+	queue := []watchQueueBase{{Entries: []watchQueueEntry{entry}, HeadOfLine: head}}
+	resp := &watchStatusResponse{MergeQueue: &queue}
+	containWatchStatus(resp)
+	got := (*resp.MergeQueue)[0]
+	for tag, mr := range map[string]*headOfLineWireRefusal{"E": got.Entries[0].MergeRefusal, "H": got.HeadOfLine.MergeRefusal} {
+		b := mr.Blocking[0]
+		if b.IssueRef != watchEnvelope("MK-ISSUE-"+tag) {
+			t.Errorf("%s issue_ref = %q, want it enveloped", tag, b.IssueRef)
+		}
+		for i, want := range []string{"MK-PATH-A-" + tag, "MK-PATH-B-" + tag} {
+			if b.Paths[i] != watchEnvelope(want) {
+				t.Errorf("%s paths[%d] = %q, want it enveloped", tag, i, b.Paths[i])
+			}
+		}
+		if b.RunID != "MK-RUN-"+tag || mr.RefusedCode != "MK-CODE-"+tag {
+			t.Errorf("%s trusted leaves rewritten: run_id %q refused_code %q", tag, b.RunID, mr.RefusedCode)
+		}
+	}
+	if entry.MergeRefusal.Blocking[0].IssueRef != "MK-ISSUE-E" || head.MergeRefusal.Blocking[0].Paths[0] != "MK-PATH-A-H" {
+		t.Fatal("containment wrote through the shared merge_refusal")
 	}
 }

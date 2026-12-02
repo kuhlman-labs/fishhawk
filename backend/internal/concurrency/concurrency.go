@@ -9,9 +9,10 @@
 // multi-group FIFO rule, and its reservation formula counts only
 // capacity-bound earlier waiters: those every other group of whose set would
 // admit them now (ADR-094 A4).
-// Admission is FIFO except for a waiter an operator
-// PROMOTED (#4191), which is ordered just ahead of every other fresh waiter for
-// the rest of its queue episode. Holding is derived from stage state, so a
+// Admission is FIFO except for a PROMOTED waiter
+// (#4191; ADR-094 A7's PlaceBehindPromoted mode, promote_placement.go), which
+// is ordered ahead of every unpromoted fresh waiter for the rest of its queue
+// episode. Holding is derived from stage state, so a
 // settled, parked or crashed holder releases without a write here. README.md
 // is the contract.
 package concurrency
@@ -90,6 +91,11 @@ const (
 	// spec-declared set, and that needs no store change.
 	// TestMaxGroupsAboveSchemaMaxItems pins the ordering.
 	MaxGroups = 16
+	// RestartReasonStale is Admission.RestartReason when the stage's set
+	// restarted at the TAIL because a queued row had gone stale past QueueTTL
+	// (#5725): the waiter forfeited its FIFO place. The server surfaces it as
+	// the stage_concurrency_queued row's restart_reason.
+	RestartReasonStale = "stale_restart"
 )
 
 // Scope is the scope of a concurrency group identity (ADR-094 D3).
@@ -239,6 +245,20 @@ type Admission struct {
 	WaitedSeconds int
 	// Groups is the per-group view of the set, in canonical key order.
 	Groups []GroupState
+	// RestartReason is RestartReasonStale on a QUEUED verdict whose set
+	// restarted at the tail because a queued row was stale past QueueTTL
+	// (#5725); "" otherwise, including on every admitted verdict, a first
+	// enqueue, a held previous episode's restart and a set change with no
+	// stale row.
+	RestartReason string
+	// PreviousEnqueuedAt is the forfeited episode's enqueued_at (the min over
+	// the stage's queued rows before the restart); set only with
+	// RestartReason, nil otherwise.
+	PreviousEnqueuedAt *time.Time
+	// RefreshGap is how long the stage went unrefreshed: the database clock
+	// at the restart minus the newest last_seen_at of its queued rows. Set
+	// only with RestartReason (so it is at least QueueTTL), zero otherwise.
+	RefreshGap time.Duration
 }
 
 // Status is a stage's ACTIVE slot state for read surfaces. Its top-level
@@ -278,6 +298,9 @@ type PromoteRequest struct {
 	// appends the audit row through it, so a promotion never commits
 	// unaudited.
 	Record func(ctx context.Context, tx pgx.Tx, p Promotion) error
+	// Placement is the keying mode (promote_placement.go); the zero value,
+	// PlaceAheadOfAll, is the operator promote's.
+	Placement PromotePlacement
 }
 
 // Promotion is Promote's verdict. Its top-level GroupKey, Limit, positions
@@ -289,7 +312,8 @@ type Promotion struct {
 	GroupKey string
 	Limit    int
 	// Changed is false when the stage was already first (a no-op: nothing
-	// written, Record not called).
+	// written, Record not called); PlaceBehindPromoted keys a stage already
+	// in place with Changed true (promote_placement.go).
 	Changed     bool
 	OldPosition int
 	NewPosition int

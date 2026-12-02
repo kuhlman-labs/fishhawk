@@ -2607,15 +2607,13 @@ func (r *runResolver) getRunStatus(ctx context.Context, req *mcp.CallToolRequest
 	// E68.43 (#3321): name the acceptance-preview bring-up immediately BEFORE
 	// the acceptance dispatch it is a precondition for, so the ritual stops
 	// living in operator memory. Off the SAME recent slice already fetched — no
-	// extra round-trip. The command is CONCRETE even with no
-	// FISHHAWK_ACCEPTANCE_PREVIEW_CMD configured (the renderer defaults); the
-	// SHA degrades to omitted when it has aged out of the bounded window.
-	// autoPreview is deliberately FALSE here: this is a read-only status call,
-	// not a dispatch, so it must not fake an auto_preview gate resolution — an
-	// operator-set env still wins. Wired at BOTH nextActionsFor call sites (here
-	// and run_stage.go) so the two snapshot surfaces cannot diverge.
-	previewCmd, _ := resolveAcceptancePreviewCmd(r.getenv, false)
-	foldAcceptancePreviewAdvisory(runRow, previewCmd, latestReportedHeadSHA(recent), nextActions)
+	// extra round-trip. The provisioning resolves from the acceptance stage
+	// row's declared provisioner (#3796); the fold is a no-op when the spawned
+	// runner provisions itself (a registered provisioner or the legacy
+	// variable). The SHA degrades to omitted when it has aged out of the
+	// bounded window. Wired at BOTH nextActionsFor call sites (here and
+	// run_stage.go) so the two snapshot surfaces cannot diverge.
+	foldAcceptancePreviewAdvisory(runRow, resolveAcceptanceProvisioning(r.getenv, acceptanceProvisionerOf(stages)), latestReportedHeadSHA(recent), nextActions)
 
 	// Best-effort decomposed-parent children status (#1147). Cost-gated so an
 	// ordinary run pays nothing: only a decomposed parent (no parent_run_id,

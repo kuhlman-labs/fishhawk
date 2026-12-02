@@ -1539,6 +1539,30 @@ func resolveDefaultHostCapacity(raw string) (int, error) {
 	return n, nil
 }
 
+// resolveDefaultHostImplementLimit is the startup gate on
+// --default-host-implement-limit / FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT
+// (ADR-154 D2), with the same contract as resolveDefaultHostCapacity: the
+// refusal IS the behavior, and it must be assertable without booting a server.
+//
+// Empty or whitespace-only means unset and returns 0; an undeclared host then
+// keeps the workflow's spec value for local-implement:<host>. A trimmed
+// integer in 1..concurrency.MaxLimit is accepted. Anything else (0, negative,
+// above the maximum, a fraction or a non-number) is refused naming the flag,
+// the environment variable, the value and the permitted range, rather than
+// silently leaving the host uncapped.
+func resolveDefaultHostImplementLimit(raw string) (int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(trimmed)
+	if err != nil || n < 1 || n > concurrency.MaxLimit {
+		return 0, fmt.Errorf("--default-host-implement-limit / FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT must be an integer in 1..%d; got %q (unset sets no host fallback: the workflow's spec value governs local-implement:<host>)",
+			concurrency.MaxLimit, raw)
+	}
+	return n, nil
+}
+
 // resolveDefaultHostGroupLimits is the startup gate on the repeatable
 // --default-host-group-limit <name>=<n> and FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS
 // (a comma-separated <name>=<n> list), ADR-094 Amendment A6 item 2(b),
@@ -2059,7 +2083,7 @@ func runServe(args []string, logSink io.Writer) int {
 	// Stall watch (#5497): page-only, beside the dispatch watchdog's knobs.
 	enableStallWatch := fs.Bool("enable-stall-watch",
 		envOr("FISHHAWKD_ENABLE_STALL_WATCH", "false") == "true",
-		"start the stall watch ticker (#5497); pages the operator when a failed stage, or a dispatchable decomposition child, has seen no operator or driver act past --stall-watch-threshold. Page-only: it never retries, revives or dispatches. Off by default")
+		"start the stall watch ticker (#5497); pages the operator when a failed stage, or a dispatchable decomposition child, has seen no operator or driver act past --stall-watch-threshold, or when a merge dispatch has occupied its base past the merge-queue approval wait (ADR-112, not --stall-watch-threshold; ADR-152 D2). Page-only: it never retries, revives, merges or dispatches. Off by default")
 	stallWatchThreshold := fs.Duration("stall-watch-threshold",
 		stallwatch.DefaultThreshold,
 		"how long a failed stage or an undispatched decomposition child may go with no operator or driver act before the stall watch pages")
@@ -2318,6 +2342,15 @@ func runServe(args []string, logSink io.Writer) int {
 			"The governing order is: that declaration, then this value, then 3. Unset uses 3. A value "+
 			"outside 1..64, or a non-integer, REFUSES startup. A marker request's own capacity is "+
 			"validated but never sizes admission")
+	// A STRING for the same reason as --default-host-capacity (ADR-154 D2):
+	// resolveDefaultHostImplementLimit parses and range-checks it.
+	defaultHostImplementLimit := fs.String("default-host-implement-limit",
+		envOr("FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT", ""),
+		"host value for local-implement:<host> when no fresh host-dispatcher heartbeat for the run's exact "+
+			"account and the marker's label declares a valid host_implement_limit (ADR-154 D2). The governing "+
+			"order is: that declaration, then this value, then the workflow's spec value. It only caps "+
+			"min(spec value, host value) and never raises a spec value. Unset sets no host fallback. A value "+
+			"outside 1..64, or a non-integer, REFUSES startup")
 	// Repeatable, and read beside FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS as ONE
 	// list (ADR-094 Amendment A6 item 2(b)); resolveDefaultHostGroupLimits
 	// parses it and refuses start-up on any invalid entry.
@@ -2583,6 +2616,23 @@ func runServe(args []string, logSink io.Writer) int {
 			slog.String("ref", "ADR-094 A6"))
 	}
 
+	// Default host implement limit (ADR-154 D2). Refuse rather than fall
+	// back, as --default-host-capacity does, and before the database pool
+	// opens, so a typo costs no connection.
+	defaultHostImplementLimitResolved, err := resolveDefaultHostImplementLimit(*defaultHostImplementLimit)
+	if err != nil {
+		logger.Error("invalid --default-host-implement-limit", slog.String("error", err.Error()))
+		return exitFailure
+	}
+	if defaultHostImplementLimitResolved > 0 {
+		logger.Info("fishhawkd default host implement limit",
+			slog.Int("default_host_implement_limit", defaultHostImplementLimitResolved),
+			slog.String("ref", "ADR-154 D2"))
+	} else {
+		logger.Info("fishhawkd default host implement limit unset; an undeclared host leaves local-implement at the spec value",
+			slog.String("ref", "ADR-154 D2"))
+	}
+
 	// E75.5 / #3733 divergence threshold. DISABLED unless
 	// FISHHAWKD_PRECEDENT_DIVERGENCE_ENABLED is set; a malformed knob REFUSES
 	// startup rather than silently falling back (envOr*'s posture), because a
@@ -2637,6 +2687,7 @@ func runServe(args []string, logSink io.Writer) int {
 	cfg := server.Config{Addr: *addr, StartNonce: *startNonce, Logger: logger, ExternalURL: *externalURL, SpendAlertMultiple: *spendAlertMultiple, BudgetLocation: budgetLocation, BudgetLimitOverrideUSD: *budgetLimitOverrideUSD, BudgetAckMultiple: *budgetAckMultiple, BudgetPageMultiple: *budgetPageMultiple, ReviewBudget: reviewBudget, MaxParallelChildren: *maxParallelChildren, ImplementModelDefault: *implementModelDefault, ImplementAllowedModels: server.ParseAllowedModels(*implementAllowedModels), PlanAllowedModels: server.ParseAllowedModels(*planAllowedModels), ReviewAllowedModels: server.ParseAllowedModels(*reviewAllowedModels), ReviewResolution: *reviewResolution, ModelOracle: modelOracle, MCPRoute: mcpRouteMode, IssueSetResolutionBudget: *issueSetResolutionBudget}
 	cfg.DivergenceConfig = divergenceConfig
 	cfg.DefaultHostCapacity = defaultHostCapacityResolved
+	cfg.DefaultHostImplementLimit = defaultHostImplementLimitResolved
 	cfg.DefaultHostGroupLimits = defaultHostGroupLimitsResolved
 	// server.New logs the boot attribution: a WARN naming a non-shadow mode
 	// and, outside off, a WARN per missing git / go binary.
@@ -4006,6 +4057,7 @@ func runServe(args []string, logSink io.Writer) int {
 			ticker := &stallwatch.Ticker{
 				FailedStages: stallWatchScanner(srv.ScanFailedStageStalls),
 				Children:     stallWatchScanner(srv.ScanUndispatchedChildStalls),
+				MergeBase:    stallWatchScanner(srv.ScanMergeBaseOverdue),
 				Threshold:    *stallWatchThreshold,
 				Lookback:     *stallWatchLookback,
 				Interval:     *stallWatchInterval,
@@ -5821,7 +5873,7 @@ func crewResponderRegistry(index *decisionindex.Store) (server.CrewResponderRegi
 // ticker's own Validate, so the boot refusal and the ticker agree (#5497).
 func stallWatchConfigError(threshold, interval, lookback time.Duration) error {
 	noop := func(context.Context, stallwatch.Params) (stallwatch.Report, error) { return stallwatch.Report{}, nil }
-	return (&stallwatch.Ticker{FailedStages: noop, Children: noop,
+	return (&stallwatch.Ticker{FailedStages: noop, Children: noop, MergeBase: noop,
 		Threshold: threshold, Interval: interval, Lookback: lookback}).Validate()
 }
 

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/scopeamendment"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/workmgmt"
 )
 
@@ -1245,6 +1247,42 @@ func TestWatchStatus_UntrustedFieldsEnveloped(t *testing.T) {
 	}
 }
 
+// TestWatchStatus_HeadOfLineWireStoredPhaseUnprojected (#5683 constraint 1c):
+// the #5683 projections run outside mergeQueueBaseViewFor, so the watch
+// composer still sees the RECORDED phase: a live verifying entry whose pass is
+// pending with a fresh queued slot row carries stored_phase verifying, phase
+// verify_queued and verify_slot on the entry AND head_of_line, and no
+// verify_stage_id, verify_queue_group, verify_next_step or merge_refusal key.
+// Counterfactual: move the overlay call into mergeQueueBaseViewFor →
+// stored_phase reads verify_queued, verify_slot is absent and
+// verify_stage_id appears → RED.
+func TestWatchStatus_HeadOfLineWireStoredPhaseUnprojected(t *testing.T) {
+	f := newWatchStatusFixture(t)
+	_, impl, _ := headOfLineWireLive(f, run.StageStatePending, mergequeue.PhaseVerifying)
+	f.conc.rows[impl.ID] = concurrency.Status{State: concurrency.SlotQueued, GroupKey: headOfLineWireVerifyGroup, Limit: 1, Position: 2, WaiterLive: true}
+	raw, m := f.body(wstIdentity(""))
+	q, _ := m["merge_queue"].([]any)
+	if len(q) != 1 {
+		t.Fatalf("merge_queue = %v, want one base:\n%s", q, raw)
+	}
+	base := q[0].(map[string]any)
+	entries, _ := base["entries"].([]any)
+	head, _ := base["head_of_line"].(map[string]any)
+	if len(entries) != 1 || head == nil {
+		t.Fatalf("base = %v, want one entry and a head of line", base)
+	}
+	for where, e := range map[string]map[string]any{"entries[0]": entries[0].(map[string]any), "head_of_line": head} {
+		if e["stored_phase"] != watchQueuePhaseVerifying || e["phase"] != watchQueuePhaseVerifyQueued || e["verify_slot"] == nil {
+			t.Fatalf("%s = %v, want stored_phase verifying, phase verify_queued and verify_slot", where, e)
+		}
+		for _, k := range []string{"verify_stage_id", "verify_queue_group", "verify_next_step", "merge_refusal"} {
+			if _, ok := e[k]; ok {
+				t.Fatalf("%s carries %s: the watch composer must see the unprojected base view\n%s", where, k, raw)
+			}
+		}
+	}
+}
+
 // untilMergedWstAudit is wstAudit with the atomic guarded append (#4762), so
 // a write-capable until_merged evaluation on a watch path WOULD commit (each
 // commit is persisted into the seeded rows and counted) rather than being
@@ -1405,4 +1443,322 @@ func TestWatchStatus_UntilMergedTargetReadFailure(t *testing.T) {
 	if !found {
 		t.Fatalf("unavailable = %v; want dispatch_hold_until_merged read_failed naming %s", list, held.ID)
 	}
+}
+
+// wstOtherRepo is a second repository of the same account (#5845).
+const wstOtherRepo = "acme/other"
+
+// wstSeatIdentity is a watch seat's identity on wstRepo (the clamped watch
+// profile; bearerAuth stamps the seat's account).
+func wstSeatIdentity(acct string) Identity {
+	return Identity{Subject: watchseat.SubjectPrefix + wstRepo, TokenID: "tok-seat",
+		Scopes: []string{"read:runs", "read:audit", "write:messages"}, AccountID: acct}
+}
+
+// wstSeat is the live seat bearerAuth would have resolved for wstSeatIdentity.
+func wstSeat() *watchseat.Seat { return &watchseat.Seat{AccountID: wstAcctA, Repository: wstRepo} }
+
+// getAs calls the handler directly (no REST fence) as id on repo, with seat
+// on the request context when non-nil, as bearerAuth leaves it.
+func (f *wstFixture) getAs(id Identity, repo string, seat *watchseat.Seat) *httptest.ResponseRecorder {
+	f.t.Helper()
+	owner, name, _ := strings.Cut(repo, "/")
+	req := httptest.NewRequest(http.MethodGet, "/v0/repos/"+repo+"/watch-status", nil)
+	req.SetPathValue("owner", owner)
+	req.SetPathValue("name", name)
+	req = withIdentity(req, id)
+	if seat != nil {
+		req = req.WithContext(withWatchSeat(req.Context(), seat))
+	}
+	w := httptest.NewRecorder()
+	f.server().handleGetWatchStatus(w, req)
+	return w
+}
+
+// wstSeatWorld is the #5845 confinement world, shared by the watch status and
+// watch events seat tests: everything a seat on wstRepo (account A) must not
+// see, beside the rows it must.
+type wstSeatWorld struct {
+	foreign, foreignStage     uuid.UUID // run B: account A, repository acme/other
+	spawn, untenanted, holder uuid.UUID // wstRepo runs: A spawnable, untenanted, A holding a slot
+	queued                    uuid.UUID // wstRepo run of A queued at position 2 in the host group
+	untenantedCampaign        uuid.UUID
+	amendPath                 string
+}
+
+// seedWatchSeatWorld seeds f. Run B (same account, another repository) is
+// linked from a running item of a wstRepo campaign, named in a paused item's
+// pause_reason, carries a pending amendment and holds a host:shared-host:capacity
+// slot beside the seat's own holder. One fresh account-A heartbeat on
+// shared-host has in_flight 3 (B's work), daily_cap 10 reached today and a
+// run_refusal naming B, so the seat's spawnable run reads capped. An
+// untenanted live run and an untenanted running campaign sit on wstRepo.
+func seedWatchSeatWorld(f *wstFixture) wstSeatWorld {
+	w := wstSeatWorld{amendPath: "docs/b-secret-path.md"}
+	// The awaiting classifier reads the server clock, not watchStatusNow.
+	f.server().nowFunc = func() time.Time { return wsNow }
+	b, bPlan := f.planGateRunIn(wstOtherRepo, wstAcctA)
+	w.foreign, w.foreignStage = b.ID, bPlan.ID
+	f.amendment(b.ID, bPlan.ID, w.amendPath, "b reason")
+
+	spawn, _ := f.run(wstAcctA, true)
+	w.spawn = spawn.ID
+	untenanted, _ := f.run("", false)
+	w.untenanted = untenanted.ID
+	holder, holderImpl := f.run(wstAcctA, false)
+	w.holder = holderImpl.RunID
+	queuedRun, queuedImpl := f.run(wstAcctA, false)
+
+	const group = "host:shared-host:capacity"
+	holders := []concurrency.Holder{{RunID: holder.ID, StageID: holderImpl.ID, Since: wsNow.Add(-5 * time.Minute)},
+		{RunID: b.ID, StageID: bPlan.ID, Since: wsNow.Add(-5 * time.Minute)}}
+	acquired := wsNow.Add(-5 * time.Minute)
+	gs := concurrency.GroupState{Key: group, Scope: concurrency.ScopeHost, Limit: 4, Holders: holders}
+	f.conc.rows[holderImpl.ID] = concurrency.Status{State: concurrency.SlotHeld, GroupKey: group, Limit: 4, Holders: holders,
+		EnqueuedAt: wsNow.Add(-6 * time.Minute), AcquiredAt: &acquired, Host: "shared-host", Groups: []concurrency.GroupState{gs}}
+	qgs := gs
+	qgs.Position = 2
+	f.conc.rows[queuedImpl.ID] = concurrency.Status{State: concurrency.SlotQueued, GroupKey: group, Limit: 4, Position: 2,
+		Holders: holders, EnqueuedAt: wsNow.Add(-2 * time.Minute), WaiterLive: true, Groups: []concurrency.GroupState{qgs}}
+	w.queued = queuedRun.ID
+	// The queued run is also the live verifying queue head: its pass stage's
+	// verify_slot names the host group and its position.
+	base := mergequeue.Base{AccountID: wstAcctA, Repo: wstRepo, BaseRef: "main"}
+	f.queue.bases = append(f.queue.bases, base)
+	f.queue.entries[base] = []mergequeue.Entry{{ID: uuid.New(), RunID: queuedRun.ID, AccountID: wstAcctA, Repo: wstRepo,
+		BaseRef: "main", State: mergequeue.StateLive, Phase: mergequeue.PhaseVerifying, EnqueuedAt: wsNow.Add(-time.Minute)}}
+
+	cap4 := 4
+	f.hb.recs = []dispatcherheartbeat.Record{{AccountID: wstAcctA, HostLabel: "shared-host", ReceivedAt: wsNow.Add(-10 * time.Second),
+		Heartbeat: hostdispatcher.Heartbeat{IntervalSeconds: 30, InFlight: 3, SpawnsToday: 10, DailyCap: 10,
+			SpawnsDay: wsNow.Format(time.DateOnly), HostCapacity: &cap4,
+			RunRefusals: []hostdispatcher.RunRefusal{{RunID: b.ID.String(), StageID: bPlan.ID.String(), Code: "dispatch_hold",
+				Disposition: hostdispatcher.DispositionWaiting, FirstAt: wsNow.Add(-time.Minute), LastAt: wsNow.Add(-10 * time.Second)}}}}}
+
+	f.campaign(wstAcctA, campaign.StateRunning,
+		&campaign.Item{IssueRef: "issue:70", State: campaign.ItemStateRunning, RunID: &b.ID},
+		&campaign.Item{IssueRef: "issue:71", State: campaign.ItemStatePaused, RunID: &b.ID,
+			PauseReason: &campaign.PauseReason{PageEvent: "campaign_gate_paged", RunID: &b.ID, StageID: &bPlan.ID, Gate: "plan"}},
+		&campaign.Item{IssueRef: "issue:72", State: campaign.ItemStateRunning, RunID: &spawn.ID})
+	w.untenantedCampaign = f.campaign("", campaign.StateRunning).ID
+	return w
+}
+
+// wstRunIDs lists runs[].run_id.
+func wstRunIDs(m map[string]any) []string {
+	var out []string
+	list, _ := m["runs"].([]any)
+	for _, r := range list {
+		out = append(out, r.(map[string]any)["run_id"].(string))
+	}
+	return out
+}
+
+// wstStageConcurrency finds runID's stage concurrency block.
+func wstStageConcurrency(t *testing.T, m map[string]any, runID uuid.UUID) map[string]any {
+	t.Helper()
+	list, _ := m["runs"].([]any)
+	for _, r := range list {
+		rm := r.(map[string]any)
+		if rm["run_id"] != runID.String() {
+			continue
+		}
+		for _, st := range rm["stages"].([]any) {
+			if c, ok := st.(map[string]any)["concurrency"].(map[string]any); ok {
+				return c
+			}
+		}
+	}
+	t.Fatalf("run %s has no concurrency block in %v", runID, m["runs"])
+	return nil
+}
+
+// wstItemAwaitingHost is the awaiting.host_dispatcher of issueRef's item.
+func wstItemAwaitingHost(m map[string]any, issueRef string) map[string]any {
+	for _, c := range wstCampaigns(m) {
+		for _, it := range wstItems(c) {
+			if it["issue_ref"] != issueRef {
+				continue
+			}
+			aw, _ := it["awaiting"].(map[string]any)
+			hd, _ := aw["host_dispatcher"].(map[string]any)
+			return hd
+		}
+	}
+	return nil
+}
+
+// TestWatchStatus_WatchSeatConfinedToItsRepository (#5845, ADR-151 D1/D3)
+// calls the handler directly with the seat on the context, so the REST fence
+// cannot mask the handler's own confinement. The operator bearer on the same
+// world is the fixture-validity control: a bearer's repoFilter is nil, so
+// everything the seat must not see is in the operator's body.
+func TestWatchStatus_WatchSeatConfinedToItsRepository(t *testing.T) {
+	f := newWatchStatusFixture(t)
+	w := seedWatchSeatWorld(f)
+	seatID, op := wstSeatIdentity(wstAcctA), wstIdentity(wstAcctA)
+
+	read := func(id Identity, seat *watchseat.Seat) (string, map[string]any) {
+		t.Helper()
+		rr := f.getAs(id, wstRepo, seat)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("watch status as %s = %d %s", id.Subject, rr.Code, rr.Body.String())
+		}
+		var m map[string]any
+		if err := json.Unmarshal(rr.Body.Bytes(), &m); err != nil {
+			t.Fatal(err)
+		}
+		return rr.Body.String(), m
+	}
+	seatRaw, seatBody := read(seatID, wstSeat())
+	opRaw, opBody := read(op, nil)
+
+	t.Run("a_own_repository", func(t *testing.T) {
+		if seatBody["repo"] != wstRepo {
+			t.Errorf("seat body repo = %v, want %s", seatBody["repo"], wstRepo)
+		}
+	})
+	t.Run("b_other_repository_repo_forbidden", func(t *testing.T) {
+		rr := f.getAs(seatID, wstOtherRepo, wstSeat())
+		if rr.Code != http.StatusForbidden || hdErrCode(t, rr) != "repo_forbidden" {
+			t.Fatalf("seat on %s = %d %s, want 403 repo_forbidden", wstOtherRepo, rr.Code, rr.Body.String())
+		}
+		if ctl := f.getAs(op, wstOtherRepo, nil); ctl.Code != http.StatusOK {
+			t.Fatalf("operator control on %s = %d %s, want 200", wstOtherRepo, ctl.Code, ctl.Body.String())
+		}
+	})
+	t.Run("c_no_seat_repo_forbidden", func(t *testing.T) {
+		rr := f.getAs(seatID, wstRepo, nil)
+		if rr.Code != http.StatusForbidden || hdErrCode(t, rr) != "repo_forbidden" {
+			t.Fatalf("watch subject with no seat = %d %s, want 403 repo_forbidden", rr.Code, rr.Body.String())
+		}
+	})
+	t.Run("d_cross_repository_runs_omitted", func(t *testing.T) {
+		for _, leak := range []string{w.foreign.String(), w.foreignStage.String(), w.amendPath} {
+			if strings.Contains(seatRaw, leak) {
+				t.Errorf("seat body names %q, a run (or its stage or amendment) in %s", leak, wstOtherRepo)
+			}
+		}
+		if !strings.Contains(opRaw, w.foreign.String()) || !strings.Contains(opRaw, w.amendPath) {
+			t.Fatalf("fixture invalid: the operator body lacks run B %s or its amendment", w.foreign)
+		}
+	})
+	t.Run("e_host_state_withheld", func(t *testing.T) {
+		if _, ok := seatBody["host_dispatchers"]; ok {
+			t.Errorf("seat body carries host_dispatchers: %v", seatBody["host_dispatchers"])
+		}
+		for _, src := range []string{watchSourceHostDispatchers, watchSourceAwaitingHostCounts, watchSourceConcurrencyHostGroups} {
+			if !wstUnavailable(seatBody, src, watchReasonWithheld) {
+				t.Errorf("seat unavailable lacks {%s, withheld}: %v", src, seatBody["unavailable"])
+			}
+		}
+		hd := wstItemAwaitingHost(seatBody, "issue:72")
+		if hd == nil || hd["state"] != hostDispatcherStateCapped {
+			t.Fatalf("seat's own capped item lost its awaiting.host_dispatcher state: %v", hd)
+		}
+		for _, k := range []string{"daily_cap", "spawns_today", "last_heartbeat_at", "budget_source"} {
+			if _, ok := hd[k]; ok {
+				t.Errorf("seat awaiting.host_dispatcher carries withheld %s: %v", k, hd)
+			}
+		}
+		if _, ok := hd["cap_resets_at"]; !ok {
+			t.Errorf("seat awaiting.host_dispatcher lost cap_resets_at (its own block reason): %v", hd)
+		}
+		blocked, _ := seatBody["dispatcher_blocked_stages"].([]any)
+		if len(blocked) != 1 || blocked[0].(map[string]any)["run_id"] != w.spawn.String() || blocked[0].(map[string]any)["cause"] != "daily_cap" {
+			t.Errorf("seat dispatcher_blocked_stages = %v, want its own capped run", blocked)
+		}
+		// Operator control: the fixture produces every withheld value.
+		ophd, _ := opBody["host_dispatchers"].([]any)
+		if len(ophd) != 1 || ophd[0].(map[string]any)["in_flight"].(float64) != 3 {
+			t.Fatalf("fixture invalid: operator host_dispatchers = %v, want in_flight 3", opBody["host_dispatchers"])
+		}
+		if oph := wstItemAwaitingHost(opBody, "issue:72"); oph == nil || oph["daily_cap"] != float64(10) || oph["spawns_today"] != float64(10) {
+			t.Fatalf("fixture invalid: operator awaiting.host_dispatcher = %v, want daily_cap and spawns_today 10", oph)
+		}
+		for _, src := range []string{watchSourceHostDispatchers, watchSourceAwaitingHostCounts, watchSourceConcurrencyHostGroups} {
+			if wstUnavailable(opBody, src, "") {
+				t.Errorf("operator unavailable names %s", src)
+			}
+		}
+	})
+	t.Run("f_untenanted_run_hidden_from_seat", func(t *testing.T) {
+		if slices.Contains(wstRunIDs(seatBody), w.untenanted.String()) {
+			t.Errorf("seat runs[] includes the untenanted run %s", w.untenanted)
+		}
+		if !slices.Contains(wstRunIDs(opBody), w.untenanted.String()) {
+			t.Fatalf("fixture invalid: operator runs[] lacks the untenanted run %s", w.untenanted)
+		}
+	})
+	t.Run("k3_untenanted_campaign_hidden_from_seat", func(t *testing.T) {
+		if strings.Contains(seatRaw, w.untenantedCampaign.String()) {
+			t.Errorf("seat body names the untenanted campaign %s", w.untenantedCampaign)
+		}
+		if !strings.Contains(opRaw, w.untenantedCampaign.String()) {
+			t.Fatalf("fixture invalid: operator body lacks the untenanted campaign %s", w.untenantedCampaign)
+		}
+	})
+	t.Run("k4_host_group_counts_withheld", func(t *testing.T) {
+		blk := wstStageConcurrency(t, seatBody, w.holder)
+		if blk["status"] != stageConcurrencyStatusHolding || len(blk["holders"].([]any)) != 1 {
+			t.Errorf("seat lost its own holding status or holder: %v", blk)
+		}
+		if blk["limit"] != float64(0) || blk["other_holders"] != float64(0) {
+			t.Errorf("seat stage block carries host-group counts: %v", blk)
+		}
+		g := blk["groups"].([]any)[0].(map[string]any)
+		if g["limit"] != float64(0) || g["other_holders"] != float64(0) {
+			t.Errorf("seat stage groups[] carries host-group counts: %v", g)
+		}
+		for _, raw := range seatBody["concurrency_groups"].([]any) {
+			cg := raw.(map[string]any)
+			if cg["limit"] != float64(0) || cg["other_holders"] != float64(0) {
+				t.Errorf("seat concurrency_groups[] carries host-group counts: %v", cg)
+			}
+			for _, wt := range cg["waiters"].([]any) {
+				if _, ok := wt.(map[string]any)["position"]; ok {
+					t.Errorf("seat waiter carries a host-group position: %v", wt)
+				}
+			}
+		}
+		qb := wstStageConcurrency(t, seatBody, w.queued)
+		if qb["status"] != stageConcurrencyStatusQueued {
+			t.Errorf("seat lost its own queued status: %v", qb)
+		}
+		if _, ok := qb["position"]; ok {
+			t.Errorf("seat queued block carries a host-group position: %v", qb)
+		}
+		if _, ok := qb["groups"].([]any)[0].(map[string]any)["position"]; ok {
+			t.Errorf("seat queued groups[] carries a host-group position: %v", qb)
+		}
+		slot, _ := wsmQueueSlot(seatBody)
+		if slot == nil || slot["status"] != stageConcurrencyStatusQueued {
+			t.Errorf("seat queue head lost its own verify_slot status: %v", seatBody["merge_queue"])
+		} else if _, ok := slot["position"]; ok {
+			t.Errorf("seat verify_slot carries a host-group position: %v", slot)
+		}
+		if opSlot, _ := wsmQueueSlot(opBody); opSlot == nil || opSlot["position"] != float64(2) {
+			t.Fatalf("fixture invalid: operator verify_slot = %v, want position 2", opSlot)
+		}
+		// Operator control: the full counts.
+		opBlk := wstStageConcurrency(t, opBody, w.holder)
+		opQ := wstStageConcurrency(t, opBody, w.queued)
+		if opBlk["limit"] != float64(4) || opBlk["other_holders"] != float64(1) || opQ["position"] != float64(2) {
+			t.Fatalf("fixture invalid: operator blocks = %v / %v, want limit 4, other_holders 1 and position 2", opBlk, opQ)
+		}
+	})
+}
+
+// wsmQueueSlot is merge_queue[0].entries[0].verify_slot.
+func wsmQueueSlot(m map[string]any) (map[string]any, bool) {
+	q, _ := m["merge_queue"].([]any)
+	if len(q) == 0 {
+		return nil, false
+	}
+	entries, _ := q[0].(map[string]any)["entries"].([]any)
+	if len(entries) == 0 {
+		return nil, false
+	}
+	slot, ok := entries[0].(map[string]any)["verify_slot"].(map[string]any)
+	return slot, ok
 }

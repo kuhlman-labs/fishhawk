@@ -443,15 +443,17 @@ FROM (SELECT clock_timestamp() AS ts) c`, landed.ID, mqeRepo, mqeBase)
 	}
 	b := q.Bases[0]
 	live, held := b.Entries[0], b.Entries[1]
-	if live.RunID != blocker.ID.String() || live.State != "live" || live.Phase != "verifying" || live.Position != nil ||
+	// The blocker's recorded phase is verifying but its implement stage is
+	// succeeded, so the derived phase (#5683) reads verify_settled.
+	if live.RunID != blocker.ID.String() || live.State != "live" || live.Phase != "verify_settled" || live.Position != nil ||
 		live.ETASeconds != nil || live.MergeIntent == nil || *live.MergeIntent {
-		t.Errorf("live entry = %+v, want the blocker live/verifying, no position, no eta, merge_intent false ON THE WIRE\nraw: %s", live, raw)
+		t.Errorf("live entry = %+v, want the blocker live/verify_settled, no position, no eta, merge_intent false ON THE WIRE\nraw: %s", live, raw)
 	}
 	if held.RunID != queued.ID.String() || held.EntryID != merged.EntryID || held.State != "held" || held.Position == nil || *held.Position != 1 ||
 		held.MergeIntent == nil || !*held.MergeIntent || held.ETASeconds == nil || *held.ETASeconds != 90 || held.AnchoredHead != "q0" {
 		t.Errorf("held entry = %+v, want the queued run at position 1 with merge_intent true and eta 90\nraw: %s", held, raw)
 	}
-	if hol := b.HeadOfLine; hol == nil || hol.RunID != blocker.ID.String() || hol.State != "live" || hol.Phase != "verifying" ||
+	if hol := b.HeadOfLine; hol == nil || hol.RunID != blocker.ID.String() || hol.State != "live" || hol.Phase != "verify_settled" ||
 		hol.AnchoredHeadSHA != "blk-anchor" || hol.CurrentHeadSHA != "blk-moved" {
 		t.Errorf("head_of_line = %+v, want the blocker anchored blk-anchor with current head blk-moved\nraw: %s", b.HeadOfLine, raw)
 	}
@@ -810,5 +812,164 @@ func TestE2E_MergeQueue_OrphanedClaimSurfacesOperatorRearm(t *testing.T) {
 	if a := st.NextActions.Actions[g]; !strings.Contains(a.Reason, "still needs a qualifying forge approval") ||
 		!strings.Contains(a.Reason, "the claim holds the head until that approval arrives") || strings.Contains(strings.ToLower(a.Reason), "nothing to do") {
 		t.Errorf("fishhawk_get_merge_queue reason = %q, want the approval-needed wording and never \"nothing to do\"", a.Reason)
+	}
+}
+
+// TestE2E_MergeQueue_HeadOfLineWireSurvivesEveryHop (#5683 x1): the real
+// fishhawk-mcp binary over stdio, the real server, merge-queue and concurrency
+// stores and audit chain on one pool. A live verifying entry's derived phase
+// and its verify_* fields, and a live passed entry's merge_refusal, reach
+// fishhawk_get_merge_queue (entries and head_of_line) and
+// fishhawk_get_run_status (run.merge_candidate_queue) with every value
+// intact: the refusal case asserts, AT THE TOOL RESULT, a non-zero
+// refused_code, one blocker with its issue_ref and paths, blocking_count and
+// undetermined_count (#5683 approval condition 6). A json-tag drift between the server structs and the client.go
+// mirrors decodes to a zero value and fails HERE.
+func TestE2E_MergeQueue_HeadOfLineWireSurvivesEveryHop(t *testing.T) {
+	t.Parallel()
+	fx := newFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	forge := &mqeForge{prs: map[int]*mqePR{}, behind: map[string][]string{}, reviews: map[int]string{}}
+	auditRepo := audit.NewPostgresRepository(fx.pool)
+	store := mergequeue.NewPostgresStore(fx.pool)
+	conc := concurrency.NewPostgresStore(fx.pool)
+	srv := server.New(server.Config{
+		Addr: "127.0.0.1:0", RunRepo: fx.runRepo, AuditRepo: auditRepo, SigningRepo: signing.NewPostgresRepository(fx.pool),
+		APITokenRepo: fx.apitokenRepo, GitHub: forge.client(t), MergeQueue: store, Concurrency: conc,
+		ConcernRepo: concern.NewPostgresRepository(fx.pool),
+	})
+	httpSrv := httptest.NewServer(srv.Handler())
+	t.Cleanup(httpSrv.Close)
+	session := connectMCPClient(t, ctx, fx.mcpBinary, fx.operatorTok, httpSrv.URL)
+
+	type verifyFields struct {
+		RunID               string `json:"run_id"`
+		State               string `json:"state"`
+		Phase               string `json:"phase"`
+		VerifyStageID       string `json:"verify_stage_id"`
+		VerifyQueueGroup    string `json:"verify_queue_group"`
+		VerifyQueueStatus   string `json:"verify_queue_status"`
+		VerifyQueuePosition int    `json:"verify_queue_position"`
+		VerifyNextStep      string `json:"verify_next_step"`
+		MergeRefusal        *struct {
+			RefusedCode       string `json:"refused_code"`
+			BlockingCount     int    `json:"blocking_count"`
+			UndeterminedCount int    `json:"undetermined_count"`
+			Blocking          []struct {
+				RunID     string   `json:"run_id"`
+				IssueRef  string   `json:"issue_ref"`
+				StageID   string   `json:"stage_id"`
+				Paths     []string `json:"paths"`
+				PathCount int      `json:"path_count"`
+			} `json:"blocking"`
+		} `json:"merge_refusal"`
+	}
+	read := func(runID uuid.UUID) (entry, head, runBlock verifyFields) {
+		t.Helper()
+		var q struct {
+			Bases []struct {
+				Entries    []verifyFields `json:"entries"`
+				HeadOfLine *verifyFields  `json:"head_of_line"`
+			} `json:"bases"`
+		}
+		raw := mqeCall(t, ctx, session, "fishhawk_get_merge_queue", map[string]any{"repo": mqeRepo, "base_ref": mqeBase}, &q)
+		if len(q.Bases) != 1 || q.Bases[0].HeadOfLine == nil {
+			t.Fatalf("fishhawk_get_merge_queue = %s, want one base with a head of line", raw)
+		}
+		for _, e := range q.Bases[0].Entries {
+			if e.RunID == runID.String() {
+				entry = e
+			}
+		}
+		var st struct {
+			Run struct {
+				MergeCandidateQueue *verifyFields `json:"merge_candidate_queue"`
+			} `json:"run"`
+		}
+		raw = mqeCall(t, ctx, session, "fishhawk_get_run_status", map[string]any{"run_id": runID.String()}, &st)
+		if st.Run.MergeCandidateQueue == nil {
+			t.Fatalf("fishhawk_get_run_status has no merge_candidate_queue: %s", raw)
+		}
+		return entry, *q.Bases[0].HeadOfLine, *st.Run.MergeCandidateQueue
+	}
+	implOf := func(runID uuid.UUID) uuid.UUID {
+		t.Helper()
+		var id uuid.UUID
+		if err := fx.pool.QueryRow(ctx, `SELECT id FROM stages WHERE run_id = $1 AND stage_type = 'implement'`, runID).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := fx.pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("exec %q: %v", sql, err)
+		}
+	}
+
+	live := mqeSeedRun(t, ctx, fx, forge, 1, "l0")
+	impl := implOf(live.ID)
+	exec(`UPDATE stages SET state = 'pending' WHERE id = $1`, impl)
+	if _, err := store.Enqueue(ctx, mergequeue.EnqueueRequest{RunID: live.ID, BaseRef: mqeBase, HeadSHA: "l0"}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	adm, err := store.AdmitNext(ctx, mergequeue.Base{Repo: mqeRepo, BaseRef: mqeBase})
+	if err != nil || !adm.Admitted || adm.Entry == nil {
+		t.Fatalf("AdmitNext = %+v, %v", adm, err)
+	}
+	if _, err := store.SetPhase(ctx, adm.Entry.ID, adm.Entry.AdmissionEpoch, mergequeue.PhaseVerifying); err != nil {
+		t.Fatalf("SetPhase: %v", err)
+	}
+
+	// Case 1: verify_not_dispatched (pending pass, no slot row).
+	e, h, rb := read(live.ID)
+	for where, v := range map[string]verifyFields{"entry": e, "head_of_line": h, "run": rb} {
+		if v.Phase != "verify_not_dispatched" || v.VerifyStageID != impl.String() || v.VerifyNextStep != "fishhawk_dispatch_stage" {
+			t.Fatalf("case verify_not_dispatched %s = %+v, want verify_not_dispatched with verify_stage_id %s and verify_next_step", where, v, impl)
+		}
+	}
+
+	// Case 2: verify_queued (the verify group held by another stage, the pass
+	// queued behind it by Concurrency.Admit).
+	other := mqeSeedRun(t, ctx, fx, forge, 2, "o0")
+	exec(`UPDATE stages SET state = 'pending' WHERE id = $1`, implOf(other.ID))
+	group := concurrency.VerifyGroupKey("e2e-host")
+	if a, err := conc.Admit(ctx, concurrency.Request{StageID: implOf(other.ID), RunID: other.ID, From: runpkg.StageStatePending, GroupKey: group, Limit: 1}); err != nil || !a.Admitted {
+		t.Fatalf("Admit holder = %+v, %v", a, err)
+	}
+	if a, err := conc.Admit(ctx, concurrency.Request{StageID: impl, RunID: live.ID, From: runpkg.StageStatePending, GroupKey: group, Limit: 1}); err != nil || a.Admitted {
+		t.Fatalf("Admit pass = %+v, %v; want queued", a, err)
+	}
+	e, h, rb = read(live.ID)
+	for where, v := range map[string]verifyFields{"entry": e, "head_of_line": h, "run": rb} {
+		if v.Phase != "verify_queued" || v.VerifyStageID != impl.String() || v.VerifyQueueGroup != group ||
+			v.VerifyQueueStatus != "awaiting_concurrency_slot" || v.VerifyQueuePosition != 1 || v.VerifyNextStep != "" {
+			t.Fatalf("case verify_queued %s = %+v, want verify_queued in %s at position 1", where, v, group)
+		}
+	}
+
+	// Case 3: a live passed entry with a refusal recorded at its anchored head.
+	exec(`UPDATE merge_candidate_queue_entries SET phase = 'passed' WHERE id = $1`, adm.Entry.ID)
+	payload, _ := json.Marshal(map[string]any{
+		"run_id": live.ID.String(), "head_sha": adm.Entry.AnchoredHeadSHA, "refused_code": "overlapping_implement_in_flight",
+		"refused_reason": "", "blocking_count": 1, "undetermined_count": 2,
+		"blocking":     []map[string]any{{"run_id": other.ID.String(), "issue_ref": "o/r#7", "stage_id": implOf(other.ID).String(), "stage_type": "implement", "stage_state": "running", "paths": []string{"backend/x.go"}}},
+		"undetermined": []map[string]any{},
+	})
+	kind, subject := audit.ActorSystem, "system:merge-candidate"
+	if _, err := auditRepo.AppendChained(ctx, audit.ChainAppendParams{RunID: live.ID, Timestamp: time.Now().UTC(),
+		Category: server.CategoryMergeQueueOverlapRefused, ActorKind: &kind, ActorSubject: &subject, Payload: payload}); err != nil {
+		t.Fatalf("append refusal: %v", err)
+	}
+	e, h, rb = read(live.ID)
+	for where, v := range map[string]verifyFields{"entry": e, "head_of_line": h, "run": rb} {
+		mr := v.MergeRefusal
+		if v.Phase != "passed" || mr == nil || mr.RefusedCode != "overlapping_implement_in_flight" || mr.BlockingCount != 1 ||
+			mr.UndeterminedCount != 2 || len(mr.Blocking) != 1 || mr.Blocking[0].RunID != other.ID.String() || mr.Blocking[0].IssueRef != "o/r#7" ||
+			mr.Blocking[0].StageID != implOf(other.ID).String() || len(mr.Blocking[0].Paths) != 1 ||
+			mr.Blocking[0].Paths[0] != "backend/x.go" || mr.Blocking[0].PathCount != 1 {
+			t.Fatalf("case refusal %s = %+v (refusal %+v), want the recorded block", where, v, mr)
+		}
 	}
 }

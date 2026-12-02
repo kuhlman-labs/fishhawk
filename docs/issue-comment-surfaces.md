@@ -483,7 +483,8 @@ Notes:
     - Neither kind is RESOLVABLE: `pageEventResolved` returns false for both, so
       a later approval or fix-up never records-and-skips a crew-escalation page.
       Only a reviewer-reject page, the #5308 acceptance dispatch page, the
-      two #5497 stall-watch pages and the #5562 driver-act page are resolvable.
+      two #5497 stall-watch pages, the #5562 driver-act page and the ADR-152
+      merge-base overdue page are resolvable.
   - **`acceptance_scenarios_not_pushed` (#5307) is CHAIN-ONLY.**
     `server/pullrequest.go` `recordAcceptanceScenariosNotPushed` appends it on
     the acceptance runner's signed NON-push persist report
@@ -1910,6 +1911,25 @@ Notes:
   loses the page permanently; the campaign status awaiting block
   (`human`/`operator_dispatch`) remains. An unmarked run's first plan park and a
   post-rebase verify-only re-open are not driver acts and do not page here.
+- The merge-base occupancy overdue page — `merge_base_occupancy_overdue`
+  (ADR-152 D2, #4832) — is a **system-actor (`system:stall-watch`), run-scoped
+  audit kind that is PINGS-ONLY** (no Notifier method, no `activityCategories`
+  entry). WRITER: `server/stall_watch_merge_base.go::ScanMergeBaseOverdue`, the
+  stall watch's third condition, so it needs `--enable-stall-watch` (off by
+  default in fishhawkd). It appends on the OCCUPYING run's chain, inside the
+  occupancy's base-locked transaction, only while the occupancy stands past
+  the ADR-112 approval wait, deduped per `occupied_since`. PAYLOAD (closed
+  fields) `{path, claim_state, uncertain, failure_class, remedy, age_seconds,
+  bound_seconds, occupied_since, repo, base_ref, pr_url}`, never stored forge
+  text. PROJECTION: `ping_merge_base.go` turns it into `merge_base_overdue`;
+  the body is server-owned text chosen by the closed `remedy` token and the
+  `uncertain` flag (an unknown token renders "open the run for the remedy");
+  `repo`, `base_ref`, `pr_url` and every other payload key never reach it.
+  RESOLUTION: a later `merge_base_occupancy_ended` row naming the same
+  `occupied_since`, which the single occupancy ender appends in the delete's
+  transaction only for a paged instant (`recordMergeBaseOccupancyEndedTx`), so
+  it is the occupancy being gone. A cancelled or succeeded run does not
+  resolve it. `merge_base_occupancy_ended` itself is chain-only.
 - The stall-watch operator pages — `stage_failed_awaiting_operator` and
   `child_dispatch_awaiting_operator` (#5497) — are **system-actor
   (`system:stall-watch`), stage-scoped audit kinds that are PINGS-ONLY: no

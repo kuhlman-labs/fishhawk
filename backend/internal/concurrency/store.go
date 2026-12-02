@@ -373,7 +373,7 @@ WHERE st.id = $1 AND st.run_id = $2`, req.StageID, req.RunID).Scan(&acct, &round
 
 	// (4) One queue row per group with the episode-restart rule, identical on
 	// both paths.
-	enqueuedAt, effectiveKey, newlyQueued, queuedBefore, err := upsertQueuedSet(ctx, tx, req, groups)
+	enqueuedAt, effectiveKey, newlyQueued, queuedBefore, forfeit, err := upsertQueuedSet(ctx, tx, req, groups)
 	if err != nil {
 		return Admission{}, err
 	}
@@ -402,6 +402,14 @@ WHERE st.id = $1 AND st.run_id = $2`, req.StageID, req.RunID).Scan(&acct, &round
 		NewlyQueued: newlyQueued,
 		Contended:   !hit,
 		Groups:      queuedGroups,
+	}
+	// A stale restart reports its forfeit (#5725) on the queued verdict only:
+	// both queued returns below carry it, and the admitted out is a fresh
+	// struct that never does.
+	if forfeit != nil {
+		queued.RestartReason = RestartReasonStale
+		queued.PreviousEnqueuedAt = &forfeit.previousEnqueuedAt
+		queued.RefreshGap = forfeit.gap
 	}
 
 	// (5) Lock miss: queued without deciding.
@@ -500,6 +508,13 @@ SELECT COALESCE(max(waited), 0) FROM marked`, req.StageID, req.AdmissionNonce).S
 	return out, nil
 }
 
+// staleForfeit is what a stale restart forfeited (#5725): the previous
+// episode's enqueued_at and how long the stage went unrefreshed.
+type staleForfeit struct {
+	previousEnqueuedAt time.Time
+	gap                time.Duration
+}
+
 // upsertQueuedSet records the stage as queued in every group of its set,
 // applying the episode-restart rule: the caller has verified the stage is
 // host-dispatchable under its row lock, so an existing 'held' row is from a
@@ -513,12 +528,28 @@ SELECT COALESCE(max(waited), 0) FROM marked`, req.StageID, req.AdmissionNonce).S
 // and effective ordering key, and reports whether this call inserted or
 // restarted the set (newlyQueued) and whether it was already queued in this
 // episode (queuedBefore).
-func upsertQueuedSet(ctx context.Context, tx pgx.Tx, req Request, groups []GroupRequest) (enqueuedAt, effectiveKey time.Time, newlyQueued, queuedBefore bool, err error) {
-	rows, err := tx.Query(ctx, `SELECT true, group_key,
-  state = 'held' OR last_seen_at <= clock_timestamp() - `+queueTTLSQL+`
-FROM stage_concurrency_slots WHERE stage_id = $1`, req.StageID)
+//
+// forfeit is non-nil only when a QUEUED row was stale past QueueTTL (#5725):
+// the waiter lost its FIFO place. It carries the previous episode's
+// enqueued_at (min over the queued rows) and the refresh gap (the database
+// clock minus the newest last_seen_at of the stale rows). The rule's staleness
+// test and the gap read ONE clock_timestamp() (a MATERIALIZED CTE), so a row
+// judged stale always reports a gap of at least QueueTTL. A no-rows insert, a
+// held previous episode's restart or a set change with no stale row restarts
+// without a forfeit; shared episode state means a stage's rows never mix held
+// and stale-queued.
+func upsertQueuedSet(ctx context.Context, tx pgx.Tx, req Request, groups []GroupRequest) (enqueuedAt, effectiveKey time.Time, newlyQueued, queuedBefore bool, forfeit *staleForfeit, err error) {
+	// The leading `SELECT true,` column is kept from the pre-#5725 statement:
+	// TestPromoteAndAdmit_StatementFailureRollsBack injects its read-slot-row
+	// fault by matching that text.
+	rows, err := tx.Query(ctx, `WITH t AS MATERIALIZED (SELECT clock_timestamp() AS now)
+SELECT true, s.group_key,
+  s.state = 'held' OR s.last_seen_at <= t.now - `+queueTTLSQL+`,
+  s.state = 'queued' AND s.last_seen_at <= t.now - `+queueTTLSQL+`,
+  s.state = 'queued', s.enqueued_at, s.last_seen_at, t.now
+FROM t, stage_concurrency_slots s WHERE s.stage_id = $1`, req.StageID)
 	if err != nil {
-		return time.Time{}, time.Time{}, false, false, fmt.Errorf("concurrency: read slot rows: %w", err)
+		return time.Time{}, time.Time{}, false, false, nil, fmt.Errorf("concurrency: read slot rows: %w", err)
 	}
 	want := make(map[string]bool, len(groups))
 	keys := make([]string, len(groups))
@@ -529,22 +560,34 @@ FROM stage_concurrency_slots WHERE stage_id = $1`, req.StageID)
 		limits[i] = int32(g.Limit) //nolint:gosec // validated 1..MaxLimit
 	}
 	existing, restart, extra := 0, false, false
+	anyStaleQueued := false
+	var minQueuedEnqueued, maxStaleSeen, dbNow time.Time
 	for rows.Next() {
-		var exists, rowRestart bool
+		var exists, rowRestart, staleQueued, isQueued bool
 		var key string
-		if err := rows.Scan(&exists, &key, &rowRestart); err != nil {
+		var enq, seen time.Time
+		if err := rows.Scan(&exists, &key, &rowRestart, &staleQueued, &isQueued, &enq, &seen, &dbNow); err != nil {
 			rows.Close()
-			return time.Time{}, time.Time{}, false, false, fmt.Errorf("concurrency: scan slot row: %w", err)
+			return time.Time{}, time.Time{}, false, false, nil, fmt.Errorf("concurrency: scan slot row: %w", err)
 		}
 		existing++
 		restart = restart || rowRestart
 		if !want[key] {
 			extra = true
 		}
+		if isQueued && (minQueuedEnqueued.IsZero() || enq.Before(minQueuedEnqueued)) {
+			minQueuedEnqueued = enq
+		}
+		if staleQueued {
+			anyStaleQueued = true
+			if seen.After(maxStaleSeen) {
+				maxStaleSeen = seen
+			}
+		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return time.Time{}, time.Time{}, false, false, fmt.Errorf("concurrency: read slot rows: %w", err)
+		return time.Time{}, time.Time{}, false, false, nil, fmt.Errorf("concurrency: read slot rows: %w", err)
 	}
 	exists := existing > 0
 	// The set differs when a row lies outside it or a requested group has no
@@ -552,9 +595,14 @@ FROM stage_concurrency_slots WHERE stage_id = $1`, req.StageID)
 	if !exists || extra || existing != len(groups) {
 		restart = true
 	}
+	// Only a stale QUEUED row is a forfeit; both values come from the one
+	// database clock read above, never Go's clock (README § Admit).
+	if anyStaleQueued {
+		forfeit = &staleForfeit{previousEnqueuedAt: minQueuedEnqueued, gap: dbNow.Sub(maxStaleSeen)}
+	}
 	if extra {
 		if _, err := tx.Exec(ctx, `DELETE FROM stage_concurrency_slots WHERE stage_id = $1 AND NOT (group_key = ANY($2::text[]))`, req.StageID, keys); err != nil {
-			return time.Time{}, time.Time{}, false, false, fmt.Errorf("concurrency: delete out-of-set slot rows: %w", err)
+			return time.Time{}, time.Time{}, false, false, nil, fmt.Errorf("concurrency: delete out-of-set slot rows: %w", err)
 		}
 	}
 	err = tx.QueryRow(ctx, `WITH t AS MATERIALIZED (SELECT clock_timestamp() AS now),
@@ -578,9 +626,9 @@ upserted AS (
 )
 SELECT min(enqueued_at), min(effective_key) FROM upserted`, req.StageID, req.RunID, keys, limits, req.Host, restart).Scan(&enqueuedAt, &effectiveKey)
 	if err != nil {
-		return time.Time{}, time.Time{}, false, false, fmt.Errorf("concurrency: upsert slot rows: %w", err)
+		return time.Time{}, time.Time{}, false, false, nil, fmt.Errorf("concurrency: upsert slot rows: %w", err)
 	}
-	return enqueuedAt, effectiveKey, restart, exists && !restart, nil
+	return enqueuedAt, effectiveKey, restart, exists && !restart, forfeit, nil
 }
 
 func listHolders(ctx context.Context, q interface {
@@ -1034,6 +1082,9 @@ FROM stage_concurrency_slots WHERE stage_id = $1 FOR UPDATE`, req.StageID)
 			StageID: req.StageID, RunID: runID, GroupKey: bg.Key, Limit: bg.Limit, Changed: changed,
 			OldPosition: bg.OldPosition, NewPosition: bg.NewPosition, Holders: bg.Holders, Groups: pgs,
 		}
+	}
+	if req.Placement == PlaceBehindPromoted {
+		return s.promoteBehindPromotedTx(ctx, tx, req, groups, acct, enqueuedAt, pgs, position, result) // ADR-094 A7, promote_placement.go
 	}
 	if first {
 		return result(false), nil // already first in every group: write nothing, record nothing

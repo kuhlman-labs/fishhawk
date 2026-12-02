@@ -668,6 +668,14 @@ func validateWorkflow(s *Spec, name string, wf *Workflow, major int) error {
 			return err
 		}
 
+		// target (ADR-086 decision 4 / #3796): acceptance-only, and a name
+		// whose registry variables would alias another name's is refused.
+		// Version-agnostic in code but unreachable below major 2 (no v0/v1
+		// schema declares `target`).
+		if err := validateStageTarget(name, stagePath(i, "/target"), stage); err != nil {
+			return err
+		}
+
 		// Approver role refs must resolve. Version-agnostic in code but
 		// unreachable for major >= 2: a v2 gate can never carry Approvers
 		// (the v2removed sweep rejects the raw `approvers` key upstream), so
@@ -684,6 +692,110 @@ func validateWorkflow(s *Spec, name string, wf *Workflow, major int) error {
 			if err := validateApproverRefs(s, gatePath, "all_of", g.Approvers.AllOf); err != nil {
 				return err
 			}
+		}
+	}
+	return validateAcceptanceTargetsAgree(name, wf.Stages, stagePath)
+}
+
+// The acceptance target rules (ADR-086 decision 4 / #3796). Byte-identical
+// copies live in cli/internal/spec/validate.go: the two Go modules cannot
+// share a constant, so TestTargetMessageParity (cli/internal/spec) reads both
+// files and requires each declaration verbatim. They must therefore stay
+// single-line `const … = "…"` declarations.
+//
+// MsgFmtTargetNotAcceptance's arguments are the workflow, the stage id and the
+// stage type; MsgFmtTargetProvisionerReservedSuffix's the workflow, the stage
+// id and the provisioner name; MsgFmtTargetAcceptanceStagesDiffer's the
+// workflow, the differing stage id and its rendered target, then the first
+// acceptance stage id and its rendered target (targetDeclLabel).
+
+// MsgFmtTargetNotAcceptance rejects a `target` block on a non-acceptance stage.
+const MsgFmtTargetNotAcceptance = "workflow %q stage %q: `target` (target.provisioner) is valid only on an acceptance stage, not a %q stage: it names the operator-registered provisioner that brings up the acceptance target (ADR-086 decision 4)"
+
+// MsgFmtTargetProvisionerReservedSuffix rejects a provisioner name ending in `_teardown` or `_ready`.
+const MsgFmtTargetProvisionerReservedSuffix = "workflow %q stage %q: target.provisioner %q ends in the reserved suffix `_teardown` or `_ready`: its runner-host registry variables would alias another provisioner's (`x_teardown`'s FISHHAWK_ACCEPTANCE_PROVISIONER_X_TEARDOWN_CMD is `x`'s teardown command, and `x_ready`'s _TIMEOUT_SECS is `x`'s _READY_TIMEOUT_SECS), so choose a name without that suffix"
+
+// MsgFmtTargetAcceptanceStagesDiffer rejects a workflow whose acceptance stages declare different targets.
+const MsgFmtTargetAcceptanceStagesDiffer = "workflow %q: acceptance stage %q declares %s but the first acceptance stage %q declares %s: every acceptance stage of a workflow must declare the same `target`, because a run's acceptance provisioner is resolved from the workflow's first acceptance stage"
+
+// targetReservedSuffixes are the provisioner-name suffixes whose registry
+// variables alias another name's (ADR-086 decision 4 / #3796; H2 on #4659):
+// FISHHAWK_ACCEPTANCE_PROVISIONER_<X>_TEARDOWN_CMD is both `x`'s teardown
+// command and `x_teardown`'s provision command, and <X>_READY_TIMEOUT_SECS is
+// both `x`'s readiness timeout and `x_ready`'s provision timeout.
+var targetReservedSuffixes = []string{"_teardown", "_ready"}
+
+// provisionerHasReservedSuffix reports whether name ends in a reserved suffix.
+// The schema's not-pattern refuses the same names; this is the semantic copy
+// so a hand-built Spec, or a schema drift, still cannot admit one.
+func provisionerHasReservedSuffix(name string) bool {
+	for _, suffix := range targetReservedSuffixes {
+		if strings.HasSuffix(name, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// validateStageTarget enforces the per-stage target rules: the block is valid
+// only on an acceptance stage, and its provisioner name must not carry a
+// reserved suffix. ptr is the stage's `/target` pointer.
+func validateStageTarget(workflow, ptr string, stage Stage) error {
+	if stage.Target == nil {
+		return nil
+	}
+	if stage.Type != StageTypeAcceptance {
+		return &ValidationError{
+			Path:    ptr,
+			Message: fmt.Sprintf(MsgFmtTargetNotAcceptance, workflow, stage.ID, stage.Type),
+		}
+	}
+	if provisionerHasReservedSuffix(stage.Target.Provisioner) {
+		return &ValidationError{
+			Path:    ptr + "/provisioner",
+			Message: fmt.Sprintf(MsgFmtTargetProvisionerReservedSuffix, workflow, stage.ID, stage.Target.Provisioner),
+		}
+	}
+	return nil
+}
+
+// targetDeclLabel renders a stage's target declaration for
+// MsgFmtTargetAcceptanceStagesDiffer. The CLI renders the raw tree the same
+// way, so both validators report one string for one spec.
+func targetDeclLabel(t *StageTarget) string {
+	if t == nil {
+		return "no target"
+	}
+	return fmt.Sprintf("target.provisioner %q", t.Provisioner)
+}
+
+// validateAcceptanceTargetsAgree rejects a workflow whose acceptance stages
+// declare different targets, an absent target included (H8 on #4659): the
+// stage read and the prompt resolve EVERY acceptance stage's provisioner from
+// the workflow's FIRST acceptance stage, so a differing declaration on a later
+// one would be silently ignored. The path names the differing stage's
+// `target` key, or the stage itself when it declares none.
+func validateAcceptanceTargetsAgree(workflow string, stages []Stage, stagePath func(int, string) string) error {
+	first := -1
+	for i, st := range stages {
+		if st.Type != StageTypeAcceptance {
+			continue
+		}
+		if first < 0 {
+			first = i
+			continue
+		}
+		got, want := targetDeclLabel(st.Target), targetDeclLabel(stages[first].Target)
+		if got == want {
+			continue
+		}
+		ptr := stagePath(i, "/target")
+		if st.Target == nil {
+			ptr = stagePath(i, "")
+		}
+		return &ValidationError{
+			Path:    ptr,
+			Message: fmt.Sprintf(MsgFmtTargetAcceptanceStagesDiffer, workflow, st.ID, got, stages[first].ID, want),
 		}
 	}
 	return nil

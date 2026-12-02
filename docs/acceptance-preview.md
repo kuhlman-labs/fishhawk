@@ -1,37 +1,79 @@
 # Acceptance preview provisioning — hook contract
 
-Build-system-agnostic reference for the acceptance-stage preview provisioning hooks (E31.18 / #1569, E36.2 / #1640). The dogfood loop wires these to `scripts/dev preview`; this document specifies the contract independent of any build system, so an operator running a non-fishhawk stack can provision a verifiable preview instance.
+Build-system-agnostic reference for the acceptance-stage preview provisioning hooks (E31.18 / #1569, E36.2 / #1640, named provisioners #3796). This repository registers its own `scripts/dev preview` / `scripts/dev preview-down` as one named provisioner; this document specifies the contract independent of any build system, so an operator running a non-fishhawk stack can provision a verifiable preview instance.
 
-Scope: this is runner-deployment configuration, deliberately **not** part of the workflow spec surface (`.fishhawk/workflows.yaml`). The hooks are read from the runner-process environment. The runner-internal narrative lives in `runner/README.md` ("Acceptance target-identity gate + preview provisioning") and `docs/ARCHITECTURE.md` §7/§10; this file is the external-operator contract.
+Scope: the hook **command text** is runner-deployment configuration, read from the runner-process environment. It is never declared in the workflow spec, never repository-committed and never agent-editable (#1953 holds). The workflow spec carries only a provisioner **name**: the acceptance stage's `target: {provisioner: <name>|none}` (ADR-086 decision 4; schema and validation in `docs/spec/workflow-v2.md` § "Acceptance target (target)"). The runner-internal narrative lives in `runner/README.md` ("Acceptance target-identity gate + preview provisioning") and `docs/ARCHITECTURE.md` §7/§10; this file is the external-operator contract.
 
 ## Why the gate exists
 
 The acceptance stage validates a **running instance** at the first spec-declared `egress.target_hosts` entry. Without provisioning, that is whatever build happens to answer there — typically the orchestrating deployment on current `main`, not the run's merge candidate. Before the acceptance agent spawns, the runner provisions the preview (optional), waits for it to become ready, and verifies its build identity against the merge-candidate head SHA. A wrong or unverifiable build fails the stage **pre-spawn** rather than validating the wrong code.
 
+## Named provisioners (ADR-086 decision 4 / #3796)
+
+The acceptance stage names its provisioner in the workflow spec; the runner host registers the commands under that name:
+
+```yaml
+- id: acceptance
+  type: acceptance
+  target:
+    provisioner: dev_preview   # or `none` for an externally managed target
+```
+
+```sh
+# runner host env — never committed
+FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD="scripts/dev preview"
+FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_TEARDOWN_CMD="scripts/dev preview-down"
+```
+
+The backend serves the declared name to the runner as `acceptance_provisioner` on the acceptance stage's prompt response (and to the MCP side on the stage read). The runner resolves it like this:
+
+| Declared `target.provisioner` | Provision / teardown commands | Logged `source` |
+|---|---|---|
+| a name, e.g. `dev_preview` | `FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD` / `_TEARDOWN_CMD`, with `NAME` uppercased (`dev_preview` → `DEV_PREVIEW`); budgets from `_TIMEOUT_SECS` / `_READY_TIMEOUT_SECS` | `spec` |
+| `none` | none: nothing is provisioned, and the identity gate still probes the target | `none` |
+| absent | the legacy `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` / `_TEARDOWN_CMD` pair, exactly as before #3796 | `legacy_env` when `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` is set, else `unconfigured` |
+
+- **Name shape.** A name matches `^[a-z][a-z0-9_]{0,31}$` and must not end in `_teardown` or `_ready`: `x_teardown`'s `_CMD` would be `x`'s `_TEARDOWN_CMD`, and `x_ready`'s `_TIMEOUT_SECS` would be `x`'s `_READY_TIMEOUT_SECS`. The schema and both validators reject such a name; the runner re-checks it and reads no registry variable for it.
+- **Unregistered fails closed.** A declared name whose `_CMD` is unset on the runner host (or a malformed name) fails the stage **pre-spawn**, category C, reason `acceptance_provisioner_unregistered`; the detail names the exact missing variable. The legacy pair is never used as a fallback.
+- **A declaration takes precedence.** A declared name or `none` ignores the legacy `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` / `_TEARDOWN_CMD`, and logs `acceptance_provisioner_legacy_ignored` naming the shadowed variables (never their values). Keeping the legacy pair set beside a declaration is therefore safe.
+- **Runs admitted before the declaration.** Run specs are pinned at run creation, so a run admitted before its workflow declared `target` has none in its pinned spec. It resolves through the legacy pair for its whole life; keep that pair set on the runner host until those runs finish. This repository's `scripts/dev` defaults that pair (and the `dev_preview` registration) in its host dispatcher's environment when `.env` leaves them unset, so pre-declaration runs drain with no `.env` step; retire that default once they have. The interactive MCP process's environment is separate: register `FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD` and `_TEARDOWN_CMD` in the `fishhawk-mcp` registration env (`claude mcp add ... -e`, then `/mcp`) before the `target` declaration merges, or an interactive acceptance dispatch refuses `acceptance_provisioner_unregistered`.
+- **`none` and identity.** `none` skips provisioning only. The verdict is bound to the expected head only when the target exposes `git_sha` on `/healthz`: a stale or unreachable target still fails pre-spawn, but an **unverifiable** probe (no build identifier) warns and proceeds, as it always has. A declared `none` also overrides the host's legacy command: the legacy pair is not run.
+- **The resolution is logged, never the command.** `acceptance_provisioner_resolved` carries the provisioner name and `source` (`spec` | `legacy_env` | `none` | `unconfigured`) and no command text, including when the hook it resolved later fails.
+- **Residual: a failing hook's own output.** When a registered hook exits non-zero or times out, the `runner_failed` detail (`acceptance_preview_provision_failed`) or the `acceptance_preview_teardown_failed` record carries a bounded tail of that hook's own stdout/stderr, which may echo its command (a shell's "command not found", `set -x`). So never put a secret inline in a registered command: reach it through env indirection (the hook reads a variable the runner host sets), and remember the hook env is credential-stripped (below).
+- **Trust.** A run's spec can come from a caller-supplied inline spec or a working-tree checkout, but it carries only a name. A spec can choose among the provisioners the host operator registered, choose `none`, or name an unregistered provisioner (which fails closed); it cannot supply a command. On a shared host any run can select any registered provisioner; per-repository scoping is not implemented.
+
+The registry variables are runner-process config like the legacy pair: they never reach the acceptance agent (acceptenv's default-deny allow-list drops them by omission).
+
 ## The two hooks
 
-Both hooks run via `sh -c` in the operator's dispatch `working_dir` — the checkout the run was dispatched from (e.g. the one carrying the untracked `.env`) — falling back to the runner's current working directory when no `working_dir` was dispatched. Anchoring to the dispatch checkout means a **relative** provision command like `scripts/dev preview` resolves the operator's checkout even when the driving session launched from a git worktree, rather than the runner-inherited process cwd (#1746).
+Both hooks run via `sh -c` in the operator's dispatch `working_dir` — the checkout the run was dispatched from (e.g. the one carrying the untracked `.env`) — falling back to the runner's current working directory when no `working_dir` was dispatched. Anchoring to the dispatch checkout means a **relative** provision command (this repository registers `scripts/dev preview`) resolves the operator's checkout even when the driving session launched from a git worktree, rather than the runner-inherited process cwd (#1746).
 
-| Env var | Role | When it runs |
+| Env var (named / legacy) | Role | When it runs |
 |---|---|---|
-| `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` | **provision** — build and serve the merge candidate | once, before the identity gate |
-| `FISHHAWK_ACCEPTANCE_PREVIEW_TEARDOWN_CMD` | **teardown** — stop and remove the preview instance | synchronously **after the agent exits, before the trace/verdict ship**; deferred as the fallback on every other post-provision return (#4308) |
+| `FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD` / `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` | **provision** — build and serve the merge candidate | once, before the identity gate |
+| `FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_TEARDOWN_CMD` / `FISHHAWK_ACCEPTANCE_PREVIEW_TEARDOWN_CMD` | **teardown** — stop and remove the preview instance | synchronously **after the agent exits, before the trace/verdict ship**; deferred as the fallback on every other post-provision return (#4308) |
 
-Once the agent has spawned, the runner runs the teardown hook **synchronously as soon as the agent exits** — after every self-retry, and **before the first terminal egress** (the trace upload, the transcript and the verdict ship) — and logs `acceptance_preview_released` with its `outcome` ([#4308](https://github.com/kuhlman-labs/fishhawk/issues/4308)). Any terminal egress can settle the stage, which frees the shared local-acceptance concurrency slot; the next queued acceptance's `scripts/dev preview` must find the shared fixed preview worktree already removed, not mid-removal (`go: cannot load module backend listed in go.work` was the symptom). The hook is also deferred the moment it is configured, so it still runs on every pre-spawn failure that occurs after provisioning began (readiness timeout, stale/unreachable target, any gate failure) **and** on a stage cancelled or killed mid-validation (the SIGTERM chain from the MCP verb); it is idempotent, so on the spawn path the defer is a no-op. It is best-effort: a non-zero teardown exit logs `acceptance_preview_teardown_failed` and never changes the stage outcome.
+Which variable of each pair applies is decided by the stage's declaration (§ Named provisioners); everything below holds for both.
 
-The teardown is **detached from the runner's cancellation** and **bounded by `FISHHAWK_ACCEPTANCE_PREVIEW_TIMEOUT_SECS`** ([#3394](https://github.com/kuhlman-labs/fishhawk/issues/3394)). The deferred closure runs *after* a cancelled stage's context is already done, and `exec.CommandContext` refuses to start a process on a done context — so a teardown bound to the runner context was refused before it forked and the preview leaked on exactly the cancel path. It now runs under `context.WithoutCancel` re-wrapped in the provision timeout, so it outlives the cancellation that triggered it without being able to stall runner exit indefinitely. Because the teardown now gates the verdict ship, it is **hard-bounded** (#4308): the hook runs in its own process group, SIGKILLed as a group at the timeout, and a 5s `WaitDelay` closes the output pipe a backgrounded grandchild still holds — so the worst case is the timeout plus 5s, never "until that grandchild exits" (a hook that exits but leaves such a holder is reported `failed`). The residual is a `SIGKILL` of the runner process itself, which no defer survives; the next `scripts/dev preview` reclaims the port (below).
+Once the agent has spawned, the runner runs the teardown hook **synchronously as soon as the agent exits** — after every self-retry, and **before the first terminal egress** (the trace upload, the transcript and the verdict ship) — and logs `acceptance_preview_released` with its `outcome` ([#4308](https://github.com/kuhlman-labs/fishhawk/issues/4308)). Any terminal egress can settle the stage, which frees the shared local-acceptance concurrency slot; the next queued acceptance's provision hook must find the shared fixed preview worktree (this repository's `scripts/dev preview` uses one) already removed, not mid-removal (`go: cannot load module backend listed in go.work` was the symptom). The hook is also deferred the moment it is configured, so it still runs on every pre-spawn failure that occurs after provisioning began (readiness timeout, stale/unreachable target, any gate failure) **and** on a stage cancelled or killed mid-validation (the SIGTERM chain from the MCP verb); it is idempotent, so on the spawn path the defer is a no-op. It is best-effort: a non-zero teardown exit logs `acceptance_preview_teardown_failed` and never changes the stage outcome.
 
-### `auto_preview`: the loop-side entry point to the same contract (E68.43 / [#3321](https://github.com/kuhlman-labs/fishhawk/issues/3321))
+The teardown is **detached from the runner's cancellation** and **bounded by the provision timeout** (`_TIMEOUT_SECS`) ([#3394](https://github.com/kuhlman-labs/fishhawk/issues/3394)). The deferred closure runs *after* a cancelled stage's context is already done, and `exec.CommandContext` refuses to start a process on a done context — so a teardown bound to the runner context was refused before it forked and the preview leaked on exactly the cancel path. It now runs under `context.WithoutCancel` re-wrapped in the provision timeout, so it outlives the cancellation that triggered it without being able to stall runner exit indefinitely. Because the teardown now gates the verdict ship, it is **hard-bounded** (#4308): the hook runs in its own process group, SIGKILLed as a group at the timeout, and a 5s `WaitDelay` closes the output pipe a backgrounded grandchild still holds — so the worst case is the timeout plus 5s, never "until that grandchild exits" (a hook that exits but leaves such a holder is reported `failed`). The residual is a `SIGKILL` of the runner process itself, which no defer survives; it is covered only when the provision hook reclaims its slot on the next provision (this repository's `scripts/dev preview` does, below).
 
-Neither variable need be exported by hand. `fishhawk_dispatch_stage(stage:"acceptance", auto_preview:true)` sets **both** `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` and `FISHHAWK_ACCEPTANCE_PREVIEW_TEARDOWN_CMD` **on the spawned runner's environment** for that dispatch ([#3394](https://github.com/kuhlman-labs/fishhawk/issues/3394)), so the runner provisions the target and tears it down through exactly the pipeline this document specifies — nothing about the hook contract, the injected variables, the timeouts, the readiness contract or the exit-code semantics changes. It is one call instead of the provision-then-re-dispatch dance.
+### `auto_preview`: the loop-side entry point to the same contract (E68.43 / [#3321](https://github.com/kuhlman-labs/fishhawk/issues/3321), #4659)
 
-Three properties worth stating explicitly:
+`fishhawk_dispatch_stage(stage:"acceptance", auto_preview:true)` injects **nothing**: there is no built-in default command. The spawned runner inherits the dispatch host's environment and resolves its provisioning exactly as § Named provisioners describes. The verb resolves the same facts first, in this order:
 
-- **The operator's value always wins, for either variable.** An exported `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` or `FISHHAWK_ACCEPTANCE_PREVIEW_TEARDOWN_CMD` is already in the verb's `os.Environ()`, so `auto_preview` appends nothing for it and the runner receives that value unchanged.
-- **The built-in defaults are `scripts/dev preview` and its counterpart `scripts/dev preview-down`**, which are **fishhawk's own dogfood defaults** and are meaningless in a non-fishhawk checkout. A non-fishhawk stack must set `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` — which, per the point above, overrides the default everywhere it is used or rendered. Without it, an `auto_preview` dispatch in such a repo results in the ordinary category-C `acceptance_preview_provision_failed` with a bounded output tail.
-- **The default teardown is injected only alongside the default provision.** The teardown resolver keys on the provision's *source*, not on the `auto_preview` flag: an operator-set `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` with no teardown set gets **no** `scripts/dev preview-down` injected, because that command only knows how to take down what `scripts/dev preview` stood up — pairing it with a foreign provision hook would tear down the wrong thing. Such an operator keeps ownership of their own teardown and the runner still emits the advisory `acceptance_preview_teardown_missing` when none is configured. Before #3394 `auto_preview` injected only the provision hook, so every auto_preview dispatch drew that warning and leaked the preview `fishhawkd` on the target port; the leak then blocked the next run's provision.
+1. **Declared provisioner.** A registered name proceeds without a probe (the runner provisions). An unregistered name refuses `needs_target` with code `acceptance_provisioner_unregistered`, naming the missing variable, whatever `auto_preview` says, because the runner would fail on the same fact.
+2. **Legacy variable.** With no declaration, a set `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` on the dispatch host proceeds as source `legacy_env`.
+3. **Otherwise `preview_unconfigured`.** Under `auto_preview`, an undeclared stage with no legacy variable refuses `needs_target` with code `preview_unconfigured` and no probe. The remediation names the `target.provisioner` declaration and the `FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD` registration, or bringing the target up by your own means and re-dispatching without `auto_preview`.
 
-The same default command is rendered — as a **`run_preview`** action naming `scripts/dev preview <expected head sha>` — on the `needs_target` dispatch refusal and in `next_actions` immediately before a suggested acceptance dispatch, so the bring-up is visible whether or not `auto_preview` is used. Details: `backend/internal/mcpserver/README.md`.
+`none` makes `auto_preview` inert: the verb probes the target only. Any refusal's **`run_preview`** action (on the `needs_target` refusal and in `next_actions` before a suggested acceptance dispatch) names the provisioning source and the registry variable, never a command. Details: `backend/internal/mcpserver/README.md`.
+
+**Migration note (#4659).** Before #4659, `auto_preview` injected this repository's `scripts/dev preview` / `scripts/dev preview-down` into every repository. Now:
+
+- **Your stack provisions its own preview.** Declare `target: {provisioner: <name>}` on the acceptance stage and register `FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD` (and `_TEARDOWN_CMD`) on the dispatch host. The host dispatcher runs under its own environment, so the registration must reach that process too. In this repository `scripts/dev` registers `dev_preview` and defaults the legacy pair there when unset; the interactive MCP process's environment is separate and needs the same two registrations (`claude mcp add ... -e`, then `/mcp`) before the declaration merges.
+- **Your target is externally managed** (a fixed staging deployment, a preview your CI deploys). Declare `target: {provisioner: none}`: nothing is provisioned and the identity gate still runs.
+- **The host dispatcher keeps refusing an undeclared stage.** Auto-drive's host dispatcher always resolves as `auto_preview`, so an undeclared acceptance stage with no legacy variable on its host is refused `preview_unconfigured` on every tick. Declaring a provisioner (or `none`) is the fix; the legacy `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` on the host is the transitional one.
 
 ### Injected environment
 
@@ -46,12 +88,12 @@ The hook runs under the credential-stripped `sanitizedGateEnv` allow-list (ADR-0
 
 ## Timeouts
 
-| Env var | Default | Governs |
+| Env var (named / legacy) | Default | Governs |
 |---|---|---|
-| `FISHHAWK_ACCEPTANCE_PREVIEW_TIMEOUT_SECS` | 300 | per-command budget for **both** the provision and teardown hooks (the provision command typically includes a build) |
-| `FISHHAWK_ACCEPTANCE_PREVIEW_READY_TIMEOUT_SECS` | 60 | post-provision readiness-poll budget |
+| `FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_TIMEOUT_SECS` / `FISHHAWK_ACCEPTANCE_PREVIEW_TIMEOUT_SECS` | 300 | per-command budget for **both** the provision and teardown hooks (the provision command typically includes a build) |
+| `FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_READY_TIMEOUT_SECS` / `FISHHAWK_ACCEPTANCE_PREVIEW_READY_TIMEOUT_SECS` | 60 | post-provision readiness-poll budget |
 
-Each accepts a positive integer number of seconds; an unset, unparsable, or non-positive value falls back to the default.
+Each accepts a positive integer number of seconds; an unset, unparsable, or non-positive value falls back to the default. A declared provisioner reads only its own pair; the legacy pair applies only to an undeclared stage.
 
 ## Readiness contract
 
@@ -77,8 +119,10 @@ Without a provision command the gate is single-shot against a fixed instance: on
 | provision succeeds, target unverifiable | warn `acceptance_target_unverified`, agent spawns |
 | stage cancelled after provision (SIGTERM chain, mid-validation) | runner exits `130` with `runner_cancelled`; **teardown runs** — it is detached from the runner's cancellation and bounded by the provision timeout (#3394) |
 | declared target, backend sent NO expected head SHA | stage fails pre-spawn, category C, reason `acceptance_expected_head_unresolved`; **no provision command runs** and no teardown is returned |
+| declared `target.provisioner` not registered on the runner host (or not a valid name) | stage fails pre-spawn, category C, reason `acceptance_provisioner_unregistered` (the detail names the missing variable); **no hook runs**, the legacy pair is not a fallback |
+| declared `none` | no hook runs; the identity gate probes the fixed target (verified / stale / unreachable / unverifiable as above) |
 | teardown exits non-zero | logged `acceptance_preview_teardown_failed`; **stage outcome unchanged** |
-| teardown wedged (never exits, or leaves a pipe-holding child) | process group SIGKILLed at `FISHHAWK_ACCEPTANCE_PREVIEW_TIMEOUT_SECS` / output pipe closed after 5s; `acceptance_preview_released` carries `outcome:"timed_out"` / `"failed"`; the trace and verdict still ship; **stage outcome unchanged** (#4308) |
+| teardown wedged (never exits, or leaves a pipe-holding child) | process group SIGKILLed at the provision timeout (`_TIMEOUT_SECS`) / output pipe closed after 5s; `acceptance_preview_released` carries `outcome:"timed_out"` / `"failed"`; the trace and verdict still ship; **stage outcome unchanged** (#4308) |
 
 A category-C failure is a pre-spawn infrastructure failure: the acceptance agent never runs, and no verdict ships.
 
@@ -86,10 +130,10 @@ A category-C failure is a pre-spawn infrastructure failure: the acceptance agent
 
 Two controls already hold, so a preview that outlived its run (a `SIGKILL`ed runner, or a pre-#3394 `auto_preview` dispatch) can never silently become the next run's validated target:
 
-- **`scripts/dev preview` reclaims the port before provisioning.** It runs the same `_down_port_fallback` reclaim `scripts/dev down` uses ([#1675](https://github.com/kuhlman-labs/fishhawk/issues/1675)): a stale `fishhawkd`-named listener on the preview port is `TERM`→`KILL`ed and provisioning proceeds; a **foreign** holder fails loud — `preview port <port> already has a foreign listener — run 'scripts/dev preview-down', or kill the pid, then retry` — and is never killed.
+- **This repository's `scripts/dev preview` reclaims the port before provisioning.** It runs the same `_down_port_fallback` reclaim `scripts/dev down` uses ([#1675](https://github.com/kuhlman-labs/fishhawk/issues/1675)): a stale `fishhawkd`-named listener on the preview port is `TERM`→`KILL`ed and provisioning proceeds; a **foreign** holder fails loud — `preview port <port> already has a foreign listener — run 'scripts/dev preview-down', or kill the pid, then retry` — and is never killed.
 - **The identity gate fails closed on a SHA mismatch.** A squatter serving a different `git_sha` (or a `-dirty` one) is classified `stale` and the stage fails pre-spawn, category C, `acceptance_target_stale` (`TestAcceptanceTargetGate_Stale`), never validated.
 
-Both are on the `scripts/dev` / runner-gate side; there is no separate reclaim step in the verb.
+The first is a property of this repository's registered hook (a custom provision command should reclaim its own slot the same way); the second is the runner gate's. There is no separate reclaim step in the verb.
 
 ### Shared-slot lock (#4308)
 
@@ -101,6 +145,9 @@ The runner logs these JSON events (one per line) to its log sink:
 
 | Event | Meaning |
 |---|---|
+| `acceptance_provisioner_resolved` | the gate resolved its provisioning (past the no-hosts and no-expectation skips, before any hook); carries `provisioner` (the declared name, `none`, or empty) and `source` (`spec` \| `legacy_env` \| `none` \| `unconfigured`), **never a command** |
+| `acceptance_provisioner_legacy_ignored` | a declared name or `none` shadowed a set legacy `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` / `_TEARDOWN_CMD`; carries the variable **names** in `variables`, never their values |
+| `acceptance_provisioner_unregistered` | the declared provisioner has no registered `_CMD` on this runner host, or is not a valid name (pre-spawn category-C fail, before any hook); the detail names the missing variable |
 | `acceptance_preview_provisioned` | provision command succeeded; carries `expected_sha` |
 | `acceptance_target_verified` | target serves the expected build; carries the observed `git_sha` |
 | `acceptance_target_unverified` | target reachable but identity not comparable (proceeds); carries a `reason` |
@@ -110,7 +157,7 @@ The runner logs these JSON events (one per line) to its log sink:
 | `acceptance_expected_head_unresolved` | a target is declared but the backend resolved no merge-candidate head, so identity cannot be verified against anything (pre-spawn category-C fail, before provisioning) |
 | `acceptance_preview_released` | the post-agent synchronous teardown finished, before the first terminal egress (#4308); carries `stage_id` and `outcome` (`ok` \| `failed` \| `timed_out`). A runner-log line, not an audit category |
 | `acceptance_preview_teardown_failed` | teardown hook non-zero exit (advisory; outcome unchanged) |
-| `acceptance_preview_teardown_missing` | **advisory**: a provision command is configured but no teardown command is — the provisioned instance will not be torn down |
+| `acceptance_preview_teardown_missing` | **advisory**: a provision command is configured but no teardown command is — the provisioned instance will not be torn down; the reason names the source's own teardown variable (`FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_TEARDOWN_CMD` or `FISHHAWK_ACCEPTANCE_PREVIEW_TEARDOWN_CMD`) |
 | `acceptance_tree_provisioned` | the merge-candidate checkout was created; carries `path` + `head_sha` (see below) |
 | `acceptance_tree_skipped` | merge-candidate checkout skipped — empty expectation, no dispatch dir, or a non-git dispatch dir (warn-and-proceed) |
 | `acceptance_tree_stale_swept` | a leftover checkout dir from a crashed prior run was removed before provisioning (the keyed path is then deregistered before every add, whether or not a dir was there, so a registration whose dir is gone cannot block the add) |
@@ -123,7 +170,7 @@ The runner logs these JSON events (one per line) to its log sink:
 
 ## No-acceptance-stage path
 
-These hooks are invoked **only** by the acceptance stage's pre-spawn gate. A `.fishhawk/workflows.yaml` that declares no acceptance stage never reaches the gate, so `FISHHAWK_ACCEPTANCE_PREVIEW_*` env — set or unset — is inert: no provision, no teardown, no dangling preview instance, no gate events. Setting these variables in an environment that also runs non-acceptance stages (plan, implement, review) is harmless; those stages structurally skip the gate.
+These hooks are invoked **only** by the acceptance stage's pre-spawn gate. A `.fishhawk/workflows.yaml` that declares no acceptance stage never reaches the gate, so `FISHHAWK_ACCEPTANCE_PREVIEW_*` and `FISHHAWK_ACCEPTANCE_PROVISIONER_*` env — set or unset — is inert: no provision, no teardown, no dangling preview instance, no gate events. Setting these variables in an environment that also runs non-acceptance stages (plan, implement, review) is harmless; those stages structurally skip the gate.
 
 ## Merge-candidate tree for repository-content criteria
 
@@ -220,7 +267,7 @@ The provisioned preview runs untrusted merge-candidate code. When the preview sh
 - Give the preview a database role that owns **only** a throwaway `<db>_preview` database and is denied `CONNECT` to your real database.
 - Reserve the admin credential for the privileged provisioning step; never hand it to the branch binary.
 
-The dogfood `scripts/dev preview` implements exactly this (a normalized non-superuser `fishhawk_preview` role, E31.19 / #1577); mirror the posture in a custom provision command.
+This repository's registered `scripts/dev preview` implements exactly this (a normalized non-superuser `fishhawk_preview` role, E31.19 / #1577); mirror the posture in a custom provision command.
 
 **The agent cannot signal the preview (macOS, #4855).** The acceptance agent runs under the runner's Seatbelt profile, which carries signal confinement: no process in its tree can signal a process outside its own sandbox instance, so a `kill`, `pkill` or `killall` aimed at the preview, the host `fishhawkd` or another stage's processes fails `EPERM` (the #4855 incident: a `pkill` by name from the agent's shell stopped the host `fishhawkd` and the stage's own preview mid-stage). Processes the agent itself started stay killable. Tearing the preview down stays the runner's job, through the teardown hook above. Linux has no equivalent; there the agent can still signal any same-user process. Contract, empirical matrix and residuals: `runner/internal/netsandbox/README.md` § "Signal confinement".
 
@@ -228,15 +275,17 @@ The dogfood `scripts/dev preview` implements exactly this (a normalized non-supe
 
 A self-contained provision/teardown pair using Docker Compose. It builds and serves the merge candidate at `FISHHAWK_PREVIEW_SHA` and exposes `/healthz` with a matching `git_sha`.
 
-Wire the hooks (runner-process env):
+Declare the provisioner on the acceptance stage (`target: {provisioner: compose_preview}`) and register the hooks in the runner-process env:
 
 ```sh
-export FISHHAWK_ACCEPTANCE_PREVIEW_CMD="docker compose -p fishhawk-preview up -d --build"
-export FISHHAWK_ACCEPTANCE_PREVIEW_TEARDOWN_CMD="docker compose -p fishhawk-preview down -v"
+export FISHHAWK_ACCEPTANCE_PROVISIONER_COMPOSE_PREVIEW_CMD="docker compose -p fishhawk-preview up -d --build"
+export FISHHAWK_ACCEPTANCE_PROVISIONER_COMPOSE_PREVIEW_TEARDOWN_CMD="docker compose -p fishhawk-preview down -v"
 # optional: widen the budgets if the image build is slow
-export FISHHAWK_ACCEPTANCE_PREVIEW_TIMEOUT_SECS=600
-export FISHHAWK_ACCEPTANCE_PREVIEW_READY_TIMEOUT_SECS=120
+export FISHHAWK_ACCEPTANCE_PROVISIONER_COMPOSE_PREVIEW_TIMEOUT_SECS=600
+export FISHHAWK_ACCEPTANCE_PROVISIONER_COMPOSE_PREVIEW_READY_TIMEOUT_SECS=120
 ```
+
+An undeclared stage can use the same commands through the legacy `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` / `_TEARDOWN_CMD` / `_TIMEOUT_SECS` / `_READY_TIMEOUT_SECS` instead.
 
 `docker-compose.yml` — the build consumes `FISHHAWK_PREVIEW_SHA` (injected by the runner) as a build arg, and the served `/healthz` echoes it back as `git_sha`:
 

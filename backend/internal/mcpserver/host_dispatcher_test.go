@@ -1107,12 +1107,91 @@ func TestHostDispatcher_AcceptanceAutoPreview(t *testing.T) {
 	if o := h.eval(t, r); !o.Spawned || o.StageType != "acceptance" {
 		t.Fatalf("acceptance = %+v; want spawned", o)
 	}
-	env := strings.Join(h.spawner.spawns[0].Env, "\n")
-	if !strings.Contains(env, acceptancePreviewCmdEnv+"=") || !strings.Contains(env, acceptancePreviewTeardownCmdEnv+"=") {
-		t.Fatalf("acceptance env lacks the auto-preview pair:\n%s", env)
+	// #4659: nothing is injected; the harness environ carries no preview entry.
+	for _, kv := range h.spawner.spawns[0].Env {
+		if strings.HasPrefix(kv, "FISHHAWK_ACCEPTANCE_PREVIEW_") {
+			t.Fatalf("acceptance env carries an injected %q", kv)
+		}
 	}
 	if h.b.count(func(q hdRequest) bool { return strings.HasSuffix(q.Path, "/acceptance-admission") }) != 1 {
 		t.Fatal("acceptance admission was not consulted")
+	}
+}
+
+// acceptanceNeedsTargetRun is acceptanceRun with a needs_target admission
+// whose target is a REACHABLE in-test /healthz serving servedSHA, and the
+// acceptance row declaring provisioner.
+func acceptanceNeedsTargetRun(t *testing.T, h *hdHarness, servedSHA, provisioner string) *hdRun {
+	t.Helper()
+	orig := acceptanceQuickProbeAttempts
+	acceptanceQuickProbeAttempts = 1
+	t.Cleanup(func() { acceptanceQuickProbeAttempts = orig })
+	target := healthzServer(t, http.StatusOK, `{"git_sha":"`+servedSHA+`"}`)
+	h.b.admission = `{"short_circuited":false,"needs_target":true,"target_hosts":["` + hostOf(target.URL) + `"],"expected_head_sha":"` + probeExpectedSHA + `"}`
+	r := acceptanceRun(h)
+	r.Stages[3].AcceptanceProvisioner = provisioner
+	return r
+}
+
+// TestHostDispatcher_AcceptancePreviewUnconfigured (#4659): an undeclared
+// acceptance stage with no legacy variable refuses preview_unconfigured with
+// no marker and no spawn. The target serves the EXPECTED sha, so without the
+// control the probe verifies and the stage spawns.
+func TestHostDispatcher_AcceptancePreviewUnconfigured(t *testing.T) {
+	h := newHDHarness(t)
+	r := acceptanceNeedsTargetRun(t, h, probeExpectedSHA, "")
+	if o := h.eval(t, r); o.Spawned || o.Refusal != hdRefusePreviewUnconfigured {
+		t.Fatalf("undeclared acceptance = %+v; want %s", o, hdRefusePreviewUnconfigured)
+	}
+	if h.b.count(isMarkerReq) != 0 || h.spawner.n() != 0 {
+		t.Fatalf("markers=%d spawns=%d; want 0 and 0", h.b.count(isMarkerReq), h.spawner.n())
+	}
+}
+
+// TestHostDispatcher_AcceptanceProvisionerUnregistered: a declared provisioner
+// whose _CMD variable is unset in the dispatcher's environment refuses
+// acceptance_provisioner_unregistered with no marker and no spawn.
+func TestHostDispatcher_AcceptanceProvisionerUnregistered(t *testing.T) {
+	h := newHDHarness(t)
+	r := acceptanceNeedsTargetRun(t, h, probeExpectedSHA, "dev_preview")
+	if o := h.eval(t, r); o.Spawned || o.Refusal != hdRefuseProvisionerUnregistered {
+		t.Fatalf("unregistered provisioner = %+v; want %s", o, hdRefuseProvisionerUnregistered)
+	}
+	if h.b.count(isMarkerReq) != 0 || h.spawner.n() != 0 {
+		t.Fatalf("markers=%d spawns=%d; want 0 and 0", h.b.count(isMarkerReq), h.spawner.n())
+	}
+}
+
+// TestHostDispatcher_AcceptanceDeclaredProvisioner: a declared, registered
+// provisioner spawns against a STALE target (the runner provisions), and the
+// spawn env carries no injected preview pair.
+func TestHostDispatcher_AcceptanceDeclaredProvisioner(t *testing.T) {
+	h := newHDHarness(t)
+	h.d.r.getenv = func(k string) string {
+		if k == "FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD" {
+			return "SENTINEL-up"
+		}
+		return ""
+	}
+	r := acceptanceNeedsTargetRun(t, h, "9f2c1ab", "dev_preview")
+	if o := h.eval(t, r); !o.Spawned {
+		t.Fatalf("declared provisioner = %+v; want spawned", o)
+	}
+	for _, kv := range h.spawner.spawns[0].Env {
+		if strings.HasPrefix(kv, "FISHHAWK_ACCEPTANCE_PREVIEW_") {
+			t.Fatalf("acceptance env carries an injected %q", kv)
+		}
+	}
+}
+
+// TestHostDispatcher_AcceptanceStaleKeepsNeedsTargetCode: a `none`
+// declaration against a stale target keeps the uncoded
+// acceptance_needs_target refusal.
+func TestHostDispatcher_AcceptanceStaleKeepsNeedsTargetCode(t *testing.T) {
+	h := newHDHarness(t)
+	r := acceptanceNeedsTargetRun(t, h, "9f2c1ab", "none")
+	if o := h.eval(t, r); o.Spawned || o.Refusal != hdRefuseAcceptanceNeedsTarget {
+		t.Fatalf("stale none = %+v; want %s", o, hdRefuseAcceptanceNeedsTarget)
 	}
 }
 
@@ -1558,9 +1637,8 @@ func TestHostDispatcher_FeatureChangeAcceptanceSpawns(t *testing.T) {
 			if !o.Spawned || o.StageType != "acceptance" || o.StageID != r.Stages[2].ID {
 				t.Fatalf("eval = %+v; want the acceptance stage spawned", o)
 			}
-			env := strings.Join(h.spawner.spawns[0].Env, "\n")
-			if !strings.Contains(env, acceptancePreviewCmdEnv+"=") || !strings.Contains(env, acceptancePreviewTeardownCmdEnv+"=") {
-				t.Fatalf("acceptance env lacks the auto-preview pair:\n%s", env)
+			if env := strings.Join(h.spawner.spawns[0].Env, "\n"); strings.Contains(env, "FISHHAWK_ACCEPTANCE_PREVIEW_") {
+				t.Fatalf("acceptance env carries an injected preview entry (#4659):\n%s", env)
 			}
 			if h.gate.admits != 1 {
 				t.Fatalf("gate admits = %d; want 1", h.gate.admits)

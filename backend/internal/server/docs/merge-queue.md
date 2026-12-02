@@ -1817,6 +1817,106 @@ contract (columns, CAS keys, `GateWait`, budget): `backend/internal/mergequeue/R
   `gateview_test.go` pin `merge_intent` (and `runs_get_test.go` the yield
   fields and note) on the run read and the gate view.
 
+### Head-of-line wire projections (`merge_candidate_pass.go`, [#5683](https://github.com/kuhlman-labs/fishhawk/issues/5683))
+
+Three read-time projections; nothing is written and the stored phase is never
+rewritten. Helpers carry the `headOfLineWire` prefix.
+
+- **Derived phase.** On a LIVE entry whose recorded phase is `verifying`,
+  `headOfLineWirePhaseFor` reads the run's NEWEST implement stage (the stage
+  the watch composer's `passStage` picks) and, when it is pending or
+  `awaiting_host_dispatch`, its `Concurrency.StatusForStages` row, then calls
+  the watch overlay's own pure `watchQueuePhase`:
+
+  | Pass stage | `phase` | Added fields |
+  |---|---|---|
+  | dispatched, running | `verifying` | `verify_stage_id` |
+  | pending / `awaiting_host_dispatch` with a counting slot row (`watchSlotCounts`) | `verify_queued` | `verify_stage_id`, `verify_queue_group`, `verify_queue_status`, `verify_queue_position` |
+  | pending / `awaiting_host_dispatch`, no counting row (incl. a waiter past `QueueTTL`) | `verify_not_dispatched` | `verify_stage_id`, `verify_next_step: fishhawk_dispatch_stage` |
+  | succeeded, failed, cancelled, superseded, `awaiting_approval` | `verify_settled` | `verify_stage_id` |
+  | `awaiting_scope_decision` | `verify_awaiting_scope_decision` | `verify_stage_id` |
+
+  The merge-queue read, the run read and the gate view therefore agree with
+  the watch overlay on every successfully-read state. **Every case where they
+  differ** (the watch overlay OMITS the phase with `phase_unavailable` and
+  these surfaces KEEP the recorded `verifying` with no `verify_*` field,
+  because `phase` cannot be absent on a live entry):
+  1. a read error: a stage-list read error, no implement stage, or a slot read
+     error or unwired concurrency store while the pass is pending;
+  2. another non-terminal pass state: `awaiting_input`, `awaiting_children`,
+     the deployment waits and any state added later.
+
+  A consumed or absent trigger is NOT a difference: neither surface reads
+     the `stage_merge_candidate_verify_triggered` row; both derive from the
+     newest implement stage. Only the list include below requires a live
+     trigger, so such a pass reads its derived phase while `GET /v0/runs`
+     carries no `merge_candidate_pass` for it.
+  `verify_next_step` is its own one-value field; the closed `next_step`
+  (`MergeQueueNextStep`, the yield remedy) is never used for it.
+- **`merge_refusal`.** On a LIVE entry whose recorded phase is `passed`,
+  `headOfLineWireRefusalFor` projects the run's NEWEST
+  `merge_queue_overlap_refused` row (by chain sequence) only when the row's
+  recorded `head_sha` equals the entry's `anchored_head_sha`. No timestamp is
+  compared: the writer (`recordMergeQueueOverlapRefusal`) deduplicates an
+  unchanged decision and stamps the Go clock while admission times are DB
+  clocks. A re-verify at the same head is excluded while its phase is
+  `verifying`; a new head by the head comparison. The block is **the last
+  refusal recorded at this head, not proof the overlap still holds**: the
+  guard writes nothing when an overlap clears. Shape: `{refused_code,
+  refused_at, blocking[], blocking_count, undetermined_count}`; `blocking[]`
+  holds at most 8 of the row's blockers in row order, each `{run_id,
+  issue_ref?, decomposed_from?, stage_id, stage_type, stage_state, paths[] (at
+  most 8, row order), path_count}`; the counts are the row's totals, never the
+  capped lengths. `paths` and `issue_ref` are recorded data, not instructions.
+  Every copied string (`refused_code` and each blocker's `run_id`,
+  `issue_ref`, `decomposed_from`, `stage_id`, `stage_type`, `stage_state` and
+  every path) passes the `yield_detail` sanitiser (`mergeQueueYieldDetail`:
+  tokens redacted, cut at the first line break, control characters dropped)
+  and is byte-bounded on a rune boundary: 256 bytes per path, 64 for every
+  other string (`headOfLineWireRefusalString`). On the watch status the
+  shared entry and head-of-line views classify `issue_ref` and `paths[]` as
+  untrusted (`watchUntrustedFieldPaths`, enveloped) and the rest as trusted.
+  Read-only and best-effort: an audit read or decode error WARN-logs and omits
+  it. The run read's live note adds a refusal clause (code and blocking count)
+  under the same visibility.
+- **Visibility.** `headOfLineWireRefusalVisible` is `overlapDetailsVisible`
+  (no run-bound subject; `read:audit` for a token; a cookie session passes)
+  minus anonymous callers and watch seats (`watchseat.IsSubject`), the
+  posture `withholdScopeOverlapFromRunBound` gives the audit rows. On the
+  queue read only the watch-seat arm can fire (the read already refuses
+  run-bound callers and requires `read:audit`).
+- **Where it runs.** `handleGetMergeQueue` applies
+  `headOfLineWireOverlayBase` AFTER `mergeQueueBaseViewFor` (entries and the
+  head of line, matched by entry id); the run read and the gate view use
+  `mergeCandidateQueuePayloadForCaller`. `mergeQueueBaseViewFor` and
+  `mergeQueueHeadOfLineFor` are untouched, so the watch composer keeps the
+  recorded phase as `stored_phase` and none of these fields.
+- **List include.** `GET /v0/runs?include=merge_candidate_pass` (repeated or
+  comma-separated; any other value `400 validation_failed`, which was ignored
+  before) attaches `merge_candidate_pass {stage_id, trigger_sequence,
+  live_head}` to each RUNNING row whose implement stage is pending or
+  `awaiting_host_dispatch` with a live trigger (`liveMergeCandidateTrigger`,
+  the `isMergeCandidateVerifyPass` predicate); `live_head` is the active entry
+  being live. Anonymous `401 authentication_required`, run-bound
+  `403 run_token_forbidden`; a per-row read error omits that row's block.
+  The include deliberately does NOT require `read:audit` (a recorded
+  decision, #5683 approval condition 5): the host-dispatcher token must read
+  it, and `live_head` and `trigger_sequence` carry no more than the run read
+  already exposes. No new field is gated on `read:audit`.
+- **Tests.** `merge_candidate_pass_test.go`
+  (`TestMergeQueueRead_HeadOfLineWireDerivedPhase`,
+  `TestMergeQueueRead_HeadOfLineWireAgreesWithWatch`,
+  `TestMergeQueueRead_HeadOfLineWireMergeRefusalCapped`,
+  `TestHeadOfLineWireRefusalVisible`, the watch-seat and read-error cases),
+  `merge_queue_read_test.go` `TestMergeQueueRead_HeadOfLineWireMergeRefusal`
+  (the real writer, incl. its dedupe), `runs_get_test.go`
+  `TestGetRun_HeadOfLineWireRefusalVisibility` /
+  `TestGetRun_HeadOfLineWireDerivedPhase` /
+  `TestGateView_HeadOfLineWireMergeRefusalWithheld`, `runs_list_test.go`
+  `TestListRuns_HeadOfLineWireInclude*`, `watch_status_test.go`
+  `TestWatchStatus_HeadOfLineWireStoredPhaseUnprojected`, and
+  `integration/mcp` `TestE2E_MergeQueue_HeadOfLineWireSurvivesEveryHop`.
+
 ### Ejection, re-entry and promote (ADR-093 slice 3)
 
 ADR-093 D4 plus the D2 promote verb (E87.6 / [#4297](https://github.com/kuhlman-labs/fishhawk/issues/4297)). Four parts, one per file.
@@ -2217,7 +2317,7 @@ gate). Store half: `backend/internal/mergequeue/README.md` (`Resumer`,
 | `merging` / `settling`, PR merged at the QUEUE claim's head | `settle_merged` row (`merge_actor_verified:false`, C6b), the deduped `merge_dispatch_settled` `reconciled_merged` (`appendReconciledMergedOnce`) for a `dispatch_failed` claim — a row already on the chain is success, not a hold (#4617) — then the merged tail with `Resume=true` (`merge_queue_merged` only when no row names the entry; a failed dedup read or append holds `resume_unrecorded`). A DECLARED approval gate with no `merge_queue_authorized` row (path `queue`, claim head) holds `authorization_unrecorded` (C6a) |
 | `merging` / `settling`, PR merged, no claim or another path's claim | `settle_pr_merged`, settled merged `pr_merged`, claim untouched. An inline or delegated claim at head `unresolved` counts as another path's claim at the merged head (`mergeDispatchClaimNamesHead`, #4617). Asymmetry: this resume writes NO `reconciled_merged` row and leaves an unresolved `dispatch_failed` non-queue claim unchanged; that claim heals on the next inline `merge_run` (`claimInlineMergeDispatch`'s deduped `reconciled_merged`), whereas merge-on-pass appends the deduped row |
 | PR merged at a head the claim does not name | hold `merged_claim_head_mismatch` |
-| `merging`, PR OPEN and unmerged, QUEUE claim still `dispatched` and crash-left (C2) | ADR-109 Amendment A2 ([#4862](https://github.com/kuhlman-labs/fishhawk/issues/4862)): one `merge_queue_resumed` {`redecide`, `orphaned_claim_open`, next_step `passed`, claim fields} row, then the resume RELEASES the claim through merge-on-pass's own release body (`mergeOnPassReleaseOrphanedClaim`: a strict `merge_dispatch_settled` {`released`, `released_orphaned_claim`} row, then the exact-claim CAS DELETE), then back to `passed` at the epoch, then `redecide`: ordinary merge-on-pass decides with NO claim standing, so the claim never reaches the ADR-112 fold (an unapproved fold waits and yields like any other entry). Failures, each in phase `merging`: the redecide or settled row's append holds `resume_unrecorded` (nothing changed); the DELETE failing holds `orphaned_claim_release_failed` after the row (the claim's state unknown; the next resume re-judges it, releasing again or taking the no-claim arm); the helper's re-judgement unable to re-confirm the age (a clock read failing the second time) holds `merge_dispatch_in_progress` after the redecide row; the phase write failing holds `entry_changed` with the claim already released (the next resume takes the no-claim arm). A failing release writes ONE `redecide` row per pump tick, plus one `released_orphaned_claim` row per tick when the row landed and the DELETE failed |
+| `merging`, PR OPEN and unmerged, QUEUE claim still `dispatched` and crash-left (C2) | ADR-109 Amendment A2 ([#4862](https://github.com/kuhlman-labs/fishhawk/issues/4862)): one `merge_queue_resumed` {`redecide`, `orphaned_claim_open`, next_step `passed`, claim fields} row, then the resume RELEASES the claim through merge-on-pass's own release body (`mergeOnPassReleaseOrphanedClaim`: a strict `merge_dispatch_settled` {`released`, `released_orphaned_claim`} row, then the run's base occupancy marked uncertain (§ "Base occupancy": a mark failure holds `orphaned_claim_release_failed` with the claim standing), then the exact-claim CAS DELETE), then back to `passed` at the epoch, then `redecide`: ordinary merge-on-pass decides with NO claim standing, so the claim never reaches the ADR-112 fold (an unapproved fold waits and yields like any other entry). Failures, each in phase `merging`: the redecide or settled row's append holds `resume_unrecorded` (nothing changed); the DELETE failing holds `orphaned_claim_release_failed` after the row (the claim's state unknown; the next resume re-judges it, releasing again or taking the no-claim arm); the helper's re-judgement unable to re-confirm the age (a clock read failing the second time) holds `merge_dispatch_in_progress` after the redecide row; the phase write failing holds `entry_changed` with the claim already released (the next resume takes the no-claim arm). A failing release writes ONE `redecide` row per pump tick, plus one `released_orphaned_claim` row per tick when the row landed and the DELETE failed |
 | `merging`, PR UNREADABLE (indeterminate), QUEUE claim still `dispatched` and crash-left (C2) | strict `merge_dispatch_settled` {`dispatch_failed`, `orphaned_by_restart`}, then the EXISTING `MarkMergeDispatchFailed(orphaned_by_restart)` (C3), then a hold row {`merge_dispatch_uncertain`, next_step `operator_rearm`, remedy}: confirm on the forge nothing merged, DELETE the `dispatch_failed` claim (mergequeue README operator re-arm); the queue-path re-arm needs NO `fishhawk_merge_run` re-invocation, the next pump re-decides from scratch (C8a). PR closed: the same transition, then `drop_pr_closed` |
 | the same claim younger than the crash-left age | hold `merge_dispatch_in_progress`, nothing written; a later tick re-decides |
 | `settling`, PR open (queue claim `dispatched`) or unreadable | hold `settling_unconfirmed`, no ledger write (an unreadable PR never orphans a settling claim: the step recorded that the forge accepted); depends on the forge converging: once it shows the PR merged, `fishhawk_reconcile_merge` or `fishhawk_record_merge_observation` (or the next pump) settles it; otherwise the forge must converge (C8b) |
@@ -2340,6 +2440,116 @@ gate). Store half: `backend/internal/mergequeue/README.md` (`Resumer`,
 - **Restart blocker.** A merge THIS process has in flight is `merge_in_flight`
   on `GET /v0/restart-blockers`; a merging entry a PRIOR process left is not
   (§ "Restart blockers").
+
+### Base occupancy (ADR-152 D1-D3, [#4832](https://github.com/kuhlman-labs/fishhawk/issues/4832))
+
+`merge_base_occupancy.go` is the server half of ADR-152's base ownership; the
+store half (the `merge_base_occupancies` table, the base-bound claim, the
+admission occupancy gate and the one transactional ending) is
+`backend/internal/mergequeue/README.md` § "Base ownership". Delivery is
+partial: the delegated `may_merge` arm and the orchestrator `auto_merge`
+stage keep their base-less behaviour until #5737.
+
+- **Lifecycle.** Every base-bound claim occupies its base in the claim's own
+  transaction. While the occupancy stands, admission admits nothing on that
+  base except the occupant's own non-yielded held entry, ahead of the line
+  (a train reorder recorded as `promoted` only when another unmarked held
+  entry is actually ahead of it; an entry already first is a plain
+  admission and invalidates no candidate). It is not admitted while another
+  run's entry is live, and a protected position 1 is never displaced: the
+  occupant's entry is placed directly behind it and the base waits. A yielded
+  occupant entry rejoins only through the ADR-112 re-probe clear (ADR-152
+  Amendment A2 item 1). The admission pump logs the
+  base and its occupants when admission answers `Occupied`. An uncertain
+  dispatch (`dispatch_failed`, or an orphan release) marks the occupancy
+  uncertain. An uncertain occupancy never moves and a typed release cannot
+  end it, so the base stays occupied after the run is cancelled or its entry
+  dropped, until the PR is observed merged or closed.
+- **Queue claim (Q1).** Merge-on-pass claims through
+  `mergeQueueDispatchLedger.ClaimMergeDispatchAt` (a `mergeDispatchBaseLedger`
+  capability assertion on `req.Ledger`, at the first claim and at the
+  post-orphan re-claim): path `queue`, the entry's base, `QueueEntry` = the
+  entry's id at its admission epoch. Under the same base lock, the store
+  claims only while that entry is still the base's live entry.
+  `ErrClaimEntryNotLive` holds `entry_changed`, writes nothing and never
+  calls the forge. `ErrOccupancyBaseMismatch` (the run's own UNCERTAIN
+  occupancy stands on another base) holds the distinct, non-transient
+  `occupancy_uncertain` reason naming the occupied base; it repeats each pump
+  until the run's PR is observed merged or closed. A ledger without the
+  capability (test fakes) keeps the legacy base-less claim.
+- **The single ender.** Every ending goes through `endMergeBaseOccupancy`:
+  `context.WithoutCancel` bounded by `mergeDispatchRecordTimeout`, the store's
+  `EndMergeBaseOccupancy` with `recordMergeBaseOccupancyEndedTx` as its
+  in-transaction `Record` (an ended row only when the occupancy was paged
+  overdue). A failure logs at ERROR and the occupancy keeps standing. An
+  ended occupancy pumps its base detached, starting from `pglock.Detach`: a
+  caller inside a merge-intent lock fn (the inline typed release) passes a
+  context carrying the lock's nesting marker, which `WithoutCancel` alone
+  keeps. Callers already inside a pump of
+  the base (merge-on-pass, the self-heal and the sweep) use
+  `endMergeBaseOccupancyInPump`, which skips the detached pump so that a
+  second pump does not race the one that is running.
+- **Endings.** The following paths end an occupancy:
+  - Merge-on-pass, in-lock, `pr_merged`: the merged tail
+    (`mergeOnPassMerged`) and a reconciled merged PR
+    (`mergeOnPassReconcileMerged`).
+  - The PR-resolution webhook, `pr_merged` or `pr_closed`, before the queue
+    hand-off.
+  - The pump self-heal, `pr_merged` or `pr_closed`.
+  - The typed release, `released`, with `onlyIfCertain`: after a successful
+    `ReleaseMergeDispatch` in `settleMergeDispatchClaim`. Only a first
+    dispatch's occupancy ends this way.
+- **Orphan release (Q2).** `mergeOnPassReleaseOrphanedClaim` marks the
+  occupancy uncertain after its strict settled row and BEFORE the release. A
+  mark failure holds `orphaned_claim_release_failed` with the claim standing.
+  It never calls the ender.
+- **Self-heal and crash-left inline sweep (P1, P2).**
+  `healMergeBaseOccupancies` runs at boot (`resumeMergeCandidateQueues`) and
+  on every `PumpMergeCandidateQueues` tick, before the bases are pumped: the
+  sweep FIRST, then the self-heal. It makes at most ONE forge PR read per
+  occupying run per tick, shared between them, and every read is taken
+  inside that run's merge-intent lock (the sweep's or the self-heal's), so a
+  read reused later in the tick was never taken while a handler of that run
+  was mid-dispatch.
+  - The self-heal walks `OccupiedBases`, because an occupied base may have no
+    active entry. For each occupancy it takes the run's merge-intent lock
+    with the same bounded acquire, so an in-flight inline or queue dispatch
+    finishes first, then reads the PR (or reuses the sweep's read). It ends
+    the occupancy on a merged or closed PR and keeps it on an open PR. A PR
+    closed and reopened during a dispatch is judged on what it reads after
+    the dispatch. A lock timeout or a PR read error keeps it and logs a WARN
+    naming the run, repository and base.
+  - The sweep judges ONLY an inline claim still `dispatched` that has a
+    standing occupancy. A claim with no occupancy is never touched: this
+    includes a successfully merged inline claim and every pre-migration
+    shape.
+  - The sweep judges age on the database clock BEFORE the lock
+    (`mergeQueueClaimCrashLeft`). It takes the run's merge-intent lock with a
+    bounded acquire (`mergeBaseSweepLockAcquireBound`), re-reads the claim
+    (it must be the same `dispatched` inline claim), and reads the PR under
+    the lock: this is the tick's first read of that run, which the self-heal
+    then reuses.
+  - A merged or closed PR ends the occupancy (source `crash_sweep`) and
+    records nothing else. Otherwise, only while the listed occupancy still
+    stands unchanged (the webhook ends an occupancy without the lock and
+    leaves the claim `dispatched`; P1 then forbids touching it), the sweep
+    appends the strict `merge_dispatch_settled` {`dispatch_failed`,
+    `orphaned_by_restart`} row FIRST, then `MarkMergeDispatchFailed`, which
+    marks the occupancy uncertain. The residual window between that re-check
+    and the mark is the forge's own: a PR that merges after the read is
+    reconciled like any uncertain dispatch.
+  - A young claim, an unreadable clock, a lock timeout, a PR read error, an
+    ended occupancy or an append failure changes nothing.
+- **Remedy.** The operator re-arms the claim (mergequeue README §
+  "Merge-dispatch ledger") and re-invokes `fishhawk_merge_run`, or merges or
+  closes the PR. An occupancy past the ADR-112 approval wait pages the
+  operator (`stall_watch_merge_base.go`). The page needs
+  `--enable-stall-watch`, which is off by default in fishhawkd.
+- **D3 (level head, depth 1).** The existing admission arm is pinned: an
+  entry that reaches the head still level, with a passed verdict for its
+  exact head, is admitted `passed` with `merge_queue_verified` source
+  `already_passed`. It starts no pass, and merge-on-pass merges it. Above
+  depth 1, ADR-150 D5 governs.
 
 ## Merge overlap guard (`merge_overlap_guard.go`, E83.61 / [#4119](https://github.com/kuhlman-labs/fishhawk/issues/4119))
 

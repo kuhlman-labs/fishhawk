@@ -743,7 +743,8 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 	// (ADR-094 A5, resolveHostLimits). The same resolved limits size every
 	// other host-scoped group of the set (local-verify:<host>,
 	// host:<host>:preview-target, ...; ADR-094 A6, applyHostGroupLimits). A
-	// fresh declared host_implement_limit caps local-implement:<host>
+	// fresh declared host_implement_limit, else fishhawkd's
+	// --default-host-implement-limit (ADR-154 D2), caps local-implement:<host>
 	// (applyHostImplementCeiling), and a request capacity that differs from
 	// the governing one is answered with capacity_warning on the 200 and on
 	// the queued 409.
@@ -755,7 +756,7 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 		capWarning = capacityWarning(body.capacity, limits)
 		var rerr error
 		groups, rerr = s.resolveStageConcurrency(r.Context(), runRow, stage, host, limits)
-		groups = applyHostImplementCeiling(groups, host, limits.implementLimit)
+		groups = applyHostImplementCeiling(groups, host, limits.implementCeiling())
 		grouped = true
 		if rerr != nil {
 			// Unreachable for a validated spec (ADR-094 A1 keys admit no ':'

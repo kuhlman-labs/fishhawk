@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -113,8 +114,9 @@ const adE2EAcceptanceConfiguredAgents = 2
 
 // adE2EAcceptancePlanJSON is the acceptance-leg plan: ONE drivable criterion
 // (no skip_expected), so no acceptance short-circuit settles the stage and the
-// dispatcher must spawn it. No target host is declared, so the target check
-// passes without a probe.
+// dispatcher must spawn it. adE2EAcceptanceSpecYAML declares no target host,
+// so the target check passes without a probe; the provisioning legs add one
+// (adE2EAcceptanceTargetSpecYAML), which turns the admission into needs_target.
 func adE2EAcceptancePlanJSON(t *testing.T) []byte {
 	t.Helper()
 	b, err := json.Marshal(map[string]any{
@@ -307,8 +309,8 @@ func (h *adE2EHarness) requireNoAcceptanceSpawn(when string) {
 	}
 }
 
-// requireAcceptanceSpawned asserts the acceptance spawn, its auto-preview env
-// pair, the cleared refusal entry and the dispatcher's run_auto_driven act.
+// requireAcceptanceSpawned asserts the acceptance spawn, the absence of any
+// injected preview env entry, the cleared refusal entry and the dispatcher's run_auto_driven act.
 func (h *adE2EHarness) requireAcceptanceSpawned(runID, accID uuid.UUID) {
 	h.t.Helper()
 	spawns := h.spawner.recorded()
@@ -319,13 +321,12 @@ func (h *adE2EHarness) requireAcceptanceSpawned(runID, accID uuid.UUID) {
 	if acc.StageID != accID.String() {
 		h.t.Fatalf("acceptance spawn stage = %s, want %s", acc.StageID, accID)
 	}
-	env := strings.Join(acc.Env, "\n")
-	for _, want := range []string{
-		acceptancePreviewCmdEnv + "=" + acceptancePreviewDefaultCmd,
-		acceptancePreviewTeardownCmdEnv + "=" + acceptancePreviewDefaultTeardownCmd,
-	} {
-		if !strings.Contains("\n"+env+"\n", "\n"+want+"\n") {
-			h.t.Fatalf("acceptance spawn env = %v, want %q (the auto-preview pair)", acc.Env, want)
+	// #4659: nothing is injected any more. The dispatcher's environ is
+	// PATH only, so any FISHHAWK_ACCEPTANCE_PREVIEW_* entry would be an
+	// injected built-in default.
+	for _, kv := range acc.Env {
+		if strings.HasPrefix(kv, "FISHHAWK_ACCEPTANCE_PREVIEW_") {
+			h.t.Fatalf("acceptance spawn env carries %q, want no injected preview entry (env %v)", kv, acc.Env)
 		}
 	}
 	if ref, ok := h.dispatcherStatus().RunRefusals[runID.String()]; ok {
@@ -383,7 +384,7 @@ func (h *adE2EHarness) startAcceptanceLeg(started bool) (uuid.UUID, uuid.UUID, u
 // cross-boundary leg: acceptance is held while the implement review round is
 // in flight or expected but unrecorded, the hold reaches status.json and the
 // overlay, and the next tick after the round settles spawns acceptance with
-// the auto-preview pair, with and without an open implement concern.
+// no injected preview env, with and without an open implement concern.
 func TestAutoDriveE2E_AcceptanceDispatchedAfterImplementReview(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -455,5 +456,132 @@ func TestAutoDriveE2E_AcceptanceDispatchedAfterImplementReview(t *testing.T) {
 		h.settleImplementRound(runID, implID, false)
 		h.dispatcherTick()
 		h.requireAcceptanceSpawned(runID, accID)
+	})
+}
+
+// adE2EAcceptanceHeadSHA is the merge-candidate head the provisioning legs
+// seed on the reported-head ledger; adE2EAcceptanceWrongSHA is a build the
+// declared leg's target serves instead.
+const (
+	adE2EAcceptanceHeadSHA  = "abc1234def567890abc1234def567890abc12345"
+	adE2EAcceptanceWrongSHA = "9f2c1ab000000000000000000000000000000000"
+)
+
+// adE2EAcceptanceTargetSpecYAML is adE2EAcceptanceSpecYAML with the acceptance
+// stage declaring an egress target host and, when provisioner is non-empty,
+// `target: {provisioner: <provisioner>}` (#4659 / #3796). With the live
+// criterion of adE2EAcceptancePlanJSON the admission then reports needs_target.
+func adE2EAcceptanceTargetSpecYAML(t *testing.T, host, provisioner string) string {
+	t.Helper()
+	const anchor = "      - id: acceptance\n        type: acceptance\n"
+	if strings.Count(adE2EAcceptanceSpecYAML, anchor) != 1 {
+		t.Fatal("fixture precondition: the acceptance stage anchor is not unique in adE2EAcceptanceSpecYAML")
+	}
+	block := "        egress:\n          target_hosts: [\"" + host + "\"]\n"
+	if provisioner != "" {
+		block += "        target:\n          provisioner: " + provisioner + "\n"
+	}
+	return strings.Replace(adE2EAcceptanceSpecYAML, anchor, anchor+block, 1)
+}
+
+// seedAcceptanceHead appends the reported-head ledger row the admission
+// resolves expected_head_sha from (a PR-open push of adE2EAcceptanceHeadSHA).
+func (h *adE2EHarness) seedAcceptanceHead(runID uuid.UUID) {
+	h.t.Helper()
+	h.appendRunAudit(runID, nil, "pull_request_opened", map[string]any{"head_sha": adE2EAcceptanceHeadSHA})
+}
+
+// requireStageReadProvisioner asserts the REAL server's stage read, under the
+// dispatcher's own token and decoded through the client mirror, carries the
+// acceptance row's declared provisioner (want "" for an undeclared stage).
+func (h *adE2EHarness) requireStageReadProvisioner(runID uuid.UUID, want string) {
+	h.t.Helper()
+	stages, err := h.resolver(h.dispatcherBearer).api.ListRunStages(h.ctx, runID)
+	if err != nil {
+		h.t.Fatalf("list stages (dispatcher token): %v", err)
+	}
+	acc := stageByType(stages, "acceptance")
+	if acc == nil {
+		h.t.Fatal("the stage read has no acceptance row")
+	}
+	if acc.AcceptanceProvisioner != want {
+		h.t.Fatalf("acceptance stage acceptance_provisioner = %q, want %q", acc.AcceptanceProvisioner, want)
+	}
+}
+
+// TestAutoDriveE2E_AcceptanceProvisioning is the #4659 / #3796 cross-boundary
+// pair: spec -> real GET /v0/runs/{id}/stages -> client mirror -> host
+// dispatcher tick -> admission (needs_target from the declared egress host and
+// the seeded reported head) -> provisioning gate -> status.json or spawn.
+//
+//   - undeclared: no target.provisioner and no legacy variable on the
+//     dispatcher refuses preview_unconfigured into status.json run_refusals,
+//     with no probe, act or spawn. The target serves the EXPECTED sha, so were
+//     the refusal absent the probe would verify and acceptance would spawn.
+//   - declared: `target: {provisioner: dev_preview}` registered on the
+//     dispatcher host spawns WITHOUT a probe, inheriting the registry entry
+//     (nothing injected). The target serves a WRONG sha, so were the
+//     declaration lost anywhere on the path the stage would resolve
+//     unconfigured and refuse instead.
+func TestAutoDriveE2E_AcceptanceProvisioning(t *testing.T) {
+	t.Run("undeclared_refuses_preview_unconfigured", func(t *testing.T) {
+		host, hits := countingHealthz(t, adE2EAcceptanceHeadSHA)
+		h := newAdE2EHarness(t, adE2EAcceptanceTargetSpecYAML(t, host, ""))
+		runID, implID, accID := h.startAcceptanceLeg(true)
+		h.requireStageReadProvisioner(runID, "")
+		h.settleImplementRound(runID, implID, false)
+		h.seedAcceptanceHead(runID)
+
+		h.dispatcherTick()
+		h.requireNoAcceptanceSpawn("with no provisioning declared or registered")
+		h.requireRunRefusal(runID, accID, hdRefusePreviewUnconfigured, "with no provisioning declared or registered")
+		if n := atomic.LoadInt64(hits); n != 0 {
+			t.Errorf("target probe requests = %d, want 0 (preview_unconfigured refuses before any probe)", n)
+		}
+		for _, e := range h.auditRows(runID, server.CategoryRunAutoDriven) {
+			var p struct {
+				Stage string `json:"stage"`
+			}
+			if err := json.Unmarshal(e.Payload, &p); err == nil && p.Stage == "acceptance" {
+				t.Errorf("run_auto_driven acceptance act recorded on a preview_unconfigured refusal: %s", e.Payload)
+			}
+		}
+	})
+
+	t.Run("declared_registered_spawns_without_probe", func(t *testing.T) {
+		host, hits := countingHealthz(t, adE2EAcceptanceWrongSHA)
+		h := newAdE2EHarness(t, adE2EAcceptanceTargetSpecYAML(t, host, "dev_preview"))
+		const regVar = "FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD"
+		const regEntry = regVar + "=SENTINEL-provision-up"
+		// The dispatcher host registers the name: its resolver reads the
+		// variable, and the spawned runner inherits it from the same environ.
+		h.loop.core.r.getenv = func(k string) string {
+			if k == regVar {
+				return "SENTINEL-provision-up"
+			}
+			return ""
+		}
+		h.loop.core.environ = func() []string { return []string{"PATH=/usr/bin", regEntry} }
+
+		runID, implID, accID := h.startAcceptanceLeg(true)
+		h.requireStageReadProvisioner(runID, "dev_preview")
+		h.settleImplementRound(runID, implID, false)
+		h.seedAcceptanceHead(runID)
+
+		h.dispatcherTick()
+		h.requireAcceptanceSpawned(runID, accID)
+		acc := h.spawner.recorded()[len(h.spawner.recorded())-1]
+		inherited := false
+		for _, kv := range acc.Env {
+			if kv == regEntry {
+				inherited = true
+			}
+		}
+		if !inherited {
+			t.Errorf("acceptance spawn env = %v, want the inherited %s registry entry", acc.Env, regVar)
+		}
+		if n := atomic.LoadInt64(hits); n != 0 {
+			t.Errorf("target probe requests = %d, want 0 (a registered provisioner proceeds without a probe)", n)
+		}
 	})
 }

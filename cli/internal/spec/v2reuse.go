@@ -404,7 +404,8 @@ func mergeStagesByID(baseStages []any, ownStages []any, newDefaults map[string]a
 // applyDefaults documents: `executor` carries the branch rule, `budget`
 // merges key-wise, and `reviewers` is taken WHOLE from whichever side
 // declared it, deriving first. `gate_container` carries the SOURCE rule
-// (mergeGateContainer).
+// (mergeGateContainer), and `target` (ADR-086 decision 4 / #3796) is taken
+// WHOLE from the deriving side, as `reviewers` is.
 func mergeStage(base, own map[string]any) map[string]any {
 	out := make(map[string]any, len(base)+len(own))
 	for k, v := range base {
@@ -421,9 +422,13 @@ func mergeStage(base, own map[string]any) map[string]any {
 			continue
 		}
 		switch k {
-		case "reviewers":
+		case "reviewers", "target":
 			// Block-level: the deriving side declared it, so it is taken
-			// whole, never blended with the base's block.
+			// whole, never blended with the base's block. `target` (ADR-086
+			// decision 4 / #3796) is whole for the same reason: a provisioner
+			// block is never blended, so a future additive key (ADR-115's
+			// per-stage environment opt-in, #4019) can never pair one side's
+			// provisioner with the other side's opt-in.
 			out[k] = v
 		case "executor":
 			// The DERIVING declaration is the authoritative branch here:

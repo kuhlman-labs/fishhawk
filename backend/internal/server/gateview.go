@@ -164,7 +164,7 @@ type gateViewResponse struct {
 	MergeReadiness *gateViewMergeReadiness `json:"merge_readiness,omitempty"`
 	// MergeCandidateQueue is the run's ACTIVE ADR-092 held-pass queue entry
 	// (E83.85 / #4200) — the same projection GET /v0/runs/{id} carries
-	// (mergeCandidateQueuePayloadFor), so the gate the operator merges from
+	// (mergeCandidateQueuePayloadForCaller), so the gate the operator merges from
 	// shows whether the pass is held (and behind whom) or live. Computed only
 	// by handleGetRunGateView. Omitted (nil) when the queue is unwired or the
 	// run has no active entry; omitted with a merge_candidate_queue
@@ -690,7 +690,7 @@ func (s *Server) gateViewCurrentHead(ctx context.Context, runID uuid.UUID) (stri
 // store read fails, so an unreadable queue is named rather than read as "not
 // queued".
 func (s *Server) gateViewMergeCandidateQueueFor(ctx context.Context, runID uuid.UUID, resp *gateViewResponse) *runMergeCandidateQueuePayload {
-	block, err := s.mergeCandidateQueuePayloadFor(ctx, runID)
+	block, err := s.mergeCandidateQueuePayloadForCaller(ctx, runID, headOfLineWireRefusalVisible(IdentityFrom(ctx)))
 	if err != nil {
 		s.cfg.Logger.Warn("gate view: read merge-candidate queue entry failed; omitting merge_candidate_queue",
 			"run_id", runID.String(), "error", err.Error())

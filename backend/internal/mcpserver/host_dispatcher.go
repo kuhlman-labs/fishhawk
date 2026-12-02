@@ -72,13 +72,19 @@ const (
 	hdRefuseAcceptanceAdmission       = "acceptance_admission_failed"
 	hdRefuseAcceptanceShortCircut     = "acceptance_short_circuited"
 	hdRefuseAcceptanceNeedsTarget     = "acceptance_needs_target"
-	hdRefuseRecordFailed              = "record_act_failed"
-	hdRefuseSlotQueued                = concurrencySlotQueuedCode
-	hdRefuseMemoryPressure            = hostMemoryPressureCode
-	hdRefuseMarkerFailed              = "host_dispatch_failed"
-	hdRefuseMarkerNotTransitioned     = "marker_not_transitioned"
-	hdRefuseSpawnCancelled            = "spawn_refused_run_cancelled"
-	hdRefuseSpawnFailed               = "spawn_failed"
+	// The two provisioning refusals (#4659 / #3796): an acceptance stage with
+	// neither a declared target.provisioner nor the legacy
+	// FISHHAWK_ACCEPTANCE_PREVIEW_CMD, and a declared provisioner whose
+	// registry _CMD variable is unset in the dispatcher's environment.
+	hdRefusePreviewUnconfigured     = acceptancePreviewUnconfiguredCode
+	hdRefuseProvisionerUnregistered = acceptanceProvisionerUnregisteredCode
+	hdRefuseRecordFailed            = "record_act_failed"
+	hdRefuseSlotQueued              = concurrencySlotQueuedCode
+	hdRefuseMemoryPressure          = hostMemoryPressureCode
+	hdRefuseMarkerFailed            = "host_dispatch_failed"
+	hdRefuseMarkerNotTransitioned   = "marker_not_transitioned"
+	hdRefuseSpawnCancelled          = "spawn_refused_run_cancelled"
+	hdRefuseSpawnFailed             = "spawn_failed"
 
 	// The lineage-lock hold (#5485): a live runner still holds the run's
 	// lineage lock, or the probe could not decide (fail closed). Neither is
@@ -921,7 +927,6 @@ func (h *hostDispatcher) evaluate(ctx context.Context, runID uuid.UUID) hostDisp
 
 	// Acceptance admission and target check run after the campaign and pause
 	// checks so a held campaign's acceptance stage is never settled here.
-	var previewEnv []string
 	if disp.Type == "acceptance" {
 		admission, _, admitErr := h.r.maybeShortCircuitAcceptance(ctx, runID, stageUUID)
 		if admitErr != nil {
@@ -930,17 +935,22 @@ func (h *hostDispatcher) evaluate(ctx context.Context, runID uuid.UUID) hostDisp
 		if admission != nil && admission.ShortCircuited {
 			return fail(hdRefuseAcceptanceShortCircut, "the server settled the acceptance stage without a runner")
 		}
-		previewCmd, previewSource := resolveAcceptancePreviewCmd(h.r.getenv, true)
+		// The dispatcher resolves as auto_preview does: an undeclared stage
+		// without the legacy variable refuses preview_unconfigured, a declared
+		// but unregistered provisioner refuses
+		// acceptance_provisioner_unregistered, before the marker. Nothing is
+		// injected: the spawned runner inherits the registry from h.environ().
+		prov := resolveAcceptanceProvisioning(h.r.getenv, disp.AcceptanceProvisioner)
 		if refusal, _ := h.r.checkAcceptanceTarget(ctx, admission, acceptanceTargetOpts{
-			workingDir: run.WorkingDir, previewCmd: previewCmd, previewSource: previewSource,
+			workingDir: run.WorkingDir, provisioning: prov, autoPreview: true,
 		}); refusal != nil {
-			return fail(hdRefuseAcceptanceNeedsTarget, refusal.Detail)
-		}
-		if previewSource == "auto_preview" {
-			previewEnv = append(previewEnv, acceptancePreviewCmdEnv+"="+previewCmd)
-			if teardownCmd, teardownSource := resolveAcceptancePreviewTeardownCmd(h.r.getenv, previewSource); teardownSource == "auto_preview" {
-				previewEnv = append(previewEnv, acceptancePreviewTeardownCmdEnv+"="+teardownCmd)
+			switch refusal.Code {
+			case acceptancePreviewUnconfiguredCode:
+				return fail(hdRefusePreviewUnconfigured, refusal.Detail)
+			case acceptanceProvisionerUnregisteredCode:
+				return fail(hdRefuseProvisionerUnregistered, refusal.Detail)
 			}
+			return fail(hdRefuseAcceptanceNeedsTarget, refusal.Detail)
 		}
 	}
 
@@ -1015,7 +1025,7 @@ func (h *hostDispatcher) evaluate(ctx context.Context, runID uuid.UUID) hostDisp
 		argv = childRunnerArgv(run.ID, disp.ID, h.r.api.baseURL, run.WorkflowID, run.WorkingDir, repo, forgeTarget, agent, hdr.BaseBranch)
 	}
 
-	env := append(hostDispatchRunnerEnv(h.environ(), h.r.api.token), previewEnv...)
+	env := hostDispatchRunnerEnv(h.environ(), h.r.api.token)
 	report := func(ctx context.Context, category, reason, detail string, exitCode int) error {
 		_, e := h.r.api.ReportStageFailure(ctx, runID, stageUUID, category, reason, detail, exitCode)
 		return e

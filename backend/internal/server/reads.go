@@ -90,6 +90,19 @@ type stageResponse struct {
 	// N means N agent reviewers are declared. Populated only by the two
 	// observability read handlers (handleGetStage, handleListRunStages).
 	ReviewAgentsConfigured *int `json:"review_agents_configured,omitempty"`
+	// AcceptanceProvisioner is the acceptance stage's declared
+	// target.provisioner (ADR-086 decision 4 / #3796): the NAME of the
+	// operator-registered provisioner the runner host resolves, or `none`
+	// for an externally managed target. It never carries command text.
+	// Absent (omitempty) on a non-acceptance stage, a run without a
+	// workflow_spec, an unparseable spec, an unknown workflow id, an
+	// acceptance stage that declares no target, and every action endpoint.
+	// Resolved by acceptanceProvisionerFromSpec from the workflow's FIRST
+	// acceptance stage, the same match resolveAcceptanceStageSpec uses (the
+	// validators reject acceptance stages that declare different targets).
+	// Populated only by the two observability read handlers (handleGetStage,
+	// handleListRunStages).
+	AcceptanceProvisioner string `json:"acceptance_provisioner,omitempty"`
 
 	// Progress is the runner's mid-execution stage_progress heartbeat projected
 	// onto the stage row (#2541): last_event / turns_this_attempt /
@@ -257,6 +270,49 @@ func stageReviewAgentsConfigured(runRow *run.Run, st *run.Stage) *int {
 	return nil
 }
 
+// acceptanceProvisionerFromSpec resolves the declared acceptance
+// target.provisioner (ADR-086 decision 4 / #3796) from the run's pinned
+// workflow spec: the first acceptance-type stage of the run's workflow — the
+// same match resolveAcceptanceStageSpec and the egress target hosts use — and
+// its Target.Provisioner. It returns "" for a nil run, an absent or
+// unparseable spec, an unknown workflow id, a workflow without an acceptance
+// stage, or an acceptance stage that declares no target. The result is a NAME
+// or `none`, never command text. Pure: no audit or store read; shared by the
+// stage read and both prompt handlers.
+func acceptanceProvisionerFromSpec(runRow *run.Run) string {
+	if runRow == nil || runRow.WorkflowSpec == nil {
+		return ""
+	}
+	parsed, err := spec.ParseBytes(runRow.WorkflowSpec)
+	if err != nil {
+		return ""
+	}
+	wf, ok := parsed.Workflows[runRow.WorkflowID]
+	if !ok {
+		return ""
+	}
+	for _, ss := range wf.Stages {
+		if ss.Type != spec.StageTypeAcceptance {
+			continue
+		}
+		if ss.Target == nil {
+			return ""
+		}
+		return ss.Target.Provisioner
+	}
+	return ""
+}
+
+// stageAcceptanceProvisioner is the stage read's acceptance_provisioner
+// field: "" unless st is an acceptance stage, otherwise
+// acceptanceProvisionerFromSpec.
+func stageAcceptanceProvisioner(runRow *run.Run, st *run.Stage) string {
+	if st == nil || st.Type != run.StageTypeAcceptance {
+		return ""
+	}
+	return acceptanceProvisionerFromSpec(runRow)
+}
+
 // handleListRunStages implements GET /v0/runs/{run_id}/stages.
 // Returns stages ordered by sequence ascending; no pagination.
 // MVP_SPEC §4.2 caps stages-per-workflow at a small N, so flat
@@ -321,6 +377,7 @@ func (s *Server) handleListRunStages(w http.ResponseWriter, r *http.Request) {
 			resp.AgentTimeoutSeconds = s.resolveAgentTimeout(r.Context(), runRow, st.Type)
 		}
 		resp.ReviewAgentsConfigured = stageReviewAgentsConfigured(runRow, st)
+		resp.AcceptanceProvisioner = stageAcceptanceProvisioner(runRow, st)
 		if p, ok := progressByStage[st.ID]; ok {
 			resp.Progress = toStageProgress(&p)
 		}
@@ -365,6 +422,7 @@ func (s *Server) handleGetStage(w http.ResponseWriter, r *http.Request) {
 		resp.AgentTimeoutSeconds = s.resolveAgentTimeout(r.Context(), runRow, got.Type)
 	}
 	resp.ReviewAgentsConfigured = stageReviewAgentsConfigured(runRow, got)
+	resp.AcceptanceProvisioner = stageAcceptanceProvisioner(runRow, got)
 	if got.Type == run.StageTypeReview && got.ExecutorKind == run.ExecutorHuman {
 		resp.ReviewGateAdmission = reviewGateAdmissionForRun(got, runRow).String()
 	}

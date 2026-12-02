@@ -693,9 +693,11 @@ var runStatusPathTable = []pathClassification{
 	// them (skeletonRetainedPaths); absent when the run is not held.
 	{Path: "run.dispatch_hold", Tier: tierNever},
 	{Path: "run.dispatch_hold_unavailable", Tier: tierNever},
-	// merge_candidate_queue (ADR-092 / #4200) is one constant-shape entry (no
-	// lists): kept through every tier and itemised at the diagnosis skeleton,
-	// where GET /v0/runs/{id} (and the gate view) return it whole.
+	// merge_candidate_queue (ADR-092 / #4200) is one bounded entry whose
+	// nested lists are capped server-side (#5683 merge_refusal: at most 8
+	// blockers with at most 8 paths each, plus recorded totals): kept through
+	// every tier and itemised at the diagnosis skeleton, where GET
+	// /v0/runs/{id} (and the gate view) return it whole.
 	{Path: "run.merge_candidate_queue", Tier: "skeleton", Class: classStored, Surfaces: func(runID string) []retrievalPointer {
 		return append(restRun(runID), gateView(runID)...)
 	}},
@@ -760,6 +762,11 @@ var runStatusPathTable = []pathClassification{
 	// entry, so it neither bypasses the budget nor perturbs the
 	// diagnosis-skeleton size the floor assertions pin.
 	{Path: "stages[].review_agents_configured", Tier: tierNever},
+	// acceptance_provisioner (ADR-086 decision 4 / #3796) is a small
+	// spec-resolved scalar (a pattern-bounded provisioner name of at most 32
+	// characters, or `none`), a decode-mirror like the adjacent
+	// review_agents_configured row, so it rides along tierNever.
+	{Path: "stages[].acceptance_provisioner", Tier: tierNever},
 	{Path: "stages[].failure_reason", Tier: "T7", Class: classOversizedCapable, Surfaces: restStages, Unbounded: unboundedStages},
 	{Path: "stages[].id", Tier: "skeleton", Class: classStored, Surfaces: restStages},
 	{Path: "stages[].run_id", Tier: "skeleton", Class: classStored, Surfaces: restStages},

@@ -182,6 +182,22 @@ func (l mergeQueueDispatchLedger) ClaimMergeDispatch(ctx context.Context, runID 
 	return c, err == nil, err
 }
 
+// ClaimMergeDispatchAt is the base-bound claim (mergeDispatchBaseLedger,
+// ADR-152 D1-D2) when the store is a mergequeue.BaseOwnershipStore, else the
+// legacy base-less ClaimMergeDispatch. ErrAlreadyDispatched is claimed=false
+// with a nil error.
+func (l mergeQueueDispatchLedger) ClaimMergeDispatchAt(ctx context.Context, req mergequeue.ClaimRequest) (mergequeue.DispatchClaim, bool, error) {
+	bo, ok := l.q.(mergequeue.BaseOwnershipStore)
+	if !ok {
+		return l.ClaimMergeDispatch(ctx, req.RunID, req.Path, req.HeadSHA)
+	}
+	c, err := bo.ClaimMergeDispatchAt(ctx, req)
+	if errors.Is(err, mergequeue.ErrAlreadyDispatched) {
+		return c, false, nil
+	}
+	return c, err == nil, err
+}
+
 func (l mergeQueueDispatchLedger) MarkMergeDispatchFailed(ctx context.Context, runID uuid.UUID, cause string) error {
 	return l.q.MarkMergeDispatchFailed(ctx, runID, cause)
 }
@@ -426,6 +442,17 @@ func (s *Server) pumpMergeCandidateQueueWith(ctx context.Context, base mergequeu
 				slog.String("repo", base.Repo), slog.String("base_ref", base.BaseRef),
 				slog.String("error", err.Error()))
 			return out
+		}
+		if len(adm.Occupied) > 0 && !adm.Admitted {
+			// R11: an occupied base admits nothing but its occupant's own
+			// held entry (ADR-152 D2).
+			occupants := make([]string, 0, len(adm.Occupied))
+			for _, id := range adm.Occupied {
+				occupants = append(occupants, id.String())
+			}
+			s.cfg.Logger.LogAttrs(ctx, slog.LevelInfo,
+				"merge-candidate queue: the base is occupied by another run's merge dispatch; nothing is admitted until it is observed merged or closed",
+				slog.String("repo", base.Repo), slog.String("base_ref", base.BaseRef), slog.Any("occupants", occupants))
 		}
 		if adm.Entry == nil {
 			return out
@@ -745,6 +772,9 @@ func (s *Server) PumpMergeCandidateQueues(ctx context.Context) int {
 	if s.cfg.MergeQueue == nil {
 		return 0
 	}
+	// ADR-152 D2 (P2): the occupancy self-heal and the crash-left inline
+	// sweep run on every tick, before the bases are pumped.
+	s.healMergeBaseOccupancies(ctx)
 	bases, err := s.cfg.MergeQueue.ActiveBases(ctx)
 	if err != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,

@@ -2273,6 +2273,12 @@ func TestAcceptenv_ExcludesPreviewVars(t *testing.T) {
 		previewProvisionTimeoutSecsEnv + "=300",
 		previewReadyTimeoutSecsEnv + "=60",
 		acceptanceNetSandboxEnvVar + "=off",
+		// The named-provisioner registry (#3796) is runner-process config
+		// too, dropped by the same omission.
+		provisionerRegistryVar("dev_preview", provisionerCmdSuffix) + "=scripts/dev preview",
+		provisionerRegistryVar("dev_preview", provisionerTeardownCmdSuffix) + "=scripts/dev preview-down",
+		provisionerRegistryVar("dev_preview", provisionerTimeoutSecsSuffix) + "=300",
+		provisionerRegistryVar("dev_preview", provisionerReadyTimeoutSecsSuffix) + "=60",
 	}
 	env, refused := acceptenv.Env(base, "http://127.0.0.1:9")
 	if len(refused) != 0 {
@@ -2282,12 +2288,670 @@ func TestAcceptenv_ExcludesPreviewVars(t *testing.T) {
 		if strings.HasPrefix(kv, "FISHHAWK_ACCEPTANCE_PREVIEW") {
 			t.Errorf("preview var survived acceptenv: %s", kv)
 		}
+		if strings.HasPrefix(kv, provisionerRegistryPrefix) {
+			t.Errorf("provisioner registry var survived acceptenv: %s", kv)
+		}
 		// The net-sandbox policy var is runner-process config too (#3393):
 		// it must never reach the sandboxed agent, where a nested process
 		// could read it to learn the kill switch exists.
 		if strings.HasPrefix(kv, acceptanceNetSandboxEnvVar+"=") {
 			t.Errorf("net-sandbox policy var survived acceptenv: %s", kv)
 		}
+	}
+}
+
+// --- Named-provisioner registry (ADR-086 decision 4 / #3796) ----------------
+
+// gateEventLine returns the single runner-log line carrying event, failing the
+// test when none is present.
+func gateEventLine(t *testing.T, out, event string) string {
+	t.Helper()
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, `"event":"`+event+`"`) {
+			return line
+		}
+	}
+	t.Fatalf("no %s event in the runner log:\n%s", event, out)
+	return ""
+}
+
+// assertProvisionerResolved decodes the acceptance_provisioner_resolved event
+// and pins its provisioner name and source.
+func assertProvisionerResolved(t *testing.T, out, provisioner, source string) string {
+	t.Helper()
+	line := gateEventLine(t, out, acceptanceEventProvisionerResolved)
+	var ev struct {
+		Provisioner string `json:"provisioner"`
+		Source      string `json:"source"`
+	}
+	if err := json.Unmarshal([]byte(line), &ev); err != nil {
+		t.Fatalf("decode %s: %v: %s", acceptanceEventProvisionerResolved, err, line)
+	}
+	if ev.Provisioner != provisioner || ev.Source != source {
+		t.Errorf("resolved = {provisioner %q, source %q}, want {%q, %q}: %s",
+			ev.Provisioner, ev.Source, provisioner, source, line)
+	}
+	return line
+}
+
+// setProvisioner registers one FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME><suffix>
+// variable for the test's duration.
+func setProvisioner(t *testing.T, name, suffix, value string) {
+	t.Helper()
+	t.Setenv(provisionerRegistryVar(name, suffix), value)
+}
+
+// clearLegacyPreviewEnv pins the legacy FISHHAWK_ACCEPTANCE_PREVIEW_* knobs
+// empty so a runner host's exported value cannot change a row's outcome.
+func clearLegacyPreviewEnv(t *testing.T) {
+	t.Helper()
+	for _, name := range []string{previewCmdEnv, previewTeardownCmdEnv, previewProvisionTimeoutSecsEnv, previewReadyTimeoutSecsEnv} {
+		t.Setenv(name, "")
+	}
+}
+
+// TestPreviewGateConfigFor pins the pure resolution table (#3796): a declared
+// name reads ONLY its registry, `none` reads nothing, an undeclared stage
+// keeps the legacy values, and an unregistered, malformed or reserved-suffix
+// name sets unregisteredVar — the malformed and reserved-suffix rows register
+// exactly the variable the name would select, so only the name check refuses
+// them.
+func TestPreviewGateConfigFor(t *testing.T) {
+	legacy := map[string]string{
+		previewCmdEnv:                  "legacy-provision",
+		previewTeardownCmdEnv:          "legacy-teardown",
+		previewProvisionTimeoutSecsEnv: "11",
+		previewReadyTimeoutSecsEnv:     "12",
+	}
+	sandbox := map[string]string{
+		"FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_CMD":                "sandbox-provision",
+		"FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_TEARDOWN_CMD":       "sandbox-teardown",
+		"FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_TIMEOUT_SECS":       "21",
+		"FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_READY_TIMEOUT_SECS": "22",
+	}
+	merge := func(ms ...map[string]string) map[string]string {
+		out := map[string]string{}
+		for _, m := range ms {
+			for k, v := range m {
+				out[k] = v
+			}
+		}
+		return out
+	}
+	base := func() previewGateConfig {
+		return previewGateConfig{
+			provisionTimeout: defaultPreviewProvisionTimeout,
+			readyTimeout:     defaultPreviewReadyTimeout,
+			pollInterval:     defaultPreviewPollInterval,
+			quickInterval:    defaultPreviewQuickPollInterval,
+			quickAttempts:    defaultPreviewQuickProbeAttempts,
+		}
+	}
+	bothLegacy := []string{previewCmdEnv, previewTeardownCmdEnv}
+	long33 := strings.Repeat("a", 33)
+
+	cases := []struct {
+		name     string
+		env      map[string]string
+		declared string
+		want     func() previewGateConfig
+	}{
+		{"declared name reads its registry, legacy ignored", merge(legacy, sandbox), "sandbox", func() previewGateConfig {
+			g := base()
+			g.provisionCmd, g.teardownCmd = "sandbox-provision", "sandbox-teardown"
+			g.provisionTimeout, g.readyTimeout = 21*time.Second, 22*time.Second
+			g.provisioner, g.provisionerSource, g.legacyIgnored = "sandbox", provisionerSourceSpec, bothLegacy
+			return g
+		}},
+		{"declared name with only _CMD keeps default timeouts", map[string]string{"FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_CMD": "sandbox-provision"}, "sandbox", func() previewGateConfig {
+			g := base()
+			g.provisionCmd = "sandbox-provision"
+			g.provisioner, g.provisionerSource = "sandbox", provisionerSourceSpec
+			return g
+		}},
+		{"declared name unregistered names the exact variable", legacy, "sandbox", func() previewGateConfig {
+			g := base()
+			g.provisioner, g.provisionerSource, g.legacyIgnored = "sandbox", provisionerSourceSpec, bothLegacy
+			g.unregisteredVar = "FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_CMD"
+			return g
+		}},
+		{"none reads neither legacy nor NONE_*", merge(legacy, map[string]string{
+			"FISHHAWK_ACCEPTANCE_PROVISIONER_NONE_CMD":          "none-provision",
+			"FISHHAWK_ACCEPTANCE_PROVISIONER_NONE_TEARDOWN_CMD": "none-teardown",
+		}), provisionerNone, func() previewGateConfig {
+			g := base()
+			g.provisioner, g.provisionerSource, g.legacyIgnored = provisionerNone, provisionerSourceNone, bothLegacy
+			return g
+		}},
+		{"undeclared keeps the legacy values", merge(legacy, sandbox), "", func() previewGateConfig {
+			g := base()
+			g.provisionCmd, g.teardownCmd = "legacy-provision", "legacy-teardown"
+			g.provisionTimeout, g.readyTimeout = 11*time.Second, 12*time.Second
+			g.provisionerSource = provisionerSourceLegacyEnv
+			return g
+		}},
+		{"undeclared with nothing set is unconfigured", sandbox, "", func() previewGateConfig {
+			g := base()
+			g.provisionerSource = provisionerSourceUnconfigured
+			return g
+		}},
+		{"malformed: uppercase first letter", sandbox, "Sandbox", func() previewGateConfig {
+			g := base()
+			g.provisioner, g.provisionerSource = "Sandbox", provisionerSourceSpec
+			g.unregisteredVar, g.invalidProvisioner = "FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_CMD", true
+			return g
+		}},
+		{"malformed: digit first", map[string]string{"FISHHAWK_ACCEPTANCE_PROVISIONER_1SANDBOX_CMD": "x"}, "1sandbox", func() previewGateConfig {
+			g := base()
+			g.provisioner, g.provisionerSource = "1sandbox", provisionerSourceSpec
+			g.unregisteredVar, g.invalidProvisioner = "FISHHAWK_ACCEPTANCE_PROVISIONER_1SANDBOX_CMD", true
+			return g
+		}},
+		{"malformed: 33 characters", map[string]string{provisionerRegistryVar(long33, provisionerCmdSuffix): "x"}, long33, func() previewGateConfig {
+			g := base()
+			g.provisioner, g.provisionerSource = long33, provisionerSourceSpec
+			g.unregisteredVar, g.invalidProvisioner = provisionerRegistryVar(long33, provisionerCmdSuffix), true
+			return g
+		}},
+		// H2: `sandbox_teardown`'s _CMD IS sandbox's _TEARDOWN_CMD (registered
+		// above); only the reserved-suffix check stops it running sandbox's
+		// teardown as a provision command.
+		{"reserved suffix _teardown aliases another teardown", sandbox, "sandbox_teardown", func() previewGateConfig {
+			g := base()
+			g.provisioner, g.provisionerSource = "sandbox_teardown", provisionerSourceSpec
+			g.unregisteredVar, g.invalidProvisioner = "FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_TEARDOWN_CMD", true
+			return g
+		}},
+		// H2: `sandbox_ready`'s _TIMEOUT_SECS IS sandbox's _READY_TIMEOUT_SECS.
+		// Its own _CMD is registered so only the suffix check refuses it.
+		{"reserved suffix _ready aliases another readiness budget", merge(sandbox, map[string]string{
+			"FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_READY_CMD": "ready-provision",
+		}), "sandbox_ready", func() previewGateConfig {
+			g := base()
+			g.provisioner, g.provisionerSource = "sandbox_ready", provisionerSourceSpec
+			g.unregisteredVar, g.invalidProvisioner = "FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_READY_CMD", true
+			return g
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := tc.env
+			got := previewGateConfigFor(func(k string) string { return env[k] }, tc.declared)
+			if want := tc.want(); !reflect.DeepEqual(got, want) {
+				t.Errorf("previewGateConfigFor(%q)\n got  %+v\n want %+v", tc.declared, got, want)
+			}
+		})
+	}
+}
+
+// TestAcceptanceTargetGate_ResolvedSourceDerivedForHandBuiltConfig: a config
+// built without previewGateConfigFor (empty provisionerSource) still logs a
+// concrete source, derived from whether a provision command is set.
+func TestAcceptanceTargetGate_ResolvedSourceDerivedForHandBuiltConfig(t *testing.T) {
+	ts, _ := healthzServer(t, 200, `{"git_sha":"abc1234"}`)
+	for _, tc := range []struct {
+		provisionCmd, source string
+	}{
+		{"true", provisionerSourceLegacyEnv},
+		{"", provisionerSourceUnconfigured},
+	} {
+		gcfg := fastGateConfig()
+		gcfg.provisionCmd = tc.provisionCmd
+		var log strings.Builder
+		_, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
+		if reason != "" {
+			t.Fatalf("reason = %q (%s), want proceed", reason, detail)
+		}
+		assertProvisionerResolved(t, log.String(), "", tc.source)
+	}
+}
+
+// TestRun_AcceptanceStage_NamedProvisioner_RunsRegisteredHooks (#3796): the
+// prompt's acceptance_provisioner selects the registered sandbox pair, which
+// runs via sh -c in the dispatch working_dir with the preview env, while the
+// legacy FISHHAWK_ACCEPTANCE_PREVIEW_* pair (writing a DIFFERENT marker) is
+// not run and acceptance_provisioner_legacy_ignored names it — by variable
+// name only.
+func TestRun_AcceptanceStage_NamedProvisioner_RunsRegisteredHooks(t *testing.T) {
+	repo, fu, args := acceptanceStageSetup(t)
+	ts, _ := healthzServer(t, 200, `{"git_sha":"abc1234"}`)
+	fu.promptResp.EgressTargetHosts = []string{hostOf(ts)}
+	fu.promptResp.AcceptanceExpectedHeadSHA = testExpectedSHA
+	fu.promptResp.AcceptanceProvisioner = "sandbox"
+	provisioned, torn, legacy := markerPath(t), markerPath(t), markerPath(t)
+	record := `printf '%s %s %s' "$FISHHAWK_PREVIEW_SHA" "$FISHHAWK_PREVIEW_TARGET_HOST" "$(pwd -P)" > `
+	setProvisioner(t, "sandbox", provisionerCmdSuffix, record+provisioned)
+	setProvisioner(t, "sandbox", provisionerTeardownCmdSuffix, record+torn)
+	setProvisioner(t, "sandbox", provisionerReadyTimeoutSecsSuffix, "5")
+	t.Setenv(previewCmdEnv, "echo legacy-provision >> "+legacy)
+	t.Setenv(previewTeardownCmdEnv, "echo legacy-teardown >> "+legacy)
+	invoker := &fakeInvoker{canned: agent.Result{OK: true, StructuredOutput: []byte(passedVerdict)}}
+	withFakeInvoker(t, invoker)
+
+	var stderr strings.Builder
+	if got := run(args, &stderr); got != exitOK {
+		t.Fatalf("run = %d, want exitOK:\n%s", got, stderr.String())
+	}
+	out := stderr.String()
+	realRepo, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := testExpectedSHA + " " + hostOf(ts) + " " + realRepo
+	for name, marker := range map[string]string{"provision": provisioned, "teardown": torn} {
+		b, err := os.ReadFile(marker)
+		if err != nil {
+			t.Fatalf("registered %s hook did not run: %v\n%s", name, err, out)
+		}
+		if string(b) != want {
+			t.Errorf("registered %s hook saw %q, want %q (sha, host, dispatch working_dir)", name, b, want)
+		}
+	}
+	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+		t.Errorf("a declared provisioner must not run the legacy commands (legacy marker present: %v)", err)
+	}
+	assertProvisionerResolved(t, out, "sandbox", provisionerSourceSpec)
+	ignored := gateEventLine(t, out, acceptanceEventProvisionerLegacyIgnored)
+	if !strings.Contains(ignored, previewCmdEnv) || !strings.Contains(ignored, previewTeardownCmdEnv) {
+		t.Errorf("legacy_ignored must name the shadowed variables: %s", ignored)
+	}
+	if strings.Contains(ignored, "legacy-provision") || strings.Contains(ignored, "legacy-teardown") {
+		t.Errorf("legacy_ignored must name variables, never their values: %s", ignored)
+	}
+	if invoker.callIdx != 1 {
+		t.Errorf("agent invoked %d times, want 1", invoker.callIdx)
+	}
+}
+
+// TestRun_AcceptanceStage_ProvisionerUnregistered_FailsPreSpawn (#3796): a
+// declared name with no registered _CMD fails category-C
+// acceptance_provisioner_unregistered naming the exact variable, with zero
+// agent invocations. The target serves the EXPECTED sha, so without the
+// refusal the gate would verify and spawn; the legacy command is set, so a
+// silent fallback to it would leave its marker.
+func TestRun_AcceptanceStage_ProvisionerUnregistered_FailsPreSpawn(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	ts, _ := healthzServer(t, 200, `{"git_sha":"abc1234"}`)
+	fu.promptResp.EgressTargetHosts = []string{hostOf(ts)}
+	fu.promptResp.AcceptanceExpectedHeadSHA = testExpectedSHA
+	fu.promptResp.AcceptanceProvisioner = "sandbox"
+	setProvisioner(t, "sandbox", provisionerCmdSuffix, "")
+	legacy := markerPath(t)
+	t.Setenv(previewCmdEnv, "echo legacy > "+legacy)
+	invoker := &fakeInvoker{canned: agent.Result{OK: true, StructuredOutput: []byte(passedVerdict)}}
+	withFakeInvoker(t, invoker)
+
+	var stderr strings.Builder
+	if got := run(args, &stderr); got != exitFailure {
+		t.Fatalf("run = %d, want exitFailure:\n%s", got, stderr.String())
+	}
+	out := stderr.String()
+	failed := gateEventLine(t, out, "runner_failed")
+	if !strings.Contains(failed, `"reason":"`+acceptanceReasonProvisionerUnregistered+`"`) ||
+		!strings.Contains(failed, `"category":"C"`) ||
+		!strings.Contains(failed, "FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_CMD") {
+		t.Errorf("want category-C acceptance_provisioner_unregistered naming FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_CMD: %s", failed)
+	}
+	if invoker.callIdx != 0 {
+		t.Errorf("agent invoked %d times, want 0", invoker.callIdx)
+	}
+	if fu.gotAcceptanceArgs != nil {
+		t.Error("ShipAcceptance must not be called on an unregistered provisioner")
+	}
+	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+		t.Errorf("an unregistered declaration must never fall back to the legacy command (marker present: %v)", err)
+	}
+}
+
+// TestRun_AcceptanceStage_ProvisionerReservedSuffix_FailsPreSpawn (H2): a
+// declared `sandbox_teardown` would select FISHHAWK_ACCEPTANCE_PROVISIONER_
+// SANDBOX_TEARDOWN_CMD — sandbox's registered teardown — as its provision
+// command. The runner refuses the name pre-spawn; that teardown never runs.
+func TestRun_AcceptanceStage_ProvisionerReservedSuffix_FailsPreSpawn(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	clearLegacyPreviewEnv(t)
+	ts, _ := healthzServer(t, 200, `{"git_sha":"abc1234"}`)
+	fu.promptResp.EgressTargetHosts = []string{hostOf(ts)}
+	fu.promptResp.AcceptanceExpectedHeadSHA = testExpectedSHA
+	fu.promptResp.AcceptanceProvisioner = "sandbox_teardown"
+	aliased := markerPath(t)
+	setProvisioner(t, "sandbox", provisionerCmdSuffix, "true")
+	setProvisioner(t, "sandbox", provisionerTeardownCmdSuffix, "echo aliased > "+aliased)
+	invoker := &fakeInvoker{canned: agent.Result{OK: true, StructuredOutput: []byte(passedVerdict)}}
+	withFakeInvoker(t, invoker)
+
+	var stderr strings.Builder
+	if got := run(args, &stderr); got != exitFailure {
+		t.Fatalf("run = %d, want exitFailure:\n%s", got, stderr.String())
+	}
+	failed := gateEventLine(t, stderr.String(), "runner_failed")
+	if !strings.Contains(failed, `"reason":"`+acceptanceReasonProvisionerUnregistered+`"`) ||
+		!strings.Contains(failed, "not a valid provisioner name") {
+		t.Errorf("want acceptance_provisioner_unregistered for the reserved suffix: %s", failed)
+	}
+	if _, err := os.Stat(aliased); !os.IsNotExist(err) {
+		t.Errorf("sandbox's teardown ran as sandbox_teardown's provision command (marker present: %v)", err)
+	}
+	if invoker.callIdx != 0 {
+		t.Errorf("agent invoked %d times, want 0", invoker.callIdx)
+	}
+}
+
+// TestRun_AcceptanceStage_ProvisionerNone_SkipsProvisioningStillGates
+// (#3796): `none` runs no provision command — neither the legacy one nor a
+// FISHHAWK_ACCEPTANCE_PROVISIONER_NONE_CMD — but the identity gate still runs:
+// a target serving a WRONG sha fails acceptance_target_stale with no spawn.
+func TestRun_AcceptanceStage_ProvisionerNone_SkipsProvisioningStillGates(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	ts, _ := healthzServer(t, 200, `{"git_sha":"0000000"}`)
+	fu.promptResp.EgressTargetHosts = []string{hostOf(ts)}
+	fu.promptResp.AcceptanceExpectedHeadSHA = testExpectedSHA
+	fu.promptResp.AcceptanceProvisioner = provisionerNone
+	legacy, registeredNone := markerPath(t), markerPath(t)
+	t.Setenv(previewCmdEnv, "echo legacy > "+legacy)
+	t.Setenv(previewReadyTimeoutSecsEnv, "1")
+	setProvisioner(t, provisionerNone, provisionerCmdSuffix, "echo none > "+registeredNone)
+	setProvisioner(t, provisionerNone, provisionerReadyTimeoutSecsSuffix, "1")
+	invoker := &fakeInvoker{canned: agent.Result{OK: true, StructuredOutput: []byte(passedVerdict)}}
+	withFakeInvoker(t, invoker)
+
+	var stderr strings.Builder
+	if got := run(args, &stderr); got != exitFailure {
+		t.Fatalf("run = %d, want exitFailure:\n%s", got, stderr.String())
+	}
+	out := stderr.String()
+	if !strings.Contains(gateEventLine(t, out, "runner_failed"), `"reason":"acceptance_target_stale"`) {
+		t.Errorf("`none` must still run the identity gate (want acceptance_target_stale): %s", out)
+	}
+	for name, marker := range map[string]string{"legacy": legacy, "NONE_CMD": registeredNone} {
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Errorf("`none` must provision nothing, but the %s command ran (%v)", name, err)
+		}
+	}
+	assertProvisionerResolved(t, out, provisionerNone, provisionerSourceNone)
+	if invoker.callIdx != 0 {
+		t.Errorf("agent invoked %d times, want 0", invoker.callIdx)
+	}
+}
+
+// fhCommandSentinel is embedded in every configured hook command so a test
+// can prove no command text reaches the runner log.
+const fhCommandSentinel = "fh-cmd-sentinel-7f3a9c"
+
+// TestRun_AcceptanceStage_ProvisionerResolvedEvent_NoCommandText (#3796 audit
+// criterion, H3): for every source the acceptance_provisioner_resolved event
+// carries the provisioner name and source, and the sentinel embedded in every
+// configured command appears NOWHERE in the runner log. The hook_fails row is
+// the documented residual: a FAILING registered hook's own output tail echoes
+// its command into the runner_failed record, and the resolution event still
+// carries none of it.
+func TestRun_AcceptanceStage_ProvisionerResolvedEvent_NoCommandText(t *testing.T) {
+	quiet := ": " + fhCommandSentinel + "; true"
+	for _, tc := range []struct {
+		name, declared, wantSource string
+		env                        map[string]string
+		hookFails                  bool
+	}{
+		{name: "spec", declared: "sandbox", wantSource: provisionerSourceSpec, env: map[string]string{
+			provisionerRegistryVar("sandbox", provisionerCmdSuffix):         quiet,
+			provisionerRegistryVar("sandbox", provisionerTeardownCmdSuffix): quiet,
+			previewCmdEnv: quiet, previewTeardownCmdEnv: quiet,
+		}},
+		{name: "legacy_env", wantSource: provisionerSourceLegacyEnv, env: map[string]string{
+			previewCmdEnv: quiet, previewTeardownCmdEnv: quiet,
+			provisionerRegistryVar("other", provisionerCmdSuffix): quiet,
+		}},
+		{name: "none", declared: provisionerNone, wantSource: provisionerSourceNone, env: map[string]string{
+			previewCmdEnv: quiet, previewTeardownCmdEnv: quiet,
+			provisionerRegistryVar(provisionerNone, provisionerCmdSuffix): quiet,
+		}},
+		{name: "unconfigured", wantSource: provisionerSourceUnconfigured, env: map[string]string{
+			provisionerRegistryVar("other", provisionerCmdSuffix): quiet,
+		}},
+		{name: "spec_hook_fails", declared: "sandbox", wantSource: provisionerSourceSpec, hookFails: true, env: map[string]string{
+			provisionerRegistryVar("sandbox", provisionerCmdSuffix):         fhCommandSentinel + "-not-a-command",
+			provisionerRegistryVar("sandbox", provisionerTeardownCmdSuffix): quiet,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, fu, args := acceptanceStageSetup(t)
+			clearLegacyPreviewEnv(t)
+			ts, _ := healthzServer(t, 200, `{"git_sha":"abc1234"}`)
+			fu.promptResp.EgressTargetHosts = []string{hostOf(ts)}
+			fu.promptResp.AcceptanceExpectedHeadSHA = testExpectedSHA
+			fu.promptResp.AcceptanceProvisioner = tc.declared
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			withFakeInvoker(t, &fakeInvoker{canned: agent.Result{OK: true, StructuredOutput: []byte(passedVerdict)}})
+
+			var stderr strings.Builder
+			got := run(args, &stderr)
+			out := stderr.String()
+			line := assertProvisionerResolved(t, out, tc.declared, tc.wantSource)
+			if strings.Contains(line, fhCommandSentinel) {
+				t.Errorf("the resolution event carries command text: %s", line)
+			}
+			if !tc.hookFails {
+				if got != exitOK {
+					t.Fatalf("run = %d, want exitOK:\n%s", got, out)
+				}
+				if strings.Contains(out, fhCommandSentinel) {
+					t.Errorf("command text reached the runner log:\n%s", out)
+				}
+				return
+			}
+			if got != exitFailure {
+				t.Fatalf("run = %d, want exitFailure (provision hook fails):\n%s", got, out)
+			}
+			failed := gateEventLine(t, out, "runner_failed")
+			if !strings.Contains(failed, `"reason":"`+acceptanceReasonProvisionFailed+`"`) {
+				t.Errorf("want acceptance_preview_provision_failed: %s", failed)
+			}
+			// The documented residual: the failing hook's own output tail
+			// names its command. This is what makes the per-line check above
+			// meaningful on this row — the sentinel IS in the log.
+			if !strings.Contains(failed, fhCommandSentinel) {
+				t.Errorf("fixture no longer exercises the residual (hook output tail lacks the command): %s", failed)
+			}
+		})
+	}
+}
+
+// TestRun_AcceptanceStage_ProvisionerEnvExcludedFromAgent (#3796): the
+// FISHHAWK_ACCEPTANCE_PROVISIONER_* registry is runner-process config; none of
+// it reaches the acceptance agent's env.
+func TestRun_AcceptanceStage_ProvisionerEnvExcludedFromAgent(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	ts, _ := healthzServer(t, 200, `{"git_sha":"abc1234"}`)
+	fu.promptResp.EgressTargetHosts = []string{hostOf(ts)}
+	fu.promptResp.AcceptanceExpectedHeadSHA = testExpectedSHA
+	fu.promptResp.AcceptanceProvisioner = "sandbox"
+	setProvisioner(t, "sandbox", provisionerCmdSuffix, "true")
+	setProvisioner(t, "sandbox", provisionerTeardownCmdSuffix, "true")
+	setProvisioner(t, "sandbox", provisionerTimeoutSecsSuffix, "30")
+	setProvisioner(t, "sandbox", provisionerReadyTimeoutSecsSuffix, "5")
+	invoker := &fakeInvoker{canned: agent.Result{OK: true, StructuredOutput: []byte(passedVerdict)}}
+	withFakeInvoker(t, invoker)
+
+	var stderr strings.Builder
+	if got := run(args, &stderr); got != exitOK {
+		t.Fatalf("run = %d, want exitOK:\n%s", got, stderr.String())
+	}
+	if invoker.gotInv == nil {
+		t.Fatal("invocation not captured")
+	}
+	for _, kv := range invoker.gotInv.BaseEnv {
+		if strings.HasPrefix(kv, provisionerRegistryPrefix) {
+			t.Errorf("provisioner registry leaked into the agent env: %s", kv)
+		}
+	}
+}
+
+// TestRun_AcceptanceStage_AcceptanceProvisionerSeam_JSONToGate (#3796): the
+// acceptance_provisioner field travels from raw prompt JSON through the
+// production upload.FetchPrompt decode into the gate. The name is
+// unregistered, so the gate refuses naming its variable; a decode miss would
+// read as undeclared, and the target (serving the expected sha) would verify
+// and spawn instead.
+func TestRun_AcceptanceStage_AcceptanceProvisionerSeam_JSONToGate(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	repo, runGit := compileGateRepo(t)
+	mustWrite(t, filepath.Join(repo, "README.md"), "hello\n")
+	runGit("add", "-A")
+	runGit("commit", "-m", "initial")
+	pinAcceptanceModelCredentials(t, "", "", "")
+	clearLegacyPreviewEnv(t)
+	setProvisioner(t, "seamprov", provisionerCmdSuffix, "")
+
+	healthz, _ := healthzServer(t, 200, `{"git_sha":"abc1234"}`)
+	promptJSON := `{
+		"stage_id": "22222222-3333-4444-5555-666666666666",
+		"stage_type": "acceptance",
+		"prompt": "Validate the running instance against the criteria.",
+		"prompt_hash": "deadbeef",
+		"acceptance_criteria_ids": ["AC1"],
+		"egress_target_hosts": ["` + hostOf(healthz) + `"],
+		"acceptance_expected_head_sha": "` + testExpectedSHA + `",
+		"acceptance_provisioner": "seamprov"
+	}`
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/signing-key"):
+			_, priv, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Error(err)
+				http.Error(w, "keygen", 500)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"run_id":      "11111111-2222-3333-4444-555555555555",
+				"public_key":  base64.StdEncoding.EncodeToString(priv.Public().(ed25519.PublicKey)),
+				"private_key": base64.StdEncoding.EncodeToString(priv),
+				"issued_at":   time.Date(2026, 7, 2, 12, 0, 0, 0, time.UTC),
+				"expires_at":  time.Date(2026, 7, 2, 12, 30, 0, 0, time.UTC),
+			})
+		case strings.HasSuffix(r.URL.Path, "/prompt"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(promptJSON))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(backend.Close)
+	origClient := newUploadClient
+	newUploadClient = func(string) uploadClient { return upload.New(backend.URL) }
+	t.Cleanup(func() { newUploadClient = origClient })
+
+	invoker := &fakeInvoker{canned: agent.Result{OK: true}}
+	withFakeInvoker(t, invoker)
+
+	var stderr strings.Builder
+	got := run([]string{
+		"--run-id", "11111111-2222-3333-4444-555555555555",
+		"--backend-url", backend.URL,
+		"--workflow", "feature_change",
+		"--stage", "acceptance",
+		"--stage-id", "22222222-3333-4444-5555-666666666666",
+		"--fetch-prompt",
+		"--working-dir", repo,
+		"--upload-trace",
+	}, &stderr)
+	if got != exitFailure {
+		t.Fatalf("run = %d, want exitFailure (unregistered provisioner):\n%s", got, stderr.String())
+	}
+	failed := gateEventLine(t, stderr.String(), "runner_failed")
+	if !strings.Contains(failed, `"reason":"`+acceptanceReasonProvisionerUnregistered+`"`) ||
+		!strings.Contains(failed, "FISHHAWK_ACCEPTANCE_PROVISIONER_SEAMPROV_CMD") {
+		t.Errorf("the wire-decoded provisioner must reach the gate: %s", failed)
+	}
+	if invoker.callIdx != 0 {
+		t.Errorf("agent invoked %d times, want 0", invoker.callIdx)
+	}
+}
+
+// TestRun_AcceptanceStage_DeclaredDevPreviewUnchanged (#3796): this
+// repository's own preview hooks registered as `dev_preview` run exactly as
+// the legacy FISHHAWK_ACCEPTANCE_PREVIEW_* pair runs them today — same env,
+// same working dir, provision before teardown. Stub scripts stand in for
+// `scripts/dev preview` / `scripts/dev preview-down`.
+func TestRun_AcceptanceStage_DeclaredDevPreviewUnchanged(t *testing.T) {
+	stubDir := t.TempDir()
+	stub := filepath.Join(stubDir, "dev")
+	mustWrite(t, stub, `#!/bin/sh
+printf '%s %s %s %s\n' "$1" "$FISHHAWK_PREVIEW_SHA" "$FISHHAWK_PREVIEW_TARGET_HOST" "$(pwd -P)" >> "$FH_STUB_LOG"
+`)
+	leg := func(t *testing.T, declared bool) string {
+		repo, fu, args := acceptanceStageSetup(t)
+		clearLegacyPreviewEnv(t)
+		ts, _ := healthzServer(t, 200, `{"git_sha":"abc1234"}`)
+		fu.promptResp.EgressTargetHosts = []string{hostOf(ts)}
+		fu.promptResp.AcceptanceExpectedHeadSHA = testExpectedSHA
+		logPath := filepath.Join(t.TempDir(), "stub.log")
+		provision := "FH_STUB_LOG=" + logPath + " sh " + stub + " preview"
+		teardown := "FH_STUB_LOG=" + logPath + " sh " + stub + " preview-down"
+		if declared {
+			fu.promptResp.AcceptanceProvisioner = "dev_preview"
+			setProvisioner(t, "dev_preview", provisionerCmdSuffix, provision)
+			setProvisioner(t, "dev_preview", provisionerTeardownCmdSuffix, teardown)
+		} else {
+			t.Setenv(previewCmdEnv, provision)
+			t.Setenv(previewTeardownCmdEnv, teardown)
+		}
+		withFakeInvoker(t, &fakeInvoker{canned: agent.Result{OK: true, StructuredOutput: []byte(passedVerdict)}})
+		var stderr strings.Builder
+		if got := run(args, &stderr); got != exitOK {
+			t.Fatalf("run = %d, want exitOK:\n%s", got, stderr.String())
+		}
+		b, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("stub hooks did not run: %v\n%s", err, stderr.String())
+		}
+		realRepo, err := filepath.EvalSymlinks(repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.NewReplacer(realRepo, "<dispatch-dir>", hostOf(ts), "<host>").Replace(string(b))
+	}
+	var legacy, declared string
+	t.Run("legacy_env", func(t *testing.T) { legacy = leg(t, false) })
+	t.Run("declared", func(t *testing.T) { declared = leg(t, true) })
+	want := "preview " + testExpectedSHA + " <host> <dispatch-dir>\npreview-down " + testExpectedSHA + " <host> <dispatch-dir>\n"
+	if legacy != want {
+		t.Errorf("legacy hooks ran as %q, want %q", legacy, want)
+	}
+	if declared != legacy {
+		t.Errorf("declared dev_preview hooks ran as %q, legacy as %q: they must be identical", declared, legacy)
+	}
+}
+
+// TestRun_AcceptanceStage_DeclaredProvisionWithoutTeardown_NamesRegistryVar:
+// the advisory teardown-missing reason for a declared provisioner names that
+// provisioner's registry teardown variable, not the legacy one or a tool.
+func TestRun_AcceptanceStage_DeclaredProvisionWithoutTeardown_NamesRegistryVar(t *testing.T) {
+	_, fu, args := acceptanceStageSetup(t)
+	clearLegacyPreviewEnv(t)
+	ts, _ := healthzServer(t, 200, `{"git_sha":"abc1234"}`)
+	fu.promptResp.EgressTargetHosts = []string{hostOf(ts)}
+	fu.promptResp.AcceptanceExpectedHeadSHA = testExpectedSHA
+	fu.promptResp.AcceptanceProvisioner = "sandbox"
+	setProvisioner(t, "sandbox", provisionerCmdSuffix, "true")
+	setProvisioner(t, "sandbox", provisionerTeardownCmdSuffix, "")
+	withFakeInvoker(t, &fakeInvoker{canned: agent.Result{OK: true, StructuredOutput: []byte(passedVerdict)}})
+
+	var stderr strings.Builder
+	if got := run(args, &stderr); got != exitOK {
+		t.Fatalf("run = %d, want exitOK (advisory):\n%s", got, stderr.String())
+	}
+	line := gateEventLine(t, stderr.String(), acceptanceEventTeardownMissing)
+	if !strings.Contains(line, "FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_CMD is set but FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_TEARDOWN_CMD is not") {
+		t.Errorf("teardown-missing must name the registry pair: %s", line)
+	}
+	if strings.Contains(line, previewCmdEnv) || strings.Contains(line, "scripts/dev") {
+		t.Errorf("teardown-missing for a declared provisioner must not name the legacy variable or a tool: %s", line)
 	}
 }
 
@@ -2505,10 +3169,18 @@ func TestRun_AcceptanceStage_ProvisionWithoutTeardown_WarnsMissingTeardown(t *te
 		t.Fatalf("run = %d, want exitOK (teardown-missing is advisory, not fail-closed):\n%s", got, stderr.String())
 	}
 	out := stderr.String()
-	if !strings.Contains(out, `"event":"acceptance_preview_teardown_missing"`) ||
-		!strings.Contains(out, "an operator-supplied provision command never receives a default teardown, even under auto_preview:true") ||
-		!strings.Contains(out, "dispatch with auto_preview:true, which injects both defaults") {
-		t.Errorf("missing acceptance_preview_teardown_missing diagnostic naming the auto_preview remedy: %s", out)
+	line := gateEventLine(t, out, acceptanceEventTeardownMissing)
+	if !strings.Contains(line, previewCmdEnv+" is set but "+previewTeardownCmdEnv+" is not") ||
+		!strings.Contains(line, "set "+previewTeardownCmdEnv+" on the runner host") ||
+		!strings.Contains(line, "a provision command never receives a default teardown") {
+		t.Errorf("acceptance_preview_teardown_missing must name the legacy teardown variable as the remedy: %s", line)
+	}
+	// Tool-neutral (#4659): no built-in default exists any more, so the
+	// remedy names neither a repository tool nor an auto_preview injection.
+	for _, stale := range []string{"scripts/dev", "auto_preview", "injects"} {
+		if strings.Contains(line, stale) {
+			t.Errorf("teardown-missing reason must be tool-neutral, found %q: %s", stale, line)
+		}
 	}
 	if fu.gotAcceptanceArgs == nil {
 		t.Error("verdict must still ship (advisory warning does not block the stage)")
