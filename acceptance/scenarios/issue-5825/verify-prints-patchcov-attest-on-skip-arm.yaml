@@ -2,13 +2,14 @@ id: scenario:issue-5825/verify-prints-patchcov-attest-on-skip-arm
 statement: '`scripts/test verify --no-tests` run with a valid 32-hex FISHHAWK_VERIFY_ABSORB_NONCE prints exactly one `fishhawk-verify-patchcov-attest <that nonce> outcome=skipped reason=no_tests` line on stderr, and prints none when the nonce is absent or malformed.'
 verify_hint: 'CLI stderr: run the command twice (with and without the env var) in the checkout and grep stderr for the prefix; non-blocking because the leg needs the pinned lint toolchain in the sandbox.'
 steps: 'Posture B, against a git-archive copy (/tmp/acc5825/cp) of the sanctioned checkout e8ec0838a, which equals the target git_sha. (1) Ran FISHHAWK_VERIFY_ABSORB_NONCE=0123456789abcdef0123456789abcdef bash scripts/test verify --no-tests unmodified. The static lint and harness legs were still running after 400s; the timeout aborted the run, and the EXIT backstop printed exactly one ''fishhawk-verify-patchcov-attest <nonce> outcome=skipped reason=not_reached''. (2) Made a copy of scripts/test in which only the twelve static-leg calls in cmd_verify (cmd_lint through _verify_skill_facts) were replaced with '':''. Ran ''bash scripts/test.stub verify --no-tests'' five times: with nonce 0123456789abcdef0123456789abcdef, with the variable unset, empty, as 0123456789ABCDEF0123456789ABCDEF, and as ''abc''. Counted stderr lines starting with fishhawk-verify-patchcov-attest. (3) Ran bash scripts/test-patch-coverage on the unmodified copy.'
+steps_carried_from: head e8ec0838a7c1d11153db5ecfe27b6279be13d206 recorded_at 2026-12-02T22:19:30Z
 assertions:
-    expected: exactly one `fishhawk-verify-patchcov-attest <nonce> outcome=skipped reason=no_tests` on stderr with a valid nonce; none when the nonce is absent or malformed
-    observed_at_record: 'Valid nonce: exit 0 and exactly one stderr line, ''fishhawk-verify-patchcov-attest 0123456789abcdef0123456789abcdef outcome=skipped reason=no_tests''. Unset, empty, uppercase and short values: 0 attest lines; the uppercase and short values also print ''ignoring FISHHAWK_VERIFY_ABSORB_NONCE (not 32 lowercase hex characters)''. test-patch-coverage: 151 passed, 0 failed.'
-    repro_handle: FISHHAWK_VERIFY_ABSORB_NONCE=0123456789abcdef0123456789abcdef bash scripts/test verify --no-tests 2>&1 >/dev/null | grep fishhawk-verify-patchcov-attest
+    expected: Exactly one attest line with outcome=skipped reason=no_tests for a valid 32-hex nonce, and none when the nonce is absent or malformed.
+    observed_at_record: 'The valid nonce printed exactly one line: ''fishhawk-verify-patchcov-attest 0123456789abcdef0123456789abcdef outcome=skipped reason=no_tests''. The other four values printed zero lines. The harness reported 151 passed, 0 failed (log sha256:2e107cf2...).'
+    repro_handle: cd /tmp/acc5825b/cp && FISHHAWK_VERIFY_ABSORB_NONCE=0123456789abcdef0123456789abcdef bash scripts/test.stub verify --no-tests 2>&1 >/dev/null | grep -c ^fishhawk-verify-patchcov-attest
 origin:
     issue: 5825
     pr: 5928
     run_id: a1464b5d-3af8-4e6f-9353-bfb632d125a3
-    head_sha: e8ec0838a7c1d11153db5ecfe27b6279be13d206
-    recorded_at: 2026-12-02T22:19:30Z
+    head_sha: b2ecf6c1f78da10b8cf1080e4ec9ee9bba86049d
+    recorded_at: 2026-12-02T23:57:57Z
