@@ -77,7 +77,7 @@ The teardown is **detached from the runner's cancellation** and **bounded by the
 
 ### Injected environment
 
-At call time the runner adds two variables to each hook's environment:
+At call time the runner adds two variables to each hook's environment (an opted-in stage gets three more, see "Per-stage environment" below):
 
 | Injected var | Value |
 |---|---|
@@ -85,6 +85,34 @@ At call time the runner adds two variables to each hook's environment:
 | `FISHHAWK_PREVIEW_TARGET_HOST` | the first declared `egress.target_hosts` entry (host or `host:port`, scheme-less) |
 
 The hook runs under the credential-stripped `sanitizedGateEnv` allow-list (ADR-029 item 4, shared with the compile/test/verify gates): `PATH`, `HOME`, and the Go toolchain vars (an explicit Go-name set, `gateEnvAllowGo` — NOT a bare `GO*` prefix, which also admitted `GOOGLE_*` credentials, #2504) survive so a Go build works, but the runner's secrets do **not** reach the hook. `FISHHAWK_GITHUB_TOKEN` / `GITHUB_TOKEN` / `GH_TOKEN`, `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`, and `FISHHAWK_API_TOKEN` are all absent. The provision hook builds and runs untrusted, committed, agent-authored merge-candidate code before the ADR-050 acceptance egress proxy contains anything, so it must never inherit the runner's credentials.
+
+### Per-stage environment (`target.stage_environment`, ADR-115 / [#4019](https://github.com/kuhlman-labs/fishhawk/issues/4019))
+
+An acceptance stage whose target declares `stage_environment: true` (`docs/spec/workflow-v2.md` § "Acceptance target (target)") gets its own instance instead of the fixed declared port. The validators require a named provisioner (not `none`) and exactly one egress target host, `localhost:<port>` or `127.0.0.1:<port>`. Before the egress proxy starts, the runner leases a host-local block of 10 ports and adds three variables to **both** the provision and the teardown hook, appended after the two above so they win over any same-named entry:
+
+| Injected var | Value |
+|---|---|
+| `FISHHAWK_STAGE_PORT_BASE` | the first port of the stage's block; the hook serves the target on it, and may use `base+1`…`base+9` for its own backing services |
+| `FISHHAWK_STAGE_NAMESPACE` | `fh` + 16 hex characters derived from the stage id |
+| `FISHHAWK_STAGE_ID` | the acceptance stage id |
+
+`FISHHAWK_PREVIEW_TARGET_HOST` is then `<declared host>:<port_base>`. **The project owns isolation:** every database, schema, container, pid file, worktree and cache name the hooks create must be prefixed with `FISHHAWK_STAGE_NAMESPACE`, because two opted-in stages run concurrently on one host. The agent receives the same three variables as fixed values; a `FISHHAWK_ACCEPTANCE_ENV_` passthrough of any of the three names is refused on **every** stage, including one that has not opted in (the one intended exception to "unchanged when not opted in").
+
+The runner also rebinds the egress allow-list, the macOS Seatbelt profile, the identity probe and the prompt to `<declared host>:<port_base>`:
+
+- **Target-line guard.** As the last prompt mutation before spawn, the prompt must carry the rendered `Target instance URL: http://<declared host:port>` line. If it does not, the stage fails pre-spawn, category C, `acceptance_stage_environment_unbound`. The runner then rewrites every occurrence of the declared authority not followed by another digit to the allocated one.
+- **Persisted scenarios.** Scenario rows written to `acceptance/scenarios/` are rewritten back (allocated to declared), so the corpus stays port-stable. The shipped verdict and its `target_url` keep the allocated authority, as driven.
+- **Release after teardown.** The block's lock is released only after the teardown hook has run, on every exit.
+- **Failures.** A target host other than `localhost` / `127.0.0.1`, or not exactly one host, fails `acceptance_stage_environment_unbound` with no allocation. A pool misconfiguration, an unsafe lock directory or lock file, or an exhausted pool fails `acceptance_stage_environment_unallocated`. Both are category C and pre-spawn, before any hook runs.
+- **Minimum runner.** The backend refuses an opted-in stage's prompt fetch from a runner that does not advertise the `stage-environment` capability: it answers 409 `stage_environment_capability_missing` and fails the stage category C, so an older runner never provisions the opted-in stage at the fixed port. **Do not opt a repository's `.fishhawk/workflows.yaml` in (removing its `{group: preview-target, scope: host}` declaration) until every runner on the host carries the capability.**
+- **One lock domain per host.** Blocks are serialized through lock files under `$TMPDIR/fishhawk-stage-ports`, so every runner on one host must resolve the same `TMPDIR`. Runners with different `TMPDIR`s cannot see each other's leases; they fall back only on the bind check. On Linux `/tmp` is shared between users: if another user owns `/tmp/fishhawk-stage-ports`, allocation is refused and the detail names the offending uid or mode. The remedy is a per-user `TMPDIR` shared by every runner of that user. Pool and lock-directory rules: `runner/README.md` § "Per-stage environment".
+
+#### Limits
+
+1. The reverse mapping restores **only the exact declared authority**. Other ports of the block (`base+1`…`base+9`), bare port numbers, the alternate loopback spelling (`127.0.0.1:<P>` for a declared `localhost`, or the reverse) and namespace-prefixed names stay stage-specific in persisted scenario rows; a later replay then names a stale value that the next run's rewrite does not fix.
+2. Only `<declared host>:<port_base>` is reachable by the agent: the allow-list carries that one target host. A preview whose agent must reach a second port of the block is a deliberate v1 limit.
+3. Rollback must drain or cancel every run pinned to an opted-in spec before reverting: run specs are pinned at start, and a reverted backend's schema rejects `target.stage_environment`.
+4. The stage-environment wire golden (`testdata/wire/acceptance_stage_environment_prompt.json`) uses fixed ids, SHAs and timestamps, so it is deterministic and regenerable with the backend test's `-update-stage-env-golden` flag.
 
 ## Timeouts
 
@@ -148,6 +176,9 @@ The runner logs these JSON events (one per line) to its log sink:
 | `acceptance_provisioner_resolved` | the gate resolved its provisioning (past the no-hosts and no-expectation skips, before any hook); carries `provisioner` (the declared name, `none`, or empty) and `source` (`spec` \| `legacy_env` \| `none` \| `unconfigured`), **never a command** |
 | `acceptance_provisioner_legacy_ignored` | a declared name or `none` shadowed a set legacy `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` / `_TEARDOWN_CMD`; carries the variable **names** in `variables`, never their values |
 | `acceptance_provisioner_unregistered` | the declared provisioner has no registered `_CMD` on this runner host, or is not a valid name (pre-spawn category-C fail, before any hook); the detail names the missing variable |
+| `acceptance_stage_environment_allocated` | an opted-in stage leased its port block (before the proxy and any hook); carries `stage_id`, `port_base`, `namespace` and the rebound `target_host` |
+| `acceptance_stage_environment_unbound` | an opted-in stage's target cannot be rebound: not exactly one `localhost` / `127.0.0.1` target host (no allocation), or the prompt lacks its rendered target line (pre-spawn category-C fail) |
+| `acceptance_stage_environment_unallocated` | an opted-in stage could not lease a port block: pool config, unsafe lock directory or file, or exhaustion (pre-spawn category-C fail, before any hook) |
 | `acceptance_preview_provisioned` | provision command succeeded; carries `expected_sha` |
 | `acceptance_target_verified` | target serves the expected build; carries the observed `git_sha` |
 | `acceptance_target_unverified` | target reachable but identity not comparable (proceeds); carries a `reason` |

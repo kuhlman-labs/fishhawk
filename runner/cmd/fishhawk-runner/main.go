@@ -1522,6 +1522,27 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			defer cleanupAcceptanceDir(acceptanceHome, "acceptance_home_cleanup_failed", logSink)
 		}
 
+		// Per-stage environment (ADR-115 / #4019, acceptancestageenv.go),
+		// BEFORE the proxy so the proxy, the Seatbelt allow-list and the gate
+		// all consume the rebound target. The target host is resolved first
+		// (no allocation for an unsupported host), then a block is leased.
+		// The Release defer is registered HERE, before the gate's teardown
+		// defer, so LIFO releases the block only after teardown.
+		var stageEnv *acceptanceStageEnv
+		if acceptanceReplayIn.stageEnvironment {
+			se, seFailReason, seFailDetail := setupAcceptanceStageEnvironment(cfg.runID, cfg.stageID, egressTargetHosts, logSink)
+			if seFailReason != "" {
+				_, _ = fmt.Fprintf(logSink,
+					`{"event":"runner_failed","reason":%q,"category":"C","detail":%q}`+"\n",
+					seFailReason, seFailDetail)
+				return exitFailure
+			}
+			defer se.lease.Release()
+			stageEnv = se
+			egressTargetHosts = []string{se.allocated}
+			acceptanceReplayIn.restoreAuthority = se.restoreAuthority
+		}
+
 		proxy, err := egressproxy.Start(egressproxy.Config{
 			AllowHosts: egressproxy.BuildAllowlist(egressTargetHosts, cfg.backendURL),
 			Logf: func(format string, args ...any) {
@@ -1597,6 +1618,9 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		// acceptance_provisioner_unregistered here, before any spawn.
 		gcfg := previewGateConfigFor(os.Getenv, acceptanceProvisioner)
 		gcfg.hookDir = dispatchWorkingDir
+		if stageEnv != nil {
+			gcfg.stageEnv = stageEnv.lease.Env()
+		}
 		gateTeardown, gateFailReason, gateFailDetail := acceptanceTargetGate(
 			ctx, gcfg, egressTargetHosts, acceptanceExpectedHeadSHA, cfg.runID, logSink)
 		if gateTeardown != nil {
@@ -1680,6 +1704,25 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			}
 		}
 
+		// Per-stage environment prompt rebind (#4019), the LAST prompt
+		// mutation before spawn: the target-line guard, then the
+		// declared->allocated rewrite of the prompt file and inv.Prompt.
+		if stageEnv != nil {
+			rebound, rbFailReason, rbFailDetail := stageEnv.rebindPrompt(inv.Prompt)
+			if rbFailReason == "" {
+				if err := os.WriteFile(cfg.promptFile, []byte(rebound), 0o600); err != nil {
+					rbFailReason, rbFailDetail = acceptanceReasonStageEnvUnbound, "rewrite prompt file: "+err.Error()
+				}
+			}
+			if rbFailReason != "" {
+				_, _ = fmt.Fprintf(logSink,
+					`{"event":"runner_failed","reason":%q,"category":"C","detail":%q}`+"\n",
+					rbFailReason, rbFailDetail)
+				return exitFailure
+			}
+			inv.Prompt = rebound
+		}
+
 		// Under credential isolation the home-family / GIT_CONFIG* /
 		// SSH_AUTH_SOCK passthroughs are refused and the env is re-pointed at
 		// the synthetic HOME (when created) with the git pins; under off
@@ -1687,6 +1730,9 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		var envOpts []acceptenv.EnvOption
 		if credIso.active {
 			envOpts = append(envOpts, acceptenv.WithCredentialIsolation())
+		}
+		if stageEnv != nil {
+			envOpts = append(envOpts, acceptenv.WithStageEnvironment(stageEnv.lease.Env()))
 		}
 		baseEnv, refused := acceptenv.Env(os.Environ(), proxy.URL(), envOpts...)
 		if credIso.active {
