@@ -18450,3 +18450,46 @@ func TestResolveDecidedCrewEscalations_WatchSentRulingIsAdvice(t *testing.T) {
 		t.Fatalf("folded rulings = %+v, want exactly the planner's (%d), never the watch's (%d)", got, plannerSeq, watchRow.SentSequence)
 	}
 }
+
+// TestPrompt_SupportsPatchCoverageOutcome_AdvertisedOnBothServePaths (#5825):
+// the BACKEND half of the patch-coverage outcome handshake is a BUILD
+// capability, served as supports_patch_coverage_outcome:true on the signed
+// /prompt dispatch AND the unsigned /prompt-render preview of an implement
+// stage, and NOT on a non-implement stage. Counterfactual: drop the assignment
+// on either path; that path's key is absent.
+func TestPrompt_SupportsPatchCoverageOutcome_AdvertisedOnBothServePaths(t *testing.T) {
+	s, runID, stageID, priv := exemptPromptFixture(t, nil, func(uuid.UUID) audit.Repository { return &exemptAuditFake{} })
+	for name, w := range map[string]*httptest.ResponseRecorder{
+		"/prompt":        promptRequest(t, s, runID, stageID, priv, ""),
+		"/prompt-render": promptRenderRequest(t, s, stageID),
+	} {
+		keys := exemptBodyKeys(t, w, name)
+		if raw, ok := keys["supports_patch_coverage_outcome"]; !ok || string(raw) != "true" {
+			t.Errorf("%s: supports_patch_coverage_outcome = %s (present %v), want true", name, raw, ok)
+		}
+	}
+
+	t.Run("non-implement stage does not advertise", func(t *testing.T) {
+		noCharter := false
+		s, runID, stageID, priv := exemptPromptFixtureRun(t, nil,
+			func(uuid.UUID) audit.Repository { return &exemptAuditFake{} },
+			func(r *run.Run) { r.RequiresCharter = &noCharter })
+		rr, ok := s.cfg.RunRepo.(*promptRunRepo)
+		if !ok {
+			t.Fatalf("fixture: RunRepo is %T, want *promptRunRepo", s.cfg.RunRepo)
+		}
+		rr.stage.Type = run.StageTypePlan
+		for name, w := range map[string]*httptest.ResponseRecorder{
+			"/prompt":        promptRequest(t, s, runID, stageID, priv, ""),
+			"/prompt-render": promptRenderRequest(t, s, stageID),
+		} {
+			keys := exemptBodyKeys(t, w, name)
+			if _, ok := keys["implement_model"]; ok {
+				t.Fatalf("%s: fixture guard: the plan-stage response carries implement_model, so it was served as an implement stage", name)
+			}
+			if raw, ok := keys["supports_patch_coverage_outcome"]; ok {
+				t.Errorf("%s: a plan-stage response advertises supports_patch_coverage_outcome = %s; want absent", name, raw)
+			}
+		}
+	})
+}

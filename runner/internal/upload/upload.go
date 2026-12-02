@@ -1198,6 +1198,20 @@ type FetchedPrompt struct {
 	// backend's promptResponse.SupportsAmendmentPark
 	// (backend/internal/server/prompt.go).
 	SupportsAmendmentPark bool `json:"supports_amendment_park,omitempty"`
+	// SupportsPatchCoverageOutcome is the BACKEND half of the #5825
+	// patch-coverage outcome handshake: true when the backend build declares
+	// patch_coverage_outcome on its /pull-request body (the success PR
+	// artifact, the fixup_pushed report and the merge_candidate_verified
+	// report) and records it on the matching audit rows. The handler decodes
+	// with DisallowUnknownFields, so the runner sends the key ONLY when this
+	// was advertised; an old backend omits the key and decodes false here,
+	// which keeps every report byte-identical to today. A tag drift fails the
+	// same safe way.
+	//
+	// CROSS-MODULE WIRE CONTRACT: the json tag MUST stay byte-identical to the
+	// backend's promptResponse.SupportsPatchCoverageOutcome
+	// (backend/internal/server/prompt.go).
+	SupportsPatchCoverageOutcome bool `json:"supports_patch_coverage_outcome,omitempty"`
 	// EgressTargetHosts is the acceptance stage's full spec-declared
 	// egress.target_hosts list (E31.4 / #1532 grammar), served ONLY on
 	// acceptance-stage prompt responses (E31.7 / #1535). It is the
@@ -2786,6 +2800,16 @@ type ShipPullRequestArgs struct {
 	MergeCandidateCandidateID string
 	MergeCandidateDiffBaseSHA string
 
+	// PatchCoverageOutcome is the nonce-attested patch-coverage outcome
+	// (#5825, ADR-157 D2(b)): passed | not_applicable | skipped | failed. It
+	// rides ONLY the Outcome=="fixup_pushed" report and the
+	// OutcomeMergeCandidateVerified report; every other outcome drops it. The
+	// caller sets it only when the served prompt advertised
+	// FetchedPrompt.SupportsPatchCoverageOutcome, and an empty value keeps
+	// both bodies byte-identical to today. (The success PR artifact carries
+	// the same key in the caller-built Body map instead.)
+	PatchCoverageOutcome string
+
 	// ResolvedPaths .. ResolutionPatchUnavailableDetail carry the OPTIONAL
 	// resolution summary of an Outcome=="conflict_resolution_pushed" report
 	// (#4795): the sorted conflicted paths the pass resolved (with a truncated
@@ -2874,6 +2898,11 @@ type pullRequestMergeCandidateBody struct {
 	// byte-identical. shrinkMergeCandidateBodyFields never cuts them.
 	MergeCandidateCandidateID string `json:"merge_candidate_candidate_id,omitempty"`
 	MergeCandidateDiffBaseSHA string `json:"merge_candidate_diff_base_sha,omitempty"`
+	// PatchCoverageOutcome (#5825) is the pass's nonce-attested
+	// patch-coverage outcome, sent only to a backend that advertised
+	// supports_patch_coverage_outcome. omitempty keeps every other body
+	// byte-identical; shrinkMergeCandidateBodyFields never cuts it.
+	PatchCoverageOutcome string `json:"patch_coverage_outcome,omitempty"`
 }
 
 // boundMergeCandidateTail keeps the LAST max bytes of s (the end of verify
@@ -3714,6 +3743,17 @@ type pullRequestChildPushBody struct {
 	ResolutionPatchUnavailableReason string `json:"resolution_patch_unavailable_reason,omitempty"`
 	// CROSS-MODULE WIRE CONTRACT: see ResolvedPaths.
 	ResolutionPatchUnavailableDetail string `json:"resolution_patch_unavailable_detail,omitempty"`
+
+	// PatchCoverageOutcome is the nonce-attested patch-coverage outcome
+	// (#5825), populated ONLY on the "fixup_pushed" report and only when the
+	// caller set it (the backend advertised supports_patch_coverage_outcome).
+	// omitempty keeps every other outcome, and every report without it,
+	// byte-identical.
+	//
+	// CROSS-MODULE WIRE CONTRACT: the json tag MUST stay byte-identical to the
+	// backend's pullRequestBody.PatchCoverageOutcome (the ship_child_push pair
+	// in backend/internal/wirecontract).
+	PatchCoverageOutcome string `json:"patch_coverage_outcome,omitempty"`
 }
 
 // shrinkConflictResolutionSummary budgets a conflict_resolution_pushed
@@ -4079,6 +4119,11 @@ func (c *Client) ShipPullRequest(ctx context.Context, args ShipPullRequestArgs) 
 		if args.Outcome == "pushed" && args.PRBody != "" {
 			push.Body = fitChildPushPRBody(push, args.PRBody)
 		}
+		// #5825: only the fix-up push report carries the patch-coverage
+		// outcome; every other outcome sharing this shape keeps today's bytes.
+		if args.Outcome == "fixup_pushed" {
+			push.PatchCoverageOutcome = args.PatchCoverageOutcome
+		}
 		// #4795: only the conflict-resolution report carries the resolution
 		// summary, and only when the caller populated it (the backend advertised
 		// the capability); every other report keeps today's signed bytes.
@@ -4118,6 +4163,7 @@ func (c *Client) ShipPullRequest(ctx context.Context, args ShipPullRequestArgs) 
 			MergeCandidateFailureSummary: args.MergeCandidateFailureSummary,
 			MergeCandidateCandidateID:    args.MergeCandidateCandidateID,
 			MergeCandidateDiffBaseSHA:    args.MergeCandidateDiffBaseSHA,
+			PatchCoverageOutcome:         args.PatchCoverageOutcome,
 		}
 		// Budget the MARSHALLED bytes, not the raw field lengths (#4250, the
 		// #2570 rule): JSON escapes `<`, `>`, `&` and control bytes to six
