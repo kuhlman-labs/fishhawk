@@ -43,6 +43,16 @@ const (
 	// TestParallelismEnvKey is the scripts/test variable that sets
 	// `go test -p` (the number of test binaries run at once).
 	TestParallelismEnvKey = "FISHHAWK_TEST_P"
+	// TestOverlapEnvKey is the scripts/test module-lane switch (#5819): "1"
+	// runs backend at -p FISHHAWK_TEST_P beside one -p 1 lane of the other
+	// go.work modules, "0" runs every module one after another. The runner
+	// pins the operator's validated value into every gate (ParseTestOverlap,
+	// WithTestOverlapEnv), so an ambient or caller-supplied value never
+	// reaches scripts/test.
+	TestOverlapEnvKey = "FISHHAWK_TEST_OVERLAP"
+	// DefaultTestOverlap mirrors scripts/test's default: lanes on unless the
+	// value is exactly "0".
+	DefaultTestOverlap = "1"
 	// goMaxProcsEnvKey is the Go runtime's processor-count variable.
 	goMaxProcsEnvKey = "GOMAXPROCS"
 	// minCPUs is the smallest accepted --cpus (two fractional digits).
@@ -162,6 +172,34 @@ func (r Resources) Args() []string {
 	return out
 }
 
+// ParseTestOverlap parses a FISHHAWK_TEST_OVERLAP value (#5819). Surrounding
+// space is trimmed, as in ParseCPUs; empty (or whitespace-only) means
+// DefaultTestOverlap. After trimming, exactly "0" or "1" is returned as
+// itself and anything else is refused with an error naming the value, so a
+// typo fails runner startup instead of silently leaving the lanes on.
+func ParseTestOverlap(raw string) (string, error) {
+	switch v := strings.TrimSpace(raw); v {
+	case "":
+		return DefaultTestOverlap, nil
+	case "0", "1":
+		return v, nil
+	default:
+		return "", fmt.Errorf("test overlap %q refused: want 0 or 1", raw)
+	}
+}
+
+// WithTestOverlapEnv returns a copy of env with TestOverlapEnvKey=v applied
+// drop-then-append, so the key occurs exactly once, last, and the runner's
+// value wins over any inherited or extra value. An empty v returns an
+// unchanged copy. It never mutates env.
+func WithTestOverlapEnv(env []string, v string) []string {
+	out := append([]string(nil), env...)
+	if v == "" {
+		return out
+	}
+	return dropThenAppend(out, TestOverlapEnvKey+"="+v)
+}
+
 // GateEnv derives the gate container's defaults from the CPU bound: nil when
 // CPUs is empty, unparseable or not positive (a memory-only bound derives
 // nothing).
@@ -176,7 +214,10 @@ func (r Resources) Args() []string {
 //     12 cores at -p 4, so about 1 GiB and 3 cores per concurrent binary;
 //     halving C keeps the binaries inside the quota and limits CFS
 //     throttling of timing-sensitive tests. The clamp means the bound only
-//     ever LOWERS scripts/test's default.
+//     ever LOWERS scripts/test's default. With module lanes on
+//     (FISHHAWK_TEST_OVERLAP=1, #5819) the peak is TEST_P + 1 concurrent
+//     -race binaries — backend at -p TEST_P plus one -p 1 lane — so about
+//     one binary (1 GiB, 3 cores) above this sizing.
 //
 // These are defaults, not enforcement: the cgroup flags (Args) are the bound.
 func (r Resources) GateEnv() []string {

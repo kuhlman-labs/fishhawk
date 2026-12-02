@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agent"
+	"github.com/kuhlman-labs/fishhawk/runner/internal/gateiso"
 )
 
 // TestSanitizeEnv_StripsSecretsKeepsToolchain feeds sanitizeEnv a base slice
@@ -881,4 +882,86 @@ func TestAppendGateExtraEnv(t *testing.T) {
 			t.Errorf("appendGateExtraEnv dropped the well-formed entry: %q", got)
 		}
 	})
+}
+
+// cloneOverlapState installs a clone-path gate state configured from an
+// INJECTED getenv carrying FISHHAWK_GATE_ISOLATION=clone and, when operator
+// is non-nil, the operator's FISHHAWK_TEST_OVERLAP (#5819).
+func cloneOverlapState(t *testing.T, operator *string) *gateIsolationState {
+	t.Helper()
+	env := map[string]string{gateIsolationModeEnvVar: "clone"}
+	if operator != nil {
+		env[gateTestOverlapEnvVar] = *operator
+	}
+	st, err := configureGateIsolation(fakeEnv(env), gateiso.Probes{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.detect = func(context.Context, gateiso.Probes) gateiso.Runtime { return gateiso.Runtime{Kind: gateiso.KindNone} }
+	st.probeSandbox = func(context.Context) (bool, string) { return false, "none" }
+	installGateState(t, st)
+	if sel := st.selection(context.Background()); sel.Path != gateiso.PathClone {
+		t.Fatalf("selection = %+v, want clone", sel)
+	}
+	return st
+}
+
+// TestGateEnv_TestOverlapContainment (#5819). Negative control: sanitizeEnv
+// drops every ambient FISHHAWK_TEST_* key, the overlap switch included, so
+// only a runner pin can carry it. Positive control: through the clone seam
+// (execBoundedHostArgvFn) the host env carries exactly one
+// FISHHAWK_TEST_OVERLAP — the operator's value, or 1 when unset — and no other
+// FISHHAWK_TEST_* key, even with the opposite value ambient and in a caller
+// extra. The pin is appended to the extras BEFORE the host env is built, so a
+// pin added after that build never reaches this path.
+func TestGateEnv_TestOverlapContainment(t *testing.T) {
+	ambient := []string{"FISHHAWK_TEST_FOO=1", "FISHHAWK_TEST_P=9", "FISHHAWK_TEST_OVERLAP=0", "PATH=/usr/bin"}
+	for _, kv := range sanitizeEnv(ambient) {
+		if strings.HasPrefix(kv, "FISHHAWK_TEST_") {
+			t.Errorf("sanitizeEnv kept %q", kv)
+		}
+	}
+	zero, one := "0", "1"
+	for _, tc := range []struct {
+		name     string
+		operator *string
+		ambient  string
+		extras   []string
+		want     string
+	}{
+		{"operator 0", &zero, "1", nil, "0"},
+		{"operator 0 beats a caller extra 1", &zero, "1", []string{gateTestOverlapEnvVar + "=1"}, "0"},
+		{"operator 1 beats a caller extra 0", &one, "0", []string{gateTestOverlapEnvVar + "=0"}, "1"},
+		{"operator unset defaults to 1", nil, "0", nil, "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("FISHHAWK_TEST_FOO", "1")
+			t.Setenv("FISHHAWK_TEST_P", "9")
+			t.Setenv(gateTestOverlapEnvVar, tc.ambient)
+			cloneOverlapState(t, tc.operator)
+			var seen []string
+			calls := 0
+			prev := execBoundedHostArgvFn
+			execBoundedHostArgvFn = func(_ context.Context, _ []string, _ string, env []string, _ time.Duration) (string, int, bool) {
+				calls++
+				seen = append([]string(nil), env...)
+				return "ok", 0, false
+			}
+			t.Cleanup(func() { execBoundedHostArgvFn = prev })
+			out, code, disp := runBoundedGateArgvDisposed(context.Background(), []string{"true"}, t.TempDir(),
+				filepath.Join(t.TempDir(), "lc"), time.Minute, tc.extras...)
+			if calls != 1 || out != "ok" || code != 0 || disp != gateExecuted {
+				t.Fatalf("(out, code, disp, calls) = (%q, %d, %s, %d), want one clone exec", out, code, disp, calls)
+			}
+			var testKeys []string
+			for _, kv := range seen {
+				if strings.HasPrefix(kv, "FISHHAWK_TEST_") {
+					testKeys = append(testKeys, kv)
+				}
+			}
+			if want := []string{gateTestOverlapEnvVar + "=" + tc.want}; !sameSlice(testKeys, want) {
+				t.Errorf("clone env FISHHAWK_TEST_* = %q, want exactly %q", testKeys, want)
+			}
+		})
+	}
 }
