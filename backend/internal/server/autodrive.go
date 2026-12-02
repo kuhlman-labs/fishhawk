@@ -931,6 +931,18 @@ func (s *Server) delegatedMergeLocked(ctx context.Context, runRow *run.Run, stag
 		return observeOnly(autoDriveNoteDispatchUnclaimed), nil
 	case mergeDispatchApprovalNotQualified:
 		return observeOnly(autoDriveNoteApprovalNotQualified), nil
+	case mergeDispatchRepositoryAllStop:
+		// ADR-151 D5 (#5710): refused before the fold and the claim; the
+		// next tick re-reads the stop, so the drive loop resumes by itself
+		// after the last binding release.
+		if derr != nil {
+			s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "auto-drive: may_merge met but the repository all stop is unreadable; refusing (fail closed), observe-only",
+				slog.String("run_id", runRow.ID.String()), slog.String("repo", runRow.Repo), slog.String("error", derr.Error()))
+			return observeOnly(autoDriveNoteRepositoryAllStopUnavailable), nil
+		}
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelInfo, "auto-drive: may_merge met but a repository all stop is engaged; observe-only",
+			slog.String("run_id", runRow.ID.String()), slog.String("repo", runRow.Repo))
+		return observeOnly(autoDriveNoteRepositoryAllStop), nil
 	case mergeDispatchAuthorizationUnrecorded:
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "auto-drive: may_merge met but merge_queue_authorized could not be recorded; observe-only",
 			slog.String("run_id", runRow.ID.String()), slog.String("error", derr.Error()))
@@ -1071,6 +1083,22 @@ const (
 	// refused as not merge-ready (forge.ErrPullRequestNotMergeReady) and the
 	// claim was settled; the note follows the settle outcome.
 	mergeDispatchNotMergeReady
+	// mergeDispatchRepositoryAllStop (ADR-151 D5, #5710): a repository all
+	// stop binds the run's repository, or the stop read failed (the returned
+	// error; fail closed). Refused AFTER the acceptance, nil-merger and
+	// merge-method checks and BEFORE the forge-approval fold (so no
+	// merge_queue_authorized row), pinnedMergeReadiness, the republish and
+	// ClaimMergeDispatch: nothing is recorded, claimed or merged.
+	mergeDispatchRepositoryAllStop
+)
+
+// Delegated may_merge notes for a repository all stop. Neither names the
+// stop's reason or owner: the note reaches run-bound readers.
+const (
+	autoDriveNoteRepositoryAllStop = "repository_all_stop: a repository all stop is engaged on this run's repository (ADR-151 D5); " +
+		"nothing was claimed and the merger was not called; observe-only until every binding stop is released (fishhawk_all_stop)"
+	autoDriveNoteRepositoryAllStopUnavailable = "repository_all_stop_unavailable: the repository all stop record could not be read, " +
+		"so the merge is refused (fail closed); nothing was claimed and the merger was not called; observe-only"
 )
 
 // logMergeMethodRefusal logs a merge-method refusal with its closed-set fields
@@ -1190,6 +1218,13 @@ func (s *Server) dispatchAcceptanceGatedMergeSettled(ctx context.Context, runRow
 	// merge_queue_authorized row), the republish and the claim.
 	if ref := staticMergeMethodRefusal(runRow); ref != nil {
 		return mergeDispatchMethodUnsupported, gateState, "", ref
+	}
+	// ADR-151 D5 (#5710): a repository all stop refuses the delegated merge
+	// BEFORE the forge-approval fold (no merge_queue_authorized row),
+	// pinnedMergeReadiness, the republish and ClaimMergeDispatch. A read
+	// failure refuses too (fail closed), carrying the read error.
+	if stops, aerr := s.repositoryAllStop(ctx, runRow.AccountID, runRow.Repo); aerr != nil || len(stops) > 0 {
+		return mergeDispatchRepositoryAllStop, gateState, "", aerr
 	}
 	// ADR-112 (#4619): the ONE forge-approval fold at the gate's verified
 	// head, AFTER the acceptance and nil-merger checks and BEFORE the
