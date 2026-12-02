@@ -636,3 +636,31 @@ func TestCrewConvertedNote(t *testing.T) {
 		t.Errorf("blank-summary note = %q", got)
 	}
 }
+
+// TestCrewConvert_OperatorAgentRecordsAgentActor: the conversion stays
+// admitted for an operator-agent identity holding write:stages, but the
+// finding's crew_message_disposed entry records the actor kind derived from
+// the subject — agent — never a hard-coded human kind (#5927). A second
+// finding converted by a human operator records user.
+func TestCrewConvert_OperatorAgentRecordsAgentActor(t *testing.T) {
+	f := newCrewPG(t)
+	s := newConvertServer(f, concern.NewPostgresRepository(f.pool))
+	agentRun := f.seedRun(t, run.StageTypePlan)
+	humanRun := f.seedRun(t, run.StageTypePlan)
+	finding := func(id uuid.UUID) int64 {
+		return f.send(t, crewDoc("finding", "", "planner", runAnchor(id),
+			`{"summary":"ATTRIBUTION-CONVERT the cache key omits the tenant","severity":"high"}`), operator("write:stages")).SentSequence
+	}
+
+	agent := operatorAgentIdentity()
+	decodeConvert(t, convertFinding(t, s, finding(agentRun), `{"reason":"adopt"}`,
+		func(r *http.Request) *http.Request { return withIdentity(r, agent) }))
+	if kind, subject := f.runEntryActor(t, agentRun, crewmessage.CategoryDisposed); kind != audit.ActorAgent || subject != agent.Subject {
+		t.Errorf("operator-agent conversion crew_message_disposed actor = %s/%s, want agent/%s", kind, subject, agent.Subject)
+	}
+
+	decodeConvert(t, convertFinding(t, s, finding(humanRun), `{"reason":"adopt"}`, operator("write:stages")))
+	if kind, subject := f.runEntryActor(t, humanRun, crewmessage.CategoryDisposed); kind != audit.ActorUser || subject != "github:operator" {
+		t.Errorf("human conversion crew_message_disposed actor = %s/%s, want user/github:operator", kind, subject)
+	}
+}
