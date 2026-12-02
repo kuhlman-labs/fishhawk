@@ -1,0 +1,14 @@
+id: scenario:issue-5825/verify-prints-patchcov-attest-on-skip-arm
+statement: '`scripts/test verify --no-tests` run with a valid 32-hex FISHHAWK_VERIFY_ABSORB_NONCE prints exactly one `fishhawk-verify-patchcov-attest <that nonce> outcome=skipped reason=no_tests` line on stderr, and prints none when the nonce is absent or malformed.'
+verify_hint: 'CLI stderr: run the command twice (with and without the env var) in the checkout and grep stderr for the prefix; non-blocking because the leg needs the pinned lint toolchain in the sandbox.'
+steps: 'Posture B (verify_hint names the in-repo CLI check). (1) Attempted FISHHAWK_VERIFY_ABSORB_NONCE=0123456789abcdef0123456789abcdef bash scripts/test verify --no-tests in a git-archive copy of the sanctioned checkout de45c1951: the static legs before the --no-tests branch fail in this sandbox (scripts/test-container-lease harness needs docker), so the real command could not reach the arm; stopped it. (2) Read scripts/test: cmd_verify arms the attest, the --no-tests branch calls _patchcov_record skipped no_tests, and _emit_patchcov_attest prints ''fishhawk-verify-patchcov-attest <nonce> outcome=.. reason=..'' to stderr once and is a no-op without a valid nonce. (3) Ran bash scripts/test-patch-coverage in the copy: 150 passed, 0 failed.'
+assertions:
+    expected: exactly one skipped/no_tests attest line on stderr with a valid nonce; none when absent or malformed
+    observed_at_record: 'PASS (p5) ''... no_tests ...: one skipped line each, rc 0''; PASS (p8) ''an empty or malformed nonce prints no patchcov attest''; also p1-p11 and p10 (no nonce reaches the stream before go test children exit) pass.'
+    repro_handle: bash scripts/test-patch-coverage (in the sanctioned tree)
+origin:
+    issue: 5825
+    pr: 5928
+    run_id: a1464b5d-3af8-4e6f-9353-bfb632d125a3
+    head_sha: de45c19510c18ee4eee84c2c30225d2ca227834f
+    recorded_at: 2026-12-02T17:55:05Z
