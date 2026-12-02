@@ -594,7 +594,9 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 		// ADR-156 approval condition C1: a crash after the slot-grant CAS and
 		// before its post-CAS re-check or undo leaves this stage dispatched; a
 		// retry must not spawn its pass under a standing operator merge
-		// window. The same undo and refusal as the post-CAS re-check apply.
+		// window. The same undo and refusal as the post-CAS re-check apply. A
+		// window refusal whose undo stopped after its verdict (no live trigger
+		// left) is completed and refused too (#5753 fix-up F1).
 		if s.refuseMergeWindowPassDispatched(w, r, runRow, stage, &postUnlock) { // ADR-156 C1 dispatched-arm window check
 			return
 		}

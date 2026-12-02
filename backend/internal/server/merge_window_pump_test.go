@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/orchestrator"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
@@ -35,16 +37,21 @@ func mwpForgePR(t *testing.T, pr *forge.PullRequest) *forge.PullRequest {
 }
 
 // mwpWindowVerdict appends a not_executed merge_candidate_verified row at head
-// carrying merge_window_id on r's implement stage BY CONSTRUCTION: no queue
-// hook runs, exactly the persisted state a crash between the W1 verdict and
-// its return to place leaves.
+// carrying merge_window_id on r's implement stage BY CONSTRUCTION, consuming
+// the stage's newest trigger (trigger_sequence names it, as the settle's row
+// does): no queue hook, FailStage or restore runs, exactly the persisted state
+// a crash right after the W1 verdict commits leaves.
 func mwpWindowVerdict(f *mcqFixture, r *mcqRun, head string, win mergequeue.MergeWindow) {
 	f.t.Helper()
 	id := win.ID
+	var triggerSeq int64
+	if ts := f.rows(r, CategoryStageMergeCandidateVerifyTriggered); len(ts) > 0 {
+		triggerSeq = ts[len(ts)-1].Sequence
+	}
 	raw, _ := json.Marshal(mergeCandidateVerifiedPayload{HeadSHA: head, Cause: mergeCandidateCauseBaseAdvance,
 		VerifyCommand: "scripts/test verify", Result: mergeCandidateResultNotExecuted,
 		Reason: mergeWindowReasonBarrier + ": operator merge window " + win.ID.String(), OutputUntrusted: true,
-		MergeWindowID: &id})
+		TriggerSequence: triggerSeq, MergeWindowID: &id})
 	kind, subj := audit.ActorSystem, "test"
 	stage := r.impl.ID
 	if _, err := f.audit.AppendChained(context.Background(), audit.ChainAppendParams{RunID: r.id, StageID: &stage,
@@ -81,15 +88,22 @@ func mwpRestarted(f *mcqFixture) *Server {
 // --- X2: the crash-split return to place ---
 
 // TestMergeWindowResume_CrashSplitReturnsToPlace: A is live verifying; its
-// trigger is followed by a not_executed verdict carrying merge_window_id (the
-// W1 settle committed) but the return to place was lost to a crash; B is held
-// behind A and a window stands. A restarted server's boot pass appends ONE
-// merge_queue_resumed return_to_place (step verifying) and returns A to held
-// at its ORIGINAL place, ahead of B. Once the named PR is reported merged, the
-// next pump's tick closes the window and the pump admits A (not B) and starts
-// its pass. Counterfactual: delete the merge_window_id arm in
-// decideMergeQueueResumeVerifying and the decision falls to record_unverified,
-// so A reads live unverified with a record_unverified row: RED.
+// trigger is consumed by a not_executed verdict carrying merge_window_id (the
+// W1 settle committed) and the process stopped right there, so the return to
+// place, FailStage C and the restore were ALL lost (the hook runs inside the
+// verdict record, before them): A's implement stage is still in its pass
+// state (dispatched, the post-CAS crash) with no live trigger, and its review
+// stage is still re-parked pending. B is held behind A and a window stands. A
+// restarted server's boot pass appends ONE merge_queue_resumed return_to_place
+// (step verifying), completes the undo (the implement stage back to its
+// succeeded gate, the review stage back to awaiting_approval) and returns A to
+// held at its ORIGINAL place, ahead of B. Once the named PR is reported
+// merged, the next pump's tick closes the window and the pump admits A (not
+// B), appends a new trigger and records verifying. Counterfactuals: delete the
+// merge_window_id arm in decideMergeQueueResumeVerifying and the decision
+// falls to record_unverified (A live unverified): RED; take the plain return
+// to place in the resume (no stage restore) and A's implement stage is still
+// dispatched after the resume: RED.
 func TestMergeWindowResume_CrashSplitReturnsToPlace(t *testing.T) {
 	f := newMCQFixture(t)
 	a, b := f.wave()
@@ -99,12 +113,13 @@ func TestMergeWindowResume_CrashSplitReturnsToPlace(t *testing.T) {
 	}
 	open := mwpForgePR(t, &forge.PullRequest{State: "open", HeadSHA: "w1"})
 	win := f.openWindow(f.windowBase(a), 700)
+	// The slot grant's CAS committed (dispatched), then its re-check's settle
+	// committed the verdict and the process stopped.
+	f.setStage(a.impl.ID, run.StageStateDispatched)
 	mwpWindowVerdict(f, a, before.AnchoredHeadSHA, win)
-	// The settle's FailStage and restore ran before the crash: the implement
-	// stage is back at its review gate (implement succeeded, review awaiting
-	// approval), so only the window gates A's pass.
-	f.setStage(a.impl.ID, run.StageStateSucceeded)
-	f.setStage(a.review.ID, run.StageStateAwaitingApproval)
+	if st := f.stageState(a.review.ID); st != run.StageStatePending {
+		t.Fatalf("A review = %s, want re-parked pending (the fixture is not the crash state)", st)
+	}
 	triggersBefore := len(f.triggers(a))
 
 	boot := mwpRestarted(f)
@@ -118,6 +133,12 @@ func TestMergeWindowResume_CrashSplitReturnsToPlace(t *testing.T) {
 			rows, mergeQueueResumeReasonLostWindowRefusalHook)
 	}
 	f.requireReturnedToPlace(a, b, win, before)
+	if st := f.stageState(a.impl.ID); st != run.StageStateSucceeded {
+		t.Fatalf("A implement after the resume = %s, want restored to succeeded (the undo completed)", st)
+	}
+	if st := f.stageState(a.review.ID); st != run.StageStateAwaitingApproval {
+		t.Fatalf("A review after the resume = %s, want re-parked awaiting_approval", st)
+	}
 	if n := len(f.triggers(a)); n != triggersBefore {
 		t.Fatalf("A triggers = %d, want %d (no pass starts while the window stands)", n, triggersBefore)
 	}
@@ -139,6 +160,174 @@ func TestMergeWindowResume_CrashSplitReturnsToPlace(t *testing.T) {
 		t.Fatalf("A triggers after close = %d, want %d (a new pass)", n, triggersBefore+1)
 	}
 	f.requireState(b, mergequeue.StateHeld, "")
+}
+
+// TestMergeWindowAdmission_HeldEntryStageRestoredAfterClose (fix-up F2, the
+// neighbouring crash point): the W1 settle's verdict AND its return to place
+// committed (A held at its original place) and the process stopped before
+// FailStage C ("dispatched") or before the restore ("failed by the settle"),
+// so the restart resume has no verifying entry to act on and A's implement
+// stage is not at its gate. Once the window closes, the first admission
+// completes the stage undo and re-admits A first: A is live verifying under a
+// NEW trigger whose prior_state is the restored gate (succeeded), and B stays
+// held. Counterfactual: delete begin's healMergeWindowRefusalForBegin call and
+// the admission's prior-state refusal ejects A pass_not_startable: RED.
+func TestMergeWindowAdmission_HeldEntryStageRestoredAfterClose(t *testing.T) {
+	cases := []struct {
+		name string
+		seed func(f *mcqFixture, r *mcqRun, win mergequeue.MergeWindow)
+	}{
+		{"dispatched", func(f *mcqFixture, r *mcqRun, _ mergequeue.MergeWindow) {
+			f.setStage(r.impl.ID, run.StageStateDispatched)
+		}},
+		{"failed by the settle", func(f *mcqFixture, r *mcqRun, win mergequeue.MergeWindow) {
+			f.exec(`UPDATE stages SET state = 'failed', failure_category = 'C', failure_reason = $1 WHERE id = $2`,
+				mergeWindowReasonBarrier+": operator merge window "+win.ID.String(), r.impl.ID)
+		}},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			f := newMCQFixture(t)
+			a, b := f.wave()
+			before := f.requireState(a, mergequeue.StateLive, "")
+			open := mwpForgePR(t, &forge.PullRequest{State: "open", HeadSHA: "w1"})
+			win := f.openWindow(f.windowBase(a), int64(740+i))
+			mwpWindowVerdict(f, a, before.AnchoredHeadSHA, win)
+			// The W1 hook ran (it runs inside the verdict record, before
+			// FailStage and the restore); then the process stopped.
+			if err := f.srv.mergeCandidateQueueReturnToPrePass(ctx, a.id, mergeCandidateVerifyTrigger{}); err != nil {
+				t.Fatalf("seed the W1 return to place: %v", err)
+			}
+			tc.seed(f, a, win)
+			f.requireReturnedToPlace(a, b, win, before)
+			if st := f.stageState(a.review.ID); st != run.StageStatePending {
+				t.Fatalf("A review = %s, want re-parked pending (the fixture is not the crash state)", st)
+			}
+			triggersBefore := len(f.triggers(a))
+
+			open.State, open.Merged, open.MergeCommitSHA = "closed", true, "m"+itoa64(int64(740+i))
+			mwpForgePR(t, open)
+			f.srv.PumpMergeCandidateQueues(ctx)
+			f.srv.bgMergeQueuePump.Wait()
+			if got, err := f.store.MergeWindowForBase(ctx, win.Base()); err != nil || got != nil {
+				t.Fatalf("window after the PR merged = %+v, %v; want closed", got, err)
+			}
+			ea := f.requireState(a, mergequeue.StateLive, "")
+			if ea.Phase != mergequeue.PhaseVerifying || !ea.EnqueuedAt.Equal(before.EnqueuedAt) {
+				t.Fatalf("A after close = live/%s enqueued %v, want live/verifying at its original %v", ea.Phase, ea.EnqueuedAt, before.EnqueuedAt)
+			}
+			ts := f.triggers(a)
+			if len(ts) != triggersBefore+1 || ts[len(ts)-1].PriorState != string(run.StageStateSucceeded) {
+				t.Fatalf("A triggers after close = %+v, want one new trigger with prior_state succeeded (the restored gate)", ts)
+			}
+			f.requireState(b, mergequeue.StateHeld, "")
+		})
+	}
+}
+
+// TestHealMergeWindowRefusalForBegin_FenceIsBounded (fix-up F2): begin's heal
+// takes the implement stage's admission fence only when an unfinished window
+// refusal exists, and bounded. With the fence HELD by another holder it
+// answers a TRANSIENT refusal and leaves the stage dispatched; once released
+// the same call restores the stage to its gate (succeeded). The no-refusal
+// half (the heal never touches the fence) is pinned by
+// TestBeginSupersededFixupArm_OtherStageFenceIsBounded. Counterfactual: take
+// the fence unbounded and the held case deadlocks past the bound: RED.
+func TestHealMergeWindowRefusalForBegin_FenceIsBounded(t *testing.T) {
+	ctx := context.Background()
+	f := newMCQFixture(t)
+	a, _ := f.wave()
+	before := f.requireState(a, mergequeue.StateLive, "")
+	win := f.openWindow(f.windowBase(a), 750)
+	mwpWindowVerdict(f, a, before.AnchoredHeadSHA, win)
+	f.setStage(a.impl.ID, run.StageStateDispatched)
+	orch := &orchestrator.Orchestrator{Runs: f.repo}
+	f.srv.cfg.Orchestrator = orch
+	runRow, err := f.repo.GetRun(ctx, a.id)
+	if err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	impl, err := f.repo.GetStage(ctx, a.impl.ID)
+	if err != nil {
+		t.Fatalf("get stage: %v", err)
+	}
+
+	release := orch.LockStageAdmission(a.impl.ID)
+	type answer struct {
+		stage   *run.Stage
+		refusal *mergeCandidateVerifyRefusal
+	}
+	done := make(chan answer, 1)
+	go func() {
+		st, refusal := f.srv.healMergeWindowRefusalForBegin(ctx, runRow, impl)
+		done <- answer{st, refusal}
+	}()
+	select {
+	case got := <-done:
+		if got.refusal == nil || !got.refusal.Transient || !strings.Contains(got.refusal.Reason, "admission fence is busy") {
+			release()
+			t.Fatalf("held fence: stage %+v, refusal %+v; want a transient busy-fence refusal", got.stage, got.refusal)
+		}
+	case <-time.After(stageAdmissionTryWait + 10*time.Second):
+		release()
+		t.Fatal("the heal did not return within its bound while the stage's fence was held")
+	}
+	release()
+	if st := f.stageState(a.impl.ID); st != run.StageStateDispatched {
+		t.Fatalf("implement after the refused heal = %s, want dispatched (nothing changed)", st)
+	}
+
+	st, refusal := f.srv.healMergeWindowRefusalForBegin(ctx, runRow, impl)
+	if refusal != nil || st == nil || st.State != run.StageStateSucceeded {
+		t.Fatalf("released fence: stage %+v, refusal %+v; want the stage restored to succeeded", st, refusal)
+	}
+}
+
+// TestMergeWindowResume_CompletesFromTheStepReached (fix-up F2): the resume's
+// completion is idempotent from the step the settle reached and leaves a
+// stage another writer owns alone. "failed by the settle": FailStage C landed
+// (reason merge_window_barrier) but the restore did not, so the resume only
+// restores (implement succeeded, review awaiting_approval). "running": the
+// stage is neither in the refused pass's state nor at its gate, so nothing is
+// failed or restored (it stays running) and A still returns to its place.
+// Counterfactual: make mergeWindowRefusalUnfinished answer true for every
+// state and the running stage is failed and restored: RED; make it answer
+// false for a failed stage and the failed case is not restored: RED.
+func TestMergeWindowResume_CompletesFromTheStepReached(t *testing.T) {
+	cases := []struct {
+		name string
+		seed func(f *mcqFixture, r *mcqRun, win mergequeue.MergeWindow)
+		want run.StageState
+	}{
+		{"failed by the settle", func(f *mcqFixture, r *mcqRun, win mergequeue.MergeWindow) {
+			f.exec(`UPDATE stages SET state = 'failed', failure_category = 'C', failure_reason = $1 WHERE id = $2`,
+				mergeWindowReasonBarrier+": operator merge window "+win.ID.String(), r.impl.ID)
+		}, run.StageStateSucceeded},
+		{"running", func(f *mcqFixture, r *mcqRun, _ mergequeue.MergeWindow) {
+			f.setStage(r.impl.ID, run.StageStateRunning)
+		}, run.StageStateRunning},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMCQFixture(t)
+			a, b := f.wave()
+			before := f.requireState(a, mergequeue.StateLive, "")
+			mwpForgePR(t, &forge.PullRequest{State: "open", HeadSHA: "w1"})
+			win := f.openWindow(f.windowBase(a), int64(730+i))
+			mwpWindowVerdict(f, a, before.AnchoredHeadSHA, win)
+			tc.seed(f, a, win)
+
+			boot := mwpRestarted(f)
+			boot.resumeMergeCandidateQueues(context.Background())
+			boot.bgMergeQueuePump.Wait()
+
+			f.requireReturnedToPlace(a, b, win, before)
+			if st := f.stageState(a.impl.ID); st != tc.want {
+				t.Fatalf("A implement after the resume = %s, want %s", st, tc.want)
+			}
+		})
+	}
 }
 
 // TestMergeWindowResume_NoRowsWhileWindowStands: a live UNVERIFIED entry

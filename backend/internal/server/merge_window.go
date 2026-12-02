@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -344,6 +345,8 @@ func (s *Server) resolveMergeWindowPassTarget(ctx context.Context, runRow *run.R
 // place) and refused 409 dispatch_not_admissible, reason merge_window_barrier,
 // so no slot is taken. A read error answers 500 dependency_check_failed with
 // nothing written. It answers the resolved target for the post-CAS re-check.
+// With no live pass, an INCOMPLETE window refusal is completed and refused
+// the same way (refuseIncompleteMergeWindowRefusal).
 func (s *Server) refuseMergeWindowPass(w http.ResponseWriter, r *http.Request, runRow *run.Run,
 	stage *run.Stage, postUnlock *[]func()) (bool, *mergeWindowPassTarget) {
 	ctx := s.mergeWindowFenceContext(r, stage)
@@ -355,7 +358,7 @@ func (s *Server) refuseMergeWindowPass(w http.ResponseWriter, r *http.Request, r
 		return true, nil
 	}
 	if target == nil {
-		return false, nil
+		return s.refuseIncompleteMergeWindowRefusal(w, r, runRow, stage, false, postUnlock), nil
 	}
 	win, err := s.mergeWindowStandsFor(ctx, target.base)
 	if err != nil {
@@ -382,11 +385,13 @@ func (s *Server) refuseMergeWindowPass(w http.ResponseWriter, r *http.Request, r
 // granted_then_undone. A read error takes the same undo with reason
 // merge_window_unreadable (fail closed) and answers 500. A window opened
 // after this re-check finds the entry verifying with a granted slot: a
-// pre-open pass that take-effect blocker (a) waits for.
+// pre-open pass that take-effect blocker (a) waits for. With no resolved
+// target (no live pass), an INCOMPLETE window refusal is completed and
+// refused with granted_then_undone (refuseIncompleteMergeWindowRefusal).
 func (s *Server) refuseMergeWindowPassAfterGrant(w http.ResponseWriter, r *http.Request, runRow *run.Run,
 	stage *run.Stage, target *mergeWindowPassTarget, postUnlock *[]func()) bool {
-	if target == nil {
-		return false
+	if target == nil { // no live pass: refuse only an incomplete window refusal (fix-up F1)
+		return s.refuseIncompleteMergeWindowRefusal(w, r, runRow, stage, true, postUnlock)
 	}
 	ctx := s.mergeWindowFenceContext(r, stage)
 	win, err := s.mergeWindowStandsFor(ctx, target.base)
@@ -416,7 +421,9 @@ func (s *Server) refuseMergeWindowPassAfterGrant(w http.ResponseWriter, r *http.
 // and spawn under the window. When the stage's live non-fan_in pass targets a
 // base with a standing window, it takes the post-CAS undo and refusal, so no
 // runner is spawned: a pre-open pass whose runner never started is returned
-// to its place, not run (the accepted consequence).
+// to its place, not run (the accepted consequence). A dispatched stage whose
+// window refusal's undo did not finish (no live trigger left) is completed
+// and refused the same way, whether or not the window still stands.
 func (s *Server) refuseMergeWindowPassDispatched(w http.ResponseWriter, r *http.Request, runRow *run.Run,
 	stage *run.Stage, postUnlock *[]func()) bool {
 	ctx := s.mergeWindowFenceContext(r, stage)
@@ -503,6 +510,299 @@ func (s *Server) undoMergeWindowPass(w http.ResponseWriter, r *http.Request, run
 	s.writeError(w, r, http.StatusConflict, "dispatch_not_admissible",
 		"an operator merge window stands on the pass's base, so the merge-candidate verify pass was returned to its place instead of spawning; it starts after the window closes",
 		details)
+}
+
+// --- an INCOMPLETE window refusal (#5753 fix-up F1/F2) ---
+//
+// The W1 settle is RECORD-FIRST: its not_executed verdict (carrying
+// merge_window_id) consumes the trigger BEFORE FailStage C and the restore.
+// An error or a crash between those writes leaves the implement stage in its
+// pass state with no live trigger, so the live-trigger checks above see no
+// pass. The verdict itself is the enforcement evidence: until a new trigger
+// or another re-open owns the stage, a pass a window refused never starts.
+
+// mergeWindowRefusal is a stage's newest merge_candidate_verified row when it
+// is a not_executed window refusal that consumed the stage's newest trigger.
+type mergeWindowRefusal struct {
+	trigger    mergeCandidateVerifyTrigger
+	triggerSeq int64
+	windowID   uuid.UUID
+	reason     string
+}
+
+// mergeWindowRefusalReopenCategories are the stage-bound rows that, sequenced
+// after the refusal verdict, mean a later re-open owns the stage, so the
+// refusal no longer describes it (the queuedFixupDisqualifyingCategories
+// precedent). A later merge-candidate trigger is excluded by the verdict
+// having consumed the newest one.
+var mergeWindowRefusalReopenCategories = []string{
+	CategoryStageFixupTriggered, CategoryStageConflictResolutionTriggered,
+	CategoryStageRetried, CategoryStageOverrideRetried,
+}
+
+// errMergeWindowRefusalStageMoved: the implement stage is neither in the
+// refused pass's state nor restored to its gate, so completing the undo would
+// clobber a state another writer owns. Nothing was changed.
+var errMergeWindowRefusalStageMoved = errors.New("the implement stage is neither in the refused pass's state nor at its pre-pass gate")
+
+// newestMergeWindowRefusal answers the stage's window refusal, or nil when
+// the newest verdict is not one, a trigger is live, or a later re-open owns
+// the stage. A read error, and an undecodable newest verdict or trigger, is
+// returned (fail closed).
+func (s *Server) newestMergeWindowRefusal(ctx context.Context, runID, stageID uuid.UUID) (*mergeWindowRefusal, error) {
+	triggers, err := s.stageEntriesStrict(ctx, runID, stageID, CategoryStageMergeCandidateVerifyTriggered)
+	if err != nil || len(triggers) == 0 {
+		return nil, err
+	}
+	verified, err := s.stageEntriesStrict(ctx, runID, stageID, CategoryMergeCandidateVerified)
+	if err != nil || len(verified) == 0 {
+		return nil, err
+	}
+	newestT, newestV := triggers[len(triggers)-1], verified[len(verified)-1]
+	if newestV.Sequence < newestT.Sequence {
+		return nil, nil // the newest trigger is live
+	}
+	var v mergeCandidateVerifiedPayload
+	if err := json.Unmarshal(newestV.Payload, &v); err != nil {
+		return nil, fmt.Errorf("decode the newest merge_candidate_verified row: %w", err)
+	}
+	if v.Result != mergeCandidateResultNotExecuted || v.MergeWindowID == nil {
+		return nil, nil
+	}
+	var t mergeCandidateVerifyTrigger
+	if err := json.Unmarshal(newestT.Payload, &t); err != nil || !t.populated() {
+		return nil, errMergeCandidateTriggerPayload
+	}
+	for _, category := range mergeWindowRefusalReopenCategories {
+		later, err := s.stageEntryAfter(ctx, runID, category, stageID, newestV.Sequence)
+		if err != nil || later {
+			return nil, err
+		}
+	}
+	reason := v.Reason
+	if !strings.HasPrefix(reason, mergeWindowReasonBarrier) {
+		reason = mergeWindowReasonBarrier + ": " + reason
+	}
+	return &mergeWindowRefusal{trigger: t, triggerSeq: newestT.Sequence, windowID: *v.MergeWindowID, reason: reason}, nil
+}
+
+// mergeWindowRefusalUnfinished reports whether st is still in the refused
+// pass's state: re-opened (pending, awaiting_host_dispatch), marked for spawn
+// (dispatched), or failed by the settle's own FailStage C but not restored.
+func mergeWindowRefusalUnfinished(st *run.Stage) bool {
+	switch st.State {
+	case run.StageStatePending, run.StageStateAwaitingHostDispatch, run.StageStateDispatched:
+		return true
+	case run.StageStateFailed:
+		return st.FailureReason != nil && strings.HasPrefix(*st.FailureReason, mergeWindowReasonBarrier)
+	}
+	return false
+}
+
+// incompleteMergeWindowRefusal answers the stage's window refusal, or nil. It
+// applies to an implement stage on a server whose queue store keeps windows.
+// Its callers reach only a stage in the refused pass's state: the
+// host-dispatch arms (pending, awaiting_host_dispatch, dispatched) and
+// begin's heal (mergeWindowRefusalUnfinished), so a refusal found here is one
+// whose undo did not finish.
+func (s *Server) incompleteMergeWindowRefusal(ctx context.Context, runRow *run.Run, stage *run.Stage) (*mergeWindowRefusal, error) {
+	if stage.Type != run.StageTypeImplement || s.cfg.AuditRepo == nil {
+		return nil, nil
+	}
+	if s.mergeWindows == nil && s.mergeWindowWiringErr == nil {
+		return nil, nil
+	}
+	return s.newestMergeWindowRefusal(ctx, runRow.ID, stage.ID)
+}
+
+// completeMergeWindowRefusal finishes ref's undo IDEMPOTENTLY from whatever
+// step it reached: the stage half (restoreMergeWindowRefusedStage), then the
+// W1 return to place. The return runs only once the stage is restored, so a
+// failure leaves the entry verifying for the restart resume to retry. The
+// step names the first step that did not land.
+func (s *Server) completeMergeWindowRefusal(ctx context.Context, runID, stageID uuid.UUID, ref *mergeWindowRefusal) (mergeCandidateSettleStep, error) {
+	if step, err := s.restoreMergeWindowRefusedStage(ctx, stageID, ref); err != nil {
+		return step, err
+	}
+	if err := s.mergeCandidateQueueReturnToPrePass(ctx, runID, ref.trigger); err != nil {
+		return mergeCandidateSettled, fmt.Errorf("the stage is restored but returning the pass to its place failed: %w", err)
+	}
+	return mergeCandidateSettled, nil
+}
+
+// restoreMergeWindowRefusedStage is the stage half of ref's undo, idempotent
+// from the step it reached: FailStage C unless already failed, then
+// RestoreFixupStage to the trigger's prior_state (re-parking its review
+// stage). A stage already at its prior state changes nothing.
+func (s *Server) restoreMergeWindowRefusedStage(ctx context.Context, stageID uuid.UUID, ref *mergeWindowRefusal) (mergeCandidateSettleStep, error) {
+	var reviewStageID *uuid.UUID
+	if ref.trigger.ReparkedReviewStageID != "" {
+		rid, err := uuid.Parse(ref.trigger.ReparkedReviewStageID)
+		if err != nil {
+			return mergeCandidateSettleNoLiveTrigger, fmt.Errorf("the refused trigger's re-parked review stage id %q is not a uuid: %w", ref.trigger.ReparkedReviewStageID, err)
+		}
+		reviewStageID = &rid
+	}
+	cur, err := s.cfg.RunRepo.GetStage(ctx, stageID)
+	if err != nil {
+		return mergeCandidateSettleBeforeRestoreFailed, err
+	}
+	prior := run.StageState(ref.trigger.PriorState)
+	if cur.State != prior {
+		if !mergeWindowRefusalUnfinished(cur) {
+			return mergeCandidateSettleBeforeRestoreFailed, fmt.Errorf("%w (state %s)", errMergeWindowRefusalStageMoved, cur.State)
+		}
+		if cur.State != run.StageStateFailed {
+			if _, err := run.FailStage(ctx, s.cfg.RunRepo, stageID, run.FailureC, ref.reason); err != nil {
+				return mergeCandidateSettleBeforeRestoreFailed, err
+			}
+		}
+		if _, err := run.RestoreFixupStage(ctx, s.cfg.RunRepo, stageID, prior, reviewStageID); err != nil {
+			return mergeCandidateSettleRestoreFailed, err
+		}
+	}
+	return mergeCandidateSettled, nil
+}
+
+// healMergeWindowRefusalForBegin is begin's no-live-pass arm (fix-up F2): a
+// crash after the W1 return to place but before the settle's FailStage C or
+// restore leaves the entry held at its place with the implement stage still
+// in the refused pass's state, which begin's prior-state refusal would eject
+// pass_not_startable at the first admission after close. A stage with no
+// unfinished refusal is answered unchanged WITHOUT taking its fence, so the
+// arms after this one (the superseded-fix-up and pending-replacement arms)
+// keep their own bounded fence and refusal. Otherwise, under the stage's
+// admission fence (bounded, stageAdmissionTryWait) it re-reads the refusal,
+// completes the stage half of the undo (restoreMergeWindowRefusedStage) and
+// answers the re-read stage; the entry's phase stays the caller's (no return
+// to place). A busy fence, a read error or an undo error answers a transient
+// refusal, so the entry stays held and the next pump retries.
+func (s *Server) healMergeWindowRefusalForBegin(ctx context.Context, runRow *run.Run, impl *run.Stage) (*run.Stage, *mergeCandidateVerifyRefusal) {
+	if !mergeWindowRefusalUnfinished(impl) {
+		return impl, nil
+	}
+	transient := func(what string, err error) *mergeCandidateVerifyRefusal {
+		return &mergeCandidateVerifyRefusal{Transient: true, Reason: fmt.Sprintf(
+			"%s (%v), so the implement stage %s, whose pass an operator merge window refused, was not restored to its gate; nothing new was started and the next pump retries",
+			what, err, impl.ID)}
+	}
+	ref, err := s.incompleteMergeWindowRefusal(ctx, runRow, impl)
+	if err != nil {
+		return nil, transient("the merge-candidate chain could not be read", err)
+	}
+	if ref == nil {
+		return impl, nil
+	}
+	fctx, unlock, acquired := s.tryHoldStageAdmission(ctx, impl.ID, stageAdmissionTryWait)
+	if !acquired {
+		return nil, transient("the stage's admission fence is busy", errors.New("not acquired"))
+	}
+	defer unlock()
+	// Re-read under the fence: a writer that held it may have finished or
+	// superseded the refusal.
+	if ref, err = s.incompleteMergeWindowRefusal(fctx, runRow, impl); err != nil {
+		return nil, transient("the merge-candidate chain could not be read", err)
+	}
+	if ref == nil {
+		return s.rereadHealedStage(fctx, impl, transient)
+	}
+	if _, err := s.restoreMergeWindowRefusedStage(fctx, impl.ID, ref); err != nil && !errors.Is(err, errMergeWindowRefusalStageMoved) {
+		return nil, transient("completing the refusal's stage undo failed", err)
+	}
+	return s.rereadHealedStage(fctx, impl, transient)
+}
+
+// rereadHealedStage answers the implement stage as it stands after the heal's
+// fenced section, or the heal's transient refusal on a read error.
+func (s *Server) rereadHealedStage(ctx context.Context, impl *run.Stage,
+	transient func(string, error) *mergeCandidateVerifyRefusal) (*run.Stage, *mergeCandidateVerifyRefusal) {
+	cur, err := s.cfg.RunRepo.GetStage(ctx, impl.ID)
+	if err != nil {
+		return nil, transient("the implement stage could not be re-read", err)
+	}
+	return cur, nil
+}
+
+// refuseIncompleteMergeWindowRefusal is every host-dispatch window check's
+// no-live-pass arm (fix-up F1): an implement stage whose window refusal did
+// not finish its undo is completed (completeMergeWindowRefusal) and refused
+// 409 dispatch_not_admissible, reason merge_window_barrier, so no runner is
+// spawned whether or not the window still stands. A read error answers 500
+// dependency_check_failed (fail closed). granted marks a dispatched stage.
+func (s *Server) refuseIncompleteMergeWindowRefusal(w http.ResponseWriter, r *http.Request, runRow *run.Run,
+	stage *run.Stage, granted bool, postUnlock *[]func()) bool {
+	ctx := s.mergeWindowFenceContext(r, stage)
+	ref, err := s.incompleteMergeWindowRefusal(ctx, runRow, stage)
+	if err != nil {
+		s.writeError(w, r, http.StatusInternalServerError, "dependency_check_failed",
+			"could not read the stage's merge-candidate chain to check for an unfinished operator merge-window refusal; nothing was spawned",
+			map[string]any{"run_id": runRow.ID.String(), "stage_id": stage.ID.String(), "error": err.Error()})
+		return true
+	}
+	if ref == nil {
+		return false
+	}
+	step, serr := s.completeMergeWindowRefusal(ctx, runRow.ID, stage.ID, ref)
+	s.queueMergeWindowAdvance(r, runRow.ID, step, postUnlock)
+	details := map[string]any{
+		"stage_id":           stage.ID.String(),
+		"reason":             mergeWindowReasonBarrier,
+		"window_id":          ref.windowID.String(),
+		"trigger_sequence":   ref.triggerSeq,
+		"incomplete_refusal": true,
+		"settled":            step == mergeCandidateSettled,
+	}
+	if granted {
+		details["granted_then_undone"] = true
+	}
+	if step != mergeCandidateSettled {
+		details["settle_step"] = mergeCandidateSettleStepName(step)
+	}
+	if serr != nil {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "host-dispatch: completing an unfinished merge-window refusal did not finish; a retry or the restart resume completes it",
+			slog.String("run_id", runRow.ID.String()), slog.String("stage_id", stage.ID.String()),
+			slog.String("settle_step", mergeCandidateSettleStepName(step)), slog.String("error", serr.Error()))
+	}
+	s.notifyStatusUpdate(ctx, runRow.ID, "merge_window_barrier")
+	s.writeError(w, r, http.StatusConflict, "dispatch_not_admissible",
+		"an operator merge window refused this merge-candidate verify pass and its undo had not finished; the undo was completed instead of spawning, and the pass starts again only from a new admission",
+		details)
+	return true
+}
+
+// resumeMergeWindowRefusal is the restart resume's return_to_place action
+// (X2, fix-up F2): a crash between the W1 verdict and its return to place
+// also precedes the settle's FailStage and restore, so the implement stage is
+// still in its pass state. It completes the undo under the stage's admission
+// fence (completeMergeWindowRefusal), so the first admission after close
+// finds the stage at its gate and starts a new pass. A stage another writer
+// moved, or no refusal on the stage's chain, takes the plain return to place.
+func (s *Server) resumeMergeWindowRefusal(ctx context.Context, runID uuid.UUID) error {
+	impl := s.findImplementStage(ctx, runID)
+	if impl == nil {
+		return s.mergeCandidateQueueReturnToPrePass(ctx, runID, mergeCandidateVerifyTrigger{})
+	}
+	fctx, unlock, acquired := s.tryHoldStageAdmission(ctx, impl.ID, stageAdmissionTryWait)
+	if !acquired {
+		return fmt.Errorf("the implement stage %s's admission fence is busy; nothing was changed and the next pump retries", impl.ID)
+	}
+	defer unlock()
+	ref, err := s.newestMergeWindowRefusal(fctx, runID, impl.ID)
+	if err != nil {
+		return err
+	}
+	if ref == nil {
+		return s.mergeCandidateQueueReturnToPrePass(fctx, runID, mergeCandidateVerifyTrigger{})
+	}
+	if _, err := s.completeMergeWindowRefusal(fctx, runID, impl.ID, ref); err != nil {
+		if errors.Is(err, errMergeWindowRefusalStageMoved) {
+			s.cfg.Logger.LogAttrs(fctx, slog.LevelWarn, "merge queue resume: the merge-window-refused stage moved; returning the entry to its place without restoring it",
+				slog.String("run_id", runID.String()), slog.String("error", err.Error()))
+			return s.mergeCandidateQueueReturnToPrePass(fctx, runID, ref.trigger)
+		}
+		return err
+	}
+	return nil
 }
 
 // --- the lifecycle tick (X7, X8a, W10) ---

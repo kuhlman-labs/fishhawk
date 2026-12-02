@@ -72,8 +72,9 @@ settle carries.
   (`fishhawk_rebase_run_branch` resolves and re-queues); then re-anchor and
   act on `mergeCandidateVerifyState`: unverified → start (refusal → ejected
   `pass_not_startable`, except a `Transient` refusal — begin's
-  superseded-fix-up arm, #4391, or its fenced pending-replacement arm, #4811,
-  missing its bounded admission fence — which
+  superseded-fix-up arm, #4391, its fenced pending-replacement arm, #4811,
+  or its unfinished merge-window-refusal arm, #5753, missing its bounded
+  admission fence or failing its read or undo — which
   `Unadmit`s like the transient failures below), in_flight → phase `verifying`, passed/not_required →
   phase `passed`, failed → ejected `verify_failed`. A TRANSIENT failure (run
   or PR unreadable, behind-probe error, non-conflict advance refusal,
@@ -2406,8 +2407,9 @@ gate). Store half: `backend/internal/mergequeue/README.md` (`Resumer`,
   E89). Actions, closed: `reclaim`, `apply_verdict`, `eject`,
   `record_unverified`, `redispatch_pass`, `return_to_place` (ADR-156 X2,
   #5753: a not_executed verdict carrying `merge_window_id` on a verifying
-  entry; the crash-split window refusal is finished, the entry returns to
-  held at its original place), `settle_merged`, `settle_pr_merged`,
+  entry; the crash-split window refusal is finished: its FailStage C and
+  stage restore are completed, then the entry returns to held at its
+  original place), `settle_merged`, `settle_pr_merged`,
   `drop_pr_closed`, `redecide`, `hold`. Every row is
   appended BEFORE its action and fails closed (held `resume_unrecorded`,
   nothing changed, R8d). Only `hold` rows are deduped (same entry, step,
@@ -2607,7 +2609,17 @@ REST verbs). Delivery is PARTIAL; the remaining lines are listed at the end.
   grant settles the trigger `not_executed` with `merge_window_id`, which
   returns the entry to held at its ORIGINAL place; the next admission after
   close re-admits it first. Accepted consequence (C1): a pre-open pass whose
-  runner never started is returned to its place, not run.
+  runner never started is returned to its place, not run. Incomplete-refusal
+  recovery: the settle records the verdict BEFORE FailStage C and the
+  restore, so when those are interrupted (an error or a crash) the stage's
+  newest verdict, a window refusal with no later trigger or re-open, is the
+  evidence: the pre-check, the post-CAS re-check and the dispatched arm
+  complete the undo idempotently (FailStage C unless failed, the restore,
+  then the return to place) and answer the same 409 whether or not the
+  window still stands, the restart resume's `return_to_place` completes the
+  same undo for a verifying entry, and the first admission after close
+  completes the stage half for an entry the W1 return already held, so the
+  pass starts only from a new admission at the restored gate.
 - **Return-to-place revision (C8).** The return reuses the un-admit
   transition: it does not change `train_revision` or the live candidates
   (store test `store_window_barrier_test.go`).

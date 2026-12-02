@@ -319,6 +319,109 @@ func TestMergeWindowSlotGrant_DispatchedArmRefuses(t *testing.T) {
 	f.requireReturnedToPlace(a, b, win, before)
 }
 
+// TestMergeWindowSlotGrant_IncompleteRefusalRefuses (#5753 fix-up F1): the
+// exact post-verdict, pre-FailStage state a window refusal's settle leaves
+// when FailStage errors or the process stops: the not_executed verdict with
+// merge_window_id consumed the trigger (no live trigger), the stage is still
+// in its pass state, nothing was restored and the W1 return never ran (A is
+// still verifying). Host dispatch must refuse 409 merge_window_barrier with no
+// spawn, complete the undo (implement back to succeeded, review back to
+// awaiting_approval) and return A to held at its place, whether or not the
+// window still stands. Cases: dispatched (the dispatched arm) with the window
+// standing and with it already closed, and pending (the pre-check).
+// Counterfactual: make incompleteMergeWindowRefusal answer nil and the
+// dispatched cases answer 200 transitioned=false, the pending case 200
+// transitioned=true: RED.
+func TestMergeWindowSlotGrant_IncompleteRefusalRefuses(t *testing.T) {
+	cases := []struct {
+		name    string
+		stage   run.StageState
+		closed  bool
+		granted bool
+	}{
+		{"dispatched, window stands", run.StageStateDispatched, false, true},
+		{"dispatched, window closed", run.StageStateDispatched, true, true},
+		{"pending, window stands", run.StageStatePending, false, false},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			f := newMCQFixture(t)
+			a, b := f.wave()
+			before := f.requireState(a, mergequeue.StateLive, "")
+			f.setStage(a.impl.ID, tc.stage)
+			base := f.windowBase(a)
+			win := f.openWindow(base, int64(510+i))
+			mwpWindowVerdict(f, a, before.AnchoredHeadSHA, win)
+			if tc.closed {
+				if _, released, err := f.store.ReleaseMergeWindow(ctx, win.ID, base, "github:ops",
+					f.srv.mergeWindowReleasedRecord(audit.ActorUser, "github:ops", nil)); err != nil || !released {
+					t.Fatalf("release = %v, %v; want released", released, err)
+				}
+			}
+			if live, err := f.srv.liveMergeCandidateTrigger(ctx, a.id, a.impl.ID); err != nil || live != nil {
+				t.Fatalf("live trigger = %+v, %v; want none (the verdict consumed it)", live, err)
+			}
+			if st := f.stageState(a.impl.ID); st != tc.stage {
+				t.Fatalf("A implement = %s, want %s (the seeded pass state)", st, tc.stage)
+			}
+
+			w := postHostDispatch(t, f.srv, a.id, a.impl.ID, withHostDispatchOperator)
+			if w.Code != http.StatusConflict {
+				t.Fatalf("host dispatch = %d, want 409 (no spawn after an unfinished window refusal):\n%s", w.Code, w.Body.String())
+			}
+			code, details := hostDispatchDetails(t, w.Body.Bytes())
+			if code != "dispatch_not_admissible" || details["reason"] != mergeWindowReasonBarrier ||
+				details["window_id"] != win.ID.String() || details["incomplete_refusal"] != true || details["settled"] != true {
+				t.Fatalf("refusal = %s %+v, want dispatch_not_admissible merge_window_barrier, incomplete_refusal, settled, naming %s", code, details, win.ID)
+			}
+			if _, granted := details["granted_then_undone"]; granted != tc.granted {
+				t.Fatalf("refusal = %+v: granted_then_undone present %v, want %v", details, granted, tc.granted)
+			}
+			if st := f.stageState(a.impl.ID); st != run.StageStateSucceeded {
+				t.Fatalf("A implement = %s, want restored to succeeded", st)
+			}
+			if st := f.stageState(a.review.ID); st != run.StageStateAwaitingApproval {
+				t.Fatalf("A review = %s, want re-parked awaiting_approval", st)
+			}
+			f.requireReturnedToPlace(a, b, win, before)
+			if n := len(f.verdicts(a)); n != 1 {
+				t.Fatalf("A verdicts = %d, want 1 (the completion appends no second verdict)", n)
+			}
+		})
+	}
+}
+
+// TestMergeWindowSlotGrant_LaterReopenNotRefused: a window refusal's verdict
+// is the newest merge_candidate_verified row, but a LATER re-open owns the
+// stage (a stage_fixup_triggered row sequenced after the verdict re-opened
+// it pending). That pending stage is a fix-up pass, not the refused one, so
+// host dispatch admits it (200) and restores nothing. Counterfactual: drop
+// the later-re-open check in newestMergeWindowRefusal and the fix-up is
+// refused 409 merge_window_barrier: RED.
+func TestMergeWindowSlotGrant_LaterReopenNotRefused(t *testing.T) {
+	f := newMCQFixture(t)
+	a, _ := f.wave()
+	before := f.requireState(a, mergequeue.StateLive, "")
+	win := f.openWindow(f.windowBase(a), 520)
+	mwpWindowVerdict(f, a, before.AnchoredHeadSHA, win)
+	kind, subj, stage := audit.ActorUser, "github:ops", a.impl.ID
+	if _, err := f.audit.AppendChained(context.Background(), audit.ChainAppendParams{RunID: a.id, StageID: &stage,
+		Timestamp: time.Now().UTC(), Category: CategoryStageFixupTriggered, ActorKind: &kind, ActorSubject: &subj,
+		Payload: []byte(`{"reason":"operator fix-up"}`)}); err != nil {
+		t.Fatalf("seed the later fix-up re-open: %v", err)
+	}
+	f.setStage(a.impl.ID, run.StageStatePending)
+
+	w := postHostDispatch(t, f.srv, a.id, a.impl.ID, withHostDispatchOperator)
+	if w.Code != http.StatusOK {
+		t.Fatalf("host dispatch = %d, want 200 (a later re-open owns the stage):\n%s", w.Code, w.Body.String())
+	}
+	if st := f.stageState(a.impl.ID); st != run.StageStateDispatched {
+		t.Fatalf("A implement = %s, want dispatched", st)
+	}
+}
+
 // --- X7 / X8a: the lifecycle tick ---
 
 // TestMergeWindowTick_BoundsUnderForgeFailure: the forge fails EVERY read. A

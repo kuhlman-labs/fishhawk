@@ -311,9 +311,10 @@ func (s *Server) decideMergeQueueResumeVerifying(ctx context.Context, e mergeque
 	}
 	// ADR-156 X2 (#5753): a not_executed verdict carrying merge_window_id is a
 	// slot-grant window refusal. Its W1 return to place runs after the verdict
-	// commits, so a crash between them leaves the entry verifying; the resume
-	// finishes the return (held at its original place) instead of recording
-	// it unverified. A train candidate's refusal, or an entry in any other
+	// commits, so a crash between them leaves the entry verifying (and the
+	// implement stage in its pass state); the resume completes the stage
+	// restore and the return (held at its original place) instead of
+	// recording it unverified. A train candidate's refusal, or an entry in any other
 	// phase, holds: the window refusal never marks an entry unverified.
 	if verdict.MergeWindowID != nil { // ADR-156 X2 crash-split window refusal
 		if e.Phase == mergequeue.PhaseVerifying && verdict.CandidateID == "" {
@@ -450,8 +451,9 @@ func (s *Server) mergeQueueResumeLiveEntry(ctx context.Context, e mergequeue.Ent
 //     operator's fishhawk_rebase_run_branch, as ADR-092 does.
 //   - a not_executed merge-window refusal (merge_window_id) on a verifying
 //     entry → return_to_place (ADR-156 X2): the W1 return a crash split from
-//     its verdict; the entry is held at its original place. No redispatch
-//     row is written while a window stands on the base.
+//     its verdict; the settle's FailStage C and restore are completed first
+//     (that crash precedes them), then the entry is held at its original
+//     place. No redispatch row is written while a window stands on the base.
 //   - no verdict and no trigger → hold, nothing written.
 //
 // Every state-changing action appends merge_queue_resumed BEFORE it acts; an
@@ -518,8 +520,8 @@ func (s *Server) mergeQueueResumeVerifying(ctx context.Context, e mergequeue.Ent
 			if !record(d.action, d.reason, "") {
 				return nil
 			}
-			if err := s.mergeCandidateQueueReturnToPrePass(lctx, cur.RunID, mergeCandidateVerifyTrigger{}); err != nil {
-				log(slog.LevelWarn, "merge queue resume: returning the merge-window-refused entry to its place failed; the next pump retries",
+			if err := s.resumeMergeWindowRefusal(lctx, cur.RunID); err != nil { // fix-up F2: also completes the stage restore
+				log(slog.LevelWarn, "merge queue resume: completing the merge-window refusal and returning the entry to its place failed; the next pump retries",
 					slog.String("error", err.Error()))
 			}
 			return nil

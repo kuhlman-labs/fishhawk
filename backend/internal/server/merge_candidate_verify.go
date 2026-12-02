@@ -564,6 +564,19 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 		return &mergeCandidateVerifyStart{State: mergeCandidateStateInFlight, StageID: impl.ID, Triggered: true}, nil
 	}
 
+	// UNFINISHED WINDOW REFUSAL (ADR-156 W1, #5753 fix-up F2). No live pass,
+	// and the stage is still in the state of a pass an operator merge window
+	// refused whose settle stopped after its verdict: complete the stage undo
+	// first, so the admission re-opens it from its gate instead of ejecting
+	// the entry pass_not_startable.
+	if live == nil {
+		healed, refusal := s.healMergeWindowRefusalForBegin(ctx, runRow, impl)
+		if refusal != nil {
+			return nil, refusal
+		}
+		impl = healed
+	}
+
 	// SUPERSEDED-FIX-UP (#4391). No live pass, and the stage is pending or
 	// awaiting_host_dispatch behind a queued D6 fix-up the operator's
 	// rerun_failed_verify superseded (a stage_fixup_superseded marker names
