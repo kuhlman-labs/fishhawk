@@ -1,7 +1,9 @@
 package audit
 
 import (
+	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -1051,6 +1053,46 @@ func TestKnownCategories_AmendmentPark(t *testing.T) {
 	for _, c := range want {
 		if !gotSet[c] {
 			t.Errorf("SuggestCategories(scope_amendment_pending, 4) = %v, want it to keep %q", got, c)
+		}
+	}
+}
+
+// TestKnownCategories_DispatchHoldWatch pins the four #5714 (E116.5, ADR-151
+// D2(a)) watch-set dispatch hold kinds (server/run_dispatch_hold_watch.go). An
+// unregistered category reddens TestKnownCategoriesCoversEmittedCategories and
+// is un-awaitable through fishhawk_await_audit. All four are INTERNAL, so each
+// registry line must say INTERNAL and name the kind's run-bound readability
+// (reads.go's deny-list enforces it). The paired not-an-activity-category
+// assertion (issuecomment.RendersActivity is false) lives in
+// server/run_dispatch_hold_watch_test.go, because this package cannot import
+// issuecomment.
+//
+// Counterfactual: delete any of the four map entries, or drop INTERNAL or the
+// readability phrase from its comment, and this test goes RED naming it.
+func TestKnownCategories_DispatchHoldWatch(t *testing.T) {
+	src, err := os.ReadFile("categories.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for c, readability := range map[string]string{
+		"run_dispatch_hold_renewed":         "WITHHELD from run-bound readers",
+		"run_dispatch_hold_clear_refused":   "run-bound-readable",
+		"run_dispatch_hold_notice":          "WITHHELD from run-bound readers",
+		"run_dispatch_hold_delay_escalated": "WITHHELD from run-bound readers",
+	} {
+		if !IsKnownCategory(c) {
+			t.Errorf("%s is not in KnownCategories; fishhawk_await_audit would reject a wait armed on it", c)
+			continue
+		}
+		var line string
+		for _, l := range strings.Split(string(src), "\n") {
+			if strings.HasPrefix(strings.TrimSpace(l), strconv.Quote(c)+":") {
+				line = l
+				break
+			}
+		}
+		if !strings.Contains(line, "INTERNAL") || !strings.Contains(line, readability) || !strings.Contains(line, "interim ADR-106") {
+			t.Errorf("%s registry line = %q; want it to say INTERNAL, %q and interim ADR-106", c, line, readability)
 		}
 	}
 }
