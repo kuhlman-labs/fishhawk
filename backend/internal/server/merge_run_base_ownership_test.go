@@ -549,10 +549,16 @@ SELECT r.account_id, $1, $2, $3, $4, 'hr', 'c', 0 FROM runs r WHERE r.id = $4`, 
 //
 // #5877: asserted while baseOwnParkStore parks the enqueue's detached pump,
 // then released and drained so no pump outlives the test. The drained end
-// state is deliberately not pinned to "held": the queue's admission
-// (AdmitNext) consults occupancies, not landing reservations, so on this
-// fixture (the reservation's entry sits on another base) the pump admits and
-// merges A. What this test owns is that merge_run never merged A inline.
+// state is pinned as OBSERVED, not as endorsed: approval condition H1 asked
+// for "A neither admitted nor merged while the reservation stands", but the
+// queue's admission (AdmitNext) consults occupancies, not landing
+// reservations, so on this fixture (the reservation's entry sits on another
+// base) the pump admits A and merge-on-pass merges it through the pinned
+// queue merge (forge calls [ha], inline 0). Pinning it makes a change in
+// either direction visible; a queue that starts honouring the reservation
+// turns this assertion red on purpose, and that change should update it to
+// "held" with no forge call. What this test owns is that merge_run itself
+// never merged A inline.
 func TestBaseOwnMergeRun_ReservationEnqueues(t *testing.T) {
 	w, m := newMQEWorld(t)
 	c := w.verified("c", "hc")
@@ -570,8 +576,9 @@ func TestBaseOwnMergeRun_ReservationEnqueues(t *testing.T) {
 	w.baseOwnRequireNothingMerged(m, a)
 	park.open()
 	w.srv.bgMergeQueuePump.Wait()
-	if m.inlineCalls() != 0 {
-		t.Fatalf("inline merges = %d after the pump drained, want 0 (queued, never merged inline)", m.inlineCalls())
+	if e := w.storeEntry(a); e.State != mergequeue.StateMerged || fmt.Sprint(w.merger.calls()) != "[ha]" || m.inlineCalls() != 0 {
+		t.Fatalf("A = %s pinned %v inline %d after the pump drained, want merged through the queue ([ha]) and never inline",
+			e.State, w.merger.calls(), m.inlineCalls())
 	}
 }
 
