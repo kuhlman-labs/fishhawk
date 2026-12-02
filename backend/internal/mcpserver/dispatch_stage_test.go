@@ -3152,12 +3152,19 @@ func TestDispatchStage_Description_HostCapacity(t *testing.T) {
 		// host-spawn verb surfaces the marker's capacity_warning.
 		"specialist jobs admit through local-verify:<host> and hold no host capacity slot either",
 		"A differing sent value only earns a capacity_warning, which every host-spawn verb surfaces in its warnings",
+		// #4019 (ADR-115): preview-target is a declared host group, and a
+		// stage_environment opt-in cannot declare it.
+		"An acceptance stage that declares the host preview-target group also serializes on that shared preview slot",
+		"an acceptance stage whose target opts into the per-stage environment (target.stage_environment, ADR-115) cannot declare it, gets its own runner-allocated port block and does not serialize on the slot",
 	} {
 		if !strings.Contains(desc, want) {
 			t.Errorf("fishhawk_dispatch_stage description missing %q:\n%s", want, desc)
 		}
 	}
 	for _, gone := range []string{
+		// #4019: acceptance serializes on preview-target only when it
+		// declares the host group.
+		"Acceptance also serializes on its shared preview slot",
 		"Only a local implement",
 		"plan stages may overlap",
 		"never blocks later stages on capacity",
