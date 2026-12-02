@@ -3098,6 +3098,10 @@ _HD_ENV_PASSTHROUGH=(USER LOGNAME SHELL LANG XDG_STATE_HOME DOCKER_HOST DOCKER_C
 # #5663: the container gate bounds (--memory / --cpus per gate container and
 # Postgres service); non-secret, read by the runner at startup.
 _HD_ENV_PASSTHROUGH+=(FISHHAWK_GATE_MEMORY FISHHAWK_GATE_CPUS)
+# #5819: the module-lane switch, a non-secret 0/1 value consumed by the runner's
+# strict parser (configureGateIsolation), which pins it into every gate. It
+# takes effect at the next stack reload.
+_HD_ENV_PASSTHROUGH+=(FISHHAWK_TEST_OVERLAP)
 typeset -ga _HD_ENV
 _host_dispatch_env() {
   local token="$1" name
