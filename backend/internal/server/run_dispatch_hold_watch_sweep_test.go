@@ -1,0 +1,403 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+)
+
+// holdSweepCountEvaluate replaces the sweep's per-run evaluation with a
+// counter that delegates to the real evaluator, and optionally runs extra (a
+// stand-in for a release the shared evaluator commits).
+func holdSweepCountEvaluate(t *testing.T, extra func(runID uuid.UUID)) map[uuid.UUID]int {
+	t.Helper()
+	var mu sync.Mutex
+	calls := map[uuid.UUID]int{}
+	prev := holdSweepEvaluate
+	holdSweepEvaluate = func(s *Server, ctx context.Context, runID uuid.UUID) (*runDispatchHoldPayload, error) {
+		mu.Lock()
+		calls[runID]++
+		mu.Unlock()
+		if extra != nil {
+			extra(runID)
+		}
+		return prev(s, ctx, runID)
+	}
+	t.Cleanup(func() { holdSweepEvaluate = prev })
+	return calls
+}
+
+// S1 (R6): a watch episode older than any window is still swept: 600 newer
+// operator set rows on other runs land after it, and one tick delivers its
+// notice.
+func TestHoldSweep_CoversRowsOlderThanAnyWindow(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	target := f.newRun()
+	f.aud.seed(t, target.ID, CategoryRunDispatchHoldSet, f.clock().Add(-48*time.Hour), "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 60, nil))
+	for i := 0; i < 600; i++ {
+		f.aud.seed(t, uuid.New(), CategoryRunDispatchHoldSet, f.clock(), "github:op", map[string]any{"action": "set", "reason": "r", "actor": "github:op"})
+	}
+	f.s.sweepWatchHolds(context.Background(), newHoldSweepState())
+	if p := holdNoticePhases(f.aud.rows(target.ID, CategoryRunDispatchHoldNotice)); p["sent/operator"] != 1 {
+		t.Errorf("old episode's notice rows = %v, want one sent", p)
+	}
+}
+
+// S2 (R6): a TERMINAL run with an expired-release row and a failed notice is
+// retried by one tick.
+func TestHoldSweep_TerminalRunOutstandingNoticeRetried(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	r := f.newRun()
+	f.rr.mu.Lock()
+	r.State = "cancelled"
+	f.rr.mu.Unlock()
+	set := f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock().Add(-2*time.Hour), "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 60, nil))
+	rel := f.aud.seed(t, r.ID, CategoryRunDispatchHoldCleared, f.clock().Add(-time.Hour), runDispatchHoldSystemActor,
+		holdNoticeClear(set.Sequence, "expired", runDispatchHoldSystemActor, dispatchHoldReleaseExpired))
+	for _, act := range []int64{set.Sequence, rel.Sequence} {
+		c := f.aud.seed(t, r.ID, CategoryRunDispatchHoldNotice, f.clock().Add(-time.Hour), runDispatchHoldSystemActor,
+			dispatchHoldNoticePayload{Phase: holdNoticePhaseClaimed, ActSequence: act, Recipient: holdNoticeRecipientOperator, Attempt: 1})
+		f.aud.seed(t, r.ID, CategoryRunDispatchHoldNotice, f.clock().Add(-time.Hour), runDispatchHoldSystemActor,
+			dispatchHoldNoticePayload{Phase: holdNoticePhaseFailed, ActSequence: act, Recipient: holdNoticeRecipientOperator, ClaimSequence: c.Sequence, ErrorClass: "send_failed"})
+	}
+	f.s.sweepWatchHolds(context.Background(), newHoldSweepState())
+	if p := holdNoticePhases(f.aud.rows(r.ID, CategoryRunDispatchHoldNotice)); p["sent/operator"] != 2 {
+		t.Errorf("terminal run notice rows = %v, want both obligations sent", p)
+	}
+	if n := len(f.sender.all()); n != 2 {
+		t.Errorf("crew sends = %d, want 2", n)
+	}
+}
+
+// S3: the sweep escalates a crossed delay with no client read of any held run
+// (no handler is called; the tick alone).
+func TestHoldSweep_EscalatesWithoutTraffic(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	a := f.newRun()
+	holdDelaySeedEpisode(t, f, a.ID, "campaign:c", 60, f.clock().Add(-3*time.Hour), 70*time.Minute)
+	tick := f.s.sweepWatchHolds(context.Background(), newHoldSweepState())
+	if tick.KeysEvaluated != 1 || len(holdDelayEscalations(f)) != 1 {
+		t.Errorf("tick = %+v escalations = %d; want one key evaluated and one escalation", tick, len(holdDelayEscalations(f)))
+	}
+}
+
+// S4: rows of every account are swept, and each key is evaluated in its own
+// account's partition.
+func TestHoldSweep_CrossAccountRows(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	a, b := f.newRun(), f.newRun()
+	accA, accB := uuid.New(), uuid.New()
+	for _, c := range []struct {
+		run *uuid.UUID
+		acc uuid.UUID
+	}{{&a.ID, accA}, {&b.ID, accB}} {
+		e := holdDelaySeedEpisode(t, f, *c.run, "campaign:c", 60, f.clock().Add(-3*time.Hour), 70*time.Minute)
+		f.aud.mu.Lock()
+		acc := c.acc
+		e.AccountID = &acc
+		f.aud.mu.Unlock()
+	}
+	tick := f.s.sweepWatchHolds(context.Background(), newHoldSweepState())
+	if tick.RunsEvaluated != 2 || tick.KeysEvaluated != 2 {
+		t.Errorf("tick = %+v, want both accounts' runs and keys", tick)
+	}
+	if n := len(holdDelayEscalations(f)); n != 2 {
+		t.Errorf("escalations = %d, want one per account's key", n)
+	}
+}
+
+// S5: a settled run is not re-read; a new set row on it unsettles it.
+func TestHoldSweep_SettledRunSkippedUntilNewSet(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	r := f.newRun()
+	set := f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 60, nil))
+	f.aud.seed(t, r.ID, CategoryRunDispatchHoldCleared, f.clock(), "watch/o/r", holdNoticeClear(set.Sequence, "done", "watch/o/r", ""))
+	calls := holdSweepCountEvaluate(t, nil)
+	st := newHoldSweepState()
+	f.s.sweepWatchHolds(context.Background(), st)
+	f.advance(time.Minute)
+	f.s.sweepWatchHolds(context.Background(), st)
+	if calls[r.ID] != 1 {
+		t.Fatalf("settled run evaluated %d times over two ticks, want 1", calls[r.ID])
+	}
+	f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r", holdNoticeWatchSet("r2", "campaign:c", 60, nil))
+	f.s.sweepWatchHolds(context.Background(), st)
+	if calls[r.ID] != 2 {
+		t.Errorf("a new set row did not unsettle the run: %d evaluations, want 2", calls[r.ID])
+	}
+}
+
+// Q1 (expiry): a run examined BEFORE its expiry is settled only until that
+// expiry; once the clock passes it the next tick re-evaluates the run, and the
+// release the shared evaluator commits there is noticed in the same tick.
+// (The stand-in below commits the release; the evaluator's own expiry branch
+// is slice 3's and is pinned there.)
+func TestHoldSweep_SettledUntilExpiryThenReleased(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	r := f.newRun()
+	exp := f.clock().Add(30 * time.Minute)
+	set := f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 600, map[string]any{"expires_at": exp}))
+	released := false
+	calls := holdSweepCountEvaluate(t, func(runID uuid.UUID) {
+		if runID == r.ID && !f.clock().Before(exp) && !released {
+			released = true
+			f.aud.seed(t, r.ID, CategoryRunDispatchHoldCleared, f.clock(), runDispatchHoldSystemActor,
+				holdNoticeClear(set.Sequence, "expired", runDispatchHoldSystemActor, dispatchHoldReleaseExpired))
+		}
+	})
+	st := newHoldSweepState()
+	f.s.sweepWatchHolds(context.Background(), st)
+	f.advance(10 * time.Minute)
+	f.s.sweepWatchHolds(context.Background(), st)
+	if calls[r.ID] != 1 {
+		t.Fatalf("before expiry: %d evaluations, want 1 (settled until expiry)", calls[r.ID])
+	}
+	f.advance(25 * time.Minute) // past expiry
+	f.s.sweepWatchHolds(context.Background(), st)
+	if calls[r.ID] != 2 || !released {
+		t.Fatalf("after expiry: %d evaluations, released %v; want the next tick to re-evaluate and release", calls[r.ID], released)
+	}
+	if p := holdNoticePhases(f.aud.rows(r.ID, CategoryRunDispatchHoldNotice)); p["sent/operator"] != 2 {
+		t.Errorf("notice rows = %v, want the set and the expiry release noticed", p)
+	}
+}
+
+// Q1 (delay): a key examined BEFORE its threshold is crossed escalates on the
+// first tick after the projected crossing, not never.
+func TestHoldSweep_DelayThresholdCrossedAfterFirstExamination(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	a := f.newRun()
+	f.aud.seed(t, a.ID, CategoryRunDispatchHoldSet, f.clock().Add(-40*time.Minute), "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 60, nil))
+	st := newHoldSweepState()
+	f.s.sweepWatchHolds(context.Background(), st)
+	if n := len(holdDelayEscalations(f)); n != 0 {
+		t.Fatalf("escalated below threshold: %d", n)
+	}
+	f.advance(10 * time.Minute) // 50 minutes: still below; the key stays cached
+	if tick := f.s.sweepWatchHolds(context.Background(), st); tick.KeysSkipped != 1 {
+		t.Errorf("tick before the crossing = %+v, want the key skipped", tick)
+	}
+	f.advance(11 * time.Minute) // 61 minutes
+	f.s.sweepWatchHolds(context.Background(), st)
+	if n := len(holdDelayEscalations(f)); n != 1 {
+		t.Errorf("escalations after the crossing = %d, want 1", n)
+	}
+}
+
+// A listing failure skips the tick and changes nothing.
+func TestHoldSweep_ListingFailureSkipsTick(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	f.s.cfg.AuditRepo = &holdSweepFailingList{f.aud}
+	if tick := f.s.sweepWatchHolds(context.Background(), newHoldSweepState()); tick != (holdSweepTick{}) {
+		t.Errorf("tick = %+v, want nothing evaluated", tick)
+	}
+}
+
+type holdSweepFailingList struct{ *holdNoticeAudit }
+
+func (h *holdSweepFailingList) ListAll(context.Context, audit.ListAllParams) ([]*audit.Entry, error) {
+	return nil, context.DeadlineExceeded
+}
+
+// holdSweepStubEvaluate replaces the sweep's per-run evaluation with a no-op
+// returning err, so a test sees the sweep's own settle logic.
+func holdSweepStubEvaluate(t *testing.T, err error) *int {
+	t.Helper()
+	var mu sync.Mutex
+	calls := 0
+	prev := holdSweepEvaluate
+	holdSweepEvaluate = func(*Server, context.Context, uuid.UUID) (*runDispatchHoldPayload, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		return nil, err
+	}
+	t.Cleanup(func() { holdSweepEvaluate = prev })
+	return &calls
+}
+
+// The loop sweeps at boot and on each tick, and returns (drained by the
+// notice group) when ctx is cancelled.
+func TestHoldSweep_RunLoopTicksUntilCancelled(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	r := f.newRun()
+	f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 60, nil))
+	var mu sync.Mutex
+	calls := 0
+	ticked := make(chan struct{})
+	prev := holdSweepEvaluate
+	holdSweepEvaluate = func(*Server, context.Context, uuid.UUID) (*runDispatchHoldPayload, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		if calls == 2 {
+			close(ticked)
+		}
+		return nil, errors.New("never settled")
+	}
+	t.Cleanup(func() { holdSweepEvaluate = prev })
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { f.s.RunWatchHoldSweep(ctx, time.Millisecond); close(done) }()
+	select {
+	case <-ticked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the sweep never ran a tick after its boot sweep")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the sweep did not return after cancel")
+	}
+	f.s.waitHoldNotices()
+}
+
+// No audit repository, and junk listing rows (nil, run-less, other
+// category), sweep nothing.
+func TestHoldSweep_NothingToSweep(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	f.s.cfg.AuditRepo = nil
+	if tick := f.s.sweepWatchHolds(context.Background(), newHoldSweepState()); tick != (holdSweepTick{}) {
+		t.Errorf("tick with no audit repository = %+v, want nothing", tick)
+	}
+	f.s.cfg.AuditRepo = &holdSweepJunkList{f.aud}
+	if tick := f.s.sweepWatchHolds(context.Background(), newHoldSweepState()); tick != (holdSweepTick{}) {
+		t.Errorf("tick over junk rows = %+v, want nothing", tick)
+	}
+	if holdSweepEnded(&audit.Entry{Sequence: 1}, []*audit.Entry{nil}) {
+		t.Error("a nil cleared row ended a set")
+	}
+}
+
+type holdSweepJunkList struct{ *holdNoticeAudit }
+
+func (h *holdSweepJunkList) ListAll(context.Context, audit.ListAllParams) ([]*audit.Entry, error) {
+	id := uuid.New()
+	return []*audit.Entry{nil, {Sequence: 1, Category: CategoryRunDispatchHoldSet}, {Sequence: 2, RunID: &id, Category: CategoryRunDispatchHoldCleared}}, nil
+}
+
+// A run whose evaluation or notice delivery fails, or whose notice is due
+// now, is never settled: the next tick evaluates it again.
+func TestHoldSweep_FailedRunNotSettled(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		setup func(f *holdNoticeFixture)
+		evErr error
+	}{
+		{"evaluation fails", func(*holdNoticeFixture) {}, errors.New("evaluation failed")},
+		{"no mailbox", func(*holdNoticeFixture) { holdNoticeMailbox = func(*Server) holdNoticeSender { return nil } }, nil},
+		{"notice due now", func(f *holdNoticeFixture) { f.sender.fail = 100 }, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newHoldNoticeFixture(t)
+			r := f.newRun()
+			f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 600, nil))
+			c.setup(f)
+			calls := holdSweepStubEvaluate(t, c.evErr)
+			st := newHoldSweepState()
+			f.s.sweepWatchHolds(context.Background(), st)
+			tick := f.s.sweepWatchHolds(context.Background(), st)
+			if *calls != 2 || tick.RunsEvaluated != 1 || tick.RunsSkipped != 0 {
+				t.Errorf("evaluations = %d, second tick %+v; want the run re-evaluated", *calls, tick)
+			}
+			if _, ok := st.runs[r.ID]; ok {
+				t.Error("an unsettled run is cached")
+			}
+		})
+	}
+}
+
+// A notice in flight on another caller settles the run only until its lease
+// ends.
+func TestHoldSweep_NoticeInFlightSettledUntilLease(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	r := f.newRun()
+	set := f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 600, nil))
+	f.aud.seed(t, r.ID, CategoryRunDispatchHoldNotice, f.clock(), runDispatchHoldSystemActor,
+		dispatchHoldNoticePayload{Phase: holdNoticePhaseClaimed, ActSequence: set.Sequence, Recipient: holdNoticeRecipientOperator, Attempt: 1})
+	holdSweepStubEvaluate(t, nil)
+	settled, until := f.s.sweepWatchHoldRun(context.Background(), r.ID, f.clock())
+	if !settled || !until.Equal(f.clock().Add(holdNoticeClaimLease)) {
+		t.Errorf("= %v until %v; want settled until the claim lease ends", settled, until)
+	}
+}
+
+// An owed release or repair, an until_merged wait and a failed chain read
+// each leave the run unsettled.
+func TestHoldSweep_OwedWorkNotSettled(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		seed func(f *holdNoticeFixture, runID uuid.UUID)
+		fail func(string, int) bool
+	}{
+		{"supersede release missing", func(f *holdNoticeFixture, id uuid.UUID) {
+			s := f.aud.seed(t, id, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 600, nil))
+			f.aud.seed(t, id, CategoryRunDispatchHoldSet, f.clock(), "github:op", map[string]any{
+				"action": "set", "reason": "fo", "actor": "github:op", "supersedes_watch_set_sequence": s.Sequence,
+				"setter": dispatchHoldSetter{Kind: dispatchHoldSetterOperator, Subject: "github:op"}})
+		}, nil},
+		{"until_merged active", func(f *holdNoticeFixture, id uuid.UUID) {
+			f.aud.seed(t, id, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 600, map[string]any{
+				"until_merged": []untilMergedTarget{{RunID: uuid.NewString(), Ref: "#1", PRNumber: 1}}}))
+		}, nil},
+		{"lapsed with no release", func(f *holdNoticeFixture, id uuid.UUID) {
+			f.aud.seed(t, id, CategoryRunDispatchHoldSet, f.clock().Add(-time.Hour), "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 600, map[string]any{
+				"expires_at": f.clock().Add(-time.Minute)}))
+		}, nil},
+		{"set read", nil, holdFaultOnCall(CategoryRunDispatchHoldSet, 2)},
+		{"cleared read", nil, holdFaultOnCall(CategoryRunDispatchHoldCleared, 2)},
+		{"renewed read", nil, holdFaultOnCall(CategoryRunDispatchHoldRenewed, 2)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newHoldNoticeFixture(t)
+			r := f.newRun()
+			if c.seed != nil {
+				c.seed(f, r.ID)
+			} else {
+				f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 600, nil))
+			}
+			if c.fail != nil {
+				f.fault(c.fail, nil)
+			}
+			holdSweepStubEvaluate(t, nil)
+			if settled, _ := f.s.sweepWatchHoldRun(context.Background(), r.ID, f.clock()); settled {
+				t.Error("the run settled, want it re-evaluated next tick")
+			}
+		})
+	}
+}
+
+// A key whose delay evaluation fails, or whose escalation send failed (due
+// now), is never cached.
+func TestHoldSweep_DelayKeyNotSettledOnFailure(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		setup func(f *holdNoticeFixture)
+	}{
+		{"evaluation fails", func(f *holdNoticeFixture) { f.fault(holdFaultOn(CategoryRunDispatchHoldDelayEscalated), nil) }},
+		{"send failed", func(f *holdNoticeFixture) { f.sender.fail = 100 }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newHoldNoticeFixture(t)
+			a := f.newRun()
+			holdDelaySeedEpisode(t, f, a.ID, "campaign:c", 60, f.clock().Add(-3*time.Hour), 70*time.Minute)
+			c.setup(f)
+			holdSweepStubEvaluate(t, nil)
+			st := newHoldSweepState()
+			f.s.sweepWatchHolds(context.Background(), st)
+			if tick := f.s.sweepWatchHolds(context.Background(), st); tick.KeysEvaluated != 1 || tick.KeysSkipped != 0 {
+				t.Errorf("second tick = %+v, want the key re-evaluated", tick)
+			}
+			if len(st.keys) != 0 {
+				t.Errorf("cached keys = %v, want none", st.keys)
+			}
+		})
+	}
+}

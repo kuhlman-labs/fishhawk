@@ -4409,6 +4409,13 @@ func runServe(args []string, logSink io.Writer) int {
 			slog.Duration("approval_wait", approvalWait), slog.Duration("gate_wait", gateWait))
 	}
 
+	// E116.5 / #5714 R6: the traffic-independent watch-hold sweep releases
+	// lapsed episodes, repairs a lost supersede release, retries pending hold
+	// notices and escalates crossed delay multiples with no client reading a
+	// held run. It enumerates every set row each tick (no window).
+	go srv.RunWatchHoldSweep(ctx, server.WatchHoldSweepInterval)
+	logger.Info("watch-hold sweep started", slog.Duration("interval", server.WatchHoldSweepInterval))
+
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Start() }()
 
