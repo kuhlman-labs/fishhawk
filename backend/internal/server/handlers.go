@@ -165,6 +165,13 @@ func (s *Server) registerRoutes(mux routeRegistrar) {
 	mux.HandleFunc("POST /v0/captain/accept", s.handleCaptainAccept)
 	mux.HandleFunc("POST /v0/captain/relinquish", s.handleCaptainRelinquish)
 	mux.HandleFunc("POST /v0/captain/claim", s.handleCaptainClaim)
+	// Repository all stop (ADR-151 D5, E116.1 / #5710): GET never writes; each
+	// verb appends one global-chain row via allstop.Store.Apply. The verbs sit
+	// on the ordinary write path (their own credential ladder,
+	// allStopVerbGuard), not adminWrite (ADR-148 D5).
+	mux.HandleFunc("GET /v0/all-stop", s.handleGetAllStop)
+	mux.HandleFunc("POST /v0/all-stop/engage", s.handleAllStopEngage)
+	mux.HandleFunc("POST /v0/all-stop/release", s.handleAllStopRelease)
 	// Crew messages (E77.3 / #3737, ADR-081 D4): send with a server-derived
 	// sender role; reads return ONLY the prompt-rendered form and apply the
 	// send's run-bound gate; respond is a refusal ladder (in-process
