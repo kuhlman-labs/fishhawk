@@ -9544,7 +9544,10 @@ components:
           description: |
             The binding group's key: `host:<host>:capacity` (a stage whose
             set is the host capacity group alone, such as an undeclared plan
-            or acceptance stage), `local-implement:<host>` (the default
+            stage or an undeclared acceptance stage whose served targets are
+            all off the host), `host:<host>:preview-target` (an acceptance
+            stage that ADR-094 A8 classifies local, by default or
+            declaration), `local-implement:<host>` (the default
             for a local implement stage), `local-verify:<host>` (at its
             governing limit, ADR-094 A6, built-in 1: an
             implement stage re-opened for an ADR-090 merge-candidate
@@ -21929,7 +21932,17 @@ paths:
         capacity group: implement `local-implement:<host>` at limit 1; a
         merge-candidate verify pass `local-verify:<host>` at its governing
         verify limit (ADR-092 D3's host verify group, never a declared
-        group); every other type nothing. Every host-scoped group other than
+        group); an acceptance stage that ADR-094 A8 classifies local
+        `host:<host>:preview-target` at its governing limit (not opted into
+        `target.stage_environment`, and the `egress_target_hosts` list served
+        for the workflow's first acceptance stage is absent, empty or holds a
+        host-local entry: `localhost` or `*.localhost`, 127.0.0.0/8, `::1`,
+        `0.0.0.0`, `::`, the container host aliases, or a non-IP name whose
+        last label begins with a digit; an absent or unparseable spec, an
+        unknown workflow id or no acceptance stage also counts as local; the
+        provisioner never changes it); every other type, and any other
+        acceptance stage, nothing. No default adds a repository-scoped group
+        (ADR-115 A3). Every host-scoped group other than
         capacity and implement (`local-verify:<host>`,
         `host:<host>:preview-target`, any `host:<host>:<name>`) is sized from
         the first of (ADR-094 Amendment A6): the FRESH heartbeat's
