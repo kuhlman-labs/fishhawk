@@ -17,7 +17,9 @@
 // (#5646) adds the train rows, candidates, verdicts, landing reservations and
 // the entry train-conflict hold and barrier (0122); every order-changing write
 // invalidates the train's stale candidates in its own transaction
-// (reorder.go). README.md is the contract.
+// (reorder.go). ADR-156's operator merge window (#5753) adds the
+// merge_windows record, its barrier seams and its take-effect check (0127,
+// store_window.go). README.md is the contract.
 package mergequeue
 
 import (
@@ -31,6 +33,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
@@ -182,7 +185,93 @@ var (
 	// ErrOccupancyGone is a call on an occupancy that no longer stands (ended,
 	// or re-occupied at another instant).
 	ErrOccupancyGone = errors.New("mergequeue: the base occupancy no longer stands")
+	// ErrMergeWindowExists is an OpenMergeWindow on a base where a window
+	// already stands (ADR-156 D1): nothing was written.
+	ErrMergeWindowExists = errors.New("mergequeue: a merge window already stands on the base")
+	// ErrMergeWindowPRHasRun is an OpenMergeWindow naming a pull request that
+	// belongs to a non-terminal run or a run with an active queue entry
+	// (ADR-156 D1): nothing was written.
+	ErrMergeWindowPRHasRun = errors.New("mergequeue: the named pull request belongs to a run")
+	// ErrMergeWindowBarrier is a barrier-checked write (admission, candidate
+	// creation, pass start) refused because a merge window stands on the base
+	// (ADR-156 D3).
+	ErrMergeWindowBarrier = errors.New("mergequeue: a merge window stands on the base")
+	// ErrMergeWindowInEffect is a base-bound merge-dispatch claim refused
+	// because a merge window is in effect on the base (ADR-156 D5): nothing
+	// was written.
+	ErrMergeWindowInEffect = errors.New("mergequeue: a merge window is in effect on the base")
+	// ErrMergeWindowNotFound is a window id that names no window in the
+	// caller's scope.
+	ErrMergeWindowNotFound = errors.New("mergequeue: merge window not found")
 )
+
+// Merge-window close reasons (merge_windows.close_reason, 0127).
+const (
+	WindowClosePRMerged         = "pr_merged"
+	WindowClosePRClosed         = "pr_closed"
+	WindowCloseReleased         = "released"
+	WindowCloseOpenBoundExpired = "open_bound_expired"
+)
+
+// Base-occupancy kinds BaseOccupancies reports.
+const (
+	OccupancyKindLedgerClaim    = "ledger_claim"
+	OccupancyKindOperatorWindow = "operator_window"
+)
+
+// MergeWindow is one merge_windows row (0127, ADR-156): an operator window
+// for ONE run-less pull request on one base. AccountID is "" for the
+// untenanted scope; Installation is the zero scope for a NULL installation_id;
+// LastForgeError, CloseReason, ClosedBy and MergeCommitSHA are "" for NULL. A
+// window STANDS while ClosedAt is nil, WAITS while it
+// stands with EffectiveAt nil, and is IN EFFECT while it stands with
+// EffectiveAt set (README.md § "Operator merge window").
+type MergeWindow struct {
+	ID               uuid.UUID
+	AccountID        string
+	Repo             string
+	BaseRef          string
+	PRNumber         int64
+	PRURL            string
+	Installation     forge.CredentialScope
+	OpenedBy         string
+	OpenedAt         time.Time
+	WaitBound        time.Duration
+	OpenBound        time.Duration
+	EffectiveAt      *time.Time
+	WaitPagedAt      *time.Time
+	LastForgeError   string
+	LastForgeErrorAt *time.Time
+	ClosedAt         *time.Time
+	CloseReason      string
+	ClosedBy         string
+	MergeCommitSHA   string
+}
+
+// Base is the window's base.
+func (w MergeWindow) Base() Base {
+	return Base{AccountID: w.AccountID, Repo: w.Repo, BaseRef: w.BaseRef}
+}
+
+// Standing reports the window has not closed.
+func (w MergeWindow) Standing() bool { return w.ClosedAt == nil }
+
+// InEffect reports the window stands and has taken effect.
+func (w MergeWindow) InEffect() bool { return w.ClosedAt == nil && w.EffectiveAt != nil }
+
+// BaseOccupancy is one occupant of a base: a ledger-claim occupancy (Kind
+// OccupancyKindLedgerClaim, RunID set) or an IN-EFFECT operator merge window
+// (Kind OccupancyKindOperatorWindow, RunID nil, WindowID and PRNumber set). A
+// waiting window is not an occupancy (ADR-156 D1). Since is occupied_since
+// or effective_at; Age is measured on the database clock.
+type BaseOccupancy struct {
+	Kind     string
+	RunID    *uuid.UUID
+	WindowID *uuid.UUID
+	PRNumber int64
+	Since    time.Time
+	Age      time.Duration
+}
 
 // Occupancy is one merge_base_occupancies row (0126): the run occupies its
 // base from its base-bound dispatch claim until the dispatch is observed
@@ -592,6 +681,9 @@ type Admission struct {
 	// base, admitted ahead of the line because only it can end the
 	// occupancy.
 	Occupant bool
+	// Window names the standing operator merge window whose ADR-156 D3
+	// barrier kept this admission from admitting anything; nil otherwise.
+	Window *uuid.UUID
 }
 
 // SettleResult is Settle's verdict.
