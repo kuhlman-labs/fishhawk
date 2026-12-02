@@ -50,6 +50,14 @@
 //     GIT_CONFIG* name, all in any letter case — and IsolateCredentials then
 //     points HOME/XDG/GH_CONFIG_DIR at the runner-created synthetic home and
 //     pins GIT_CONFIG_GLOBAL=/dev/null + GIT_CONFIG_NOSYSTEM=1.
+//   - The per-stage environment (ADR-115 / #4019) is RUNNER-SUPPLIED, never
+//     operator input: WithStageEnvironment appends the stage's lease entries
+//     (FISHHAWK_STAGE_PORT_BASE / _NAMESPACE / _ID) as FIXED values, and a
+//     passthrough of any of those three names (any case) is REFUSED whatever
+//     the options. The refusal also applies to a stage that has NOT opted in:
+//     that is the one intended exception to "byte-identical when not opted
+//     in", so an operator passthrough can never forge a port block the
+//     allocator did not lease.
 //
 // Kill-switch contract: the runner passes WithCredentialIsolation and calls
 // IsolateCredentials ONLY while FISHHAWK_ACCEPTANCE_CREDENTIAL_ISOLATION is
@@ -64,6 +72,7 @@ import (
 	"strings"
 
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agent"
+	"github.com/kuhlman-labs/fishhawk/runner/internal/stageenv"
 )
 
 // PassthroughPrefix is the operator's explicit channel for target-instance
@@ -129,6 +138,7 @@ type EnvOption func(*envOptions)
 
 type envOptions struct {
 	credentialIsolation bool
+	stageEnv            []string
 }
 
 // WithCredentialIsolation makes Env refuse the passthrough names that could
@@ -137,6 +147,15 @@ type envOptions struct {
 // isolation is active; without it those names pass through as before.
 func WithCredentialIsolation() EnvOption {
 	return func(o *envOptions) { o.credentialIsolation = true }
+}
+
+// WithStageEnvironment appends vars (the stage's lease entries,
+// stageenv.Lease.Env: FISHHAWK_STAGE_PORT_BASE / _NAMESPACE / _ID) to the
+// invocation env as FIXED values after the allow-list loop (ADR-115 / #4019).
+// The base env cannot supply them: the allow-list drops the names and the
+// passthrough channel refuses them.
+func WithStageEnvironment(vars []string) EnvOption {
+	return func(o *envOptions) { o.stageEnv = append([]string(nil), vars...) }
 }
 
 // Env composes the acceptance invocation environment from the runner's
@@ -177,6 +196,13 @@ func Env(base []string, proxyURL string, opts ...EnvOption) (env []string, refus
 				refused = append(refused, name)
 				continue
 			}
+			if isStageEnvironmentVar(name) {
+				// The per-stage environment is runner-allocated (#4019);
+				// refused with or without WithStageEnvironment, so a
+				// passthrough can never forge a port block.
+				refused = append(refused, name)
+				continue
+			}
 			if o.credentialIsolation && isCredentialLocatorVar(name) {
 				// Under isolation the synthetic home and the git pins are
 				// the containment; a passthrough must not re-point them
@@ -199,6 +225,10 @@ func Env(base []string, proxyURL string, opts ...EnvOption) (env []string, refus
 			out = append(out, kv)
 		}
 	}
+	// The stage's leased environment (#4019), FIXED values: the allow-list
+	// drops any base-env entry under these names and the passthrough refuses
+	// them, so these are the only entries under those names.
+	out = append(out, o.stageEnv...)
 
 	// Route every cooperating client through the egress proxy; clear
 	// NO_PROXY so nothing opts out.
@@ -343,6 +373,17 @@ func isForgeWritesVar(name string) bool {
 // (any case), which a passthrough must not supply (#3945).
 func isRunAgentVar(name string) bool {
 	return strings.ToUpper(name) == agent.RunAgentEnvVar
+}
+
+// isStageEnvironmentVar reports whether name (any case) is one of the three
+// runner-allocated per-stage environment variables (#4019), which a
+// passthrough must not supply.
+func isStageEnvironmentVar(name string) bool {
+	switch strings.ToUpper(name) {
+	case stageenv.EnvPortBase, stageenv.EnvNamespace, stageenv.EnvStageID:
+		return true
+	}
+	return false
 }
 
 // isProxyVar reports whether name is one of the proxy-routing variables

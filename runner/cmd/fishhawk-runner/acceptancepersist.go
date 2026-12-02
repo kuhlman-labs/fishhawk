@@ -194,6 +194,20 @@ type acceptancePersistInputs struct {
 	authorName  string
 	authorEmail string
 	now         func() time.Time
+	// restoreAuthority maps the stage's allocated target authority back to
+	// the declared one in persisted scenario rows (ADR-115 / #4019), so the
+	// corpus stays port-stable across opted-in runs. nil (every stage that
+	// has not opted in) leaves the rows exactly as driven.
+	restoreAuthority func(string) string
+}
+
+// restore applies restoreAuthority to one persisted row field, or returns s
+// unchanged when the stage has not opted into the per-stage environment.
+func (in acceptancePersistInputs) restore(s string) string {
+	if in.restoreAuthority == nil {
+		return s
+	}
+	return in.restoreAuthority(s)
 }
 
 // acceptancePersistResult is the persist step's outcome for the caller's
@@ -304,9 +318,13 @@ func persistAcceptanceScenarios(ctx context.Context, in acceptancePersistInputs,
 		}
 		results := make([]scenario.CriterionResult, 0, len(rows))
 		for _, r := range rows {
+			// restore maps an opted-in stage's allocated authority back to
+			// the declared one (#4019). This projection is the only path from
+			// verdict rows into the persisted corpus; the shipped verdict
+			// bytes stay as driven.
 			results = append(results, scenario.CriterionResult{
-				ID: r.ID, Result: r.Result, StepsTaken: r.StepsTaken,
-				Expected: r.Expected, Observed: r.Observed, ReproHandle: r.ReproHandle,
+				ID: r.ID, Result: r.Result, StepsTaken: in.restore(r.StepsTaken),
+				Expected: in.restore(r.Expected), Observed: in.restore(r.Observed), ReproHandle: in.restore(r.ReproHandle),
 			})
 		}
 		crits := make([]scenario.Criterion, 0, len(in.criteria))
@@ -696,6 +714,14 @@ type acceptanceReplayInputs struct {
 	issue     int
 	criteria  []upload.AcceptanceCriterionEntry
 	retired   []scenario.RetiredEntry
+	// stageEnvironment is FetchedPrompt.AcceptanceStageEnvironment: the
+	// stage's target opts into ADR-115's per-stage environment (#4019).
+	// Carried in this bundle so fetchPromptToFile's signature is unchanged.
+	stageEnvironment bool
+	// restoreAuthority is the per-stage environment's allocated->declared
+	// authority rewrite (#4019), set by run() after allocation; nil when the
+	// stage has not opted in. Copied onto acceptancePersistInputs.
+	restoreAuthority func(string) string
 }
 
 func acceptanceReplayInputsFromPrompt(got *upload.FetchedPrompt) acceptanceReplayInputs {
@@ -708,6 +734,8 @@ func acceptanceReplayInputsFromPrompt(got *upload.FetchedPrompt) acceptanceRepla
 		issue:     got.AcceptanceIssueNumber,
 		criteria:  got.AcceptanceCriteria,
 		retired:   got.AcceptanceRetiredScenarios,
+
+		stageEnvironment: got.AcceptanceStageEnvironment,
 	}
 }
 
@@ -768,6 +796,8 @@ func persistAndReportAcceptanceScenarios(ctx context.Context, cfg config, client
 		verdict:     verdict,
 		authorName:  cfg.commitAuthorName,
 		authorEmail: cfg.commitAuthorEmail,
+
+		restoreAuthority: in.restoreAuthority,
 	}
 	// Resolve the remote + credential only when a push can happen: the token
 	// mint is best-effort (mintBaseAuthToken degrades to ambient auth).

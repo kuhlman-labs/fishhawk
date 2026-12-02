@@ -203,8 +203,11 @@ queued only on another group reserves no capacity slot (ADR-094 A4).
 Example: at capacity 3 with implement limit 2, two holding implements and
 any number of queued implements leave one capacity slot for a plan,
 acceptance or verify pass.
-Acceptance also serializes on its shared preview slot. When a group is full,
-the dispatch is QUEUED, not refused: NO runner is spawned, the stage
+An acceptance stage that declares the host preview-target group also
+serializes on that shared preview slot; an acceptance stage whose target opts
+into the per-stage environment (target.stage_environment, ADR-115) cannot
+declare it, gets its own runner-allocated port block and does not serialize
+on the slot. When a group is full, the dispatch is QUEUED, not refused: NO runner is spawned, the stage
 stays awaiting_host_dispatch, and the result carries concurrency_slot (status
 awaiting_concurrency_slot, position, holders, waiter). This session's slot
 waiter then re-polls every 5s and spawns the runner when a slot frees (for up

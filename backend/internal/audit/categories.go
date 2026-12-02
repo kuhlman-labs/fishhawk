@@ -662,6 +662,7 @@ var KnownCategories = map[string]struct{}{
 	"consolidated_review_diff_truncated":      {},
 	"cost_recorded":                           {},
 	"counterfactual_observed":                 {}, // E85.3 / #4143: one runner-executed plan-declared counterfactual, recorded at raw trace upload from the signed bundle (server/counterfactual_observed.go) — INTERNAL, a GREEN one raises a server_check control_unpinned concern
+	"crew_escalation_decision_refused":        {}, // #5927 (ADR-081 rule 2): the crew-escalation ruling verb refused an agent identity (crew_escalation_requires_human, or self_decision for a run-bound token), global chain (server/crewmessage.go) — INTERNAL, not an issue-comment surface; payload {refused_actor, code, method, verb, sent_sequence?} stores no raw request value. ADR-106 interim note: intended run-bound READABLE, taking ADR-106's mandatory per-category flag when that registry lands (E89 #4537); the payload names no other run, so no interim server/reads.go deny-list entry. On the run-bound arm the row's actor subject names the refused run; it stays run-bound readable on the precedent of first_officer_action_refused, which carries a seat subject and is not withheld
 	"crew_finding_convert_failed":             {},
 	"crew_finding_converted":                  {},
 	"crew_message_delivered":                  {},

@@ -189,7 +189,7 @@ func markerPath(t *testing.T) string {
 func TestRunPreviewCommand_EnvAndSuccess(t *testing.T) {
 	marker := markerPath(t)
 	cmd := `printf '%s %s' "$FISHHAWK_PREVIEW_SHA" "$FISHHAWK_PREVIEW_TARGET_HOST" > ` + marker
-	if err := runPreviewCommand(context.Background(), cmd, testExpectedSHA, "localhost:8090", "", 30*time.Second); err != nil {
+	if err := runPreviewCommand(context.Background(), cmd, testExpectedSHA, "localhost:8090", "", 30*time.Second, nil); err != nil {
 		t.Fatalf("runPreviewCommand: %v", err)
 	}
 	got, err := os.ReadFile(marker)
@@ -211,7 +211,7 @@ func TestRunPreviewCommand_StripsRunnerSecrets(t *testing.T) {
 	t.Setenv("SOME_UNLISTED_SECRET", "omitted-secret")  // dropped by default-deny
 	marker := markerPath(t)
 	cmd := `printf '%s|%s|%s' "$FISHHAWK_API_TOKEN" "$SOME_UNLISTED_SECRET" "$PATH" > ` + marker
-	if err := runPreviewCommand(context.Background(), cmd, testExpectedSHA, "h", "", 30*time.Second); err != nil {
+	if err := runPreviewCommand(context.Background(), cmd, testExpectedSHA, "h", "", 30*time.Second, nil); err != nil {
 		t.Fatalf("runPreviewCommand: %v", err)
 	}
 	got, err := os.ReadFile(marker)
@@ -232,7 +232,7 @@ func TestRunPreviewCommand_StripsRunnerSecrets(t *testing.T) {
 
 // (h) non-zero exit → error carrying exit code and output tail.
 func TestRunPreviewCommand_NonZeroExit(t *testing.T) {
-	err := runPreviewCommand(context.Background(), "echo boom-tail; exit 3", testExpectedSHA, "h", "", 30*time.Second)
+	err := runPreviewCommand(context.Background(), "echo boom-tail; exit 3", testExpectedSHA, "h", "", 30*time.Second, nil)
 	if err == nil {
 		t.Fatal("want error on exit 3")
 	}
@@ -242,7 +242,7 @@ func TestRunPreviewCommand_NonZeroExit(t *testing.T) {
 }
 
 func TestRunPreviewCommand_Timeout(t *testing.T) {
-	err := runPreviewCommand(context.Background(), "sleep 5", testExpectedSHA, "h", "", 100*time.Millisecond)
+	err := runPreviewCommand(context.Background(), "sleep 5", testExpectedSHA, "h", "", 100*time.Millisecond, nil)
 	if err == nil {
 		t.Fatal("want error on timeout")
 	}
@@ -257,7 +257,7 @@ func TestRunPreviewCommand_Timeout(t *testing.T) {
 // macOS-symlink-sensitive `pwd`.
 func TestRunPreviewCommand_RunsInHookDir(t *testing.T) {
 	dir := t.TempDir()
-	if err := runPreviewCommand(context.Background(), "printf ok > marker.txt", testExpectedSHA, "h", dir, 30*time.Second); err != nil {
+	if err := runPreviewCommand(context.Background(), "printf ok > marker.txt", testExpectedSHA, "h", dir, 30*time.Second, nil); err != nil {
 		t.Fatalf("runPreviewCommand: %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(dir, "marker.txt"))
@@ -275,11 +275,90 @@ func TestRunPreviewCommand_RunsInHookDir(t *testing.T) {
 func TestRunPreviewCommand_EmptyDirInheritsProcessCwd(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
-	if err := runPreviewCommand(context.Background(), "printf ok > marker.txt", testExpectedSHA, "h", "", 30*time.Second); err != nil {
+	if err := runPreviewCommand(context.Background(), "printf ok > marker.txt", testExpectedSHA, "h", "", 30*time.Second, nil); err != nil {
 		t.Fatalf("runPreviewCommand: %v", err)
 	}
 	if _, err := os.ReadFile(filepath.Join(dir, "marker.txt")); err != nil {
 		t.Fatalf("empty dir must run in process cwd, marker not found there: %v", err)
+	}
+}
+
+// TestRunPreviewCommand_ExtraEnvReachesHook pins the per-stage environment
+// hand-off (ADR-115 / #4019): extraEnv reaches the hook, and with nil extraEnv
+// an ambient FISHHAWK_STAGE_PORT_BASE never does (the hook env stays exactly
+// what it was before the opt-in existed).
+func TestRunPreviewCommand_ExtraEnvReachesHook(t *testing.T) {
+	t.Setenv("FISHHAWK_STAGE_PORT_BASE", "1")
+	printEnv := `printf '%s|%s|%s' "$FISHHAWK_STAGE_PORT_BASE" "$FISHHAWK_STAGE_NAMESPACE" "$FISHHAWK_STAGE_ID" > `
+
+	t.Run("extraEnv set", func(t *testing.T) {
+		marker := markerPath(t)
+		extra := []string{"FISHHAWK_STAGE_PORT_BASE=24010", "FISHHAWK_STAGE_NAMESPACE=fh0123456789abcdef", "FISHHAWK_STAGE_ID=stage-1"}
+		if err := runPreviewCommand(context.Background(), printEnv+marker, testExpectedSHA, "localhost:24010", "", 30*time.Second, extra); err != nil {
+			t.Fatalf("runPreviewCommand: %v", err)
+		}
+		got, err := os.ReadFile(marker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "24010|fh0123456789abcdef|stage-1"; string(got) != want {
+			t.Errorf("hook env = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("nil extraEnv", func(t *testing.T) {
+		marker := markerPath(t)
+		if err := runPreviewCommand(context.Background(), printEnv+marker, testExpectedSHA, "localhost:8090", "", 30*time.Second, nil); err != nil {
+			t.Fatalf("runPreviewCommand: %v", err)
+		}
+		got, err := os.ReadFile(marker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "||" {
+			t.Errorf("hook env = %q, want all three FISHHAWK_STAGE_* empty with no opt-in", got)
+		}
+	})
+}
+
+// TestRunPreviewCommand_StageEnvWinsOverAmbient is the ambient-collision row
+// (approval condition C4): with FISHHAWK_STAGE_PORT_BASE / FISHHAWK_STAGE_ID
+// already in the runner's ambient env, BOTH the provision and the teardown
+// hook see the runner-supplied lease values. Two layers hold this: the
+// default-deny sanitizedGateEnv drops the ambient names, and extraEnv is
+// appended last so os/exec's last-wins rule would still pick it.
+func TestRunPreviewCommand_StageEnvWinsOverAmbient(t *testing.T) {
+	t.Setenv("FISHHAWK_STAGE_PORT_BASE", "1")
+	t.Setenv("FISHHAWK_STAGE_ID", "ambient-stage")
+	t.Setenv("FISHHAWK_STAGE_NAMESPACE", "ambientns")
+	ts, _ := healthzServer(t, 200, `{"git_sha":"abc1234"}`)
+	printEnv := `printf '%s|%s|%s' "$FISHHAWK_STAGE_PORT_BASE" "$FISHHAWK_STAGE_NAMESPACE" "$FISHHAWK_STAGE_ID" > `
+	provisionMarker, teardownMarker := markerPath(t), markerPath(t)
+
+	gcfg := fastGateConfig()
+	gcfg.provisionCmd = printEnv + provisionMarker
+	gcfg.teardownCmd = printEnv + teardownMarker
+	gcfg.stageEnv = []string{"FISHHAWK_STAGE_PORT_BASE=24020", "FISHHAWK_STAGE_NAMESPACE=fhfedcba9876543210", "FISHHAWK_STAGE_ID=runner-stage"}
+	var log strings.Builder
+	teardown, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
+	if reason != "" {
+		t.Fatalf("reason = %q (%s), want proceed", reason, detail)
+	}
+	if teardown == nil {
+		t.Fatal("teardown = nil, want the registered teardown hook")
+	}
+	if got := teardown(); got != previewReleaseOK {
+		t.Fatalf("teardown outcome = %q, want %q", got, previewReleaseOK)
+	}
+	const want = "24020|fhfedcba9876543210|runner-stage"
+	for name, marker := range map[string]string{"provision": provisionMarker, "teardown": teardownMarker} {
+		got, err := os.ReadFile(marker)
+		if err != nil {
+			t.Fatalf("%s hook did not run: %v", name, err)
+		}
+		if string(got) != want {
+			t.Errorf("%s hook env = %q, want the runner-supplied %q", name, got, want)
+		}
 	}
 }
 

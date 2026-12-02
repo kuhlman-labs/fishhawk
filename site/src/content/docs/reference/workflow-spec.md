@@ -243,11 +243,12 @@ One workflow stage. The `required: [id, type, executor]` list is enforced on the
 
 ##### `stage_target`
 
-The acceptance target declaration (ADR-086 decision 4 / #3796). Valid ONLY on an acceptance stage: `fishhawk validate` and fishhawkd reject it on any other stage type with an error naming the stage's `target` key, and reject a workflow whose acceptance stages declare different targets. `provisioner` NAMES an operator-registered provisioner, resolved on the runner host from FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD / _TEARDOWN_CMD / _TIMEOUT_SECS / _READY_TIMEOUT_SECS (NAME uppercased); the reserved literal `none` declares an externally managed target (no provisioning; the target-identity gate still runs). Command text is never declared here and never repo-committed (#1953). A declaration takes precedence over the runner host's legacy FISHHAWK_ACCEPTANCE_PREVIEW_CMD; an absent `target` keeps that legacy behaviour. Under `extends` a deriving stage's `target` is taken WHOLE, never blended with the base stage's. The object is reserved to carry ADR-115's per-stage environment opt-in (#4019) as a future additive key. See docs/spec/workflow-v2.md § 'Acceptance target (target)'.
+The acceptance target declaration (ADR-086 decision 4 / #3796). Valid ONLY on an acceptance stage: `fishhawk validate` and fishhawkd reject it on any other stage type with an error naming the stage's `target` key, and reject a workflow whose acceptance stages declare different targets. `provisioner` NAMES an operator-registered provisioner, resolved on the runner host from FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD / _TEARDOWN_CMD / _TIMEOUT_SECS / _READY_TIMEOUT_SECS (NAME uppercased); the reserved literal `none` declares an externally managed target (no provisioning; the target-identity gate still runs). Command text is never declared here and never repo-committed (#1953). A declaration takes precedence over the runner host's legacy FISHHAWK_ACCEPTANCE_PREVIEW_CMD; an absent `target` keeps that legacy behaviour. Under `extends` a deriving stage's `target` is taken WHOLE, never blended with the base stage's. Optional `stage_environment: true` opts the stage into ADR-115's per-stage environment (#4019): the runner allocates the stage its own port block and namespace, and the NAMED provisioner's provision and teardown commands and the acceptance agent consume FISHHAWK_STAGE_PORT_BASE / FISHHAWK_STAGE_NAMESPACE / FISHHAWK_STAGE_ID. See docs/spec/workflow-v2.md § 'Acceptance target (target)'.
 
 | Field | Type | Required | Constraints | Description |
 |---|---|---|---|---|
 | `provisioner` | string | required | pattern: `^[a-z][a-z0-9_]{0,31}$` | The provisioner NAME (lowercase letter first, then lowercase letters, digits and underscores; at most 32 characters), or the reserved `none` for an externally managed target. A name ending in `_teardown` or `_ready` is rejected: its registry variables would alias another name's (`x_teardown`'s _CMD is `x`'s _TEARDOWN_CMD; `x_ready`'s _TIMEOUT_SECS is `x`'s _READY_TIMEOUT_SECS). |
+| `stage_environment` | boolean | optional |  | Opt the acceptance stage into ADR-115's per-stage environment (#4019). `true` declares that the NAMED provisioner's provision and teardown commands and the acceptance agent consume FISHHAWK_STAGE_PORT_BASE (the first port of a runner-allocated 10-port block), FISHHAWK_STAGE_NAMESPACE (a per-stage token for isolating databases, schemas, containers and caches) and FISHHAWK_STAGE_ID; the runner rebinds the declared target host to `<host>:<port_base>`. The validators (not this schema) additionally require a named provisioner (not `none`) and exactly one egress target host `localhost:<port>` or `127.0.0.1:<port>`, and refuse a declared `{group: preview-target, scope: host}` concurrency entry, because an opted-in target is per-stage. `false` or absent keeps the fixed declared target and the stage's admission set unchanged. Needs a runner that advertises the `stage-environment` capability. |
 
 ##### `gate_container`
 
@@ -983,6 +984,7 @@ Shape deltas only — a field whose description changed but whose type, required
 | `/$defs/stage_permissions/properties/write` | added | new at the newer major |
 | `/$defs/stage_target` | added | new at the newer major |
 | `/$defs/stage_target/properties/provisioner` | added | new at the newer major |
+| `/$defs/stage_target/properties/stage_environment` | added | new at the newer major |
 | `/$defs/verdict_transfer` | added | new at the newer major |
 | `/$defs/verdict_transfer/properties/completeness_check` | added | new at the newer major |
 | `/$defs/verdict_transfer/properties/doc_check_inputs` | added | new at the newer major |
@@ -1120,6 +1122,7 @@ Shape deltas only — a field whose description changed but whose type, required
 | `/$defs/stage_permissions/properties/write` | added | new at the newer major |
 | `/$defs/stage_target` | added | new at the newer major |
 | `/$defs/stage_target/properties/provisioner` | added | new at the newer major |
+| `/$defs/stage_target/properties/stage_environment` | added | new at the newer major |
 | `/$defs/verdict_transfer` | added | new at the newer major |
 | `/$defs/verdict_transfer/properties/completeness_check` | added | new at the newer major |
 | `/$defs/verdict_transfer/properties/doc_check_inputs` | added | new at the newer major |

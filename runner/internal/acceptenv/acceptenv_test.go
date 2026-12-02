@@ -263,6 +263,73 @@ func TestEnv_DropsBaseRunAgentMarker(t *testing.T) {
 	}
 }
 
+// TestEnv_WithStageEnvironment_InjectsFixedValues (#4019) pins that the
+// stage's leased FISHHAWK_STAGE_* entries reach the agent as FIXED values:
+// each appears exactly once, carrying the lease's value, and an ambient
+// base-env value under the same name is dropped.
+func TestEnv_WithStageEnvironment_InjectsFixedValues(t *testing.T) {
+	lease := []string{
+		"FISHHAWK_STAGE_PORT_BASE=24010",
+		"FISHHAWK_STAGE_NAMESPACE=fh0123456789abcdef",
+		"FISHHAWK_STAGE_ID=stage-1",
+	}
+	base := []string{
+		"FISHHAWK_STAGE_PORT_BASE=1",
+		"FISHHAWK_STAGE_NAMESPACE=ambient",
+		"FISHHAWK_STAGE_ID=ambient-stage",
+		"PATH=/usr/bin",
+	}
+	env, refused := acceptenv.Env(base, proxy, acceptenv.WithStageEnvironment(lease))
+	if len(refused) != 0 {
+		t.Fatalf("refused = %v, want none (ambient values are dropped by omission)", refused)
+	}
+	for _, want := range lease {
+		name, _, _ := strings.Cut(want, "=")
+		n := 0
+		for _, kv := range env {
+			if k, _, _ := strings.Cut(kv, "="); k == name {
+				n++
+				if kv != want {
+					t.Errorf("env carries %q, want the lease's %q", kv, want)
+				}
+			}
+		}
+		if n != 1 {
+			t.Errorf("%s appears %d times on the env, want exactly once", name, n)
+		}
+	}
+}
+
+// TestEnv_StageEnvironmentPassthroughRefused (#4019) runs WITHOUT
+// WithStageEnvironment, as for a stage that has not opted in: a passthrough
+// of any of the three runner-allocated names (any case) is refused and never
+// reaches the env. The passthrough strips its prefix, so without the refusal
+// FISHHAWK_STAGE_PORT_BASE=1 would be emitted. This is the intended exception
+// to "byte-identical when not opted in" (approval condition C3).
+func TestEnv_StageEnvironmentPassthroughRefused(t *testing.T) {
+	base := []string{
+		"FISHHAWK_ACCEPTANCE_ENV_FISHHAWK_STAGE_PORT_BASE=1",
+		"FISHHAWK_ACCEPTANCE_ENV_fishhawk_stage_namespace=forged",
+		"FISHHAWK_ACCEPTANCE_ENV_Fishhawk_Stage_Id=forged-stage",
+		"FISHHAWK_ACCEPTANCE_ENV_TARGET_PASSWORD=kept",
+	}
+	env, refused := acceptenv.Env(base, proxy)
+	for _, name := range []string{"FISHHAWK_STAGE_PORT_BASE", "fishhawk_stage_namespace", "Fishhawk_Stage_Id"} {
+		if !slices.Contains(refused, name) {
+			t.Errorf("refused = %v, want %q named", refused, name)
+		}
+	}
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(strings.ToUpper(k), "FISHHAWK_STAGE_") {
+			t.Errorf("stage-environment passthrough admitted onto the env: %q", kv)
+		}
+	}
+	if got := envMap(t, env)["TARGET_PASSWORD"]; got != "kept" {
+		t.Errorf("an unrelated passthrough was disturbed: TARGET_PASSWORD=%q, want kept", got)
+	}
+}
+
 // TestEnv_CredentialLocatorRefusalIsConditional (#3792, finding 3) pins that
 // the credential-locator passthrough refusals bind ONLY under
 // WithCredentialIsolation: with it each name is refused and absent; without

@@ -303,6 +303,36 @@ func acceptanceProvisionerFromSpec(runRow *run.Run) string {
 	return ""
 }
 
+// acceptanceStageEnvironmentFromSpec resolves ADR-115's per-stage environment
+// opt-in (#4019) from the run's pinned workflow spec: the first
+// acceptance-type stage of the run's workflow, matched exactly as
+// acceptanceProvisionerFromSpec does, and its Target.StageEnvironment. It
+// returns false for a nil run, an absent or unparseable spec, an unknown
+// workflow id, a workflow without an acceptance stage, an acceptance stage
+// that declares no target, and a target that has not opted in. Pure: no audit
+// or store read; shared by both prompt handlers and the /prompt capability
+// refusal.
+func acceptanceStageEnvironmentFromSpec(runRow *run.Run) bool {
+	if runRow == nil || runRow.WorkflowSpec == nil {
+		return false
+	}
+	parsed, err := spec.ParseBytes(runRow.WorkflowSpec)
+	if err != nil {
+		return false
+	}
+	wf, ok := parsed.Workflows[runRow.WorkflowID]
+	if !ok {
+		return false
+	}
+	for _, ss := range wf.Stages {
+		if ss.Type != spec.StageTypeAcceptance {
+			continue
+		}
+		return ss.Target != nil && ss.Target.StageEnvironment
+	}
+	return false
+}
+
 // stageAcceptanceProvisioner is the stage read's acceptance_provisioner
 // field: "" unless st is an acceptance stage, otherwise
 // acceptanceProvisionerFromSpec.

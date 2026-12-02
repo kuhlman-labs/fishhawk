@@ -457,8 +457,10 @@ var mcpToolScopes = map[string]mcpToolScopeRule{
 	// fishhawk_decide_crew_escalation POSTs
 	// /v0/crew-messages/{sequence}/escalation-decision
 	// (handleDecideCrewEscalation): a run-bound token is refused
-	// self_decision outright, every other identity needs write:stages — so
-	// write:messages is deliberately ABSENT here.
+	// self_decision and any other agent identity
+	// crew_escalation_requires_human, both before the scope check (#5927);
+	// every remaining (human) identity needs write:stages — so write:messages
+	// is deliberately ABSENT here.
 	"fishhawk_decide_crew_escalation": {anyOf: []string{"write:stages"}},
 	// fishhawk_convert_crew_finding (E77.7 / #3741) POSTs
 	// /v0/crew-messages/{sequence}/convert-to-concern

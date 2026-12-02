@@ -112,6 +112,7 @@ var humanOnlyExclusions = []humanOnlyExclusion{
 			"server.requireOperatorCapture",
 			"server.handleCampaignHotfix",
 			"server.handleRerunReview",
+			"server.refuseAgentCrewEscalationDecision", // #5927: the crew-escalation ruling verb
 		},
 	},
 	{
