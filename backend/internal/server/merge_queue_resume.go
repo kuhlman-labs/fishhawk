@@ -617,8 +617,8 @@ func (s *Server) mergeQueueResumeTailRefs(ctx context.Context, e mergequeue.Entr
 	return refs, basis, nil
 }
 
-// resumeMergeCandidateQueues is the boot pass (ADR-093 D8): for every active
-// base, a pump whose FIRST admission re-claims a live admitted/advancing
+// resumeMergeCandidateQueues is the boot pass (ADR-093 D8): the operator
+// merge window tick (ADR-156 W4), then, for every active base, a pump whose FIRST admission re-claims a live admitted/advancing
 // entry admitted before the boot instant (pumpMergeCandidateQueueBoot). It
 // returns how many bases it pumped.
 func (s *Server) resumeMergeCandidateQueues(ctx context.Context) int {
@@ -628,6 +628,11 @@ func (s *Server) resumeMergeCandidateQueues(ctx context.Context) int {
 	// ADR-152 D2 (P2): the occupancy self-heal and the crash-left inline
 	// sweep run at boot too, before the bases are resumed.
 	s.healMergeBaseOccupancies(ctx)
+	// ADR-156 W4 (#5753): the boot pass ticks every standing operator merge
+	// window too (both bounds, then its forge read), BEFORE the bases are
+	// listed, so a window-only base is covered and neither clock waits for
+	// the first periodic tick.
+	s.tickMergeWindows(ctx)
 	bases, err := s.cfg.MergeQueue.ActiveBases(ctx)
 	if err != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,

@@ -63,6 +63,10 @@ const (
 	mergeQueueResumeActionDropPRClosed     = "drop_pr_closed"
 	mergeQueueResumeActionRedecide         = "redecide"
 	mergeQueueResumeActionHold             = "hold"
+	// mergeQueueResumeActionReturnToPlace (ADR-156 X2, #5753): a merge-window
+	// refusal's not_executed verdict committed but its return to place was
+	// lost to a crash; the resume finishes the return.
+	mergeQueueResumeActionReturnToPlace = "return_to_place"
 )
 
 // mergeQueueResumeActions is the closed vocabulary as a set: an action outside
@@ -78,6 +82,7 @@ var mergeQueueResumeActions = map[string]bool{
 	mergeQueueResumeActionDropPRClosed:     true,
 	mergeQueueResumeActionRedecide:         true,
 	mergeQueueResumeActionHold:             true,
+	mergeQueueResumeActionReturnToPlace:    true,
 }
 
 // The verifying recovery's merge_queue_resumed reasons.
@@ -94,6 +99,11 @@ const (
 	// mergeQueueResumeReasonRunnerFailed: the head's ONE runner_failed
 	// not_executed verdict is re-dispatched (at most once).
 	mergeQueueResumeReasonRunnerFailed = "runner_failed"
+	// mergeQueueResumeReasonLostWindowRefusalHook (ADR-156 X2): the head's
+	// newest verdict is a not_executed merge-window refusal (it carries
+	// merge_window_id) and the entry is still verifying, so the W1 return to
+	// place was lost between the verdict and the return.
+	mergeQueueResumeReasonLostWindowRefusalHook = "lost_window_refusal_hook"
 )
 
 // mergeCandidateRunnerFailedReasonPrefix leads the not_executed reason
@@ -299,6 +309,19 @@ func (s *Server) decideMergeQueueResumeVerifying(ctx context.Context, e mergeque
 	if verdict == nil || verdict.Result != mergeCandidateResultNotExecuted {
 		return mergeQueueVerifyingDecision{why: "no merge-candidate verdict or trigger names the anchored head"}, nil
 	}
+	// ADR-156 X2 (#5753): a not_executed verdict carrying merge_window_id is a
+	// slot-grant window refusal. Its W1 return to place runs after the verdict
+	// commits, so a crash between them leaves the entry verifying; the resume
+	// finishes the return (held at its original place) instead of recording
+	// it unverified. A train candidate's refusal, or an entry in any other
+	// phase, holds: the window refusal never marks an entry unverified.
+	if verdict.MergeWindowID != nil { // ADR-156 X2 crash-split window refusal
+		if e.Phase == mergequeue.PhaseVerifying && verdict.CandidateID == "" {
+			return mergeQueueVerifyingDecision{action: mergeQueueResumeActionReturnToPlace,
+				reason: mergeQueueResumeReasonLostWindowRefusalHook}, nil
+		}
+		return mergeQueueVerifyingDecision{why: "the anchored head's newest verdict is an operator merge-window refusal; its pass starts again after the window closes"}, nil
+	}
 	d := mergeQueueVerifyingDecision{why: "the anchored head is unverified; the operator's fishhawk_rebase_run_branch re-triggers it (ADR-092)"}
 	if e.Phase == mergequeue.PhaseVerifying {
 		d.action, d.reason = mergeQueueResumeActionRecordUnverified, mergeQueueResumeReasonLostNotExecutedHook
@@ -319,8 +342,11 @@ func (s *Server) decideMergeQueueResumeVerifying(ctx context.Context, e mergeque
 // intent; the verdict's reason starts with runner_failed:; the head carries
 // EXACTLY ONE such runner_failed not_executed verdict (the at-most-once
 // bound: the re-dispatched pass failing the same way makes two); the run has
-// no live stage or trigger (R7); and the implement stage is succeeded or
-// awaiting_approval. why names the first unmet precondition.
+// no live stage or trigger (R7); the implement stage is succeeded or
+// awaiting_approval; and no operator merge window stands on the entry's base
+// (ADR-156 X2: the pass start would refuse at the barrier, so the redispatch
+// row is never written while a window stands; a window read error holds the
+// same way). why names the first unmet precondition.
 func (s *Server) mergeQueueRedispatchEligible(ctx context.Context, e mergequeue.Entry,
 	verdict *mergeCandidateVerifiedPayload) (bool, string, error) {
 	if e.MergeIntentAt == nil {
@@ -355,6 +381,14 @@ func (s *Server) mergeQueueRedispatchEligible(ctx context.Context, e mergequeue.
 	}
 	if impl.State != run.StageStateSucceeded && impl.State != run.StageStateAwaitingApproval {
 		return false, "the implement stage is " + string(impl.State) + ", not at its review gate", nil
+	}
+	win, err := s.mergeWindowStandsFor(ctx, e.Base())
+	if err != nil {
+		return false, "the base's operator merge window could not be read (fail closed): " + err.Error(), nil
+	}
+	if win != nil { // ADR-156 X2 no redispatch row while a window stands
+		return false, fmt.Sprintf("operator merge window %s (pull request #%d) stands on the base; the crashed pass is re-dispatched after it closes",
+			win.ID, win.PRNumber), nil
 	}
 	return true, "", nil
 }
@@ -414,6 +448,10 @@ func (s *Server) mergeQueueResumeLiveEntry(ctx context.Context, e mergequeue.Ent
 //     live stage or trigger (R7), the implement stage is at its review gate
 //     and the PR's head is the anchored head; otherwise hold for the
 //     operator's fishhawk_rebase_run_branch, as ADR-092 does.
+//   - a not_executed merge-window refusal (merge_window_id) on a verifying
+//     entry → return_to_place (ADR-156 X2): the W1 return a crash split from
+//     its verdict; the entry is held at its original place. No redispatch
+//     row is written while a window stands on the base.
 //   - no verdict and no trigger → hold, nothing written.
 //
 // Every state-changing action appends merge_queue_resumed BEFORE it acts; an
@@ -475,6 +513,15 @@ func (s *Server) mergeQueueResumeVerifying(ctx context.Context, e mergequeue.Ent
 				return nil
 			}
 			eject = &cur
+			return nil
+		case mergeQueueResumeActionReturnToPlace:
+			if !record(d.action, d.reason, "") {
+				return nil
+			}
+			if err := s.mergeCandidateQueueReturnToPrePass(lctx, cur.RunID, mergeCandidateVerifyTrigger{}); err != nil {
+				log(slog.LevelWarn, "merge queue resume: returning the merge-window-refused entry to its place failed; the next pump retries",
+					slog.String("error", err.Error()))
+			}
 			return nil
 		case mergeQueueResumeActionRecordUnverified:
 			if !record(d.action, d.reason, "") {
