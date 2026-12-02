@@ -408,6 +408,9 @@ func (s *Server) pumpMergeCandidateQueueWith(ctx context.Context, base mergequeu
 	if s.cfg.MergeQueue == nil {
 		return out
 	}
+	// ADR-156 (#5753): after the loop, a waiting operator merge window on the
+	// base tries to take effect, so a landing turn hands over at once.
+	defer s.mergeWindowTakeEffectAfterPump(ctx, base)
 	readvances := 0
 	for i := 0; i < mergeCandidateQueueMaxAdmissions; i++ {
 		var adm mergequeue.Admission
@@ -713,6 +716,9 @@ func (s *Server) PumpMergeCandidateQueues(ctx context.Context) int {
 	// ADR-152 D2 (P2): the occupancy self-heal and the crash-left inline
 	// sweep run on every tick, before the bases are pumped.
 	s.healMergeBaseOccupancies(ctx)
+	// ADR-156 X7 (#5753): every standing operator merge window is ticked
+	// (bounds first, then its forge read), covering a window-only base.
+	s.tickMergeWindows(ctx)
 	bases, err := s.cfg.MergeQueue.ActiveBases(ctx)
 	if err != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
@@ -737,6 +743,14 @@ func (s *Server) PumpMergeCandidateQueues(ctx context.Context) int {
 func (s *Server) RunMergeCandidateQueuePump(ctx context.Context, interval time.Duration) {
 	s.bgMergeQueuePump.Add(1)
 	defer s.bgMergeQueuePump.Done()
+	// ADR-156 approval condition C3: with the window wiring refused the
+	// daemon refuses to boot (Start), so the pump never starts a pass that
+	// could not honour a standing window.
+	if s.mergeWindowWiringErr != nil {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelError, "merge-candidate queue pump refused: the operator merge-window wiring is invalid",
+			slog.String("error", s.mergeWindowWiringErr.Error()))
+		return
+	}
 	// ADR-093 D8: the boot pass resumes every live entry from its last
 	// recorded step first, re-claiming a dead process's admission.
 	s.resumeMergeCandidateQueues(ctx)
