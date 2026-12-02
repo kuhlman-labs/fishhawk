@@ -21,7 +21,9 @@ import (
 // for a marker cli writes on entry, so the marker appears only when the two
 // modules run concurrently), and a no-op docker. In EVERY arm the ambient
 // FISHHAWK_TEST_OVERLAP is the OPPOSITE of the injected value, so only the
-// runner's pin can produce the observed behaviour.
+// runner's pin can produce the observed behaviour. The unset arm pins the
+// RUNNER's default, 0 (the sequential loop): standalone scripts/test would
+// run the lanes for an unset value, so only the runner's pin turns them off.
 //
 // The clone arms run the script through runBoundedGateArgvDisposed itself.
 // The container arm drives the scripted runtime, takes FISHHAWK_TEST_OVERLAP
@@ -31,7 +33,7 @@ import (
 // drops an ambient FISHHAWK_TEST_* key.
 func TestTestOverlap_OperatorEnvReachesScriptsTest(t *testing.T) {
 	root := requireBashForLintHost(t)
-	zero := "0"
+	zero, one := "0", "1"
 	type arm struct {
 		name     string
 		operator *string
@@ -40,7 +42,8 @@ func TestTestOverlap_OperatorEnvReachesScriptsTest(t *testing.T) {
 	}
 	arms := []arm{
 		{"injected 0 with ambient 1", &zero, "1", false},
-		{"injected unset with ambient 0", nil, "0", true},
+		{"injected 1 with ambient 0", &one, "0", true},
+		{"injected unset with ambient 1", nil, "1", false},
 	}
 	for _, a := range arms {
 		t.Run("clone/"+a.name, func(t *testing.T) {

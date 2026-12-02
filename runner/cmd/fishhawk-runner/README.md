@@ -703,7 +703,9 @@ except that `extraEnv` is first copied and the runner's own
 and BEFORE the env and the selection are built. Every path (container, clone,
 clone-sandbox) therefore carries exactly one runner-chosen value, the
 operator's, read at startup by `configureGateIsolation` through its injected
-`getenv` (`gateiso.ParseTestOverlap`: `0` or `1`, empty = `1`; any other
+`getenv` (`gateiso.ParseTestOverlap`: `0` or `1`, empty = `0`, so verify
+gates run the sequential loop unless the operator opts in with `1`, while
+standalone `scripts/test` overlaps by default; any other
 value is a startup config error, exit 2 and `runner_failed reason=config`
 naming the variable). No allow-list is widened, so an ambient
 `FISHHAWK_TEST_*` key is still dropped. The working-tree gate

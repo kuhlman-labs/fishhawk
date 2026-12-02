@@ -14786,11 +14786,11 @@ func TestVerifyGate_StripsRunnerCredsFromSubprocess(t *testing.T) {
 // TestRunVerifyGate_TestOverlapPin (#5819): the working-tree gate never
 // passes the isolation seam, so it pins the operator's FISHHAWK_TEST_OVERLAP
 // itself. Its env carries exactly one FISHHAWK_TEST_OVERLAP — the operator's
-// value, or 1 for an unset operator value or a nil state — and no other
+// value, or 0 for an unset operator value or a nil state — and no other
 // FISHHAWK_TEST_* key, with FISHHAWK_TEST_FOO and the OPPOSITE overlap value
 // ambient.
 func TestRunVerifyGate_TestOverlapPin(t *testing.T) {
-	zero := "0"
+	zero, one := "0", "1"
 	for _, tc := range []struct {
 		name     string
 		install  bool
@@ -14799,8 +14799,9 @@ func TestRunVerifyGate_TestOverlapPin(t *testing.T) {
 		want     string
 	}{
 		{"operator 0", true, &zero, "1", "0"},
-		{"operator unset defaults to 1", true, nil, "0", "1"},
-		{"nil state defaults to 1", false, nil, "0", "1"},
+		{"operator 1", true, &one, "0", "1"},
+		{"operator unset defaults to 0", true, nil, "1", "0"},
+		{"nil state defaults to 0", false, nil, "1", "0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("FISHHAWK_TEST_FOO", "1")

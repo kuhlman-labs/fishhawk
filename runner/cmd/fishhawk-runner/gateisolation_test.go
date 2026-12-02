@@ -2869,7 +2869,7 @@ func TestRunGateInContainer_ResourceBounds(t *testing.T) {
 
 // TestConfigureGateIsolation_TestOverlap (#5819): FISHHAWK_TEST_OVERLAP is
 // startup config read through the INJECTED getenv. Unset, empty, "0" and "1"
-// are stored (unset and empty as the default "1"); "yes" and "2" are refused
+// are stored (unset and empty as the runner's default "0"); "yes" and "2" are refused
 // with an error naming the variable and the value, and nothing is
 // configured. In every arm the AMBIENT value is the opposite of the injected
 // one, so a read through os.Getenv stores the wrong value.
@@ -2880,8 +2880,9 @@ func TestConfigureGateIsolation_TestOverlap(t *testing.T) {
 		ambient  string
 		want     string // "" = refused
 	}{
-		{"unset", nil, "0", "1"},
-		{"empty", map[string]string{gateTestOverlapEnvVar: ""}, "0", "1"},
+		{"unset", nil, "1", "0"},
+		{"empty", map[string]string{gateTestOverlapEnvVar: ""}, "1", "0"},
+		{"whitespace-only", map[string]string{gateTestOverlapEnvVar: "  "}, "1", "0"},
 		{"zero", map[string]string{gateTestOverlapEnvVar: "0"}, "1", "0"},
 		{"one", map[string]string{gateTestOverlapEnvVar: "1"}, "0", "1"},
 		{"spaced zero", map[string]string{gateTestOverlapEnvVar: " 0 "}, "1", "0"},
@@ -2918,13 +2919,13 @@ func TestConfigureGateIsolation_TestOverlap(t *testing.T) {
 			}
 		})
 	}
-	t.Run("nil and empty state default to 1", func(t *testing.T) {
+	t.Run("nil and empty state default to 0", func(t *testing.T) {
 		var nilState *gateIsolationState
-		if v := nilState.testOverlapValue(); v != gateiso.DefaultTestOverlap {
-			t.Errorf("nil state = %q, want %q", v, gateiso.DefaultTestOverlap)
+		if v := nilState.testOverlapValue(); v != "0" {
+			t.Errorf("nil state = %q, want \"0\" (the runner's sequential default)", v)
 		}
-		if v := (&gateIsolationState{}).testOverlapValue(); v != gateiso.DefaultTestOverlap {
-			t.Errorf("empty field = %q, want %q", v, gateiso.DefaultTestOverlap)
+		if v := (&gateIsolationState{}).testOverlapValue(); v != "0" {
+			t.Errorf("empty field = %q, want \"0\" (the runner's sequential default)", v)
 		}
 	})
 }
@@ -2965,7 +2966,7 @@ func TestRunGateInContainer_TestOverlapPin(t *testing.T) {
 	}{
 		{"operator 0 beats a caller extra 1", map[string]string{gateTestOverlapEnvVar: "0"}, "1", []string{gateTestOverlapEnvVar + "=1"}, "0", base},
 		{"operator 1 beats a caller extra 0", map[string]string{gateTestOverlapEnvVar: "1"}, "0", []string{gateTestOverlapEnvVar + "=0"}, "1", base},
-		{"operator unset defaults to 1", nil, "0", nil, "1", base},
+		{"operator unset defaults to 0", nil, "1", nil, "0", base},
 		{"cpu-bounded adds the derived P", map[string]string{gateTestOverlapEnvVar: "0", gateCPUsEnvVar: "4"}, "1", nil, "0", bounded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

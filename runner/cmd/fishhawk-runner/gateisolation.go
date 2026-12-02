@@ -82,7 +82,8 @@ const (
 	// empty = unbounded, the argv and container env unchanged.
 	gateCPUsEnvVar = "FISHHAWK_GATE_CPUS"
 	// gateTestOverlapEnvVar is scripts/test's module-lane switch (#5819;
-	// gateiso.ParseTestOverlap: 0 or 1, unset or empty = 1). The runner reads
+	// gateiso.ParseTestOverlap: 0 or 1, unset or empty = 0, the sequential
+	// loop; 1 is the operator's opt-in to the lanes). The runner reads
 	// the OPERATOR's value here, at startup, and pins it into every gate on
 	// every path (runBoundedGateArgvDisposed, runVerifyGate), so an ambient or
 	// caller-supplied value never decides it. A bad value fails startup.
@@ -679,8 +680,8 @@ func (s *gateIsolationState) gateResources() gateiso.Resources {
 
 // testOverlapValue returns the FISHHAWK_TEST_OVERLAP value the runner pins
 // into every gate (#5819): the operator's validated value, or
-// gateiso.DefaultTestOverlap for a nil state (an unconfigured runner, and
-// direct callers in tests) or an empty field.
+// gateiso.DefaultTestOverlap ("0", the sequential loop) for a nil state (an
+// unconfigured runner, and direct callers in tests) or an empty field.
 func (s *gateIsolationState) testOverlapValue() string {
 	if s == nil || s.testOverlap == "" {
 		return gateiso.DefaultTestOverlap

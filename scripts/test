@@ -15,7 +15,9 @@
 # runs at -p FISHHAWK_TEST_P while one background lane runs every other module
 # at -p 1, buffered and replayed after backend in go.work order.
 # FISHHAWK_TEST_OVERLAP is an operator-facing knob the runner pins into every
-# gate: exactly "0" runs the old sequential loop. See "Module lanes (#5819)".
+# gate: exactly "0" runs the old sequential loop. A direct run overlaps by
+# default; the runner pins 0 unless the operator opts in with 1, so verify
+# gates run sequentially by default. See "Module lanes (#5819)".
 #
 # Usage:
 #   scripts/test              run `go test -race ./...` in every module (a failing
@@ -835,7 +837,8 @@ TEST_TIMEOUT="${FISHHAWK_TEST_TIMEOUT:-20m}"
 # order. cmd_test_scoped and cmd_coverage stay sequential.
 #
 # FISHHAWK_TEST_OVERLAP is operator-facing and runner-pinned: the runner
-# validates the operator value (0 or 1) and pins it into every gate. Only an
+# validates the operator value (0 or 1; unset = 0, the sequential loop, until
+# the operator opts in with 1) and pins it into every gate. Only an
 # exact "0" turns the lanes off here; any other value, empty included, leaves
 # them on (scripts/test stays permissive). The lanes are also off, with one
 # stderr reason line, when TEST_P < 2 or more than LANE_MASK_CAPACITY narrow

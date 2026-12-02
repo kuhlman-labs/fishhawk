@@ -28,7 +28,7 @@ there is still no second exec path.
 | `FISHHAWK_GATE_MEMORY` | a positive whole number with an optional `b`/`k`/`m`/`g` suffix (case-insensitive), at least `6m`, e.g. `6g` | empty (unbounded) | the CONTAINER path's per-container memory bound (`ParseMemory`; a value outside the grammar, below `6m` or overflowing is a startup config error naming the variable and the value). Applied as `--memory` to EACH gate container AND each Postgres gate service, independently. Ignored, with one `gate_bounds_ignored` log line, on every other path. § "Resource bounds (#5663)" |
 | `FISHHAWK_GATE_CPUS` | a decimal with at most two fractional digits, at least `0.01`, at most the RUNNER host's CPU count, e.g. `4` or `1.5` | empty (unbounded) | the CONTAINER path's per-container CPU bound (`ParseCPUs`; any other value is a startup config error naming the variable and the value). Applied as `--cpus` to each gate container and each Postgres service, and lowers the gate's `GOMAXPROCS` / `FISHHAWK_TEST_P` defaults. The startup check compares against the runner host's CPUs, NOT a container VM's. Ignored off the container path (`gate_bounds_ignored`). § "Resource bounds (#5663)" |
 | `FISHHAWK_GATE_DOCKER_CONFIG` | an absolute path to a docker config dir | empty (the runner-owned anonymous config) | an operator-prepared docker config dir the container path's runtime CLI calls use for registry credentials (`LoadOperatorDockerConfig`: absolute, a directory, a `config.json` whose top level is a JSON object, helper names matching `^[A-Za-z0-9._-]+$`; any defect is a startup config error naming the variable). Validated at startup, never removed. Unset, every runtime call runs credential-free. § "Runtime CLI credentials" |
-| `FISHHAWK_TEST_OVERLAP` | `0` \| `1`, surrounding space trimmed | empty = `DefaultTestOverlap` (`1`) | `scripts/test`'s module-lane switch (#5819): `1` runs backend at `-p FISHHAWK_TEST_P` beside one `-p 1` lane of the other go.work modules, `0` the sequential loop. Read by `configureGateIsolation` through its INJECTED `getenv` (`ParseTestOverlap`; any other value is a startup config error naming the variable and the value) and pinned into EVERY gate on every path, not only the container path: `runBoundedGateArgvDisposed` appends it after the caller's extras (container, clone, clone-sandbox) and `runVerifyGate` applies `WithTestOverlapEnv` (the working-tree gate). No allow-list admits it, so an ambient or caller-supplied value never decides it. The host dispatcher carries it (`scripts/dev` `_HD_ENV_PASSTHROUGH`); it takes effect at the next stack reload. `scripts/README.md` § "Module lanes (#5819)" |
+| `FISHHAWK_TEST_OVERLAP` | `0` \| `1`, surrounding space trimmed | empty = `DefaultTestOverlap` (`0`: verify gates run the sequential loop) | `scripts/test`'s module-lane switch (#5819): `1`, the operator's opt-in (`.env` plus a stack reload), runs backend at `-p FISHHAWK_TEST_P` beside one `-p 1` lane of the other go.work modules, `0` the sequential loop. The runner's default deliberately differs from standalone `scripts/test`, which overlaps unless the value is exactly `0`. Read by `configureGateIsolation` through its INJECTED `getenv` (`ParseTestOverlap`; any other value is a startup config error naming the variable and the value) and pinned into EVERY gate on every path, not only the container path: `runBoundedGateArgvDisposed` appends it after the caller's extras (container, clone, clone-sandbox) and `runVerifyGate` applies `WithTestOverlapEnv` (the working-tree gate). No allow-list admits it, so an ambient or caller-supplied value never decides it. The host dispatcher carries it (`scripts/dev` `_HD_ENV_PASSTHROUGH`); it takes effect at the next stack reload. `scripts/README.md` § "Module lanes (#5819)" |
 
 A config error (bad mode/profile, an unknown `FISHHAWK_GATE_SERVICES` member,
 an invalid `FISHHAWK_GATE_IMAGE_ALLOWLIST` entry, `FISHHAWK_GATE_BUILD` or
@@ -644,17 +644,21 @@ defaults, not enforcement: code inside the gate can override them.
 
 **Sizing.** The 2026-10-08 canary's container verify peaked at about 4.2 GiB and
 about 12 cores at `-p 4`: about 1 GiB and 3 cores per concurrent test binary.
-With the module lanes on (`FISHHAWK_TEST_OVERLAP=1`, #5819) `scripts/test` runs
-backend at `-p FISHHAWK_TEST_P` beside one `-p 1` lane of the other modules, so
-the peak is TEST_P + 1 binaries, not TEST_P. Budget about 1 GiB per derived
-`FISHHAWK_TEST_P` plus one, plus the compile and lint legs. At C = 4 or 5
-(TEST_P 2) the lane's binary is +50% over the per-binary sizing, at C = 6 or 7
-+33% and at C >= 8 +25%: expect CFS throttling, possible timing flakes and
-about 1 GiB more peak. That bound is a measured assumption (the C11 operator
-with the fleet coordinator); the gate's `scripts/test: cgroup-memory-peak`
-line measures it. Below C = 4 TEST_P is 1 and the loop is sequential by
-design, so a gain needs C >= 4; `FISHHAWK_TEST_OVERLAP=0` restores the
-sequential loop. `FISHHAWK_GATE_MEMORY` bounds the Postgres service
+That is the sequential loop, the runner's default (`DefaultTestOverlap` `0`).
+With the module lanes on (the operator's `FISHHAWK_TEST_OVERLAP=1` opt-in,
+#5819) `scripts/test` runs backend at `-p FISHHAWK_TEST_P` beside one `-p 1`
+lane of the other modules, so the peak is TEST_P + 1 binaries, not TEST_P. The
+first overlapped gate on the development host measured a whole-container
+`scripts/test: cgroup-memory-peak` of about 10.3 GiB (10788512 KiB) at
+TEST_P + 1, page cache possibly included: about double the per-binary
+estimate, so size an opted-in gate's memory to that measurement. At C = 4 or 5
+(TEST_P 2) the lane's binary is +50% over the per-binary CPU sizing, at C = 6
+or 7 +33% and at C >= 8 +25%: expect CFS throttling and possible timing
+flakes. The TEST_P + 1 bound is an operator decision (the C11 operator with
+the fleet coordinator), and so is the runner's sequential default: the first
+overlapped gate also hit a wall-clock flake. Below C = 4 TEST_P is 1 and the
+loop is sequential by design, so a gain needs C >= 4; removing the opt-in (or
+`FISHHAWK_TEST_OVERLAP=0`) restores the sequential loop. `FISHHAWK_GATE_MEMORY` bounds the Postgres service
 too, and its RAM-backed PGDATA tmpfs is charged to that bound, so the value must
 also hold every database the suite creates (`pgtest` clones a migrated template
 per test). A service OOM surfaces as failing tests (a dropped connection), not

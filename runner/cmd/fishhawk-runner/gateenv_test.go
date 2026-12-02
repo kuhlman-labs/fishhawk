@@ -910,7 +910,7 @@ func cloneOverlapState(t *testing.T, operator *string) *gateIsolationState {
 // drops every ambient FISHHAWK_TEST_* key, the overlap switch included, so
 // only a runner pin can carry it. Positive control: through the clone seam
 // (execBoundedHostArgvFn) the host env carries exactly one
-// FISHHAWK_TEST_OVERLAP — the operator's value, or 1 when unset — and no other
+// FISHHAWK_TEST_OVERLAP — the operator's value, or 0 when unset — and no other
 // FISHHAWK_TEST_* key, even with the opposite value ambient and in a caller
 // extra. The pin is appended to the extras BEFORE the host env is built, so a
 // pin added after that build never reaches this path.
@@ -932,7 +932,7 @@ func TestGateEnv_TestOverlapContainment(t *testing.T) {
 		{"operator 0", &zero, "1", nil, "0"},
 		{"operator 0 beats a caller extra 1", &zero, "1", []string{gateTestOverlapEnvVar + "=1"}, "0"},
 		{"operator 1 beats a caller extra 0", &one, "0", []string{gateTestOverlapEnvVar + "=0"}, "1"},
-		{"operator unset defaults to 1", nil, "0", nil, "1"},
+		{"operator unset defaults to 0", nil, "1", nil, "0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("FISHHAWK_TEST_FOO", "1")

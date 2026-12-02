@@ -616,6 +616,15 @@ one driver, `_module_loop`, which runs the go.work modules in two lanes:
   order, each module under its `>>> <module>` header. Outside nonce mode its
   stdout and stderr replay separately.
 
+**Where the lanes run.** Standalone `scripts/test` (a direct developer run)
+runs them by default: only an exact `FISHHAWK_TEST_OVERLAP=0` turns them off.
+A verify gate runs the SEQUENTIAL loop by default: the runner pins
+`FISHHAWK_TEST_OVERLAP=0` into every gate unless the operator opts in with `1`
+in `.env` plus a stack reload (§ "The operator switch" below). That default is
+an operator decision (the C11 first officer with the fleet coordinator): the
+first overlapped gate hit a wall-clock flake and measured the peak below, so
+every gate on a host turning overlapped at once needs a watched burn-in first.
+
 Each module keeps its exact `go test` argv; only `-p` differs. When the lanes
 are off, the sequential loop's argv is byte-identical to the old loop's.
 `cmd_test_scoped` and `cmd_coverage` stay sequential. One stderr note names
@@ -636,12 +645,19 @@ Two lanes keep each module's own invocation.
 `-p TEST_P` and the narrow lane at `-p 1`. The C11 operator (the first
 officer, on the Captain's delegation) and the fleet coordinator decided this
 bound as a MEASURED ASSUMPTION, conditioned on the operator switch below and
-on the memory measurement #5819 records. That the binaries fit is not yet
-shown. `gateiso` sizes about 1 GiB and 3 cores per concurrent binary (the
-2026-10-08 canary), and a CPU bound C sets TEST_P = min(4, max(1,
-floor(C/2))). So the narrow lane's binary is +50% over that sizing at C = 4 or
-5 (TEST_P 2), +33% at C = 6 or 7 and +25% at C >= 8: expect CFS throttling,
-possible timing flakes and about 1 GiB more peak memory.
+on the memory measurement #5819 records. `gateiso` sizes about 1 GiB and 3
+cores per concurrent binary (the 2026-10-08 canary), but the first overlapped
+gate on the development host measured a whole-container `cgroup-memory-peak`
+of about 10.3 GiB (10788512 KiB) at TEST_P + 1, page cache possibly included:
+about double that estimate. Size an opted-in gate to the measurement, not the
+estimate. A CPU bound C sets TEST_P = min(4, max(1, floor(C/2))), so the
+narrow lane's binary is +50% over the per-binary CPU sizing at C = 4 or 5
+(TEST_P 2), +33% at C = 6 or 7 and +25% at C >= 8: expect CFS throttling and
+possible timing flakes. #5819's remaining-scope measurement compares the
+runner's default as the BEFORE run (`0`, the
+`module lanes off (FISHHAWK_TEST_OVERLAP=0)` line) with an opted-in `1` as the
+AFTER run (the `module lanes:` line); a run lacking its expected line
+invalidates that comparison.
 
 - **Gain range.** A gain needs TEST_P >= 2, so on a CPU-bounded gate
   `FISHHAWK_GATE_CPUS` >= 4. Below that the loop is sequential by design
@@ -690,8 +706,9 @@ runner-pinned:
   validates the operator's value.
 - The runner reads the operator's value once at startup, through
   `configureGateIsolation`'s injected `getenv`, with `gateiso.ParseTestOverlap`:
-  surrounding space is trimmed, empty means the default
-  (`gateiso.DefaultTestOverlap`), and only `0` or `1` is accepted. Any other
+  surrounding space is trimmed, unset or empty means the runner's default
+  (`gateiso.DefaultTestOverlap`, `0`: the sequential loop, unlike standalone
+  `scripts/test`), and only `0` or `1` is accepted. Any other
   value fails startup (exit 2, `runner_failed reason=config`, naming the
   variable). The runner pins the validated value into every gate on every path:
   container, clone and clone-sandbox (`runBoundedGateArgvDisposed`, after the
@@ -700,10 +717,12 @@ runner-pinned:
   ambient `FISHHAWK_TEST_*` key is still dropped on every path.
 - The host dispatcher carries it in `_HD_ENV_PASSTHROUGH` when non-empty
   (§ "Host dispatcher", HD-e3c), and the runners it spawns inherit it.
-- **To flip it,** set `FISHHAWK_TEST_OVERLAP=0` (or `1`) in `.env` and reload
-  the stack (`scripts/dev reload`). The dispatcher's environment is fixed when
-  it starts, so the value takes effect at the next reload; each stage's runner
-  reads it at its own startup. A local developer sets it in the shell.
+- **To opt in,** set `FISHHAWK_TEST_OVERLAP=1` in `.env` and reload the stack
+  (`scripts/dev reload`); to opt out again, remove the line or set `0` and
+  reload. The dispatcher's environment is fixed when it starts, so the value
+  takes effect at the next reload; each stage's runner reads it at its own
+  startup. A local developer sets it in the shell (`0` turns a direct run's
+  lanes off).
 - `--in-gate-image` forwards `-e FISHHAWK_TEST_OVERLAP=<0|1>` for parity only:
   the inner `verify --no-tests` runs no test loop.
 - **Bootstrap window.** Until the change that adds the runner pin is merged
@@ -712,7 +731,8 @@ runner-pinned:
   overlapped with no off switch, and narrow-lane failures are `unclassified`.
   The operator's fallback for that window: a `signal: killed` or contention
   red is treated as infra (rerun, no fix-up); if it recurs, the operator holds
-  and decides.
+  and decides. After the reload the runner pins its default `0`, so gates run
+  sequentially until the operator opts in.
 
 **Process shape.**
 
@@ -785,7 +805,9 @@ The wide module's status is its foreground exit (through the same two
 measurer channels). The `N of M modules failed:` summary is unchanged.
 
 **Flake absorption is OFF for the narrow modules (operator decision).** In
-overlapped mode, the default, every failed narrow module gets an EMPTY log
+overlapped mode (standalone `scripts/test`'s default; a verify gate's only when
+the operator opts in with `FISHHAWK_TEST_OVERLAP=1`), every failed narrow
+module gets an EMPTY log
 entry, so `_emit_absorb_attest` classifies it `unclassified`, and the runner's
 `decideFlakeAbsorb` refuses any class other than `tests`. Absorption (#4229)
 therefore never applies to the seven narrow modules, runner included: a
@@ -793,9 +815,9 @@ genuinely flaky narrow-module failure stays red. This is an operator-accepted
 exception to #4229, decided by the C11 operator with the fleet coordinator,
 so that replayed text, which concurrently running test code can rewrite,
 never drives an absorb. A follow-up restores it with integrity-protected
-output. The wide module keeps its live tee'd log and its classes, and
-`FISHHAWK_TEST_OVERLAP=0` restores the sequential loop and the full
-classifier.
+output. The wide module keeps its live tee'd log and its classes, and the
+sequential loop (`FISHHAWK_TEST_OVERLAP=0`, the runner's default for verify
+gates) keeps the full classifier for every module.
 
 **Residuals.** The lanes share the checkout, `TMPDIR` and `GOCACHE`:
 
@@ -2706,7 +2728,7 @@ What it runs:
     module-lane switch: a non-secret `0`/`1` the runner validates at startup
     and pins into every gate (§ "Module lanes (#5819)"). Like every name here
     it takes effect at the next stack reload, and an empty value is not
-    carried (the runner then uses its default);
+    carried (the runner then uses its default, `0`: the sequential loop);
   - every `FISHHAWK_AGENT_ENV_*` and `FISHHAWK_ACCEPTANCE_ENV_*` variable, the
     runner's own operator passthrough families.
 

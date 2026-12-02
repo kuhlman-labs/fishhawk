@@ -233,12 +233,19 @@ func TestResources_ValidateRefusesHandBuilt(t *testing.T) {
 }
 
 // TestParseTestOverlap (#5819): surrounding space is trimmed like ParseCPUs;
-// empty or whitespace-only is the default "1"; after trimming exactly "0" or
-// "1" is accepted and every other value is refused with an error naming it.
+// empty or whitespace-only is the RUNNER's default "0" (the sequential loop;
+// operator decision, unlike standalone scripts/test's lanes-on default);
+// after trimming exactly "0" or "1" is accepted and every other value is
+// refused with an error naming it. The default is pinned as the literal "0",
+// so flipping DefaultTestOverlap back to "1" fails here.
 func TestParseTestOverlap(t *testing.T) {
+	if DefaultTestOverlap != "0" {
+		t.Errorf("DefaultTestOverlap = %q, want \"0\": verify gates run the sequential loop unless the operator opts in", DefaultTestOverlap)
+	}
 	for _, tc := range []struct{ raw, want string }{
-		{"", DefaultTestOverlap},
-		{"   ", DefaultTestOverlap},
+		{"", "0"},
+		{"   ", "0"},
+		{"\t\n", "0"},
 		{" 1 ", "1"},
 		{"\t0\n", "0"},
 		{"0", "0"},
