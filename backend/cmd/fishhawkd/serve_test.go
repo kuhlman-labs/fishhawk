@@ -4836,6 +4836,111 @@ func TestServe_ValidDefaultHostCapacityBoots(t *testing.T) {
 	}
 }
 
+// TestResolveDefaultHostImplementLimit covers the pure startup gate on
+// --default-host-implement-limit / FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT
+// (ADR-154 D2): unset and whitespace read as 0 (no host fallback, the spec
+// value governs), a trimmed integer in 1..MaxLimit passes, and everything else
+// is refused NAMING the flag, the environment variable, the value and the
+// range, so the operator knows which knob to fix.
+func TestResolveDefaultHostImplementLimit(t *testing.T) {
+	for _, tc := range []struct {
+		in      string
+		want    int
+		wantErr bool
+	}{
+		{in: "", want: 0},
+		{in: " ", want: 0},
+		{in: "1", want: 1},
+		{in: "64", want: 64},
+		{in: " 2 ", want: 2},
+		{in: "0", wantErr: true},
+		{in: "65", wantErr: true},
+		{in: "-1", wantErr: true},
+		{in: "abc", wantErr: true},
+		{in: "2.5", wantErr: true},
+	} {
+		t.Run(fmt.Sprintf("%q", tc.in), func(t *testing.T) {
+			got, err := resolveDefaultHostImplementLimit(tc.in)
+			if !tc.wantErr {
+				if err != nil || got != tc.want {
+					t.Fatalf("resolveDefaultHostImplementLimit(%q) = (%d, %v), want (%d, nil)", tc.in, got, err, tc.want)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("resolveDefaultHostImplementLimit(%q) = (%d, nil), want a refusal", tc.in, got)
+			}
+			if got != 0 {
+				t.Errorf("resolveDefaultHostImplementLimit(%q) refused but returned %d, want 0", tc.in, got)
+			}
+			for _, want := range []string{"--default-host-implement-limit", "FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT", tc.in, "1..64", "spec value"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("refusal %q does not name %q", err.Error(), want)
+				}
+			}
+		})
+	}
+}
+
+// TestServe_InvalidDefaultHostImplementLimitRefusesStart pins the ADR-154 D2
+// refusal THROUGH runServe, by flag and by environment variable, so dropping
+// the call site fails even while the pure helper stays green. Every case also
+// carries bootstrapAbortFlag: with the guard gone, runServe still exits
+// exitFailure at the later invalid --review-resolution (no hang), but the
+// "invalid --default-host-implement-limit" diagnosis is absent, which is what
+// reddens.
+func TestServe_InvalidDefaultHostImplementLimitRefusesStart(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  string
+		args []string
+	}{
+		{name: "flag 0", args: []string{"-default-host-implement-limit=0"}},
+		{name: "env 65", env: "65"},
+		{name: "env abc", env: "abc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT", tc.env)
+			code, log := serveWithProfile(t, append(tc.args, bootstrapAbortFlag)...)
+			if code != exitFailure {
+				t.Fatalf("runServe exit = %d, want %d; log:\n%s", code, exitFailure, log)
+			}
+			if !strings.Contains(log, "invalid --default-host-implement-limit") {
+				t.Errorf("an invalid default host implement limit did not refuse start-up with its own diagnosis:\n%s", log)
+			}
+		})
+	}
+}
+
+// TestServe_ValidDefaultHostImplementLimitBoots proves an in-range value
+// passes the guard (startup reaches the later --review-resolution abort) and
+// is handed to server.Config: the guard alone cannot show the wiring without a
+// booted server, so a source pin closes that gap as
+// TestServe_ValidDefaultHostCapacityBoots does.
+func TestServe_ValidDefaultHostImplementLimitBoots(t *testing.T) {
+	t.Setenv("FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT", "")
+	code, log := serveWithProfile(t, "-default-host-implement-limit=2", bootstrapAbortFlag)
+	if code != exitFailure {
+		t.Fatalf("runServe exit = %d, want %d (aborts at the invalid --review-resolution, AFTER the implement-limit guard); log:\n%s", code, exitFailure, log)
+	}
+	if strings.Contains(log, "invalid --default-host-implement-limit") {
+		t.Errorf("an in-range default host implement limit was refused:\n%s", log)
+	}
+	if !strings.Contains(log, "review-resolution") {
+		t.Errorf("startup did not reach the later --review-resolution guard:\n%s", log)
+	}
+	if !strings.Contains(log, `"default_host_implement_limit":2`) {
+		t.Errorf("start-up did not log the resolved default host implement limit 2:\n%s", log)
+	}
+	src, err := os.ReadFile("serve.go")
+	if err != nil {
+		t.Fatalf("read serve.go: %v", err)
+	}
+	if !strings.Contains(string(src), "cfg.DefaultHostImplementLimit = defaultHostImplementLimitResolved") {
+		t.Error("serve.go does not hand the resolved --default-host-implement-limit to server.Config.DefaultHostImplementLimit; the flag would be validated and then discarded")
+	}
+}
+
 // TestResolveDefaultHostGroupLimits covers the pure startup gate on
 // --default-host-group-limit / FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS (ADR-094
 // Amendment A6 item 2(b)): an unset, empty or whitespace env and no flags give

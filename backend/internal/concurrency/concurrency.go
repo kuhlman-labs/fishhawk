@@ -91,6 +91,11 @@ const (
 	// spec-declared set, and that needs no store change.
 	// TestMaxGroupsAboveSchemaMaxItems pins the ordering.
 	MaxGroups = 16
+	// RestartReasonStale is Admission.RestartReason when the stage's set
+	// restarted at the TAIL because a queued row had gone stale past QueueTTL
+	// (#5725): the waiter forfeited its FIFO place. The server surfaces it as
+	// the stage_concurrency_queued row's restart_reason.
+	RestartReasonStale = "stale_restart"
 )
 
 // Scope is the scope of a concurrency group identity (ADR-094 D3).
@@ -240,6 +245,20 @@ type Admission struct {
 	WaitedSeconds int
 	// Groups is the per-group view of the set, in canonical key order.
 	Groups []GroupState
+	// RestartReason is RestartReasonStale on a QUEUED verdict whose set
+	// restarted at the tail because a queued row was stale past QueueTTL
+	// (#5725); "" otherwise, including on every admitted verdict, a first
+	// enqueue, a held previous episode's restart and a set change with no
+	// stale row.
+	RestartReason string
+	// PreviousEnqueuedAt is the forfeited episode's enqueued_at (the min over
+	// the stage's queued rows before the restart); set only with
+	// RestartReason, nil otherwise.
+	PreviousEnqueuedAt *time.Time
+	// RefreshGap is how long the stage went unrefreshed: the database clock
+	// at the restart minus the newest last_seen_at of its queued rows. Set
+	// only with RestartReason (so it is at least QueueTTL), zero otherwise.
+	RefreshGap time.Duration
 }
 
 // Status is a stage's ACTIVE slot state for read surfaces. Its top-level

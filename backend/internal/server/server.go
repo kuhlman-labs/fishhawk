@@ -996,6 +996,17 @@ type Config struct {
 	// concurrency.DefaultHostCapacity. See resolveHostLimits.
 	DefaultHostCapacity int
 
+	// DefaultHostImplementLimit is fishhawkd's --default-host-implement-limit /
+	// FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT (ADR-154 D2): the host value for
+	// local-implement:<host> when no FRESH dispatcher heartbeat for the run's
+	// exact account and the marker's label declares a valid
+	// host_implement_limit. It caps the spec value as min(spec value, host
+	// value) and never raises it. 0 means unset, and a value outside
+	// 1..concurrency.MaxLimit is treated as unset (fishhawkd refuses one at
+	// start-up; this is defence in depth), so the spec value governs. See
+	// resolveHostLimits.
+	DefaultHostImplementLimit int
+
 	// DefaultHostGroupLimits is fishhawkd's repeatable
 	// --default-host-group-limit <name>=<n> / FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS
 	// (ADR-094 Amendment A6 item 2(b)), keyed by host group NAME (verify for

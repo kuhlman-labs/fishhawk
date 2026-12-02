@@ -44,7 +44,11 @@ The SQL is hand-written pgx, with no sqlc (same precedent as
     `Holders` lists the live holders and is never nil, so an empty list
     renders `[]`. `NewlyQueued` is true once per queue episode (when the set
     is inserted or restarted). `Contended` means a group lock was busy, so
-    this call queued without deciding.
+    this call queued without deciding. `RestartReason`
+    (`RestartReasonStale`, `"stale_restart"`), `PreviousEnqueuedAt` and
+    `RefreshGap` are set together, and only when the set restarted at the tail
+    because a queued row was stale past `QueueTTL` (#5725, step 4); they are
+    zero/nil on every other queued verdict and on every admitted verdict.
   - **Groups**: `Admission.Groups` lists every group of the set in canonical
     key order as `{Key, Scope, Limit, Position, Holders}`. The top-level
     `Position` and `Holders` describe the BINDING group (§ "Group sets and
@@ -109,6 +113,25 @@ The SQL is hand-written pgx, with no sqlc (same precedent as
    promotion lasts for its queue episode only. The keep arm leaves
    `order_key` untouched, and the upsert returns the set's effective key,
    which step 5 counts ahead from.
+
+   **Stale-restart forfeit (#5725).** The restart decision's row read takes
+   ONE `clock_timestamp()` in a MATERIALIZED CTE and uses it for both the
+   staleness test and the refresh gap. When any `queued` row was stale past
+   `QueueTTL`, the verdict reports the forfeit: `PreviousEnqueuedAt` = the
+   min `enqueued_at` of the stage's queued rows and `RefreshGap` = that clock
+   minus the newest `last_seen_at` of the stale rows (so at least
+   `QueueTTL`). A no-rows insert, a `held` previous episode's restart, or a
+   set change with no stale row restarts with no forfeit; a set change that
+   also had a stale row reports it. Shared episode state means a stage's rows
+   never mix `held` and stale-`queued`. Ordering is unchanged: the forfeit is
+   reported, never repaired. The server surfaces it as the
+   `stage_concurrency_queued` row's `restart_reason: stale_restart`
+   (`backend/internal/server/docs/dispatch.md`). Tests:
+   `TestAdmit_StaleRestartRecordsForfeit`,
+   `TestAdmit_StaleWaiterRestartsAtTailOnLockMiss` (lock-miss path),
+   `TestAdmit_FreshEnqueueRecordsNoForfeit`,
+   `TestAdmit_HeldPreviousEpisodeRestartRecordsNoForfeit`,
+   `TestAdmit_StaleRestartRecordsForfeitMultiGroup`.
 5. Read each group's holders and queued-ahead counts (`aheadSQL`:
    `round_ahead`, `all_ahead`, and `multi_round_ahead`, the `round_ahead`
    rows whose stage has more than one slot row).
@@ -379,13 +402,18 @@ checkout `.env` `FISHHAWK_HOST_CAPACITY` is the one place to set it:
 `FISHHAWKD_DEFAULT_HOST_CAPACITY`, and `fishhawk-mcp-shim` sources it into a
 session's stdio `fishhawk-mcp` when the registration's env lacks it (#5592,
 `backend/cmd/fishhawk-mcp-shim/README.md`), so the request value matches and
-no warning appears. A fresh declared
-`host_implement_limit` caps `local-implement:<host>` at min(spec value,
-declared) and never raises it. Nothing is stored here beyond each row's
+no warning appears. The host value for
+`local-implement:<host>` is a fresh declared `host_implement_limit`, else
+fishhawkd's `--default-host-implement-limit` /
+`FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT` (ADR-154 D2, #5744), else none; the
+group is capped at min(spec value, host value) and never raised. The value is
+read current at every marker request, a queued waiter's re-POST included.
+Nothing is stored here beyond each row's
 `slot_limit`. As for every group, the admitting stage's limit governs its own
 decision (ADR-087), so a holder admitted under an earlier value keeps holding
 when the value changes. A heartbeat read error falls through to rung (b) and
-drops a declared implement ceiling while the read fails. The declaration is
+drops a declared implement ceiling while the read fails: the implement host
+value then falls to fishhawkd's implement default, else the spec value. The declaration is
 client-supplied by a `host-dispatcher/<label>` token, for its own label and
 account only, and the host label is client-supplied (ADR-094 Q1): both are
 advisory against a hostile caller, not a security boundary.
@@ -396,12 +424,13 @@ bare shorthand `{limit: N}` raises it, so that form is the only way to run N
 implements on a host. The named shorthand `{group: X, limit: N}` holds
 `spec:<owner/repo>:X` at N and `local-implement:<host>` at `DefaultLimit` 1,
 and no spec form raises the implement limit while naming a group: there is no
-in-spec remedy. A fresh `host_implement_limit` is a ceiling, min(spec value,
-declared), never a raise (ADR-094 A5 item 5), so a stage that names a group
-still cannot run N implements. N is also bounded by the host's governing
-capacity on `host:<host>:capacity` (rungs (a) to (c) above: a fresh
-declaration, else fishhawkd's default, else 3) and by any fresh
-`host_implement_limit` ceiling; for example, `{limit: 5}` on a default host
+in-spec remedy. The host value (a fresh `host_implement_limit`, else
+fishhawkd's `--default-host-implement-limit`) is a ceiling, min(spec value,
+host value), never a raise (ADR-094 A5 item 5, ADR-154 D2), so a stage that
+names a group still cannot run N implements. N is also bounded by the host's
+governing capacity on `host:<host>:capacity` (rungs (a) to (c) above: a fresh
+declaration, else fishhawkd's default, else 3) and by that implement host
+value; for example, `{limit: 5}` on a default host
 runs at most 3. The Captain left the gap open and documented (2026-11-27,
 option (c), #5623).
 

@@ -1075,10 +1075,14 @@ func TestOrder_DeprioritisedLeastRecentlyEvaluatedFirst(t *testing.T) {
 	run := func(id string, createdOffset time.Duration) Run {
 		return Run{ID: id, CreatedAt: base.Add(createdOffset)}
 	}
+	now := base.Add(3 * time.Minute)
 	l := &hostDispatchLoop{
-		queued: map[string]time.Time{
-			"q-late":  base.Add(2 * time.Minute),
-			"q-early": base.Add(time.Minute),
+		// Both records are live (last queued answer 10s ago); Since orders
+		// tier 1.
+		now: func() time.Time { return now },
+		queued: map[string]hdQueueRecord{
+			"q-late":  {Since: base.Add(2 * time.Minute), LastQueued: now.Add(-10 * time.Second)},
+			"q-early": {Since: base.Add(time.Minute), LastQueued: now.Add(-10 * time.Second)},
 		},
 		deprioritised: map[string]bool{"d-old": true, "d-mid": true, "d-new": true, "d-tie-x": true, "d-tie-y": true},
 		lastEvaluated: map[string]uint64{"d-old": 5, "d-mid": 2, "d-new": 2, "d-tie-x": 7, "d-tie-y": 7},
@@ -3248,5 +3252,211 @@ func TestTick_HeadOfLineTierRefusedPassPrunedWithDeprioritised(t *testing.T) {
 	}
 	if l.deprioritised[pass.ID] || len(l.refusedPass) != 0 {
 		t.Fatalf("tick 2 deprioritised=%v refusedPass=%v; want both empty (the run left the list)", l.deprioritised, l.refusedPass)
+	}
+}
+
+// hdTransientRefusalFixture is the #5725 refresh-standing fixture: tick 1
+// queues A (409), tick 2 refuses A transiently (mode), and before tick 3 a
+// NEW candidate N whose created_at is OLDER than A's arrives with
+// PerTickCap 1. The clock advances step between ticks.
+//
+//   - "share": the evidence's mechanism (ADR-104 A3 item 1). MaxInFlight 1;
+//     S (created after A) spawns at tick 1, so its in-flight entry refuses
+//     A's tick-2 refresh with cap_reached:max_in_flight; S settles before
+//     tick 3.
+//   - "held": A's tick-2 marker answers 500 (Held, so tier 5 without a
+//     retained refresh).
+//
+// hold, when set, puts a dispatch hold on A's run before tick 3.
+type hdTransientRefusalFixture struct {
+	lh   *hdLoopHarness
+	l    *hostDispatchLoop
+	a, n *hdRun
+}
+
+func newHDTransientRefusalFixture(t *testing.T, mode string, step time.Duration, hold bool) hdTransientRefusalFixture {
+	t.Helper()
+	lh := newHDLoopHarness(t)
+	a := lh.add(0, nil)
+	var s *hdRun
+	if mode == "share" {
+		s = lh.add(time.Second, func(r *hdRun) { r.Stages = r.Stages[:1] })
+	}
+	aPosts := 0
+	lh.b.marker = func(runID, _ string) (int, string) {
+		if runID == a.ID {
+			aPosts++
+			if mode == "held" && aPosts == 2 {
+				return 500, apiErrBody("internal", "marker failed")
+			}
+			return 409, queuedBody()
+		}
+		return 200, `{"transitioned":true,"stage_state":"dispatched"}`
+	}
+	l := lh.loop(func(c *HostDispatcherConfig) {
+		if mode == "share" {
+			c.MaxInFlight = 1
+		}
+	})
+	lh.tick(l)
+	if o, _ := outcomeFor(l, a.ID); !o.QueueEpisode {
+		t.Fatalf("fixture tick 1: A outcome = %+v; want a queue episode", o)
+	}
+	if mode == "share" && (lh.spawner.n() != 1 || lh.spawner.spawns[0].Run != s.ID) {
+		t.Fatalf("fixture tick 1: spawns = %+v; want S holding the only in-flight entry", lh.spawner.spawns)
+	}
+	lh.clock = lh.clock.Add(10 * time.Second)
+	lh.tick(l)
+	o, _ := outcomeFor(l, a.ID)
+	switch mode {
+	case "share":
+		if o.Refusal != hdRefuseCapInFlight || o.QueueEpisode {
+			t.Fatalf("fixture tick 2: A outcome = %+v; want %s", o, hdRefuseCapInFlight)
+		}
+		lh.b.setState(lh.b.runs[s.ID], s.Stages[0].ID, "succeeded")
+	case "held":
+		if !o.Held || o.QueueEpisode {
+			t.Fatalf("fixture tick 2: A outcome = %+v; want a Held marker failure", o)
+		}
+	}
+	n := lh.add(-time.Hour, nil)
+	l.cfg.PerTickCap = 1
+	if hold {
+		lh.b.mu.Lock()
+		a.DispatchHold = hdTestHold(a.ID, false)
+		lh.b.mu.Unlock()
+	}
+	lh.clock = lh.clock.Add(step)
+	return hdTransientRefusalFixture{lh: lh, l: l, a: a, n: n}
+}
+
+// TestTick_TransientRefusalKeepsQueuedRefresh (#5725, an ADR-104 A3 item 3
+// conformance fix adjacent to the 11-29 root cause): a one-tick transient
+// refusal of a queued refresh keeps its uncharged tier-1 standing while its
+// last queued answer is younger than QueueTTL. At tick 3 A is re-POSTed ahead
+// of the older new candidate N, and N still reaches the gate under PerTickCap
+// 1, so A was uncharged. Pre-fix, tick 2's refusal deleted l.queued[A]; A
+// then sorted in tier 4 (share) or tier 5 (held) behind N, N spent the only
+// charged unit and A drew no tick-3 marker.
+//
+// "dispatch hold" (approval condition 5): the retained standing never
+// bypasses the hold. A is still evaluated FIRST at tick 3 (tier 1) and is
+// refused run_dispatch_held with no marker, and N reaches the gate.
+func TestTick_TransientRefusalKeepsQueuedRefresh(t *testing.T) {
+	for _, mode := range []string{"share", "held"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newHDTransientRefusalFixture(t, mode, 10*time.Second, false)
+			before := markersFor(f.lh.b, f.a.ID)
+			f.lh.tick(f.l)
+			if got := markersFor(f.lh.b, f.a.ID); got != before+1 {
+				t.Fatalf("tick 3: A drew %d markers (had %d); want one more (the retained refresh is re-POSTed)", got, before)
+			}
+			if got := markersFor(f.lh.b, f.n.ID); got != 1 {
+				t.Fatalf("tick 3: N drew %d markers; want 1 (A's refresh is uncharged, so N gets the only unit)", got)
+			}
+			if len(f.l.outcomes) < 2 || f.l.outcomes[0].RunID != f.a.ID || f.l.outcomes[1].RunID != f.n.ID {
+				t.Fatalf("tick 3 outcomes = %+v; want A (refresh) then N", f.l.outcomes)
+			}
+		})
+	}
+	t.Run("dispatch hold", func(t *testing.T) {
+		f := newHDTransientRefusalFixture(t, "share", 10*time.Second, true)
+		before := markersFor(f.lh.b, f.a.ID)
+		f.lh.tick(f.l)
+		if got := markersFor(f.lh.b, f.a.ID); got != before {
+			t.Fatalf("tick 3: held A drew %d markers (had %d); want none while its run is held", got, before)
+		}
+		if len(f.l.outcomes) < 2 || f.l.outcomes[0].RunID != f.a.ID || f.l.outcomes[0].Refusal != hdRefuseRunDispatchHeld {
+			t.Fatalf("tick 3 outcomes = %+v; want A first (retained tier 1) refused %s", f.l.outcomes, hdRefuseRunDispatchHeld)
+		}
+		if got := markersFor(f.lh.b, f.n.ID); got != 1 {
+			t.Fatalf("tick 3: N drew %d markers; want 1", got)
+		}
+	})
+}
+
+// TestTick_EpisodeEndingRefusalDropsQueuedRefresh (#5725): an outcome that
+// proves the stage is no longer queued-dispatchable drops the refresh standing
+// even inside QueueTTL. Tick 2 reads A's stages with none dispatchable
+// (nothing_dispatchable, empty StageID), so only the episode-ends table can
+// drop the record.
+func TestTick_EpisodeEndingRefusalDropsQueuedRefresh(t *testing.T) {
+	lh := newHDLoopHarness(t)
+	a := lh.add(0, func(r *hdRun) { r.Stages = r.Stages[:1] })
+	lh.b.marker = func(runID, _ string) (int, string) {
+		if runID == a.ID {
+			return 409, queuedBody()
+		}
+		return 200, `{"transitioned":true,"stage_state":"dispatched"}`
+	}
+	l := lh.loop(nil)
+	lh.tick(l)
+	if _, ok := l.queued[a.ID]; !ok {
+		t.Fatalf("fixture: A not recorded as queued after tick 1")
+	}
+	lh.b.setState(lh.b.runs[a.ID], a.Stages[0].ID, "succeeded")
+	lh.clock = lh.clock.Add(10 * time.Second)
+	lh.tick(l)
+	if o, _ := outcomeFor(l, a.ID); o.Refusal != hdRefuseNothingDispatchable || o.StageID != "" {
+		t.Fatalf("tick 2: A outcome = %+v; want %s with no stage", o, hdRefuseNothingDispatchable)
+	}
+	if _, ok := l.queued[a.ID]; ok {
+		t.Fatalf("tick 2: l.queued still holds A after an episode-ending refusal")
+	}
+}
+
+// TestTick_QueuedRefreshStandingLapsesAfterQueueTTL (#5725): the retained
+// standing is bounded by the QueueTTL (ADR-104 A3 item 3's forfeit kept). The
+// fixture of TestTick_TransientRefusalKeepsQueuedRefresh, but the clock
+// passes 61s after A's last queued answer before tick 3: A is a charged new
+// candidate again, sorts behind the older N at PerTickCap 1 and draws no
+// marker, and l.queued holds no live record for it.
+func TestTick_QueuedRefreshStandingLapsesAfterQueueTTL(t *testing.T) {
+	// The fixture already advanced 10s since A's tick-1 queued answer.
+	f := newHDTransientRefusalFixture(t, "share", 51*time.Second, false)
+	before := markersFor(f.lh.b, f.a.ID)
+	f.lh.tick(f.l)
+	if got := markersFor(f.lh.b, f.a.ID); got != before {
+		t.Fatalf("tick 3: A drew %d markers (had %d); want none (its standing lapsed past the QueueTTL)", got, before)
+	}
+	if got := markersFor(f.lh.b, f.n.ID); got != 1 {
+		t.Fatalf("tick 3: N drew %d markers; want 1", got)
+	}
+	if _, ok := f.l.queuedLive(f.a.ID); ok {
+		t.Fatalf("tick 3: l.queued holds a live record for A after the QueueTTL lapsed")
+	}
+}
+
+// TestTick_OtherStageRefusalDropsQueuedRefresh (#5725): a retained standing is
+// for the queued STAGE. When the run's dispatchable stage changes inside the
+// QueueTTL and the new stage is refused transiently (a marker 500, Held), the
+// record is dropped: the new stage has no queue row to keep live.
+func TestTick_OtherStageRefusalDropsQueuedRefresh(t *testing.T) {
+	lh := newHDLoopHarness(t)
+	a := lh.add(0, nil)
+	planID, implID := a.Stages[0].ID, a.Stages[1].ID
+	lh.b.marker = func(runID, stageID string) (int, string) {
+		if runID == a.ID && stageID == planID {
+			return 409, queuedBody()
+		}
+		if runID == a.ID {
+			return 500, apiErrBody("internal", "marker failed")
+		}
+		return 200, `{"transitioned":true,"stage_state":"dispatched"}`
+	}
+	l := lh.loop(nil)
+	lh.tick(l)
+	if q, ok := l.queued[a.ID]; !ok || q.StageID != planID {
+		t.Fatalf("fixture: A record = %+v (present %v); want queued on the plan stage", q, ok)
+	}
+	lh.b.setState(lh.b.runs[a.ID], planID, "succeeded")
+	lh.b.setState(lh.b.runs[a.ID], implID, "awaiting_host_dispatch")
+	lh.clock = lh.clock.Add(10 * time.Second)
+	lh.tick(l)
+	if o, _ := outcomeFor(l, a.ID); !o.Held || o.StageID != implID {
+		t.Fatalf("tick 2: A outcome = %+v; want a Held refusal of the implement stage", o)
+	}
+	if _, ok := l.queued[a.ID]; ok {
+		t.Fatalf("tick 2: l.queued still holds A's plan-stage record after its implement stage was refused")
 	}
 }

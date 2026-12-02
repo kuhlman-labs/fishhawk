@@ -941,6 +941,9 @@ func TestHostDispatch_ConcurrencyAuditRows(t *testing.T) {
 	if len(queued) != 1 || queued[0]["group"] != "local-implement:h1" || queued[0]["host"] != "h1" || queued[0]["position"] != float64(1) {
 		t.Fatalf("queued rows = %+v, want exactly one for the episode", queued)
 	}
+	// A fresh first enqueue forfeited nothing (#5725): the stale-restart keys
+	// are ABSENT, not null or empty.
+	assertNoStaleRestartKeys(t, "fresh queued row", queued[0])
 	if len(admitted) != 1 || admitted[0]["queued_before"] != true {
 		t.Fatalf("admitted rows = %+v, want one with queued_before:true", admitted)
 	}
@@ -950,6 +953,103 @@ func TestHostDispatch_ConcurrencyAuditRows(t *testing.T) {
 	for _, c := range []string{CategoryStageConcurrencyQueued, CategoryStageConcurrencyAdmitted} {
 		if !audit.IsKnownCategory(c) {
 			t.Errorf("%s is not registered in audit/categories.go", c)
+		}
+	}
+}
+
+// staleRestartKeys are the stage_concurrency_queued payload keys a stale
+// restart adds (#5725).
+var staleRestartKeys = []string{"restart_reason", "refresh_gap_seconds", "previous_enqueued_at"}
+
+func assertNoStaleRestartKeys(t *testing.T, who string, payload map[string]any) {
+	t.Helper()
+	for _, k := range staleRestartKeys {
+		if _, ok := payload[k]; ok {
+			t.Fatalf("%s carries %q (%v), want the key absent: %+v", who, k, payload[k], payload)
+		}
+	}
+}
+
+// listRunAuditPayloads reads the run's rows of one category back through the
+// audit list HANDLER (GET /v0/runs/{run_id}/audit?category=...), the read
+// route an operator uses, and returns their payloads in sequence order.
+func (f *scPG) listRunAuditPayloads(runID uuid.UUID, category string) []map[string]any {
+	f.t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/v0/runs/"+runID.String()+"/audit?category="+category, nil)
+	req.SetPathValue("run_id", runID.String())
+	req = withIdentity(req, Identity{Subject: "github:ops", TokenID: "tok-op", Scopes: []string{"read:audit"}})
+	w := httptest.NewRecorder()
+	f.srv.handleListRunAudit(w, req)
+	if w.Code != http.StatusOK {
+		f.t.Fatalf("GET audit = %d: %s", w.Code, w.Body.String())
+	}
+	var body struct {
+		Items []struct {
+			Category string          `json:"category"`
+			Payload  json.RawMessage `json:"payload"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		f.t.Fatalf("decode audit list: %v", err)
+	}
+	out := make([]map[string]any, 0, len(body.Items))
+	for _, it := range body.Items {
+		if it.Category != category {
+			f.t.Fatalf("audit list item category = %q, want %q", it.Category, category)
+		}
+		var p map[string]any
+		if err := json.Unmarshal(it.Payload, &p); err != nil {
+			f.t.Fatalf("decode payload: %v", err)
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// TestHostDispatch_StaleRestartQueuedAuditRow (#5725) crosses marker HTTP →
+// handler → concurrency store → Postgres → audit append → audit list
+// handler: a waiter whose queued row went stale past QueueTTL restarts at the
+// tail, and the stage_concurrency_queued row of the new episode carries
+// restart_reason: stale_restart, refresh_gap_seconds and previous_enqueued_at
+// (the forfeited episode's enqueued_at); the first episode's row carries none.
+func TestHostDispatch_StaleRestartQueuedAuditRow(t *testing.T) {
+	f := newSCPG(t, pgStore)
+	a, b := f.impl(), f.impl()
+	f.admitted(a, hostBody("h1"))
+	first, _, _ := f.queued(b, hostBody("h1"))
+	f.queued(b, hostBody("h1")) // a fresh poll: same episode, no new row
+	f.exec(`UPDATE stage_concurrency_slots SET last_seen_at = clock_timestamp() - interval '61 seconds' WHERE stage_id = $1`, b.ID)
+	again, _, _ := f.queued(b, hostBody("h1"))
+	if !again.EnqueuedAt.After(first.EnqueuedAt) {
+		t.Fatalf("B enqueued_at %v → %v, want a tail restart", first.EnqueuedAt, again.EnqueuedAt)
+	}
+
+	var sqlQueued []map[string]any
+	for _, r := range f.auditRows(b.RunID) {
+		if r.category == CategoryStageConcurrencyQueued {
+			sqlQueued = append(sqlQueued, r.payload)
+		}
+	}
+	read := f.listRunAuditPayloads(b.RunID, CategoryStageConcurrencyQueued)
+	for name, queued := range map[string][]map[string]any{"audit table": sqlQueued, "audit list handler": read} {
+		if len(queued) != 2 {
+			t.Fatalf("%s: %d stage_concurrency_queued rows %+v, want 2 (one per episode)", name, len(queued), queued)
+		}
+		assertNoStaleRestartKeys(t, name+" first episode row", queued[0])
+		second := queued[1]
+		if second["restart_reason"] != concurrency.RestartReasonStale {
+			t.Fatalf("%s second row restart_reason = %v, want %q: %+v", name, second["restart_reason"], concurrency.RestartReasonStale, second)
+		}
+		if gap, ok := second["refresh_gap_seconds"].(float64); !ok || gap < 61 {
+			t.Fatalf("%s second row refresh_gap_seconds = %v, want a number >= 61", name, second["refresh_gap_seconds"])
+		}
+		raw, ok := second["previous_enqueued_at"].(string)
+		if !ok {
+			t.Fatalf("%s second row previous_enqueued_at = %v, want an RFC 3339 string", name, second["previous_enqueued_at"])
+		}
+		prev, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil || !prev.Equal(first.EnqueuedAt) {
+			t.Fatalf("%s second row previous_enqueued_at = %q (%v), want the first episode's %v", name, raw, err, first.EnqueuedAt)
 		}
 	}
 }
