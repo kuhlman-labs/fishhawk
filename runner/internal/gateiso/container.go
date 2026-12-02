@@ -82,7 +82,19 @@ type ContainerSpec struct {
 	// zero value renders no token, so the argv is byte-identical to an
 	// unbounded runner; BuildArgv refuses a malformed value (ErrContainerSpec).
 	Resources Resources
+	// RetainOnExit keeps the container after its command exits (ADR-102 A2,
+	// #5807): BuildArgv omits --rm and labels the container
+	// GateContainerLabel right after --name, so the runner can read the
+	// runtime's own State.OOMKilled (OOMKilledInspectArgv) before removing it
+	// itself (KillArgv). Only a memory-bounded runner sets it. The zero value
+	// renders `run --rm --name <name>`, byte-identical to the pre-#5807 argv.
+	RetainOnExit bool
 }
+
+// GateContainerLabel marks a retained gate container (RetainOnExit) so an
+// operator can find one a crashed runner left behind (an EXITED container
+// carrying it is safe to `rm`). It is a fixed runner-authored token.
+const GateContainerLabel = "org.fishhawk.gate-container=1"
 
 // ServiceMount is one read-only service volume in the gate container.
 type ServiceMount struct {
@@ -355,7 +367,8 @@ func (r Runtime) BindEndpointEnv(base []string, dockerConfigDir string) ([]strin
 // included) and validates every ServiceMount BEFORE emitting any -v token, and
 // returns the refusal with no argv. The exact shape is:
 //
-//	<runtime> <endpoint…> run --rm --name <name> --network=none --cap-drop=ALL
+//	<runtime> <endpoint…> run (--rm --name <name> | --name <name> --label org.fishhawk.gate-container=1)
+//	  --network=none --cap-drop=ALL
 //	  --security-opt=no-new-privileges [--memory=<m>] [--cpus=<c>] --workdir /work
 //	  (--user uid:gid | --userns=keep-id)
 //	  -v checkout:/work
@@ -367,7 +380,9 @@ func (r Runtime) BindEndpointEnv(base []string, dockerConfigDir string) ([]strin
 //	  -e GIT_CONFIG_VALUE_<n>=/work --entrypoint '' <image> <argv…>
 //
 // The first alternative is the bind form (CacheVolume empty); the second the
-// volume form, whose cache mount is read-write.
+// volume form, whose cache mount is read-write. The `run` alternatives are
+// RetainOnExit false (the default, removed on exit) and true (retained and
+// labelled, for the ADR-102 A2 OOM inspect).
 //
 // --entrypoint with an EMPTY value precedes the image so an image whose ENTRYPOINT is git
 // (docker.io/alpine/git) cannot swallow or reinterpret the gate command; the
@@ -420,7 +435,12 @@ func (s ContainerSpec) BuildArgv(policy MountPolicy) ([]string, error) {
 		return nil, err
 	}
 	argv := append([]string{bin}, endpoint...)
-	argv = append(argv, "run", "--rm", "--name", s.Name, "--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges")
+	if s.RetainOnExit {
+		argv = append(argv, "run", "--name", s.Name, "--label", GateContainerLabel)
+	} else {
+		argv = append(argv, "run", "--rm", "--name", s.Name)
+	}
+	argv = append(argv, "--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges")
 	argv = append(argv, s.Resources.Args()...)
 	argv = append(argv, "--workdir", MountWork)
 	argv = append(argv, userArgs(s.Runtime, s.UID, s.GID)...)
@@ -454,7 +474,8 @@ func (s ContainerSpec) BuildArgv(policy MountPolicy) ([]string, error) {
 
 // KillArgv is the command that removes the container after a timeout: killing
 // the CLI does not stop the container, so the runner runs this on a detached
-// context whenever the exec returns -1. It carries the same endpoint binding
+// context whenever the exec returns -1, and after every exec of a RetainOnExit
+// container (#5807). It carries the same endpoint binding
 // as BuildArgv, so cleanup reaches the daemon that ran the container and no
 // other; it is nil when the runtime has no validated socket.
 func (s ContainerSpec) KillArgv() []string {

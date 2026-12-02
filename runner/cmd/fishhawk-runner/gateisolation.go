@@ -160,6 +160,17 @@ const (
 	// the fix agent; the merge-candidate verify reports it not_executed /
 	// verify_gate_launch_failed.
 	gateLaunchFailed
+	// gateOOMKilled: container path only, memory-bounded runner only
+	// (FISHHAWK_GATE_MEMORY set) — the gate EXECUTED, exited non-zero, and the
+	// container runtime's OWN State.OOMKilled attests that the kernel's
+	// out-of-memory killer killed a process in the gate container or its
+	// Postgres service container (ADR-102 A2, #5807). Read out of band of the
+	// untrusted output, so a tree cannot forge it. A no-verdict outcome:
+	// category C at every committed-tree gate, never the fix agent, no
+	// in-place re-run (A2.2: it takes precedence over exit 75 / 73), declared
+	// no_verdict=oom_killed. neverExecutedInfra() and hostUnavailable() stay
+	// FALSE — the gate ran — so every consumer tests this value explicitly.
+	gateOOMKilled
 )
 
 // hostUnavailable reports whether the disposition is a HOST-caused
@@ -195,6 +206,8 @@ func (d gateDisposition) String() string {
 		return "lock_refused"
 	case gateLaunchFailed:
 		return "launch_failed"
+	case gateOOMKilled:
+		return "oom_killed"
 	}
 	return fmt.Sprintf("gateDisposition(%d)", int(d))
 }
@@ -908,6 +921,9 @@ func (s *gateIsolationState) gitWorkTreePreflight(ctx context.Context, spec gate
 	pre.Name = gateiso.NewContainerName()
 	pre.Argv = gitWorkTreePreflightArgv
 	pre.ServiceMounts = nil
+	// The preflight is never OOM-inspected (#5807): it keeps --rm, so a
+	// bounded runner leaves no retained preflight container behind.
+	pre.RetainOnExit = false
 	argv, err := pre.BuildArgv(policy)
 	if err != nil {
 		return "work tree preflight: " + err.Error()
@@ -1252,6 +1268,11 @@ func materializeGateCheckout(ctx context.Context, repoDir, headSHA, parent strin
 // The operator's FISHHAWK_GATE_MEMORY / FISHHAWK_GATE_CPUS bound (#5663)
 // rides on the gate container, its work-tree preflight and the Postgres
 // service alike, and lowers the gate's GOMAXPROCS / FISHHAWK_TEST_P.
+// With FISHHAWK_GATE_MEMORY set (ADR-102 A2, #5807) the gate container is
+// retained after exit and removed by the runner (gate_container_remove_failed
+// is logged, never a verdict change); a launched, non-timed-out, non-zero
+// exit whose gate or service container the runtime attests OOMKilled is
+// gateOOMKilled, its output ending in gateOOMKilledTrailer.
 // Deliberate residual: a legitimate tree whose `replace`
 // target sits outside the checkout draws ErrSeedCheckout too and reaches the
 // fix agent with the refusing message rather than parking category C.
@@ -1385,6 +1406,11 @@ func runGateInContainer(ctx context.Context, sel gateiso.Selection, argv []strin
 		GID:        gid,
 	}
 	spec.Resources = st.gateResources()
+	// ADR-102 A2.1 (#5807): a memory-bounded gate container is retained after
+	// exit (no --rm, labelled) so the runtime's own State.OOMKilled can be
+	// read, and removed below by the runner. An unbounded runner keeps the
+	// byte-identical `run --rm` argv and makes no extra runtime call (A2.4).
+	spec.RetainOnExit = spec.Resources.Memory != ""
 	if cacheVolume != "" {
 		spec.CacheVolume = cacheVolume
 	} else {
@@ -1456,6 +1482,15 @@ func runGateInContainer(ctx context.Context, sel gateiso.Selection, argv []strin
 		defer cancel()
 		_, _, _ = execBoundedHostArgvFn(killCtx, spec.KillArgv(), dir, cliEnv, diffCoverageCleanupTimeout)
 	}
+	// A retained (bounded) gate container that exited on its own is removed
+	// by the runner (#5807); a -1 has already run the kill above. Registered
+	// before every return below (a launch failure is removed too) and after
+	// the service teardown, so it runs FIRST (LIFO) — after the OOM inspect,
+	// which runs inline. Its failure is logged and never changes the result.
+	retained := spec.RetainOnExit
+	if retained && code != -1 {
+		defer removeRetainedGateContainer(ctx, st, spec, vc.Root, cliEnv)
+	}
 	// A reach exec whose seed succeeded hands that seed to the verify on this
 	// dir (#5524) WHATEVER the exec's outcome — run to completion, launch
 	// failure or timeout (its container is already gone) — so a reach that
@@ -1464,12 +1499,23 @@ func runGateInContainer(ctx context.Context, sel gateiso.Selection, argv []strin
 	if handsOffSeed(ctx) {
 		keepCaches = st.stashSeedHandoff(dir, vc)
 	}
+	launched := false
 	if nonce != "" {
-		var launched bool
 		out, launched = gateiso.CutLaunchMarker(out, nonce)
 		if !launched && !timedOut && gateiso.IsRuntimeLaunchExit(code) {
 			st.logEvent(`{"event":"gate_container_launch_failed","exit_code":%d}`, code)
 			return containerLaunchFailedOutput(code, out), code, gateLaunchFailed
+		}
+	}
+	// ADR-102 A2.1 (#5807): a retained (bounded) gate that RAN — a marked exec
+	// only when its launch marker was present; an unmarked exec has no marker
+	// to require — was not killed by the runner's deadline, and exited
+	// NON-ZERO is inspected for the runtime's own OOM attestation. Exit 0 is
+	// never inspected (A2.3); a false, failed or unparsable read keeps the
+	// disposition below unchanged (A2.3).
+	if retained && !timedOut && code > 0 && (nonce == "" || launched) {
+		if killed := st.gateOOMAttested(ctx, sel.Runtime, spec.Name, svc, vc.Root, cliEnv, code); len(killed) > 0 {
+			return out + gateOOMKilledTrailer(spec.Resources.Memory, killed), code, gateOOMKilled
 		}
 	}
 	if timedOut {
@@ -1479,6 +1525,74 @@ func runGateInContainer(ctx context.Context, sel gateiso.Selection, argv []strin
 		return out, code, gateTimedOut
 	}
 	return out, code, gateExecuted
+}
+
+// gateOOMInspectTimeout bounds each runtime `container inspect` of the
+// ADR-102 A2 OOM attestation (#5807). A var SOLELY so a test can shrink it.
+var gateOOMInspectTimeout = 30 * time.Second
+
+// gateOOMAttested reads the runtime's own State.OOMKilled for the gate
+// container and, when provisioned, its Postgres service container (BEFORE
+// the service's deferred teardown), each through execGateAuxArgvFn under the
+// bound CLI env (ADR-102 A2.1, #5807). It returns a description of every
+// container the runtime attests OOM-killed; empty means not attested. A
+// failed or unparsable read logs gate_container_oom_inspect_failed and counts
+// as not attested (A2.3) — never as a kill. Nil-safe.
+func (s *gateIsolationState) gateOOMAttested(ctx context.Context, rt gateiso.Runtime, gateName string, svc *gateiso.PostgresService, root string, cliEnv []string, exitCode int) []string {
+	type target struct{ role, name string }
+	targets := []target{{"gate", gateName}}
+	if svc != nil {
+		targets = append(targets, target{"service", svc.Name})
+	}
+	var killed []string
+	for _, tg := range targets {
+		oom, err := readContainerOOMKilled(ctx, rt, tg.name, root, cliEnv)
+		if err != nil {
+			s.logEvent(`{"event":"gate_container_oom_inspect_failed","container":%q,"name":%q,"exit_code":%d,"error":%q}`,
+				tg.role, tg.name, exitCode, err.Error())
+			continue
+		}
+		if !oom {
+			continue
+		}
+		s.logEvent(`{"event":"gate_container_oom_killed","container":%q,"name":%q,"memory":%q,"exit_code":%d}`,
+			tg.role, tg.name, s.gateResources().Memory, exitCode)
+		if tg.role == "service" {
+			killed = append(killed, "Postgres service container "+tg.name)
+		} else {
+			killed = append(killed, "gate container "+tg.name)
+		}
+	}
+	return killed
+}
+
+// readContainerOOMKilled runs one bounded OOMKilled inspect and parses its
+// answer; any non-zero exit, timeout, refused name or unparsable output is an
+// error (not attested).
+func readContainerOOMKilled(ctx context.Context, rt gateiso.Runtime, name, root string, cliEnv []string) (bool, error) {
+	argv, err := gateiso.OOMKilledInspectArgv(rt, name)
+	if err != nil {
+		return false, err
+	}
+	out, code, timedOut := execGateAuxArgvFn(ctx, argv, root, cliEnv, gateOOMInspectTimeout)
+	if timedOut || code != 0 {
+		return false, fmt.Errorf("container inspect exited %d (timed out: %t): %s", code, timedOut, gateOutputTail(out))
+	}
+	return gateiso.ParseOOMKilled(out)
+}
+
+// removeRetainedGateContainer removes a retained gate container (#5807) on a
+// detached context bounded by diffCoverageCleanupTimeout. A failure logs
+// gate_container_remove_failed — naming the container and the label an
+// operator filters on for manual cleanup — and never changes the gate's
+// disposition or output. Nil-safe.
+func removeRetainedGateContainer(ctx context.Context, st *gateIsolationState, spec gateiso.ContainerSpec, root string, cliEnv []string) {
+	rmCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), diffCoverageCleanupTimeout)
+	defer cancel()
+	if out, code, _ := execGateAuxArgvFn(rmCtx, spec.KillArgv(), root, cliEnv, diffCoverageCleanupTimeout); code != 0 {
+		st.logEvent(`{"event":"gate_container_remove_failed","name":%q,"label":%q,"exit_code":%d,"output":%q}`,
+			spec.Name, gateiso.GateContainerLabel, code, gateOutputTail(out))
+	}
 }
 
 // gateContainerUnavailable / gateContainerRefused render a declared
