@@ -44,7 +44,11 @@ The SQL is hand-written pgx, with no sqlc (same precedent as
     `Holders` lists the live holders and is never nil, so an empty list
     renders `[]`. `NewlyQueued` is true once per queue episode (when the set
     is inserted or restarted). `Contended` means a group lock was busy, so
-    this call queued without deciding.
+    this call queued without deciding. `RestartReason`
+    (`RestartReasonStale`, `"stale_restart"`), `PreviousEnqueuedAt` and
+    `RefreshGap` are set together, and only when the set restarted at the tail
+    because a queued row was stale past `QueueTTL` (#5725, step 4); they are
+    zero/nil on every other queued verdict and on every admitted verdict.
   - **Groups**: `Admission.Groups` lists every group of the set in canonical
     key order as `{Key, Scope, Limit, Position, Holders}`. The top-level
     `Position` and `Holders` describe the BINDING group (§ "Group sets and
@@ -109,6 +113,25 @@ The SQL is hand-written pgx, with no sqlc (same precedent as
    promotion lasts for its queue episode only. The keep arm leaves
    `order_key` untouched, and the upsert returns the set's effective key,
    which step 5 counts ahead from.
+
+   **Stale-restart forfeit (#5725).** The restart decision's row read takes
+   ONE `clock_timestamp()` in a MATERIALIZED CTE and uses it for both the
+   staleness test and the refresh gap. When any `queued` row was stale past
+   `QueueTTL`, the verdict reports the forfeit: `PreviousEnqueuedAt` = the
+   min `enqueued_at` of the stage's queued rows and `RefreshGap` = that clock
+   minus the newest `last_seen_at` of the stale rows (so at least
+   `QueueTTL`). A no-rows insert, a `held` previous episode's restart, or a
+   set change with no stale row restarts with no forfeit; a set change that
+   also had a stale row reports it. Shared episode state means a stage's rows
+   never mix `held` and stale-`queued`. Ordering is unchanged: the forfeit is
+   reported, never repaired. The server surfaces it as the
+   `stage_concurrency_queued` row's `restart_reason: stale_restart`
+   (`backend/internal/server/docs/dispatch.md`). Tests:
+   `TestAdmit_StaleRestartRecordsForfeit`,
+   `TestAdmit_StaleWaiterRestartsAtTailOnLockMiss` (lock-miss path),
+   `TestAdmit_FreshEnqueueRecordsNoForfeit`,
+   `TestAdmit_HeldPreviousEpisodeRestartRecordsNoForfeit`,
+   `TestAdmit_StaleRestartRecordsForfeitMultiGroup`.
 5. Read each group's holders and queued-ahead counts (`aheadSQL`:
    `round_ahead`, `all_ahead`, and `multi_round_ahead`, the `round_ahead`
    rows whose stage has more than one slot row).
