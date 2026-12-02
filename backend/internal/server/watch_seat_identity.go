@@ -182,9 +182,13 @@ func (s *Server) resolveWatchSeat(w http.ResponseWriter, r *http.Request, id Ide
 // by any branch other than the api-token store) resets to anonymous. A
 // resolved seat is confined to the watchseat route allow-list, in order: an
 // unlisted route (watch_route_forbidden), a grant the seat does not hold
-// (watch_grant_not_held), a pending entry (watch_verb_unavailable), then the
-// entry's repository binding (watch_repository_mismatch, or 404 for a run
-// outside the seat's account).
+// (watch_grant_not_held), a pending entry (watch_verb_unavailable), a
+// widening query (watch_route_forbidden), then the entry's repository
+// binding: run_path (watch_repository_mismatch, or 404 for a run outside the
+// seat's account), repository_query (the ?repository= value) or
+// repository_path (the path's {owner}/{name}, the watch's own D3 reads,
+// #5845), each refused watch_repository_mismatch unless it is byte-exactly
+// the seat's repository.
 func (s *Server) fenceWatchSeat(w http.ResponseWriter, r *http.Request, id Identity, seat *watchseat.Seat) (Identity, bool) {
 	if !watchseat.IsSubject(id.Subject) {
 		return id, true
@@ -228,6 +232,8 @@ func (s *Server) fenceWatchSeat(w http.ResponseWriter, r *http.Request, id Ident
 			return id, false
 		}
 		return id, true
+	case watchseat.BindingRepositoryPath:
+		return id, s.fenceWatchRepositoryPath(w, r, id, seat, m)
 	case watchseat.BindingTransport, watchseat.BindingPayload:
 		// Transport: each /mcp tool call is fenced by the tool table and its
 		// REST dial-back by this table. Payload: the handler binds the target.
@@ -262,6 +268,21 @@ func watchQueryWidening(r *http.Request) string {
 		}
 	}
 	return ""
+}
+
+// fenceWatchRepositoryPath binds a /v0/repos/{owner}/{name}/... route to the
+// seat: the two path segments (unescaped by MatchRoute, which never lets an
+// escaped '/' through) joined by '/' must equal the seat's repository
+// byte-exact, else 403 watch_repository_mismatch. A seat whose repository
+// has three or more segments never matches.
+func (s *Server) fenceWatchRepositoryPath(w http.ResponseWriter, r *http.Request, id Identity, seat *watchseat.Seat, m watchseat.Match) bool {
+	owner, name := m.PathValue("owner"), m.PathValue("name")
+	if owner == "" || name == "" || owner+"/"+name != seat.Repository {
+		s.refuseWatch(w, r, id, seat, http.StatusForbidden, "watch_repository_mismatch",
+			"a watch seat may read only its own repository "+strconv.Quote(seat.Repository), nil)
+		return false
+	}
+	return true
 }
 
 // fenceWatchRun binds a {run_id} route to the seat: a run that is missing or
