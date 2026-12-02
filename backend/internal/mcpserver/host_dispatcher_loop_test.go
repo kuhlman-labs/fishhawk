@@ -1743,6 +1743,9 @@ func TestHostDispatchRefusalDisposition(t *testing.T) {
 		{"campaign_dispatch_held", time.Minute, hostdispatcher.DispositionHeld},
 		{"run_dispatch_held", time.Minute, hostdispatcher.DispositionHeld},
 		{"dispatch_hold_unavailable", time.Minute, hostdispatcher.DispositionRefusing},
+		{"repository_all_stop", time.Minute, hostdispatcher.DispositionHeld},
+		{"repository_all_stop", 45 * time.Minute, hostdispatcher.DispositionHeld},
+		{"repository_all_stop_unavailable", time.Minute, hostdispatcher.DispositionRefusing},
 		{"implement_review_in_flight", time.Minute, hostdispatcher.DispositionWaiting},
 		{"implement_review_not_started", 45 * time.Minute, hostdispatcher.DispositionWaiting},
 		{"lineage_lock_held", time.Minute, hostdispatcher.DispositionWaiting},
@@ -2925,4 +2928,154 @@ func TestHostDispatchLoop_CapacityWarningStatus(t *testing.T) {
 	if strings.Contains(logged, "\x1b") || strings.Contains(logged, strings.Repeat("s", hostdispatcher.MaxTextLen+1)) {
 		t.Fatalf("row 7: the log carries the unbounded source")
 	}
+}
+
+// ADR-151 D5 / #5710 slice 7 (R1): a local stage parked under a stop needs no
+// recovery. Tick 1's run read carries all_stop and the awaiting stage is
+// refused before any marker; tick 2's read carries none (the stop was
+// released) and the stage spawns with no operator act. The fake CAS marker
+// does not model the server's stop guard, so without the early refusal tick 1
+// would spawn.
+func TestHostDispatcher_AllStopClearedSpawnsOnNextTick(t *testing.T) {
+	lh := newHDLoopHarness(t)
+	stopID := uuid.NewString()
+	r := lh.add(0, func(r *hdRun) { r.AllStop = hdTestAllStop("acme/widgets", stopID) })
+	l := lh.loop(nil)
+	lh.tick(l)
+	if o, _ := outcomeFor(l, r.ID); o.Refusal != hdRefuseRepositoryAllStop || o.Spawned {
+		t.Fatalf("tick 1 = %+v; want repository_all_stop, no spawn", o)
+	}
+	if markersFor(lh.b, r.ID) != 0 || lh.spawner.n() != 0 {
+		t.Fatalf("tick 1: markers=%d spawns=%d; want 0, 0", markersFor(lh.b, r.ID), lh.spawner.n())
+	}
+	if got := lh.b.stageState(r.ID, r.Stages[0].ID); got != "awaiting_host_dispatch" {
+		t.Fatalf("tick 1 stage state = %q; want awaiting_host_dispatch (nothing changed)", got)
+	}
+	if ref, ok := hdMustStatus(t, lh.dir).RunRefusals[r.ID]; !ok || ref.Code != "repository_all_stop" {
+		t.Fatalf("run_refusals entry = %+v (present %v); want repository_all_stop", ref, ok)
+	}
+	lh.b.mu.Lock()
+	r.AllStop = nil
+	lh.b.mu.Unlock()
+	lh.tick(l)
+	if o, _ := outcomeFor(l, r.ID); !o.Spawned {
+		t.Fatalf("tick 2 = %+v; want spawned on the first tick after the release", o)
+	}
+	if lh.spawner.n() != 1 || len(lh.b.acts) != 1 {
+		t.Fatalf("after release: spawns=%d acts=%d; want 1, 1", lh.spawner.n(), len(lh.b.acts))
+	}
+	if _, ok := hdMustStatus(t, lh.dir).RunRefusals[r.ID]; ok {
+		t.Fatal("the spawn did not clear the run's repository_all_stop entry")
+	}
+}
+
+// ADR-151 D5 / #5710 slice 7 (R4): the marker arm returns through fail(), so
+// BOTH reservations come back. A stale dead-runner re-spawn candidate (older,
+// so evaluated first) holds the only in-flight slot (MaxInFlight 1) and its
+// epoch's re-spawn when the marker answers 200 transitioned:false WITH the
+// all_stop block, which the client turns into repository_all_stop. The run
+// read carries no block, isolating the marker arm from the early refusal. The
+// epoch stays available and the second run, on another repository, spawns in
+// the same tick.
+func TestHostDispatcher_MarkerAllStopReturnsReservations(t *testing.T) {
+	lh := newHDLoopHarness(t)
+	old := lh.clock.Add(-2 * time.Hour)
+	stopID := uuid.NewString()
+	stale := lh.add(-time.Hour, func(r *hdRun) { r.Stages[0].State = "dispatched"; r.Stages[0].UpdatedAt = old })
+	other := lh.add(0, func(r *hdRun) { r.Repo = "acme/other" })
+	block, _ := json.Marshal(hdTestAllStop("acme/widgets", stopID))
+	lh.b.marker = func(runID, stageID string) (int, string) {
+		if runID == stale.ID {
+			return 200, fmt.Sprintf(`{"transitioned":false,"stage_state":"dispatched","all_stop":%s}`, block)
+		}
+		return 200, `{"transitioned":true,"stage_state":"dispatched"}`
+	}
+	l := lh.loop(func(c *HostDispatcherConfig) { c.MaxInFlight = 1 })
+	lh.tick(l)
+	o, _ := outcomeFor(l, stale.ID)
+	if o.Spawned || o.Refusal != hdRefuseRepositoryAllStop || !o.Respawn {
+		t.Fatalf("stale candidate = %+v; want repository_all_stop on the re-spawn path, no spawn", o)
+	}
+	hdAssertAllStopDetail(t, o.Detail, stopID)
+	if !l.Allowed(stale.Stages[0].ID, old) {
+		t.Error("the marker refusal left the stale re-spawn epoch consumed; fail() must return it")
+	}
+	if got, _ := outcomeFor(l, other.ID); !got.Spawned {
+		t.Fatalf("second run = %+v; want spawned in the same tick (the gate reservation was returned)", got)
+	}
+	if lh.spawner.n() != 1 || lh.spawner.spawns[0].Run != other.ID {
+		t.Fatalf("spawns = %+v; want only the second run", lh.spawner.spawns)
+	}
+}
+
+// ADR-151 D5 / #5710 slice 7: a marker 409 repository_all_stop whose details
+// carry the stop's reason and owner is recorded in status.json's run_refusals
+// with a detail naming the stop by id only, the overlay reads that published
+// entry as held, and a run on a second repository dispatches in the same tick.
+func TestHostDispatcher_MarkerRepositoryAllStopDetailIsStopIDOnly(t *testing.T) {
+	lh := newHDLoopHarness(t)
+	stopID := uuid.NewString()
+	stopped := lh.add(-time.Hour, nil)
+	other := lh.add(0, func(r *hdRun) { r.Repo = "acme/other" })
+	lh.b.marker = func(runID, _ string) (int, string) {
+		if runID == stopped.ID {
+			return 409, fmt.Sprintf(`{"error":{"code":"repository_all_stop","message":"a repository all stop is engaged","details":{"repo":"acme/widgets","stops":[{"stop_id":%q,"engaged_at":"2026-12-01T00:00:00Z","expired":false,"reason":%q,"owner_subject":%q,"owner_kind":"human"}],"release_by":{"rule":"r","verb":"v","owner_subjects":[%q]},"next_step":"fishhawk_all_stop"}}}`,
+				stopID, hdAllStopReason, hdAllStopOwner, hdAllStopOwner)
+		}
+		return 200, `{"transitioned":true,"stage_state":"dispatched"}`
+	}
+	l := lh.loop(nil)
+	lh.tick(l)
+	st := hdMustStatus(t, lh.dir)
+	ref, ok := st.RunRefusals[stopped.ID]
+	if !ok || ref.Code != "repository_all_stop" || ref.StageID != stopped.Stages[0].ID {
+		t.Fatalf("run_refusals entry = %+v (present %v); want repository_all_stop on stage %s", ref, ok, stopped.Stages[0].ID)
+	}
+	hdAssertAllStopDetail(t, ref.Detail, stopID)
+	if got, _ := outcomeFor(l, other.ID); !got.Spawned || lh.spawner.n() != 1 || lh.spawner.spawns[0].Run != other.ID {
+		t.Fatalf("second repository's run = %+v spawns=%+v; want it spawned in the same tick", got, lh.spawner.spawns)
+	}
+	obs, v := observeHostDispatch(hostDispatchProbe{found: true, dir: lh.dir, st: st}, stopped.ID, stopped.Stages[0].ID, lh.clock)
+	if obs.State != hostDispatchStateHeld {
+		t.Fatalf("overlay state = %q; want held", obs.State)
+	}
+	for _, bad := range []string{hdAllStopReason, hdAllStopOwner} {
+		if strings.Contains(v.NextStep, bad) || strings.Contains(obs.RefusalDetail, bad) {
+			t.Fatalf("overlay next_step %q / detail %q carries %q", v.NextStep, obs.RefusalDetail, bad)
+		}
+	}
+}
+
+// ADR-151 D5 / #5710 slice 7 (R4): a status file whose run_refusals entry is
+// repository_all_stop reads held, kind human, with a next_step naming
+// fishhawk_all_stop (status, then release) and the next-tick spawn, never the
+// campaign hold's text. repository_all_stop_unavailable stays on the default
+// refusing arm.
+func TestObserveHostDispatch_RepositoryAllStopReadsHeld(t *testing.T) {
+	runID, stageID := uuid.NewString(), uuid.NewString()
+	stopID := uuid.NewString()
+	write := func(t *testing.T, code, detail string) *campaignItemAwaiting {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), "hd")
+		st := hdoStatus()
+		st.RunRefusals = map[string]hostDispatchRunRefusal{runID: {RunID: runID, StageID: stageID, Code: code,
+			Detail: detail, FirstAt: hdoNow.Add(-time.Minute), LastAt: hdoNow.Add(-10 * time.Second)}}
+		hdoWrite(t, dir, st)
+		return hdoOverlayOne(t, hdoResolver(map[string]string{hostDispatchStateDirEnv: dir}, t.TempDir(), nil), runID, stageID)
+	}
+	t.Run("held", func(t *testing.T) {
+		blk := write(t, "repository_all_stop", hdRepositoryAllStopDetail([]string{stopID}))
+		if blk.HostDispatch.State != hostDispatchStateHeld || blk.Kind != hostDispatchAwaitKindHuman || blk.Reason != hostDispatchReasonRefused {
+			t.Fatalf("awaiting = %s/%s state %q; want human/refused held (next_step %q)", blk.Kind, blk.Reason, blk.HostDispatch.State, blk.NextStep)
+		}
+		hdoContainsAll(t, "next_step", blk.NextStep, "repository all stop", "fishhawk_all_stop action status", "fishhawk_all_stop action release", "next tick", stopID, "Do not dispatch past the stop")
+		hdoContainsNone(t, "next_step", blk.NextStep, "linked campaign is not running", "fishhawk_resume_campaign", "fishhawk_dispatch_stage dispatches the stage by hand")
+	})
+	t.Run("unavailable reads refusing", func(t *testing.T) {
+		blk := write(t, "repository_all_stop_unavailable", hdRepositoryAllStopUnavailableDetail)
+		if blk.HostDispatch.State != hostDispatchStateRefusing || blk.Kind != hostDispatchAwaitKindHuman || blk.Reason != hostDispatchReasonRefused {
+			t.Fatalf("awaiting = %s/%s state %q; want human/refused refusing", blk.Kind, blk.Reason, blk.HostDispatch.State)
+		}
+		hdoContainsAll(t, "next_step", blk.NextStep, "repository_all_stop_unavailable")
+	})
 }
