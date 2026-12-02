@@ -87,6 +87,10 @@ if [ "\$1" = "rm" ]; then
     lockstate=held
   fi
   printf '%s %s\n' "\$*" "\$lockstate" >> "$locklog"
+  # #5819 r1: was the narrow lane's completion marker present at rm time?
+  if [ -n "\${FAKE_LANE_MARK:-}" ]; then
+    if [ -e "\$FAKE_LANE_MARK" ]; then echo present; else echo absent; fi >> "$tmproot/docker-rm-lanemark.log"
+  fi
   exit 0
 fi
 if [ "\$1" = "ps" ]; then
@@ -113,10 +117,15 @@ EOF
 chmod +x "$bindir/docker"
 export PATH="$bindir:$PATH"
 
+# Hermeticity (#5819): the module-lane knobs are never inherited. Child bashes
+# re-pin them explicitly (env -u ... plus fixed values).
+unset FISHHAWK_TEST_OVERLAP FISHHAWK_TEST_P FISHHAWK_TEST_LANE_TIME
+
 # Source the lib. scripts/test enables \`set -e\`; turn it back off so assertions
 # that run commands expected to fail don't abort the test.
 FISHHAWK_TEST_LIB_ONLY=1 source "$REPO_ROOT/scripts/test"
 set +e
+LANE_TIME_BIN=""; LANE_TIME_MODE=""; TEST_OVERLAP=1; TEST_P=4
 
 # Per-case reset: fresh lease dir, no lock, no snapshot, empty docker-rm log and
 # an empty labelled-container set. Resetting $psfile is what keeps the #3122 sweep
@@ -716,6 +725,570 @@ else
   fi
   kill "$victim" 2>/dev/null; wait "$victim" 2>/dev/null
 fi
+
+# ===========================================================================
+# Module lanes (#5819): the narrow lane's stop lifecycle, measurement and
+# per-position verdicts. Lib-mode cases drive the real lane functions in a
+# guarded subshell; child-bash cases drive the REAL cmd_test (sourced lib-only
+# into a `set -euo pipefail` bash, so its own traps arm) against this file's
+# fake docker, an injected lease dir and a stub go. Every stop case pins
+# LANE_STOP_GRACE=0.3, and every case that could hang runs under a watchdog
+# sized to its iterations.
+# ===========================================================================
+REAL_SLEEP="$(command -v sleep)"
+lroot="$tmproot/lanes"
+lbin="$tmproot/lanesbin"
+export CL_DIR="$tmproot/cl"
+mkdir -p "$lbin" "$CL_DIR"
+for d in backend mid last n1 n2 n3 n4 n5 n6 n7; do mkdir -p "$lroot/$d"; done
+# Stub go: logs `<module> <pid>` to starts.log on entry; CL_MODE shapes it.
+#   r1       mid really sleeps 1 s, then touches lane-done.
+#   hang     mid records its pid (stub.pid) and parent (lane.pid), execs sleep 30.
+#   hangterm as hang, but the sleep IGNORES SIGTERM (only the grace KILL ends it).
+#   partial  as hang, after printing NARROW-PARTIAL-OUTPUT.
+#   presleep every module really sleeps 0.2 s BEFORE logging its start.
+# STUB_FAIL modules fail with STUB_RC (default 1).
+cat > "$lbin/go" <<EOF
+#!/usr/bin/env bash
+m="\$(basename "\$PWD")"
+if [ "\${CL_MODE:-}" = presleep ]; then "$REAL_SLEEP" 0.2; fi
+printf '%s %s\n' "\$m" "\$\$" >> "\$CL_DIR/starts.log"
+case "\${CL_MODE:-}:\$m" in
+  r1:mid) "$REAL_SLEEP" 1; : > "\$CL_DIR/lane-done" ;;
+  hang:mid) printf '%s\n' "\$PPID" > "\$CL_DIR/lane.pid"; printf '%s\n' "\$\$" > "\$CL_DIR/stub.pid"; exec "$REAL_SLEEP" 30 ;;
+  hangterm:mid) trap '' TERM; printf '%s\n' "\$PPID" > "\$CL_DIR/lane.pid"; printf '%s\n' "\$\$" > "\$CL_DIR/stub.pid"; exec "$REAL_SLEEP" 30 ;;
+  partial:mid) echo NARROW-PARTIAL-OUTPUT; printf '%s\n' "\$PPID" > "\$CL_DIR/lane.pid"; printf '%s\n' "\$\$" > "\$CL_DIR/stub.pid"; exec "$REAL_SLEEP" 30 ;;
+esac
+case " \${STUB_FAIL:-} " in
+  *" \$m "*) printf -- '--- FAIL: TestX_%s\nFAIL\tx/%s\t0.1s\n' "\$m" "\$m"; exit "\${STUB_RC:-1}" ;;
+esac
+echo "ok x/\$m"
+EOF
+chmod +x "$lbin/go"
+# Stub measurers in the two real formats. FAKE_LIE_MODULE: for that module,
+# exit 0 WITHOUT running the command (a lying measurer).
+cat > "$lbin/fake-time-gnu" <<'EOF'
+#!/usr/bin/env bash
+shift 2; out="$2"; shift 2
+if [ "$(basename "$PWD")" = "${FAKE_LIE_MODULE:-}" ]; then printf '777\n' > "$out"; exit 0; fi
+"$@"; s=$?
+if [ "$(basename "$PWD")" = last ]; then printf '23456\n' > "$out"; else printf '12345\n' > "$out"; fi
+exit "$s"
+EOF
+cat > "$lbin/fake-time-bsd" <<'EOF'
+#!/usr/bin/env bash
+shift; out="$2"; shift 2
+"$@"; s=$?
+printf '        0.01 real         0.00 user         0.00 sys\n  1048576  maximum resident set size\n' > "$out"
+exit "$s"
+EOF
+chmod +x "$lbin/fake-time-gnu" "$lbin/fake-time-bsd"
+
+cl_reset() {
+  rm -rf "$CL_DIR"; mkdir -p "$CL_DIR"
+  rm -rf "$tmproot/ltmp"; mkdir -p "$tmproot/ltmp"
+  unset CL_MODE STUB_FAIL STUB_RC FAKE_LIE_MODULE
+}
+# cl_pid_dead <pid>: gone, or a zombie no longer running.
+cl_pid_dead() {
+  local st
+  kill -0 "$1" 2>/dev/null || return 0
+  st="$(ps -o stat= -p "$1" 2>/dev/null)"; st="${st#"${st%%[! ]*}"}"
+  case "$st" in Z*) return 0 ;; esac
+  return 1
+}
+cl_wait_dead() { # <pid> <tenths>
+  local n=0
+  while ! cl_pid_dead "$1"; do
+    [ "$n" -lt "$2" ] || return 1
+    "$REAL_SLEEP" 0.1; n=$((n + 1))
+  done
+  return 0
+}
+cl_wait_file() { # <path> <tenths>
+  local n=0
+  while [ ! -s "$1" ]; do
+    [ "$n" -lt "$2" ] || return 1
+    "$REAL_SLEEP" 0.1; n=$((n + 1))
+  done
+  return 0
+}
+# cl_killall: never leave a stopped lane or a sleeping stub behind.
+cl_killall() {
+  local f p
+  for f in "$CL_DIR/lane.pid" "$CL_DIR/stub.pid" "$CL_DIR/lanepid.rec" "$CL_DIR/child.pid"; do
+    p="$(cat "$f" 2>/dev/null)"
+    case "$p" in ""|*[!0-9]*) continue ;; esac
+    [ "$p" -gt 1 ] && kill -KILL "$p" 2>/dev/null
+  done
+  if [ -s "$CL_DIR/starts.log" ]; then
+    while read -r _ p; do kill -KILL "$p" 2>/dev/null; done < "$CL_DIR/starts.log"
+  fi
+}
+
+# guarded <secs> <label> <fn> [args...]: run fn in a background subshell; its
+# `PASS: ` / `FAIL: ` lines are replayed into pass/fail. A fn that outlives
+# <secs> is killed (with any lane or stub it recorded) and the case FAILS.
+guarded() {
+  local secs="$1" label="$2" fn="$3" out="$tmproot/guarded.out" pid n=0 line
+  shift 3
+  : > "$out"
+  ( "$fn" "$@" ) > "$out" 2>&1 &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$n" -ge $((secs * 10)) ]; then
+      kill -KILL "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+      cl_killall
+      fail "$label: watchdog fired after ${secs}s — the case hung (out=[$(tr '\n' ';' < "$out")])"
+      return 0
+    fi
+    "$REAL_SLEEP" 0.1; n=$((n + 1))
+  done
+  wait "$pid" 2>/dev/null
+  while IFS= read -r line; do
+    case "$line" in
+      "PASS: "*) pass "${line#PASS: }" ;;
+      "FAIL: "*) fail "${line#FAIL: }" ;;
+    esac
+  done < "$out"
+  cl_killall
+}
+cp_() { echo "PASS: $1"; }
+cf_() { echo "FAIL: $1"; }
+
+# lane_setup <modules...>: lib-mode lane state over $lroot (backend is wide).
+lane_setup() {
+  LOOP_KIND=plain; LOOP_MODS=("$@"); LOOP_PKGS=(); LOOP_PROF=(); LOOP_LOG=()
+  LANE_WIDE_IDX=0; LANE_WIDE_STATUS=0; LANE_STOP_GRACE=0.3
+  LANE_DIR="$(mktemp -d "$tmproot/ltmp/fishhawk-lane-unit.XXXXXX")"
+  PATH="$lbin:$PATH"
+  cd "$lroot" || exit 99
+}
+
+# (r2)/(r3) _stop_module_lane on a lane whose first narrow module hangs.
+#   $1 = pgrep|nopgrep, $2 = none|measurer, $3 = hang|hangterm
+stop_unit() {
+  CL_MODE="${3:-hang}"; export CL_MODE
+  lane_setup ./backend ./mid ./last
+  LANE_TIME_MODE=""; LANE_TIME_BIN=""
+  if [ "$2" = measurer ]; then LANE_TIME_BIN="$lbin/fake-time-gnu"; LANE_TIME_MODE=gnu; fi
+  if [ "$1" = nopgrep ]; then LANE_PGREP=""; fi
+  _lane_run_narrow "$lroot" &
+  LANE_PID=$!
+  echo "$LANE_PID" > "$CL_DIR/lanepid.rec"
+  local lp="$LANE_PID" stub cur n=0
+  while :; do
+    stub="$(cat "$CL_DIR/stub.pid" 2>/dev/null)"; cur="$(cat "$LANE_DIR/current.pid" 2>/dev/null)"
+    if [ -n "$stub" ] && [ -n "$cur" ]; then
+      if [ "$2" = measurer ] || [ "$cur" = "$stub" ]; then break; fi
+    fi
+    if [ "$n" -ge 50 ]; then cf_ "stop[$1,$2]: the stub never started (stub=$stub cur=$cur)"; return; fi
+    "$REAL_SLEEP" 0.1; n=$((n + 1))
+  done
+  _stop_module_lane
+  if cl_wait_dead "$lp" 20 && cl_wait_dead "$stub" 20 && [ -z "$LANE_PID" ]; then
+    cp_ "stop[$1,$2,${3:-hang}]: _stop_module_lane ends the lane AND its hung module ($([ "$2" = measurer ] && echo 'a grandchild via the descendant walk' || echo 'a direct child'))"
+  else
+    cf_ "stop[$1,$2,${3:-hang}]: survivors after _stop_module_lane (lane $lp dead? $(cl_pid_dead "$lp" && echo y || echo n); stub $stub dead? $(cl_pid_dead "$stub" && echo y || echo n))"
+  fi
+  if grep -q '^last ' "$CL_DIR/starts.log"; then
+    cf_ "stop[$1,$2]: the lane advanced to its next module after the stop"
+  else
+    cp_ "stop[$1,$2]: the lane never started its next module"
+  fi
+}
+
+# (p1) approval condition 2: pgrep is probed by FUNCTION, not presence. A
+# pgrep that fails, prints nothing, or never names the probe's known child
+# leaves LANE_PGREP empty (the current.pid arm); the host's own pgrep, when it
+# works, is kept.
+fakepg="$tmproot/fakepgrep"
+mkdir -p "$fakepg"
+saved_pgrep="$LANE_PGREP"
+for pg_kind in fails empty unrelated; do
+  case "$pg_kind" in
+    fails) printf '#!/bin/sh\nexit 1\n' > "$fakepg/pgrep" ;;
+    empty) printf '#!/bin/sh\nexit 0\n' > "$fakepg/pgrep" ;;
+    unrelated) printf '#!/bin/sh\necho 1\nexit 0\n' > "$fakepg/pgrep" ;;
+  esac
+  chmod +x "$fakepg/pgrep"
+  LANE_PGREP=sentinel
+  (PATH="$fakepg:$PATH"; hash -r; _lane_probe_pgrep; printf '%s' "$LANE_PGREP" > "$tmproot/pgrep.probe")
+  if [ ! -s "$tmproot/pgrep.probe" ]; then
+    pass "p1 a present pgrep that $pg_kind is refused by the functional probe (LANE_PGREP empty)"
+  else
+    fail "p1 a present pgrep that $pg_kind was accepted (LANE_PGREP=$(cat "$tmproot/pgrep.probe"))"
+  fi
+done
+real_pgrep="$(command -v pgrep 2>/dev/null)"
+if [ -n "$real_pgrep" ] && [ -n "$saved_pgrep" ]; then
+  (_lane_probe_pgrep; printf '%s' "$LANE_PGREP" > "$tmproot/pgrep.probe")
+  if [ "$(cat "$tmproot/pgrep.probe")" = "$real_pgrep" ]; then
+    pass "p1 control: the host's working pgrep is accepted"
+  else
+    fail "p1 control: the host's pgrep was refused ($(cat "$tmproot/pgrep.probe"))"
+  fi
+else
+  echo "SKIP: p1 control (the host's pgrep does not work: '${real_pgrep:-absent}')"
+fi
+LANE_PGREP="$saved_pgrep"
+
+# (p2) the current.pid arm signals only a numeric pid > 1: `kill -TERM 0` would
+# hit the whole process group. Run in its OWN process group (perl setpgrp), so
+# a missing guard kills only that group, and observe that the shell survives.
+# perl's alarm is the watchdog (a hung stop is killed after 10 s).
+if command -v perl >/dev/null 2>&1; then
+  for cp_val in 0 1 abc; do
+    perl -e 'alarm 10; setpgrp(0, 0); exec @ARGV or die' bash -c '
+      FISHHAWK_TEST_LIB_ONLY=1 . "$1"; set +e
+      LANE_DIR="$2"; mkdir -p "$LANE_DIR"; printf "%s\n" "$3" > "$LANE_DIR/current.pid"
+      "$4" 30 & LANE_PID=$!; LANE_PGREP=""; LANE_STOP_GRACE=0.3
+      _stop_module_lane; echo survived' _ "$REPO_ROOT/scripts/test" "$tmproot/p2lane" "$cp_val" "$REAL_SLEEP" \
+      >"$tmproot/p2.out" 2>/dev/null
+    p2_out="$(cat "$tmproot/p2.out")"
+    if [ "$p2_out" = survived ]; then
+      pass "p2 current.pid '$cp_val' is never signalled (the stopping shell survives)"
+    else
+      fail "p2 current.pid '$cp_val' was signalled (out='$p2_out')"
+    fi
+  done
+else
+  echo "SKIP: p2 (no perl to isolate the process group)"
+fi
+
+# (z1) approval condition 3: a direct child that died while its parent is
+# SIGSTOPped is a zombie, and `kill -0` still succeeds on it. _lane_pid_gone
+# must count it exited (ps stat Z, or /proc state Z) so the grace is not waited
+# out on a corpse. Skipped where neither ps nor /proc can read a state.
+# The child sleeps 0.5 s so it can only die AFTER its parent's self-STOP: a
+# child that exits first is reaped by the still-running parent and no zombie
+# ever exists (the #5819 merge-candidate flake). The harness then waits, with
+# its OWN state read (never _lane_pid_gone), until the zombie really exists,
+# and SKIPs if it cannot construct that shape within about 5 s.
+z1_state() { # <pid>: the process state letter(s), empty when unreadable
+  local st=""
+  if [ -r "/proc/$1/stat" ]; then
+    { IFS= read -r st < "/proc/$1/stat"; } 2>/dev/null || st=""
+    st="${st##*) }"
+  else
+    st="$(ps -o stat= -p "$1" 2>/dev/null)" || st=""
+    st="${st#"${st%%[! ]*}"}"
+  fi
+  printf '%s' "$st"
+}
+if [ -r "/proc/$$/stat" ] || ps -o stat= -p $$ >/dev/null 2>&1; then
+  rm -f "$tmproot/zpid"
+  bash -c '"$2" 0.5 & printf "%s\n" "$!" > "$1"; kill -STOP $$' _ "$tmproot/zpid" "$REAL_SLEEP" &
+  zparent=$!
+  cl_wait_file "$tmproot/zpid" 30
+  zpid="$(cat "$tmproot/zpid" 2>/dev/null)"
+  zn=0; zseen=""; zst=""
+  while [ -n "$zpid" ] && [ "$zn" -lt 50 ]; do
+    if kill -0 "$zpid" 2>/dev/null; then
+      zst="$(z1_state "$zpid")"
+      case "$zst" in Z*) zseen=1; break ;; esac
+    fi
+    "$REAL_SLEEP" 0.1; zn=$((zn + 1))
+  done
+  if [ -z "$zseen" ]; then
+    echo "SKIP: z1 zombie detection (no zombie of a stopped parent appeared within 5 s: pid='$zpid' kill -0=$(kill -0 "$zpid" 2>/dev/null && echo ok || echo gone) state='$zst')"
+  elif kill -0 "$zpid" 2>/dev/null && _lane_pid_gone "$zpid"; then
+    pass "z1 a zombie child of a stopped parent counts as exited (kill -0 still succeeds on it)"
+  else
+    fail "z1 zombie $zpid (state '$zst') not counted as exited (kill -0: $(kill -0 "$zpid" 2>/dev/null && echo ok || echo gone))"
+  fi
+  kill -KILL "$zparent" 2>/dev/null; wait "$zparent" 2>/dev/null
+else
+  echo "SKIP: z1 zombie detection (neither ps -o stat= nor /proc works on this host: the stop waits the full LANE_STOP_GRACE on a corpse here)"
+fi
+
+if [ -n "$LANE_PGREP" ]; then
+  cl_reset; guarded 10 "r2" stop_unit pgrep none
+  cl_reset; guarded 10 "r2" stop_unit pgrep measurer
+  cl_reset; guarded 10 "r2" stop_unit pgrep none hangterm
+else
+  echo "SKIP: r2 (pgrep -P does not work on this host: the functional probe failed; r3 covers the current.pid arm)"
+fi
+cl_reset; guarded 10 "r3" stop_unit nopgrep none
+
+# (r-t1)/(r-t2) transition windows. A lane of 7 narrow stubs; stop after a
+# random 0-200 ms offset; then no recorded stub may be alive and the start log
+# may not grow. presleep (r-t2) puts every stub in a 0.2 s sleep BEFORE it logs,
+# so a stop landing mid-fork must still catch the child the lane just forked.
+transition_unit() { # <iterations> <mode> <settle-seconds>
+  local it=0 lp before after p bad=0 why=""
+  CL_MODE="$2"; export CL_MODE
+  while [ "$it" -lt "$1" ]; do
+    : > "$CL_DIR/starts.log"
+    lane_setup ./backend ./n1 ./n2 ./n3 ./n4 ./n5 ./n6 ./n7
+    LANE_TIME_MODE=""; LANE_TIME_BIN=""
+    _lane_run_narrow "$lroot" &
+    LANE_PID=$!; lp=$LANE_PID
+    echo "$lp" > "$CL_DIR/lanepid.rec"
+    "$REAL_SLEEP" "0.$(printf '%03d' $((RANDOM % 200)))"
+    _stop_module_lane
+    before="$(wc -l < "$CL_DIR/starts.log" | tr -d ' ')"
+    "$REAL_SLEEP" "$3"
+    after="$(wc -l < "$CL_DIR/starts.log" | tr -d ' ')"
+    if [ "$before" != "$after" ]; then bad=1; why="$why it$it:log-grew($before->$after)"; fi
+    while read -r _ p; do
+      cl_pid_dead "$p" || { bad=1; why="$why it$it:pid-$p-alive"; kill -KILL "$p" 2>/dev/null; }
+    done < "$CL_DIR/starts.log"
+    cl_pid_dead "$lp" || { bad=1; why="$why it$it:lane-alive"; kill -KILL "$lp" 2>/dev/null; }
+    rm -rf "$LANE_DIR"
+    it=$((it + 1))
+  done
+  if [ "$bad" = 0 ]; then
+    cp_ "transition[$2]: $1 randomized stops left no live stub and no later module start"
+  else
+    cf_ "transition[$2]:$why"
+  fi
+}
+if [ -n "$LANE_PGREP" ]; then
+  cl_reset; guarded 25 "r-t1" transition_unit "${CL_RT1_ITERS:-12}" exit-now 0.2
+  cl_reset; guarded 20 "r-t2" transition_unit "${CL_RT2_ITERS:-6}" presleep 0.3
+else
+  echo "SKIP: r-t1/r-t2 (pgrep -P does not work on this host: the functional probe failed; r3 covers that arm)"
+fi
+
+# child_test <tmpdir> <path> <modules...>: the REAL cmd_test in a child bash,
+# knobs pinned, backgrounded; CL_LOCK=1 also takes the verify lock first
+# (FISHHAWK_VERIFY_LOCK_PATH). Nothing else arms a trap: the code under test does;
+# its pid is in $CL_DIR/child.pid, its output in $CL_DIR/out|err.
+cl_child='FISHHAWK_TEST_LIB_ONLY=1 . "$1"
+shift
+cd "$1" || exit 99
+shift
+LANE_STOP_GRACE=0.3
+CL_MODS="$*"
+modules() { printf "%s\n" $CL_MODS; }
+if [ "${CL_LOCK:-0}" = 1 ]; then _acquire_verify_lock || exit 73; fi
+cmd_test'
+child_test() {
+  local td="$1" path="$2"
+  shift 2
+  env -u FISHHAWK_TEST_OVERLAP -u FISHHAWK_TEST_P -u FISHHAWK_TEST_LANE_TIME -u FISHHAWK_TEST_LEASE_TOKEN \
+      FISHHAWK_TEST_P=4 FISHHAWK_TEST_OVERLAP="${CL_OVERLAP:-1}" FISHHAWK_TEST_LANE_TIME=off \
+      FISHHAWK_TEST_LEASE_DIR="$LEASE_DIR" FISHHAWK_VERIFY_LOCK_PATH="$CL_DIR/verify.lock" CL_LOCK="${CL_LOCK:-0}" \
+      TMPDIR="$td" PATH="$path" \
+      bash -c "$cl_child" _ "$REPO_ROOT/scripts/test" "$lroot" "$@" >"$CL_DIR/out" 2>"$CL_DIR/err" &
+  echo "$!" > "$CL_DIR/child.pid"
+}
+child_wait() { # <tenths>: wait for the child; sets $crc (124 on timeout)
+  local p n=0
+  p="$(cat "$CL_DIR/child.pid")"
+  while kill -0 "$p" 2>/dev/null; do
+    if [ "$n" -ge "$1" ]; then kill -KILL "$p" 2>/dev/null; { wait "$p"; } 2>/dev/null; crc=124; return; fi
+    "$REAL_SLEEP" 0.1; n=$((n + 1))
+  done
+  { wait "$p"; } 2>/dev/null; crc=$?
+}
+lanemarklog="$tmproot/docker-rm-lanemark.log"
+
+# (r1) reap ordering and a single reap: the parent waits for the narrow lane
+# (mid sleeps 1 s, then touches lane-done) before its EXIT trap reaps.
+reset_case r1; cl_reset; : > "$lanemarklog"
+FAKE_LANE_MARK="$CL_DIR/lane-done" CL_MODE=r1 child_test "$tmproot/ltmp" "$lbin:$bindir:$PATH" ./backend ./mid
+child_wait 100
+if [ "$crc" -eq 0 ] && [ "$(rm_count)" -eq 1 ] && [ "$(cat "$lanemarklog")" = present ] && [ ! -d "$LEASE_DIR" ]; then
+  pass "r1 the lane finishes BEFORE the reap: one docker rm, lane-done present at rm time, lease dir gone"
+else
+  fail "r1 reap ordering (rc=$crc rm=$(rm_count) mark=[$(cat "$lanemarklog")] leasedir=$([ -d "$LEASE_DIR" ] && echo yes || echo no) err=[$(tr '\n' ';' < "$CL_DIR/err")])"
+fi
+cl_killall
+
+# (r4) abort replay through the real EXIT trap: SIGTERM the child while its
+# narrow module hangs, after it printed partial output.
+reset_case r4; cl_reset
+CL_LOCK=1 CL_MODE=partial child_test "$tmproot/ltmp" "$lbin:$bindir:$PATH" ./backend ./mid
+if cl_wait_file "$CL_DIR/stub.pid" 50; then
+  kill -TERM "$(cat "$CL_DIR/child.pid")"
+  child_wait 100
+  stub="$(cat "$CL_DIR/stub.pid")"
+  if grep -q -x -F '>>> ./mid' "$CL_DIR/out" && grep -q -x -F 'NARROW-PARTIAL-OUTPUT' "$CL_DIR/out"; then
+    pass "r4 the aborted lane's buffered stdout is replayed under its >>> header"
+  else
+    fail "r4 replay stdout (out=[$(tr '\n' ';' < "$CL_DIR/out")])"
+  fi
+  if grep -q -F "scripts/test: loop aborted — replaying the concurrent lane's buffered output" "$CL_DIR/err" \
+     && grep -q -x -F 'scripts/test: ./mid exit status: none (aborted)' "$CL_DIR/err"; then
+    pass "r4 stderr carries the loop-aborted and 'exit status: none (aborted)' lines"
+  else
+    fail "r4 replay stderr (err=[$(tr '\n' ';' < "$CL_DIR/err")])"
+  fi
+  if cl_wait_dead "$stub" 20 && [ "$(rm_count)" -eq 1 ] && [ ! -L "$CL_DIR/verify.lock" ] && [ ! -d "$LEASE_DIR" ]; then
+    pass "r4 the hung stub is dead, the lease reaped once and the verify lock released"
+  else
+    fail "r4 teardown (stub $stub dead? $(cl_pid_dead "$stub" && echo y || echo n); rm=$(rm_count); lock=$(readlink "$CL_DIR/verify.lock" 2>/dev/null))"
+  fi
+else
+  fail "r4 the narrow stub never started (err=[$(tr '\n' ';' < "$CL_DIR/err")])"
+fi
+cl_killall
+
+# (r7) per-position through the real cmd_test + fake docker + lease: the wide
+# module fails, then (separately) the narrow one.
+for r7m in backend mid; do
+  reset_case "r7-$r7m"; cl_reset
+  STUB_FAIL="$r7m" child_test "$tmproot/ltmp" "$lbin:$bindir:$PATH" ./backend ./mid
+  child_wait 100
+  if [ "$crc" -eq 1 ] && grep -q -x -F 'scripts/test: 1 of 2 modules failed:' "$CL_DIR/err" \
+     && grep -q -x -F "  - ./$r7m" "$CL_DIR/err" && [ "$(rm_count)" -eq 1 ]; then
+    pass "r7 $r7m fails: named in '1 of 2 modules failed:', exit 1, the lease reaped exactly once"
+  else
+    fail "r7 $r7m (rc=$crc rm=$(rm_count) err=[$(tr '\n' ';' < "$CL_DIR/err")])"
+  fi
+done
+
+# (c1) approval condition 1 — TRAP ARMING with NO docker (no lease, so no lease
+# trap): _lane_mktemp's own trap must still stop, replay and clean up.
+nodock_path="$lbin:/usr/bin:/bin"
+if (PATH="$nodock_path"; hash -r; command -v docker >/dev/null 2>&1); then
+  echo "SKIP: c1 no-docker arms (a docker binary is on $nodock_path)"
+else
+  reset_case c1; cl_reset
+  CL_MODE=partial child_test "$tmproot/ltmp" "$nodock_path" ./backend ./mid
+  if cl_wait_file "$CL_DIR/stub.pid" 50 && cl_wait_file "$CL_DIR/lane.pid" 10; then
+    kill -TERM "$(cat "$CL_DIR/child.pid")"
+    child_wait 100
+    stub="$(cat "$CL_DIR/stub.pid")"; lane="$(cat "$CL_DIR/lane.pid")"
+    if cl_wait_dead "$stub" 20 && cl_wait_dead "$lane" 20 \
+       && grep -q -x -F 'NARROW-PARTIAL-OUTPUT' "$CL_DIR/out" \
+       && grep -q -F 'loop aborted' "$CL_DIR/err" \
+       && [ -z "$(find "$tmproot/ltmp" -maxdepth 1 -name 'fishhawk-lane-*')" ]; then
+      pass "c1 no docker, abort mid-lane: lane and stub dead, output replayed, no fishhawk-lane-* dir left"
+    else
+      fail "c1 no-docker abort (stub $stub dead? $(cl_pid_dead "$stub" && echo y || echo n); lane $lane dead? $(cl_pid_dead "$lane" && echo y || echo n); dirs=[$(find "$tmproot/ltmp" -maxdepth 1 -name 'fishhawk-lane-*')] err=[$(tr '\n' ';' < "$CL_DIR/err")])"
+    fi
+  else
+    fail "c1 the narrow stub never started (err=[$(tr '\n' ';' < "$CL_DIR/err")])"
+  fi
+  cl_killall
+  reset_case c1b; cl_reset
+  child_test "$tmproot/ltmp" "$nodock_path" ./backend ./mid ./last
+  child_wait 100
+  if [ "$crc" -eq 0 ] && grep -q 'module lanes:' "$CL_DIR/err" \
+     && [ -z "$(find "$tmproot/ltmp" -maxdepth 1 -name 'fishhawk-lane-*')" ]; then
+    pass "c1 no docker, clean overlapped run: exit 0 and no fishhawk-lane-* dir left"
+  else
+    fail "c1 no-docker clean run (rc=$crc dirs=[$(find "$tmproot/ltmp" -maxdepth 1 -name 'fishhawk-lane-*')] err=[$(tr '\n' ';' < "$CL_DIR/err")])"
+  fi
+fi
+
+# lib_loop <stdout> <stderr>: the real cmd_test in a lib-mode subshell with the
+# current LANE_TIME_* / CGROUP_* / TEST_OVERLAP settings, no lease.
+lib_loop() {
+  ( cd "$lroot" || exit 99
+    set -euo pipefail
+    PATH="$lbin:$PATH"; TMPDIR="$tmproot/ltmp"; export PATH TMPDIR
+    modules() { printf '%s\n' ./backend ./mid ./last; }
+    _arm_container_lease() { :; }
+    eval "$(declare -f _lane_collect | sed '1s/_lane_collect/_lane_collect_real/')"
+    _lane_collect() { printf '%s\n' "$2" > "$CL_DIR/lane.status"; cp "$1"/*.rc "$CL_DIR/" 2>/dev/null || true; _lane_collect_real "$@"; }
+    cmd_test ) >"$1" 2>"$2"
+}
+
+# (r5) lane-rss measurement through stub measurers (and the host's real one).
+cl_reset
+saved_time="$LANE_TIME_BIN|$LANE_TIME_MODE"
+LANE_TIME_BIN="$lbin/fake-time-gnu"; LANE_TIME_MODE=gnu
+lib_loop "$CL_DIR/o" "$CL_DIR/e"; r5rc=$?
+if [ "$r5rc" -eq 0 ] && grep -q -x -F 'scripts/test: lane-rss wide 12345' "$CL_DIR/e" \
+   && grep -q -x -F 'scripts/test: lane-rss narrow 23456' "$CL_DIR/e" && ! grep -q 'lane-rss' "$CL_DIR/o"; then
+  pass "r5 GNU measurer: lane-rss wide / narrow (max) on stderr only"
+else
+  fail "r5 GNU measurer (rc=$r5rc err=[$(tr '\n' ';' < "$CL_DIR/e")] out=[$(tr '\n' ';' < "$CL_DIR/o")])"
+fi
+LANE_TIME_BIN="$lbin/fake-time-bsd"; LANE_TIME_MODE=bsd
+lib_loop "$CL_DIR/o" "$CL_DIR/e"; r5rc=$?
+if [ "$r5rc" -eq 0 ] && grep -q -x -F 'scripts/test: lane-rss wide 1024' "$CL_DIR/e" \
+   && grep -q -x -F 'scripts/test: lane-rss narrow 1024' "$CL_DIR/e"; then
+  pass "r5 BSD measurer: 1048576 bytes reads as 1024 KiB"
+else
+  fail "r5 BSD measurer (rc=$r5rc err=[$(tr '\n' ';' < "$CL_DIR/e")])"
+fi
+LANE_TIME_BIN=""; LANE_TIME_MODE=""
+lib_loop "$CL_DIR/o" "$CL_DIR/e"; r5rc=$?
+if [ "$r5rc" -eq 0 ] && ! grep -q 'lane-rss' "$CL_DIR/e" && grep -q 'module lanes:' "$CL_DIR/e"; then
+  pass "r5 no measurer: no lane-rss line and no error"
+else
+  fail "r5 no measurer (rc=$r5rc err=[$(tr '\n' ';' < "$CL_DIR/e")])"
+fi
+LANE_TIME_BIN="$lbin/fake-time-gnu"; LANE_TIME_MODE=gnu
+STUB_FAIL=mid STUB_RC=3 lib_loop "$CL_DIR/o" "$CL_DIR/e"; r5rc=$?
+if [ "$r5rc" -eq 1 ] && grep -q -x -F '  - ./mid' "$CL_DIR/e" && [ "$(cat "$CL_DIR/1.rc" 2>/dev/null)" = 3 ]; then
+  pass "r5 a module exiting 3 under the measurer fails (inner status 3), the loop exits 1"
+else
+  fail "r5 measured failure (rc=$r5rc rc1=$(cat "$CL_DIR/1.rc" 2>/dev/null) err=[$(tr '\n' ';' < "$CL_DIR/e")])"
+fi
+FAKE_LIE_MODULE=mid lib_loop "$CL_DIR/o" "$CL_DIR/e"; r5rc=$?
+r5st="$(cat "$CL_DIR/lane.status" 2>/dev/null)"
+if [ "$r5rc" -eq 1 ] && grep -q -x -F '  - ./mid' "$CL_DIR/e" \
+   && grep -q -x -F 'scripts/test: ./mid left no exit status (concurrent lane died) — counted as failed' "$CL_DIR/e" \
+   && [ "$(cat "$CL_DIR/1.rc" 2>/dev/null)" != 0 ] && [ -n "$r5st" ] && [ $((r5st & 1)) -eq 1 ]; then
+  pass "r5 a measurer that exits 0 without running the module: no-status line, .rc not 0, mask bit set, exit 1"
+else
+  fail "r5 lying measurer (rc=$r5rc rc1=$(cat "$CL_DIR/1.rc" 2>/dev/null) status=$r5st err=[$(tr '\n' ';' < "$CL_DIR/e")])"
+fi
+unset FAKE_LIE_MODULE STUB_FAIL STUB_RC
+if [ -x /usr/bin/time ]; then
+  FISHHAWK_TEST_LANE_TIME="" _lane_probe_time
+  if [ -n "$LANE_TIME_MODE" ]; then
+    lib_loop "$CL_DIR/o" "$CL_DIR/e"; r5rc=$?
+    if [ "$r5rc" -eq 0 ] && grep -q -E '^scripts/test: lane-rss wide [0-9]+$' "$CL_DIR/e"; then
+      pass "r5 the host's /usr/bin/time ($LANE_TIME_MODE) prints a numeric lane-rss wide line"
+    else
+      fail "r5 host measurer $LANE_TIME_MODE (rc=$r5rc err=[$(tr '\n' ';' < "$CL_DIR/e")])"
+    fi
+  else
+    echo "SKIP: r5 host measurer (/usr/bin/time is neither GNU -f %M nor BSD -l)"
+  fi
+fi
+LANE_TIME_BIN="${saved_time%%|*}"; LANE_TIME_MODE="${saved_time#*|}"
+LANE_TIME_BIN=""; LANE_TIME_MODE=""
+
+# (r6) cgroup-memory-peak, overlapped and sequential.
+cl_reset
+v2="$tmproot/cg/memory.peak"; v1="$tmproot/cg/memory.max_usage_in_bytes"
+saved_cg="$CGROUP_MEMORY_PEAK_FILES"
+CGROUP_MEMORY_PEAK_FILES="$v2 $v1"
+r6_arm() { # <label> <container:1|''> <expect-line|''>
+  local ov
+  for ov in 1 0; do
+    TEST_OVERLAP="$ov"
+    FISHHAWK_GATE_CONTAINER="$2" lib_loop "$CL_DIR/o" "$CL_DIR/e"
+    if [ "$?" -ne 0 ]; then
+      fail "r6 $1 (overlap=$ov): the measurement failed the loop (err=[$(tr '\n' ';' < "$CL_DIR/e")])"
+    elif [ -n "$3" ]; then
+      if grep -q -x -F "$3" "$CL_DIR/e" && [ "$(grep -c 'cgroup-memory-peak' "$CL_DIR/e")" = 1 ]; then
+        pass "r6 $1 (overlap=$ov): '$3'"
+      else
+        fail "r6 $1 (overlap=$ov) wanted '$3' (err=[$(tr '\n' ';' < "$CL_DIR/e")])"
+      fi
+    elif ! grep -q 'cgroup-memory-peak' "$CL_DIR/e"; then
+      pass "r6 $1 (overlap=$ov): no cgroup-memory-peak line"
+    else
+      fail "r6 $1 (overlap=$ov): unexpected line (err=[$(tr '\n' ';' < "$CL_DIR/e")])"
+    fi
+  done
+  TEST_OVERLAP=1
+}
+rm -rf "$tmproot/cg"; mkdir -p "$tmproot/cg"
+printf '2097152\n' > "$v2"
+r6_arm "v2 memory.peak in a gate container" 1 "scripts/test: cgroup-memory-peak 2048"
+r6_arm "v2 file present but FISHHAWK_GATE_CONTAINER unset" "" ""
+rm -f "$v2"; printf '2097152\n' > "$v1"
+r6_arm "v1-only max_usage_in_bytes" 1 "scripts/test: cgroup-memory-peak 2048"
+rm -f "$v1"; printf 'max\n' > "$v2"
+r6_arm "a non-numeric ('max') file" 1 ""
+printf '2097152\n' > "$v2"; chmod 000 "$v2"
+if [ -r "$v2" ]; then
+  echo "SKIP: r6 unreadable-file arm (running as a user that reads mode-000 files)"
+else
+  r6_arm "an unreadable file" 1 ""
+fi
+chmod 600 "$v2" 2>/dev/null
+CGROUP_MEMORY_PEAK_FILES="$saved_cg"
 
 # (f) parse-clean: scripts/test itself parses with no syntax errors.
 if bash -n "$REPO_ROOT/scripts/test" 2>/dev/null; then

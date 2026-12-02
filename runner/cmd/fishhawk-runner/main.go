@@ -5828,6 +5828,9 @@ func runVerifyGate(ctx context.Context, cfg config, _ io.Writer) (agent.Event, e
 		defer func() { _ = os.RemoveAll(lintCacheDir) }()
 		gateEnv = withIsolatedLintCache(gateEnv, lintCacheDir)
 	}
+	// The operator's FISHHAWK_TEST_OVERLAP pin (#5819): this gate never
+	// passes the isolation seam, so it pins the same value here.
+	gateEnv = gateiso.WithTestOverlapEnv(gateEnv, gateIsolation.testOverlapValue())
 
 	// #4023: the working-tree gate runs under the gate budget left in this
 	// gate phase, exactly like the committed-tree chokepoint: a spent budget
@@ -8600,6 +8603,12 @@ func runBoundedGateArgvDisposed(ctx context.Context, argv []string, dir, lintCac
 	if len(argv) == 0 {
 		return "", -1, gateExecuted
 	}
+	// The operator's FISHHAWK_TEST_OVERLAP pin (#5819), appended to a COPY of
+	// the extras AFTER the caller's, so it wins on every path (the container
+	// env and the host env both apply extras drop-then-append), and BEFORE
+	// the host-path env below and selection(), so each path carries exactly
+	// one runner-chosen value. The caller's slice is never mutated.
+	extraEnv = append(append(make([]string, 0, len(extraEnv)+1), extraEnv...), gateIsolation.testOverlapPin())
 	sanitized := withIsolatedLintCache(sanitizedGateEnv(), lintCacheDir)
 	env := appendGateExtraEnv(sanitized, extraEnv)
 	sel := gateIsolation.selection(ctx)

@@ -3831,6 +3831,30 @@ else
   pass "_preview_passthrough_env forwards no non-listed FISHHAWKD_* key by name"
 fi
 
+# (p) (#5804) the acceptance provisioner registrations (the
+# FISHHAWK_ACCEPTANCE_PROVISIONER_* family and the legacy
+# FISHHAWK_ACCEPTANCE_PREVIEW_* pair) are host-dispatcher environment, carried by
+# _host_dispatch_env. They must NOT reach the credential-stripped exec of the
+# untrusted preview binary: the subshell EXPORTS sentinel values for both
+# families and really execs `env` under the same prefix 15m(a) builds.
+sp15m_prov_out="$(
+  export FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD=leaked-prov-up
+  export FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_TEARDOWN_CMD=leaked-prov-down
+  export FISHHAWK_ACCEPTANCE_PREVIEW_CMD=leaked-legacy-up
+  export FISHHAWKD_OAUTH_ISSUER=https://localhost:8443
+  _preview_branch_env
+  sp15m_branch=("${reply[@]}")
+  _preview_passthrough_env
+  sp15m_passthru=("${reply[@]}")
+  "${sp15m_branch[@]}" "${sp15m_passthru[@]}" env
+)"
+if [[ "$sp15m_prov_out" == *'FISHHAWKD_OAUTH_ISSUER=https://localhost:8443'* ]] \
+   && ! print -r -- "$sp15m_prov_out" | grep_q -E 'FISHHAWK_ACCEPTANCE_(PROVISIONER|PREVIEW)_|leaked-prov|leaked-legacy'; then
+  pass "15m(p) the acceptance provisioner and legacy preview registrations never reach the credential-stripped preview exec (a real env exec carries neither family nor their values)"
+else
+  fail "15m(p) a provisioner registration reached the preview binary's environment (got: $sp15m_prov_out)"
+fi
+
 # (b) all three keys unset/empty: return 0, empty reply (no-op).
 unset FISHHAWKD_OAUTH_ISSUER FISHHAWKD_OAUTH_RESOURCE FISHHAWKD_OAUTH_REQUIRE_LOOPBACK 2>/dev/null
 _preview_passthrough_env
@@ -10698,6 +10722,79 @@ else
   fail "HD-e3c host group limits env word (got=${hd_got})"
 fi
 
+# HD-e3d (#5819) library mode, no ps needed: FISHHAWK_TEST_OVERLAP is in
+# _HD_ENV_PASSTHROUGH, so _host_dispatch_env carries it when set and omits it
+# when unset or empty (the runner then defaults to 0).
+hd_got="$(
+  export FISHHAWK_TEST_OVERLAP=0
+  _host_dispatch_env hd-token
+  print -r -- "set=${(j:|:)${(@M)_HD_ENV:#FISHHAWK_TEST_OVERLAP=*}}"
+  unset FISHHAWK_TEST_OVERLAP
+  _host_dispatch_env hd-token
+  print -r -- "unset=${(j:|:)${(@M)_HD_ENV:#FISHHAWK_TEST_OVERLAP=*}}"
+  export FISHHAWK_TEST_OVERLAP=
+  _host_dispatch_env hd-token
+  print -r -- "empty=${(j:|:)${(@M)_HD_ENV:#FISHHAWK_TEST_OVERLAP=*}}"
+)"
+if [[ "$hd_got" == $'set=FISHHAWK_TEST_OVERLAP=0\nunset=\nempty=' ]]; then
+  pass "HD-e3d _host_dispatch_env carries FISHHAWK_TEST_OVERLAP=0 when set and nothing for it when unset or empty"
+else
+  fail "HD-e3d module-lane switch env word (got=${hd_got})"
+fi
+
+# HD-e3e (#5804) library mode, no ps needed: _host_dispatch_env carries every
+# set FISHHAWK_ACCEPTANCE_PROVISIONER_* variable (the family glob) and defaults
+# the dev_preview and legacy registration pairs when unset. Each arm first
+# unsets both families, so a value in the host's environment can neither mask a
+# default nor forge a pass, then compares the whole SORTED word list
+# (LC_ALL=C pins the order). Arms: (a) all unset: the four defaults; (b) names
+# with no default pass through verbatim; (c) an operator dev_preview pair wins
+# and the legacy defaults remain; (d) pairing: an operator _CMD alone suppresses
+# the dev_preview teardown default; (e) an operator teardown alone keeps the
+# defaulted _CMD; (f) an operator legacy pair wins over the legacy defaults;
+# (g) an empty value is unset; (h) FISHHAWK_TEST_OVERLAP (#5819) is still carried
+# exactly once beside the family.
+hd_got="$(
+  export LC_ALL=C
+  _hd_e3e_arm() {
+    local label="$1" a; shift
+    unset ${parameters[(I)FISHHAWK_ACCEPTANCE_PROVISIONER_*]} \
+      FISHHAWK_ACCEPTANCE_PREVIEW_CMD FISHHAWK_ACCEPTANCE_PREVIEW_TEARDOWN_CMD \
+      FISHHAWK_ACCEPTANCE_PREVIEW_TIMEOUT_SECS FISHHAWK_ACCEPTANCE_PREVIEW_READY_TIMEOUT_SECS \
+      FISHHAWK_TEST_OVERLAP
+    for a in "$@"; do export -- "$a"; done
+    _host_dispatch_env hd-token
+    print -r -- "${label}=${(j:|:)${(@o)${(@M)_HD_ENV:#FISHHAWK_ACCEPTANCE_(PROVISIONER|PREVIEW)_*}}}"
+    print -r -- "${label}.overlap=${(j:|:)${(@M)_HD_ENV:#FISHHAWK_TEST_OVERLAP=*}}"
+  }
+  _hd_e3e_arm a
+  _hd_e3e_arm b FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_CMD=sbx-up \
+    FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_TEARDOWN_CMD=sbx-down \
+    FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_TIMEOUT_SECS=600
+  _hd_e3e_arm c FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD=op-up \
+    FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_TEARDOWN_CMD=op-down
+  _hd_e3e_arm d FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD=op-up
+  _hd_e3e_arm e FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_TEARDOWN_CMD=op-down
+  _hd_e3e_arm f FISHHAWK_ACCEPTANCE_PREVIEW_CMD=legacy-up FISHHAWK_ACCEPTANCE_PREVIEW_TEARDOWN_CMD=legacy-down
+  _hd_e3e_arm g FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD=
+  _hd_e3e_arm h FISHHAWK_TEST_OVERLAP=0 FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_CMD=sbx-up
+)"
+hd_e3e_lp='FISHHAWK_ACCEPTANCE_PREVIEW_CMD=scripts/dev preview|FISHHAWK_ACCEPTANCE_PREVIEW_TEARDOWN_CMD=scripts/dev preview-down'
+hd_e3e_pd='FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD=scripts/dev preview|FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_TEARDOWN_CMD=scripts/dev preview-down'
+hd_e3e_want="a=${hd_e3e_lp}|${hd_e3e_pd}"$'\n''a.overlap='
+hd_e3e_want+=$'\n'"b=${hd_e3e_lp}|${hd_e3e_pd}|FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_TIMEOUT_SECS=600|FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_CMD=sbx-up|FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_TEARDOWN_CMD=sbx-down"$'\n''b.overlap='
+hd_e3e_want+=$'\n'"c=${hd_e3e_lp}|FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD=op-up|FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_TEARDOWN_CMD=op-down"$'\n''c.overlap='
+hd_e3e_want+=$'\n'"d=${hd_e3e_lp}|FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD=op-up"$'\n''d.overlap='
+hd_e3e_want+=$'\n'"e=${hd_e3e_lp}|${hd_e3e_pd%%|*}|FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_TEARDOWN_CMD=op-down"$'\n''e.overlap='
+hd_e3e_want+=$'\n'"f=FISHHAWK_ACCEPTANCE_PREVIEW_CMD=legacy-up|FISHHAWK_ACCEPTANCE_PREVIEW_TEARDOWN_CMD=legacy-down|${hd_e3e_pd}"$'\n''f.overlap='
+hd_e3e_want+=$'\n'"g=${hd_e3e_lp}|${hd_e3e_pd}"$'\n''g.overlap='
+hd_e3e_want+=$'\n'"h=${hd_e3e_lp}|${hd_e3e_pd}|FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_CMD=sbx-up"$'\n''h.overlap=FISHHAWK_TEST_OVERLAP=0'
+if [[ "$hd_got" == "$hd_e3e_want" ]]; then
+  pass "HD-e3e _host_dispatch_env carries the FISHHAWK_ACCEPTANCE_PROVISIONER_* family, defaults the dev_preview and legacy pairs only when unset (an operator _CMD suppresses its teardown default), and still carries FISHHAWK_TEST_OVERLAP once"
+else
+  fail "HD-e3e provisioner env words (got=${hd_got} want=${hd_e3e_want})"
+fi
+
 # HD-n0 (ADR-104 A3 item 1) library mode: _host_dispatch_share_notice prints the
 # notice once while the share is unset and creates the marker; a second call,
 # an explicit share and an existing entry (even a dangling symlink) print
@@ -11132,6 +11229,33 @@ if (( hd_up_rc == 0 )) && grep_q '^start ' < "$hd_rec" && grep_q -x 'FISHHAWK_HO
   pass "HD-e2 FISHHAWK_HOST_CAPACITY reaches the dispatcher's scrubbed environment"
 else
   fail "HD-e2 capacity passthrough (rc=${hd_up_rc} out=${hd_up_out} env=$(tr '\n' ' ' < "${hd_dir}/bin/hd-stub.env" 2>/dev/null))"
+fi
+_hd_cleanup
+
+# HD-e4 (#5804) the acceptance provisioner registrations cross the whole
+# boundary: _host_dispatch_env -> _host_dispatch_exec_scrubbed -> the exec'd
+# process. Both families are unset first, so the dev_preview and legacy words in
+# the stub's RECORDED environment can only be the defaults, and the one
+# FISHHAWK_ACCEPTANCE_PROVISIONER_HD_EXTRA_CMD word (no default) can only come
+# through the family glob. The values hold a space, so each must survive as one
+# whole environment line.
+_hd_case
+hd_up_out="$(
+  unset FISHHAWK_DEV_HOST_DISPATCH ${parameters[(I)FISHHAWK_ACCEPTANCE_PROVISIONER_*]} \
+    FISHHAWK_ACCEPTANCE_PREVIEW_CMD FISHHAWK_ACCEPTANCE_PREVIEW_TEARDOWN_CMD
+  export FISHHAWK_DEV_HOST_DISPATCH_TOKEN=hd-token FISHHAWK_ACCEPTANCE_PROVISIONER_HD_EXTRA_CMD=hd-extra-up
+  REPO_ROOT="$hd_dir"
+  _host_dispatch_up 2>&1
+)"; hd_up_rc=$?
+if (( hd_up_rc == 0 )) && grep_q '^start ' < "$hd_rec" \
+   && grep_q -x 'FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD=scripts/dev preview' < "${hd_dir}/bin/hd-stub.env" \
+   && grep_q -x 'FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_TEARDOWN_CMD=scripts/dev preview-down' < "${hd_dir}/bin/hd-stub.env" \
+   && grep_q -x 'FISHHAWK_ACCEPTANCE_PREVIEW_CMD=scripts/dev preview' < "${hd_dir}/bin/hd-stub.env" \
+   && grep_q -x 'FISHHAWK_ACCEPTANCE_PREVIEW_TEARDOWN_CMD=scripts/dev preview-down' < "${hd_dir}/bin/hd-stub.env" \
+   && grep_q -x 'FISHHAWK_ACCEPTANCE_PROVISIONER_HD_EXTRA_CMD=hd-extra-up' < "${hd_dir}/bin/hd-stub.env"; then
+  pass "HD-e4 the dev_preview and legacy registration defaults and an operator FISHHAWK_ACCEPTANCE_PROVISIONER_* variable reach the dispatcher's scrubbed environment"
+else
+  fail "HD-e4 provisioner registrations (rc=${hd_up_rc} out=${hd_up_out} env=$(tr '\n' ' ' < "${hd_dir}/bin/hd-stub.env" 2>/dev/null))"
 fi
 _hd_cleanup
 

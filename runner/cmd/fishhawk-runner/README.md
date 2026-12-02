@@ -698,7 +698,25 @@ containment implementation instead of adding a second exec path.
 Since #2134 `runBoundedGateArgv` is ALSO the one place the execution PATH is
 chosen, so the verify gates, `diff_coverage` and the auto-format absorb inherit
 it together and there is still no second exec path. The env is built exactly
-as before (sanitized → isolated lint cache → `extraEnv` drop-then-append) and
+as before (sanitized → isolated lint cache → `extraEnv` drop-then-append),
+except that `extraEnv` is first copied and the runner's own
+`FISHHAWK_TEST_OVERLAP=<0|1>` pin (#5819) appended AFTER the caller's entries
+and BEFORE the env and the selection are built. Every path (container, clone,
+clone-sandbox) therefore carries exactly one runner-chosen value, the
+operator's, read at startup by `configureGateIsolation` through its injected
+`getenv` (`gateiso.ParseTestOverlap`: `0` or `1`, empty = `0`, so verify
+gates run the sequential loop unless the operator opts in with `1`, while
+standalone `scripts/test` overlaps by default; any other
+value is a startup config error, exit 2 and `runner_failed reason=config`
+naming the variable). No allow-list is widened, so an ambient
+`FISHHAWK_TEST_*` key is still dropped. The working-tree gate
+(`runVerifyGate`) never passes this seam and pins the same value with
+`gateiso.WithTestOverlapEnv`. The host dispatcher carries the variable from
+`.env` (`scripts/dev` `_HD_ENV_PASSTHROUGH`), so a change takes effect at the
+next stack reload (`scripts/README.md` § "Module lanes (#5819)";
+`TestGateEnv_TestOverlapContainment`, `TestRunGateInContainer_TestOverlapPin`,
+`TestRunVerifyGate_TestOverlapPin`,
+`TestTestOverlap_OperatorEnvReachesScriptsTest`). The env
 is what the gate sees on EVERY path; then the process-wide selection
 (`gateisolation.go::gateIsolationState.selection`, decided ONCE per process on
 the first gate exec from `FISHHAWK_GATE_ISOLATION` × `FISHHAWK_DEPLOYMENT_PROFILE`
