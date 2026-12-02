@@ -1,14 +1,14 @@
 id: scenario:issue-5819/invalid-overlap-value-refused-at-startup
 statement: A runner started with FISHHAWK_TEST_OVERLAP set to a value that, after trimming surrounding whitespace, is non-empty and is neither 0 nor 1 (for example `yes`, `2` or `01`) exits with code 2 before contacting the backend. It prints a `runner_failed` line with reason=config naming FISHHAWK_TEST_OVERLAP and the value, and no gate_isolation_configured line. An unset, empty or whitespace-only value starts normally with the default 1.
 verify_hint: 'CLI surface, the acceptance/scenarios/issue-5663/bad-bound-refused-at-startup.yaml walk: build runner/cmd/fishhawk-runner (cd runner && go build -o <bin>/ ./cmd/fishhawk-runner). Then run `env -i PATH=/usr/bin:/bin HOME=$HOME FISHHAWK_TEST_OVERLAP=yes <bin>/fishhawk-runner --run-id 11111111-2222-3333-4444-555555555555 --backend-url https://api.fishhawk.test --workflow feature_change --stage plan`, and again with FISHHAWK_TEST_OVERLAP=2. Expect exit code 2 and a runner_failed reason=config line naming FISHHAWK_TEST_OVERLAP and the value.'
-steps: Built the runner from the sanctioned checkout (cd runner && go build -o /tmp/acc5819/bin/ ./cmd/fishhawk-runner). Ran env -i PATH=/usr/bin:/bin HOME=$HOME FISHHAWK_TEST_OVERLAP=<v> fishhawk-runner --run-id 11111111-2222-3333-4444-555555555555 --backend-url https://api.fishhawk.test --workflow feature_change --stage plan for v = yes, 2, 01, ' 1 ', '', '  ' and 0.
+steps: 'Built the runner from the sanctioned checkout: cd runner && go build -o /tmp/acc5819/bin/ ./cmd/fishhawk-runner. Ran env -i PATH=/usr/bin:/bin HOME=$HOME FISHHAWK_TEST_OVERLAP=<v> /tmp/acc5819/bin/fishhawk-runner --run-id 11111111-2222-3333-4444-555555555555 --backend-url https://api.fishhawk.test --workflow feature_change --stage plan for v = yes, 2, 01, '' 1 '', '''', ''  '', 0, and with the variable unset.'
 assertions:
-    expected: Exit 2 with runner_failed config for invalid values; a normal start for empty or whitespace-only values.
-    observed_at_record: 'yes, 2 and 01: exit 2 with runner_failed reason=config, detail ''FISHHAWK_TEST_OVERLAP: test overlap "yes" refused: want 0 or 1'' (the value is named). It was emitted before the healthz probe, with no gate_isolation_configured line. '' 1 '', '''', ''  '' and 0 started normally, printed gate_isolation_configured and went on to the backend probe.'
-    repro_handle: env -i PATH=/usr/bin:/bin HOME=$HOME FISHHAWK_TEST_OVERLAP=yes /tmp/acc5819/bin/fishhawk-runner --run-id 11111111-2222-3333-4444-555555555555 --backend-url https://api.fishhawk.test --workflow feature_change --stage plan
+    expected: Invalid values exit 2 with runner_failed reason=config naming the variable and the value. Empty or whitespace-only values start normally.
+    observed_at_record: 'yes, 2 and 01 each exited 2, printing only {"event":"runner_failed","reason":"config","detail":"FISHHAWK_TEST_OVERLAP: test overlap \"<v>\" refused: want 0 or 1"} and no gate_isolation_configured line. '' 1 '', empty, whitespace-only, 0 and unset each printed gate_isolation_configured and started normally (rc 0).'
+    repro_handle: env -i PATH=/usr/bin:/bin HOME=$HOME FISHHAWK_TEST_OVERLAP=yes /tmp/acc5819/bin/fishhawk-runner --run-id 11111111-2222-3333-4444-555555555555 --backend-url https://api.fishhawk.test --workflow feature_change --stage plan; echo $?
 origin:
     issue: 5819
     pr: 5891
     run_id: 8f085177-50f5-47c8-a058-30c8a033b022
-    head_sha: f0a43d1fe4aeb9315d5e769f25cb03db0501d69d
-    recorded_at: 2026-12-02T04:51:37Z
+    head_sha: 37cd45427371c790430ec047c372e3a6791e9d72
+    recorded_at: 2026-12-02T06:31:17Z
