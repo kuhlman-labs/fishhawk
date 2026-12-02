@@ -10,8 +10,9 @@ import (
 //
 // A committed-tree verify gate that reached NO verdict — it never executed
 // (refused, unavailable, launch_failed), the runner's own deadline killed it
-// (timed_out), or it could not take the shared verify lock (lock_contended) —
-// says nothing about the tree. The runner already classifies every one of
+// (timed_out), it could not take the shared verify lock (lock_contended), or
+// the container runtime attests its memory-bounded gate container was
+// OOM-killed (oom_killed, ADR-102 A2, #5807) — says nothing about the tree. The runner already classifies every one of
 // those dispositions category C at its gate sites; this declaration carries
 // the SAME out-of-band disposition into the verify_run payload as
 // `no_verdict`, so the composer can copy it into
@@ -29,10 +30,10 @@ const (
 	noVerdictLaunchFailed  = "launch_failed"
 	noVerdictTimedOut      = "timed_out"
 	noVerdictLockContended = "lock_contended"
-	// noVerdictOOMKilled is the ADR-102 A2 attested out-of-memory kill. It is
-	// RESERVED for #5807: no gateDisposition maps to it yet, so the runner
-	// never emits it today. #5807 maps its attested-OOM disposition here and
-	// adds the row to the golden's dispositions map.
+	// noVerdictOOMKilled is the ADR-102 A2 runtime-attested out-of-memory
+	// kill (#5807), produced by gateOOMKilled: the runtime's own
+	// State.OOMKilled on the memory-bounded gate (or service) container,
+	// never the output.
 	noVerdictOOMKilled = "oom_killed"
 )
 
@@ -54,6 +55,8 @@ func noVerdictWire(d gateDisposition) string {
 		return noVerdictTimedOut
 	case gateLockRefused:
 		return noVerdictLockContended
+	case gateOOMKilled:
+		return noVerdictOOMKilled
 	}
 	return ""
 }

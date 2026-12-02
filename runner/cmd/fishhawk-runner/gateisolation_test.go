@@ -1012,6 +1012,7 @@ func TestGateDisposition_String(t *testing.T) {
 		{gateTempFail, "temp_fail"},
 		{gateLockRefused, "lock_refused"},
 		{gateLaunchFailed, "launch_failed"},
+		{gateOOMKilled, "oom_killed"},
 		{gateDisposition(99), "gateDisposition(99)"},
 	} {
 		if got := tc.d.String(); got != tc.want {
@@ -1039,6 +1040,9 @@ func TestGateDisposition_NeverExecutedInfra(t *testing.T) {
 		// A container launch failure (#5408): the command never started, so
 		// reverify-resume's never-executed arm covers it.
 		{gateLaunchFailed, true},
+		// A runtime-attested OOM kill (#5807): the gate RAN, so it stays out
+		// of the never-executed arm and every consumer tests it explicitly.
+		{gateOOMKilled, false},
 	} {
 		if got := tc.d.neverExecutedInfra(); got != tc.want {
 			t.Errorf("%s.neverExecutedInfra() = %t, want %t", tc.d, got, tc.want)
@@ -1886,7 +1890,9 @@ func classifyGateArgv(argv []string) string {
 		return "cache_check"
 	case strings.HasSuffix(joined, "cat /etc/passwd"):
 		return "passwd"
-	case len(sub) > 1 && sub[0] == "run" && sub[1] == "--rm" && strings.HasSuffix(joined, " git rev-parse --is-inside-work-tree"):
+	case len(sub) > 1 && sub[0] == "run" && strings.HasSuffix(joined, " git rev-parse --is-inside-work-tree"):
+		// By suffix alone (#5807): a preflight that lost its --rm is still the
+		// preflight, so TestRunGateInContainer_OOMKilled can assert it kept it.
 		return "worktree_preflight"
 	case len(sub) > 1 && sub[0] == "volume" && sub[1] == "create":
 		return "volume_create"
@@ -1896,6 +1902,13 @@ func classifyGateArgv(argv []string) string {
 		return "service_run"
 	case len(sub) > 1 && sub[0] == "run" && sub[1] == "--rm":
 		return "gate_run"
+	case len(sub) > 3 && sub[0] == "run" && sub[1] == "--name" && sub[3] == "--label" && strings.Contains(joined, gateiso.GateContainerLabel):
+		// The retained (memory-bounded) gate run (#5807).
+		return "gate_run"
+	case len(sub) > 1 && sub[0] == "container" && sub[1] == "inspect" && strings.HasPrefix(argv[len(argv)-1], "fishhawk-gate-svc-"):
+		return "service_oom_inspect"
+	case len(sub) > 1 && sub[0] == "container" && sub[1] == "inspect":
+		return "oom_inspect"
 	case sub[0] == "logs":
 		return "logs"
 	case sub[0] == "exec" && strings.Contains(joined, "pg_isready"):
