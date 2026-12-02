@@ -1,0 +1,464 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/decisionindex"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+)
+
+// --- fixture helpers (ADR-156, #5753 slice 2) ---
+
+// windowBase reads r's queue entry base.
+func (f *mcqFixture) windowBase(r *mcqRun) mergequeue.Base {
+	f.t.Helper()
+	var ref string
+	if err := f.pool.QueryRow(context.Background(),
+		`SELECT base_ref FROM merge_candidate_queue_entries WHERE run_id = $1 ORDER BY enqueued_at DESC LIMIT 1`, r.id).Scan(&ref); err != nil {
+		f.t.Fatalf("read entry base: %v", err)
+	}
+	return mergequeue.Base{Repo: "x/y", BaseRef: ref}
+}
+
+// openWindow opens a waiting window for a run-less PR on base.
+func (f *mcqFixture) openWindow(base mergequeue.Base, pr int64) mergequeue.MergeWindow {
+	f.t.Helper()
+	w, err := f.store.OpenMergeWindow(context.Background(), mergequeue.OpenWindowRequest{
+		Base: base, PRNumber: pr, PRURL: "https://github.com/x/y/pull/" + itoa64(pr),
+		Installation: forge.FromGitHubInstallationID(99), OpenedBy: "github:ops",
+		WaitBound: DefaultMergeWindowWaitBound, OpenBound: DefaultMergeWindowOpenBound,
+		PRNumberOf: func(u string) int { return parsePRNumberFromURL(&u) },
+		Record:     f.srv.mergeWindowOpenedRecord(audit.ActorUser, "github:ops", nil),
+	})
+	if err != nil {
+		f.t.Fatalf("open window: %v", err)
+	}
+	return w
+}
+
+func itoa64(n int64) string {
+	b, _ := json.Marshal(n)
+	return string(b)
+}
+
+// globalRows counts run-less rows of category.
+func (f *mcqFixture) globalRows(category string) int {
+	f.t.Helper()
+	var n int
+	if err := f.pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM audit_entries WHERE category = $1 AND run_id IS NULL`, category).Scan(&n); err != nil {
+		f.t.Fatalf("count %s: %v", category, err)
+	}
+	return n
+}
+
+// requireReturnedToPlace asserts the W1 return to place: the newest verdict
+// is not_executed with the window id, A is held ahead of B at its original
+// enqueued_at.
+func (f *mcqFixture) requireReturnedToPlace(a, b *mcqRun, win mergequeue.MergeWindow, before mergequeue.Entry) {
+	f.t.Helper()
+	vs := f.verdicts(a)
+	if len(vs) == 0 {
+		f.t.Fatal("A has no merge_candidate_verified row; the pass was not settled")
+	}
+	v := vs[len(vs)-1]
+	if v.Result != mergeCandidateResultNotExecuted || v.MergeWindowID == nil || *v.MergeWindowID != win.ID ||
+		!strings.HasPrefix(v.Reason, mergeWindowReasonBarrier) {
+		f.t.Fatalf("A verdict = %+v, want not_executed merge_window_barrier with merge_window_id %s", v, win.ID)
+	}
+	ea := f.requireState(a, mergequeue.StateHeld, "")
+	if ea.Phase != "" || !ea.EnqueuedAt.Equal(before.EnqueuedAt) {
+		f.t.Fatalf("A entry = phase %q enqueued %v, want held with phase cleared at its original %v", ea.Phase, ea.EnqueuedAt, before.EnqueuedAt)
+	}
+	eb := f.requireState(b, mergequeue.StateHeld, "")
+	if !ea.EnqueuedAt.Before(eb.EnqueuedAt) {
+		f.t.Fatalf("A (%v) is not ahead of B (%v)", ea.EnqueuedAt, eb.EnqueuedAt)
+	}
+}
+
+func hostDispatchDetails(t *testing.T, body []byte) (string, map[string]any) {
+	t.Helper()
+	var env struct {
+		Error struct {
+			Code    string         `json:"code"`
+			Details map[string]any `json:"details"`
+		} `json:"error"`
+		Code    string         `json:"code"`
+		Details map[string]any `json:"details"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		t.Fatalf("decode error body: %v (%s)", err, body)
+	}
+	if env.Error.Code != "" {
+		return env.Error.Code, env.Error.Details
+	}
+	return env.Code, env.Details
+}
+
+// --- C3 / X8b: the wiring check ---
+
+// TestNew_MergeWindowWiring: the production shape (a decision-index-wrapped
+// postgres audit repository on the queue store's pool) wires the capability;
+// a non-postgres audit repository and a postgres one on a second pool are a
+// BOOT REFUSAL (approval condition C3): Start() returns the error naming the
+// mismatch and the remedy, the capability is nil and every window guard
+// fails closed. A fake queue store is unaffected.
+func TestNew_MergeWindowWiring(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	store := mergequeue.NewPostgresStore(pool)
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// (1) production shape.
+	indexed, err := decisionindex.NewIndexingRepository(audit.NewPostgresRepository(pool), decisionindex.NewStore(pool),
+		decisionindex.NewPoolResolver(pool), quiet)
+	if err != nil {
+		t.Fatalf("indexing repository: %v", err)
+	}
+	s1 := New(Config{Addr: "127.0.0.1:0", AuditRepo: indexed, MergeQueue: store, Logger: quiet})
+	if s1.mergeWindows == nil || s1.MergeWindowWiringError() != nil {
+		t.Fatalf("case 1: capability %v, wiring error %v; want wired with no error", s1.mergeWindows, s1.MergeWindowWiringError())
+	}
+
+	// (2) a non-postgres audit repository: boot refusal.
+	s2 := New(Config{Addr: "127.0.0.1:0", AuditRepo: &calibrationAuditFake{}, MergeQueue: store, Logger: quiet})
+	requireWiringRefusal(t, "case 2", s2, "non-postgres audit repository")
+
+	// (3) a postgres audit repository on a SECOND pool: boot refusal.
+	second, err := pgxpool.NewWithConfig(context.Background(), pool.Config())
+	if err != nil {
+		t.Fatalf("second pool: %v", err)
+	}
+	t.Cleanup(second.Close)
+	s3 := New(Config{Addr: "127.0.0.1:0", AuditRepo: audit.NewPostgresRepository(second), MergeQueue: store, Logger: quiet})
+	requireWiringRefusal(t, "case 3", s3, "different connection pool")
+
+	// A queue store without the window capability is unaffected.
+	s4 := New(Config{Addr: "127.0.0.1:0", AuditRepo: &calibrationAuditFake{}, MergeQueue: &headOfLineAdmitQueue{Store: store}, Logger: quiet})
+	if s4.mergeWindows != nil || s4.MergeWindowWiringError() != nil {
+		t.Fatalf("fake store: capability %v, wiring error %v; want neither", s4.mergeWindows, s4.MergeWindowWiringError())
+	}
+}
+
+func requireWiringRefusal(t *testing.T, name string, s *Server, mismatch string) {
+	t.Helper()
+	if s.mergeWindows != nil {
+		t.Fatalf("%s: capability wired, want nil", name)
+	}
+	// Start must refuse BEFORE listening; a Start that serves is a boot that
+	// did not refuse.
+	errCh := make(chan error, 1)
+	go func() { errCh <- s.Start() }()
+	var err error
+	select {
+	case err = <-errCh:
+	case <-time.After(3 * time.Second):
+		_ = s.Shutdown(context.Background())
+		t.Fatalf("%s: Start() did not refuse within 3s; the server is serving under an invalid window wiring", name)
+	}
+	if err == nil || !strings.Contains(err.Error(), mismatch) || !strings.Contains(err.Error(), "SAME pgxpool") {
+		t.Fatalf("%s: Start() = %v, want the boot refusal naming %q and the remedy", name, err, mismatch)
+	}
+	// Every window guard fails closed meanwhile.
+	if _, gerr := s.mergeWindowStandsFor(context.Background(), mergequeue.Base{Repo: "x/y", BaseRef: "main"}); gerr == nil {
+		t.Fatalf("%s: mergeWindowStandsFor answered no error under the wiring refusal", name)
+	}
+	if gerr := s.appendMergeCandidateTriggerGated(context.Background(), [16]byte{1}, [16]byte{2}, mergeCandidateVerifyTrigger{},
+		mergeCandidateSystemActor(), mergeCandidateVerifyParams{Cause: mergeCandidateCauseBaseAdvance}); gerr == nil {
+		t.Fatalf("%s: the gated trigger append answered no error under the wiring refusal (a degraded legacy append)", name)
+	}
+}
+
+// --- W2 / X3: the pass-start barrier ---
+
+// TestMergeWindowPassStart_HoldsTheLineRefusalKeepsPhase: A holds the line
+// unverified (a not_executed verdict); a window opens; a new pass start for A
+// answers a TRANSIENT merge_window_barrier refusal, appends no trigger and
+// leaves the phase unverified (nothing committed). B stays held.
+func TestMergeWindowPassStart_HoldsTheLineRefusalKeepsPhase(t *testing.T) {
+	f := newMCQFixture(t)
+	a, b := f.wave()
+	f.verdict(a, mergeCandidateResultNotExecuted)
+	if e := f.requireState(a, mergequeue.StateLive, ""); e.Phase != mergequeue.PhaseUnverified {
+		t.Fatalf("A phase = %q, want unverified", e.Phase)
+	}
+	// The verdict leaves the re-opened stage pending (the runner's restore is
+	// not modelled); park it at its gate so only the window can refuse.
+	f.setStage(a.impl.ID, run.StageStateSucceeded)
+	base := f.windowBase(a)
+	f.openWindow(base, 500)
+	before := len(f.triggers(a))
+
+	start, refusal := f.srv.startMergeCandidateVerifyPass(context.Background(), a.id, mergeCandidateVerifyParams{
+		Branch: a.branch, BaseRef: base.BaseRef, HeadSHA: "a1", Cause: mergeCandidateCauseBaseAdvance,
+	}, mergeCandidateSystemActor())
+	if start != nil || refusal == nil || !refusal.Transient || !strings.HasPrefix(refusal.Reason, mergeWindowReasonBarrier) {
+		t.Fatalf("start = %+v refusal = %+v, want a Transient merge_window_barrier refusal", start, refusal)
+	}
+	if n := len(f.triggers(a)); n != before {
+		t.Fatalf("A triggers = %d, want %d (no trigger under the window)", n, before)
+	}
+	if e := f.requireState(a, mergequeue.StateLive, ""); e.Phase != mergequeue.PhaseUnverified {
+		t.Fatalf("A phase = %q, want unverified (nothing committed)", e.Phase)
+	}
+	f.requireState(b, mergequeue.StateHeld, "")
+}
+
+// --- X1 / W1 / C1: the slot-grant checks ---
+
+// TestMergeWindowSlotGrant_ReturnsEntryToPlace (the pre-check): A verifies
+// (trigger + phase committed together, implement re-opened pending), B is
+// held; a window opens. Host dispatch for A's stage answers 409
+// merge_window_barrier WITHOUT granted_then_undone (no slot was granted),
+// the stage is not dispatched, the trigger is settled not_executed with the
+// window id, and A is held at its original place ahead of B (W1).
+func TestMergeWindowSlotGrant_ReturnsEntryToPlace(t *testing.T) {
+	f := newMCQFixture(t)
+	a, b := f.wave()
+	before := f.requireState(a, mergequeue.StateLive, "")
+	win := f.openWindow(f.windowBase(a), 502)
+
+	w := postHostDispatch(t, f.srv, a.id, a.impl.ID, withHostDispatchOperator)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("host dispatch = %d, want 409:\n%s", w.Code, w.Body.String())
+	}
+	code, details := hostDispatchDetails(t, w.Body.Bytes())
+	if code != "dispatch_not_admissible" || details["reason"] != mergeWindowReasonBarrier || details["window_id"] != win.ID.String() {
+		t.Fatalf("refusal = %s %+v, want dispatch_not_admissible merge_window_barrier naming %s", code, details, win.ID)
+	}
+	if _, granted := details["granted_then_undone"]; granted {
+		t.Fatalf("refusal = %+v: granted_then_undone set, so the pre-check did not fire before the grant", details)
+	}
+	if st := f.stageState(a.impl.ID); st == run.StageStateDispatched || st == run.StageStateRunning {
+		t.Fatalf("A implement = %s, want not dispatched", st)
+	}
+	f.requireReturnedToPlace(a, b, win, before)
+}
+
+// TestMergeWindowSlotGrant_PostCASRecheckUndoesGrant (X1, the interleaving):
+// the window commits from inside the seam AFTER the pre-check answered false
+// and BEFORE the CAS, so only the post-CAS re-check can observe it: 409 with
+// granted_then_undone, the stage restored (not dispatched), the trigger
+// settled with the window id and A held at its place.
+func TestMergeWindowSlotGrant_PostCASRecheckUndoesGrant(t *testing.T) {
+	f := newMCQFixture(t)
+	a, b := f.wave()
+	before := f.requireState(a, mergequeue.StateLive, "")
+	base := f.windowBase(a)
+	var win mergequeue.MergeWindow
+	hostDispatchAfterWindowPrecheck = func(context.Context) { win = f.openWindow(base, 503) }
+	t.Cleanup(func() { hostDispatchAfterWindowPrecheck = nil })
+
+	w := postHostDispatch(t, f.srv, a.id, a.impl.ID, withHostDispatchOperator)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("host dispatch = %d, want 409:\n%s", w.Code, w.Body.String())
+	}
+	code, details := hostDispatchDetails(t, w.Body.Bytes())
+	if code != "dispatch_not_admissible" || details["reason"] != mergeWindowReasonBarrier || details["granted_then_undone"] != true {
+		t.Fatalf("refusal = %s %+v, want merge_window_barrier with granted_then_undone", code, details)
+	}
+	if st := f.stageState(a.impl.ID); st == run.StageStateDispatched || st == run.StageStateRunning {
+		t.Fatalf("A implement = %s, want restored, not dispatched", st)
+	}
+	f.requireReturnedToPlace(a, b, win, before)
+}
+
+// TestMergeWindowSlotGrant_AfterGrantWindowWaitsForPass: the other half of
+// the linearization claim: a window opened only AFTER the dispatch answered
+// 200 finds a running pass, and take-effect reports blocker (a).
+func TestMergeWindowSlotGrant_AfterGrantWindowWaitsForPass(t *testing.T) {
+	f := newMCQFixture(t)
+	a, _ := f.wave()
+	w := postHostDispatch(t, f.srv, a.id, a.impl.ID, withHostDispatchOperator)
+	if w.Code != http.StatusOK {
+		t.Fatalf("host dispatch = %d, want 200:\n%s", w.Code, w.Body.String())
+	}
+	win := f.openWindow(f.windowBase(a), 504)
+	res, err := f.srv.mergeWindowTryTakeEffect(context.Background(), win.ID)
+	if err != nil || res.TookEffect || !res.Blockers.RunningPass {
+		t.Fatalf("take effect = %+v, %v; want blocked by running_pass", res, err)
+	}
+}
+
+// TestMergeWindowSlotGrant_DispatchedArmRefuses (approval condition C1): the
+// persisted post-CAS, pre-re-check state (the stage dispatched with a live
+// trigger) plus a standing window. A retry of host dispatch takes the
+// idempotent arm, which must refuse with the same undo instead of answering
+// 200 and letting the caller spawn.
+func TestMergeWindowSlotGrant_DispatchedArmRefuses(t *testing.T) {
+	f := newMCQFixture(t)
+	a, b := f.wave()
+	before := f.requireState(a, mergequeue.StateLive, "")
+	f.setStage(a.impl.ID, run.StageStateDispatched)
+	win := f.openWindow(f.windowBase(a), 505)
+
+	w := postHostDispatch(t, f.srv, a.id, a.impl.ID, withHostDispatchOperator)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("host dispatch = %d, want 409 (no spawn under the window):\n%s", w.Code, w.Body.String())
+	}
+	code, details := hostDispatchDetails(t, w.Body.Bytes())
+	if code != "dispatch_not_admissible" || details["reason"] != mergeWindowReasonBarrier || details["granted_then_undone"] != true {
+		t.Fatalf("refusal = %s %+v, want merge_window_barrier with granted_then_undone", code, details)
+	}
+	if st := f.stageState(a.impl.ID); st == run.StageStateDispatched {
+		t.Fatalf("A implement = %s, want restored", st)
+	}
+	f.requireReturnedToPlace(a, b, win, before)
+}
+
+// --- X7 / X8a: the lifecycle tick ---
+
+// TestMergeWindowTick_BoundsUnderForgeFailure: the forge fails EVERY read. A
+// waiting window past its wait bound records exactly ONE overdue row and
+// keeps waiting; an in-effect window past its open bound closes
+// open_bound_expired exactly once, over three ticks.
+func TestMergeWindowTick_BoundsUnderForgeFailure(t *testing.T) {
+	f := newMCQFixture(t)
+	reads := 0
+	mergeWindowReadPR = func(context.Context, *Server, mergequeue.MergeWindow) (*forge.PullRequest, error) {
+		reads++
+		return nil, errors.New("GET /repos/x/y/pulls: 502 bad gateway")
+	}
+	t.Cleanup(func() { mergeWindowReadPR = defaultMergeWindowReadPR })
+	// W1's base holds a running pass (A verifying), so it keeps waiting.
+	a, _ := f.wave()
+	w1 := f.openWindow(f.windowBase(a), 600)
+	w2 := f.openWindow(mergequeue.Base{Repo: "x/y", BaseRef: "release"}, 601)
+	f.exec(`UPDATE merge_windows SET opened_at = clock_timestamp() - interval '2 hours' WHERE id = $1`, w1.ID)
+	f.exec(`UPDATE merge_windows SET opened_at = clock_timestamp() - interval '3 hours', effective_at = clock_timestamp() - interval '2 hours' WHERE id = $1`, w2.ID)
+
+	for i := 0; i < 3; i++ {
+		f.srv.tickMergeWindows(context.Background())
+	}
+	if reads == 0 {
+		t.Fatal("the tick never read the forge; the fixture does not exercise the failing read")
+	}
+	if n := f.globalRows(CategoryMergeWindowWaitOverdue); n != 1 {
+		t.Fatalf("overdue rows = %d, want exactly 1", n)
+	}
+	if n := f.globalRows(CategoryMergeWindowClosed); n != 1 {
+		t.Fatalf("closed rows = %d, want exactly 1 (open_bound_expired)", n)
+	}
+	got, err := f.store.MergeWindowForBase(context.Background(), w1.Base())
+	if err != nil || got == nil || got.EffectiveAt != nil {
+		t.Fatalf("W1 = %+v, %v; want still standing and waiting", got, err)
+	}
+	var reason string
+	if err := f.pool.QueryRow(context.Background(), `SELECT COALESCE(close_reason,'') FROM merge_windows WHERE id = $1`, w2.ID).Scan(&reason); err != nil || reason != mergequeue.WindowCloseOpenBoundExpired {
+		t.Fatalf("W2 close reason = %q, %v; want open_bound_expired", reason, err)
+	}
+}
+
+// TestMergeWindowTick_ForgeErrorSanitised (X8a): a forge error carrying a
+// bearer token, an installation token, a PAT, a second line and 3000 more
+// bytes is stored sanitised: no token text, no newline, at most 512 bytes. The
+// next good read clears it.
+func TestMergeWindowTick_ForgeErrorSanitised(t *testing.T) {
+	f := newMCQFixture(t)
+	fail := true
+	mergeWindowReadPR = func(context.Context, *Server, mergequeue.MergeWindow) (*forge.PullRequest, error) {
+		if fail {
+			return nil, errors.New("GET /repos/x/y/pulls/7: 401 Authorization: Bearer ghs_abc123 token github_pat_XYZ\nsecond line " + strings.Repeat("z", 3000))
+		}
+		return &forge.PullRequest{State: "open", HeadSHA: "p1"}, nil
+	}
+	t.Cleanup(func() { mergeWindowReadPR = defaultMergeWindowReadPR })
+	w := f.openWindow(mergequeue.Base{Repo: "x/y", BaseRef: "main"}, 7)
+	f.srv.tickMergeWindows(context.Background())
+	got, err := f.store.MergeWindowForBase(context.Background(), w.Base())
+	if err != nil || got == nil {
+		t.Fatalf("read window: %+v, %v", got, err)
+	}
+	for _, leak := range []string{"ghs_", "github_pat_", "Bearer ghs", "\n"} {
+		if strings.Contains(got.LastForgeError, leak) {
+			t.Fatalf("last_forge_error %q contains %q", got.LastForgeError, leak)
+		}
+	}
+	if got.LastForgeError == "" || len(got.LastForgeError) > mergequeue.MaxWindowForgeErrorBytes {
+		t.Fatalf("last_forge_error = %d bytes %q, want a non-empty detail <= %d bytes", len(got.LastForgeError), got.LastForgeError, mergequeue.MaxWindowForgeErrorBytes)
+	}
+	fail = false
+	f.srv.tickMergeWindows(context.Background())
+	if got, _ = f.store.MergeWindowForBase(context.Background(), w.Base()); got == nil || got.LastForgeError != "" {
+		t.Fatalf("after a good read the window = %+v, want the error cleared", got)
+	}
+}
+
+// TestMergeWindowClose_PRClosedUnmerged: the named PR closes without a merge;
+// the tick closes the window pr_closed and records it.
+func TestMergeWindowClose_PRClosedUnmerged(t *testing.T) {
+	f := newMCQFixture(t)
+	mergeWindowReadPR = func(context.Context, *Server, mergequeue.MergeWindow) (*forge.PullRequest, error) {
+		return &forge.PullRequest{State: "closed"}, nil
+	}
+	t.Cleanup(func() { mergeWindowReadPR = defaultMergeWindowReadPR })
+	w := f.openWindow(mergequeue.Base{Repo: "x/y", BaseRef: "main"}, 8)
+	f.srv.tickMergeWindows(context.Background())
+	if got, err := f.store.MergeWindowForBase(context.Background(), w.Base()); err != nil || got != nil {
+		t.Fatalf("window after close = %+v, %v; want none standing", got, err)
+	}
+	if n := f.globalRows(CategoryMergeWindowClosed); n != 1 {
+		t.Fatalf("closed rows = %d, want 1", n)
+	}
+}
+
+var defaultMergeWindowReadPR = mergeWindowReadPR
+
+// TestMergeWindowHelpers: the slice-3 helpers are nil-safe for a server whose
+// queue store keeps no windows, the window-read fault seam fails the
+// in-effect read, the configured bounds resolve (Config, else the built-in
+// defaults), and a release records one merge_window_closed row.
+func TestMergeWindowHelpers(t *testing.T) {
+	plain := New(Config{Addr: "127.0.0.1:0"})
+	base := mergequeue.Base{Repo: "x/y", BaseRef: "main"}
+	if w, err := plain.mergeWindowInEffectFor(context.Background(), base); w != nil || err != nil {
+		t.Fatalf("no-store in-effect read = %+v, %v; want nil, nil", w, err)
+	}
+	if w, err := plain.mergeWindowStandsFor(context.Background(), base); w != nil || err != nil {
+		t.Fatalf("no-store stands read = %+v, %v; want nil, nil", w, err)
+	}
+	mergeWindowInEffectReadFault = func(context.Context) error { return errors.New("injected window read fault") }
+	if _, err := plain.mergeWindowInEffectFor(context.Background(), base); err == nil {
+		t.Fatal("the window-read fault seam did not fail the in-effect read")
+	}
+	mergeWindowInEffectReadFault = nil
+	if plain.mergeWindowWaitBound() != DefaultMergeWindowWaitBound || plain.mergeWindowOpenBound() != DefaultMergeWindowOpenBound {
+		t.Fatalf("zero-config bounds = %v/%v, want the defaults", plain.mergeWindowWaitBound(), plain.mergeWindowOpenBound())
+	}
+	cfgd := New(Config{Addr: "127.0.0.1:0", MergeWindowWaitBound: 45 * time.Minute, MergeWindowOpenBound: 20 * time.Minute})
+	if cfgd.mergeWindowWaitBound() != 45*time.Minute || cfgd.mergeWindowOpenBound() != 20*time.Minute {
+		t.Fatalf("configured bounds = %v/%v, want 45m/20m", cfgd.mergeWindowWaitBound(), cfgd.mergeWindowOpenBound())
+	}
+
+	f := newMCQFixture(t)
+	w := f.openWindow(base, 9)
+	if got, err := f.srv.mergeWindowInEffectFor(context.Background(), base); got != nil || err != nil {
+		t.Fatalf("waiting window in-effect read = %+v, %v; want nil (it waits)", got, err)
+	}
+	if got, err := f.srv.mergeWindowStandsFor(context.Background(), base); got == nil || got.ID != w.ID || err != nil {
+		t.Fatalf("stands read = %+v, %v; want %s", got, err, w.ID)
+	}
+	if n := f.globalRows(CategoryMergeWindowOpened); n != 1 {
+		t.Fatalf("opened rows = %d, want 1", n)
+	}
+	if _, released, err := f.store.ReleaseMergeWindow(context.Background(), w.ID, base, "github:ops",
+		f.srv.mergeWindowReleasedRecord(audit.ActorUser, "github:ops", map[string]any{"release_reason": "line clear"})); err != nil || !released {
+		t.Fatalf("release = %v, %v; want released", released, err)
+	}
+	if n := f.globalRows(CategoryMergeWindowClosed); n != 1 {
+		t.Fatalf("closed rows = %d, want 1", n)
+	}
+}
