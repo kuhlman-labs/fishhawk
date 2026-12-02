@@ -3175,9 +3175,13 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	// "only if there was a diff" guard: the no-added-lines case is reported
 	// as an explicit measured-with-zero result, because absence of evidence
 	// is a violation and must not be reachable from a legitimately vacuous
-	// stage. MEASUREMENT ONLY: it never touches res.OK / res.FailureCategory
-	// — the backend re-evaluates the threshold from the uploaded bundle and
-	// owns the category-B verdict.
+	// stage. MEASUREMENT ONLY on every outcome but one: it never touches
+	// res.OK / res.FailureCategory for a measured or failed measurement — the
+	// backend re-evaluates the threshold from the uploaded bundle and owns the
+	// category-B verdict. The exception is a not_measured outcome (#5807,
+	// ADR-102 A2: the coverage command's gate container was OOM-killed), which
+	// applyDiffCoverageNotMeasured fails category C ONLY while res.OK is still
+	// true; a stage that already failed keeps its category and reason.
 	//
 	// A park-bound pass (#5412) skips it like the other committed gates: nothing
 	// is committed or pushed, the backend holds the trace without evaluating it,
@@ -3202,6 +3206,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			res.FailureReason = fatal.Error()
 			invokeErr = fatal
 		}
+		applyDiffCoverageNotMeasured(&res, ev)
 	}
 
 	// Binding-assertion gate evidence (#1171). The authoritative gate runs in
@@ -6443,6 +6448,7 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 		refused         bool   // a gate-isolation refusal (ADR-063 / #2134) → category C, no fix re-invoke
 		unavailable     bool   // a host-caused container pre-exec failure (#3448) → category C, no fix re-invoke
 		timedOut        bool   // the runner's own deadline killed the LAST verify (#3383) → category C, no absorb, no fix re-invoke
+		oomKilled       bool   // the runtime attested the LAST verify's gate container was OOM-killed (#5807, ADR-102 A2) → category C, no re-run, no fix re-invoke
 		form            string // the verify form of the deciding (last) verify run: scoped, or full after the (c2) re-verify or a #5693 direct full verify
 		flakeRetried    bool   // once-per-stage testcontainers infra-flake absorb (#972) already spent
 		autoformatted   bool   // once-per-stage gofmt/goimports auto-format absorb (#3316) already spent
@@ -6768,6 +6774,13 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 		// before the disposition / lock / infra / auto-format branches, so it
 		// can spend neither flakeRetried nor a lock re-run. Absorbed only on
 		// an exact "passed" from an executed gate.
+		//
+		// An OOM-killed absorb re-run (gateOOMKilled, #5807) is decided here
+		// too, deliberately NOT by the gateOOMKilled arm below (ADR-102 A2.6):
+		// absorbRerunRefusal refuses it as rerun_not_executed, so the stage
+		// keeps the earlier failed FULL verify's category, output and form.
+		// That re-run happens only at fix-loop exhaustion, so no further fix
+		// spend follows.
 		if absorbing != nil {
 			if outcome == "passed" && disp == gateExecuted {
 				passed = true
@@ -6866,6 +6879,15 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 		// container runtime exited 125/126/127 before the launch marker, so
 		// the command never started. Category C, never the fix agent; the
 		// logged detail names the launch failure.
+		//
+		// gateOOMKilled (#5807, ADR-102 A2) is the fourth break: the RUNTIME
+		// attested that the memory-bounded gate container was OOM-killed, so
+		// the gate EXECUTED but reached no verdict. It breaks BEFORE the lock /
+		// temp-fail re-runs, the #2645 infra absorb, the auto-format absorb,
+		// the flake re-run and the fix re-invoke (A2.2: no in-place re-run,
+		// never the fix agent), whatever exit code the killed command left. Its
+		// stamped verify_run (no_verdict=oom_killed) stays the LAST verify_run
+		// in res.Events, so composeGateEvidence supersedes every earlier run.
 		switch disp {
 		case gateRefused:
 			refused = true
@@ -6880,8 +6902,11 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 		case gateTimedOut:
 			timedOut = true
 			res.Events = append(res.Events, logVerifyGateTimedOut(logSink, *cfg, iter+1, form, timeout))
+		case gateOOMKilled:
+			oomKilled = true
+			res.Events = append(res.Events, logVerifyGateOOMKilled(logSink, *cfg, iter+1, form))
 		}
-		if refused || unavailable || timedOut {
+		if refused || unavailable || timedOut || oomKilled {
 			break
 		}
 
@@ -7258,6 +7283,9 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 	case timedOut:
 		summary["outcome"] = "failed"
 		summary["detail"] = gateTimedOutReason(ctx, cfg.verifyCmd, form, timeout, attempts)
+	case oomKilled:
+		summary["outcome"] = "failed"
+		summary["detail"] = gateOOMKilledReason(cfg.verifyCmd, form)
 	case lockContended:
 		summary["outcome"] = "failed"
 		summary["detail"] = lockState.reason(cfg.verifyCmd, attempts, timeout)
@@ -7371,6 +7399,18 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 		return reinvoked, "", nil
 	}
 
+	if oomKilled {
+		// No verdict (#5807, ADR-102 A2): the runtime attested the gate
+		// container was OOM-killed under FISHHAWK_GATE_MEMORY. Category C,
+		// retryable in place after the bound is raised or unset; the reason
+		// leads with verifyGateOOMKilledLead and the output already ends with
+		// the runner-authored OOM trailer.
+		res.OK = false
+		res.FailureCategory = "C"
+		res.FailureReason = gateOOMKilledReason(cfg.verifyCmd, form) + "\n" + lastOutput
+		return reinvoked, "", nil
+	}
+
 	if lockContended {
 		// Never judged (#3948): the verify lock stayed contended through every
 		// admitted re-run. Category C, retryable in place, with a lead naming
@@ -7402,7 +7442,7 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 	// HOST OVERLOADED (#3663): the deciding verify FAILED and the host was far
 	// above its core count when it ran, so this is infrastructure, not an
 	// artifact defect — category C, retryable in place. Evaluated AFTER
-	// refused / unavailable / timedOut / lockContended / tempFailed / gateSkipped (each names a more specific cause) and
+	// refused / unavailable / timedOut / oomKilled / lockContended / tempFailed / gateSkipped (each names a more specific cause) and
 	// BEFORE the category-A arm. The `!passed` conjunct IS the outcome=="failed"
 	// precondition: every non-failure exit path above has already returned, so
 	// reaching here with !passed means the deciding verify was red. A passing
@@ -7488,6 +7528,12 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 //     C) with a verifyLockContendedLead lead. An exit-75 temporary failure
 //     (gateTempFail, #4022) is re-run up to verifyTempFailMaxReruns times the
 //     same way and then wraps ErrVerifyInfraFailure + errVerifyTempFail.
+//   - A verify whose memory-bounded gate container the RUNTIME attested was
+//     OOM-killed (#5807, ADR-102 A2, gateOOMKilled — read from the LAST
+//     run's disposition, whatever exit code the killed command left) returns
+//     a gateOOMKilledError: it begins with verifyGateOOMKilledLead and wraps
+//     gitops.ErrVerifyInfraFailure + errVerifyGateOOMKilled (category C),
+//     never ErrCommittedTestsFailed; the absorb is SKIPPED (A2.2).
 //   - A gate that never ran the command (outcome "skipped", #3983) is re-run
 //     once for a gate-infrastructure cause and then wraps
 //     ErrVerifyInfraFailure + errVerifyGateSkipped (category C) — never the
@@ -7620,12 +7666,20 @@ func runVerifyGateCommitted(ctx context.Context, cfg config, logSink io.Writer) 
 	// is a no-verdict fragment, and a re-run would cost another full
 	// executor.verify.timeout. It is logged here so the trace carries the
 	// verify_gate_timed_out event beside the verify_run it describes.
+	// An OOM-attested gate (#5807, ADR-102 A2, gateOOMKilled) is re-derived
+	// beside timedOut after EVERY execution below and never enters the absorb
+	// either (A2.2: no in-place re-run): the runtime attested the container
+	// was killed, so the output is a no-verdict fragment.
 	refused := outcome == "failed" && disp == gateRefused
 	unavailable := outcome == "failed" && disp.hostUnavailable()
 	timedOut := outcome == "failed" && disp == gateTimedOut
+	oomKilled := outcome == "failed" && disp == gateOOMKilled
 	verifyAttempts := 1
 	if timedOut {
 		events = append(events, logVerifyGateTimedOut(logSink, cfg, verifyAttempts, gateForm(), timeout))
+	}
+	if oomKilled {
+		events = append(events, logVerifyGateOOMKilled(logSink, cfg, verifyAttempts, gateForm()))
 	}
 	// Verify-lock contention (#3948) and temporary failure (#4022), both read
 	// from the exit-code disposition: exit 73 (gateLockRefused) and exit 75
@@ -7664,11 +7718,15 @@ func runVerifyGateCommitted(ctx context.Context, cfg config, logSink io.Writer) 
 		refused = outcome == "failed" && disp == gateRefused
 		unavailable = outcome == "failed" && disp.hostUnavailable()
 		timedOut = outcome == "failed" && disp == gateTimedOut
+		oomKilled = outcome == "failed" && disp == gateOOMKilled
 		if timedOut {
 			events = append(events, logVerifyGateTimedOut(logSink, cfg, verifyAttempts, gateForm(), timeout))
 		}
+		if oomKilled {
+			events = append(events, logVerifyGateOOMKilled(logSink, cfg, verifyAttempts, gateForm()))
+		}
 	}
-	if !lockContended && !tempFailed && !refused && !unavailable && !timedOut && outcome == "failed" && isVerifyInfraFailure(out) {
+	if !lockContended && !tempFailed && !refused && !unavailable && !timedOut && !oomKilled && outcome == "failed" && isVerifyInfraFailure(out) {
 		const detail = "diff-independent infrastructure-failure signature in verify output (see isVerifyInfraFailure); re-running verify once"
 		_, _ = fmt.Fprintf(logSink,
 			`{"event":"verify_infra_flake_retry","run_id":%q,"stage_id":%q,"iteration":%d,"detail":%q}`+"\n",
@@ -7692,8 +7750,12 @@ func runVerifyGateCommitted(ctx context.Context, cfg config, logSink io.Writer) 
 		unavailable = outcome == "failed" && disp.hostUnavailable()
 		verifyAttempts++
 		timedOut = outcome == "failed" && disp == gateTimedOut
+		oomKilled = outcome == "failed" && disp == gateOOMKilled
 		if timedOut {
 			events = append(events, logVerifyGateTimedOut(logSink, cfg, verifyAttempts, gateForm(), timeout))
+		}
+		if oomKilled {
+			events = append(events, logVerifyGateOOMKilled(logSink, cfg, verifyAttempts, gateForm()))
 		}
 	}
 	// A gate that never ran the command (outcome "skipped", #3983) is re-run
@@ -7710,8 +7772,12 @@ func runVerifyGateCommitted(ctx context.Context, cfg config, logSink io.Writer) 
 		refused = outcome == "failed" && disp == gateRefused
 		unavailable = outcome == "failed" && disp.hostUnavailable()
 		timedOut = outcome == "failed" && disp == gateTimedOut
+		oomKilled = outcome == "failed" && disp == gateOOMKilled
 		if timedOut {
 			events = append(events, logVerifyGateTimedOut(logSink, cfg, verifyAttempts, gateForm(), timeout))
+		}
+		if oomKilled {
+			events = append(events, logVerifyGateOOMKilled(logSink, cfg, verifyAttempts, gateForm()))
 		}
 	}
 
@@ -7772,6 +7838,18 @@ func runVerifyGateCommitted(ctx context.Context, cfg config, logSink io.Writer) 
 			// already ends with the trailer.
 			return events, "", fmt.Errorf("%w: %w: %s\n%s",
 				gitops.ErrVerifyInfraFailure, errVerifyGateTimedOut, gateTimedOutReason(ctx, cfg.verifyCmd, gateForm(), timeout, verifyAttempts), out)
+		}
+		if oomKilled {
+			// Category C (retryable in place once FISHHAWK_GATE_MEMORY is
+			// raised or unset): the runtime attested the gate container was
+			// OOM-killed (#5807, ADR-102 A2), so no verdict was reached.
+			// Never ErrCommittedTestsFailed. The error text BEGINS with
+			// verifyGateOOMKilledLead (run() appends to it) and resolves
+			// ErrVerifyInfraFailure + errVerifyGateOOMKilled through
+			// errors.Is; the output already ends with the OOM trailer. Ahead
+			// of the lock / temp-fail / infra / host-overload arms because it
+			// names the more specific, runtime-attested cause.
+			return events, "", newGateOOMKilledError(gateOOMKilledReason(cfg.verifyCmd, gateForm()), out)
 		}
 		if disp == gateLockRefused {
 			// Category C (retryable in place): the verify command kept exiting
@@ -8444,7 +8522,8 @@ func runVerifyCommittedTreeEnv(ctx context.Context, verifyCmd, repoDir, headSHA 
 //
 // Callers: the committed-tree verify gate (above, and through it the
 // verify-fix loop and the #960 strict re-verify) and the diff-coverage
-// measurement (#1888). Do NOT add a second exec path for a new
+// measurement (#1888), both through the Disposed twin (the coverage
+// measurement since #5807, to read gateOOMKilled). Do NOT add a second exec path for a new
 // spec-supplied command — route it through here so containment cannot
 // diverge, and do NOT widen the gate-env allow-list to make a particular
 // tool work; that is a separate, explicit decision.
@@ -8825,10 +8904,20 @@ func measureDiffCoverage(ctx context.Context, ev diffCoverageEvidence, dc *uploa
 
 	// (c) Run the customer command through the SHARED bounded-exec path:
 	// timeout, process-group kill, default-deny gate env. No second exec
-	// path, no widened allow-list.
-	output, exitCode := runBoundedGateCommand(ctx, dc.Command, wt,
+	// path, no widened allow-list. The Disposed form (#5807) carries the
+	// out-of-band disposition: a coverage command whose memory-bounded gate
+	// container the RUNTIME attested was OOM-killed (gateOOMKilled, ADR-102
+	// A2) is not_measured — never `failed`, decided from the attestation and
+	// never from the output — and returns before any report read. Every
+	// other disposition keeps the exit-code reading below byte-unchanged.
+	output, exitCode, disp := runBoundedGateCommandDisposed(ctx, dc.Command, wt,
 		filepath.Join(parent, "golangci-lint-cache"), diffCoverageTimeout)
 	ev.ExitCode = exitCode
+	if disp == gateOOMKilled {
+		ev.Outcome = diffCoverageNotMeasuredOutcome
+		ev.Reason = diffCoverageOOMKilledReason(dc.Command)
+		return ev
+	}
 	if exitCode != 0 {
 		tail, _ := boundEvidenceTail(redactEvidenceText(output))
 		ev.Reason = fmt.Sprintf("coverage command %q exited %d in the throwaway checkout: %s",
@@ -8922,6 +9011,30 @@ func boundStrings(in []string, max int) []string {
 		return in
 	}
 	return in[:max]
+}
+
+// applyDiffCoverageNotMeasured fails the stage category C when the
+// diff-coverage event's outcome is not_measured (#5807, ADR-102 A2: the
+// coverage command's gate container was OOM-killed, so nothing was measured)
+// — but ONLY while res.OK is still true. A stage that already failed (category
+// A from the fix loop, B from the fatal undo arm or an earlier gate, or C)
+// keeps its category and reason byte-unchanged: the not_measured evidence is
+// still recorded on the bundle, and the earlier, more specific verdict stands.
+// A measured or failed outcome (or an undecodable payload) changes nothing.
+func applyDiffCoverageNotMeasured(res *agent.Result, ev agent.Event) {
+	if !res.OK {
+		return
+	}
+	var p diffCoverageEvidence
+	if json.Unmarshal(ev.Payload, &p) != nil || p.Outcome != diffCoverageNotMeasuredOutcome {
+		return
+	}
+	res.OK = false
+	res.FailureCategory = "C"
+	// Rendered from the runner's own vocabulary (the command and the trusted
+	// FISHHAWK_GATE_MEMORY bound), never from the event's Reason text: it
+	// begins `verify gate OOM-killed: diff-coverage command "<cmd>"`.
+	res.FailureReason = diffCoverageOOMKilledReason(p.Command)
 }
 
 // diffCoverageEvent wraps the measurement in its trace event.
@@ -11902,7 +12015,9 @@ func openPRAndShipArtifact(ctx context.Context, cfg config, logSink io.Writer, c
 		// runner's own deadline killing the re-verify before a verdict;
 		// gateLockRefused / gateTempFail (exit 73 / 75, #4022); gateLaunchFailed
 		// (#5408, ADR-102 A1), a container runtime 125/126/127 before the
-		// launch marker, category C; and gateExecuted, which the
+		// launch marker, category C; gateOOMKilled (#5807, ADR-102 A2), a
+		// runtime-attested OOM kill of the gate container, category C; and
+		// gateExecuted, which the
 		// gate-infrastructure "skipped" arm requires (#3948). Every other
 		// failure keeps this site's isReverifyInfraFailure classification
 		// unchanged (out_of_scope for #3448).
@@ -11953,6 +12068,13 @@ func openPRAndShipArtifact(ctx context.Context, cfg config, logSink io.Writer, c
 		if timedOut {
 			logVerifyGateTimedOut(logSink, cfg, reverifyRuns, verifyFormFull, reverifyTimeout)
 		}
+		// An OOM-attested re-verify (#5807, ADR-102 A2, gateOOMKilled) is
+		// re-derived beside timedOut after every execution and SKIPS the
+		// absorb (A2.2: no in-place re-run).
+		oomKilled := outcome == "failed" && disp == gateOOMKilled
+		if oomKilled {
+			logVerifyGateOOMKilled(logSink, cfg, reverifyRuns, verifyFormFull)
+		}
 		// Verify-lock contention (#3948) and temporary failure (#4022), both
 		// read from the exit-code disposition (exit 73 gateLockRefused, exit
 		// 75 gateTempFail), BEFORE the #2645 absorb so neither spends the
@@ -11987,6 +12109,10 @@ func openPRAndShipArtifact(ctx context.Context, cfg config, logSink io.Writer, c
 			if timedOut {
 				logVerifyGateTimedOut(logSink, cfg, reverifyRuns, verifyFormFull, reverifyTimeout)
 			}
+			oomKilled = outcome == "failed" && disp == gateOOMKilled
+			if oomKilled {
+				logVerifyGateOOMKilled(logSink, cfg, reverifyRuns, verifyFormFull)
+			}
 		}
 		// A "skipped" re-verify never ran the command. The absorb re-runs it
 		// ONCE only for a gate-infrastructure cause (the throwaway checkout
@@ -11995,7 +12121,7 @@ func openPRAndShipArtifact(ctx context.Context, cfg config, logSink io.Writer, c
 		// context keeps its pre-#3948 classification without spending the
 		// absorb.
 		_, skipInfra := reverifySkipGateInfraDetail(ctx, ev, disp)
-		if !lockContended && !tempFailed && (skipInfra || (outcome != "passed" && !timedOut && isReverifyInfraFailure(out, signalRuleOK))) {
+		if !lockContended && !tempFailed && (skipInfra || (outcome != "passed" && !timedOut && !oomKilled && isReverifyInfraFailure(out, signalRuleOK))) {
 			detail := "infrastructure-failure signature in the pre-push strict re-verify output; re-running the re-verify once against the same committed head"
 			if skipInfra {
 				detail = "the pre-push strict re-verify did not run (outcome skipped: the gate could not materialize its throwaway checkout); re-running the re-verify once against the same committed head"
@@ -12011,6 +12137,10 @@ func openPRAndShipArtifact(ctx context.Context, cfg config, logSink io.Writer, c
 			timedOut = outcome != "passed" && disp == gateTimedOut
 			if timedOut {
 				logVerifyGateTimedOut(logSink, cfg, reverifyRuns, verifyFormFull, reverifyTimeout)
+			}
+			oomKilled = outcome == "failed" && disp == gateOOMKilled
+			if oomKilled {
+				logVerifyGateOOMKilled(logSink, cfg, reverifyRuns, verifyFormFull)
 			}
 		}
 		if outcome != "passed" {
@@ -12030,6 +12160,17 @@ func openPRAndShipArtifact(ctx context.Context, cfg config, logSink io.Writer, c
 			if timedOut {
 				return fmt.Errorf("%w: %s; %s\n%s", gitops.ErrVerifyInfraFailure,
 					gateTimedOutReason(ctx, cfg.verifyCmd, verifyFormFull, reverifyTimeout, 1), accounting, out)
+			}
+			// A re-verify whose gate container the runtime attested was
+			// OOM-killed (#5807, ADR-102 A2) reached NO verdict: category C
+			// via pushFailureCategory (ErrVerifyInfraFailure +
+			// errVerifyGateOOMKilled), never ErrPushedTreeNotVerified. The
+			// error BEGINS with verifyGateOOMKilledLead. This re-verify runs
+			// after the trace upload, so the stage-row category comes from
+			// the runner's pull_request_failed report. Origin is still
+			// touched only on an explicit passed outcome.
+			if oomKilled {
+				return newGateOOMKilledError(gateOOMKilledReason(cfg.verifyCmd, verifyFormFull), accounting+"\n"+out)
 			}
 			// A re-verify that kept exiting 73 (the verify lock stayed
 			// contended) or 75 (a temporary infrastructure failure) was never
