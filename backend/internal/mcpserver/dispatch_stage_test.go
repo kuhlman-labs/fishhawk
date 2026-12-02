@@ -3135,7 +3135,7 @@ func TestDispatchStage_Description_HostCapacity(t *testing.T) {
 	for _, want := range []string{
 		"every host-dispatched plan, implement, acceptance and verify pass holds one slot of host:<host>:capacity",
 		"The server governs the capacity (ADR-094 A5): this process's FISHHAWK_HOST_CAPACITY is sent but ignored for admission; the host dispatcher's fresh heartbeat declaration governs, else fishhawkd's --default-host-capacity, else 3",
-		"a dispatcher-declared host_implement_limit caps it, never raising it",
+		"a dispatcher-declared host_implement_limit, else fishhawkd's --default-host-implement-limit, caps it, never raising it",
 		"so do agent review stages and any other agent-executed host-dispatched stage",
 		"ADR-094 D6 (#4242)",
 		"An implement also holds local-implement:<host>",

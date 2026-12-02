@@ -402,13 +402,18 @@ checkout `.env` `FISHHAWK_HOST_CAPACITY` is the one place to set it:
 `FISHHAWKD_DEFAULT_HOST_CAPACITY`, and `fishhawk-mcp-shim` sources it into a
 session's stdio `fishhawk-mcp` when the registration's env lacks it (#5592,
 `backend/cmd/fishhawk-mcp-shim/README.md`), so the request value matches and
-no warning appears. A fresh declared
-`host_implement_limit` caps `local-implement:<host>` at min(spec value,
-declared) and never raises it. Nothing is stored here beyond each row's
+no warning appears. The host value for
+`local-implement:<host>` is a fresh declared `host_implement_limit`, else
+fishhawkd's `--default-host-implement-limit` /
+`FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT` (ADR-154 D2, #5744), else none; the
+group is capped at min(spec value, host value) and never raised. The value is
+read current at every marker request, a queued waiter's re-POST included.
+Nothing is stored here beyond each row's
 `slot_limit`. As for every group, the admitting stage's limit governs its own
 decision (ADR-087), so a holder admitted under an earlier value keeps holding
 when the value changes. A heartbeat read error falls through to rung (b) and
-drops a declared implement ceiling while the read fails. The declaration is
+drops a declared implement ceiling while the read fails: the implement host
+value then falls to fishhawkd's implement default, else the spec value. The declaration is
 client-supplied by a `host-dispatcher/<label>` token, for its own label and
 account only, and the host label is client-supplied (ADR-094 Q1): both are
 advisory against a hostile caller, not a security boundary.
@@ -419,12 +424,13 @@ bare shorthand `{limit: N}` raises it, so that form is the only way to run N
 implements on a host. The named shorthand `{group: X, limit: N}` holds
 `spec:<owner/repo>:X` at N and `local-implement:<host>` at `DefaultLimit` 1,
 and no spec form raises the implement limit while naming a group: there is no
-in-spec remedy. A fresh `host_implement_limit` is a ceiling, min(spec value,
-declared), never a raise (ADR-094 A5 item 5), so a stage that names a group
-still cannot run N implements. N is also bounded by the host's governing
-capacity on `host:<host>:capacity` (rungs (a) to (c) above: a fresh
-declaration, else fishhawkd's default, else 3) and by any fresh
-`host_implement_limit` ceiling; for example, `{limit: 5}` on a default host
+in-spec remedy. The host value (a fresh `host_implement_limit`, else
+fishhawkd's `--default-host-implement-limit`) is a ceiling, min(spec value,
+host value), never a raise (ADR-094 A5 item 5, ADR-154 D2), so a stage that
+names a group still cannot run N implements. N is also bounded by the host's
+governing capacity on `host:<host>:capacity` (rungs (a) to (c) above: a fresh
+declaration, else fishhawkd's default, else 3) and by that implement host
+value; for example, `{limit: 5}` on a default host
 runs at most 3. The Captain left the gap open and documented (2026-11-27,
 option (c), #5623).
 

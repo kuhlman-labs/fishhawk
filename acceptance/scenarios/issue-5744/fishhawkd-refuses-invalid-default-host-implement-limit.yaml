@@ -1,0 +1,14 @@
+id: scenario:issue-5744/fishhawkd-refuses-invalid-default-host-implement-limit
+statement: fishhawkd serve started with --default-host-implement-limit 0, or with FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT set to 65 or to a non-integer such as abc, exits 1 and logs an ERROR 'invalid --default-host-implement-limit' naming --default-host-implement-limit, FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT, the offending value and 1..64. No database-open or later start-up record appears before that ERROR. The INFO records from the --default-host-capacity and --default-host-group-limit blocks are expected before it.
+verify_hint: 'CLI surface (posture B, as scenario issue-5614/fishhawkd-refuses-invalid-default-host-capacity): build fishhawkd from the checkout, run `env -i PATH=$PATH HOME=<tmp> fishhawkd serve --addr 127.0.0.1:0 --default-host-implement-limit 0` and the env-var cases 65 and abc with no database configured; observe exit code 1 and the ''invalid --default-host-implement-limit'' ERROR record on stderr naming the flag, the variable, the value and 1..64, with nothing logged before it.'
+steps: 'Posture B (the verify_hint names this CLI check; the running preview cannot be restarted). Built fishhawkd from the sanctioned checkout (cd backend && go build ./cmd/fishhawkd; sha256 dfa7387a...). With no database, ran env -i PATH=/usr/bin:/bin HOME=<tmp> fishhawkd serve --addr 127.0.0.1:0 with: --default-host-implement-limit 0; FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT=65; FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT=abc; and --default-host-implement-limit 65. Recorded the exit code and stderr.'
+assertions:
+    expected: exit 1; ERROR naming flag, env var, value, 1..64; only the capacity/group-limit INFO before it
+    observed_at_record: 'All four exited 1. stderr: two INFO records (default host capacity unset, ADR-094 A5; default host group limits unset, ADR-094 A6), then ERROR msg ''invalid --default-host-implement-limit'' with error ''--default-host-implement-limit / FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT must be an integer in 1..64; got "0"'' (or "65" or "abc"). No database or later start-up record appeared.'
+    repro_handle: env -i PATH=$PATH fishhawkd serve --addr 127.0.0.1:0 --default-host-implement-limit 0; echo $?
+origin:
+    issue: 5744
+    pr: 5887
+    run_id: c3ea40dc-17da-46ed-b115-d74f066c6a19
+    head_sha: 69773a802a93f83787f08e34ccdfb648ebff2e8e
+    recorded_at: 2026-12-02T04:46:49Z
