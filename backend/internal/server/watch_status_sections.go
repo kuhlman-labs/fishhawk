@@ -54,15 +54,79 @@ const (
 	watchSourceCampaignAccount          = "campaign_account"
 	watchSourceCampaignItemAwaiting     = "campaign_item_awaiting"
 	watchSourceRepositoryVisibility     = "repository_visibility"
+	// The withheld sources (#5845): listed, always and only, on a watch
+	// seat's read with reason withheld (watchWithheld).
+	watchSourceHostDispatchers       = "host_dispatchers"
+	watchSourceAwaitingHostCounts    = "awaiting_host_dispatcher_counts"
+	watchSourceConcurrencyHostGroups = "concurrency_host_groups"
 )
 
-// `unavailable` reasons.
+// `unavailable` reasons. withheld (#5845) names account- or host-wide state a
+// watch seat may not see: it spans repositories, and a seat sees only its
+// own. A withheld section reads as unknown, never as healthy or empty.
 const (
 	watchReasonNotImplemented = "not_implemented"
 	watchReasonReadFailed     = "read_failed"
 	watchReasonUnconfigured   = "unconfigured"
 	watchReasonNotDerived     = "not_derived"
+	watchReasonWithheld       = "withheld"
 )
+
+// The withheld entries' server-constant details.
+const (
+	watchWithheldHostDispatchersDetail = "host_dispatchers describes the account's host dispatchers across every repository; a watch seat sees only its own repository, so it is withheld (read it as unknown, never healthy)"
+	watchWithheldAwaitingDetail        = "an item's awaiting.host_dispatcher daily_cap, spawns_today, last_heartbeat_at and budget_source describe the account's host dispatcher across repositories and are withheld from a watch seat; state, host, the refusal fields, tick_failure_code and cap_resets_at stay. A capped item's next_step may still name the withheld daily_cap"
+	watchWithheldConcurrencyDetail     = "limit, position and other_holders of a host-scoped concurrency group (host:*, local-implement:*, local-verify:*) count work across repositories and are withheld from a watch seat: they read 0 (unknown); its own holders and its stage's queued or holding status stay"
+	watchWithheldAdmissionHoldDetail   = "the deployment's host admission hold spans repositories and is withheld from a watch seat (read it as unknown)"
+	watchWithheldCrossingsDetail       = "the account's ops-monitor threshold crossings span repositories and are withheld from a watch seat (read them as unknown)"
+)
+
+// watchWithheld is the unavailable entry for a source withheld from a watch
+// seat.
+func watchWithheld(source, detail string) watchUnavailable {
+	return watchUnavailable{Source: source, Reason: watchReasonWithheld, Detail: detail}
+}
+
+// watchHostScopedGroup reports whether a concurrency group counts work across
+// repositories: a host-scoped key (host:<host>:capacity and every other
+// host:<host>:* group) or a local-implement:/local-verify: group.
+func watchHostScopedGroup(group, scope string) bool {
+	return scope == string(concurrency.ScopeHost) || strings.HasPrefix(group, "host:") ||
+		strings.HasPrefix(group, concurrency.DefaultGroupPrefix) || strings.HasPrefix(group, concurrency.VerifyGroupPrefix)
+}
+
+// watchWithholdHostGroupCounts zeroes, for a watch seat, the cross-repository
+// counts of every host-scoped group in b: limit, position and other_holders,
+// on the binding group's top-level fields and on each groups[] entry. The
+// local holders and the stage's status stay. Nil-safe.
+func watchWithholdHostGroupCounts(b *watchStageConcurrency) {
+	if b == nil {
+		return
+	}
+	if watchHostScopedGroup(b.Group, "") {
+		b.Limit, b.Position, b.OtherHolders = 0, 0, 0
+	}
+	for i := range b.Groups {
+		if g := &b.Groups[i]; watchHostScopedGroup(g.Group, g.Scope) {
+			g.Limit, g.Position, g.OtherHolders = 0, 0, 0
+		}
+	}
+}
+
+// watchWithholdAwaitingHostCounts drops, for a watch seat, the
+// account-scoped fields of an item's awaiting.host_dispatcher: daily_cap,
+// spawns_today, last_heartbeat_at and budget_source (each omitted when zero).
+// state, host, refusal_code, refusal_detail, refusal_first_at,
+// tick_failure_code and cap_resets_at stay: they are why this repository's
+// own work is blocked. Nil-safe.
+func watchWithholdAwaitingHostCounts(a *campaignItemAwaitingPayload) {
+	if a == nil || a.HostDispatcher == nil {
+		return
+	}
+	obs := *a.HostDispatcher
+	obs.DailyCap, obs.SpawnsToday, obs.LastHeartbeatAt, obs.BudgetSource = 0, 0, time.Time{}, ""
+	a.HostDispatcher = &obs
+}
 
 // errWatchSourceUnconfigured marks an unwired input (a nil store) when it is
 // handed to a builder as an error, so the builder names it unconfigured

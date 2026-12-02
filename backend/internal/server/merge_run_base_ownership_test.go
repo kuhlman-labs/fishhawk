@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -36,6 +37,43 @@ type baseOwnReleaseFailStore struct{ *mergequeue.PostgresStore }
 
 func (baseOwnReleaseFailStore) ReleaseMergeDispatch(context.Context, mergequeue.DispatchClaim) error {
 	return errors.New("injected release failure")
+}
+
+// baseOwnParkStore parks every pump admission until release is closed or the
+// admission's context ends (#5877). Every pump starts with AdmitNext and the
+// merge_run handler never calls it synchronously, so parking it holds back only
+// the enqueue's detached pump: a test reads the queued state while that pump is
+// provably parked, then opens the park and drains the pump with
+// bgMergeQueuePump.Wait before asserting where the line ended.
+type baseOwnParkStore struct {
+	*mergequeue.PostgresStore
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *baseOwnParkStore) AdmitNext(ctx context.Context, base mergequeue.Base) (mergequeue.Admission, error) {
+	select {
+	case <-s.release:
+	case <-ctx.Done():
+	}
+	return s.PostgresStore.AdmitNext(ctx, base)
+}
+
+// open releases the park; safe to call more than once.
+func (s *baseOwnParkStore) open() { s.once.Do(func() { close(s.release) }) }
+
+// baseOwnPark installs a parking store as the server's merge queue. The
+// registered cleanup opens the park and drains the pump, so a failed assertion
+// never leaves a parked pump running into teardown.
+func (w *mqmWorld) baseOwnPark() *baseOwnParkStore {
+	w.t.Helper()
+	park := &baseOwnParkStore{PostgresStore: w.store, release: make(chan struct{})}
+	w.srv.cfg.MergeQueue = park
+	w.t.Cleanup(func() {
+		park.open()
+		w.srv.bgMergeQueuePump.Wait()
+	})
+	return park
 }
 
 // withBaseOwnAuditReader is an operator that may also read cross-run detail.
@@ -81,11 +119,17 @@ func (w *mqmWorld) baseOwnRequireNothingMerged(m *mqeMerger, r *mcqRun) {
 // (202 base_owned) anchored at the gate head; only merge_queue_entered is
 // recorded and the forge is never called. CF: inlineBasePreCheck's owned
 // branch disabled (Owned treated false) → the inline merger is called, RED.
+//
+// #5877: the enqueue pumps the base on a detached goroutine that merges the
+// holder B and then A on its own clock, so the queued-state reads run while
+// baseOwnParkStore parks that pump's admission. Once released and drained the
+// line resolved through the queue in order, B then A, never inline.
 func TestBaseOwnMergeRun_LevelRunEnqueuesBehindLiveEntry(t *testing.T) {
 	w, m := newMQEWorld(t)
 	b := w.verified("b", "hb")
 	w.intentEntry(b, "hb", mergequeue.PhaseVerifying)
 	a := w.verified("a", "ha")
+	park := w.baseOwnPark()
 
 	resp := w.mergeRun(a)
 	if resp.Code != http.StatusAccepted {
@@ -108,10 +152,16 @@ func TestBaseOwnMergeRun_LevelRunEnqueuesBehindLiveEntry(t *testing.T) {
 	if e := w.active(a); e.State != mergequeue.StateHeld || e.MergeIntentAt == nil || e.AnchoredHeadSHA != "ha" {
 		t.Fatalf("entry = %s intent %v anchor %s, want held with intent at ha", e.State, e.MergeIntentAt, e.AnchoredHeadSHA)
 	}
+	park.open()
+	w.srv.bgMergeQueuePump.Wait()
+	if got := fmt.Sprint(w.merger.calls()); got != "[hb ha]" || m.inlineCalls() != 0 {
+		t.Fatalf("queue merges = %s inline %d, want [hb ha] (B then A through the queue) and no inline merge", got, m.inlineCalls())
+	}
 }
 
 // T4b: behind another run's HELD entry (no live holder) the level run is
-// queued too.
+// queued too. #5877: asserted while baseOwnParkStore parks the enqueue's
+// detached pump, then released and drained to the end state (see T4a).
 func TestBaseOwnMergeRun_HeldEnqueues(t *testing.T) {
 	w, m := newMQEWorld(t)
 	b := w.verified("b", "hb")
@@ -121,11 +171,17 @@ func TestBaseOwnMergeRun_HeldEnqueues(t *testing.T) {
 		t.Fatalf("unadmit: %v", err)
 	}
 	a := w.verified("a", "ha")
+	park := w.baseOwnPark()
 	resp := w.mergeRun(a)
 	if resp.Code != http.StatusAccepted || baseOwnBody(t, resp)["base_owned"] != true {
 		t.Fatalf("merge = %d %s, want 202 base_owned", resp.Code, resp.Body.String())
 	}
 	w.baseOwnRequireNothingMerged(m, a)
+	park.open()
+	w.srv.bgMergeQueuePump.Wait()
+	if got := fmt.Sprint(w.merger.calls()); got != "[hb ha]" || m.inlineCalls() != 0 {
+		t.Fatalf("queue merges = %s inline %d, want [hb ha] (B then A through the queue) and no inline merge", got, m.inlineCalls())
+	}
 }
 
 // T4b yielded half (1877ee17): behind another run's held entry that is
@@ -182,14 +238,22 @@ func TestBaseOwnMergeRun_FreeBaseMergesInline(t *testing.T) {
 }
 
 // T4d: another run's occupancy with no entry owns the base: the level run is
-// queued and its entry waits until the occupancy ends. CF: the pre-check's
-// occupancy leg skipped (Owned ignores OtherOccupancies) → merges inline, RED.
+// queued and its entry waits until the occupancy ends, then the queue admits
+// and merges it. CF: the pre-check's occupancy leg skipped (Owned ignores
+// OtherOccupancies) → merges inline, RED. CF: the ender's detached pump in
+// endMergeBaseOccupancy removed → A stays held after the drain, RED.
+//
+// #5877: admit and merge-on-pass share one pump, so an admitted entry ends
+// merged, not live. Both pumps (the enqueue's and the ender's) are detached;
+// the test drains them with bgMergeQueuePump.Wait and asserts the end state
+// instead of racing them with a synchronous pump.
 func TestBaseOwnMergeRun_OccupancyOnlyEnqueues(t *testing.T) {
 	w, m := newMQEWorld(t)
 	c := w.verified("c", "hc")
 	w.baseOwnClaimInline(c, "hc")
 	a := w.verified("a", "ha")
 	resp := w.mergeRun(a)
+	w.srv.bgMergeQueuePump.Wait()
 	if resp.Code != http.StatusAccepted || baseOwnBody(t, resp)["base_owned"] != true {
 		t.Fatalf("merge = %d %s, want 202 base_owned", resp.Code, resp.Body.String())
 	}
@@ -202,9 +266,10 @@ func TestBaseOwnMergeRun_OccupancyOnlyEnqueues(t *testing.T) {
 		t.Fatalf("entry = %s while c occupies the base, want held", e.State)
 	}
 	w.srv.endMergeBaseOccupancy(context.Background(), c.id, mergequeue.EndReasonPRMerged, mergeBaseEndSourceWebhook, false)
-	w.pumpBase(a)
-	if e := w.active(a); e.State != mergequeue.StateLive {
-		t.Fatalf("entry = %s after the occupancy ended, want live", e.State)
+	w.srv.bgMergeQueuePump.Wait()
+	if e := w.storeEntry(a); e.State != mergequeue.StateMerged || fmt.Sprint(w.merger.calls()) != "[ha]" || m.inlineCalls() != 0 {
+		t.Fatalf("A = %s pinned %v inline %d after the occupancy ended, want admitted and merged by the queue",
+			e.State, w.merger.calls(), m.inlineCalls())
 	}
 }
 
@@ -398,7 +463,9 @@ func TestBaseOwnMergeRun_ResumableRefusalReleasesClaim(t *testing.T) {
 
 // T4m: an uncertain inline dispatch keeps the base occupied: B's entry is not
 // admitted until the claim is reconciled and the occupancy ends; a later
-// level merge_run of B is queued, not merged.
+// level merge_run of B is queued, not merged. #5877: once the occupancy ends
+// the ender's detached pump admits B and the queue merges it in the same pump,
+// so the test drains the pumps and asserts that end state (see T4d).
 func TestBaseOwnUncertainInline_BlocksAdmission(t *testing.T) {
 	w, m := newMQEWorld(t)
 	a := w.verified("a", "ha")
@@ -408,6 +475,7 @@ func TestBaseOwnUncertainInline_BlocksAdmission(t *testing.T) {
 	}
 	b := w.verified("b", "hb")
 	resp := w.mergeRun(b)
+	w.srv.bgMergeQueuePump.Wait()
 	if resp.Code != http.StatusAccepted || baseOwnBody(t, resp)["base_owned"] != true {
 		t.Fatalf("merge = %d %s, want 202 base_owned", resp.Code, resp.Body.String())
 	}
@@ -417,9 +485,10 @@ func TestBaseOwnUncertainInline_BlocksAdmission(t *testing.T) {
 		t.Fatalf("entry = %s while a's uncertain occupancy stands, want held", e.State)
 	}
 	w.srv.endMergeBaseOccupancy(context.Background(), a.id, mergequeue.EndReasonPRMerged, mergeBaseEndSourceWebhook, false)
-	w.pumpBase(b)
-	if e := w.active(b); e.State != mergequeue.StateLive {
-		t.Fatalf("entry = %s after the occupancy ended, want live", e.State)
+	w.srv.bgMergeQueuePump.Wait()
+	if e := w.storeEntry(b); e.State != mergequeue.StateMerged || fmt.Sprint(w.merger.calls()) != "[hb]" || m.inlineCalls() != 0 {
+		t.Fatalf("B = %s pinned %v inline %d after the occupancy ended, want admitted and merged by the queue",
+			e.State, w.merger.calls(), m.inlineCalls())
 	}
 }
 
@@ -477,11 +546,25 @@ SELECT r.account_id, $1, $2, $3, $4, 'hr', 'c', 0 FROM runs r WHERE r.id = $4`, 
 // reservation on the base (no entry, no occupancy there) owns it: the level
 // run is queued 202 base_owned with the reservation reason, nothing merged.
 // CF: Owned() ignoring OtherReservations → A merges inline, RED.
+//
+// #5877: asserted while baseOwnParkStore parks the enqueue's detached pump,
+// then released and drained so no pump outlives the test. The drained end
+// state is pinned as OBSERVED, not as endorsed: approval condition H1 asked
+// for "A neither admitted nor merged while the reservation stands", but the
+// queue's admission (AdmitNext) consults occupancies, not landing
+// reservations, so on this fixture (the reservation's entry sits on another
+// base) the pump admits A and merge-on-pass merges it through the pinned
+// queue merge (forge calls [ha], inline 0). Pinning it makes a change in
+// either direction visible; a queue that starts honouring the reservation
+// turns this assertion red on purpose, and that change should update it to
+// "held" with no forge call. What this test owns is that merge_run itself
+// never merged A inline.
 func TestBaseOwnMergeRun_ReservationEnqueues(t *testing.T) {
 	w, m := newMQEWorld(t)
 	c := w.verified("c", "hc")
 	w.baseOwnSeedReservation(c)
 	a := w.verified("a", "ha")
+	park := w.baseOwnPark()
 	resp := w.mergeRun(a)
 	body := baseOwnBody(t, resp)
 	if resp.Code != http.StatusAccepted || body["base_owned"] != true {
@@ -491,6 +574,12 @@ func TestBaseOwnMergeRun_ReservationEnqueues(t *testing.T) {
 		t.Fatalf("message = %q, want the reservation reason", msg)
 	}
 	w.baseOwnRequireNothingMerged(m, a)
+	park.open()
+	w.srv.bgMergeQueuePump.Wait()
+	if e := w.storeEntry(a); e.State != mergequeue.StateMerged || fmt.Sprint(w.merger.calls()) != "[ha]" || m.inlineCalls() != 0 {
+		t.Fatalf("A = %s pinned %v inline %d after the pump drained, want merged through the queue ([ha]) and never inline",
+			e.State, w.merger.calls(), m.inlineCalls())
+	}
 }
 
 // T4e (1877ee17, ADR-112 R6 inline leg under the new order): a GitLab run
