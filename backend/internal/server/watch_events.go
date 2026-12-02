@@ -12,6 +12,13 @@ package server
 // (authorizeWatchRead). The read writes nothing: it never appends, reconciles
 // or transitions (TestWatchEvents_WritesNothing).
 //
+// Watch seat (#5845). A watch/<repository> token reads its own repository
+// only, with the watch status read's confinement: every run and campaign an
+// event is bound to needs an exact account match, a referenced run elsewhere
+// is omitted, and the account- and host-wide snapshots (runners, dispatchers
+// and host_thresholds) are omitted and named in `unavailable` with reason
+// withheld.
+//
 // Cursor. `w1.` + base64url(JSON {x, s, r, f}): the feed position (x the
 // xact_id decimal, s the sequence), r the first 8 hex of sha256(repo), and f
 // the snapshot fingerprint at issue time (empty or 16 lowercase hex; any
@@ -400,14 +407,15 @@ type watchEvent struct {
 }
 
 // watchSnapshots is the heartbeat-derived state, never replayed. A pointer
-// section is omitted when its source is unavailable.
+// section is omitted when its source is unavailable. HostThresholds is set on
+// every read except a watch seat's, where it is withheld (#5845).
 type watchSnapshots struct {
 	Delivery                string                         `json:"delivery"`
 	Replayed                bool                           `json:"replayed"`
 	ObservedAt              time.Time                      `json:"observed_at"`
 	Runners                 *[]watchRunnerSnapshot         `json:"runners,omitempty"`
 	Dispatchers             *[]watchDispatcherSnapshot     `json:"dispatchers,omitempty"`
-	HostThresholds          watchHostThresholds            `json:"host_thresholds"`
+	HostThresholds          *watchHostThresholds           `json:"host_thresholds,omitempty"`
 	StrandedStages          *[]watchStrandedStage          `json:"stranded_stages,omitempty"`
 	DispatcherBlockedStages *[]watchDispatcherBlockedStage `json:"dispatcher_blocked_stages,omitempty"`
 	PendingAmendments       *[]watchPendingAmendmentView   `json:"pending_amendments,omitempty"`
@@ -476,10 +484,11 @@ type watchThresholdCrossing struct {
 
 // handleGetWatchEvents implements GET /v0/repos/{owner}/{name}/watch-events.
 func (s *Server) handleGetWatchEvents(w http.ResponseWriter, r *http.Request) {
-	caller, repo, filter, ok := s.authorizeWatchRead(w, r)
+	sc, ok := s.authorizeWatchRead(w, r)
 	if !ok {
 		return
 	}
+	caller, repo := sc.caller, sc.repo
 	if s.cfg.CampaignRepo == nil || s.cfg.RunRepo == nil || s.cfg.AuditFeed == nil {
 		s.writeError(w, r, http.StatusServiceUnavailable, "watch_events_unconfigured",
 			"the watch events read requires configured campaign and run repositories and the repository audit feed", nil)
@@ -526,11 +535,11 @@ func (s *Server) handleGetWatchEvents(w http.ResponseWriter, r *http.Request) {
 
 	now := watchStatusNow()
 	c := &watchComposer{
-		s: s, ctx: r.Context(), caller: caller, repo: repo, filter: filter, now: now,
+		s: s, ctx: r.Context(), caller: caller, repo: repo, filter: sc.filter, seat: sc.seat, now: now,
 		runs: map[uuid.UUID]*run.Run{}, stages: map[uuid.UUID][]*run.Stage{}, local: map[uuid.UUID]bool{},
 		unavSeen: map[watchUnavailable]bool{},
 	}
-	snapshots, snapUnavail := s.watchEventSnapshots(r.Context(), caller, repo, filter, now)
+	snapshots, snapUnavail := s.watchEventSnapshots(r.Context(), sc, now)
 	fp := watchSnapshotFingerprint(snapshots, snapUnavail)
 
 	resp := &watchEventsResponse{Repo: repo, Events: []watchEvent{}, SnapshotFingerprint: fp, Snapshots: snapshots}
@@ -632,7 +641,8 @@ func (c *watchComposer) watchEventFor(fe audit.FeedEntry, campAccts map[uuid.UUI
 		// A run-less campaign row's REPOSITORY scoping is the feed
 		// statement's responsibility alone (its payload campaign_id joined
 		// to campaigns.repo, TestRepositoryFeed_FiltersRepoCategoryAccount);
-		// only the campaign's account is re-checked here.
+		// only the campaign's account is re-checked here (accountVisible:
+		// exact for a watch seat).
 		raw, _ := payload["campaign_id"].(string)
 		id, err := uuid.Parse(raw)
 		if err != nil {
@@ -649,7 +659,7 @@ func (c *watchComposer) watchEventFor(fe audit.FeedEntry, campAccts map[uuid.UUI
 			}
 			campAccts[id] = acct
 		}
-		if !watchRowVisible(c.caller, acct) {
+		if !c.accountVisible(acct) {
 			return watchEvent{}, false, nil
 		}
 	}
@@ -820,12 +830,14 @@ func watchProjectValue(class watchFieldClass, raw any) (any, bool) {
 // watchEventSnapshots builds the snapshots block and the unavailable entries
 // it names: one composeWatchStatus (already contained) for the stuck stages,
 // pending amendments and host dispatchers, plus the host thresholds. A failed
-// composition omits the block and names watch_status_snapshots.
-func (s *Server) watchEventSnapshots(ctx context.Context, caller, repo string, filter *repoFilter, now time.Time) (*watchSnapshots, []watchUnavailable) {
+// composition omits the block and names watch_status_snapshots. For a watch
+// seat the composition already withholds host_dispatchers (so runners and
+// dispatchers are omitted), and the host thresholds are withheld here.
+func (s *Server) watchEventSnapshots(ctx context.Context, sc watchReadScope, now time.Time) (*watchSnapshots, []watchUnavailable) {
 	var unavail []watchUnavailable
-	status, err := s.composeWatchStatus(ctx, caller, repo, filter)
+	status, err := s.composeWatchStatus(ctx, sc)
 	if err != nil {
-		s.cfg.Logger.Warn("watch events: snapshot composition failed", "repo", repo, "error", err.Error())
+		s.cfg.Logger.Warn("watch events: snapshot composition failed", "repo", sc.repo, "error", err.Error())
 		return nil, []watchUnavailable{{Source: watchSourceWatchStatusSnapshots, Reason: watchReasonReadFailed}}
 	}
 	unavail = append(unavail, status.Unavailable...)
@@ -851,9 +863,14 @@ func (s *Server) watchEventSnapshots(ctx context.Context, caller, repo string, f
 		pending := append([]watchPendingAmendmentView{}, *status.PendingAmendments...)
 		snap.PendingAmendments = &pending
 	}
-	var thrUnavail []watchUnavailable
-	snap.HostThresholds, thrUnavail = s.watchHostThresholds(ctx, caller, now)
-	unavail = append(unavail, thrUnavail...)
+	if sc.seat {
+		unavail = append(unavail, watchWithheld(watchSourceHostAdmissionHold, watchWithheldAdmissionHoldDetail),
+			watchWithheld(watchSourceThresholdCrossings, watchWithheldCrossingsDetail))
+	} else {
+		thr, thrUnavail := s.watchHostThresholds(ctx, sc.caller, now)
+		snap.HostThresholds = &thr
+		unavail = append(unavail, thrUnavail...)
+	}
 	return snap, unavail
 }
 
@@ -975,9 +992,11 @@ func watchSnapshotFingerprint(snap *watchSnapshots, unavail []watchUnavailable) 
 				k.Dispatchers = append(k.Dispatchers, d.Host+"="+d.Health)
 			}
 		}
-		k.Held = snap.HostThresholds.AdmissionHold.Held
-		if snap.HostThresholds.LatestCrossing != nil {
-			k.Crossing = snap.HostThresholds.LatestCrossing.Sequence
+		if snap.HostThresholds != nil {
+			k.Held = snap.HostThresholds.AdmissionHold.Held
+			if snap.HostThresholds.LatestCrossing != nil {
+				k.Crossing = snap.HostThresholds.LatestCrossing.Sequence
+			}
 		}
 		if snap.StrandedStages != nil {
 			for _, st := range *snap.StrandedStages {

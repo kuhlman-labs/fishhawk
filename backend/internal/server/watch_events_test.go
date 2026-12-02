@@ -23,6 +23,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/dispatcherheartbeat"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/hostdispatcher"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
 
 // wevFeed is an in-memory repository feed with the horizon semantics: an
@@ -1142,4 +1143,196 @@ func TestWatchEvents_WritesNothing(t *testing.T) {
 	if f.aud.appends != 0 || len(f.aud.entries) != 0 {
 		t.Fatalf("the read appended %d / %d audit rows", f.aud.appends, len(f.aud.entries))
 	}
+}
+
+// getAsSeat calls the watch events handler directly (no REST fence) as id on
+// repo, with seat on the request context when non-nil.
+func (f *wevFixture) getAsSeat(s *Server, id Identity, repo string, seat *watchseat.Seat, cursor, limit string) *httptest.ResponseRecorder {
+	f.t.Helper()
+	owner, name, _ := strings.Cut(repo, "/")
+	q := url.Values{}
+	if cursor != "" {
+		q.Set("cursor", cursor)
+	}
+	if limit != "" {
+		q.Set("limit", limit)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/v0/repos/"+repo+"/watch-events?"+q.Encode(), nil)
+	req.SetPathValue("owner", owner)
+	req.SetPathValue("name", name)
+	req = withIdentity(req, id)
+	if seat != nil {
+		req = req.WithContext(withWatchSeat(req.Context(), seat))
+	}
+	w := httptest.NewRecorder()
+	s.handleGetWatchEvents(w, req)
+	return w
+}
+
+// TestWatchEvents_WatchSeatConfinedToItsRepository (#5845) is the watch
+// status seat test's twin over the events read, on the same world
+// (seedWatchSeatWorld), read with and without a cursor. The operator bearer
+// is the fixture-validity control.
+func TestWatchEvents_WatchSeatConfinedToItsRepository(t *testing.T) {
+	f := newWatchEventsFixture(t)
+	w := seedWatchSeatWorld(f.wstFixture)
+	f.cfg.HostAdmissionHold = &wevHold{held: true, reason: "b-pressure"}
+	acctA := uuid.MustParse(wstAcctA)
+	f.aud2.alerts = []*audit.Entry{{ID: uuid.New(), Category: watchCategoryOpsMonitorAlert, Sequence: 9, AccountID: &acctA,
+		Timestamp: wsNow.Add(-time.Hour), Payload: json.RawMessage(`{"critical":true,"crossings":[{"condition":"swap_high"}]}`)}}
+	s := f.fresh()
+	s.nowFunc = func() time.Time { return wsNow }
+	seatID, op := wstSeatIdentity(wstAcctA), wstIdentity(wstAcctA)
+
+	decode := func(rr *httptest.ResponseRecorder) (string, watchEventsResponse) {
+		t.Helper()
+		if rr.Code != http.StatusOK {
+			t.Fatalf("watch events = %d %s", rr.Code, rr.Body.String())
+		}
+		var resp watchEventsResponse
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		return rr.Body.String(), resp
+	}
+	seatInitRaw, seatInit := decode(f.getAsSeat(s, seatID, wstRepo, wstSeat(), "", ""))
+	opInitRaw, opInit := decode(f.getAsSeat(s, op, wstRepo, nil, "", ""))
+
+	// The rows, all after both cursors: a wstRepo campaign of account A whose
+	// run-less rows name run B (winner_run_id, prior_run_id); an event on the
+	// untenanted wstRepo run; and a run-less row of the untenanted campaign.
+	var campA *campaign.Campaign
+	for _, c := range f.camps.campaigns {
+		if c.ID != w.untenantedCampaign && c.Repo == wstRepo {
+			campA = c
+		}
+	}
+	untenantedCamp := f.camps.campaigns[w.untenantedCampaign]
+	abandoned := f.campaignEntry(campA, wstAcctA, "campaign_item_run_abandoned", map[string]any{"winner_run_id": w.foreign.String(), "reason": "superseded"})
+	restarted := f.campaignEntry(campA, wstAcctA, "campaign_issue_restarted", map[string]any{"prior_run_id": w.foreign.String()})
+	untenantedRun := f.runs.runs[w.untenanted]
+	untenantedEv := f.runEntry(untenantedRun, "run_dispatch_hold_set", `{"reason":"x"}`)
+	untenantedCampEv := f.campaignEntry(untenantedCamp, "", "campaign_paused", map[string]any{"page_event": "campaign_gate_paged"})
+	entryID := func(pos audit.FeedPosition) string {
+		for _, fe := range f.feed.rows {
+			if fe.Position == pos {
+				return fe.Entry.ID.String()
+			}
+		}
+		t.Fatalf("no row at %v", pos)
+		return ""
+	}
+	seatRaw, seatResp := decode(f.getAsSeat(s, seatID, wstRepo, wstSeat(), seatInit.NextCursor, ""))
+	opRaw, opResp := decode(f.getAsSeat(s, op, wstRepo, nil, opInit.NextCursor, ""))
+	eventByID := func(resp watchEventsResponse, id string) *watchEvent {
+		for i := range resp.Events {
+			if resp.Events[i].EntryID == id {
+				return &resp.Events[i]
+			}
+		}
+		return nil
+	}
+
+	t.Run("a_own_repository", func(t *testing.T) {
+		if !seatInit.Initialized || seatInit.NextCursor == "" || seatResp.Repo != wstRepo {
+			t.Errorf("seat init = %+v / resume repo %s, want initialized on %s", seatInit, seatResp.Repo, wstRepo)
+		}
+	})
+	t.Run("b_other_repository_repo_forbidden", func(t *testing.T) {
+		for _, cur := range []string{"", seatInit.NextCursor} {
+			rr := f.getAsSeat(s, seatID, wstOtherRepo, wstSeat(), cur, "")
+			if rr.Code != http.StatusForbidden || hdErrCode(t, rr) != "repo_forbidden" {
+				t.Fatalf("seat on %s (cursor %q) = %d %s, want 403 repo_forbidden", wstOtherRepo, cur, rr.Code, rr.Body.String())
+			}
+		}
+		if ctl := f.getAsSeat(s, op, wstOtherRepo, nil, "", ""); ctl.Code != http.StatusOK {
+			t.Fatalf("operator control on %s = %d %s, want 200", wstOtherRepo, ctl.Code, ctl.Body.String())
+		}
+	})
+	t.Run("c_no_seat_repo_forbidden", func(t *testing.T) {
+		for _, cur := range []string{"", seatInit.NextCursor} {
+			rr := f.getAsSeat(s, seatID, wstRepo, nil, cur, "")
+			if rr.Code != http.StatusForbidden || hdErrCode(t, rr) != "repo_forbidden" {
+				t.Fatalf("watch subject with no seat (cursor %q) = %d %s, want 403 repo_forbidden", cur, rr.Code, rr.Body.String())
+			}
+		}
+	})
+	t.Run("d_foreign_run_omitted", func(t *testing.T) {
+		for _, pos := range []audit.FeedPosition{abandoned, restarted} {
+			ev := eventByID(seatResp, entryID(pos))
+			if ev == nil {
+				t.Fatalf("seat did not receive the run-less row at %v: %v", pos, wevEntryIDs(seatResp))
+			}
+			for _, k := range []string{"winner_run_id", "prior_run_id"} {
+				if _, ok := ev.Fields[k]; ok {
+					t.Errorf("seat event %s carries %s", ev.Category, k)
+				}
+			}
+		}
+		for _, raw := range []string{seatInitRaw, seatRaw} {
+			if strings.Contains(raw, w.foreign.String()) {
+				t.Errorf("seat body names run B %s (events or snapshots)", w.foreign)
+			}
+		}
+		if !strings.Contains(opRaw, w.foreign.String()) {
+			t.Fatalf("fixture invalid: the operator body never names run B %s", w.foreign)
+		}
+		if ev := eventByID(opResp, entryID(abandoned)); ev == nil || ev.Fields["winner_run_id"] != w.foreign.String() {
+			t.Fatalf("fixture invalid: operator abandoned event lacks winner_run_id B: %+v", ev)
+		}
+		if ev := eventByID(opResp, entryID(restarted)); ev == nil || ev.Fields["prior_run_id"] != w.foreign.String() {
+			t.Fatalf("fixture invalid: operator restarted event lacks prior_run_id B: %+v", ev)
+		}
+	})
+	t.Run("e_host_state_withheld", func(t *testing.T) {
+		for _, resp := range []watchEventsResponse{seatInit, seatResp} {
+			sn := resp.Snapshots
+			if sn == nil || sn.Runners != nil || sn.Dispatchers != nil || sn.HostThresholds != nil {
+				t.Errorf("seat snapshots carry runners, dispatchers or host_thresholds: %+v", sn)
+			}
+			for _, src := range []string{watchSourceHostDispatchers, watchSourceHostAdmissionHold, watchSourceThresholdCrossings} {
+				if !wevUnavailable(resp, src, watchReasonWithheld) {
+					t.Errorf("seat unavailable lacks {%s, withheld}: %+v", src, resp.Unavailable)
+				}
+			}
+		}
+		for _, raw := range []string{seatInitRaw, seatRaw} {
+			for _, k := range []string{`"host_thresholds"`, `"runners"`, `"dispatchers"`, "b-pressure"} {
+				if strings.Contains(raw, k) {
+					t.Errorf("seat body carries %s", k)
+				}
+			}
+		}
+		sn := opInit.Snapshots
+		if sn == nil || sn.Runners == nil || len(*sn.Runners) != 1 || (*sn.Runners)[0].InFlight != 3 ||
+			sn.HostThresholds == nil || !sn.HostThresholds.AdmissionHold.Held || sn.HostThresholds.LatestCrossing == nil {
+			t.Fatalf("fixture invalid: operator snapshots = %+v, want runners in_flight 3, a held admission hold and a crossing", sn)
+		}
+		if !strings.Contains(opInitRaw, "b-pressure") {
+			t.Fatalf("fixture invalid: operator body lacks the admission hold reason")
+		}
+		for _, src := range []string{watchSourceHostDispatchers, watchSourceHostAdmissionHold, watchSourceThresholdCrossings} {
+			if wevUnavailable(opInit, src, watchReasonWithheld) {
+				t.Errorf("operator unavailable names {%s, withheld}", src)
+			}
+		}
+	})
+	t.Run("f_untenanted_run_event_hidden_from_seat", func(t *testing.T) {
+		id := entryID(untenantedEv)
+		if eventByID(seatResp, id) != nil {
+			t.Errorf("seat received the untenanted run's event %s", id)
+		}
+		if eventByID(opResp, id) == nil {
+			t.Fatalf("fixture invalid: operator did not receive the untenanted run's event %s", id)
+		}
+	})
+	t.Run("k3_untenanted_campaign_event_hidden_from_seat", func(t *testing.T) {
+		id := entryID(untenantedCampEv)
+		if eventByID(seatResp, id) != nil || strings.Contains(seatRaw, w.untenantedCampaign.String()) {
+			t.Errorf("seat received the untenanted campaign's run-less event %s", id)
+		}
+		if eventByID(opResp, id) == nil {
+			t.Fatalf("fixture invalid: operator did not receive the untenanted campaign's event %s", id)
+		}
+	})
 }

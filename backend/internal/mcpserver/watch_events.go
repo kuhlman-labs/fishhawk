@@ -68,14 +68,17 @@ type watchEventsEvent struct {
 	Fields     map[string]any `json:"fields" jsonschema:"the category's allow-listed payload keys only; free text is inside an UNTRUSTED WATCH TEXT envelope"`
 }
 
-// watchEventsSnapshots mirrors the server's watchSnapshots.
+// watchEventsSnapshots mirrors the server's watchSnapshots. HostThresholds is
+// a pointer with omitempty, byte-matching the server twin, so a watch seat's
+// withheld host_thresholds stays absent rather than re-rendering as a zero
+// admission hold (#5845).
 type watchEventsSnapshots struct {
 	Delivery                string                               `json:"delivery" jsonschema:"always snapshot"`
 	Replayed                bool                                 `json:"replayed" jsonschema:"always false: a snapshot is current state, never a replayed change"`
 	ObservedAt              time.Time                            `json:"observed_at"`
 	Runners                 *[]watchEventsRunner                 `json:"runners,omitempty" jsonschema:"per host: busy, quiet or unknown (stale heartbeat); omitted when the heartbeat read is unavailable"`
 	Dispatchers             *[]watchEventsDispatcher             `json:"dispatchers,omitempty" jsonschema:"per host: healthy, paused, tick_failing, capped or stale; omitted when the heartbeat read is unavailable"`
-	HostThresholds          watchEventsHostThresholds            `json:"host_thresholds"`
+	HostThresholds          *watchEventsHostThresholds           `json:"host_thresholds,omitempty" jsonschema:"the deployment admission hold and the latest threshold crossing; omitted for a watch seat token, which has them withheld (unavailable names host_admission_hold and host_threshold_crossings with reason withheld)"`
 	StrandedStages          *[]watchStatusStrandedStage          `json:"stranded_stages,omitempty" jsonschema:"snapshot-only: a strand that appears and clears between polls is not observed"`
 	DispatcherBlockedStages *[]watchStatusDispatcherBlockedStage `json:"dispatcher_blocked_stages,omitempty"`
 	PendingAmendments       *[]watchStatusPendingAmendment       `json:"pending_amendments,omitempty"`
