@@ -284,12 +284,44 @@ func TestOpenAPI_WatchEventsDocumented(t *testing.T) {
 	}
 
 	// The watch events read's own unavailable sources are in the shared
-	// WatchUnavailable enum.
+	// WatchUnavailable enum, with the watch seat's withheld sources (#5845).
 	sources := watchDocsStrings(t, watchDocsAt(t, schemas, "WatchUnavailable", "properties", "source")["enum"], "WatchUnavailable.source")
 	for _, src := range []string{watchSourceEventVisibility, watchSourceEventRunVisibility, watchSourceHostAdmissionHold,
-		watchSourceThresholdCrossings, watchSourceWatchStatusSnapshots} {
+		watchSourceThresholdCrossings, watchSourceWatchStatusSnapshots,
+		watchSourceHostDispatchers, watchSourceAwaitingHostCounts, watchSourceConcurrencyHostGroups} {
 		if !slices.Contains(sources, src) {
-			t.Errorf("docs/api/v0.openapi.yaml WatchUnavailable.source enum lacks the watch events source %q", src)
+			t.Errorf("docs/api/v0.openapi.yaml WatchUnavailable.source enum lacks the watch source %q", src)
+		}
+	}
+	reasons := watchDocsStrings(t, watchDocsAt(t, schemas, "WatchUnavailable", "properties", "reason")["enum"], "WatchUnavailable.reason")
+	wantReasons := []string{watchReasonNotImplemented, watchReasonReadFailed, watchReasonUnconfigured, watchReasonNotDerived, watchReasonWithheld}
+	sort.Strings(wantReasons)
+	if !reflect.DeepEqual(reasons, wantReasons) {
+		t.Errorf("docs/api/v0.openapi.yaml WatchUnavailable.reason enum = %v, want %v (update v0.md and endpoints.md with it)", reasons, wantReasons)
+	}
+
+	// A watch seat on another repository is refused by the REST fence
+	// (#5845): both watch reads' 403 response names the code.
+	for _, route := range []string{"/v0/repos/{owner}/{name}/watch-status", watchEventsRoute} {
+		resp, _ := watchDocsAt(t, doc, "paths", route, "get", "responses")["403"].(map[string]any)
+		if desc, _ := resp["description"].(string); !strings.Contains(desc, "`watch_repository_mismatch`") {
+			t.Errorf("docs/api/v0.openapi.yaml GET %s 403 response does not name `watch_repository_mismatch`", route)
+		}
+	}
+}
+
+// TestDocs_WatchSeatWithheldDocumented (#5845) pins the watch seat's
+// confinement prose on the two hand-written mirrors: docs/api/v0.md and
+// backend/internal/server/docs/endpoints.md each name the fence code, the
+// withheld reason and every withheld source.
+func TestDocs_WatchSeatWithheldDocumented(t *testing.T) {
+	for _, path := range []string{watchDocsV0mdPath, watchDocsEndpointsPath} {
+		text := watchDocsRead(t, path)
+		for _, tok := range []string{"watch_repository_mismatch", watchReasonWithheld, watchSourceHostDispatchers,
+			watchSourceAwaitingHostCounts, watchSourceConcurrencyHostGroups, watchSourceHostAdmissionHold, watchSourceThresholdCrossings} {
+			if !strings.Contains(text, "`"+tok+"`") {
+				t.Errorf("%s does not name `%s` (the watch seat's confinement, #5845)", path, tok)
+			}
 		}
 	}
 }

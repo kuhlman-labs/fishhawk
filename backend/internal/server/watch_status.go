@@ -22,13 +22,26 @@ package server
 // entry, amendment, heartbeat) passes watchRowVisible(caller, row account),
 // enforceAccount's ownership predicate, and is dropped otherwise: the list
 // queries treat an empty AccountID filter as no constraint, so an untenanted
-// caller would otherwise read every tenant's rows. Every referenced run
+// caller would otherwise read every tenant's rows. For a watch seat (#5845)
+// every run and campaign row needs an EXACT account match
+// (watchComposer.accountVisible), so an untenanted row is not the seat's. Every referenced run
 // (linked run, pause-reason run, amendment lineage, queue entry) in ANOTHER
 // repository also passes the request's repoFilter, the repository-visibility
 // half of requireRunAccount readAccess (runRowVisible); a filter fault fails
 // closed and names repository_visibility. Every concurrency block
 // passes watchRedactConcurrency, so a holder outside this repository's
 // visible live runs is a count, never an id.
+//
+// Watch seat (#5845, ADR-151 D1/D3). A watch/<repository> token reads its own
+// repository only: watchReadRepoFilter admits exactly the seat's repository,
+// so a referenced run elsewhere is omitted like any invisible run. Account-
+// and host-wide state is withheld and named in `unavailable` with reason
+// withheld: host_dispatchers (and the events snapshots.runners and
+// snapshots.dispatchers derived from it), awaiting.host_dispatcher
+// daily_cap / spawns_today / last_heartbeat_at / budget_source, and limit,
+// position and other_holders of host-scoped concurrency groups. The seat's
+// own stages keep their dispatcher state and cause (stranded and
+// dispatcher-blocked stages, the awaiting block's state and refusal fields).
 //
 // Degrade. The campaign and run list reads fail the request (500). Every other
 // failed or unwired input is named in `unavailable` (read_failed or
@@ -60,6 +73,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/scopeamendment"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
 
 // scopeWatchStatusRuns and scopeWatchStatusAudit are the read's two required
@@ -144,7 +158,7 @@ type watchStage struct {
 // resolved repoFilter is kept for the composer, which applies it to every
 // referenced run in another repository.
 func (s *Server) handleGetWatchStatus(w http.ResponseWriter, r *http.Request) {
-	caller, repo, filter, ok := s.authorizeWatchRead(w, r)
+	sc, ok := s.authorizeWatchRead(w, r)
 	if !ok {
 		return
 	}
@@ -153,9 +167,9 @@ func (s *Server) handleGetWatchStatus(w http.ResponseWriter, r *http.Request) {
 			"the watch status read requires configured campaign and run repositories", nil)
 		return
 	}
-	resp, err := s.composeWatchStatus(r.Context(), caller, repo, filter)
+	resp, err := s.composeWatchStatus(r.Context(), sc)
 	if err != nil {
-		s.cfg.Logger.Warn("watch status read failed", "repo", repo, "error", err.Error())
+		s.cfg.Logger.Warn("watch status read failed", "repo", sc.repo, "error", err.Error())
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error", "read the watch status failed", nil)
 		return
 	}
@@ -170,38 +184,78 @@ func (s *Server) handleGetWatchStatus(w http.ResponseWriter, r *http.Request) {
 // allow-list refuses the dispatcher first, so that arm is defense in depth);
 // a token missing read:runs, then read:audit, 403 insufficient_scope naming
 // it; a non-UUID account 500; a repository the caller cannot see 403
-// repo_forbidden. ok is false once a refusal is written; otherwise it returns
-// the caller's account, the requested owner/name and the request's
-// repository-visibility filter.
-func (s *Server) authorizeWatchRead(w http.ResponseWriter, r *http.Request) (caller, repo string, filter *repoFilter, ok bool) {
+// repo_forbidden. A watch seat (watch/<repository>, #5845) sees exactly its
+// own repository (watchReadRepoFilter): another repository, or a watch
+// subject with no seat on the request, is that same 403 repo_forbidden (the
+// REST fence refuses another repository first, watch_repository_mismatch, so
+// this is defense in depth). ok is false once a refusal is written; otherwise
+// it returns the read's scope.
+func (s *Server) authorizeWatchRead(w http.ResponseWriter, r *http.Request) (sc watchReadScope, ok bool) {
 	id := IdentityFrom(r.Context())
 	if id.IsAnonymous() {
 		s.writeError(w, r, http.StatusUnauthorized, "authentication_required", "an authenticated token is required", nil)
-		return "", "", nil, false
+		return watchReadScope{}, false
 	}
 	if isRunBoundSubject(id.Subject) {
 		s.writeError(w, r, http.StatusForbidden, "run_token_forbidden",
 			"a run-bound agent token may not read the watch status; it names other runs, holds and amendments", nil)
-		return "", "", nil, false
+		return watchReadScope{}, false
 	}
 	if watchStatusSubjectRestricted(id.Subject) {
 		s.writeError(w, r, http.StatusForbidden, "watch_status_subject_forbidden",
 			"a host-dispatcher or first-officer seat subject may not read the watch status; use an operator token", nil)
-		return "", "", nil, false
+		return watchReadScope{}, false
 	}
 	if !s.requireWriteScope(w, r, scopeWatchStatusRuns) || !s.requireWriteScope(w, r, scopeWatchStatusAudit) {
-		return "", "", nil, false
+		return watchReadScope{}, false
 	}
 	if _, ok := s.callerAccountUUID(w, r); !ok {
-		return "", "", nil, false
+		return watchReadScope{}, false
 	}
-	repo = r.PathValue("owner") + "/" + r.PathValue("name")
-	filter, ok = s.requestRepoFilter(w, r)
+	repo := r.PathValue("owner") + "/" + r.PathValue("name")
+	filter, ok := s.watchReadRepoFilter(w, r, id)
 	if !ok || !s.repoVisibleOr403(w, r, filter, repo) {
-		return "", "", nil, false
+		return watchReadScope{}, false
 	}
-	return id.AccountID, repo, filter, true
+	return watchReadScope{caller: id.AccountID, repo: repo, filter: filter, seat: watchseat.IsSubject(id.Subject)}, true
 }
+
+// watchReadScope is one authorized watch read: the caller's account, the
+// requested owner/name, the repository-visibility filter every referenced run
+// in another repository passes, and whether the caller is a watch seat (the
+// exact account match and the withheld sections apply).
+type watchReadScope struct {
+	caller, repo string
+	filter       *repoFilter
+	seat         bool
+}
+
+// watchReadRepoFilter is the watch reads' repository-visibility filter. A
+// non-watch subject keeps requestRepoFilter (nil for a bearer token: its
+// filter admits every repository). A watch subject is confined to its seat's
+// repository: with no seat on the request it denies every repository (fail
+// closed), otherwise it admits exactly seat.Repository, byte-exact.
+func (s *Server) watchReadRepoFilter(w http.ResponseWriter, r *http.Request, id Identity) (*repoFilter, bool) {
+	if !watchseat.IsSubject(id.Subject) {
+		return s.requestRepoFilter(w, r)
+	}
+	seat, ok := watchSeatFrom(r.Context())
+	if !ok {
+		return &repoFilter{denyAll: true, logger: s.cfg.Logger}, true
+	}
+	return &repoFilter{vis: watchSeatRepoVisibility{repository: seat.Repository}, decided: map[string]bool{}}, true
+}
+
+// watchSeatRepoVisibility is a watch seat's repository visibility: its own
+// repository and nothing else. It is never keyed by forge subject, and no
+// providers resolver is set, so the comparison alone decides.
+type watchSeatRepoVisibility struct{ repository string }
+
+func (v watchSeatRepoVisibility) Visible(_ context.Context, _, _, repo string) (bool, error) {
+	return repo == v.repository, nil
+}
+
+func (watchSeatRepoVisibility) InvalidateSubject(context.Context, string, string) error { return nil }
 
 // watchStatusSubjectRestricted is the in-handler subject refusal: a
 // host-dispatcher subject or a first-officer seat.
@@ -218,7 +272,10 @@ type watchComposer struct {
 	// filter is the request's repository-visibility filter (nil when
 	// filtering does not apply: allows then admits every repository).
 	filter *repoFilter
-	now    time.Time
+	// seat marks a watch seat's read (#5845): rows need an exact account
+	// match (accountVisible) and account-scoped host state is withheld.
+	seat bool
+	now  time.Time
 	// runs and stages cache every read (visible or not).
 	runs   map[uuid.UUID]*run.Run
 	stages map[uuid.UUID][]*run.Stage
@@ -266,7 +323,7 @@ func (c *watchComposer) runVisible(id uuid.UUID) (bool, error) {
 // and repository_visibility is named read_failed (without the run or its
 // repository, either of which would name a row the caller may not see).
 func (c *watchComposer) runRowVisible(r *run.Run) bool {
-	if !watchRowVisible(c.caller, r.AccountID) {
+	if !c.accountVisible(r.AccountID) {
 		return false
 	}
 	if r.Repo == c.repo {
@@ -279,6 +336,16 @@ func (c *watchComposer) runRowVisible(r *run.Run) bool {
 		return false
 	}
 	return ok
+}
+
+// accountVisible is the row-ownership predicate for a run or campaign row:
+// for a watch seat an EXACT account match (an untenanted row is not the
+// seat's, as fenceWatchRun decides), for every other caller watchRowVisible.
+func (c *watchComposer) accountVisible(row string) bool {
+	if c.seat {
+		return row == c.caller
+	}
+	return watchRowVisible(c.caller, row)
 }
 
 // listStages reads a run's stages once per call.
@@ -299,9 +366,10 @@ func (c *watchComposer) listStages(id uuid.UUID) ([]*run.Stage, error) {
 // watch_containment.go) just before it returns, so every consumer (the REST
 // read, the MCP mirror and the watch events snapshots) gets enveloped
 // untrusted text.
-func (s *Server) composeWatchStatus(ctx context.Context, caller, repo string, filter *repoFilter) (*watchStatusResponse, error) {
+func (s *Server) composeWatchStatus(ctx context.Context, sc watchReadScope) (*watchStatusResponse, error) {
+	caller, repo := sc.caller, sc.repo
 	c := &watchComposer{
-		s: s, ctx: ctx, caller: caller, repo: repo, filter: filter, now: watchStatusNow(),
+		s: s, ctx: ctx, caller: caller, repo: repo, filter: sc.filter, seat: sc.seat, now: watchStatusNow(),
 		runs: map[uuid.UUID]*run.Run{}, stages: map[uuid.UUID][]*run.Stage{}, local: map[uuid.UUID]bool{},
 		loader: s.hostDispatcherHeartbeatLoaderForStatus(ctx), unavSeen: map[watchUnavailable]bool{},
 	}
@@ -437,6 +505,9 @@ func (s *Server) composeWatchStatus(ctx context.Context, caller, repo string, fi
 				if slotErr == nil {
 					if status, ok := statuses[st.ID]; ok {
 						ws.Concurrency = watchRedactConcurrency(toStageConcurrency(status), c.local)
+						if c.seat {
+							watchWithholdHostGroupCounts(ws.Concurrency)
+						}
 						blocks = append(blocks, watchConcurrencyBlock{RunID: ls.run.ID, StageID: st.ID, Block: ws.Concurrency})
 					}
 				}
@@ -463,6 +534,12 @@ func (s *Server) composeWatchStatus(ctx context.Context, caller, repo string, fi
 	} else {
 		hd := watchHostDispatchers(caller, recs, c.local, c.now)
 		resp.HostDispatchers = &hd
+	}
+	if c.seat {
+		resp.HostDispatchers = nil
+		c.addUnavailable(watchWithheld(watchSourceHostDispatchers, watchWithheldHostDispatchersDetail))
+		c.addUnavailable(watchWithheld(watchSourceAwaitingHostCounts, watchWithheldAwaitingDetail))
+		c.addUnavailable(watchWithheld(watchSourceConcurrencyHostGroups, watchWithheldConcurrencyDetail))
 	}
 
 	// (7b) Merge queue overlay.
@@ -517,7 +594,7 @@ func watchRecordsForAccount(acct string, recs []dispatcherheartbeat.Record) []di
 }
 
 // listLiveRuns lists the repository's pending and running runs, filtered
-// through watchRowVisible, oldest first.
+// through accountVisible, oldest first.
 func (c *watchComposer) listLiveRuns() ([]*run.Run, bool, error) {
 	var out []*run.Run
 	truncated := false
@@ -532,7 +609,7 @@ func (c *watchComposer) listLiveRuns() ([]*run.Run, bool, error) {
 		}
 		for _, r := range rows {
 			c.runs[r.ID] = r
-			if r.Repo == c.repo && watchRowVisible(c.caller, r.AccountID) {
+			if r.Repo == c.repo && c.accountVisible(r.AccountID) {
 				out = append(out, r)
 			}
 		}
@@ -542,7 +619,7 @@ func (c *watchComposer) listLiveRuns() ([]*run.Run, bool, error) {
 }
 
 // listCampaigns lists the repository's running and paused campaigns whose
-// owning account (GetCampaignAccountID) is visible. A lookup error fails
+// owning account (GetCampaignAccountID) is visible (accountVisible). A lookup error fails
 // closed: the campaign is dropped and campaign_account is named unavailable.
 func (c *watchComposer) listCampaigns() ([]*campaign.Campaign, bool, error) {
 	var out []*campaign.Campaign
@@ -566,7 +643,7 @@ func (c *watchComposer) listCampaigns() ([]*campaign.Campaign, bool, error) {
 					Detail: "a campaign's owning account could not be read; it is omitted"})
 				continue
 			}
-			if watchRowVisible(c.caller, acct) {
+			if c.accountVisible(acct) {
 				out = append(out, cp)
 			}
 		}
@@ -650,6 +727,9 @@ func (c *watchComposer) composeItems(cp *campaign.Campaign, items []*campaign.It
 		}
 		// The no-write variant: its dispatch hold is the pure projection.
 		wi.Awaiting = c.s.campaignItemAwaitingProjected(c.ctx, cp, it, true, pending, c.loader)
+		if c.seat {
+			watchWithholdAwaitingHostCounts(wi.Awaiting)
+		}
 		if wi.Awaiting == nil && it.State == campaign.ItemStateRunning && !r.State.IsTerminal() {
 			c.addUnavailable(watchUnavailable{Source: watchSourceCampaignItemAwaiting, Reason: watchReasonNotDerived,
 				CampaignID: cp.ID.String(), ItemID: it.ID.String()})
@@ -934,6 +1014,11 @@ func (c *watchComposer) overlayMergeQueue(queue []watchQueueRead, statuses map[u
 				}
 			}
 			ov := watchQueuePhase(e.RunID, e.Phase, e.State == string(mergequeue.StateLive), p.stage, p.err, slot, slotErr)
+			if c.seat && ov.Fields.VerifySlot != nil && watchHostScopedGroup(ov.Fields.VerifySlot.Group, "") {
+				vs := *ov.Fields.VerifySlot
+				vs.Position = 0
+				ov.Fields.VerifySlot = &vs
+			}
 			if ov.Unavailable != nil {
 				c.addUnavailable(*ov.Unavailable)
 			}
