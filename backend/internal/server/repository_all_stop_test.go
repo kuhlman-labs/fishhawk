@@ -1,0 +1,654 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/allstop"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/campaign"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+)
+
+// fakeAllStopStore is the in-memory AllStopStore the server's all-stop tests
+// share (this slice and the later admission, merge, review and verb slices).
+// It folds with allstop.Derive and scopes with allstop.Binds /
+// allstop.SamePartition, the same rules the postgres Store's SQL encodes, so
+// a test seeds a stop by appending a chain entry, never by poking a derived
+// field.
+type fakeAllStopStore struct {
+	mu      sync.Mutex
+	entries []allstop.ChainEntry
+	seq     int64
+
+	// readErr fails Read, ReadAdmission and ReadVisible.
+	readErr error
+	// related / relatedErr are Related's settable answer.
+	related    bool
+	relatedErr error
+	// applyErr fails Apply before decide runs.
+	applyErr error
+	// admissionReads counts ReadAdmission calls.
+	admissionReads int
+}
+
+var _ AllStopStore = (*fakeAllStopStore)(nil)
+
+func newFakeAllStopStore() *fakeAllStopStore { return &fakeAllStopStore{} }
+
+func (f *fakeAllStopStore) filtered(keep func(e allstop.ChainEntry) bool) []allstop.ChainEntry {
+	var out []allstop.ChainEntry
+	for _, e := range f.entries {
+		if keep(e) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func (f *fakeAllStopStore) Read(_ context.Context, partition *uuid.UUID, repo string) (allstop.State, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.readErr != nil {
+		return allstop.State{}, f.readErr
+	}
+	return allstop.Derive(repo, f.filtered(func(e allstop.ChainEntry) bool {
+		return allstop.SamePartition(e.AccountID, partition)
+	})), nil
+}
+
+func (f *fakeAllStopStore) ReadAdmission(_ context.Context, scope allstop.AdmissionScope) (allstop.State, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.admissionReads++
+	if f.readErr != nil {
+		return allstop.State{}, f.readErr
+	}
+	return allstop.Derive(scope.Repo, f.filtered(func(e allstop.ChainEntry) bool {
+		return allstop.Binds(e.AccountID, scope.AccountID)
+	})), nil
+}
+
+func (f *fakeAllStopStore) ReadVisible(ctx context.Context, accountID *uuid.UUID, repo string) (*allstop.Visible, error) {
+	untenanted, err := f.ReadAdmission(ctx, allstop.AdmissionScope{Repo: repo})
+	if err != nil {
+		return nil, err
+	}
+	own := map[string]bool{}
+	if accountID != nil {
+		st, err := f.ReadAdmission(ctx, allstop.AdmissionScope{AccountID: accountID, Repo: repo})
+		if err != nil {
+			return nil, err
+		}
+		for _, s := range st.Engaged {
+			own[s.StopID] = allstop.Binds(s.Partition, accountID)
+		}
+	}
+	v := &allstop.Visible{Released: untenanted.Released}
+	for _, s := range untenanted.Engaged {
+		v.Stops = append(v.Stops, allstop.VisibleStop{Stop: s, BindsAccount: accountID != nil && own[s.StopID], BindsUntenanted: true})
+	}
+	return v, nil
+}
+
+func (f *fakeAllStopStore) Related(context.Context, *uuid.UUID, string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.related, f.relatedErr
+}
+
+func (f *fakeAllStopStore) Apply(_ context.Context, p allstop.ApplyParams, decide func(allstop.State) (allstop.Event, error)) (*allstop.Applied, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.applyErr != nil {
+		return nil, f.applyErr
+	}
+	inPartition := func(e allstop.ChainEntry) bool { return allstop.SamePartition(e.AccountID, p.Partition) }
+	ev, err := decide(allstop.Derive(p.Repo, f.filtered(inPartition)))
+	if err != nil {
+		return nil, err
+	}
+	if ev.Repo != p.Repo {
+		return nil, allstop.ErrEventRepoMismatch
+	}
+	if !allstop.SamePartition(ev.Partition, p.Partition) {
+		return nil, allstop.ErrEventPartitionMismatch
+	}
+	payload, err := ev.Payload()
+	if err != nil {
+		return nil, err
+	}
+	f.seq++
+	ts := p.Timestamp
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	var acct *uuid.UUID
+	if p.Partition != nil {
+		v := *p.Partition
+		acct = &v
+	}
+	f.entries = append(f.entries, allstop.ChainEntry{
+		Sequence: f.seq, EntryHash: "h", Category: ev.Kind, Timestamp: ts, AccountID: acct, Payload: payload,
+	})
+	kind, subj := p.ActorKind, p.Actor
+	return &allstop.Applied{
+		Event: ev,
+		Entry: &audit.Entry{Sequence: f.seq, Timestamp: ts, Category: ev.Kind, ActorKind: &kind, ActorSubject: &subj, Payload: payload},
+		State: allstop.Derive(p.Repo, f.filtered(inPartition)),
+	}, nil
+}
+
+// engageAllStopForTest engages a stop on repo in partition as subject with
+// reason, through the store's Apply and the real allstop.Engage verb, and
+// returns the stop as folded.
+func engageAllStopForTest(t *testing.T, store AllStopStore, partition *uuid.UUID, repo, subject, reason string) allstop.Stop {
+	t.Helper()
+	now := time.Now().UTC()
+	applied, err := store.Apply(context.Background(), allstop.ApplyParams{
+		Partition: partition, Repo: repo, Actor: subject, ActorKind: audit.ActorUser, Timestamp: now,
+	}, func(st allstop.State) (allstop.Event, error) {
+		return allstop.Engage(st, allstop.EngageInput{
+			Repo: repo, Actor: subject, ActorKind: string(audit.ActorUser), Partition: partition, Reason: reason, Now: now,
+		})
+	})
+	if err != nil {
+		t.Fatalf("engage all stop on %s: %v", repo, err)
+	}
+	for _, s := range applied.State.Engaged {
+		if s.StopID == applied.Event.StopID {
+			return s
+		}
+	}
+	t.Fatalf("engaged stop %s not in the folded state", applied.Event.StopID)
+	return allstop.Stop{}
+}
+
+// Unique marker strings: a render that leaks prose is caught by substring.
+const (
+	allStopTestReason = "RSN-allstop-5e1d"
+	allStopTestOwner  = "github:OWN-allstop-77c2"
+)
+
+var (
+	allStopAccountA = uuid.MustParse("00000000-0000-0000-0000-0000000005a1")
+	allStopAccountB = uuid.MustParse("00000000-0000-0000-0000-0000000005b2")
+)
+
+func uuidPtr(u uuid.UUID) *uuid.UUID { return &u }
+
+// --- repositoryAllStop ------------------------------------------------------
+
+func TestRepositoryAllStop_NoStoreInert(t *testing.T) {
+	s := New(Config{Addr: "127.0.0.1:0"})
+	stops, err := s.repositoryAllStop(context.Background(), "", "o/r")
+	if err != nil || stops != nil {
+		t.Fatalf("no store: stops=%v err=%v; want nil, nil", stops, err)
+	}
+}
+
+func TestRepositoryAllStop_ReadErrorIsError(t *testing.T) {
+	fake := newFakeAllStopStore()
+	engageAllStopForTest(t, fake, nil, "o/r", allStopTestOwner, allStopTestReason)
+	fake.readErr = errors.New("db down")
+	s := New(Config{Addr: "127.0.0.1:0", AllStopStore: fake})
+	stops, err := s.repositoryAllStop(context.Background(), "", "o/r")
+	if err == nil {
+		t.Fatalf("read error: stops=%v err=nil; want an error so callers fail closed", stops)
+	}
+}
+
+// TestRepositoryAllStop_UnparseableAccountIsError: a NULL-partition stop
+// binds every scope, so reading the untenanted scope for a garbled account
+// would answer with a nil error; the parse check must error instead.
+func TestRepositoryAllStop_UnparseableAccountIsError(t *testing.T) {
+	fake := newFakeAllStopStore()
+	engageAllStopForTest(t, fake, nil, "o/r", allStopTestOwner, allStopTestReason)
+	s := New(Config{Addr: "127.0.0.1:0", AllStopStore: fake})
+	stops, err := s.repositoryAllStop(context.Background(), "not-a-uuid", "o/r")
+	if err == nil {
+		t.Fatalf("unparseable account: stops=%v err=nil; want an error", stops)
+	}
+	if fake.admissionReads != 0 {
+		t.Fatalf("unparseable account read the store %d times; want 0", fake.admissionReads)
+	}
+}
+
+// TestRepositoryAllStop_AdmissionScope: an untenanted scope sees an A stop;
+// a B scope does not.
+func TestRepositoryAllStop_AdmissionScope(t *testing.T) {
+	fake := newFakeAllStopStore()
+	engageAllStopForTest(t, fake, uuidPtr(allStopAccountA), "o/r", allStopTestOwner, allStopTestReason)
+	s := New(Config{Addr: "127.0.0.1:0", AllStopStore: fake})
+	if stops, err := s.repositoryAllStop(context.Background(), "", "o/r"); err != nil || len(stops) != 1 {
+		t.Fatalf("untenanted scope: stops=%v err=%v; want the A stop", stops, err)
+	}
+	if stops, err := s.repositoryAllStop(context.Background(), allStopAccountB.String(), "o/r"); err != nil || len(stops) != 0 {
+		t.Fatalf("B scope: stops=%v err=%v; want none", stops, err)
+	}
+}
+
+// --- the caller-aware render ------------------------------------------------
+
+func humanIn(account string) Identity {
+	return Identity{Subject: "github:caller", TokenID: "tok", AccountID: account, Scopes: []string{"read:runs"}}
+}
+
+func renderJSON(t *testing.T, b any) string {
+	t.Helper()
+	raw, err := json.Marshal(b)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	return string(raw)
+}
+
+func assertNoProse(t *testing.T, where, got string) {
+	t.Helper()
+	if strings.Contains(got, allStopTestReason) || strings.Contains(got, allStopTestOwner) {
+		t.Fatalf("%s leaks stop prose: %s", where, got)
+	}
+}
+
+func assertProse(t *testing.T, where, got string) {
+	t.Helper()
+	if !strings.Contains(got, allStopTestReason) || !strings.Contains(got, allStopTestOwner) {
+		t.Fatalf("%s is missing the stop's reason and owner: %s", where, got)
+	}
+}
+
+func seededStop(t *testing.T, partition *uuid.UUID) allstop.Stop {
+	t.Helper()
+	return engageAllStopForTest(t, newFakeAllStopStore(), partition, "o/r", allStopTestOwner, allStopTestReason)
+}
+
+func TestAllStopRender_SamePartitionHumanSeesProse(t *testing.T) {
+	stop := seededStop(t, uuidPtr(allStopAccountA))
+	got := renderJSON(t, renderAllStopBlock(humanIn(allStopAccountA.String()), "o/r", []allstop.Stop{stop}, time.Now()))
+	assertProse(t, "same-partition human render", got)
+	if !strings.Contains(got, stop.StopID) {
+		t.Fatalf("render is missing stop_id: %s", got)
+	}
+}
+
+func TestAllStopRender_WithholdsReasonFromRunBound(t *testing.T) {
+	stop := seededStop(t, nil)
+	for _, subject := range []string{"mcp:run:" + uuid.NewString(), "mcp:run:garbage"} {
+		id := Identity{Subject: subject, TokenID: "tok", Scopes: []string{"read:runs"}}
+		got := renderJSON(t, renderAllStopBlock(id, "o/r", []allstop.Stop{stop}, time.Now()))
+		assertNoProse(t, "run-bound "+subject+" render", got)
+		if !strings.Contains(got, stop.StopID) || !strings.Contains(got, `"release_by"`) {
+			t.Fatalf("run-bound render must keep stop_id and release_by: %s", got)
+		}
+	}
+}
+
+// TestAllStopRender_WithholdsFromAnonymous (V4): an anonymous caller reads
+// no prose, and release_by names no subject.
+func TestAllStopRender_WithholdsFromAnonymous(t *testing.T) {
+	stop := seededStop(t, nil)
+	for _, id := range []Identity{{}, {Subject: "anonymous"}} {
+		got := renderJSON(t, renderAllStopBlock(id, "o/r", []allstop.Stop{stop}, time.Now()))
+		assertNoProse(t, "anonymous render", got)
+		if strings.Contains(got, "owner_subjects") {
+			t.Fatalf("anonymous render names a releaser subject: %s", got)
+		}
+	}
+}
+
+func TestAllStopRender_WithholdsForeignPartitionReason(t *testing.T) {
+	stop := seededStop(t, uuidPtr(allStopAccountA))
+	for _, acct := range []string{allStopAccountB.String(), "", "not-a-uuid"} {
+		got := renderJSON(t, renderAllStopBlock(humanIn(acct), "o/r", []allstop.Stop{stop}, time.Now()))
+		assertNoProse(t, "caller in "+acct+" render of an A stop", got)
+	}
+	// A NULL-partition stop's prose is readable by any human caller.
+	null := seededStop(t, nil)
+	got := renderJSON(t, renderAllStopBlock(humanIn(allStopAccountB.String()), "o/r", []allstop.Stop{null}, time.Now()))
+	assertProse(t, "B human render of a NULL stop", got)
+}
+
+func TestAllStopRender_IDsOnlyOption(t *testing.T) {
+	stop := seededStop(t, uuidPtr(allStopAccountA))
+	got := renderJSON(t, renderAllStopBlock(humanIn(allStopAccountA.String()), "o/r", []allstop.Stop{stop}, time.Now(), renderIDsOnly))
+	assertNoProse(t, "renderIDsOnly render", got)
+	if !strings.Contains(got, stop.StopID) {
+		t.Fatalf("renderIDsOnly render is missing stop_id: %s", got)
+	}
+}
+
+func TestAllStopRender_Expired(t *testing.T) {
+	stop := seededStop(t, nil)
+	past := time.Now().Add(-time.Minute)
+	stop.ExpiresAt = &past
+	b := renderAllStopBlock(humanIn(""), "o/r", []allstop.Stop{stop}, time.Now())
+	if !b.Stops[0].Expired {
+		t.Fatalf("a stop past its expiry renders expired=false: %+v", b.Stops[0])
+	}
+}
+
+// --- the writers -------------------------------------------------------------
+
+func decodeAllStopError(t *testing.T, w *httptest.ResponseRecorder) (string, map[string]any) {
+	t.Helper()
+	var body struct {
+		Error struct {
+			Code    string         `json:"code"`
+			Details map[string]any `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode error body: %v (%s)", err, w.Body.String())
+	}
+	return body.Error.Code, body.Error.Details
+}
+
+func TestAllStopWriter_CarriesReleaseBy(t *testing.T) {
+	stop := seededStop(t, nil)
+	s := New(Config{Addr: "127.0.0.1:0"})
+	cases := []struct {
+		name      string
+		id        Identity
+		wantOwner bool
+	}{
+		{name: "human", id: humanIn(""), wantOwner: true},
+		{name: "run-bound", id: Identity{Subject: "mcp:run:" + uuid.NewString(), TokenID: "tok"}, wantOwner: false},
+		{name: "anonymous", id: Identity{}, wantOwner: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := withIdentity(httptest.NewRequest(http.MethodPost, "/x", nil), tc.id)
+			w := httptest.NewRecorder()
+			s.writeRepositoryAllStop(w, req, "o/r", []allstop.Stop{stop})
+			if w.Code != http.StatusConflict {
+				t.Fatalf("status = %d, want 409", w.Code)
+			}
+			code, details := decodeAllStopError(t, w)
+			if code != allStopCode || details["next_step"] != allStopNextStep || details["repo"] != "o/r" {
+				t.Fatalf("code=%q details=%v; want repository_all_stop with repo and next_step fishhawk_all_stop", code, details)
+			}
+			rb, ok := details["release_by"].(map[string]any)
+			if !ok || rb["rule"] == "" || rb["verb"] == "" {
+				t.Fatalf("release_by = %v; want rule and verb", details["release_by"])
+			}
+			raw := w.Body.String()
+			if tc.wantOwner {
+				assertProse(t, tc.name+" 409", raw)
+				if subs, _ := rb["owner_subjects"].([]any); len(subs) != 1 || subs[0] != allStopTestOwner {
+					t.Fatalf("release_by.owner_subjects = %v; want [%s]", rb["owner_subjects"], allStopTestOwner)
+				}
+			} else {
+				assertNoProse(t, tc.name+" 409", raw)
+				if _, has := rb["owner_subjects"]; has {
+					t.Fatalf("%s release_by carries a subject: %v", tc.name, rb)
+				}
+			}
+			if !strings.Contains(raw, stop.StopID) {
+				t.Fatalf("409 is missing the stop id: %s", raw)
+			}
+		})
+	}
+}
+
+func TestAllStopWriter_IDsOnly(t *testing.T) {
+	stop := seededStop(t, uuidPtr(allStopAccountA))
+	s := New(Config{Addr: "127.0.0.1:0"})
+	req := withIdentity(httptest.NewRequest(http.MethodPost, "/x", nil), humanIn(allStopAccountA.String()))
+	w := httptest.NewRecorder()
+	s.writeRepositoryAllStop(w, req, "o/r", []allstop.Stop{stop}, renderIDsOnly)
+	assertNoProse(t, "renderIDsOnly 409", w.Body.String())
+	_, details := decodeAllStopError(t, w)
+	if rb, _ := details["release_by"].(map[string]any); rb == nil || rb["owner_subjects"] != nil {
+		t.Fatalf("renderIDsOnly release_by = %v; want rule and verb with no subject", details["release_by"])
+	}
+}
+
+func TestAllStopUnavailableWriter(t *testing.T) {
+	s := New(Config{Addr: "127.0.0.1:0"})
+	req := withIdentity(httptest.NewRequest(http.MethodPost, "/x", nil), humanIn(""))
+	w := httptest.NewRecorder()
+	s.writeRepositoryAllStopUnavailable(w, req, "o/r", errors.New("SECRET-dsn-detail"))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", w.Code)
+	}
+	code, details := decodeAllStopError(t, w)
+	if code != allStopUnavailableCode || details["repo"] != "o/r" {
+		t.Fatalf("code=%q details=%v; want repository_all_stop_unavailable naming the repo", code, details)
+	}
+	if strings.Contains(w.Body.String(), "SECRET-dsn-detail") {
+		t.Fatalf("503 renders the read error: %s", w.Body.String())
+	}
+}
+
+// --- GET /v0/runs/{id} --------------------------------------------------------
+
+type allStopRunFixture struct {
+	s    *Server
+	rr   *orchestratorRepo
+	fake *fakeAllStopStore
+}
+
+func newAllStopRunFixture(t *testing.T) *allStopRunFixture {
+	t.Helper()
+	f := &allStopRunFixture{rr: newOrchestratorRepo(), fake: newFakeAllStopStore()}
+	f.s = New(Config{Addr: "127.0.0.1:0", RunRepo: f.rr, AuditRepo: newHoldAudit(), AllStopStore: f.fake})
+	return f
+}
+
+func (f *allStopRunFixture) getRun(t *testing.T, runID uuid.UUID, id Identity) map[string]any {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/v0/runs/"+runID.String(), nil)
+	req.SetPathValue("run_id", runID.String())
+	req = withIdentity(req, id)
+	w := httptest.NewRecorder()
+	f.s.handleGetRun(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET run = %d %s; want 200", w.Code, w.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode run: %v", err)
+	}
+	return body
+}
+
+func allStopStopIDs(t *testing.T, block any) []string {
+	t.Helper()
+	m, ok := block.(map[string]any)
+	if !ok {
+		t.Fatalf("all_stop = %v; want an object", block)
+	}
+	stops, _ := m["stops"].([]any)
+	var ids []string
+	for _, s := range stops {
+		ids = append(ids, s.(map[string]any)["stop_id"].(string))
+	}
+	return ids
+}
+
+func TestGetRun_AllStopBlock_ReasonWithheldForRunBound(t *testing.T) {
+	f := newAllStopRunFixture(t)
+	rn := f.rr.seedRun()
+	stop := engageAllStopForTest(t, f.fake, nil, rn.Repo, allStopTestOwner, allStopTestReason)
+
+	human := f.getRun(t, rn.ID, humanIn(""))
+	if ids := allStopStopIDs(t, human["all_stop"]); len(ids) != 1 || ids[0] != stop.StopID {
+		t.Fatalf("human all_stop stop ids = %v; want [%s]", ids, stop.StopID)
+	}
+	assertProse(t, "human run read", renderJSON(t, human["all_stop"]))
+
+	for _, id := range []Identity{
+		{Subject: "mcp:run:" + rn.ID.String(), TokenID: "tok", Scopes: []string{"read:runs"}},
+		{}, // anonymous (V4)
+	} {
+		body := f.getRun(t, rn.ID, id)
+		if ids := allStopStopIDs(t, body["all_stop"]); len(ids) != 1 || ids[0] != stop.StopID {
+			t.Fatalf("%q all_stop stop ids = %v; want [%s]", id.Subject, ids, stop.StopID)
+		}
+		assertNoProse(t, "run read by "+id.Subject, renderJSON(t, body["all_stop"]))
+	}
+}
+
+func TestGetRun_AllStopAbsentWhenNoStopOrTerminal(t *testing.T) {
+	f := newAllStopRunFixture(t)
+	rn := f.rr.seedRun()
+	if body := f.getRun(t, rn.ID, humanIn("")); body["all_stop"] != nil || body["all_stop_unavailable"] != nil {
+		t.Fatalf("no stop: all_stop=%v all_stop_unavailable=%v; want both omitted", body["all_stop"], body["all_stop_unavailable"])
+	}
+	engageAllStopForTest(t, f.fake, nil, rn.Repo, allStopTestOwner, allStopTestReason)
+	f.rr.mu.Lock()
+	rn.State = run.StateSucceeded
+	f.rr.mu.Unlock()
+	if body := f.getRun(t, rn.ID, humanIn("")); body["all_stop"] != nil {
+		t.Fatalf("terminal run carries all_stop %v; want omitted", body["all_stop"])
+	}
+}
+
+func TestGetRun_AllStopUnavailableOnReadError(t *testing.T) {
+	f := newAllStopRunFixture(t)
+	rn := f.rr.seedRun()
+	engageAllStopForTest(t, f.fake, nil, rn.Repo, allStopTestOwner, allStopTestReason)
+	f.fake.readErr = errors.New("db down")
+	body := f.getRun(t, rn.ID, humanIn(""))
+	if body["all_stop_unavailable"] != true || body["all_stop"] != nil {
+		t.Fatalf("read error: all_stop=%v all_stop_unavailable=%v; want unavailable true and no block", body["all_stop"], body["all_stop_unavailable"])
+	}
+}
+
+// TestGetRun_AllStopKeyedOnRunAccount: an untenanted run reports a stop in
+// account A (every stop binds the untenanted runs); an account-B run does not.
+func TestGetRun_AllStopKeyedOnRunAccount(t *testing.T) {
+	f := newAllStopRunFixture(t)
+	untenanted := f.rr.seedRun()
+	inB := f.rr.seedRun()
+	f.rr.mu.Lock()
+	inB.AccountID = allStopAccountB.String()
+	f.rr.mu.Unlock()
+	engageAllStopForTest(t, f.fake, uuidPtr(allStopAccountA), untenanted.Repo, allStopTestOwner, allStopTestReason)
+	if body := f.getRun(t, untenanted.ID, humanIn("")); body["all_stop"] == nil {
+		t.Fatal("untenanted run: no all_stop; an A stop binds the untenanted runs")
+	}
+	if body := f.getRun(t, inB.ID, humanIn("")); body["all_stop"] != nil {
+		t.Fatalf("B run: all_stop %v; an A stop does not bind B", body["all_stop"])
+	}
+}
+
+// --- GET /v0/campaigns/{id}/status -------------------------------------------
+
+type allStopCampaignFixture struct {
+	s    *Server
+	cr   *fakeCampaignRepo
+	fake *fakeAllStopStore
+	c    *campaign.Campaign
+}
+
+func newAllStopCampaignFixture(t *testing.T) *allStopCampaignFixture {
+	t.Helper()
+	f := &allStopCampaignFixture{cr: newFakeCampaignRepo(), fake: newFakeAllStopStore()}
+	f.c = f.cr.seedCampaignWithItems("o/r", "issue:1", nil)
+	f.s = New(Config{Addr: "127.0.0.1:0", CampaignRepo: f.cr, AllStopStore: f.fake})
+	return f
+}
+
+func (f *allStopCampaignFixture) status(t *testing.T, id Identity) map[string]any {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/v0/campaigns/"+f.c.ID.String()+"/status", nil)
+	req.SetPathValue("campaign_id", f.c.ID.String())
+	req = withIdentity(req, id)
+	w := httptest.NewRecorder()
+	f.s.handleGetCampaignStatus(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("campaign status = %d %s; want 200", w.Code, w.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode campaign status: %v", err)
+	}
+	return body
+}
+
+func TestCampaignStatus_AllStopBlock(t *testing.T) {
+	f := newAllStopCampaignFixture(t)
+	if body := f.status(t, humanIn("")); body["all_stop"] != nil || body["all_stop_unavailable"] != nil {
+		t.Fatalf("no stop: all_stop=%v unavailable=%v; want both omitted", body["all_stop"], body["all_stop_unavailable"])
+	}
+	stop := engageAllStopForTest(t, f.fake, nil, "o/r", allStopTestOwner, allStopTestReason)
+	body := f.status(t, humanIn(""))
+	if ids := allStopStopIDs(t, body["all_stop"]); len(ids) != 1 || ids[0] != stop.StopID {
+		t.Fatalf("all_stop stop ids = %v; want [%s]", ids, stop.StopID)
+	}
+	assertProse(t, "human campaign status", renderJSON(t, body["all_stop"]))
+}
+
+func TestCampaignStatus_RunBoundCallerSeesStopIDsOnly(t *testing.T) {
+	f := newAllStopCampaignFixture(t)
+	stop := engageAllStopForTest(t, f.fake, nil, "o/r", allStopTestOwner, allStopTestReason)
+	body := f.status(t, Identity{Subject: "mcp:run:" + uuid.NewString(), TokenID: "tok", Scopes: []string{"read:runs"}})
+	if ids := allStopStopIDs(t, body["all_stop"]); len(ids) != 1 || ids[0] != stop.StopID {
+		t.Fatalf("run-bound all_stop stop ids = %v; want [%s]", ids, stop.StopID)
+	}
+	assertNoProse(t, "run-bound campaign status", renderJSON(t, body["all_stop"]))
+}
+
+// TestCampaignStatus_AnonymousSeesStopIDsOnly (V4).
+func TestCampaignStatus_AnonymousSeesStopIDsOnly(t *testing.T) {
+	f := newAllStopCampaignFixture(t)
+	stop := engageAllStopForTest(t, f.fake, nil, "o/r", allStopTestOwner, allStopTestReason)
+	body := f.status(t, Identity{})
+	if ids := allStopStopIDs(t, body["all_stop"]); len(ids) != 1 || ids[0] != stop.StopID {
+		t.Fatalf("anonymous all_stop stop ids = %v; want [%s]", ids, stop.StopID)
+	}
+	assertNoProse(t, "anonymous campaign status", renderJSON(t, body["all_stop"]))
+}
+
+func TestCampaignStatus_AllStopUnavailableOnReadError(t *testing.T) {
+	f := newAllStopCampaignFixture(t)
+	engageAllStopForTest(t, f.fake, nil, "o/r", allStopTestOwner, allStopTestReason)
+	f.fake.readErr = errors.New("db down")
+	body := f.status(t, humanIn(""))
+	if body["all_stop_unavailable"] != true || body["all_stop"] != nil {
+		t.Fatalf("read error: all_stop=%v unavailable=%v; want unavailable true and no block", body["all_stop"], body["all_stop_unavailable"])
+	}
+}
+
+// TestCampaignStatus_AllStopKeyedOnCampaignAccount: a campaign in account B
+// is not bound by an A stop, so the read must use the campaign's account.
+func TestCampaignStatus_AllStopKeyedOnCampaignAccount(t *testing.T) {
+	f := newAllStopCampaignFixture(t)
+	f.cr.mu.Lock()
+	f.cr.accounts[f.c.ID] = allStopAccountB.String()
+	f.cr.mu.Unlock()
+	engageAllStopForTest(t, f.fake, uuidPtr(allStopAccountA), "o/r", allStopTestOwner, allStopTestReason)
+	if body := f.status(t, humanIn(allStopAccountB.String())); body["all_stop"] != nil {
+		t.Fatalf("B campaign: all_stop %v; an A stop does not bind B", body["all_stop"])
+	}
+}
+
+// allStopAcctErrCampaignRepo fails only the campaign account read.
+type allStopAcctErrCampaignRepo struct{ *fakeCampaignRepo }
+
+func (allStopAcctErrCampaignRepo) GetCampaignAccountID(context.Context, uuid.UUID) (string, error) {
+	return "", errors.New("account read down")
+}
+
+// TestCampaignStatus_AllStopUnavailableOnAccountReadError: without the
+// campaign's account the admission scope is unknown, so the status read
+// reports all_stop_unavailable rather than guessing a scope.
+func TestCampaignStatus_AllStopUnavailableOnAccountReadError(t *testing.T) {
+	f := newAllStopCampaignFixture(t)
+	engageAllStopForTest(t, f.fake, nil, "o/r", allStopTestOwner, allStopTestReason)
+	f.s = New(Config{Addr: "127.0.0.1:0", CampaignRepo: allStopAcctErrCampaignRepo{f.cr}, AllStopStore: f.fake})
+	body := f.status(t, humanIn(""))
+	if body["all_stop_unavailable"] != true || body["all_stop"] != nil {
+		t.Fatalf("account read error: all_stop=%v unavailable=%v; want unavailable true and no block", body["all_stop"], body["all_stop_unavailable"])
+	}
+}
