@@ -2760,6 +2760,39 @@ What it runs:
     and pins into every gate (§ "Module lanes (#5819)"). Like every name here
     it takes effect at the next stack reload, and an empty value is not
     carried (the runner then uses its default, `0`: the sequential loop);
+  - every `FISHHAWK_ACCEPTANCE_PROVISIONER_*` variable that is set (ADR-086
+    decision 4, #5804): any provisioner name with a `_CMD`, `_TEARDOWN_CMD`,
+    `_TIMEOUT_SECS` or `_READY_TIMEOUT_SECS` suffix, carried verbatim through
+    the same family glob as the two families below. #4659 removed the built-in
+    `auto_preview` default, so a declared `target: {provisioner: dev_preview}`
+    resolves only where the runner's environment registers it. When the
+    operator leaves a pair unset, `_host_dispatch_env` also defaults it, into
+    the dispatcher's words only (never an exported or global parameter, so no
+    other `scripts/dev` child sees it): the `dev_preview` pair
+    (`FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD=scripts/dev preview`,
+    `..._TEARDOWN_CMD=scripts/dev preview-down`) and the legacy
+    `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` / `_TEARDOWN_CMD` pair to the same two
+    commands. The rules: an operator value from the shell or `.env` wins per
+    variable (an empty value is unset, so it takes the default), and a teardown
+    default accompanies ONLY a defaulted provision command, so an operator
+    `_CMD` suppresses its pair's teardown default (the runner's "a provision
+    command never receives a default teardown": it then logs
+    `acceptance_preview_teardown_missing`), while an operator `_TEARDOWN_CMD`
+    beside an unset `_CMD` keeps the defaulted `_CMD`. The legacy default
+    exists so runs admitted before the `target` declaration (their pinned spec
+    has none) keep provisioning through `legacy_env` while they drain; a
+    declaration takes precedence for every new run. To neutralise it, declare
+    `target: {provisioner: none}` or a named provisioner on the acceptance
+    stage, or set the legacy pair explicitly in `.env`. Retire the default (the
+    two legacy names in `_HD_PROVISIONER_DEFAULTS`) once every run admitted
+    before the declaration has drained. Until then an undeclared acceptance
+    stage in another repository under `FISHHAWK_MCP_ALLOWED_ROOTS` runs
+    `scripts/dev preview` there, instead of refusing `preview_unconfigured`.
+    Neither family reaches the untrusted preview binary: `_preview_branch_env`
+    is an `env -i` exec (§15m(p)). Only the host dispatcher's environment is
+    covered: the interactive MCP session resolves a declared provisioner from
+    the `fishhawk-mcp` process environment, which `scripts/dev` does not build
+    (`.env.example` names the registration step);
   - every `FISHHAWK_AGENT_ENV_*` and `FISHHAWK_ACCEPTANCE_ENV_*` variable, the
     runner's own operator passthrough families.
 
@@ -2948,6 +2981,13 @@ The next `scripts/dev up` or reload also clears it.
   `_host_dispatch_cap_args` table: unset and empty pass nothing, valid values
   pass their flags, each invalid class is refused per variable with no partial
   args, and a refused value is printed quoted.
+  HD-e3e (library mode, #5804) compares the exact sorted `FISHHAWK_ACCEPTANCE_(PROVISIONER|PREVIEW)_*` words
+  `_host_dispatch_env` builds, after unsetting both families: the four defaults;
+  family names with no default passed through; an operator `dev_preview` pair
+  winning; an operator `_CMD` alone suppressing the teardown default; an
+  operator teardown alone keeping the defaulted `_CMD`; an operator legacy pair
+  winning; an empty value read as unset; and `FISHHAWK_TEST_OVERLAP` still
+  carried exactly once beside the family.
 - **Stub-backed rows.** A compiled Go stub is built into
   `<tmp>/bin/fishhawk-mcp`, so the real argv rule matches it (approval
   condition G2: a shebang script would not). The reload rows scan with real
@@ -2964,6 +3004,10 @@ The next `scripts/dev up` or reload also clears it.
     (#5530): HD-u1 is also the unset-passes-no-flag row, HD-c2 (set values
     become flags), HD-c3 (invalid refuses, the pause kept), HD-c4 (a value only
     in `.env`) and HD-e2 (`FISHHAWK_HOST_CAPACITY` passthrough).
+    HD-e4 (#5804) is the provisioner registrations crossing the scrubbed exec: the
+    `dev_preview` and legacy defaults and an operator
+    `FISHHAWK_ACCEPTANCE_PROVISIONER_*` variable appear, whole lines each, in
+    the stub's recorded environment.
   - Stop: HD-s1, HD-s2 and HD-s3 (no pid file, dead pid, and a reused pid
     never signalled), HD-s3b (`ps` fails: degraded, still stopped), HD-s3d (G5:
     no unconfirmed SIGKILL), HD-s4 (drain timeout in each context), HD-s4e and
@@ -4796,6 +4840,12 @@ one word); the http-issuer and scheme-less-issuer refusals (non-zero, empty
 `FISHHAWKD_ADDR=$paddr` retained, invocation ordered after `.env` and before
 the worktree add, `_die` on refusal). Every control was deleted → RED →
 restored (record in the PR notes for #2473).
+
+`scripts/test-dev` 15m(p) (#5804) pins that the acceptance provisioner
+registrations never reach that untrusted exec: with exported
+`FISHHAWK_ACCEPTANCE_PROVISIONER_*` and `FISHHAWK_ACCEPTANCE_PREVIEW_CMD`
+sentinels, a real `env` run under the same `env -i` prefix prints neither
+family nor their values.
 
 ## Docs-site voice gate (E12.1 / [#2261](https://github.com/kuhlman-labs/fishhawk/issues/2261))
 

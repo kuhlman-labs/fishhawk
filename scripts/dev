@@ -3109,9 +3109,43 @@ _HD_ENV_PASSTHROUGH+=(FISHHAWK_GATE_MEMORY FISHHAWK_GATE_CPUS)
 # strict parser (configureGateIsolation), which pins it into every gate. It
 # takes effect at the next stack reload.
 _HD_ENV_PASSTHROUGH+=(FISHHAWK_TEST_OVERLAP)
+# #5804: the acceptance provisioner registrations (ADR-086 decision 4). #4659
+# removed the built-in `auto_preview` default, so a declared
+# `target: {provisioner: dev_preview}` resolves only when the runner's
+# environment registers FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD (and its
+# _TEARDOWN_CMD). _host_dispatch_env therefore carries every set
+# FISHHAWK_ACCEPTANCE_PROVISIONER_* variable (any provisioner name, _CMD,
+# _TEARDOWN_CMD, _TIMEOUT_SECS, _READY_TIMEOUT_SECS) through the same family glob
+# as the FISHHAWK_AGENT_ENV_* / FISHHAWK_ACCEPTANCE_ENV_* families, and, when the
+# operator left a pair unset, defaults it to this repository's own preview
+# commands. Each pair is (provision-var teardown-var). The dev_preview pair is
+# the registration a declaration resolves; the legacy FISHHAWK_ACCEPTANCE_PREVIEW_*
+# pair is defaulted to the same commands so a run admitted before the
+# declaration (its pinned spec has no `target`) keeps provisioning through the
+# runner's legacy_env path while it drains; a declaration takes precedence for
+# every new run. This is host tooling, not spec: workflows.yaml and the plan
+# schema are untouched (#1953, ADR-086). The rule per pair: an operator value
+# from the shell or .env wins per variable (an empty value is unset), and the
+# teardown default accompanies ONLY a defaulted provision command, so this
+# repository's `scripts/dev preview-down` is never paired with an operator's own
+# provision command (the runner's contract is that a provision command never
+# receives a default teardown). The defaults are written into _HD_ENV only,
+# never exported or set as shell globals, so every other scripts/dev child is
+# untouched. Neither family reaches the untrusted preview binary:
+# _preview_branch_env execs it under `env -i`, and the runner runs the hooks
+# under its credential-stripped gate environment.
+typeset -g _HD_PREVIEW_CMD_DEFAULT='scripts/dev preview'
+typeset -g _HD_PREVIEW_TEARDOWN_DEFAULT='scripts/dev preview-down'
+typeset -ga _HD_PROVISIONER_DEFAULTS
+_HD_PROVISIONER_DEFAULTS=(
+  FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD
+  FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_TEARDOWN_CMD
+  FISHHAWK_ACCEPTANCE_PREVIEW_CMD
+  FISHHAWK_ACCEPTANCE_PREVIEW_TEARDOWN_CMD)
 typeset -ga _HD_ENV
 _host_dispatch_env() {
   local token="$1" name
+  local cmd_var teardown_var
   _HD_ENV=(
     "PATH=${PATH}"
     "HOME=${HOME:-}"
@@ -3120,9 +3154,18 @@ _host_dispatch_env() {
     "FISHHAWK_BACKEND_URL=http://localhost:$(_healthz_port)"
   )
   for name in "${_HD_ENV_PASSTHROUGH[@]}" \
-      ${parameters[(I)FISHHAWK_AGENT_ENV_*]} ${parameters[(I)FISHHAWK_ACCEPTANCE_ENV_*]}; do
+      ${parameters[(I)FISHHAWK_AGENT_ENV_*]} ${parameters[(I)FISHHAWK_ACCEPTANCE_ENV_*]} \
+      ${parameters[(I)FISHHAWK_ACCEPTANCE_PROVISIONER_*]}; do
     if [[ -n "${(P)name:-}" ]]; then
       _HD_ENV+=("${name}=${(P)name}")
+    fi
+  done
+  # #5804: default each unset registration pair (see _HD_PROVISIONER_DEFAULTS).
+  for cmd_var teardown_var in "${_HD_PROVISIONER_DEFAULTS[@]}"; do
+    [[ -n "${(P)cmd_var:-}" ]] && continue
+    _HD_ENV+=("${cmd_var}=${_HD_PREVIEW_CMD_DEFAULT}")
+    if [[ -z "${(P)teardown_var:-}" ]]; then
+      _HD_ENV+=("${teardown_var}=${_HD_PREVIEW_TEARDOWN_DEFAULT}")
     fi
   done
   return 0
