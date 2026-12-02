@@ -473,10 +473,12 @@ var verifyEnvAllowPrefix = []string{"CGO_", "LC_"}
 // TestVerifyEnvDenied_RunAgentMarker pins it BY NAME on this side.
 //
 // FISHHAWK_VERIFY_ABSORB_NONCE gates scripts/test's flake-absorption attest
-// (#4229; the runner copy spells it verifyAbsorbNonceEnvVar). Only the runner
-// injects it, on its deciding full-form verify; the entry keeps an ambient
-// value out of every verify child. TestVerifyEnvDenied_AbsorbNonce pins it BY
-// NAME on this side.
+// (#4229) and its patch-coverage attest (#5825); the runner copy spells it
+// verifyAbsorbNonceEnvVar. Only the runner injects it, with a fresh value per
+// verify: on the fix loop's deciding full-form verify, on each run of the
+// single-shot committed gate, and on every executed merge-candidate pass. The
+// entry keeps an ambient value out of every verify child, including this
+// command's. TestVerifyEnvDenied_AbsorbNonce pins it BY NAME on this side.
 var verifyEnvDeny = map[string]struct{}{
 	"FISHHAWK_GITHUB_TOKEN":      {},
 	"FISHHAWK_GITLAB_TOKEN":      {},

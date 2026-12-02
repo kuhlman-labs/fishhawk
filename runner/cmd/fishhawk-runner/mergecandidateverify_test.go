@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -1400,6 +1401,276 @@ func TestMergeCandidateVerify_TrainReportCarriesBothAnchors(t *testing.T) {
 			}
 			if ship.MergeCandidateCandidateID != mcvTrainCandidateID || ship.MergeCandidateDiffBaseSHA != tipB {
 				t.Errorf("report anchors = %q/%q, want %q/%q", ship.MergeCandidateCandidateID, ship.MergeCandidateDiffBaseSHA, mcvTrainCandidateID, tipB)
+			}
+		})
+	}
+}
+
+// --- #5825: the nonce-bound patch-coverage attest ---
+
+// mcvForeignNonce is a well-formed 32-hex nonce the pass never injects.
+const mcvForeignNonce = "fedcba9876543210fedcba9876543210"
+
+// mcvNonceShape is the newVerifyAbsorbNonce shape: 128 bits as lowercase hex.
+var mcvNonceShape = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// mcvEnvValues returns every value env carries for key, in order.
+func mcvEnvValues(env []string, key string) []string {
+	var vs []string
+	for _, e := range env {
+		if v, ok := strings.CutPrefix(e, key+"="); ok {
+			vs = append(vs, v)
+		}
+	}
+	return vs
+}
+
+// mcvNonceRecorder records every verify call's extra env.
+type mcvNonceRecorder struct{ extras [][]string }
+
+// withMCVNonceVerify stubs the verify seam with an EXECUTED gate returning
+// outcome and out, where every @NONCE@ is replaced by the patch-coverage nonce
+// the pass injected into THAT call ("" when it injected none). It records each
+// call's extra env.
+func withMCVNonceVerify(t *testing.T, out, outcome string) *mcvNonceRecorder {
+	t.Helper()
+	r := &mcvNonceRecorder{}
+	orig := mergeCandidateVerifyFn
+	mergeCandidateVerifyFn = func(_ context.Context, _, _, _ string, _ time.Duration, _ []string, extra ...string) (agent.Event, string, string, gateDisposition) {
+		r.extras = append(r.extras, append([]string(nil), extra...))
+		nonce := strings.Join(mcvEnvValues(extra, verifyAbsorbNonceEnvVar), ",")
+		return agent.Event{}, strings.ReplaceAll(out, "@NONCE@", nonce), outcome, gateExecuted
+	}
+	t.Cleanup(func() { mergeCandidateVerifyFn = orig })
+	return r
+}
+
+// runMCVLog is runMCV that also returns the runner log.
+func runMCVLog(t *testing.T, cfg config, req mergeCandidateVerifyRequest) (upload.ShipPullRequestArgs, string) {
+	t.Helper()
+	installGateState(t, nil)
+	client := &crFakeUpload{}
+	var log strings.Builder
+	if code := runMergeCandidateVerifyStage(context.Background(), cfg, req, client,
+		&upload.IssuedKey{PrivateKey: make([]byte, 64)}, &log); code != exitOK {
+		t.Fatalf("exit = %d, want exitOK:\n%s", code, log.String())
+	}
+	if len(client.ships) != 1 {
+		t.Fatalf("ShipPullRequest calls = %d, want exactly 1", len(client.ships))
+	}
+	return client.ships[0], log.String()
+}
+
+// TestMergeCandidateVerifyFromPrompt_ReportPatchCoverage: the request carries
+// the backend's supports_patch_coverage_outcome, and only that.
+func TestMergeCandidateVerifyFromPrompt_ReportPatchCoverage(t *testing.T) {
+	for _, supports := range []bool{false, true} {
+		got := mergeCandidateVerifyFromPrompt(&upload.FetchedPrompt{MergeCandidateVerify: true,
+			MergeCandidateVerifyBranch: "b", MergeCandidateVerifyExpectedHeadSHA: "abc", MergeCandidateVerifyCause: "fan_in",
+			SupportsPatchCoverageOutcome: supports})
+		want := mergeCandidateVerifyRequest{Branch: "b", ExpectedHeadSHA: "abc", Cause: "fan_in", ReportPatchCoverage: supports}
+		if got == nil || *got != want {
+			t.Errorf("supports=%t: request = %+v, want %+v", supports, got, want)
+		}
+	}
+}
+
+// TestMergeCandidateVerify_PatchCovNonceInjected is control (l): every
+// executed pass, depth-1 and train, hands the gate exactly ONE fresh 32-hex
+// FISHHAWK_VERIFY_ABSORB_NONCE, and a train pass keeps its FISHHAWK_DIFF_BASE.
+// Two passes never share a nonce.
+func TestMergeCandidateVerify_PatchCovNonceInjected(t *testing.T) {
+	dispatch, tipA, tipB, tipCombined := mcvRepo(t)
+	rec := withMCVNonceVerify(t, "ok\n", "passed")
+	reqs := map[string]mergeCandidateVerifyRequest{
+		"depth-1 first":  {Branch: "a", ExpectedHeadSHA: tipA, Cause: "base_advance"},
+		"depth-1 second": {Branch: "a", ExpectedHeadSHA: tipA, Cause: "base_advance"},
+		"train":          mcvTrainReq(tipCombined, tipB),
+	}
+	seen := map[string]string{}
+	for _, name := range []string{"depth-1 first", "depth-1 second", "train"} {
+		rec.extras = nil
+		_, ship := runMCV(t, mcvCfg(dispatch, "echo ok"), reqs[name])
+		if ship.MergeCandidateResult != mergeCandidatePassed || len(rec.extras) != 1 {
+			t.Fatalf("%s: result = %q (%s), verify calls = %d; want passed and 1", name, ship.MergeCandidateResult, ship.MergeCandidateReason, len(rec.extras))
+		}
+		nonces := mcvEnvValues(rec.extras[0], verifyAbsorbNonceEnvVar)
+		if len(nonces) != 1 || !mcvNonceShape.MatchString(nonces[0]) {
+			t.Fatalf("%s: gate extra env %q, want exactly one 32-hex %s entry", name, rec.extras[0], verifyAbsorbNonceEnvVar)
+		}
+		if prev, dup := seen[nonces[0]]; dup {
+			t.Errorf("%s reused the nonce of %s: %s", name, prev, nonces[0])
+		}
+		seen[nonces[0]] = name
+		bases := mcvEnvValues(rec.extras[0], mergeCandidateDiffBaseEnv)
+		if name == "train" && (len(bases) != 1 || bases[0] != tipB) {
+			t.Errorf("train gate %s = %q, want exactly [%s]", mergeCandidateDiffBaseEnv, bases, tipB)
+		}
+		if name != "train" && len(bases) != 0 {
+			t.Errorf("%s gate carried %s = %q, want none", name, mergeCandidateDiffBaseEnv, bases)
+		}
+	}
+}
+
+// TestMergeCandidateVerify_PatchCovShipsAttest: with the capability, an
+// executed pass ships the outcome its OWN nonce attests, and every
+// unattested shape ships skipped; the recorded outcome and reason are on the
+// merge_candidate_verify_reported log line.
+func TestMergeCandidateVerify_PatchCovShipsAttest(t *testing.T) {
+	dispatch, tipA, tipB, tipCombined := mcvRepo(t)
+	const line = verifyPatchCovAttestPrefix + " @NONCE@ "
+	cases := []struct {
+		name, out, outcome string
+		train              bool
+		wantResult         string
+		wantOutcome        string
+		wantReason         string
+	}{
+		{"passed attest", "ok\n" + line + "outcome=passed reason=gate_passed\n", "passed", false, mergeCandidatePassed, "passed", "gate_passed"},
+		{"train passed attest", line + "outcome=passed reason=gate_passed\n", "passed", true, mergeCandidatePassed, "passed", "gate_passed"},
+		{"failed attest on a red pass", "--- FAIL: TestX\nFAIL\n" + line + "outcome=failed reason=gate_failed\n", "failed", false, mergeCandidateFailed, "failed", "gate_failed"},
+		{"tests_failed attest on a red pass", "--- FAIL: TestX\nFAIL\n" + line + "outcome=skipped reason=tests_failed\n", "failed", false, mergeCandidateFailed, "skipped", "tests_failed"},
+		{"not_applicable attest", line + "outcome=not_applicable reason=no_changed_go_packages\n", "passed", false, mergeCandidatePassed, "not_applicable", "no_changed_go_packages"},
+		{"foreign nonce", verifyPatchCovAttestPrefix + " " + mcvForeignNonce + " outcome=passed reason=gate_passed\n", "passed", false, mergeCandidatePassed, "skipped", patchCovReasonAttestUnparsable},
+		{"no attest line", "ok\n", "passed", false, mergeCandidatePassed, "skipped", patchCovReasonAttestUnparsable},
+		{"duplicate right-nonce lines", line + "outcome=passed reason=gate_passed\n" + line + "outcome=failed reason=gate_failed\n", "passed", false, mergeCandidatePassed, "skipped", patchCovReasonAttestUnparsable},
+		{"malformed attest", line + "outcome=great reason=gate_passed\n", "passed", false, mergeCandidatePassed, "skipped", patchCovReasonAttestUnparsable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			withMCVNonceVerify(t, tc.out, tc.outcome)
+			req := mergeCandidateVerifyRequest{Branch: "a", ExpectedHeadSHA: tipA, Cause: "base_advance"}
+			if tc.train {
+				req = mcvTrainReq(tipCombined, tipB)
+			}
+			req.ReportPatchCoverage = true
+			ship, log := runMCVLog(t, mcvCfg(dispatch, "echo ok"), req)
+			if ship.MergeCandidateResult != tc.wantResult {
+				t.Fatalf("result = %q (%s), want %q", ship.MergeCandidateResult, ship.MergeCandidateReason, tc.wantResult)
+			}
+			if ship.PatchCoverageOutcome != tc.wantOutcome {
+				t.Errorf("shipped patch_coverage_outcome = %q, want %q", ship.PatchCoverageOutcome, tc.wantOutcome)
+			}
+			lines := logLines(log, "merge_candidate_verify_reported")
+			want := fmt.Sprintf(`"patch_coverage_outcome":%q,"patch_coverage_reason":%q`, tc.wantOutcome, tc.wantReason)
+			if len(lines) != 1 || !strings.Contains(lines[0], want) {
+				t.Errorf("merge_candidate_verify_reported = %q, want one line carrying %s", lines, want)
+			}
+		})
+	}
+}
+
+// TestMergeCandidateVerify_PatchCovNotExecutedShipsNothing: a not_executed
+// result carries NO patch_coverage_outcome even with the capability. The
+// gate-skipped arm runs verify and its output carries a VALID right-nonce
+// passed attest, so only the executed-only guard in mergeCandidateVerify keeps
+// it off the report; the head-moved arm never runs verify, so only the
+// stage's empty-outcome guard keeps a zero-value skipped off it.
+func TestMergeCandidateVerify_PatchCovNotExecutedShipsNothing(t *testing.T) {
+	dispatch, tipA, tipB, _ := mcvRepo(t)
+	attest := verifyPatchCovAttestPrefix + " @NONCE@ outcome=passed reason=gate_passed\n"
+	cases := map[string]struct {
+		req        mergeCandidateVerifyRequest
+		wantReason string
+	}{
+		"gate skipped": {mergeCandidateVerifyRequest{Branch: "a", ExpectedHeadSHA: tipA, Cause: "base_advance"}, mcReasonGateSkipped},
+		"head moved":   {mergeCandidateVerifyRequest{Branch: "a", ExpectedHeadSHA: tipB, Cause: "base_advance"}, mcReasonHeadMoved},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			rec := withMCVNonceVerify(t, attest, "skipped")
+			tc.req.ReportPatchCoverage = true
+			ship, log := runMCVLog(t, mcvCfg(dispatch, "echo ok"), tc.req)
+			if ship.MergeCandidateResult != mergeCandidateNotExecuted || !strings.HasPrefix(ship.MergeCandidateReason, tc.wantReason) {
+				t.Fatalf("result/reason = %q/%q, want not_executed/%s", ship.MergeCandidateResult, ship.MergeCandidateReason, tc.wantReason)
+			}
+			if name == "gate skipped" && len(rec.extras) != 1 {
+				t.Fatalf("verify calls = %d, want 1 (the arm must reach the gate)", len(rec.extras))
+			}
+			if ship.PatchCoverageOutcome != "" {
+				t.Errorf("not_executed report shipped patch_coverage_outcome = %q, want none", ship.PatchCoverageOutcome)
+			}
+			if lines := logLines(log, "merge_candidate_verify_reported"); len(lines) != 1 || strings.Contains(lines[0], "patch_coverage") {
+				t.Errorf("merge_candidate_verify_reported = %q, want one line with no patch_coverage field", lines)
+			}
+		})
+	}
+}
+
+// TestMergeCandidateVerify_PatchCovWithoutCapabilityShipsNothing is control
+// (m): with a valid right-nonce passed attest but no
+// supports_patch_coverage_outcome, the report carries no key, so an older
+// backend's DisallowUnknownFields decode never sees it.
+func TestMergeCandidateVerify_PatchCovWithoutCapabilityShipsNothing(t *testing.T) {
+	dispatch, tipA, _, _ := mcvRepo(t)
+	withMCVNonceVerify(t, verifyPatchCovAttestPrefix+" @NONCE@ outcome=passed reason=gate_passed\n", "passed")
+	ship, _ := runMCVLog(t, mcvCfg(dispatch, "echo ok"),
+		mergeCandidateVerifyRequest{Branch: "a", ExpectedHeadSHA: tipA, Cause: "base_advance"})
+	if ship.MergeCandidateResult != mergeCandidatePassed {
+		t.Fatalf("result = %q (%s), want passed", ship.MergeCandidateResult, ship.MergeCandidateReason)
+	}
+	if ship.PatchCoverageOutcome != "" {
+		t.Errorf("patch_coverage_outcome = %q without the capability, want none", ship.PatchCoverageOutcome)
+	}
+}
+
+// TestRun_MergeCandidateVerifyShipsPatchCoverage drives the real run() and the
+// REAL committed-tree gate with a served supports_patch_coverage_outcome: the
+// verify command prints the attest with the nonce it SAW, so the report ships
+// passed only when the pass injected the nonce into the gate env. An ambient
+// FISHHAWK_VERIFY_ABSORB_NONCE is exported and must never reach the gate (it
+// would print a foreign nonce and ship skipped). Without the capability the
+// same pass ships no key.
+func TestRun_MergeCandidateVerifyShipsPatchCoverage(t *testing.T) {
+	for _, supports := range []bool{true, false} {
+		t.Run(fmt.Sprintf("supports=%t", supports), func(t *testing.T) {
+			dispatch, tipA, _, _ := mcvRepo(t)
+			implementEnv(t, "acme/widgets", "main")
+			installGateState(t, nil)
+			t.Setenv(verifyAbsorbNonceEnvVar, mcvForeignNonce)
+			withFakeInvoker(t, &fakeInvoker{
+				canned:   agent.Result{OK: true},
+				onInvoke: func(int, agent.Invocation) { t.Error("the agent was invoked on a verify-only pass") },
+			})
+			fu := newFakeUploader(t)
+			fu.promptResp = &upload.FetchedPrompt{
+				StageID: "stage-mcv", StageType: "implement", Prompt: "implement", PromptHash: "h",
+				VerifyCommand:                       `echo "` + verifyPatchCovAttestPrefix + ` ${` + verifyAbsorbNonceEnvVar + `-} outcome=passed reason=gate_passed" >&2`,
+				VerifyTimeoutSeconds:                60,
+				MergeCandidateVerify:                true,
+				MergeCandidateVerifyBranch:          "a",
+				MergeCandidateVerifyExpectedHeadSHA: tipA,
+				MergeCandidateVerifyCause:           "base_advance",
+				SupportsPatchCoverageOutcome:        supports,
+			}
+			withFakeUploader(t, fu)
+			var stderr strings.Builder
+			if got := run([]string{
+				"--run-id", "11111111-2222-3333-4444-555555555555",
+				"--backend-url", "https://api.fishhawk.test",
+				"--workflow", "feature_change", "--stage", "implement",
+				"--stage-id", "stage-mcv",
+				"--working-dir", dispatch,
+				"--fetch-prompt", "--upload-trace",
+			}, &stderr); got != exitOK {
+				t.Fatalf("run = %d, want exitOK:\n%s", got, stderr.String())
+			}
+			if len(fu.gotPRCalls) != 1 {
+				t.Fatalf("ShipPullRequest calls = %d, want 1:\n%s", len(fu.gotPRCalls), stderr.String())
+			}
+			ship := fu.gotPRCalls[0]
+			if ship.MergeCandidateResult != mergeCandidatePassed {
+				t.Fatalf("result = %q (%s), want passed; tail:\n%s", ship.MergeCandidateResult, ship.MergeCandidateReason, ship.MergeCandidateOutputTail)
+			}
+			if strings.Contains(ship.MergeCandidateOutputTail, mcvForeignNonce) {
+				t.Errorf("the ambient nonce reached the gate: %q", ship.MergeCandidateOutputTail)
+			}
+			want := ""
+			if supports {
+				want = patchCoverageOutcomePassed
+			}
+			if ship.PatchCoverageOutcome != want {
+				t.Errorf("patch_coverage_outcome = %q, want %q; tail:\n%s", ship.PatchCoverageOutcome, want, ship.MergeCandidateOutputTail)
 			}
 		})
 	}
