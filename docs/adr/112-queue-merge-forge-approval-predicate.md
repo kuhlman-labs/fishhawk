@@ -13,7 +13,7 @@ applies_to: []
 
 # ADR-112: Amend ADR-093 D6: a transferred approval needs a fresh, trusted forge approval at the verified head; an undeterminable or missing one HOLDS rather than ejects on a non-blocked PR
 
-**Status: accepted (v4.1, ratified by the Captain 2026-10-22). Amended by A1 (R3 clarifications), ratified by the Captain 2026-10-23; by A2 (re-probe due time and round-robin), ratified 2026-10-28; and by A3 (retryable merge-gate legs wait or yield, never drop intent before dispatch), ratified 2026-10-30.**
+**Status: accepted (v4.1, ratified by the Captain 2026-10-22). Amended by A1 (R3 clarifications), ratified by the Captain 2026-10-23; by A2 (re-probe due time and round-robin), ratified 2026-10-28; by A3 (retryable merge-gate legs wait or yield, never drop intent before dispatch), ratified 2026-10-30; and by A4 (a passed head held only by the merge overlap guard steps aside after a bounded wait), ratified 2026-12-01.**
 - **Review history:**
   - v1: Codex (reject, 10 findings) and fable (approve_with_concerns, 12 findings).
   - v2: Opus, substituting for Codex during its quota outage (reject, 14 findings), and fable (approve_with_concerns, 6 new findings).
@@ -408,3 +408,165 @@ Each re-probe adds one check-runs listing to its cost, bounded by that interval 
   - dedupe;
   - a trigger inside the interval schedules one follow-up and is not dropped.
 - A3.6: a delayed re-probe cannot overwrite a newer tier-2 reason.
+
+## Amendment A4: a passed head held only by the merge overlap guard steps aside after a bounded wait
+
+Ratification: Captain, 2026-12-01 (issue #5881), ratifying the text as converged in the operator's ADR review (docs/adr/README.md § "Drafting and review"; three rounds, then a Captain-granted confirming round scoped to the r3-to-r4 diff: Astra gpt-6-astra APPROVE, Fable claude-fable-5-2 APPROVE_WITH_NITS, two lows), with errata E5 and E6 (Fable-supplied: "on an automatic re-probe" in A4.5's reason-precedence bullet, and the positive forced-clear fixture), which the Captain accepted. No reviewer saw the final text with E5 and E6. The Captain also confirmed the 20-minute default of the overlap wait. Recorded by the operator. It changes no front-matter field.
+
+**Context.**
+- **What the line does today.**
+  - Merge-on-pass runs the merge overlap guard at step 5 with no override. Any refusal returns the held outcome `overlap_refused` (`backend/internal/server/merge_queue_merge.go:1078-1090`).
+  - A held outcome stops the pump, and the next pump re-decides (`backend/internal/server/merge_candidate_queue.go:546`).
+  - While the head is live, admission admits nothing else on the base (`backend/internal/mergequeue/store.go:613-615`; ADR-093 D2).
+- **Nothing bounds that hold.**
+  - `overlap_refused` is a non-transient hold, outside the #4748 expired-wait enforcement (`backend/internal/server/merge_queue_yield.go:320-332`).
+  - A3.1 leaves the guard with existing row-1 behaviour.
+- **What still blocks after ADR-115 A2.** ADR-115 Amendment A2 (#5750, implemented by #5751) narrowed the guard's blockers to a live conflict-resolution pass. Two kinds of hold remain:
+  - **A conflict-resolution pass on an overlapping path.** The one measured hold lasted 9 min (ADR-115 A2, Context).
+  - **The fail-closed refusals.** None of these has a time bound imposed by the guard:
+    - an undeterminable trigger state;
+    - a stranded `running` conflict-resolution pass, until it is reaped;
+    - `run_list_truncated`;
+    - `changed_paths_unavailable`;
+    - `overlap_undetermined` (`changed_files_capped`, `rename_source_unknown`, `scope_unresolved`);
+    - the 502 `overlap_check_failed`.
+
+    Sources: `backend/internal/server/merge_overlap_guard.go:99-103`, `:405-411`, `:452-469`; `backend/internal/server/docs/merge-queue.md`, § "Merge overlap guard".
+- **Evidence (#5846).** On 2026-11-30, before A2 shipped, three green heads held the line this way. At 23:16Z #5820 (PR #5830) held it for 30–40 min, while two entries that did not overlap the blocker waited.
+- **The trade.**
+  - During the hold, this base makes no verification progress. Shared host capacity may serve other work.
+  - A head that steps aside keeps its pass. At effective depth 1, ADR-152 D3 re-admits a level head on that pass (`backend/internal/server/merge_candidate_queue.go:974-981`).
+  - A landing ahead of it can require another advance and verify pass, about 1,400 s when a new pass is required (ADR-152, Context). The existing verdict-transfer rules remain available.
+  - So short holds should wait, and long or unbounded holds should not.
+- **Unchanged and out of scope:** #5740, which asks for an override on a live entry.
+
+**Decision.** R3 and A3 are amended as follows, at effective depth 1. Everything else in R3, A1, A2 and A3 stands.
+
+**A4.1 Scope.**
+- An *overlap hold* is a merge-on-pass decision at effective depth 1 that the guard holds, for a `live` entry in phase `passed` that carries merge intent. Any guard refusal counts.
+- A4 does not cover:
+  - inline `merge_run` or the delegated `may_merge` arm, which refuse and do not hold;
+  - any other held outcome;
+  - the guard itself.
+
+**A4.2 The overlap wait.**
+- **The anchor.** The first overlap hold stamps a persisted `overlap_wait_started_at` on the entry. It is a COALESCE stamp, so later holds never move it.
+  - **What it survives:** `Unadmit`, a readvance, re-admission, a stale re-claim and a fishhawkd restart, as `approval_wait_started_at` does.
+  - **What clears it:**
+    - a merge-on-pass decision that passes step 5;
+    - a committed yield of any reason;
+    - the entry settling;
+    - a base-ref retarget (A1.2).
+  - Expiry is judged on the database clock.
+- **The bound.** `FISHHAWKD_MERGE_QUEUE_OVERLAP_WAIT` (fishhawkd `--merge-queue-overlap-wait`).
+  - It must be positive: a non-positive or unparseable value refuses startup.
+  - The default is 20 minutes, a provisional latency policy a little under one measured line turn (ADR-152, Consequences).
+  - It is independent of the approval and merge-gate waits, and it spends no A3.7 hold-budget token.
+- **Before expiry,** an overlap hold is unchanged.
+
+**A4.3 The step-aside.**
+- **Where it runs.** A third in-lock enforcement, beside the expired-wait and merge-gate enforcements, applies an expired overlap hold.
+  - It runs under the run's merge-intent lock, after `mergeOnPassPreYieldRefusal`: the entry is re-read (`live`, the same epoch, phase `passed`), the in-flight registry is checked, and any ADR-109 dispatch claim holds the entry (`backend/internal/server/merge_queue_yield.go:385-409`).
+  - A claimed entry therefore never steps aside.
+- **One store operation.** A new transaction-scoped store operation does the following under the per-base lock, with the admission-epoch and phase-`passed` compare-and-swap:
+  1. **The selection.** It evaluates admission's held-entry selection as if this entry were not live. That is the same skip rules, the ADR-152 D2 occupancy gate as Amendment A2 qualifies it, and any barrier admission enforces. Rules admission adds later apply by construction. The evaluation writes nothing: an occupant entry that admission would only reposition counts as not selectable.
+  2. **The yield.** Only if that selection returns an entry does it yield this entry, with reason `merge_overlap_held`, and set the overlap obligation (A4.5) in the same transaction.
+
+  Forge eligibility stays outside the transaction: selection does not guarantee that the selected entry verifies or lands.
+- **After the yield.** `merge_queue_yielded` is appended (site `merge_on_pass`), and the pump continues.
+- **No selectable entry.** Nothing is written. The head keeps holding, its anchor kept, and each pump re-checks. A single-entry line therefore never steps aside.
+
+**A4.4 What the yielded entry keeps.**
+- **It keeps:**
+  - its merge intent;
+  - its effective order key;
+  - its A3.7 episode, hold budget and approval anchor;
+  - its recorded pass.
+- **On re-admission** at effective depth 1, a level head with a valid existing pass follows ADR-152 D3, with no new pass. Otherwise the ordinary admission, advancement and verification rules apply, including the ADR-096 and ADR-098 verdict transfer, unchanged.
+
+**A4.5 The overlap obligation and clearing.**
+- **The obligation.** A committed `merge_overlap_held` yield sets a persisted overlap obligation, `overlap_yielded_at`, the yield instant.
+  - It survives reason transitions and re-anchoring, as A3.6's row-4 flag does.
+  - Every write to it participates in the `yield_revision` compare-and-swap.
+- **A fourth clear condition.** While the obligation is set, A3.4 gains one. The merge overlap guard, run for the row's run at the current anchored head with no override, must admit.
+- **Ending the obligation.** It ends at any clear at which the guard admitted, automatic or forced (A3.9), or when the episode ends. Unlike A3.6's row-4 flag, it does not survive a forced clear, because force never bypasses the fourth condition.
+- **Reason precedence.** In A3.5, a guard refusal is a fifth, lowest tier. An automatic re-probe of an obligated row reads the guard only when A3.4's conditions 1 to 3 hold, so on an automatic re-probe the reason `merge_overlap_held` is stored only when the guard is the sole blocker. An A3.9 forced re-probe keeps its exception to condition 2, but must satisfy conditions 1 and 3 and obtain the guard's admission before it clears. Reason transitions keep A3.5's in-place update and A3.6's revision compare-and-swap. While a higher tier holds, the row shows that tier's reason and keeps the obligation.
+- **Operator force.** A3.9's force never bypasses the fourth condition.
+- **After a clear.** The row rejoins at its effective order key, subject to the existing admission order and barriers. It never preempts a `live` entry (ADR-150 D4).
+
+**A4.6 Page, not bypass.**
+- **When it pages.** A row that is currently yielded, and whose overlap obligation is older than the approval wait (`overlap_yielded_at`), is paged once per obligation through stall watch.
+- **No bypass and no cap.** The row may step aside again on a later overlap hold. Nothing here overrides the guard.
+
+**A4.7 Visibility.**
+- `merge_overlap_held` joins R5's `yield_reason` vocabulary, with `next_step: retry_after`.
+- For the overlap tier, `yield_detail` carries only the refusal code and the blocker and undetermined counts. It never carries another run's id, stage or path (#4582). A3.5's naming of lower tiers is unchanged.
+
+**A4.8 What this changes in the record.**
+- A3.1's "the overlap guard" reads "the overlap guard, except as A4 provides at merge-on-pass".
+- A3's Residuals line on the overlap-guard hold (#4803), already narrowed by ADR-115 A2, is narrowed further by A4.
+- ADR-093 D2 and D3 are unchanged. A4 adds a yield cause, as R3 did.
+
+**Directions (not decided here; each requires an amendment).**
+- **Depth above 1.** Place the guard in ADR-150 D5's landing order before the reservation and the claim, and refuse a step-aside atomically while a reservation stands. A position-1 yield invalidates up to *d* candidates under ADR-150 D4. Until then, A4 does not apply above effective depth 1.
+- **A settle trigger.** Re-probe obligated rows when an implement stage of the account and repository leaves `dispatched` or `running`, or a conflict-resolution trigger is consumed. This needs deduplication, a minimum interval and bounded fan-out, as A3.8 has. Until then, the A2 sweep is the path.
+- **An ADR-156 window.** Count an opened, waiting operator merge window as selectable work, so an overlap-held head yields to it. This follows the window's implementation (#5753).
+
+**Consequences.**
+- **Liveness.** At depth 1, no guard refusal holds a line that has selectable work for much longer than the overlap bound: the yield lands on the first qualifying pump after expiry. A held head with nothing selectable behind it keeps the line.
+- **Cost.**
+  - A landing ahead of a stepped-aside head can require another advance and verify pass before it re-takes the line, unless verdict transfer applies.
+  - A hold shorter than the bound is unchanged.
+  - Throughput improvement is not guaranteed.
+- **Unchanged:**
+  - the guard's refusal policy, its existing merge call sites and ADR-115 A2. A4.5 also evaluates the guard during re-probes of obligated rows;
+  - ADR-150;
+  - ADR-152 and its Amendment A2;
+  - ADR-156;
+  - #5740.
+
+**Risks and residuals.**
+- **A blocker that overlaps the next entry.** That entry is held by the same guard in turn. It starts its own wait, and steps aside only if something is selectable behind it.
+- **Depth above 1.** Overlap holds above depth 1 keep today's unbounded behaviour until the Direction is decided.
+- **ADR-156's "long wait" residual stands.** A waiting window still waits on an overlap-held head.
+- **A stale anchor.** The bound runs from the first observed hold. A hold observed again after a head move and a re-verify may step aside at once.
+- **Repeated step-asides.** A head that meets a new blocker each time it re-takes the line pays one hold, and possibly one verify pass, per cycle, unpaged. A follow-up would trigger on a count per episode.
+- **Re-take lag.** Without the settle trigger, re-take waits for the A2 sweep's backoff.
+- **The page depends on stall watch.** Stall watch is off by default in fishhawkd (`--enable-stall-watch`).
+- **The guard's TOCTOU window** is unchanged.
+
+**Costs.**
+- One migration: `overlap_wait_started_at` and `overlap_yielded_at` on `merge_candidate_queue_entries`.
+- A new knob, `FISHHAWKD_MERGE_QUEUE_OVERLAP_WAIT`.
+- A store operation that selects and yields in one transaction.
+- An OpenAPI `MergeQueueYieldReason` value, plus `v0.md`.
+
+**Evidence the implementation must carry.** Each item is a test, and each control has a counterfactual that turns its test RED:
+- **The wait.**
+  - An overlap hold shorter than the bound never yields.
+  - At expiry, with a selectable entry, the head yields `merge_overlap_held` and the next entry is admitted in the same pump.
+  - Holds by a blocker, an undetermined state and a 502 each step aside.
+  - A non-overlap hold never does.
+- **The anchor.** An actual `UnadmitPassed` plus re-admission cycle (epoch increased), and a restart, keep it. A yield, passing step 5, a base-ref retarget and a settle each clear it. A non-positive or unparseable knob value refuses startup.
+- **Selection.**
+  - With only yielded entries behind, the head keeps holding.
+  - With a foreign occupancy, the head keeps holding.
+  - With the occupant's own entry eligible under ADR-152 A2, the head yields.
+  - If no selectable entry remains when the selection-and-yield transaction judges it, nothing is yielded.
+  - If the selected entry is removed after the yield commits but before admission, the head stays yielded, the pump ends normally, and automatic clearing still requires A4.5. A counterfactual that clears or re-admits the head because the selected entry disappeared fails this test. Then make the guard admit with every other clear condition met and the base unmoved: the eligible level head clears, rejoins and merges on its existing pass without a new pass.
+  - A head that is its base's own occupant never steps aside.
+- **Never displaced.** A dispatch claim, or a merge in flight, prevents the step-aside.
+- **The obligation.**
+  - Overlap, then a red check, then green while the guard still refuses: the row stays yielded. Its reason moves to the merge-gate reason and back to `merge_overlap_held` with `retry_after`, in place, with `yielded_at` and `overlap_yielded_at` unchanged.
+  - With every clear condition met, the row clears and rejoins at its order key.
+  - A stale `yield_revision` cannot clear it.
+  - The obligation survives a re-anchor.
+  - An obligated row with a dismissed approval shows the approval reason and `approve_pr`, not `merge_overlap_held`.
+  - An operator-forced re-attempt does not clear an obligated row while the guard refuses. With the guard admitting, conditions 1 and 3 met and the row-4 flag set, it clears without a fresh snapshot: the overlap obligation ends and the row-4 flag survives.
+- **Re-take.**
+  - On an unmoved base, an eligible level head merges on its existing pass with no new pass.
+  - On a moved base, a fixture that is not eligible for verdict transfer re-verifies. An eligible fixture in transfer-enforce mode keeps the existing transfer behaviour.
+  - Removing pass reuse or transfer makes the corresponding test fail.
+- **The page.** It fires once per obligation past the approval wait, and only while the row is yielded.
+- **Visibility.** `yield_detail` carries no other run's id or path.
+- **Unchanged paths.** Inline `merge_run` and the delegated arm behave as before.
