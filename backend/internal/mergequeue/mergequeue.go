@@ -320,6 +320,9 @@ type OwnershipSnapshot struct {
 	// OtherReservations names the other runs holding an unresolved landing
 	// reservation on the base's train.
 	OtherReservations []uuid.UUID
+	// MergeWindowInEffect names the operator merge window IN EFFECT on the
+	// base (ADR-156 D5), or nil; it owns the base against every run.
+	MergeWindowInEffect *uuid.UUID
 }
 
 // BaseOwnedError is ErrBaseOwned with the snapshot that decided it.
@@ -332,6 +335,9 @@ func (e *BaseOwnedError) Error() string {
 	own := ""
 	if (s.OwnLive || s.OwnHeld) && !s.OwnEntryIntent {
 		own = ", own entry without merge intent"
+	}
+	if s.MergeWindowInEffect != nil {
+		own += ", operator merge window " + s.MergeWindowInEffect.String() + " in effect"
 	}
 	return fmt.Sprintf("%v: %s %s (live %d, held %d, occupancies %d, reservations %d%s)", ErrBaseOwned,
 		s.Repo, s.BaseRef, len(s.OtherLive), len(s.OtherHeld), len(s.OtherOccupancies), len(s.OtherReservations), own)
