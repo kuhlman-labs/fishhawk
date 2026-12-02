@@ -165,12 +165,31 @@ var gateEnvAllowPrefix = []string{"CGO_", "LC_"}
 // flip their "operator" cases once scripts/is-run-agent reads it (#3947).
 //
 // verifyAbsorbNonceEnvVar (FISHHAWK_VERIFY_ABSORB_NONCE, #4229) is the
-// per-invocation nonce that gates scripts/test's flake-absorption attest. The
-// runner injects it through extraEnv on the deciding full-form verify only;
-// this entry (redundant with default-deny, like the three above) keeps an
-// ambient value from ever reaching a scoped verify, the absorb re-run, or any
-// other gate child, where a known value would let printed output forge the
-// attest.
+// per-invocation nonce that gates scripts/test's flake-absorption attest and,
+// since #5825, its patch-coverage attest (ADR-157 D2(b)). The runner injects a
+// FRESH value through extraEnv, appended after this sanitization, at exactly
+// these sites:
+//
+//   - runVerifyFixLoop: the (c2) full re-verify and the #5693 direct full
+//     form (each also the absorb's decidingNonce); every slice-gate hooked
+//     verify (the decidingNonce only when the hook widened it to full); and
+//     the empty-package-set full form, which gets a patch-coverage nonce only
+//     (decidingNonce stays "", so it never absorbs);
+//   - runVerifyGateCommittedAttested: EACH runVerifyCommittedTree execution of
+//     the single-shot committed gate (the initial run and every re-run), the
+//     attest parsed from the deciding execution only;
+//   - mergeCandidateVerify: every EXECUTED merge-candidate pass, depth-1 and
+//     train.
+//
+// No other verify carries one: the scoped pre-pass, the absorb re-run, the
+// #960 strict re-verify and the plain runVerifyGateCommitted wrapper. This
+// entry (redundant with default-deny, like the three above) keeps an ambient
+// value from ever reaching any gate child, where a known value would let
+// printed output forge either attest. scripts/test captures and unsets the
+// variable before any child runs, and prints no nonce-bearing line until
+// every `go test` child of the run has exited (#5825 approval condition 1):
+// a test that reads the output stream back cannot learn the nonce from it
+// (scripts/README.md § "Patch-coverage attest (#5825)").
 var gateEnvDeny = map[string]struct{}{
 	"FISHHAWK_GITHUB_TOKEN": {},
 	"FISHHAWK_GITLAB_TOKEN": {},
