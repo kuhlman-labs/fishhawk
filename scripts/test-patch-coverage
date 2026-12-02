@@ -2123,6 +2123,14 @@ unset AGO_FULL AGO_PARTIAL AGO_SMALL AGO_NOMODE AGO_TESTFAIL AGO_BUILDFAIL AGO_O
 #               the wide module (moda) has exited (it waits for moda's
 #               $P_DONE.moda marker, written as moda's `go test` exits), then
 #               re-reads the stream for 1s; the overlapped forge probe.
+#   P_HOLD      (p10b) the module basename whose `go test` child BLOCKS until
+#               it receives the stop path's TERM: it traps TERM, writes
+#               $P_DONE.<m>.started, and on the TERM probes once more and
+#               writes $P_DONE.<m>.stopped. Every other module's `go test`
+#               child waits for that .started marker before it exits. Both
+#               waits are hang guards (P_HOLD_GUARD seconds, default 60) whose
+#               expiry writes a .guard_expired / .hold_wait_expired marker the
+#               case FAILS on: no wall-clock window decides the outcome.
 # ---------------------------------------------------------------------------
 FISHHAWK_TEST_LIB_ONLY=1 source "$REPO_ROOT/scripts/test"
 set +e
@@ -2146,6 +2154,24 @@ probe() {
 }
 if [ -n "${P_STREAM:-}" ]; then
   probe
+  if [ -n "${P_HOLD:-}" ] && [ "${1:-}" = test ]; then
+    hg="${P_HOLD_GUARD:-60}"
+    if [ "$base" = "$P_HOLD" ]; then
+      # Trap first, then announce: a TERM can never precede the trap.
+      sp=""
+      trap 'probe; printf "stopped saw=%s\n" "$saw" > "$P_DONE.$base.stopped"; [ -z "$sp" ] || kill "$sp" 2>/dev/null; exit 143' TERM
+      : > "$P_DONE.$base.started"
+      sleep "$hg" &
+      sp=$!
+      printf '%s %s\n' "$$" "$sp" > "$P_DONE.$base.pid"
+      if wait "$sp"; then : > "$P_DONE.$base.guard_expired"; fi
+      sp=""
+    else
+      w=0
+      while [ ! -e "$P_DONE.$P_HOLD.started" ] && [ "$w" -lt $((hg * 20)) ]; do sleep 0.05; w=$((w + 1)); done
+      [ -e "$P_DONE.$P_HOLD.started" ] || : > "$P_DONE.$base.hold_wait_expired"
+    fi
+  fi
   case " ${P_LINGER:-} " in
     *" $base "*)
       if [ "${1:-}" = test ]; then
@@ -2492,21 +2518,34 @@ fi
 #        loop; the wide module's status read fails under `set -e` before
 #        `_lane_drive` waits on the lane). The EXIT trap's _stop_module_lane is
 #        best effort, so it sets LANE_STOPPED_LIVE and the trap prints NO
-#        patchcov line; the lingering child sees no nonce. `modc exit status:
-#        none` proves the lane was live at the abort.
+#        patchcov line; the live child sees no nonce. DETERMINISTIC (#5825
+#        fix-up): modc's child (P_HOLD) blocks until the stop path's TERM, and
+#        moda's child exits only after modc's has started, so the lane is
+#        provably live at the abort. Liveness is asserted by the signal itself:
+#        modc's child records the TERM in its .stopped marker. The 60 s guard
+#        and the widened LANE_STOP_GRACE are hang bounds, never triggers (an
+#        expiry fails the case). Without a working pgrep the hook drops the
+#        rss measurer, so current.pid is the stub itself and the TERM reaches
+#        it on that arm too.
 rm -f "$tmproot/p.done".*
-P_STREAM="$tmproot/p.out" P_SAW="$tmproot/p.saw" P_PROF=full P_DONE="$tmproot/p.done" P_LINGER=modc
-export P_STREAM P_SAW P_PROF P_DONE P_LINGER
-P_OVERLAP=1 P_HOOK='_lane_module_status() { return 1; }' p_run
-unset P_STREAM P_SAW P_PROF P_DONE P_LINGER
+P_STREAM="$tmproot/p.out" P_SAW="$tmproot/p.saw" P_PROF=full P_DONE="$tmproot/p.done" P_HOLD=modc
+export P_STREAM P_SAW P_PROF P_DONE P_HOLD
+P_OVERLAP=1 P_HOOK='_lane_module_status() { return 1; }; LANE_STOP_GRACE=30; [ -n "$LANE_PGREP" ] || LANE_TIME_MODE=""' p_run
+unset P_STREAM P_SAW P_PROF P_DONE P_HOLD
+p10b_stop="$(cat "$tmproot/p.done.modc.stopped" 2>/dev/null)"
+p10b_marks="$(cd "$tmproot" && ls p.done.*.guard_expired p.done.*.hold_wait_expired 2>/dev/null | tr '\n' ' ')"
+if [ -z "$p10b_stop" ] && [ -f "$tmproot/p.done.modc.pid" ]; then
+  # Never leave the held child (and its guard sleep) running past the case.
+  kill -KILL $(cat "$tmproot/p.done.modc.pid") 2>/dev/null || true
+fi
 rm -f "$tmproot/p.done".*
 saw="$(grep -v -x 'CHILD_SAW:' "$tmproot/p.saw" 2>/dev/null)"
 if [ "$rc" -ne 0 ] && [ "$pn" = "0" ] && [ -s "$tmproot/p.saw" ] && [ -z "$saw" ] \
-   && grep -q '^scripts/test: ./modc exit status: none (aborted)$' "$tmproot/p.out" \
+   && [ "$p10b_stop" = "stopped saw=" ] && [ -z "$p10b_marks" ] \
    && ! grep -q "$ABSORB_NONCE" "$tmproot/p.out"; then
-  pass "(p10b) an abort with a live narrow lane prints no patchcov attest and the live child sees no nonce"
+  pass "(p10b) an abort with a live narrow lane prints no patchcov attest; the held child received the stop and saw no nonce"
 else
-  fail "(p10b) live-lane abort (saw='$saw') $(p_dump)"
+  fail "(p10b) live-lane abort (stopped='$p10b_stop' expired='$p10b_marks' saw='$saw') $(p_dump)"
 fi
 
 # ---------------------------------------------------------------------------

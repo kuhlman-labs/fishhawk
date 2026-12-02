@@ -986,12 +986,16 @@ trap (after `_stop_module_lane`, before `_phase_at_exit`). The EXIT trap
 cannot prove that: `_stop_module_lane` is best effort (descendants to
 depth 4, or `current.pid` alone without `pgrep`, and a child forked after
 its enumeration can outlive it). So when it had to stop a LIVE narrow
-lane it sets `LANE_STOPPED_LIVE=1` and the trap prints NO patchcov line;
-that abort exits non-zero and the runner records `skipped`. A test that
+lane it sets `LANE_STOPPED_LIVE=1` and the trap prints NO patchcov line.
+That abort exits non-zero: a merge-candidate pass then records `skipped`
+(`attest_unparseable`), and the implement gates record nothing, because a
+failing verify opens no PR. A test that
 reads the output stream back therefore cannot learn the nonce and forge
 a line; (p10) pins this with a `go` child that tries, in both the
 sequential and the overlapped (#5819) loop, and (p10b) with an abort
-while a narrow-lane child is still alive. The once-guard makes the
+while a narrow-lane child is still alive (it blocks until the stop path's
+TERM reaches it and records that TERM, so no wall-clock window decides the
+case). The once-guard makes the
 EXIT-trap backstop a no-op after an earlier print.
 
 `_patchcov_gate` captures the gate's stderr to a `.log` file under

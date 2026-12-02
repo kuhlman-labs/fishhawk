@@ -619,8 +619,9 @@ _covlog_mktemp() {
 # That stop is best effort (a child forked after its enumeration can outlive
 # it), so when it had to stop a LIVE lane (LANE_STOPPED_LIVE=1) the trap
 # prints NO patchcov line: the nonce never reaches the stream beside a go test
-# child that may still be alive. That abort exits non-zero, and the runner
-# reads the missing line as `skipped`.
+# child that may still be alive. That abort exits non-zero: a merge-candidate
+# pass then records `skipped` (attest_unparseable); the implement gates record
+# nothing, because a failing verify opens no PR.
 EXIT_TRAP='PHASE_EXIT_RC=$?; _stop_module_lane; _lane_abort_replay; _emit_patchcov_attest; _release_verify_lock; _patchcov_cleanup; _covlog_cleanup; _lane_cleanup; if [ "${LEASE_ARMED:-0}" = "1" ]; then _reap_shared_container; fi; _phase_at_exit'
 
 # --------------------------------------------------------------------------
