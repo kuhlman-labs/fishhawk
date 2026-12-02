@@ -50,12 +50,15 @@ func TestHoldSweep_CoversRowsOlderThanAnyWindow(t *testing.T) {
 }
 
 // S2 (R6): a TERMINAL run with an expired-release row and a failed notice is
-// retried by one tick.
+// retried by one tick. The run's terminal instant comes from the fixture
+// clock, not seedRun's wall-clock UpdatedAt: the delay evaluator caps a
+// terminal run's episode at UpdatedAt, so a wall-clock instant past the
+// release would count a full threshold of delay and add an escalation send.
 func TestHoldSweep_TerminalRunOutstandingNoticeRetried(t *testing.T) {
 	f := newHoldNoticeFixture(t)
 	r := f.newRun()
 	f.rr.mu.Lock()
-	r.State = "cancelled"
+	r.State, r.UpdatedAt = "cancelled", f.clock().Add(-90*time.Minute)
 	f.rr.mu.Unlock()
 	set := f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock().Add(-2*time.Hour), "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 60, nil))
 	rel := f.aud.seed(t, r.ID, CategoryRunDispatchHoldCleared, f.clock().Add(-time.Hour), runDispatchHoldSystemActor,

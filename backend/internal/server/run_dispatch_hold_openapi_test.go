@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -118,6 +119,9 @@ func TestOpenAPI_RunDispatchHoldUntilMergedDocumented(t *testing.T) {
 		UntilMerged:              []untilMergedTargetState{{Ref: "#1"}},
 		UntilMergedUnsatisfiable: []untilMergedTargetState{{Ref: "#1"}},
 		UntilMergedSatisfied:     true,
+		Setter:                   &dispatchHoldSetter{Kind: dispatchHoldSetterWatch},
+		ExpiresAt:                &time.Time{},
+		EvidencePaths:            []string{"p"},
 	}
 	hold := schemas["RunDispatchHold"]
 	if got, want := untilMergedPropKeys(hold), untilMergedJSONKeys(t, full); strings.Join(got, ",") != strings.Join(want, ",") {
@@ -177,6 +181,53 @@ func TestOpenAPI_RunDispatchHoldUntilMergedDocumented(t *testing.T) {
 		t.Errorf("503 description %q does not name the missing atomic guarded append", op.Responses["503"].Description)
 	}
 	for _, want := range []string{runDispatchHoldReasonUntilMerged, runDispatchHoldSystemActor, CategoryRunDispatchHoldUntilMergedUnsatisfiable, "clears_set_sequence"} {
+		if !strings.Contains(op.Description, want) {
+			t.Errorf("route description does not name %q", want)
+		}
+	}
+}
+
+// TestOpenAPI_RunDispatchHoldWatchCodesDocumented (#5714): the request's
+// renew action and bounds, the response's notice fields, every new refusal
+// code under its status, and the expiry / supersede release tokens are
+// documented.
+func TestOpenAPI_RunDispatchHoldWatchCodesDocumented(t *testing.T) {
+	doc := untilMergedLoadOpenAPI(t)
+	schemas := doc.Components.Schemas
+	req := schemas["RunDispatchHoldRequest"]
+	if got := strings.Join(req.Properties["action"].Enum, ","); got != "set,clear,renew" {
+		t.Errorf("RunDispatchHoldRequest.action enum = %s; want set,clear,renew", got)
+	}
+	if em := req.Properties["evidence_paths"]; em.MaxItems == nil || *em.MaxItems != holdEvidenceMaxPaths {
+		t.Errorf("RunDispatchHoldRequest.evidence_paths maxItems = %+v; want %d", em.MaxItems, holdEvidenceMaxPaths)
+	}
+	resp := schemas["RunDispatchHoldResponse"]
+	want := untilMergedJSONKeys(t, runDispatchHoldResponse{DispatchHold: &runDispatchHoldPayload{}, DispatchHoldUnavailable: true, AuditSequence: 1, NoticeSequence: 1, NoticeUnavailable: true})
+	if got := untilMergedPropKeys(resp); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("RunDispatchHoldResponse properties = %v; want %v", got, want)
+	}
+	node, ok := doc.Paths["/v0/runs/{run_id}/dispatch-hold"]["post"]
+	if !ok {
+		t.Fatal("POST /v0/runs/{run_id}/dispatch-hold is not documented")
+	}
+	var op untilMergedOpenAPIOp
+	if err := node.Decode(&op); err != nil {
+		t.Fatalf("decode the dispatch-hold operation: %v", err)
+	}
+	for status, codes := range map[string][]string{
+		"403": {dispatchHoldCodeClearForbidden, dispatchHoldCodeRenewForbidden, dispatchHoldCodeSupersedeForbidden, watchHoldCodeNotOwned},
+		"409": {dispatchHoldCodeNotRenewable, dispatchHoldCodeExpired, dispatchHoldCodeReasonNotFresh, dispatchHoldCodeRenewShortens,
+			watchHoldCodeHotfixItem, watchHoldCodeLineageUnresolved, watchHoldCodeResetLimit, watchHoldCodeReasonNotFresh},
+		"422": {watchHoldCodeReleaseRequired, watchHoldCodeEvidenceRequired},
+		"503": {dispatchHoldCodeClearUnevaluable, watchHoldCodeLineageUnavailable, watchHoldCodeSeatUnverifiable},
+	} {
+		for _, c := range codes {
+			if !strings.Contains(op.Responses[status].Description, "`"+c+"`") {
+				t.Errorf("%s description does not name `%s`", status, c)
+			}
+		}
+	}
+	for _, want := range []string{dispatchHoldReleaseExpired, dispatchHoldReleaseSuperseded, "supersedes_watch_set_sequence", "superseded_by_set_sequence", CategoryRunDispatchHoldClearRefused, "episode_sequence"} {
 		if !strings.Contains(op.Description, want) {
 			t.Errorf("route description does not name %q", want)
 		}
