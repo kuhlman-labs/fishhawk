@@ -664,7 +664,7 @@ also hold every database the suite creates (`pgtest` clones a migrated template
 per test). A service OOM surfaces as failing tests (a dropped connection), not
 as a provisioning failure. **Deadline risk (unmeasured).** A CPU bound slows the
 gate, while `scripts/test` gives each test binary the 20m `-timeout` default (the
-gate always uses it) and the implement stage's `verify.timeout` is 40m. The
+gate always uses it) and the implement stage's `verify.timeout` is 55m. The
 slowdown is UNMEASURED: time one bounded full verify before relying on a bound.
 Low CPU values may push the runner package past 20m.
 
