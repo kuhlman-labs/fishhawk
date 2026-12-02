@@ -993,10 +993,16 @@ func concurrencyQueuedMessage(group string, limit int, adm concurrency.Admission
 // slot audit rows AFTER the admission transaction committed. Best-effort, the
 // emitHostDispatchAcceptanceAnchor posture: a nil AuditRepo or a failed append
 // logs a WARN and never changes the response.
+//
+// The queued row gains restart_reason ("stale_restart"), refresh_gap_seconds
+// and previous_enqueued_at ONLY when the store reports a stale restart
+// (Admission.RestartReason, #5725): the waiter's queued row lapsed past
+// QueueTTL and it forfeited its FIFO place. Every other queued row carries
+// none of the three keys (absent, never null or empty).
 func (s *Server) emitStageConcurrencyQueued(ctx context.Context, stage *run.Stage, req []concurrency.GroupRequest, host string, adm concurrency.Admission) {
 	groups := admissionGroups(adm, req)
 	b := bindingGroup(groups, false)
-	s.emitStageConcurrency(ctx, stage, CategoryStageConcurrencyQueued, map[string]any{
+	payload := map[string]any{
 		"stage_id":  stage.ID.String(),
 		"group":     b.Key,
 		"limit":     b.Limit,
@@ -1005,7 +1011,13 @@ func (s *Server) emitStageConcurrencyQueued(ctx context.Context, stage *run.Stag
 		"host":      host,
 		"contended": adm.Contended,
 		"groups":    toConcurrencyGroupRefs(groups),
-	})
+	}
+	if adm.RestartReason != "" {
+		payload["restart_reason"] = adm.RestartReason
+		payload["refresh_gap_seconds"] = int(adm.RefreshGap / time.Second)
+		payload["previous_enqueued_at"] = adm.PreviousEnqueuedAt
+	}
+	s.emitStageConcurrency(ctx, stage, CategoryStageConcurrencyQueued, payload)
 }
 
 func (s *Server) emitStageConcurrencyAdmitted(ctx context.Context, stage *run.Stage, req []concurrency.GroupRequest, adm concurrency.Admission) {

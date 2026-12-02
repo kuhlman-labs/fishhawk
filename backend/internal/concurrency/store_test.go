@@ -274,8 +274,117 @@ func TestAdmit_StaleWaiterRestartsAtTailOnLockMiss(t *testing.T) {
 	if miss.Position != 2 {
 		t.Fatalf("B contended position = %d, want 2 (behind C)", miss.Position)
 	}
+	// #5725: the contended (lock-miss) verdict reports the forfeit too.
+	assertStaleForfeit(t, "B contended", miss, before.EnqueuedAt)
 	f.mustQueue(b, 2) // lock hit: C still ahead
 	f.mustQueue(c, 1)
+}
+
+// assertStaleForfeit checks a queued verdict reports a stale restart's
+// forfeit (#5725): the reason, the previous episode's enqueued_at and a
+// refresh gap past the 61s staleQueued backdate.
+func assertStaleForfeit(t *testing.T, who string, a Admission, prevEnqueued time.Time) {
+	t.Helper()
+	if !a.NewlyQueued || a.RestartReason != RestartReasonStale {
+		t.Fatalf("%s: NewlyQueued=%v RestartReason=%q, want true and %q", who, a.NewlyQueued, a.RestartReason, RestartReasonStale)
+	}
+	if a.PreviousEnqueuedAt == nil || !a.PreviousEnqueuedAt.Equal(prevEnqueued) {
+		t.Fatalf("%s: PreviousEnqueuedAt=%v, want %v", who, a.PreviousEnqueuedAt, prevEnqueued)
+	}
+	if a.RefreshGap < 61*time.Second {
+		t.Fatalf("%s: RefreshGap=%v, want >= 61s (the staleQueued backdate)", who, a.RefreshGap)
+	}
+	if !a.EnqueuedAt.After(prevEnqueued) {
+		t.Fatalf("%s: EnqueuedAt=%v, want a tail restart after %v", who, a.EnqueuedAt, prevEnqueued)
+	}
+}
+
+// assertNoForfeit checks a verdict carries none of the stale-restart fields.
+func assertNoForfeit(t *testing.T, who string, a Admission) {
+	t.Helper()
+	if a.RestartReason != "" || a.PreviousEnqueuedAt != nil || a.RefreshGap != 0 {
+		t.Fatalf("%s: RestartReason=%q PreviousEnqueuedAt=%v RefreshGap=%v, want none (no stale row)", who, a.RestartReason, a.PreviousEnqueuedAt, a.RefreshGap)
+	}
+}
+
+// TestAdmit_StaleRestartRecordsForfeit (#5725): a waiter whose queued row went
+// stale past QueueTTL restarts at the tail on a lock hit and the verdict
+// reports what it forfeited; the next fresh poll (the keep arm) reports none.
+func TestAdmit_StaleRestartRecordsForfeit(t *testing.T) {
+	f := newFixture(t)
+	a, b := f.stage(), f.stage()
+	f.mustAdmit(a)
+	first := f.mustQueue(b, 1)
+	assertNoForfeit(t, "B first enqueue", first)
+	f.staleQueued(b.ID)
+	again := f.mustQueue(b, 1)
+	if again.Contended {
+		t.Fatal("B re-ask Contended = true, want a lock hit")
+	}
+	assertStaleForfeit(t, "B stale re-ask", again, first.EnqueuedAt)
+	keep := f.mustQueue(b, 1)
+	if keep.NewlyQueued || !keep.EnqueuedAt.Equal(again.EnqueuedAt) {
+		t.Fatalf("B fresh poll NewlyQueued=%v enqueued_at %v→%v, want the keep arm", keep.NewlyQueued, again.EnqueuedAt, keep.EnqueuedAt)
+	}
+	assertNoForfeit(t, "B fresh poll", keep)
+	// An admitted verdict never carries the forfeit.
+	f.to(a.ID, run.StageStateRunning, run.StageStateSucceeded)
+	assertNoForfeit(t, "B admitted", f.mustAdmit(b))
+}
+
+// TestAdmit_FreshEnqueueRecordsNoForfeit (#5725): a first enqueue restarts
+// (no rows) but no queued row was stale, so it reports no forfeit.
+func TestAdmit_FreshEnqueueRecordsNoForfeit(t *testing.T) {
+	f := newFixture(t)
+	a, b := f.stage(), f.stage()
+	f.mustAdmit(a)
+	q := f.mustQueue(b, 1)
+	if !q.NewlyQueued {
+		t.Fatal("B first enqueue NewlyQueued = false, want true")
+	}
+	assertNoForfeit(t, "B first enqueue", q)
+}
+
+// TestAdmit_HeldPreviousEpisodeRestartRecordsNoForfeit (#5725): the re-open
+// shape of TestAdmit_HeldPreviousEpisodeRestartsOnLockMiss. The episode-1
+// HELD row is also backdated past QueueTTL, so the restart rule fires on the
+// held row and the staleness clause alike, but a held row is not a forfeited
+// queue place: no forfeit is reported.
+func TestAdmit_HeldPreviousEpisodeRestartRecordsNoForfeit(t *testing.T) {
+	f := newFixture(t)
+	a, b := f.stage(), f.stage()
+	f.mustAdmit(a)
+	f.to(a.ID, run.StageStateRunning, run.StageStateAwaitingApproval, run.StageStatePending, run.StageStateAwaitingHostDispatch)
+	f.mustAdmit(b)
+	f.staleQueued(a.ID) // backdates the held row's last_seen_at too
+	old, _ := f.slot(a.ID)
+	if old.state != "held" || old.acquiredAt == nil {
+		t.Fatalf("A row before = %+v, want the episode-1 held row", old)
+	}
+	q := f.mustQueue(a, 1)
+	row, _ := f.slot(a.ID)
+	if !q.NewlyQueued || row.state != "queued" || !row.enqueuedAt.After(*old.acquiredAt) {
+		t.Fatalf("A after re-ask: NewlyQueued=%v row=%+v, want queued restarted after %v", q.NewlyQueued, row, *old.acquiredAt)
+	}
+	assertNoForfeit(t, "A held previous episode restart", q)
+}
+
+// TestAdmit_StaleRestartRecordsForfeitMultiGroup (#5725): a two-group set
+// whose rows both went stale reports ONE forfeit whose previous enqueued_at is
+// the rows' shared enqueued_at.
+func TestAdmit_StaleRestartRecordsForfeitMultiGroup(t *testing.T) {
+	f := newFixture(t)
+	h, s := f.stage(), f.stage()
+	f.mustAdmitSet(h, gr(mg1, 1))
+	first := f.mustQueueSet(s, 1, gr(mg1, 1), gr(mg2, 1))
+	assertNoForfeit(t, "S first enqueue", first)
+	rows := f.setRows(s.ID)
+	if len(rows) != 2 || !rows[0].enqueuedAt.Equal(rows[1].enqueuedAt) || !rows[0].enqueuedAt.Equal(first.EnqueuedAt) {
+		t.Fatalf("S rows = %+v, want two rows sharing enqueued_at %v", rows, first.EnqueuedAt)
+	}
+	f.staleQueued(s.ID)
+	again := f.mustQueueSet(s, 1, gr(mg1, 1), gr(mg2, 1))
+	assertStaleForfeit(t, "S stale re-ask", again, rows[0].enqueuedAt)
 }
 
 // TestAdmit_HeldPreviousEpisodeRestartsOnLockMiss is condition 7's second
