@@ -385,7 +385,11 @@ fresh exact-account heartbeat's `host_group_limits` entry for the name (`verify`
 for `local-verify:<host>`), else fishhawkd's `--default-host-group-limit`,
 else the built-in fallback (`DefaultVerifyLimit` for verify, 1 otherwise).
 `preview-target` above 1 is the host operator's statement that the host has
-that many independent preview targets.
+that many independent preview targets. An acceptance stage that opts into
+`target.stage_environment` (ADR-115, #4019) may not declare `preview-target`
+(both validators refuse it) because its target is per-stage, ADR-094 D5's exit
+condition; no default group is removed (A2 item 1), so it still holds its host
+capacity slot and any repository groups it declares.
 
 **The server governs the limit (ADR-094 Amendment A5, #5614).** The
 capacity limit is resolved once per marker request, before `Admit`
