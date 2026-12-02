@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/allstop"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/issuecomment"
@@ -761,6 +762,9 @@ func (s *Server) handleListGlobalAudit(w http.ResponseWriter, r *http.Request) {
 	// Run dispatch hold set rows and until_merged notices (#4762): withheld
 	// from a run-bound subject only, category-named read included.
 	entries = withholdDispatchHoldDetailFromRunBound(entries, IdentityFrom(r.Context()).Subject)
+	// Repository all stop rows (E116.1 / #5710, V4): withheld from an
+	// anonymous caller, category-named read included.
+	entries = withholdAllStopFromAnonymous(entries, IdentityFrom(r.Context()))
 
 	page, nextCursor := pageOffset(entries, offset, limit)
 
@@ -882,6 +886,16 @@ func withholdDelegationShadow(entries []*audit.Entry, requestedCategory string) 
 // caller therefore never sees the row and its persist hold releases at the
 // window as unknown, which fails toward caution.
 //
+// `repository_all_stop_engaged` and `repository_all_stop_released` entries
+// (E116.1 / #5710, ADR-151 D5) are withheld because they carry operator prose
+// (the stop's reason, the release acknowledgment) and the engager's and
+// releaser's subjects; no run-bound reader needs them (the run-status block
+// renders stop ids only for that subject). This entry is INTERIM under
+// ADR-106 (it MUST migrate into the per-category registry flag with
+// escape_recorded, owned by E89 #4537) and is guarded by
+// TestListGlobalAudit_RunBoundWithholdsAllStopRows. Anonymous callers are
+// withheld the same two categories by withholdAllStopFromAnonymous.
+//
 // A watch seat identity (`watch/<repository>`, E116.2 / #5711) is withheld
 // the same set: the seat is repository-bound and these rows name other runs.
 // The three watch_* categories are withheld because they name the seat's
@@ -898,7 +912,30 @@ func withholdScopeOverlapFromRunBound(entries []*audit.Entry, subject string) []
 		if e != nil && (e.Category == planScopeOverlapCategory || e.Category == CategoryMergeOverlapOverridden || e.Category == CategoryEscapeRecorded ||
 			e.Category == CategoryScopeAmendmentRefused || e.Category == CategoryRunBudgetOverrideBound || e.Category == CategoryMergeQueueOverlapRefused ||
 			e.Category == CategoryAcceptanceScenariosNotPushed ||
-			e.Category == "watch_action_refused" || e.Category == "watch_seat_attached" || e.Category == "watch_seat_retired") {
+			e.Category == "watch_action_refused" || e.Category == "watch_seat_attached" || e.Category == "watch_seat_retired" ||
+			e.Category == allstop.CategoryEngaged || e.Category == allstop.CategoryReleased) {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// withholdAllStopFromAnonymous drops `repository_all_stop_engaged` and
+// `repository_all_stop_released` entries for an anonymous caller (operator
+// ruling V4 on #5710: stop prose renders only for a caller who is neither
+// anonymous nor run-bound; the run-bound half is
+// withholdScopeOverlapFromRunBound). Like that filter it is access control by
+// subject, so naming the category does not bypass it, and it returns a NEW
+// slice. INTERIM under ADR-106 with the run-bound entry (E89 #4537); guarded
+// by TestListGlobalAudit_AnonymousWithholdsAllStopRows.
+func withholdAllStopFromAnonymous(entries []*audit.Entry, id Identity) []*audit.Entry {
+	if !id.IsAnonymous() {
+		return entries
+	}
+	out := make([]*audit.Entry, 0, len(entries))
+	for _, e := range entries {
+		if e != nil && (e.Category == allstop.CategoryEngaged || e.Category == allstop.CategoryReleased) {
 			continue
 		}
 		out = append(out, e)

@@ -22,9 +22,9 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
-// releaseAllStopForTest releases stop as its owner through the store's Apply
+// allStopMergeReleaseForTest releases stop as its owner through the store's Apply
 // and the real allstop.Release verb.
-func releaseAllStopForTest(t *testing.T, store AllStopStore, stop allstop.Stop) {
+func allStopMergeReleaseForTest(t *testing.T, store AllStopStore, stop allstop.Stop) {
 	t.Helper()
 	now := time.Now().UTC()
 	if _, err := store.Apply(context.Background(), allstop.ApplyParams{
@@ -80,7 +80,7 @@ func TestMergeRun_RepositoryAllStopRefusesInline(t *testing.T) {
 	}
 
 	// After the release the same POST merges.
-	releaseAllStopForTest(t, fake, stop)
+	allStopMergeReleaseForTest(t, fake, stop)
 	if w := postMergeRun(t, s, runID, mergeRunRequest{Verdict: "lgtm"}, withMergeOperator); w.Code != http.StatusOK {
 		t.Fatalf("merge after release = %d:\n%s", w.Code, w.Body.String())
 	}
@@ -129,7 +129,7 @@ func TestMergeRun_AllStopRefusesQueueIntent(t *testing.T) {
 		t.Fatalf("merger called %d times under a stop", merger.called)
 	}
 
-	releaseAllStopForTest(t, fake, stop)
+	allStopMergeReleaseForTest(t, fake, stop)
 	if w := f.mergeRun(r); w.Code != http.StatusAccepted {
 		t.Fatalf("merge after release = %d, want 202 (enqueued):\n%s", w.Code, w.Body.String())
 	}
@@ -229,7 +229,7 @@ func TestMergeOnPass_AllStopHoldsBeforeVerdict(t *testing.T) {
 			if tc.readErr {
 				fake.readErr = nil
 			} else {
-				releaseAllStopForTest(t, fake, stop)
+				allStopMergeReleaseForTest(t, fake, stop)
 			}
 			requireOutcome(t, w.decide(req), mergeOnPassMerged, mergeCandidateQueueReasonMergedByQueue)
 		})
@@ -292,7 +292,7 @@ func TestMergeQueuePump_AllStopRefusesFreshAdmission(t *testing.T) {
 	}
 
 	// TestMergeQueuePump_AdmitsAfterRelease.
-	releaseAllStopForTest(t, fake, stop)
+	allStopMergeReleaseForTest(t, fake, stop)
 	f.srv.pumpMergeCandidateQueue(context.Background(), base)
 	f.requireState(a, mergequeue.StateLive, "")
 	if n := len(f.rows(a, CategoryMergeCandidateQueueAdmitted)); n != 1 {
