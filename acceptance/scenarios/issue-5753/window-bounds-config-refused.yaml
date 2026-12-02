@@ -1,14 +1,14 @@
 id: scenario:issue-5753/window-bounds-config-refused
 statement: fishhawkd refuses to start when --merge-window-wait-bound or --merge-window-open-bound (or FISHHAWKD_MERGE_WINDOW_WAIT_BOUND / FISHHAWKD_MERGE_WINDOW_OPEN_BOUND) is not a Go duration or is not positive, exiting non-zero with stderr naming the flag; the defaults are 30m and 15m.
 verify_hint: 'CLI: run fishhawkd serve with --merge-window-wait-bound=0s (and separately --merge-window-open-bound=abc); expect a non-zero exit before any database dial with stderr naming the flag. Deciding test: backend/cmd/fishhawkd/serve_test.go TestServe_MergeWindowBounds.'
-steps: 'Posture B (the verify_hint names this CLI check): built fishhawkd from the sanctioned checkout at 550a00c2d. With env -i PATH=/usr/bin:/bin and no database, ran fishhawkd serve --addr 127.0.0.1:0 with --merge-window-wait-bound=0s; --merge-window-open-bound=abc; --merge-window-wait-bound=-5m; --merge-window-open-bound=0; FISHHAWKD_MERGE_WINDOW_WAIT_BOUND=xyz; FISHHAWKD_MERGE_WINDOW_OPEN_BOUND=0s; and the valid 10m/5m pair. Also read serve --help.'
+steps: 'Posture B: built fishhawkd from the sanctioned checkout at 4aae0c4ed, which equals the preview''s git_sha. With env -i PATH=/usr/bin:/bin, no database and timeout 5, ran fishhawkd serve --addr 127.0.0.1:0 with --merge-window-wait-bound=0s, --merge-window-open-bound=abc, --merge-window-wait-bound=-5m, --merge-window-open-bound=0, FISHHAWKD_MERGE_WINDOW_WAIT_BOUND=xyz, FISHHAWKD_MERGE_WINDOW_OPEN_BOUND=0s, and the valid pair 10m/5m. Read serve --help.'
 assertions:
-    expected: Non-zero exit before any DB dial, naming the flag; defaults 30m/15m.
-    observed_at_record: Each invalid case exits 1 with ERROR 'invalid merge-window wait|open bound' naming '--merge-window-*-bound / FISHHAWKD_MERGE_WINDOW_*_BOUND' and the value ('must be a positive duration' or 'is not a Go duration'). The ERROR comes before any database record. The valid pair keeps serving. --help shows the defaults 30m0s (wait) and 15m0s (open).
-    repro_handle: fishhawkd serve --addr 127.0.0.1:0 --merge-window-wait-bound=0s
+    expected: A non-zero exit before any database dial, with stderr naming the flag; defaults 30m and 15m.
+    observed_at_record: Every invalid case exited 1. Its only stderr record was an ERROR naming '--merge-window-*-bound / FISHHAWKD_MERGE_WINDOW_*_BOUND' and the value ('must be a positive duration' or 'is not a Go duration'), with no database record before it. The valid pair kept serving. --help shows the defaults 30m0s and 15m0s.
+    repro_handle: env -i PATH=/usr/bin:/bin fishhawkd serve --addr 127.0.0.1:0 --merge-window-open-bound=abc; echo $?
 origin:
     issue: 5753
     pr: 5917
     run_id: 3c23e24e-a0f0-4020-b274-2209d238b5b9
-    head_sha: 550a00c2db080d1ca48966a83565d5326aba8900
-    recorded_at: 2026-12-02T16:07:34Z
+    head_sha: 4aae0c4edc1964c474bec234030f4bc15fa187c2
+    recorded_at: 2026-12-02T22:05:31Z
