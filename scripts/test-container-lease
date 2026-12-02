@@ -960,17 +960,42 @@ fi
 # SIGSTOPped is a zombie, and `kill -0` still succeeds on it. _lane_pid_gone
 # must count it exited (ps stat Z, or /proc state Z) so the grace is not waited
 # out on a corpse. Skipped where neither ps nor /proc can read a state.
+# The child sleeps 0.5 s so it can only die AFTER its parent's self-STOP: a
+# child that exits first is reaped by the still-running parent and no zombie
+# ever exists (the #5819 merge-candidate flake). The harness then waits, with
+# its OWN state read (never _lane_pid_gone), until the zombie really exists,
+# and SKIPs if it cannot construct that shape within about 5 s.
+z1_state() { # <pid>: the process state letter(s), empty when unreadable
+  local st=""
+  if [ -r "/proc/$1/stat" ]; then
+    { IFS= read -r st < "/proc/$1/stat"; } 2>/dev/null || st=""
+    st="${st##*) }"
+  else
+    st="$(ps -o stat= -p "$1" 2>/dev/null)" || st=""
+    st="${st#"${st%%[! ]*}"}"
+  fi
+  printf '%s' "$st"
+}
 if [ -r "/proc/$$/stat" ] || ps -o stat= -p $$ >/dev/null 2>&1; then
-  bash -c 'true & printf "%s\n" "$!" > "$1"; kill -STOP $$' _ "$tmproot/zpid" &
+  rm -f "$tmproot/zpid"
+  bash -c '"$2" 0.5 & printf "%s\n" "$!" > "$1"; kill -STOP $$' _ "$tmproot/zpid" "$REAL_SLEEP" &
   zparent=$!
   cl_wait_file "$tmproot/zpid" 30
   zpid="$(cat "$tmproot/zpid" 2>/dev/null)"
-  zn=0
-  while [ "$zn" -lt 30 ] && ! _lane_pid_gone "$zpid"; do "$REAL_SLEEP" 0.1; zn=$((zn + 1)); done
-  if [ -n "$zpid" ] && kill -0 "$zpid" 2>/dev/null && _lane_pid_gone "$zpid"; then
+  zn=0; zseen=""; zst=""
+  while [ -n "$zpid" ] && [ "$zn" -lt 50 ]; do
+    if kill -0 "$zpid" 2>/dev/null; then
+      zst="$(z1_state "$zpid")"
+      case "$zst" in Z*) zseen=1; break ;; esac
+    fi
+    "$REAL_SLEEP" 0.1; zn=$((zn + 1))
+  done
+  if [ -z "$zseen" ]; then
+    echo "SKIP: z1 zombie detection (no zombie of a stopped parent appeared within 5 s: pid='$zpid' kill -0=$(kill -0 "$zpid" 2>/dev/null && echo ok || echo gone) state='$zst')"
+  elif kill -0 "$zpid" 2>/dev/null && _lane_pid_gone "$zpid"; then
     pass "z1 a zombie child of a stopped parent counts as exited (kill -0 still succeeds on it)"
   else
-    fail "z1 zombie $zpid not counted as exited (kill -0: $(kill -0 "$zpid" 2>/dev/null && echo ok || echo gone))"
+    fail "z1 zombie $zpid (state '$zst') not counted as exited (kill -0: $(kill -0 "$zpid" 2>/dev/null && echo ok || echo gone))"
   fi
   kill -KILL "$zparent" 2>/dev/null; wait "$zparent" 2>/dev/null
 else
