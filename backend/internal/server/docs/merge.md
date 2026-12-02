@@ -780,6 +780,17 @@ A `merge_candidate_verified` row records the form of the pass it settles in two 
 
 Why it matters: a decomposition child's non-fix-up implement gate runs ONE scoped verify over its slice's reverse-import reach (the slice gate; the config is `promptResponse.slice_gate`, resolved by `resolveSliceGateConfig` in `slice_gate.go`), so a decomposed parent's fan-in merge-candidate pass is the single FULL verify its merge rests on. That premise holds because the parent's chain never carries `child_pushed` (`succeedChildPushStage` appends it with the CHILD's run id) and its consolidated PR is `consolidated_pr_opened`, so a parent head always classifies `fan_in` and needs an exact-head passed pass. `TestMergeCandidateVerified_GateShapeOnlyOnExecutedResults` reads the appended rows back from the chain. A runner-reported form (a future `gate_shape_source: "runner_reported"`) is a follow-up.
 
+## Merge-candidate patch-coverage outcome (#5825)
+
+A `merge_candidate_verified` row records the pass's patch-coverage outcome as `patch_coverage_outcome` (`passed` | `not_applicable` | `skipped` | `failed`, ADR-157 D2(b)), stamped by `mergeCandidatePatchCoverage` on the record path (`recordMergeCandidateVerifiedEvidenceAt`):
+
+- PRESENT only on a `passed` or `failed` row (an EXECUTED pass, mirroring `gate_shape`) whose report carried the key, normalized by `normalizePatchCoverageOutcome` (an unrecognized value records `skipped`).
+- ABSENT on a `not_executed` row, including a report the backend demoted to `not_executed` (a head mismatch or a train anchor refusal) even when the runner sent an outcome; on the operator re-run's void row; and when the runner sent none (an old runner, or a backend that did not advertise `supports_patch_coverage_outcome`).
+
+The runner injects a fresh `FISHHAWK_VERIFY_ABSORB_NONCE` into every executed pass and ships the outcome parsed from that pass's own attest line, falling back to `skipped`; see `runner/cmd/fishhawk-runner/README.md`. `TestMergeCandidateVerified_PatchCoverageOnlyOnExecutedResults` reads the rows back from the chain; `TestShipPullRequest_MergeCandidateVerified_PatchCoverageOutcome` crosses the real handler.
+
+**Provenance, for the ADR-157 D2(b) reader.** A recorded outcome, on this row or on a `pull_request_opened` / `fixup_pushed` row, is PRODUCER-ATTESTED, not backend-observed: the head tree's own `scripts/test` printed the attest line, and the nonce proves only that the line came from the verify process the runner launched and not from a `go test` child. A head that edits `scripts/test` attests with its own copy. `/pull-request` also admits bearer `write:runs` submissions as well as signed runner reports, so a reader deciding on the outcome should weigh the row's `auth_method` (the push rows record it; this row records the actor). This change adds no code gate on either.
+
 ## Operator verify-only re-run of a failed merge-candidate head (#4391)
 
 `POST /v0/runs/{run_id}/rebase-branch` with `rerun_failed_verify: true` (`rebase_branch.go` → `rebaseRerunFailedMergeCandidateVerify`, `merge_candidate_verify.go` → `voidFailedMergeCandidateVerdict`). It re-runs ONLY the ADR-090 verify of a head whose recorded verdict is `failed` (D3), with no agent and no fix-up budget.

@@ -10105,6 +10105,22 @@ components:
             lossy:
               type: boolean
               description: 'True when any list dropped an entry past the cap or cut one at the byte cap.'
+        patch_coverage_outcome:
+          type: string
+          description: |
+            #5825 (ADR-157 D2(b)): the runner's nonce-attested patch-coverage
+            outcome of the deciding full committed-tree verify — `passed`,
+            `not_applicable`, `skipped` or `failed`. Accepted on the success
+            ship, `fixup_pushed` and `merge_candidate_verified`, and sent only
+            by a runner the implement prompt advertised
+            `supports_patch_coverage_outcome: true` to (a fishhawkd that
+            predates the field rejects it, 400 unknown field). Never rejected:
+            any other non-empty value is recorded as `skipped`. Recorded as
+            `patch_coverage_outcome` on the `pull_request_opened` and
+            `fixup_pushed` audit rows, and on a `merge_candidate_verified` row
+            only for an executed (`passed` or `failed`) result; omitted from
+            every row when absent. Producer-attested by the head tree's own
+            `scripts/test`, not observed by the backend.
         scenario_ids:
           type: array
           items: { type: string }
@@ -29856,6 +29872,17 @@ paths:
                       sends the park report ONLY when it saw this; against an
                       older backend it keeps the pre-#5412 path, and a pass that
                       hit the wait-poll bound fails rather than parks.
+                  supports_patch_coverage_outcome:
+                    type: boolean
+                    description: |
+                      The BACKEND half of the #5825 patch-coverage outcome
+                      capability, `true` on every implement-stage response
+                      from a build that declares `patch_coverage_outcome` on
+                      the /pull-request body and records it. It describes the
+                      BUILD, not a per-run decision. A runner sends the key
+                      ONLY when it saw this, so against an older backend its
+                      success, `fixup_pushed` and `merge_candidate_verified`
+                      bodies stay byte-identical.
                   supports_review_obligation_resume:
                     type: boolean
                     description: |
@@ -30400,6 +30427,9 @@ paths:
                   supports_amendment_park:
                     type: boolean
                     description: The BACKEND half of the #5412 amendment-park capability, `true` on every implement-stage response from a build that holds an `amendment_park_pending` trace and accepts the `amendment_park` /pull-request outcome. It describes the build, not a per-run decision.
+                  supports_patch_coverage_outcome:
+                    type: boolean
+                    description: The BACKEND half of the #5825 patch-coverage outcome capability, `true` on every implement-stage response from a build that declares and records `patch_coverage_outcome` on the /pull-request body. It describes the build, not a per-run decision.
                   supports_review_obligation_resume:
                     type: boolean
                     description: The BACKEND half of the ADR-140 D9 (#5047) capability handshake, `true` on every implement-stage response from a build that retains a required supplemental review across a held-commit resume.

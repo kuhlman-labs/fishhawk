@@ -10734,3 +10734,237 @@ func TestPullRequestBody_Validate_AmendmentPark(t *testing.T) {
 		}
 	}
 }
+
+// wireGoldenPatchCoverageBytes reads the #5825 success PR artifact golden — the
+// SAME file runner/cmd/fishhawk-runner asserts openPRAndShipArtifact's
+// patch_coverage_outcome against. Anchored on pkgSrcDir like its siblings.
+func wireGoldenPatchCoverageBytes(t *testing.T) []byte {
+	t.Helper()
+	path := filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", "patch_coverage_pr_artifact.json")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read shared wire golden %s: %v", path, err)
+	}
+	return b
+}
+
+// patchCoverageOutcomeOf reads patch_coverage_outcome off one audit payload,
+// reporting whether the key is present at all (absent and "" are different
+// claims: the key must be OMITTED when the runner sent none).
+func patchCoverageOutcomeOf(t *testing.T, payload []byte) (string, bool) {
+	t.Helper()
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &m); err != nil {
+		t.Fatalf("decode audit payload: %v", err)
+	}
+	raw, ok := m["patch_coverage_outcome"]
+	if !ok {
+		return "", false
+	}
+	var v string
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatalf("patch_coverage_outcome is not a string: %s", raw)
+	}
+	return v, true
+}
+
+// shipPatchCoverageGolden ships the #5825 golden with its
+// patch_coverage_outcome set to outcome (deleted when outcome is nil) through
+// the REAL DisallowUnknownFields handler and returns the single
+// pull_request_opened payload.
+func shipPatchCoverageGolden(t *testing.T, outcome *string) []byte {
+	t.Helper()
+	runID, stageID := uuid.New(), uuid.New()
+	s, sf, ar, au, _ := newPRServer(t, runID, stageID)
+	priv, _ := sf.issue(t, runID)
+	var m map[string]any
+	if err := json.Unmarshal(wireGoldenPatchCoverageBytes(t), &m); err != nil {
+		t.Fatalf("decode golden: %v", err)
+	}
+	if outcome == nil {
+		delete(m, "patch_coverage_outcome")
+	} else {
+		m["patch_coverage_outcome"] = *outcome
+	}
+	body, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := shipPRRequest(t, s, runID, stageID, priv, body, "")
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (patch_coverage_outcome must never reject the artifact):\n%s", w.Code, w.Body.String())
+	}
+	if len(ar.all) != 1 {
+		t.Errorf("artifacts = %d, want 1", len(ar.all))
+	}
+	if n := countByCategory(au, "pull_request_opened"); n != 1 {
+		t.Fatalf("pull_request_opened entries = %d, want 1", n)
+	}
+	for _, e := range au.appended {
+		if e.Category == "pull_request_opened" {
+			return e.Payload
+		}
+	}
+	t.Fatal("unreachable")
+	return nil
+}
+
+// TestShipPullRequest_PatchCoverageGolden_RecordsOutcome is the BACKEND half of
+// the #5825 runner→backend seam: the exact golden bytes decode through the real
+// DisallowUnknownFields + validate() handler (201) and the attested outcome
+// reaches the pull_request_opened row. Counterfactual: drop the pullRequestBody
+// tag and the ship 400s; drop the stamp and the key is absent.
+func TestShipPullRequest_PatchCoverageGolden_RecordsOutcome(t *testing.T) {
+	runID, stageID := uuid.New(), uuid.New()
+	s, sf, _, au, _ := newPRServer(t, runID, stageID)
+	priv, _ := sf.issue(t, runID)
+	golden := wireGoldenPatchCoverageBytes(t)
+	var fields struct {
+		Outcome string `json:"patch_coverage_outcome"`
+	}
+	if err := json.Unmarshal(golden, &fields); err != nil {
+		t.Fatalf("decode golden: %v", err)
+	}
+	if fields.Outcome != patchCoverageOutcomePassed {
+		t.Fatalf("golden patch_coverage_outcome = %q, want passed", fields.Outcome)
+	}
+	w := shipPRRequest(t, s, runID, stageID, priv, golden, "")
+	if w.Code != http.StatusCreated {
+		t.Fatalf("golden status = %d, want 201:\n%s", w.Code, w.Body.String())
+	}
+	if len(au.appended) != 1 || au.appended[0].Category != "pull_request_opened" {
+		t.Fatalf("want one pull_request_opened entry, got %+v", au.appended)
+	}
+	if got, ok := patchCoverageOutcomeOf(t, au.appended[0].Payload); !ok || got != patchCoverageOutcomePassed {
+		t.Errorf("pull_request_opened patch_coverage_outcome = %q (present %v), want passed", got, ok)
+	}
+}
+
+// TestShipPullRequest_PatchCoverageOutcome_Modes pins the three wire states on
+// the pull_request_opened row: each closed-set value is recorded as itself, an
+// ABSENT key (an old runner, or a backend that did not advertise) leaves the
+// key OFF the row, and an unrecognized value is recorded as skipped — never
+// echoed, never rejected. Counterfactual: drop normalizePatchCoverageOutcome's
+// fallback and `bogus` is recorded verbatim.
+func TestShipPullRequest_PatchCoverageOutcome_Modes(t *testing.T) {
+	for _, known := range []string{patchCoverageOutcomePassed, patchCoverageOutcomeNotApplicable,
+		patchCoverageOutcomeSkipped, patchCoverageOutcomeFailed} {
+		known := known
+		if got, ok := patchCoverageOutcomeOf(t, shipPatchCoverageGolden(t, &known)); !ok || got != known {
+			t.Errorf("%s: recorded %q (present %v), want %s", known, got, ok, known)
+		}
+	}
+	if got, ok := patchCoverageOutcomeOf(t, shipPatchCoverageGolden(t, nil)); ok {
+		t.Errorf("absent: recorded %q, want the key omitted", got)
+	}
+	bogus := "bogus"
+	if got, ok := patchCoverageOutcomeOf(t, shipPatchCoverageGolden(t, &bogus)); !ok || got != patchCoverageOutcomeSkipped {
+		t.Errorf("bogus: recorded %q (present %v), want skipped (fail closed)", got, ok)
+	}
+	empty := ""
+	if got, ok := patchCoverageOutcomeOf(t, shipPatchCoverageGolden(t, &empty)); ok {
+		t.Errorf("empty string: recorded %q, want the key omitted", got)
+	}
+}
+
+// TestShipPullRequest_PatchCoverageOutcome_HealCarriesOutcome: the #1396
+// idempotent heal rebuilds the pull_request_opened row on a retry after a
+// failed append; the healed row carries the same outcome the create path
+// would have. Counterfactual: drop the heal-path stamp and the healed row
+// lacks the key.
+func TestShipPullRequest_PatchCoverageOutcome_HealCarriesOutcome(t *testing.T) {
+	runID, stageID := uuid.New(), uuid.New()
+	s, sf, _, au, _ := newPRServer(t, runID, stageID)
+	priv, _ := sf.issue(t, runID)
+	golden := wireGoldenPatchCoverageBytes(t)
+
+	au.appendErr = errors.New("boom")
+	if w := shipPRRequest(t, s, runID, stageID, priv, golden, ""); w.Code != http.StatusInternalServerError {
+		t.Fatalf("first ship status = %d, want 500:\n%s", w.Code, w.Body.String())
+	}
+	au.appendErr = nil
+	if w := shipPRRequest(t, s, runID, stageID, priv, golden, ""); w.Code != http.StatusOK {
+		t.Fatalf("retry status = %d, want 200 (idempotent heal):\n%s", w.Code, w.Body.String())
+	}
+	var healed []byte
+	for _, e := range au.appended {
+		if e.Category == "pull_request_opened" {
+			healed = e.Payload
+		}
+	}
+	if healed == nil {
+		t.Fatal("the retry did not heal the pull_request_opened row")
+	}
+	if got, ok := patchCoverageOutcomeOf(t, healed); !ok || got != patchCoverageOutcomePassed {
+		t.Errorf("healed patch_coverage_outcome = %q (present %v), want passed", got, ok)
+	}
+}
+
+// TestShipPullRequest_FixupPushOutcome_PatchCoverageOutcome pins the
+// fixup_pushed row: passed is recorded, an absent key stays absent, and an
+// unrecognized value records skipped.
+func TestShipPullRequest_FixupPushOutcome_PatchCoverageOutcome(t *testing.T) {
+	ship := func(t *testing.T, outcome *string) []byte {
+		t.Helper()
+		s, sf, _, au, rr := newPRServerWithOrch(t)
+		runRow := rr.seedRun()
+		implStage := rr.seedStage(runRow.ID, 0, run.StageStateRunning)
+		implStage.Type = run.StageTypeImplement
+		implStage.RequiresApproval = true
+		priv, _ := sf.issue(t, runRow.ID)
+		m := map[string]any{
+			"outcome":             "fixup_pushed",
+			"branch":              "fishhawk/run-aaaaaaaa/stage-bbbbbbbb",
+			"head_sha":            "head-abc",
+			"base_sha":            "base-def",
+			"files_changed_count": 2,
+			"apply_path":          "agent",
+		}
+		if outcome != nil {
+			m["patch_coverage_outcome"] = *outcome
+		}
+		body, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w := shipPRRequest(t, s, runRow.ID, implStage.ID, priv, body, ""); w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200:\n%s", w.Code, w.Body.String())
+		}
+		for _, e := range au.appended {
+			if e.Category == "fixup_pushed" {
+				return e.Payload
+			}
+		}
+		t.Fatal("no fixup_pushed audit entry recorded")
+		return nil
+	}
+	passed := patchCoverageOutcomePassed
+	if got, ok := patchCoverageOutcomeOf(t, ship(t, &passed)); !ok || got != passed {
+		t.Errorf("passed: recorded %q (present %v), want passed", got, ok)
+	}
+	if got, ok := patchCoverageOutcomeOf(t, ship(t, nil)); ok {
+		t.Errorf("absent: recorded %q, want the key omitted", got)
+	}
+	bogus := "bogus"
+	if got, ok := patchCoverageOutcomeOf(t, ship(t, &bogus)); !ok || got != patchCoverageOutcomeSkipped {
+		t.Errorf("bogus: recorded %q (present %v), want skipped", got, ok)
+	}
+}
+
+// TestNormalizePatchCoverageOutcome is the pure table behind every row stamp.
+func TestNormalizePatchCoverageOutcome(t *testing.T) {
+	for in, want := range map[string]string{
+		"":               "",
+		"passed":         "passed",
+		"not_applicable": "not_applicable",
+		"skipped":        "skipped",
+		"failed":         "failed",
+		"PASSED":         "skipped",
+		"passed ":        "skipped",
+		"bogus":          "skipped",
+	} {
+		if got := normalizePatchCoverageOutcome(in); got != want {
+			t.Errorf("normalizePatchCoverageOutcome(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

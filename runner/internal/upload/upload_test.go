@@ -7717,3 +7717,95 @@ func TestFetchPrompt_DecodesSupportsAmendmentPark(t *testing.T) {
 		})
 	}
 }
+
+// TestFetchPrompt_DecodesSupportsPatchCoverageOutcome: the runner reads the
+// backend's supports_patch_coverage_outcome capability bit (#5825), and an old
+// backend that omits it decodes false, which keeps every report byte-identical.
+func TestFetchPrompt_DecodesSupportsPatchCoverageOutcome(t *testing.T) {
+	for name, tc := range map[string]struct {
+		body string
+		want bool
+	}{
+		"advertised":  {`{"stage_id":"s","stage_type":"implement","prompt":"hi","supports_patch_coverage_outcome":true}`, true},
+		"old_backend": {`{"stage_id":"s","stage_type":"implement","prompt":"hi"}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			_, priv, _ := ed25519.GenerateKey(nil)
+			c := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
+			got, err := c.FetchPrompt(context.Background(), FetchPromptArgs{StageID: "s", PrivateKey: priv})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.SupportsPatchCoverageOutcome != tc.want {
+				t.Fatalf("SupportsPatchCoverageOutcome = %v, want %v", got.SupportsPatchCoverageOutcome, tc.want)
+			}
+		})
+	}
+}
+
+// TestShipPullRequest_MergeCandidateVerifiedBody_PatchCoverageOutcome (#5825):
+// a merge-candidate report carries patch_coverage_outcome when the caller set
+// it, the body WITHOUT it is exactly today's key set (byte-identical for a
+// backend that never advertised the capability), and the shrink ladder never
+// cuts it from an over-cap body.
+func TestShipPullRequest_MergeCandidateVerifiedBody_PatchCoverageOutcome(t *testing.T) {
+	var raw []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"stage_id":"s","outcome":"merge_candidate_verified"}`))
+	}))
+	defer srv.Close()
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
+	ship := func(args ShipPullRequestArgs) map[string]any {
+		t.Helper()
+		args.RunID, args.StageID, args.PrivateKey = "r", "s", priv
+		args.Outcome = OutcomeMergeCandidateVerified
+		if _, err := c.ShipPullRequest(context.Background(), args); err != nil {
+			t.Fatalf("ShipPullRequest: %v", err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	base := ShipPullRequestArgs{Branch: "fishhawk/run-1", HeadSHA: "h1", MergeCandidateResult: "passed"}
+	want := map[string]any{
+		"outcome": "merge_candidate_verified", "branch": "fishhawk/run-1", "head_sha": "h1",
+		"merge_candidate_result": "passed",
+	}
+	if got := ship(base); !reflect.DeepEqual(got, want) {
+		t.Fatalf("no outcome: body = %v\nwant %v (byte-identical to today)", got, want)
+	}
+
+	withOutcome := base
+	withOutcome.PatchCoverageOutcome = "passed"
+	want["patch_coverage_outcome"] = "passed"
+	if got := ship(withOutcome); !reflect.DeepEqual(got, want) {
+		t.Fatalf("with outcome: body = %v\nwant %v", got, want)
+	}
+
+	overCap := withOutcome
+	overCap.MergeCandidateResult = "failed"
+	overCap.MergeCandidateOutputTail = strings.Repeat("<", MaxMergeCandidateOutputTailBytes)
+	overCap.MergeCandidateFailures = strings.Repeat("<", MaxMergeCandidateFailuresBytes)
+	overCap.MergeCandidateReason = strings.Repeat("<", MaxMergeCandidateReasonBytes)
+	overCap.MergeCandidateFailureSummary = &MergeCandidateFailureSummary{Tests: []string{strings.Repeat("<", 200)}}
+	got := ship(overCap)
+	if len(raw) > MaxPullRequestReportBytes {
+		t.Fatalf("fixture: body %d bytes is over the cap %d", len(raw), MaxPullRequestReportBytes)
+	}
+	if got["patch_coverage_outcome"] != "passed" {
+		t.Errorf("shrunk body lost patch_coverage_outcome: %v", got["patch_coverage_outcome"])
+	}
+}

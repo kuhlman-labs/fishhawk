@@ -2632,3 +2632,125 @@ func TestMergeCandidateVerified_GateShapeOnlyOnExecutedResults(t *testing.T) {
 		}
 	}
 }
+
+// mcvRowPatchCoverage reads patch_coverage_outcome off a committed
+// merge_candidate_verified row as a map, so absent and empty differ.
+func mcvRowPatchCoverage(t *testing.T, e audit.ChainAppendParams) (string, bool) {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(e.Payload, &m); err != nil {
+		t.Fatal(err)
+	}
+	v, ok := m["patch_coverage_outcome"]
+	if !ok {
+		return "", false
+	}
+	s, _ := v.(string)
+	return s, true
+}
+
+// TestMergeCandidateVerified_PatchCoverageOnlyOnExecutedResults (#5825): the
+// runner-reported patch-coverage outcome is recorded on passed and failed rows
+// (normalized: an unknown value becomes skipped), OMITTED from a not_executed
+// row even when the runner sent one, omitted when the runner sent none, and
+// absent from an operator re-run's void row. Rows are read back from the
+// appended chain. Counterfactual: drop mergeCandidatePatchCoverage's executed
+// switch and the not_executed row carries passed.
+func TestMergeCandidateVerified_PatchCoverageOnlyOnExecutedResults(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name, result, sent, want string
+		present                  bool
+	}{
+		{"passed carries passed", mergeCandidateResultPassed, "passed", "passed", true},
+		{"failed carries failed", mergeCandidateResultFailed, "failed", "failed", true},
+		{"passed carries not_applicable", mergeCandidateResultPassed, "not_applicable", "not_applicable", true},
+		{"unknown normalizes to skipped", mergeCandidateResultPassed, "bogus", "skipped", true},
+		{"absent stays absent", mergeCandidateResultPassed, "", "", false},
+		{"not_executed omits a sent outcome", mergeCandidateResultNotExecuted, "passed", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMCVFixture(t, mcvUndelegatedSpecYAML)
+			f.seedTrigger(mcvHead)
+			if _, err := f.s.recordMergeCandidateVerifiedEvidence(ctx, f.runID, f.impl.ID, tc.result, "",
+				mergeCandidateOutputEvidence{PatchCoverageOutcome: tc.sent}, audit.ActorAgent, "runner"); err != nil {
+				t.Fatal(err)
+			}
+			rows := auditEntries(f.au, CategoryMergeCandidateVerified)
+			if len(rows) != 1 {
+				t.Fatalf("rows = %d, want 1", len(rows))
+			}
+			got, ok := mcvRowPatchCoverage(t, rows[0])
+			if ok != tc.present || got != tc.want {
+				t.Fatalf("patch_coverage_outcome = %q (present %v), want %q (present %v)", got, ok, tc.want, tc.present)
+			}
+			if tc.result != mergeCandidateResultFailed {
+				return
+			}
+			if err := f.s.voidFailedMergeCandidateVerdict(ctx, f.runID, mcvHead, mcvOperator(), "infra"); err != nil {
+				t.Fatalf("void: %v", err)
+			}
+			rows = auditEntries(f.au, CategoryMergeCandidateVerified)
+			if len(rows) != 2 {
+				t.Fatalf("after void: rows = %d, want 2", len(rows))
+			}
+			if v, ok := mcvRowPatchCoverage(t, rows[1]); ok {
+				t.Errorf("void row carries patch_coverage_outcome %q; want absent", v)
+			}
+		})
+	}
+}
+
+// TestShipPullRequest_MergeCandidateVerified_PatchCoverageOutcome (#5825) is
+// the handler crossing: the runner-shaped report carrying
+// patch_coverage_outcome decodes through the real DisallowUnknownFields mux
+// and the outcome is READ BACK from the committed row; a report the backend
+// demotes to not_executed (head mismatch) records no outcome even though the
+// runner sent passed.
+func TestShipPullRequest_MergeCandidateVerified_PatchCoverageOutcome(t *testing.T) {
+	body := func(head string) []byte {
+		var m map[string]any
+		if err := json.Unmarshal(mcvReportBody(head, "passed", "", "ok"), &m); err != nil {
+			t.Fatal(err)
+		}
+		m["patch_coverage_outcome"] = "passed"
+		b, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	t.Run("executed pass records the outcome", func(t *testing.T) {
+		f := newMCVShipFixture(t, mcvUndelegatedSpecYAML)
+		f.startRunning(t, mcvHead)
+		if w, _ := f.ship(t, body(mcvHead)); w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200:\n%s", w.Code, w.Body.String())
+		}
+		rows := mcvVerdictRows(f.au)
+		if len(rows) != 1 || rows[0].Result != mergeCandidateResultPassed || rows[0].PatchCoverageOutcome != "passed" {
+			t.Fatalf("rows = %+v, want one passed row with patch_coverage_outcome passed", rows)
+		}
+	})
+	t.Run("head mismatch demotes to not_executed and records none", func(t *testing.T) {
+		f := newMCVShipFixture(t, mcvUndelegatedSpecYAML)
+		f.startRunning(t, mcvHead)
+		other := strings.Repeat("e", 40)
+		if other == mcvHead {
+			t.Fatal("fixture: the reported head must differ from the trigger's")
+		}
+		if w, _ := f.ship(t, body(other)); w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200:\n%s", w.Code, w.Body.String())
+		}
+		rows := auditEntries(f.au, CategoryMergeCandidateVerified)
+		if len(rows) != 1 {
+			t.Fatalf("rows = %d, want 1", len(rows))
+		}
+		if got := mcvVerdictRows(f.au)[0].Result; got != mergeCandidateResultNotExecuted {
+			t.Fatalf("result = %q, want not_executed", got)
+		}
+		if v, ok := mcvRowPatchCoverage(t, rows[0]); ok {
+			t.Errorf("demoted not_executed row carries patch_coverage_outcome %q; want absent", v)
+		}
+	})
+}
