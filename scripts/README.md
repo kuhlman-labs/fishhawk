@@ -942,6 +942,60 @@ No attest is printed by the plain `cmd_test` path (no changed non-test
 Go package, or a coverage-loop degrade), by the scoped form, or by a
 passing loop. The runner reads its absence as unavailable.
 
+### Patch-coverage attest ([#5825](https://github.com/kuhlman-labs/fishhawk/issues/5825))
+
+ADR-157 D2(b) needs to know, for a head the runner verified, whether the
+patch-coverage gate ran and passed or found no applicable lines. With a
+valid `FISHHAWK_VERIFY_ABSORB_NONCE` (the same nonce, capture-and-unset
+and shape check as § "Flake-absorption attest"; no new env var), every
+`scripts/test verify` prints exactly ONE line on stderr:
+
+```
+fishhawk-verify-patchcov-attest <nonce> outcome=<passed|not_applicable|skipped|failed> reason=<token>
+```
+
+The shared golden `testdata/wire/verify_patchcov_attest.txt` is the
+cross-boundary contract: `scripts/test-patch-coverage` (p1) reproduces it
+byte-for-byte from a real `go test` run through `cmd_verify`, and the
+runner's parser reads the same file.
+
+| outcome | reason | When |
+|---|---|---|
+| `passed` | `gate_passed` | the instrumented gate exited 0 with no `SKIP:` line |
+| `not_applicable` | `no_changed_go_packages` | no changed non-test Go package (plain loop) |
+| | `no_coverable_statements` | check-coverage.py `SKIP: no coverable new Go statements in the diff` |
+| | `no_changed_go_files` | check-coverage.py `SKIP: no changed Go files vs <base>` |
+| `skipped` | `below_min_statements` | the `--diff-min-statements` floor (`SKIP: only N new statements`): never measured against the threshold, so not a pass |
+| | `gate_skipped` | any other `SKIP:` line (a skip-snapshot), or the gate's stderr could not be captured |
+| | `env_skip`, `no_diff_base`, `bucketing_failed` | the `cmd_verify` degrade arms |
+| | `module_enum_failed`, `scratch_dir_failed` | the coverage-loop degrades; verify still exits 0 and the gate's no-profiles skip runs unchanged |
+| | `scoped`, `no_tests` | `--packages` and `--no-tests` |
+| | `tests_failed` | the instrumented loop failed |
+| | `not_reached` | an abort (lint, a doc or harness leg) before any arm recorded an outcome |
+| `failed` | `gate_failed` | `_verify_patch_coverage` exited non-zero; verify exits with that status, as before |
+| | `snapshot_failed` | the pre-test snapshot capture or digest anchor failed closed |
+
+**No nonce before untrusted code.** Each arm only RECORDS its outcome
+(`_patchcov_record`). The line is printed by the first of three places,
+each after every `go test` child of the run has exited:
+`_patchcov_gate` (after the instrumented gate), `_report_failed_modules`
+(the shared failed-loop epilogue: after the absorb attest, before the
+summary, so § "Phase timing lines (#5818)" ordering holds) or the EXIT
+trap (after `_stop_module_lane`, before `_phase_at_exit`). A test that
+reads the output stream back therefore cannot learn the nonce and forge
+a line; (p10) pins this with a `go` child that tries. The once-guard
+makes the EXIT-trap backstop a no-op after an earlier print. The line
+holds in both the sequential and the overlapped (#5819) loop.
+
+`_patchcov_gate` captures the gate's stderr to a `.log` file under
+`PATCHCOV_DIR` (never `.out`, which the profile glob consumes), replays it,
+and classifies it. Any SKIP it does not name is `skipped`, which wins over
+the named ones. With `PATCHCOV_DIR` empty it runs the gate as before and
+keeps the degrade's reason. A lock refusal prints no line: the attest is
+armed only after the lock. Without a valid nonce, nothing is printed. The
+runner treats a missing, malformed, duplicate or foreign-nonce line as
+`skipped`.
+
 ### Fail-open contract
 
 Every shell-side git/go/jq call runs in a TESTED context (`if !`,
@@ -1167,8 +1221,9 @@ the full verify a failed patch-coverage loop exits BEFORE
 `_verify_patch_coverage` gates anything: the verdict is already red and
 the summary is the last verdict line printed. Under `scripts/test verify`
 only the informational `scripts/test: phase total <N>s` line follows it
-(§ "Phase timing lines (#5818)"). In nonce mode the attest line
-(which reads the surviving profiles) is printed just before it. The
+(§ "Phase timing lines (#5818)"). In nonce mode the absorb attest line
+(which reads the surviving profiles) and then the patch-coverage attest
+(§ "Patch-coverage attest (#5825)") are printed just before it. The
 fail-closed paths are unchanged (`NO_MODULES_MSG` on an unavailable or
 empty module list, the scoped loop's ran-nothing refusal, the #2124
 snapshot emit/digest ordering ahead of the loop), as is every
