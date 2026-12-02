@@ -370,3 +370,70 @@ Ratification: Captain, 2026-11-29 (issue #5750), ratifying the text exactly as c
   - a row with both triggers live.
 - **The docs-only exemption** still admits a conflict-resolution pass whose shared paths are all documentation.
 - **The inline override.** At the inline site, `allow_overlap` still overrides a conflict-pass refusal and records its row.
+
+## Amendment A3: D2's repository-exclusive default is withdrawn; an acceptance that shares an environment declares its group
+
+Ratification: Captain, 2026-12-02 (issue #5929, motivated by #4650), ratifying the text as converged in the operator's ADR review (docs/adr/README.md § "Drafting and review"; confirming round 4: Fable claude-fable-5-2 and Astra gpt-6-astra both APPROVE_WITH_NITS, at repo commit a9de134c2), with errata E1 to E4 from that round, together with ADR-094 Amendment A8. Recorded by the operator. It changes no front-matter field.
+
+**Context.**
+- **What D2 says.** D2's per-stage environment bullet, "Opt-in": "A repository declares that its preview and acceptance commands consume them. Undeclared, those stages hold a repository-scoped exclusive group (conservative default)." Its implementation issue is #4650.
+- **The conflict (#4650, surfaced at the #4019 plan gate, run f0376976, 2026-12-02).**
+  - ADR-094 D5 gives "Acceptance on the local preview target" the host group `host:<label>:preview-target`, in place of this repository's repository-scoped `local-acceptance`.
+  - ADR-094 A2 item 1: "no declaration form removes a default group."
+  - Read add-only, D2 adds a repository group on top of `preview-target`, which serializes acceptance across hosts per repository. Read as replace-on-declare, D2 needs an exception to A2 item 1.
+  - #4019 was narrowed to the opt-in path while this waits.
+- **What ships today.** D5's acceptance default was not implemented.
+  - The server resolves a host-dispatched acceptance stage to `{host:<label>:capacity}` alone (`backend/internal/server/stage_concurrency.go:226-227`, `:254-272`; `backend/internal/concurrency/README.md:338`).
+  - This repository supplies `preview-target` by declaration (`.fishhawk/workflows.yaml:835-838`).
+  - A repository that declares neither `preview-target` nor the opt-in runs its acceptance stages against one fixed local target concurrently.
+  - ADR-094 Amendment A8, ratified with this amendment, ships the default.
+- **What the per-stage environment isolates.** Resources on the runner's host: ports, and the databases, containers and files that a namespace token prefixes. Once A8 ships, `preview-target` serializes every non-opted-in acceptance stage that addresses the host, whatever its repository. A repository group would add only cross-host serialization.
+- **What is left: an acceptance stage whose targets are all off the host.** The Captain directed (2026-12-02) that it gets no default lock:
+  - **The repository is the wrong key.** It over-serializes a repository with several targets, and it misses an environment shared across repositories.
+  - **An acceptance-only lock is not enough.** It does not stop a concurrent deploy to the same environment, so it gives post-deploy acceptance no real protection.
+  - **Declaration already covers it.** A repository that needs serialization can declare a group.
+  - **A default lock would be hard to retract.**
+
+**Decision.** D2's "Opt-in" bullet is amended as follows. Everything else in D2 stands.
+
+**A3.1 The repository-exclusive default is withdrawn.** A stage that has not opted into the per-stage environment keeps its ADR-094 default set, as A8 defines it, and gains no group from D2. D2's repository-exclusive default therefore reaches no stage.
+- A non-opted-in acceptance stage that A8 classifies as local is serialized per host by `host:<label>:preview-target`.
+- Any other non-opted-in acceptance stage holds no group from D2 or A8.
+- An opted-in stage holds neither group.
+- ADR-094 A2 item 1 is unchanged.
+
+**A3.2 A shared environment is declared.** An acceptance stage that shares an environment with other runs must declare a group that covers every participating run, through ADR-094's declaration path. Examples are a staging deployment, and a target on the host that A8 does not recognize as local.
+- **Repository scope** (`{group: <name>, limit: 1}`): the limit belongs to the admitting stage (`docs/spec/workflow-v2.md:755`), so every participant must name the same group at limit 1. It spans hosts within one account.
+- **Host scope** (`{group: <name>, scope: host}`): it carries no spec limit and takes the host operator's governing limit, built-in 1 (ADR-094 A1 item 6, A6 item 2). It is exclusive only while that limit stays 1. It does not cover a target reached from several hosts.
+- **A target on the host that ADR-094 A8 does not recognize as local:** declare `{group: preview-target, scope: host}`, which joins the stage to the default's group.
+- **What no declaration covers:**
+  - an environment shared across both repositories and hosts;
+  - a delegated deploy, or any other work outside host-dispatched agent stages, because declarations are inert there (`docs/spec/workflow-v2.md:757`). The documented post-deploy workflow delegates its deploy to GitHub Actions (`:606-620`);
+  - participants in another account.
+
+  These need coordination outside this admission path. #5909 is a Direction, not an implemented remedy.
+- These are obligations on the repository author and the host operator. No validator checks them, and Fishhawk infers nothing from the target.
+
+**A3.3 Scope.** This amendment changes host-dispatched acceptance stages only, where admission runs (`backend/internal/server/host_dispatch.go:391-420`).
+- Other stage types' defaults, non-host runner paths (`github_actions` included), review rounds and specialist jobs are unchanged.
+- Commands that use shared preview resources outside the built-in acceptance path are outside this protection.
+- Every guarantee holds within one account (`backend/internal/concurrency/store.go:36-43`). A host-scoped group is further partitioned by host label; a repository-scoped group spans host labels.
+
+**A3.4 What this replaces.**
+- D2's "Undeclared, those stages hold a repository-scoped exclusive group (conservative default)" now reads: "Undeclared, those stages keep their ADR-094 default set, and a stage that shares an environment declares a group (Amendment A3)."
+- #4650's acceptance criterion "An undeclared repository's acceptance stages serialize" reads: "A host-dispatched, non-opted-in acceptance stage that ADR-094 A8 classifies as local serializes per host through `preview-target`."
+
+**Directions (not decided here).**
+- **A target-keyed group (#5909, #4019's original Mode B).** A group derived from the environment a stage acts on, ideally shared by the deploy and the acceptance that act on it, so that stages on one environment serialize whatever their repository or host. It needs an ADR-094 amendment, because ADR-094 defines no target scope.
+
+**Consequences.**
+- **This repository,** while it declares `preview-target`: no change. Once it opts in under #4019, its acceptance stage drops that declaration and holds `{capacity}`.
+- **Acceptance that A8 exempts:** no automatic group, whatever its provisioner. It serializes only on a group its repository declares (A3.2).
+
+**Risks and residuals.**
+- **A shared environment.** Two runs validating one external environment can interleave until the repository declares a group. A delegated deploy beside an acceptance on it can interleave even then (A3.2).
+- **A8's classifier under-protects in named cases.** These are A8's residuals; A3.2's declaration is the remedy.
+
+**Validation.** Each item is a test, with the mutation that must turn it RED. Capacity is high enough not to mask a result, and no `concurrency` declaration is present unless stated.
+- A host-dispatched acceptance stage whose served list is non-empty and holds no host-local entry (ADR-094 A8) resolves to `{capacity}`, and no repository group appears in its admission body or audit rows. RED if: D2's repository group is added.
+- The same stage declaring `{group: staging, limit: 1}` resolves to `{capacity, spec:<repo>:staging}`. Two such stages of one repository on different hosts serialize, and a stage of another repository overlaps them. RED if: the declared group is dropped, or keyed by host.

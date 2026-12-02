@@ -443,3 +443,76 @@ The run whose merge-queue entry is `live` holds its base's line: no entry behind
 - **Other work waits longer, with no maximum.** Within an account, host capacity is shared across repositories. Successive live-head passes, including fresh episodes of the same pass, can repeatedly overtake unpromoted work, and this amendment sets no starvation bound. With stable, common limits, A7 passes occupy at most the governing `local-verify:<host>` limit of capacity slots (A6 item 4); the remaining capacity follows the existing admission rules, including other promotions. Lowering a limit does not evict existing holders (A6 item 2). An unpromoted pass in `local-verify`, such as a fan-in pass, can wait as long as some base on the host keeps a live head; an operator promotion is the remedy.
 - **Stale priority.** An entry can lose the line between the check and the promote, or later in the episode (item 4). This affects order only, never a holder or a limit.
 - **A promoted pass still needs a re-POST.** The promote orders S ahead of every unpromoted waiter; S is admitted on its next marker request after a slot frees. How quickly that request arrives is the dispatcher's concern (#5683), not this record's.
+
+## Amendment A8: acceptance that addresses the host holds the preview-target group by default
+
+Ratification: Captain, 2026-12-02 (issue #5929, motivated by #4650), ratifying the text as converged in the operator's ADR review (docs/adr/README.md § "Drafting and review"; confirming round 4: Fable claude-fable-5-2 and Astra gpt-6-astra both APPROVE_WITH_NITS, at repo commit a9de134c2), with errata E1 to E4 from that round, together with ADR-115 Amendment A3. Recorded by the operator. It changes no front-matter field.
+
+**Context.**
+- D5 sets the default set of "Acceptance on the local preview target" to `{host capacity, host:<label>:preview-target}`.
+- #4241 (PR #5482), implementing D4 and D5 under A2, shipped acceptance as `{capacity}` alone (`backend/internal/server/stage_concurrency.go:226-227`; `backend/internal/concurrency/README.md:336-338`, "D5 as amended by A2"). A2 does not change acceptance's default, and its Upgrade line omits `preview-target` (`:202`).
+- This repository declares the group (`.fishhawk/workflows.yaml:835-838`), as the implementation order step 3 anticipated (`:142`). A repository that does not declare it runs acceptance stages concurrently against one fixed local target.
+- D5 left "on the local preview target" undefined, and the server cannot observe where a target lives:
+  - a named or legacy provisioner can provision a remote target;
+  - `none` can address a hand-managed target on the host (`docs/spec/workflow-v2.md:584-591`);
+  - a `deployment` input does not stop the runner's preview gate (`runner/cmd/fishhawk-runner/main.go:1598-1601`; `previewprobe.go:428-437`).
+
+  What the server can read is the target-host list it serves to the runner: the preview gate provisions only for a stage that has one (`previewprobe.go:596-598`), and the agent's egress proxy admits those hosts, plus the model endpoints and the Fishhawk backend that the runner adds (`runner/internal/egressproxy/proxy.go:153-159`).
+- ADR-115 Amendment A3 withdraws ADR-115 D2's repository default on the premise that this default ships.
+
+**Decision.**
+1. **The default ships.** A host-dispatched acceptance stage that item 2 classifies as local holds `{host:<label>:capacity, host:<label>:preview-target}` by default. The preview-target limit is the host operator's (A6).
+2. **The classification is syntactic and keyed on the served targets.**
+   - **The input.** It reads the target-host list that the server serves to the runner for the stage. It must use the same selection as execution, which today takes the workflow's first acceptance stage (`backend/internal/server/acceptance_precheck.go:328-330`; `backend/internal/server/acceptance.go:2913-2918`), not concurrency resolution's own stage match (`stage_concurrency.go:690-696`). If that selection fails (an absent or unparseable spec, an unknown workflow id, or no acceptance stage), the stage is local.
+   - **The rule, in order.**
+     1. An opted-in stage (ADR-115's per-stage environment, #4019) is exempt; its own lease isolates it. The opt-in is read through the same selection as the targets. Until #4019 ships the opt-in key, no stage is opted in.
+     2. Otherwise the stage is local unless its served list is non-empty and holds no host-local entry. An absent or empty list is local.
+     3. The provisioner kind (named, legacy, `none`) and a `deployment` input change neither result.
+   - **Normalization.** The match is on text, with no DNS, after normalizing each entry:
+     - trim whitespace and lower-case it, as the egress proxy does (`runner/internal/egressproxy/proxy.go:271-287`);
+     - separate an optional port without splitting a bare IPv6 literal, and remove IPv6 brackets;
+     - remove one terminal DNS dot;
+     - compare IP literals as parsed values, unmapping an IPv4-mapped IPv6 address first.
+
+     The served grammar admits no IPv6 literal, bracket or trailing dot today (`docs/spec/workflow-v2.schema.json:576`). Those steps are for a future grammar.
+   - **Host-local.** An entry is host-local when its normalized host is one of:
+     - `localhost`, or a name ending in `.localhost`;
+     - an IP literal in 127.0.0.0/8, `::1`, `0.0.0.0` or `::`;
+     - `host.docker.internal`, `host.containers.internal` or `gateway.docker.internal`, names that resolve to the host from a container;
+     - a host whose last dot-separated label begins with a digit and that does not parse as an IP address, such as `127.1` or `0x7f.0.0.1`, which the grammar admits. No public DNS name has such a final label.
+
+     A public name that resolves to loopback is refused by the egress proxy for the agent (`docs/spec/workflow-v2.md:567`), but the runner's gate still provisions and probes it (Risks).
+   - **This is an approximation of locality, not proof.** It errs toward the group for every host-local form above, but a non-opted-in stage whose served list is non-empty and holds no host-local entry is exempt even when one of them reaches the host (Risks).
+3. **The default set is keyed on type and, for acceptance, the served targets and the opt-in.** A2 item 1's "the stage type's default set" reads "the stage's default set, keyed on its type and, for acceptance, its served target hosts and its per-stage environment opt-in".
+   - Neither of these is a declaration form in A2 item 1's sense; those are the three `concurrency` forms (`backend/internal/server/stage_concurrency.go:229-235`).
+   - No `concurrency` declaration removes `preview-target`. A declaration that names `{group: preview-target, scope: host}` is deduplicated against the default.
+4. **Scope.** Host-dispatched acceptance stages only, as A2 is. Every other default and path is unchanged.
+
+**Consequences.**
+- **This repository:** no change while it declares `preview-target`; the resolved set is identical.
+- **Other repositories on a host:** a non-opted-in acceptance stage that addresses the host gains `preview-target`, so such stages serialize per host across repositories, as D5 decided. That includes two repositories with different fixed preview ports. The remedy is the opt-in, or a host `preview-target` limit above 1 together with each repository's own group.
+- **A stage whose targets are all off the host** holds no automatic group, whatever its provisioner. A stage that keeps a host-local target cannot drop the group, because no declaration removes a default group. Its remedies are the opt-in or a non-host target.
+- **Upgrade:** a stage admitted before the upgrade gains no automatic row, so one newly admitted stage can run beside it on the same target until it settles. A declared `preview-target` row stays in effect.
+- **Rollback:** it removes the automatic addition. Declared groups still apply, and held rows count wherever an admission requests their key.
+- **Queued waiters, on upgrade or rollback,** follow the store's rule (`backend/internal/concurrency/store.go:518-526`):
+  - a waiter whose key set changes restarts at the queue tail and loses its promotion on its next poll;
+  - an unchanged, fresh queued episode keeps its place and promotion;
+  - a stale episode restarts.
+
+**Risks and residuals.**
+- **Under-protection: the host under another name.** A stage whose target is the host's own LAN address, or a custom or DNS-aliased name for it, is classified off the host and holds no group. Its provisioner and agent can collide with another such stage, and with a stage that holds `preview-target`. The remedy is declaring `{group: preview-target, scope: host}` (ADR-115 A3.2). The doctor does not check it.
+- **Under-protection: a provisioner that uses fixed host paths for a remote target.** Its stages hold no group, and can collide on those paths. The remedy is a declared host-scoped group (ADR-115 A3.2).
+- **`preview-target` above 1.** A host operator who declares it above 1 states that the host has that many independent targets (A6, Risks). If concurrent stages can share one fixed target without another exclusive group, a limit above 1 lets them collide.
+
+**Validation.** Each item is a test, with the mutation that must turn it RED. Capacity is high enough not to mask a result, the governing `preview-target` limit is 1, and no `concurrency` declaration is present unless stated.
+- A non-opted-in stage serving `localhost:<port>` resolves to `{capacity, preview-target}`. Two such stages from different repositories on one host serialize, and two on different hosts overlap. RED if: the default is not added, or is keyed by repository.
+- The same set results, through a captured spec, for each grammar-admitted host-local form (upper-case spellings included, `127.1` and `0x7f.0.0.1`), for an absent `egress` block, and for lists mixing host-local entries with entries that are not, in both orders. RED if: any of these is exempt, the match is case-sensitive, or only the first entry is inspected.
+- The predicate, tested directly, classifies as host-local: `localhost.` and `app.localhost.`, bracketed `::1` and `::` with and without a port, equivalent IPv6 spellings of `::1` and `::`, and IPv4-mapped loopback; and it classifies an empty list as local. RED if: any becomes exempt. Schema-rejection and fallback tests stay separate, and the grammar is not widened.
+- A stage whose served list is non-empty and holds no host-local entry resolves to `{capacity}` under a named provisioner, the legacy path and `none`. RED if: any such case receives `preview-target`, or the provisioner kind changes the result.
+- A `deployment` input, with a named provisioner, with `none` on a host-local target, and with `none` on a list holding no host-local entry, gives the same result as without it. RED if: the input alone changes the classification.
+- Selection: a workflow puts host-local targets on its first acceptance stage and remote targets on a later stage whose id is `acceptance`, and then the lists are swapped. RED if: either result follows concurrency resolution's stage match instead of the list the runner receives.
+- An unparseable captured spec, or a workflow with no acceptance stage, resolves a host-dispatched acceptance stage to `{capacity, preview-target}`. RED if: the fallback is `{capacity}`.
+- With #4019: an opted-in stage with an otherwise host-local list resolves to `{capacity}`. RED if: `preview-target` remains.
+- This repository's acceptance stage, with its captured spec, resolves to the same set as on main. RED if: the declaration and the default are not deduplicated.
+- Plan, implement, review and deploy stages, and non-host dispatch, resolve as on main. RED if: the default reaches a non-acceptance stage or a non-host path.
+- Across upgrade and rollback, a fresh waiter whose key set changed restarts and loses its promotion, a fresh unchanged one keeps both, and a stale unchanged one restarts. RED if: any of these branches is reversed.
