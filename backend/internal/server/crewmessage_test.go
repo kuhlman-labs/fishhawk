@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
@@ -737,4 +738,159 @@ func TestCrewMessageAPI_ListRepositoryFilterValidation400(t *testing.T) {
 	w := crewCall(t, s.handleListCrewMessages, http.MethodGet, "/v0/crew-messages?repository=o/r", "", "",
 		runBound(planRun.ID, scopeWriteMessages))
 	requireCrewRefusal(t, w, http.StatusForbidden, "cross_run_crew_message")
+}
+
+// crewEscalationRefusalRows returns the crew_escalation_decision_refused rows
+// the fake captured, counted BY CATEGORY: a watch seat also writes
+// watch_action_refused and a first-officer seat first_officer_action_refused
+// through writeError's 403 hook, so a total-row count would be wrong.
+func crewEscalationRefusalRows(a *auditFake) []audit.GlobalChainAppendParams {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var out []audit.GlobalChainAppendParams
+	for _, p := range a.globalAppended {
+		if p.Category == CategoryCrewEscalationDecisionRefused {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func asIdentity(id Identity) func(*http.Request) *http.Request {
+	return func(r *http.Request) *http.Request { return withIdentity(r, id) }
+}
+
+// TestDecideCrewEscalation_AgentSubjectsRefusedAndAudited pins the #5927
+// agent-identity guard on the crew-escalation ruling verb (ADR-081 rule 2).
+// Every agent class holds write:stages where it can and posts an INVALID
+// decision: with the guard absent the request would pass the scope check and
+// be refused 400 validation_failed with no refusal row, so the 403
+// crew_escalation_requires_human and the one crew_escalation_decision_refused
+// row are the guard's own observable effects. The human-operator control
+// sends the same body and reaches the body check (400, zero refusal rows).
+//
+// The payload-hygiene subtest posts a non-numeric oversized sequence segment
+// and "0", and asserts the refusal row carries no sent_sequence key and that
+// the raw segment appears nowhere in the stored payload. Hand-run
+// counterfactual (approval condition 2): replacing the positive-integer gate
+// `err == nil && seq > 0` with `err == nil || err != nil` turned this test RED
+// on the hygiene subtest's absent-key assertion ("refusal row records
+// sent_sequence=0 for a non-positive-integer segment"), not a build failure;
+// the file was then restored byte-identically.
+func TestDecideCrewEscalation_AgentSubjectsRefusedAndAudited(t *testing.T) {
+	const (
+		target  = "/v0/crew-messages/42/escalation-decision"
+		seq     = "42"
+		invalid = `{"decision":"expired"}`
+	)
+	newServer := func() (*Server, *auditFake, *run.Run) {
+		s, planRun, _ := crewNoDBServer(t)
+		fake := newAuditFake()
+		s.cfg.AuditRepo = fake
+		return s, fake, planRun
+	}
+	withStages := []string{"read:runs", "read:audit", "write:runs", "write:approvals", "write:stages"}
+
+	for _, tc := range []struct {
+		name string
+		id   Identity
+	}{
+		{"operator-agent", operatorAgentIdentity()},
+		{"first-officer seat", Identity{Subject: "first_officer/campaign/6f1c2a52-6a0e-4b8a-9d0c-1f2e3d4c5b6a", TokenID: "tok-seat", Scopes: withStages}},
+		{"host-dispatcher", Identity{Subject: "host-dispatcher/devbox", TokenID: "tok-hd", Scopes: withStages}},
+		{"watch seat", Identity{Subject: "watch/kuhlman-labs/fishhawk", TokenID: "tok-watch", Scopes: withStages}},
+		{"malformed run-bound prefix", Identity{Subject: "mcp:run:not-a-uuid", TokenID: "tok-bad-run", Scopes: withStages}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, fake, _ := newServer()
+			w := crewCall(t, s.handleDecideCrewEscalation, http.MethodPost, target, seq, invalid, asIdentity(tc.id))
+			requireCrewRefusal(t, w, http.StatusForbidden, errCodeCrewEscalationRequiresHuman)
+			var env struct {
+				Error struct {
+					Details map[string]any `json:"details"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if got := env.Error.Details["subject"]; got != tc.id.Subject {
+				t.Fatalf("details.subject = %v, want %q", got, tc.id.Subject)
+			}
+			rows := crewEscalationRefusalRows(fake)
+			if len(rows) != 1 {
+				t.Fatalf("crew_escalation_decision_refused rows = %d, want exactly 1", len(rows))
+			}
+			requireRefusalRow(t, rows[0], tc.id.Subject, refusedActorAgentToken, errCodeCrewEscalationRequiresHuman, 42)
+		})
+	}
+
+	t.Run("run-bound token keeps self_decision", func(t *testing.T) {
+		s, fake, planRun := newServer()
+		w := crewCall(t, s.handleDecideCrewEscalation, http.MethodPost, target, seq, invalid,
+			runBound(planRun.ID, "mcp:read", scopeWriteMessages, "write:stages"))
+		requireCrewRefusal(t, w, http.StatusForbidden, "self_decision")
+		rows := crewEscalationRefusalRows(fake)
+		if len(rows) != 1 {
+			t.Fatalf("crew_escalation_decision_refused rows = %d, want exactly 1", len(rows))
+		}
+		requireRefusalRow(t, rows[0], "mcp:run:"+planRun.ID.String(), refusedActorRunToken, "self_decision", 42)
+	})
+
+	t.Run("payload hygiene", func(t *testing.T) {
+		oversized := "zq" + strings.Repeat("Q7", 400)
+		for _, raw := range []string{oversized, "0"} {
+			s, fake, _ := newServer()
+			w := crewCall(t, s.handleDecideCrewEscalation, http.MethodPost,
+				"/v0/crew-messages/"+raw+"/escalation-decision", raw, invalid, asIdentity(operatorAgentIdentity()))
+			requireCrewRefusal(t, w, http.StatusForbidden, errCodeCrewEscalationRequiresHuman)
+			rows := crewEscalationRefusalRows(fake)
+			if len(rows) != 1 {
+				t.Fatalf("segment %.12q: crew_escalation_decision_refused rows = %d, want exactly 1", raw, len(rows))
+			}
+			var body map[string]any
+			if err := json.Unmarshal(rows[0].Payload, &body); err != nil {
+				t.Fatalf("decode payload: %v", err)
+			}
+			if v, ok := body["sent_sequence"]; ok {
+				t.Fatalf("refusal row records sent_sequence=%v for a non-positive-integer segment; want the key absent", v)
+			}
+			if raw == oversized && strings.Contains(string(rows[0].Payload), "zqQ7") {
+				t.Fatalf("refusal row payload carries the raw request segment: %s", rows[0].Payload)
+			}
+		}
+	})
+
+	t.Run("human operator admitted", func(t *testing.T) {
+		s, fake, _ := newServer()
+		w := crewCall(t, s.handleDecideCrewEscalation, http.MethodPost, target, seq, invalid, operator("write:stages"))
+		requireCrewRefusal(t, w, http.StatusBadRequest, "validation_failed")
+		if rows := crewEscalationRefusalRows(fake); len(rows) != 0 {
+			t.Fatalf("crew_escalation_decision_refused rows = %d for a human operator, want 0", len(rows))
+		}
+	})
+}
+
+// requireRefusalRow asserts one crew_escalation_decision_refused row's actor
+// and payload.
+func requireRefusalRow(t *testing.T, p audit.GlobalChainAppendParams, subject, refusedActor, code string, sentSeq int64) {
+	t.Helper()
+	if p.ActorKind == nil || *p.ActorKind != audit.ActorAgent {
+		t.Fatalf("actor kind = %v, want agent", p.ActorKind)
+	}
+	if p.ActorSubject == nil || *p.ActorSubject != subject {
+		t.Fatalf("actor subject = %v, want %q", p.ActorSubject, subject)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(p.Payload, &body); err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+	if body["refused_actor"] != refusedActor || body["code"] != code {
+		t.Fatalf("payload = %s, want refused_actor %q and code %q", p.Payload, refusedActor, code)
+	}
+	if got, ok := body["sent_sequence"].(float64); !ok || int64(got) != sentSeq {
+		t.Fatalf("payload sent_sequence = %v, want %d", body["sent_sequence"], sentSeq)
+	}
+	if _, ok := body["path"]; ok {
+		t.Fatalf("payload carries a request path: %s", p.Payload)
+	}
 }

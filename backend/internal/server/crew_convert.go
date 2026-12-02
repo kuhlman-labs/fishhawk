@@ -240,7 +240,7 @@ func (s *Server) handleConvertCrewFindingToConcern(w http.ResponseWriter, r *htt
 		SentSequence: seq,
 		Disposition:  crewmessage.DispositionAccepted,
 		Reason:       req.Reason,
-		Actor:        crewmessage.Actor{Kind: audit.ActorUser, Subject: id.Subject},
+		Actor:        crewmessage.Actor{Kind: actorKindForSubject(id.Subject), Subject: id.Subject},
 	})
 	var projErr *crewmessage.ProjectionError
 	projectionDegraded := errors.As(err, &projErr) && disposed != nil

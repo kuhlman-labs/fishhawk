@@ -1236,8 +1236,11 @@ func (s *Server) resolveAnsweredCrewConsults(ctx context.Context, runID, stageID
 //     E116.4 / #5713). The send route refuses a run-anchored watch
 //     escalation, so this is the read-side rung for a chain entry that
 //     reached the run some other way;
-//   - whose disposition entry was recorded by the USER actor
-//     handleDecideCrewEscalation stamps (audit.ActorUser). Any other actor —
+//   - whose disposition entry was recorded by a USER actor. The ruling
+//     handler (handleDecideCrewEscalation) refuses every agent identity
+//     first, then records the actor kind derived from the subject
+//     (actorKindForSubject, #5927), so a binding ruling's user kind is the
+//     derived kind of a human subject. Any other actor —
 //     system, agent, or absent — is skipped and logged, so a future
 //     Mailbox.Dispose caller that disposes an escalation cannot mint a binding
 //     ruling (#3884). This is the read-side complement to the write-side guards
@@ -1345,8 +1348,10 @@ func (s *Server) resolveDecidedCrewEscalations(ctx context.Context, runID uuid.U
 			continue
 		}
 		if r.actorKind == nil || *r.actorKind != audit.ActorUser {
-			// Only the captain's decision endpoint (user actor) may mint binding
-			// text; a disposition by any other actor is not a ruling (#3884).
+			// Only the captain's decision endpoint may mint binding text: it
+			// refuses every agent identity first, then records the actor kind
+			// derived from the subject, so a human ruling carries user. A
+			// disposition by any other actor is not a ruling (#3884, #5927).
 			actor := ""
 			if r.actorKind != nil {
 				actor = string(*r.actorKind)
