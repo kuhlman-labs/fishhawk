@@ -2689,6 +2689,12 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	// detail on an OWN or inherited hold: the targets name other runs, the
 	// reason the run_dispatch_hold_set category is withheld from it whole
 	// (reads.go).
+	//
+	// Watch-set holds (#5714, ADR-151 D2(a)): the same caller also sees no
+	// setter (its seat id, campaign id and lineage-root delay_key name other
+	// runs and seats), evidence_paths or expires_at on an OWN or inherited
+	// hold. Those are the cross-run fields the run-anchored hold notice
+	// carries only by audit_entry reference; the own hold's reason stays.
 	if !got.State.IsTerminal() {
 		id := IdentityFrom(r.Context())
 		readHold := s.projectRunDispatchHold
@@ -2706,6 +2712,7 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 					hold.Reason, hold.HeldBy = "", ""
 				}
 				hold.UntilMerged, hold.UntilMergedUnsatisfiable, hold.UntilMergedSatisfied = nil, nil, false
+				hold.Setter, hold.EvidencePaths, hold.ExpiresAt = nil, nil, nil
 			}
 			resp.DispatchHold = hold
 		}
