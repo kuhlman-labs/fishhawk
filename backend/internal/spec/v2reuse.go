@@ -417,10 +417,9 @@ func mergeStage(base, own map[string]any) map[string]any {
 		case "reviewers", "target":
 			// Block-level: the deriving side declared it, so it is taken
 			// whole, never blended with the base's block. `target` (ADR-086
-			// decision 4 / #3796) is whole for the same reason: a provisioner
-			// block is never blended, so a future additive key (ADR-115's
-			// per-stage environment opt-in, #4019) can never pair one side's
-			// provisioner with the other side's opt-in.
+			// decision 4 / #3796) is whole for the same reason: the block is
+			// taken as one unit, so one side's provisioner never pairs with
+			// the other side's stage_environment opt-in (ADR-115 / #4019).
 			out[k] = v
 		case "executor":
 			// The DERIVING declaration is the authoritative branch here:
