@@ -214,8 +214,9 @@ func tableCells(line string) []string {
 // "names no code the server defines"; deleting the
 // fishhawk_promote_merge_queue_entry row → "has no row"; renaming a tool to
 // fishhawk_not_a_tool → "registers no such tool"; the hold_dispatch status
-// `pending` → `live` and the get_watch_status status `off-table` → `live` →
-// "status cell".
+// `pending` → `live` → "status cell". Since #5845 fishhawk_get_watch_status is
+// `live` on the tool table, so its status-cell vehicle is `live` →
+// `off-table` → "status cell" (the #5845 slice-1 record).
 func TestWatchToolsReadme_EveryVerbHasRefusal(t *testing.T) {
 	raw, err := os.ReadFile(watchToolsReadme)
 	if err != nil {
