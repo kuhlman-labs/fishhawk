@@ -193,12 +193,117 @@ func TestVerifyFixLoop_OOMKilled(t *testing.T) {
 	})
 }
 
+// gateRunEnvValue returns the value a gate_run argv passes for key as
+// `-e key=value`, or "" when the argv does not pass it.
+func gateRunEnvValue(argv []string, key string) string {
+	for i := 0; i+1 < len(argv); i++ {
+		if argv[i] != "-e" {
+			continue
+		}
+		if v, ok := strings.CutPrefix(argv[i+1], key+"="); ok {
+			return v
+		}
+	}
+	return ""
+}
+
 // (r5) A2.6: an OOM-killed #4229 scoped absorb re-run is settled by the
 // absorbing block BEFORE the gateOOMKilled arm, as rerun_not_executed, so the
-// stage keeps the earlier full verify's category, output and form.
+// stage keeps the earlier full verify's category A, output and form. Driven
+// through the REAL runVerifyFixLoop on the memory-bounded container runtime
+// with the verifyabsorb_test.go workspace and scope: the scoped pre-pass
+// passes, the deciding full verify is an executed red entirely outside the
+// change with a valid attest (an absorb candidate at exhaustion), and the
+// scoped absorb re-run of modb/b is OOM-attested. Mechanism: the re-run's
+// output is an ordinary failing-test red with exit 1 and the inspect answers
+// `true`, so with the gateOOMKilled arm ahead of the absorbing block the loop
+// would break category C with the OOM lead and a verify_gate_oom_killed event.
 func TestVerifyFixLoop_OOMKilledAbsorbRerunKeepsEarlierVerdict(t *testing.T) {
-	if got := absorbRerunRefusal("failed", gateOOMKilled, oomGateText); got != absorbRefusedRerunNotExecuted {
-		t.Errorf("absorbRerunRefusal(failed, oom_killed) = %q, want %q", got, absorbRefusedRerunNotExecuted)
+	type step struct {
+		pkgs    string // the expected FISHHAWK_VERIFY_PACKAGES ("" = full form)
+		out     string // @NONCE@ is replaced with the absorb nonce the run saw
+		code    int
+		attests bool
+	}
+	steps := []step{
+		{pkgs: "moda/a", out: absorbPassOut},
+		{out: absorbOutsideStep(goodAbsorbAttest()).out, code: 1},
+		{pkgs: "modb/b", out: oomGateText, code: 1, attests: true},
+	}
+	boundedContainerState(t, "512m", false)
+	f := newAbsorbFixture(t, 0)
+	f.cfg.verifyCmd = "make verify"
+	var (
+		g    *gateExecScript
+		cur  int
+		pkgs []string
+		seen []string // each gate_run's scripted output as the run saw it
+	)
+	g = scriptGateExec(t, func(label string, n int) (string, int, bool) {
+		switch label {
+		case "gate_run":
+			argv := g.argv[label]
+			cur = min(n, len(steps)) - 1
+			s := steps[cur]
+			out := strings.ReplaceAll(s.out, "@NONCE@", gateRunEnvValue(argv, verifyAbsorbNonceEnvVar))
+			pkgs = append(pkgs, gateRunEnvValue(argv, verifyPackagesEnvVar))
+			seen = append(seen, out)
+			if nonce := launchMarkerNonce(argv); nonce != "" {
+				out = gateiso.LaunchMarkerLine(nonce) + "\n" + out
+			}
+			return out, s.code, false
+		case "oom_inspect":
+			if steps[cur].attests {
+				return "true\n", 0, false
+			}
+			return "false\n", 0, false
+		case "service_oom_inspect":
+			return "false\n", 0, false
+		}
+		return serviceHappyPath(label, n)
+	})
+
+	inv := cappedInvoker(t, 1, nil)
+	res, tree, log := f.run(t, inv)
+
+	if len(pkgs) != len(steps) {
+		t.Fatalf("gate runs = %d, want %d (scoped pre-pass, full, scoped absorb re-run): %q\n%s", len(pkgs), len(steps), pkgs, log)
+	}
+	for i, s := range steps {
+		if pkgs[i] != s.pkgs {
+			t.Errorf("gate run %d packages = %q, want %q", i+1, pkgs[i], s.pkgs)
+		}
+	}
+	if inv.callIdx != 0 {
+		t.Errorf("fix agent invoked %d time(s), want 0 (max_iterations 0)", inv.callIdx)
+	}
+	if res.OK || res.FailureCategory != "A" || tree != "" {
+		t.Fatalf("OK=%t category=%q tree=%q, want the earlier full verify's category A\n%s\n%s", res.OK, res.FailureCategory, tree, res.FailureReason, log)
+	}
+	// The earlier FULL verify's output, byte-exact in today's category-A
+	// form: refuseAbsorb restores its output and form, and the OOM re-run's
+	// output and the OOM lead appear nowhere.
+	if want := todaysCategoryA(f.cfg, 1, seen[1]); res.FailureReason != want {
+		t.Errorf("FailureReason is not the earlier full verify's:\n got %q\nwant %q", res.FailureReason, want)
+	}
+	if strings.Contains(res.FailureReason, verifyGateOOMKilledLead) || strings.Contains(res.FailureReason, "TestBig") {
+		t.Errorf("FailureReason carries the OOM-killed re-run:\n%s", res.FailureReason)
+	}
+	if n := countEvents(res.Events, "verify_gate_oom_killed"); n != 0 {
+		t.Errorf("verify_gate_oom_killed trace events = %d, want 0", n)
+	}
+	if strings.Contains(log, `"event":"verify_gate_oom_killed"`) {
+		t.Errorf("verify_gate_oom_killed was logged:\n%s", log)
+	}
+	refused := eventPayloads(t, res, verifyFlakeAbsorbRefusedEvent)
+	if len(refused) != 1 || refused[0]["reason"] != absorbRefusedRerunNotExecuted {
+		t.Errorf("refused events = %v, want one reason=%s\n%s", refused, absorbRefusedRerunNotExecuted, log)
+	}
+	if n := len(eventPayloads(t, res, verifyFlakeAbsorbedEvent)); n != 0 {
+		t.Errorf("absorbed events = %d, want 0", n)
+	}
+	if sum := noopSummaryOf(t, res); sum["outcome"] != "failed" || sum["absorb_refused"] != absorbRefusedRerunNotExecuted || sum["detail"] != nil {
+		t.Errorf("verify_summary = %v, want outcome=failed absorb_refused=%s and no detail", sum, absorbRefusedRerunNotExecuted)
 	}
 }
 
