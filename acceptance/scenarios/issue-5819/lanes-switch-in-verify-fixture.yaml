@@ -1,0 +1,14 @@
+id: scenario:issue-5819/lanes-switch-in-verify-fixture
+statement: 'In the scripts/test-verify-scope fixture (modules ./backend and ./cli) with FISHHAWK_TEST_P=4, `scripts/test verify` with FISHHAWK_TEST_OVERLAP unset prints a `scripts/test: module lanes:` note on stderr. The fixture''s go log records cli''s go test at -p 1 beside backend at -p 4. With FIXTURE_GO_RENDEZVOUS set, the rendezvous record reads overlap=yes, so the modules actually ran at the same time. With FISHHAWK_TEST_OVERLAP=0 it prints `scripts/test: module lanes off (FISHHAWK_TEST_OVERLAP=0): sequential loop` on stderr, the go log records cli at -p 4, and the rendezvous record reads overlap=no.'
+verify_hint: 'CLI surface: run `scripts/test-verify-scope --fixture <dir>`. Then, from <dir>, run `bash <dir>/scripts/test verify` with PATH=<dir>/bin:$PATH, FISHHAWK_TEST_LEASE_DIR=<dir>/leases and FISHHAWK_TEST_P=4, once with FISHHAWK_TEST_OVERLAP unset and once with FISHHAWK_TEST_OVERLAP=0. Read stderr and <dir>/logs/go.log for each run.'
+steps: 'Posture B against the sanctioned checkout 0995dc4c4, which equals the target git_sha. (1) Ran bash scripts/test-verify-scope --fixture /tmp/acc5819v/fx. (2) In /tmp/acc5819v/fx, under bash: rm -f logs/go.log logs/overlap logs/started.*; unset FISHHAWK_TEST_OVERLAP; PATH=$PWD/bin:$PATH FISHHAWK_TEST_LEASE_DIR=$PWD/leases FISHHAWK_TEST_P=4 FIXTURE_GO_RENDEZVOUS=1 bash scripts/test verify. Read stderr, logs/go.log and logs/overlap. (3) Repeated step 2 with FISHHAWK_TEST_OVERLAP=0 exported.'
+assertions:
+    expected: 'Unset: the lanes note, cli at -p 1 beside backend at -p 4, and overlap=yes. Set to 0: the lanes-off line, cli at -p 4, and overlap=no.'
+    observed_at_record: 'Unset: rc=0. stderr printed ''scripts/test: module lanes: ./backend at -p 4; concurrently at -p 1: ./cli''. go.log recorded ''cli test -race -p 1 ./...'' and ''backend test -race -p 4 ...''. logs/overlap read yes. Set to 0: rc=0. stderr printed ''scripts/test: module lanes off (FISHHAWK_TEST_OVERLAP=0): sequential loop''. go.log recorded backend at -p 4, then ''cli test -race -p 4''. logs/overlap read no.'
+    repro_handle: cd <fx>; unset FISHHAWK_TEST_OVERLAP; PATH=$PWD/bin:$PATH FISHHAWK_TEST_LEASE_DIR=$PWD/leases FISHHAWK_TEST_P=4 FIXTURE_GO_RENDEZVOUS=1 bash scripts/test verify; cat logs/go.log logs/overlap
+origin:
+    issue: 5819
+    pr: 5891
+    run_id: 8f085177-50f5-47c8-a058-30c8a033b022
+    head_sha: 0995dc4c40b5e9f87eb0eef970104b7998afa7ba
+    recorded_at: 2026-12-02T09:56:14Z

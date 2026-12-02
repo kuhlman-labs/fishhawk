@@ -10698,6 +10698,26 @@ else
   fail "HD-e3c host group limits env word (got=${hd_got})"
 fi
 
+# HD-e3d (#5819) library mode, no ps needed: FISHHAWK_TEST_OVERLAP is in
+# _HD_ENV_PASSTHROUGH, so _host_dispatch_env carries it when set and omits it
+# when unset or empty (the runner then defaults to 0).
+hd_got="$(
+  export FISHHAWK_TEST_OVERLAP=0
+  _host_dispatch_env hd-token
+  print -r -- "set=${(j:|:)${(@M)_HD_ENV:#FISHHAWK_TEST_OVERLAP=*}}"
+  unset FISHHAWK_TEST_OVERLAP
+  _host_dispatch_env hd-token
+  print -r -- "unset=${(j:|:)${(@M)_HD_ENV:#FISHHAWK_TEST_OVERLAP=*}}"
+  export FISHHAWK_TEST_OVERLAP=
+  _host_dispatch_env hd-token
+  print -r -- "empty=${(j:|:)${(@M)_HD_ENV:#FISHHAWK_TEST_OVERLAP=*}}"
+)"
+if [[ "$hd_got" == $'set=FISHHAWK_TEST_OVERLAP=0\nunset=\nempty=' ]]; then
+  pass "HD-e3d _host_dispatch_env carries FISHHAWK_TEST_OVERLAP=0 when set and nothing for it when unset or empty"
+else
+  fail "HD-e3d module-lane switch env word (got=${hd_got})"
+fi
+
 # HD-n0 (ADR-104 A3 item 1) library mode: _host_dispatch_share_notice prints the
 # notice once while the share is unset and creates the marker; a second call,
 # an explicit share and an existing entry (even a dangling symlink) print
