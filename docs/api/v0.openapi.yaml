@@ -7859,7 +7859,11 @@ components:
             marker caps that group at the lower of the workflow's value and
             this one; it never raises it. Independent of `host_capacity`.
             Valid values are 1 to 64, with the same drop rule, structural
-            400s, `null` and omission semantics as `host_capacity`.
+            400s, `null` and omission semantics as `host_capacity`. When no
+            fresh declaration carries it (an omitted field, a dropped
+            declaration, a stale row), fishhawkd's
+            `--default-host-implement-limit` is the host value instead
+            (ADR-154 D2).
         host_group_limits:
           type: object
           additionalProperties: { type: integer }
@@ -7939,7 +7943,7 @@ components:
           type: integer
           minimum: 1
           maximum: 64
-          description: A fresh valid declared `host_implement_limit`, the ceiling on `local-implement:<host>`. Absent when none governs.
+          description: A fresh valid DECLARED `host_implement_limit`, the ceiling on `local-implement:<host>`. Absent when none is declared; fishhawkd's `--default-host-implement-limit` (ADR-154 D2) is not reported here (#5746 adds the implement group with its source).
         heartbeat:
           type: string
           enum: [fresh, stale, absent, not_configured]
@@ -21939,11 +21943,12 @@ paths:
         `host`, else fishhawkd's `--default-host-capacity`, else 3. The
         body's `capacity` is validated but never sizes admission; when it
         differs, the 200 carries `capacity_warning` and the queued 409
-        `details.capacity_warning`. A fresh declared `host_implement_limit`
-        caps `local-implement:<host>` at the lower of the workflow's value
-        and the declared one, never raising it. A heartbeat read error falls
-        back to the fishhawkd default and drops the declared ceiling while
-        it lasts. Holders admitted under an earlier value keep holding. That
+        `details.capacity_warning`. A fresh declared `host_implement_limit`,
+        else fishhawkd's `--default-host-implement-limit` (ADR-154 D2), caps
+        `local-implement:<host>` at the lower of the workflow's value and the
+        host value, never raising it; it is read at every request, a queued
+        waiter's re-POST included. A heartbeat read error falls back to the
+        fishhawkd defaults and drops the declared ceiling while it lasts. Holders admitted under an earlier value keep holding. That
         covers plan, implement, acceptance, merge-candidate
         verify passes, agent review stages and any other agent-executed
         host-dispatched stage (review capacity per account is ADR-094 D6,
@@ -23652,8 +23657,9 @@ paths:
         the SAME ladder the marker uses: a valid `host_capacity` in the
         FRESH heartbeat row of the caller's EXACT account and this label
         (`source: declaration`), else fishhawkd's `--default-host-capacity`
-        (`fishhawkd_default`), else 3 (`default`). A fresh valid
-        `host_implement_limit` is reported independently. Every other host
+        (`fishhawkd_default`), else 3 (`default`). A fresh valid declared
+        `host_implement_limit` is reported independently; fishhawkd's
+        `--default-host-implement-limit` is not reported here. Every other host
         group (ADR-094 Amendment A6) is reported as a `kind: host_group`
         entry with its `name`, governing `limit` and `source`, through the
         marker's own ladder: the fresh row's `host_group_limits` entry

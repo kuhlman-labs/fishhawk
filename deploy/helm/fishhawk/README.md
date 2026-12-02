@@ -83,6 +83,24 @@ again, so keep `FISHHAWK_HOST_CAPACITY` identical in every MCP and dispatcher
 process until the rollback window closes. Stages admitted under either value
 keep holding.
 
+**The release adding fishhawkd's host implement default (ADR-154 D2,
+[#5744](https://github.com/kuhlman-labs/fishhawk/issues/5744)) has no
+migration.** `local-implement:<host>` is capped at min(the workflow's value,
+the host value), where the host value is a valid `host_implement_limit` in the
+host dispatcher's fresh heartbeat for the run's exact account and the marker's
+label, else fishhawkd's `--default-host-implement-limit` /
+`FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT`, else none (the workflow's value
+governs). It never raises the workflow's value. Set
+`FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT` (1..64) through `config.extraEnv`; an
+invalid value refuses startup, and fishhawkd reads it once at start-up, so
+restart the deployment to apply a change. It applies to queued waiters at
+their next evaluation; stages already admitted keep holding. **Upgrade
+fishhawkd first**, then set the value. **Remove any
+`--default-host-implement-limit` / `FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT`
+setting before reverting fishhawkd**: an older fishhawkd refuses the unknown
+flag at parse, while the environment-variable form is ignored by an older
+binary.
+
 **The release adding the host capacity group (ADR-094 D4/D5,
 [#4241](https://github.com/kuhlman-labs/fishhawk/issues/4241)) has no
 migration.** Capacity rows are ordinary `stage_concurrency_slots` rows, and

@@ -271,7 +271,11 @@ st() {
   : > "$st/log"
   if [ "$mode" = docker ]; then p="$FAKEBIN:${CASE_SAFEBIN:-$SAFEBIN}"; else p="${CASE_SAFEBIN:-$SAFEBIN}"; fi
   if [ "${KEEP_LOCK:-0}" != 1 ]; then rm -f "$LOCK"; fi
-  ( cd "$root" && env PATH="$p" FAKE_STATE="$st" FAKE_LOCK="$LOCK" \
+  # The module-lane knobs (#5819) never leak in from the operator's shell: a
+  # case sets FISHHAWK_TEST_OVERLAP only through CASE_OVERLAP.
+  ( cd "$root" && env -u FISHHAWK_TEST_OVERLAP -u FISHHAWK_TEST_P \
+      ${CASE_OVERLAP+"FISHHAWK_TEST_OVERLAP=$CASE_OVERLAP"} \
+      PATH="$p" FAKE_STATE="$st" FAKE_LOCK="$LOCK" \
       FAKE_GO="${FAKE_GO:-$PIN_GO}" FAKE_GL="${FAKE_GL:-$PIN_GL}" \
       FAKE_HELM="${FAKE_HELM:-$PIN_HELM}" FAKE_CJ="${FAKE_CJ:-$PIN_CJ}" \
       FAKE_NODE="${FAKE_NODE:-$PIN_NODE}" FAKE_PNPM="${FAKE_PNPM:-$PIN_PNPM}" \
@@ -372,6 +376,19 @@ assert_not_contains "i6: no docker socket" "$argv" "docker.sock"
 assert_eq "i6: the cache dirs were created" "ok" \
   "$([ -d "$CACHE/gocache" ] && [ -d "$CACHE/gomodcache" ] && [ -d "$FXLINT" ] && echo ok)"
 assert_absent "i6: no shared lintcache dir under FISHHAWK_GATE_CACHE_DIR" "$CACHE/lintcache"
+# #5819: the module-lane switch is forwarded for parity, as scripts/test's own
+# normalised TEST_OVERLAP (only an exact 0 is off), never the raw value.
+assert_contains "i6: FISHHAWK_TEST_OVERLAP=1 forwarded by default (#5819)" "$argv" \
+  "|-e|FISHHAWK_VERIFY_LOCK_PATH=/tmp/fishhawk-verify.lock|-e|FISHHAWK_TEST_OVERLAP=1|-e|GIT_CONFIG_COUNT=1|"
+CASE_OVERLAP=0 FAKE_ID="$IMG_ID" FISHHAWK_TEST_GATE_IMAGE=fishhawk-gate:harness \
+  st i6o0 "$FX" docker verify --in-gate-image
+assert_eq "i6: verify --in-gate-image with FISHHAWK_TEST_OVERLAP=0 exits 0" 0 "$rc"
+assert_contains "i6: FISHHAWK_TEST_OVERLAP=0 is forwarded as 0" "$st/inner.argv" "|-e|FISHHAWK_TEST_OVERLAP=0|"
+CASE_OVERLAP=junk FAKE_ID="$IMG_ID" FISHHAWK_TEST_GATE_IMAGE=fishhawk-gate:harness \
+  st i6oj "$FX" docker verify --in-gate-image
+assert_eq "i6: verify --in-gate-image with FISHHAWK_TEST_OVERLAP=junk exits 0" 0 "$rc"
+assert_contains "i6: a junk FISHHAWK_TEST_OVERLAP is forwarded normalised, as 1" "$st/inner.argv" "|-e|FISHHAWK_TEST_OVERLAP=1|"
+assert_not_contains "i6: the raw junk value never crosses" "$st/inner.argv" "FISHHAWK_TEST_OVERLAP=junk"
 
 # --- i6b/i7: lint — no lock, default image, primary vs linked worktree -------
 st i6b "$FX" docker lint --in-gate-image

@@ -231,3 +231,112 @@ func TestResources_ValidateRefusesHandBuilt(t *testing.T) {
 		}
 	}
 }
+
+// TestParseTestOverlap (#5819): surrounding space is trimmed like ParseCPUs;
+// empty or whitespace-only is the RUNNER's default "0" (the sequential loop;
+// operator decision, unlike standalone scripts/test's lanes-on default);
+// after trimming exactly "0" or "1" is accepted and every other value is
+// refused with an error naming it. The default is pinned as the literal "0",
+// so flipping DefaultTestOverlap back to "1" fails here.
+func TestParseTestOverlap(t *testing.T) {
+	if DefaultTestOverlap != "0" {
+		t.Errorf("DefaultTestOverlap = %q, want \"0\": verify gates run the sequential loop unless the operator opts in", DefaultTestOverlap)
+	}
+	for _, tc := range []struct{ raw, want string }{
+		{"", "0"},
+		{"   ", "0"},
+		{"\t\n", "0"},
+		{" 1 ", "1"},
+		{"\t0\n", "0"},
+		{"0", "0"},
+		{"1", "1"},
+	} {
+		got, err := ParseTestOverlap(tc.raw)
+		if err != nil || got != tc.want {
+			t.Errorf("ParseTestOverlap(%q) = %q, %v; want %q, nil", tc.raw, got, err, tc.want)
+		}
+	}
+	for _, raw := range []string{"2", "yes", "on", "true", "01", "-1", "0 1", "off", "false"} {
+		got, err := ParseTestOverlap(raw)
+		if err == nil {
+			t.Errorf("ParseTestOverlap(%q) = %q, nil; want a refusal", raw, got)
+			continue
+		}
+		if got != "" {
+			t.Errorf("ParseTestOverlap(%q) returned %q with its error; want \"\"", raw, got)
+		}
+		if msg := err.Error(); !strings.Contains(msg, `"`+raw+`"`) || !strings.Contains(msg, "want 0 or 1") {
+			t.Errorf("ParseTestOverlap(%q) error %q: want it to name the value and \"want 0 or 1\"", raw, msg)
+		}
+	}
+}
+
+// TestWithTestOverlapEnv: the key occurs exactly once, last, with the given
+// value (a prior value is dropped, not kept); an empty v returns an equal
+// copy; the input is never mutated.
+func TestWithTestOverlapEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   []string
+		v    string
+	}{
+		{"absent", []string{"A=1", "B=2"}, "0"},
+		{"prior value replaced", []string{"FISHHAWK_TEST_OVERLAP=1", "A=1", "FISHHAWK_TEST_OVERLAP=junk", "B=2"}, "0"},
+		{"prior equal value", []string{"FISHHAWK_TEST_OVERLAP=1", "A=1"}, "1"},
+		{"nil env", nil, "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := append([]string(nil), tc.in...)
+			got := WithTestOverlapEnv(in, tc.v)
+			if !reflect.DeepEqual(in, tc.in) {
+				t.Fatalf("input mutated: %q", in)
+			}
+			if n := envCount(got, TestOverlapEnvKey); n != 1 {
+				t.Fatalf("env %q: %d %s entries, want exactly 1", got, n, TestOverlapEnvKey)
+			}
+			if last := got[len(got)-1]; last != TestOverlapEnvKey+"="+tc.v {
+				t.Errorf("last entry = %q, want %s=%s (full %q)", last, TestOverlapEnvKey, tc.v, got)
+			}
+			if len(got) != len(tc.in)-envCount(tc.in, TestOverlapEnvKey)+1 {
+				t.Errorf("env %q: other entries were added or dropped", got)
+			}
+		})
+	}
+	t.Run("empty value returns an equal copy", func(t *testing.T) {
+		in := []string{"FISHHAWK_TEST_OVERLAP=0", "A=1"}
+		got := WithTestOverlapEnv(in, "")
+		if !reflect.DeepEqual(got, in) {
+			t.Errorf("env = %q, want %q unchanged", got, in)
+		}
+		if &got[0] == &in[0] {
+			t.Error("returned the input slice, want a copy")
+		}
+	})
+}
+
+// TestContainerEnv_FishhawkTestKeysDenied (#5819): ContainerEnv's allow-list
+// is called DIRECTLY on a constructed sanitized slice (isolated from
+// sanitizeEnv), so an ambient FISHHAWK_TEST_* key — the overlap switch
+// included — never crosses into a gate container (negative control). The
+// runner's own pin arrives as an extra and does cross (positive control).
+func TestContainerEnv_FishhawkTestKeysDenied(t *testing.T) {
+	sanitized := []string{"FISHHAWK_TEST_FOO=1", "FISHHAWK_TEST_P=9", "FISHHAWK_TEST_OVERLAP=0", "TZ=UTC"}
+	got := ContainerEnv(sanitized, nil)
+	for _, kv := range got {
+		if strings.HasPrefix(kv, "FISHHAWK_TEST_") {
+			t.Errorf("ambient %q crossed into the container env %q", kv, got)
+		}
+	}
+	if envCount(got, "TZ") != 1 {
+		t.Errorf("env %q: allowed TZ dropped; the fixture no longer exercises the allow-list", got)
+	}
+	got = ContainerEnv(sanitized, []string{TestOverlapEnvKey + "=1"})
+	if n := envCount(got, TestOverlapEnvKey); n != 1 || !containsEnv(got, TestOverlapEnvKey+"=1") {
+		t.Errorf("env %q: want exactly one %s=1 from the extra", got, TestOverlapEnvKey)
+	}
+	for _, kv := range got {
+		if strings.HasPrefix(kv, "FISHHAWK_TEST_") && kv != TestOverlapEnvKey+"=1" {
+			t.Errorf("unexpected %q in the container env %q", kv, got)
+		}
+	}
+}
