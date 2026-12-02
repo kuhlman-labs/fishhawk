@@ -28,6 +28,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	runpkg "github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/server"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
 // unstableChecksMerger is a server.GitHubMerger that returns the multi-%w
@@ -1378,7 +1379,9 @@ func runMergeAdvisory(t *testing.T, fb *mergeRunFakeBackend) MergeRunOutput {
 	t.Helper()
 	srv := newMergeRunFakeBackend(t, fb)
 	r := newMergeRunResolver(srv)
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	// The ctx also bounds the pre-wait HTTP reads, so a CPU-starved localhost
+	// round trip must not exhaust it before the timeout arm (#5891 lanes).
+	ctx, cancel := context.WithTimeout(context.Background(), timescale.D(time.Second))
 	defer cancel()
 	_, out, err := r.mergeRun(ctx, nil, MergeRunInput{RunID: uuid.NewString(), Verdict: "ship it"})
 	if err != nil {

@@ -253,6 +253,14 @@ func (slowLoader) Supports(string) error { return nil }
 func (s slowLoader) Load(ctx context.Context, _ string) (*Graph, error) {
 	select {
 	case <-time.After(s.each):
+		// A stalled process can fire this timer and ctx's deadline timer in one
+		// pass and run this goroutine before ctx's cancel goroutine, so the
+		// select saw only this branch. A ctx-honouring Load never succeeds past
+		// its deadline: wait for the cancel and report it.
+		if dl, ok := ctx.Deadline(); ok && !time.Now().Before(dl) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
 		return baseGraph(), nil
 	case <-ctx.Done():
 		return nil, ctx.Err()

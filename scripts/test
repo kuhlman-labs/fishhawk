@@ -90,7 +90,9 @@ VERIFY_EXIT_LOCK_REFUSED=73
 # Verify flake-absorption attest nonce (#4229). The runner sets a fresh 128-bit
 # FISHHAWK_VERIFY_ABSORB_NONCE on each full-form verify; a FAILED patch-coverage
 # loop then prints one `fishhawk-verify-absorb-attest <nonce> ...` line
-# (_emit_absorb_attest) and the runner trusts only a line carrying ITS nonce. It
+# (_emit_absorb_attest), every verify prints one
+# `fishhawk-verify-patchcov-attest <nonce> ...` line (#5825,
+# _emit_patchcov_attest), and the runner trusts only a line carrying ITS nonce. It
 # is captured into a shell-local and UNSET here, before anything else runs (the
 # `dirname` below is already a child), so no child — lint, the gate harnesses, a
 # go test binary — can read it and print a forged attest. The pre-unset of the
@@ -110,7 +112,7 @@ if [ -n "$VERIFY_ABSORB_NONCE" ]; then
     VERIFY_ABSORB_NONCE=""
   fi
   if [ -z "$VERIFY_ABSORB_NONCE" ]; then
-    echo "scripts/test: ignoring FISHHAWK_VERIFY_ABSORB_NONCE (not 32 lowercase hex characters) — no absorb attest will be printed" >&2
+    echo "scripts/test: ignoring FISHHAWK_VERIFY_ABSORB_NONCE (not 32 lowercase hex characters) — no absorb or patch-coverage attest will be printed" >&2
   fi
 fi
 
@@ -608,7 +610,14 @@ _covlog_mktemp() {
 # narrow lane can never outlive the lock release or the container reap; then
 # _lane_abort_replay prints the lane's buffered output, BEFORE _covlog_cleanup
 # and _lane_cleanup delete the files it reads.
-EXIT_TRAP='PHASE_EXIT_RC=$?; _stop_module_lane; _lane_abort_replay; _release_verify_lock; _patchcov_cleanup; _covlog_cleanup; _lane_cleanup; if [ "${LEASE_ARMED:-0}" = "1" ]; then _reap_shared_container; fi; _phase_at_exit'
+#
+# The patch-coverage attest (#5825) is printed by _emit_patchcov_attest right
+# after those two steps: a no-op unless cmd_verify armed it and nothing printed
+# it yet, so a passing verify, a pre-loop skip arm and an early `set -e` abort
+# (lint, a doc or harness leg) each still print exactly one line. It sits AFTER
+# _stop_module_lane, so no narrow-lane go test child is alive when the nonce
+# reaches the stream, and before _phase_at_exit, so the phase total stays last.
+EXIT_TRAP='PHASE_EXIT_RC=$?; _stop_module_lane; _lane_abort_replay; _emit_patchcov_attest; _release_verify_lock; _patchcov_cleanup; _covlog_cleanup; _lane_cleanup; if [ "${LEASE_ARMED:-0}" = "1" ]; then _reap_shared_container; fi; _phase_at_exit'
 
 # --------------------------------------------------------------------------
 # Phase timing lines (#5818)
@@ -1438,9 +1447,14 @@ _module_loop() {
 # array before calling: "${arr[@]}" of an empty array is an unbound-variable
 # error under `set -u` in macOS bash 3.2. The caller exits 1 itself, so the
 # verdict never depends on the caller's errexit state.
+#
+# Its FIRST step prints the patch-coverage attest (#5825; a no-op outside an
+# armed cmd_verify): every loop has exited by now, and the summary stays the
+# last verdict line, as #5818 requires.
 _report_failed_modules() {
   local ran="$1" f
   shift
+  _emit_patchcov_attest
   printf 'scripts/test: %s of %s modules failed:\n' "$#" "$ran" >&2
   for f in "$@"; do
     printf '  - %s\n' "$f" >&2
@@ -2252,7 +2266,8 @@ _patch_cov_emit_snapshot() {
 # trap's informational `scripts/test: phase total <N>s` line follows it (#5818).
 # The one exception is nonce mode (#4229, below): the
 # absorb attest computes the patch-coverage verdict from the failed run's
-# surviving profiles and prints it on one line just before the summary.
+# surviving profiles and prints it on one line just before the summary, and
+# the patch-coverage attest (#5825) follows it, still before the summary.
 cmd_test_with_patch_coverage() {
   local mods="$1" base="$2" mlist
   # Re-enumerate defensively: bucketing enumerated the modules earlier, but if
@@ -2261,12 +2276,14 @@ cmd_test_with_patch_coverage() {
   # Degrade to the plain loop, which fails closed on the same condition.
   if ! mlist="$(_module_list)"; then
     echo "scripts/test: could not enumerate go.work modules for the coverage loop — skipping the patch-coverage gate" >&2
+    _patchcov_record skipped module_enum_failed
     cmd_test
     return 0
   fi
   _arm_container_lease
   if ! _patchcov_mktemp; then
     echo "scripts/test: could not create the coverage scratch dir — skipping the patch-coverage gate" >&2
+    _patchcov_record skipped scratch_dir_failed
     cmd_test
     return 0
   fi
@@ -2277,11 +2294,13 @@ cmd_test_with_patch_coverage() {
   local snapshot="$PATCHCOV_DIR/changed-snapshot.json"
   if ! _patch_cov_emit_snapshot "$base" "$snapshot"; then
     echo "scripts/test: failed to capture the pre-test changed-line snapshot — failing the patch-coverage gate closed" >&2
+    _patchcov_record failed snapshot_failed
     return 1
   fi
   if ! PATCHCOV_SNAPSHOT_DIGEST="$(_sha256_file "$snapshot")" || [ -z "$PATCHCOV_SNAPSHOT_DIGEST" ]; then
     PATCHCOV_SNAPSHOT_DIGEST=""
     echo "scripts/test: could not anchor the snapshot digest (no sha256 tool, or snapshot unreadable) — failing the patch-coverage gate closed" >&2
+    _patchcov_record failed snapshot_failed
     return 1
   fi
   # The per-module loop is _module_loop's (#5819): backend at -p TEST_P beside
@@ -2308,6 +2327,9 @@ cmd_test_with_patch_coverage() {
   fi
   _module_loop cov "$mods" "$mlist" "$tee_logs"
   if [ "${#failed[@]}" -gt 0 ]; then
+    # The patch-coverage attest (#5825) prints from _report_failed_modules,
+    # after the absorb attest and before the summary.
+    _patchcov_record skipped tests_failed
     if [ -n "$VERIFY_ABSORB_NONCE" ]; then
       _emit_absorb_attest "$base" "$mods"
     fi
@@ -2477,6 +2499,132 @@ _emit_absorb_attest() {
   verdict="$(_absorb_patch_coverage_verdict "$base")"
   printf 'fishhawk-verify-absorb-attest %s patch_coverage=%s failed_modules=%s changed_dirs=%s\n' \
     "$VERIFY_ABSORB_NONCE" "$verdict" "$fm" "$dirs" >&2
+}
+
+# --------------------------------------------------------------------------
+# Patch-coverage attest (#5825, ADR-157 D2(b))
+#
+# Every armed `scripts/test verify` in nonce mode prints exactly ONE line on
+# stderr:
+#
+#   fishhawk-verify-patchcov-attest <nonce> outcome=<passed|not_applicable|skipped|failed> reason=<token>
+#
+# The nonce is the same validated VERIFY_ABSORB_NONCE the absorb attest uses
+# (no new env var, the same capture-and-unset). Each verify arm RECORDS its
+# outcome in shell state (_patchcov_record); the line is printed once, by the
+# first of: the gate classifier (_patchcov_gate), the failed-loop summary
+# (_report_failed_modules) or the EXIT trap. No path prints it before every
+# go test child of the run has exited, so a test cannot read the nonce back
+# from the output stream and forge a line (approval condition 1). Long form:
+# scripts/README.md § "Patch-coverage attest (#5825)".
+# --------------------------------------------------------------------------
+PATCHCOV_ATTEST_ARMED=0
+PATCHCOV_ATTEST_EMITTED=0
+PATCHCOV_OUTCOME=""
+PATCHCOV_REASON=""
+
+# _patchcov_arm: enable the attest for this cmd_verify invocation and arm the
+# shared EXIT handler, whose backstop prints `skipped not_reached` when an
+# abort leaves the outcome unrecorded.
+_patchcov_arm() {
+  PATCHCOV_ATTEST_ARMED=1
+  PATCHCOV_ATTEST_EMITTED=0
+  PATCHCOV_OUTCOME=""
+  PATCHCOV_REASON=""
+  trap "$EXIT_TRAP" EXIT
+}
+
+# _patchcov_record <outcome> <reason>: record the outcome. Never prints.
+_patchcov_record() {
+  PATCHCOV_OUTCOME="$1"
+  PATCHCOV_REASON="$2"
+}
+
+# _emit_patchcov_attest: print the recorded outcome (default `skipped
+# not_reached`) once. A no-op without a valid nonce, when unarmed, or when the
+# line was already printed. Never fails: it also runs inside the EXIT trap.
+_emit_patchcov_attest() {
+  if [ -z "$VERIFY_ABSORB_NONCE" ] || [ "$PATCHCOV_ATTEST_ARMED" != "1" ] \
+     || [ "$PATCHCOV_ATTEST_EMITTED" = "1" ]; then
+    return 0
+  fi
+  PATCHCOV_ATTEST_EMITTED=1
+  printf 'fishhawk-verify-patchcov-attest %s outcome=%s reason=%s\n' \
+    "$VERIFY_ABSORB_NONCE" "${PATCHCOV_OUTCOME:-skipped}" "${PATCHCOV_REASON:-not_reached}" >&2 || true
+  return 0
+}
+
+# _patchcov_classify_gate <rc> <stderr-log>: record the instrumented gate's
+# outcome from its exit status and captured stderr. check-coverage.py exits 0
+# on every SKIP, so the stderr decides. A non-zero status is `failed`. Any SKIP
+# this table does not name, or an unreadable capture, is `skipped gate_skipped`
+# and wins over the named SKIPs (fail closed). The --diff-min-statements floor
+# is `skipped below_min_statements`: those statements were never measured
+# against the threshold (approval condition 3).
+_patchcov_classify_gate() {
+  local rc="$1" log="$2" line floor=0 nocov=0 nofiles=0 other=0
+  if [ "$rc" != "0" ]; then
+    _patchcov_record failed gate_failed
+    return 0
+  fi
+  if [ -z "$log" ] || [ ! -f "$log" ] || [ ! -r "$log" ]; then
+    _patchcov_record skipped gate_skipped
+    return 0
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      "SKIP: only "*" new statements (< --diff-min-statements "*) floor=1 ;;
+      "SKIP: no coverable new Go statements in the diff"*) nocov=1 ;;
+      "SKIP: no changed Go files vs "*) nofiles=1 ;;
+      SKIP:*) other=1 ;;
+      "scripts/test: no coverage profiles were produced"*) other=1 ;;
+    esac
+  done < "$log"
+  if [ "$other" = "1" ]; then
+    _patchcov_record skipped gate_skipped
+  elif [ "$floor" = "1" ]; then
+    _patchcov_record skipped below_min_statements
+  elif [ "$nocov" = "1" ]; then
+    _patchcov_record not_applicable no_coverable_statements
+  elif [ "$nofiles" = "1" ]; then
+    _patchcov_record not_applicable no_changed_go_files
+  else
+    _patchcov_record passed gate_passed
+  fi
+}
+
+# _patchcov_gate <gate-cmd> <args...>: cmd_verify's patch-coverage step. When
+# the instrumented loop ran (PATCHCOV_DIR set), the gate's stderr is captured
+# to a `.log` file (never `.out`: the profile glob consumes `*.out`), replayed
+# to stderr, classified and the attest printed; a failing gate then returns its own
+# status, which `set -e` turns into the same exit as before. The `|| rc=$?`
+# disables set -e inside the gate, which relies on explicit returns only. With
+# PATCHCOV_DIR empty (a module-enumeration or scratch-dir degrade) the gate
+# runs exactly as before and the degrade's recorded reason stands (approval
+# condition 2).
+_patchcov_gate() {
+  local rc=0 glog line
+  if [ -z "$PATCHCOV_DIR" ]; then
+    "$@"
+    return 0
+  fi
+  glog="$PATCHCOV_DIR/patchcov-gate-stderr.log"
+  if [ -d "$PATCHCOV_DIR" ] && { : > "$glog"; } 2>/dev/null; then
+    "$@" 2>"$glog" || rc=$?
+    # Replay with builtins only: a harness drives verify under an empty PATH.
+    while IFS= read -r line || [ -n "$line" ]; do
+      printf '%s\n' "$line" >&2 || true
+    done < "$glog"
+  else
+    # The capture file cannot be created (a test removed the scratch dir): run
+    # the gate uncaptured, so its own fail-closed checks still decide, and
+    # classify an exit-0 run as unverifiable (skipped gate_skipped).
+    "$@" || rc=$?
+    glog=""
+  fi
+  _patchcov_classify_gate "$rc" "$glog"
+  _emit_patchcov_attest
+  return "$rc"
 }
 
 # _verify_patch_coverage: run the diff-scoped gate over the profiles the loop
@@ -3391,6 +3539,10 @@ cmd_verify() {
   # A lock refusal exits _acquire_verify_lock's VERIFY_EXIT_LOCK_REFUSED (73),
   # never 1: the runner reads exit 1 as a red tree (#4022).
   _acquire_verify_lock || exit "$?"
+  # Patch-coverage attest (#5825): armed only after the lock, so a refusal's
+  # output is unchanged. Each arm below RECORDS its outcome; the line itself
+  # prints only once every go test child has exited (see _emit_patchcov_attest).
+  _patchcov_arm
   cmd_lint
   _verify_doc_line_budget
   _verify_schema_sync
@@ -3408,6 +3560,7 @@ cmd_verify() {
   # Postgres, which the image path reaches only with full gate isolation.
   if [ "$VERIFY_NO_TESTS" = "1" ]; then
     echo "scripts/test: verify --no-tests — the go test loop and the patch-coverage gate are SKIPPED (the daemon-dependent tests need full gate isolation, #2137); the full verify still runs them" >&2
+    _patchcov_record skipped no_tests
     return 0
   fi
   # SCOPED form (#3315). Bucketing fails SAFE: any package this layer cannot
@@ -3421,22 +3574,27 @@ cmd_verify() {
     # snapshot/digest machinery is therefore left completely UN-ARMED here rather
     # than armed and weakened; the full committed-tree gate still runs it.
     echo "scripts/test: scoped verify (--packages $VERIFY_PACKAGES) — the patch-coverage gate runs in the full committed-tree gate" >&2
+    _patchcov_record skipped scoped
     cmd_test_scoped "$buckets"
     return 0
   fi
   local base="" mods=""
   if [ -n "${FISHHAWK_SKIP_PATCH_COVERAGE:-}" ]; then
     echo "scripts/test: FISHHAWK_SKIP_PATCH_COVERAGE set — skipping the patch-coverage gate" >&2
+    _patchcov_record skipped env_skip
   elif ! base="$(_patch_cov_base)"; then
     echo "scripts/test: no usable diff base (git absent, not a work tree, or unresolvable ref) — skipping the patch-coverage gate" >&2
+    _patchcov_record skipped no_diff_base
   elif ! mods="$(_patch_cov_changed_modules "$base")"; then
     echo "scripts/test: could not bucket changed Go files (no merge base, or go/jq unavailable) — skipping the patch-coverage gate" >&2
+    _patchcov_record skipped bucketing_failed
   elif [ -z "$mods" ]; then
     echo "scripts/test: no changed Go packages vs $base — skipping the patch-coverage gate" >&2
+    _patchcov_record not_applicable no_changed_go_packages
   else
     cmd_test_with_patch_coverage "$mods" "$base"
     _phase_begin patch-coverage
-    _verify_patch_coverage "$base"
+    _patchcov_gate _verify_patch_coverage "$base"
     _phase_end
     return 0
   fi

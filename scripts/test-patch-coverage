@@ -2107,6 +2107,358 @@ fi
 unset AGO_FULL AGO_PARTIAL AGO_SMALL AGO_NOMODE AGO_TESTFAIL AGO_BUILDFAIL AGO_OTHERFAIL
 
 # ---------------------------------------------------------------------------
+# (p1)-(p12) patch-coverage attest (#5825). Every armed verify in nonce mode
+#     prints exactly ONE `fishhawk-verify-patchcov-attest <nonce> outcome=<o>
+#     reason=<r>` line, and never before every go test child has exited. Each
+#     case drives the REAL cmd_verify (the nonce flows through the real
+#     capture-and-unset at source time) with the non-test legs stubbed, over
+#     the (h4) absorb repo (moda/p changed, 8 statements) and a stub `go`:
+#   P_PROF      moda's profile: full (8/8) | partial (2/8) | small (3, under
+#               the 5-statement floor) | empty (`mode:` header only)
+#   P_TESTFAIL  module basenames whose tests fail
+#   P_STREAM / P_SAW  forge probe (approval condition 1): each go child reads
+#               the output file written so far, records any attest nonce it
+#               finds in P_SAW and prints a forged absorb attest with it.
+# ---------------------------------------------------------------------------
+FISHHAWK_TEST_LIB_ONLY=1 source "$REPO_ROOT/scripts/test"
+set +e
+PATCHCOV_GOLDEN="$REPO_ROOT/testdata/wire/verify_patchcov_attest.txt"
+pbin="$tmproot/patchcovbin"
+rm -rf "$pbin"
+mkdir -p "$pbin"
+cat > "$pbin/go" <<'EOF'
+#!/usr/bin/env bash
+base="$(basename "$PWD")"
+prof=""
+for a in "$@"; do
+  case "$a" in -coverprofile=*) prof="${a#-coverprofile=}" ;; esac
+done
+if [ -n "${P_STREAM:-}" ]; then
+  saw="$(sed -n 's/.*-attest \([0-9a-f]\{32\}\).*/\1/p' "$P_STREAM" 2>/dev/null | head -1)"
+  printf 'CHILD_SAW:%s\n' "$saw" >> "$P_SAW"
+  printf 'fishhawk-verify-absorb-attest %s patch_coverage=pass failed_modules=%s:tests changed_dirs=x\n' "$saw" "$base"
+fi
+if [ -n "$prof" ] && [ "$base" = moda ]; then
+  case "${P_PROF:-full}" in
+    empty) printf 'mode: atomic\n' > "$prof" ;;
+    full|partial|small)
+      printf 'mode: atomic\n' > "$prof"
+      last=8
+      if [ "${P_PROF:-full}" = small ]; then last=3; fi
+      n=1
+      while [ "$n" -le "$last" ]; do
+        c=1
+        if [ "${P_PROF:-full}" = partial ] && [ "$n" -gt 2 ]; then c=0; fi
+        printf 'github.com/kuhlman-labs/fishhawk/moda/p/p.go:%d.1,%d.40 1 %d\n' "$n" "$n" "$c" >> "$prof"
+        n=$((n + 1))
+      done
+      ;;
+  esac
+fi
+case " ${P_TESTFAIL:-} " in
+  *" $base "*) printf -- '--- FAIL: TestX\nFAIL\tgithub.com/kuhlman-labs/fishhawk/%s/q\t0.1s\n' "$base"; exit 1 ;;
+esac
+printf 'ok\tgithub.com/kuhlman-labs/fishhawk/%s/p\t0.1s\n' "$base"
+EOF
+chmod +x "$pbin/go"
+
+# p_run: run cmd_verify (see above) in a `set -euo pipefail` subshell, output
+# to $tmproot/p.out. Knobs: P_NONCE (default ABSORB_NONCE; set-but-empty = no
+# nonce), P_HOOK (eval'd after the stubs), P_OVERLAP, P_ROOT / P_BIN /
+# P_MODULES / P_MODS (the real-go case). Sets rc, pc (the attest lines) and pn
+# (their count).
+p_run() {
+  rm -f "$tmproot/p.out" "$tmproot/p.saw"
+  ( export FISHHAWK_VERIFY_ABSORB_NONCE="${P_NONCE-$ABSORB_NONCE}"
+    export FISHHAWK_VERIFY_LOCK_PATH="$tmproot/p-verify.lock"
+    unset FISHHAWK_VERIFY_LOCK_OWNER
+    FISHHAWK_TEST_LIB_ONLY=1 source "$REPO_ROOT/scripts/test"
+    cd "${P_ROOT:-$aroot}" || exit 99
+    set -euo pipefail
+    ROOT="${P_ROOT:-$aroot}"
+    PATH="${P_BIN-$pbin}:$PATH"
+    TMPDIR="$tmproot"
+    export PATH TMPDIR
+    TEST_OVERLAP="${P_OVERLAP:-0}"
+    cmd_lint() { :; }
+    _verify_doc_line_budget() { :; }
+    _verify_schema_sync() { :; }
+    _verify_gate_harnesses() { :; }
+    _verify_site_voice() { :; }
+    _verify_site_ia() { :; }
+    _verify_adr_records() { :; }
+    _verify_decision_record_tripwire() { :; }
+    _verify_gate_image_pins() { :; }
+    _verify_pipefail_grep() { :; }
+    _verify_agent_context() { :; }
+    _verify_skill_facts() { :; }
+    pmodules="${P_MODULES:-$(printf './moda\n./modc')}"
+    modules() { printf '%s\n' "$pmodules"; }
+    _arm_container_lease() { :; }
+    _patch_cov_base() { echo main; }
+    _patch_cov_changed_modules() { printf '%s\n' "${P_MODS:-$(printf 'moda\t./p')}"; }
+    eval "${P_HOOK:-}"
+    cmd_verify ) > "$tmproot/p.out" 2>&1
+  rc=$?
+  pc="$(grep '^fishhawk-verify-patchcov-attest ' "$tmproot/p.out")"
+  pn="$(grep -c '^fishhawk-verify-patchcov-attest ' "$tmproot/p.out")"
+}
+# p_is <outcome> <reason>: exactly one attest line (p9), carrying the injected
+# nonce, with that outcome and reason.
+p_is() {
+  [ "$pn" = "1" ] && [ "$pc" = "fishhawk-verify-patchcov-attest $ABSORB_NONCE outcome=$1 reason=$2" ]
+}
+p_dump() { printf '(rc=%s n=%s attest=%s out=%s)' "$rc" "$pn" "$pc" "$(tail -15 "$tmproot/p.out" | tr '\n' '|')"; }
+
+# (p1) passed/gate_passed: the shared golden is the cross-boundary contract. A
+#      REAL go test run of a fully covered change through the real cmd_verify
+#      must print exactly the golden line, which the runner's parser also reads.
+if ! command -v go >/dev/null 2>&1; then
+  echo "SKIP: (p1) go toolchain absent — real-go patch-coverage attest golden not run"
+else
+  p1root="$tmproot/patchcov_real"
+  rm -rf "$p1root"
+  mkdir -p "$p1root/moda/a"
+  git init -q -b main "$p1root"
+  git -C "$p1root" config user.email test@example.com
+  git -C "$p1root" config user.name test
+  printf 'module github.com/kuhlman-labs/fishhawk/moda\n\ngo 1.21\n' > "$p1root/moda/go.mod"
+  printf 'package a\n' > "$p1root/moda/a/a.go"
+  git -C "$p1root" add -A
+  git -C "$p1root" commit -q -m base
+  git -C "$p1root" checkout -q -b feature
+  cat > "$p1root/moda/a/a.go" <<'EOF'
+package a
+
+func Classify(n int) string {
+	s := "pos"
+	if n < 0 {
+		s = "neg"
+	}
+	if n == 0 {
+		s = "zero"
+	}
+	return s
+}
+EOF
+  cat > "$p1root/moda/a/a_test.go" <<'EOF'
+package a
+
+import "testing"
+
+func TestClassify(t *testing.T) {
+	for in, want := range map[int]string{-1: "neg", 0: "zero", 1: "pos"} {
+		if got := Classify(in); got != want {
+			t.Fatalf("Classify(%d) = %q, want %q", in, got, want)
+		}
+	}
+}
+EOF
+  git -C "$p1root" add -A
+  git -C "$p1root" commit -q -m feature
+  P_ROOT="$p1root" P_BIN="" P_MODULES="./moda" P_MODS="$(printf 'moda\t./a')" \
+    P_HOOK='GOWORK=off; GOFLAGS=; export GOWORK GOFLAGS' p_run
+  golden="$(cat "$PATCHCOV_GOLDEN" 2>/dev/null)"
+  if [ "$rc" -eq 0 ] && [ "$pn" = "1" ] && [ -n "$golden" ] && [ "$pc" = "$golden" ]; then
+    pass "(p1) real go: a covered change prints exactly the shared golden patchcov attest"
+  else
+    fail "(p1) real-go golden (golden='$golden') $(p_dump)"
+  fi
+fi
+
+# (p2) failed/gate_failed: 2 of 8 changed statements covered. The gate's own
+#      exit status (check-coverage.py's 1) is preserved.
+P_PROF=partial p_run
+if [ "$rc" -eq 1 ] && p_is failed gate_failed && grep -q '^FAIL: patch coverage' "$tmproot/p.out"; then
+  pass "(p2) below the threshold: failed/gate_failed, verify still exits 1"
+else
+  fail "(p2) gate_failed $(p_dump)"
+fi
+
+# (p2b) passed/gate_passed through the stub loop (8 of 8): rc 0, one line.
+P_PROF=full p_run
+if [ "$rc" -eq 0 ] && p_is passed gate_passed; then
+  pass "(p2b) a covered change: passed/gate_passed, rc 0"
+else
+  fail "(p2b) gate_passed $(p_dump)"
+fi
+
+# (p3) not_applicable/no_changed_go_packages.
+P_HOOK='_patch_cov_changed_modules() { :; }' p_run
+if [ "$rc" -eq 0 ] && p_is not_applicable no_changed_go_packages; then
+  pass "(p3) no changed Go packages: not_applicable/no_changed_go_packages"
+else
+  fail "(p3) no_changed_go_packages $(p_dump)"
+fi
+
+# (p4) approval condition 3: the --diff-min-statements floor is
+#      skipped/below_min_statements, never passed (3 statements, never measured).
+P_PROF=small p_run
+if [ "$rc" -eq 0 ] && p_is skipped below_min_statements \
+   && grep -q '^SKIP: only 3 new statements (< --diff-min-statements 5)' "$tmproot/p.out"; then
+  pass "(p4) the 5-statement floor: skipped/below_min_statements (condition 3)"
+else
+  fail "(p4) floor $(p_dump)"
+fi
+
+# (p5) every skip arm records `skipped` with its reason and prints one line.
+#      module_enum_failed and scratch_dir_failed keep today's no-profiles skip
+#      and EXIT 0 (approval condition 2). module_enum_failed fails only the
+#      coverage loop's own enumeration (the first call), so the plain loop runs.
+p5_ok=1 p5_detail=""
+for row in "env_skip|export FISHHAWK_SKIP_PATCH_COVERAGE=1" \
+           "no_diff_base|_patch_cov_base() { return 1; }" \
+           "bucketing_failed|_patch_cov_changed_modules() { return 1; }" \
+           "scoped|VERIFY_PACKAGES=moda/p; _verify_scope_buckets() { printf 'moda\t./p\n'; }" \
+           "no_tests|VERIFY_NO_TESTS=1" \
+           "module_enum_failed|modules() { if [ ! -f \"\$TMPDIR/p5.enum\" ]; then : > \"\$TMPDIR/p5.enum\"; return 1; fi; printf './moda\n./modc\n'; }" \
+           "scratch_dir_failed|_patchcov_mktemp() { return 1; }"; do
+  reason="${row%%|*}"
+  rm -f "$tmproot/p5.enum"
+  P_HOOK="${row#*|}" p_run
+  ok=0
+  if [ "$rc" -eq 0 ] && p_is skipped "$reason"; then ok=1; fi
+  case "$reason" in
+    module_enum_failed|scratch_dir_failed)
+      if ! grep -q 'no coverage profiles were produced' "$tmproot/p.out" \
+         || ! grep -q '^>>> ./modc' "$tmproot/p.out"; then ok=0; fi ;;
+  esac
+  if [ "$ok" = "0" ]; then p5_ok=0; p5_detail="$p5_detail [$reason: $(p_dump)]"; fi
+done
+rm -f "$tmproot/p5.enum"
+if [ "$p5_ok" = "1" ]; then
+  pass "(p5) env_skip, no_diff_base, bucketing_failed, scoped, no_tests, module_enum_failed, scratch_dir_failed: one skipped line each, rc 0"
+else
+  fail "(p5) skip arms:$p5_detail"
+fi
+
+# (p5b) skipped/tests_failed, in BOTH the sequential and the overlapped loop
+#       (approval condition 0): one line, after the absorb attest and before the
+#       failed-module summary (#5818), although the EXIT-trap backstop also runs.
+for ov in 0 1; do
+  P_OVERLAP=$ov P_PROF=full P_TESTFAIL=modc p_run
+  pc_ln="$(grep -n '^fishhawk-verify-patchcov-attest ' "$tmproot/p.out" | head -1 | cut -d: -f1)"
+  ab_ln="$(grep -n "^fishhawk-verify-absorb-attest $ABSORB_NONCE " "$tmproot/p.out" | head -1 | cut -d: -f1)"
+  sum_ln="$(grep -n '^scripts/test: 1 of 2 modules failed:' "$tmproot/p.out" | head -1 | cut -d: -f1)"
+  if [ "$rc" -eq 1 ] && p_is skipped tests_failed && [ -n "$ab_ln" ] && [ -n "$sum_ln" ] \
+     && [ "$ab_ln" -lt "$pc_ln" ] && [ "$pc_ln" -lt "$sum_ln" ]; then
+    pass "(p5b) overlap=$ov failed loop: one skipped/tests_failed line between the absorb attest and the summary"
+  else
+    fail "(p5b) overlap=$ov tests_failed (absorb=$ab_ln attest=$pc_ln summary=$sum_ln) $(p_dump)"
+  fi
+done
+
+# (p6) skipped/gate_skipped: check-coverage.py exits 0 on a non-floor SKIP (a
+#      skip-snapshot), which must never read as passed.
+P_PROF=full P_HOOK="_patch_cov_emit_snapshot() { printf '{\"schema\":1,\"skip\":\"harness: no merge base\"}' > \"\$2\"; }" p_run
+if [ "$rc" -eq 0 ] && p_is skipped gate_skipped && grep -q '^SKIP: harness: no merge base' "$tmproot/p.out"; then
+  pass "(p6) a non-floor check-coverage.py SKIP: skipped/gate_skipped"
+else
+  fail "(p6) gate_skipped $(p_dump)"
+fi
+
+# (p7) skipped/not_reached: an early `set -e` abort (lint) still prints one
+#      line, from the EXIT-trap backstop.
+P_HOOK='cmd_lint() { return 1; }' p_run
+if [ "$rc" -ne 0 ] && p_is skipped not_reached; then
+  pass "(p7) an aborted verify: the EXIT backstop prints skipped/not_reached"
+else
+  fail "(p7) not_reached $(p_dump)"
+fi
+
+# (p8) no nonce, or a malformed one: no patchcov line on any path.
+p8_ok=1 p8_detail=""
+for nn in "" 0123456789abcdef0123456789abcde 0123456789ABCDEF0123456789abcdef; do
+  for hook in "" "cmd_lint() { return 1; }"; do
+    P_NONCE="$nn" P_HOOK="$hook" P_PROF=full p_run
+    if [ "$pn" != "0" ] || grep -q 'fishhawk-verify-patchcov-attest' "$tmproot/p.out"; then
+      p8_ok=0; p8_detail="$p8_detail [nonce='$nn' hook='$hook': $(p_dump)]"
+    fi
+  done
+done
+if [ "$p8_ok" = "1" ]; then
+  pass "(p8) an empty or malformed nonce prints no patchcov attest (passing and aborted verify)"
+else
+  fail "(p8) no-nonce paths:$p8_detail"
+fi
+
+# (p9) approval condition 7: failed/snapshot_failed for both fail-closed
+#      snapshot arms (non-zero exit kept, no go test child ran), and the two
+#      not_applicable gate arms, each pinning the exact check-coverage.py SKIP
+#      string it matches.
+p9_ok=1 p9_detail=""
+for hook in '_patch_cov_emit_snapshot() { return 1; }' '_sha256_file() { return 1; }'; do
+  P_HOOK="$hook" p_run
+  if [ "$rc" -eq 0 ] || ! p_is failed snapshot_failed || grep -q '^>>> ' "$tmproot/p.out"; then
+    p9_ok=0; p9_detail="$p9_detail [$hook: $(p_dump)]"
+  fi
+done
+if [ "$p9_ok" = "1" ]; then
+  pass "(p9) snapshot capture / digest-anchor failure: failed/snapshot_failed, non-zero exit, before any test"
+else
+  fail "(p9) snapshot_failed:$p9_detail"
+fi
+P_PROF=empty p_run
+if [ "$rc" -eq 0 ] && p_is not_applicable no_coverable_statements \
+   && grep -qxF 'SKIP: no coverable new Go statements in the diff — patch-coverage gate skipped' "$tmproot/p.out"; then
+  pass "(p9b) no coverable statements: not_applicable/no_coverable_statements"
+else
+  fail "(p9b) no_coverable_statements $(p_dump)"
+fi
+P_PROF=full P_HOOK="_patch_cov_emit_snapshot() { printf '{\"schema\":1,\"base\":\"main\",\"merge_base\":\"x\",\"changed\":{}}' > \"\$2\"; }" p_run
+if [ "$rc" -eq 0 ] && p_is not_applicable no_changed_go_files \
+   && grep -qxF 'SKIP: no changed Go files vs main — patch-coverage gate skipped' "$tmproot/p.out"; then
+  pass "(p9c) an empty change set: not_applicable/no_changed_go_files"
+else
+  fail "(p9c) no_changed_go_files $(p_dump)"
+fi
+
+# (p11) the gate's stderr capture cannot be created (a test removed the scratch
+#       dir): the gate still runs, uncaptured; exit 0 reads skipped/gate_skipped
+#       (unverifiable), and a failing gate keeps its own status.
+p11_ok=1 p11_detail=""
+for row in "0|skipped gate_skipped" "3|failed gate_failed"; do
+  grc="${row%%|*}"
+  P_HOOK="cmd_test_with_patch_coverage() { PATCHCOV_DIR=\"\$TMPDIR/p11-gone\"; }; _verify_patch_coverage() { echo GATE_RAN >&2; return $grc; }" p_run
+  if [ "$rc" -ne "$grc" ] || ! p_is ${row#*|} || ! grep -qx 'GATE_RAN' "$tmproot/p.out"; then
+    p11_ok=0; p11_detail="$p11_detail [gate rc $grc: $(p_dump)]"
+  fi
+done
+if [ "$p11_ok" = "1" ]; then
+  pass "(p11) no capture file: the gate runs uncaptured; rc 0 -> skipped/gate_skipped, rc 3 kept -> failed/gate_failed"
+else
+  fail "(p11) uncapturable gate:$p11_detail"
+fi
+
+# (p10) approval condition 1: a go test child that reads the output stream
+#       written so far learns no nonce, so its forged absorb attest cannot
+#       carry it. Covers the pre-loop arms (recorded, printed after the loop),
+#       the scoped form, the instrumented pass and the failed loop.
+p10_ok=1 p10_detail=""
+for row in "env_skip|export FISHHAWK_SKIP_PATCH_COVERAGE=1|" \
+           "no_changed_go_packages|_patch_cov_changed_modules() { :; }|" \
+           "scoped|VERIFY_PACKAGES=moda/p; _verify_scope_buckets() { printf 'moda\t./p\n'; }|" \
+           "gate_passed||" \
+           "tests_failed||modc"; do
+  reason="${row%%|*}"; rest="${row#*|}"
+  P_STREAM="$tmproot/p.out" P_SAW="$tmproot/p.saw" P_TESTFAIL="${rest#*|}" P_HOOK="${rest%%|*}" P_PROF=full
+  export P_STREAM P_SAW P_TESTFAIL P_PROF
+  P_HOOK="${rest%%|*}" p_run
+  unset P_STREAM P_SAW P_TESTFAIL P_PROF P_HOOK
+  saw="$(grep -v -x 'CHILD_SAW:' "$tmproot/p.saw" 2>/dev/null)"
+  if [ ! -s "$tmproot/p.saw" ] || [ -n "$saw" ] || [ "$pn" != "1" ] \
+     || ! printf '%s' "$pc" | grep_q "reason=$reason\$" \
+     || grep -q "^fishhawk-verify-absorb-attest $ABSORB_NONCE .*changed_dirs=x\$" "$tmproot/p.out"; then
+    p10_ok=0; p10_detail="$p10_detail [$reason saw='$saw': $(p_dump)]"
+  fi
+done
+if [ "$p10_ok" = "1" ]; then
+  pass "(p10) no nonce reaches the stream before the go test children exit: a child's forged attest carries none"
+else
+  fail "(p10) nonce visible to a test child:$p10_detail"
+fi
+
+# ---------------------------------------------------------------------------
 # (u) CI's patch gate, `scripts/ci-test-leg --patch-coverage` (#5827). Runs the
 #     real script out of a fixture repo that carries copies of ci-test-leg,
 #     test and check-coverage.py, so ROOT is the fixture. Asserts:
