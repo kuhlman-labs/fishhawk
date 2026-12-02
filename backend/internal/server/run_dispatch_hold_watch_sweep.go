@@ -1,0 +1,272 @@
+package server
+
+// run_dispatch_hold_watch_sweep.go is the TRAFFIC-INDEPENDENT sweep of
+// watch-protected dispatch holds (E116.5 / #5714 R6): with no client reading
+// a held run, a lapsed episode is still released, a lost supersede release is
+// still repaired, a pending notice is still delivered and a crossed delay
+// multiple is still escalated.
+//
+// Each tick enumerates EVERY run_dispatch_hold_set row (ListAll, Limit 0, no
+// account filter: the system reader shape of the cost and alert scans), with
+// no time window, and keeps every run with a watch-protected row, TERMINAL
+// RUNS INCLUDED. For each such run it calls the shared write-capable evaluator
+// (evaluateOwnUntilMerged), then deliverHoldNotices; then evaluateWatchHoldDelay
+// once per distinct (account, delay key).
+//
+// The settled cache (#5714 condition Q1). A run is skipped only while the
+// cache holds its newest set sequence AND the cache entry's deadline has not
+// passed. The deadline is the earliest time-dependent event still ahead: the
+// active episode's effective expiry, a notice's retry due, or (per key) the
+// next delay multiple's projected crossing, the anchor's settle or a claim
+// lease. A run whose active episode carries until_merged, owes a release or a
+// repair, or has an outstanding notice due now is never settled. A new set row
+// unsettles a run (its newest set sequence moves). Projected crossings assume
+// every open episode keeps running, so a clear or an expiry only makes the
+// real crossing later: re-evaluating early is harmless, late is impossible.
+// The cache is local to the sweep goroutine; nothing else reads it.
+
+import (
+	"context"
+	"log/slog"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+)
+
+// WatchHoldSweepInterval is the watch-hold sweep's tick (serve.go).
+const WatchHoldSweepInterval = 60 * time.Second
+
+// holdSweepEvaluate is the per-run write-capable evaluation the sweep runs: the
+// shared evaluator that commits a due expiry, until_merged or supersede-repair
+// release. A var ONLY so a test can count calls.
+var holdSweepEvaluate = func(s *Server, ctx context.Context, runID uuid.UUID) (*runDispatchHoldPayload, error) {
+	return s.evaluateOwnUntilMerged(ctx, runID, true)
+}
+
+// holdSweepSettled is one cache entry: the newest set sequence it was settled
+// at and the deadline past which it must be re-evaluated (zero = none).
+type holdSweepSettled struct {
+	newestSet int64
+	until     time.Time
+}
+
+// holdSweepState is the sweep goroutine's cache.
+type holdSweepState struct {
+	runs map[uuid.UUID]holdSweepSettled
+	keys map[holdSweepKey]holdSweepSettled
+}
+
+// holdSweepKey is one (account, delay key).
+type holdSweepKey struct {
+	account  string
+	delayKey string
+}
+
+func newHoldSweepState() *holdSweepState {
+	return &holdSweepState{runs: map[uuid.UUID]holdSweepSettled{}, keys: map[holdSweepKey]holdSweepSettled{}}
+}
+
+// holdSweepFresh reports whether c is settled at newestSet and now.
+func holdSweepFresh(c holdSweepSettled, ok bool, newestSet int64, now time.Time) bool {
+	return ok && c.newestSet == newestSet && (c.until.IsZero() || now.Before(c.until))
+}
+
+// holdSweepTick is one tick's counts (logging and tests).
+type holdSweepTick struct {
+	RunsEvaluated int
+	RunsSkipped   int
+	KeysEvaluated int
+	KeysSkipped   int
+}
+
+// RunWatchHoldSweep sweeps once at boot and then on every interval tick,
+// returning when ctx is cancelled. It joins bgHoldNotices, so Server.Shutdown
+// drains it.
+func (s *Server) RunWatchHoldSweep(ctx context.Context, interval time.Duration) {
+	s.bgHoldNotices.Add(1)
+	defer s.bgHoldNotices.Done()
+	st := newHoldSweepState()
+	s.sweepWatchHolds(ctx, st)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.sweepWatchHolds(ctx, st)
+		}
+	}
+}
+
+// holdSweepRun is one run's view from the listing.
+type holdSweepRun struct {
+	account   string
+	newestSet int64
+}
+
+// sweepWatchHolds runs one tick. Every error is logged and the tick continues.
+func (s *Server) sweepWatchHolds(ctx context.Context, st *holdSweepState) holdSweepTick {
+	var tick holdSweepTick
+	if s.cfg.AuditRepo == nil {
+		return tick
+	}
+	category := CategoryRunDispatchHoldSet
+	rows, err := s.cfg.AuditRepo.ListAll(ctx, audit.ListAllParams{Category: &category, Limit: 0})
+	if err != nil {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "dispatch hold sweep: set-row listing failed; tick skipped",
+			slog.String("error", err.Error()))
+		return tick
+	}
+	runs := map[uuid.UUID]*holdSweepRun{}
+	protected := map[uuid.UUID]bool{}
+	keyNewest := map[holdSweepKey]int64{}
+	for _, e := range rows {
+		if e == nil || e.RunID == nil || e.Category != CategoryRunDispatchHoldSet {
+			continue
+		}
+		account := ""
+		if e.AccountID != nil {
+			account = e.AccountID.String()
+		}
+		r := runs[*e.RunID]
+		if r == nil {
+			r = &holdSweepRun{account: account}
+			runs[*e.RunID] = r
+		}
+		if e.Sequence > r.newestSet {
+			r.newestSet = e.Sequence
+		}
+		if watchProtectedEpisode(e) {
+			protected[*e.RunID] = true
+		}
+		if setter := setterOf(e); setter.Kind == dispatchHoldSetterWatch && setter.DelayKey != "" {
+			k := holdSweepKey{account: account, delayKey: setter.DelayKey}
+			if e.Sequence > keyNewest[k] {
+				keyNewest[k] = e.Sequence
+			}
+		}
+	}
+	now := s.nowFunc().UTC()
+	for runID := range protected {
+		r := runs[runID]
+		c, ok := st.runs[runID]
+		if holdSweepFresh(c, ok, r.newestSet, now) {
+			tick.RunsSkipped++
+			continue
+		}
+		tick.RunsEvaluated++
+		settled, until := s.sweepWatchHoldRun(ctx, runID, now)
+		if settled {
+			st.runs[runID] = holdSweepSettled{newestSet: r.newestSet, until: until}
+		} else {
+			delete(st.runs, runID)
+		}
+	}
+	for k, newest := range keyNewest {
+		c, ok := st.keys[k]
+		if holdSweepFresh(c, ok, newest, now) {
+			tick.KeysSkipped++
+			continue
+		}
+		tick.KeysEvaluated++
+		rep, err := s.evaluateWatchHoldDelay(ctx, k.account, k.delayKey)
+		if err != nil {
+			s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "dispatch hold sweep: delay evaluation failed; retried next tick",
+				slog.String("delay_key", k.delayKey), slog.String("error", err.Error()))
+			delete(st.keys, k)
+			continue
+		}
+		if !rep.NextDeadline.IsZero() && !now.Before(rep.NextDeadline) {
+			delete(st.keys, k) // due now (a failed send): never settled
+			continue
+		}
+		st.keys[k] = holdSweepSettled{newestSet: newest, until: rep.NextDeadline}
+	}
+	return tick
+}
+
+// sweepWatchHoldRun evaluates one run and reports whether it is settled, and
+// until when. Not settled: an evaluation or read failed, a release or repair
+// is still owed, the active episode waits on until_merged (no knowable
+// deadline), or a notice is due now.
+func (s *Server) sweepWatchHoldRun(ctx context.Context, runID uuid.UUID, now time.Time) (bool, time.Time) {
+	warn := func(msg string, err error) {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, msg, slog.String("run_id", runID.String()), slog.String("error", err.Error()))
+	}
+	if _, err := holdSweepEvaluate(s, ctx, runID); err != nil {
+		warn("dispatch hold sweep: run evaluation failed; retried next tick", err)
+		return false, time.Time{}
+	}
+	rep, err := s.deliverHoldNotices(ctx, runID)
+	if err != nil {
+		warn("dispatch hold sweep: notice delivery failed; retried next tick", err)
+		return false, time.Time{}
+	}
+	until := time.Time{}
+	if rep.Outstanding > 0 {
+		if !now.Before(rep.NextDue) {
+			return false, time.Time{}
+		}
+		until = rep.NextDue
+	}
+	read := s.cfg.AuditRepo
+	sets, err := read.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldSet)
+	if err != nil {
+		warn("dispatch hold sweep: set read failed", err)
+		return false, time.Time{}
+	}
+	clears, err := read.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldCleared)
+	if err != nil {
+		warn("dispatch hold sweep: cleared read failed", err)
+		return false, time.Time{}
+	}
+	renewals, err := read.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldRenewed)
+	if err != nil {
+		warn("dispatch hold sweep: renewed read failed", err)
+		return false, time.Time{}
+	}
+	// A supersede whose release of the watch episode is missing owes a repair.
+	cleared := map[int64]bool{}
+	for _, c := range clears {
+		var p runDispatchHoldAuditPayload
+		if decodeHoldPayload(c, &p) && p.ClearsSetSequence > 0 {
+			cleared[p.ClearsSetSequence] = true
+		}
+	}
+	// The latest set, read WITHOUT the lapse derivation: a lapsed episode with
+	// no committed release still owes one.
+	if active := latestBySequence(sets); active != nil && !holdSweepEnded(active, clears) {
+		if f, ok := decodeHoldSetFields(active); ok && f.SupersedesWatchSetSequence > 0 && !cleared[f.SupersedesWatchSetSequence] {
+			return false, time.Time{}
+		}
+		var p runDispatchHoldAuditPayload
+		if decodeHoldPayload(active, &p) && len(p.UntilMerged) > 0 {
+			return false, time.Time{}
+		}
+		if exp, ok := effectiveExpiry(active, renewals); ok {
+			if !now.Before(exp) {
+				return false, time.Time{} // lapsed with no release yet
+			}
+			until = holdDelayEarlier(until, exp)
+		}
+	}
+	return true, until
+}
+
+// holdSweepEnded reports whether a cleared row ends set: one stamped for it, or
+// a legacy (unstamped) clear newer than it.
+func holdSweepEnded(set *audit.Entry, clears []*audit.Entry) bool {
+	for _, c := range clears {
+		var p runDispatchHoldAuditPayload
+		if c == nil || !decodeHoldPayload(c, &p) {
+			continue
+		}
+		if p.ClearsSetSequence == set.Sequence || (p.ClearsSetSequence == 0 && c.Sequence > set.Sequence) {
+			return true
+		}
+	}
+	return false
+}
