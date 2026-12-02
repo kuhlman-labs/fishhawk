@@ -266,7 +266,9 @@ server sets the capacity limit, not the request. It uses a valid
 account and the marker's `host`, else fishhawkd's `--default-host-capacity`
 (`FISHHAWKD_DEFAULT_HOST_CAPACITY`), else 3. A dispatcher can also declare
 `host_implement_limit`, which caps `local-implement:<host>` at the lower of
-the workflow's value and the declared one. The optional body field `capacity`
+the workflow's value and the declared one; with no fresh declaration,
+fishhawkd's `--default-host-implement-limit` (`FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT`)
+is the host value instead. Neither raises the workflow's value. The optional body field `capacity`
 (1 to 64, which the MCP server sends from `FISHHAWK_HOST_CAPACITY`) is still
 checked, but it does not size admission. When it differs from the governing
 value, the 200 carries `capacity_warning` and the queued 409 carries

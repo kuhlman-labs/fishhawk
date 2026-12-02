@@ -2225,7 +2225,8 @@ the token's label and matches its host declaration (`host_capacity`,
 exactly (ADR-094 Amendment A5), so a token minted under another label never
 governs this host's groups: this host's capacity and group limits fall back to
 fishhawkd's defaults, and no `FISHHAWK_HOST_IMPLEMENT_LIMIT` ceiling or
-`FISHHAWK_HOST_GROUP_LIMITS` declaration applies to it. The heartbeat
+`FISHHAWK_HOST_GROUP_LIMITS` declaration applies to it (fishhawkd's implement
+default, when set, still caps `local-implement:<host>`). The heartbeat
 response echoes the token's label, and `fishhawk-mcp host-dispatch` logs one
 warning when it differs from the resolved label, naming both and the remedy:
 re-mint with `--subject host-dispatcher/<resolved label>`, or align
@@ -2374,8 +2375,11 @@ What it runs:
   `host_implement_limit` (ADR-104 A3 item 2), and the server caps the group at
   min(spec value, declared), never raising it
   (`backend/internal/concurrency/README.md`). Unset, the field is omitted and
-  declares nothing, so the workflow's spec value governs; each field governs
-  independently. It has the `FISHHAWK_HOST_CAPACITY` parse rules: an invalid
+  declares nothing: fishhawkd's `FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT` /
+  `--default-host-implement-limit` is the host value when it is set (ADR-154
+  D2), else the workflow's spec value governs; each field governs
+  independently. `scripts/dev` does not feed that fishhawkd default from this
+  variable. It has the `FISHHAWK_HOST_CAPACITY` parse rules: an invalid
   value (outside 1 to 64, or not a whole number) makes the dispatcher exit at
   start, and an empty `.env` value is not carried, so it reads as unset. No
   runner and no stdio `fishhawk-mcp` reads it.
@@ -2441,7 +2445,9 @@ What it runs:
     fishhawkd's `FISHHAWKD_DEFAULT_HOST_CAPACITY`, fed from the same `.env`
     value, governs. The dispatcher's markers still send the capacity as
     `capacity` (ADR-094 D4, #4241), but the server validates and ignores that
-    value (ADR-094 A5). No runner reads either. An invalid value makes the
+    value (ADR-094 A5). There is no such derivation for the implement limit:
+    fishhawkd's `FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT` (ADR-154 D2) reaches
+    it only when set in `.env` itself. No runner reads either. An invalid value makes the
     dispatcher exit at start (the exit-at-start row above). An empty value is
     not carried, like every allowlisted name;
   - `FISHHAWK_HOST_GROUP_LIMITS`: the heartbeat declares it as
