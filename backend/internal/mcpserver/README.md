@@ -629,7 +629,9 @@ keeps the entry, fail closed). It lists local `pending` and `running` runs
 a running row carries its live merge-candidate verify pass awaiting a runner
 (`merge_candidate_pass`: `stage_id`, `trigger_sequence`, `live_head`). It
 orders them in five tiers (`headOfLineTierFor`, [#5683](https://github.com/kuhlman-labs/fishhawk/issues/5683)):
-(1) queued refreshes, live queue episodes oldest first, never charged; (2) a
+(1) queued refreshes, live queue episodes oldest first, never charged (a live
+episode's last `concurrency_slot_queued` answer is younger than the QueueTTL;
+see below); (2) a
 live queue head's pass (`live_head` true) that is not currently refused,
 charged but first among charged candidates; (3) every other pass that is not
 currently refused; (4) plain new candidates; (5) deprioritised runs, EVERY
@@ -662,12 +664,18 @@ state is in-memory and resets on restart, like the deprioritised set. Finally it
 evaluates candidates until the per-tick cap of NEW candidates that reached the
 campaign-link read is spent. A candidate the implement review round holds
 (#5298) or the lineage-lock hold refuses (#5485) is refused after that read and
-counts too. A refresh, a run this process recorded as queued, is never charged
-(ADR-104 A3 item 3): its re-POST keeps its FIFO position, and tier 1 sorts
-every refresh before every new candidate, so the cap's stop never strands one.
+counts too. A refresh is never charged (ADR-104 A3 item 3): a run whose last
+`concurrency_slot_queued` answer is younger than the QueueTTL, kept across a
+transient refusal and dropped on an episode-ending outcome
+(`hostDispatchQueueEpisodeEnds`: a spawn, a terminal, unmarked or ineligible
+run, nothing dispatchable, an in-flight or stale-runner stage, the
+re-spawn cap, a marker another dispatcher won, a failed or cancelled spawn,
+an acceptance short-circuit). Its re-POST keeps its FIFO position, and tier 1
+sorts every refresh before every new candidate, so the cap's stop never
+strands one.
 A pass in tiers 2 to 5 is a new candidate and is charged like any other: the
-tiers change only the order, never the cap's meaning. The memory-pressure stop and every gate check (pause, share, daily
-cap) still apply to refreshes. A restarted loop has no in-process queue record,
+tiers change only the order, never the cap's meaning. The memory-pressure stop and every gate check (dispatch hold, pause, share, daily
+cap, campaign, budget) still apply to refreshes, a retained one included. A restarted loop has no in-process queue record,
 so every candidate is new for one tick. The cap therefore bounds the NEW
 candidates' campaign-link reads, lineage-lock probes and marker POSTs per tick.
 The daily count is always persisted and rolls over at 00:00:00Z, so a restart
@@ -684,10 +692,32 @@ interval, not a guaranteed re-post period: a slow tick can still let a row
 lapse. `hostDispatchQueueTTL` mirrors `concurrency.QueueTTL` so the package
 needs no store import; `TestQueueTTLParity` pins it. Sometimes a tick cannot re-POST a queued stage:
 the dispatcher is paused, a cap is reached, the campaign is not running, the
-budget is spent, or the dispatcher is down. The row then goes stale, and the
-stage re-enters at the tail on its next POST. The dispatcher deliberately gives
-up its FIFO position in those cases, because the stage could not have been
-admitted at that moment anyway.
+budget is spent, or the dispatcher is down. The dispatcher KEEPS the run's
+refresh standing (`l.queued`, `hdQueueRecord`) across such a transient
+refusal, bounded by the QueueTTL: while the run's last `concurrency_slot_queued`
+answer is younger than 60s, the next tick still re-POSTs it first and
+uncharged, ahead of new candidates, and every gate check still applies to it
+(`TestTick_TransientRefusalKeepsQueuedRefresh`, its `dispatch hold` subtest
+included). Past the QueueTTL the server row is stale, so the standing lapses
+here too (`TestTick_QueuedRefreshStandingLapsesAfterQueueTTL`): the stage
+re-enters at the tail on its next POST and forfeits its FIFO position, as
+ADR-104 A3 item 3 requires. An episode-ending outcome drops it at once
+(`TestTick_EpisodeEndingRefusalDropsQueuedRefresh`). This retention is an
+ADR-104 A3 item 3 conformance fix ([#5725](https://github.com/kuhlman-labs/fishhawk/issues/5725))
+ADJACENT to the 11-29 lapses, not their fix: before it, any non-queued outcome
+deleted the record, so a run whose server row was still live was charged as a
+new candidate the next tick and could be stranded behind the per-tick cap. At
+the default 30s interval one skipped refresh already reaches the QueueTTL, so
+the gain there is the boundary case only; shorter intervals gain fully.
+
+The #5725 finding: with an explicit dispatcher share
+(`FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT`, ADR-104 A3 item 1's Set arm), a
+queued stage behind a full share is refused `cap_reached:max_in_flight` before
+any marker POST for as long as the share stays full, so its row lapses and
+restarts at the tail. That is by design (A3 item 3, "By design"). The server
+makes each such forfeit visible as the stage_concurrency_queued row's
+`restart_reason: stale_restart`, with `refresh_gap_seconds` and
+`previous_enqueued_at` (`backend/internal/server/docs/dispatch.md`).
 
 **Stale re-spawn.** A `dispatched` stage that this process is not running, and
 that is past `--stale-after`, is probed. When the probe answers live or
