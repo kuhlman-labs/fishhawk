@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -26,7 +28,8 @@ import (
 // sizes host:<host>:capacity from the host's GOVERNING capacity, resolved
 // once per request: a valid host_capacity in the FRESH heartbeat row of the
 // run's exact account and the marker's label, else fishhawkd's
-// --default-host-capacity, else 3. A fresh host_implement_limit caps
+// --default-host-capacity, else 3. A fresh host_implement_limit, else
+// fishhawkd's --default-host-implement-limit (ADR-154 D2, #5744), caps
 // local-implement:<host>. Cross-boundary: each test drives the REAL
 // heartbeat handler (a host-dispatcher/<label> identity carrying write:runs,
 // optionally account-bound) into the REAL Postgres heartbeat table, then the
@@ -49,10 +52,18 @@ type hcdFixture struct {
 // unset) over the Postgres heartbeat repository, or over repo when non-nil.
 func newHCD(t *testing.T, defaultCap int, repo dispatcherheartbeat.Repository) *hcdFixture {
 	t.Helper()
+	return newHCDImplement(t, defaultCap, 0, repo)
+}
+
+// newHCDImplement is newHCD that also sets fishhawkd's
+// --default-host-implement-limit (ADR-154 D2) to defaultImpl (0: unset).
+func newHCDImplement(t *testing.T, defaultCap, defaultImpl int, repo dispatcherheartbeat.Repository) *hcdFixture {
+	t.Helper()
 	logs := &bytes.Buffer{}
 	f := &hcdFixture{now: hcdT0, logs: logs}
 	f.scPG = newSCPGWith(t, pgStore, func(cfg *Config, pool *pgxpool.Pool) {
 		cfg.DefaultHostCapacity = defaultCap
+		cfg.DefaultHostImplementLimit = defaultImpl
 		cfg.HostDispatcherHeartbeatRepo = repo
 		if repo == nil {
 			cfg.HostDispatcherHeartbeatRepo = dispatcherheartbeat.NewPostgresRepository(pool)
@@ -323,8 +334,10 @@ func TestHostCapacityDeclaration_OutOfRangeNotCarriedForward(t *testing.T) {
 // plans are admitted and the third queues at 2. The fall-through ALSO drops
 // the row's fresh host_implement_limit 1, so on h2 two implements of a spec
 // {limit: 2} are both admitted at local-implement:h2 limit 2 (the spec
-// value). The row is seeded by construction, fresh at T0; the zero
-// hostLimits (capacity 0) would fail Admit.
+// value): that holds because no fishhawkd implement default is set here (see
+// TestHostImplementDefault_ReadErrorFallsToDefault for the default). The row
+// is seeded by construction, fresh at T0; the zero hostLimits (capacity 0)
+// would fail Admit.
 func TestHostCapacityDeclaration_ReadErrorFallsBack(t *testing.T) {
 	mem := dispatcherheartbeat.NewMemoryRepository()
 	for _, label := range []string{"h1", "h2"} {
@@ -393,7 +406,9 @@ func TestHostCapacityDeclaration_EarlierHoldersKeepHolding(t *testing.T) {
 // and a nil heartbeat repository skips rung (a). host_group_limits (ADR-094
 // A6): a stored or default entry with a reserved or invalid key or a value
 // outside 1..64 is dropped entry by entry, a fresh row's valid entries are
-// taken even without host_capacity, and a stale row contributes none.
+// taken even without host_capacity, and a stale row contributes none. A
+// fishhawkd implement default (ADR-154 D2) outside 1..64 is read as unset,
+// like the capacity default.
 func TestResolveHostLimits_Guards(t *testing.T) {
 	runRow := &run.Run{ID: uuid.New()}
 	badGroups := map[string]int{"verify": 2, "capacity": 4, "implement": 2, "Verify": 2, "preview-target": 65, "zero": 0}
@@ -403,6 +418,7 @@ func TestResolveHostLimits_Guards(t *testing.T) {
 		rec           *hostdispatcher.Heartbeat
 		receivedAt    time.Time
 		defaultCap    int
+		defaultImpl   int
 		defaultGroups map[string]int
 		want          hostLimits
 	}{
@@ -411,6 +427,10 @@ func TestResolveHostLimits_Guards(t *testing.T) {
 		{name: "fishhawkd default above max", defaultCap: 65, want: hostLimits{capacity: 3, source: hostCapacitySourceDefault}},
 		{name: "fishhawkd default negative", defaultCap: -1, want: hostLimits{capacity: 3, source: hostCapacitySourceDefault}},
 		{name: "fishhawkd default max", defaultCap: concurrency.MaxLimit, want: hostLimits{capacity: concurrency.MaxLimit, source: hostCapacitySourceFishhawkdDefault}},
+		{name: "fishhawkd implement default above max", nilRepo: true, defaultImpl: 65, want: hostLimits{capacity: 3, source: hostCapacitySourceDefault}},
+		{name: "fishhawkd implement default negative", nilRepo: true, defaultImpl: -1, want: hostLimits{capacity: 3, source: hostCapacitySourceDefault}},
+		{name: "fishhawkd implement default max", nilRepo: true, defaultImpl: concurrency.MaxLimit,
+			want: hostLimits{capacity: 3, source: hostCapacitySourceDefault, defaultImplement: concurrency.MaxLimit}},
 		{name: "fresh valid declaration", rec: &hostdispatcher.Heartbeat{IntervalSeconds: 30, HostCapacity: hcdIntp(7), HostImplementLimit: hcdIntp(2)}, receivedAt: hcdT0, defaultCap: 2,
 			want: hostLimits{capacity: 7, source: hostCapacitySourceDeclaration, implementLimit: 2}},
 		{name: "stored capacity above max", rec: &hostdispatcher.Heartbeat{IntervalSeconds: 30, HostCapacity: hcdIntp(65)}, receivedAt: hcdT0, defaultCap: 2,
@@ -433,7 +453,7 @@ func TestResolveHostLimits_Guards(t *testing.T) {
 			want: hostLimits{capacity: 3, source: hostCapacitySourceDefault, defaultGroups: map[string]int{"verify": 2}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := Config{Addr: "127.0.0.1:0", DefaultHostCapacity: tc.defaultCap, DefaultHostGroupLimits: tc.defaultGroups}
+			cfg := Config{Addr: "127.0.0.1:0", DefaultHostCapacity: tc.defaultCap, DefaultHostImplementLimit: tc.defaultImpl, DefaultHostGroupLimits: tc.defaultGroups}
 			if !tc.nilRepo {
 				mem := dispatcherheartbeat.NewMemoryRepository()
 				if tc.rec != nil {
@@ -456,6 +476,7 @@ func TestResolveHostLimits_Guards(t *testing.T) {
 // the struct non-comparable. A nil and an empty map are equal.
 func sameHostLimits(got, want hostLimits) bool {
 	return got.capacity == want.capacity && got.source == want.source && got.implementLimit == want.implementLimit &&
+		got.defaultImplement == want.defaultImplement &&
 		maps.Equal(got.declaredGroups, want.declaredGroups) && maps.Equal(got.defaultGroups, want.defaultGroups)
 }
 
@@ -483,5 +504,272 @@ func TestApplyHostImplementCeiling(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestHostLimits_ImplementCeiling pins the host value's rungs (ADR-154 D2):
+// a declared host_implement_limit wins, else fishhawkd's default, else 0.
+func TestHostLimits_ImplementCeiling(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   hostLimits
+		want int
+	}{
+		{"neither", hostLimits{}, 0},
+		{"default only", hostLimits{defaultImplement: 2}, 2},
+		{"declared above default", hostLimits{implementLimit: 4, defaultImplement: 2}, 4},
+		{"declared below default", hostLimits{implementLimit: 1, defaultImplement: 2}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.in.implementCeiling(); got != tc.want {
+				t.Fatalf("implementCeiling() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestResolveHostLimits_ImplementDefault (ADR-154 D2; CF1, CF2 vehicle):
+// fishhawkd's implement default 2 is the host value on every rung where no
+// fresh declaration carries a valid host_implement_limit: no heartbeat
+// repository, no row, a stale row, a fresh row that omits the field, and a
+// heartbeat read error. A fresh declared 4 wins. implementLimit stays the
+// DECLARED value only (0 on every fallback rung), which is what GET
+// /v0/host-dispatchers/{host}/capacity reports. applyHostImplementCeiling
+// then caps a spec value of 3 at the host value and leaves the capacity group
+// alone.
+func TestResolveHostLimits_ImplementDefault(t *testing.T) {
+	runRow := &run.Run{ID: uuid.New()}
+	for _, tc := range []struct {
+		name         string
+		nilRepo      bool
+		rec          *hostdispatcher.Heartbeat
+		receivedAt   time.Time
+		getErr       error
+		wantCeiling  int
+		wantDeclared int
+		wantGroup    int
+	}{
+		{name: "nil repo", nilRepo: true, wantCeiling: 2, wantGroup: 2},
+		{name: "no row", wantCeiling: 2, wantGroup: 2},
+		{name: "stale row declaring implement 4", rec: &hostdispatcher.Heartbeat{IntervalSeconds: 30, HostImplementLimit: hcdIntp(4)},
+			receivedAt: hcdT0.Add(-2 * time.Minute), wantCeiling: 2, wantGroup: 2},
+		{name: "fresh capacity-only row", rec: &hostdispatcher.Heartbeat{IntervalSeconds: 30, HostCapacity: hcdIntp(5)},
+			receivedAt: hcdT0, wantCeiling: 2, wantGroup: 2},
+		{name: "fresh row declaring implement 4", rec: &hostdispatcher.Heartbeat{IntervalSeconds: 30, HostImplementLimit: hcdIntp(4)},
+			receivedAt: hcdT0, wantCeiling: 4, wantDeclared: 4, wantGroup: 3},
+		{name: "fresh row declaring implement 1 with a read error", rec: &hostdispatcher.Heartbeat{IntervalSeconds: 30, HostImplementLimit: hcdIntp(1)},
+			receivedAt: hcdT0, getErr: errors.New("heartbeat store unavailable"), wantCeiling: 2, wantGroup: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{Addr: "127.0.0.1:0", DefaultHostImplementLimit: 2, Logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}
+			if !tc.nilRepo {
+				mem := dispatcherheartbeat.NewMemoryRepository()
+				if tc.rec != nil {
+					if err := mem.Upsert(context.Background(), dispatcherheartbeat.Record{HostLabel: "h1", Heartbeat: *tc.rec, ReceivedAt: tc.receivedAt}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				mem.GetErr = tc.getErr
+				cfg.HostDispatcherHeartbeatRepo = mem
+			}
+			s := New(cfg)
+			s.nowFunc = func() time.Time { return hcdT0 }
+			got := s.resolveHostLimits(context.Background(), runRow, "h1")
+			if got.implementLimit != tc.wantDeclared {
+				t.Errorf("implementLimit = %d, want %d (the declared value only)", got.implementLimit, tc.wantDeclared)
+			}
+			if c := got.implementCeiling(); c != tc.wantCeiling {
+				t.Fatalf("implementCeiling() = %d, want %d", c, tc.wantCeiling)
+			}
+			groups := applyHostImplementCeiling([]concurrency.GroupRequest{
+				{Key: "local-implement:h1", Limit: 3}, {Key: "host:h1:capacity", Limit: 5},
+			}, "h1", got.implementCeiling())
+			if groups[0].Limit != tc.wantGroup || groups[1].Limit != 5 {
+				t.Fatalf("groups = %+v, want local-implement:h1 at %d and the capacity group untouched at 5", groups, tc.wantGroup)
+			}
+		})
+	}
+}
+
+// queuedOnImplement asserts the implement stage st queues on
+// local-implement:h1 at limit behind holders.
+func (f *hcdFixture) queuedOnImplement(st *run.Stage, limit, holders int) {
+	f.t.Helper()
+	d, _, raw := f.queued(st, hostBody("h1"))
+	if d.Group != "local-implement:h1" || d.Limit != limit || len(d.Holders) != holders {
+		f.t.Fatalf("implement details = %s, want queued on local-implement:h1 at limit %d behind %d holders", raw, limit, holders)
+	}
+}
+
+// admitImplements admits n implement stages of doc on h1 and asserts each
+// holds local-implement:h1 at limit, returning them.
+func (f *hcdFixture) admitImplements(n int, doc string, limit int) []*run.Stage {
+	f.t.Helper()
+	var out []*run.Stage
+	for i := range n {
+		st := f.specStageOf(fhRepo, run.StageTypeImplement, doc)
+		resp := f.admitted(st, hostBody("h1"))
+		if !hasGroupRef(resp.Concurrency.Groups, "local-implement:h1", limit) {
+			f.t.Fatalf("implement %d groups = %+v, want local-implement:h1 at limit %d", i+1, resp.Concurrency.Groups, limit)
+		}
+		out = append(out, st)
+	}
+	return out
+}
+
+// implementSpec is a one-stage implement spec declaring {limit: n}; n 0
+// declares nothing, so the built-in default 1 applies.
+func implementSpec(t *testing.T, n int) string {
+	t.Helper()
+	block := ""
+	if n > 0 {
+		block = fmt.Sprintf("\n          limit: %d", n)
+	}
+	return mustParseSpec(t, typedSpec(run.StageTypeImplement, block))
+}
+
+// TestHostImplementDefault_NoDeclarationCapsSpec (ADR-154 D2, DONE-MEANS; CF4
+// vehicle): fishhawkd's default 2 caps a spec {limit: 3} when the host
+// declares nothing: two implements are admitted at local-implement:h1 limit 2
+// and the third queues there behind 2 holders. Capacity is 5, so the
+// capacity group cannot be what queues it; without the rung the third is
+// admitted at 3. A stale declaration of 4 and a dropped one (a heartbeat
+// declaring 65) give the same result.
+func TestHostImplementDefault_NoDeclarationCapsSpec(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(f *hcdFixture)
+	}{
+		{"no declaration", func(*hcdFixture) {}},
+		{"stale declaration", func(f *hcdFixture) {
+			f.declare("h1", "", 0, 4)
+			f.now = hcdT0.Add(2 * time.Minute)
+		}},
+		{"dropped declaration", func(f *hcdFixture) {
+			f.declare("h1", "", 0, 4)
+			w := f.heartbeat("h1", "", func(h *hostdispatcher.Heartbeat) { h.HostImplementLimit = hcdIntp(65) })
+			var resp hostdispatcher.HeartbeatResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || resp.DroppedDeclaration != hostdispatcher.DeclarationFieldHostImplementLimit {
+				f.t.Fatalf("heartbeat response = %s (%v), want dropped_declaration host_implement_limit", w.Body.String(), err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHCDImplement(t, 5, 2, nil)
+			tc.setup(f)
+			doc := implementSpec(t, 3)
+			f.admitImplements(2, doc, 2)
+			f.queuedOnImplement(f.specStageOf(fhRepo, run.StageTypeImplement, doc), 2, 2)
+		})
+	}
+}
+
+// TestHostImplementDefault_CapacityOnlyDeclaration (ADR-154 D2): a fresh
+// declaration of host_capacity 5 that omits host_implement_limit leaves the
+// implement ceiling on fishhawkd's default 2.
+func TestHostImplementDefault_CapacityOnlyDeclaration(t *testing.T) {
+	f := newHCDImplement(t, 0, 2, nil)
+	f.declare("h1", "", 5, 0)
+	doc := implementSpec(t, 3)
+	f.admitImplements(2, doc, 2)
+	f.queuedOnImplement(f.specStageOf(fhRepo, run.StageTypeImplement, doc), 2, 2)
+}
+
+// TestHostImplementDefault_DeclarationWinsOverDefault (ADR-154 D2): a fresh
+// declared host_implement_limit 4 wins over the default 2, so a spec {limit:
+// 3} admits three and queues the fourth at 3. Preferring the default, or
+// taking min(spec, declared, default), queues the third at 2.
+func TestHostImplementDefault_DeclarationWinsOverDefault(t *testing.T) {
+	f := newHCDImplement(t, 0, 2, nil)
+	f.declare("h1", "", 5, 4)
+	doc := implementSpec(t, 3)
+	f.admitImplements(3, doc, 3)
+	f.queuedOnImplement(f.specStageOf(fhRepo, run.StageTypeImplement, doc), 3, 3)
+}
+
+// TestHostImplementDefault_NeitherHostValue (ADR-154 D2): with no default and
+// no declaration the spec value governs: spec 3 admits three and queues the
+// fourth at 3; no spec declaration queues the second at the built-in 1. The
+// fishhawkd default capacity is 5, which isolates the implement limit.
+func TestHostImplementDefault_NeitherHostValue(t *testing.T) {
+	t.Run("spec 3", func(t *testing.T) {
+		f := newHCD(t, 5, nil)
+		doc := implementSpec(t, 3)
+		f.admitImplements(3, doc, 3)
+		f.queuedOnImplement(f.specStageOf(fhRepo, run.StageTypeImplement, doc), 3, 3)
+	})
+	t.Run("no spec", func(t *testing.T) {
+		f := newHCD(t, 5, nil)
+		doc := implementSpec(t, 0)
+		f.admitImplements(1, doc, 1)
+		f.queuedOnImplement(f.specStageOf(fhRepo, run.StageTypeImplement, doc), 1, 1)
+	})
+}
+
+// TestHostImplementDefault_NeverRaises (ADR-154 D2): the default only caps. A
+// default 4 leaves a spec {limit: 3} at 3 (the fourth queues at 3) and a
+// spec with no declaration at the built-in 1 (the second queues at 1).
+// Replacing min with the host value admits the fourth at 4.
+func TestHostImplementDefault_NeverRaises(t *testing.T) {
+	t.Run("spec 3", func(t *testing.T) {
+		f := newHCDImplement(t, 5, 4, nil)
+		doc := implementSpec(t, 3)
+		f.admitImplements(3, doc, 3)
+		f.queuedOnImplement(f.specStageOf(fhRepo, run.StageTypeImplement, doc), 3, 3)
+	})
+	t.Run("no spec", func(t *testing.T) {
+		f := newHCDImplement(t, 5, 4, nil)
+		doc := implementSpec(t, 0)
+		f.admitImplements(1, doc, 1)
+		f.queuedOnImplement(f.specStageOf(fhRepo, run.StageTypeImplement, doc), 1, 1)
+	})
+}
+
+// TestHostImplementDefault_ReadErrorFallsToDefault (ADR-154 D2): a heartbeat
+// read error drops a fresh declared host_implement_limit 4, and the ladder
+// falls to fishhawkd's default 1 (not to the spec value 2): the second
+// implement queues at 1. The row is seeded fresh by construction.
+func TestHostImplementDefault_ReadErrorFallsToDefault(t *testing.T) {
+	mem := dispatcherheartbeat.NewMemoryRepository()
+	if err := mem.Upsert(context.Background(), dispatcherheartbeat.Record{
+		HostLabel: "h1", ReceivedAt: hcdT0,
+		Heartbeat: hostdispatcher.Heartbeat{IntervalSeconds: 30, HostCapacity: hcdIntp(5), HostImplementLimit: hcdIntp(4)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mem.GetErr = errors.New("heartbeat store unavailable")
+	f := newHCDImplement(t, 5, 1, mem)
+	doc := implementSpec(t, 2)
+	f.admitImplements(1, doc, 1)
+	f.queuedOnImplement(f.specStageOf(fhRepo, run.StageTypeImplement, doc), 1, 1)
+}
+
+// TestHostImplementDefault_AppliesToExistingWaiterAtReevaluation (ADR-154
+// D2): the default is read CURRENT at every marker evaluation, a queued
+// waiter's re-POST included, whatever the run pinned. Three implements hold
+// at spec 3 and a fourth queues at 3. fishhawkd then restarts with default 2
+// (the server's configured value is replaced), one holder settles, and the
+// waiter's re-POST queues on local-implement:h1 at limit 2 behind the two
+// remaining holders, both of which stay held. A rung pinned at queue time
+// admits the waiter at 3.
+func TestHostImplementDefault_AppliesToExistingWaiterAtReevaluation(t *testing.T) {
+	f := newHCD(t, 5, nil)
+	doc := implementSpec(t, 3)
+	held := f.admitImplements(3, doc, 3)
+	waiter := f.specStageOf(fhRepo, run.StageTypeImplement, doc)
+	f.queuedOnImplement(waiter, 3, 3)
+
+	f.srv.cfg.DefaultHostImplementLimit = 2
+	f.to(held[0].ID, run.StageStateRunning, run.StageStateSucceeded)
+
+	d, _, raw := f.queued(waiter, hostBody("h1"))
+	if d.Group != "local-implement:h1" || d.Limit != 2 || !sameStageIDs(holderIDs(d.Holders), held[1].ID, held[2].ID) {
+		t.Fatalf("waiter details = %s, want queued on local-implement:h1 at limit 2 behind the two remaining holders", raw)
+	}
+	for _, st := range held[1:] {
+		rows := f.slotRows(st.ID)
+		if !slices.ContainsFunc(rows, func(r scGroupRow) bool { return r.key == "local-implement:h1" && r.state == "held" }) {
+			t.Errorf("holder %s slot rows = %+v, want local-implement:h1 held", st.ID, rows)
+		}
 	}
 }

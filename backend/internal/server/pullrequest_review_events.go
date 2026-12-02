@@ -278,6 +278,7 @@ func (s *Server) resolveReviewStageOnMerge(ctx context.Context, target *run.Run,
 	// review bookkeeping. A forge-side merge (or close) is a fact whatever
 	// the ADR-036 gate below decides, so a held implement review must never
 	// keep the next held pass waiting on a PR that already merged.
+	s.endMergeBaseOccupancyOnPRResolved(ctx, target.ID, merged) // ADR-152 D2: a forge merge or close ends the base occupancy
 	s.mergeCandidateQueueOnPRResolved(ctx, target.ID, merged)
 
 	if merged {
@@ -349,6 +350,10 @@ func (s *Server) resolveReviewStageOnMerge(ctx context.Context, target *run.Run,
 		// Audit row first — if the transition fails (state-machine
 		// reject) we still want the merge recorded.
 		s.writePRMergedAudit(ctx, target.ID, stageID, meta)
+		// until_merged (#4762): release every live hold waiting on this
+		// run's merge now, not on the held run's next read. Right after
+		// the pr_merged row it reads; best-effort, never unwinds the merge.
+		s.sweepUntilMergedHolds(ctx, target)
 		// ADR-117 D1 (E94.1 / #4692): record open_at_merge on every concern
 		// of the run and its decomposition children still open (or
 		// superseded) with no outcome. Beside pr_merged, so the holds above
@@ -547,6 +552,11 @@ func (s *Server) resolveReviewStageOnMerge(ctx context.Context, target *run.Run,
 		meta.reviewStateAtClose = string(reviewStage.State)
 	}
 	s.writePRClosedWithoutMergeAudit(ctx, target.ID, stageID, meta)
+	// until_merged (#4762): a hold waiting on this run now names it
+	// unsatisfiable (notice + detached page). BEFORE the review-less early
+	// return below, so an implement-only run and a failed advance are both
+	// covered; best-effort, never unwinds the close.
+	s.sweepUntilMergedHolds(ctx, target)
 	if reviewStage == nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelInfo,
 			"pull_request closed without merge: no review stage on run; audit-only",
@@ -858,6 +868,68 @@ func (s *Server) writePRClosedWithoutMergeAudit(ctx context.Context, runID uuid.
 			slog.String("run_id", runID.String()),
 			slog.String("error", err.Error()))
 	}
+}
+
+// sweepUntilMergedHolds re-evaluates every live until_merged hold that names
+// target, on target's merge or close-without-merge (#4762). It lists
+// target's repository runs (same account, newest-first, bounded at
+// untilMergedPRScanBound), skips terminal ones, and for each run whose OWN
+// active episode's until_merged names target.ID runs the write-capable
+// evaluation (evaluateOwnUntilMerged): the guarded auto-clear when every
+// target merged, else one guarded notice per newly unsatisfiable target with
+// its page fired detached. Only the latest set row is read first: an older
+// set is never the active episode. Best-effort: every error is logged and
+// the merge or close is never unwound. A held run past the scan bound, and
+// every merge path that writes no pr_merged row here (the ADR-036 and
+// members holds until their re-poll, record-merge-observation), is covered
+// by the read backstop (the host-dispatch marker and GET /v0/runs/{id}).
+func (s *Server) sweepUntilMergedHolds(ctx context.Context, target *run.Run) {
+	if s.cfg.RunRepo == nil || s.cfg.AuditRepo == nil || target == nil {
+		return
+	}
+	warn := func(msg string, attrs ...slog.Attr) {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "dispatch hold: until_merged sweep: "+msg,
+			append([]slog.Attr{slog.String("target_run_id", target.ID.String())}, attrs...)...)
+	}
+	runs, err := s.cfg.RunRepo.ListRuns(ctx, run.ListRunsFilter{Repo: target.Repo, AccountID: target.AccountID, Limit: untilMergedPRScanBound})
+	if err != nil {
+		warn("repository run list failed; the read backstop covers the held runs", slog.String("error", err.Error()))
+		return
+	}
+	for _, held := range runs {
+		// The list's empty AccountID is no constraint, so re-apply the
+		// account and repository predicate the set-time resolution used.
+		if held == nil || held.ID == target.ID || held.State.IsTerminal() || !untilMergedSameScope(held, target) {
+			continue
+		}
+		sets, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, held.ID, CategoryRunDispatchHoldSet)
+		if err != nil {
+			warn("held run set read failed", slog.String("held_run_id", held.ID.String()), slog.String("error", err.Error()))
+			continue
+		}
+		latest := latestBySequence(sets)
+		if latest == nil || !untilMergedSetNames(latest, target.ID) {
+			continue
+		}
+		if _, err := s.evaluateOwnUntilMerged(ctx, held.ID, true); err != nil {
+			warn("held run evaluation failed", slog.String("held_run_id", held.ID.String()), slog.String("error", err.Error()))
+		}
+	}
+}
+
+// untilMergedSetNames reports whether set's recorded until_merged list names
+// targetID. A malformed payload names nothing (it never auto-clears).
+func untilMergedSetNames(set *audit.Entry, targetID uuid.UUID) bool {
+	var p runDispatchHoldAuditPayload
+	if json.Unmarshal(set.Payload, &p) != nil {
+		return false
+	}
+	for _, t := range p.UntilMerged {
+		if id, err := uuid.Parse(t.RunID); err == nil && id == targetID {
+			return true
+		}
+	}
+	return false
 }
 
 // writePRMergedAudit appends a pr_merged audit row. Called from the

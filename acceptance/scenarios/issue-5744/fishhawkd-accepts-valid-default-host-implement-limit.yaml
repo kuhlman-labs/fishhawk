@@ -1,0 +1,14 @@
+id: scenario:issue-5744/fishhawkd-accepts-valid-default-host-implement-limit
+statement: fishhawkd serve started with --default-host-implement-limit 2 (or FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT=2) keeps serving, logs 'fishhawkd default host implement limit' with default_host_implement_limit 2 and no invalid line; started with the setting unset or empty it logs that the default host implement limit is unset.
+verify_hint: 'CLI surface (posture B): run the built fishhawkd `serve --addr 127.0.0.1:0 --default-host-implement-limit 2` with no database for a few seconds, then SIGTERM; observe the INFO record carrying default_host_implement_limit 2 and no ''invalid --default-host-implement-limit'' line; repeat with the variable unset and observe the ''unset'' INFO record.'
+steps: 'Posture B: with fishhawkd built from the sanctioned checkout and no database, ran env -i PATH=/usr/bin:/bin fishhawkd serve --addr 127.0.0.1:0 with --default-host-implement-limit 2; with FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT=2; with the setting unset; and with FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT empty. Each ran for 4s, then got SIGTERM.'
+assertions:
+    expected: keeps serving; INFO with 2; unset logs unset
+    observed_at_record: All four kept serving and exited 0 on SIGTERM. The flag and env value of 2 both logged INFO 'fishhawkd default host implement limit' default_host_implement_limit=2 ref ADR-154 D2, with no invalid line. Unset and empty both logged INFO 'fishhawkd default host implement limit unset; an undeclared host leaves local-implement at the spec value'.
+    repro_handle: env -i PATH=$PATH fishhawkd serve --addr 127.0.0.1:0 --default-host-implement-limit 2
+origin:
+    issue: 5744
+    pr: 5887
+    run_id: c3ea40dc-17da-46ed-b115-d74f066c6a19
+    head_sha: 69773a802a93f83787f08e34ccdfb648ebff2e8e
+    recorded_at: 2026-12-02T04:46:49Z

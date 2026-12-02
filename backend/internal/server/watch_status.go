@@ -11,8 +11,10 @@ package server
 // refreshes, releases, transitions, pumps or appends. In particular it MUST
 // NOT call reconcileCampaignItemsOnRead, refreshCampaignDependenciesForStatus,
 // releaseCampaignHoldIfDue or campaignDispatchHoldForStatus (the campaign
-// status read's write-on-read helpers), nor any merge-queue pump, stage or
-// run transition, or audit-append method. The campaign hotfix hold is read
+// status read's write-on-read helpers), resolveRunDispatchHold or
+// campaignItemAwaitingForStatus (the run dispatch hold's write-capable
+// until_merged backstop, #4762: every hold here is projectRunDispatchHold),
+// nor any merge-queue pump, stage or run transition, or audit-append method. The campaign hotfix hold is read
 // through CampaignRepo.GetDispatchHold directly, so a DUE hold is reported,
 // never released. TestWatchStatus_WritesNothing pins this.
 //
@@ -355,9 +357,17 @@ func (s *Server) composeWatchStatus(ctx context.Context, caller, repo string, fi
 		if s.cfg.AuditRepo == nil {
 			failHold(watchUnavailableFor(watchSourceDispatchHold, errWatchSourceUnconfigured))
 		} else {
-			hold, err := s.resolveRunDispatchHold(ctx, r)
+			// The PURE projection (#4762): a due until_merged release reads
+			// as until_merged_satisfied and is never committed here.
+			hold, err := s.projectRunDispatchHold(ctx, r)
 			if err != nil {
 				failHold(watchUnavailable{Source: watchSourceDispatchHold, Reason: watchReasonReadFailed, RunID: r.ID.String()})
+			}
+			// An unknown until_merged target keeps the hold (fails toward
+			// held), so the stranded lists stay evaluable: addUnavailable,
+			// not failHold.
+			if u := watchUntilMergedUnavailable(r.ID, hold); u != nil {
+				c.addUnavailable(*u)
 			}
 			ls.hold = hold
 			clear, err := c.latestHoldClear(r)
@@ -638,7 +648,8 @@ func (c *watchComposer) composeItems(cp *campaign.Campaign, items []*campaign.It
 			out = append(out, wi)
 			continue
 		}
-		wi.Awaiting = c.s.campaignItemAwaitingForStatus(c.ctx, cp, it, true, pending, c.loader)
+		// The no-write variant: its dispatch hold is the pure projection.
+		wi.Awaiting = c.s.campaignItemAwaitingProjected(c.ctx, cp, it, true, pending, c.loader)
 		if wi.Awaiting == nil && it.State == campaign.ItemStateRunning && !r.State.IsTerminal() {
 			c.addUnavailable(watchUnavailable{Source: watchSourceCampaignItemAwaiting, Reason: watchReasonNotDerived,
 				CampaignID: cp.ID.String(), ItemID: it.ID.String()})
@@ -682,7 +693,11 @@ func (c *watchComposer) itemPlanGate(r *run.Run) *watchPlanGate {
 	if c.s.cfg.AuditRepo == nil {
 		holdErr = errWatchSourceUnconfigured
 	} else {
-		hold, holdErr = c.s.resolveRunDispatchHold(c.ctx, r)
+		// The PURE projection (#4762): the watch status writes nothing.
+		hold, holdErr = c.s.projectRunDispatchHold(c.ctx, r)
+		if u := watchUntilMergedUnavailable(r.ID, hold); u != nil {
+			c.addUnavailable(*u)
+		}
 	}
 	gate, u := watchItemPlanGate(r.ID, stages, hold, holdErr)
 	if u != nil {

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -1102,6 +1103,9 @@ type dispatchAutoDriveFake struct {
 	// pre-existing test using this fake expects.
 	runnerKind         string
 	runnerKindResolved bool
+	// acceptanceProvisioner is the stage read's acceptance_provisioner
+	// (#3796): the declared target.provisioner name, "" when undeclared.
+	acceptanceProvisioner string
 	// defaultBranch / defaultBranchUnresolvedReason are the #4660 single-run
 	// base-branch fields (#4758); both empty serves default_branch "main".
 	defaultBranch                 string
@@ -1179,6 +1183,7 @@ func (f *dispatchAutoDriveFake) handler() http.HandlerFunc {
 				state = "pending"
 			}
 			stype := f.stageTypeOrDefault()
+			prov := f.acceptanceProvisioner
 			f.mu.Unlock()
 			if failStages {
 				w.WriteHeader(http.StatusInternalServerError)
@@ -1186,7 +1191,7 @@ func (f *dispatchAutoDriveFake) handler() http.HandlerFunc {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"items": []Stage{{ID: f.stageID.String(), RunID: f.runID.String(), Type: stype, State: state}},
+				"items": []Stage{{ID: f.stageID.String(), RunID: f.runID.String(), Type: stype, State: state, AcceptanceProvisioner: prov}},
 			})
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/host-dispatch"):
 			f.mu.Lock()
@@ -2360,13 +2365,20 @@ func envValue(env []string, key string) (string, bool) {
 // spawned handle here cannot be explained by anything but the branch under test.
 func autoPreviewStaleTargetFake(t *testing.T) (*dispatchAutoDriveFake, *httptest.Server) {
 	t.Helper()
+	return autoPreviewTargetFake(t, "9f2c1ab")
+}
+
+// autoPreviewTargetFake is autoPreviewStaleTargetFake with the served git_sha
+// chosen by the caller (probeExpectedSHA makes the probe verify).
+func autoPreviewTargetFake(t *testing.T, servedSHA string) (*dispatchAutoDriveFake, *httptest.Server) {
+	t.Helper()
 	origAttempts := acceptanceQuickProbeAttempts
 	acceptanceQuickProbeAttempts = 1
 	t.Cleanup(func() { acceptanceQuickProbeAttempts = origAttempts })
 
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"git_sha":"9f2c1ab"}`)) // stale
+		_, _ = w.Write([]byte(`{"git_sha":"` + servedSHA + `"}`))
 	}))
 	t.Cleanup(target.Close)
 
@@ -2381,72 +2393,118 @@ func autoPreviewStaleTargetFake(t *testing.T) (*dispatchAutoDriveFake, *httptest
 	return f, srv
 }
 
-// TestDispatchStage_AutoPreviewInjectsProvisionCmdIntoSpawnEnv is the
-// CROSS-BOUNDARY done-means for #3321 proposal 2, asserting in ONE test the
-// halves that must agree for the runner to actually provision AND tear down:
-//
-//	(1) the verb took the PROCEED branch — a spawned handle, not a needs_target
-//	    park — against a stale REACHABLE target that otherwise refuses;
-//	(2) the captured spawn env carries FISHHAWK_ACCEPTANCE_PREVIEW_CMD=<default>;
-//	(3) it ALSO carries FISHHAWK_ACCEPTANCE_PREVIEW_TEARDOWN_CMD=<default
-//	    counterpart> (#3394) — without it the runner provisions, warns
-//	    acceptance_preview_teardown_missing, and leaks the preview instance on
-//	    the target port.
-//
-// Deleting the env append reddens (2) while (1) still passes — precisely the
-// silent degradation (gate proceeds, runner provisions nothing) this exists to
-// catch (#3321 failure mode (c)); deleting the teardown append reddens (3).
-func TestDispatchStage_AutoPreviewInjectsProvisionCmdIntoSpawnEnv(t *testing.T) {
+// TestDispatchStage_DeclaredProvisionerSpawnsWithoutInjection (#3796): a
+// declared and registered provisioner proceeds against a stale REACHABLE
+// target (which refuses without the proceed branch), and the spawn env is
+// exactly os.Environ() plus the token: no FISHHAWK_ACCEPTANCE_PREVIEW_* entry
+// is appended. The registry variable rides os.Environ().
+func TestDispatchStage_DeclaredProvisionerSpawnsWithoutInjection(t *testing.T) {
+	t.Setenv("FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_CMD", "SENTINEL-up")
+	t.Setenv(acceptancePreviewCmdEnv, "")
+	t.Setenv("FISHHAWK_ACCEPTANCE_PREVIEW_TEARDOWN_CMD", "")
 	f, srv := autoPreviewStaleTargetFake(t)
-	r := &runResolver{
-		api:    newAPIClient(config{backendURL: srv.URL, apiToken: "tok"}),
-		getenv: func(string) string { return "" },
+	f.acceptanceProvisioner = "sandbox"
+	r := &runResolver{api: newAPIClient(config{backendURL: srv.URL, apiToken: "tok"}), getenv: os.Getenv}
+	cap := captureAutoPreviewSpawn(t)
+
+	_, out, err := r.dispatchStage(context.Background(), nil, DispatchStageInput{
+		RunID: f.runID.String(), Workflow: "feature_change", Stage: "acceptance",
+		GitHubRepo: "x/y", WorkingDir: t.TempDir(), PushAndOpenPR: boolPtr(false),
+		RunnerBinary: "/fake/fishhawk-runner", AutoPreview: true,
+	})
+	if err != nil {
+		t.Fatalf("dispatchStage: %v", err)
 	}
+	if out.NeedsTarget != nil {
+		t.Fatalf("NeedsTarget = %+v, want a spawned handle", out.NeedsTarget)
+	}
+	if cap.calls != 1 {
+		t.Fatalf("spawn seam invoked %d times, want 1", cap.calls)
+	}
+	want := append(os.Environ(), "FISHHAWK_API_TOKEN=tok")
+	if !reflect.DeepEqual(cap.envs[0], want) {
+		t.Errorf("spawn env differs from os.Environ()+token:\n got %v\nwant %v", cap.envs[0], want)
+	}
+	joined := strings.Join(out.Warnings, "\n")
+	if strings.Contains(joined, "SENTINEL") {
+		t.Errorf("warnings carry command text: %q", joined)
+	}
+}
+
+// TestDispatchStage_AutoPreviewUndeclaredRefusesPreviewUnconfigured (#4659):
+// an undeclared stage under auto_preview with no legacy variable refuses
+// preview_unconfigured. The target serves the EXPECTED sha, so without the
+// control the probe verifies and the stage spawns. Committed state is read
+// after the call: no record-act, no marker, no spawn.
+func TestDispatchStage_AutoPreviewUndeclaredRefusesPreviewUnconfigured(t *testing.T) {
+	f, srv := autoPreviewTargetFake(t, probeExpectedSHA)
+	r := &runResolver{api: newAPIClient(config{backendURL: srv.URL, apiToken: "tok"}), getenv: func(string) string { return "" }}
+	cap := captureAutoPreviewSpawn(t)
+
+	_, out, err := r.dispatchStage(context.Background(), nil, DispatchStageInput{
+		RunID: f.runID.String(), Workflow: "feature_change", Stage: "acceptance",
+		GitHubRepo: "x/y", WorkingDir: t.TempDir(), PushAndOpenPR: boolPtr(false),
+		RunnerBinary: "/fake/fishhawk-runner", AutoPreview: true,
+	})
+	if err != nil {
+		t.Fatalf("dispatchStage: %v", err)
+	}
+	if out.NeedsTarget == nil || out.NeedsTarget.Code != acceptancePreviewUnconfiguredCode {
+		t.Fatalf("NeedsTarget = %+v, want Code %s", out.NeedsTarget, acceptancePreviewUnconfiguredCode)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.actCalledN != 0 || f.hostDispatchCalledN != 0 {
+		t.Errorf("record-act calls = %d, marker calls = %d, want 0 and 0", f.actCalledN, f.hostDispatchCalledN)
+	}
+	if cap.calls != 0 {
+		t.Errorf("spawn seam invoked %d times, want 0", cap.calls)
+	}
+}
+
+// TestDispatchStage_ProvisionerUnregisteredRefuses: a declared provisioner
+// whose _CMD variable is unset refuses acceptance_provisioner_unregistered
+// even without auto_preview, with no marker and no spawn.
+func TestDispatchStage_ProvisionerUnregisteredRefuses(t *testing.T) {
+	f, srv := autoPreviewTargetFake(t, probeExpectedSHA)
+	f.acceptanceProvisioner = "sandbox"
+	r := &runResolver{api: newAPIClient(config{backendURL: srv.URL, apiToken: "tok"}), getenv: func(string) string { return "" }}
 	cap := captureAutoPreviewSpawn(t)
 
 	_, out, err := r.dispatchStage(context.Background(), nil, DispatchStageInput{
 		RunID: f.runID.String(), Workflow: "feature_change", Stage: "acceptance",
 		GitHubRepo: "x/y", WorkingDir: t.TempDir(), PushAndOpenPR: boolPtr(false),
 		RunnerBinary: "/fake/fishhawk-runner",
-		AutoPreview:  true,
 	})
 	if err != nil {
 		t.Fatalf("dispatchStage: %v", err)
 	}
-	// (1) PROCEED: a spawned handle, not a park.
-	if out.NeedsTarget != nil {
-		t.Fatalf("NeedsTarget = %+v, want a SPAWNED handle — auto_preview must take the proceed branch", out.NeedsTarget)
+	if out.NeedsTarget == nil || out.NeedsTarget.Code != acceptanceProvisionerUnregisteredCode {
+		t.Fatalf("NeedsTarget = %+v, want Code %s", out.NeedsTarget, acceptanceProvisionerUnregisteredCode)
 	}
-	if cap.calls != 1 {
-		t.Fatalf("spawn seam invoked %d times, want exactly 1", cap.calls)
+	if !strings.Contains(out.NeedsTarget.Detail, "FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_CMD") {
+		t.Errorf("detail = %q, want the variable named", out.NeedsTarget.Detail)
 	}
-	// (2) the runner was actually handed the provision command.
-	got, found := envValue(cap.envs[0], acceptancePreviewCmdEnv)
-	if !found {
-		t.Fatalf("spawn env carries NO %s — the gate proceeded but the runner would provision nothing", acceptancePreviewCmdEnv)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.hostDispatchCalledN != 0 || cap.calls != 0 {
+		t.Errorf("marker calls = %d, spawns = %d, want 0 and 0", f.hostDispatchCalledN, cap.calls)
 	}
-	if got != acceptancePreviewDefaultCmd {
-		t.Errorf("%s = %q, want %q", acceptancePreviewCmdEnv, got, acceptancePreviewDefaultCmd)
-	}
-	// (3) ...and its teardown counterpart (#3394).
-	gotDown, found := envValue(cap.envs[0], acceptancePreviewTeardownCmdEnv)
-	if !found {
-		t.Fatalf("spawn env carries NO %s — the runner would provision and then leak the preview instance", acceptancePreviewTeardownCmdEnv)
-	}
-	if gotDown != acceptancePreviewDefaultTeardownCmd {
-		t.Errorf("%s = %q, want %q", acceptancePreviewTeardownCmdEnv, gotDown, acceptancePreviewDefaultTeardownCmd)
-	}
-	// The verb returns the durable handle immediately; it performs no bring-up
-	// itself (the ratified design deviation, #3321 condition 6).
-	if out.StageID == "" {
-		t.Error("StageID = empty, want the durable handle returned immediately")
-	}
-	joined := strings.Join(out.Warnings, "\n")
-	if !strings.Contains(joined, acceptancePreviewDefaultCmd) {
-		t.Errorf("warnings = %q, want one naming the command the runner will run", joined)
-	}
-	if !strings.Contains(joined, acceptancePreviewDefaultTeardownCmd) {
-		t.Errorf("warnings = %q, want one naming the teardown command the runner will run", joined)
+}
+
+// TestDispatchStage_AutoPreviewTextIsToolNeutral: the AutoPreview jsonschema
+// tag and the tool description name target.provisioner and
+// preview_unconfigured and no `scripts/dev` command.
+func TestDispatchStage_AutoPreviewTextIsToolNeutral(t *testing.T) {
+	f, _ := reflect.TypeOf(DispatchStageInput{}).FieldByName("AutoPreview")
+	tag := f.Tag.Get("jsonschema")
+	for _, txt := range []string{tag, dispatchStageToolDescriptionForTest()} {
+		if strings.Contains(txt, "scripts/dev preview") {
+			t.Errorf("text names scripts/dev preview: %q", txt)
+		}
+		if !strings.Contains(txt, "target.provisioner") || !strings.Contains(txt, "preview_unconfigured") {
+			t.Errorf("text does not name target.provisioner and preview_unconfigured: %q", txt)
+		}
 	}
 }
 
@@ -2479,9 +2537,9 @@ func TestDispatchStage_AutoPreviewInertOnImplementStage(t *testing.T) {
 		t.Errorf("%s = %q injected on an IMPLEMENT dispatch; auto_preview must be inert outside the acceptance stage",
 			acceptancePreviewCmdEnv, got)
 	}
-	if got, found := envValue(cap.envs[0], acceptancePreviewTeardownCmdEnv); found {
+	if got, found := envValue(cap.envs[0], "FISHHAWK_ACCEPTANCE_PREVIEW_TEARDOWN_CMD"); found {
 		t.Errorf("%s = %q injected on an IMPLEMENT dispatch; auto_preview must be inert outside the acceptance stage",
-			acceptancePreviewTeardownCmdEnv, got)
+			"FISHHAWK_ACCEPTANCE_PREVIEW_TEARDOWN_CMD", got)
 	}
 }
 
@@ -2529,116 +2587,6 @@ func TestDispatchStage_AutoPreviewPassesOperatorEnvThroughUnchanged(t *testing.T
 	}
 	if got != operatorCmd {
 		t.Errorf("%s = %q, want the OPERATOR value %q — auto_preview must never overwrite it", acceptancePreviewCmdEnv, got, operatorCmd)
-	}
-}
-
-// TestDispatchStage_AutoPreviewPassesOperatorTeardownThroughUnchanged is the
-// teardown-side pass-through pin (#3394): an operator-set
-// FISHHAWK_ACCEPTANCE_PREVIEW_TEARDOWN_CMD under auto_preview:true (default
-// provision) is what the runner resolves — the built-in `scripts/dev
-// preview-down` never overwrites it. The value is read through the same
-// envValue seam the adjacent tests use (NOT by slice position — duplicate-key
-// precedence is the child's to resolve), and the default is additionally
-// asserted absent from the WHOLE env so a shadowing append cannot hide.
-func TestDispatchStage_AutoPreviewPassesOperatorTeardownThroughUnchanged(t *testing.T) {
-	const operatorDown = "make preview-target-down"
-	f, srv := autoPreviewStaleTargetFake(t)
-	r := &runResolver{
-		api: newAPIClient(config{backendURL: srv.URL, apiToken: "tok"}),
-		getenv: func(k string) string {
-			if k == acceptancePreviewTeardownCmdEnv {
-				return operatorDown
-			}
-			return ""
-		},
-	}
-	cap := captureAutoPreviewSpawn(t)
-	// os.Environ() is what the verb builds the spawn env from, so the operator's
-	// value must genuinely be there for the pass-through claim to be observable.
-	t.Setenv(acceptancePreviewTeardownCmdEnv, operatorDown)
-
-	_, out, err := r.dispatchStage(context.Background(), nil, DispatchStageInput{
-		RunID: f.runID.String(), Workflow: "feature_change", Stage: "acceptance",
-		GitHubRepo: "x/y", WorkingDir: t.TempDir(), PushAndOpenPR: boolPtr(false),
-		RunnerBinary: "/fake/fishhawk-runner",
-		AutoPreview:  true,
-	})
-	if err != nil {
-		t.Fatalf("dispatchStage: %v", err)
-	}
-	if out.NeedsTarget != nil {
-		t.Fatalf("NeedsTarget = %+v, want the proceed branch", out.NeedsTarget)
-	}
-	if cap.calls != 1 {
-		t.Fatalf("spawn seam invoked %d times, want exactly 1", cap.calls)
-	}
-	// The provision default is still injected — only the TEARDOWN is operator-owned here.
-	if got, _ := envValue(cap.envs[0], acceptancePreviewCmdEnv); got != acceptancePreviewDefaultCmd {
-		t.Errorf("%s = %q, want the default %q", acceptancePreviewCmdEnv, got, acceptancePreviewDefaultCmd)
-	}
-	got, found := envValue(cap.envs[0], acceptancePreviewTeardownCmdEnv)
-	if !found {
-		t.Fatalf("spawn env carries no %s", acceptancePreviewTeardownCmdEnv)
-	}
-	if got != operatorDown {
-		t.Errorf("%s = %q, want the OPERATOR value %q — auto_preview must never overwrite it", acceptancePreviewTeardownCmdEnv, got, operatorDown)
-	}
-	for _, kv := range cap.envs[0] {
-		if kv == acceptancePreviewTeardownCmdEnv+"="+acceptancePreviewDefaultTeardownCmd {
-			t.Errorf("spawn env carries the built-in teardown default %q alongside the operator's value", kv)
-		}
-	}
-	joined := strings.Join(out.Warnings, "\n")
-	if !strings.Contains(joined, operatorDown) || strings.Contains(joined, acceptancePreviewDefaultTeardownCmd) {
-		t.Errorf("warnings = %q, want the operator teardown named and the default absent", joined)
-	}
-}
-
-// TestDispatchStage_AutoPreviewOperatorProvisionGetsNoDefaultTeardown is the
-// provision-source keying pin (#3394): an operator-set
-// FISHHAWK_ACCEPTANCE_PREVIEW_CMD (source "env") with NO teardown set and
-// auto_preview:true gets NO FISHHAWK_ACCEPTANCE_PREVIEW_TEARDOWN_CMD injected —
-// `scripts/dev preview-down` only knows how to take down what `scripts/dev
-// preview` stood up, so pairing it with a foreign provision hook would tear
-// down the wrong thing. Keying the resolver on the raw flag instead of the
-// provision source reddens this.
-func TestDispatchStage_AutoPreviewOperatorProvisionGetsNoDefaultTeardown(t *testing.T) {
-	const operatorCmd = "make preview-target"
-	f, srv := autoPreviewStaleTargetFake(t)
-	r := &runResolver{
-		api: newAPIClient(config{backendURL: srv.URL, apiToken: "tok"}),
-		getenv: func(k string) string {
-			if k == acceptancePreviewCmdEnv {
-				return operatorCmd
-			}
-			return ""
-		},
-	}
-	cap := captureAutoPreviewSpawn(t)
-	t.Setenv(acceptancePreviewCmdEnv, operatorCmd)
-	t.Setenv(acceptancePreviewTeardownCmdEnv, "")
-
-	_, out, err := r.dispatchStage(context.Background(), nil, DispatchStageInput{
-		RunID: f.runID.String(), Workflow: "feature_change", Stage: "acceptance",
-		GitHubRepo: "x/y", WorkingDir: t.TempDir(), PushAndOpenPR: boolPtr(false),
-		RunnerBinary: "/fake/fishhawk-runner",
-		AutoPreview:  true,
-	})
-	if err != nil {
-		t.Fatalf("dispatchStage: %v", err)
-	}
-	if out.NeedsTarget != nil {
-		t.Fatalf("NeedsTarget = %+v, want the proceed branch (operator provision hook)", out.NeedsTarget)
-	}
-	if cap.calls != 1 {
-		t.Fatalf("spawn seam invoked %d times, want exactly 1", cap.calls)
-	}
-	if got, _ := envValue(cap.envs[0], acceptancePreviewCmdEnv); got != operatorCmd {
-		t.Errorf("%s = %q, want the operator value %q", acceptancePreviewCmdEnv, got, operatorCmd)
-	}
-	if got, found := envValue(cap.envs[0], acceptancePreviewTeardownCmdEnv); found && got != "" {
-		t.Errorf("%s = %q injected next to an OPERATOR provision hook; the default teardown must be keyed on the provision SOURCE, not the flag",
-			acceptancePreviewTeardownCmdEnv, got)
 	}
 }
 
@@ -2714,11 +2662,16 @@ func TestDispatchStage_NoAutoPreviewStillParksAtNeedsTarget(t *testing.T) {
 		t.Errorf("spawn seam invoked %d times, want 0 on a needs_target park", cap.calls)
 	}
 	if out.NeedsTarget.PreviewAction == nil {
-		t.Fatal("PreviewAction = nil, want the park to name the concrete bring-up command")
+		t.Fatal("PreviewAction = nil, want the park to name the bring-up step")
 	}
-	want := "scripts/dev preview " + probeExpectedSHA
-	if got := out.NeedsTarget.PreviewAction.Params["command"]; got != want {
-		t.Errorf("preview command = %q, want %q", got, want)
+	if out.NeedsTarget.Code != "" {
+		t.Errorf("Code = %q, want none on a stale park", out.NeedsTarget.Code)
+	}
+	if _, ok := out.NeedsTarget.PreviewAction.Params["command"]; ok {
+		t.Errorf("PreviewAction carries a command param: %v", out.NeedsTarget.PreviewAction.Params)
+	}
+	if got := out.NeedsTarget.PreviewAction.Params["expected_head_sha"]; got != probeExpectedSHA {
+		t.Errorf("preview expected_head_sha = %q, want %q", got, probeExpectedSHA)
 	}
 	if got := out.NeedsTarget.PreviewAction.Params["working_dir"]; got != "/repo" {
 		t.Errorf("preview working_dir = %q, want the dispatch working dir", got)
@@ -3182,7 +3135,7 @@ func TestDispatchStage_Description_HostCapacity(t *testing.T) {
 	for _, want := range []string{
 		"every host-dispatched plan, implement, acceptance and verify pass holds one slot of host:<host>:capacity",
 		"The server governs the capacity (ADR-094 A5): this process's FISHHAWK_HOST_CAPACITY is sent but ignored for admission; the host dispatcher's fresh heartbeat declaration governs, else fishhawkd's --default-host-capacity, else 3",
-		"a dispatcher-declared host_implement_limit caps it, never raising it",
+		"a dispatcher-declared host_implement_limit, else fishhawkd's --default-host-implement-limit, caps it, never raising it",
 		"so do agent review stages and any other agent-executed host-dispatched stage",
 		"ADR-094 D6 (#4242)",
 		"An implement also holds local-implement:<host>",
@@ -3361,5 +3314,51 @@ func TestDispatchStage_Description_DependentChildBase(t *testing.T) {
 	}
 	if strings.Contains(strings.ToLower(desc), "never against main") {
 		t.Errorf("fishhawk_dispatch_stage description overclaims %q (NN1):\n%s", "never against main", desc)
+	}
+}
+
+// dispatchStageToolDescriptionForTest reads the acceptance paragraph of
+// fishhawk_dispatch_stage's tool description from its registration source.
+func dispatchStageToolDescriptionForTest() string {
+	raw, err := os.ReadFile("dispatch_stage.go")
+	if err != nil {
+		return ""
+	}
+	src := string(raw)
+	i := strings.Index(src, "For a local ACCEPTANCE stage")
+	if i < 0 {
+		return ""
+	}
+	rest := src[i:]
+	if j := strings.Index(rest, "\n\n"); j >= 0 {
+		rest = rest[:j]
+	}
+	return rest
+}
+
+// TestDispatchStage_LegacyShadowWarns: a declared provisioner beside a set
+// legacy FISHHAWK_ACCEPTANCE_PREVIEW_CMD warns that the declaration wins,
+// naming the variable and never its value.
+func TestDispatchStage_LegacyShadowWarns(t *testing.T) {
+	t.Setenv("FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_CMD", "x")
+	t.Setenv(acceptancePreviewCmdEnv, "SENTINEL-legacy")
+	f, srv := autoPreviewStaleTargetFake(t)
+	f.acceptanceProvisioner = "sandbox"
+	r := &runResolver{api: newAPIClient(config{backendURL: srv.URL, apiToken: "tok"}), getenv: os.Getenv}
+	captureAutoPreviewSpawn(t)
+	_, out, err := r.dispatchStage(context.Background(), nil, DispatchStageInput{
+		RunID: f.runID.String(), Workflow: "feature_change", Stage: "acceptance",
+		GitHubRepo: "x/y", WorkingDir: t.TempDir(), PushAndOpenPR: boolPtr(false),
+		RunnerBinary: "/fake/fishhawk-runner",
+	})
+	if err != nil {
+		t.Fatalf("dispatchStage: %v", err)
+	}
+	joined := strings.Join(out.Warnings, "\n")
+	if !strings.Contains(joined, "takes precedence over "+acceptancePreviewCmdEnv) {
+		t.Errorf("warnings = %q, want the legacy-shadow note", joined)
+	}
+	if strings.Contains(joined, "SENTINEL") {
+		t.Errorf("warnings carry command text: %q", joined)
 	}
 }

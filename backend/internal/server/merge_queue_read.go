@@ -100,7 +100,9 @@ type mergeQueueEntryView struct {
 	EntryID string `json:"entry_id"`
 	State   string `json:"state"`
 	// Phase is a live entry's progress; omitted while held (the store
-	// clears it on every held row).
+	// clears it on every held row). handleGetMergeQueue replaces a recorded
+	// verifying with the derived pass phase (#5683); the base view the
+	// watch composer reads keeps the recorded value.
 	Phase string `json:"phase,omitempty"`
 	// Position is the 1-based place among the base's held entries; omitted
 	// (0) for the live entry.
@@ -135,6 +137,10 @@ type mergeQueueEntryView struct {
 	// condition D1, ruling R2): present while a claim exists, so a
 	// dispatch_failed claim holding the line is visible. Omitted with none.
 	DispatchClaim *mergeQueueDispatchClaimView `json:"dispatch_claim,omitempty"`
+	// The #5683 head-of-line projections (merge_candidate_pass.go), applied
+	// by handleGetMergeQueue AFTER the base view is built: a live verifying
+	// entry's derived phase and its verify_* fields, and merge_refusal.
+	headOfLineWireFields
 }
 
 // mergeQueueDispatchClaimView is one run's merge_dispatch_claims row.
@@ -264,6 +270,8 @@ type mergeQueueHeadOfLine struct {
 	YieldedAt             *time.Time `json:"yielded_at,omitempty"`
 	NextStep              string     `json:"next_step,omitempty"`
 	ApprovalWaitStartedAt *time.Time `json:"approval_wait_started_at,omitempty"`
+	// The #5683 head-of-line projections, as on mergeQueueEntryView.
+	headOfLineWireFields
 }
 
 // mergeQueueYieldProjection is the ADR-112 R5 yield projection of one entry,
@@ -375,6 +383,7 @@ func (s *Server) handleGetMergeQueue(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := mergeQueueReadResponse{Repo: repo, Bases: make([]mergeQueueBaseView, 0, len(bases))}
+	refusalVisible := headOfLineWireRefusalVisible(IdentityFrom(ctx))
 	for _, b := range bases {
 		view, err := s.mergeQueueBaseViewFor(ctx, b)
 		if err != nil {
@@ -383,6 +392,9 @@ func (s *Server) handleGetMergeQueue(w http.ResponseWriter, r *http.Request) {
 				"read the merge queue failed", map[string]any{"base_ref": b.BaseRef})
 			return
 		}
+		// The #5683 projections run here, never inside mergeQueueBaseViewFor,
+		// so the watch composer keeps the recorded phase.
+		s.headOfLineWireOverlayBase(ctx, &view, refusalVisible)
 		resp.Bases = append(resp.Bases, view)
 	}
 	s.writeJSON(w, r, http.StatusOK, resp)

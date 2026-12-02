@@ -491,21 +491,32 @@ import "sort"
 // #4599 / E89 #4537.
 // E110.50 / #5486 added run_dispatch_hold_set and run_dispatch_hold_cleared,
 // the operator per-run dispatch hold verb's pair (POST
-// /v0/runs/{run_id}/dispatch-hold, server/run_dispatch_hold.go). The latest
-// row of the pair by Sequence decides whether the run (and, through the
-// DecomposedFrom / ParentRunID ancestry walk, its descendants) is held at the
-// host-dispatch marker. Both are INTERNAL, actor = the operator, not
+// /v0/runs/{run_id}/dispatch-hold, server/run_dispatch_hold.go). Since #4762
+// the pair forms EPISODES: a cleared row stamped clears_set_sequence ends
+// exactly the set row it observed (a legacy cleared row with no stamp ends
+// any older set, latest-wins), and the active episode decides whether the run
+// (and, through the DecomposedFrom / ParentRunID ancestry walk, its
+// descendants) is held at the host-dispatch marker. Both are INTERNAL, not
 // issue-comment surfaces (no Notifier method, no activityCategories entry).
-// Both are INTENDED run-bound READABLE: the payload is same-run only (the
-// action, the operator's reason and the actor subject; no other run's id),
-// so withholdScopeOverlapFromRunBound carries no deny-list entry for them.
-// The one cross-run projection is GET /v0/runs/{id}'s dispatch_hold, which
-// can be an ANCESTOR's hold (inherited true, held_run_id the ancestor): for
-// a run-bound mcp:run: caller handleGetRun empties that inherited block's
-// reason and held_by, so no other run's operator text or actor reaches it.
-// This comment is an INTERIM registration under ADR-106's existing
-// audit-category mechanism, not ADR-106 registry option B; both take the
-// mandatory run-bound flag when #4599 / E89 #4537 lands.
+// run_dispatch_hold_set is WITHHELD from run-bound (mcp:run:) readers as a
+// WHOLE category, whatever its payload (ADR-106 per-category readability, no
+// category split): a set row may carry the until_merged list, other runs'
+// ids and PR numbers. run_dispatch_hold_cleared stays run-bound READABLE: its
+// payload is the action, a reason, the actor and clears_set_sequence, never a
+// target id; its actor is the operator, or system:dispatch-hold for an
+// until_merged auto-release (reason until_merged_satisfied).
+// run_dispatch_hold_until_merged_unsatisfiable (#4762) is the guarded, one
+// per (set_sequence, target) notice that an until_merged target can no longer
+// merge: an INTERNAL page-class marker (issuecomment/ping.go projects it),
+// system actor system:dispatch-hold, WITHHELD from run-bound readers (its
+// payload names the target run and PR). The one cross-run projection is GET
+// /v0/runs/{id}'s dispatch_hold, which can be an ANCESTOR's hold (inherited
+// true, held_run_id the ancestor): for a run-bound mcp:run: caller
+// handleGetRun empties that inherited block's reason and held_by, so no other
+// run's operator text or actor reaches it. This comment is an INTERIM
+// registration under ADR-106's existing audit-category mechanism, not ADR-106
+// registry option B; all three take the mandatory run-bound flag when #4599 /
+// E89 #4537 lands.
 // #5497 added the two stall-watch pages, stage-scoped system rows
 // (actor subject system:stall-watch) that server/stall_watch.go appends when a
 // failed stage (stage_failed_awaiting_operator) or a dispatchable decomposition
@@ -729,6 +740,8 @@ var KnownCategories = map[string]struct{}{
 	"merge_candidate_queue_reanchored":        {}, // E83.85 / #4200 (ADR-092 D2): an active queue entry moved to a new anchored head in place, keeping its place (server/merge_candidate_queue.go) — INTERNAL, not an issue-comment surface
 	"merge_candidate_queue_settled":           {}, // E83.85 / #4200 (ADR-092 D4): a queue entry left the line as merged, ejected or dropped, naming the reason (server/merge_candidate_queue.go) — INTERNAL, not an issue-comment surface
 	"merge_queue_entered":                     {}, // E87.4 / #4295 (ADR-093 D2): an operator merge_run recorded merge intent and enqueued an eligible run, carrying the verdict prose for slice 2's merge-on-pass; appended BEFORE the queue write (server/merge_run.go) — INTERNAL, not an issue-comment surface
+	"merge_base_occupancy_overdue":            {}, // ADR-152 D2 / #4832: stall-watch page for a merge-base occupancy past the ADR-112 approval wait, on the occupying run's own chain, closed fields only (server/stall_watch_merge_base.go) — run-bound readable; pings-only page-class marker
+	"merge_base_occupancy_ended":              {}, // ADR-152 D2 / #4832: a PAGED merge-base occupancy ended, appended in the delete's transaction; resolves the overdue page (server/stall_watch_merge_base.go) — run-bound readable; INTERNAL, not an issue-comment surface
 	"merge_dispatch_settled":                  {}, // E87.5 / #4296 (ADR-093 D1, first-officer ruling R1): what became of a run's merge-dispatch claim after a failed forge dispatch (released, dispatch_failed) or on reconciliation (reconciled_merged), naming path, head and reason (server/merge_queue_merge.go) — INTERNAL, not an issue-comment surface
 	"merge_queue_advanced":                    {}, // E87.5 / #4296 (ADR-093 D3): a merge-intent queue entry's admission auto-advanced its branch, naming prior/new head, merge commit, clean and admission epoch (server/merge_candidate_queue.go) — INTERNAL, not an issue-comment surface
 	"merge_queue_authorized":                  {}, // E89.22 / #4619 (ADR-112 R4): the forge-approval fold's evidence row — qualifying approvals (review id, commit, actor, resolved permission), predicate snapshot, policy version, basis and path — appended in-lock BEFORE any merge verdict row or dispatch claim (server/forge_approval.go) — INTERNAL, not an issue-comment surface
@@ -857,8 +870,8 @@ var KnownCategories = map[string]struct{}{
 	"run_branches_swept":                      {},
 	"run_budget_exceeded":                     {},
 	"run_completed":                           {},
-	"run_dispatch_hold_cleared":               {}, // E110.50 / #5486: the operator cleared the run's dispatch hold (server/run_dispatch_hold.go) — INTERNAL, same-run payload, run-bound-readable (interim ADR-106)
-	"run_dispatch_hold_set":                   {}, // E110.50 / #5486: the operator held new host dispatches of the run and its descendants (server/run_dispatch_hold.go) — INTERNAL, same-run payload, run-bound-readable (interim ADR-106)
+	"run_dispatch_hold_cleared":               {}, // E110.50 / #5486: the operator (or system:dispatch-hold on an until_merged release, #4762) ended the run's dispatch-hold episode named by clears_set_sequence (server/run_dispatch_hold.go) — INTERNAL, no target ids, run-bound-readable (interim ADR-106)
+	"run_dispatch_hold_set":                   {}, // E110.50 / #5486: the operator held new host dispatches of the run and its descendants, optionally until named runs or PRs merge (#4762; server/run_dispatch_hold.go) — INTERNAL, WITHHELD from run-bound readers as a whole category (interim ADR-106)
 	"run_dispatched":                          {},
 	"run_merge_ci_observed":                   {}, // E82.2 / #3779: merge-commit CI conclusion fixed at maturity
 	"run_merge_reverted":                      {}, // E82.2 / #3779: a forge-confirmed revert of the run's merge
@@ -964,6 +977,12 @@ var KnownCategories = map[string]struct{}{
 	"merge_candidate_verdict_transfer_refused": {},
 	"merge_candidate_verdict_transfer_shadow":  {},
 	"merge_candidate_verdict_transferred":      {},
+
+	// #4762: an until_merged target of the active hold episode can no longer
+	// merge, one per (set_sequence, target)
+	// (server/run_dispatch_hold_until_merged.go) — INTERNAL page-class marker,
+	// system actor, WITHHELD from run-bound readers (interim ADR-106).
+	"run_dispatch_hold_until_merged_unsatisfiable": {},
 }
 
 // knownCategoryList is the sorted slice form of KnownCategories, computed

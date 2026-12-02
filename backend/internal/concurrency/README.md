@@ -3,7 +3,10 @@
 Slot store for local stage concurrency groups (#3964 / ADR-087 #3968). The
 host-dispatch spawn marker asks `Admit` for a slot before it moves a
 host-dispatched stage to `dispatched`. Read surfaces call `StatusForStages`.
-An operator moves one queued waiter to the front with `Promote` (#4191).
+An operator moves one queued waiter to the front with `Promote` (#4191); the
+server's head-of-line admission places a live merge-queue head's verify pass
+behind every promoted waiter with the second placement mode (ADR-094 A7,
+§ "Placement modes").
 Table: `stage_concurrency_slots` (migration 0097; `order_key` added by 0102;
 one row per (stage, group) since 0118, § "Migration 0118: deploy and rollback
 order"). A stage is admitted into a SET of groups, all or nothing (ADR-094
@@ -41,7 +44,11 @@ The SQL is hand-written pgx, with no sqlc (same precedent as
     `Holders` lists the live holders and is never nil, so an empty list
     renders `[]`. `NewlyQueued` is true once per queue episode (when the set
     is inserted or restarted). `Contended` means a group lock was busy, so
-    this call queued without deciding.
+    this call queued without deciding. `RestartReason`
+    (`RestartReasonStale`, `"stale_restart"`), `PreviousEnqueuedAt` and
+    `RefreshGap` are set together, and only when the set restarted at the tail
+    because a queued row was stale past `QueueTTL` (#5725, step 4); they are
+    zero/nil on every other queued verdict and on every admitted verdict.
   - **Groups**: `Admission.Groups` lists every group of the set in canonical
     key order as `{Key, Scope, Limit, Position, Holders}`. The top-level
     `Position` and `Holders` describe the BINDING group (§ "Group sets and
@@ -106,6 +113,25 @@ The SQL is hand-written pgx, with no sqlc (same precedent as
    promotion lasts for its queue episode only. The keep arm leaves
    `order_key` untouched, and the upsert returns the set's effective key,
    which step 5 counts ahead from.
+
+   **Stale-restart forfeit (#5725).** The restart decision's row read takes
+   ONE `clock_timestamp()` in a MATERIALIZED CTE and uses it for both the
+   staleness test and the refresh gap. When any `queued` row was stale past
+   `QueueTTL`, the verdict reports the forfeit: `PreviousEnqueuedAt` = the
+   min `enqueued_at` of the stage's queued rows and `RefreshGap` = that clock
+   minus the newest `last_seen_at` of the stale rows (so at least
+   `QueueTTL`). A no-rows insert, a `held` previous episode's restart, or a
+   set change with no stale row restarts with no forfeit; a set change that
+   also had a stale row reports it. Shared episode state means a stage's rows
+   never mix `held` and stale-`queued`. Ordering is unchanged: the forfeit is
+   reported, never repaired. The server surfaces it as the
+   `stage_concurrency_queued` row's `restart_reason: stale_restart`
+   (`backend/internal/server/docs/dispatch.md`). Tests:
+   `TestAdmit_StaleRestartRecordsForfeit`,
+   `TestAdmit_StaleWaiterRestartsAtTailOnLockMiss` (lock-miss path),
+   `TestAdmit_FreshEnqueueRecordsNoForfeit`,
+   `TestAdmit_HeldPreviousEpisodeRestartRecordsNoForfeit`,
+   `TestAdmit_StaleRestartRecordsForfeitMultiGroup`.
 5. Read each group's holders and queued-ahead counts (`aheadSQL`:
    `round_ahead`, `all_ahead`, and `multi_round_ahead`, the `round_ahead`
    rows whose stage has more than one slot row).
@@ -376,13 +402,18 @@ checkout `.env` `FISHHAWK_HOST_CAPACITY` is the one place to set it:
 `FISHHAWKD_DEFAULT_HOST_CAPACITY`, and `fishhawk-mcp-shim` sources it into a
 session's stdio `fishhawk-mcp` when the registration's env lacks it (#5592,
 `backend/cmd/fishhawk-mcp-shim/README.md`), so the request value matches and
-no warning appears. A fresh declared
-`host_implement_limit` caps `local-implement:<host>` at min(spec value,
-declared) and never raises it. Nothing is stored here beyond each row's
+no warning appears. The host value for
+`local-implement:<host>` is a fresh declared `host_implement_limit`, else
+fishhawkd's `--default-host-implement-limit` /
+`FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT` (ADR-154 D2, #5744), else none; the
+group is capped at min(spec value, host value) and never raised. The value is
+read current at every marker request, a queued waiter's re-POST included.
+Nothing is stored here beyond each row's
 `slot_limit`. As for every group, the admitting stage's limit governs its own
 decision (ADR-087), so a holder admitted under an earlier value keeps holding
 when the value changes. A heartbeat read error falls through to rung (b) and
-drops a declared implement ceiling while the read fails. The declaration is
+drops a declared implement ceiling while the read fails: the implement host
+value then falls to fishhawkd's implement default, else the spec value. The declaration is
 client-supplied by a `host-dispatcher/<label>` token, for its own label and
 account only, and the host label is client-supplied (ADR-094 Q1): both are
 advisory against a hostile caller, not a security boundary.
@@ -393,12 +424,13 @@ bare shorthand `{limit: N}` raises it, so that form is the only way to run N
 implements on a host. The named shorthand `{group: X, limit: N}` holds
 `spec:<owner/repo>:X` at N and `local-implement:<host>` at `DefaultLimit` 1,
 and no spec form raises the implement limit while naming a group: there is no
-in-spec remedy. A fresh `host_implement_limit` is a ceiling, min(spec value,
-declared), never a raise (ADR-094 A5 item 5), so a stage that names a group
-still cannot run N implements. N is also bounded by the host's governing
-capacity on `host:<host>:capacity` (rungs (a) to (c) above: a fresh
-declaration, else fishhawkd's default, else 3) and by any fresh
-`host_implement_limit` ceiling; for example, `{limit: 5}` on a default host
+in-spec remedy. The host value (a fresh `host_implement_limit`, else
+fishhawkd's `--default-host-implement-limit`) is a ceiling, min(spec value,
+host value), never a raise (ADR-094 A5 item 5, ADR-154 D2), so a stage that
+names a group still cannot run N implements. N is also bounded by the host's
+governing capacity on `host:<host>:capacity` (rungs (a) to (c) above: a fresh
+declaration, else fishhawkd's default, else 3) and by that implement host
+value; for example, `{limit: 5}` on a default host
 runs at most 3. The Captain left the gap open and documented (2026-11-27,
 option (c), #5623).
 
@@ -583,7 +615,8 @@ promotion therefore means "move to the front for the next admission", and it
 ends with the waiter's current episode
 (`TestPromote_EpisodeRestartClearsPromotion`).
 
-**Two promotions: the newest wins.** `Promote` sets `order_key` to the minimum
+**Two promotions: the newest wins** (the default placement mode; § "Placement
+modes" for `PlaceBehindPromoted`). `Promote` sets `order_key` to the minimum
 effective key over every OTHER fresh waiter minus 1 ms, so promoting C and then
 B orders the queue B, C, A (`TestPromote_NewestPromotionWins`). `timestamptz`
 has microsecond resolution, so the promoted key is strictly first.
@@ -602,13 +635,15 @@ expedited-hotfix auto-promote.
 
 ## Promote
 
-`Promote(ctx, PromoteRequest{StageID, Record}) (Promotion, error)` moves one
-queued waiter ahead of every other fresh waiter in EVERY group of its set, in
+`Promote(ctx, PromoteRequest{StageID, Record, Placement}) (Promotion, error)`
+moves one queued waiter (in the default placement mode, § "Placement modes")
+ahead of every other fresh waiter in EVERY group of its set, in
 its account.
 `Record` is REQUIRED: a nil `Record` or a nil `StageID` is refused with
 `ErrInvalidRequest` before any SQL runs. `Record` runs inside the promotion
 transaction after the order key is written and before COMMIT, and only when
-the order changed. A non-nil error rolls the whole promotion back. The server
+the order changed (or, in `PlaceBehindPromoted`, when a key was written in
+place, § "Placement modes"). A non-nil error rolls the whole promotion back. The server
 appends the `stage_concurrency_promoted` audit row through it, so a promotion
 never commits unaudited (`TestPromote_RecordErrorRollsBack` reads the
 committed `order_key` back as NULL).
@@ -617,7 +652,8 @@ committed `order_key` back as NULL).
 NewPosition, Holders, Groups}`. `Groups` lists every group of the set in
 canonical key order as `{Key, Limit, OldPosition, NewPosition, Holders}`; the
 top-level fields describe the binding group, chosen by the OLD positions (§
-"Group sets and scoped keys"). `Holders` is never nil. A stage already first
+"Group sets and scoped keys"). `Holders` is never nil. In the default
+placement mode, a stage already first
 in every group answers `Changed=false` with positions 1/1, writes nothing and
 does not call `Record`; so does a stage whose last competitor ahead vanished
 between the position read and the write (step 6).
@@ -691,6 +727,51 @@ Step by step (one transaction, one pooled connection):
 8. `Record(ctx, tx, promotion)`; an error rolls back.
 
 Every time comparison uses `clock_timestamp()`.
+
+### Placement modes
+
+`PromoteRequest.Placement` selects the keying (`promote_placement.go`):
+
+- `PlaceAheadOfAll`, the zero value: steps 5 to 8 above. The operator verb and
+  the campaign-hotfix auto-promote use it, and it is byte-for-byte the
+  pre-A7 behaviour (`promote_test.go` and `promote_multigroup_test.go`).
+- `PlaceBehindPromoted` (ADR-094 A7, #5683): behind every fresh waiter carrying
+  a promotion and ahead of every fresh unpromoted waiter, in every group of
+  the set. After step 5, and BEFORE the already-first short-circuit, the
+  store branches to `promoteBehindPromotedTx`:
+  1. A row of the stage already carrying an `order_key` (any mode, this
+     episode) answers `ErrAlreadyPromoted`: nothing written, `Record` not
+     called. At most one such promotion per episode, and an operator's
+     promote is never re-keyed (`TestPromote_HeadOfLineAdmitAlreadyPromotedNoop`).
+     It also keeps a later operator promote winning in the other order: a
+     pass keyed first and then overtaken by a default-mode promote is not
+     re-keyed behind the newest promotion
+     (`TestPromote_HeadOfLineAdmitLaterOperatorPromoteWins`).
+  2. One guarded statement (`promoteBehindPromotedSQL`) reads, over the
+     `aheadSQL` freshness predicate on any group of the set, `lo` = the
+     latest `order_key` among the OTHER promoted waiters and `hi` = the
+     earliest `enqueued_at` among the OTHER unpromoted waiters. The key is
+     `lo + 1 µs` when `lo` exists, else `COALESCE(hi, own enqueued_at) - 1 ms`.
+     It is written to every row of the stage only when `lo < key < hi` (a
+     NULL bound passes); otherwise the answer is `ErrNoPlacement`, with
+     nothing written (`TestPromote_HeadOfLineAdmitNoRepresentableKey`).
+  3. **In-place keying.** The key is written EVEN WHEN no position changes,
+     and the answer is `Changed=true` with `OldPosition == NewPosition`, so
+     `Record` runs and the stage carries a promotion: a later
+     `PlaceBehindPromoted` pass for another base lands behind it, not ahead
+     (`TestPromote_HeadOfLineAdmitInPlaceKeyed`,
+     `TestPromote_HeadOfLineAdmitInPlaceBehindPromoted`,
+     `TestPromote_HeadOfLineAdmitSecondPassBehindFirst`).
+  4. The new positions are read back and `Record` runs inside the same
+     transaction, as in steps 7 and 8. `enqueued_at`, `last_seen_at`, the
+     episode-restart clearing of `order_key` and the stale-restart path are
+     unchanged, so the promotion still ends with the queue episode.
+
+  `TestPromote_HeadOfLineAdmitBehindOperatorPromoted` (behind a default-mode
+  promote, ahead of an older unpromoted waiter),
+  `TestPromote_HeadOfLineAdmitFirstWhenNonePromoted` and
+  `TestPromote_HeadOfLineAdmitMultiGroupSet` cover the placement across one-
+  and two-group sets.
 
 "Never more than `Limit` holders" is enforced by `Admit`'s try-lock and the
 derived holders, not by `Promote`, which never admits anything.

@@ -194,8 +194,11 @@ type hostDispatchResponse struct {
 // Operator per-run dispatch hold (E110.50 / #5486): a stage of ANY type in
 // either admissible arm whose run, or any DecomposedFrom / ParentRunID
 // ancestor within maxCampaignAncestorDepth hops, carries an active operator
-// dispatch hold (the latest run_dispatch_hold_set row newer than the latest
-// run_dispatch_hold_cleared one) returns a plain 409 run_dispatch_held, right
+// dispatch hold (an active episode: the latest run_dispatch_hold_set row not
+// ended by a run_dispatch_hold_cleared row stamped for it, or by a newer
+// legacy unstamped one; an until_merged hold whose targets all merged is
+// released by the marker's own write-capable read first, #4762) returns a
+// plain 409 run_dispatch_held, right
 // after the state switch and BEFORE the fan-in verify hold, the superseded
 // pass, the host memory hold, the campaign dispatch hold and the CAS / slot
 // admission, so it commits nothing and takes no queue row; an MCP slot waiter
@@ -706,7 +709,8 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 	// (ADR-094 A5, resolveHostLimits). The same resolved limits size every
 	// other host-scoped group of the set (local-verify:<host>,
 	// host:<host>:preview-target, ...; ADR-094 A6, applyHostGroupLimits). A
-	// fresh declared host_implement_limit caps local-implement:<host>
+	// fresh declared host_implement_limit, else fishhawkd's
+	// --default-host-implement-limit (ADR-154 D2), caps local-implement:<host>
 	// (applyHostImplementCeiling), and a request capacity that differs from
 	// the governing one is answered with capacity_warning on the 200 and on
 	// the queued 409.
@@ -718,7 +722,7 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 		capWarning = capacityWarning(body.capacity, limits)
 		var rerr error
 		groups, rerr = s.resolveStageConcurrency(r.Context(), runRow, stage, host, limits)
-		groups = applyHostImplementCeiling(groups, host, limits.implementLimit)
+		groups = applyHostImplementCeiling(groups, host, limits.implementCeiling())
 		grouped = true
 		if rerr != nil {
 			// Unreachable for a validated spec (ADR-094 A1 keys admit no ':'

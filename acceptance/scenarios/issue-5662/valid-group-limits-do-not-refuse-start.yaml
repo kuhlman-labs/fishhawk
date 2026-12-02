@@ -1,0 +1,14 @@
+id: scenario:issue-5662/valid-group-limits-do-not-refuse-start
+statement: 'With FISHHAWK_HOST_GROUP_LIMITS=verify=2 (and the same flags), `fishhawk-mcp host-dispatch` does not refuse at start-up on the variable: stderr carries no invalid-host-group-limits line.'
+verify_hint: 'CLI surface: run host-dispatch with FISHHAWK_HOST_GROUP_LIMITS=verify=2 under a short timeout (or against an unreachable backend) and observe that stderr never contains ''invalid host group limits'' or a FISHHAWK_HOST_GROUP_LIMITS refusal, and that the state dir is created.'
+steps: With fishhawk-mcp built from the sanctioned checkout, ran env -i PATH=/usr/bin:/bin HOME=$HOME FISHHAWK_HOST_GROUP_LIMITS=verify=2 FISHHAWK_BACKEND_URL=http://127.0.0.1:1 FISHHAWK_API_TOKEN=dummy timeout 4 fishhawk-mcp host-dispatch --allowed-roots /tmp --state-dir /tmp/fh5662/c1/s24 --runner-binary /bin/true --interval 1s. Repeated with FISHHAWK_HOST_GROUP_LIMITS=' verify=2 , preview-target=1 ' (whitespace around the entries) and with 'bad_name=2'.
+assertions:
+    expected: no refusal on the variable, no invalid-host-group-limits stderr line, state dir created
+    observed_at_record: All three ran until timeout killed them (rc 124), and the state dir was created. Stderr held only the heartbeat publish failure (unreachable backend) and 'markers held until the host declaration is acknowledged (declaration_unacknowledged)'. There was no 'invalid host group limits' line.
+    repro_handle: env -i PATH=/usr/bin:/bin HOME=$HOME FISHHAWK_HOST_GROUP_LIMITS=verify=2 FISHHAWK_BACKEND_URL=http://127.0.0.1:1 FISHHAWK_API_TOKEN=dummy timeout 4 fishhawk-mcp host-dispatch --allowed-roots /tmp --state-dir $(mktemp -u) --runner-binary /bin/true --interval 1s
+origin:
+    issue: 5662
+    pr: 5854
+    run_id: 7aafff3c-60ca-48e0-97f7-bef491eee200
+    head_sha: ec41ec8b2f3da236d7b0878a37e16f242e90f6ee
+    recorded_at: 2026-12-01T03:41:39Z

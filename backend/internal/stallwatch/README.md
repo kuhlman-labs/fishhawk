@@ -2,18 +2,21 @@
 
 The page-only stall watch (#5497). A fishhawkd ticker that pages the operator
 when a failed stage, or a dispatchable decomposition child, has seen no
-operator or driver act for `--stall-watch-threshold` (default 30m).
+operator or driver act for `--stall-watch-threshold` (default 30m), or when a
+merge dispatch has occupied its base past the ADR-112 merge-queue approval
+wait (condition 3, ADR-152 D2, #4832).
 
-This package only schedules. The two scanners are
-`Server.ScanFailedStageStalls` (`backend/internal/server/stall_watch.go`) and
-`Server.ScanUndispatchedChildStalls` (`stall_watch_children.go`). fishhawkd
+This package only schedules. The three scanners are
+`Server.ScanFailedStageStalls` (`backend/internal/server/stall_watch.go`),
+`Server.ScanUndispatchedChildStalls` (`stall_watch_children.go`) and
+`Server.ScanMergeBaseOverdue` (`stall_watch_merge_base.go`). fishhawkd
 adapts them to `stallwatch.Scanner`, because this package does not import
 `server`. The page channel is the #5308 pings-only page class:
 `issuecomment.pageClassEvents` projects each row and `notifyPageClass` fires it
 at once.
 
-**The watch only pages.** It never retries, revives, resumes or dispatches
-anything. It holds no token identity, writes no `stage_retried` or
+**The watch only pages.** It never retries, revives, resumes, merges or
+dispatches anything, and never ends an occupancy. It holds no token identity, writes no `stage_retried` or
 `run_auto_driven` row, and evaluates no delegation or campaign override. The
 delegated auto-retry #5497 asked for is out of scope pending an operator
 decision.
@@ -30,9 +33,9 @@ decision.
 With the watch enabled, a non-positive threshold or interval, or a lookback
 shorter than the threshold, refuses to boot (`Ticker.Validate`). With
 `RunRepo` or `AuditRepo` unwired, fishhawkd warns and starts no ticker. The
-ticker ticks immediately and then every interval. Each tick runs both scanners,
-each under its own `recover`, and an error or panic in one WARN-logs without
-stopping the other. `scripts/dev` passes `--enable-stall-watch`, and
+ticker ticks immediately and then every interval. Each tick runs the three
+scanners, each under its own `recover`, and an error or panic in one WARN-logs
+without stopping the others. `Ticker.Validate` refuses a nil scanner. `scripts/dev` passes `--enable-stall-watch`, and
 `FISHHAWK_DEV_STALL_WATCH=0` drops it.
 
 ## Condition 1: failed stage (`stage_failed_awaiting_operator`)
@@ -110,6 +113,55 @@ non-terminal and its implement stage either has left `pending` /
 but queued for a slot with a live waiter (the way `fishhawk_run_children`
 counts it). An undispatched sibling with no live waiter does not count, so
 children that are all stuck still page.
+
+## Condition 3: merge-base occupancy overdue (`merge_base_occupancy_overdue`)
+
+ADR-152 D2: "an occupancy past its bound pages the operator". The page needs
+`--enable-stall-watch`, which is off by default in fishhawkd (on in
+`scripts/dev`); with the watch off, an overdue occupancy pages nobody and the
+base stays blocked until an ending observes the pull request.
+
+- **Bound.** `Server.mergeQueueApprovalWait()` (ADR-112's approval wait,
+  `--merge-queue-approval-wait`), NOT `--stall-watch-threshold`. Age is read on
+  the database clock (`mergequeue.OccupanciesOlderThan`).
+- **Append.** On the OCCUPYING run's chain, inside
+  `mergequeue.WithStandingOccupancy`: the row lands only while that exact
+  occupancy (`occupied_since`) stands, in the base-locked transaction the
+  single ender also takes. Deduped per (run, `occupied_since`); a landed row
+  fires `notifyPageClass`.
+- **Closed fields.** `path`, `claim_state` (`dispatched` | `dispatch_failed` |
+  `none`), `uncertain`, `failure_class` (a closed mapping of the stored cause:
+  `unstable_status`, `not_merge_ready`, `not_mergeable`, `merge_conflict`,
+  `unprocessable`, `validation_envelope`, `forbidden`, `transport`,
+  `canceled`, `head_mismatch_uncertain`, `orphaned_by_restart`, `none`,
+  `unknown`), `remedy`, `age_seconds`, `bound_seconds`, `occupied_since`,
+  `repo`, `base_ref`, `pr_url`. Never the stored forge text.
+- **Remedy** (claim_state and path): inline `dispatched` →
+  `await_crash_sweep` (the crash-left sweep marks a lost inline dispatch
+  `dispatch_failed`; or merge or close the PR); queue or delegated
+  `dispatched`, an orphan with no active entry included → `reconcile_merge`
+  (never "wait for the sweep", which judges only inline claims);
+  `dispatch_failed` → `rearm_and_reinvoke` (re-arm per the mergequeue README §
+  Merge-dispatch ledger and re-invoke `fishhawk_merge_run`, or merge or close
+  the PR); `none` → `merge_or_close`.
+- **Resolution.** The single occupancy ender passes
+  `Server.recordMergeBaseOccupancyEndedTx` as its record callback: in the
+  delete's transaction it appends `merge_base_occupancy_ended {reason, source,
+  occupied_since}` only when the chain holds an overdue row for that instant,
+  so an unpaged ending adds no row and "a later ended row" and "the occupancy
+  no longer exists" are one fact. `issuecomment` resolves the page on a later
+  ended row naming the same `occupied_since`. The run's own state (cancelled,
+  succeeded) does not resolve it.
+- **Fail closed.** A list error fails the scan and pages nothing; an
+  occupying-run read, dedupe read or append error skips that occupancy; an
+  ended-row record error rolls the delete back, so the occupancy keeps
+  standing. No merge queue, or one without the occupancy capability, pages
+  nothing.
+
+Tests: `server/stall_watch_merge_base_test.go` (`TestBaseOwnScanOverdue_*`,
+`TestBaseOwnOverdue_PageLifecycleE2E`), `issuecomment/ping_test.go`
+(`TestPageEventResolved_MergeBaseOccupancy`,
+`TestPingRender_MergeBaseOverdueClosedFields`).
 
 ## Episode identity and resolution
 

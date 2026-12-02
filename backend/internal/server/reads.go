@@ -89,6 +89,19 @@ type stageResponse struct {
 	// N means N agent reviewers are declared. Populated only by the two
 	// observability read handlers (handleGetStage, handleListRunStages).
 	ReviewAgentsConfigured *int `json:"review_agents_configured,omitempty"`
+	// AcceptanceProvisioner is the acceptance stage's declared
+	// target.provisioner (ADR-086 decision 4 / #3796): the NAME of the
+	// operator-registered provisioner the runner host resolves, or `none`
+	// for an externally managed target. It never carries command text.
+	// Absent (omitempty) on a non-acceptance stage, a run without a
+	// workflow_spec, an unparseable spec, an unknown workflow id, an
+	// acceptance stage that declares no target, and every action endpoint.
+	// Resolved by acceptanceProvisionerFromSpec from the workflow's FIRST
+	// acceptance stage, the same match resolveAcceptanceStageSpec uses (the
+	// validators reject acceptance stages that declare different targets).
+	// Populated only by the two observability read handlers (handleGetStage,
+	// handleListRunStages).
+	AcceptanceProvisioner string `json:"acceptance_provisioner,omitempty"`
 
 	// Progress is the runner's mid-execution stage_progress heartbeat projected
 	// onto the stage row (#2541): last_event / turns_this_attempt /
@@ -256,6 +269,49 @@ func stageReviewAgentsConfigured(runRow *run.Run, st *run.Stage) *int {
 	return nil
 }
 
+// acceptanceProvisionerFromSpec resolves the declared acceptance
+// target.provisioner (ADR-086 decision 4 / #3796) from the run's pinned
+// workflow spec: the first acceptance-type stage of the run's workflow — the
+// same match resolveAcceptanceStageSpec and the egress target hosts use — and
+// its Target.Provisioner. It returns "" for a nil run, an absent or
+// unparseable spec, an unknown workflow id, a workflow without an acceptance
+// stage, or an acceptance stage that declares no target. The result is a NAME
+// or `none`, never command text. Pure: no audit or store read; shared by the
+// stage read and both prompt handlers.
+func acceptanceProvisionerFromSpec(runRow *run.Run) string {
+	if runRow == nil || runRow.WorkflowSpec == nil {
+		return ""
+	}
+	parsed, err := spec.ParseBytes(runRow.WorkflowSpec)
+	if err != nil {
+		return ""
+	}
+	wf, ok := parsed.Workflows[runRow.WorkflowID]
+	if !ok {
+		return ""
+	}
+	for _, ss := range wf.Stages {
+		if ss.Type != spec.StageTypeAcceptance {
+			continue
+		}
+		if ss.Target == nil {
+			return ""
+		}
+		return ss.Target.Provisioner
+	}
+	return ""
+}
+
+// stageAcceptanceProvisioner is the stage read's acceptance_provisioner
+// field: "" unless st is an acceptance stage, otherwise
+// acceptanceProvisionerFromSpec.
+func stageAcceptanceProvisioner(runRow *run.Run, st *run.Stage) string {
+	if st == nil || st.Type != run.StageTypeAcceptance {
+		return ""
+	}
+	return acceptanceProvisionerFromSpec(runRow)
+}
+
 // handleListRunStages implements GET /v0/runs/{run_id}/stages.
 // Returns stages ordered by sequence ascending; no pagination.
 // MVP_SPEC §4.2 caps stages-per-workflow at a small N, so flat
@@ -320,6 +376,7 @@ func (s *Server) handleListRunStages(w http.ResponseWriter, r *http.Request) {
 			resp.AgentTimeoutSeconds = s.resolveAgentTimeout(r.Context(), runRow, st.Type)
 		}
 		resp.ReviewAgentsConfigured = stageReviewAgentsConfigured(runRow, st)
+		resp.AcceptanceProvisioner = stageAcceptanceProvisioner(runRow, st)
 		if p, ok := progressByStage[st.ID]; ok {
 			resp.Progress = toStageProgress(&p)
 		}
@@ -364,6 +421,7 @@ func (s *Server) handleGetStage(w http.ResponseWriter, r *http.Request) {
 		resp.AgentTimeoutSeconds = s.resolveAgentTimeout(r.Context(), runRow, got.Type)
 	}
 	resp.ReviewAgentsConfigured = stageReviewAgentsConfigured(runRow, got)
+	resp.AcceptanceProvisioner = stageAcceptanceProvisioner(runRow, got)
 	if got.Type == run.StageTypeReview && got.ExecutorKind == run.ExecutorHuman {
 		resp.ReviewGateAdmission = reviewGateAdmissionForRun(got, runRow).String()
 	}
@@ -674,6 +732,7 @@ func (s *Server) handleListRunAudit(w http.ResponseWriter, r *http.Request) {
 	if !chain {
 		entries = withholdDelegationShadow(entries, category)
 		entries = withholdScopeOverlapFromRunBound(entries, IdentityFrom(r.Context()).Subject)
+		entries = withholdDispatchHoldDetailFromRunBound(entries, IdentityFrom(r.Context()).Subject)
 	}
 
 	page, nextCursor := pageOffset(entries, offset, limit)
@@ -757,6 +816,9 @@ func (s *Server) handleListGlobalAudit(w http.ResponseWriter, r *http.Request) {
 	// overrides (E83.61 / #4119): withheld from a run-bound subject,
 	// category-named read included, before pagination.
 	entries = withholdScopeOverlapFromRunBound(entries, IdentityFrom(r.Context()).Subject)
+	// Run dispatch hold set rows and until_merged notices (#4762): withheld
+	// from a run-bound subject only, category-named read included.
+	entries = withholdDispatchHoldDetailFromRunBound(entries, IdentityFrom(r.Context()).Subject)
 
 	page, nextCursor := pageOffset(entries, offset, limit)
 
@@ -895,6 +957,42 @@ func withholdScopeOverlapFromRunBound(entries []*audit.Entry, subject string) []
 			e.Category == CategoryScopeAmendmentRefused || e.Category == CategoryRunBudgetOverrideBound || e.Category == CategoryMergeQueueOverlapRefused ||
 			e.Category == CategoryAcceptanceScenariosNotPushed ||
 			e.Category == "watch_action_refused" || e.Category == "watch_seat_attached" || e.Category == "watch_seat_retired") {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// withholdDispatchHoldDetailFromRunBound drops `run_dispatch_hold_set` and
+// `run_dispatch_hold_until_merged_unsatisfiable` entries (#4762) when subject
+// is a run-bound agent token (the isRunBoundSubject prefix match). A set row
+// may carry the resolved until_merged list, which names other runs' ids and
+// PR numbers, and a notice names its target run; per ADR-106 per-category
+// readability the WHOLE category is withheld, whatever the payload, and no
+// payload is decoded, so a malformed row cannot leak (fail closed).
+// `run_dispatch_hold_cleared` stays readable: its payload carries only the
+// action, a reason, the actor and clears_set_sequence, never a target id. The
+// run's own hold state stays readable through GET /v0/runs/{id}, whose
+// until_merged detail is redacted for the same subject (runs.go).
+//
+// A watch seat (`watch/<repository>`) is deliberately NOT withheld here,
+// unlike withholdScopeOverlapFromRunBound: the seat reads its own holds. It
+// is guarded by TestAuditReads_RunBoundWithholdsHoldSetAndNotice. A rollback
+// of #4762 KEEPS this filter and the category registrations
+// (audit/categories.go): set rows written with until_merged, and notices,
+// outlive the revert and name other runs. A revert that drops it must re-add
+// it by hand.
+//
+// It returns a NEW slice and never filters in place: the input may be a
+// repository's shared backing array.
+func withholdDispatchHoldDetailFromRunBound(entries []*audit.Entry, subject string) []*audit.Entry {
+	if !isRunBoundSubject(subject) {
+		return entries
+	}
+	out := make([]*audit.Entry, 0, len(entries))
+	for _, e := range entries {
+		if e != nil && (e.Category == CategoryRunDispatchHoldSet || e.Category == CategoryRunDispatchHoldUntilMergedUnsatisfiable) {
 			continue
 		}
 		out = append(out, e)

@@ -841,10 +841,11 @@ func TestMergeQueueMergeOnPass_BaseMovedWithEstablishedWait(t *testing.T) {
 func TestMergeQueueMergeOnPass_OverlapRefusalHoldsUnmerged(t *testing.T) {
 	w := newMQMWorld(t)
 	r, req := w.ready("ov", "h1", mcvUndelegatedSpecYAML)
-	// A second run of the repo with its implement stage running and no
+	// A second run of the repo with a conflict-resolution pass running and no
 	// resolvable scope: the guard refuses 409 overlap_undetermined.
 	other := w.seed("other", "o1", []byte(mcvUndelegatedSpecYAML))
 	w.setStage(other.impl.ID, run.StageStateRunning)
+	appendOverlapConflictTrigger(t, w.srv, other.id, other.impl.ID)
 	out := w.decide(req)
 	requireOutcome(t, out, mergeOnPassHeld, mergeOnPassReasonOverlapRefused)
 	w.requireMerges(0)
@@ -853,7 +854,7 @@ func TestMergeQueueMergeOnPass_OverlapRefusalHoldsUnmerged(t *testing.T) {
 		t.Fatalf("merge_queue_overlap_refused rows = %d, want 1", len(rows))
 	}
 	// The persisted row NAMES the undetermined run (#5604): undetermined[0] is
-	// the other run's live implement stage with no shared paths, blocking is
+	// the other run's live conflict pass with no shared paths, blocking is
 	// empty, and the code is overlap_undetermined.
 	var row struct {
 		RefusedCode  string                `json:"refused_code"`
@@ -879,12 +880,13 @@ func TestMergeQueueMergeOnPass_OverlapRefusalHoldsUnmerged(t *testing.T) {
 
 // TestMergeQueueMergeOnPass_OverlapHeldMergesAfterSettle (#4803): an overlap
 // hold keeps the entry and its merge intent, and the SAME request merges once
-// the overlapping implement settles.
+// the overlapping conflict-resolution pass settles.
 func TestMergeQueueMergeOnPass_OverlapHeldMergesAfterSettle(t *testing.T) {
 	w := newMQMWorld(t)
 	r, req := w.ready("ov", "h1", mcvUndelegatedSpecYAML)
 	other := w.seed("other", "o1", []byte(mcvUndelegatedSpecYAML))
 	w.setStage(other.impl.ID, run.StageStateRunning)
+	appendOverlapConflictTrigger(t, w.srv, other.id, other.impl.ID)
 	requireOutcome(t, w.decide(req), mergeOnPassHeld, mergeOnPassReasonOverlapRefused)
 	w.requireMerges(0)
 	if n := len(w.rows(r, CategoryMergeCandidateQueueSettled)); n != 0 {
@@ -2340,7 +2342,7 @@ func TestMergeQueueMergeOnPass_OrphanReleaseGuards(t *testing.T) {
 }
 
 // mqmReleaseErrQueue fails ReleaseMergeDispatch; mqmReclaimErrQueue fails
-// every ClaimMergeDispatch after the first.
+// every ClaimMergeDispatch or ClaimMergeDispatchAt after the first.
 type mqmReleaseErrQueue struct{ *mergequeue.PostgresStore }
 
 func (mqmReleaseErrQueue) ReleaseMergeDispatch(context.Context, mergequeue.DispatchClaim) error {
@@ -2357,6 +2359,16 @@ func (q mqmReclaimErrQueue) ClaimMergeDispatch(ctx context.Context, runID uuid.U
 		return mergequeue.DispatchClaim{}, errors.New("injected re-claim failure")
 	}
 	return q.PostgresStore.ClaimMergeDispatch(ctx, runID, path, head)
+}
+
+// ClaimMergeDispatchAt shares ClaimMergeDispatch's call count and injected
+// failure (R3): merge-on-pass reaches the base-bound claim through the
+// capability, so the re-claim after the release must fail here too.
+func (q mqmReclaimErrQueue) ClaimMergeDispatchAt(ctx context.Context, req mergequeue.ClaimRequest) (mergequeue.DispatchClaim, error) {
+	if q.calls.Add(1) > 1 {
+		return mergequeue.DispatchClaim{}, errors.New("injected re-claim failure")
+	}
+	return q.PostgresStore.ClaimMergeDispatchAt(ctx, req)
 }
 
 // TestMergeQueueMergeOnPass_OrphanReleaseFailsClosed: (a) the strict

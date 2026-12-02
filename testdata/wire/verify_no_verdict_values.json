@@ -1,0 +1,18 @@
+{
+  "_comment": "Shared wire fixture (#5812): the CLOSED vocabulary of the runner-declared verify_run no_verdict disposition carried in gate_evidence.verify_runs[].no_verdict. runner/cmd/fishhawk-runner TestNoVerdictValues_MatchSharedWireGolden pins the runner constants (verifynoverdict.go) to values and noVerdictWire to dispositions (keyed by gateDisposition.String()); backend/internal/server TestVerifyNoVerdictValues_MatchSharedWireGolden pins trace.go's mirror to values. oom_killed is the ADR-102 A2 attested OOM kill, reserved for #5807: it has no runner disposition yet, so it appears in values but not in dispositions. Adding a value is a lockstep change on both sides plus this file.",
+  "values": [
+    "refused",
+    "unavailable",
+    "launch_failed",
+    "timed_out",
+    "lock_contended",
+    "oom_killed"
+  ],
+  "dispositions": {
+    "refused": "refused",
+    "unavailable": "unavailable",
+    "launch_failed": "launch_failed",
+    "timed_out": "timed_out",
+    "lock_refused": "lock_contended"
+  }
+}

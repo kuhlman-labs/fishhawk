@@ -47,7 +47,9 @@ const (
 	// CategoryStageConcurrencyPromoted is written when an operator promotes a
 	// queued waiter (#4191, stage_concurrency_promote.go), or when the marker
 	// auto-promotes an expedited campaign hotfix's implement waiter under the
-	// system actor (#4234, campaign_dispatch_hold.go). Unlike the two
+	// system actor (#4234, campaign_dispatch_hold.go), or when the marker
+	// promotes a live merge-queue head's verify pass behind every promoted
+	// waiter (ADR-094 A7, stage_concurrency_head_of_line.go). Unlike the two
 	// above it is NOT best-effort: it is appended inside the promotion
 	// transaction, so a failed append rolls the promotion back.
 	CategoryStageConcurrencyPromoted = "stage_concurrency_promoted"
@@ -212,8 +214,10 @@ func validHostLabel(h string) bool {
 // group of the set (local-verify:<host>, host:<host>:preview-target and any
 // other host:<host>:<name>) then takes its governing limit from the same
 // limits (applyHostGroupLimits, ADR-094 A6 item 2); local-implement:<host>
-// keeps its spec value, capped later by applyHostImplementCeiling. Default
-// sets, before the capacity group:
+// keeps its spec value, capped later by applyHostImplementCeiling at the host
+// value (a fresh declared host_implement_limit, else fishhawkd's
+// --default-host-implement-limit, ADR-154 D2). Default sets, before the
+// capacity group:
 //
 //   - implement: local-implement:<host> at DefaultLimit.
 //   - a merge-candidate verify pass: local-verify:<host> at its governing
@@ -326,8 +330,10 @@ const hostGroupNameVerify = "verify"
 
 // hostLimits is one marker request's governing host admission limits.
 // capacity sizes host:<host>:capacity and source names the rung it came
-// from; implementLimit is a fresh declared host_implement_limit, the ceiling
-// on local-implement:<host>, or 0 for none. declaredGroups is the same fresh
+// from; implementLimit is a fresh DECLARED host_implement_limit, or 0 for
+// none, and defaultImplement fishhawkd's valid --default-host-implement-limit
+// (ADR-154 D2), or 0 for none; implementCeiling resolves the two into the host
+// value that caps local-implement:<host>. declaredGroups is the same fresh
 // row's valid host_group_limits entries (ADR-094 A6 rung (a)) and
 // defaultGroups fishhawkd's valid --default-host-group-limit entries (rung
 // (b)), each keyed by group name and nil for none; groupLimit reads them.
@@ -336,8 +342,20 @@ type hostLimits struct {
 	capacity       int
 	source         string
 	implementLimit int
-	declaredGroups map[string]int
-	defaultGroups  map[string]int
+	// defaultImplement is Config.DefaultHostImplementLimit when it is in
+	// 1..concurrency.MaxLimit, else 0. It is set on every readHostLimits
+	// path, including the nil-repository, no-row, stale and read-error ones.
+	defaultImplement int
+	declaredGroups   map[string]int
+	defaultGroups    map[string]int
+}
+
+// implementCeiling is the host value for local-implement:<host> (ADR-154 D2, amending ADR-094 A5 items 1 and 5): a fresh declared host_implement_limit, else fishhawkd's --default-host-implement-limit, else 0 (no host value: the spec value governs). applyHostImplementCeiling applies it as min(spec value, host value), never raising the spec value.
+func (l hostLimits) implementCeiling() int {
+	if l.implementLimit > 0 {
+		return l.implementLimit
+	}
+	return l.defaultImplement
 }
 
 // groupLimit is the governing limit of the host group name (verify for
@@ -417,16 +435,20 @@ type hostLimitsRead struct {
 //
 // implementLimit is the same fresh row's valid host_implement_limit, taken
 // independently of host_capacity (an implement-only declaration leaves
-// capacity on rung (b) or (c)); 0 means none. declaredGroups is the same
+// capacity on rung (b) or (c)); 0 means none. defaultImplement is
+// Config.DefaultHostImplementLimit when valid, set on every path; the host
+// value for local-implement:<host> is implementLimit, else defaultImplement
+// (implementCeiling, ADR-154 D2). declaredGroups is the same
 // fresh row's valid host_group_limits entries, also taken independently, and
 // defaultGroups Config.DefaultHostGroupLimits' valid entries: groupLimit
 // resolves each host group through (a) declaredGroups, (b) defaultGroups,
 // (c) the built-in 1 (ADR-094 A6 item 2). A nil heartbeat repository skips
 // rung (a). A read error WARN-logs and is read as no fresh row: it falls
 // through to (b), and it ALSO drops a fresh declared host_implement_limit
-// and every declared host group limit, so local-implement:<host> returns to
-// its spec value and every other host group to fishhawkd's default or the
-// built-in 1 while the read fails. Holders admitted earlier keep holding
+// and every declared host group limit, so the declared implement ceiling falls
+// to fishhawkd's implement default, else the spec value, and every other host
+// group to fishhawkd's default or the built-in 1 while the read fails. Holders
+// admitted earlier keep holding
 // whatever the value becomes (the store is unchanged).
 func (s *Server) resolveHostLimits(ctx context.Context, runRow *run.Run, host string) hostLimits {
 	limits, read := s.readHostLimits(ctx, runRow.AccountID, host)
@@ -444,6 +466,9 @@ func (s *Server) resolveHostLimits(ctx context.Context, runRow *run.Run, host st
 // the caller decides what a read error means.
 func (s *Server) readHostLimits(ctx context.Context, accountID, host string) (hostLimits, hostLimitsRead) {
 	out := hostLimits{defaultGroups: validHostGroupLimits(s.cfg.DefaultHostGroupLimits)}
+	if d := s.cfg.DefaultHostImplementLimit; validHostLimit(&d) {
+		out.defaultImplement = d
+	}
 	var read hostLimitsRead
 	if repo := s.cfg.HostDispatcherHeartbeatRepo; repo != nil {
 		read.configured = true
@@ -496,8 +521,10 @@ func validHostGroupLimits(m map[string]int) map[string]int {
 }
 
 // applyHostImplementCeiling caps the local-implement:<host> entry of groups
-// at min(its limit, limit) when limit > 0 (a fresh declared
-// host_implement_limit, ADR-094 A5). The entry may come from the implement
+// at min(its limit, limit) when limit > 0; limit is the host value, a fresh
+// declared host_implement_limit (ADR-094 A5), else fishhawkd's
+// --default-host-implement-limit (ADR-154 D2), as hostLimits.implementCeiling
+// resolves it. The entry may come from the implement
 // default, the {limit: N} shorthand on any stage type, or a {implement, host}
 // groups entry. The ceiling never raises a limit, and the spec grammar and
 // its validators are untouched. groups is modified in place and returned.
@@ -540,7 +567,8 @@ func capacityWarning(capacity *int, limits hostLimits) *hostCapacityWarning {
 // sizes it, through its dispatcher's host_group_limits declaration, else
 // fishhawkd's --default-host-group-limit (applyHostGroupLimits), as it sizes
 // the capacity group (ADR-094 A5) and caps local-implement:<host> through the
-// declared host_implement_limit.
+// declared host_implement_limit, else fishhawkd's
+// --default-host-implement-limit (ADR-154 D2).
 const hostScopedGroupLimit = 1
 
 // declaredGroupRequests maps a declared `groups` list onto the store's group
@@ -965,10 +993,16 @@ func concurrencyQueuedMessage(group string, limit int, adm concurrency.Admission
 // slot audit rows AFTER the admission transaction committed. Best-effort, the
 // emitHostDispatchAcceptanceAnchor posture: a nil AuditRepo or a failed append
 // logs a WARN and never changes the response.
+//
+// The queued row gains restart_reason ("stale_restart"), refresh_gap_seconds
+// and previous_enqueued_at ONLY when the store reports a stale restart
+// (Admission.RestartReason, #5725): the waiter's queued row lapsed past
+// QueueTTL and it forfeited its FIFO place. Every other queued row carries
+// none of the three keys (absent, never null or empty).
 func (s *Server) emitStageConcurrencyQueued(ctx context.Context, stage *run.Stage, req []concurrency.GroupRequest, host string, adm concurrency.Admission) {
 	groups := admissionGroups(adm, req)
 	b := bindingGroup(groups, false)
-	s.emitStageConcurrency(ctx, stage, CategoryStageConcurrencyQueued, map[string]any{
+	payload := map[string]any{
 		"stage_id":  stage.ID.String(),
 		"group":     b.Key,
 		"limit":     b.Limit,
@@ -977,7 +1011,13 @@ func (s *Server) emitStageConcurrencyQueued(ctx context.Context, stage *run.Stag
 		"host":      host,
 		"contended": adm.Contended,
 		"groups":    toConcurrencyGroupRefs(groups),
-	})
+	}
+	if adm.RestartReason != "" {
+		payload["restart_reason"] = adm.RestartReason
+		payload["refresh_gap_seconds"] = int(adm.RefreshGap / time.Second)
+		payload["previous_enqueued_at"] = adm.PreviousEnqueuedAt
+	}
+	s.emitStageConcurrency(ctx, stage, CategoryStageConcurrencyQueued, payload)
 }
 
 func (s *Server) emitStageConcurrencyAdmitted(ctx context.Context, stage *run.Stage, req []concurrency.GroupRequest, adm concurrency.Admission) {
@@ -1054,6 +1094,7 @@ func (s *Server) admitGroupedStage(w http.ResponseWriter, r *http.Request, stage
 		if expedited != nil {
 			adm = s.autoPromoteExpeditedWaiter(r.Context(), stage, expedited, adm)
 		}
+		adm = s.headOfLineAdmitPromote(r.Context(), stage, groups, host, adm) // ADR-094 A7, after the hotfix promote
 		s.writeConcurrencySlotQueued(w, r, stage.ID, groups, adm, warning)
 		return nil, nil, true, nil
 	}

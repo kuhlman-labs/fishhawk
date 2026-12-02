@@ -1030,13 +1030,13 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 				// acceptance_expected_head_unresolved) instead of proceeding
 				// unverified. Verified/unverifiable/no-hosts/preview-cmd-set all
 				// proceed (nil refusal).
-				// E68.43 (#3321): env-only resolution (autoPreview false) — the
-				// drive loop carries no auto_preview flag, so its PROCEED
-				// behaviour is byte-identical to today; only the refusal gains
-				// the concrete bring-up command.
-				previewCmd, previewSource := resolveAcceptancePreviewCmd(r.getenv, false)
+				// #4659 / #3796: the stage's declared provisioner (or the legacy
+				// variable) resolves the provisioning; autoPreview is false
+				// because the drive loop carries no auto_preview flag, so an
+				// undeclared stage is probed rather than refused.
 				if refusal, gwarn := r.checkAcceptanceTarget(ctx, admission, acceptanceTargetOpts{
-					workingDir: in.WorkingDir, previewCmd: previewCmd, previewSource: previewSource,
+					workingDir:   in.WorkingDir,
+					provisioning: resolveAcceptanceProvisioning(r.getenv, disp.AcceptanceProvisioner),
 				}); refusal != nil {
 					out.StepsTaken = append(out.StepsTaken, DriveStep{
 						Kind: "dispatch", Stage: "acceptance", Delegated: false,
@@ -2042,7 +2042,7 @@ func driveDecisionActions(state string, runID uuid.UUID, workingDir string) *Nex
 			Params:       params,
 			Precondition: "the acceptance target is unreachable or stale for the merge candidate; no runner was spawned and the stage stays awaiting_host_dispatch",
 			Consumes:     consumesNone,
-			Reason:       "bring up the acceptance target at the expected head SHA (e.g. scripts/dev preview), then re-dispatch the acceptance stage and re-invoke fishhawk_drive_run",
+			Reason:       "bring up the acceptance target at the expected head SHA through the acceptance stage's registered target.provisioner (FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD on the dispatch host), or redeploy an externally managed target (target: {provisioner: none}), then re-dispatch the acceptance stage and re-invoke fishhawk_drive_run",
 		}}}
 	case state == stoppedExecutorAgentUnsupported:
 		// A run keeps the workflow it was admitted with, so re-driving would refuse

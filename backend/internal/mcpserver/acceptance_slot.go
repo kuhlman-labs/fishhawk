@@ -92,7 +92,7 @@ type AcceptanceSlot struct {
 	ItemsInspected   int                   `json:"items_inspected" jsonschema:"how many candidate item runs the block inspected (bounded by inspection_limit)"`
 	InspectionLimit  int                   `json:"inspection_limit" jsonschema:"the per-item stage-read cap (acceptanceSlotMaxItemReads)"`
 	Truncated        bool                  `json:"truncated" jsonschema:"true when more candidate items existed than inspection_limit, so the block reflects only the first inspection_limit of them"`
-	Note             string                `json:"note" jsonschema:"a one-line operator explanation of the slot state and the remediation (scripts/dev preview <head>), noting the slot is shared"`
+	Note             string                `json:"note" jsonschema:"a one-line operator explanation of the slot state and the remediation (re-point it through the acceptance stage's registered target.provisioner at <head>), noting the slot is shared"`
 }
 
 // resolveAcceptanceSlotHost resolves the preview slot host from the env seam:
@@ -398,11 +398,11 @@ func (r *runResolver) acceptanceSlotFor(ctx context.Context, items []CampaignIte
 		slot.ServingGitSHA = gitSHA
 		if heldBy != nil {
 			slot.Note = fmt.Sprintf(
-				"acceptance validates against ONE shared preview slot at %s, currently serving git_sha %s and held by %s; every waiting item is serialized behind it and must wait for the slot to be re-pointed (scripts/dev preview <head>).",
+				"acceptance validates against ONE shared preview slot at %s, currently serving git_sha %s and held by %s; every waiting item is serialized behind it and must wait for the slot to be re-pointed (re-point it through the acceptance stage's registered target.provisioner at <head>).",
 				host, gitSHA, heldBy.IssueRef)
 		} else {
 			slot.Note = fmt.Sprintf(
-				"acceptance validates against ONE shared preview slot at %s, currently serving git_sha %s but with no live acceptance stage holding it (a settled or not-yet-dispatched sibling still binds it); re-point it with scripts/dev preview <head> before the next acceptance dispatch.",
+				"acceptance validates against ONE shared preview slot at %s, currently serving git_sha %s but with no live acceptance stage holding it (a settled or not-yet-dispatched sibling still binds it); re-point it through the acceptance stage's registered target.provisioner at <head> before the next acceptance dispatch.",
 				host, gitSHA)
 		}
 	case slotProbeRefused:
@@ -434,13 +434,13 @@ func (r *runResolver) acceptanceSlotFor(ctx context.Context, items []CampaignIte
 		} else {
 			slot.State = "free"
 			slot.Note = fmt.Sprintf(
-				"acceptance validates against ONE shared preview slot at %s; the slot is unbound (connection refused from a reachable host). The next acceptance dispatch will still refuse with needs_target until scripts/dev preview <head> binds it to the merge candidate.",
+				"acceptance validates against ONE shared preview slot at %s; the slot is unbound (connection refused from a reachable host). The next acceptance dispatch will still refuse with needs_target until you re-point it through the acceptance stage's registered target.provisioner at <head>, binding it to the merge candidate.",
 				host)
 		}
 	default: // slotProbeUnreachable or slotProbeReachableNoIdentity
 		slot.State = "unverifiable"
 		slot.Note = fmt.Sprintf(
-			"acceptance validates against ONE shared preview slot at %s; the probe could not positively decide the slot's state (%s). Something may answer the address without exposing a comparable build identity, or the target is unreachable from this host (the probe runs from the process serving the tool). Verify with scripts/dev preview.",
+			"acceptance validates against ONE shared preview slot at %s; the probe could not positively decide the slot's state (%s). Something may answer the address without exposing a comparable build identity, or the target is unreachable from this host (the probe runs from the process serving the tool). Verify it, then re-point it through the acceptance stage's registered target.provisioner at <head>.",
 			host, detail)
 	}
 	return slot

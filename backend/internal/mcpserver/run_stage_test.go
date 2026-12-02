@@ -2607,6 +2607,65 @@ func TestRunStage_AcceptanceNeedsTarget_NoSpawnNoMarker(t *testing.T) {
 	}
 }
 
+// TestRunStage_AcceptanceDeclaredUnregistered_NoProbeNoSpawn pins run_stage's
+// provisioning wire (#4659 / #3796): the resolved acceptance stage row declares
+// target.provisioner "sandbox" and nothing registers it, so the verb refuses
+// needs_target with Code acceptance_provisioner_unregistered: no probe, no
+// marker, no spawn. The target serves the EXPECTED sha: were the declaration
+// not passed into the gate, the undeclared stage would be probed, verify, and
+// spawn.
+func TestRunStage_AcceptanceDeclaredUnregistered_NoProbeNoSpawn(t *testing.T) {
+	shrinkProbeAttempts(t)
+	targetHost, hits := countingHealthz(t, probeExpectedSHA)
+
+	fb, srv := newFakeBackend(t)
+	fb.admissionNeedsTarget = true
+	fb.admissionTargetHosts = []string{targetHost}
+	fb.admissionExpectedHeadSHA = probeExpectedSHA
+	r := newResolver(srv, nil)
+
+	spawned := 0
+	origCmd := runStageCommand
+	runStageCommand = func(_ string, _ ...string) *exec.Cmd {
+		spawned++
+		return exec.Command("sh", "-c", "exit 0")
+	}
+	runStageLookPath = func(_ string) (string, error) { return "/fake/fishhawk-runner", nil }
+	t.Cleanup(func() { runStageCommand = origCmd })
+
+	runID := uuid.New()
+	acceptanceID := uuid.NewString()
+	accUUID, _ := uuid.Parse(acceptanceID)
+	seedStages(fb, runID,
+		Stage{ID: uuid.NewString(), RunID: runID.String(), Type: "plan", State: "succeeded"},
+		Stage{ID: uuid.NewString(), RunID: runID.String(), Type: "implement", State: "succeeded"},
+		Stage{ID: acceptanceID, RunID: runID.String(), Type: "acceptance", State: "pending", AcceptanceProvisioner: "sandbox"},
+	)
+
+	_, out, err := r.runStage(context.Background(), nil, RunStageInput{
+		RunID: runID.String(), Workflow: "feature_change", Stage: "acceptance", GitHubRepo: "x/y",
+	})
+	if err != nil {
+		t.Fatalf("runStage: %v", err)
+	}
+	if out.NeedsTarget == nil || out.NeedsTarget.Code != acceptanceProvisionerUnregisteredCode {
+		t.Fatalf("NeedsTarget = %+v (outcome %q), want Code %s (declared provisioner not wired into the gate?)",
+			out.NeedsTarget, out.Outcome, acceptanceProvisionerUnregisteredCode)
+	}
+	if !strings.Contains(out.NeedsTarget.Detail, "FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_CMD") {
+		t.Errorf("refusal detail = %q, want the registry variable named", out.NeedsTarget.Detail)
+	}
+	if spawned != 0 {
+		t.Errorf("an unregistered declaration must spawn NO runner, got %d", spawned)
+	}
+	if n := fb.hostDispatchCalledByID[accUUID]; n != 0 {
+		t.Errorf("host-dispatch marker calls = %d, want 0", n)
+	}
+	if n := atomic.LoadInt64(hits); n != 0 {
+		t.Errorf("probe requests = %d, want 0", n)
+	}
+}
+
 // TestRunStage_AcceptanceNeedsTargetVerified_SpawnsAsToday (#1953): a
 // needs_target admission whose declared target is VERIFIED (serves the merge
 // candidate) proceeds to spawn exactly as today.
@@ -4131,7 +4190,66 @@ func TestRunStage_AcceptanceParkNamesDefaultPreviewCommand(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runStage(implement): %v", err)
 	}
-	assertPreviewFoldedBeforeAcceptanceDispatch(t, out.NextActions, "scripts/dev preview "+headSHA)
+	assertPreviewFoldedBeforeAcceptanceDispatch(t, out.NextActions, headSHA)
+}
+
+// TestRunStage_AcceptanceParkFoldNamesDeclaredProvisioner pins the post-stage
+// snapshot's provisioning wire (#3796): the parked acceptance row declares an
+// unregistered target.provisioner "sandbox", so the folded run_preview names
+// source spec, the provisioner and its registry variable. Were the post-stage
+// stage list's declaration not passed to the resolver, the fold would name
+// source unconfigured with no provisioner.
+func TestRunStage_AcceptanceParkFoldNamesDeclaredProvisioner(t *testing.T) {
+	const headSHA = "abc1234def5678"
+	fb, srv := newFakeBackend(t)
+	r := newResolver(srv, nil)
+	captureArgv(t)
+
+	runID := uuid.New()
+	acceptanceParkFixture(t, fb, runID, headSHA)
+	var implementStageID string
+	for i, s := range fb.stagesByRun[runID] {
+		switch s.Type {
+		case "implement":
+			implementStageID = s.ID
+		case "acceptance":
+			fb.stagesByRun[runID][i].AcceptanceProvisioner = "sandbox"
+		}
+	}
+	if implementStageID == "" {
+		t.Fatal("fixture precondition: no implement stage seeded")
+	}
+
+	_, out, err := r.runStage(context.Background(), nil, RunStageInput{
+		RunID: runID.String(), StageID: implementStageID, Workflow: "feature_change", Stage: "implement", GitHubRepo: "x/y",
+	})
+	if err != nil {
+		t.Fatalf("runStage(implement): %v", err)
+	}
+	if out.NextActions == nil {
+		t.Fatal("next_actions absent")
+	}
+	var params map[string]string
+	for i, a := range out.NextActions.Actions {
+		if a.Action != acceptancePreviewActionName {
+			continue
+		}
+		if i+1 >= len(out.NextActions.Actions) || out.NextActions.Actions[i+1].Params["stage"] != "acceptance" {
+			t.Fatalf("run_preview at %d does not immediately precede the acceptance dispatch: %+v", i, out.NextActions.Actions)
+		}
+		params = a.Params
+		break
+	}
+	if params == nil {
+		t.Fatalf("no %s folded on the post-stage snapshot: %+v", acceptancePreviewActionName, out.NextActions.Actions)
+	}
+	if params["provisioner_source"] != acceptanceProvisionerSourceSpec || params["provisioner"] != "sandbox" ||
+		params["registered_in"] != "FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_CMD" {
+		t.Errorf("run_preview params = %v, want source spec, provisioner sandbox, registered_in its _CMD variable", params)
+	}
+	if params["expected_head_sha"] != headSHA {
+		t.Errorf("expected_head_sha = %q, want %q", params["expected_head_sha"], headSHA)
+	}
 }
 
 // --- forge target (E45.46 / #3463) -------------------------------------------

@@ -2976,12 +2976,14 @@ _fishhawkd_default_host_capacity() {
 # (ADR-094 Amendment A6 item 2(b)): an explicit
 # FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS when set, else FISHHAWK_HOST_GROUP_LIMITS
 # when set, else nothing. One .env FISHHAWK_HOST_GROUP_LIMITS (a
-# comma-separated <name>=<n> list, e.g. verify=2) thus sizes the server's
-# host-group fallback, and the dispatcher's declaration once it sends one
-# (#5662), so the two cannot drift. cmd_up exports it for the fishhawkd spawn
-# only, never as a flag, so a reverted fishhawkd binary that lacks
+# comma-separated <name>=<n> list, e.g. verify=2) thus sizes both the server's
+# host-group fallback and the dispatcher's heartbeat declaration (ADR-104 A4),
+# so the two cannot drift. cmd_up exports it for the fishhawkd spawn only,
+# never as a flag, so a reverted fishhawkd binary that lacks
 # --default-host-group-limit still boots. The value is not validated here:
-# fishhawkd refuses an invalid list at start-up, naming the entry.
+# fishhawkd refuses an invalid list at start-up, naming the entry, and so does
+# the dispatcher. They differ on a whitespace-only value: fishhawkd reads it as
+# unset, the dispatcher refuses it.
 _fishhawkd_default_host_group_limits() {
   if [[ -n "${FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS:-}" ]]; then
     print -r -- "$FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS"
@@ -3069,21 +3071,26 @@ _host_dispatch_sleep() {
 # for untrusted execution (acceptenv), and no runner path needs it. Nothing
 # else from .env reaches it: not FISHHAWKD_DATABASE_URL, the webhook or OAuth
 # secrets, the App key file, or the AWS trace-store keys.
-# FISHHAWK_HOST_CAPACITY (#5530) and FISHHAWK_HOST_IMPLEMENT_LIMIT (ADR-104 A3
-# item 2) are for the dispatcher itself: its heartbeat declares them to the
-# server as host_capacity and host_implement_limit, each omitted when unset, and
-# an invalid value (not 1..64) refuses its start-up. Its markers still send the
+# FISHHAWK_HOST_CAPACITY (#5530), FISHHAWK_HOST_IMPLEMENT_LIMIT (ADR-104 A3
+# item 2) and FISHHAWK_HOST_GROUP_LIMITS (ADR-104 A4) are for the dispatcher
+# itself: its heartbeat declares them to the server as host_capacity,
+# host_implement_limit and host_group_limits, each omitted when unset. An
+# invalid capacity or implement limit (not 1..64), or an invalid group list,
+# refuses its start-up. _host_dispatch_env never carries an empty value; it
+# does carry a whitespace-only one, which the dispatcher refuses (fishhawkd
+# reads a whitespace-only group fallback as unset and boots). Its markers still send the
 # capacity as `capacity`, but under ADR-094 Amendment A5 the server validates
 # and ignores that value: the host's governing capacity is the dispatcher's
 # fresh heartbeat declaration, else fishhawkd's FISHHAWKD_DEFAULT_HOST_CAPACITY
 # (which cmd_up feeds from the same .env FISHHAWK_HOST_CAPACITY,
 # _fishhawkd_default_host_capacity), else 3. The spawned runners inherit both
 # too; `rg -n FISHHAWK_HOST_CAPACITY runner/` matched nothing when it was added,
-# and neither does FISHHAWK_HOST_IMPLEMENT_LIMIT (no runner reads them). Both
-# are non-secret integers.
+# and neither does FISHHAWK_HOST_IMPLEMENT_LIMIT or FISHHAWK_HOST_GROUP_LIMITS
+# (no runner reads them). All three are non-secret.
 typeset -ga _HD_ENV_PASSTHROUGH
 _HD_ENV_PASSTHROUGH=(USER LOGNAME SHELL LANG XDG_STATE_HOME DOCKER_HOST DOCKER_CONTEXT
   FISHHAWK_HOST_LABEL FISHHAWK_HOST_CAPACITY FISHHAWK_HOST_IMPLEMENT_LIMIT
+  FISHHAWK_HOST_GROUP_LIMITS
   FISHHAWK_RUNNER_BIN FISHHAWK_AGENT_BIN FISHHAWK_CODEX_BIN
   FISHHAWK_DEPLOYMENT_PROFILE FISHHAWK_FORGE_WRITES
   FISHHAWK_ACCEPTANCE_CREDENTIAL_ISOLATION FISHHAWK_ACCEPTANCE_NET_SANDBOX
@@ -3885,9 +3892,10 @@ cmd_up() {
   # host-group fallback (verify=2, preview-target=2, ...), from an explicit
   # FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS or else .env FISHHAWK_HOST_GROUP_LIMITS.
   # Exported for this spawn as an ENV VAR, never a flag, so a reverted
-  # fishhawkd still boots; unset when neither is set. FISHHAWK_HOST_GROUP_LIMITS
-  # is NOT in _HD_ENV_PASSTHROUGH yet: the dispatcher's declaration is #5662.
-  # scripts/test-dev pins all arms (HG1-HG4).
+  # fishhawkd still boots; unset when neither is set. The dispatcher gets
+  # FISHHAWK_HOST_GROUP_LIMITS itself through _HD_ENV_PASSTHROUGH and declares
+  # it (ADR-104 A4). scripts/test-dev pins all arms (HG1-HG4) and the
+  # passthrough (HD-e3c).
   local fishhawkd_default_host_group_limits
   fishhawkd_default_host_group_limits="$(_fishhawkd_default_host_group_limits)"
   if [[ -n "$fishhawkd_default_host_group_limits" ]]; then

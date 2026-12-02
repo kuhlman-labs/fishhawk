@@ -84,9 +84,17 @@ var watchUntrustedFieldPaths = []string{
 	// Campaign items.
 	"campaigns[].items[].expedite_reason",
 	"campaigns[].items[].awaiting.dispatch_hold.reason",
+	"campaigns[].items[].awaiting.dispatch_hold.until_merged[].ref",
+	"campaigns[].items[].awaiting.dispatch_hold.until_merged[].reason",
+	"campaigns[].items[].awaiting.dispatch_hold.until_merged_unsatisfiable[].ref",
+	"campaigns[].items[].awaiting.dispatch_hold.until_merged_unsatisfiable[].reason",
 	"campaigns[].items[].awaiting.host_dispatcher.refusal_detail",
 	// Live runs.
 	"runs[].dispatch_hold.reason",
+	"runs[].dispatch_hold.until_merged[].ref",
+	"runs[].dispatch_hold.until_merged[].reason",
+	"runs[].dispatch_hold.until_merged_unsatisfiable[].ref",
+	"runs[].dispatch_hold.until_merged_unsatisfiable[].reason",
 	// Host-dispatcher heartbeats.
 	"host_dispatchers[].run_refusals[].detail",
 	// Merge queue.
@@ -95,6 +103,12 @@ var watchUntrustedFieldPaths = []string{
 	"merge_queue[].head_of_line.yield_detail",
 	"merge_queue[].ejections[].reason",
 	"merge_queue[].ejections[].forge_detail",
+	// Merge-queue merge_refusal (#5683): copied from the recorded overlap
+	// refusal; issue_ref and paths are recorded free text.
+	"merge_queue[].entries[].merge_refusal.blocking[].issue_ref",
+	"merge_queue[].entries[].merge_refusal.blocking[].paths[]",
+	"merge_queue[].head_of_line.merge_refusal.blocking[].issue_ref",
+	"merge_queue[].head_of_line.merge_refusal.blocking[].paths[]",
 }
 
 // containWatchStatus envelopes every inventoried field of resp. resp's own

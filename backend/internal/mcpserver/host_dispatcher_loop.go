@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -48,9 +49,22 @@ import (
 // The bound is on the interval, not on a tick's duration: a slow tick can
 // still push a re-POST past the TTL. Re-POSTs that refresh this process's
 // queued runs are not charged to the per-tick cap, which bounds only NEW
-// candidates. A tick that cannot re-POST a queued stage lets its row go stale
-// and forgoes its FIFO position: the stage could not be admitted at that
-// moment anyway.
+// candidates.
+//
+// A run's refresh standing (l.queued, hdQueueRecord) lasts while its last
+// concurrency_slot_queued answer is younger than the QueueTTL. It is KEPT
+// across a transient refusal (a share refusal, a marker 5xx, a lineage-lock
+// probe flake), so the next tick still re-POSTs it first and uncharged, and
+// it is dropped on a spawn or an episode-ending outcome
+// (hostDispatchQueueEpisodeEnds). This is an ADR-104 A3 item 3 conformance
+// fix (#5725) adjacent to the 11-29 lapses, which were the by-design
+// MAX_IN_FLIGHT share (A3 item 1), not this defect. Every gate check (hold,
+// pause, share, daily cap, campaign, budget, memory pressure) still applies
+// to a retained refresh. A tick that cannot re-POST a queued stage within the
+// QueueTTL still lets its row go stale: the server restarts it at the tail
+// and the standing lapses here too. At the default 30s interval one skipped
+// refresh already reaches the TTL, so the retention matters at the boundary
+// only; shorter intervals gain fully.
 
 // hostDispatchQueueTTL mirrors concurrency.QueueTTL: a copy, so the production
 // MCP package gains no import edge onto the store package (as hostcapacity.go's
@@ -142,6 +156,37 @@ var hostDispatchBenignRefusals = map[string]bool{
 	hdRefuseNotEligible:         true,
 	hdRefuseNothingDispatchable: true,
 	hdRefuseInFlight:            true,
+}
+
+// hostDispatchQueueEpisodeEnds are the outcomes that prove the run's stage is
+// no longer queued-dispatchable (#5725): the run left the local auto-driven
+// set or went terminal, it has no dispatchable stage, the stage is in flight
+// or was taken by another dispatcher, or a spawn was attempted. Each drops the
+// run's refresh standing (keepQueueRecord). Every other refusal is transient
+// and keeps a live standing until its QueueTTL lapses.
+var hostDispatchQueueEpisodeEnds = map[string]bool{
+	hdRefuseRunTerminal:           true,
+	hdRefuseNotLocal:              true,
+	hdRefuseNotEligible:           true,
+	hdRefuseNothingDispatchable:   true,
+	hdRefuseInFlight:              true,
+	hdRefuseStaleRunnerLive:       true,
+	hdRefuseStaleRunnerUnknown:    true,
+	hdRefuseStaleRespawnCap:       true,
+	hdRefuseMarkerNotTransitioned: true,
+	hdRefuseSpawnFailed:           true,
+	hdRefuseSpawnCancelled:        true,
+	hdRefuseAcceptanceShortCircut: true,
+}
+
+// hdQueueRecord is a run's live concurrency-queue episode as this process
+// saw it (#5725): the queued stage, the episode start (Since, the tier-1
+// oldest-first order) and the time of its last concurrency_slot_queued answer
+// (LastQueued, which bounds the standing to the server's QueueTTL).
+type hdQueueRecord struct {
+	StageID    string
+	Since      time.Time
+	LastQueued time.Time
 }
 
 // HostDispatcherConfig configures RunHostDispatcher (`fishhawk-mcp
@@ -390,11 +435,11 @@ func SetHostDispatcherPaused(stateDir string, paused bool) error {
 // RunHostDispatcher runs the dispatcher until ctx is cancelled. It ticks once
 // immediately and then every Interval; a cancel finishes the in-flight tick
 // before returning. It returns an error when the configuration, an invalid
-// FISHHAWK_HOST_CAPACITY (#4241) or FISHHAWK_HOST_IMPLEMENT_LIMIT (ADR-104
-// A3) or the state dir is refused at start, when another dispatcher holds the
-// state-dir lock, or when the lock file is replaced underneath it. The
-// declaration check runs before the state dir is touched, so a refused start
-// creates and locks nothing.
+// FISHHAWK_HOST_CAPACITY (#4241), FISHHAWK_HOST_IMPLEMENT_LIMIT (ADR-104
+// A3) or FISHHAWK_HOST_GROUP_LIMITS (ADR-104 A4) or the state dir is refused
+// at start, when another dispatcher holds the state-dir lock, or when the
+// lock file is replaced underneath it. The declaration check runs before the
+// state dir is touched, so a refused start creates and locks nothing.
 func RunHostDispatcher(ctx context.Context, cfg HostDispatcherConfig) error {
 	cfg, err := cfg.withDefaults()
 	if err != nil {
@@ -692,17 +737,30 @@ type hostDispatchLoop struct {
 	ledger *hdLedger
 	status HostDispatcherStatus
 
-	// queued maps run id -> the start of its live queue episode.
-	queued map[string]time.Time
+	// queued maps run id -> its queue record (hdQueueRecord). Only a LIVE
+	// record (queueRecordLive) gives the run its uncharged tier-1 refresh
+	// standing; expired records are pruned once per completed pass.
+	queued map[string]hdQueueRecord
 	// deprioritised holds the runs whose latest evaluation was refused for
 	// campaign state (CampaignRefused) or after the gate admitted it (Held):
-	// moved last until a fresh evaluation stops refusing. Rank-2 runs rotate
-	// least-recently-evaluated first, so neither older held runs nor same-rank
-	// peers can spend every tick's budget. Of N deprioritised runs, each is
-	// re-evaluated within ceil(N / PerTickCap) ticks that COMPLETE the candidate
-	// pass without a host_memory_pressure stop and while ranks 0 and 1 leave
-	// budget.
+	// moved to the last tier (tier 5, headOfLineTierFor) until a fresh
+	// evaluation stops refusing. Tier-5 runs rotate least-recently-evaluated
+	// first, so neither older held runs nor same-tier peers can spend every
+	// tick's budget. Of N deprioritised runs, each is re-evaluated within
+	// ceil(N / PerTickCap) ticks that COMPLETE the candidate pass without a
+	// host_memory_pressure stop and while tiers 1 to 4 leave budget.
 	deprioritised map[string]bool
+	// refusedPass records, per merge-candidate pass key (stage_id plus
+	// trigger_sequence, #5683), the run whose deprioritisation record() logged
+	// while the run's list row carried that pass. A pass is CURRENTLY REFUSED
+	// while its run is deprioritised and its key maps to the run: it sorts in
+	// tier 5, a live head's included (operator decision), until a later
+	// evaluation is not refused. That covers every CampaignRefused or Held
+	// outcome, transient pre-marker refusals such as lineage_lock_held,
+	// budget_check_failed and campaign-link read errors included. A run
+	// deprioritised BEFORE its pass appeared has no entry under the pass's key,
+	// so the pass sorts in tier 2 or 3. Pruned with deprioritised.
+	refusedPass map[headOfLineTierPassKey]string
 	// evalTick counts the ticks that reached the candidate pass; lastEvaluated
 	// maps run id -> the evalTick of the last tick that evaluated it. It is
 	// pruned to the deprioritised set at the end of each completed pass.
@@ -773,8 +831,9 @@ func newHostDispatchLoop(cfg HostDispatcherConfig, r *runResolver, binary string
 		now:           time.Now,
 		terminate:     func(runID string) int { n, _ := detachedRunners.terminateRunners(runID, nil); return n },
 		writeFile:     writeHostDispatchFile,
-		queued:        map[string]time.Time{},
+		queued:        map[string]hdQueueRecord{},
 		deprioritised: map[string]bool{},
+		refusedPass:   map[headOfLineTierPassKey]string{},
 		lastEvaluated: map[string]uint64{},
 		ownRuns:       map[string]bool{},
 		runRefusals:   map[string]hostDispatchRunRefusal{},
@@ -949,8 +1008,9 @@ func (l *hostDispatchLoop) heartbeatSnapshot() hostdispatcher.Heartbeat {
 	if st.LastTickFailure != nil {
 		hb.TickFailureCode = st.LastTickFailure.Code
 	}
-	// The declaration (ADR-104 A3 item 2): each field is a fresh copy, absent
-	// on the wire when unset, and sent independently of the other.
+	// The declaration (ADR-104 A3 item 2, A4): capacity, implement limit and
+	// group limits are each a fresh copy, absent on the wire when unset, and
+	// sent independently of the others.
 	if c := l.declaration.Capacity; c != nil {
 		n := *c
 		hb.HostCapacity = &n
@@ -958,6 +1018,9 @@ func (l *hostDispatchLoop) heartbeatSnapshot() hostdispatcher.Heartbeat {
 	if il := l.declaration.ImplementLimit; il != nil {
 		n := *il
 		hb.HostImplementLimit = &n
+	}
+	if g := l.declaration.GroupLimits; len(g) > 0 {
+		hb.HostGroupLimits = maps.Clone(g)
 	}
 	refs := make([]hostDispatchRunRefusal, 0, len(l.runRefusals))
 	for _, ref := range l.runRefusals {
@@ -1064,7 +1127,7 @@ func (l *hostDispatchLoop) publishOnce(ctx context.Context, hb hostdispatcher.He
 		if dd := hostdispatcher.BoundText(resp.DroppedDeclaration); dd != l.heartbeatLastDroppedDeclaration {
 			l.heartbeatLastDroppedDeclaration = dd
 			if dd != "" {
-				l.logf("heartbeat stored but the server dropped this host's declaration (dropped_declaration=%s is outside %d..%d); markers stay held until a declaration is retained (logged once per distinct value)", dd, hostdispatcher.MinDeclaredLimit, hostdispatcher.MaxDeclaredLimit)
+				l.logf("heartbeat stored but the server dropped this host's declaration (dropped_declaration=%s; fix %s and restart the dispatcher); markers stay held until a declaration is retained (logged once per distinct value)", dd, droppedDeclarationInput(dd))
 			}
 		}
 		l.warnTokenLabelMismatch(resp.HostLabel)
@@ -1077,13 +1140,15 @@ func (l *hostDispatchLoop) publishOnce(ctx context.Context, hb hostdispatcher.He
 
 // heartbeatRetainedDeclaration is the strict retained-acknowledgement rule
 // (ADR-104 A3 item 2, #5616 condition C2): the snapshot carried a
-// declaration, the POST answered HTTP 200 exactly with a decodable body
-// (err nil), the server echoed a non-empty host_label (an A5 server always
-// does; a pre-A5 server refuses the declaration fields with a 400), and the
-// server dropped no declaration field. Any other 2xx, an empty object or a
-// missing echo is not an acknowledgement.
+// declaration (host_capacity, host_implement_limit or, since A4,
+// host_group_limits), the POST answered HTTP 200 exactly with a decodable
+// body (err nil), the server echoed a non-empty host_label (an A5 server
+// always does; a pre-A5 server refuses the declaration fields with a 400, as
+// a pre-A6 server does host_group_limits), and the server dropped no
+// declaration field. Any other 2xx, an empty object or a missing echo is not
+// an acknowledgement.
 func heartbeatRetainedDeclaration(hb hostdispatcher.Heartbeat, resp hostdispatcher.HeartbeatResponse, status int, err error) bool {
-	if hb.HostCapacity == nil && hb.HostImplementLimit == nil {
+	if hb.HostCapacity == nil && hb.HostImplementLimit == nil && len(hb.HostGroupLimits) == 0 {
 		return false
 	}
 	return err == nil && status == http.StatusOK && resp.HostLabel != "" && resp.DroppedDeclaration == ""
@@ -1240,27 +1305,36 @@ func (l *hostDispatchLoop) tick(ctx context.Context) error {
 
 	// A campaign-state or held refusal deprioritises the run until a fresh
 	// evaluation of it stops refusing; a run this tick does not reach keeps
-	// its rank AND its older lastEvaluated, so it sorts ahead of the runs that
+	// its tier AND its older lastEvaluated, so it sorts ahead of the runs that
 	// spent the budget next tick.
 	refused := make(map[string]bool, len(l.deprioritised))
 	for id := range l.deprioritised {
 		refused[id] = true
 	}
 	// The per-tick cap charges NEW candidates only (ADR-104 A3 item 3): a run
-	// this process recorded as queued is a refresh, and its re-POST keeps its
-	// queue row's FIFO position, so it never increments attempts. refresh is
-	// read BEFORE evaluate, because record mutates l.queued during the pass.
-	// order sorts every refresh (rank 0) ahead of every new candidate, so
-	// attempts is still 0 when the refreshes are done and the cap's break can
-	// only ever be reached on a new candidate: it never strands a refresh
-	// (TestTick_QueuedRefreshesExemptFromPerTickCap). The
-	// memory-pressure stop and every Admit check (pause, share, daily cap)
-	// still apply to refreshes. A restarted loop has an empty l.queued, so
-	// every candidate is new for one tick.
+	// whose last concurrency_slot_queued answer is younger than the QueueTTL
+	// (a live l.queued record, kept across a transient refusal and dropped on
+	// an episode-ending outcome, #5725) is a refresh, and its re-POST keeps
+	// its queue row's FIFO position, so it never increments attempts. The
+	// refresh set is read ONCE, right after order and BEFORE any evaluate,
+	// because record mutates l.queued during the pass. order sorts every
+	// refresh (tier 1) ahead of every new candidate, so attempts is still 0
+	// when the refreshes are done and the cap's break can only ever be reached
+	// on a new candidate: it never strands a refresh
+	// (TestTick_QueuedRefreshesExemptFromPerTickCap). The memory-pressure stop
+	// and every evaluate and Admit check (hold, pause, share, daily cap,
+	// campaign, budget) still apply to refreshes. A restarted loop has an
+	// empty l.queued, so every candidate is new for one tick.
+	refreshes := make(map[string]bool, len(l.queued))
+	for _, r := range candidates {
+		if _, ok := l.queuedLive(r.ID); ok {
+			refreshes[r.ID] = true
+		}
+	}
 	attempts := 0
 	l.outcomes = l.outcomes[:0]
 	for i, run := range candidates {
-		_, refresh := l.queued[run.ID]
+		refresh := refreshes[run.ID]
 		if attempts >= l.cfg.PerTickCap {
 			// Global only: cap_reached:per_tick is never a run_refusals entry,
 			// and the runs it leaves keep their entries for a later tick.
@@ -1278,13 +1352,19 @@ func (l *hostDispatchLoop) tick(ctx context.Context) error {
 		if !refresh && (o.CampaignRefused || l.gateCalls != before) {
 			attempts++
 		}
-		l.record(o, refused)
+		l.record(o, refused, run.MergeCandidatePass)
 		if o.StopMarkers {
 			l.logf("host memory pressure: no more markers this tick")
 			break
 		}
 	}
 	l.pruneRunRefusals(candidates)
+	// Expired queue records are dropped once per pass, which bounds the map.
+	for id, q := range l.queued {
+		if !l.queueRecordLive(q) {
+			delete(l.queued, id)
+		}
+	}
 	// A per-tick-cap or memory-pressure break still counts as a completed pass.
 	l.status.LastCompleteTickAt = l.now().UTC()
 	// Like runRefusals, the deprioritised set keeps only runs still in this
@@ -1300,8 +1380,13 @@ func (l *hostDispatchLoop) tick(ctx context.Context) error {
 		}
 	}
 	l.deprioritised = refused
+	for k, runID := range l.refusedPass {
+		if !refused[runID] {
+			delete(l.refusedPass, k)
+		}
+	}
 	// The rotation state is bounded by the deprioritised set, and so by the live
-	// candidates: a run that left rank 2 is re-stamped by the evaluation that
+	// candidates: a run that left tier 5 is re-stamped by the evaluation that
 	// puts it back.
 	for id := range l.lastEvaluated {
 		if !refused[id] {
@@ -1311,18 +1396,37 @@ func (l *hostDispatchLoop) tick(ctx context.Context) error {
 	return nil
 }
 
-func (l *hostDispatchLoop) record(o hostDispatchOutcome, refused map[string]bool) {
+// record folds one evaluation into the loop state. pass is the run's list
+// row's merge-candidate pass (nil without one): a deprioritisation logged
+// while the row carries a pass marks that pass currently refused under its
+// key (refusedPass), and any evaluation of the run first forgets the run's
+// older keys.
+func (l *hostDispatchLoop) record(o hostDispatchOutcome, refused map[string]bool, pass *runMergeCandidatePass) {
 	l.noteCapacityWarning(o)
 	l.outcomes = append(l.outcomes, o)
-	if o.QueueEpisode {
-		if _, ok := l.queued[o.RunID]; !ok {
-			l.queued[o.RunID] = l.now()
+	switch {
+	case o.QueueEpisode:
+		// A new episode starts when there is no live record, or the live one
+		// is for another stage; otherwise the answer refreshes LastQueued.
+		if q, ok := l.queuedLive(o.RunID); ok && q.StageID == o.StageID {
+			q.LastQueued = l.now()
+			l.queued[o.RunID] = q
+		} else {
+			now := l.now()
+			l.queued[o.RunID] = hdQueueRecord{StageID: o.StageID, Since: now, LastQueued: now}
 		}
-	} else {
+	case l.keepQueueRecord(o):
+		// A transient refusal while the server row may still be live: the
+		// standing is kept unchanged, bounded by its LastQueued (#5725).
+	default:
 		delete(l.queued, o.RunID)
 	}
+	l.headOfLineTierForgetRun(o.RunID)
 	if o.CampaignRefused || o.Held {
 		refused[o.RunID] = true
+		if pass != nil {
+			l.refusedPass[headOfLineTierKeyOf(pass)] = o.RunID
+		}
 	} else {
 		delete(refused, o.RunID)
 	}
@@ -1357,6 +1461,36 @@ func (l *hostDispatchLoop) record(o hostDispatchOutcome, refused map[string]bool
 	if !repeated {
 		l.logf("refused run=%s stage=%s: %s %s", o.RunID, o.StageID, o.Refusal, o.Detail)
 	}
+}
+
+// queueRecordLive reports whether q's last concurrency_slot_queued answer is
+// younger than the server's QueueTTL, so the server row may still be live.
+func (l *hostDispatchLoop) queueRecordLive(q hdQueueRecord) bool {
+	return l.now().Sub(q.LastQueued) < hostDispatchQueueTTL
+}
+
+// queuedLive returns runID's queue record when it is present AND live.
+func (l *hostDispatchLoop) queuedLive(runID string) (hdQueueRecord, bool) {
+	q, ok := l.queued[runID]
+	if !ok || !l.queueRecordLive(q) {
+		return hdQueueRecord{}, false
+	}
+	return q, true
+}
+
+// keepQueueRecord reports whether a non-queued outcome keeps the run's refresh
+// standing (#5725, ADR-104 A3 item 3): only a transient refusal of the SAME
+// stage while its record is still live. A spawn or an episode-ending outcome
+// (hostDispatchQueueEpisodeEnds) drops it.
+func (l *hostDispatchLoop) keepQueueRecord(o hostDispatchOutcome) bool {
+	if o.Spawned || hostDispatchQueueEpisodeEnds[o.Refusal] {
+		return false
+	}
+	q, ok := l.queuedLive(o.RunID)
+	if !ok {
+		return false
+	}
+	return o.StageID == "" || o.StageID == q.StageID
 }
 
 // reap terminates this process's own runners for a run that is now cancelled,
@@ -1436,7 +1570,7 @@ func (l *hostDispatchLoop) listCandidates(ctx context.Context) ([]Run, error) {
 	for _, state := range []string{"pending", "running"} {
 		cursor := ""
 		for page := 0; page < hostDispatchListMaxPages; page++ {
-			res, err := l.api.ListRuns(ctx, listRunsFilter{RunnerKind: driveRunnerKindLocal, State: state, Limit: hostDispatchListPageLimit, Cursor: cursor})
+			res, err := l.api.ListRuns(ctx, listRunsFilter{RunnerKind: driveRunnerKindLocal, State: state, Limit: hostDispatchListPageLimit, Cursor: cursor, Include: headOfLineTierListInclude})
 			if err != nil {
 				return nil, err
 			}
@@ -1455,35 +1589,107 @@ func (l *hostDispatchLoop) listCandidates(ctx context.Context) ([]Run, error) {
 	return out, nil
 }
 
-// order sorts candidates: live queue episodes first (oldest episode first),
-// then created_at and id, with runs whose latest evaluation was refused for
-// campaign state or after the gate admitted it moved last (deprioritised,
-// never skipped without a fresh evaluation). The deprioritised rank is ordered
-// least-recently-evaluated first, then created_at and id, so a run the per-tick
-// cap left unreached sorts ahead of the runs that spent the budget.
-func (l *hostDispatchLoop) order(runs []Run) {
-	rank := func(r Run) int {
-		if _, ok := l.queued[r.ID]; ok {
-			return 0
+// headOfLineTierListInclude is the list include listCandidates sends on both
+// state lists (#5683): the server then carries a running row's live
+// merge-candidate verify pass awaiting a runner as merge_candidate_pass.
+const headOfLineTierListInclude = "merge_candidate_pass"
+
+// The five candidate tiers order() ranks (#5683). The per-tick cap's meaning
+// is unchanged (ADR-104 A3 item 3): it bounds NEW candidates only, so tier 1
+// is never charged and tiers 2 to 5 are.
+const (
+	// headOfLineTierRefresh: a run this process recorded as queued whose last
+	// queued answer is younger than the QueueTTL (a live hdQueueRecord, kept
+	// across a transient refusal, #5725), re-POSTed uncharged. A concurrency-queued
+	// merge-candidate pass is a refresh, so slot waiting is unaffected.
+	headOfLineTierRefresh = 1
+	// headOfLineTierLiveHeadPass: a live queue head's pass that is not
+	// currently refused; charged, but first among charged candidates.
+	headOfLineTierLiveHeadPass = 2
+	// headOfLineTierOtherPass: any other pass that is not currently refused.
+	headOfLineTierOtherPass = 3
+	// headOfLineTierPlain: a plain new candidate.
+	headOfLineTierPlain = 4
+	// headOfLineTierDeprioritised: a deprioritised run, EVERY currently
+	// refused pass included, a live head's too (operator decision: kept in
+	// tier 2, a refused live head would spend the only charged unit at cap 1
+	// every tick and starve every other candidate).
+	headOfLineTierDeprioritised = 5
+)
+
+// headOfLineTierPassKey identifies one merge-candidate pass: the implement
+// stage plus the live trigger row's chain sequence, so a later pass on the
+// same stage is a new key.
+type headOfLineTierPassKey struct {
+	StageID         string
+	TriggerSequence int64
+}
+
+func headOfLineTierKeyOf(p *runMergeCandidatePass) headOfLineTierPassKey {
+	return headOfLineTierPassKey{StageID: p.StageID, TriggerSequence: p.TriggerSequence}
+}
+
+// headOfLineTierForgetRun drops every refusedPass entry of runID (a fresh
+// evaluation replaces them).
+func (l *hostDispatchLoop) headOfLineTierForgetRun(runID string) {
+	for k, id := range l.refusedPass {
+		if id == runID {
+			delete(l.refusedPass, k)
 		}
-		if l.deprioritised[r.ID] {
-			return 2
-		}
-		return 1
 	}
+}
+
+// headOfLineTierPassRefused reports whether r's pass is currently refused:
+// r is deprioritised AND record() logged that deprioritisation while r's row
+// carried this same pass key.
+func (l *hostDispatchLoop) headOfLineTierPassRefused(r Run) bool {
+	if r.MergeCandidatePass == nil || !l.deprioritised[r.ID] {
+		return false
+	}
+	return l.refusedPass[headOfLineTierKeyOf(r.MergeCandidatePass)] == r.ID
+}
+
+// headOfLineTierFor is r's candidate tier (headOfLineTierRefresh ..
+// headOfLineTierDeprioritised).
+func (l *hostDispatchLoop) headOfLineTierFor(r Run) int {
+	if _, ok := l.queuedLive(r.ID); ok {
+		return headOfLineTierRefresh
+	}
+	if p := r.MergeCandidatePass; p != nil && !l.headOfLineTierPassRefused(r) {
+		if p.LiveHead {
+			return headOfLineTierLiveHeadPass
+		}
+		return headOfLineTierOtherPass
+	}
+	if l.deprioritised[r.ID] {
+		return headOfLineTierDeprioritised
+	}
+	return headOfLineTierPlain
+}
+
+// order sorts candidates into five tiers (headOfLineTierFor, #5683): queued
+// refreshes (oldest episode first); a live queue head's merge-candidate pass
+// that is not currently refused; other unrefused passes; plain new
+// candidates; and deprioritised runs — refused for campaign state or after
+// the gate admitted them, every currently refused pass included, a live
+// head's too — moved last, never skipped without a fresh evaluation. Tiers 2
+// to 4 order by created_at and id. The deprioritised tier is ordered
+// least-recently-evaluated first, then created_at and id, so a run the
+// per-tick cap left unreached sorts ahead of the runs that spent the budget.
+func (l *hostDispatchLoop) order(runs []Run) {
 	sort.SliceStable(runs, func(i, j int) bool {
 		a, b := runs[i], runs[j]
-		ra, rb := rank(a), rank(b)
+		ra, rb := l.headOfLineTierFor(a), l.headOfLineTierFor(b)
 		if ra != rb {
 			return ra < rb
 		}
-		if ra == 0 {
-			ea, eb := l.queued[a.ID], l.queued[b.ID]
+		if ra == headOfLineTierRefresh {
+			ea, eb := l.queued[a.ID].Since, l.queued[b.ID].Since
 			if !ea.Equal(eb) {
 				return ea.Before(eb)
 			}
 		}
-		if ra == 2 {
+		if ra == headOfLineTierDeprioritised {
 			la, lb := l.lastEvaluated[a.ID], l.lastEvaluated[b.ID]
 			if la != lb {
 				return la < lb

@@ -1214,6 +1214,19 @@ type FetchedPrompt struct {
 	// tag drift silently drops the hosts and the acceptance agent cannot
 	// reach its target — fail-closed, but loud only via the proxy denials.
 	EgressTargetHosts []string `json:"egress_target_hosts,omitempty"`
+	// AcceptanceProvisioner is the acceptance stage's declared
+	// target.provisioner (ADR-086 decision 4 / #3796), served ONLY on
+	// acceptance stages: the NAME of an operator-registered provisioner the
+	// runner resolves from its own FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_*
+	// registry, or `none` for an externally managed target. Never command
+	// text. Empty when the spec declares no target: the runner then keeps the
+	// legacy FISHHAWK_ACCEPTANCE_PREVIEW_CMD behaviour.
+	//
+	// CROSS-MODULE WIRE CONTRACT: the json tag (acceptance_provisioner) MUST
+	// stay byte-identical to the backend's promptResponse.AcceptanceProvisioner
+	// (backend/internal/server/prompt.go) — the same independent-struct-by-tag
+	// convention as EgressTargetHosts above.
+	AcceptanceProvisioner string `json:"acceptance_provisioner,omitempty"`
 	// AcceptanceCriteriaIDs is the approved plan's
 	// verification.acceptance_criteria ids in plan order, served ONLY on
 	// acceptance-stage prompt responses (E31.7 / #1535). The runner

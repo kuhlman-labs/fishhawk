@@ -492,6 +492,12 @@ type runResponse struct {
 	// warn-logs and omits the block, never failing the read. See
 	// mergeCandidateStalenessFor.
 	MergeCandidateStaleness *mergeCandidateStalenessPayload `json:"merge_candidate_staleness,omitempty"`
+	// MergeCandidatePass is the run's live merge-candidate verify pass
+	// awaiting a runner (#5683): {stage_id, trigger_sequence, live_head}.
+	// Populated by handleListRuns ONLY under include=merge_candidate_pass,
+	// on running rows, best-effort (a per-row read error warn-logs and omits
+	// the block); never on the single-run read.
+	MergeCandidatePass *runMergeCandidatePassPayload `json:"merge_candidate_pass,omitempty"`
 }
 
 // runMergeCandidateQueuePayload is the ADR-092 queue entry projection shared by
@@ -503,7 +509,9 @@ type runMergeCandidateQueuePayload struct {
 	State string `json:"state"`
 	// Phase is a live entry's LAST RECORDED step (ADR-093 D8, not a liveness
 	// signal): admitted, advancing, verifying, passed, unverified, merging or
-	// settling. Omitted while held.
+	// settling. Omitted while held. A recorded verifying is replaced by the
+	// DERIVED phase of the pass stage (#5683, headOfLineWirePhaseFor) unless
+	// the watch overlay would omit it.
 	Phase string `json:"phase,omitempty"`
 	// Position is the 1-based place among the base's held entries (FIFO by
 	// eligibility time unless promoted). Omitted (0) for a live entry.
@@ -548,6 +556,12 @@ type runMergeCandidateQueuePayload struct {
 	// an unlabelled claim, and when the claim or clock read fails (never a
 	// failed run read or gate view).
 	DispatchClaimOrphan string `json:"dispatch_claim_orphan,omitempty"`
+	// The #5683 head-of-line projections (merge_candidate_pass.go): on a
+	// live verifying entry, Phase above is the DERIVED phase (the watch
+	// overlay's watchQueuePhase vocabulary) with verify_stage_id and the
+	// verify_queue_* / verify_next_step fields; merge_refusal on a live
+	// passed entry, for a caller headOfLineWireRefusalVisible admits.
+	headOfLineWireFields
 }
 
 // The live-entry note's dispatch-claim orphan clauses (ADR-109, #4711/#4862),
@@ -647,11 +661,14 @@ func mergeQueueYieldIsMergeGate(reason string) bool {
 	return mergeQueueYieldRow(reason) == mergeQueueYieldRowEligibility
 }
 
-// mergeCandidateQueuePayloadFor projects the run's active queue entry, or
-// (nil, nil) when the queue is unwired or the run has no active entry. A store
-// read error is returned for the caller's degrade (run read: omit; gate view:
-// omit + a history_gaps entry).
-func (s *Server) mergeCandidateQueuePayloadFor(ctx context.Context, runID uuid.UUID) (*runMergeCandidateQueuePayload, error) {
+// mergeCandidateQueuePayloadForCaller projects the run's active queue entry,
+// or (nil, nil) when the queue is unwired or the run has no active entry. A
+// store read error is returned for the caller's degrade (run read: omit; gate
+// view: omit + a history_gaps entry). It applies the #5683 projections: a
+// live verifying entry's derived phase and verify_* fields, and, when
+// refusalVisible (headOfLineWireRefusalVisible), merge_refusal and the
+// note's refusal clause.
+func (s *Server) mergeCandidateQueuePayloadForCaller(ctx context.Context, runID uuid.UUID, refusalVisible bool) (*runMergeCandidateQueuePayload, error) {
 	st, err := s.mergeCandidateQueueForRun(ctx, runID)
 	if err != nil || st == nil {
 		return nil, err
@@ -700,8 +717,11 @@ func (s *Server) mergeCandidateQueuePayloadFor(ctx context.Context, runID uuid.U
 		return out, nil
 	}
 	out.DispatchClaimOrphan = s.mergeCandidateDispatchClaimOrphanFor(ctx, e)
-	out.Note = "live: this run holds the " + e.BaseRef + " merge-candidate line (ADR-092) until its pull request merges, its pass fails or the run ends; phase " + string(e.Phase) +
-		mergeQueueOrphanNoteClause(out.DispatchClaimOrphan, e.Phase, e.ApprovalWaitStartedAt != nil)
+	proj := s.headOfLineWireProject(ctx, e.RunID.String(), string(e.State), string(e.Phase), e.AnchoredHeadSHA, refusalVisible)
+	out.Phase, out.headOfLineWireFields = proj.Phase, proj.Fields
+	out.Note = "live: this run holds the " + e.BaseRef + " merge-candidate line (ADR-092) until its pull request merges, its pass fails or the run ends; phase " + out.Phase +
+		mergeQueueOrphanNoteClause(out.DispatchClaimOrphan, e.Phase, e.ApprovalWaitStartedAt != nil) +
+		headOfLineWireRefusalNoteClause(out.MergeRefusal)
 	return out, nil
 }
 
@@ -2556,6 +2576,19 @@ func (s *Server) resolveRunForgeBaseURL(ctx context.Context, got *run.Run) strin
 	return s.cfg.GitLabBaseURL
 }
 
+// runDispatchHoldReadWrites reports whether GET /v0/runs/{id} may drive the
+// until_merged backstop's writes (#4762): an authenticated caller that is not
+// a run-bound agent token (whose read would otherwise write onto an
+// ancestor's chain) and whose account owns runRow, or runRow is untenanted
+// (enforceAccount's ownership predicate). Anyone else reads the pure
+// projection.
+func runDispatchHoldReadWrites(id Identity, runRow *run.Run) bool {
+	if id.IsAnonymous() || isRunBoundSubject(id.Subject) {
+		return false
+	}
+	return runRow.AccountID == "" || runRow.AccountID == id.AccountID
+}
+
 func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.RunRepo == nil {
 		s.writeError(w, r, http.StatusServiceUnavailable, "run_repo_unconfigured",
@@ -2647,15 +2680,32 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	// on another run's chain, and the run-bound audit categories are readable
 	// as same-run payload only (audit/categories.go). The held state,
 	// held_run_id, held_at and audit_sequence stay.
+	//
+	// until_merged (#4762): the read is the write-capable backstop
+	// (resolveRunDispatchHold commits a due auto-clear or unsatisfiable
+	// notice) only for runDispatchHoldReadWrites' caller; an anonymous, a
+	// run-bound or an other-account caller reads the pure projection and
+	// drives no write. A run-bound mcp:run: caller sees no until_merged
+	// detail on an OWN or inherited hold: the targets name other runs, the
+	// reason the run_dispatch_hold_set category is withheld from it whole
+	// (reads.go).
 	if !got.State.IsTerminal() {
-		hold, herr := s.resolveRunDispatchHold(r.Context(), got)
+		id := IdentityFrom(r.Context())
+		readHold := s.projectRunDispatchHold
+		if runDispatchHoldReadWrites(id, got) {
+			readHold = s.resolveRunDispatchHold
+		}
+		hold, herr := readHold(r.Context(), got)
 		if herr != nil {
 			s.cfg.Logger.Warn("dispatch hold read failed; reporting dispatch_hold_unavailable",
 				"run_id", runID.String(), "error", herr.Error())
 			resp.DispatchHoldUnavailable = true
 		} else {
-			if hold != nil && hold.Inherited && strings.HasPrefix(IdentityFrom(r.Context()).Subject, "mcp:run:") {
-				hold.Reason, hold.HeldBy = "", ""
+			if hold != nil && isRunBoundSubject(id.Subject) {
+				if hold.Inherited {
+					hold.Reason, hold.HeldBy = "", ""
+				}
+				hold.UntilMerged, hold.UntilMergedUnsatisfiable, hold.UntilMergedSatisfied = nil, nil, false
 			}
 			resp.DispatchHold = hold
 		}
@@ -2870,7 +2920,7 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	// Merge-candidate queue surface (ADR-092 / E83.85 / #4200): single-run
 	// read ONLY, best-effort — a store read error warn-logs and omits the
 	// block rather than failing the read.
-	if mcq, qerr := s.mergeCandidateQueuePayloadFor(r.Context(), runID); qerr != nil {
+	if mcq, qerr := s.mergeCandidateQueuePayloadForCaller(r.Context(), runID, headOfLineWireRefusalVisible(IdentityFrom(r.Context()))); qerr != nil {
 		s.cfg.Logger.Warn("read merge-candidate queue entry failed; omitting merge_candidate_queue",
 			"run_id", runID.String(), "error", qerr.Error())
 	} else {
@@ -4011,6 +4061,30 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 			err.Error(), nil)
 		return
 	}
+	// include=merge_candidate_pass (#5683): opt-in, repeated or
+	// comma-separated. An unrecognised value is a 400 (it was ignored before
+	// #5683); the block names a pass awaiting a runner, so an anonymous
+	// caller is refused 401 and a run-bound one 403.
+	wantPass, badInclude := headOfLineWireParseInclude(q["include"])
+	if badInclude != "" {
+		s.writeError(w, r, http.StatusBadRequest, "validation_failed",
+			"include must be merge_candidate_pass",
+			map[string]any{"field": "include", "got": badInclude, "allowed": []string{headOfLineWireIncludePass}})
+		return
+	}
+	if wantPass {
+		id := IdentityFrom(r.Context())
+		if id.IsAnonymous() {
+			s.writeError(w, r, http.StatusUnauthorized, "authentication_required",
+				"include=merge_candidate_pass requires an authenticated caller", nil)
+			return
+		}
+		if isRunBoundSubject(id.Subject) {
+			s.writeError(w, r, http.StatusForbidden, "run_token_forbidden",
+				"a run-bound agent token may not read include=merge_candidate_pass; it names other runs' passes", nil)
+			return
+		}
+	}
 	stateFilter := q.Get("state")
 	if stateFilter != "" {
 		if _, ok := validRunStates[stateFilter]; !ok {
@@ -4109,6 +4183,9 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		items = append(items, toRunResponse(ru))
+	}
+	if wantPass {
+		s.headOfLineWirePassBlocks(r.Context(), items)
 	}
 	s.writeJSON(w, r, http.StatusOK, map[string]any{
 		"items":       items,

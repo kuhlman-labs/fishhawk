@@ -566,7 +566,8 @@ type bindingAssertionEvidence struct {
 // CROSS-MODULE WIRE CONTRACT: mirrored by backend/internal/bundle's
 // VerifyRunEvidence (#5529). The json tags MUST stay identical; the pair is
 // registered in backend/internal/wirecontract's manifest and the marshaled
-// bytes are pinned by the shared golden testdata/wire/gate_verify_run_failures.json.
+// bytes are pinned by the shared goldens testdata/wire/gate_verify_run_failures.json
+// and (for no_verdict, #5812) testdata/wire/gate_verify_run_no_verdict.json.
 type verifyRunEvidence struct {
 	Command       string `json:"command"`
 	ExitCode      int    `json:"exit_code"`
@@ -583,6 +584,15 @@ type verifyRunEvidence struct {
 	// output carries no signal line; additive/omitempty, so older bundles
 	// decode to "".
 	Failures string `json:"failures,omitempty"`
+	// NoVerdict is the runner-declared no-verdict disposition (#5812) of a
+	// committed-tree verify that reached no verdict — one value of the CLOSED
+	// vocabulary in verifynoverdict.go (refused, unavailable, launch_failed,
+	// timed_out, lock_contended; oom_killed reserved for #5807). It is copied
+	// verbatim from the verify_run payload, which only
+	// runVerifyCommittedTreeEnv's stampVerifyRunNoVerdict sets, so it is
+	// present only on the run the gate declared; an executed run never
+	// carries it. Additive/omitempty: older bundles decode to "".
+	NoVerdict string `json:"no_verdict,omitempty"`
 	// Superseded is true when a LATER verify_run iteration superseded this
 	// one in the verify-fix loop (#651/#800), so it is NOT the committed-tree
 	// result — the loop re-ran the SAME gate on a newer tree and only the
@@ -711,6 +721,9 @@ func composeGateEvidence(events []agent.Event, declaredScopeCount int, records .
 				Outcome  string `json:"outcome"`
 				HeadSHA  string `json:"head_sha"`
 				TreeSHA  string `json:"tree_sha"`
+				// NoVerdict (#5812): the runner's own closed-vocabulary
+				// declaration, never derived from the untrusted output.
+				NoVerdict string `json:"no_verdict"`
 			}
 			if json.Unmarshal(e.Payload, &w) != nil {
 				continue
@@ -730,6 +743,7 @@ func composeGateEvidence(events []agent.Event, declaredScopeCount int, records .
 				OutputTail:    tail,
 				TailTruncated: truncated,
 				Failures:      failures,
+				NoVerdict:     w.NoVerdict,
 			})
 		case "verify_summary":
 			var w struct {

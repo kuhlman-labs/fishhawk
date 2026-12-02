@@ -54,6 +54,12 @@ import (
 //     campaign_driver_act_awaiting_operator for the stage the act itself parked.
 //     Resolved once that stage leaves the park episode the row names
 //     (pageEventResolved).
+//   - an operator dispatch hold set `until_merged` names a target that can no
+//     longer merge (#4762): the server wrote
+//     run_dispatch_hold_until_merged_unsatisfiable on the HELD run's chain, once
+//     per (set_sequence, target), and the hold stays set. Resolved only when the
+//     hold episode the row names ends (pageEventResolved,
+//     untilMergedPageResolved).
 //
 // Dedup is per source audit event: each ping records the originating
 // entry's audit Sequence on CategoryAnchorPingPosted, so a re-render of
@@ -85,6 +91,34 @@ type pageEvent struct {
 	// stallNextActions set, else "". The parent arm of stallPageResolved
 	// reads it (a fishhawk_resume_run page needs a live parent).
 	nextAction string
+	// setSequence is set only for the #4762 until_merged page: the audit
+	// Sequence of the run_dispatch_hold_set row whose episode the notice was
+	// written for. untilMergedPageResolved resolves the page only when THAT
+	// episode ends.
+	setSequence int64
+}
+
+// The #4762 until_merged page. The kind token differs from the server's audit
+// category (run_dispatch_hold_until_merged_unsatisfiable) so each case label in
+// this file stays unique. Like the stall categories, that category is matched
+// by an inline case literal in pageClassEvents: this package only reads it, and
+// its writer (server/run_dispatch_hold_until_merged.go) owns its
+// audit.KnownCategories entry. The cleared literal is duplicated from
+// server/run_dispatch_hold.go because this package cannot import server.
+const (
+	pageKindDispatchHoldUntilMergedUnsatisfiable = "dispatch_hold_until_merged_unsatisfiable"
+	categoryRunDispatchHoldCleared               = "run_dispatch_hold_cleared"
+)
+
+// untilMergedUnsatisfiableReasons is the closed reason set a notice row may
+// name, each with the phrase the page renders and the revive remedy that can
+// return the target to pending ("" when none can: nothing un-cancels a run). A
+// payload reason outside the set renders a generic phrase with no token and
+// no revive remedy, so no payload string reaches the comment body.
+var untilMergedUnsatisfiableReasons = map[string]struct{ phrase, revive string }{
+	"run_cancelled":           {phrase: "its run was cancelled"},
+	"run_failed":              {phrase: "its run failed", revive: "revive the target with `fishhawk_revive_run`"},
+	"pr_closed_without_merge": {phrase: "its PR was closed without merging", revive: "reopen the target's PR so its run is revived"},
 }
 
 // Stall-watch page kinds (#5497). The kind tokens differ from the server's
@@ -101,6 +135,10 @@ const (
 // server.CategoryCampaignDriverActAwaitingOperator. The token differs from the
 // category so each case label in this file stays unique.
 const pageKindDriverActAwaitingOperator = "driver_act_awaiting_operator_dispatch"
+
+// pageKindMergeBaseOverdue is the ADR-152 D2 (#4832) page kind projected from
+// server.CategoryMergeBaseOccupancyOverdue (ping_merge_base.go).
+const pageKindMergeBaseOverdue = "merge_base_overdue"
 
 // stallNextActions is the closed next-action set a stall row may name. A
 // payload next_action outside it renders the generic remedy line instead, so
@@ -316,6 +354,11 @@ func pageClassEvents(entries []*audit.Entry, stages []*run.Stage) []pageEvent {
 			if ev, ok := driverActPageEvent(e, stages); ok {
 				out = append(out, ev)
 			}
+		case "merge_base_occupancy_overdue":
+			// ADR-152 D2 (#4832): see ping_merge_base.go.
+			if ev, ok := mergeBaseOverduePageEvent(e); ok {
+				out = append(out, ev)
+			}
 		case "stage_failed_awaiting_operator":
 			// #5497 (server.CategoryStageFailedAwaitingOperator): the stall
 			// watch found a failed stage with no operator or driver act past its
@@ -327,6 +370,13 @@ func pageClassEvents(entries []*audit.Entry, stages []*run.Stage) []pageEvent {
 			// #5497 (server.CategoryChildDispatchAwaitingOperator): the stall
 			// watch found a dispatchable decomposition child nobody dispatched.
 			if ev, ok := stallPageEvent(e, pageKindChildDispatchStalled, stages); ok {
+				out = append(out, ev)
+			}
+		case "run_dispatch_hold_until_merged_unsatisfiable":
+			// #4762: an until_merged target of this run's dispatch hold can no
+			// longer merge, so the hold will not release itself. Pings-only, like
+			// acceptance_reopen_awaiting_operator; the server fires it detached.
+			if ev, ok := untilMergedPageEvent(e); ok {
 				out = append(out, ev)
 			}
 		case "ci_failure_retry_dispatched":
@@ -510,6 +560,83 @@ func driverActPageEvent(e *audit.Entry, stages []*run.Stage) (pageEvent, bool) {
 	}, true
 }
 
+// untilMergedPageEvent builds the #4762 until_merged page from a
+// run_dispatch_hold_until_merged_unsatisfiable row ({set_sequence,
+// target_run_id, target_ref, target_pr_number?, reason}). It emits an event
+// only when set_sequence is positive and target_run_id parses as a UUID: the
+// resolution needs the episode, and the body needs a target it can name. The
+// message is built ONLY from server-owned text: a fixed lead, the target named
+// by its PR number when target_pr_number is positive, else by its canonical
+// run id, the reason phrase and token only when the reason is in the closed
+// untilMergedUnsatisfiableReasons set, and the fixed remedies. target_ref and
+// every other payload string never reach the body, and the row carries no
+// operator reason to render.
+func untilMergedPageEvent(e *audit.Entry) (pageEvent, bool) {
+	if len(e.Payload) == 0 {
+		return pageEvent{}, false
+	}
+	var p struct {
+		SetSequence    int64  `json:"set_sequence"`
+		TargetRunID    string `json:"target_run_id"`
+		TargetPRNumber int64  `json:"target_pr_number"`
+		Reason         string `json:"reason"`
+	}
+	if err := json.Unmarshal(e.Payload, &p); err != nil {
+		return pageEvent{}, false
+	}
+	targetRun, err := uuid.Parse(p.TargetRunID)
+	if err != nil || p.SetSequence <= 0 {
+		return pageEvent{}, false
+	}
+	target := "run " + targetRun.String()
+	if p.TargetPRNumber > 0 {
+		target = fmt.Sprintf("PR #%d", p.TargetPRNumber)
+	}
+	because := "it can no longer merge"
+	remedy := "clear it with `fishhawk_hold_dispatch` action `clear`"
+	if r, ok := untilMergedUnsatisfiableReasons[p.Reason]; ok {
+		because = r.phrase + " (`" + p.Reason + "`)"
+		if r.revive != "" {
+			remedy += ", or " + r.revive
+		}
+	}
+	return pageEvent{
+		sequence:    e.Sequence,
+		kind:        pageKindDispatchHoldUntilMergedUnsatisfiable,
+		message:     "⛔ This run's dispatch hold waits for " + target + " to merge, and it cannot: " + because + ". The hold stays set — " + remedy + ".",
+		setSequence: p.SetSequence,
+	}, true
+}
+
+// untilMergedPageResolved reports whether the hold episode a #4762 until_merged
+// page names has ended, the same rule the server's episode derivation applies:
+// a run_dispatch_hold_cleared row whose clears_set_sequence EQUALS the page's
+// set sequence, or a LEGACY cleared row (no clears_set_sequence) with a
+// Sequence after it. A clear stamped for a different set sequence never
+// resolves it, so a clear of an older or newer episode leaves this page live. A
+// cleared payload that does not decode counts as legacy: before #4762 every
+// cleared row ended the hold whatever its payload.
+func untilMergedPageResolved(ev pageEvent, entries []*audit.Entry) bool {
+	for _, e := range entries {
+		if e.Category != categoryRunDispatchHoldCleared {
+			continue
+		}
+		var p struct {
+			ClearsSetSequence *int64 `json:"clears_set_sequence"`
+		}
+		if len(e.Payload) > 0 && json.Unmarshal(e.Payload, &p) == nil && p.ClearsSetSequence != nil {
+			if *p.ClearsSetSequence == ev.setSequence {
+				return true
+			}
+			continue
+		}
+		if e.Sequence > ev.setSequence {
+			return true
+		}
+	}
+	return false
+}
+
 // driverActPageResolved reports whether a #5562 driver-act page is resolved:
 // the named stage is absent, has left awaiting_host_dispatch, or is parked in
 // a LATER episode than the one the row names, or the run is terminal.
@@ -624,10 +751,10 @@ func (m *stallParentMemo) get(ctx context.Context, ev pageEvent) (*run.Run, erro
 }
 
 // pageEventResolved reports whether a resolvable page event (a reviewer
-// reject, the #5308 acceptance dispatch page, a #5497 stall page or the #5562
-// driver-act page) has
-// already been resolved by a LATER audit entry or, for a stall page, by the
-// end of its episode, in which case firePings
+// reject, the #5308 acceptance dispatch page, a #5497 stall page, the #5562
+// driver-act page or the #4762 until_merged page) has
+// already been resolved by a LATER audit entry or, for a stall or until_merged
+// page, by the end of its episode, in which case firePings
 // records the dedup row but SKIPS the actual comment: the page would arrive
 // stale (the operator has already acted on the concern). This matters for
 // the new immediate-dispatch path (#1786) — under the old batched path the
@@ -636,7 +763,8 @@ func (m *stallParentMemo) get(ctx context.Context, ev pageEvent) (*run.Run, erro
 // the resolving entry lands on a later re-render.
 //
 // Only the reviewer-reject kinds, the #5308 acceptance dispatch page, the
-// two #5497 stall kinds and the #5562 driver-act page are resolvable; every other page class (a must_page_human park, a CI failure, an
+// two #5497 stall kinds, the #5562 driver-act page and the #4762 until_merged
+// page are resolvable; every other page class (a must_page_human park, a CI failure, an
 // acceptance triage page, either crew escalation kind) always pages and returns
 // false.
 //
@@ -657,6 +785,10 @@ func (m *stallParentMemo) get(ctx context.Context, ev pageEvent) (*run.Run, erro
 //     driverActPageResolved over the CURRENT stages and run row: the named
 //     stage left awaiting_host_dispatch (it was dispatched or is absent), is
 //     parked in a later episode, or the run is terminal.
+//   - dispatch_hold_until_merged_unsatisfiable (#4762) — resolved by
+//     untilMergedPageResolved: a run_dispatch_hold_cleared row ended the hold
+//     episode (set sequence) the notice names. A clear of another episode
+//     does not resolve it.
 //
 // stages and r are the caller's already-loaded stage list and run row (both
 // firePings and PushChannel.firePushes have them); parent is the
@@ -677,6 +809,10 @@ func pageEventResolved(ev pageEvent, entries []*audit.Entry, stages []*run.Stage
 			hasLaterCategory(entries, ev.sequence, "acceptance_outcome_recorded")
 	case pageKindDriverActAwaitingOperator:
 		return driverActPageResolved(ev, stages, r)
+	case pageKindMergeBaseOverdue:
+		return mergeBaseOverduePageResolved(ev, entries)
+	case pageKindDispatchHoldUntilMergedUnsatisfiable:
+		return untilMergedPageResolved(ev, entries)
 	default:
 		return false
 	}

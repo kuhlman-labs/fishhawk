@@ -544,6 +544,47 @@ restarts the clock. A page whose episode has ended, for example because the
 stage was retried or dispatched or the run was cancelled, is never posted. The
 contract and residuals are in `backend/internal/stallwatch/README.md`.
 
+### Merge-base occupancy overdue (`merge_base_overdue` page)
+
+ADR-152 D2 (#4832). With `--enable-stall-watch` (off by default in
+fishhawkd), the watch pages when a run's merge dispatch has occupied its base
+past the ADR-112 merge-queue approval wait (not `--stall-watch-threshold`).
+While it stands, no other queue entry on that base is admitted. The page names
+the remedy by `claim_state` and path:
+
+- inline `dispatched`: the crash-left sweep marks a lost dispatch
+  `dispatch_failed`; otherwise merge or close the pull request.
+- queue or delegated `dispatched` (an orphan with no active entry included):
+  `fishhawk_reconcile_merge`, or merge or close the pull request.
+- `dispatch_failed`: re-arm the claim (mergequeue README § Merge-dispatch
+  ledger) and re-invoke `fishhawk_merge_run`, or merge or close the pull
+  request.
+- no claim: merge or close the pull request.
+
+The page resolves when the occupancy ends (a later
+`merge_base_occupancy_ended` row for the same `occupied_since`); cancelling
+the run does not resolve it.
+
+### Dispatch hold that will not release itself (`until_merged` page)
+
+A `fishhawk_hold_dispatch` set with `until_merged` releases itself once every
+named target has merged. When a target can no longer merge, the server leaves
+the hold set and pages once per (hold episode, target):
+
+- **`dispatch_hold_until_merged_unsatisfiable`** (audit category
+  `run_dispatch_hold_until_merged_unsatisfiable`, on the HELD run's chain). The
+  page names the target, by PR number or run id, and the reason: `run_cancelled`,
+  `run_failed` or `pr_closed_without_merge`. Release the hold with
+  `fishhawk_hold_dispatch` action `clear`. Otherwise bring the target back to
+  pending: `fishhawk_revive_run` for a failed target, or reopen the PR when that
+  reopen revives the target's run. A cancelled target cannot come back. A
+  review-less target's reopened PR writes no revive row, so it stays
+  unsatisfiable until it merges.
+
+The page resolves only when the hold episode it names ends: a clear stamped for
+that set, or a legacy clear after it. A clear of another episode leaves it live.
+The contract is in `backend/internal/server/docs/dispatch.md`.
+
 ### What a retry actually reaches (`fishhawk_retry_stage`, [E45.89 / #3624](https://github.com/kuhlman-labs/fishhawk/issues/3624))
 
 `fishhawk_retry_stage` **never spawns a runner.** It re-opens the stage and hands

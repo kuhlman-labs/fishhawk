@@ -54,18 +54,20 @@ merge-ready merges nothing and answers 409 `merge_checks_pending` with reason
 `not_merge_ready`, naming the state and whether waiting can clear it.
 
 Before that check, the merge verb refuses while another run in the same
-repository has an implement stage dispatched or running whose planned files
-include a path this pull request changes (409
-`overlapping_implement_in_flight`): merging would move the base under that
-agent. Runs that are only planned or parked do not block, and neither does the
-run's own decomposition lineage. Another run's verify-only merge-candidate pass
-does not block either, since it writes nothing. An overlap made only of documentation (paths
-under `docs/` or ending in `.md`) does not block either: the other run meets it
-as a rebase conflict instead. One shared code path still blocks, and the
-refusal then lists every shared path. When a live implement exists elsewhere and the
-overlap cannot be decided (a truncated forge compare, a run whose scope does
-not resolve, a GitLab run whose changed paths cannot be read), the verb refuses
-409 `overlap_undetermined`; a read failure is 502 `overlap_check_failed`.
+repository has a conflict-resolution pass live whose planned files include a
+path this pull request changes (409 `overlapping_implement_in_flight`): merging
+would move the base under that pass and leave its resolution stale. A pass is
+live while its implement stage is dispatched or running and its trigger is not
+yet consumed; if that state cannot be determined, the stage counts as live. An
+ordinary implement, a fix-up and a verify-only merge-candidate pass do not
+block, and neither does the run's own decomposition lineage. An overlap made
+only of documentation (paths under `docs/` or ending in `.md`) does not block
+either: the other run meets it as a rebase conflict instead. One shared code
+path still blocks, and the refusal then lists every shared path. When a live
+conflict-resolution pass exists elsewhere and the overlap cannot be decided (a
+truncated forge compare, a run whose scope does not resolve, a GitLab run whose
+changed paths cannot be read), the verb refuses 409 `overlap_undetermined`; a
+read failure is 502 `overlap_check_failed`.
 To a caller holding `read:audit`, the refusal names the blocking run and
 stage; otherwise it gives counts. To merge anyway, send
 `allow_overlap: true` with an `overlap_reason`: the override is recorded on the
@@ -89,6 +91,26 @@ the behind check, naming the run's place in the queue and the run holding the
 line; admission is automatic, so the next step is a status read.
 `GET /v0/runs/{run_id}` and the gate view carry the run's queue entry as
 `merge_candidate_queue` (state, position, the live run and the anchored head).
+
+A pull request that is level with its base still does not merge inline while
+another run owns that base: a live or held merge-queue entry, an unresolved
+landing reservation, or another run's merge that has not yet been observed
+merged or closed (ADR-152). A run's own queue entry counts only when it
+carries no merge intent (ADR-152 Amendment A2). The merge
+verb then queues the run at the tail with merge intent and answers 202 with
+`base_owned: true`, recording no merge verdict and calling the forge for
+nothing. A run that cannot join the line answers 409 `merge_queue_owns_base`
+with nothing recorded, and so does a run whose base Fishhawk could not
+resolve. If another run takes the base between the ownership read and the
+merge claim, the 409 carries `backstop: true`; nothing is written to the
+forge, and calling the merge verb again queues the run, unless Fishhawk could
+not resolve the run's base: then a retry is refused the same way until no
+base of the repository is owned. A run whose own earlier merge has an
+uncertain outcome on another base answers 409 `merge_occupancy_uncertain`
+until its pull request is observed merged or closed. A failed ownership
+read refuses with 503 `merge_queue_unreadable`. Without `read:audit`, these
+answers give counts in place of the other runs' ids. The delegated merge and
+the `auto_merge` stage do not take this check yet.
 
 A decomposed parent's consolidated pull request can also fall behind while it
 waits for review: once its base branch moves past the head, the merge verb
@@ -244,7 +266,9 @@ server sets the capacity limit, not the request. It uses a valid
 account and the marker's `host`, else fishhawkd's `--default-host-capacity`
 (`FISHHAWKD_DEFAULT_HOST_CAPACITY`), else 3. A dispatcher can also declare
 `host_implement_limit`, which caps `local-implement:<host>` at the lower of
-the workflow's value and the declared one. The optional body field `capacity`
+the workflow's value and the declared one; with no fresh declaration,
+fishhawkd's `--default-host-implement-limit` (`FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT`)
+is the host value instead. Neither raises the workflow's value. The optional body field `capacity`
 (1 to 64, which the MCP server sends from `FISHHAWK_HOST_CAPACITY`) is still
 checked, but it does not size admission. When it differs from the governing
 value, the 200 carries `capacity_warning` and the queued 409 carries
@@ -434,7 +458,7 @@ The v0 REST API exposes **197 operations** across the paths below, generated fro
 | `POST` | `/v0/stages/{stage_id}/fixup` | Route advisory implement-review concerns back to the agent |
 | `POST` | `/v0/runs/{run_id}/merge-queue/promote` | Promote a held merge-queue entry to the head of its base's line, or directly behind an entry it may never displace |
 | `POST` | `/v0/runs/{run_id}/merge-queue/withdraw` | Withdraw the merge intent of a yielded merge-queue entry |
-| `POST` | `/v0/runs/{run_id}/dispatch-hold` | Set or clear an operator dispatch hold on a run |
+| `POST` | `/v0/runs/{run_id}/dispatch-hold` | Set (optionally until named runs or PRs merge) or clear an operator dispatch hold on a run |
 | `POST` | `/v0/runs/{run_id}/split-filing/resume` | Resume a stopped split-proposal child filing |
 | `POST` | `/v0/stages/{stage_id}/concurrency/promote` | Promote a queued waiter to the front of its concurrency group |
 | `POST` | `/v0/concerns/{concern_id}/waive` | Waive an open review concern with an audited reason |
