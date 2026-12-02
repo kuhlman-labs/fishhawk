@@ -806,7 +806,9 @@ train state (`TestReorderStep_NoTrainRowFastPath`).
   `head_changed`, `base_changed`, `entry_merged`, `entry_ejected`,
   `entry_dropped`, `entry_unadmitted`, `entry_yielded`, `yield_cleared`,
   `promoted`, `intent_withdrawn`, `merge_conflict`, `barrier_changed`,
-  `train_stopped`, `base_tree_changed`, `depth_changed`, `branch_missing`.
+  `train_stopped`, `base_tree_changed`, `depth_changed`, `branch_missing`,
+  `operator_window` (ADR-156 D3: a candidate build whose result commits
+  while an operator merge window stands; § "Operator merge window").
 - **Order-changing writes** (each through `reorderStep`): `Enqueue`'s insert
   (`entry_joined`), base-change drop on the old base (`base_changed`), and
   same-base re-anchor arm (`head_changed`, then the held-entry yield mark,
@@ -997,6 +999,102 @@ lock"), then the base xact lock, then rows: `BaseOwnership`,
 lock; `EndMergeBaseOccupancy` and `WithStandingOccupancy` read the
 occupancy's base UNLOCKED first, so they too take no row lock before the
 advisory lock.
+
+## Operator merge window
+
+ADR-156 (#5753): an operator schedules an outside merge of ONE run-less pull
+request on a base between line turns. `store_window.go` is the
+`MergeWindowStore` capability on `PostgresStore`; callers reach it through a
+type assertion, so fakes are untouched.
+
+- **Record (0127).** `merge_windows`: one row per window, per (account,
+  repo, base ref). `account_id` is the caller's account, never the request
+  body; `opened_by` / `closed_by` are server-derived actors. At most ONE
+  window STANDS (`closed_at IS NULL`) per base: `OpenMergeWindow` refuses
+  `ErrMergeWindowExists` under the base lock, and the partial unique index
+  over `COALESCE(account_id, nil UUID)` is the backstop (its 23505 is not
+  mapped to the typed error). A window WAITS until `effective_at` is set,
+  and is IN EFFECT from then until it closes. RLS is off, as for 0101/0108/
+  0126; every statement carries an explicit account predicate.
+- **Open.** One transaction under `lockKey(base)`: the one-window check,
+  then the PR-has-run check, then the INSERT, then the caller's `Record`
+  before COMMIT. The PR-has-run check selects the runs in the base's account
+  and repository that are non-terminal or hold an active entry and compares
+  `PRNumberOf(pull_request_url)` with the requested number, so URL text
+  equality is never the test (`ErrMergeWindowPRHasRun`). It runs at open
+  only: a run that later adopts the pull request is not re-checked (an
+  accepted residual, X8e).
+- **Close.** `ReleaseMergeWindow` (reason `released`, `closed_by` the
+  actor; scoped to the caller's account and repository, `ErrMergeWindowNotFound`
+  outside it; any operator allowed to release may release any window in
+  scope, not only its opener) and `CloseMergeWindow` (`pr_merged` with an
+  optional `merge_commit_sha`, or `pr_closed`). Both are idempotent: an
+  already-closed window answers `closed=false` and writes nothing.
+- **Bounds (D6).** `wait_bound_seconds` runs from `opened_at`,
+  `open_bound_seconds` from `effective_at`; the server resolves both (the
+  per-request override, else configuration). `PageWaitOverdue` stamps
+  `wait_paged_at` ONCE on a waiting window past its wait bound and never
+  closes it; `ExpireOpenBound` closes an in-effect window past its open bound
+  with `open_bound_expired`, once. Each window is its own transaction under
+  its base lock with `Record` before COMMIT. Both read only stored
+  timestamps on the database clock (`clock_timestamp()`), never the forge,
+  so the bounds survive a restart and a failing forge read never extends or
+  suppresses them (X7).
+- **Forge error.** `RecordWindowForgeError` stamps `last_forge_error` /
+  `_at` on a standing window; the server passes only a sanitised detail and
+  the store truncates to `MaxWindowForgeErrorBytes` (512) on a rune boundary
+  as a backstop (the column CHECK caps it too). `ClearWindowForgeError`
+  clears both after a good read.
+- **Take-effect (D4).** `TryTakeEffect` re-reads the window under its base
+  lock and stamps `effective_at` only when NONE of these stands, each a
+  separate named check (`TakeEffectBlockers`):
+  (a) `running_pass`: a live entry in phase `verifying`; a candidate in
+  state `verifying` with `pass_started_at` set (0127; a built candidate whose
+  pass has not started does not block); or a live entry whose run holds an
+  unsettled non-`fan_in` merge-candidate trigger (no same-stage
+  `merge_candidate_verified` row at a later chain sequence), whatever the
+  entry's phase, so a started pass is visible from its trigger append until
+  it settles;
+  (b) `landing_head`: a live entry in phase `passed` with merge intent;
+  (c) `green_prefix`: the position-1 candidate `passed`, its entry active
+  and neither yielded nor train-conflict held (a yielded or held entry needs
+  re-admission before it can land);
+  (d) `landing_reservation`: an unresolved landing reservation;
+  (e) `outstanding_dispatch`: an occupancy whose ledger claim is
+  `dispatched` or `dispatch_failed` (the claim row joined to its occupancy),
+  or a live entry in phase `merging` or `settling`.
+  It returns the blockers it saw; `Record` runs before COMMIT. A test-only
+  seam (`afterTakeEffectBlockerReadHook`) runs between the blocker read and
+  the UPDATE.
+- **Barrier seams (D3) for the barrier slice and #5648.**
+  `MergeWindowStandsTx(ctx, tx, base)` reads the standing window row-locked,
+  and `MergeWindowInEffectTx` narrows it to an in-effect one. Both REQUIRE
+  the caller to hold `lockKey(base)` in `tx`: admission, candidate creation
+  and pass start check them in the same transaction as their existing
+  compare-and-swap. `ErrMergeWindowBarrier` is their refusal;
+  `ErrMergeWindowInEffect` is the in-effect claim refusal; `Admission.Window`
+  names the window that kept an admission from admitting.
+- **Reads.** `StandingMergeWindows` (the pump tick, so a window-only base is
+  covered); `MergeWindowForBase` (unlocked: the queue read and #5721's
+  ADR-152 D4 record); `MergeWindowStands` and `MergeWindowInEffect` (their
+  `Tx` forms in their own transaction under the base lock: the X1 post-CAS
+  slot-grant re-check and the merge-on-pass hold); `BaseOccupancies`, which
+  lists each ledger-claim occupancy (`ledger_claim`, with its run) and an
+  IN-EFFECT window (`operator_window`, run nil, with its window id and pull
+  request). A waiting window is not an occupancy (D1). `OccupanciesForBase`
+  is unchanged.
+- **Pool identity (X8b).** `Pool()` answers the store's pool. The server
+  compares it with `audit.PostgresPool` of its (unwrapped) audit repository,
+  so a `Record` callback's `audit.AppendGlobalChainedTx` rides the same
+  database as the window write it records.
+- **Audit.** The `Record` callbacks append `merge_window_opened`,
+  `merge_window_in_effect`, `merge_window_wait_overdue` and
+  `merge_window_closed`: run-less global-chain rows, withheld from run-bound
+  and watch-seat readers (audit `categories.go`).
+- **Lock order.** As § "Atomicity and lock order": the in-process stage
+  admission fence (when held) before the base advisory lock, then rows. Every
+  window method reads the window's base unlocked first, then takes the base
+  lock, then re-reads the row `FOR UPDATE`.
 
 ## Atomicity and lock order
 

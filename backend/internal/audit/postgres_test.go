@@ -96,6 +96,20 @@ func appendEntry(t *testing.T, repo audit.Repository, runID uuid.UUID, category 
 	return e
 }
 
+// TestPostgresPool pins the pool-identity accessor (ADR-156 X8b): a
+// NewPostgresRepository repository answers its own pool, and any other
+// Repository (here the nil interface) answers false.
+func TestPostgresPool(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	got, ok := audit.PostgresPool(audit.NewPostgresRepository(pool))
+	if !ok || got != pool {
+		t.Fatalf("PostgresPool(postgres repo) = %p, %v; want %p, true", got, ok, pool)
+	}
+	if got, ok := audit.PostgresPool(nil); ok || got != nil {
+		t.Fatalf("PostgresPool(nil) = %p, %v; want nil, false", got, ok)
+	}
+}
+
 func TestPostgres_AppendAndGet(t *testing.T) {
 	pool := pgtest.NewPool(t)
 	repo := audit.NewPostgresRepository(pool)
