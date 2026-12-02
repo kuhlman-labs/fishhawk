@@ -1,0 +1,14 @@
+id: scenario:issue-5819/failing-module-named-in-every-lane-position
+statement: 'In the scripts/test-verify-scope fixture, a failing module in either lane position is named in `scripts/test: N of 2 modules failed:` and verify exits 1. This holds for the wide module (backend), the narrow module (cli) and both, on the patch-coverage verify path and on the plain path (FISHHAWK_SKIP_PATCH_COVERAGE=1).'
+verify_hint: 'CLI surface, the issue-4036 scenario shape: run `scripts/test-verify-scope --fixture <dir>`. Then, from <dir>, run `bash <dir>/scripts/test verify` with PATH=<dir>/bin:$PATH, FISHHAWK_TEST_LEASE_DIR=<dir>/leases and FIXTURE_GO_FAIL=backend, then FIXTURE_GO_FAIL=cli, then FIXTURE_GO_FAIL=''backend cli'', each with and without FISHHAWK_SKIP_PATCH_COVERAGE=1. Observe exit code 1 and the stderr summary `N of 2 modules failed:` followed by the matching `  - ./<module>` lines.'
+steps: 'Posture B: in the sanctioned checkout, scripts/test-verify-scope --fixture /tmp/acc5819/fx. In the fixture, for FIXTURE_GO_FAIL = backend, cli and ''backend cli'', each with and without FISHHAWK_SKIP_PATCH_COVERAGE=1, ran PATH=$PWD/bin:$PATH FISHHAWK_TEST_LEASE_DIR=$PWD/leases FIXTURE_GO_FAIL=<f> bash scripts/test verify (lanes on by default).'
+assertions:
+    expected: Exit 1, and 'N of 2 modules failed' naming each failing module.
+    observed_at_record: 'All six runs exited 1 and printed the lanes note. The summaries were ''1 of 2 modules failed: - ./backend'', ''1 of 2 modules failed: - ./cli'' and ''2 of 2 modules failed: - ./backend - ./cli'', the same on both paths.'
+    repro_handle: cd /tmp/acc5819/fx && PATH=$PWD/bin:$PATH FISHHAWK_TEST_LEASE_DIR=$PWD/leases FIXTURE_GO_FAIL=cli bash scripts/test verify
+origin:
+    issue: 5819
+    pr: 5891
+    run_id: 8f085177-50f5-47c8-a058-30c8a033b022
+    head_sha: f0a43d1fe4aeb9315d5e769f25cb03db0501d69d
+    recorded_at: 2026-12-02T04:51:37Z
