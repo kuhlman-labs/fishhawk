@@ -695,7 +695,7 @@ workflows:
           # rather than agent-output-invalid) is tracked separately in #3383.
           verify:
             command: "scripts/verify-change"
-            timeout: "40m"
+            timeout: "55m"
             max_iterations: 1
         # Advisory implement review: the same two providers read the diff
         # against the approved plan and surface verdicts, including a
@@ -1115,7 +1115,7 @@ workflows:
           reasoning_effort: medium
           verify:
             command: "scripts/verify-change"
-            timeout: "40m"
+            timeout: "55m"
             max_iterations: 1
         reviewers:
           authority: gating

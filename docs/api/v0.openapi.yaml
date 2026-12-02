@@ -29223,7 +29223,7 @@ paths:
             `runner_capability_absent`; no tree is recorded for this kind, so
             no `verified_tree_discarded` row is written). A current runner
             sends
-            `push-resume,merge-candidate-verify,child-push-resume,reverify-resume,review-obligation-resume,merge-candidate-train-verify`.
+            `push-resume,merge-candidate-verify,child-push-resume,reverify-resume,review-obligation-resume,merge-candidate-train-verify,stage-environment`.
             `review-obligation-resume` (ADR-140 D9, #5047) — this runner retains
             a required supplemental review across a held-commit resume. A
             non-empty `held_commit_review_obligation` served to a request
@@ -29246,6 +29246,13 @@ paths:
             on `POST /v0/runs/{run_id}/pull-request`; there it is the
             self-asserted `runner_train_capability: present` observation
             recorded on a `merge_candidate_verified` row, not proof.
+            `stage-environment` (ADR-115, #4019) — this runner decodes
+            `acceptance_stage_environment`, allocates a per-stage port block
+            and rebinds the declared target to it. A request WITHOUT it for
+            an acceptance stage whose target opts in is REFUSED
+            `409 stage_environment_capability_missing`: no prompt is built,
+            one WARN is logged and the stage is failed category C, so an
+            older runner never provisions it at the declared fixed port.
       responses:
         '200':
           description: Constructed prompt for the stage.
@@ -29690,6 +29697,21 @@ paths:
                       acceptance stage whose spec declares no target — the
                       runner then keeps its legacy
                       `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` behaviour.
+                  acceptance_stage_environment:
+                    type: boolean
+                    description: |
+                      True ONLY on an acceptance stage whose target opts into
+                      ADR-115's per-stage environment
+                      (`target.stage_environment: true`, #4019). The runner
+                      allocates a host-local port block, exports
+                      `FISHHAWK_STAGE_PORT_BASE`, `FISHHAWK_STAGE_NAMESPACE`
+                      and `FISHHAWK_STAGE_ID` to the named provisioner's hooks
+                      and the agent, and rebinds the declared target host to
+                      the allocated port. Absent (never `false`) on every other
+                      stage type and on an acceptance stage that has not opted
+                      in. Served only to a runner advertising
+                      `stage-environment`; any other runner is refused
+                      `409 stage_environment_capability_missing`.
                   acceptance_criteria_ids:
                     type: array
                     items: { type: string }
@@ -30024,6 +30046,7 @@ paths:
                       - `stage_not_runnable` — the stage is awaiting_approval, awaiting_children, succeeded, failed, or cancelled. `error.details.current_state` holds the stage's current state string and `error.details.stage_id` holds the stage UUID.
                       - `decomposed_scope_unresolved` — the run is a decomposed child of a plan that declares a decomposition, but its slice scope could not be resolved (its persisted `slice_index` is out of range for the parent plan's sub_plans, or the matched sub-plan declares no scope files). The dispatch fails closed rather than serving the parent's full scope (#1721). `error.details.run_id` holds the child run UUID, `error.details.slice_index` the child's 0-based slice index (`-1` when the row carries none), and `error.details.parent_run_id` the parent (decomposed_from) run UUID.
                       - `capability_absent` — the implement stage carries a live ADR-150 D3 TRAIN candidate verify trigger (cause `train_candidate`) and the request's `X-Fishhawk-Runner-Capabilities` does not carry both `merge-candidate-verify` and `merge-candidate-train-verify` (#5647). Checked before the depth-1 `runner_capability_missing` gate: no prompt is built, the pass is settled as `merge_candidate_verified{result: not_executed, runner_train_capability: absent}` (FailStage C, then restore to the pre-pass gate), and the candidate is never re-triggered (ADR-150 D1 clamps the base to depth 1). `error.details` carries `run_id`, `stage_id`, `required_capability`, `candidate_id`, `expected_head_sha`, `diff_base_sha` and `settled`. Remedy: rebuild the runner or bump the runner action pin.
+                      - `stage_environment_capability_missing` — the acceptance stage's target opts into ADR-115's per-stage environment (`target.stage_environment`, #4019) and the request's `X-Fishhawk-Runner-Capabilities` does not carry `stage-environment`. Checked right after the signature, before the liveness flip and any prompt construction: no prompt is built, one WARN `acceptance_stage_environment_runner_capability_missing` is logged, and the stage is failed category C with a reason led by `stage_environment_capability_missing`. `error.details` carries `run_id`, `stage_id`, `required_capability` and `failed` (false when the transition did not complete). Remedy: rebuild the runner from a release that advertises `stage-environment`, then retry the stage.
                       - `runner_capability_missing` — the implement stage carries a live ADR-090 merge-candidate verify trigger and the request's `X-Fishhawk-Runner-Capabilities` does not carry `merge-candidate-verify` (#4183). Checked right after the signature, before the liveness flip and any prompt construction: no prompt is built, the pass is settled as `merge_candidate_verified{result: not_executed}` (FailStage C, then restore to the pre-pass gate), and the head stays re-triggerable. `error.details` carries `run_id`, `stage_id`, `required_capability`, `expected_head_sha` and `settled` (false when the settlement did not complete; if the row could not be appended, nothing was transitioned and the trigger stays live). Remedy: rebuild the runner, then re-trigger the pass with `fishhawk_rebase_run_branch`.
         '422':
           description: |
@@ -30437,6 +30460,9 @@ paths:
                     type: string
                     pattern: '^[a-z][a-z0-9_]{0,31}$'
                     description: The acceptance stage's declared `target.provisioner` (ADR-086 decision 4 / #3796), served ONLY on acceptance stages — a registered provisioner NAME the runner resolves from its `FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_*` registry, or `none` for an externally managed target; never command text. Absent on every other stage type and on an acceptance stage whose spec declares no target (the runner keeps its legacy `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` behaviour).
+                  acceptance_stage_environment:
+                    type: boolean
+                    description: True ONLY on an acceptance stage whose target opts into ADR-115's per-stage environment (`target.stage_environment`, #4019), same derivation as the signed `/prompt`. Absent (never `false`) on every other stage type and on an acceptance stage that has not opted in. `/prompt-render` is never a runner, so it is not capability-gated.
                   acceptance_criteria_ids:
                     type: array
                     items: { type: string }
