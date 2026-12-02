@@ -805,6 +805,21 @@ It covers evidence assembly (`releaseevidence`) → notes render (`releasenotes`
 - Returns 503 when `AuditRepo` is nil (unconfigured), 400 on a bad `since` timestamp, 200 with `samples=0` when no data exists yet.
 - MCP surface: `fishhawk_runtime_calibration` tool in `backend/cmd/fishhawk-mcp/tools.go` — agents call this before writing a plan to self-correct `predicted_runtime_minutes`.
 
+## Operator merge window verbs (`merge_window_handlers.go`, ADR-156 / #5753)
+
+- `POST /v0/repos/{owner}/{name}/merge-windows` opens and
+  `POST /v0/repos/{owner}/{name}/merge-windows/{window_id}/release`
+  releases an operator merge window. Rungs before any write
+  (`mergeWindowAuthorize`): 401, 403 `run_token_forbidden`, 403
+  `insufficient_scope` (`write:runs`), the cookie member-write bound
+  (`enforceAccount(memberWrite, &run.Run{})`, the `watchMemberWrite`
+  pattern), 403 `repo_forbidden`; then 400 `validation_failed` and 503
+  `merge_queue_unconfigured` (`mergeWindowCapabilityOr503`). Neither route
+  is on the watch-seat allow-list. Open reads the named PR (installation via
+  `mergeWindowRepoInstallation`) before `OpenMergeWindow`, then tries to take
+  effect once. Tests: `merge_window_handlers_test.go`. Contract and residuals:
+  [merge-queue.md](merge-queue.md) § "Operator merge window".
+
 ## Watch status read (`GET /v0/repos/{owner}/{name}/watch-status`)
 
 ADR-151 D3, E116.3 / #5712 (partial delivery). Handler `watch_status.go`; pure

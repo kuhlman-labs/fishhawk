@@ -92,6 +92,12 @@ type mergeQueueBaseView struct {
 	// Wait is the enqueue-to-landing wait statistics; samples 0 without the
 	// mergequeue.LandingWaitReader capability.
 	Wait mergeQueueWaitView `json:"wait"`
+	// MergeWindow is the base's STANDING operator merge window (ADR-156,
+	// #5753): waiting or in_effect, with its sanitised last forge read error
+	// (X8a egress). Omitted when no window stands or the queue store keeps no
+	// windows. Set by handleGetMergeQueue only (the REST read; the MCP mirror
+	// is #5886), never by mergeQueueBaseViewFor.
+	MergeWindow *mergeWindowView `json:"merge_window,omitempty"`
 }
 
 // mergeQueueEntryView is one active entry.
@@ -380,6 +386,19 @@ func (s *Server) handleGetMergeQueue(w http.ResponseWriter, r *http.Request) {
 				bases = append(bases, b)
 			}
 		}
+		// A base with a standing merge window and no active entry is listed
+		// too, so a window-only base is visible (ADR-156).
+		windowBases, err := s.mergeWindowStandingBases(ctx, account, repo)
+		if err != nil {
+			s.writeError(w, r, http.StatusInternalServerError, "internal_error",
+				"list merge windows failed", nil)
+			return
+		}
+		for _, b := range windowBases {
+			if !slices.Contains(bases, b) {
+				bases = append(bases, b)
+			}
+		}
 	}
 
 	resp := mergeQueueReadResponse{Repo: repo, Bases: make([]mergeQueueBaseView, 0, len(bases))}
@@ -395,9 +414,50 @@ func (s *Server) handleGetMergeQueue(w http.ResponseWriter, r *http.Request) {
 		// The #5683 projections run here, never inside mergeQueueBaseViewFor,
 		// so the watch composer keeps the recorded phase.
 		s.headOfLineWireOverlayBase(ctx, &view, refusalVisible)
+		win, err := s.mergeWindowViewForBase(ctx, b)
+		if err != nil {
+			s.cfg.Logger.Warn("merge-queue read: merge window read failed", "repo", repo, "base_ref", b.BaseRef, "error", err.Error())
+			s.writeError(w, r, http.StatusInternalServerError, "internal_error",
+				"read the merge window failed", map[string]any{"base_ref": b.BaseRef})
+			return
+		}
+		view.MergeWindow = win
 		resp.Bases = append(resp.Bases, view)
 	}
 	s.writeJSON(w, r, http.StatusOK, resp)
+}
+
+// mergeWindowStandingBases lists the bases of repo in account with a standing
+// merge window; nil when the queue store keeps no windows.
+func (s *Server) mergeWindowStandingBases(ctx context.Context, account, repo string) ([]mergequeue.Base, error) {
+	if s.mergeWindows == nil {
+		return nil, nil
+	}
+	all, err := s.mergeWindows.store.StandingMergeWindows(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []mergequeue.Base
+	for _, w := range all {
+		if b := w.Base(); b.AccountID == account && b.Repo == repo {
+			out = append(out, b)
+		}
+	}
+	return out, nil
+}
+
+// mergeWindowViewForBase projects b's standing merge window, or nil. The
+// stored last_forge_error is sanitised again on this egress (X8a).
+func (s *Server) mergeWindowViewForBase(ctx context.Context, b mergequeue.Base) (*mergeWindowView, error) {
+	if s.mergeWindows == nil {
+		return nil, nil
+	}
+	w, err := s.mergeWindows.store.MergeWindowForBase(ctx, b)
+	if err != nil || w == nil || !w.Standing() {
+		return nil, err
+	}
+	v := mergeWindowViewOf(*w, time.Now())
+	return &v, nil
 }
 
 // errMergeQueueRunRepoUnwired is the head-of-line run read's error when no
