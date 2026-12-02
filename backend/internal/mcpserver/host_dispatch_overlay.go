@@ -113,11 +113,18 @@ var (
 	// that landed after the tick's own pause check).
 	hostDispatchPausedRefusals = map[string]bool{hdRefusePaused: true, hdRefusePauseCheck: true}
 	// hostDispatchHoldRefusals are deliberate holds: the stage waits for the
-	// campaign or for the operator (run_dispatch_held, E110.50 / #5486), and a
-	// hand dispatch would bypass the hold (the run hold's marker refuses it
-	// too). dispatch_hold_unavailable is NOT a hold: it stays on the default
+	// campaign, for the operator (run_dispatch_held, E110.50 / #5486) or for
+	// the release of a repository all stop (repository_all_stop, ADR-151 D5 /
+	// #5710), and a hand dispatch would bypass the hold (the marker refuses
+	// the run hold and the stop too). dispatch_hold_unavailable and
+	// repository_all_stop_unavailable are NOT holds: they stay on the default
 	// refusing arm, since nothing says the run is held.
-	hostDispatchHoldRefusals = map[string]bool{hdRefuseCampaignNotRunning: true, hostDispatchCampaignHeldCode: true, hdRefuseRunDispatchHeld: true}
+	hostDispatchHoldRefusals = map[string]bool{
+		hdRefuseCampaignNotRunning:   true,
+		hostDispatchCampaignHeldCode: true,
+		hdRefuseRunDispatchHeld:      true,
+		hdRefuseRepositoryAllStop:    true,
+	}
 	// hostDispatchWaitingRefusals clear on their own on a later tick.
 	// cap_reached:per_tick is global-only (never a per-run entry) and so is
 	// not listed.
@@ -143,11 +150,12 @@ var (
 // It reuses the code sets above in observeHostDispatch's own arm order, so the
 // server's heartbeat verdict and this overlay agree on every code: the paused
 // set reads paused, cap_reached:daily capped, budget_blocked budget_blocked
-// (before the hold set), the hold set held, the review-round set waiting,
-// lineage_lock_held waiting until hostDispatchLineageLockStuckAfter and
-// refusing after, the waiting set waiting, and every other code refusing
-// (budget_check_failed, dispatch_hold_unavailable, path_outside_allowed_roots
-// and working_dir_unbound included).
+// (before the hold set), the hold set held (repository_all_stop included),
+// the review-round set waiting, lineage_lock_held waiting until
+// hostDispatchLineageLockStuckAfter and refusing after, the waiting set
+// waiting, and every other code refusing (budget_check_failed,
+// dispatch_hold_unavailable, repository_all_stop_unavailable,
+// path_outside_allowed_roots and working_dir_unbound included).
 //
 // The review-round set reads waiting, NOT in_flight (#5489 condition H2): the
 // backend then keeps the item kind host_dispatcher, so this overlay still
@@ -553,6 +561,11 @@ func observeHostDispatch(p hostDispatchProbe, runID, stageID string, now time.Ti
 				// The detail names the held run and the remedy; the hold
 				// reason never reaches it (run.dispatch_hold.reason is data).
 				next = fmt.Sprintf("An operator dispatch hold parks this run%s. Clear it with fishhawk_hold_dispatch action clear on the held run (held_run_id) when its dispatches may resume; the dispatcher spawns the stage on the next tick. Do not dispatch past the hold.", detail)
+			}
+			if ref.Code == hdRefuseRepositoryAllStop {
+				// ADR-151 D5 / #5710: the detail names the stops by id only;
+				// a stop's reason and owner never reach it.
+				next = fmt.Sprintf("A repository all stop parks this run's new dispatches%s. Read the stop with fishhawk_all_stop action status, and release it with fishhawk_all_stop action release when dispatch may resume; the dispatcher spawns the stage on the next tick after every binding stop is released. Do not dispatch past the stop.", detail)
 			}
 			return obs, hostDispatchVerdict{Kind: hostDispatchAwaitKindHuman, Reason: hostDispatchReasonRefused, NextStep: next}
 		case hostDispatchReviewRoundRefusals[ref.Code]:

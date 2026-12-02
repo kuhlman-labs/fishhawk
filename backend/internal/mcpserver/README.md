@@ -563,11 +563,13 @@ type.
   say a hand `fishhawk_dispatch_stage` is not budget-gated and spends past the
   limit, and neither says no operator action is needed;
   `budget_check_failed` takes the default arm; the deliberate holds `campaign_not_running`,
-  `campaign_dispatch_held` and `run_dispatch_held` (`hostDispatchHoldRefusals`)
+  `campaign_dispatch_held`, `run_dispatch_held` and `repository_all_stop`
+  (`hostDispatchHoldRefusals`)
   read human / `host_dispatch_refused` cause-first, with no hand-dispatch
   advice (`run_dispatch_held`'s next_step names `fishhawk_hold_dispatch`
-  action clear on the held run; `dispatch_hold_unavailable` is not a hold and
-  takes the default arm);
+  action clear on the held run; `repository_all_stop`'s names
+  `fishhawk_all_stop`; `dispatch_hold_unavailable` and
+  `repository_all_stop_unavailable` are not holds and take the default arm);
   `cap_reached:max_in_flight`, `concurrency_slot_queued`,
   `host_memory_pressure`, `marker_not_transitioned`,
   `dependency_not_satisfied` and `wave_not_integrated`

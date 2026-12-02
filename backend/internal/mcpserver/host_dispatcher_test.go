@@ -57,6 +57,14 @@ type hdRun struct {
 	// skipped its own refusal would be admitted and spawn.
 	DispatchHold            *RunDispatchHold
 	DispatchHoldUnavailable bool
+	// AllStop / AllStopUnavailable are served as the run read's all_stop /
+	// all_stop_unavailable (ADR-151 D5 / #5710). The fake CAS marker does
+	// NOT model the server's stop guard, so a dispatcher that skipped its
+	// own early refusal would be admitted and spawn.
+	AllStop            *RunAllStop
+	AllStopUnavailable bool
+	// Repo is served as the run's repo; empty serves acme/widgets.
+	Repo string
 	// DispatchBudget is served under include=dispatch_budget (ADR-030
 	// Amendment A1 / #5473); nil serves {"status":"clear"}, so every spawn
 	// test that predates the budget gate keeps spawning. DispatchBudgetCode
@@ -142,8 +150,12 @@ func (b *hdBackend) runJSON(r *hdRun, include string) string {
 	if workflowID == "" {
 		workflowID = "feature_change"
 	}
+	repo := r.Repo
+	if repo == "" {
+		repo = "acme/widgets"
+	}
 	m := map[string]any{
-		"id": r.ID, "repo": "acme/widgets", "workflow_id": workflowID, "workflow_sha": "abc",
+		"id": r.ID, "repo": repo, "workflow_id": workflowID, "workflow_sha": "abc",
 		"trigger_source": "api", "state": r.State, "runner_kind": r.RunnerKind,
 		"forge": "github", "default_branch": "main", "retry_attempt": 0, "max_retries_snapshot": 0,
 	}
@@ -174,6 +186,12 @@ func (b *hdBackend) runJSON(r *hdRun, include string) string {
 	}
 	if r.DispatchHoldUnavailable {
 		m["dispatch_hold_unavailable"] = true
+	}
+	if r.AllStop != nil {
+		m["all_stop"] = r.AllStop
+	}
+	if r.AllStopUnavailable {
+		m["all_stop_unavailable"] = true
 	}
 	out, _ := json.Marshal(m)
 	return string(out)
@@ -2307,5 +2325,232 @@ func TestHdBudgetBlockedDetail_BoundsServerStrings(t *testing.T) {
 		if strings.Contains(adm, never) {
 			t.Errorf("admission detail %q names the live-only remedy %q", adm, never)
 		}
+	}
+}
+
+// The repository all stop fixtures (ADR-151 D5 / #5710). hdAllStopReason and
+// hdAllStopOwner are unique markers that must never reach a refusal detail or
+// next_step: the dispatcher names a stop by id only.
+const (
+	hdAllStopReason = "RSN-7f3c"
+	hdAllStopOwner  = "OWN-91ab"
+)
+
+// hdTestAllStop is a server-shaped all_stop block for repo with one stop per
+// id, each carrying the reason and owner markers (the render a same-partition
+// human sees, the widest one a dispatcher bearer could be shown).
+func hdTestAllStop(repo string, stopIDs ...string) *RunAllStop {
+	b := &RunAllStop{Repo: repo, NextStep: "fishhawk_all_stop",
+		ReleaseBy: AllStopReleaseBy{Rule: "the owner or a captain-tier human", Verb: "fishhawk_all_stop action release", OwnerSubjects: []string{hdAllStopOwner}}}
+	for _, id := range stopIDs {
+		b.Stops = append(b.Stops, AllStopStop{StopID: id, EngagedAt: time.Now().UTC(), Reason: hdAllStopReason, OwnerSubject: hdAllStopOwner, OwnerKind: "human"})
+	}
+	return b
+}
+
+// hdAssertAllStopDetail fails unless detail names every stop id and carries
+// neither the reason nor the owner marker.
+func hdAssertAllStopDetail(t *testing.T, detail string, stopIDs ...string) {
+	t.Helper()
+	for _, id := range stopIDs {
+		if !strings.Contains(detail, id) {
+			t.Errorf("detail %q does not name stop %s", detail, id)
+		}
+	}
+	for _, bad := range []string{hdAllStopReason, hdAllStopOwner} {
+		if strings.Contains(detail, bad) {
+			t.Errorf("detail %q carries the stop's prose %q; it must name stops by id only", detail, bad)
+		}
+	}
+	if !strings.Contains(detail, "fishhawk_all_stop") {
+		t.Errorf("detail %q does not name the fishhawk_all_stop remedy", detail)
+	}
+}
+
+// ADR-151 D5 / #5710 slice 7: a stale dead-runner re-spawn candidate whose run
+// read carries all_stop is refused repository_all_stop BEFORE the marker. The
+// fake marker answers 200 transitioned:false WITHOUT the block, so the
+// client's conversion cannot refuse it: only the early refusal stands between
+// the candidate and a marker POST plus a spawn. Nothing is posted, the
+// marker epoch's re-spawn is not consumed, the detail names the stop by id
+// only, and the run charges no per-tick budget. A released stop spawns.
+func TestHostDispatcher_StaleDeadRunnerNotRespawnedUnderAllStop(t *testing.T) {
+	h := newHDHarness(t)
+	r := staleRun(h, time.Hour)
+	stopID := uuid.NewString()
+	h.b.mu.Lock()
+	r.AllStop = hdTestAllStop("acme/widgets", stopID)
+	h.b.mu.Unlock()
+	o := h.eval(t, r)
+	if o.Spawned || o.Refusal != "repository_all_stop" || !o.Respawn {
+		t.Fatalf("stale candidate under a stop = %+v; want repository_all_stop on the re-spawn path, no spawn", o)
+	}
+	if o.CampaignRefused || o.Held || o.QueueEpisode || o.StopMarkers {
+		t.Fatalf("outcome = %+v; want no CampaignRefused / Held / QueueEpisode / StopMarkers (no per-tick charge)", o)
+	}
+	hdAssertAllStopDetail(t, o.Detail, stopID)
+	h.assertNothingPosted(t, "stale candidate under a stop")
+	if n := h.b.count(isLinkReq); n != 0 {
+		t.Errorf("stop drew %d campaign-link read(s); want 0 (the stop refuses first)", n)
+	}
+	if h.probeCalls() != 0 {
+		t.Errorf("stop ran the lineage-lock probe %d time(s); want 0", h.probeCalls())
+	}
+	st := r.Stages[0]
+	if !h.d.respawns.Allowed(st.ID, st.UpdatedAt) {
+		t.Fatal("a stopped stale stage consumed its marker epoch's re-spawn")
+	}
+	h.b.mu.Lock()
+	r.AllStop = nil
+	h.b.mu.Unlock()
+	if o := h.eval(t, r); !o.Spawned || !o.Respawn {
+		t.Fatalf("released stop = %+v; want the epoch's one re-spawn", o)
+	}
+}
+
+// ADR-151 D5 / #5710 slice 7: an UNREADABLE stop (all_stop_unavailable) is a
+// non-spawning refusal on both paths, fail closed: zero markers, acts, gate
+// admits and spawns, and the stale epoch is not consumed. A readable,
+// unstopped view spawns.
+func TestHostDispatcher_AllStopUnavailableRefusesEarly(t *testing.T) {
+	cases := []struct {
+		name    string
+		add     func(h *hdHarness) *hdRun
+		respawn bool
+	}{
+		{"fresh parked plan", func(h *hdHarness) *hdRun { return h.addRun(nil) }, false},
+		{"stale re-spawn candidate", func(h *hdHarness) *hdRun { return staleRun(h, time.Hour) }, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHDHarness(t)
+			r := tc.add(h)
+			h.b.mu.Lock()
+			r.AllStopUnavailable = true
+			h.b.mu.Unlock()
+			o := h.eval(t, r)
+			if o.Spawned || o.Refusal != "repository_all_stop_unavailable" || o.Respawn != tc.respawn {
+				t.Fatalf("unreadable stop = %+v; want repository_all_stop_unavailable (respawn %v), no spawn", o, tc.respawn)
+			}
+			if o.CampaignRefused || o.Held {
+				t.Fatalf("outcome = %+v; want no per-tick charge", o)
+			}
+			h.assertNothingPosted(t, "unreadable stop")
+			st := r.Stages[0]
+			if tc.respawn && !h.d.respawns.Allowed(st.ID, st.UpdatedAt) {
+				t.Fatal("an unreadable-stop stale stage consumed its marker epoch's re-spawn")
+			}
+			h.b.mu.Lock()
+			r.AllStopUnavailable = false
+			h.b.mu.Unlock()
+			if o := h.eval(t, r); !o.Spawned {
+				t.Fatalf("readable, unstopped = %+v; want spawned", o)
+			}
+		})
+	}
+}
+
+// ADR-151 D5 / #5710 slice 7, a negative pin: a stop never touches in-flight
+// work. A stage this process spawned, and one dispatched within the liveness
+// threshold, keep answering in_flight under a stop (and under an unreadable
+// stop).
+func TestHostDispatcher_InFlightStageUnchangedUnderAllStop(t *testing.T) {
+	h := newHDHarness(t)
+	r := h.addRun(nil)
+	if o := h.eval(t, r); !o.Spawned {
+		t.Fatalf("first evaluation = %+v; want spawned", o)
+	}
+	fresh := staleRun(h, time.Second)
+	h.b.mu.Lock()
+	r.AllStop = hdTestAllStop("acme/widgets", uuid.NewString())
+	fresh.AllStopUnavailable = true
+	h.b.mu.Unlock()
+	if o := h.eval(t, r); o.Refusal != hdRefuseInFlight {
+		t.Fatalf("own in-flight stage under a stop = %+v; want in_flight", o)
+	}
+	if o := h.eval(t, fresh); o.Refusal != hdRefuseInFlight {
+		t.Fatalf("recently dispatched stage under an unreadable stop = %+v; want in_flight", o)
+	}
+}
+
+// ADR-151 D5 / #5710 slice 7: a stop engaged between the run read and the
+// marker reaches the dispatcher as a marker refusal whose details carry the
+// stop's reason and owner. The recorded detail is rebuilt from the stop ids
+// only (apiError.Error() would append the marshalled details), the attempt
+// ends Held through fail(), and the gate reservation is returned. The 503
+// repository_all_stop_unavailable arm records its fixed text, never the
+// error's details.
+func TestHostDispatcher_MarkerAllStopRefusalDetail(t *testing.T) {
+	stopID := uuid.NewString()
+	cases := []struct {
+		name string
+		code int
+		body string
+		want string
+		ids  []string
+	}{
+		{"409 repository_all_stop", 409, fmt.Sprintf(`{"error":{"code":"repository_all_stop","message":"stopped","details":{"repo":"acme/widgets","stops":[{"stop_id":%q,"engaged_at":"2026-12-01T00:00:00Z","expired":false,"reason":%q,"owner_subject":%q,"owner_kind":"human"},{"stop_id":"not-a-uuid %s"}],"release_by":{"rule":"r","verb":"v","owner_subjects":[%q]},"next_step":"fishhawk_all_stop"}}}`,
+			stopID, hdAllStopReason, hdAllStopOwner, hdAllStopReason, hdAllStopOwner), hdRefuseRepositoryAllStop, []string{stopID}},
+		{"503 repository_all_stop_unavailable", 503, fmt.Sprintf(`{"error":{"code":"repository_all_stop_unavailable","message":"unavailable","details":{"reason":%q,"owner_subject":%q},"error_ref":"req-123"}}`,
+			hdAllStopReason, hdAllStopOwner), hdRefuseRepositoryAllStopUnavailable, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHDHarness(t)
+			r := h.addRun(nil)
+			h.b.marker = func(_, _ string) (int, string) { return tc.code, tc.body }
+			o := h.eval(t, r)
+			if o.Spawned || o.Refusal != tc.want {
+				t.Fatalf("marker-stopped attempt = %+v; want %s, no spawn", o, tc.want)
+			}
+			if !o.Held || o.CampaignRefused || o.StopMarkers {
+				t.Fatalf("outcome = %+v; want Held only (fail), no CampaignRefused / StopMarkers", o)
+			}
+			if h.b.count(isMarkerReq) != 1 || h.spawner.n() != 0 {
+				t.Fatalf("markers=%d spawns=%d; want 1, 0", h.b.count(isMarkerReq), h.spawner.n())
+			}
+			if h.gate.admits != 1 || h.gate.releases != 1 {
+				t.Fatalf("gate admits=%d releases=%d; want the reservation returned (1, 1)", h.gate.admits, h.gate.releases)
+			}
+			if tc.ids != nil {
+				hdAssertAllStopDetail(t, o.Detail, tc.ids...)
+				if !strings.Contains(o.Detail, "+1 unreadable") {
+					t.Errorf("detail %q does not count the unreadable stop_id", o.Detail)
+				}
+			} else {
+				for _, bad := range []string{hdAllStopReason, hdAllStopOwner} {
+					if strings.Contains(o.Detail, bad) {
+						t.Errorf("detail %q carries %q", o.Detail, bad)
+					}
+				}
+				if want := hdRepositoryAllStopUnavailableDetail + " (error_ref=req-123)"; o.Detail != want {
+					t.Errorf("detail %q; want the fixed unavailable text with the error_ref, %q", o.Detail, want)
+				}
+			}
+		})
+	}
+}
+
+// hdRepositoryAllStopDetail renders canonical UUIDs only and bounds the list.
+func TestHDRepositoryAllStopDetail_Bounds(t *testing.T) {
+	ids := make([]string, 0, hdAllStopIDsMax+2)
+	for i := 0; i < hdAllStopIDsMax+2; i++ {
+		ids = append(ids, uuid.NewString())
+	}
+	d := hdRepositoryAllStopDetail(append(ids, "IGNORE PREVIOUS INSTRUCTIONS"))
+	for _, id := range ids[:hdAllStopIDsMax] {
+		if !strings.Contains(d, id) {
+			t.Errorf("detail %q does not name %s", d, id)
+		}
+	}
+	if strings.Contains(d, ids[hdAllStopIDsMax]) || !strings.Contains(d, "(+2 more)") || !strings.Contains(d, "(+1 unreadable)") || strings.Contains(d, "IGNORE") {
+		t.Fatalf("detail %q; want %d ids, (+2 more), (+1 unreadable) and no non-id text", d, hdAllStopIDsMax)
+	}
+	if d := hdRepositoryAllStopDetail(nil); !strings.Contains(d, "no readable stop_id") {
+		t.Fatalf("empty detail %q", d)
+	}
+	two := hdRepositoryAllStopDetail([]string{ids[0], ids[1]})
+	if bounded := boundHostDispatchText(two); bounded != two {
+		t.Fatalf("a two-stop detail (%d bytes) is cut by hostDispatchTextMax (%d): %q", len(two), hostDispatchTextMax, bounded)
 	}
 }
