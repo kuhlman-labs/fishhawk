@@ -4,12 +4,12 @@ verify_hint: 'The MCP tools/list result for fishhawk_hold_dispatch: its inputSch
 steps: Sent POST /v0/dev/fixtures {"scenario":"implement-running"}, POST /v0/runs/{run}/signing-key {}, POST /v0/dev/sign over '{}' with X-Fishhawk-Dev-Private-Key, and POST /v0/runs/{run}/mcp-token with X-Fishhawk-Signature to get an fhm_ bearer. Sent POST http://localhost:8090/mcp {jsonrpc 2.0, method tools/list, params._meta {io.modelcontextprotocol/protocolVersion 2026-07-28, io.modelcontextprotocol/clientCapabilities {}}} with headers Accept 'application/json, text/event-stream', Mcp-Protocol-Version 2026-07-28 and Mcp-Method tools/list. Parsed the SSE data line, selected fishhawk_hold_dispatch, and read inputSchema.properties and the description. serverInfo reports version dev+aff0f2b36.
 steps_carried_from: head aff0f2b362a35b0f883561f1fd5bea40cb78c9e3 recorded_at 2026-12-03T02:40:47Z
 assertions:
-    expected: The schema has expires_in_minutes, evidence_paths, episode_sequence and renew; the description states all the watch rules.
-    observed_at_record: 'Schema properties include expires_in_minutes, evidence_paths, episode_sequence and action set/clear/renew. The description covers: watch release condition and evidence; hotfix refusal, re-checked on renew; WHO MAY CLEAR (watch generation, sitting captain, every gate leg, captain tier; write:approvals token or browser session required; operator-agent clear refused); SUPERSEDE, disclosing the indefinite clear-protected episode; and one new episode per human clear (watch_hold_reset_limit).'
-    repro_handle: POST http://localhost:8090/mcp tools/list; select fishhawk_hold_dispatch
+    expected: The schema carries expires_in_minutes, evidence_paths, episode_sequence and renew, and the description states the release-condition, evidence, hotfix, clear-authority (with write:approvals or session), supersede and one-new-episode rules.
+    observed_at_record: 'inputSchema properties: run_id, action (set, clear, renew), reason, until_merged, expires_in_minutes (1..1440, required on renew), evidence_paths (1..20, ''A watch set needs these or until_merged''), episode_sequence. The description has these sections: WATCH-SET HOLDS (needs a release condition and evidence; refused on a hotfix item lineage; one new episode per human clear, with watch_hold_reset_limit; the watch clears only its own generation). WHO MAY CLEAR (seat generation, sitting captain, approval-gate legs, captain tier; ''every human leg needs a write:approvals token or a browser session''; never an agent). SUPERSEDE (indefinite clear-protected operator hold).'
+    repro_handle: POST http://localhost:8090/mcp {"jsonrpc":"2.0","id":1,"method":"tools/list"} with an fhm_ bearer
 origin:
     issue: 5714
     pr: 5956
     run_id: 9b34949a-a027-48f5-971d-5cc95d6f4b01
-    head_sha: 62404a7990e0c29591da62072630edbe0a23509f
-    recorded_at: 2026-12-03T05:37:10Z
+    head_sha: e82c4c6b5c9c0d2bf57e3cf619464da35a4048db
+    recorded_at: 2026-12-03T07:03:58Z
