@@ -23505,6 +23505,21 @@ paths:
         for a run-bound `mcp:run:` caller and for an anonymous caller, even
         when the request names the category, BEFORE pagination. A human
         caller still sees them.
+
+        **Captain-request rows are contained (ADR-159 D6, E119.4 / #5936).**
+        For EVERY caller, category-named reads included, an entry of
+        category `captain_request_raised`, `captain_request_answered`,
+        `captain_request_withdrawn`, `captain_request_dismissed` or
+        `captain_request_retired` carries
+        `{repository, kind, number, id, reference, captain_request}` in
+        place of its stored payload. `captain_request` is the WHOLE stored
+        payload text inside the `CAPTAIN REQUEST` untrusted-text envelope,
+        attributed to the repository-qualified reference; the reference
+        members are present only when the stored payload names a valid
+        reference. No question, option, command, detail, answer or note
+        text is a structured member. The chain is not rewritten, so
+        `entry_hash` does not hash the response payload for these rows;
+        `GET /v0/audit/export` keeps the raw payload bytes.
       tags: [audit]
       parameters:
         - name: category
