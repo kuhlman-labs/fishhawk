@@ -7,6 +7,7 @@ package server
 // partition, the wire bodies, and the queue resume after each release.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,8 @@ import (
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/allstop"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/captain"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
 )
 
 const (
@@ -310,6 +313,11 @@ type allStopAuthority struct {
 	// PredicateUnverified authority, or a sitting captain seated by a trivial
 	// claim (claim_verified false).
 	unverifiedTrivial bool
+	// viaForeignRun is set on a PredicateUnverified authority whose trivial
+	// predicate was derived from a run in ANOTHER partition than the
+	// caller's (the provenance of the authority, not the existence of an own
+	// run or campaign): such a claim does not count (V3).
+	viaForeignRun bool
 	// predicateBasis is the strictest gate predicate's basis string.
 	predicateBasis string
 }
@@ -318,11 +326,76 @@ type allStopAuthority struct {
 // release answers 503, never 403 (operator ruling V3).
 var errAllStopCaptainUnavailable = errors.New("all stop: the captain basis could not be read")
 
+// allStopPredicateReadFailed is the set of classifyRepoPredicate bases that
+// mean the predicate could not be READ (a transient failure), as opposed to
+// one that was read and grants nothing: a release answers these 503
+// repository_all_stop_unavailable (retry), never 403 (V3). Every other
+// undeterminable basis stays 403.
+var allStopPredicateReadFailed = map[string]bool{
+	"undeterminable:list_runs_failed":     true,
+	"undeterminable:identity_unavailable": true,
+}
+
+// allStopClassifyPredicate is classifyRepoPredicate's all-stop-local
+// variant: the same fail-closed trichotomy, step for step, over the same
+// newest-run read, plus the partition of the ONE run the outcome was derived
+// from. The release uses that run's partition as the authority's provenance;
+// returning it from the same read means the partition checked is the
+// partition the predicate came from (no second list can see a newer run).
+// classifyRepoPredicate keeps its signature and its captain-claim semantics.
+// An unparseable run account id is reported as derivingErr, which the
+// release treats as foreign. TestAllStopClassifyPredicate_AgreesWithClaimPath
+// pins the outcome and basis to classifyRepoPredicate's.
+func (s *Server) allStopClassifyPredicate(ctx context.Context, repo, subject string) (outcome captain.PredicateOutcome, basis string, deriving *uuid.UUID, derivingErr error) {
+	if s.cfg.RunRepo == nil {
+		return captain.PredicateUndeterminable, "undeterminable:no_run_repository", nil, nil
+	}
+	rows, err := s.cfg.RunRepo.ListRuns(ctx, run.ListRunsFilter{
+		Repo: repo, AccountID: IdentityFrom(ctx).AccountID, Limit: 1,
+	})
+	if err != nil {
+		return captain.PredicateUndeterminable, "undeterminable:list_runs_failed", nil, nil
+	}
+	if len(rows) == 0 {
+		return captain.PredicateUndeterminable, "undeterminable:no_run", nil, nil
+	}
+	newest := rows[0]
+	deriving, derivingErr = allStopPartition(newest.AccountID)
+	if len(bytes.TrimSpace(newest.WorkflowSpec)) == 0 {
+		return captain.PredicateUndeterminable, "undeterminable:no_cached_spec", deriving, derivingErr
+	}
+	parsed, err := spec.ParseBytes(newest.WorkflowSpec)
+	if err != nil {
+		return captain.PredicateUndeterminable, "undeterminable:spec_unparseable", deriving, derivingErr
+	}
+	folded, legacy := foldRepoApprovals(parsed)
+	if legacy {
+		return captain.PredicateUndeterminable, "undeterminable:legacy_approvers_gate", deriving, derivingErr
+	}
+	if folded.minPermission == "" && len(folded.memberOf) == 0 {
+		return captain.PredicateTrivial, captainTrivialBasis, deriving, derivingErr
+	}
+	basis = captainPredicateBasis(folded)
+	resolved, _, _ := s.resolvePredicates(ctx, observationForgeID(newest.InstallationRef), repo, subject, folded)
+	switch resolved {
+	case predicateSatisfied:
+		return captain.PredicateNonTrivialSatisfied, basis, deriving, derivingErr
+	case predicateRejected:
+		return captain.PredicateNonTrivialRejected, basis, deriving, derivingErr
+	case predicateUnconfigured:
+		return captain.PredicateUndeterminable, "undeterminable:identity_unconfigured", deriving, derivingErr
+	default: // predicateUnavailable
+		return captain.PredicateUndeterminable, "undeterminable:identity_unavailable", deriving, derivingErr
+	}
+}
+
 // resolveAllStopAuthority computes captain tier in partition: the sitting
 // captain of (partition, repo) (ADR-083 rule 2), else the strictest human
 // gate predicate (rule 4: NonTrivialSatisfied is verified, Trivial is
 // unverified, Rejected and Undeterminable are none). An unreadable captain
-// record is errAllStopCaptainUnavailable.
+// record, or a predicate whose run list or identity read failed, is
+// errAllStopCaptainUnavailable. A trivial predicate derived from a run
+// outside partition is marked viaForeignRun.
 func (s *Server) resolveAllStopAuthority(ctx context.Context, partition *uuid.UUID, repo, subject string) (allStopAuthority, error) {
 	if s.cfg.CaptainStore == nil {
 		return allStopAuthority{}, errAllStopCaptainUnavailable
@@ -339,13 +412,20 @@ func (s *Server) resolveAllStopAuthority(ctx context.Context, partition *uuid.UU
 			unverifiedTrivial: cur.ClaimVerified != nil && !*cur.ClaimVerified,
 		}, nil
 	}
-	outcome, basis := s.classifyRepoPredicate(ctx, repo, subject)
+	outcome, basis, deriving, derivingErr := s.allStopClassifyPredicate(ctx, repo, subject)
 	switch outcome {
 	case captain.PredicateNonTrivialSatisfied:
 		return allStopAuthority{authority: allstop.AuthorityPredicateVerified, predicateBasis: basis}, nil
 	case captain.PredicateTrivial:
-		return allStopAuthority{authority: allstop.AuthorityPredicateUnverified, unverifiedTrivial: true, predicateBasis: basis}, nil
+		return allStopAuthority{
+			authority: allstop.AuthorityPredicateUnverified, unverifiedTrivial: true, predicateBasis: basis,
+			viaForeignRun: derivingErr != nil || !allstop.SamePartition(deriving, partition),
+		}, nil
 	default:
+		if allStopPredicateReadFailed[basis] {
+			s.cfg.Logger.Warn("all stop: strictest gate predicate unreadable; refusing the release 503", "repo", repo, "basis", basis)
+			return allStopAuthority{}, errAllStopCaptainUnavailable
+		}
 		return allStopAuthority{authority: allstop.AuthorityNone, predicateBasis: basis}, nil
 	}
 }
@@ -353,12 +433,17 @@ func (s *Server) resolveAllStopAuthority(ctx context.Context, partition *uuid.UU
 // handleAllStopRelease releases one stop (ADR-151 D5, operator ruling V3).
 // The stop must bind the caller's partition (else 404). The human who
 // engaged it, from its own partition, may release it. Any other release
-// needs captain tier resolved in the caller's own partition; a claim that is
-// an unverified trivial claim resolved only through another partition's
-// NULL-row visibility does not count: a tenanted caller whose own partition
-// holds no run or campaign of the repository (Store.Related, strict) is in
-// that case. The release row is written into the stop's partition. After it
-// commits, every active merge-queue base of the repository is pumped.
+// needs captain tier resolved in the caller's own partition; an unverified
+// trivial claim resolved through another partition's rows does not count.
+// For a trivial predicate that is decided by PROVENANCE: the run the
+// predicate was derived from must be in the caller's partition (an
+// untenanted caller's newest visible run may be any account's). For a
+// sitting captain seated by a trivial claim it is Store.Related (strict) on
+// the caller's partition, the untenanted partition included. A predicate
+// whose run list or identity read failed answers 503. The release row is
+// written into the stop's partition; the 200 body carries stop_reason and
+// notice_to only per allStopProseVisible. After it commits, every active
+// merge-queue base of the repository is pumped.
 func (s *Server) handleAllStopRelease(w http.ResponseWriter, r *http.Request) {
 	partition, ok := s.allStopVerbGuard(w, r)
 	if !ok {
@@ -426,7 +511,16 @@ func (s *Server) handleAllStopRelease(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		in.Authority, predicateBasis = auth.authority, auth.predicateBasis
-		if auth.unverifiedTrivial && partition != nil {
+		switch {
+		case auth.authority == allstop.AuthorityPredicateUnverified:
+			// Provenance: the trivial predicate counts only when the run
+			// it was derived from is in the caller's own partition (a nil
+			// caller partition included).
+			in.UnverifiedViaForeignNullRow = auth.viaForeignRun
+		case auth.unverifiedTrivial:
+			// A sitting captain seated by a trivial claim: the claim
+			// counts only when the caller's own partition (the untenanted
+			// one included) holds a run or campaign of the repository.
 			related, err := s.cfg.AllStopStore.Related(ctx, partition, req.Repo)
 			if err != nil {
 				s.writeRepositoryAllStopUnavailable(w, r, req.Repo, err)
@@ -450,8 +544,10 @@ func (s *Server) handleAllStopRelease(w http.ResponseWriter, r *http.Request) {
 	out := s.allStopVerbBody(ctx, id, partition, req.Repo, *target, applied)
 	ev := applied.Event
 	verified, cross := ev.IdentityVerified, ev.CrossPartition
-	out.StopReason, out.Acknowledgment = ev.StopReason, ev.Acknowledgment
-	out.ReleaseBasis, out.NoticeTo = string(ev.ReleaseBasis), ev.NoticeTo
+	out.Acknowledgment, out.ReleaseBasis = ev.Acknowledgment, string(ev.ReleaseBasis)
+	if allStopProseVisible(id, *target) {
+		out.StopReason, out.NoticeTo = ev.StopReason, ev.NoticeTo
+	}
 	out.IdentityVerified, out.CrossPartition, out.QueueResumeStarted = &verified, &cross, &resumed
 	s.writeJSON(w, r, http.StatusOK, out)
 }

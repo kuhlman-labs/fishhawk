@@ -136,15 +136,16 @@ type allStopBlock struct {
 // allStopProseVisible reports whether id may read a stop's prose (reason,
 // owner_subject, owner_kind). The caller must be neither anonymous nor
 // run-bound (V4; isRunBoundSubject is the 'mcp:run:' prefix match, so a
-// malformed run-bound subject is withheld too), and the stop must be in the
-// caller's own partition or in the untenanted partition. A caller whose
-// account id does not parse reads no prose.
+// malformed run-bound subject is withheld too), nor any other agent subject
+// (isAgentSubject: operator-agent, first-officer seat, host dispatcher, watch
+// seat), and the stop must be in the caller's own partition, compared as
+// SamePartition: a stop in the untenanted partition shows its prose only to
+// an untenanted caller, never to every account whose runs it binds. A
+// caller whose account id does not parse reads no prose. It only withholds
+// fields from a render; it refuses no caller.
 func allStopProseVisible(id Identity, stop allstop.Stop) bool {
-	if id.IsAnonymous() || isRunBoundSubject(id.Subject) {
+	if id.IsAnonymous() || isRunBoundSubject(id.Subject) || isAgentSubject(id.Subject) {
 		return false
-	}
-	if stop.Partition == nil {
-		return true
 	}
 	callerPartition, err := allStopPartition(id.AccountID)
 	if err != nil {

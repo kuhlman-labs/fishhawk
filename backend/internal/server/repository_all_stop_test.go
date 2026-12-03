@@ -313,10 +313,37 @@ func TestAllStopRender_WithholdsForeignPartitionReason(t *testing.T) {
 		got := renderJSON(t, renderAllStopBlock(humanIn(acct), "o/r", []allstop.Stop{stop}, time.Now()))
 		assertNoProse(t, "caller in "+acct+" render of an A stop", got)
 	}
-	// A NULL-partition stop's prose is readable by any human caller.
+}
+
+// TestAllStopRender_NullStopProseOnlyForUntenantedHumans (8a1b4dd3): a
+// NULL-partition stop binds every account's runs, but its prose renders
+// only for an untenanted human; a tenanted caller (whose partition differs
+// from the engager's) and every agent subject read stop_id only, and
+// release_by names no subject.
+func TestAllStopRender_NullStopProseOnlyForUntenantedHumans(t *testing.T) {
 	null := seededStop(t, nil)
-	got := renderJSON(t, renderAllStopBlock(humanIn(allStopAccountB.String()), "o/r", []allstop.Stop{null}, time.Now()))
-	assertProse(t, "B human render of a NULL stop", got)
+	assertProse(t, "untenanted human render of a NULL stop",
+		renderJSON(t, renderAllStopBlock(humanIn(""), "o/r", []allstop.Stop{null}, time.Now())))
+	ids := []Identity{humanIn(allStopAccountB.String())}
+	for _, subject := range []string{
+		"operator-agent/operator-role-v0",
+		"first_officer/campaign/" + uuid.NewString(),
+		"host-dispatcher/" + uuid.NewString(),
+		"watch/o/r",
+	} {
+		ids = append(ids, Identity{Subject: subject, TokenID: "tok", Scopes: []string{"read:runs"}})
+	}
+	for _, id := range ids {
+		got := renderJSON(t, renderAllStopBlock(id, "o/r", []allstop.Stop{null}, time.Now()))
+		assertNoProse(t, "render of a NULL stop for "+id.Subject+" in "+id.AccountID, got)
+		if strings.Contains(got, "owner_subjects") || !strings.Contains(got, null.StopID) {
+			t.Fatalf("render for %s must keep stop_id and name no releaser subject: %s", id.Subject, got)
+		}
+	}
+	// An agent subject in the stop's own partition reads no prose either.
+	own := seededStop(t, uuidPtr(allStopAccountA))
+	agent := Identity{Subject: "operator-agent/operator-role-v0", TokenID: "tok", AccountID: allStopAccountA.String(), Scopes: []string{"read:runs"}}
+	assertNoProse(t, "same-partition agent render", renderJSON(t, renderAllStopBlock(agent, "o/r", []allstop.Stop{own}, time.Now())))
 }
 
 func TestAllStopRender_IDsOnlyOption(t *testing.T) {

@@ -76,8 +76,7 @@ var (
 	ErrAcknowledgmentTooLong = fmt.Errorf("allstop: the acknowledgment exceeds %d bytes", MaxTextBytes)
 	// ErrReleaseForbidden is returned when a release of someone else's stop by a caller
 	// without captain tier (ADR-151 D5), or whose captain-tier claim is an
-	// unverified trivial claim resolved only through another partition's
-	// NULL-row visibility.
+	// unverified trivial claim resolved through another partition's rows.
 	ErrReleaseForbidden = errors.New("allstop: releasing another subject's stop needs captain tier")
 	// ErrAuthorityInvalid is returned when the caller passed a ReleaseAuthority that is none
 	// of the defined values, a programming error, refused.
@@ -488,8 +487,10 @@ func Engage(st State, in EngageInput) (Event, error) {
 // the RELEASER's partition. Authority is captain tier computed in that
 // partition. UnverifiedViaForeignNullRow is set when the captain-tier claim
 // is an unverified trivial claim (a trivial predicate, or a sitting captain
-// seated by a trivial claim) that resolved only through another partition's
-// NULL-row visibility; such a claim does not count.
+// seated by a trivial claim) resolved through another partition's rows; such
+// a claim does not count. The server decides it: by the partition of the run
+// a trivial predicate was derived from, and by Store.Related for a captain
+// seated by a trivial claim.
 type ReleaseInput struct {
 	Repo                        string
 	StopID                      string

@@ -49,9 +49,15 @@ per the operator's ruling (V4), from anonymous callers on the global audit feed.
     partition: the sitting captain (ADR-083 rule 2) or a caller meeting the
     repository's strictest human gate predicate (rule 4); a trivial predicate is
     recorded `identity_verified: false`;
-  - a captain-tier claim that is an unverified trivial claim resolved only
-    through another partition's NULL-row visibility does not count
-    (`ReleaseInput.UnverifiedViaForeignNullRow`, operator ruling V3);
+  - an unverified trivial claim resolved through another partition's rows
+    does not count (`ReleaseInput.UnverifiedViaForeignNullRow`, operator
+    ruling V3). The server sets it by PROVENANCE for a trivial predicate: the
+    run the predicate was derived from must be in the caller's partition (an
+    untenanted caller's newest visible run may be any account's). For a
+    sitting captain seated by a trivial claim it uses `Related` on the
+    caller's partition, the untenanted one included. A captain basis or
+    predicate whose read failed (`list_runs_failed`, `identity_unavailable`)
+    answers 503, never 403;
   - no captain tier is `ErrReleaseForbidden`. A captain-tier human of
     the untenanted partition can release any stop, and one of any account can
     release a NULL stop (bound-side release, `cross_partition: true`).
@@ -74,8 +80,9 @@ per the operator's ruling (V4), from anonymous callers on the global audit feed.
   untenanted admission reads, each stop tagged with the scopes it binds.
 - `Related(partition, repo)`: a strict `account_id IS NOT DISTINCT FROM` read
   over runs and campaigns (no NULL-row visibility). It is not an engage check;
-  the server may use it to tell a claim resolved in the caller's own partition
-  from one resolved through another partition's NULL rows.
+  the server uses it only for a sitting captain seated by a trivial claim. A
+  trivial predicate is judged by the partition of the run it came from, not
+  by whether the caller's partition holds a run or campaign.
 - Every read filters `category = ANY` (served by `audit_entries_category_idx`)
   and `payload->>'repo'`. **Repo keys are exact text:** `Acme/Widgets` and
   `acme/widgets` are different records (the ADR-105 case-folding residual).

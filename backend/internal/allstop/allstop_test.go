@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
@@ -581,6 +582,13 @@ func TestStore_AdmissionRead_UntenantedFailsClosedUnderRLSRole(t *testing.T) {
 	got, err := NewStore(probe).ReadAdmission(ctx, AdmissionScope{Repo: testRepo})
 	if err == nil {
 		t.Fatalf("untenanted admission read under an RLS-subject role = (%v, nil), want an error (fail closed, never a filtered list)", stopIDs(got.Engaged))
+	}
+	// The refusal must be the row-security policy's own (SQLSTATE 42501,
+	// "query would be affected by row-level security policy"), not a grant
+	// or connection failure that would pass without row_security = off.
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "42501" || !strings.Contains(pgErr.Message, "row-level security") {
+		t.Fatalf("untenanted admission read error = %v; want SQLSTATE 42501 raised by the row-level security policy", err)
 	}
 }
 

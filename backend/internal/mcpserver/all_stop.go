@@ -67,12 +67,12 @@ type AllStopOutput struct {
 	AuditSequence  int64           `json:"audit_sequence,omitempty" jsonschema:"engage and release: the sequence of the recorded repository_all_stop_engaged / repository_all_stop_released row"`
 
 	// The release outcome. Absent on status and engage.
-	StopReason         string `json:"stop_reason,omitempty" jsonschema:"release: the released stop's reason, copied from its engage row"`
+	StopReason         string `json:"stop_reason,omitempty" jsonschema:"release: the released stop's reason, copied from its engage row; only when you may read the stop's prose"`
 	Acknowledgment     string `json:"acknowledgment,omitempty" jsonschema:"release: the acknowledgment recorded"`
 	ReleaseBasis       string `json:"release_basis,omitempty" jsonschema:"release: owner, captain or strictest_gate_predicate"`
 	IdentityVerified   *bool  `json:"identity_verified,omitempty" jsonschema:"release: false when the release rested on a trivial (unverified) gate predicate"`
 	CrossPartition     *bool  `json:"cross_partition,omitempty" jsonschema:"release: true when you released a stop engaged in another partition"`
-	NoticeTo           string `json:"notice_to,omitempty" jsonschema:"release: the engager the release notice is addressed to"`
+	NoticeTo           string `json:"notice_to,omitempty" jsonschema:"release: the engager the release notice is addressed to; only when you may read the stop's prose"`
 	QueueResumeStarted *bool  `json:"queue_resume_started,omitempty" jsonschema:"release: true when the repository's merge-queue bases were pumped (a held fresh admission resumes once no stop binds); false when the base list could not be read (the one-minute periodic pump resumes it)"`
 
 	NextStep string `json:"next_step" jsonschema:"what happens next and what to do"`

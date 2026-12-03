@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
 const allStopVerbRepo = "acme/frozen"
@@ -125,14 +127,16 @@ func TestAllStopGet_RunBoundRefusedBySubjectPrefix(t *testing.T) {
 	}
 }
 
-// TestAllStopVerbs_AgentSubjectsRefused: operator-agent, first-officer seat
-// and host-dispatcher subjects holding write:runs are 403
-// all_stop_agent_forbidden, and nothing lands.
+// TestAllStopVerbs_AgentSubjectsRefused: operator-agent, first-officer
+// seat, host-dispatcher and watch-seat subjects holding write:runs are 403
+// all_stop_agent_forbidden on engage AND on release (of an engaged stop),
+// and nothing lands.
 func TestAllStopVerbs_AgentSubjectsRefused(t *testing.T) {
 	for _, subject := range []string{
 		"operator-agent/operator-role-v0",
 		"first_officer/campaign/" + uuid.NewString(),
 		"host-dispatcher/" + uuid.NewString(),
+		"watch/" + allStopVerbRepo,
 	} {
 		t.Run(subject, func(t *testing.T) {
 			s, fake := newAllStopVerbServer(t)
@@ -142,6 +146,14 @@ func TestAllStopVerbs_AgentSubjectsRefused(t *testing.T) {
 			}
 			if n := allStopEntryCount(fake); n != 0 {
 				t.Fatalf("store rows = %d, want 0", n)
+			}
+			stop := engageAllStopForTest(t, fake, nil, allStopVerbRepo, "github:owner", "maintenance")
+			w = serveAllStop(t, s, http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, stop.StopID), allStopHuman(subject, ""))
+			if w.Code != http.StatusForbidden || allStopErrCode(t, w) != "all_stop_agent_forbidden" {
+				t.Fatalf("release = %d %s; want 403 all_stop_agent_forbidden", w.Code, w.Body.String())
+			}
+			if n := allStopEntryCount(fake); n != 1 {
+				t.Fatalf("store rows = %d, want only the seeded engage", n)
 			}
 		})
 	}
@@ -339,8 +351,8 @@ func TestAllStopRelease_AlreadyReleasedAndValidation(t *testing.T) {
 
 // TestAllStopGet_FrozenAgreesWithAdmission: caller A sees A's, B's and the
 // NULL stop (every stop binds the untenanted runs it can see), tagged; B's
-// prose is withheld. An untenanted caller sees all three with
-// binds_account false.
+// and the NULL stop's prose are withheld (only A's own partition renders
+// prose to A, 8a1b4dd3).
 func TestAllStopGet_FrozenAgreesWithAdmission(t *testing.T) {
 	s, fake := newAllStopVerbServer(t)
 	sa := engageAllStopForTest(t, fake, uuidPtr(allStopAccountA), allStopVerbRepo, "github:a", "RSN-A")
@@ -362,7 +374,8 @@ func TestAllStopGet_FrozenAgreesWithAdmission(t *testing.T) {
 	if !tags[sa.StopID].BindsAccount || !tags[sn.StopID].BindsAccount || tags[sb.StopID].BindsAccount {
 		t.Fatalf("binds_account tags wrong: %s", w.Body.String())
 	}
-	if tags[sa.StopID].Reason != "RSN-A" || tags[sn.StopID].Reason != "RSN-N" || tags[sb.StopID].Reason != "" || strings.Contains(w.Body.String(), "github:b") {
+	if tags[sa.StopID].Reason != "RSN-A" || tags[sn.StopID].Reason != "" || tags[sb.StopID].Reason != "" ||
+		strings.Contains(w.Body.String(), "github:b") || strings.Contains(w.Body.String(), "github:n") {
 		t.Fatalf("prose render wrong: %s", w.Body.String())
 	}
 }
@@ -463,6 +476,14 @@ func (f *allStopPG) seedRunIn(t *testing.T, repo string, account *uuid.UUID, spe
 	}
 }
 
+func (f *allStopPG) seedCampaignIn(t *testing.T, repo string, account *uuid.UUID) {
+	t.Helper()
+	if _, err := f.pool.Exec(context.Background(), `INSERT INTO campaigns (id, repo, epic_ref, state, account_id) VALUES ($1, $2, 'issue:1', 'running', $3)`,
+		uuid.New(), repo, account); err != nil {
+		t.Fatalf("seed campaign: %v", err)
+	}
+}
+
 func (f *allStopPG) seedAccount(t *testing.T, id uuid.UUID) {
 	t.Helper()
 	if _, err := f.pool.Exec(context.Background(), `INSERT INTO accounts (id, account_key) VALUES ($1, $2) ON CONFLICT DO NOTHING`, id, "acct-"+id.String()); err != nil {
@@ -551,8 +572,20 @@ func TestAllStopRelease_TrivialViaForeignNullRowRefused(t *testing.T) {
 	if got := allStopEngagedIn(t, f.store, nil, allStopVerbRepo); len(got) != 1 {
 		t.Fatalf("stop not kept: %+v", got)
 	}
-	// Positive pin: once B holds its own run of the repository, the same
-	// trivial claim is resolved in B's own partition and counts.
+	// (a) Provenance, not existence (f9656585): B now holds a campaign of the
+	// repository but still no run, so the run B's trivial predicate is
+	// derived from is still the NULL-partition one. Still refused.
+	f.seedCampaignIn(t, allStopVerbRepo, uuidPtr(allStopAccountB))
+	w = serveAllStop(t, f.srv, http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, stop.StopID), allStopHuman("github:b", allStopAccountB.String()))
+	if w.Code != http.StatusForbidden || allStopErrCode(t, w) != "all_stop_release_forbidden" {
+		t.Fatalf("campaign-only release = %d %s; want 403 all_stop_release_forbidden", w.Code, w.Body.String())
+	}
+	if got := allStopEngagedIn(t, f.store, nil, allStopVerbRepo); len(got) != 1 {
+		t.Fatalf("stop not kept after the campaign-only release: %+v", got)
+	}
+	// (c) Positive pin: once B holds its own run of the repository (the
+	// newest run B can see), the same trivial claim is derived from B's own
+	// partition and counts.
 	f.seedRunIn(t, allStopVerbRepo, uuidPtr(allStopAccountB), trivialSpec)
 	w = serveAllStop(t, f.srv, http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, stop.StopID), allStopHuman("github:b", allStopAccountB.String()))
 	if w.Code != http.StatusOK {
@@ -579,6 +612,11 @@ func TestAllStopVerbs_PostgresRoundTrip(t *testing.T) {
 	w = serveAllStop(t, f.srv, http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, eng.Stop.StopID), allStopHuman("github:cap", ""))
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"cross_partition":true`) {
 		t.Fatalf("release = %d %s", w.Code, w.Body.String())
+	}
+	// The untenanted captain is not in A's partition: the 200 body carries
+	// no stop_reason or notice_to, as GET withholds them from it.
+	if strings.Contains(w.Body.String(), "RT reason") || strings.Contains(w.Body.String(), "github:a") {
+		t.Fatalf("cross-partition release body leaks stop prose: %s", w.Body.String())
 	}
 	g = serveAllStop(t, f.srv, http.MethodGet, "/v0/all-stop?repo="+allStopVerbRepo, "", allStopHuman("github:a", allStopAccountA.String()))
 	if !strings.Contains(g.Body.String(), `"frozen":false`) || !strings.Contains(g.Body.String(), `"releaser_subject":"github:cap"`) {
@@ -744,5 +782,232 @@ func TestAllStopRelease_QueueResumeListErrorReportsFalse(t *testing.T) {
 	}
 	if got := allStopEngagedIn(t, fake, nil, allStopVerbRepo); len(got) != 0 {
 		t.Fatalf("stop not released: %+v", got)
+	}
+}
+
+// TestAllStopRelease_UntenantedTrivialViaTenantedRunRefused (c39e4b80): an
+// untenanted caller's newest visible run spans every partition; the only run
+// is account A's and its spec is trivial, so the caller's PredicateUnverified
+// is derived from A's row and does not count: 403, A's stop stays engaged.
+// Once the untenanted partition holds the newest run, the claim counts.
+func TestAllStopRelease_UntenantedTrivialViaTenantedRunRefused(t *testing.T) {
+	f := newAllStopPG(t, nil)
+	f.seedAccount(t, allStopAccountA)
+	f.seedRunIn(t, allStopVerbRepo, uuidPtr(allStopAccountA), trivialSpec)
+	stop := engageAllStopForTest(t, f.store, uuidPtr(allStopAccountA), allStopVerbRepo, "github:owner", "maintenance")
+	caller := allStopHuman("github:u", "")
+	w := serveAllStop(t, f.srv, http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, stop.StopID), caller)
+	if w.Code != http.StatusForbidden || allStopErrCode(t, w) != "all_stop_release_forbidden" {
+		t.Fatalf("release = %d %s; want 403 all_stop_release_forbidden", w.Code, w.Body.String())
+	}
+	if got := allStopEngagedIn(t, f.store, uuidPtr(allStopAccountA), allStopVerbRepo); len(got) != 1 {
+		t.Fatalf("A's stop not kept: %+v", got)
+	}
+	f.seedRunSpec(t, allStopVerbRepo, trivialSpec) // untenanted, newest
+	w = serveAllStop(t, f.srv, http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, stop.StopID), caller)
+	if w.Code != http.StatusOK {
+		t.Fatalf("own-partition trivial release = %d %s; want 200", w.Code, w.Body.String())
+	}
+}
+
+// TestAllStopRelease_UntenantedTrivialClaimCaptainUnrelatedRefused
+// (c39e4b80): the sitting captain of the untenanted partition was seated by
+// a trivial claim and the untenanted partition holds no run or campaign of
+// the repository (only account A does), so Store.Related, now run for the
+// nil partition too, disqualifies it: 403. Once the untenanted partition
+// holds a campaign, the seat releases with basis captain.
+func TestAllStopRelease_UntenantedTrivialClaimCaptainUnrelatedRefused(t *testing.T) {
+	f := newAllStopPG(t, nil)
+	f.seedAccount(t, allStopAccountA)
+	f.seedRunIn(t, allStopVerbRepo, uuidPtr(allStopAccountA), trivialSpec)
+	f.seedEntry(t, captain.CategoryClaimed, map[string]any{"repo": allStopVerbRepo, "subject": "github:ucap",
+		"identity_verified": captain.IdentityVerified("github:ucap"), "claim_verified": false})
+	stop := engageAllStopForTest(t, f.store, uuidPtr(allStopAccountA), allStopVerbRepo, "github:owner", "maintenance")
+	caller := allStopHuman("github:ucap", "")
+	w := serveAllStop(t, f.srv, http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, stop.StopID), caller)
+	if w.Code != http.StatusForbidden || allStopErrCode(t, w) != "all_stop_release_forbidden" {
+		t.Fatalf("release = %d %s; want 403 all_stop_release_forbidden", w.Code, w.Body.String())
+	}
+	if got := allStopEngagedIn(t, f.store, uuidPtr(allStopAccountA), allStopVerbRepo); len(got) != 1 {
+		t.Fatalf("A's stop not kept: %+v", got)
+	}
+	f.seedCampaignIn(t, allStopVerbRepo, nil)
+	w = serveAllStop(t, f.srv, http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, stop.StopID), caller)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"release_basis":"captain"`) {
+		t.Fatalf("related captain release = %d %s; want 200 basis captain", w.Code, w.Body.String())
+	}
+}
+
+// TestAllStopRelease_PredicateUnreadable503 (7cd24409, V3): a non-owner
+// release whose strictest-gate predicate could not be READ (the run list
+// failed, or the identity resolver is unavailable) answers 503
+// repository_all_stop_unavailable, not 403, and the stop stays engaged.
+func TestAllStopRelease_PredicateUnreadable503(t *testing.T) {
+	for name, setup := range map[string]func(t *testing.T) *allStopPG{
+		"run list fails": func(t *testing.T) *allStopPG {
+			f := newAllStopPG(t, nil)
+			f.srv.cfg.RunRepo = &captainRunRepo{err: errors.New("db down")}
+			return f
+		},
+		"identity resolver fails": func(t *testing.T) *allStopPG {
+			f := newAllStopPG(t, &fakeIdentityProvider{permErr: errors.New("forge down")})
+			f.seedRunSpec(t, allStopVerbRepo, captainApprovalSpec([2]string{"admin", ""}))
+			return f
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t)
+			stop := engageAllStopForTest(t, f.store, nil, allStopVerbRepo, "github:owner", "maintenance")
+			w := serveAllStop(t, f.srv, http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, stop.StopID), allStopHuman("github:other", ""))
+			if w.Code != http.StatusServiceUnavailable || allStopErrCode(t, w) != allStopUnavailableCode {
+				t.Fatalf("release = %d %s; want 503 %s", w.Code, w.Body.String(), allStopUnavailableCode)
+			}
+			if got := allStopEngagedIn(t, f.store, nil, allStopVerbRepo); len(got) != 1 {
+				t.Fatalf("stop not kept: %+v", got)
+			}
+		})
+	}
+}
+
+// TestAllStopRelease_AccountCaptainReleasesNullStop: the verified sitting
+// captain of (A, repo) releases a NULL-partition stop (every stop binds the
+// caller's admission scope's NULL rows): basis captain, cross_partition
+// true, and the 200 body withholds the NULL stop's prose from the A caller.
+func TestAllStopRelease_AccountCaptainReleasesNullStop(t *testing.T) {
+	f := newAllStopPG(t, &fakeIdentityProvider{perm: identity.PermissionRead})
+	f.seedAccountCaptain(t, allStopAccountA, allStopVerbRepo, "github:acap")
+	stop := engageAllStopForTest(t, f.store, nil, allStopVerbRepo, "github:owner", "maintenance")
+	w := serveAllStop(t, f.srv, http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, stop.StopID), allStopHuman("github:acap", allStopAccountA.String()))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"release_basis":"captain"`) || !strings.Contains(w.Body.String(), `"cross_partition":true`) {
+		t.Fatalf("release = %d %s; want 200 basis captain, cross_partition", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "maintenance") || strings.Contains(w.Body.String(), "github:owner") {
+		t.Fatalf("A caller's release body leaks the NULL stop's prose: %s", w.Body.String())
+	}
+	if got := allStopEngagedIn(t, f.store, nil, allStopVerbRepo); len(got) != 0 {
+		t.Fatalf("NULL stop still engaged: %+v", got)
+	}
+}
+
+// TestAllStopClassifyPredicate_AgreesWithClaimPath: the all-stop-local
+// variant answers the same outcome and basis as classifyRepoPredicate on
+// every case of the claim path's trichotomy, and reports the partition of
+// the row it derived them from.
+func TestAllStopClassifyPredicate_AgreesWithClaimPath(t *testing.T) {
+	tenanted := captainRunRow(captainApprovalSpec([2]string{}))
+	tenanted.AccountID = allStopAccountA.String()
+	cases := []struct {
+		name string
+		runs run.Repository
+		idp  *fakeIdentityProvider
+		want *uuid.UUID
+	}{
+		{"no run repository", nil, nil, nil},
+		{"list runs failed", &captainRunRepo{err: errors.New("db down")}, nil, nil},
+		{"no run", &captainRunRepo{}, nil, nil},
+		{"no cached spec", &captainRunRepo{rows: []*run.Run{captainRunRow(nil)}}, nil, nil},
+		{"malformed spec", &captainRunRepo{rows: []*run.Run{captainRunRow([]byte("version: [not yaml"))}}, nil, nil},
+		{"trivial untenanted", &captainRunRepo{rows: []*run.Run{captainRunRow(captainApprovalSpec([2]string{}))}}, nil, nil},
+		{"trivial tenanted", &captainRunRepo{rows: []*run.Run{tenanted}}, nil, uuidPtr(allStopAccountA)},
+		{"satisfied", &captainRunRepo{rows: []*run.Run{captainRunRow(captainApprovalSpec([2]string{"admin", ""}))}}, &fakeIdentityProvider{perm: identity.PermissionAdmin}, nil},
+		{"rejected", &captainRunRepo{rows: []*run.Run{captainRunRow(captainApprovalSpec([2]string{"admin", ""}))}}, &fakeIdentityProvider{perm: identity.PermissionRead}, nil},
+		{"identity unavailable", &captainRunRepo{rows: []*run.Run{captainRunRow(captainApprovalSpec([2]string{"admin", ""}))}}, &fakeIdentityProvider{permErr: identity.ErrRateLimited}, nil},
+		{"identity unconfigured", &captainRunRepo{rows: []*run.Run{captainRunRow(captainApprovalSpec([2]string{"admin", ""}))}}, nil, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{RunRepo: tc.runs}
+			if tc.idp != nil {
+				cfg.IdentityProvider = tc.idp
+			}
+			s := New(cfg)
+			wantOutcome, wantBasis := s.classifyRepoPredicate(context.Background(), captainUnitRepo, "github:claimant")
+			got, basis, deriving, derr := s.allStopClassifyPredicate(context.Background(), captainUnitRepo, "github:claimant")
+			if got != wantOutcome || basis != wantBasis || derr != nil || !allstop.SamePartition(deriving, tc.want) {
+				t.Fatalf("allStopClassifyPredicate = (%d, %q, %v, %v), want (%d, %q, %v, nil)", got, basis, deriving, derr, wantOutcome, wantBasis, tc.want)
+			}
+		})
+	}
+}
+
+// TestAllStopRoutes_RegisteredOnRouter (b99ad3de): the three routes are
+// reached through the real router (s.Handler()), not only by calling the
+// handlers: each answers the handler's own anonymous refusal (401
+// authentication_required), where an unregistered sibling path is the mux's
+// 404 and a method the route does not register is 405.
+func TestAllStopRoutes_RegisteredOnRouter(t *testing.T) {
+	s := New(Config{Addr: "127.0.0.1:0", AllStopStore: newFakeAllStopStore()})
+	serve := func(method, target, body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, httptest.NewRequest(method, target, strings.NewReader(body)))
+		return w
+	}
+	for _, tc := range []struct{ method, target, body string }{
+		{http.MethodGet, "/v0/all-stop?repo=" + allStopVerbRepo, ""},
+		{http.MethodPost, "/v0/all-stop/engage", engageBody(allStopVerbRepo, "x")},
+		{http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, uuid.NewString())},
+	} {
+		w := serve(tc.method, tc.target, tc.body)
+		if w.Code != http.StatusUnauthorized || allStopErrCode(t, w) != "authentication_required" {
+			t.Fatalf("%s %s through the router = %d %s; want the handler's 401 authentication_required", tc.method, tc.target, w.Code, w.Body.String())
+		}
+	}
+	if w := serve(http.MethodPost, "/v0/all-stop/unknown", "{}"); w.Code != http.StatusNotFound {
+		t.Fatalf("unregistered sibling = %d, want 404", w.Code)
+	}
+	if w := serve(http.MethodGet, "/v0/all-stop/engage", ""); w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET on the engage route = %d, want 405", w.Code)
+	}
+}
+
+// TestAllStop_EndToEnd_EngageMarkerRelease: two stops engaged through the
+// engage verb freeze the host-dispatch marker; releasing ONE through the
+// release verb leaves the marker answering 409 naming only the other, and
+// releasing the second admits the stage (200 transitioned:true, dispatched).
+func TestAllStop_EndToEnd_EngageMarkerRelease(t *testing.T) {
+	f := newAllStopMarkerFixture(t)
+	st := f.implStage(run.StageStateAwaitingHostDispatch)
+	owner := allStopHuman("github:owner", "")
+	engage := func(reason string) string {
+		w := serveAllStop(t, f.s, http.MethodPost, "/v0/all-stop/engage", engageBody("x/y", reason), owner)
+		if w.Code != http.StatusOK {
+			t.Fatalf("engage = %d %s", w.Code, w.Body.String())
+		}
+		var b allStopVerbResponse
+		_ = json.Unmarshal(w.Body.Bytes(), &b)
+		return b.Stop.StopID
+	}
+	release := func(stopID string) {
+		w := serveAllStop(t, f.s, http.MethodPost, "/v0/all-stop/release", releaseBody("x/y", stopID), owner)
+		if w.Code != http.StatusOK {
+			t.Fatalf("release = %d %s", w.Code, w.Body.String())
+		}
+	}
+	markerStops := func() []string {
+		w := postHostDispatch(t, f.s, st.RunID, st.ID, withHostDispatchOperator)
+		code, details := decodeAllStopError(t, w)
+		if w.Code != http.StatusConflict || code != allStopCode {
+			t.Fatalf("marker = %d %s; want 409 repository_all_stop", w.Code, w.Body.String())
+		}
+		return allStopStopIDs(t, details)
+	}
+	first, second := engage("first"), engage("second")
+	if got := markerStops(); len(got) != 2 {
+		t.Fatalf("marker stops = %v, want both", got)
+	}
+	release(first)
+	if got := markerStops(); len(got) != 1 || got[0] != second {
+		t.Fatalf("marker stops after releasing one = %v, want [%s]", got, second)
+	}
+	if got := f.stageState(t, st.ID); got != run.StageStateAwaitingHostDispatch {
+		t.Fatalf("stage reads %s under the remaining stop, want awaiting_host_dispatch", got)
+	}
+	release(second)
+	w := postHostDispatch(t, f.s, st.RunID, st.ID, withHostDispatchOperator)
+	if w.Code != http.StatusOK || !decodeHostDispatch(t, w).Transitioned {
+		t.Fatalf("marker after both releases = %d %s; want 200 transitioned:true", w.Code, w.Body.String())
+	}
+	if got := f.stageState(t, st.ID); got != run.StageStateDispatched {
+		t.Fatalf("stage reads %s after both releases, want dispatched", got)
 	}
 }
