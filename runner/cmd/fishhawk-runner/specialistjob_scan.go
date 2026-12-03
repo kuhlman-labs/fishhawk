@@ -65,6 +65,13 @@ const (
 
 	faninReasonMergeIncomplete = "merge_incomplete"
 	faninReasonExecRefused     = "exec_refused"
+	// faninReasonGateOOMKilled: the container runtime attested that the
+	// kernel's OOM killer killed a process in the memory-bounded gate
+	// container (gateOOMKilled, ADR-102 A2, #5807). A fan-in package or a
+	// plan_crosscheck go_test probe carrying it is error, so the job verdict
+	// is inconclusive — never pass, and deliberately never fail, even when
+	// real FAIL lines coincide with the OOM.
+	faninReasonGateOOMKilled = "gate_oom_killed"
 )
 
 // plan_crosscheck focus vocabulary ($defs.evidence-plan_crosscheck).
@@ -381,7 +388,11 @@ func (r *specialistJobRun) mergeOne(ctx context.Context, clone string, s sjFanin
 // the merged tree (C3), discarded after, and maps the test2json
 // classification: green → pass, red → fail, a build failure of the merged
 // tree → fail (the slices do not compile together), timeout → timeout,
-// anything else → error with its reason.
+// anything else → error with its reason. A runtime-attested OOM kill
+// (gateOOMKilled, ADR-102 A2) is checked FIRST, before the classification
+// reads any output: error / gate_oom_killed, so a test-level FAIL or a
+// compile OOM's build failure (possibly the OOM's own symptom) never reads
+// as the slices' fail.
 func (r *specialistJobRun) faninTestPackage(ctx context.Context, mergeClone, merged, pkg string) (string, string) {
 	clone, err := r.freshCloneFrom(ctx, mergeClone, merged)
 	if err != nil {
@@ -400,6 +411,9 @@ func (r *specialistJobRun) faninTestPackage(ctx context.Context, mergeClone, mer
 			return faninPkgError, faninReasonExecRefused
 		}
 		return faninPkgError, cfReasonLockUnavailable
+	}
+	if disp == gateOOMKilled {
+		return faninPkgError, faninReasonGateOOMKilled
 	}
 	switch observed, reason := classifyGoTestJSON(out, code, disp); {
 	case observed == cfOutcomeGreen:

@@ -69,6 +69,8 @@ the mux.
 | `GET /v0/runs/{run_id}/stages` | | live | `run_path` |
 | `GET /v0/runs/{run_id}/audit` | | live | `run_path` |
 | `GET /v0/watch-seats` | | live | `repository_query` |
+| `GET /v0/repos/{owner}/{name}/watch-status` | | live | `repository_path` |
+| `GET /v0/repos/{owner}/{name}/watch-events` | | live | `repository_path` |
 | `POST /mcp` | | live | `transport` |
 | `POST /v0/crew-messages` | | live | `payload` |
 | `GET /v0/crew-messages` | | live | `repository_query` |
@@ -84,7 +86,12 @@ the mux.
   guardrails.
 - **Binding.** `run_path`: the `{run_id}` run must be in the seat's account
   and repository. `repository_query`: the `repository` query parameter must
-  equal the seat's repository. `transport`: each tool call is fenced by the
+  equal the seat's repository. `repository_path` (#5845): the `{owner}` and
+  `{name}` path segments, joined by `/`, must equal the seat's repository
+  byte-exact (a case variant is refused), else 403
+  `watch_repository_mismatch` with one `watch_action_refused` row; a seat
+  whose repository has three or more segments (a GitLab nested group)
+  cannot match these two-segment routes. `transport`: each tool call is fenced by the
   tool table, and its REST dial-back by this table. `payload`: the handler
   resolves the target itself (the body's anchor, the stored row, or the
   stage's run), so the entry may flip live only with a handler-side
@@ -115,12 +122,45 @@ table is a reviewed contract change: update both pins and this README.
 | Tool | Grant | Status |
 |---|---|---|
 | `fishhawk_list_audit` | | live |
+| `fishhawk_get_watch_status` | | live |
+| `fishhawk_await_watch_events` | | live |
+| `fishhawk_send_crew_message` | | live |
+| `fishhawk_read_crew_messages` | | live |
 | `fishhawk_hold_dispatch` | `hold_dispatch` | pending |
 | `fishhawk_promote_queued_stage` | `promotion` | pending |
 | `fishhawk_promote_merge_queue_entry` | `promotion` | pending |
 
 A tool is live only if every REST route it dials is a live route entry.
 `fishhawk_list_audit` dials only `GET /v0/runs/{run_id}/audit`.
+`fishhawk_get_watch_status` dials `GET /v0/repos/{owner}/{name}/watch-status`
+and `fishhawk_await_watch_events` dials `.../watch-events` (#5845).
+`fishhawk_send_crew_message` dials `POST /v0/crew-messages`, and
+`fishhawk_read_crew_messages` dials `GET /v0/crew-messages?repository=` and
+`GET /v0/crew-messages/{sequence}`. A `fishhawk_read_crew_messages` listing
+by `run_id`, `issue_ref` or `decision_record_id` dials the same list route
+without the seat's `repository`, so the fence refuses it
+`watch_repository_mismatch`.
+
+**Read confinement (#5845, ADR-151 D1/D3).** The `repository_path` fence is
+the first refusal. Behind it, the watch reads' handler
+(`authorizeWatchRead` in `backend/internal/server/watch_status.go`) confines
+a watch subject to its seat's repository as defense in depth: another
+repository, or a watch subject with no seat on the request, is 403
+`repo_forbidden`. Every run and campaign row needs an EXACT account match,
+and a referenced run in another repository is omitted. Account- and
+host-wide state is withheld and named in `unavailable[]` with reason
+`withheld`: `host_dispatchers[]` (and the events `snapshots.runners`,
+`snapshots.dispatchers` and `snapshots.host_thresholds`), an item's
+`awaiting.host_dispatcher` `daily_cap`, `spawns_today`, `last_heartbeat_at`
+and `budget_source`, and `limit`, `position` and `other_holders` of a
+host-scoped concurrency group (`host:*`, `local-implement:*`,
+`local-verify:*`). The seat's own stages keep their dispatcher state and
+cause (`state`, `host`, the refusal fields, `tick_failure_code`,
+`cap_resets_at`, `stranded_stages` and `dispatcher_blocked_stages`) and its
+own holders. The full contract is the "Watch seat" paragraph under each
+read in `backend/internal/server/docs/endpoints.md`.
+A lookout seat, on either anchor (`first_officer/` subjects), stays refused
+the reads `watch_status_subject_forbidden`.
 `fishhawk_get_run_status` also reads routes outside the table, so it is not
 listed. `fishhawk_request_specialist_job` stays off the list even after
 `verification_jobs` goes live, because it spawns a runner on the daemon host

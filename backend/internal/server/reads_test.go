@@ -1,13 +1,19 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -21,6 +27,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
 )
 
 // stagesRunRepo is the read-side fake for the stages handler. It
@@ -3273,4 +3280,342 @@ func TestPromptAcceptanceProvisioner_BothPromptHandlers(t *testing.T) {
 			}
 		})
 	}
+}
+
+// updateStageEnvGolden regenerates testdata/wire/acceptance_stage_environment_prompt.json
+// from the REAL /prompt render of the opted-in fixture (#4019):
+//
+//	go test ./backend/internal/server/ -run '^TestPromptResponse_AcceptanceStageEnvironment$' -update-stage-env-golden
+var updateStageEnvGolden = flag.Bool("update-stage-env-golden", false,
+	"regenerate testdata/wire/acceptance_stage_environment_prompt.json from the real /prompt render")
+
+// Fixed ids for the stage-environment wire golden, so its prompt and
+// stage_id render deterministically.
+var (
+	stageEnvGoldenRunID        = uuid.MustParse("40190000-0000-4000-8000-000000000001")
+	stageEnvGoldenPlanStageID  = uuid.MustParse("40190000-0000-4000-8000-000000000002")
+	stageEnvGoldenAcceptanceID = uuid.MustParse("40190000-0000-4000-8000-000000000003")
+	stageEnvGoldenCreatedAt    = time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+)
+
+// stageEnvGoldenKeys is the wire subset the shared golden pins: the fields the
+// runner's stage-environment path consumes. The served response carries more;
+// the backend test compares only these.
+var stageEnvGoldenKeys = []string{"stage_id", "stage_type", "egress_target_hosts", "acceptance_provisioner", "acceptance_stage_environment", "prompt"}
+
+// stageEnvironmentSpec is a v2 spec whose acceptance stage names the
+// dev_preview provisioner and the one egress target host localhost:8090, and
+// opts into the per-stage environment when optedIn. It is run through
+// spec.ParseBytes AND spec.Validate, failing the test on any error, so the
+// fixture is one the validators actually admit (R1-R3).
+func stageEnvironmentSpec(t *testing.T, optedIn bool) []byte {
+	t.Helper()
+	optIn := ""
+	if optedIn {
+		optIn = "          stage_environment: true\n"
+	}
+	src := []byte(`version: "2"
+workflows:
+  feature_change:
+    stages:
+      - id: implement
+        type: implement
+        executor: {agent: claude-code}
+      - id: acceptance
+        type: acceptance
+        executor: {agent: claude-code}
+        target:
+          provisioner: dev_preview
+` + optIn + `        egress:
+          target_hosts: ["localhost:8090"]
+`)
+	parsed, err := spec.ParseBytes(src)
+	if err != nil {
+		t.Fatalf("stage-environment fixture does not parse: %v\n%s", err, src)
+	}
+	if err := spec.Validate(parsed); err != nil {
+		t.Fatalf("stage-environment fixture does not validate: %v\n%s", err, src)
+	}
+	return src
+}
+
+// TestAcceptanceStageEnvironmentFromSpec is the pure table for the #4019
+// resolver: true only for an acceptance stage whose target opts in, false on
+// every degrade.
+func TestAcceptanceStageEnvironmentFromSpec(t *testing.T) {
+	optedIn := stageEnvironmentSpec(t, true)
+	for _, c := range []struct {
+		name   string
+		runRow *run.Run
+		want   bool
+	}{
+		{"opted in", &run.Run{WorkflowID: "feature_change", WorkflowSpec: optedIn}, true},
+		{"not opted in", &run.Run{WorkflowID: "feature_change", WorkflowSpec: stageEnvironmentSpec(t, false)}, false},
+		{"no target", &run.Run{WorkflowID: "feature_change", WorkflowSpec: []byte(acceptanceProvisionerSpec(""))}, false},
+		{"nil run", nil, false},
+		{"nil spec", &run.Run{WorkflowID: "feature_change"}, false},
+		{"unparseable spec", &run.Run{WorkflowID: "feature_change", WorkflowSpec: []byte("version: [")}, false},
+		{"unknown workflow", &run.Run{WorkflowID: "other", WorkflowSpec: optedIn}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := acceptanceStageEnvironmentFromSpec(c.runRow); got != c.want {
+				t.Errorf("acceptanceStageEnvironmentFromSpec = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// TestPromptResponse_AcceptanceStageEnvironment drives the REAL signed /prompt
+// and unsigned /prompt-render handlers for ADR-115's per-stage environment
+// opt-in (#4019) and pins the shared wire golden the runner's run-level seam
+// tests consume.
+//
+// Served field: an opted-in acceptance stage carries
+// acceptance_stage_environment true and its golden subset equals
+// testdata/wire/acceptance_stage_environment_prompt.json; a stage that has not
+// opted in, and a non-acceptance stage of an opted-in workflow, have the key
+// ABSENT on the raw map (absent, not false).
+//
+// Version skew (binding condition C1): the signed /prompt REFUSES an opted-in
+// acceptance stage to a runner that does not advertise stage-environment —
+// 409 stage_environment_capability_missing naming the capability, no prompt,
+// one WARN record — and SERVES it to a runner that does. A non-opted-in
+// acceptance stage and the SPA's /prompt-render are never refused.
+func TestPromptResponse_AcceptanceStageEnvironment(t *testing.T) {
+	const warnMsg = "acceptance_stage_environment_runner_capability_missing"
+	newServer := func(t *testing.T, optedIn bool) (*Server, ed25519.PrivateKey, *bytes.Buffer) {
+		t.Helper()
+		s, runID, _, priv, _ := newAcceptancePromptServerWithIDs(t,
+			stageEnvGoldenRunID, stageEnvGoldenPlanStageID, stageEnvGoldenAcceptanceID, stageEnvGoldenCreatedAt)
+		runRow, err := s.cfg.RunRepo.GetRun(context.Background(), runID)
+		if err != nil {
+			t.Fatalf("GetRun: %v", err)
+		}
+		runRow.WorkflowSpec = stageEnvironmentSpec(t, optedIn)
+		logBuf := &bytes.Buffer{}
+		s.cfg.Logger = slog.New(slog.NewJSONHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		return s, priv, logBuf
+	}
+	warnRecords := func(t *testing.T, logBuf *bytes.Buffer) []map[string]any {
+		t.Helper()
+		var out []map[string]any
+		for _, line := range strings.Split(strings.TrimSpace(logBuf.String()), "\n") {
+			if line == "" {
+				continue
+			}
+			var rec map[string]any
+			if err := json.Unmarshal([]byte(line), &rec); err != nil {
+				t.Fatalf("log line is not JSON: %v\n%s", err, line)
+			}
+			if rec["msg"] == warnMsg {
+				out = append(out, rec)
+			}
+		}
+		return out
+	}
+	rawMap := func(t *testing.T, where string, w *httptest.ResponseRecorder) map[string]json.RawMessage {
+		t.Helper()
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s status = %d, want 200:\n%s", where, w.Code, w.Body.String())
+		}
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(w.Body.Bytes(), &m); err != nil {
+			t.Fatalf("%s decode: %v", where, err)
+		}
+		return m
+	}
+	const targetLine = "Target instance URL: http://localhost:8090"
+	const contractExample = "`http://localhost:8090`"
+	goldenPath := filepath.Join(repoRoot(t), "testdata", "wire", "acceptance_stage_environment_prompt.json")
+
+	t.Run("opted in, capable runner: served and equals the golden", func(t *testing.T) {
+		s, priv, logBuf := newServer(t, true)
+		served := rawMap(t, "/prompt", promptRequestWithCapabilities(t, s, stageEnvGoldenAcceptanceID, priv, stageEnvRunnerCapabilities))
+		if got := string(served["acceptance_stage_environment"]); got != "true" {
+			t.Fatalf("acceptance_stage_environment = %q, want true", got)
+		}
+		if *updateStageEnvGolden {
+			subset := map[string]json.RawMessage{}
+			for _, k := range stageEnvGoldenKeys {
+				subset[k] = served[k]
+			}
+			b, err := json.MarshalIndent(subset, "", "  ")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(goldenPath, append(b, '\n'), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		raw, err := os.ReadFile(goldenPath)
+		if err != nil {
+			t.Fatalf("read golden (regenerate with -update-stage-env-golden): %v", err)
+		}
+		var golden map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &golden); err != nil {
+			t.Fatalf("decode golden: %v", err)
+		}
+		for _, k := range stageEnvGoldenKeys {
+			if _, ok := golden[k]; !ok {
+				t.Errorf("golden lacks %q", k)
+				continue
+			}
+			if k == "prompt" {
+				continue
+			}
+			if _, ok := served[k]; !ok {
+				t.Errorf("served response lacks %q", k)
+				continue
+			}
+			if compactJSON(t, served[k]) != compactJSON(t, golden[k]) {
+				t.Errorf("served %s = %s, golden %s = %s", k, served[k], k, golden[k])
+			}
+		}
+		var servedPrompt, goldenPrompt string
+		_ = json.Unmarshal(served["prompt"], &servedPrompt)
+		_ = json.Unmarshal(golden["prompt"], &goldenPrompt)
+		for name, p := range map[string]string{"served": servedPrompt, "golden": goldenPrompt} {
+			for _, want := range []string{targetLine, contractExample} {
+				if !strings.Contains(p, want) {
+					t.Errorf("%s prompt lacks %q", name, want)
+				}
+			}
+		}
+		if n := len(warnRecords(t, logBuf)); n != 0 {
+			t.Errorf("capable runner logged %d %s records, want 0", n, warnMsg)
+		}
+		if st := s.cfg.RunRepo.(*promptRunRepo).getStages[stageEnvGoldenAcceptanceID]; st.State == run.StageStateFailed {
+			t.Errorf("capable runner's fetch failed the stage")
+		}
+	})
+
+	t.Run("opted in, incapable runner: refused 409 naming the capability", func(t *testing.T) {
+		for _, c := range []struct {
+			name string
+			caps string // "" = header absent
+		}{
+			{"stale token set", trainRunnerCapabilities},
+			{"no capability header", ""},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				s, priv, logBuf := newServer(t, true)
+				var w *httptest.ResponseRecorder
+				if c.caps == "" {
+					w = promptRequest(t, s, stageEnvGoldenRunID, stageEnvGoldenAcceptanceID, priv, "")
+				} else {
+					w = promptRequestWithCapabilities(t, s, stageEnvGoldenAcceptanceID, priv, c.caps)
+				}
+				if w.Code != http.StatusConflict {
+					t.Fatalf("status = %d, want 409:\n%s", w.Code, w.Body.String())
+				}
+				var env struct {
+					Error struct {
+						Code    string         `json:"code"`
+						Message string         `json:"message"`
+						Details map[string]any `json:"details"`
+					} `json:"error"`
+					Prompt *string `json:"prompt"`
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+					t.Fatalf("decode: %v", err)
+				}
+				if env.Error.Code != "stage_environment_capability_missing" {
+					t.Errorf("error code = %q, want stage_environment_capability_missing", env.Error.Code)
+				}
+				if env.Error.Details["required_capability"] != "stage-environment" {
+					t.Errorf("details.required_capability = %v, want stage-environment", env.Error.Details["required_capability"])
+				}
+				if env.Error.Details["stage_id"] != stageEnvGoldenAcceptanceID.String() || env.Error.Details["run_id"] != stageEnvGoldenRunID.String() {
+					t.Errorf("details = %v, want the run and stage ids", env.Error.Details)
+				}
+				if env.Prompt != nil || strings.Contains(w.Body.String(), "Target instance URL") {
+					t.Errorf("refusal carries a prompt:\n%s", w.Body.String())
+				}
+				// Fail closed, read back from the repository: the stage reads
+				// failed, and the transition to failed carried category C and
+				// a reason naming the capability.
+				repo := s.cfg.RunRepo.(*promptRunRepo)
+				if st := repo.getStages[stageEnvGoldenAcceptanceID]; st.State != run.StageStateFailed {
+					t.Errorf("stage state after refusal = %s, want failed", st.State)
+				}
+				var failedCalls []promptTransitionStageCall
+				for _, c := range repo.transitionStageCalls {
+					if c.StageID == stageEnvGoldenAcceptanceID && c.To == run.StageStateFailed {
+						failedCalls = append(failedCalls, c)
+					}
+				}
+				if len(failedCalls) != 1 || failedCalls[0].Completion == nil ||
+					failedCalls[0].Completion.FailureCategory == nil || *failedCalls[0].Completion.FailureCategory != run.FailureC ||
+					failedCalls[0].Completion.FailureReason == nil ||
+					!strings.HasPrefix(*failedCalls[0].Completion.FailureReason, "stage_environment_capability_missing: ") ||
+					!strings.Contains(*failedCalls[0].Completion.FailureReason, "stage-environment") {
+					t.Errorf("transitions to failed = %+v, want exactly one, category C, reason naming stage_environment_capability_missing and stage-environment", failedCalls)
+				}
+				if env.Error.Details["failed"] != true {
+					t.Errorf("details.failed = %v, want true", env.Error.Details["failed"])
+				}
+				recs := warnRecords(t, logBuf)
+				if len(recs) != 1 {
+					t.Fatalf("got %d %s records, want exactly 1:\n%s", len(recs), warnMsg, logBuf.String())
+				}
+				for k, want := range map[string]string{
+					"run_id": stageEnvGoldenRunID.String(), "stage_id": stageEnvGoldenAcceptanceID.String(),
+					"required_capability": "stage-environment", "level": "WARN",
+				} {
+					if recs[0][k] != want {
+						t.Errorf("WARN record %s = %v, want %q", k, recs[0][k], want)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("not opted in, incapable runner: served without the key", func(t *testing.T) {
+		s, priv, logBuf := newServer(t, false)
+		served := rawMap(t, "/prompt", promptRequestWithCapabilities(t, s, stageEnvGoldenAcceptanceID, priv, trainRunnerCapabilities))
+		if got, ok := served["acceptance_stage_environment"]; ok {
+			t.Errorf("acceptance_stage_environment = %s, want the key absent", got)
+		}
+		if got := string(served["acceptance_provisioner"]); got != `"dev_preview"` {
+			t.Errorf("acceptance_provisioner = %s, want \"dev_preview\" (fixture not exercised)", got)
+		}
+		if n := len(warnRecords(t, logBuf)); n != 0 {
+			t.Errorf("logged %d %s records, want 0", n, warnMsg)
+		}
+	})
+
+	t.Run("opted in, /prompt-render: served, never refused", func(t *testing.T) {
+		s, _, logBuf := newServer(t, true)
+		served := rawMap(t, "/prompt-render", promptRenderRequest(t, s, stageEnvGoldenAcceptanceID))
+		if got := string(served["acceptance_stage_environment"]); got != "true" {
+			t.Errorf("acceptance_stage_environment = %q, want true", got)
+		}
+		if n := len(warnRecords(t, logBuf)); n != 0 {
+			t.Errorf("logged %d %s records, want 0", n, warnMsg)
+		}
+	})
+
+	// The refusal is gated on the acceptance stage type: a plan stage of an
+	// opted-in workflow fetched by a runner WITHOUT the token is served, and
+	// neither surface carries the key.
+	t.Run("opted-in workflow, non-acceptance stage: served, key absent", func(t *testing.T) {
+		s, priv, logBuf := newServer(t, true)
+		planStage, err := s.cfg.RunRepo.GetStage(context.Background(), stageEnvGoldenPlanStageID)
+		if err != nil {
+			t.Fatalf("GetStage: %v", err)
+		}
+		planStage.State = run.StageStateRunning
+		for name, w := range map[string]*httptest.ResponseRecorder{
+			"/prompt plan":        promptRequest(t, s, stageEnvGoldenRunID, stageEnvGoldenPlanStageID, priv, ""),
+			"/prompt-render plan": promptRenderRequest(t, s, stageEnvGoldenPlanStageID),
+		} {
+			served := rawMap(t, name, w)
+			if got, ok := served["acceptance_stage_environment"]; ok {
+				t.Errorf("%s acceptance_stage_environment = %s, want the key absent", name, got)
+			}
+		}
+		if n := len(warnRecords(t, logBuf)); n != 0 {
+			t.Errorf("logged %d %s records, want 0", n, warnMsg)
+		}
+	})
 }

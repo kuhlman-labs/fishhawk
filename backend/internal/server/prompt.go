@@ -447,6 +447,23 @@ type promptResponse struct {
 	// convention as EgressTargetHosts above. A tag drift here silently drops
 	// the declaration and the runner falls back to the legacy variable.
 	AcceptanceProvisioner string `json:"acceptance_provisioner,omitempty"`
+	// AcceptanceStageEnvironment is ADR-115's per-stage environment opt-in
+	// (#4019): true when the run's acceptance stage declares
+	// target.stage_environment: true, served ONLY on acceptance stages and
+	// absent (omitempty) on every other stage and on a stage that has not
+	// opted in. The runner then allocates its own port block and rebinds the
+	// declared target to it. Resolved by acceptanceStageEnvironmentFromSpec
+	// (reads.go). The signed /prompt serves it only to a runner advertising
+	// capabilityStageEnvironment; any other runner is refused 409
+	// stage_environment_capability_missing before a prompt is built.
+	//
+	// CROSS-MODULE WIRE CONTRACT: the json tag
+	// (`acceptance_stage_environment`) MUST stay byte-identical to the runner's
+	// upload.FetchedPrompt.AcceptanceStageEnvironment decoder
+	// (runner/internal/upload/upload.go) — the same independent-struct-by-tag
+	// convention as AcceptanceProvisioner above. A tag drift silently drops
+	// the opt-in and the runner provisions at the declared fixed port.
+	AcceptanceStageEnvironment bool `json:"acceptance_stage_environment,omitempty"`
 	// AcceptanceCriteriaIDs is the approved plan's
 	// verification.acceptance_criteria id list (the E31.1 join keys) plus every
 	// operator-added id (#3181, the effective seam's AllIDs superset), served
@@ -1236,8 +1253,11 @@ func (s *Server) resolveAnsweredCrewConsults(ctx context.Context, runID, stageID
 //     E116.4 / #5713). The send route refuses a run-anchored watch
 //     escalation, so this is the read-side rung for a chain entry that
 //     reached the run some other way;
-//   - whose disposition entry was recorded by the USER actor
-//     handleDecideCrewEscalation stamps (audit.ActorUser). Any other actor —
+//   - whose disposition entry was recorded by a USER actor. The ruling
+//     handler (handleDecideCrewEscalation) refuses every agent identity
+//     first, then records the actor kind derived from the subject
+//     (actorKindForSubject, #5927), so a binding ruling's user kind is the
+//     derived kind of a human subject. Any other actor —
 //     system, agent, or absent — is skipped and logged, so a future
 //     Mailbox.Dispose caller that disposes an escalation cannot mint a binding
 //     ruling (#3884). This is the read-side complement to the write-side guards
@@ -1345,8 +1365,10 @@ func (s *Server) resolveDecidedCrewEscalations(ctx context.Context, runID uuid.U
 			continue
 		}
 		if r.actorKind == nil || *r.actorKind != audit.ActorUser {
-			// Only the captain's decision endpoint (user actor) may mint binding
-			// text; a disposition by any other actor is not a ruling (#3884).
+			// Only the captain's decision endpoint may mint binding text: it
+			// refuses every agent identity first, then records the actor kind
+			// derived from the subject, so a human ruling carries user. A
+			// disposition by any other actor is not a ruling (#3884, #5927).
 			actor := ""
 			if r.actorKind != nil {
 				actor = string(*r.actorKind)
@@ -1717,6 +1739,37 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 					"required_capability": capabilityMergeCandidateVerify,
 					"expected_head_sha":   mergeCandidate.ExpectedHeadSHA,
 					"settled":             settled,
+				})
+			return
+		}
+	}
+
+	// Per-stage environment version skew (ADR-115 / #4019), resolved HERE for
+	// the same reason as the merge-candidate arms above: before the liveness
+	// flip, the issue fetch and every prompt-construction row. A runner that
+	// does not advertise capabilityStageEnvironment cannot decode
+	// acceptance_stage_environment: it would provision the opted-in stage at
+	// the declared fixed port, without a port block and without the host
+	// preview-target slot the opt-in forbids it to declare (R3), so two such
+	// stages could collide on one target. Fail the stage category C (reason
+	// leading with stage_environment_capability_missing), walk the run on, and
+	// answer 409 with no prompt, so the runner exits pre-spawn and the stage
+	// fails closed whatever the runner kind. The SPA's /prompt-render is never
+	// a runner and carries no such gate.
+	if stage.Type == run.StageTypeAcceptance {
+		if acceptanceStageEnvironmentFromSpec(runRow) && !runnerAdvertises(r, capabilityStageEnvironment) {
+			s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn, "acceptance_stage_environment_runner_capability_missing",
+				slog.String("run_id", runRow.ID.String()),
+				slog.String("stage_id", stage.ID.String()),
+				slog.String("required_capability", capabilityStageEnvironment))
+			failed := s.failStageEnvironmentIncapableRunner(r, runRow.ID, stage.ID)
+			s.writeError(w, r, http.StatusConflict, stageEnvironmentReasonCapabilityMissing,
+				stageEnvironmentCapabilityMissingDetail,
+				map[string]any{
+					"run_id":              runRow.ID.String(),
+					"stage_id":            stage.ID.String(),
+					"required_capability": capabilityStageEnvironment,
+					"failed":              failed,
 				})
 			return
 		}
@@ -2388,6 +2441,7 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 	if stage.Type == run.StageTypeAcceptance {
 		resp.EgressTargetHosts = s.resolveAcceptanceEgressTargetHosts(r.Context(), runRow)
 		resp.AcceptanceProvisioner = acceptanceProvisionerFromSpec(runRow)
+		resp.AcceptanceStageEnvironment = acceptanceStageEnvironmentFromSpec(runRow)
 		resp.AcceptanceCriteriaIDs = acceptanceCriteriaIDsFromPlan(trigger.ApprovedPlan)
 		resp.AcceptanceExpectedHeadSHA = s.resolveAcceptanceExpectedHeadSHA(r.Context(), runRow.ID, stage.ID)
 		s.fillAcceptanceReplayFields(r.Context(), runRow.ID, stage.ID, trigger.ApprovedPlan, &resp, true)
@@ -3200,6 +3254,7 @@ func (s *Server) handleGetStagePromptRender(w http.ResponseWriter, r *http.Reque
 	if stage.Type == run.StageTypeAcceptance {
 		resp.EgressTargetHosts = s.resolveAcceptanceEgressTargetHosts(r.Context(), runRow)
 		resp.AcceptanceProvisioner = acceptanceProvisionerFromSpec(runRow)
+		resp.AcceptanceStageEnvironment = acceptanceStageEnvironmentFromSpec(runRow)
 		resp.AcceptanceCriteriaIDs = acceptanceCriteriaIDsFromPlan(trigger.ApprovedPlan)
 		resp.AcceptanceExpectedHeadSHA = s.resolveAcceptanceExpectedHeadSHA(r.Context(), runRow.ID, stage.ID)
 		s.fillAcceptanceReplayFields(r.Context(), runRow.ID, stage.ID, trigger.ApprovedPlan, &resp, false)
@@ -5997,6 +6052,50 @@ const capabilityReviewObligationResume = "review-obligation-resume"
 // upload.CapabilityMergeCandidateTrainVerify. A drift is fail-SAFE: every
 // train pass is refused and ADR-150 D1 clamps the base to depth 1.
 const capabilityMergeCandidateTrainVerify = "merge-candidate-train-verify"
+
+// capabilityStageEnvironment is the runnerCapabilitiesHeader token for ADR-115's
+// per-stage acceptance environment (#4019): the runner decodes
+// acceptance_stage_environment, allocates a host-local port block and rebinds
+// the declared target to it. The signed /prompt REFUSES an opted-in
+// acceptance stage's prompt to a runner that does not advertise it (409
+// stageEnvironmentReasonCapabilityMissing).
+//
+// WIRE VALUE: byte-identical to the runner's upload.CapabilityStageEnvironment
+// (runner/internal/upload/upload.go). A drift is fail-SAFE: every opted-in
+// acceptance prompt is refused.
+const capabilityStageEnvironment = "stage-environment"
+
+// stageEnvironmentReasonCapabilityMissing is the 409 error code the signed
+// /prompt answers when an opted-in acceptance stage's prompt is fetched by a
+// runner that does not advertise capabilityStageEnvironment. It names the
+// capability so the runner's fetch_prompt failure line is self-diagnosing.
+const stageEnvironmentReasonCapabilityMissing = "stage_environment_capability_missing"
+
+// stageEnvironmentCapabilityMissingDetail is the human half of the refusal:
+// what happened and the remedy.
+const stageEnvironmentCapabilityMissingDetail = "this acceptance stage opts into the per-stage environment " +
+	"(target.stage_environment) and the requesting runner does not advertise the " + capabilityStageEnvironment +
+	" capability; rebuild bin/fishhawk-runner from a release that carries it, then retry the stage"
+
+// failStageEnvironmentIncapableRunner fails an opted-in acceptance stage
+// category C when its prompt is fetched by a runner that does not advertise
+// capabilityStageEnvironment (#4019), then walks the run to its next state,
+// mirroring failCommsStage. It reports whether the stage reached failed; a
+// transition failure is logged, never fatal: the 409 is the runner's signal
+// and the runner exits pre-spawn either way.
+func (s *Server) failStageEnvironmentIncapableRunner(r *http.Request, runID, stageID uuid.UUID) bool {
+	reason := stageEnvironmentReasonCapabilityMissing + ": " + stageEnvironmentCapabilityMissingDetail
+	if _, err := run.FailStage(r.Context(), s.cfg.RunRepo, stageID, run.FailureC, reason); err != nil {
+		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
+			"acceptance stage environment refusal: transition to failed-C failed",
+			slog.String("run_id", runID.String()),
+			slog.String("stage_id", stageID.String()),
+			slog.String("error", err.Error()))
+		return false
+	}
+	s.advanceAfterFailure(r, runID, stageID)
+	return true
+}
 
 // runnerAdvertises reports whether the request's capability header carries
 // token. Comma-separated, space-trimmed, CASE-SENSITIVE (the tokens are wire

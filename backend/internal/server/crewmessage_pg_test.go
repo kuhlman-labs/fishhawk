@@ -719,7 +719,9 @@ func TestCrewMessageNotify_FailureDoesNotChangeResponse(t *testing.T) {
 // TestDecideCrewEscalation_RunTokenRefusedAndRecordsNothing is AC4 read as
 // COMMITTED STATE rather than as error identity: a control that fires and rolls
 // back returns a byte-identical error, so the test reads the mailbox row AFTER
-// the refused call and asserts it is still `open`.
+// the refused call and asserts it is still `open`. The refusal records nothing
+// on the message chain; it appends one crew_escalation_decision_refused row
+// (refused_actor run_token) to the global chain (#5927).
 func TestDecideCrewEscalation_RunTokenRefusedAndRecordsNothing(t *testing.T) {
 	f := newCrewPG(t)
 	runID := f.seedRun(t, run.StageTypePlan)
@@ -740,6 +742,162 @@ func TestDecideCrewEscalation_RunTokenRefusedAndRecordsNothing(t *testing.T) {
 	}
 	if n := f.count(t, crewmessage.CategoryDisposed); n != 0 {
 		t.Errorf("crew_message_disposed entries = %d after a refused self-decision, want 0", n)
+	}
+	refused := f.refusalRows(t)
+	if len(refused) != 1 || refused[0].kind != string(audit.ActorAgent) ||
+		refused[0].subject != "mcp:run:"+runID.String() || refused[0].refusedActor != refusedActorRunToken {
+		t.Errorf("crew_escalation_decision_refused rows = %+v, want one agent row with refused_actor run_token", refused)
+	}
+}
+
+// crewRefusalRow is one committed crew_escalation_decision_refused row.
+type crewRefusalRow struct {
+	kind, subject, refusedActor, code string
+}
+
+// refusalRows reads the committed crew_escalation_decision_refused rows,
+// selected BY CATEGORY.
+func (f *crewPG) refusalRows(t *testing.T) []crewRefusalRow {
+	t.Helper()
+	rows, err := f.pool.Query(context.Background(),
+		`SELECT actor_kind, actor_subject, payload FROM audit_entries WHERE category = $1`,
+		CategoryCrewEscalationDecisionRefused)
+	if err != nil {
+		t.Fatalf("query refusal rows: %v", err)
+	}
+	defer rows.Close()
+	var out []crewRefusalRow
+	for rows.Next() {
+		var (
+			kind, subject *string
+			payload       []byte
+		)
+		if err := rows.Scan(&kind, &subject, &payload); err != nil {
+			t.Fatalf("scan refusal row: %v", err)
+		}
+		var body struct {
+			RefusedActor string `json:"refused_actor"`
+			Code         string `json:"code"`
+		}
+		if err := json.Unmarshal(payload, &body); err != nil {
+			t.Fatalf("decode refusal payload: %v", err)
+		}
+		r := crewRefusalRow{refusedActor: body.RefusedActor, code: body.Code}
+		if kind != nil {
+			r.kind = *kind
+		}
+		if subject != nil {
+			r.subject = *subject
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate refusal rows: %v", err)
+	}
+	return out
+}
+
+// runEntryActor reads the run's single category entry and returns its actor.
+func (f *crewPG) runEntryActor(t *testing.T, runID uuid.UUID, category string) (audit.ActorKind, string) {
+	t.Helper()
+	entries, err := f.audit.ListForRunByCategory(context.Background(), runID, category)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("%s entries on run %s = %d (err %v), want exactly 1", category, runID, len(entries), err)
+	}
+	e := entries[0]
+	if e.ActorKind == nil || e.ActorSubject == nil {
+		t.Fatalf("%s entry carries no actor: %+v", category, e)
+	}
+	return *e.ActorKind, *e.ActorSubject
+}
+
+// TestDecideCrewEscalation_AgentRefusedLeavesEscalationOpen is the #5927
+// cross-layer test (handler -> mailbox -> audit chain -> prompt fold): an
+// operator-agent identity holding write:stages posts a VALID ruling and is
+// refused crew_escalation_requires_human; committed state shows the row still
+// open, no crew_message_disposed entry and one crew_escalation_decision_refused
+// row. It does not rely on the prompt fold alone: the fold's user-actor filter
+// would drop an agent-kind ruling even with the refusal deleted, so the row
+// state and the disposed-entry count are the deciding assertions. A human
+// operator then rules over the same handler and the ruling binds, attributed
+// user, with no further refusal row.
+func TestDecideCrewEscalation_AgentRefusedLeavesEscalationOpen(t *testing.T) {
+	f := newCrewPG(t)
+	ctx := context.Background()
+	runID := f.seedRun(t, run.StageTypeReview)
+	esc := f.send(t, escalationDoc(runAnchor(runID), "AGENT-RULING-ESCALATION"),
+		runBound(runID, "mcp:read", scopeWriteMessages))
+	seq := strconv.FormatInt(esc.SentSequence, 10)
+	target := "/v0/crew-messages/" + seq + "/escalation-decision"
+
+	agent := operatorAgentIdentity()
+	w := crewCall(t, f.srv.handleDecideCrewEscalation, http.MethodPost, target, seq,
+		`{"decision":"accepted","reason":"agent rules"}`, func(r *http.Request) *http.Request { return withIdentity(r, agent) })
+	requireCrewRefusal(t, w, http.StatusForbidden, errCodeCrewEscalationRequiresHuman)
+
+	row, err := f.mailbox.Store().Get(ctx, esc.SentSequence)
+	if err != nil {
+		t.Fatalf("read the row after the refusal: %v", err)
+	}
+	if row.State != crewmessage.StateOpen {
+		t.Fatalf("row state after a refused agent ruling = %q, want open", row.State)
+	}
+	if n := f.count(t, crewmessage.CategoryDisposed); n != 0 {
+		t.Fatalf("crew_message_disposed entries = %d after a refused agent ruling, want 0", n)
+	}
+	refused := f.refusalRows(t)
+	if len(refused) != 1 || refused[0].kind != string(audit.ActorAgent) || refused[0].subject != agent.Subject ||
+		refused[0].refusedActor != refusedActorAgentToken || refused[0].code != errCodeCrewEscalationRequiresHuman {
+		t.Fatalf("crew_escalation_decision_refused rows = %+v, want one agent_token agent row", refused)
+	}
+	if got := f.srv.resolveDecidedCrewEscalations(ctx, runID); len(got) != 0 {
+		t.Fatalf("binding rulings after a refused agent ruling = %+v, want none", got)
+	}
+
+	// The human operator rules over the SAME handler.
+	w = f.decide(t, esc.SentSequence, "accepted", "captain rules")
+	if w.Code != http.StatusOK {
+		t.Fatalf("human ruling status = %d, want 200; body = %s", w.Code, w.Body.String())
+	}
+	kind, subject := f.runEntryActor(t, runID, crewmessage.CategoryDisposed)
+	if kind != audit.ActorUser || subject != "github:operator" {
+		t.Errorf("crew_message_disposed actor = %s/%s, want user/github:operator", kind, subject)
+	}
+	if n := len(f.refusalRows(t)); n != 1 {
+		t.Errorf("crew_escalation_decision_refused rows after the human ruling = %d, want still 1", n)
+	}
+	rulings := f.srv.resolveDecidedCrewEscalations(ctx, runID)
+	if len(rulings) != 1 || rulings[0].Sequence != esc.SentSequence || rulings[0].Decision != "accepted" {
+		t.Errorf("binding rulings = %+v, want exactly the human's accepted ruling", rulings)
+	}
+}
+
+// TestCrewMessageAPI_OperatorAgentSendRecordsAgentActor: an operator-agent
+// identity holding write:stages is admitted to the operator send branch and
+// still sends as captain (who may send on a seat's behalf is a separate
+// decision), but its crew_message_sent entry records the actor kind derived
+// from its subject — agent — never a hard-coded human kind (#5927). A human
+// operator's send on another run records user.
+func TestCrewMessageAPI_OperatorAgentSendRecordsAgentActor(t *testing.T) {
+	f := newCrewPG(t)
+	agentRun := f.seedRun(t, run.StageTypePlan)
+	humanRun := f.seedRun(t, run.StageTypePlan)
+	notice := func(id uuid.UUID) string {
+		return crewDoc("finding", "", "planner", runAnchor(id), `{"summary":"ATTRIBUTION-SENTINEL","severity":"low"}`)
+	}
+
+	agent := operatorAgentIdentity()
+	sent := f.send(t, notice(agentRun), func(r *http.Request) *http.Request { return withIdentity(r, agent) })
+	if sent.SenderRole != string(crewmessage.RoleCaptain) {
+		t.Errorf("operator-agent send sender_role = %q, want captain", sent.SenderRole)
+	}
+	if kind, subject := f.runEntryActor(t, agentRun, crewmessage.CategorySent); kind != audit.ActorAgent || subject != agent.Subject {
+		t.Errorf("operator-agent crew_message_sent actor = %s/%s, want agent/%s", kind, subject, agent.Subject)
+	}
+
+	f.send(t, notice(humanRun), operator("write:stages"))
+	if kind, subject := f.runEntryActor(t, humanRun, crewmessage.CategorySent); kind != audit.ActorUser || subject != "github:operator" {
+		t.Errorf("human crew_message_sent actor = %s/%s, want user/github:operator", kind, subject)
 	}
 }
 

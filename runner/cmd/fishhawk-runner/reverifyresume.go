@@ -248,10 +248,13 @@ type reverifyResult struct {
 // for tools that cannot set exit codes). Every verdict is category C:
 //
 //   - passed → ok;
-//   - never executed (refused / unavailable / skipped), timed out, a temporary
-//     failure (exit 75) or an infra signature that persists, or lock-contended
-//     (exit 73, gateLockRefused; the #3948 text classifier is deleted, #4022)
-//     → reverify_gate_not_executed, transient (the tree was never judged);
+//   - never executed (refused / unavailable / skipped), OOM-killed (the
+//     runtime attested the memory-bounded gate container's OOM kill,
+//     gateOOMKilled, ADR-102 A2 / #5807 — never re-run in place, A2.2), timed
+//     out, a temporary failure (exit 75) or an infra signature that persists,
+//     or lock-contended (exit 73, gateLockRefused; the #3948 text classifier
+//     is deleted, #4022) → reverify_gate_not_executed, transient (the tree was
+//     never judged);
 //   - an executed failure whose failing packages all lie OUTSIDE the change
 //     (verifyFailureScopeRelation over the served scope) → reverify_failed_outside_change,
 //     transient;
@@ -282,6 +285,12 @@ func reverifyHeldCommit(ctx context.Context, h reverifyHeld, timeout time.Durati
 		return notExecuted("the verify gate never ran the command (skipped)")
 	case disp.neverExecutedInfra():
 		return notExecuted("the verify gate never executed (" + disp.String() + ")")
+	case disp == gateOOMKilled:
+		// ADR-102 A2: the runtime attests the OOM kill out of band of the
+		// output, so the gate reached no verdict whatever FAIL lines it
+		// printed. The re-run loop above re-runs only gateTempFail /
+		// gateExecuted, so there is no in-place re-run (A2.2).
+		return notExecuted("the gate container was OOM-killed under FISHHAWK_GATE_MEMORY=" + gateOOMMemory() + " (runtime-attested, ADR-102 A2): raise or unset FISHHAWK_GATE_MEMORY on the runner host before retrying")
 	case disp == gateTimedOut:
 		return notExecuted("the verify gate timed out before a verdict")
 	case disp == gateTempFail:

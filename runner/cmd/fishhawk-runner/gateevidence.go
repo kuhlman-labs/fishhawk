@@ -449,8 +449,13 @@ type approvalConditionResponsesEvidence struct {
 // wire contract as the parent payload.
 type diffCoverageEvidence struct {
 	// Outcome is "measured" (the command ran, the report parsed, the
-	// counts below are meaningful) or "failed" (the measurement could not
-	// be completed; Reason names why).
+	// counts below are meaningful), "failed" (the measurement could not
+	// be completed; Reason names why) or "not_measured" (#5807, ADR-102
+	// A2: the container runtime attested that the coverage command's
+	// memory-bounded gate container was OOM-killed, so nothing was
+	// measured; Reason names FISHHAWK_GATE_MEMORY). not_measured is
+	// runner-declared from the out-of-band runtime attestation, never from
+	// the command's output, and is never reported as "failed".
 	Outcome         string   `json:"outcome"`
 	Command         string   `json:"command,omitempty"`
 	ExitCode        int      `json:"exit_code"`
@@ -566,8 +571,9 @@ type bindingAssertionEvidence struct {
 // CROSS-MODULE WIRE CONTRACT: mirrored by backend/internal/bundle's
 // VerifyRunEvidence (#5529). The json tags MUST stay identical; the pair is
 // registered in backend/internal/wirecontract's manifest and the marshaled
-// bytes are pinned by the shared goldens testdata/wire/gate_verify_run_failures.json
-// and (for no_verdict, #5812) testdata/wire/gate_verify_run_no_verdict.json.
+// bytes are pinned by the shared goldens testdata/wire/gate_verify_run_failures.json,
+// (for no_verdict, #5812) testdata/wire/gate_verify_run_no_verdict.json and
+// (for the runtime-attested OOM kill, #5807) testdata/wire/gate_verify_run_oom_killed.json.
 type verifyRunEvidence struct {
 	Command       string `json:"command"`
 	ExitCode      int    `json:"exit_code"`
@@ -587,7 +593,9 @@ type verifyRunEvidence struct {
 	// NoVerdict is the runner-declared no-verdict disposition (#5812) of a
 	// committed-tree verify that reached no verdict — one value of the CLOSED
 	// vocabulary in verifynoverdict.go (refused, unavailable, launch_failed,
-	// timed_out, lock_contended; oom_killed reserved for #5807). It is copied
+	// timed_out, lock_contended, and oom_killed — produced since #5807 by the
+	// gateOOMKilled disposition, a runtime-attested OOM kill of the
+	// memory-bounded gate container, ADR-102 A2). It is copied
 	// verbatim from the verify_run payload, which only
 	// runVerifyCommittedTreeEnv's stampVerifyRunNoVerdict sets, so it is
 	// present only on the run the gate declared; an executed run never

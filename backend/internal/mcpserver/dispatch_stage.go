@@ -198,13 +198,20 @@ block ADDS groups to these defaults. On capacity an earlier queued stage
 reserves a slot only while it is capacity-bound (every other group of its
 set would admit it now) and is never a FIFO barrier there, so capacity
 blocks only when holders plus earlier capacity-bound reservations reach the
-limit, and a plan, acceptance or verify pass queues only then. A stage
+limit, and a stage queues on capacity only then. A stage
 queued only on another group reserves no capacity slot (ADR-094 A4).
 Example: at capacity 3 with implement limit 2, two holding implements and
 any number of queued implements leave one capacity slot for a plan,
 acceptance or verify pass.
-Acceptance also serializes on its shared preview slot. When a group is full,
-the dispatch is QUEUED, not refused: NO runner is spawned, the stage
+An acceptance stage also holds host:<host>:preview-target and serializes on
+that shared preview slot when it declares the host preview-target group, or
+by default when it is undeclared, has not opted in and is host-local (ADR-094
+A8: its served egress target list is empty or names a host-local entry such
+as localhost, a loopback or unspecified address or a container host alias);
+an acceptance stage whose target opts into the per-stage environment
+(target.stage_environment, ADR-115) cannot declare it, gets its own
+runner-allocated port block and does not serialize on the slot, and one whose
+targets are all off-host holds no preview-target group. When a group is full, the dispatch is QUEUED, not refused: NO runner is spawned, the stage
 stays awaiting_host_dispatch, and the result carries concurrency_slot (status
 awaiting_concurrency_slot, position, holders, waiter). This session's slot
 waiter then re-polls every 5s and spawns the runner when a slot frees (for up
@@ -217,8 +224,10 @@ be re-dispatched. Every host-spawn verb queues the same way (#3969):
 fishhawk_run_stage returns outcome awaiting_concurrency_slot,
 fishhawk_drive_run stops awaiting_concurrency_slot, and fishhawk_run_children
 marks the child queued; in each case this session's slot waiter spawns the
-runner on admission. For plan and acceptance stages a queue happens only when
-holders plus earlier capacity-bound reservations reach the limit. An invalid FISHHAWK_HOST_CAPACITY fails every
+runner on admission. A plan stage queues only when holders plus earlier
+capacity-bound reservations reach the limit; an acceptance stage queues then
+too, or when it holds host:<host>:preview-target and another stage holds that
+slot. An invalid FISHHAWK_HOST_CAPACITY fails every
 dispatch closed before the marker (no spawn); fishhawk_doctor's host_capacity
 rung names it.
 

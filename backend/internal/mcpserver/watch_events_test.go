@@ -634,3 +634,65 @@ func TestAwaitWatchEvents_DescriptionLeadsWithWhenAndContract(t *testing.T) {
 		}
 	}
 }
+
+// wevmSeatBody is an initialized watch events body as a watch seat receives
+// it (#5845): snapshots without runners, dispatchers or host_thresholds, and
+// the three withheld unavailable entries. seat false is the operator shape
+// (all three present), the fixture-validity control.
+func wevmSeatBody(seat bool) string {
+	snap := `"delivery":"snapshot","replayed":false,"observed_at":"2026-12-01T12:00:00Z","stranded_stages":[],"dispatcher_blocked_stages":[],"pending_amendments":[]`
+	un := `[{"source":"repository_all_stop","reason":"not_implemented"}]`
+	if seat {
+		un = `[{"source":"host_dispatchers","reason":"withheld","detail":"withheld from a watch seat"},` +
+			`{"source":"host_admission_hold","reason":"withheld","detail":"withheld from a watch seat"},` +
+			`{"source":"host_threshold_crossings","reason":"withheld","detail":"withheld from a watch seat"}]`
+	} else {
+		snap += `,"runners":[{"host":"devbox","state":"busy","in_flight":3,"last_heartbeat_at":"2026-12-01T11:59:50Z","age_seconds":10,"fresh":true}]` +
+			`,"dispatchers":[{"host":"devbox","health":"healthy","last_heartbeat_at":"2026-12-01T11:59:50Z","age_seconds":10,"fresh":true,"stale_after_seconds":90}]` +
+			`,"host_thresholds":{"admission_hold":{"configured":true,"held":true,"host":"devbox","reason":"pressure"}}`
+	}
+	return `{"repo":"acme/widgets","initialized":true,"events":[],"events_truncated":false,"next_cursor":"w1.seat",` +
+		`"snapshot_fingerprint":"fp","snapshot_changed":false,"snapshots":{` + snap + `},"unavailable":` + un + `}`
+}
+
+// TestAwaitWatchEvents_SeatShapedRoundTrip (#5845, K1/K2): a watch seat's
+// withheld snapshots stay withheld through the MCP tool. The structured
+// output's snapshots carry no runners, dispatchers or host_thresholds (the
+// mirror's host_thresholds is a pointer with omitempty, so an absent block is
+// never re-rendered as a zero admission hold), and unavailable carries the
+// withheld entries. The operator-shaped control proves the mirror carries all
+// three when present.
+func TestAwaitWatchEvents_SeatShapedRoundTrip(t *testing.T) {
+	call := func(body string) map[string]any {
+		t.Helper()
+		cs := wsmCannedSession(t, body)
+		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "fishhawk_await_watch_events",
+			Arguments: map[string]any{"repo": "acme/widgets"}})
+		if err != nil {
+			t.Fatalf("CallTool fishhawk_await_watch_events: %v", err)
+		}
+		return wsmStructured(t, res)
+	}
+	out := call(wevmSeatBody(true))
+	if out["status"] != awaitWatchStatusInitialized {
+		t.Fatalf("status = %v, want initialized", out["status"])
+	}
+	snap, _ := out["snapshots"].(map[string]any)
+	if snap == nil {
+		t.Fatalf("seat output lost its snapshots block: %v", out)
+	}
+	for _, k := range []string{"runners", "dispatchers", "host_thresholds"} {
+		if v, ok := snap[k]; ok {
+			t.Errorf("seat output snapshots carry withheld %s = %v", k, v)
+		}
+	}
+	for _, src := range []string{"host_dispatchers", "host_admission_hold", "host_threshold_crossings"} {
+		if !wsmHasWithheld(out, src) {
+			t.Errorf("seat output unavailable lacks {%s, withheld}: %v", src, out["unavailable"])
+		}
+	}
+	ctl, _ := call(wevmSeatBody(false))["snapshots"].(map[string]any)
+	if ctl["runners"] == nil || ctl["dispatchers"] == nil || ctl["host_thresholds"] == nil {
+		t.Fatalf("fixture invalid: the operator-shaped snapshots lack runners, dispatchers or host_thresholds: %v", ctl)
+	}
+}

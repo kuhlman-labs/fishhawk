@@ -287,6 +287,14 @@ func TestKnownCategories_CampaignGateDecisionCleared(t *testing.T) {
 	}
 }
 
+// TestKnownCategories_CrewEscalationDecisionRefused pins the #5927 global-chain
+// row the crew-escalation ruling verb writes when it refuses an agent identity.
+func TestKnownCategories_CrewEscalationDecisionRefused(t *testing.T) {
+	if !IsKnownCategory("crew_escalation_decision_refused") {
+		t.Fatal("crew_escalation_decision_refused is not in KnownCategories; fishhawk_await_audit would reject a wait armed on it")
+	}
+}
+
 func TestKnownCategories_AgentRequestFailedAlert(t *testing.T) {
 	if !IsKnownCategory("agent_request_failed_alert") {
 		t.Fatal("agent_request_failed_alert is not in KnownCategories; fishhawk_await_audit would reject a wait armed on it")
