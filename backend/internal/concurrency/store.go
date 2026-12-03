@@ -268,6 +268,9 @@ func (req Request) validate() error {
 		case g.Limit < 1 || g.Limit > MaxLimit:
 			return fmt.Errorf("%w: group %q: limit %d outside 1..%d", ErrInvalidRequest, g.Key, g.Limit, MaxLimit)
 		}
+		if err := g.Provenance.validate(); err != nil {
+			return fmt.Errorf("%w: group %q: %v", ErrInvalidRequest, g.Key, err)
+		}
 		seen[g.Key] = true
 	}
 	return nil
@@ -392,7 +395,7 @@ WHERE st.id = $1 AND st.run_id = $2`, req.StageID, req.RunID).Scan(&acct, &round
 		}
 		views[i] = v
 		positions[i] = v.allAhead + 1
-		queuedGroups[i] = GroupState{Key: g.Key, Scope: groupScope(g.Key), Limit: g.Limit, Position: positions[i], Holders: v.holders}
+		queuedGroups[i] = GroupState{Key: g.Key, Scope: groupScope(g.Key), Limit: g.Limit, Position: positions[i], Holders: v.holders, Provenance: g.Provenance}
 	}
 	b := BindingIndex(queuedGroups, true)
 	queued := Admission{
@@ -502,7 +505,7 @@ SELECT COALESCE(max(waited), 0) FROM marked`, req.StageID, req.AdmissionNonce).S
 		Groups:        make([]GroupState, len(groups)),
 	}
 	for i, g := range groups {
-		out.Groups[i] = GroupState{Key: g.Key, Scope: groupScope(g.Key), Limit: g.Limit, Holders: views[i].holders}
+		out.Groups[i] = GroupState{Key: g.Key, Scope: groupScope(g.Key), Limit: g.Limit, Holders: views[i].holders, Provenance: g.Provenance}
 	}
 	out.Holders = out.Groups[BindingIndex(out.Groups, false)].Holders
 	return out, nil
@@ -554,10 +557,18 @@ FROM t, stage_concurrency_slots s WHERE s.stage_id = $1`, req.StageID)
 	want := make(map[string]bool, len(groups))
 	keys := make([]string, len(groups))
 	limits := make([]int32, len(groups))
+	// The limit provenance (ADR-154 D3) rides parallel arrays; "" and 0 are
+	// the not-recorded sentinels the INSERT turns into NULL.
+	sources := make([]string, len(groups))
+	ignored := make([]string, len(groups))
+	ignoredLimits := make([]int32, len(groups))
 	for i, g := range groups {
 		want[g.Key] = true
 		keys[i] = g.Key
 		limits[i] = int32(g.Limit) //nolint:gosec // validated 1..MaxLimit
+		sources[i] = g.Provenance.Source
+		ignored[i] = g.Provenance.IgnoredDeclaration
+		ignoredLimits[i] = int32(g.Provenance.IgnoredDeclarationLimit) //nolint:gosec // validated 0..MaxLimit
 	}
 	existing, restart, extra := 0, false, false
 	anyStaleQueued := false
@@ -605,15 +616,25 @@ FROM t, stage_concurrency_slots s WHERE s.stage_id = $1`, req.StageID)
 			return time.Time{}, time.Time{}, false, false, nil, fmt.Errorf("concurrency: delete out-of-set slot rows: %w", err)
 		}
 	}
+	// The provenance trio is written on EVERY evaluation, both arms (ADR-154
+	// D3): a queued row always holds its latest evaluation's source. The held
+	// mark in admitTx never touches it, so a held row keeps the pair this
+	// upsert wrote in the admitting transaction. NULLIF is value-first: only
+	// the "" / 0 sentinel becomes NULL.
 	err = tx.QueryRow(ctx, `WITH t AS MATERIALIZED (SELECT clock_timestamp() AS now),
 upserted AS (
   INSERT INTO stage_concurrency_slots AS s
-    (stage_id, run_id, group_key, slot_limit, host, state, enqueued_at, last_seen_at)
-  SELECT $1, $2, g.key, g.lim, $5, 'queued', t.now, t.now
-  FROM t, unnest($3::text[], $4::int[]) AS g(key, lim)
+    (stage_id, run_id, group_key, slot_limit, host, state, enqueued_at, last_seen_at,
+     limit_source, ignored_declaration, ignored_declaration_limit)
+  SELECT $1, $2, g.key, g.lim, $5, 'queued', t.now, t.now,
+    NULLIF(g.src, ''), NULLIF(g.ign, ''), NULLIF(g.ign_lim, 0)
+  FROM t, unnest($3::text[], $4::int[], $7::text[], $8::text[], $9::int[]) AS g(key, lim, src, ign, ign_lim)
   ON CONFLICT (stage_id, group_key) DO UPDATE SET
     run_id = EXCLUDED.run_id,
     slot_limit = EXCLUDED.slot_limit,
+    limit_source = EXCLUDED.limit_source,
+    ignored_declaration = EXCLUDED.ignored_declaration,
+    ignored_declaration_limit = EXCLUDED.ignored_declaration_limit,
     host = EXCLUDED.host,
     state = 'queued',
     enqueued_at = CASE WHEN $6 THEN EXCLUDED.enqueued_at ELSE s.enqueued_at END,
@@ -624,7 +645,8 @@ upserted AS (
     admission_nonce = NULL
   RETURNING s.enqueued_at, COALESCE(s.order_key, s.enqueued_at) AS effective_key
 )
-SELECT min(enqueued_at), min(effective_key) FROM upserted`, req.StageID, req.RunID, keys, limits, req.Host, restart).Scan(&enqueuedAt, &effectiveKey)
+SELECT min(enqueued_at), min(effective_key) FROM upserted`, req.StageID, req.RunID, keys, limits, req.Host, restart,
+		sources, ignored, ignoredLimits).Scan(&enqueuedAt, &effectiveKey)
 	if err != nil {
 		return time.Time{}, time.Time{}, false, false, nil, fmt.Errorf("concurrency: upsert slot rows: %w", err)
 	}
@@ -820,8 +842,9 @@ func GroupOccupancyTx(ctx context.Context, tx pgx.Tx, acct *uuid.UUID, group str
 // bypassed and previous-episode rows are omitted. A stage's rows are read as
 // one set: Status.Groups lists every group in canonical key order, and the
 // top-level fields describe the binding group (the Admission rule), so a
-// single-row stage reads exactly as before #4240. It runs on the raw pool
-// under the same explicit account scoping as Admit.
+// single-row stage reads exactly as before #4240. Each group carries its
+// row's recorded limit provenance (ADR-154 D3; recordedLimitSource). It runs
+// on the raw pool under the same explicit account scoping as Admit.
 func (s *PostgresStore) StatusForStages(ctx context.Context, stageIDs []uuid.UUID) (map[uuid.UUID]Status, error) {
 	out := map[uuid.UUID]Status{}
 	if len(stageIDs) == 0 {
@@ -833,7 +856,8 @@ func (s *PostgresStore) StatusForStages(ctx context.Context, stageIDs []uuid.UUI
   `+effectiveKeySQL+` AS effective_key, s.order_key IS NOT NULL AS promoted,
   r.account_id,
   (s.state = 'queued' AND st.state IN ('pending', 'awaiting_host_dispatch')) AS active_queued,
-  (s.state = 'held' AND `+liveHolderPredicateQ+`) AS active_held
+  (s.state = 'held' AND `+liveHolderPredicateQ+`) AS active_held,
+  s.limit_source, COALESCE(s.ignored_declaration, ''), COALESCE(s.ignored_declaration_limit, 0)
 FROM stage_concurrency_slots s
 JOIN stages st ON st.id = s.stage_id
 JOIN runs r ON r.id = s.run_id
@@ -848,6 +872,7 @@ WHERE s.stage_id = ANY($1)`, stageIDs)
 		acct         pgtype.UUID
 		activeQueued bool
 		activeHeld   bool
+		provenance   LimitProvenance
 	}
 	byStage := map[uuid.UUID][]statusRow{}
 	var order []uuid.UUID
@@ -855,13 +880,16 @@ WHERE s.stage_id = ANY($1)`, stageIDs)
 		var r statusRow
 		var stageID uuid.UUID
 		var state string
+		var src pgtype.Text
 		if err := rows.Scan(&stageID, &r.st.GroupKey, &r.st.Limit, &r.st.Host, &state,
 			&r.st.EnqueuedAt, &r.st.AcquiredAt, &r.st.HeldDispatchedAt, &r.st.AdmissionNonce, &r.st.WaiterLive,
-			&r.effectiveKey, &r.promoted, &r.acct, &r.activeQueued, &r.activeHeld); err != nil {
+			&r.effectiveKey, &r.promoted, &r.acct, &r.activeQueued, &r.activeHeld,
+			&src, &r.provenance.IgnoredDeclaration, &r.provenance.IgnoredDeclarationLimit); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("concurrency: scan status: %w", err)
 		}
 		r.st.State = SlotState(state)
+		r.provenance.Source = recordedLimitSource(src)
 		if _, ok := byStage[stageID]; !ok {
 			order = append(order, stageID)
 		}
@@ -901,7 +929,7 @@ WHERE s.stage_id = ANY($1)`, stageIDs)
 				}
 				holdersBy[key] = holders
 			}
-			g := GroupState{Key: r.st.GroupKey, Scope: groupScope(r.st.GroupKey), Limit: r.st.Limit, Holders: holders}
+			g := GroupState{Key: r.st.GroupKey, Scope: groupScope(r.st.GroupKey), Limit: r.st.Limit, Holders: holders, Provenance: r.provenance}
 			if queued {
 				var roundAhead, allAhead, multi int
 				if err := s.pool.QueryRow(ctx, aheadSQL, r.st.GroupKey, stageID, r.acct, r.effectiveKey, r.st.EnqueuedAt).Scan(&roundAhead, &allAhead, &multi); err != nil {
@@ -924,6 +952,18 @@ WHERE s.stage_id = ANY($1)`, stageIDs)
 		out[stageID] = st
 	}
 	return out, nil
+}
+
+// recordedLimitSource maps a slot row's limit_source column to the read
+// vocabulary (ADR-154 D3): a recorded value reads as itself, and NULL (a row
+// written before 0129, or by a binary that never recorded one) reads
+// LimitSourceUnavailable. It never guesses `default` and never consults the
+// current heartbeat.
+func recordedLimitSource(src pgtype.Text) string {
+	if !src.Valid {
+		return LimitSourceUnavailable
+	}
+	return src.String
 }
 
 // Promote moves one queued waiter ahead of every other fresh waiter in EVERY

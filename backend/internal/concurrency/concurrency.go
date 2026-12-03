@@ -122,11 +122,82 @@ type ScopedGroup struct {
 // that has no canonical key.
 var ErrInvalidGroupKey = errors.New("concurrency: invalid group identity")
 
+// Limit-source vocabulary (ADR-154 D3, #5745): the rung that governed a
+// group's limit for one stage, recorded on its slot row (0129 limit_source).
+// README.md § "Limit provenance (ADR-154 D3)".
+const (
+	// LimitSourceSpec: the stage's own declared value governed.
+	LimitSourceSpec = "spec"
+	// LimitSourceDeclaration: a fresh host-dispatcher declaration governed.
+	LimitSourceDeclaration = "declaration"
+	// LimitSourceFishhawkdDefault: a fishhawkd --default-host-* flag governed.
+	LimitSourceFishhawkdDefault = "fishhawkd_default"
+	// LimitSourceDefault: a built-in or stage-type default governed.
+	LimitSourceDefault = "default"
+	// LimitSourceUnavailable is READ-ONLY: StatusForStages reports it for a
+	// row whose source was never recorded (written before 0129). A request
+	// carrying it is refused (validate).
+	LimitSourceUnavailable = "unavailable"
+)
+
+// Ignored-declaration reasons (ADR-154 D3): a host-dispatcher declaration
+// that did not govern the group, recorded beside the fallback that did.
+const (
+	// IgnoredDeclarationStale: a found exact-account heartbeat row past its
+	// freshness window carried a value for the group (its limit is recorded).
+	IgnoredDeclarationStale = "stale"
+	// IgnoredDeclarationDropped: a fresh row's declaration was cleared at
+	// ingest (ADR-094 A6 item 1); no limit is recorded.
+	IgnoredDeclarationDropped = "dropped"
+)
+
+// LimitProvenance is where one group's limit came from for one stage
+// (ADR-154 D3, #5745). The zero value means not recorded: the store writes
+// NULL columns. Comparable by design (no maps or slices), so GroupRequest
+// stays comparable (slices.Equal over []GroupRequest keeps compiling).
+type LimitProvenance struct {
+	// Source is one of the LimitSource* constants ("" = not recorded).
+	// LimitSourceUnavailable appears only on a read.
+	Source string
+	// IgnoredDeclaration is "" or an IgnoredDeclaration* reason.
+	IgnoredDeclaration string
+	// IgnoredDeclarationLimit is the stale declaration's value (1..MaxLimit);
+	// 0 for a dropped or absent ignored declaration.
+	IgnoredDeclarationLimit int
+}
+
+// validate refuses a provenance the 0129 CHECKs would refuse, plus the
+// read-only LimitSourceUnavailable and a stale entry without its limit.
+func (p LimitProvenance) validate() error {
+	switch p.Source {
+	case "", LimitSourceSpec, LimitSourceDeclaration, LimitSourceFishhawkdDefault, LimitSourceDefault:
+	default:
+		return fmt.Errorf("limit source %q is not writable (want spec, declaration, fishhawkd_default, default or empty)", p.Source)
+	}
+	switch p.IgnoredDeclaration {
+	case IgnoredDeclarationStale:
+		if p.IgnoredDeclarationLimit < 1 || p.IgnoredDeclarationLimit > MaxLimit {
+			return fmt.Errorf("stale ignored declaration limit %d outside 1..%d", p.IgnoredDeclarationLimit, MaxLimit)
+		}
+	case "", IgnoredDeclarationDropped:
+		if p.IgnoredDeclarationLimit != 0 {
+			return fmt.Errorf("ignored declaration %q carries limit %d (only a stale one records a limit)", p.IgnoredDeclaration, p.IgnoredDeclarationLimit)
+		}
+	default:
+		return fmt.Errorf("unknown ignored declaration reason %q (want stale, dropped or empty)", p.IgnoredDeclaration)
+	}
+	return nil
+}
+
 // GroupRequest is one group of an admission's group set.
 type GroupRequest struct {
 	Key string
 	// Limit is this group's slot count (1..MaxLimit).
 	Limit int
+	// Provenance is where Limit came from (ADR-154 D3); the zero value
+	// records nothing (NULL columns). Every Admit writes it on the group's
+	// slot row, queued or admitted; it never affects the decision.
+	Provenance LimitProvenance
 }
 
 // GroupState is one group's view inside an Admission or a Status. Scope is
@@ -140,6 +211,11 @@ type GroupState struct {
 	Position int
 	// Holders is this group's live holders, never nil.
 	Holders []Holder
+	// Provenance is where Limit came from (ADR-154 D3). On an Admission it
+	// echoes the request; on a Status it is the slot row's recorded value, so
+	// a queued stage shows its latest evaluation, a held stage its admission,
+	// and a row with no recorded source reads Source LimitSourceUnavailable.
+	Provenance LimitProvenance
 }
 
 // PromotionGroup is one group's view inside a Promotion.
