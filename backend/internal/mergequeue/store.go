@@ -619,6 +619,12 @@ WHERE id = $1`, live.ID); err != nil {
 		if s.afterLiveCheck != nil {
 			s.afterLiveCheck(ctx)
 		}
+		// ADR-156 D3: a standing operator merge window admits nothing, the A2
+		// occupant exemption below included (README.md § "Operator merge
+		// window"). A stale live re-claim above is untouched.
+		if stands, err := admitWindowBarrierTx(ctx, tx, base, &out); err != nil || stands { // ADR-156 D3 admission barrier
+			return err
+		}
 		// ADR-152 D2: an occupied base admits only its occupant's own entry
 		// (README.md § "Base ownership").
 		if occupied, err := s.admitOccupiedTx(ctx, tx, base, &out); err != nil || occupied {
@@ -648,6 +654,142 @@ FOR UPDATE OF e`, base.Repo, base.BaseRef, acct))
 		return Admission{}, err
 	}
 	return out, nil
+}
+
+// admitWindowBarrierTx is admit's ADR-156 D3 barrier, under its base lock:
+// a standing window (waiting or in effect) sets out.Window and reports true,
+// so nothing is admitted.
+func admitWindowBarrierTx(ctx context.Context, tx pgx.Tx, base Base, out *Admission) (bool, error) {
+	w, err := MergeWindowStandsTx(ctx, tx, base)
+	if err != nil || w == nil {
+		return false, err
+	}
+	id := w.ID
+	*out = Admission{Window: &id}
+	return true, nil
+}
+
+// MergeWindowBarrierError is ErrMergeWindowBarrier (errors.Is matches it)
+// naming the standing window that refused a barrier-checked write: a pass
+// start, a candidate creation or a late candidate result (ADR-156 D3).
+type MergeWindowBarrierError struct {
+	Window MergeWindow
+}
+
+func (e *MergeWindowBarrierError) Error() string {
+	return fmt.Sprintf("%v: window %s (pull request #%d) on %s %s", ErrMergeWindowBarrier,
+		e.Window.ID, e.Window.PRNumber, e.Window.Repo, e.Window.BaseRef)
+}
+
+// Is matches ErrMergeWindowBarrier.
+func (*MergeWindowBarrierError) Is(target error) bool { return target == ErrMergeWindowBarrier }
+
+// MergeWindowPassStarter is the ADR-156 W2 atomic pass start and its W1
+// return to place, reached through a type assertion (fakes are unchanged).
+type MergeWindowPassStarter interface {
+	StartEntryPass(ctx context.Context, req StartEntryPassRequest) (StartEntryPassResult, error)
+	ReturnEntryToPrePass(ctx context.Context, entryID uuid.UUID, epoch int64) (Entry, error)
+	StartCandidatePass(ctx context.Context, req StartCandidatePassRequest) (Candidate, error)
+	ReturnCandidateToPrePass(ctx context.Context, candidateID uuid.UUID) (Candidate, error)
+}
+
+var _ MergeWindowPassStarter = (*PostgresStore)(nil)
+
+// PassRecordFunc records a pass start (the server's merge-candidate trigger
+// append, through audit.AppendChainedTx) INSIDE the transaction that starts
+// the pass. An error rolls the whole start back.
+type PassRecordFunc func(ctx context.Context, tx pgx.Tx) error
+
+// StartEntryPassRequest starts one entry-path verify pass for RunID on Base.
+type StartEntryPassRequest struct {
+	RunID  uuid.UUID
+	Base   Base
+	Record PassRecordFunc
+}
+
+// StartEntryPassResult is StartEntryPass's verdict. Entry is the run's live
+// entry on the base after the call (nil when it has none); Stamped reports
+// this call moved it to phase verifying.
+type StartEntryPassResult struct {
+	Entry   *Entry
+	Stamped bool
+}
+
+// passStartPhasesSQL are the live pre-pass phases StartEntryPass stamps
+// verifying from (ADR-156 W2, approval condition C2): every non-terminal
+// phase a pass can start from, passed included (a same-base rebase keeps
+// passed, and the holds-the-line path starts from unverified). verifying is
+// already stamped; merging and settling never start a pass, so a trigger on
+// them commits alone, as before.
+const passStartPhasesSQL = `('` + string(PhaseAdmitted) + `', '` + string(PhaseAdvancing) + `', '` +
+	string(PhaseUnverified) + `', '` + string(PhasePassed) + `')`
+
+// StartEntryPass is the ATOMIC entry-path pass start (ADR-156 W2): ONE
+// transaction under the base lock that refuses a standing window
+// (*MergeWindowBarrierError, nothing written and Record not called), then
+// calls Record, then compare-and-swaps the run's live entry on the base from
+// a pre-pass phase (passStartPhasesSQL) to verifying, then commits. A
+// non-live entry or another phase commits the trigger alone. A Record error,
+// or a crash before COMMIT, rolls back both, so a committed verifying phase
+// always has its trigger.
+func (s *PostgresStore) StartEntryPass(ctx context.Context, req StartEntryPassRequest) (StartEntryPassResult, error) {
+	if req.RunID == uuid.Nil || req.Record == nil {
+		return StartEntryPassResult{}, fmt.Errorf("%w: run id and a Record callback are required", ErrInvalidRequest)
+	}
+	if err := req.Base.validate(); err != nil {
+		return StartEntryPassResult{}, err
+	}
+	base := req.Base
+	var out StartEntryPassResult
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := lockTx(ctx, tx, lockKey(base.AccountID, base.Repo, base.BaseRef)); err != nil {
+			return err
+		}
+		stands, err := MergeWindowStandsTx(ctx, tx, base)
+		if err != nil {
+			return err
+		}
+		if stands != nil { // ADR-156 D3 pass-start barrier
+			return &MergeWindowBarrierError{Window: *stands}
+		}
+		if err := req.Record(ctx, tx); err != nil {
+			return err
+		}
+		var id uuid.UUID
+		err = tx.QueryRow(ctx, `UPDATE merge_candidate_queue_entries e SET phase = '`+string(PhaseVerifying)+`'
+FROM runs r
+WHERE r.id = e.run_id AND e.run_id = $4 AND `+basePredicate+`
+  AND e.state = 'live' AND e.phase IN `+passStartPhasesSQL+`
+RETURNING e.id`, base.Repo, base.BaseRef, acctArg(base.AccountID), req.RunID).Scan(&id)
+		switch {
+		case err == nil:
+			out.Stamped = true
+		case !errors.Is(err, pgx.ErrNoRows):
+			return fmt.Errorf("mergequeue: stamp pass start: %w", err)
+		}
+		e, err := scanEntry(tx.QueryRow(ctx, `SELECT `+entryCols+entryFrom+`
+WHERE `+basePredicate+` AND e.run_id = $4 AND e.state = 'live'`, base.Repo, base.BaseRef, acctArg(base.AccountID), req.RunID))
+		switch {
+		case err == nil:
+			out.Entry = &e
+		case !errors.Is(err, pgx.ErrNoRows):
+			return fmt.Errorf("mergequeue: read started entry: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return StartEntryPassResult{}, err
+	}
+	return out, nil
+}
+
+// ReturnEntryToPrePass is the ADR-156 W1 return to place: a LIVE entry in
+// phase verifying at epoch returns to held at its ORIGINAL place (enqueued_at
+// kept, phase and admitted_at cleared), the Unadmit transition, after a pass
+// start the slot grant refused under a window. Any other state, epoch or
+// phase is ErrStateConflict and writes nothing.
+func (s *PostgresStore) ReturnEntryToPrePass(ctx context.Context, entryID uuid.UUID, epoch int64) (Entry, error) {
+	return s.unadmit(ctx, entryID, epoch, PhaseVerifying)
 }
 
 // admitHeldTx makes the held entry id live at a new admission epoch and
@@ -749,15 +891,16 @@ func (s *PostgresStore) UnadmitPassed(ctx context.Context, entryID uuid.UUID, ep
 	return s.unadmit(ctx, entryID, epoch, PhasePassed)
 }
 
-// unadmit is Unadmit and UnadmitPassed: phase, when non-empty, is the phase
-// the live entry must also be in; empty accepts any phase.
+// unadmit is Unadmit, UnadmitPassed and ReturnEntryToPrePass: phase, when
+// non-empty, is the phase the live entry must also be in; empty accepts any
+// phase.
 func (s *PostgresStore) unadmit(ctx context.Context, entryID uuid.UUID, epoch int64, phase Phase) (Entry, error) {
 	var out Entry
 	err := s.withEntry(ctx, entryID, func(tx pgx.Tx, cur Entry) error {
 		if cur.State != StateLive || cur.AdmissionEpoch != epoch { // Unadmit admission-epoch CAS
 			return epochConflict(cur, epoch)
 		}
-		if phase != "" && cur.Phase != phase { // UnadmitPassed phase CAS (#4876)
+		if phase != "" && cur.Phase != phase { // UnadmitPassed / ReturnEntryToPrePass phase CAS (#4876)
 			return phaseConflict(cur, epoch, phase)
 		}
 		var steps trainSteps

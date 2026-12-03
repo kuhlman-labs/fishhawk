@@ -228,6 +228,18 @@ func NewPostgresRepository(pool *pgxpool.Pool) Repository {
 	return &postgresRepo{pool: pool}
 }
 
+// PostgresPool answers the pool behind a repository NewPostgresRepository
+// built, and false for any other Repository (an in-memory fake, or a
+// decorator the caller has not unwrapped). The server compares it with the
+// merge-queue store's pool so an in-transaction audit append rides the same
+// database as the store write it records (ADR-156 X8b).
+func PostgresPool(r Repository) (*pgxpool.Pool, bool) {
+	if pr, ok := r.(*postgresRepo); ok && pr != nil && pr.pool != nil {
+		return pr.pool, true
+	}
+	return nil, false
+}
+
 func (r *postgresRepo) Append(ctx context.Context, p AppendParams) (*Entry, error) {
 	q := auditdb.New(r.pool)
 	var actorKind *string

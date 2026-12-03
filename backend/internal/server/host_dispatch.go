@@ -590,6 +590,16 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 		// Idempotent no-op: a spawn attempt already exists. The manual
 		// dead-runner re-dispatch lands here; the caller proceeds and re-spawns
 		// — so it needs the derived base too, exactly as the transitioned arm.
+		//
+		// ADR-156 approval condition C1: a crash after the slot-grant CAS and
+		// before its post-CAS re-check or undo leaves this stage dispatched; a
+		// retry must not spawn its pass under a standing operator merge
+		// window. The same undo and refusal as the post-CAS re-check apply. A
+		// window refusal whose undo stopped after its verdict (no live trigger
+		// left) is completed and refused too (#5753 fix-up F1).
+		if s.refuseMergeWindowPassDispatched(w, r, runRow, stage, &postUnlock) { // ADR-156 C1 dispatched-arm window check
+			return
+		}
 		s.writeJSON(w, r, http.StatusOK, hostDispatchResponse{
 			Transitioned: false,
 			StageState:   string(stage.State),
@@ -641,6 +651,19 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 	// CAS / slot admission, so a refusal never takes a slot.
 	if s.refuseSupersededMergeCandidatePass(w, r, runRow, stage, &postUnlock) {
 		return
+	}
+
+	// Operator merge window (ADR-156 D3, #5753): an implement stage whose
+	// live non-fan_in verify pass targets a base with a standing window is
+	// settled not_executed with the window's id (its entry returns to held
+	// at its place) and refused before the CAS / slot admission, so no slot
+	// is taken. The resolved pass is re-checked after the grant (X1).
+	windowRefused, windowTarget := s.refuseMergeWindowPass(w, r, runRow, stage, &postUnlock)
+	if windowRefused { // ADR-156 D3 slot-grant pre-check
+		return
+	}
+	if hostDispatchAfterWindowPrecheck != nil {
+		hostDispatchAfterWindowPrecheck(r.Context())
 	}
 
 	// Host memory hold (E85.11 / #4330, INTERIM): only the two admissible
@@ -769,6 +792,9 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 		if errors.As(err, &sce) {
 			if cur, gerr := s.cfg.RunRepo.GetStage(r.Context(), stageID); gerr == nil {
 				if cur.State == run.StageStateDispatched {
+					if s.refuseMergeWindowPassDispatched(w, r, runRow, cur, &postUnlock) { // ADR-156 C1 re-load dispatched-arm window check
+						return
+					}
 					s.writeJSON(w, r, http.StatusOK, hostDispatchResponse{
 						Transitioned: false,
 						StageState:   string(cur.State),
@@ -785,6 +811,16 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
 			"could not mark the stage dispatched",
 			map[string]any{"stage_id": stageID.String(), "state": string(from), "error": err.Error()})
+		return
+	}
+
+	// ADR-156 X1 (#5753): the grant committed, so re-read the pass's base
+	// window under the base advisory lock. A window that opened before this
+	// lock (before the CAS, or between it and here) undoes the grant: the
+	// not_executed settle with the window id, FailStage C (releasing the
+	// slot under the derived-holder rule) and the restore, then a 409 with
+	// granted_then_undone, so the runner never spawns.
+	if s.refuseMergeWindowPassAfterGrant(w, r, runRow, stage, windowTarget, &postUnlock) { // ADR-156 D3 slot-grant post-CAS re-check
 		return
 	}
 

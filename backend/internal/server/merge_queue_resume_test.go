@@ -65,8 +65,13 @@ func (w *mqmWorld) mqrRestart() {
 	}
 	cfg := w.srv.cfg
 	cfg.MergeQueueBootAt = now
+	// ADR-156 C3: New() resolves the merge-window capability on the postgres
+	// audit repository (a non-postgres wrapper is a boot refusal); the
+	// mqmAudit wrapper is reinstalled afterwards, as newMQMWorld does.
+	cfg.AuditRepo = w.mcqFixture.audit
 	old := w.srv
 	w.srv = New(cfg)
+	w.srv.cfg.AuditRepo = w.audit
 	w.srv.postMergeHeadReadBackoff = old.postMergeHeadReadBackoff
 }
 

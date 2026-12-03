@@ -602,7 +602,13 @@ func (s *Server) beginSupersededFixupPass(ctx context.Context, runID uuid.UUID, 
 		ReparkedReviewStageID:          anchors.ReparkedReviewStageID,
 		SupersedesFixupTriggerSequence: t.Sequence,
 	}
-	if err := s.appendMergeCandidateTrigger(ctx, runID, impl.ID, trigger, actor); err != nil {
+	if err := s.appendMergeCandidateTriggerGated(ctx, runID, impl.ID, trigger, actor, p); err != nil {
+		// ADR-156 X3: a standing window is TRANSIENT, never refuse()'s
+		// non-transient refusal, so the queue admission returns the entry to
+		// held at its place rather than ejecting it pass_not_startable.
+		if refusal := mergeWindowBarrierRefusal(err); refusal != nil { // ADR-156 X3 superseded fix-up barrier
+			return nil, refusal, true
+		}
 		return refuse("recording the conversion trigger failed (" + err.Error() + "); the stage is unchanged")
 	}
 	s.notifyStatusUpdate(ctx, runID, "merge_candidate_verify_start")

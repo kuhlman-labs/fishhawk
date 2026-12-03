@@ -51,8 +51,10 @@ func (r ClaimRequest) validate() error {
 // ClaimMergeDispatchAt claims the run's ONE merge dispatch bound to a base,
 // in ONE transaction under the base's advisory lock (README.md § "Base
 // ownership"): the run's existing claim answers ErrAlreadyDispatched with
-// that claim; a queue-path claim whose entry is not the base's live entry at
-// its epoch is ErrClaimEntryNotLive; with RequireBaseFree an owned base is
+// that claim; an operator merge window in effect on the base refuses every
+// base-bound claim (ADR-156 D5: *BaseOwnedError with RequireBaseFree, else
+// ErrMergeWindowInEffect); a queue-path claim whose entry is not the base's
+// live entry at its epoch is ErrClaimEntryNotLive; with RequireBaseFree an owned base is
 // *BaseOwnedError; then the claim INSERT and the occupancy UPSERT commit
 // together. An uncertain occupancy never moves: a claim on another repo or
 // base, or a base-less one, is ErrOccupancyBaseMismatch and rolls the whole
@@ -87,6 +89,23 @@ func claimAtTx(ctx context.Context, tx pgx.Tx, req ClaimRequest) (DispatchClaim,
 	}
 	if found {
 		return existing, fmt.Errorf("run %s: %w", req.RunID, ErrAlreadyDispatched)
+	}
+	if req.BaseRef != "" {
+		win, err := MergeWindowInEffectTx(ctx, tx, Base{AccountID: sc.account, Repo: sc.repo, BaseRef: req.BaseRef})
+		if err != nil {
+			return DispatchClaim{}, err
+		}
+		inEffect := win != nil
+		if inEffect { // ADR-156 D5 in-effect claim refusal
+			if req.RequireBaseFree {
+				snap, err := snapshotTx(ctx, tx, sc, req.BaseRef)
+				if err != nil {
+					return DispatchClaim{}, err
+				}
+				return DispatchClaim{}, &BaseOwnedError{Snapshot: snap}
+			}
+			return DispatchClaim{}, fmt.Errorf("window %s on %s %s: %w", win.ID, sc.repo, req.BaseRef, ErrMergeWindowInEffect)
+		}
 	}
 	if req.Path == DispatchPathQueue {
 		if err := confirmLiveEntryTx(ctx, tx, sc, req.BaseRef, *req.QueueEntry); err != nil {
