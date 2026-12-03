@@ -62,6 +62,7 @@ var completenessNonRefusing = map[string]string{
 	"server.actorKindForSubject":     "audit actor-kind attribution only; refuses nothing",
 	"server.captureDelegationShadow": "records a delegation shadow for non-delegated human actions; refuses nothing",
 	"server.escapeAppendBirth":       "records agent_recorded on an escape birth row; the birth is admitted either way",
+	"server.nonWatchSetter":          "picks a non-watch dispatch hold's setter attribution (operator for an agent subject, human otherwise); refuses nothing",
 }
 
 // completenessCloseVetoes are the NON-HUMAN close paths that retire a concern

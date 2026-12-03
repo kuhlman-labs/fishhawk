@@ -16,6 +16,8 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/campaign"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/captain"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
@@ -1000,4 +1002,532 @@ func TestOpenAPI_RunDispatchHoldRouteDocumented(t *testing.T) {
 	if !strings.Contains(string(markerYAML), runDispatchHoldCodeHeld) {
 		t.Errorf("docs/api/v0.openapi.yaml host-dispatch marker does not name %q", runDispatchHoldCodeHeld)
 	}
+}
+
+// --- #5714 slice 3: expiry, renew, CAS, supersede, repair, refusal dedupe ---
+
+// holdSupersedeOperatorAgent is a delegated operator-agent identity.
+func holdSupersedeOperatorAgent(req *http.Request) *http.Request {
+	return req.WithContext(context.WithValue(req.Context(), ctxKeyIdentity, Identity{
+		Subject: "operator-agent/ops", TokenID: "tok-oa", Scopes: []string{"write:runs"},
+	}))
+}
+
+// holdSupersedeClock pins f.s.nowFunc to a settable, mutex-guarded clock: a
+// detached notice delivery reads it while the test moves it.
+func holdSupersedeClock(f *runHoldFixture, at time.Time) *testClock {
+	c := &testClock{t: at}
+	f.s.nowFunc = c.now
+	return c
+}
+
+// holdClockSet moves c to at under its lock.
+func holdClockSet(c *testClock, at time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = at
+}
+
+// holdSupersedeSeedWatch seeds a watch-set row on runID BY CONSTRUCTION with
+// an expiry, returning its sequence.
+func holdSupersedeSeedWatch(t *testing.T, f *runHoldFixture, runID uuid.UUID, expires time.Time) int64 {
+	t.Helper()
+	p := runDispatchHoldAuditPayload{Action: runDispatchHoldActionSet, Reason: "watch: wave conflicts", Actor: "watch/o/r"}
+	p.Setter = &dispatchHoldSetter{Kind: dispatchHoldSetterWatch, SeatID: "seat-1", SeatGeneration: 1, DelayThresholdMinutes: 60, DelayKey: "lineage:" + runID.String()}
+	p.ExpiresAt = &expires
+	p.EvidencePaths = []string{"p/x.go"}
+	return f.aud.untilMergedSeedPayload(t, runID, CategoryRunDispatchHoldSet, p)
+}
+
+// holdSupersedeClears returns runID's committed cleared payloads.
+func holdSupersedeClears(t *testing.T, f *runHoldFixture, runID uuid.UUID) []runDispatchHoldAuditPayload {
+	t.Helper()
+	var out []runDispatchHoldAuditPayload
+	for _, row := range f.aud.untilMergedRowsOf(runID, CategoryRunDispatchHoldCleared) {
+		var p runDispatchHoldAuditPayload
+		if err := json.Unmarshal(row.Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// G1/G2: past its expiry an episode reads NOT held on the pure projection,
+// which writes nothing; the write-capable resolver commits exactly one
+// {release expired} system clear, and a second read adds none.
+func TestDispatchHold_ExpiredEpisodeIsNotHeld(t *testing.T) {
+	f := newRunHoldFixture(t)
+	r := f.rr.seedRun()
+	base := time.Now().UTC()
+	now := holdSupersedeClock(f, base)
+	setSeq := holdSupersedeSeedWatch(t, f, r.ID, base.Add(30*time.Minute))
+	if hold, err := f.s.projectRunDispatchHold(context.Background(), r); err != nil || hold == nil {
+		t.Fatalf("before expiry: hold = %+v, %v; want held", hold, err)
+	}
+	holdClockSet(now, base.Add(31*time.Minute))
+	if hold, err := f.s.projectRunDispatchHold(context.Background(), r); err != nil || hold != nil {
+		t.Fatalf("pure projection after expiry = %+v, %v; want not held", hold, err)
+	}
+	if n := len(holdSupersedeClears(t, f, r.ID)); n != 0 {
+		t.Fatalf("pure projection wrote %d cleared rows; want 0", n)
+	}
+	for i := 0; i < 2; i++ {
+		if hold, err := f.s.resolveRunDispatchHold(context.Background(), r); err != nil || hold != nil {
+			t.Fatalf("resolver after expiry = %+v, %v; want not held", hold, err)
+		}
+	}
+	f.s.bgHoldNotices.Wait()
+	clears := holdSupersedeClears(t, f, r.ID)
+	if len(clears) != 1 || clears[0].Release != dispatchHoldReleaseExpired || clears[0].ClearsSetSequence != setSeq ||
+		clears[0].Actor != runDispatchHoldSystemActor || clears[0].ClearedSetterKind != dispatchHoldSetterWatch {
+		t.Fatalf("cleared rows = %+v; want one {release expired, clears %d, actor system}", clears, setSeq)
+	}
+}
+
+// G3: a set that lands between the release's read and its guarded append is
+// never ended by the stale expiry release.
+func TestDispatchHold_ExpiryReleaseEndsOnlyItsEpisode(t *testing.T) {
+	f := newRunHoldFixture(t)
+	r := f.rr.seedRun()
+	base := time.Now().UTC()
+	now := holdSupersedeClock(f, base)
+	holdSupersedeSeedWatch(t, f, r.ID, base.Add(time.Minute))
+	holdClockSet(now, base.Add(2*time.Minute))
+	var s2 int64
+	f.aud.untilMergedArmHook(CategoryRunDispatchHoldCleared, func() {
+		s2 = f.aud.untilMergedSeedPayload(t, r.ID, CategoryRunDispatchHoldSet,
+			runDispatchHoldAuditPayload{Action: runDispatchHoldActionSet, Reason: "new", Actor: "github:ops"})
+	})
+	hold, err := f.s.resolveRunDispatchHold(context.Background(), r)
+	if err != nil || hold == nil || hold.AuditSequence != s2 {
+		t.Fatalf("hold = %+v, %v; want S2 (%d) active", hold, err, s2)
+	}
+	if n := len(holdSupersedeClears(t, f, r.ID)); n != 0 {
+		t.Fatalf("cleared rows = %d; want 0 (the stale release must not commit)", n)
+	}
+}
+
+// G4-G7: renewal refuses a reused reason and a shortening, replaces the
+// expiry from now, and a stale episode_sequence is a changed:false no-op.
+func TestDispatchHold_RenewRules(t *testing.T) {
+	f := newRunHoldFixture(t)
+	r := f.rr.seedRun()
+	base := time.Now().UTC()
+	now := holdSupersedeClock(f, base)
+	w := f.postHold(t, r.ID.String(), `{"action":"set","reason":"r1","expires_in_minutes":60}`, holdOperator)
+	if w.Code != http.StatusOK {
+		t.Fatalf("set = %d %s", w.Code, w.Body.String())
+	}
+	seq := decodeHoldResponse(t, w).AuditSequence
+	body := func(reason string, mins int, ep int64) string {
+		return fmt.Sprintf(`{"action":"renew","reason":%q,"expires_in_minutes":%d,"episode_sequence":%d}`, reason, mins, ep)
+	}
+	for _, tc := range []struct {
+		name, body, code string
+	}{
+		{"reused reason", body("r1", 90, seq), dispatchHoldCodeReasonNotFresh},
+		{"shortens", body("r2", 30, seq), dispatchHoldCodeRenewShortens},
+	} {
+		w := f.postHold(t, r.ID.String(), tc.body, holdOperator)
+		code, _ := decodeCampaignErrorDetails(t, w)
+		if w.Code != http.StatusConflict || code != tc.code {
+			t.Fatalf("%s = %d %s; want 409 %s", tc.name, w.Code, w.Body.String(), tc.code)
+		}
+		if n := len(f.aud.untilMergedRowsOf(r.ID, CategoryRunDispatchHoldRenewed)); n != 0 {
+			t.Fatalf("%s committed %d renewed rows", tc.name, n)
+		}
+	}
+	w = f.postHold(t, r.ID.String(), body("r2", 90, seq+100), holdOperator)
+	if resp := decodeHoldResponse(t, w); w.Code != http.StatusOK || resp.Changed {
+		t.Fatalf("stale episode_sequence = %d %s; want 200 changed:false", w.Code, w.Body.String())
+	}
+	holdClockSet(now, base.Add(10*time.Minute))
+	w = f.postHold(t, r.ID.String(), body("r2", 90, seq), holdOperator)
+	resp := decodeHoldResponse(t, w)
+	want := base.Add(100 * time.Minute)
+	if w.Code != http.StatusOK || !resp.Changed || resp.DispatchHold == nil || resp.DispatchHold.ExpiresAt == nil || !resp.DispatchHold.ExpiresAt.Equal(want) {
+		t.Fatalf("renew = %d %s; want changed with expires_at %v", w.Code, w.Body.String(), want)
+	}
+}
+
+// G8: a renewal whose pre-check passed but whose episode lapsed before the
+// guarded append is refused in the lock and commits nothing.
+func TestDispatchHold_RenewAfterExpiryInLockRefused(t *testing.T) {
+	f := newRunHoldFixture(t)
+	r := f.rr.seedRun()
+	base := time.Now().UTC()
+	now := holdSupersedeClock(f, base)
+	w := f.postHold(t, r.ID.String(), `{"action":"set","reason":"r1","expires_in_minutes":5}`, holdOperator)
+	seq := decodeHoldResponse(t, w).AuditSequence
+	holdRenewBeforeCommit = func() { holdClockSet(now, base.Add(6*time.Minute)) }
+	t.Cleanup(func() { holdRenewBeforeCommit = nil })
+	w = f.postHold(t, r.ID.String(), fmt.Sprintf(`{"action":"renew","reason":"r2","expires_in_minutes":60,"episode_sequence":%d}`, seq), holdOperator)
+	code, _ := decodeCampaignErrorDetails(t, w)
+	if w.Code != http.StatusConflict || code != dispatchHoldCodeExpired {
+		t.Fatalf("renew = %d %s; want 409 %s", w.Code, w.Body.String(), dispatchHoldCodeExpired)
+	}
+	if n := len(f.aud.untilMergedRowsOf(r.ID, CategoryRunDispatchHoldRenewed)); n != 0 {
+		t.Fatalf("renewed rows = %d; want 0", n)
+	}
+}
+
+// G9 / G14 / G17: an operator agent may not renew or clear a watch-protected
+// episode; each refusal records ONE clear_refused row per (set, actor, code).
+func TestDispatchHold_OperatorAgentRefusedOnWatchEpisode(t *testing.T) {
+	f := newRunHoldFixture(t)
+	r := f.rr.seedRun()
+	base := time.Now().UTC()
+	holdSupersedeClock(f, base)
+	seq := holdSupersedeSeedWatch(t, f, r.ID, base.Add(time.Hour))
+	for i := 0; i < 3; i++ {
+		w := f.postHold(t, r.ID.String(), `{"action":"clear","reason":"go"}`, holdSupersedeOperatorAgent)
+		code, _ := decodeCampaignErrorDetails(t, w)
+		if w.Code != http.StatusForbidden || code != dispatchHoldCodeClearForbidden {
+			t.Fatalf("clear = %d %s; want 403 %s", w.Code, w.Body.String(), dispatchHoldCodeClearForbidden)
+		}
+	}
+	w := f.postHold(t, r.ID.String(), fmt.Sprintf(`{"action":"renew","reason":"more","expires_in_minutes":120,"episode_sequence":%d}`, seq), holdSupersedeOperatorAgent)
+	code, _ := decodeCampaignErrorDetails(t, w)
+	if w.Code != http.StatusForbidden || code != dispatchHoldCodeRenewForbidden {
+		t.Fatalf("renew = %d %s; want 403 %s", w.Code, w.Body.String(), dispatchHoldCodeRenewForbidden)
+	}
+	if n := len(holdSupersedeClears(t, f, r.ID)); n != 0 {
+		t.Fatalf("cleared rows = %d; want 0", n)
+	}
+	if n := len(f.aud.untilMergedRowsOf(r.ID, CategoryRunDispatchHoldRenewed)); n != 0 {
+		t.Fatalf("renewed rows = %d; want 0", n)
+	}
+	refused := f.aud.untilMergedRowsOf(r.ID, CategoryRunDispatchHoldClearRefused)
+	if len(refused) != 2 {
+		t.Fatalf("clear_refused rows = %d; want 2 (one per code, the three identical clears deduplicated)", len(refused))
+	}
+}
+
+// G10: an operator-agent set with no expiry supersedes a watch episode: S2
+// {supersedes S} and one {release superseded} clear of S; at +2 h (past S's
+// expiry) the run is still held by S2.
+func TestDispatchHold_OperatorSetSupersedesWatchEpisode(t *testing.T) {
+	f := newRunHoldFixture(t)
+	r := f.rr.seedRun()
+	base := time.Now().UTC()
+	now := holdSupersedeClock(f, base)
+	sSeq := holdSupersedeSeedWatch(t, f, r.ID, base.Add(time.Hour))
+	w := f.postHold(t, r.ID.String(), `{"action":"set","reason":"keep held"}`, holdSupersedeOperatorAgent)
+	resp := decodeHoldResponse(t, w)
+	if w.Code != http.StatusOK || !resp.Changed {
+		t.Fatalf("supersede = %d %s; want 200 changed", w.Code, w.Body.String())
+	}
+	clears := holdSupersedeClears(t, f, r.ID)
+	if len(clears) != 1 || clears[0].Release != dispatchHoldReleaseSuperseded || clears[0].ClearsSetSequence != sSeq ||
+		clears[0].SupersededBySetSequence != resp.AuditSequence {
+		t.Fatalf("cleared rows = %+v; want one {release superseded} of %d by %d", clears, sSeq, resp.AuditSequence)
+	}
+	holdClockSet(now, base.Add(2*time.Hour))
+	if hold, err := f.s.resolveRunDispatchHold(context.Background(), r); err != nil || hold == nil || hold.AuditSequence != resp.AuditSequence {
+		t.Fatalf("hold at +2h = %+v, %v; want S2 held", hold, err)
+	}
+}
+
+// G11 / G12: an operator agent's supersede carrying expires_in_minutes is
+// refused 403 with no S2 and one clear_refused row; at +2 min the run is
+// still held by S.
+func TestDispatchHold_OperatorAgentSupersedeWithShortExpiryRefused(t *testing.T) {
+	f := newRunHoldFixture(t)
+	r := f.rr.seedRun()
+	base := time.Now().UTC()
+	now := holdSupersedeClock(f, base)
+	sSeq := holdSupersedeSeedWatch(t, f, r.ID, base.Add(time.Hour))
+	w := f.postHold(t, r.ID.String(), `{"action":"set","reason":"shorten","expires_in_minutes":1}`, holdSupersedeOperatorAgent)
+	code, _ := decodeCampaignErrorDetails(t, w)
+	if w.Code != http.StatusForbidden || code != dispatchHoldCodeSupersedeForbidden {
+		t.Fatalf("supersede = %d %s; want 403 %s", w.Code, w.Body.String(), dispatchHoldCodeSupersedeForbidden)
+	}
+	if n := len(f.aud.untilMergedRowsOf(r.ID, CategoryRunDispatchHoldSet)); n != 1 {
+		t.Fatalf("set rows = %d; want only S", n)
+	}
+	refused := f.aud.untilMergedRowsOf(r.ID, CategoryRunDispatchHoldClearRefused)
+	var rp dispatchHoldClearRefusedPayload
+	if len(refused) != 1 || json.Unmarshal(refused[0].Payload, &rp) != nil || rp.Action != "supersede" || rp.SetSequence != sSeq {
+		t.Fatalf("clear_refused rows = %+v; want one {action supersede}", refused)
+	}
+	holdClockSet(now, base.Add(2*time.Minute))
+	if hold, err := f.s.resolveRunDispatchHold(context.Background(), r); err != nil || hold == nil || hold.AuditSequence != sSeq {
+		t.Fatalf("hold at +2m = %+v, %v; want S held", hold, err)
+	}
+}
+
+// G15: a supersede whose second append failed answers 200 changed:true; the
+// next write-capable read repairs the release of S exactly once.
+func TestDispatchHold_SupersedeRepairAfterLostSecondAppend(t *testing.T) {
+	f := newRunHoldFixture(t)
+	r := f.rr.seedRun()
+	base := time.Now().UTC()
+	holdSupersedeClock(f, base)
+	sSeq := holdSupersedeSeedWatch(t, f, r.ID, base.Add(time.Hour))
+	holdSupersedeBeforeRelease = func(context.Context, uuid.UUID) error { return errors.New("injected: second append lost") }
+	w := f.postHold(t, r.ID.String(), `{"action":"set","reason":"keep held"}`, holdSupersedeOperatorAgent)
+	holdSupersedeBeforeRelease = nil
+	t.Cleanup(func() { holdSupersedeBeforeRelease = nil })
+	resp := decodeHoldResponse(t, w)
+	if w.Code != http.StatusOK || !resp.Changed {
+		t.Fatalf("supersede = %d %s; want 200 changed", w.Code, w.Body.String())
+	}
+	// The verb's own post-act read already repairs; count the repair rows.
+	for i := 0; i < 2; i++ {
+		if _, err := f.s.resolveRunDispatchHold(context.Background(), r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.s.bgHoldNotices.Wait()
+	clears := holdSupersedeClears(t, f, r.ID)
+	if len(clears) != 1 || clears[0].Release != dispatchHoldReleaseSuperseded || clears[0].ClearsSetSequence != sSeq ||
+		clears[0].SupersededBySetSequence != resp.AuditSequence {
+		t.Fatalf("cleared rows = %+v; want exactly one repaired {release superseded} of %d", clears, sSeq)
+	}
+}
+
+// Parser: evidence_paths and expires_in_minutes bounds are refused 400 with
+// nothing written.
+func TestDispatchHold_EvidenceAndExpiryValidation(t *testing.T) {
+	for _, tc := range []struct{ name, body, field string }{
+		{"dotdot", `{"action":"set","reason":"r","evidence_paths":["a/../b"]}`, "evidence_paths"},
+		{"absolute", `{"action":"set","reason":"r","evidence_paths":["/etc/x"]}`, "evidence_paths"},
+		{"backslash", `{"action":"set","reason":"r","evidence_paths":["a\\b"]}`, "evidence_paths"},
+		{"control", `{"action":"set","reason":"r","evidence_paths":["a\u0001b"]}`, "evidence_paths"},
+		{"empty list", `{"action":"set","reason":"r","evidence_paths":[]}`, "evidence_paths"},
+		{"too long", `{"action":"set","reason":"r","evidence_paths":["` + strings.Repeat("a", holdEvidencePathMaxBytes+1) + `"]}`, "evidence_paths"},
+		{"evidence on clear", `{"action":"clear","reason":"r","evidence_paths":["a"]}`, "evidence_paths"},
+		{"expiry zero", `{"action":"set","reason":"r","expires_in_minutes":0}`, "expires_in_minutes"},
+		{"expiry over", `{"action":"set","reason":"r","expires_in_minutes":1441}`, "expires_in_minutes"},
+		{"expiry on clear", `{"action":"clear","reason":"r","expires_in_minutes":5}`, "expires_in_minutes"},
+		{"renew without expiry", `{"action":"renew","reason":"r"}`, "expires_in_minutes"},
+		{"episode on set", `{"action":"set","reason":"r","episode_sequence":3}`, "episode_sequence"},
+		{"episode zero", `{"action":"clear","reason":"r","episode_sequence":0}`, "episode_sequence"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRunHoldFixture(t)
+			r := f.rr.seedRun()
+			w := f.postHold(t, r.ID.String(), tc.body, holdOperator)
+			code, details := decodeCampaignErrorDetails(t, w)
+			if w.Code != http.StatusBadRequest || code != "validation_failed" || details["field"] != tc.field {
+				t.Fatalf("= %d %s; want 400 on %s", w.Code, w.Body.String(), tc.field)
+			}
+			if n := len(f.aud.holdRows(r.ID)); n != 0 {
+				t.Fatalf("rows = %d; want 0", n)
+			}
+		})
+	}
+}
+
+// --- #5714 fix-up pass 3: G16, G13/G12 until_merged, an admitted renew ---
+
+// holdAuthzSession is a human cookie-session identity (a forge-verified
+// credential kind, past the clear authority's credential gate).
+func holdAuthzSession(subject string) func(*http.Request) *http.Request {
+	return func(req *http.Request) *http.Request {
+		return req.WithContext(context.WithValue(req.Context(), ctxKeyIdentity, Identity{Subject: subject, SessionID: "sess-" + subject}))
+	}
+}
+
+// holdAuthzCaptain wires the repository's sitting captain as subject,
+// identity-verified.
+func holdAuthzCaptain(f *runHoldFixture, subject string) {
+	f.s.watchCaptainRead = func(context.Context, *uuid.UUID, string) (*captain.Record, error) {
+		return &captain.Record{Subject: subject, IdentityVerified: true}, nil
+	}
+}
+
+// G16 (#5714 concern 2acf0149): a WATCH-set hold on a non-hotfix parent does
+// not hold its hotfix child's dispatch, while an operator hold still does.
+// The exemption is evaluated on the DISPATCHED run (the parent itself stays
+// held by its watch episode), and the walk CONTINUES past a skipped episode
+// (a grandparent's operator hold still holds the hotfix child).
+func TestDispatchHold_WatchHoldOnNonHotfixParentNotAppliedToHotfixChild(t *testing.T) {
+	type marker struct {
+		heldRun uuid.UUID // uuid.Nil: admitted
+	}
+	cases := []struct {
+		name          string
+		parentWatch   bool
+		parentOp      bool
+		grandparentOp bool
+		want          func(grandparent, parent uuid.UUID) marker
+	}{
+		{name: "watch hold on the non-hotfix parent", parentWatch: true,
+			want: func(uuid.UUID, uuid.UUID) marker { return marker{} }},
+		{name: "operator hold on the non-hotfix parent", parentOp: true,
+			want: func(_, parent uuid.UUID) marker { return marker{heldRun: parent} }},
+		{name: "watch hold on the parent, operator hold on the grandparent", parentWatch: true, grandparentOp: true,
+			want: func(grandparent, _ uuid.UUID) marker { return marker{heldRun: grandparent} }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRunHoldFixture(t)
+			cmp := &watchHoldPolicyCampaignRepo{byRun: map[uuid.UUID][]*campaign.Item{}}
+			f.s = New(Config{Addr: "127.0.0.1:0", RunRepo: f.rr, AuditRepo: f.aud, CampaignRepo: cmp})
+			base := time.Now().UTC()
+			holdSupersedeClock(f, base)
+			grandparent := f.rr.seedRun()
+			parent := f.childOf(grandparent.ID)
+			child := f.childOf(parent.ID)
+			link := func(runID uuid.UUID, hotfix bool) {
+				it := &campaign.Item{ID: uuid.New(), CampaignID: uuid.New(), RunID: &runID}
+				if hotfix {
+					it.Expedite = &campaign.Expedite{Kind: campaign.ExpediteKindHotfix}
+				}
+				cmp.byRun[runID] = append(cmp.byRun[runID], it)
+			}
+			link(parent.ID, false)
+			link(child.ID, true)
+			if tc.grandparentOp {
+				f.aud.seed(t, grandparent.ID, CategoryRunDispatchHoldSet, "grandparent operator hold")
+			}
+			if tc.parentWatch {
+				holdSupersedeSeedWatch(t, f, parent.ID, base.Add(time.Hour))
+			}
+			if tc.parentOp {
+				f.aud.seed(t, parent.ID, CategoryRunDispatchHoldSet, "parent operator hold")
+			}
+			// Control: the parent itself (not a hotfix item) is held by its
+			// own episode, so the child's admission is the exemption's.
+			pst := f.stage(parent.ID, run.StageTypePlan, run.StageStatePending)
+			if w := postHostDispatch(t, f.s, parent.ID, pst.ID, withHostDispatchOperator); w.Code != http.StatusConflict {
+				t.Fatalf("parent marker = %d %s; want 409 (the parent is not a hotfix item)", w.Code, w.Body.String())
+			}
+			st := f.stage(child.ID, run.StageTypePlan, run.StageStatePending)
+			w := postHostDispatch(t, f.s, child.ID, st.ID, withHostDispatchOperator)
+			f.s.bgHoldNotices.Wait()
+			want := tc.want(grandparent.ID, parent.ID)
+			if want.heldRun == uuid.Nil {
+				if w.Code != http.StatusOK || !decodeHostDispatch(t, w).Transitioned {
+					t.Fatalf("hotfix child marker = %d %s; want 200 transitioned (the watch hold is not applied)", w.Code, w.Body.String())
+				}
+				return
+			}
+			code, details := decodeCampaignErrorDetails(t, w)
+			if w.Code != http.StatusConflict || code != "run_dispatch_held" || details["held_run_id"] != want.heldRun.String() ||
+				details["inherited"] != true {
+				t.Fatalf("hotfix child marker = %d %s; want 409 run_dispatch_held inherited from %s", w.Code, w.Body.String(), want.heldRun)
+			}
+			if got := f.stageState(t, st.ID); got != run.StageStatePending {
+				t.Fatalf("child stage = %s, want pending", got)
+			}
+		})
+	}
+}
+
+// G13 / G12 (#5714 concern c6f93adf): an AUTHORISED supersede (the
+// forge-verified sitting captain on a session) of a watch episode may carry
+// expires_in_minutes or until_merged: S2 commits it, stamped with the
+// admitting authority, and S is released. The SAME request from a human the
+// clear authority does not admit (same credential kind, not the captain) and
+// from an operator agent is refused 403 dispatch_hold_supersede_forbidden with
+// no S2, so the refusal is the authority check's, not a blanket rule.
+func TestDispatchHold_AuthorizedSupersedeMayCarryExpiry(t *testing.T) {
+	for _, untilMerged := range []bool{false, true} {
+		name := "expires_in_minutes"
+		if untilMerged {
+			name = "until_merged"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newRunHoldFixture(t)
+			r := f.rr.seedRun()
+			base := time.Now().UTC()
+			holdSupersedeClock(f, base)
+			holdAuthzCaptain(f, "github:cap")
+			sSeq := holdSupersedeSeedWatch(t, f, r.ID, base.Add(time.Hour))
+			extra := `"expires_in_minutes":30`
+			var target *run.Run
+			if untilMerged {
+				target = untilMergedTargetRun(f, 0, run.StateRunning, 0)
+				extra = fmt.Sprintf(`"until_merged":[%q]`, target.ID.String())
+			}
+			body := `{"action":"set","reason":"captain takes it",` + extra + `}`
+			for _, who := range []struct {
+				name string
+				id   func(*http.Request) *http.Request
+			}{{"non-captain human", holdAuthzSession("github:bob")}, {"operator agent", holdSupersedeOperatorAgent}} {
+				w := f.postHold(t, r.ID.String(), body, who.id)
+				code, _ := decodeCampaignErrorDetails(t, w)
+				if w.Code != http.StatusForbidden || code != dispatchHoldCodeSupersedeForbidden {
+					t.Fatalf("%s supersede = %d %s; want 403 %s", who.name, w.Code, w.Body.String(), dispatchHoldCodeSupersedeForbidden)
+				}
+				if n := len(f.aud.untilMergedRowsOf(r.ID, CategoryRunDispatchHoldSet)); n != 1 {
+					t.Fatalf("%s: set rows = %d; want only S", who.name, n)
+				}
+			}
+			w := f.postHold(t, r.ID.String(), body, holdAuthzSession("github:cap"))
+			resp := decodeHoldResponse(t, w)
+			if w.Code != http.StatusOK || !resp.Changed {
+				t.Fatalf("captain supersede = %d %s; want 200 changed", w.Code, w.Body.String())
+			}
+			rows := f.aud.untilMergedRowsOf(r.ID, CategoryRunDispatchHoldSet)
+			if len(rows) != 2 {
+				t.Fatalf("set rows = %d; want S and S2", len(rows))
+			}
+			var p runDispatchHoldAuditPayload
+			if err := json.Unmarshal(rows[1].Payload, &p); err != nil {
+				t.Fatal(err)
+			}
+			if p.SupersedesWatchSetSequence != sSeq || p.Authority == nil || p.Authority.Kind != dispatchHoldAuthoritySittingCaptain {
+				t.Fatalf("S2 = %+v; want supersedes %d stamped with the sitting-captain authority", p, sSeq)
+			}
+			if untilMerged {
+				if len(p.UntilMerged) != 1 || p.UntilMerged[0].RunID != target.ID.String() || p.ExpiresAt != nil {
+					t.Fatalf("S2 until_merged = %+v, expires_at %v; want the one target and no expiry", p.UntilMerged, p.ExpiresAt)
+				}
+			} else if p.ExpiresAt == nil || !p.ExpiresAt.Equal(base.Add(30*time.Minute)) {
+				t.Fatalf("S2 expires_at = %v; want %v", p.ExpiresAt, base.Add(30*time.Minute))
+			}
+			clears := holdSupersedeClears(t, f, r.ID)
+			if len(clears) != 1 || clears[0].Release != dispatchHoldReleaseSuperseded || clears[0].ClearsSetSequence != sSeq ||
+				clears[0].SupersededBySetSequence != resp.AuditSequence {
+				t.Fatalf("cleared rows = %+v; want one {release superseded} of %d by %d", clears, sSeq, resp.AuditSequence)
+			}
+			f.s.bgHoldNotices.Wait()
+		})
+	}
+}
+
+// #5714 concern 72d6ff52: an ADMITTED non-watch renew of a watch-protected
+// episode through the handler. The forge-verified sitting captain on a
+// session renews a seeded watch episode and one run_dispatch_hold_renewed row
+// commits; the same renew from a human the authority does not admit is
+// refused 403 dispatch_hold_renew_forbidden with none.
+func TestDispatchHold_SittingCaptainRenewsWatchEpisode(t *testing.T) {
+	f := newRunHoldFixture(t)
+	r := f.rr.seedRun()
+	base := time.Now().UTC()
+	holdSupersedeClock(f, base)
+	holdAuthzCaptain(f, "github:cap")
+	seq := holdSupersedeSeedWatch(t, f, r.ID, base.Add(time.Hour))
+	body := fmt.Sprintf(`{"action":"renew","reason":"captain extends","expires_in_minutes":120,"episode_sequence":%d}`, seq)
+	w := f.postHold(t, r.ID.String(), body, holdAuthzSession("github:bob"))
+	code, _ := decodeCampaignErrorDetails(t, w)
+	if w.Code != http.StatusForbidden || code != dispatchHoldCodeRenewForbidden {
+		t.Fatalf("non-captain renew = %d %s; want 403 %s", w.Code, w.Body.String(), dispatchHoldCodeRenewForbidden)
+	}
+	if n := len(f.aud.untilMergedRowsOf(r.ID, CategoryRunDispatchHoldRenewed)); n != 0 {
+		t.Fatalf("a refused renew committed %d renewed rows", n)
+	}
+	w = f.postHold(t, r.ID.String(), body, holdAuthzSession("github:cap"))
+	resp := decodeHoldResponse(t, w)
+	want := base.Add(120 * time.Minute)
+	if w.Code != http.StatusOK || !resp.Changed || resp.DispatchHold == nil || resp.DispatchHold.ExpiresAt == nil ||
+		!resp.DispatchHold.ExpiresAt.Equal(want) {
+		t.Fatalf("captain renew = %d %s; want 200 changed with expires_at %v", w.Code, w.Body.String(), want)
+	}
+	rows := f.aud.untilMergedRowsOf(r.ID, CategoryRunDispatchHoldRenewed)
+	if len(rows) != 1 {
+		t.Fatalf("renewed rows = %d; want 1", len(rows))
+	}
+	var p dispatchHoldRenewedPayload
+	if err := json.Unmarshal(rows[0].Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.RenewsSetSequence != seq || p.Actor != "github:cap" || !p.ExpiresAt.Equal(want) {
+		t.Fatalf("renewed row = %+v; want renews %d by github:cap to %v", p, seq, want)
+	}
+	f.s.bgHoldNotices.Wait()
 }
