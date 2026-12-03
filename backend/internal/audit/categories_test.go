@@ -1062,3 +1062,15 @@ func TestKnownCategories_AmendmentPark(t *testing.T) {
 		}
 	}
 }
+
+// TestKnownCategories_MergeWindow pins ADR-156's four run-less, global-chain
+// operator merge-window rows (#5753): server/merge_window.go appends them, and
+// an unregistered category would redden TestKnownCategoriesCoversEmittedCategories
+// and be un-awaitable.
+func TestKnownCategories_MergeWindow(t *testing.T) {
+	for _, c := range []string{"merge_window_opened", "merge_window_in_effect", "merge_window_wait_overdue", "merge_window_closed"} {
+		if !IsKnownCategory(c) {
+			t.Errorf("%s is not in KnownCategories; fishhawk_await_audit would reject a wait armed on it", c)
+		}
+	}
+}
