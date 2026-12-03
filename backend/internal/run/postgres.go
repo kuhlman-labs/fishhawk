@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -81,6 +82,12 @@ type postgresRepo struct {
 	// terminal hooks (#4127); nil when none is installed.
 	stageTerminalObserver atomic.Pointer[StageTerminalObserver]
 	runTerminalObserver   atomic.Pointer[TerminalRunObserver]
+
+	// addedRunTerminalObservers are the observers AddRunTerminalObserver
+	// appended (#5935), fired after runTerminalObserver. Copy-on-write: an
+	// add stores a fresh slice, so notifyRunTerminal reads it lock-free.
+	addedRunTerminalObservers atomic.Pointer[[]TerminalRunObserver]
+	addRunTerminalMu          sync.Mutex
 }
 
 // Compile-time assertions that the concrete postgres repo carries the
@@ -90,6 +97,10 @@ var (
 	_ StageTerminalObservable = (*postgresRepo)(nil)
 	_ TerminalRunObservable   = (*postgresRepo)(nil)
 )
+
+// Compile-time assertion that the added run-terminal observers (#5935) are
+// reachable on the concrete repo captainrequest.InstallRetirementHooks probes.
+var _ TerminalRunObserverAdder = (*postgresRepo)(nil)
 
 // SetStageTerminalObserver installs the StageTerminalObserver; nil clears it.
 func (r *postgresRepo) SetStageTerminalObserver(obs StageTerminalObserver) {
@@ -107,6 +118,22 @@ func (r *postgresRepo) SetRunTerminalObserver(obs TerminalRunObserver) {
 		return
 	}
 	r.runTerminalObserver.Store(&obs)
+}
+
+// AddRunTerminalObserver appends obs to the added run-terminal observers
+// (#5935). A nil obs is ignored. It never touches the Set slot.
+func (r *postgresRepo) AddRunTerminalObserver(obs TerminalRunObserver) {
+	if obs == nil {
+		return
+	}
+	r.addRunTerminalMu.Lock()
+	defer r.addRunTerminalMu.Unlock()
+	var next []TerminalRunObserver
+	if cur := r.addedRunTerminalObservers.Load(); cur != nil {
+		next = append(next, *cur...)
+	}
+	next = append(next, obs)
+	r.addedRunTerminalObservers.Store(&next)
 }
 
 // notifyStageTerminal fires the installed StageTerminalObserver for a
@@ -128,6 +155,11 @@ func (r *postgresRepo) notifyRunTerminal(ctx context.Context, run *Run) {
 	}
 	if obs := r.runTerminalObserver.Load(); obs != nil {
 		(*obs)(ctx, run)
+	}
+	if added := r.addedRunTerminalObservers.Load(); added != nil {
+		for _, obs := range *added {
+			obs(ctx, run)
+		}
 	}
 }
 

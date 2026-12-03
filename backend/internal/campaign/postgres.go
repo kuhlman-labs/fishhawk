@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -20,6 +21,36 @@ import (
 // the same posture as run.postgresRepo.
 type postgresRepo struct {
 	pool *pgxpool.Pool
+
+	// terminalObserver is the post-commit campaign-terminal hook (#5935);
+	// nil when none is installed.
+	terminalObserver atomic.Pointer[TerminalCampaignObserver]
+}
+
+// Compile-time assertion that the concrete repo carries the campaign-terminal
+// observer capability captainrequest.InstallRetirementHooks probes (#5935).
+var _ TerminalCampaignObservable = (*postgresRepo)(nil)
+
+// SetCampaignTerminalObserver installs the TerminalCampaignObserver; nil
+// clears it.
+func (r *postgresRepo) SetCampaignTerminalObserver(obs TerminalCampaignObserver) {
+	if obs == nil {
+		r.terminalObserver.Store(nil)
+		return
+	}
+	r.terminalObserver.Store(&obs)
+}
+
+// notifyCampaignTerminal fires the installed TerminalCampaignObserver for a
+// committed campaign in a terminal state. Call it only AFTER the transaction
+// committed.
+func (r *postgresRepo) notifyCampaignTerminal(ctx context.Context, c *Campaign) {
+	if c == nil || !c.State.IsTerminal() {
+		return
+	}
+	if obs := r.terminalObserver.Load(); obs != nil {
+		(*obs)(ctx, c)
+	}
 }
 
 // NewPostgresRepository wraps a pgxpool.Pool to satisfy Repository. Caller
@@ -210,6 +241,7 @@ func (r *postgresRepo) TransitionCampaign(ctx context.Context, id uuid.UUID, to 
 	if err != nil {
 		return nil, err
 	}
+	r.notifyCampaignTerminal(ctx, result)
 	return result, nil
 }
 

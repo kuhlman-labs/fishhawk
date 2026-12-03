@@ -252,6 +252,15 @@ Both campaign item starters — the operator item start (`POST /v0/campaigns/{ca
 
 **Rollback.** `0119` is additive. Revert the binary first (it reads and writes the table on every start), then migrate down: the down migration drops the table and claims in flight vanish, which a reverted binary never reads.
 
+## Campaign-terminal observer (`TerminalCampaignObservable`, #5935)
+
+`TerminalCampaignObservable.SetCampaignTerminalObserver` (`repository.go`) installs, or with nil clears, a single `TerminalCampaignObserver`. It is optional and off `Repository`, so fakes keep compiling, and `var _ TerminalCampaignObservable = (*postgresRepo)(nil)` pins the production repo. Its consumer is `captainrequest.InstallRetirementHooks` (the ADR-159 D4 `campaign_terminal` predicate).
+
+- **When it fires.** `TransitionCampaign` fires it AFTER its transaction commits, when the committed state `IsTerminal` (succeeded, failed, cancelled), including an idempotent same-state re-application. A refused or rolled-back transition fires nothing, and so does `ReopenCampaignForItemRestart`, which moves a campaign out of `failed`.
+- **Contract.** This mirrors `run.TerminalRunObserver`: synchronous on the caller's goroutine, best-effort (it returns nothing), idempotent. A terminal write outside `TransitionCampaign` is repaired by the captain-request sweep within one `SweepInterval`.
+
+`TestPostgres_TerminalCampaignObserver_FiresPostCommitOnTerminal` pins it. The observer reads the row through the POOL, so it sees the terminal state only post-commit. Observed counterfactuals (#5935): the notify call dropped → RED (no call after `running → cancelled`); the notify moved inside the transaction → RED (the pool read saw `running`); the `IsTerminal` guard dropped → RED (calls on `running` and `paused`).
+
 ## The third campaign source: an approved grooming order (E54.6 / #2238)
 
 `POST /v0/campaigns` accepts three mutually-exclusive sources: an `epic_ref` to

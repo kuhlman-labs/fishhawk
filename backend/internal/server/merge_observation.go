@@ -727,6 +727,9 @@ func (s *Server) appendMergeObservation(ctx context.Context, runID uuid.UUID, su
 		ActorSubject: &subject,
 		Payload:      payload,
 	})
+	if err == nil {
+		s.notifyMergeEvidence(ctx, runID)
+	}
 	return err
 }
 
