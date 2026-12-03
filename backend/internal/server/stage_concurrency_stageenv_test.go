@@ -10,14 +10,19 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
 )
 
-// ADR-115 per-stage environment (#4019) admission pins. These are REGRESSION
-// PINS of the issue's done-means with NO production control in this change:
-// admission code is deliberately unchanged (FO revision constraint #2 item A),
-// so they carry no counterfactual. An opted-in acceptance stage cannot declare
-// the host preview-target group (the validators' R3 refusal), so it holds only
-// its host capacity slot and admits on capacity alone; a fixed-target stage
-// that declares preview-target still serializes on it. No
-// spec:<repo>:acceptance default group exists on either path.
+// ADR-115 per-stage environment (#4019) admission pins under ADR-094
+// Amendment A8 and ADR-115 Amendment A3 (#4650). An undeclared acceptance
+// stage whose served target is host-local holds host:<host>:preview-target by
+// default, but an opted-in stage is EXEMPT (A8 item 2): it cannot declare the
+// group either (the validators' R3 refusal), so it holds only its host
+// capacity slot and admits on capacity alone.
+// TestHostDispatch_StageEnvironmentAcceptancesAdmitConcurrently is therefore
+// the admission-level RED vehicle for the opt-in exemption: its fixture
+// targets localhost:8090, so without the exemption the second opted-in stage
+// queues on host:h1:preview-target. A fixed-target stage that declares
+// preview-target still serializes on it, the declaration deduplicating
+// against the default. No spec:<repo>:acceptance default group exists on
+// either path (A3.1).
 
 // stageEnvAdmissionSpec renders a one-stage workflow-v2 document for workflow
 // "wf" whose acceptance stage names the dev_preview provisioner and the one
