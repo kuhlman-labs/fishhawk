@@ -741,6 +741,14 @@ memory-bounded gate container is not a verdict.
   service OOM leaves the exec classified as before, never a wrong C.
 - **A2.6.** The verify sites that consume the disposition own their own
   precedence rules (runner/README.md).
+- **A3 (unmarked execs, ADR-102 Amendment A3).** The diff-coverage,
+  counterfactual, fan-in and crosscheck execs carry no launch marker, so any
+  non-timed-out non-zero exit is inspected. The attestation is read before the
+  exec's output: diff coverage is `not_measured`; a counterfactual run or its
+  control-built `go list` is `error` / `test_command_failed`; a fan-in package
+  or crosscheck `go_test` probe is `error` / `gate_oom_killed`, so the job is
+  `inconclusive` even when real FAIL lines coincide (follow-up #5906). Never a
+  pass.
 
 A runner SIGKILLed between the gate's exit and the removal leaves one EXITED,
 labelled container. docs/deploy/self-hosted.md carries the cleanup command,
