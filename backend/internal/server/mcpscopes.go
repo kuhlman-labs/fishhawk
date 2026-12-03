@@ -303,6 +303,13 @@ var mcpToolScopes = map[string]mcpToolScopeRule{
 	// #4685). It also refuses a run-bound token.
 	"fishhawk_withdraw_merge_intent": {anyOf: []string{"write:runs"}},
 
+	// merge_window_handlers.go handleOpenMergeWindow / handleReleaseMergeWindow
+	// (ADR-156, #5886): both refuse EVERY run-bound subject 403
+	// run_token_forbidden before requireWriteScope("write:runs"), so no
+	// runBoundSubjectOK. Pinned by
+	// TestMCPToolScopeTable_MergeWindowRequiresWriteRuns.
+	"fishhawk_merge_window": {anyOf: []string{"write:runs"}},
+
 	// --- write:stages.
 	"fishhawk_rebase_run_branch":         {anyOf: []string{"write:stages"}}, // rebase_branch.go handleRebaseRunBranch
 	"fishhawk_vouch_commit":              {anyOf: []string{"write:stages"}}, // vouch.go handleVouchCommit
