@@ -189,21 +189,86 @@ func TestHoldDelay_LineageKeyAndNearestCampaignKey(t *testing.T) {
 	}
 }
 
-// D7: a failed send writes phase failed and the next evaluation retries it.
+// D7: a failed send writes phase failed; the evaluation at the end of its
+// retry backoff (#5714 concern 0a59b183) retries it, and one inside the
+// backoff spends no attempt.
 func TestHoldDelay_SendFailureWritesFailedAndRetries(t *testing.T) {
 	f := newHoldNoticeFixture(t)
 	f.sender.fail = 1
 	a := f.newRun()
 	holdDelaySeedEpisode(t, f, a.ID, "campaign:c", 60, f.clock().Add(-3*time.Hour), 70*time.Minute)
 	rep, err := f.s.evaluateWatchHoldDelay(context.Background(), "", "campaign:c")
-	if err != nil || rep.Phase != holdNoticePhaseFailed || !rep.NextDeadline.Equal(f.clock()) {
-		t.Fatalf("first evaluation = %+v, %v; want failed, due now", rep, err)
+	due := f.clock().Add(holdNoticeRetryBackoff(1))
+	if err != nil || rep.Phase != holdNoticePhaseFailed || !rep.NextDeadline.Equal(due) {
+		t.Fatalf("first evaluation = %+v, %v; want failed, due at the first backoff's end %v", rep, err, due)
 	}
+	if rep, err := f.s.evaluateWatchHoldDelay(context.Background(), "", "campaign:c"); err != nil || rep.Phase != holdNoticePhaseFailed || !rep.NextDeadline.Equal(due) {
+		t.Fatalf("evaluation inside the backoff = %+v, %v; want failed, due %v", rep, err, due)
+	}
+	if p := holdDelayRowsByPhase(f, a.ID); p["claimed/1"] != 1 {
+		t.Fatalf("delay rows inside the backoff = %v, want one claim", p)
+	}
+	f.advance(holdNoticeRetryBackoff(1))
 	if _, err := f.s.evaluateWatchHoldDelay(context.Background(), "", "campaign:c"); err != nil {
 		t.Fatal(err)
 	}
 	if p := holdDelayRowsByPhase(f, a.ID); p["claimed/1"] != 2 || p["failed/1"] != 1 || p["sent/1"] != 1 {
 		t.Errorf("delay rows = %v, want two claims, one failed, one sent", p)
+	}
+}
+
+// #5714 concern 0a59b183: escalation attempts are spaced like the notices'.
+// Five immediate evaluations at one frozen instant spend exactly ONE attempt;
+// one second before each failed attempt's backoff ends spends none; at its
+// end exactly the next. After holdNoticeMaxAttempts failures the next
+// evaluation records the multiple exhausted.
+func TestHoldDelay_FailedSendRetriesAreSpaced(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	f.sender.fail = 100
+	a := f.newRun()
+	holdDelaySeedEpisode(t, f, a.ID, "campaign:c", 60, f.clock().Add(-3*time.Hour), 70*time.Minute)
+	eval := func() holdDelayReport {
+		t.Helper()
+		rep, err := f.s.evaluateWatchHoldDelay(context.Background(), "", "campaign:c")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rep
+	}
+	claims := func() int { return holdDelayRowsByPhase(f, a.ID)["claimed/1"] }
+	var rep holdDelayReport
+	for i := 0; i < 5; i++ {
+		rep = eval()
+	}
+	if n := claims(); n != 1 {
+		t.Fatalf("five immediate evaluations at one instant spent %d attempts, want exactly 1", n)
+	}
+	for attempt := 1; attempt < holdNoticeMaxAttempts; attempt++ {
+		backoff := holdNoticeRetryBackoff(attempt)
+		if want := f.clock().Add(backoff); rep.Phase != holdNoticePhaseFailed || !rep.NextDeadline.Equal(want) {
+			t.Fatalf("after attempt %d: report = %+v, want failed, due %v (+%v)", attempt, rep, want, backoff)
+		}
+		f.advance(backoff - time.Second)
+		rep = eval()
+		if n := claims(); n != attempt {
+			t.Fatalf("1 s before attempt %d's backoff ends: claims = %d, want %d", attempt, n, attempt)
+		}
+		f.advance(time.Second)
+		eval()
+		rep = eval()
+		if n := claims(); n != attempt+1 {
+			t.Fatalf("at attempt %d's backoff end, two evaluations: claims = %d, want exactly %d", attempt, n, attempt+1)
+		}
+	}
+	// The last attempt has no backoff: the next evaluation at its instant
+	// records the multiple exhausted, and later ones add nothing.
+	if rep.Phase != holdNoticePhaseExhausted {
+		t.Fatalf("after %d failed attempts: phase = %q, want exhausted", holdNoticeMaxAttempts, rep.Phase)
+	}
+	f.advance(time.Hour)
+	eval()
+	if p := holdDelayRowsByPhase(f, a.ID); p["claimed/1"] != holdNoticeMaxAttempts || p["failed/1"] != holdNoticeMaxAttempts || p["exhausted/1"] != 1 || p["sent/1"] != 0 {
+		t.Errorf("delay rows = %v, want %d claims, %d failed, one exhausted", p, holdNoticeMaxAttempts, holdNoticeMaxAttempts)
 	}
 }
 
@@ -226,18 +291,32 @@ func TestHoldDelay_SecondEvaluationAddsNothing(t *testing.T) {
 	}
 }
 
-// An unsettled anchor defers the claim to the settle instant.
+// An unsettled anchor defers the claim to the settle instant (#5714 concern
+// 60d3332a): the key's ONLY row is over its threshold while still younger
+// than holdDelayAnchorSettle, so an evaluation BEFORE the settle instant
+// claims and escalates nothing and is due at the settle instant; the
+// evaluation after it sends.
 func TestHoldDelay_UnsettledAnchorDefers(t *testing.T) {
 	f := newHoldNoticeFixture(t)
 	a := f.newRun()
-	now := f.clock()
-	// One row, set 1 minute ago, already over threshold via a big renewal? Use
-	// a back-dated clear to force the sum: the set row's timestamp is recent.
-	set := f.aud.seed(t, a.ID, CategoryRunDispatchHoldSet, now.Add(-time.Minute), "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 15, nil))
-	_ = set
-	f.advance(16 * time.Minute) // sum 17 min >= 15, row settled after 2 min
-	if rep, _ := f.s.evaluateWatchHoldDelay(context.Background(), "", "campaign:c"); rep.Phase != holdNoticePhaseSent {
-		t.Fatalf("settled report = %+v, want sent", rep)
+	setAt := f.clock().Add(-90 * time.Second)
+	// A 1-minute threshold: 1.5 min held is over it, 30 s before the row
+	// settles.
+	f.aud.seed(t, a.ID, CategoryRunDispatchHoldSet, setAt, "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 1, nil))
+	rep, err := f.s.evaluateWatchHoldDelay(context.Background(), "", "campaign:c")
+	settleAt := setAt.Add(holdDelayAnchorSettle)
+	if err != nil || rep.Multiple != 1 || rep.Phase != "" || rep.Anchor != uuid.Nil || !rep.NextDeadline.Equal(settleAt) {
+		t.Fatalf("report before the settle instant = %+v, %v; want multiple 1 crossed, no anchor, no phase, due at %v", rep, err, settleAt)
+	}
+	if rows := f.aud.rows(a.ID, CategoryRunDispatchHoldDelayEscalated); len(rows) != 0 {
+		t.Fatalf("delay rows before the settle instant = %d, want no claim", len(rows))
+	}
+	if n := len(f.sender.all()); n != 0 {
+		t.Fatalf("escalations sent before the settle instant = %d, want 0", n)
+	}
+	f.advance(settleAt.Sub(f.clock()))
+	if rep, _ := f.s.evaluateWatchHoldDelay(context.Background(), "", "campaign:c"); rep.Phase != holdNoticePhaseSent || rep.Anchor != a.ID {
+		t.Fatalf("settled report = %+v, want sent on %s", rep, a.ID)
 	}
 }
 
@@ -748,5 +827,43 @@ func TestHoldDelay_DetachedEvaluation(t *testing.T) {
 	f.s.waitHoldNotices()
 	if n := len(holdDelayEscalations(f)); n != 1 {
 		t.Errorf("a failed detached evaluation sent: %d, want still 1", n)
+	}
+}
+
+// #5714 concern 0a59b183, the escalation claim guard's own backoff case,
+// ISOLATED: claim 4 at multiple 1 is in flight past its lease (the pre-claim
+// read sees no outcome), and its FAILED outcome lands in the pre-claim
+// window, 3 minutes into its 4-minute backoff. The guard must refuse claim 5:
+// no escalation is sent and no fifth claim commits.
+func TestHoldDelay_GuardHonoursBackoffOfLateFailedOutcome(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	a := f.newRun()
+	holdDelaySeedEpisode(t, f, a.ID, "campaign:c", 60, f.clock().Add(-3*time.Hour), 70*time.Minute)
+	seed := func(p dispatchHoldDelayPayload) *audit.Entry {
+		p.DelayKey, p.Multiple = "campaign:c", 1
+		return f.aud.seed(t, a.ID, CategoryRunDispatchHoldDelayEscalated, f.clock(), runDispatchHoldSystemActor, p)
+	}
+	var claim4 *audit.Entry
+	for attempt := 1; attempt <= 4; attempt++ {
+		c := seed(dispatchHoldDelayPayload{Phase: holdNoticePhaseClaimed, Attempt: attempt})
+		if attempt < 4 {
+			seed(dispatchHoldDelayPayload{Phase: holdNoticePhaseFailed, Attempt: attempt, ClaimSequence: c.Sequence, ErrorClass: holdNoticeErrorClassSend})
+			f.advance(holdNoticeRetryBackoff(attempt))
+		}
+		claim4 = c
+	}
+	f.advance(3 * time.Minute) // past the 2-minute lease, inside the 4-minute backoff
+	holdDelayBeforeClaim = func(context.Context, uuid.UUID, string, int) {
+		seed(dispatchHoldDelayPayload{Phase: holdNoticePhaseFailed, Attempt: 4, ClaimSequence: claim4.Sequence, ErrorClass: holdNoticeErrorClassSend})
+	}
+	t.Cleanup(func() { holdDelayBeforeClaim = nil })
+	if _, err := f.s.evaluateWatchHoldDelay(context.Background(), "", "campaign:c"); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(f.sender.all()); n != 0 {
+		t.Fatalf("escalations sent inside claim 4's backoff = %d, want 0", n)
+	}
+	if p := holdDelayRowsByPhase(f, a.ID); p["claimed/1"] != 4 || p["sent/1"] != 0 {
+		t.Fatalf("delay rows = %v, want claim 5 refused (4 claims, none sent)", p)
 	}
 }

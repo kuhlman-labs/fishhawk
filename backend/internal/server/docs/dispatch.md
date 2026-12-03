@@ -411,7 +411,11 @@ INTERNAL categories only.
   legacy approvers list, and `not`: `not: author` refuses the change author,
   mirroring the gate's own fail-open on an unresolved author; a count-only gate
   is met by any human passing the credential gate); (3) CAPTAIN TIER via
-  `classifyRepoPredicate`, mapped outcome by outcome. Result: admitted (stamped
+  `classifyRepoPredicateNewest`, mapped outcome by outcome; a Trivial tier
+  admits unverified EXCEPT when the spec that tier folded (the repository's
+  newest run's cached spec, from the same single read) declares any
+  `approvals.members` gate. The held run's own spec never decides that
+  exception, and an unreadable one fails closed. Result: admitted (stamped
   as `authority {kind, basis, unverified}` on the row), 403
   `dispatch_hold_clear_forbidden` / `dispatch_hold_renew_forbidden` with the
   remedy, or 503 `dispatch_hold_clear_unevaluable` ONLY when nothing admitted
@@ -456,9 +460,14 @@ INTERNAL categories only.
   notice. Protocol per (act_sequence, recipient), each a
   `run_dispatch_hold_notice` row: CLAIM (guarded; refused when a sent or
   exhausted row exists, a claim younger than the 2-minute lease has no
-  outcome, or 5 attempts were spent), SEND only after a winning claim, OUTCOME
-  (`sent` or `failed`). After 5 claims with no `sent` row the obligation is
-  EXHAUSTED: one `exhausted` row names it and a WARN is logged. CONTENT (#5714
+  outcome, a FAILED attempt is still inside its retry backoff, or 5 attempts
+  were spent), SEND only after a winning claim, OUTCOME (`sent` or `failed`).
+  RETRY SPACING (#5714 concern 0a59b183): a failed attempt n (1-4) admits the
+  next claim only from its claim time + 30 s, 1 m, 2 m or 4 m
+  (`holdNoticeRetryBackoff`), so passes at one instant (the verb, every
+  write-capable walk, the sweep) spend at most one attempt. After 5 claims
+  with no `sent` row the obligation is EXHAUSTED: one `exhausted` row names it
+  and a WARN is logged. CONTENT (#5714
   Q3): the operator notice is run-anchored (the crew schema admits only a run
   anchor for the `operator` recipient, and a run-bound reader of the held run
   can read that lane), so it carries the act's REASON INLINE (`GET
@@ -474,7 +483,8 @@ INTERNAL categories only.
   released episode's setter role); the real subject is always the mailbox
   actor. The verb sends inline and answers `notice_sequence`, or
   `notice_unavailable: true` when the send failed now (the act stands); the
-  walk and the sweep retry.
+  walk and the sweep retry once the failed attempt's backoff ends (the walk's
+  owed rule fires no delivery before it).
 - **Bounded delay.** Watch-set hold time is summed per DELAY KEY from every
   watch-setter set row carrying it, on any run (replaced campaign item runs
   included; item membership is never consulted). An episode ends at the
@@ -494,7 +504,10 @@ INTERNAL categories only.
   multiple; (ii) right before claiming, the evaluator re-reads the key's set
   rows (`holdDelayLowerRow`) and claims nothing while a LOWER-sequence row is
   visible, so the anchor only moves down and an evaluator with a stale listing
-  never claims on a higher anchor. A non-campaign run's key is its lineage root and the root's
+  never claims on a higher anchor. A failed escalation send is spaced exactly
+  like a notice: the next claim at that multiple waits for the failed claim's
+  time + 30 s, 1 m, 2 m or 4 m, and the multiple is recorded `exhausted`
+  after 5 failed attempts. A non-campaign run's key is its lineage root and the root's
   earliest settled row anchors it. The lineage-keyed bound extends ADR-151's
   per-campaign bound; recording it needs a Captain-ratified ADR-151 note (an
   operator follow-up).
@@ -509,12 +522,16 @@ INTERNAL categories only.
   cache (#5714 Q1) skips a run only while it holds the run's newest hold-row
   sequence across the set, cleared AND renewed categories (so any later clear
   or renewal unsettles it, not only a new set) AND the entry's DEADLINE (the
-  active episode's effective expiry; for a key, its next delay multiple,
-  anchor settle or claim lease) has not passed. A run is never settled while
-  it owes a release, a supersede repair (of ANY superseded episode, not only
-  the latest set's) or ANY notice (never claimed, a claim with no outcome, or
-  a failed outcome under the 5-attempt cap), or while its active episode
-  carries `until_merged`. The owed checks re-read the chain and the notice
+  active episode's effective expiry or a failed notice's retry backoff end;
+  for a key, its next delay multiple, anchor settle, claim lease or a failed
+  escalation send's retry backoff end) has not passed. A run is never settled
+  while it owes a release, a supersede repair (of ANY superseded episode, not
+  only the latest set's) or ANY notice DUE now (never claimed, a claim with
+  no outcome, or a failed outcome under the 5-attempt cap whose backoff has
+  ended), or while its active episode carries `until_merged`. A failed notice
+  still inside its backoff stays OWED but caches the run only until the
+  backoff ends: the run is re-evaluated when the next attempt is due and is
+  not hammered before it. The owed checks re-read the chain and the notice
   rows AFTER delivery, so an act committed between delivery's read and the
   sweep's own read is never settled over.
 - **Run-bound exposure.** For a run-bound `mcp:run:` caller, `GET
@@ -530,7 +547,11 @@ INTERNAL categories only.
 - **Known limits.** Delivery of notices and escalations is AT-LEAST-ONCE, not
   exactly-once: `Mailbox.Send` owns its own transaction, so a crash after a
   committed send and before its outcome row re-sends once the 2-minute lease
-  passes (#5714 Q4). The escalation guarantee is AT MOST ONE escalation per
+  passes (#5714 Q4). The retry spacing bounds how fast the 5 attempts can be
+  spent, not how long a send may stay down: a mailbox failure lasting past
+  about 7.5 minutes (30 s + 1 m + 2 m + 4 m after the first failure) still
+  records the obligation `exhausted` (approver-accepted, #5714 Q4/Q5); the
+  `exhausted` row and the WARN are its surfaced state. The escalation guarantee is AT MOST ONE escalation per
   (key, multiple) under IN-ORDER audit commits. Otherwise it is at most 1 +
   the number of times the anchor moves to a lower sequence (#5714 Q2,
   operator ruling): audit sequences are allocated at insert and transactions

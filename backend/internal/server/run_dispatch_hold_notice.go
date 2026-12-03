@@ -17,7 +17,10 @@ package server
 //
 //  1. CLAIM: a guarded append of phase claimed, refused under the run-row lock
 //     when the obligation has a sent or exhausted row, a claim younger than
-//     holdNoticeClaimLease with no outcome, or holdNoticeMaxAttempts claims.
+//     holdNoticeClaimLease with no outcome, a FAILED attempt still inside its
+//     retry backoff (holdNoticeRetryBackoff: 30 s, 1 m, 2 m, 4 m after
+//     attempts 1-4, from the failed claim's time), or holdNoticeMaxAttempts
+//     claims.
 //  2. SEND: only after a winning claim. A *crewmessage.ProjectionError counts
 //     as sent (the chain entry committed; re-sending would record it twice).
 //  3. OUTCOME: phase sent (crew_sequence) or phase failed (error_class).
@@ -356,15 +359,36 @@ type holdNoticeState struct {
 	// pendingClaimAt is the newest claim with no outcome, zero when none.
 	pendingClaimAt time.Time
 	failed         bool
+	// retryAt is the end of the newest FAILED attempt's retry backoff: no
+	// claim is admitted before it. Zero when no attempt failed.
+	retryAt time.Time
+}
+
+// holdNoticeRetryBackoff is the spacing after FAILED attempt n:
+// holdNoticeRetryBackoffBase*2^(n-1) for n in 1..holdNoticeMaxAttempts-1, and
+// none after the last attempt (its failure exhausts the obligation).
+func holdNoticeRetryBackoff(attempt int) time.Duration {
+	if attempt < 1 || attempt >= holdNoticeMaxAttempts {
+		return 0
+	}
+	return holdNoticeRetryBackoffBase << (attempt - 1)
+}
+
+// holdNoticeRetryDue is when the attempt claimed at claimedAt may be retried
+// after it FAILED.
+func holdNoticeRetryDue(claimedAt time.Time, attempt int) time.Time {
+	return claimedAt.Add(holdNoticeRetryBackoff(attempt))
 }
 
 // holdNoticeStateOf folds the notice rows for (actSequence, recipient).
 func holdNoticeStateOf(rows []*audit.Entry, actSequence int64, recipient string) holdNoticeState {
 	var st holdNoticeState
 	outcome := map[int64]bool{}
+	failed := map[int64]bool{}
 	type claim struct {
-		seq int64
-		at  time.Time
+		seq     int64
+		at      time.Time
+		attempt int
 	}
 	var claims []claim
 	for _, e := range rows {
@@ -374,13 +398,18 @@ func holdNoticeStateOf(rows []*audit.Entry, actSequence int64, recipient string)
 		}
 		switch p.Phase {
 		case holdNoticePhaseClaimed:
-			claims = append(claims, claim{e.Sequence, e.Timestamp})
+			attempt := p.Attempt
+			if attempt < 1 {
+				attempt = len(claims) + 1
+			}
+			claims = append(claims, claim{e.Sequence, e.Timestamp, attempt})
 		case holdNoticePhaseSent:
 			st.sent, st.crewSequence = true, p.CrewSequence
 			outcome[p.ClaimSequence] = true
 		case holdNoticePhaseFailed:
 			st.failed = true
 			outcome[p.ClaimSequence] = true
+			failed[p.ClaimSequence] = true
 		case holdNoticePhaseExhausted:
 			st.exhausted = true
 		}
@@ -389,6 +418,11 @@ func holdNoticeStateOf(rows []*audit.Entry, actSequence int64, recipient string)
 	for _, c := range claims {
 		if !outcome[c.seq] && c.at.After(st.pendingClaimAt) {
 			st.pendingClaimAt = c.at
+		}
+		if failed[c.seq] {
+			if due := holdNoticeRetryDue(c.at, c.attempt); due.After(st.retryAt) {
+				st.retryAt = due
+			}
 		}
 	}
 	return st
@@ -399,13 +433,27 @@ func holdNoticeStateOf(rows []*audit.Entry, actSequence int64, recipient string)
 // obligation never claimed, a claim with no outcome yet (in flight here or on
 // another caller, or a send-committed crash), or a failed outcome still under
 // holdNoticeMaxAttempts (the cap's next pass records it exhausted).
-func holdNoticesOwed(sets, clears, renewals, notices []*audit.Entry) bool {
+//
+// due is the earliest instant a pass can progress an owed obligation: the end
+// of its retry backoff for a failed attempt still inside it, else now. The
+// callers treat a due after now as a DEADLINE: the obligation stays owed
+// (the run is never settled past it) but no pass is spent on it before then.
+func holdNoticesOwed(sets, clears, renewals, notices []*audit.Entry, now time.Time) (owed bool, due time.Time) {
 	for _, ob := range holdNoticeObligations(sets, clears, renewals) {
-		if st := holdNoticeStateOf(notices, ob.ActSequence, ob.Recipient); !st.sent && !st.exhausted {
-			return true
+		st := holdNoticeStateOf(notices, ob.ActSequence, ob.Recipient)
+		if st.sent || st.exhausted {
+			continue
 		}
+		at := now
+		if st.pendingClaimAt.IsZero() && now.Before(st.retryAt) {
+			at = st.retryAt
+		}
+		if !owed || at.Before(due) {
+			due = at
+		}
+		owed = true
 	}
-	return false
+	return owed, due
 }
 
 // deliverHoldNotices derives runID's notice obligations and runs the claim /
@@ -489,8 +537,8 @@ func (s *Server) deliverHoldNotices(ctx context.Context, runID uuid.UUID) (holdN
 }
 
 // deliverHoldNotice runs one obligation's protocol. due is when a further
-// pass can make progress on it (now for a failed send; the claim lease's end
-// for one in flight elsewhere).
+// pass can make progress on it (the retry backoff's end after a failed send;
+// the claim lease's end for one in flight elsewhere).
 func (s *Server) deliverHoldNotice(ctx context.Context, ga audit.GuardedChainAppender, sender holdNoticeSender,
 	heldRun *run.Run, ob holdNoticeObligation, now time.Time) (holdNoticeDelivery, time.Time) {
 	d := holdNoticeDelivery{ActSequence: ob.ActSequence, Recipient: ob.Recipient}
@@ -507,6 +555,11 @@ func (s *Server) deliverHoldNotice(ctx context.Context, ga audit.GuardedChainApp
 			d.Phase = holdNoticePhaseExhausted
 		}
 		return d, now
+	}
+	if st0.pendingClaimAt.IsZero() && now.Before(st0.retryAt) {
+		// A failed attempt's retry backoff: no claim, no attempt spent.
+		d.Phase = holdNoticePhaseFailed
+		return d, st0.retryAt
 	}
 	if hook := holdNoticeBeforeClaim; hook != nil {
 		hook(ctx, runID, ob.ActSequence, ob.Recipient)
@@ -536,6 +589,9 @@ func (s *Server) deliverHoldNotice(ctx context.Context, ga audit.GuardedChainApp
 			case !st.pendingClaimAt.IsZero():
 				d.Phase = holdNoticePhaseClaimed
 				return d, st.pendingClaimAt.Add(holdNoticeClaimLease)
+			case now.Before(st.retryAt):
+				d.Phase = holdNoticePhaseFailed
+				return d, st.retryAt
 			}
 		}
 		return d, now
@@ -573,7 +629,7 @@ func (s *Server) deliverHoldNotice(ctx context.Context, ga audit.GuardedChainApp
 		ActSequence: ob.ActSequence, Act: ob.Act, Recipient: ob.Recipient, Attempt: attempt, ClaimSequence: claim.Sequence,
 	}
 	if errorClass != "" {
-		s.holdNoticeWarn(ctx, "dispatch hold notice: send failed; retried next pass", runID, ob, err)
+		s.holdNoticeWarn(ctx, "dispatch hold notice: send failed; retried once its backoff ends", runID, ob, err)
 		outcome.Phase, outcome.ErrorClass = holdNoticePhaseFailed, errorClass
 	} else {
 		outcome.Phase, outcome.CrewSequence = holdNoticePhaseSent, crewSeq
@@ -589,7 +645,11 @@ func (s *Server) deliverHoldNotice(ctx context.Context, ga audit.GuardedChainApp
 		if attempt >= holdNoticeMaxAttempts && s.markHoldNoticeExhausted(ctx, ga, runID, ob, attempt) {
 			d.Phase = holdNoticePhaseExhausted
 		}
-		return d, now
+		claimedAt := claim.Timestamp
+		if claimedAt.IsZero() {
+			claimedAt = now
+		}
+		return d, holdNoticeRetryDue(claimedAt, attempt)
 	}
 	d.Phase, d.CrewSequence = holdNoticePhaseSent, crewSeq
 	return d, now
@@ -598,13 +658,15 @@ func (s *Server) deliverHoldNotice(ctx context.Context, ga audit.GuardedChainApp
 // holdNoticeClaimAdmits is the claim guard, evaluated under the run-row lock
 // on the committed notice rows: it refuses (errHoldNoticeClaimLost) when the
 // obligation was sent or exhausted, its claims are spent, a claim younger than
-// the lease has no outcome, or any claim landed since the caller read attempt
-// (a competing claim won).
+// the lease has no outcome, a failed attempt's retry backoff has not ended, or
+// any claim landed since the caller read attempt (a competing claim won).
 func holdNoticeClaimAdmits(st holdNoticeState, attempt int, now time.Time) error {
 	switch {
 	case st.sent, st.exhausted, st.claims >= holdNoticeMaxAttempts:
 		return errHoldNoticeClaimLost
 	case !st.pendingClaimAt.IsZero() && now.Sub(st.pendingClaimAt) < holdNoticeClaimLease:
+		return errHoldNoticeClaimLost
+	case now.Before(st.retryAt):
 		return errHoldNoticeClaimLost
 	case st.claims+1 != attempt:
 		return errHoldNoticeClaimLost

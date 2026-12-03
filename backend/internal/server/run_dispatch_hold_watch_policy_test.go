@@ -173,6 +173,53 @@ func TestWatchHoldPolicy_MembersOnlyGateAdmitsOnlySittingCaptain(t *testing.T) {
 	watchHoldWantAdmitted(t, auth, ref, dispatchHoldAuthoritySittingCaptain)
 }
 
+// P3b (#5714 concern 43365c35): the trivial captain tier's members exception
+// reads the SAME spec the tier folded, the repository's newest run's, never
+// the held run's. The held run is not the newest here, so the two specs
+// disagree on members and the decision follows the newest one each way.
+func TestWatchHoldPolicy_MembersExceptionReadsTheTierFoldsSpec(t *testing.T) {
+	membersOnly := watchHoldPolicySpec([]string{"count: 1\nmembers: [github:carol]"}, nil)
+	cases := []struct {
+		name      string
+		heldSpec  []byte
+		newest    []byte
+		wantAdmit bool
+	}{
+		// The held run's own gate is one bob fails and declares no members.
+		{name: "newest members-only, held min_permission", heldSpec: watchHoldPolicySpec([]string{"count: 1\nmin_permission: admin"}, nil), newest: membersOnly},
+		{name: "newest members-only, held no cached spec", heldSpec: nil, newest: membersOnly},
+		{name: "newest members-only, held spec unparseable", heldSpec: []byte("version: ["), newest: membersOnly},
+		// The held run's own gate lists only carol; the repository's current
+		// policy declares no members, so the trivial tier admits.
+		{name: "newest no members, held members-only", heldSpec: membersOnly, newest: watchHoldPolicySpec(nil, []string{"count: 1"}), wantAdmit: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWatchHoldPolicyFixture(t, tc.heldSpec, &fakeIdentityProvider{perm: identity.PermissionRead})
+			newest := &run.Run{ID: uuid.New(), Repo: watchHoldPolicyRepo, WorkflowID: "feature_change", WorkflowSpec: tc.newest}
+			f.runs.rows = []*run.Run{newest, f.held}
+			auth, ref := f.authorize(watchHoldSession("github:bob"))
+			if tc.wantAdmit {
+				watchHoldWantAdmitted(t, auth, ref, dispatchHoldAuthorityCaptainTier)
+				if !auth.Unverified {
+					t.Error("a trivial captain-tier admission is not marked unverified")
+				}
+				return
+			}
+			watchHoldWantRefused(t, auth, ref, http.StatusForbidden, dispatchHoldCodeClearForbidden)
+			if basis, _ := watchHoldLegBasis(ref, dispatchHoldAuthorityCaptainTier); basis != "trivial_excluded:members_gate" {
+				t.Errorf("captain tier basis = %q, want trivial_excluded:members_gate", basis)
+			}
+		})
+	}
+	if got := watchHoldNewestDeclaresMembers(nil); !got {
+		t.Error("a nil newest run reads as declaring no members; want fail-closed")
+	}
+	if got := watchHoldNewestDeclaresMembers(&run.Run{WorkflowSpec: []byte("version: [")}); !got {
+		t.Error("an unparseable newest spec reads as declaring no members; want fail-closed")
+	}
+}
+
 // P4: one row per classifyRepoPredicate outcome. The held workflow declares
 // no approval gate, so the captain tier is the only leg that can admit.
 func TestWatchHoldPolicy_TierOutcomes(t *testing.T) {

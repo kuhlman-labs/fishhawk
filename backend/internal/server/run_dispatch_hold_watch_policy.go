@@ -411,9 +411,10 @@ func (o clearLegOutcome) String() string {
 //     min_permission and member_of, the legacy approvers list, and not:
 //     author). A count-only gate is met by any human past the credential
 //     gate.
-//  3. Captain tier (classifyRepoPredicate): non-trivial satisfied admits;
-//     trivial admits unverified unless the run's workflow spec declares any
-//     approvals.members gate.
+//  3. Captain tier (classifyRepoPredicateNewest): non-trivial satisfied
+//     admits; trivial admits unverified unless the spec that tier folded (the
+//     repository's newest run's, read once) declares any approvals.members
+//     gate. The held run's own spec never decides this exception.
 //
 // Nothing admitted: 503 dispatch_hold_clear_unevaluable when some leg was
 // transient, else 403 dispatch_hold_clear_forbidden with each leg's result.
@@ -460,7 +461,7 @@ func (s *Server) dispatchHoldClearAuthority(ctx context.Context, id Identity, ru
 	}
 
 	// 2. The held run's approval gates.
-	gates, parsed, specWhy := watchHoldRunApprovalGates(runRow)
+	gates, specWhy := watchHoldRunApprovalGates(runRow)
 	if specWhy != "" {
 		note(dispatchHoldAuthorityApprovalGate, clearLegNotMet, specWhy)
 	}
@@ -472,13 +473,14 @@ func (s *Server) dispatchHoldClearAuthority(ctx context.Context, id Identity, ru
 		note(fmt.Sprintf("%s[%d]", dispatchHoldAuthorityApprovalGate, i), o, basis)
 	}
 
-	// 3. Captain tier.
-	outcome, basis := s.classifyRepoPredicate(ctx, runRow.Repo, id.Subject)
+	// 3. Captain tier. The members exception reads the SAME spec the tier
+	// folded (the repository's newest run, one read), never the held run's.
+	outcome, basis, newest := s.classifyRepoPredicateNewest(ctx, runRow.Repo, id.Subject)
 	switch outcome {
 	case captain.PredicateNonTrivialSatisfied:
 		return &dispatchHoldAuthority{Kind: dispatchHoldAuthorityCaptainTier, Basis: basis}, nil
 	case captain.PredicateTrivial:
-		if watchHoldSpecDeclaresMembers(parsed) {
+		if watchHoldNewestDeclaresMembers(newest) {
 			note(dispatchHoldAuthorityCaptainTier, clearLegNotMet, "trivial_excluded:members_gate")
 		} else {
 			return &dispatchHoldAuthority{Kind: dispatchHoldAuthorityCaptainTier, Basis: basis, Unverified: true}, nil
@@ -505,19 +507,19 @@ func (s *Server) dispatchHoldClearAuthority(ctx context.Context, id Identity, ru
 }
 
 // watchHoldRunApprovalGates returns the approval gates of runRow's cached
-// workflow, and the parsed spec. why is non-empty when the spec cannot be
-// read; the gate leg is then not met (a permanent fact of the run row).
-func watchHoldRunApprovalGates(runRow *run.Run) ([]spec.Gate, *spec.Spec, string) {
+// workflow. why is non-empty when the spec cannot be read; the gate leg is
+// then not met (a permanent fact of the run row).
+func watchHoldRunApprovalGates(runRow *run.Run) ([]spec.Gate, string) {
 	if len(strings.TrimSpace(string(runRow.WorkflowSpec))) == 0 {
-		return nil, nil, "no_cached_spec"
+		return nil, "no_cached_spec"
 	}
 	parsed, err := spec.ParseBytes(runRow.WorkflowSpec)
 	if err != nil {
-		return nil, nil, "spec_unparseable"
+		return nil, "spec_unparseable"
 	}
 	wf, ok := parsed.Workflows[runRow.WorkflowID]
 	if !ok {
-		return nil, parsed, "workflow_not_in_spec"
+		return nil, "workflow_not_in_spec"
 	}
 	var out []spec.Gate
 	for _, stg := range wf.Stages {
@@ -527,7 +529,22 @@ func watchHoldRunApprovalGates(runRow *run.Run) ([]spec.Gate, *spec.Spec, string
 			}
 		}
 	}
-	return out, parsed, ""
+	return out, ""
+}
+
+// watchHoldNewestDeclaresMembers parses the spec cached on newest, the run
+// classifyRepoPredicateNewest folded, and reports whether it declares any
+// approvals.members gate. A trivial outcome implies newest's spec parsed; a
+// nil or unparseable one still FAILS CLOSED (reads as declaring members).
+func watchHoldNewestDeclaresMembers(newest *run.Run) bool {
+	if newest == nil {
+		return true
+	}
+	parsed, err := spec.ParseBytes(newest.WorkflowSpec)
+	if err != nil {
+		return true
+	}
+	return watchHoldSpecDeclaresMembers(parsed)
 }
 
 // watchHoldSpecDeclaresMembers reports whether any approval gate of any

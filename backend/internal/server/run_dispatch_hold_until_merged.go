@@ -636,7 +636,8 @@ func (s *Server) afterHoldRelease(ctx context.Context, runID uuid.UUID, set *aud
 }
 
 // retryHoldNoticesIfOwed fires a detached delivery when runID's chain owes a
-// hold notice that is neither sent nor exhausted (the walk's write path). A
+// hold notice that is neither sent nor exhausted and is DUE now (the walk's
+// write path): one inside a failed attempt's retry backoff waits for it. A
 // read error is logged; the sweep retries.
 func (s *Server) retryHoldNoticesIfOwed(ctx context.Context, runID uuid.UUID) {
 	chain, err := readRunDispatchChain(ctx, s.cfg.AuditRepo, runID)
@@ -650,7 +651,8 @@ func (s *Server) retryHoldNoticesIfOwed(ctx context.Context, runID uuid.UUID) {
 	if err != nil {
 		return
 	}
-	if holdNoticesOwed(chain.sets, chain.clears, chain.renewals, notices) {
+	now := s.nowFunc().UTC()
+	if owed, due := holdNoticesOwed(chain.sets, chain.clears, chain.renewals, notices, now); owed && !due.After(now) {
 		s.deliverHoldNoticesDetached(ctx, runID)
 	}
 }

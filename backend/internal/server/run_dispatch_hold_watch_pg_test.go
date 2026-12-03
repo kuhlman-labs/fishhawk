@@ -453,8 +453,8 @@ func (f *watchHoldPG) watchHoldPGSeedSet(runID uuid.UUID, delayKey string, ts ti
 }
 
 // Q6 (#5714 R5, condition Q2): concurrent FIRST watch sets for one campaign
-// key from several goroutines, then a campaign item replacement (the replaced
-// run's episode ends, a replacement run sets), each multiple evaluated by two
+// key from several goroutines, then a campaign item replacement of the ANCHOR
+// run (its episode ends, a replacement run sets), each multiple evaluated by two
 // Server replicas over the one database at once. Under in-order commits (every
 // set row committed before any evaluation) each crossed multiple escalates
 // exactly ONCE, on the one anchor run, through the real audit store's
@@ -533,11 +533,15 @@ func TestWatchHoldPG_OneEscalationPerMultipleUnderConcurrentFirstSetsAndReplacem
 		t.Fatalf("captain escalations after multiple 1 = %d; want 1", n)
 	}
 
-	// Item replacement: the replaced run's episode ends (its rows stay
-	// counted) and the replacement run sets under the same key.
-	replaced := runs[1]
-	if replaced.ID == anchor {
-		replaced = runs[2]
+	// Item replacement OF THE ANCHOR RUN ITSELF (#5714 concern 2cd5efe2): its
+	// episode ends (its rows stay counted, and its set row stays the key's
+	// lowest settled one) and the replacement run sets under the same key. An
+	// anchor chosen among current or open item runs would move off it here.
+	var replaced *run.Run
+	for _, r := range runs {
+		if r.ID == anchor {
+			replaced = r
+		}
 	}
 	human, subject := audit.ActorUser, "github:captain"
 	raw, _ := json.Marshal(runDispatchHoldAuditPayload{Action: runDispatchHoldActionClear, Reason: "item replaced", Actor: subject,
@@ -552,7 +556,8 @@ func TestWatchHoldPG_OneEscalationPerMultipleUnderConcurrentFirstSetsAndReplacem
 		t.FailNow()
 	}
 	carrying := append(runs, replacement)
-	// 75 + 3 open episodes x 16 minutes = 123: multiple 2.
+	// 75 + 3 open episodes (the two other first sets and the replacement) x 16
+	// minutes = 123: multiple 2, still sent on the original anchor.
 	f.advance(16 * time.Minute)
 	evaluateBoth()
 	evaluateBoth()

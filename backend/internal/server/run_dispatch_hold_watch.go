@@ -111,6 +111,12 @@ const (
 	holdNoticeClaimLease = 2 * time.Minute
 	// holdNoticeMaxAttempts bounds the claims of one notice obligation.
 	holdNoticeMaxAttempts = 5
+	// holdNoticeRetryBackoffBase spaces the attempts of a notice or an
+	// escalation: after attempt n (1-4) records FAILED, the next claim is
+	// admitted only from that claim's time + base*2^(n-1), so 30 s, 1 m, 2 m
+	// and 4 m (holdNoticeRetryBackoff, #5714 concern 0a59b183). A transient
+	// send failure cannot spend every attempt in one instant.
+	holdNoticeRetryBackoffBase = 30 * time.Second
 	// holdDelayAnchorSettle is the age a watch-set row needs before it can be
 	// a delay key's anchor.
 	holdDelayAnchorSettle = 2 * time.Minute

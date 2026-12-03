@@ -193,15 +193,21 @@ type holdDelayState struct {
 	failedAtK      bool
 	sentAtK        bool
 	exhaustedAtK   bool
+	// retryAt is the end of the newest FAILED claim at k's retry backoff
+	// (holdNoticeRetryBackoff, the notices' spacing): no claim at k is
+	// admitted before it.
+	retryAt time.Time
 }
 
 func holdDelayStateOf(rows []*audit.Entry, key string, k int) holdDelayState {
 	var st holdDelayState
 	outcome := map[int64]bool{}
+	failed := map[int64]bool{}
 	type claim struct {
-		seq int64
-		at  time.Time
-		m   int
+		seq     int64
+		at      time.Time
+		m       int
+		attempt int
 	}
 	var claims []claim
 	for _, e := range rows {
@@ -211,7 +217,7 @@ func holdDelayStateOf(rows []*audit.Entry, key string, k int) holdDelayState {
 		}
 		switch p.Phase {
 		case holdNoticePhaseClaimed:
-			claims = append(claims, claim{e.Sequence, e.Timestamp, p.Multiple})
+			claims = append(claims, claim{e.Sequence, e.Timestamp, p.Multiple, p.Attempt})
 		case holdNoticePhaseSent:
 			outcome[p.ClaimSequence] = true
 			if p.Multiple >= k {
@@ -222,6 +228,7 @@ func holdDelayStateOf(rows []*audit.Entry, key string, k int) holdDelayState {
 			}
 		case holdNoticePhaseFailed:
 			outcome[p.ClaimSequence] = true
+			failed[p.ClaimSequence] = true
 			if p.Multiple == k {
 				st.failedAtK = true
 			}
@@ -237,6 +244,15 @@ func holdDelayStateOf(rows []*audit.Entry, key string, k int) holdDelayState {
 	for _, c := range claims {
 		if c.m == k {
 			st.claimsAtK++
+			attempt := c.attempt
+			if attempt < 1 {
+				attempt = st.claimsAtK
+			}
+			if failed[c.seq] {
+				if due := holdNoticeRetryDue(c.at, attempt); due.After(st.retryAt) {
+					st.retryAt = due
+				}
+			}
 		}
 		if c.m >= k && !outcome[c.seq] && c.at.After(st.pendingClaimAt) {
 			st.pendingClaimAt = c.at
@@ -382,6 +398,9 @@ func (s *Server) escalateHoldDelayOnAnchor(ctx context.Context, anchor *run.Run,
 		return holdNoticePhaseSent, time.Time{}, nil
 	case !st0.pendingClaimAt.IsZero() && now.Sub(st0.pendingClaimAt) < holdNoticeClaimLease:
 		return holdNoticePhaseClaimed, st0.pendingClaimAt.Add(holdNoticeClaimLease), nil
+	case now.Before(st0.retryAt):
+		// A failed send's retry backoff: no claim, no attempt spent.
+		return holdNoticePhaseFailed, st0.retryAt, nil
 	case st0.claimsAtK >= holdNoticeMaxAttempts:
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
 			"dispatch hold delay: escalation attempts exhausted; recorded exhausted and not retried",
@@ -440,6 +459,8 @@ func (s *Server) escalateHoldDelayOnAnchor(ctx context.Context, anchor *run.Run,
 				return errHoldDelayClaimLost
 			case !st.pendingClaimAt.IsZero() && now.Sub(st.pendingClaimAt) < holdNoticeClaimLease:
 				return errHoldDelayClaimLost
+			case now.Before(st.retryAt):
+				return errHoldDelayClaimLost
 			}
 			return nil
 		})
@@ -468,7 +489,7 @@ func (s *Server) escalateHoldDelayOnAnchor(ctx context.Context, anchor *run.Run,
 		}
 	}
 	if err != nil {
-		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "dispatch hold delay: escalation send failed; retried next evaluation",
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "dispatch hold delay: escalation send failed; retried once its backoff ends",
 			slog.String("anchor_run_id", anchor.ID.String()), slog.String("delay_key", delayKey),
 			slog.Int("multiple", k), slog.String("error", err.Error()))
 		outcome.Phase, outcome.ErrorClass = holdNoticePhaseFailed, holdNoticeErrorClassSend
@@ -481,7 +502,11 @@ func (s *Server) escalateHoldDelayOnAnchor(ctx context.Context, anchor *run.Run,
 		return holdNoticePhaseClaimed, now.Add(holdNoticeClaimLease), nil
 	}
 	if outcome.Phase == holdNoticePhaseFailed {
-		return holdNoticePhaseFailed, now, nil
+		claimedAt := claim.Timestamp
+		if claimedAt.IsZero() {
+			claimedAt = now
+		}
+		return holdNoticePhaseFailed, holdNoticeRetryDue(claimedAt, attempt), nil
 	}
 	return holdNoticePhaseSent, time.Time{}, nil
 }

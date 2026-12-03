@@ -484,24 +484,76 @@ func TestHoldNotice_DeliveredOncePerAct(t *testing.T) {
 
 // N6 + Q4: five failed attempts, then no sixth claim; the obligation is
 // recorded exhausted (the surfaced state) exactly once.
+//
+// The attempts are SPACED (#5714 concern 0a59b183): five immediate passes at
+// one frozen instant spend exactly ONE attempt; a pass one second before a
+// failed attempt's backoff (30 s, 1 m, 2 m, 4 m) ends spends none; a pass at
+// its end spends exactly the next, and a second pass at that instant none.
 func TestHoldNotice_AttemptsBoundedAndExhaustionSurfaced(t *testing.T) {
 	f := newHoldNoticeFixture(t)
 	f.sender.fail = 100
 	r := f.newRun()
 	f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 60, nil))
-	var rep holdNoticeReport
-	for i := 0; i < 8; i++ {
-		var err error
-		if rep, err = f.s.deliverHoldNotices(context.Background(), r.ID); err != nil {
+	pass := func() holdNoticeReport {
+		t.Helper()
+		rep, err := f.s.deliverHoldNotices(context.Background(), r.ID)
+		if err != nil {
 			t.Fatal(err)
 		}
+		return rep
 	}
+	claims := func() int {
+		return holdNoticePhases(f.aud.rows(r.ID, CategoryRunDispatchHoldNotice))["claimed/operator"]
+	}
+	h := f.fault(nil, nil)
+	// claimed is the report of the pass that spent an attempt; again, of a
+	// further pass at the same instant. Both name the backoff's end.
+	claimed := pass()
+	appends := h.appendCalls
+	var again holdNoticeReport
+	for i := 0; i < 4; i++ {
+		again = pass()
+	}
+	if n := claims(); n != 1 {
+		t.Fatalf("five immediate passes at one instant spent %d attempts, want exactly 1", n)
+	}
+	// The pre-claim backoff check: a pass inside the backoff does not even
+	// attempt the guarded claim append.
+	if n := h.appendCalls - appends; n != 0 {
+		t.Fatalf("passes inside the backoff attempted %d guarded appends, want 0", n)
+	}
+	for attempt := 1; attempt < holdNoticeMaxAttempts; attempt++ {
+		backoff := holdNoticeRetryBackoff(attempt)
+		want := f.clock().Add(backoff)
+		for name, rep := range map[string]holdNoticeReport{"the failing pass": claimed, "a later pass": again} {
+			if rep.Outstanding != 1 || !rep.NextDue.Equal(want) {
+				t.Fatalf("after attempt %d, %s: report = %+v, want one outstanding due at %v (+%v)", attempt, name, rep, want, backoff)
+			}
+		}
+		f.advance(backoff - time.Second)
+		pass()
+		if n := claims(); n != attempt {
+			t.Fatalf("1 s before attempt %d's backoff ends: claims = %d, want %d", attempt, n, attempt)
+		}
+		f.advance(time.Second)
+		claimed = pass()
+		again = pass()
+		if n := claims(); n != attempt+1 {
+			t.Fatalf("at attempt %d's backoff end, two passes: claims = %d, want exactly %d", attempt, n, attempt+1)
+		}
+	}
+	rep := again
 	p := holdNoticePhases(f.aud.rows(r.ID, CategoryRunDispatchHoldNotice))
 	if p["claimed/operator"] != holdNoticeMaxAttempts || p["failed/operator"] != holdNoticeMaxAttempts || p["exhausted/operator"] != 1 {
 		t.Errorf("notice rows = %v, want %d claims, %d failed and one exhausted", p, holdNoticeMaxAttempts, holdNoticeMaxAttempts)
 	}
 	if rep.Outstanding != 0 {
 		t.Errorf("an exhausted obligation reads outstanding: %+v", rep)
+	}
+	f.advance(time.Hour)
+	pass()
+	if q := holdNoticePhases(f.aud.rows(r.ID, CategoryRunDispatchHoldNotice)); q["claimed/operator"] != holdNoticeMaxAttempts || q["exhausted/operator"] != 1 {
+		t.Errorf("a pass after exhaustion changed the rows: %v", q)
 	}
 }
 
@@ -759,12 +811,22 @@ func TestHoldNotice_LostClaimReportsSettledPhase(t *testing.T) {
 			f.aud.seed(t, runID, CategoryRunDispatchHoldNotice, f.clock(), runDispatchHoldSystemActor,
 				dispatchHoldNoticePayload{Phase: holdNoticePhaseExhausted, ActSequence: act, Recipient: holdNoticeRecipientOperator})
 		}, holdNoticePhaseExhausted, 0},
+		// The newer attempt failed a full backoff ago: due now.
 		{"newer settled attempt", func(f *holdNoticeFixture, runID uuid.UUID, act int64) {
+			at := f.clock().Add(-holdNoticeRetryBackoff(1))
+			cl := f.aud.seed(t, runID, CategoryRunDispatchHoldNotice, at, runDispatchHoldSystemActor,
+				dispatchHoldNoticePayload{Phase: holdNoticePhaseClaimed, ActSequence: act, Recipient: holdNoticeRecipientOperator, Attempt: 1})
+			f.aud.seed(t, runID, CategoryRunDispatchHoldNotice, at, runDispatchHoldSystemActor,
+				dispatchHoldNoticePayload{Phase: holdNoticePhaseFailed, ActSequence: act, Recipient: holdNoticeRecipientOperator, ClaimSequence: cl.Sequence})
+		}, "", 0},
+		// The newer attempt failed just now (#5714 concern 0a59b183): failed,
+		// due at its backoff's end.
+		{"newer attempt inside its backoff", func(f *holdNoticeFixture, runID uuid.UUID, act int64) {
 			cl := f.aud.seed(t, runID, CategoryRunDispatchHoldNotice, f.clock(), runDispatchHoldSystemActor,
 				dispatchHoldNoticePayload{Phase: holdNoticePhaseClaimed, ActSequence: act, Recipient: holdNoticeRecipientOperator, Attempt: 1})
 			f.aud.seed(t, runID, CategoryRunDispatchHoldNotice, f.clock(), runDispatchHoldSystemActor,
 				dispatchHoldNoticePayload{Phase: holdNoticePhaseFailed, ActSequence: act, Recipient: holdNoticeRecipientOperator, ClaimSequence: cl.Sequence})
-		}, "", 0},
+		}, holdNoticePhaseFailed, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newHoldNoticeFixture(t)
@@ -781,6 +843,9 @@ func TestHoldNotice_LostClaimReportsSettledPhase(t *testing.T) {
 			}
 			if c.wantPhase == "" && !rep.NextDue.Equal(f.clock()) {
 				t.Errorf("next due = %v, want now", rep.NextDue)
+			}
+			if want := f.clock().Add(holdNoticeRetryBackoff(1)); c.wantPhase == holdNoticePhaseFailed && !rep.NextDue.Equal(want) {
+				t.Errorf("next due = %v, want the backoff's end %v", rep.NextDue, want)
 			}
 			if n := len(f.sender.all()); n != 0 {
 				t.Errorf("a lost claim sent %d, want 0", n)
@@ -857,5 +922,84 @@ func TestHoldNotice_DetachedDelivery(t *testing.T) {
 	f.s.waitHoldNotices()
 	if n := len(f.sender.all()); n != 1 {
 		t.Errorf("a failed detached pass sent: %d, want still 1", n)
+	}
+}
+
+// #5714 concern 0a59b183: the walk's owed rule (retryHoldNoticesIfOwed)
+// honours a failed attempt's retry backoff as a deadline. Inside it the walk
+// starts no delivery (only its own owed-check read touches the notice rows);
+// at its end the walk's delivery spends exactly the next attempt.
+func TestHoldNotice_WalkRetryWaitsForTheBackoff(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	f.sender.fail = 1
+	r := f.newRun()
+	f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 60, nil))
+	if _, err := f.s.deliverHoldNotices(context.Background(), r.ID); err != nil {
+		t.Fatal(err)
+	}
+	claims := func() int {
+		return holdNoticePhases(f.aud.rows(r.ID, CategoryRunDispatchHoldNotice))["claimed/operator"]
+	}
+	if n := claims(); n != 1 {
+		t.Fatalf("claims after the failed attempt = %d, want 1", n)
+	}
+	h := f.fault(nil, nil)
+	f.advance(holdNoticeRetryBackoff(1) - time.Second)
+	f.s.retryHoldNoticesIfOwed(context.Background(), r.ID)
+	f.s.waitHoldNotices()
+	if n := h.listCalls[CategoryRunDispatchHoldNotice]; n != 1 || claims() != 1 {
+		t.Fatalf("walk inside the backoff: notice reads = %d, claims = %d; want only the owed check's read and no new attempt", n, claims())
+	}
+	f.advance(time.Second)
+	f.s.retryHoldNoticesIfOwed(context.Background(), r.ID)
+	f.s.waitHoldNotices()
+	if p := holdNoticePhases(f.aud.rows(r.ID, CategoryRunDispatchHoldNotice)); p["claimed/operator"] != 2 || p["sent/operator"] != 1 {
+		t.Fatalf("walk at the backoff's end: notice rows = %v, want the second attempt sent", p)
+	}
+}
+
+// #5714 concern 0a59b183, the claim guard's own backoff case, ISOLATED: claim
+// 4 is in flight past its lease (the pre-claim read sees no outcome, so the
+// pre-claim backoff check cannot fire), and its FAILED outcome lands in the
+// pre-claim window. Claim 4 failed with a 4-minute backoff 3 minutes after
+// it was claimed, so the guard must refuse claim 5: nothing is sent and the
+// obligation is reported failed, due at claim 4's time + 4 m.
+func TestHoldNotice_GuardHonoursBackoffOfLateFailedOutcome(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	r := f.newRun()
+	set := f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 60, nil))
+	var claim4 *audit.Entry
+	for attempt := 1; attempt <= 4; attempt++ {
+		c := f.aud.seed(t, r.ID, CategoryRunDispatchHoldNotice, f.clock(), runDispatchHoldSystemActor,
+			dispatchHoldNoticePayload{Phase: holdNoticePhaseClaimed, ActSequence: set.Sequence, Recipient: holdNoticeRecipientOperator, Attempt: attempt})
+		if attempt < 4 {
+			f.aud.seed(t, r.ID, CategoryRunDispatchHoldNotice, f.clock(), runDispatchHoldSystemActor,
+				dispatchHoldNoticePayload{Phase: holdNoticePhaseFailed, ActSequence: set.Sequence, Recipient: holdNoticeRecipientOperator,
+					Attempt: attempt, ClaimSequence: c.Sequence, ErrorClass: holdNoticeErrorClassSend})
+			f.advance(holdNoticeRetryBackoff(attempt))
+		}
+		claim4 = c
+	}
+	claimedAt := f.clock()
+	f.advance(3 * time.Minute) // past the 2-minute lease, inside the 4-minute backoff
+	holdNoticeBeforeClaim = func(_ context.Context, runID uuid.UUID, act int64, rcpt string) {
+		f.aud.seed(t, runID, CategoryRunDispatchHoldNotice, f.clock(), runDispatchHoldSystemActor,
+			dispatchHoldNoticePayload{Phase: holdNoticePhaseFailed, ActSequence: act, Recipient: rcpt,
+				Attempt: 4, ClaimSequence: claim4.Sequence, ErrorClass: holdNoticeErrorClassSend})
+	}
+	t.Cleanup(func() { holdNoticeBeforeClaim = nil })
+	rep, err := f.s.deliverHoldNotices(context.Background(), r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(f.sender.all()); n != 0 {
+		t.Fatalf("sent %d inside claim 4's backoff, want 0", n)
+	}
+	if p := holdNoticePhases(f.aud.rows(r.ID, CategoryRunDispatchHoldNotice)); p["claimed/operator"] != 4 {
+		t.Fatalf("notice rows = %v, want claim 5 refused (4 claims)", p)
+	}
+	want := claimedAt.Add(holdNoticeRetryBackoff(4))
+	if len(rep.Deliveries) != 1 || rep.Deliveries[0].Phase != holdNoticePhaseFailed || !rep.NextDue.Equal(want) {
+		t.Fatalf("report = %+v, want failed, due %v", rep, want)
 	}
 }

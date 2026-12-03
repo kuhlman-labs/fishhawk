@@ -315,7 +315,8 @@ func (h *holdSweepJunkList) ListAll(context.Context, audit.ListAllParams) ([]*au
 }
 
 // A run whose evaluation or notice delivery fails, or whose notice is due
-// now, is never settled: the next tick evaluates it again.
+// now (a claim append that failed), is never settled: the next tick
+// evaluates it again.
 func TestHoldSweep_FailedRunNotSettled(t *testing.T) {
 	for _, c := range []struct {
 		name  string
@@ -324,7 +325,7 @@ func TestHoldSweep_FailedRunNotSettled(t *testing.T) {
 	}{
 		{"evaluation fails", func(*holdNoticeFixture) {}, errors.New("evaluation failed")},
 		{"no mailbox", func(*holdNoticeFixture) { holdNoticeMailbox = func(*Server) holdNoticeSender { return nil } }, nil},
-		{"notice due now", func(f *holdNoticeFixture) { f.sender.fail = 100 }, nil},
+		{"notice due now", func(f *holdNoticeFixture) { f.fault(nil, func(int) bool { return true }) }, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newHoldNoticeFixture(t)
@@ -342,6 +343,41 @@ func TestHoldSweep_FailedRunNotSettled(t *testing.T) {
 				t.Error("an unsettled run is cached")
 			}
 		})
+	}
+}
+
+// #5714 concern 0a59b183: a FAILED notice inside its retry backoff stays owed
+// and makes the backoff's end the run's cache deadline: a tick before it
+// skips the run and spends no attempt (not hammered); the tick at it
+// re-evaluates the run and spends exactly the next attempt.
+func TestHoldSweep_FailedNoticeBackoffIsTheDeadline(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	f.sender.fail = 100
+	r := f.newRun()
+	f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 600, nil))
+	holdSweepStubEvaluate(t, nil)
+	claims := func() int {
+		return holdNoticePhases(f.aud.rows(r.ID, CategoryRunDispatchHoldNotice))["claimed/operator"]
+	}
+	st := newHoldSweepState()
+	f.s.sweepWatchHolds(context.Background(), st)
+	due := f.clock().Add(holdNoticeRetryBackoff(1))
+	if e, ok := st.runs[r.ID]; claims() != 1 || !ok || !e.until.Equal(due) {
+		t.Fatalf("after the first tick: claims = %d, cache = %+v %v; want one attempt and the run cached only until %v", claims(), e, ok, due)
+	}
+	if owed, at := holdNoticesOwed(f.aud.rows(r.ID, CategoryRunDispatchHoldSet), nil, nil, f.aud.rows(r.ID, CategoryRunDispatchHoldNotice), f.clock()); !owed || !at.Equal(due) {
+		t.Fatalf("holdNoticesOwed = %v, %v; want owed, due %v", owed, at, due)
+	}
+	f.advance(holdNoticeRetryBackoff(1) - time.Second)
+	if tick := f.s.sweepWatchHolds(context.Background(), st); tick.RunsSkipped != 1 || claims() != 1 {
+		t.Fatalf("tick inside the backoff = %+v, claims = %d; want the run skipped and no attempt spent", tick, claims())
+	}
+	f.advance(time.Second)
+	if tick := f.s.sweepWatchHolds(context.Background(), st); tick.RunsEvaluated != 1 || claims() != 2 {
+		t.Fatalf("tick at the backoff's end = %+v, claims = %d; want the run re-evaluated and exactly one more attempt", tick, claims())
+	}
+	if e := st.runs[r.ID]; !e.until.Equal(f.clock().Add(holdNoticeRetryBackoff(2))) {
+		t.Errorf("cache after attempt 2 = %+v; want until %v", e, f.clock().Add(holdNoticeRetryBackoff(2)))
 	}
 }
 
@@ -385,8 +421,10 @@ func holdSweepActPhases(f *holdNoticeFixture, runID uuid.UUID, act int64) map[st
 
 // f886e33e (a) and (b): a clear or a renewal landing on a run the cache holds
 // SETTLED with no deadline (an indefinite episode) unsettles it, so the act's
-// failed inline notice is retried and delivered by the next tick: no new set
-// row, no client traffic (only the tick runs), no restart (the same cache).
+// failed inline notice is retried and delivered by the first tick at its
+// retry backoff's end (#5714 concern 0a59b183; a tick inside it sends
+// nothing): no new set row, no client traffic (only the ticks run), no
+// restart (the same cache).
 func TestHoldSweep_ActOnSettledRunRetriesFailedNotice(t *testing.T) {
 	for _, c := range []struct {
 		name       string
@@ -417,6 +455,14 @@ func TestHoldSweep_ActOnSettledRunRetriesFailedNotice(t *testing.T) {
 			}
 			sends := len(f.sender.all())
 			f.s.sweepWatchHolds(context.Background(), st)
+			if n := len(f.sender.all()) - sends; n != 0 {
+				t.Fatalf("crew sends inside the failed attempt's backoff = %d, want 0", n)
+			}
+			if e, ok := st.runs[r.ID]; !ok || !e.until.Equal(f.clock().Add(holdNoticeRetryBackoff(1))) {
+				t.Fatalf("cache inside the backoff = %+v, %v; want the run cached until the backoff's end", e, ok)
+			}
+			f.advance(holdNoticeRetryBackoff(1))
+			f.s.sweepWatchHolds(context.Background(), st)
 			p := holdSweepActPhases(f, r.ID, act.Sequence)
 			for _, rcpt := range c.recipients {
 				if p["sent/"+rcpt] != 1 {
@@ -424,7 +470,7 @@ func TestHoldSweep_ActOnSettledRunRetriesFailedNotice(t *testing.T) {
 				}
 			}
 			if n := len(f.sender.all()) - sends; n != len(c.recipients) {
-				t.Errorf("crew sends on the second tick = %d, want %d", n, len(c.recipients))
+				t.Errorf("crew sends at the backoff's end = %d, want %d", n, len(c.recipients))
 			}
 			if n := len(f.aud.rows(r.ID, CategoryRunDispatchHoldSet)); n != 1 {
 				t.Errorf("set rows = %d, want the one seeded (no new set unsettled the run)", n)
@@ -529,30 +575,46 @@ func TestHoldSweep_OwedWorkNotSettled(t *testing.T) {
 	}
 }
 
-// A key whose delay evaluation fails, or whose escalation send failed (due
-// now), is never cached.
+// A key whose delay evaluation fails is never cached. One whose escalation
+// send failed is cached only until that attempt's retry backoff ends
+// (#5714 concern 0a59b183): the tick inside it skips the key and spends no
+// attempt, the tick at its end re-evaluates it.
 func TestHoldSweep_DelayKeyNotSettledOnFailure(t *testing.T) {
-	for _, c := range []struct {
-		name  string
-		setup func(f *holdNoticeFixture)
-	}{
-		{"evaluation fails", func(f *holdNoticeFixture) { f.fault(holdFaultOn(CategoryRunDispatchHoldDelayEscalated), nil) }},
-		{"send failed", func(f *holdNoticeFixture) { f.sender.fail = 100 }},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			f := newHoldNoticeFixture(t)
-			a := f.newRun()
-			holdDelaySeedEpisode(t, f, a.ID, "campaign:c", 60, f.clock().Add(-3*time.Hour), 70*time.Minute)
-			c.setup(f)
-			holdSweepStubEvaluate(t, nil)
-			st := newHoldSweepState()
-			f.s.sweepWatchHolds(context.Background(), st)
-			if tick := f.s.sweepWatchHolds(context.Background(), st); tick.KeysEvaluated != 1 || tick.KeysSkipped != 0 {
-				t.Errorf("second tick = %+v, want the key re-evaluated", tick)
-			}
-			if len(st.keys) != 0 {
-				t.Errorf("cached keys = %v, want none", st.keys)
-			}
-		})
+	setup := func(t *testing.T) (*holdNoticeFixture, uuid.UUID) {
+		f := newHoldNoticeFixture(t)
+		a := f.newRun()
+		holdDelaySeedEpisode(t, f, a.ID, "campaign:c", 60, f.clock().Add(-3*time.Hour), 70*time.Minute)
+		holdSweepStubEvaluate(t, nil)
+		return f, a.ID
 	}
+	t.Run("evaluation fails", func(t *testing.T) {
+		f, _ := setup(t)
+		f.fault(holdFaultOn(CategoryRunDispatchHoldDelayEscalated), nil)
+		st := newHoldSweepState()
+		f.s.sweepWatchHolds(context.Background(), st)
+		if tick := f.s.sweepWatchHolds(context.Background(), st); tick.KeysEvaluated != 1 || tick.KeysSkipped != 0 {
+			t.Errorf("second tick = %+v, want the key re-evaluated", tick)
+		}
+		if len(st.keys) != 0 {
+			t.Errorf("cached keys = %v, want none", st.keys)
+		}
+	})
+	t.Run("send failed", func(t *testing.T) {
+		f, anchor := setup(t)
+		f.sender.fail = 100
+		st := newHoldSweepState()
+		f.s.sweepWatchHolds(context.Background(), st)
+		k := holdSweepKey{delayKey: "campaign:c"}
+		due := f.clock().Add(holdNoticeRetryBackoff(1))
+		if e, ok := st.keys[k]; !ok || !e.until.Equal(due) {
+			t.Fatalf("cached key = %+v, %v; want cached only until the backoff's end %v", e, ok, due)
+		}
+		if tick := f.s.sweepWatchHolds(context.Background(), st); tick.KeysSkipped != 1 || holdDelayRowsByPhase(f, anchor)["claimed/1"] != 1 {
+			t.Fatalf("tick inside the backoff = %+v, rows %v; want the key skipped and one claim", tick, holdDelayRowsByPhase(f, anchor))
+		}
+		f.advance(holdNoticeRetryBackoff(1))
+		if tick := f.s.sweepWatchHolds(context.Background(), st); tick.KeysEvaluated != 1 || holdDelayRowsByPhase(f, anchor)["claimed/1"] != 2 {
+			t.Errorf("tick at the backoff's end = %+v, rows %v; want the key re-evaluated and a second claim", tick, holdDelayRowsByPhase(f, anchor))
+		}
+	})
 }

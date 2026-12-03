@@ -24,8 +24,12 @@ package server
 // crossing, the anchor's settle or a claim lease. A run is never settled while
 // its active episode carries until_merged, while ANY supersede on its chain
 // still owes its release (not only the latest set's), or while it owes ANY
-// notice: one never claimed, a claim with no outcome, or a failed outcome
-// under holdNoticeMaxAttempts (holdNoticesOwed). The owed checks read the
+// notice DUE now: one never claimed, a claim with no outcome, or a failed
+// outcome under holdNoticeMaxAttempts past its retry backoff
+// (holdNoticesOwed). A failed notice still INSIDE its backoff keeps the run
+// owed but makes the backoff's end a deadline: the run is cached only until
+// then, so it is re-evaluated when the next attempt is due and never before
+// (#5714 concern 0a59b183). The owed checks read the
 // chain AFTER delivery, so an act committed between delivery's read and the
 // sweep's own read keeps the run unsettled (#5714 da0b0c67). Projected
 // crossings assume every open episode keeps running, so a clear or an expiry
@@ -245,8 +249,8 @@ func (s *Server) sweepWatchHoldRun(ctx context.Context, runID uuid.UUID, now tim
 		warn("dispatch hold sweep: notice delivery failed; retried next tick", err)
 		return false, time.Time{}
 	}
-	if rep.Outstanding > 0 {
-		return false, time.Time{} // an owed notice: never settled, even one in flight elsewhere
+	if rep.Outstanding > 0 && !rep.NextDue.After(now) {
+		return false, time.Time{} // an owed notice due now: never settled
 	}
 	if hook := holdSweepAfterDeliver; hook != nil {
 		hook(ctx, runID)
@@ -274,9 +278,14 @@ func (s *Server) sweepWatchHoldRun(ctx context.Context, runID uuid.UUID, now tim
 		return false, time.Time{}
 	}
 	// An act committed after delivery's read (a clear, a renewal) owes notices
-	// delivery never saw.
-	if holdNoticesOwed(sets, clears, renewals, notices) {
-		return false, time.Time{}
+	// delivery never saw. An owed notice due now (never claimed, in flight
+	// elsewhere, past its backoff) is never settled; one inside a failed
+	// attempt's retry backoff caps the cache at the backoff's end.
+	if owed, due := holdNoticesOwed(sets, clears, renewals, notices, now); owed {
+		if !due.After(now) {
+			return false, time.Time{}
+		}
+		until = holdDelayEarlier(until, due)
 	}
 	// EVERY supersede whose release is missing owes a repair, whichever set
 	// is latest.
