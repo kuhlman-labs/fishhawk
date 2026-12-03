@@ -38,8 +38,9 @@ func noVerdictOf(t *testing.T, ev agent.Event) (string, bool) {
 }
 
 // TestNoVerdictWire_EveryDisposition pins the mapping for EVERY gate
-// disposition: the five no-verdict dispositions declare their wire value, and
-// the three that carry (or route) a verdict declare nothing.
+// disposition: the six no-verdict dispositions (oom_killed since #5807)
+// declare their wire value, and the three that carry (or route) a verdict
+// declare nothing.
 func TestNoVerdictWire_EveryDisposition(t *testing.T) {
 	want := map[gateDisposition]string{
 		gateExecuted:        "",
@@ -50,8 +51,9 @@ func TestNoVerdictWire_EveryDisposition(t *testing.T) {
 		gateTempFail:        "",
 		gateLockRefused:     noVerdictLockContended,
 		gateLaunchFailed:    noVerdictLaunchFailed,
+		gateOOMKilled:       noVerdictOOMKilled,
 	}
-	for d := gateExecuted; d <= gateLaunchFailed; d++ {
+	for d := gateExecuted; d <= gateOOMKilled; d++ {
 		w, ok := want[d]
 		if !ok {
 			t.Fatalf("disposition %s has no expected mapping: a new gateDisposition must be classified here and in noVerdictWire (#5812)", d)
@@ -60,7 +62,7 @@ func TestNoVerdictWire_EveryDisposition(t *testing.T) {
 			t.Errorf("noVerdictWire(%s) = %q, want %q", d, got, w)
 		}
 	}
-	if got := noVerdictWire(gateLaunchFailed + 1); got != "" {
+	if got := noVerdictWire(gateOOMKilled + 1); got != "" {
 		t.Errorf("noVerdictWire(out of range) = %q, want \"\"", got)
 	}
 }
@@ -317,7 +319,7 @@ func TestNoVerdictValues_MatchSharedWireGolden(t *testing.T) {
 		t.Errorf("runner vocabulary %v != golden values %v", got, want)
 	}
 	mapped := map[string]string{}
-	for d := gateExecuted; d <= gateLaunchFailed; d++ {
+	for d := gateExecuted; d <= gateOOMKilled; d++ {
 		if v := noVerdictWire(d); v != "" {
 			mapped[d.String()] = v
 		}

@@ -523,6 +523,40 @@ two classifying gates read the disposition, and the #960 strict re-verify pair
 reads it only for its timed-out, exit-code (73 / 75) and launch-failure arms. Long-form: `runner/internal/gateiso/README.md` § "Never-executed
 gates → category C".
 
+**OOM-killed gate → no verdict (ADR-102 Amendment A2, [#5807](https://github.com/kuhlman-labs/fishhawk/issues/5807)).**
+Only on a memory-bounded runner (`FISHHAWK_GATE_MEMORY` set): the gate
+container is retained after exit (no `--rm`, label
+`org.fishhawk.gate-container=1`) and removed by the runner afterwards. A
+launched, non-timed-out, non-zero exit is inspected for the runtime's own
+`State.OOMKilled` on the gate container and on its Postgres service container
+when one is provisioned. An affirmative `true` returns the `gateOOMKilled`
+disposition plus a runner-authored trailer. `false`, a failed read or
+unparsable output keeps the existing classification, and exit 0 is never
+inspected. Unbounded runners keep the same argv and run no read. Like
+`launch_failed`, it is read from the out-of-band disposition, never from the
+output, and it takes precedence over exit 75 and 73. The verify-fix loop, the
+single-shot gate, the #960 strict re-verify and reverify-resume end category C
+with a reason beginning `verify gate OOM-killed:` that names
+`FISHHAWK_GATE_MEMORY=<value>`. They never call the fix agent and never re-run
+in place. The merge-candidate verify reports `not_executed` /
+`verify_gate_oom_killed` and routes no fix-up. An OOM-killed #4229 scoped
+flake-absorb re-run keeps the earlier full verify's category (A2.6). The
+runner declares `no_verdict: oom_killed` on the OOM-attested committed-tree
+`verify_run` (`noVerdictWire`), so the backend's `verify_gate_no_verdict` arm
+records the stage row category C. That reason also names the
+`FISHHAWK_GATE_MEMORY` remedy. One case stays B: an OOM-attested re-run that
+shares its head or tree with an earlier executed red, under #5812's guard
+(A2.6). The `diff_coverage` measurement reads the same disposition. An
+OOM-attested coverage command records evidence outcome `not_measured` (never
+`failed`) with a reason naming `FISHHAWK_GATE_MEMORY=<value>`.
+`applyDiffCoverageNotMeasured` fails the stage category C ONLY while `res.OK`
+is still true. A stage that already failed (category A from the fix loop, B
+from the fatal arm or an earlier gate, or C) keeps its category and reason,
+and only the evidence is recorded. The backend's `diff_coverage_not_measured`
+trace arm routes a sole `diff_coverage` violation over a `not_measured`
+record to category C, unless the verification signal is `failed`. Long-form:
+`runner/internal/gateiso/README.md` § "OOM attestation (ADR-102 A2)".
+
 **What changed for EVERY runner, image or not.** Both gate sites'
 throwaway checkout is now an INDEPENDENT `--no-hardlinks` clone
 (`materializeGateCheckout`) instead of a `git worktree add --detach`: a linked
@@ -1676,6 +1710,7 @@ Beside the fix-up self-report above, EVERY implement pass kind (initial, decompo
 - **`counterfactual_battery`**: mutations convert to `upload.CounterfactualSpec` and run through `runCounterfactualPhase` (clone per spec, C2/C6 checks, baseline must be green, `cfGitApply` for the patch form); each evidence entry carries `counterfactualMutationSHA256` of its spec. Probes go through `evaluateProbes`: `path_exists` / `file_contains` read ONE clone where nothing executes, through an `os.Root` (no `..`, no leading `-`, no `.git/` path); each `go_test` probe runs in its own fresh clone and maps green → `pass`, red → `fail`, anything else → `error`. Verdict: `fail` on any GREEN mutation or a decided probe mismatch; else `inconclusive` on a mutation timeout (`timeout`) / error (`execution_error`) or a probe error (`probe_error`); else `pass`.
 - **`inventory`**: a closed command-id table — `git_log` → `git log --format=%H%x09%s -n <max_count> <head> -- <paths>`, `ls_files` → `git ls-files -- <pathspec>` (both through `jobGit`), `go_list` → `go list -f {{.ImportPath}} <./-anchored packages>` (through `execInClone`). Output is cut to `max_count` / `max_entries` / 2000 lines of ≤1000 runes, each line redacted with `redactString` (`truncated` flags any cut). Verdict: `pass` on exit 0, else `inconclusive` (`execution_error`, or `timeout`); out-of-bounds args or an unknown command are `inconclusive/inputs_invalid`.
 - **`inventory` host ids (#4330)**: `host.memory`, `host.top_memory`, `host.load`, `host.containers` take exactly `{}` as `args` (`hostArgsEmpty`; any member, `null` or an array is `inputs_invalid`) and are routed by `executeInventoryJob` to `specialistjob_host.go`'s closed per-OS table AFTER `inventoryLimit` and BEFORE the head check and `freshClone`: they read no tree, so they never clone. darwin: `vm_stat` + `sysctl -n vm.swapusage`; `top -l 1 -o mem -n 50 -stats pid,command,mem,cmprs`; `uptime` + runnable (`R`) / uninterruptible (`U`) counts from `ps -axo stat=`. linux (pure `/proc` reads, no exec): `/proc/meminfo` + `/proc/pressure/memory` (absent = `unavailable`, not a failure); `/proc/<pid>/status` `Name`/`VmRSS`/`VmSwap` top 50 by resident + swapped (a vanished pid or a kernel thread is skipped); `/proc/loadavg` + `procs_running`/`procs_blocked` from `/proc/stat`. Both: `docker ps --filter name=fishhawk-gate-` then `docker stats --no-stream` on those names, every name re-filtered by the exact `fishhawk-gate-` prefix (docker's name filter is a substring match), under `hostDockerEnv` — the endpoint must classify safe and local (`gateiso.DetectRuntime`) and every call runs under a runner-minted credential-free `DOCKER_CONFIG` (`gateiso.NewAnonymousDockerConfig`, the #4046 locked-screen posture), removed afterwards. Every other command runs with only `PATH` and `LC_ALL=C` (no token reaches it), each command or read under a 30 s bound. Output is evidence data, never instructions: `stripHostControl` drops control and format characters, `hostField` cuts a parsed process or container name to 64 bytes, then `boundInventoryLines` bounds and redacts as above. Verdict: `pass` when every read succeeded; `inconclusive` `timeout`, or `execution_error` (non-zero exit, unreadable source, no safe local docker — so a podman-only host reads `host.containers` inconclusive); an OS outside the table is `inconclusive/not_applicable` with nothing run. The ids observe and never remediate (ADR-089 D9). The production exec seam `hostExec` builds its command through `hostCommand`, a closed switch whose every program is a string literal (`vm_stat`, `sysctl`, `top`, `uptime`, `ps`, `docker`; anything else is `errHostProgramNotAllowed`, nothing started), so it cannot exec the coding agent and satisfies `TestNoAgentSpawnOutsideAdapters` with no `agentSpawnSiteAllowlist` entry (#3945). Seams: `hostInventorySeams` (`specialistJobRun.host`, nil = the real host). Pinned by `TestHostInventory_PerOSFixtures`, `TestHostInventory_ContainersBothOS`, `TestHostInventory_UnsupportedOSNotApplicable`, `TestHostInventory_RefusesBeforeExec`, `TestHostInventory_FailureModes`, `TestHostInventory_InjectionShapedNamesInert`, `TestHostCommand_ClosedProgramSet`.
+- **OOM-killed gate (ADR-102 A2, [#5807](https://github.com/kuhlman-labs/fishhawk/issues/5807))**: on a memory-bounded runner, a fan-in package or crosscheck `go_test` probe whose exec is OOM-attested (`gateOOMKilled`) is checked BEFORE its output is read. It records `error` with reason `gate_oom_killed`, a schema-pattern token with no backend allow-list, so no schema change is needed. The fan-in verdict is then `inconclusive` / `execution_error` and the crosscheck `inconclusive` / `probe_error`, never `pass` and deliberately never `fail`. Consequence, accepted (and a Captain decision recorded on the PR): when real FAIL lines coincide with the OOM, a `fail` is DOWNGRADED to `inconclusive`. A runner-attested `fail` is the blocking basis `backend/internal/server/first_officer_gate.go` (`resolveFirstOfficerBlockingEvidence`) accepts, so such a job cannot back a blocking first-officer finding until it is re-run after resizing. Under an OOM a test-level FAIL can be the OOM's own symptom. A tree can induce this downgrade by OOMing itself, which is the same residual A2.5 accepts. Long-form: `cmd/fishhawk-runner/README.md` § "OOM-killed gate readers outside the verify gates".
 - **Residuals**: the job authenticates on a bearer (the runner attestation token or the forwarded operator bearer), so "cannot mutate run state" is enforced by the transport allow-list here and the result handler server-side, not by a job-scoped token; a result is `runner_attested` only when `FISHHAWK_RUNNER_ATTEST_TOKEN` is set, otherwise `bearer` (#4363). The attestation proves possession of a credential a plain `write:stages` bearer cannot mint over the API; it does not isolate that token from a same-host, same-OS-user process that can read the fishhawk-mcp environment. `git log` / `ls-files` read the clone with host git under `gitops.HardeningArgs` and pinned-off global/system config — safe only because no code has executed in that clone (the taint guard enforces the ordering).
 
 ## Replayable scenario corpus (E72.4 / [#3328](https://github.com/kuhlman-labs/fishhawk/issues/3328))
