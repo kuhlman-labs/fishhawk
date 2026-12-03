@@ -89,7 +89,9 @@ var humanOnlyActions = []humanOnlyAction{serverCheckClearAction, watchSeatAttach
 // delegated refusal, so it carries no sites. Exclusion (v) carries the
 // repository all stop's credential ladder (server.allStopVerbGuard), which
 // the operator ruled at #5710's plan gate falls under it: ADR-151 D5 states
-// the credential rule for engage and release.
+// the credential rule for engage and release. It also carries the watch-hold
+// clear and renew authority (server.dispatchHoldClearAuthority): ADR-151
+// D2(a) states its credential rule.
 var humanOnlyExclusions = []humanOnlyExclusion{
 	{
 		Clause: "(i)",
@@ -117,8 +119,8 @@ var humanOnlyExclusions = []humanOnlyExclusion{
 	},
 	{
 		Clause: "(v)",
-		Reason: "actions whose own decided record states a credential kind or a channel (ADR-126 D5 security dispositions, ADR-139 human acts, ADR-151 D5 repository all stop engage and release)",
-		Sites:  []string{"server.allStopVerbGuard"},
+		Reason: "actions whose own decided record states a credential kind or a channel (ADR-126 D5 security dispositions, ADR-139 human acts, ADR-151 D2(a) watch-hold clear and renew authority, ADR-151 D5 repository all stop engage and release)",
+		Sites:  []string{"server.dispatchHoldClearAuthority", "server.allStopVerbGuard"},
 	},
 	{
 		Clause: "(vi)",

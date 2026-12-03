@@ -517,6 +517,25 @@ import "sort"
 // registration under ADR-106's existing audit-category mechanism, not ADR-106
 // registry option B; all three take the mandatory run-bound flag when #4599 /
 // E89 #4537 lands.
+// #5714 (E116.5, ADR-151 D2(a), watch-set holds; vocabulary in
+// server/run_dispatch_hold_watch.go) adds keys and four kinds. A set row now
+// carries a setter ({kind watch|operator|human, subject, seat_id,
+// seat_generation, delay_threshold_minutes, campaign_id, delay_key}; a row
+// with none reads as operator), expires_at, evidence_paths and
+// supersedes_watch_set_sequence; a cleared row carries release
+// (manual|expired|until_merged_satisfied|superseded), cleared_setter_kind,
+// superseded_by_set_sequence and authority {kind, basis, unverified}. The four
+// added kinds are INTERNAL (no Notifier method, no activityCategories entry):
+// run_dispatch_hold_renewed (an expiry replaced with a fresh reason; WITHHELD
+// from run-bound readers, it carries expires_at), run_dispatch_hold_notice
+// (claim / outcome of a mandatory notice; WITHHELD),
+// run_dispatch_hold_delay_escalated (claim / outcome of one escalation per
+// (delay_key, multiple) on the key's anchor run; WITHHELD, it names other
+// runs) and
+// run_dispatch_hold_clear_refused (one refused clear, renew or supersede per
+// (set_sequence, actor, code); run-bound READABLE: same-run sequences, the
+// actor and a closed code only). These are interim ADR-106 registrations that
+// take the mandatory run-bound flag with #4599.
 // #5497 added the two stall-watch pages, stage-scoped system rows
 // (actor subject system:stall-watch) that server/stall_watch.go appends when a
 // failed stage (stage_failed_awaiting_operator) or a dispatchable decomposition
@@ -920,8 +939,12 @@ var KnownCategories = map[string]struct{}{
 	"run_branches_swept":                      {},
 	"run_budget_exceeded":                     {},
 	"run_completed":                           {},
-	"run_dispatch_hold_cleared":               {}, // E110.50 / #5486: the operator (or system:dispatch-hold on an until_merged release, #4762) ended the run's dispatch-hold episode named by clears_set_sequence (server/run_dispatch_hold.go) — INTERNAL, no target ids, run-bound-readable (interim ADR-106)
-	"run_dispatch_hold_set":                   {}, // E110.50 / #5486: the operator held new host dispatches of the run and its descendants, optionally until named runs or PRs merge (#4762; server/run_dispatch_hold.go) — INTERNAL, WITHHELD from run-bound readers as a whole category (interim ADR-106)
+	"run_dispatch_hold_clear_refused":         {}, // #5714 (ADR-151 D2(a)): one refused clear, renew or supersede of a watch-protected hold episode per (set_sequence, actor, code) (server/run_dispatch_hold_watch.go) — INTERNAL, same-run sequences and a closed code only, run-bound-readable (interim ADR-106)
+	"run_dispatch_hold_cleared":               {}, // E110.50 / #5486: the operator (or system:dispatch-hold on an until_merged, expired or superseded release, #4762 / #5714) ended the run's dispatch-hold episode named by clears_set_sequence; #5714 adds release, cleared_setter_kind, superseded_by_set_sequence and authority (server/run_dispatch_hold.go) — INTERNAL, no target ids, run-bound-readable (interim ADR-106)
+	"run_dispatch_hold_delay_escalated":       {}, // #5714 (ADR-151 D2(a)): the claim / outcome rows of one bounded-delay escalation per (delay_key, multiple), on the key's anchor run (server/run_dispatch_hold_watch.go) — INTERNAL, WITHHELD from run-bound readers (names other runs; interim ADR-106)
+	"run_dispatch_hold_notice":                {}, // #5714 (ADR-151 D2(a)): the claim / outcome rows of one mandatory hold notice per (act_sequence, recipient) (server/run_dispatch_hold_watch.go) — INTERNAL, WITHHELD from run-bound readers (interim ADR-106)
+	"run_dispatch_hold_renewed":               {}, // #5714 (ADR-151 D2(a)): replaced an active hold episode's expiry with a fresh reason (server/run_dispatch_hold_watch.go) — INTERNAL, WITHHELD from run-bound readers (carries expires_at; interim ADR-106)
+	"run_dispatch_hold_set":                   {}, // E110.50 / #5486: the operator (or, since #5714, a watch seat) held new host dispatches of the run and its descendants, optionally until named runs or PRs merge (#4762) or until an expiry; #5714 adds setter, expires_at, evidence_paths and supersedes_watch_set_sequence (server/run_dispatch_hold.go) — INTERNAL, WITHHELD from run-bound readers as a whole category (interim ADR-106)
 	"run_dispatched":                          {},
 	"run_merge_ci_observed":                   {}, // E82.2 / #3779: merge-commit CI conclusion fixed at maturity
 	"run_merge_reverted":                      {}, // E82.2 / #3779: a forge-confirmed revert of the run's merge
