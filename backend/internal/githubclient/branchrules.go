@@ -2,10 +2,11 @@ package githubclient
 
 // branchrules.go is the base up-to-date requirement read (ADR-150 D1, #5645):
 // what a base branch requires before a pull request may merge into it, read
-// from classic branch protection AND the branch's active rules. The merge
-// train's effective-depth resolver clamps a base to depth 1 when either source
-// requires the head to be up to date with the base, or when a merge-queue rule
-// applies. README.md § "Base up-to-date requirement read" is the contract.
+// from classic branch protection, the branch's active rules AND GitHub's
+// merge-queue read (#5765). The merge train's effective-depth resolver clamps a
+// base to depth 1 when either protection source requires the head to be up to
+// date with the base, or when a merge queue applies. README.md § "Base
+// up-to-date requirement read" is the contract.
 
 import (
 	"context"
@@ -139,7 +140,10 @@ type UpToDateRequirement struct {
 	// RulesetStrict is set when any active required_status_checks rule has
 	// strict_required_status_checks_policy.
 	RulesetStrict bool
-	// MergeQueueRule is set when an active merge_queue rule applies.
+	// MergeQueueRule is set when an active merge_queue rule applies OR GitHub
+	// reports a merge queue for the branch (GraphQL Repository.mergeQueue),
+	// which covers a queue required only through classic branch protection
+	// (#5765).
 	MergeQueueRule bool
 }
 
@@ -149,12 +153,15 @@ func (r UpToDateRequirement) Required() bool {
 	return r.ClassicStrict || r.RulesetStrict || r.MergeQueueRule
 }
 
-// ReadBaseUpToDateRequirement reads branch's up-to-date requirement from both
-// sources. A classic-protection 404 means the branch is not classically
-// protected (ClassicStrict false, no error); every other classic failure is
-// returned. The rules listing is then always read, and every failure of it is
-// returned. A caller must treat any error as "requirement unreadable", never as
-// "not required".
+// ReadBaseUpToDateRequirement reads branch's up-to-date requirement from three
+// sources, sequentially and fail-fast: classic protection, the rules listing,
+// then GetBranchMergeQueue. A classic-protection 404 means the branch is not
+// classically protected (ClassicStrict false, no error); every other classic
+// failure is returned. The rules listing is then always read, and every failure
+// of it is returned. The merge-queue read is then always made (even when a
+// merge_queue rule already applied), and every failure of it is returned. A
+// caller must treat any error as "requirement unreadable", never as "not
+// required".
 func (c *Client) ReadBaseUpToDateRequirement(ctx context.Context, scope forge.CredentialScope, repo RepoRef, branch string) (UpToDateRequirement, error) {
 	var out UpToDateRequirement
 	classic, classicErr := c.GetBranchProtection(ctx, scope, repo, branch)
@@ -180,5 +187,85 @@ func (c *Client) ReadBaseUpToDateRequirement(ctx context.Context, scope forge.Cr
 			out.MergeQueueRule = true
 		}
 	}
+
+	queued, queueErr := c.GetBranchMergeQueue(ctx, scope, repo, branch)
+	if queueErr != nil {
+		return UpToDateRequirement{}, queueErr
+	}
+	if queued {
+		out.MergeQueueRule = true
+	}
 	return out, nil
+}
+
+// branchMergeQueueQuery reads the merge queue GitHub reports for one branch
+// (GraphQL Repository.mergeQueue).
+const branchMergeQueueQuery = `query($owner: String!, $name: String!, $branch: String!) {
+  repository(owner: $owner, name: $name) {
+    mergeQueue(branch: $branch) { id }
+  }
+}`
+
+// GetBranchMergeQueue reports whether GitHub has a merge queue for branch, with
+// ONE GraphQL query on the run's installation token:
+//
+//	repository(owner, name) { mergeQueue(branch: $branch) { id } }
+//
+// Repository.mergeQueue is "the merge queue for a specified branch"
+// (https://docs.github.com/en/graphql/reference/objects#repository): it reports
+// the branch's queue whatever configured it, a ruleset merge_queue rule OR
+// classic branch protection's "Require merge queue". The REST rules listing
+// (https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch) lists
+// ruleset rules only, so it misses the classic case (#5765).
+//
+// A JSON null mergeQueue is (false, nil); a JSON object is (true, nil). Every
+// other outcome is an error, never "no queue": a zero scope, missing
+// TokenProvider, blank owner/name or blank branch is refused before any
+// request; a transport error, a non-2xx (classifyStatus), a GraphQL `errors`
+// envelope (ErrValidation, e.g. a GHES without the field), a null repository
+// (ErrNotFound), a mergeQueue key absent from the repository object, or a
+// mergeQueue that is not an object fails closed.
+func (c *Client) GetBranchMergeQueue(ctx context.Context, scope forge.CredentialScope, repo RepoRef, branch string) (bool, error) {
+	installationID, err := installationIDForScope(scope)
+	if err != nil {
+		return false, err
+	}
+	if c.Tokens == nil {
+		return false, errors.New("githubclient: client missing TokenProvider")
+	}
+	if repo.Owner == "" || repo.Name == "" {
+		return false, errors.New("githubclient: repo owner and name required")
+	}
+	if branch == "" {
+		return false, errors.New("githubclient: branch is required")
+	}
+	// A protection read must use the installation credential: ProjectsTokenRequested then reads false.
+	ctx = context.WithValue(ctx, projectsTokenKey{}, false)
+	var data struct {
+		Repository *struct {
+			MergeQueue json.RawMessage `json:"mergeQueue"`
+		} `json:"repository"`
+	}
+	if err := c.doGraphQL(ctx, installationID, branchMergeQueueQuery, map[string]any{
+		"owner":  repo.Owner,
+		"name":   repo.Name,
+		"branch": branch,
+	}, &data); err != nil {
+		return false, fmt.Errorf("githubclient: get branch merge queue: %w", err)
+	}
+	if data.Repository == nil {
+		return false, fmt.Errorf("%w: get branch merge queue: repository %s/%s not visible", ErrNotFound, repo.Owner, repo.Name)
+	}
+	raw := data.Repository.MergeQueue
+	if len(raw) == 0 {
+		return false, fmt.Errorf("githubclient: get branch merge queue: repository %s/%s: mergeQueue absent from the response", repo.Owner, repo.Name)
+	}
+	if string(raw) == "null" {
+		return false, nil
+	}
+	var queue map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &queue); err != nil {
+		return false, fmt.Errorf("githubclient: get branch merge queue: repository %s/%s: decode mergeQueue: %w", repo.Owner, repo.Name, err)
+	}
+	return true, nil
 }
