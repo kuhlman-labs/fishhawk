@@ -1,0 +1,133 @@
+# captainrequest
+
+The chain-authoritative store for [ADR-159](../../../docs/adr/159-captain-requests.md) captain requests: typed asks (a `decision` or an `action`) addressed to a repository's captain, each with a server-assigned ID, a state, typed blockers, retirement predicates and one reply. Epic E119; this package is #5933.
+
+## Boundary
+
+- **In this package:** the record and its validation (D1); the audit-chain categories, the derived `captain_requests` projection and its rebuild (D1 storage); and the Desk. The Desk raises with ID allocation, collapse, topic, cap and supersession (D1, D2's cap, D4), and runs the terminal transitions: answer, withdraw, dismiss and the `Retire` primitive (D3, D4).
+- **Not in this package:** routes and authorization (#5934), the retirement evaluator and sweep (#5935), and the renderer and the `CAPTAIN REQUEST` envelope (#5936). No production caller exists until #5934.
+- **No authority.** An answer is an instruction to the raiser within the raiser's existing authority (ADR-159 D3). The schema declares no authority vocabulary, and `schema_test.go` walks it.
+- **No authorization in the store.** The store performs NO authorization for `Answer`, `Dismiss` or `Retire`. Callers (#5934) must refuse agent, run-bound, seat and dispatcher subjects, and must derive `NotSittingCaptain`, `Confirmed` and `CredentialKind` server-side. `Withdraw`'s raiser check is the only identity check inside the package.
+
+## Files
+
+| File | Holds |
+|---|---|
+| `captainrequest.go` | kinds, IDs, states, the body types, sentinels and wire codes, `Limits` and `DefaultLimits` |
+| `validate.go` | `ParseRaise`, `ValidateRaise`, `ValidateAnswer`, `ValidateClose` and the text rules |
+| [`docs/store.md`](docs/store.md) | chain categories, payloads, the projection, rebuild and the migration path |
+| [`docs/terminal.md`](docs/terminal.md) | the terminal transitions, the request lock, `Retire`'s `Recheck` contract |
+| [`docs/raise.md`](docs/raise.md) | the raise order, the lock order, collapse, topic, cap and supersession |
+
+The canonical raise schema is [`docs/spec/captain-request-v1.schema.json`](../../../docs/spec/captain-request-v1.schema.json), with its field reference in [`captain-request-v1.md`](../../../docs/spec/captain-request-v1.md). It has no embedded mirror. `ParseRaise` is the runtime enforcement, and `schema_test.go` reads the canonical file to pin closure, the absence of authority vocabulary, field and enum parity with the Go types, and the default bounds.
+
+## The record
+
+- **Kinds:** `decision` (ID `D<n>`) and `action` (ID `A<n>`). One counter per account and kind; an ID is never reused. `ParseID` takes the letter in either case and a positive number with no leading zero and at most 18 digits. An ID is always displayed with its kind word and its repository; `QualifiedRef` gives `owner/name D7`.
+- **States:** `open` moves to exactly one terminal state: `answered` (decision), `done` or `declined` (action), `withdrawn`, `dismissed`, or `retired`. A terminal request never reopens.
+- **Options** are keyed `A`, `B`, … by the server in body order (`KeyedOptions`). A body-supplied key is an unknown member.
+
+## Parsing a raise
+
+`ParseRaise` runs in this order, and each refusal is final:
+
+1. The raw body must be valid UTF-8 (`ErrInvalid`). Decoding would otherwise turn an invalid byte into U+FFFD, which no text rule refuses.
+2. A token walk refuses a repeated member name at any depth (`ErrDuplicateMember`, inside `ErrInvalid`).
+3. The root must be one JSON object, with nothing after it. A root `id` member is `ErrIDNotSettable`.
+4. A `null` or `""` member anywhere is `ErrInvalid`, because the typed decode would read it as absent.
+5. A member the kind forbids is refused by presence: a decision names no `step` or `command`, and an action names no `question` or `options`.
+6. A strict decode refuses unknown members at every level.
+7. `ValidateRaise` applies the field rules. Request references and `supersedes` come back in canonical form (`d7` becomes `D7`).
+
+`ValidateRaise` is pure. The raise resolves references in the request's account and repository, refuses store-owned predicates that already hold, and checks the `expires_at` horizon (`Limits.ExpiresWithinHorizon`) in its transaction.
+
+### Text rules (ADR-159 D1)
+
+Every raiser-supplied single-line field refuses invalid UTF-8, line breaks (`\n`, `\r`, U+0085, U+2028, U+2029), every other Unicode `Cc` control character (tab included), the backtick, every Unicode `Cf` format character (the bidirectional controls and zero-width characters among them), and the reserved glyphs U+2691 and U+25B6. The single-line fields are `question`, `step`, option labels, `command`, `topic`, `seat_label` and every reference. `detail` may contain `\n` and nothing else from that list. The same rules apply to answer `other` text, answer reasons and close notes. A `FieldError` names the field and the rule, and never echoes the value.
+
+**Residual:** invisible characters outside `Cc` and `Cf`, such as U+3164 or the variation selectors in `Mn`, are not refused. They are not a D1 class.
+
+### Seat label (ADR-159 D1)
+
+After trimming, a label is refused when it contains any `crewmessage.AllRoles` name, `captain` or `system`. Containment is checked case-folded, with `strings.EqualFold` over rune windows, so mixed case and substrings are refused. Containment is literal, because ADR-159 D6's golden example admits `C10 first officer`. Two residuals are accepted, since the label is displayed as self-declared and confers nothing:
+
+- **Spelling:** `first officer` and `First-Officer` pass, while `first_officer` is refused. The role name is `first_officer`.
+- **Homoglyphs:** a Cyrillic `а`, or U+0130, defeats the comparison. Simple case folding is not confusable detection.
+
+### Replies and closes (ADR-159 D3, D4)
+
+`ValidateAnswer(kind, optionCount, in)` returns the normalized answer: an option key upper-cased, or a word lower-cased.
+
+- **Decision:** an option key, or `other` with text, plus an optional reason.
+- **Action:** `done` with an optional reason, or `declined` with a required reason.
+
+`AnswerInput.State` gives the terminal state. `ValidateClose(reason, note)` takes a reason from `moot`, `duplicate`, `answered_elsewhere` and `misaddressed`, and a required note. ADR-159 says "a short note"; this package reads that as required. No answer or close body parser ships here: the routes in #5934 own the wire forms and must check raw UTF-8 first, as `ParseRaise` does.
+
+## Errors
+
+| Sentinel | Code (`Code(err)`) |
+|---|---|
+| `ErrInvalid` (`*FieldError{Field, Rule}`) | `captain_request_invalid` |
+| `ErrIDNotSettable` | `captain_request_id_not_settable` |
+| `ErrNotFound` | `captain_request_not_found` |
+| `ErrClosed` | `captain_request_closed` |
+| `ErrCapReached` | `captain_request_cap_reached` |
+| `ErrTopicOpen` | `captain_request_topic_open` |
+| `ErrNotRaiser` | `captain_request_not_raiser` |
+| `ErrPredicateMet` | `captain_request_predicate_met` |
+| `ErrReferenceNotFound` | `captain_request_reference_not_found` |
+| `ErrDuplicateID` (rebuild only) | `captain_request_duplicate_id` |
+
+`ErrNotFound` covers both an unknown ID and an ID whose repository differs from the qualifier, with the same refusal for each (ADR-159 D5).
+
+## Defaults
+
+ADR-159 delegates these numbers to this README. D1 says "the bounds are defaults documented in the owning package's README", and Consequences, Defaults lists what that covers. The values are implementation choices, not ADR text. `DefaultLimits` returns them, `TestDefaultLimits` pins them, and `TestSchema_BoundsMatchDefaultLimits` keeps the schema's bounds equal to them. Lengths are in runes (Unicode code points).
+
+| Limit | Default | ADR-159 clause |
+|---|---|---|
+| `LineMax`: `question`, `step`, `command` | 500 runes | D1 Fields: one line; Consequences, Defaults: field bounds |
+| `OptionLabelMax` | 200 runes | D1 Fields, options: one-line label |
+| options count | 2 to `OptionsMax` = 6 | D1 Fields: at least 2, up to the README bound; Consequences, Defaults: option count |
+| `DetailMax`, `DetailLinesMax` | 4000 runes, 60 lines | D1 Fields, detail; Consequences, Defaults: field bounds |
+| `TopicMax` | 64 runes | D1 Fields: a short raiser key |
+| `SeatLabelMax` | 40 runes | D1 Fields: a short self-declared name |
+| `ReasonMax`: answer reason, `other` text, close note | 500 runes | D3 form; D4 "a short note" |
+| `BlocksMax` | 16 | D1 Fields, blocks; Consequences, Defaults: field bounds |
+| `RetireWhenMax` | 8 | D1 Fields, retire_when; Consequences, Defaults: field bounds |
+| repository | 3–255 bytes | crew-message-v1's `anchor.repository` grammar (fixed, not a `Limits` field) |
+| `Cap`: open requests per subject per repository | 10 | D2 Bound; Consequences, Defaults: per-subject cap |
+| `StaleAge` | 7 days | D4 "7 days to start"; Consequences, Defaults: stale age |
+| `ExpiresHorizon` | 30 days | D4 `expires_at` bounded horizon; Consequences, Defaults |
+| `LedgerWindow`: recently closed IDs in the Open ledger | 5 | D6 ledger; Consequences, Defaults: ledger window |
+| `WaitMax`: long-poll `wait` bound | 60 s | D3 delivery, D5 read; Consequences, Defaults: wait bound |
+| `SweepInterval` | 5 min | D4 bounded periodic sweep; Consequences, Defaults: sweep interval |
+| `RecheckTimeout`: the deadline on a `Retire` `Recheck` | 5 s | D4 "re-reads the predicate's source under the request lock"; an expiry retires nothing |
+
+`StaleAge`, `LedgerWindow`, `WaitMax` and `SweepInterval` are consumed by #5934 to #5936; they are documented here so one place owns every number.
+
+## Controls
+
+Each control below has a pure test, and each was mutated, observed red and restored. The PR's counterfactual record lists the runs. The store, Desk and raise controls are in the `docs/` files above.
+
+| Control | Test | Mutation that turns it red |
+|---|---|---|
+| raw UTF-8 check | `TestParseRaise_RefusesMalformedUTF8Bytes` | drop `utf8.Valid` in `ParseRaise` |
+| root `id` probe | `TestParseRaise_RefusesBodyNamingID` | the probe never fires (the strict decode then returns plain `ErrInvalid`) |
+| duplicate-member walk | `TestParseRaise_RefusesDuplicateMembers` | ignore a repeated name |
+| walk depth bound | `TestParseRaise_RefusesTooDeepDocument` | drop the depth check |
+| null and empty members | `TestParseRaise_RefusesNullAndEmptyMembers` | `recordEmpty` records nothing |
+| one root object, nothing after it | `TestParseRaise_RefusesTrailingData`, `TestParseRaise_RefusesNonObjectAndMalformed` | decode the root with a streaming decoder; drop the nil-root check |
+| unknown members | `TestParseRaise_RefusesUnknownField` | drop `DisallowUnknownFields` |
+| cross-kind (value and presence) | `TestParseRaise_CrossKindFields` | delete the `ValidateRaise` branches; empty `checkKindPresence` |
+| each text class | `TestValidateText_RefusesEachClass` | delete one `checkText` branch, or the `checkText` call on a reference |
+| detail admits LF | `TestValidateText_DetailAllowsNewline` | refuse LF in detail |
+| every bound | `TestParseRaise_BoundsAtLimitAndOneOver` | `>` to `>=`, a rune count to `len`, or delete the check |
+| exactly one recommended | `TestParseRaise_RecommendedExactlyOne` | delete the count check |
+| seat_label reserved words | `TestValidateSeatLabel_RefusesReservedWords` | compare without folding; skip `AllRoles` |
+| reference grammar | `TestParseRaise_ReferenceGrammar`, `TestParseID` | make any one branch permissive |
+| canonical IDs | `TestParseRaise_CanonicalizesRequestRefs` | skip `canonicalize` |
+| answer forms | `TestValidateAnswer_Forms` | relax other-text, declined-reason, the option-count bound, or a not-allowed text |
+| close reason and note | `TestValidateClose_ReasonSetAndNote` | accept any reason; make the note optional |
+| `expires_at` horizon | `TestLimits_ExpiresWithinHorizon` | return true |
+| schema closed, no authority vocabulary, parity, bounds, enums | `TestSchema_*` | open one object; add an `approval` property; add a Go field; drift a bound or an enum |
