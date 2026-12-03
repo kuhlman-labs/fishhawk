@@ -730,3 +730,33 @@ func TestBaseOwnBaseOwnedError(t *testing.T) {
 		t.Fatalf("BaseOwnedError = %q", err)
 	}
 }
+
+// TestOwnership_WindowInEffectOwnsBase: an operator merge window IN EFFECT
+// owns the base against every run (ADR-156 D5) after the own-claim leg; a
+// waiting window owns nothing.
+func TestOwnership_WindowInEffectOwnsBase(t *testing.T) {
+	id := uuid.New()
+	if !(OwnershipSnapshot{MergeWindowInEffect: &id}).Owned() {
+		t.Fatal("Owned() with an in-effect window = false, want true")
+	}
+	if (OwnershipSnapshot{MergeWindowInEffect: &id, OwnClaim: &DispatchClaim{}}).Owned() {
+		t.Fatal("Owned() with the run's own claim = true, want false (the claim answers first)")
+	}
+	f := newFixture(t)
+	runID := f.run()
+	w := f.openWindow(mainBase(), 1)
+	if snap := f.baseOwnSnapshot(runID, "main"); snap.MergeWindowInEffect != nil || snap.Owned() {
+		t.Fatalf("snapshot under a waiting window = %+v, want not owned", snap)
+	}
+	f.exec(`UPDATE merge_windows SET effective_at = clock_timestamp() WHERE id = $1`, w.ID)
+	snap := f.baseOwnSnapshot(runID, "main")
+	if snap.MergeWindowInEffect == nil || *snap.MergeWindowInEffect != w.ID || !snap.Owned() {
+		t.Fatalf("snapshot under an in-effect window = %+v, want owned by %s", snap, w.ID)
+	}
+	if !strings.Contains((&BaseOwnedError{Snapshot: snap}).Error(), w.ID.String()) {
+		t.Fatal("BaseOwnedError does not name the in-effect window")
+	}
+	if other := f.baseOwnSnapshot(runID, "release"); other.MergeWindowInEffect != nil {
+		t.Fatalf("snapshot on another base = %+v, want no window", other)
+	}
+}

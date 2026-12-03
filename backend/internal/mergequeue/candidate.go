@@ -121,8 +121,12 @@ type Candidate struct {
 	InvalidationCause      InvalidationCause
 	InvalidatedAt          *time.Time
 	TestMergeWaitStartedAt *time.Time
-	CreatedAt              time.Time
-	UpdatedAt              time.Time
+	// PassStartedAt is when the candidate's verify pass started
+	// (StartCandidatePass, 0127); nil before, and after
+	// ReturnCandidateToPrePass. ADR-156 D4 blocker (a) reads it.
+	PassStartedAt *time.Time
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
 }
 
 // Ref is the candidate's fenced-commit reference at its current epoch.
@@ -276,7 +280,7 @@ const candidateCols = `c.id, c.train_id, c.entry_id, c.run_id, COALESCE(c.accoun
   c.position, c.train_revision, c.admission_epoch, c.predecessor_candidate_id, c.predecessor_sha,
   c.predecessor_tree_sha, c.head_sha, COALESCE(c.candidate_sha, ''), COALESCE(c.candidate_tree_sha, ''),
   c.verify_config, c.state, c.verdict_reused, COALESCE(c.invalidation_cause, ''), c.invalidated_at,
-  c.test_merge_wait_started_at, c.created_at, c.updated_at`
+  c.test_merge_wait_started_at, c.pass_started_at, c.created_at, c.updated_at`
 
 const candidateFrom = `
 FROM merge_queue_candidates c
@@ -290,7 +294,7 @@ func scanCandidate(row pgx.Row) (Candidate, error) {
 		&c.Position, &c.TrainRevision, &c.AdmissionEpoch, &pred, &c.PredecessorSHA,
 		&c.PredecessorTreeSHA, &c.HeadSHA, &c.CandidateSHA, &c.CandidateTreeSHA,
 		&c.VerifyConfig, &state, &c.VerdictReused, &cause, &c.InvalidatedAt,
-		&c.TestMergeWaitStartedAt, &c.CreatedAt, &c.UpdatedAt); err != nil {
+		&c.TestMergeWaitStartedAt, &c.PassStartedAt, &c.CreatedAt, &c.UpdatedAt); err != nil {
 		return Candidate{}, err
 	}
 	if pred != nil {
@@ -384,6 +388,14 @@ func (s *PostgresStore) CreateCandidate(ctx context.Context, req CreateCandidate
 		if t.Stopped { // CreateCandidate stopped-train refusal
 			return fmt.Errorf("%w: %s %s stopped (%s)", ErrTrainStopped, base.Repo, base.BaseRef, t.StopReason)
 		}
+		win, err := MergeWindowStandsTx(ctx, tx, base)
+		if err != nil {
+			return err
+		}
+		stands := win != nil
+		if stands { // ADR-156 D3 candidate creation barrier
+			return &MergeWindowBarrierError{Window: *win}
+		}
 		if t.Revision != req.TrainRevision { // CreateCandidate train-revision CAS
 			return fmt.Errorf("%w: train revision is %d, the request was made at %d", ErrStaleCandidate, t.Revision, req.TrainRevision)
 		}
@@ -465,19 +477,116 @@ func checkPredecessorTx(ctx context.Context, tx pgx.Tx, prev TrainSlot, req Crea
 	return nil
 }
 
-// MarkBuilt records Cₖ and its tree, fenced: building to verifying.
+// MarkBuilt records Cₖ and its tree, fenced: building to verifying. A build
+// result that commits while an operator merge window stands on the base (a
+// late result, ADR-156 D3) is not recorded: the candidate and every one
+// behind it are invalidated with CauseOperatorWindow, that invalidation
+// COMMITS, and MarkBuilt then answers *MergeWindowBarrierError with the
+// invalidated candidate.
 func (s *PostgresStore) MarkBuilt(ctx context.Context, ref CandidateRef, candidateSHA, treeSHA string) (Candidate, error) {
 	if candidateSHA == "" || treeSHA == "" {
 		return Candidate{}, fmt.Errorf("%w: candidate sha and tree sha are required", ErrInvalidRequest)
 	}
 	var out Candidate
+	var barrier *MergeWindowBarrierError
 	err := s.withCandidate(ctx, ref, func(tx pgx.Tx, c Candidate, e Entry) error {
 		if err := fenceCandidate(c, e, ref, CandidateBuilding); err != nil {
+			return err
+		}
+		win, err := MergeWindowStandsTx(ctx, tx, c.Base)
+		if err != nil {
+			return err
+		}
+		stands := win != nil
+		if stands { // ADR-156 D3 late candidate result
+			var steps trainSteps
+			// No order changes: rule (b) on the candidate's own entry selects
+			// it and every candidate behind it.
+			if err := trainStep(ctx, tx, &steps, c.Base, e.ID, CauseOperatorWindow, func(trainSnapshot) (bool, error) {
+				return true, nil
+			}); err != nil {
+				return err
+			}
+			if err := s.recordInvalidations(ctx, tx, &steps); err != nil {
+				return err
+			}
+			barrier = &MergeWindowBarrierError{Window: *win}
+			out, err = getCandidateTx(ctx, tx, c.ID)
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE merge_queue_candidates
 SET state = 'verifying', candidate_sha = $2, candidate_tree_sha = $3 WHERE id = $1`, c.ID, candidateSHA, treeSHA); err != nil {
 			return fmt.Errorf("mergequeue: mark candidate built: %w", err)
+		}
+		out, err = getCandidateTx(ctx, tx, c.ID)
+		return err
+	})
+	if err != nil {
+		return Candidate{}, err
+	}
+	if barrier != nil {
+		return out, barrier
+	}
+	return out, nil
+}
+
+// StartCandidatePassRequest starts the verify pass of one live candidate.
+type StartCandidatePassRequest struct {
+	CandidateID uuid.UUID
+	Record      PassRecordFunc
+}
+
+// StartCandidatePass is the ATOMIC candidate-path pass start (ADR-156 W2),
+// StartEntryPass's shape: ONE transaction under the base lock that refuses a
+// candidate not in state verifying (ErrStaleCandidate) and a standing window
+// (*MergeWindowBarrierError), both writing nothing with Record not called;
+// then calls Record; then stamps pass_started_at (kept when already set);
+// then commits. A Record error rolls back both.
+func (s *PostgresStore) StartCandidatePass(ctx context.Context, req StartCandidatePassRequest) (Candidate, error) {
+	if req.Record == nil {
+		return Candidate{}, fmt.Errorf("%w: a Record callback is required", ErrInvalidRequest)
+	}
+	var out Candidate
+	err := s.withCandidate(ctx, CandidateRef{ID: req.CandidateID}, func(tx pgx.Tx, c Candidate, _ Entry) error {
+		if c.State != CandidateVerifying { // StartCandidatePass verifying-state refusal
+			return fmt.Errorf("%w: candidate %s is %s, want %s", ErrStaleCandidate, c.ID, c.State, CandidateVerifying)
+		}
+		win, err := MergeWindowStandsTx(ctx, tx, c.Base)
+		if err != nil {
+			return err
+		}
+		if win != nil { // ADR-156 D3 candidate pass-start barrier
+			return &MergeWindowBarrierError{Window: *win}
+		}
+		if err := req.Record(ctx, tx); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE merge_queue_candidates SET pass_started_at = COALESCE(pass_started_at, clock_timestamp())
+WHERE id = $1`, c.ID); err != nil {
+			return fmt.Errorf("mergequeue: stamp candidate pass start: %w", err)
+		}
+		out, err = getCandidateTx(ctx, tx, c.ID)
+		return err
+	})
+	if err != nil {
+		return Candidate{}, err
+	}
+	return out, nil
+}
+
+// ReturnCandidateToPrePass clears a candidate's pass_started_at under its
+// base lock after a pass start the slot grant refused under a window (ADR-156
+// W1). It never invalidates and never changes the candidate's state; an
+// unstarted candidate writes nothing.
+func (s *PostgresStore) ReturnCandidateToPrePass(ctx context.Context, candidateID uuid.UUID) (Candidate, error) {
+	var out Candidate
+	err := s.withCandidate(ctx, CandidateRef{ID: candidateID}, func(tx pgx.Tx, c Candidate, _ Entry) error {
+		if c.PassStartedAt == nil {
+			out = c
+			return nil
+		}
+		if _, err := tx.Exec(ctx, `UPDATE merge_queue_candidates SET pass_started_at = NULL WHERE id = $1`, c.ID); err != nil {
+			return fmt.Errorf("mergequeue: clear candidate pass start: %w", err)
 		}
 		var err error
 		out, err = getCandidateTx(ctx, tx, c.ID)
