@@ -1008,6 +1008,9 @@
       "status": "accepted",
       "supersedes": [],
       "superseded_by": [],
+      "amended_by": [
+        "ADR-160"
+      ],
       "applies_to": []
     },
     {
@@ -2082,6 +2085,18 @@
       "superseded_by": [],
       "amends": [
         "ADR-019"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-160",
+      "title": "Spec-declared acceptance provisioners, with server entitlement and runner supply",
+      "path": "docs/adr/160-spec-declared-acceptance-provisioners.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-086"
       ],
       "applies_to": []
     }
