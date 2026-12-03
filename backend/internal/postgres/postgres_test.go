@@ -10851,3 +10851,170 @@ VALUES ('o/r', 'main', 7, 'https://github.com/o/r/pull/7', 'operator:a', 60, 60)
 		t.Errorf("after rolling back 0128: merge_base_occupancies rows %d, merge_windows rows %d; want 1 and 1 (untouched)", occupancies, windows)
 	}
 }
+
+// TestMigrate_0129_MergeQueueExternalAdvances pins ADR-152 D4's
+// merge_queue_external_advances table (#5721): its columns, its CHECKs (the
+// closed attribution set, a pull request or a pushed commit named, a run
+// named only by a fishhawk attribution, no window after a failed window
+// read, the 256-byte actor backstop, the two pre-scan read names), RLS off,
+// and the (COALESCE(account_id, nil UUID), repo, base_ref, observed_tip_sha)
+// unique identity: a second untenanted row for one tip is refused, another
+// account's row for the same tip is admitted.
+func TestMigrate_0129_MergeQueueExternalAdvances(t *testing.T) {
+	t.Parallel()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp: %v", err)
+	}
+	ctx := context.Background()
+	pool, err := postgres.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer pool.Close()
+
+	var cols []string
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(array_agg(column_name::text ORDER BY ordinal_position), '{}')
+FROM information_schema.columns WHERE table_name = 'merge_queue_external_advances'`).Scan(&cols); err != nil {
+		t.Fatalf("read columns: %v", err)
+	}
+	wantCols := []string{"id", "account_id", "repo", "base_ref", "observed_tip_sha", "prior_tip_sha", "pr_number", "pr_url",
+		"pushed_commit_sha", "actor", "attribution", "attribution_basis", "attributed_run_id", "window_id",
+		"prescan_read_failed", "delivery_id", "observed_at"}
+	if strings.Join(cols, ",") != strings.Join(wantCols, ",") {
+		t.Fatalf("columns = %v, want %v", cols, wantCols)
+	}
+	var rls bool
+	if err := pool.QueryRow(ctx, `SELECT relrowsecurity FROM pg_class WHERE relname = 'merge_queue_external_advances'`).Scan(&rls); err != nil || rls {
+		t.Errorf("relrowsecurity = %v (%v), want false (explicit account scoping, as 0126/0127)", rls, err)
+	}
+
+	// insert writes one row at tip: the base row is a valid untenanted
+	// external/merged_by record; extraCols/extraVals (comma-separated SQL
+	// literals) override base columns or add others.
+	insert := func(tip string, extraCols, extraVals string) error {
+		set := map[string]string{"repo": "'o/r'", "base_ref": "'main'", "observed_tip_sha": "$1",
+			"attribution": "'external'", "attribution_basis": "'merged_by'"}
+		order := []string{"repo", "base_ref", "observed_tip_sha", "attribution", "attribution_basis"}
+		if extraCols != "" {
+			vals := strings.Split(extraVals, ", ")
+			for i, c := range strings.Split(extraCols, ", ") {
+				if _, ok := set[c]; !ok {
+					order = append(order, c)
+				}
+				set[c] = vals[i]
+			}
+		}
+		vals := make([]string, len(order))
+		for i, c := range order {
+			vals[i] = set[c]
+		}
+		_, err := pool.Exec(ctx, `INSERT INTO merge_queue_external_advances (`+strings.Join(order, ", ")+`)
+VALUES (`+strings.Join(vals, ", ")+`)`, tip)
+		return err
+	}
+	for name, err := range map[string]error{
+		"empty repo":            insert("t", "pr_number, repo", "7, ''"),
+		"empty base":            insert("t", "pr_number, base_ref", "7, ''"),
+		"empty tip":             insert("", "pr_number", "7"),
+		"zero pr":               insert("t", "pr_number", "0"),
+		"no pr, no pushed sha":  insert("t", "", ""),
+		"unknown attribution":   insert("t", "pr_number, attribution", "7, 'maybe'"),
+		"empty basis":           insert("t", "pr_number, attribution_basis", "7, ''"),
+		"run on external":       insert("t", "pr_number, attributed_run_id", "7, gen_random_uuid()"),
+		"257-byte actor":        insert("t", "pr_number, actor", "7, repeat('a',257)"),
+		"empty actor":           insert("t", "pr_number, actor", "7, ''"),
+		"unknown pre-scan read": insert("t", "pr_number, prescan_read_failed", "7, 'forge'"),
+		"window after a failed window read": insert("t", "pr_number, prescan_read_failed, window_id",
+			"7, 'merge_windows', gen_random_uuid()"),
+	} {
+		if err == nil || !strings.Contains(err.Error(), "23514") {
+			t.Errorf("%s: insert err = %v, want a CHECK violation (23514)", name, err)
+		}
+	}
+	for name, err := range map[string]error{
+		"direct push":                       insert("t-push", "pushed_commit_sha", "'t-push'"),
+		"fishhawk naming a run":             insert("t-run", "pr_number, attribution, attribution_basis, attributed_run_id", "7, 'fishhawk', 'dispatch_claim', gen_random_uuid()"),
+		"256-byte actor":                    insert("t-actor", "pr_number, actor", "7, repeat('a',256)"),
+		"ownership read failed with window": insert("t-own", "pr_number, prescan_read_failed, window_id", "7, 'ownership', gen_random_uuid()"),
+		"window read failed, no window":     insert("t-win", "pr_number, prescan_read_failed", "7, 'merge_windows'"),
+	} {
+		if err != nil {
+			t.Errorf("%s: insert err = %v, want accepted", name, err)
+		}
+	}
+
+	if err := insert("t1", "pr_number", "7"); err != nil {
+		t.Fatalf("first untenanted row: %v", err)
+	}
+	if err := insert("t1", "pr_number", "8"); err == nil || !strings.Contains(err.Error(), "23505") {
+		t.Errorf("second untenanted row for one tip = %v, want the unique identity (23505)", err)
+	}
+	acct := uuid.New()
+	if _, err := pool.Exec(ctx, `INSERT INTO accounts (id, account_key) VALUES ($1, $2)`, acct, "xa-"+acct.String()); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+	if err := insert("t1", "pr_number, account_id", "7, '"+acct.String()+"'"); err != nil {
+		t.Errorf("another account's row for the same tip: %v", err)
+	}
+	if err := insert("t1", "pr_number, account_id", "7, '"+acct.String()+"'"); err == nil || !strings.Contains(err.Error(), "23505") {
+		t.Errorf("second tenanted row for one tip = %v, want the unique identity (23505)", err)
+	}
+	if err := insert("t1", "pr_number, base_ref", "7, 'release'"); err != nil {
+		t.Errorf("same tip on another base: %v", err)
+	}
+	var observed *string
+	if err := pool.QueryRow(ctx, `SELECT observed_at::text FROM merge_queue_external_advances WHERE observed_tip_sha = 't1' AND account_id IS NULL AND base_ref = 'main'`).
+		Scan(&observed); err != nil || observed == nil {
+		t.Errorf("observed_at %v (%v); want a defaulted instant", observed, err)
+	}
+}
+
+// TestMigrateDown_MergeQueueExternalAdvancesReversal pins 0129's down
+// migration: rolling back through 0129 drops merge_queue_external_advances,
+// lands on 0128, and leaves rows seeded first in the tables 0127
+// (merge_windows) and 0128 (captain_requests) created untouched.
+func TestMigrateDown_MergeQueueExternalAdvancesReversal(t *testing.T) {
+	t.Parallel()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp: %v", err)
+	}
+	ctx := context.Background()
+	pool, err := postgres.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer pool.Close()
+	if _, err := pool.Exec(ctx, `INSERT INTO merge_windows (repo, base_ref, pr_number, pr_url, opened_by, wait_bound_seconds, open_bound_seconds)
+VALUES ('o/r', 'main', 7, 'https://github.com/o/r/pull/7', 'operator:a', 60, 60)`); err != nil {
+		t.Fatalf("seed 0127 merge_windows row: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO captain_requests (raised_sequence, raised_entry_hash, kind, number,
+		repository, raised_by_subject, state, raised_at, last_applied_sequence)
+		VALUES (1, 'h', 'action', 1, 'o/r', 'user:a', 'open', now(), 1)`); err != nil {
+		t.Fatalf("seed 0128 captain_requests row: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO merge_queue_external_advances (repo, base_ref, observed_tip_sha, pr_number, attribution, attribution_basis)
+VALUES ('o/r', 'main', 't', 7, 'external', 'merged_by')`); err != nil {
+		t.Fatalf("seed 0129 row: %v", err)
+	}
+
+	downThrough(t, url, "0129")
+
+	var table bool
+	var windows, requests int
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('merge_queue_external_advances') IS NOT NULL`).Scan(&table); err != nil {
+		t.Fatalf("read table: %v", err)
+	}
+	if table {
+		t.Error("after rolling back 0129: merge_queue_external_advances still exists, want it dropped")
+	}
+	if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM merge_windows WHERE pr_number = 7), (SELECT count(*) FROM captain_requests)`).
+		Scan(&windows, &requests); err != nil {
+		t.Fatalf("re-read 0127/0128 rows: %v", err)
+	}
+	if windows != 1 || requests != 1 {
+		t.Errorf("after rolling back 0129: merge_windows rows %d, captain_requests rows %d; want 1 and 1 (untouched)", windows, requests)
+	}
+}
