@@ -3,6 +3,7 @@ package spec
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -249,6 +250,19 @@ const MsgFmtTargetProvisionerReservedSuffix = "workflow %q stage %q: target.prov
 // MsgFmtTargetAcceptanceStagesDiffer rejects a workflow whose acceptance stages declare different targets.
 const MsgFmtTargetAcceptanceStagesDiffer = "workflow %q: acceptance stage %q declares %s but the first acceptance stage %q declares %s: every acceptance stage of a workflow must declare the same `target`, because a run's acceptance provisioner is resolved from the workflow's first acceptance stage"
 
+// MsgFmtTargetStageEnvironmentExternal rejects target.stage_environment with provisioner `none`.
+const MsgFmtTargetStageEnvironmentExternal = "workflow %q stage %q: target.stage_environment is true but target.provisioner is `none`: a per-stage environment is brought up by a NAMED provisioner whose provision and teardown commands consume FISHHAWK_STAGE_PORT_BASE, FISHHAWK_STAGE_NAMESPACE and FISHHAWK_STAGE_ID, and an externally managed target cannot be moved to the stage's allocated port (ADR-115); name a registered provisioner or drop stage_environment"
+
+// MsgFmtTargetStageEnvironmentEgress rejects target.stage_environment without exactly one loopback egress target host.
+const MsgFmtTargetStageEnvironmentEgress = "workflow %q stage %q: target.stage_environment requires exactly one egress target host `localhost:<port>` or `127.0.0.1:<port>` (port 1-65535), got %q: the runner rebinds that single loopback target to the stage's allocated port block, and checks the block free on exactly the loopback addresses that host dials (ADR-115)"
+
+// MsgFmtTargetStageEnvironmentPreviewTarget rejects target.stage_environment alongside the host preview-target concurrency group.
+const MsgFmtTargetStageEnvironmentPreviewTarget = "workflow %q stage %q: target.stage_environment cannot be combined with the concurrency group {group: preview-target, scope: host}: an opted-in target is per-stage, which is ADR-094 D5's exit condition for that shared slot (ADR-115); remove the entry, or drop stage_environment to keep the fixed shared target"
+
+// targetProvisionerNone mirrors the backend's spec.ProvisionerNone: the
+// reserved provisioner name declaring an externally managed target.
+const targetProvisionerNone = "none"
+
 // targetReservedSuffixes mirrors the backend's list: a provisioner name ending
 // in one of these has registry variables that alias another name's.
 var targetReservedSuffixes = []string{"_teardown", "_ready"}
@@ -267,8 +281,15 @@ func provisionerHasReservedSuffix(name string) bool {
 // checkStageTarget mirrors the backend's validateStageTarget: a `target`
 // block is valid only on an acceptance stage (reported at base+"/target"),
 // and its provisioner must not end in a reserved suffix (reported at
-// base+"/target/provisioner"). Shape mismatches are skipped, as everywhere in
-// this file — the schema already rejected genuinely malformed structure.
+// base+"/target/provisioner"). A stage that opts into the per-stage
+// environment (target.stage_environment true, ADR-115 / #4019) must also
+// name a provisioner (R1), resolve exactly one loopback egress target host
+// under either spelling (R2) and not declare the host preview-target group
+// (R3), each reported at base+"/target/stage_environment". The backend
+// returns its first refusal; this sweep reports each that applies, in the
+// same order, so its list leads with the backend's entry. Shape mismatches
+// are skipped, as everywhere in this file — the schema already rejected
+// genuinely malformed structure.
 func checkStageTarget(stage map[string]any, base, wfName string, errs *[]ValidationErrorEntry) {
 	target, ok := stage["target"].(map[string]any)
 	if !ok {
@@ -283,23 +304,122 @@ func checkStageTarget(stage map[string]any, base, wfName string, errs *[]Validat
 		})
 		return
 	}
-	if name, _ := target["provisioner"].(string); provisionerHasReservedSuffix(name) {
+	provisioner, _ := target["provisioner"].(string)
+	if provisionerHasReservedSuffix(provisioner) {
 		*errs = append(*errs, ValidationErrorEntry{
 			Path:    base + "/target/provisioner",
-			Message: fmt.Sprintf(MsgFmtTargetProvisionerReservedSuffix, wfName, stageID, name),
+			Message: fmt.Sprintf(MsgFmtTargetProvisionerReservedSuffix, wfName, stageID, provisioner),
+		})
+	}
+	stageEnvironment, _ := target["stage_environment"].(bool)
+	ptr := base + "/target/stage_environment"
+	if stageEnvironment && provisioner == targetProvisionerNone {
+		*errs = append(*errs, ValidationErrorEntry{
+			Path:    ptr,
+			Message: fmt.Sprintf(MsgFmtTargetStageEnvironmentExternal, wfName, stageID),
+		})
+	}
+	hosts := rawStageEgressTargetHosts(stage)
+	if stageEnvironment && !stageEnvironmentEgressValid(hosts) {
+		*errs = append(*errs, ValidationErrorEntry{
+			Path:    ptr,
+			Message: fmt.Sprintf(MsgFmtTargetStageEnvironmentEgress, wfName, stageID, hosts),
+		})
+	}
+	if stageEnvironment && rawDeclaresHostPreviewTarget(stage) {
+		*errs = append(*errs, ValidationErrorEntry{
+			Path:    ptr,
+			Message: fmt.Sprintf(MsgFmtTargetStageEnvironmentPreviewTarget, wfName, stageID),
 		})
 	}
 }
 
+// rawStageEgressTargetHosts returns a raw stage's egress target hosts under
+// either spelling: `egress.target_hosts`, else
+// `permissions.network.target_hosts`. The backend folds the second spelling
+// into the first before validating; declaring both is reported separately
+// (checkStagePermissions).
+func rawStageEgressTargetHosts(stage map[string]any) []string {
+	if egress, ok := stage["egress"].(map[string]any); ok {
+		return rawStringList(egress["target_hosts"])
+	}
+	if perms, ok := stage["permissions"].(map[string]any); ok {
+		if network, ok := perms["network"].(map[string]any); ok {
+			return rawStringList(network["target_hosts"])
+		}
+	}
+	return nil
+}
+
+// stageEnvironmentEgressValid mirrors the backend's rule of the same name
+// (R2): exactly one `<host>:<port>` whose host is `localhost` (ASCII
+// case-insensitive) or the literal `127.0.0.1`, with a canonical decimal
+// port 1-65535. Every other 127/8 literal, `::1`, a bare host and any
+// non-loopback host are refused.
+func stageEnvironmentEgressValid(hosts []string) bool {
+	if len(hosts) != 1 {
+		return false
+	}
+	host, port, ok := strings.Cut(hosts[0], ":")
+	if !ok || (!strings.EqualFold(host, "localhost") && host != "127.0.0.1") {
+		return false
+	}
+	return validStageEnvironmentPort(port)
+}
+
+// validStageEnvironmentPort mirrors the backend's: ASCII digits only, no sign,
+// no leading zero, 1-65535.
+func validStageEnvironmentPort(port string) bool {
+	if port == "" || len(port) > 5 || port[0] == '0' {
+		return false
+	}
+	for _, r := range port {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
+}
+
+// rawDeclaresHostPreviewTarget mirrors the backend's declaresHostPreviewTarget
+// (R3) over the raw concurrency.groups list, under the same canonical
+// trimmed, lowercased compare. A repository-scoped preview-target entry and
+// the single-group shorthand stay legal.
+func rawDeclaresHostPreviewTarget(stage map[string]any) bool {
+	conc, ok := stage["concurrency"].(map[string]any)
+	if !ok {
+		return false
+	}
+	groups, _ := conc["groups"].([]any)
+	for _, raw := range groups {
+		entry, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		scope, _ := entry["scope"].(string)
+		name, _ := entry["group"].(string)
+		if strings.ToLower(strings.TrimSpace(scope)) == "host" && strings.ToLower(strings.TrimSpace(name)) == "preview-target" {
+			return true
+		}
+	}
+	return false
+}
+
 // targetDeclLabel renders a raw stage's target declaration exactly as the
-// backend's targetDeclLabel renders the typed one.
+// backend's targetDeclLabel renders the typed one: a true stage_environment
+// adds a suffix, and false renders exactly as absent.
 func targetDeclLabel(stage map[string]any) string {
 	target, ok := stage["target"].(map[string]any)
 	if !ok {
 		return "no target"
 	}
 	name, _ := target["provisioner"].(string)
-	return fmt.Sprintf("target.provisioner %q", name)
+	label := fmt.Sprintf("target.provisioner %q", name)
+	if stageEnvironment, _ := target["stage_environment"].(bool); stageEnvironment {
+		label += ", target.stage_environment true"
+	}
+	return label
 }
 
 // checkAcceptanceTargetsAgree mirrors the backend's

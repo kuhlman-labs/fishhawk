@@ -6741,6 +6741,80 @@ func TestShipPullRequest_MergeCandidateVerified_ContainerLaunchGoldens(t *testin
 	})
 }
 
+// TestShipPullRequest_MergeCandidateVerified_OOMKilledGolden is the BACKEND
+// half of the #5807 merge-candidate seam (ADR-102 A2). The runner half,
+// TestMergeCandidateVerify_OOMKilled_ReportGolden, drives the real pass on a
+// FISHHAWK_GATE_MEMORY=512m container runtime whose inspect attests the kill
+// and asserts it ships testdata/wire/merge_candidate_oom_killed_report.json;
+// runner/internal/upload pins the wire bytes. Here the SAME bytes cross the
+// real /pull-request handler under a fix-up-DELEGATING workflow: the row
+// records not_executed with the verify_gate_oom_killed reason naming the
+// bound, routes NO fix-up and leaves the head unverified (never
+// merge-eligible). The unattested twin posts the golden's own tail as
+// failed / verify_failed (what the runner shipped before #5807, reading the
+// OOM as a red tree) and routes exactly one fix-up, so the runner's
+// classification alone decides.
+func TestShipPullRequest_MergeCandidateVerified_OOMKilledGolden(t *testing.T) {
+	const goldenName = "merge_candidate_oom_killed_report.json"
+	t.Run("oom_killed", func(t *testing.T) {
+		golden := mcvLaunchGolden(t, goldenName)
+		f := newMCVShipFixture(t, mcvDelegatedV0SpecYAML)
+		// A base-advance rebase classifies the head, so the merge gate
+		// REQUIRES a merge-candidate verdict for it (else not_required).
+		f.seedRebased(mcvHead, mcvHead, false)
+		f.startRunning(t, mcvHead)
+		w, resp := f.ship(t, golden)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200:\n%s", w.Code, w.Body.String())
+		}
+		if resp.Result != mergeCandidateResultNotExecuted || resp.FixupRouted || resp.FixupRefusal != "" {
+			t.Errorf("response = %+v, want not_executed with no routed fix-up and no refusal", resp)
+		}
+		if n := len(auditEntries(f.au, CategoryStageFixupTriggered)); n != 0 {
+			t.Errorf("stage_fixup_triggered rows = %d, want 0 (an OOM-attested gate is no verdict on the tree)", n)
+		}
+		rows := mcvVerdictRows(f.au)
+		if len(rows) != 1 || rows[0].Result != mergeCandidateResultNotExecuted || rows[0].HeadSHA != mcvHead ||
+			!strings.HasPrefix(rows[0].Reason, "verify_gate_oom_killed: ") ||
+			!strings.Contains(rows[0].Reason, "FISHHAWK_GATE_MEMORY=512m") {
+			t.Fatalf("merge_candidate_verified rows = %+v, want one not_executed row whose reason starts verify_gate_oom_killed and names FISHHAWK_GATE_MEMORY=512m", rows)
+		}
+		if !strings.Contains(rows[0].OutputTail, "gate container OOM-killed, no verdict") {
+			t.Errorf("recorded output tail lacks the runner's OOM trailer:\n%s", rows[0].OutputTail)
+		}
+		if got := f.stageState(t, f.impl.ID); got == run.StageStateRunning {
+			t.Errorf("implement state = %q, want settled out of running", got)
+		}
+		state, err := f.s.mergeCandidateVerifyState(t.Context(), f.runRow(t), mcvHead)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if state.State != mergeCandidateStateUnverified {
+			t.Errorf("mergeCandidateVerifyState = %+v, want unverified: an OOM-killed pass is never merge-eligible", state)
+		}
+	})
+	t.Run("unattested_twin_routes_fixup", func(t *testing.T) {
+		var golden struct {
+			Tail string `json:"merge_candidate_output_tail"`
+		}
+		if err := json.Unmarshal(mcvLaunchGolden(t, goldenName), &golden); err != nil || golden.Tail == "" {
+			t.Fatalf("golden tail = %q, err = %v", golden.Tail, err)
+		}
+		f := newMCVShipFixture(t, mcvDelegatedV0SpecYAML)
+		f.startRunning(t, mcvHead)
+		w, resp := f.ship(t, mcvReportBody(mcvHead, mergeCandidateResultFailed, "verify_failed", golden.Tail))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200:\n%s", w.Code, w.Body.String())
+		}
+		if resp.Result != mergeCandidateResultFailed || !resp.FixupRouted {
+			t.Fatalf("response = %+v, want failed with one routed fix-up", resp)
+		}
+		if n := len(auditEntries(f.au, CategoryStageFixupTriggered)); n != 1 {
+			t.Errorf("stage_fixup_triggered rows = %d, want 1", n)
+		}
+	})
+}
+
 // newMCVShipGateFixture is newMCVShipFixture over newMCGateFixture's forge
 // wiring (GitHub fake, PR URL, installation, gate merger), so one fixture can
 // ship a merge-candidate report through the real /pull-request handler and

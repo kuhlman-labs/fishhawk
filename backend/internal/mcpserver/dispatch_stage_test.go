@@ -3130,6 +3130,8 @@ func TestDispatchStage_UnresolvedDefaultBranch_RefusesBeforeMarker(t *testing.T)
 // the dispatcher declaration, else fishhawkd's default, else 3). It also pins
 // that the old "only implement is grouped" sentences, the #3969 interim, A2's
 // withdrawn reservation reading and the per-request sizing claim are gone.
+// ADR-094 A8 (#4650): it pins the acceptance preview-target default and that
+// the declared-only and capacity-only acceptance claims are gone.
 func TestDispatchStage_Description_HostCapacity(t *testing.T) {
 	desc := strings.Join(strings.Fields(listToolDescriptions(t)["fishhawk_dispatch_stage"]), " ")
 	for _, want := range []string{
@@ -3147,17 +3149,33 @@ func TestDispatchStage_Description_HostCapacity(t *testing.T) {
 		"at capacity 3 with implement limit 2, two holding implements and any number of queued implements leave one capacity slot for a plan, acceptance or verify pass",
 		"Every host-spawn verb queues the same way (#3969): fishhawk_run_stage returns outcome awaiting_concurrency_slot, fishhawk_drive_run stops awaiting_concurrency_slot, and fishhawk_run_children marks the child queued",
 		"this session's slot waiter spawns the runner on admission",
-		"For plan and acceptance stages a queue happens only when holders plus earlier capacity-bound reservations reach the limit",
+		"A plan stage queues only when holders plus earlier capacity-bound reservations reach the limit; an acceptance stage queues then too, or when it holds host:<host>:preview-target and another stage holds that slot",
 		// #5615 R8: specialist jobs hold no host capacity slot, and every
 		// host-spawn verb surfaces the marker's capacity_warning.
 		"specialist jobs admit through local-verify:<host> and hold no host capacity slot either",
 		"A differing sent value only earns a capacity_warning, which every host-spawn verb surfaces in its warnings",
+		// #4019 (ADR-115) and #4650 (ADR-094 A8): an acceptance stage holds
+		// preview-target when it declares the host group, or by default when
+		// it is undeclared, not opted in and host-local; a
+		// stage_environment opt-in cannot declare it and is exempt, and an
+		// all-off-host stage holds none.
+		"An acceptance stage also holds host:<host>:preview-target and serializes on that shared preview slot when it declares the host preview-target group, or by default when it is undeclared, has not opted in and is host-local (ADR-094 A8: its served egress target list is empty or names a host-local entry",
+		"an acceptance stage whose target opts into the per-stage environment (target.stage_environment, ADR-115) cannot declare it, gets its own runner-allocated port block and does not serialize on the slot, and one whose targets are all off-host holds no preview-target group",
+		"capacity blocks only when holders plus earlier capacity-bound reservations reach the limit, and a stage queues on capacity only then",
 	} {
 		if !strings.Contains(desc, want) {
 			t.Errorf("fishhawk_dispatch_stage description missing %q:\n%s", want, desc)
 		}
 	}
 	for _, gone := range []string{
+		// ADR-094 A8 (#4650): acceptance serializes on preview-target when it
+		// declares the host group OR by the host-local default, so neither an
+		// unconditional claim (pre-#4019) nor a capacity-only queue claim for
+		// acceptance (pre-A8) may return.
+		"Acceptance also serializes on its shared preview slot",
+		"For plan and acceptance stages a queue happens only when",
+		"An acceptance stage that declares the host preview-target group also serializes on that shared preview slot;",
+		"a plan, acceptance or verify pass queues only then",
 		"Only a local implement",
 		"plan stages may overlap",
 		"never blocks later stages on capacity",

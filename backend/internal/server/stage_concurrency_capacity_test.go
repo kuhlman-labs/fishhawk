@@ -55,12 +55,17 @@ func mustParseSpec(t *testing.T, doc string) string {
 }
 
 // capacityFixtureSpec declares implement {limit: 2} and acceptance
-// {group: local-acceptance}; plan stages are undeclared.
+// {group: local-acceptance}; plan stages are undeclared. The acceptance
+// stage's egress target is off-host (staging.example.com), so ADR-094 A8
+// adds no host:<host>:preview-target default to its set: a fourth acceptance
+// stage contends on the capacity group alone, and no preview-target group
+// masks the capacity counterfactual.
 func capacityFixtureSpec(t *testing.T) string {
 	t.Helper()
 	return mustParseSpec(t, specDoc(
 		specStage(run.StageTypeImplement, "\n          limit: 2"),
-		specStage(run.StageTypeAcceptance, "\n          group: local-acceptance"),
+		specStage(run.StageTypeAcceptance, "\n          group: local-acceptance")+
+			"        egress:\n          target_hosts: [\"staging.example.com\"]\n",
 	))
 }
 
@@ -389,9 +394,11 @@ func TestDeclaredGroupRequests_HostCapacityReserved(t *testing.T) {
 
 // TestResolveStageConcurrency_DefaultSets: each stage type's default set and
 // every declaration form, ADDED to it (ADR-094 A2). The capacity group is
-// appended last at the request's capacity. A merge-candidate verify pass
-// resolves to {local-verify:<host>, capacity} whatever is declared (C5: the
-// host verify group ADR-092 D3 keeps, not D5's per-base group).
+// appended last at the request's capacity. typedSpec's acceptance stage
+// declares no egress, so ADR-094 A8 classifies it local and its default set
+// leads with host:h1:preview-target in every form. A merge-candidate verify
+// pass resolves to {local-verify:<host>, capacity} whatever is declared (C5:
+// the host verify group ADR-092 D3 keeps, not D5's per-base group).
 func TestResolveStageConcurrency_DefaultSets(t *testing.T) {
 	f := newSCPG(t, pgStore)
 	ctx := context.Background()
@@ -416,10 +423,17 @@ func TestResolveStageConcurrency_DefaultSets(t *testing.T) {
 		"groups list":           {named, capG},
 		"groups host implement": {impl(1), capG},
 	}
+	pt := concurrency.GroupRequest{Key: "host:h1:preview-target", Limit: 1}
 	want := map[run.StageType]map[string][]concurrency.GroupRequest{
-		run.StageTypePlan:       nonImplement,
-		run.StageTypeAcceptance: nonImplement,
-		run.StageTypeReview:     nonImplement,
+		run.StageTypePlan:   nonImplement,
+		run.StageTypeReview: nonImplement,
+		run.StageTypeAcceptance: {
+			"none":                  {pt, capG},
+			"limit shorthand":       {pt, impl(2), capG},
+			"named shorthand":       {pt, named, capG},
+			"groups list":           {pt, named, capG},
+			"groups host implement": {pt, impl(1), capG},
+		},
 		run.StageTypeImplement: {
 			"none":                  {impl(1), capG},
 			"limit shorthand":       {impl(2), capG},

@@ -402,6 +402,11 @@ const reviewObligationRunnerCapabilities = capableRunnerCapabilities + "," + cap
 // order, the sixth being capabilityMergeCandidateTrainVerify.
 const trainRunnerCapabilities = reviewObligationRunnerCapabilities + "," + capabilityMergeCandidateTrainVerify
 
+// stageEnvRunnerCapabilities is the header value a runner carrying ADR-115's
+// per-stage acceptance environment (#4019) sends: every token in the runner's
+// append-only order, the seventh being capabilityStageEnvironment.
+const stageEnvRunnerCapabilities = trainRunnerCapabilities + "," + capabilityStageEnvironment
+
 // promptRenderRequest exercises the unsigned /prompt-render preview endpoint,
 // the sibling surface of promptRequest's signed /prompt dispatch endpoint.
 func promptRenderRequest(t *testing.T, s *Server, stageID uuid.UUID) *httptest.ResponseRecorder {
@@ -9263,9 +9268,15 @@ func acceptancePlanArtifactContent(t *testing.T) json.RawMessage {
 // private key, and the issue stub.
 func newAcceptancePromptServer(t *testing.T) (*Server, uuid.UUID, uuid.UUID, ed25519.PrivateKey, *stubIssueGetter) {
 	t.Helper()
-	runID := uuid.New()
-	planStageID := uuid.New()
-	acceptanceStageID := uuid.New()
+	return newAcceptancePromptServerWithIDs(t, uuid.New(), uuid.New(), uuid.New(), time.Now().UTC())
+}
+
+// newAcceptancePromptServerWithIDs is newAcceptancePromptServer with FIXED run
+// and stage ids and the plan artifact's creation time, so a rendered prompt is
+// deterministic enough to pin in a shared wire golden (#4019's
+// testdata/wire/acceptance_stage_environment_prompt.json).
+func newAcceptancePromptServerWithIDs(t *testing.T, runID, planStageID, acceptanceStageID uuid.UUID, createdAt time.Time) (*Server, uuid.UUID, uuid.UUID, ed25519.PrivateKey, *stubIssueGetter) {
+	t.Helper()
 
 	rr := newPromptRunRepo()
 	sf := newSigningFake()
@@ -9297,7 +9308,7 @@ func newAcceptancePromptServer(t *testing.T) (*Server, uuid.UUID, uuid.UUID, ed2
 		Kind:          artifact.KindPlan,
 		SchemaVersion: &v,
 		Content:       acceptancePlanArtifactContent(t),
-		CreatedAt:     time.Now().UTC(),
+		CreatedAt:     createdAt,
 	})
 
 	s := New(Config{
@@ -15205,6 +15216,9 @@ func TestResumeKindWireValues(t *testing.T) {
 		{reviewObligationRunnerCapabilities, "push-resume,merge-candidate-verify,child-push-resume,reverify-resume,review-obligation-resume", "reviewObligationRunnerCapabilities"},
 		{capabilityMergeCandidateTrainVerify, "merge-candidate-train-verify", "capabilityMergeCandidateTrainVerify"},
 		{trainRunnerCapabilities, "push-resume,merge-candidate-verify,child-push-resume,reverify-resume,review-obligation-resume,merge-candidate-train-verify", "trainRunnerCapabilities"},
+		{capabilityStageEnvironment, "stage-environment", "capabilityStageEnvironment"},
+		{stageEnvRunnerCapabilities, "push-resume,merge-candidate-verify,child-push-resume,reverify-resume,review-obligation-resume,merge-candidate-train-verify,stage-environment", "stageEnvRunnerCapabilities"},
+		{stageEnvironmentReasonCapabilityMissing, "stage_environment_capability_missing", "stageEnvironmentReasonCapabilityMissing"},
 		{CategoryPushResumeCheckpoint, "push_resume_checkpoint", "CategoryPushResumeCheckpoint"},
 		{CategoryVerifyResumeCheckpoint, "verify_resume_checkpoint", "CategoryVerifyResumeCheckpoint"},
 		{CategoryReviewObligationCheckpoint, "review_obligation_checkpoint", "CategoryReviewObligationCheckpoint"},

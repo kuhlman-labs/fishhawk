@@ -1241,6 +1241,22 @@ type FetchedPrompt struct {
 	// (backend/internal/server/prompt.go) — the same independent-struct-by-tag
 	// convention as EgressTargetHosts above.
 	AcceptanceProvisioner string `json:"acceptance_provisioner,omitempty"`
+	// AcceptanceStageEnvironment is ADR-115's per-stage environment opt-in
+	// (#4019): true when the acceptance stage's spec declares
+	// target.stage_environment: true, served ONLY on acceptance stages. The
+	// runner then allocates a host-local port block, exports
+	// FISHHAWK_STAGE_PORT_BASE / _NAMESPACE / _ID to the named provisioner's
+	// hooks and the agent, and rebinds the declared target to the allocated
+	// port. Absent (false) on every other stage and on a stage that has not
+	// opted in. The backend serves it only to a runner advertising
+	// CapabilityStageEnvironment; any other runner is refused the prompt.
+	//
+	// CROSS-MODULE WIRE CONTRACT: the json tag (acceptance_stage_environment)
+	// MUST stay byte-identical to the backend's
+	// promptResponse.AcceptanceStageEnvironment
+	// (backend/internal/server/prompt.go) — the same independent-struct-by-tag
+	// convention as AcceptanceProvisioner above.
+	AcceptanceStageEnvironment bool `json:"acceptance_stage_environment,omitempty"`
 	// AcceptanceCriteriaIDs is the approved plan's
 	// verification.acceptance_criteria ids in plan order, served ONLY on
 	// acceptance-stage prompt responses (E31.7 / #1535). The runner
@@ -2209,10 +2225,23 @@ const CapabilityReviewObligationResume = "review-obligation-resume"
 // is refused and ADR-150 D1 clamps the base to depth 1.
 const CapabilityMergeCandidateTrainVerify = "merge-candidate-train-verify"
 
+// CapabilityStageEnvironment is the RunnerCapabilitiesHeader token for ADR-115's
+// per-stage acceptance environment (#4019): this runner decodes
+// acceptance_stage_environment, allocates a host-local port block and rebinds
+// the declared target to it. The backend REFUSES an opted-in acceptance stage's
+// prompt (409 stage_environment_capability_missing) to a runner that omits it,
+// so a stale runner fails closed rather than provisioning at the declared fixed
+// port without the preview-target slot.
+//
+// WIRE VALUE: byte-identical to the backend's capabilityStageEnvironment
+// (backend/internal/server/prompt.go). A drift is fail-SAFE: every opted-in
+// acceptance prompt is refused.
+const CapabilityStageEnvironment = "stage-environment"
+
 // runnerCapabilities is the full static token list FetchPrompt (and, since
 // #5647, ShipPullRequest) advertises. APPEND-ONLY: a new token goes at the end,
 // so the combined header value the tests pin only ever grows.
-var runnerCapabilities = []string{CapabilityPushResume, CapabilityMergeCandidateVerify, CapabilityChildPushResume, CapabilityReverifyResume, CapabilityReviewObligationResume, CapabilityMergeCandidateTrainVerify}
+var runnerCapabilities = []string{CapabilityPushResume, CapabilityMergeCandidateVerify, CapabilityChildPushResume, CapabilityReverifyResume, CapabilityReviewObligationResume, CapabilityMergeCandidateTrainVerify, CapabilityStageEnvironment}
 
 // RunnerCapabilitiesValue is the RunnerCapabilitiesHeader value this binary
 // sends. Exported so the backend-facing tests and the runner's own seam tests

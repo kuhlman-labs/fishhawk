@@ -958,10 +958,20 @@ type Stage struct {
 // resolved on the runner host from FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD
 // and its siblings, so command text stays runner-deployment config (#1953).
 // The schema pins the name shape (^[a-z][a-z0-9_]{0,31}$, no `_teardown` /
-// `_ready` suffix). The block is reserved to carry ADR-115's per-stage
-// environment opt-in (#4019) as a future additive key.
+// `_ready` suffix).
 type StageTarget struct {
 	Provisioner string `json:"provisioner" yaml:"provisioner"`
+	// StageEnvironment is ADR-115's per-stage environment opt-in (#4019):
+	// true declares that the NAMED provisioner's provision and teardown
+	// commands and the acceptance agent consume FISHHAWK_STAGE_PORT_BASE,
+	// FISHHAWK_STAGE_NAMESPACE and FISHHAWK_STAGE_ID, and the runner
+	// rebinds the single declared egress target host to its allocated port.
+	// Validate refuses it with ProvisionerNone, with anything but exactly
+	// one egress target host `localhost:<port>` or `127.0.0.1:<port>`, and
+	// alongside a declared host preview-target group (the target is
+	// per-stage, ADR-094 D5's exit condition). False and absent are the
+	// same declaration: the fixed target and today's admission set.
+	StageEnvironment bool `json:"stage_environment,omitempty" yaml:"stage_environment,omitempty"`
 }
 
 // ProvisionerNone is the reserved provisioner name declaring an externally

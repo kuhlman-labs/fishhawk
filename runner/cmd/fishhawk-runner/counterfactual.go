@@ -589,7 +589,10 @@ const counterfactualGoListTemplate = `{{$p := .ImportPath}}` +
 // controlBuilt is binding condition C6: `go list` over tests.package must
 // name control as a compiled file of a matched package. It returns ("", "")
 // when it is, else the observation to record (error/control_not_built, or the
-// exec disposition's timeout / gate error).
+// exec disposition's timeout / gate error). An OOM-attested `go list`
+// (gateOOMKilled, ADR-102 A2) proved nothing about the control, so it is
+// error/test_command_failed (as classifyGoTestJSON's arm), never
+// control_not_built.
 func (x *counterfactualExecutor) controlBuilt(ctx context.Context, clone, runDir, pkgArg, control, lintCache string) (string, string) {
 	want, err := controlImportPath(clone, control)
 	if err != nil {
@@ -603,6 +606,8 @@ func (x *counterfactualExecutor) controlBuilt(ctx context.Context, clone, runDir
 		return cfOutcomeError, cfReasonGateRefused
 	case gateUnavailable:
 		return cfOutcomeError, cfReasonGateUnavailable
+	case gateOOMKilled:
+		return cfOutcomeError, cfReasonTestCommandFailed
 	}
 	if code != 0 {
 		return cfOutcomeError, cfReasonControlNotBuilt
@@ -644,7 +649,13 @@ type test2jsonEvent struct {
 
 // classifyGoTestJSON maps one run onto (observed, reason) from the exec
 // disposition and the test2json action stream only. Order matters: a timeout
-// or gate failure is never read as a verdict; a build failure is error, never
+// or gate failure is never read as a verdict; a runtime-attested OOM kill of
+// the memory-bounded gate container (gateOOMKilled, ADR-102 A2 / #5807) is
+// error/test_command_failed BEFORE the event scan, so neither a test-level
+// fail (possibly the OOM's own symptom) nor a compile OOM's build-fail can
+// read as red or build_failed — it reuses an admitted closed-vocabulary
+// reason because the backend allow-lists the counterfactual reasons
+// (testdata/wire/counterfactual_outcomes.json); a build failure is error, never
 // RED; a test-level fail is RED; no test-level pass/fail at all is
 // no_tests_matched (never GREEN); exit 0 with a pass is GREEN; anything else
 // is error/test_command_failed.
@@ -656,6 +667,8 @@ func classifyGoTestJSON(out string, code int, disp gateDisposition) (string, str
 		return cfOutcomeError, cfReasonGateRefused
 	case gateUnavailable:
 		return cfOutcomeError, cfReasonGateUnavailable
+	case gateOOMKilled:
+		return cfOutcomeError, cfReasonTestCommandFailed
 	}
 	var buildFail, pkgFail, setupMarker bool
 	var testPass, testFail int

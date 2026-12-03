@@ -4593,7 +4593,10 @@ func TestRunnerCapabilityWireValues(t *testing.T) {
 	if CapabilityMergeCandidateTrainVerify != "merge-candidate-train-verify" {
 		t.Errorf("CapabilityMergeCandidateTrainVerify = %q, want %q", CapabilityMergeCandidateTrainVerify, "merge-candidate-train-verify")
 	}
-	const want = "push-resume,merge-candidate-verify,child-push-resume,reverify-resume,review-obligation-resume,merge-candidate-train-verify"
+	if CapabilityStageEnvironment != "stage-environment" {
+		t.Errorf("CapabilityStageEnvironment = %q, want %q", CapabilityStageEnvironment, "stage-environment")
+	}
+	const want = "push-resume,merge-candidate-verify,child-push-resume,reverify-resume,review-obligation-resume,merge-candidate-train-verify,stage-environment"
 	if got := RunnerCapabilitiesValue(); got != want {
 		t.Errorf("RunnerCapabilitiesValue() = %q, want %q", got, want)
 	}
@@ -4717,10 +4720,12 @@ func TestShipPullRequest_ReverifyFailureBodyMatchesSharedFixture(t *testing.T) {
 }
 
 // TestShipPullRequest_MergeCandidateLaunchGoldensMatchWire is the wire-bytes
-// leg of the #5408 container launch-marker goldens (approval condition L2) and
-// the #5453 stale-gate-image golden (merge_candidate_toolchain_mismatch_report.json):
-// the runner pass's TestMergeCandidateVerify_ContainerLaunchMarker asserts it
-// ships each golden's merge-candidate fields, the backend's
+// leg of the #5408 container launch-marker goldens (approval condition L2),
+// the #5453 stale-gate-image golden (merge_candidate_toolchain_mismatch_report.json)
+// and the #5807 OOM-kill golden (merge_candidate_oom_killed_report.json): the
+// runner pass's TestMergeCandidateVerify_ContainerLaunchMarker /
+// TestMergeCandidateVerify_OOMKilled_ReportGolden assert it ships each
+// golden's merge-candidate fields, the backend's
 // TestShipPullRequest_MergeCandidateVerified_ContainerLaunchGoldens posts each
 // golden through the real handler, and THIS test sends the same fields
 // through the real ShipPullRequest and asserts the request body is
@@ -4732,6 +4737,9 @@ func TestShipPullRequest_MergeCandidateLaunchGoldensMatchWire(t *testing.T) {
 		"merge_candidate_post_launch_exit125_report.json",
 		// #5453: a stale gate image's exit 75 (not_executed / verify_infra_tempfail).
 		"merge_candidate_toolchain_mismatch_report.json",
+		// #5807 (ADR-102 A2): a runtime-attested OOM kill of the bounded gate
+		// container (not_executed / verify_gate_oom_killed).
+		"merge_candidate_oom_killed_report.json",
 	} {
 		t.Run(name, func(t *testing.T) {
 			golden, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", name))

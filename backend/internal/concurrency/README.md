@@ -206,7 +206,7 @@ k` for every accepted key (`TestGroupKey_RoundTrip`).
 | host / `<host>` / `verify` | `local-verify:<host>` (`VerifyGroupKey`; reserved for merge-candidate verify passes and specialist jobs, so no spec declares it: § "Verify group") |
 | repository / `<owner/repo>` / `<name>` | `spec:<owner/repo>:<name>` (`NamedGroupKey`) |
 | host / `<host>` / `capacity` | `host:<host>:capacity` (`CapacityGroupKey`; server-added to every host-dispatched agent stage, so no spec declares it: § "Host capacity group") |
-| host / `<host>` / `preview-target` | `host:<host>:preview-target` (`PreviewTargetGroupKey`; built in, sized by the host operator, built-in fallback 1: § "Host capacity group") |
+| host / `<host>` / `preview-target` | `host:<host>:preview-target` (`PreviewTargetGroupKey`; built in, sized by the host operator, built-in fallback 1; server-added to a host-local acceptance stage, ADR-094 A8: § "Host capacity group") |
 | host / `<host>` / any other name | `host:<host>:<name>` |
 | account / `<id>` / `<name>` | `account:<id>:<name>` (reserved for review capacity, #4242; no spec declares it) |
 
@@ -331,12 +331,53 @@ count"). The server builds every set (`backend/internal/server/stage_concurrency
 differs for capacity only in rule (b), the capacity-bound reservation count
 (ADR-094 A4) and the binding preference.
 
-| Stage | Default set (ADR-094 D5 as amended by A2) |
+| Stage | Default set (ADR-094 D5 as amended by A2 and A8) |
 |---|---|
 | implement | `{capacity, local-implement:<host>}` |
 | merge-candidate verify-only pass | `{capacity, local-verify:<host>}`: ADR-092 D3's host verify group, in place of D5's per-base `spec:<repo>:verify:<base>` |
-| acceptance | `{capacity}` |
+| acceptance | `{capacity, preview-target}` when ADR-094 A8 classifies it local (not opted in, and its served target list is empty or holds a host-local entry); otherwise `{capacity}` |
 | plan, agent review, and any other agent-executed host-dispatched stage | `{capacity}` |
+
+**Acceptance's local classification (ADR-094 Amendment A8, #4650).** The
+server adds `PreviewTargetGroupKey(host)` to a host-dispatched acceptance
+stage's default set when the stage addresses the host
+(`acceptanceHoldsPreviewTarget` in
+`backend/internal/server/stage_concurrency_preview_target.go`). It reads
+exactly what the server serves the runner for the stage: the per-stage
+environment opt-in (`acceptance_stage_environment`) and the egress target-host
+list (`egress_target_hosts`). Both come from the workflow's FIRST acceptance
+stage, the selection execution uses, not the id-then-type match that
+resolves declared concurrency. A failed selection (an absent or unparseable
+spec, an unknown workflow id, no acceptance stage) and an absent or empty
+list count as local. A stage is exempt when it is opted in, or when its list is
+non-empty and holds no host-local entry. The provisioner kind (named, legacy,
+`none`) and a `deployment` input never change the result. The match is
+textual, with no DNS. Each entry is trimmed and lower-cased, an optional port
+and IPv6 brackets are removed (a bare IPv6 literal stays whole), and one
+terminal dot is removed; an IP literal is compared as a parsed, unmapped
+address. A host is host-local when it is `localhost` or ends in `.localhost`;
+is an IP literal in 127.0.0.0/8, `::1`, `0.0.0.0` or `::`; is
+`host.docker.internal`, `host.containers.internal` or
+`gateway.docker.internal`; or does not parse as an IP address and its last
+dot-separated label begins with a digit (`127.1`, `0x7f.0.0.1`). This
+approximates locality: a target named by the host's LAN address or a DNS
+alias of the host is classified off the host and holds no automatic group.
+The remedy is declaring `{group: preview-target, scope: host}` (ADR-115
+A3.2), which joins the default's group. No declaration removes the default;
+a declared `{group: preview-target, scope: host}` deduplicates against it, so
+a repository that already declares it (this one) resolves to the same set.
+
+**No repository-exclusive default (ADR-115 Amendment A3).** ADR-115 D2's
+repository-scoped exclusive group for acceptance stages that do not opt in is
+withdrawn, so no default set names a `spec:<repo>:*` group. An acceptance
+stage whose targets are all off the host holds `{capacity}` alone. An
+acceptance stage that shares an environment with other runs (a staging
+deployment, or a host target A8 does not recognise as local) declares a group
+covering every participant: a repository-scoped `{group: <name>, limit: 1}`,
+which spans hosts within one account, or a host-scoped group, which takes the
+host operator's governing limit. No declaration covers an environment shared
+across both repositories and hosts, a delegated deploy, or participants in
+another account.
 
 An agent review stage, like every other agent-executed host-dispatched
 stage, holds a capacity slot because it runs an agent session on the host.
@@ -385,7 +426,13 @@ fresh exact-account heartbeat's `host_group_limits` entry for the name (`verify`
 for `local-verify:<host>`), else fishhawkd's `--default-host-group-limit`,
 else the built-in fallback (`DefaultVerifyLimit` for verify, 1 otherwise).
 `preview-target` above 1 is the host operator's statement that the host has
-that many independent preview targets.
+that many independent preview targets. An acceptance stage that opts into
+`target.stage_environment` (ADR-115, #4019) is exempt from the A8
+`preview-target` default and may not declare `preview-target` either (both
+validators refuse it), because its target is per-stage, ADR-094 D5's exit
+condition. It still holds its host capacity slot and any repository groups it
+declares, so opted-in acceptance stages on one host run concurrently up to its
+capacity.
 
 **The server governs the limit (ADR-094 Amendment A5, #5614).** The
 capacity limit is resolved once per marker request, before `Admit`
@@ -934,7 +981,7 @@ effective key (§ "Ordering and `order_key`") sorts before the caller's.
 | `DefaultLimit` / `MaxLimit` | 1 / 64 | One local implement per host by default. 64 matches the 0097 CHECK and the spec bound. |
 | `MaxGroups` | 16 | The largest group set one admission may name. Deliberately ABOVE the workflow-v2 schema's `concurrency.groups` `maxItems` of 8, so the server can add the host capacity group and a stage-type default group (ADR-094 D4/D5, #4241) to a full declared set (`TestMaxGroupsAboveSchemaMaxItems`). |
 | `CapacityGroupName` / `DefaultHostCapacity` | `capacity` / 3 | ADR-094 D4 (#4241): every host-dispatched agent stage holds one slot of `host:<host>:capacity`. 3 is the capacity's last rung (ADR-094 A5): no fresh dispatcher declaration for the run's account and the marker's label, and no fishhawkd `--default-host-capacity`. A marker request's own `capacity` never selects it. § "Host capacity group". |
-| `PreviewTargetGroupName` | `preview-target` | The built-in host-scoped group for the host's preview target. The host operator sizes it (ADR-094 A6); its built-in fallback is 1, one preview target per host. |
+| `PreviewTargetGroupName` | `preview-target` | The built-in host-scoped group for the host's preview target. The server adds it to an acceptance stage that ADR-094 A8 classifies local; a stage may also declare it. The host operator sizes it (ADR-094 A6); its built-in fallback is 1, one preview target per host. |
 | `VerifyGroupPrefix` / `DefaultVerifyLimit` | `local-verify:` / 1 | ADR-092 D3 (#4200): a merge-candidate verify-only pass is admitted through `local-verify:<host>`, separate from `local-implement:<host>`. `DefaultVerifyLimit` is the BUILT-IN fallback (ADR-094 A6 rung (c)): one pass per host at a time, because each pass runs the full verify gate, unless the host operator declares `verify` above 1 (a statement that that many gates fit, ideally isolated by `FISHHAWK_GATE_IMAGE`). |
 | `JobHeartbeatTTL` | 2m | A running specialist job counts as a `local-verify` holder only while its runner re-POSTs admission (every 15s) within this window, so a crashed job blocks verify passes for at most about two minutes, not its whole runtime. |
 | `QueueTTL` | 60s | 12× the waiter poll interval, so a live waiter never goes stale. A dead waiter stops blocking the queue within a minute. |

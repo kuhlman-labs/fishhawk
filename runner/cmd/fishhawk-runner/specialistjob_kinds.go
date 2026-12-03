@@ -384,7 +384,11 @@ func probeFileContains(clone, path, literal string) (string, string) {
 
 // probeGoTest runs the named tests in their own fresh clone through
 // execInClone (gate exec seam, verify lock) and maps the test2json
-// classification: green → pass, red → fail, anything else → error.
+// classification: green → pass, red → fail, anything else → error. A
+// runtime-attested OOM kill (gateOOMKilled, ADR-102 A2) is checked FIRST:
+// error / gate_oom_killed, so the probe never matches an expected `fail` on
+// FAIL lines the OOM may have caused (the crosscheck is then inconclusive /
+// probe_error, never fail or pass).
 func (r *specialistJobRun) probeGoTest(ctx context.Context, head string, t sjTests) (string, string) {
 	if strings.TrimSpace(t.Run) == "" {
 		return probeObservedError, probeReasonInvalid
@@ -403,6 +407,9 @@ func (r *specialistJobRun) probeGoTest(ctx context.Context, head string, t sjTes
 	out, code, disp, err := r.execInClone(ctx, clone, runDir, []string{"go", "test", "-json", "-count=1", "-run=" + t.Run, pkgArg})
 	if err != nil {
 		return probeObservedError, cfReasonLockUnavailable
+	}
+	if disp == gateOOMKilled {
+		return probeObservedError, faninReasonGateOOMKilled
 	}
 	switch observed, reason := classifyGoTestJSON(out, code, disp); observed {
 	case cfOutcomeGreen:

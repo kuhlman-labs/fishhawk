@@ -223,8 +223,10 @@ type crewEscalationDecisionBody struct {
 }
 
 // DecideCrewEscalation POSTs /v0/crew-messages/{sequence}/escalation-decision.
-// 4xx/5xx surfaces as *apiError: 400 validation_failed; 403 self_decision /
-// insufficient_scope (write:stages); 404 crew_message_not_found; 409
+// 4xx/5xx surfaces as *apiError: 400 validation_failed; 403
+// crew_escalation_requires_human (any agent identity) / self_decision (a
+// run-bound token) / insufficient_scope (write:stages); 404
+// crew_message_not_found; 409
 // crew_message_already_disposed; 422 crew_message_not_escalation /
 // crew_round_bound_exhausted; 503 crew_message_unconfigured.
 func (c *apiClient) DecideCrewEscalation(ctx context.Context, seq int64, decision, reason string) (*CrewMessageRecord, error) {
@@ -335,11 +337,18 @@ crew_message_unconfigured (503).
 Use this when you, the CAPTAIN, decide a crew ESCALATION: accepted or
 rejected, with a reason recorded on the audit chain.
 
-ELIGIBILITY: needs write:stages; a run-bound agent token is refused
-self_decision — agents never decide their own escalations.
+ELIGIBILITY: needs write:stages; a HUMAN operator only — the backend
+refuses every agent identity (operator-agent, first-officer seat,
+host-dispatcher or watch seat) with crew_escalation_requires_human and a
+run-bound agent token with self_decision. Rulings are not delegable and
+there is no delegated path. An agent holding write:stages is refused
+crew_escalation_requires_human; one lacking it is refused by the scope
+check (insufficient_scope) first.
 
 Tool errors: sequence missing; decision not accepted|rejected;
-validation_failed (400); self_decision / insufficient_scope (403);
+validation_failed (400); crew_escalation_requires_human (403: any agent
+identity); self_decision (403: a run-bound token); insufficient_scope
+(403);
 crew_message_not_found (404); crew_message_already_disposed (409);
 crew_message_not_escalation / crew_round_bound_exhausted (422);
 crew_message_unconfigured (503).
