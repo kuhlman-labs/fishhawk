@@ -166,8 +166,9 @@ func TestMergeWindowResume_CrashSplitReturnsToPlace(t *testing.T) {
 // TestMergeWindowAdmission_HeldEntryStageRestoredAfterClose (fix-up F2, the
 // neighbouring crash point): the W1 settle's verdict AND its return to place
 // committed (A held at its original place) and the process stopped before
-// FailStage C ("dispatched") or before the restore ("failed by the settle"),
-// so the restart resume has no verifying entry to act on and A's implement
+// FailStage C ("dispatched") or before the restore ("failed by the settle",
+// or "failed by another writer" with a non-window reason, fix-up H1), so the
+// restart resume has no verifying entry to act on and A's implement
 // stage is not at its gate. Once the window closes, the first admission
 // completes the stage undo and re-admits A first: A is live verifying under a
 // NEW trigger whose prior_state is the restored gate (succeeded), and B stays
@@ -184,6 +185,16 @@ func TestMergeWindowAdmission_HeldEntryStageRestoredAfterClose(t *testing.T) {
 		{"failed by the settle", func(f *mcqFixture, r *mcqRun, win mergequeue.MergeWindow) {
 			f.exec(`UPDATE stages SET state = 'failed', failure_category = 'C', failure_reason = $1 WHERE id = $2`,
 				mergeWindowReasonBarrier+": operator merge window "+win.ID.String(), r.impl.ID)
+		}},
+		// Fix-up H1: ANOTHER writer failed the stage after the window-refusal
+		// verdict (the dispatched-stale reap of a stage whose spawn the 409
+		// stopped), so failure_reason carries no merge_window_barrier prefix.
+		// The verdict evidence still says the refusal did not finish.
+		// Counterfactual: key the heal on the reason prefix again and A is
+		// ejected pass_not_startable at the first post-close admission: RED.
+		{"failed by another writer", func(f *mcqFixture, r *mcqRun, _ mergequeue.MergeWindow) {
+			f.exec(`UPDATE stages SET state = 'failed', failure_category = 'C', failure_reason = $1 WHERE id = $2`,
+				"dispatched_stale: the stage was dispatched but no runner started; reaped", r.impl.ID)
 		}},
 	}
 	for i, tc := range cases {
@@ -287,7 +298,10 @@ func TestHealMergeWindowRefusalForBegin_FenceIsBounded(t *testing.T) {
 
 // TestMergeWindowResume_CompletesFromTheStepReached (fix-up F2): the resume's
 // completion is idempotent from the step the settle reached and leaves a
-// stage another writer owns alone. "failed by the settle": FailStage C landed
+// stage another writer moved out of the refused pass's state (running)
+// alone; a FAILED stage is restored whatever its reason (fix-up H1, pinned by
+// TestMergeWindowAdmission_HeldEntryStageRestoredAfterClose's "failed by
+// another writer" case). "failed by the settle": FailStage C landed
 // (reason merge_window_barrier) but the restore did not, so the resume only
 // restores (implement succeeded, review awaiting_approval). "running": the
 // stage is neither in the refused pass's state nor at its gate, so nothing is

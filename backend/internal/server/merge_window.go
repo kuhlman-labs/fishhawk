@@ -588,13 +588,18 @@ func (s *Server) newestMergeWindowRefusal(ctx context.Context, runID, stageID uu
 
 // mergeWindowRefusalUnfinished reports whether st is still in the refused
 // pass's state: re-opened (pending, awaiting_host_dispatch), marked for spawn
-// (dispatched), or failed by the settle's own FailStage C but not restored.
+// (dispatched), or failed and not restored. A failed stage qualifies WHATEVER
+// its failure_reason (#5753 fix-up H1): the settle's own FailStage C and a
+// failure another writer recorded after the verdict (the dispatched-stale
+// reap of a stage whose spawn the 409 stopped) look alike here. Every caller
+// holds the verdict EVIDENCE (newestMergeWindowRefusal: the newest
+// merge_candidate_verified is not_executed carrying merge_window_id, with no
+// later trigger and no later re-open row), and that evidence, not the reason
+// prefix, is what says the refusal did not finish.
 func mergeWindowRefusalUnfinished(st *run.Stage) bool {
 	switch st.State {
-	case run.StageStatePending, run.StageStateAwaitingHostDispatch, run.StageStateDispatched:
+	case run.StageStatePending, run.StageStateAwaitingHostDispatch, run.StageStateDispatched, run.StageStateFailed:
 		return true
-	case run.StageStateFailed:
-		return st.FailureReason != nil && strings.HasPrefix(*st.FailureReason, mergeWindowReasonBarrier)
 	}
 	return false
 }
@@ -667,7 +672,9 @@ func (s *Server) restoreMergeWindowRefusedStage(ctx context.Context, stageID uui
 // healMergeWindowRefusalForBegin is begin's no-live-pass arm (fix-up F2): a
 // crash after the W1 return to place but before the settle's FailStage C or
 // restore leaves the entry held at its place with the implement stage still
-// in the refused pass's state, which begin's prior-state refusal would eject
+// in the refused pass's state (or failed by another writer after the verdict,
+// such as the dispatched-stale reap: fix-up H1 keys on the verdict evidence,
+// not the failure reason), which begin's prior-state refusal would eject
 // pass_not_startable at the first admission after close. A stage with no
 // unfinished refusal is answered unchanged WITHOUT taking its fence, so the
 // arms after this one (the superseded-fix-up and pending-replacement arms)

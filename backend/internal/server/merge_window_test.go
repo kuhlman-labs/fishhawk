@@ -218,6 +218,226 @@ func TestMergeWindowPassStart_HoldsTheLineRefusalKeepsPhase(t *testing.T) {
 	f.requireState(b, mergequeue.StateHeld, "")
 }
 
+// mwAdmitHeld frees A's line and admits B through the STORE before any window
+// opens (AdmitNext itself bars admission under a standing window), answering
+// B's held entry before admission and its admitted entry. A window opened
+// after this is the "window commits between AdmitNext and begin" interleaving,
+// so only the pass-start barrier can refuse B's pass.
+func mwAdmitHeld(f *mcqFixture, a, b *mcqRun) (held, admitted mergequeue.Entry) {
+	f.t.Helper()
+	held = f.requireState(b, mergequeue.StateHeld, "")
+	f.freeLine(a)
+	runRow, err := f.repo.GetRun(context.Background(), b.id)
+	if err != nil {
+		f.t.Fatalf("get run: %v", err)
+	}
+	adm, err := f.store.AdmitNext(context.Background(), mergequeue.Base{AccountID: runRow.AccountID, Repo: runRow.Repo, BaseRef: mcqBase})
+	if err != nil || !adm.Admitted || adm.Entry == nil || adm.Entry.RunID != b.id {
+		f.t.Fatalf("admit B: %+v %v", adm, err)
+	}
+	return held, *adm.Entry
+}
+
+// mwStageRow appends a system row of category on r's implement stage BY
+// CONSTRUCTION and answers its sequence.
+func mwStageRow(f *mcqFixture, r *mcqRun, category string, payload any) int64 {
+	f.t.Helper()
+	raw, _ := json.Marshal(payload)
+	kind, subject := audit.ActorSystem, mergeCandidateSystemSubject
+	stage := r.impl.ID
+	e, err := f.audit.AppendChained(context.Background(), audit.ChainAppendParams{
+		RunID: r.id, StageID: &stage, Timestamp: time.Now().UTC(), Category: category,
+		ActorKind: &kind, ActorSubject: &subject, Payload: raw,
+	})
+	if err != nil {
+		f.t.Fatalf("append %s: %v", category, err)
+	}
+	return e.Sequence
+}
+
+// mwRequireBarrierRefusal asserts a TRANSIENT merge_window_barrier refusal
+// and no start.
+func mwRequireBarrierRefusal(t *testing.T, start *mergeCandidateVerifyStart, refusal *mergeCandidateVerifyRefusal) {
+	t.Helper()
+	if start != nil || refusal == nil || !refusal.Transient || !strings.HasPrefix(refusal.Reason, mergeWindowReasonBarrier) {
+		t.Fatalf("start = %+v refusal = %+v, want a Transient merge_window_barrier refusal", start, refusal)
+	}
+}
+
+// TestMergeWindowPassStart_Refused (#5753 fix-up H2): every gated pass-start
+// site under a window that commits after AdmitNext.
+//   - (a) base_advance through QUEUE ADMISSION: the Transient barrier
+//     refusal un-admits B to held at its original place (not ejected
+//     pass_not_startable), no trigger, the stage untouched.
+//   - (b) a candidate_id (train) start is refused through StartCandidatePass:
+//     no trigger, the candidate's pass_started_at stays NULL, the stage is
+//     not re-opened.
+//   - (c) a fan_in start is NOT gated: it triggers under the standing window.
+//   - (d) beginSupersededFixupPass (X3) through queue admission: with a window
+//     standing it refuses Transient and B returns to held at its place; with
+//     none, the conversion trigger lands (supersedes the D6 fix-up) and B
+//     verifies.
+//   - (e) begin's PENDING REPLACEMENT site refuses Transient under the window
+//     and the live pass still targets the old head.
+//
+// Counterfactuals: make mergeWindowBarrierRefusal non-Transient and (a) and
+// (d) eject B pass_not_startable: RED; remove the fan_in bypass in
+// appendMergeCandidateTriggerGated and (c) is refused: RED; remove the
+// barrier check at the pending-replacement site and (e) answers the
+// non-transient replacement-failed refusal: RED; drop StartCandidatePass's
+// window check and (b) appends the train trigger: RED.
+func TestMergeWindowPassStart_Refused(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("a base_advance through queue admission returns to held", func(t *testing.T) {
+		f := newMCQFixture(t)
+		a, b := f.wave()
+		held, adm := mwAdmitHeld(f, a, b)
+		f.openWindow(f.windowBase(b), 520)
+		triggers := len(f.triggers(b))
+
+		res := f.srv.admitMergeCandidateEntry(ctx, adm)
+		eb := f.requireState(b, mergequeue.StateHeld, "") // not ejected pass_not_startable
+		if res.outcome != admitReturnedToHeld || res.refusal == nil || !strings.Contains(res.refusal.Reason, mergeWindowReasonBarrier) {
+			t.Fatalf("admission = %+v, want returned to held on the merge_window_barrier refusal", res)
+		}
+		if eb.Phase != "" || !eb.EnqueuedAt.Equal(held.EnqueuedAt) {
+			t.Fatalf("B = held/%q enqueued %v, want held with no phase at its original %v", eb.Phase, eb.EnqueuedAt, held.EnqueuedAt)
+		}
+		if n := len(f.triggers(b)); n != triggers {
+			t.Fatalf("B triggers = %d, want %d (no trigger under the window)", n, triggers)
+		}
+		if st := f.stageState(b.impl.ID); st != run.StageStateSucceeded {
+			t.Fatalf("B implement = %s, want succeeded (not re-opened)", st)
+		}
+	})
+
+	t.Run("b candidate_id trigger refused through StartCandidatePass", func(t *testing.T) {
+		f := newMCQFixture(t)
+		_, b := f.wave()
+		eb := f.requireState(b, mergequeue.StateHeld, "")
+		cand := f.mqtCandidate(f.mqtTrainRow(2), eb.ID, 1, string(mergequeue.CandidateVerifying))
+		f.openWindow(f.windowBase(b), 521)
+		triggers := len(f.triggers(b))
+
+		start, refusal := f.srv.beginMergeCandidateVerifyPass(ctx, b.id, mergeCandidateVerifyParams{
+			Branch: b.branch, BaseRef: mcqBase, HeadSHA: eb.AnchoredHeadSHA, Cause: mergeCandidateCauseTrainCandidate,
+			CandidateID: cand.String(), DiffBaseSHA: strings.Repeat("d", 40),
+		}, mergeCandidateSystemActor())
+		mwRequireBarrierRefusal(t, start, refusal)
+		if n := len(f.triggers(b)); n != triggers {
+			t.Fatalf("B triggers = %d, want %d (nothing written)", n, triggers)
+		}
+		var unstarted bool
+		if err := f.pool.QueryRow(ctx, `SELECT pass_started_at IS NULL FROM merge_queue_candidates WHERE id = $1`, cand).Scan(&unstarted); err != nil || !unstarted {
+			t.Fatalf("candidate pass_started_at unset = %v (%v), want NULL (nothing written)", unstarted, err)
+		}
+		if st := f.stageState(b.impl.ID); st != run.StageStateSucceeded {
+			t.Fatalf("B implement = %s, want succeeded (not re-opened)", st)
+		}
+	})
+
+	t.Run("c fan_in start is not gated", func(t *testing.T) {
+		f := newMCQFixture(t)
+		_, b := f.wave()
+		eb := f.requireState(b, mergequeue.StateHeld, "")
+		win := f.openWindow(f.windowBase(b), 522)
+		triggers := len(f.triggers(b))
+
+		start, refusal := f.srv.beginMergeCandidateVerifyPass(ctx, b.id, mergeCandidateVerifyParams{
+			Branch: b.branch, BaseRef: mcqBase, HeadSHA: eb.AnchoredHeadSHA, Cause: mergeCandidateCauseFanIn,
+		}, mergeCandidateSystemActor())
+		if refusal != nil || start == nil || start.State != mergeCandidateStateInFlight || !start.Triggered {
+			t.Fatalf("start = %+v refusal = %+v, want a fan_in pass triggered under the window", start, refusal)
+		}
+		ts := f.triggers(b)
+		if len(ts) != triggers+1 || ts[len(ts)-1].Cause != mergeCandidateCauseFanIn {
+			t.Fatalf("B triggers = %+v, want one new fan_in trigger", ts)
+		}
+		if got, err := f.store.MergeWindowForBase(ctx, win.Base()); err != nil || got == nil || got.ID != win.ID {
+			t.Fatalf("window = %+v, %v; want %s still standing", got, err, win.ID)
+		}
+	})
+
+	t.Run("d superseded fix-up conversion", func(t *testing.T) {
+		for _, withWindow := range []bool{true, false} {
+			name := "no window proceeds"
+			if withWindow {
+				name = "window refuses transient and returns to place"
+			}
+			t.Run(name, func(t *testing.T) {
+				f := newMCQFixture(t)
+				a, b := f.wave()
+				// B's implement stage is re-opened behind a queued ADR-090 D6
+				// fix-up that the operator's rerun superseded (the marker names
+				// it), so begin reaches beginSupersededFixupPass.
+				tSeq := mwStageRow(f, b, CategoryStageFixupTriggered, map[string]any{
+					"delegated": mergeCandidateDelegatedRule, "prior_state": string(run.StageStateSucceeded),
+					"reparked_review_stage_id": b.review.ID.String(), "concern_ids": []string{}})
+				mwStageRow(f, b, CategoryStageFixupSuperseded, stageFixupSupersededPayload{
+					TriggerSequence: tSeq, SupersededBy: fixupSupersededByVerifyRerun, Reason: "operator_rerun: x"})
+				f.setStage(b.impl.ID, run.StageStatePending)
+				held, adm := mwAdmitHeld(f, a, b)
+				if withWindow {
+					f.openWindow(f.windowBase(b), 523)
+				}
+				triggers := len(f.triggers(b))
+
+				res := f.srv.admitMergeCandidateEntry(ctx, adm)
+				ts := f.triggers(b)
+				if withWindow {
+					eb := f.requireState(b, mergequeue.StateHeld, "") // not ejected pass_not_startable
+					if res.outcome != admitReturnedToHeld || res.refusal == nil || !strings.Contains(res.refusal.Reason, mergeWindowReasonBarrier) {
+						t.Fatalf("admission = %+v, want returned to held on the merge_window_barrier refusal", res)
+					}
+					if eb.Phase != "" || !eb.EnqueuedAt.Equal(held.EnqueuedAt) {
+						t.Fatalf("B = held/%q enqueued %v, want held at its original %v", eb.Phase, eb.EnqueuedAt, held.EnqueuedAt)
+					}
+					if len(ts) != triggers {
+						t.Fatalf("B triggers = %d, want %d (no conversion under the window)", len(ts), triggers)
+					}
+					if st := f.stageState(b.impl.ID); st != run.StageStatePending {
+						t.Fatalf("B implement = %s, want still pending behind its fix-up", st)
+					}
+					return
+				}
+				if res.refusal != nil || res.start == nil || !res.start.Triggered || res.start.SupersededFixupSequence != tSeq {
+					t.Fatalf("admission = %+v, want the conversion of fix-up %d", res, tSeq)
+				}
+				if len(ts) != triggers+1 || ts[len(ts)-1].SupersedesFixupTriggerSequence != tSeq {
+					t.Fatalf("B triggers = %+v, want one conversion trigger superseding %d", ts, tSeq)
+				}
+				if eb := f.requireState(b, mergequeue.StateLive, ""); eb.Phase != mergequeue.PhaseVerifying {
+					t.Fatalf("B = live/%s, want live/verifying", eb.Phase)
+				}
+			})
+		}
+	})
+
+	t.Run("e pending replacement refused", func(t *testing.T) {
+		f := newMCQFixture(t)
+		a, _ := f.wave()
+		before := f.requireState(a, mergequeue.StateLive, "")
+		if st := f.stageState(a.impl.ID); st != run.StageStatePending && st != run.StageStateAwaitingHostDispatch {
+			t.Fatalf("A implement = %s, want re-opened and undispatched (the replacement arm's state)", st)
+		}
+		f.openWindow(f.windowBase(a), 524)
+		ts := f.triggers(a)
+
+		start, refusal := f.srv.beginMergeCandidateVerifyPass(ctx, a.id, mergeCandidateVerifyParams{
+			Branch: a.branch, BaseRef: mcqBase, HeadSHA: "a2", Cause: mergeCandidateCauseBaseAdvance,
+		}, mergeCandidateSystemActor())
+		mwRequireBarrierRefusal(t, start, refusal)
+		after := f.triggers(a)
+		if len(after) != len(ts) || after[len(after)-1].ExpectedHeadSHA != ts[len(ts)-1].ExpectedHeadSHA {
+			t.Fatalf("A triggers = %+v, want unchanged (the live pass still targets %s)", after, ts[len(ts)-1].ExpectedHeadSHA)
+		}
+		if e := f.requireState(a, mergequeue.StateLive, ""); e.Phase != before.Phase {
+			t.Fatalf("A phase = %q, want %q (nothing committed)", e.Phase, before.Phase)
+		}
+	})
+}
+
 // --- X1 / W1 / C1: the slot-grant checks ---
 
 // TestMergeWindowSlotGrant_ReturnsEntryToPlace (the pre-check): A verifies

@@ -2619,7 +2619,11 @@ REST verbs). Delivery is PARTIAL; the remaining lines are listed at the end.
   window still stands, the restart resume's `return_to_place` completes the
   same undo for a verifying entry, and the first admission after close
   completes the stage half for an entry the W1 return already held, so the
-  pass starts only from a new admission at the restored gate.
+  pass starts only from a new admission at the restored gate. The evidence,
+  not the stage's `failure_reason`, decides: a stage another writer failed
+  after the verdict (the dispatched-stale reap of a stage whose spawn the
+  409 stopped) is restored to the trigger's `prior_state` too, so the held
+  entry is re-admitted first rather than ejected `pass_not_startable`.
 - **Return-to-place revision (C8).** The return reuses the un-admit
   transition: it does not change `train_revision` or the live candidates
   (store test `store_window_barrier_test.go`).
