@@ -1009,6 +1009,22 @@ func TestKnownCategories_MergeQueueCandidateInvalidated(t *testing.T) {
 	}
 }
 
+// TestKnownCategories_MergeQueueCandidateBuilt pins the E115.5 / #5648
+// (ADR-150 D2) registration: the train build appends
+// merge_queue_candidate_built on the built entry's own run chain once its
+// candidate commit is marked built (server/merge_queue_train_build.go). An
+// unregistered category reddens TestKnownCategoriesCoversEmittedCategories
+// once the writer lands and is un-awaitable through fishhawk_await_audit. The
+// row is run-bound-readable under ADR-106 (its payload carries only its own
+// run's candidate, position and head, never another run's id or head and
+// never the C(k-1) or C(k) SHAs); the ADR-106 registry flag that will
+// classify it does not exist yet (E89).
+func TestKnownCategories_MergeQueueCandidateBuilt(t *testing.T) {
+	if !IsKnownCategory("merge_queue_candidate_built") {
+		t.Fatal("merge_queue_candidate_built is not in KnownCategories; fishhawk_await_audit would reject a wait armed on it")
+	}
+}
+
 // TestKnownCategories_MergeQueueResumed pins the E87.7 / #4298 (ADR-093 D8)
 // registration: the restart resume appends merge_queue_resumed before every
 // action it takes on a live head-of-line entry

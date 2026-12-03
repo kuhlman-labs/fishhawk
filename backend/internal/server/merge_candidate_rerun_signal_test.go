@@ -234,3 +234,60 @@ func headWriter(category string) func(t *testing.T, sd *rebaseSeed) {
 		seedMCVRow(sd, &impl.ID, category, map[string]any{"head_sha": "f00d"})
 	}
 }
+
+// trainSignalCandidate is a train candidate commit C(k), never the run head.
+const trainSignalCandidate = "c5648c5648c5648c5648c5648c5648c5648c5648"
+
+// seedTrainSignalVerdict appends a train merge_candidate_verified row for the
+// candidate commit, by construction (candidate_id and diff_base_sha set).
+func seedTrainSignalVerdict(sd *rebaseSeed, stageID uuid.UUID, result string) {
+	seedMCVRow(sd, &stageID, CategoryMergeCandidateVerified, mergeCandidateVerifiedPayload{
+		HeadSHA: trainSignalCandidate, Cause: mergeCandidateCauseTrainCandidate, VerifyCommand: mcvCommand,
+		Result: result, OutputUntrusted: true, CandidateID: mcvCandidateID, DiffBaseSHA: mcvDiffBase,
+	})
+}
+
+// TestMergeCandidateRerunSignal_IgnoresNewerTrainVerdict (#5648 S4): a
+// depth-1 failed verdict at the run head H, then a NEWER (a) passed and (b)
+// failed train verdict for the candidate commit C. The signal stays the
+// depth-1 rerun_failed_verify block for H in both. Mechanism: without the
+// selection filter newestEntry picks the train row, so (a) answers no signal
+// and (b) advertises C.
+func TestMergeCandidateRerunSignal_IgnoresNewerTrainVerdict(t *testing.T) {
+	for _, result := range []string{mergeCandidateResultPassed, mergeCandidateResultFailed} {
+		t.Run("newer "+result+" train verdict", func(t *testing.T) {
+			sd := seedMCVRebase(t, upToDateRebaseStub())
+			impl, _, fSeq := seedFailedRebaseHead(t, sd)
+			seedTrainSignalVerdict(sd, impl.ID, result)
+			got, body := getRerunSignal(t, sd)
+			if got == nil {
+				t.Fatalf("merge_candidate_rerun absent, want the depth-1 block for %s:\n%s", rebaseNewHeadSHA, body)
+			}
+			if got.HeadSHA != rebaseNewHeadSHA || got.FailedSequence != fSeq || got.Cause != mergeCandidateCauseBaseAdvance {
+				t.Errorf("block = %+v, want head %s failed %d (the train row for %s is never selected)",
+					got, rebaseNewHeadSHA, fSeq, trainSignalCandidate)
+			}
+		})
+	}
+}
+
+// TestMergeCandidateRerunSignal_IgnoresTrainTrigger (#5648 R9): after the
+// depth-1 red, a train pass ran on the implement stage (its trigger, its
+// passed train verdict, the stage restored to its gate). The signal stays.
+// Mechanism: the train trigger follows the failed verdict, so without the
+// trigger-loop fence the loop answers nil (the verdict filter alone does not
+// save it).
+func TestMergeCandidateRerunSignal_IgnoresTrainTrigger(t *testing.T) {
+	sd := seedMCVRebase(t, upToDateRebaseStub())
+	impl, _, fSeq := seedFailedRebaseHead(t, sd)
+	seedMCVRow(sd, &impl.ID, CategoryStageMergeCandidateVerifyTriggered, mergeCandidateVerifyTrigger{
+		Branch: "fishhawk-queue/main/" + mcvCandidateID, BaseRef: rebaseBaseRef, ExpectedHeadSHA: trainSignalCandidate,
+		Cause: mergeCandidateCauseTrainCandidate, VerifyCommand: mcvCommand,
+		PriorState: string(run.StageStateSucceeded), CandidateID: mcvCandidateID, DiffBaseSHA: mcvDiffBase,
+	})
+	seedTrainSignalVerdict(sd, impl.ID, mergeCandidateResultPassed)
+	got, body := getRerunSignal(t, sd)
+	if got == nil || got.HeadSHA != rebaseNewHeadSHA || got.FailedSequence != fSeq {
+		t.Fatalf("block = %+v, want the depth-1 block for %s failed %d after a train pass:\n%s", got, rebaseNewHeadSHA, fSeq, body)
+	}
+}

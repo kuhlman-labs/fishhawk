@@ -422,3 +422,31 @@ func TestClassifyVouchedHead_DirectKeepsScenarioEvidence(t *testing.T) {
 		})
 	}
 }
+
+// TestClassifyVouchedHead_TrainRowNeverReference (#5648 slice 0a, ADR-150
+// D3): a passed TRAIN row names the candidate commit C(k), which carries other
+// entries' content, so it is never the vouch probe's verified reference. The
+// fixture seeds an older gated head E and a NEWER passed train row at X
+// (candidate_id set). Mechanism: without mergeCandidateTrainRow's exclusion in
+// newestVerifiedHeadExcept the reference is X, X...H is an edit and the vouch
+// exempts the head (not_required, the #4368 bypass); with it the reference is
+// E and E...H brings in base commit B (base_advance).
+func TestClassifyVouchedHead_TrainRowNeverReference(t *testing.T) {
+	g := newMCGateFixture(t, mcvUndelegatedSpecYAML)
+	g.appendRow(nil, "pull_request_opened", map[string]any{"head_sha": vrefOlderGated})
+	impl := g.impl.ID
+	g.appendRow(&impl, CategoryMergeCandidateVerified, mergeCandidateVerifiedPayload{
+		HeadSHA: vrefNewerCandidate, Cause: mergeCandidateCauseTrainCandidate, VerifyCommand: mcvCommand,
+		Result: mergeCandidateResultPassed, OutputUntrusted: true,
+		CandidateID: "cand-5648-vouch", DiffBaseSHA: vrefOlderGated,
+	})
+	g.gh.compares = vrefCompares()
+	cause, err := g.s.classifyVouchedHead(context.Background(), g.runRow(t), mcvHead)
+	if err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if cause != mergeCandidateCauseBaseAdvance {
+		t.Errorf("cause = %q, want base_advance: the train row at X must never be the verified reference", cause)
+	}
+	assertCompareKeys(t, g, compareKey(vrefOlderGated, mcvHead), compareKey(mcvBaseRef, mcvHead))
+}

@@ -184,7 +184,9 @@ func (s *Server) newestVerifiedHead(ctx context.Context, runID uuid.UUID, exclud
 // for which excluded reports true:
 //
 //   - the head_sha of a runner-gated report (mergeCandidateRunnerGatedCategories);
-//   - the head_sha of a passed merge_candidate_verified row;
+//   - the head_sha of a passed DEPTH-1 merge_candidate_verified row (a train
+//     row, mergeCandidateTrainRow, names the candidate commit C(k), never a
+//     run head, so it is never a reference: ADR-150 D3, #5648);
 //   - ONLY in enforce mode, the to_head of a merge_candidate_verdict_transferred
 //     row — matching newestMergeCandidateVerdict's rollback contract, so
 //     switching enforce → off/shadow revokes a transfer here too.
@@ -225,7 +227,7 @@ func (s *Server) newestVerifiedHeadExcept(ctx context.Context, runID uuid.UUID, 
 	}
 	for _, e := range verified {
 		var p mergeCandidateVerifiedPayload
-		if json.Unmarshal(e.Payload, &p) != nil || p.Result != mergeCandidateResultPassed {
+		if json.Unmarshal(e.Payload, &p) != nil || p.Result != mergeCandidateResultPassed || mergeCandidateTrainRow(p) {
 			continue
 		}
 		consider(p.HeadSHA, e.Sequence)
@@ -245,4 +247,16 @@ func (s *Server) newestVerifiedHeadExcept(ctx context.Context, runID uuid.UUID, 
 		}
 	}
 	return newest, nil
+}
+
+// mergeCandidateTrainRow reports whether a merge_candidate_verified row is a
+// speculative-train candidate verdict (ADR-150 D3): only a train row carries
+// candidate_id (mergeCandidateVerifiedPayload.CandidateID). Its head_sha is
+// the candidate commit C(k) = merge(C(k-1), H(k)), which carries other
+// entries' content, so every depth-1 reader (the vouch reference, the gate
+// view's transfer scan, the operator re-run's verdict scan, the eject route
+// scan, the restart resume's re-dispatch count and the rerun signal) skips it
+// and answers exactly as if the row were absent (#5648 slice 0a).
+func mergeCandidateTrainRow(p mergeCandidateVerifiedPayload) bool {
+	return p.CandidateID != ""
 }
