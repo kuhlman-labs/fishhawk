@@ -511,7 +511,7 @@ INTERNAL categories only.
   earliest settled row anchors it. The lineage-keyed bound extends ADR-151's
   per-campaign bound; recording it needs a Captain-ratified ADR-151 note (an
   operator follow-up).
-- **Traffic-independent sweep** (`RunWatchHoldSweep`, every
+- **Traffic-independent sweep** (`StartWatchHoldSweep`, every
   `WatchHoldSweepInterval` = 60 s, started in `serve.go`). Each tick lists
   EVERY `run_dispatch_hold_set` row (`ListAll`, no limit, no account filter,
   no time window) and keeps every run with a watch-protected row, TERMINAL

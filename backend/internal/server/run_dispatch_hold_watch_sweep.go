@@ -99,12 +99,22 @@ type holdSweepTick struct {
 	KeysSkipped   int
 }
 
-// RunWatchHoldSweep sweeps once at boot and then on every interval tick,
-// returning when ctx is cancelled. It joins bgHoldNotices, so Server.Shutdown
-// drains it.
-func (s *Server) RunWatchHoldSweep(ctx context.Context, interval time.Duration) {
+// StartWatchHoldSweep starts the watch-hold sweep on its own goroutine and
+// returns. It joins bgHoldNotices BEFORE the goroutine starts, so a
+// Server.Shutdown that follows at once still drains the sweep: an Add from a
+// zero counter inside the goroutine would race Shutdown's Wait.
+func (s *Server) StartWatchHoldSweep(ctx context.Context, interval time.Duration) {
 	s.bgHoldNotices.Add(1)
-	defer s.bgHoldNotices.Done()
+	go func() {
+		defer s.bgHoldNotices.Done()
+		s.runWatchHoldSweep(ctx, interval)
+	}()
+}
+
+// runWatchHoldSweep sweeps once at boot and then on every interval tick,
+// returning when ctx is cancelled. StartWatchHoldSweep owns its
+// bgHoldNotices registration.
+func (s *Server) runWatchHoldSweep(ctx context.Context, interval time.Duration) {
 	st := newHoldSweepState()
 	s.sweepWatchHolds(ctx, st)
 	ticker := time.NewTicker(interval)

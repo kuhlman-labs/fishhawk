@@ -275,7 +275,7 @@ func TestHoldSweep_RunLoopTicksUntilCancelled(t *testing.T) {
 	t.Cleanup(func() { holdSweepEvaluate = prev })
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { f.s.RunWatchHoldSweep(ctx, time.Millisecond); close(done) }()
+	go func() { f.s.runWatchHoldSweep(ctx, time.Millisecond); close(done) }()
 	select {
 	case <-ticked:
 	case <-time.After(10 * time.Second):
@@ -617,4 +617,41 @@ func TestHoldSweep_DelayKeyNotSettledOnFailure(t *testing.T) {
 			t.Errorf("tick at the backoff's end = %+v, rows %v; want the key re-evaluated and a second claim", tick, holdDelayRowsByPhase(f, anchor))
 		}
 	})
+}
+
+// holdSweepListObserver records whether the sweep's set-row listing ran.
+type holdSweepListObserver struct {
+	audit.Repository
+	mu     sync.Mutex
+	listed bool
+}
+
+func (o *holdSweepListObserver) ListAll(ctx context.Context, p audit.ListAllParams) ([]*audit.Entry, error) {
+	o.mu.Lock()
+	o.listed = true
+	o.mu.Unlock()
+	return o.Repository.ListAll(ctx, p)
+}
+
+// StartWatchHoldSweep registers with bgHoldNotices before its goroutine
+// starts, so a drain that follows at once (serve.go's Shutdown after an early
+// cancel) waits for the boot sweep instead of racing an Add from zero.
+// Counterfactual: an Add inside the goroutine lets the drain return before the
+// boot sweep lists, and the race detector flags the Add/Wait pair.
+func TestHoldSweep_StartRegistersBeforeDrain(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		f := newHoldNoticeFixture(t)
+		obs := &holdSweepListObserver{Repository: f.s.cfg.AuditRepo}
+		f.s.cfg.AuditRepo = obs
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		f.s.StartWatchHoldSweep(ctx, time.Hour)
+		f.s.waitHoldNotices()
+		obs.mu.Lock()
+		listed := obs.listed
+		obs.mu.Unlock()
+		if !listed {
+			t.Fatalf("iteration %d: the drain returned before the boot sweep listed set rows", i)
+		}
+	}
 }

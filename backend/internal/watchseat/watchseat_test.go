@@ -232,11 +232,11 @@ func TestAllowLists_Pinned(t *testing.T) {
 	if got := Tools(); !reflect.DeepEqual(got, wantTools) {
 		t.Errorf("Tools() drifted from the reviewed allow-list:\n got  %v\n want %v", got, wantTools)
 	}
-	// The aliasing arm mutates the first PENDING tool, found by name: its
-	// index moves as tools go live (#5845 made Tools()[1] live).
-	pendingIdx := slices.IndexFunc(Tools(), func(tool Tool) bool { return tool.Name == "fishhawk_hold_dispatch" })
+	// The aliasing arm mutates a PENDING tool, found by name: indices move as
+	// tools go live (#5845 made the crew tools live, #5714 hold_dispatch).
+	pendingIdx := slices.IndexFunc(Tools(), func(tool Tool) bool { return tool.Name == "fishhawk_promote_queued_stage" })
 	if pendingIdx < 0 || Tools()[pendingIdx].Status != StatusPending {
-		t.Fatalf("fishhawk_hold_dispatch is not a pending tool entry: %v", Tools())
+		t.Fatalf("fishhawk_promote_queued_stage is not a pending tool entry: %v", Tools())
 	}
 	r := Routes()
 	r[0].Status = StatusPending

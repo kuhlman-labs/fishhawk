@@ -4439,7 +4439,7 @@ func runServe(args []string, logSink io.Writer) int {
 	// lapsed episodes, repairs a lost supersede release, retries pending hold
 	// notices and escalates crossed delay multiples with no client reading a
 	// held run. It enumerates every set row each tick (no window).
-	go srv.RunWatchHoldSweep(ctx, server.WatchHoldSweepInterval)
+	srv.StartWatchHoldSweep(ctx, server.WatchHoldSweepInterval)
 	logger.Info("watch-hold sweep started", slog.Duration("interval", server.WatchHoldSweepInterval))
 
 	errCh := make(chan error, 1)
