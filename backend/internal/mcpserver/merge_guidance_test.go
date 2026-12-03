@@ -69,6 +69,7 @@ func mergeGuidanceNoUndeterminedDemand(t *testing.T, surface, text string) {
 // TestMergeRun_DescriptionStatesMergeGuidance pins one anchor per folded rule on
 // the SERVED fishhawk_merge_run description.
 func TestMergeRun_DescriptionStatesMergeGuidance(t *testing.T) {
+	t.Parallel()
 	desc := fixupGuidanceDescription(t, fixupGuidanceTools(t), "fishhawk_merge_run")
 
 	mergeGuidanceRequire(t, "fishhawk_merge_run description", desc, []struct{ rule, anchor string }{
@@ -116,6 +117,7 @@ func TestMergeRun_DescriptionStatesMergeGuidance(t *testing.T) {
 // checks_pending checkpoint and asserts the bounded-wait sentence is appended
 // after the byte-unchanged lead sentence, with no number in it (rule 9).
 func TestMergeRun_ChecksPendingNamesBoundedWait(t *testing.T) {
+	t.Parallel()
 	out := checksPendingOutput(5, time.Now(), nil)
 	if out.Status != "checks_pending" {
 		t.Fatalf("status = %q, want checks_pending", out.Status)
@@ -143,6 +145,7 @@ func TestMergeRun_ChecksPendingNamesBoundedWait(t *testing.T) {
 // branch protection, and free of the phrase the timeout control forbids (rule
 // 15).
 func TestMergeRun_TimeoutNamesAuditCompleteRead(t *testing.T) {
+	t.Parallel()
 	out := runMergeAdvisory(t, mergeAdvisoryFake("", ""))
 	for _, want := range []string{
 		"BLOCKED",
@@ -166,6 +169,7 @@ func TestMergeRun_TimeoutNamesAuditCompleteRead(t *testing.T) {
 // passes through verbatim, so the refusal's own "nothing recorded, merged or
 // queued" text is never contradicted.
 func TestMergeOverlapOutput_ReasonSaysMergeOnceSettled(t *testing.T) {
+	t.Parallel()
 	const serverMsg = "another live run's implement stage scopes a path this pull request changes; nothing recorded, merged or queued"
 	ae := &apiError{
 		StatusCode: http.StatusConflict,
@@ -198,6 +202,7 @@ func TestMergeOverlapOutput_ReasonSaysMergeOnceSettled(t *testing.T) {
 // TestVouchCommit_DescriptionStatesApprovalAndOrder pins rules 3 and 5 on the
 // SERVED fishhawk_vouch_commit description (approval condition R5a included).
 func TestVouchCommit_DescriptionStatesApprovalAndOrder(t *testing.T) {
+	t.Parallel()
 	desc := fixupGuidanceDescription(t, fixupGuidanceTools(t), "fishhawk_vouch_commit")
 
 	mergeGuidanceRequire(t, "fishhawk_vouch_commit description", desc, []struct{ rule, anchor string }{
@@ -216,6 +221,7 @@ func TestVouchCommit_DescriptionStatesApprovalAndOrder(t *testing.T) {
 // TestVouchCommit_OutputSchemaCarriesApprovalNote reads the approval_note
 // property description off the SERVED output schema.
 func TestVouchCommit_OutputSchemaCarriesApprovalNote(t *testing.T) {
+	t.Parallel()
 	note := fixupGuidanceOutputPropertyDescription(t, fixupGuidanceTools(t), "fishhawk_vouch_commit", "approval_note")
 	mergeGuidanceRequire(t, "approval_note output-schema description", note, []struct{ rule, anchor string }{
 		{"R5a", "if this pull request is headed for merge"},
@@ -230,6 +236,7 @@ func TestVouchCommit_OutputSchemaCarriesApprovalNote(t *testing.T) {
 // carries the populated approval_note: re-approval named, the order named, and
 // the wording conditional on a pull request headed for merge (R5a).
 func TestVouchCommit_SuccessCarriesApprovalNote(t *testing.T) {
+	t.Parallel()
 	_, srv := newVouchFakeBackend(t)
 	r := newResolver(srv, nil)
 	_, out, err := r.vouchCommit(context.Background(), nil, VouchCommitInput{
@@ -258,6 +265,7 @@ func TestVouchCommit_SuccessCarriesApprovalNote(t *testing.T) {
 // TestVouchCommit_FailureCarriesNoApprovalNote: a refused vouch recorded
 // nothing, so it must not advise re-approving a head that did not move.
 func TestVouchCommit_FailureCarriesNoApprovalNote(t *testing.T) {
+	t.Parallel()
 	fb, srv := newVouchFakeBackend(t)
 	fb.vouchStatus = http.StatusNotFound
 	fb.vouchErrBody = `{"error":{"code":"run_not_found","message":"no such run"}}`
@@ -278,6 +286,7 @@ func TestVouchCommit_FailureCarriesNoApprovalNote(t *testing.T) {
 // server/session pair, the registered tool, and the populated field in the
 // structured response.
 func TestVouchCommit_ApprovalNoteCrossesMCPBoundary(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, backend := newVouchFakeBackend(t)
 	resolver := newResolver(backend, nil)
@@ -329,6 +338,7 @@ func TestVouchCommit_ApprovalNoteCrossesMCPBoundary(t *testing.T) {
 // the SERVED fishhawk_get_gate_view description, and approval condition R1: the
 // checklist must not demand an empty undetermined[].
 func TestGetGateView_DescriptionStatesPreApprovalChecklist(t *testing.T) {
+	t.Parallel()
 	desc := fixupGuidanceDescription(t, fixupGuidanceTools(t), "fishhawk_get_gate_view")
 
 	mergeGuidanceRequire(t, "fishhawk_get_gate_view description", desc, []struct{ rule, anchor string }{
@@ -360,6 +370,7 @@ func TestGetGateView_DescriptionStatesPreApprovalChecklist(t *testing.T) {
 // parent with NO declared verify command is not confirmed, so the text states it
 // only behind the verify-only pass.
 func TestRebaseRunBranch_DescriptionStatesParentReviewRound(t *testing.T) {
+	t.Parallel()
 	desc := fixupGuidanceDescription(t, fixupGuidanceTools(t), "fishhawk_rebase_run_branch")
 
 	mergeGuidanceRequire(t, "fishhawk_rebase_run_branch description", desc, []struct{ rule, anchor string }{
@@ -379,6 +390,7 @@ func TestRebaseRunBranch_DescriptionStatesParentReviewRound(t *testing.T) {
 // TestReconcileMerge_DescriptionStatesSettledRunIsNotAnError pins rule 4 on the
 // SERVED fishhawk_reconcile_merge description, including the conditional (R5b).
 func TestReconcileMerge_DescriptionStatesSettledRunIsNotAnError(t *testing.T) {
+	t.Parallel()
 	desc := fixupGuidanceDescription(t, fixupGuidanceTools(t), "fishhawk_reconcile_merge")
 
 	mergeGuidanceRequire(t, "fishhawk_reconcile_merge description", desc, []struct{ rule, anchor string }{
@@ -395,6 +407,7 @@ func TestReconcileMerge_DescriptionStatesSettledRunIsNotAnError(t *testing.T) {
 // keeps the server message AND gains the conditional settled-run hint; a 409
 // reconcile_merge_pr_not_merged is left UNWRAPPED.
 func TestReconcileMerge_NotApplicableWrappedWithSettledHint(t *testing.T) {
+	t.Parallel()
 	t.Run("not_applicable is wrapped", func(t *testing.T) {
 		r := mergeRecoveryResolver(t, func(w http.ResponseWriter, _ *http.Request) {
 			writeJSONErr(w, http.StatusConflict, "reconcile_merge_not_applicable", "nothing here for this verb to settle")
@@ -439,6 +452,7 @@ func TestReconcileMerge_NotApplicableWrappedWithSettledHint(t *testing.T) {
 
 // TestDriveRun_DescriptionStatesSettledAcceptanceNotRedispatched pins rule 11.
 func TestDriveRun_DescriptionStatesSettledAcceptanceNotRedispatched(t *testing.T) {
+	t.Parallel()
 	desc := fixupGuidanceDescription(t, fixupGuidanceTools(t), "fishhawk_drive_run")
 
 	mergeGuidanceRequire(t, "fishhawk_drive_run description", desc, []struct{ rule, anchor string }{
@@ -452,6 +466,7 @@ func TestDriveRun_DescriptionStatesSettledAcceptanceNotRedispatched(t *testing.T
 
 // TestArbitrateAcceptance_DescriptionNamesRetireScenarioAtApproval pins rule 14.
 func TestArbitrateAcceptance_DescriptionNamesRetireScenarioAtApproval(t *testing.T) {
+	t.Parallel()
 	desc := fixupGuidanceDescription(t, fixupGuidanceTools(t), "fishhawk_arbitrate_acceptance")
 
 	mergeGuidanceRequire(t, "fishhawk_arbitrate_acceptance description", desc, []struct{ rule, anchor string }{
@@ -468,6 +483,7 @@ func TestArbitrateAcceptance_DescriptionNamesRetireScenarioAtApproval(t *testing
 // approval condition R1 on the approve_pr text and condition R5c: the merge
 // action still names both merge_gate and fishhawk_audit_complete.
 func TestMergeRitualActions_ApprovePRCarriesPreApprovalChecklist(t *testing.T) {
+	t.Parallel()
 	prURL := "https://github.com/x/y/pull/42"
 	withPR := func(r *Run) *Run { r.PullRequestURL = &prURL; return r }
 
@@ -535,6 +551,7 @@ func TestMergeRitualActions_ApprovePRCarriesPreApprovalChecklist(t *testing.T) {
 // action for github_actions (approval condition R3), so only local carries a
 // dispatch to annotate.
 func TestAcceptancePendingNextActions_NamesAllSkipExpectation(t *testing.T) {
+	t.Parallel()
 	for _, st := range []string{"pending", "awaiting_host_dispatch"} {
 		t.Run(st, func(t *testing.T) {
 			run := naLocalRun("running")
@@ -571,6 +588,7 @@ func TestAcceptancePendingNextActions_NamesAllSkipExpectation(t *testing.T) {
 // github_actions run auto-dispatches, so the pending arm is a poll with no
 // dispatch action and therefore no all-skip note to attach.
 func TestAcceptancePendingNextActions_GithubActionsPollCarriesNoNote(t *testing.T) {
+	t.Parallel()
 	run := naRun("running")
 	run.RunnerKind = "github_actions"
 	na := acceptanceStageNextActions(run, &Stage{ID: uuid.NewString(), Type: "acceptance", State: "pending"}, false, false, "", "")
@@ -592,6 +610,7 @@ func TestAcceptancePendingNextActions_GithubActionsPollCarriesNoNote(t *testing.
 // shared dispatchOrPollActions text for plan and implement stays unchanged. It
 // goes RED if the note is moved into the shared function.
 func TestDispatchActions_ImplementAndPlanDoNotCarryAllSkip(t *testing.T) {
+	t.Parallel()
 	run := naLocalRun("running")
 	for _, stageType := range []string{"plan", "implement"} {
 		for _, a := range dispatchOrPollActions(run, stageType, &Stage{ID: uuid.NewString(), Type: stageType, State: "pending"}) {
@@ -608,6 +627,7 @@ func TestDispatchActions_ImplementAndPlanDoNotCarryAllSkip(t *testing.T) {
 // recommendation (R5g), never-probe and the settled-run reconcile note, plus
 // the ADR-110 token absence.
 func TestRunbook_MergeAndAcceptanceSubsection(t *testing.T) {
+	t.Parallel()
 	const heading = "### Merge and acceptance: approve, wait and recover"
 	start := strings.Index(runbookMarkdown, heading)
 	if start < 0 {

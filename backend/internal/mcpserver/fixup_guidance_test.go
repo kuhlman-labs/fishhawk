@@ -1,7 +1,6 @@
 package mcpserver
 
 import (
-	"context"
 	"encoding/json"
 	"reflect"
 	"strings"
@@ -18,37 +17,11 @@ import (
 // lowercased and whitespace-flattened tokens, so a copy-edit does not redden a
 // test while removing the rule does.
 
-// fixupGuidanceTools registers the full tool set and returns the served tools
-// by name.
+// fixupGuidanceTools returns the served tools by name, from the
+// once-per-process default-config listing (toolregistry_cache_test.go).
 func fixupGuidanceTools(t *testing.T) map[string]*mcp.Tool {
 	t.Helper()
-	ctx := context.Background()
-	cfg := config{backendURL: "http://localhost:8080", apiToken: "tok"}
-	srv := buildServer(cfg)
-	registerTools(srv, &runResolver{api: newAPIClient(cfg), getenv: envFuncFromMap(nil)})
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := srv.Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatalf("server connect: %v", err)
-	}
-	t.Cleanup(func() { _ = serverSession.Close() })
-	clientSession, err := client.Connect(ctx, clientTransport, nil)
-	if err != nil {
-		t.Fatalf("client connect: %v", err)
-	}
-	t.Cleanup(func() { _ = clientSession.Close() })
-
-	res, err := clientSession.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatalf("ListTools: %v", err)
-	}
-	out := make(map[string]*mcp.Tool, len(res.Tools))
-	for _, tool := range res.Tools {
-		out[tool.Name] = tool
-	}
-	return out
+	return toolRegCacheToolMap(t)
 }
 
 // fixupGuidanceFlatten lowercases s and folds every whitespace run to one
@@ -114,6 +87,7 @@ func fixupGuidanceSlice(t *testing.T, desc, start, end string) string {
 // rule on the SERVED fishhawk_fixup_stage description, the ADR-110 check over
 // the new paragraphs, and the next_steps / warnings output-schema descriptions.
 func TestFixupStage_DescriptionStatesRoutingGuidance(t *testing.T) {
+	t.Parallel()
 	tools := fixupGuidanceTools(t)
 	desc := fixupGuidanceDescription(t, tools, "fishhawk_fixup_stage")
 
@@ -188,6 +162,7 @@ func TestFixupStage_DescriptionStatesRoutingGuidance(t *testing.T) {
 // (the operator closes an operator_evidence concern) and R6 (re-routing a
 // dropped item) on the reflected operator_evidence jsonschema tag.
 func TestFixupStage_OperatorEvidenceSchema_NamesCloseOutAndDroppedItem(t *testing.T) {
+	t.Parallel()
 	field, ok := reflect.TypeOf(FixupStageInput{}).FieldByName("OperatorEvidence")
 	if !ok {
 		t.Fatal("FixupStageInput has no OperatorEvidence field")
@@ -233,6 +208,7 @@ func fixupGuidanceInputProperty(t *testing.T, tools map[string]*mcp.Tool, name, 
 // key. It also carries the close-out-verbs half of the retired scenario
 // issue-5212/operator-evidence-schema-names-close-out-verbs.
 func TestFixupGuidance_ReasonIsAuditOnly(t *testing.T) {
+	t.Parallel()
 	const tool = "fishhawk_fixup_stage"
 	tools := fixupGuidanceTools(t)
 	desc := fixupGuidanceDescription(t, tools, tool)
@@ -294,6 +270,7 @@ func TestFixupGuidance_ReasonIsAuditOnly(t *testing.T) {
 // TestFixupGuidance_GateViewAndAwaitReviewStateConfirmedIsNotAReproduction
 // pins R12 and R1 on the served gate-view and await-review descriptions.
 func TestFixupGuidance_GateViewAndAwaitReviewStateConfirmedIsNotAReproduction(t *testing.T) {
+	t.Parallel()
 	tools := fixupGuidanceTools(t)
 
 	gv := fixupGuidanceDescription(t, tools, "fishhawk_get_gate_view")
@@ -327,6 +304,7 @@ func TestFixupGuidance_GateViewAndAwaitReviewStateConfirmedIsNotAReproduction(t 
 // TestFixupGuidance_FixupNoChangesSchemaSaysDoNotRepeat pins R4 on the
 // reflected RunStageOutput.FixupNoChanges jsonschema tag.
 func TestFixupGuidance_FixupNoChangesSchemaSaysDoNotRepeat(t *testing.T) {
+	t.Parallel()
 	field, ok := reflect.TypeOf(RunStageOutput{}).FieldByName("FixupNoChanges")
 	if !ok {
 		t.Fatal("RunStageOutput has no FixupNoChanges field")

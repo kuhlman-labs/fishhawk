@@ -3375,35 +3375,7 @@ func TestRegisterTools_RegistersGetActiveRun(t *testing.T) {
 // driving agent WHEN to reach for the tool. Adding a tool without a
 // conformant description fails this test.
 func TestToolDescriptions_ConformToHouseStyle(t *testing.T) {
-	ctx := context.Background()
-	cfg := config{backendURL: "http://localhost:8080", apiToken: "tok"}
-	srv := buildServer(cfg)
-	resolver := &runResolver{
-		api:    newAPIClient(cfg),
-		getenv: envFuncFromMap(nil),
-	}
-	registerTools(srv, resolver)
-
-	// Drive the server's tool list through a real ListTools round-trip over
-	// an in-memory transport, so the assertions run against the wire-visible
-	// descriptions rather than the in-process registration structs.
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := srv.Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatalf("server connect: %v", err)
-	}
-	defer serverSession.Close()
-	clientSession, err := client.Connect(ctx, clientTransport, nil)
-	if err != nil {
-		t.Fatalf("client connect: %v", err)
-	}
-	defer clientSession.Close()
-
-	res, err := clientSession.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatalf("ListTools: %v", err)
-	}
+	res := &mcp.ListToolsResult{Tools: toolRegCacheTools(t)}
 
 	// when/eligibility trigger tokens (case-insensitive). A conformant
 	// description leads with one so the agent reads WHEN to use the tool.
@@ -4407,29 +4379,7 @@ func TestRetryStage_DescriptionNamesCheckpointRef(t *testing.T) {
 // re-opens for a re-run (operator token only) — so a driving agent knows the
 // verb covers the settled-outcome-unknown recovery, not only failed stages.
 func TestRetryStageDescription_DocumentsAcceptanceReopenArm(t *testing.T) {
-	ctx := context.Background()
-	cfg := config{backendURL: "http://localhost:8080", apiToken: "tok"}
-	srv := buildServer(cfg)
-	resolver := &runResolver{api: newAPIClient(cfg), getenv: envFuncFromMap(nil)}
-	registerTools(srv, resolver)
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := srv.Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatalf("server connect: %v", err)
-	}
-	defer serverSession.Close()
-	clientSession, err := client.Connect(ctx, clientTransport, nil)
-	if err != nil {
-		t.Fatalf("client connect: %v", err)
-	}
-	defer clientSession.Close()
-
-	res, err := clientSession.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatalf("ListTools: %v", err)
-	}
+	res := &mcp.ListToolsResult{Tools: toolRegCacheTools(t)}
 
 	var desc string
 	for _, tool := range res.Tools {
@@ -4460,29 +4410,7 @@ func TestRetryStageDescription_DocumentsAcceptanceReopenArm(t *testing.T) {
 // place and fails this test, which the scope-completeness presence gate
 // cannot catch on its own (#1169).
 func TestStageWaitDescriptions_NameCurrentTasksBlocker(t *testing.T) {
-	ctx := context.Background()
-	cfg := config{backendURL: "http://localhost:8080", apiToken: "tok"}
-	srv := buildServer(cfg)
-	resolver := &runResolver{api: newAPIClient(cfg), getenv: envFuncFromMap(nil)}
-	registerTools(srv, resolver)
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := srv.Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatalf("server connect: %v", err)
-	}
-	defer serverSession.Close()
-	clientSession, err := client.Connect(ctx, clientTransport, nil)
-	if err != nil {
-		t.Fatalf("client connect: %v", err)
-	}
-	defer clientSession.Close()
-
-	res, err := clientSession.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatalf("ListTools: %v", err)
-	}
+	res := &mcp.ListToolsResult{Tools: toolRegCacheTools(t)}
 
 	descByName := make(map[string]string, len(res.Tools))
 	for _, tool := range res.Tools {
@@ -4674,93 +4602,39 @@ func TestToolDescriptions_CursorAndStageVocabulary(t *testing.T) {
 // (distinct from the tool's own prose description).
 func toolInputPropertyDescription(t *testing.T, toolName, property string) string {
 	t.Helper()
-	ctx := context.Background()
-	cfg := config{backendURL: "http://localhost:8080", apiToken: "tok"}
-	srv := buildServer(cfg)
-	resolver := &runResolver{api: newAPIClient(cfg), getenv: envFuncFromMap(nil)}
-	registerTools(srv, resolver)
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := srv.Connect(ctx, serverTransport, nil)
+	tool := toolRegCacheTool(t, toolName)
+	if tool.InputSchema == nil {
+		t.Fatalf("%s: no input schema on the wire", toolName)
+	}
+	// InputSchema is `any` on the wire type, so round-trip it through JSON
+	// rather than type-asserting a concrete schema implementation.
+	raw, err := json.Marshal(tool.InputSchema)
 	if err != nil {
-		t.Fatalf("server connect: %v", err)
+		t.Fatalf("%s: marshal input schema: %v", toolName, err)
 	}
-	t.Cleanup(func() { _ = serverSession.Close() })
-	clientSession, err := client.Connect(ctx, clientTransport, nil)
-	if err != nil {
-		t.Fatalf("client connect: %v", err)
+	var schema struct {
+		Properties map[string]struct {
+			Description string `json:"description"`
+		} `json:"properties"`
 	}
-	t.Cleanup(func() { _ = clientSession.Close() })
-
-	res, err := clientSession.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatalf("ListTools: %v", err)
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		t.Fatalf("%s: decode input schema: %v", toolName, err)
 	}
-	for _, tool := range res.Tools {
-		if tool.Name != toolName {
-			continue
-		}
-		if tool.InputSchema == nil {
-			t.Fatalf("%s: no input schema on the wire", toolName)
-		}
-		// InputSchema is `any` on the wire type, so round-trip it through JSON
-		// rather than type-asserting a concrete schema implementation.
-		raw, err := json.Marshal(tool.InputSchema)
-		if err != nil {
-			t.Fatalf("%s: marshal input schema: %v", toolName, err)
-		}
-		var schema struct {
-			Properties map[string]struct {
-				Description string `json:"description"`
-			} `json:"properties"`
-		}
-		if err := json.Unmarshal(raw, &schema); err != nil {
-			t.Fatalf("%s: decode input schema: %v", toolName, err)
-		}
-		prop, ok := schema.Properties[property]
-		if !ok {
-			t.Fatalf("%s: input schema has no %q property", toolName, property)
-		}
-		return prop.Description
+	prop, ok := schema.Properties[property]
+	if !ok {
+		t.Fatalf("%s: input schema has no %q property", toolName, property)
 	}
-	t.Fatalf("%s is not registered/visible over ListTools", toolName)
-	return ""
+	return prop.Description
 }
 
-// listToolDescriptions connects an in-memory MCP session, registers the full
-// tool set, and returns each tool's wire-visible ListTools description keyed by
-// name. It is the shared setup the description-guidance assertions reuse.
+// listToolDescriptions returns each tool's wire-visible ListTools description
+// keyed by name, read from the once-per-process default-config listing
+// (toolregistry_cache_test.go). It is the shared setup the description-guidance
+// assertions reuse. A test that changes a description-rendering variable first
+// must use toolRegCacheFreshDescriptions instead.
 func listToolDescriptions(t *testing.T) map[string]string {
 	t.Helper()
-	ctx := context.Background()
-	cfg := config{backendURL: "http://localhost:8080", apiToken: "tok"}
-	srv := buildServer(cfg)
-	resolver := &runResolver{api: newAPIClient(cfg), getenv: envFuncFromMap(nil)}
-	registerTools(srv, resolver)
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := srv.Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatalf("server connect: %v", err)
-	}
-	t.Cleanup(func() { _ = serverSession.Close() })
-	clientSession, err := client.Connect(ctx, clientTransport, nil)
-	if err != nil {
-		t.Fatalf("client connect: %v", err)
-	}
-	t.Cleanup(func() { _ = clientSession.Close() })
-
-	res, err := clientSession.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatalf("ListTools: %v", err)
-	}
-	descByName := make(map[string]string, len(res.Tools))
-	for _, tool := range res.Tools {
-		descByName[tool.Name] = tool.Description
-	}
-	return descByName
+	return toolRegCacheDescriptions(t)
 }
 
 // TestAwaitStage_RegisteredAndAdvertised is the #2491 done-means test: over a
@@ -4770,29 +4644,7 @@ func listToolDescriptions(t *testing.T) map[string]string {
 // failed to register the tool fails here (the wantToolCount 46->47 bump in
 // TestRegisteredToolsHaveWhenLeadingDescriptions catches the count).
 func TestAwaitStage_RegisteredAndAdvertised(t *testing.T) {
-	ctx := context.Background()
-	cfg := config{backendURL: "http://localhost:8080", apiToken: "tok"}
-	srv := buildServer(cfg)
-	resolver := &runResolver{api: newAPIClient(cfg), getenv: envFuncFromMap(nil)}
-	registerTools(srv, resolver)
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := srv.Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatalf("server connect: %v", err)
-	}
-	defer serverSession.Close()
-	clientSession, err := client.Connect(ctx, clientTransport, nil)
-	if err != nil {
-		t.Fatalf("client connect: %v", err)
-	}
-	defer clientSession.Close()
-
-	res, err := clientSession.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatalf("ListTools: %v", err)
-	}
+	res := &mcp.ListToolsResult{Tools: toolRegCacheTools(t)}
 	var tool *mcp.Tool
 	for _, tl := range res.Tools {
 		if tl.Name == "fishhawk_await_stage" {
@@ -4874,29 +4726,7 @@ func TestStageWaitDescriptions_StateBackgroundingTradeoff(t *testing.T) {
 // discover it. A comment-only or no-op touch of a description site, or a missing
 // jsonschema tag on the input field, fails this test.
 func TestProgressTokenDescriptions_DisclaimClientSupplied(t *testing.T) {
-	ctx := context.Background()
-	cfg := config{backendURL: "http://localhost:8080", apiToken: "tok"}
-	srv := buildServer(cfg)
-	resolver := &runResolver{api: newAPIClient(cfg), getenv: envFuncFromMap(nil)}
-	registerTools(srv, resolver)
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := srv.Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatalf("server connect: %v", err)
-	}
-	defer serverSession.Close()
-	clientSession, err := client.Connect(ctx, clientTransport, nil)
-	if err != nil {
-		t.Fatalf("client connect: %v", err)
-	}
-	defer clientSession.Close()
-
-	res, err := clientSession.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatalf("ListTools: %v", err)
-	}
+	res := &mcp.ListToolsResult{Tools: toolRegCacheTools(t)}
 	descByName := make(map[string]string, len(res.Tools))
 	schemaByName := make(map[string]any, len(res.Tools))
 	for _, tool := range res.Tools {
@@ -4973,29 +4803,7 @@ func TestProgressTokenDescriptions_DisclaimClientSupplied(t *testing.T) {
 // and this test goes RED. It also asserts the description names the refusal so a
 // caller learns the reason is gate-refused, not truncated.
 func TestApprovePlanReasonDescription_NamesActualCap(t *testing.T) {
-	ctx := context.Background()
-	cfg := config{backendURL: "http://localhost:8080", apiToken: "tok"}
-	srv := buildServer(cfg)
-	resolver := &runResolver{api: newAPIClient(cfg), getenv: envFuncFromMap(nil)}
-	registerTools(srv, resolver)
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := srv.Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatalf("server connect: %v", err)
-	}
-	defer serverSession.Close()
-	clientSession, err := client.Connect(ctx, clientTransport, nil)
-	if err != nil {
-		t.Fatalf("client connect: %v", err)
-	}
-	defer clientSession.Close()
-
-	res, err := clientSession.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatalf("ListTools: %v", err)
-	}
+	res := &mcp.ListToolsResult{Tools: toolRegCacheTools(t)}
 	var schema any
 	for _, tool := range res.Tools {
 		if tool.Name == "fishhawk_approve_plan" {
@@ -11262,29 +11070,7 @@ func TestApprovePlan_NoAmendAcceptanceCriteria_OmitsFieldOnTheWire(t *testing.T)
 // registered, so the tool-count assertion elsewhere is unchanged — this is the
 // assertion that a no-op touch of the input struct would fail.
 func TestApprovePlan_AmendAcceptanceCriteria_Advertised(t *testing.T) {
-	ctx := context.Background()
-	cfg := config{backendURL: "http://localhost:8080", apiToken: "tok"}
-	srv := buildServer(cfg)
-	resolver := &runResolver{api: newAPIClient(cfg), getenv: envFuncFromMap(nil)}
-	registerTools(srv, resolver)
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := srv.Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatalf("server connect: %v", err)
-	}
-	defer serverSession.Close()
-	clientSession, err := client.Connect(ctx, clientTransport, nil)
-	if err != nil {
-		t.Fatalf("client connect: %v", err)
-	}
-	defer clientSession.Close()
-
-	res, err := clientSession.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatalf("ListTools: %v", err)
-	}
+	res := &mcp.ListToolsResult{Tools: toolRegCacheTools(t)}
 	var tool *mcp.Tool
 	for _, tl := range res.Tools {
 		if tl.Name == "fishhawk_approve_plan" {
@@ -11493,29 +11279,7 @@ func TestRejectPlan_OverBudgetAndLoginWarnings_Coexist(t *testing.T) {
 // (#2680): the reject tool's reason description must name the concrete
 // 12000-byte budget so a calling agent knows it before writing a long reason.
 func TestRejectPlanReasonDescription_NamesBudget(t *testing.T) {
-	ctx := context.Background()
-	cfg := config{backendURL: "http://localhost:8080", apiToken: "tok"}
-	srv := buildServer(cfg)
-	resolver := &runResolver{api: newAPIClient(cfg), getenv: envFuncFromMap(nil)}
-	registerTools(srv, resolver)
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := srv.Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatalf("server connect: %v", err)
-	}
-	defer serverSession.Close()
-	clientSession, err := client.Connect(ctx, clientTransport, nil)
-	if err != nil {
-		t.Fatalf("client connect: %v", err)
-	}
-	defer clientSession.Close()
-
-	res, err := clientSession.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatalf("ListTools: %v", err)
-	}
+	res := &mcp.ListToolsResult{Tools: toolRegCacheTools(t)}
 	var schema any
 	for _, tool := range res.Tools {
 		if tool.Name == "fishhawk_reject_plan" {
@@ -15828,49 +15592,21 @@ func TestCancelRun_OrphanParentOKCrossesTheWire(t *testing.T) {
 // property set over a real ListTools round-trip.
 func toolInputSchemaProperties(t *testing.T, name string) map[string]bool {
 	t.Helper()
-	ctx := context.Background()
-	cfg := config{backendURL: "http://localhost:8080", apiToken: "tok"}
-	server := buildServer(cfg)
-	registerTools(server, &runResolver{api: newAPIClient(cfg), getenv: envFuncFromMap(nil)})
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := server.Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatalf("server connect: %v", err)
+	tool := toolRegCacheTool(t, name)
+	// Over the wire the SDK decodes Tool.InputSchema into a JSON object map.
+	schemaMap, ok := any(tool.InputSchema).(map[string]any)
+	if !ok {
+		t.Fatalf("%s InputSchema is %T, want a JSON object map", name, tool.InputSchema)
 	}
-	defer serverSession.Close()
-	clientSession, err := client.Connect(ctx, clientTransport, nil)
-	if err != nil {
-		t.Fatalf("client connect: %v", err)
-	}
-	defer clientSession.Close()
-
-	res, err := clientSession.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatalf("ListTools: %v", err)
+	raw, ok := schemaMap["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("%s schema has no properties object; got %v", name, schemaMap["properties"])
 	}
 	props := map[string]bool{}
-	for _, tool := range res.Tools {
-		if tool.Name != name {
-			continue
-		}
-		// Over the wire the SDK decodes Tool.InputSchema into a JSON object map.
-		schemaMap, ok := any(tool.InputSchema).(map[string]any)
-		if !ok {
-			t.Fatalf("%s InputSchema is %T, want a JSON object map", name, tool.InputSchema)
-		}
-		raw, ok := schemaMap["properties"].(map[string]any)
-		if !ok {
-			t.Fatalf("%s schema has no properties object; got %v", name, schemaMap["properties"])
-		}
-		for prop := range raw {
-			props[prop] = true
-		}
-		return props
+	for prop := range raw {
+		props[prop] = true
 	}
-	t.Fatalf("tool %s is not registered/visible over ListTools", name)
-	return nil
+	return props
 }
 
 // TestRunStateProbe_ReadsLiveState covers the probe cancelRun hands to the
@@ -17864,28 +17600,7 @@ func TestApprovePlan_NeverPostsRejectClass(t *testing.T) {
 // the closed set AND directs decomposition at the --decompose marker
 // (operator binding condition 2).
 func TestRejectPlanInputSchema_DeclaresRejectClass(t *testing.T) {
-	ctx := context.Background()
-	cfg := config{backendURL: "http://localhost:8080", apiToken: "tok"}
-	srv := buildServer(cfg)
-	registerTools(srv, &runResolver{api: newAPIClient(cfg), getenv: envFuncFromMap(nil)})
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := srv.Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatalf("server connect: %v", err)
-	}
-	defer serverSession.Close()
-	clientSession, err := client.Connect(ctx, clientTransport, nil)
-	if err != nil {
-		t.Fatalf("client connect: %v", err)
-	}
-	defer clientSession.Close()
-
-	res, err := clientSession.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatalf("ListTools: %v", err)
-	}
+	res := &mcp.ListToolsResult{Tools: toolRegCacheTools(t)}
 	var tool *mcp.Tool
 	for _, tl := range res.Tools {
 		if tl.Name == "fishhawk_reject_plan" {
