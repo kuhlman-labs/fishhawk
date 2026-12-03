@@ -40,15 +40,22 @@ update verb exists.
 
 ## Scope profile
 
-`Scopes()` = `read:runs`, `read:audit`, `write:messages` (a fresh slice per
-call). `write:messages` (E116.4 / #5713, ADR-151 D7; the first-officer seat
+`Scopes()` = `read:runs`, `read:audit`, `write:messages`, `write:runs` (a
+fresh slice per call). `write:messages` (E116.4 / #5713, ADR-151 D7; the first-officer seat
 precedent, ADR-089) admits only the crew-message send, which the route table
 and the server's watch lane confine to a notice or an escalation, to captain
 or operator, anchored inside the seat's repository
 (`backend/internal/server/docs/crew.md` § "Watch seat"). A seat attached
 before E116.4 holds a `read:runs` + `read:audit` token: it is inside the
 profile, so it still reads, but its send is `insufficient_scope` until the
-captain retires the seat and attaches again.
+captain retires the seat and attaches again. `write:runs` (E116.5 / #5714,
+ADR-151 D2(a)) admits only `POST /v0/runs/{run_id}/dispatch-hold` under the
+`hold_dispatch` grant: every other `write:runs` route is off the route table
+and refused `watch_route_forbidden` before its handler
+(`TestWatchSeat_WriteRoutesFencedExceptDispatchHold` walks the registered
+route table). A seat attached before E116.5 holds a token without
+`write:runs`: it still reads and sends, but its hold verb is 403
+`insufficient_scope` until the captain retires the seat and attaches again.
 `ClampScopes(in)` returns `in ∩ Scopes()`. `OutsideProfile` names what a
 stored token holds beyond the profile, which the server refuses as
 over-scoped instead of clamping. Later E116 items widen the profile and flip
@@ -73,13 +80,16 @@ the mux.
 | `POST /v0/crew-messages` | | live | `payload` |
 | `GET /v0/crew-messages` | | live | `repository_query` |
 | `GET /v0/crew-messages/{sequence}` | | live | `payload` |
-| `POST /v0/runs/{run_id}/dispatch-hold` | `hold_dispatch` | pending | `run_path` |
+| `POST /v0/runs/{run_id}/dispatch-hold` | `hold_dispatch` | live | `run_path` |
 | `POST /v0/stages/{stage_id}/concurrency/promote` | `promotion` | pending | `payload` |
 | `POST /v0/runs/{run_id}/merge-queue/promote` | `promotion` | pending | `run_path` |
 | `POST /v0/specialist-jobs` | `verification_jobs` | pending | `payload` |
 
-- **Status.** `pending` entries are the existing routes of grant verbs that
-  later E116 items ship. They are refused `watch_verb_unavailable` for every
+- **Status.** The dispatch-hold entry is live since E116.5 (#5714): its
+  handler's watch arm (setter generation, release condition, evidence,
+  lineage bound, own-generation clear and renew) commits under the live seat
+  (`backend/internal/server/docs/dispatch.md`). `pending` entries are the
+  existing routes of grant verbs that later E116 items ship. They are refused `watch_verb_unavailable` for every
   seat until that item flips the entry live together with its handler
   guardrails.
 - **Binding.** `run_path`: the `{run_id}` run must be in the seat's account
@@ -115,12 +125,13 @@ table is a reviewed contract change: update both pins and this README.
 | Tool | Grant | Status |
 |---|---|---|
 | `fishhawk_list_audit` | | live |
-| `fishhawk_hold_dispatch` | `hold_dispatch` | pending |
+| `fishhawk_hold_dispatch` | `hold_dispatch` | live |
 | `fishhawk_promote_queued_stage` | `promotion` | pending |
 | `fishhawk_promote_merge_queue_entry` | `promotion` | pending |
 
 A tool is live only if every REST route it dials is a live route entry.
-`fishhawk_list_audit` dials only `GET /v0/runs/{run_id}/audit`.
+`fishhawk_list_audit` dials only `GET /v0/runs/{run_id}/audit`;
+`fishhawk_hold_dispatch` dials only `POST /v0/runs/{run_id}/dispatch-hold`.
 `fishhawk_get_run_status` also reads routes outside the table, so it is not
 listed. `fishhawk_request_specialist_job` stays off the list even after
 `verification_jobs` goes live, because it spawns a runner on the daemon host

@@ -49,19 +49,27 @@ func TestWatchSeat_MCPHTTPGate(t *testing.T) {
 	if n := f.mcp.calls.Load(); n != 0 {
 		t.Fatalf("the tool registry was built %d time(s) for a refused watch call", n)
 	}
-	// Grant-tagged pending tools: not held, then held but pending.
+	// Grant-tagged tools: not held, then held but still pending (the
+	// promotion verbs; fishhawk_hold_dispatch is live since E116.5 / #5714).
 	status, body := mcpGateResult(t, f.s, newMCPToolCall("fishhawk_hold_dispatch", bearer))
 	if status != http.StatusForbidden || !strings.Contains(body, "watch_grant_not_held") {
 		t.Fatalf("hold_dispatch without the grant: %d %s", status, body)
 	}
 	g := newWatchFixture(t)
-	hold, _ := g.attach("", watchseat.GrantHoldDispatch)
-	status, body = mcpGateResult(t, g.s, newMCPToolCall("fishhawk_hold_dispatch", hold))
+	promote, _ := g.attach("", watchseat.GrantPromotion)
+	status, body = mcpGateResult(t, g.s, newMCPToolCall("fishhawk_promote_queued_stage", promote))
 	if status != http.StatusForbidden || !strings.Contains(body, "watch_verb_unavailable") || len(g.refusals()) != 1 {
-		t.Fatalf("hold_dispatch with the grant: %d %s rows %d", status, body, len(g.refusals()))
+		t.Fatalf("promote_queued_stage with the grant: %d %s rows %d", status, body, len(g.refusals()))
 	}
 	if g.mcp.calls.Load() != 0 || f.mcp.calls.Load() != 0 {
 		t.Fatal("a refused grant tool built the registry")
+	}
+	// fishhawk_hold_dispatch with the grant passes the gate (it is live).
+	h := newWatchFixture(t)
+	hold, _ := h.attach("", watchseat.GrantHoldDispatch)
+	status, body = mcpGateResult(t, h.s, newMCPToolCall("fishhawk_hold_dispatch", hold))
+	if status == http.StatusForbidden || status == http.StatusUnauthorized || h.mcp.calls.Load() == 0 || len(h.refusals()) != 0 {
+		t.Fatalf("hold_dispatch with the grant: status %d, registry builds %d, rows %d; want it past the gate:\n%s", status, h.mcp.calls.Load(), len(h.refusals()), body)
 	}
 	// Positive control: fishhawk_list_audit passes the gate.
 	before := len(f.refusals())

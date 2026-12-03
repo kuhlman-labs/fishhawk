@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -225,7 +227,7 @@ func TestWatchSeat_PositiveControls(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/v0/runs/"+runID.String(), nil)
 	req.Header.Set("Authorization", "Bearer "+bearer)
 	h.ServeHTTP(httptest.NewRecorder(), req)
-	if got.AccountID != acct || gotSeat.ID != seat.ID || strings.Join(got.Scopes, ",") != "read:runs,read:audit,write:messages" {
+	if got.AccountID != acct || gotSeat.ID != seat.ID || strings.Join(got.Scopes, ",") != "read:runs,read:audit,write:messages,write:runs" {
 		t.Fatalf("identity = %+v seat = %s, want account %s seat %s", got, gotSeat.ID, acct, seat.ID)
 	}
 }
@@ -275,7 +277,7 @@ func TestWatchSeat_IdentityRefusals(t *testing.T) {
 		requireWatchRefusal(t, f, 0, w, http.StatusUnauthorized, "watch_seat_overscoped")
 		// The message names the profile watchseat.Scopes() derives, never a
 		// stale literal.
-		if want := "(read:runs, read:audit, write:messages)"; !strings.Contains(w.Body.String(), want) {
+		if want := "(read:runs, read:audit, write:messages, write:runs)"; !strings.Contains(w.Body.String(), want) {
 			t.Fatalf("overscoped message = %s, want the profile %s", w.Body.String(), want)
 		}
 	})
@@ -530,10 +532,99 @@ func TestWatchSeat_GrantAndPendingFence(t *testing.T) {
 		t.Fatalf("row = %v", row)
 	}
 
+	// A held grant on a still-pending entry: the promotion verbs stay
+	// withheld after hold_dispatch flipped live (E116.5 / #5714).
 	g := newWatchFixture(t)
 	runID = g.seedRun(watchTestRepo, "")
-	hold, _ := g.attach("", watchseat.GrantHoldDispatch)
-	requireWatchRefusal(t, g, 0, g.do(http.MethodPost, "/v0/runs/"+runID.String()+"/dispatch-hold", hold, `{}`), http.StatusForbidden, "watch_verb_unavailable")
+	promote, _ := g.attach("", watchseat.GrantPromotion)
+	row = requireWatchRefusal(t, g, 0, g.do(http.MethodPost, "/v0/runs/"+runID.String()+"/merge-queue/promote", promote, `{}`), http.StatusForbidden, "watch_verb_unavailable")
+	if row["grant"] != watchseat.GrantPromotion {
+		t.Fatalf("row = %v", row)
+	}
+}
+
+// watchRegisteredWriteRoutes parses every non-GET route handlers.go
+// registers ("METHOD /pattern" literals; every write route is one).
+func watchRegisteredWriteRoutes(t *testing.T) []string {
+	t.Helper()
+	src, err := os.ReadFile("handlers.go")
+	if err != nil {
+		t.Fatalf("read handlers.go: %v", err)
+	}
+	re := regexp.MustCompile(`mux\.Handle(?:Func)?\("((?:POST|PUT|PATCH|DELETE) /[^"]*)"`)
+	var out []string
+	for _, m := range re.FindAllStringSubmatch(string(src), -1) {
+		out = append(out, m[1])
+	}
+	if len(out) < 100 {
+		t.Fatalf("parsed %d write routes from handlers.go; the registration shape changed", len(out))
+	}
+	return out
+}
+
+// TestWatchSeat_WriteRoutesFencedExceptDispatchHold (Q8, #5714): write:runs
+// is in the watch profile, so the route fence is the only thing between a
+// watch bearer and every write:runs handler. Over the REGISTERED route table
+// (handlers.go), a seat holding every grant and the full profile is admitted
+// by the fence on exactly three write routes: POST /mcp (the transport, fenced
+// per tool), POST /v0/crew-messages (write:messages, bound by its handler) and
+// POST /v0/runs/{run_id}/dispatch-hold (the one write:runs route). Every
+// other write route is refused 403 before its handler with one
+// watch_action_refused row: watch_route_forbidden, or watch_verb_unavailable
+// for a still-pending grant entry.
+func TestWatchSeat_WriteRoutesFencedExceptDispatchHold(t *testing.T) {
+	f := newWatchFixture(t)
+	acct := uuid.NewString()
+	_, seat := f.attach(acct, watchseat.GrantNames()...)
+	id := Identity{Subject: seat.Subject(), TokenID: seat.TokenID, AccountID: acct, Scopes: watchseat.Scopes()}
+	runID := f.seedRun(watchTestRepo, acct)
+	params := regexp.MustCompile(`\{[^}]+\}`)
+	admitted := map[string]bool{}
+	for _, route := range watchRegisteredWriteRoutes(t) {
+		method, pattern, _ := strings.Cut(route, " ")
+		path := params.ReplaceAllStringFunc(pattern, func(p string) string {
+			if strings.HasSuffix(p, "...}") {
+				return "a/b"
+			}
+			return runID.String()
+		})
+		before := len(f.refusals())
+		w := httptest.NewRecorder()
+		if _, ok := f.s.fenceWatchSeat(w, httptest.NewRequest(method, path, nil), id, &seat); ok {
+			admitted[route] = true
+			if n := len(f.refusals()); n != before {
+				t.Fatalf("%s admitted but wrote %d refusal rows", route, n-before)
+			}
+			continue
+		}
+		var env struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &env)
+		if w.Code != http.StatusForbidden || (env.Error.Code != "watch_route_forbidden" && env.Error.Code != "watch_verb_unavailable") {
+			t.Errorf("%s: %d %s; want 403 watch_route_forbidden or watch_verb_unavailable", route, w.Code, w.Body.String())
+		}
+		if n := len(f.refusals()); n != before+1 {
+			t.Errorf("%s: %d refusal rows, want one", route, n-before)
+		}
+	}
+	want := map[string]bool{
+		"POST /mcp":                            true,
+		"POST /v0/crew-messages":               true,
+		"POST /v0/runs/{run_id}/dispatch-hold": true,
+	}
+	for route := range admitted {
+		if !want[route] {
+			t.Errorf("the fence admits %s for a watch bearer; the only write:runs route a watch seat reaches is POST /v0/runs/{run_id}/dispatch-hold", route)
+		}
+	}
+	for route := range want {
+		if !admitted[route] {
+			t.Errorf("the fence refuses %s; want it admitted (positive control)", route)
+		}
+	}
 }
 
 func TestWatchSeat_RepositoryBinding(t *testing.T) {
