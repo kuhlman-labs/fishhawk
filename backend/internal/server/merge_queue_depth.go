@@ -78,6 +78,11 @@ type trainProtectionCacheEntry struct {
 	req        githubclient.UpToDateRequirement
 	unreadable bool
 	expires    time.Time
+	// started is the start stamp of the forge read that produced the entry:
+	// the resolver's fill sequence taken under mu immediately before the read
+	// began. store keeps an entry whose read started later than an arriving
+	// one, so overlapping fills resolve to the NEWEST read (#5648).
+	started uint64
 }
 
 // trainDepthResolver gathers D1's inputs and evaluates them.
@@ -89,6 +94,10 @@ type trainDepthResolver struct {
 
 	mu    sync.Mutex
 	cache map[trainProtectionCacheKey]trainProtectionCacheEntry
+	// fillSeq stamps each forge read's start (guarded by mu). A counter, not
+	// a clock reading: two reads that start in the same clock tick still
+	// order strictly.
+	fillSeq uint64
 }
 
 func newTrainDepthResolver(protection trainProtectionReader, state trainDepthStateReader, now func() time.Time, logger *slog.Logger) *trainDepthResolver {
@@ -179,6 +188,8 @@ func (r *trainDepthResolver) readProtection(ctx context.Context, req trainDepthR
 		applyTrainProtection(e, in)
 		return
 	}
+	r.fillSeq++
+	started := r.fillSeq
 	r.mu.Unlock()
 
 	got, err := r.protection.ReadBaseUpToDateRequirement(ctx, req.Scope,
@@ -190,13 +201,13 @@ func (r *trainDepthResolver) readProtection(ctx context.Context, req trainDepthR
 		if ctx.Err() != nil {
 			return
 		}
-		e = trainProtectionCacheEntry{unreadable: true, expires: r.now().Add(trainProtectionNegativeCacheTTL)}
+		e = trainProtectionCacheEntry{unreadable: true, expires: r.now().Add(trainProtectionNegativeCacheTTL), started: started}
 		if r.logger != nil {
 			r.logger.Warn("merge train: base protection unreadable; depth clamps to 1",
 				"repo", req.Base.Repo, "base_ref", req.Base.BaseRef, "error", err)
 		}
 	} else {
-		e = trainProtectionCacheEntry{req: got, expires: r.now().Add(trainProtectionCacheTTL)}
+		e = trainProtectionCacheEntry{req: got, expires: r.now().Add(trainProtectionCacheTTL), started: started}
 		applyTrainProtection(e, in)
 	}
 	r.store(key, e)
@@ -212,15 +223,26 @@ func applyTrainProtection(e trainProtectionCacheEntry, in *mergequeue.DepthInput
 	in.MergeQueueRule = e.req.MergeQueueRule
 }
 
-// store records e under key and prunes expired entries.
+// store records e under key and prunes expired entries. Concurrent misses on
+// one key may each read (no single-flight), and their reads can return out of
+// order: an arriving entry whose read STARTED before the stored entry's read
+// is dropped, so an older fill never overwrites a newer result (#5648). The
+// comparison runs before pruning, so an older read also never revives a key
+// whose newer entry has just expired; the next Resolve reads afresh. The
+// caller still applies its own read to its own answer.
 func (r *trainDepthResolver) store(key trainProtectionCacheKey, e trainProtectionCacheEntry) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	cur, ok := r.cache[key]
+	keep := ok && cur.started > e.started
 	now := r.now()
 	for k, old := range r.cache {
 		if !now.Before(old.expires) {
 			delete(r.cache, k)
 		}
+	}
+	if keep {
+		return
 	}
 	r.cache[key] = e
 }
