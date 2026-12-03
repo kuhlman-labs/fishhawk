@@ -23,10 +23,11 @@ All of these steps run in ONE `postgres.WithTenant` transaction (READ COMMITTED)
    - `captain_request_not_raiser` if another subject raised it;
    - `captain_request_closed` if it is no longer open.
 6. **Cap.** If the open count is at `Limits.Cap`, refuse with `captain_request_cap_reached`. A superseding raise is exempt.
-7. **References and predicates.** Each reference must resolve in the request's account and repository, or the raise is refused `captain_request_reference_not_found`. A store-owned predicate that already holds is refused `captain_request_predicate_met`. An `expires_at` beyond the horizon is refused `captain_request_invalid` with rule `beyond_horizon`.
+7. **References and predicates.** Each reference must resolve in the request's account and repository, or the raise is refused `captain_request_reference_not_found`. A predicate that already holds is refused `captain_request_predicate_met`; the run and campaign predicates are read through the same source the evaluator's `Recheck` runs (`predicates.go`), and a source error refuses the raise with that error (fail closed). An `expires_at` beyond the horizon is refused `captain_request_invalid` with rule `beyond_horizon`.
 8. Take `allocLockKey(account, kind)`. Set number = `MAX(number) + 1`, read from the **chain**. Append `captain_request_raised`.
 9. When superseding, append the target's `captain_request_retired` as the system actor `system:captain-request`. It records predicate `superseded`, `superseded_by` set to the new ID, and the new raised entry's sequence as evidence.
 10. Project each request the raise appended for. The projection is the monotonic `Store.Upsert` of the row the fold derives after the append.
+11. After the transaction committed, when superseding, fire the Desk's request-terminal observer for the target, so the evaluator's `request_closed` cascade runs in its own transactions holding none of these locks ([`evaluate.md`](evaluate.md)).
 
 No refusal appends anything. The `afterRaisedAppend` test hook runs after **every** append, so a failure at that point shows that the raised and retired entries commit or roll back together.
 
@@ -55,12 +56,12 @@ Under READ COMMITTED, each statement takes a new snapshot. A raise that has acqu
   - every `request` reference, in `blocks` and in `retire_when` (`request_closed`), resolves from the chain.
 
   An unknown reference and one in another account or repository get the same refusal. `issue` and `pull_request` blocks are display references and are not resolved.
-- **Store-owned predicates.** These predicates are refused with `captain_request_predicate_met` because they already hold:
+- **Predicates already met (D4: "a predicate already true at raise is refused").** These are refused with `captain_request_predicate_met`, and nothing is appended:
   - `expires_at` at or before now;
   - `request_closed` on a terminal request;
-  - `request_closed` on the request this raise supersedes, which this transaction retires.
-
-  Whether the run and campaign predicates are already met is decided by the evaluator (#5935).
+  - `request_closed` on the request this raise supersedes, which this transaction retires;
+  - `run_terminal` on a run in a terminal state, `run_merged` on a run whose own chain carries merge evidence, and `campaign_terminal` on a terminal campaign, each read through its source in `predicates.go`. A succeeded run with no merge evidence does not meet `run_merged` and is admitted. A source error (an unknown state) refuses the raise with that error.
+- **Canonical run and campaign refs.** `Raise` stores each `run_merged`, `run_terminal` and `campaign_terminal` ref in `uuid.UUID.String()`'s lower-case form, so the evaluator's JSONB containment matches it. Mixed-case and lower-case refs to one run therefore also collapse.
 - **Horizon.** An `expires_at` more than `Limits.ExpiresHorizon` (30 days) past the Desk's clock is refused with `ErrInvalid` and `FieldError{Rule: "beyond_horizon"}`. An `expires_at` exactly at the horizon is admitted.
 - **Allocation (D1, approval condition C3).** There is one counter per account and kind, shared across every repository and subject. `maxNumber` takes `MAX((payload->>'number')::bigint)` over `captain_request_raised` entries. The guard `^[1-9][0-9]{0,17}$` in the same `WHERE` skips any malformed number, so the cast cannot fail. A truncated projection does not reset the counter.
 
@@ -95,6 +96,10 @@ Each mutation below was applied to the control's body, the named test was run an
 | references: request in blocks | `TestDesk_Raise_ReferencesResolveInAccountAndRepo` | skip the resolution → the other-repository and unknown requests are admitted |
 | references: `request_closed` | `TestDesk_Raise_ReferencesResolveInAccountAndRepo` | skip the resolution → the other-repository and unknown requests are admitted |
 | `expires_at` already met | `TestDesk_Raise_StoreOwnedPredicateMet` | delete the refusal → past and now are admitted |
+| run and campaign predicates already met | `TestDesk_Raise_RunAndCampaignPredicateMet` | delete the `holds` → `ErrPredicateMet` branch → the failed-run, merged-run and cancelled-campaign raises are admitted, raised count rises → RED |
+| source error fails closed | `TestDesk_Raise_PredicateSourceErrorRefuses` | ignore the source error → the unknown-state run's raise is admitted → RED |
+| canonical UUID refs | `TestEvaluator_OnRunTerminal_RetiresRunTerminal` | skip `canonicalizeUUIDRefs` → the upper-case ref is stored → RED |
+| post-commit supersession fire | `TestEvaluator_CascadeOnSupersession` | delete the call → the dependent stays open → RED |
 | `request_closed` already met | `TestDesk_Raise_StoreOwnedPredicateMet` | delete the refusal → admitted, 3 raised entries |
 | `request_closed` on the target | `TestDesk_Raise_StoreOwnedPredicateMet` | delete the refusal → admitted |
 | horizon | `TestDesk_Raise_StoreOwnedPredicateMet` | delete the check → horizon + 1 s is admitted |

@@ -1,11 +1,12 @@
 # captainrequest
 
-The chain-authoritative store for [ADR-159](../../../docs/adr/159-captain-requests.md) captain requests: typed asks (a `decision` or an `action`) addressed to a repository's captain, each with a server-assigned ID, a state, typed blockers, retirement predicates and one reply. Epic E119; this package is #5933.
+The chain-authoritative store for [ADR-159](../../../docs/adr/159-captain-requests.md) captain requests: typed asks (a `decision` or an `action`) addressed to a repository's captain, each with a server-assigned ID, a state, typed blockers, retirement predicates and one reply, and their retirement evaluator. Epic E119; this package is #5933 and #5935.
 
 ## Boundary
 
-- **In this package:** the record and its validation (D1); the audit-chain categories, the derived `captain_requests` projection and its rebuild (D1 storage); and the Desk. The Desk raises with ID allocation, collapse, topic, cap and supersession (D1, D2's cap, D4), and runs the terminal transitions: answer, withdraw, dismiss and the `Retire` primitive (D3, D4).
-- **Not in this package:** routes and authorization (#5934), the retirement evaluator and sweep (#5935), and the renderer and the `CAPTAIN REQUEST` envelope (#5936). No production caller exists until #5934.
+- **In this package:** the record and its validation (D1); the audit-chain categories, the derived `captain_requests` projection and its rebuild (D1 storage); the Desk; and the retirement evaluator (D4). The Desk raises with ID allocation, collapse, topic, cap, supersession and the "already met" refusal (D1, D2's cap, D4), and runs the terminal transitions: answer, withdraw, dismiss and the `Retire` primitive (D3, D4). The evaluator (`evaluate.go`) owns the predicate sources, the run, merge-evidence and campaign hooks, the post-commit `request_closed` cascade, the bounded sweep and the display-only `Stale` helper.
+- **Not in this package:** routes and authorization (#5934), the renderer and the `CAPTAIN REQUEST` envelope (#5936), and the hook wiring in `run`, `campaign`, `server` and fishhawkd (#5935 slice 2).
+- **One Desk per process.** `NewEvaluator` installs the cascade observer on the Desk it is given. fishhawkd builds ONE Desk (`captainRequestDesk`) and the Evaluator on it; the routes (#5934) must reuse that Desk, because a second Desk without an Evaluator fires no cascade (the sweep still repairs within one interval).
 - **No authority.** An answer is an instruction to the raiser within the raiser's existing authority (ADR-159 D3). The schema declares no authority vocabulary, and `schema_test.go` walks it.
 - **No authorization in the store.** The store performs NO authorization for `Answer`, `Dismiss` or `Retire`. Callers (#5934) must refuse agent, run-bound, seat and dispatcher subjects, and must derive `NotSittingCaptain`, `Confirmed` and `CredentialKind` server-side. `Withdraw`'s raiser check is the only identity check inside the package.
 
@@ -18,6 +19,8 @@ The chain-authoritative store for [ADR-159](../../../docs/adr/159-captain-reques
 | [`docs/store.md`](docs/store.md) | chain categories, payloads, the projection, rebuild and the migration path |
 | [`docs/terminal.md`](docs/terminal.md) | the terminal transitions, the request lock, `Retire`'s `Recheck` contract |
 | [`docs/raise.md`](docs/raise.md) | the raise order, the lock order, collapse, topic, cap and supersession |
+| `predicates.go` | one read-only source per D4 predicate, shared by the raise, the hooks, the sweep and `Recheck` |
+| [`docs/evaluate.md`](docs/evaluate.md) | the evaluator: hooks, evidence, the cascade order, the sweep bound and cursor, revival, stale |
 
 The canonical raise schema is [`docs/spec/captain-request-v1.schema.json`](../../../docs/spec/captain-request-v1.schema.json), with its field reference in [`captain-request-v1.md`](../../../docs/spec/captain-request-v1.md). It has no embedded mirror. `ParseRaise` is the runtime enforcement, and `schema_test.go` reads the canonical file to pin closure, the absence of authority vocabulary, field and enum parity with the Go types, and the default bounds.
 
@@ -106,12 +109,14 @@ ADR-159 delegates these numbers to this README. D1 says "the bounds are defaults
 | `WaitMax`: long-poll `wait` bound | 60 s | D3 delivery, D5 read; Consequences, Defaults: wait bound |
 | `SweepInterval` | 5 min | D4 bounded periodic sweep; Consequences, Defaults: sweep interval |
 | `RecheckTimeout`: the deadline on a `Retire` `Recheck` | 5 s | D4 "re-reads the predicate's source under the request lock"; an expiry retires nothing |
+| `SweepBatch`: open requests one sweep examines | 200 | D4 bounded periodic sweep; the latency bound is ceil(open-with-predicates / `SweepBatch`) × `SweepInterval` |
+| `HookTimeout`: one evaluator hook's total deadline, cascade included | 2 s | D4 Evaluation; bounds the latency a hook adds to a transition caller |
 
-`StaleAge`, `LedgerWindow`, `WaitMax` and `SweepInterval` are consumed by #5934 to #5936; they are documented here so one place owns every number.
+`StaleAge`, `LedgerWindow` and `WaitMax` are consumed by #5934 and #5936; `SweepInterval`, `SweepBatch` and `HookTimeout` by the evaluator. They are documented here so one place owns every number.
 
 ## Controls
 
-Each control below has a pure test, and each was mutated, observed red and restored. The PR's counterfactual record lists the runs. The store, Desk and raise controls are in the `docs/` files above.
+Each control below has a pure test, and each was mutated, observed red and restored. The PR's counterfactual record lists the runs. The store, Desk, raise and evaluator controls are in the `docs/` files above; the evaluator's table in [`docs/evaluate.md`](docs/evaluate.md) also carries the design rows for `install.go` (`TestInstallRetirementHooks_EndToEnd`), the server merge-evidence notify sites (`TestMergeEvidenceAppend_NotifiesCaptainRequestRetirer`) and the fishhawkd wiring pin, each **observed in slice 2**.
 
 | Control | Test | Mutation that turns it red |
 |---|---|---|
@@ -135,4 +140,6 @@ Each control below has a pure test, and each was mutated, observed red and resto
 | answer forms | `TestValidateAnswer_Forms` | relax other-text, declined-reason, the option-count bound, or a not-allowed text |
 | close reason and note | `TestValidateClose_ReasonSetAndNote` | accept any reason; make the note optional |
 | `expires_at` horizon | `TestLimits_ExpiresWithinHorizon` | return true |
+| `Stale` strictly after `StaleAge`, open only | `TestEvaluator_BlocksOnlyStaysOpenAndBecomesStale` | `>` to `>=` |
+| `SweepBatch`, `HookTimeout` defaults | `TestDefaultLimits` | drift a default |
 | schema closed, no authority vocabulary, parity, bounds, enums | `TestSchema_*` | open one object; add an `approval` property; add a Go field; drift a bound or an enum |

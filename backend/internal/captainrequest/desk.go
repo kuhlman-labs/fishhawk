@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -67,6 +68,33 @@ type Desk struct {
 	// afterRaisedAppend runs in a raise after the raised append; an error
 	// fails (and rolls back) the raise.
 	afterRaisedAppend func(ctx context.Context) error
+
+	// observer is the post-commit request-terminal observer NewEvaluator
+	// installs (ADR-159 D4 Cascade); nil fires nothing.
+	observer atomic.Pointer[terminalObserver]
+}
+
+// terminalObserver is told, AFTER the transaction that closed a request
+// committed, which request closed. It runs synchronously on the caller's
+// goroutine, returns nothing and owns its own error handling.
+type terminalObserver func(ctx context.Context, account *uuid.UUID, repository string, id ID)
+
+// setTerminalObserver installs (or, with nil, clears) the observer.
+func (d *Desk) setTerminalObserver(fn terminalObserver) {
+	if fn == nil {
+		d.observer.Store(nil)
+		return
+	}
+	d.observer.Store(&fn)
+}
+
+// notifyTerminal fires the observer for a request whose terminal entry has
+// COMMITTED. Callers invoke it only after their transaction returned nil, so
+// the cascade never runs inside, or holds a lock of, the closing transaction.
+func (d *Desk) notifyTerminal(ctx context.Context, account *uuid.UUID, repository string, id ID) {
+	if fn := d.observer.Load(); fn != nil {
+		(*fn)(ctx, account, repository, id)
+	}
 }
 
 // NewDesk returns a Desk over pool.
