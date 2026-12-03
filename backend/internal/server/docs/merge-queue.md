@@ -72,8 +72,9 @@ settle carries.
   (`fishhawk_rebase_run_branch` resolves and re-queues); then re-anchor and
   act on `mergeCandidateVerifyState`: unverified → start (refusal → ejected
   `pass_not_startable`, except a `Transient` refusal — begin's
-  superseded-fix-up arm, #4391, or its fenced pending-replacement arm, #4811,
-  missing its bounded admission fence — which
+  superseded-fix-up arm, #4391, its fenced pending-replacement arm, #4811,
+  or its unfinished merge-window-refusal arm, #5753, missing its bounded
+  admission fence or failing its read or undo — which
   `Unadmit`s like the transient failures below), in_flight → phase `verifying`, passed/not_required →
   phase `passed`, failed → ejected `verify_failed`. A TRANSIENT failure (run
   or PR unreadable, behind-probe error, non-conflict advance refusal,
@@ -2311,7 +2312,7 @@ gate). Store half: `backend/internal/mergequeue/README.md` (`Resumer`,
 |---|---|
 | `admitted` / `advancing`, admitted before the boot instant | re-claimed by the boot pump's first admission (`AdmitNextReclaiming`, epoch +1, a `merge_queue_resumed` `reclaim` row written INSIDE the queue transaction — a failed append re-claims nothing), then the admission re-runs; the behind-probe and advance are idempotent |
 | `admitted` / `advancing`, stale | the 10-minute `AdmissionStaleAfter` re-claim (now covering `advancing`), same re-run |
-| `verifying` / `unverified` | `mergeQueueResumeVerifying`: reads verdict ROWS at the anchored head (never the derived `not_required`): passed → `apply_verdict` (the lost hook); failed → `eject` `verify_failed` with `fixup_routed=false`, next_step `fishhawk_fixup_stage` (fail closed, R8b); a live trigger → hold, no row; newest `not_executed` → `record_unverified`, then `redispatch_pass` AT MOST ONCE (intent, reason `runner_failed:`, exactly one such verdict at the head, R7 gate clear, implement stage succeeded/awaiting_approval, PR head = anchor); otherwise hold for `fishhawk_rebase_run_branch` as ADR-092 does |
+| `verifying` / `unverified` | `mergeQueueResumeVerifying`: reads verdict ROWS at the anchored head (never the derived `not_required`): passed → `apply_verdict` (the lost hook); failed → `eject` `verify_failed` with `fixup_routed=false`, next_step `fishhawk_fixup_stage` (fail closed, R8b); a live trigger → hold, no row; newest `not_executed` carrying `merge_window_id` → `return_to_place` (ADR-156 X2, #5753); otherwise newest `not_executed` → `record_unverified`, then `redispatch_pass` AT MOST ONCE (never while a merge window stands: the decision holds and writes no row) (intent, reason `runner_failed:`, exactly one such verdict at the head, R7 gate clear, implement stage succeeded/awaiting_approval, PR head = anchor); otherwise hold for `fishhawk_rebase_run_branch` as ADR-092 does |
 | `passed` | ordinary merge-on-pass (§ "Merge-on-pass") |
 | `merging` / `settling`, THIS process mid-merge | skipped (`mergeInFlight.has`) |
 | `merging` / `settling`, PR merged at the QUEUE claim's head | `settle_merged` row (`merge_actor_verified:false`, C6b), the deduped `merge_dispatch_settled` `reconciled_merged` (`appendReconciledMergedOnce`) for a `dispatch_failed` claim — a row already on the chain is success, not a hold (#4617) — then the merged tail with `Resume=true` (`merge_queue_merged` only when no row names the entry; a failed dedup read or append holds `resume_unrecorded`). A DECLARED approval gate with no `merge_queue_authorized` row (path `queue`, claim head) holds `authorization_unrecorded` (C6a) |
@@ -2404,8 +2405,12 @@ gate). Store half: `backend/internal/mergequeue/README.md` (`Resumer`,
   remedy?, claim_state?, claim_path?, claim_head_sha?}`; every id is the
   run's own (run-bound-readable under ADR-106 once its registry flag lands,
   E89). Actions, closed: `reclaim`, `apply_verdict`, `eject`,
-  `record_unverified`, `redispatch_pass`, `settle_merged`,
-  `settle_pr_merged`, `drop_pr_closed`, `redecide`, `hold`. Every row is
+  `record_unverified`, `redispatch_pass`, `return_to_place` (ADR-156 X2,
+  #5753: a not_executed verdict carrying `merge_window_id` on a verifying
+  entry; the crash-split window refusal is finished: its FailStage C and
+  stage restore are completed, then the entry returns to held at its
+  original place), `settle_merged`, `settle_pr_merged`,
+  `drop_pr_closed`, `redecide`, `hold`. Every row is
   appended BEFORE its action and fails closed (held `resume_unrecorded`,
   nothing changed, R8d). Only `hold` rows are deduped (same entry, step,
   action, reason as the run's newest row), so a held entry re-decided every
@@ -2550,6 +2555,121 @@ stage keep their base-less behaviour until #5737.
   exact head, is admitted `passed` with `merge_queue_verified` source
   `already_passed`. It starts no pass, and merge-on-pass merges it. Above
   depth 1, ADR-150 D5 governs.
+
+### Operator merge window (ADR-156, E115.18 / [#5753](https://github.com/kuhlman-labs/fishhawk/issues/5753))
+
+An operator merge window schedules an outside merge of ONE run-less pull
+request between line turns on a base. The record is the store's
+(`mergequeue/store_window.go`, migration 0127; `mergequeue/README.md`
+§ "Operator merge window"); the server half is `merge_window.go` (barrier
+wiring, lifecycle tick, audit writers) and `merge_window_handlers.go` (the
+REST verbs). Delivery is PARTIAL; the remaining lines are listed at the end.
+
+- **Verbs.** `POST /v0/repos/{owner}/{name}/merge-windows` opens
+  (`{base_ref, pr_number, wait_bound_seconds?, open_bound_seconds?,
+  reason?}`, 201 with the window and the take-effect blockers the immediate
+  try saw) and `POST /v0/repos/{owner}/{name}/merge-windows/{window_id}/release`
+  releases (`{reason?}`, 200 `{released, window}`; `released:false` when the
+  window had already closed). Rungs, all before any write: 401
+  anonymous; 403 `run_token_forbidden`; 403 `insufficient_scope` without
+  `write:runs` (merge_run's run-queue authority; a delegated operator-agent
+  token holds it and is admitted); the cookie member-write role bound
+  (`enforceAccount(memberWrite, &run.Run{})`, the `watchMemberWrite`
+  pattern, approval condition C5: a session with no resolved account is 403
+  `account_unresolved`); 403 `repo_forbidden`; 400 `validation_failed`
+  (bounds 60..86400 s; `reason` at most 256 bytes on one line with no
+  control characters, stored as audit data only, C10); 503
+  `merge_queue_unconfigured` when no window-capable queue store is wired. A
+  watch seat is refused 403 `watch_route_forbidden`: neither route is on
+  the watch-seat allow-list. Open then reads the named PR through the GitHub
+  App: 409 `merge_window_pr_not_open` (merged or closed), 409
+  `merge_window_pr_base_mismatch`, 503 `merge_window_forge_unavailable` (the
+  detail sanitised by `sanitizeForgeReadDetail`), 503
+  `merge_window_forge_unsupported` with no GitHub client; then the store: 409
+  `merge_window_exists`, 409 `merge_window_pr_has_run`. Release of an id
+  outside the caller's account and repository is 404 `merge_window_not_found`.
+- **Release trust decision (W10, deliberate).** Any operator holding
+  `write:runs` on the repository, operator-agent tokens included, may
+  release ANY window on any base, not only its opener: release only resumes
+  the line, and whoever is on watch must be able to release a stuck window.
+- **Bounds (X4, X7).** `--merge-window-wait-bound` (default 30m) and
+  `--merge-window-open-bound` (default 15m), or the per-request override.
+  Every pump tick and the boot pass evaluate both from stored database
+  timestamps BEFORE, and independent of, the forge read: the wait bound
+  records `merge_window_wait_overdue` once and the window keeps waiting; the
+  open bound closes an in-effect window `open_bound_expired` once.
+- **Barrier and pass start.** A standing window (waiting or in effect) bars
+  admission, candidate creation, a late candidate result (invalidated
+  `operator_window`) and every non-fan_in pass-start trigger append. The pass
+  start appends the trigger and stamps the entry verifying in ONE store
+  transaction (W2; C2: from any non-terminal pre-pass phase, `passed`
+  included). The host-dispatch slot grant is checked before the CAS and
+  re-checked under the base lock after it (X1), and the idempotent
+  dispatched arm runs the same check before it answers 200 (C1). A refused
+  grant settles the trigger `not_executed` with `merge_window_id`, which
+  returns the entry to held at its ORIGINAL place; the next admission after
+  close re-admits it first. Accepted consequence (C1): a pre-open pass whose
+  runner never started is returned to its place, not run. Incomplete-refusal
+  recovery: the settle records the verdict BEFORE FailStage C and the
+  restore, so when those are interrupted (an error or a crash) the stage's
+  newest verdict, a window refusal with no later trigger or re-open, is the
+  evidence: the pre-check, the post-CAS re-check and the dispatched arm
+  complete the undo idempotently (FailStage C unless failed, the restore,
+  then the return to place) and answer the same 409 whether or not the
+  window still stands, the restart resume's `return_to_place` completes the
+  same undo for a verifying entry, and the first admission after close
+  completes the stage half for an entry the W1 return already held, so the
+  pass starts only from a new admission at the restored gate. The evidence,
+  not the stage's `failure_reason`, decides: a stage another writer failed
+  after the verdict (the dispatched-stale reap of a stage whose spawn the
+  409 stopped) is restored to the trigger's `prior_state` too, so the held
+  entry is re-admitted first rather than ejected `pass_not_startable`.
+- **Return-to-place revision (C8).** The return reuses the un-admit
+  transition: it does not change `train_revision` or the live candidates
+  (store test `store_window_barrier_test.go`).
+- **Take effect.** The window takes effect once no running pass (including
+  any live entry's unsettled non-fan_in merge-candidate trigger, C2), landing
+  head, green position-1 prefix, unresolved reservation or outstanding
+  dispatch remains. While in effect it is an ADR-152 D2 occupancy (an
+  inline merge of a level run with no entry is queued 202 `base_owned`, its
+  message naming the window, with no verdict, claim or occupancy written),
+  and merge-on-pass holds at its TOP, before any gate wait, authorization,
+  verdict, merging phase or yield (X6). Close: the named PR observed merged
+  (`merge_commit_sha` recorded) or closed, release, or the open bound; every
+  close pumps the base so admission resumes onto the current tip.
+- **Fail closed, no degraded mode (C3).** A queue store that keeps windows
+  but whose audit repository is not the postgres repository on the same pool
+  is a boot refusal: fishhawkd does not start. Fakes that keep no windows
+  are unaffected.
+- **Audit.** `merge_window_opened`, `merge_window_in_effect`,
+  `merge_window_wait_overdue` and `merge_window_closed` are run-less
+  global-chain rows, withheld from run-bound and watch-seat readers by the
+  INTERIM `withholdScopeOverlapFromRunBound` entry in `reads.go`, to be
+  absorbed by ADR-106's registry flag (X8d). A revert KEEPS those four
+  deny-list entries and their `audit/categories.go` registrations: rows
+  written while the feature was live outlive the revert (C4).
+- **Queue read.** `GET /v0/repos/{owner}/{name}/merge-queue` carries a
+  per-base `merge_window` block (window id, PR, state, opened/effective
+  times, age, wait page, opener, last forge read error) and lists a base
+  with a standing window and no entry. `last_forge_error` is sanitised when
+  stored AND again on this egress (X8a).
+- **Accepted residuals.**
+  - Long wait (X8c): a window that never takes effect ends only by release
+    or by the named PR's merge or close; the wait bound records overdue
+    once. Until page delivery lands, the queue read is how it is seen.
+  - PR-has-run is checked at open only (X8e): a run that later adopts the
+    named PR is not re-checked while the window stands.
+  - The window is visible on the REST queue read only until the MCP mirror
+    lands ([#5886](https://github.com/kuhlman-labs/fishhawk/issues/5886)).
+  - `auto_merge` and the delegated `may_merge` arm can still arm during an
+    in-effect window until [#5737](https://github.com/kuhlman-labs/fishhawk/issues/5737).
+  - Merge intent is stamped without the base lock, so a take-effect racing
+    an intent stamp can reach merge-on-pass's authorization and verdict
+    writes; the step-3 claim refusal still stops the forge merge (X6).
+- **Remaining scope.** The ADR-152 D4 external-advance record with the
+  window id (#5721); the arming assertion (#5737); ADR-151 D5 all-stop
+  lines; run-less page delivery; the MCP verbs and queue-read mirror
+  (#5886).
 
 ## Merge overlap guard (`merge_overlap_guard.go`, E83.61 / [#4119](https://github.com/kuhlman-labs/fishhawk/issues/4119))
 

@@ -9654,3 +9654,57 @@ func TestServeGo_WiresHostDispatcherHeartbeatRepo(t *testing.T) {
 		t.Errorf("the heartbeat repo assignment (offset %d) is outside the pool-wired repository block (ConcernRepo at %d, block end at %d)", at, concern, repos)
 	}
 }
+
+// TestServe_MergeWindowBounds pins the ADR-156 merge-window bound flags
+// (#5753, X4): the env-or-default resolves to 30m and 15m, a positive
+// duration resolves, and an empty, unparseable, zero or negative value is
+// refused naming the flag and its env var, failing startup.
+func TestServe_MergeWindowBounds(t *testing.T) {
+	type bound struct {
+		flag, env string
+		def       time.Duration
+		want      time.Duration
+		logLine   string
+	}
+	for _, b := range []bound{
+		{"--merge-window-wait-bound", "FISHHAWKD_MERGE_WINDOW_WAIT_BOUND", server.DefaultMergeWindowWaitBound, 30 * time.Minute, "invalid merge-window wait bound"},
+		{"--merge-window-open-bound", "FISHHAWKD_MERGE_WINDOW_OPEN_BOUND", server.DefaultMergeWindowOpenBound, 15 * time.Minute, "invalid merge-window open bound"},
+	} {
+		t.Run(b.flag+"/unset", func(t *testing.T) {
+			t.Setenv(b.env, "")
+			d, err := resolveMergeWindowBound(b.flag, b.env, envOr(b.env, b.def.String()))
+			if err != nil || d != b.want {
+				t.Fatalf("unset = %s, %v; want %s", d, err, b.want)
+			}
+		})
+		t.Run(b.flag+"/45m", func(t *testing.T) {
+			if d, err := resolveMergeWindowBound(b.flag, b.env, "45m"); err != nil || d != 45*time.Minute {
+				t.Fatalf("45m = %s, %v", d, err)
+			}
+		})
+		for _, bad := range []string{"", "abc", "0s", "-5m"} {
+			t.Run(b.flag+"/"+bad, func(t *testing.T) {
+				d, err := resolveMergeWindowBound(b.flag, b.env, bad)
+				if err == nil {
+					t.Fatalf("%q resolved to %s", bad, d)
+				}
+				for _, want := range []string{b.flag, b.env} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("error %q does not name %q", err, want)
+					}
+				}
+			})
+		}
+		t.Run(b.flag+"/startup-refused", func(t *testing.T) {
+			code, log := serveWithProfile(t, "-"+strings.TrimPrefix(b.flag, "--"), "0s", bootstrapAbortFlag)
+			if code != exitFailure {
+				t.Fatalf("exit = %d, want %d; log:\n%s", code, exitFailure, log)
+			}
+			for _, want := range []string{b.logLine, b.env} {
+				if !strings.Contains(log, want) {
+					t.Errorf("log does not name %q:\n%s", want, log)
+				}
+			}
+		})
+	}
+}

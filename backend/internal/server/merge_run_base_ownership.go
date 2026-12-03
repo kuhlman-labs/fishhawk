@@ -146,6 +146,8 @@ func (s *Server) enqueueOnOwnedBase(w http.ResponseWriter, r *http.Request, runR
 // baseOwnedWhy names why admission waits on an owned base, in Owned()'s order.
 func baseOwnedWhy(snap mergequeue.OwnershipSnapshot, holder string) string {
 	switch {
+	case snap.MergeWindowInEffect != nil:
+		return "until operator merge window " + snap.MergeWindowInEffect.String() + " on the base closes (ADR-156 D5)"
 	case len(snap.OtherLive) > 0:
 		return "behind the live holder, " + holder
 	case len(snap.OtherReservations) > 0:

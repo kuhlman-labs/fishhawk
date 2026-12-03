@@ -10610,3 +10610,100 @@ VALUES ($1, NULL, $2, $3, $4, $5, now())`, runID, repo, base, path, head)
 		t.Error("after rolling back 0126: merge_base_occupancies still exists, want it dropped")
 	}
 }
+
+// TestMigrate_0127_MergeWindows pins ADR-156's merge_windows table (#5753):
+// its CHECKs, the one-standing-window-per-base partial unique index (a second
+// standing row is refused; one is admitted after the first closes), the
+// merge_queue_candidates.pass_started_at column, and that MigrateDown drops
+// both and lands on 0126.
+func TestMigrate_0127_MergeWindows(t *testing.T) {
+	t.Parallel()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp: %v", err)
+	}
+	ctx := context.Background()
+	shape := func(label string) (table, column bool) {
+		t.Helper()
+		pool, err := postgres.Connect(ctx, url)
+		if err != nil {
+			t.Fatalf("%s: Connect: %v", label, err)
+		}
+		defer pool.Close()
+		if err := pool.QueryRow(ctx, `SELECT to_regclass('merge_windows') IS NOT NULL,
+  EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'merge_queue_candidates' AND column_name = 'pass_started_at')`).
+			Scan(&table, &column); err != nil {
+			t.Fatalf("%s: read shape: %v", label, err)
+		}
+		return table, column
+	}
+	if table, column := shape("after MigrateUp"); !table || !column {
+		t.Fatalf("after MigrateUp: merge_windows %v, pass_started_at %v; want both", table, column)
+	}
+
+	pool, err := postgres.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	// insert writes one window; extraCol/extraVal add one more column (a SQL
+	// literal), "" for none.
+	insert := func(repo, base string, pr int64, wait, open int, extraCol, extraVal string) error {
+		cols, vals := "", ""
+		if extraCol != "" {
+			cols, vals = ", "+extraCol, ", "+extraVal
+		}
+		_, err := pool.Exec(ctx, `INSERT INTO merge_windows (repo, base_ref, pr_number, pr_url, opened_by, wait_bound_seconds, open_bound_seconds`+cols+`)
+VALUES ($1, $2, $3, 'https://github.com/o/r/pull/1', 'operator:a', $4, $5`+vals+`)`, repo, base, pr, wait, open)
+		return err
+	}
+	for name, err := range map[string]error{
+		"empty repo":               insert("", "main", 1, 60, 60, "", ""),
+		"empty base":               insert("o/r", "", 1, 60, 60, "", ""),
+		"zero pr":                  insert("o/r", "main", 0, 60, 60, "", ""),
+		"zero wait bound":          insert("o/r", "main", 1, 0, 60, "", ""),
+		"zero open bound":          insert("o/r", "main", 1, 60, 0, "", ""),
+		"close reason, no instant": insert("o/r", "main", 1, 60, 60, "close_reason", "'released'"),
+		"closed, no reason":        insert("o/r", "main", 1, 60, 60, "closed_at", "clock_timestamp()"),
+		"effect before open":       insert("o/r", "main", 1, 60, 60, "effective_at", "'2000-01-01'::timestamptz"),
+		"forge error, no instant":  insert("o/r", "main", 1, 60, 60, "last_forge_error", "'boom'"),
+	} {
+		if err == nil || !strings.Contains(err.Error(), "23514") {
+			t.Errorf("%s: insert err = %v, want a CHECK violation (23514)", name, err)
+		}
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO merge_windows (repo, base_ref, pr_number, pr_url, opened_by, wait_bound_seconds, open_bound_seconds, close_reason, closed_at)
+VALUES ('o/r', 'main', 1, 'u', 'op', 60, 60, 'abandoned', clock_timestamp())`); err == nil || !strings.Contains(err.Error(), "23514") {
+		t.Errorf("unknown close reason = %v, want a CHECK violation (23514)", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO merge_windows (repo, base_ref, pr_number, pr_url, opened_by, wait_bound_seconds, open_bound_seconds, last_forge_error, last_forge_error_at)
+VALUES ('o/r', 'main', 1, 'u', 'op', 60, 60, repeat('x', 513), clock_timestamp())`); err == nil || !strings.Contains(err.Error(), "23514") {
+		t.Errorf("513-byte forge error = %v, want a CHECK violation (23514)", err)
+	}
+	if err := insert("o/r", "main", 1, 60, 60, "", ""); err != nil {
+		t.Fatalf("first standing (untenanted) window: %v", err)
+	}
+	if err := insert("o/r", "main", 2, 60, 60, "", ""); err == nil || !strings.Contains(err.Error(), "23505") {
+		t.Errorf("second standing window on one base = %v, want the partial unique index (23505)", err)
+	}
+	if err := insert("o/r", "release", 2, 60, 60, "", ""); err != nil {
+		t.Errorf("standing window on another base: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE merge_windows SET closed_at = clock_timestamp(), close_reason = 'released'
+WHERE repo = 'o/r' AND base_ref = 'main'`); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if err := insert("o/r", "main", 3, 60, 60, "", ""); err != nil {
+		t.Errorf("standing window after the first closed: %v", err)
+	}
+	var opened, paged *string
+	if err := pool.QueryRow(ctx, `SELECT opened_at::text, wait_paged_at::text FROM merge_windows WHERE pr_number = 3`).
+		Scan(&opened, &paged); err != nil || opened == nil || paged != nil {
+		t.Errorf("opened_at %v, wait_paged_at %v (%v); want a defaulted instant and NULL", opened, paged, err)
+	}
+	pool.Close()
+
+	downThrough(t, url, "0127")
+	if table, column := shape("after rolling back 0127"); table || column {
+		t.Errorf("after rolling back 0127: merge_windows %v, pass_started_at %v; want both dropped", table, column)
+	}
+}
