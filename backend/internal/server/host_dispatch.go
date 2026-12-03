@@ -736,9 +736,13 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 	// --default-host-implement-limit (ADR-154 D2), caps local-implement:<host>
 	// (applyHostImplementCeiling), and a request capacity that differs from
 	// the governing one is answered with capacity_warning on the 200 and on
-	// the queued 409.
+	// the queued 409. The resolved provenance (the rung per host-sized group,
+	// the A8 default preview-target included, and on the declaration rung the
+	// declaring token id) is recorded on the queued and admitted audit rows
+	// (hostGroupProvenance, #5672).
 	var groups []concurrency.GroupRequest
 	var capWarning *hostCapacityWarning
+	var prov map[string]hostLimitProvenance
 	grouped := false
 	if s.cfg.Concurrency != nil {
 		limits := s.resolveHostLimits(r.Context(), runRow, host)
@@ -756,12 +760,13 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 				map[string]any{"stage_id": stageID.String(), "error": rerr.Error()})
 			return
 		}
+		prov = hostGroupProvenance(groups, host, limits)
 	}
 	liveCAS, isLiveCAS := s.cfg.RunRepo.(run.StageLiveRunCASTransitioner)
 	switch cas, isCAS := s.cfg.RunRepo.(run.StageCASTransitioner); {
 	case grouped:
 		var queued bool
-		updated, slot, queued, err = s.admitGroupedStage(w, r, stage, groups, host, nonce, expedited, capWarning)
+		updated, slot, queued, err = s.admitGroupedStage(w, r, stage, groups, host, nonce, expedited, capWarning, prov)
 		if queued {
 			return
 		}
