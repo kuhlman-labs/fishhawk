@@ -2118,8 +2118,10 @@ ADR-093 D4 plus the D2 promote verb (E87.6 / [#4297](https://github.com/kuhlman-
   degrades to absent / empty instead of panicking. Queue-read entries and
   `merge_candidate_queue` carry `promoted` (order key set), always on the
   wire. Residual: without `base_ref` the queue read lists only bases with an
-  ACTIVE entry, so a base whose line is empty shows its ejections only to a
-  `base_ref` read (the run read and gate view still show each run's own).
+  ACTIVE entry or a standing operator merge window (a base with only a merge
+  window is listed too, ADR-156), so a base whose line is empty and holds no
+  window shows its ejections only to a `base_ref` read (the run read and gate
+  view still show each run's own).
 - **Tests.** Ejection: `merge_queue_eject_test.go`, `merge_queue_merge_test.go`
   (`TestMergeOnPass_ForgeRefusalEjectsExactlyOnce`, rows 4 and 5 per arm),
   `merge_candidate_queue_test.go`. Re-entry: `merge_queue_reentry_test.go`
@@ -2659,8 +2661,9 @@ REST verbs). Delivery is PARTIAL; the remaining lines are listed at the end.
     once. Until page delivery lands, the queue read is how it is seen.
   - PR-has-run is checked at open only (X8e): a run that later adopts the
     named PR is not re-checked while the window stands.
-  - The window is visible on the REST queue read only until the MCP mirror
-    lands ([#5886](https://github.com/kuhlman-labs/fishhawk/issues/5886)).
+  - Over MCP the window is opened and released with `fishhawk_merge_window`
+    and read through `fishhawk_get_merge_queue`'s `merge_window` block
+    ([#5886](https://github.com/kuhlman-labs/fishhawk/issues/5886)).
   - `auto_merge` and the delegated `may_merge` arm can still arm during an
     in-effect window until [#5737](https://github.com/kuhlman-labs/fishhawk/issues/5737).
   - Merge intent is stamped without the base lock, so a take-effect racing
@@ -2668,8 +2671,8 @@ REST verbs). Delivery is PARTIAL; the remaining lines are listed at the end.
     writes; the step-3 claim refusal still stops the forge merge (X6).
 - **Remaining scope.** The ADR-152 D4 external-advance record with the
   window id (#5721); the arming assertion (#5737); ADR-151 D5 all-stop
-  lines; run-less page delivery; the MCP verbs and queue-read mirror
-  (#5886).
+  lines; run-less page delivery. The MCP verbs and queue-read mirror are
+  delivered (`fishhawk_merge_window`, `fishhawk_get_merge_queue`, #5886).
 
 ## Merge overlap guard (`merge_overlap_guard.go`, E83.61 / [#4119](https://github.com/kuhlman-labs/fishhawk/issues/4119))
 

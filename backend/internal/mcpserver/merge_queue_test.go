@@ -538,3 +538,78 @@ func TestGetMergeQueue_HeadOfLineWireDescriptionNamesDerivedPhase(t *testing.T) 
 		}
 	}
 }
+
+// mergeQueueWindowWireBody is a window-only base (no entry) carrying a
+// standing merge window with EVERY field, in the server's json-tag spelling
+// (merge_window_handlers.go mergeWindowView; ADR-156, #5886).
+const mergeQueueWindowWireBody = `{"repo":"x/y","bases":[{"base_ref":"main","entries":[],"eta_basis":{"samples":0,"note":"n"},"ejections":[],"train":[],
+ "merge_window":{"window_id":"77777777-0000-0000-0000-000000005886","repo":"x/y","base_ref":"main","pr_number":77,
+  "pr_url":"https://github.com/x/y/pull/77","state":"in_effect","opened_by":"svc:operator","opened_at":"2026-12-03T10:00:00Z",
+  "age_seconds":42,"effective_at":"2026-12-03T10:00:01Z","wait_paged_at":"2026-12-03T10:30:00Z","wait_bound_seconds":1800,
+  "open_bound_seconds":3600,"last_forge_error":"forge read failed: 502","last_forge_error_at":"2026-12-03T10:01:00Z"}}]}`
+
+// TestGetMergeQueue_MergeWindowPassesThrough: a base's merge_window block
+// decodes field by field through the tool's wire output, last_forge_error and
+// last_forge_error_at included, so a drifted client.go mirror tag reads as an
+// absent field here.
+func TestGetMergeQueue_MergeWindowPassesThrough(t *testing.T) {
+	fb := &mergeQueueFake{body: mergeQueueWindowWireBody}
+	res, out := callMergeQueueToolWire(t, newMergeQueueFake(t, fb), map[string]any{"repo": "x/y"})
+	if out == nil {
+		t.Fatalf("tool returned an error or no structured output: %+v", res.Content)
+	}
+	bases := wireArr(t, out, "bases", "output")
+	if len(bases) != 1 {
+		t.Fatalf("bases = %v, want the window-only base listed", bases)
+	}
+	base := wireObj(t, bases[0], "bases[0]")
+	win := wireObj(t, base["merge_window"], "bases[0].merge_window")
+	for k, want := range map[string]any{
+		"window_id":           "77777777-0000-0000-0000-000000005886",
+		"repo":                "x/y",
+		"base_ref":            "main",
+		"pr_number":           float64(77),
+		"pr_url":              "https://github.com/x/y/pull/77",
+		"state":               "in_effect",
+		"opened_by":           "svc:operator",
+		"opened_at":           "2026-12-03T10:00:00Z",
+		"age_seconds":         float64(42),
+		"effective_at":        "2026-12-03T10:00:01Z",
+		"wait_paged_at":       "2026-12-03T10:30:00Z",
+		"wait_bound_seconds":  float64(1800),
+		"open_bound_seconds":  float64(3600),
+		"last_forge_error":    "forge read failed: 502",
+		"last_forge_error_at": "2026-12-03T10:01:00Z",
+	} {
+		if win[k] != want {
+			t.Errorf("merge_window.%s = %v, want %v", k, win[k], want)
+		}
+	}
+	for _, k := range []string{"closed_at", "close_reason", "closed_by", "merge_commit_sha"} {
+		if v, present := win[k]; present {
+			t.Errorf("merge_window.%s = %v on a standing window, want absent", k, v)
+		}
+	}
+}
+
+// TestGetMergeQueue_NoMergeWindowStaysAbsent: a body without merge_window
+// (no window stands, or an older backend) leaves the pointer nil, absent from
+// the tool output — never a zero window.
+func TestGetMergeQueue_NoMergeWindowStaysAbsent(t *testing.T) {
+	fb := &mergeQueueFake{body: mergeQueueWireBody}
+	res, out := callMergeQueueToolWire(t, newMergeQueueFake(t, fb), map[string]any{"repo": "x/y", "base_ref": "main"})
+	if out == nil {
+		t.Fatalf("tool returned an error or no structured output: %+v", res.Content)
+	}
+	base := wireObj(t, wireArr(t, out, "bases", "output")[0], "bases[0]")
+	if v, present := base["merge_window"]; present {
+		t.Errorf("merge_window = %v with no window on the wire, want absent", v)
+	}
+	_, typed, err := newMergeRunResolver(newMergeQueueFake(t, fb)).getMergeQueue(context.Background(), nil, getMergeQueueInput{Repo: "x/y"})
+	if err != nil {
+		t.Fatalf("getMergeQueue: %v", err)
+	}
+	if typed.Bases[0].MergeWindow != nil {
+		t.Errorf("MergeWindow = %+v, want nil", typed.Bases[0].MergeWindow)
+	}
+}

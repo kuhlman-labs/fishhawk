@@ -771,6 +771,43 @@ func TestMCPToolScopeTable_AwaitWatchEventsMirrorsHandler(t *testing.T) {
 // run-bound subject (run_token_forbidden) and then requires write:runs. A
 // read-scoped operator bearer and a run-bound token at its full minted
 // vocabulary are REFUSED; a write:runs operator bearer is ADMITTED.
+// TestMCPToolScopeTable_MergeWindowRequiresWriteRuns pins the
+// fishhawk_merge_window row (ADR-156, #5886) to handleOpenMergeWindow /
+// handleReleaseMergeWindow: exactly write:runs, and NO runBoundSubjectOK
+// (both handlers refuse every run-bound subject 403 run_token_forbidden
+// before their scope check). The refused identities are disjoint from the
+// admitted one BY CONSTRUCTION: a read:runs-only operator and a run-bound fhm_
+// token at its full issued vocabulary hold no write:runs. The REST refusal of
+// a run-bound subject that ALSO holds write:runs is decided server-side and
+// pinned by TestMergeWindowHandlers_AuthRungs.
+func TestMCPToolScopeTable_MergeWindowRequiresWriteRuns(t *testing.T) {
+	rule, ok := mcpToolScopeFor("fishhawk_merge_window")
+	if !ok {
+		t.Fatal("fishhawk_merge_window: no mcpToolScopes entry; it would be refused mcp_tool_not_authorized at runtime")
+	}
+	if len(rule.anyOf) != 1 || rule.anyOf[0] != "write:runs" {
+		t.Fatalf("rule.anyOf = %v, want exactly [write:runs] (merge_window_handlers.go scopeMergeWindowWrite)", rule.anyOf)
+	}
+	if rule.runBoundSubjectOK {
+		t.Fatal("runBoundSubjectOK is set, but handleOpenMergeWindow / handleReleaseMergeWindow refuse every run-bound subject 403 run_token_forbidden")
+	}
+	readOnlyOperator := Identity{Subject: "svc:operator", TokenID: "tok", Scopes: []string{"read:runs"}}
+	if rule.satisfiedBy(readOnlyOperator) {
+		t.Errorf("a read:runs-only operator bearer is ADMITTED, but the REST endpoints refuse it 403 insufficient_scope")
+	}
+	runBound := Identity{
+		Subject: "mcp:run:33333333-3333-3333-3333-333333333333",
+		TokenID: "tok",
+		Scopes:  []string{scopeRunBoundRead, scopeRunBoundRetry, scopeRunBoundScopeAmendments, scopeRunBoundMessages},
+	}
+	if rule.satisfiedBy(runBound) {
+		t.Errorf("a run-bound fhm_ token (%s) is ADMITTED, but the REST endpoints refuse it", strings.Join(runBound.Scopes, " "))
+	}
+	if !rule.satisfiedBy(Identity{Subject: "svc:operator", TokenID: "tok", Scopes: []string{"write:runs"}}) {
+		t.Error("an operator bearer holding write:runs is REFUSED by the gate, but the REST endpoints admit it")
+	}
+}
+
 func TestMCPToolScopeTable_RecordEscapeRequiresWriteRuns(t *testing.T) {
 	rule, ok := mcpToolScopeFor("fishhawk_record_escape")
 	if !ok {
