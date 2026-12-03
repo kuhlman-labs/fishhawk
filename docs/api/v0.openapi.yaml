@@ -25038,9 +25038,11 @@ paths:
         ADR-151 D1/D2 (E116.2 / #5711). The sitting captain attaches ONE
         officer-of-the-watch seat per (account, repository). The seat holds an
         api token whose subject is `watch/<repository>`, pinned to
-        `[read:runs, read:audit, write:messages]` (`write:messages` since
-        E116.4 / #5713; a seat attached earlier holds the two read scopes
-        until the captain retires and re-attaches it) and account-bound. The plaintext `token` is
+        `[read:runs, read:audit, write:messages, write:runs]` (`write:messages`
+        since E116.4 / #5713; a seat attached earlier holds the two read scopes
+        until the captain retires and re-attaches it; `write:runs` since #5714,
+        so a seat attached before it lacks the dispatch hold until the captain
+        retires and re-attaches it) and account-bound. The plaintext `token` is
         returned ONCE. The `grant` subset of D2(a)-(e) (`hold_dispatch`,
         `all_stop`, `promotion`, `maintenance_window`, `verification_jobs`)
         and its parameters are FIXED for the seat's life: there is no update
