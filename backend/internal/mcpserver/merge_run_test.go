@@ -53,6 +53,7 @@ func (unstableChecksMerger) MergePullRequest(context.Context, *runpkg.Run, strin
 // appears → RED. The description hard-wraps mid-phrase, so whitespace is
 // normalized before matching.
 func TestMergeRun_ToolDescriptionNamesHeldRemedy(t *testing.T) {
+	t.Parallel()
 	desc := wireMergeRunDescription(t)
 	for _, want := range []string{
 		"merge_candidate_held",
@@ -76,6 +77,7 @@ func TestMergeRun_ToolDescriptionNamesHeldRemedy(t *testing.T) {
 // new head. Counterfactual: deleting the merge_head_moved entry from the
 // description's Tool errors list → every phrase below vanishes → RED.
 func TestMergeRun_ToolDescriptionNamesHeadMoved(t *testing.T) {
+	t.Parallel()
 	desc := wireMergeRunDescription(t)
 	errorsAt := strings.Index(desc, "Tool errors:")
 	if errorsAt < 0 {
@@ -403,6 +405,7 @@ func newMergeRunResolver(srv *httptest.Server) *runResolver {
 // and the output carries status=merged, verdict_recorded, and the reused
 // postMergeStep next_action.
 func TestMergeRun_HappyPath_MergedWithPostMergeStep(t *testing.T) {
+	t.Parallel()
 	fb := &mergeRunFakeBackend{
 		prURL:            "https://github.com/x/y/pull/7",
 		stateBeforeMerge: "running",
@@ -459,6 +462,7 @@ func TestMergeRun_HappyPath_MergedWithPostMergeStep(t *testing.T) {
 // non-terminal and no merge entry lands, so the bounded await returns
 // status=timeout with an actionable resume message and no next_action.
 func TestMergeRun_Timeout_Resumable(t *testing.T) {
+	t.Parallel()
 	fb := &mergeRunFakeBackend{
 		prURL:            "https://github.com/x/y/pull/7",
 		stateBeforeMerge: "running",
@@ -498,6 +502,7 @@ func TestMergeRun_Timeout_Resumable(t *testing.T) {
 // flips terminal (cancelled) AFTER the POST while no merge entry lands, so
 // the await resolves run_terminal rather than holding the session open.
 func TestMergeRun_RunTerminal_Backstop(t *testing.T) {
+	t.Parallel()
 	fb := &mergeRunFakeBackend{
 		prURL:            "https://github.com/x/y/pull/7",
 		stateBeforeMerge: "running", // passes the pre-flight
@@ -534,6 +539,7 @@ func TestMergeRun_RunTerminal_Backstop(t *testing.T) {
 // succeeded the bounded await resolves timeout (resumable), never
 // run_terminal.
 func TestMergeRun_SucceededRun_AwaitsQueuedMerge(t *testing.T) {
+	t.Parallel()
 	fb := &mergeRunFakeBackend{
 		prURL:            "https://github.com/x/y/pull/7",
 		stateBeforeMerge: "succeeded", // already terminal-on-succeeded; merge still queued
@@ -568,6 +574,7 @@ func TestMergeRun_SucceededRun_AwaitsQueuedMerge(t *testing.T) {
 // read). The entry must win — status merged, not run_terminal — so a merge
 // that actually settled is never reported as stranded.
 func TestMergeRun_Backstop_FinalReadWins(t *testing.T) {
+	t.Parallel()
 	fb := &mergeRunFakeBackend{
 		prURL:                  "https://github.com/x/y/pull/7",
 		stateBeforeMerge:       "running",
@@ -599,6 +606,7 @@ func TestMergeRun_Backstop_FinalReadWins(t *testing.T) {
 // with the poll deadline still live, so the loop continues rather than
 // aborting, and the next tick's read settles the merge.
 func TestMergeRun_PollLoop_TransientAuditError(t *testing.T) {
+	t.Parallel()
 	fb := &mergeRunFakeBackend{
 		prURL:            "https://github.com/x/y/pull/7",
 		stateBeforeMerge: "running",
@@ -637,6 +645,7 @@ func TestMergeRun_PollLoop_TransientAuditError(t *testing.T) {
 // dedups the verdict row and reports already_recorded on the second, which
 // the tool surfaces without suppressing the re-dispatch.
 func TestMergeRun_AlwaysRePOSTsOnResume(t *testing.T) {
+	t.Parallel()
 	fb := &mergeRunFakeBackend{
 		prURL:            "https://github.com/x/y/pull/7",
 		stateBeforeMerge: "running",
@@ -676,6 +685,7 @@ func TestMergeRun_AlwaysRePOSTsOnResume(t *testing.T) {
 // a tool error, and a re-invoke re-POSTs and settles. Two POSTs total: the
 // tool never swallows the 502 nor skips the resume POST.
 func TestMergeRun_502ThenReinvoke_ReQueues(t *testing.T) {
+	t.Parallel()
 	fb := &mergeRunFakeBackend{
 		prURL:            "https://github.com/x/y/pull/7",
 		stateBeforeMerge: "running",
@@ -732,6 +742,7 @@ const mergeChecksPendingBodyNoSeq = `{"error":{"code":"merge_checks_pending",` +
 // body — the tool never skips the POST. Counterfactual: deleting isChecksPending's
 // code check makes this RED (the first 409 becomes a tool error).
 func TestMergeRun_ChecksPendingThenSuccess(t *testing.T) {
+	t.Parallel()
 	fb := &mergeRunFakeBackend{
 		prURL:            "https://github.com/x/y/pull/7",
 		stateBeforeMerge: "running",
@@ -774,6 +785,7 @@ func TestMergeRun_ChecksPendingThenSuccess(t *testing.T) {
 // deleting isChecksPending's code check makes this RED (the 409 becomes a tool
 // error).
 func TestMergeRun_ChecksPendingUntilDeadline(t *testing.T) {
+	t.Parallel()
 	fb := &mergeRunFakeBackend{
 		prURL:             "https://github.com/x/y/pull/7",
 		stateBeforeMerge:  "running",
@@ -944,6 +956,7 @@ func TestMergeRun_ChecksPendingPOSTBoundedByDeadline(t *testing.T) {
 // and a 409 acceptance_gate_not_passed each still surface as a TOOL ERROR after
 // exactly ONE POST (zero retries).
 func TestMergeRun_GenuineError_PassthroughNoRetry(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		status  int
@@ -1081,6 +1094,7 @@ func TestMergeRun_CrossBoundary_RealServerChecksPending(t *testing.T) {
 // the float64 a JSON decode yields, a json.Number, a native int64, and the
 // no-provenance fallbacks (absent key, wrong type) that both return 0.
 func TestMergeVerdictSequenceFrom(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		details map[string]any
@@ -1105,6 +1119,7 @@ func TestMergeVerdictSequenceFrom(t *testing.T) {
 // TestMergeRun_InvalidUUID_FailsLocally pins the fast local UUID reject: no
 // GetRun, no POST.
 func TestMergeRun_InvalidUUID_FailsLocally(t *testing.T) {
+	t.Parallel()
 	fb := &mergeRunFakeBackend{prURL: "https://github.com/x/y/pull/7", stateBeforeMerge: "running"}
 	srv := newMergeRunFakeBackend(t, fb)
 	r := newMergeRunResolver(srv)
@@ -1121,6 +1136,7 @@ func TestMergeRun_InvalidUUID_FailsLocally(t *testing.T) {
 // TestMergeRun_EmptyVerdict_FailsLocally pins the required-verdict reject
 // before any HTTP hop.
 func TestMergeRun_EmptyVerdict_FailsLocally(t *testing.T) {
+	t.Parallel()
 	fb := &mergeRunFakeBackend{prURL: "https://github.com/x/y/pull/7", stateBeforeMerge: "running"}
 	srv := newMergeRunFakeBackend(t, fb)
 	r := newMergeRunResolver(srv)
@@ -1138,6 +1154,7 @@ func TestMergeRun_EmptyVerdict_FailsLocally(t *testing.T) {
 // with no PR URL can never merge, so the tool refuses after GetRun and before
 // the POST.
 func TestMergeRun_NoPRURL_RefusesBeforePOST(t *testing.T) {
+	t.Parallel()
 	fb := &mergeRunFakeBackend{prURL: "", stateBeforeMerge: "running"}
 	srv := newMergeRunFakeBackend(t, fb)
 	r := newMergeRunResolver(srv)
@@ -1154,6 +1171,7 @@ func TestMergeRun_NoPRURL_RefusesBeforePOST(t *testing.T) {
 // TestMergeRun_TerminalFailedRun_RefusesBeforePOST pins the pre-flight
 // refusal of a failed/cancelled run.
 func TestMergeRun_TerminalFailedRun_RefusesBeforePOST(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"failed", "cancelled"} {
 		t.Run(state, func(t *testing.T) {
 			fb := &mergeRunFakeBackend{prURL: "https://github.com/x/y/pull/7", stateBeforeMerge: state}
@@ -1249,6 +1267,7 @@ const mergeChecksPendingBodyWithAuditDetail = `{"error":{"code":"merge_checks_pe
 // deleting the auditCompleteDetailSuffix call in checksPendingOutput makes this
 // RED.
 func TestChecksPendingOutput_CarriesAuditCompleteDetail(t *testing.T) {
+	t.Parallel()
 	fb := &mergeRunFakeBackend{
 		prURL:             "https://github.com/x/y/pull/7",
 		stateBeforeMerge:  "running",
@@ -1293,6 +1312,7 @@ func TestChecksPendingOutput_CarriesAuditCompleteDetail(t *testing.T) {
 // One case per rejected shape, so a guard that only handles some of them fails
 // here rather than panicking in front of an operator.
 func TestChecksPendingOutput_MalformedAuditDetail_DegradesToFixedMessage(t *testing.T) {
+	t.Parallel()
 	const prefix = `{"error":{"code":"merge_checks_pending","message":"required checks have not all passed","details":{"reason":"checks_pending",`
 	cases := []struct {
 		name string
@@ -1405,6 +1425,7 @@ func controlTimeoutMessage(t *testing.T) string {
 }
 
 func TestMergeRun_Timeout_AcceptanceReopenedDispatchable(t *testing.T) {
+	t.Parallel()
 	for _, st := range []string{"pending", "awaiting_host_dispatch"} {
 		t.Run(st, func(t *testing.T) {
 			out := runMergeAdvisory(t, mergeAdvisoryFake(st, advisoryAccStageID))
@@ -1430,6 +1451,7 @@ func TestMergeRun_Timeout_AcceptanceReopenedDispatchable(t *testing.T) {
 // on this surface: an in-flight re-run is not one the operator can dispatch, so
 // the message must never name a dispatch.
 func TestMergeRun_Timeout_AcceptanceReopenedInFlight(t *testing.T) {
+	t.Parallel()
 	for _, st := range []string{"dispatched", "running"} {
 		t.Run(st, func(t *testing.T) {
 			out := runMergeAdvisory(t, mergeAdvisoryFake(st, advisoryAccStageID))
@@ -1450,6 +1472,7 @@ func TestMergeRun_Timeout_AcceptanceReopenedInFlight(t *testing.T) {
 // merge exactly as hard as a re-opened one, so the advisory still ships — just
 // without the re-opened claim.
 func TestMergeRun_Timeout_AcceptanceGenericNonTerminal(t *testing.T) {
+	t.Parallel()
 	out := runMergeAdvisory(t, mergeAdvisoryFake("pending", ""))
 	if strings.Contains(out.Message, "re-opened by a fix-up push") {
 		t.Errorf("no acceptance_reopened entry exists, yet the message claims one: %q", out.Message)
@@ -1468,6 +1491,7 @@ func TestMergeRun_Timeout_AcceptanceGenericNonTerminal(t *testing.T) {
 // the generic wording must ship. An absence-only test (degrade D4 below) passes
 // just as happily against an implementation that matches on the category alone.
 func TestMergeRun_Timeout_AcceptanceReopenedScopedToStage(t *testing.T) {
+	t.Parallel()
 	other := uuid.NewString()
 	out := runMergeAdvisory(t, mergeAdvisoryFake("pending", other))
 	if strings.Contains(out.Message, "re-opened by a fix-up push") {
@@ -1486,6 +1510,7 @@ func TestMergeRun_Timeout_AcceptanceReopenedScopedToStage(t *testing.T) {
 // genuinely blocking. The stage list is sequence-ordered with the stale row
 // FIRST, which is the ordering that discriminates.
 func TestMergeRun_Timeout_MultipleAcceptanceStages(t *testing.T) {
+	t.Parallel()
 	const staleAccStageID = "11111111-2222-3333-4444-555555555555"
 
 	// twoAcceptanceRows builds the multi-acceptance shape: a stale acceptance
@@ -1552,6 +1577,7 @@ func TestMergeRun_Timeout_MultipleAcceptanceStages(t *testing.T) {
 }
 
 func TestMergeRun_ChecksPending_CarriesAcceptanceAdvisory(t *testing.T) {
+	t.Parallel()
 	fb := mergeAdvisoryFake("pending", advisoryAccStageID)
 	// Every POST refuses with the checks-not-all-passed 409, so the shared
 	// deadline expires into the resumable checks_pending checkpoint.
@@ -1586,6 +1612,7 @@ func TestMergeRun_ChecksPending_CarriesAcceptanceAdvisory(t *testing.T) {
 // TestMergeRun_AcceptanceAdvisory_D1_StagesReadFails: we know NOTHING, so we say
 // nothing — the message is BYTE-IDENTICAL to the no-advisory control.
 func TestMergeRun_AcceptanceAdvisory_D1_StagesReadFails(t *testing.T) {
+	t.Parallel()
 	control := controlTimeoutMessage(t)
 	fb := mergeAdvisoryFake("pending", advisoryAccStageID)
 	fb.stagesStatus = http.StatusInternalServerError
@@ -1599,6 +1626,7 @@ func TestMergeRun_AcceptanceAdvisory_D1_StagesReadFails(t *testing.T) {
 // merge. Both shapes — a TERMINAL acceptance stage, and no acceptance stage at
 // all — are byte-identical to the control.
 func TestMergeRun_AcceptanceAdvisory_D2_TerminalOrAbsent(t *testing.T) {
+	t.Parallel()
 	control := controlTimeoutMessage(t)
 	t.Run("terminal", func(t *testing.T) {
 		// The acceptance_reopened entry is HISTORY and never goes away, so it is
@@ -1620,6 +1648,7 @@ func TestMergeRun_AcceptanceAdvisory_D2_TerminalOrAbsent(t *testing.T) {
 // so we KNOW a non-terminal acceptance stage blocks the merge — we just cannot
 // claim a fix-up re-opened it. The GENERIC wording still ships.
 func TestMergeRun_AcceptanceAdvisory_D3_AuditReadFails(t *testing.T) {
+	t.Parallel()
 	fb := mergeAdvisoryFake("pending", advisoryAccStageID)
 	fb.acceptanceAuditStatus = http.StatusInternalServerError
 	out := runMergeAdvisory(t, fb)
@@ -1637,6 +1666,7 @@ func TestMergeRun_AcceptanceAdvisory_D3_AuditReadFails(t *testing.T) {
 // TestMergeRun_AcceptanceAdvisory_D4_NoMatchingEntry: the audit read SUCCEEDS
 // and matches nothing — the same generic wording as D3.
 func TestMergeRun_AcceptanceAdvisory_D4_NoMatchingEntry(t *testing.T) {
+	t.Parallel()
 	out := runMergeAdvisory(t, mergeAdvisoryFake("running", ""))
 	if strings.Contains(out.Message, "re-opened by a fix-up push") {
 		t.Errorf("zero entries must not yield the re-opened claim: %q", out.Message)
@@ -1656,6 +1686,7 @@ func TestMergeRun_AcceptanceAdvisory_D4_NoMatchingEntry(t *testing.T) {
 // audit-read counter: the terminal-merge poll's ONLY way to resolve is GET
 // /v0/runs/{id}/audit, so ZERO recorded audit requests means the poll never ran.
 func TestMergeRun_AlreadyMerged_SkipsAwait(t *testing.T) {
+	t.Parallel()
 	fb := &mergeRunFakeBackend{
 		prURL:            "https://github.com/x/y/pull/7",
 		stateBeforeMerge: "running",
@@ -1718,6 +1749,7 @@ func TestMergeRun_AlreadyMerged_SkipsAwait(t *testing.T) {
 // locally-composed fallback message (a backend that sends none): a NON-TERMINAL
 // run_state names reconcile-merge, a terminal one does NOT.
 func TestMergeRun_AlreadyMerged_RunStateNamesReconcile(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name          string
 		runState      string
@@ -1757,6 +1789,7 @@ func TestMergeRun_AlreadyMerged_RunStateNamesReconcile(t *testing.T) {
 // message of its own, the locally-composed fallback still names
 // record-merge-observation as the recovery.
 func TestMergeRun_AlreadyMerged_ObservationNotRecorded_NamesRecovery(t *testing.T) {
+	t.Parallel()
 	fb := &mergeRunFakeBackend{
 		prURL:            "https://github.com/x/y/pull/7",
 		stateBeforeMerge: "running",
@@ -1883,6 +1916,7 @@ func TestMergeRun_MergeCandidateRefusalsReturnImmediately(t *testing.T) {
 // mergeCandidateStatuses surfaces the 409 as a tool error → RED; deleting the
 // held arm in mergeCandidateOutput leaves queue_position 0 → RED.
 func TestMergeRun_MergeCandidateHeldReturnsImmediately(t *testing.T) {
+	t.Parallel()
 	live := uuid.NewString()
 	for _, tc := range []struct {
 		name    string
@@ -1936,6 +1970,7 @@ func TestMergeRun_MergeCandidateHeldReturnsImmediately(t *testing.T) {
 // error (a retryable read failure, not a precondition), and that an
 // unrelated 409 code is NOT swallowed as a merge-candidate status.
 func TestMergeRun_MergeCandidateCheckFailedIsToolError(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		status int
 		code   string
@@ -1966,6 +2001,7 @@ func TestMergeRun_MergeCandidateCheckFailedIsToolError(t *testing.T) {
 // TestIsMergeCandidateRefusal pins the code→status table and that only a 409
 // maps (a merge-candidate code on another status is not swallowed).
 func TestIsMergeCandidateRefusal(t *testing.T) {
+	t.Parallel()
 	for code, want := range map[string]string{
 		"merge_base_behind":             "behind_base",
 		"merge_candidate_unverified":    "merge_candidate_unverified",
@@ -2033,6 +2069,7 @@ func runReadinessRefusal(t *testing.T, code, msg string, details map[string]any)
 // the approve_pr ritual. Counterfactual: removing the readinessStatuses entry
 // turns the 409 into a tool error → RED.
 func TestMergeRun_ApprovalDismissed_ImmediateStatus(t *testing.T) {
+	t.Parallel()
 	const head = "1111111111111111111111111111111111111111"
 	msg := "no approval is live on the pull request and a prior review was dismissed; the current head " + head + " is not covered"
 	out, runID := runReadinessRefusal(t, "approval_dismissed", msg, map[string]any{
@@ -2060,6 +2097,7 @@ func TestMergeRun_ApprovalDismissed_ImmediateStatus(t *testing.T) {
 // details.next_step with the acceptance stage id, falling back to
 // fishhawk_dispatch_stage when an older detail map omits next_step.
 func TestMergeRun_AcceptanceStale_ImmediateStatus(t *testing.T) {
+	t.Parallel()
 	stageID := uuid.NewString()
 	for _, tc := range []struct {
 		name     string
@@ -2129,6 +2167,7 @@ func TestMergeRun_ReadinessRefusalDuringChecksPendingWait(t *testing.T) {
 // TestIsMergeReadinessRefusal pins the code→status table, that only a 409
 // maps, and that the merge-candidate and conflict codes are not swallowed.
 func TestIsMergeReadinessRefusal(t *testing.T) {
+	t.Parallel()
 	for _, code := range []string{"acceptance_stale", "approval_dismissed"} {
 		if _, got, ok := isMergeReadinessRefusal(&apiError{StatusCode: http.StatusConflict, Code: code}); !ok || got != code {
 			t.Errorf("%s → (%q, %v), want (%q, true)", code, got, ok, code)
@@ -2151,6 +2190,7 @@ func TestIsMergeReadinessRefusal(t *testing.T) {
 // TestMergeReadinessOutput_EmptyMessageFallback pins that a refusal with no
 // message still carries an actionable one naming the clearing verb.
 func TestMergeReadinessOutput_EmptyMessageFallback(t *testing.T) {
+	t.Parallel()
 	out := mergeReadinessOutput(&apiError{StatusCode: http.StatusConflict, Code: "approval_dismissed", Details: map[string]any{}},
 		"approval_dismissed", uuid.New(), time.Now())
 	if !strings.Contains(out.Message, "approve_pr") || out.NextAction.Params["pr_url"] != "" {
@@ -2165,6 +2205,7 @@ func TestMergeReadinessOutput_EmptyMessageFallback(t *testing.T) {
 // missing or unknown next_step falls back to the read-only await. It NEVER
 // offers the merge.
 func TestMergeRun_ReviewCoverageIncomplete_ImmediateStatus(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		details   map[string]any
@@ -2215,6 +2256,7 @@ func mergedFake() *mergeRunFakeBackend {
 // TestMergeRun_ScopeOverlap_NamesOverlappingRuns: a merged response carries the
 // backend's live overlap for the run being merged, informational only.
 func TestMergeRun_ScopeOverlap_NamesOverlappingRuns(t *testing.T) {
+	t.Parallel()
 	runID := uuid.NewString()
 	other := uuid.NewString()
 	fb := mergedFake()
@@ -2247,6 +2289,7 @@ func TestMergeRun_ScopeOverlap_NamesOverlappingRuns(t *testing.T) {
 // read:audit) and an unrouted 404 each leave scope_overlap nil while the merge
 // still answers status=merged — the read never refuses the merge.
 func TestMergeRun_ScopeOverlap_ReadFailureOmitted(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		body   string
@@ -2277,6 +2320,7 @@ func TestMergeRun_ScopeOverlap_ReadFailureOmitted(t *testing.T) {
 // TestMergeRun_ScopeOverlap_NotReadOnToolError: a tool error from the merge
 // flow (no PR URL) makes no scope-overlap read and returns the error unchanged.
 func TestMergeRun_ScopeOverlap_NotReadOnToolError(t *testing.T) {
+	t.Parallel()
 	fb := mergedFake()
 	fb.prURL = ""
 	fb.scopeOverlapBody = `{"run_id":"x","self_scope_resolved":true,"overlaps":[],"scanned_runs":0,"unscoped_runs":0,"truncated":false}`
@@ -2357,6 +2401,7 @@ func TestMergeRun_QueuedReturnsImmediately(t *testing.T) {
 // with the flags carried through; an answer with no message, repo or base
 // falls back to a constant message and a next_action keyed on run_id alone.
 func TestMergeRun_QueuedLiveAndAlreadyQueued(t *testing.T) {
+	t.Parallel()
 	runID := uuid.New()
 	for _, tc := range []struct {
 		name, body, repo string
@@ -2413,6 +2458,7 @@ func TestMergeRun_QueuedLiveAndAlreadyQueued(t *testing.T) {
 // merge_queue_ineligible (ADR-093 slice 1). Counterfactual: make
 // mergeQueueIneligibleFrom return nil → RED.
 func TestMergeRun_IneligibleSurfacesReasons(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ code, status string }{
 		{"merge_base_behind", "behind_base"},
 		{"merge_candidate_unverified", "merge_candidate_unverified"},
@@ -2440,6 +2486,7 @@ func TestMergeRun_IneligibleSurfacesReasons(t *testing.T) {
 // crossed an HTTP JSON boundary: absent, wrong-typed or empty is nil, and a
 // non-string or blank member is skipped rather than failing the status.
 func TestMergeQueueIneligibleFrom(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		details map[string]any
@@ -2492,6 +2539,7 @@ func runOverlapRefusal(t *testing.T, code, msg string, details map[string]any) (
 // isMergeOverlapRefusal arm in mergeRunCore surfaces the 409 as a tool error
 // → RED (runOverlapRefusal's t.Fatalf).
 func TestMergeRun_OverlappingImplementReturnsImmediately(t *testing.T) {
+	t.Parallel()
 	blockRun, blockStage := uuid.NewString(), uuid.NewString()
 	msg := "run " + blockRun + " has its implement stage " + blockStage + " running on 1 path(s) this pull request changes at head H. No new merge verdict was recorded."
 	out, runID, calls, reads := runOverlapRefusal(t, "overlapping_implement_in_flight", msg, map[string]any{
@@ -2542,6 +2590,7 @@ func TestMergeRun_OverlappingImplementReturnsImmediately(t *testing.T) {
 // map without blocking_run_id / stage_id (an older backend shape) still names
 // the first blocker's run and stage.
 func TestMergeRun_OverlappingImplementFallsBackToFirstBlocker(t *testing.T) {
+	t.Parallel()
 	blockRun, blockStage := uuid.NewString(), uuid.NewString()
 	out, _, _, _ := runOverlapRefusal(t, "overlapping_implement_in_flight", "", map[string]any{
 		"blocking": []any{
@@ -2566,6 +2615,7 @@ func TestMergeRun_OverlappingImplementFallsBackToFirstBlocker(t *testing.T) {
 // details.reason and the audited override. Counterfactual: deleting
 // "overlap_undetermined" from mergeOverlapStatuses makes it a tool error → RED.
 func TestMergeRun_OverlapUndeterminedReturnsImmediately(t *testing.T) {
+	t.Parallel()
 	other := uuid.NewString()
 	out, runID, calls, reads := runOverlapRefusal(t, "overlap_undetermined", "cannot rule out an overlap", map[string]any{
 		"reason":   "changed_paths_unavailable",
@@ -2598,6 +2648,7 @@ func TestMergeRun_OverlapUndeterminedReturnsImmediately(t *testing.T) {
 // with ZERO HTTP calls. Counterfactual: deleting either check lets the POST
 // happen → RED on the call count.
 func TestMergeRun_AllowOverlapRequiresReasonLocally(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		allow  bool
@@ -2633,6 +2684,7 @@ func TestMergeRun_AllowOverlapRequiresReasonLocally(t *testing.T) {
 // and that a reason of exactly the cap is accepted. Counterfactual: sending
 // mergeRunRequest{Verdict: verdict} (dropping the override) → RED.
 func TestMergeRun_OverlapOverrideForwardedOnEveryPOST(t *testing.T) {
+	t.Parallel()
 	reason := "  judged safe: B only touches docs <b>  \n"
 	for _, tc := range []struct{ name, reason string }{
 		{"verbatim whitespace", reason},
@@ -2679,6 +2731,7 @@ func TestMergeRun_OverlapOverrideForwardedOnEveryPOST(t *testing.T) {
 // override sends today's verdict-only body: allow_overlap / overlap_reason
 // are ABSENT, not false / "".
 func TestMergeRun_NoOverrideOmitsFieldsOnTheWire(t *testing.T) {
+	t.Parallel()
 	fb := &mergeRunFakeBackend{
 		prURL:            "https://github.com/x/y/pull/7",
 		stateBeforeMerge: "running",
@@ -2736,6 +2789,7 @@ func TestMergeRun_OverlapRefusalDuringChecksPendingWait(t *testing.T) {
 // (retryable failures, not preconditions), and the 400 overlap_reason
 // validation passes through as one.
 func TestMergeRun_OverlapRetryableFailuresAreToolErrors(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		status int
 		code   string
@@ -2769,6 +2823,7 @@ func TestMergeRun_OverlapRetryableFailuresAreToolErrors(t *testing.T) {
 // counts are the decoded list lengths. Counterfactual: dropping the server
 // count read reports blocking_count 0 on the withheld body → RED.
 func TestMergeOverlapRefusalFrom_Counts(t *testing.T) {
+	t.Parallel()
 	blocker := map[string]any{"run_id": uuid.NewString(), "stage_id": uuid.NewString(), "stage_type": "implement", "stage_state": "running", "paths": []any{"a.go"}}
 	for name, tc := range map[string]struct {
 		details                map[string]any
@@ -2804,6 +2859,7 @@ func TestMergeOverlapRefusalFrom_Counts(t *testing.T) {
 // server's counts and details_withheld on the output and fishhawk_await_stage
 // naming no run or stage (none is known to this caller).
 func TestMergeRun_OverlapWithheldSurfacesCounts(t *testing.T) {
+	t.Parallel()
 	out, _, calls, reads := runOverlapRefusal(t, "overlapping_implement_in_flight", "1 live run(s) elsewhere ... withheld", map[string]any{
 		"run_id": uuid.NewString(), "pr_url": "https://github.com/x/y/pull/7", "head_sha": "H",
 		"blocking_count": 1, "undetermined_count": 0, "details_withheld": true, "required_scope": "read:audit",
@@ -2825,6 +2881,7 @@ func TestMergeRun_OverlapWithheldSurfacesCounts(t *testing.T) {
 // TestIsMergeOverlapRefusal pins the code→status table and that only a 409
 // maps.
 func TestIsMergeOverlapRefusal(t *testing.T) {
+	t.Parallel()
 	for _, code := range []string{"overlapping_implement_in_flight", "overlap_undetermined"} {
 		if _, got, ok := isMergeOverlapRefusal(&apiError{StatusCode: http.StatusConflict, Code: code}); !ok || got != code {
 			t.Errorf("%s → (%q, %v), want (%q, true)", code, got, ok, code)
@@ -3035,6 +3092,7 @@ func TestMergeRun_QueueOwnsBaseStatus(t *testing.T) {
 // code classifies; wrong-typed members read as zero values; an absent count
 // falls back to its decoded list; a blank message falls back to a constant.
 func TestQueueOwnsBase_DefensiveDecode(t *testing.T) {
+	t.Parallel()
 	if _, ok := isQueueOwnsBase(errors.New("plain")); ok {
 		t.Error("a non-API error classified as merge_queue_owns_base")
 	}
@@ -3069,6 +3127,7 @@ func TestQueueOwnsBase_DefensiveDecode(t *testing.T) {
 // from a token without read:audit) stays status=queued with the backend
 // message passed through verbatim and no terminal await.
 func TestMergeRun_QueuedBaseOwnedKeepsQueued(t *testing.T) {
+	t.Parallel()
 	runID := uuid.New()
 	body := `{"queued":true,"base_owned":true,"queue_state":"held","queue_position":1,"entry_id":"e1","base_ref":"main","anchored_head_sha":"H","intent_sequence":12,"message":"another run owns the base main (ADR-152 D1), so this level run was queued at position 1"}`
 	fb := &mergeRunFakeBackend{
@@ -3100,6 +3159,7 @@ func TestMergeRun_QueuedBaseOwnedKeepsQueued(t *testing.T) {
 // details.next_step. Counterfactual: removing the readinessStatuses entry
 // turns the 409 into a tool error → RED.
 func TestMergeRun_ForgeApprovalRequired_NextStepMapping(t *testing.T) {
+	t.Parallel()
 	const prURL = "https://github.com/x/y/pull/7"
 	cases := []struct {
 		step, reviewer, wantAction string
@@ -3149,6 +3209,7 @@ func TestMergeRun_ForgeApprovalRequired_NextStepMapping(t *testing.T) {
 // wire-visible fishhawk_merge_run Tool errors list names the 409
 // merge_method_refused code. Counterfactual: deleting the entry reddens it.
 func TestMergeRun_ToolDescriptionNamesMergeMethodRefused(t *testing.T) {
+	t.Parallel()
 	desc := wireMergeRunDescription(t)
 	errorsAt := strings.Index(desc, "Tool errors:")
 	if errorsAt < 0 {
@@ -3168,6 +3229,7 @@ func TestMergeRun_ToolDescriptionNamesMergeMethodRefused(t *testing.T) {
 // instructions, the embedded runbook and the next_actions merge entry.
 // Counterfactual: restoring "queues the squash merge" in any of them reddens.
 func TestMergeWording_MethodNeutral(t *testing.T) {
+	t.Parallel()
 	field, ok := reflect.TypeOf(MergeRunOutput{}).FieldByName("MergeQueued")
 	if !ok {
 		t.Fatal("MergeRunOutput has no MergeQueued field")
@@ -3222,6 +3284,7 @@ func mergeRunOnce(t *testing.T, body string) (MergeRunOutput, *mergeRunFakeBacke
 // per state and blocked_by, decoded from real 409 bodies; the legacy body with
 // no reason keeps today's message byte-identical.
 func TestChecksPendingOutput_NotMergeReadyNamesStateAndRemedy(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, extra, state, blockedBy string
 		resumable                     *bool
@@ -3294,6 +3357,7 @@ func TestChecksPendingOutput_NotMergeReadyNamesStateAndRemedy(t *testing.T) {
 // true is the post-verdict variant (VerdictRecorded, durable, the sequence);
 // the pre-verdict guard body keeps today's output byte-identical.
 func TestConflictingOutput_PostVerdictRace(t *testing.T) {
+	t.Parallel()
 	start := time.Now()
 	pre := &apiError{Code: "merge_conflicting", Details: map[string]any{"pr_url": "u", "mergeable_state": "dirty"}}
 	got := conflictingOutput(pre, start)
@@ -3313,6 +3377,7 @@ func TestConflictingOutput_PostVerdictRace(t *testing.T) {
 // TestMergeRun_NotMergeReadyNonResumableReturnsImmediately (Z6, C18): a draft
 // 409 with resumable false is ONE POST, no wait tick.
 func TestMergeRun_NotMergeReadyNonResumableReturnsImmediately(t *testing.T) {
+	t.Parallel()
 	out, fb := mergeRunOnce(t, mergeNotReadyBody(`,"mergeable_state":"draft","resumable":false`))
 	if out.Status != "checks_pending" || fb.mergeCalls != 1 {
 		t.Fatalf("status=%q POSTs=%d, want checks_pending after exactly 1 POST", out.Status, fb.mergeCalls)
@@ -3324,6 +3389,7 @@ func TestMergeRun_NotMergeReadyNonResumableReturnsImmediately(t *testing.T) {
 // reviewPollInterval: at 100ms over a 350ms window at most 6 POSTs (the 1ms
 // tick would make more than 50), then the merge lands.
 func TestMergeRun_NotMergeReadyResumableUsesSlowCadence(t *testing.T) {
+	t.Parallel()
 	fb := &mergeRunFakeBackend{prURL: "https://github.com/x/y/pull/7", stateBeforeMerge: "running", stateAfterMerge: "succeeded",
 		mergeStickyStatus: http.StatusConflict, mergeErrBody: mergeNotReadyBody(`,"mergeable_state":"blocked","resumable":true`),
 		mergeResp:    MergeRunResult{MergeQueued: true, VerdictSequence: 5, PRURL: "https://github.com/x/y/pull/7"},

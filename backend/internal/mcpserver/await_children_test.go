@@ -148,6 +148,7 @@ func TestAwaitChildren_DispatchableReleasesOnFirstPoll(t *testing.T) {
 // announce a dispatch the server refuses 409 wave_not_integrated. The dependent
 // child must stay unreleased until the integration set is EXTENDED to cover it.
 func TestAwaitChildren_SucceededButNotCoveredDoesNotRelease(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent, a, b := uuid.New(), uuid.New(), uuid.New()
 	seedChildWithSlice(fb, a, "succeeded", "succeeded", 0, nil)
@@ -193,6 +194,7 @@ func TestAwaitChildren_SucceededButNotCoveredDoesNotRelease(t *testing.T) {
 // children_settled and pointed at fishhawk_consolidate_slices, which cannot
 // integrate a failed slice.
 func TestAwaitChildren_AllTerminalReleasesSettled(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent, a, b := uuid.New(), uuid.New(), uuid.New()
 	seedChildWithSlice(fb, a, "succeeded", "succeeded", 0, nil)
@@ -220,6 +222,7 @@ func TestAwaitChildren_AllTerminalReleasesSettled(t *testing.T) {
 // --- release condition (4): timeout ---
 
 func TestAwaitChildren_TimeoutIsResumable(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent, a := uuid.New(), uuid.New()
 	// running: not dispatchable, not terminal, no amendment.
@@ -253,6 +256,7 @@ func TestAwaitChildren_TimeoutIsResumable(t *testing.T) {
 // --- release condition (1): amendment_pending, and its two negative pins ---
 
 func TestAwaitChildren_AmendmentPendingReleasesWithPrefilledDecide(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent, a := uuid.New(), uuid.New()
 	stageID := seedChildWithSlice(fb, a, "running", "running", 0, nil)
@@ -292,6 +296,7 @@ func TestAwaitChildren_AmendmentPendingReleasesWithPrefilledDecide(t *testing.T)
 // one whose status is not exactly "pending", must NOT release. A re-derivation
 // that loosened either half would go green on the positive test above.
 func TestAwaitChildren_StrictAmendmentPredicate(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		mutate  func(item *ScopeAmendmentItem)
@@ -334,6 +339,7 @@ func TestAwaitChildren_StrictAmendmentPredicate(t *testing.T) {
 // remaining amendment (the re-arm), and a third await no longer releases on
 // amendment_pending.
 func TestAwaitChildren_TwoPendingAmendments_DeterministicSelectionAndReArm(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent, a, b := uuid.New(), uuid.New(), uuid.New()
 	// Seed slice 1 FIRST so plan_decomposed order does NOT coincide with slice
@@ -401,6 +407,7 @@ func TestAwaitChildren_TwoPendingAmendments_DeterministicSelectionAndReArm(t *te
 // resolves to the 600s default (NOT the shared 360s review default), a positive
 // input clamps against effectiveAwaitCap, and long_wait unlocks 7200s.
 func TestClampAwaitChildrenTimeout(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		n         int
 		heartbeat bool
@@ -432,6 +439,7 @@ func TestClampAwaitChildrenTimeout(t *testing.T) {
 // compilation cannot enforce. The caller ctx is cancelled after a few poll
 // intervals to force the timeout path deterministically.
 func TestAwaitChildren_OmittedTimeoutDefaultsTo600s(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent, a := uuid.New(), uuid.New()
 	// running: not dispatchable, not terminal, no amendment → never releases.
@@ -470,6 +478,7 @@ func TestAwaitChildren_OmittedTimeoutDefaultsTo600s(t *testing.T) {
 // so the dependent child releases children_dispatchable. The counterfactual
 // (restore the single read, observe status "timeout") is recorded in the PR body.
 func TestAwaitChildren_IntegrationMarkerBeyondFirstAuditPage(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent, a, b := uuid.New(), uuid.New(), uuid.New()
 	// Wave-0 child a succeeded; dependent child b parked at awaiting_host_dispatch
@@ -508,6 +517,7 @@ func TestAwaitChildren_IntegrationMarkerBeyondFirstAuditPage(t *testing.T) {
 // (status "timeout"). That counterfactual (return page one instead of the last
 // page → observed "timeout") is recorded in the PR body.
 func TestAwaitChildren_MultiPageFanInWalkKeepsLastPage(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent, a, b := uuid.New(), uuid.New(), uuid.New()
 	seedChildWithSlice(fb, a, "succeeded", "succeeded", 0, nil)
@@ -536,6 +546,7 @@ func TestAwaitChildren_MultiPageFanInWalkKeepsLastPage(t *testing.T) {
 // never a silently stale last-fetched page. Deleting the page-cap return reddens
 // this (the walk would spin forever / hang the test).
 func TestAwaitChildren_FanInHistoryExceedsPageCapFailsLoud(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent := uuid.New()
 	// A real decomposed parent: fanInChildrenStatus probes plan_decomposed FIRST
@@ -568,6 +579,7 @@ func TestAwaitChildren_FanInHistoryExceedsPageCapFailsLoud(t *testing.T) {
 // rather than spun on. Deleting the next==cursor guard reddens this (the walk
 // would run to the cap and report the wrong cause).
 func TestAwaitChildren_FanInCursorNonProgressingFailsLoud(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent := uuid.New()
 	// See the cap-exhaustion test: plan_decomposed is probed first (C1).
@@ -595,6 +607,7 @@ func TestAwaitChildren_FanInCursorNonProgressingFailsLoud(t *testing.T) {
 
 // TestAwaitChildren_NotDecomposedErrors pins the caller-error branch.
 func TestAwaitChildren_NotDecomposedErrors(t *testing.T) {
+	t.Parallel()
 	_, r := newAwaitResolver(t)
 	if _, _, err := r.awaitChildren(context.Background(), nil, awaitIn(uuid.New())); err == nil {
 		t.Fatal("expected an error for a run with no plan_decomposed entry")
@@ -611,6 +624,7 @@ func TestAwaitChildren_NotDecomposedErrors(t *testing.T) {
 // #1237) with their implement stage at awaiting_host_dispatch, so a predicate
 // that read the run state would find NONE dispatchable and this would fail.
 func TestAwaitChildrenDispatchableIsPure(t *testing.T) {
+	t.Parallel()
 	cs := &ChildrenStatus{
 		Children: []ChildStatus{
 			{RunID: "r0", SliceIndex: 0, State: "succeeded", ImplementStageState: "succeeded"},
@@ -637,6 +651,7 @@ func TestAwaitChildrenDispatchableIsPure(t *testing.T) {
 // stale (waiter_live false) and a child with no concurrency block are both
 // announced, so the exclusion keys on liveness, not on queued status.
 func TestAwaitChildrenDispatchable_SkipsQueuedChildWithLiveWaiter(t *testing.T) {
+	t.Parallel()
 	live, stale := true, false
 	queued := func(l *bool) Stage {
 		return Stage{Type: "implement", State: "awaiting_host_dispatch", Concurrency: &StageConcurrency{
@@ -708,6 +723,7 @@ func seedParentSliceIntegration(fb *fakeBackend, parent uuid.UUID, si *runSliceI
 // ONLY inside the not-integrated all-terminal arm. A fully integrated fan-out
 // releases children_settled without it.
 func TestAwaitChildren_SliceIntegrationReadOnlyOnUncoveredArm(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent := uuid.New()
 	kids := seedFourSucceeded(fb, parent)
@@ -739,6 +755,7 @@ func TestAwaitChildren_SliceIntegrationReadOnlyOnUncoveredArm(t *testing.T) {
 // slice_integration key on a successful read returns (nil, nil), and a present
 // key is authoritative. A read error is therefore never the absent key.
 func TestAwaitChildren_ParentReadsFailClosed(t *testing.T) {
+	t.Parallel()
 	t.Run("stage list error reads empty state", func(t *testing.T) {
 		fb, r := newAwaitResolver(t)
 		parent := uuid.New()
@@ -839,6 +856,7 @@ func seedWedgeWithUnreadableParent(fb *fakeBackend, parent uuid.UUID) {
 // On the lost-record wedge the wait keeps polling (re-reading the parent each
 // tick) and surfaces the resumable timeout — never children_settled.
 func TestAwaitChildren_ParentGETErrorOnWedgeNeverSettles(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent := uuid.New()
 	seedWedgeWithUnreadableParent(fb, parent)
@@ -868,6 +886,7 @@ func TestAwaitChildren_ParentGETErrorOnWedgeNeverSettles(t *testing.T) {
 // tool call), and once the read recovers the same snapshot releases the
 // correct #4165 integration_pending naming the integrate-wave recovery.
 func TestAwaitChildrenEvaluate_ParentGETErrorHoldsThenRecovers(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent := uuid.New()
 	seedWedgeWithUnreadableParent(fb, parent)
@@ -951,6 +970,7 @@ func seedLostRecordRace(t *testing.T, fb *fakeBackend, parent uuid.UUID) []uuid.
 // children_settled is released on the NEXT tick (approval condition G4): the
 // test drives two evaluate calls and the real poll loop, never one return.
 func TestAwaitChildren_LostRecordRace_ReReadBeforeNamingIntegrateWave(t *testing.T) {
+	t.Parallel()
 	t.Run("evaluate keeps polling on the race, then settles on the next tick", func(t *testing.T) {
 		fb, r := newAwaitResolver(t)
 		parent := uuid.New()
@@ -998,6 +1018,7 @@ func TestAwaitChildren_LostRecordRace_ReReadBeforeNamingIntegrateWave(t *testing
 // MASKED here (a nil fresh snapshot already fails fanInRecordLost), so this
 // test is the counterfactual vehicle for the re-read as a whole.
 func TestAwaitChildren_LostRecordReReadFailureNeverNamesIntegrateWave(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent := uuid.New()
 	seedFourSucceeded(fb, parent)
@@ -1045,6 +1066,7 @@ func TestAwaitChildren_LostRecordReReadFailureNeverNamesIntegrateWave(t *testing
 // authority block that says unavailable without a reason: the message still
 // states the stand-down and never renders an empty parenthetical.
 func TestAwaitChildrenNoAuthorityOutput_EmptyReason(t *testing.T) {
+	t.Parallel()
 	parent := uuid.New()
 	cs := &ChildrenStatus{Total: 1}
 	out := awaitChildrenNoAuthorityOutput(AwaitChildrenOutput{}, parent, cs, "awaiting_children", &runSliceIntegration{Available: false})
@@ -1101,6 +1123,7 @@ func seedFourSucceeded(fb *fakeBackend, parent uuid.UUID) []uuid.UUID {
 // is still awaiting_children, C4), and only release children_settled once an
 // entry covering all four lands.
 func TestAwaitChildren_FourSucceededThreeIntegrated_IntegrationPendingNotSettled(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent := uuid.New()
 	kids := seedFourSucceeded(fb, parent)
@@ -1149,6 +1172,7 @@ func TestAwaitChildren_FourSucceededThreeIntegrated_IntegrationPendingNotSettled
 // child and the message names the real recovery (re-drive or resume it). An
 // UNREADABLE parent stage takes the same non-consolidate arm.
 func TestAwaitChildren_IntegrationPending_ParentAdvanced(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name        string
 		parentState string // "" = no parent stage seeded (unreadable)
@@ -1199,6 +1223,7 @@ func TestAwaitChildren_IntegrationPending_ParentAdvanced(t *testing.T) {
 // have SUCCEEDED: with the parent still awaiting_children the same no-record
 // snapshot is integration_pending (the fan-in simply has not run yet).
 func TestAwaitChildren_NoIntegrationAuthority_FallsBackToSettled(t *testing.T) {
+	t.Parallel()
 	t.Run("no record + parent implement succeeded -> settled", func(t *testing.T) {
 		fb, r := newAwaitResolver(t)
 		parent := uuid.New()
@@ -1467,6 +1492,7 @@ func seedTwoWaveLostFinalRecord(t *testing.T, fb *fakeBackend, parent uuid.UUID)
 // pre-#4221 !fanInRecorded conjunct sent this snapshot to the generic
 // integration_pending arm (next_step on b, "re-drive or resume").
 func TestAwaitChildren_LostFinalRecordMultiWave_NamesIntegrateWave(t *testing.T) {
+	t.Parallel()
 	t.Run("authority available -> integrate-wave on the parent", func(t *testing.T) {
 		fb, r := newAwaitResolver(t)
 		parent := uuid.New()
@@ -1524,6 +1550,7 @@ func TestAwaitChildren_LostFinalRecordMultiWave_NamesIntegrateWave(t *testing.T)
 // status this test catches. Each asserts the cause, the failing child, and
 // next_step fishhawk_list_audit category=<cause>.
 func TestAwaitChildren_IntegrationFailed_PerCause(t *testing.T) {
+	t.Parallel()
 	type tc struct {
 		name      string
 		category  string
@@ -1614,6 +1641,7 @@ func TestAwaitChildren_IntegrationFailed_PerCause(t *testing.T) {
 // releases (a running child is neither dispatchable nor terminal) and the
 // short timeout returns 'timeout'.
 func TestAwaitChildren_IntegrationFailedReleasedMidFanOut(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent, a, b := uuid.New(), uuid.New(), uuid.New()
 	seedChildWithSlice(fb, a, "succeeded", "succeeded", 0, nil)
@@ -1639,6 +1667,7 @@ func TestAwaitChildren_IntegrationFailedReleasedMidFanOut(t *testing.T) {
 // TestAwaitChildren_CleanIntegrationNewerThanHeadMissingSettles pins the
 // ordering: a full clean integration NEWER than a head-missing supersedes it.
 func TestAwaitChildren_CleanIntegrationNewerThanHeadMissingSettles(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent := uuid.New()
 	kids := seedFourSucceeded(fb, parent)
@@ -1751,6 +1780,7 @@ func TestAwaitChildren_FailedSliceBlocksUndispatchedDependents_ReleasesChildFail
 // nor failure-blocked; a predicate that skipped in-flight children would
 // release on the first await.
 func TestAwaitChildren_FailedSliceWithInFlightIndependentSiblingWaits(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent, a, b, c := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	seedChildWithSlice(fb, a, "failed", "failed", 0, nil)
@@ -1788,6 +1818,7 @@ func TestAwaitChildren_FailedSliceWithInFlightIndependentSiblingWaits(t *testing
 // failure blocks slice 2 transitively. MECHANISM: a direct-dependency-only
 // predicate leaves slice 2 unblocked and the call times out.
 func TestAwaitChildren_FailedSliceTransitiveDependentsRelease(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent, a, b, c := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	stageA := seedChildWithSlice(fb, a, "failed", "failed", 0, nil)
@@ -1819,6 +1850,7 @@ func TestAwaitChildren_FailedSliceTransitiveDependentsRelease(t *testing.T) {
 // possible and the wait stays armed. MECHANISM: treating an uncovered (but not
 // failed) dependency as failure-blocking would release child_failed here.
 func TestAwaitChildren_FailedSliceBesideIntegrationWaitingSiblingWaits(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent, a, b, c := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	seedChildWithSlice(fb, a, "failed", "failed", 0, nil)
@@ -1858,6 +1890,7 @@ func seedChildFailedFixture(t *testing.T, fb *fakeBackend, runState, stageState,
 // a constant next_step cannot satisfy both the retry/resume rows and the
 // get_run_status rows.
 func TestAwaitChildren_ChildFailedNextStepPerCategory(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		runState   string
@@ -1977,6 +2010,7 @@ func failureCategoryOf(cs *ChildrenStatus, runID string) string {
 // child_failed arm's non-terminal set is empty; without the len(N) > 0 guard
 // the arm (which runs before arm 4) would release child_failed.
 func TestAwaitChildren_AllTerminalWithFailedDependencyStaysChildrenFailed(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent, a, b := uuid.New(), uuid.New(), uuid.New()
 	seedChildWithSlice(fb, a, "failed", "failed", 0, nil)
@@ -2009,6 +2043,7 @@ func TestAwaitChildren_AllTerminalWithFailedDependencyStaysChildrenFailed(t *tes
 // covered, so it is never failure-blocked, and its presence falsifies
 // child_failed), so the arm ORDER is not independently verifiable.
 func TestAwaitChildren_FailedSliceBesideDispatchableSiblingReleasesDispatchable(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent, a, b, c := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	seedChildWithSlice(fb, a, "failed", "failed", 0, nil)
@@ -2032,6 +2067,7 @@ func TestAwaitChildren_FailedSliceBesideDispatchableSiblingReleasesDispatchable(
 // TestAwaitChildrenFailureBlockedIsPure exercises the child_failed predicate
 // directly over hand-built snapshots, including every fail-closed case.
 func TestAwaitChildrenFailureBlockedIsPure(t *testing.T) {
+	t.Parallel()
 	failed0 := ChildStatus{RunID: "r0", SliceIndex: 0, State: "failed", ImplementStageState: "failed"}
 	parked := func(id string, slice int, deps ...int) ChildStatus {
 		return ChildStatus{RunID: id, SliceIndex: slice, State: "running", ImplementStageState: "awaiting_host_dispatch", DependsOn: deps}
@@ -2156,6 +2192,7 @@ func TestAwaitChildrenFailureBlockedIsPure(t *testing.T) {
 // TestAwaitChildParkedIsPure pins the #4426 parked-child predicate over
 // hand-built children, including the fail-closed unknown-state row.
 func TestAwaitChildParkedIsPure(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name  string
 		child ChildStatus
@@ -2191,6 +2228,7 @@ func seedParkedChild(fb *fakeBackend, childID uuid.UUID, sliceIndex int, depends
 // without (3c) no arm fires and the call times out; without the R5 widening
 // row (d)'s non-terminal parked sibling closes child_failed.
 func TestAwaitChildren_ChildParkedReleases(t *testing.T) {
+	t.Parallel()
 	t.Run("a: parked beside an in-flight sibling releases child_parked", func(t *testing.T) {
 		fb, r := newAwaitResolver(t)
 		parent, a, b := uuid.New(), uuid.New(), uuid.New()
@@ -2407,6 +2445,7 @@ func TestAwaitChildren_ChildParkedReleases(t *testing.T) {
 // release; a slice of parent B (another item of the same campaign) files a live
 // amendment mid-poll, and A's wait releases amendment_pending naming it.
 func TestAwaitChildren_ReleasesOnOtherParentsSliceAmendment(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parentA, childA, sliceB := uuid.New(), uuid.New(), uuid.New()
 	seedChildWithSlice(fb, childA, "running", "running", 0, nil)
@@ -2460,6 +2499,7 @@ func TestAwaitChildren_ReleasesOnOtherParentsSliceAmendment(t *testing.T) {
 // and the campaign arm skips the child's own row (and the parent's) even when
 // the campaign list carries it.
 func TestAwaitChildren_OwnChildAmendmentWinsOverCampaign(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent, a := uuid.New(), uuid.New()
 	stageID := seedChildWithSlice(fb, a, "running", "running", 0, nil)
@@ -2503,6 +2543,7 @@ func TestAwaitChildren_OwnChildAmendmentWinsOverCampaign(t *testing.T) {
 // TestAwaitChildren_NotLiveCampaignAmendmentDoesNotRelease: a pending request
 // on a settled stage elsewhere in the campaign keeps the wait.
 func TestAwaitChildren_NotLiveCampaignAmendmentDoesNotRelease(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent, a := uuid.New(), uuid.New()
 	seedChildWithSlice(fb, a, "running", "running", 0, nil)
@@ -2526,6 +2567,7 @@ func TestAwaitChildren_NotLiveCampaignAmendmentDoesNotRelease(t *testing.T) {
 // TestAwaitChildren_CampaignProbeErrorDoesNotFailTheWait: a 500 from the route
 // leaves a resumable timeout, never an error.
 func TestAwaitChildren_CampaignProbeErrorDoesNotFailTheWait(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent, a := uuid.New(), uuid.New()
 	seedChildWithSlice(fb, a, "running", "running", 0, nil)
@@ -2568,6 +2610,7 @@ func seedSettledFanOut(t *testing.T, fb *fakeBackend, parent uuid.UUID, parentSt
 // parent's implement stage is still awaiting_children, next_step and message are
 // byte-identical to the pre-#5215 release.
 func TestAwaitChildren_Settled_ParentAwaitingChildren_Consolidates(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent := uuid.New()
 	seedSettledFanOut(t, fb, parent, "awaiting_children")
@@ -2602,6 +2645,7 @@ func TestAwaitChildren_Settled_ParentAwaitingChildren_Consolidates(t *testing.T)
 // dispatch. Each fixture differs from the awaiting_children twin above ONLY in
 // the parent stage state, so deleting the conditional reddens every row.
 func TestAwaitChildren_Settled_ParentAdvanced_RoutesThroughRunStatus(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"succeeded", "awaiting_host_dispatch", "pending", "failed"} {
 		t.Run(state, func(t *testing.T) {
 			fb, r := newAwaitResolver(t)
@@ -2644,6 +2688,7 @@ func TestAwaitChildren_Settled_ParentAdvanced_RoutesThroughRunStatus(t *testing.
 // parent stage list reads "" and keeps today's consolidate step — whose 409
 // refusal now carries its own remedy — rather than guessing an advanced parent.
 func TestAwaitChildren_Settled_ParentStagesUnreadable_Consolidates(t *testing.T) {
+	t.Parallel()
 	fb, r := newAwaitResolver(t)
 	parent := uuid.New()
 	seedSettledFanOut(t, fb, parent, "succeeded")
