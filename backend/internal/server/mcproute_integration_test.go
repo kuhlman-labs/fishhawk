@@ -284,6 +284,7 @@ func lastInboundFor(t *testing.T, calls []inboundCall, path string) inboundCall 
 // newMCPHandler, or if the SDK's getServer contract changes so the factory
 // stops running per request.
 func TestMCPRoute_PerRequestBearerBinding(t *testing.T) {
+	t.Parallel()
 	f := newMCPFixture(t, nil)
 	tokenA := f.issueToken(t, "svc:alpha", "read:runs")
 	tokenB := f.issueToken(t, "svc:bravo", "read:runs")
@@ -324,6 +325,7 @@ func TestMCPRoute_PerRequestBearerBinding(t *testing.T) {
 // broken transport that never reached the backend at all would make the
 // binding assertion vacuously pass.
 func TestMCPRoute_SingleTokenControl(t *testing.T) {
+	t.Parallel()
 	f := newMCPFixture(t, nil)
 	token := f.issueToken(t, "svc:solo", "read:runs")
 	seeded := f.seedRun(t)
@@ -350,6 +352,7 @@ func TestMCPRoute_SingleTokenControl(t *testing.T) {
 // route, the middleware chain, the self-URL derivation and the tool library
 // must all be correct simultaneously for the answer to come back at all.
 func TestMCPRoute_ToolAnswerMatchesRESTAnswer(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), mcpRouteDeadline)
 	defer cancel()
 
@@ -431,6 +434,7 @@ func TestMCPRoute_ToolAnswerMatchesRESTAnswer(t *testing.T) {
 // identically through a tool call, because the tool authenticates by dialling
 // the same REST route with the same bearer.
 func TestMCPRoute_DenialParity(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), mcpRouteDeadline)
 	defer cancel()
 
@@ -492,6 +496,7 @@ func TestMCPRoute_DenialParity(t *testing.T) {
 // AND that the inboundRecorder saw NO inner /v0/ request at all — no registry
 // was built and no dial-back happened.
 func TestMCPRoute_ScopeRefusalIsCrossLayer(t *testing.T) {
+	t.Parallel()
 	f := newMCPFixture(t, nil)
 	readOnly := f.issueToken(t, "svc:readonly", "read:runs")
 	seeded := f.seedRun(t)
@@ -519,6 +524,7 @@ func TestMCPRoute_ScopeRefusalIsCrossLayer(t *testing.T) {
 // answered -32020 CodeHeaderMismatch and the body's tool never runs — zero
 // inner /v0/ calls.
 func TestMCPRoute_ForgedMcpNameRejected(t *testing.T) {
+	t.Parallel()
 	f := newMCPFixture(t, nil)
 	readOnly := f.issueToken(t, "svc:readonly", "read:runs")
 	seeded := f.seedRun(t)
@@ -668,6 +674,7 @@ func TestMCPRoute_InRequestProgressNotification(t *testing.T) {
 // 127.0.0.1, so the call would still land — just with the wrong Host, and in
 // production against the wrong host entirely).
 func TestMCPRoute_SelfURLPinnedToResolvedIP(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	construction := true
 	lookup := func(string) ([]net.IP, error) {
@@ -752,6 +759,7 @@ func newOAuthMCPFixture(t *testing.T, store *fakeOAuthStore) *mcpFixture {
 // code is seeded BY CONSTRUCTION (mintCode), never the access token; the token
 // under assertion is the endpoint's own emission.
 func TestMCPRoute_OAuthTokenEndToEnd(t *testing.T) {
+	t.Parallel()
 	store := newFakeOAuthStore()
 	store.seedClient(storeClient("github", "client-x", []string{"https://app.example/cb"}))
 	f := newOAuthMCPFixture(t, store)
@@ -781,6 +789,7 @@ func TestMCPRoute_OAuthTokenEndToEnd(t *testing.T) {
 // control — and asserts /mcp answers the 401 discovery challenge, never admitting
 // it to the tool surface.
 func TestMCPRoute_ForeignAudienceTokenRejectedEndToEnd(t *testing.T) {
+	t.Parallel()
 	store := newFakeOAuthStore()
 	f := newOAuthMCPFixture(t, store)
 	const fho = "fho_foreignforeignforeignforeignforeign01"

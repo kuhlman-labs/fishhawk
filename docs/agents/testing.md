@@ -17,6 +17,12 @@ rules condense the former AGENTS.md test traps; linked package docs own details.
   silence it (#5116).
 - `t.Parallel()` cannot coexist with `t.Setenv` or `t.Chdir`. Parallel Postgres
   and integration/MCP test files need separate non-parallel files for such tests.
+- Call `t.Parallel()` only when the test writes no package-level or process
+  state directly or through any helper, traced transitively across files: no
+  seam assignment or `setVar`, no registry `Register`, no wall-clock assertion.
+  A table's subtests go parallel only if the parent asserts and defers nothing
+  after its `t.Run` loop. Memoize an expensive read-only fixture once per
+  process, hand out private copies and compare it with a fresh build (#5817).
 - `WithWaitStrategy` replaces defaults; use `WithAdditionalWaitStrategy` and
   retain a port-aware wait, so Docker Desktop's asynchronous mapping is ready
   before ConnectionString/Host/MappedPort (#2948).

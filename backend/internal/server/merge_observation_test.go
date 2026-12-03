@@ -261,6 +261,7 @@ func assertObserveRefusal(t *testing.T, w *httptest.ResponseRecorder, wantStatus
 
 // Rung 1.
 func TestRecordMergeObservationRejectsNonUUIDRunID(t *testing.T) {
+	t.Parallel()
 	f := newObservationFixture(t, &fakePRStateReader{pr: mergedPR()})
 	w := f.postObserveID(t, "not-a-uuid")
 	assertObserveRefusal(t, w, http.StatusBadRequest, "validation_failed")
@@ -275,6 +276,7 @@ func TestRecordMergeObservationRejectsNonUUIDRunID(t *testing.T) {
 // Rung 2. TWO distinct ways to reach the same rung, both asserted: the
 // repositories being unwired, and the forge reader being unwired.
 func TestRecordMergeObservationUnconfigured(t *testing.T) {
+	t.Parallel()
 	t.Run("repositories unwired", func(t *testing.T) {
 		s := New(Config{Addr: "127.0.0.1:0", PRStateReader: &fakePRStateReader{pr: mergedPR()}})
 		req := httptest.NewRequest(http.MethodPost, "/v0/runs/"+uuid.NewString()+"/record-merge-observation", nil)
@@ -303,6 +305,7 @@ func TestRecordMergeObservationUnconfigured(t *testing.T) {
 
 // Rung 3.
 func TestRecordMergeObservationRunNotFound(t *testing.T) {
+	t.Parallel()
 	f := newObservationFixture(t, &fakePRStateReader{pr: mergedPR()})
 	w := f.postObserveID(t, uuid.NewString())
 	assertObserveRefusal(t, w, http.StatusNotFound, "run_not_found")
@@ -316,6 +319,7 @@ func TestRecordMergeObservationRunNotFound(t *testing.T) {
 
 // Rung 4.
 func TestRecordMergeObservationNoPullRequest(t *testing.T) {
+	t.Parallel()
 	// newSupersedeFixture directly: the run never gets a PullRequestURL, which
 	// is the state under test — a run that never reached a PR.
 	base := newSupersedeFixture(t, parkedShape())
@@ -336,6 +340,7 @@ func TestRecordMergeObservationNoPullRequest(t *testing.T) {
 // Rung 5. The recorded URL carries no /pull/<n> segment, so no PR number
 // resolves.
 func TestRecordMergeObservationMalformedPRURL(t *testing.T) {
+	t.Parallel()
 	f := newObservationFixture(t, &fakePRStateReader{pr: mergedPR()})
 	if _, err := f.runRepo.SetRunPullRequestURL(context.Background(), f.runID,
 		"https://github.com/x/y/issues/3064"); err != nil {
@@ -358,6 +363,7 @@ func TestRecordMergeObservationMalformedPRURL(t *testing.T) {
 // specifically. Without both halves driven, the rung's counterfactual only ever
 // proved one of its two conditions.
 func TestRecordMergeObservationUnparseableRepoField(t *testing.T) {
+	t.Parallel()
 	f := newObservationFixture(t, &fakePRStateReader{pr: mergedPR()})
 	id := f.seedObservationRun(t, run.CreateRunParams{Repo: "not-owner-slash-name"},
 		"https://github.com/x/y/pull/3064")
@@ -384,6 +390,7 @@ func TestRecordMergeObservationUnparseableRepoField(t *testing.T) {
 // catching a malformed value first. Every case asserts the zero-row chain AND
 // that the forge was never called: refusing BEFORE the read is half the point.
 func TestRecordMergeObservationPRURLRepoMismatch(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		repo  string
@@ -419,6 +426,7 @@ func TestRecordMergeObservationPRURLRepoMismatch(t *testing.T) {
 // pull request. The repo field MATCHES the URL here deliberately: this case can
 // only pass because of the forge condition, not the owner/name comparison.
 func TestRecordMergeObservationForgeMismatch(t *testing.T) {
+	t.Parallel()
 	f := newObservationFixture(t, &fakePRStateReader{pr: mergedPR()})
 	ref := "gitlab:4242"
 	id := f.seedObservationRun(t, run.CreateRunParams{Repo: "x/y", InstallationRef: &ref},
@@ -439,6 +447,7 @@ func TestRecordMergeObservationForgeMismatch(t *testing.T) {
 // case-insensitive, so it is the SAME repository) and an enterprise host (the
 // run row records no host, so the host is not what is being compared).
 func TestRecordMergeObservationAcceptsEquivalentPRURLs(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		repo  string
@@ -469,6 +478,7 @@ func TestRecordMergeObservationAcceptsEquivalentPRURLs(t *testing.T) {
 // verb whose whole job is deciding whether evidence is MISSING must not treat
 // "unknown" as "absent".
 func TestRecordMergeObservationChainReadFailureFailsClosed(t *testing.T) {
+	t.Parallel()
 	f := newObservationFixture(t, &fakePRStateReader{pr: mergedPR()})
 	f.s.cfg.AuditRepo = &msListCategoryErrAudit{
 		Repository: f.audit, failCategory: CategoryPRMerged, err: errors.New("chain unreadable"),
@@ -486,6 +496,7 @@ func TestRecordMergeObservationChainReadFailureFailsClosed(t *testing.T) {
 
 // Rung 7.
 func TestRecordMergeObservationForgeUnavailable(t *testing.T) {
+	t.Parallel()
 	f := newObservationFixture(t, &fakePRStateReader{err: errors.New("forge down")})
 	w := f.postObserve(t)
 	assertObserveRefusal(t, w, http.StatusBadGateway, "record_merge_observation_forge_unavailable")
@@ -498,6 +509,7 @@ func TestRecordMergeObservationForgeUnavailable(t *testing.T) {
 // that never shipped. Bad state is definitional: Merged:false IS a not-merged
 // forge answer.
 func TestRecordMergeObservationPRNotMerged(t *testing.T) {
+	t.Parallel()
 	notMerged := mergedPR()
 	notMerged.Merged = false
 	notMerged.State = "open"
@@ -517,6 +529,7 @@ func TestRecordMergeObservationPRNotMerged(t *testing.T) {
 // Rung 9 — merged but no merge commit SHA. This is also the rung that gives a
 // GitLab run a truthful NAMED refusal until that adapter's deferred half lands.
 func TestRecordMergeObservationNoMergeCommit(t *testing.T) {
+	t.Parallel()
 	noSHA := mergedPR()
 	noSHA.MergeCommitSHA = ""
 	f := newObservationFixture(t, &fakePRStateReader{pr: noSHA})
@@ -534,6 +547,7 @@ func TestRecordMergeObservationNoMergeCommit(t *testing.T) {
 // deliberately present: this test can only pass because of the timestamp guard
 // specifically, not because the rung-9 SHA guard caught it first.
 func TestRecordMergeObservationNoMergeTimestamp(t *testing.T) {
+	t.Parallel()
 	noTime := mergedPR()
 	noTime.MergedAt = nil
 	f := newObservationFixture(t, &fakePRStateReader{pr: noTime})
@@ -557,6 +571,7 @@ func TestRecordMergeObservationNoMergeTimestamp(t *testing.T) {
 // must never be read as a merge. Guarded alongside rung 8 in one condition, so
 // it gets its own assertion.
 func TestRecordMergeObservationNilPRIsNotAMerge(t *testing.T) {
+	t.Parallel()
 	f := newObservationFixture(t, &fakePRStateReader{pr: nil})
 	w := f.postObserve(t)
 	assertObserveRefusal(t, w, http.StatusConflict, "record_merge_observation_pr_not_merged")
@@ -567,6 +582,7 @@ func TestRecordMergeObservationNilPRIsNotAMerge(t *testing.T) {
 
 // An audit append failure is a 500, and the chain stays empty.
 func TestRecordMergeObservationAppendFailureIsAnError(t *testing.T) {
+	t.Parallel()
 	f := newObservationFixture(t, &fakePRStateReader{pr: mergedPR()})
 	f.s.cfg.AuditRepo = &msAppendErrAudit{Repository: f.audit, err: errors.New("chain down")}
 	w := f.postObserve(t)
@@ -594,6 +610,7 @@ const plantedObserveAppendErrCause = "storage: pgx: SQLSTATE 08006 dialing host=
 // COUNTERFACTUAL VEHICLE: reverting to the plain map[string]any{"error":
 // aerr.Error()} details key turns ONLY the cause-attribute assertion RED.
 func TestRecordMergeObservationAppendFailure_CauseIsOperatorOnly(t *testing.T) {
+	t.Parallel()
 	f := newObservationFixture(t, &fakePRStateReader{pr: mergedPR()})
 	var logBuf bytes.Buffer
 	f.s.cfg.Logger = slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
@@ -652,6 +669,7 @@ func TestRecordMergeObservationAppendFailure_CauseIsOperatorOnly(t *testing.T) {
 // payload key — including the two timestamps whose separation is the reason
 // this category is distinct from pr_merged.
 func TestRecordMergeObservationAppendsOneEntry(t *testing.T) {
+	t.Parallel()
 	f := newObservationFixture(t, &fakePRStateReader{pr: mergedPR()})
 	before := time.Now().UTC()
 
@@ -762,6 +780,7 @@ func TestRecordMergeObservationAppendsOneEntry(t *testing.T) {
 
 // (a) No identity at all -> 401.
 func TestRecordMergeObservationRequiresAuthentication(t *testing.T) {
+	t.Parallel()
 	f := newObservationFixture(t, &fakePRStateReader{pr: mergedPR()})
 
 	w := f.postObserveWith(t, f.runID.String(), nil)
@@ -778,6 +797,7 @@ func TestRecordMergeObservationRequiresAuthentication(t *testing.T) {
 // details.required_scope naming write:runs. The scope set is disjoint BY
 // CONSTRUCTION, so the refusal cannot come from a fixture guard.
 func TestRecordMergeObservationRefusesInsufficientScope(t *testing.T) {
+	t.Parallel()
 	f := newObservationFixture(t, &fakePRStateReader{pr: mergedPR()})
 
 	w := f.postObserveWith(t, f.runID.String(), &Identity{
@@ -801,6 +821,7 @@ func TestRecordMergeObservationRefusesInsufficientScope(t *testing.T) {
 // NOT authorize a run-bound token by SUBJECT — which is what the /mcp table's
 // runBoundSubjectOK:false mirrors.
 func TestRecordMergeObservationRefusesRunBoundToken(t *testing.T) {
+	t.Parallel()
 	f := newObservationFixture(t, &fakePRStateReader{pr: mergedPR()})
 
 	w := f.postObserveWith(t, f.runID.String(), &Identity{
@@ -823,6 +844,7 @@ func TestRecordMergeObservationRefusesRunBoundToken(t *testing.T) {
 // either — a cookie operator locked out of a recovery verb would be a
 // regression with no other failing test.
 func TestRecordMergeObservationAdmitsCookieSession(t *testing.T) {
+	t.Parallel()
 	f := newObservationFixture(t, &fakePRStateReader{pr: mergedPR()})
 
 	w := f.postObserveWith(t, f.runID.String(), &Identity{Subject: observationSubject})
@@ -845,6 +867,7 @@ func TestRecordMergeObservationAdmitsCookieSession(t *testing.T) {
 // (e) A bearer HOLDING write:runs is ADMITTED — the positive control that makes
 // every refusal above evidence rather than an artifact of a broken fixture.
 func TestRecordMergeObservationAdmitsWriteRunsBearer(t *testing.T) {
+	t.Parallel()
 	f := newObservationFixture(t, &fakePRStateReader{pr: mergedPR()})
 
 	id := observeWriteRunsBearer()
@@ -866,6 +889,7 @@ func TestRecordMergeObservationAdmitsWriteRunsBearer(t *testing.T) {
 // InstallationID selection passed the suite while live forge reads used the
 // wrong scope — or none at all.
 func TestRecordMergeObservationCredentialScope(t *testing.T) {
+	t.Parallel()
 	legacyID := int64(777)
 	ref := "424242"
 	otherRef := "515151"
@@ -917,6 +941,7 @@ func TestRecordMergeObservationCredentialScope(t *testing.T) {
 // test structurally cannot observe that; the handler's doc comment states the
 // weaker guarantee and why a concurrent duplicate is inert.
 func TestRecordMergeObservationIsIdempotent(t *testing.T) {
+	t.Parallel()
 	f := newObservationFixture(t, &fakePRStateReader{pr: mergedPR()})
 
 	if w := f.postObserve(t); w.Code != http.StatusOK {
@@ -951,6 +976,7 @@ func TestRecordMergeObservationIsIdempotent(t *testing.T) {
 // A run whose merge was already seen LIVE (a pr_merged row) must no-op rather
 // than adding a second, competing observation under a different category.
 func TestRecordMergeObservationNoOpsOnExistingPRMerged(t *testing.T) {
+	t.Parallel()
 	f := newObservationFixture(t, &fakePRStateReader{pr: mergedPR()})
 	f.observeMerge(t) // seeds pr_merged
 
@@ -986,6 +1012,7 @@ func TestRecordMergeObservationNoOpsOnExistingPRMerged(t *testing.T) {
 // merge evidence on its chain, review stage parked at awaiting_approval, run
 // stuck `running`.
 func TestRecordThenReconcileSettlesStrandedRun(t *testing.T) {
+	t.Parallel()
 	f := newObservationFixture(t, &fakePRStateReader{pr: mergedPR()})
 
 	// 1. Before the observation, reconcile is correctly refused — the evidence
@@ -1055,6 +1082,7 @@ func TestRecordThenReconcileSettlesStrandedRun(t *testing.T) {
 // exists on the real mux at the documented method+path, so an operator calling
 // the documented verb reaches the handler rather than a 404.
 func TestRecordMergeObservationRouteRegistered(t *testing.T) {
+	t.Parallel()
 	s := New(Config{Addr: "127.0.0.1:0"})
 	req := httptest.NewRequest(http.MethodPost,
 		"/v0/runs/"+uuid.NewString()+"/record-merge-observation", nil)
@@ -1076,6 +1104,7 @@ func TestRecordMergeObservationRouteRegistered(t *testing.T) {
 // merged_at. Before the widening a gitlab:<id> run drew a 409 at rung 5b BEFORE
 // the forge was ever read.
 func TestRecordMergeObservationGitLabHappyPath(t *testing.T) {
+	t.Parallel()
 	reader := &fakePRStateReader{pr: mergedPR()}
 	f := newObservationFixture(t, reader)
 	id := f.seedObservationRun(t, run.CreateRunParams{
@@ -1111,6 +1140,7 @@ func TestRecordMergeObservationGitLabHappyPath(t *testing.T) {
 // Binding approval condition 1: a run whose persisted URL uses the LEGACY bare
 // /merge_requests/<n> shape (no /-/ separator) must also resolve and record.
 func TestRecordMergeObservationGitLabLegacyURLShape(t *testing.T) {
+	t.Parallel()
 	reader := &fakePRStateReader{pr: mergedPR()}
 	f := newObservationFixture(t, reader)
 	id := f.seedObservationRun(t, run.CreateRunParams{
@@ -1133,6 +1163,7 @@ func TestRecordMergeObservationGitLabLegacyURLShape(t *testing.T) {
 // match the run's forge family; if it does not, the handler confirms a pull
 // request that is not this run's — refused at 409 BEFORE the reader is dialed.
 func TestRecordMergeObservationCrossForgeRefused(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		repo  string
@@ -1169,6 +1200,7 @@ func TestRecordMergeObservationCrossForgeRefused(t *testing.T) {
 // An UNKNOWN forge id has no recognised URL shape, so it fails closed at the
 // mismatch rung rather than dispatching a github/gitlab reader at it.
 func TestRecordMergeObservationUnknownForgeRefused(t *testing.T) {
+	t.Parallel()
 	reader := &fakePRStateReader{pr: mergedPR()}
 	f := newObservationFixture(t, reader)
 	id := f.seedObservationRun(t, run.CreateRunParams{
@@ -1213,6 +1245,7 @@ func TestRecordMergeObservationGitHubNeverFallsToRegistry(t *testing.T) {
 // cfg.PRStateReader nil and a ForgeResolver that ERRORS fails closed to 503 with
 // no rows, never a nil dispatch.
 func TestRecordMergeObservationResolverErrorFailsClosed(t *testing.T) {
+	t.Parallel()
 	f := newObservationFixture(t, &fakePRStateReader{pr: mergedPR()})
 	f.s.cfg.PRStateReader = nil
 	// The resolver returns a WORKING reader ALONGSIDE the error, so the
@@ -1243,6 +1276,7 @@ func TestRecordMergeObservationResolverErrorFailsClosed(t *testing.T) {
 // case a bare `f == nil` misses; without it this run would dispatch against a
 // nil pointer and crash the handler.
 func TestRecordMergeObservationResolverTypedNilFailsClosed(t *testing.T) {
+	t.Parallel()
 	f := newObservationFixture(t, &fakePRStateReader{pr: mergedPR()})
 	f.s.cfg.PRStateReader = nil
 	f.s.cfg.ForgeResolver = func(string) (forge.Forge, error) {
@@ -1293,6 +1327,7 @@ func TestRecordMergeObservationDefaultResolverUsesRegistry(t *testing.T) {
 // the recorded row, not only a fake's. Per-layer units each pass while the seam
 // (a handler that refused the URL before the adapter ran) stays broken.
 func TestRecordMergeObservationGitLabRealAdapterEndToEnd(t *testing.T) {
+	t.Parallel()
 	f := newObservationFixture(t, nil)
 	f.s.cfg.PRStateReader = realGitLabForge(t,
 		`{"iid":7,"state":"merged","merge_commit_sha":"gl-mc-7","merged_at":"2026-08-30T12:34:56Z","target_branch":"main"}`,
@@ -1332,6 +1367,7 @@ func TestRecordMergeObservationGitLabRealAdapterEndToEnd(t *testing.T) {
 // GitLab run too, driven through the real adapter — the refusal is now generic,
 // not a GitHub-only guard.
 func TestRecordMergeObservationGitLabPartialEvidenceRefused(t *testing.T) {
+	t.Parallel()
 	t.Run("merged with null merge_commit_sha -> no_merge_commit", func(t *testing.T) {
 		f := newObservationFixture(t, nil)
 		f.s.cfg.PRStateReader = realGitLabForge(t,
@@ -1376,6 +1412,7 @@ func TestRecordMergeObservationGitLabPartialEvidenceRefused(t *testing.T) {
 // names another repository — never by calling a guard inside the setup, so a
 // deletion's RED lands on the classification assertion.
 func TestObserveForgeMerge_Discriminators(t *testing.T) {
+	t.Parallel()
 	notMerged := func() *forge.PullRequest { p := mergedPR(); p.Merged = false; return p }
 	noSHA := func() *forge.PullRequest { p := mergedPR(); p.MergeCommitSHA = ""; return p }
 	noTS := func() *forge.PullRequest { p := mergedPR(); p.MergedAt = nil; return p }
@@ -1608,6 +1645,7 @@ func errorDetail(t *testing.T, w *httptest.ResponseRecorder, key string) any {
 // scope) and the real client refuses before any request — 502
 // record_merge_observation_forge_unavailable, zero rows — RED on the status.
 func TestRecordMergeObservation_FallsBackToRepositoryInstallation(t *testing.T) {
+	t.Parallel()
 	mux := newGHFallbackMux(t, http.StatusOK, 4242)
 	f, id := newFallbackFixture(t, mux)
 
@@ -1650,6 +1688,7 @@ func TestRecordMergeObservation_FallsBackToRepositoryInstallation(t *testing.T) 
 // refusal (fall through with the zero scope) and the real client produces the
 // 502 — RED on the status/code.
 func TestRecordMergeObservation_AppNotInstalledNamesRemedy(t *testing.T) {
+	t.Parallel()
 	mux := newGHFallbackMux(t, http.StatusNotFound, 0)
 	f, id := newFallbackFixture(t, mux)
 
@@ -1672,6 +1711,7 @@ func TestRecordMergeObservation_AppNotInstalledNamesRemedy(t *testing.T) {
 // (c) The installation lookup itself failing is the 502 forge-unavailable
 // rung — the merge state is unknown — with zero rows and no PR read.
 func TestRecordMergeObservation_InstallationLookupFailureIs502(t *testing.T) {
+	t.Parallel()
 	mux := newGHFallbackMux(t, http.StatusInternalServerError, 0)
 	f, id := newFallbackFixture(t, mux)
 
@@ -1689,6 +1729,7 @@ func TestRecordMergeObservation_InstallationLookupFailureIs502(t *testing.T) {
 // COUNTERFACTUAL: delete the !cred.scope.IsZero() short-circuit (always
 // resolve) and the installation hit count becomes 1 — RED.
 func TestRecordMergeObservation_RunCredentialSkipsFallback(t *testing.T) {
+	t.Parallel()
 	mux := newGHFallbackMux(t, http.StatusOK, 9999)
 	f, _ := newFallbackFixture(t, mux)
 	ref := "4242"
@@ -1753,6 +1794,7 @@ func (s *stubInstallationAccounts) AccountIDForInstallation(_ context.Context, i
 // reads. COUNTERFACTUAL for the cross-account row: delete the
 // installationAccountRefusal call and the PR is read (prHits 1, 200) — RED.
 func TestRecordMergeObservation_FallbackAccountCondition(t *testing.T) {
+	t.Parallel()
 	const runAccount = "11111111-1111-4111-8111-111111111111"
 	const otherAccount = "22222222-2222-4222-8222-222222222222"
 	cases := []struct {
@@ -1823,6 +1865,7 @@ func TestRecordMergeObservation_FallbackAccountCondition(t *testing.T) {
 // #4222. COUNTERFACTUAL: move the fallback into observeForgeMerge and the
 // installation hit count becomes 1 — RED.
 func TestMergeRun_ObserveRungNeverLooksUpRepositoryInstallation(t *testing.T) {
+	t.Parallel()
 	mux := newGHFallbackMux(t, http.StatusOK, 4242)
 
 	t.Run("through the merge endpoint", func(t *testing.T) {
@@ -1890,6 +1933,7 @@ func (f *observationFixture) seedPullRequestOpened(t *testing.T, payload string)
 // (e) COUNTERFACTUAL: delete the derivation call and rung 4 sees an empty URL
 // — 409 record_merge_observation_no_pull_request — RED on the status.
 func TestRecordMergeObservation_DerivesPRURLFromPullRequestOpened(t *testing.T) {
+	t.Parallel()
 	f := newNoURLObservationFixture(t)
 	const derived = "https://github.com/x/y/pull/224"
 	f.seedPullRequestOpened(t, `{"pr_url":"`+derived+`"}`)
@@ -1925,6 +1969,7 @@ func TestRecordMergeObservation_DerivesPRURLFromPullRequestOpened(t *testing.T) 
 // (f) The NEWEST entry wins. COUNTERFACTUAL: pick the first decodable entry
 // instead and #100 is read — RED.
 func TestRecordMergeObservation_DerivationPicksNewestEntry(t *testing.T) {
+	t.Parallel()
 	f := newNoURLObservationFixture(t)
 	f.seedPullRequestOpened(t, `{"pr_url":"https://github.com/x/y/pull/100"}`)
 	f.seedPullRequestOpened(t, `{"pr_url":"https://github.com/x/y/pull/224"}`)
@@ -1942,6 +1987,7 @@ func TestRecordMergeObservation_DerivationPicksNewestEntry(t *testing.T) {
 // Entries that carry no usable pr_url (an empty one, an undecodable payload)
 // are skipped, so the run still has no URL: the updated 409.
 func TestRecordMergeObservation_DerivationNoUsableEntry(t *testing.T) {
+	t.Parallel()
 	f := newNoURLObservationFixture(t)
 	f.seedPullRequestOpened(t, `{"pr_url":""}`)
 	f.seedPullRequestOpened(t, `{"pr_url":42}`)
@@ -1963,6 +2009,7 @@ func TestRecordMergeObservation_DerivationNoUsableEntry(t *testing.T) {
 // before any forge read. COUNTERFACTUAL: route the derived URL around
 // resolveObservationTarget and the forge is read — RED on reader.calls.
 func TestRecordMergeObservation_DerivedURLStillRepoChecked(t *testing.T) {
+	t.Parallel()
 	f := newNoURLObservationFixture(t)
 	f.seedPullRequestOpened(t, `{"pr_url":"https://github.com/other/repo/pull/9"}`)
 
@@ -1980,6 +2027,7 @@ func TestRecordMergeObservation_DerivedURLStillRepoChecked(t *testing.T) {
 // COUNTERFACTUAL: swallow the read error (treat as no entry) and the answer is
 // the 409 no_pull_request — RED on the status.
 func TestRecordMergeObservation_DerivationChainReadErrorFailsClosed(t *testing.T) {
+	t.Parallel()
 	f := newNoURLObservationFixture(t)
 	f.seedPullRequestOpened(t, `{"pr_url":"https://github.com/x/y/pull/224"}`)
 	f.s.cfg.AuditRepo = &msListCategoryErrAudit{
@@ -2000,6 +2048,7 @@ func TestRecordMergeObservation_DerivationChainReadErrorFailsClosed(t *testing.T
 // (i) The run row's own URL is preferred over any pull_request_opened entry.
 // COUNTERFACTUAL: derive unconditionally and #224 is read — RED.
 func TestRecordMergeObservation_RunRowURLPreferred(t *testing.T) {
+	t.Parallel()
 	f := newObservationFixture(t, &fakePRStateReader{pr: mergedPR()})
 	f.seedPullRequestOpened(t, `{"pr_url":"https://github.com/x/y/pull/224"}`)
 
@@ -2021,6 +2070,7 @@ func TestRecordMergeObservation_RunRowURLPreferred(t *testing.T) {
 
 // (j) The new reason's stable merge-endpoint token.
 func TestObserveForgeMerge_NoCredentialState(t *testing.T) {
+	t.Parallel()
 	if got := obsForgeNoCredential.forgeMergeState(); got != "no_forge_credential" {
 		t.Errorf("forgeMergeState() = %q, want no_forge_credential", got)
 	}

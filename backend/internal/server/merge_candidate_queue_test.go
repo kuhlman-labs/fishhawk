@@ -794,6 +794,7 @@ func (f *mcqFixture) wave() (a, b *mcqRun) {
 // integration test; the in-process vehicle for CF6 is
 // TestMergeSettledMembers_Verdicts row 04.
 func TestMergeCandidateQueue_MergeOnSpecWithoutReviewStageAppendsNoMembersRefusal(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	r := f.seed("nomembers", "n0", []byte(mcvUndelegatedSpecYAML))
 	f.closePR(r, true)
@@ -806,6 +807,7 @@ func TestMergeCandidateQueue_MergeOnSpecWithoutReviewStageAppendsNoMembersRefusa
 }
 
 func TestMergeCandidateQueue_EndToEndWave(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, b := f.wave()
 
@@ -894,6 +896,7 @@ func TestMergeCandidateQueue_EndToEndWave(t *testing.T) {
 // PR whose pass is still pending REPLACES the trigger rather than refusing
 // "stage is in state pending" (D2).
 func TestMergeCandidateQueue_PendingPassTriggerReplaced(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, _ := f.wave()
 	f.behind(a, "a1", "a2")
@@ -917,6 +920,7 @@ func TestMergeCandidateQueue_PendingPassTriggerReplaced(t *testing.T) {
 // merge hands the line on even when the ADR-036 implement-review gate holds
 // the review stage (checkImplementReviewSettled false).
 func TestMergeCandidateQueue_HandOffWhileReviewHeld(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	spec := []byte(mcvUndelegatedSpecYAML)
 	gated := []byte(strings.Replace(mcvUndelegatedSpecYAML,
@@ -963,6 +967,7 @@ func TestMergeCandidateQueue_HandOffWhileReviewHeld(t *testing.T) {
 // at the advanced head with exactly one trigger, not stranded in phase
 // admitted until the stale-admission bound.
 func TestMergeCandidateQueue_HandOffSurvivesWebhookCancellation(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, b := f.wave()
 	f.behind(b, "b1", "b2")
@@ -989,6 +994,7 @@ func TestMergeCandidateQueue_HandOffSurvivesWebhookCancellation(t *testing.T) {
 }
 
 func TestMergeCandidateQueue_VerifyFailedEjectsAndAdmitsNext(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, b := f.wave()
 	f.verdict(a, mergeCandidateResultFailed)
@@ -1000,6 +1006,7 @@ func TestMergeCandidateQueue_VerifyFailedEjectsAndAdmitsNext(t *testing.T) {
 }
 
 func TestMergeCandidateQueue_NotExecutedHoldsTheLine(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, b := f.wave()
 	f.verdict(a, mergeCandidateResultNotExecuted)
@@ -1010,6 +1017,7 @@ func TestMergeCandidateQueue_NotExecutedHoldsTheLine(t *testing.T) {
 }
 
 func TestMergeCandidateQueue_AdvanceConflictEjects(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, b := f.wave()
 	f.gh.set(func() {
@@ -1024,6 +1032,7 @@ func TestMergeCandidateQueue_AdvanceConflictEjects(t *testing.T) {
 }
 
 func TestMergeCandidateQueue_PassNotStartableEjects(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, b := f.wave()
 	f.setStage(b.impl.ID, run.StageStateRunning)
@@ -1032,6 +1041,7 @@ func TestMergeCandidateQueue_PassNotStartableEjects(t *testing.T) {
 }
 
 func TestMergeCandidateQueue_TransientAdvanceFailureReturnsToHeld(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, b := f.wave()
 	held := f.entry(b)
@@ -1047,6 +1057,7 @@ func TestMergeCandidateQueue_TransientAdvanceFailureReturnsToHeld(t *testing.T) 
 }
 
 func TestMergeCandidateQueue_DroppedModes(t *testing.T) {
+	t.Parallel()
 	t.Run("held PR merged externally", func(t *testing.T) {
 		f := newMCQFixture(t)
 		_, b := f.wave()
@@ -1176,6 +1187,7 @@ func (f *mcqFixture) waveABC() (a, b, c *mcqRun) {
 // base. ONE periodic sweep — no enqueue, settle or cancel event, no base named
 // by the caller — drops the live entry and admits the held one behind it.
 func TestMergeCandidateQueue_PeriodicPumpReleasesTerminalLiveRun(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, b := f.wave()
 	f.exec(`UPDATE runs SET state = 'failed' WHERE id = $1`, a.id)
@@ -1213,6 +1225,7 @@ func TestMergeCandidateQueue_PeriodicPumpReleasesTerminalLiveRun(t *testing.T) {
 // `phase = 'admitted'` (no age bound) → the fresh arm's first pump re-claims and
 // triggers at once (RED).
 func TestMergeCandidateQueue_PeriodicPumpReclaimsStaleAdmission(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	ctx := context.Background()
 	a := f.seed("a", "a0", []byte(mcvUndelegatedSpecYAML))
@@ -1297,6 +1310,7 @@ func TestMergeCandidateQueue_PeriodicPumpReclaimsStaleAdmission(t *testing.T) {
 // base list pumps no base (the next tick retries), and an unwired queue
 // sweeps nothing.
 func TestMergeCandidateQueue_PeriodicPumpListErrorPumpsNothing(t *testing.T) {
+	t.Parallel()
 	fs := &mcqFaultStore{activeBases: func() ([]mergequeue.Base, error) { return nil, errMCQStore }}
 	srv := New(Config{Addr: "127.0.0.1:0", MergeQueue: fs})
 	if n := srv.PumpMergeCandidateQueues(context.Background()); n != 0 {
@@ -1319,6 +1333,7 @@ func TestMergeCandidateQueue_PeriodicPumpListErrorPumpsNothing(t *testing.T) {
 // boot sweep. TestMergeCandidateQueue_PeriodicPumpRunsAtBootAndOnTick cannot
 // pin this: its 5ms ticker makes its >= 2 wait satisfiable by two ticks alone.
 func TestMergeCandidateQueue_PeriodicPumpSweepsOnceAtBootBeforeAnyTick(t *testing.T) {
+	t.Parallel()
 	swept := make(chan struct{}, 1)
 	fs := &mcqFaultStore{activeBases: func() ([]mergequeue.Base, error) {
 		select {
@@ -1356,6 +1371,7 @@ func TestMergeCandidateQueue_PeriodicPumpSweepsOnceAtBootBeforeAnyTick(t *testin
 // TICK pin: with a 5ms ticker its >= 2 wait is satisfied by ticks alone, so the
 // boot arm is pinned by ..._PeriodicPumpSweepsOnceAtBootBeforeAnyTick.
 func TestMergeCandidateQueue_PeriodicPumpRunsAtBootAndOnTick(t *testing.T) {
+	t.Parallel()
 	fs := &mcqFaultStore{activeBases: func() ([]mergequeue.Base, error) { return []mergequeue.Base{}, nil }}
 	srv := New(Config{Addr: "127.0.0.1:0", MergeQueue: fs})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1383,6 +1399,7 @@ func TestMergeCandidateQueue_PeriodicPumpRunsAtBootAndOnTick(t *testing.T) {
 // TestMergeCandidateQueue_FanInNotSerialized: a fan_in pass starts at once
 // even while another entry holds the base.
 func TestMergeCandidateQueue_FanInNotSerialized(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	f.wave()
 	c := f.seed("c", "c0", []byte(mcvUndelegatedSpecYAML))
@@ -1719,6 +1736,7 @@ var errMCQTriggerAppend = fmt.Errorf("trigger append unavailable")
 // TestMergeCandidateQueue_UnwiredIsNoOp: with Config.MergeQueue nil every
 // hook is a no-op and the read seam answers (nil, nil).
 func TestMergeCandidateQueue_UnwiredIsNoOp(t *testing.T) {
+	t.Parallel()
 	srv := New(Config{Addr: "127.0.0.1:0"})
 	ctx := context.Background()
 	runID := uuid.New()
@@ -1738,6 +1756,7 @@ func TestMergeCandidateQueue_UnwiredIsNoOp(t *testing.T) {
 // never settles, re-phases or pumps anything — an uncertain read is not a
 // verdict.
 func TestMergeCandidateQueue_StoreReadErrorsChangeNothing(t *testing.T) {
+	t.Parallel()
 	fs := &mcqFaultStore{
 		activeForRun: func(uuid.UUID) (mergequeue.Status, bool, error) { return mergequeue.Status{}, false, errMCQStore },
 	}
@@ -1763,6 +1782,7 @@ func TestMergeCandidateQueue_StoreReadErrorsChangeNothing(t *testing.T) {
 // TestMergeCandidateQueue_NoActiveEntryChangesNothing: a run with no active
 // entry (a redelivery, or a run that was never queued) is a no-op.
 func TestMergeCandidateQueue_NoActiveEntryChangesNothing(t *testing.T) {
+	t.Parallel()
 	fs := &mcqFaultStore{
 		activeForRun: func(uuid.UUID) (mergequeue.Status, bool, error) { return mergequeue.Status{}, false, nil },
 	}
@@ -1784,6 +1804,7 @@ func TestMergeCandidateQueue_NoActiveEntryChangesNothing(t *testing.T) {
 // TestMergeCandidateQueue_VerdictForOtherHeadIgnored: a verdict for a head
 // other than the live entry's anchor changes nothing.
 func TestMergeCandidateQueue_VerdictForOtherHeadIgnored(t *testing.T) {
+	t.Parallel()
 	live := mergequeue.Entry{ID: uuid.New(), RunID: uuid.New(), Repo: "x/y", BaseRef: mcqBase,
 		State: mergequeue.StateLive, AnchoredHeadSHA: "a1"}
 	fs := &mcqFaultStore{
@@ -1802,6 +1823,7 @@ func TestMergeCandidateQueue_VerdictForOtherHeadIgnored(t *testing.T) {
 // or phase write is logged and leaves the queue alone — no pump of a line
 // that was never freed, no audit row for a move that never committed.
 func TestMergeCandidateQueue_WriteFailuresAreBestEffort(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	live := mergequeue.Entry{ID: uuid.New(), RunID: uuid.New(), Repo: "x/y", BaseRef: mcqBase,
 		State: mergequeue.StateLive, AnchoredHeadSHA: "a1"}
@@ -1901,6 +1923,7 @@ func TestMergeCandidateQueue_WriteFailuresAreBestEffort(t *testing.T) {
 // TestMergeCandidateQueue_EnqueueErrorRefuses: a queue write failure refuses
 // the pass with a retry instruction, starts nothing and leaves no entry.
 func TestMergeCandidateQueue_EnqueueErrorRefuses(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	fs := &mcqFaultStore{Store: f.store,
 		enqueue: func(mergequeue.EnqueueRequest) (mergequeue.EnqueueResult, error) {
@@ -1935,6 +1958,7 @@ func TestMergeCandidateQueue_EnqueueErrorRefuses(t *testing.T) {
 // Unadmit, leaving B admitted at b1 with no trigger, and leaves SetPhase with
 // no deadline.
 func TestMergeCandidateQueue_PeriodicPumpSurvivesSignalCancellation(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, b := f.wave()
 	f.exec(`UPDATE runs SET state = 'failed' WHERE id = $1`, a.id)
@@ -1992,6 +2016,7 @@ func TestMergeCandidateQueue_PeriodicPumpSurvivesSignalCancellation(t *testing.T
 // budget per BASE in PumpMergeCandidateQueues instead, leaves all three on the
 // hook's one deadline (D_A == D_B).
 func TestMergeCandidateQueue_AdmissionBudgetIsPerEntry(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, b, c := f.waveABC()
 	f.seedTrigger(b, "b1")
@@ -2031,6 +2056,7 @@ func TestMergeCandidateQueue_AdmissionBudgetIsPerEntry(t *testing.T) {
 // merge. Counterfactual: detaching the WHOLE pump loop (AdmitNext included)
 // admits and auto-advances B.
 func TestMergeCandidateQueue_CancelledPumpAdmitsNothingNew(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, b := f.wave()
 	f.behind(b, "b1", "b2") // an admission WOULD merge into B's branch
@@ -2110,6 +2136,7 @@ func (f *mcqFixture) blockedPumpAdmission(shutdownTimeout time.Duration) (b *mcq
 // inside the drain: B ends live and verifying at b2. Counterfactual: deleting
 // the bgMergeQueuePump Wait (or its Add/Done) returns Shutdown at once.
 func TestShutdown_DrainsMergeCandidateQueuePump(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	b, cancel, release, done := f.blockedPumpAdmission(timescale.D(30 * time.Second))
 	cancel() // the SIGINT/SIGTERM stand-in
@@ -2150,6 +2177,7 @@ func TestShutdown_DrainsMergeCandidateQueuePump(t *testing.T) {
 // loop exits. Counterfactual: a synchronous bgMergeQueuePump.Wait outside the
 // shutdown-context select holds Shutdown until release.
 func TestShutdown_MergeCandidateQueuePumpDrainBoundedByDeadline(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	_, cancel, release, done := f.blockedPumpAdmission(timescale.D(200 * time.Millisecond))
 	cancel()
@@ -2180,6 +2208,7 @@ func TestShutdown_MergeCandidateQueuePumpDrainBoundedByDeadline(t *testing.T) {
 // read from the pump's map; every verdict is read back from committed queue,
 // trigger and stage rows.
 func TestMergeCandidateQueue_AdmissionBranches(t *testing.T) {
+	t.Parallel()
 	t.Run("a: already failed at admission ejects verify_failed", func(t *testing.T) {
 		f := newMCQFixture(t)
 		a, b := f.wave()
@@ -2412,6 +2441,7 @@ func (f *mcqFixture) transferHandOff(mode MergeCandidateTransferMode, cls *fakeT
 // independent delta transfers the verdict: phase passed, no trigger, the
 // implement stage untouched.
 func TestMergeCandidateQueue_AdmissionTransferGoesStraightToPassed(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	cls := independentClassifier()
 	_, b := f.transferHandOff(MergeCandidateTransferEnforce, cls)
@@ -2439,6 +2469,7 @@ func TestMergeCandidateQueue_AdmissionTransferGoesStraightToPassed(t *testing.T)
 // anchored at the transferred head; once the line frees, admission reads
 // passed and starts no pass.
 func TestMergeCandidateQueue_HeldEntryReanchoredKeepsTransferredVerdict(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, b := f.wave()
 	held := f.requireState(b, mergequeue.StateHeld, "")
@@ -2482,6 +2513,7 @@ func TestMergeCandidateQueue_HeldEntryReanchoredKeepsTransferredVerdict(t *testi
 // the LIVE entry's passed head transfers; the entry is re-anchored in place
 // and stays phase passed, with no new pass.
 func TestMergeCandidateQueue_LiveEntryTransferKeepsPassed(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, _ := f.wave()
 	f.verdict(a, mergeCandidateResultPassed)
@@ -2504,6 +2536,7 @@ func TestMergeCandidateQueue_LiveEntryTransferKeepsPassed(t *testing.T) {
 // admission's pass starts exactly as without transfer, and the would-be
 // decision lands asynchronously as a shadow row.
 func TestMergeCandidateQueue_ShadowAdmissionStillStartsPass(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	_, b := f.transferHandOff(MergeCandidateTransferShadow, independentClassifier())
 
@@ -2528,6 +2561,7 @@ func TestMergeCandidateQueue_ShadowAdmissionStillStartsPass(t *testing.T) {
 // undecidable:deadline_exceeded — a recorded refusal — and the pass still
 // starts; the entry is not stranded in phase admitted.
 func TestMergeCandidateQueue_AdmissionClassifierPastSubBudgetStillStartsPass(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	cls := &fakeTransferClassifier{block: true}
 	a, b := f.wave()
@@ -2554,6 +2588,7 @@ func TestMergeCandidateQueue_AdmissionClassifierPastSubBudgetStillStartsPass(t *
 // condition S2): even with a transfer Deadline far past the hand-off budget,
 // the classification gets at most the hand-off budget minus the 60s reserve.
 func TestMergeCandidateQueue_AdmissionSubBudgetLeavesHandOffReserve(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	cls := independentClassifier()
 	a, b := f.wave()
@@ -2591,6 +2626,7 @@ func (f *mcqFixture) appendSystemRow(r *mcqRun, category string, payload any) {
 // release. Counterfactual: classify on the admission goroutine and the pump
 // waits on the classifier — RED.
 func TestMergeCandidateQueue_ShadowBlockingClassifierNeverDelaysAdmission(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	cls := gatedClassifier(t)
 	a, b := f.wave()
@@ -2637,6 +2673,7 @@ func TestMergeCandidateQueue_ShadowBlockingClassifierNeverDelaysAdmission(t *tes
 // the observed head instead of transferring. Counterfactual: drop the
 // new-head == merge-commit check and the verdict transfers — RED.
 func TestMergeCandidateQueue_AdmissionConcurrentPushNeverTransfers(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	cls := independentClassifier()
 	a, b := f.wave()
@@ -2736,6 +2773,7 @@ func (f *mcqFixture) settledRunTerminal(r *mcqRun) int {
 // handler's Advance completes A failed and the pump drops A run_terminal and
 // admits B.
 func TestMergeCandidateQueue_AcceptanceInfraFailureKeepsLiveEntry(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, b, acc := f.infraParkWave()
 	phaseBefore := f.requireState(a, mergequeue.StateLive, "").Phase
@@ -2781,6 +2819,7 @@ func TestMergeCandidateQueue_AcceptanceInfraFailureKeepsLiveEntry(t *testing.T) 
 // stage_infra_park_budget_exhausted row, and the pump drops A run_terminal and
 // admits B — a genuinely terminal run still settles run_terminal.
 func TestMergeCandidateQueue_AcceptanceInfraBudgetExhaustedDropsRunTerminal(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, b, acc := f.infraParkWave()
 	sys := audit.ActorSystem
@@ -2867,6 +2906,7 @@ func (f *mcqFixture) passedWave() (a, b *mcqRun) {
 // on the LIVE, passed line holder drops its entry reopened_for_fixup and the
 // held entry behind it is admitted at once, not after the agent pass.
 func TestMergeCandidateQueue_FixupReopenReleasesTheLine(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, b := f.passedWave()
 	if n := len(f.triggers(b)); n != 0 {
@@ -2921,6 +2961,7 @@ func TestMergeCandidateQueue_FixupReopenReleasesTheLine(t *testing.T) {
 // test went RED: "run <A> entry = dropped/"reopened_for_fixup", want
 // live/""". Restored byte-identically, GREEN.
 func TestMergeCandidateQueue_RefusedFixupKeepsTheLine(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, b := f.wave()
 	f.verdict(a, mergeCandidateResultPassed)
@@ -2948,6 +2989,7 @@ func TestMergeCandidateQueue_RefusedFixupKeepsTheLine(t *testing.T) {
 // drops it (an admission mid-fix-up would auto-advance the branch under the
 // running agent); a held drop frees nothing and pumps nothing.
 func TestMergeCandidateQueue_FixupReopenDropsHeldEntry(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, b, c := f.waveABC()
 	mergesBefore := f.mergesInto(c)
@@ -2977,6 +3019,7 @@ func TestMergeCandidateQueue_FixupReopenDropsHeldEntry(t *testing.T) {
 // touches the verdict. A fix-up that delivered nothing (head still a1, stages
 // back at the gate) still reads passed, and an up-to-date rebase starts no pass.
 func TestMergeCandidateQueue_FixupNoOpKeepsPassedVerdict(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, _ := f.passedWave()
 	if err := f.fixup(a); err != nil {
@@ -3012,6 +3055,7 @@ func TestMergeCandidateQueue_FixupNoOpKeepsPassedVerdict(t *testing.T) {
 // release, the fix-up's pushed head needs a pass; the run's rebase enqueues it
 // HELD behind the entry that took the line, not back at the head.
 func TestMergeCandidateQueue_ReleasedHolderReentersAtTail(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, b := f.passedWave()
 	if err := f.fixup(a); err != nil {
@@ -3041,6 +3085,7 @@ func TestMergeCandidateQueue_ReleasedHolderReentersAtTail(t *testing.T) {
 // of the live holder that conflicts re-opens it for a conflict-resolution
 // pass, which drops its entry and admits the held entry behind it.
 func TestMergeCandidateQueue_ConflictResolutionReopenReleasesTheLine(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, b := f.passedWave()
 	f.gh.set(func() {
@@ -3070,6 +3115,7 @@ func TestMergeCandidateQueue_ConflictResolutionReopenReleasesTheLine(t *testing.
 // base and otherwise identical. A's rebase-path serialize answers not_queued
 // and writes no entry; B's is admitted live.
 func TestMergeCandidateQueue_UnapprovedRebaseDoesNotTakeLineApprovedBehindDoes(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a := f.seed("a", "a0", []byte(mqeSpecYAML))
 	b := f.seed("b", "b0", []byte(mqeSpecYAML))
@@ -3109,6 +3155,7 @@ func (f *mcqFixture) enqueueDirect(r *mcqRun, head string) {
 // and B (approved) are seeded HELD directly, A at the head of line. One pump
 // drops A not_merge_eligible and admits B.
 func TestMergeCandidateQueue_AdmissionDropsIneligibleHeldEntry(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a := f.seed("a", "a0", []byte(mqeSpecYAML))
 	b := f.seed("b", "b0", []byte(mqeSpecYAML))
@@ -3126,6 +3173,7 @@ func TestMergeCandidateQueue_AdmissionDropsIneligibleHeldEntry(t *testing.T) {
 // TestMergeCandidateQueue_AdmissionUndeterminableUnadmits: an unreadable
 // reviews listing returns the head of line to held at its place.
 func TestMergeCandidateQueue_AdmissionUndeterminableUnadmits(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a := f.seed("a", "a0", []byte(mqeSpecYAML))
 	b := f.seed("b", "b0", []byte(mqeSpecYAML))
@@ -3148,6 +3196,7 @@ func TestMergeCandidateQueue_AdmissionUndeterminableUnadmits(t *testing.T) {
 // approval is dismissed afterwards keeps the line (slice 1 re-evaluates only
 // at admission).
 func TestMergeCandidateQueue_LiveEntryNotReevaluated(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a := f.seed("a", "a0", []byte(mqeSpecYAML))
 	f.gh.set(func() { f.gh.reviews[a.pr] = mqeApprovedBy("alice") })
@@ -3167,6 +3216,7 @@ func TestMergeCandidateQueue_LiveEntryNotReevaluated(t *testing.T) {
 // and the collaborator permission read (listed, unlisted 404, status knob,
 // per-login counter).
 func TestMCQFake_ReviewSnapshotAndPermissionRoutes(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	gh := f.srv.cfg.GitHub
 	ctx := context.Background()
@@ -3279,6 +3329,7 @@ func TestMCQFake_ReviewSnapshotAndPermissionRoutes(t *testing.T) {
 // next held entry. The hand-off is named, never auto-started: no
 // stage_conflict_resolution_triggered row.
 func TestAdmission_AdvanceConflictEjectsNamingRebase(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, b, c := f.waveABC()
 	f.gh.set(func() {
@@ -3297,6 +3348,7 @@ func TestAdmission_AdvanceConflictEjectsNamingRebase(t *testing.T) {
 // Mode (6): a pass that cannot start ejects pass_not_startable and records
 // ONE row naming fishhawk_get_run_status.
 func TestAdmission_PassNotStartableRecordsEjection(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, b := f.wave()
 	f.setStage(b.impl.ID, run.StageStateRunning)
@@ -3319,6 +3371,7 @@ func TestAdmission_PassNotStartableRecordsEjection(t *testing.T) {
 // deleting row 4 drops the red-alone row, RED. CF27: evaluating row 4 before
 // row 3 yields merge_checks_red for veto-beside-red, RED.
 func TestAdmission_A33Table(t *testing.T) {
+	t.Parallel()
 	red := func(w *mqmWorld, r *mcqRun, head string) {
 		w.exec(`UPDATE runs SET required_checks_snapshot = '{"contexts":["ci"]}' WHERE id = $1`, r.id)
 		w.gh.set(func() {
@@ -3516,6 +3569,7 @@ func (f *mcqFixture) requireMarkerRefusesRestored(r *mcqRun) {
 // settles the b1 trigger superseded, so the slot waiter cannot dispatch it on
 // the b2 branch. The real rebase handler, queue, audit and stage stores run.
 func TestMergeCandidateQueue_HeldRebaseSupersedesStalePendingTrigger(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	_, b := f.wave()
 	seq := f.seedStalePendingPass(b, "b1", run.StageStateAwaitingHostDispatch)
@@ -3540,6 +3594,7 @@ func TestMergeCandidateQueue_HeldRebaseSupersedesStalePendingTrigger(t *testing.
 // undispatched pass for n1; its rebase to n2 answers not_queued, and the
 // producer arm settles the n1 trigger superseded before answering.
 func TestMergeCandidateQueue_NotQueuedRebaseSupersedesStalePendingTrigger(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	r := f.seed("n", "n0", []byte(mqeSpecYAML))
 	f.behind(r, "n0", "n1")
@@ -3567,6 +3622,7 @@ func TestMergeCandidateQueue_NotQueuedRebaseSupersedesStalePendingTrigger(t *tes
 // guard there, #5164), so the held answer settles nothing and leaves the
 // stage dispatched with its trigger live.
 func TestMergeCandidateQueue_HeldRebaseLeavesDispatchedPassToRunner(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	_, b := f.wave()
 	seq := f.seedStalePendingPass(b, "b1", run.StageStateDispatched)

@@ -122,6 +122,7 @@ func (m *orderMerger) MergePullRequest(_ context.Context, _ *run.Run, _ string) 
 }
 
 func TestMergeRun_HappyPath(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -176,6 +177,7 @@ func TestMergeRun_HappyPath(t *testing.T) {
 // TestMergeRun_VerdictAppendedBeforeDispatch pins the fail-closed ordering: the
 // verdict row is durable BEFORE the merge helper is dispatched.
 func TestMergeRun_VerdictAppendedBeforeDispatch(t *testing.T) {
+	t.Parallel()
 	s, repo, au := newAutoDriveMergeServer(t, nil)
 	merger := &orderMerger{au: au}
 	s.cfg.GateMerger = merger
@@ -195,6 +197,7 @@ func TestMergeRun_VerdictAppendedBeforeDispatch(t *testing.T) {
 }
 
 func TestMergeRun_Anonymous(t *testing.T) {
+	t.Parallel()
 	s, repo, au := newAutoDriveMergeServer(t, &fakeMerger{})
 	runID := uuid.New()
 	seedMergeRun(t, repo, runID, run.StateRunning, mergePR, nil, nil)
@@ -210,6 +213,7 @@ func TestMergeRun_Anonymous(t *testing.T) {
 }
 
 func TestMergeRun_MissingScope(t *testing.T) {
+	t.Parallel()
 	s, repo, au := newAutoDriveMergeServer(t, &fakeMerger{})
 	runID := uuid.New()
 	seedMergeRun(t, repo, runID, run.StateRunning, mergePR, nil, nil)
@@ -235,6 +239,7 @@ func TestMergeRun_MissingScope(t *testing.T) {
 // no scopes) is rejected 403 — write:approvals is enforced unconditionally, no
 // bypass (mirrors vouch).
 func TestMergeRun_EmptyTokenIDNoScope(t *testing.T) {
+	t.Parallel()
 	s, repo, au := newAutoDriveMergeServer(t, &fakeMerger{})
 	runID := uuid.New()
 	seedMergeRun(t, repo, runID, run.StateRunning, mergePR, nil, nil)
@@ -257,6 +262,7 @@ func TestMergeRun_EmptyTokenIDNoScope(t *testing.T) {
 }
 
 func TestMergeRun_RunBoundTokenForbidden(t *testing.T) {
+	t.Parallel()
 	s, repo, au := newAutoDriveMergeServer(t, &fakeMerger{})
 	runID := uuid.New()
 	seedMergeRun(t, repo, runID, run.StateRunning, mergePR, nil, nil)
@@ -282,6 +288,7 @@ func TestMergeRun_RunBoundTokenForbidden(t *testing.T) {
 }
 
 func TestMergeRun_EmptyVerdict(t *testing.T) {
+	t.Parallel()
 	s, repo, au := newAutoDriveMergeServer(t, &fakeMerger{})
 	runID := uuid.New()
 	seedMergeRun(t, repo, runID, run.StateRunning, mergePR, nil, nil)
@@ -304,6 +311,7 @@ func TestMergeRun_EmptyVerdict(t *testing.T) {
 // any read — an UNKNOWN run id still answers 400, not 404 — and nothing is
 // recorded or dispatched.
 func TestMergeRun_AllowOverlapEmptyReason(t *testing.T) {
+	t.Parallel()
 	for name, reason := range map[string]string{"empty": "", "whitespace": " \t\n "} {
 		t.Run(name, func(t *testing.T) {
 			merger := &fakeMerger{}
@@ -322,6 +330,7 @@ func TestMergeRun_AllowOverlapEmptyReason(t *testing.T) {
 // overlap_reason}; exactly at the cap passes validation (an unknown run then
 // answers 404).
 func TestMergeRun_OverlapReasonCap(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, _, au := newAutoDriveMergeServer(t, merger)
 	over := strings.Repeat("x", mergeOverlapReasonMaxBytes+1)
@@ -348,6 +357,7 @@ func assertOverlapReasonRefused(t *testing.T, w *httptest.ResponseRecorder) {
 }
 
 func TestMergeRun_MalformedBody(t *testing.T) {
+	t.Parallel()
 	s, repo, au := newAutoDriveMergeServer(t, &fakeMerger{})
 	runID := uuid.New()
 	seedMergeRun(t, repo, runID, run.StateRunning, mergePR, nil, nil)
@@ -366,6 +376,7 @@ func TestMergeRun_MalformedBody(t *testing.T) {
 
 // TestMergeRun_InvalidRunID covers the 400 on a non-UUID run_id path value.
 func TestMergeRun_InvalidRunID(t *testing.T) {
+	t.Parallel()
 	s, _, au := newAutoDriveMergeServer(t, &fakeMerger{})
 	req := httptest.NewRequest(http.MethodPost, "/v0/runs/not-a-uuid/merge",
 		bytes.NewReader([]byte(`{"verdict":"go"}`)))
@@ -385,6 +396,7 @@ func TestMergeRun_InvalidRunID(t *testing.T) {
 
 // TestMergeRun_GetRunInternalError covers the 500 on a non-NotFound GetRun error.
 func TestMergeRun_GetRunInternalError(t *testing.T) {
+	t.Parallel()
 	s, repo, au := newAutoDriveMergeServer(t, &fakeMerger{})
 	runID := uuid.New()
 	seedMergeRun(t, repo, runID, run.StateRunning, mergePR, nil, nil)
@@ -404,6 +416,7 @@ func TestMergeRun_GetRunInternalError(t *testing.T) {
 // not-declared so the read error surfaces from the merge_verdict_recorded scan,
 // not the acceptance classifier).
 func TestMergeRun_PriorVerdictReadError(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -422,6 +435,7 @@ func TestMergeRun_PriorVerdictReadError(t *testing.T) {
 // TestMergeRun_AppendError covers the 500 when the verdict append fails — no
 // merge is dispatched (the append error precedes dispatch).
 func TestMergeRun_AppendError(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -438,6 +452,7 @@ func TestMergeRun_AppendError(t *testing.T) {
 }
 
 func TestMergeRun_RunNotFound(t *testing.T) {
+	t.Parallel()
 	s, _, au := newAutoDriveMergeServer(t, &fakeMerger{})
 
 	w := postMergeRun(t, s, uuid.New(), mergeRunRequest{Verdict: "go"}, withMergeOperator)
@@ -453,6 +468,7 @@ func TestMergeRun_RunNotFound(t *testing.T) {
 }
 
 func TestMergeRun_NoPullRequestURL(t *testing.T) {
+	t.Parallel()
 	s, repo, au := newAutoDriveMergeServer(t, &fakeMerger{})
 	runID := uuid.New()
 	seedMergeRun(t, repo, runID, run.StateRunning, "", nil, nil) // no PR url
@@ -470,6 +486,7 @@ func TestMergeRun_NoPullRequestURL(t *testing.T) {
 }
 
 func TestMergeRun_TerminalRun(t *testing.T) {
+	t.Parallel()
 	for _, st := range []run.State{run.StateFailed, run.StateCancelled} {
 		t.Run(string(st), func(t *testing.T) {
 			s, repo, au := newAutoDriveMergeServer(t, &fakeMerger{})
@@ -503,6 +520,7 @@ func acceptanceMergeStages(runID uuid.UUID, accState run.StageState) []*run.Stag
 }
 
 func TestMergeRun_AcceptancePending_Blocks(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -522,6 +540,7 @@ func TestMergeRun_AcceptancePending_Blocks(t *testing.T) {
 }
 
 func TestMergeRun_AcceptanceFailed_Blocks(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -539,6 +558,7 @@ func TestMergeRun_AcceptanceFailed_Blocks(t *testing.T) {
 }
 
 func TestMergeRun_AcceptanceOutcomeUnknown_Blocks(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -560,6 +580,7 @@ func TestMergeRun_AcceptanceOutcomeUnknown_Blocks(t *testing.T) {
 // acceptance_verdict_unshipped, even over a stale earlier passed outcome.
 // Counterfactual: widen acceptanceGateAdmitsMerge to admit the state → RED.
 func TestMergeRun_AcceptanceVerdictUnshipped_409(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -587,6 +608,7 @@ func TestMergeRun_AcceptanceVerdictUnshipped_409(t *testing.T) {
 }
 
 func TestMergeRun_AcceptanceReadError_Blocks(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -604,6 +626,7 @@ func TestMergeRun_AcceptanceReadError_Blocks(t *testing.T) {
 }
 
 func TestMergeRun_AcceptancePassed_Proceeds(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -621,6 +644,7 @@ func TestMergeRun_AcceptancePassed_Proceeds(t *testing.T) {
 }
 
 func TestMergeRun_AcceptanceSkippedOutOfScope_Proceeds(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -645,6 +669,7 @@ func TestMergeRun_AcceptanceSkippedOutOfScope_Proceeds(t *testing.T) {
 // and status-comment row), it does NOT make it obstructive. Blocking here would
 // strand every no-live-target run at a 409 with no verb to clear it.
 func TestMergeRun_AcceptanceNotValidated_Proceeds(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -666,6 +691,7 @@ func TestMergeRun_AcceptanceNotValidated_Proceeds(t *testing.T) {
 // block the human merge (resolveReviewStageOnMerge settles it ON merge; blocking
 // would deadlock the merge path).
 func TestMergeRun_ReviewAwaitingApprovalDoesNotBlock(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -690,6 +716,7 @@ func TestMergeRun_ReviewAwaitingApprovalDoesNotBlock(t *testing.T) {
 // TestMergeRun_NilMerger_NoWrite: the 503 fail-closed BEFORE any write — a nil
 // merge seam returns 503 and appends NO verdict row.
 func TestMergeRun_NilMerger_NoWrite(t *testing.T) {
+	t.Parallel()
 	s, repo, au := newAutoDriveMergeServer(t, nil) // GateMerger nil
 	runID := uuid.New()
 	seedMergeRun(t, repo, runID, run.StateRunning, mergePR, nil, nil)
@@ -708,6 +735,7 @@ func TestMergeRun_NilMerger_NoWrite(t *testing.T) {
 
 // TestMergeRun_Unconfigured: nil RunRepo/AuditRepo → 503.
 func TestMergeRun_Unconfigured(t *testing.T) {
+	t.Parallel()
 	s := New(Config{Addr: "127.0.0.1:0"})
 	w := postMergeRun(t, s, uuid.New(), mergeRunRequest{Verdict: "go"}, withMergeOperator)
 	if w.Code != http.StatusServiceUnavailable {
@@ -721,6 +749,7 @@ func TestMergeRun_Unconfigured(t *testing.T) {
 // TestMergeRun_MergeDispatchFailed_502 pins the 502: the verdict row is durable
 // but the merge dispatch failed (retryable).
 func TestMergeRun_MergeDispatchFailed_502(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{err: errBoom}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -747,6 +776,7 @@ func TestMergeRun_MergeDispatchFailed_502(t *testing.T) {
 // the verdict row is durable. Counterfactual: deleting the step-6 branch makes
 // this test RED (the unstable error falls through to the generic 502).
 func TestHandleMergeRun_UnstableDispatch_ChecksPending(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{err: unstableMergeErr()}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -802,6 +832,7 @@ func TestHandleMergeRun_UnstableDispatch_ChecksPending(t *testing.T) {
 // gate.HeadSHA is empty, the dispatch is unpinned (the merger receives ""),
 // and a forge.ErrMergeConflict keeps the generic 502 merge_dispatch_failed.
 func TestMergeRun_UngatedMergeConflictKeepsDispatchFailed502(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{err: fmt.Errorf("enable auto-merge: %w", forge.ErrMergeConflict)}
 	s, repo, _ := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -824,6 +855,7 @@ func TestMergeRun_UngatedMergeConflictKeepsDispatchFailed502(t *testing.T) {
 // yields 502 merge_dispatch_failed. Widening the checks-pending branch past the
 // unstable sentinel would turn this RED.
 func TestHandleMergeRun_GenericDispatchFailure_Still502(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{err: errBoom}
 	s, repo, _ := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -848,6 +880,7 @@ func TestHandleMergeRun_GenericDispatchFailure_Still502(t *testing.T) {
 // byte-identical error. The final POST re-dispatches with already_recorded:true.
 // Deleting the step-6 branch makes this RED (the first two POSTs would 502).
 func TestHandleMergeRun_ChecksPending_IdempotentAcrossWait(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{err: unstableMergeErr()}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -890,6 +923,7 @@ func TestHandleMergeRun_ChecksPending_IdempotentAcrossWait(t *testing.T) {
 // re-dispatches the merge (so a 502-then-reinvoke re-queues without duplicating
 // the verdict).
 func TestMergeRun_Idempotent_RepeatedPost(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -921,6 +955,7 @@ func TestMergeRun_Idempotent_RepeatedPost(t *testing.T) {
 // TestEarliestMergeVerdictSequence pins the chain-stable min: the earliest
 // (smallest) sequence wins regardless of slice order (the reassignment branch).
 func TestEarliestMergeVerdictSequence(t *testing.T) {
+	t.Parallel()
 	entries := []*audit.Entry{{Sequence: 9}, {Sequence: 3}, {Sequence: 7}}
 	if got := earliestMergeVerdictSequence(entries); got != 3 {
 		t.Errorf("earliestMergeVerdictSequence = %d, want 3", got)
@@ -979,6 +1014,7 @@ func seedMergeVerdict(au *auditFake, runID uuid.UUID, seq int64) {
 // responds 200 already_recorded with the WINNER's sequence, appends NO duplicate,
 // and STILL dispatches the merge.
 func TestMergeRun_ConcurrentRaceLoser_Benign(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -1019,6 +1055,7 @@ func TestMergeRun_ConcurrentRaceLoser_Benign(t *testing.T) {
 // / hash-chain uniqueness) is NOT the benign merge-verdict race and must stay a
 // 500 — never swallowed, never dispatched.
 func TestMergeRun_DuplicateOnDifferentConstraint_500(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -1044,6 +1081,7 @@ func TestMergeRun_DuplicateOnDifferentConstraint_500(t *testing.T) {
 // winner is committed — but the handler must fail closed rather than fabricate a
 // verdict_sequence and dispatch on a phantom winner).
 func TestMergeRun_RaceLoserNoWinnerOnReread_500(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -1067,6 +1105,7 @@ func TestMergeRun_RaceLoserNoWinnerOnReread_500(t *testing.T) {
 // merge-verdict duplicate is caught, but the re-read of ListForRunByCategory
 // itself errors. The handler surfaces a 500 and does NOT dispatch the merge.
 func TestMergeRun_RaceLoserRereadError_500(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -1093,6 +1132,7 @@ func TestMergeRun_RaceLoserRereadError_500(t *testing.T) {
 // first POST's merge dispatch fails (502, verdict durable); the reinvoke finds
 // the existing row, appends none, and RE-queues the merge successfully.
 func TestMergeRun_ReinvokeAfter502_ReQueues(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{err: errBoom}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -1130,6 +1170,7 @@ func TestMergeRun_ReinvokeAfter502_ReQueues(t *testing.T) {
 // this the operator's only route was to leave the blessed path and hand-merge,
 // losing that entry.
 func TestMergeRun_AcceptanceArbitrated_Proceeds(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -1156,6 +1197,7 @@ func TestMergeRun_AcceptanceArbitrated_Proceeds(t *testing.T) {
 // refused again. Without the sequence binding this would merge on a stale
 // discharge.
 func TestMergeRun_AcceptanceArbitrationForOlderOutcome_Blocks(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -1187,6 +1229,7 @@ func TestMergeRun_AcceptanceArbitrationForOlderOutcome_Blocks(t *testing.T) {
 // Counterfactual: remove acceptanceGateUndecidable from acceptanceGateAdmitsMerge
 // and this goes RED on the 409 (observed — see the PR Notes table).
 func TestMergeRun_AcceptanceUndecidable_Proceeds(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -1274,6 +1317,7 @@ func seedMergeConflictRun(t *testing.T, s *Server, repo *autoDriveRepo, runID uu
 // m2 / TestMergeRun_ConflictMergeableFalse). Counterfactual c1: deleting the
 // prMergeConflicting call site OR the dirty predicate turns this RED.
 func TestMergeRunConflictingPRRefused(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -1320,6 +1364,7 @@ func TestMergeRunConflictingPRRefused(t *testing.T) {
 // mergeable_state still returns 409, so mergeable_state can never quietly become
 // the only path.
 func TestMergeRun_ConflictMergeableFalse(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -1350,6 +1395,7 @@ func TestMergeRun_ConflictMergeableFalse(t *testing.T) {
 // reason not_merge_ready (resumable) after the durable verdict, and nothing is
 // dispatched or armed.
 func TestMergeRun_NullMergeableProceeds(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -1378,6 +1424,7 @@ func TestMergeRun_NullMergeableProceeds(t *testing.T) {
 // refused by the ADR-090 merge-candidate gate that follows; this fixture's
 // compare answers up to date, so only the conflict guard is exercised.)
 func TestMergeRun_BlockedStateProceeds(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, _ := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -1416,6 +1463,7 @@ func TestMergeRun_BlockedStateProceeds(t *testing.T) {
 // merge_candidate_check_failed — proving the conflict guard let it through —
 // and nothing is recorded or dispatched.
 func TestMergeRun_GetPRErrorProceeds(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -1439,6 +1487,7 @@ func TestMergeRun_GetPRErrorProceeds(t *testing.T) {
 // dirty stub would refuse if it were reached — proving the installation guard,
 // not the GitHub stub, is what lets the dispatch through.)
 func TestMergeRun_NoInstallationProceeds(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, _ := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -1464,6 +1513,7 @@ func TestMergeRun_NoInstallationProceeds(t *testing.T) {
 // row now appears), not on error identity — the pin binding condition c2
 // requires, and it must NOT be replaced by an error-string assertion.
 func TestMergeRunConflictingRecordsNoVerdict(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -1525,6 +1575,7 @@ func newMergeRepublishServer(t *testing.T, log *mergeOrderLog, publishErr error,
 // after the dispatch would satisfy a presence-only assertion while healing
 // nothing.
 func TestMergeRun_RepublishesAuditCheckBeforeDispatch(t *testing.T) {
+	t.Parallel()
 	log := &mergeOrderLog{}
 	s, r, merger := newMergeRepublishServer(t, log, nil, nil)
 
@@ -1543,6 +1594,7 @@ func TestMergeRun_RepublishesAuditCheckBeforeDispatch(t *testing.T) {
 // endpoint still returns 200. The republish must never unwind the merge or its
 // durable verdict row.
 func TestMergeRun_RepublishFailure_StillDispatchesMerge(t *testing.T) {
+	t.Parallel()
 	log := &mergeOrderLog{}
 	s, r, merger := newMergeRepublishServer(t, log, errors.New("POST /repos/x/y/check-runs: 401 Bad credentials"), nil)
 
@@ -1621,6 +1673,7 @@ func assertStaleStrandRefused(t *testing.T, s *Server, runID, accID uuid.UUID, m
 // TestMergeRun_AcceptanceStale_AfterFixupPush), so the enrichment is driven on
 // the in-flight re-run instead (shipAcceptanceReRunInFlight).
 func TestHandleMergeRun_ChecksPending409NamesAuditCompleteMissing(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{err: unstableMergeErr()}
 	s, rr, au, gh, r, acc := reopenedAcceptanceStrandFixture(t, "", merger)
 	ctx := context.Background()
@@ -1698,6 +1751,7 @@ func TestHandleMergeRun_ChecksPending409NamesAuditCompleteMissing(t *testing.T) 
 // appendAuditCompletePending call in the not_merge_ready branch of
 // writeInlineMergeDispatchFailure makes the pending row RED.
 func TestHandleMergeRun_NotMergeReady409NamesAuditCompleteMissing(t *testing.T) {
+	t.Parallel()
 	notReady := func() *fakeMerger {
 		return &fakeMerger{err: &forge.NotMergeReadyError{MergeableState: "blocked"}}
 	}
@@ -1763,6 +1817,7 @@ func TestHandleMergeRun_NotMergeReady409NamesAuditCompleteMissing(t *testing.T) 
 // CodeQL run. The 409 must keep its generic wording and add no audit-complete
 // keys, so an unrelated failing check is never mislabelled as ours.
 func TestHandleMergeRun_ChecksPending409UnchangedWhenAuditCompleteNotPending(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{err: unstableMergeErr()}
 	s, _, _, _, r, _ := reopenedAcceptanceStrandFixture(t, "", merger)
 	// NO reopen: every non-review stage is terminal, so the recompute passes.
@@ -1799,6 +1854,7 @@ func TestHandleMergeRun_ChecksPending409UnchangedWhenAuditCompleteNotPending(t *
 // forcing republish reports not-computed). "We never got to look" must read as
 // the generic message, never as a decided not-pending state.
 func TestHandleMergeRun_ChecksPending409GenericWhenRecomputeUnavailable(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{err: unstableMergeErr()}
 	s, repo, _ := newAutoDriveMergeServer(t, merger)
 	if s.cfg.ArtifactRepo != nil {
@@ -1894,6 +1950,7 @@ func decodeMergeResponse(t *testing.T, w *httptest.ResponseRecorder) mergeRunRes
 // COUNTERFACTUAL VEHICLE: deleting the observe-rung skip in handleMergeRun
 // turns this RED on the committed merger call count.
 func TestMergeRun_ChainEvidence_SkipsDispatch(t *testing.T) {
+	t.Parallel()
 	for _, category := range []string{CategoryPRMerged, CategoryPostMergeObserved, CategoryMergeObservationRecorded} {
 		t.Run(category, func(t *testing.T) {
 			merger := &fakeMerger{}
@@ -1939,6 +1996,7 @@ func TestMergeRun_ChainEvidence_SkipsDispatch(t *testing.T) {
 // COUNTERFACTUAL VEHICLE: deleting the observe-rung skip turns this RED on the
 // committed merger call count.
 func TestMergeRun_ResumeObservesForge_SkipsDispatch(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	reader := &fakePRStateReader{pr: mergedPR()}
@@ -2014,6 +2072,7 @@ func TestMergeRun_ResumeObservesForge_SkipsDispatch(t *testing.T) {
 // COUNTERFACTUAL VEHICLE: widening the `alreadyRecorded &&` gate to every POST
 // turns this RED on the reader's GetPullRequest call count.
 func TestMergeRun_FirstPost_DoesNotReadForge(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	reader := &fakePRStateReader{pr: mergedPR()}
@@ -2052,6 +2111,7 @@ func TestMergeRun_FirstPost_DoesNotReadForge(t *testing.T) {
 // (a PullRequest literal, a nil reader, an injected error), never by calling a
 // guard inside the test's own setup.
 func TestMergeRun_ObserveFailOpenModes(t *testing.T) {
+	t.Parallel()
 	notMerged := func() *forge.PullRequest { p := mergedPR(); p.Merged = false; return p }
 	noSHA := func() *forge.PullRequest { p := mergedPR(); p.MergeCommitSHA = ""; return p }
 	noTS := func() *forge.PullRequest { p := mergedPR(); p.MergedAt = nil; return p }
@@ -2125,6 +2185,7 @@ func TestMergeRun_ObserveFailOpenModes(t *testing.T) {
 // to the dispatch rather than answering 500.
 // COUNTERFACTUAL VEHICLE: making the chain-read error a 500 turns this RED.
 func TestMergeRun_ChainReadError_Dispatches(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	au.listByCategoryErrCategory = CategoryPRMerged
@@ -2146,6 +2207,7 @@ func TestMergeRun_ChainReadError_Dispatches(t *testing.T) {
 // merge_observation_recorded:FALSE, and the message names
 // record-merge-observation as the recovery.
 func TestMergeRun_ForgeMergedButAppendFails(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	au.appendErrCategory = CategoryMergeObservationRecorded
@@ -2195,6 +2257,7 @@ const plantedAppendErrCause = "storage: pgx: SQLSTATE 08006 dialing host=db.inte
 // COUNTERFACTUAL VEHICLE: restoring the obs.AppendErr.Error() interpolation
 // in writeAlreadyMergedResponse turns the body-contains-marker assertion RED.
 func TestMergeRun_ForgeMergedButAppendFails_MessageOmitsRawCause(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	var logBuf bytes.Buffer
@@ -2240,6 +2303,7 @@ func TestMergeRun_ForgeMergedButAppendFails_MessageOmitsRawCause(t *testing.T) {
 // a merge that landed in the observe-to-dispatch window resolves as
 // already_merged instead of the 502 the issue reports.
 func TestMergeRun_DispatchError_ForgeMerged_200(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{err: errors.New("pull request is already merged")}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	s.cfg.PRStateReader = &fakePRStateReader{pr: mergedPR()}
@@ -2269,6 +2333,7 @@ func TestMergeRun_DispatchError_ForgeMerged_200(t *testing.T) {
 // already_merged with merge_observation_recorded:false — never a second
 // dispatch, never a 502.
 func TestMergeRun_DispatchError_ForgeMerged_AppendFails_200(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{err: errors.New("pull request is already merged")}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	au.appendErrCategory = CategoryMergeObservationRecorded
@@ -2297,6 +2362,7 @@ func TestMergeRun_DispatchError_ForgeMerged_AppendFails_200(t *testing.T) {
 // forge does NOT confirm a merge, so today's 502 stands — widened to name BOTH
 // recovery verbs and to carry details.forge_merge_state.
 func TestMergeRun_DispatchError_ForgeNotMerged_502(t *testing.T) {
+	t.Parallel()
 	notMerged := mergedPR()
 	notMerged.Merged = false
 	merger := &fakeMerger{err: errors.New("queue boom")}
@@ -2344,6 +2410,7 @@ func (r specLessRunRepo) GetRun(ctx context.Context, id uuid.UUID) (*run.Run, er
 // forge's merged_at / the observed_at / reconciled_after_the_fact, and records
 // ZERO MergePullRequest calls.
 func TestMergeRun_AlreadyMergedEndToEnd(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	reader := &fakePRStateReader{pr: mergedPR()}
 	f := newObservationFixture(t, reader)
@@ -2409,6 +2476,7 @@ func TestMergeRun_AlreadyMergedEndToEnd(t *testing.T) {
 // wired, advanceRunAfterReviewResolve no-ops and the already_merged body is
 // still returned.
 func TestMergeRun_AlreadyMerged_NilOrchestrator_Still200(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	s.cfg.Orchestrator = nil
@@ -2638,6 +2706,7 @@ func (g *mcGateFixture) assertAdmitted(t *testing.T, w *httptest.ResponseRecorde
 // regardless). Counterfactual: deleting the len(behind) > 0 refusal admits
 // the merge (a verdict row and a dispatch appear) → RED.
 func TestMergeRun_MergeCandidate_BehindRefused(t *testing.T) {
+	t.Parallel()
 	g := newMCGateFixture(t, mcvNoVerifySpecYAML)
 	g.gh.behind = 1
 
@@ -2662,6 +2731,7 @@ func TestMergeRun_MergeCandidate_BehindRefused(t *testing.T) {
 // with no verdict is refused 409 merge_candidate_unverified naming the
 // re-trigger verb. Counterfactual: mapping unverified to admit → RED.
 func TestMergeRun_MergeCandidate_UnverifiedRefused(t *testing.T) {
+	t.Parallel()
 	g := newMCGateFixture(t, mcvUndelegatedSpecYAML)
 	g.seedRebased(mcvHead, mcvHead, false)
 
@@ -2683,6 +2753,7 @@ func TestMergeRun_MergeCandidate_UnverifiedRefused(t *testing.T) {
 // Counterfactual: replacing rule 4's classifyVouchedHead delegation with
 // `return "", nil` admits the base merge (a verdict row and a dispatch) → RED.
 func TestMergeRun_OperatorVouchedBaseMergeNeedsPass(t *testing.T) {
+	t.Parallel()
 	t.Run("base merge refused", func(t *testing.T) {
 		g := newMCGateFixture(t, mcvUndelegatedSpecYAML)
 		seedVouchedHeadOnGated(g.mcvFixture)
@@ -2720,6 +2791,7 @@ func TestMergeRun_OperatorVouchedBaseMergeNeedsPass(t *testing.T) {
 // trigger for the head is merge_candidate_unverified naming the stage and
 // fishhawk_await_stage.
 func TestMergeRun_MergeCandidate_InFlightRefused(t *testing.T) {
+	t.Parallel()
 	g := newMCGateFixture(t, mcvUndelegatedSpecYAML)
 	g.seedRebased(mcvHead, mcvHead, false)
 	g.seedTrigger(mcvHead)
@@ -2743,6 +2815,7 @@ func TestMergeRun_MergeCandidate_InFlightRefused(t *testing.T) {
 // stage_fixup_triggered appended by the merge call). Counterfactual: mapping
 // failed to admit → RED.
 func TestMergeRun_MergeCandidate_FailedRefused(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		spec        string
 		budgetSpent bool
@@ -2784,6 +2857,7 @@ func TestMergeRun_MergeCandidate_FailedRefused(t *testing.T) {
 // admit side: a passed verdict for the LIVE head admits the merge, while a
 // passed verdict for a DIFFERENT head leaves the live head unverified.
 func TestMergeRun_MergeCandidate_PassedAdmits(t *testing.T) {
+	t.Parallel()
 	g := newMCGateFixture(t, mcvUndelegatedSpecYAML)
 	g.seedRebased(mcvHead, mcvHead, false)
 	g.seedTrigger(mcvHead)
@@ -2800,6 +2874,7 @@ func TestMergeRun_MergeCandidate_PassedAdmits(t *testing.T) {
 // declared verify command a base-advance head needs no pass, so an up-to-date
 // PR merges.
 func TestMergeRun_MergeCandidate_NoVerifyDeclaredAdmits(t *testing.T) {
+	t.Parallel()
 	g := newMCGateFixture(t, mcvNoVerifySpecYAML)
 	g.seedRebased(mcvHead, mcvHead, false)
 	g.assertAdmitted(t, g.post(t))
@@ -2810,6 +2885,7 @@ func TestMergeRun_MergeCandidate_NoVerifyDeclaredAdmits(t *testing.T) {
 // already-merged resume still answers 200 already_merged with no dispatch.
 // Counterfactual: deleting the pr.Merged skip → 409 merge_base_behind → RED.
 func TestMergeRun_MergeCandidate_MergedPRSkipsGate(t *testing.T) {
+	t.Parallel()
 	g := newMCGateFixture(t, mcvUndelegatedSpecYAML)
 	g.gh.merged = true
 	g.gh.behind = 1
@@ -2836,6 +2912,7 @@ func TestMergeRun_MergeCandidate_MergedPRSkipsGate(t *testing.T) {
 // nothing. Counterfactual: replacing the 502 with an admit → a verdict row
 // and a dispatch appear → RED.
 func TestMergeRun_MergeCandidate_FailClosedReads(t *testing.T) {
+	t.Parallel()
 	cases := map[string]struct {
 		mutate func(g *mcGateFixture)
 		reason string
@@ -2876,6 +2953,7 @@ func TestMergeRun_MergeCandidate_FailClosedReads(t *testing.T) {
 // fixture's stub WOULD refuse (behind=1) if it were reached, so admitting
 // proves the anchor — not the stub — is what lets the merge through.
 func TestMergeRun_MergeCandidate_FailOpenLadder(t *testing.T) {
+	t.Parallel()
 	cases := map[string]func(g *mcGateFixture){
 		"nil GitHub client": func(g *mcGateFixture) { g.s.cfg.GitHub = nil },
 		"no installation": func(g *mcGateFixture) {
@@ -2914,6 +2992,7 @@ func TestMergeRun_MergeCandidate_FailOpenLadder(t *testing.T) {
 // merge_base_behind if it ran first. Counterfactual: moving the gate above the
 // conflict guard → merge_base_behind → RED.
 func TestMergeRun_MergeCandidate_ConflictGuardRunsFirst(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -2941,6 +3020,7 @@ func TestMergeRun_MergeCandidate_ConflictGuardRunsFirst(t *testing.T) {
 // approvalDismissedCheck into the endpoint reddens both rows. The gate view
 // keeps approvalDismissedCheck as an advisory display.
 func TestMergeRun_ApprovalDismissed_AfterVouchCommit(t *testing.T) {
+	t.Parallel()
 	const approved = "2222222222222222222222222222222222222222"
 	for _, state := range []string{"blocked", "clean"} {
 		t.Run(state, func(t *testing.T) {
@@ -2975,6 +3055,7 @@ func TestMergeRun_ApprovalDismissed_AfterVouchCommit(t *testing.T) {
 // merge_checks_pending reason not_merge_ready (resumable: no reviewDecision is
 // readable here), the verdict is durable and nothing is dispatched.
 func TestMergeRun_ApprovalDismissed_NeverReviewedAnswersNotMergeReady(t *testing.T) {
+	t.Parallel()
 	g := newMCGateFixture(t, mcvNoVerifySpecYAML)
 	g.gh.mergeableState = "blocked"
 	w := g.post(t)
@@ -2995,6 +3076,7 @@ func TestMergeRun_ApprovalDismissed_NeverReviewedAnswersNotMergeReady(t *testing
 // the only source; it answers 409 merge_checks_pending reason not_merge_ready
 // (never the generic 502) after a durable verdict.
 func TestHandleMergeRun_NotMergeReady_ChecksPending(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{err: fmt.Errorf("pinned: %w", &forge.NotMergeReadyError{MergeableState: "blocked", ExpectedHeadSHA: "h1"})}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -3047,6 +3129,7 @@ func seedStaleAcceptanceRun(t *testing.T, s *Server, repo *autoDriveRepo, au *au
 // acceptanceStaleRefusal call (or making its body return nil) admits the
 // merge on the stale `passed` outcome: 200 with merger.called==1 → RED.
 func TestMergeRun_AcceptanceStale_AfterFixupPush(t *testing.T) {
+	t.Parallel()
 	const h1, h2 = "aaaa000000000000000000000000000000000001", "bbbb000000000000000000000000000000000002"
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
@@ -3084,6 +3167,7 @@ func TestMergeRun_AcceptanceStale_AfterFixupPush(t *testing.T) {
 // with merger.called==1, as TestMergeRun_AcceptanceStale_AfterFixupPush
 // documents for this harness) → RED.
 func TestMergeRun_AcceptanceStale_FixupDuringInFlightEpisode(t *testing.T) {
+	t.Parallel()
 	const h1, h2 = "aaaa000000000000000000000000000000000001", "bbbb000000000000000000000000000000000002"
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
@@ -3143,6 +3227,7 @@ func TestMergeRun_AcceptanceStale_FixupDuringInFlightEpisode(t *testing.T) {
 // non-terminal stage) admits and the stale check's read is the only one that
 // fails.
 func TestMergeRun_AcceptanceStale_ReadErrorFailsClosed(t *testing.T) {
+	t.Parallel()
 	merger := &fakeMerger{}
 	s, repo, au := newAutoDriveMergeServer(t, merger)
 	runID := uuid.New()
@@ -3164,6 +3249,7 @@ func TestMergeRun_AcceptanceStale_ReadErrorFailsClosed(t *testing.T) {
 // NO GateMerger wired the stale verdict is still reported (409
 // acceptance_stale), not masked by the 503 merge_seam_unconfigured.
 func TestMergeRun_AcceptanceStale_GuardPrecedesMergeSeam(t *testing.T) {
+	t.Parallel()
 	s, repo, au := newAutoDriveMergeServer(t, nil)
 	runID := uuid.New()
 	seedStaleAcceptanceRun(t, s, repo, au, runID, "h1", "h2")
@@ -3206,6 +3292,7 @@ func (mcqGateLedgerStore) ReleaseMergeDispatch(context.Context, mergequeue.Dispa
 // mergeCandidateGate answers merge_base_behind → RED (the fixture is behind, so
 // only the held arm's PLACEMENT before the probe yields merge_candidate_held).
 func TestMergeRun_MergeCandidate_HeldRefusedBeforeBehind(t *testing.T) {
+	t.Parallel()
 	g := newMCGateFixture(t, mcvNoVerifySpecYAML)
 	g.gh.behind = 1
 	live := uuid.New()
@@ -3231,6 +3318,7 @@ func TestMergeRun_MergeCandidate_HeldRefusedBeforeBehind(t *testing.T) {
 // TestMergeRun_MergeCandidate_HeldWithoutLiveRun: a held entry on a base with
 // no live entry (between hand-offs) still refuses, with no live_run_id key.
 func TestMergeRun_MergeCandidate_HeldWithoutLiveRun(t *testing.T) {
+	t.Parallel()
 	g := newMCGateFixture(t, mcvNoVerifySpecYAML)
 	g.mcqGateStore(mcqHeldStatus(g.runID, 1, nil, mcvHead), true, nil)
 
@@ -3251,6 +3339,7 @@ func TestMergeRun_MergeCandidate_HeldWithoutLiveRun(t *testing.T) {
 // answer / a refusal → RED; widening the held predicate to any entry turns the
 // live rows into merge_candidate_held → RED.
 func TestMergeRun_MergeCandidate_QueueNotHeldFallsThrough(t *testing.T) {
+	t.Parallel()
 	liveSt := mcqHeldStatus(uuid.Nil, 0, nil, mcvHead)
 	liveSt.Entry.State, liveSt.Entry.Phase = mergequeue.StateLive, mergequeue.PhaseVerifying
 	cases := []struct {
@@ -3286,6 +3375,7 @@ func TestMergeRun_MergeCandidate_QueueNotHeldFallsThrough(t *testing.T) {
 // merger NOT called and ZERO merge_verdict_recorded rows read back after the
 // call (committed state, not error identity).
 func TestMergeRun_ReviewCoverageIncomplete_409NoWrite(t *testing.T) {
+	t.Parallel()
 	h := newCoverageHarness(t)
 	c1 := h.d3b1d915(t)
 
@@ -3309,6 +3399,7 @@ func TestMergeRun_ReviewCoverageIncomplete_409NoWrite(t *testing.T) {
 // TestMergeRun_ReviewCoverageReadError_500NoWrite pins the fail-closed read:
 // an audit read error is a 500 with nothing recorded and no dispatch.
 func TestMergeRun_ReviewCoverageReadError_500NoWrite(t *testing.T) {
+	t.Parallel()
 	h := newCoverageHarness(t)
 	c1 := h.d3b1d915(t)
 	h.s.cfg.AuditRepo = runScopedErrAudit{auditFake: h.au, failRun: c1}
@@ -3326,6 +3417,7 @@ func TestMergeRun_ReviewCoverageReadError_500NoWrite(t *testing.T) {
 // hold needs no merge seam, so an unconfigured GateMerger still refuses 409
 // review_coverage_incomplete rather than 503.
 func TestMergeRun_ReviewCoverageHold_BeforeMergeSeamGuard(t *testing.T) {
+	t.Parallel()
 	h := newCoverageHarness(t)
 	h.d3b1d915(t)
 	h.s.cfg.GateMerger = nil
@@ -3338,6 +3430,7 @@ func TestMergeRun_ReviewCoverageHold_BeforeMergeSeamGuard(t *testing.T) {
 // TestMergeRun_ReviewCoverageCovered_Proceeds pins that a covered parent (a
 // re-run round recorded a verdict) merges normally.
 func TestMergeRun_ReviewCoverageCovered_Proceeds(t *testing.T) {
+	t.Parallel()
 	h := newCoverageHarness(t)
 	h.d3b1d915(t)
 	h.round(h.parentID, 30, 1, "implement_reviewed")
@@ -3413,6 +3506,7 @@ func (f *mcqFixture) intentAt(r *mcqRun) []bool {
 }
 
 func TestMergeRun_BehindEligibleRunQueues(t *testing.T) {
+	t.Parallel()
 	f, r, merger := mqMergeFixture(t, true)
 	w := f.mergeRun(r)
 	if w.Code != http.StatusAccepted {
@@ -3450,6 +3544,7 @@ func TestMergeRun_BehindEligibleRunQueues(t *testing.T) {
 }
 
 func TestMergeRun_LiveRunMarksIntentOnce(t *testing.T) {
+	t.Parallel()
 	f, r, _ := mqMergeFixture(t, true)
 	if w := f.mergeRun(r); w.Code != http.StatusAccepted {
 		t.Fatalf("first merge = %d:\n%s", w.Code, w.Body.String())
@@ -3471,6 +3566,7 @@ func TestMergeRun_LiveRunMarksIntentOnce(t *testing.T) {
 }
 
 func TestMergeRun_HeldRunWithoutIntentMarksIt(t *testing.T) {
+	t.Parallel()
 	f, r, _ := mqMergeFixture(t, true)
 	other := f.seed("o", "o0", []byte(mcvUndelegatedSpecYAML))
 	f.behind(other, "o0", "o1")
@@ -3499,6 +3595,7 @@ func TestMergeRun_HeldRunWithoutIntentMarksIt(t *testing.T) {
 // green, no concern — only its EMPTY reviews listing (no live approval)
 // separates it from an enqueue.
 func TestMergeRun_IneligibleBehindRunRefusesWithoutRows(t *testing.T) {
+	t.Parallel()
 	f, r, merger := mqMergeFixture(t, false)
 	w := f.mergeRun(r)
 	if w.Code != http.StatusConflict {
@@ -3532,6 +3629,7 @@ func TestMergeRun_IneligibleBehindRunRefusesWithoutRows(t *testing.T) {
 }
 
 func TestMergeRun_UndeterminableEligibilityRefuses(t *testing.T) {
+	t.Parallel()
 	f, r, _ := mqMergeFixture(t, true)
 	f.gh.set(func() { f.gh.reviewsStatus[r.pr] = http.StatusInternalServerError })
 	w := f.mergeRun(r)
@@ -3547,6 +3645,7 @@ func TestMergeRun_UndeterminableEligibilityRefuses(t *testing.T) {
 // merge_queue_entered is appended BEFORE the queue write, so a failed append
 // leaves no entry and no merge_intent_at and answers 503; a retry records.
 func TestMergeRun_AuditAppendFailureLeavesNoEntry(t *testing.T) {
+	t.Parallel()
 	f, r, _ := mqMergeFixture(t, true)
 	f.srv.cfg.AuditRepo = mqFailEnteredAudit{Repository: f.audit}
 	w := f.mergeRun(r)
@@ -3571,6 +3670,7 @@ func TestMergeRun_AuditAppendFailureLeavesNoEntry(t *testing.T) {
 }
 
 func TestMergeRun_QueueUnwiredKeepsTodaysRefusal(t *testing.T) {
+	t.Parallel()
 	f, r, _ := mqMergeFixture(t, true)
 	f.srv.cfg.MergeQueue = nil
 	w := f.mergeRun(r)
@@ -3581,6 +3681,7 @@ func TestMergeRun_QueueUnwiredKeepsTodaysRefusal(t *testing.T) {
 }
 
 func TestMergeRun_EnqueueArmSkipsRedAndUnreadableGates(t *testing.T) {
+	t.Parallel()
 	f, r, _ := mqMergeFixture(t, true)
 	for _, code := range []string{mergeCodeCandidateVerifyFailed, mergeCodeCandidateCheckFailed} {
 		req := withMergeOperator(httptest.NewRequest(http.MethodPost, "/", nil))
@@ -3614,6 +3715,7 @@ func decodeMergeRunResponse(t *testing.T, w *httptest.ResponseRecorder) mergeRun
 // second row while A is parked — two rows, two sequences, RED. Both write
 // paths are covered: a fresh Enqueue and MarkMergeIntent on a held entry.
 func TestMergeRun_ConcurrentMergesRecordOneIntent(t *testing.T) {
+	t.Parallel()
 	for _, held := range []bool{false, true} {
 		t.Run(fmt.Sprintf("held=%v", held), func(t *testing.T) {
 			f, r, _ := mqMergeFixture(t, true)
@@ -3678,6 +3780,7 @@ func TestMergeRun_ConcurrentMergesRecordOneIntent(t *testing.T) {
 // that row with no entry; the retry appends a second row and records the
 // intent, and a repeat merge names the RETRY's row.
 func TestMergeRun_QueueWriteFailureAfterAppend(t *testing.T) {
+	t.Parallel()
 	f, r, _ := mqMergeFixture(t, true)
 	var fail atomic.Bool
 	fail.Store(true)
@@ -3725,6 +3828,7 @@ func TestMergeRun_QueueWriteFailureAfterAppend(t *testing.T) {
 // Counterfactual: taking the newest row regardless of base_ref answers the
 // orphan's sequence, RED.
 func TestMergeRun_RepeatNamesTheIntentRowNotACrossBaseOrphan(t *testing.T) {
+	t.Parallel()
 	f, r, _ := mqMergeFixture(t, true)
 	if w := f.mergeRun(r); w.Code != http.StatusAccepted {
 		t.Fatalf("first merge = %d:\n%s", w.Code, w.Body.String())
@@ -3757,6 +3861,7 @@ func TestMergeRun_RepeatNamesTheIntentRowNotACrossBaseOrphan(t *testing.T) {
 // reads it back after the write answers 503 merge_queue_write_failed, never a
 // 202 built from a missing entry.
 func TestMergeRun_ReadBackMissAnswers503(t *testing.T) {
+	t.Parallel()
 	f, r, _ := mqMergeFixture(t, true)
 	var wrote atomic.Bool
 	f.srv.cfg.MergeQueue = &mcqFaultStore{Store: f.store,
@@ -3782,6 +3887,7 @@ func TestMergeRun_ReadBackMissAnswers503(t *testing.T) {
 // active queue entry (e.g. fan_in) keeps today's refusal and writes nothing.
 // Counterfactual: deleting the skip lets this eligible run enqueue, RED.
 func TestMergeRun_EnqueueArmSkipsUnownedInFlightPass(t *testing.T) {
+	t.Parallel()
 	f, r, _ := mqMergeFixture(t, true)
 	req := withMergeOperator(httptest.NewRequest(http.MethodPost, "/", nil))
 	w := httptest.NewRecorder()
@@ -3803,6 +3909,7 @@ func TestMergeRun_EnqueueArmSkipsUnownedInFlightPass(t *testing.T) {
 // one base, merged against another, is enqueued on the new base; the old
 // entry is dropped base_changed with its settled audit row.
 func TestMergeRun_EnqueueOnNewBaseDropsTheOldEntry(t *testing.T) {
+	t.Parallel()
 	f, r, _ := mqMergeFixture(t, true)
 	if w := f.mergeRun(r); w.Code != http.StatusAccepted {
 		t.Fatalf("first merge = %d:\n%s", w.Code, w.Body.String())
@@ -3847,6 +3954,7 @@ func TestMergeRun_EnqueueOnNewBaseDropsTheOldEntry(t *testing.T) {
 // cannot be taken, or an entry unreadable under it, writes nothing and
 // renders today's merge_base_behind refusal.
 func TestMergeRun_IntentLockFailuresKeepTodaysRefusal(t *testing.T) {
+	t.Parallel()
 	for name, fs := range map[string]func(*mcqFixture) *mcqFaultStore{
 		"lock unavailable": func(f *mcqFixture) *mcqFaultStore {
 			return &mcqFaultStore{Store: f.store, intentLock: func(context.Context, func(context.Context) error) error { return errMCQStore }}
@@ -3902,6 +4010,7 @@ func (a mqFailListAudit) ListForRunByCategory(ctx context.Context, runID uuid.UU
 // row count is still 1). Counterfactual: swallowing the read error answers
 // 202 already_queued with intent_sequence 0, RED.
 func TestMergeRun_AlreadyQueuedAuditReadFailureIs503(t *testing.T) {
+	t.Parallel()
 	f, r, _ := mqMergeFixture(t, true)
 	if w := f.mergeRun(r); w.Code != http.StatusAccepted {
 		t.Fatalf("first merge = %d, want 202:\n%s", w.Code, w.Body.String())
@@ -3928,6 +4037,7 @@ func TestMergeRun_AlreadyQueuedAuditReadFailureIs503(t *testing.T) {
 // Counterfactual: passing r instead of r.WithContext(fctx) records no
 // deadline, RED.
 func TestMergeRun_IntentDecisionRunsOnLockDeadline(t *testing.T) {
+	t.Parallel()
 	f, r, _ := mqMergeFixture(t, true)
 	fs := &mcqFaultStore{Store: f.store}
 	f.srv.cfg.MergeQueue = fs
@@ -3969,6 +4079,7 @@ func TestMergeRun_IntentDecisionRunsOnLockDeadline(t *testing.T) {
 // a lapse like an untaken lock renders today's 409 over or instead of the
 // decision's answer; dropping the lapse-path pump leaves the entry held, RED.
 func TestMergeRun_LapsedIntentLockNeverAnswers202(t *testing.T) {
+	t.Parallel()
 	lapse := func(f *mcqFixture) *mcqFaultStore {
 		return &mcqFaultStore{Store: f.store, intentLock: func(ctx context.Context, fn func(context.Context) error) error {
 			_ = fn(ctx)
@@ -4019,6 +4130,7 @@ func TestMergeRun_LapsedIntentLockNeverAnswers202(t *testing.T) {
 // row's sequence is stamped on the entry (merge_intent_sequence) in the same
 // write that records the intent, and the 202 names it.
 func TestMergeRun_EnqueueRecordsIntentSequenceOnEntry(t *testing.T) {
+	t.Parallel()
 	f, r, _ := mqMergeFixture(t, true)
 	w := f.mergeRun(r)
 	if w.Code != http.StatusAccepted {
@@ -4039,6 +4151,7 @@ func TestMergeRun_EnqueueRecordsIntentSequenceOnEntry(t *testing.T) {
 // TestMergeRun_MarkIntentRecordsIntentSequence: a held entry without intent
 // (the rebase path) gets its intent AND the row's sequence on merge_run.
 func TestMergeRun_MarkIntentRecordsIntentSequence(t *testing.T) {
+	t.Parallel()
 	f, r, _ := mqMergeFixture(t, true)
 	other := f.seed("o", "o0", []byte(mcvUndelegatedSpecYAML))
 	f.behind(other, "o0", "o1")
@@ -4061,6 +4174,7 @@ func TestMergeRun_MarkIntentRecordsIntentSequence(t *testing.T) {
 // entry's STORED intent sequence, not a newer orphan merge_queue_entered row
 // naming the same base. Counterfactual: naming the newest row, RED.
 func TestMergeRun_AlreadyQueuedNamesStoredSequence(t *testing.T) {
+	t.Parallel()
 	f, r, _ := mqMergeFixture(t, true)
 	if w := f.mergeRun(r); w.Code != http.StatusAccepted {
 		t.Fatalf("first merge = %d:\n%s", w.Code, w.Body.String())
@@ -4086,6 +4200,7 @@ func TestMergeRun_AlreadyQueuedNamesStoredSequence(t *testing.T) {
 // 202 says the intent persists until the entry settles and not to re-invoke;
 // without one it keeps slice 1's re-invoke wording.
 func TestMergeRun_202MessageNamesIntentPersistence(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	r := w.seed("p", "m0", []byte(mqeSpecYAML))
 	w.behind(r, "m0", "m1")
@@ -4108,6 +4223,7 @@ func TestMergeRun_202MessageNamesIntentPersistence(t *testing.T) {
 // does not own the merge when the bound GateMerger has no pinned merge (the
 // operational stop): the inline merge dispatches as today.
 func TestMergeRun_OwnershipIgnoredWithoutPinnedSeam(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	merger := &fakeMerger{}
 	w.srv.cfg.GateMerger = merger
@@ -4123,6 +4239,7 @@ func TestMergeRun_OwnershipIgnoredWithoutPinnedSeam(t *testing.T) {
 // check is 503 merge_queue_unreadable with nothing recorded and no dispatch.
 // Counterfactual: treating the error as not-owned dispatches, RED.
 func TestMergeRun_OwnershipReadErrorIs503(t *testing.T) {
+	t.Parallel()
 	w, m := newMQEWorld(t)
 	r := w.verified("e", "h1")
 	fs := &mcqFaultStore{Store: w.store, activeForRun: func(uuid.UUID) (mergequeue.Status, bool, error) {
@@ -4176,6 +4293,7 @@ func TestMergeRun_LockUnavailableIs503NothingRecorded(t *testing.T) {
 // TestBoundMergeLockAcquire: the bound cancels only a wait that has not
 // started; once started, the bound never cancels.
 func TestBoundMergeLockAcquire(t *testing.T) {
+	t.Parallel()
 	ctx, started, stop := boundMergeLockAcquire(context.Background(), time.Hour)
 	if !started() || started() {
 		t.Fatal("started must win exactly once")
@@ -4240,6 +4358,7 @@ func mrDecodeQueued(t *testing.T, rec *httptest.ResponseRecorder) mergeRunRespon
 // yielding (mergeRunApprovalYield returning false) answers today's 409
 // merge_base_behind with no entry, RED.
 func TestMergeRun_ApprovalOnlyFailureEnqueuesYielded(t *testing.T) {
+	t.Parallel()
 	w, r := mrYieldWorld(t)
 	resp := mrDecodeQueued(t, w.mergeRun(r))
 	w.srv.bgMergeQueuePump.Wait()
@@ -4284,6 +4403,7 @@ func TestMergeRun_ApprovalOnlyFailureEnqueuesYielded(t *testing.T) {
 // step dismiss_review (R3 row 2). The forge snapshot agrees (bob holds
 // write), so the immediate re-probe's fold keeps the reason.
 func TestMergeRun_ChangesRequestedEnqueuesVetoed(t *testing.T) {
+	t.Parallel()
 	w, r := mrYieldWorld(t)
 	w.gh.set(func() {
 		w.gh.reviews[r.pr] = `[{"id":1,"user":{"login":"bob"},"state":"CHANGES_REQUESTED","submitted_at":"2026-01-01T00:00:00Z"}]`
@@ -4311,6 +4431,7 @@ func TestMergeRun_ChangesRequestedEnqueuesVetoed(t *testing.T) {
 // ineligibility (dropping mergeRunApprovalYield's default refusal) enqueues
 // an entry, RED.
 func TestMergeRun_MixedIneligibilityRefusesWithNothingWritten(t *testing.T) {
+	t.Parallel()
 	w, r := mrYieldWorld(t)
 	w.raiseConcern(r, "high", "agent")
 	rec := w.mergeRun(r)
@@ -4337,6 +4458,7 @@ func TestMergeRun_MixedIneligibilityRefusesWithNothingWritten(t *testing.T) {
 // merge_queue_entered row yielded (the store's own guard still keeps the
 // marker off the row), RED on the payload.
 func TestMergeRun_ApprovalYieldNeverMarksALiveEntry(t *testing.T) {
+	t.Parallel()
 	w, r := mrYieldWorld(t)
 	ctx := context.Background()
 	res, err := w.store.Enqueue(ctx, mergequeue.EnqueueRequest{RunID: r.id, BaseRef: mcqBase, HeadSHA: "y0"})
@@ -4370,6 +4492,7 @@ func TestMergeRun_ApprovalYieldNeverMarksALiveEntry(t *testing.T) {
 // merge_queue_yield_cleared is recorded. Counterfactual: dropping the arm's
 // deferred re-probe leaves the entry marked with no cleared row, RED.
 func TestMergeRun_ReinvokeOnYieldedEntryReprobes(t *testing.T) {
+	t.Parallel()
 	w, r := mrYieldWorld(t)
 	first := mrDecodeQueued(t, w.mergeRun(r))
 	w.srv.bgMergeQueuePump.Wait()
@@ -4427,6 +4550,7 @@ func (q *mrPreLockBlindQueue) WithMergeIntentLock(ctx context.Context, runID uui
 // marker. Counterfactual: dropping the trigger at the refusal leaves the
 // entry marked with no cleared row, RED.
 func TestMergeRun_InlineOwnedRefusalOnYieldedEntryReprobes(t *testing.T) {
+	t.Parallel()
 	w, _ := newMQEWorld(t)
 	r := w.faeInline("own", faeGateSpecYAML)
 	w.forgeReviews(r, []string{"carol"}, mqmReview(1, "carol", "APPROVED", "h1"))
@@ -4451,6 +4575,7 @@ func TestMergeRun_InlineOwnedRefusalOnYieldedEntryReprobes(t *testing.T) {
 // and any non-approval reason each refuse; the two approval reasons map to
 // their yields, a veto winning beside not_approved.
 func TestMergeRunApprovalYield_Predicate(t *testing.T) {
+	t.Parallel()
 	reasons := func(codes ...string) mergeQueueEligibilityResult {
 		var r mergeQueueEligibilityResult
 		for _, c := range codes {
@@ -4492,6 +4617,7 @@ func TestMergeRunApprovalYield_Predicate(t *testing.T) {
 // TestMergeRunYieldNextStepText_ClosedVocabulary: every next step renders
 // its own closed text and an unknown one renders none.
 func TestMergeRunYieldNextStepText_ClosedVocabulary(t *testing.T) {
+	t.Parallel()
 	for _, next := range []string{forgeApprovalNextApprovePR, forgeApprovalNextDismissReview, forgeApprovalNextRetryAfter,
 		forgeApprovalNextConfigureIdentityProvider, mergeQueueYieldNextRetriggerCI, mergeQueueYieldNextNone} {
 		if got := mergeRunYieldNextStepText("", next); !strings.HasPrefix(got, next+" (") {
@@ -4512,6 +4638,7 @@ func TestMergeRunYieldNextStepText_ClosedVocabulary(t *testing.T) {
 // reads none, RED; the reason-aware retry_after switch removed → the
 // merge-gate reasons read the forge-read text, RED.
 func TestMergeRunYieldNextStepText_ReasonAware(t *testing.T) {
+	t.Parallel()
 	const forgeRead = "the forge review read could not decide"
 	for reason, next := range MergeQueueYieldVocabulary() {
 		got := mergeRunYieldNextStepText(reason, next)
@@ -4541,6 +4668,7 @@ func TestMergeRunYieldNextStepText_ReasonAware(t *testing.T) {
 // qualify; nothing merges. Counterfactual: the merge-gate branch of the
 // message removed → it reads "the forge approval does not qualify yet", RED.
 func TestMergeRun_AlreadyQueuedMergeGateYieldMessage(t *testing.T) {
+	t.Parallel()
 	f, r, merger := mqMergeFixture(t, true)
 	other := f.seed("o", "o0", []byte(mcvUndelegatedSpecYAML))
 	f.behind(other, "o0", "o1")
@@ -4586,6 +4714,7 @@ func TestMergeRun_AlreadyQueuedMergeGateYieldMessage(t *testing.T) {
 // checks_red beside its approval reasons → the head-pinned red rows answer
 // 202 yielded with an entry, RED.
 func TestMergeRun_EntrySiteStillRefusesRedAndZeroRuns(t *testing.T) {
+	t.Parallel()
 	worlds := map[string]func(t *testing.T) (*mcqFixture, *mcqRun, string){
 		"unpinned": func(t *testing.T) (*mcqFixture, *mcqRun, string) {
 			f, r, _ := mqMergeFixture(t, true)
@@ -4640,6 +4769,7 @@ func TestMergeRun_EntrySiteStillRefusesRedAndZeroRuns(t *testing.T) {
 // Counterfactual: dropping the fresh-yield re-probe leaves the entry marked
 // with no cleared row, RED.
 func TestMergeRun_FreshYieldReprobesAtOnce(t *testing.T) {
+	t.Parallel()
 	w, r := mrYieldWorld(t)
 	w.forgeReviews(r, []string{"alice"}, mqmReview(1, "alice", "APPROVED", "y0"))
 	resp := mrDecodeQueued(t, w.mergeRun(r))
