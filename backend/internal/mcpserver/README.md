@@ -52,12 +52,15 @@ consumes only the first two):
   `initialize` handshake, the public alias of the package-private
   `onboardingInstructions`.
 
-## Exported surface: why 392 identifiers, not 3
+## Exported surface: why 393 identifiers, not 3
 
-The package presents **392** exported top-level identifiers, but only the three
+The package presents **393** exported top-level identifiers, but only the three
 above are intended entry points, plus the five `host-dispatch` entry points
 (see "Host dispatcher" below), `ValidateHostCapacityEnv`, the fishhawk-mcp
-startup refusal of an invalid `FISHHAWK_HOST_CAPACITY` (#4241), and
+startup refusal of an invalid `FISHHAWK_HOST_CAPACITY` (#4241),
+`ResolveAcceptanceProvisioner`, the provisioning source/registered accessor the
+fishhawk-mcp-shim cross-boundary test resolves a child's sourced environment
+through (#5885; it carries no command text), and
 `ProcessHostLabel`, which fishhawkd's interim dispatch hold reads (#5619). The other 382 are the tool I/O
 request/response structs. The MCP SDK's jsonschema reflection requires each
 tool's input/output type — and its exported fields — to build the tool's
