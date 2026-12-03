@@ -88,6 +88,7 @@ func catchingStoredConcern(t *testing.T, name string) CatchRateTrialConcern {
 // trial, per case and per arm — with the stored near-miss tags and the
 // uncapped concerns_total reproduced, in arm-table order.
 func TestRescoreCatchRateTrials_IdempotentOnCurrentRule(t *testing.T) {
+	t.Parallel()
 	path, rec, _ := recordCyclingSidecar(t)
 	stored := readCatchTrials(t, path)
 	r := rescoreOf(t, path)
@@ -154,6 +155,7 @@ func TestRescoreCatchRateTrials_IdempotentOnCurrentRule(t *testing.T) {
 // recorded outcome is "missed", so a re-score that carried it would report
 // gained 0.
 func TestRescoreCatchRateTrials_GainsAMissUnderTheCurrentRule(t *testing.T) {
+	t.Parallel()
 	path, _, _ := recordCyclingSidecar(t)
 	tr := readCatchTrials(t, path)
 	name := sortedTrialCaseNames(tr.Arms[ArmWithoutConventions].PerCase)[0]
@@ -186,6 +188,7 @@ func TestRescoreCatchRateTrials_GainsAMissUnderTheCurrentRule(t *testing.T) {
 // as a catch manufactured by the redaction (#4314 review: the bare "redact"
 // probe did exactly that).
 func TestRescoreCatchRateTrials_RedactionMarkerNeverCatches(t *testing.T) {
+	t.Parallel()
 	const name = "secret-signed-url-in-debug-retry-log"
 	secCases, _ := loadCommittedSecurity(t)
 	var sc SecurityCatchCase
@@ -245,6 +248,7 @@ func TestRescoreCatchRateTrials_RedactionMarkerNeverCatches(t *testing.T) {
 // TestRescoreCatchRateTrials_LosesACatchTheRuleNoLongerHolds: a stored CAUGHT
 // trial whose concern now matches neither half re-scores as missed.
 func TestRescoreCatchRateTrials_LosesACatchTheRuleNoLongerHolds(t *testing.T) {
+	t.Parallel()
 	path, _, _ := recordCyclingSidecar(t)
 	tr := readCatchTrials(t, path)
 	name := sortedTrialCaseNames(tr.Arms[ArmWithConventions].PerCase)[0]
@@ -266,6 +270,7 @@ func TestRescoreCatchRateTrials_LosesACatchTheRuleNoLongerHolds(t *testing.T) {
 // trial's response_excerpt is never re-parsed, even when it holds a verdict
 // whose concern would catch.
 func TestRescoreCatchRateTrials_UndecodableStaysUndecodable(t *testing.T) {
+	t.Parallel()
 	path, _, _ := recordCyclingSidecar(t)
 	tr := readCatchTrials(t, path)
 	name := sortedTrialCaseNames(tr.Arms[ArmWithoutConventions].PerCase)[0]
@@ -292,6 +297,7 @@ func TestRescoreCatchRateTrials_UndecodableStaysUndecodable(t *testing.T) {
 // stored record is incomplete — concerns past the cap, or a note or category
 // cut at note_max_runes — is counted; a complete miss and a catch are not.
 func TestRescoreCatchRateTrials_CountsLowerBoundTrials(t *testing.T) {
+	t.Parallel()
 	path, _, _ := recordCyclingSidecar(t)
 	base := readCatchTrials(t, path)
 	name := sortedTrialCaseNames(base.Arms[ArmWithoutConventions].PerCase)[0]
@@ -350,6 +356,7 @@ func TestRescoreCatchRateTrials_CountsLowerBoundTrials(t *testing.T) {
 // toward the attribution-only rate when SOME stored concern names the planted
 // criterion, whatever its probe; an undecodable trial never does.
 func TestRescoreCatchRateTrials_AttributionOnlyRate(t *testing.T) {
+	t.Parallel()
 	path, _, _ := recordCyclingSidecar(t)
 	tr := readCatchTrials(t, path)
 	name := sortedTrialCaseNames(tr.Arms[ArmWithoutConventions].PerCase)[0]
@@ -382,6 +389,7 @@ func TestRescoreCatchRateTrials_AttributionOnlyRate(t *testing.T) {
 // case absent from the current corpus and a corpus case absent from the
 // sidecar are reported, never fatal.
 func TestRescoreCatchRateTrials_ReportsUnscoredAndUnrecordedCases(t *testing.T) {
+	t.Parallel()
 	const unknown = "seed-synthetic-not-in-the-corpus"
 	t.Run("one case renamed", func(t *testing.T) {
 		path, _, _ := recordCyclingSidecar(t)
@@ -468,6 +476,7 @@ func cleanPersonaCaseName(t *testing.T) string {
 // TestRescoreCatchRateTrials_FailClosed: one row per fail-closed mode, each
 // on an otherwise valid recorded sidecar.
 func TestRescoreCatchRateTrials_FailClosed(t *testing.T) {
+	t.Parallel()
 	path, _, raw := recordCyclingSidecar(t)
 	dir := t.TempDir()
 	write := func(name string, b []byte) string {
@@ -529,6 +538,7 @@ func TestRescoreCatchRateTrials_FailClosed(t *testing.T) {
 		{"corpus unavailable", CatchRateTrialsPath(path), catchInputs(filepath.Join(dir, "no-corpus"), committedCatchConventions), "corpus unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			r, err := RescoreCatchRateTrials(tc.trials, tc.in)
 			if err == nil {
 				t.Fatalf("re-scored %+v, want an error naming %q", r.Arms, tc.want)
@@ -548,6 +558,7 @@ func TestRescoreCatchRateTrials_FailClosed(t *testing.T) {
 // (not the current constants), reports the attribution-only rate and the
 // unbounded arm delta, and names every case.
 func TestRescoreCatchRateTrials_RenderStatesLowerBound(t *testing.T) {
+	t.Parallel()
 	path, rec, _ := recordCyclingSidecar(t)
 	tr := readCatchTrials(t, path)
 	tr.NoteMaxRunes, tr.MaxConcernsPerTrial = 777, 9
@@ -579,6 +590,7 @@ func TestRescoreCatchRateTrials_RenderStatesLowerBound(t *testing.T) {
 // rate is within 0.03 of its attribution-only rate is flagged at ceiling
 // (#4361); the margin is inclusive and exact.
 func TestRescoreCatchRateTrials_RenderFlagsTheCeiling(t *testing.T) {
+	t.Parallel()
 	out := rescoreOf(t, freshCatchEvidence(t)).Render()
 	// Once per arm with catch trials: security_portability runs clean cases
 	// only, so it has no catch rate to be at ceiling.
@@ -607,6 +619,7 @@ func TestRescoreCatchRateTrials_RenderFlagsTheCeiling(t *testing.T) {
 // recorded tallies equal the committed record's. It asserts no rate, so it
 // stays true across a re-recording.
 func TestRescoreCatchRateTrials_CommittedSidecar(t *testing.T) {
+	t.Parallel()
 	r, err := RescoreCatchRateTrials(CatchRateTrialsPath(committedCatchEvidence), committedCatchInputs())
 	if err != nil {
 		t.Fatalf("the committed sidecar does not re-score: %v", err)
