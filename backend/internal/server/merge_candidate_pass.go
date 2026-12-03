@@ -130,8 +130,9 @@ func headOfLineWireParseInclude(values []string) (pass bool, bad string) {
 
 // mergeCandidatePassFor resolves the list include's pass: the run's
 // implement stage in pending or awaiting_host_dispatch with a LIVE
-// (unconsumed) stage_merge_candidate_verify_triggered row, the predicate
-// isMergeCandidateVerifyPass uses. nil with none; a read error is returned.
+// (unconsumed) DEPTH-1 stage_merge_candidate_verify_triggered row, the
+// predicate isMergeCandidateVerifyPass uses; a live train trigger (ADR-150 D3)
+// is no depth-1 pass (#5648). nil with none; a read error is returned.
 func (s *Server) mergeCandidatePassFor(ctx context.Context, runID uuid.UUID) (*runMergeCandidatePassPayload, error) {
 	if s.cfg.AuditRepo == nil {
 		return nil, nil
@@ -149,7 +150,9 @@ func (s *Server) mergeCandidatePassFor(ctx context.Context, runID uuid.UUID) (*r
 		if err != nil {
 			return nil, err
 		}
-		if live == nil {
+		if live == nil || live.payload.isTrain() {
+			// A train candidate pass (ADR-150 D3) is not the run's depth-1
+			// pass: no block (#5648).
 			continue
 		}
 		out := &runMergeCandidatePassPayload{StageID: st.ID.String(), TriggerSequence: live.sequence}
@@ -228,7 +231,8 @@ func (s *Server) headOfLineWirePhaseFor(ctx context.Context, rawRunID, state, re
 }
 
 // headOfLineWirePassStage is the run's newest implement stage, the stage the
-// watch composer's passStage picks.
+// watch composer's passStage picks; nil when that stage runs a train candidate
+// pass (stageRunsTrainPass, #5648).
 func (s *Server) headOfLineWirePassStage(ctx context.Context, rawRunID string) (*run.Stage, error) {
 	if s.cfg.RunRepo == nil {
 		return nil, errMergeQueueRunRepoUnwired
@@ -247,7 +251,42 @@ func (s *Server) headOfLineWirePassStage(ctx context.Context, rawRunID string) (
 			pass = st
 		}
 	}
+	train, err := s.stageRunsTrainPass(ctx, id, pass)
+	if err != nil {
+		return nil, err
+	}
+	if train {
+		return nil, nil
+	}
 	return pass, nil
+}
+
+// stageRunsTrainPass reports whether stage is an implement stage in a pass
+// state (pending, awaiting_host_dispatch, dispatched or running) whose LIVE
+// merge-candidate trigger is a TRAIN candidate pass (ADR-150 D3). Both
+// queue-phase projections (headOfLineWirePassStage and the watch composer's
+// passStage) read such a stage as NO depth-1 pass stage, so a LIVE verifying
+// entry's phase is omitted (run_stages/not_derived), never verifying (#5648).
+// A nil stage, another state or an unwired audit repository is false; a
+// malformed newest trigger is false (it is no train pass, R6); every other
+// read error is returned.
+func (s *Server) stageRunsTrainPass(ctx context.Context, runID uuid.UUID, stage *run.Stage) (bool, error) {
+	if stage == nil || s.cfg.AuditRepo == nil {
+		return false, nil
+	}
+	switch stage.State {
+	case run.StageStatePending, run.StageStateAwaitingHostDispatch, run.StageStateDispatched, run.StageStateRunning:
+	default:
+		return false, nil
+	}
+	live, err := s.liveMergeCandidateTrigger(ctx, runID, stage.ID)
+	if err != nil {
+		if errors.Is(err, errMergeCandidateTriggerPayload) {
+			return false, nil
+		}
+		return false, err
+	}
+	return live != nil && live.payload.isTrain(), nil
 }
 
 // headOfLineWireSlot reads the pass stage's slot row; an unwired store is an

@@ -47,9 +47,11 @@ var mergeCandidateRerunHeadWritingCategories = []string{
 // head and is the authority. In order it answers nil when:
 //
 //   - the run is terminal, or no audit/run repository is wired;
-//   - the run's newest merge_candidate_verified row is not failed (a passed,
-//     not_executed or operator-void row);
-//   - a stage_merge_candidate_verify_triggered row, or a head-writing row
+//   - the run's newest DEPTH-1 merge_candidate_verified row is not failed (a
+//     passed, not_executed or operator-void row); train rows (candidate_id
+//     set, ADR-150 D3) are excluded before the newest is chosen (#5648 S4);
+//   - a depth-1 stage_merge_candidate_verify_triggered row (a train trigger
+//     is skipped, R9), or a head-writing row
 //     (fixup_pushed, conflict_resolution_pushed, child_pushed,
 //     operator_commit_vouched, a PERFORMED branch_rebased), follows it;
 //   - the run has no implement stage.
@@ -68,9 +70,21 @@ func (s *Server) mergeCandidateRerunSignalFor(ctx context.Context, runRow *run.R
 	if runRow == nil || s.cfg.AuditRepo == nil || s.cfg.RunRepo == nil || runRow.State.IsTerminal() {
 		return nil, nil
 	}
-	verdicts, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runRow.ID, CategoryMergeCandidateVerified)
+	all, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runRow.ID, CategoryMergeCandidateVerified)
 	if err != nil {
 		return nil, err
+	}
+	// S4 (ADR-150 D3, #5648): train rows are filtered out BEFORE the newest
+	// verdict is selected, so the signal is computed from the newest DEPTH-1
+	// verdict only; a newer train row neither hides the run head's red nor
+	// advertises a candidate commit.
+	verdicts := make([]*audit.Entry, 0, len(all))
+	for _, e := range all {
+		var p mergeCandidateVerifiedPayload
+		if json.Unmarshal(e.Payload, &p) == nil && mergeCandidateTrainRow(p) {
+			continue
+		}
+		verdicts = append(verdicts, e)
 	}
 	failed := newestEntry(verdicts)
 	if failed == nil {
@@ -87,6 +101,12 @@ func (s *Server) mergeCandidateRerunSignalFor(ctx context.Context, runRow *run.R
 	var consumed *mergeCandidateVerifyTrigger
 	for _, e := range triggers {
 		if e.Sequence > failed.Sequence {
+			// R9: a later TRAIN trigger is a candidate pass, not a re-run of
+			// the run head, so it never withdraws the depth-1 signal.
+			var t mergeCandidateVerifyTrigger
+			if json.Unmarshal(e.Payload, &t) == nil && t.isTrain() {
+				continue
+			}
 			return nil, nil
 		}
 		if e.Sequence == verdict.TriggerSequence {

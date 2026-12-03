@@ -625,7 +625,9 @@ func (s *Server) gateViewMergeCandidateVerdictFor(ctx context.Context, runRow *r
 	passResult := map[string]string{}
 	for _, e := range verified {
 		var p mergeCandidateVerifiedPayload
-		if json.Unmarshal(e.Payload, &p) == nil && p.HeadSHA != "" {
+		// A train row (ADR-150 D3) names a candidate commit, never a
+		// transferred-to run head: excluded (#5648).
+		if json.Unmarshal(e.Payload, &p) == nil && p.HeadSHA != "" && !mergeCandidateTrainRow(p) {
 			passResult[p.HeadSHA] = p.Result
 		}
 	}
