@@ -19,6 +19,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
@@ -643,5 +644,79 @@ func TestUntilMerged_TargetReadFailureIsUnknown(t *testing.T) {
 	hold, err := f.s.resolveRunDispatchHold(context.Background(), held)
 	if err != nil || hold == nil || hold.UntilMerged[0].State != untilMergedStateUnknown || hold.UntilMergedSatisfied {
 		t.Fatalf("hold = %+v (%v); want held with the target unknown", hold, err)
+	}
+}
+
+// holdSeedDoubleSupersedeLostFirst seeds, BY CONSTRUCTION, the chain a crash
+// leaves under two concurrent supersedes (#5714 fbae072f): S1 a watch set; S2
+// an operator supersede of S1 whose release of S1 never committed (request A
+// crashed after its first append); S3 an operator supersede of S2 (request B,
+// which read S2 as the active episode) with S2's {release superseded}
+// committed. Only S1's release is missing; the latest set's predecessor (S2)
+// has its release.
+func holdSeedDoubleSupersedeLostFirst(t *testing.T, f *holdNoticeFixture, runID uuid.UUID) (s1, s2, s3 *audit.Entry) {
+	t.Helper()
+	at := f.clock().Add(-10 * time.Minute)
+	s1 = f.aud.seed(t, runID, CategoryRunDispatchHoldSet, at, "watch/o/r", holdNoticeWatchSet("watch", "campaign:c", 600, nil))
+	supersede := func(of *audit.Entry) *audit.Entry {
+		return f.aud.seed(t, runID, CategoryRunDispatchHoldSet, at, "github:op", map[string]any{
+			"action": "set", "reason": "operator", "actor": "github:op", "supersedes_watch_set_sequence": of.Sequence,
+			"setter": dispatchHoldSetter{Kind: dispatchHoldSetterOperator, Subject: "github:op"}})
+	}
+	s2 = supersede(s1)
+	s3 = supersede(s2)
+	rel := holdNoticeClear(s2.Sequence, dispatchHoldReasonSuperseded, runDispatchHoldSystemActor, dispatchHoldReleaseSuperseded)
+	rel["superseded_by_set_sequence"] = s3.Sequence
+	f.aud.seed(t, runID, CategoryRunDispatchHoldCleared, at, runDispatchHoldSystemActor, rel)
+	return s1, s2, s3
+}
+
+// fbae072f: two successive supersedes where the FIRST lost its release append.
+// The repair walks every superseding set, not only the latest: the sweep's
+// shared evaluator appends S1's {release superseded, superseded_by S2} and
+// delivers its notice, and further sweeps and write-capable evaluations add
+// neither a second release nor a second notice.
+func TestUntilMerged_RepairReleasesEarlierSupersededEpisodeOnce(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	r := f.newRun()
+	s1, s2, _ := holdSeedDoubleSupersedeLostFirst(t, f, r.ID)
+	ctx := context.Background()
+	st := newHoldSweepState()
+	f.s.sweepWatchHolds(ctx, st)
+	f.s.waitHoldNotices()
+	f.advance(time.Minute)
+	f.s.sweepWatchHolds(ctx, st)
+	for i := 0; i < 2; i++ {
+		if _, err := f.s.evaluateOwnUntilMerged(ctx, r.ID, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.s.sweepWatchHolds(ctx, st)
+	f.s.waitHoldNotices()
+	var releases []*audit.Entry
+	for _, c := range f.aud.rows(r.ID, CategoryRunDispatchHoldCleared) {
+		var p runDispatchHoldAuditPayload
+		if decodeHoldPayload(c, &p) && p.ClearsSetSequence == s1.Sequence {
+			releases = append(releases, c)
+		}
+	}
+	if len(releases) != 1 {
+		t.Fatalf("releases of S1 (%d) = %d; want exactly one repaired release", s1.Sequence, len(releases))
+	}
+	if cf, _ := decodeHoldClearFields(releases[0]); cf.Release != dispatchHoldReleaseSuperseded || cf.SupersededBySetSequence != s2.Sequence {
+		t.Errorf("S1 release = %+v; want {release superseded, superseded_by_set_sequence %d}", cf, s2.Sequence)
+	}
+	act := releases[0].Sequence
+	if p := holdSweepActPhases(f, r.ID, act); p["sent/"+holdNoticeRecipientOperator] != 1 || p["claimed/"+holdNoticeRecipientOperator] != 1 {
+		t.Errorf("S1 release notice rows = %v; want one claim and one sent", p)
+	}
+	sends := 0
+	for _, m := range f.sender.all() {
+		if len(m.msg.Evidence) > 0 && m.msg.Evidence[0].Ref == fmt.Sprint(act) {
+			sends++
+		}
+	}
+	if sends != 1 {
+		t.Errorf("crew sends for the S1 release = %d, want exactly 1", sends)
 	}
 }
