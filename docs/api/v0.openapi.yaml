@@ -4840,7 +4840,7 @@ components:
         wait_paged_at: { type: string, format: date-time, description: When the wait bound recorded merge_window_wait_overdue (once); omitted until then. }
         wait_bound_seconds: { type: integer, format: int64 }
         open_bound_seconds: { type: integer, format: int64 }
-        last_forge_error: { type: string, description: The last failed read of the named pull request, sanitised (credentials redacted, first line only, bounded); omitted after a good read. }
+        last_forge_error: { type: string, description: "The last failed read of the named pull request, sanitised (credentials redacted, first line only, bounded); omitted after a good read." }
         last_forge_error_at: { type: string, format: date-time }
         closed_at: { type: string, format: date-time }
         close_reason: { type: string, enum: [pr_merged, pr_closed, released, open_bound_expired] }
@@ -4856,7 +4856,7 @@ components:
         pr_number: { type: integer, format: int64, minimum: 1 }
         wait_bound_seconds: { type: integer, minimum: 60, maximum: 86400, description: 'Overrides `--merge-window-wait-bound` (default 30m).' }
         open_bound_seconds: { type: integer, minimum: 60, maximum: 86400, description: 'Overrides `--merge-window-open-bound` (default 15m).' }
-        reason: { type: string, maxLength: 256, description: Operator text, one line with no control characters, stored as audit data only. }
+        reason: { type: string, maxLength: 256, description: "Operator text, one line with no control characters, stored as audit data only." }
 
     MergeWindowOpenResponse:
       allOf:
@@ -4873,7 +4873,7 @@ components:
       type: object
       additionalProperties: false
       properties:
-        reason: { type: string, maxLength: 256, description: Operator text, one line with no control characters, stored as audit data only. }
+        reason: { type: string, maxLength: 256, description: "Operator text, one line with no control characters, stored as audit data only." }
 
     MergeWindowReleaseResponse:
       type: object
