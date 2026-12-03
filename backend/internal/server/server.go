@@ -1097,6 +1097,19 @@ type Config struct {
 	// merge_queue_merge.go (mergeOnPassEnforceGateWait).
 	MergeQueueGateWait time.Duration
 
+	// MergeWindowWaitBound and MergeWindowOpenBound are ADR-156's operator
+	// merge-window bounds (#5753, X4): a waiting window past its wait bound
+	// records merge_window_wait_overdue once and keeps waiting; an in-effect
+	// window past its open bound closes open_bound_expired. Both are measured
+	// from stored timestamps on the database clock, every pump tick and at
+	// boot, before any forge read (X7). The zero value is
+	// DefaultMergeWindowWaitBound / DefaultMergeWindowOpenBound; an open
+	// request's per-request override wins over both. fishhawkd sets them from
+	// --merge-window-wait-bound / --merge-window-open-bound. See
+	// merge_window.go.
+	MergeWindowWaitBound time.Duration
+	MergeWindowOpenBound time.Duration
+
 	// MergeCandidateTransfer is the ADR-096 verdict-transfer switch (E87.2 /
 	// #4293): off | shadow | enforce plus the classifier. The ZERO VALUE is
 	// off, so an in-process server is unchanged; fishhawkd defaults shadow
@@ -1283,6 +1296,31 @@ type Config struct {
 	OAuthASRequireLoopback bool
 }
 
+// DefaultMergeWindowWaitBound and DefaultMergeWindowOpenBound are ADR-156's
+// built-in merge-window bounds when Config.MergeWindowWaitBound /
+// Config.MergeWindowOpenBound are zero (#5753, X4).
+const (
+	DefaultMergeWindowWaitBound = 30 * time.Minute
+	DefaultMergeWindowOpenBound = 15 * time.Minute
+)
+
+// mergeWindowWaitBound and mergeWindowOpenBound resolve the configured
+// default bounds: the Config value when positive, else the built-in default.
+// An open request's per-request override is applied on top by its handler.
+func (s *Server) mergeWindowWaitBound() time.Duration {
+	if s.cfg.MergeWindowWaitBound > 0 {
+		return s.cfg.MergeWindowWaitBound
+	}
+	return DefaultMergeWindowWaitBound
+}
+
+func (s *Server) mergeWindowOpenBound() time.Duration {
+	if s.cfg.MergeWindowOpenBound > 0 {
+		return s.cfg.MergeWindowOpenBound
+	}
+	return DefaultMergeWindowOpenBound
+}
+
 // Server wraps an http.Server with the routes and middleware stack
 // that make up fishhawkd's API surface.
 type Server struct {
@@ -1448,6 +1486,14 @@ type Server struct {
 	// the loop claimed before SIGTERM finishes inside the drain window rather
 	// than being cut at process exit.
 	bgMergeQueuePump sync.WaitGroup
+	// mergeWindows is the ADR-156 operator merge-window capability New()
+	// resolves once (resolveMergeWindowCapability, X8b); nil for a queue
+	// store that keeps no windows. mergeWindowWiringErr is the boot refusal
+	// for a store that keeps windows without an in-transaction audit append
+	// on its pool (approval condition C3): Start() returns it and every
+	// window guard fails closed.
+	mergeWindows         *mergeWindowCapability
+	mergeWindowWiringErr error
 	// yieldProbeSpawnMu guards yieldProbeSpawnClosed, which Shutdown sets
 	// before it drains bgMergeQueuePump: spawnMergeQueueYieldProbe adds to
 	// the group only under the lock and only while it is unset, so a check_run
@@ -1692,6 +1738,11 @@ func New(cfg Config) *Server {
 		mergeQueueBootAt: cfg.MergeQueueBootAt, mergeInFlight: newMergeInFlightRegistry(),
 		mergeQueueGateHolds: newMergeQueueGateHoldRegistry()}
 	s.watchCaptainRead = newWatchCaptainReader(cfg.CaptainStore)
+	s.mergeWindows, s.mergeWindowWiringErr = resolveMergeWindowCapability(cfg)
+	if s.mergeWindowWiringErr != nil {
+		cfg.Logger.Error("fishhawkd refuses to start: operator merge-window wiring is invalid",
+			slog.String("error", s.mergeWindowWiringErr.Error()))
+	}
 	s.logMergeCandidateTransferStartup()
 	if s.nowFunc == nil {
 		s.nowFunc = time.Now
@@ -1882,6 +1933,12 @@ func (s *Server) listenAddr() string {
 // failure is serving the whole bare-bearer tool surface off-host, so a
 // contradiction fails closed on the entire listener rather than being served.
 func (s *Server) Start() error {
+	// ADR-156 approval condition C3: a merge-queue store that keeps operator
+	// merge windows without an in-transaction audit append on its pool is a
+	// boot refusal, never a degraded mode.
+	if s.mergeWindowWiringErr != nil {
+		return s.mergeWindowWiringErr
+	}
 	addr := s.listenAddr()
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {

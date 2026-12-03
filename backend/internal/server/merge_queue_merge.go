@@ -622,6 +622,14 @@ const (
 	// yields the line (ADR-112 R3): a stop never pins a head of line past its
 	// wait.
 	mergeOnPassReasonRepositoryAllStop = "repository_all_stop"
+	// mergeOnPassReasonMergeWindowInEffect (ADR-156 D2, #5753): an operator
+	// merge window is IN EFFECT on the entry's base, so the queue holds the
+	// base for the named outside merge. Not transient: no approval-wait
+	// ExpiryYield, no merge-gate wait spent, nothing written.
+	mergeOnPassReasonMergeWindowInEffect = "merge_window_in_effect"
+	// mergeOnPassReasonMergeWindowUnreadable (ADR-156 X6): the base's window
+	// could not be read, so merge-on-pass holds fail closed. Not transient.
+	mergeOnPassReasonMergeWindowUnreadable = "merge_window_unreadable"
 
 	mergeCandidateQueueReasonPRMerged          = "pr_merged"
 	mergeCandidateQueueReasonMergedByQueue     = "merged_by_queue"
@@ -695,9 +703,40 @@ func (s *Server) mergeOnPassReadPR(ctx context.Context, t mergeOnPassTarget) (*f
 	return s.cfg.GitHub.GetPullRequest(cctx, t.scope, t.repo, t.number)
 }
 
+// mergeOnPassBeforeLock is a test-only seam (nil in production): it runs
+// between merge-on-pass's top window hold and the merge-intent lock, so the
+// in-lock window re-check's counterfactual can be isolated (ADR-156 X6).
+var mergeOnPassBeforeLock func(ctx context.Context)
+
+// mergeOnPassWindowHold answers the ADR-156 D2 hold for base when a window
+// is in effect there (merge_window_in_effect) or its read failed
+// (merge_window_unreadable, fail closed), else ok=false. Both reasons are
+// non-transient, so the hold carries no ExpiryYield.
+func (s *Server) mergeOnPassWindowHold(ctx context.Context, base mergequeue.Base) (reason, detail string, ok bool) {
+	win, err := s.mergeWindowInEffectFor(ctx, base)
+	if err != nil {
+		return mergeOnPassReasonMergeWindowUnreadable,
+			"the base's operator merge window could not be read, so the queue does not merge (fail closed): " + err.Error(), true
+	}
+	if win != nil {
+		return mergeOnPassReasonMergeWindowInEffect, fmt.Sprintf(
+			"operator merge window %s is in effect on %s %s for pull request #%d; the queue merges nothing until it closes",
+			win.ID, win.Repo, win.BaseRef, win.PRNumber), true
+	}
+	return "", "", false
+}
+
 // mergeQueueMergeOnPass decides one merge-on-pass for req.Entry (see the file
 // comment). It never retries a forge refusal in a loop: a refusal ejects, a
 // moved base or head re-advances, and every uncertainty holds.
+//
+// ADR-156 X6 (#5753): an operator merge window in effect on the base holds
+// at the TOP, right after the in-memory entry preconditions and before the
+// merger, the PR read, the verify state, the step-4 eligibility and its
+// merge-gate await: no gate wait is spent, nothing yields, and no
+// authorization, verdict, merging phase or in-flight mark is written. The
+// in-lock re-check after step 1 narrows the race with a window taking effect
+// meanwhile; the step-3 claim refusal stays the backstop.
 func (s *Server) mergeQueueMergeOnPass(ctx context.Context, req mergeOnPassRequest) mergeOnPassOutcome {
 	e := req.Entry
 	held := func(reason, detail string) mergeOnPassOutcome {
@@ -723,6 +762,9 @@ func (s *Server) mergeQueueMergeOnPass(ctx context.Context, req mergeOnPassReque
 	}
 	if e.Phase != mergequeue.PhasePassed {
 		return held(mergeOnPassReasonNotPassed, "the entry is in phase "+string(e.Phase)+", not passed")
+	}
+	if reason, detail, hold := s.mergeOnPassWindowHold(ctx, e.Base()); hold { // ADR-156 D2 in-effect merge-on-pass hold
+		return held(reason, detail)
 	}
 	merger := s.headPinnedMerger()
 	if merger == nil {
@@ -848,6 +890,9 @@ func (s *Server) mergeQueueMergeOnPass(ctx context.Context, req mergeOnPassReque
 	// pre-lock approval read exists.
 	s.republishAuditCheckBeforeMergeAtHead(ctx, e.RunID, head)
 
+	if mergeOnPassBeforeLock != nil {
+		mergeOnPassBeforeLock(ctx)
+	}
 	var out mergeOnPassOutcome
 	ran := false
 	lockErr := s.withRunMergeLock(ctx, e.RunID, func(lctx context.Context) error {
@@ -1002,6 +1047,12 @@ func (s *Server) mergeOnPassLocked(ctx context.Context, req mergeOnPassRequest, 
 	if !found || cur.Entry.ID != e.ID || cur.Entry.State != mergequeue.StateLive || !inLockPhaseOK ||
 		cur.Entry.MergeIntentAt == nil || cur.Entry.AnchoredHeadSHA != head {
 		return held(mergeOnPassReasonEntryChanged, "the queue entry changed before the merge could be decided")
+	}
+	// ADR-156 X6: a window that took effect after the top hold read it holds
+	// here, before the authorization, the verdict, SetPhase(merging) and the
+	// in-flight mark.
+	if reason, detail, hold := s.mergeOnPassWindowHold(ctx, e.Base()); hold { // ADR-156 D2 in-lock merge-on-pass re-check
+		return held(reason, detail)
 	}
 
 	// 2. The PR, re-read under the lock.

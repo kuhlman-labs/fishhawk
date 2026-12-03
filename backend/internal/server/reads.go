@@ -984,6 +984,19 @@ func withholdDelegationShadow(entries []*audit.Entry, requestedCategory string) 
 // TestListGlobalAudit_RunBoundWithholdsAllStopRows. Anonymous callers are
 // withheld the same two categories by withholdAllStopFromAnonymous.
 //
+// The four `merge_window_*` entries (merge_window_opened,
+// merge_window_in_effect, merge_window_wait_overdue, merge_window_closed;
+// #5753, ADR-156) are withheld because each run-less global-chain row names
+// the operator who opened (or released) a merge window and the run-less pull
+// request it names, and the global feed is the only read that reaches them,
+// where a run-bound bearer has a nil repository filter. This entry is INTERIM
+// under ADR-106 (it MUST migrate into the per-category registry flag with
+// escape_recorded, owned by E89 #4537; X8d) and is guarded by
+// TestMergeWindowAudit_WithheldFromRunBound. A rollback of #5753 KEEPS these
+// four entries and their audit/categories.go registrations: rows written
+// while it was live name operators and pull requests and outlive the revert.
+// A revert that drops them must re-add them by hand.
+//
 // A watch seat identity (`watch/<repository>`, E116.2 / #5711) is withheld
 // the same set: the seat is repository-bound and these rows name other runs.
 // The three watch_* categories are withheld because they name the seat's
@@ -1000,6 +1013,8 @@ func withholdScopeOverlapFromRunBound(entries []*audit.Entry, subject string) []
 		if e != nil && (e.Category == planScopeOverlapCategory || e.Category == CategoryMergeOverlapOverridden || e.Category == CategoryEscapeRecorded ||
 			e.Category == CategoryScopeAmendmentRefused || e.Category == CategoryRunBudgetOverrideBound || e.Category == CategoryMergeQueueOverlapRefused ||
 			e.Category == CategoryAcceptanceScenariosNotPushed ||
+			e.Category == CategoryMergeWindowOpened || e.Category == CategoryMergeWindowInEffect ||
+			e.Category == CategoryMergeWindowWaitOverdue || e.Category == CategoryMergeWindowClosed ||
 			e.Category == "watch_action_refused" || e.Category == "watch_seat_attached" || e.Category == "watch_seat_retired" ||
 			e.Category == allstop.CategoryEngaged || e.Category == allstop.CategoryReleased) {
 			continue

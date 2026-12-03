@@ -269,7 +269,12 @@ func TestMergeOnPassApply_TwoServerStaleApplyAfterClaim(t *testing.T) {
 			cfgB := srvA.cfg
 			cfgB.MergeQueue = mergequeue.NewPostgresStore(w.pool)
 			cfgB.GateMerger = mergerB
+			// ADR-156 C3: New() resolves the merge-window capability on the
+			// postgres audit repository; Server A's audit wrapper is
+			// reinstalled afterwards, as newMQMWorld does.
+			cfgB.AuditRepo = w.mcqFixture.audit
 			srvB := New(cfgB)
+			srvB.cfg.AuditRepo = srvA.cfg.AuditRepo
 			srvB.postMergeHeadReadBackoff = srvA.postMergeHeadReadBackoff
 			if srvB.mergeInFlight == srvA.mergeInFlight {
 				t.Fatal("fixture: Server B shares Server A's in-flight registry")

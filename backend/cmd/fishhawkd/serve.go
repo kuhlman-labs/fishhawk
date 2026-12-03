@@ -2177,6 +2177,12 @@ func runServe(args []string, logSink io.Writer) int {
 	mergeQueueGateWait := fs.String("merge-queue-gate-wait",
 		envOr("FISHHAWKD_MERGE_QUEUE_GATE_WAIT", ""),
 		"docs/adr/112 A3.2 merge-gate window (#4780): how long a merge-queue head of line whose required checks are pending, unreported or unreadable, or whose implement-review round is settling, holds the head of the line (once per admission epoch, from a 3-hold budget refilled one per hour) before it YIELDS merge_checks_pending or merge_review_pending. A Go duration; empty (the default) means the --merge-queue-approval-wait value. A non-positive or unparseable value fails startup. Contract: backend/README.md.")
+	mergeWindowWaitBound := fs.String("merge-window-wait-bound",
+		envOr("FISHHAWKD_MERGE_WINDOW_WAIT_BOUND", server.DefaultMergeWindowWaitBound.String()),
+		"ADR-156 operator merge window wait bound (#5753): how long a window may wait to take effect before the server records merge_window_wait_overdue ONCE; the window keeps waiting. A Go duration; default 30m. A per-request wait_bound_seconds (60..86400) overrides it. A non-positive or unparseable value fails startup. Contract: backend/README.md.")
+	mergeWindowOpenBound := fs.String("merge-window-open-bound",
+		envOr("FISHHAWKD_MERGE_WINDOW_OPEN_BOUND", server.DefaultMergeWindowOpenBound.String()),
+		"ADR-156 operator merge window open bound (#5753): how long a window may stay in effect before the server closes it open_bound_expired and admission resumes. A Go duration; default 15m. A per-request open_bound_seconds (60..86400) overrides it. A non-positive or unparseable value fails startup. Contract: backend/README.md.")
 	enableInvariantMonitor := fs.Bool("enable-invariant-monitor",
 		envOr("FISHHAWKD_ENABLE_INVARIANT_MONITOR", "false") == "true",
 		"start the self-consistency invariant monitor (#764); periodically auto-reconciles the safe {all stages terminal, run non-terminal} class and surfaces (audit + WARN log) the unrecoverable {review awaiting_approval, null pull_request_url on a push-and-open-pr run} class. Off by default to match the other tickers' dev-loop posture.")
@@ -2528,6 +2534,19 @@ func runServe(args []string, logSink io.Writer) int {
 		return exitFailure
 	}
 
+	// ADR-156 merge-window bounds (#5753, X4), resolved before any database
+	// dial: a typo or a non-positive bound refuses startup.
+	windowWaitBound, err := resolveMergeWindowBound("--merge-window-wait-bound", "FISHHAWKD_MERGE_WINDOW_WAIT_BOUND", *mergeWindowWaitBound)
+	if err != nil {
+		logger.Error("invalid merge-window wait bound", slog.String("error", err.Error()))
+		return exitFailure
+	}
+	windowOpenBound, err := resolveMergeWindowBound("--merge-window-open-bound", "FISHHAWKD_MERGE_WINDOW_OPEN_BOUND", *mergeWindowOpenBound)
+	if err != nil {
+		logger.Error("invalid merge-window open bound", slog.String("error", err.Error()))
+		return exitFailure
+	}
+
 	// OAuth token-mint authz minimum (E39.3 / #1708). Fail closed on an
 	// unrecognized tier rather than silently defaulting — a typo must not
 	// under-gate the mint endpoint.
@@ -2694,6 +2713,8 @@ func runServe(args []string, logSink io.Writer) int {
 	cfg.MergeCandidateTransfer = transferCfg
 	cfg.MergeQueueApprovalWait = approvalWait
 	cfg.MergeQueueGateWait = gateWait
+	cfg.MergeWindowWaitBound = windowWaitBound
+	cfg.MergeWindowOpenBound = windowOpenBound
 
 	// Wire the MCP tool registry into the /mcp route (ADR-076 / #2390). The
 	// route takes a FACTORY rather than importing mcpserver itself: an import
@@ -5070,6 +5091,22 @@ func resolveMergeQueueApprovalWait(raw string) (time.Duration, error) {
 	}
 	if d <= 0 {
 		return 0, fmt.Errorf("--merge-queue-approval-wait / FISHHAWKD_MERGE_QUEUE_APPROVAL_WAIT: %q must be a positive duration", raw)
+	}
+	return d, nil
+}
+
+// resolveMergeWindowBound validates an ADR-156 merge-window bound flag
+// (--merge-window-wait-bound / FISHHAWKD_MERGE_WINDOW_WAIT_BOUND,
+// --merge-window-open-bound / FISHHAWKD_MERGE_WINDOW_OPEN_BOUND; #5753 X4):
+// it must be a positive Go duration, and anything else refuses startup naming
+// the flag and the env var.
+func resolveMergeWindowBound(flagName, envName, raw string) (time.Duration, error) {
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s / %s: %q is not a Go duration: %w", flagName, envName, raw, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("%s / %s: %q must be a positive duration", flagName, envName, raw)
 	}
 	return d, nil
 }
