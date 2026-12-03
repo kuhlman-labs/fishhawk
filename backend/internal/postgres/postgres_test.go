@@ -10707,3 +10707,147 @@ WHERE repo = 'o/r' AND base_ref = 'main'`); err != nil {
 		t.Errorf("after rolling back 0127: merge_windows %v, pass_started_at %v; want both dropped", table, column)
 	}
 }
+
+// TestMigrate_CaptainRequestsTable pins 0128 (#5933, ADR-159 D1 Storage):
+// captain_requests exists under ENABLE + FORCE row-level security with ONE
+// captain_requests_tenant_isolation policy whose USING and WITH CHECK equal
+// audit_entries' (read from pg_policies for both tables); it carries NO trigger
+// and TRUNCATE succeeds (the table is derived and rebuildable); and the ID key
+// is UNIQUE NULLS NOT DISTINCT, so a second untenanted (NULL-account) row with
+// one (kind, number) is refused unique_violation.
+// COUNTERFACTUALS: drop NULLS NOT DISTINCT -> the duplicate NULL-account insert
+// succeeds -> red; policy USING (true) -> the predicate equality is red.
+func TestMigrate_CaptainRequestsTable(t *testing.T) {
+	t.Parallel()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp: %v", err)
+	}
+	ctx := context.Background()
+	pool, err := postgres.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer pool.Close()
+
+	var rowSec, forceSec bool
+	if err := pool.QueryRow(ctx,
+		`SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = 'captain_requests'`,
+	).Scan(&rowSec, &forceSec); err != nil {
+		t.Fatalf("query captain_requests RLS flags (0128 table missing?): %v", err)
+	}
+	if !rowSec || !forceSec {
+		t.Errorf("captain_requests relrowsecurity=%v relforcerowsecurity=%v, want true/true", rowSec, forceSec)
+	}
+	policyPredicates := func(table, policy string) (qual, check string) {
+		t.Helper()
+		if err := pool.QueryRow(ctx,
+			`SELECT qual, with_check FROM pg_policies WHERE tablename = $1 AND policyname = $2`, table, policy,
+		).Scan(&qual, &check); err != nil {
+			t.Fatalf("read %s.%s from pg_policies: %v", table, policy, err)
+		}
+		return qual, check
+	}
+	crQual, crCheck := policyPredicates("captain_requests", "captain_requests_tenant_isolation")
+	aeQual, aeCheck := policyPredicates("audit_entries", "audit_entries_tenant_isolation")
+	if crQual != aeQual || crCheck != aeCheck {
+		t.Errorf("captain_requests policy predicates drifted from audit_entries':\n USING      %q\n want       %q\n WITH CHECK %q\n want       %q",
+			crQual, aeQual, crCheck, aeCheck)
+	}
+	var policies, triggers int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_policies WHERE tablename = 'captain_requests'`).Scan(&policies); err != nil {
+		t.Fatalf("count policies: %v", err)
+	}
+	if policies != 1 {
+		t.Errorf("captain_requests policy count = %d, want 1 (a second permissive policy would OR-widen the predicate)", policies)
+	}
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM pg_trigger WHERE tgrelid = 'captain_requests'::regclass AND NOT tgisinternal`,
+	).Scan(&triggers); err != nil {
+		t.Fatalf("count triggers: %v", err)
+	}
+	if triggers != 0 {
+		t.Errorf("captain_requests trigger count = %d, want 0 (the table is derived and must stay truncatable)", triggers)
+	}
+
+	insert := func(seq int64) error {
+		_, err := pool.Exec(ctx, `INSERT INTO captain_requests (raised_sequence, raised_entry_hash, account_id, kind, number,
+			repository, raised_by_subject, state, raised_at, last_applied_sequence)
+			VALUES ($1, 'h', NULL, 'decision', 1, 'o/r', 'user:a', 'open', now(), $1)`, seq)
+		return err
+	}
+	if err := insert(1); err != nil {
+		t.Fatalf("seed untenanted D1: %v", err)
+	}
+	if err := insert(2); err == nil || !strings.Contains(err.Error(), "23505") {
+		t.Errorf("second untenanted D1 = %v, want unique_violation (23505) from captain_requests_id_key NULLS NOT DISTINCT", err)
+	}
+	if _, err := pool.Exec(ctx, `TRUNCATE captain_requests`); err != nil {
+		t.Errorf("TRUNCATE captain_requests = %v, want nil (the derived table must be rebuildable)", err)
+	}
+	if err := insert(3); err != nil {
+		t.Errorf("re-seed untenanted D1 after TRUNCATE: %v", err)
+	}
+}
+
+// TestMigrateDown_CaptainRequestsReversal pins 0128's down migration: after
+// rolling back through 0128 the table and its policy are gone, the schema lands
+// on 0127, and rows seeded first in the tables 0127 (merge_windows) and 0126
+// (merge_base_occupancies) created are untouched.
+func TestMigrateDown_CaptainRequestsReversal(t *testing.T) {
+	t.Parallel()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp: %v", err)
+	}
+	ctx := context.Background()
+	pool, err := postgres.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer pool.Close()
+
+	var runID string
+	if err := pool.QueryRow(ctx, `INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source)
+VALUES (gen_random_uuid(), 'o/r', 'feature_change', 'sha', 'cli') RETURNING id::text`).Scan(&runID); err != nil {
+		t.Fatalf("seed run: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO merge_base_occupancies (run_id, account_id, repo, base_ref, path, head_sha, claimed_at)
+VALUES ($1, NULL, 'o/r', 'main', 'queue', 'h', now())`, runID); err != nil {
+		t.Fatalf("seed 0126 merge_base_occupancies row: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO merge_windows (repo, base_ref, pr_number, pr_url, opened_by, wait_bound_seconds, open_bound_seconds)
+VALUES ('o/r', 'main', 7, 'https://github.com/o/r/pull/7', 'operator:a', 60, 60)`); err != nil {
+		t.Fatalf("seed 0127 merge_windows row: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO captain_requests (raised_sequence, raised_entry_hash, kind, number,
+		repository, raised_by_subject, state, raised_at, last_applied_sequence)
+		VALUES (1, 'h', 'action', 1, 'o/r', 'user:a', 'open', now(), 1)`); err != nil {
+		t.Fatalf("seed captain_requests row: %v", err)
+	}
+
+	downThrough(t, url, "0128")
+
+	var tables, policies, occupancies, windows int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM information_schema.tables WHERE table_name = 'captain_requests'`).Scan(&tables); err != nil {
+		t.Fatalf("count tables: %v", err)
+	}
+	if tables != 0 {
+		t.Errorf("captain_requests table count after rollback = %d, want 0", tables)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_policies WHERE policyname = 'captain_requests_tenant_isolation'`).Scan(&policies); err != nil {
+		t.Fatalf("count policies: %v", err)
+	}
+	if policies != 0 {
+		t.Errorf("captain_requests_tenant_isolation policy count after rollback = %d, want 0", policies)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM merge_base_occupancies WHERE run_id = $1`, runID).Scan(&occupancies); err != nil {
+		t.Fatalf("re-read 0126 row: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM merge_windows WHERE pr_number = 7`).Scan(&windows); err != nil {
+		t.Fatalf("re-read 0127 row: %v", err)
+	}
+	if occupancies != 1 || windows != 1 {
+		t.Errorf("after rolling back 0128: merge_base_occupancies rows %d, merge_windows rows %d; want 1 and 1 (untouched)", occupancies, windows)
+	}
+}
