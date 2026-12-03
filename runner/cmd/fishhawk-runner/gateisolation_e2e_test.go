@@ -2016,6 +2016,16 @@ func TestGateContainer_ResourceBoundsApplied(t *testing.T) {
 // would drop the signal), the gate exits 137, the runtime answers `false`
 // and the exec stays gateExecuted — so the OOM arm discriminates on the
 // runtime attestation, not on exit 137.
+//
+// The oom arm runs ONCE and branches on oomArmDecision (#5969). Only the
+// ADR-102 A2.5 detection residual — executed, exit 137, exactly one raw
+// inspect answer `false` — skips, naming A2.5 and the observed answers; a
+// runtime that does not attest the kill is an accepted gap, not a runner
+// regression. Every other non-attested shape fails. A persistent skip means
+// the live attestation proof is not exercised on that host; the hermetic
+// TestRunGateInContainer_OOMKilled, TestParseOOMKilled and
+// TestOOMKilledInspectArgv, plus plain_sigkill_control, are then the
+// binding proof.
 func TestGateContainer_OOMKilledClassified(t *testing.T) {
 	rt, image := requireGateImage(t)
 	type armResult struct {
@@ -2064,7 +2074,11 @@ func TestGateContainer_OOMKilledClassified(t *testing.T) {
 		// ONE backslash reaches the shell (approval C3): tr turns NULs into
 		// bytes $(...) keeps, so the shell must hold all 536870912 of them.
 		res := runArm(t, `x=$(head -c 536870912 /dev/zero | tr '\0' a); echo ${#x}`)
-		if res.disp != gateOOMKilled {
+		switch oomArmDecision(res.disp, res.code, res.inspect) {
+		case "attested": // the assertions below
+		case "residual_skip":
+			t.Skipf("ADR-102 A2.5 detection residual: the gate exited %d under FISHHAWK_GATE_MEMORY=64m but the runtime's own inspect answered %q (State.OOMKilled not attested), so the exec stays executed; the live attestation proof is not exercised on this run — the hermetic TestRunGateInContainer_OOMKilled, TestParseOOMKilled and TestOOMKilledInspectArgv, plus plain_sigkill_control, are the binding proof", res.code, res.inspect)
+		default:
 			t.Fatalf("disp = %s (exit %d, inspect %q), want oom_killed:\n%s\nlog:\n%s", res.disp, res.code, res.inspect, res.out, res.log)
 		}
 		if len(res.inspect) == 0 || res.inspect[0] != "true" {
@@ -2092,4 +2106,64 @@ func TestGateContainer_OOMKilledClassified(t *testing.T) {
 		}
 	})
 	dockerFixturesRan++
+}
+
+// oomAttestationResidual reports whether one run of fixture (t)'s oom arm
+// shows EXACTLY the ADR-102 A2.5 detection residual (#5969): the kernel
+// killed the gate (exit 137) but the runtime's own State.OOMKilled read,
+// captured raw by the test's aux wrapper before the runner parses it,
+// answered `false` — which A2.3/A2.5 leave classified as executed. Every
+// other shape is NOT the residual and must fail the fixture: an attestation
+// the runner dropped while the raw answer was `true`, no read, a failed or
+// unparsable read, a second read, or a different exit or disposition.
+func oomAttestationResidual(disp gateDisposition, code int, inspect []string) bool {
+	return disp == gateExecuted && code == 137 && len(inspect) == 1 && inspect[0] == "false"
+}
+
+// oomArmDecision is fixture (t)'s oom-arm decision for one run: "attested"
+// (gateOOMKilled; the arm's assertions run), "residual_skip" (exactly the
+// A2.5 residual) or "fail" (any other shape).
+func oomArmDecision(disp gateDisposition, code int, inspect []string) string {
+	switch {
+	case disp == gateOOMKilled:
+		return "attested"
+	case oomAttestationResidual(disp, code, inspect):
+		return "residual_skip"
+	default:
+		return "fail"
+	}
+}
+
+// TestGateContainer_OOMAttestationResidual pins the oom arm's residual
+// predicate and decision hermetically (#5969): no runtime, so it runs under
+// -short and in the committed-tree verify. One row per named shape.
+func TestGateContainer_OOMAttestationResidual(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		disp     gateDisposition
+		code     int
+		inspect  []string
+		residual bool
+		decision string
+	}{
+		{"a_attested", gateOOMKilled, 137, []string{"true"}, false, "attested"},
+		{"b_a2_5_residual", gateExecuted, 137, []string{"false"}, true, "residual_skip"},
+		{"c_runner_dropped_true", gateExecuted, 137, []string{"true"}, false, "fail"},
+		{"d_no_read", gateExecuted, 137, nil, false, "fail"},
+		{"e_failed_read", gateExecuted, 137, []string{"Error: No such container: x"}, false, "fail"},
+		{"f_second_read", gateExecuted, 137, []string{"false", "false"}, false, "fail"},
+		{"g_exit_1", gateExecuted, 1, []string{"false"}, false, "fail"},
+		{"g_exit_0", gateExecuted, 0, nil, false, "fail"},
+		{"h_timed_out", gateTimedOut, 137, []string{"false"}, false, "fail"},
+		{"h_unavailable", gateUnavailable, 137, []string{"false"}, false, "fail"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := oomAttestationResidual(tc.disp, tc.code, tc.inspect); got != tc.residual {
+				t.Errorf("oomAttestationResidual(%s, %d, %q) = %t, want %t", tc.disp, tc.code, tc.inspect, got, tc.residual)
+			}
+			if got := oomArmDecision(tc.disp, tc.code, tc.inspect); got != tc.decision {
+				t.Errorf("oomArmDecision(%s, %d, %q) = %q, want %q", tc.disp, tc.code, tc.inspect, got, tc.decision)
+			}
+		})
+	}
 }
