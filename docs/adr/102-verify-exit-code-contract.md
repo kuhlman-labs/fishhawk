@@ -76,6 +76,36 @@ The reports attribute these failures to memory sizing. The quoted evidence carri
 - The runner/internal/gateiso/README.md statements that an OOM kill under the bound is a red tree (the § "Resource bounds" residual and the § "Gate services" RAM-backed PGDATA residual) are narrowed to the cases A2.3 and A2.5 leave.
 - This in-body amendment changes no front-matter field and adds no edge, so `index.json` and the README table are unchanged.
 
+## Amendment A3: a runtime-attested OOM kill in an unmarked container exec is not a verdict
+
+Ratification: Captain, 2026-12-03, ratifying this text in the operator's session. It records the Captain's 2026-12-02 decisions D8 = A and D9 = A on #5807 (PR #5900). No reviewer round ran on this text; the operator verified each mapping in A3.2 against the runner at main 09404299e. Recorded by the operator.
+
+**Context.** A2.4 decided the OOM read only for the committed-tree verify. It left open how the other bounded container execs (A1.4's unmarked execs) read an OOM kill, except that such a read never creates a pass. #5807 (PR #5900, merged as 5a88b539) also reads the runtime's OOM record for four exec kinds:
+- the diff-coverage measurement;
+- the counterfactual job;
+- the fan-in job;
+- the crosscheck job.
+
+None of these carries a launch marker. The Captain accepted this reading on 2026-12-02 (D9 = A), along with fan-in and crosscheck `fail` → `inconclusive` (D8 = A). This amendment records both.
+
+**Decision.**
+
+- **A3.1.** On a memory-bounded (retained) container gate, after an unmarked exec (diff coverage, counterfactual, fan-in or crosscheck) that was not killed by the runner's deadline exits non-zero, the runner reads the runtime's `State.OOMKilled` for that exec's gate container and, when one is attached, its Postgres service container. The read is out of band of the exec's output. These execs carry no launch marker, so A2.1's marker-present condition does not apply to them.
+- **A3.2.** An affirmative attestation is evaluated before any of the exec's output is read, and turns the result into that kind's no-verdict outcome:
+  - diff coverage → outcome `not_measured`, reason led by `verify gate OOM-killed`;
+  - counterfactual → observation `error` with reason `test_command_failed`, both for the test run and for the control-built `go list`; never RED, `build_failed` or `control_not_built`;
+  - fan-in → the package is `error` / `gate_oom_killed`, so the job verdict is `inconclusive`;
+  - crosscheck → the `go_test` probe is `error` / `gate_oom_killed`, so the crosscheck is `inconclusive` / `probe_error`.
+
+  Fan-in and crosscheck read `inconclusive` even when the job's own output carries real FAIL lines. The attestation never produces a pass, a fix-up hand-off or a first-officer blocking finding.
+- **A3.3.** A2.3 applies unchanged: only the runtime's affirmative attestation counts. A failed or unparseable read, `signal: killed` text, or exit 137 alone leaves the existing classification in force. Exit 0 is not inspected.
+- **A3.4.** Trust posture: A2.5 applies, including its detection residual. An OOM the runtime does not attest keeps the existing classification; #5970 tracks the single inline read that can miss an asynchronously recorded attestation. In the other direction, a tree that prints real FAIL lines and then exhausts memory can downgrade a fan-in or crosscheck `fail` to `inconclusive`. This reaches no pass and no merge eligibility. Keeping the FAIL lines in the evidence and treating a `gate_oom_killed` inconclusive as needs-rerun is follow-up #5906.
+- **A3.5.** Unbounded runners and host paths are unchanged (A2.4).
+
+**Consequences.**
+- runner/internal/gateiso/README.md and docs/spec/workflow-v2.md § "Verify exit-code contract" name the four unmarked exec kinds and their no-verdict mapping.
+- This in-body amendment changes no front-matter field and adds no edge, so `index.json` and the README table are unchanged.
+
 ### Intake signals (advisory)
 
 Derived automatically when this item was filed. Everything below is a candidate for a human: nothing was closed, relabelled or transitioned.
