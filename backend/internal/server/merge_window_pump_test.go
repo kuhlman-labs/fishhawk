@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -542,4 +543,37 @@ func TestMergeWindow_NoWindowMergeOnPassUnchanged(t *testing.T) {
 	_, req := w.ready("nw", "h1", mcvUndelegatedSpecYAML)
 	requireOutcome(t, w.decide(req), mergeOnPassMerged, mergeCandidateQueueReasonMergedByQueue)
 	w.requireMerges(1)
+}
+
+// TestMergeWindowInEffect_InlineMergeRunBaseOwned (fix-up G4(ii),
+// in-effect-claim-refused, the inline path): with an operator merge window IN
+// EFFECT on the base and no queue entry, a level inline merge_run of a
+// verified run is answered base_owned (202, queued with merge intent) naming
+// the window, and nothing merges: no merge verdict, no merge dispatch claim,
+// no merge_base_occupancy row, no forge merge call. Counterfactuals: drop the
+// MergeWindowInEffect arm from OwnershipSnapshot.Owned() and the pre-check
+// passes, so the inline path records a verdict and the claim backstop answers
+// 409 instead: RED; drop baseOwnedWhy's window case and the window id is
+// absent from the answer: RED.
+func TestMergeWindowInEffect_InlineMergeRunBaseOwned(t *testing.T) {
+	w, m := newMQEWorld(t)
+	a := w.verified("iw", "ha")
+	win := w.openWindow(mergequeue.Base{Repo: "x/y", BaseRef: mcqBase}, 730)
+	mwpStampInEffect(w.mcqFixture, win.ID)
+
+	resp := w.mergeRun(a)
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("merge = %d %s, want 202 base_owned (the window owns the base)", resp.Code, resp.Body.String())
+	}
+	body := baseOwnBody(t, resp)
+	if body["base_owned"] != true || body["queued"] != true {
+		t.Fatalf("body = %v, want base_owned queued", body)
+	}
+	if msg, _ := body["message"].(string); !strings.Contains(msg, win.ID.String()) {
+		t.Fatalf("message = %q, want it to name the in-effect window %s", msg, win.ID)
+	}
+	w.baseOwnRequireNothingMerged(m, a)
+	if found, _ := w.baseOwnOcc(a); found {
+		t.Fatal("a merge_base_occupancy row was written under an in-effect window")
+	}
 }

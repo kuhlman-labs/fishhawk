@@ -750,7 +750,9 @@ func (s *Server) refuseIncompleteMergeWindowRefusal(w http.ResponseWriter, r *ht
 		"window_id":          ref.windowID.String(),
 		"trigger_sequence":   ref.triggerSeq,
 		"incomplete_refusal": true,
-		"settled":            step == mergeCandidateSettled,
+		// The restore can land (step settled) while the W1 return to place
+		// failed (serr non-nil): that undo is not settled (fix-up G5).
+		"settled": serr == nil && step == mergeCandidateSettled,
 	}
 	if granted {
 		details["granted_then_undone"] = true

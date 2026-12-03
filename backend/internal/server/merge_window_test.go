@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
@@ -392,6 +393,52 @@ func TestMergeWindowSlotGrant_IncompleteRefusalRefuses(t *testing.T) {
 	}
 }
 
+// mwReturnFaultStarter fails the W1 entry return to place (fix-up G5).
+type mwReturnFaultStarter struct {
+	mergequeue.MergeWindowPassStarter
+}
+
+func (mwReturnFaultStarter) ReturnEntryToPrePass(context.Context, uuid.UUID, int64) (mergequeue.Entry, error) {
+	return mergequeue.Entry{}, errors.New("injected return-to-place failure")
+}
+
+// TestMergeWindowSlotGrant_IncompleteRefusalReturnFailsNotSettled (fix-up G5,
+// e1e27e54): host dispatch completes an unfinished window refusal, the stage
+// restore lands, but the W1 return to place fails. The refusal still holds
+// (409 dispatch_not_admissible, no spawn) and the body reports settled:false,
+// because the entry was not returned to its place (it stays verifying for the
+// restart resume and the next pump). Counterfactual: derive settled from the
+// step alone and the body reports settled:true: RED.
+func TestMergeWindowSlotGrant_IncompleteRefusalReturnFailsNotSettled(t *testing.T) {
+	f := newMCQFixture(t)
+	a, _ := f.wave()
+	before := f.requireState(a, mergequeue.StateLive, "")
+	f.setStage(a.impl.ID, run.StageStateDispatched)
+	win := f.openWindow(f.windowBase(a), 516)
+	mwpWindowVerdict(f, a, before.AnchoredHeadSHA, win)
+	saved := f.srv.mergeWindows.starter
+	f.srv.mergeWindows.starter = mwReturnFaultStarter{saved}
+	t.Cleanup(func() { f.srv.mergeWindows.starter = saved })
+
+	w := postHostDispatch(t, f.srv, a.id, a.impl.ID, withHostDispatchOperator)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("host dispatch = %d, want 409 (no spawn while the undo is unfinished):\n%s", w.Code, w.Body.String())
+	}
+	code, details := hostDispatchDetails(t, w.Body.Bytes())
+	if code != "dispatch_not_admissible" || details["reason"] != mergeWindowReasonBarrier || details["incomplete_refusal"] != true {
+		t.Fatalf("refusal = %s %+v, want dispatch_not_admissible merge_window_barrier incomplete_refusal", code, details)
+	}
+	if details["settled"] != false {
+		t.Fatalf("refusal settled = %v, want false (the return to place failed)", details["settled"])
+	}
+	if st := f.stageState(a.impl.ID); st != run.StageStateSucceeded {
+		t.Fatalf("A implement = %s, want restored to succeeded (the restore landed)", st)
+	}
+	if e := f.requireState(a, mergequeue.StateLive, ""); e.Phase != mergequeue.PhaseVerifying {
+		t.Fatalf("A = live/%s, want live/verifying (the return to place did not land)", e.Phase)
+	}
+}
+
 // TestMergeWindowSlotGrant_LaterReopenNotRefused: a window refusal's verdict
 // is the newest merge_candidate_verified row, but a LATER re-open owns the
 // stage (a stage_fixup_triggered row sequenced after the verdict re-opened
@@ -465,16 +512,32 @@ func TestMergeWindowTick_BoundsUnderForgeFailure(t *testing.T) {
 	}
 }
 
+// forgeDetailFixtureTokens builds, at RUNTIME, an installation token and a
+// fine-grained PAT of realistic length, and a bearer value carrying the
+// token, for the sanitiser tests (fix-up G2). No source line holds a literal
+// prefixed token or bearer header, while the gh[spour]_ / github_pat_
+// prefixes stay real, so sanitizeForgeReadDetail's prefix redaction
+// (forgeDetailToken) is what the absence checks exercise.
+func forgeDetailFixtureTokens() (tok, tokBody, pat, patBody, bearer string) {
+	tokBody, patBody = strings.Repeat("x", 36), strings.Repeat("y", 82)
+	tok, pat = "gh"+"s_"+tokBody, "github"+"_pat_"+patBody
+	return tok, tokBody, pat, patBody, "Bear" + "er " + tok
+}
+
 // TestMergeWindowTick_ForgeErrorSanitised (X8a): a forge error carrying a
-// bearer token, an installation token, a PAT, a second line and 3000 more
-// bytes is stored sanitised: no token text, no newline, at most 512 bytes. The
-// next good read clears it.
+// bearer token, a bare installation token, a PAT, a second line and 3000 more
+// bytes is stored sanitised: no token body, no newline, at most 512 bytes.
+// The next good read clears it. Counterfactual (G2): delete the
+// forgeDetailToken ReplaceAllString line in sanitizeForgeReadDetail and the
+// bare token bodies are stored: RED.
 func TestMergeWindowTick_ForgeErrorSanitised(t *testing.T) {
 	f := newMCQFixture(t)
+	tok, tokBody, pat, patBody, bearer := forgeDetailFixtureTokens()
 	fail := true
 	mergeWindowReadPR = func(context.Context, *Server, mergequeue.MergeWindow) (*forge.PullRequest, error) {
 		if fail {
-			return nil, errors.New("GET /repos/x/y/pulls/7: 401 Authorization: Bearer ghs_abc123 token github_pat_XYZ\nsecond line " + strings.Repeat("z", 3000))
+			return nil, errors.New("GET /repos/x/y/pulls/7: 401 Authorization: " + bearer + " token " + pat + " installation " + tok +
+				"\nsecond line " + strings.Repeat("z", 3000))
 		}
 		return &forge.PullRequest{State: "open", HeadSHA: "p1"}, nil
 	}
@@ -485,7 +548,7 @@ func TestMergeWindowTick_ForgeErrorSanitised(t *testing.T) {
 	if err != nil || got == nil {
 		t.Fatalf("read window: %+v, %v", got, err)
 	}
-	for _, leak := range []string{"ghs_", "github_pat_", "Bearer ghs", "\n"} {
+	for _, leak := range []string{tokBody, patBody, "ghs_", "github_pat_", bearer, "\n"} {
 		if strings.Contains(got.LastForgeError, leak) {
 			t.Fatalf("last_forge_error %q contains %q", got.LastForgeError, leak)
 		}

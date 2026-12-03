@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -167,6 +168,29 @@ func TestMergeWindowHandlers_RepoForbidden(t *testing.T) {
 // writing nothing.
 func TestMergeWindowHandlers_Validation(t *testing.T) {
 	f := mwFixture(t)
+	// Fix-up G4(i), open-validation-refused: a missing or negative pr_number
+	// is refused by the pr_number rung itself (details.field), before any
+	// forge read or write. Run first, as subtests, so each case's RED is
+	// observed on its own. Counterfactual: remove the pr_number <= 0 check and
+	// both reach the forge read (503 merge_window_forge_unavailable): RED.
+	for name, body := range map[string]string{
+		"missing pr_number":  `{"base_ref":"main"}`,
+		"pr_number negative": `{"base_ref":"main","pr_number":-1}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := mwOpen(t, f.srv, body, mwOperator())
+			requireErrorCode(t, w, http.StatusBadRequest, "validation_failed")
+			var env struct {
+				Error struct {
+					Details map[string]any `json:"details"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil || env.Error.Details["field"] != "pr_number" {
+				t.Fatalf("details = %v (%v), want field pr_number:\n%s", env.Error.Details, err, w.Body.String())
+			}
+		})
+		f.requireNoWindowWritten(name)
+	}
 	for name, body := range map[string]string{
 		"missing base_ref":  `{"pr_number":700}`,
 		"base_ref spaces":   `{"base_ref":"ma in","pr_number":700}`,
@@ -247,14 +271,26 @@ func TestMergeWindowHandlers_ForgeRefusals(t *testing.T) {
 	f.requireNoWindowWritten("forge refusals")
 
 	// The installation read fails with credential text: the detail is
-	// sanitised before it reaches the response.
+	// sanitised before it reaches the response and the 5xx operator log
+	// record (writeError strips the detail from a 5xx body, so the log record,
+	// which carries the full details, is where the sanitiser is observable).
+	// The tokens are built at runtime (fix-up G2); the bare token and PAT are
+	// redacted only by their prefix, so deleting forgeDetailToken's redaction
+	// logs their bodies: RED.
+	tok, tokBody, pat, patBody, bearer := forgeDetailFixtureTokens()
 	mergeWindowRepoInstallation = func(context.Context, *Server, forge.RepoRef) (forge.CredentialScope, error) {
-		return forge.CredentialScope{}, errors.New("401 Authorization: Bearer ghs_leak123\nsecond line")
+		return forge.CredentialScope{}, errors.New("401 Authorization: " + bearer + " token " + tok + " pat " + pat + "\nsecond line")
 	}
+	logs := &syncBuffer{}
+	f.srv.cfg.Logger = slog.New(slog.NewTextHandler(logs, nil))
 	w := mwOpen(t, f.srv, mwOpenBody(mwPR, ""), mwOperator())
 	requireErrorCode(t, w, http.StatusServiceUnavailable, "merge_window_forge_unavailable")
-	if body := w.Body.String(); strings.Contains(body, "ghs_leak123") || strings.Contains(body, "second line") {
+	if body := w.Body.String(); strings.Contains(body, tokBody) || strings.Contains(body, patBody) || strings.Contains(body, "second line") {
 		t.Fatalf("forge detail not sanitised: %s", body)
+	}
+	if out := logs.String(); !strings.Contains(out, "forge_read_failed: 401") ||
+		strings.Contains(out, tokBody) || strings.Contains(out, patBody) || strings.Contains(out, "second line") {
+		t.Fatalf("logged forge detail = %q, want the sanitised detail with no token body and no second line", out)
 	}
 	f.requireNoWindowWritten("installation failure")
 

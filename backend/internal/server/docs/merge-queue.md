@@ -2626,8 +2626,10 @@ REST verbs). Delivery is PARTIAL; the remaining lines are listed at the end.
 - **Take effect.** The window takes effect once no running pass (including
   any live entry's unsettled non-fan_in merge-candidate trigger, C2), landing
   head, green position-1 prefix, unresolved reservation or outstanding
-  dispatch remains. While in effect it is an ADR-152 D2 occupancy, and
-  merge-on-pass holds at its TOP, before any gate wait, authorization,
+  dispatch remains. While in effect it is an ADR-152 D2 occupancy (an
+  inline merge of a level run with no entry is queued 202 `base_owned`, its
+  message naming the window, with no verdict, claim or occupancy written),
+  and merge-on-pass holds at its TOP, before any gate wait, authorization,
   verdict, merging phase or yield (X6). Close: the named PR observed merged
   (`merge_commit_sha` recorded) or closed, release, or the open bound; every
   close pumps the base so admission resumes onto the current tip.

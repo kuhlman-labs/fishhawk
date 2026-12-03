@@ -1516,14 +1516,17 @@ func TestMergeQueueRead_MergeWindowBlock(t *testing.T) {
 		t.Fatalf("window block with no window = %+v, want omitted", v)
 	}
 	win := f.openWindow(mergequeue.Base{Repo: "x/y", BaseRef: "release"}, 701)
+	// Tokens built at runtime (fix-up G2): the bare token and PAT are
+	// redacted only by their prefix (forgeDetailToken).
+	tok, tokBody, pat, patBody, bearer := forgeDetailFixtureTokens()
 	f.exec(`UPDATE merge_windows SET last_forge_error = $2, last_forge_error_at = clock_timestamp() WHERE id = $1`,
-		win.ID, "GET /pulls/701: 401 Authorization: Bearer ghs_leak and github_pat_XYZ")
+		win.ID, "GET /pulls/701: 401 Authorization: "+bearer+" token "+tok+" and "+pat)
 	v := mwQueueWindowOn(t, f, "release")
 	if v == nil || v.WindowID != win.ID.String() || v.State != mergeWindowStateWaiting || v.PRNumber != 701 || v.OpenedBy != "github:ops" ||
 		v.LastForgeErrorAt == nil {
 		t.Fatalf("window-only base block = %+v, want waiting window %s with its forge error", v, win.ID)
 	}
-	for _, leak := range []string{"ghs_leak", "github_pat_XYZ"} {
+	for _, leak := range []string{tokBody, patBody} {
 		if strings.Contains(v.LastForgeError, leak) {
 			t.Fatalf("last_forge_error = %q renders %q; the read must sanitise on egress", v.LastForgeError, leak)
 		}
