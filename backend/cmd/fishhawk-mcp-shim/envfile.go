@@ -11,31 +11,44 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// Host settings from the checkout .env (#5592). When the shim's own
-// environment lacks FISHHAWK_HOST_LABEL or FISHHAWK_HOST_CAPACITY, it sources
-// them from the bound checkout's .env into every fishhawk-mcp child it spawns,
-// so a session and the host dispatcher scripts/dev starts from the same file
-// agree on the label and capacity. The file is evaluated by zsh itself, never
-// parsed in Go: scripts/dev runs `set -a; source .env`, and a child of
-// scripts/dev sees exactly what zsh exports, so zsh is the only faithful
-// evaluator. Only the two allowlisted keys are ever read back.
+// Host settings and acceptance provisioner registrations from the checkout
+// .env (#5592, #5885). When the shim's own environment lacks
+// FISHHAWK_HOST_LABEL, FISHHAWK_HOST_CAPACITY or a FISHHAWK_ACCEPTANCE_PROVISIONER_*
+// variable, it sources them from the bound checkout's .env into every
+// fishhawk-mcp child it spawns, so a session and the host dispatcher
+// scripts/dev starts from the same file agree on the label, the capacity and
+// the provisioner registry (which the runner fishhawk-mcp spawns inherits).
+// The file is evaluated by zsh itself, never parsed in Go: scripts/dev runs
+// `set -a; source .env`, and a child of scripts/dev sees exactly what zsh
+// exports, so zsh is the only faithful evaluator. Only the allowlist is ever
+// read back: the two host keys plus the FISHHAWK_ACCEPTANCE_PROVISIONER_*
+// prefix family.
 const (
 	hostLabelKey    = "FISHHAWK_HOST_LABEL"
 	hostCapacityKey = "FISHHAWK_HOST_CAPACITY"
 
+	// provisionerFamilyPrefix is the acceptance provisioner registry prefix
+	// (#5885). Every exported variable whose name is this prefix plus at least
+	// one [A-Za-z0-9_] character is sourced; the bare prefix is not.
+	provisionerFamilyPrefix = "FISHHAWK_ACCEPTANCE_PROVISIONER_"
+
 	// dotenvFrameMagic opens the NUL-separated frame the evaluator prints.
-	dotenvFrameMagic = "fishhawk-dotenv-v1"
-	// dotenvFrameFields is the field count of a well-formed frame: the magic,
-	// a type and a value per key, and the empty tail after the final NUL.
-	dotenvFrameFields = 6
-	// dotenvStdoutMax caps what the evaluator may print.
-	dotenvStdoutMax = 4 << 10
+	dotenvFrameMagic = "fishhawk-dotenv-v2"
+	// dotenvFrameFixedFields is the field count of a frame with no family
+	// member: the magic, the label type and value, the capacity type and
+	// value, the family count, and the empty tail after the final NUL. Each
+	// family member adds three fields (name, type, value).
+	dotenvFrameFixedFields = 7
+	// dotenvStdoutMax caps what the evaluator may print. Family values are
+	// provisioner command strings, so the cap is well above the host keys'.
+	dotenvStdoutMax = 16 << 10
 	// dotenvTimeout bounds one evaluation.
 	dotenvTimeout = 5 * time.Second
 	// dotenvWaitDelay bounds Wait once the evaluator has been killed or has
@@ -49,17 +62,30 @@ const (
 	// dotenvScript sources the file with allexport, its own stdio pointed at
 	// the null device, then prints the frame. ${(t)KEY} is empty for an unset
 	// key and names the parameter type otherwise; dotenvExported keeps only an
-	// exported scalar, integer or float. `builtin` bypasses any print function
-	// or alias the file defines, and print -N NUL-separates and NUL-terminates
-	// the fields.
-	dotenvScript = `set -a; source "$1" >/dev/null 2>&1 </dev/null; builtin print -rN -- ` + dotenvFrameMagic +
+	// exported scalar, integer or float. The family is enumerated from the
+	// zsh/parameter $parameters association: (I) yields every matching key,
+	// once, and (o) sorts them; `?*` excludes the bare prefix. Each member
+	// contributes its name, ${(tP)name} type and ${(P)name} value, after a
+	// member count the parser checks the field count against. `builtin`
+	// bypasses any print or typeset function or alias the file defines, and
+	// print -N NUL-separates and NUL-terminates the fields.
+	dotenvScript = `set -a; source "$1" >/dev/null 2>&1 </dev/null; ` +
+		`builtin typeset -a __fh_k __fh_f; ` +
+		`__fh_k=(${(ok)parameters[(I)` + provisionerFamilyPrefix + `?*]}); ` +
+		`for __fh_n in $__fh_k; do __fh_f+=("$__fh_n" "${(tP)__fh_n}" "${(P)__fh_n}"); done; ` +
+		`builtin print -rN -- ` + dotenvFrameMagic +
 		` "${(t)` + hostLabelKey + `-}" "${` + hostLabelKey + `-}"` +
-		` "${(t)` + hostCapacityKey + `-}" "${` + hostCapacityKey + `-}"`
+		` "${(t)` + hostCapacityKey + `-}" "${` + hostCapacityKey + `-}"` +
+		` ${#__fh_k} "${__fh_f[@]}"`
 )
 
-// dotenvKeys is the allowlist, in frame order. No other .env key can reach a
-// child: the frame carries only these.
+// dotenvKeys is the host-key allowlist, in frame order. Beside the provisioner
+// family, no other .env key can reach a child: the frame carries only these.
 var dotenvKeys = [...]string{hostLabelKey, hostCapacityKey}
+
+// provisionerFamilyName is the only shape a family member's name may take. A
+// frame naming anything else in a family slot is refused whole.
+var provisionerFamilyName = regexp.MustCompile("^" + provisionerFamilyPrefix + "[A-Za-z0-9_]+$")
 
 // dotenvOpts is how readDotenv evaluates a file. shell is resolved through
 // PATH (tests point it at a fake /bin/sh script); owner reports a file's
@@ -97,9 +123,10 @@ func statOwner(info fs.FileInfo) (int, bool) {
 }
 
 // readDotenv evaluates the .env at path with zsh and returns the allowlisted
-// keys zsh exports. A missing file returns nil silently. Every other refusal
-// writes exactly one warning naming the file and the reason, never a value or
-// any text of the file, and returns nil.
+// keys zsh exports: the two host keys and the provisioner family. A missing
+// file returns nil silently. Every other refusal writes exactly one warning
+// naming the file and the reason, never a value or any text of the file, and
+// returns nil.
 func readDotenv(path string, o dotenvOpts, warn io.Writer) map[string]string {
 	refuse := func(reason string) map[string]string {
 		_, _ = fmt.Fprintf(warn, "fishhawk-mcp-shim: %s: %s; sourcing nothing from this file\n", path, reason)
@@ -208,13 +235,15 @@ func (w *capWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// parseDotenvFrame decodes the evaluator's frame. It refuses anything but
-// exactly dotenvFrameFields NUL-separated fields opening with the magic and
-// ending in the empty tail, and records a key only when zsh typed it as an
-// exported scalar, integer or float.
+// parseDotenvFrame decodes the evaluator's frame. It refuses anything but a
+// frame opening with the magic, ending in the empty tail, whose family count
+// accounts for exactly the fields after the fixed ones (so a NUL in any value
+// refuses the frame rather than shifting it), and whose every family name has
+// the family's shape. It records a key only when zsh typed it as an exported
+// scalar, integer or float.
 func parseDotenvFrame(out []byte) (map[string]string, bool) {
 	fields := strings.Split(string(out), "\x00")
-	if len(fields) != dotenvFrameFields || fields[0] != dotenvFrameMagic || fields[len(fields)-1] != "" {
+	if len(fields) < dotenvFrameFixedFields || fields[0] != dotenvFrameMagic || fields[len(fields)-1] != "" {
 		return nil, false
 	}
 	got := map[string]string{}
@@ -222,6 +251,21 @@ func parseDotenvFrame(out []byte) (map[string]string, bool) {
 		typ, value := fields[1+2*i], fields[2+2*i]
 		if dotenvExported(typ) {
 			got[key] = value
+		}
+	}
+	rest := len(fields) - dotenvFrameFixedFields
+	// n > rest only keeps 3*n from overflowing; the equality is the check.
+	n, err := strconv.Atoi(fields[5])
+	if err != nil || n < 0 || n > rest || rest != 3*n {
+		return nil, false
+	}
+	for i := 6; i < 6+3*n; i += 3 {
+		name, typ, value := fields[i], fields[i+1], fields[i+2]
+		if !provisionerFamilyName.MatchString(name) {
+			return nil, false
+		}
+		if dotenvExported(typ) {
+			got[name] = value
 		}
 	}
 	return got, true
@@ -241,11 +285,17 @@ func dotenvExported(typ string) bool {
 	return slices.Contains(parts[1:], "export")
 }
 
-// mergeDotenv appends the sourced keys the base environment lacks. Presence,
-// not non-emptiness, makes a base value explicit: a registration that sets
-// FISHHAWK_HOST_LABEL= blocks sourcing. An empty sourced value and an invalid
-// capacity are skipped. The one summary line names keys and the file, never
-// values.
+// mergeDotenv appends the sourced keys the base environment lacks, host keys
+// and provisioner family alike. Presence, not non-emptiness, makes a base
+// value explicit: a registration that sets FISHHAWK_HOST_LABEL= (or a family
+// variable to empty) blocks sourcing. An empty sourced value and an invalid
+// capacity are skipped; family values are appended verbatim. The one summary
+// line names keys and the file, never values.
+//
+// There is deliberately no default for the dev_preview provisioner pair or
+// the legacy preview variables here: scripts/dev defaults those into the host
+// dispatcher only, and the interactive session sources only what .env sets
+// (README § "Acceptance provisioner registrations (#5885)").
 func mergeDotenv(base []string, sourced map[string]string, file string, warn io.Writer) []string {
 	present := make(map[string]struct{}, len(base))
 	for _, kv := range base {

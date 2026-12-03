@@ -22,9 +22,10 @@
 // substitute a streamable-HTTP upstream (the #655 gateway phase-0 constraint).
 //
 // Each child spawn (startup, hot-swap and crash-respawn) gets the shim's own
-// environment plus FISHHAWK_HOST_LABEL and FISHHAWK_HOST_CAPACITY sourced from
-// the checkout .env when the shim's environment lacks them (#5592; see
-// envfile.go). --env-file names the file; --env-file= disables sourcing.
+// environment plus FISHHAWK_HOST_LABEL, FISHHAWK_HOST_CAPACITY and every
+// FISHHAWK_ACCEPTANCE_PROVISIONER_* variable sourced from the checkout .env
+// when the shim's environment lacks them (#5592, #5885; see envfile.go).
+// --env-file names the file; --env-file= disables sourcing.
 //
 // scripts/dev integration, banner retirement, and operator re-registration are
 // the sibling issue #1922; this binary is not yet wired into the dev loop.
@@ -74,9 +75,10 @@ type shimFlags struct {
 	// and reading no stdin.
 	version bool
 
-	// envFile is the .env each child spawn sources host settings from
-	// (#5592); "" disables sourcing. envFileExplicit records that --env-file
-	// was given: only the default is gated on a verified checkout.
+	// envFile is the .env each child spawn sources host settings and
+	// provisioner registrations from (#5592, #5885); "" disables sourcing.
+	// envFileExplicit records that --env-file was given: only the default is
+	// gated on a verified checkout.
 	envFile         string
 	envFileExplicit bool
 }
@@ -96,7 +98,7 @@ func parseFlags(args []string, stderr io.Writer) (shimFlags, error) {
 	fs.StringVar(&f.stateDir, "state-dir", resolveStateDir(), "directory holding per-shim swap-state snapshots (env: "+stateDirEnv+")")
 	fs.DurationVar(&f.staleGrace, "stale-grace", 60*time.Second, "how long a pending swap must have been outstanding before it counts as stale")
 	fs.BoolVar(&f.version, "version", false, "print the shim's build version and git SHA, \"<Version> (<GitSHA>)\", and exit, without spawning a child or reading stdin")
-	fs.StringVar(&f.envFile, "env-file", defaultEnvFile(os.Executable), "checkout .env to source FISHHAWK_HOST_LABEL and FISHHAWK_HOST_CAPACITY from at each child spawn when the shim's env lacks them; empty disables (default: ../.env beside the shim's bin/ dir, sourced only inside a fishhawk checkout)")
+	fs.StringVar(&f.envFile, "env-file", defaultEnvFile(os.Executable), "checkout .env to source FISHHAWK_HOST_LABEL, FISHHAWK_HOST_CAPACITY and every FISHHAWK_ACCEPTANCE_PROVISIONER_* variable from at each child spawn when the shim's env lacks them; empty disables (default: ../.env beside the shim's bin/ dir, sourced only inside a fishhawk checkout)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return shimFlags{}, err
 	}

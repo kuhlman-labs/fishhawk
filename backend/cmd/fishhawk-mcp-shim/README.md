@@ -112,7 +112,7 @@ Because that prune DELETES files in an operator-supplied directory, the reader o
 | `--version` | off | print the SHIM's own build identity, `<Version> (<GitSHA>)` (bare `<Version>` when unstamped), and exit — like `--status` it spawns no child, reads no stdin and writes no state file (#4117). The CHILD's identity is the `serverInfo.version` it advertises on `initialize` |
 | `--state-dir` | `${TMPDIR:-/tmp}/fishhawk-mcp-shim` | where per-shim snapshots live (env: `FISHHAWK_MCP_SHIM_STATE_DIR`) |
 | `--stale-grace` | `60s` | how long a pending swap must have been outstanding before it counts as stale |
-| `--env-file` | `../.env` beside the shim's `bin/` dir, sourced only inside a fishhawk checkout | the `.env` each child spawn sources `FISHHAWK_HOST_LABEL` and `FISHHAWK_HOST_CAPACITY` from when the shim's own env lacks them; `--env-file=` disables sourcing. See [Host settings from the checkout .env](#host-settings-from-the-checkout-env-5592) |
+| `--env-file` | `../.env` beside the shim's `bin/` dir, sourced only inside a fishhawk checkout | the `.env` each child spawn sources `FISHHAWK_HOST_LABEL`, `FISHHAWK_HOST_CAPACITY` and every `FISHHAWK_ACCEPTANCE_PROVISIONER_*` variable from when the shim's own env lacks them; `--env-file=` disables sourcing. See [Host settings from the checkout .env](#host-settings-from-the-checkout-env-5592) |
 
 ## Registration
 
@@ -126,7 +126,7 @@ claude mcp add fishhawk -- /path/to/bin/fishhawk-mcp-shim
 
 The registration mirrors the sibling [`fishhawk-mcp`](../fishhawk-mcp/README.md#install-operators) form — the binary path given positionally after the `--` separator — just pointed at the shim binary. With the standard `bin/` layout no `--child` flag is needed. Run `/mcp` once after re-registering so the session picks up the shim; from then on child rebuilds hot-swap with no further `/mcp`.
 
-The shim passes its env through to the child, adding at most the two host settings below ([Host settings from the checkout .env](#host-settings-from-the-checkout-env-5592)): it adds no auth of its own and forwards `FISHHAWK_API_TOKEN` / `FISHHAWK_BACKEND_URL` straight to the child. With a **stored credential** (`fishhawk token login`) there is no `--env FISHHAWK_API_TOKEN` to pass — the child resolves the bearer from the shared [`credstore`](../../../credstore/README.md) at startup. If you would rather keep the token in the environment, wire it with `-e FISHHAWK_API_TOKEN=$FISHHAWK_API_TOKEN` on the `claude mcp add` line above (and `FISHHAWK_BACKEND_URL` too when it is not the default `http://localhost:8080`); an explicit env token wins over the store.
+The shim passes its env through to the child, adding at most the host settings and provisioner registrations below ([Host settings from the checkout .env](#host-settings-from-the-checkout-env-5592)): it adds no auth of its own and forwards `FISHHAWK_API_TOKEN` / `FISHHAWK_BACKEND_URL` straight to the child. With a **stored credential** (`fishhawk token login`) there is no `--env FISHHAWK_API_TOKEN` to pass — the child resolves the bearer from the shared [`credstore`](../../../credstore/README.md) at startup. If you would rather keep the token in the environment, wire it with `-e FISHHAWK_API_TOKEN=$FISHHAWK_API_TOKEN` on the `claude mcp add` line above (and `FISHHAWK_BACKEND_URL` too when it is not the default `http://localhost:8080`); an explicit env token wins over the store.
 
 ### `scripts/dev` integration
 
@@ -156,7 +156,9 @@ must agree on `FISHHAWK_HOST_LABEL` (the `local-implement:<label>` and
 `FISHHAWK_HOST_CAPACITY`. `scripts/dev` reads both from the checkout `.env`;
 the harness's MCP registration does not. So when the shim's own environment
 lacks either key, the shim sources it from that `.env` into every child it
-spawns.
+spawns. The same holds for the acceptance provisioner registry
+(`FISHHAWK_ACCEPTANCE_PROVISIONER_*`, [#5885](https://github.com/kuhlman-labs/fishhawk/issues/5885));
+see [Acceptance provisioner registrations](#acceptance-provisioner-registrations-5885).
 
 1. **Trust model.** `.env` is operator-owned code that `scripts/dev` already
    sources at every `up` and reload. The shim runs it the same way, as the
@@ -169,15 +171,23 @@ spawns.
    `~/.zshenv` and the other startup files, but zsh always reads
    `/etc/zshenv`; a key exported there is what a `scripts/dev` child sees
    too.
-2. **Only two keys, only as exported scalars.** Only `FISHHAWK_HOST_LABEL`
-   and `FISHHAWK_HOST_CAPACITY` are ever read back, and only when zsh types
-   them as an exported scalar, integer or float: exactly what a child of
-   `set -a; source .env` sees. An array (zsh never exports one) or a
-   `typeset +x` key is not sourced. No other key in the file (the token,
-   `FISHHAWK_HOST_DISPATCH_STATE_DIR`, anything) can reach the child.
-3. **Explicit env wins.** A key present in the shim's environment, even
-   set-but-empty (`FISHHAWK_HOST_LABEL=` in the registration), is never
-   overridden. An empty sourced value is skipped.
+2. **An allowlist, only as exported scalars.** Only the two host keys,
+   `FISHHAWK_HOST_LABEL` and `FISHHAWK_HOST_CAPACITY`, plus the
+   `FISHHAWK_ACCEPTANCE_PROVISIONER_*` prefix family (a name matching
+   `^FISHHAWK_ACCEPTANCE_PROVISIONER_[A-Za-z0-9_]+$`) are ever read back, and
+   each only when zsh types it as an exported scalar, integer or float:
+   exactly what a child of `set -a; source .env` sees. An array (zsh never
+   exports one) or a `typeset +x` key is not sourced. No other key in the
+   file (the token, `FISHHAWK_HOST_DISPATCH_STATE_DIR`,
+   `FISHHAWK_AGENT_ENV_*`, the legacy `FISHHAWK_ACCEPTANCE_PREVIEW_*`, the
+   bare prefix, anything) can reach the child.
+3. **Explicit env wins, per variable.** A key present in the shim's
+   environment, even set-but-empty (`FISHHAWK_HOST_LABEL=` in the
+   registration), is never overridden. That holds for each family variable
+   on its own: a registration-env `_CMD` wins while the `.env` still supplies
+   the `_TEARDOWN_CMD`, and a set-but-empty registration value blocks
+   sourcing, so `fishhawk-mcp` resolves that provisioner unregistered. An
+   empty sourced value is skipped.
 4. **Which file.** The default is `../.env` beside the shim's `bin/` dir,
    sourced ONLY when that directory is a fishhawk checkout: `../.git` exists
    and `../scripts/dev` is a regular file. In a release install (the shim in
@@ -193,9 +203,11 @@ spawns.
    file, and sources nothing: a stat error, a FIFO or other non-regular file
    (never opened, so it cannot block a spawn), a file another uid owns, a
    group- or world-writable file, zsh missing from `PATH`, the 5 s timeout,
-   a non-zero exit, a process left holding the output open, more than 4 KiB
+   a non-zero exit, a process left holding the output open, more than 16 KiB
    of output, and a malformed frame (the file called `exit`, printed from a
-   trap, or put a NUL in a value). The evaluator's whole process group is
+   trap, or put a NUL in a value). The frame is all-or-nothing: a malformed
+   family member (a NUL in a provisioner value, a name outside the family's
+   shape) also stops the host keys being sourced on that spawn. The evaluator's whole process group is
    SIGKILLed on every path once it returns, the timeout, a refusal and a
    clean exit alike, so nothing the file backgrounds outlives the evaluation.
 6. **Invalid capacity.** A sourced `FISHHAWK_HOST_CAPACITY` that is not an
@@ -212,6 +224,35 @@ spawns.
    A value hand-set in the MCP registration's env keeps winning; remove it
    to let the `.env` govern. Each spawn logs one line naming the sourced
    keys and the file, never their values.
+
+### Acceptance provisioner registrations (#5885)
+
+`fishhawk_dispatch_stage(acceptance)` resolves a declared
+`target: {provisioner: <name>}` from the `fishhawk-mcp` process environment,
+and the runner it spawns inherits that environment and runs the registered
+command. So every set `FISHHAWK_ACCEPTANCE_PROVISIONER_*` line in the `.env`
+(for `dev_preview`, `FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD` and
+`_TEARDOWN_CMD`, plus any `_TIMEOUT_SECS` / `_READY_TIMEOUT_SECS`) is sourced
+into each child, under the rules above. Values are carried verbatim (spaces
+and quotes intact) and never logged: the per-spawn line names keys only.
+
+**A `_CMD` value sourced from `.env` is a command `fishhawk-mcp` (via the
+runner) EXECUTES.** The `.env` must therefore stay operator-owned: gitignored,
+mode 0600, and never repository-supplied. The ownership and permission checks
+in item 4 refuse a file another uid owns or others can write, but nothing
+here can tell an operator's file from one a repository put there.
+
+**There is no `dev_preview` default.** `scripts/dev` defaults the
+`dev_preview` pair (and the legacy `FISHHAWK_ACCEPTANCE_PREVIEW_*` pair) into
+the host dispatcher only; this released binary embeds no repository's command
+text. For the interactive session, set the two lines in `.env` (the quoted
+examples in `.env.example`); without them an interactive acceptance dispatch
+refuses `acceptance_provisioner_unregistered`, while the host dispatcher keeps
+its default.
+
+An edit to these lines reaches the session at the next child spawn (startup,
+hot-swap or crash-respawn). A rebuilt shim binary itself needs one `/mcp`
+before this sourcing is live.
 
 ## Layout
 
@@ -242,5 +283,6 @@ A separate binary built from the **backend module**, sibling to `fishhawk-mcp` p
 - **Claude Code's client is not the go-sdk client.** How it handles an unsolicited or subscription-tagged `tools/list_changed` under 2026-07-28 cannot be observed from this repository, so the operator-visible confirmation of a swap stays what it was: a version-returning tool call reflecting the new GitSHA, **re-reading the tool description** rather than relying on a cached one (a cached description is exactly what a missed notification leaves behind).
 - **The default `.env` is the shim binary's checkout, not the session's** (#5592). A session registered against one checkout's `bin/fishhawk-mcp-shim` reads that checkout's `.env`, whichever directory it works in. `--env-file` points elsewhere.
 - **The `.env` checks are a stat before zsh opens the path** (#5592). A file swapped between the two is not caught; the file and its directory are the operator's own.
+- **No provisioner default in the interactive session** (#5885). `scripts/dev` defaults the `dev_preview` pair into the host dispatcher; the shim sources only what `.env` sets, so a `.env` without those lines leaves interactive acceptance dispatch refusing `acceptance_provisioner_unregistered`. See [Acceptance provisioner registrations](#acceptance-provisioner-registrations-5885).
 - **Sourcing needs zsh** (#5592). A host without it gets one warning per spawn and no sourcing; register with `--env-file=` to silence it.
 - **Shim-binary changes still need one manual `/mcp`.** The shim swaps the *child*; a rebuild of the shim itself is still owned by the harness, so a change to `fishhawk-mcp-shim` needs a one-time `/mcp` reconnect like any MCP server change.

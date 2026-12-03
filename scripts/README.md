@@ -2789,10 +2789,14 @@ What it runs:
     stage in another repository under `FISHHAWK_MCP_ALLOWED_ROOTS` runs
     `scripts/dev preview` there, instead of refusing `preview_unconfigured`.
     Neither family reaches the untrusted preview binary: `_preview_branch_env`
-    is an `env -i` exec (§15m(p)). Only the host dispatcher's environment is
-    covered: the interactive MCP session resolves a declared provisioner from
-    the `fishhawk-mcp` process environment, which `scripts/dev` does not build
-    (`.env.example` names the registration step);
+    is an `env -i` exec (§15m(p)). These defaults reach only the host
+    dispatcher's environment: the interactive MCP session resolves a declared
+    provisioner from the `fishhawk-mcp` process environment, which
+    `scripts/dev` does not build. Under `fishhawk-mcp-shim` that environment
+    gets every `FISHHAWK_ACCEPTANCE_PROVISIONER_*` line `.env` sets, with no
+    default (#5885), so set the `dev_preview` pair in `.env` for the
+    interactive path (`backend/cmd/fishhawk-mcp-shim/README.md` § "Acceptance
+    provisioner registrations (#5885)");
   - every `FISHHAWK_AGENT_ENV_*` and `FISHHAWK_ACCEPTANCE_ENV_*` variable, the
     runner's own operator passthrough families.
 

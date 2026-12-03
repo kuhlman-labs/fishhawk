@@ -3403,16 +3403,25 @@ func (a *barrierStartedAudit) AppendChained(ctx context.Context, p audit.ChainAp
 
 // missBarrierArtifacts holds each artifact miss until two handlers have missed, so
 // both go on to their own allocation rather than one seeing the other's artifact.
+// There is no wall-clock fallback: a lone miss waits for the other handler or for
+// test teardown, never proceeding alone to create the artifact the other would then
+// find (#5953).
 type missBarrierArtifacts struct {
 	artifact.Repository
-	mu      sync.Mutex
-	arrived int
-	open    chan struct{}
+	mu       sync.Mutex
+	arrived  int
+	open     chan struct{}
+	openOnce sync.Once
 }
 
-func newMissBarrierArtifacts(inner artifact.Repository) *missBarrierArtifacts {
-	return &missBarrierArtifacts{Repository: inner, open: make(chan struct{})}
+func newMissBarrierArtifacts(t *testing.T, inner artifact.Repository) *missBarrierArtifacts {
+	t.Helper()
+	a := &missBarrierArtifacts{Repository: inner, open: make(chan struct{})}
+	t.Cleanup(a.release)
+	return a
 }
+
+func (a *missBarrierArtifacts) release() { a.openOnce.Do(func() { close(a.open) }) }
 
 func (a *missBarrierArtifacts) GetByHash(ctx context.Context, stageID uuid.UUID, hash string) (*artifact.Artifact, error) {
 	got, err := a.Repository.GetByHash(ctx, stageID, hash)
@@ -3422,15 +3431,61 @@ func (a *missBarrierArtifacts) GetByHash(ctx context.Context, stageID uuid.UUID,
 	a.mu.Lock()
 	a.arrived++
 	if a.arrived == 2 {
-		close(a.open)
+		a.release()
 	}
 	a.mu.Unlock()
 	select {
 	case <-a.open:
 	case <-ctx.Done():
-	case <-time.After(boundedWait):
 	}
 	return got, err
+}
+
+// setupWaitTB is the part of testing.TB waitSetup uses, so a recording fake can
+// drive every branch.
+type setupWaitTB interface {
+	Helper()
+	Fatalf(format string, args ...any)
+	Deadline() (time.Time, bool)
+}
+
+// setupBound is how long a two-server setup step may wait: the test binary's
+// remaining time less boundedWait, capped at 3*boundedWait and floored at
+// boundedWait, or boundedWait alone with no deadline. The cap keeps a genuine hang
+// a named setup failure well inside the binary's -timeout.
+func setupBound(tb setupWaitTB) time.Duration {
+	deadline, ok := tb.Deadline()
+	if !ok {
+		return boundedWait
+	}
+	return max(min(time.Until(deadline)-boundedWait, 3*boundedWait), boundedWait)
+}
+
+// waitSetup waits for a two-server setup barrier. A setup step's failure is never a
+// detection (the waitFor contract), so host load must not fail it (#5953). Its
+// deterministic failure signal is a handler answering before the barrier closes,
+// named with its status and body; setupBound only bounds a genuine hang. A closed
+// barrier wins every tie: it is checked before any response channel, so a response
+// is never consumed here once setup holds. It returns after every Fatalf.
+func waitSetup(tb setupWaitTB, ch <-chan struct{}, what string, doneA, doneB <-chan *httptest.ResponseRecorder) {
+	tb.Helper()
+	select {
+	case <-ch:
+		return
+	default:
+	}
+	bound := setupBound(tb)
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case w := <-doneA:
+		tb.Fatalf("%s: A answered first: %d\n%s", what, w.Code, w.Body.String())
+	case w := <-doneB:
+		tb.Fatalf("%s: B answered first: %d\n%s", what, w.Code, w.Body.String())
+	case <-timer.C:
+		tb.Fatalf("%s: not observed within %s", what, bound)
+	}
 }
 
 // failingStartAudit fails the atomic start append until cleared.
@@ -3480,7 +3535,7 @@ func TestSupplementalPassAllocation_TwoServers_PG(t *testing.T) {
 		barrier := newBarrierStartedAudit(t, p.audits)
 		barrier.arm()
 		a, b := p.newServer(barrier), p.newServer(barrier)
-		misses := newMissBarrierArtifacts(p.arts)
+		misses := newMissBarrierArtifacts(t, p.arts)
 		a.cfg.ArtifactRepo, b.cfg.ArtifactRepo = misses, misses
 		body := p.body(t)
 		doneA, doneB := p.postAsyncTo(a, body), p.postAsyncTo(b, body)
@@ -3553,22 +3608,28 @@ func TestSupplementalPassAllocation_TwoServers_PG(t *testing.T) {
 		}
 		p.assertFailedBOn(t, attempt)
 	})
-	// loserParked has both handlers miss the artifact, then parks B at its allocation
-	// past its own read of an empty round while A wins and blocks in its reviewer.
+	// loserParked has both handlers miss the artifact and park at their own
+	// allocation, then lets A through to win and block in its reviewer. Neither start
+	// can commit until both handlers have read an empty round, and A is let through
+	// only after B is parked, so B's park is past an empty-round read by construction,
+	// not by scheduling luck (#5953). p.s stays built, but these subtests post only to
+	// A and B.
 	loserParked := func(t *testing.T, final reviewStep) (*pgRouteSeam, *Server, <-chan *httptest.ResponseRecorder, <-chan *httptest.ResponseRecorder, chan struct{}, *heldStartAudit) {
 		t.Helper()
 		started, release := make(chan struct{}), make(chan struct{})
 		p := newPGRouteSeam(t, specImplementGatingReviewers, true, heldStep(started, release, final), approveStep)
-		held := newHeldStartAudit(t, p.audits)
-		b := p.newServer(held)
-		misses := newMissBarrierArtifacts(p.arts)
-		p.s.cfg.ArtifactRepo, b.cfg.ArtifactRepo = misses, misses
+		held, heldA := newHeldStartAudit(t, p.audits), newHeldStartAudit(t, p.audits)
+		a, b := p.newServer(heldA), p.newServer(held)
+		misses := newMissBarrierArtifacts(t, p.arts)
+		a.cfg.ArtifactRepo, b.cfg.ArtifactRepo = misses, misses
 		body := p.body(t)
 		doneB := p.postAsyncTo(b, body)
-		done := p.postAsync(body)
-		waitFor(t, held.reached, "setup: B parked at allocation")
-		waitFor(t, started, "setup: A's reviewer")
-		return p, b, done, doneB, release, held
+		doneA := p.postAsyncTo(a, body)
+		waitSetup(t, held.reached, "setup: B parked at allocation", doneA, doneB)
+		waitSetup(t, heldA.reached, "setup: A parked at allocation", doneA, doneB)
+		heldA.open()
+		waitSetup(t, started, "setup: A's reviewer", doneA, doneB)
+		return p, b, doneA, doneB, release, held
 	}
 	t.Run("loser_parked_winner_approves", func(t *testing.T) {
 		p, _, doneA, doneB, release, held := loserParked(t, approveStep)
@@ -3776,4 +3837,125 @@ func (a *heldStartAudit) AppendChainedDeduped(ctx context.Context, p audit.Chain
 func (a *heldStartAudit) AppendChained(ctx context.Context, p audit.ChainAppendParams) (*audit.Entry, error) {
 	a.hold(p.Category)
 	return a.Repository.AppendChained(ctx, p)
+}
+
+// recordingSetupTB records Fatalf rather than stopping, so every waitSetup branch
+// can be asserted, and reports a configurable deadline.
+type recordingSetupTB struct {
+	mu          sync.Mutex
+	deadline    time.Time
+	hasDeadline bool
+	fatals      []string
+}
+
+func (r *recordingSetupTB) Helper() {}
+
+func (r *recordingSetupTB) Fatalf(format string, args ...any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.fatals = append(r.fatals, fmt.Sprintf(format, args...))
+}
+
+func (r *recordingSetupTB) Deadline() (time.Time, bool) { return r.deadline, r.hasDeadline }
+
+func (r *recordingSetupTB) recorded() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.fatals)
+}
+
+// TestWaitSetup_Modes pins every waitSetup branch: the closed barrier (ahead of any
+// buffered response), each handler answering first, and the exhausted bound.
+func TestWaitSetup_Modes(t *testing.T) {
+	setVar(t, &boundedWait, 5*time.Millisecond)
+	liveness := timescale.D(10 * time.Second)
+	answered := func(code int, body string) chan *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		w.Code = code
+		w.Body.WriteString(body)
+		ch := make(chan *httptest.ResponseRecorder, 1)
+		ch <- w
+		return ch
+	}
+	wait := func(t *testing.T, ch chan struct{}, doneA, doneB chan *httptest.ResponseRecorder) []string {
+		t.Helper()
+		tb := &recordingSetupTB{}
+		returned := make(chan struct{})
+		go func() {
+			defer close(returned)
+			waitSetup(tb, ch, "setup: the barrier", doneA, doneB)
+		}()
+		select {
+		case <-returned:
+		case <-time.After(liveness):
+			t.Fatalf("waitSetup never returned within %s", liveness)
+		}
+		return tb.recorded()
+	}
+	t.Run("barrier_closed_wins_over_buffered_responses", func(t *testing.T) {
+		ch := make(chan struct{})
+		close(ch)
+		doneA, doneB := answered(http.StatusCreated, "a"), answered(http.StatusConflict, "b")
+		if got := wait(t, ch, doneA, doneB); len(got) != 0 {
+			t.Fatalf("Fatalf calls = %q, want none on a closed barrier", got)
+		}
+		if len(doneA) != 1 || len(doneB) != 1 {
+			t.Errorf("buffered responses left = A %d, B %d, want both unconsumed", len(doneA), len(doneB))
+		}
+	})
+	for _, tc := range []struct {
+		name, who string
+		a         bool
+	}{{"a_answered_first", "A answered first", true}, {"b_answered_first", "B answered first", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			doneA, doneB := make(chan *httptest.ResponseRecorder, 1), make(chan *httptest.ResponseRecorder, 1)
+			if tc.a {
+				doneA = answered(http.StatusConflict, "review_round_interrupted")
+			} else {
+				doneB = answered(http.StatusConflict, "review_round_interrupted")
+			}
+			got := wait(t, make(chan struct{}), doneA, doneB)
+			if len(got) != 1 {
+				t.Fatalf("Fatalf calls = %q, want exactly one", got)
+			}
+			for _, want := range []string{"setup: the barrier", tc.who, "409", "review_round_interrupted"} {
+				if !strings.Contains(got[0], want) {
+					t.Errorf("Fatalf = %q, want it to name %q", got[0], want)
+				}
+			}
+		})
+	}
+	t.Run("bound_exhausted", func(t *testing.T) {
+		ch := make(chan struct{})
+		t.Cleanup(func() { close(ch) })
+		got := wait(t, ch, make(chan *httptest.ResponseRecorder, 1), make(chan *httptest.ResponseRecorder, 1))
+		if len(got) != 1 {
+			t.Fatalf("Fatalf calls = %q, want exactly one", got)
+		}
+		if want := "setup: the barrier: not observed within " + boundedWait.String(); got[0] != want {
+			t.Errorf("Fatalf = %q, want %q", got[0], want)
+		}
+	})
+}
+
+// TestSetupBound pins setupBound: boundedWait with no deadline, the 3*boundedWait
+// cap far from it, the remaining time less boundedWait between the two, and the
+// boundedWait floor near it. boundedWait is pinned so the cases hold at any scale.
+func TestSetupBound(t *testing.T) {
+	setVar(t, &boundedWait, 20*time.Second)
+	at := func(d time.Duration) *recordingSetupTB {
+		return &recordingSetupTB{deadline: time.Now().Add(d), hasDeadline: true}
+	}
+	if got := setupBound(&recordingSetupTB{}); got != boundedWait {
+		t.Errorf("no deadline: bound = %s, want boundedWait %s", got, boundedWait)
+	}
+	if got := setupBound(at(10 * time.Minute)); got != 3*boundedWait {
+		t.Errorf("deadline 10m out: bound = %s, want the 3*boundedWait cap %s", got, 3*boundedWait)
+	}
+	if got := setupBound(at(50 * time.Second)); got <= boundedWait || got > 30*time.Second {
+		t.Errorf("deadline 50s out: bound = %s, want the remaining time less boundedWait, in (%s, 30s]", got, boundedWait)
+	}
+	if got := setupBound(at(time.Second)); got != boundedWait {
+		t.Errorf("deadline 1s out: bound = %s, want the boundedWait floor %s", got, boundedWait)
+	}
 }
