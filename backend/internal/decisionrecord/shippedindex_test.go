@@ -79,7 +79,7 @@ var shippedLinks = map[string]struct{ supersedes, supersededBy, amends, amendedB
 	"ADR-109": {nil, nil, []string{"ADR-093"}, []string{"ADR-150", "ADR-152"}},
 	"ADR-041": {nil, nil, []string{"ADR-032"}, []string{"ADR-116"}},
 	"ADR-055": {nil, nil, nil, []string{"ADR-113", "ADR-132"}},
-	"ADR-063": {nil, nil, nil, []string{"ADR-115", "ADR-149"}},
+	"ADR-063": {nil, nil, nil, []string{"ADR-115", "ADR-149", "ADR-161"}},
 	"ADR-068": {nil, nil, nil, []string{"ADR-118"}},
 	"ADR-084": {nil, nil, nil, []string{"ADR-118", "ADR-120", "ADR-139", "ADR-143", "ADR-147"}},
 	"ADR-092": {[]string{"ADR-090"}, []string{"ADR-093"}, nil, []string{"ADR-115", "ADR-150", "ADR-157"}},
@@ -146,13 +146,15 @@ var shippedLinks = map[string]struct{ supersedes, supersededBy, amends, amendedB
 	"ADR-152": {nil, nil, []string{"ADR-017", "ADR-090", "ADR-093", "ADR-109"}, []string{"ADR-156"}},
 	"ADR-153": {nil, nil, []string{"ADR-080", "ADR-099"}, []string{"ADR-155"}},
 	// ADR-154, ratified 2026-11-29 (relations from its record-metadata line, ADR-113 D3).
-	"ADR-154": {nil, nil, []string{"ADR-094"}, nil},
+	"ADR-154": {nil, nil, []string{"ADR-094"}, []string{"ADR-161"}},
 	// ADR-155, ratified 2026-11-29 (relations from its record-metadata line, ADR-113 D3).
 	"ADR-155": {nil, nil, []string{"ADR-080", "ADR-081", "ADR-089", "ADR-097", "ADR-099", "ADR-153"}, nil},
 	// ADR-156, ratified 2026-11-29 (relations from its record-metadata line, ADR-113 D3).
 	"ADR-156": {nil, nil, []string{"ADR-150", "ADR-152"}, nil},
 	// ADR-157, ratified 2026-11-30 (relations from its record-metadata line, ADR-113 D3).
 	"ADR-157": {nil, nil, []string{"ADR-090", "ADR-092", "ADR-093", "ADR-112"}, nil},
+	// ADR-161, ratified 2026-12-03 (relations from its record-metadata line, ADR-113 D3).
+	"ADR-161": {nil, nil, []string{"ADR-063", "ADR-154"}, nil},
 	// The Captain's 2026-10-23 status rulings (ADR-041 amends ADR-032).
 	"ADR-032": {nil, nil, nil, []string{"ADR-041"}},
 }

@@ -1,0 +1,14 @@
+{
+  "kind": "action",
+  "repository": "kuhlman-labs/fishhawk",
+  "step": "Restart the C10 first-officer session after the env change",
+  "command": "scripts/dev restart --session c10",
+  "blocks": [
+    { "kind": "pull_request", "ref": "5830" },
+    { "kind": "campaign", "ref": "5e6f2278-0000-4000-8000-000000000001" }
+  ],
+  "retire_when": [
+    { "predicate": "campaign_terminal", "ref": "5e6f2278-0000-4000-8000-000000000001" }
+  ],
+  "seat_label": "C10 first officer"
+}

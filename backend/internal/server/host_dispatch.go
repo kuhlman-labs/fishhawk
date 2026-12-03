@@ -110,12 +110,22 @@ const hostDispatchHoldRetry = "re-dispatch once the ops monitor clears the condi
 // request sent a capacity that differs from the host's governing capacity:
 // it names both values and the governing source. The request's capacity is
 // validated but never sizes admission.
+//
+// AllStop / AllStopUnavailable (ADR-151 D5, #5710) ride ONLY the idempotent
+// {transitioned:false} arms (the early already-dispatched arm and the
+// post-CAS StageStateChangedError re-load arm): the stops binding the run's
+// repository under the caller-aware render, or all_stop_unavailable when the
+// stop read failed. The marker still answers 200 there (slot waiters
+// recognise their own admission by it); the MCP client turns either field
+// into a refusal, so no spawner re-spawns a dead runner under a stop.
 type hostDispatchResponse struct {
-	Transitioned    bool                     `json:"transitioned"`
-	StageState      string                   `json:"stage_state"`
-	BaseBranch      string                   `json:"base_branch,omitempty"`
-	Concurrency     *hostDispatchConcurrency `json:"concurrency,omitempty"`
-	CapacityWarning *hostCapacityWarning     `json:"capacity_warning,omitempty"`
+	Transitioned       bool                     `json:"transitioned"`
+	StageState         string                   `json:"stage_state"`
+	BaseBranch         string                   `json:"base_branch,omitempty"`
+	Concurrency        *hostDispatchConcurrency `json:"concurrency,omitempty"`
+	CapacityWarning    *hostCapacityWarning     `json:"capacity_warning,omitempty"`
+	AllStop            *allStopBlock            `json:"all_stop,omitempty"`
+	AllStopUnavailable bool                     `json:"all_stop_unavailable,omitempty"`
 }
 
 // handleHostDispatchStage implements
@@ -198,14 +208,31 @@ type hostDispatchResponse struct {
 // ended by a run_dispatch_hold_cleared row stamped for it, or by a newer
 // legacy unstamped one; an until_merged hold whose targets all merged is
 // released by the marker's own write-capable read first, #4762) returns a
-// plain 409 run_dispatch_held, right
-// after the state switch and BEFORE the fan-in verify hold, the superseded
+// plain 409 run_dispatch_held, after
+// the state switch and the repository all stop (#5710), and BEFORE the
+// fan-in verify hold, the superseded
 // pass, the host memory hold, the campaign dispatch hold and the CAS / slot
 // admission, so it commits nothing and takes no queue row; an MCP slot waiter
 // re-POSTing the marker stops on it. The idempotent `dispatched` arm is
 // exempt. A hold read error answers 500 dependency_check_failed. There is no
 // per-dispatch override: POST /v0/runs/{held_run_id}/dispatch-hold action
 // clear is the operator's audited override (guardRunDispatchHold).
+//
+// Repository all stop (ADR-151 D5, E116.1 / #5710): a stage of ANY type in
+// either admissible arm whose run's repository is bound by an engaged stop
+// (allstop.Binds over the run's admission scope: an untenanted run sees every
+// partition's stops) answers 409 repository_all_stop, or 503
+// repository_all_stop_unavailable when the stop read fails, right after the
+// state switch and BEFORE the operator per-run dispatch hold, the fan-in
+// verify hold, the superseded pass, the host memory hold, the campaign
+// dispatch hold and the CAS / slot admission, so it commits nothing and takes
+// no queue row. A refused local stage stays awaiting_host_dispatch, and the
+// host dispatcher re-posts it on its first tick after the release. The
+// idempotent `dispatched` arm (and the post-CAS StageStateChangedError
+// re-load arm) still answers 200 {transitioned:false} but carries the
+// all_stop block (or all_stop_unavailable: true), which the MCP client turns
+// into a refusal to re-spawn. A running or terminal stage keeps its 409
+// dispatch_not_admissible. See guardRepositoryAllStop.
 //
 // Superseded merge-candidate pass (#4811): an IMPLEMENT stage in either
 // admissible arm whose live verify-only pass was triggered for a head that a
@@ -590,6 +617,8 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 		// Idempotent no-op: a spawn attempt already exists. The manual
 		// dead-runner re-dispatch lands here; the caller proceeds and re-spawns
 		// — so it needs the derived base too, exactly as the transitioned arm.
+		// Under a repository all stop it carries the all_stop block, so the
+		// caller does NOT re-spawn (#5710); the state is left untouched.
 		//
 		// ADR-156 approval condition C1: a crash after the slot-grant CAS and
 		// before its post-CAS re-check or undo leaves this stage dispatched; a
@@ -600,11 +629,7 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 		if s.refuseMergeWindowPassDispatched(w, r, runRow, stage, &postUnlock) { // ADR-156 C1 dispatched-arm window check
 			return
 		}
-		s.writeJSON(w, r, http.StatusOK, hostDispatchResponse{
-			Transitioned: false,
-			StageState:   string(stage.State),
-			BaseBranch:   baseBranch,
-		})
+		s.writeJSON(w, r, http.StatusOK, s.hostDispatchIdempotent(r, runRow, stage.State, baseBranch))
 		return
 	case run.StageStatePending, run.StageStateAwaitingHostDispatch:
 		// Admissible: mark the spawn. Fall through to the CAS below.
@@ -617,12 +642,21 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// Repository all stop (ADR-151 D5, #5710): the FIRST pre-admission hold,
+	// after the state switch (so the idempotent dispatched arm above answers
+	// 200 with the block instead) and BEFORE every later hold and the CAS /
+	// slot admission, so a refused stage commits nothing and takes no queue
+	// row. A read error fails closed with 503. See guardRepositoryAllStop.
+	if s.guardRepositoryAllStop(w, r, runRow) {
+		return
+	}
+
 	// Operator per-run dispatch hold (E110.50 / #5486): a hold on this run, or
 	// on any DecomposedFrom / ParentRunID ancestor (at most
 	// maxCampaignAncestorDepth hops), refuses EVERY stage type with a plain
 	// 409 run_dispatch_held, so an MCP slot waiter stops. After the state
 	// switch (the idempotent dispatched arm stays exempt, so in-flight work
-	// is never touched) and BEFORE every later hold and the CAS / slot
+	// is never touched) and the repository all stop, and BEFORE every later hold and the CAS / slot
 	// admission, so a held stage commits nothing and takes no queue row. A
 	// read error answers 500 dependency_check_failed. See run_dispatch_hold.go.
 	if refusal := s.guardRunDispatchHold(r.Context(), runRow, stage); refusal != nil {
@@ -800,11 +834,9 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 					if s.refuseMergeWindowPassDispatched(w, r, runRow, cur, &postUnlock) { // ADR-156 C1 re-load dispatched-arm window check
 						return
 					}
-					s.writeJSON(w, r, http.StatusOK, hostDispatchResponse{
-						Transitioned: false,
-						StageState:   string(cur.State),
-						BaseBranch:   baseBranch,
-					})
+					// The same idempotent arm as the early dispatched one,
+					// so it carries the all_stop block too (V6b, #5710).
+					s.writeJSON(w, r, http.StatusOK, s.hostDispatchIdempotent(r, runRow, cur.State, baseBranch))
 					return
 				}
 				s.writeError(w, r, http.StatusConflict, "dispatch_not_admissible",
@@ -870,6 +902,43 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 		Concurrency:     slot,
 		CapacityWarning: capWarning,
 	})
+}
+
+// guardRepositoryAllStop is the marker's repository all stop refusal
+// (ADR-151 D5, #5710). It reads the stops binding runRow.Repo for the run's
+// admission scope (runRow.AccountID: an untenanted run sees every partition's
+// stops, a tenanted one its own partition's and the untenanted partition's)
+// and, when any binds, answers 409 repository_all_stop under the caller-aware
+// render. A read failure (or an unparseable run account) answers 503
+// repository_all_stop_unavailable: the marker never admits on an unreadable
+// record. It reports whether it wrote a refusal. Inert (false) without a
+// store. It changes no state, so a refused stage keeps its observed state.
+func (s *Server) guardRepositoryAllStop(w http.ResponseWriter, r *http.Request, runRow *run.Run) bool {
+	stops, err := s.repositoryAllStop(r.Context(), runRow.AccountID, runRow.Repo)
+	if err != nil {
+		s.writeRepositoryAllStopUnavailable(w, r, runRow.Repo, err)
+		return true
+	}
+	if len(stops) > 0 {
+		s.writeRepositoryAllStop(w, r, runRow.Repo, stops)
+		return true
+	}
+	return false
+}
+
+// hostDispatchIdempotent is the 200 {transitioned:false} body of both
+// idempotent arms (the early already-dispatched arm and the post-CAS
+// StageStateChangedError re-load arm). It carries the run's all_stop block,
+// or all_stop_unavailable: true on a read failure (#5710), so the MCP
+// client refuses to re-spawn under a stop; it transitions nothing either way.
+func (s *Server) hostDispatchIdempotent(r *http.Request, runRow *run.Run, state run.StageState, baseBranch string) hostDispatchResponse {
+	resp := hostDispatchResponse{
+		Transitioned: false,
+		StageState:   string(state),
+		BaseBranch:   baseBranch,
+	}
+	resp.AllStop, resp.AllStopUnavailable = s.allStopStatusBlock(r.Context(), IdentityFrom(r.Context()), runRow.AccountID, runRow.Repo)
+	return resp
 }
 
 // parseHostDispatchIDs parses the run_id / stage_id path values, answering

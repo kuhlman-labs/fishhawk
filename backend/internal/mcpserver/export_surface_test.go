@@ -17,7 +17,7 @@ import (
 // FuncDecls, TypeSpecs and ValueSpecs), not transcribed, so a drift between
 // an estimate and reality would surface as a test written from the tree.
 //
-// The bulk of these 392 names are tool I/O request/response structs. The MCP
+// The bulk of these 393 names are tool I/O request/response structs. The MCP
 // SDK's jsonschema reflection requires each tool's input/output type — and
 // its fields — to be EXPORTED to build the tool's schema, so unexporting them
 // would break tool registration. In `package main` their exportedness was
@@ -41,6 +41,13 @@ var exportBaseline = []string{
 	"AcceptanceTranscriptCriterion",
 	"AcceptanceTranscriptRequest",
 	"AcceptanceTranscriptStatus",
+	// ADR-151 D5 (E116.1 / #5710): fishhawk_all_stop's I/O and the client
+	// mirrors of the backend's all_stop block (one stop, and who may release
+	// it), exported for the SDK's jsonschema reflection like every DTO.
+	"AllStopInput",
+	"AllStopOutput",
+	"AllStopReleaseBy",
+	"AllStopStop",
 	"AnswerClarificationInput",
 	"AnswerClarificationOutput",
 	// E75.5 / #3733: fishhawk_answer_divergence's I/O and the client mirror of
@@ -443,6 +450,8 @@ var exportBaseline = []string{
 	"RerunReviewInput",
 	"RerunReviewOutput",
 	"RerunReviewResult",
+	// #5885: test seam for the fishhawk-mcp-shim cross-boundary test; carries no command text.
+	"ResolveAcceptanceProvisioner",
 	// E83.53 / #4086: fishhawk_resolve_concerns' I/O structs and the client
 	// mirrors of POST /v0/runs/{run_id}/concerns/resolve. Exported because
 	// ResolveConcernsOutput embeds ResolveConcernsResult, which embeds
@@ -481,6 +490,10 @@ var exportBaseline = []string{
 	"ReviveRunOutput",
 	"ReviveRunResult",
 	"Run",
+	// ADR-151 D5 (E116.1 / #5710): the client mirror of the backend's
+	// all_stop block (run.all_stop, the campaign status block and the
+	// host-dispatch marker's field).
+	"RunAllStop",
 	"RunAutoAdvance",
 	"RunChildrenInput",
 	"RunChildrenOutput",

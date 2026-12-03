@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/mcpserver"
 )
 
 // TestFakeChildProcess is the re-exec test-helper: when GO_FAKE_CHILD=1 the test
@@ -77,12 +79,18 @@ func TestFakeChildProcess(t *testing.T) {
 	}
 }
 
-// echoedEnvKeys are the variables an echo_env child reports (#5592): the two
-// sourced host keys, the shim's own token, and two keys a fixture .env sets
-// that must never reach the child.
+// echoedEnvKeys are the variables an echo_env child reports (#5592, #5885):
+// the two sourced host keys, the sourced dev_preview provisioner registrations,
+// the shim's own token, and keys a fixture .env sets that must never reach the
+// child (including the legacy preview variable and a FISHHAWK_AGENT_ENV_* key).
 var echoedEnvKeys = []string{
 	hostLabelKey, hostCapacityKey, "FISHHAWK_API_TOKEN",
 	"FISHHAWK_HOST_DISPATCH_STATE_DIR", "FISHHAWK_DOTENV_ONLY_PROBE", "FAKE_MARKER",
+	"FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD",
+	"FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_TEARDOWN_CMD",
+	"FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_TIMEOUT_SECS",
+	"FISHHAWK_ACCEPTANCE_PREVIEW_CMD",
+	"FISHHAWK_AGENT_ENV_DOTENV_PROBE",
 }
 
 // envProbe is one echoed variable.
@@ -538,13 +546,23 @@ const (
 	fixtureDotenvProbe = "from-dotenv"
 )
 
-// isolateHostEnv gives the shim a known token and NO host keys, so whatever
-// the child reports for them can only have come from the .env (C6). t.Setenv
-// registers the restore; the unset follows it, so these tests are not parallel.
+// isolateHostEnv gives the shim a known token, NO host keys and NO
+// provisioner registration (#5885), so whatever the child reports for them can
+// only have come from the .env (C6): every FISHHAWK_ACCEPTANCE_PROVISIONER_*
+// and FISHHAWK_ACCEPTANCE_PREVIEW_* variable this host set is unset too.
+// t.Setenv registers the restore; the unset follows it, so these tests are not
+// parallel.
 func isolateHostEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("FISHHAWK_API_TOKEN", fixtureShimToken)
-	for _, k := range []string{hostLabelKey, hostCapacityKey, "FISHHAWK_HOST_DISPATCH_STATE_DIR", "FISHHAWK_DOTENV_ONLY_PROBE"} {
+	keys := []string{hostLabelKey, hostCapacityKey, "FISHHAWK_HOST_DISPATCH_STATE_DIR", "FISHHAWK_DOTENV_ONLY_PROBE", "FISHHAWK_AGENT_ENV_DOTENV_PROBE"}
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(k, "FISHHAWK_ACCEPTANCE_PROVISIONER_") || strings.HasPrefix(k, "FISHHAWK_ACCEPTANCE_PREVIEW_") {
+			keys = append(keys, k)
+		}
+	}
+	for _, k := range keys {
 		t.Setenv(k, "")
 		_ = os.Unsetenv(k)
 	}
@@ -678,7 +696,7 @@ func assertHostEnv(t *testing.T, env map[string]envProbe, label, capacity string
 	}
 	for _, k := range []string{"FISHHAWK_DOTENV_ONLY_PROBE", "FISHHAWK_HOST_DISPATCH_STATE_DIR"} {
 		if got := env[k]; got.Set {
-			t.Errorf("child %s = %+v, want unset: only the two host keys are ever sourced", k, got)
+			t.Errorf("child %s = %+v, want unset: only the host keys and the FISHHAWK_ACCEPTANCE_PROVISIONER_* family are ever sourced", k, got)
 		}
 	}
 }
@@ -833,6 +851,106 @@ func TestShimRereadsDotenvOnCrashRespawn(t *testing.T) {
 	_, env = c.callEnv(4, "probe")
 	assertHostEnv(t, env, "dotenv-label-3", "4")
 	c.assertNoDotenvLeak(logs.String())
+}
+
+// TestShimSourcesProvisionerFamilyFromDotenv is the cross-boundary test for
+// #5885: a checkout .env, the real zsh evaluator, run()'s spawn env, the exec'd
+// child's actual environment, and mcpserver's real provisioning resolver fed
+// that environment. Arm (a) is the done-means: a .env registering dev_preview
+// resolves (spec, registered) in the child, with both values carried byte for
+// byte (a space and embedded quotes included). Arm (b) is the pre-change
+// shape, (spec, unregistered). Arm (c) shows a registration-env value winning
+// per variable.
+func TestShimSourcesProvisionerFamilyFromDotenv(t *testing.T) {
+	requireZsh(t)
+	const (
+		cmdKey      = "FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD"
+		teardownKey = "FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_TEARDOWN_CMD"
+		timeoutKey  = "FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_TIMEOUT_SECS"
+		legacyKey   = "FISHHAWK_ACCEPTANCE_PREVIEW_CMD"
+		agentKey    = "FISHHAWK_AGENT_ENV_DOTENV_PROBE"
+		cmdValue    = `scripts/dev preview --label "a b"`
+		tdValue     = `scripts/dev preview-down 'x y'`
+	)
+	pair := []string{
+		cmdKey + `='scripts/dev preview --label "a b"'`,
+		teardownKey + `="scripts/dev preview-down 'x y'"`,
+	}
+	others := []string{
+		timeoutKey + "=",
+		legacyKey + "=legacy-preview-up",
+		agentKey + "=agent-env-probe",
+	}
+	resolve := func(env map[string]envProbe) (string, bool) {
+		return mcpserver.ResolveAcceptanceProvisioner(func(k string) string { return env[k].Value }, "dev_preview")
+	}
+	shim := func(t *testing.T, lines ...string) (map[string]envProbe, string) {
+		t.Helper()
+		dir := t.TempDir()
+		childPath := filepath.Join(dir, "child.sh")
+		writeChildScript(t, childPath, "A", "echo_env")
+		envFile := writeFixtureDotenv(t, dir, "dotenv-label", lines...)
+		c, logs := startShimRun(t, "--child", childPath, "--env-file", envFile, "--state-dir", filepath.Join(dir, "state"), "--poll-interval", "1h")
+		_, env := c.callEnv(2, "probe")
+		assertHostEnv(t, env, "dotenv-label", "4")
+		c.assertNoDotenvLeak(logs.String())
+		return env, logs.String()
+	}
+
+	t.Run("a: .env registers dev_preview", func(t *testing.T) {
+		isolateHostEnv(t)
+		env, logs := shim(t, append(append([]string{}, pair...), others...)...)
+		if got := env[cmdKey]; !got.Set || got.Value != cmdValue {
+			t.Errorf("child %s = %+v, want %q byte for byte", cmdKey, got, cmdValue)
+		}
+		if got := env[teardownKey]; !got.Set || got.Value != tdValue {
+			t.Errorf("child %s = %+v, want %q byte for byte", teardownKey, got, tdValue)
+		}
+		for _, k := range []string{timeoutKey, legacyKey, agentKey} {
+			if got := env[k]; got.Set {
+				t.Errorf("child %s = %+v, want unset (empty, legacy or non-family)", k, got)
+			}
+		}
+		if !strings.Contains(logs, cmdKey) || !strings.Contains(logs, teardownKey) {
+			t.Errorf("stderr does not name both sourced keys:\n%s", logs)
+		}
+		for _, v := range []string{"scripts/dev", "a b", "x y", "legacy-preview-up", "agent-env-probe"} {
+			if strings.Contains(logs, v) {
+				t.Errorf("stderr leaks the value %q:\n%s", v, logs)
+			}
+		}
+		if source, registered := resolve(env); source != "spec" || !registered {
+			t.Errorf("the child's env resolves dev_preview to (%q, %v), want (spec, true)", source, registered)
+		}
+	})
+
+	t.Run("b: .env without the family", func(t *testing.T) {
+		isolateHostEnv(t)
+		env, _ := shim(t, others[1:]...)
+		for _, k := range []string{cmdKey, teardownKey} {
+			if got := env[k]; got.Set {
+				t.Errorf("child %s = %+v, want unset", k, got)
+			}
+		}
+		if source, registered := resolve(env); source != "spec" || registered {
+			t.Errorf("the child's env resolves dev_preview to (%q, %v), want (spec, false)", source, registered)
+		}
+	})
+
+	t.Run("c: registration env wins per variable", func(t *testing.T) {
+		isolateHostEnv(t)
+		t.Setenv(cmdKey, "registration-up")
+		env, _ := shim(t, append(append([]string{}, pair...), others...)...)
+		if got := env[cmdKey]; !got.Set || got.Value != "registration-up" {
+			t.Errorf("child %s = %+v, want the registration's value", cmdKey, got)
+		}
+		if got := env[teardownKey]; !got.Set || got.Value != tdValue {
+			t.Errorf("child %s = %+v, want the .env's %q", teardownKey, got, tdValue)
+		}
+		if source, registered := resolve(env); source != "spec" || !registered {
+			t.Errorf("the child's env resolves dev_preview to (%q, %v), want (spec, true)", source, registered)
+		}
+	})
 }
 
 // TestShimMainProcess is the re-exec helper for the default-env-file tests:

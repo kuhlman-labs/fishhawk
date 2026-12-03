@@ -280,6 +280,16 @@ var mcpToolScopes = map[string]mcpToolScopeRule{
 	// check, so no runBoundSubjectOK.
 	"fishhawk_hold_dispatch": {anyOf: []string{"write:runs"}},
 
+	// fishhawk_all_stop (ADR-151 D5, E116.1 / #5710) dials THREE endpoints:
+	// action=status GETs /v0/all-stop (repository_all_stop_verbs.go
+	// handleGetAllStop: requireWriteScope("read:runs")) and engage / release
+	// POST /v0/all-stop/{engage,release} (allStopVerbGuard:
+	// requireWriteScope("write:runs")). Any-of across them; the inner REST
+	// call stays authoritative for the action invoked. Every handler refuses a
+	// run-bound subject 403 run_token_forbidden by prefix before its scope
+	// check, so no runBoundSubjectOK.
+	"fishhawk_all_stop": {anyOf: []string{"read:runs", "write:runs"}},
+
 	// escape.go handleRecordEscape (E94.3 / #4694, ADR-117 D3 + A1): the
 	// handler refuses ANY run-bound subject 403 run_token_forbidden before its
 	// requireWriteScope("write:runs"), so no runBoundSubjectOK.

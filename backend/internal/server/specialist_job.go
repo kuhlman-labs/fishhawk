@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -15,10 +16,12 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/allstop"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaign"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concurrency"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/firstofficer"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/specialistjob"
 )
 
@@ -328,6 +331,12 @@ func (s *Server) writeSpecialistJobStoreError(w http.ResponseWriter, r *http.Req
 // subject naming neither is refused before any store call. The requester is
 // derived from the authenticated identity and is NEVER read from the body (the
 // closed request schema refuses a requester member).
+//
+// Repository all stop (ADR-151 D5, #5710): after the scope, seat and
+// campaign-visibility checks and before Create / CreateCompleted, every
+// repository the request names is checked (guardSpecialistJobAllStop), and
+// any stopped one answers 409 repository_all_stop naming it; a read error is
+// 503 repository_all_stop_unavailable. Nothing is created either way.
 func (s *Server) handleRequestSpecialistJob(w http.ResponseWriter, r *http.Request) {
 	if !s.specialistJobsConfigured(w, r) {
 		return
@@ -375,6 +384,9 @@ func (s *Server) handleRequestSpecialistJob(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if req.Subject.CampaignID != "" && !s.specialistJobCampaignVisible(w, r, req.Subject.CampaignID, id.AccountID) {
+		return
+	}
+	if s.guardSpecialistJobAllStop(w, r, req.Subject, acct, false) {
 		return
 	}
 	requester := specialistjob.Requester{
@@ -440,6 +452,133 @@ func (s *Server) specialistJobSubjectInSeat(w http.ResponseWriter, r *http.Reque
 		}
 	}
 	return true
+}
+
+// specialistJobRepo is one repository a specialist-job subject names, for
+// the all-stop guard. proven is true only when the repository came from a
+// subject.campaign_id that passed specialistJobCampaignVisible or a
+// subject.run_id in the requester's own partition: only then may the 409
+// render the stop's prose (R7). A repository named directly in subject.repo
+// is not proven visible.
+type specialistJobRepo struct {
+	repo   string
+	proven bool
+}
+
+// specialistJobSubjectRepos resolves every repository subj names, keyed to
+// the job's (or requester's) partition acct:
+//
+//   - subject.repo, as named (not proven visible);
+//   - subject.run_id's run repository, ONLY when the run's account IS NOT
+//     DISTINCT FROM acct (the store's own subject-run predicate,
+//     specialistjob/store.go appendEntry). A foreign-account or unknown run
+//     contributes nothing, so the store's ErrSubjectRunNotFound gives the
+//     existing 404 and no stop is disclosed;
+//   - subject.campaign_id's campaign repository, ONLY when the campaign's
+//     account equals acct (the create path has already proven that through
+//     specialistJobCampaignVisible; admission re-checks it on the stored
+//     subject).
+//
+// A repository named twice is listed once, proven if any source proves it.
+// Any read error other than not-found is returned, so the guard fails closed.
+func (s *Server) specialistJobSubjectRepos(ctx context.Context, subj specialistjob.Subject, acct *uuid.UUID) ([]specialistJobRepo, error) {
+	var out []specialistJobRepo
+	add := func(repo string, proven bool) {
+		if repo == "" {
+			return
+		}
+		for i := range out {
+			if out[i].repo == repo {
+				out[i].proven = out[i].proven || proven
+				return
+			}
+		}
+		out = append(out, specialistJobRepo{repo: repo, proven: proven})
+	}
+	add(subj.Repo, false)
+	if subj.RunID != "" && s.cfg.RunRepo != nil {
+		if rid, perr := uuid.Parse(subj.RunID); perr == nil {
+			rr, err := s.cfg.RunRepo.GetRun(ctx, rid)
+			switch {
+			case errors.Is(err, run.ErrNotFound):
+				// Contributes nothing: the store answers 404.
+			case err != nil:
+				return nil, fmt.Errorf("all stop: read subject run %s: %w", rid, err)
+			default:
+				runPartition, aerr := allStopPartition(rr.AccountID)
+				if aerr == nil && allstop.SamePartition(runPartition, acct) {
+					add(rr.Repo, true)
+				}
+			}
+		}
+	}
+	if subj.CampaignID != "" && s.cfg.CampaignRepo != nil {
+		if cid, perr := uuid.Parse(subj.CampaignID); perr == nil {
+			cacct, err := s.cfg.CampaignRepo.GetCampaignAccountID(ctx, cid)
+			if errors.Is(err, campaign.ErrNotFound) {
+				return out, nil
+			}
+			if err != nil {
+				return nil, fmt.Errorf("all stop: read subject campaign %s account: %w", cid, err)
+			}
+			campaignPartition, aerr := allStopPartition(cacct)
+			if aerr != nil || !allstop.SamePartition(campaignPartition, acct) {
+				return out, nil
+			}
+			c, err := s.cfg.CampaignRepo.GetCampaign(ctx, cid)
+			switch {
+			case errors.Is(err, campaign.ErrNotFound):
+				// Contributes nothing: deleted between the two reads.
+			case err != nil:
+				return nil, fmt.Errorf("all stop: read subject campaign %s: %w", cid, err)
+			default:
+				add(c.Repo, true)
+			}
+		}
+	}
+	return out, nil
+}
+
+// guardSpecialistJobAllStop refuses a specialist-job request or admission
+// while a repository all stop binds ANY repository the subject names
+// (ADR-151 D5, #5710), keyed to acct's admission scope. A stop answers 409
+// repository_all_stop naming the stopped repository; its stop entries render
+// the caller-aware prose only for a repository proven visible, else stop ids
+// and release_by only (renderIDsOnly, R7). idsOnly forces renderIDsOnly for
+// every repository (the admission route: its caller is not shown to have
+// passed the creator's visibility checks). A subject or stop read error
+// answers 503 repository_all_stop_unavailable. It reports whether it wrote a
+// refusal. Inert (false) without a stop store.
+func (s *Server) guardSpecialistJobAllStop(w http.ResponseWriter, r *http.Request, subj specialistjob.Subject, acct *uuid.UUID, idsOnly bool) bool {
+	if s.cfg.AllStopStore == nil {
+		return false
+	}
+	repos, err := s.specialistJobSubjectRepos(r.Context(), subj, acct)
+	if err != nil {
+		s.writeRepositoryAllStopUnavailable(w, r, subj.Repo, err)
+		return true
+	}
+	acctStr := ""
+	if acct != nil {
+		acctStr = acct.String()
+	}
+	for _, src := range repos {
+		stops, err := s.repositoryAllStop(r.Context(), acctStr, src.repo)
+		if err != nil {
+			s.writeRepositoryAllStopUnavailable(w, r, src.repo, err)
+			return true
+		}
+		if len(stops) == 0 {
+			continue
+		}
+		var opts []allStopRenderOption
+		if idsOnly || !src.proven {
+			opts = append(opts, renderIDsOnly)
+		}
+		s.writeRepositoryAllStop(w, r, src.repo, stops, opts...)
+		return true
+	}
+	return false
 }
 
 // specialistJobCampaignVisible requires the subject campaign to exist in the
@@ -509,6 +648,15 @@ func (s *Server) handleGetSpecialistJob(w http.ResponseWriter, r *http.Request) 
 // entry, else fishhawkd's default, else concurrency.DefaultVerifyLimit. An
 // untenanted declaration never sizes a tenanted caller's group. A read error
 // WARN-logs and falls back as the marker does.
+//
+// Repository all stop (ADR-151 D5, #5710): with a stop store wired, the job
+// is read (account-scoped) before AdmitJob. A queued job moving to running,
+// and a running job presented with a different nonce (a takeover), are
+// checked over every repository in the STORED subject; a stop answers 409
+// repository_all_stop (stop ids and release_by only) and a read error 503,
+// before AdmitJob, so the job stays queued or stays with its holder. A
+// running job presenting its own execution nonce is a heartbeat and is
+// exempt, so a job admitted before the stop drains.
 func (s *Server) handleAdmitSpecialistJob(w http.ResponseWriter, r *http.Request) {
 	if !s.specialistJobsConfigured(w, r) {
 		return
@@ -540,6 +688,18 @@ func (s *Server) handleAdmitSpecialistJob(w http.ResponseWriter, r *http.Request
 		s.writeError(w, r, http.StatusBadRequest, "validation_failed",
 			"host must be 1..253 bytes and nonce 1..128 bytes", nil)
 		return
+	}
+	if s.cfg.AllStopStore != nil {
+		job, err := s.cfg.SpecialistJobs.Get(r.Context(), acct, jobID)
+		if err != nil {
+			s.writeSpecialistJobStoreError(w, r, err)
+			return
+		}
+		fresh := job.State == specialistjob.StateQueued ||
+			(job.State == specialistjob.StateRunning && job.ExecutionNonce != in.Nonce)
+		if fresh && s.guardSpecialistJobAllStop(w, r, job.Subject, acct, true) {
+			return
+		}
 	}
 	id := IdentityFrom(r.Context())
 	limits, read := s.readHostLimits(r.Context(), id.AccountID, in.Host)

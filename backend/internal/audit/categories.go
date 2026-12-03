@@ -585,6 +585,21 @@ import "sort"
 // re-add them by hand. The same change adds return_to_place to
 // merge_queue_resumed's action list: the restart resume finishing a window
 // refusal's return of a verifying entry to its place (ADR-156 X2).
+// E119.1 / #5933 (ADR-159 D1 Storage) added the five captain-request
+// categories: captain_request_raised, captain_request_answered,
+// captain_request_withdrawn, captain_request_dismissed and
+// captain_request_retired. They are GLOBAL-chain entries (RunID nil) keyed by
+// payload.repository, written by backend/internal/captainrequest's Desk via
+// AppendGlobalChainedTx in the transaction that makes the transition. The
+// chain is authoritative; the captain_requests table (0128) is rebuilt from
+// them. They are INTERNAL, not issue-comment surfaces, and no production
+// writer exists until #5934. They are NOT YET classified for run-bound reads:
+// an interim deviation from ADR-106. Once written, the generic GET /v0/audit
+// feed would return their payloads (question, detail, command, notes) to
+// read:audit agent and run-bound identities. The first production writer
+// (#5934) must add the withhold (a withholdScopeOverlapFromRunBound entry) or
+// the ADR-106 classification, and the CAPTAIN REQUEST envelope (#5936), before
+// it ships.
 var KnownCategories = map[string]struct{}{
 	"acceptance_dispatched":                   {},
 	"acceptance_outcome_recorded":             {},
@@ -643,6 +658,11 @@ var KnownCategories = map[string]struct{}{
 	"captain_handover_offered":                {},
 	"captain_handover_withdrawn":              {},
 	"captain_relinquished":                    {},
+	"captain_request_answered":                {},
+	"captain_request_dismissed":               {},
+	"captain_request_raised":                  {},
+	"captain_request_retired":                 {},
+	"captain_request_withdrawn":               {},
 	"child_dispatch_awaiting_operator":        {}, // #5497: stall-watch page for a dispatchable decomposition child nobody dispatched (server/stall_watch_children.go) — pings-only page-class marker
 	"child_pushed":                            {},
 	"conflict_resolution_pushed":              {},
@@ -885,6 +905,8 @@ var KnownCategories = map[string]struct{}{
 	"release_cut":                             {},
 	"release_publish_partial":                 {}, // #4521: a GitHub Release publish failed at a GitHub write (server/release_publish.go). Payload: tag, step, asset_deleted, asset_replaced, artifact_id, release_url, content_hash. INTERNAL, not an issue-comment surface
 	"release_published":                       {},
+	"repository_all_stop_engaged":             {}, // E116.1 / #5710 (ADR-151 D5): a human engaged a repository all stop (allstop.Store.Apply) — run-less GLOBAL-chain row in the engager's partition, keyed by payload.repo; not decision-bearing and NOT issue-thread activity. Carries free-text operator prose (reason), so it is NOT readable by run-bound callers (server/reads.go withholdScopeOverlapFromRunBound deny-list entry, INTERIM under ADR-106 pending the per-category registry flag, E89 #4537)
+	"repository_all_stop_released":            {}, // E116.1 / #5710 (ADR-151 D5): a stop was released (allstop.Store.Apply), written into the STOP's partition with release_basis, identity_verified, cross_partition, stop_reason, acknowledgment and notice_to — run-less GLOBAL-chain row; not decision-bearing and NOT issue-thread activity; NOT readable by run-bound callers (same interim ADR-106 deny-list entry, E89 #4537)
 	"review_obligation_checkpoint":            {}, // ADR-140 (#5047) D9: a known-required held-commit report, stored apart from its checkpoint-less pull_request_failed sibling so a reverted backend re-runs the agent (server/review_recovery.go) — INTERNAL resolver hint, not an issue-comment surface; intended run-bound READABLE with a same-run-only payload, and takes the mandatory flag when #4599 lands. This comment and its allow-list test (TestRecoveryCategories_RegisteredAndRunBoundReadable) are INTERIM, not ADR-106 registry option B
 	"review_head_mismatch":                    {}, // #3655: reviewed tree != pushed tree on a success ship (server/pullrequest.go)
 	"review_round_redispatched":               {}, // #4077: boot re-dispatch of a restart-orphaned advisory review round (server/review_redispatch.go)
