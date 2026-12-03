@@ -95,8 +95,8 @@ type mergeQueueBaseView struct {
 	// MergeWindow is the base's STANDING operator merge window (ADR-156,
 	// #5753): waiting or in_effect, with its sanitised last forge read error
 	// (X8a egress). Omitted when no window stands or the queue store keeps no
-	// windows. Set by handleGetMergeQueue only (the REST read; the MCP mirror
-	// is #5886), never by mergeQueueBaseViewFor.
+	// windows. Set by handleGetMergeQueue only (the REST read, mirrored over
+	// MCP by fishhawk_get_merge_queue), never by mergeQueueBaseViewFor.
 	MergeWindow *mergeWindowView `json:"merge_window,omitempty"`
 }
 
