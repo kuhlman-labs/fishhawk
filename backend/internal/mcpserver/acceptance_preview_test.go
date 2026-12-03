@@ -63,6 +63,39 @@ func TestResolveAcceptanceProvisioning(t *testing.T) {
 	})
 }
 
+// TestResolveAcceptanceProvisioner_MirrorsResolver pins the exported accessor
+// (#5885) against the resolver: every arm returns the resolver's Source and
+// Registered.
+func TestResolveAcceptanceProvisioner_MirrorsResolver(t *testing.T) {
+	cases := []struct {
+		name           string
+		env            map[string]string
+		declared       string
+		wantSource     string
+		wantRegistered bool
+	}{
+		{"dev_preview registered", map[string]string{"FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD": "scripts/dev preview"}, "dev_preview", "spec", true},
+		{"dev_preview unset", nil, "dev_preview", "spec", false},
+		{"dev_preview empty", map[string]string{"FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD": ""}, "dev_preview", "spec", false},
+		{"none", map[string]string{"FISHHAWK_ACCEPTANCE_PROVISIONER_NONE_CMD": "x"}, "none", "none", false},
+		{"undeclared legacy", map[string]string{"FISHHAWK_ACCEPTANCE_PREVIEW_CMD": "legacy"}, "", "legacy_env", true},
+		{"undeclared unconfigured", nil, "", "unconfigured", false},
+		{"invalid name", map[string]string{"FISHHAWK_ACCEPTANCE_PROVISIONER_DEV-PREVIEW_CMD": "x"}, "Dev-Preview", "spec", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			source, registered := ResolveAcceptanceProvisioner(mapEnv(tc.env), tc.declared)
+			if source != tc.wantSource || registered != tc.wantRegistered {
+				t.Fatalf("ResolveAcceptanceProvisioner(%q) = (%q, %v), want (%q, %v)", tc.declared, source, registered, tc.wantSource, tc.wantRegistered)
+			}
+			p := resolveAcceptanceProvisioning(mapEnv(tc.env), tc.declared)
+			if source != p.Source || registered != p.Registered {
+				t.Fatalf("accessor (%q, %v) diverges from the resolver %+v", source, registered, p)
+			}
+		})
+	}
+}
+
 // TestResolveAcceptanceProvisioning_InvalidNameNeverEchoed: an invalid
 // declaration is arbitrary spec-supplied text (the backend failed to enforce
 // the pattern), so the resolver drops it and no MCP surface renders it: not

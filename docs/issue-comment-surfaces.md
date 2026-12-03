@@ -2219,6 +2219,56 @@ Notes:
   it. The active episode decides whether the host-dispatch marker refuses the
   run and its descendants (`server/docs/dispatch.md`). Read them through
   `GET /v0/runs/{id}/audit`.
+  Since #5714 (E116.5, ADR-151 D2(a); vocabulary in
+  `server/run_dispatch_hold_watch.go`) a set row also carries `setter`
+  (`{kind, subject?, seat_id?, seat_generation?, delay_threshold_minutes?,
+  campaign_id?, delay_key?}`, `kind` one of `watch`, `operator` or `human`; a
+  row with no `setter` reads as `operator`, never as `watch`), `expires_at`,
+  `evidence_paths` and `supersedes_watch_set_sequence`. A cleared row also
+  carries `release` (`manual`, `expired`, `until_merged_satisfied` or
+  `superseded`), `cleared_setter_kind`, `superseded_by_set_sequence` and
+  `authority` (`{kind, basis, unverified}`), all same-run sequences, closed
+  tokens or repository policy, so `run_dispatch_hold_cleared` stays run-bound
+  readable. The keys are additive and still render nothing.
+- The watch-set dispatch hold kinds `run_dispatch_hold_renewed`,
+  `run_dispatch_hold_clear_refused`, `run_dispatch_hold_notice` and
+  `run_dispatch_hold_delay_escalated` (#5714, ADR-151 D2(a); category
+  constants and payload structs in `server/run_dispatch_hold_watch.go`) are
+  **INTERNAL, deliberately-not-a-surface** rows: no Notifier method, NOT in
+  `activityCategories`, nothing in `issuecomment` renders or posts them. The
+  hold's mandatory notices and its bounded-delay escalation are delivered as
+  crew messages (`crew-message-v1`), not as issue comments; these rows are
+  only their durable record. WRITERS AND PAYLOADS:
+  - `run_dispatch_hold_renewed` — the dispatch hold verb's `renew` action
+    (`server/run_dispatch_hold.go`) replaced an active episode's expiry:
+    `{renews_set_sequence, reason, expires_at, actor}`. Withheld from
+    run-bound (`mcp:run:`) readers: it carries `expires_at`.
+  - `run_dispatch_hold_clear_refused` — one refused clear, renew or
+    supersede of a watch-protected episode per `(set_sequence, actor, code)`
+    (guarded, so a repeated refusal adds no row): `{set_sequence,
+    setter_kind, actor, code, action}`. Run-bound readable: same-run
+    sequences, the actor and a closed code only.
+  - `run_dispatch_hold_notice` — the claim / send-outcome protocol of one
+    mandatory hold notice per `(act_sequence, recipient)`
+    (`server/run_dispatch_hold_notice.go`): `{phase, act_sequence, act,
+    recipient, attempt?, claim_sequence?, crew_sequence?, error_class?}`,
+    `phase` one of `claimed`, `sent`, `failed` or `exhausted` (all
+    `holdNoticeMaxAttempts` attempts failed). Delivery is at-least-once: a
+    crash after a committed send and before its outcome row can re-send once
+    the claim lease lapses. Withheld from run-bound readers.
+  - `run_dispatch_hold_delay_escalated` — the claim / send-outcome protocol of
+    one bounded-delay escalation per `(delay_key, multiple)` on the key's
+    anchor run (`server/run_dispatch_hold_delay.go`): `{phase, delay_key,
+    multiple, threshold_minutes?, total_minutes?, seat_id?, seat_generation?,
+    held_runs?, set_sequences?, attempt?, claim_sequence?, crew_sequence?,
+    error_class?}`. The anchor is the run of the key's lowest-sequence settled
+    watch-set row; each lower-sequence row that commits late can move it down
+    once more, so at most 1 + the number of downward anchor moves escalations
+    per `(delay_key, multiple)` are possible, each anchor escalating at most
+    once per multiple.
+    Withheld from run-bound readers: it names other runs.
+  All four are interim ADR-106 registrations that take the mandatory
+  run-bound flag with #4599. Read them through `GET /v0/runs/{id}/audit`.
 - The `until_merged` operator page —
   `run_dispatch_hold_until_merged_unsatisfiable` (#4762) — is a
   **system-actor audit kind on the HELD run's chain that is PINGS-ONLY: no
@@ -2878,6 +2928,23 @@ Notes:
   through the quarantine envelope. Listed here so a future
   reader grepping the audit categories doesn't mistake them for comment
   surfaces.
+- The captain-request kinds — `captain_request_raised`,
+  `captain_request_answered`, `captain_request_withdrawn`,
+  `captain_request_dismissed` and `captain_request_retired` (E119.1 / #5933,
+  ADR-159 D1 Storage) — are **internal, audit-only categories, not
+  issue-comment surfaces**. They are global-chain entries keyed by
+  `payload.repository`, written by `backend/internal/captainrequest`'s Desk via
+  `audit.AppendGlobalChainedTx`, and the derived `captain_requests` table
+  (0128) is rebuilt from them. Nothing in `issuecomment` posts them, they have
+  no Notifier method, and none is in `activityCategories`. Request text must
+  reach agents only through the `CAPTAIN REQUEST` envelope (#5936). They are
+  **not yet classified for run-bound reads**, an interim deviation from
+  ADR-106: once written, the generic `GET /v0/audit` feed would return their
+  payloads (question, detail, command, notes) to `read:audit` agent and
+  run-bound identities. No production writer exists yet. The first one
+  (#5934) must add the withhold (a `withholdScopeOverlapFromRunBound` entry)
+  or the ADR-106 classification, and the `CAPTAIN REQUEST` envelope (#5936),
+  before it ships.
 - The in-flight advisory pass kind — `upkeep_inflight_pass_completed` (E80.6 /
   #3763) — is an **internal, audit-only category, not an issue-comment
   surface**, like the other upkeep rows (`upkeep_report_recorded`,

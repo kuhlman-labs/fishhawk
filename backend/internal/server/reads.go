@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/allstop"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/issuecomment"
@@ -846,9 +847,14 @@ func (s *Server) handleListGlobalAudit(w http.ResponseWriter, r *http.Request) {
 	// overrides (E83.61 / #4119): withheld from a run-bound subject,
 	// category-named read included, before pagination.
 	entries = withholdScopeOverlapFromRunBound(entries, IdentityFrom(r.Context()).Subject)
-	// Run dispatch hold set rows and until_merged notices (#4762): withheld
-	// from a run-bound subject only, category-named read included.
+	// Run dispatch hold set rows and until_merged notices (#4762), and the
+	// renewed, notice and delay-escalated rows (#5714, interim under
+	// ADR-106): withheld from a run-bound subject only, category-named read
+	// included.
 	entries = withholdDispatchHoldDetailFromRunBound(entries, IdentityFrom(r.Context()).Subject)
+	// Repository all stop rows (E116.1 / #5710, V4): withheld from an
+	// anonymous caller, category-named read included.
+	entries = withholdAllStopFromAnonymous(entries, IdentityFrom(r.Context()))
 
 	page, nextCursor := pageOffset(entries, offset, limit)
 
@@ -970,6 +976,29 @@ func withholdDelegationShadow(entries []*audit.Entry, requestedCategory string) 
 // caller therefore never sees the row and its persist hold releases at the
 // window as unknown, which fails toward caution.
 //
+// `repository_all_stop_engaged` and `repository_all_stop_released` entries
+// (E116.1 / #5710, ADR-151 D5) are withheld because they carry operator prose
+// (the stop's reason, the release acknowledgment) and the engager's and
+// releaser's subjects; no run-bound reader needs them (the run-status block
+// renders stop ids only for that subject). This entry is INTERIM under
+// ADR-106 (it MUST migrate into the per-category registry flag with
+// escape_recorded, owned by E89 #4537) and is guarded by
+// TestListGlobalAudit_RunBoundWithholdsAllStopRows. Anonymous callers are
+// withheld the same two categories by withholdAllStopFromAnonymous.
+//
+// The four `merge_window_*` entries (merge_window_opened,
+// merge_window_in_effect, merge_window_wait_overdue, merge_window_closed;
+// #5753, ADR-156) are withheld because each run-less global-chain row names
+// the operator who opened (or released) a merge window and the run-less pull
+// request it names, and the global feed is the only read that reaches them,
+// where a run-bound bearer has a nil repository filter. This entry is INTERIM
+// under ADR-106 (it MUST migrate into the per-category registry flag with
+// escape_recorded, owned by E89 #4537; X8d) and is guarded by
+// TestMergeWindowAudit_WithheldFromRunBound. A rollback of #5753 KEEPS these
+// four entries and their audit/categories.go registrations: rows written
+// while it was live name operators and pull requests and outlive the revert.
+// A revert that drops them must re-add them by hand.
+//
 // A watch seat identity (`watch/<repository>`, E116.2 / #5711) is withheld
 // the same set: the seat is repository-bound and these rows name other runs.
 // The three watch_* categories are withheld because they name the seat's
@@ -986,7 +1015,32 @@ func withholdScopeOverlapFromRunBound(entries []*audit.Entry, subject string) []
 		if e != nil && (e.Category == planScopeOverlapCategory || e.Category == CategoryMergeOverlapOverridden || e.Category == CategoryEscapeRecorded ||
 			e.Category == CategoryScopeAmendmentRefused || e.Category == CategoryRunBudgetOverrideBound || e.Category == CategoryMergeQueueOverlapRefused ||
 			e.Category == CategoryAcceptanceScenariosNotPushed ||
-			e.Category == "watch_action_refused" || e.Category == "watch_seat_attached" || e.Category == "watch_seat_retired") {
+			e.Category == CategoryMergeWindowOpened || e.Category == CategoryMergeWindowInEffect ||
+			e.Category == CategoryMergeWindowWaitOverdue || e.Category == CategoryMergeWindowClosed ||
+			e.Category == "watch_action_refused" || e.Category == "watch_seat_attached" || e.Category == "watch_seat_retired" ||
+			e.Category == allstop.CategoryEngaged || e.Category == allstop.CategoryReleased) {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// withholdAllStopFromAnonymous drops `repository_all_stop_engaged` and
+// `repository_all_stop_released` entries for an anonymous caller (operator
+// ruling V4 on #5710: stop prose renders only for a caller who is neither
+// anonymous nor run-bound; the run-bound half is
+// withholdScopeOverlapFromRunBound). Like that filter it is access control by
+// subject, so naming the category does not bypass it, and it returns a NEW
+// slice. INTERIM under ADR-106 with the run-bound entry (E89 #4537); guarded
+// by TestListGlobalAudit_AnonymousWithholdsAllStopRows.
+func withholdAllStopFromAnonymous(entries []*audit.Entry, id Identity) []*audit.Entry {
+	if !id.IsAnonymous() {
+		return entries
+	}
+	out := make([]*audit.Entry, 0, len(entries))
+	for _, e := range entries {
+		if e != nil && (e.Category == allstop.CategoryEngaged || e.Category == allstop.CategoryReleased) {
 			continue
 		}
 		out = append(out, e)
@@ -995,7 +1049,9 @@ func withholdScopeOverlapFromRunBound(entries []*audit.Entry, subject string) []
 }
 
 // withholdDispatchHoldDetailFromRunBound drops `run_dispatch_hold_set` and
-// `run_dispatch_hold_until_merged_unsatisfiable` entries (#4762) when subject
+// `run_dispatch_hold_until_merged_unsatisfiable` entries (#4762), and the
+// watch-hold `run_dispatch_hold_renewed`, `run_dispatch_hold_notice` and
+// `run_dispatch_hold_delay_escalated` entries (#5714), when subject
 // is a run-bound agent token (the isRunBoundSubject prefix match). A set row
 // may carry the resolved until_merged list, which names other runs' ids and
 // PR numbers, and a notice names its target run; per ADR-106 per-category
@@ -1005,6 +1061,19 @@ func withholdScopeOverlapFromRunBound(entries []*audit.Entry, subject string) []
 // action, a reason, the actor and clears_set_sequence, never a target id. The
 // run's own hold state stays readable through GET /v0/runs/{id}, whose
 // until_merged detail is redacted for the same subject (runs.go).
+//
+// The three #5714 entries are INTERIM under ADR-106 (per-category
+// readability), pending the #4599 registry flag that would declare run-bound
+// readability on the category itself: a renewed row carries expires_at, a
+// notice row names the act it reports, and a delay row lists other runs' ids
+// (held_runs[]). `run_dispatch_hold_cleared` (its new release token, setter
+// kind, same-run sequences and an authority naming repository policy) and
+// `run_dispatch_hold_clear_refused` (set_sequence, setter kind, actor, code,
+// action) name no other run and stay readable. The run-anchored hold notices
+// on the mailbox carry no cross-run detail (evidence_paths, until_merged
+// targets, expires_at are by audit_entry reference), so crew_message_sent
+// needs no entry here. A revert of #5714 keeps these entries: the rows
+// outlive it.
 //
 // A watch seat (`watch/<repository>`) is deliberately NOT withheld here,
 // unlike withholdScopeOverlapFromRunBound: the seat reads its own holds. It
@@ -1022,7 +1091,13 @@ func withholdDispatchHoldDetailFromRunBound(entries []*audit.Entry, subject stri
 	}
 	out := make([]*audit.Entry, 0, len(entries))
 	for _, e := range entries {
-		if e != nil && (e.Category == CategoryRunDispatchHoldSet || e.Category == CategoryRunDispatchHoldUntilMergedUnsatisfiable) {
+		if e != nil && (e.Category == CategoryRunDispatchHoldSet || e.Category == CategoryRunDispatchHoldUntilMergedUnsatisfiable ||
+			// interim under ADR-106 (#5714; #4599 registry flag follow-up)
+			e.Category == CategoryRunDispatchHoldRenewed ||
+			// interim under ADR-106 (#5714; #4599 registry flag follow-up)
+			e.Category == CategoryRunDispatchHoldNotice ||
+			// interim under ADR-106 (#5714; #4599 registry flag follow-up)
+			e.Category == CategoryRunDispatchHoldDelayEscalated) {
 			continue
 		}
 		out = append(out, e)

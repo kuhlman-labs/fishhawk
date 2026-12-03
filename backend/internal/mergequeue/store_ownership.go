@@ -44,6 +44,8 @@ type OwnershipRequest struct {
 //
 //  1. the run's own claim in any state: not owned (the claim's UNIQUE run_id
 //     answers, so a dispatch_failed claim is merge_already_dispatched);
+//     then an operator merge window IN EFFECT on the base: owned (ADR-156
+//     D5; a waiting window owns nothing);
 //  2. the run's own live or held entry on this base WITHOUT merge intent:
 //     owned (A2 item 3: only an intent-bearing own entry is excluded; that
 //     run is refused merge_queue_owns_merge before this check and merges
@@ -60,6 +62,8 @@ func (s OwnershipSnapshot) Owned() bool {
 	switch {
 	case s.OwnClaim != nil:
 		return false
+	case s.MergeWindowInEffect != nil:
+		return true
 	case (s.OwnLive || s.OwnHeld) && !s.OwnEntryIntent:
 		return true
 	case len(s.OtherLive) > 0:
@@ -151,7 +155,28 @@ func snapshotTx(ctx context.Context, tx pgx.Tx, sc runScope, baseRef string) (Ow
 	if snap.OtherReservations, err = otherReservationsTx(ctx, tx, sc, baseRef); err != nil {
 		return OwnershipSnapshot{}, err
 	}
+	if snap.MergeWindowInEffect, err = windowInEffectTx(ctx, tx, sc, baseRef); err != nil {
+		return OwnershipSnapshot{}, err
+	}
 	return snap, nil
+}
+
+// windowInEffectTx names the operator merge window in effect on the base
+// ("" any base of the repository), oldest first; nil when none (ADR-156 D5).
+func windowInEffectTx(ctx context.Context, tx pgx.Tx, sc runScope, baseRef string) (*uuid.UUID, error) {
+	var id uuid.UUID
+	err := tx.QueryRow(ctx, `SELECT id FROM merge_windows
+WHERE repo = $1 AND `+anyBaseSQL("base_ref")+` AND account_id IS NOT DISTINCT FROM $3
+  AND closed_at IS NULL AND effective_at IS NOT NULL
+ORDER BY opened_at, id
+LIMIT 1`, sc.repo, baseRef, acctArg(sc.account)).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("mergequeue: read in-effect merge window: %w", err)
+	}
+	return &id, nil
 }
 
 // ownClaimTx reads the run's dispatch claim in the caller's transaction.

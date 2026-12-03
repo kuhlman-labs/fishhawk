@@ -148,6 +148,17 @@ func resolveAcceptanceProvisioning(getenv func(string) string, declared string) 
 	}
 }
 
+// ResolveAcceptanceProvisioner reports the provisioning source and whether the
+// spawned runner will provision, for a stage declaring declared under getenv:
+// resolveAcceptanceProvisioning's Source and Registered, nothing else. It
+// carries no command text. It is the seam the fishhawk-mcp-shim cross-boundary
+// test resolves the child's sourced environment through (#5885), as
+// ValidateHostCapacityEnv is reused there.
+func ResolveAcceptanceProvisioner(getenv func(string) string, declared string) (source string, registered bool) {
+	p := resolveAcceptanceProvisioning(getenv, declared)
+	return p.Source, p.Registered
+}
+
 // acceptanceProvisionerInvalidNameText is the fixed prose an invalid
 // declaration renders as: the pattern it fails, never its value.
 const acceptanceProvisionerInvalidNameText = "the acceptance stage declares a target.provisioner that is not a valid provisioner name (it fails ^[a-z][a-z0-9_]{0,31}$ or ends in _teardown or _ready; the value is not shown)"

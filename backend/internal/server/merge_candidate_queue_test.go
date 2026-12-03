@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1713,20 +1712,8 @@ func (s *mcqFaultStore) WithMergeIntentLock(ctx context.Context, runID uuid.UUID
 
 var errMCQStore = fmt.Errorf("queue store unavailable")
 
-// mcqFailTriggerAudit wraps an audit.Repository and, while armed, fails every
-// merge-candidate verify TRIGGER append; every other category falls through.
-type mcqFailTriggerAudit struct {
-	audit.Repository
-	armed atomic.Bool
-}
-
-func (a *mcqFailTriggerAudit) AppendChained(ctx context.Context, p audit.ChainAppendParams) (*audit.Entry, error) {
-	if a.armed.Load() && p.Category == CategoryStageMergeCandidateVerifyTriggered {
-		return nil, errMCQTriggerAppend
-	}
-	return a.Repository.AppendChained(ctx, p)
-}
-
+// errMCQTriggerAppend is the merge-candidate verify TRIGGER append failure
+// case g injects through mergeWindowTriggerRecordFault.
 var errMCQTriggerAppend = fmt.Errorf("trigger append unavailable")
 
 // TestMergeCandidateQueue_UnwiredIsNoOp: with Config.MergeQueue nil every
@@ -2342,9 +2329,10 @@ func TestMergeCandidateQueue_AdmissionBranches(t *testing.T) {
 		a, b := f.wave()
 		f.seedTrigger(b, "b0")
 		f.setStage(b.impl.ID, run.StageStatePending)
-		fa := &mcqFailTriggerAudit{Repository: f.audit}
-		f.srv.cfg.AuditRepo = fa
-		fa.armed.Store(true)
+		// ADR-156 W2 (#5753): the trigger is appended inside the store's
+		// pass-start transaction, so the failure is injected at that Record.
+		mergeWindowTriggerRecordFault = func(context.Context) error { return errMCQTriggerAppend }
+		t.Cleanup(func() { mergeWindowTriggerRecordFault = nil })
 		res := f.handOff(a, b)
 		f.requireState(b, mergequeue.StateEjected, mergeCandidateQueueReasonPassNotStartable)
 		if res.refusal == nil || !strings.Contains(res.refusal.Reason, "recording the replacement merge-candidate verify trigger failed") {

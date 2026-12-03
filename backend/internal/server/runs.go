@@ -267,8 +267,20 @@ type runResponse struct {
 	// client mirror decodes both; the json tags MUST byte-match.
 	DispatchHold            *runDispatchHoldPayload `json:"dispatch_hold,omitempty"`
 	DispatchHoldUnavailable bool                    `json:"dispatch_hold_unavailable,omitempty"`
-	CreatedAt               time.Time               `json:"created_at"`
-	UpdatedAt               time.Time               `json:"updated_at"`
+	// AllStop is the repository all stop binding the run (ADR-151 D5,
+	// E116.1 / #5710; repository_all_stop.go): every stop the admission read
+	// for the run's account and repo returns, under the caller-aware render
+	// (no prose for an anonymous or run-bound caller, or for a stop in
+	// another tenanted partition). Served on the single-run read of a
+	// non-terminal run only; omitted when no stop binds. AllStopUnavailable
+	// reports that the read failed, so stopped, not stopped and unknown stay
+	// three states. Best-effort: every admission point re-checks fail
+	// closed. The MCP client mirror decodes both; the json tags MUST
+	// byte-match.
+	AllStop            *allStopBlock `json:"all_stop,omitempty"`
+	AllStopUnavailable bool          `json:"all_stop_unavailable,omitempty"`
+	CreatedAt          time.Time     `json:"created_at"`
+	UpdatedAt          time.Time     `json:"updated_at"`
 	// Concerns is the run's OPEN review-concern summary (#964): count,
 	// per-state breakdown, and the stable IDs fishhawk_fixup_stage's
 	// concern_ids addressing needs. Populated by handleGetRun ONLY —
@@ -2689,6 +2701,12 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	// detail on an OWN or inherited hold: the targets name other runs, the
 	// reason the run_dispatch_hold_set category is withheld from it whole
 	// (reads.go).
+	//
+	// Watch-set holds (#5714, ADR-151 D2(a)): the same caller also sees no
+	// setter (its seat id, campaign id and lineage-root delay_key name other
+	// runs and seats), evidence_paths or expires_at on an OWN or inherited
+	// hold. Those are the cross-run fields the run-anchored hold notice
+	// carries only by audit_entry reference; the own hold's reason stays.
 	if !got.State.IsTerminal() {
 		id := IdentityFrom(r.Context())
 		readHold := s.projectRunDispatchHold
@@ -2706,9 +2724,14 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 					hold.Reason, hold.HeldBy = "", ""
 				}
 				hold.UntilMerged, hold.UntilMergedUnsatisfiable, hold.UntilMergedSatisfied = nil, nil, false
+				hold.Setter, hold.EvidencePaths, hold.ExpiresAt = nil, nil, nil
 			}
 			resp.DispatchHold = hold
 		}
+		// all_stop (ADR-151 D5, #5710) on the same non-terminal single-run
+		// read, keyed on the run's own account so an untenanted run reports
+		// every partition's binding stop. Best-effort, like dispatch_hold.
+		resp.AllStop, resp.AllStopUnavailable = s.allStopStatusBlock(r.Context(), id, got.AccountID, got.Repo)
 	}
 	// forge_base_url (E45.46 / #3463) on the single-run read ONLY — the
 	// list endpoint deliberately omits it (no per-row registry read), and

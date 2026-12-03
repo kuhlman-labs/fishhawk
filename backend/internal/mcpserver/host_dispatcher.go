@@ -21,7 +21,8 @@ import (
 // the run's parked stage, and walks the single pre-marker sequence when it
 // does:
 //
-//	operator dispatch hold (fail closed) -> campaign-link read (fail closed)
+//	repository all stop (fail closed) -> operator dispatch hold (fail
+//	closed) -> campaign-link read (fail closed)
 //	-> blocking-budget verdict (fail closed) -> review round and lineage-lock
 //	holds -> gate (caps + pause, injected) -> record run_auto_driven (fail
 //	closed) -> host-dispatch marker -> spawn
@@ -101,6 +102,19 @@ const (
 	// evaluated normally on the first tick after the clear.
 	hdRefuseRunDispatchHeld         = "run_dispatch_held"
 	hdRefuseDispatchHoldUnavailable = "dispatch_hold_unavailable"
+
+	// The repository all stop (ADR-151 D5, E116.1 / #5710): a stop binds the
+	// run's repository (repository_all_stop), or the backend could not read
+	// the stop (repository_all_stop_unavailable, fail closed). They are the
+	// backend marker's own refusal codes, so a refusal the dispatcher raises
+	// early from the run read and one the marker answers record the same
+	// code. Neither is benign: each is logged once per unbroken run and
+	// recorded in run_refusals with a detail naming the stops by id only.
+	// Neither sets CampaignRefused or StopMarkers, so the early refusal
+	// charges no per-tick budget, other repositories keep dispatching, and
+	// the run is evaluated normally on the first tick after the release.
+	hdRefuseRepositoryAllStop            = allStopRefusalCode
+	hdRefuseRepositoryAllStopUnavailable = allStopUnavailableRefusalCode
 
 	// The blocking-budget verdict (ADR-030 Amendment A1 / #5473): a blocking
 	// periodic budget of the run's workflow is over its limit (budget_blocked),
@@ -449,6 +463,89 @@ func runDispatchHoldFromDetails(details map[string]any) *RunDispatchHold {
 	return hold
 }
 
+// hdAllStopIDsMax bounds how many stop ids a repository_all_stop detail
+// lists; past it the detail counts the rest.
+const hdAllStopIDsMax = 8
+
+// hdRepositoryAllStopDetail is the repository_all_stop refusal detail. It is
+// rebuilt from the stop ids alone: a stop's reason and its owner are operator
+// free text and identity, and campaign status shows a run-bound caller the
+// heartbeat's run_refusals detail, so neither ever reaches it (the deviation
+// from #5710 Proposal 5 the operator ruled). Only an id that parses as a UUID
+// is rendered, in canonical form, so a non-id value in stop_id cannot carry
+// text either. The ids lead and the remedy is short, so a one- or two-stop
+// detail fits hostDispatchTextMax whole.
+func hdRepositoryAllStopDetail(stopIDs []string) string {
+	ids := make([]string, 0, len(stopIDs))
+	dropped := 0
+	for _, raw := range stopIDs {
+		id, err := uuid.Parse(raw)
+		if err != nil {
+			dropped++
+			continue
+		}
+		ids = append(ids, id.String())
+	}
+	more := 0
+	if len(ids) > hdAllStopIDsMax {
+		more = len(ids) - hdAllStopIDsMax
+		ids = ids[:hdAllStopIDsMax]
+	}
+	named := "stop_id " + strings.Join(ids, ", ")
+	if len(ids) == 0 {
+		named = "no readable stop_id"
+	}
+	if more > 0 {
+		named += fmt.Sprintf(" (+%d more)", more)
+	}
+	if dropped > 0 {
+		named += fmt.Sprintf(" (+%d unreadable)", dropped)
+	}
+	return fmt.Sprintf("a repository all stop (%s) parks this run's new dispatches; release it with fishhawk_all_stop (action status, then release); the stage spawns on the first tick after every binding stop is released", named)
+}
+
+// hdRepositoryAllStopUnavailableDetail is the repository_all_stop_unavailable
+// refusal detail.
+const hdRepositoryAllStopUnavailableDetail = "the backend could not read the repository all stop for this run (repository_all_stop_unavailable); the stage is not spawned until the read succeeds on a later tick"
+
+// allStopIDsFromBlock lists the stop ids of a run read's all_stop block.
+func allStopIDsFromBlock(b *RunAllStop) []string {
+	ids := make([]string, 0, len(b.Stops))
+	for _, st := range b.Stops {
+		ids = append(ids, st.StopID)
+	}
+	return ids
+}
+
+// allStopIDsFromDetails lists the stop ids of a marker refusal's details
+// ({stops: [{stop_id, ...}]}). It reads stop_id only: never reason,
+// owner_subject, owner_kind or release_by.
+func allStopIDsFromDetails(details map[string]any) []string {
+	stops, _ := details["stops"].([]any)
+	ids := make([]string, 0, len(stops))
+	for _, raw := range stops {
+		st, _ := raw.(map[string]any)
+		if id, ok := st["stop_id"].(string); ok {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// hdRepositoryAllStopMarkerDetail is the recorded detail of a marker refusal
+// with a repository all stop code. It is built from the refusal's code and
+// stop ids, never from the error text: apiError.Error() appends the
+// marshalled details, which carry the stop's reason and owner.
+func hdRepositoryAllStopMarkerDetail(ae *apiError) string {
+	if ae.Code == hdRefuseRepositoryAllStopUnavailable {
+		if ae.ErrorRef != "" {
+			return hdRepositoryAllStopUnavailableDetail + " (error_ref=" + boundHostDispatchText(ae.ErrorRef) + ")"
+		}
+		return hdRepositoryAllStopUnavailableDetail
+	}
+	return hdRepositoryAllStopDetail(allStopIDsFromDetails(ae.Details))
+}
+
 // hdBudgetRefusal decides the blocking-budget verdict for stageID: "", ""
 // spawns, anything else refuses with that code and detail. A nil block and a
 // clear or exempt verdict spawn; a blocked verdict refuses budget_blocked,
@@ -548,11 +645,13 @@ func hdLineageLockProbeFailedDetail(err error) string {
 // before the lineage-lock probe, and all of them precede every reservation,
 // act, marker and spawn.
 //
-// The operator per-run dispatch hold (E110.50 / #5486) is decided earlier:
-// right after the stage selection and the in-flight checks of the stale path,
-// before the argv composition, on a spawnable stage or a stale re-spawn
-// candidate (run_dispatch_held, or dispatch_hold_unavailable when the backend
-// could not read the hold).
+// The repository all stop (ADR-151 D5 / #5710) and then the operator per-run
+// dispatch hold (E110.50 / #5486) are decided earlier: right after the stage
+// selection and the in-flight checks of the stale path, before the argv
+// composition, on a spawnable stage or a stale re-spawn candidate
+// (repository_all_stop, or repository_all_stop_unavailable when the backend
+// could not read the stop; run_dispatch_held, or dispatch_hold_unavailable
+// when the backend could not read the hold).
 func (h *hostDispatcher) evaluate(ctx context.Context, runID uuid.UUID) hostDispatchOutcome {
 	o := hostDispatchOutcome{RunID: runID.String()}
 	view, err := h.r.fetchRunDriveView(ctx, runID)
@@ -625,7 +724,25 @@ func (h *hostDispatcher) evaluate(ctx context.Context, runID uuid.UUID) hostDisp
 		o.Respawn = true
 	}
 
-	// (0) The operator per-run dispatch hold (E110.50 / #5486). Every in-flight
+	// (0) The repository all stop (ADR-151 D5, E116.1 / #5710). Every
+	// in-flight case has returned above, so the stage here is spawnable or a
+	// stale re-spawn candidate: a stop never touches in-flight work, and a
+	// stale dead-runner re-spawn is a new spawn the stop parks. A binding stop
+	// and an unreadable stop (fail closed) refuse before the dispatch hold,
+	// in the marker's own order, and before the argv, the campaign-link read,
+	// the gate reservation, the run_auto_driven act, the marker and the
+	// spawn. The detail names the stops by id only. The backend marker
+	// refuses the same stop for every other spawner; this early refusal keeps
+	// the dispatcher from committing an act it cannot use. After the release
+	// the next tick's run read carries no block and the stage spawns.
+	if run.AllStop != nil {
+		return h.refuse(o, hdRefuseRepositoryAllStop, hdRepositoryAllStopDetail(allStopIDsFromBlock(run.AllStop)))
+	}
+	if run.AllStopUnavailable {
+		return h.refuse(o, hdRefuseRepositoryAllStopUnavailable, hdRepositoryAllStopUnavailableDetail)
+	}
+
+	// (0a) The operator per-run dispatch hold (E110.50 / #5486). Every in-flight
 	// case has returned above (this process runs it, or it was dispatched
 	// within the liveness threshold, or its runner is live or unprobed), so
 	// the stage here is spawnable (hostDispatchSpawnable) or a stale re-spawn
@@ -881,6 +998,17 @@ func (h *hostDispatcher) evaluate(ctx context.Context, runID uuid.UUID) hostDisp
 			// reason, which hderr.Error() would append, so the recorded
 			// detail is rebuilt from the hold's ids only.
 			return fail(code, hdRunDispatchHeldDetail(runDispatchHoldFromDetails(ae.Details)))
+		}
+		if code == hdRefuseRepositoryAllStop || code == hdRefuseRepositoryAllStopUnavailable {
+			// A stop engaged between the run read and this POST, or the
+			// client's conversion of a 200 {transitioned:false} answer that
+			// carries the all_stop block (a dead-runner re-spawn under a
+			// stop). The 409's details carry the stop's reason and owner,
+			// which hderr.Error() would append, so the recorded detail is
+			// rebuilt from the stop ids only. It returns through fail, so
+			// the gate reservation and the stale re-spawn reservation are
+			// both handed back and nothing is spawned.
+			return fail(code, hdRepositoryAllStopMarkerDetail(ae))
 		}
 		return fail(code, hderr.Error())
 	}

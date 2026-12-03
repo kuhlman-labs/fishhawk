@@ -2,7 +2,10 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,8 +14,13 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge/stub"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/plan"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
 func TestHandleHealth(t *testing.T) {
@@ -774,5 +782,339 @@ func TestHealth_PushSinksAlwaysPresent(t *testing.T) {
 	s.handleHealth(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	if !strings.Contains(rec.Body.String(), `"push_sinks":[]`) {
 		t.Errorf("push_sinks must be [] when no sink is configured: %s", rec.Body.String())
+	}
+}
+
+// --- ADR-156 merge-window guard paths (#5753) ---
+//
+// These pin the defensive arms of merge_window.go that the end-to-end window
+// tests do not reach: the nil-store and wiring-refusal guards, the barrier
+// error mapping, the window-read failure answers on the host-dispatch checks,
+// the default forge read's preconditions, the tick's nil-pull-request and
+// merged-close arms, and the audit writer's payload and account handling.
+
+// TestMergeWindowBarrierRefusal_Mapping: only a barrier error maps to a
+// Transient merge_window_barrier refusal; a typed barrier names the window, a
+// bare wrapped sentinel answers the generic reason, anything else answers nil.
+func TestMergeWindowBarrierRefusal_Mapping(t *testing.T) {
+	if r := mergeWindowBarrierRefusal(nil); r != nil {
+		t.Fatalf("nil error = %+v, want nil", r)
+	}
+	if r := mergeWindowBarrierRefusal(errors.New("deadlock detected")); r != nil {
+		t.Fatalf("non-barrier error = %+v, want nil", r)
+	}
+	bare := mergeWindowBarrierRefusal(fmt.Errorf("start: %w", mergequeue.ErrMergeWindowBarrier))
+	if bare == nil || !bare.Transient || !strings.HasPrefix(bare.Reason, mergeWindowReasonBarrier) || strings.Contains(bare.Reason, "pull request #") {
+		t.Fatalf("bare sentinel = %+v, want the generic Transient merge_window_barrier reason", bare)
+	}
+	id := uuid.New()
+	typed := mergeWindowBarrierRefusal(fmt.Errorf("start: %w", &mergequeue.MergeWindowBarrierError{
+		Window: mergequeue.MergeWindow{ID: id, PRNumber: 41, Repo: "x/y", BaseRef: "main"}}))
+	if typed == nil || !typed.Transient || !strings.Contains(typed.Reason, id.String()) || !strings.Contains(typed.Reason, "pull request #41") {
+		t.Fatalf("typed barrier = %+v, want a Transient refusal naming window %s and PR #41", typed, id)
+	}
+}
+
+// TestMergeWindowAuditPayload_ClosedWindowAndExtras: a closed, paged, in-effect
+// window carries every optional field, and a caller extra never overrides one
+// of the window's own keys.
+func TestMergeWindowAuditPayload_ClosedWindowAndExtras(t *testing.T) {
+	now := time.Now()
+	w := mergequeue.MergeWindow{
+		ID: uuid.New(), Repo: "x/y", BaseRef: "main", PRNumber: 7, PRURL: "https://github.com/x/y/pull/7",
+		OpenedBy: "github:ops", OpenedAt: now, WaitBound: 30 * time.Minute, OpenBound: 15 * time.Minute,
+		EffectiveAt: &now, WaitPagedAt: &now, ClosedAt: &now, CloseReason: mergequeue.WindowClosePRMerged,
+		ClosedBy: "github:ops", MergeCommitSHA: "m1",
+	}
+	p := mergeWindowAuditPayload(w, map[string]any{"repo": "other/repo", "merged_by": "octo"})
+	for _, k := range []string{"effective_at", "wait_paged_at", "closed_at", "reason", "closed_by", "merge_commit_sha"} {
+		if _, ok := p[k]; !ok {
+			t.Fatalf("payload %v lacks %q", p, k)
+		}
+	}
+	if p["repo"] != "x/y" || p["merged_by"] != "octo" || p["wait_bound_seconds"] != int64(1800) {
+		t.Fatalf("payload = %v, want the window's own repo kept, the extra added and wait_bound_seconds 1800", p)
+	}
+	open := mergeWindowAuditPayload(mergequeue.MergeWindow{ID: uuid.New(), OpenedAt: now}, nil)
+	for _, k := range []string{"effective_at", "wait_paged_at", "closed_at", "reason"} {
+		if _, ok := open[k]; ok {
+			t.Fatalf("an open waiting window's payload carries %q: %v", k, open)
+		}
+	}
+}
+
+// TestMergeWindowRecord_RefusesMalformedAccount: a window whose account id is
+// not a uuid is refused before anything is appended (the transaction is never
+// touched).
+func TestMergeWindowRecord_RefusesMalformedAccount(t *testing.T) {
+	rec := mergeWindowRecord(CategoryMergeWindowOpened, audit.ActorUser, "github:ops", nil)
+	err := rec(context.Background(), nil, mergequeue.MergeWindow{ID: uuid.New(), AccountID: "not-a-uuid"})
+	if err == nil || !strings.Contains(err.Error(), "not a uuid") {
+		t.Fatalf("record = %v, want the malformed account refused", err)
+	}
+}
+
+// TestMergeWindowGuards_NoWindowStore: on a server whose queue store keeps no
+// windows every guard is a no-op, and the in-effect read and the tick fail
+// closed under the wiring refusal.
+func TestMergeWindowGuards_NoWindowStore(t *testing.T) {
+	ctx := context.Background()
+	plain := New(Config{Addr: "127.0.0.1:0"})
+	if err := plain.mergeCandidateQueueReturnToPrePass(ctx, uuid.New(), mergeCandidateVerifyTrigger{Cause: mergeCandidateCauseBaseAdvance}); err != nil {
+		t.Fatalf("return to place without a window store = %v, want nil", err)
+	}
+	plain.mergeWindowTakeEffectAfterPump(ctx, mergequeue.Base{Repo: "x/y", BaseRef: "main"})
+	if res, err := plain.mergeWindowTryTakeEffect(ctx, uuid.New()); err != nil || res.TookEffect {
+		t.Fatalf("take effect without a window store = %+v, %v; want nothing", res, err)
+	}
+	if plain.refuseMergeWindowPassAfterGrant(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", nil),
+		&run.Run{ID: uuid.New()}, &run.Stage{ID: uuid.New()}, nil, nil) {
+		t.Fatal("the post-grant re-check refused with no resolved target")
+	}
+	if _, err := mergeWindowReadPR(ctx, plain, mergequeue.MergeWindow{}); err == nil || !strings.Contains(err.Error(), "no GitHub forge client") {
+		t.Fatalf("default PR read without a forge = %v, want refused", err)
+	}
+	plain.mergeWindowWiringErr = errors.New("injected wiring refusal")
+	if _, err := plain.mergeWindowInEffectFor(ctx, mergequeue.Base{Repo: "x/y", BaseRef: "main"}); err == nil {
+		t.Fatal("the in-effect read answered no error under the wiring refusal")
+	}
+	plain.tickMergeWindows(ctx) // logs the refusal and returns without a store
+}
+
+// TestMergeWindowDefaultReadPR_Preconditions: the production forge read
+// refuses a window with no recorded installation and one whose repo is not
+// owner/name before any forge call.
+func TestMergeWindowDefaultReadPR_Preconditions(t *testing.T) {
+	f := newMCQFixture(t)
+	ctx := context.Background()
+	if _, err := mergeWindowReadPR(ctx, f.srv, mergequeue.MergeWindow{Repo: "x/y", PRNumber: 1}); err == nil || !strings.Contains(err.Error(), "installation") {
+		t.Fatalf("read with no installation = %v, want refused", err)
+	}
+	if _, err := mergeWindowReadPR(ctx, f.srv, mergequeue.MergeWindow{Repo: "no-slash", PRNumber: 1,
+		Installation: forge.FromGitHubInstallationID(99)}); err == nil {
+		t.Fatal("read with a malformed repo answered no error")
+	}
+}
+
+// TestMergeWindowGated_AppendPaths: the gated append takes the legacy path for
+// a fan_in pass and for a server with no window store, refuses a train pass
+// with a malformed candidate id, and answers the run read error when the run
+// cannot be read to resolve its base.
+func TestMergeWindowGated_AppendPaths(t *testing.T) {
+	f := newMCQFixture(t)
+	ctx := context.Background()
+	a, _ := f.wave()
+	actor := mergeCandidateSystemActor()
+	trig := mergeCandidateVerifyTrigger{Branch: a.branch, BaseRef: "main", ExpectedHeadSHA: "a1", Cause: mergeCandidateCauseFanIn, VerifyCommand: "true"}
+	before := len(f.triggers(a))
+	if err := f.srv.appendMergeCandidateTriggerGated(ctx, a.id, a.impl.ID, trig, actor,
+		mergeCandidateVerifyParams{Cause: mergeCandidateCauseFanIn}); err != nil {
+		t.Fatalf("fan_in append = %v, want the legacy append", err)
+	}
+	if n := len(f.triggers(a)); n != before+1 {
+		t.Fatalf("triggers after fan_in = %d, want %d", n, before+1)
+	}
+	if err := f.srv.appendMergeCandidateTriggerGated(ctx, a.id, a.impl.ID, trig, actor,
+		mergeCandidateVerifyParams{Cause: mergeCandidateCauseTrainCandidate, CandidateID: "not-a-uuid"}); err == nil ||
+		!strings.Contains(err.Error(), "not a uuid") {
+		t.Fatalf("train append with a malformed candidate = %v, want refused", err)
+	}
+	if err := f.srv.appendMergeCandidateTriggerGated(ctx, uuid.New(), a.impl.ID, trig, actor,
+		mergeCandidateVerifyParams{Cause: mergeCandidateCauseBaseAdvance, BaseRef: "main"}); err == nil {
+		t.Fatal("an append for an unknown run answered no error")
+	}
+	saved := f.srv.mergeWindows
+	f.srv.mergeWindows = nil
+	t.Cleanup(func() { f.srv.mergeWindows = saved })
+	trig.Cause = mergeCandidateCauseBaseAdvance
+	if err := f.srv.appendMergeCandidateTriggerGated(ctx, a.id, a.impl.ID, trig, actor,
+		mergeCandidateVerifyParams{Cause: mergeCandidateCauseBaseAdvance}); err != nil {
+		t.Fatalf("no-store append = %v, want the legacy append", err)
+	}
+	if n := len(f.triggers(a)); n != before+2 {
+		t.Fatalf("triggers after the no-store append = %d, want %d", n, before+2)
+	}
+}
+
+// TestMergeWindowReturnToPrePass_Paths: a train trigger with a malformed
+// candidate id is refused; a run with no live queue entry, and a held (not
+// verifying) entry, change nothing.
+func TestMergeWindowReturnToPrePass_Paths(t *testing.T) {
+	f := newMCQFixture(t)
+	ctx := context.Background()
+	_, b := f.wave()
+	if err := f.srv.mergeCandidateQueueReturnToPrePass(ctx, b.id,
+		mergeCandidateVerifyTrigger{Cause: mergeCandidateCauseTrainCandidate, CandidateID: "not-a-uuid"}); err == nil {
+		t.Fatal("a malformed train candidate id answered no error")
+	}
+	if err := f.srv.mergeCandidateQueueReturnToPrePass(ctx, uuid.New(),
+		mergeCandidateVerifyTrigger{Cause: mergeCandidateCauseBaseAdvance}); err != nil {
+		t.Fatalf("a run with no queue entry = %v, want nil", err)
+	}
+	if err := f.srv.mergeCandidateQueueReturnToPrePass(ctx, b.id,
+		mergeCandidateVerifyTrigger{Cause: mergeCandidateCauseBaseAdvance}); err != nil {
+		t.Fatalf("a held entry = %v, want nil", err)
+	}
+	f.requireState(b, mergequeue.StateHeld, "")
+}
+
+// TestMergeWindowPassTarget_NotApplicable: the window check does not apply to
+// a non-implement stage, to a server with no window store, or to a stage with
+// no live trigger; it resolves for a stage with a live non-fan_in trigger.
+func TestMergeWindowPassTarget_NotApplicable(t *testing.T) {
+	f := newMCQFixture(t)
+	ctx := context.Background()
+	a, b := f.wave()
+	runA, err := f.repo.GetRun(ctx, a.id)
+	if err != nil {
+		t.Fatalf("read run A: %v", err)
+	}
+	runB, err := f.repo.GetRun(ctx, b.id)
+	if err != nil {
+		t.Fatalf("read run B: %v", err)
+	}
+	if got, err := f.srv.resolveMergeWindowPassTarget(ctx, runA, a.review); got != nil || err != nil {
+		t.Fatalf("review stage target = %+v, %v; want none", got, err)
+	}
+	if got, err := f.srv.resolveMergeWindowPassTarget(ctx, runB, b.impl); got != nil || err != nil {
+		t.Fatalf("B (no live trigger) target = %+v, %v; want none", got, err)
+	}
+	if got, err := f.srv.resolveMergeWindowPassTarget(ctx, runA, a.impl); got == nil || err != nil {
+		t.Fatalf("A (live trigger) target = %+v, %v; want resolved", got, err)
+	}
+	saved := f.srv.mergeWindows
+	f.srv.mergeWindows = nil
+	t.Cleanup(func() { f.srv.mergeWindows = saved })
+	if got, err := f.srv.resolveMergeWindowPassTarget(ctx, runA, a.impl); got != nil || err != nil {
+		t.Fatalf("no-store target = %+v, %v; want none", got, err)
+	}
+}
+
+// TestMergeWindowSlotGrant_WindowReadFailsClosed: when the base's window
+// cannot be read, the pre-check answers 500 merge_window_unreadable with no
+// slot taken, and the post-grant re-check undoes the grant (fail closed) and
+// answers 500 with granted_then_undone.
+func TestMergeWindowSlotGrant_WindowReadFailsClosed(t *testing.T) {
+	f := newMCQFixture(t)
+	ctx := context.Background()
+	a, _ := f.wave()
+	runA, err := f.repo.GetRun(ctx, a.id)
+	if err != nil {
+		t.Fatalf("read run A: %v", err)
+	}
+	target, err := f.srv.resolveMergeWindowPassTarget(ctx, runA, a.impl)
+	if err != nil || target == nil {
+		t.Fatalf("A target = %+v, %v; want resolved", target, err)
+	}
+	f.srv.mergeWindowWiringErr = errors.New("injected window read failure")
+	t.Cleanup(func() { f.srv.mergeWindowWiringErr = nil })
+
+	pre := httptest.NewRecorder()
+	var unlock []func()
+	refused, _ := f.srv.refuseMergeWindowPass(pre, httptest.NewRequest(http.MethodPost, "/", nil), runA, a.impl, &unlock)
+	if !refused || pre.Code != http.StatusInternalServerError {
+		t.Fatalf("pre-check = refused %v code %d, want a 500 refusal:\n%s", refused, pre.Code, pre.Body.String())
+	}
+	if code, details := hostDispatchDetails(t, pre.Body.Bytes()); code != "dependency_check_failed" || details["reason"] != mergeWindowReasonUnreadable {
+		t.Fatalf("pre-check refusal = %s %+v, want dependency_check_failed merge_window_unreadable", code, details)
+	}
+
+	post := httptest.NewRecorder()
+	if !f.srv.refuseMergeWindowPassAfterGrant(post, httptest.NewRequest(http.MethodPost, "/", nil), runA, a.impl, target, &unlock) {
+		t.Fatal("the post-grant re-check did not refuse on a window read failure")
+	}
+	// A 500 body carries only the allow-listed detail keys, so the undo is
+	// read from the message (the full details are on the server log).
+	code, details := hostDispatchDetails(t, post.Body.Bytes())
+	if post.Code != http.StatusInternalServerError || code != "dependency_check_failed" ||
+		details["reason"] != mergeWindowReasonUnreadable || !strings.Contains(post.Body.String(), "the grant was undone") {
+		t.Fatalf("post-grant refusal = %d %s %+v, want 500 merge_window_unreadable naming the undone grant:\n%s",
+			post.Code, code, details, post.Body.String())
+	}
+}
+
+// TestMergeWindowTick_NilPullRequestAndMergedClose: a forge read that answers
+// no pull request and no error is recorded as a forge error and the window
+// stands; a merged pull request closes the window pr_merged with the merge
+// commit recorded.
+func TestMergeWindowTick_NilPullRequestAndMergedClose(t *testing.T) {
+	f := newMCQFixture(t)
+	ctx := context.Background()
+	var pr *forge.PullRequest
+	mergeWindowReadPR = func(context.Context, *Server, mergequeue.MergeWindow) (*forge.PullRequest, error) { return pr, nil }
+	t.Cleanup(func() { mergeWindowReadPR = defaultMergeWindowReadPR })
+	w := f.openWindow(mergequeue.Base{Repo: "x/y", BaseRef: "main"}, 70)
+
+	f.srv.tickMergeWindows(ctx)
+	got, err := f.store.MergeWindowForBase(ctx, w.Base())
+	if err != nil || got == nil || !strings.Contains(got.LastForgeError, "no pull request") {
+		t.Fatalf("window after a nil read = %+v, %v; want standing with the forge error recorded", got, err)
+	}
+
+	pr = &forge.PullRequest{State: "closed", Merged: true, MergeCommitSHA: "m70", MergedBy: "octo"}
+	f.srv.tickMergeWindows(ctx)
+	if got, err := f.store.MergeWindowForBase(ctx, w.Base()); err != nil || got != nil {
+		t.Fatalf("window after the merge = %+v, %v; want none standing", got, err)
+	}
+	var reason, sha string
+	if err := f.pool.QueryRow(ctx, `SELECT COALESCE(close_reason,''), COALESCE(merge_commit_sha,'') FROM merge_windows WHERE id = $1`, w.ID).
+		Scan(&reason, &sha); err != nil || reason != mergequeue.WindowClosePRMerged || sha != "m70" {
+		t.Fatalf("close = %q %q, %v; want pr_merged at m70", reason, sha, err)
+	}
+	if n := f.globalRows(CategoryMergeWindowClosed); n != 1 {
+		t.Fatalf("closed rows = %d, want 1", n)
+	}
+}
+
+// TestMergeWindowTick_StoreFailuresKeepRetrying: with the store unreachable
+// every tick step logs and leaves the next tick to retry: the two bound
+// evaluations, the standing-window list, recording and clearing a forge error,
+// a close and a take-effect each fail without a panic or a partial write.
+func TestMergeWindowTick_StoreFailuresKeepRetrying(t *testing.T) {
+	ctx := context.Background()
+	pool := pgtest.NewPool(t)
+	srv := New(Config{Addr: "127.0.0.1:0", AuditRepo: audit.NewPostgresRepository(pool), MergeQueue: mergequeue.NewPostgresStore(pool)})
+	if srv.mergeWindows == nil {
+		t.Fatalf("window capability not wired: %v", srv.MergeWindowWiringError())
+	}
+	pool.Close()
+
+	srv.tickMergeWindows(ctx) // the bounds and the listing fail; the tick returns
+
+	w := mergequeue.MergeWindow{ID: uuid.New(), Repo: "x/y", BaseRef: "main", PRNumber: 72}
+	reads := []*forge.PullRequest{nil, {State: "open"}, {State: "closed"}}
+	readErrs := []error{errors.New("GET /repos/x/y/pulls/72: 502 bad gateway"), nil, nil}
+	i := 0
+	mergeWindowReadPR = func(context.Context, *Server, mergequeue.MergeWindow) (*forge.PullRequest, error) {
+		pr, err := reads[i], readErrs[i]
+		i++
+		return pr, err
+	}
+	t.Cleanup(func() { mergeWindowReadPR = defaultMergeWindowReadPR })
+	srv.tickMergeWindow(ctx, w) // forge error; recording it fails
+	w.LastForgeError = "forge_read_failed: earlier"
+	srv.tickMergeWindow(ctx, w) // good read; clearing fails; take-effect fails
+	srv.tickMergeWindow(ctx, w) // closed; the close fails
+	if i != len(reads) {
+		t.Fatalf("forge reads = %d, want %d", i, len(reads))
+	}
+	if _, err := srv.mergeWindowTryTakeEffect(ctx, w.ID); err == nil {
+		t.Fatal("take-effect on an unreachable store answered no error")
+	}
+}
+
+// TestMergeWindowTakeEffectAfterPump_WaitingWindow: after a base pump a
+// waiting window with no blocker takes effect; a base with no window is a
+// no-op.
+func TestMergeWindowTakeEffectAfterPump_WaitingWindow(t *testing.T) {
+	f := newMCQFixture(t)
+	ctx := context.Background()
+	f.srv.mergeWindowTakeEffectAfterPump(ctx, mergequeue.Base{Repo: "x/y", BaseRef: "nothing-here"})
+	base := mergequeue.Base{Repo: "x/y", BaseRef: "main"}
+	w := f.openWindow(base, 71)
+	f.srv.mergeWindowTakeEffectAfterPump(ctx, base)
+	got, err := f.store.MergeWindowForBase(ctx, base)
+	if err != nil || got == nil || got.ID != w.ID || got.EffectiveAt == nil {
+		t.Fatalf("window after the pump = %+v, %v; want %s in effect", got, err, w.ID)
 	}
 }

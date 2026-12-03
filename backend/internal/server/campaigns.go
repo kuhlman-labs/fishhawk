@@ -2273,6 +2273,27 @@ func (s *Server) handleGetCampaignStatus(w http.ResponseWriter, r *http.Request)
 	if pending != nil {
 		body["pending_amendments"] = pending
 	}
+	// all_stop (ADR-151 D5, #5710): the stops binding the campaign's
+	// repository for the campaign's account, under the caller-aware render,
+	// or all_stop_unavailable when the account or stop read failed.
+	// Non-terminal campaigns with a wired store only; it never fails the read.
+	if !c.State.IsTerminal() && s.cfg.AllStopStore != nil {
+		var block *allStopBlock
+		acct, aerr := s.cfg.CampaignRepo.GetCampaignAccountID(r.Context(), c.ID)
+		unavailable := aerr != nil
+		if aerr != nil {
+			s.cfg.Logger.Warn("campaign account read failed; reporting all_stop_unavailable",
+				"campaign_id", c.ID.String(), "error", aerr.Error())
+		} else {
+			block, unavailable = s.allStopStatusBlock(r.Context(), IdentityFrom(r.Context()), acct, c.Repo)
+		}
+		if block != nil {
+			body["all_stop"] = block
+		}
+		if unavailable {
+			body["all_stop_unavailable"] = true
+		}
+	}
 	// The campaign driver's auto-start refusal (#4525), derived from config
 	// and the POST-reconcile campaign row. Absent unless the driver runs, the
 	// campaign is running and ResolveCampaignAutoStart refuses it.

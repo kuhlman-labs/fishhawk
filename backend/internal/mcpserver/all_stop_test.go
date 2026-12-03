@@ -1,0 +1,469 @@
+package mcpserver
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// The server-shaped bodies below use the LITERAL wire field names the
+// backend's allStopBlock / hostDispatchResponse / runResponse / campaign
+// status body and docs/api/v0.openapi.yaml fix (ADR-151 D5, #5710; operator
+// ruling V6a). A renamed json tag on either side decodes to zero and fails
+// these tests.
+const (
+	allStopTestStopID = "6f0c2b1a-6c3e-4a51-9d0e-0b5f1f2c7a11"
+	// allStopTestBlock is the backend's all_stop block as a caller that may
+	// read the prose sees it. RSN-7f3c / OWN-91ab are unique markers.
+	allStopTestBlock            = `{"repo":"acme/widgets","stops":[{"stop_id":"` + allStopTestStopID + `","engaged_at":"2026-12-01T10:00:00Z","expires_at":"2026-12-03T10:00:00Z","expired":false,"reason":"RSN-7f3c","owner_subject":"OWN-91ab","owner_kind":"human"}],"release_by":{"rule":"the human who engaged the stop","verb":"fishhawk_all_stop action=release","owner_subjects":["OWN-91ab"]},"next_step":"fishhawk_all_stop"}`
+	allStopTestDispatchedBody   = `{"transitioned":false,"stage_state":"dispatched","all_stop":` + allStopTestBlock + `}`
+	allStopTestUnavailableBody  = `{"transitioned":false,"stage_state":"dispatched","all_stop_unavailable":true}`
+	allStopTestPlainNoopBody    = `{"transitioned":false,"stage_state":"dispatched"}`
+	allStopTestTransitionedBody = `{"transitioned":true,"stage_state":"dispatched","all_stop":` + allStopTestBlock + `}`
+)
+
+// allStopFakeBackend serves the three /v0/all-stop routes, recording every
+// request (method, path and body), and answers each route with a canned
+// status and body.
+type allStopFakeBackend struct {
+	mu       sync.Mutex
+	requests []allStopRecordedRequest
+	status   int
+	body     string
+}
+
+type allStopRecordedRequest struct {
+	method, path, query string
+	body                map[string]any
+}
+
+func newAllStopFakeBackend(t *testing.T, status int, body string) (*allStopFakeBackend, *runResolver) {
+	t.Helper()
+	f := &allStopFakeBackend{status: status, body: body}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var b map[string]any
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &b)
+		}
+		f.mu.Lock()
+		f.requests = append(f.requests, allStopRecordedRequest{method: r.Method, path: r.URL.Path, query: r.URL.RawQuery, body: b})
+		status, body := f.status, f.body
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+	return f, newResolver(srv, nil)
+}
+
+func (f *allStopFakeBackend) recorded() []allStopRecordedRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]allStopRecordedRequest(nil), f.requests...)
+}
+
+// TestAllStopTool_ValidationBeforeHTTP: every malformed input is refused
+// before any request reaches the backend. Deleting a validation lets the
+// fake backend record a request (RED).
+func TestAllStopTool_ValidationBeforeHTTP(t *testing.T) {
+	stop := uuid.NewString()
+	future := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	past := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	long := strings.Repeat("x", allStopTextMax+1)
+	cases := []struct {
+		name string
+		in   AllStopInput
+		want string
+	}{
+		{"missing action", AllStopInput{Repo: "acme/widgets"}, "action is required"},
+		{"bad action", AllStopInput{Action: "freeze", Repo: "acme/widgets"}, "is not valid"},
+		{"missing repo", AllStopInput{Action: "status"}, "owner/name"},
+		{"repo without owner", AllStopInput{Action: "status", Repo: "widgets"}, "owner/name"},
+		{"repo with three parts", AllStopInput{Action: "status", Repo: "a/b/c"}, "owner/name"},
+		{"status with reason", AllStopInput{Action: "status", Repo: "acme/widgets", Reason: "r"}, "takes only repo"},
+		{"engage missing reason", AllStopInput{Action: "engage", Repo: "acme/widgets"}, "reason is required"},
+		{"engage blank reason", AllStopInput{Action: "engage", Repo: "acme/widgets", Reason: "   "}, "reason is required"},
+		{"engage long reason", AllStopInput{Action: "engage", Repo: "acme/widgets", Reason: long}, "at most 1000"},
+		{"engage bad expiry", AllStopInput{Action: "engage", Repo: "acme/widgets", Reason: "r", ExpiresAt: "tomorrow"}, "RFC 3339"},
+		{"engage past expiry", AllStopInput{Action: "engage", Repo: "acme/widgets", Reason: "r", ExpiresAt: past}, "not in the future"},
+		{"engage with stop_id", AllStopInput{Action: "engage", Repo: "acme/widgets", Reason: "r", StopID: stop}, "drop stop_id"},
+		{"release missing stop_id", AllStopInput{Action: "release", Repo: "acme/widgets", Acknowledgment: "ok"}, "stop_id"},
+		{"release bad stop_id", AllStopInput{Action: "release", Repo: "acme/widgets", StopID: "nope", Acknowledgment: "ok"}, "not a valid UUID"},
+		{"release missing acknowledgment", AllStopInput{Action: "release", Repo: "acme/widgets", StopID: stop}, "acknowledgment is required"},
+		{"release long acknowledgment", AllStopInput{Action: "release", Repo: "acme/widgets", StopID: stop, Acknowledgment: long}, "at most 1000"},
+		{"release with expiry", AllStopInput{Action: "release", Repo: "acme/widgets", StopID: stop, Acknowledgment: "ok", ExpiresAt: future}, "drop reason and expires_at"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, r := newAllStopFakeBackend(t, http.StatusOK, `{}`)
+			_, _, err := r.allStop(context.Background(), nil, tc.in)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err = %v, want a validation error containing %q", err, tc.want)
+			}
+			if got := f.recorded(); len(got) != 0 {
+				t.Fatalf("backend received %d request(s) %+v; validation must refuse before any HTTP", len(got), got)
+			}
+		})
+	}
+}
+
+// TestAllStopTool_EngageWire: engage POSTs exactly {repo, reason,
+// expires_at} to /v0/all-stop/engage and decodes the server-shaped 200.
+func TestAllStopTool_EngageWire(t *testing.T) {
+	body := `{"repo":"acme/widgets","stop":{"stop_id":"` + allStopTestStopID + `","engaged_at":"2026-12-01T10:00:00Z","expired":false,"reason":"RSN-7f3c","owner_subject":"OWN-91ab","owner_kind":"human"},"stops":[{"stop_id":"` + allStopTestStopID + `","engaged_at":"2026-12-01T10:00:00Z","expired":false}],"frozen":true,"audit_sequence":42}`
+	f, r := newAllStopFakeBackend(t, http.StatusOK, body)
+	exp := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	_, out, err := r.allStop(context.Background(), nil, AllStopInput{
+		Action: "engage", Repo: "acme/widgets", Reason: "  RSN-7f3c  ", ExpiresAt: exp.Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatalf("allStop engage: %v", err)
+	}
+	reqs := f.recorded()
+	if len(reqs) != 1 || reqs[0].method != http.MethodPost || reqs[0].path != "/v0/all-stop/engage" {
+		t.Fatalf("requests = %+v, want one POST /v0/all-stop/engage", reqs)
+	}
+	b := reqs[0].body
+	if len(b) != 3 || b["repo"] != "acme/widgets" || b["reason"] != "RSN-7f3c" || b["expires_at"] != exp.Format(time.RFC3339) {
+		t.Fatalf("body = %v, want exactly {repo, reason (trimmed), expires_at}", b)
+	}
+	if out.Stop == nil || out.Stop.StopID != allStopTestStopID || out.Stop.Reason != "RSN-7f3c" || out.Stop.OwnerSubject != "OWN-91ab" {
+		t.Fatalf("stop = %+v, want the decoded engage stop", out.Stop)
+	}
+	if !out.Frozen || out.AuditSequence != 42 || len(out.RemainingStops) != 1 || out.RemainingStops[0].StopID != allStopTestStopID {
+		t.Fatalf("out = %+v, want frozen, audit_sequence 42 and one remaining stop", out)
+	}
+	if strings.Contains(out.NextStep, "RSN-7f3c") || !strings.Contains(out.NextStep, allStopTestStopID) {
+		t.Fatalf("next_step = %q, want the stop id and never the reason", out.NextStep)
+	}
+}
+
+// TestAllStopTool_ReleaseWire: release POSTs exactly {repo, stop_id,
+// acknowledgment} and decodes every release field of the server-shaped 200.
+func TestAllStopTool_ReleaseWire(t *testing.T) {
+	body := `{"repo":"acme/widgets","stop":{"stop_id":"` + allStopTestStopID + `","engaged_at":"2026-12-01T10:00:00Z","expired":false},"stops":[],"frozen":false,"audit_sequence":43,"stop_reason":"RSN-7f3c","acknowledgment":"ACK-55d1","release_basis":"strictest_gate_predicate","identity_verified":false,"cross_partition":true,"notice_to":"OWN-91ab","queue_resume_started":true}`
+	f, r := newAllStopFakeBackend(t, http.StatusOK, body)
+	_, out, err := r.allStop(context.Background(), nil, AllStopInput{
+		Action: "release", Repo: "acme/widgets", StopID: allStopTestStopID, Acknowledgment: "ACK-55d1",
+	})
+	if err != nil {
+		t.Fatalf("allStop release: %v", err)
+	}
+	reqs := f.recorded()
+	if len(reqs) != 1 || reqs[0].method != http.MethodPost || reqs[0].path != "/v0/all-stop/release" {
+		t.Fatalf("requests = %+v, want one POST /v0/all-stop/release", reqs)
+	}
+	b := reqs[0].body
+	if len(b) != 3 || b["repo"] != "acme/widgets" || b["stop_id"] != allStopTestStopID || b["acknowledgment"] != "ACK-55d1" {
+		t.Fatalf("body = %v, want exactly {repo, stop_id, acknowledgment}", b)
+	}
+	if out.StopReason != "RSN-7f3c" || out.Acknowledgment != "ACK-55d1" || out.ReleaseBasis != "strictest_gate_predicate" || out.NoticeTo != "OWN-91ab" {
+		t.Fatalf("out = %+v, want the decoded release fields", out)
+	}
+	if out.IdentityVerified == nil || *out.IdentityVerified || out.CrossPartition == nil || !*out.CrossPartition ||
+		out.QueueResumeStarted == nil || !*out.QueueResumeStarted || out.Frozen || out.AuditSequence != 43 {
+		t.Fatalf("out = %+v, want identity_verified false, cross_partition true, queue_resume_started true, not frozen", out)
+	}
+	for _, marker := range []string{"RSN-7f3c", "ACK-55d1"} {
+		if strings.Contains(out.NextStep, marker) {
+			t.Fatalf("next_step %q carries free text %q", out.NextStep, marker)
+		}
+	}
+	if !strings.Contains(out.NextStep, "identity_verified false") || !strings.Contains(out.NextStep, "do NOT retry") {
+		t.Fatalf("next_step = %q, want the unverified note and the no-retry warning", out.NextStep)
+	}
+}
+
+// TestAllStopTool_StatusWire: status GETs /v0/all-stop?repo= and decodes the
+// visible stops with their binds tags and the notices.
+func TestAllStopTool_StatusWire(t *testing.T) {
+	body := `{"repo":"acme/widgets","frozen":true,"stops":[{"stop_id":"` + allStopTestStopID + `","engaged_at":"2026-12-01T10:00:00Z","expired":true,"binds_account":false,"binds_untenanted":true}],"notices":[{"stop_id":"` + uuid.NewString() + `","released_at":"2026-12-01T11:00:00Z","releaser_subject":"REL-1","release_basis":"captain","identity_verified":true,"cross_partition":false,"stop_reason":"RSN-old","acknowledgment":"ACK-old"}]}`
+	f, r := newAllStopFakeBackend(t, http.StatusOK, body)
+	_, out, err := r.allStop(context.Background(), nil, AllStopInput{Action: "status", Repo: "acme/widgets"})
+	if err != nil {
+		t.Fatalf("allStop status: %v", err)
+	}
+	reqs := f.recorded()
+	if len(reqs) != 1 || reqs[0].method != http.MethodGet || reqs[0].path != "/v0/all-stop" || reqs[0].query != "repo=acme%2Fwidgets" {
+		t.Fatalf("requests = %+v, want one GET /v0/all-stop?repo=acme%%2Fwidgets", reqs)
+	}
+	if !out.Frozen || len(out.Stops) != 1 || out.Stops[0].StopID != allStopTestStopID || !out.Stops[0].Expired ||
+		out.Stops[0].BindsAccount || !out.Stops[0].BindsUntenanted {
+		t.Fatalf("stops = %+v, want the decoded visible stop with its binds tags", out.Stops)
+	}
+	if len(out.Notices) != 1 || out.Notices[0].ReleaseBasis != "captain" || out.Notices[0].Acknowledgment != "ACK-old" || out.Notices[0].ReleaserSubject != "REL-1" {
+		t.Fatalf("notices = %+v, want the decoded notice", out.Notices)
+	}
+	if !strings.Contains(out.NextStep, allStopTestStopID) {
+		t.Fatalf("next_step = %q, want the stop id", out.NextStep)
+	}
+}
+
+// TestAllStopTool_RefusalCodesPassThrough: each backend refusal reaches the
+// caller as the *apiError with its code, plus the remedy hint.
+func TestAllStopTool_RefusalCodesPassThrough(t *testing.T) {
+	cases := []struct {
+		code   string
+		status int
+		in     AllStopInput
+		hint   string
+	}{
+		{"run_token_forbidden", http.StatusForbidden, AllStopInput{Action: "status", Repo: "acme/widgets"}, "run-bound"},
+		{"all_stop_agent_forbidden", http.StatusForbidden, AllStopInput{Action: "engage", Repo: "acme/widgets", Reason: "r"}, "human credential"},
+		{"account_unresolved", http.StatusForbidden, AllStopInput{Action: "engage", Repo: "acme/widgets", Reason: "r"}, "sign in again"},
+		{"all_stop_release_forbidden", http.StatusForbidden, AllStopInput{Action: "release", Repo: "acme/widgets", StopID: allStopTestStopID, Acknowledgment: "a"}, "captain-tier"},
+		{"all_stop_not_found", http.StatusNotFound, AllStopInput{Action: "release", Repo: "acme/widgets", StopID: allStopTestStopID, Acknowledgment: "a"}, "action status"},
+		{"all_stop_already_released", http.StatusConflict, AllStopInput{Action: "release", Repo: "acme/widgets", StopID: allStopTestStopID, Acknowledgment: "a"}, "already released"},
+		{"repository_all_stop_unavailable", http.StatusServiceUnavailable, AllStopInput{Action: "engage", Repo: "acme/widgets", Reason: "r"}, "nothing was recorded"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.code, func(t *testing.T) {
+			_, r := newAllStopFakeBackend(t, tc.status, `{"error":{"code":"`+tc.code+`","message":"refused"}}`)
+			_, _, err := r.allStop(context.Background(), nil, tc.in)
+			var ae *apiError
+			if !errors.As(err, &ae) || ae.Code != tc.code || ae.StatusCode != tc.status {
+				t.Fatalf("err = %v, want *apiError %d %s", err, tc.status, tc.code)
+			}
+			if !strings.Contains(err.Error(), tc.hint) {
+				t.Fatalf("err = %v, want the remedy hint containing %q", err, tc.hint)
+			}
+		})
+	}
+}
+
+// TestAllStopTool_ReleaseNeverTouchesPauseFile is a negative pin: the all
+// stop and the host dispatcher's pause file are independent controls, so a
+// release leaves a paused dispatcher paused.
+func TestAllStopTool_ReleaseNeverTouchesPauseFile(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "hd")
+	if err := SetHostDispatcherPaused(stateDir, true); err != nil {
+		t.Fatalf("SetHostDispatcherPaused: %v", err)
+	}
+	body := `{"repo":"acme/widgets","stop":{"stop_id":"` + allStopTestStopID + `","engaged_at":"2026-12-01T10:00:00Z","expired":false},"stops":[],"frozen":false,"audit_sequence":1,"release_basis":"owner","identity_verified":true,"cross_partition":false,"queue_resume_started":true}`
+	_, r := newAllStopFakeBackend(t, http.StatusOK, body)
+	r.getenv = envFuncFromMap(map[string]string{hostDispatchStateDirEnv: stateDir})
+	if _, _, err := r.allStop(context.Background(), nil, AllStopInput{
+		Action: "release", Repo: "acme/widgets", StopID: allStopTestStopID, Acknowledgment: "ack",
+	}); err != nil {
+		t.Fatalf("allStop release: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(stateDir, hostDispatchPauseFile)); err != nil {
+		t.Fatalf("pause file after a release: %v; the all stop must never touch the dispatcher pause file", err)
+	}
+}
+
+// TestHostDispatchStage_TransitionedFalseWithAllStopIsError: the client
+// turns the marker's idempotent arm carrying all_stop (or
+// all_stop_unavailable) into the refusal every spawner fails closed on.
+// Deleting the conversion returns a nil error (RED).
+func TestHostDispatchStage_TransitionedFalseWithAllStopIsError(t *testing.T) {
+	cases := []struct {
+		name       string
+		body       string
+		wantCode   string
+		wantStatus int
+	}{
+		{"all_stop block", allStopTestDispatchedBody, allStopRefusalCode, http.StatusConflict},
+		{"all_stop_unavailable", allStopTestUnavailableBody, allStopUnavailableRefusalCode, http.StatusServiceUnavailable},
+		{"neither", allStopTestPlainNoopBody, "", 0},
+		{"transitioned with a block", allStopTestTransitionedBody, "", 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			c := newAPIClient(config{backendURL: srv.URL, apiToken: "tok"})
+			res, err := c.HostDispatchStageWithNonce(context.Background(), uuid.New(), uuid.New(), "")
+			if tc.wantCode == "" {
+				if err != nil || res == nil {
+					t.Fatalf("res, err = %+v, %v; want the plain result, as before #5710", res, err)
+				}
+				return
+			}
+			var ae *apiError
+			if !errors.As(err, &ae) || ae.Code != tc.wantCode || ae.StatusCode != tc.wantStatus {
+				t.Fatalf("err = %v, want *apiError %d %s", err, tc.wantStatus, tc.wantCode)
+			}
+			if res != nil {
+				t.Fatalf("res = %+v, want nil alongside the refusal", res)
+			}
+			if tc.wantCode == allStopRefusalCode {
+				stops, _ := ae.Details["stops"].([]any)
+				first, _ := func() (map[string]any, bool) {
+					if len(stops) == 0 {
+						return nil, false
+					}
+					m, ok := stops[0].(map[string]any)
+					return m, ok
+				}()
+				if first["stop_id"] != allStopTestStopID || ae.Details["next_step"] != "fishhawk_all_stop" || ae.Details["repo"] != "acme/widgets" {
+					t.Fatalf("details = %v, want the 409's shape {repo, stops[].stop_id, release_by, next_step}", ae.Details)
+				}
+				if _, ok := ae.Details["release_by"].(map[string]any); !ok {
+					t.Fatalf("details = %v, want release_by", ae.Details)
+				}
+			}
+		})
+	}
+}
+
+// TestRunMirror_AllStopFromServerJSON: the Run mirror decodes the backend's
+// run.all_stop / run.all_stop_unavailable literal field names.
+func TestRunMirror_AllStopFromServerJSON(t *testing.T) {
+	var run Run
+	if err := json.Unmarshal([]byte(`{"id":"`+uuid.NewString()+`","repo":"acme/widgets","state":"running","all_stop":`+allStopTestBlock+`}`), &run); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if run.AllStop == nil || len(run.AllStop.Stops) != 1 || run.AllStop.Stops[0].StopID != allStopTestStopID ||
+		run.AllStop.Stops[0].Reason != "RSN-7f3c" || run.AllStop.Stops[0].OwnerKind != "human" ||
+		run.AllStop.Stops[0].ExpiresAt == nil || run.AllStop.ReleaseBy.Rule == "" || run.AllStop.ReleaseBy.Verb == "" ||
+		len(run.AllStop.ReleaseBy.OwnerSubjects) != 1 || run.AllStop.NextStep != "fishhawk_all_stop" || run.AllStop.Repo != "acme/widgets" {
+		t.Fatalf("run.all_stop = %+v, want every field decoded", run.AllStop)
+	}
+	var unavailable Run
+	if err := json.Unmarshal([]byte(`{"id":"`+uuid.NewString()+`","all_stop_unavailable":true}`), &unavailable); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !unavailable.AllStopUnavailable || unavailable.AllStop != nil {
+		t.Fatalf("run = %+v, want all_stop_unavailable true and no block", unavailable)
+	}
+}
+
+// TestGetCampaignStatus_AllStopFromServerJSON: fishhawk_get_campaign_status
+// passes the server-shaped all_stop block and all_stop_unavailable flag
+// through. Deleting the copy into GetCampaignStatusOutput leaves them zero
+// (RED).
+func TestGetCampaignStatus_AllStopFromServerJSON(t *testing.T) {
+	id := uuid.New()
+	base := `{"campaign":{"id":"` + id.String() + `","repo":"acme/widgets","epic_ref":"#1","state":"running","pause_policy":"pause_campaign"},"items":[],"rollup":{"eligible":[],"blocked":[],"running":[],"done":[],"failed":[],"cancelled":[],"paused":[]},"next_action":{"action":"wait"}`
+	for _, tc := range []struct {
+		name string
+		tail string
+	}{
+		{"block", `,"all_stop":` + allStopTestBlock + `}`},
+		{"unavailable", `,"all_stop_unavailable":true}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v0/campaigns/"+id.String()+"/status" {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte(`{"error":{"code":"not_found","message":"no"}}`))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(base + tc.tail))
+			}))
+			defer srv.Close()
+			r := newResolver(srv, nil)
+			_, out, err := r.getCampaignStatus(context.Background(), nil, GetCampaignStatusInput{CampaignID: id.String()})
+			if err != nil {
+				t.Fatalf("getCampaignStatus: %v", err)
+			}
+			if tc.name == "block" {
+				if out.AllStop == nil || len(out.AllStop.Stops) != 1 || out.AllStop.Stops[0].StopID != allStopTestStopID || out.AllStopUnavailable {
+					t.Fatalf("all_stop = %+v (unavailable %v), want the decoded block", out.AllStop, out.AllStopUnavailable)
+				}
+				return
+			}
+			if !out.AllStopUnavailable || out.AllStop != nil {
+				t.Fatalf("all_stop = %+v (unavailable %v), want all_stop_unavailable true", out.AllStop, out.AllStopUnavailable)
+			}
+		})
+	}
+}
+
+// TestDispatchStage_DeadRunnerRedispatchRefusedUnderAllStop: a dispatched
+// stage whose runner died is re-dispatched by hand; the marker answers 200
+// transitioned:false WITH the all_stop block, so fishhawk_dispatch_stage
+// spawns nothing and names repository_all_stop. Deleting the client
+// conversion lets transitioned:false proceed as a dead-runner re-dispatch and
+// the spawn seam is called (RED).
+func TestDispatchStage_DeadRunnerRedispatchRefusedUnderAllStop(t *testing.T) {
+	f, r := newSlotDispatchFake(t, http.StatusOK, allStopTestDispatchedBody)
+	f.mu.Lock()
+	f.stageState = "dispatched"
+	f.mu.Unlock()
+	spawns := countingSpawn(t, nil)
+	_, _, err := r.dispatchStage(context.Background(), nil, f.input())
+	var ae *apiError
+	if !errors.As(err, &ae) || ae.Code != allStopRefusalCode {
+		t.Errorf("err = %v, want the repository_all_stop refusal", err)
+	}
+	if *spawns != 0 {
+		t.Fatalf("spawn seam called %d time(s) under a repository all stop; want 0", *spawns)
+	}
+}
+
+// TestRunStage_DeadRunnerRedispatchRefusedUnderAllStop: the same through
+// fishhawk_run_stage, with a stub runner that writes a sentinel file. Under
+// the same deletion the sentinel is written (RED).
+func TestRunStage_DeadRunnerRedispatchRefusedUnderAllStop(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	r := newResolver(srv, nil)
+	sentinel := filepath.Join(t.TempDir(), "spawned")
+	withFakeRunner(t, `touch "`+sentinel+`"`)
+	runID, stageID := uuid.New(), uuid.New()
+	seedStageOfType(fb, runID, stageID, "implement", "dispatched")
+	fb.mu.Lock()
+	fb.hostDispatchOKBody = allStopTestDispatchedBody
+	fb.mu.Unlock()
+
+	_, _, err := r.runStage(context.Background(), nil, RunStageInput{
+		RunID: runID.String(), Workflow: "feature_change", Stage: "implement",
+		GitHubRepo: "x/y", PushAndOpenPR: boolPtr(false),
+	})
+	var ae *apiError
+	if !errors.As(err, &ae) || ae.Code != allStopRefusalCode {
+		t.Errorf("err = %v, want the repository_all_stop refusal", err)
+	}
+	if _, serr := os.Stat(sentinel); serr == nil {
+		t.Fatal("the stub runner ran under a repository all stop; want no spawn")
+	}
+	fb.mu.Lock()
+	n := fb.hostDispatchCalledByID[stageID]
+	fb.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("marker called %d times, want 1", n)
+	}
+}
+
+// TestAllStopNextStep_NeverCarriesFreeText: the pure next_step builder never
+// embeds the reason or acknowledgment, on any action.
+func TestAllStopNextStep_NeverCarriesFreeText(t *testing.T) {
+	f := false
+	stop := &AllStopStop{StopID: allStopTestStopID, Reason: "RSN-7f3c", OwnerSubject: "OWN-91ab"}
+	outs := []AllStopOutput{
+		{Action: "engage", Repo: "acme/widgets", Stop: stop, Frozen: true},
+		{Action: "release", Repo: "acme/widgets", Stop: stop, StopReason: "RSN-7f3c", Acknowledgment: "ACK-55d1", IdentityVerified: &f, QueueResumeStarted: &f},
+		{Action: "release", Repo: "acme/widgets", Stop: stop, StopReason: "RSN-7f3c", Frozen: true, RemainingStops: []AllStopStop{*stop}},
+		{Action: "status", Repo: "acme/widgets", Frozen: true, Stops: []allStopVisibleStop{{AllStopStop: *stop}}},
+		{Action: "status", Repo: "acme/widgets"},
+	}
+	for _, o := range outs {
+		ns := allStopNextStep(o)
+		if ns == "" {
+			t.Fatalf("empty next_step for %+v", o)
+		}
+		for _, marker := range []string{"RSN-7f3c", "ACK-55d1", "OWN-91ab"} {
+			if strings.Contains(ns, marker) {
+				t.Fatalf("next_step %q carries free text %q", ns, marker)
+			}
+		}
+	}
+}

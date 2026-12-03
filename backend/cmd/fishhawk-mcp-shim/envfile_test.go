@@ -50,10 +50,21 @@ func writeDotenv(t *testing.T, dir, content string) string {
 	return path
 }
 
-// shFrame is a printf format printing a valid frame with both keys typed
-// scalar-export. Values must not contain % or \.
+// shFields is a printf command printing each field NUL-terminated, so a list
+// ending in the family members prints a whole v2 frame. Each field is
+// single-quoted as one argument, so it may hold any byte but NUL.
+func shFields(fields ...string) string {
+	cmd := `printf '%s\000'`
+	for _, f := range fields {
+		cmd += " '" + strings.ReplaceAll(f, "'", `'\''`) + "'"
+	}
+	return cmd
+}
+
+// shFrame prints a valid v2 frame with both host keys typed scalar-export and
+// no provisioner family member.
 func shFrame(label, capacity string) string {
-	return "printf '" + dotenvFrameMagic + `\000scalar-export\000` + label + `\000scalar-export\000` + capacity + `\000'`
+	return shFields(dotenvFrameMagic, "scalar-export", label, "scalar-export", capacity, "0")
 }
 
 func fakeOpts(shell string, timeout time.Duration) dotenvOpts {
@@ -469,8 +480,8 @@ func TestReadDotenv_ShellSeesMinimalEnv(t *testing.T) {
 	t.Setenv(hostLabelKey, "inherited")
 	t.Setenv("FISHHAWK_DOTENV_ONLY_PROBE", "leaked")
 	path := writeDotenv(t, t.TempDir(), "# empty\n")
-	shell := writeFakeShell(t, "printf '"+dotenvFrameMagic+`\000scalar-export\000%s\000scalar-export\000%s\000' `+
-		`"${FISHHAWK_DOTENV_ONLY_PROBE:-clean}" "${FISHHAWK_HOST_LABEL:-none}"`)
+	shell := writeFakeShell(t, "printf '"+dotenvFrameMagic+`\000scalar-export\000%s\000scalar-export\000%s\000%s\000' `+
+		`"${FISHHAWK_DOTENV_ONLY_PROBE:-clean}" "${FISHHAWK_HOST_LABEL:-none}" 0`)
 	var warn bytes.Buffer
 	got := readDotenv(path, fakeOpts(shell, 5*time.Second), &warn)
 	want := map[string]string{hostLabelKey: "clean", hostCapacityKey: "none"}
@@ -479,15 +490,31 @@ func TestReadDotenv_ShellSeesMinimalEnv(t *testing.T) {
 	}
 }
 
-// TestReadDotenv_OversizedOutputSourcesNothing: the frame is VALID but 5000
-// bytes of label put it over the 4 KiB cap, so the cap is the only guard.
+// TestReadDotenv_OversizedOutputSourcesNothing: the frame is VALID but 17000
+// bytes of label put it over the 16 KiB cap, so the cap is the only guard.
 func TestReadDotenv_OversizedOutputSourcesNothing(t *testing.T) {
 	path := writeDotenv(t, t.TempDir(), "# big\n")
-	big := strings.Repeat("x", 5000)
+	big := strings.Repeat("x", 17000)
 	shell := writeFakeShell(t, shFrame(big, "4"))
 	var warn bytes.Buffer
 	assertRefused(t, readDotenv(path, fakeOpts(shell, 5*time.Second), &warn), warn.String(), path,
-		"printed more than 4 KiB", big[:64])
+		"printed more than 16 KiB", big[:64])
+}
+
+// TestReadDotenv_LargeFamilyUnderCapIsSourced pins the raised cap from the
+// other side (#5885): an about 8 KiB frame of provisioner command text, over
+// the old 4 KiB cap and under 16 KiB, is sourced whole.
+func TestReadDotenv_LargeFamilyUnderCapIsSourced(t *testing.T) {
+	path := writeDotenv(t, t.TempDir(), "# large family\n")
+	long := "scripts/dev preview " + strings.Repeat("y", 8000)
+	shell := writeFakeShell(t, shFields(dotenvFrameMagic, "", "", "", "", "1",
+		"FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD", "scalar-export", long))
+	var warn bytes.Buffer
+	got := readDotenv(path, fakeOpts(shell, 5*time.Second), &warn)
+	want := map[string]string{"FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD": long}
+	if !mapsEqual(got, want) || warn.Len() != 0 {
+		t.Fatalf("readDotenv = %d keys (warn %q), want the 8 KiB family member sourced whole", len(got), warn.String())
+	}
 }
 
 // TestReadDotenv_ExitInFileSourcesNothing: `exit 0` in the file ends zsh before
@@ -499,13 +526,97 @@ func TestReadDotenv_ExitInFileSourcesNothing(t *testing.T) {
 	assertRefused(t, readDotenv(path, defaultDotenvOpts, &warn), warn.String(), path, "unexpected output from zsh", "exit-label")
 }
 
-// TestReadDotenv_NulInValueSourcesNothing: a NUL in a value grows the frame to
-// 7 fields, and it is refused rather than truncated.
+// TestReadDotenv_NulInValueSourcesNothing: a NUL in a host value adds one
+// field, shifting the family count off its slot, so the frame is refused
+// rather than truncated.
 func TestReadDotenv_NulInValueSourcesNothing(t *testing.T) {
 	requireZsh(t)
 	path := writeDotenv(t, t.TempDir(), "FISHHAWK_HOST_LABEL=$'lab\\0el'\n")
 	var warn bytes.Buffer
 	assertRefused(t, readDotenv(path, defaultDotenvOpts, &warn), warn.String(), path, "unexpected output from zsh", "lab")
+}
+
+// TestReadDotenv_SourcesProvisionerFamily pins the family at the real
+// evaluator (#5885): exported scalar and integer members are sourced verbatim
+// (a space and embedded quotes survive), an empty member is recorded as "",
+// and the map holds nothing else. Arrays, `typeset +x` members, the bare
+// prefix, PROVISIONERX, the legacy preview variable, FISHHAWK_AGENT_ENV_* and
+// the token stay out. Names are literals, never built from the prefix const.
+func TestReadDotenv_SourcesProvisionerFamily(t *testing.T) {
+	requireZsh(t)
+	path := writeDotenv(t, t.TempDir(), `FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD="scripts/dev preview --label \"a b\""
+FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_TEARDOWN_CMD='scripts/dev preview-down "x y"'
+typeset -i FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_TIMEOUT_SECS=300
+FISHHAWK_ACCEPTANCE_PROVISIONER_ARRAY_CMD=(a b)
+FISHHAWK_ACCEPTANCE_PROVISIONER_HIDDEN_CMD=hidden
+typeset +x FISHHAWK_ACCEPTANCE_PROVISIONER_HIDDEN_CMD
+FISHHAWK_ACCEPTANCE_PROVISIONER_EMPTY_CMD=
+FISHHAWK_ACCEPTANCE_PROVISIONER_=bare
+FISHHAWK_ACCEPTANCE_PROVISIONERX_CMD=prefix-lookalike
+FISHHAWK_ACCEPTANCE_PREVIEW_CMD=legacy
+FISHHAWK_AGENT_ENV_X=agent-env
+FISHHAWK_API_TOKEN=fhk_dotenv_sentinel
+`)
+	var warn bytes.Buffer
+	got := readDotenv(path, defaultDotenvOpts, &warn)
+	want := map[string]string{
+		"FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD":          `scripts/dev preview --label "a b"`,
+		"FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_TEARDOWN_CMD": `scripts/dev preview-down "x y"`,
+		"FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_TIMEOUT_SECS": "300",
+		"FISHHAWK_ACCEPTANCE_PROVISIONER_EMPTY_CMD":                "",
+	}
+	if !mapsEqual(got, want) {
+		t.Fatalf("readDotenv = %q, want exactly %q (warn %q)", got, want, warn.String())
+	}
+	if warn.Len() != 0 {
+		t.Fatalf("unexpected warning: %q", warn.String())
+	}
+}
+
+// TestReadDotenv_NulInFamilyValueSourcesNothing: a NUL in a family value adds
+// one field, so the count no longer accounts for the fields and the whole
+// frame is refused, host keys included, rather than a truncated "a" sourced.
+func TestReadDotenv_NulInFamilyValueSourcesNothing(t *testing.T) {
+	requireZsh(t)
+	path := writeDotenv(t, t.TempDir(), "FISHHAWK_HOST_LABEL=nul-family-label\n"+
+		"FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD=$'a\\0b'\n")
+	var warn bytes.Buffer
+	assertRefused(t, readDotenv(path, defaultDotenvOpts, &warn), warn.String(), path, "unexpected output from zsh", "nul-family-label")
+}
+
+// TestReadDotenv_EnvExampleDevPreviewLinesRegister pins .env.example's two
+// commented DEV_PREVIEW lines (#5885 C2): uncommented into an operator .env
+// they register exactly the two command strings. An unquoted line would run
+// `preview` / `preview-down` under allexport instead of assigning anything.
+// The checkout root is three levels above this package's directory, the test
+// binary's working directory.
+func TestReadDotenv_EnvExampleDevPreviewLinesRegister(t *testing.T) {
+	requireZsh(t)
+	example, err := os.ReadFile(filepath.Join("..", "..", "..", ".env.example"))
+	if err != nil {
+		t.Fatalf("read the repository .env.example: %v", err)
+	}
+	var lines []string
+	for _, line := range strings.Split(string(example), "\n") {
+		for _, key := range []string{"FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD=", "FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_TEARDOWN_CMD="} {
+			if strings.HasPrefix(line, "# "+key) {
+				lines = append(lines, strings.TrimPrefix(line, "# "))
+			}
+		}
+	}
+	if len(lines) != 2 {
+		t.Fatalf(".env.example carries %d commented DEV_PREVIEW _CMD lines, want 2: %q", len(lines), lines)
+	}
+	path := writeDotenv(t, t.TempDir(), strings.Join(lines, "\n")+"\n")
+	var warn bytes.Buffer
+	got := readDotenv(path, defaultDotenvOpts, &warn)
+	want := map[string]string{
+		"FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD":          "scripts/dev preview",
+		"FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_TEARDOWN_CMD": "scripts/dev preview-down",
+	}
+	if !mapsEqual(got, want) {
+		t.Fatalf("the uncommented .env.example lines %q source %q, want exactly %q (warn %q)", lines, got, want, warn.String())
+	}
 }
 
 // TestReadDotenv_SkipsStartupFiles pins `zsh -f`: an EXPORTED assignment in
@@ -528,26 +639,53 @@ func TestReadDotenv_SkipsStartupFiles(t *testing.T) {
 
 func TestParseDotenvFrame(t *testing.T) {
 	frame := func(fields ...string) []byte { return []byte(strings.Join(fields, "\x00")) }
+	const (
+		devCmd  = "FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD"
+		devSecs = "FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_TIMEOUT_SECS"
+	)
 	cases := []struct {
 		name   string
 		out    []byte
 		want   map[string]string
 		wantOK bool
 	}{
-		{"valid", frame(dotenvFrameMagic, "scalar-export", "lab", "integer-export", "4", ""),
+		{"valid", frame(dotenvFrameMagic, "scalar-export", "lab", "integer-export", "4", "0", ""),
 			map[string]string{hostLabelKey: "lab", hostCapacityKey: "4"}, true},
-		{"both unset", frame(dotenvFrameMagic, "", "", "", "", ""), map[string]string{}, true},
-		{"non-exported types", frame(dotenvFrameMagic, "scalar", "lab", "array-export", "4", ""), map[string]string{}, true},
-		{"wrong magic", frame("fishhawk-dotenv-v2", "scalar-export", "lab", "", "", ""), nil, false},
-		{"seven fields (NUL in a value)", frame(dotenvFrameMagic, "scalar-export", "lab", "el", "", "", ""), nil, false},
-		{"missing final NUL", frame(dotenvFrameMagic, "scalar-export", "lab", "scalar-export", "4x"), nil, false},
+		{"both unset", frame(dotenvFrameMagic, "", "", "", "", "0", ""), map[string]string{}, true},
+		{"non-exported types", frame(dotenvFrameMagic, "scalar", "lab", "array-export", "4", "0", ""), map[string]string{}, true},
+		{"family members recorded", frame(dotenvFrameMagic, "scalar-export", "lab", "", "", "3",
+			devCmd, "scalar-export", `scripts/dev preview "a b"`,
+			devSecs, "integer-export", "300",
+			"FISHHAWK_ACCEPTANCE_PROVISIONER_EMPTY_CMD", "scalar-export", "", ""),
+			map[string]string{hostLabelKey: "lab", devCmd: `scripts/dev preview "a b"`, devSecs: "300", "FISHHAWK_ACCEPTANCE_PROVISIONER_EMPTY_CMD": ""}, true},
+		{"non-exported family types skipped", frame(dotenvFrameMagic, "", "", "", "", "2",
+			devCmd, "scalar", "x", "FISHHAWK_ACCEPTANCE_PROVISIONER_ARRAY_CMD", "array-export", "a b", ""),
+			map[string]string{}, true},
+		{"non-family name in a family slot", frame(dotenvFrameMagic, "", "", "", "", "1", "FISHHAWK_API_TOKEN", "scalar-export", "x", ""), nil, false},
+		{"bare prefix in a family slot", frame(dotenvFrameMagic, "", "", "", "", "1", "FISHHAWK_ACCEPTANCE_PROVISIONER_", "scalar-export", "x", ""), nil, false},
+		{"PROVISIONERX in a family slot", frame(dotenvFrameMagic, "", "", "", "", "1", "FISHHAWK_ACCEPTANCE_PROVISIONERX_CMD", "scalar-export", "x", ""), nil, false},
+		{"family name outside the charset", frame(dotenvFrameMagic, "", "", "", "", "1", "FISHHAWK_ACCEPTANCE_PROVISIONER_A-B", "scalar-export", "x", ""), nil, false},
+		{"one extra field (NUL in a family value)", frame(dotenvFrameMagic, "", "", "", "", "1", devCmd, "scalar-export", "a", "b", ""), nil, false},
+		{"three extra fields", frame(dotenvFrameMagic, "", "", "", "", "1", devCmd, "scalar-export", "a", devSecs, "scalar-export", "b", ""), nil, false},
+		{"non-numeric count", frame(dotenvFrameMagic, "", "", "", "", "x", ""), nil, false},
+		{"negative count", frame(dotenvFrameMagic, "", "", "", "", "-1", devCmd, "scalar-export", "a", ""), nil, false},
+		{"count larger than the remaining fields", frame(dotenvFrameMagic, "", "", "", "", "5", devCmd, "scalar-export", "a", ""), nil, false},
+		{"v1 magic", frame("fishhawk-dotenv-v1", "scalar-export", "lab", "integer-export", "4", ""), nil, false},
+		{"v1 magic in a v2 shape", frame("fishhawk-dotenv-v1", "scalar-export", "lab", "integer-export", "4", "0", ""), nil, false},
+		{"eight fields (NUL in a host value)", frame(dotenvFrameMagic, "scalar-export", "lab", "el", "", "", "0", ""), nil, false},
+		// The shifted fields put the capacity value "1" in the count slot: it
+		// parses, is non-negative and not above rest, so only rest != 3*n
+		// refuses this frame.
+		{"NUL in a host value, numeric capacity", frame(dotenvFrameMagic, "scalar-export", "a", "b", "scalar-export", "1", "0", ""), nil, false},
+		{"missing final NUL", frame(dotenvFrameMagic, "scalar-export", "lab", "scalar-export", "4", "0"), nil, false},
 		{"empty output", nil, nil, false},
+		{"short frame", frame(dotenvFrameMagic, ""), nil, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got, ok := parseDotenvFrame(tc.out)
 			if ok != tc.wantOK || !mapsEqual(got, tc.want) || (tc.want == nil) != (got == nil) {
-				t.Fatalf("parseDotenvFrame = (%v, %v), want (%v, %v)", got, ok, tc.want, tc.wantOK)
+				t.Fatalf("parseDotenvFrame = (%q, %v), want (%q, %v)", got, ok, tc.want, tc.wantOK)
 			}
 		})
 	}
@@ -673,6 +811,70 @@ func TestMergeDotenv_LogsKeysNotValues(t *testing.T) {
 	if strings.Contains(w, "secret-looking-label") || strings.Contains(w, "=7") {
 		t.Fatalf("summary %q leaks a value", w)
 	}
+}
+
+// TestMergeDotenv_ProvisionerFamily pins the per-variable rules on family keys
+// (#5885), resolved by last-wins lookup the way exec resolves them: a sourced
+// value is appended verbatim, an absent one stays absent, an empty one is not
+// appended, a base value wins, and a set-but-empty base value blocks sourcing.
+func TestMergeDotenv_ProvisionerFamily(t *testing.T) {
+	const (
+		cmd      = "FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD"
+		teardown = "FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_TEARDOWN_CMD"
+		dotenvUp = `scripts/dev preview --label "a b"`
+	)
+	t.Run("set is sourced verbatim", func(t *testing.T) {
+		var warn bytes.Buffer
+		env := mergeDotenv([]string{"PATH=/bin"}, map[string]string{cmd: dotenvUp}, "/c/.env", &warn)
+		if v, ok := lookupLast(env, cmd); !ok || v != dotenvUp {
+			t.Fatalf("%s = (%q, %v), want %q verbatim", cmd, v, ok, dotenvUp)
+		}
+	})
+	t.Run("unset stays absent", func(t *testing.T) {
+		var warn bytes.Buffer
+		env := mergeDotenv([]string{"PATH=/bin"}, map[string]string{cmd: dotenvUp}, "/c/.env", &warn)
+		if v, ok := lookupLast(env, teardown); ok {
+			t.Fatalf("%s = %q, want absent: the .env never set it", teardown, v)
+		}
+	})
+	t.Run("empty is not appended", func(t *testing.T) {
+		var warn bytes.Buffer
+		env := mergeDotenv([]string{"PATH=/bin"}, map[string]string{cmd: dotenvUp, teardown: ""}, "/c/.env", &warn)
+		if v, ok := lookupLast(env, teardown); ok {
+			t.Fatalf("%s = %q, want absent: an empty sourced value is skipped", teardown, v)
+		}
+		if strings.Contains(warn.String(), teardown) {
+			t.Fatalf("summary %q names the skipped empty key", warn.String())
+		}
+	})
+	t.Run("explicit base value wins", func(t *testing.T) {
+		var warn bytes.Buffer
+		env := mergeDotenv([]string{cmd + "=registration-up"}, map[string]string{cmd: ".env-up", teardown: "td"}, "/c/.env", &warn)
+		if v, ok := lookupLast(env, cmd); !ok || v != "registration-up" {
+			t.Fatalf("%s = (%q, %v), want the registration's value", cmd, v, ok)
+		}
+		if v, ok := lookupLast(env, teardown); !ok || v != "td" {
+			t.Fatalf("%s = (%q, %v), want the .env's value per variable", teardown, v, ok)
+		}
+	})
+	t.Run("explicit set-but-empty blocks sourcing", func(t *testing.T) {
+		var warn bytes.Buffer
+		env := mergeDotenv([]string{cmd + "="}, map[string]string{cmd: ".env-up"}, "/c/.env", &warn)
+		if v, ok := lookupLast(env, cmd); !ok || v != "" {
+			t.Fatalf("%s = (%q, %v), want the registration's empty value", cmd, v, ok)
+		}
+	})
+	t.Run("summary names keys, never values", func(t *testing.T) {
+		var warn bytes.Buffer
+		mergeDotenv(nil, map[string]string{cmd: dotenvUp, teardown: "scripts/dev preview-down"}, "/c/.env", &warn)
+		w := warn.String()
+		if strings.Count(w, "\n") != 1 || !strings.Contains(w, cmd) || !strings.Contains(w, teardown) || !strings.Contains(w, "/c/.env") {
+			t.Fatalf("summary %q must be one line naming both keys and the file", w)
+		}
+		if strings.Contains(w, "scripts/dev") || strings.Contains(w, "a b") {
+			t.Fatalf("summary %q leaks a value", w)
+		}
+	})
 }
 
 // TestValidDotenvCapacity_ParityWithMcpserver pins that the shim never sources

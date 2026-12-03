@@ -142,9 +142,11 @@ An operator hold that parks every NEW host dispatch of a run and of every run
 below it in its lineage, so a decomposition wave cannot be spawned in the
 same tick its predecessor integrates.
 
-- **Verb.** `POST /v0/runs/{run_id}/dispatch-hold` `{"action": "set"|"clear"
-  (default set), "reason": string, "until_merged"?: [string]}` (MCP
-  `fishhawk_hold_dispatch`). Rungs, each decided before any write: 401
+- **Verb.** `POST /v0/runs/{run_id}/dispatch-hold` `{"action":
+  "set"|"clear"|"renew" (default set), "reason": string, "until_merged"?:
+  [string], "expires_in_minutes"?: int, "evidence_paths"?: [string],
+  "episode_sequence"?: int}` (MCP `fishhawk_hold_dispatch`; the #5714 members
+  and rungs are in "Watch-set holds, expiry, renew and supersede" below). Rungs, each decided before any write: 401
   `authentication_required`, 403 `run_token_forbidden` (a run-bound agent
   token), 403 `insufficient_scope` (no `write:runs`), 400 `validation_failed`
   (non-UUID run id, unknown action, unknown field or trailing content, a
@@ -241,9 +243,10 @@ same tick its predecessor integrates.
   other-account read and every other no-write path use it. The projection adds
   `until_merged` (`[{ref, run_id, pr_number?, state, reason?}]`),
   `until_merged_unsatisfiable` and `until_merged_satisfied`. The marker's 409
-  details are unchanged and carry no target list. The ADR-151 D8 release
-  notice (a notice when a hold clears itself) is out of scope here; the
-  ADR-151 watch work owns it.
+  details are unchanged and carry no target list. A system release of a
+  WATCH-PROTECTED episode (expired, `until_merged_satisfied`, superseded) owes
+  the mandatory notice below (#5714); a release of any other episode sends
+  none.
 - **Known limits, each with the manual-clear remedy** (`fishhawk_hold_dispatch`
   action `clear`): merge evidence attaches to the NEWEST run carrying a PR URL
   (`findRunByPullRequestURL`), so a target whose PR later gains a newer run may
@@ -289,15 +292,21 @@ same tick its predecessor integrates.
   name other runs). `run_dispatch_hold_set` and
   `run_dispatch_hold_until_merged_unsatisfiable` are withheld WHOLE from
   run-bound audit reads (per category, no payload decode);
-  `run_dispatch_hold_cleared` stays run-bound readable (no target ids). The
+  `run_dispatch_hold_cleared` stays run-bound readable (no target ids). Since
+  #5714 a run-bound caller also gets `setter`, `evidence_paths` and
+  `expires_at` blanked on an own or inherited hold, and
+  `run_dispatch_hold_renewed`, `run_dispatch_hold_notice` and
+  `run_dispatch_hold_delay_escalated` are withheld whole (interim under
+  ADR-106; see "Watch-set holds" below). The
   campaign status `awaiting` block attaches it for a readable caller and reads
   `human`/`dispatch_held` for a block waiting on a dispatch or on its
   children; a running stage keeps `in_flight`.
 - **Untrusted text.** The reason is operator free text. It is rendered only as
   a data field (`details.reason`, `dispatch_hold.reason`); no message and no
   `next_step` embeds it.
-- **Accepted risks.** Any `memberWrite` caller can clear a hold (the audit row
-  records the actor). There is a one-marker window between the guard's read
+- **Accepted risks.** Any `memberWrite` caller can clear a hold that is NOT
+  watch-protected (the audit row records the actor); a watch-protected episode
+  needs the clear authority below (#5714). There is a one-marker window between the guard's read
   and the CAS: a set that lands in it admits that one marker.
 - **Tests** (`run_dispatch_hold_test.go`): `TestRunDispatchHold_*` (set/clear
   audited, one row per refusal rung with a committed-chain read, no-op
@@ -314,6 +323,248 @@ same tick its predecessor integrates.
   pure projection); `TestRunDispatchHoldPG_*` (`run_dispatch_hold_pg_test.go`,
   the real run-row lock); `TestGetRun_DispatchHold` (`runs_get_test.go`);
   `TestCampaignItemAwaiting_DispatchHeld` (`campaign_item_awaiting_test.go`).
+
+### Watch-set holds, expiry, renew and supersede (E116.5 / [#5714](https://github.com/kuhlman-labs/fishhawk/issues/5714), ADR-151 D2(a))
+
+The Officer of the Watch may set a run dispatch hold on any run of its
+repository (ADR-151 D2(a)). #5714 adds the rules that bound it, plus an
+expiry, renew and an episode compare-and-swap for every hold. Shared
+vocabulary: `run_dispatch_hold_watch.go`; policy:
+`run_dispatch_hold_watch_policy.go`; notices: `run_dispatch_hold_notice.go`;
+bounded delay: `run_dispatch_hold_delay.go`; sweep:
+`run_dispatch_hold_watch_sweep.go`. No migration: payload keys and four
+INTERNAL categories only.
+
+- **Setter.** Every new set row stamps `setter`: `{kind: watch, subject,
+  seat_id, seat_generation, delay_threshold_minutes, campaign_id?,
+  delay_key}` for a watch seat, else `{kind: operator|human, subject}`. A
+  legacy row (no `setter`) reads as `operator`. An episode is
+  WATCH-PROTECTED when its setter is a watch, or when it carries
+  `supersedes_watch_set_sequence` (a supersede of a watch episode).
+- **Expiry (any hold) and lapse by derivation.** A set may carry
+  `expires_in_minutes` (1..1440); the row records `expires_at`. The EFFECTIVE
+  expiry is the newest `run_dispatch_hold_renewed` row stamped
+  `renews_set_sequence == S`, else the set's `expires_at`. At `effective
+  expiry <= now` the episode LAPSES BY DERIVATION: the derivation reads it as
+  inactive, so the marker, the host dispatcher and `GET /v0/runs/{id}` stop
+  enforcing it with no write. A write-capable caller then records the guarded
+  system release `run_dispatch_hold_cleared {clears_set_sequence S, release:
+  expired, actor: system:dispatch-hold}`; the guard requires, under the
+  run-row lock, that S is still the latest set with no clear and that its
+  effective expiry (renewals re-read) is still `<= now`, so a release racing a
+  renewal ends nothing. Release callers: every caller of the shared
+  write-capable evaluator (`evaluateOwnUntilMerged`): the marker, the verb,
+  `GET /v0/runs/{id}` for an authorized caller, the campaign `awaiting` block,
+  the merge-observation sweep and the watch-hold sweep. Terminal runs are not
+  skipped.
+- **Renew.** `action: renew` with `expires_in_minutes` (required;
+  `until_merged` and `evidence_paths` refused) REPLACES the active episode's
+  effective expiry with `now + N` and appends `run_dispatch_hold_renewed
+  {renews_set_sequence, reason, expires_at, actor}`. Refusals (nothing
+  written): 409 `dispatch_hold_not_renewable` (no active episode, or one with
+  no expiry), 409 `dispatch_hold_expired` (lapsed), 409
+  `dispatch_hold_reason_not_fresh` (the trimmed reason equals the set reason
+  or any earlier renewal's), 409 `dispatch_hold_renew_shortens` (`now + N`
+  before the current effective expiry). The guard re-checks lapse, freshness
+  and shortening under the lock. Replace-from-now, the no-shorten 409, the
+  1..1440 bound, the 20 x 512-byte evidence bound, the 2-minute settle and
+  lease and the 5 notice attempts are approver-accepted plan choices (#5714
+  Q5).
+- **Episode CAS.** `episode_sequence` (clear and renew; refused on set; must be
+  positive) names the episode the caller observed. When another episode is
+  current the act records nothing: 200 `changed:false` naming the current
+  hold. The watch MUST pass it on clear and renew (400 otherwise).
+- **Watch admission.** When the caller is a watch seat (`watchSeatFrom`), a
+  set needs a release condition, `expires_in_minutes` or `until_merged` (422
+  `watch_hold_release_condition_required`), then evidence, `until_merged` or
+  `evidence_paths` (422 `watch_hold_evidence_required`), then a resolved
+  lineage (`watchHoldLineage` over `resolveCampaignAncestry`): 503
+  `watch_hold_lineage_unavailable` (no campaign repository), 409
+  `watch_hold_lineage_unresolved`, 409 `watch_hold_hotfix_item` (any item on
+  the lineage is a hotfix; re-checked on renew). One campaign gives
+  `delay_key campaign:<id>`; a run whose lineage reaches items of MORE than one
+  campaign uses the NEAREST campaign item (the first `resolveCampaignAncestry`
+  returns) as its single key (#5714 Q6); a run outside every campaign is
+  ADMITTED with `delay_key lineage:<root run id>` (ADR-151 D2(a) admits any
+  run of the repository). A seat with no verifiable delay threshold fails
+  closed (503 `watch_seat_unverifiable`). After the newest HUMAN clear of a
+  watch-protected episode the watch may set ONE new episode
+  (`watch_hold_reset_limit` otherwise) whose reason differs from the cleared
+  episode's set and renewal reasons (`watch_hold_reason_not_fresh`). The watch
+  clears or renews only episodes its own seat generation set (403
+  `watch_hold_not_owned`). Every watch act commits under the seat's live lock
+  (`commitWatchHoldAct` over `WatchSeatRepo.WithLiveSeat`): a seat retired
+  between authentication and commit gets 401 `watch_seat_retired` and nothing
+  is recorded.
+- **Clear authority** (`dispatchHoldClearAuthority`). A non-watch clear or
+  renew of a watch-protected episode needs it. An agent subject is refused
+  before any read. CREDENTIAL GATE: every human leg needs a token holding
+  `write:approvals`, or a cookie session; otherwise 403
+  `dispatch_hold_clear_forbidden` with `details.required_scope:
+  write:approvals` (the verb itself needs only `write:runs`). Legs, in order:
+  (1) the SITTING CAPTAIN, met only when the record's subject is the caller,
+  the record is identity-verified and the caller's credential is
+  forge-verified (`identity.ForgeVerifiedCredential`); a nil captain reader is
+  a permanent unconfigured leg (403 with a remedy, never 503), a read error a
+  transient one; (2) each APPROVAL GATE of the held run's cached spec, met only
+  when EVERY declared leg passes (members, `min_permission`, `member_of`, the
+  legacy approvers list, and `not`: `not: author` refuses the change author,
+  mirroring the gate's own fail-open on an unresolved author; a count-only gate
+  is met by any human passing the credential gate); (3) CAPTAIN TIER via
+  `classifyRepoPredicateNewest`, mapped outcome by outcome; a Trivial tier
+  admits unverified EXCEPT when the spec that tier folded (the repository's
+  newest run's cached spec, from the same single read) declares any
+  `approvals.members` gate. The held run's own spec never decides that
+  exception, and an unreadable one fails closed. Result: admitted (stamped
+  as `authority {kind, basis, unverified}` on the row), 403
+  `dispatch_hold_clear_forbidden` / `dispatch_hold_renew_forbidden` with the
+  remedy, or 503 `dispatch_hold_clear_unevaluable` ONLY when nothing admitted
+  and some leg was transient (nothing recorded). Each 403 appends ONE
+  deduplicated `run_dispatch_hold_clear_refused {set_sequence, setter_kind,
+  actor, code, action}` per (set_sequence, actor, code). **Accepted
+  trade-off (#5714 Q9):** on a repository with no members-declaring gate the
+  captain tier is TRIVIALLY met, so any human with `write:approvals` or a
+  session may clear a watch-protected episode.
+- **Supersede.** A non-watch set while the active episode S is watch-protected
+  does not no-op: it appends S2 `{setter operator|human,
+  supersedes_watch_set_sequence: S}` (guarded on S still active and still
+  watch-protected), then a guarded system clear of S `{release: superseded,
+  superseded_by_set_sequence: S2}`. The run stays held throughout. S2 may carry
+  `expires_in_minutes` or `until_merged` ONLY when the caller passes the clear
+  authority (else 403 `dispatch_hold_supersede_forbidden`, one `clear_refused`
+  row with `action: supersede`, and S still binds; a 503 records nothing).
+  **Disclosure (#5714 Q9): a supersede without the clear authority creates an
+  INDEFINITE, clear-protected operator episode. S2 inherits S's clear
+  protection and has no expiry and no `until_merged`, so the agent that set it
+  can neither clear nor shorten it; only an authorized human clear ends it.** A
+  supersede therefore never releases earlier, or by an easier condition, than a
+  clear would. REPAIR: when the second append is lost, the verb still answers
+  200 `changed:true` (S2 holds the run) and the shared evaluator (every release
+  caller above, the watch sweep included) appends the missing `{release:
+  superseded}` clear of S, guarded on "S still has no clear". The repair walks
+  EVERY set carrying `supersedes_watch_set_sequence`, not only the latest: a
+  concurrent second supersede can commit S3 over S2 and release S2 before S1's
+  lost release is repaired, and S1's release and notice are still appended,
+  once.
+- **Hotfix exemption.** `walkRunDispatchHold` evaluates
+  `watchHoldExemptForHotfix` ONCE, on the run BEING DISPATCHED (never on the
+  ancestor that owns the hold). When it positively resolves to a hotfix item,
+  a WATCH-set hold met on the walk is skipped and the walk CONTINUES to the
+  next ancestor; an operator or human hold (S2 included) still parks the run.
+  Unwired, unresolved or erroring lineage keeps the hold.
+- **Mandatory notices (by reference for cross-run detail).** Obligations are
+  DERIVED from the held run's chain: every watch-setter set, clear or renew
+  row, every system release of a watch-protected episode (expired,
+  `until_merged_satisfied`, superseded), a human clear of one and a supersede
+  owe an OPERATOR notice; a human clear and a supersede also owe a WATCH
+  notice. Protocol per (act_sequence, recipient), each a
+  `run_dispatch_hold_notice` row: CLAIM (guarded; refused when a sent or
+  exhausted row exists, a claim younger than the 2-minute lease has no
+  outcome, a FAILED attempt is still inside its retry backoff, or 5 attempts
+  were spent), SEND only after a winning claim, OUTCOME (`sent` or `failed`).
+  RETRY SPACING (#5714 concern 0a59b183): a failed attempt n (1-4) admits the
+  next claim only from its claim time + 30 s, 1 m, 2 m or 4 m
+  (`holdNoticeRetryBackoff`), so passes at one instant (the verb, every
+  write-capable walk, the sweep) spend at most one attempt. After 5 claims
+  with no `sent` row the obligation is EXHAUSTED: one `exhausted` row names it
+  and a WARN is logged. CONTENT (#5714
+  Q3): the operator notice is run-anchored (the crew schema admits only a run
+  anchor for the `operator` recipient, and a run-bound reader of the held run
+  can read that lane), so it carries the act's REASON INLINE (`GET
+  /v0/runs/{id}` already shows that reader its own hold's reason) plus a
+  closed-vocabulary summary, and its evidence is exactly `[{audit_entry: act
+  sequence}, {run: held run}]`. The CROSS-RUN detail, `evidence_paths`,
+  `until_merged` target run ids and PR numbers and `expires_at`, never enters
+  it: the operator reads it BY REFERENCE through the `audit_entry`, a row
+  withheld from run-bound readers. The watch notice is repository-anchored
+  (the global chain, unreadable by a run-bound token) and may carry the clear
+  reason and the acting subject. The SENDER ROLE follows the actual actor
+  (watch, `first_officer`, else `captain`; a system release sends as the
+  released episode's setter role); the real subject is always the mailbox
+  actor. The verb sends inline and answers `notice_sequence`, or
+  `notice_unavailable: true` when the send failed now (the act stands); the
+  walk and the sweep retry once the failed attempt's backoff ends (the walk's
+  owed rule fires no delivery before it).
+- **Bounded delay.** Watch-set hold time is summed per DELAY KEY from every
+  watch-setter set row carrying it, on any run (replaced campaign item runs
+  included; item membership is never consulted). An episode ends at the
+  earliest of its stamped (or legacy) clear, the next set row on its run, its
+  effective expiry, the run's `updated_at` when terminal, and now. With
+  threshold T (the newest counted row's `delay_threshold_minutes`) and k =
+  floor(total / T), ONE escalation (`crew-message-v1` escalation, sender
+  watch, recipient captain, repository anchor; `recommended_default` "clear
+  or let the holds expire") is claimed for the HIGHEST crossed multiple only
+  (skipped multiples are never back-filled), as a guarded
+  `run_dispatch_hold_delay_escalated` claim on the key's STABLE ANCHOR: the
+  run of the lowest-sequence watch-set row for the key whose timestamp is at
+  least 2 minutes old (`watchHoldDelayAnchor`). The dedupe key is (delay_key,
+  multiple). Two halves bound it: (i) the claim is refused under the anchor
+  run's row lock once that run holds a sent or exhausted row, or an in-lease
+  claim, at a multiple >= k, so each anchor escalates at most once per
+  multiple; (ii) right before claiming, the evaluator re-reads the key's set
+  rows (`holdDelayLowerRow`) and claims nothing while a LOWER-sequence row is
+  visible, so the anchor only moves down and an evaluator with a stale listing
+  never claims on a higher anchor. A failed escalation send is spaced exactly
+  like a notice: the next claim at that multiple waits for the failed claim's
+  time + 30 s, 1 m, 2 m or 4 m, and the multiple is recorded `exhausted`
+  after 5 failed attempts. A non-campaign run's key is its lineage root and the root's
+  earliest settled row anchors it. The lineage-keyed bound extends ADR-151's
+  per-campaign bound; recording it needs a Captain-ratified ADR-151 note (an
+  operator follow-up).
+- **Traffic-independent sweep** (`StartWatchHoldSweep`, every
+  `WatchHoldSweepInterval` = 60 s, started in `serve.go`). Each tick lists
+  EVERY `run_dispatch_hold_set` row (`ListAll`, no limit, no account filter,
+  no time window) and keeps every run with a watch-protected row, TERMINAL
+  RUNS INCLUDED; it also lists every `run_dispatch_hold_cleared` and
+  `run_dispatch_hold_renewed` row for the cache key. For each it runs the shared evaluator (due expiry,
+  `until_merged` or supersede-repair release), then `deliverHoldNotices`, then
+  `evaluateWatchHoldDelay` once per distinct (account, delay key). The settled
+  cache (#5714 Q1) skips a run only while it holds the run's newest hold-row
+  sequence across the set, cleared AND renewed categories (so any later clear
+  or renewal unsettles it, not only a new set) AND the entry's DEADLINE (the
+  active episode's effective expiry or a failed notice's retry backoff end;
+  for a key, its next delay multiple, anchor settle, claim lease or a failed
+  escalation send's retry backoff end) has not passed. A run is never settled
+  while it owes a release, a supersede repair (of ANY superseded episode, not
+  only the latest set's) or ANY notice DUE now (never claimed, a claim with
+  no outcome, or a failed outcome under the 5-attempt cap whose backoff has
+  ended), or while its active episode carries `until_merged`. A failed notice
+  still inside its backoff stays OWED but caches the run only until the
+  backoff ends: the run is re-evaluated when the next attempt is due and is
+  not hammered before it. The owed checks re-read the chain and the notice
+  rows AFTER delivery, so an act committed between delivery's read and the
+  sweep's own read is never settled over.
+- **Run-bound exposure.** For a run-bound `mcp:run:` caller, `GET
+  /v0/runs/{id}` blanks `setter`, `evidence_paths` and `expires_at` on an own
+  or inherited hold, beside the existing blanking. Audit reads withhold
+  `run_dispatch_hold_renewed`, `run_dispatch_hold_notice` and
+  `run_dispatch_hold_delay_escalated` whole; these deny-list entries are
+  INTERIM under ADR-106 (a registry flag replaces them: the #4599 follow-up).
+  `run_dispatch_hold_cleared` and `run_dispatch_hold_clear_refused` stay
+  readable (a release token, the setter kind, same-run sequences and an
+  authority naming repository policy). The watch status envelopes
+  `dispatch_hold.evidence_paths[]` as untrusted (`watch_containment.go`).
+- **Known limits.** Delivery of notices and escalations is AT-LEAST-ONCE, not
+  exactly-once: `Mailbox.Send` owns its own transaction, so a crash after a
+  committed send and before its outcome row re-sends once the 2-minute lease
+  passes (#5714 Q4). The retry spacing bounds how fast the 5 attempts can be
+  spent, not how long a send may stay down: a mailbox failure lasting past
+  about 7.5 minutes (30 s + 1 m + 2 m + 4 m after the first failure) still
+  records the obligation `exhausted` (approver-accepted, #5714 Q4/Q5); the
+  `exhausted` row and the WARN are its surfaced state. The escalation guarantee is AT MOST ONE escalation per
+  (key, multiple) under IN-ORDER audit commits. Otherwise it is at most 1 +
+  the number of times the anchor moves to a lower sequence (#5714 Q2,
+  operator ruling): audit sequences are allocated at insert and transactions
+  commit in any order, so EACH lower-sequence watch-set row that commits more
+  than the 2-minute settle after its timestamp moves the anchor down once
+  more, and an evaluator already past both checks on the old anchor can still
+  claim it. Moves are monotone downward and each anchor escalates at most once
+  per multiple, so k late lower-sequence commits allow at most k duplicates.
+  The "never repeated" claim does not hold. Lapse by derivation follows each
+  replica's clock, so skew shifts the lapse by the skew. The sweep lists every
+  set row per tick; a cursor-based sweep is a follow-up if the category grows.
+  A reverted binary ignores `expires_at`: a lapsed hold that no write path
+  released reads HELD again until an operator clears it.
 
 ## Blocking budget at host dispatch (`dispatch_budget.go`, ADR-030 Amendment A1 / [#5473](https://github.com/kuhlman-labs/fishhawk/issues/5473))
 

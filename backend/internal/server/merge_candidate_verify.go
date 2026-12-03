@@ -303,6 +303,12 @@ type mergeCandidateVerifiedPayload struct {
 	// rows, on an operator re-run's void row, and when the runner sent none.
 	// PRODUCER-ATTESTED by the head tree's own scripts/test, not observed.
 	PatchCoverageOutcome string `json:"patch_coverage_outcome,omitempty"`
+	// MergeWindowID (ADR-156 W1, #5753) is set ONLY on a not_executed row a
+	// slot-grant window refusal settled: the operator merge window that
+	// stood. recordMergeCandidateVerifiedEvidenceAt routes such a row to the
+	// return to place instead of mergeCandidateQueueOnVerdict, and the restart
+	// resume finishes that return if a crash split it (X2).
+	MergeWindowID *uuid.UUID `json:"merge_window_id,omitempty"`
 
 	// Source, TransferredFrom, RootHead and Sequence are READ-side
 	// annotations newestMergeCandidateVerdict sets; they are never stored on
@@ -332,6 +338,10 @@ type mergeCandidateOutputEvidence struct {
 	Summary              *mergeCandidateFailureSummary
 	TrainCapability      string
 	PatchCoverageOutcome string
+	// MergeWindowID (ADR-156 W1, #5753) is the operator merge window a
+	// slot-grant refusal settled the pass under; recorded as the row's
+	// merge_window_id. nil records nothing.
+	MergeWindowID *uuid.UUID
 }
 
 // mergeCandidateActor is the audit actor a trigger records. Request-bound
@@ -555,11 +565,27 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 			PriorState:            live.payload.PriorState,
 			ReparkedReviewStageID: live.payload.ReparkedReviewStageID,
 		}
-		if err := s.appendMergeCandidateTrigger(ctx, runID, impl.ID, replacement, actor); err != nil {
+		if err := s.appendMergeCandidateTriggerGated(ctx, runID, impl.ID, replacement, actor, p); err != nil {
+			if refusal := mergeWindowBarrierRefusal(err); refusal != nil { // ADR-156 D3 pending-replacement barrier
+				return nil, refusal
+			}
 			return nil, &mergeCandidateVerifyRefusal{Reason: "recording the replacement merge-candidate verify trigger failed (" + err.Error() + "), so the pending pass still targets " + live.payload.ExpectedHeadSHA}
 		}
 		s.notifyStatusUpdate(ctx, runID, "merge_candidate_verify_start")
 		return &mergeCandidateVerifyStart{State: mergeCandidateStateInFlight, StageID: impl.ID, Triggered: true}, nil
+	}
+
+	// UNFINISHED WINDOW REFUSAL (ADR-156 W1, #5753 fix-up F2). No live pass,
+	// and the stage is still in the state of a pass an operator merge window
+	// refused whose settle stopped after its verdict: complete the stage undo
+	// first, so the admission re-opens it from its gate instead of ejecting
+	// the entry pass_not_startable.
+	if live == nil {
+		healed, refusal := s.healMergeWindowRefusalForBegin(ctx, runRow, impl)
+		if refusal != nil {
+			return nil, refusal
+		}
+		impl = healed
 	}
 
 	// SUPERSEDED-FIX-UP (#4391). No live pass, and the stage is pending or
@@ -601,7 +627,10 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 		CandidateID:           p.CandidateID,
 		DiffBaseSHA:           p.DiffBaseSHA,
 	}
-	if err := s.appendMergeCandidateTrigger(ctx, runID, impl.ID, trigger, actor); err != nil {
+	if err := s.appendMergeCandidateTriggerGated(ctx, runID, impl.ID, trigger, actor, p); err != nil {
+		if refusal := mergeWindowBarrierRefusal(err); refusal != nil { // ADR-156 D3 fresh-append barrier
+			return nil, refusal
+		}
 		return nil, &mergeCandidateVerifyRefusal{Reason: "recording the merge-candidate verify trigger failed (" + err.Error() + "), so no pass was authorized and the implement stage was not re-opened"}
 	}
 
@@ -835,6 +864,7 @@ func (s *Server) recordMergeCandidateVerifiedEvidenceAt(ctx context.Context, run
 		DiffBaseSHA:           trigger.DiffBaseSHA,
 		RunnerTrainCapability: ev.TrainCapability,
 		PatchCoverageOutcome:  mergeCandidatePatchCoverage(result, ev.PatchCoverageOutcome),
+		MergeWindowID:         ev.MergeWindowID,
 	})
 	if err != nil {
 		return nil, err
@@ -866,6 +896,19 @@ func (s *Server) recordMergeCandidateVerifiedEvidenceAt(ctx context.Context, run
 	// ADR-092 D4: the verdict moves the run's live queue entry (ejects a red
 	// pass and hands the line on). A duplicate replay returned above, so a
 	// runner retry never re-applies it.
+	//
+	// ADR-156 W1 (#5753): a not_executed row a merge-window refusal settled
+	// returns the entry (or candidate) to its pre-pass place instead; it
+	// never marks the entry unverified.
+	if result == mergeCandidateResultNotExecuted && ev.MergeWindowID != nil { // ADR-156 W1 window-refusal routing
+		if rerr := s.mergeCandidateQueueReturnToPrePass(ctx, runID, trigger); rerr != nil {
+			s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
+				"merge-candidate queue: returning a merge-window-refused pass to its place failed; the restart resume finishes it",
+				slog.String("run_id", runID.String()), slog.String("window_id", ev.MergeWindowID.String()),
+				slog.String("error", rerr.Error()))
+		}
+		return &mergeCandidateVerifiedRecord{Trigger: trigger, Result: result, TrainCapability: ev.TrainCapability}, nil
+	}
 	ejected := s.mergeCandidateQueueOnVerdict(ctx, runID, trigger.ExpectedHeadSHA, result)
 	return &mergeCandidateVerifiedRecord{Trigger: trigger, Result: result, Ejected: ejected,
 		TrainCapability: ev.TrainCapability}, nil

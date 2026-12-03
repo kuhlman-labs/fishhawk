@@ -1,7 +1,9 @@
 package audit
 
 import (
+	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -200,6 +202,22 @@ func TestKnownCategories_CampaignDriverActAwaitingOperator(t *testing.T) {
 // TestKnownCategoriesCoversEmittedCategories and be un-awaitable.
 func TestKnownCategories_StallWatchPages(t *testing.T) {
 	for _, c := range []string{"stage_failed_awaiting_operator", "child_dispatch_awaiting_operator"} {
+		if !IsKnownCategory(c) {
+			t.Errorf("%s is not in KnownCategories; fishhawk_await_audit would reject a wait armed on it", c)
+		}
+	}
+}
+
+// TestKnownCategories_CaptainRequest pins the five E119.1 / #5933 (ADR-159 D1
+// Storage) categories captainrequest.Desk appends on the global chain. An
+// unregistered one would be un-awaitable and would redden
+// TestKnownCategoriesCoversEmittedCategories once a writer emits it.
+// COUNTERFACTUAL: delete any one map entry and this test goes red.
+func TestKnownCategories_CaptainRequest(t *testing.T) {
+	for _, c := range []string{
+		"captain_request_raised", "captain_request_answered", "captain_request_withdrawn",
+		"captain_request_dismissed", "captain_request_retired",
+	} {
 		if !IsKnownCategory(c) {
 			t.Errorf("%s is not in KnownCategories; fishhawk_await_audit would reject a wait armed on it", c)
 		}
@@ -1059,6 +1077,58 @@ func TestKnownCategories_AmendmentPark(t *testing.T) {
 	for _, c := range want {
 		if !gotSet[c] {
 			t.Errorf("SuggestCategories(scope_amendment_pending, 4) = %v, want it to keep %q", got, c)
+		}
+	}
+}
+
+// TestKnownCategories_DispatchHoldWatch pins the four #5714 (E116.5, ADR-151
+// D2(a)) watch-set dispatch hold kinds (server/run_dispatch_hold_watch.go). An
+// unregistered category reddens TestKnownCategoriesCoversEmittedCategories and
+// is un-awaitable through fishhawk_await_audit. All four are INTERNAL, so each
+// registry line must say INTERNAL and name the kind's run-bound readability
+// (reads.go's deny-list enforces it). The paired not-an-activity-category
+// assertion (issuecomment.RendersActivity is false) lives in
+// server/run_dispatch_hold_watch_test.go, because this package cannot import
+// issuecomment.
+//
+// Counterfactual: delete any of the four map entries, or drop INTERNAL or the
+// readability phrase from its comment, and this test goes RED naming it.
+func TestKnownCategories_DispatchHoldWatch(t *testing.T) {
+	src, err := os.ReadFile("categories.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for c, readability := range map[string]string{
+		"run_dispatch_hold_renewed":         "WITHHELD from run-bound readers",
+		"run_dispatch_hold_clear_refused":   "run-bound-readable",
+		"run_dispatch_hold_notice":          "WITHHELD from run-bound readers",
+		"run_dispatch_hold_delay_escalated": "WITHHELD from run-bound readers",
+	} {
+		if !IsKnownCategory(c) {
+			t.Errorf("%s is not in KnownCategories; fishhawk_await_audit would reject a wait armed on it", c)
+			continue
+		}
+		var line string
+		for _, l := range strings.Split(string(src), "\n") {
+			if strings.HasPrefix(strings.TrimSpace(l), strconv.Quote(c)+":") {
+				line = l
+				break
+			}
+		}
+		if !strings.Contains(line, "INTERNAL") || !strings.Contains(line, readability) || !strings.Contains(line, "interim ADR-106") {
+			t.Errorf("%s registry line = %q; want it to say INTERNAL, %q and interim ADR-106", c, line, readability)
+		}
+	}
+}
+
+// TestKnownCategories_MergeWindow pins ADR-156's four run-less, global-chain
+// operator merge-window rows (#5753): server/merge_window.go appends them, and
+// an unregistered category would redden TestKnownCategoriesCoversEmittedCategories
+// and be un-awaitable.
+func TestKnownCategories_MergeWindow(t *testing.T) {
+	for _, c := range []string{"merge_window_opened", "merge_window_in_effect", "merge_window_wait_overdue", "merge_window_closed"} {
+		if !IsKnownCategory(c) {
+			t.Errorf("%s is not in KnownCategories; fishhawk_await_audit would reject a wait armed on it", c)
 		}
 	}
 }

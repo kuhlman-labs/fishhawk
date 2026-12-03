@@ -174,7 +174,7 @@ func TestValidateParameters(t *testing.T) {
 }
 
 func TestScopes_ProfileClampAndOutside(t *testing.T) {
-	if got, want := Scopes(), []string{"read:runs", "read:audit", "write:messages"}; !reflect.DeepEqual(got, want) {
+	if got, want := Scopes(), []string{"read:runs", "read:audit", "write:messages", "write:runs"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("Scopes() = %v, want %v", got, want)
 	}
 	s := Scopes()
@@ -182,11 +182,11 @@ func TestScopes_ProfileClampAndOutside(t *testing.T) {
 	if Scopes()[0] != "read:runs" {
 		t.Fatal("Scopes() shares its backing array; a caller widened the profile")
 	}
-	in := []string{"write:approvals", "read:audit", "write:messages", "read:runs", "read:audit", "write:runs"}
-	if got, want := ClampScopes(in), []string{"read:audit", "write:messages", "read:runs"}; !reflect.DeepEqual(got, want) {
+	in := []string{"write:approvals", "read:audit", "write:messages", "read:runs", "read:audit", "write:runs", "write:deploy"}
+	if got, want := ClampScopes(in), []string{"read:audit", "write:messages", "read:runs", "write:runs"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("ClampScopes(%v) = %v, want %v", in, got, want)
 	}
-	if got, want := OutsideProfile(in), []string{"write:approvals", "write:runs"}; !reflect.DeepEqual(got, want) {
+	if got, want := OutsideProfile(in), []string{"write:approvals", "write:deploy"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("OutsideProfile(%v) = %v, want %v", in, got, want)
 	}
 	if got := OutsideProfile(Scopes()); len(got) != 0 {
@@ -208,7 +208,7 @@ var wantRoutes = []Route{
 	{"POST", "/v0/crew-messages", "", StatusLive, BindingPayload},
 	{"GET", "/v0/crew-messages", "", StatusLive, BindingRepositoryQuery},
 	{"GET", "/v0/crew-messages/{sequence}", "", StatusLive, BindingPayload},
-	{"POST", "/v0/runs/{run_id}/dispatch-hold", "hold_dispatch", StatusPending, BindingRunPath},
+	{"POST", "/v0/runs/{run_id}/dispatch-hold", "hold_dispatch", StatusLive, BindingRunPath},
 	{"POST", "/v0/stages/{stage_id}/concurrency/promote", "promotion", StatusPending, BindingPayload},
 	{"POST", "/v0/runs/{run_id}/merge-queue/promote", "promotion", StatusPending, BindingRunPath},
 	{"POST", "/v0/specialist-jobs", "verification_jobs", StatusPending, BindingPayload},
@@ -220,7 +220,7 @@ var wantTools = []Tool{
 	{"fishhawk_await_watch_events", "", StatusLive},
 	{"fishhawk_send_crew_message", "", StatusLive},
 	{"fishhawk_read_crew_messages", "", StatusLive},
-	{"fishhawk_hold_dispatch", "hold_dispatch", StatusPending},
+	{"fishhawk_hold_dispatch", "hold_dispatch", StatusLive},
 	{"fishhawk_promote_queued_stage", "promotion", StatusPending},
 	{"fishhawk_promote_merge_queue_entry", "promotion", StatusPending},
 }
@@ -232,11 +232,11 @@ func TestAllowLists_Pinned(t *testing.T) {
 	if got := Tools(); !reflect.DeepEqual(got, wantTools) {
 		t.Errorf("Tools() drifted from the reviewed allow-list:\n got  %v\n want %v", got, wantTools)
 	}
-	// The aliasing arm mutates the first PENDING tool, found by name: its
-	// index moves as tools go live (#5845 made Tools()[1] live).
-	pendingIdx := slices.IndexFunc(Tools(), func(tool Tool) bool { return tool.Name == "fishhawk_hold_dispatch" })
+	// The aliasing arm mutates a PENDING tool, found by name: indices move as
+	// tools go live (#5845 made the crew tools live, #5714 hold_dispatch).
+	pendingIdx := slices.IndexFunc(Tools(), func(tool Tool) bool { return tool.Name == "fishhawk_promote_queued_stage" })
 	if pendingIdx < 0 || Tools()[pendingIdx].Status != StatusPending {
-		t.Fatalf("fishhawk_hold_dispatch is not a pending tool entry: %v", Tools())
+		t.Fatalf("fishhawk_promote_queued_stage is not a pending tool entry: %v", Tools())
 	}
 	r := Routes()
 	r[0].Status = StatusPending
@@ -247,12 +247,16 @@ func TestAllowLists_Pinned(t *testing.T) {
 	}
 	// Every entry is internally consistent: a known grant (or none), a
 	// pending entry always names a grant, and the always-routes are live.
+	// The one live grant route is hold_dispatch's (E116.5 / #5714).
 	for _, rt := range Routes() {
 		if rt.Grant != "" && !Holds(GrantNames(), rt.Grant) {
 			t.Errorf("route %s names unknown grant %q", rt, rt.Grant)
 		}
-		if (rt.Grant == "") != (rt.Status == StatusLive) {
-			t.Errorf("route %s: grant %q with status %s; today every grant route is pending and every always-route live", rt, rt.Grant, rt.Status)
+		if rt.Status == StatusPending && rt.Grant == "" {
+			t.Errorf("route %s is pending with no grant; an always-route is live", rt)
+		}
+		if rt.Grant != "" && rt.Status == StatusLive && rt.Grant != GrantHoldDispatch {
+			t.Errorf("route %s: grant %q is live; today only hold_dispatch's route is", rt, rt.Grant)
 		}
 	}
 	if _, ok := MatchTool("fishhawk_request_specialist_job"); ok {
@@ -263,7 +267,7 @@ func TestAllowLists_Pinned(t *testing.T) {
 			t.Errorf("MatchTool(%q) matched; want refused", name)
 		}
 	}
-	if tool, ok := MatchTool("fishhawk_hold_dispatch"); !ok || tool.Grant != GrantHoldDispatch || tool.Status != StatusPending {
+	if tool, ok := MatchTool("fishhawk_hold_dispatch"); !ok || tool.Grant != GrantHoldDispatch || tool.Status != StatusLive {
 		t.Errorf("MatchTool(fishhawk_hold_dispatch) = %+v, %v", tool, ok)
 	}
 }
@@ -412,6 +416,42 @@ func TestMatchRoute_CrewMessageRoutesLive(t *testing.T) {
 	}
 	if m, _ := MatchRoute("GET", "/v0/crew-messages/42"); m.PathValue("sequence") != "42" {
 		t.Errorf("PathValue(sequence) = %q, want 42", m.PathValue("sequence"))
+	}
+}
+
+// TestMatchRoute_DispatchHoldLiveUnderGrantOnly pins the E116.5 enablement
+// (#5714, ADR-151 D2(a)): POST /v0/runs/{run_id}/dispatch-hold and
+// fishhawk_hold_dispatch are live under the hold_dispatch grant and nothing
+// else, run-path bound; write:runs is in the profile; every other grant entry
+// stays pending, so the promotion and verification_jobs verbs are still
+// refused watch_verb_unavailable.
+func TestMatchRoute_DispatchHoldLiveUnderGrantOnly(t *testing.T) {
+	m, ok := MatchRoute("POST", "/v0/runs/r1/dispatch-hold")
+	if !ok || m.Route.Status != StatusLive || m.Route.Grant != GrantHoldDispatch || m.Route.Binding != BindingRunPath {
+		t.Fatalf("MatchRoute(POST dispatch-hold) = %+v, %v; want live, hold_dispatch, run-path bound", m.Route, ok)
+	}
+	if m.PathValue("run_id") != "r1" {
+		t.Errorf("PathValue(run_id) = %q, want r1", m.PathValue("run_id"))
+	}
+	if tool, ok := MatchTool("fishhawk_hold_dispatch"); !ok || tool.Status != StatusLive || tool.Grant != GrantHoldDispatch {
+		t.Errorf("MatchTool(fishhawk_hold_dispatch) = %+v, %v; want live under hold_dispatch", tool, ok)
+	}
+	if !Holds(Scopes(), ScopeWriteRuns) {
+		t.Errorf("Scopes() = %v lacks %s; the dispatch-hold verb needs it", Scopes(), ScopeWriteRuns)
+	}
+	for _, rt := range Routes() {
+		if rt.Grant != "" && rt.Grant != GrantHoldDispatch && rt.Status != StatusPending {
+			t.Errorf("route %s (grant %s) is %s; only hold_dispatch's route is live", rt, rt.Grant, rt.Status)
+		}
+		if rt.Method != "GET" && rt.Status == StatusLive && rt.Grant == "" &&
+			rt.Pattern != "/mcp" && rt.Pattern != "/v0/crew-messages" {
+			t.Errorf("grant-less write route %s is live; only the transport and the crew-message send are", rt)
+		}
+	}
+	for _, tl := range Tools() {
+		if tl.Grant != "" && tl.Grant != GrantHoldDispatch && tl.Status != StatusPending {
+			t.Errorf("tool %s (grant %s) is %s; only fishhawk_hold_dispatch is live", tl.Name, tl.Grant, tl.Status)
+		}
 	}
 }
 

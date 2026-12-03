@@ -29,6 +29,27 @@ package server
 //
 // The hold reason is operator free text. It is rendered ONLY as a data field
 // (details.reason, dispatch_hold.reason); no message or next_step embeds it.
+//
+// Watch-set holds (E116.5 / #5714, ADR-151 D2(a)) add, over the shared
+// vocabulary in run_dispatch_hold_watch.go:
+//
+//   - EXPIRY for any hold: a set may carry expires_in_minutes; the episode
+//     LAPSES BY DERIVATION at its effective expiry (no write needed to stop
+//     enforcing it), and the write-capable evaluator records a guarded system
+//     release {release expired}.
+//   - RENEW replaces an active episode's expiry with now+N; it is refused when
+//     it shortens the remaining time, reuses a reason or comes after expiry.
+//     episode_sequence makes clear and renew compare-and-swap.
+//   - SUPERSEDE: a non-watch set over an active watch-protected episode S
+//     records S2 {supersedes_watch_set_sequence S} and a system release of S.
+//     S2 inherits S's clear protection, and may carry an expiry or
+//     until_merged only when the caller passes the clear authority, so a
+//     supersede never releases earlier or more easily than a clear. An
+//     unauthorised supersede therefore creates an INDEFINITE, clear-protected
+//     operator episode that the setting agent cannot clear or shorten.
+//   - The watch-set exemption: an inherited WATCH hold never parks a run whose
+//     own lineage positively resolves to a hotfix item (evaluated on the run
+//     being dispatched); the walk continues past it to the next ancestor.
 
 import (
 	"context"
@@ -45,6 +66,7 @@ import (
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
 
 // The hold's audit pair (registered INTERNAL in audit/categories.go).
@@ -57,6 +79,15 @@ const (
 const (
 	runDispatchHoldActionSet   = "set"
 	runDispatchHoldActionClear = "clear"
+	runDispatchHoldActionRenew = "renew"
+)
+
+// Expiry and evidence bounds (approver-accepted plan choices, #5714 Q5).
+const (
+	holdExpiresMinMinutes    = 1
+	holdExpiresMaxMinutes    = 1440
+	holdEvidenceMaxPaths     = 20
+	holdEvidencePathMaxBytes = 512
 )
 
 // Hold response codes.
@@ -65,6 +96,20 @@ const (
 	runDispatchHoldCodeUnavailable = "dispatch_hold_unavailable"
 	runDispatchHoldCodeFailed      = "dispatch_hold_failed"
 	runDispatchHoldCodeTerminal    = "run_terminal"
+
+	dispatchHoldCodeNotRenewable       = "dispatch_hold_not_renewable"
+	dispatchHoldCodeExpired            = "dispatch_hold_expired"
+	dispatchHoldCodeReasonNotFresh     = "dispatch_hold_reason_not_fresh"
+	dispatchHoldCodeRenewShortens      = "dispatch_hold_renew_shortens"
+	dispatchHoldCodeRenewForbidden     = "dispatch_hold_renew_forbidden"
+	dispatchHoldCodeSupersedeForbidden = "dispatch_hold_supersede_forbidden"
+)
+
+// dispatchHoldReasonExpired / dispatchHoldReasonSuperseded are the reasons of
+// the system releases.
+const (
+	dispatchHoldReasonExpired    = "expired"
+	dispatchHoldReasonSuperseded = "superseded"
 )
 
 // runDispatchHoldPayload is the EFFECTIVE hold of a run: its own, or the
@@ -87,6 +132,12 @@ type runDispatchHoldPayload struct {
 	UntilMerged              []untilMergedTargetState `json:"until_merged,omitempty"`
 	UntilMergedUnsatisfiable []untilMergedTargetState `json:"until_merged_unsatisfiable,omitempty"`
 	UntilMergedSatisfied     bool                     `json:"until_merged_satisfied,omitempty"`
+	// Setter is the stamped setter (absent on a legacy row). ExpiresAt is the
+	// EFFECTIVE expiry (renewals applied). EvidencePaths are the watch's
+	// repo-relative evidence paths (untrusted, enveloped on the watch status).
+	Setter        *dispatchHoldSetter `json:"setter,omitempty"`
+	ExpiresAt     *time.Time          `json:"expires_at,omitempty"`
+	EvidencePaths []string            `json:"evidence_paths,omitempty"`
 }
 
 // runDispatchHoldAuditPayload is the payload of both audit rows: this run's
@@ -99,14 +150,20 @@ type runDispatchHoldAuditPayload struct {
 	Actor             string              `json:"actor"`
 	UntilMerged       []untilMergedTarget `json:"until_merged,omitempty"`
 	ClearsSetSequence int64               `json:"clears_set_sequence,omitempty"`
+	dispatchHoldSetFields
+	dispatchHoldClearFields
 }
 
-// runDispatchHoldRequest is the verb's body: {action, reason, until_merged?}.
-// until_merged is kept raw so presence (null, []) is detected.
+// runDispatchHoldRequest is the verb's body: {action, reason, until_merged?,
+// expires_in_minutes?, evidence_paths?, episode_sequence?}. until_merged and
+// evidence_paths are kept raw so presence (null, []) is detected.
 type runDispatchHoldRequest struct {
-	Action      string          `json:"action"`
-	Reason      string          `json:"reason"`
-	UntilMerged json.RawMessage `json:"until_merged"`
+	Action           string          `json:"action"`
+	Reason           string          `json:"reason"`
+	UntilMerged      json.RawMessage `json:"until_merged"`
+	ExpiresInMinutes *int            `json:"expires_in_minutes"`
+	EvidencePaths    json.RawMessage `json:"evidence_paths"`
+	EpisodeSequence  *int64          `json:"episode_sequence"`
 }
 
 // runDispatchHoldResponse is the verb's 200 body. dispatch_hold is the
@@ -121,6 +178,11 @@ type runDispatchHoldResponse struct {
 	DispatchHold            *runDispatchHoldPayload `json:"dispatch_hold,omitempty"`
 	DispatchHoldUnavailable bool                    `json:"dispatch_hold_unavailable,omitempty"`
 	AuditSequence           int64                   `json:"audit_sequence,omitempty"`
+	// NoticeSequence is the crew sequence of the operator notice the act owed
+	// (sent inline). NoticeUnavailable reports that the owed notice could not
+	// be sent now; the act stands and the sweep retries the notice.
+	NoticeSequence    int64 `json:"notice_sequence,omitempty"`
+	NoticeUnavailable bool  `json:"notice_unavailable,omitempty"`
 }
 
 // deriveRunDispatchEpisode is the pure episode derivation over a run's set
@@ -164,26 +226,85 @@ func latestBySequence(entries []*audit.Entry) *audit.Entry {
 	return latest
 }
 
-// readRunDispatchEpisode reads runID's set and cleared rows through read (the
-// repository, or a guarded append's tx-bound reader) and derives the active
-// episode's set row (nil when not held).
-func readRunDispatchEpisode(ctx context.Context, read audit.ChainReader, runID uuid.UUID) (*audit.Entry, error) {
-	sets, err := read.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldSet)
-	if err != nil {
-		return nil, fmt.Errorf("list %s for run %s: %w", CategoryRunDispatchHoldSet, runID, err)
+// runDispatchChain is a run's own hold rows: sets, clears and renewals.
+type runDispatchChain struct {
+	sets, clears, renewals []*audit.Entry
+}
+
+// readRunDispatchChain reads runID's set, cleared and renewed rows through
+// read (the repository, or a guarded append's tx-bound reader).
+func readRunDispatchChain(ctx context.Context, read audit.ChainReader, runID uuid.UUID) (runDispatchChain, error) {
+	var c runDispatchChain
+	var err error
+	if c.sets, err = read.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldSet); err != nil {
+		return c, fmt.Errorf("list %s for run %s: %w", CategoryRunDispatchHoldSet, runID, err)
 	}
-	clears, err := read.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldCleared)
-	if err != nil {
-		return nil, fmt.Errorf("list %s for run %s: %w", CategoryRunDispatchHoldCleared, runID, err)
+	if c.clears, err = read.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldCleared); err != nil {
+		return c, fmt.Errorf("list %s for run %s: %w", CategoryRunDispatchHoldCleared, runID, err)
 	}
-	return deriveRunDispatchEpisode(sets, clears), nil
+	if c.renewals, err = read.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldRenewed); err != nil {
+		return c, fmt.Errorf("list %s for run %s: %w", CategoryRunDispatchHoldRenewed, runID, err)
+	}
+	return c, nil
+}
+
+// open is the latest set row no clear ended, IGNORING expiry: the release
+// path's view (a lapsed episode with no release still owes one).
+func (c runDispatchChain) open() *audit.Entry { return deriveRunDispatchEpisode(c.sets, c.clears) }
+
+// active is the episode in force at now: open, unless it has lapsed by
+// derivation (its effective expiry is at or before now).
+func (c runDispatchChain) active(now time.Time) *audit.Entry {
+	ep := c.open()
+	if ep != nil && episodeLapsed(ep, c.renewals, now) {
+		return nil
+	}
+	return ep
+}
+
+// clearStampedFor reports whether a cleared row stamped clears_set_sequence
+// == setSeq exists.
+func (c runDispatchChain) clearStampedFor(setSeq int64) bool {
+	for _, e := range c.clears {
+		var p runDispatchHoldAuditPayload
+		if decodeHoldPayload(e, &p) && p.ClearsSetSequence == setSeq {
+			return true
+		}
+	}
+	return false
+}
+
+// usedReasons returns the set reason of set and every renewal reason stamped
+// for it, trimmed.
+func (c runDispatchChain) usedReasons(set *audit.Entry) []string {
+	var p runDispatchHoldAuditPayload
+	out := []string{}
+	if decodeHoldPayload(set, &p) {
+		out = append(out, strings.TrimSpace(p.Reason))
+	}
+	for _, r := range c.renewals {
+		if rp, ok := decodeHoldRenewed(r); ok && rp.RenewsSetSequence == set.Sequence {
+			out = append(out, strings.TrimSpace(rp.Reason))
+		}
+	}
+	return out
+}
+
+// readRunDispatchEpisode reads runID's hold rows through read and derives the
+// episode ACTIVE at now (nil when not held, or when the open episode lapsed).
+func readRunDispatchEpisode(ctx context.Context, read audit.ChainReader, runID uuid.UUID, now time.Time) (*audit.Entry, error) {
+	c, err := readRunDispatchChain(ctx, read, runID)
+	if err != nil {
+		return nil, err
+	}
+	return c.active(now), nil
 }
 
 // runDispatchHoldFromEpisode renders the active set row as the run's own
 // hold. A malformed payload still holds (the set row exists) with no
 // until_merged, so it never auto-clears; only the rendered reason and actor
-// are lost.
-func runDispatchHoldFromEpisode(runID uuid.UUID, set *audit.Entry) (*runDispatchHoldPayload, runDispatchHoldAuditPayload) {
+// are lost. renewals give the effective expiry.
+func runDispatchHoldFromEpisode(runID uuid.UUID, set *audit.Entry, renewals []*audit.Entry) (*runDispatchHoldPayload, runDispatchHoldAuditPayload) {
 	var p runDispatchHoldAuditPayload
 	if json.Unmarshal(set.Payload, &p) != nil {
 		p = runDispatchHoldAuditPayload{}
@@ -192,24 +313,34 @@ func runDispatchHoldFromEpisode(runID uuid.UUID, set *audit.Entry) (*runDispatch
 	if heldBy == "" && set.ActorSubject != nil {
 		heldBy = *set.ActorSubject
 	}
-	return &runDispatchHoldPayload{
+	hold := &runDispatchHoldPayload{
 		HeldRunID:     runID.String(),
 		Reason:        p.Reason,
 		HeldBy:        heldBy,
 		HeldAt:        set.Timestamp,
 		AuditSequence: set.Sequence,
-	}, p
+		Setter:        p.Setter,
+		EvidencePaths: p.EvidencePaths,
+	}
+	if exp, ok := effectiveExpiry(set, renewals); ok {
+		hold.ExpiresAt = &exp
+	}
+	return hold, p
 }
 
 // ownRunDispatchHold reads runID's OWN active episode without evaluating any
 // until_merged condition and without writing. It returns nil when the run is
 // not itself held. A read error is returned.
 func (s *Server) ownRunDispatchHold(ctx context.Context, runID uuid.UUID) (*runDispatchHoldPayload, error) {
-	set, err := readRunDispatchEpisode(ctx, s.cfg.AuditRepo, runID)
-	if err != nil || set == nil {
+	c, err := readRunDispatchChain(ctx, s.cfg.AuditRepo, runID)
+	if err != nil {
 		return nil, err
 	}
-	hold, _ := runDispatchHoldFromEpisode(runID, set)
+	set := c.active(s.nowFunc())
+	if set == nil {
+		return nil, nil
+	}
+	hold, _ := runDispatchHoldFromEpisode(runID, set, c.renewals)
 	return hold, nil
 }
 
@@ -258,14 +389,31 @@ func (s *Server) walkRunDispatchHold(ctx context.Context, runRow *run.Run, write
 	}
 	cur := runRow
 	seen := map[uuid.UUID]bool{cur.ID: true}
+	exemptKnown, exempt := false, false
 	for hops := 0; ; hops++ {
-		hold, err := s.evaluateOwnUntilMerged(ctx, cur.ID, write)
+		hold, protected, err := s.evaluateOwnDispatchHold(ctx, cur.ID, write)
 		if err != nil {
 			return nil, err
 		}
+		if write && protected {
+			s.retryHoldNoticesIfOwed(ctx, cur.ID)
+		}
 		if hold != nil {
-			hold.Inherited = cur.ID != runRow.ID
-			return hold, nil
+			// R7: a WATCH-set hold is skipped (the walk continues to the
+			// parent) when the run BEING DISPATCHED positively resolves to a
+			// hotfix item. Evaluated once, on runRow, never on cur. A
+			// supersede (S2) is operator-owned and never skipped.
+			skip := false
+			if hold.Setter != nil && hold.Setter.Kind == dispatchHoldSetterWatch {
+				if !exemptKnown {
+					exempt, exemptKnown = s.watchHoldExemptForHotfix(ctx, runRow), true
+				}
+				skip = exempt
+			}
+			if !skip {
+				hold.Inherited = cur.ID != runRow.ID
+				return hold, nil
+			}
 		}
 		parent := runParentID(cur)
 		if parent == nil {
@@ -334,76 +482,171 @@ func (s *Server) guardRunDispatchHold(ctx context.Context, runRow *run.Run, stag
 	}
 }
 
-// parseRunDispatchHoldBody decodes exactly {action, reason, until_merged?}:
-// unknown fields and trailing content are refused, action defaults to set,
-// the trimmed reason must be 1..promoteReasonMax bytes, and a PRESENT
-// until_merged must be a non-empty list of at most untilMergedMaxTargets run
-// ids or PR numbers on action set (null and [] are refused, never absent).
-func (s *Server) parseRunDispatchHoldBody(w http.ResponseWriter, r *http.Request) (action, reason string, untilMerged []untilMergedRef, ok bool) {
-	const shape = `request body must be a single JSON object {"action": "set"|"clear", "reason": string, "until_merged"?: [string]}`
+// parseRunDispatchHoldBody decodes exactly the verb's body: unknown fields and
+// trailing content are refused, action defaults to set, the trimmed reason
+// must be 1..promoteReasonMax bytes, and a PRESENT until_merged must be a
+// non-empty list of at most untilMergedMaxTargets run ids or PR numbers on
+// action set (null and [] are refused, never absent). expires_in_minutes is
+// 1..1440 (set, or required on renew); evidence_paths (set only) is 1..20
+// repo-relative paths of at most 512 bytes; episode_sequence (clear, renew)
+// is a positive set sequence.
+func (s *Server) parseRunDispatchHoldBody(w http.ResponseWriter, r *http.Request) (dispatchHoldAct, bool) {
+	const shape = `request body must be a single JSON object {"action": "set"|"clear"|"renew", "reason": string, "until_merged"?: [string], "expires_in_minutes"?: int, "evidence_paths"?: [string], "episode_sequence"?: int}`
 	var body runDispatchHoldRequest
+	bad := func(field, msg string, extra map[string]any) (dispatchHoldAct, bool) {
+		d := map[string]any{"field": field}
+		for k, v := range extra {
+			d[k] = v
+		}
+		s.writeError(w, r, http.StatusBadRequest, "validation_failed", msg, d)
+		return dispatchHoldAct{}, false
+	}
 	if r.Body != nil {
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, promoteBodyMax))
 		dec.DisallowUnknownFields()
 		decErr := dec.Decode(&body)
 		switch {
 		case decErr != nil && !errors.Is(decErr, io.EOF):
-			s.writeError(w, r, http.StatusBadRequest, "validation_failed", shape,
-				map[string]any{"field": "body", "error": decErr.Error()})
-			return "", "", nil, false
+			return bad("body", shape, map[string]any{"error": decErr.Error()})
 		case decErr == nil:
 			var trailing json.RawMessage
 			if tErr := dec.Decode(&trailing); !errors.Is(tErr, io.EOF) {
-				s.writeError(w, r, http.StatusBadRequest, "validation_failed",
-					shape+"; trailing content is refused", map[string]any{"field": "body"})
-				return "", "", nil, false
+				return bad("body", shape+"; trailing content is refused", nil)
 			}
 		}
 	}
-	action = body.Action
-	if action == "" {
-		action = runDispatchHoldActionSet
+	act := dispatchHoldAct{Action: body.Action}
+	if act.Action == "" {
+		act.Action = runDispatchHoldActionSet
 	}
-	if action != runDispatchHoldActionSet && action != runDispatchHoldActionClear {
-		s.writeError(w, r, http.StatusBadRequest, "validation_failed",
-			`action must be "set" or "clear"`,
-			map[string]any{"field": "action", "got": body.Action})
-		return "", "", nil, false
+	switch act.Action {
+	case runDispatchHoldActionSet, runDispatchHoldActionClear, runDispatchHoldActionRenew:
+	default:
+		return bad("action", `action must be "set", "clear" or "renew"`, map[string]any{"got": body.Action})
 	}
-	reason = strings.TrimSpace(body.Reason)
-	if reason == "" {
-		s.writeError(w, r, http.StatusBadRequest, "validation_failed",
-			"reason is required: say why this run's dispatches are held or released",
-			map[string]any{"field": "reason"})
-		return "", "", nil, false
+	act.Reason = strings.TrimSpace(body.Reason)
+	if act.Reason == "" {
+		return bad("reason", "reason is required: say why this run's dispatches are held, released or renewed", nil)
 	}
-	if len(reason) > promoteReasonMax {
-		s.writeError(w, r, http.StatusBadRequest, "validation_failed",
-			fmt.Sprintf("reason must be at most %d bytes", promoteReasonMax),
-			map[string]any{"field": "reason"})
-		return "", "", nil, false
+	if len(act.Reason) > promoteReasonMax {
+		return bad("reason", fmt.Sprintf("reason must be at most %d bytes", promoteReasonMax), nil)
 	}
 	if body.UntilMerged != nil {
-		if action == runDispatchHoldActionClear {
-			s.writeError(w, r, http.StatusBadRequest, "validation_failed",
-				"until_merged is a release condition of a set; a clear takes none",
-				map[string]any{"field": "until_merged"})
-			return "", "", nil, false
+		if act.Action != runDispatchHoldActionSet {
+			return bad("until_merged", "until_merged is a release condition of a set; a "+act.Action+" takes none", nil)
 		}
 		refs, msg := parseUntilMergedRefs(body.UntilMerged)
 		if msg != "" {
-			s.writeError(w, r, http.StatusBadRequest, "validation_failed", msg,
-				map[string]any{"field": "until_merged"})
-			return "", "", nil, false
+			return bad("until_merged", msg, nil)
 		}
-		untilMerged = refs
+		act.UntilMerged = refs
 	}
-	return action, reason, untilMerged, true
+	if body.ExpiresInMinutes != nil {
+		if act.Action == runDispatchHoldActionClear {
+			return bad("expires_in_minutes", "expires_in_minutes is a release condition of a set or a renew; a clear takes none", nil)
+		}
+		n := *body.ExpiresInMinutes
+		if n < holdExpiresMinMinutes || n > holdExpiresMaxMinutes {
+			return bad("expires_in_minutes", fmt.Sprintf("expires_in_minutes must be %d..%d", holdExpiresMinMinutes, holdExpiresMaxMinutes), map[string]any{"got": n})
+		}
+		act.ExpiresInMinutes = n
+	} else if act.Action == runDispatchHoldActionRenew {
+		return bad("expires_in_minutes", "a renew needs expires_in_minutes: the new expiry is now plus that many minutes", nil)
+	}
+	if body.EvidencePaths != nil {
+		if act.Action != runDispatchHoldActionSet {
+			return bad("evidence_paths", "evidence_paths is evidence of a set; a "+act.Action+" takes none", nil)
+		}
+		paths, msg := parseHoldEvidencePaths(body.EvidencePaths)
+		if msg != "" {
+			return bad("evidence_paths", msg, nil)
+		}
+		act.EvidencePaths = paths
+	}
+	if body.EpisodeSequence != nil {
+		if act.Action == runDispatchHoldActionSet {
+			return bad("episode_sequence", "episode_sequence names the episode a clear or renew acts on; a set takes none", nil)
+		}
+		if *body.EpisodeSequence <= 0 {
+			return bad("episode_sequence", "episode_sequence must be a positive set sequence (dispatch_hold.audit_sequence)", nil)
+		}
+		act.EpisodeSequence = *body.EpisodeSequence
+	}
+	return act, true
+}
+
+// parseHoldEvidencePaths validates a PRESENT evidence_paths member: a
+// non-empty list of at most holdEvidenceMaxPaths repo-relative paths, each
+// 1..holdEvidencePathMaxBytes bytes with no leading '/', no backslash, no
+// control byte and no '..' segment. It returns a 400 message on refusal.
+func parseHoldEvidencePaths(raw json.RawMessage) ([]string, string) {
+	var paths []string
+	if strings.TrimSpace(string(raw)) == "null" || json.Unmarshal(raw, &paths) != nil {
+		return nil, "evidence_paths must be a list of repo-relative path strings"
+	}
+	if len(paths) == 0 || len(paths) > holdEvidenceMaxPaths {
+		return nil, fmt.Sprintf("evidence_paths must hold 1..%d paths", holdEvidenceMaxPaths)
+	}
+	for i, p := range paths {
+		if msg := holdEvidencePathInvalid(p); msg != "" {
+			return nil, fmt.Sprintf("evidence_paths[%d] %s", i, msg)
+		}
+	}
+	return paths, ""
+}
+
+// holdEvidencePathInvalid names why p is not a valid evidence path, or "".
+func holdEvidencePathInvalid(p string) string {
+	switch {
+	case p == "":
+		return "is empty"
+	case len(p) > holdEvidencePathMaxBytes:
+		return fmt.Sprintf("is over %d bytes", holdEvidencePathMaxBytes)
+	case strings.HasPrefix(p, "/"):
+		return "must be repo-relative (no leading '/')"
+	case strings.Contains(p, `\`):
+		return "must not contain a backslash"
+	}
+	for _, b := range []byte(p) {
+		if b < 0x20 || b == 0x7f {
+			return "must not contain a control byte"
+		}
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return "must not contain a '..' segment"
+		}
+	}
+	return ""
 }
 
 // errRunDispatchHoldAlreadyHeld is the set guard's refusal: the run is
 // already own-held under the run-row lock.
 var errRunDispatchHoldAlreadyHeld = errors.New("dispatch hold: run already held")
+
+// errHoldSupersedeRepaired is the supersede-release guard's refusal: the
+// superseded episode already has a stamped clear.
+var errHoldSupersedeRepaired = errors.New("dispatch hold: the superseded episode already has a release")
+
+// errHoldClearRefusedRecorded is the clear_refused guard's refusal: a row for
+// the same (set_sequence, actor, code) already exists.
+var errHoldClearRefusedRecorded = errors.New("dispatch hold: refusal already recorded")
+
+// Test-only hooks. holdSupersedeBeforeRelease runs between a supersede's two
+// appends and may return an error that fails the second one;
+// holdRenewBeforeCommit runs after the renew pre-checks and before the
+// guarded append.
+var (
+	holdSupersedeBeforeRelease func(ctx context.Context, runID uuid.UUID) error
+	holdRenewBeforeCommit      func()
+)
+
+// holdActOutcome is one act's result: the committed row (nil on a no-op) and
+// the episode whose notices / delay the act touches.
+type holdActOutcome struct {
+	entry   *audit.Entry
+	episode *audit.Entry
+}
 
 // handleRunDispatchHold implements POST /v0/runs/{run_id}/dispatch-hold. The
 // rungs, every one decided before any write:
@@ -413,32 +656,46 @@ var errRunDispatchHoldAlreadyHeld = errors.New("dispatch hold: run already held"
 //	403 insufficient_scope           — a token without write:runs.
 //	400 validation_failed            — a non-UUID run_id, an unknown action, an
 //	                                   empty or over-1000-byte trimmed reason, an
-//	                                   unknown body field, trailing content, or a
-//	                                   malformed until_merged (null, [], over 10
-//	                                   entries, a malformed ref, or on clear).
+//	                                   unknown body field, trailing content, a
+//	                                   malformed until_merged, expires_in_minutes
+//	                                   outside 1..1440 or on clear (required on
+//	                                   renew), malformed evidence_paths (set
+//	                                   only), episode_sequence on set or not
+//	                                   positive, or a watch clear / renew
+//	                                   without episode_sequence.
 //	503 dispatch_hold_unavailable    — no run or audit repository, or the audit
 //	                                   repository lacks the atomic guarded append.
 //	404 run_not_found                — no such run.
-//	409 run_terminal                 — action set on a terminal run (clear is
-//	                                   always allowed).
-//	422 until_merged_target_invalid  — a named target is refused (details.targets
-//	                                   [{ref, reason, remedy}]).
-//	500 dispatch_hold_failed         — a run, target or own-state read error, or
-//	                                   the append failed; nothing written.
+//	409 run_terminal                 — action set on a terminal run.
+//	422 until_merged_target_invalid  — a named target is refused.
+//	500 dispatch_hold_failed         — a read or the append failed.
 //
-// Then the run's OWN episode, under the run-row lock (AppendChainedGuarded).
-// A set first runs the write-capable own-episode until_merged evaluation, so
-// a due release commits and the set lands as a fresh episode; a set while
-// still own-held is a 200 changed:false no-op (an until_merged on it is NOT
-// applied); a clear appends a cleared row stamped clears_set_sequence =
-// the set row it observed, and when that episode already ended or a newer set
-// landed it is a 200 changed:false whose dispatch_hold names the current hold.
-// Otherwise 200 changed:true carries the row's audit_sequence.
+// Watch seat acts (watchSeatFrom resolves) commit under the seat's live lock
+// and add the watch policy: 422 watch_hold_release_condition_required /
+// watch_hold_evidence_required, 409 watch_hold_hotfix_item /
+// watch_hold_lineage_unresolved / watch_hold_reset_limit /
+// watch_hold_reason_not_fresh, 503 watch_hold_lineage_unavailable /
+// watch_seat_unverifiable, 403 watch_hold_not_owned, 401 watch_seat_retired.
+//
+// A non-watch clear, renew or time-limited supersede of a watch-protected
+// episode needs dispatchHoldClearAuthority: 403 dispatch_hold_clear_forbidden
+// / dispatch_hold_renew_forbidden / dispatch_hold_supersede_forbidden (one
+// deduplicated run_dispatch_hold_clear_refused row per (set_sequence, actor,
+// code)), or 503 dispatch_hold_clear_unevaluable (nothing recorded).
+//
+// Renew: 409 dispatch_hold_not_renewable (no active episode, or one with no
+// expiry), dispatch_hold_expired, dispatch_hold_reason_not_fresh,
+// dispatch_hold_renew_shortens. A stale episode_sequence on clear or renew is
+// 200 changed:false naming the current hold.
+//
+// A set while own-held is 200 changed:false, EXCEPT a non-watch set over a
+// watch-protected episode, which supersedes it. After a committed act that
+// owes a notice, the notice is delivered inline (notice_sequence, or
+// notice_unavailable: the act stands and the sweep retries).
 //
 // Auth: memberWrite via requireRunAccount. A delegated operator-agent token
-// is admitted: a hold only stops or resumes host dispatch and grants no gate
-// act. Any memberWrite caller can clear a hold (accepted; the row records the
-// actor). Host-dispatcher tokens are denied by hostdispatcher.RouteAllowed.
+// is admitted to the verb, but not to the clear authority. Host-dispatcher
+// tokens are denied by hostdispatcher.RouteAllowed.
 func (s *Server) handleRunDispatchHold(w http.ResponseWriter, r *http.Request) {
 	id := IdentityFrom(r.Context())
 	if id.IsAnonymous() {
@@ -464,9 +721,21 @@ func (s *Server) handleRunDispatchHold(w http.ResponseWriter, r *http.Request) {
 			map[string]any{"field": "run_id", "got": r.PathValue("run_id")})
 		return
 	}
-	action, reason, untilMergedRefs, ok := s.parseRunDispatchHoldBody(w, r)
+	act, ok := s.parseRunDispatchHoldBody(w, r)
 	if !ok {
 		return
+	}
+	ctx := r.Context()
+	seatVal, isWatch := watchSeatFrom(ctx)
+	var seat *watchseat.Seat
+	if isWatch {
+		seat = &seatVal
+		if act.Action != runDispatchHoldActionSet && act.EpisodeSequence == 0 {
+			s.writeError(w, r, http.StatusBadRequest, "validation_failed",
+				"a watch "+act.Action+" must name the episode it acts on: episode_sequence (dispatch_hold.audit_sequence)",
+				map[string]any{"field": "episode_sequence"})
+			return
+		}
 	}
 	if s.cfg.RunRepo == nil || s.cfg.AuditRepo == nil {
 		s.writeError(w, r, http.StatusServiceUnavailable, runDispatchHoldCodeUnavailable,
@@ -480,7 +749,6 @@ func (s *Server) handleRunDispatchHold(w http.ResponseWriter, r *http.Request) {
 			map[string]any{"missing": "audit.GuardedChainAppender (atomic lock-then-guard-then-append)"})
 		return
 	}
-	ctx := r.Context()
 	runRow, err := s.cfg.RunRepo.GetRun(ctx, runID)
 	if errors.Is(err, run.ErrNotFound) {
 		s.writeError(w, r, http.StatusNotFound, "run_not_found",
@@ -493,15 +761,15 @@ func (s *Server) handleRunDispatchHold(w http.ResponseWriter, r *http.Request) {
 			map[string]any{"run_id": runID.String(), internalCauseKey: err.Error()})
 		return
 	}
-	if action == runDispatchHoldActionSet && runRow.State.IsTerminal() {
+	if act.Action == runDispatchHoldActionSet && runRow.State.IsTerminal() {
 		s.writeError(w, r, http.StatusConflict, runDispatchHoldCodeTerminal,
 			"run is "+string(runRow.State)+"; a terminal run dispatches nothing, so it cannot be held",
 			map[string]any{"run_id": runID.String(), "run_state": string(runRow.State)})
 		return
 	}
 	var untilMerged []untilMergedTarget
-	if len(untilMergedRefs) > 0 {
-		targets, refusals, err := s.resolveUntilMergedTargets(ctx, runRow, untilMergedRefs)
+	if len(act.UntilMerged) > 0 {
+		targets, refusals, err := s.resolveUntilMergedTargets(ctx, runRow, act.UntilMerged)
 		if err != nil {
 			s.writeError(w, r, http.StatusInternalServerError, runDispatchHoldCodeFailed,
 				"could not resolve the until_merged targets; nothing was recorded",
@@ -516,81 +784,37 @@ func (s *Server) handleRunDispatchHold(w http.ResponseWriter, r *http.Request) {
 		}
 		untilMerged = targets
 	}
-	if action == runDispatchHoldActionSet {
-		// A set first commits any DUE until_merged release of the run's own
-		// episode, so a due-but-unevaluated episode cannot read as "already
-		// held" here and then be auto-cleared by the post-act read, losing the
-		// new set (#4762 fix-up). Clear and every read path are unchanged.
-		if _, err := s.evaluateOwnUntilMerged(ctx, runID, true); err != nil {
-			s.writeError(w, r, http.StatusInternalServerError, runDispatchHoldCodeFailed,
-				"could not evaluate the run's own dispatch hold before the set; the set was not recorded",
-				map[string]any{"run_id": runID.String(), internalCauseKey: err.Error()})
-			return
-		}
+	h := &holdActHandler{s: s, w: w, r: r, id: id, ga: ga, seat: seat, runRow: runRow, act: act}
+	var out holdActOutcome
+	var done bool
+	switch act.Action {
+	case runDispatchHoldActionSet:
+		out, done = h.set(untilMerged)
+	case runDispatchHoldActionClear:
+		out, done = h.clear()
+	default:
+		out, done = h.renew()
 	}
-	own, err := s.ownRunDispatchHold(ctx, runID)
-	if err != nil {
-		s.writeError(w, r, http.StatusInternalServerError, runDispatchHoldCodeFailed,
-			"could not read the run's dispatch hold state; nothing was recorded",
-			map[string]any{"run_id": runID.String(), internalCauseKey: err.Error()})
+	if done {
 		return
 	}
-	resp := runDispatchHoldResponse{RunID: runID.String(), Action: action}
-	if (action == runDispatchHoldActionSet) != (own != nil) {
-		subject := id.Subject
-		actorKind := actorKindForSubject(subject)
-		payload := runDispatchHoldAuditPayload{Action: action, Reason: reason, Actor: subject}
-		category := CategoryRunDispatchHoldSet
-		var guard audit.AppendGuard
-		if action == runDispatchHoldActionClear {
-			category = CategoryRunDispatchHoldCleared
-			observed := own.AuditSequence
-			payload.ClearsSetSequence = observed
-			guard = func(ctx context.Context, read audit.ChainReader) error {
-				return episodeStillActive(ctx, read, runID, observed)
-			}
-		} else {
-			payload.UntilMerged = untilMerged
-			guard = func(ctx context.Context, read audit.ChainReader) error {
-				ep, err := readRunDispatchEpisode(ctx, read, runID)
-				if err != nil {
-					return err
+	resp := runDispatchHoldResponse{RunID: runID.String(), Action: act.Action}
+	if out.entry != nil {
+		resp.Changed = true
+		resp.AuditSequence = out.entry.Sequence
+		if out.episode != nil && (watchProtectedEpisode(out.episode) || isWatch) {
+			rep, nerr := s.deliverHoldNotices(ctx, runID)
+			if seq, ok := rep.holdNoticeOperatorSequence(out.entry.Sequence); ok {
+				resp.NoticeSequence = seq
+			} else if nerr != nil || rep.Outstanding > 0 {
+				resp.NoticeUnavailable = true
+				if nerr != nil {
+					s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
+						"dispatch hold: the act's notice could not be delivered now; the act stands and the sweep retries it",
+						slog.String("run_id", runID.String()), slog.String("error", nerr.Error()))
 				}
-				if ep != nil {
-					return errRunDispatchHoldAlreadyHeld
-				}
-				return nil
 			}
-		}
-		raw, err := json.Marshal(payload)
-		if err != nil {
-			s.writeError(w, r, http.StatusInternalServerError, runDispatchHoldCodeFailed,
-				"could not encode the dispatch hold record; nothing was recorded",
-				map[string]any{"run_id": runID.String(), internalCauseKey: err.Error()})
-			return
-		}
-		entry, err := ga.AppendChainedGuarded(ctx, audit.ChainAppendParams{
-			RunID:        runID,
-			Timestamp:    time.Now().UTC(),
-			Category:     category,
-			ActorKind:    &actorKind,
-			ActorSubject: &subject,
-			Payload:      raw,
-		}, guard)
-		switch {
-		case errors.Is(err, errRunDispatchHoldAlreadyHeld), errors.Is(err, errRunDispatchHoldEpisodeMoved):
-			// The episode moved under the lock: nothing written, changed:false,
-			// and the post-act read below names the current hold.
-		case err != nil:
-			s.writeError(w, r, http.StatusInternalServerError, runDispatchHoldCodeFailed,
-				"could not record the dispatch hold; nothing was changed",
-				map[string]any{"run_id": runID.String(), internalCauseKey: err.Error()})
-			return
-		default:
-			resp.Changed = true
-			if entry != nil {
-				resp.AuditSequence = entry.Sequence
-			}
+			s.triggerHoldDelay(ctx, out.episode)
 		}
 	}
 	effective, err := s.resolveRunDispatchHold(ctx, runRow)
@@ -603,4 +827,449 @@ func (s *Server) handleRunDispatchHold(w http.ResponseWriter, r *http.Request) {
 		resp.DispatchHold = effective
 	}
 	s.writeJSON(w, r, http.StatusOK, resp)
+}
+
+// holdActHandler carries one verb act's request state across set, clear and
+// renew. A method returning done=true has already written the response.
+type holdActHandler struct {
+	s      *Server
+	w      http.ResponseWriter
+	r      *http.Request
+	id     Identity
+	ga     audit.GuardedChainAppender
+	seat   *watchseat.Seat
+	runRow *run.Run
+	act    dispatchHoldAct
+}
+
+func (h *holdActHandler) fail(msg string, err error) (holdActOutcome, bool) {
+	h.s.writeError(h.w, h.r, http.StatusInternalServerError, runDispatchHoldCodeFailed, msg,
+		map[string]any{"run_id": h.runRow.ID.String(), internalCauseKey: err.Error()})
+	return holdActOutcome{}, true
+}
+
+// refuse writes a policy refusal. A watch caller's non-403 refusal writes one
+// watch_action_refused row (a 403 relies on writeError's hook).
+func (h *holdActHandler) refuse(ref *watchHoldRefusal) (holdActOutcome, bool) {
+	if h.seat != nil && ref.Status != http.StatusForbidden {
+		h.s.appendWatchRefusal(h.r, h.id.Subject, h.seat, h.runRow.AccountID, ref.Code, ref.Details)
+	}
+	h.s.writeError(h.w, h.r, ref.Status, ref.Code, ref.Message, ref.Details)
+	return holdActOutcome{}, true
+}
+
+// commit appends p under guard: a watch act under the seat's live lock, any
+// other through the guarded append.
+func (h *holdActHandler) commit(p audit.ChainAppendParams, guard audit.AppendGuard) (*audit.Entry, error) {
+	if h.seat != nil {
+		return h.s.commitWatchHoldAct(h.r.Context(), *h.seat, p, guard)
+	}
+	return h.ga.AppendChainedGuarded(h.r.Context(), p, guard)
+}
+
+// params builds the act row's append params for category and payload.
+func (h *holdActHandler) params(category string, payload any) (audit.ChainAppendParams, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return audit.ChainAppendParams{}, err
+	}
+	subject := h.id.Subject
+	kind := actorKindForSubject(subject)
+	return audit.ChainAppendParams{
+		RunID: h.runRow.ID, Timestamp: h.s.nowFunc().UTC(), Category: category,
+		ActorKind: &kind, ActorSubject: &subject, Payload: raw,
+	}, nil
+}
+
+// commitErr maps a commit error: a policy refusal or a seat refusal is
+// written (done); a moved episode is a no-op (nil entry, not done); anything
+// else is a 500.
+func (h *holdActHandler) commitErr(err error, moved ...error) (holdActOutcome, bool) {
+	if ref := asWatchHoldRefusal(err); ref != nil {
+		return h.refuse(ref)
+	}
+	if status, code, msg, ok := watchHoldCommitRefusal(err); ok {
+		h.s.writeError(h.w, h.r, status, code, msg, map[string]any{"run_id": h.runRow.ID.String()})
+		return holdActOutcome{}, true
+	}
+	for _, m := range moved {
+		if errors.Is(err, m) {
+			return holdActOutcome{}, false
+		}
+	}
+	return h.fail("could not record the dispatch hold; nothing was changed", err)
+}
+
+// nonWatchSetter is the setter of a non-watch act: operator for an agent
+// subject, human otherwise.
+func nonWatchSetter(subject string) *dispatchHoldSetter {
+	kind := dispatchHoldSetterHuman
+	if isAgentSubject(subject) {
+		kind = dispatchHoldSetterOperator
+	}
+	return &dispatchHoldSetter{Kind: kind, Subject: subject}
+}
+
+// set records a new episode, or supersedes an active watch-protected one.
+func (h *holdActHandler) set(untilMerged []untilMergedTarget) (holdActOutcome, bool) {
+	ctx, s, runID := h.r.Context(), h.s, h.runRow.ID
+	var setter *dispatchHoldSetter
+	if h.seat != nil {
+		st, ref := s.admitWatchSet(ctx, *h.seat, h.runRow, h.act)
+		if ref != nil {
+			return h.refuse(ref)
+		}
+		setter = &st
+	} else {
+		setter = nonWatchSetter(h.id.Subject)
+	}
+	// A set first commits any DUE release of the run's own episode (an
+	// until_merged release, an expiry, a supersede repair), so a
+	// due-but-unevaluated episode cannot read as "already held" here and then
+	// be released by the post-act read, losing the new set (#4762 fix-up).
+	if _, err := s.evaluateOwnUntilMerged(ctx, runID, true); err != nil {
+		return h.fail("could not evaluate the run's own dispatch hold before the set; the set was not recorded", err)
+	}
+	chain, err := readRunDispatchChain(ctx, s.cfg.AuditRepo, runID)
+	if err != nil {
+		return h.fail("could not read the run's dispatch hold state; nothing was recorded", err)
+	}
+	now := s.nowFunc().UTC()
+	payload := runDispatchHoldAuditPayload{Action: runDispatchHoldActionSet, Reason: h.act.Reason, Actor: h.id.Subject, UntilMerged: untilMerged}
+	payload.Setter = setter
+	payload.EvidencePaths = h.act.EvidencePaths
+	if h.act.ExpiresInMinutes > 0 {
+		exp := now.Add(time.Duration(h.act.ExpiresInMinutes) * time.Minute)
+		payload.ExpiresAt = &exp
+	}
+	active := chain.active(now)
+	if active != nil {
+		if h.seat != nil || !watchProtectedEpisode(active) {
+			return holdActOutcome{}, false // already held: changed:false
+		}
+		return h.supersede(active, payload)
+	}
+	p, err := h.params(CategoryRunDispatchHoldSet, payload)
+	if err != nil {
+		return h.fail("could not encode the dispatch hold record; nothing was recorded", err)
+	}
+	reason := h.act.Reason
+	watch := h.seat != nil
+	entry, err := h.commit(p, func(ctx context.Context, read audit.ChainReader) error {
+		ep, err := readRunDispatchEpisode(ctx, read, runID, s.nowFunc())
+		if err != nil {
+			return err
+		}
+		if ep != nil {
+			return errRunDispatchHoldAlreadyHeld
+		}
+		if watch {
+			return watchResetGuard(ctx, read, runID, reason)
+		}
+		return nil
+	})
+	if err != nil {
+		return h.commitErr(err, errRunDispatchHoldAlreadyHeld)
+	}
+	return holdActOutcome{entry: entry, episode: entry}, false
+}
+
+// supersede records S2 over the active watch-protected episode S, then the
+// system release of S (R1). S2 may carry an expiry or until_merged only when
+// the caller passes the clear authority.
+func (h *holdActHandler) supersede(active *audit.Entry, payload runDispatchHoldAuditPayload) (holdActOutcome, bool) {
+	ctx, s, runID := h.r.Context(), h.s, h.runRow.ID
+	if payload.ExpiresAt != nil || len(payload.UntilMerged) > 0 {
+		auth, ref := s.dispatchHoldClearAuthority(ctx, h.id, h.runRow)
+		if ref != nil {
+			if ref.Status != http.StatusForbidden {
+				return h.refuse(ref)
+			}
+			h.recordClearRefused(active, dispatchHoldCodeSupersedeForbidden, "supersede")
+			d := map[string]any{"run_id": runID.String(), "set_sequence": active.Sequence,
+				"required_authority": "the dispatch hold clear authority",
+				"remedy":             "supersede without expires_in_minutes or until_merged, or clear as an authorized human"}
+			if legs, ok := ref.Details["legs"]; ok {
+				d["legs"] = legs
+			}
+			if rs, ok := ref.Details["required_scope"]; ok {
+				d["required_scope"] = rs
+			}
+			s.writeError(h.w, h.r, http.StatusForbidden, dispatchHoldCodeSupersedeForbidden,
+				"superseding a watch-protected dispatch hold with an expiry or until_merged needs the clear authority; nothing was recorded", d)
+			return holdActOutcome{}, true
+		}
+		payload.Authority = auth
+	}
+	sSeq := active.Sequence
+	payload.SupersedesWatchSetSequence = sSeq
+	p, err := h.params(CategoryRunDispatchHoldSet, payload)
+	if err != nil {
+		return h.fail("could not encode the dispatch hold record; nothing was recorded", err)
+	}
+	entry, err := h.ga.AppendChainedGuarded(ctx, p, func(ctx context.Context, read audit.ChainReader) error {
+		ep, err := readRunDispatchEpisode(ctx, read, runID, s.nowFunc())
+		if err != nil {
+			return err
+		}
+		if ep == nil || ep.Sequence != sSeq || !watchProtectedEpisode(ep) {
+			return errRunDispatchHoldEpisodeMoved
+		}
+		return nil
+	})
+	if err != nil {
+		return h.commitErr(err, errRunDispatchHoldEpisodeMoved)
+	}
+	var hookErr error
+	if hook := holdSupersedeBeforeRelease; hook != nil {
+		hookErr = hook(ctx, runID)
+	}
+	if hookErr == nil {
+		hookErr = s.appendSupersedeRelease(ctx, h.ga, runID, active, entry.Sequence)
+	}
+	if hookErr != nil && !errors.Is(hookErr, errHoldSupersedeRepaired) {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
+			"dispatch hold: supersede release of the watch episode failed; the run stays held by the superseding episode and the evaluator repairs the release",
+			slog.String("run_id", runID.String()), slog.Int64("superseded_set_sequence", sSeq), slog.String("error", hookErr.Error()))
+	}
+	return holdActOutcome{entry: entry, episode: entry}, false
+}
+
+// appendSupersedeRelease appends the system {release superseded} clear of
+// superseded, stamped superseded_by_set_sequence, guarded on superseded still
+// having no stamped clear (so the verb and the repair never both commit).
+func (s *Server) appendSupersedeRelease(ctx context.Context, ga audit.GuardedChainAppender, runID uuid.UUID, superseded *audit.Entry, bySeq int64) error {
+	payload := runDispatchHoldAuditPayload{Action: runDispatchHoldActionClear, Reason: dispatchHoldReasonSuperseded,
+		Actor: runDispatchHoldSystemActor, ClearsSetSequence: superseded.Sequence}
+	payload.Release = dispatchHoldReleaseSuperseded
+	payload.ClearedSetterKind = setterOf(superseded).Kind
+	payload.SupersededBySetSequence = bySeq
+	return s.appendHoldSystemRelease(ctx, ga, runID, payload, func(ctx context.Context, read audit.ChainReader) error {
+		c, err := readRunDispatchChain(ctx, read, runID)
+		if err != nil {
+			return err
+		}
+		if c.clearStampedFor(superseded.Sequence) {
+			return errHoldSupersedeRepaired
+		}
+		return nil
+	})
+}
+
+// appendHoldSystemRelease appends one system cleared row under guard.
+func (s *Server) appendHoldSystemRelease(ctx context.Context, ga audit.GuardedChainAppender, runID uuid.UUID, payload runDispatchHoldAuditPayload, guard audit.AppendGuard) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	kind, subject := audit.ActorSystem, runDispatchHoldSystemActor
+	_, err = ga.AppendChainedGuarded(ctx, audit.ChainAppendParams{
+		RunID: runID, Timestamp: s.nowFunc().UTC(), Category: CategoryRunDispatchHoldCleared,
+		ActorKind: &kind, ActorSubject: &subject, Payload: raw,
+	}, guard)
+	return err
+}
+
+// recordClearRefused appends one run_dispatch_hold_clear_refused row for a
+// refused clear, renew or supersede of set, deduplicated per (set_sequence,
+// actor, code) by its guard (R10a). A failure is logged; the refusal stands.
+func (h *holdActHandler) recordClearRefused(set *audit.Entry, code, action string) {
+	ctx := h.r.Context()
+	payload := dispatchHoldClearRefusedPayload{SetSequence: set.Sequence, SetterKind: setterOf(set).Kind,
+		Actor: h.id.Subject, Code: code, Action: action}
+	p, err := h.params(CategoryRunDispatchHoldClearRefused, payload)
+	if err == nil {
+		runID := h.runRow.ID
+		_, err = h.ga.AppendChainedGuarded(ctx, p, func(ctx context.Context, read audit.ChainReader) error {
+			rows, err := read.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldClearRefused)
+			if err != nil {
+				return err
+			}
+			for _, e := range rows {
+				var q dispatchHoldClearRefusedPayload
+				if decodeHoldPayload(e, &q) && q.SetSequence == payload.SetSequence && q.Actor == payload.Actor && q.Code == payload.Code {
+					return errHoldClearRefusedRecorded
+				}
+			}
+			return nil
+		})
+	}
+	if err != nil && !errors.Is(err, errHoldClearRefusedRecorded) {
+		h.s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "dispatch hold: could not record the refused act; the refusal stands",
+			slog.String("run_id", h.runRow.ID.String()), slog.String("error", err.Error()))
+	}
+}
+
+// authorize decides a non-watch act on a watch-protected episode: nil admits
+// with the authority to stamp; otherwise the refusal is written (a 403 also
+// records the deduplicated clear_refused row under refusedCode).
+func (h *holdActHandler) authorize(set *audit.Entry, refusedCode, action string) (*dispatchHoldAuthority, bool) {
+	auth, ref := h.s.dispatchHoldClearAuthority(h.r.Context(), h.id, h.runRow)
+	if ref == nil {
+		return auth, false
+	}
+	if ref.Status == http.StatusForbidden {
+		h.recordClearRefused(set, refusedCode, action)
+		if refusedCode != ref.Code {
+			ref = &watchHoldRefusal{Status: ref.Status, Code: refusedCode,
+				Message: "renewing a watch-protected dispatch hold needs the clear authority; nothing was recorded",
+				Details: ref.Details}
+		}
+	}
+	h.refuse(ref)
+	return nil, true
+}
+
+// clear ends the active episode (CAS on episode_sequence when given).
+func (h *holdActHandler) clear() (holdActOutcome, bool) {
+	ctx, s, runID := h.r.Context(), h.s, h.runRow.ID
+	active, err := readRunDispatchEpisode(ctx, s.cfg.AuditRepo, runID, s.nowFunc())
+	if err != nil {
+		return h.fail("could not read the run's dispatch hold state; nothing was recorded", err)
+	}
+	if active == nil || (h.act.EpisodeSequence > 0 && h.act.EpisodeSequence != active.Sequence) {
+		return holdActOutcome{}, false // changed:false names the current hold
+	}
+	setter := setterOf(active)
+	payload := runDispatchHoldAuditPayload{Action: runDispatchHoldActionClear, Reason: h.act.Reason, Actor: h.id.Subject, ClearsSetSequence: active.Sequence}
+	payload.Release = dispatchHoldReleaseManual
+	payload.ClearedSetterKind = setter.Kind
+	switch {
+	case h.seat != nil:
+		if ref := watchOwnsEpisode(*h.seat, setter); ref != nil {
+			return h.refuse(ref)
+		}
+	case watchProtectedEpisode(active):
+		auth, done := h.authorize(active, dispatchHoldCodeClearForbidden, runDispatchHoldActionClear)
+		if done {
+			return holdActOutcome{}, true
+		}
+		payload.Authority = auth
+	}
+	p, err := h.params(CategoryRunDispatchHoldCleared, payload)
+	if err != nil {
+		return h.fail("could not encode the dispatch hold record; nothing was recorded", err)
+	}
+	observed := active.Sequence
+	entry, err := h.commit(p, func(ctx context.Context, read audit.ChainReader) error {
+		return episodeStillActive(ctx, read, runID, observed, s.nowFunc())
+	})
+	if err != nil {
+		return h.commitErr(err, errRunDispatchHoldEpisodeMoved)
+	}
+	return holdActOutcome{entry: entry, episode: active}, false
+}
+
+// errHoldRenewRefused carries a renew guard refusal through the append.
+type errHoldRenewRefused struct{ code, msg string }
+
+func (e *errHoldRenewRefused) Error() string { return e.code + ": " + e.msg }
+
+// renewCheck is the renew decision over chain at now for set sequence setSeq.
+// It returns nil (admit), a refusal, or errRunDispatchHoldEpisodeMoved.
+func renewCheck(chain runDispatchChain, setSeq int64, reason string, newExp, now time.Time) error {
+	open := chain.open()
+	if open == nil || open.Sequence != setSeq {
+		return errRunDispatchHoldEpisodeMoved
+	}
+	cur, has := effectiveExpiry(open, chain.renewals)
+	if !has {
+		return &errHoldRenewRefused{dispatchHoldCodeNotRenewable, "the active episode has no expiry to renew; set one with a new episode instead"}
+	}
+	if !cur.After(now) {
+		return &errHoldRenewRefused{dispatchHoldCodeExpired, "the episode has already expired; a renewal cannot revive it"}
+	}
+	for _, used := range chain.usedReasons(open) {
+		if used == strings.TrimSpace(reason) {
+			return &errHoldRenewRefused{dispatchHoldCodeReasonNotFresh, "a renewal needs a reason this episode has not used"}
+		}
+	}
+	if newExp.Before(cur) {
+		return &errHoldRenewRefused{dispatchHoldCodeRenewShortens, "a renewal replaces the expiry with now plus expires_in_minutes and may not shorten the remaining time"}
+	}
+	return nil
+}
+
+// renew replaces the active episode's expiry with now+N.
+func (h *holdActHandler) renew() (holdActOutcome, bool) {
+	ctx, s, runID := h.r.Context(), h.s, h.runRow.ID
+	chain, err := readRunDispatchChain(ctx, s.cfg.AuditRepo, runID)
+	if err != nil {
+		return h.fail("could not read the run's dispatch hold state; nothing was recorded", err)
+	}
+	now := s.nowFunc().UTC()
+	open := chain.open()
+	if open == nil {
+		s.writeError(h.w, h.r, http.StatusConflict, dispatchHoldCodeNotRenewable,
+			"the run has no active dispatch hold episode to renew", map[string]any{"run_id": runID.String()})
+		return holdActOutcome{}, true
+	}
+	if h.act.EpisodeSequence > 0 && h.act.EpisodeSequence != open.Sequence {
+		return holdActOutcome{}, false
+	}
+	setter := setterOf(open)
+	switch {
+	case h.seat != nil:
+		if ref := s.admitWatchRenew(ctx, h.runRow); ref != nil {
+			return h.refuse(ref)
+		}
+		if ref := watchOwnsEpisode(*h.seat, setter); ref != nil {
+			return h.refuse(ref)
+		}
+	case watchProtectedEpisode(open):
+		if _, done := h.authorize(open, dispatchHoldCodeRenewForbidden, runDispatchHoldActionRenew); done {
+			return holdActOutcome{}, true
+		}
+	}
+	minutes := time.Duration(h.act.ExpiresInMinutes) * time.Minute
+	if rerr := renewCheck(chain, open.Sequence, h.act.Reason, now.Add(minutes), now); rerr != nil {
+		return h.renewRefusal(rerr)
+	}
+	if hook := holdRenewBeforeCommit; hook != nil {
+		hook()
+	}
+	setSeq, reason := open.Sequence, h.act.Reason
+	newExp := now.Add(minutes)
+	payload := dispatchHoldRenewedPayload{RenewsSetSequence: setSeq, Reason: reason, ExpiresAt: newExp, Actor: h.id.Subject}
+	p, err := h.params(CategoryRunDispatchHoldRenewed, payload)
+	if err != nil {
+		return h.fail("could not encode the dispatch hold record; nothing was recorded", err)
+	}
+	entry, err := h.commit(p, func(ctx context.Context, read audit.ChainReader) error {
+		c, err := readRunDispatchChain(ctx, read, runID)
+		if err != nil {
+			return err
+		}
+		return renewCheck(c, setSeq, reason, newExp, s.nowFunc())
+	})
+	if err != nil {
+		var rr *errHoldRenewRefused
+		if errors.As(err, &rr) {
+			return h.renewRefusal(err)
+		}
+		return h.commitErr(err, errRunDispatchHoldEpisodeMoved)
+	}
+	return holdActOutcome{entry: entry, episode: open}, false
+}
+
+func (h *holdActHandler) renewRefusal(err error) (holdActOutcome, bool) {
+	var rr *errHoldRenewRefused
+	if !errors.As(err, &rr) {
+		return holdActOutcome{}, false // moved: changed:false
+	}
+	return h.refuse(&watchHoldRefusal{Status: http.StatusConflict, Code: rr.code, Message: rr.msg,
+		Details: map[string]any{"run_id": h.runRow.ID.String()}})
+}
+
+// triggerHoldDelay fires the detached bounded-delay evaluation for a
+// watch-set episode's delay key.
+func (s *Server) triggerHoldDelay(ctx context.Context, episode *audit.Entry) {
+	if !watchSetEpisode(episode) {
+		return
+	}
+	account := ""
+	if episode.AccountID != nil {
+		account = episode.AccountID.String()
+	}
+	s.evaluateWatchHoldDelayDetached(ctx, account, setterOf(episode).DelayKey)
 }

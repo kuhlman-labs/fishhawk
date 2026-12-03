@@ -249,6 +249,11 @@ type GetCampaignStatusOutput struct {
 	// AutoStartRefusal passes the backend's campaign-driver auto-start refusal
 	// through (E88.1 / #4525).
 	AutoStartRefusal *campaignAutoStartRefusal `json:"auto_start_refusal,omitempty" jsonschema:"present while the server-side campaign driver runs and cannot auto-start this RUNNING campaign, so it starts none of its items: reason is working_dir_unbound (the resolved runner_kind is local and the campaign binds no working_dir), working_dir_not_absolute (the bound working_dir is relative) or campaign_runner_kind_invalid (the recorded runner_kind is not a valid kind); runner_kind and runner_kind_source (campaign: the campaign's recorded runner_kind; auto_start_flag: the deployment's --auto-start-runner-kind) name the resolution; remedy names the operator-driven path (fishhawk_start_campaign_item_run with an absolute working_dir). Absent when the driver is off, the campaign is not running, or it auto-starts normally"`
+
+	// AllStop / AllStopUnavailable pass the backend's repository all stop
+	// block through (ADR-151 D5, E116.1 / #5710).
+	AllStop            *RunAllStop `json:"all_stop,omitempty" jsonschema:"the repository all stops binding the campaign's repository for the campaign's account (ADR-151 D5): nothing new is admitted for its runs (host dispatch, merge, specialist jobs, an operator review re-run) until every binding stop is released; in-flight stages continue. reason and owner_subject are withheld from a run-bound or anonymous caller and for a stop in another tenanted partition. Read or release a stop with fishhawk_all_stop. Absent when no stop binds or the campaign is terminal"`
+	AllStopUnavailable bool        `json:"all_stop_unavailable,omitempty" jsonschema:"true when the backend could not read the repository all stop for this campaign; every admission point fails closed on it"`
 }
 
 // appendCampaignItemsInput is the fishhawk_append_campaign_items tool's input.
@@ -1389,6 +1394,9 @@ func (r *runResolver) getCampaignStatus(ctx context.Context, _ *mcp.CallToolRequ
 		DispatchHold:      st.DispatchHold,
 		PendingAmendments: st.PendingAmendments,
 		AutoStartRefusal:  st.AutoStartRefusal,
+		// The repository all stop (ADR-151 D5, #5710), passed through.
+		AllStop:            st.AllStop,
+		AllStopUnavailable: st.AllStopUnavailable,
 	}, nil
 }
 

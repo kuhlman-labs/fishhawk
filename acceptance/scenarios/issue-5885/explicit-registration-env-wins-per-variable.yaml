@@ -1,0 +1,13 @@
+id: scenario:issue-5885/explicit-registration-env-wins-per-variable
+statement: When the shim's own environment already sets FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD and the .env registers both DEV_PREVIEW keys, the shim's 'sourced ... from <file>' stderr line names FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_TEARDOWN_CMD but not FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD.
+verify_hint: 'CLI stderr surface: same launch as the previous criterion, with FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD added to the shim''s launch environment. Read the ''sourced ... from'' stderr line.'
+steps: 'Posture B. Used the same shim and fishhawk-mcp binaries built from the sanctioned checkout cfbd60e52, and the same 0600 .env: DEV_PREVIEW _CMD and _TEARDOWN_CMD sentinel values, an empty _TIMEOUT_SECS, the legacy FISHHAWK_ACCEPTANCE_PREVIEW_CMD and FISHHAWK_AGENT_ENV_DOTENV_PROBE. Launched env -i PATH=/usr/bin:/bin HOME TMPDIR FISHHAWK_BACKEND_URL=http://localhost:8090 FISHHAWK_API_TOKEN=<fictional> FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD=explicit-SENTINELEXP fishhawk-mcp-shim --env-file <dir>/.env --child <bin>/fishhawk-mcp --state-dir <dir>/state. Sent initialize and read stderr.'
+assertions:
+    expected: The sourced line names _TEARDOWN_CMD but not _CMD.
+    observed_at_record: 'Stderr line: ''fishhawk-mcp-shim: sourced FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_TEARDOWN_CMD from /tmp/fhacc5885/c1/.env''. FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD is not named. No sentinel value is on stderr. The stderr sha256 is 5787c094. The hermetic TestShimSourcesProvisionerFamilyFromDotenv/c (registration env wins per variable) also PASSED from the sanctioned checkout.'
+origin:
+    issue: 5885
+    pr: 5965
+    run_id: f42bbdfe-171f-493a-940d-812706107b7d
+    head_sha: cfbd60e52d871f6595dccdaa9082f1185e7d4902
+    recorded_at: 2026-12-03T03:08:57Z
