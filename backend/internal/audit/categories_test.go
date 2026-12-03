@@ -208,6 +208,22 @@ func TestKnownCategories_StallWatchPages(t *testing.T) {
 	}
 }
 
+// TestKnownCategories_CaptainRequest pins the five E119.1 / #5933 (ADR-159 D1
+// Storage) categories captainrequest.Desk appends on the global chain. An
+// unregistered one would be un-awaitable and would redden
+// TestKnownCategoriesCoversEmittedCategories once a writer emits it.
+// COUNTERFACTUAL: delete any one map entry and this test goes red.
+func TestKnownCategories_CaptainRequest(t *testing.T) {
+	for _, c := range []string{
+		"captain_request_raised", "captain_request_answered", "captain_request_withdrawn",
+		"captain_request_dismissed", "captain_request_retired",
+	} {
+		if !IsKnownCategory(c) {
+			t.Errorf("%s is not in KnownCategories; fishhawk_await_audit would reject a wait armed on it", c)
+		}
+	}
+}
+
 // TestKnownCategories_EscalationFired registers the E53.4 / #2227 category so
 // an operator can await it. An unregistered category is an un-awaitable audit
 // stream, which would leave "the operator sees why a gate got stricter" only
@@ -286,6 +302,14 @@ func TestKnownCategories_CampaignGateDecisionRequired(t *testing.T) {
 func TestKnownCategories_CampaignGateDecisionCleared(t *testing.T) {
 	if !IsKnownCategory("campaign_gate_decision_cleared") {
 		t.Fatal("campaign_gate_decision_cleared is not in KnownCategories; fishhawk_await_audit would reject a wait armed on it")
+	}
+}
+
+// TestKnownCategories_CrewEscalationDecisionRefused pins the #5927 global-chain
+// row the crew-escalation ruling verb writes when it refuses an agent identity.
+func TestKnownCategories_CrewEscalationDecisionRefused(t *testing.T) {
+	if !IsKnownCategory("crew_escalation_decision_refused") {
+		t.Fatal("crew_escalation_decision_refused is not in KnownCategories; fishhawk_await_audit would reject a wait armed on it")
 	}
 }
 
@@ -1093,6 +1117,18 @@ func TestKnownCategories_DispatchHoldWatch(t *testing.T) {
 		}
 		if !strings.Contains(line, "INTERNAL") || !strings.Contains(line, readability) || !strings.Contains(line, "interim ADR-106") {
 			t.Errorf("%s registry line = %q; want it to say INTERNAL, %q and interim ADR-106", c, line, readability)
+		}
+	}
+}
+
+// TestKnownCategories_MergeWindow pins ADR-156's four run-less, global-chain
+// operator merge-window rows (#5753): server/merge_window.go appends them, and
+// an unregistered category would redden TestKnownCategoriesCoversEmittedCategories
+// and be un-awaitable.
+func TestKnownCategories_MergeWindow(t *testing.T) {
+	for _, c := range []string{"merge_window_opened", "merge_window_in_effect", "merge_window_wait_overdue", "merge_window_closed"} {
+		if !IsKnownCategory(c) {
+			t.Errorf("%s is not in KnownCategories; fishhawk_await_audit would reject a wait armed on it", c)
 		}
 	}
 }

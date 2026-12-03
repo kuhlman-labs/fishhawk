@@ -581,6 +581,44 @@ import "sort"
 // registry option B; the entry MUST migrate into the per-category registry
 // flag when E89 #4537 lands. A revert of #5307 KEEPS this registration and the
 // deny-list entry, because rows persisted before the revert outlive it.
+// E115.18 / #5753 (ADR-156) added merge_window_opened, merge_window_in_effect,
+// merge_window_wait_overdue and merge_window_closed, the operator merge
+// window's lifecycle rows. Each is a GLOBAL-CHAIN INTERNAL kind appended on
+// the account chain through audit.AppendGlobalChainedTx inside the store
+// transaction that makes the transition (mergequeue store_window.go Record;
+// writers in server/merge_window.go), not an issue-comment surface. The actor
+// is the operator for opened and for closed-by-release, system otherwise.
+// merge_window_closed carries reason pr_merged, pr_closed, released or
+// open_bound_expired; merge_window_wait_overdue is written once per window.
+// They carry no run id (RunID nil), so no per-run audit read returns them.
+// Their payload names the opener and the pull request, so they are NOT
+// run-bound readable: the only read that reaches them is the global feed,
+// where a run-bound bearer has a nil repo filter, and server/reads.go
+// withholdScopeOverlapFromRunBound carries a deny-list entry for all four,
+// withholding them from run-bound and watch-seat subjects. That entry is
+// INTERIM under ADR-106's existing audit-category mechanism, not ADR-106
+// registry option B, and MUST be absorbed by ADR-106's per-category registry
+// flag when E89 #4537 lands (X8d). A revert of #5753 KEEPS these four
+// registrations and the four deny-list entries, because rows written while
+// the window was live outlive the revert; a revert that drops them must
+// re-add them by hand. The same change adds return_to_place to
+// merge_queue_resumed's action list: the restart resume finishing a window
+// refusal's return of a verifying entry to its place (ADR-156 X2).
+// E119.1 / #5933 (ADR-159 D1 Storage) added the five captain-request
+// categories: captain_request_raised, captain_request_answered,
+// captain_request_withdrawn, captain_request_dismissed and
+// captain_request_retired. They are GLOBAL-chain entries (RunID nil) keyed by
+// payload.repository, written by backend/internal/captainrequest's Desk via
+// AppendGlobalChainedTx in the transaction that makes the transition. The
+// chain is authoritative; the captain_requests table (0128) is rebuilt from
+// them. They are INTERNAL, not issue-comment surfaces, and no production
+// writer exists until #5934. They are NOT YET classified for run-bound reads:
+// an interim deviation from ADR-106. Once written, the generic GET /v0/audit
+// feed would return their payloads (question, detail, command, notes) to
+// read:audit agent and run-bound identities. The first production writer
+// (#5934) must add the withhold (a withholdScopeOverlapFromRunBound entry) or
+// the ADR-106 classification, and the CAPTAIN REQUEST envelope (#5936), before
+// it ships.
 var KnownCategories = map[string]struct{}{
 	"acceptance_dispatched":                   {},
 	"acceptance_outcome_recorded":             {},
@@ -639,6 +677,11 @@ var KnownCategories = map[string]struct{}{
 	"captain_handover_offered":                {},
 	"captain_handover_withdrawn":              {},
 	"captain_relinquished":                    {},
+	"captain_request_answered":                {},
+	"captain_request_dismissed":               {},
+	"captain_request_raised":                  {},
+	"captain_request_retired":                 {},
+	"captain_request_withdrawn":               {},
 	"child_dispatch_awaiting_operator":        {}, // #5497: stall-watch page for a dispatchable decomposition child nobody dispatched (server/stall_watch_children.go) — pings-only page-class marker
 	"child_pushed":                            {},
 	"conflict_resolution_pushed":              {},
@@ -681,6 +724,7 @@ var KnownCategories = map[string]struct{}{
 	"consolidated_review_diff_truncated":      {},
 	"cost_recorded":                           {},
 	"counterfactual_observed":                 {}, // E85.3 / #4143: one runner-executed plan-declared counterfactual, recorded at raw trace upload from the signed bundle (server/counterfactual_observed.go) — INTERNAL, a GREEN one raises a server_check control_unpinned concern
+	"crew_escalation_decision_refused":        {}, // #5927 (ADR-081 rule 2): the crew-escalation ruling verb refused an agent identity (crew_escalation_requires_human, or self_decision for a run-bound token), global chain (server/crewmessage.go) — INTERNAL, not an issue-comment surface; payload {refused_actor, code, method, verb, sent_sequence?} stores no raw request value. ADR-106 interim note: intended run-bound READABLE, taking ADR-106's mandatory per-category flag when that registry lands (E89 #4537); the payload names no other run, so no interim server/reads.go deny-list entry. On the run-bound arm the row's actor subject names the refused run; it stays run-bound readable on the precedent of first_officer_action_refused, which carries a seat subject and is not withheld
 	"crew_finding_convert_failed":             {},
 	"crew_finding_converted":                  {},
 	"crew_message_delivered":                  {},
@@ -770,11 +814,15 @@ var KnownCategories = map[string]struct{}{
 	"merge_queue_merged":                      {}, // E87.5 / #4296 (ADR-093 D3): merge-on-pass merged the head of line through the forge pinned to the verified head, naming verdict_head_sha and approval basis (server/merge_queue_merge.go) — INTERNAL, not an issue-comment surface
 	"merge_queue_overlap_refused":             {}, // E87.5 / #4296 (ADR-093 D3): merge-on-pass was held by the merge overlap guard; #5604: names the blocking/undetermined runs and shared paths; withheld from run-bound reads (server/reads.go); one row per distinct decision including the blocker set (server/merge_queue_merge.go) — INTERNAL, not an issue-comment surface
 	"merge_queue_promoted":                    {}, // E87.6 / #4297 (ADR-093 D7; ADR-150 D4, #5646): the operator promote verb moved an unmarked held entry to the head of its base's held line, or directly behind the last entry it may not displace (a busy held position 1, the derived train head, or an entry whose candidate holds an unresolved landing reservation), appended INSIDE the promotion transaction (server/merge_queue_promote.go) — INTERNAL, not an issue-comment surface
-	"merge_queue_resumed":                     {}, // E87.7 / #4298 (ADR-093 D8): the restart resume's record for a live head-of-line entry, naming step, action (reclaim, apply_verdict, eject, record_unverified, redispatch_pass, settle_merged, settle_pr_merged, drop_pr_closed, redecide, hold), reason, head and admission epoch; appended BEFORE the action it records and fail-closed; only this run's own ids (server/merge_queue_resume_verifying.go) — INTERNAL, not an issue-comment surface
+	"merge_queue_resumed":                     {}, // E87.7 / #4298 (ADR-093 D8): the restart resume's record for a live head-of-line entry, naming step, action (reclaim, apply_verdict, eject, record_unverified, redispatch_pass, settle_merged, settle_pr_merged, drop_pr_closed, redecide, hold, return_to_place), reason, head and admission epoch; appended BEFORE the action it records and fail-closed; only this run's own ids (server/merge_queue_resume_verifying.go) — INTERNAL, not an issue-comment surface
 	"merge_queue_verified":                    {}, // E87.5 / #4296 (ADR-093 D3): a merge-intent queue entry's head read passed (pass, transfer, already_passed or not_required) (server/merge_candidate_queue.go) — INTERNAL, not an issue-comment surface
 	"merge_queue_yield_cleared":               {}, // E89.28 / #4632 (ADR-112 R3): a yielded queue entry's re-probe found a qualifying approval and cleared its marker by compare-and-swap; the entry rejoins the line FIFO at its enqueued_at (server/merge_queue_yield_reprobe.go) — INTERNAL, not an issue-comment surface
 	"merge_queue_yield_posted":                {}, // E89.28 / #4632 (ADR-112 R5): a yield older than one pump tick, posted ONCE per (entry_id, yielded_at) episode to the run's issue-thread activity timeline with its reason and next step (server/merge_queue_yield_reprobe.go) — operator-visible
 	"merge_queue_yielded":                     {}, // E89.28 / #4632 (ADR-112 R3): a merge-queue entry YIELDED its place (merge-on-pass wait expiry or immediate veto/provider_unsupported, the R3 row-4 forge_review_required, an intent-bearing admission veto, or merge_run's queue arm), naming yield_reason, next_step, site and precedence row; a changed reason on re-probe is a transition row (server/merge_queue_yield.go) — INTERNAL, not an issue-comment surface
+	"merge_window_closed":                     {}, // E115.18 / #5753 (ADR-156 D6): an operator merge window closed (pr_merged with merge_commit_sha, pr_closed, released with the releasing operator, open_bound_expired), global chain, RunID nil (server/merge_window.go) — INTERNAL, not an issue-comment surface; WITHHELD from run-bound and watch-seat audit reads by the interim withholdScopeOverlapFromRunBound deny-list entry (X8d); a revert KEEPS the registration and the entry
+	"merge_window_in_effect":                  {}, // E115.18 / #5753 (ADR-156 D4): an operator merge window took effect (no D4 blocker stood), naming opened_by and the pull request, global chain, actor system (server/merge_window.go) — INTERNAL, not an issue-comment surface; WITHHELD from run-bound and watch-seat audit reads by the same interim deny-list entry; a revert KEEPS both
+	"merge_window_opened":                     {}, // E115.18 / #5753 (ADR-156 D1/D2): an operator opened a merge window for one run-less pull request on a base, appended inside the open transaction, global chain, actor the operator (server/merge_window.go) — INTERNAL, not an issue-comment surface; WITHHELD from run-bound and watch-seat audit reads by the same interim deny-list entry; a revert KEEPS both
+	"merge_window_wait_overdue":               {}, // E115.18 / #5753 (ADR-156 D6): a waiting merge window passed its wait bound, recorded ONCE; the window keeps waiting, global chain, actor system (server/merge_window.go) — INTERNAL, not an issue-comment surface; WITHHELD from run-bound and watch-seat audit reads by the same interim deny-list entry; a revert KEEPS both
 	"merge_candidate_verified":                {}, // E83.33 / #4018 (ADR-090): the result of a runner verify-only merge-candidate pass, bound to EXACTLY one head SHA; CONSUMES its trigger (server/merge_candidate_verify.go) — INTERNAL, not an issue-comment surface
 	"model_resolved":                          {},
 	"operator_commit_vouched":                 {},
@@ -876,6 +924,8 @@ var KnownCategories = map[string]struct{}{
 	"release_cut":                             {},
 	"release_publish_partial":                 {}, // #4521: a GitHub Release publish failed at a GitHub write (server/release_publish.go). Payload: tag, step, asset_deleted, asset_replaced, artifact_id, release_url, content_hash. INTERNAL, not an issue-comment surface
 	"release_published":                       {},
+	"repository_all_stop_engaged":             {}, // E116.1 / #5710 (ADR-151 D5): a human engaged a repository all stop (allstop.Store.Apply) — run-less GLOBAL-chain row in the engager's partition, keyed by payload.repo; not decision-bearing and NOT issue-thread activity. Carries free-text operator prose (reason), so it is NOT readable by run-bound callers (server/reads.go withholdScopeOverlapFromRunBound deny-list entry, INTERIM under ADR-106 pending the per-category registry flag, E89 #4537)
+	"repository_all_stop_released":            {}, // E116.1 / #5710 (ADR-151 D5): a stop was released (allstop.Store.Apply), written into the STOP's partition with release_basis, identity_verified, cross_partition, stop_reason, acknowledgment and notice_to — run-less GLOBAL-chain row; not decision-bearing and NOT issue-thread activity; NOT readable by run-bound callers (same interim ADR-106 deny-list entry, E89 #4537)
 	"review_obligation_checkpoint":            {}, // ADR-140 (#5047) D9: a known-required held-commit report, stored apart from its checkpoint-less pull_request_failed sibling so a reverted backend re-runs the agent (server/review_recovery.go) — INTERNAL resolver hint, not an issue-comment surface; intended run-bound READABLE with a same-run-only payload, and takes the mandatory flag when #4599 lands. This comment and its allow-list test (TestRecoveryCategories_RegisteredAndRunBoundReadable) are INTERIM, not ADR-106 registry option B
 	"review_head_mismatch":                    {}, // #3655: reviewed tree != pushed tree on a success ship (server/pullrequest.go)
 	"review_round_redispatched":               {}, // #4077: boot re-dispatch of a restart-orphaned advisory review round (server/review_redispatch.go)

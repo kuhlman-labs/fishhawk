@@ -217,7 +217,8 @@
       "supersedes": [],
       "superseded_by": [],
       "amended_by": [
-        "ADR-148"
+        "ADR-148",
+        "ADR-159"
       ],
       "applies_to": []
     },
@@ -725,7 +726,8 @@
       "superseded_by": [],
       "amended_by": [
         "ADR-115",
-        "ADR-149"
+        "ADR-149",
+        "ADR-161"
       ],
       "applies_to": []
     },
@@ -1007,6 +1009,9 @@
       "status": "accepted",
       "supersedes": [],
       "superseded_by": [],
+      "amended_by": [
+        "ADR-160"
+      ],
       "applies_to": []
     },
     {
@@ -2025,6 +2030,9 @@
       "amends": [
         "ADR-094"
       ],
+      "amended_by": [
+        "ADR-161"
+      ],
       "applies_to": []
     },
     {
@@ -2069,6 +2077,43 @@
         "ADR-092",
         "ADR-093",
         "ADR-112"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-159",
+      "title": "Captain requests: typed asks with an ID, a state, blockers and one reply, in one inbox",
+      "path": "docs/adr/159-captain-requests.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-019"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-160",
+      "title": "Spec-declared acceptance provisioners, with server entitlement and runner supply",
+      "path": "docs/adr/160-spec-declared-acceptance-provisioners.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-086"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-161",
+      "title": "Configuration ownership: repository demand in the spec, runner supply, tenant entitlement",
+      "path": "docs/adr/161-configuration-ownership.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-063",
+        "ADR-154"
       ],
       "applies_to": []
     }

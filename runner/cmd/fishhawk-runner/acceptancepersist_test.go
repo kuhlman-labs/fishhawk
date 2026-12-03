@@ -25,6 +25,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agent"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/gitops"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/scenario"
+	"github.com/kuhlman-labs/fishhawk/runner/internal/stageenv"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/upload"
 )
 
@@ -138,6 +139,70 @@ func TestPersistAcceptanceScenarios_PushesScenarioOnlyCommit(t *testing.T) {
 	if msg := tgit(t, origin, "log", "-1", "--format=%an <%ae>%n%b", res.headSHA); !strings.Contains(msg, gitops.DefaultAuthorName) || !strings.Contains(msg, "Signed-off-by:") {
 		t.Errorf("commit identity/sign-off = %q", msg)
 	}
+}
+
+// TestPersistAcceptanceScenarios_StageEnvironmentRestoresDeclaredAuthority
+// (#4019): an opted-in stage's verdict rows name the ALLOCATED authority
+// (localhost:24010) in steps_taken, expected, observed and repro_handle. With
+// restoreAuthority set to the allocated->declared rewrite the persisted YAML
+// names the declared localhost:8090 in every field and never the allocated
+// authority, while the input verdict bytes stay as driven. The nil-restore
+// arm (every stage that has not opted in) keeps today's output: the rows are
+// recorded verbatim.
+func TestPersistAcceptanceScenarios_StageEnvironmentRestoresDeclaredAuthority(t *testing.T) {
+	const declared, allocated = "localhost:8090", "localhost:24010"
+	verdict := []byte(`{"verdict":"passed","criteria":[{"id":"crit-b","result":"passed",` +
+		`"steps_taken":"GET http://localhost:24010/v0/runs","expected":"200 from localhost:24010",` +
+		`"observed":"200 from http://localhost:24010/v0/runs","repro_handle":"curl -s http://localhost:24010/v0/runs"}]}`)
+	persist := func(t *testing.T, restore func(string) string) string {
+		t.Helper()
+		_, tree, origin, head := persistRepo(t, nil)
+		in := bytes.Clone(verdict)
+		var log strings.Builder
+		res := persistAcceptanceScenarios(context.Background(), acceptancePersistInputs{
+			treeDir: tree, runBranch: "fishhawk/run-r1", remoteURL: origin,
+			issue: 101, prNumber: 742, headSHA: head, runID: "r1",
+			criteria: []upload.AcceptanceCriterionEntry{{ID: "crit-b", Statement: "runs list", Drivable: true}},
+			verdict:  in,
+			now:      func() time.Time { return time.Date(2026, 9, 12, 0, 0, 0, 0, time.UTC) },
+
+			restoreAuthority: restore,
+		}, &gitops.Pusher{}, &log)
+		if res.outcome != persistPushed {
+			t.Fatalf("outcome = %s (%s), want persist_pushed\n%s", res.outcome, res.reason, log.String())
+		}
+		if !bytes.Equal(in, verdict) {
+			t.Errorf("persist mutated the verdict bytes:\n%s", in)
+		}
+		return tgit(t, origin, "show", res.headSHA+":acceptance/scenarios/issue-101/crit-b.yaml")
+	}
+
+	t.Run("restored", func(t *testing.T) {
+		yaml := persist(t, func(s string) string {
+			out, _ := stageenv.RewriteAuthority(s, allocated, declared)
+			return out
+		})
+		if strings.Contains(yaml, allocated) {
+			t.Errorf("persisted scenario names the allocated authority %s:\n%s", allocated, yaml)
+		}
+		for _, want := range []string{
+			"GET http://localhost:8090/v0/runs",      // steps_taken
+			"200 from localhost:8090",                // expected
+			"200 from http://localhost:8090/v0/runs", // observed
+			"curl -s http://localhost:8090/v0/runs",  // repro_handle
+		} {
+			if !strings.Contains(yaml, want) {
+				t.Errorf("persisted scenario missing %q (declared authority not restored):\n%s", want, yaml)
+			}
+		}
+	})
+
+	t.Run("nil restore keeps rows as driven", func(t *testing.T) {
+		yaml := persist(t, nil)
+		if strings.Contains(yaml, declared) || strings.Count(yaml, allocated) < 4 {
+			t.Errorf("with no opt-in the rows must be recorded verbatim (4 x %s, no %s):\n%s", allocated, declared, yaml)
+		}
+	})
 }
 
 // TestPersist_RefusesDirtyOutsideCorpus: a stray file seeded BY CONSTRUCTION

@@ -241,6 +241,8 @@ per-module tests and patch coverage:
 scripts/test: phase lint ./backend 41s
 scripts/test: phase harness scripts/test-patch-coverage 12s
 scripts/test: phase test ./backend 380s
+scripts/test: phase test ./cli 12s
+scripts/test: phase test-loop 384s
 scripts/test: phase patch-coverage 3s
 scripts/test: phase total 512s
 ```
@@ -248,9 +250,14 @@ scripts/test: phase total 512s
 - **Names.** `lint <module>` per lint module; `harness scripts/<h>` per gate
   harness that runs (a skipped harness prints none); `test <module>` per
   module of whichever test loop runs (plain, scoped or patch-coverage; a
-  module the scoped loop skips prints none); `patch-coverage` for
-  `_verify_patch_coverage`; and `total` once per `scripts/test verify`
-  invocation. `scripts/test lint` prints no total. N is whole elapsed seconds
+  module the scoped loop skips prints none); `test-loop` once per full loop
+  (`cmd_test` or the patch-coverage loop, lanes on or off), its wall time;
+  `patch-coverage` for `_verify_patch_coverage`; and `total` once per
+  `scripts/test verify` invocation. With the module lanes on (#5819, § "Module
+  lanes (#5819)") the narrow modules' `test <module>` lines come from the
+  lane's per-module timings and print after the wide module's line. They
+  OVERLAP it in wall time, so the `test <module>` lines no longer sum to the
+  loop: `test-loop` is the loop's wall time. `scripts/test lint` prints no total. N is whole elapsed seconds
   from bash's `$SECONDS`: the helpers use only builtins, because the legs also
   run under an empty PATH.
 - **Armed only by the dispatch.** Lines appear only on a `scripts/test verify`
@@ -265,15 +272,16 @@ scripts/test: phase total 512s
   parses them: the runner's failure parser matches `--- FAIL:` / `FAIL` lines,
   and the absorb attest is selected by its nonce. They never change stdout
   (`>>>` headers, go test output) or the exit status.
-- **Failures.** A test loop prints each module's line inside the loop, before
-  the `N of M modules failed` summary. A failing lint module or harness still
+- **Failures.** A test loop prints each module's line, and the full loops their
+  `test-loop` line, before the `N of M modules failed` summary. A failing lint module or harness still
   aborts under `set -e`; the shared EXIT trap's LAST step, `_phase_at_exit`
   (after the lock release and the container reap), prints the aborted phase
   and then the total. On a red verify, the `phase total` line therefore
   follows the summary.
 - **Reading the total.** The total starts at the dispatch, so it includes the
-  verify-lock wait and the trap's cleanup, like the runner's `exec_ms`. Total
-  minus the listed phases is the lock wait, the doc-line budget, schema sync,
+  verify-lock wait and the trap's cleanup, like the runner's `exec_ms`.
+  `test-loop` spans the loop's `test <module>` lines, so count one or the
+  other. Total minus the listed phases is the lock wait, the doc-line budget, schema sync,
   the site, ADR, tripwire, pin, pipefail, agent-context and skill-fact legs,
   the patch-coverage snapshot emit, and the cleanup. A harness that runs a
   real `scripts/test lint` or `verify` as a child can surface that child's
@@ -288,7 +296,8 @@ scripts/test: phase total 512s
   adds one must call `_phase_finish` first.
 
 Pinned by `scripts/test-verify-scope` p1–p12 (§ "Scoped verify + the
-per-repository verify lock", Testing).
+per-repository verify lock", Testing), plus L6/L7 for `test-loop` and the
+narrow modules' lines.
 
 ### Leg registration: the base-delta global surface (ADR-096 D3 / [#4292](https://github.com/kuhlman-labs/fishhawk/issues/4292))
 
@@ -537,10 +546,12 @@ return non-zero.
 
 ### One test loop, not two (`cmd_test_with_patch_coverage`)
 
-Verify runs the same per-module `go test -race -p "$TEST_P" -timeout
-"$TEST_TIMEOUT" ./...` loop it always did. A module owning changed
-packages additionally gets `-covermode=atomic -coverprofile=…
--coverpkg=<its changed packages>`.
+Verify runs the same per-module `go test -race -p <p> -timeout
+"$TEST_TIMEOUT" ./...` invocations it always did. `<p>` is `"$TEST_P"` for
+every module in the sequential loop and for the wide module with the module
+lanes on; the narrow lane runs at `-p 1` (§ "Module lanes (#5819)" below). A
+module owning changed packages additionally gets `-covermode=atomic
+-coverprofile=… -coverpkg=<its changed packages>`.
 
 `TEST_TIMEOUT` (`"${FISHHAWK_TEST_TIMEOUT:-20m}"`) is an explicit
 per-package deadline passed to every `go test -race` loop line
@@ -590,6 +601,278 @@ list exits 1 with a printed reason. That is not the patch gate
 red-lining verify (it never does); it is the test loop being unable to
 run at all, which must never read as green.
 
+#### Module lanes (#5819)
+
+`cmd_test` and the full verify's loop (`cmd_test_with_patch_coverage`) share
+one driver, `_module_loop`, which runs the go.work modules in two lanes:
+
+- **Wide lane.** The module named `backend` (else the first module in go.work
+  order) runs in the foreground at `-p "$TEST_P"`, live, as before (tee'd to
+  its nonce log in nonce mode).
+- **Narrow lane.** One background subshell runs every other module, one at a
+  time in go.work order, at `-p 1`. Its output goes to files in a
+  `mktemp -d "${TMPDIR:-/tmp}/fishhawk-lane-$$.XXXXXX"` dir (in nonce mode, to
+  the module's nonce log) and is replayed after the wide module, in go.work
+  order, each module under its `>>> <module>` header. Outside nonce mode its
+  stdout and stderr replay separately.
+
+**Where the lanes run.** Standalone `scripts/test` (a direct developer run)
+runs them by default: only an exact `FISHHAWK_TEST_OVERLAP=0` turns them off.
+A verify gate runs the SEQUENTIAL loop by default: the runner pins
+`FISHHAWK_TEST_OVERLAP=0` into every gate unless the operator opts in with `1`
+in `.env` plus a stack reload (§ "The operator switch" below). That default is
+an operator decision (the C11 first officer with the fleet coordinator): the
+first overlapped gate hit a wall-clock flake and measured the peak below, so
+every gate on a host turning overlapped at once needs a watched burn-in first.
+
+Each module keeps its exact `go test` argv; only `-p` differs. When the lanes
+are off, the sequential loop's argv is byte-identical to the old loop's.
+`cmd_test_scoped` and `cmd_coverage` stay sequential. One stderr note names
+the split:
+
+```
+scripts/test: module lanes: ./backend at -p 4; concurrently at -p 1: ./cli ./credstore ./directory ./pricing ./redaction ./runner ./verifier
+```
+
+**Why two lanes, not one `go test` (Option A, rejected).** One invocation
+across every module's patterns takes one `-coverpkg` and one `-coverprofile`.
+That collapses #2124's per-module restriction and ordinal profiles. Per-module
+failure attribution, the `test <module>` phase lines and #4229's
+`failed_modules` classes would all have to be re-derived from one mixed log.
+Two lanes keep each module's own invocation.
+
+**The peak is TEST_P + 1 test binaries (operator decision).** The wide lane at
+`-p TEST_P` and the narrow lane at `-p 1`. The C11 operator (the first
+officer, on the Captain's delegation) and the fleet coordinator decided this
+bound as a MEASURED ASSUMPTION, conditioned on the operator switch below and
+on the memory measurement #5819 records. `gateiso` sizes about 1 GiB and 3
+cores per concurrent binary (the 2026-10-08 canary), but the first overlapped
+gate on the development host measured a whole-container `cgroup-memory-peak`
+of about 10.3 GiB (10788512 KiB) at TEST_P + 1, page cache possibly included:
+about double that estimate. Size an opted-in gate to the measurement, not the
+estimate. A CPU bound C sets TEST_P = min(4, max(1, floor(C/2))), so the
+narrow lane's binary is +50% over the per-binary CPU sizing at C = 4 or 5
+(TEST_P 2), +33% at C = 6 or 7 and +25% at C >= 8: expect CFS throttling and
+possible timing flakes. #5819's remaining-scope measurement compares the
+runner's default as the BEFORE run (`0`, the
+`module lanes off (FISHHAWK_TEST_OVERLAP=0)` line) with an opted-in `1` as the
+AFTER run (the `module lanes:` line); a run lacking its expected line
+invalidates that comparison.
+
+- **Gain range.** A gain needs TEST_P >= 2, so on a CPU-bounded gate
+  `FISHHAWK_GATE_CPUS` >= 4. Below that the loop is sequential by design
+  (`module lanes off (FISHHAWK_TEST_P=1)`). Under a cap the gain comes from
+  filling backend's idle `-p` slots during its tail, not from extra CPU.
+- **Narrow-lane critical path.** The narrow lane runs cli, credstore,
+  directory, pricing, redaction, runner and verifier serially at `-p 1`:
+  about runner's 481 s sum of package medians plus under 60 s for the other
+  six, about 9 min. Its builds serialize too, because `-p` also bounds build
+  commands (`go help build`); cheap with a warm cache, unmeasured with a cold
+  one. Backend's 2,471 s of package medians gives lower bounds of about 10.3
+  min at `-p 4` and 20.6 min at `-p 2`, plus server's ~590 s tail. Under a cap
+  the narrow lane finishes well before backend. Uncapped the margin is thin,
+  and a cold-build narrow lane can become the critical path. The loop still
+  beats the sequential one while the narrow lane at `-p 1` finishes before
+  backend plus the sequential narrow time (~5-6 min at `-p 4`). The
+  `test <module>` and `test-loop` phase lines measure it.
+- **Postgres.** On the host paths backend's packages share the one
+  `fishhawk-test-postgres` container (§ "The shared container"), but
+  `directory/internal/store` starts its OWN unnamed Postgres container
+  (`directory/internal/store/testdb_test.go`). With the lanes on, that
+  container runs beside backend's test binaries and the shared container:
+  count it in a host's memory budget. Inside a gate container both use the
+  runner's Postgres service instead (`FISHHAWK_TEST_PG_URL`), a separate
+  container with its own bound.
+
+**Fallbacks to the sequential loop.** Each prints exactly one stderr line:
+
+| Condition | Line |
+|---|---|
+| `FISHHAWK_TEST_OVERLAP` is exactly `0` | `scripts/test: module lanes off (FISHHAWK_TEST_OVERLAP=0): sequential loop` |
+| TEST_P below 2 (or not a number) | `scripts/test: module lanes off (FISHHAWK_TEST_P=<n>): sequential loop` |
+| more than `LANE_MASK_CAPACITY` (7) narrow modules | `scripts/test: module lanes off (<k> narrow modules exceed the 7-bit verdict mask): sequential loop` |
+| the lane dir cannot be created | `scripts/test: could not create the module-lane dir — sequential loop` |
+
+A single module prints no line. Today there are exactly 7 narrow modules.
+`scripts/test-patch-coverage` (L-j2) reads the live `go.work` and fails, naming
+the remedy, when the count exceeds the mask, so an eighth module cannot
+silently turn the lanes off for every gate.
+
+**The operator switch.** `FISHHAWK_TEST_OVERLAP` is operator-facing and
+runner-pinned:
+
+- `scripts/test` turns the lanes off only for an exact `0`. Every other value,
+  empty included, leaves them on: it stays permissive because the runner
+  validates the operator's value.
+- The runner reads the operator's value once at startup, through
+  `configureGateIsolation`'s injected `getenv`, with `gateiso.ParseTestOverlap`:
+  surrounding space is trimmed, unset or empty means the runner's default
+  (`gateiso.DefaultTestOverlap`, `0`: the sequential loop, unlike standalone
+  `scripts/test`), and only `0` or `1` is accepted. Any other
+  value fails startup (exit 2, `runner_failed reason=config`, naming the
+  variable). The runner pins the validated value into every gate on every path:
+  container, clone and clone-sandbox (`runBoundedGateArgvDisposed`, after the
+  caller's extras) and the working-tree gate (`runVerifyGate`). So neither an
+  ambient value nor a caller extra decides it. No allow-list is widened: an
+  ambient `FISHHAWK_TEST_*` key is still dropped on every path.
+- The host dispatcher carries it in `_HD_ENV_PASSTHROUGH` when non-empty
+  (§ "Host dispatcher", HD-e3c), and the runners it spawns inherit it.
+- **To opt in,** set `FISHHAWK_TEST_OVERLAP=1` in `.env` and reload the stack
+  (`scripts/dev reload`); to opt out again, remove the line or set `0` and
+  reload. The dispatcher's environment is fixed when it starts, so the value
+  takes effect at the next reload; each stage's runner reads it at its own
+  startup. A local developer sets it in the shell (`0` turns a direct run's
+  lanes off).
+- `--in-gate-image` forwards `-e FISHHAWK_TEST_OVERLAP=<0|1>` for parity only:
+  the inner `verify --no-tests` runs no test loop.
+- **Bootstrap window.** Until the change that adds the runner pin is merged
+  and the stack reloaded, a running runner pins nothing, its env filter drops
+  any ambient value, and `scripts/test`'s own default (on) decides: gates run
+  overlapped with no off switch, and narrow-lane failures are `unclassified`.
+  The operator's fallback for that window: a `signal: killed` or contention
+  red is treated as infra (rerun, no fix-up); if it recurs, the operator holds
+  and decides. After the reload the runner pins its default `0`, so gates run
+  sequentially until the operator opts in.
+
+**Process shape.**
+
+```
+scripts/test (parent bash; EXIT trap)
+├── wide:   ( cd backend && [/usr/bin/time → bash →] go test -p TEST_P ) → compile and test binaries
+└── narrow lane subshell (LANE_PID; trap - EXIT)
+    └── one module at a time: ( cd <abs module> && [/usr/bin/time → bash →] go test -p 1 ) → binaries
+```
+
+The lane writes each module's pid to `<lane dir>/current.pid` and waits on it
+in a tested context. The measurer (below) is the only interposed program, and
+go's direct parent is still bash, which records go's own status.
+
+**Stop sequence (`_stop_module_lane`).** The EXIT trap's first step. It acts
+only on a live lane (the normal path has already waited it), and every step is
+guarded, so it never fails the run:
+
+1. `kill -STOP` the lane, so it can neither start its next module nor fork.
+2. Enumerate its children while it is stopped: `pgrep -P <lane>`, plus their
+   descendants to depth 4. The descendant collection is best effort: those
+   processes are not stopped. `LANE_PGREP` is set only when a source-time
+   probe proves pgrep WORKS (it must return a known stopped child's pid); a
+   pgrep that is absent, fails or returns nothing selects the `current.pid`
+   arm. That arm signals the recorded pid only when it is numeric and > 1. It
+   is declared best effort: it misses a child forked after the last write,
+   and with a measurer it reaches only the time process.
+3. `kill -TERM` each collected pid, poll in 0.1 s steps for up to
+   `LANE_STOP_GRACE` (3 s), then `kill -KILL` the survivors. A pid counts as
+   exited when it is gone OR a zombie (`ps -o stat=` reports Z, or
+   `/proc/<pid>/stat` on Linux): a child that dies while its parent lane is
+   stopped stays a zombie, and `kill -0` still succeeds on it.
+4. `kill -KILL` the lane (a stopped process acts on no other signal) and
+   `wait` it.
+
+TERM and KILL, not INT: without job control, async commands ignore SIGINT
+and SIGQUIT. **Residual:** processes a child forks after step 2 (go's compile
+and test binaries) are bounded by `-timeout` and the container reap. The
+runner's own cancellation is a process-group SIGKILL, which runs no trap:
+buffered narrow output is then lost, but the group kill reaps the lane, the
+measurer and the go processes (`scripts/test` uses no `set -m`, so the lane
+stays in the group).
+
+**EXIT-trap order.**
+`PHASE_EXIT_RC=$?; _stop_module_lane; _lane_abort_replay; _release_verify_lock; _patchcov_cleanup; _covlog_cleanup; _lane_cleanup; <LEASE_ARMED-gated _reap_shared_container>; _phase_at_exit`.
+The lane is stopped before the lock release and the container reap. A loop
+aborted while the lane's output is still buffered replays it before the
+cleanups delete the files: `scripts/test: loop aborted — replaying the
+concurrent lane's buffered output`, then each narrow module's header and
+output and `scripts/test: <module> exit status: <rc|none> (aborted)`.
+`_lane_mktemp` arms the trap itself, as `_covlog_mktemp` and
+`_patchcov_mktemp` do, so a lease-less `scripts/test test` (no docker, or a
+stuck lease lock) still stops the lane, replays and cleans up. The lane
+subshell clears the trap, so it never runs the parent's.
+
+**Verdict channels.** A narrow module passes only when every channel agrees:
+
+- its `<k>.rc` file reads a numeric 0. Missing, empty or non-numeric prints
+  `scripts/test: <module> left no exit status (concurrent lane died) — counted as failed`;
+- its bit (k-1) is clear in the lane's exit status, a 7-bit mask the lane
+  keeps in its own memory. An `.rc` of 0 with the bit set prints
+  `scripts/test: <module> exit-status file reads 0 but the lane recorded a failure — counted as failed`.
+  A lane status >= 128 means the lane was killed: every narrow module fails,
+  with `scripts/test: concurrent lane ended with status <s> — counting its modules failed`;
+- with a measurer, both the measurer's exit and bash's inner status file are
+  0. A measurer that exits 0 without running its child leaves no inner status,
+  and the module fails.
+
+The wide module's status is its foreground exit (through the same two
+measurer channels). The `N of M modules failed:` summary is unchanged.
+
+**Flake absorption is OFF for the narrow modules (operator decision).** In
+overlapped mode (standalone `scripts/test`'s default; a verify gate's only when
+the operator opts in with `FISHHAWK_TEST_OVERLAP=1`), every failed narrow
+module gets an EMPTY log
+entry, so `_emit_absorb_attest` classifies it `unclassified`, and the runner's
+`decideFlakeAbsorb` refuses any class other than `tests`. Absorption (#4229)
+therefore never applies to the seven narrow modules, runner included: a
+genuinely flaky narrow-module failure stays red. This is an operator-accepted
+exception to #4229, decided by the C11 operator with the fleet coordinator,
+so that replayed text, which concurrently running test code can rewrite,
+never drives an absorb. A follow-up restores it with integrity-protected
+output. The wide module keeps its live tee'd log and its classes, and the
+sequential loop (`FISHHAWK_TEST_OVERLAP=0`, the runner's default for verify
+gates) keeps the full classifier for every module.
+
+**Residuals.** The lanes share the checkout, `TMPDIR` and `GOCACHE`:
+
+- **Wide to narrow.** Backend's test code, running concurrently, can rewrite a
+  narrow module's buffered `.out` / `.err` or nonce log before the replay
+  (misleads diagnostics only); its `PATCHCOV_DIR` coverage profile before the
+  patch gate reads it (can move the patch-coverage verdict for that module's
+  changed lines); the inner status file between its write and read (cannot
+  turn red green: the measurer's own exit must also be 0); and `current.pid`
+  (no privilege test code lacks).
+- **Narrow to wide (the reverse direction).** Narrow-lane test code now runs
+  while backend is still compiling and testing, so hostile narrow-module code
+  can tamper with backend's sources, build-cache entries or coverage profile
+  before backend reads them.
+
+The sequential loop already let a later module rewrite an earlier one's log
+and profile; the lanes widen that window and add the reverse direction. Full
+containment of the test loop is
+[ADR-063](https://github.com/kuhlman-labs/fishhawk/issues/2127).
+
+**Measurement lines** (stderr only, informational):
+
+- `scripts/test: lane-rss wide <KiB>` and `scripts/test: lane-rss narrow <KiB>`
+  (the max over the narrow modules), in overlapped mode only, and only where
+  `/usr/bin/time` exists: GNU `-f %M` (KiB) or BSD/macOS `-l` (bytes, divided
+  by 1024). The mode is detected once at source time by RUNNING it, never by a
+  PATH lookup; `FISHHAWK_TEST_LANE_TIME=off` disables it. A max RSS is the
+  LARGEST single descendant, not a sum (getrusage(2)), so `lane-rss wide`
+  understates `-p TEST_P` concurrent binaries. The gate image installs no
+  time binary.
+- `scripts/test: cgroup-memory-peak <KiB>`, with `FISHHAWK_GATE_CONTAINER=1`
+  only, in either mode: the first readable numeric value of cgroup v2
+  `memory.peak` or v1 `memory.max_usage_in_bytes`, the whole gate container's
+  peak, lint legs included. That is what #5808's per-container caps size. The
+  Postgres service is a separate container and is not in it, and neither line
+  counts `directory`'s own Postgres container on a host path.
+
+**Tests.** `scripts/test-patch-coverage` (L-b)–(L-k) and (h6-lanes): the
+overlap rendezvous, the `-p` and switch arms, per-position failures on both
+loops, the `_lane_collect` units, TAMPER, FORGE, the mask capacity and its
+live `go.work` guard, the lane-dir degrade and the static trap and stop
+order. `scripts/test-verify-scope` a2 and L5–L7 through `verify`.
+`scripts/test-container-lease` r1–r7, r-t1, r-t2, p1, p2, z1 and c1: the
+reap order, the stop lifecycle, abort replay, measurement and the no-docker
+trap. `scripts/test-in-gate-image` i6 (the `-e` forward), `scripts/test-dev`
+HD-e3c (the passthrough) and `scripts/test-verify-change` `verify_red`. The
+runner side is `runner/internal/gateiso` (`TestParseTestOverlap`,
+`TestWithTestOverlapEnv`, `TestContainerEnv_FishhawkTestKeysDenied`) and
+`runner/cmd/fishhawk-runner` (the pin and containment tests, and the
+cross-boundary `TestTestOverlap_OperatorEnvReachesScriptsTest`). The
+harnesses that run a test loop (test-patch-coverage, test-verify-scope,
+test-container-lease) unset or pin `FISHHAWK_TEST_OVERLAP`, `FISHHAWK_TEST_P`
+and `FISHHAWK_TEST_LANE_TIME`; test-in-gate-image pins the first two and
+test-verify-change scrubs all three.
+
 ### Flake-absorption attest ([#4229](https://github.com/kuhlman-labs/fishhawk/issues/4229))
 
 The runner's outside-only flake absorption (`runner/cmd/fishhawk-runner/README.md`)
@@ -610,9 +893,10 @@ one-line note, and no attest is printed. This runs on the
 `FISHHAWK_TEST_LIB_ONLY` source path too.
 
 **Nonce mode.** Only with a valid nonce, `cmd_test_with_patch_coverage`
-also tees each module's `go test` output (stderr folded; `pipefail`
-keeps go test's status) to a per-ordinal log under a `_covlog_mktemp`
-dir. It also records each instrumented module's EXPECTED profile path.
+also captures each module's `go test` output (stderr folded) to a
+per-ordinal log under a `_covlog_mktemp` dir: a sequential or wide-lane
+module through `tee` (`pipefail` keeps go test's status), a narrow-lane
+module by direct redirection. It also records each instrumented module's EXPECTED profile path.
 A failed mktemp degrades every failed module's class to `unclassified`
 and never stops the loop. Without a nonce the loop is unchanged.
 
@@ -637,7 +921,7 @@ reads the same file.
 | `failed_modules` | `<mod>:build` | the module's log carries go's `[build failed]` or `[setup failed]` marker |
 | | `<mod>:other` | no `FAIL<TAB>` package line at all: a module-level error (go.mod, toolchain) where no package ran |
 | | `<mod>:tests` | otherwise |
-| | `<mod>:unclassified` | no log (the nonce-mode log dir could not be created) |
+| | `<mod>:unclassified` | no log (the nonce-mode log dir could not be created), or a failed NARROW-lane module with the module lanes on (#5819): its log is never classified, so flake absorption is OFF for the narrow modules (§ "Module lanes (#5819)") |
 | | `undecodable` | any failed module name the encoding cannot carry |
 | `changed_dirs` | `<dir>,...` | the repo-relative dirs of the changed NON-TEST packages, from `_patch_cov_changed_modules`: "outside" is decided from the DIFF, not the plan scope |
 | | `undecodable` | the whole-module `./...` fallback (an undecodable changed path), a pattern that is not `.` or `./<dir>`, a dir the encoding cannot carry, or an empty set |
@@ -723,7 +1007,9 @@ gate subprocess env is a default-deny allow-list
 (`runner/cmd/fishhawk-runner/gateenv.go` admits only PATH/HOME/locale
 essentials plus the `GO*`/`CGO_*`/`LC_*` prefixes), so no `FISHHAWK_*`
 var reaches `scripts/test verify` in-loop and an agent cannot switch the
-gate off. The runner's own injected `FISHHAWK_VERIFY_ABSORB_NONCE`
+gate off. The runner's pins are operator values, not an agent's:
+`FISHHAWK_TEST_OVERLAP` (#5819) only selects the loop's shape (§ "Module
+lanes (#5819)"). The runner's own injected `FISHHAWK_VERIFY_ABSORB_NONCE`
 (#4229) cannot switch it off either: it only adds the attest line to a
 loop that has already failed (§ "Flake-absorption attest").
 
@@ -875,7 +1161,8 @@ failed:` plus one `  - <module>` line per failure, printed by the shared
 RAN, so a scoped loop's skipped modules are not counted. A passing run
 costs exactly what it did; a failing one now also runs the remaining
 modules. Only `coverage` CLASSIFIES each failure as BUILD vs TEST, plus
-the verify loop in nonce mode (§ "Flake-absorption attest", #4229). In
+the verify loop in nonce mode (§ "Flake-absorption attest", #4229; with the
+module lanes on, a failed narrow module renders `unclassified`). In
 the full verify a failed patch-coverage loop exits BEFORE
 `_verify_patch_coverage` gates anything: the verdict is already red and
 the summary is the last verdict line printed. Under `scripts/test verify`
@@ -885,7 +1172,10 @@ only the informational `scripts/test: phase total <N>s` line follows it
 fail-closed paths are unchanged (`NO_MODULES_MSG` on an unavailable or
 empty module list, the scoped loop's ran-nothing refusal, the #2124
 snapshot emit/digest ordering ahead of the loop), as is every
-`-timeout "$TEST_TIMEOUT"` / `-p "$TEST_P"` argument. Pinned by
+`-timeout "$TEST_TIMEOUT"` argument and every `-p "$TEST_P"` except the
+narrow lane's `-p 1` (§ "Module lanes (#5819)"). With the lanes on, the
+narrow modules finish in the background and are collected after the wide
+module, but M, the summary and its go.work order are unchanged. Pinned by
 `scripts/test-patch-coverage` (m1)-(m5) (the real `cmd_test` and
 `cmd_test_with_patch_coverage` under a `set -euo pipefail` subshell, both
 loop branches, plus all-green controls) and `scripts/test-verify-scope`
@@ -1795,7 +2085,10 @@ constrained daemon with `FISHHAWK_TEST_P=2`; `scripts/test single` is unbounded.
 Inside a CPU-bounded gate container (`FISHHAWK_GATE_CPUS`, #5663) the runner
 pins `FISHHAWK_TEST_P` and `GOMAXPROCS` from the bound, never above this default
 (`gateiso.DefaultTestParallelism` mirrors the 4, so change both together).
-Every loop also passes an explicit `-timeout "${FISHHAWK_TEST_TIMEOUT:-20m}"`
+With the module lanes on (#5819) the full loops run backend at that `-p`
+beside one `-p 1` lane of the other modules, so the peak is TEST_P + 1 test
+binaries, and `directory`'s tests start their own Postgres container on host
+paths, beside this one (§ "Module lanes (#5819)"). Every loop also passes an explicit `-timeout "${FISHHAWK_TEST_TIMEOUT:-20m}"`
 (see "One test loop, not two" above, #3475).
 
 `scripts/test` exports `TESTCONTAINERS_RYUK_DISABLED=true` so the named
@@ -2462,6 +2755,48 @@ What it runs:
     `FISHHAWK_ACCEPTANCE_REPLAY_*` settings and the `FISHHAWK_GATE_*` variables,
     including the container gate bounds `FISHHAWK_GATE_MEMORY` and
     `FISHHAWK_GATE_CPUS` (#5663, appended to the array; HD-e3b);
+  - `FISHHAWK_TEST_OVERLAP` (#5819, appended to the array; HD-e3c), the
+    module-lane switch: a non-secret `0`/`1` the runner validates at startup
+    and pins into every gate (§ "Module lanes (#5819)"). Like every name here
+    it takes effect at the next stack reload, and an empty value is not
+    carried (the runner then uses its default, `0`: the sequential loop);
+  - every `FISHHAWK_ACCEPTANCE_PROVISIONER_*` variable that is set (ADR-086
+    decision 4, #5804): any provisioner name with a `_CMD`, `_TEARDOWN_CMD`,
+    `_TIMEOUT_SECS` or `_READY_TIMEOUT_SECS` suffix, carried verbatim through
+    the same family glob as the two families below. #4659 removed the built-in
+    `auto_preview` default, so a declared `target: {provisioner: dev_preview}`
+    resolves only where the runner's environment registers it. When the
+    operator leaves a pair unset, `_host_dispatch_env` also defaults it, into
+    the dispatcher's words only (never an exported or global parameter, so no
+    other `scripts/dev` child sees it): the `dev_preview` pair
+    (`FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD=scripts/dev preview`,
+    `..._TEARDOWN_CMD=scripts/dev preview-down`) and the legacy
+    `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` / `_TEARDOWN_CMD` pair to the same two
+    commands. The rules: an operator value from the shell or `.env` wins per
+    variable (an empty value is unset, so it takes the default), and a teardown
+    default accompanies ONLY a defaulted provision command, so an operator
+    `_CMD` suppresses its pair's teardown default (the runner's "a provision
+    command never receives a default teardown": it then logs
+    `acceptance_preview_teardown_missing`), while an operator `_TEARDOWN_CMD`
+    beside an unset `_CMD` keeps the defaulted `_CMD`. The legacy default
+    exists so runs admitted before the `target` declaration (their pinned spec
+    has none) keep provisioning through `legacy_env` while they drain; a
+    declaration takes precedence for every new run. To neutralise it, declare
+    `target: {provisioner: none}` or a named provisioner on the acceptance
+    stage, or set the legacy pair explicitly in `.env`. Retire the default (the
+    two legacy names in `_HD_PROVISIONER_DEFAULTS`) once every run admitted
+    before the declaration has drained. Until then an undeclared acceptance
+    stage in another repository under `FISHHAWK_MCP_ALLOWED_ROOTS` runs
+    `scripts/dev preview` there, instead of refusing `preview_unconfigured`.
+    Neither family reaches the untrusted preview binary: `_preview_branch_env`
+    is an `env -i` exec (§15m(p)). These defaults reach only the host
+    dispatcher's environment: the interactive MCP session resolves a declared
+    provisioner from the `fishhawk-mcp` process environment, which
+    `scripts/dev` does not build. Under `fishhawk-mcp-shim` that environment
+    gets every `FISHHAWK_ACCEPTANCE_PROVISIONER_*` line `.env` sets, with no
+    default (#5885), so set the `dev_preview` pair in `.env` for the
+    interactive path (`backend/cmd/fishhawk-mcp-shim/README.md` § "Acceptance
+    provisioner registrations (#5885)");
   - every `FISHHAWK_AGENT_ENV_*` and `FISHHAWK_ACCEPTANCE_ENV_*` variable, the
     runner's own operator passthrough families.
 
@@ -2650,6 +2985,13 @@ The next `scripts/dev up` or reload also clears it.
   `_host_dispatch_cap_args` table: unset and empty pass nothing, valid values
   pass their flags, each invalid class is refused per variable with no partial
   args, and a refused value is printed quoted.
+  HD-e3e (library mode, #5804) compares the exact sorted `FISHHAWK_ACCEPTANCE_(PROVISIONER|PREVIEW)_*` words
+  `_host_dispatch_env` builds, after unsetting both families: the four defaults;
+  family names with no default passed through; an operator `dev_preview` pair
+  winning; an operator `_CMD` alone suppressing the teardown default; an
+  operator teardown alone keeping the defaulted `_CMD`; an operator legacy pair
+  winning; an empty value read as unset; and `FISHHAWK_TEST_OVERLAP` still
+  carried exactly once beside the family.
 - **Stub-backed rows.** A compiled Go stub is built into
   `<tmp>/bin/fishhawk-mcp`, so the real argv rule matches it (approval
   condition G2: a shebang script would not). The reload rows scan with real
@@ -2666,6 +3008,10 @@ The next `scripts/dev up` or reload also clears it.
     (#5530): HD-u1 is also the unset-passes-no-flag row, HD-c2 (set values
     become flags), HD-c3 (invalid refuses, the pause kept), HD-c4 (a value only
     in `.env`) and HD-e2 (`FISHHAWK_HOST_CAPACITY` passthrough).
+    HD-e4 (#5804) is the provisioner registrations crossing the scrubbed exec: the
+    `dev_preview` and legacy defaults and an operator
+    `FISHHAWK_ACCEPTANCE_PROVISIONER_*` variable appear, whole lines each, in
+    the stub's recorded environment.
   - Stop: HD-s1, HD-s2 and HD-s3 (no pid file, dead pid, and a reused pid
     never signalled), HD-s3b (`ps` fails: degraded, still stopped), HD-s3d (G5:
     no unconfirmed SIGKILL), HD-s4 (drain timeout in each context), HD-s4e and
@@ -4498,6 +4844,12 @@ one word); the http-issuer and scheme-less-issuer refusals (non-zero, empty
 `FISHHAWKD_ADDR=$paddr` retained, invocation ordered after `.env` and before
 the worktree add, `_die` on refusal). Every control was deleted → RED →
 restored (record in the PR notes for #2473).
+
+`scripts/test-dev` 15m(p) (#5804) pins that the acceptance provisioner
+registrations never reach that untrusted exec: with exported
+`FISHHAWK_ACCEPTANCE_PROVISIONER_*` and `FISHHAWK_ACCEPTANCE_PREVIEW_CMD`
+sentinels, a real `env` run under the same `env -i` prefix prints neither
+family nor their values.
 
 ## Docs-site voice gate (E12.1 / [#2261](https://github.com/kuhlman-labs/fishhawk/issues/2261))
 

@@ -34,7 +34,7 @@ Every object level is `additionalProperties: false`. `grant_use` is keyed by exa
 
 A grant the seat does not hold, or a granted verb the server refuses `watch_grant_not_held` or `watch_verb_unavailable` (a verb a later E116 item has not yet made live), is never retried. The watch follows that grant's `fallback`: a notice recommending the act to the affected operator, or an escalation to the captain. The playbook therefore stays correct as pending verbs go live; only the status columns in [`OPERATING_MODEL.md` § 11](../OPERATING_MODEL.md) change.
 
-The same rule covers the reads. While the seat's allow-lists do not list the watch status and events reads (#5845), the server refuses them `watch_route_forbidden` (stdio, the REST fence) or `watch_tool_forbidden` (`/mcp`). The watch does not retry or work around the refusal: it treats the state as unknown, tells the captain, and works from run ids it receives in crew messages, reading runs by id only.
+The same rule covers the reads. The seat reads its own repository's watch status and events (#5845). A read of another repository is refused `watch_repository_mismatch`, and a server without seat access refuses the reads `watch_route_forbidden` (stdio, the REST fence) or `watch_tool_forbidden` (`/mcp`). The watch does not retry or work around a refusal: it treats the state as unknown, tells the captain, and works from run ids it receives in crew messages, reading runs by id only. Account- and host-wide sections the server withholds from the seat are named in `unavailable[]` with reason `withheld`; the watch reads them as unknown, never healthy.
 
 ## Identity
 

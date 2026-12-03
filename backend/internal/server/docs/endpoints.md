@@ -806,6 +806,21 @@ It covers evidence assembly (`releaseevidence`) → notes render (`releasenotes`
 - Returns 503 when `AuditRepo` is nil (unconfigured), 400 on a bad `since` timestamp, 200 with `samples=0` when no data exists yet.
 - MCP surface: `fishhawk_runtime_calibration` tool in `backend/cmd/fishhawk-mcp/tools.go` — agents call this before writing a plan to self-correct `predicted_runtime_minutes`.
 
+## Operator merge window verbs (`merge_window_handlers.go`, ADR-156 / #5753)
+
+- `POST /v0/repos/{owner}/{name}/merge-windows` opens and
+  `POST /v0/repos/{owner}/{name}/merge-windows/{window_id}/release`
+  releases an operator merge window. Rungs before any write
+  (`mergeWindowAuthorize`): 401, 403 `run_token_forbidden`, 403
+  `insufficient_scope` (`write:runs`), the cookie member-write bound
+  (`enforceAccount(memberWrite, &run.Run{})`, the `watchMemberWrite`
+  pattern), 403 `repo_forbidden`; then 400 `validation_failed` and 503
+  `merge_queue_unconfigured` (`mergeWindowCapabilityOr503`). Neither route
+  is on the watch-seat allow-list. Open reads the named PR (installation via
+  `mergeWindowRepoInstallation`) before `OpenMergeWindow`, then tries to take
+  effect once. Tests: `merge_window_handlers_test.go`. Contract and residuals:
+  [merge-queue.md](merge-queue.md) § "Operator merge window".
+
 ## Watch status read (`GET /v0/repos/{owner}/{name}/watch-status`)
 
 ADR-151 D3, E116.3 / #5712 (partial delivery). Handler `watch_status.go`; pure
@@ -831,8 +846,8 @@ and recording `campaign_dependencies_refreshed`.
 
 **Authorization**, each refusal before any store read: anonymous `401
 authentication_required`; run-bound subject `403 run_token_forbidden`;
-host-dispatcher subject or first-officer seat `403
-watch_status_subject_forbidden` (defense in depth: the middleware route
+host-dispatcher subject or lookout seat (either anchor, `first_officer/`
+subjects) `403 watch_status_subject_forbidden` (defense in depth: the middleware route
 allow-list refuses the dispatcher first with `host_dispatcher_route_forbidden`;
 `writeError`'s ADR-089 D2 hook records the seat's refusal); `read:runs`, then
 `read:audit`, each `403 insufficient_scope` naming the scope; a non-UUID
@@ -849,6 +864,37 @@ the requested repository). A denied run is omitted exactly as an
 account-foreign run is; a visibility read error fails closed, omits the run
 and names `repository_visibility` `read_failed`
 (`TestWatchStatus_CrossRepoRunRepositoryVisibility`).
+
+**Watch seat (#5845, ADR-151 D1/D3).** A `watch/<repository>` token reaches
+this read through the REST fence's `repository_path` binding: another
+repository is refused 403 `watch_repository_mismatch` with one
+`watch_action_refused` row, before the handler. Behind the fence, `authorizeWatchRead` returns a
+`watchReadScope` whose filter (`watchReadRepoFilter`) admits exactly the
+seat's repository (`watchSeatRepoVisibility`, byte-exact), so a direct read of
+another repository is `403 repo_forbidden`, a watch subject with no seat on
+the request is refused the same way (deny-all), and a referenced run in
+another repository is omitted like any invisible run. Every run and campaign
+row needs an EXACT account match (`watchComposer.accountVisible`), so an
+untenanted row is not the seat's (as `fenceWatchRun` decides). Account- and
+host-wide state is withheld and named in `unavailable` with reason
+`withheld`: `host_dispatchers` (source `host_dispatchers`); an item's
+`awaiting.host_dispatcher` `daily_cap`, `spawns_today`, `last_heartbeat_at`
+and `budget_source` (source `awaiting_host_dispatcher_counts`,
+`watchWithholdAwaitingHostCounts`); and `limit`, `position` and
+`other_holders` of a host-scoped concurrency group (`host:*`,
+`local-implement:*`, `local-verify:*`) on `runs[].stages[].concurrency`,
+`concurrency_groups[]` and a queue entry's `verify_slot`, which read `0` or
+are omitted (source `concurrency_host_groups`,
+`watchWithholdHostGroupCounts`). Every `hostDispatcherObservation` field is
+classified: withheld are `last_heartbeat_at`, `budget_source`, `daily_cap` and
+`spawns_today`; kept are `state`, `host`, `refusal_code`, `refusal_detail`,
+`refusal_first_at`, `tick_failure_code` and `cap_resets_at`, with
+`stranded_stages` and `dispatcher_blocked_stages` (the seat's own stages):
+the reason its own work is blocked. A capped item's `next_step` may still
+name the withheld `daily_cap`. The seat keeps its own holders and its stage's
+queued or holding status. Operator, session, lookout and run-bound callers
+are unchanged. Pinned by `TestWatchStatus_WatchSeatConfinedToItsRepository`
+(the operator bearer on the same world is the fixture-validity control).
 
 **Section-to-source mapping.** Each section shows only what its source route
 would show the same caller.
@@ -940,7 +986,9 @@ phase could not be derived); `repository_visibility` (`read_failed`: a
 referenced run in another repository whose visibility could not be resolved,
 so it is omitted); `campaign_item_awaiting` (`not_derived`: a
 running item with a visible, non-terminal linked run whose awaiting block
-could not be built).
+could not be built); `host_dispatchers`, `awaiting_host_dispatcher_counts`
+and `concurrency_host_groups` (`withheld`, on a watch seat's read only, see
+"Watch seat" above). A withheld section reads as unknown, never healthy.
 A section derived from a named source is omitted, never rendered empty.
 
 **Untrusted text (ADR-151 D3 containment, #5716).** Every untrusted text
@@ -1026,12 +1074,27 @@ nothing: no append, reconcile or transition (`TestWatchEvents_WritesNothing`).
 **Authorization** is the watch status read's prologue, `authorizeWatchRead`,
 shared byte for byte, refusal by refusal: anonymous `401
 authentication_required`; run-bound subject `403 run_token_forbidden`;
-host-dispatcher subject or first-officer seat `403
+host-dispatcher subject or lookout seat (either anchor) `403
 watch_status_subject_forbidden`; `read:runs`, then `read:audit`, each `403
 insufficient_scope`; a non-UUID account `500`; repository visibility `403
 repo_forbidden` (`TestWatchEvents_AuthorizationMirrorsWatchStatus`). Then a
 nil campaign repository, run repository or `Config.AuditFeed` is `503
 watch_events_unconfigured` (`TestWatchEvents_UnconfiguredIs503`).
+
+**Watch seat (#5845).** The watch status read's seat confinement applies
+(`403 watch_repository_mismatch` at the fence, `403 repo_forbidden` behind
+it). The run (`runRowVisible`) and the campaign (`watchEventFor`'s
+campaign-account check) each event is bound to need an exact account match
+(`accountVisible`); the audit entry's own account keeps `watchRowVisible`,
+because every delivered event is already bound to a strictly matched run or
+campaign. A referenced run in another repository is omitted from the event's
+fields (`winner_run_id`, `prior_run_id`) and the snapshots.
+`snapshots.runners`, `snapshots.dispatchers` and `snapshots.host_thresholds`
+are omitted and named in `unavailable` with reason `withheld` (sources
+`host_dispatchers`, `host_admission_hold`, `host_threshold_crossings`);
+`host_thresholds` is a pointer that is set on every other read, so an
+operator body is unchanged. Pinned by
+`TestWatchEvents_WatchSeatConfinedToItsRepository`.
 
 **Cursor.** `w1.` + base64url(JSON `{x, s, r, f}`): the feed position (`x`
 the `xact_id` decimal, `s` the sequence), `r` the first 8 hex of

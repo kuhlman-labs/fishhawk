@@ -62,6 +62,9 @@ const (
 	CauseDepthChanged InvalidationCause = "depth_changed"
 	// CauseBranchMissing records that a candidate branch is missing or not at Cₖ (D4).
 	CauseBranchMissing InvalidationCause = "branch_missing"
+	// CauseOperatorWindow records that a candidate's build result committed
+	// while an operator merge window stood on its base (ADR-156 D3).
+	CauseOperatorWindow InvalidationCause = "operator_window"
 )
 
 // invalidationCauses is the closed set, in declaration order.
@@ -69,7 +72,7 @@ var invalidationCauses = []InvalidationCause{
 	CauseEntryJoined, CauseHeadChanged, CauseBaseChanged, CauseEntryMerged, CauseEntryEjected,
 	CauseEntryDropped, CauseEntryUnadmitted, CauseEntryYielded, CauseYieldCleared, CausePromoted,
 	CauseIntentWithdrawn, CauseMergeConflict, CauseBarrierChanged, CauseTrainStopped,
-	CauseBaseTreeChanged, CauseDepthChanged, CauseBranchMissing,
+	CauseBaseTreeChanged, CauseDepthChanged, CauseBranchMissing, CauseOperatorWindow,
 }
 
 // Valid reports whether c is one of the closed D4 causes.
@@ -79,7 +82,8 @@ func (c InvalidationCause) Valid() bool { return slices.Contains(invalidationCau
 // events ("each of these invalidates position k and every position behind
 // it", plus promotion of an entry holding a candidate), so reorderStep's rule
 // (b) invalidates the mutated entry's own live candidate and everything
-// behind it even when the order diff is empty. entry_unadmitted is
+// behind it even when the order diff is empty (operator_window, a late
+// candidate result under an ADR-156 window, is one too). entry_unadmitted is
 // deliberately NOT one (approval condition 7): returning a live entry to held
 // invalidates only what its order diff does. entry_joined, yield_cleared and
 // barrier_changed are order mutations only; the invalidate-all causes never
@@ -87,7 +91,8 @@ func (c InvalidationCause) Valid() bool { return slices.Contains(invalidationCau
 func (c InvalidationCause) invalidatesMutated() bool {
 	switch c {
 	case CauseHeadChanged, CauseBaseChanged, CauseEntryMerged, CauseEntryEjected, CauseEntryDropped,
-		CauseEntryYielded, CausePromoted, CauseIntentWithdrawn, CauseMergeConflict, CauseBranchMissing:
+		CauseEntryYielded, CausePromoted, CauseIntentWithdrawn, CauseMergeConflict, CauseBranchMissing,
+		CauseOperatorWindow:
 		return true
 	}
 	return false

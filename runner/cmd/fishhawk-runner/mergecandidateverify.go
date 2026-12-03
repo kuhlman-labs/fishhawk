@@ -120,6 +120,13 @@ const (
 	// 125/126/127 before the launch marker (#5408, ADR-102 A1), so the verify
 	// command never started.
 	mcReasonGateLaunchFailed = "verify_gate_launch_failed"
+	// mcReasonGateOOMKilled: container path, memory-bounded runner only —
+	// the container runtime attested that the kernel's OOM killer killed a
+	// process in the gate (or its Postgres service) container (gateOOMKilled,
+	// ADR-102 A2, #5807), so the gate reached no verdict. The shipped reason
+	// is this token, ": " and mergeCandidateOOMKilledDetail (naming
+	// FISHHAWK_GATE_MEMORY=<value>).
+	mcReasonGateOOMKilled = "verify_gate_oom_killed"
 	// Train pass refusals (ADR-150 D3, #5647): an incomplete train request,
 	// a diff base that could not be made present, and a diff base that is not
 	// a proper ancestor of the candidate tip. None runs the verify command.
@@ -316,8 +323,10 @@ func mergeCandidateVerify(ctx context.Context, cfg config, req mergeCandidateVer
 // pass's result. A gate that never reached a verdict about the TREE — infra
 // skip, isolation refusal, an unavailable host, a container launch failure
 // (the runtime exited 125/126/127 before the launch marker, #5408 / ADR-102
-// A1 — verify_gate_launch_failed), the runner's own deadline, an exit-75
-// temporary failure, or verify-lock contention — is not_executed,
+// A1 — verify_gate_launch_failed), a runtime-attested OOM kill of the
+// memory-bounded gate container (ADR-102 A2, #5807 — verify_gate_oom_killed),
+// the runner's own deadline, an exit-75 temporary failure, or verify-lock
+// contention — is not_executed,
 // NEVER failed: a failed result is head-bound and routes a fix-up, which would
 // hand the fix agent a tree that was never judged. The pass does not re-run a
 // temporary failure itself: a not_executed result leaves the head
@@ -327,8 +336,16 @@ func mergeCandidateVerify(ctx context.Context, cfg config, req mergeCandidateVer
 // (gateLockRefused, exit 73, #4022): the #3948 text classifier is deleted, so
 // refusal TEXT on any other exit is an ordinary verify_failed. The output
 // parameter is unused and kept for the call sites' shape.
+//
+// The OOM arm is FIRST (A2.2): an OOM-attested gate that exited 75 or 73 is
+// already gateOOMKilled (verifyExitDisposition remaps only gateExecuted), so
+// the precedence over the exit-code arms is structural; first placement keeps
+// it explicit. The disposition comes from the runtime's own inspect, never
+// from the output, so a tree cannot print its way to not_executed.
 func classifyMergeCandidateVerify(outcome string, disp gateDisposition, _ string) (string, string) {
 	switch {
+	case disp == gateOOMKilled:
+		return mergeCandidateNotExecuted, mcReasonGateOOMKilled + ": " + mergeCandidateOOMKilledDetail()
 	case disp == gateRefused:
 		return mergeCandidateNotExecuted, mcReasonGateRefused
 	case disp == gateUnavailable:

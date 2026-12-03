@@ -2919,6 +2919,23 @@ Notes:
   through the quarantine envelope. Listed here so a future
   reader grepping the audit categories doesn't mistake them for comment
   surfaces.
+- The captain-request kinds — `captain_request_raised`,
+  `captain_request_answered`, `captain_request_withdrawn`,
+  `captain_request_dismissed` and `captain_request_retired` (E119.1 / #5933,
+  ADR-159 D1 Storage) — are **internal, audit-only categories, not
+  issue-comment surfaces**. They are global-chain entries keyed by
+  `payload.repository`, written by `backend/internal/captainrequest`'s Desk via
+  `audit.AppendGlobalChainedTx`, and the derived `captain_requests` table
+  (0128) is rebuilt from them. Nothing in `issuecomment` posts them, they have
+  no Notifier method, and none is in `activityCategories`. Request text must
+  reach agents only through the `CAPTAIN REQUEST` envelope (#5936). They are
+  **not yet classified for run-bound reads**, an interim deviation from
+  ADR-106: once written, the generic `GET /v0/audit` feed would return their
+  payloads (question, detail, command, notes) to `read:audit` agent and
+  run-bound identities. No production writer exists yet. The first one
+  (#5934) must add the withhold (a `withholdScopeOverlapFromRunBound` entry)
+  or the ADR-106 classification, and the `CAPTAIN REQUEST` envelope (#5936),
+  before it ships.
 - The in-flight advisory pass kind — `upkeep_inflight_pass_completed` (E80.6 /
   #3763) — is an **internal, audit-only category, not an issue-comment
   surface**, like the other upkeep rows (`upkeep_report_recorded`,

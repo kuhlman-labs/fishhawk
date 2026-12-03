@@ -280,6 +280,16 @@ var mcpToolScopes = map[string]mcpToolScopeRule{
 	// check, so no runBoundSubjectOK.
 	"fishhawk_hold_dispatch": {anyOf: []string{"write:runs"}},
 
+	// fishhawk_all_stop (ADR-151 D5, E116.1 / #5710) dials THREE endpoints:
+	// action=status GETs /v0/all-stop (repository_all_stop_verbs.go
+	// handleGetAllStop: requireWriteScope("read:runs")) and engage / release
+	// POST /v0/all-stop/{engage,release} (allStopVerbGuard:
+	// requireWriteScope("write:runs")). Any-of across them; the inner REST
+	// call stays authoritative for the action invoked. Every handler refuses a
+	// run-bound subject 403 run_token_forbidden by prefix before its scope
+	// check, so no runBoundSubjectOK.
+	"fishhawk_all_stop": {anyOf: []string{"read:runs", "write:runs"}},
+
 	// escape.go handleRecordEscape (E94.3 / #4694, ADR-117 D3 + A1): the
 	// handler refuses ANY run-bound subject 403 run_token_forbidden before its
 	// requireWriteScope("write:runs"), so no runBoundSubjectOK.
@@ -447,8 +457,10 @@ var mcpToolScopes = map[string]mcpToolScopeRule{
 	// fishhawk_decide_crew_escalation POSTs
 	// /v0/crew-messages/{sequence}/escalation-decision
 	// (handleDecideCrewEscalation): a run-bound token is refused
-	// self_decision outright, every other identity needs write:stages — so
-	// write:messages is deliberately ABSENT here.
+	// self_decision and any other agent identity
+	// crew_escalation_requires_human, both before the scope check (#5927);
+	// every remaining (human) identity needs write:stages — so write:messages
+	// is deliberately ABSENT here.
 	"fishhawk_decide_crew_escalation": {anyOf: []string{"write:stages"}},
 	// fishhawk_convert_crew_finding (E77.7 / #3741) POSTs
 	// /v0/crew-messages/{sequence}/convert-to-concern

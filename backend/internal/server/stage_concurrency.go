@@ -223,8 +223,19 @@ func validHostLabel(h string) bool {
 //   - a merge-candidate verify pass: local-verify:<host> at its governing
 //     verify limit (the built-in DefaultVerifyLimit on the last rung), and
 //     nothing declared (below).
-//   - plan, acceptance, an agent review and every other agent stage type:
-//     nothing, so the set is the capacity group alone.
+//   - acceptance: host:<host>:preview-target when ADR-094 Amendment A8
+//     classifies the stage local (acceptanceHoldsPreviewTarget: not opted
+//     into a per-stage environment, and its served egress target list is
+//     empty or holds a host-local entry), so the set is {capacity,
+//     preview-target}; otherwise nothing, so the set is {capacity}. The
+//     default is keyed on the stage type, the served targets and the opt-in
+//     alone (A8 item 3), and no declaration removes it: a declared {group:
+//     preview-target, scope: host} deduplicates against it by key. No
+//     repository-exclusive acceptance default exists: ADR-115 D2's was
+//     withdrawn (ADR-115 Amendment A3.1), so a shared off-host environment
+//     declares its own group (A3.2).
+//   - plan, an agent review and every other agent stage type: nothing, so
+//     the set is the capacity group alone.
 //
 // Declaration forms, each ADDED to the default set (ADR-094 Q5 supersedes
 // ADR-087's replace rule, and A2 supersedes A1 decision 5):
@@ -237,6 +248,8 @@ func validHostLabel(h string) bool {
 // The spec stage is matched the same way resolveAgentTimeout matches it
 // (id == stage type, else type). An absent or unparseable spec declares
 // nothing, so the stage keeps its default set (a parse failure logs a WARN).
+// The A8 acceptance classification deliberately selects differently: it
+// reads the workflow's FIRST acceptance stage, the one execution serves.
 //
 // ADR-092 D3 (#4200): an implement stage carrying a LIVE merge-candidate
 // verify trigger is a verify-only pass (no agent), so it resolves to
@@ -259,6 +272,9 @@ func (s *Server) resolveStageConcurrency(ctx context.Context, runRow *run.Run, s
 	var set []concurrency.GroupRequest
 	if stage.Type == run.StageTypeImplement {
 		set = []concurrency.GroupRequest{{Key: concurrency.DefaultGroupKey(host), Limit: concurrency.DefaultLimit}}
+	}
+	if stage.Type == run.StageTypeAcceptance && s.acceptanceHoldsPreviewTarget(ctx, runRow) {
+		set = append(set, concurrency.GroupRequest{Key: concurrency.PreviewTargetGroupKey(host), Limit: hostScopedGroupLimit})
 	}
 	if decl, ok := s.declaredStageConcurrency(ctx, runRow, stage.Type); ok {
 		declared, err := declaredStageGroups(decl, runRow.Repo, host)

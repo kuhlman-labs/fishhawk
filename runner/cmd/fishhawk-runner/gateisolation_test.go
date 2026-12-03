@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -309,12 +310,13 @@ func TestRun_GateIsolationConfigErrorsExitUsage(t *testing.T) {
 		{"docker config without config.json", map[string]string{gateDockerConfigEnvVar: t.TempDir()}, exitUsage},
 		{"bad gate memory", map[string]string{gateMemoryEnvVar: "lots"}, exitUsage},
 		{"bad gate cpus", map[string]string{gateCPUsEnvVar: "abc"}, exitUsage},
+		{"bad test overlap", map[string]string{gateTestOverlapEnvVar: "yes"}, exitUsage},
 		{"valid", map[string]string{gateIsolationModeEnvVar: "clone"}, exitOK},
 		{"valid operator docker config", map[string]string{gateIsolationModeEnvVar: "clone", gateDockerConfigEnvVar: validDockerCfg}, exitOK},
 	}
 	for _, r := range rows {
 		t.Run(r.name, func(t *testing.T) {
-			for _, k := range []string{gateIsolationModeEnvVar, deploymentProfileEnvVar, gateImageEnvVar, gateServicesEnvVar, gatePostgresImageEnvVar, gateImageAllowlistEnvVar, gateBuildEnvVar, gateCacheEnvVar, gateDockerConfigEnvVar, gateMemoryEnvVar, gateCPUsEnvVar} {
+			for _, k := range []string{gateIsolationModeEnvVar, deploymentProfileEnvVar, gateImageEnvVar, gateServicesEnvVar, gatePostgresImageEnvVar, gateImageAllowlistEnvVar, gateBuildEnvVar, gateCacheEnvVar, gateDockerConfigEnvVar, gateMemoryEnvVar, gateCPUsEnvVar, gateTestOverlapEnvVar} {
 				t.Setenv(k, r.env[k])
 			}
 			var out strings.Builder
@@ -328,7 +330,7 @@ func TestRun_GateIsolationConfigErrorsExitUsage(t *testing.T) {
 				if !strings.Contains(out.String(), `"event":"runner_started"`) {
 					t.Errorf("the config check must run AFTER the startup line:\n%s", out.String())
 				}
-				for _, k := range []string{gateServicesEnvVar, gateImageAllowlistEnvVar, gateBuildEnvVar, gateCacheEnvVar, gateDockerConfigEnvVar, gateMemoryEnvVar, gateCPUsEnvVar} {
+				for _, k := range []string{gateServicesEnvVar, gateImageAllowlistEnvVar, gateBuildEnvVar, gateCacheEnvVar, gateDockerConfigEnvVar, gateMemoryEnvVar, gateCPUsEnvVar, gateTestOverlapEnvVar} {
 					if r.env[k] != "" && !strings.Contains(out.String(), k) {
 						t.Errorf("config error must name %s:\n%s", k, out.String())
 					}
@@ -1012,6 +1014,7 @@ func TestGateDisposition_String(t *testing.T) {
 		{gateTempFail, "temp_fail"},
 		{gateLockRefused, "lock_refused"},
 		{gateLaunchFailed, "launch_failed"},
+		{gateOOMKilled, "oom_killed"},
 		{gateDisposition(99), "gateDisposition(99)"},
 	} {
 		if got := tc.d.String(); got != tc.want {
@@ -1039,6 +1042,9 @@ func TestGateDisposition_NeverExecutedInfra(t *testing.T) {
 		// A container launch failure (#5408): the command never started, so
 		// reverify-resume's never-executed arm covers it.
 		{gateLaunchFailed, true},
+		// A runtime-attested OOM kill (#5807): the gate RAN, so it stays out
+		// of the never-executed arm and every consumer tests it explicitly.
+		{gateOOMKilled, false},
 	} {
 		if got := tc.d.neverExecutedInfra(); got != tc.want {
 			t.Errorf("%s.neverExecutedInfra() = %t, want %t", tc.d, got, tc.want)
@@ -1886,7 +1892,9 @@ func classifyGateArgv(argv []string) string {
 		return "cache_check"
 	case strings.HasSuffix(joined, "cat /etc/passwd"):
 		return "passwd"
-	case len(sub) > 1 && sub[0] == "run" && sub[1] == "--rm" && strings.HasSuffix(joined, " git rev-parse --is-inside-work-tree"):
+	case len(sub) > 1 && sub[0] == "run" && strings.HasSuffix(joined, " git rev-parse --is-inside-work-tree"):
+		// By suffix alone (#5807): a preflight that lost its --rm is still the
+		// preflight, so TestRunGateInContainer_OOMKilled can assert it kept it.
 		return "worktree_preflight"
 	case len(sub) > 1 && sub[0] == "volume" && sub[1] == "create":
 		return "volume_create"
@@ -1896,6 +1904,13 @@ func classifyGateArgv(argv []string) string {
 		return "service_run"
 	case len(sub) > 1 && sub[0] == "run" && sub[1] == "--rm":
 		return "gate_run"
+	case len(sub) > 3 && sub[0] == "run" && sub[1] == "--name" && sub[3] == "--label" && strings.Contains(joined, gateiso.GateContainerLabel):
+		// The retained (memory-bounded) gate run (#5807).
+		return "gate_run"
+	case len(sub) > 1 && sub[0] == "container" && sub[1] == "inspect" && strings.HasPrefix(argv[len(argv)-1], "fishhawk-gate-svc-"):
+		return "service_oom_inspect"
+	case len(sub) > 1 && sub[0] == "container" && sub[1] == "inspect":
+		return "oom_inspect"
 	case sub[0] == "logs":
 		return "logs"
 	case sub[0] == "exec" && strings.Contains(joined, "pg_isready"):
@@ -2863,6 +2878,132 @@ func TestRunGateInContainer_ResourceBounds(t *testing.T) {
 			t.Errorf("unbounded gate carries FISHHAWK_TEST_P=%q, want none (scripts/test's default applies)", v)
 		}
 	})
+}
+
+// TestConfigureGateIsolation_TestOverlap (#5819): FISHHAWK_TEST_OVERLAP is
+// startup config read through the INJECTED getenv. Unset, empty, "0" and "1"
+// are stored (unset and empty as the runner's default "0"); "yes" and "2" are refused
+// with an error naming the variable and the value, and nothing is
+// configured. In every arm the AMBIENT value is the opposite of the injected
+// one, so a read through os.Getenv stores the wrong value.
+func TestConfigureGateIsolation_TestOverlap(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		injected map[string]string
+		ambient  string
+		want     string // "" = refused
+	}{
+		{"unset", nil, "1", "0"},
+		{"empty", map[string]string{gateTestOverlapEnvVar: ""}, "1", "0"},
+		{"whitespace-only", map[string]string{gateTestOverlapEnvVar: "  "}, "1", "0"},
+		{"zero", map[string]string{gateTestOverlapEnvVar: "0"}, "1", "0"},
+		{"one", map[string]string{gateTestOverlapEnvVar: "1"}, "0", "1"},
+		{"spaced zero", map[string]string{gateTestOverlapEnvVar: " 0 "}, "1", "0"},
+		{"yes", map[string]string{gateTestOverlapEnvVar: "yes"}, "1", ""},
+		{"two", map[string]string{gateTestOverlapEnvVar: "2"}, "0", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(gateTestOverlapEnvVar, tc.ambient)
+			var log strings.Builder
+			st, err := configureGateIsolation(fakeEnv(tc.injected), gateiso.Probes{}, &log)
+			if tc.want == "" {
+				raw := tc.injected[gateTestOverlapEnvVar]
+				if err == nil {
+					t.Fatalf("configured %q (stored %q), want a refusal", raw, st.testOverlap)
+				}
+				for _, w := range []string{gateTestOverlapEnvVar, `"` + raw + `"`, "want 0 or 1"} {
+					if !strings.Contains(err.Error(), w) {
+						t.Errorf("error %q does not name %q", err, w)
+					}
+				}
+				if log.Len() != 0 {
+					t.Errorf("a config error must not emit gate_isolation_configured:\n%s", log.String())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if st.testOverlap != tc.want || st.testOverlapValue() != tc.want {
+				t.Errorf("stored %q (value %q), want %q (ambient %q must not decide it)", st.testOverlap, st.testOverlapValue(), tc.want, tc.ambient)
+			}
+			if !strings.Contains(log.String(), `"build":"allow","cache":"process"}`) {
+				t.Errorf("the configured line must stay byte-unchanged (cache last):\n%s", log.String())
+			}
+		})
+	}
+	t.Run("nil and empty state default to 0", func(t *testing.T) {
+		var nilState *gateIsolationState
+		if v := nilState.testOverlapValue(); v != "0" {
+			t.Errorf("nil state = %q, want \"0\" (the runner's sequential default)", v)
+		}
+		if v := (&gateIsolationState{}).testOverlapValue(); v != "0" {
+			t.Errorf("empty field = %q, want \"0\" (the runner's sequential default)", v)
+		}
+	})
+}
+
+// fishhawkTestKeys returns the sorted FISHHAWK_TEST_* keys a gate_run argv
+// passes with -e, duplicates included.
+func fishhawkTestKeys(argv []string) []string {
+	var keys []string
+	for i := 0; i+1 < len(argv); i++ {
+		if argv[i] == "-e" && strings.HasPrefix(argv[i+1], "FISHHAWK_TEST_") {
+			k, _, _ := strings.Cut(argv[i+1], "=")
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// TestRunGateInContainer_TestOverlapPin (#5819): on the container path the
+// gate_run argv's FISHHAWK_TEST_* keys are exactly the runner's pins — the
+// operator's FISHHAWK_TEST_OVERLAP, the service's FISHHAWK_TEST_PG_URL, and
+// FISHHAWK_TEST_P only when the gate is CPU-bounded. Ambient
+// FISHHAWK_TEST_FOO / P / OVERLAP never cross, and a caller extra naming the
+// switch never overrides the operator's value.
+func TestRunGateInContainer_TestOverlapPin(t *testing.T) {
+	pinGateHostCPUs(t, 8)
+	t.Setenv("FISHHAWK_TEST_FOO", "1")
+	t.Setenv("FISHHAWK_TEST_P", "9")
+	base := []string{gateTestOverlapEnvVar, "FISHHAWK_TEST_PG_URL"}
+	bounded := []string{gateTestOverlapEnvVar, "FISHHAWK_TEST_P", "FISHHAWK_TEST_PG_URL"}
+	for _, tc := range []struct {
+		name     string
+		operator map[string]string
+		ambient  string
+		extras   []string
+		want     string
+		keys     []string
+	}{
+		{"operator 0 beats a caller extra 1", map[string]string{gateTestOverlapEnvVar: "0"}, "1", []string{gateTestOverlapEnvVar + "=1"}, "0", base},
+		{"operator 1 beats a caller extra 0", map[string]string{gateTestOverlapEnvVar: "1"}, "0", []string{gateTestOverlapEnvVar + "=0"}, "1", base},
+		{"operator unset defaults to 0", nil, "1", nil, "0", base},
+		{"cpu-bounded adds the derived P", map[string]string{gateTestOverlapEnvVar: "0", gateCPUsEnvVar: "4"}, "1", nil, "0", bounded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(gateTestOverlapEnvVar, tc.ambient)
+			serviceContainerState(t, "/nonexistent/daemon.sock", io.Discard, tc.operator)
+			g := scriptGateExec(t, nil)
+			extras := append([]string(nil), tc.extras...)
+			out, code, disp := runBoundedGateArgvDisposed(context.Background(), []string{"sh", "-c", "true"}, t.TempDir(),
+				filepath.Join(t.TempDir(), "lc"), time.Minute, extras...)
+			if code != 0 || disp != gateExecuted || out != "gate ok" {
+				t.Fatalf("(out, code, disp) = (%q, %d, %s), want the gate's own verdict", out, code, disp)
+			}
+			if !reflect.DeepEqual(extras, tc.extras) {
+				t.Errorf("the caller's extras were mutated: %q, want %q", extras, tc.extras)
+			}
+			gate := g.argv["gate_run"]
+			if got := fishhawkTestKeys(gate); !reflect.DeepEqual(got, tc.keys) {
+				t.Errorf("gate_run FISHHAWK_TEST_* keys = %q, want exactly %q: %q", got, tc.keys, gate)
+			}
+			if v, _ := lastEnvValue(gate, gateTestOverlapEnvVar); v != tc.want {
+				t.Errorf("gate_run %s = %q, want the operator's %q (ambient %q, extras %q)", gateTestOverlapEnvVar, v, tc.want, tc.ambient, tc.extras)
+			}
+		})
+	}
 }
 
 // TestGateOutputTail_Bounds: runtime CLI output carried into a provisioning

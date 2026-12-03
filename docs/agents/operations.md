@@ -17,6 +17,20 @@ owns the rebuild/activation tables, guards, flags and their residuals.
 - Post-merge pulls ff-only, cleans merged work, optionally checks the issue,
   trims an oversized cache under guards and reloads last. Reload forces all
   binaries because the main diff after a merge is empty.
+- Reload freeze (ADR-151 D5, #5710). First, every MCP session and the host
+  dispatcher on the host must run a fishhawk-mcp that knows the stop: an older
+  one reads the marker's 200 `transitioned:false` as a dead-runner re-dispatch
+  and spawns. Then the route is: `fishhawk_all_stop` action engage on every
+  served repository; `reload --when-quiet`; then action release on each stop
+  with an acknowledgment. Per-run holds are not a co-equal route. A stop
+  refuses the marker, merges, specialist jobs and review re-runs; in-flight
+  work drains. Not bound: `fishhawk runner start` / `--fetch-prompt` (no
+  marker call, the gap every hold shares), the auto_merge stage (#5737),
+  non-local agent stages, webhook and GitLab first stages and CI retries.
+  After release the host dispatcher re-posts parked stages; `drive_run` and
+  slot waiters do not retry, so anything else is a manual re-dispatch.
+  Residual: any human credential, another account's included, may engage on
+  any repository name (#5742).
 - Rebuilt does not mean activated. Verify GitSHA and listener identity, not only
   health status. Runner invocations pick up the new binary per stage; MCP child
   swapping must be confirmed by a version-returning call. A shim binary update

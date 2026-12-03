@@ -1,0 +1,24 @@
+{
+  "kind": "decision",
+  "repository": "kuhlman-labs/fishhawk",
+  "question": "Which migration number does the captain-request table take?",
+  "options": [
+    { "label": "0128, after merge windows", "recommended": true },
+    { "label": "Renumber at rebase" },
+    { "label": "Hold until #5917 merges" }
+  ],
+  "detail": "0127 belongs to merge windows (#5917).\nThe contiguity invariant requires 1..N.",
+  "blocks": [
+    { "kind": "issue", "ref": "5933" },
+    { "kind": "run", "ref": "6c72abe4-beae-4196-bcb2-27b9caddee6f" },
+    { "kind": "request", "ref": "D6" }
+  ],
+  "retire_when": [
+    { "predicate": "run_merged", "ref": "6c72abe4-beae-4196-bcb2-27b9caddee6f" },
+    { "predicate": "request_closed", "ref": "D6" },
+    { "predicate": "expires_at", "at": "2026-12-10T12:00:00Z" }
+  ],
+  "topic": "migration-number",
+  "supersedes": "D5",
+  "seat_label": "coordinator"
+}

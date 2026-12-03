@@ -362,6 +362,12 @@ const (
 	// BindingRepositoryQuery means the `repository` query parameter must equal the
 	// seat's repository.
 	BindingRepositoryQuery Binding = "repository_query"
+	// BindingRepositoryPath means the {owner} and {name} path segments, joined
+	// by '/', must equal the seat's repository byte-exact (the D3 reads under
+	// /v0/repos/{owner}/{name}/..., #5845). A seat whose repository has three
+	// or more segments (a GitLab nested group) cannot match these two-segment
+	// routes.
+	BindingRepositoryPath Binding = "repository_path"
 	// BindingTransport means the route is a transport (POST /mcp); each tool call
 	// is fenced by the tool table and its REST dial-back by this table.
 	BindingTransport Binding = "transport"
@@ -397,6 +403,11 @@ var routes = []Route{
 	{Method: "GET", Pattern: "/v0/runs/{run_id}/stages", Status: StatusLive, Binding: BindingRunPath},
 	{Method: "GET", Pattern: "/v0/runs/{run_id}/audit", Status: StatusLive, Binding: BindingRunPath},
 	{Method: "GET", Pattern: "/v0/watch-seats", Status: StatusLive, Binding: BindingRepositoryQuery},
+	// The watch's own D3 reads (#5845), bound to the path's owner/name. The
+	// handler confines a watch subject to the seat's repository as well
+	// (authorizeWatchRead), so the body carries only that repository's rows.
+	{Method: "GET", Pattern: "/v0/repos/{owner}/{name}/watch-status", Status: StatusLive, Binding: BindingRepositoryPath},
+	{Method: "GET", Pattern: "/v0/repos/{owner}/{name}/watch-events", Status: StatusLive, Binding: BindingRepositoryPath},
 	{Method: "POST", Pattern: "/mcp", Status: StatusLive, Binding: BindingTransport},
 	// The crew-message lane (E116.4 / #5713, ADR-151 D2/D7). The send and the
 	// read-one are bound by their handlers (payload); the list is bound here to
@@ -495,15 +506,26 @@ type Tool struct {
 // tools is the closed set of /mcp tools a watch subject may call. A tool is
 // live only if every REST route it dials is a live route entry:
 // fishhawk_list_audit dials GET /v0/runs/{run_id}/audit and nothing else
-// (mcpserver registerListAudit); fishhawk_hold_dispatch dials POST
-// /v0/runs/{run_id}/dispatch-hold and nothing else (#5714).
-// fishhawk_get_run_status is NOT listed: it
+// (mcpserver registerListAudit); fishhawk_get_watch_status dials GET
+// /v0/repos/{owner}/{name}/watch-status; fishhawk_await_watch_events dials GET
+// /v0/repos/{owner}/{name}/watch-events; fishhawk_send_crew_message dials POST
+// /v0/crew-messages; fishhawk_read_crew_messages dials GET
+// /v0/crew-messages?repository= and GET /v0/crew-messages/{sequence} (#5845);
+// fishhawk_hold_dispatch dials POST /v0/runs/{run_id}/dispatch-hold and
+// nothing else (#5714).
+// A read_crew_messages listing by run_id, issue_ref or decision_record_id
+// dials GET /v0/crew-messages without the seat's ?repository=, so the fence
+// refuses it watch_repository_mismatch. fishhawk_get_run_status is NOT listed: it
 // also reads the cross-chain audit and other routes outside the list.
 // fishhawk_request_specialist_job is NOT listed, and stays off even when
 // verification_jobs flips live: it spawns a runner on the daemon host, as for
 // the first-officer seat.
 var tools = []Tool{
 	{Name: "fishhawk_list_audit", Status: StatusLive},
+	{Name: "fishhawk_get_watch_status", Status: StatusLive},
+	{Name: "fishhawk_await_watch_events", Status: StatusLive},
+	{Name: "fishhawk_send_crew_message", Status: StatusLive},
+	{Name: "fishhawk_read_crew_messages", Status: StatusLive},
 	{Name: "fishhawk_hold_dispatch", Grant: GrantHoldDispatch, Status: StatusLive},
 	{Name: "fishhawk_promote_queued_stage", Grant: GrantPromotion, Status: StatusPending},
 	{Name: "fishhawk_promote_merge_queue_entry", Grant: GrantPromotion, Status: StatusPending},

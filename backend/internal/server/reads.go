@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/allstop"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/issuecomment"
@@ -300,6 +301,36 @@ func acceptanceProvisionerFromSpec(runRow *run.Run) string {
 		return ss.Target.Provisioner
 	}
 	return ""
+}
+
+// acceptanceStageEnvironmentFromSpec resolves ADR-115's per-stage environment
+// opt-in (#4019) from the run's pinned workflow spec: the first
+// acceptance-type stage of the run's workflow, matched exactly as
+// acceptanceProvisionerFromSpec does, and its Target.StageEnvironment. It
+// returns false for a nil run, an absent or unparseable spec, an unknown
+// workflow id, a workflow without an acceptance stage, an acceptance stage
+// that declares no target, and a target that has not opted in. Pure: no audit
+// or store read; shared by both prompt handlers and the /prompt capability
+// refusal.
+func acceptanceStageEnvironmentFromSpec(runRow *run.Run) bool {
+	if runRow == nil || runRow.WorkflowSpec == nil {
+		return false
+	}
+	parsed, err := spec.ParseBytes(runRow.WorkflowSpec)
+	if err != nil {
+		return false
+	}
+	wf, ok := parsed.Workflows[runRow.WorkflowID]
+	if !ok {
+		return false
+	}
+	for _, ss := range wf.Stages {
+		if ss.Type != spec.StageTypeAcceptance {
+			continue
+		}
+		return ss.Target != nil && ss.Target.StageEnvironment
+	}
+	return false
 }
 
 // stageAcceptanceProvisioner is the stage read's acceptance_provisioner
@@ -821,6 +852,9 @@ func (s *Server) handleListGlobalAudit(w http.ResponseWriter, r *http.Request) {
 	// ADR-106): withheld from a run-bound subject only, category-named read
 	// included.
 	entries = withholdDispatchHoldDetailFromRunBound(entries, IdentityFrom(r.Context()).Subject)
+	// Repository all stop rows (E116.1 / #5710, V4): withheld from an
+	// anonymous caller, category-named read included.
+	entries = withholdAllStopFromAnonymous(entries, IdentityFrom(r.Context()))
 
 	page, nextCursor := pageOffset(entries, offset, limit)
 
@@ -942,6 +976,29 @@ func withholdDelegationShadow(entries []*audit.Entry, requestedCategory string) 
 // caller therefore never sees the row and its persist hold releases at the
 // window as unknown, which fails toward caution.
 //
+// `repository_all_stop_engaged` and `repository_all_stop_released` entries
+// (E116.1 / #5710, ADR-151 D5) are withheld because they carry operator prose
+// (the stop's reason, the release acknowledgment) and the engager's and
+// releaser's subjects; no run-bound reader needs them (the run-status block
+// renders stop ids only for that subject). This entry is INTERIM under
+// ADR-106 (it MUST migrate into the per-category registry flag with
+// escape_recorded, owned by E89 #4537) and is guarded by
+// TestListGlobalAudit_RunBoundWithholdsAllStopRows. Anonymous callers are
+// withheld the same two categories by withholdAllStopFromAnonymous.
+//
+// The four `merge_window_*` entries (merge_window_opened,
+// merge_window_in_effect, merge_window_wait_overdue, merge_window_closed;
+// #5753, ADR-156) are withheld because each run-less global-chain row names
+// the operator who opened (or released) a merge window and the run-less pull
+// request it names, and the global feed is the only read that reaches them,
+// where a run-bound bearer has a nil repository filter. This entry is INTERIM
+// under ADR-106 (it MUST migrate into the per-category registry flag with
+// escape_recorded, owned by E89 #4537; X8d) and is guarded by
+// TestMergeWindowAudit_WithheldFromRunBound. A rollback of #5753 KEEPS these
+// four entries and their audit/categories.go registrations: rows written
+// while it was live name operators and pull requests and outlive the revert.
+// A revert that drops them must re-add them by hand.
+//
 // A watch seat identity (`watch/<repository>`, E116.2 / #5711) is withheld
 // the same set: the seat is repository-bound and these rows name other runs.
 // The three watch_* categories are withheld because they name the seat's
@@ -958,7 +1015,32 @@ func withholdScopeOverlapFromRunBound(entries []*audit.Entry, subject string) []
 		if e != nil && (e.Category == planScopeOverlapCategory || e.Category == CategoryMergeOverlapOverridden || e.Category == CategoryEscapeRecorded ||
 			e.Category == CategoryScopeAmendmentRefused || e.Category == CategoryRunBudgetOverrideBound || e.Category == CategoryMergeQueueOverlapRefused ||
 			e.Category == CategoryAcceptanceScenariosNotPushed ||
-			e.Category == "watch_action_refused" || e.Category == "watch_seat_attached" || e.Category == "watch_seat_retired") {
+			e.Category == CategoryMergeWindowOpened || e.Category == CategoryMergeWindowInEffect ||
+			e.Category == CategoryMergeWindowWaitOverdue || e.Category == CategoryMergeWindowClosed ||
+			e.Category == "watch_action_refused" || e.Category == "watch_seat_attached" || e.Category == "watch_seat_retired" ||
+			e.Category == allstop.CategoryEngaged || e.Category == allstop.CategoryReleased) {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// withholdAllStopFromAnonymous drops `repository_all_stop_engaged` and
+// `repository_all_stop_released` entries for an anonymous caller (operator
+// ruling V4 on #5710: stop prose renders only for a caller who is neither
+// anonymous nor run-bound; the run-bound half is
+// withholdScopeOverlapFromRunBound). Like that filter it is access control by
+// subject, so naming the category does not bypass it, and it returns a NEW
+// slice. INTERIM under ADR-106 with the run-bound entry (E89 #4537); guarded
+// by TestListGlobalAudit_AnonymousWithholdsAllStopRows.
+func withholdAllStopFromAnonymous(entries []*audit.Entry, id Identity) []*audit.Entry {
+	if !id.IsAnonymous() {
+		return entries
+	}
+	out := make([]*audit.Entry, 0, len(entries))
+	for _, e := range entries {
+		if e != nil && (e.Category == allstop.CategoryEngaged || e.Category == allstop.CategoryReleased) {
 			continue
 		}
 		out = append(out, e)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -489,7 +490,10 @@ func (s *Server) handleSendCrewMessage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		role = crewmessage.RoleCaptain
-		actor = crewmessage.Actor{Kind: audit.ActorUser, Subject: id.Subject}
+		// The operator branch records the actor kind derived from the
+		// subject (#5927): an operator-agent identity sends as captain but is
+		// attributed as an agent, never as a human.
+		actor = crewmessage.Actor{Kind: actorKindForSubject(id.Subject), Subject: id.Subject}
 	}
 
 	body, ok := s.readCrewBody(w, r)
@@ -1089,11 +1093,119 @@ func (s *Server) RespondToCrewMessage(ctx context.Context, p RespondParams) (rep
 	return reply, answered, nil
 }
 
+// errCodeCrewEscalationRequiresHuman is the 403 code the crew-escalation
+// ruling verb serves an agent identity (#5927). Ruling on a crew escalation is
+// the captain's decision (ADR-081 rule 2; the E77.6 / #3740 round bound makes
+// a rejection binding plan text), so an agent identity must not rule on a
+// captain-reserved escalation, and the ruling is not delegable.
+const errCodeCrewEscalationRequiresHuman = "crew_escalation_requires_human"
+
+// CategoryCrewEscalationDecisionRefused is the global-chain audit category
+// written once per refusal the crew-escalation ruling verb serves an agent
+// identity (#5927, ADR-081 rule 2, E77.6 / #3740): the agent-identity arm
+// and the run-bound arm alike, so every refused ruling attempt leaves a record
+// while nothing reaches the message chain.
+const CategoryCrewEscalationDecisionRefused = "crew_escalation_decision_refused"
+
+// refusedActorRunToken is the refused_actor value on a
+// crew_escalation_decision_refused row whose caller was a run-bound agent
+// token (#5927, ADR-081 rule 2, E77.6 / #3740). Every other agent identity
+// records refusedActorAgentToken (concern_human_only.go).
+const refusedActorRunToken = "run_token"
+
+// crewEscalationDecisionVerb is the fixed verb label a
+// crew_escalation_decision_refused row carries in place of the request path:
+// the path embeds the caller-controlled sequence segment, and the refusal row
+// stores no raw caller-controlled request value.
+const crewEscalationDecisionVerb = "crew_escalation_decision"
+
+// refuseAgentCrewEscalationDecision is the crew-escalation ruling verb's
+// agent-identity guard (#5927, ADR-081 rule 2). It runs before the scope
+// check, the sequence parse, the body read and any mailbox read, so a refused
+// caller learns nothing about the target message:
+//
+//   - a run-bound agent token is refused self_decision (its code and message
+//     predate this guard and are unchanged);
+//   - every other agent identity (isAgentSubject: operator-agent,
+//     first-officer seat, host-dispatcher, watch seat) is refused
+//     crew_escalation_requires_human — rulings are not delegable;
+//   - a human identity falls through (false).
+//
+// Each refusal appends one crew_escalation_decision_refused row to the
+// caller account's global chain. Over the HTTP MCP route an agent reaches
+// this guard only while holding the verb's scope: one lacking it is refused
+// insufficient_scope by the route's scope check first, and the watch-seat and
+// host-dispatcher route fences refuse those identities before any handler.
+func (s *Server) refuseAgentCrewEscalationDecision(w http.ResponseWriter, r *http.Request, id Identity) bool {
+	var refusedActor, code string
+	_, runBound := runBoundTokenRunID(id)
+	switch {
+	case runBound:
+		refusedActor, code = refusedActorRunToken, "self_decision"
+		s.writeError(w, r, http.StatusForbidden, code,
+			"a run-bound agent token cannot decide a crew escalation; the captain decides", nil)
+	case isAgentSubject(id.Subject):
+		refusedActor, code = refusedActorAgentToken, errCodeCrewEscalationRequiresHuman
+		s.writeError(w, r, http.StatusForbidden, code,
+			"ruling on a crew escalation is the captain's decision (ADR-081 rule 2): an agent identity cannot rule on it and rulings are not delegable; a human operator must decide it",
+			map[string]any{"subject": id.Subject, "refused_actor": refusedActor})
+	default:
+		return false
+	}
+	s.appendCrewEscalationDecisionRefused(r, id, refusedActor, code)
+	return true
+}
+
+// appendCrewEscalationDecisionRefused records one
+// crew_escalation_decision_refused row on the caller account's global chain
+// (#5927). Best-effort, like appendWatchRefusal: a nil AuditRepo records
+// nothing and a failed append is logged at WARN, never changing the response.
+// The actor kind is agent because every refused subject is an agent identity;
+// actorKindForSubject is not used because it classifies a run-bound subject
+// as user.
+//
+// Payload hygiene: the row stores no raw caller-controlled request value. It
+// carries a fixed verb label instead of the request path (the path embeds the
+// sequence segment), and sent_sequence only when that segment parses as a
+// positive integer — the parsed integer, never the raw string. The row is
+// written before any mailbox read, so it reveals nothing about the target.
+func (s *Server) appendCrewEscalationDecisionRefused(r *http.Request, id Identity, refusedActor, code string) {
+	if s.cfg.AuditRepo == nil {
+		return
+	}
+	body := map[string]any{
+		"refused_actor": refusedActor,
+		"code":          code,
+		"method":        r.Method,
+		"verb":          crewEscalationDecisionVerb,
+	}
+	rawSeq := r.PathValue("sequence")
+	if seq, err := strconv.ParseInt(rawSeq, 10, 64); err == nil && seq > 0 {
+		body["sent_sequence"] = seq
+	}
+	payload, _ := json.Marshal(body)
+	ctx := context.WithoutCancel(r.Context())
+	actor := audit.ActorAgent
+	subject := id.Subject
+	if _, err := s.cfg.AuditRepo.AppendGlobalChained(ctx, audit.GlobalChainAppendParams{
+		Timestamp: time.Now().UTC(), Category: CategoryCrewEscalationDecisionRefused,
+		ActorKind: &actor, ActorSubject: &subject, Payload: payload,
+		AccountID: identityAccountID(ctx),
+	}); err != nil {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "crew escalation decision refusal: audit append failed",
+			slog.String("refused_actor", refusedActor), slog.String("code", code), slog.String("error", err.Error()))
+	}
+}
+
 // handleDecideCrewEscalation implements POST
 // /v0/crew-messages/{sequence}/escalation-decision: the captain's answer to an
-// escalation. A run-bound token is refused self_decision and an identity
-// without write:stages insufficient_scope, exactly as the other decision
-// endpoints do; the message must be an escalation in the caller's account.
+// escalation. The refusal ladder: refuseAgentCrewEscalationDecision refuses a
+// run-bound token self_decision and every other agent identity
+// crew_escalation_requires_human (each with one
+// crew_escalation_decision_refused row) BEFORE the scope check; then an
+// identity without write:stages is refused insufficient_scope; the message
+// must be an escalation in the caller's account. The ruling records the actor
+// kind derived from the subject (actorKindForSubject), never a hard-coded one.
 func (s *Server) handleDecideCrewEscalation(w http.ResponseWriter, r *http.Request) {
 	if !s.crewConfigured(w, r) {
 		return
@@ -1102,9 +1214,7 @@ func (s *Server) handleDecideCrewEscalation(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
-	if _, runBound := runBoundTokenRunID(id); runBound {
-		s.writeError(w, r, http.StatusForbidden, "self_decision",
-			"a run-bound agent token cannot decide a crew escalation; the captain decides", nil)
+	if s.refuseAgentCrewEscalationDecision(w, r, id) {
 		return
 	}
 	if !s.requireWriteScope(w, r, "write:stages") {
@@ -1155,7 +1265,7 @@ func (s *Server) handleDecideCrewEscalation(w http.ResponseWriter, r *http.Reque
 		SentSequence: seq,
 		Disposition:  disposition,
 		Reason:       req.Reason,
-		Actor:        crewmessage.Actor{Kind: audit.ActorUser, Subject: id.Subject},
+		Actor:        crewmessage.Actor{Kind: actorKindForSubject(id.Subject), Subject: id.Subject},
 	})
 	var projErr *crewmessage.ProjectionError
 	if errors.As(err, &projErr) && disposed != nil {

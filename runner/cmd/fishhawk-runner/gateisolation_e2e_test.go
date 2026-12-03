@@ -31,7 +31,7 @@ import (
 //
 // These cross gateiso → the runner wiring (runBoundedGateArgv,
 // runVerifyCommittedTree, runVerifyFixLoop) → a REAL container runtime and
-// the pinned image. Every docker-gated fixture (a)–(g), (k)–(m), (o)–(s) skips with
+// the pinned image. Every docker-gated fixture (a)–(g), (k)–(m), (o)–(t) skips with
 // the detected reason when no safe runtime or the image is unavailable, and
 // increments dockerFixturesRan at its END so main_test.go's TestMain
 // sentinel (approval condition 3) turns an all-skipped run on a docker host
@@ -1915,10 +1915,18 @@ func TestGateContainer_ResourceBoundsApplied(t *testing.T) {
 		})
 		prevExec := execBoundedHostArgvFn
 		execBoundedHostArgvFn = func(ctx context.Context, argv []string, dir string, env []string, timeout time.Duration) (string, int, bool) {
-			if len(argv) < 7 || argv[3] != "run" || argv[4] != "--rm" || argv[5] != "--name" {
+			// The gate run: `run --rm --name <n>` unbounded, or the retained
+			// `run --name <n> --label org.fishhawk.gate-container=1` a
+			// memory-bounded runner renders (#5807).
+			name := ""
+			switch {
+			case len(argv) > 6 && argv[3] == "run" && argv[4] == "--rm" && argv[5] == "--name":
+				name = argv[6]
+			case len(argv) > 7 && argv[3] == "run" && argv[4] == "--name" && argv[6] == "--label" && argv[7] == gateiso.GateContainerLabel:
+				name = argv[5]
+			default:
 				return prevExec(ctx, argv, dir, env, timeout)
 			}
-			name := argv[6]
 			done := make(chan struct{})
 			type polled struct {
 				in  boundsInspect
@@ -1995,4 +2003,167 @@ func TestGateContainer_ResourceBoundsApplied(t *testing.T) {
 		}
 	})
 	dockerFixturesRan++
+}
+
+// (t) TestGateContainer_OOMKilledClassified (ADR-102 A2, #5807): the
+// cross-boundary proof that a REAL runtime's State.OOMKilled reaches the
+// runner's disposition. Under FISHHAWK_GATE_MEMORY=64m the gate shell
+// captures 536870912 bytes in a shell variable — so the shell itself must
+// hold them — and the kernel OOM-kills it: the exec is gateOOMKilled, its
+// output ends with the trailer naming FISHHAWK_GATE_MEMORY=64m, the runtime's
+// own inspect answered `true`, and the retained container is gone afterwards.
+// Control (A2.3, approval C2): a NON-init child shell SIGKILLs itself (PID 1
+// would drop the signal), the gate exits 137, the runtime answers `false`
+// and the exec stays gateExecuted — so the OOM arm discriminates on the
+// runtime attestation, not on exit 137.
+//
+// The oom arm runs ONCE and branches on oomArmDecision (#5969). Only the
+// ADR-102 A2.5 detection residual — executed, exit 137, exactly one raw
+// inspect answer `false` — skips, naming A2.5 and the observed answers; a
+// runtime that does not attest the kill is an accepted gap, not a runner
+// regression. Every other non-attested shape fails. A persistent skip means
+// the live attestation proof is not exercised on that host; the hermetic
+// TestRunGateInContainer_OOMKilled, TestParseOOMKilled and
+// TestOOMKilledInspectArgv, plus plain_sigkill_control, are then the
+// binding proof.
+func TestGateContainer_OOMKilledClassified(t *testing.T) {
+	rt, image := requireGateImage(t)
+	type armResult struct {
+		out, name string
+		code      int
+		disp      gateDisposition
+		inspect   []string // the runner's OOMKilled inspect answers, in order
+		log       string
+	}
+	runArm := func(t *testing.T, cmd string) armResult {
+		t.Helper()
+		var logBuf strings.Builder
+		st, err := configureGateIsolation(fakeEnv(map[string]string{
+			gateIsolationModeEnvVar: "container", gateImageEnvVar: image, gateCacheEnvVar: "off",
+			gateMemoryEnvVar: "64m"}), gateiso.DefaultProbes(), &logBuf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.detect = func(context.Context, gateiso.Probes) gateiso.Runtime { return rt }
+		installGateState(t, st)
+		var res armResult
+		prevAux := execGateAuxArgvFn
+		execGateAuxArgvFn = func(ctx context.Context, argv []string, dir string, env []string, timeout time.Duration) (string, int, bool) {
+			out, code, timedOut := prevAux(ctx, argv, dir, env, timeout)
+			if len(argv) > 4 && argv[3] == "container" && argv[4] == "inspect" {
+				res.inspect = append(res.inspect, strings.TrimSpace(out))
+			}
+			return out, code, timedOut
+		}
+		t.Cleanup(func() { execGateAuxArgvFn = prevAux })
+		calls := recordHostExec(t)
+		res.out, res.code, res.disp = runBoundedGateCommandDisposed(context.Background(), cmd, t.TempDir(), filepath.Join(t.TempDir(), "lc"), scaledD(3*time.Minute))
+		run := containerRunArgv(t, *calls)
+		if len(run) < 8 || run[4] != "--name" || run[6] != "--label" || run[7] != gateiso.GateContainerLabel {
+			t.Fatalf("bounded gate run is not the retained, labelled shape: %q", run)
+		}
+		res.name = run[5]
+		t.Cleanup(func() { _, _ = runtimeHostCmd(t, rt, "rm", "-f", res.name) }) // belt and braces
+		res.log = logBuf.String()
+		if left, err := runtimeHostCmd(t, rt, "ps", "-aq", "--filter", "name="+res.name); err != nil || strings.TrimSpace(left) != "" {
+			t.Errorf("retained gate container %s still listed after the exec (err %v): %q", res.name, err, left)
+		}
+		return res
+	}
+	t.Run("oom", func(t *testing.T) {
+		// ONE backslash reaches the shell (approval C3): tr turns NULs into
+		// bytes $(...) keeps, so the shell must hold all 536870912 of them.
+		res := runArm(t, `x=$(head -c 536870912 /dev/zero | tr '\0' a); echo ${#x}`)
+		switch oomArmDecision(res.disp, res.code, res.inspect) {
+		case "attested": // the assertions below
+		case "residual_skip":
+			t.Skipf("ADR-102 A2.5 detection residual: the gate exited %d under FISHHAWK_GATE_MEMORY=64m but the runtime's own inspect answered %q (State.OOMKilled not attested), so the exec stays executed; the live attestation proof is not exercised on this run — the hermetic TestRunGateInContainer_OOMKilled, TestParseOOMKilled and TestOOMKilledInspectArgv, plus plain_sigkill_control, are the binding proof", res.code, res.inspect)
+		default:
+			t.Fatalf("disp = %s (exit %d, inspect %q), want oom_killed:\n%s\nlog:\n%s", res.disp, res.code, res.inspect, res.out, res.log)
+		}
+		if len(res.inspect) == 0 || res.inspect[0] != "true" {
+			t.Errorf("runtime inspect answers = %q, want the gate container attested true", res.inspect)
+		}
+		if res.code <= 0 {
+			t.Errorf("exit = %d, want a non-zero runtime exit", res.code)
+		}
+		if want := gateOOMKilledTrailer("64m", []string{"gate container " + res.name}); !strings.HasSuffix(res.out, want) {
+			t.Errorf("output does not end with the trailer %q:\n%s", want, res.out)
+		}
+	})
+	t.Run("plain_sigkill_control", func(t *testing.T) {
+		// A CHILD shell kills itself; the trailing commands keep the outer
+		// shell (PID 1) from exec'ing it, so the kill is not dropped.
+		res := runArm(t, `sh -c 'kill -KILL $$'; rc=$?; echo child-exit=$rc; exit $rc`)
+		if res.disp != gateExecuted || res.code != 137 {
+			t.Fatalf("(code, disp) = (%d, %s), want (137, executed):\n%s\nlog:\n%s", res.code, res.disp, res.out, res.log)
+		}
+		if len(res.inspect) != 1 || res.inspect[0] != "false" {
+			t.Errorf("runtime inspect answers = %q, want exactly one false (a plain SIGKILL is not an OOM kill)", res.inspect)
+		}
+		if strings.Contains(res.out, "OOM-killed") || !strings.Contains(res.out, "child-exit=137") {
+			t.Errorf("output = %q, want the child's 137 and no OOM trailer", res.out)
+		}
+	})
+	dockerFixturesRan++
+}
+
+// oomAttestationResidual reports whether one run of fixture (t)'s oom arm
+// shows EXACTLY the ADR-102 A2.5 detection residual (#5969): the kernel
+// killed the gate (exit 137) but the runtime's own State.OOMKilled read,
+// captured raw by the test's aux wrapper before the runner parses it,
+// answered `false` — which A2.3/A2.5 leave classified as executed. Every
+// other shape is NOT the residual and must fail the fixture: an attestation
+// the runner dropped while the raw answer was `true`, no read, a failed or
+// unparsable read, a second read, or a different exit or disposition.
+func oomAttestationResidual(disp gateDisposition, code int, inspect []string) bool {
+	return disp == gateExecuted && code == 137 && len(inspect) == 1 && inspect[0] == "false"
+}
+
+// oomArmDecision is fixture (t)'s oom-arm decision for one run: "attested"
+// (gateOOMKilled; the arm's assertions run), "residual_skip" (exactly the
+// A2.5 residual) or "fail" (any other shape).
+func oomArmDecision(disp gateDisposition, code int, inspect []string) string {
+	switch {
+	case disp == gateOOMKilled:
+		return "attested"
+	case oomAttestationResidual(disp, code, inspect):
+		return "residual_skip"
+	default:
+		return "fail"
+	}
+}
+
+// TestGateContainer_OOMAttestationResidual pins the oom arm's residual
+// predicate and decision hermetically (#5969): no runtime, so it runs under
+// -short and in the committed-tree verify. One row per named shape.
+func TestGateContainer_OOMAttestationResidual(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		disp     gateDisposition
+		code     int
+		inspect  []string
+		residual bool
+		decision string
+	}{
+		{"a_attested", gateOOMKilled, 137, []string{"true"}, false, "attested"},
+		{"b_a2_5_residual", gateExecuted, 137, []string{"false"}, true, "residual_skip"},
+		{"c_runner_dropped_true", gateExecuted, 137, []string{"true"}, false, "fail"},
+		{"d_no_read", gateExecuted, 137, nil, false, "fail"},
+		{"e_failed_read", gateExecuted, 137, []string{"Error: No such container: x"}, false, "fail"},
+		{"f_second_read", gateExecuted, 137, []string{"false", "false"}, false, "fail"},
+		{"g_exit_1", gateExecuted, 1, []string{"false"}, false, "fail"},
+		{"g_exit_0", gateExecuted, 0, nil, false, "fail"},
+		{"h_timed_out", gateTimedOut, 137, []string{"false"}, false, "fail"},
+		{"h_unavailable", gateUnavailable, 137, []string{"false"}, false, "fail"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := oomAttestationResidual(tc.disp, tc.code, tc.inspect); got != tc.residual {
+				t.Errorf("oomAttestationResidual(%s, %d, %q) = %t, want %t", tc.disp, tc.code, tc.inspect, got, tc.residual)
+			}
+			if got := oomArmDecision(tc.disp, tc.code, tc.inspect); got != tc.decision {
+				t.Errorf("oomArmDecision(%s, %d, %q) = %q, want %q", tc.disp, tc.code, tc.inspect, got, tc.decision)
+			}
+		})
+	}
 }

@@ -51,7 +51,13 @@ import (
  *               candidate. Anchoring to the dispatch checkout (not the
  *               runner-inherited fishhawk-mcp cwd) is what makes a RELATIVE
  *               hook command resolve the operator's .env-carrying checkout
- *               from a worktree-launched session (#1746).
+ *               from a worktree-launched session (#1746). A stage whose
+ *               target opts into the per-stage environment
+ *               (target.stage_environment, ADR-115 / #4019) also passes
+ *               FISHHAWK_STAGE_PORT_BASE / FISHHAWK_STAGE_NAMESPACE /
+ *               FISHHAWK_STAGE_ID (gcfg.stageEnv) to provision AND teardown,
+ *               appended last so they win over any ambient value; with no
+ *               opt-in stageEnv is nil and the hook env is unchanged.
  *   readiness — polls probeTargetIdentity until the target serves the
  *               expected head SHA or the ready budget expires.
  *   gate      — verified proceeds; stale/unreachable (and a provision
@@ -387,6 +393,12 @@ type previewGateConfig struct {
 	// legacyIgnored names the set legacy FISHHAWK_ACCEPTANCE_PREVIEW_*
 	// command variables a declaration shadows (names only, never values).
 	legacyIgnored []string
+	// stageEnv is the per-stage environment lease's FISHHAWK_STAGE_*
+	// KEY=VALUE entries (ADR-115 / #4019), passed to the provision and
+	// teardown hooks. nil for a stage that has not opted in, which keeps the
+	// hook env byte-identical. Set by the acceptance call site, never from
+	// the runner env.
+	stageEnv []string
 }
 
 // previewGateConfigFromEnv reads the legacy FISHHAWK_ACCEPTANCE_PREVIEW_*
@@ -500,7 +512,10 @@ var errPreviewCommandTimedOut = errors.New("timed out")
 
 // runPreviewCommand executes an operator hook via `sh -c` in dir (the
 // operator's dispatch working_dir) with a CREDENTIAL-STRIPPED env plus
-// FISHHAWK_PREVIEW_SHA / FISHHAWK_PREVIEW_TARGET_HOST. When dir is "" the
+// FISHHAWK_PREVIEW_SHA / FISHHAWK_PREVIEW_TARGET_HOST, then extraEnv (the
+// per-stage environment's FISHHAWK_STAGE_* entries, nil when the stage has not
+// opted in). extraEnv is appended LAST, so os/exec's last-wins rule gives the
+// runner-supplied values precedence over any same-named entry. When dir is "" the
 // hook runs in the runner process cwd (an empty cmd.Dir is os/exec's
 // process-cwd default), preserving the pre-#1746 behavior. On a non-zero
 // exit or timeout it returns an error carrying the exit state and an
@@ -526,7 +541,7 @@ var errPreviewCommandTimedOut = errors.New("timed out")
 // returns exec.ErrWaitDelay (a failure) after previewCommandWaitDelay instead
 // of blocking until the holder exits. The worst case is timeout +
 // previewCommandWaitDelay.
-func runPreviewCommand(ctx context.Context, command, expectedSHA, host, dir string, timeout time.Duration) error {
+func runPreviewCommand(ctx context.Context, command, expectedSHA, host, dir string, timeout time.Duration, extraEnv []string) error {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, "sh", "-c", command)
@@ -535,6 +550,7 @@ func runPreviewCommand(ctx context.Context, command, expectedSHA, host, dir stri
 		"FISHHAWK_PREVIEW_SHA="+expectedSHA,
 		"FISHHAWK_PREVIEW_TARGET_HOST="+host,
 	)
+	cmd.Env = append(cmd.Env, extraEnv...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process != nil {
@@ -677,7 +693,7 @@ func acceptanceTargetGate(ctx context.Context, gcfg previewGateConfig, targetHos
 	}
 
 	if gcfg.provisionCmd != "" {
-		if err := runPreviewCommand(ctx, gcfg.provisionCmd, expectedSHA, host, gcfg.hookDir, gcfg.provisionTimeout); err != nil {
+		if err := runPreviewCommand(ctx, gcfg.provisionCmd, expectedSHA, host, gcfg.hookDir, gcfg.provisionTimeout, gcfg.stageEnv); err != nil {
 			return teardown, acceptanceReasonProvisionFailed,
 				fmt.Sprintf("preview provision command failed: %v", err)
 		}
@@ -722,7 +738,7 @@ func runTeardown(ctx context.Context, gcfg previewGateConfig, expectedSHA, host,
 	// WithTimeout), so a hung teardown cannot stall runner exit
 	// indefinitely. Do NOT collapse this back to ctx: the teardown must
 	// outlive the cancellation that triggered it.
-	err := runPreviewCommand(context.WithoutCancel(ctx), gcfg.teardownCmd, expectedSHA, host, gcfg.hookDir, gcfg.provisionTimeout)
+	err := runPreviewCommand(context.WithoutCancel(ctx), gcfg.teardownCmd, expectedSHA, host, gcfg.hookDir, gcfg.provisionTimeout, gcfg.stageEnv)
 	if err == nil {
 		return previewReleaseOK
 	}

@@ -935,6 +935,155 @@ func TestMergeCandidateVerify_ContainerLaunchMarker(t *testing.T) {
 	})
 }
 
+// mcvOOMGateText is what a memory-bounded gate printed before the kernel's
+// OOM killer struck: no failure-signal line, so the shipped evidence is the
+// tail alone and only the runtime's attestation can make the pass
+// not_executed. The shared golden
+// testdata/wire/merge_candidate_oom_killed_report.json carries it followed by
+// the runner's gateOOMKilledTrailer.
+const mcvOOMGateText = "ok  \tgithub.com/acme/widgets/internal/a\t0.512s\n=== RUN   TestBigAllocation\n"
+
+// mcvBoundedState is the mode=container state of a memory-bounded runner
+// (FISHHAWK_GATE_MEMORY=512m): only it retains, inspects and can report
+// gateOOMKilled.
+func mcvBoundedState(t *testing.T) *gateIsolationState {
+	t.Helper()
+	return containerStateEnv(t, "img:1", "/nonexistent/daemon.sock", io.Discard, map[string]string{gateMemoryEnvVar: "512m"})
+}
+
+// TestClassifyMergeCandidateVerify pins the gateOOMKilled arm (ADR-102 A2,
+// #5807) of classifyMergeCandidateVerify: an OOM-attested gate is
+// not_executed with the verify_gate_oom_killed token naming the runner's
+// FISHHAWK_GATE_MEMORY bound — never failed / verify_failed, which would be
+// head-bound and route a D6 fix-up — whatever the outcome string or the
+// output. The control row is the same failed outcome and FAIL-bearing output
+// on an EXECUTED gate: verify_failed.
+func TestClassifyMergeCandidateVerify(t *testing.T) {
+	installGateState(t, mcvBoundedState(t))
+	const failText = "--- FAIL: TestBig (0.10s)\nFAIL\n"
+	for _, tc := range []struct {
+		name       string
+		outcome    string
+		disp       gateDisposition
+		out        string
+		wantResult string
+		wantReason string
+	}{
+		{"oom_killed_failed", "failed", gateOOMKilled, failText, mergeCandidateNotExecuted, mcReasonGateOOMKilled + ": "},
+		{"oom_killed_no_output", "failed", gateOOMKilled, "", mergeCandidateNotExecuted, mcReasonGateOOMKilled + ": "},
+		// An executed red with the same text is an ordinary verify_failed:
+		// classification reads the disposition, never the output.
+		{"executed_control", "failed", gateExecuted, failText, mergeCandidateFailed, "verify_failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, reason := classifyMergeCandidateVerify(tc.outcome, tc.disp, tc.out)
+			if result != tc.wantResult || !strings.HasPrefix(reason, tc.wantReason) {
+				t.Fatalf("result/reason = %q/%q, want %s/%s...", result, reason, tc.wantResult, tc.wantReason)
+			}
+			if tc.disp == gateOOMKilled && !strings.Contains(reason, "FISHHAWK_GATE_MEMORY=512m") {
+				t.Errorf("reason %q does not name the runner's bound FISHHAWK_GATE_MEMORY=512m", reason)
+			}
+		})
+	}
+}
+
+// TestMergeCandidateVerify_OOMKilled_ReportGolden is the RUNNER half of the
+// #5807 merge-candidate pair: it drives the REAL pass through
+// runVerifyCommittedTree and runGateInContainer on a memory-bounded container
+// runtime (both runtime seams scripted; the scripted `container inspect`
+// decides the attestation) and pins that an OOM-attested exit 1, 75 or 73
+// ships not_executed / verify_gate_oom_killed (A2.2: the attestation wins
+// over the 75 / 73 exit-code arms), while the same exit 1 with inspect
+// `false` is an ordinary failed / verify_failed. The exit-1 arm is asserted
+// equal to the shared golden testdata/wire/merge_candidate_oom_killed_report.json,
+// whose wire bytes TestShipPullRequest_MergeCandidateLaunchGoldensMatchWire
+// (runner/internal/upload) pins and the backend posts through the real
+// /pull-request handler.
+func TestMergeCandidateVerify_OOMKilled_ReportGolden(t *testing.T) {
+	dispatch, tipA, _, _ := mcvRepo(t)
+	for _, tc := range []struct {
+		name       string
+		code       int
+		gateOOM    string
+		wantResult string
+		wantReason string
+		golden     string
+	}{
+		{"exit_1_attested", 1, "true", mergeCandidateNotExecuted, mcReasonGateOOMKilled + ": ", "merge_candidate_oom_killed_report.json"},
+		{"exit_75_attested", verifyExitTempFail, "true", mergeCandidateNotExecuted, mcReasonGateOOMKilled + ": ", ""},
+		{"exit_73_attested", verifyExitLockRefused, "true", mergeCandidateNotExecuted, mcReasonGateOOMKilled + ": ", ""},
+		// The control: the same exit and output, the runtime answering
+		// `false` (A2.3), is the tree's own red.
+		{"exit_1_not_attested", 1, "", mergeCandidateFailed, "verify_failed", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := mcvBoundedState(t)
+			g := scriptOOMGate(t, oomGate{text: mcvOOMGateText, code: tc.code, marker: true, gateOOM: tc.gateOOM})
+			code, ship := runMCVWithState(t, mcvCfg(dispatch, mcvVerifyCmd),
+				mergeCandidateVerifyRequest{Branch: "a", ExpectedHeadSHA: tipA, Cause: "base_advance"}, st)
+			if code != exitOK {
+				t.Errorf("exit = %d, want exitOK", code)
+			}
+			if ship.MergeCandidateResult != tc.wantResult || !strings.HasPrefix(ship.MergeCandidateReason, tc.wantReason) {
+				t.Fatalf("result/reason = %q/%q, want %s/%s...", ship.MergeCandidateResult, ship.MergeCandidateReason, tc.wantResult, tc.wantReason)
+			}
+			if g.counts["oom_inspect"] != 1 {
+				t.Errorf("oom_inspect calls = %d, want 1: %q", g.counts["oom_inspect"], g.order)
+			}
+			if tc.gateOOM == "true" {
+				if !strings.Contains(ship.MergeCandidateReason, "FISHHAWK_GATE_MEMORY=512m") {
+					t.Errorf("reason %q does not name FISHHAWK_GATE_MEMORY=512m", ship.MergeCandidateReason)
+				}
+				if !strings.Contains(ship.MergeCandidateOutputTail, "gate container OOM-killed, no verdict") {
+					t.Errorf("the shipped tail lacks the runner's OOM trailer: %q", ship.MergeCandidateOutputTail)
+				}
+			}
+			if strings.Contains(ship.MergeCandidateOutputTail, "fishhawk-gate-launched:") {
+				t.Errorf("the launch marker leaked into the shipped tail: %q", ship.MergeCandidateOutputTail)
+			}
+			if tc.golden == "" {
+				return
+			}
+			// The gate container's --name is minted per exec, so the trailer's
+			// name is normalized to the golden's fixed one; nothing else is.
+			name := gateRunName(g.argv["gate_run"])
+			if name == "" || !strings.Contains(ship.MergeCandidateOutputTail, name) {
+				t.Fatalf("the trailer does not name the gate container %q: %q", name, ship.MergeCandidateOutputTail)
+			}
+			tail := strings.ReplaceAll(ship.MergeCandidateOutputTail, name, mcvOOMGoldenGateName)
+			want := mcvWireGolden(t, tc.golden)
+			str := func(k string) string { v, _ := want[k].(string); return v }
+			if str("merge_candidate_result") != ship.MergeCandidateResult ||
+				str("merge_candidate_reason") != ship.MergeCandidateReason ||
+				str("merge_candidate_output_tail") != tail ||
+				str("merge_candidate_failures") != ship.MergeCandidateFailures {
+				t.Errorf("shipped fields drifted from %s:\n result=%q reason=%q\n tail=%q\n failures=%q",
+					tc.golden, ship.MergeCandidateResult, ship.MergeCandidateReason, tail, ship.MergeCandidateFailures)
+			}
+			if str("outcome") != upload.OutcomeMergeCandidateVerified {
+				t.Errorf("golden outcome = %q, want %s", str("outcome"), upload.OutcomeMergeCandidateVerified)
+			}
+			for key, shipped := range map[string]bool{
+				"head_sha":                        ship.HeadSHA != "",
+				"branch":                          ship.Branch != "",
+				"merge_candidate_result":          ship.MergeCandidateResult != "",
+				"merge_candidate_reason":          ship.MergeCandidateReason != "",
+				"merge_candidate_output_tail":     ship.MergeCandidateOutputTail != "",
+				"merge_candidate_failures":        ship.MergeCandidateFailures != "",
+				"merge_candidate_failure_summary": ship.MergeCandidateFailureSummary != nil,
+			} {
+				if _, inGolden := want[key]; inGolden != shipped {
+					t.Errorf("golden %s has %s = %t, but the runner shipped it = %t", tc.golden, key, inGolden, shipped)
+				}
+			}
+		})
+	}
+}
+
+// mcvOOMGoldenGateName is the fixed gate-container name the OOM golden's
+// trailer carries in place of the per-exec minted one.
+const mcvOOMGoldenGateName = "fishhawk-gate-000000000000"
+
 // TestMergeCandidateVerify_StaleGateImageRealScript is the RUNNER end of the
 // #5453 cross-boundary chain (scripts -> runner gate -> upload wire ->
 // backend handler). It drives the REAL merge-candidate pass on the container

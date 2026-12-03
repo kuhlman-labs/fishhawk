@@ -1,0 +1,176 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fishhawk.dev/spec/captain-request-v1.schema.json",
+  "title": "Fishhawk captain request raise body (captain-request-v1)",
+  "description": "The raiser-supplied body of an ADR-159 captain request: a decision or an action addressed to a repository's captain. Server-derived fields (id, raised_by, raised_at, state, the answer) are not members, and a body naming id is refused captain_request_id_not_settable. The schema declares no authority vocabulary: an answer authorizes nothing (ADR-159 D3). Bounds are the shipped defaults (backend/internal/captainrequest README, Defaults). The text rules (control, line-break, backtick, format and reserved-glyph characters), the detail line bound, the seat_label reserved words and the exactly-one-recommended rule are enforced ONLY by the Go validator, backend/internal/captainrequest.ParseRaise; a check-jsonschema pass is not a valid raise.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["kind", "repository"],
+  "properties": {
+    "kind": {
+      "type": "string",
+      "enum": ["decision", "action"],
+      "description": "decision: the captain chooses among options. action: the captain does something outside Fishhawk."
+    },
+    "repository": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 255,
+      "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$",
+      "description": "The repository whose captain is asked (owner/name), crew-message-v1's anchor.repository grammar."
+    },
+    "question": {
+      "$ref": "#/$defs/line",
+      "maxLength": 500,
+      "description": "Decision only, required: one line."
+    },
+    "step": {
+      "$ref": "#/$defs/line",
+      "maxLength": 500,
+      "description": "Action only, required: one line."
+    },
+    "options": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 6,
+      "items": { "$ref": "#/$defs/option" },
+      "description": "Decision only, required. The server keys the options A, B, ... in order; exactly one is recommended."
+    },
+    "command": {
+      "$ref": "#/$defs/line",
+      "maxLength": 500,
+      "description": "Action only, optional: one line, displayed verbatim and never executed by Fishhawk."
+    },
+    "detail": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4000,
+      "description": "Optional plain text, shown only when a request is expanded. Line feeds are allowed (at most 60 lines); every other text rule applies."
+    },
+    "blocks": {
+      "type": "array",
+      "maxItems": 16,
+      "items": { "$ref": "#/$defs/block" },
+      "description": "Typed references to the work this request blocks. A block never changes a request's state."
+    },
+    "retire_when": {
+      "type": "array",
+      "maxItems": 8,
+      "items": { "$ref": "#/$defs/retire-predicate" },
+      "description": "Retirement predicates from ADR-159 D4's closed set. The request retires when any one holds."
+    },
+    "topic": {
+      "$ref": "#/$defs/line",
+      "maxLength": 64,
+      "description": "Optional short raiser key, used for collapse."
+    },
+    "supersedes": {
+      "$ref": "#/$defs/request-id",
+      "description": "Optional: the ID of an open request raised by the same subject, retired superseded by this one."
+    },
+    "seat_label": {
+      "$ref": "#/$defs/line",
+      "maxLength": 40,
+      "description": "Optional self-declared name for the raising session. Displayed as self-declared; confers nothing."
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "kind": { "const": "decision" } }, "required": ["kind"] },
+      "then": {
+        "required": ["question", "options"],
+        "not": { "anyOf": [ { "required": ["step"] }, { "required": ["command"] } ] }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "action" } }, "required": ["kind"] },
+      "then": {
+        "required": ["step"],
+        "not": { "anyOf": [ { "required": ["question"] }, { "required": ["options"] } ] }
+      }
+    }
+  ],
+  "$defs": {
+    "line": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^\\n\\r`]*$",
+      "description": "A single line. The Go validator also refuses control, format and reserved-glyph characters."
+    },
+    "request-id": {
+      "type": "string",
+      "pattern": "^[DdAa][1-9][0-9]{0,17}$",
+      "description": "A request ID: D<n> or A<n>, the letter case-insensitive."
+    },
+    "uuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "number": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]{0,17}$",
+      "description": "A positive decimal issue or pull-request number, as a string."
+    },
+    "option": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["label"],
+      "properties": {
+        "label": { "$ref": "#/$defs/line", "maxLength": 200 },
+        "recommended": { "type": "boolean" }
+      }
+    },
+    "block": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "ref"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["run", "campaign", "request", "issue", "pull_request"] },
+        "ref": { "type": "string", "minLength": 1 }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "enum": ["run", "campaign"] } } },
+          "then": { "properties": { "ref": { "$ref": "#/$defs/uuid" } } }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "request" } } },
+          "then": { "properties": { "ref": { "$ref": "#/$defs/request-id" } } }
+        },
+        {
+          "if": { "properties": { "kind": { "enum": ["issue", "pull_request"] } } },
+          "then": { "properties": { "ref": { "$ref": "#/$defs/number" } } }
+        }
+      ]
+    },
+    "retire-predicate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["predicate"],
+      "properties": {
+        "predicate": {
+          "type": "string",
+          "enum": ["run_merged", "run_terminal", "campaign_terminal", "request_closed", "expires_at"]
+        },
+        "ref": { "type": "string", "minLength": 1 },
+        "at": { "type": "string", "format": "date-time" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "predicate": { "const": "expires_at" } } },
+          "then": { "required": ["at"], "not": { "required": ["ref"] } },
+          "else": { "required": ["ref"], "not": { "required": ["at"] } }
+        },
+        {
+          "if": { "properties": { "predicate": { "enum": ["run_merged", "run_terminal", "campaign_terminal"] } } },
+          "then": { "properties": { "ref": { "$ref": "#/$defs/uuid" } } }
+        },
+        {
+          "if": { "properties": { "predicate": { "const": "request_closed" } } },
+          "then": { "properties": { "ref": { "$ref": "#/$defs/request-id" } } }
+        }
+      ]
+    }
+  }
+}

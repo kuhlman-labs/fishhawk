@@ -1024,6 +1024,12 @@ func assertNoVerdictFailedC(t *testing.T, repo *policyRunRepo, au *auditFake, di
 		!strings.Contains(reason, "runner-declared disposition "+disposition+":") {
 		t.Errorf("FailureReason = %q, want verifyGateNoVerdictTraceReason(%q)", reason, disposition)
 	}
+	// #5807 (ADR-102 A2): only oom_killed names the runner's memory bound and
+	// its remedy; every other disposition's reason must not.
+	const oomHint = "OOM-killed under the runner's FISHHAWK_GATE_MEMORY bound (ADR-102 A2): raise or unset FISHHAWK_GATE_MEMORY on the runner host before retrying"
+	if got, want := strings.Contains(reason, oomHint), disposition == "oom_killed"; got != want {
+		t.Errorf("FailureReason names the FISHHAWK_GATE_MEMORY remedy = %v, want %v for disposition %q:\n%s", got, want, disposition, reason)
+	}
 	if n := countRunTransitionsTo(repo, run.StateFailed); n != 0 {
 		t.Errorf("run transitions to failed = %d, want 0 (category-C implement failure parks the run)", n)
 	}
@@ -1093,8 +1099,11 @@ func TestShipTrace_PolicyReEval_VerifyGateNoVerdict_FailedC_Retryable(t *testing
 }
 
 // TestShipTrace_PolicyReEval_VerifyGateNoVerdict_OOMKilled_FailedC pins the
-// reserved ADR-102 A2 value (#5807): a declared oom_killed is a member of
-// the closed set and records C; the same trace without it records B.
+// ADR-102 A2 value the runner's gateOOMKilled produces since #5807: a
+// declared oom_killed is a member of the closed set and records C whose
+// reason names the FISHHAWK_GATE_MEMORY remedy (assertNoVerdictFailedC); the
+// same trace without it records B. The runner-golden twin is
+// TestShipTrace_PolicyReEval_VerifyGateOOMKilled_RunnerGolden.
 func TestShipTrace_PolicyReEval_VerifyGateNoVerdict_OOMKilled_FailedC(t *testing.T) {
 	t.Run("declared", func(t *testing.T) {
 		repo, au := shipNoVerdictTrace(t, noVerdictEvidence(-1, verifyNoVerdictOOMKilled))
@@ -1342,6 +1351,309 @@ func TestVerifyNoVerdictValues_MatchSharedWireGolden(t *testing.T) {
 	}
 	if !reflect.DeepEqual(verifyNoVerdictDispositions, want) {
 		t.Errorf("verifyNoVerdictDispositions = %v, want the golden's values %v", verifyNoVerdictDispositions, want)
+	}
+}
+
+// readWireGolden reads a shared testdata/wire golden, trimmed of its trailing
+// newline, so its bytes can be spliced verbatim into a bundle payload.
+func readWireGolden(t *testing.T, name string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", name))
+	if err != nil {
+		t.Fatalf("read shared golden %s: %v", name, err)
+	}
+	return bytes.TrimSpace(raw)
+}
+
+// oomGoldenGateEvidence is the fix-loop shape over the runner's #5807 golden:
+// gate_evidence whose verify_runs are an earlier executed red (marked
+// superseded, as composeGateEvidence marks every run but the last) followed
+// by the golden testdata/wire/gate_verify_run_oom_killed.json bytes VERBATIM
+// as the deciding run, under a failed verify_summary.
+func oomGoldenGateEvidence(t *testing.T, golden []byte, earlierRed map[string]any) *gateEvidenceSpec {
+	t.Helper()
+	red, err := json.Marshal(earlierRed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := `{"verify_runs":[` + string(red) + `,` + string(golden) +
+		`],"verify_summary":{"outcome":"failed","iterations":2,"max_iterations":3}}`
+	return &gateEvidenceSpec{rawPayload: json.RawMessage(payload)}
+}
+
+// TestShipTrace_PolicyReEval_VerifyGateOOMKilled_RunnerGolden is the #5807
+// (ADR-102 A2) CROSS-BOUNDARY test over the RUNNER's bytes. The runner's
+// TestVerifyRunEvidence_OOMKilled_MatchesSharedWireGolden proves
+// composeGateEvidence emits testdata/wire/gate_verify_run_oom_killed.json
+// for an OOM-attested committed-tree verify (no_verdict oom_killed); here
+// those bytes, as the LAST verify_run after a superseded executed red on a
+// different head and tree, cross the real trace handler: bundle extract,
+// policy evaluation under a verification_reported workflow, the trace
+// switch, run.FailStage, the real orchestrator's infra park and
+// run.RetryStage (the seam behind fishhawk_retry_stage). The stage records
+// category C verify_gate_no_verdict: naming oom_killed and the
+// FISHHAWK_GATE_MEMORY remedy, and the 202 reports trace_rejected. Twins:
+// the same golden with no_verdict removed records B; an executed red on the
+// SAME head, or on the same tree under another head, records B (#5812's
+// guard intact, ADR-102 A2.6, approval condition C1: an OOM-attested #2645
+// infra-absorb re-run of an executed-red commit keeps stage-row B even
+// though the runner reports C).
+func TestShipTrace_PolicyReEval_VerifyGateOOMKilled_RunnerGolden(t *testing.T) {
+	golden := readWireGolden(t, "gate_verify_run_oom_killed.json")
+	var g struct {
+		HeadSHA   string `json:"head_sha"`
+		TreeSHA   string `json:"tree_sha"`
+		NoVerdict string `json:"no_verdict"`
+		Outcome   string `json:"outcome"`
+	}
+	if err := json.Unmarshal(golden, &g); err != nil {
+		t.Fatalf("golden is not JSON: %v", err)
+	}
+	// The twins below key on these: the golden must sit on the fixture's
+	// head and tree and declare oom_killed on a failed run.
+	if g.HeadSHA != noVerdictHead || g.TreeSHA != noVerdictTree || g.NoVerdict != "oom_killed" || g.Outcome != "failed" {
+		t.Fatalf("golden = %+v, want head %s, tree %s, failed, no_verdict oom_killed", g, noVerdictHead, noVerdictTree)
+	}
+	red := func(head, tree string) map[string]any {
+		r := map[string]any{
+			"command": "scripts/verify-change", "exit_code": 1, "outcome": "failed", "superseded": true,
+			"head_sha": head, "output_tail": "--- FAIL: TestRed (0.01s)\nFAIL\n",
+		}
+		if tree != "" {
+			r["tree_sha"] = tree
+		}
+		return r
+	}
+	ship := func(t *testing.T, ev *gateEvidenceSpec) (*policyRunRepo, *auditFake, traceUploadResponse) {
+		t.Helper()
+		changed := []map[string]string{{"path": "backend/main.go", "status": "M"}}
+		s, sf, repo, au := newVerifyTempFailTraceServer(t, testWorkflowSpecRequireVerification, changed)
+		b := makeTestBundleWithGateEvidence(t, changed, ev)
+		priv, _ := sf.issue(t, repo.runRow.ID)
+		w := shipRequest(t, s, repo.runRow.ID, repo.stage.ID, "raw", priv, b, "")
+		if w.Code != http.StatusAccepted {
+			t.Fatalf("status = %d:\n%s", w.Code, w.Body.String())
+		}
+		pl := decodePolicyPayload(t, au)
+		if pl.Passed || len(pl.Violations) != 1 || pl.Violations[0].Constraint != "required_outcomes" {
+			t.Fatalf("policy payload passed=%v violations=%+v, want exactly the one verification_reported violation",
+				pl.Passed, pl.Violations)
+		}
+		resp, _ := decodeTraceAccepted(t, w.Body.Bytes())
+		return repo, au, resp
+	}
+
+	t.Run("oom_killed_after_red_on_other_commit", func(t *testing.T) {
+		repo, au, resp := ship(t, oomGoldenGateEvidence(t, golden, red(noVerdictOtherHead, noVerdictOtherTree)))
+		if resp.StageState != string(run.StageStateFailed) || resp.StageFailureKind != traceFailureKindTraceRejected {
+			t.Errorf("202 stage_state/stage_failure_kind = %q/%q, want failed/trace_rejected", resp.StageState, resp.StageFailureKind)
+		}
+		reason := derefReason(repo.stage.FailureReason)
+		if !strings.HasPrefix(reason, "verify_gate_no_verdict:") ||
+			!strings.Contains(reason, "runner-declared disposition oom_killed:") ||
+			!strings.Contains(reason, "FISHHAWK_GATE_MEMORY") {
+			t.Errorf("FailureReason = %q, want verify_gate_no_verdict: naming oom_killed and FISHHAWK_GATE_MEMORY", reason)
+		}
+		assertNoVerdictFailedC(t, repo, au, "oom_killed")
+	})
+	t.Run("undeclared_twin", func(t *testing.T) {
+		undeclared := bytes.Replace(golden, []byte(`,"no_verdict":"oom_killed"`), nil, 1)
+		if bytes.Equal(undeclared, golden) || bytes.Contains(undeclared, []byte("no_verdict")) {
+			t.Fatal("fixture: could not strip no_verdict from the golden")
+		}
+		repo, _, _ := ship(t, oomGoldenGateEvidence(t, undeclared, red(noVerdictOtherHead, noVerdictOtherTree)))
+		assertNoVerdictTwinFailedB(t, repo)
+	})
+	// C1 / A2.6: the OOM-attested re-run shares its head with an executed
+	// red (no tree recorded on the red, so only the head match can refuse).
+	t.Run("executed_red_same_head_stays_B", func(t *testing.T) {
+		repo, _, _ := ship(t, oomGoldenGateEvidence(t, golden, red(noVerdictHead, "")))
+		assertNoVerdictTwinFailedB(t, repo)
+	})
+	// C1 / A2.6: the same tree judged red under another head.
+	t.Run("executed_red_same_tree_stays_B", func(t *testing.T) {
+		repo, _, _ := ship(t, oomGoldenGateEvidence(t, golden, red(noVerdictOtherHead, noVerdictTree)))
+		assertNoVerdictTwinFailedB(t, repo)
+	})
+}
+
+// diffCoverageGateEvidence is runner-shaped gate_evidence carrying dcRecord
+// (raw JSON, nil for no diff-coverage record) VERBATIM as diff_coverage,
+// beside a committed-tree verify whose outcome is verifyOutcome ("passed",
+// "failed", or "" for no verify evidence at all).
+func diffCoverageGateEvidence(t *testing.T, dcRecord []byte, verifyOutcome string) *gateEvidenceSpec {
+	t.Helper()
+	parts := []string{}
+	if dcRecord != nil {
+		parts = append(parts, `"diff_coverage":`+string(dcRecord))
+	}
+	switch verifyOutcome {
+	case "passed":
+		parts = append(parts,
+			`"verify_runs":[{"command":"scripts/verify-change","exit_code":0,"outcome":"passed","head_sha":"`+noVerdictHead+`"}]`,
+			`"verify_summary":{"outcome":"passed","iterations":1,"max_iterations":3}`)
+	case "failed":
+		parts = append(parts,
+			`"verify_runs":[{"command":"scripts/verify-change","exit_code":1,"outcome":"failed","head_sha":"`+noVerdictHead+`","output_tail":"--- FAIL: TestRed"}]`,
+			`"verify_summary":{"outcome":"failed","iterations":3,"max_iterations":3}`)
+	case "":
+	default:
+		t.Fatalf("fixture: unknown verify outcome %q", verifyOutcome)
+	}
+	return &gateEvidenceSpec{rawPayload: json.RawMessage("{" + strings.Join(parts, ",") + "}")}
+}
+
+// notMeasuredAsFailed is the not_measured golden re-labelled outcome failed:
+// the record a runner without the #5807 arm would have shipped.
+func notMeasuredAsFailed(t *testing.T, golden []byte) []byte {
+	t.Helper()
+	out := bytes.Replace(golden, []byte(`"outcome":"not_measured"`), []byte(`"outcome":"failed"`), 1)
+	if bytes.Equal(out, golden) {
+		t.Fatal("fixture: golden carries no not_measured outcome")
+	}
+	return out
+}
+
+// TestShipTrace_PolicyReEval_DiffCoverageNotMeasured_FailedC is the #5807
+// (ADR-102 A2) diff-coverage cross-boundary test: the runner's shared golden
+// testdata/wire/diff_coverage_not_measured_evidence.json (which the runner's
+// TestDiffCoverageEvidence_NotMeasured_MatchesSharedWireGolden pins) rides
+// the bundle VERBATIM as the diff-coverage record under a diff_coverage
+// workflow, beside a passed verify. It crosses the bundle extractor,
+// diffCoverageSignalFromBundle, the policy evaluator (still fail-closed: the
+// policy_evaluated row lists the diff_coverage violation), the trace switch,
+// run.FailStage, the real orchestrator's infra park and run.RetryStage. The
+// stage records category C with the diff_coverage_not_measured: reason and
+// the 202 reports trace_rejected. Twins stay B: the same record with outcome
+// failed, and the not_measured record beside a FAILED verify (the
+// verification-failed refusal, which this workflow does not otherwise
+// surface because it declares no verification_reported outcome).
+func TestShipTrace_PolicyReEval_DiffCoverageNotMeasured_FailedC(t *testing.T) {
+	golden := readWireGolden(t, "diff_coverage_not_measured_evidence.json")
+	ship := func(t *testing.T, ev *gateEvidenceSpec) (*policyRunRepo, *auditFake, traceUploadResponse) {
+		t.Helper()
+		changed := []map[string]string{{"path": "backend/main.go", "status": "M"}}
+		s, sf, repo, au := newVerifyTempFailTraceServer(t, testWorkflowSpecRequireDiffCoverage, changed)
+		b := makeTestBundleWithGateEvidence(t, changed, ev)
+		priv, _ := sf.issue(t, repo.runRow.ID)
+		w := shipRequest(t, s, repo.runRow.ID, repo.stage.ID, "raw", priv, b, "")
+		if w.Code != http.StatusAccepted {
+			t.Fatalf("status = %d:\n%s", w.Code, w.Body.String())
+		}
+		pl := decodePolicyPayload(t, au)
+		if pl.Passed || len(pl.Violations) != 1 || pl.Violations[0].Constraint != "diff_coverage" {
+			t.Fatalf("policy payload passed=%v violations=%+v, want exactly the one diff_coverage violation (fail-closed)",
+				pl.Passed, pl.Violations)
+		}
+		resp, _ := decodeTraceAccepted(t, w.Body.Bytes())
+		return repo, au, resp
+	}
+
+	t.Run("not_measured", func(t *testing.T) {
+		repo, au, resp := ship(t, diffCoverageGateEvidence(t, golden, "passed"))
+		pl := decodePolicyPayload(t, au)
+		if pl.Applied.DiffCoverageSignal == nil || pl.Applied.DiffCoverageSignal.Outcome != "not_measured" {
+			t.Fatalf("Applied.DiffCoverageSignal = %+v, want outcome not_measured", pl.Applied.DiffCoverageSignal)
+		}
+		if repo.stage.State != run.StageStateFailed {
+			t.Fatalf("stage state = %q, want failed", repo.stage.State)
+		}
+		if repo.stage.FailureCategory == nil || *repo.stage.FailureCategory != run.FailureC {
+			t.Fatalf("FailureCategory = %v (reason %v), want C (coverage was never measured)",
+				repo.stage.FailureCategory, derefReason(repo.stage.FailureReason))
+		}
+		reason := derefReason(repo.stage.FailureReason)
+		if reason != diffCoverageNotMeasuredTraceReason || !strings.HasPrefix(reason, "diff_coverage_not_measured:") ||
+			!strings.Contains(reason, "FISHHAWK_GATE_MEMORY") {
+			t.Errorf("FailureReason = %q, want diffCoverageNotMeasuredTraceReason", reason)
+		}
+		if strings.Contains(reason, "512m") {
+			t.Errorf("FailureReason = %q carries runner free text; the stored reason must be the constant", reason)
+		}
+		if resp.StageState != string(run.StageStateFailed) || resp.StageFailureKind != traceFailureKindTraceRejected {
+			t.Errorf("202 stage_state/stage_failure_kind = %q/%q, want failed/trace_rejected", resp.StageState, resp.StageFailureKind)
+		}
+		if n := countRunTransitionsTo(repo, run.StateFailed); n != 0 {
+			t.Errorf("run transitions to failed = %d, want 0 (category-C implement failure parks the run)", n)
+		}
+		if n := countTraceAuditCategory(au, run.CategoryStageInfraParked); n != 1 {
+			t.Errorf("%s rows = %d, want 1", run.CategoryStageInfraParked, n)
+		}
+		dec, err := run.RetryStage(context.Background(), repo, repo.stage.ID, run.RetryOptions{})
+		if err != nil {
+			t.Fatalf("RetryStage on the diff_coverage_not_measured stage = %v, want nil", err)
+		}
+		if dec.Stage.State != run.StageStatePending {
+			t.Errorf("post-retry state = %q, want pending", dec.Stage.State)
+		}
+	})
+	t.Run("outcome_failed_twin_stays_B", func(t *testing.T) {
+		repo, _, _ := ship(t, diffCoverageGateEvidence(t, notMeasuredAsFailed(t, golden), "passed"))
+		assertNoVerdictTwinFailedB(t, repo)
+	})
+	t.Run("verification_failed_stays_B", func(t *testing.T) {
+		repo, _, _ := ship(t, diffCoverageGateEvidence(t, golden, "failed"))
+		assertNoVerdictTwinFailedB(t, repo)
+	})
+}
+
+// TestDiffCoverageNotMeasuredOnly_Refusals is the #5807 predicate's
+// fail-closed table. Each false row isolates ONE check: the rest of its
+// bundle and violations satisfy every other check, so deleting that check
+// flips the row to true. The verification_failed row passes only the
+// diff_coverage violation, so the verification-signal guard alone refuses
+// it (approval constraint item 3: not masked by the Constraint check).
+func TestDiffCoverageNotMeasuredOnly_Refusals(t *testing.T) {
+	changed := []map[string]string{{"path": "backend/main.go", "status": "M"}}
+	golden := readWireGolden(t, "diff_coverage_not_measured_evidence.json")
+	measured := []byte(`{"outcome":"measured","command":"make coverage","exit_code":0,"report_path":"coverage.lcov","base_ref":"main","new_lines":10,"covered_new_lines":1,"percent":10}`)
+	dcViolation := policy.Violation{Constraint: "diff_coverage", Detail: "diff-coverage outcome \"not_measured\", want \"measured\""}
+	for _, tc := range []struct {
+		name          string
+		dcRecord      []byte
+		verifyOutcome string
+		violations    []policy.Violation
+		stageType     run.StageType
+		unknownStage  bool
+		want          bool
+	}{
+		{name: "control", dcRecord: golden, verifyOutcome: "passed", violations: []policy.Violation{dcViolation}, want: true},
+		// A nil verification signal is not failed.
+		{name: "no_verification_signal", dcRecord: golden, verifyOutcome: "", violations: []policy.Violation{dcViolation}, want: true},
+		// (1) Outcome check: a failed measurement is a genuine B.
+		{name: "outcome_failed", dcRecord: notMeasuredAsFailed(t, golden), verifyOutcome: "passed", violations: []policy.Violation{dcViolation}, want: false},
+		// (1) Outcome check: a measured shortfall is a genuine B.
+		{name: "outcome_measured", dcRecord: measured, verifyOutcome: "passed", violations: []policy.Violation{dcViolation}, want: false},
+		// (2) Nil-signal check: no diff-coverage record at all.
+		{name: "no_diff_coverage_record", dcRecord: nil, verifyOutcome: "passed", violations: []policy.Violation{dcViolation}, want: false},
+		// (3) Constraint check: a second violation of another constraint.
+		{name: "second_violation_required_outcomes", dcRecord: golden, verifyOutcome: "passed", violations: []policy.Violation{
+			dcViolation, {Constraint: "required_outcomes", Detail: "no test files added or updated"},
+		}, want: false},
+		// (4) Verification guard, isolated: the only violation is the
+		// diff_coverage one, so only the failed-verification check refuses.
+		{name: "verification_failed", dcRecord: golden, verifyOutcome: "failed", violations: []policy.Violation{dcViolation}, want: false},
+		// (5) Stage guards.
+		{name: "plan_stage", dcRecord: golden, verifyOutcome: "passed", violations: []policy.Violation{dcViolation}, stageType: run.StageTypePlan, want: false},
+		{name: "stage_read_error", dcRecord: golden, verifyOutcome: "passed", violations: []policy.Violation{dcViolation}, unknownStage: true, want: false},
+		// (6) Zero violations (defense in depth: the switch reaches the
+		// predicate only with a non-empty list).
+		{name: "no_violations", dcRecord: golden, verifyOutcome: "passed", violations: nil, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, repo, _ := newPolicyTraceServer(t, changed)
+			if tc.stageType != "" {
+				repo.stage.Type = tc.stageType
+			}
+			b := makeTestBundleWithGateEvidence(t, changed, diffCoverageGateEvidence(t, tc.dcRecord, tc.verifyOutcome))
+			id := repo.stage.ID
+			if tc.unknownStage {
+				id = uuid.New()
+			}
+			if got := s.diffCoverageNotMeasuredOnly(context.Background(), id, b, tc.violations); got != tc.want {
+				t.Errorf("diffCoverageNotMeasuredOnly = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -3354,7 +3666,7 @@ func setTraceIDs(t *testing.T, repo *policyRunRepo, runID, stageID string) {
 	repo.stage.ID = uuid.MustParse(stageID)
 }
 
-// traceTimeArmFixture builds one of the five trace-time failure arms of
+// traceTimeArmFixture builds one of the six trace-time failure arms of
 // handleShipTrace over the fixed golden ids, returning the server and the
 // bundle (with no verify pin declared) that drives that arm.
 func traceTimeArmFixture(t *testing.T, arm string, g traceTimeFailureGolden) (*Server, *signingFake, *policyRunRepo, []byte) {
@@ -3384,6 +3696,11 @@ func traceTimeArmFixture(t *testing.T, arm string, g traceTimeFailureGolden) (*S
 		changed := []map[string]string{{"path": "backend/main.go", "status": "M"}}
 		s, sf, repo, _ = newVerifyTempFailTraceServer(t, testWorkflowSpecRequireVerification, changed)
 		b = makeTestBundleWithGateEvidence(t, changed, noVerdictEvidence(-1, verifyNoVerdictRefused))
+	case "diff_coverage_not_measured":
+		changed := []map[string]string{{"path": "backend/main.go", "status": "M"}}
+		s, sf, repo, _ = newVerifyTempFailTraceServer(t, testWorkflowSpecRequireDiffCoverage, changed)
+		b = makeTestBundleWithGateEvidence(t, changed,
+			diffCoverageGateEvidence(t, readWireGolden(t, "diff_coverage_not_measured_evidence.json"), "passed"))
 	case "policy_violations":
 		violating := []map[string]string{{"path": "infra/terraform.tf", "status": "M"}}
 		s, sf, repo, _ = newPolicyTraceServer(t, violating)
@@ -3404,7 +3721,7 @@ func traceTimeArmFixture(t *testing.T, arm string, g traceTimeFailureGolden) (*S
 // rendered only because verifyPinClause reads line 1 alone (PeekManifest).
 func TestShipTrace_TraceTimeFailure_ReasonsMatchWireGolden(t *testing.T) {
 	g := readTraceTimeFailureGolden(t)
-	for _, arm := range []string{"bundle_unreadable", "no_diff_captured", "verify_infra_tempfail", "verify_gate_no_verdict", "policy_violations"} {
+	for _, arm := range []string{"bundle_unreadable", "no_diff_captured", "verify_infra_tempfail", "verify_gate_no_verdict", "diff_coverage_not_measured", "policy_violations"} {
 		want, wantCat := g.reason(t, arm)
 		if !strings.HasSuffix(want, g.clause()) {
 			t.Fatalf("%s: golden reason does not end with the clause %q", arm, g.clause())

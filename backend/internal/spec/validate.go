@@ -708,6 +708,10 @@ func validateWorkflow(s *Spec, name string, wf *Workflow, major int) error {
 // id and the provisioner name; MsgFmtTargetAcceptanceStagesDiffer's the
 // workflow, the differing stage id and its rendered target, then the first
 // acceptance stage id and its rendered target (targetDeclLabel).
+// MsgFmtTargetStageEnvironmentExternal's and
+// MsgFmtTargetStageEnvironmentPreviewTarget's arguments are the workflow and
+// the stage id; MsgFmtTargetStageEnvironmentEgress's the workflow, the stage
+// id and the resolved egress target hosts rendered with %q.
 
 // MsgFmtTargetNotAcceptance rejects a `target` block on a non-acceptance stage.
 const MsgFmtTargetNotAcceptance = "workflow %q stage %q: `target` (target.provisioner) is valid only on an acceptance stage, not a %q stage: it names the operator-registered provisioner that brings up the acceptance target (ADR-086 decision 4)"
@@ -717,6 +721,15 @@ const MsgFmtTargetProvisionerReservedSuffix = "workflow %q stage %q: target.prov
 
 // MsgFmtTargetAcceptanceStagesDiffer rejects a workflow whose acceptance stages declare different targets.
 const MsgFmtTargetAcceptanceStagesDiffer = "workflow %q: acceptance stage %q declares %s but the first acceptance stage %q declares %s: every acceptance stage of a workflow must declare the same `target`, because a run's acceptance provisioner is resolved from the workflow's first acceptance stage"
+
+// MsgFmtTargetStageEnvironmentExternal rejects target.stage_environment with provisioner `none`.
+const MsgFmtTargetStageEnvironmentExternal = "workflow %q stage %q: target.stage_environment is true but target.provisioner is `none`: a per-stage environment is brought up by a NAMED provisioner whose provision and teardown commands consume FISHHAWK_STAGE_PORT_BASE, FISHHAWK_STAGE_NAMESPACE and FISHHAWK_STAGE_ID, and an externally managed target cannot be moved to the stage's allocated port (ADR-115); name a registered provisioner or drop stage_environment"
+
+// MsgFmtTargetStageEnvironmentEgress rejects target.stage_environment without exactly one loopback egress target host.
+const MsgFmtTargetStageEnvironmentEgress = "workflow %q stage %q: target.stage_environment requires exactly one egress target host `localhost:<port>` or `127.0.0.1:<port>` (port 1-65535), got %q: the runner rebinds that single loopback target to the stage's allocated port block, and checks the block free on exactly the loopback addresses that host dials (ADR-115)"
+
+// MsgFmtTargetStageEnvironmentPreviewTarget rejects target.stage_environment alongside the host preview-target concurrency group.
+const MsgFmtTargetStageEnvironmentPreviewTarget = "workflow %q stage %q: target.stage_environment cannot be combined with the concurrency group {group: preview-target, scope: host}: an opted-in target is per-stage, which is ADR-094 D5's exit condition for that shared slot (ADR-115); remove the entry, or drop stage_environment to keep the fixed shared target"
 
 // targetReservedSuffixes are the provisioner-name suffixes whose registry
 // variables alias another name's (ADR-086 decision 4 / #3796; H2 on #4659):
@@ -739,7 +752,12 @@ func provisionerHasReservedSuffix(name string) bool {
 
 // validateStageTarget enforces the per-stage target rules: the block is valid
 // only on an acceptance stage, and its provisioner name must not carry a
-// reserved suffix. ptr is the stage's `/target` pointer.
+// reserved suffix. A stage that opts into the per-stage environment
+// (target.stage_environment, ADR-115 / #4019) must also name a provisioner
+// (R1), resolve exactly one loopback egress target host (R2) and not declare
+// the host preview-target group (R3); each is reported at
+// `/target/stage_environment`. A stage that has not opted in never reaches
+// R1-R3. ptr is the stage's `/target` pointer.
 func validateStageTarget(workflow, ptr string, stage Stage) error {
 	if stage.Target == nil {
 		return nil
@@ -756,17 +774,108 @@ func validateStageTarget(workflow, ptr string, stage Stage) error {
 			Message: fmt.Sprintf(MsgFmtTargetProvisionerReservedSuffix, workflow, stage.ID, stage.Target.Provisioner),
 		}
 	}
+	if stage.Target.StageEnvironment && stage.Target.Provisioner == ProvisionerNone {
+		return &ValidationError{
+			Path:    ptr + "/stage_environment",
+			Message: fmt.Sprintf(MsgFmtTargetStageEnvironmentExternal, workflow, stage.ID),
+		}
+	}
+	targetHosts := stageEgressTargetHosts(stage)
+	if stage.Target.StageEnvironment && !stageEnvironmentEgressValid(targetHosts) {
+		return &ValidationError{
+			Path:    ptr + "/stage_environment",
+			Message: fmt.Sprintf(MsgFmtTargetStageEnvironmentEgress, workflow, stage.ID, targetHosts),
+		}
+	}
+	if stage.Target.StageEnvironment && declaresHostPreviewTarget(stage.Concurrency) {
+		return &ValidationError{
+			Path:    ptr + "/stage_environment",
+			Message: fmt.Sprintf(MsgFmtTargetStageEnvironmentPreviewTarget, workflow, stage.ID),
+		}
+	}
 	return nil
+}
+
+// stageEgressTargetHosts returns the stage's resolved egress target hosts.
+// ParseBytes has already folded a `permissions.network` declaration into
+// Stage.Egress (normalizeStagePermissions); the Permissions fallback keeps a
+// Spec built in Go and passed straight to Validate on the same rule.
+func stageEgressTargetHosts(stage Stage) []string {
+	if stage.Egress != nil {
+		return stage.Egress.TargetHosts
+	}
+	if stage.Permissions != nil && stage.Permissions.Network != nil {
+		return stage.Permissions.Network.TargetHosts
+	}
+	return nil
+}
+
+// stageEnvironmentEgressValid reports whether hosts is exactly one
+// `<host>:<port>` whose host is `localhost` (ASCII case-insensitive) or the
+// literal `127.0.0.1`, with a decimal port 1-65535 and no leading zero (R2,
+// ADR-115 / #4019). Every other 127/8 literal, `::1`, a bare host and any
+// non-loopback host are refused: the runner checks an allocated block free on
+// exactly the loopback addresses the declared host dials, so the accepted
+// hosts are pinned to the two whose addresses it knows.
+func stageEnvironmentEgressValid(hosts []string) bool {
+	if len(hosts) != 1 {
+		return false
+	}
+	host, port, ok := strings.Cut(hosts[0], ":")
+	if !ok || (!strings.EqualFold(host, "localhost") && host != "127.0.0.1") {
+		return false
+	}
+	return validStageEnvironmentPort(port)
+}
+
+// validStageEnvironmentPort reports whether port is a canonical decimal port
+// 1-65535: ASCII digits only, no sign and no leading zero.
+func validStageEnvironmentPort(port string) bool {
+	if port == "" || len(port) > 5 || port[0] == '0' {
+		return false
+	}
+	for _, r := range port {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
+}
+
+// declaresHostPreviewTarget reports whether c declares the host preview-target
+// group (R3, ADR-115 / #4019) under the CANONICAL compare isHostCapacityEntry
+// uses: scope and name whitespace-trimmed and lowercased. ParseBytes' schema
+// already refuses a case or whitespace variant, so the fold is the backstop
+// for a Spec built in Go. A repository-scoped group named preview-target, and
+// the single-group shorthand (always repository-scoped), stay legal.
+func declaresHostPreviewTarget(c *StageConcurrency) bool {
+	if c == nil {
+		return false
+	}
+	for _, g := range c.Groups {
+		if strings.ToLower(strings.TrimSpace(g.Scope)) == ConcurrencyScopeHost &&
+			strings.ToLower(strings.TrimSpace(g.Group)) == concurrencyHostPreviewTargetGroup {
+			return true
+		}
+	}
+	return false
 }
 
 // targetDeclLabel renders a stage's target declaration for
 // MsgFmtTargetAcceptanceStagesDiffer. The CLI renders the raw tree the same
-// way, so both validators report one string for one spec.
+// way, so both validators report one string for one spec. The label covers
+// the WHOLE block: a true stage_environment adds a suffix, and false renders
+// exactly as absent, because the two declare the same thing.
 func targetDeclLabel(t *StageTarget) string {
 	if t == nil {
 		return "no target"
 	}
-	return fmt.Sprintf("target.provisioner %q", t.Provisioner)
+	label := fmt.Sprintf("target.provisioner %q", t.Provisioner)
+	if t.StageEnvironment {
+		label += ", target.stage_environment true"
+	}
+	return label
 }
 
 // validateAcceptanceTargetsAgree rejects a workflow whose acceptance stages
@@ -1231,6 +1340,12 @@ const concurrencyHostVerifyGroup = "verify"
 // concurrencyHostCapacityGroup is the host-scoped name of the host capacity
 // group host:<host>:capacity (concurrency.CapacityGroupName; ADR-094 D4 / A2).
 const concurrencyHostCapacityGroup = "capacity"
+
+// concurrencyHostPreviewTargetGroup is the host-scoped name of the built-in
+// preview-target group host:<host>:preview-target
+// (concurrency.PreviewTargetGroupName; ADR-094 D5), which an acceptance stage
+// opted into target.stage_environment may not declare (ADR-115 / #4019).
+const concurrencyHostPreviewTargetGroup = "preview-target"
 
 // isHostCapacityEntry reports whether a groups entry names the host capacity
 // group under the CANONICAL compare (ADR-094 A2 item 7): scope and name are

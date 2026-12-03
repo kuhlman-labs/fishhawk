@@ -165,6 +165,13 @@ func (s *Server) registerRoutes(mux routeRegistrar) {
 	mux.HandleFunc("POST /v0/captain/accept", s.handleCaptainAccept)
 	mux.HandleFunc("POST /v0/captain/relinquish", s.handleCaptainRelinquish)
 	mux.HandleFunc("POST /v0/captain/claim", s.handleCaptainClaim)
+	// Repository all stop (ADR-151 D5, E116.1 / #5710): GET never writes; each
+	// verb appends one global-chain row via allstop.Store.Apply. The verbs sit
+	// on the ordinary write path (their own credential ladder,
+	// allStopVerbGuard), not adminWrite (ADR-148 D5).
+	mux.HandleFunc("GET /v0/all-stop", s.handleGetAllStop)
+	mux.HandleFunc("POST /v0/all-stop/engage", s.handleAllStopEngage)
+	mux.HandleFunc("POST /v0/all-stop/release", s.handleAllStopRelease)
 	// Crew messages (E77.3 / #3737, ADR-081 D4): send with a server-derived
 	// sender role; reads return ONLY the prompt-rendered form and apply the
 	// send's run-bound gate; respond is a refusal ladder (in-process
@@ -281,6 +288,13 @@ func (s *Server) registerRoutes(mux routeRegistrar) {
 	// the repo-visibility point-read DENY inside the handler
 	// (merge_queue_read.go).
 	mux.HandleFunc("GET /v0/repos/{owner}/{name}/merge-queue", s.handleGetMergeQueue)
+	// Operator merge window (ADR-156, E115.18 / #5753): open and release a
+	// window for one run-less pull request on a base. write:runs, run-bound
+	// tokens refused, the cookie member-write bound and the repo-visibility
+	// DENY inside the handlers; not on the watch-seat allow-list
+	// (merge_window_handlers.go).
+	mux.HandleFunc("POST /v0/repos/{owner}/{name}/merge-windows", s.handleOpenMergeWindow)
+	mux.HandleFunc("POST /v0/repos/{owner}/{name}/merge-windows/{window_id}/release", s.handleReleaseMergeWindow)
 	// Watch status (ADR-151 D3, #5712): one side-effect-free read of the
 	// repository's campaigns, runs, holds, queue and stranded stages
 	// (watch_status.go).
