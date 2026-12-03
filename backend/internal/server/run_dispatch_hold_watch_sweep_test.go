@@ -208,6 +208,34 @@ func (h *holdSweepFailingList) ListAll(context.Context, audit.ListAllParams) ([]
 	return nil, context.DeadlineExceeded
 }
 
+// A cleared- or renewed-row listing failure also skips the tick: the cache
+// key is never computed from a partial listing.
+func TestHoldSweep_ActListingFailureSkipsTick(t *testing.T) {
+	for _, category := range holdSweepKeyCategories {
+		t.Run(category, func(t *testing.T) {
+			f := newHoldNoticeFixture(t)
+			r := f.newRun()
+			f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 600, nil))
+			f.s.cfg.AuditRepo = &holdSweepFailingCategory{f.aud, category}
+			if tick := f.s.sweepWatchHolds(context.Background(), newHoldSweepState()); tick != (holdSweepTick{}) {
+				t.Errorf("tick = %+v, want nothing evaluated", tick)
+			}
+		})
+	}
+}
+
+type holdSweepFailingCategory struct {
+	*holdNoticeAudit
+	category string
+}
+
+func (h *holdSweepFailingCategory) ListAll(ctx context.Context, p audit.ListAllParams) ([]*audit.Entry, error) {
+	if p.Category != nil && *p.Category == h.category {
+		return nil, context.DeadlineExceeded
+	}
+	return h.holdNoticeAudit.ListAll(ctx, p)
+}
+
 // holdSweepStubEvaluate replaces the sweep's per-run evaluation with a no-op
 // returning err, so a test sees the sweep's own settle logic.
 func holdSweepStubEvaluate(t *testing.T, err error) *int {
@@ -317,18 +345,135 @@ func TestHoldSweep_FailedRunNotSettled(t *testing.T) {
 	}
 }
 
-// A notice in flight on another caller settles the run only until its lease
-// ends.
-func TestHoldSweep_NoticeInFlightSettledUntilLease(t *testing.T) {
+// A notice in flight on another caller (a claim with no outcome) is OWED: the
+// run is never settled over it, not even until the claim's lease ends
+// (#5714 bb0b3641).
+func TestHoldSweep_NoticeInFlightNotSettled(t *testing.T) {
 	f := newHoldNoticeFixture(t)
 	r := f.newRun()
 	set := f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 600, nil))
 	f.aud.seed(t, r.ID, CategoryRunDispatchHoldNotice, f.clock(), runDispatchHoldSystemActor,
 		dispatchHoldNoticePayload{Phase: holdNoticePhaseClaimed, ActSequence: set.Sequence, Recipient: holdNoticeRecipientOperator, Attempt: 1})
 	holdSweepStubEvaluate(t, nil)
-	settled, until := f.s.sweepWatchHoldRun(context.Background(), r.ID, f.clock())
-	if !settled || !until.Equal(f.clock().Add(holdNoticeClaimLease)) {
-		t.Errorf("= %v until %v; want settled until the claim lease ends", settled, until)
+	if settled, until := f.s.sweepWatchHoldRun(context.Background(), r.ID, f.clock()); settled {
+		t.Errorf("= settled until %v; want an in-flight notice to leave the run unsettled", until)
+	}
+}
+
+// holdSweepSeedFailedNotice records, BY CONSTRUCTION, one claimed attempt and
+// its failed outcome for (act, recipient): an inline send that failed.
+func holdSweepSeedFailedNotice(t *testing.T, f *holdNoticeFixture, runID uuid.UUID, act int64, recipient string) {
+	t.Helper()
+	c := f.aud.seed(t, runID, CategoryRunDispatchHoldNotice, f.clock(), runDispatchHoldSystemActor,
+		dispatchHoldNoticePayload{Phase: holdNoticePhaseClaimed, ActSequence: act, Recipient: recipient, Attempt: 1})
+	f.aud.seed(t, runID, CategoryRunDispatchHoldNotice, f.clock(), runDispatchHoldSystemActor,
+		dispatchHoldNoticePayload{Phase: holdNoticePhaseFailed, ActSequence: act, Recipient: recipient, Attempt: 1,
+			ClaimSequence: c.Sequence, ErrorClass: holdNoticeErrorClassSend})
+}
+
+// holdSweepActPhases counts act's notice rows by phase/recipient.
+func holdSweepActPhases(f *holdNoticeFixture, runID uuid.UUID, act int64) map[string]int {
+	var rows []*audit.Entry
+	for _, e := range f.aud.rows(runID, CategoryRunDispatchHoldNotice) {
+		var p dispatchHoldNoticePayload
+		if decodeHoldPayload(e, &p) && p.ActSequence == act {
+			rows = append(rows, e)
+		}
+	}
+	return holdNoticePhases(rows)
+}
+
+// f886e33e (a) and (b): a clear or a renewal landing on a run the cache holds
+// SETTLED with no deadline (an indefinite episode) unsettles it, so the act's
+// failed inline notice is retried and delivered by the next tick: no new set
+// row, no client traffic (only the tick runs), no restart (the same cache).
+func TestHoldSweep_ActOnSettledRunRetriesFailedNotice(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		act        func(f *holdNoticeFixture, runID uuid.UUID, set *audit.Entry) *audit.Entry
+		recipients []string
+	}{
+		{"clear", func(f *holdNoticeFixture, id uuid.UUID, set *audit.Entry) *audit.Entry {
+			return f.aud.seed(t, id, CategoryRunDispatchHoldCleared, f.clock(), "github:op", holdNoticeClear(set.Sequence, "human clear", "github:op", ""))
+		}, []string{holdNoticeRecipientOperator, holdNoticeRecipientWatch}},
+		{"renew", func(f *holdNoticeFixture, id uuid.UUID, set *audit.Entry) *audit.Entry {
+			return f.aud.seed(t, id, CategoryRunDispatchHoldRenewed, f.clock(), "watch/o/r", dispatchHoldRenewedPayload{
+				RenewsSetSequence: set.Sequence, Reason: "renewed", ExpiresAt: f.clock().Add(time.Hour), Actor: "watch/o/r"})
+		}, []string{holdNoticeRecipientOperator}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newHoldNoticeFixture(t)
+			r := f.newRun()
+			set := f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 600, nil))
+			st := newHoldSweepState()
+			f.s.sweepWatchHolds(context.Background(), st)
+			if e, ok := st.runs[r.ID]; !ok || !e.until.IsZero() {
+				t.Fatalf("after the first tick cache = %+v, %v; want the indefinite episode settled with no deadline", e, ok)
+			}
+			f.advance(time.Minute)
+			act := c.act(f, r.ID, set)
+			for _, rcpt := range c.recipients {
+				holdSweepSeedFailedNotice(t, f, r.ID, act.Sequence, rcpt)
+			}
+			sends := len(f.sender.all())
+			f.s.sweepWatchHolds(context.Background(), st)
+			p := holdSweepActPhases(f, r.ID, act.Sequence)
+			for _, rcpt := range c.recipients {
+				if p["sent/"+rcpt] != 1 {
+					t.Errorf("%s notice rows = %v; want the failed %s notice delivered by the next tick", c.name, p, rcpt)
+				}
+			}
+			if n := len(f.sender.all()) - sends; n != len(c.recipients) {
+				t.Errorf("crew sends on the second tick = %d, want %d", n, len(c.recipients))
+			}
+			if n := len(f.aud.rows(r.ID, CategoryRunDispatchHoldSet)); n != 1 {
+				t.Errorf("set rows = %d, want the one seeded (no new set unsettled the run)", n)
+			}
+		})
+	}
+}
+
+// da0b0c67 (c): a clear committed BETWEEN the tick's notice delivery and the
+// sweep's own chain read is absent from the delivery report, so the run is not
+// cached settled over it, and the next tick delivers its notices.
+func TestHoldSweep_ClearAfterDeliveryDeliveredNextTick(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	r := f.newRun()
+	set := f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 600, nil))
+	var clear *audit.Entry
+	holdSweepAfterDeliver = func(_ context.Context, runID uuid.UUID) {
+		if runID == r.ID && clear == nil {
+			clear = f.aud.seed(t, r.ID, CategoryRunDispatchHoldCleared, f.clock(), "github:op", holdNoticeClear(set.Sequence, "human clear", "github:op", ""))
+		}
+	}
+	t.Cleanup(func() { holdSweepAfterDeliver = nil })
+	st := newHoldSweepState()
+	f.s.sweepWatchHolds(context.Background(), st)
+	if clear == nil {
+		t.Fatal("the seam never ran")
+	}
+	if p := holdSweepActPhases(f, r.ID, clear.Sequence); len(p) != 0 {
+		t.Fatalf("the interleaved clear's notice rows after the first tick = %v; want none (delivery never saw it)", p)
+	}
+	if e, ok := st.runs[r.ID]; ok {
+		t.Errorf("cache = %+v; a run owing the interleaved clear's notices was cached settled", e)
+	}
+	f.s.sweepWatchHolds(context.Background(), st)
+	p := holdSweepActPhases(f, r.ID, clear.Sequence)
+	if p["sent/"+holdNoticeRecipientOperator] != 1 || p["sent/"+holdNoticeRecipientWatch] != 1 {
+		t.Errorf("the interleaved clear's notice rows after the next tick = %v; want both delivered", p)
+	}
+}
+
+// fbae072f (sweep side): a run whose FIRST supersede lost its release is never
+// settled, even though the latest set's predecessor has its release.
+func TestHoldSweep_EarlierSupersedeOwedReleaseNotSettled(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	r := f.newRun()
+	s1, s2, _ := holdSeedDoubleSupersedeLostFirst(t, f, r.ID)
+	holdSweepStubEvaluate(t, nil)
+	if settled, _ := f.s.sweepWatchHoldRun(context.Background(), r.ID, f.clock()); settled {
+		t.Errorf("settled; want S1 (%d, superseded by %d) owing its release to keep the run unsettled", s1.Sequence, s2.Sequence)
 	}
 }
 
@@ -355,6 +500,13 @@ func TestHoldSweep_OwedWorkNotSettled(t *testing.T) {
 				"expires_at": f.clock().Add(-time.Minute)}))
 		}, nil},
 		{"set read", nil, holdFaultOnCall(CategoryRunDispatchHoldSet, 2)},
+		{"notice read", func(f *holdNoticeFixture, id uuid.UUID) {
+			s := f.aud.seed(t, id, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 600, nil))
+			c := f.aud.seed(t, id, CategoryRunDispatchHoldNotice, f.clock(), runDispatchHoldSystemActor,
+				dispatchHoldNoticePayload{Phase: holdNoticePhaseClaimed, ActSequence: s.Sequence, Recipient: holdNoticeRecipientOperator, Attempt: 1})
+			f.aud.seed(t, id, CategoryRunDispatchHoldNotice, f.clock(), runDispatchHoldSystemActor,
+				dispatchHoldNoticePayload{Phase: holdNoticePhaseSent, ActSequence: s.Sequence, Recipient: holdNoticeRecipientOperator, Attempt: 1, ClaimSequence: c.Sequence, CrewSequence: 1})
+		}, holdFaultOnCall(CategoryRunDispatchHoldNotice, 2)},
 		{"cleared read", nil, holdFaultOnCall(CategoryRunDispatchHoldCleared, 2)},
 		{"renewed read", nil, holdFaultOnCall(CategoryRunDispatchHoldRenewed, 2)},
 	} {

@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -408,10 +409,10 @@ func (s *Server) evaluateOwnUntilMerged(ctx context.Context, runID uuid.UUID, wr
 // NOT skipped (#5714 R6): a lapsed or superseded episode on a finished run
 // still owes its release and notice. With write (and a guarded append) it:
 //
-//   - REPAIRS a supersede whose second append was lost (R9): the latest set
-//     carries supersedes_watch_set_sequence S and S has no stamped clear, so
-//     it appends {release superseded, superseded_by_set_sequence} for S,
-//     guarded on S still having no clear;
+//   - REPAIRS every supersede whose second append was lost (R9): for EACH set
+//     carrying supersedes_watch_set_sequence S where S has no stamped clear
+//     (not only the latest set's), it appends {release superseded,
+//     superseded_by_set_sequence} for S, guarded on S still having no clear;
 //   - RELEASES a lapsed episode: the open set's effective expiry is <= now
 //     and no clear ended it, so it appends {release expired}, guarded under
 //     the run-row lock on S still being the open set and its effective expiry
@@ -540,33 +541,65 @@ func (s *Server) evaluateOwnDispatchHold(ctx context.Context, runID uuid.UUID, w
 	return last, protected, nil
 }
 
-// repairSupersedeRelease appends the missing {release superseded} clear of
-// the watch-protected episode the latest set superseded (R9). A failure is
-// logged; the next evaluation retries.
-func (s *Server) repairSupersedeRelease(ctx context.Context, ga audit.GuardedChainAppender, runID uuid.UUID, chain runDispatchChain) {
-	latest := latestBySequence(chain.sets)
-	f, ok := decodeHoldSetFields(latest)
-	if !ok || f.SupersedesWatchSetSequence <= 0 || chain.clearStampedFor(f.SupersedesWatchSetSequence) {
-		return
-	}
-	var superseded *audit.Entry
-	for _, e := range chain.sets {
-		if e != nil && e.Sequence == f.SupersedesWatchSetSequence {
-			superseded = e
+// holdSupersedeOwed is one supersede whose release of the episode it
+// superseded is missing: by is the superseding set row.
+type holdSupersedeOwed struct {
+	superseded, by *audit.Entry
+}
+
+// holdSupersedeReleasesOwed returns, in sequence order, EVERY set row of the
+// chain that superseded an episode with no stamped clear, not only the latest
+// set's: a second supersede can commit over the first before the first's
+// release lands (a concurrent request, then a crash), and releasing the
+// second episode must not hide the first's missing release (#5714 fbae072f).
+// A supersede naming a set the chain does not hold owes nothing (no repair
+// could append it).
+func holdSupersedeReleasesOwed(sets, clears []*audit.Entry) []holdSupersedeOwed {
+	bySeq := make(map[int64]*audit.Entry, len(sets))
+	for _, e := range sets {
+		if e != nil {
+			bySeq[e.Sequence] = e
 		}
 	}
-	if superseded == nil {
-		return
+	stamped := map[int64]bool{}
+	for _, c := range clears {
+		var p runDispatchHoldAuditPayload
+		if decodeHoldPayload(c, &p) && p.ClearsSetSequence > 0 {
+			stamped[p.ClearsSetSequence] = true
+		}
 	}
-	err := s.appendSupersedeRelease(ctx, ga, runID, superseded, latest.Sequence)
-	switch {
-	case err == nil:
-		s.afterHoldRelease(ctx, runID, superseded)
-	case errors.Is(err, errHoldSupersedeRepaired):
-	default:
-		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
-			"dispatch hold: supersede release repair failed; retried on the next evaluation",
-			slog.String("run_id", runID.String()), slog.String("error", err.Error()))
+	var out []holdSupersedeOwed
+	for _, e := range sets {
+		f, ok := decodeHoldSetFields(e)
+		if !ok || f.SupersedesWatchSetSequence <= 0 || stamped[f.SupersedesWatchSetSequence] {
+			continue
+		}
+		if superseded := bySeq[f.SupersedesWatchSetSequence]; superseded != nil {
+			out = append(out, holdSupersedeOwed{superseded: superseded, by: e})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].by.Sequence < out[j].by.Sequence })
+	return out
+}
+
+// repairSupersedeRelease appends the missing {release superseded} clear of
+// EVERY episode a set superseded with no release yet (R9), oldest first. Each
+// append is guarded on its episode still having no stamped clear, so an
+// episode is released at most once. A failure is logged; the next evaluation
+// retries.
+func (s *Server) repairSupersedeRelease(ctx context.Context, ga audit.GuardedChainAppender, runID uuid.UUID, chain runDispatchChain) {
+	for _, owed := range holdSupersedeReleasesOwed(chain.sets, chain.clears) {
+		err := s.appendSupersedeRelease(ctx, ga, runID, owed.superseded, owed.by.Sequence)
+		switch {
+		case err == nil:
+			s.afterHoldRelease(ctx, runID, owed.superseded)
+		case errors.Is(err, errHoldSupersedeRepaired):
+		default:
+			s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
+				"dispatch hold: supersede release repair failed; retried on the next evaluation",
+				slog.String("run_id", runID.String()), slog.Int64("superseded_set_sequence", owed.superseded.Sequence),
+				slog.String("error", err.Error()))
+		}
 	}
 }
 
@@ -610,20 +643,15 @@ func (s *Server) retryHoldNoticesIfOwed(ctx context.Context, runID uuid.UUID) {
 	if err != nil {
 		return
 	}
-	obligations := holdNoticeObligations(chain.sets, chain.clears, chain.renewals)
-	if len(obligations) == 0 {
+	if len(holdNoticeObligations(chain.sets, chain.clears, chain.renewals)) == 0 {
 		return
 	}
 	notices, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldNotice)
 	if err != nil {
 		return
 	}
-	for _, ob := range obligations {
-		st := holdNoticeStateOf(notices, ob.ActSequence, ob.Recipient)
-		if !st.sent && !st.exhausted {
-			s.deliverHoldNoticesDetached(ctx, runID)
-			return
-		}
+	if holdNoticesOwed(chain.sets, chain.clears, chain.renewals, notices) {
+		s.deliverHoldNoticesDetached(ctx, runID)
 	}
 }
 

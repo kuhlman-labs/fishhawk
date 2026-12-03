@@ -1011,11 +1011,19 @@ func holdSupersedeOperatorAgent(req *http.Request) *http.Request {
 	}))
 }
 
-// holdSupersedeClock pins f.s.nowFunc to a settable clock.
-func holdSupersedeClock(f *runHoldFixture, at time.Time) *time.Time {
-	now := at
-	f.s.nowFunc = func() time.Time { return now }
-	return &now
+// holdSupersedeClock pins f.s.nowFunc to a settable, mutex-guarded clock: a
+// detached notice delivery reads it while the test moves it.
+func holdSupersedeClock(f *runHoldFixture, at time.Time) *testClock {
+	c := &testClock{t: at}
+	f.s.nowFunc = c.now
+	return c
+}
+
+// holdClockSet moves c to at under its lock.
+func holdClockSet(c *testClock, at time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = at
 }
 
 // holdSupersedeSeedWatch seeds a watch-set row on runID BY CONSTRUCTION with
@@ -1055,7 +1063,7 @@ func TestDispatchHold_ExpiredEpisodeIsNotHeld(t *testing.T) {
 	if hold, err := f.s.projectRunDispatchHold(context.Background(), r); err != nil || hold == nil {
 		t.Fatalf("before expiry: hold = %+v, %v; want held", hold, err)
 	}
-	*now = base.Add(31 * time.Minute)
+	holdClockSet(now, base.Add(31*time.Minute))
 	if hold, err := f.s.projectRunDispatchHold(context.Background(), r); err != nil || hold != nil {
 		t.Fatalf("pure projection after expiry = %+v, %v; want not held", hold, err)
 	}
@@ -1083,7 +1091,7 @@ func TestDispatchHold_ExpiryReleaseEndsOnlyItsEpisode(t *testing.T) {
 	base := time.Now().UTC()
 	now := holdSupersedeClock(f, base)
 	holdSupersedeSeedWatch(t, f, r.ID, base.Add(time.Minute))
-	*now = base.Add(2 * time.Minute)
+	holdClockSet(now, base.Add(2*time.Minute))
 	var s2 int64
 	f.aud.untilMergedArmHook(CategoryRunDispatchHoldCleared, func() {
 		s2 = f.aud.untilMergedSeedPayload(t, r.ID, CategoryRunDispatchHoldSet,
@@ -1132,7 +1140,7 @@ func TestDispatchHold_RenewRules(t *testing.T) {
 	if resp := decodeHoldResponse(t, w); w.Code != http.StatusOK || resp.Changed {
 		t.Fatalf("stale episode_sequence = %d %s; want 200 changed:false", w.Code, w.Body.String())
 	}
-	*now = base.Add(10 * time.Minute)
+	holdClockSet(now, base.Add(10*time.Minute))
 	w = f.postHold(t, r.ID.String(), body("r2", 90, seq), holdOperator)
 	resp := decodeHoldResponse(t, w)
 	want := base.Add(100 * time.Minute)
@@ -1150,7 +1158,7 @@ func TestDispatchHold_RenewAfterExpiryInLockRefused(t *testing.T) {
 	now := holdSupersedeClock(f, base)
 	w := f.postHold(t, r.ID.String(), `{"action":"set","reason":"r1","expires_in_minutes":5}`, holdOperator)
 	seq := decodeHoldResponse(t, w).AuditSequence
-	holdRenewBeforeCommit = func() { *now = base.Add(6 * time.Minute) }
+	holdRenewBeforeCommit = func() { holdClockSet(now, base.Add(6*time.Minute)) }
 	t.Cleanup(func() { holdRenewBeforeCommit = nil })
 	w = f.postHold(t, r.ID.String(), fmt.Sprintf(`{"action":"renew","reason":"r2","expires_in_minutes":60,"episode_sequence":%d}`, seq), holdOperator)
 	code, _ := decodeCampaignErrorDetails(t, w)
@@ -1213,7 +1221,7 @@ func TestDispatchHold_OperatorSetSupersedesWatchEpisode(t *testing.T) {
 		clears[0].SupersededBySetSequence != resp.AuditSequence {
 		t.Fatalf("cleared rows = %+v; want one {release superseded} of %d by %d", clears, sSeq, resp.AuditSequence)
 	}
-	*now = base.Add(2 * time.Hour)
+	holdClockSet(now, base.Add(2*time.Hour))
 	if hold, err := f.s.resolveRunDispatchHold(context.Background(), r); err != nil || hold == nil || hold.AuditSequence != resp.AuditSequence {
 		t.Fatalf("hold at +2h = %+v, %v; want S2 held", hold, err)
 	}
@@ -1241,7 +1249,7 @@ func TestDispatchHold_OperatorAgentSupersedeWithShortExpiryRefused(t *testing.T)
 	if len(refused) != 1 || json.Unmarshal(refused[0].Payload, &rp) != nil || rp.Action != "supersede" || rp.SetSequence != sSeq {
 		t.Fatalf("clear_refused rows = %+v; want one {action supersede}", refused)
 	}
-	*now = base.Add(2 * time.Minute)
+	holdClockSet(now, base.Add(2*time.Minute))
 	if hold, err := f.s.resolveRunDispatchHold(context.Background(), r); err != nil || hold == nil || hold.AuditSequence != sSeq {
 		t.Fatalf("hold at +2m = %+v, %v; want S held", hold, err)
 	}

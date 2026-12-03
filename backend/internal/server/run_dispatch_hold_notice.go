@@ -394,6 +394,20 @@ func holdNoticeStateOf(rows []*audit.Entry, actSequence int64, recipient string)
 	return st
 }
 
+// holdNoticesOwed reports whether any obligation the chain (sets, clears and
+// renewals) derives is OWED in notices: neither sent nor exhausted. That is an
+// obligation never claimed, a claim with no outcome yet (in flight here or on
+// another caller, or a send-committed crash), or a failed outcome still under
+// holdNoticeMaxAttempts (the cap's next pass records it exhausted).
+func holdNoticesOwed(sets, clears, renewals, notices []*audit.Entry) bool {
+	for _, ob := range holdNoticeObligations(sets, clears, renewals) {
+		if st := holdNoticeStateOf(notices, ob.ActSequence, ob.Recipient); !st.sent && !st.exhausted {
+			return true
+		}
+	}
+	return false
+}
+
 // deliverHoldNotices derives runID's notice obligations and runs the claim /
 // send / outcome protocol for each outstanding one. Terminal runs are NOT
 // skipped. A per-obligation failure is logged and recorded as phase failed;

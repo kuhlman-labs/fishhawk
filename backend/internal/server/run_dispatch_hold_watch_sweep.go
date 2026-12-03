@@ -9,21 +9,29 @@ package server
 // Each tick enumerates EVERY run_dispatch_hold_set row (ListAll, Limit 0, no
 // account filter: the system reader shape of the cost and alert scans), with
 // no time window, and keeps every run with a watch-protected row, TERMINAL
-// RUNS INCLUDED. For each such run it calls the shared write-capable evaluator
+// RUNS INCLUDED. It also lists every run_dispatch_hold_cleared and
+// run_dispatch_hold_renewed row, for the cache key only. For each such run it calls the shared write-capable evaluator
 // (evaluateOwnUntilMerged), then deliverHoldNotices; then evaluateWatchHoldDelay
 // once per distinct (account, delay key).
 //
 // The settled cache (#5714 condition Q1). A run is skipped only while the
-// cache holds its newest set sequence AND the cache entry's deadline has not
-// passed. The deadline is the earliest time-dependent event still ahead: the
-// active episode's effective expiry, a notice's retry due, or (per key) the
-// next delay multiple's projected crossing, the anchor's settle or a claim
-// lease. A run whose active episode carries until_merged, owes a release or a
-// repair, or has an outstanding notice due now is never settled. A new set row
-// unsettles a run (its newest set sequence moves). Projected crossings assume
-// every open episode keeps running, so a clear or an expiry only makes the
-// real crossing later: re-evaluating early is harmless, late is impossible.
-// The cache is local to the sweep goroutine; nothing else reads it.
+// cache holds its NEWEST HOLD-ROW SEQUENCE across the set, cleared and
+// renewed categories AND the cache entry's deadline has not passed. So any
+// new set, clear or renewal on the run unsettles it, and the notices that act
+// owes are delivered by the next tick with no other trigger (#5714 f886e33e).
+// The deadline is the earliest time-dependent event still ahead: the active
+// episode's effective expiry, or (per key) the next delay multiple's projected
+// crossing, the anchor's settle or a claim lease. A run is never settled while
+// its active episode carries until_merged, while ANY supersede on its chain
+// still owes its release (not only the latest set's), or while it owes ANY
+// notice: one never claimed, a claim with no outcome, or a failed outcome
+// under holdNoticeMaxAttempts (holdNoticesOwed). The owed checks read the
+// chain AFTER delivery, so an act committed between delivery's read and the
+// sweep's own read keeps the run unsettled (#5714 da0b0c67). Projected
+// crossings assume every open episode keeps running, so a clear or an expiry
+// only makes the real crossing later: re-evaluating early is harmless, late is
+// impossible. The cache is local to the sweep goroutine; nothing else reads
+// it.
 
 import (
 	"context"
@@ -45,11 +53,17 @@ var holdSweepEvaluate = func(s *Server, ctx context.Context, runID uuid.UUID) (*
 	return s.evaluateOwnUntilMerged(ctx, runID, true)
 }
 
-// holdSweepSettled is one cache entry: the newest set sequence it was settled
-// at and the deadline past which it must be re-evaluated (zero = none).
+// holdSweepAfterDeliver is a test-only hook run between a run's notice
+// delivery and the sweep's own chain read, so a test can commit an act in
+// that window.
+var holdSweepAfterDeliver func(ctx context.Context, runID uuid.UUID)
+
+// holdSweepSettled is one cache entry: the newest sequence it was settled at
+// (for a run, across its set, cleared and renewed rows; for a key, its newest
+// set) and the deadline past which it must be re-evaluated (zero = none).
 type holdSweepSettled struct {
-	newestSet int64
-	until     time.Time
+	newest int64
+	until  time.Time
 }
 
 // holdSweepState is the sweep goroutine's cache.
@@ -68,9 +82,9 @@ func newHoldSweepState() *holdSweepState {
 	return &holdSweepState{runs: map[uuid.UUID]holdSweepSettled{}, keys: map[holdSweepKey]holdSweepSettled{}}
 }
 
-// holdSweepFresh reports whether c is settled at newestSet and now.
-func holdSweepFresh(c holdSweepSettled, ok bool, newestSet int64, now time.Time) bool {
-	return ok && c.newestSet == newestSet && (c.until.IsZero() || now.Before(c.until))
+// holdSweepFresh reports whether c is settled at newest and now.
+func holdSweepFresh(c holdSweepSettled, ok bool, newest int64, now time.Time) bool {
+	return ok && c.newest == newest && (c.until.IsZero() || now.Before(c.until))
 }
 
 // holdSweepTick is one tick's counts (logging and tests).
@@ -101,11 +115,16 @@ func (s *Server) RunWatchHoldSweep(ctx context.Context, interval time.Duration) 
 	}
 }
 
-// holdSweepRun is one run's view from the listing.
+// holdSweepRun is one run's view from the listing: newest is its newest set,
+// cleared or renewed sequence.
 type holdSweepRun struct {
-	account   string
-	newestSet int64
+	account string
+	newest  int64
 }
+
+// holdSweepKeyCategories are the hold-row categories whose newest sequence
+// keys a run's cache entry, after the set listing.
+var holdSweepKeyCategories = []string{CategoryRunDispatchHoldCleared, CategoryRunDispatchHoldRenewed}
 
 // sweepWatchHolds runs one tick. Every error is logged and the tick continues.
 func (s *Server) sweepWatchHolds(ctx context.Context, st *holdSweepState) holdSweepTick {
@@ -136,8 +155,8 @@ func (s *Server) sweepWatchHolds(ctx context.Context, st *holdSweepState) holdSw
 			r = &holdSweepRun{account: account}
 			runs[*e.RunID] = r
 		}
-		if e.Sequence > r.newestSet {
-			r.newestSet = e.Sequence
+		if e.Sequence > r.newest {
+			r.newest = e.Sequence
 		}
 		if watchProtectedEpisode(e) {
 			protected[*e.RunID] = true
@@ -149,18 +168,37 @@ func (s *Server) sweepWatchHolds(ctx context.Context, st *holdSweepState) holdSw
 			}
 		}
 	}
+	// A clear or renewal moves its run's key: a cached run is unsettled by any
+	// later act on it, not only by a new set.
+	for _, category := range holdSweepKeyCategories {
+		category := category
+		acts, err := s.cfg.AuditRepo.ListAll(ctx, audit.ListAllParams{Category: &category, Limit: 0})
+		if err != nil {
+			s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "dispatch hold sweep: act-row listing failed; tick skipped",
+				slog.String("category", category), slog.String("error", err.Error()))
+			return tick
+		}
+		for _, e := range acts {
+			if e == nil || e.RunID == nil || e.Category != category {
+				continue
+			}
+			if r := runs[*e.RunID]; r != nil && e.Sequence > r.newest {
+				r.newest = e.Sequence
+			}
+		}
+	}
 	now := s.nowFunc().UTC()
 	for runID := range protected {
 		r := runs[runID]
 		c, ok := st.runs[runID]
-		if holdSweepFresh(c, ok, r.newestSet, now) {
+		if holdSweepFresh(c, ok, r.newest, now) {
 			tick.RunsSkipped++
 			continue
 		}
 		tick.RunsEvaluated++
 		settled, until := s.sweepWatchHoldRun(ctx, runID, now)
 		if settled {
-			st.runs[runID] = holdSweepSettled{newestSet: r.newestSet, until: until}
+			st.runs[runID] = holdSweepSettled{newest: r.newest, until: until}
 		} else {
 			delete(st.runs, runID)
 		}
@@ -183,15 +221,17 @@ func (s *Server) sweepWatchHolds(ctx context.Context, st *holdSweepState) holdSw
 			delete(st.keys, k) // due now (a failed send): never settled
 			continue
 		}
-		st.keys[k] = holdSweepSettled{newestSet: newest, until: rep.NextDeadline}
+		st.keys[k] = holdSweepSettled{newest: newest, until: rep.NextDeadline}
 	}
 	return tick
 }
 
 // sweepWatchHoldRun evaluates one run and reports whether it is settled, and
-// until when. Not settled: an evaluation or read failed, a release or repair
-// is still owed, the active episode waits on until_merged (no knowable
-// deadline), or a notice is due now.
+// until when. Not settled: an evaluation or read failed, a release or a
+// supersede repair is still owed, the active episode waits on until_merged (no
+// knowable deadline), or any notice is owed. The owed checks re-read the
+// chain and the notice rows AFTER delivery and fold them in, so an act
+// committed after delivery's own read is never settled over.
 func (s *Server) sweepWatchHoldRun(ctx context.Context, runID uuid.UUID, now time.Time) (bool, time.Time) {
 	warn := func(msg string, err error) {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, msg, slog.String("run_id", runID.String()), slog.String("error", err.Error()))
@@ -205,13 +245,13 @@ func (s *Server) sweepWatchHoldRun(ctx context.Context, runID uuid.UUID, now tim
 		warn("dispatch hold sweep: notice delivery failed; retried next tick", err)
 		return false, time.Time{}
 	}
-	until := time.Time{}
 	if rep.Outstanding > 0 {
-		if !now.Before(rep.NextDue) {
-			return false, time.Time{}
-		}
-		until = rep.NextDue
+		return false, time.Time{} // an owed notice: never settled, even one in flight elsewhere
 	}
+	if hook := holdSweepAfterDeliver; hook != nil {
+		hook(ctx, runID)
+	}
+	until := time.Time{}
 	read := s.cfg.AuditRepo
 	sets, err := read.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldSet)
 	if err != nil {
@@ -228,20 +268,24 @@ func (s *Server) sweepWatchHoldRun(ctx context.Context, runID uuid.UUID, now tim
 		warn("dispatch hold sweep: renewed read failed", err)
 		return false, time.Time{}
 	}
-	// A supersede whose release of the watch episode is missing owes a repair.
-	cleared := map[int64]bool{}
-	for _, c := range clears {
-		var p runDispatchHoldAuditPayload
-		if decodeHoldPayload(c, &p) && p.ClearsSetSequence > 0 {
-			cleared[p.ClearsSetSequence] = true
-		}
+	notices, err := read.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldNotice)
+	if err != nil {
+		warn("dispatch hold sweep: notice read failed", err)
+		return false, time.Time{}
+	}
+	// An act committed after delivery's read (a clear, a renewal) owes notices
+	// delivery never saw.
+	if holdNoticesOwed(sets, clears, renewals, notices) {
+		return false, time.Time{}
+	}
+	// EVERY supersede whose release is missing owes a repair, whichever set
+	// is latest.
+	if len(holdSupersedeReleasesOwed(sets, clears)) > 0 {
+		return false, time.Time{}
 	}
 	// The latest set, read WITHOUT the lapse derivation: a lapsed episode with
 	// no committed release still owes one.
 	if active := latestBySequence(sets); active != nil && !holdSweepEnded(active, clears) {
-		if f, ok := decodeHoldSetFields(active); ok && f.SupersedesWatchSetSequence > 0 && !cleared[f.SupersedesWatchSetSequence] {
-			return false, time.Time{}
-		}
 		var p runDispatchHoldAuditPayload
 		if decodeHoldPayload(active, &p) && len(p.UntilMerged) > 0 {
 			return false, time.Time{}

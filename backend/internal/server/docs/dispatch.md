@@ -437,7 +437,11 @@ INTERNAL categories only.
   clear would. REPAIR: when the second append is lost, the verb still answers
   200 `changed:true` (S2 holds the run) and the shared evaluator (every release
   caller above, the watch sweep included) appends the missing `{release:
-  superseded}` clear of S, guarded on "S still has no clear".
+  superseded}` clear of S, guarded on "S still has no clear". The repair walks
+  EVERY set carrying `supersedes_watch_set_sequence`, not only the latest: a
+  concurrent second supersede can commit S3 over S2 and release S2 before S1's
+  lost release is repaired, and S1's release and notice are still appended,
+  once.
 - **Hotfix exemption.** `walkRunDispatchHold` evaluates
   `watchHoldExemptForHotfix` ONCE, on the run BEING DISPATCHED (never on the
   ancestor that owns the hold). When it positively resolves to a hotfix item,
@@ -492,15 +496,21 @@ INTERNAL categories only.
   `WatchHoldSweepInterval` = 60 s, started in `serve.go`). Each tick lists
   EVERY `run_dispatch_hold_set` row (`ListAll`, no limit, no account filter,
   no time window) and keeps every run with a watch-protected row, TERMINAL
-  RUNS INCLUDED. For each it runs the shared evaluator (due expiry,
+  RUNS INCLUDED; it also lists every `run_dispatch_hold_cleared` and
+  `run_dispatch_hold_renewed` row for the cache key. For each it runs the shared evaluator (due expiry,
   `until_merged` or supersede-repair release), then `deliverHoldNotices`, then
   `evaluateWatchHoldDelay` once per distinct (account, delay key). The settled
-  cache (#5714 Q1) skips a run only while it holds the run's newest set
-  sequence AND the entry's DEADLINE (the earliest of the active episode's
-  effective expiry, a notice's retry due and the key's next delay multiple,
-  anchor settle or claim lease) has not passed; a run that owes a release, a
-  repair or a due notice, or whose active episode carries `until_merged`, is
-  never settled.
+  cache (#5714 Q1) skips a run only while it holds the run's newest hold-row
+  sequence across the set, cleared AND renewed categories (so any later clear
+  or renewal unsettles it, not only a new set) AND the entry's DEADLINE (the
+  active episode's effective expiry; for a key, its next delay multiple,
+  anchor settle or claim lease) has not passed. A run is never settled while
+  it owes a release, a supersede repair (of ANY superseded episode, not only
+  the latest set's) or ANY notice (never claimed, a claim with no outcome, or
+  a failed outcome under the 5-attempt cap), or while its active episode
+  carries `until_merged`. The owed checks re-read the chain and the notice
+  rows AFTER delivery, so an act committed between delivery's read and the
+  sweep's own read is never settled over.
 - **Run-bound exposure.** For a run-bound `mcp:run:` caller, `GET
   /v0/runs/{id}` blanks `setter`, `evidence_paths` and `expires_at` on an own
   or inherited hold, beside the existing blanking. Audit reads withhold
