@@ -853,6 +853,7 @@ func (s *Server) handleListGlobalAudit(w http.ResponseWriter, r *http.Request) {
 	// Repository all stop rows (E116.1 / #5710, V4): withheld from an
 	// anonymous caller, category-named read included.
 	entries = withholdAllStopFromAnonymous(entries, IdentityFrom(r.Context()))
+	entries = containCaptainRequestAuditEntries(entries) // ADR-159 D6 (#5936): captain_request_* payloads enveloped for every caller (captainrequest_audit.go)
 
 	page, nextCursor := pageOffset(entries, offset, limit)
 
