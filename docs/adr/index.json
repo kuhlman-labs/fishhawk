@@ -726,7 +726,8 @@
       "superseded_by": [],
       "amended_by": [
         "ADR-115",
-        "ADR-149"
+        "ADR-149",
+        "ADR-161"
       ],
       "applies_to": []
     },
@@ -2029,6 +2030,9 @@
       "amends": [
         "ADR-094"
       ],
+      "amended_by": [
+        "ADR-161"
+      ],
       "applies_to": []
     },
     {
@@ -2097,6 +2101,19 @@
       "superseded_by": [],
       "amends": [
         "ADR-086"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-161",
+      "title": "Configuration ownership: repository demand in the spec, runner supply, tenant entitlement",
+      "path": "docs/adr/161-configuration-ownership.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-063",
+        "ADR-154"
       ],
       "applies_to": []
     }
