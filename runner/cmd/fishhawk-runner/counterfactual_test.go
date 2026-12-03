@@ -1336,6 +1336,94 @@ func TestClassifyGoTestJSON_Dispositions(t *testing.T) {
 	}
 }
 
+// TestClassifyGoTestJSON_OOMKilled pins the gateOOMKilled arm (ADR-102 A2,
+// #5807): an OOM-attested run is error/test_command_failed whatever its
+// action stream says. Mechanism: each row's stream reads as something else
+// without the arm — a test-level fail as red, a compile OOM's build-fail as
+// build_failed (an exit-0 run is never inspected, so every row exits 1). The
+// control rows are the same streams on an executed run.
+func TestClassifyGoTestJSON_OOMKilled(t *testing.T) {
+	t.Parallel()
+	testFail := `{"Action":"fail","Package":"p","Test":"TestA"}` + "\n" + `{"Action":"fail","Package":"p"}` + "\n"
+	buildFail := `{"Action":"fail","Package":"p","FailedBuild":"p"}` + "\n"
+	for _, c := range []struct {
+		name        string
+		out         string
+		disp        gateDisposition
+		obs, reason string
+	}{
+		{"test_fail_oom", testFail, gateOOMKilled, cfOutcomeError, cfReasonTestCommandFailed},
+		{"build_fail_oom", buildFail, gateOOMKilled, cfOutcomeError, cfReasonTestCommandFailed},
+		{"test_fail_executed_control", testFail, gateExecuted, cfOutcomeRed, ""},
+		{"build_fail_executed_control", buildFail, gateExecuted, cfOutcomeError, cfReasonBuildFailed},
+	} {
+		if obs, reason := classifyGoTestJSON(c.out, 1, c.disp); obs != c.obs || reason != c.reason {
+			t.Errorf("%s: %q/%q, want %q/%q", c.name, obs, reason, c.obs, c.reason)
+		}
+	}
+}
+
+// TestCounterfactual_OOMKilledNeverRed drives the REAL phase (#5807): the
+// baseline and `go list` run for real, and the MUTATED run's exec reports a
+// test-level fail with gateOOMKilled. Without classifyGoTestJSON's arm that
+// fail reads red (a counterfactual the OOM proved nothing about); with it the
+// observation is error/test_command_failed.
+func TestCounterfactual_OOMKilledNeverRed(t *testing.T) {
+	t.Parallel()
+	repo, head, tree := newCFFixture(t)
+	x := newTestCFExecutor(t, repo)
+	x.exec = func(ctx context.Context, argv []string, dir, lc string, to time.Duration) (string, int, gateDisposition) {
+		if argv[1] == "list" {
+			return runBoundedGateArgvDisposed(ctx, argv, dir, lc, to)
+		}
+		out, code, disp := cfFakeGoTest(dir)
+		if code != 0 {
+			return out, code, gateOOMKilled
+		}
+		return out, code, disp
+	}
+	obs := runCF(t, x, repo, head, tree, replaceSpec(0, "ctl.go", pinnedFind, "return true", "^TestAllowed$"))
+	if obs[0].Baseline != cfOutcomeGreen {
+		t.Fatalf("baseline = %q, want green (the fixture must reach the mutated run)", obs[0].Baseline)
+	}
+	wantObs(t, obs[0], cfOutcomeError, cfReasonTestCommandFailed)
+}
+
+// TestControlBuilt_OOMKilled pins controlBuilt's gateOOMKilled arm (#5807):
+// an OOM-attested `go list` exiting 1 is error/test_command_failed, never
+// control_not_built. Mechanism: exit 1 alone reads control_not_built (the
+// executed control row), so only the arm distinguishes them.
+func TestControlBuilt_OOMKilled(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name        string
+		disp        gateDisposition
+		obs, reason string
+	}{
+		{"oom_killed", gateOOMKilled, cfOutcomeError, cfReasonTestCommandFailed},
+		{"executed_control", gateExecuted, cfOutcomeError, cfReasonControlNotBuilt},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			repo, head, tree := newCFFixture(t)
+			x := newTestCFExecutor(t, repo)
+			tests := 0
+			x.exec = func(ctx context.Context, argv []string, dir, lc string, to time.Duration) (string, int, gateDisposition) {
+				if argv[1] == "list" {
+					return "", 1, c.disp
+				}
+				tests++
+				return cfFakeGoTest(dir)
+			}
+			obs := runCF(t, x, repo, head, tree, replaceSpec(0, "ctl.go", pinnedFind, "return true", "^TestAllowed$"))
+			wantObs(t, obs[0], c.obs, c.reason)
+			if tests != 0 {
+				t.Errorf("go test runs = %d, want 0: a control not proved built runs nothing", tests)
+			}
+		})
+	}
+}
+
 func TestCounterfactual_GateDispositionNeverRed(t *testing.T) {
 	t.Parallel()
 	repo, head, tree := newCFFixture(t)

@@ -352,6 +352,46 @@ func TestBuildArgv_IncompleteSpec(t *testing.T) {
 	}
 }
 
+// TestBuildArgv_RetainOnExit (#5807, ADR-102 A2.1): a retained spec drops
+// --rm and labels the container right after --name, and is otherwise exactly
+// the default argv; the zero value keeps `run --rm --name` (TestBuildArgv_Golden
+// pins the full default shape byte-for-byte).
+func TestBuildArgv_RetainOnExit(t *testing.T) {
+	m := newMounts(t)
+	policy := MountPolicy{Permitted: []string{m.root}}
+	base := specFor(m, Runtime{Kind: KindDocker, Safe: true})
+	base.Resources = Resources{Memory: "512m"}
+	def, err := base.BuildArgv(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retained := base
+	retained.RetainOnExit = true
+	got, err := retained.BuildArgv(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idx(got, "--rm") >= 0 {
+		t.Fatalf("retained argv carries --rm: %q", got)
+	}
+	head := []string{"docker", "--host", "unix://" + testSock, "run", "--name", "fishhawk-gate-0a1b2c3d4e5f", "--label", GateContainerLabel, "--network=none"}
+	if !reflect.DeepEqual(got[:len(head)], head) {
+		t.Fatalf("retained argv head = %q, want %q", got[:len(head)], head)
+	}
+	if GateContainerLabel != "org.fishhawk.gate-container=1" {
+		t.Fatalf("GateContainerLabel = %q", GateContainerLabel)
+	}
+	// Apart from the run alternative the two argvs are identical.
+	wantDefault := append(append([]string{}, got[:4]...), "--rm", "--name", "fishhawk-gate-0a1b2c3d4e5f")
+	wantDefault = append(wantDefault, got[len(head)-1:]...)
+	if !reflect.DeepEqual(def, wantDefault) {
+		t.Fatalf("default argv differs beyond the run alternative\n got %q\nwant %q", def, wantDefault)
+	}
+	if idx(def, "--label") >= 0 {
+		t.Fatalf("default argv carries a label: %q", def)
+	}
+}
+
 func TestKillArgv(t *testing.T) {
 	s := ContainerSpec{Runtime: Runtime{Kind: KindPodman, SocketPath: "/run/user/501/podman/podman.sock"}, Name: "fishhawk-gate-abc"}
 	if got := s.KillArgv(); !reflect.DeepEqual(got, []string{"podman", "--url", "unix:///run/user/501/podman/podman.sock", "rm", "-f", "fishhawk-gate-abc"}) {

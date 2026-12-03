@@ -610,6 +610,94 @@ func TestVerifyRunEvidence_NoVerdict_MatchesSharedWireGolden(t *testing.T) {
 	}
 }
 
+// gateVerifyRunOOMKilledEvent is the ONE fixed OOM-attested committed-tree
+// verify_run the shared golden testdata/wire/gate_verify_run_oom_killed.json
+// pins (#5807, ADR-102 A2): exit 1, outcome failed, an output ending in the
+// runner-authored OOM trailer, stamped by stampVerifyRunNoVerdict exactly as
+// runVerifyCommittedTreeEnv's final return stamps a gateOOMKilled run.
+func gateVerifyRunOOMKilledEvent() agent.Event {
+	return stampVerifyRunNoVerdict(verifyRunEvent("scripts/verify-change",
+		"0123456789abcdef0123456789abcdef01234567",
+		"89abcdef0123456789abcdef0123456789abcdef", 1,
+		"--- FAIL: TestBig (0.10s)\nFAIL\n"+gateOOMKilledTrailer("512m", []string{"gate container fishhawk-gate-0123456789ab"}),
+		"failed"), gateOOMKilled)
+}
+
+// TestVerifyRunEvidence_OOMKilled_MatchesSharedWireGolden pins the runner half
+// of the #5807 cross-boundary seam on FIXED BYTES: composeGateEvidence over
+// the stamped OOM-attested run is byte-equal to the shared golden the
+// backend's trace test (slice 3) ships through the real trace handler. The
+// last verify_run of a fix loop is never superseded, so the golden carries no
+// superseded key.
+func TestVerifyRunEvidence_OOMKilled_MatchesSharedWireGolden(t *testing.T) {
+	want, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", "gate_verify_run_oom_killed.json"))
+	if err != nil {
+		t.Fatalf("read shared golden: %v", err)
+	}
+	p := decodeEvidence(t, composeGateEvidence([]agent.Event{gateVerifyRunOOMKilledEvent()}, 1))
+	if len(p.VerifyRuns) != 1 {
+		t.Fatalf("verify_runs = %d, want 1", len(p.VerifyRuns))
+	}
+	got, err := json.Marshal(p.VerifyRuns[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, bytes.TrimSpace(want)) {
+		t.Fatalf("verify run bytes drifted from the shared golden:\n got %s\nwant %s", got, bytes.TrimSpace(want))
+	}
+	r := p.VerifyRuns[0]
+	if r.NoVerdict != noVerdictOOMKilled || r.Outcome != "failed" || r.ExitCode != 1 || r.Superseded {
+		t.Errorf("run = no_verdict %q outcome %q exit %d superseded %v, want oom_killed/failed/1/false", r.NoVerdict, r.Outcome, r.ExitCode, r.Superseded)
+	}
+	if !strings.Contains(r.OutputTail, "gate container OOM-killed, no verdict") || !strings.Contains(r.OutputTail, "FISHHAWK_GATE_MEMORY=512m") {
+		t.Errorf("output tail lost the OOM trailer: %q", r.OutputTail)
+	}
+}
+
+// gateDiffCoverageNotMeasuredEvidence is the ONE fixed not_measured
+// diff-coverage record the shared golden
+// testdata/wire/diff_coverage_not_measured_evidence.json pins (#5807): the
+// evidence measureDiffCoverage returns for an OOM-attested coverage command
+// under FISHHAWK_GATE_MEMORY=512m.
+func gateDiffCoverageNotMeasuredEvidence() diffCoverageEvidence {
+	ev := diffCoverageEvidence{Outcome: "failed", Command: "make coverage", ReportPath: "coverage.lcov", BaseRef: "main", ExitCode: 1}
+	ev.Outcome = diffCoverageNotMeasuredOutcome
+	ev.Reason = fmt.Sprintf("%s: diff-coverage command %q was killed by the kernel's out-of-memory killer inside its gate container under the runner's memory bound FISHHAWK_GATE_MEMORY=%s (runtime-attested, ADR-102 A2); coverage was NOT measured — raise or unset FISHHAWK_GATE_MEMORY on the runner host, then retry the stage in place",
+		verifyGateOOMKilledLead, ev.Command, "512m")
+	return ev
+}
+
+// TestDiffCoverageEvidence_NotMeasured_MatchesSharedWireGolden pins the runner
+// half of the not_measured seam on FIXED BYTES: composeGateEvidence folds the
+// record byte-equal to the shared golden the backend's trace test decodes,
+// and the fixed reason is exactly what diffCoverageOOMKilledReason renders
+// under a 512m bound.
+func TestDiffCoverageEvidence_NotMeasured_MatchesSharedWireGolden(t *testing.T) {
+	boundedContainerState(t, "512m", false)
+	fixed := gateDiffCoverageNotMeasuredEvidence()
+	if r := diffCoverageOOMKilledReason(fixed.Command); r != fixed.Reason {
+		t.Fatalf("the golden's reason drifted from diffCoverageOOMKilledReason:\n got %q\nwant %q", fixed.Reason, r)
+	}
+	want, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", "diff_coverage_not_measured_evidence.json"))
+	if err != nil {
+		t.Fatalf("read shared golden: %v", err)
+	}
+	p := decodeEvidence(t, composeGateEvidence([]agent.Event{diffCoverageEvent(fixed)}, 0))
+	if p.DiffCoverage == nil {
+		t.Fatal("DiffCoverage = nil, want the folded not_measured record")
+	}
+	got, err := json.Marshal(p.DiffCoverage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, bytes.TrimSpace(want)) {
+		t.Fatalf("diff_coverage bytes drifted from the shared golden:\n got %s\nwant %s", got, bytes.TrimSpace(want))
+	}
+	if p.DiffCoverage.Outcome != diffCoverageNotMeasuredOutcome {
+		t.Errorf("outcome = %q, want %q", p.DiffCoverage.Outcome, diffCoverageNotMeasuredOutcome)
+	}
+}
+
 func TestComposeGateEvidence_AbsorbedRunMarkedSuperseded(t *testing.T) {
 	// Absorbed-then-passed: the verify-fix loop ran the gate, it failed, the
 	// agent fixed the tree, and the re-run passed (#1205). The first

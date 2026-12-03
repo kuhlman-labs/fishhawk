@@ -515,6 +515,41 @@ func TestFanin_TimeoutAndGateErrorsInconclusive(t *testing.T) {
 	})
 }
 
+// TestFanin_OOMKilledInconclusive pins faninTestPackage's gateOOMKilled
+// pre-check (ADR-102 A2, #5807): a package exec the runtime attests was
+// OOM-killed, whose output carries a test-level FAIL (and, in the second row,
+// a compile OOM's build failure), is package error / gate_oom_killed and the
+// job is inconclusive / execution_error — never fail, never pass. The
+// executed_control row is the same output on an executed run: fail.
+func TestFanin_OOMKilledInconclusive(t *testing.T) {
+	t.Parallel()
+	f := newScanFixture(t)
+	for _, tc := range []struct {
+		name          string
+		out           string
+		disp          gateDisposition
+		verdict       string
+		verdictReason string
+		pkgOutcome    string
+		pkgReason     string
+	}{
+		{"test_fail_oom", t2jFail, gateOOMKilled, sjVerdictInconclusive, sjReasonExecutionError, faninPkgError, faninReasonGateOOMKilled},
+		{"build_fail_oom", t2jBuildFail, gateOOMKilled, sjVerdictInconclusive, sjReasonExecutionError, faninPkgError, faninReasonGateOOMKilled},
+		{"executed_control", t2jFail, gateExecuted, sjVerdictFail, "", faninPkgFail, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r, rec := faninRun(t, f, []string{"."}, "a")
+			rec.out, rec.code, rec.disp = tc.out, 1, tc.disp
+			o := executeFaninJob(context.Background(), r)
+			p := o.Evidence.(sjFaninEvidence).Packages[0]
+			if o.Verdict != tc.verdict || o.Reason != tc.verdictReason || p.Outcome != tc.pkgOutcome || p.Reason != tc.pkgReason {
+				t.Fatalf("verdict %s/%s package %+v; want %s/%s with %s/%s", o.Verdict, o.Reason, p, tc.verdict, tc.verdictReason, tc.pkgOutcome, tc.pkgReason)
+			}
+		})
+	}
+}
+
 // TestFanin_UnresolvableSliceInconclusive: a slice SHA the source does not
 // hold is an error slice, packages are skipped and the reason names it.
 func TestFanin_UnresolvableSliceInconclusive(t *testing.T) {
@@ -904,6 +939,48 @@ func TestCrosscheck_GoTestProbeAndCompareRuns(t *testing.T) {
 		t.Fatalf("go_test probe ran in the compare-run clone %s", execs[0].dir)
 	}
 	rec.assertC3(t)
+}
+
+// TestCrosscheck_GoTestProbeOOMKilled pins probeGoTest's gateOOMKilled
+// pre-check (ADR-102 A2, #5807): a go_test probe that EXPECTS `fail`, whose
+// exec the runtime attests was OOM-killed with a test-level FAIL in its
+// output, is observed error / gate_oom_killed and unmatched, and the
+// crosscheck is inconclusive / probe_error — never a matched fail. The
+// executed_control row is the same output on an executed run: observed fail,
+// matched, pass.
+func TestCrosscheck_GoTestProbeOOMKilled(t *testing.T) {
+	t.Parallel()
+	f := newScanFixture(t)
+	for _, tc := range []struct {
+		name          string
+		disp          gateDisposition
+		verdict       string
+		verdictReason string
+		observed      string
+		reason        string
+		matched       bool
+	}{
+		{"oom_killed", gateOOMKilled, sjVerdictInconclusive, sjReasonProbeError, probeObservedError, faninReasonGateOOMKilled, false},
+		{"executed_control", gateExecuted, sjVerdictPass, "", probeObservedFail, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r, rec := crosscheckRun(t, f, map[string]any{
+				"questions": []any{
+					probeQ("answer-breaks", "fail", map[string]any{"go_test": map[string]any{"tests": map[string]any{"run": "^TestAnswer$", "package": "."}}}),
+				},
+			})
+			rec.out, rec.code, rec.disp = t2jFail, 1, tc.disp
+			o := executeCrosscheckJob(context.Background(), r)
+			if o.Verdict != tc.verdict || o.Reason != tc.verdictReason {
+				t.Fatalf("verdict %s/%s, want %s/%s (%+v)", o.Verdict, o.Reason, tc.verdict, tc.verdictReason, o.Evidence)
+			}
+			q := o.Evidence.(sjCrosscheckEvidence).Questions[0]
+			if q.Observed != tc.observed || q.Reason != tc.reason || q.Matched != tc.matched {
+				t.Fatalf("question %+v, want observed %s reason %q matched %v", q, tc.observed, tc.reason, tc.matched)
+			}
+		})
+	}
 }
 
 func TestCrosscheck_RefusesInvalidInputsAndHead(t *testing.T) {

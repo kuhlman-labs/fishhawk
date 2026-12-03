@@ -31,7 +31,7 @@ import (
 //
 // These cross gateiso → the runner wiring (runBoundedGateArgv,
 // runVerifyCommittedTree, runVerifyFixLoop) → a REAL container runtime and
-// the pinned image. Every docker-gated fixture (a)–(g), (k)–(m), (o)–(s) skips with
+// the pinned image. Every docker-gated fixture (a)–(g), (k)–(m), (o)–(t) skips with
 // the detected reason when no safe runtime or the image is unavailable, and
 // increments dockerFixturesRan at its END so main_test.go's TestMain
 // sentinel (approval condition 3) turns an all-skipped run on a docker host
@@ -1915,10 +1915,18 @@ func TestGateContainer_ResourceBoundsApplied(t *testing.T) {
 		})
 		prevExec := execBoundedHostArgvFn
 		execBoundedHostArgvFn = func(ctx context.Context, argv []string, dir string, env []string, timeout time.Duration) (string, int, bool) {
-			if len(argv) < 7 || argv[3] != "run" || argv[4] != "--rm" || argv[5] != "--name" {
+			// The gate run: `run --rm --name <n>` unbounded, or the retained
+			// `run --name <n> --label org.fishhawk.gate-container=1` a
+			// memory-bounded runner renders (#5807).
+			name := ""
+			switch {
+			case len(argv) > 6 && argv[3] == "run" && argv[4] == "--rm" && argv[5] == "--name":
+				name = argv[6]
+			case len(argv) > 7 && argv[3] == "run" && argv[4] == "--name" && argv[6] == "--label" && argv[7] == gateiso.GateContainerLabel:
+				name = argv[5]
+			default:
 				return prevExec(ctx, argv, dir, env, timeout)
 			}
-			name := argv[6]
 			done := make(chan struct{})
 			type polled struct {
 				in  boundsInspect
@@ -1992,6 +2000,95 @@ func TestGateContainer_ResourceBoundsApplied(t *testing.T) {
 		}
 		if got := outputField(res.out, "GOMAXPROCS"); got != "" {
 			t.Errorf("unbounded gate GOMAXPROCS = %q, want empty (nothing pins it):\n%s", got, res.out)
+		}
+	})
+	dockerFixturesRan++
+}
+
+// (t) TestGateContainer_OOMKilledClassified (ADR-102 A2, #5807): the
+// cross-boundary proof that a REAL runtime's State.OOMKilled reaches the
+// runner's disposition. Under FISHHAWK_GATE_MEMORY=64m the gate shell
+// captures 536870912 bytes in a shell variable — so the shell itself must
+// hold them — and the kernel OOM-kills it: the exec is gateOOMKilled, its
+// output ends with the trailer naming FISHHAWK_GATE_MEMORY=64m, the runtime's
+// own inspect answered `true`, and the retained container is gone afterwards.
+// Control (A2.3, approval C2): a NON-init child shell SIGKILLs itself (PID 1
+// would drop the signal), the gate exits 137, the runtime answers `false`
+// and the exec stays gateExecuted — so the OOM arm discriminates on the
+// runtime attestation, not on exit 137.
+func TestGateContainer_OOMKilledClassified(t *testing.T) {
+	rt, image := requireGateImage(t)
+	type armResult struct {
+		out, name string
+		code      int
+		disp      gateDisposition
+		inspect   []string // the runner's OOMKilled inspect answers, in order
+		log       string
+	}
+	runArm := func(t *testing.T, cmd string) armResult {
+		t.Helper()
+		var logBuf strings.Builder
+		st, err := configureGateIsolation(fakeEnv(map[string]string{
+			gateIsolationModeEnvVar: "container", gateImageEnvVar: image, gateCacheEnvVar: "off",
+			gateMemoryEnvVar: "64m"}), gateiso.DefaultProbes(), &logBuf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.detect = func(context.Context, gateiso.Probes) gateiso.Runtime { return rt }
+		installGateState(t, st)
+		var res armResult
+		prevAux := execGateAuxArgvFn
+		execGateAuxArgvFn = func(ctx context.Context, argv []string, dir string, env []string, timeout time.Duration) (string, int, bool) {
+			out, code, timedOut := prevAux(ctx, argv, dir, env, timeout)
+			if len(argv) > 4 && argv[3] == "container" && argv[4] == "inspect" {
+				res.inspect = append(res.inspect, strings.TrimSpace(out))
+			}
+			return out, code, timedOut
+		}
+		t.Cleanup(func() { execGateAuxArgvFn = prevAux })
+		calls := recordHostExec(t)
+		res.out, res.code, res.disp = runBoundedGateCommandDisposed(context.Background(), cmd, t.TempDir(), filepath.Join(t.TempDir(), "lc"), scaledD(3*time.Minute))
+		run := containerRunArgv(t, *calls)
+		if len(run) < 8 || run[4] != "--name" || run[6] != "--label" || run[7] != gateiso.GateContainerLabel {
+			t.Fatalf("bounded gate run is not the retained, labelled shape: %q", run)
+		}
+		res.name = run[5]
+		t.Cleanup(func() { _, _ = runtimeHostCmd(t, rt, "rm", "-f", res.name) }) // belt and braces
+		res.log = logBuf.String()
+		if left, err := runtimeHostCmd(t, rt, "ps", "-aq", "--filter", "name="+res.name); err != nil || strings.TrimSpace(left) != "" {
+			t.Errorf("retained gate container %s still listed after the exec (err %v): %q", res.name, err, left)
+		}
+		return res
+	}
+	t.Run("oom", func(t *testing.T) {
+		// ONE backslash reaches the shell (approval C3): tr turns NULs into
+		// bytes $(...) keeps, so the shell must hold all 536870912 of them.
+		res := runArm(t, `x=$(head -c 536870912 /dev/zero | tr '\0' a); echo ${#x}`)
+		if res.disp != gateOOMKilled {
+			t.Fatalf("disp = %s (exit %d, inspect %q), want oom_killed:\n%s\nlog:\n%s", res.disp, res.code, res.inspect, res.out, res.log)
+		}
+		if len(res.inspect) == 0 || res.inspect[0] != "true" {
+			t.Errorf("runtime inspect answers = %q, want the gate container attested true", res.inspect)
+		}
+		if res.code <= 0 {
+			t.Errorf("exit = %d, want a non-zero runtime exit", res.code)
+		}
+		if want := gateOOMKilledTrailer("64m", []string{"gate container " + res.name}); !strings.HasSuffix(res.out, want) {
+			t.Errorf("output does not end with the trailer %q:\n%s", want, res.out)
+		}
+	})
+	t.Run("plain_sigkill_control", func(t *testing.T) {
+		// A CHILD shell kills itself; the trailing commands keep the outer
+		// shell (PID 1) from exec'ing it, so the kill is not dropped.
+		res := runArm(t, `sh -c 'kill -KILL $$'; rc=$?; echo child-exit=$rc; exit $rc`)
+		if res.disp != gateExecuted || res.code != 137 {
+			t.Fatalf("(code, disp) = (%d, %s), want (137, executed):\n%s\nlog:\n%s", res.code, res.disp, res.out, res.log)
+		}
+		if len(res.inspect) != 1 || res.inspect[0] != "false" {
+			t.Errorf("runtime inspect answers = %q, want exactly one false (a plain SIGKILL is not an OOM kill)", res.inspect)
+		}
+		if strings.Contains(res.out, "OOM-killed") || !strings.Contains(res.out, "child-exit=137") {
+			t.Errorf("output = %q, want the child's 137 and no OOM trailer", res.out)
 		}
 	})
 	dockerFixturesRan++

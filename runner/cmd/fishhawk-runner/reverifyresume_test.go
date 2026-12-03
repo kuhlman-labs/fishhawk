@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -305,6 +306,44 @@ func TestReverifyHeldCommit(t *testing.T) {
 			}
 			if res.output != tc.script[tc.wantCalls-1].out {
 				t.Errorf("output = %q, want the LAST run's", res.output)
+			}
+		})
+	}
+}
+
+// TestReverifyHeldCommit_OOMKilled pins the gateOOMKilled arm (ADR-102 A2,
+// #5807): a held-commit verify whose memory-bounded gate container the
+// runtime attests was OOM-killed is reverify_gate_not_executed (category C,
+// transient) naming the runner's FISHHAWK_GATE_MEMORY bound, with no in-place
+// re-run (A2.2). Mechanism: the output carries a FAIL inside the change's
+// scope package and no infra signature, so without the arm it would read
+// reverify_failed_in_change (permanent). The infra-signature row pins that
+// the OOM never buys the #2645 re-run either.
+func TestReverifyHeldCommit_OOMKilled(t *testing.T) {
+	installGateState(t, containerStateEnv(t, "img:1", "/nonexistent/daemon.sock", io.Discard, map[string]string{gateMemoryEnvVar: "512m"}))
+	inScope := "--- FAIL: TestWidget (0.01s)\nFAIL\tgithub.com/kuhlman-labs/fishhawk/runner/cmd/widget\t0.1s\n"
+	infra := "lint: " + golangciLintLockSignature + "\n"
+	for _, tc := range []struct {
+		name string
+		out  string
+	}{
+		{"in_scope_fail_output", inScope},
+		{"infra_signature_output_no_rerun", infra},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sets, _ := withScriptedReverify(t, []scriptedVerify{{out: tc.out, outcome: "failed", disp: gateOOMKilled}})
+			h := reverifyHeld{repoDir: t.TempDir(), verifyCmd: "scripts/test verify", heldSHA: "held-5807",
+				scopeFiles: []upload.ScopeFile{{Path: "runner/cmd/widget/w.go", Operation: "modify"}}}
+			res := reverifyHeldCommit(context.Background(), h, time.Minute)
+			if len(*sets) != 1 || res.runs != 1 {
+				t.Fatalf("verify calls = %d (runs %d), want 1: an OOM-killed gate is never re-run in place", len(*sets), res.runs)
+			}
+			v := res.verdict
+			if v.token != reverifyGateNotExecuted || v.category != "C" || v.permanent {
+				t.Fatalf("verdict = %+v, want %s / C / transient", v, reverifyGateNotExecuted)
+			}
+			if !strings.Contains(v.detail, "OOM-killed") || !strings.Contains(v.detail, "FISHHAWK_GATE_MEMORY=512m") {
+				t.Errorf("detail %q does not name the OOM kill and FISHHAWK_GATE_MEMORY=512m", v.detail)
 			}
 		})
 	}
