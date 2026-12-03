@@ -453,6 +453,10 @@ func registerTools(srv *mcp.Server, resolver *runResolver) {
 	// merge-queue entry's merge intent, beside the promote and the read that
 	// shows the yield; it unblocks an inline fishhawk_merge_run.
 	registerWithdrawMergeIntent(srv, resolver)
+	// ADR-156 (E115.25 / #5886): the operator merge window open / release
+	// for a run-less pull request, beside the merge-queue verbs whose line
+	// it waits for; fishhawk_get_merge_queue shows its merge_window block.
+	registerMergeWindow(srv, resolver)
 	// ADR-151 D3 (E116.3 / #5712): the side-effect-free repository watch
 	// status read, beside the merge-queue read it composes.
 	registerGetWatchStatus(srv, resolver)

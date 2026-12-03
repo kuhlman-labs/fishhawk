@@ -1,0 +1,14 @@
+id: scenario:issue-5886/merge-window-local-validation
+statement: Calling fishhawk_merge_window with action open and no base_ref, or action release with a non-UUID window_id, returns a tool error naming the missing or invalid field, without reaching the merge-window REST route.
+verify_hint: 'MCP tool result: tools/call fishhawk_merge_window {action: open, repo: <repo>, pr_number: 1} on the preview /mcp route returns isError with base_ref named; the preview audit feed shows no merge_window_opened row.'
+steps: 'The hosted /mcp route refuses every fishhawk_merge_window call from a run-bound token at the scope gate, so I built a stdio fishhawk-mcp from the sanctioned checkout 56c1a78fd (sha256:59dc39fa…). I ran it with FISHHAWK_BACKEND_URL=http://localhost:8090 and FISHHAWK_API_TOKEN=<run-bound fhm_ from plan-gate-parked>, sent initialize, then made these tools/call fishhawk_merge_window calls: (a) {action:open, repo:kuhlman-labs/fishhawk, pr_number:1}; (b) {action:release, repo, window_id:''not-a-uuid''}; (c) {action:release, repo} with no window_id; (d) {action:frobnicate, repo}. Controls: (e) open with base_ref main and pr_number 1; (f) release with a well-formed random UUID. A local proxy for counting requests was blocked by the sandbox egress allow-list, so I used the token as the discriminator: any call that reaches the REST route is refused run_token_forbidden.'
+assertions:
+    expected: Tool error naming the missing or invalid field, without reaching the merge-window REST route.
+    observed_at_record: '(a) isError ''base_ref is required for action=open: the base the run-less pull request targets''. (b) isError ''window_id "not-a-uuid" is not a valid UUID (action=release): invalid UUID length: 10''. (c) isError ''window_id is required for action=release: read it from fishhawk_get_merge_queue''s merge_window block''. (d) isError ''action "frobnicate" is not supported: use open or release''. Controls (e) and (f) return ''HTTP 403 (run_token_forbidden)'', which proves the REST route is reached only when local validation passes. Calls (a) to (d) never reached it.'
+    repro_handle: env FISHHAWK_BACKEND_URL=http://localhost:8090 FISHHAWK_API_TOKEN=<fhm_> fishhawk-mcp; tools/call fishhawk_merge_window {"action":"open","repo":"kuhlman-labs/fishhawk","pr_number":1}
+origin:
+    issue: 5886
+    pr: 6014
+    run_id: d8216b5f-a5b7-4b7f-883f-8b34b2ab0c44
+    head_sha: 56c1a78fd8baceb0dd753242c2ec21bcdd20012e
+    recorded_at: 2026-12-03T19:24:30Z

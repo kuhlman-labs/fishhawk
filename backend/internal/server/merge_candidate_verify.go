@@ -296,6 +296,13 @@ type mergeCandidateVerifiedPayload struct {
 	// from the row when the producer observed nothing. present is the runner's
 	// SELF-ASSERTED advertisement, not proof of capability.
 	RunnerTrainCapability string `json:"runner_train_capability,omitempty"`
+	// PatchCoverageOutcome (#5825, ADR-157 D2(b)) is the pass's
+	// nonce-attested patch-coverage outcome, normalized onto the closed set
+	// (normalizePatchCoverageOutcome). Stamped ONLY on passed and failed rows
+	// (mergeCandidatePatchCoverage), like gate_shape; absent on not_executed
+	// rows, on an operator re-run's void row, and when the runner sent none.
+	// PRODUCER-ATTESTED by the head tree's own scripts/test, not observed.
+	PatchCoverageOutcome string `json:"patch_coverage_outcome,omitempty"`
 	// MergeWindowID (ADR-156 W1, #5753) is set ONLY on a not_executed row a
 	// slot-grant window refusal settled: the operator merge window that
 	// stood. recordMergeCandidateVerifiedEvidenceAt routes such a row to the
@@ -322,11 +329,15 @@ type mergeCandidateVerifiedPayload struct {
 // derives it (present when the report request advertised the train
 // capability, absent when a train pass was refused to a runner lacking it)
 // and records it as the row's runner_train_capability. Empty records nothing.
+//
+// PatchCoverageOutcome (#5825) is the runner-reported, nonce-attested
+// patch-coverage outcome; the row records it only for an executed result.
 type mergeCandidateOutputEvidence struct {
-	Tail            string
-	Failures        string
-	Summary         *mergeCandidateFailureSummary
-	TrainCapability string
+	Tail                 string
+	Failures             string
+	Summary              *mergeCandidateFailureSummary
+	TrainCapability      string
+	PatchCoverageOutcome string
 	// MergeWindowID (ADR-156 W1, #5753) is the operator merge window a
 	// slot-grant refusal settled the pass under; recorded as the row's
 	// merge_window_id. nil records nothing.
@@ -852,6 +863,7 @@ func (s *Server) recordMergeCandidateVerifiedEvidenceAt(ctx context.Context, run
 		CandidateID:           trigger.CandidateID,
 		DiffBaseSHA:           trigger.DiffBaseSHA,
 		RunnerTrainCapability: ev.TrainCapability,
+		PatchCoverageOutcome:  mergeCandidatePatchCoverage(result, ev.PatchCoverageOutcome),
 		MergeWindowID:         ev.MergeWindowID,
 	})
 	if err != nil {
@@ -919,6 +931,20 @@ func mergeCandidateGateShape(result string) (shape, source string) {
 		return mergeCandidateGateShapeFull, mergeCandidateGateShapeSourceContracted
 	}
 	return "", ""
+}
+
+// mergeCandidatePatchCoverage is the patch_coverage_outcome a recorded row
+// carries (#5825): the normalized reported outcome for an executed pass
+// (passed or failed, mirroring mergeCandidateGateShape) and "" — the key
+// omitted — for every other result. A not_executed row bound no verdict, so
+// an outcome the runner sent with it (or with a report the backend demoted to
+// not_executed) is not recorded.
+func mergeCandidatePatchCoverage(result, reported string) string {
+	switch result {
+	case mergeCandidateResultPassed, mergeCandidateResultFailed:
+		return normalizePatchCoverageOutcome(reported)
+	}
+	return ""
 }
 
 // boundMergeCandidateTail keeps the LAST mergeCandidateOutputTailMax bytes of

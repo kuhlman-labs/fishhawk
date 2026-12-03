@@ -2370,6 +2370,15 @@ Notes:
   recognized value (an absent or unknown value omits the key). It records whether the
   fix-up collapsed to a deterministic git-apply of the routed concerns' suggested
   patches or fell back to the agent.
+  Since #5825 the payload, and the success ship's `pull_request_opened` payload
+  (`server/pullrequest.go::handleShipPullRequest`, including its #1396 heal
+  re-append), additionally carry an optional `patch_coverage_outcome` — one of
+  `passed` | `not_applicable` | `skipped` | `failed` — the runner's nonce-attested
+  patch-coverage outcome of the deciding full verify (ADR-157 D2(b)). The runner
+  sends it only to a backend whose prompt response advertised
+  `supports_patch_coverage_outcome`; an absent key omits it from the row, and an
+  unrecognized value is recorded as `skipped`. It adds a payload key, not a
+  comment surface: neither kind's rendering changes.
   It is the durable record of which commit the fix-up landed onto the open PR; it
   drives the fix-up stage's terminal transition but posts nothing to the issue
   thread (the existing PR's sticky status comment is refreshed via the separate

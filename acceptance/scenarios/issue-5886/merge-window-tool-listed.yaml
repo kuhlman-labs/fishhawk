@@ -1,0 +1,14 @@
+id: scenario:issue-5886/merge-window-tool-listed
+statement: The MCP server's tools/list includes fishhawk_merge_window, whose description leads with WHEN, names write:runs, the in_effect state and fishhawk_get_merge_queue, and states that an omitted bound takes fishhawkd's configured default.
+verify_hint: 'MCP tool result: POST a JSON-RPC tools/list to the preview''s /mcp route with the operator token and read the fishhawk_merge_window entry''s description.'
+steps: 'Minted a run-bound fhm_ token: POST /v0/dev/fixtures plan-gate-parked, signing-key, dev/sign ''{}'', mcp-token. POSTed a JSON-RPC tools/list to http://localhost:8090/mcp with Mcp-Protocol-Version 2026-07-28, the Mcp-Method header and the _meta protocolVersion/clientCapabilities/clientInfo fields. Read the fishhawk_merge_window entry. No operator token was available; tools/list is not scope-filtered.'
+assertions:
+    expected: Description leads with WHEN, names write:runs, in_effect and fishhawk_get_merge_queue, and states that an omitted bound takes the configured default.
+    observed_at_record: '93 tools, including fishhawk_merge_window. The description begins ''WHEN: a run-less pull request ... must be merged on the forge between merge-queue line turns''. It names write:runs (''open and release need write:runs on an operator token'') and in_effect (''watch merge_window.state on fishhawk_get_merge_queue base_ref=<base> (read:audit) until it is in_effect''). It states ''Bounds: omit a bound to take fishhawkd''s configured default ... This tool never hardcodes a default.'' It also lists watch_route_forbidden and watch_tool_forbidden, read:audit for the watch step, and ADR-156 D2.'
+    repro_handle: POST /mcp {"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{...}}} with an fhm_ bearer and the MCP 2026-07-28 headers
+origin:
+    issue: 5886
+    pr: 6014
+    run_id: d8216b5f-a5b7-4b7f-883f-8b34b2ab0c44
+    head_sha: 56c1a78fd8baceb0dd753242c2ec21bcdd20012e
+    recorded_at: 2026-12-03T19:24:30Z

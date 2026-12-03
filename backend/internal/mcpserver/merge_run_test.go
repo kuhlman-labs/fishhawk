@@ -190,6 +190,12 @@ type mergeRunFakeBackend struct {
 	// the backstop's final-read-wins branch is actually driven.
 	auditReadCalls         int
 	auditEntriesAfterReads int
+	// onMergePollRead, when set, is called OUTSIDE mu on every terminal-merge
+	// audit read (not the acceptance_reopened advisory read) with that read's
+	// 1-based count. runMergeAdvisory uses it as the explicit synchronization
+	// point that expires the tool's ctx once the wait loop polls, so no
+	// wall-clock bound decides which arm the tool takes (#5825 fix-up).
+	onMergePollRead func(n int)
 	// auditStatuses is a queue of HTTP statuses for successive audit GETs
 	// (default 200 when exhausted) — a test injects a transient 500 to drive
 	// the poll loop's "keep polling on a transient transport error" branch.
@@ -343,6 +349,7 @@ func newMergeRunFakeBackend(t *testing.T, fb *mergeRunFakeBackend) *httptest.Ser
 			return
 		}
 		fb.auditReadCalls++
+		readN, onPoll := fb.auditReadCalls, fb.onMergePollRead
 		status := http.StatusOK
 		if fb.auditReadCalls <= len(fb.auditStatuses) {
 			status = fb.auditStatuses[fb.auditReadCalls-1]
@@ -357,6 +364,9 @@ func newMergeRunFakeBackend(t *testing.T, fb *mergeRunFakeBackend) *httptest.Ser
 			}
 		}
 		fb.mu.Unlock()
+		if onPoll != nil {
+			onPoll(readN)
+		}
 		if status != http.StatusOK {
 			w.WriteHeader(status)
 			return
@@ -1376,16 +1386,38 @@ func mergeAdvisoryFake(accState string, reopenedStageID string) *mergeRunFakeBac
 
 func runMergeAdvisory(t *testing.T, fb *mergeRunFakeBackend) MergeRunOutput {
 	t.Helper()
+	// The timeout arm is reached DETERMINISTICALLY (#5825 fix-up). The ctx
+	// carries no test-relevant deadline, so the pre-wait reads (the pre-flight
+	// GetRun and the merge POST) cannot lose a wall-clock race on a starved
+	// host. The fake expires it at the wait loop's FIRST POLL TICK: the
+	// audit read after awaitMergeTerminal's fast path, which issues one read
+	// per mergeRunCategories category. pollCtx derives from ctx and the arm
+	// keys on pollCtx.Done() alone (never on the Err kind), so cancelling ctx
+	// drives exactly the arm an expired deadline does. The 2-minute bound is
+	// a hang guard, not a trigger: the fired check below refuses a timeout it
+	// decided.
+	base, stop := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer stop()
+	ctx, expire := context.WithCancel(base)
+	defer expire()
+	fastPathReads := len(mergeRunCategories)
+	var fired atomic.Bool
+	fb.onMergePollRead = func(n int) {
+		if n > fastPathReads && fired.CompareAndSwap(false, true) {
+			expire()
+		}
+	}
 	srv := newMergeRunFakeBackend(t, fb)
 	r := newMergeRunResolver(srv)
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
-	defer cancel()
 	_, out, err := r.mergeRun(ctx, nil, MergeRunInput{RunID: uuid.NewString(), Verdict: "ship it"})
 	if err != nil {
 		t.Fatalf("mergeRun: %v", err)
 	}
 	if out.Status != "timeout" {
 		t.Fatalf("status = %q, want timeout", out.Status)
+	}
+	if !fired.Load() {
+		t.Fatalf("status = timeout but the poll-tick trigger never fired: the hang guard, not the synchronization point, decided the arm")
 	}
 	return out
 }
