@@ -62,8 +62,8 @@ type CloseParams struct {
 // evidence, or an expired deadline retires nothing.
 type Recheck func(ctx context.Context, tx pgx.Tx) (Evidence, bool, error)
 
-// RetireParams is one retirement by the evaluator (#5935). It runs as the
-// system actor.
+// RetireParams is one retirement by the evaluator (evaluate.go). It runs as
+// the system actor.
 type RetireParams struct {
 	Account    *uuid.UUID
 	Repository string
@@ -94,7 +94,12 @@ type closeCheck func(ctx context.Context, tx pgx.Tx, r *Request) (AppendParams, 
 //     order wins, ADR-159 D4);
 //  4. runs the op's own check;
 //  5. appends the terminal entry;
-//  6. projects with the monotonic Upsert of the post-append fold.
+//  6. projects with the monotonic Upsert of the post-append fold;
+//
+// and then, only AFTER that transaction committed, fires the Desk's
+// request-terminal observer (the evaluator's request_closed cascade, ADR-159
+// D4 Cascade), so the cascade runs in its own transactions and never holds
+// this request's lock.
 //
 // Steps 1 and 3 are the SOLE terminal-ordering controls; the projection is
 // never read to admit or refuse. Every refusal appends nothing.
@@ -127,6 +132,7 @@ func (d *Desk) closeLocked(ctx context.Context, account *uuid.UUID, repository s
 	if err != nil {
 		return nil, err
 	}
+	d.notifyTerminal(ctx, account, repository, id)
 	return out, nil
 }
 
@@ -228,7 +234,7 @@ func declares(r *Request, predicate Predicate) bool {
 	return false
 }
 
-// Retire is the evaluator primitive (#5935, ADR-159 D4 Evaluation). Under the
+// Retire is the evaluator primitive (evaluate.go, ADR-159 D4 Evaluation). Under the
 // request lock, after the chain check admits the request, it requires that the
 // request declared p.Predicate, then runs p.Recheck with a context bounded by
 // Limits.RecheckTimeout. It appends a system-actor captain_request_retired

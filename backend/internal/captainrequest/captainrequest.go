@@ -450,6 +450,11 @@ type Limits struct {
 	SweepInterval time.Duration
 	// RecheckTimeout bounds a Retire Recheck; an expiry retires nothing.
 	RecheckTimeout time.Duration
+	// SweepBatch bounds the open requests one sweep examines (D4).
+	SweepBatch int
+	// HookTimeout is the total deadline of one evaluator hook, cascade
+	// included; the hook is detached from its caller's cancellation.
+	HookTimeout time.Duration
 }
 
 // minOptions is ADR-159 D1's "at least 2 entries".
@@ -480,5 +485,20 @@ func DefaultLimits() Limits {
 		WaitMax:        60 * time.Second,
 		SweepInterval:  5 * time.Minute,
 		RecheckTimeout: 5 * time.Second,
+		SweepBatch:     200,
+		HookTimeout:    2 * time.Second,
 	}
+}
+
+// Stale reports whether the request is open and was raised more than
+// staleAge before now (ADR-159 D4). It is DISPLAY ONLY: no state, column or
+// chain entry carries it, and nothing retires a request for being stale.
+// Listings compute it with Limits.StaleAge.
+func (r *Request) Stale(now time.Time, staleAge time.Duration) bool {
+	return r.Open() && now.Sub(r.RaisedAt) > staleAge
+}
+
+// Stale is Request.Stale over a projection row.
+func (r Row) Stale(now time.Time, staleAge time.Duration) bool {
+	return r.State == StateOpen && now.Sub(r.RaisedAt) > staleAge
 }
