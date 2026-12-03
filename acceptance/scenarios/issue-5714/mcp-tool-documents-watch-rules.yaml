@@ -1,0 +1,23 @@
+id: scenario:issue-5714/mcp-tool-documents-watch-rules
+statement: The fishhawk_hold_dispatch tool schema carries expires_in_minutes, evidence_paths, episode_sequence and the renew action. Its description states the watch release-condition, evidence, hotfix, clear-authority (including the write:approvals or session requirement), supersede and one-new-episode rules.
+verify_hint: 'The MCP tools/list result for fishhawk_hold_dispatch: its inputSchema properties and description text.'
+steps: Sent POST /v0/dev/fixtures {"scenario":"implement-running"}, POST /v0/runs/{run}/signing-key {}, POST /v0/dev/sign over '{}' with X-Fishhawk-Dev-Private-Key, and POST /v0/runs/{run}/mcp-token with X-Fishhawk-Signature to get an fhm_ bearer. Sent POST http://localhost:8090/mcp {jsonrpc 2.0, method tools/list, params._meta {io.modelcontextprotocol/protocolVersion 2026-07-28, io.modelcontextprotocol/clientCapabilities {}}} with headers Accept 'application/json, text/event-stream', Mcp-Protocol-Version 2026-07-28 and Mcp-Method tools/list. Parsed the SSE data line, selected fishhawk_hold_dispatch, and read inputSchema.properties and the description. serverInfo reports version dev+aff0f2b36.
+assertions:
+    expected: Schema carries expires_in_minutes, evidence_paths, episode_sequence and renew; description states release-condition, evidence, hotfix, clear-authority (incl. write:approvals or session), supersede and one-new-episode rules.
+    observed_at_record: |-
+        inputSchema properties: run_id, action (set, clear, renew), reason, until_merged, expires_in_minutes (1..1440, required on renew), evidence_paths (1..20, 'A watch set needs these or until_merged') and episode_sequence.
+
+        The WATCH-SET HOLDS section states the release-condition and evidence requirements, the hotfix lineage refusal (re-checked on renew), and one new episode per human clear (watch_hold_reset_limit, watch_hold_reason_not_fresh).
+
+        The WHO MAY CLEAR section lists the setting watch generation, the sitting captain, a human meeting every gate leg including not:author, and captain tier. It states 'every human leg needs a write:approvals token or a browser session' and that an agent clear is never allowed (dispatch_hold_clear_forbidden).
+
+        The SUPERSEDE section discloses the indefinite, clear-protected operator hold.
+
+        The error list names the watch_hold_* codes.
+    repro_handle: 'curl -s -XPOST http://localhost:8090/mcp -H ''Authorization: Bearer <fhm_>'' -H ''Accept: application/json, text/event-stream'' -H ''Mcp-Protocol-Version: 2026-07-28'' -H ''Mcp-Method: tools/list'' -d ''{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}'''
+origin:
+    issue: 5714
+    pr: 5956
+    run_id: 9b34949a-a027-48f5-971d-5cc95d6f4b01
+    head_sha: aff0f2b362a35b0f883561f1fd5bea40cb78c9e3
+    recorded_at: 2026-12-03T02:40:47Z
