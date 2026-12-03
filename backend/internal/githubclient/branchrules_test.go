@@ -378,6 +378,27 @@ func TestReadBaseUpToDateRequirement_MergeQueueRule(t *testing.T) {
 	if got != (UpToDateRequirement{MergeQueueRule: true}) || !got.Required() {
 		t.Errorf("requirement = %+v, want MergeQueueRule only and Required()", got)
 	}
+	if n := f.graphqlCount(); n != 1 {
+		t.Errorf("GraphQL requests = %d, want 1: the merge-queue read is made even when a merge_queue rule already applied", n)
+	}
+}
+
+// TestReadBaseUpToDateRequirement_MergeQueueRuleThenGraphQLErrorIsError: a
+// ruleset merge_queue rule already applies, yet the always-made merge-queue
+// read's 403 is still returned with the zero requirement, never short-circuited
+// into MergeQueueRule.
+func TestReadBaseUpToDateRequirement_MergeQueueRuleThenGraphQLErrorIsError(t *testing.T) {
+	f, srv := newRulesFakeGitHub(t) // classic 404
+	f.rulesPages = []string{`[{"type":"merge_queue","ruleset_id":4,"parameters":{}}]`}
+	f.graphqlStatus = http.StatusForbidden
+	f.graphqlBody = `{"message":"Resource not accessible by integration"}`
+	got, err := readRequirement(t, srv)
+	if !errors.Is(err, ErrForbidden) {
+		t.Fatalf("err = %v, want ErrForbidden from the merge-queue read", err)
+	}
+	if got != (UpToDateRequirement{}) {
+		t.Errorf("requirement = %+v, want the zero value on error", got)
+	}
 }
 
 func TestReadBaseUpToDateRequirement_ClassicForbiddenIsError(t *testing.T) {

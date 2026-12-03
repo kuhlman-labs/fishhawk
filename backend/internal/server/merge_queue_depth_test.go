@@ -320,6 +320,9 @@ func TestTrainDepth_MergeQueueRuleClamps(t *testing.T) {
 	if !got.Inputs.MergeQueueRule {
 		t.Errorf("inputs = %+v, want MergeQueueRule", got.Inputs)
 	}
+	if n, _ := fx.gh.graphql(); n != 1 {
+		t.Errorf("GraphQL requests = %d, want 1: the merge-queue read is made even when a merge_queue rule already applied", n)
+	}
 }
 
 // TestTrainDepth_ClassicMergeQueueClamps is #5765's done-means: a merge queue
