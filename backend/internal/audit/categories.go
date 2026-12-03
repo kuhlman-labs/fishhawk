@@ -585,6 +585,21 @@ import "sort"
 // re-add them by hand. The same change adds return_to_place to
 // merge_queue_resumed's action list: the restart resume finishing a window
 // refusal's return of a verifying entry to its place (ADR-156 X2).
+// E119.1 / #5933 (ADR-159 D1 Storage) added the five captain-request
+// categories: captain_request_raised, captain_request_answered,
+// captain_request_withdrawn, captain_request_dismissed and
+// captain_request_retired. They are GLOBAL-chain entries (RunID nil) keyed by
+// payload.repository, written by backend/internal/captainrequest's Desk via
+// AppendGlobalChainedTx in the transaction that makes the transition. The
+// chain is authoritative; the captain_requests table (0128) is rebuilt from
+// them. They are INTERNAL, not issue-comment surfaces, and no production
+// writer exists until #5934. They are NOT YET classified for run-bound reads:
+// an interim deviation from ADR-106. Once written, the generic GET /v0/audit
+// feed would return their payloads (question, detail, command, notes) to
+// read:audit agent and run-bound identities. The first production writer
+// (#5934) must add the withhold (a withholdScopeOverlapFromRunBound entry) or
+// the ADR-106 classification, and the CAPTAIN REQUEST envelope (#5936), before
+// it ships.
 var KnownCategories = map[string]struct{}{
 	"acceptance_dispatched":                   {},
 	"acceptance_outcome_recorded":             {},
@@ -643,6 +658,11 @@ var KnownCategories = map[string]struct{}{
 	"captain_handover_offered":                {},
 	"captain_handover_withdrawn":              {},
 	"captain_relinquished":                    {},
+	"captain_request_answered":                {},
+	"captain_request_dismissed":               {},
+	"captain_request_raised":                  {},
+	"captain_request_retired":                 {},
+	"captain_request_withdrawn":               {},
 	"child_dispatch_awaiting_operator":        {}, // #5497: stall-watch page for a dispatchable decomposition child nobody dispatched (server/stall_watch_children.go) — pings-only page-class marker
 	"child_pushed":                            {},
 	"conflict_resolution_pushed":              {},

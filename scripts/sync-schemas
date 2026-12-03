@@ -27,6 +27,18 @@ for schema in "$REPO_ROOT"/docs/spec/*.schema.json; do
       # backend/internal/server sweep registries in the same change.
       cp "$schema" "$REPO_ROOT/backend/internal/crewmessage/schemas/$base"
       ;;
+    captain-request-*.schema.json)
+      # The ADR-159 (#5931) captain-request raise body has NO mirror: this arm
+      # copies nothing and exists so the unrecognized-schema warning below
+      # does not fire. The Go validator (backend/internal/captainrequest
+      # ParseRaise) is the runtime enforcement, and its schema_test.go reads
+      # this canonical file directly to pin closure, the absence of authority
+      # vocabulary, field and enum parity and the default bounds. A mirror
+      # would be a new sync destination, which basedelta's
+      # TestSchemaSyncDestinationsCoveredByDeclaration refuses until the live
+      # verdict_transfer declaration names it (docs/spec/captain-request-v1.md
+      # § No mirror).
+      ;;
     specialist-job-*.schema.json)
       # The ADR-097 D2 (#4300) specialist-job contract is BACKEND-OWNED and
       # gets exactly ONE mirror: fishhawkd validates the request and the
