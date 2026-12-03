@@ -369,7 +369,8 @@ func (s *Server) applyMergeCandidateStartToEntry(ctx context.Context, e mergeque
 }
 
 // pumpMergeCandidateQueue drives one base: while nothing is live it admits the
-// oldest held entry and runs its admission; an admission that settles the
+// oldest held entry (unless a repository all stop holds the base, ADR-151 D5:
+// see pumpMergeCandidateQueueWith) and runs its admission; an admission that settles the
 // entry (ejected/dropped) admits the next. A live entry whose run is terminal
 // is dropped run_terminal. It returns what happened to each run it admitted.
 // Concurrent pumps are safe: AdmitNext is atomic under the per-base advisory
@@ -403,6 +404,14 @@ func (s *Server) pumpMergeCandidateQueue(ctx context.Context, base mergequeue.Ba
 // (mergeQueueResumeMerge); verifying/unverified → the verifying recovery
 // (mergeQueueResumeVerifying); an admitted/advancing entry the R7 gate holds
 // → the gate is re-checked (C5); anything else holds the line.
+//
+// Repository all stop (ADR-151 D5, #5710): before EVERY admission the pump
+// re-reads the stop for the base's account and repository
+// (mergeQueueAllStopHolds). While a stop binds, or the read fails, it reads
+// the live entry lock-free (mergeQueueLiveEntryOnly) instead of AdmitNext or
+// the boot re-claim and drives it through the branch above (merge-on-pass
+// holds repository_all_stop), skips the C5 gate re-check, and admits no held
+// entry. A release pumps the repository's bases again.
 func (s *Server) pumpMergeCandidateQueueWith(ctx context.Context, base mergequeue.Base, boot bool) map[uuid.UUID]mergeCandidateAdmitResult {
 	out := map[uuid.UUID]mergeCandidateAdmitResult{}
 	if s.cfg.MergeQueue == nil {
@@ -415,9 +424,19 @@ func (s *Server) pumpMergeCandidateQueueWith(ctx context.Context, base mergequeu
 	for i := 0; i < mergeCandidateQueueMaxAdmissions; i++ {
 		var adm mergequeue.Admission
 		var err error
-		if boot && i == 0 {
+		// ADR-151 D5 (#5710, V1): the repository all stop is re-read
+		// immediately before EVERY fresh admission, the boot re-claim
+		// included, so a stop engaged mid-pump (after a live entry settled)
+		// refuses the next admission. While a stop binds the base, or the
+		// read fails, the live entry is read lock-free INSTEAD of admitting:
+		// it is still driven below (drain), and no held row is admitted.
+		stopHeld := s.mergeQueueAllStopHolds(ctx, base)
+		switch {
+		case stopHeld:
+			adm, err = s.mergeQueueLiveEntryOnly(ctx, base)
+		case boot && i == 0:
 			adm, err = s.mergeQueueBootAdmit(ctx, base)
-		} else {
+		default:
 			adm, err = s.cfg.MergeQueue.AdmitNext(ctx, base)
 		}
 		if err != nil {
@@ -484,9 +503,11 @@ func (s *Server) pumpMergeCandidateQueueWith(ctx context.Context, base mergequeu
 				cont = s.applyMergeOnPassOutcome(mctx, e, o, &readvances)
 			case e.Phase == mergequeue.PhaseVerifying || e.Phase == mergequeue.PhaseUnverified:
 				cont = s.mergeQueueResumeVerifying(mctx, e)
-			case (e.Phase == mergequeue.PhaseAdmitted || e.Phase == mergequeue.PhaseAdvancing) && s.mergeQueueGateHolds.take(e):
+			case !stopHeld && (e.Phase == mergequeue.PhaseAdmitted || e.Phase == mergequeue.PhaseAdvancing) && s.mergeQueueGateHolds.take(e):
 				// C5: a re-claimed admission the R7 gate held re-checks the
-				// gate now rather than at AdmissionStaleAfter.
+				// gate now rather than at AdmissionStaleAfter. Skipped (and
+				// the hold mark kept) under a repository all stop: the
+				// re-check rebases and begins a new verify pass.
 				res := s.admitMergeCandidateEntryReclaimed(mctx, e, true)
 				out[e.RunID] = res
 				cont = res.outcome == admitSettled || res.outcome == admitLive || res.outcome == admitYielded
@@ -509,6 +530,47 @@ func (s *Server) pumpMergeCandidateQueueWith(ctx context.Context, base mergequeu
 		}
 	}
 	return out
+}
+
+// mergeQueueAllStopHolds reports whether a repository all stop (ADR-151 D5,
+// #5710) holds base's fresh admissions: a stop binds the base's repository
+// for the base's account (allstop.Binds through the admission scope), or the
+// stop read failed (fail closed). The pump calls it before every admission.
+// The read is lock-free: an admission already past this read when an engage
+// commits can still complete.
+func (s *Server) mergeQueueAllStopHolds(ctx context.Context, base mergequeue.Base) bool {
+	stops, err := s.repositoryAllStop(ctx, base.AccountID, base.Repo)
+	if err != nil {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
+			"merge-candidate queue: the repository all stop is unreadable; admitting nothing (fail closed), the live entry is still driven",
+			slog.String("repo", base.Repo), slog.String("base_ref", base.BaseRef), slog.String("error", err.Error()))
+		return true
+	}
+	if len(stops) > 0 {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelInfo,
+			"merge-candidate queue: a repository all stop is engaged; admitting nothing, the live entry is still driven",
+			slog.String("repo", base.Repo), slog.String("base_ref", base.BaseRef), slog.Int("stops", len(stops)))
+		return true
+	}
+	return false
+}
+
+// mergeQueueLiveEntryOnly is the pump's admission read while a repository
+// all stop holds the base: the base's live entry, read lock-free through
+// Store.ListForBase (the live entry first), as an un-admitted Admission, or
+// the zero Admission when nothing is live. It admits nothing and re-claims
+// nothing: a stale or pre-boot admission waits for the first pump after the
+// release (a bounded delay, not a loss).
+func (s *Server) mergeQueueLiveEntryOnly(ctx context.Context, base mergequeue.Base) (mergequeue.Admission, error) {
+	entries, err := s.cfg.MergeQueue.ListForBase(ctx, base)
+	if err != nil {
+		return mergequeue.Admission{}, err
+	}
+	if len(entries) == 0 || entries[0].State != mergequeue.StateLive {
+		return mergequeue.Admission{}, nil
+	}
+	live := entries[0]
+	return mergequeue.Admission{Entry: &live}, nil
 }
 
 // applyMergeOnPassOutcome applies one merge-on-pass decision for the live

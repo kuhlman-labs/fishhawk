@@ -614,6 +614,14 @@ const (
 	// merge_queue_authorized append failed (ADR-112 R4): no verdict row, no
 	// claim; the next pump re-decides.
 	mergeOnPassReasonAuthorizationUnrecorded = "authorization_unrecorded"
+	// repository_all_stop (ADR-151 D5, #5710): a repository all stop binds
+	// the entry's repository, or the stop read failed (fail closed). A HOLD
+	// before the lock, so before the fold, merge_queue_authorized, the
+	// verdict, SetPhase(merging), the claim and the merge. It carries an
+	// ExpiryYield, so an entry whose OPEN approval wait has expired still
+	// yields the line (ADR-112 R3): a stop never pins a head of line past its
+	// wait.
+	mergeOnPassReasonRepositoryAllStop = "repository_all_stop"
 	// mergeOnPassReasonMergeWindowInEffect (ADR-156 D2, #5753): an operator
 	// merge window is IN EFFECT on the entry's base, so the queue holds the
 	// base for the named outside merge. Not transient: no approval-wait
@@ -856,6 +864,25 @@ func (s *Server) mergeQueueMergeOnPass(ctx context.Context, req mergeOnPassReque
 			return mergeOnPassOutcome{Kind: mergeOnPassAwaitGate, Reason: y.Reason, Detail: y.Detail, HeadSHA: head, Yield: y, Immediate: legs.Red}
 		}
 		return settle(mergequeue.StateDropped, mergeCandidateQueueReasonNotMergeEligible, mergeOnPassNotEligibleDetail(elig.Reasons))
+	}
+
+	// 4c. The repository all stop (ADR-151 D5, #5710), after every pre-lock
+	// settle, drop, eject and readvance (those drain the line) and BEFORE the
+	// republish and the merge-intent lock, so a stop holds the merge before
+	// the fold, merge_queue_authorized, the verdict, SetPhase(merging), the
+	// claim and the forge merge. Keyed on the run's account through the
+	// admission scope; a read failure holds too (fail closed). The hold
+	// carries an ExpiryYield (mergeOnPassReasonRepositoryAllStop). The read
+	// is lock-free: a stop engaged after this read and before the merge does
+	// not stop this decision.
+	if stops, aerr := s.repositoryAllStop(ctx, runRow.AccountID, runRow.Repo); aerr != nil || len(stops) > 0 {
+		detail := "a repository all stop is engaged on " + runRow.Repo + "; the merge waits for every binding stop's release (fishhawk_all_stop)"
+		if aerr != nil {
+			detail = "the repository all stop record could not be read, so the merge is held (fail closed): " + aerr.Error()
+		}
+		out := held(mergeOnPassReasonRepositoryAllStop, detail)
+		out.ExpiryYield = mergeOnPassUndeterminedExpiryYield(mergeOnPassReasonRepositoryAllStop, detail)
+		return out
 	}
 
 	// 5. Best-effort audit-check republish at the head the merge lands. The

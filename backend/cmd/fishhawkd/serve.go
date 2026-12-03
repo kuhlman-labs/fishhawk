@@ -29,6 +29,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
 	accountdb "github.com/kuhlman-labs/fishhawk/backend/internal/account/db"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/alerttrigger"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/allstop"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/anthropic"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/approval"
@@ -2907,6 +2908,10 @@ func runServe(args []string, logSink io.Writer) int {
 		// verbs): the chain is the sole authority, so the store needs only
 		// the pool — no derived table.
 		cfg.CaptainStore = captain.NewStore(pool)
+		// The ADR-151 D5 / #5710 repository all stop record: like the
+		// captain record the chain is the sole authority (no table, no
+		// migration), so the store needs only the pool.
+		cfg.AllStopStore = allstop.NewStore(pool)
 		cfg.WatchSeatRepo = watchseat.NewPostgresRepository(pool) // ADR-151 D1/D2, E116.2 / #5711
 		// The E81.1 / #3771 user-report cursor store the comms role's gather
 		// reads and its apply advances (#4012). Dropping this ONE line is the

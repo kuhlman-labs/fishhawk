@@ -41,6 +41,13 @@ var exportBaseline = []string{
 	"AcceptanceTranscriptCriterion",
 	"AcceptanceTranscriptRequest",
 	"AcceptanceTranscriptStatus",
+	// ADR-151 D5 (E116.1 / #5710): fishhawk_all_stop's I/O and the client
+	// mirrors of the backend's all_stop block (one stop, and who may release
+	// it), exported for the SDK's jsonschema reflection like every DTO.
+	"AllStopInput",
+	"AllStopOutput",
+	"AllStopReleaseBy",
+	"AllStopStop",
 	"AnswerClarificationInput",
 	"AnswerClarificationOutput",
 	// E75.5 / #3733: fishhawk_answer_divergence's I/O and the client mirror of
@@ -483,6 +490,10 @@ var exportBaseline = []string{
 	"ReviveRunOutput",
 	"ReviveRunResult",
 	"Run",
+	// ADR-151 D5 (E116.1 / #5710): the client mirror of the backend's
+	// all_stop block (run.all_stop, the campaign status block and the
+	// host-dispatch marker's field).
+	"RunAllStop",
 	"RunAutoAdvance",
 	"RunChildrenInput",
 	"RunChildrenOutput",

@@ -2712,6 +2712,26 @@ components:
             and its absence is not evidence. The read still answers 200,
             because the host-dispatch marker re-checks the hold fail closed.
             Absent means false.
+        all_stop:
+          $ref: '#/components/schemas/AllStopBlock'
+          description: |
+            The repository all stops binding this run (ADR-151 D5, E116.1 /
+            #5710): the stops on the run's repository whose partition binds
+            the run's account (`allstop.Binds`; an untenanted run is bound by
+            every account's stops). Served by `GET /v0/runs/{run_id}` ONLY,
+            for a non-terminal run; omitted when no stop binds. Rendered
+            caller-aware (see `AllStopStop`): a run-bound or anonymous caller
+            gets stop ids, times and `release_by` with no prose and no
+            subject. Read and release with `fishhawk_all_stop` (`GET
+            /v0/all-stop`, `POST /v0/all-stop/release`).
+        all_stop_unavailable:
+          type: boolean
+          description: |
+            True when `GET /v0/runs/{run_id}` could not read the repository
+            all stop record (E116.1 / #5710); `all_stop` is then omitted and
+            its absence is not evidence. The read still answers 200, because
+            every admission point re-checks the stop fail closed. Absent means
+            false.
         concerns:
           $ref: '#/components/schemas/RunConcerns'
           description: |
@@ -8270,6 +8290,243 @@ components:
           format: int64
           description: The appended row's sequence; present only when `changed` is true.
 
+    AllStopStop:
+      type: object
+      description: |
+        One repository all stop (ADR-151 D5, E116.1 / #5710), in an
+        `all_stop` block or in `details.stops` of a 409
+        `repository_all_stop`. `stop_id`, `engaged_at`, `expires_at` and
+        `expired` render for every caller. The stop's prose (`reason`,
+        `owner_subject`, `owner_kind`) renders only for a caller who is
+        neither anonymous nor run-bound (`mcp:run:` subject prefix), and only
+        for a stop in the caller's own account partition, the same rule for a
+        human and an agent subject: an untenanted stop's prose renders only to
+        an untenanted caller. A render that withholds the prose, and every
+        ids-only refusal (see `POST /v0/specialist-jobs` and its admission
+        route), carries no subject anywhere.
+      required: [stop_id, engaged_at, expired]
+      properties:
+        stop_id:
+          type: string
+          format: uuid
+          description: The stop's id, minted at engage. Name it to release the stop.
+        engaged_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+          description: The engager's optional expiry. The stop does NOT release itself; it binds until released.
+        expired:
+          type: boolean
+          description: True when `expires_at` has passed. An expired stop still binds.
+        reason:
+          type: string
+          description: The engager's reason, operator free text rendered only as this field.
+        owner_subject:
+          type: string
+          description: The subject that engaged the stop.
+        owner_kind:
+          type: string
+          description: The engager's actor kind.
+
+    AllStopReleaseBy:
+      type: object
+      description: |
+        Who can release the stops (ADR-151 D5): the human who engaged a stop,
+        from the stop's own partition, or a captain-tier human (the sitting
+        captain, or a human meeting the repository's strictest human gate
+        predicate) in a partition the stop binds. `owner_subjects` lists only
+        the owner subjects this same render shows as a stop's
+        `owner_subject`, so a render that withholds `owner_subject` carries no
+        subject here either.
+      required: [rule, verb]
+      properties:
+        rule:
+          type: string
+          description: The release rule, naming no subject.
+        verb:
+          type: string
+          description: How to ask for a release (`fishhawk_all_stop` action `release`, `POST /v0/all-stop/release`).
+        owner_subjects:
+          type: array
+          items: { type: string }
+          description: The engagers of the rendered stops, only where this render shows their `owner_subject`.
+
+    AllStopBlock:
+      type: object
+      description: |
+        The repository all stops binding one repository for one partition
+        (ADR-151 D5, E116.1 / #5710): the `all_stop` block on `GET
+        /v0/runs/{run_id}`, `GET /v0/campaigns/{campaign_id}/status` and the
+        host-dispatch marker's 200 `transitioned: false` arms, and the
+        `details` of every 409 `repository_all_stop`. While any stop binds,
+        nothing new is admitted on the repository: the host-dispatch marker,
+        `POST /v0/runs/{run_id}/merge`, the delegated merge, merge-on-pass,
+        a fresh merge-queue admission, `POST /v0/specialist-jobs` and its
+        admission route, and `POST /v0/runs/{run_id}/reviews/rerun` refuse.
+        In-flight work drains. A stop is not the dispatcher pause file and
+        not the charter kill switch; the three are independent.
+      required: [repo, stops, release_by, next_step]
+      properties:
+        repo:
+          type: string
+          description: The repository (`owner/name`, exact text).
+        stops:
+          type: array
+          items: { $ref: '#/components/schemas/AllStopStop' }
+          description: The binding stops, in engage order.
+        release_by: { $ref: '#/components/schemas/AllStopReleaseBy' }
+        next_step:
+          type: string
+          enum: [fishhawk_all_stop]
+          description: 'The verb that reads (action `status`) and releases (action `release`) a stop.'
+
+    AllStopVisibleStop:
+      allOf:
+        - $ref: '#/components/schemas/AllStopStop'
+        - type: object
+          required: [binds_account, binds_untenanted]
+          properties:
+            binds_account:
+              type: boolean
+              description: True when the stop binds the caller's own account's runs (always false for an untenanted caller).
+            binds_untenanted:
+              type: boolean
+              description: True when the stop binds the untenanted runs (every stop does).
+
+    AllStopNotice:
+      type: object
+      description: |
+        A release notice addressed to the caller (ADR-151 D5): a release of a
+        stop the caller engaged, recorded with `notice_to` naming them. There
+        is no push delivery; the engager reads it here and through
+        `fishhawk_all_stop` action `status`.
+      required: [stop_id, released_at, releaser_subject, release_basis, identity_verified, cross_partition, stop_reason, acknowledgment]
+      properties:
+        stop_id: { type: string, format: uuid }
+        released_at: { type: string, format: date-time }
+        releaser_subject: { type: string }
+        release_basis:
+          type: string
+          enum: [owner, captain, strictest_gate_predicate]
+        identity_verified:
+          type: boolean
+          description: False when the releaser's captain tier rests on a trivial strictest-gate predicate (recorded unverified).
+        cross_partition:
+          type: boolean
+          description: True when the releaser's partition differs from the stop's (a bound-side release).
+        stop_reason:
+          type: string
+          description: The released stop's reason, copied from its engage row.
+        acknowledgment:
+          type: string
+          description: The releaser's acknowledgment of that reason.
+
+    AllStopStatus:
+      type: object
+      description: 'The `GET /v0/all-stop` body (E116.1 / #5710).'
+      required: [repo, frozen, stops, notices]
+      properties:
+        repo: { type: string }
+        frozen:
+          type: boolean
+          description: True when any listed stop binds a run the caller can see.
+        stops:
+          type: array
+          items: { $ref: '#/components/schemas/AllStopVisibleStop' }
+          description: |
+            Every stop an admission point enforces against a run the caller
+            can see: the stops binding the caller's own account scope and
+            those binding the untenanted runs, each tagged by what it binds.
+            Prose renders per `AllStopStop`; a foreign-partition stop that
+            binds the caller's visible untenanted runs is named by id only.
+        notices:
+          type: array
+          items: { $ref: '#/components/schemas/AllStopNotice' }
+          description: Releases in the caller's partition addressed to the caller, newest first, bounded.
+
+    AllStopEngageRequest:
+      type: object
+      additionalProperties: false
+      required: [repo, reason]
+      properties:
+        repo:
+          type: string
+          description: The repository to freeze (`owner/name`). Keys are exact text (no ADR-105 case folding).
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 1000
+          description: Why dispatch on the repository is frozen; 1..1000 bytes after trimming.
+        expires_at:
+          type: string
+          format: date-time
+          description: Optional; must be in the future. Advisory only, the stop binds until released.
+
+    AllStopReleaseRequest:
+      type: object
+      additionalProperties: false
+      required: [repo, stop_id, acknowledgment]
+      properties:
+        repo: { type: string }
+        stop_id: { type: string, format: uuid }
+        acknowledgment:
+          type: string
+          minLength: 1
+          maxLength: 1000
+          description: The releaser's acknowledgment of the stop's reason; 1..1000 bytes after trimming.
+
+    AllStopVerbResponse:
+      type: object
+      description: |
+        The 200 body of `POST /v0/all-stop/engage` and `POST
+        /v0/all-stop/release`. The release-only fields are present on a
+        release.
+      required: [repo, stop, stops, frozen, audit_sequence]
+      properties:
+        repo: { type: string }
+        stop:
+          $ref: '#/components/schemas/AllStopStop'
+          description: The stop engaged or released.
+        stops:
+          type: array
+          items: { $ref: '#/components/schemas/AllStopStop' }
+          description: The stops still binding the caller's admission scope after the act.
+        frozen:
+          type: boolean
+          description: True when `stops` is non-empty.
+        audit_sequence:
+          type: integer
+          format: int64
+          description: The appended `repository_all_stop_engaged` or `repository_all_stop_released` row's sequence on the global chain.
+        stop_reason:
+          type: string
+          description: Release only, always present for the caller whose release succeeded (cross-partition included; it passed captain tier for this stop and acknowledged its reason). The released stop's reason, copied onto the release row.
+        acknowledgment:
+          type: string
+          description: Release only. The recorded acknowledgment.
+        release_basis:
+          type: string
+          enum: [owner, captain, strictest_gate_predicate]
+          description: Release only.
+        identity_verified:
+          type: boolean
+          description: Release only. False for a captain tier resting on a trivial strictest-gate predicate.
+        cross_partition:
+          type: boolean
+          description: Release only. True when the releaser's partition differs from the stop's.
+        notice_to:
+          type: string
+          description: Release only, always present for the caller whose release succeeded (cross-partition included). The engager the release notice is addressed to.
+        queue_resume_started:
+          type: boolean
+          description: |
+            Release only. True when the release started a merge-queue pump
+            for each active base of the repository. False when the active
+            bases could not be listed (logged); the one-minute periodic pump
+            then resumes held admissions.
+
     CampaignDispatchHold:
       type: object
       description: |
@@ -8463,6 +8720,21 @@ components:
             refusal; absent otherwise. Derived on each read from the
             deployment's auto-start runner kind and the campaign row, never
             persisted.
+        all_stop:
+          $ref: '#/components/schemas/AllStopBlock'
+          description: |
+            The repository all stops binding the campaign's repository for
+            the campaign's account (ADR-151 D5, E116.1 / #5710), under the
+            same caller-aware render as the run's `all_stop` (no prose and no
+            subject for a run-bound or anonymous caller). Non-terminal
+            campaigns only; omitted when no stop binds.
+        all_stop_unavailable:
+          type: boolean
+          description: |
+            True when the campaign's account or its repository all stop
+            record could not be read (E116.1 / #5710); `all_stop` is then
+            omitted and its absence is not evidence. The status read never
+            fails on it. Absent means false.
 
     CampaignAutoStartRefusal:
       type: object
@@ -19472,7 +19744,12 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
           description: |
-            One of the cases below. (1) The run cannot be merged: no PR url or a
+            `repository_all_stop` (E116.1 / #5710): a repository all stop
+            binds the run's repository. Decided right after the run is loaded
+            and found non-terminal, BEFORE any merge verdict, queue intent,
+            merge-dispatch ledger claim or forge call, so nothing is written.
+            `details` is the caller-aware `AllStopBlock`. Otherwise, one of
+            the cases below. (1) The run cannot be merged: no PR url or a
             failed/cancelled run (`run_not_mergeable`). (2) The acceptance gate
             does not admit a merge (`acceptance_gate_not_passed`). (3) The pull
             request's required checks have NOT all passed, so GitHub reports it
@@ -19935,7 +20212,9 @@ paths:
             the forge-approval fold approved but its chained
             `merge_queue_authorized` evidence row could not be appended, so no
             verdict row was recorded and nothing was dispatched; re-invoke to
-            retry.
+            retry. `repository_all_stop_unavailable` (E116.1 / #5710): the
+            repository all stop record could not be read, so nothing was
+            recorded or dispatched (`details.repo`); retry.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -21410,6 +21689,19 @@ paths:
         recorded request that started no round is `502
         review_rerun_not_started` naming the round's failure slug.
 
+        **Repository all stop (ADR-151 D5, E116.1 / #5710).** While a
+        repository all stop binds the run's repository the verb answers
+        `409 repository_all_stop` (`details` is the caller-aware
+        `AllStopBlock`), or `503 repository_all_stop_unavailable` when the
+        stop record cannot be read. It is decided right after the run is
+        loaded, before the in-flight claim and every arm (the re-run, the
+        conflict-head arm and the first consolidated round), so nothing is
+        written and no reviewer is invoked. This is the only review-round
+        refusal: by the operator's ruling on ADR-151 D5, rounds that
+        complete an admitted stage drain under a stop (trace and plan
+        upload reviews, the supplemental passes, fix-up re-reviews, and
+        consolidated, conflict-resolution and boot re-dispatch rounds).
+
         **Refusals, in order, each decided before anything is written.**
         `409 no_review_round` (no `implement_review_started`, no unreviewed
         conflict-resolution head, and not a decomposed parent — a parent
@@ -21503,7 +21795,9 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
           description: |
-            `no_review_round`, `review_round_in_flight`,
+            `repository_all_stop` (E116.1 / #5710; checked first, `details`
+            is the caller-aware `AllStopBlock`), `no_review_round`,
+            `review_round_in_flight`,
             `review_round_has_verdict` or `review_rerun_ineligible` (see the
             refusal ladder above; `details` carry `run_id`, `round_sequence`
             and, where named, `reason`). On the first-round path (#4282)
@@ -21548,7 +21842,9 @@ paths:
         '503':
           description: |
             `review_rerun_unconfigured` — the run or audit repositories are
-            not wired.
+            not wired. `repository_all_stop_unavailable` (E116.1 / #5710) —
+            the repository all stop record could not be read
+            (`details.repo`); nothing was written or dispatched.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -22114,6 +22410,29 @@ paths:
         and no queue row. The idempotent already-`dispatched` arm is never
         refused and nothing in flight is touched. A hold the ops monitor has
         not refreshed for 3 x its interval reads not held.
+
+        **Repository all stop (ADR-151 D5, E116.1 / #5710).** A `pending` or
+        `awaiting_host_dispatch` stage of ANY type whose run's repository is
+        under a binding stop (`allstop.Binds` over the run's account; an
+        untenanted run is bound by every account's stops) answers 409
+        `repository_all_stop`, and 503 `repository_all_stop_unavailable` when
+        the stop record cannot be read. It is checked right after the state
+        switch, BEFORE the operator dispatch hold, the fan-in hold, the
+        superseded-pass settle, the host memory hold, the campaign hold, the
+        CAS and the slot admission, so nothing is committed and no queue row
+        is taken. The refused stage keeps its state: a parked local stage
+        stays `awaiting_host_dispatch`, and the host dispatcher re-posts it on
+        its first tick after the last binding stop is released. A slot waiter
+        and `drive_run` do NOT retry after release; anything other than the
+        host dispatcher is a manual re-dispatch. The idempotent
+        already-`dispatched` arm, and the post-CAS `transitioned: false` arm
+        of a stage another caller moved, still answer 200 but carry the
+        `all_stop` block (or `all_stop_unavailable: true`), so a current
+        `fishhawk-mcp` refuses to re-spawn a dead runner under a stop. A
+        `running` or terminal stage keeps 409 `dispatch_not_admissible`.
+        `fishhawk runner start --fetch-prompt` starts an
+        `awaiting_host_dispatch` stage without calling this marker, so it is
+        not bound: the same marker-only gap the other holds share.
       tags: [runs]
       parameters:
         - { name: run_id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
@@ -22160,6 +22479,23 @@ paths:
                     $ref: '#/components/schemas/HostDispatchConcurrency'
                   capacity_warning:
                     $ref: '#/components/schemas/HostCapacityWarning'
+                  all_stop:
+                    $ref: '#/components/schemas/AllStopBlock'
+                    description: |
+                      `transitioned: false` arms only (E116.1 / #5710): the
+                      repository all stops binding the run, on the idempotent
+                      already-`dispatched` arm and on the post-CAS arm of a
+                      stage another caller moved. A client MUST NOT treat such
+                      a 200 as a dead-runner re-dispatch: `fishhawk-mcp`
+                      converts it into a `repository_all_stop` error and
+                      spawns nothing. Omitted when no stop binds.
+                  all_stop_unavailable:
+                    type: boolean
+                    description: |
+                      `transitioned: false` arms only: true when the stop
+                      record could not be read; `fishhawk-mcp` converts it
+                      into a `repository_all_stop_unavailable` error and
+                      spawns nothing. Absent means false.
         '400':
           description: |
             `validation_failed` — a malformed `run_id` or `stage_id` path
@@ -22353,6 +22689,15 @@ paths:
               plain 409 with no `Retry-After`, so a slot waiter stops; do not
               dispatch past it: clear it on `held_run_id`
               (`fishhawk_hold_dispatch` action `clear`).
+            - `repository_all_stop` — a repository all stop binds the run's
+              repository (ADR-151 D5, E116.1 / #5710). Any stage type in the
+              `pending` or `awaiting_host_dispatch` arm, checked BEFORE the
+              operator dispatch hold and every later hold, the CAS and the
+              slot admission, so the stage keeps its state and no queue row is
+              written. `details` is the caller-aware `AllStopBlock` (`repo`,
+              `stops`, `release_by`, `next_step: fishhawk_all_stop`). A plain
+              409 with no `Retry-After`, so a slot waiter stops; release the
+              stop with `fishhawk_all_stop` action `release`.
             - `campaign_dispatch_held` — the campaign dispatch hold (E83.100 /
               #4234): an IMPLEMENT stage in the `pending` or
               `awaiting_host_dispatch` arm whose run, or its nearest
@@ -22425,7 +22770,10 @@ paths:
             `expires_at`, because the 5xx detail redactor does not pass it).
             Unblock path during an audit outage: cancel the hotfix run; the
             hold releases at the first evaluation after the audit chain
-            recovers.
+            recovers. `repository_all_stop_unavailable` (E116.1 / #5710) —
+            the repository all stop record could not be read for a `pending`
+            or `awaiting_host_dispatch` stage (`details.repo`); the marker
+            fails closed and the stage keeps its state.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -23149,6 +23497,14 @@ paths:
         request names the category, BEFORE pagination. This one IS access
         control by subject;
         operators are unchanged.
+
+        **Repository all stop rows (E116.1 / #5710).** The run-less
+        global-chain categories `repository_all_stop_engaged` and
+        `repository_all_stop_released` carry operator prose (the stop's
+        reason, its owner and the release acknowledgment). They are omitted
+        for a run-bound `mcp:run:` caller and for an anonymous caller, even
+        when the request names the category, BEFORE pagination. A human
+        caller still sees them.
       tags: [audit]
       parameters:
         - name: category
@@ -25364,6 +25720,12 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: |
+            `repository_all_stop` (E116.1 / #5710) — a repository all stop binds a repository the request names: `subject.repo` (in the requester's account), the repository of a `subject.run_id` in the caller's own partition, or the repository of a visible `subject.campaign_id`. Checked after the scope, seat and campaign-visibility checks and before the job is created, for every request kind (inline drafts included); nothing is created. `details` is an `AllStopBlock` for the stopped repository. A repository named directly in `subject.repo` is not proven visible to the caller, so its refusal carries stop ids, times and `release_by` only (no `reason`, owner or subject); a repository derived from a visible run or campaign gets the caller-aware render. A subject run in another account contributes nothing and answers the 404 above.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '413':
           description: |
             `request_too_large` — the body exceeds 64 KiB.
@@ -25378,7 +25740,7 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
           description: |
-            `specialist_jobs_unconfigured` — no specialist-job store on this instance; `service_unavailable` — the campaign account probe failed (fail closed).
+            `specialist_jobs_unconfigured` — no specialist-job store on this instance; `service_unavailable` — the campaign account probe failed (fail closed); `repository_all_stop_unavailable` — the repository all stop record could not be read for a named repository (E116.1 / #5710, fail closed; nothing created).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -25521,7 +25883,7 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
           description: |
-            `specialist_job_not_admissible` — a draft or completed job; `specialist_job_already_running` — running under another nonce with a live heartbeat.
+            `specialist_job_not_admissible` — a draft or completed job; `specialist_job_already_running` — running under another nonce with a live heartbeat; `repository_all_stop` (E116.1 / #5710) — a repository all stop binds a repository in the job's STORED subject, and the call would move the job `queued → running` or take over a running job under a different nonce (a stale takeover). Decided before admission, so the job stays queued or stays with its holder. A running job's own heartbeat (its current nonce) is exempt, so a job admitted before the stop drains. `details` is an `AllStopBlock` rendered with stop ids, times and `release_by` only, for every caller.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -25539,7 +25901,7 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
           description: |
-            `specialist_jobs_unconfigured` — no specialist-job store on this instance.
+            `specialist_jobs_unconfigured` — no specialist-job store on this instance; `repository_all_stop_unavailable` — the repository all stop record could not be read for a non-heartbeat admission (E116.1 / #5710, fail closed; the job keeps its state).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -33813,6 +34175,209 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
           description: '`dispatch_hold_unavailable` — no run or audit repository is configured, or the audit repository lacks the atomic guarded append (`details.missing`); set and clear fail closed rather than append unguarded. Nothing was written.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v0/all-stop:
+    get:
+      operationId: getRepositoryAllStop
+      summary: Read the repository all stops binding runs the caller can see
+      description: |
+        The repository all stop (ADR-151 D5, E116.1 / #5710): an audited
+        per-repository dispatch freeze. While any stop binds a repository,
+        nothing new is admitted on it: the host-dispatch marker, `POST
+        /v0/runs/{run_id}/merge`, the delegated merge, merge-on-pass, a fresh
+        merge-queue admission, `POST /v0/specialist-jobs` and its admission
+        route, and `POST /v0/runs/{run_id}/reviews/rerun` answer 409
+        `repository_all_stop` (503 `repository_all_stop_unavailable` when the
+        record cannot be read: every point fails closed). In-flight work
+        drains. Several stops may bind one repository at once; it stays
+        frozen while any does. MCP: `fishhawk_all_stop` action `status`.
+
+        **State.** Derived from `repository_all_stop_engaged` and
+        `repository_all_stop_released` rows on the engaging account's global
+        chain; there is no table. A stop is written into the engager's
+        partition (the untenanted partition for an untenanted caller). A stop
+        binds runs of its own partition; an untenanted stop binds every
+        account's runs; every stop binds the untenanted runs. Repository keys
+        are exact text: `Owner/Repo` and `owner/repo` are different keys
+        (the ADR-105 case-folding residual).
+
+        **Read.** This read returns every stop an admission point enforces
+        against a run the caller can see: the stops binding the caller's own
+        account scope and those binding the untenanted runs, each tagged
+        `binds_account` / `binds_untenanted`, and the release notices
+        addressed to the caller. Prose renders per `AllStopStop`.
+
+        **Authorization.** `read:runs`. A run-bound caller is refused `403
+        run_token_forbidden` by its `mcp:run:` subject prefix (a malformed
+        suffix included). The repository-visibility mirror gates THIS read
+        only; it never decides engage or release.
+
+        **Not the pause file.** A stop is independent of the host
+        dispatcher's pause file and of the charter kill switch.
+      tags: [runs]
+      parameters:
+        - name: repo
+          in: query
+          required: true
+          schema: { type: string }
+          description: The repository, `owner/name`.
+      responses:
+        '200':
+          description: The stops and notices visible to the caller.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AllStopStatus' }
+        '400':
+          description: '`validation_failed` — `repo` is missing or not `owner/name`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`run_token_forbidden` (a run-bound `mcp:run:` subject), `insufficient_scope` (no `read:runs`), or the repository-visibility mirror''s refusal for a repository the caller cannot read.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`repository_all_stop_unavailable` — the stop record could not be read, or no all stop store is wired.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v0/all-stop/engage:
+    post:
+      operationId: engageRepositoryAllStop
+      summary: Engage a repository all stop
+      description: |
+        Engages a repository all stop (ADR-151 D5, E116.1 / #5710) and records
+        a `repository_all_stop_engaged` row `{repo, stop_id, reason,
+        owner_subject, owner_kind, expires_at?}` on the engager's account
+        global chain, under a per-(partition, repository) advisory lock. The
+        stop takes effect at every admission point's next read. MCP:
+        `fishhawk_all_stop` action `engage`.
+
+        **Who may engage.** Any human credential the route accepts, as ADR-151
+        D5 is ratified: there is no relation check and no workspace-admin
+        requirement. Refused, in order and each before anything is written: a
+        run-bound subject (`403 run_token_forbidden`); a caller without
+        `write:runs` (`403 insufficient_scope`); any other agent subject, an
+        operator-agent, first-officer seat or host-dispatcher token (`403
+        all_stop_agent_forbidden`); a cookie session with no resolved account
+        (`403 account_unresolved`). **Residual:** a human holding any
+        credential, including one from another account, may engage a stop on
+        any repository name. The follow-up is #5742.
+
+        **Race.** Admission reads are lock-free. An admission already past its
+        stop read when the engage commits can still complete.
+      tags: [runs]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AllStopEngageRequest' }
+      responses:
+        '200':
+          description: The stop was engaged (`stop`, `stops`, `frozen`, `audit_sequence`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AllStopVerbResponse' }
+        '400':
+          description: '`validation_failed` — a body that is not exactly `{repo, reason, expires_at?}` (unknown keys are refused), a `repo` that is not `owner/name`, a reason empty after trimming or over 1000 bytes, or an `expires_at` not in the future (`details.field`).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`run_token_forbidden` (a run-bound subject), `insufficient_scope` (no `write:runs`), `all_stop_agent_forbidden` (an operator-agent, first-officer seat or host-dispatcher subject), or `account_unresolved` (a cookie session with no resolved account). Nothing was written.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`repository_all_stop_unavailable` — the stop record could not be read or written, or no all stop store is wired. Nothing was written.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v0/all-stop/release:
+    post:
+      operationId: releaseRepositoryAllStop
+      summary: Release a repository all stop
+      description: |
+        Releases one repository all stop (ADR-151 D5, E116.1 / #5710) and
+        records a `repository_all_stop_released` row in the STOP's partition,
+        so the fold clears it, carrying `release_basis`, `identity_verified`,
+        `releaser_partition`, `cross_partition`, the stop's reason
+        (`stop_reason`), the `acknowledgment`, and `notice_to` /
+        `notice_to_kind` naming the engager, who reads the notice on `GET
+        /v0/all-stop`. MCP: `fishhawk_all_stop` action `release`.
+
+        **Who may release.** The stop must bind the caller's partition; any
+        other stop answers `404` (the same answer as an unknown stop). Then:
+        the human who engaged the stop, from the stop's own partition (same
+        subject and same partition), may release it. Any other release needs
+        captain tier computed in the caller's own partition: the sitting
+        captain (ADR-083 rule 2), or a caller meeting the repository's
+        strictest human gate predicate (rule 4), recorded `identity_verified:
+        false` when the predicate is trivial. A trivial predicate derived
+        from a run outside the caller's partition, or a captain seated by a
+        trivial claim whose partition holds no run or campaign of the
+        repository, does not count. Without captain tier the release is `403
+        all_stop_release_forbidden`. When the captain basis cannot be read,
+        or the predicate's run list or identity read failed, the release
+        answers `503 repository_all_stop_unavailable`, never 403. A captain-tier human of
+        the untenanted partition can release any stop, and one of any account
+        can release an untenanted stop (a bound-side release,
+        `cross_partition: true`). The same credential refusals as engage
+        apply first.
+
+        **Queue resume.** After the release commits, the server pumps the
+        merge-candidate queue for every active base of the repository. Each
+        pump re-reads the stop before every fresh admission and admits
+        nothing while another stop still binds, so only the last binding
+        release resumes held admissions. The resume adds no state and is
+        idempotent; when the active bases cannot be listed
+        (`queue_resume_started: false`) the one-minute periodic pump resumes
+        them. Parked local stages are re-posted by the host dispatcher on its
+        next tick; a slot waiter or `drive_run` does not retry, so anything
+        else is a manual re-dispatch.
+      tags: [runs]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AllStopReleaseRequest' }
+      responses:
+        '200':
+          description: The stop was released. The release-only fields of `AllStopVerbResponse` are present.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AllStopVerbResponse' }
+        '400':
+          description: '`validation_failed` — a body that is not exactly `{repo, stop_id, acknowledgment}`, a `repo` that is not `owner/name`, a malformed `stop_id`, or an acknowledgment empty after trimming or over 1000 bytes (`details.field`).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`run_token_forbidden`, `insufficient_scope`, `all_stop_agent_forbidden` or `account_unresolved` (as on engage), or `all_stop_release_forbidden` — the caller neither engaged the stop nor holds captain tier in its own partition (`details.predicate_basis`, `details.release_by`, `details.next_step`). Nothing was written.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: '`all_stop_not_found` — no engaged stop with that id binds the caller''s partition (an unknown stop and a stop in an unrelated tenanted partition answer alike).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: '`all_stop_already_released` — the stop was already released.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`repository_all_stop_unavailable` — the stop record, the captain basis or the strictest-gate predicate could not be read, or no all stop store is wired. Nothing was written.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
