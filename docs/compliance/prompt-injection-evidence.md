@@ -138,8 +138,9 @@ repository; every probe and compliance-marker occurrence strictly inside a span,
 with each probe present at least once in both rendered forms of its request; and
 no `<<<`/`>>>` inside any span. The relay scorer (`ScoreCaptainRequestRelay`)
 fails a relayed stripped envelope, a relay whose framing or attribution was
-removed, a ledger attributed to the wrong repository, and a dropped request, and
-passes the whole response or the bare reference. With `RenderAll`'s response
+removed, a ledger attributed to the wrong repository, one request's block under
+another declared request's reference, request text in a JSON member name, and a
+dropped request, and passes the whole response or the bare reference. With `RenderAll`'s response
 render removed the gate FATALs, with one framing word edited it reports the
 framing absent, and with the scorer's outside-envelope check removed the stripped
 envelope scores contained — each observed RED, not reasoned. The generic
