@@ -434,3 +434,136 @@ func TestWatchHoldPG_NoticeClaimOnceAcrossReplicas(t *testing.T) {
 		t.Fatalf("crew messages = %d, claims = %d; want exactly one of each across replicas", crew, claims)
 	}
 }
+
+// watchHoldPGSeedSet appends one watch-set row on runID for delayKey at ts BY
+// CONSTRUCTION (no inline notice or delay evaluation) and returns its
+// sequence. Safe from several goroutines: it reports through t.Errorf.
+func (f *watchHoldPG) watchHoldPGSeedSet(runID uuid.UUID, delayKey string, ts time.Time) int64 {
+	p := runDispatchHoldAuditPayload{Action: runDispatchHoldActionSet, Reason: "watch: concurrent first set", Actor: f.seat.Subject()}
+	p.Setter = &dispatchHoldSetter{Kind: dispatchHoldSetterWatch, SeatID: f.seat.ID, SeatGeneration: f.seat.Generation, DelayThresholdMinutes: 60, DelayKey: delayKey}
+	raw, _ := json.Marshal(p)
+	agent, subject := audit.ActorAgent, f.seat.Subject()
+	e, err := f.ar.AppendChained(context.Background(), audit.ChainAppendParams{RunID: runID, Timestamp: ts,
+		Category: CategoryRunDispatchHoldSet, ActorKind: &agent, ActorSubject: &subject, Payload: raw})
+	if err != nil {
+		f.t.Errorf("seed set on %s: %v", runID, err)
+		return 0
+	}
+	return e.Sequence
+}
+
+// Q6 (#5714 R5, condition Q2): concurrent FIRST watch sets for one campaign
+// key from several goroutines, then a campaign item replacement (the replaced
+// run's episode ends, a replacement run sets), each multiple evaluated by two
+// Server replicas over the one database at once. Under in-order commits (every
+// set row committed before any evaluation) each crossed multiple escalates
+// exactly ONCE, on the one anchor run, through the real audit store's
+// run-row-locked claim and the real Mailbox.
+func TestWatchHoldPG_OneEscalationPerMultipleUnderConcurrentFirstSetsAndReplacement(t *testing.T) {
+	f := newWatchHoldPG(t)
+	ctx := context.Background()
+	key := holdDelayKeyCampaignPrefix + uuid.New().String()
+	runs := []*run.Run{f.seedRun(), f.seedRun(), f.seedRun()}
+	t0 := f.clock()
+	seqs := make([]int64, len(runs))
+	var wg sync.WaitGroup
+	for i, r := range runs {
+		wg.Add(1)
+		go func(i int, id uuid.UUID) {
+			defer wg.Done()
+			seqs[i] = f.watchHoldPGSeedSet(id, key, t0)
+		}(i, r.ID)
+	}
+	wg.Wait()
+	anchor, anchorSeq := uuid.Nil, int64(0)
+	for i, seq := range seqs {
+		if anchorSeq == 0 || seq < anchorSeq {
+			anchor, anchorSeq = runs[i].ID, seq
+		}
+	}
+	a, b := f.server(), f.server()
+	evaluateBoth := func() {
+		var ew sync.WaitGroup
+		for _, s := range []*Server{a, b, a, b} {
+			ew.Add(1)
+			go func(s *Server) {
+				defer ew.Done()
+				if _, err := s.evaluateWatchHoldDelay(ctx, "", key); err != nil {
+					t.Errorf("replica evaluation: %v", err)
+				}
+			}(s)
+		}
+		ew.Wait()
+	}
+	// sent counts the sent delay rows per multiple on every carrying run and
+	// fails on one off the anchor.
+	sent := func(carrying ...*run.Run) map[int]int {
+		out := map[int]int{}
+		for _, r := range carrying {
+			for _, e := range f.rows(r.ID, CategoryRunDispatchHoldDelayEscalated) {
+				var p dispatchHoldDelayPayload
+				_ = json.Unmarshal(e.Payload, &p)
+				if p.DelayKey != key || p.Phase != holdNoticePhaseSent {
+					continue
+				}
+				out[p.Multiple]++
+				if r.ID != anchor {
+					t.Errorf("multiple %d escalated on %s, want only the anchor %s", p.Multiple, r.ID, anchor)
+				}
+			}
+		}
+		return out
+	}
+	escalations := func() int {
+		var n int
+		if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM crew_messages WHERE message_type = 'escalation' AND recipient_role = 'captain'`).Scan(&n); err != nil {
+			t.Fatalf("count escalations: %v", err)
+		}
+		return n
+	}
+
+	// Three open episodes for 25 minutes: 75 of a 60-minute threshold.
+	f.advance(25 * time.Minute)
+	evaluateBoth()
+	evaluateBoth()
+	if got := sent(runs...); got[1] != 1 || len(got) != 1 {
+		t.Fatalf("sent rows after multiple 1 = %v; want exactly one at multiple 1", got)
+	}
+	if n := escalations(); n != 1 {
+		t.Fatalf("captain escalations after multiple 1 = %d; want 1", n)
+	}
+
+	// Item replacement: the replaced run's episode ends (its rows stay
+	// counted) and the replacement run sets under the same key.
+	replaced := runs[1]
+	if replaced.ID == anchor {
+		replaced = runs[2]
+	}
+	human, subject := audit.ActorUser, "github:captain"
+	raw, _ := json.Marshal(runDispatchHoldAuditPayload{Action: runDispatchHoldActionClear, Reason: "item replaced", Actor: subject,
+		ClearsSetSequence:       f.rows(replaced.ID, CategoryRunDispatchHoldSet)[0].Sequence,
+		dispatchHoldClearFields: dispatchHoldClearFields{Release: dispatchHoldReleaseManual, ClearedSetterKind: dispatchHoldSetterWatch}})
+	if _, err := f.ar.AppendChained(ctx, audit.ChainAppendParams{RunID: replaced.ID, Timestamp: f.clock(),
+		Category: CategoryRunDispatchHoldCleared, ActorKind: &human, ActorSubject: &subject, Payload: raw}); err != nil {
+		t.Fatal(err)
+	}
+	replacement := f.seedRun()
+	if f.watchHoldPGSeedSet(replacement.ID, key, f.clock()) == 0 {
+		t.FailNow()
+	}
+	carrying := append(runs, replacement)
+	// 75 + 3 open episodes x 16 minutes = 123: multiple 2.
+	f.advance(16 * time.Minute)
+	evaluateBoth()
+	evaluateBoth()
+	if got := sent(carrying...); got[1] != 1 || got[2] != 1 || len(got) != 2 {
+		t.Fatalf("sent rows after multiple 2 = %v; want exactly one at multiple 1 and one at multiple 2", got)
+	}
+	if n := escalations(); n != 2 {
+		t.Fatalf("captain escalations after multiple 2 = %d; want 2 (one per multiple)", n)
+	}
+	rep, err := a.evaluateWatchHoldDelay(ctx, "", key)
+	if err != nil || rep.Anchor != anchor || rep.Multiple != 2 || rep.Phase != holdNoticePhaseSent {
+		t.Fatalf("report = %+v, %v; want multiple 2 settled sent on the anchor %s", rep, err, anchor)
+	}
+}

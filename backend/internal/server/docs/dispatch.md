@@ -488,7 +488,13 @@ INTERNAL categories only.
   `run_dispatch_hold_delay_escalated` claim on the key's STABLE ANCHOR: the
   run of the lowest-sequence watch-set row for the key whose timestamp is at
   least 2 minutes old (`watchHoldDelayAnchor`). The dedupe key is (delay_key,
-  multiple). A non-campaign run's key is its lineage root and the root's
+  multiple). Two halves bound it: (i) the claim is refused under the anchor
+  run's row lock once that run holds a sent or exhausted row, or an in-lease
+  claim, at a multiple >= k, so each anchor escalates at most once per
+  multiple; (ii) right before claiming, the evaluator re-reads the key's set
+  rows (`holdDelayLowerRow`) and claims nothing while a LOWER-sequence row is
+  visible, so the anchor only moves down and an evaluator with a stale listing
+  never claims on a higher anchor. A non-campaign run's key is its lineage root and the root's
   earliest settled row anchors it. The lineage-keyed bound extends ADR-151's
   per-campaign bound; recording it needs a Captain-ratified ADR-151 note (an
   operator follow-up).
@@ -525,12 +531,15 @@ INTERNAL categories only.
   exactly-once: `Mailbox.Send` owns its own transaction, so a crash after a
   committed send and before its outcome row re-sends once the 2-minute lease
   passes (#5714 Q4). The escalation guarantee is AT MOST ONE escalation per
-  (key, multiple) under IN-ORDER audit commits, plus a bounded residual of at
-  most ONE duplicate: audit sequences are allocated at insert and transactions
-  commit in any order, so a lower-sequence watch-set row that commits more than
-  the 2-minute settle after its timestamp moves the anchor once, and an
-  evaluator on the old anchor can race one on the new anchor (#5714 Q2). The
-  "never repeated" claim does not hold. Lapse by derivation follows each
+  (key, multiple) under IN-ORDER audit commits. Otherwise it is at most 1 +
+  the number of times the anchor moves to a lower sequence (#5714 Q2,
+  operator ruling): audit sequences are allocated at insert and transactions
+  commit in any order, so EACH lower-sequence watch-set row that commits more
+  than the 2-minute settle after its timestamp moves the anchor down once
+  more, and an evaluator already past both checks on the old anchor can still
+  claim it. Moves are monotone downward and each anchor escalates at most once
+  per multiple, so k late lower-sequence commits allow at most k duplicates.
+  The "never repeated" claim does not hold. Lapse by derivation follows each
   replica's clock, so skew shifts the lapse by the skew. The sweep lists every
   set row per tick; a cursor-based sweep is a follow-up if the category grows.
   A reverted binary ignores `expires_at`: a lapsed hold that no write path

@@ -188,38 +188,54 @@ func TestHoldVocab_DelayAnchorIsLowestSettledSequence(t *testing.T) {
 	}
 }
 
-// Q2: the bounded residual. Sequences are allocated at INSERT and commit in
-// any order, so a LOWER-sequence row that commits late (after the settle)
-// moves the anchor exactly once, to a lower sequence; every higher-sequence
-// row, however late, leaves it alone. Two derivations of the anchor across
-// the late commit therefore name at most two runs, which is the "at most one
-// duplicate per (key, multiple)" bound documented in the file header.
-func TestHoldVocab_DelayAnchorLateLowerCommitMovesOnceDownward(t *testing.T) {
+// Q2 (operator ruling on concern 07913868): the anchor moves only DOWN.
+// Sequences are allocated at INSERT and commit in any order, so rows A < B < C
+// committing C, then B, then A (each long after its own timestamp) move the
+// anchor C -> B -> A, one step per late lower-sequence commit and never back
+// up, while a late higher-sequence row never moves it. The distinct anchors
+// are therefore at most 1 + the number of downward moves, the bound the file
+// header states.
+func TestHoldVocab_DelayAnchorLateLowerCommitsMoveOnlyDownward(t *testing.T) {
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
-	runEarly, runLate, runHigher := uuid.New(), uuid.New(), uuid.New()
-	committed := []*audit.Entry{watchHoldVocabEntry(t, 20, runEarly, now.Add(-20*time.Minute), watchHoldVocabWatchSet("k"))}
-	before, ok := watchHoldDelayAnchor(committed, now)
-	if !ok || before != runEarly {
-		t.Fatalf("anchor before the late commit = %v, %v; want %v", before, ok, runEarly)
+	runA, runB, runC, runHigher := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	rowA := watchHoldVocabEntry(t, 17, runA, now.Add(-5*time.Minute), watchHoldVocabWatchSet("k"))
+	rowB := watchHoldVocabEntry(t, 18, runB, now.Add(-6*time.Minute), watchHoldVocabWatchSet("k"))
+	rowC := watchHoldVocabEntry(t, 19, runC, now.Add(-20*time.Minute), watchHoldVocabWatchSet("k"))
+	rowHigher := watchHoldVocabEntry(t, 21, runHigher, now.Add(-30*time.Minute), watchHoldVocabWatchSet("k"))
+	var committed []*audit.Entry
+	anchors := map[uuid.UUID]bool{}
+	var prev int64
+	moves := 0
+	for _, row := range []*audit.Entry{rowC, rowHigher, rowB, rowA} {
+		committed = append(committed, row)
+		got := watchHoldDelayAnchorRow(committed, now)
+		id, ok := watchHoldDelayAnchor(committed, now)
+		if got == nil || !ok || id != *got.RunID {
+			t.Fatalf("anchor after committing %d = %v / %v, %v; want one settled anchor", row.Sequence, got, id, ok)
+		}
+		switch {
+		case prev != 0 && got.Sequence > prev:
+			t.Errorf("committing %d moved the anchor UP from %d to %d", row.Sequence, prev, got.Sequence)
+		case prev != 0 && got.Sequence < prev:
+			moves++
+		}
+		if row == rowHigher && got.Sequence != rowC.Sequence {
+			t.Errorf("a late higher-sequence row moved the anchor to %d", got.Sequence)
+		}
+		anchors[id] = true
+		prev = got.Sequence
 	}
-	// A higher-sequence row committing late never moves it.
-	withHigher := append(committed, watchHoldVocabEntry(t, 21, runHigher, now.Add(-30*time.Minute), watchHoldVocabWatchSet("k")))
-	if got, _ := watchHoldDelayAnchor(withHigher, now); got != runEarly {
-		t.Errorf("a late higher-sequence row moved the anchor to %v", got)
+	if prev != rowA.Sequence || moves != 2 {
+		t.Fatalf("final anchor %d after %d moves; want %d after two downward moves", prev, moves, rowA.Sequence)
 	}
-	// A lower-sequence row whose transaction committed 5 minutes after its
-	// timestamp moves it once, to the lower sequence.
-	withLate := append(withHigher, watchHoldVocabEntry(t, 19, runLate, now.Add(-5*time.Minute), watchHoldVocabWatchSet("k")))
-	after, _ := watchHoldDelayAnchor(withLate, now)
-	if after != runLate {
-		t.Fatalf("anchor after the late lower commit = %v, want %v", after, runLate)
+	if len(anchors) > 1+moves {
+		t.Errorf("distinct anchors = %d, want at most 1 + %d moves", len(anchors), moves)
 	}
-	seen := map[uuid.UUID]bool{before: true, after: true}
-	if len(seen) > 2 {
-		t.Errorf("anchors across the late commit = %v, want at most two", seen)
+	if again, _ := watchHoldDelayAnchor(committed, now.Add(time.Hour)); again != runA {
+		t.Errorf("anchor drifted after settling: %v, want %v", again, runA)
 	}
-	if again, _ := watchHoldDelayAnchor(withLate, now.Add(time.Hour)); again != after {
-		t.Errorf("anchor drifted after settling: %v, want %v", again, after)
+	if watchHoldDelayAnchorRow(nil, now) != nil {
+		t.Error("an anchor row was derived from no rows")
 	}
 }
 

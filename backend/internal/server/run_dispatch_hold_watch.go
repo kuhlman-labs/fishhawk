@@ -23,12 +23,15 @@ package server
 //     id>' for a run outside every campaign) and the STABLE ANCHOR of a key:
 //     the run of the lowest-sequence watch-set row carrying it whose timestamp
 //     is at least holdDelayAnchorSettle old. Audit rows are append-only, so
-//     later rows and campaign item replacement never move the anchor. The one
-//     residual: sequences are allocated at INSERT and transactions commit in
-//     any order, so a LOWER-sequence row that commits more than the settle
-//     after its own timestamp moves the anchor once, to a lower sequence. The
+//     later rows and campaign item replacement never move the anchor, and
+//     whatever moves it moves it only DOWN. The residual: sequences are
+//     allocated at INSERT and transactions commit in any order, so each
+//     LOWER-sequence row that commits more than the settle after its own
+//     timestamp moves the anchor once more, to a lower sequence. The
 //     escalation it guards is therefore at most one per (key, multiple) under
-//     in-order commits, plus at most one duplicate for such a late commit.
+//     in-order commits, and at most 1 + the number of such downward moves
+//     otherwise (run_dispatch_hold_delay.go enforces both halves: one claim
+//     per anchor, and no claim on an anchor once a lower row is visible).
 //   - commitWatchHoldAct: every watch act commits under the seat's
 //     WithLiveSeat lock (ADR-151 D1), so a retire between authentication and
 //     commit records nothing.
@@ -364,9 +367,20 @@ func (s *Server) watchHoldDelayRows(ctx context.Context, accountID, delayKey str
 // watchHoldDelayAnchor returns the run of the lowest-Sequence row in rows
 // whose Timestamp is at least holdDelayAnchorSettle before now, or false when
 // no row has settled. It is a pure function of immutable rows: a later row
-// never moves it, and it moves only to a LOWER sequence (a row committed late
-// past the settle; see the file header for the bound).
+// never moves it, and it moves only to a LOWER sequence (each row committed
+// late past the settle moves it once; see the file header for the bound).
 func watchHoldDelayAnchor(rows []*audit.Entry, now time.Time) (uuid.UUID, bool) {
+	anchor := watchHoldDelayAnchorRow(rows, now)
+	if anchor == nil {
+		return uuid.Nil, false
+	}
+	return *anchor.RunID, true
+}
+
+// watchHoldDelayAnchorRow is watchHoldDelayAnchor's row: the lowest-Sequence
+// settled row itself (nil when none), whose Sequence the escalation re-checks
+// before claiming.
+func watchHoldDelayAnchorRow(rows []*audit.Entry, now time.Time) *audit.Entry {
 	var anchor *audit.Entry
 	for _, e := range rows {
 		if e == nil || e.RunID == nil || now.Sub(e.Timestamp) < holdDelayAnchorSettle {
@@ -376,10 +390,7 @@ func watchHoldDelayAnchor(rows []*audit.Entry, now time.Time) (uuid.UUID, bool) 
 			anchor = e
 		}
 	}
-	if anchor == nil {
-		return uuid.Nil, false
-	}
-	return *anchor.RunID, true
+	return anchor
 }
 
 // commitWatchHoldAct errors.

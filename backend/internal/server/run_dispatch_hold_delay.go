@@ -24,18 +24,32 @@ package server
 // skipped multiples are never back-filled.
 //
 // Anchor and dedupe. The claim is a guarded append on the key's ANCHOR run
-// (watchHoldDelayAnchor: the run of the lowest-sequence SETTLED watch-set row),
-// refused under that run's row lock when the key already has a sent or
-// exhausted row at a multiple >= k, or an in-lease claim at a multiple >= k
-// with no outcome. Before claiming, the evaluator also reads the delay rows of
-// every run carrying the key and stands down when any already has a sent row
-// at a multiple >= k. GUARANTEE (#5714 condition Q2): at most one escalation
-// per (key, multiple) under in-order audit commits, plus a bounded residual of
-// at most ONE duplicate when a lower-sequence row commits more than
-// holdDelayAnchorSettle after its timestamp (the anchor then moves once, to a
-// lower sequence) and an evaluator on the old anchor races one on the new
-// anchor past that cross-run read. Delivery is AT-LEAST-ONCE: a crash between
-// a committed send and its outcome row re-sends once the claim lease passes.
+// (watchHoldDelayAnchor: the run of the lowest-sequence SETTLED watch-set row).
+// Two halves bound the escalations (#5714 condition Q2, operator ruling on
+// concern 07913868):
+//
+//   - (i) ONE ESCALATION PER ANCHOR. The claim is refused under the anchor
+//     run's row lock when the key already has a sent or exhausted row there at
+//     a multiple >= k, or an in-lease claim at a multiple >= k with no
+//     outcome, so a given anchor run sends at most once per (key, multiple).
+//   - (ii) THE ANCHOR MOVES ONLY DOWN. Right before claiming, the evaluator
+//     re-reads the key's watch-set rows (holdDelayLowerRow) and stands down
+//     when any carries a LOWER sequence than its anchor's. An evaluator
+//     holding a stale listing therefore never claims on a higher anchor once
+//     a lower one is visible; claims are decided on strictly decreasing anchor
+//     sequences.
+//
+// Before claiming, the evaluator also reads the delay rows of every run
+// carrying the key and stands down when any already has a sent or exhausted
+// row at a multiple >= k. GUARANTEE: under in-order audit commits, at most
+// ONE escalation per (key, multiple). Audit sequences are allocated at insert
+// and transactions commit in any order, so each LATE-COMMITTING lower-sequence
+// watch-set row (one committing after a higher row anchored a decision) can
+// move the anchor once more, and an evaluator already past both checks on the
+// old anchor can still claim it. The escalations per (key, multiple) are
+// therefore at most 1 + the number of times the anchor moves to a lower
+// sequence. Delivery is AT-LEAST-ONCE on top of that: a crash between a
+// committed send and its outcome row re-sends once the claim lease passes.
 
 import (
 	"context"
@@ -58,7 +72,8 @@ import (
 const holdDelayEvidenceMax = 20
 
 // holdDelayBeforeClaim is a test-only hook run before the anchor claim's
-// guarded append, after the cross-run sent check.
+// guarded append, after every pre-claim check (the cross-run sent check and
+// the holdDelayLowerRow re-read): the window the bound's residual lives in.
 var holdDelayBeforeClaim func(ctx context.Context, anchor uuid.UUID, delayKey string, multiple int)
 
 // errHoldDelayClaimLost: the claim guard refused (already escalated at this
@@ -67,10 +82,12 @@ var errHoldDelayClaimLost = errors.New("dispatch hold delay: claim lost")
 
 // holdDelayReport is one evaluation's result. Multiple is the highest crossed
 // multiple (0 below the threshold); Phase is the escalation's state at that
-// multiple (sent, exhausted, failed, claimed or empty). NextDeadline is the
-// earliest instant a further evaluation can change the outcome (zero when no
+// multiple (sent, exhausted, failed, claimed or empty; empty also when a
+// lower-sequence row made the anchor stale). NextDeadline is the earliest
+// instant a further evaluation can change the outcome (zero when no
 // time-dependent work remains): the next multiple's projected crossing, the
-// anchor's settle, a claim lease's end, or now for a failed send.
+// anchor's settle (or a visible lower row's settle, now when it has already
+// settled), a claim lease's end, or now for a failed send.
 type holdDelayReport struct {
 	TotalMinutes     int
 	ThresholdMinutes int
@@ -129,6 +146,11 @@ type holdDelayEvaluation struct {
 	seatGen    int
 	heldRuns   []string
 	setSeqs    []int64
+	// accountID and anchorSeq identify the anchor the escalation claims on:
+	// the evaluator's account partition and the anchor row's sequence, which
+	// holdDelayLowerRow re-checks right before the claim.
+	accountID string
+	anchorSeq int64
 }
 
 func holdDelayEvaluate(rows []*audit.Entry, runs map[uuid.UUID]holdDelayRun, now time.Time) holdDelayEvaluation {
@@ -263,8 +285,8 @@ func (s *Server) evaluateWatchHoldDelay(ctx context.Context, accountID, delayKey
 	if k < 1 {
 		return rep, nil
 	}
-	anchor, ok := watchHoldDelayAnchor(rows, now)
-	if !ok {
+	anchorRow := watchHoldDelayAnchorRow(rows, now)
+	if anchorRow == nil {
 		settleAt := rows[0].Timestamp.Add(holdDelayAnchorSettle)
 		for _, e := range rows {
 			if t := e.Timestamp.Add(holdDelayAnchorSettle); t.Before(settleAt) {
@@ -274,7 +296,9 @@ func (s *Server) evaluateWatchHoldDelay(ctx context.Context, accountID, delayKey
 		rep.NextDeadline = holdDelayEarlier(rep.NextDeadline, settleAt)
 		return rep, nil
 	}
+	anchor := *anchorRow.RunID
 	rep.Anchor = anchor
+	ev.accountID, ev.anchorSeq = accountID, anchorRow.Sequence
 	// Cross-run stand-down: any carrying run already escalated at >= k (a
 	// previous anchor before a late lower-sequence commit moved it).
 	for runID := range runs {
@@ -379,6 +403,21 @@ func (s *Server) escalateHoldDelayOnAnchor(ctx context.Context, anchor *run.Run,
 		}
 		return holdNoticePhaseExhausted, time.Time{}, nil
 	}
+	// Half (ii): the anchor moves only DOWN. A lower-sequence row visible now
+	// (committed after this evaluator's listing, or not yet settled) means
+	// this anchor is stale or premature: claim nothing and come back when
+	// the lower row has settled.
+	lower, err := s.holdDelayLowerRow(ctx, ev.accountID, delayKey, ev.anchorSeq)
+	if err != nil {
+		return "", now, err
+	}
+	if lower != nil {
+		due := lower.Timestamp.Add(holdDelayAnchorSettle)
+		if due.Before(now) {
+			due = now
+		}
+		return "", due, nil
+	}
 	if hook := holdDelayBeforeClaim; hook != nil {
 		hook(ctx, anchor.ID, delayKey, k)
 	}
@@ -445,6 +484,22 @@ func (s *Server) escalateHoldDelayOnAnchor(ctx context.Context, anchor *run.Run,
 		return holdNoticePhaseFailed, now, nil
 	}
 	return holdNoticePhaseSent, time.Time{}, nil
+}
+
+// holdDelayLowerRow returns the lowest-sequence watch-set row carrying
+// delayKey in accountID's partition when its sequence is below anchorSeq, or
+// nil when anchorSeq is still the lowest. It is a fresh read, independent of
+// the evaluator's own listing and of any clock: rows are append-only, so once
+// a lower row is visible every later read sees it.
+func (s *Server) holdDelayLowerRow(ctx context.Context, accountID, delayKey string, anchorSeq int64) (*audit.Entry, error) {
+	rows, err := s.watchHoldDelayRows(ctx, accountID, delayKey)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) > 0 && rows[0].Sequence < anchorSeq {
+		return rows[0], nil
+	}
+	return nil, nil
 }
 
 // holdDelayMessage builds the escalation: sender watch, recipient captain, a

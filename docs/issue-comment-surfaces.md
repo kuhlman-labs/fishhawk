@@ -2262,8 +2262,10 @@ Notes:
     multiple, threshold_minutes?, total_minutes?, seat_id?, seat_generation?,
     held_runs?, set_sequences?, attempt?, claim_sequence?, crew_sequence?,
     error_class?}`. The anchor is the run of the key's lowest-sequence settled
-    watch-set row; a lower-sequence row that commits late can move it once, so
-    at most one duplicate escalation per `(delay_key, multiple)` is possible.
+    watch-set row; each lower-sequence row that commits late can move it down
+    once more, so at most 1 + the number of downward anchor moves escalations
+    per `(delay_key, multiple)` are possible, each anchor escalating at most
+    once per multiple.
     Withheld from run-bound readers: it names other runs.
   All four are interim ADR-106 registrations that take the mandatory
   run-bound flag with #4599. Read them through `GET /v0/runs/{id}/audit`.

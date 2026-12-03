@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -240,64 +241,140 @@ func TestHoldDelay_UnsettledAnchorDefers(t *testing.T) {
 	}
 }
 
-// Q2: a lower-sequence row committed LATE moves the anchor once; the
-// cross-run stand-down keeps sequential evaluation at one escalation, and an
-// evaluator on the old anchor racing the new one past that read adds at most
-// ONE duplicate, never more.
-func TestHoldDelay_LateLowerSequenceCommitBoundedToOneDuplicate(t *testing.T) {
+// holdDelayDecision is one evaluator reaching the claim (holdDelayBeforeClaim):
+// its anchor's set sequence and the lowest set sequence visible at that
+// instant.
+type holdDelayDecision struct{ anchorSeq, lowestVisible int64 }
+
+// Q2 (operator ruling on concern 07913868): three watch-set rows A < B < C
+// commit out of order (C, then B, then A), each evaluated right after its
+// commit while the previous anchor's evaluator is still past its checks, with
+// an overlapping evaluator on the newest anchor and a STALE evaluator on the
+// first one. The escalations at multiple 1 stay within 1 + the two downward
+// anchor moves (3), each anchor run sends at most once (half i), and no
+// evaluator decides on an anchor while a lower row is visible (half ii).
+func TestHoldDelay_ThreeLateLowerCommitsBoundedByAnchorMoves(t *testing.T) {
 	f := newHoldNoticeFixture(t)
-	early, late := f.newRun(), f.newRun()
+	ctx := context.Background()
+	const key = "campaign:c"
+	a, b, c := f.newRun(), f.newRun(), f.newRun()
+	f.aud.mu.Lock()
+	f.aud.hidden[a.ID], f.aud.hidden[b.ID], f.aud.hidden[c.ID] = true, true, true
+	f.aud.mu.Unlock()
 	start := f.clock().Add(-3 * time.Hour)
-	// The late row: a LOWER sequence whose commit is delayed. Seed it now
-	// (sequence 1) but hide it from the listing until it "commits".
-	f.aud.mu.Lock()
-	f.aud.hidden[late.ID] = true
-	f.aud.mu.Unlock()
-	holdDelaySeedEpisode(t, f, late.ID, "campaign:c", 60, start, 40*time.Minute)
-	holdDelaySeedEpisode(t, f, early.ID, "campaign:c", 60, start, 40*time.Minute)
-	// Only early's 40 minutes are visible: below threshold.
-	if rep, _ := f.s.evaluateWatchHoldDelay(context.Background(), "", "campaign:c"); rep.Multiple != 0 {
-		t.Fatalf("pre-commit report = %+v, want multiple 0", rep)
+	// Sequences A < B < C; C alone crosses 60, all three sum to 110 (k stays 1).
+	seqOf := map[uuid.UUID]int64{
+		a.ID: holdDelaySeedEpisode(t, f, a.ID, key, 60, start, 20*time.Minute).Sequence,
+		b.ID: holdDelaySeedEpisode(t, f, b.ID, key, 60, start, 20*time.Minute).Sequence,
+		c.ID: holdDelaySeedEpisode(t, f, c.ID, key, 60, start, 70*time.Minute).Sequence,
 	}
-	// Late commit: the lower-sequence row becomes visible.
-	f.aud.mu.Lock()
-	delete(f.aud.hidden, late.ID)
-	f.aud.mu.Unlock()
-	// Race: before the new-anchor evaluator claims, an evaluator still on the
-	// OLD anchor (early) escalates multiple 1.
-	ev := holdDelayEvaluation{total: 80 * time.Minute, threshold: time.Hour, thresholdM: 60}
-	earlyRun, _ := f.rr.GetRun(context.Background(), early.ID)
-	holdDelayBeforeClaim = func(ctx context.Context, anchor uuid.UUID, key string, k int) {
-		holdDelayBeforeClaim = nil
-		if _, _, err := f.s.escalateHoldDelayOnAnchor(ctx, earlyRun, key, k, ev, f.clock()); err != nil {
-			t.Errorf("old-anchor escalation: %v", err)
+	commit := func(id uuid.UUID) {
+		f.aud.mu.Lock()
+		delete(f.aud.hidden, id)
+		f.aud.mu.Unlock()
+	}
+	lowestVisible := func() int64 {
+		cat := CategoryRunDispatchHoldSet
+		rows, _ := f.aud.ListAll(ctx, audit.ListAllParams{Category: &cat})
+		low := int64(-1)
+		for _, e := range rows {
+			if low < 0 || e.Sequence < low {
+				low = e.Sequence
+			}
+		}
+		return low
+	}
+	evaluate := func(ctx context.Context) {
+		if _, err := f.s.evaluateWatchHoldDelay(ctx, "", key); err != nil {
+			t.Errorf("evaluate: %v", err)
+		}
+	}
+	stale := func(ctx context.Context, r *run.Run) string {
+		rr, _ := f.rr.GetRun(ctx, r.ID)
+		ev := holdDelayEvaluation{total: 70 * time.Minute, threshold: time.Hour, thresholdM: 60, anchorSeq: seqOf[r.ID]}
+		phase, _, err := f.s.escalateHoldDelayOnAnchor(ctx, rr, key, 1, ev, f.clock())
+		if err != nil {
+			t.Errorf("stale evaluator on %s: %v", r.ID, err)
+		}
+		return phase
+	}
+	var decisions []holdDelayDecision
+	script := map[uuid.UUID]func(context.Context){
+		// E_C is past its checks: B commits and E_B evaluates.
+		c.ID: func(ctx context.Context) { commit(b.ID); evaluate(ctx) },
+		// E_B is past its checks: A commits and E_A evaluates; then an
+		// evaluator whose listing predates both commits tries C again.
+		b.ID: func(ctx context.Context) {
+			commit(a.ID)
+			evaluate(ctx)
+			if phase := stale(ctx, c); phase != "" {
+				t.Errorf("stale evaluator on C after A and B committed = %q, want nothing claimed", phase)
+			}
+		},
+		// E_A is past its checks: an overlapping evaluator on the same anchor.
+		a.ID: func(ctx context.Context) { evaluate(ctx) },
+	}
+	holdDelayBeforeClaim = func(ctx context.Context, anchor uuid.UUID, _ string, _ int) {
+		decisions = append(decisions, holdDelayDecision{anchorSeq: seqOf[anchor], lowestVisible: lowestVisible()})
+		if fn := script[anchor]; fn != nil {
+			delete(script, anchor)
+			fn(ctx)
 		}
 	}
 	t.Cleanup(func() { holdDelayBeforeClaim = nil })
-	rep, err := f.s.evaluateWatchHoldDelay(context.Background(), "", "campaign:c")
-	if err != nil || rep.Anchor != late.ID {
-		t.Fatalf("report = %+v, %v; want anchor moved to the late lower-sequence run %s", rep, err, late.ID)
-	}
+	commit(c.ID)
+	evaluate(ctx) // E_C
+	holdDelayBeforeClaim = nil
+	// Later evaluations, sequential and overlapping, add nothing.
 	for i := 0; i < 3; i++ {
-		if _, err := f.s.evaluateWatchHoldDelay(context.Background(), "", "campaign:c"); err != nil {
-			t.Fatal(err)
+		evaluate(ctx)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); evaluate(ctx) }()
+	}
+	wg.Wait()
+	if phase := stale(ctx, b); phase != holdNoticePhaseSent {
+		t.Errorf("stale evaluator on B after it escalated = %q, want the settled sent read", phase)
+	}
+
+	if n := len(holdDelayEscalations(f)); n > 3 {
+		t.Errorf("escalations at multiple 1 = %d, want at most 3 (1 + two downward anchor moves)", n)
+	}
+	for _, r := range []*run.Run{a, b, c} {
+		if p := holdDelayRowsByPhase(f, r.ID); p["sent/1"] > 1 {
+			t.Errorf("anchor %s sent %d times at multiple 1, want at most once (half i): %v", r.ID, p["sent/1"], p)
 		}
 	}
-	if n := len(holdDelayEscalations(f)); n != 2 {
-		t.Errorf("escalations at multiple 1 = %d, want 2 (the bounded single duplicate)", n)
-	}
-	// Sequential evaluation after the move: one escalation at multiple 2.
-	f.aud.seed(t, early.ID, CategoryRunDispatchHoldSet, f.clock().Add(-45*time.Minute), "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 60, nil))
-	for i := 0; i < 3; i++ {
-		if _, err := f.s.evaluateWatchHoldDelay(context.Background(), "", "campaign:c"); err != nil {
-			t.Fatal(err)
+	reached := map[int64]bool{}
+	prev := int64(-1)
+	for i, d := range decisions {
+		reached[d.anchorSeq] = true
+		if d.anchorSeq != d.lowestVisible {
+			t.Errorf("decision %d claimed on anchor sequence %d while %d was visible (half ii)", i, d.anchorSeq, d.lowestVisible)
 		}
+		if prev >= 0 && d.anchorSeq > prev {
+			t.Errorf("decision %d moved the anchor UP from %d to %d (half ii)", i, prev, d.anchorSeq)
+		}
+		prev = d.anchorSeq
 	}
-	if n := len(holdDelayEscalations(f)); n != 3 {
-		t.Errorf("escalations after multiple 2 = %d, want 3 (one at multiple 2)", n)
+	if len(reached) != 3 {
+		t.Fatalf("anchors decided = %v, want all three (C, B, A) exercised", reached)
 	}
-	if p := holdDelayRowsByPhase(f, late.ID); p["sent/2"] != 1 {
-		t.Errorf("new anchor rows = %v, want multiple 2 sent on the new anchor", p)
+
+	// Sequential evaluation after the moves: one escalation at multiple 2,
+	// on the lowest anchor.
+	before := len(holdDelayEscalations(f))
+	f.aud.seed(t, a.ID, CategoryRunDispatchHoldSet, f.clock().Add(-45*time.Minute), "watch/o/r", holdNoticeWatchSet("r", key, 60, nil))
+	for i := 0; i < 3; i++ {
+		evaluate(ctx)
+	}
+	if n := len(holdDelayEscalations(f)); n != before+1 {
+		t.Errorf("escalations after multiple 2 = %d, want %d (one at multiple 2)", n, before+1)
+	}
+	if p := holdDelayRowsByPhase(f, a.ID); p["sent/2"] != 1 {
+		t.Errorf("lowest anchor rows = %v, want multiple 2 sent on it", p)
 	}
 }
 
@@ -514,6 +591,36 @@ func TestHoldDelay_AnchorProtocolRefusals(t *testing.T) {
 		phase, due, err := f.s.escalateHoldDelayOnAnchor(ctx, anchor, "campaign:c", 1, ev, f.clock())
 		if err != nil || phase != holdNoticePhaseClaimed || !due.Equal(f.clock().Add(holdNoticeClaimLease)) {
 			t.Errorf("= %q, %v, %v; want claimed, due at the lease end", phase, due, err)
+		}
+	})
+	// Half (ii): a visible lower-sequence row stands the claim down, due at
+	// that row's settle (now once it has settled); nothing is claimed or sent.
+	for _, c := range []struct {
+		name string
+		age  time.Duration
+		due  time.Duration
+	}{{"lower row unsettled", time.Minute, time.Minute}, {"lower row settled", time.Hour, 0}} {
+		t.Run(c.name, func(t *testing.T) {
+			f, anchor, ev := holdDelayAnchorFixture(t)
+			lower := f.aud.seed(t, anchor.ID, CategoryRunDispatchHoldSet, f.clock().Add(-c.age), "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 60, nil))
+			ev.anchorSeq = lower.Sequence + 1
+			phase, due, err := f.s.escalateHoldDelayOnAnchor(ctx, anchor, "campaign:c", 1, ev, f.clock())
+			if err != nil || phase != "" || !due.Equal(f.clock().Add(c.due)) {
+				t.Errorf("= %q, %v, %v; want nothing claimed, due %v from now", phase, due, err, c.due)
+			}
+			if p := holdDelayRowsByPhase(f, anchor.ID); len(p) != 0 || len(holdDelayEscalations(f)) != 0 {
+				t.Errorf("a stale anchor wrote %v / sent %d, want nothing", p, len(holdDelayEscalations(f)))
+			}
+		})
+	}
+	t.Run("lower row read", func(t *testing.T) {
+		f, anchor, ev := holdDelayAnchorFixture(t)
+		f.s.cfg.AuditRepo = &holdSweepFailingList{f.aud}
+		if _, _, err := f.s.escalateHoldDelayOnAnchor(ctx, anchor, "campaign:c", 1, ev, f.clock()); err == nil {
+			t.Error("a failed lower-row read did not fail the escalation")
+		}
+		if n := len(holdDelayEscalations(f)); n != 0 {
+			t.Errorf("escalations = %d, want 0", n)
 		}
 	})
 	for _, c := range []struct {
