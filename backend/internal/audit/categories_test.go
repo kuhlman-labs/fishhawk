@@ -206,6 +206,22 @@ func TestKnownCategories_StallWatchPages(t *testing.T) {
 	}
 }
 
+// TestKnownCategories_CaptainRequest pins the five E119.1 / #5933 (ADR-159 D1
+// Storage) categories captainrequest.Desk appends on the global chain. An
+// unregistered one would be un-awaitable and would redden
+// TestKnownCategoriesCoversEmittedCategories once a writer emits it.
+// COUNTERFACTUAL: delete any one map entry and this test goes red.
+func TestKnownCategories_CaptainRequest(t *testing.T) {
+	for _, c := range []string{
+		"captain_request_raised", "captain_request_answered", "captain_request_withdrawn",
+		"captain_request_dismissed", "captain_request_retired",
+	} {
+		if !IsKnownCategory(c) {
+			t.Errorf("%s is not in KnownCategories; fishhawk_await_audit would reject a wait armed on it", c)
+		}
+	}
+}
+
 // TestKnownCategories_EscalationFired registers the E53.4 / #2227 category so
 // an operator can await it. An unregistered category is an un-awaitable audit
 // stream, which would leave "the operator sees why a gate got stricter" only
