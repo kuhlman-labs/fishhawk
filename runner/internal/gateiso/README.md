@@ -401,7 +401,9 @@ probed under a bound and fail fast as `container_credentials_blocked`.
 
 ```
 <docker --host | podman --url> unix://<validated socket>
-  run --rm --name fishhawk-gate-<hex> --network=none --cap-drop=ALL
+  run ( --rm --name fishhawk-gate-<hex>
+      | --name fishhawk-gate-<hex> --label org.fishhawk.gate-container=1 )
+  --network=none --cap-drop=ALL
   --security-opt=no-new-privileges [--memory=<m>] [--cpus=<c>]
   --workdir /work (--user <uid>:<gid> | --userns=keep-id)
   -v <checkout>:/work
@@ -418,6 +420,12 @@ an `Argv` already wrapped by `WrapLaunchMarker` (`launchmarker.go`), so the
 `<argv…>` tail reads `sh -c <marker script> fishhawk-gate-launch <nonce>
 <verify argv…>`. Every unmarked exec's argv is byte-unchanged. See
 § "Never-executed gates → category C", `launch_failed`.
+
+The `run` alternatives are `ContainerSpec.RetainOnExit` false (the default:
+`--rm`, byte-identical to the pre-#5807 argv) and true (retained after exit and
+labelled `GateContainerLabel`, so the runner can read the runtime's own
+`State.OOMKilled` before removing it; only a memory-bounded runner sets it, see
+§ "OOM attestation (ADR-102 A2)"). `TestBuildArgv_RetainOnExit` pins both.
 
 The first cache alternative is the BIND form (`ContainerSpec.CacheVolume`
 empty — byte-identical to the pre-#3967 argv, so every existing golden passes
@@ -661,8 +669,11 @@ loop is sequential by design, so a gain needs C >= 4; removing the opt-in (or
 `FISHHAWK_TEST_OVERLAP=0`) restores the sequential loop. `FISHHAWK_GATE_MEMORY` bounds the Postgres service
 too, and its RAM-backed PGDATA tmpfs is charged to that bound, so the value must
 also hold every database the suite creates (`pgtest` clones a migrated template
-per test). A service OOM surfaces as failing tests (a dropped connection), not
-as a provisioning failure. **Deadline risk (unmeasured).** A CPU bound slows the
+per test). A service OOM that the runtime ATTESTS (the service container's own
+`State.OOMKilled`) is no verdict, category C naming `FISHHAWK_GATE_MEMORY`
+(§ "OOM attestation (ADR-102 A2)"); a service child OOM the runtime does not
+report still surfaces as failing tests (a dropped connection). Neither is a
+provisioning failure. **Deadline risk (unmeasured).** A CPU bound slows the
 gate, while `scripts/test` gives each test binary the 20m `-timeout` default (the
 gate always uses it) and the implement stage's `verify.timeout` is 55m. The
 slowdown is UNMEASURED: time one bounded full verify before relying on a bound.
@@ -670,9 +681,17 @@ Low CPU values may push the runner package past 20m.
 
 Residuals:
 
-- **OOM kill is a red tree.** A memory bound tighter than the suite needs makes
-  the kernel kill a test binary (`signal: killed`). That classifies as an
-  executed red tree routed to the fix agent, not category C.
+- **Only a runtime-ATTESTED OOM kill is no verdict.** A memory bound tighter
+  than the suite needs makes the kernel kill a process in the gate (or service)
+  container. When the runtime's own `State.OOMKilled` reads `true` after a
+  launched, non-timed-out, non-zero exit, the gate is `gateOOMKilled`: no
+  verdict, category C (the merge-candidate pass reports `not_executed` /
+  `verify_gate_oom_killed`), never the fix agent, with a reason naming
+  `FISHHAWK_GATE_MEMORY` (§ "OOM attestation (ADR-102 A2)"). Everything else
+  stays classified as before (A2.3, A2.5): no attestation, a `false`, failed or
+  unparsable read, exit 137 or `signal: killed` text alone, or a runtime that
+  does not report a child or service OOM. Such a kill still reads as an
+  executed red tree.
 - **`--memory-swap` is unset**, so the runtime lets a container use swap equal to
   `--memory` when the host has swap.
 - **A `--cpus` value above the container VM's CPUs** (Docker Desktop's VM can
@@ -686,6 +705,48 @@ Residuals:
   prepare and check helpers, and the service readiness/bootstrap `exec`s.
 - **An in-repo `gate_container` image BUILD is not bounded:** its `RUN` steps
   run under the build, which these flags do not reach.
+
+### OOM attestation (ADR-102 A2)
+
+`oom.go`, [#5807](https://github.com/kuhlman-labs/fishhawk/issues/5807). This
+is the implementation of ADR-102 Amendment A2: a runtime-attested OOM kill in a
+memory-bounded gate container is not a verdict.
+
+- **A2.1 (bounded only, out of band).** With `FISHHAWK_GATE_MEMORY` set, the
+  runner's `runGateInContainer` sets `RetainOnExit`, so the gate container is
+  retained after exit and the runner removes it with `rm -f` (`KillArgv`). A
+  removal failure logs `gate_container_remove_failed`, naming the container and
+  the label, and never changes the verdict. The work-tree preflight keeps
+  `--rm`. After a LAUNCHED exit (a marked exec needs its launch marker), not
+  killed by the runner's deadline and NON-ZERO, the runner runs
+  `OOMKilledInspectArgv` (`<bin> <endpoint…> container inspect --format
+  {{.State.OOMKilled}} <name>`, which refuses any name that is not a gate or
+  gate-service name). It inspects the gate container and, when provisioned,
+  the Postgres service container before its teardown, each bounded to 30s.
+  `ParseOOMKilled` reads the LAST non-empty line and accepts exactly `true` or
+  `false`, which tolerates a leading CLI warning. Any `true` makes the exec
+  `gateOOMKilled` and logs `gate_container_oom_killed`. The output then ends
+  with a runner-authored trailer naming the killed container(s) and
+  `FISHHAWK_GATE_MEMORY=<value>`.
+- **A2.2 (no verdict, no in-place re-run).** `gateOOMKilled` takes precedence
+  over exit 75 / 73. It routes to category C, never the fix agent, and is
+  declared `no_verdict=oom_killed` on the committed-tree `verify_run`.
+- **A2.3 (fail-open to today's reading).** Exit 0 is never inspected. A
+  `false`, failed or unparsable read logs `gate_container_oom_inspect_failed`
+  (the latter two) and keeps today's classification. Exit 137 or `signal:
+  killed` text alone is never read as an OOM kill.
+- **A2.4 (unbounded unchanged).** An unbounded runner keeps the byte-identical
+  `run --rm` argv and makes no extra runtime call.
+- **A2.5 (accepted detection gap).** A runtime that does not report a child or
+  service OOM leaves the exec classified as before, never a wrong C.
+- **A2.6.** The verify sites that consume the disposition own their own
+  precedence rules (runner/README.md).
+
+A runner SIGKILLed between the gate's exit and the removal leaves one EXITED,
+labelled container. docs/deploy/self-hosted.md carries the cleanup command,
+which filters `status=exited` and uses plain `rm`. Pinned by
+`TestOOMKilledInspectArgv`, `TestParseOOMKilled`,
+`TestRunGateInContainer_OOMKilled` and the live fixture (t).
 
 ## Runtime CLI credentials (`dockerconfig.go`, E51.26 / [#4046](https://github.com/kuhlman-labs/fishhawk/issues/4046))
 
@@ -1212,8 +1273,12 @@ and is rendered — and validated — before any of them runs; a runtime with no
   the service container has no memory limit, so they are bounded only by the
   runtime's tmpfs default, and a hostile or simply large suite can pressure the
   runner host's memory. With `FISHHAWK_GATE_MEMORY` set (#5663) the tmpfs is
-  charged to the service's `--memory` bound, and exhausting it surfaces as
-  failing tests, not a provisioning failure (§ "Resource bounds (#5663)").
+  charged to the service's `--memory` bound. A service OOM kill the runtime
+  attests (`State.OOMKilled` on the service container) is no verdict,
+  category C (§ "OOM attestation (ADR-102 A2)"). A PGDATA tmpfs `ENOSPC` that
+  kills nothing, or a service child OOM the runtime does not report, still
+  surfaces as failing tests, never a provisioning failure
+  (§ "Resource bounds (#5663)").
   Host availability only — the service has no egress. Neither container sets a
   pids limit, and the tmpfs still has no size cap of its own.
 - **Readiness ordering (approval condition 3).** The image's temporary init
@@ -1529,6 +1594,7 @@ every host — no runtime skip, no refused-state theater.
 | (p) `TestGateContainer_PublicPullIgnoresBlockingCredsStore` | #4046, docker only: with the inherited `DOCKER_CONFIG` naming a `credsStore` whose helper never answers, the PRECONDITION is that a direct `docker pull` under it, in its own process group, has NOT completed within 15s and did invoke the helper (then the group is killed; a completed pull FAILS the fixture as non-discriminating); `DetectRuntime` under the same config stays SAFE with zero helper calls; a declared tag-only image (always pulled) then passes the gate, the pull ran under the runner-owned config, the helper was never invoked, and `cleanup()` removes the minted dir |
 | (q) `TestGateContainer_SafeDirectoryOverRootOwnedMountPoint` | #4390: with `/work` NOT a bind (so the daemon creates the mount point root-owned on every runtime, reproducing Docker Desktop's uid-0 bind root) and `/work/.git` the test uid's repository, the PRECONDITION arm (the production argv minus every `GIT_CONFIG_COUNT`/`KEY_n`/`VALUE_n` pair) prints `detected dubious ownership`, else the fixture skips naming that the runtime presents the mount point as the runner's uid; the PINNED arm (the argv as `BuildArgv` renders it, carrying `GIT_CONFIG_KEY_n=safe.directory` paired with `GIT_CONFIG_VALUE_n=/work`) prints `inside=true` and `status=ok` with no `dubious` line |
 | (s) `TestGateContainer_ResourceBoundsApplied` | #5663: with `FISHHAWK_GATE_MEMORY=512m`, `FISHHAWK_GATE_CPUS=1` and `FISHHAWK_GATE_SERVICES=postgres`, a concurrent `inspect` of the LIVE gate container and an `inspect` of the provisioned Postgres service each show `HostConfig.Memory=536870912` and 1e9 nano-CPUs (`NanoCpus`, or podman's `CpuQuota`/`CpuPeriod`), and the gate prints `GOMAXPROCS=1` and `FISHHAWK_TEST_P=1`; the unbounded control shows `Memory=0`, `NanoCpus=0` and no `FISHHAWK_TEST_P` or `GOMAXPROCS`, so the bounded arm discriminates on the bound |
+| (t) `TestGateContainer_OOMKilledClassified` | #5807, ADR-102 A2: with `FISHHAWK_GATE_MEMORY=64m` the gate run is the retained, labelled shape. The gate shell captures 536870912 bytes in a shell variable (`x=$(head -c 536870912 /dev/zero \| tr '\0' a)`), so the shell itself must hold them. The exec is `gateOOMKilled`, the runtime's inspect answered `true`, the output ends with the trailer naming `FISHHAWK_GATE_MEMORY=64m`, and `ps -a --filter name=<gate>` lists nothing afterwards. Control (A2.3): a non-init CHILD shell SIGKILLs itself, so the gate exits 137, the inspect answers `false` and the exec stays `gateExecuted` |
 | (n) `TestGateContainer_SelfHostPgtestSuite` | OPT-IN (`FISHHAWK_GATE_SELFHOST_IMAGE`, the built `fishhawk-gate` image; counts toward the sentinel only when opted in and run): the REAL `pgtest` suite of the committed HEAD runs in the gate image over the socket DSN — pgx + golang-migrate, template bootstrap, per-test databases — exit 0, the PASS line, no `--- SKIP` |
 | (measure) `TestGateMeasure_ThreeWayFullVerify` (`gatemeasure_test.go`) | OPT-IN (`FISHHAWK_GATE_MEASURE_IMAGE`), NEVER counted toward the sentinel: the three-way full-verify walk of § "Persistent cache volume"; its pure helpers run in-loop via `TestGateMeasureHelpers` |
 | (h) `TestGateClone_PlantedRefNeverReachesPrimary` | clone path: plant never reaches the primary, lock path injected; the `git worktree add` sibling DOES leak the plant |

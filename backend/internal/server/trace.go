@@ -102,14 +102,15 @@ type traceUploadResponse struct {
 const (
 	// traceFailureKindTraceRejected: the trace handler itself failed the
 	// stage (bundle_unreadable, no_diff_captured, verify_infra_tempfail,
-	// verify_gate_no_verdict or a backend policy re-evaluation violation).
+	// verify_gate_no_verdict, diff_coverage_not_measured or a backend
+	// policy re-evaluation violation).
 	traceFailureKindTraceRejected = "trace_rejected"
 	// traceFailureKindImplementReviewRejected: a gating agent implement
 	// review rejected the stage during the raw-trace upload (#877).
 	traceFailureKindImplementReviewRejected = "implement_review_rejected"
 )
 
-// traceRejectedReasonPrefixes are the stored-reason prefixes of the five
+// traceRejectedReasonPrefixes are the stored-reason prefixes of the six
 // trace-time failure arms of handleShipTrace. traceStageFailureKind maps a
 // failed stage whose reason starts with one of them to trace_rejected.
 var traceRejectedReasonPrefixes = []string{
@@ -117,12 +118,13 @@ var traceRejectedReasonPrefixes = []string{
 	noDiffCapturedTraceReasonPrefix,
 	verifyInfraTempFailTraceReason,
 	verifyGateNoVerdictTraceReasonPrefix,
+	diffCoverageNotMeasuredTraceReasonPrefix,
 	policyViolationsTraceReason,
 }
 
 // traceStageFailureKind classifies a FAILED stage's stored failure reason
 // by prefix for the trace 202's stage_failure_kind (#5535 W1): one of the
-// trace handler's five trace-time arms is trace_rejected, the #877 gating
+// trace handler's six trace-time arms is trace_rejected, the #877 gating
 // implement-review reject (implementReviewGatingRejectPrefix, the same key
 // handleShipPullRequest's PR close matches) is implement_review_rejected,
 // and anything else, a non-failed stage or a nil reason is "". The kind is
@@ -558,6 +560,15 @@ func (s *Server) handleShipTrace(w http.ResponseWriter, r *http.Request) {
 			// violation. The change was never judged, so route it to
 			// retryable category C, matching the runner's own category C.
 			s.failStageCategoryC(r, runID, stageID, verifyGateNoVerdictTraceReason(declaredVerifyNoVerdict(body)), body)
+		case s.diffCoverageNotMeasuredOnly(r.Context(), stageID, body, violations):
+			// #5807 (ADR-102 A2): the runner declared the diff-coverage
+			// measurement not_measured because the container runtime
+			// attested its gate container was OOM-killed, the verification
+			// signal is not failed, and every violation is the diff_coverage
+			// one. Coverage was never measured, so route it to retryable
+			// category C. checkDiffCoverage itself stays fail-closed: the
+			// policy_evaluated row still lists the violation.
+			s.failStageCategoryC(r, runID, stageID, diffCoverageNotMeasuredTraceReason, body)
 		default:
 			s.failStageCategoryB(r, runID, stageID, policyViolationsTraceReason, body)
 		}
@@ -1774,16 +1785,17 @@ func (s *Server) failStageCategoryB(r *http.Request, runID, stageID uuid.UUID, r
 // (infrastructure/transient per MVP_SPEC §6), which — unlike B — is
 // retryable via the existing failed → pending path
 // (run.RetryStage + orchestrator re-dispatch). The trace handler uses
-// it for its three category-C reclassification arms: the #691 staging-bug
+// it for its four category-C reclassification arms: the #691 staging-bug
 // signature (an implement stage's present-but-empty diff, noDiffCaptured),
-// the #5264 exit-75 verify signature (verifyInfraTempFailOnly) and the
-// #5812 runner-declared no-verdict verify gate (verifyGateNoVerdictOnly),
-// so operators get an escape hatch instead of an un-redrivable B. Same
-// best-effort posture as the B helper:
+// the #5264 exit-75 verify signature (verifyInfraTempFailOnly), the
+// #5812 runner-declared no-verdict verify gate (verifyGateNoVerdictOnly)
+// and the #5807 OOM-attested diff-coverage measurement
+// (diffCoverageNotMeasuredOnly), so operators get an escape hatch instead
+// of an un-redrivable B. Same best-effort posture as the B helper:
 // failures log at WARN and never unwind the already-stored upload. Its
 // callers are the no_diff_captured, verify_infra_tempfail,
-// verify_gate_no_verdict and bundle_unreadable arms; like the B helper it
-// appends verifyPinClause.
+// verify_gate_no_verdict, diff_coverage_not_measured and bundle_unreadable
+// arms; like the B helper it appends verifyPinClause.
 func (s *Server) failStageCategoryC(r *http.Request, runID, stageID uuid.UUID, reason string, bundleBytes []byte) {
 	reason += verifyPinClause(bundleBytes, runID, stageID)
 	if _, err := run.FailStage(r.Context(), s.cfg.RunRepo, stageID, run.FailureC, reason); err != nil {
@@ -2141,8 +2153,10 @@ const (
 	// verifyNoVerdictLockContended: the verify exited 73 (EX_CANTCREAT),
 	// it could not take the verify lock.
 	verifyNoVerdictLockContended = "lock_contended"
-	// verifyNoVerdictOOMKilled: the ADR-102 A2 attested OOM kill, reserved
-	// for #5807. The runner has no producer for it yet.
+	// verifyNoVerdictOOMKilled: the ADR-102 A2 runtime-attested OOM kill of
+	// a memory-bounded gate or service container, produced by the runner's
+	// gateOOMKilled disposition since #5807. verifyGateNoVerdictTraceReason
+	// names the FISHHAWK_GATE_MEMORY remedy for it.
 	verifyNoVerdictOOMKilled = "oom_killed"
 )
 
@@ -2166,12 +2180,84 @@ const verifyGateNoVerdictTraceReasonPrefix = "verify_gate_no_verdict:"
 // stamps when verifyGateNoVerdictOnly reclassifies a backend policy
 // re-evaluation failure (#5812). The caller passes declaredVerifyNoVerdict,
 // which returns only closed-set values, so no runner free text reaches the
-// stored reason.
+// stored reason. For oom_killed alone (#5807, ADR-102 A2) it appends
+// verifyGateOOMKilledHint, a constant naming the runner's
+// FISHHAWK_GATE_MEMORY bound and its remedy.
 func verifyGateNoVerdictTraceReason(disposition string) string {
-	return verifyGateNoVerdictTraceReasonPrefix +
+	reason := verifyGateNoVerdictTraceReasonPrefix +
 		" the committed-tree verify gate reached no verdict (runner-declared disposition " + disposition +
 		": it never executed, the runner's deadline or memory bound killed it, or it could not take the verify lock)" +
 		" and backend policy re-evaluation found no other violation; the change was NOT judged. Retry the stage in place (#5812)"
+	if disposition == verifyNoVerdictOOMKilled {
+		reason += verifyGateOOMKilledHint
+	}
+	return reason
+}
+
+// verifyGateOOMKilledHint is the clause verifyGateNoVerdictTraceReason
+// appends for the oom_killed disposition (#5807, ADR-102 A2): the remedy an
+// operator needs before the in-place retry can reach a verdict.
+const verifyGateOOMKilledHint = "; the gate container was OOM-killed under the runner's FISHHAWK_GATE_MEMORY bound (ADR-102 A2): raise or unset FISHHAWK_GATE_MEMORY on the runner host before retrying"
+
+// diffCoverageNotMeasuredOutcome is the runner-declared diff-coverage
+// outcome of a measurement whose gate container the runtime attested was
+// OOM-killed (#5807, ADR-102 A2). It mirrors the runner's
+// diffCoverageNotMeasuredOutcome (runner/cmd/fishhawk-runner/verifyoom.go);
+// the shared golden is testdata/wire/diff_coverage_not_measured_evidence.json.
+const diffCoverageNotMeasuredOutcome = "not_measured"
+
+// diffCoverageNotMeasuredTraceReasonPrefix starts the
+// diff_coverage_not_measured trace-time failure reason (#5807);
+// traceStageFailureKind keys on it.
+const diffCoverageNotMeasuredTraceReasonPrefix = "diff_coverage_not_measured:"
+
+// diffCoverageNotMeasuredTraceReason is the category-C reason the trace
+// handler stamps when diffCoverageNotMeasuredOnly reclassifies a backend
+// policy re-evaluation failure (#5807). It is a constant: the runner's
+// free-text reason stays in the policy_evaluated violation detail and never
+// reaches the stored stage reason.
+const diffCoverageNotMeasuredTraceReason = diffCoverageNotMeasuredTraceReasonPrefix +
+	" the runner declared the diff-coverage measurement not_measured because the container runtime attested its gate container was OOM-killed" +
+	" under the runner's FISHHAWK_GATE_MEMORY bound (ADR-102 A2), and backend policy re-evaluation found no other violation; coverage was NOT measured." +
+	" Raise or unset FISHHAWK_GATE_MEMORY on the runner host, then retry the stage in place (#5807)"
+
+// diffCoverageNotMeasuredOnly reports whether a failed policy re-evaluation
+// is the #5807 OOM-attested diff-coverage signature: an implement stage
+// whose diff-coverage record reads exactly not_measured (the runner
+// declares it only from the runtime's OOM attestation, never from output),
+// whose verification signal is NOT failed, and whose every violation is a
+// diff_coverage one. The caller routes it to a retryable category C instead
+// of an un-redrivable B. policy.checkDiffCoverage is unchanged: a
+// not_measured record is still a violation.
+//
+// It fails closed — returning false and preserving the category B — when:
+//   - the stage can't be read or isn't an implement stage,
+//   - the bundle carries no diff-coverage record, or its outcome is anything
+//     but not_measured (a measured shortfall or a failed measurement is a
+//     genuine B),
+//   - the verification signal is failed: a red or no-verdict verify beside an
+//     unmeasured coverage is not coverage-only, so the combined case stays B
+//     (a combined predicate is a follow-up), or
+//   - there is no violation, or any violation's Constraint is not
+//     diff_coverage.
+func (s *Server) diffCoverageNotMeasuredOnly(ctx context.Context, stageID uuid.UUID, bundleBytes []byte, violations []policy.Violation) bool {
+	stage, err := s.cfg.RunRepo.GetStage(ctx, stageID)
+	if err != nil || stage.Type != run.StageTypeImplement {
+		return false
+	}
+	dc := diffCoverageSignalFromBundle(bundleBytes)
+	if dc == nil || dc.Outcome != diffCoverageNotMeasuredOutcome {
+		return false
+	}
+	if sig := verificationSignalFromBundle(bundleBytes); sig != nil && sig.Outcome == "failed" {
+		return false
+	}
+	for _, v := range violations {
+		if v.Constraint != "diff_coverage" {
+			return false
+		}
+	}
+	return len(violations) > 0
 }
 
 // declaredVerifyNoVerdict returns the closed-set no_verdict of the LAST

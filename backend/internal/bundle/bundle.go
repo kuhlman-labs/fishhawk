@@ -728,8 +728,10 @@ type VerifyRunEvidence struct {
 	// NoVerdict is the runner-declared no-verdict disposition (#5812) of a
 	// committed-tree verify that reached no verdict: one value of a CLOSED
 	// vocabulary (refused, unavailable, launch_failed, timed_out,
-	// lock_contended; oom_killed reserved for ADR-102 A2 / #5807) that the
-	// runner stamps out of band, never from the verify output. This package
+	// lock_contended, and oom_killed: the ADR-102 A2 runtime-attested OOM
+	// kill of a memory-bounded gate container, produced by the runner's
+	// gateOOMKilled since #5807) that the runner stamps out of band, never
+	// from the verify output. This package
 	// does NOT interpret it; the backend's trace-time policy re-evaluation
 	// (backend/internal/server/trace.go) validates it against its own mirror
 	// of the vocabulary, and both sides are pinned to the shared golden

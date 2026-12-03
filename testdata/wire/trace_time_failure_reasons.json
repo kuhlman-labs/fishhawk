@@ -26,6 +26,11 @@
       "reason_template": "verify_gate_no_verdict: the committed-tree verify gate reached no verdict (runner-declared disposition refused: it never executed, the runner's deadline or memory bound killed it, or it could not take the verify lock) and backend policy re-evaluation found no other violation; the change was NOT judged. Retry the stage in place (#5812); verified head <sha> pinned at refs/fishhawk/checkpoints/8d3f6c2a-41b7-4e59-9a0c-7f15e2b3d904/c5e1a9b7-2f48-4d63-8b0e-19a7d4c6f203-verify"
     },
     {
+      "arm": "diff_coverage_not_measured",
+      "failure_category": "C",
+      "reason_template": "diff_coverage_not_measured: the runner declared the diff-coverage measurement not_measured because the container runtime attested its gate container was OOM-killed under the runner's FISHHAWK_GATE_MEMORY bound (ADR-102 A2), and backend policy re-evaluation found no other violation; coverage was NOT measured. Raise or unset FISHHAWK_GATE_MEMORY on the runner host, then retry the stage in place (#5807); verified head <sha> pinned at refs/fishhawk/checkpoints/8d3f6c2a-41b7-4e59-9a0c-7f15e2b3d904/c5e1a9b7-2f48-4d63-8b0e-19a7d4c6f203-verify"
+    },
+    {
       "arm": "policy_violations",
       "failure_category": "B",
       "reason_template": "policy violations on backend re-evaluation; verified head <sha> pinned at refs/fishhawk/checkpoints/8d3f6c2a-41b7-4e59-9a0c-7f15e2b3d904/c5e1a9b7-2f48-4d63-8b0e-19a7d4c6f203-verify"
