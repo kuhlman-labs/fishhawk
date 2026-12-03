@@ -425,6 +425,10 @@ Amendment A6, #5661), resolved once per marker request with the capacity: the
 fresh exact-account heartbeat's `host_group_limits` entry for the name (`verify`
 for `local-verify:<host>`), else fishhawkd's `--default-host-group-limit`,
 else the built-in fallback (`DefaultVerifyLimit` for verify, 1 otherwise).
+The server records the rung each host-sized group took (`source`, and on the
+declaration rung `declaring_token_id`) on the `stage_concurrency_queued` /
+`_admitted` audit rows (#5672); the A8 default `preview-target` reports
+through the same ladder.
 `preview-target` above 1 is the host operator's statement that the host has
 that many independent preview targets. An acceptance stage that opts into
 `target.stage_environment` (ADR-115, #4019) is exempt from the A8
