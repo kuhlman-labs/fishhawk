@@ -40,6 +40,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaign"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaigndriver"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/captain"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/captainrequest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/childcompletion"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/claudecode"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/codex"
@@ -2858,6 +2859,10 @@ func runServe(args []string, logSink io.Writer) int {
 	// the dispatcher FAILS CLOSED on: no database means no registry means no
 	// GitLab run creation.
 	var gitlabProjects webhook.GitLabProjectAuthorizer
+	// captainRequestEvaluator is the captain-request retirement evaluator
+	// (ADR-159 D4, #5935), built in the DB block below on the ONE
+	// captainRequestDesk; nil without a pool, which leaves the sweeper unstarted.
+	var captainRequestEvaluator *captainrequest.Evaluator
 	if *dbURL != "" {
 		var err error
 		pool, err = pgxpool.New(context.Background(), *dbURL)
@@ -2972,6 +2977,17 @@ func runServe(args []string, logSink io.Writer) int {
 		// failed stage or run keeps it pending). InstallLapseHooks WARNs
 		// when either repository lacks the capability.
 		scopeamendment.InstallLapseHooks(cfg.RunRepo, cfg.ScopeAmendmentRepo, logger)
+		// ADR-159 D4 captain-request retirement (#5935). ONE Desk per process:
+		// the captain-request routes (#5934) reuse captainRequestDesk, because a
+		// second Desk would fire no request_closed cascade. NewEvaluator installs
+		// that cascade on the Desk; InstallRetirementHooks APPENDS the run
+		// observer (the lapse hook above keeps the Set slot and fires first) and
+		// installs the campaign observer; the server notifies the evaluator after
+		// each merge-evidence append. The sweeper starts beside the tickers.
+		captainRequestDesk := captainrequest.NewDesk(pool, captainrequest.Options{})
+		captainRequestEvaluator = captainrequest.NewEvaluator(captainRequestDesk, captainrequest.EvaluatorOptions{Logger: logger})
+		captainrequest.InstallRetirementHooks(cfg.RunRepo, cfg.CampaignRepo, captainRequestEvaluator, logger)
+		cfg.CaptainRequestRetirer = captainRequestEvaluator
 		cfg.ConcernRepo = concern.NewPostgresRepository(pool)
 		// Host-dispatcher heartbeats (#5489): POST /v0/host-dispatchers/heartbeat
 		// writes, the campaign status awaiting block reads. Nil (no pool) keeps
@@ -4433,6 +4449,17 @@ func runServe(args []string, logSink io.Writer) int {
 		logger.Info("merge-queue yield re-probe started",
 			slog.Duration("interval", server.MergeCandidateQueuePumpInterval),
 			slog.Duration("approval_wait", approvalWait), slog.Duration("gate_wait", gateWait))
+	}
+
+	// ADR-159 D4 captain-request retirement sweep (#5935): every
+	// Limits.SweepInterval, a bounded batch of open requests with a declared
+	// predicate is re-evaluated, repairing any transition a hook missed and
+	// retiring expires_at. Stops on ctx cancellation like the other tickers.
+	if captainRequestEvaluator != nil {
+		go captainRequestEvaluator.RunSweeper(ctx)
+		logger.Info("captain-request retirement sweeper started",
+			slog.Duration("interval", captainrequest.DefaultLimits().SweepInterval),
+			slog.Int("batch", captainrequest.DefaultLimits().SweepBatch))
 	}
 
 	errCh := make(chan error, 1)
