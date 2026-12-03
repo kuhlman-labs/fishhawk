@@ -122,24 +122,34 @@ func TestStore_InsertGetListTruncate(t *testing.T) {
 		f    ListFilter
 		want string
 	}{
-		{ListFilter{}, "[1 2 3 5]"},
+		// The account tri-state, on the admin pool, which bypasses row-level
+		// security: a nil Account is the untenanted partition, as for Get,
+		// never every account. COUNTERFACTUAL: read a nil Account as "any"
+		// ($2::uuid IS NULL OR account_id = $2) -> the {} row lists
+		// [1 2 3 5] -> red.
+		{ListFilter{}, "[1 2 5]"},
+		{ListFilter{Repository: "o/a"}, "[1 5]"},
 		{ListFilter{Account: &acct}, "[3]"},
-		{ListFilter{Repository: "o/a"}, "[1 3 5]"},
-		{ListFilter{State: StateOpen}, "[1 3 5]"},
-		{ListFilter{State: StateDone}, "[2]"},
-		{ListFilter{Kind: KindAction}, "[2]"},
-		{ListFilter{RaisedBy: "agent:y"}, "[2 5]"},
-		{ListFilter{Repository: "o/a", RaisedBy: "agent:x", State: StateOpen}, "[1 3]"},
-		{ListFilter{Limit: 2}, "[1 2]"},
+		{ListFilter{AnyAccount: true}, "[1 2 3 5]"},
+		{ListFilter{AnyAccount: true, Repository: "o/a"}, "[1 3 5]"},
+		{ListFilter{AnyAccount: true, State: StateOpen}, "[1 3 5]"},
+		{ListFilter{AnyAccount: true, State: StateDone}, "[2]"},
+		{ListFilter{AnyAccount: true, Kind: KindAction}, "[2]"},
+		{ListFilter{AnyAccount: true, RaisedBy: "agent:y"}, "[2 5]"},
+		{ListFilter{AnyAccount: true, Repository: "o/a", RaisedBy: "agent:x", State: StateOpen}, "[1 3]"},
+		{ListFilter{AnyAccount: true, Limit: 2}, "[1 2]"},
 	} {
 		if got := list(tc.f); got != tc.want {
 			t.Errorf("List(%+v) = %s, want %s", tc.f, got, tc.want)
 		}
 	}
+	if _, err := s.List(ctx, ListFilter{AnyAccount: true, Account: &acct}); err == nil {
+		t.Error("List with AnyAccount and Account = nil error, want the exclusive-filter refusal")
+	}
 	if err := s.Truncate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if got := list(ListFilter{}); got != "[]" {
+	if got := list(ListFilter{AnyAccount: true}); got != "[]" {
 		t.Errorf("after Truncate List = %s, want []", got)
 	}
 }

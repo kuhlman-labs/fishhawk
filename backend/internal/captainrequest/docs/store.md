@@ -37,15 +37,15 @@ Each reader filters `run_id IS NULL AND account_id IS NOT DISTINCT FROM $account
 
 `captain_requests` (migration 0128) is a DERIVED index under ENABLE + FORCE row-level security, with the `captain_requests_tenant_isolation` policy byte-identical to `audit_entries`'. The primary key is `raised_sequence`. `captain_requests_id_key` is `UNIQUE NULLS NOT DISTINCT (account_id, kind, number)`, so two untenanted rows cannot share an ID. No request prose is copied: question, options, command, detail, reasons and notes stay on the chain. There is no trigger and no operational-metadata column.
 
-`Store` offers `Insert` (never overwrites), `Upsert`, `Get(account, id)`, `List(ListFilter)` in raised-sequence order, and `Truncate`. `Upsert` is the monotonic guarded upsert: `ON CONFLICT (raised_sequence) ... WHERE last_applied_sequence < EXCLUDED.last_applied_sequence`. A stale projection is a no-op, never a regression.
+`Store` offers `Insert` (never overwrites), `Upsert`, `Get(account, id)`, `List(ListFilter)` in raised-sequence order, and `Truncate`. `ListFilter`'s account is a tri-state, as it is for `Get` and the chain readers: a nil `Account` lists only the untenanted rows, a set `Account` lists that account's rows, and `AnyAccount` drops the account predicate (exclusive with `Account`). `AnyAccount` is for admin and rebuild paths only: isolation then rests wholly on row-level security, which the superuser runtime role bypasses (`postgres/tenant.go`), so a route caller (#5934) must never set it for a request-scoped identity. `Truncate` is a `DELETE`, not a `TRUNCATE`: row-level security filters a `DELETE` but never a `TRUNCATE`, so a tenant-scoped caller deletes only its own and the untenanted rows, and the admin connection empties the table. `Upsert` is the monotonic guarded upsert: `ON CONFLICT (raised_sequence) ... WHERE last_applied_sequence < EXCLUDED.last_applied_sequence`. A stale projection is a no-op, never a regression.
 
 **The projection never vetoes (approval condition C2).** The Desk writes the projection in the same transaction as each append, with `Upsert` of the row the fold derives from the chain after the append. There is no pending-only close: a missing or stale row never refuses a chain-valid operation, and no projection condition produces `captain_request_closed` or `captain_request_not_found`. Every refusal reads the chain.
 
 ## Rebuild
 
-`Rebuild(ctx, db, RebuildOptions{Truncate, PageSize, Logger})` runs in ONE transaction. It truncates when asked, pages every captain-request global entry in ascending order, folds them, and upserts every request's row. `ErrDuplicateID` aborts the replay, so the transaction rolls back and the prior index is unchanged. Undecodable, orphan and later terminal entries are counted in `RebuildStats` and logged at WARN.
+`Rebuild(ctx, db, RebuildOptions{Truncate, PageSize, Logger})` runs in ONE transaction. It deletes the rows the caller can see when asked (`Store.Truncate`), pages every captain-request global entry in ascending order, folds them, and upserts every request's row. `ErrDuplicateID` aborts the replay, so the transaction rolls back and the prior index is unchanged. Undecodable, orphan and later terminal entries are counted in `RebuildStats` and logged at WARN.
 
-Rebuild runs in the caller's tenancy context, as `crewmessage.Rebuild` does. Under FORCE row-level security, a non-superuser with no `app.account_id` sees only untenanted rows, so a cross-account rebuild needs the admin connection or one call per account.
+Rebuild runs in the caller's tenancy context, as `crewmessage.Rebuild` does. Under FORCE row-level security, a non-superuser with no `app.account_id` sees only untenanted rows, so a cross-account rebuild needs the admin connection or one call per account. `Truncate` is safe in both: its delete is filtered by the same policy as the chain read, so each per-account call deletes and re-creates only its own and the untenanted rows and never touches another account's. (`crewmessage.Rebuild` still issues a whole-table `TRUNCATE`; this package deliberately does not.)
 
 ## Migration path
 
@@ -71,6 +71,9 @@ Each control was mutated, run, observed red and restored. The PR's counterfactua
 | answered state from kind and choice | `TestFold_TerminalStates` | always `answered` |
 | reader account scope | `TestReaders_ScopeToAccountRepositoryAndRequest` | drop `account_id IS NOT DISTINCT FROM $1` |
 | reader repository scope | `TestReaders_ScopeToAccountRepositoryAndRequest` | drop the repository comparison |
+| reader global-chain scope | `TestReaders_ScopeToAccountRepositoryAndRequest` | drop `run_id IS NULL` from `chainScope` (a same-account per-run dismissal of the same request is read by both readers) |
+| `List` account tri-state | `TestStore_InsertGetListTruncate` | read a nil `Account` as any account (the untenanted listing returns every account's rows on the admin pool); drop the `AnyAccount`/`Account` exclusivity check |
+| tenant-scoped rebuild truncate | `TestRebuild_TenantScopedTruncateKeepsOtherAccounts` | make `Truncate` a whole-table `TRUNCATE` (the probe, granted `TRUNCATE`, wipes another account's rows) |
 | known category on append | `TestAppendEntry_RefusesUnknownCategory` | drop `isCategory` |
 | monotonic upsert | `TestStore_UpsertIsMonotonic` | drop the `WHERE` guard |
 | rebuild truncate | `TestRebuild_ReproducesIndependentlyComputedRows` | skip the truncate (the stale row survives) |

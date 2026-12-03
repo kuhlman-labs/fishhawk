@@ -12,8 +12,11 @@ import (
 
 // RebuildOptions tunes Rebuild.
 type RebuildOptions struct {
-	// Truncate empties captain_requests first, inside the SAME transaction as
-	// the replay, so a failed rebuild rolls back to the prior index.
+	// Truncate deletes the captain_requests rows the caller can see first
+	// (Store.Truncate), inside the SAME transaction as the replay, so a
+	// failed rebuild rolls back to the prior index. Under row-level security
+	// that is exactly the set the replay re-creates, so a tenant-scoped call
+	// never touches another account's rows.
 	Truncate bool
 	// PageSize bounds each chain read; <= 0 selects 500.
 	PageSize int
@@ -47,7 +50,9 @@ type RebuildStats struct {
 // Rebuild runs in the caller's tenancy context: under FORCE row-level
 // security a non-superuser without app.account_id sees only untenanted rows,
 // so a cross-account rebuild needs the admin connection or one call per
-// account.
+// account. Truncate is safe in both: its delete is filtered by the same
+// policy as the chain read, so each per-account call deletes and re-creates
+// only its own and the untenanted rows.
 func Rebuild(ctx context.Context, db DBTX, opts RebuildOptions) (RebuildStats, error) {
 	pageSize := opts.PageSize
 	if pageSize <= 0 {

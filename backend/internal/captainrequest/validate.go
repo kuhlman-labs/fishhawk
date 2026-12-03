@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"strings"
 	"time"
@@ -43,16 +44,29 @@ func ValidateClose(reason CloseReason, note string) error {
 //  2. a token walk refuses a repeated member name at any depth
 //     (ErrDuplicateMember, wrapped in ErrInvalid): a struct decode keeps the
 //     last value while other readers keep the first, so the validated
-//     document must have one interpretation;
-//  3. a root "id" member is ErrIDNotSettable: the server assigns IDs (D1);
+//     document must have one interpretation. The walk compares names
+//     EXACTLY against the names declared at that level (raiseShape) and
+//     records any other name as unknown: encoding/json matches field names
+//     case-insensitively, so "Question" beside "question" would otherwise
+//     pass this step, the presence check and the id probe, and decode
+//     last-wins;
+//  3. a root member whose name case-folds to "id" is ErrIDNotSettable: the
+//     server assigns IDs (D1);
 //  4. a null or empty-string member anywhere is ErrInvalid: the typed decode
 //     reads both as absent, and the canonical schema refuses both;
-//  5. a member the request's kind forbids is ErrInvalid by PRESENCE, so an
+//  5. a member name the walk recorded as undeclared is ErrInvalid
+//     (RuleMalformed), as the canonical schema's additionalProperties:false
+//     refuses it;
+//  6. a member the request's kind forbids is ErrInvalid by PRESENCE, so an
 //     empty array is refused too (a decision names no step or command; an
-//     action names no question or options);
-//  6. a strict decode refuses unknown members (the root decode in step 3
-//     has already refused data after the object);
-//  7. ValidateRaise applies the field rules.
+//     action names no question or options). Step 5 has refused every
+//     non-exact name, so the presence check's exact lookup sees them all;
+//  7. a strict decode refuses unknown members as a backstop (the root decode
+//     after step 2 has already refused data after the object);
+//  8. ValidateRaise applies the field rules.
+//
+// A FieldError's Field is built only from declared member names and array
+// indices, never from a raw member name: a name is untrusted text.
 //
 // Request references and supersedes are returned in canonical form ("d7"
 // becomes "D7"), so a later comparison sees one spelling.
@@ -68,11 +82,16 @@ func (l Limits) ParseRaise(data []byte) (*RaiseInput, error) {
 	if err := json.Unmarshal(data, &root); err != nil || root == nil {
 		return nil, &FieldError{Rule: RuleMalformed, Cause: err}
 	}
-	if _, ok := root["id"]; ok {
-		return nil, fmt.Errorf("%w: the server assigns a request's id", ErrIDNotSettable)
+	for name := range root {
+		if strings.EqualFold(name, "id") {
+			return nil, fmt.Errorf("%w: the server assigns a request's id", ErrIDNotSettable)
+		}
 	}
 	if w.empty != nil {
 		return nil, w.empty
+	}
+	if w.unknown != nil {
+		return nil, w.unknown
 	}
 	if err := checkKindPresence(root); err != nil {
 		return nil, err
@@ -89,8 +108,10 @@ func (l Limits) ParseRaise(data []byte) (*RaiseInput, error) {
 }
 
 // decodeStrict decodes one RaiseInput, refusing unknown members at every
-// level. Data after the object never reaches it: the root decode in
-// ParseRaise (json.Unmarshal) refuses it first.
+// level. It is a backstop: the walk has already refused every undeclared
+// name, including a case variant DisallowUnknownFields would admit. Data
+// after the object never reaches it: the root decode in ParseRaise
+// (json.Unmarshal) refuses it first.
 func decodeStrict(data []byte) (*RaiseInput, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -150,14 +171,70 @@ func canonicalize(in *RaiseInput) {
 }
 
 // memberWalk is a token walk over the raw body. It returns a repeated member
-// name at once and records the first null or empty-string member, which
-// ParseRaise reports after the id refusal so a body naming an id always
-// reads as ErrIDNotSettable.
+// name at once and records the first null or empty-string member and the
+// first undeclared member name, which ParseRaise reports after the id
+// refusal so a body naming an id always reads as ErrIDNotSettable.
+//
+// A member name is declared only when it EXACTLY equals a name raiseShape
+// declares at that level. An undeclared name never reaches a FieldError's
+// Field: its value is skipped unwalked, so neither the duplicate nor the
+// empty refusal can echo it.
 //
 // A malformed document is not the walk's verdict: it stops without one and
 // the root decode on the next step reports it.
 type memberWalk struct {
-	empty error
+	empty   error
+	unknown error
+}
+
+// shape is the member set the walk checks names against: an object's
+// declared members, each with its value's shape, or an array's element
+// shape. A nil shape declares nothing, so every member name under it is
+// undeclared.
+type shape struct {
+	members map[string]*shape
+	elem    *shape
+}
+
+func (s *shape) member(name string) (*shape, bool) {
+	if s == nil {
+		return nil, false
+	}
+	child, ok := s.members[name]
+	return child, ok
+}
+
+func (s *shape) element() *shape {
+	if s == nil {
+		return nil
+	}
+	return s.elem
+}
+
+// raiseShape is RaiseInput's declared member set, derived from the same json
+// tags decodeStrict decodes through, so the walk and the decode cannot drift.
+var raiseShape = shapeOf(reflect.TypeOf(RaiseInput{}))
+
+func shapeOf(t reflect.Type) *shape {
+	switch t.Kind() {
+	case reflect.Struct:
+		s := &shape{members: make(map[string]*shape, t.NumField())}
+		for i := 0; i < t.NumField(); i++ {
+			f := t.Field(i)
+			name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+			if !f.IsExported() || name == "-" {
+				continue
+			}
+			if name == "" {
+				name = f.Name
+			}
+			s.members[name] = shapeOf(f.Type)
+		}
+		return s
+	case reflect.Slice:
+		return &shape{elem: shapeOf(t.Elem())}
+	}
+	return nil
 }
 
 // maxWalkDepth bounds the walk's recursion on untrusted input. The schema's
@@ -166,10 +243,14 @@ const maxWalkDepth = 64
 
 var errWalkTooDeep = errors.New("captainrequest: document nested too deeply")
 
+// errUnknownMember is the cause of an undeclared member name. It names no
+// member: the name is untrusted text.
+var errUnknownMember = errors.New("captainrequest: unknown field (member names must exactly match a declared name)")
+
 func (w *memberWalk) run(data []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
-	if err := w.value(dec, "", 0); err != nil {
+	if err := w.value(dec, "", raiseShape, 0); err != nil {
 		if errors.Is(err, ErrDuplicateMember) {
 			return err
 		}
@@ -180,7 +261,7 @@ func (w *memberWalk) run(data []byte) error {
 	return nil
 }
 
-func (w *memberWalk) value(dec *json.Decoder, path string, depth int) error {
+func (w *memberWalk) value(dec *json.Decoder, path string, sh *shape, depth int) error {
 	if depth > maxWalkDepth {
 		return errWalkTooDeep
 	}
@@ -202,18 +283,28 @@ func (w *memberWalk) value(dec *json.Decoder, path string, depth int) error {
 				if !ok {
 					return errors.New("captainrequest: non-string member name")
 				}
+				child, declared := sh.member(name)
+				if !declared {
+					w.recordUnknown()
+					var skipped json.RawMessage
+					if err := dec.Decode(&skipped); err != nil {
+						return err
+					}
+					continue
+				}
 				field := joinPath(path, name)
 				if seen[name] {
 					return &FieldError{Field: field, Rule: RuleDuplicateMember, Cause: ErrDuplicateMember}
 				}
 				seen[name] = true
-				if err := w.value(dec, field, depth+1); err != nil {
+				if err := w.value(dec, field, child, depth+1); err != nil {
 					return err
 				}
 			}
 		case '[':
+			elem := sh.element()
 			for i := 0; dec.More(); i++ {
-				if err := w.value(dec, fmt.Sprintf("%s[%d]", path, i), depth+1); err != nil {
+				if err := w.value(dec, fmt.Sprintf("%s[%d]", path, i), elem, depth+1); err != nil {
 					return err
 				}
 			}
@@ -233,6 +324,12 @@ func (w *memberWalk) value(dec *json.Decoder, path string, depth int) error {
 func (w *memberWalk) recordEmpty(path string) {
 	if w.empty == nil {
 		w.empty = &FieldError{Field: path, Rule: RuleEmpty}
+	}
+}
+
+func (w *memberWalk) recordUnknown() {
+	if w.unknown == nil {
+		w.unknown = &FieldError{Rule: RuleMalformed, Cause: errUnknownMember}
 	}
 }
 

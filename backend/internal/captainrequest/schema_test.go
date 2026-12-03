@@ -291,6 +291,13 @@ func TestSchema_FixturesValidate(t *testing.T) {
 		"run_merged at":     `{"kind":"action","repository":"o/r","step":"s","retire_when":[{"predicate":"run_merged","ref":"` + testUUID + `","at":"2099-01-01T00:00:00Z"}]}`,
 		"superseded":        `{"kind":"action","repository":"o/r","step":"s","retire_when":[{"predicate":"superseded","ref":"D1"}]}`,
 		"newline in step":   `{"kind":"action","repository":"o/r","step":"a\nb"}`,
+		// Case variants: encoding/json would match each name, the schema and
+		// the walk compare exactly.
+		"ID":               `{"ID":"D1","kind":"action","repository":"o/r","step":"s"}`,
+		"Question":         `{"kind":"decision","repository":"o/r","question":"first","Question":"second","options":[{"label":"a","recommended":true},{"label":"b"}]}`,
+		"Options":          `{"kind":"action","repository":"o/r","step":"s","Options":[]}`,
+		"Kind":             `{"kind":"action","Kind":"decision","repository":"o/r","step":"s"}`,
+		"capitalised body": `{"Kind":"action","Repository":"o/r","Step":"s"}`,
 	} {
 		var doc any
 		if err := json.Unmarshal([]byte(body), &doc); err != nil {

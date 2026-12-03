@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -60,7 +61,7 @@ func TestCaptainRequests_RLSIsolation(t *testing.T) {
 		var got []Row
 		if err := postgres.WithTenant(ctx, probe, account, func(tx pgx.Tx) error {
 			var err error
-			got, err = NewStore(tx).List(ctx, ListFilter{})
+			got, err = NewStore(tx).List(ctx, ListFilter{AnyAccount: true})
 			return err
 		}); err != nil {
 			t.Fatalf("list under account %q: %v", account, err)
@@ -96,6 +97,70 @@ func TestCaptainRequests_RLSIsolation(t *testing.T) {
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) || pgErr.Code != pgInsufficientPrivilege {
 		t.Errorf("cross-account upsert err = %v, want SQLSTATE %s", err, pgInsufficientPrivilege)
+	}
+}
+
+// TestRebuild_TenantScopedTruncateKeepsOtherAccounts pins Rebuild's Truncate
+// under a NOSUPERUSER NOBYPASSRLS probe role: a call scoped to account A, and
+// a call with no app.account_id, each delete and re-create only the rows
+// they can see, so account B's row survives both and the index after equals
+// the index before.
+// MECHANISM: the probe is GRANTED TRUNCATE on captain_requests, so a
+// whole-table TRUNCATE would succeed rather than fail on privilege; the
+// assertion is on the surviving rows, not on an error.
+// COUNTERFACTUAL: make Store.Truncate issue `TRUNCATE captain_requests` ->
+// the account-A call wipes B's row (and the no-account call wipes A's) ->
+// the index differs from before -> red.
+func TestRebuild_TenantScopedTruncateKeepsOtherAccounts(t *testing.T) {
+	dbURL := pgtest.NewURL(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	admin, err := postgres.Connect(ctx, dbURL)
+	if err != nil {
+		t.Fatalf("connect admin: %v", err)
+	}
+	t.Cleanup(admin.Close)
+
+	accts := newAccounts(t, admin, 2)
+	accountA, accountB := accts[0], accts[1]
+	seedEntry(t, admin, &accountA, CategoryRaised, "agent:a", testBase, raisedJSON("o/r", KindAction, 1))
+	seedEntry(t, admin, &accountB, CategoryRaised, "agent:b", testBase, raisedJSON("o/r", KindAction, 1))
+	seedEntry(t, admin, nil, CategoryRaised, "agent:n", testBase, raisedJSON("o/r", KindAction, 1))
+	if _, err := Rebuild(ctx, admin, RebuildOptions{Truncate: true, Logger: quietLogger}); err != nil {
+		t.Fatalf("admin rebuild: %v", err)
+	}
+	before := listAll(t, admin)
+	if len(before) != 3 {
+		t.Fatalf("precondition: admin rebuild = %d rows, want 3 (A, B, untenanted)", len(before))
+	}
+
+	probe := newProbePool(t, ctx, admin, dbURL)
+	var role string
+	if err := probe.QueryRow(ctx, `SELECT current_user`).Scan(&role); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.Exec(ctx, "GRANT TRUNCATE ON captain_requests TO "+role); err != nil {
+		t.Fatalf("grant truncate: %v", err)
+	}
+	for _, account := range []string{accountA.String(), ""} {
+		var stats RebuildStats
+		if err := postgres.WithTenant(ctx, probe, account, func(tx pgx.Tx) error {
+			var err error
+			stats, err = Rebuild(ctx, tx, RebuildOptions{Truncate: true, Logger: quietLogger})
+			return err
+		}); err != nil {
+			t.Fatalf("probe rebuild under account %q: %v", account, err)
+		}
+		wantRows := 2 // own + untenanted
+		if account == "" {
+			wantRows = 1
+		}
+		if stats.RowsUpserted != wantRows {
+			t.Errorf("probe rebuild under account %q upserted %d rows, want %d", account, stats.RowsUpserted, wantRows)
+		}
+		if after := listAll(t, admin); !reflect.DeepEqual(after, before) {
+			t.Errorf("index after a probe rebuild under account %q:\n%+v\nwant the index before:\n%+v", account, after, before)
+		}
 	}
 }
 

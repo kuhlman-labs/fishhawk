@@ -2,6 +2,7 @@ package captainrequest
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -11,6 +12,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 )
 
 // lockObserver reads pg_locks on its own connection, outside every raise.
@@ -313,5 +316,90 @@ func TestDesk_Raise_NoDeadlockUnderConcurrentSupersedeAndAnswer(t *testing.T) {
 		if m := f.terminalCount(t, a.ID()); m != 1 {
 			t.Fatalf("iter %d: %s holds %d terminal entries, want 1", iter, a.ID(), m)
 		}
+	}
+}
+
+// TestDesk_Raise_LockOrderRequestBeforeAllocAndPartition pins the raise's
+// lock order (subject -> target request -> alloc -> audit partition) as a
+// deterministic control, where the load test above can only fail to observe
+// a deadlock. A blocker transaction holds the supersession target's request
+// lock; the superseding raise is observed WAITING on that lock in pg_locks;
+// the blocker then takes a later lock in the order (the alloc lock, or the
+// audit partition lock by appending an unrelated global-chain entry) and
+// commits. Under the documented order the waiting raise holds neither, so
+// the blocker takes it at once, and the raise then succeeds.
+// COUNTERFACTUAL (alloc): take allocLockKey before lockTarget -> the raise
+// holds alloc while it waits on the request lock and the blocker waits on
+// alloc -> PostgreSQL aborts one with SQLSTATE 40P01 -> red.
+// COUNTERFACTUAL (partition): take the target's request lock after the
+// raised append -> the raise holds the partition lock while it waits ->
+// 40P01 -> red.
+func TestDesk_Raise_LockOrderRequestBeforeAllocAndPartition(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		second func(ctx context.Context, tx pgx.Tx, f *deskFixture) error
+	}{
+		{"alloc", func(ctx context.Context, tx pgx.Tx, f *deskFixture) error {
+			return lockXact(ctx, tx, allocLockKey(f.acct, KindDecision), "alloc")
+		}},
+		{"partition", func(ctx context.Context, tx pgx.Tx, f *deskFixture) error {
+			k, s := audit.ActorSystem, "lock-order-blocker"
+			_, err := audit.AppendGlobalChainedTx(ctx, tx, audit.GlobalChainAppendParams{
+				Timestamp: testBase, Category: "token_issued", ActorKind: &k, ActorSubject: &s,
+				Payload: json.RawMessage(`{}`), AccountID: f.acct,
+			})
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDeskFixture(t, Options{})
+			obs := newLockObserver(t, f)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			a := f.mustRaise(t, raiser, qBody("o/r", "Old?"))
+			key := requestLockKey(f.acct, a.ID())
+
+			blocker, err := f.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = blocker.Rollback(context.Background()) }()
+			if err := lockXact(ctx, blocker, key, "request"); err != nil {
+				t.Fatal(err)
+			}
+
+			sup := qBody("o/r", "New?")
+			sup.Supersedes = a.ID().String()
+			raiseErr := make(chan error, 1)
+			go func() {
+				_, err := f.desk.Raise(ctx, RaiseParams{AccountID: f.acct, Actor: raiser, Input: sup})
+				raiseErr <- err
+			}()
+			deadline := time.Now().Add(5 * time.Second)
+			for obs.waiting(key) < 1 {
+				if time.Now().After(deadline) {
+					t.Fatal("precondition: the superseding raise was never observed waiting on the target's request lock")
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+
+			secondErr := tc.second(ctx, blocker, f)
+			if secondErr == nil {
+				secondErr = blocker.Commit(ctx)
+			} else {
+				_ = blocker.Rollback(ctx)
+			}
+			err = <-raiseErr
+			for who, e := range map[string]error{"blocker taking the " + tc.name + " lock": secondErr, "superseding raise": err} {
+				var pgErr *pgconn.PgError
+				switch {
+				case e == nil:
+				case errors.As(e, &pgErr) && pgErr.Code == "40P01":
+					t.Errorf("%s deadlocked (lock order inverted): %v", who, e)
+				default:
+					t.Errorf("%s: %v", who, e)
+				}
+			}
+		})
 	}
 }

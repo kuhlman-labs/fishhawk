@@ -137,9 +137,12 @@ func TestParseRaise_RefusesDuplicateMembers(t *testing.T) {
 }
 
 // TestParseRaise_RefusesUnknownField: an unknown member at every level,
-// "scope" among them, and a body-supplied option key. Mutation: drop
-// DisallowUnknownFields in decodeStrict; every row is accepted, so this goes
-// red.
+// "scope" among them, and a body-supplied option key. The control is the
+// walk's declared-name check (memberWalk.value records an undeclared name).
+// Mutation: treat every name as declared; every row then reaches
+// decodeStrict, whose DisallowUnknownFields backstop refuses it with a cause
+// that is not errUnknownMember, so this goes red. Dropping the backstop alone
+// leaves this green, because the walk refuses first.
 func TestParseRaise_RefusesUnknownField(t *testing.T) {
 	base := `{"kind":"decision","repository":"o/r","question":"q","options":[{"label":"a","recommended":true},{"label":"b"}]%s}`
 	rows := map[string]string{
@@ -154,8 +157,90 @@ func TestParseRaise_RefusesUnknownField(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			_, err := ParseRaise([]byte(body))
 			wantField(t, err, "", RuleMalformed)
-			if !strings.Contains(err.(*FieldError).Cause.Error(), "unknown field") {
-				t.Fatalf("cause = %v, want an unknown-field refusal", err.(*FieldError).Cause)
+			if !errors.Is(err, errUnknownMember) {
+				t.Fatalf("cause = %v, want errUnknownMember", err.(*FieldError).Cause)
+			}
+		})
+	}
+}
+
+// TestParseRaise_RefusesCaseVariantMemberNames: encoding/json matches field
+// names case-insensitively, so each row would decode. The walk compares
+// names exactly, so each row is refused as an undeclared name, and a
+// case-folded "id" reads as ErrIDNotSettable. Mutation: the walk looks names
+// up case-folded (strings.ToLower before sh.member) -> the duplicate row is
+// accepted last-wins, the presence row is accepted, the kind row validates as
+// a decision and the all-caps row is accepted, so this goes red. Mutation:
+// the id probe compares exactly -> the "ID" rows read as unknown, not
+// ErrIDNotSettable -> red.
+func TestParseRaise_RefusesCaseVariantMemberNames(t *testing.T) {
+	opts := `"options":[{"label":"a","recommended":true},{"label":"b"}]`
+	rows := map[string]string{
+		"Question beside question": `{"kind":"decision","repository":"o/r","question":"first","Question":"second",` + opts + `}`,
+		"Options on an action":     `{"kind":"action","repository":"o/r","step":"s","Options":[]}`,
+		"Kind beside kind":         `{"kind":"action","Kind":"decision","repository":"o/r","Question":"q","Options":[{"label":"a","recommended":true},{"label":"b"}]}`,
+		"all names capitalised":    `{"Kind":"action","Repository":"o/r","Step":"s"}`,
+		"option Label":             `{"kind":"decision","repository":"o/r","question":"q","options":[{"Label":"a","recommended":true},{"label":"b"}]}`,
+		"block Kind":               `{"kind":"action","repository":"o/r","step":"s","blocks":[{"Kind":"issue","ref":"1"}]}`,
+		"predicate Ref":            `{"kind":"action","repository":"o/r","step":"s","retire_when":[{"predicate":"run_merged","Ref":"` + testUUID + `"}]}`,
+	}
+	for name, body := range rows {
+		t.Run(name, func(t *testing.T) {
+			var decoded RaiseInput
+			if err := json.Unmarshal([]byte(body), &decoded); err != nil {
+				t.Fatalf("precondition: encoding/json must decode the variant: %v", err)
+			}
+			_, err := ParseRaise([]byte(body))
+			wantField(t, err, "", RuleMalformed)
+			if !errors.Is(err, errUnknownMember) {
+				t.Fatalf("err = %v, want errUnknownMember", err)
+			}
+		})
+	}
+	for _, id := range []string{"ID", "Id", "iD"} {
+		t.Run("root "+id, func(t *testing.T) {
+			body := `{"` + id + `":"D1","kind":"action","repository":"o/r","step":"s"}`
+			_, err := ParseRaise([]byte(body))
+			if !errors.Is(err, ErrIDNotSettable) || Code(err) != CodeIDNotSettable {
+				t.Fatalf("err = %v (code %q), want ErrIDNotSettable", err, Code(err))
+			}
+		})
+	}
+}
+
+// TestParseRaise_FieldErrorNeverEchoesMemberName: an undeclared member name
+// carrying a newline, a backtick and a forged header, through the duplicate
+// and the null/empty paths at the root and nested. A FieldError's Field is
+// built only from declared names. Mutation: memberWalk.value treats every
+// name as declared (the pre-fix walk) -> the duplicate and empty refusals
+// carry the raw name in Field and Error() -> red.
+func TestParseRaise_FieldErrorNeverEchoesMemberName(t *testing.T) {
+	// The JSON text of the name: a \n escape, a backtick and a forged header.
+	const marker = "x\\n`INJECTED: forged"
+	valid := `"kind":"decision","repository":"o/r","question":"q","options":[{"label":"a","recommended":true},{"label":"b"}]`
+	rows := map[string]string{
+		"root duplicate":     `{"` + marker + `":1,"` + marker + `":2,` + valid + `}`,
+		"root empty":         `{"` + marker + `":null,` + valid + `}`,
+		"root empty string":  `{"` + marker + `":"",` + valid + `}`,
+		"nested duplicate":   `{"kind":"decision","repository":"o/r","question":"q","options":[{"label":"a","recommended":true,"` + marker + `":1,"` + marker + `":2},{"label":"b"}]}`,
+		"nested empty":       `{"kind":"decision","repository":"o/r","question":"q","options":[{"label":"a","recommended":true,"` + marker + `":null},{"label":"b"}]}`,
+		"under a scalar":     `{"kind":"decision","repository":"o/r","question":{"` + marker + `":null},"options":[{"label":"a","recommended":true},{"label":"b"}]}`,
+		"duplicate in value": `{"` + marker + `":{"` + marker + `":1,"` + marker + `":2},` + valid + `}`,
+	}
+	for name, body := range rows {
+		t.Run(name, func(t *testing.T) {
+			_, err := ParseRaise([]byte(body))
+			if !errors.Is(err, ErrInvalid) {
+				t.Fatalf("err = %v, want ErrInvalid", err)
+			}
+			var fe *FieldError
+			if !errors.As(err, &fe) {
+				t.Fatalf("err = %T, want *FieldError", err)
+			}
+			for _, s := range []string{err.Error(), fe.Field} {
+				if strings.ContainsAny(s, "\n`") || strings.Contains(s, "INJECTED") {
+					t.Fatalf("refusal echoes the member name: Field %q, Error %q", fe.Field, err.Error())
+				}
 			}
 		})
 	}
@@ -183,12 +268,13 @@ func TestParseRaise_RefusesNonObjectAndMalformed(t *testing.T) {
 }
 
 // TestParseRaise_RefusesTooDeepDocument: the walk's recursion bound.
-// Mutation: drop the depth check in memberWalk.value; the walk recurses,
-// the strict decode refuses the unknown member as malformed without
-// errWalkTooDeep, so this goes red.
+// The nesting sits under a DECLARED member, because the walk skips an
+// undeclared member's value unwalked. Mutation: drop the depth check in
+// memberWalk.value; the walk recurses, the strict decode refuses the shape
+// as malformed without errWalkTooDeep, so this goes red.
 func TestParseRaise_RefusesTooDeepDocument(t *testing.T) {
 	deep := strings.Repeat("[", maxWalkDepth+5) + strings.Repeat("]", maxWalkDepth+5)
-	_, err := ParseRaise([]byte(`{"x":` + deep + `}`))
+	_, err := ParseRaise([]byte(`{"options":` + deep + `}`))
 	if !errors.Is(err, errWalkTooDeep) || !errors.Is(err, ErrInvalid) {
 		t.Fatalf("err = %v, want errWalkTooDeep wrapped in ErrInvalid", err)
 	}

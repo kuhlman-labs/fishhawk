@@ -34,8 +34,10 @@ No refusal appends anything. The `afterRaisedAppend` test hook runs after **ever
 
 The order is **subject → target request → alloc → audit partition** (D1, D4). The partition lock is taken inside `audit.AppendGlobalChainedTx`. The terminal operations take **request → partition**. No path takes these locks in any other order. Two further facts rule out a deadlock:
 
-- No path holds a request lock while it waits for the alloc lock.
+- No path holds the alloc lock while it waits for a request lock. (A superseding raise holds the target's request lock while it waits for the alloc lock; that is the documented order, not an inversion.)
 - No path holds the partition lock while it waits for a request lock.
+
+`TestDesk_Raise_LockOrderRequestBeforeAllocAndPartition` observes both facts: with either inverted, PostgreSQL reports SQLSTATE 40P01.
 
 ## The sole controls (approval condition C2)
 
@@ -104,4 +106,5 @@ Each mutation below was applied to the control's body, the named test was run an
 | counter on the chain | `TestDesk_Raise_CounterReadsTheChain` | read `MAX` from `captain_requests` → D1 is re-allocated (duplicate ID) |
 | numeric `MAX` (C3) | `TestDesk_Raise_AllocatesPastNine` | compare as text in `maxNumberSQL` → D10 is re-allocated (duplicate ID), want D11 |
 | target projection (cross-layer) | `TestDesk_LiveProjectionEqualsRebuildAndGet` | drop the target's `project` → the live row differs from the rebuild |
-| lock order | `TestDesk_Raise_NoDeadlockUnderConcurrentSupersedeAndAnswer` | take the target lock after the raised append → RED, but through 2 terminal entries on the target (the mutation also loses the re-read under the lock). **No SQLSTATE 40P01 deadlock was reproduced.** The lock-order property itself has a reasoned argument (§ Lock order), not an observed one |
+| lock order | `TestDesk_Raise_LockOrderRequestBeforeAllocAndPartition` | a blocker holds the target's request lock until the superseding raise is observed waiting on it in `pg_locks`, then takes a later lock. Take `allocLockKey` before `lockTarget` → the `alloc` row deadlocks (SQLSTATE 40P01) → RED; take the target lock after the raised append → the `alloc` and `partition` rows deadlock (40P01) → RED |
+| lock order under load | `TestDesk_Raise_NoDeadlockUnderConcurrentSupersedeAndAnswer` | take the target lock after the raised append → RED, but through 2 terminal entries on the target (the mutation also loses the re-read under the lock); this load test never reproduced 40P01, which is why the deterministic row above exists |

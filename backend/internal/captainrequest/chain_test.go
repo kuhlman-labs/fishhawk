@@ -315,13 +315,35 @@ func TestMaxNumber_OrdersNumericallyAndSkipsMalformed(t *testing.T) {
 	}
 }
 
+// seedRunEntry appends one hand-written entry on a run's per-run chain
+// through audit.AppendChainedTx, which stamps the run's account on it.
+func seedRunEntry(t *testing.T, pool *pgxpool.Pool, runID, category, subject string, at time.Time, payload string) *audit.Entry {
+	t.Helper()
+	var out *audit.Entry
+	if err := pgx.BeginFunc(context.Background(), pool, func(tx pgx.Tx) error {
+		k := audit.ActorUser
+		s := subject
+		var err error
+		out, err = audit.AppendChainedTx(context.Background(), tx, audit.ChainAppendParams{
+			RunID: uuid.MustParse(runID), Timestamp: at, Category: category, ActorKind: &k, ActorSubject: &s, Payload: json.RawMessage(payload),
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("seed per-run %s: %v", category, err)
+	}
+	return out
+}
+
 // TestReaders_ScopeToAccountRepositoryAndRequest: readRepositoryEntries
 // returns one repository's entries on one account's chain, and
 // readRequestEntries one request's, each in sequence order; a per-run entry
-// and an unrelated category are never read.
+// and an unrelated category are never read. The per-run entry is a
+// captain-request category on a run of the SAME account, naming the same
+// repository and request, so only `run_id IS NULL` excludes it.
 // COUNTERFACTUAL: drop `account_id IS NOT DISTINCT FROM $1` -> the other
 // account's entry is read -> red; drop the repository comparison -> o/b's
-// entry is read -> red.
+// entry is read -> red; drop `run_id IS NULL` from chainScope -> the per-run
+// dismissal is read by both readers -> red.
 func TestReaders_ScopeToAccountRepositoryAndRequest(t *testing.T) {
 	pool := pgtest.NewPool(t)
 	ctx := context.Background()
@@ -332,6 +354,11 @@ func TestReaders_ScopeToAccountRepositoryAndRequest(t *testing.T) {
 	seedEntry(t, pool, &other, CategoryRaised, "s", testBase, raisedJSON("o/a", KindDecision, 1))
 	e4 := seedEntry(t, pool, &acct, CategoryAnswered, "u", testBase, refJSON("o/a", KindDecision, 1, `"choice":"A"`))
 	seedEntry(t, pool, &acct, "token_issued", "u", testBase, `{"repository":"o/a","kind":"decision","number":1}`)
+	perRun := seedRunEntry(t, pool, seedRun(t, pool, &acct, "o/a"), CategoryDismissed, "u", testBase,
+		refJSON("o/a", KindDecision, 1, `"route":"dismiss","reason":"moot","note":"n"`))
+	if perRun.AccountID == nil || *perRun.AccountID != acct || perRun.RunID == nil {
+		t.Fatalf("precondition: per-run entry must carry the run and account %s: %+v", acct, perRun)
+	}
 
 	seqs := func(es []*audit.Entry) []int64 {
 		var out []int64

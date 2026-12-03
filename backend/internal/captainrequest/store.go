@@ -158,10 +158,19 @@ func (s *Store) Get(ctx context.Context, account *uuid.UUID, id ID) (Row, error)
 	return r, nil
 }
 
-// ListFilter narrows List. A nil Account and an empty string field match any
-// value; Limit <= 0 is unbounded. Row-level security still bounds the rows.
+// ListFilter narrows List. The account is a tri-state, as it is for Get and
+// the chain readers: a nil Account selects ONLY the untenanted rows, a
+// non-nil Account selects that account's rows, and AnyAccount drops the
+// account predicate. An empty string field matches any value; Limit <= 0 is
+// unbounded. Row-level security still bounds the rows.
 type ListFilter struct {
-	Account    *uuid.UUID
+	Account *uuid.UUID
+	// AnyAccount lists every row the caller can see, in every account. It
+	// is for admin and rebuild paths only: isolation then rests wholly on
+	// row-level security, which the superuser runtime role bypasses
+	// (postgres/tenant.go), so a route caller (#5934) must never set it for
+	// a request-scoped identity. It cannot be combined with Account.
+	AnyAccount bool
 	Repository string
 	State      State
 	Kind       Kind
@@ -171,18 +180,21 @@ type ListFilter struct {
 
 // List returns the rows matching f in raised-sequence order.
 func (s *Store) List(ctx context.Context, f ListFilter) ([]Row, error) {
+	if f.AnyAccount && f.Account != nil {
+		return nil, errors.New("captainrequest: list: AnyAccount and Account are exclusive")
+	}
 	var limit *int
 	if f.Limit > 0 {
 		limit = &f.Limit
 	}
 	rows, err := s.db.Query(ctx, `SELECT `+rowColumns+` FROM captain_requests
-		WHERE ($1::uuid IS NULL OR account_id = $1)
-		  AND ($2 = '' OR repository = $2)
-		  AND ($3 = '' OR state = $3)
-		  AND ($4 = '' OR kind = $4)
-		  AND ($5 = '' OR raised_by_subject = $5)
+		WHERE ($1::bool OR account_id IS NOT DISTINCT FROM $2::uuid)
+		  AND ($3 = '' OR repository = $3)
+		  AND ($4 = '' OR state = $4)
+		  AND ($5 = '' OR kind = $5)
+		  AND ($6 = '' OR raised_by_subject = $6)
 		ORDER BY raised_sequence
-		LIMIT $6`, f.Account, f.Repository, string(f.State), string(f.Kind), f.RaisedBy, limit)
+		LIMIT $7`, f.AnyAccount, f.Account, f.Repository, string(f.State), string(f.Kind), f.RaisedBy, limit)
 	if err != nil {
 		return nil, fmt.Errorf("captainrequest: list: %w", err)
 	}
@@ -193,10 +205,14 @@ func (s *Store) List(ctx context.Context, f ListFilter) ([]Row, error) {
 	return out, nil
 }
 
-// Truncate empties the index: the from-scratch rebuild path. It is safe
-// because the table is derived and the chain still holds every fact.
+// Truncate empties the index rows the caller can see: the from-scratch
+// rebuild path. It is safe because the table is derived and the chain still
+// holds every fact. It is a DELETE, not a TRUNCATE: row-level security
+// filters a DELETE but never a TRUNCATE, so a tenant-scoped caller deletes
+// only its own and the untenanted rows (the rows its Rebuild re-creates)
+// and never another account's. On the admin connection it empties the table.
 func (s *Store) Truncate(ctx context.Context) error {
-	if _, err := s.db.Exec(ctx, `TRUNCATE captain_requests`); err != nil {
+	if _, err := s.db.Exec(ctx, `DELETE FROM captain_requests`); err != nil {
 		return fmt.Errorf("captainrequest: truncate: %w", err)
 	}
 	return nil

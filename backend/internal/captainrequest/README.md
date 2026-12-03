@@ -32,12 +32,15 @@ The canonical raise schema is [`docs/spec/captain-request-v1.schema.json`](../..
 `ParseRaise` runs in this order, and each refusal is final:
 
 1. The raw body must be valid UTF-8 (`ErrInvalid`). Decoding would otherwise turn an invalid byte into U+FFFD, which no text rule refuses.
-2. A token walk refuses a repeated member name at any depth (`ErrDuplicateMember`, inside `ErrInvalid`).
-3. The root must be one JSON object, with nothing after it. A root `id` member is `ErrIDNotSettable`.
+2. A token walk refuses a repeated member name at any depth (`ErrDuplicateMember`, inside `ErrInvalid`). It compares member names EXACTLY against the names declared at that level (`raiseShape`, derived from the Go json tags) and records any other name as unknown. `encoding/json` matches names case-insensitively, so without this `"Question"` beside `"question"` would pass the walk, the presence check and the `id` probe and decode last-wins.
+3. The root must be one JSON object, with nothing after it. A root member whose name case-folds to `id` (`id`, `ID`, `Id`) is `ErrIDNotSettable`.
 4. A `null` or `""` member anywhere is `ErrInvalid`, because the typed decode would read it as absent.
-5. A member the kind forbids is refused by presence: a decision names no `step` or `command`, and an action names no `question` or `options`.
-6. A strict decode refuses unknown members at every level.
-7. `ValidateRaise` applies the field rules. Request references and `supersedes` come back in canonical form (`d7` becomes `D7`).
+5. A member name the walk recorded as undeclared, a case variant included, is `ErrInvalid` (rule `malformed`), as the schema's `additionalProperties: false` refuses it.
+6. A member the kind forbids is refused by presence: a decision names no `step` or `command`, and an action names no `question` or `options`.
+7. A strict decode refuses unknown members at every level, as a backstop.
+8. `ValidateRaise` applies the field rules. Request references and `supersedes` come back in canonical form (`d7` becomes `D7`).
+
+A `FieldError`'s `Field` is built only from declared member names and array indices. An undeclared name is untrusted text: its value is skipped unwalked, and its refusal names no field, so neither the duplicate nor the empty refusal can echo it.
 
 `ValidateRaise` is pure. The raise resolves references in the request's account and repository, refuses store-owned predicates that already hold, and checks the `expires_at` horizon (`Limits.ExpiresWithinHorizon`) in its transaction.
 
@@ -113,12 +116,14 @@ Each control below has a pure test, and each was mutated, observed red and resto
 | Control | Test | Mutation that turns it red |
 |---|---|---|
 | raw UTF-8 check | `TestParseRaise_RefusesMalformedUTF8Bytes` | drop `utf8.Valid` in `ParseRaise` |
-| root `id` probe | `TestParseRaise_RefusesBodyNamingID` | the probe never fires (the strict decode then returns plain `ErrInvalid`) |
+| root `id` probe | `TestParseRaise_RefusesBodyNamingID`, `TestParseRaise_RefusesCaseVariantMemberNames` | the probe never fires (the strict decode then returns plain `ErrInvalid`); compare `id` exactly (`ID` then reads as unknown) |
 | duplicate-member walk | `TestParseRaise_RefusesDuplicateMembers` | ignore a repeated name |
 | walk depth bound | `TestParseRaise_RefusesTooDeepDocument` | drop the depth check |
 | null and empty members | `TestParseRaise_RefusesNullAndEmptyMembers` | `recordEmpty` records nothing |
 | one root object, nothing after it | `TestParseRaise_RefusesTrailingData`, `TestParseRaise_RefusesNonObjectAndMalformed` | decode the root with a streaming decoder; drop the nil-root check |
-| unknown members | `TestParseRaise_RefusesUnknownField` | drop `DisallowUnknownFields` |
+| unknown members | `TestParseRaise_RefusesUnknownField` | treat every name as declared in the walk (the backstop then refuses with `json: unknown field`, not `errUnknownMember`); dropping `DisallowUnknownFields` alone stays green, because the walk refuses first |
+| exact member names | `TestParseRaise_RefusesCaseVariantMemberNames`, `TestSchema_FixturesValidate` | look names up case-folded: `Question` beside `question`, `Options` on an action, `Kind` beside `kind` and an all-capitalised body are accepted; never report the recorded unknown name |
+| no member-name echo | `TestParseRaise_FieldErrorNeverEchoesMemberName` | treat every name as declared: the duplicate and empty refusals carry the raw name (newline, backtick) in `Field` and `Error()` |
 | cross-kind (value and presence) | `TestParseRaise_CrossKindFields` | delete the `ValidateRaise` branches; empty `checkKindPresence` |
 | each text class | `TestValidateText_RefusesEachClass` | delete one `checkText` branch, or the `checkText` call on a reference |
 | detail admits LF | `TestValidateText_DetailAllowsNewline` | refuse LF in detail |

@@ -19,7 +19,7 @@ var quietLogger = slog.New(slog.NewTextHandler(io.Discard, nil))
 
 func listAll(t *testing.T, pool *pgxpool.Pool) []Row {
 	t.Helper()
-	rows, err := NewStore(pool).List(context.Background(), ListFilter{})
+	rows, err := NewStore(pool).List(context.Background(), ListFilter{AnyAccount: true})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -18,7 +18,7 @@ A captain request is not a crew message and not a plan artifact. An answer is an
 
 ## Fields
 
-Server-derived fields are not members: `id`, `raised_by`, `raised_at`, `state` and the answer. A body naming `id` is refused `captain_request_id_not_settable`. Any other unknown member, at any level, is refused `captain_request_invalid`.
+Server-derived fields are not members: `id`, `raised_by`, `raised_at`, `state` and the answer. A body naming `id`, in any letter case, is refused `captain_request_id_not_settable`. Any other unknown member, at any level, is refused `captain_request_invalid`. Member names are matched exactly, as the schema matches them: a case variant such as `Question` is an unknown member, although Go's `encoding/json` alone would accept it.
 
 | Field | Type | Kind | Notes |
 |---|---|---|---|
