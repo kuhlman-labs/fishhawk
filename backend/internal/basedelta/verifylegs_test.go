@@ -154,6 +154,10 @@ var realLegTable = legTable{
 		"cmd_test_scoped":              {inputs: goTestInputs},
 		"cmd_test_with_patch_coverage": {inputs: goTestInputs},
 		"_verify_patch_coverage":       {scripts: []string{"check-coverage.py"}, inputs: []legInput{g("scripts/**")}},
+		// Patch-coverage attest (#5825): runs the _verify_patch_coverage leg
+		// named on the same line and classifies its stderr; it reads no other
+		// input.
+		"_patchcov_gate": {},
 	},
 	harnesses: map[string]legSpec{
 		"test-agent-context":       hermetic,
@@ -208,6 +212,14 @@ var realLegTable = legTable{
 		// Phase timing lines (#5818): informational stderr only, no leg.
 		`_phase_begin patch-coverage`,
 		`_phase_end`,
+		// Patch-coverage attest (#5825): shell-state records, no leg.
+		`_patchcov_arm`,
+		`_patchcov_record skipped no_tests`,
+		`_patchcov_record skipped scoped`,
+		`_patchcov_record skipped env_skip`,
+		`_patchcov_record skipped no_diff_base`,
+		`_patchcov_record skipped bucketing_failed`,
+		`_patchcov_record not_applicable no_changed_go_packages`,
 	},
 	harnessPlumbing: []string{
 		`local h`,

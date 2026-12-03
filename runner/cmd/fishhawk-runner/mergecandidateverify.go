@@ -21,6 +21,15 @@ package main
 // diff base is present (fetching it by SHA) and a proper ancestor of the tip,
 // injects FISHHAWK_DIFF_BASE=<diff_base_sha> into the gate AFTER the
 // default-deny env sanitization, and ships both anchors on every report.
+//
+// PATCH-COVERAGE ATTEST (#5825, ADR-157 D2(b)). Every EXECUTED pass, depth-1
+// and train, carries its own fresh FISHHAWK_VERIFY_ABSORB_NONCE, so
+// `scripts/test verify` prints one nonce-bound patch-coverage attest line. A
+// passed or failed result records the attested outcome (patchCoverageFromVerify
+// in the full form; anything but exactly one well-formed right-nonce line is
+// skipped). The outcome ships as patch_coverage_outcome only when the prompt
+// advertised supports_patch_coverage_outcome; a not_executed result never
+// carries one.
 
 import (
 	"context"
@@ -48,6 +57,13 @@ type mergeCandidateVerifyRequest struct {
 	CandidateID     string
 	DiffBaseSHA     string
 	TrainIncomplete bool
+	// ReportPatchCoverage (#5825) is the backend half of the patch-coverage
+	// outcome handshake, read from the prompt's
+	// supports_patch_coverage_outcome. Without it the report never carries
+	// patch_coverage_outcome: /pull-request decodes with
+	// DisallowUnknownFields, so an older backend would 400 the key and the
+	// pass would go unreported.
+	ReportPatchCoverage bool
 }
 
 // mergeCandidateCauseTrainCandidate is the train pass cause. It mirrors the
@@ -76,9 +92,10 @@ func mergeCandidateVerifyFromPrompt(got *upload.FetchedPrompt) *mergeCandidateVe
 		return nil
 	}
 	req := &mergeCandidateVerifyRequest{
-		Branch:          got.MergeCandidateVerifyBranch,
-		ExpectedHeadSHA: got.MergeCandidateVerifyExpectedHeadSHA,
-		Cause:           got.MergeCandidateVerifyCause,
+		Branch:              got.MergeCandidateVerifyBranch,
+		ExpectedHeadSHA:     got.MergeCandidateVerifyExpectedHeadSHA,
+		Cause:               got.MergeCandidateVerifyCause,
+		ReportPatchCoverage: got.SupportsPatchCoverageOutcome,
 	}
 	// TRAIN ANCHORS (ADR-150 D3, #5647). A train pass is run only FULLY
 	// populated: the train_candidate cause, or either anchor served, without
@@ -178,7 +195,8 @@ var mergeCandidateIsAncestor = gitIsAncestor
 // mergeCandidateOutcome is the pass's report: the result, a reason for a
 // non-pass, the redacted, bounded output tail and — for a non-passed result —
 // the redacted failure-signal excerpt and its parsed failing-name summary
-// (#4250).
+// (#4250). PatchCoverage (#5825) is the pass's patch-coverage attestation:
+// set on a passed or failed result only, the zero value on not_executed.
 type mergeCandidateOutcome struct {
 	HeadSHA        string
 	Result         string
@@ -186,6 +204,7 @@ type mergeCandidateOutcome struct {
 	OutputTail     string
 	Failures       string
 	FailureSummary *upload.MergeCandidateFailureSummary
+	PatchCoverage  patchCoverageAttestation
 }
 
 // runMergeCandidateVerifyStage is the runner's whole merge-candidate verify
@@ -208,6 +227,14 @@ func runMergeCandidateVerifyStage(ctx context.Context, cfg config, req mergeCand
 		logEvent(logSink, "merge_candidate_verify_failure_signal", map[string]string{"head_sha": res.HeadSHA, "failures": res.Failures})
 	}
 
+	// #5825: the executed pass's attested patch-coverage outcome, ONLY to a
+	// backend that advertised supports_patch_coverage_outcome and ONLY on an
+	// executed (passed / failed) result, which alone carries an attestation.
+	var patchCoverageOutcome string
+	if req.ReportPatchCoverage && res.PatchCoverage.Outcome != "" {
+		patchCoverageOutcome = res.PatchCoverage.wireOutcome()
+	}
+
 	reportCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mergeCandidateReportTimeout)
 	defer cancel()
 	if _, err := client.ShipPullRequest(reportCtx, upload.ShipPullRequestArgs{
@@ -226,6 +253,7 @@ func runMergeCandidateVerifyStage(ctx context.Context, cfg config, req mergeCand
 		// (passed, failed, not_executed); a depth-1 pass ships neither.
 		MergeCandidateCandidateID: req.CandidateID,
 		MergeCandidateDiffBaseSHA: req.DiffBaseSHA,
+		PatchCoverageOutcome:      patchCoverageOutcome,
 	}); err != nil {
 		logEvent(logSink, "merge_candidate_verify_report_failed", map[string]string{"error": err.Error()})
 		return exitFailure
@@ -233,6 +261,8 @@ func runMergeCandidateVerifyStage(ctx context.Context, cfg config, req mergeCand
 	logEvent(logSink, "merge_candidate_verify_reported", map[string]string{
 		"branch": req.Branch, "head_sha": res.HeadSHA, "result": res.Result, "reason": res.Reason,
 		"candidate_id": req.CandidateID, "diff_base_sha": req.DiffBaseSHA,
+		// The recorded attestation, shipped or not; the reason never ships.
+		"patch_coverage_outcome": res.PatchCoverage.Outcome, "patch_coverage_reason": res.PatchCoverage.Reason,
 	})
 	return exitOK
 }
@@ -308,6 +338,13 @@ func mergeCandidateVerify(ctx context.Context, cfg config, req mergeCandidateVer
 	if timeout == 0 {
 		timeout = mergeCandidateDefaultVerifyTimeout
 	}
+	// PATCH-COVERAGE NONCE (#5825). Every executed pass, depth-1 and train,
+	// carries its own fresh nonce, appended after sanitization like the diff
+	// base (an ambient value is on gateEnvDeny and never reaches the gate).
+	// An empty nonce (crypto/rand failed) injects nothing and records skipped.
+	nonce := newVerifyAbsorbNonce()
+	extraEnv = append(extraEnv, patchCovNonceEnv(nonce)...)
+
 	// FULL form: a nil scope set leaves FISHHAWK_VERIFY_PACKAGES absent. The
 	// merge candidate is the combined tree, so no package narrowing applies.
 	// A train pass adds the one FISHHAWK_DIFF_BASE entry, after sanitization.
@@ -315,8 +352,15 @@ func mergeCandidateVerify(ctx context.Context, cfg config, req mergeCandidateVer
 
 	result, reason := classifyMergeCandidateVerify(outcome, disp, out)
 	ev := mergeCandidateEvidence(out, result)
-	return mergeCandidateOutcome{HeadSHA: tip, Result: result, Reason: reason,
+	res := mergeCandidateOutcome{HeadSHA: tip, Result: result, Reason: reason,
 		OutputTail: ev.tail, Failures: ev.failures, FailureSummary: ev.summary}
+	// Only an executed verdict (passed / failed) is attested: a not_executed
+	// gate never judged the tree, so it records nothing. The pass is always
+	// the full form and never absorbed.
+	if result == mergeCandidatePassed || result == mergeCandidateFailed {
+		res.PatchCoverage = patchCoverageFromVerify(verifyFormFull, nonce, out, false)
+	}
+	return res
 }
 
 // classifyMergeCandidateVerify maps the gate's (outcome, disposition) to the

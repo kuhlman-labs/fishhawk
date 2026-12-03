@@ -676,6 +676,19 @@ type promptResponse struct {
 	// CROSS-MODULE WIRE CONTRACT: the json tag (supports_amendment_park) MUST
 	// stay byte-identical to the runner's upload.FetchedPrompt.SupportsAmendmentPark.
 	SupportsAmendmentPark bool `json:"supports_amendment_park,omitempty"`
+	// SupportsPatchCoverageOutcome is the BACKEND half of the #5825
+	// patch-coverage outcome handshake. Like SupportsPushResume it advertises
+	// the BUILD, so it is set on every implement-stage response: this backend
+	// declares patch_coverage_outcome on the /pull-request body (whose decoder
+	// is DisallowUnknownFields) and records it on pull_request_opened,
+	// fixup_pushed and executed merge_candidate_verified rows. The runner
+	// sends the key ONLY when it saw this, so a new runner against an old
+	// backend never 400s a report. A tag drift decodes false on the runner,
+	// which keeps today's bytes: the safe direction.
+	//
+	// CROSS-MODULE WIRE CONTRACT: the json tag MUST stay byte-identical to the
+	// runner's upload.FetchedPrompt.SupportsPatchCoverageOutcome.
+	SupportsPatchCoverageOutcome bool `json:"supports_patch_coverage_outcome,omitempty"`
 	// ScopeConstraint is the decomposed child's agent-facing narrowing (#1669,
 	// slice-move gained/lost fold #2596), served ONLY for a fan-out slice child
 	// whose sub-plan resolved (trigger.ScopeConstraint != nil). Its ScopeFiles
@@ -2374,6 +2387,9 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 		// BACKEND half of the #5412 amendment-park handshake; a BUILD
 		// capability, set unconditionally like SupportsPushResume.
 		resp.SupportsAmendmentPark = true
+		// BACKEND half of the #5825 patch-coverage outcome handshake; a
+		// BUILD capability, set unconditionally like SupportsPushResume.
+		resp.SupportsPatchCoverageOutcome = true
 		// Scope-completeness EXEMPT resolution (#2501): emit the held-commit
 		// fields ONLY for a park whose newest decision entry is `exempted`, so the
 		// re-dispatched runner opens the PR from the held commit with no agent
@@ -3202,6 +3218,9 @@ func (s *Server) handleGetStagePromptRender(w http.ResponseWriter, r *http.Reque
 		// BACKEND half of the #5412 amendment-park handshake; a BUILD
 		// capability, set unconditionally like SupportsPushResume.
 		resp.SupportsAmendmentPark = true
+		// BACKEND half of the #5825 patch-coverage outcome handshake; a
+		// BUILD capability, set unconditionally like SupportsPushResume.
+		resp.SupportsPatchCoverageOutcome = true
 		// Scope-completeness EXEMPT resolution (#2501), same derivation as the
 		// dispatch path so the rendered (SPA-readable) prompt response stays
 		// byte-consistent with the runner-facing one. A fix-up dispatch is refused
