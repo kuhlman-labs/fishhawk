@@ -7,7 +7,6 @@ package server
 // partition, the wire bodies, and the queue resume after each release.
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,7 +19,6 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/allstop"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/captain"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
-	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
 )
 
 const (
@@ -336,57 +334,56 @@ var allStopPredicateReadFailed = map[string]bool{
 	"undeterminable:identity_unavailable": true,
 }
 
-// allStopClassifyPredicate is classifyRepoPredicate's all-stop-local
-// variant: the same fail-closed trichotomy, step for step, over the same
-// newest-run read, plus the partition of the ONE run the outcome was derived
-// from. The release uses that run's partition as the authority's provenance;
-// returning it from the same read means the partition checked is the
-// partition the predicate came from (no second list can see a newer run).
-// classifyRepoPredicate keeps its signature and its captain-claim semantics.
-// An unparseable run account id is reported as derivingErr, which the
-// release treats as foreign. TestAllStopClassifyPredicate_AgreesWithClaimPath
-// pins the outcome and basis to classifyRepoPredicate's.
+// errAllStopNewestRunMoved reports that the repository's newest visible run
+// changed across the classification, so the run the trivial predicate was
+// derived from is not pinned; the release treats it as foreign (fail closed).
+var errAllStopNewestRunMoved = errors.New("the repository's newest run changed during the predicate read")
+
+// allStopNewestRunFilter is the newest-run read classifyRepoPredicate makes
+// (ListRuns, the caller's account narrowing, Limit 1).
+// TestAllStopClassifyPredicate_ProvenancePinnedByBracketReads pins every
+// bracketing read to the classification's own filter, so a change to that
+// read in captain.go turns it RED.
+func allStopNewestRunFilter(ctx context.Context, repo string) run.ListRunsFilter {
+	return run.ListRunsFilter{Repo: repo, AccountID: IdentityFrom(ctx).AccountID, Limit: 1}
+}
+
+// allStopClassifyPredicate classifies through classifyRepoPredicate itself:
+// the ONE ADR-083 rule-4 classification, no copy, so any tightening of the
+// claim path applies to the release (operator ruling 1332dc8e; the shared
+// helper inside captain.go was out of this pass's scope). For a TRIVIAL
+// outcome it also reports the partition of the run the classification was
+// derived from. That run is pinned by bracketing: the newest run is read with
+// the same filter immediately before and after the classification, and the
+// classification counts as derived from it only when both reads name the
+// same run (runs are appended, so a run created in between shows in the
+// second read). A changed newest run, or an unparseable account id, is
+// derivingErr, which the release treats as foreign. A failed bracketing read
+// is undeterminable:list_runs_failed (a 503, as the classification's own
+// read failure is). Non-trivial outcomes carry no provenance: the release
+// does not use it for them.
 func (s *Server) allStopClassifyPredicate(ctx context.Context, repo, subject string) (outcome captain.PredicateOutcome, basis string, deriving *uuid.UUID, derivingErr error) {
 	if s.cfg.RunRepo == nil {
-		return captain.PredicateUndeterminable, "undeterminable:no_run_repository", nil, nil
+		outcome, basis = s.classifyRepoPredicate(ctx, repo, subject)
+		return outcome, basis, nil, nil
 	}
-	rows, err := s.cfg.RunRepo.ListRuns(ctx, run.ListRunsFilter{
-		Repo: repo, AccountID: IdentityFrom(ctx).AccountID, Limit: 1,
-	})
+	before, err := s.cfg.RunRepo.ListRuns(ctx, allStopNewestRunFilter(ctx, repo))
 	if err != nil {
 		return captain.PredicateUndeterminable, "undeterminable:list_runs_failed", nil, nil
 	}
-	if len(rows) == 0 {
-		return captain.PredicateUndeterminable, "undeterminable:no_run", nil, nil
+	outcome, basis = s.classifyRepoPredicate(ctx, repo, subject)
+	if outcome != captain.PredicateTrivial {
+		return outcome, basis, nil, nil
 	}
-	newest := rows[0]
-	deriving, derivingErr = allStopPartition(newest.AccountID)
-	if len(bytes.TrimSpace(newest.WorkflowSpec)) == 0 {
-		return captain.PredicateUndeterminable, "undeterminable:no_cached_spec", deriving, derivingErr
-	}
-	parsed, err := spec.ParseBytes(newest.WorkflowSpec)
+	after, err := s.cfg.RunRepo.ListRuns(ctx, allStopNewestRunFilter(ctx, repo))
 	if err != nil {
-		return captain.PredicateUndeterminable, "undeterminable:spec_unparseable", deriving, derivingErr
+		return captain.PredicateUndeterminable, "undeterminable:list_runs_failed", nil, nil
 	}
-	folded, legacy := foldRepoApprovals(parsed)
-	if legacy {
-		return captain.PredicateUndeterminable, "undeterminable:legacy_approvers_gate", deriving, derivingErr
+	if len(before) == 0 || len(after) == 0 || before[0].ID != after[0].ID {
+		return outcome, basis, nil, errAllStopNewestRunMoved
 	}
-	if folded.minPermission == "" && len(folded.memberOf) == 0 {
-		return captain.PredicateTrivial, captainTrivialBasis, deriving, derivingErr
-	}
-	basis = captainPredicateBasis(folded)
-	resolved, _, _ := s.resolvePredicates(ctx, observationForgeID(newest.InstallationRef), repo, subject, folded)
-	switch resolved {
-	case predicateSatisfied:
-		return captain.PredicateNonTrivialSatisfied, basis, deriving, derivingErr
-	case predicateRejected:
-		return captain.PredicateNonTrivialRejected, basis, deriving, derivingErr
-	case predicateUnconfigured:
-		return captain.PredicateUndeterminable, "undeterminable:identity_unconfigured", deriving, derivingErr
-	default: // predicateUnavailable
-		return captain.PredicateUndeterminable, "undeterminable:identity_unavailable", deriving, derivingErr
-	}
+	deriving, derivingErr = allStopPartition(after[0].AccountID)
+	return outcome, basis, deriving, derivingErr
 }
 
 // resolveAllStopAuthority computes captain tier in partition: the sitting
@@ -441,8 +438,8 @@ func (s *Server) resolveAllStopAuthority(ctx context.Context, partition *uuid.UU
 // sitting captain seated by a trivial claim it is Store.Related (strict) on
 // the caller's partition, the untenanted partition included. A predicate
 // whose run list or identity read failed answers 503. The release row is
-// written into the stop's partition; the 200 body carries stop_reason and
-// notice_to only per allStopProseVisible. After it commits, every active
+// written into the stop's partition; the 200 body always carries
+// stop_reason and notice_to (operator ruling). After it commits, every active
 // merge-queue base of the repository is pumped.
 func (s *Server) handleAllStopRelease(w http.ResponseWriter, r *http.Request) {
 	partition, ok := s.allStopVerbGuard(w, r)
@@ -544,10 +541,13 @@ func (s *Server) handleAllStopRelease(w http.ResponseWriter, r *http.Request) {
 	out := s.allStopVerbBody(ctx, id, partition, req.Repo, *target, applied)
 	ev := applied.Event
 	verified, cross := ev.IdentityVerified, ev.CrossPartition
+	// Operator ruling (#5710 final fix-up): the caller whose release just
+	// succeeded passed captain-tier authority (or ownership) for THIS stop,
+	// is human (allStopVerbGuard) and has just acknowledged the reason, so
+	// the 200 body always carries stop_reason and notice_to, cross-partition
+	// releases included.
 	out.Acknowledgment, out.ReleaseBasis = ev.Acknowledgment, string(ev.ReleaseBasis)
-	if allStopProseVisible(id, *target) {
-		out.StopReason, out.NoticeTo = ev.StopReason, ev.NoticeTo
-	}
+	out.StopReason, out.NoticeTo = ev.StopReason, ev.NoticeTo
 	out.IdentityVerified, out.CrossPartition, out.QueueResumeStarted = &verified, &cross, &resumed
 	s.writeJSON(w, r, http.StatusOK, out)
 }

@@ -59,7 +59,7 @@ type AllStopOutput struct {
 	// Stop is the stop an engage or release acted on.
 	Stop *AllStopStop `json:"stop,omitempty" jsonschema:"engage and release: the stop acted on"`
 	// Stops is the status read's visible stops.
-	Stops []allStopVisibleStop `json:"stops,omitempty" jsonschema:"status: every stop an admission point enforces against a run you can see, each tagged by what it binds; reason and owner_subject only for a stop in your own partition or the untenanted partition"`
+	Stops []allStopVisibleStop `json:"stops,omitempty" jsonschema:"status: every stop an admission point enforces against a run you can see, each tagged by what it binds; reason and owner_subject only for a stop in your own partition (an untenanted stop's only for an untenanted caller), the same rule for a human and an agent"`
 	// RemainingStops is what still binds the caller after an engage or
 	// release.
 	RemainingStops []AllStopStop   `json:"remaining_stops,omitempty" jsonschema:"engage and release: the stops still binding your admission scope after the act"`
@@ -67,12 +67,12 @@ type AllStopOutput struct {
 	AuditSequence  int64           `json:"audit_sequence,omitempty" jsonschema:"engage and release: the sequence of the recorded repository_all_stop_engaged / repository_all_stop_released row"`
 
 	// The release outcome. Absent on status and engage.
-	StopReason         string `json:"stop_reason,omitempty" jsonschema:"release: the released stop's reason, copied from its engage row; only when you may read the stop's prose"`
+	StopReason         string `json:"stop_reason,omitempty" jsonschema:"release: the released stop's reason, copied from its engage row; always present on a successful release, cross-partition included"`
 	Acknowledgment     string `json:"acknowledgment,omitempty" jsonschema:"release: the acknowledgment recorded"`
 	ReleaseBasis       string `json:"release_basis,omitempty" jsonschema:"release: owner, captain or strictest_gate_predicate"`
 	IdentityVerified   *bool  `json:"identity_verified,omitempty" jsonschema:"release: false when the release rested on a trivial (unverified) gate predicate"`
 	CrossPartition     *bool  `json:"cross_partition,omitempty" jsonschema:"release: true when you released a stop engaged in another partition"`
-	NoticeTo           string `json:"notice_to,omitempty" jsonschema:"release: the engager the release notice is addressed to; only when you may read the stop's prose"`
+	NoticeTo           string `json:"notice_to,omitempty" jsonschema:"release: the engager the release notice is addressed to; always present on a successful release"`
 	QueueResumeStarted *bool  `json:"queue_resume_started,omitempty" jsonschema:"release: true when the repository's merge-queue bases were pumped (a held fresh admission resumes once no stop binds); false when the base list could not be read (the one-minute periodic pump resumes it)"`
 
 	NextStep string `json:"next_step" jsonschema:"what happens next and what to do"`
@@ -124,9 +124,12 @@ ELIGIBILITY (each refusal is decided before anything is written):
     release it. Anyone else needs captain tier in their OWN partition: the
     sitting captain, or a human meeting the repository's strictest human gate
     predicate (a trivial predicate is recorded identity_verified false, and
-    does not count when it rests only on another account's untenanted rows).
-    The stop must bind your partition (else 404 all_stop_not_found). A
-    release shows the stop's reason and sends the engager a notice
+    does not count when the run it was derived from is outside your
+    partition, nor does a captain seat won by a trivial claim when your
+    partition holds no run or campaign of the repository). The stop must bind
+    your partition (else 404 all_stop_not_found). A successful release always
+    shows the stop's reason and sends the engager a notice; status shows a
+    stop's reason only for a stop in your own partition
 
 Input:
   - action (required) — status, engage or release.

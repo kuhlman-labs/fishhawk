@@ -315,35 +315,55 @@ func TestAllStopRender_WithholdsForeignPartitionReason(t *testing.T) {
 	}
 }
 
-// TestAllStopRender_NullStopProseOnlyForUntenantedHumans (8a1b4dd3): a
-// NULL-partition stop binds every account's runs, but its prose renders
-// only for an untenanted human; a tenanted caller (whose partition differs
-// from the engager's) and every agent subject read stop_id only, and
-// release_by names no subject.
-func TestAllStopRender_NullStopProseOnlyForUntenantedHumans(t *testing.T) {
-	null := seededStop(t, nil)
-	assertProse(t, "untenanted human render of a NULL stop",
-		renderJSON(t, renderAllStopBlock(humanIn(""), "o/r", []allstop.Stop{null}, time.Now())))
-	ids := []Identity{humanIn(allStopAccountB.String())}
-	for _, subject := range []string{
+// TestAllStopRender_ProseBySamePartitionForHumansAndAgents (8a1b4dd3,
+// operator ruling 0e239873/9dfa2801): prose renders iff the caller is
+// neither anonymous nor run-bound and the stop is in the caller's own
+// partition, the same rule for a human and an agent subject. A NULL stop
+// binds every account's runs, but its prose renders only for an untenanted
+// caller; a tenanted caller (human or agent) reads stop_id only. A stop in
+// A renders its prose for a same-partition agent and for no foreign-
+// partition caller. A withheld render names no releaser subject.
+func TestAllStopRender_ProseBySamePartitionForHumansAndAgents(t *testing.T) {
+	agents := []string{
 		"operator-agent/operator-role-v0",
 		"first_officer/campaign/" + uuid.NewString(),
 		"host-dispatcher/" + uuid.NewString(),
 		"watch/o/r",
-	} {
-		ids = append(ids, Identity{Subject: subject, TokenID: "tok", Scopes: []string{"read:runs"}})
 	}
-	for _, id := range ids {
-		got := renderJSON(t, renderAllStopBlock(id, "o/r", []allstop.Stop{null}, time.Now()))
-		assertNoProse(t, "render of a NULL stop for "+id.Subject+" in "+id.AccountID, got)
-		if strings.Contains(got, "owner_subjects") || !strings.Contains(got, null.StopID) {
-			t.Fatalf("render for %s must keep stop_id and name no releaser subject: %s", id.Subject, got)
+	callers := func(account string) []Identity {
+		ids := []Identity{humanIn(account)}
+		for _, subject := range agents {
+			ids = append(ids, Identity{Subject: subject, TokenID: "tok", AccountID: account, Scopes: []string{"read:runs"}})
+		}
+		return ids
+	}
+	withheld := func(where, got, stopID string) {
+		t.Helper()
+		assertNoProse(t, where, got)
+		if strings.Contains(got, "owner_subjects") || !strings.Contains(got, stopID) {
+			t.Fatalf("%s must keep stop_id and name no releaser subject: %s", where, got)
 		}
 	}
-	// An agent subject in the stop's own partition reads no prose either.
+	null := seededStop(t, nil)
 	own := seededStop(t, uuidPtr(allStopAccountA))
-	agent := Identity{Subject: "operator-agent/operator-role-v0", TokenID: "tok", AccountID: allStopAccountA.String(), Scopes: []string{"read:runs"}}
-	assertNoProse(t, "same-partition agent render", renderJSON(t, renderAllStopBlock(agent, "o/r", []allstop.Stop{own}, time.Now())))
+	for _, id := range callers("") {
+		assertProse(t, "untenanted "+id.Subject+" render of a NULL stop",
+			renderJSON(t, renderAllStopBlock(id, "o/r", []allstop.Stop{null}, time.Now())))
+		withheld("untenanted "+id.Subject+" render of an A stop",
+			renderJSON(t, renderAllStopBlock(id, "o/r", []allstop.Stop{own}, time.Now())), own.StopID)
+	}
+	for _, id := range callers(allStopAccountA.String()) {
+		assertProse(t, "same-partition "+id.Subject+" render of an A stop",
+			renderJSON(t, renderAllStopBlock(id, "o/r", []allstop.Stop{own}, time.Now())))
+		withheld("A "+id.Subject+" render of a NULL stop",
+			renderJSON(t, renderAllStopBlock(id, "o/r", []allstop.Stop{null}, time.Now())), null.StopID)
+	}
+	for _, id := range callers(allStopAccountB.String()) {
+		withheld("B "+id.Subject+" render of an A stop",
+			renderJSON(t, renderAllStopBlock(id, "o/r", []allstop.Stop{own}, time.Now())), own.StopID)
+		withheld("B "+id.Subject+" render of a NULL stop",
+			renderJSON(t, renderAllStopBlock(id, "o/r", []allstop.Stop{null}, time.Now())), null.StopID)
+	}
 }
 
 func TestAllStopRender_IDsOnlyOption(t *testing.T) {

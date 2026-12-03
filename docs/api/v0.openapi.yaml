@@ -8227,10 +8227,10 @@ components:
         `repository_all_stop`. `stop_id`, `engaged_at`, `expires_at` and
         `expired` render for every caller. The stop's prose (`reason`,
         `owner_subject`, `owner_kind`) renders only for a caller who is
-        neither anonymous, run-bound (`mcp:run:` subject prefix) nor any
-        other agent subject, and only for a stop in the caller's own account
-        partition: an untenanted stop's prose renders only to an untenanted
-        caller. A render that withholds the prose, and every
+        neither anonymous nor run-bound (`mcp:run:` subject prefix), and only
+        for a stop in the caller's own account partition, the same rule for a
+        human and an agent subject: an untenanted stop's prose renders only to
+        an untenanted caller. A render that withholds the prose, and every
         ids-only refusal (see `POST /v0/specialist-jobs` and its admission
         route), carries no subject anywhere.
       required: [stop_id, engaged_at, expired]
@@ -8431,7 +8431,7 @@ components:
           description: The appended `repository_all_stop_engaged` or `repository_all_stop_released` row's sequence on the global chain.
         stop_reason:
           type: string
-          description: Release only, and only for a caller who may read the stop's prose (see AllStopStop). The released stop's reason, copied onto the release row.
+          description: Release only, always present for the caller whose release succeeded (cross-partition included; it passed captain tier for this stop and acknowledged its reason). The released stop's reason, copied onto the release row.
         acknowledgment:
           type: string
           description: Release only. The recorded acknowledgment.
@@ -8447,7 +8447,7 @@ components:
           description: Release only. True when the releaser's partition differs from the stop's.
         notice_to:
           type: string
-          description: Release only, and only for a caller who may read the stop's prose (see AllStopStop). The engager the release notice is addressed to.
+          description: Release only, always present for the caller whose release succeeded (cross-partition included). The engager the release notice is addressed to.
         queue_resume_started:
           type: boolean
           description: |

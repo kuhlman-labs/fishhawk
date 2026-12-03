@@ -422,3 +422,53 @@ func TestMergeQueuePump_AllStopHoldsGateRecheck(t *testing.T) {
 	}
 	f.requireState(a, mergequeue.StateLive, "")
 }
+
+// TestMergeQueuePump_AllStopResumesLiveMergingEntry (88eb981e): a crash-left
+// live entry in phase merging, whose PR the forge reports merged, is still
+// driven under a stop: the merging/settling arm of the pump, reached through
+// mergeQueueLiveEntryOnly, settles it merged with ZERO merge calls (a drain),
+// and the held entry behind it is NOT admitted. A pump that returned before
+// the live branch under a stop leaves the entry merging.
+func TestMergeQueuePump_AllStopResumesLiveMergingEntry(t *testing.T) {
+	w := newMQMWorld(t)
+	a := w.seed("a", "h1", []byte(mcvUndelegatedSpecYAML))
+	w.mqeRebased(a, "pre-h1", "h1", "h1", false)
+	w.mqePassed(a, "h1")
+	b := w.mqrCrashLeft(a, mqrAged)
+	before := w.mqrCount("h1")
+	w.mqrPR(a, true, "closed")
+	fake := newFakeAllStopStore()
+	w.srv.cfg.AllStopStore = fake
+	engageAllStopForTest(t, fake, nil, "x/y", allStopTestOwner, allStopTestReason)
+
+	w.srv.pumpMergeCandidateQueue(context.Background(), allStopTestBase)
+	if got := w.mqrCount("h1"); got != before {
+		t.Fatalf("merges at h1 = %d under a stop, want %d (no merge call)", got, before)
+	}
+	w.requireState(a, mergequeue.StateMerged, mergeCandidateQueueReasonMergedByQueue)
+	w.requireState(b, mergequeue.StateHeld, "")
+	if n := len(w.rows(b, CategoryMergeCandidateQueueAdmitted)); n != 0 {
+		t.Fatalf("B admitted rows = %d under a stop, want 0", n)
+	}
+}
+
+// TestMergeQueuePump_AllStopDrivesLiveVerifyingEntry (88eb981e): a live
+// entry in phase verifying whose passed verdict's queue hook was lost is
+// still driven under a stop: the verifying/unverified arm, reached through
+// mergeQueueLiveEntryOnly, applies the verdict (phase passed, one
+// apply_verdict resume row), and the merge-on-pass that follows holds on the
+// stop with ZERO merges. A pump that returned before the live branch under a
+// stop leaves the entry verifying.
+func TestMergeQueuePump_AllStopDrivesLiveVerifyingEntry(t *testing.T) {
+	w := newMQMWorld(t)
+	r, _ := mqrvSeed(w, "a", "a1", mergequeue.PhaseVerifying, true)
+	mqrvVerdict(w, r, "a1", mergeCandidateResultPassed, "")
+	fake := newFakeAllStopStore()
+	w.srv.cfg.AllStopStore = fake
+	engageAllStopForTest(t, fake, nil, "x/y", allStopTestOwner, allStopTestReason)
+
+	w.srv.pumpMergeCandidateQueue(context.Background(), allStopTestBase)
+	mqrvRequirePhase(w, r, mergequeue.PhasePassed)
+	mqrvRequireActions(w, r, mergeQueueResumeActionApplyVerdict)
+	w.requireMerges(0)
+}

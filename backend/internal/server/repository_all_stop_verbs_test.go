@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -613,10 +614,11 @@ func TestAllStopVerbs_PostgresRoundTrip(t *testing.T) {
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"cross_partition":true`) {
 		t.Fatalf("release = %d %s", w.Code, w.Body.String())
 	}
-	// The untenanted captain is not in A's partition: the 200 body carries
-	// no stop_reason or notice_to, as GET withholds them from it.
-	if strings.Contains(w.Body.String(), "RT reason") || strings.Contains(w.Body.String(), "github:a") {
-		t.Fatalf("cross-partition release body leaks stop prose: %s", w.Body.String())
+	// Operator ruling (0e239873): the untenanted captain is not in A's
+	// partition, yet its release just succeeded, so the 200 body carries the
+	// stop's reason and the notice addressee.
+	if !strings.Contains(w.Body.String(), `"stop_reason":"RT reason"`) || !strings.Contains(w.Body.String(), `"notice_to":"github:a"`) {
+		t.Fatalf("cross-partition release body = %s; want stop_reason and notice_to", w.Body.String())
 	}
 	g = serveAllStop(t, f.srv, http.MethodGet, "/v0/all-stop?repo="+allStopVerbRepo, "", allStopHuman("github:a", allStopAccountA.String()))
 	if !strings.Contains(g.Body.String(), `"frozen":false`) || !strings.Contains(g.Body.String(), `"releaser_subject":"github:cap"`) {
@@ -872,7 +874,9 @@ func TestAllStopRelease_PredicateUnreadable503(t *testing.T) {
 // TestAllStopRelease_AccountCaptainReleasesNullStop: the verified sitting
 // captain of (A, repo) releases a NULL-partition stop (every stop binds the
 // caller's admission scope's NULL rows): basis captain, cross_partition
-// true, and the 200 body withholds the NULL stop's prose from the A caller.
+// true, and the 200 body carries stop_reason and notice_to to the releaser
+// (operator ruling 0e239873), though GET withholds the NULL stop's prose
+// from the A caller.
 func TestAllStopRelease_AccountCaptainReleasesNullStop(t *testing.T) {
 	f := newAllStopPG(t, &fakeIdentityProvider{perm: identity.PermissionRead})
 	f.seedAccountCaptain(t, allStopAccountA, allStopVerbRepo, "github:acap")
@@ -881,52 +885,86 @@ func TestAllStopRelease_AccountCaptainReleasesNullStop(t *testing.T) {
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"release_basis":"captain"`) || !strings.Contains(w.Body.String(), `"cross_partition":true`) {
 		t.Fatalf("release = %d %s; want 200 basis captain, cross_partition", w.Code, w.Body.String())
 	}
-	if strings.Contains(w.Body.String(), "maintenance") || strings.Contains(w.Body.String(), "github:owner") {
-		t.Fatalf("A caller's release body leaks the NULL stop's prose: %s", w.Body.String())
+	if !strings.Contains(w.Body.String(), `"stop_reason":"maintenance"`) || !strings.Contains(w.Body.String(), `"notice_to":"github:owner"`) {
+		t.Fatalf("release body = %s; want stop_reason and notice_to for the cross-partition releaser", w.Body.String())
 	}
 	if got := allStopEngagedIn(t, f.store, nil, allStopVerbRepo); len(got) != 0 {
 		t.Fatalf("NULL stop still engaged: %+v", got)
 	}
 }
 
-// TestAllStopClassifyPredicate_AgreesWithClaimPath: the all-stop-local
-// variant answers the same outcome and basis as classifyRepoPredicate on
-// every case of the claim path's trichotomy, and reports the partition of
-// the row it derived them from.
-func TestAllStopClassifyPredicate_AgreesWithClaimPath(t *testing.T) {
-	tenanted := captainRunRow(captainApprovalSpec([2]string{}))
-	tenanted.AccountID = allStopAccountA.String()
-	cases := []struct {
-		name string
-		runs run.Repository
-		idp  *fakeIdentityProvider
-		want *uuid.UUID
-	}{
-		{"no run repository", nil, nil, nil},
-		{"list runs failed", &captainRunRepo{err: errors.New("db down")}, nil, nil},
-		{"no run", &captainRunRepo{}, nil, nil},
-		{"no cached spec", &captainRunRepo{rows: []*run.Run{captainRunRow(nil)}}, nil, nil},
-		{"malformed spec", &captainRunRepo{rows: []*run.Run{captainRunRow([]byte("version: [not yaml"))}}, nil, nil},
-		{"trivial untenanted", &captainRunRepo{rows: []*run.Run{captainRunRow(captainApprovalSpec([2]string{}))}}, nil, nil},
-		{"trivial tenanted", &captainRunRepo{rows: []*run.Run{tenanted}}, nil, uuidPtr(allStopAccountA)},
-		{"satisfied", &captainRunRepo{rows: []*run.Run{captainRunRow(captainApprovalSpec([2]string{"admin", ""}))}}, &fakeIdentityProvider{perm: identity.PermissionAdmin}, nil},
-		{"rejected", &captainRunRepo{rows: []*run.Run{captainRunRow(captainApprovalSpec([2]string{"admin", ""}))}}, &fakeIdentityProvider{perm: identity.PermissionRead}, nil},
-		{"identity unavailable", &captainRunRepo{rows: []*run.Run{captainRunRow(captainApprovalSpec([2]string{"admin", ""}))}}, &fakeIdentityProvider{permErr: identity.ErrRateLimited}, nil},
-		{"identity unconfigured", &captainRunRepo{rows: []*run.Run{captainRunRow(captainApprovalSpec([2]string{"admin", ""}))}}, nil, nil},
+// allStopSeqRunRepo answers ListRuns call i with rows[i] (the last entry
+// repeats), and fails call failAt (1-based; 0 never), recording each filter.
+type allStopSeqRunRepo struct {
+	run.BaseFake
+	rows    []*run.Run
+	failAt  int
+	calls   int
+	filters []run.ListRunsFilter
+}
+
+func (r *allStopSeqRunRepo) ListRuns(_ context.Context, f run.ListRunsFilter) ([]*run.Run, error) {
+	r.calls++
+	r.filters = append(r.filters, f)
+	if r.calls == r.failAt {
+		return nil, errors.New("db down")
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := Config{RunRepo: tc.runs}
-			if tc.idp != nil {
-				cfg.IdentityProvider = tc.idp
-			}
-			s := New(cfg)
-			wantOutcome, wantBasis := s.classifyRepoPredicate(context.Background(), captainUnitRepo, "github:claimant")
-			got, basis, deriving, derr := s.allStopClassifyPredicate(context.Background(), captainUnitRepo, "github:claimant")
-			if got != wantOutcome || basis != wantBasis || derr != nil || !allstop.SamePartition(deriving, tc.want) {
-				t.Fatalf("allStopClassifyPredicate = (%d, %q, %v, %v), want (%d, %q, %v, nil)", got, basis, deriving, derr, wantOutcome, wantBasis, tc.want)
-			}
-		})
+	i := r.calls - 1
+	if i >= len(r.rows) {
+		i = len(r.rows) - 1
+	}
+	return []*run.Run{r.rows[i]}, nil
+}
+
+// TestAllStopClassifyPredicate_ProvenancePinnedByBracketReads (1332dc8e):
+// the release classifies through classifyRepoPredicate itself and pins the
+// trivial predicate's provenance by reading the newest run before and after
+// it. (a) A stable newest run reports its partition. (b) A newest run that
+// changes across the classification is errAllStopNewestRunMoved (the release
+// treats it as foreign), though both rows are the caller's own. (c) A failed
+// bracketing read is undeterminable:list_runs_failed (503). (d) Every
+// bracketing read uses the classification's own filter (a change to
+// classifyRepoPredicate's read turns this RED).
+func TestAllStopClassifyPredicate_ProvenancePinnedByBracketReads(t *testing.T) {
+	trivial := captainApprovalSpec([2]string{})
+	row := func(account *uuid.UUID) *run.Run {
+		r := captainRunRow(trivial)
+		r.ID = uuid.New()
+		if account != nil {
+			r.AccountID = account.String()
+		}
+		return r
+	}
+	ctx := context.WithValue(context.Background(), ctxKeyIdentity, allStopHuman("github:claimant", allStopAccountA.String()))
+	a1, a2 := row(uuidPtr(allStopAccountA)), row(uuidPtr(allStopAccountA))
+
+	stable := &allStopSeqRunRepo{rows: []*run.Run{a1}}
+	s := New(Config{RunRepo: stable})
+	got, basis, deriving, derr := s.allStopClassifyPredicate(ctx, captainUnitRepo, "github:claimant")
+	if got != captain.PredicateTrivial || basis != captainTrivialBasis || derr != nil || !allstop.SamePartition(deriving, uuidPtr(allStopAccountA)) {
+		t.Fatalf("stable = (%d, %q, %v, %v), want trivial from A", got, basis, deriving, derr)
+	}
+	if stable.calls != 3 {
+		t.Fatalf("ListRuns calls = %d, want 3 (before, classification, after)", stable.calls)
+	}
+	for i, f := range stable.filters {
+		if !reflect.DeepEqual(f, stable.filters[1]) {
+			t.Fatalf("read %d filter = %+v, want the classification's own %+v", i, f, stable.filters[1])
+		}
+	}
+
+	moved := &allStopSeqRunRepo{rows: []*run.Run{a1, a1, a2}}
+	got, _, deriving, derr = New(Config{RunRepo: moved}).allStopClassifyPredicate(ctx, captainUnitRepo, "github:claimant")
+	if got != captain.PredicateTrivial || !errors.Is(derr, errAllStopNewestRunMoved) || deriving != nil {
+		t.Fatalf("moved = (%d, %v, %v), want trivial with errAllStopNewestRunMoved", got, deriving, derr)
+	}
+
+	for _, failAt := range []int{1, 3} {
+		failing := &allStopSeqRunRepo{rows: []*run.Run{a1}, failAt: failAt}
+		got, basis, _, _ = New(Config{RunRepo: failing}).allStopClassifyPredicate(ctx, captainUnitRepo, "github:claimant")
+		if got != captain.PredicateUndeterminable || basis != "undeterminable:list_runs_failed" {
+			t.Fatalf("bracket read %d failing = (%d, %q), want undeterminable:list_runs_failed", failAt, got, basis)
+		}
 	}
 }
 

@@ -41,6 +41,13 @@ per the operator's ruling (V4), from anonymous callers on the global audit feed.
   future. The stop is written into the engager's partition. **Residual:** a
   human holding any credential, including one from another account, may engage
   a stop on any repository name; the follow-up is #5742.
+- Prose visibility (server render, operator ruling on #5710's final fix-up): a
+  stop's `reason`, `owner_subject` and `owner_kind` render iff the caller is
+  neither anonymous nor run-bound and the stop is in the caller's own
+  partition, the same rule for a human and an agent subject. The release 200
+  body always carries `stop_reason` and `notice_to` to the releaser.
+  **Residual:** a cross-partition captain cannot read the stop's reason on
+  `GET /v0/all-stop` before releasing it; it reads it in the release answer.
 - `Release`, against the fold of the stop's partition:
   - a stop that does not bind the releaser's partition, or is unknown, is
     `ErrStopNotFound`; an already-released one is `ErrStopAlreadyReleased`;
@@ -53,7 +60,10 @@ per the operator's ruling (V4), from anonymous callers on the global audit feed.
     does not count (`ReleaseInput.UnverifiedViaForeignNullRow`, operator
     ruling V3). The server sets it by PROVENANCE for a trivial predicate: the
     run the predicate was derived from must be in the caller's partition (an
-    untenanted caller's newest visible run may be any account's). For a
+    untenanted caller's newest visible run may be any account's). The
+    predicate is classified by the claim path's own `classifyRepoPredicate`;
+    the run is pinned by reading the newest run before and after it, and a
+    newest run that changed in between counts as foreign. For a
     sitting captain seated by a trivial claim it uses `Related` on the
     caller's partition, the untenanted one included. A captain basis or
     predicate whose read failed (`list_runs_failed`, `identity_unavailable`)
