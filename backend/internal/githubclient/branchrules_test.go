@@ -2,6 +2,7 @@ package githubclient
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -13,9 +14,9 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 )
 
-// rulesFakeGitHub serves classic branch protection and the branch-rules
-// listing for one repository, with a status and body per endpoint and a
-// request counter per endpoint.
+// rulesFakeGitHub serves classic branch protection, the branch-rules listing
+// and the GraphQL merge-queue read for one repository, with a status and body
+// per endpoint and a request counter per endpoint.
 type rulesFakeGitHub struct {
 	mu sync.Mutex
 
@@ -35,9 +36,26 @@ type rulesFakeGitHub struct {
 	// response: a transport error.
 	rulesHangup bool
 
+	// graphqlStatus and graphqlBody answer POST /graphql. The default body is
+	// a null mergeQueue: an unqueued base.
+	graphqlStatus int
+	graphqlBody   string
+	// graphqlHangup closes the connection on a GraphQL request without a
+	// response: a transport error.
+	graphqlHangup bool
+
 	protectionCalls int
 	rulesCalls      int
 	rulesPaths      []string
+	graphqlCalls    int
+	graphqlRequests []graphqlRecorded
+}
+
+// graphqlRecorded is one decoded POST /graphql request.
+type graphqlRecorded struct {
+	Query         string         `json:"query"`
+	Variables     map[string]any `json:"variables"`
+	Authorization string         `json:"-"`
 }
 
 func newRulesFakeGitHub(t *testing.T) (*rulesFakeGitHub, *httptest.Server) {
@@ -47,6 +65,8 @@ func newRulesFakeGitHub(t *testing.T) (*rulesFakeGitHub, *httptest.Server) {
 		protectionBody:   `{"message":"Branch not protected"}`,
 		rulesStatus:      http.StatusOK,
 		rulesPages:       []string{`[]`},
+		graphqlStatus:    http.StatusOK,
+		graphqlBody:      `{"data":{"repository":{"mergeQueue":null}}}`,
 	}
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -89,6 +109,21 @@ func newRulesFakeGitHub(t *testing.T) (*rulesFakeGitHub, *httptest.Server) {
 				w.Header().Set("Link", "<"+srv.URL+path+"?per_page=100&page="+strconv.Itoa(page+1)+`>; rel="next"`)
 			}
 			_, _ = w.Write([]byte(body))
+		case r.Method == http.MethodPost && path == "/graphql":
+			f.graphqlCalls++
+			var rec graphqlRecorded
+			_ = json.NewDecoder(r.Body).Decode(&rec)
+			rec.Authorization = r.Header.Get("Authorization")
+			f.graphqlRequests = append(f.graphqlRequests, rec)
+			if f.graphqlHangup {
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err == nil {
+					_ = conn.Close()
+				}
+				return
+			}
+			w.WriteHeader(f.graphqlStatus)
+			_, _ = w.Write([]byte(f.graphqlBody))
 		default:
 			w.WriteHeader(http.StatusTeapot)
 		}
@@ -101,6 +136,24 @@ func (f *rulesFakeGitHub) calls() (protection, rules int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.protectionCalls, f.rulesCalls
+}
+
+func (f *rulesFakeGitHub) graphqlCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.graphqlCalls
+}
+
+// lastGraphQL returns the most recent GraphQL request; the test fails when
+// none was made.
+func (f *rulesFakeGitHub) lastGraphQL(t *testing.T) graphqlRecorded {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.graphqlRequests) == 0 {
+		t.Fatalf("no GraphQL request was made")
+	}
+	return f.graphqlRequests[len(f.graphqlRequests)-1]
 }
 
 var rulesTestRepo = RepoRef{Owner: "o", Name: "r"}
@@ -294,6 +347,12 @@ func TestReadBaseUpToDateRequirement_ClassicNotFoundIsUnprotected(t *testing.T) 
 	if protection, rules := f.calls(); protection != 1 || rules != 1 {
 		t.Errorf("requests = (protection %d, rules %d), want (1, 1): the rules endpoint is still read", protection, rules)
 	}
+	if n := f.graphqlCount(); n != 1 {
+		t.Errorf("GraphQL requests = %d, want 1: the merge-queue read is still made", n)
+	}
+	if got := f.lastGraphQL(t).Variables["branch"]; got != "main" {
+		t.Errorf("merge-queue read branch = %v, want main", got)
+	}
 }
 
 func TestReadBaseUpToDateRequirement_ClassicStrict(t *testing.T) {
@@ -335,6 +394,9 @@ func TestReadBaseUpToDateRequirement_ClassicForbiddenIsError(t *testing.T) {
 	if _, rules := f.calls(); rules != 0 {
 		t.Errorf("rules requests = %d, want 0 after a classic failure", rules)
 	}
+	if n := f.graphqlCount(); n != 0 {
+		t.Errorf("GraphQL requests = %d, want 0 after a classic failure", n)
+	}
 }
 
 func TestReadBaseUpToDateRequirement_RulesForbiddenIsError(t *testing.T) {
@@ -342,6 +404,42 @@ func TestReadBaseUpToDateRequirement_RulesForbiddenIsError(t *testing.T) {
 	f.rulesStatus = http.StatusForbidden
 	if _, err := readRequirement(t, srv); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("err = %v, want ErrForbidden", err)
+	}
+	if n := f.graphqlCount(); n != 0 {
+		t.Errorf("GraphQL requests = %d, want 0 after a rules failure", n)
+	}
+}
+
+// TestReadBaseUpToDateRequirement_ClassicMergeQueue is #5765: a base whose
+// merge queue is required only through classic protection (classic strict
+// false, no ruleset rules) is still Required() through the GraphQL read.
+func TestReadBaseUpToDateRequirement_ClassicMergeQueue(t *testing.T) {
+	f, srv := newRulesFakeGitHub(t)
+	f.protectionStatus = http.StatusOK
+	f.protectionBody = `{"required_status_checks":{"strict":false,"contexts":["ci"]}}`
+	f.graphqlBody = `{"data":{"repository":{"mergeQueue":{"id":"MQ_kwDOtest"}}}}`
+	got, err := readRequirement(t, srv)
+	if err != nil {
+		t.Fatalf("ReadBaseUpToDateRequirement: %v", err)
+	}
+	if got != (UpToDateRequirement{MergeQueueRule: true}) || !got.Required() {
+		t.Errorf("requirement = %+v, want MergeQueueRule only and Required()", got)
+	}
+}
+
+// TestReadBaseUpToDateRequirement_MergeQueueReadErrorIsError: classic and
+// rules are readable and unclamping, so the merge-queue read's 403 is the only
+// failure, and it is returned with the zero requirement.
+func TestReadBaseUpToDateRequirement_MergeQueueReadErrorIsError(t *testing.T) {
+	f, srv := newRulesFakeGitHub(t) // classic 404, rules []
+	f.graphqlStatus = http.StatusForbidden
+	f.graphqlBody = `{"message":"Resource not accessible by integration"}`
+	got, err := readRequirement(t, srv)
+	if !errors.Is(err, ErrForbidden) {
+		t.Fatalf("err = %v, want ErrForbidden from the merge-queue read", err)
+	}
+	if got != (UpToDateRequirement{}) {
+		t.Errorf("requirement = %+v, want the zero value on error", got)
 	}
 }
 
@@ -363,4 +461,185 @@ func TestReadBaseUpToDateRequirement_ServerErrorIsError(t *testing.T) {
 			t.Fatalf("err = %v, want the rules 500", err)
 		}
 	})
+}
+
+func getMergeQueue(t *testing.T, srv *httptest.Server, branch string) (bool, error) {
+	t.Helper()
+	c, _ := newTestClient(t, srv, nil)
+	return c.GetBranchMergeQueue(context.Background(), forge.FromGitHubInstallationID(42), rulesTestRepo, branch)
+}
+
+func TestGetBranchMergeQueue_NonNullIsQueued(t *testing.T) {
+	f, srv := newRulesFakeGitHub(t)
+	f.graphqlBody = `{"data":{"repository":{"mergeQueue":{"id":"MQ_kwDOtest"}}}}`
+	got, err := getMergeQueue(t, srv, "main")
+	if err != nil || !got {
+		t.Fatalf("GetBranchMergeQueue = (%v, %v), want (true, nil)", got, err)
+	}
+}
+
+func TestGetBranchMergeQueue_NullIsNotQueued(t *testing.T) {
+	_, srv := newRulesFakeGitHub(t) // default body: mergeQueue null
+	got, err := getMergeQueue(t, srv, "main")
+	if err != nil || got {
+		t.Fatalf("GetBranchMergeQueue = (%v, %v), want (false, nil)", got, err)
+	}
+}
+
+func TestGetBranchMergeQueue_RequestShape(t *testing.T) {
+	f, srv := newRulesFakeGitHub(t)
+	if _, err := getMergeQueue(t, srv, "release/v1"); err != nil {
+		t.Fatalf("GetBranchMergeQueue: %v", err)
+	}
+	if n := f.graphqlCount(); n != 1 {
+		t.Fatalf("GraphQL requests = %d, want exactly 1", n)
+	}
+	req := f.lastGraphQL(t)
+	if !strings.Contains(req.Query, "mergeQueue(branch: $branch)") {
+		t.Errorf("query = %q, want the mergeQueue(branch: $branch) selection", req.Query)
+	}
+	want := map[string]any{"owner": "o", "name": "r", "branch": "release/v1"}
+	for k, v := range want {
+		if req.Variables[k] != v {
+			t.Errorf("variables[%q] = %v, want %v (variables %v)", k, req.Variables[k], v, req.Variables)
+		}
+	}
+	if len(req.Variables) != len(want) {
+		t.Errorf("variables = %v, want exactly %v", req.Variables, want)
+	}
+	if protection, rules := f.calls(); protection != 0 || rules != 0 {
+		t.Errorf("REST requests = (protection %d, rules %d), want none", protection, rules)
+	}
+}
+
+// TestGetBranchMergeQueue_IgnoresProjectsTokenContext: a protection read
+// authenticates with the run's installation token even when the caller's
+// context opted into the static projects token and one is configured.
+func TestGetBranchMergeQueue_IgnoresProjectsTokenContext(t *testing.T) {
+	f, srv := newRulesFakeGitHub(t)
+	c, stub := newTestClient(t, srv, nil)
+	c.ProjectsToken = "ghp_static_projects_token"
+	ctx := WithProjectsToken(context.Background())
+	if _, err := c.GetBranchMergeQueue(ctx, forge.FromGitHubInstallationID(42), rulesTestRepo, "main"); err != nil {
+		t.Fatalf("GetBranchMergeQueue: %v", err)
+	}
+	auth := f.lastGraphQL(t).Authorization
+	if auth != "Bearer "+stub.token {
+		t.Errorf("Authorization = %q, want the installation token %q, never the projects token", auth, "Bearer "+stub.token)
+	}
+	if stub.installationCalled != 42 {
+		t.Errorf("installation minted = %d, want 42", stub.installationCalled)
+	}
+}
+
+func TestGetBranchMergeQueue_NullRepositoryIsNotFound(t *testing.T) {
+	f, srv := newRulesFakeGitHub(t)
+	f.graphqlBody = `{"data":{"repository":null}}`
+	got, err := getMergeQueue(t, srv, "main")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("err = %v, want ErrNotFound (a null repository is not \"no queue\")", err)
+	}
+	if got {
+		t.Errorf("queued = true, want false on error")
+	}
+}
+
+func TestGetBranchMergeQueue_AbsentFieldIsError(t *testing.T) {
+	f, srv := newRulesFakeGitHub(t)
+	f.graphqlBody = `{"data":{"repository":{}}}`
+	got, err := getMergeQueue(t, srv, "main")
+	if err == nil || !strings.Contains(err.Error(), "mergeQueue absent from the response") {
+		t.Fatalf("(queued, err) = (%v, %v), want the absent-field error, never (false, nil)", got, err)
+	}
+}
+
+func TestGetBranchMergeQueue_NonObjectIsError(t *testing.T) {
+	f, srv := newRulesFakeGitHub(t)
+	f.graphqlBody = `{"data":{"repository":{"mergeQueue":true}}}`
+	got, err := getMergeQueue(t, srv, "main")
+	if err == nil || !strings.Contains(err.Error(), "decode mergeQueue") {
+		t.Fatalf("(queued, err) = (%v, %v), want the decode error", got, err)
+	}
+	if got {
+		t.Errorf("queued = true, want false on error")
+	}
+}
+
+func TestGetBranchMergeQueue_GraphQLErrorIsValidation(t *testing.T) {
+	f, srv := newRulesFakeGitHub(t)
+	f.graphqlBody = `{"errors":[{"message":"Field 'mergeQueue' doesn't exist on type 'Repository'"}]}`
+	got, err := getMergeQueue(t, srv, "main")
+	if !errors.Is(err, ErrValidation) {
+		t.Fatalf("err = %v, want ErrValidation", err)
+	}
+	if got {
+		t.Errorf("queued = true, want false on error")
+	}
+}
+
+func TestGetBranchMergeQueue_ForbiddenIsError(t *testing.T) {
+	f, srv := newRulesFakeGitHub(t)
+	f.graphqlStatus = http.StatusForbidden
+	f.graphqlBody = `{"message":"Resource not accessible by integration"}`
+	if _, err := getMergeQueue(t, srv, "main"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("err = %v, want ErrForbidden", err)
+	}
+}
+
+func TestGetBranchMergeQueue_ServerErrorIsError(t *testing.T) {
+	f, srv := newRulesFakeGitHub(t)
+	f.graphqlStatus = http.StatusInternalServerError
+	f.graphqlBody = `boom`
+	_, err := getMergeQueue(t, srv, "main")
+	if err == nil || !strings.Contains(err.Error(), "graphql: 500") {
+		t.Fatalf("err = %v, want the GraphQL 500", err)
+	}
+}
+
+func TestGetBranchMergeQueue_TransportErrorIsError(t *testing.T) {
+	f, srv := newRulesFakeGitHub(t)
+	f.graphqlHangup = true
+	_, err := getMergeQueue(t, srv, "main")
+	if err == nil || !strings.Contains(err.Error(), "githubclient: get branch merge queue: githubclient: graphql request: ") {
+		t.Fatalf("err = %v, want the wrapped transport error", err)
+	}
+}
+
+// TestGetBranchMergeQueue_GuardsRefuseBeforeRequest: every guard refuses with
+// its own unwrapped message and NO request reaches the forge.
+func TestGetBranchMergeQueue_GuardsRefuseBeforeRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		noTokens  bool
+		scope     forge.CredentialScope
+		repo      RepoRef
+		branch    string
+		wantSubst string
+	}{
+		{"zero scope", false, forge.CredentialScope{}, rulesTestRepo, "main", "credential scope is empty"},
+		{"nil Tokens", true, forge.FromGitHubInstallationID(1), rulesTestRepo, "main", "missing TokenProvider"},
+		{"blank owner", false, forge.FromGitHubInstallationID(1), RepoRef{Name: "r"}, "main", "owner and name"},
+		{"blank name", false, forge.FromGitHubInstallationID(1), RepoRef{Owner: "o"}, "main", "owner and name"},
+		{"blank branch", false, forge.FromGitHubInstallationID(1), rulesTestRepo, "", "branch is required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, srv := newRulesFakeGitHub(t)
+			c, _ := newTestClient(t, srv, nil)
+			if tc.noTokens {
+				c.Tokens = nil
+			}
+			got, err := c.GetBranchMergeQueue(context.Background(), tc.scope, tc.repo, tc.branch)
+			if err == nil || !strings.Contains(err.Error(), tc.wantSubst) {
+				t.Errorf("(queued, err) = (%v, %v), want an error containing %q", got, err, tc.wantSubst)
+			}
+			// The guard's own refusal is unwrapped; doGraphQL's downstream
+			// refusal of the same condition carries the read's prefix.
+			if err != nil && strings.Contains(err.Error(), "get branch merge queue:") {
+				t.Errorf("err = %v, want the pre-request guard's refusal, not a downstream one", err)
+			}
+			if n := f.graphqlCount(); n != 0 {
+				t.Errorf("GraphQL requests = %d, want 0: a guard refuses before any request", n)
+			}
+		})
+	}
 }

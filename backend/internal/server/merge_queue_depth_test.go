@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -51,18 +52,24 @@ const (
 
 var depthBase = mergequeue.Base{AccountID: "", Repo: "o/r", BaseRef: "main"}
 
-// depthFakeGitHub serves classic protection and the branch-rules listing with a
-// configurable status and body per endpoint and a request counter per
-// endpoint. Its defaults are an unprotected base: classic 404, rules [].
+// depthFakeGitHub serves classic protection, the branch-rules listing and the
+// GraphQL merge-queue read with a configurable status and body per endpoint
+// and a request counter per endpoint. Its defaults are an unprotected base:
+// classic 404, rules [], a null mergeQueue.
 type depthFakeGitHub struct {
 	mu               sync.Mutex
 	protectionStatus int
 	protectionBody   string
 	rulesStatus      int
 	rulesBody        string
+	graphqlStatus    int
+	graphqlBody      string
 	protectionCalls  int
 	rulesCalls       int
-	paths            []string
+	graphqlCalls     int
+	// graphqlBranches records each GraphQL request's variables.branch.
+	graphqlBranches []string
+	paths           []string
 }
 
 func (f *depthFakeGitHub) set(fn func(f *depthFakeGitHub)) {
@@ -75,6 +82,13 @@ func (f *depthFakeGitHub) calls() (protection, rules int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.protectionCalls, f.rulesCalls
+}
+
+// graphql returns the GraphQL request count and the branch variable of each.
+func (f *depthFakeGitHub) graphql() (int, []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.graphqlCalls, append([]string(nil), f.graphqlBranches...)
 }
 
 // requested returns every request path served, in order.
@@ -110,6 +124,8 @@ func newDepthFakeGitHub(t *testing.T) (*depthFakeGitHub, *githubclient.Client, *
 		protectionBody:   `{"message":"Branch not protected"}`,
 		rulesStatus:      http.StatusOK,
 		rulesBody:        `[]`,
+		graphqlStatus:    http.StatusOK,
+		graphqlBody:      `{"data":{"repository":{"mergeQueue":null}}}`,
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
@@ -125,6 +141,17 @@ func newDepthFakeGitHub(t *testing.T) (*depthFakeGitHub, *githubclient.Client, *
 			f.rulesCalls++
 			w.WriteHeader(f.rulesStatus)
 			_, _ = w.Write([]byte(f.rulesBody))
+		case r.Method == http.MethodPost && path == "/graphql":
+			f.graphqlCalls++
+			var body struct {
+				Variables struct {
+					Branch string `json:"branch"`
+				} `json:"variables"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			f.graphqlBranches = append(f.graphqlBranches, body.Variables.Branch)
+			w.WriteHeader(f.graphqlStatus)
+			_, _ = w.Write([]byte(f.graphqlBody))
 		default:
 			w.WriteHeader(http.StatusTeapot)
 		}
@@ -258,6 +285,9 @@ func TestTrainDepth_ClassicNotFoundReadableRulesNoClamp(t *testing.T) {
 	if protection, rules := fx.gh.calls(); protection != 1 || rules != 1 {
 		t.Errorf("requests = (protection %d, rules %d), want (1, 1)", protection, rules)
 	}
+	if n, _ := fx.gh.graphql(); n != 1 {
+		t.Errorf("GraphQL requests = %d, want 1", n)
+	}
 }
 
 func TestTrainDepth_ClassicForbiddenUnreadable(t *testing.T) {
@@ -289,6 +319,50 @@ func TestTrainDepth_MergeQueueRuleClamps(t *testing.T) {
 	assertDepth(t, got, 1, mergequeue.DepthReasonBaseRequiresUpToDate)
 	if !got.Inputs.MergeQueueRule {
 		t.Errorf("inputs = %+v, want MergeQueueRule", got.Inputs)
+	}
+}
+
+// TestTrainDepth_ClassicMergeQueueClamps is #5765's done-means: a merge queue
+// required only through classic protection (classic strict false, no ruleset
+// rules) is reported by the GraphQL read alone and clamps a declared 3 to 1.
+func TestTrainDepth_ClassicMergeQueueClamps(t *testing.T) {
+	fx := newDepthFixture(t)
+	fx.gh.set(func(f *depthFakeGitHub) {
+		f.protectionStatus = http.StatusOK
+		f.protectionBody = `{"required_status_checks":{"strict":false,"contexts":["ci"]}}`
+		f.rulesBody = `[]`
+		f.graphqlBody = `{"data":{"repository":{"mergeQueue":{"id":"MQ_kwDOtest"}}}}`
+	})
+	got := fx.resolve(t, depthBase, depthRun(depthSpec3))
+	assertDepth(t, got, 1, mergequeue.DepthReasonBaseRequiresUpToDate)
+	if !got.Inputs.MergeQueueRule || got.Inputs.ClassicStrict || got.Inputs.RulesetStrict {
+		t.Errorf("inputs = %+v, want MergeQueueRule only", got.Inputs)
+	}
+}
+
+// TestTrainDepth_MergeQueueReadFailureUnreadable: classic 404 and rules [] are
+// readable and unclamping, so each failure mode of the merge-queue read is the
+// only thing that can produce protection_unreadable.
+func TestTrainDepth_MergeQueueReadFailureUnreadable(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"forbidden", http.StatusForbidden, `{"message":"Resource not accessible by integration"}`},
+		{"server error", http.StatusInternalServerError, `boom`},
+		{"errors envelope", http.StatusOK, `{"errors":[{"message":"Field 'mergeQueue' doesn't exist on type 'Repository'"}]}`},
+		{"null repository", http.StatusOK, `{"data":{"repository":null}}`},
+		{"mergeQueue absent", http.StatusOK, `{"data":{"repository":{}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newDepthFixture(t) // classic 404, rules []
+			fx.gh.set(func(f *depthFakeGitHub) { f.graphqlStatus, f.graphqlBody = tc.status, tc.body })
+			assertDepth(t, fx.resolve(t, depthBase, depthRun(depthSpec3)), 1, mergequeue.DepthReasonProtectionUnreadable)
+			if n, _ := fx.gh.graphql(); n != 1 {
+				t.Errorf("GraphQL requests = %d, want 1", n)
+			}
+		})
 	}
 }
 
@@ -374,6 +448,9 @@ func TestTrainDepth_UndeclaredMakesNoReads(t *testing.T) {
 			if protection, rules := fx.gh.calls(); protection != 0 || rules != 0 {
 				t.Errorf("requests = (protection %d, rules %d), want none", protection, rules)
 			}
+			if n, _ := fx.gh.graphql(); n != 0 {
+				t.Errorf("GraphQL requests = %d, want none", n)
+			}
 			if fx.state.trainCalls != 0 || fx.state.readCalls != 0 {
 				t.Errorf("state reads = (train %d, capability %d), want none", fx.state.trainCalls, fx.state.readCalls)
 			}
@@ -433,8 +510,8 @@ func TestTrainDepth_InstallationRefPrecedence(t *testing.T) {
 		if protection, rules := fx.gh.calls(); protection != 1 || rules != 1 {
 			t.Errorf("requests = (protection %d, rules %d), want (1, 1)", protection, rules)
 		}
-		if got := fx.tokens.minted(); !reflect.DeepEqual(got, []int64{42, 42}) {
-			t.Errorf("installations minted = %v, want [42 42]", got)
+		if got := fx.tokens.minted(); !reflect.DeepEqual(got, []int64{42, 42, 42}) {
+			t.Errorf("installations minted = %v, want [42 42 42]: protection, rules and the merge-queue read", got)
 		}
 	})
 	t.Run("ref wins over a disagreeing id", func(t *testing.T) {
@@ -443,8 +520,8 @@ func TestTrainDepth_InstallationRefPrecedence(t *testing.T) {
 		id := int64(7)
 		runRow := &run.Run{Repo: "o/r", WorkflowSpec: []byte(depthSpec3), InstallationRef: &ref, InstallationID: &id}
 		assertDepth(t, fx.resolve(t, depthBase, runRow), 3)
-		if got := fx.tokens.minted(); !reflect.DeepEqual(got, []int64{42, 42}) {
-			t.Errorf("installations minted = %v, want [42 42] (the ref, never the id 7)", got)
+		if got := fx.tokens.minted(); !reflect.DeepEqual(got, []int64{42, 42, 42}) {
+			t.Errorf("installations minted = %v, want [42 42 42] (the ref, never the id 7)", got)
 		}
 	})
 	t.Run("id is the fallback without a ref", func(t *testing.T) {
@@ -452,8 +529,8 @@ func TestTrainDepth_InstallationRefPrecedence(t *testing.T) {
 		id := int64(7)
 		runRow := &run.Run{Repo: "o/r", WorkflowSpec: []byte(depthSpec3), InstallationID: &id}
 		assertDepth(t, fx.resolve(t, depthBase, runRow), 3)
-		if got := fx.tokens.minted(); !reflect.DeepEqual(got, []int64{7, 7}) {
-			t.Errorf("installations minted = %v, want [7 7]", got)
+		if got := fx.tokens.minted(); !reflect.DeepEqual(got, []int64{7, 7, 7}) {
+			t.Errorf("installations minted = %v, want [7 7 7]", got)
 		}
 	})
 }
@@ -489,6 +566,9 @@ func TestTrainDepth_RepoMismatchFailsClosed(t *testing.T) {
 			t.Errorf("a nil run made reads (protection %d, rules %d, train %d, capability %d)",
 				protection, rules, fx.state.trainCalls, fx.state.readCalls)
 		}
+		if n, _ := fx.gh.graphql(); n != 0 {
+			t.Errorf("a nil run made %d GraphQL requests, want none", n)
+		}
 	})
 }
 
@@ -497,36 +577,42 @@ func TestTrainDepth_ProtectionReadCachedPerBase(t *testing.T) {
 	runRow := depthRun(depthSpec3)
 	assertDepth(t, fx.resolve(t, depthBase, runRow), 3)
 	assertDepth(t, fx.resolve(t, depthBase, runRow), 3)
-	if protection, rules := fx.gh.calls(); protection != 1 || rules != 1 {
-		t.Fatalf("within the TTL: requests = (protection %d, rules %d), want (1, 1)", protection, rules)
+	// requestsAre asserts all three reads share the per-base cache entry:
+	// each fill makes exactly one request of each.
+	requestsAre := func(when string, want int) {
+		t.Helper()
+		protection, rules := fx.gh.calls()
+		graphql, _ := fx.gh.graphql()
+		if protection != want || rules != want || graphql != want {
+			t.Fatalf("%s: requests = (protection %d, rules %d, graphql %d), want (%d, %d, %d)",
+				when, protection, rules, graphql, want, want, want)
+		}
 	}
+	requestsAre("within the TTL", 1)
 
 	other := mergequeue.Base{Repo: "o/r", BaseRef: "release"}
 	assertDepth(t, fx.resolve(t, other, runRow), 3)
-	if protection, rules := fx.gh.calls(); protection != 2 || rules != 2 {
-		t.Fatalf("a different base: requests = (protection %d, rules %d), want (2, 2)", protection, rules)
-	}
+	requestsAre("a different base", 2)
 	// The read targets the base's own branch: reading a fixed or wrong branch
 	// would let an unprotected main unclamp a strict release.
 	paths := fx.gh.requested()
-	wantPaths := []string{"/repos/o/r/branches/release/protection", "/repos/o/r/rules/branches/release"}
-	if got := paths[len(paths)-2:]; !reflect.DeepEqual(got, wantPaths) {
+	wantPaths := []string{"/repos/o/r/branches/release/protection", "/repos/o/r/rules/branches/release", "/graphql"}
+	if got := paths[len(paths)-3:]; !reflect.DeepEqual(got, wantPaths) {
 		t.Fatalf("release base read paths = %v, want %v", got, wantPaths)
+	}
+	if _, branches := fx.gh.graphql(); branches[len(branches)-1] != "release" {
+		t.Fatalf("release base merge-queue read branch = %q, want release", branches[len(branches)-1])
 	}
 
 	otherInstall := depthRun(depthSpec3)
 	ref := "43"
 	otherInstall.InstallationRef = &ref
 	assertDepth(t, fx.resolve(t, depthBase, otherInstall), 3)
-	if protection, rules := fx.gh.calls(); protection != 3 || rules != 3 {
-		t.Fatalf("same base, different installation: requests = (protection %d, rules %d), want (3, 3)", protection, rules)
-	}
+	requestsAre("same base, different installation", 3)
 
 	fx.clock.t = fx.clock.t.Add(trainProtectionCacheTTL + time.Second)
 	assertDepth(t, fx.resolve(t, depthBase, runRow), 3)
-	if protection, rules := fx.gh.calls(); protection != 4 || rules != 4 {
-		t.Fatalf("past the TTL: requests = (protection %d, rules %d), want (4, 4)", protection, rules)
-	}
+	requestsAre("past the TTL", 4)
 }
 
 func TestTrainDepth_NegativeCacheShorter(t *testing.T) {
@@ -766,6 +852,9 @@ func TestResolveTrainDepth_ThroughNew(t *testing.T) {
 		assertDepth(t, s.resolveTrainDepth(context.Background(), depthBase, runRow), 3)
 		if protection, rules := gh.calls(); protection != 1 || rules != 1 {
 			t.Errorf("requests = (protection %d, rules %d), want (1, 1)", protection, rules)
+		}
+		if n, _ := gh.graphql(); n != 1 {
+			t.Errorf("GraphQL requests = %d, want 1", n)
 		}
 	})
 	t.Run("stopped base through the TrainStore", func(t *testing.T) {

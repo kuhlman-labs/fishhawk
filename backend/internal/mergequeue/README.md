@@ -1331,7 +1331,7 @@ decides.
 |---|---|---|
 | `merge_method_rebase` | `MergeMethodRebase` | the admission spec's `merge_method: rebase` |
 | `forge_unsupported` | `ForgeUnsupported` | the run's forge family is not GitHub |
-| `base_requires_up_to_date` | `ClassicStrict`, `RulesetStrict`, `MergeQueueRule` (any) | classic `required_status_checks.strict`; an active ruleset's `strict_required_status_checks_policy`; an active `merge_queue` rule |
+| `base_requires_up_to_date` | `ClassicStrict`, `RulesetStrict`, `MergeQueueRule` (any) | classic `required_status_checks.strict`; an active ruleset's `strict_required_status_checks_policy`; an active `merge_queue` rule or a merge queue GitHub reports for the branch (GraphQL `Repository.mergeQueue`, including one required through classic protection) |
 | `protection_unreadable` | `ProtectionUnreadable` | the protection read failed or could not be made |
 | `capability_absent` | `CapabilityAbsent` | `CapabilityOutcome`'s newest outcome is `absent` |
 | `base_stopped` | `Stopped` | `Train(base).Stopped` (D6) |
