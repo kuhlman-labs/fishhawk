@@ -171,6 +171,9 @@ type AppendCampaignItemsParams struct {
 	// write is the monotone MergeDependsOn union: no persisted edge is ever
 	// removed. An addition is applied only while the item is pending/blocked
 	// with no run; a started item is reported in SkippedStarted and untouched.
+	// A ref naming one of the item's RECORDED dropped edges (#4512) is skipped
+	// under the item lock (FilterDroppedAdditions), so an operator drop is
+	// never re-added; an addition left empty writes nothing.
 	AddDependencies map[uuid.UUID][]string
 	// AllowExternal admits a NEW item's depends_on edge onto a non-member
 	// issue (held until released). False refuses it ErrExternalDependency.
@@ -210,6 +213,39 @@ type AppendOutcome struct {
 	SkippedStarted []string
 	// Hold is the dispatch hold an expedited append placed; nil otherwise.
 	Hold *DispatchHold
+}
+
+// DropCampaignItemDependenciesParams is the input to
+// Repository.DropCampaignItemDependencies (#4512): the named held depends_on
+// edges to release from one not-yet-started item.
+type DropCampaignItemDependenciesParams struct {
+	CampaignID uuid.UUID
+	ItemID     uuid.UUID
+	// Refs are the exact depends_on refs to drop. Each must be canonical,
+	// distinct and held by the item, and must classify as external or
+	// cancelled_member (ClassifyDrop); the drop is all or nothing.
+	Refs []string
+	// DroppedAt stamps each campaign_item_dropped_dependencies row. It is a
+	// fishhawkd-clock value, never Postgres now(); zero is ErrDropInvalid.
+	DroppedAt time.Time
+	// Record is called INSIDE the transaction after every write and before
+	// commit. It is REQUIRED (nil is ErrDropInvalid): a non-nil error rolls
+	// the whole transaction back and the drop returns it wrapped in
+	// ErrDropUnrecorded, so no edge is released that its audit row does not
+	// describe.
+	Record func(ctx context.Context, out DropOutcome) error
+}
+
+// DropOutcome is what DropCampaignItemDependencies wrote.
+type DropOutcome struct {
+	// Campaign is the campaign row as locked by the transaction.
+	Campaign *Campaign
+	// Item is the item AFTER the drop (its depends_on without the refs).
+	Item *Item
+	// Dropped are the released edges, in request order, each with its shape.
+	Dropped []DroppedDependency
+	// DependsOnBefore is the item's persisted depends_on before the drop.
+	DependsOnBefore []string
 }
 
 // ListCampaignsFilter scopes a ListCampaigns query. Empty strings mean "no
@@ -631,6 +667,14 @@ type Repository interface {
 	// write; its error rolls everything back (ErrAppendUnrecorded), so no
 	// member or edge exists that its audit row does not describe.
 	//
+	// RECORDED DROPS (#4512): under each addition's item lock the item's
+	// recorded dropped edges are read and filtered out of the addition
+	// (FilterDroppedAdditions) before the MergeDependsOn union. Every drop
+	// writer takes the campaign row lock first, so the record cannot change
+	// under this transaction, and an edge dropped after the caller's own
+	// pre-filter read is still never re-added. AppendOutcome.Added names only
+	// the refs actually written.
+	//
 	// EXPEDITE (#4234): a non-nil p.Expedite is validated under the lock by
 	// ValidateExpedite (ErrExpediteInvalid). The item takes
 	// ExpeditedHeadPosition, its campaign_item_expedites row is inserted, and
@@ -673,6 +717,53 @@ type Repository interface {
 	// Record (ErrHoldReleaseUnrecorded) is refused before any read. On success
 	// it returns the released hold.
 	ReleaseDispatchHold(ctx context.Context, p ReleaseDispatchHoldParams) (*DispatchHold, error)
+
+	// DropCampaignItemDependencies releases the named held depends_on edges
+	// from one not-yet-started item and RECORDS each one, in ONE transaction
+	// (#4512). It is the only writer that removes a persisted depends_on edge.
+	//
+	// LOCK ORDER: the campaign row (SELECT … FOR NO KEY UPDATE) first; then
+	// the dropping item's row; then each member TARGET row being dropped, in
+	// queue order (queue_position, created_at, id: the
+	// ListCampaignItemsForCampaign order), skipping the item itself. Every
+	// writer that locks more than one campaign_items row takes the campaign row
+	// first (FOR UPDATE or FOR NO KEY UPDATE, which conflict), so those
+	// serialize on it. Every other campaign_items writer locks exactly one item
+	// row; the only campaign-row lock such a writer can take while holding it
+	// is the FOR KEY SHARE of a re-run campaign_id foreign-key check (a second
+	// UPDATE of a row its own transaction wrote, as RestartCampaignItem does),
+	// which FOR NO KEY UPDATE does not conflict with, so no lock cycle can form.
+	//
+	// RE-VALIDATION FROM THE LOCKED ROWS: ValidateDropTarget runs on the locked
+	// item row and ClassifyDrop over the member list with every locked target
+	// row substituted in, so a concurrent restart that reset a cancelled target
+	// to pending before the drop locked it refuses the drop
+	// (ErrUnsafeDependencyDrop) rather than releasing an edge onto a live
+	// member.
+	//
+	// On success it rewrites depends_on without the refs (RemoveDependsOn,
+	// persisted order kept), upserts one campaign_item_dropped_dependencies row
+	// per ref stamped p.DroppedAt, then calls p.Record before commit.
+	//
+	// Errors, each with NOTHING written:
+	//
+	//   - nil Record or zero DroppedAt          -> ErrDropInvalid (before any read)
+	//   - campaign missing                      -> ErrCampaignNotFound
+	//   - campaign terminal                     -> InvalidTransitionError{Kind:"campaign"}
+	//   - item missing or in another campaign   -> ErrCampaignItemNotFound
+	//   - item started (not pending/blocked, or linked) -> *ItemNotDroppableError (ErrItemNotDroppable)
+	//   - a non-canonical ref                   -> ErrInvalidDependencyRef
+	//   - no refs, or a duplicate ref           -> ErrDropInvalid
+	//   - a ref the item does not hold          -> *DependencyNotHeldError (ErrDependencyNotHeld)
+	//   - a ref onto a live member              -> *UnsafeDependencyDropError (ErrUnsafeDependencyDrop)
+	//   - p.Record failed                       -> ErrDropUnrecorded wrapping the callback error
+	DropCampaignItemDependencies(ctx context.Context, p DropCampaignItemDependenciesParams) (*DropOutcome, error)
+
+	// ListDroppedDependencies returns the campaign's recorded dropped edges as
+	// item id -> refs, each item's refs sorted (#4512). An item with none is
+	// absent. A read error is returned, NEVER reported as "no drops", so a
+	// caller deciding whether to re-add an edge fails closed.
+	ListDroppedDependencies(ctx context.Context, campaignID uuid.UUID) (map[uuid.UUID][]string, error)
 }
 
 // AccountGetter is the cheap tenant-account lookup (ADR-057 / #1830) that

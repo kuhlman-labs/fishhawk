@@ -75,8 +75,10 @@ A row whose run_id does not parse fails closed (verified=false).
 Requires an operator token. The server refuses the complete read to a
 run-bound (mcp:run:) agent token; the tool then returns an error saying
 the audit chain was NOT verified. That is an authorization refusal, not
-an integrity failure: re-run with an operator token, or run
-"fishhawk export --run <id>" and check the bundle with fishhawk-verify.
+an integrity failure: re-run fishhawk_verify_run with an operator token.
+"fishhawk export --run <id>" needs a human token or session (the export
+refuses agent identities with 403 audit_export_requires_human); a human
+checks that bundle with fishhawk-verify.
 
 Response:
   - verified        — true when every check passes.
@@ -177,8 +179,9 @@ func (r *runResolver) verifyRun(ctx context.Context, _ *mcp.CallToolRequest, in 
 				return nil, VerifyRunOutput{}, fmt.Errorf(
 					"audit chain was NOT verified for run %s: the backend refused the complete chain=true audit read "+
 						"to this run-bound token. This is an authorization refusal, not a chain break. Remedy: re-run "+
-						"fishhawk_verify_run with an operator token, or run `fishhawk export --run %s` and check the "+
-						"bundle with the standalone fishhawk-verify: %w", runID, runID, err)
+						"fishhawk_verify_run with an operator token. `fishhawk export --run <id>` needs a human token or "+
+						"session (the export refuses agent identities with 403 audit_export_requires_human); a human "+
+						"checks that bundle with the standalone fishhawk-verify: %w", runID, err)
 			}
 			return nil, VerifyRunOutput{}, fmt.Errorf("list run audit: %w", err)
 		}

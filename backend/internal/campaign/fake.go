@@ -150,3 +150,15 @@ func (BaseFake) ListDispatchHolds(_ context.Context, _ DispatchHoldScope) ([]*Di
 func (BaseFake) ReleaseDispatchHold(_ context.Context, _ ReleaseDispatchHoldParams) (*DispatchHold, error) {
 	return nil, nil
 }
+
+// DropCampaignItemDependencies returns nil, ErrNotFound. A fake that drives a
+// drop overrides it with the Postgres semantics the test needs.
+func (BaseFake) DropCampaignItemDependencies(_ context.Context, _ DropCampaignItemDependenciesParams) (*DropOutcome, error) {
+	return nil, ErrNotFound
+}
+
+// ListDroppedDependencies returns an empty map and nil: no recorded drops, so
+// a BaseFake-backed refresh re-adds nothing it would not have before #4512.
+func (BaseFake) ListDroppedDependencies(_ context.Context, _ uuid.UUID) (map[uuid.UUID][]string, error) {
+	return map[uuid.UUID][]string{}, nil
+}

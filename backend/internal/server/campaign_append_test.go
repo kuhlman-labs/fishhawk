@@ -22,7 +22,8 @@ import (
 )
 
 // AppendCampaignItems is the in-memory append for handler tests (E86.47 /
-// #4358). It enforces the PRODUCTION rules — campaign.ValidateAppend (which
+// #4358). It mirrors the adapter's under-lock dropped-edge filter (#4512) and
+// enforces the PRODUCTION rules — campaign.ValidateAppend (which
 // runs ValidDependencyRef, CheckDuplicates, CheckExternal and
 // ValidateAppendClosure) and campaign.MergeDependsOn — so a body mutation of
 // any of them reaches these handler tests, and it honours record-before-commit:
@@ -54,6 +55,12 @@ func (f *fakeCampaignRepo) AppendCampaignItems(ctx context.Context, p campaign.A
 		}
 		if (it.State != campaign.ItemStatePending && it.State != campaign.ItemStateBlocked) || it.RunID != nil {
 			outcome.SkippedStarted = append(outcome.SkippedStarted, it.IssueRef)
+			continue
+		}
+		// The adapter's under-lock dropped-edge filter (#4512): a recorded
+		// operator drop is never re-added, whatever the caller pre-filtered.
+		add = campaign.FilterDroppedAdditions(add, f.droppedDeps[it.ID])
+		if len(add) == 0 {
 			continue
 		}
 		merged := campaign.MergeDependsOn(it.DependsOn, add)
