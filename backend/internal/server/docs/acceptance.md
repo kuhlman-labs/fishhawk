@@ -633,6 +633,65 @@ below.
   false admit; [#5160](https://github.com/kuhlman-labs/fishhawk/issues/5160).
 - The #5082, #5083 and #5087 residuals are unchanged (see review.md above).
 
+## Spec-declared acceptance provisioner serving (ADR-160 D3 / D7, #5989)
+
+`acceptance_provision.go`. An acceptance stage whose run spec declares
+`target.provision` (ADR-160 D1) carries its provisioner argv in the spec
+itself, so fishhawkd decides who receives it. `acceptanceProvisionFromSpec`
+resolves the block from the workflow's FIRST acceptance stage, the same match
+as `acceptanceProvisionerFromSpec`; a named `target.provisioner` resolves nil.
+
+- **Ordering on the signed `GET /v0/stages/{id}/prompt`.**
+  `refuseAcceptanceProvision` runs after the stage-environment capability arm
+  and before the liveness flip, the issue fetch and any prompt construction.
+  It acts only on an acceptance stage whose spec declares `target.provision`.
+- **Capability refusal (D7), first.** A runner whose
+  `X-Fishhawk-Runner-Capabilities` lacks `spec-provisioner`
+  (`capabilitySpecProvisioner`) is refused `409
+  spec_provisioner_capability_missing`. The detail names both causes: the
+  runner predates the capability, or its operator has not set
+  `FISHHAWK_RUNNER_SPEC_PROVISIONERS=1`. One WARN
+  `acceptance_spec_provisioner_runner_capability_missing`.
+- **Entitlement refusal (D3), second.** A capable runner fetching for a run
+  whose RECORDED repository is not listed, case-folded, in
+  `Config.AcceptanceSpecProvisionerRepos` (fishhawkd
+  `--acceptance-spec-provisioner-repos`) is refused `409
+  acceptance_provisioner_not_enabled`, naming the repository and
+  `FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS`. One WARN of the same name.
+  The entitlement never comes from spec text, runner input or request data.
+- **Both refusals** fail the stage category C with a reason led by the code
+  (`failAcceptanceProvisionStage`, mirroring
+  `failStageEnvironmentIncapableRunner`), walk the run on, and answer with no
+  prompt. Argv is never logged or echoed.
+- **Wire.** A served fetch carries `acceptance_provision` `{argv,
+  teardown_argv?, timeout_secs?, ready_timeout_secs?, repo}`
+  (`acceptanceProvisionForResponse`) and never `acceptance_provisioner`. The
+  runner's decode-only twin is `upload.AcceptanceProvision`; the ModeExact
+  wirecontract pair `acceptance_provision` and the golden
+  `testdata/wire/acceptance_provision_prompt.json` pin both sides. Execution
+  is #5990.
+- **`/prompt-render`** is never a runner path: it is never gated and never
+  fails a stage. It carries the block only for an entitled repository, so an
+  absent block on a `target.provision` stage means not entitled.
+- **Stage read.** `acceptance_provision_entitlement` (`enabled` /
+  `not_enabled`, absent unless the acceptance stage declares
+  `target.provision`) on `GET /v0/stages/{id}` and `GET /v0/runs/{id}/stages`
+  is the verdict the MCP dispatch surfaces (#5991) refuse on before spawning a
+  runner. It never carries argv.
+- **The #5988 interval is closed.** A `target.provision` stage is either
+  served with `acceptance_provision` or refused; it is never served as
+  undeclared, which would let an older runner fall back to the legacy
+  `FISHHAWK_ACCEPTANCE_PREVIEW_*` pair. Until #5991, the MCP pre-dispatch
+  preview path can still resolve the legacy pair from the stage read's empty
+  `acceptance_provisioner`.
+
+Tests: `acceptance_provision_test.go` (`TestPromptResponse_AcceptanceProvision`,
+`TestSignedPrompt_AcceptanceProvisionNeverServedUndeclared`,
+`TestStageRead_AcceptanceProvisionEntitlement`,
+`TestAcceptanceSpecProvisionerEntitled`, `TestAcceptanceProvisionFromSpec`,
+`TestAcceptanceProvisionRefusals_DocumentedInOpenAPI`); the runner decode in
+`runner/internal/upload` `TestFetchedPrompt_DecodesAcceptanceProvisionGolden`.
+
 ## Pre-spawn acceptance-dispatch admission (E31.23 / #1928)
 
 `acceptance_admission.go::handleAcceptanceAdmission` —
