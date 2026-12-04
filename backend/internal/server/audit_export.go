@@ -50,8 +50,50 @@ import (
 // callers are 401, tokens without the scope 403. The scope is in
 // operatorDefaultScopes (backend/cmd/fishhawkd/token.go), so new
 // operator tokens carry it and `token migrate --apply` promotes
-// existing subset tokens.
+// existing subset tokens. Holding the scope is not sufficient on the two
+// EXPORT surfaces: an agent identity holding it is still refused there by
+// refuseAgentAuditExport (#6009); the agent-changes report is unaffected.
 const scopeAuditExport = "read:audit-export"
+
+// errCodeAuditExportRequiresHuman is the 403 code both compliance-export
+// projections (GET /v0/audit/export and /v0/audit/export.csv) answer an
+// agent identity with (#6009, Captain ruling D25 A).
+const errCodeAuditExportRequiresHuman = "audit_export_requires_human"
+
+// refuseAgentAuditExport refuses every AGENT identity on the compliance
+// export (#6009, Captain ruling D25 A). The export returns audit payloads
+// raw, including captain_request_* question and answer text, outside the
+// CAPTAIN REQUEST untrusted-text envelope GET /v0/audit applies (ADR-159
+// D6), so an agent must not read it. The agent families are the ones
+// isAgentSubject classifies: operator-agent/ tokens, run-bound mcp:run:<uuid>
+// tokens, first-officer seats, watch seats and the host dispatcher. A human
+// token or a Web UI cookie session is admitted and keeps the complete,
+// verifiable chain: no row is withheld, so prev_hash verification is
+// unaffected. Scopes are unchanged (operatorDefaultScopes and its oauthas
+// mirror still grant read:audit-export); this is a handler-side refusal.
+//
+// It runs FIRST in both handlers, before the read:audit-export scope check,
+// the 503 config probe and any repository read, so an agent learns nothing
+// and a run-bound token without the scope still gets the named code. An
+// anonymous caller is not an agent subject, so it still reaches the 401. The
+// refusal writes no audit row (ADR-143 D1: a refusal has no side effect). It
+// is classified under ADR-143 D2 exclusion (v) in human_only_actions.go.
+//
+// The residual is the ADR-040 trust model's: an agent session presenting a
+// human operator's token is indistinguishable from that human and is
+// treated as one. It reports whether it wrote the refusal.
+func (s *Server) refuseAgentAuditExport(w http.ResponseWriter, r *http.Request) bool {
+	id := IdentityFrom(r.Context())
+	if !isAgentSubject(id.Subject) {
+		return false
+	}
+	s.writeError(w, r, http.StatusForbidden, errCodeAuditExportRequiresHuman,
+		"the audit export returns audit payloads raw, outside the CAPTAIN REQUEST envelope (ADR-159 D6), "+
+			"so an agent identity cannot read it (#6009); use a human token or Web UI session, "+
+			"or read GET /v0/audit, which returns captain_request_* payloads inside the envelope",
+		map[string]any{"subject": id.Subject, "remedy": "a human token or Web UI session, or GET /v0/audit"})
+	return true
+}
 
 // exportSchemaV1 is the schema string the verifier's ExportSchemaV1
 // recognizes. Duplicated as a literal (not imported) because the
@@ -253,8 +295,12 @@ func (s *Server) resolveExportPage(w http.ResponseWriter, r *http.Request) (*exp
 
 // handleAuditExport implements GET /v0/audit/export.
 func (s *Server) handleAuditExport(w http.ResponseWriter, r *http.Request) {
-	// Authorization before anything else: an unauthenticated caller
-	// learns nothing, not even whether export is configured.
+	// Authorization before anything else: an agent identity is refused
+	// first (#6009), then an unauthenticated caller or a token without the
+	// scope learns nothing, not even whether export is configured.
+	if s.refuseAgentAuditExport(w, r) {
+		return
+	}
 	if !s.requireWriteScope(w, r, scopeAuditExport) {
 		return
 	}

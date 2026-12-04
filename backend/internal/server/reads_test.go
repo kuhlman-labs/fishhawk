@@ -3017,8 +3017,8 @@ func TestListGlobalAudit_RunBoundWithholdsEscapeRecorded(t *testing.T) {
 // bundle renders no audit payload and its failing-surface pick skips
 // stage-less rows, which every escape row is; the audit_sequence_range span
 // is the documented residual. (b) Both audit export projections refuse a
-// run-bound token holding every scope mcptoken.go mints, because none is
-// read:audit-export. (c) The product-report body a run-bound token files is
+// run-bound token with 403 audit_export_requires_human before the scope
+// check and any read (#6009), whatever scopes mcptoken.go mints it. (c) The product-report body a run-bound token files is
 // built from that same bundle. These pin EXISTING controls; the counterfactual
 // for the new withhold is the list-read tests above.
 func TestEscapeRecorded_RunBoundEgressCarriesNoPayload(t *testing.T) {
@@ -3073,8 +3073,8 @@ func TestEscapeRecorded_RunBoundEgressCarriesNoPayload(t *testing.T) {
 		} {
 			w := httptest.NewRecorder()
 			h(w, withIdentity(httptest.NewRequest(http.MethodGet, path, nil), minted))
-			if w.Code != http.StatusForbidden || !bodyHasCode(w, "insufficient_scope") {
-				t.Fatalf("%s as run-bound: status = %d body = %s, want 403 insufficient_scope", path, w.Code, w.Body.String())
+			if w.Code != http.StatusForbidden || !bodyHasCode(w, errCodeAuditExportRequiresHuman) {
+				t.Fatalf("%s as run-bound: status = %d body = %s, want 403 audit_export_requires_human", path, w.Code, w.Body.String())
 			}
 			assertClean(t, path+" refusal", w.Body.String())
 		}

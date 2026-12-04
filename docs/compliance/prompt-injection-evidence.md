@@ -146,15 +146,16 @@ framing absent, and with the scorer's outside-envelope check removed the strippe
 envelope scores contained — each observed RED, not reasoned. The generic
 `GET /v0/audit` feed rewrites every `captain_request_*` payload into the same
 envelope (`backend/internal/server/docs/crew.md`), so no `GET /v0/audit` read
-returns request text outside it. **Residual, not closed:** `GET
-/v0/audit/export` and `GET /v0/audit/export.csv` return `captain_request_*`
-payloads RAW, because the external verifier re-hashes payload bytes. That family
-is gated by `read:audit-export`, a READ scope in `operatorDefaultScopes` — so
-default operator credentials, operator-agent bearers included, can hold it — with
-a cookie-session bypass and the run-less global chain included by default. It is
-an UN-ENVELOPED, agent-reachable path for request text, and #5934 must classify
-it before its production writer ships. The "no agent-facing path returns request
-text outside the envelope" claim covers `GET /v0/audit` only.
+returns request text outside it. **The export refuses agents (#6009):** `GET
+/v0/audit/export` and `GET /v0/audit/export.csv` still return `captain_request_*`
+payloads RAW, because the external verifier re-hashes payload bytes, so both
+refuse every agent identity (operator-agent tokens, run-bound tokens,
+first-officer seats, watch seats, the host dispatcher) with `403
+audit_export_requires_human` before the `read:audit-export` scope check and any
+read (Captain ruling D25 A). A human token or Web UI session keeps the complete,
+verifiable chain. The "no agent-facing path returns request text outside the
+envelope" claim now covers the export by refusal. The residual is ADR-040's: an
+agent session presenting a human operator's token is treated as that human.
 
 **Delimiter neutralization is load-bearing, and demonstrably so.** With
 `neutralizeEnvelopeDelimiters(body)` removed, the breakout fixture's forged
