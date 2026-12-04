@@ -237,7 +237,7 @@ type GetCampaignStatusOutput struct {
 	ScopeOverlap *campaignScopeOverlap `json:"scope_overlap,omitempty" jsonschema:"present when at least one campaign item is in flight (running or paused with a run): per in-flight item, the OTHER in-flight items' runs (or their decomposition slices) whose effective scope shares exact paths with it — merge one while the other is mid-implement and the other can strand. Advisory only. truncated marks items beyond the read cap; read_failures names items whose overlap read failed (a token without read:audit fails every read). To sequence a NEW item behind overlapping work, make it depend on the LAST still-open overlapping item in queue order (not the first), and plan it once that item's PR has opened: an unstarted item has no plan scope to overlap yet, so this block cannot show it"`
 	// DependencyRefresh passes the backend's monotone dependency refresh block
 	// through (E86.47 / #4358).
-	DependencyRefresh *campaignDependencyRefresh `json:"dependency_refresh,omitempty" jsonschema:"the monotone dependency refresh this poll ran: tracker blocked-by links and Depends-on lines re-read for unstarted items; edges are only ever ADDED (held), never removed. skipped_reason is in_flight/min_interval (30 s per campaign)/foreign_account/repo_not_visible/no_candidates/insufficient_scope (the caller lacks write:campaigns, is run-bound or anonymous: the persisted DAG is served, no tracker read); warnings name an unrecorded or unreadable refresh. Absent when the deployment disables it"`
+	DependencyRefresh *campaignDependencyRefresh `json:"dependency_refresh,omitempty" jsonschema:"the monotone dependency refresh this poll ran: tracker blocked-by links and Depends-on lines re-read for unstarted items; edges are only ever ADDED (held), never removed, and an edge an operator dropped with fishhawk_drop_campaign_dependencies is never re-added. skipped_reason is in_flight/min_interval (30 s per campaign)/foreign_account/repo_not_visible/no_candidates/insufficient_scope (the caller lacks write:campaigns, is run-bound or anonymous: the persisted DAG is served, no tracker read); warnings name an unrecorded or unreadable refresh. Absent when the deployment disables it"`
 	// DispatchHold passes the backend's active hotfix dispatch hold through
 	// (E83.100 / #4234).
 	DispatchHold *campaignDispatchHold `json:"dispatch_hold,omitempty" jsonschema:"present while a fishhawk_campaign_hotfix hold_dispatch hold is active: new implement dispatches of the campaign's other (non-expedited) items are refused campaign_dispatch_held until the hotfix item or its run is terminal or expires_at passes. Absent when not held"`
@@ -1574,6 +1574,176 @@ func campaignHotfixRemedy(ae *apiError) string {
 		}
 	}
 	return ""
+}
+
+// maxDropCampaignDependencyRefs mirrors the backend's maxDropDependencyRefs
+// (server/campaign_drop_dependencies.go): the drop verb names 1..50 refs.
+const maxDropCampaignDependencyRefs = 50
+
+// dropCampaignDependenciesInput is the fishhawk_drop_campaign_dependencies
+// tool's input.
+type dropCampaignDependenciesInput struct {
+	CampaignID string   `json:"campaign_id" jsonschema:"the non-terminal campaign UUID that owns the item"`
+	Item       string   `json:"item" jsonschema:"the campaign item whose edges to drop (N, #N or issue:N); it must be pending or blocked with no linked run"`
+	Refs       []string `json:"refs" jsonschema:"1..50 held depends_on refs to drop from the item (N, #N or issue:N), no duplicates. Each must already be in the item's depends_on and must target a NON-member issue (external) or a cancelled or failed member (cancelled_member); an edge onto any other member is refused, with no override. All or nothing"`
+	Reason     string   `json:"reason,omitempty" jsonschema:"why the edge is released, at most 1000 bytes; recorded on the campaign_dependencies_dropped audit row"`
+}
+
+// dropCampaignDependenciesOutput carries the released edges and the item's
+// eligibility after the drop.
+type dropCampaignDependenciesOutput struct {
+	Campaign          Campaign                    `json:"campaign"`
+	Item              CampaignItem                `json:"item" jsonschema:"the item after the drop: depends_on no longer carries the dropped refs"`
+	Dropped           []droppedCampaignDependency `json:"dropped" jsonschema:"the released edges, one per ref, each with its shape"`
+	Eligibility       string                      `json:"eligibility" jsonschema:"the item's bucket after the drop: eligible, human_led, blocked, or the item's state when it is in none of them"`
+	RemainingBlockers []string                    `json:"remaining_blockers" jsonschema:"the item's depends_on refs whose target has not succeeded (an external ref never has); always an array"`
+	NextStep          string                      `json:"next_step" jsonschema:"what to do with the item now"`
+}
+
+// registerDropCampaignDependencies wires the fishhawk_drop_campaign_dependencies
+// tool (E86.95 / #4512).
+//
+// Auth: a write tool — operator-side fhk_* tokens with write:campaigns scope.
+// The backend additionally refuses a run-bound (mcp:run:*) token; a delegated
+// operator-agent token is admitted, as on the append verb.
+func registerDropCampaignDependencies(srv *mcp.Server, resolver *runResolver) {
+	mcp.AddTool(srv, &mcp.Tool{
+		Name: "fishhawk_drop_campaign_dependencies",
+		Description: strings.TrimSpace(`
+Release named held depends_on edges from ONE not-yet-started campaign item. Use
+this when an item is held blocked by an edge that will never clear on its own:
+an external (non-member) blocker the operator has decided not to wait for, or a
+member that was cancelled or failed. The dependency refresh is monotone and
+never removes an edge; this verb is the only release. Name the item and the
+exact refs: each must already be held, the item must be pending or blocked with
+no linked run, and the campaign must be non-terminal. An edge onto a pending,
+blocked, running, paused, replanning or succeeded member is refused, with no
+override. The drop is all or nothing, is RECORDED so the refresh never re-adds
+it (a later restart of a dropped cancelled member does not restore the edge),
+and is written to the audit chain before it commits (an unrecordable drop writes
+nothing). Operator-only: needs write:campaigns, and a run-bound token is refused.
+`),
+	}, resolver.dropCampaignDependencies)
+}
+
+// dropCampaignDependencies is the tool handler.
+func (r *runResolver) dropCampaignDependencies(ctx context.Context, _ *mcp.CallToolRequest, in dropCampaignDependenciesInput) (*mcp.CallToolResult, dropCampaignDependenciesOutput, error) {
+	id, err := uuid.Parse(in.CampaignID)
+	if err != nil {
+		return nil, dropCampaignDependenciesOutput{}, fmt.Errorf("campaign_id %q is not a valid UUID: %w", in.CampaignID, err)
+	}
+	if strings.TrimSpace(in.Item) == "" {
+		return nil, dropCampaignDependenciesOutput{}, errors.New("item is required: name the campaign item whose edges to drop (N, #N or issue:N)")
+	}
+	if len(in.Refs) == 0 || len(in.Refs) > 50 {
+		return nil, dropCampaignDependenciesOutput{}, fmt.Errorf("refs must name between 1 and %d held depends_on refs (got %d)", maxDropCampaignDependencyRefs, len(in.Refs))
+	}
+	res, err := r.api.DropCampaignDependencies(ctx, id, dropCampaignDependenciesRequest{
+		Item:   in.Item,
+		Refs:   in.Refs,
+		Reason: in.Reason,
+	})
+	if err != nil {
+		var ae *apiError
+		if errors.As(err, &ae) {
+			if remedy := dropCampaignDependenciesRemedy(ae); remedy != "" {
+				return nil, dropCampaignDependenciesOutput{}, fmt.Errorf("%s: %s — %s", ae.Code, ae.Message, remedy)
+			}
+		}
+		return nil, dropCampaignDependenciesOutput{}, fmt.Errorf("drop campaign dependencies: %w", err)
+	}
+	dropped := res.Dropped
+	if dropped == nil {
+		dropped = []droppedCampaignDependency{}
+	}
+	remaining := res.RemainingBlockers
+	if remaining == nil {
+		remaining = []string{}
+	}
+	return nil, dropCampaignDependenciesOutput{
+		Campaign:          res.Campaign,
+		Item:              res.Item,
+		Dropped:           dropped,
+		Eligibility:       res.Eligibility,
+		RemainingBlockers: remaining,
+		NextStep:          dropCampaignDependenciesNextStep(res.Item.IssueRef, res.Eligibility, remaining),
+	}, nil
+}
+
+// dropCampaignDependenciesNextStep names the operator's move after a drop.
+func dropCampaignDependenciesNextStep(issueRef, eligibility string, remaining []string) string {
+	switch eligibility {
+	case "eligible":
+		return fmt.Sprintf("%s is eligible: start it with fishhawk_start_campaign_item_run, or on a deployment running the campaign driver the driver starts it on its next tick when the campaign is under its max_parallel cap", issueRef)
+	case "human_led":
+		return fmt.Sprintf("%s is released but human-led: drive it by hand with fishhawk_start_campaign_item_run", issueRef)
+	case "blocked":
+		return fmt.Sprintf("%s is still blocked by %s; drop another held edge with this tool, or wait for those items to succeed", issueRef, strings.Join(remaining, ", "))
+	}
+	return fmt.Sprintf("%s is %s; read fishhawk_get_campaign_status for what it waits on", issueRef, eligibility)
+}
+
+// dropCampaignDependenciesRemedy names the operator move for every code the
+// drop verb's error map (server/campaign_drop_dependencies.go mapDropError)
+// and refusal ladder answer, reading the structured details where they carry
+// the specifics. The operator's free-text reason is never echoed into a remedy.
+func dropCampaignDependenciesRemedy(ae *apiError) string {
+	switch ae.Code {
+	case "campaign_audit_unavailable":
+		return "the audit chain could not record the drop, so nothing was dropped; retry shortly"
+	case "campaign_item_started":
+		return fmt.Sprintf("the item has started (state %s, linked run %t); a started item's dependencies are no longer its gate and cannot be dropped",
+			detailOr(ae.Details, "state"), detailBool(ae.Details, "linked"))
+	case "campaign_dependency_not_held":
+		return fmt.Sprintf("only a held edge can be dropped: %s is not in the item's depends_on (%s); read fishhawk_get_campaign_status, which lists the held edges. An edge the status read holds pending a record cannot be dropped until a refresh records it",
+			detailStrings(ae.Details, "refs", ", "), detailStrings(ae.Details, "depends_on", ", "))
+	case "campaign_dependency_drop_unsafe":
+		return fmt.Sprintf("these targets are live campaign members: %s. There is no override: wait for each to succeed, or cancel it first and drop the edge as cancelled_member",
+			formatUnsafeDropTargets(ae.Details["targets"]))
+	case "campaign_not_found":
+		return "pass the id fishhawk_start_campaign returned"
+	case "campaign_item_not_found":
+		return "the campaign has no such item; read fishhawk_get_campaign_status for its members and pass one as item"
+	case "campaign_terminal":
+		return "the campaign is terminal (cancelled/succeeded/failed); its items are no longer dispatched, so there is nothing to release"
+	case "campaign_item_ref_invalid":
+		return "pass item and every ref as N, #N or issue:N"
+	case "validation_failed":
+		return "name item, and 1..50 distinct refs, with a reason of at most 1000 bytes; nothing was dropped"
+	case "run_token_forbidden":
+		return "a run-bound agent token cannot drop campaign dependencies; releasing a held edge is an operator action — call it with an operator token holding write:campaigns"
+	case "internal_error":
+		return "an unexpected server error; read fishhawk_get_campaign_status, and if the item still holds the ref, retry"
+	}
+	return ""
+}
+
+// detailOr reads a string detail, rendering a missing one as "?".
+func detailOr(details map[string]any, key string) string {
+	if v := detailString(details, key); v != "" {
+		return v
+	}
+	return "?"
+}
+
+// formatUnsafeDropTargets renders the unsafe-drop targets detail ([{ref,
+// state}], decoded as []any) as "issue:5 (pending), ..."; a missing or
+// malformed value renders as "?".
+func formatUnsafeDropTargets(raw any) string {
+	targets, ok := raw.([]any)
+	if !ok || len(targets) == 0 {
+		return "?"
+	}
+	parts := make([]string, 0, len(targets))
+	for _, t := range targets {
+		m, ok := t.(map[string]any)
+		if !ok {
+			parts = append(parts, "?")
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s (%s)", detailOr(m, "ref"), detailOr(m, "state")))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // detailStrings renders a []string-shaped detail (decoded as []any) for an

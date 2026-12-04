@@ -978,7 +978,7 @@ Pinned by `TestApprovePlan_Description_StatesGateRules`, `TestApprovePlanInput_F
 
 **Checks.** Over the run's own rows in sequence order: sequence monotonicity (`sequence_not_monotonic`), entry hash (`hash_mismatch`), genesis (`first_entry_has_prev_hash`: the first row carries no `prev_hash`, the standalone verifier's rule, which catches a read truncated at the head) and chain link (`chain_broken`).
 
-**Refusal.** The server refuses `chain=true` to a run-bound (`mcp:run:`) subject with `403 run_token_forbidden` (E83.60 / #4118). `completeReadRefused` turns that into a tool error containing `audit chain was NOT verified`, never a `verified:false` result: it is an authorization refusal, not an integrity failure. The remedy is an operator-token verify, or `fishhawk export --run <id>` plus the standalone `fishhawk-verify`. Every other list error keeps the `list run audit: …` wrap.
+**Refusal.** The server refuses `chain=true` to a run-bound (`mcp:run:`) subject with `403 run_token_forbidden` (E83.60 / #4118). `completeReadRefused` turns that into a tool error containing `audit chain was NOT verified`, never a `verified:false` result: it is an authorization refusal, not an integrity failure. The remedy is an operator-token verify. `fishhawk export --run <id>` needs a human token or session (the export refuses agent identities with `403 audit_export_requires_human`, #6009); a human checks that bundle with the standalone `fishhawk-verify`. Every other list error keeps the `list run audit: …` wrap.
 
 Tests: `verify_run_test.go` (fake backend: the chain param, truncated head, tampered payload, sequence order, descendant exclusion, unparseable `run_id`, and the omitted param on an ordinary read) and `verify_run_seam_test.go`, which runs the REAL `server.Handler` and the REAL `apiClient` against an in-memory chain repo (shadow rows straddling the 200-row page boundary with a positive control that the ordinary feed withholds them, descendant not spliced, stored-row tamper, run-bound refusal) and against real Postgres (`TestVerifyRun_CrossLayer_Postgres_CompleteChainAndDescendant`, the recursive-CTE `ChainsByParent` SQL; skips without Docker).
 
@@ -4352,7 +4352,8 @@ per-tool contract). Internals not covered there:
   `campaign_dependency_cycle` renders `details.cycle`, `campaign_item_duplicate` names the member(s). The new
   input/output/result types are UNEXPORTED so the exported-surface baseline is unchanged.
   `fishhawk_get_campaign_status` passes the status read's `dependency_refresh` block through (the monotone refresh:
-  tracker edges only ever ADDED for unstarted items; contract in `backend/internal/campaign/README.md`).
+  tracker edges only ever ADDED for unstarted items, except an edge an operator dropped with
+  `fishhawk_drop_campaign_dependencies`, which is never re-added; contract in `backend/internal/campaign/README.md`).
 - **`fishhawk_campaign_hotfix` (E83.100 / [#4234](https://github.com/kuhlman-labs/fishhawk/issues/4234)).**
   `campaign_id`, `issue` (ONE ref), optional `workflow` (default `hotfix_change`), `reason` (at most 1000 bytes,
   REQUIRED for any other workflow) and `hold_dispatch`. Thin wrapper over `POST /v0/campaigns/{id}/hotfix`
@@ -4398,6 +4399,35 @@ per-tool contract). Internals not covered there:
     so the exported-surface baseline is unchanged.
   - Pinned by `TestCampaignHotfixTool_*` and `TestGetCampaignStatusTool_PassesDispatchHoldAndExpeditedTags`
     (`campaign_test.go`), and the tool-count bump 80 -> 81 (`tools_test.go`).
+- **`fishhawk_drop_campaign_dependencies` (E86.95 / [#4512](https://github.com/kuhlman-labs/fishhawk/issues/4512)).**
+  `campaign_id`, `item` (ONE ref), `refs` (1..50 held `depends_on` refs) and optional `reason` (at most 1000 bytes).
+  Thin wrapper over `POST /v0/campaigns/{id}/drop-dependencies` (`DropCampaignDependencies` in `client.go`; route
+  contract: `backend/internal/server/docs/endpoints.md` § "Campaign edge-drop verb"; release semantics:
+  `backend/internal/campaign/README.md` § "Releasing a held edge"). WHEN: a not-yet-started item is held blocked by an
+  edge that will never clear on its own — an external blocker the operator will not wait for, or a cancelled or failed
+  member. The monotone dependency refresh never removes an edge, so this verb is the only release. Each ref must
+  already be held and target a non-member (`external`) or a cancelled or failed member (`cancelled_member`); an edge
+  onto any other member is refused with no override. The drop is all or nothing, RECORDED so the refresh never re-adds
+  it (restarting a dropped cancelled member does not restore the edge), and audited before commit.
+  - **Local validation** (no HTTP hop): a non-UUID `campaign_id`, a blank `item`, and `refs` outside 1..50
+    (`maxDropCampaignDependencyRefs`, mirroring the backend's bound). Ref syntax, duplicates and the reason bound are
+    the backend's alone.
+  - **Body.** Exactly the backend's three keys (`reason` `omitempty`); the backend refuses unknown fields.
+  - **Output.** `{campaign, item, dropped[] {ref, shape, target_state?}, eligibility, remaining_blockers[], next_step}`.
+    `next_step` names `fishhawk_start_campaign_item_run` for an `eligible` item and the remaining blockers for a
+    still-`blocked` one.
+  - **Refusals** (`dropCampaignDependenciesRemedy`), one move per code in the backend error map:
+    `campaign_audit_unavailable`, `campaign_item_started` (renders `details.state` / `linked`),
+    `campaign_dependency_not_held` (renders `details.refs` and `depends_on`), `campaign_dependency_drop_unsafe`
+    (renders each `details.targets` ref and state), `campaign_not_found`, `campaign_item_not_found`,
+    `campaign_terminal`, `campaign_item_ref_invalid`, `validation_failed`, `run_token_forbidden` and `internal_error`.
+    The free-text `reason` is never echoed into a remedy (pinned).
+  - **Auth.** `write:campaigns` (scope table `server/mcpscopes.go`, pinned by
+    `TestMCPToolScopeTable_DropCampaignDependenciesMirrorsHandler`). The backend refuses a run-bound (`mcp:run:*`)
+    token; a delegated operator-agent token is admitted, as on the append verb. The new wire types are UNEXPORTED, so
+    the exported-surface baseline is unchanged.
+  - Pinned by `TestDropCampaignDependenciesTool_*` (`campaign_test.go`) and the tool-count bump 93 -> 94
+    (`tools_test.go`).
 - The campaign-scoped operator procedure lives in the operator role spec's `conventions.campaign`
   (`docs/spec/operator-role.md`), not hard-coded here.
 - **Batch-as-campaign local drive.** The step-by-step operator procedure for driving a multi-issue batch

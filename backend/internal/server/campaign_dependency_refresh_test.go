@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -1155,5 +1156,439 @@ func TestCampaignAppendRefresh_EndToEnd_PG(t *testing.T) {
 	}
 	if n := h.aud.count(categoryCampaignItemsAppended); n != 1 {
 		t.Errorf("appended rows = %d, want 1", n)
+	}
+}
+
+// --- recorded operator drops (#4512) ---
+
+// dropVia drops refs from item through the real handler and requires a 200.
+func dropVia(t *testing.T, s *Server, c *campaign.Campaign, item string, refs ...string) {
+	t.Helper()
+	body, _ := json.Marshal(map[string]any{"item": item, "refs": refs})
+	if w := postDrop(t, s, c.ID.String(), string(body), testOperatorIdentity()); w.Code != http.StatusOK {
+		t.Fatalf("drop %s %v = %d %s, want 200", item, refs, w.Code, w.Body.String())
+	}
+}
+
+// TestRefresh_DroppedEdgeNotReAdded: after a drop, with the tracker still
+// reporting the edge, a status poll makes ZERO AppendCampaignItems calls and
+// writes no refreshed row, and the item stays Eligible. The call count
+// isolates the pre-write filter from the fake's under-lock filter (C1.5).
+func TestRefresh_DroppedEdgeNotReAdded(t *testing.T) {
+	h := newRefreshHarness(t, Config{})
+	c := h.seed(cItem("issue:10", []string{"issue:999"}, campaign.ItemStatePending))
+	h.res.deps[10] = []int{999}
+	dropVia(t, h.s, c, "issue:10", "issue:999")
+	st := mustStatus(t, h.s, c.ID)
+	if !st.DependencyRefresh.Performed {
+		t.Fatalf("the poll did not refresh: %+v", st.DependencyRefresh)
+	}
+	if n := h.rr.appendCount(); n != 0 {
+		t.Errorf("AppendCampaignItems calls = %d, want 0 (the pre-write filter skips a recorded drop)", n)
+	}
+	if n := h.aud.count(categoryCampaignDependenciesRefreshed); n != 0 {
+		t.Errorf("refreshed rows = %d, want 0", n)
+	}
+	if !containsRef(st.Rollup.Eligible, "issue:10") || containsRef(h.itemDeps(c.ID, "issue:10"), "issue:999") {
+		t.Errorf("issue:10 eligible=%v depends_on=%v, want released", st.Rollup.Eligible, h.itemDeps(c.ID, "issue:10"))
+	}
+	if len(st.DependencyRefresh.Added) != 0 {
+		t.Errorf("dependency_refresh.added = %+v, want empty", st.DependencyRefresh.Added)
+	}
+}
+
+// TestStart_DroppedEdgeNotReAdded: the start trigger's strict refresh skips a
+// recorded drop too and the start proceeds with no write.
+func TestStart_DroppedEdgeNotReAdded(t *testing.T) {
+	s, rr, rrepo, aud, res := newRefreshStartServer(t)
+	c := rr.seedCampaignWithItems("kuhlman-labs/fishhawk", "", []*campaign.Item{cItem("issue:10", []string{"issue:999"}, campaign.ItemStatePending)})
+	res.deps[10] = []int{999}
+	dropVia(t, s, c, "issue:10", "issue:999")
+	if w := postStartItemRun(t, s, c.ID, startP); w.Code != http.StatusCreated {
+		t.Fatalf("start = %d %s, want 201", w.Code, w.Body.String())
+	}
+	if rr.appendCount() != 0 || aud.count(categoryCampaignDependenciesRefreshed) != 0 || runCount(rrepo) != 1 {
+		t.Errorf("append %d refreshed %d runs %d, want 0/0/1", rr.appendCount(), aud.count(categoryCampaignDependenciesRefreshed), runCount(rrepo))
+	}
+}
+
+// TestRefresh_DropRacingRefreshNotReAdded: the refresh reads the (empty)
+// dropped set, then, inside AppendCampaignItems, a concurrent refresh commits
+// X onto the LIVE item A and the operator drops it. Only the under-lock filter
+// stands between X and a re-add, and the response is re-described from what
+// was written, so X is never reported added (C1.7).
+func TestRefresh_DropRacingRefreshNotReAdded(t *testing.T) {
+	h := newRefreshHarness(t, Config{})
+	h.rr.snapshot = true
+	c := h.seed(cItem("issue:10", nil, campaign.ItemStatePending))
+	a := h.repo.itemByRef(c.ID, "issue:10")
+	h.res.deps[10] = []int{999}
+	h.rr.beforeAppend = func() {
+		h.repo.mu.Lock()
+		a.DependsOn = []string{"issue:999"}
+		h.repo.mu.Unlock()
+		if _, err := h.repo.DropCampaignItemDependencies(context.Background(), campaign.DropCampaignItemDependenciesParams{
+			CampaignID: c.ID, ItemID: a.ID, Refs: []string{"issue:999"}, DroppedAt: time.Now(),
+			Record: func(context.Context, campaign.DropOutcome) error { return nil },
+		}); err != nil {
+			t.Errorf("racing drop: %v", err)
+		}
+	}
+	st := mustStatus(t, h.s, c.ID)
+	if got := h.itemDeps(c.ID, "issue:10"); containsRef(got, "issue:999") {
+		t.Errorf("depends_on = %v, want issue:999 not re-added", got)
+	}
+	if len(st.DependencyRefresh.Added) != 0 {
+		t.Errorf("dependency_refresh.added = %+v, want empty (nothing was written)", st.DependencyRefresh.Added)
+	}
+	if n := h.aud.count(categoryCampaignDependenciesRefreshed); n != 0 {
+		t.Errorf("refreshed rows = %d, want 0", n)
+	}
+	if n := h.rr.appendCount(); n != 1 {
+		t.Errorf("AppendCampaignItems calls = %d, want exactly 1 (the pre-filter did not see the drop)", n)
+	}
+	if !containsRef(st.Rollup.Eligible, "issue:10") {
+		t.Errorf("rollup eligible = %v, want issue:10", st.Rollup.Eligible)
+	}
+}
+
+// TestRefresh_NonDroppedEdgeStillAddedBesideDropped: a recorded drop skips
+// only its own edge; a new edge beside it is still added and recorded.
+func TestRefresh_NonDroppedEdgeStillAddedBesideDropped(t *testing.T) {
+	h := newRefreshHarness(t, Config{})
+	c := h.seed(cItem("issue:10", []string{"issue:999"}, campaign.ItemStatePending), cItem("issue:11", nil, campaign.ItemStatePending))
+	dropVia(t, h.s, c, "issue:10", "issue:999")
+	h.res.deps[10] = []int{999, 11}
+	st := mustStatus(t, h.s, c.ID)
+	got := h.itemDeps(c.ID, "issue:10")
+	if !containsRef(got, "issue:11") || containsRef(got, "issue:999") {
+		t.Errorf("depends_on = %v, want issue:11 added and issue:999 not", got)
+	}
+	if len(h.rr.appendCalls) != 1 || !reflect.DeepEqual(h.rr.appendCalls[0].AddDependencies[h.repo.itemByRef(c.ID, "issue:10").ID], []string{"issue:11"}) {
+		t.Errorf("append calls = %+v, want one adding only issue:11", h.rr.appendCalls)
+	}
+	if a := st.DependencyRefresh.Added; len(a) != 1 || !reflect.DeepEqual(a[0].Refs, []string{"issue:11"}) {
+		t.Errorf("dependency_refresh.added = %+v, want only issue:11", a)
+	}
+}
+
+// TestRefresh_DroppedEdgeClosingCycleReportsNoCycle (approval condition C3):
+// the hold, cycle_members and the refreshed audit payload derive from the
+// FILTERED additions. issue:11 -> issue:10 is a recorded drop that would close
+// a cycle with the persisted issue:10 -> issue:11; a second, kept edge forces
+// the write, so the derivation is exercised.
+func TestRefresh_DroppedEdgeClosingCycleReportsNoCycle(t *testing.T) {
+	h := newRefreshHarness(t, Config{})
+	c := h.seed(
+		cItem("issue:10", []string{"issue:11"}, campaign.ItemStatePending),
+		cItem("issue:11", nil, campaign.ItemStatePending),
+		cItem("issue:12", nil, campaign.ItemStateSucceeded),
+	)
+	b := h.repo.itemByRef(c.ID, "issue:11")
+	h.repo.mu.Lock()
+	h.repo.droppedDeps = map[uuid.UUID][]string{b.ID: {"issue:10"}} // seeded by construction
+	h.repo.mu.Unlock()
+	h.res.deps[10] = []int{11}
+	h.res.deps[11] = []int{10, 12}
+	st := mustStatus(t, h.s, c.ID)
+	if cm := st.DependencyRefresh.CycleMembers; len(cm) != 0 {
+		t.Errorf("cycle_members = %v, want none (the cycle is closed only by a dropped edge)", cm)
+	}
+	rows := h.auditPayloads(categoryCampaignDependenciesRefreshed)
+	if len(rows) != 1 {
+		t.Fatalf("refreshed rows = %d, want 1", len(rows))
+	}
+	if cm, _ := rows[0]["cycle_members"].([]any); len(cm) != 0 {
+		t.Errorf("audit cycle_members = %v, want none", cm)
+	}
+	if strings.Contains(mustJSON(t, rows[0]["added"]), "issue:10\"") {
+		t.Errorf("audit added = %v names the dropped edge", rows[0]["added"])
+	}
+	if got := h.itemDeps(c.ID, "issue:11"); !reflect.DeepEqual(got, []string{"issue:12"}) {
+		t.Errorf("issue:11 depends_on = %v, want [issue:12]", got)
+	}
+}
+
+// TestRefresh_RacingDropOfCycleEdgeReportsNoCycle (approval condition C3,
+// racing arm): the refresh reads the (empty) dropped set and observes
+// issue:11 -> issue:10, which closes a cycle with the persisted issue:10 ->
+// issue:11 (issue:10 is cancelled, so the edge onto it is droppable). Inside
+// AppendCampaignItems, before the adapter's lock, the operator's drop of that
+// edge commits, so only the under-lock filter skips it; the kept issue:11 ->
+// issue:12 forces the write. Neither the response's cycle_members nor the
+// campaign_dependencies_refreshed payload may name the cycle: both derive from
+// what was applied, not from the pre-write additions.
+func TestRefresh_RacingDropOfCycleEdgeReportsNoCycle(t *testing.T) {
+	h := newRefreshHarness(t, Config{})
+	h.rr.snapshot = true
+	c := h.seed(
+		cItem("issue:10", []string{"issue:11"}, campaign.ItemStateCancelled),
+		cItem("issue:11", nil, campaign.ItemStatePending),
+		cItem("issue:12", nil, campaign.ItemStateSucceeded),
+	)
+	b := h.repo.itemByRef(c.ID, "issue:11")
+	h.res.deps[11] = []int{10, 12}
+	h.rr.beforeAppend = func() {
+		h.repo.mu.Lock()
+		h.repo.droppedDeps = map[uuid.UUID][]string{b.ID: {"issue:10"}} // the racing drop, by construction
+		h.repo.mu.Unlock()
+	}
+	st := mustStatus(t, h.s, c.ID)
+	if n := h.rr.appendCount(); n != 1 {
+		t.Fatalf("AppendCampaignItems calls = %d, want exactly 1 (the pre-filter did not see the drop)", n)
+	}
+	if got := h.itemDeps(c.ID, "issue:11"); !reflect.DeepEqual(got, []string{"issue:12"}) {
+		t.Errorf("issue:11 depends_on = %v, want [issue:12] (the under-lock filter skips the dropped edge)", got)
+	}
+	if cm := st.DependencyRefresh.CycleMembers; len(cm) != 0 {
+		t.Errorf("cycle_members = %v, want none (the cycle was closed only by the edge dropped under the lock)", cm)
+	}
+	rows := h.auditPayloads(categoryCampaignDependenciesRefreshed)
+	if len(rows) != 1 {
+		t.Fatalf("refreshed rows = %d, want 1", len(rows))
+	}
+	if cm, _ := rows[0]["cycle_members"].([]any); len(cm) != 0 {
+		t.Errorf("audit cycle_members = %v, want none", cm)
+	}
+	if strings.Contains(mustJSON(t, rows[0]["added"]), "issue:10\"") {
+		t.Errorf("audit added = %v names the dropped edge", rows[0]["added"])
+	}
+}
+
+// TestRefresh_RestartAfterDropDoesNotRestoreEdge (approval condition C2):
+// drop A -> T with T cancelled, restart T, refresh with the tracker still
+// reporting A -> T: the recorded drop is permanent, so A stays released.
+func TestRefresh_RestartAfterDropDoesNotRestoreEdge(t *testing.T) {
+	h := newRefreshHarness(t, Config{})
+	c := h.seed(cItem("issue:10", []string{"issue:11"}, campaign.ItemStatePending), cItem("issue:11", nil, campaign.ItemStateCancelled))
+	h.res.deps[10] = []int{11}
+	dropVia(t, h.s, c, "issue:10", "issue:11")
+	if _, err := h.repo.RestartCampaignItem(context.Background(), h.repo.itemByRef(c.ID, "issue:11").ID); err != nil {
+		t.Fatalf("restart: %v", err)
+	}
+	st := mustStatus(t, h.s, c.ID)
+	if containsRef(h.itemDeps(c.ID, "issue:10"), "issue:11") || h.rr.appendCount() != 0 {
+		t.Errorf("depends_on = %v appends %d, want the edge not restored", h.itemDeps(c.ID, "issue:10"), h.rr.appendCount())
+	}
+	if !containsRef(st.Rollup.Eligible, "issue:10") {
+		t.Errorf("rollup eligible = %v, want issue:10 released", st.Rollup.Eligible)
+	}
+}
+
+// TestRefresh_DroppedReadErrorWritesNothing: a new tracker edge is observed
+// but the recorded drops cannot be read. Nothing is written, the status read
+// HOLDS the edge with a warning, and the start fails closed with nothing
+// started.
+func TestRefresh_DroppedReadErrorWritesNothing(t *testing.T) {
+	s, rr, rrepo, aud, res := newRefreshStartServer(t)
+	c := rr.seedCampaignWithItems("kuhlman-labs/fishhawk", "", []*campaign.Item{cItem("issue:10", nil, campaign.ItemStatePending)})
+	res.deps[10] = []int{999}
+	rr.listDroppedErr = errors.New("dropped read failed")
+	code, st := getRefreshStatus(t, s, c.ID, refreshWriteIdentity(testOperatorAccountID))
+	if code != http.StatusOK {
+		t.Fatalf("status = %d", code)
+	}
+	if rr.appendCount() != 0 || aud.count(categoryCampaignDependenciesRefreshed) != 0 || len(rr.itemByRef(c.ID, "issue:10").DependsOn) != 0 {
+		t.Errorf("append %d refreshed %d depends_on %v, want nothing written", rr.appendCount(), aud.count(categoryCampaignDependenciesRefreshed), rr.itemByRef(c.ID, "issue:10").DependsOn)
+	}
+	if containsRef(st.Rollup.Eligible, "issue:10") {
+		t.Errorf("rollup eligible = %v, want issue:10 held", st.Rollup.Eligible)
+	}
+	if st.DependencyRefresh == nil || st.DependencyRefresh.Committed || !strings.Contains(strings.Join(st.DependencyRefresh.Warnings, " | "), "drops could not be read") {
+		t.Errorf("dependency_refresh = %+v, want uncommitted with a dropped-read warning", st.DependencyRefresh)
+	}
+	w := postStartItemRun(t, s, c.ID, startP)
+	if w.Code != http.StatusServiceUnavailable || decodeCampaignError(t, w) != "campaign_dependency_audit_failed" {
+		t.Fatalf("start = %d %s, want 503 campaign_dependency_audit_failed", w.Code, w.Body.String())
+	}
+	if runCount(rrepo) != 0 || rr.appendCount() != 0 {
+		t.Errorf("runs %d appends %d, want 0/0", runCount(rrepo), rr.appendCount())
+	}
+}
+
+// TestRefresh_NoNewEdgeMakesNoDroppedRead: with nothing new observed, the
+// status poll makes ZERO dropped-set reads, even under a read fault, and warns
+// nothing.
+func TestRefresh_NoNewEdgeMakesNoDroppedRead(t *testing.T) {
+	h := newRefreshHarness(t, Config{})
+	c := h.seed(cItem("issue:10", nil, campaign.ItemStatePending))
+	h.repo.listDroppedErr = errors.New("dropped read failed")
+	st := mustStatus(t, h.s, c.ID)
+	if !st.DependencyRefresh.Performed || len(st.DependencyRefresh.Warnings) != 0 {
+		t.Errorf("dependency_refresh = %+v, want performed with no warning", st.DependencyRefresh)
+	}
+	if h.repo.listDroppedCalls != 0 || h.rr.appendCount() != 0 {
+		t.Errorf("dropped reads %d appends %d, want 0/0", h.repo.listDroppedCalls, h.rr.appendCount())
+	}
+}
+
+// TestStart_NoNewEdgeStartsUnderDroppedReadFault: the same fault on the start
+// trigger with nothing new observed still starts the item.
+func TestStart_NoNewEdgeStartsUnderDroppedReadFault(t *testing.T) {
+	s, rr, rrepo, _, _ := newRefreshStartServer(t)
+	c := rr.seedCampaignWithItems("kuhlman-labs/fishhawk", "", []*campaign.Item{cItem("issue:10", nil, campaign.ItemStatePending)})
+	rr.listDroppedErr = errors.New("dropped read failed")
+	if w := postStartItemRun(t, s, c.ID, startP); w.Code != http.StatusCreated {
+		t.Fatalf("start = %d %s, want 201", w.Code, w.Body.String())
+	}
+	if runCount(rrepo) != 1 || rr.listDroppedCalls != 0 {
+		t.Errorf("runs %d dropped reads %d, want 1/0", runCount(rrepo), rr.listDroppedCalls)
+	}
+}
+
+// cachedHoldDroppedFixture drives the cached-hold sequence on a controlled
+// clock: t0 a status poll caches the unrecorded hold {issue:10: [issue:999]};
+// t0+1s a start persists issue:999 (the start bypasses the gate, so the slot
+// still caches it) and is refused; t0+2s the operator drops it. The caller
+// then replays the cached hold, inside the 30 s interval or (with the
+// returned resolver failing the tracker read) past it.
+func cachedHoldDroppedFixture(t *testing.T) (*Server, *refreshRepo, *campaign.Campaign, *testClock, *appendResolver) {
+	t.Helper()
+	s, rr, _, aud, res := newRefreshStartServer(t)
+	clk := &testClock{t: time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC)}
+	s.nowFunc = clk.now
+	c := rr.seedCampaignWithItems("kuhlman-labs/fishhawk", "", []*campaign.Item{cItem("issue:10", nil, campaign.ItemStatePending)})
+	res.deps[10] = []int{999}
+	aud.fail = categoryCampaignDependenciesRefreshed
+	_, st := getRefreshStatus(t, s, c.ID, refreshWriteIdentity(testOperatorAccountID))
+	if st.DependencyRefresh == nil || st.DependencyRefresh.Committed || containsRef(st.Rollup.Eligible, "issue:10") {
+		t.Fatalf("t0: dependency_refresh %+v rollup %v, want an uncommitted hold", st.DependencyRefresh, st.Rollup.Eligible)
+	}
+	aud.fail = ""
+	clk.advance(time.Second)
+	if w := postStartItemRun(t, s, c.ID, startP); w.Code != http.StatusConflict || decodeCampaignError(t, w) != "item_not_eligible" {
+		t.Fatalf("t0+1s start = %d %s, want 409 item_not_eligible", w.Code, w.Body.String())
+	}
+	if n := aud.count(categoryCampaignDependenciesRefreshed); n != 1 {
+		t.Fatalf("t0+1s refreshed rows = %d, want 1 (the start persisted issue:999)", n)
+	}
+	clk.advance(time.Second)
+	w := postDrop(t, s, c.ID.String(), dropExternal999, testOperatorIdentity())
+	if w.Code != http.StatusOK || decodeDrop(t, w).Eligibility != "eligible" {
+		t.Fatalf("t0+2s drop = %d %s, want 200 eligible", w.Code, w.Body.String())
+	}
+	clk.advance(time.Second)
+	return s, rr, c, clk, res
+}
+
+// TestStatus_CachedHoldDoesNotReblockDroppedEdge: a status read inside the
+// interval replays the cached hold {issue:10: [issue:999]}; it is filtered
+// through the recorded drop, so issue:10 reads Eligible and issue:999 is not
+// in dependency_refresh.added (C1.6). Two concurrent replays run under -race
+// to prove the filter never mutates the slot's shared hold (condition C4).
+func TestStatus_CachedHoldDoesNotReblockDroppedEdge(t *testing.T) {
+	s, _, c, _, _ := cachedHoldDroppedFixture(t)
+	assertReleased := func(phase string, code int, body []byte) {
+		t.Helper()
+		var st refreshStatusBody
+		if code != http.StatusOK {
+			t.Fatalf("%s: status = %d", phase, code)
+		}
+		if err := json.Unmarshal(body, &st); err != nil {
+			t.Fatalf("%s: decode: %v", phase, err)
+		}
+		if st.DependencyRefresh == nil || st.DependencyRefresh.SkippedReason != refreshSkippedMinInterval {
+			t.Fatalf("%s: dependency_refresh = %+v, want the min_interval replay", phase, st.DependencyRefresh)
+		}
+		if !containsRef(st.Rollup.Eligible, "issue:10") {
+			t.Errorf("%s: rollup eligible = %v, want issue:10 (the cached hold re-blocked a dropped edge)", phase, st.Rollup.Eligible)
+		}
+		for _, a := range st.DependencyRefresh.Added {
+			if containsRef(a.Refs, "issue:999") {
+				t.Errorf("%s: dependency_refresh.added = %+v names the dropped edge", phase, st.DependencyRefresh.Added)
+			}
+		}
+	}
+	replay := func() (int, []byte) {
+		req := httptest.NewRequest(http.MethodGet, "/v0/campaigns/"+c.ID.String()+"/status", nil)
+		req.SetPathValue("campaign_id", c.ID.String())
+		w := httptest.NewRecorder()
+		s.handleGetCampaignStatus(w, withIdentity(req, refreshWriteIdentity(testOperatorAccountID)))
+		return w.Code, w.Body.Bytes()
+	}
+	code, body := replay()
+	assertReleased("replay", code, body)
+
+	type result struct {
+		code int
+		body []byte
+	}
+	results := make(chan result, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			code, body := replay()
+			results <- result{code, body}
+		}()
+	}
+	wg.Wait()
+	close(results)
+	for r := range results {
+		assertReleased("concurrent replay", r.code, r.body)
+	}
+	// The slot's own hold was never filtered in place: it still names the edge.
+	held := s.campaignRefreshGate.slots[c.ID].held
+	if held == nil || !containsRef(held.observed[firstID(held.observed)], "issue:999") {
+		t.Errorf("slot hold = %+v, want the cached observation untouched (no aliasing)", held)
+	}
+}
+
+func firstID(m map[uuid.UUID][]string) uuid.UUID {
+	for id := range m {
+		return id
+	}
+	return uuid.Nil
+}
+
+// TestStatus_CachedHoldDroppedReadErrorKeepsHold: the same replay while the
+// recorded drops cannot be read keeps the hold and warns (fails toward
+// blocked).
+func TestStatus_CachedHoldDroppedReadErrorKeepsHold(t *testing.T) {
+	s, rr, c, _, _ := cachedHoldDroppedFixture(t)
+	rr.mu.Lock()
+	rr.fakeCampaignRepo.mu.Lock()
+	rr.listDroppedErr = errors.New("dropped read failed")
+	rr.fakeCampaignRepo.mu.Unlock()
+	rr.mu.Unlock()
+	code, st := getRefreshStatus(t, s, c.ID, refreshWriteIdentity(testOperatorAccountID))
+	if code != http.StatusOK || st.DependencyRefresh == nil || st.DependencyRefresh.SkippedReason != refreshSkippedMinInterval {
+		t.Fatalf("status = %d %+v, want the min_interval replay", code, st.DependencyRefresh)
+	}
+	if containsRef(st.Rollup.Eligible, "issue:10") {
+		t.Errorf("rollup eligible = %v, want issue:10 held while the drops are unreadable", st.Rollup.Eligible)
+	}
+	if !strings.Contains(strings.Join(st.DependencyRefresh.Warnings, " | "), "drops could not be read") {
+		t.Errorf("warnings = %v, want the dropped-read warning", st.DependencyRefresh.Warnings)
+	}
+}
+
+// TestStatus_DeferredHoldDoesNotReblockDroppedEdge: the DEFERRED status return
+// path. The cached hold {issue:10: [issue:999]} outlives the drop; a poll PAST
+// the 30 s interval acquires the gate, its tracker read fails, so release()
+// keeps the hold and carryInto replays it. Only the deferred
+// excludeDroppedFromHold stops issue:10 re-blocking on the dropped edge.
+func TestStatus_DeferredHoldDoesNotReblockDroppedEdge(t *testing.T) {
+	s, _, c, clk, res := cachedHoldDroppedFixture(t)
+	clk.advance(campaignDependencyRefreshMinInterval)
+	res.mu.Lock()
+	res.err = errors.New("tracker unavailable")
+	res.mu.Unlock()
+	code, st := getRefreshStatus(t, s, c.ID, refreshWriteIdentity(testOperatorAccountID))
+	if code != http.StatusOK || st.DependencyRefresh == nil {
+		t.Fatalf("status = %d %+v", code, st.DependencyRefresh)
+	}
+	d := st.DependencyRefresh
+	if d.SkippedReason != "" || !d.Performed || !strings.Contains(strings.Join(d.Warnings, " | "), "tracker read failed") {
+		t.Fatalf("dependency_refresh = %+v, want a performed refresh whose tracker read failed (the deferred path)", d)
+	}
+	if !containsRef(st.Rollup.Eligible, "issue:10") {
+		t.Errorf("rollup eligible = %v, want issue:10 (the carried hold re-blocked a dropped edge)", st.Rollup.Eligible)
+	}
+	for _, a := range d.Added {
+		if containsRef(a.Refs, "issue:999") {
+			t.Errorf("dependency_refresh.added = %+v names the dropped edge", d.Added)
+		}
 	}
 }
