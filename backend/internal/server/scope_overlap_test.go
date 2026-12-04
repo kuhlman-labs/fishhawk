@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -1411,4 +1412,315 @@ func TestScopeOverlap_ClosedUndecidedOnStageReadFailure(t *testing.T) {
 	f.overlapClassSeedAudit(other.ID, CategoryPRClosedWithoutMerge, 5, now.Add(-time.Hour))
 	f.rr.failStagesRun, f.rr.failStagesCall = other.ID, 2
 	overlapClassEntry(t, f.compute(t, self), other.ID, overlapClassCode, overlapPRStateClosed, "")
+}
+
+// --- Strict clearance scope (E5717.1 / #6036 R1, S2, V11, Y4) ---
+
+// clearanceApprovalCallAudit fails the failCall-th (1-based)
+// approval_submitted read for one run: clearanceResolveScope reads the add
+// channel first (call 1) and the remove channel last (call 2), so each strict
+// loader's failure is isolated from the other's.
+type clearanceApprovalCallAudit struct {
+	*overlapClassAuditFake
+	failRun  uuid.UUID
+	failCall int
+	calls    int
+}
+
+func (a *clearanceApprovalCallAudit) ListForRunByCategory(ctx context.Context, runID uuid.UUID, category string) ([]*audit.Entry, error) {
+	if runID == a.failRun && category == "approval_submitted" {
+		a.calls++
+		if a.calls == a.failCall {
+			return nil, errors.New("injected approval_submitted read failure")
+		}
+	}
+	return a.overlapClassAuditFake.ListForRunByCategory(ctx, runID, category)
+}
+
+// seedClearanceApproval appends an approve entry whose payload carries
+// stageID (raw, so a malformed or absent value can be seeded) and field.
+func (f *overlapFixture) seedClearanceApproval(t *testing.T, runID uuid.UUID, stageID any, field string, paths ...string) {
+	t.Helper()
+	body := map[string]any{"decision": "approve", field: paths}
+	if stageID != nil {
+		body["stage_id"] = stageID
+	}
+	payload, _ := json.Marshal(body)
+	if _, err := f.au.AppendChained(context.Background(), audit.ChainAppendParams{RunID: runID, Category: "approval_submitted", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertClearanceScope(t *testing.T, set map[string]struct{}, ev, wantEv string, wantPaths ...string) {
+	t.Helper()
+	if ev != wantEv {
+		t.Fatalf("evidence = %q, want %q (set %v)", ev, wantEv, set)
+	}
+	if wantEv != "" {
+		if set != nil {
+			t.Fatalf("evidence %q came with a set %v; want nil", ev, set)
+		}
+		return
+	}
+	got := make([]string, 0, len(set))
+	for p := range set {
+		got = append(got, p)
+	}
+	sort.Strings(got)
+	if strings.Join(got, ",") != strings.Join(wantPaths, ",") {
+		t.Fatalf("set = %v, want %v", got, wantPaths)
+	}
+}
+
+func TestClearanceResolveScope_Resolves(t *testing.T) {
+	f := newOverlapFixture(t)
+	r := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go", "gone.go"))
+	ps := f.planStageID(t, r.ID).String()
+	f.seedClearanceApproval(t, r.ID, ps, "add_scope_files", "added.go")
+	f.seedClearanceApproval(t, r.ID, ps, "remove_scope_files", "gone.go")
+	f.seedAmendment(t, r.ID, scopeamendment.StatusApproved, "amended.go")
+	f.seedAmendment(t, r.ID, scopeamendment.StatusPending, "pending.go")
+	set, ev := f.s.clearanceResolveScope(context.Background(), r)
+	assertClearanceScope(t, set, ev, "", "a.go", "added.go", "amended.go")
+}
+
+// The peer's ONLY path matching the subject comes from the approval add
+// channel, and that read fails: unknown (scope_read_failed), never a smaller
+// set.
+func TestClearanceResolveScope_ApprovalAddReadFails_Unknown(t *testing.T) {
+	f := newOverlapFixture(t)
+	peer := f.seedPlannedRun(t, run.StateRunning, overlapPlan("other.go"))
+	f.seedClearanceApproval(t, peer.ID, f.planStageID(t, peer.ID).String(), "add_scope_files", "shared.go")
+	f.s.cfg.AuditRepo = &clearanceApprovalCallAudit{overlapClassAuditFake: f.oa, failRun: peer.ID, failCall: 1}
+	set, ev := f.s.clearanceResolveScope(context.Background(), peer)
+	assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeReadFailed)
+}
+
+func TestClearanceResolveScope_ApprovalRemoveReadFails_Unknown(t *testing.T) {
+	f := newOverlapFixture(t)
+	peer := f.seedPlannedRun(t, run.StateRunning, overlapPlan("shared.go"))
+	f.seedClearanceApproval(t, peer.ID, f.planStageID(t, peer.ID).String(), "remove_scope_files", "shared.go")
+	f.s.cfg.AuditRepo = &clearanceApprovalCallAudit{overlapClassAuditFake: f.oa, failRun: peer.ID, failCall: 2}
+	set, ev := f.s.clearanceResolveScope(context.Background(), peer)
+	assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeReadFailed)
+}
+
+// clearanceDegradedStageRows seeds, per row, a peer whose only shared path a
+// remove entry would drop, with the entry's stage lookup degraded.
+func clearanceDegradedStageRows(t *testing.T) []struct {
+	name string
+	seed func(f *overlapFixture, peer *run.Run)
+} {
+	t.Helper()
+	return []struct {
+		name string
+		seed func(f *overlapFixture, peer *run.Run)
+	}{
+		{"no stage_id", func(f *overlapFixture, peer *run.Run) {
+			f.seedClearanceApproval(t, peer.ID, nil, "remove_scope_files", "shared.go")
+		}},
+		{"unparseable stage_id", func(f *overlapFixture, peer *run.Run) {
+			f.seedClearanceApproval(t, peer.ID, "not-a-uuid", "remove_scope_files", "shared.go")
+		}},
+		{"GetStage error", func(f *overlapFixture, peer *run.Run) {
+			f.seedClearanceApproval(t, peer.ID, uuid.NewString(), "remove_scope_files", "shared.go")
+		}},
+		{"empty stage type", func(f *overlapFixture, peer *run.Run) {
+			st := f.rr.seedStage(peer.ID, 1, run.StageStateSucceeded)
+			f.rr.mu.Lock()
+			st.Type = ""
+			f.rr.mu.Unlock()
+			f.seedClearanceApproval(t, peer.ID, st.ID.String(), "remove_scope_files", "shared.go")
+		}},
+	}
+}
+
+func TestClearanceResolveScope_StageLookupDegraded_Unknown(t *testing.T) {
+	for _, tc := range clearanceDegradedStageRows(t) {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOverlapFixture(t)
+			peer := f.seedPlannedRun(t, run.StateRunning, overlapPlan("shared.go"))
+			tc.seed(f, peer)
+			set, ev := f.s.clearanceResolveScope(context.Background(), peer)
+			assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeUnresolved)
+		})
+	}
+	// nil RunRepo: the plan load would fail first, so drive the strict
+	// remove loader directly to isolate the stage check.
+	t.Run("nil RunRepo", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		peer := f.seedPlannedRun(t, run.StateRunning, overlapPlan("shared.go"))
+		f.seedClearanceApproval(t, peer.ID, f.planStageID(t, peer.ID).String(), "remove_scope_files", "shared.go")
+		f.s.cfg.RunRepo = nil
+		paths, err := f.s.clearanceLoadApprovalRemoveScopeFiles(context.Background(), peer.ID)
+		if !errors.Is(err, errClearanceStageUnverifiable) || paths != nil {
+			t.Fatalf("paths, err = %v, %v; want nil, errClearanceStageUnverifiable", paths, err)
+		}
+		if got := clearanceScopeEvidence(err); got != watchClearanceEvidenceScopeUnresolved {
+			t.Fatalf("evidence = %q, want scope_unresolved", got)
+		}
+	})
+	// Controls: a plan stage folds; a positively resolved non-plan stage is
+	// skipped (the path stays) with no evidence.
+	t.Run("plan stage folds", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		peer := f.seedPlannedRun(t, run.StateRunning, overlapPlan("shared.go", "keep.go"))
+		f.seedClearanceApproval(t, peer.ID, f.planStageID(t, peer.ID).String(), "remove_scope_files", "shared.go")
+		set, ev := f.s.clearanceResolveScope(context.Background(), peer)
+		assertClearanceScope(t, set, ev, "", "keep.go")
+	})
+	t.Run("non-plan stage skipped", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		peer := f.seedPlannedRun(t, run.StateRunning, overlapPlan("shared.go"))
+		st := f.rr.seedStage(peer.ID, 1, run.StageStateSucceeded)
+		f.rr.mu.Lock()
+		st.Type = run.StageTypeImplement
+		f.rr.mu.Unlock()
+		f.seedClearanceApproval(t, peer.ID, st.ID.String(), "remove_scope_files", "shared.go")
+		set, ev := f.s.clearanceResolveScope(context.Background(), peer)
+		assertClearanceScope(t, set, ev, "", "shared.go")
+	})
+}
+
+// The legacy prompt-path loaders still fold on every degraded row.
+func TestApprovalEntryStageIsPlan_LegacyStillFolds(t *testing.T) {
+	for _, tc := range clearanceDegradedStageRows(t) {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOverlapFixture(t)
+			peer := f.seedPlannedRun(t, run.StateRunning, overlapPlan("shared.go"))
+			tc.seed(f, peer)
+			if got := f.s.loadApprovalRemoveScopeFiles(context.Background(), peer.ID); strings.Join(got, ",") != "shared.go" {
+				t.Fatalf("legacy remove = %v, want [shared.go] (folded)", got)
+			}
+		})
+	}
+	t.Run("nil RunRepo", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		f.s.cfg.RunRepo = nil
+		if !f.s.approvalEntryStageIsPlan(context.Background(), &audit.Entry{ID: uuid.New(), Payload: []byte(`{}`)}) {
+			t.Fatal("legacy filter must fold with no run repository")
+		}
+	})
+}
+
+// seedMalformedPlan seeds a plan stage whose standard_v1 plan artifact does
+// not unmarshal.
+func (f *overlapFixture) seedMalformedPlan(t *testing.T, runID uuid.UUID) {
+	t.Helper()
+	st := f.rr.seedStage(runID, 0, run.StageStateAwaitingApproval)
+	sv := "standard_v1"
+	if _, err := f.art.Create(context.Background(), artifact.CreateParams{
+		StageID: st.ID, Kind: artifact.KindPlan, SchemaVersion: &sv,
+		Content: []byte(`{"scope": "not an object"}`), ContentHash: "hash",
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// malformedChildOfParent seeds a valid-plan parent and a ParentRunID child
+// whose own plan artifact is malformed.
+func malformedChildOfParent(t *testing.T, f *overlapFixture) *run.Run {
+	t.Helper()
+	parent := f.seedPlannedRun(t, run.StateSucceeded, overlapPlan("parent.go"))
+	child := f.seedPlannedRun(t, run.StateRunning, nil)
+	f.rr.mu.Lock()
+	child.ParentRunID = &parent.ID
+	f.rr.mu.Unlock()
+	f.seedMalformedPlan(t, child.ID)
+	return child
+}
+
+func TestClearanceResolveScope_MalformedPlanNotParent(t *testing.T) {
+	f := newOverlapFixture(t)
+	child := malformedChildOfParent(t, f)
+	set, ev := f.s.clearanceResolveScope(context.Background(), child)
+	assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeReadFailed)
+
+	t.Run("no plan anywhere is plan_absent", func(t *testing.T) {
+		g := newOverlapFixture(t)
+		parent := g.seedPlannedRun(t, run.StateSucceeded, nil)
+		orphan := g.seedPlannedRun(t, run.StateRunning, nil)
+		g.rr.mu.Lock()
+		orphan.ParentRunID = &parent.ID
+		g.rr.mu.Unlock()
+		set, ev := g.s.clearanceResolveScope(context.Background(), orphan)
+		assertClearanceScope(t, set, ev, watchClearanceEvidencePlanAbsent)
+	})
+	t.Run("valid own plan before a parent", func(t *testing.T) {
+		g := newOverlapFixture(t)
+		parent := g.seedPlannedRun(t, run.StateSucceeded, overlapPlan("parent.go"))
+		retry := g.seedPlannedRun(t, run.StateRunning, nil)
+		g.rr.mu.Lock()
+		retry.ParentRunID = &parent.ID
+		g.rr.mu.Unlock()
+		set, ev := g.s.clearanceResolveScope(context.Background(), retry)
+		assertClearanceScope(t, set, ev, "", "parent.go")
+	})
+}
+
+// The legacy loader still walks past a malformed plan to the parent's.
+func TestTryLoadPlanForRun_LegacyMalformedStillWalks(t *testing.T) {
+	f := newOverlapFixture(t)
+	child := malformedChildOfParent(t, f)
+	p, err := f.s.loadApprovedPlanForRun(context.Background(), child.ID)
+	if err != nil || p == nil || len(p.Scope.Files) != 1 || p.Scope.Files[0].Path != "parent.go" {
+		t.Fatalf("legacy plan, err = %+v, %v; want the parent's plan", p, err)
+	}
+}
+
+func TestClearanceResolveScope_AmendmentListFails(t *testing.T) {
+	f := newOverlapFixture(t)
+	peer := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+	f.sa.failRun = peer.ID
+	set, ev := f.s.clearanceResolveScope(context.Background(), peer)
+	assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeReadFailed)
+}
+
+// Y4: an unwired store is scope_unresolved, never "nothing to fold".
+func TestClearanceResolveScope_UnwiredRepositories(t *testing.T) {
+	cases := []struct {
+		name  string
+		unset func(s *Server)
+	}{
+		{"nil AuditRepo", func(s *Server) { s.cfg.AuditRepo = nil }},
+		{"nil ScopeAmendmentRepo", func(s *Server) { s.cfg.ScopeAmendmentRepo = nil }},
+		{"nil ArtifactRepo", func(s *Server) { s.cfg.ArtifactRepo = nil }},
+		{"nil RunRepo", func(s *Server) { s.cfg.RunRepo = nil }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOverlapFixture(t)
+			peer := f.seedPlannedRun(t, run.StateRunning, overlapPlan("a.go"))
+			tc.unset(f.s)
+			set, ev := f.s.clearanceResolveScope(context.Background(), peer)
+			assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeUnresolved)
+		})
+	}
+}
+
+func TestClearanceResolveScope_UndecodableApprovalPayload(t *testing.T) {
+	f := newOverlapFixture(t)
+	peer := f.seedPlannedRun(t, run.StateRunning, overlapPlan("shared.go"))
+	if _, err := f.au.AppendChained(context.Background(), audit.ChainAppendParams{
+		RunID: peer.ID, Category: "approval_submitted", Payload: []byte(`{"decision": 7}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	set, ev := f.s.clearanceResolveScope(context.Background(), peer)
+	assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeReadFailed)
+}
+
+func TestClearanceResolveScope_ParentWalkDepthCap(t *testing.T) {
+	f := newOverlapFixture(t)
+	cur := f.seedPlannedRun(t, run.StateRunning, nil)
+	start := cur
+	for i := 0; i < retryPlanChainDepth; i++ {
+		next := f.seedPlannedRun(t, run.StateSucceeded, nil)
+		f.rr.mu.Lock()
+		cur.ParentRunID = &next.ID
+		f.rr.mu.Unlock()
+		cur = next
+	}
+	set, ev := f.s.clearanceResolveScope(context.Background(), start)
+	assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeUnresolved)
 }

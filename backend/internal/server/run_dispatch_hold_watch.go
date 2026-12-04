@@ -34,7 +34,9 @@ package server
 //     per anchor, and no claim on an anchor once a lower row is visible).
 //   - commitWatchHoldAct: every watch act commits under the seat's
 //     WithLiveSeat lock (ADR-151 D1), so a retire between authentication and
-//     commit records nothing.
+//     commit records nothing. Its body is commitWatchHoldActWith, whose fn
+//     runs on the live-seat transaction; the verb's watch set passes the
+//     grant-checked clearanceCommitHoldSet core (run_dispatch_hold.go).
 
 import (
 	"context"
@@ -419,11 +421,26 @@ var watchHoldBeforeCommit func(ctx context.Context, seat watchseat.Seat)
 // the guarded append runs on WithLiveSeat's own READ COMMITTED transaction
 // (audit.AppendChainedGuardedTx, the run-row lock then guard then append); on
 // the memory store (nil tx) it goes through the repository's
-// GuardedChainAppender. A guard refusal is returned unwrapped.
+// GuardedChainAppender. A guard refusal is returned unwrapped. It is a thin
+// wrapper over commitWatchHoldActWith (#6036 slice 2): the nil-guard check,
+// then the store checks, then the watchHoldBeforeCommit hook, in that order.
 func (s *Server) commitWatchHoldAct(ctx context.Context, seat watchseat.Seat, p audit.ChainAppendParams, guard audit.AppendGuard) (*audit.Entry, error) {
 	if guard == nil {
 		return nil, audit.ErrNilAppendGuard
 	}
+	return s.commitWatchHoldActWith(ctx, seat, func(ctx context.Context, tx pgx.Tx, _ watchseat.Seat) (*audit.Entry, error) {
+		return s.watchHoldAppendTx(ctx, tx, p, guard)
+	})
+}
+
+// commitWatchHoldActWith runs fn under seat's WithLiveSeat lock and returns
+// the row fn committed. fn receives WithLiveSeat's transaction (nil on the
+// memory store) and the seat as read under the lock. A seat retired before
+// the lock is errWatchHoldSeatRetired with nothing recorded; no seat store or
+// audit repository is errWatchHoldCommitUnavailable. The verb's watch set
+// passes fn = clearanceCommitHoldSet; every other watch act passes
+// watchHoldAppendTx through commitWatchHoldAct.
+func (s *Server) commitWatchHoldActWith(ctx context.Context, seat watchseat.Seat, fn func(ctx context.Context, tx pgx.Tx, live watchseat.Seat) (*audit.Entry, error)) (*audit.Entry, error) {
 	if s.cfg.WatchSeatRepo == nil || s.cfg.AuditRepo == nil {
 		return nil, errWatchHoldCommitUnavailable
 	}
@@ -431,18 +448,10 @@ func (s *Server) commitWatchHoldAct(ctx context.Context, seat watchseat.Seat, p 
 		hook(ctx, seat)
 	}
 	var entry *audit.Entry
-	err := s.cfg.WatchSeatRepo.WithLiveSeat(ctx, seat.AccountID, seat.ID, func(ctx context.Context, tx pgx.Tx, _ watchseat.Seat) error {
-		var aerr error
-		if tx != nil {
-			entry, aerr = audit.AppendChainedGuardedTx(ctx, tx, p, guard)
-			return aerr
-		}
-		ga, ok := s.cfg.AuditRepo.(audit.GuardedChainAppender)
-		if !ok {
-			return errWatchHoldCommitUnavailable
-		}
-		entry, aerr = ga.AppendChainedGuarded(ctx, p, guard)
-		return aerr
+	err := s.cfg.WatchSeatRepo.WithLiveSeat(ctx, seat.AccountID, seat.ID, func(ctx context.Context, tx pgx.Tx, live watchseat.Seat) error {
+		var ferr error
+		entry, ferr = fn(ctx, tx, live)
+		return ferr
 	})
 	if errors.Is(err, watchseat.ErrSeatRetired) {
 		return nil, errWatchHoldSeatRetired
@@ -451,6 +460,21 @@ func (s *Server) commitWatchHoldAct(ctx context.Context, seat watchseat.Seat, p 
 		return nil, err
 	}
 	return entry, nil
+}
+
+// watchHoldAppendTx appends p under guard on the caller's live-seat
+// transaction: audit.AppendChainedGuardedTx on a non-nil tx (Postgres), else
+// the audit repository's GuardedChainAppender (the memory store), else
+// errWatchHoldCommitUnavailable. A guard refusal is returned unwrapped.
+func (s *Server) watchHoldAppendTx(ctx context.Context, tx pgx.Tx, p audit.ChainAppendParams, guard audit.AppendGuard) (*audit.Entry, error) {
+	if tx != nil {
+		return audit.AppendChainedGuardedTx(ctx, tx, p, guard)
+	}
+	ga, ok := s.cfg.AuditRepo.(audit.GuardedChainAppender)
+	if !ok {
+		return nil, errWatchHoldCommitUnavailable
+	}
+	return ga.AppendChainedGuarded(ctx, p, guard)
 }
 
 // watchHoldCommitRefusal maps a commitWatchHoldAct infrastructure error to its

@@ -2269,6 +2269,28 @@ Notes:
     Withheld from run-bound readers: it names other runs.
   All four are interim ADR-106 registrations that take the mandatory
   run-bound flag with #4599. Read them through `GET /v0/runs/{id}/audit`.
+- The watch clearance answer row `watch_clearance_answered` (E5717.1 /
+  #6036; category constant, payload and builder in
+  `server/watch_clearance_audit.go`) is an **INTERNAL,
+  deliberately-not-a-surface** row: no Notifier method, NOT in
+  `activityCategories`, nothing in `issuecomment` renders or posts it. It is
+  the durable record of what the watch clearance answered for one trigger
+  (`plan_submitted` or `scope_amendment_pending`) on the subject run's chain.
+  It lands dark: phase 2 (#6037) is its first writer, after the locked commit
+  returns. PAYLOAD `{run_id, trigger, amendment_id?, outcome, reason?,
+  evidence[], code_overlaps[], docs_only_overlaps[], excluded_targets[],
+  stale_targets[], untenanted_peers, overflow, clearance_id?,
+  hold_sequence?, overlap_key?, seat_generation}`: each overlap is `{run_id,
+  path_count}`, never the shared paths; `evidence` holds only closed tokens;
+  an untenanted peer of a tenanted subject is a count, never an id. `outcome`
+  is `clearance`, `unknown`, `hold_recommended`, `hold_withheld` or
+  `clearance_stale`, or `hold_set` / `hold_released` after a committed act.
+  Withheld from run-bound (`mcp:run:`) readers (it names other runs);
+  readable by the watch seat and operators. An interim ADR-106 registration
+  that takes the mandatory run-bound flag with #4599. The hold the clearance
+  sets is the existing `run_dispatch_hold_set` row (marked `initiated_by:
+  clearance_trigger`), and its operator notices are the existing hold notices
+  (crew messages), so the clearance adds no issue comment.
 - The `until_merged` operator page —
   `run_dispatch_hold_until_merged_unsatisfiable` (#4762) — is a
   **system-actor audit kind on the HELD run's chain that is PINGS-ONLY: no
