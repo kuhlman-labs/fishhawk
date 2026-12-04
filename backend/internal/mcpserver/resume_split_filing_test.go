@@ -61,6 +61,7 @@ func (fb *resumeSplitFilingBackend) calls() []resumeSplitFilingRequest {
 // TestResumeSplitFiling_Resuming202MapsEveryField pins the 202 mapping of every
 // output field and the request shape (POST, the route path, the bearer).
 func TestResumeSplitFiling_Resuming202MapsEveryField(t *testing.T) {
+	t.Parallel()
 	runID := uuid.New()
 	stageID := uuid.New()
 	fb, r := newResumeSplitFilingBackend(t, http.StatusAccepted,
@@ -93,6 +94,7 @@ func TestResumeSplitFiling_Resuming202MapsEveryField(t *testing.T) {
 // TestResumeSplitFiling_Completed200 pins the completed path: no budget, and
 // a message saying nothing was launched.
 func TestResumeSplitFiling_Completed200(t *testing.T) {
+	t.Parallel()
 	runID := uuid.New()
 	_, r := newResumeSplitFilingBackend(t, http.StatusOK,
 		`{"run_id":"`+runID.String()+`","stage_id":"`+uuid.NewString()+`","state":"completed","phase_count":3,"already_filed":3}`)
@@ -113,6 +115,7 @@ func TestResumeSplitFiling_Completed200(t *testing.T) {
 // refusal reaches the operator with its code and message verbatim, plus the
 // remedy hint, rather than being swallowed into a false success.
 func TestResumeSplitFiling_RefusalsPassThroughVerbatim(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		status    int
 		code, msg string
@@ -148,6 +151,7 @@ func TestResumeSplitFiling_RefusalsPassThroughVerbatim(t *testing.T) {
 // TestResumeSplitFiling_BadUUIDRefusedLocally: a malformed run id never
 // reaches the backend.
 func TestResumeSplitFiling_BadUUIDRefusedLocally(t *testing.T) {
+	t.Parallel()
 	fb, r := newResumeSplitFilingBackend(t, http.StatusAccepted, `{}`)
 	_, _, err := r.resumeSplitFiling(context.Background(), nil, ResumeSplitFilingInput{RunID: "not-a-uuid"})
 	if err == nil || !strings.Contains(err.Error(), "not a valid UUID") {
@@ -161,6 +165,7 @@ func TestResumeSplitFiling_BadUUIDRefusedLocally(t *testing.T) {
 // TestResumeSplitFiling_DescriptionCarriesWarnings pins the AA1/AA5 and
 // hand-filed text the operator reads before calling the tool.
 func TestResumeSplitFiling_DescriptionCarriesWarnings(t *testing.T) {
+	t.Parallel()
 	desc := resumeToolDescription(t, "fishhawk_resume_split_filing")
 	for _, s := range []string{
 		resumeSplitFilingHandFiledWarning,

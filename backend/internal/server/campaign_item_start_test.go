@@ -401,6 +401,7 @@ func (f *itemStartPG) assertAbandoned(t *testing.T, runID uuid.UUID, reason stri
 // --- Core tests ---
 
 func TestStartClaimedCampaignItemRun_Success_ClaimsMintsLinksAndConsumesClaim(t *testing.T) {
+	t.Parallel()
 	f := newItemStartServerPG(t, newHookedSpecGitHub(t, gatedSpecYAML))
 	f.gh.arm(nil)
 	var tailCtxErr error
@@ -439,6 +440,7 @@ func TestStartClaimedCampaignItemRun_Success_ClaimsMintsLinksAndConsumesClaim(t 
 }
 
 func TestStartClaimedCampaignItemRun_LiveClaimHeld_409StartInProgress_MintsNothing(t *testing.T) {
+	t.Parallel()
 	f := newItemStartServerPG(t, newHookedSpecGitHub(t, gatedSpecYAML))
 	held, err := f.campaigns.ClaimCampaignItemStart(context.Background(), campaign.ClaimCampaignItemStartParams{
 		ItemID: f.item.ID, Starter: campaign.StarterCampaignDriver, Clock: func() time.Time { return itemStartT0.Add(-time.Minute) },
@@ -470,6 +472,7 @@ func TestStartClaimedCampaignItemRun_LiveClaimHeld_409StartInProgress_MintsNothi
 }
 
 func TestStartClaimedCampaignItemRun_ExpiredClaim_Reclaimed_Starts(t *testing.T) {
+	t.Parallel()
 	f := newItemStartServerPG(t, newHookedSpecGitHub(t, gatedSpecYAML))
 	if _, err := f.campaigns.ClaimCampaignItemStart(context.Background(), campaign.ClaimCampaignItemStartParams{
 		ItemID: f.item.ID, Starter: campaign.StarterCampaignDriver, Clock: func() time.Time { return itemStartT0.Add(-campaign.ItemStartClaimTTL) },
@@ -489,6 +492,7 @@ func TestStartClaimedCampaignItemRun_ExpiredClaim_Reclaimed_Starts(t *testing.T)
 }
 
 func TestStartClaimedCampaignItemRun_LinkedRace_409NamesWinner(t *testing.T) {
+	t.Parallel()
 	f := newItemStartServerPG(t, newHookedSpecGitHub(t, gatedSpecYAML))
 	ref := "issue:100"
 	winner, err := f.runs.CreateRun(context.Background(), run.CreateRunParams{Repo: f.c.Repo, WorkflowID: "feature_change", WorkflowSHA: "w", TriggerSource: run.TriggerGitHubIssue, TriggerRef: &ref})
@@ -520,6 +524,7 @@ func TestStartClaimedCampaignItemRun_LinkedRace_409NamesWinner(t *testing.T) {
 }
 
 func TestStartClaimedCampaignItemRun_PreMintFailure_502AndReleasesClaim(t *testing.T) {
+	t.Parallel()
 	f := newItemStartServerPG(t, newHookedSpecGitHub(t, gatedSpecYAML))
 	f.gh.specStatus.Store(http.StatusInternalServerError)
 	res := f.callCore(t, nil, f.request(itemStartBudgets{}))
@@ -541,6 +546,7 @@ func TestStartClaimedCampaignItemRun_PreMintFailure_502AndReleasesClaim(t *testi
 }
 
 func TestStartClaimedCampaignItemRun_PostMintStageFailure_500IncompleteCancelsRun(t *testing.T) {
+	t.Parallel()
 	f := newItemStartServerPG(t, newHookedSpecGitHub(t, gatedSpecYAML))
 	f.fr.createStageErr = errors.New("stage insert failed")
 	res := f.callCore(t, nil, f.request(itemStartBudgets{}))
@@ -582,6 +588,7 @@ func (f *itemStartPG) reclaimAsDriverDuringMint(t *testing.T) {
 }
 
 func TestStartClaimedCampaignItemRun_ClaimLostAfterMint_CancelsRunAndReports(t *testing.T) {
+	t.Parallel()
 	f := newItemStartServerPG(t, newHookedSpecGitHub(t, gatedSpecYAML))
 	f.reclaimAsDriverDuringMint(t)
 	res := f.callCore(t, nil, f.request(itemStartBudgets{}))
@@ -606,6 +613,7 @@ func TestStartClaimedCampaignItemRun_ClaimLostAfterMint_CancelsRunAndReports(t *
 }
 
 func TestStartClaimedCampaignItemRun_ClaimLostAfterMint_CancelFails_ReportsCancelFailed(t *testing.T) {
+	t.Parallel()
 	f := newItemStartServerPG(t, newHookedSpecGitHub(t, gatedSpecYAML))
 	f.fr.cancelErr = errors.New("cancel transition failed")
 	f.reclaimAsDriverDuringMint(t)
@@ -628,6 +636,7 @@ func TestStartClaimedCampaignItemRun_ClaimLostAfterMint_CancelFails_ReportsCance
 }
 
 func TestStartClaimedCampaignItemRun_LinkFails_AbandonsLinkFailed(t *testing.T) {
+	t.Parallel()
 	f := newItemStartServerPG(t, newHookedSpecGitHub(t, gatedSpecYAML))
 	f.fc.linkErr = errors.New("link write failed")
 	res := f.callCore(t, nil, f.request(itemStartBudgets{}))
@@ -649,6 +658,7 @@ func TestStartClaimedCampaignItemRun_LinkFails_AbandonsLinkFailed(t *testing.T) 
 }
 
 func TestStartClaimedCampaignItemRun_TransitionFails_UnlinksAndAbandons(t *testing.T) {
+	t.Parallel()
 	f := newItemStartServerPG(t, newHookedSpecGitHub(t, gatedSpecYAML))
 	f.fc.transitionErr = errors.New("transition write failed")
 	res := f.callCore(t, nil, f.request(itemStartBudgets{}))
@@ -670,6 +680,7 @@ func TestStartClaimedCampaignItemRun_TransitionFails_UnlinksAndAbandons(t *testi
 }
 
 func TestStartClaimedCampaignItemRun_AbandonAuditFails_StillCancelsAndReports(t *testing.T) {
+	t.Parallel()
 	f := newItemStartServerPG(t, newHookedSpecGitHub(t, gatedSpecYAML))
 	f.fc.linkErr = errors.New("link write failed")
 	f.aud.fail.Store(true)
@@ -688,6 +699,7 @@ func TestStartClaimedCampaignItemRun_AbandonAuditFails_StillCancelsAndReports(t 
 }
 
 func TestStartClaimedCampaignItemRun_ClientDisconnectMidMint_StartCompletes(t *testing.T) {
+	t.Parallel()
 	f := newItemStartServerPG(t, newHookedSpecGitHub(t, gatedSpecYAML))
 	reqCtx, cancelReq := context.WithCancel(context.Background())
 	defer cancelReq()
@@ -720,6 +732,7 @@ func TestStartClaimedCampaignItemRun_ClientDisconnectMidMint_StartCompletes(t *t
 // the expired start context. The cleanup must still release, cancel and
 // record on its own context.
 func TestStartClaimedCampaignItemRun_MintOutlivesBudget_CleanupRunsOnItsOwnContext(t *testing.T) {
+	// Sequential (#5817): needs every pre-mint step to finish inside a 2s itemStartBudgets.Start wall-clock budget.
 	for _, tc := range []struct {
 		name       string
 		cancelErr  error
@@ -763,6 +776,7 @@ func TestStartClaimedCampaignItemRun_MintOutlivesBudget_CleanupRunsOnItsOwnConte
 // from the clock read AFTER the lock is granted, so it still covers the start
 // and cleanup budgets and the start proceeds.
 func TestStartClaimedCampaignItemRun_LockWaitConsumesMostOfTTL_StampsAfterLockAndStarts(t *testing.T) {
+	// Sequential (#5817): waitForItemStartLockWaiter polls the item lock against a 15s time.Now() deadline.
 	f := newItemStartServerPG(t, newHookedSpecGitHub(t, gatedSpecYAML))
 	ctx := context.Background()
 	tx, err := f.pool.Begin(ctx)
@@ -819,6 +833,7 @@ func waitForItemStartLockWaiter(t *testing.T, pool *pgxpool.Pool, done <-chan it
 // than the claim's post-lock stamp), the core releases the claim and refuses
 // start_in_progress without minting.
 func TestStartClaimedCampaignItemRun_ClaimShortOfBudgets_ReleasesAndRefuses(t *testing.T) {
+	t.Parallel()
 	f := newItemStartServerPG(t, newHookedSpecGitHub(t, gatedSpecYAML))
 	var reads atomic.Int32
 	f.s.nowFunc = func() time.Time {
@@ -845,6 +860,7 @@ func TestStartClaimedCampaignItemRun_ClaimShortOfBudgets_ReleasesAndRefuses(t *t
 }
 
 func TestCancelCampaignRun_TransitionsToCancelled(t *testing.T) {
+	t.Parallel()
 	f := newItemStartServerPG(t, newHookedSpecGitHub(t, gatedSpecYAML))
 	ref := "issue:100"
 	r, err := f.runs.CreateRun(context.Background(), run.CreateRunParams{Repo: f.c.Repo, WorkflowID: "feature_change", WorkflowSHA: "w", TriggerSource: run.TriggerGitHubIssue, TriggerRef: &ref})

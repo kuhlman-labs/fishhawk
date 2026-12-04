@@ -70,6 +70,7 @@ func newFileIssueFakeBackend(t *testing.T) (*fileIssueFakeBackend, *httptest.Ser
 }
 
 func TestFileIssue_HappyPath_ThreadsFieldsAndRelations(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFileIssueFakeBackend(t)
 	r := newResolver(srv, nil)
 
@@ -115,6 +116,7 @@ func TestFileIssue_HappyPath_ThreadsFieldsAndRelations(t *testing.T) {
 // verbatim, so the backend can exclude the draft's own source items from its
 // duplicate candidates; an absent source_refs sends no key at all.
 func TestFileIssue_ForwardsSourceRefs(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFileIssueFakeBackend(t)
 	r := newResolver(srv, nil)
 
@@ -146,6 +148,7 @@ func TestFileIssue_ForwardsSourceRefs(t *testing.T) {
 }
 
 func TestFileIssue_RepoAndRunFromEnv(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFileIssueFakeBackend(t)
 	r := newResolver(srv, map[string]string{
 		"GITHUB_REPOSITORY": "kuhlman-labs/fishhawk",
@@ -171,6 +174,7 @@ func TestFileIssue_RepoAndRunFromEnv(t *testing.T) {
 }
 
 func TestFileIssue_MissingType_FailsLocally(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFileIssueFakeBackend(t)
 	r := newResolver(srv, nil)
 
@@ -186,6 +190,7 @@ func TestFileIssue_MissingType_FailsLocally(t *testing.T) {
 }
 
 func TestFileIssue_MissingSummary_FailsLocally(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFileIssueFakeBackend(t)
 	r := newResolver(srv, nil)
 
@@ -201,6 +206,7 @@ func TestFileIssue_MissingSummary_FailsLocally(t *testing.T) {
 }
 
 func TestFileIssue_MissingRepoNoEnv_FailsLocally(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFileIssueFakeBackend(t)
 	r := newResolver(srv, nil)
 
@@ -216,6 +222,7 @@ func TestFileIssue_MissingRepoNoEnv_FailsLocally(t *testing.T) {
 }
 
 func TestFileIssue_BoardingBestEffort_DecodesThroughMirror(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFileIssueFakeBackend(t)
 	fb.resp = &FiledWorkItem{
 		Type:          "feature",
@@ -249,6 +256,7 @@ func TestFileIssue_BoardingBestEffort_DecodesThroughMirror(t *testing.T) {
 }
 
 func TestFileIssue_FilingFailed_SurfacesErrorRef(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFileIssueFakeBackend(t)
 	fb.status = http.StatusBadGateway
 	// Post-#2587 the backend redacts the raw provider cause out of a 5xx body
@@ -274,6 +282,7 @@ func TestFileIssue_FilingFailed_SurfacesErrorRef(t *testing.T) {
 }
 
 func TestFileIssue_ProviderUnimplemented_PropagatesError(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFileIssueFakeBackend(t)
 	fb.status = http.StatusNotImplemented
 	fb.errBody = `{"error":{"code":"provider_unimplemented","message":"work-item provider \"jira\" is not registered"}}`
@@ -299,6 +308,7 @@ func TestFileIssue_ProviderUnimplemented_PropagatesError(t *testing.T) {
 // truncate or reorder namespaces the backend reported — so the expectation is
 // the full list, not a membership check.
 func TestFileIssue_SurfacesLabelCompleteness(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFileIssueFakeBackend(t)
 	fb.resp = &FiledWorkItem{
 		Type:                   "feature",
@@ -333,6 +343,7 @@ func TestFileIssue_SurfacesLabelCompleteness(t *testing.T) {
 // uses — must name the auto-derived {n} in the title_vars description, so a
 // driving agent reads that {n} need not be supplied for a child type (#1958).
 func TestFileIssue_SchemaTitleVarsNamesAutoDerivedN(t *testing.T) {
+	t.Parallel()
 	schema, err := jsonschema.For[FileIssueInput](nil)
 	if err != nil {
 		t.Fatalf("infer FileIssueInput schema: %v", err)
@@ -362,29 +373,8 @@ func TestFileIssue_SchemaTitleVarsNamesAutoDerivedN(t *testing.T) {
 // decode-only mirrors are checked against ONE source of truth rather than a
 // second fixture that could drift (binding approval condition L3).
 func TestFileIssueToolDescribesIntakeAsAdvisory(t *testing.T) {
-	ctx := context.Background()
-	cfg := config{backendURL: "http://localhost:8080", apiToken: "tok"}
-	srv := buildServer(cfg)
-	resolver := &runResolver{api: newAPIClient(cfg), getenv: envFuncFromMap(nil)}
-	registerTools(srv, resolver)
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := srv.Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatalf("server connect: %v", err)
-	}
-	defer serverSession.Close()
-	clientSession, cerr := client.Connect(ctx, clientTransport, nil)
-	if cerr != nil {
-		t.Fatalf("client connect: %v", cerr)
-	}
-	defer clientSession.Close()
-
-	res, lerr := clientSession.ListTools(ctx, nil)
-	if lerr != nil {
-		t.Fatalf("ListTools: %v", lerr)
-	}
+	t.Parallel()
+	res := &mcp.ListToolsResult{Tools: toolRegCacheTools(t)}
 	var desc string
 	for _, tool := range res.Tools {
 		if tool.Name == "fishhawk_file_issue" {
@@ -434,29 +424,8 @@ func TestFileIssueToolDescribesIntakeAsAdvisory(t *testing.T) {
 // not work around the derivation). Substring-level, not full sentences, so a
 // copy-edit does not silently delete the control.
 func TestFileIssueToolDescribesPhaseDerivation(t *testing.T) {
-	ctx := context.Background()
-	cfg := config{backendURL: "http://localhost:8080", apiToken: "tok"}
-	srv := buildServer(cfg)
-	resolver := &runResolver{api: newAPIClient(cfg), getenv: envFuncFromMap(nil)}
-	registerTools(srv, resolver)
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := srv.Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatalf("server connect: %v", err)
-	}
-	defer serverSession.Close()
-	clientSession, cerr := client.Connect(ctx, clientTransport, nil)
-	if cerr != nil {
-		t.Fatalf("client connect: %v", cerr)
-	}
-	defer clientSession.Close()
-
-	res, lerr := clientSession.ListTools(ctx, nil)
-	if lerr != nil {
-		t.Fatalf("ListTools: %v", lerr)
-	}
+	t.Parallel()
+	res := &mcp.ListToolsResult{Tools: toolRegCacheTools(t)}
 	var desc string
 	for _, tool := range res.Tools {
 		if tool.Name == "fishhawk_file_issue" {
@@ -483,6 +452,7 @@ func TestFileIssueToolDescribesPhaseDerivation(t *testing.T) {
 // end-to-end drift check lives in the server package against real bytes; this
 // is the unit-level shape pin that keeps a rename here visible.
 func TestFiledWorkItemDecodesIntakeShape(t *testing.T) {
+	t.Parallel()
 	const payload = `{"type":"chore","title":"t","number":1,"url":"u","provider":"github_projects",
 "intake":{"duplicates":[{"number":7,"url":"x","title":"dup","score":0.7,"confidence":"high","basis":"a b","closed":true}],
 "derives_from":[{"number":5,"title":"src","url":"y","closed":true,"in_window":true},{"number":6,"closed":false,"in_window":false}],
@@ -526,29 +496,8 @@ func TestFiledWorkItemDecodesIntakeShape(t *testing.T) {
 // comment-only or no-op touch of file_issue.go would pass a scope-presence check
 // and fail here.
 func TestFileIssueToolDescribesParentEpicCapRefusal(t *testing.T) {
-	ctx := context.Background()
-	cfg := config{backendURL: "http://localhost:8080", apiToken: "tok"}
-	srv := buildServer(cfg)
-	resolver := &runResolver{api: newAPIClient(cfg), getenv: envFuncFromMap(nil)}
-	registerTools(srv, resolver)
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := srv.Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatalf("server connect: %v", err)
-	}
-	defer serverSession.Close()
-	clientSession, cerr := client.Connect(ctx, clientTransport, nil)
-	if cerr != nil {
-		t.Fatalf("client connect: %v", cerr)
-	}
-	defer clientSession.Close()
-
-	res, lerr := clientSession.ListTools(ctx, nil)
-	if lerr != nil {
-		t.Fatalf("ListTools: %v", lerr)
-	}
+	t.Parallel()
+	res := &mcp.ListToolsResult{Tools: toolRegCacheTools(t)}
 	var desc string
 	for _, tool := range res.Tools {
 		if tool.Name == "fishhawk_file_issue" {
@@ -599,6 +548,7 @@ func reviewFilingAssertRepoAgnostic(t *testing.T, surface, text string) {
 // tier label is not a triage decision). A comment-only or no-op touch of
 // file_issue.go passes a scope check and fails here.
 func TestFileIssueToolDescribesSearchBeforeFiling(t *testing.T) {
+	t.Parallel()
 	desc := fixupGuidanceDescription(t, fixupGuidanceTools(t), "fishhawk_file_issue")
 
 	for _, tc := range []struct{ rule, anchor string }{

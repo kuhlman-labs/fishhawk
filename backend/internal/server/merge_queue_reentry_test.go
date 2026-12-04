@@ -175,6 +175,7 @@ func (w *mqmWorld) requireReentered(r *mcqRun, ej mergequeue.Entry, head string)
 // Happy path: a routed, pushed, eligible candidate re-enters with merge intent
 // at the TAIL, behind every entry already held, under the SYSTEM actor.
 func TestReentry_DelegatedFixupPassedReentersAtTail(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	r, ej := w.rentReady("a", mcvDelegatedV0SpecYAML)
 	b := w.seed("b", "b0", []byte(mcvDelegatedV0SpecYAML))
@@ -203,6 +204,7 @@ func TestReentry_DelegatedFixupPassedReentersAtTail(t *testing.T) {
 // Gate (a): the ejection routed no fix-up. MECHANISM: delete the fixup_routed
 // check and the run re-enters (RED).
 func TestReentry_NotDelegatedNoReentry(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	r := w.seed("a", "h0", []byte(mcvDelegatedV0SpecYAML))
 	w.rentSeed(r, false, 10*time.Minute)
@@ -216,6 +218,7 @@ func TestReentry_NotDelegatedNoReentry(t *testing.T) {
 // Gate (b): the only fixup_pushed row precedes the ejection (an EARLIER
 // fix-up). MECHANISM: delete the sequence comparison and it re-enters (RED).
 func TestReentry_FixupNotPushedNoReentry(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	r := w.seed("a", "h0", []byte(mcvDelegatedV0SpecYAML))
 	w.mqeAppend(r, mergeQueueFixupPushedCategory, map[string]any{"head_sha": "h0"})
@@ -230,6 +233,7 @@ func TestReentry_FixupNotPushedNoReentry(t *testing.T) {
 // Gate (c): ineligible at the new head (a blocking concern). MECHANISM:
 // delete the eligibility call and it re-enters (RED).
 func TestReentry_IneligibleNoReentry(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	r, _ := w.rentReady("a", mcvDelegatedV0SpecYAML)
 	w.raiseConcern(r, "high", "")
@@ -243,6 +247,7 @@ func TestReentry_IneligibleNoReentry(t *testing.T) {
 // not re-entered (the entry variant reads a LIVE approval at the new head);
 // the same fixture with a live approval re-enters.
 func TestReentry_DismissedApprovalNoReentry(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	r, ej := w.rentReady("a", mqeSpecYAML)
 	w.gh.set(func() { w.gh.reviews[r.pr] = mqeDismissed })
@@ -260,6 +265,7 @@ func TestReentry_DismissedApprovalNoReentry(t *testing.T) {
 // Gate (d): undeterminable (a PR read failure) skips, and the candidate is
 // retried — never dropped — on a later due tick.
 func TestReentry_UndeterminableNoReentry(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	r, ej := w.rentReady("a", mcvDelegatedV0SpecYAML)
 	w.mu.Lock()
@@ -281,6 +287,7 @@ func TestReentry_UndeterminableNoReentry(t *testing.T) {
 // Gate (head): a head the fix-up did not move is not re-entered.
 // MECHANISM: delete the moved-head comparison and it re-enters at h0 (RED).
 func TestReentry_HeadNotMovedNoReentry(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	r := w.seed("a", "h0", []byte(mcvDelegatedV0SpecYAML))
 	w.rentSeed(r, true, 10*time.Minute)
@@ -295,6 +302,7 @@ func TestReentry_HeadNotMovedNoReentry(t *testing.T) {
 // stage settles. MECHANISM: delete the live-stage skip and the first sweep
 // re-enters (RED).
 func TestReentry_LiveStageSkipsUntilSettled(t *testing.T) {
+	t.Parallel()
 	for _, live := range []run.StageState{run.StageStateRunning, run.StageStateDispatched} {
 		t.Run(string(live), func(t *testing.T) {
 			w := newMQMWorld(t)
@@ -320,6 +328,7 @@ func TestReentry_LiveStageSkipsUntilSettled(t *testing.T) {
 // counted across ticks, each tick aging the row by its since. MECHANISM:
 // delete the schedule check and every tick evaluates it (11 reads, RED).
 func TestReentry_ApprovalOnlyCandidateRepolledOnSchedule(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	r, ej := w.rentReady("a", mqeSpecYAML)
 	if elig := w.srv.mergeQueueEligibility(context.Background(), w.runRow(r), "h1"); len(elig.Reasons) != 1 || elig.Reasons[0].Code != mergeQueueReasonNotApproved {
@@ -364,6 +373,7 @@ func TestReentry_ApprovalOnlyCandidateRepolledOnSchedule(t *testing.T) {
 // predicate cannot mask the sweep's own run-state check). MECHANISM: delete
 // the arm's check and that fixture re-enters (RED).
 func TestReentry_Gate5PRStateAndTerminalRunNoReentry(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		mut  func(w *mqmWorld, r *mcqRun)
@@ -407,6 +417,7 @@ func TestReentry_Gate5PRStateAndTerminalRunNoReentry(t *testing.T) {
 // "is not owner/name" (RED); deleting the nil-installation guard
 // dereferences nil (panic, RED).
 func TestReentry_ReadPRRefusalsSkipWithoutAForgeRead(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		sql  string
@@ -497,6 +508,7 @@ func (w *mqmWorld) reentryCommitted(r *mcqRun, ej mergequeue.Entry) bool {
 // MECHANISM: removing the sweepMergeQueueReentries call from the loop leaves
 // no re-entry: RED at the scaled deadline.
 func TestRunMergeQueueYieldReprobe_ReentersThroughTheTicker(t *testing.T) {
+	// Sequential (#5817): asserts a re-entry commits inside a timescale.D(10s) wall-clock deadline.
 	w := newMQMWorld(t)
 	r, ej := w.rentReady("a", mcvDelegatedV0SpecYAML)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -522,6 +534,7 @@ func TestRunMergeQueueYieldReprobe_ReentersThroughTheTicker(t *testing.T) {
 // MECHANISM: ignore the cursor (read the first page every tick) and the
 // eligible candidate is never read (RED).
 func TestReentry_PagerReadsPastNeverEligibleCandidates(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	stale := make([]*mcqRun, 0, mergeQueueReentryLimit+1)
 	for i := 0; i <= mergeQueueReentryLimit; i++ {
@@ -555,6 +568,7 @@ func TestReentry_PagerReadsPastNeverEligibleCandidates(t *testing.T) {
 // failed read rotates nothing. MECHANISM: return since as every window and
 // the multi-page rows are RED.
 func TestMergeQueueReentryPager_Window(t *testing.T) {
+	t.Parallel()
 	settled := time.Unix(1000, 0)
 	row := mergequeue.Entry{SettledAt: &settled}
 	full, short := []mergequeue.Entry{row, row}, []mergequeue.Entry{row}
@@ -596,6 +610,7 @@ func TestMergeQueueReentryPager_Window(t *testing.T) {
 
 // A candidate younger than one interval is not due (the ejection just ran).
 func TestReentry_FreshEjectionNotDue(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	r := w.seed("a", "h0", []byte(mcvDelegatedV0SpecYAML))
 	w.rentSeed(r, true, 0)
@@ -623,6 +638,7 @@ func (s rentStaleStore) ReentryCandidates(context.Context, *mergequeue.ReentryCu
 // second write. MECHANISM: delete the in-lock LatestForRun recheck and a
 // re-entry row plus a write appear (RED).
 func TestReentry_StaleCandidateRecheckedUnderLock(t *testing.T) {
+	t.Parallel()
 	for _, settleNewer := range []bool{false, true} {
 		name := "operator re-entered (active)"
 		if settleNewer {
@@ -662,6 +678,7 @@ func TestReentry_StaleCandidateRecheckedUnderLock(t *testing.T) {
 
 // Gate (f): two sweeps re-enter once.
 func TestReentry_TwoSweepsReenterOnce(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	r, ej := w.rentReady("a", mcvDelegatedV0SpecYAML)
 	if n := w.sweep(0) + w.sweep(0); n != 1 {
@@ -677,6 +694,7 @@ func TestReentry_TwoSweepsReenterOnce(t *testing.T) {
 // writes NO entry (read after the call: committed state). MECHANISM: delete
 // the append-error return and Enqueue commits an entry (RED).
 func TestReentry_AppendFailureWritesNoEntry(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	r, _ := w.rentReady("a", mcvDelegatedV0SpecYAML)
 	w.audit.failCategory = CategoryMergeQueueEntered
@@ -697,6 +715,7 @@ func (rentFailEnqueue) Enqueue(context.Context, mergequeue.EnqueueRequest) (merg
 // so nothing can merge from the orphan row; the next sweep re-enters with a
 // NEW row, and the entry's IntentSequence names that row, never the orphan.
 func TestReentry_EnqueueFailureLeavesOrphanNoEntryNamesIt(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	r, ej := w.rentReady("a", mcvDelegatedV0SpecYAML)
 	w.srv.cfg.MergeQueue = rentFailEnqueue{w.store}
@@ -728,6 +747,7 @@ func TestReentry_EnqueueFailureLeavesOrphanNoEntryNamesIt(t *testing.T) {
 // M1: a store without the ReentryReader capability (a nil-embedded fake)
 // degrades to nothing, never a panic.
 func TestReentry_StoreWithoutCapabilityDegrades(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	w.srv.cfg.MergeQueue = &mcqFaultStore{}
 	if n := w.srv.sweepMergeQueueReentries(context.Background(), rentInterval, 0, nil); n != 0 {
@@ -742,6 +762,7 @@ func TestReentry_StoreWithoutCapabilityDegrades(t *testing.T) {
 // The re-entry clock is process-local: 0 before the first sweep, then the
 // time since the previous one.
 func TestMergeQueueReentryClock(t *testing.T) {
+	t.Parallel()
 	var c mergeQueueReentryClock
 	t0 := time.Unix(1000, 0)
 	if d := c.since(t0); d != 0 {
@@ -757,6 +778,7 @@ func TestMergeQueueReentryClock(t *testing.T) {
 // merge_queue_entered row, is not re-entered (never the newest row instead).
 // MECHANISM: delete the found check and it re-enters with no verdict (RED).
 func TestReentry_IntentRowBoundToStoredSequence(t *testing.T) {
+	t.Parallel()
 	for name, set := range map[string]string{
 		"no stored sequence":         `UPDATE merge_candidate_queue_entries SET merge_intent_sequence = NULL WHERE id = $1`,
 		"sequence names no such row": `UPDATE merge_candidate_queue_entries SET merge_intent_sequence = 999999 WHERE id = $1`,
@@ -827,6 +849,7 @@ func (w *mqmWorld) rentReadyPushed(name string) (*mcqRun, mergequeue.Entry, *aud
 // decode leaves "conflict-resolution merge" unre-entered (RED); the other
 // edges and the chain are pinned the same way by their own case.
 func TestReentry_ProductDescendantOfFixupReenters(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		push  func(w *mqmWorld, r *mcqRun)
@@ -885,6 +908,7 @@ func (w *mqmWorld) requireEjectedNewest(r *mcqRun, ej mergequeue.Entry) {
 // only clean_verified refuses it); dropping the after-the-push sequence filter
 // re-enters "product push before the fix-up push" (RED).
 func TestReentry_HeadNotQualifyingNoReentry(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		setup func(w *mqmWorld, r *mcqRun)
@@ -954,6 +978,7 @@ func (a *rentListFailAudit) ListForRunByCategory(ctx context.Context, runID uuid
 // gate 5 skips it before any merge-intent lock, and the next sweep with the
 // read restored re-enters, so the skip was the read and never a drop.
 func TestReentry_ProductPushRowsUnreadableSkips(t *testing.T) {
+	t.Parallel()
 	for _, cat := range mergeQueueReentryDescendantCategories {
 		t.Run(cat, func(t *testing.T) {
 			w := newMQMWorld(t)
@@ -1021,6 +1046,7 @@ func (w *mqmWorld) countLocks() *atomic.Int64 {
 // false re-enters the second (RED); treating the read error as an open PR at
 // head re-enters the third (RED).
 func TestReentry_UnderLockRecheckNoReentry(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		hook  func(w *mqmWorld, r *mcqRun)
@@ -1071,6 +1097,7 @@ func TestReentry_UnderLockRecheckNoReentry(t *testing.T) {
 // no edge, an undecodable row is no edge, and a child already qualifying is
 // not re-parented (its first chain stands).
 func TestReentryQualifyingChain_Pure(t *testing.T) {
+	t.Parallel()
 	row := func(seq int64, cat, payload string) *audit.Entry {
 		return &audit.Entry{Sequence: seq, Category: cat, Payload: []byte(payload)}
 	}
@@ -1180,6 +1207,7 @@ func (w *mqmWorld) rentMismatchRows(r *mcqRun) int {
 // COUNTERFACTUAL (M41, the acceptance hook call replaced with false): the edge row
 // exists, the moved head qualifies and the sweep re-enters one → RED.
 func TestMergeQueueReentry_ForgedEdge_HeadNotOnBranch_NeverQualifies(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	r, ej, push := w.rentReadyPushed("a")
 	accept := w.rentAcceptanceStage(r)
@@ -1227,6 +1255,7 @@ func TestMergeQueueReentry_ForgedEdge_HeadNotOnBranch_NeverQualifies(t *testing.
 // COUNTERFACTUAL (M42, the first-parent check neutered): the edge row is written and
 // the sweep re-enters at the head → RED on zero-rows and on the sweep.
 func TestMergeQueueReentry_ForgedEdge_BaseNotFirstParent_NeverQualifies(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		outcome  string
@@ -1389,6 +1418,7 @@ func (w *mqmWorld) rhReadConsumers(r *mcqRun, kc rhKindCase, pushSeq int64, prio
 // COUNTERFACTUAL (M43a/b/c, each hook call replaced with false): the row lands, so
 // the zero-rows assertion and the view comparison go RED for that kind.
 func TestReportedHead_RefusedHeadReachesNoConsumer(t *testing.T) {
+	t.Parallel()
 	refusedView := rhConsumerView{
 		DismissingCause: dismissingCausePush, MergeCause: mergeCandidateCauseFanIn,
 		LatestRunHead: rhH1, GateViewHead: rhH1, PriorApprovalOK: true, ReentrySeed: rhH1,

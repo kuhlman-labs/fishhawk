@@ -18,6 +18,7 @@ import (
 // --- fishhawk_revise_plan (E22.X / #1099) ---
 
 func TestRevisePlan_HappyPath_ReopensPlanStage(t *testing.T) {
+	t.Parallel()
 	// A revise resolves the plan stage from the run id, re-opens it
 	// awaiting_approval → pending, and threads the constraint into the
 	// request body verbatim.
@@ -50,6 +51,7 @@ func TestRevisePlan_HappyPath_ReopensPlanStage(t *testing.T) {
 }
 
 func TestRevisePlan_ForceAdditionalPass_ThreadsIntoBody(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 	runID := uuid.New()
@@ -70,6 +72,7 @@ func TestRevisePlan_ForceAdditionalPass_ThreadsIntoBody(t *testing.T) {
 }
 
 func TestRevisePlan_EmptyConstraint_FailsLocally(t *testing.T) {
+	t.Parallel()
 	// An empty constraint is rejected before the HTTP hop — the run is
 	// never even resolved.
 	fb, srv := newFakeBackend(t)
@@ -91,6 +94,7 @@ func TestRevisePlan_EmptyConstraint_FailsLocally(t *testing.T) {
 }
 
 func TestRevisePlan_NoPlanStage_FailsLocally(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 	runID := uuid.New()
@@ -109,6 +113,7 @@ func TestRevisePlan_NoPlanStage_FailsLocally(t *testing.T) {
 }
 
 func TestRevisePlan_BudgetExhausted_PropagatesAs409(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.reviseStatus = http.StatusConflict
 	fb.reviseErrBody = `{"error":{"code":"revise_budget_exhausted","message":"revise budget exhausted","details":{"max_passes":1,"used":1}}}`
@@ -130,6 +135,7 @@ func TestRevisePlan_BudgetExhausted_PropagatesAs409(t *testing.T) {
 }
 
 func TestRevisePlan_CeilingReached_PropagatesAs409(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.reviseStatus = http.StatusConflict
 	fb.reviseErrBody = `{"error":{"code":"revise_ceiling_reached","message":"revise ceiling reached","details":{"ceiling":3,"used":3}}}`
@@ -159,29 +165,8 @@ func TestRevisePlan_CeilingReached_PropagatesAs409(t *testing.T) {
 // accepted-drop behaviour, which is the operator-facing surface that decides
 // whether a driving agent trusts a revise with the rest of its scope.
 func TestRevisePlanDescription_DocumentsScopeRefusal(t *testing.T) {
-	ctx := context.Background()
-	cfg := config{backendURL: "http://localhost:8080", apiToken: "tok"}
-	srv := buildServer(cfg)
-	resolver := &runResolver{api: newAPIClient(cfg), getenv: envFuncFromMap(nil)}
-	registerTools(srv, resolver)
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := srv.Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatalf("server connect: %v", err)
-	}
-	defer serverSession.Close()
-	clientSession, err := client.Connect(ctx, clientTransport, nil)
-	if err != nil {
-		t.Fatalf("client connect: %v", err)
-	}
-	defer clientSession.Close()
-
-	res, err := clientSession.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatalf("ListTools: %v", err)
-	}
+	t.Parallel()
+	res := &mcp.ListToolsResult{Tools: toolRegCacheTools(t)}
 	var desc string
 	for _, tool := range res.Tools {
 		if tool.Name == "fishhawk_revise_plan" {
@@ -221,29 +206,8 @@ func TestRevisePlanDescription_DocumentsScopeRefusal(t *testing.T) {
 // its client renders, and the two desynchronising is exactly how an operator
 // comes to believe a 20 KB constraint was accepted whole.
 func TestRevisePlanDescription_DocumentsConstraintCap(t *testing.T) {
-	ctx := context.Background()
-	cfg := config{backendURL: "http://localhost:8080", apiToken: "tok"}
-	srv := buildServer(cfg)
-	resolver := &runResolver{api: newAPIClient(cfg), getenv: envFuncFromMap(nil)}
-	registerTools(srv, resolver)
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := srv.Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatalf("server connect: %v", err)
-	}
-	defer serverSession.Close()
-	clientSession, err := client.Connect(ctx, clientTransport, nil)
-	if err != nil {
-		t.Fatalf("client connect: %v", err)
-	}
-	defer clientSession.Close()
-
-	res, err := clientSession.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatalf("ListTools: %v", err)
-	}
+	t.Parallel()
+	res := &mcp.ListToolsResult{Tools: toolRegCacheTools(t)}
 	var tool *mcp.Tool
 	for _, tl := range res.Tools {
 		if tl.Name == "fishhawk_revise_plan" {
@@ -332,6 +296,7 @@ func firstText(res *mcp.CallToolResult) string {
 // naming the byte accounting and the first named elision. Deleting the
 // Elided branch in revisePlan reddens the warnings and result assertions.
 func TestRevisePlan_ElidedBase_SurfacesWarning(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 	runID := uuid.New()
@@ -376,6 +341,7 @@ func TestRevisePlan_ElidedBase_SurfacesWarning(t *testing.T) {
 // prior artifact) draws the distinct byte-cut sentence and never claims a
 // step-complete digest.
 func TestRevisePlan_CutModeBase_WarningSaysCutNotDigest(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 	runID := uuid.New()
@@ -409,6 +375,7 @@ func TestRevisePlan_CutModeBase_WarningSaysCutNotDigest(t *testing.T) {
 // rides the output with NO warning and a nil CallToolResult — the
 // pre-#3442 result shape.
 func TestRevisePlan_WholeBase_NoWarning(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 	runID := uuid.New()
@@ -436,6 +403,7 @@ func TestRevisePlan_WholeBase_NoWarning(t *testing.T) {
 // TestRevisePlan_LegacyBackend_NoRevisionBase: a backend serving the
 // pre-#3442 Stage-only body degrades to a nil RevisionBase with no warning.
 func TestRevisePlan_LegacyBackend_NoRevisionBase(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 	runID := uuid.New()
@@ -455,6 +423,7 @@ func TestRevisePlan_LegacyBackend_NoRevisionBase(t *testing.T) {
 // render exactly five plus "2 more"; the omitted counter from the bounded
 // assessment list is folded into the count.
 func TestRevisionBaseElisionWarning_BoundsNamedElisions(t *testing.T) {
+	t.Parallel()
 	a := elidedRevisionBase()
 	a.Elisions = nil
 	for i := 1; i <= 7; i++ {
@@ -488,29 +457,8 @@ func TestRevisionBaseElisionWarning_BoundsNamedElisions(t *testing.T) {
 // revision_base field, the 60000-byte cap, and that the two elided shapes
 // (digest vs cut) are described distinctly.
 func TestRevisePlanDescription_DocumentsRevisionBaseElision(t *testing.T) {
-	ctx := context.Background()
-	cfg := config{backendURL: "http://localhost:8080", apiToken: "tok"}
-	srv := buildServer(cfg)
-	resolver := &runResolver{api: newAPIClient(cfg), getenv: envFuncFromMap(nil)}
-	registerTools(srv, resolver)
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := srv.Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatalf("server connect: %v", err)
-	}
-	defer serverSession.Close()
-	clientSession, err := client.Connect(ctx, clientTransport, nil)
-	if err != nil {
-		t.Fatalf("client connect: %v", err)
-	}
-	defer clientSession.Close()
-
-	res, err := clientSession.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatalf("ListTools: %v", err)
-	}
+	t.Parallel()
+	res := &mcp.ListToolsResult{Tools: toolRegCacheTools(t)}
 	var tool *mcp.Tool
 	for _, tl := range res.Tools {
 		if tl.Name == "fishhawk_revise_plan" {
@@ -562,6 +510,7 @@ func TestRevisePlanDescription_DocumentsRevisionBaseElision(t *testing.T) {
 // the alternative to another pass (R5/R12), the re-review anchor (R8) and the
 // diff-before-approving step (R26). Deleting either new paragraph reddens.
 func TestRevisePlan_Description_StatesBudgetAndReReview(t *testing.T) {
+	t.Parallel()
 	desc := registeredToolDescription(t, "fishhawk_revise_plan")
 	for _, tc := range []struct{ rule, want string }{
 		{"R5/R12", "approving with binding conditions (fishhawk_approve_plan reason) is the\nalternative to another revise"},
