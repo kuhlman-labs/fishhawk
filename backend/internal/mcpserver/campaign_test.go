@@ -5874,3 +5874,168 @@ func TestStartCampaignItemRun_Unmapped4xx_StaysDefinitive(t *testing.T) {
 	requireContains(t, err, "validation_failed", "workflow_id is required")
 	requireNotContains(t, err, "outcome unknown")
 }
+
+// --- fishhawk_drop_campaign_dependencies (E86.95 / #4512) ---
+
+// dropDepsOKBody is a drop 200: the item released from its external blocker.
+const dropDepsOKBody = `{"campaign":{"id":"%s","state":"running"},"item":{"id":"%s","issue_ref":"issue:20","depends_on":["issue:10"],"state":"pending","created_at":"2026-12-04T00:00:00Z","updated_at":"2026-12-04T00:00:00Z"},"dropped":[{"ref":"issue:999","shape":"external"},{"ref":"issue:11","shape":"cancelled_member","target_state":"cancelled"}],"eligibility":"blocked","remaining_blockers":["issue:10"]}`
+
+// TestDropCampaignDependenciesTool_RoundTrip: every input maps onto the
+// request body (exactly the backend's three keys), and the 200 decodes into
+// the dropped edges, the eligibility, the remaining blockers and a next_step
+// naming them; an eligible item's next_step names the start verb.
+func TestDropCampaignDependenciesTool_RoundTrip(t *testing.T) {
+	id, itemID := uuid.New(), uuid.NewString()
+	srv, got, path := appendBackend(t, http.StatusOK, fmt.Sprintf(dropDepsOKBody, id, itemID))
+	r := newResolver(srv, nil)
+	_, out, err := r.dropCampaignDependencies(context.Background(), nil, dropCampaignDependenciesInput{
+		CampaignID: id.String(), Item: "#20", Refs: []string{"999", "issue:11"}, Reason: "blocker abandoned",
+	})
+	if err != nil {
+		t.Fatalf("dropCampaignDependencies: %v", err)
+	}
+	if *path != "POST /v0/campaigns/"+id.String()+"/drop-dependencies" {
+		t.Errorf("path = %q", *path)
+	}
+	if len(*got) != 3 || (*got)["item"] != "#20" || (*got)["reason"] != "blocker abandoned" {
+		t.Errorf("body = %v, want exactly item, refs, reason", *got)
+	}
+	if refs, _ := (*got)["refs"].([]any); len(refs) != 2 || refs[0] != "999" || refs[1] != "issue:11" {
+		t.Errorf("body refs = %v", (*got)["refs"])
+	}
+	if out.Item.IssueRef != "issue:20" || len(out.Item.DependsOn) != 1 {
+		t.Errorf("item = %+v", out.Item)
+	}
+	if len(out.Dropped) != 2 || out.Dropped[0].Shape != "external" || out.Dropped[0].TargetState != "" ||
+		out.Dropped[1].Shape != "cancelled_member" || out.Dropped[1].TargetState != "cancelled" {
+		t.Errorf("dropped = %+v", out.Dropped)
+	}
+	if out.Eligibility != "blocked" || len(out.RemainingBlockers) != 1 || out.RemainingBlockers[0] != "issue:10" {
+		t.Errorf("eligibility = %q remaining = %v", out.Eligibility, out.RemainingBlockers)
+	}
+	if !strings.Contains(out.NextStep, "still blocked by issue:10") {
+		t.Errorf("next_step %q does not name the remaining blocker", out.NextStep)
+	}
+
+	// No reason → the key is omitted; an eligible item's next_step names the
+	// start verb, and absent arrays re-emit as [].
+	srv2, got2, _ := appendBackend(t, http.StatusOK, `{"campaign":{"id":"`+id.String()+`"},"item":{"id":"`+itemID+`","issue_ref":"issue:20","depends_on":[],"state":"pending"},"eligibility":"eligible"}`)
+	_, out2, err := newResolver(srv2, nil).dropCampaignDependencies(context.Background(), nil, dropCampaignDependenciesInput{CampaignID: id.String(), Item: "20", Refs: []string{"999"}})
+	if err != nil {
+		t.Fatalf("dropCampaignDependencies (eligible): %v", err)
+	}
+	if _, ok := (*got2)["reason"]; ok || len(*got2) != 2 {
+		t.Errorf("body = %v, want item and refs only (reason omitted)", *got2)
+	}
+	if !strings.Contains(out2.NextStep, "fishhawk_start_campaign_item_run") || out2.Dropped == nil || out2.RemainingBlockers == nil {
+		t.Errorf("eligible output = %+v", out2)
+	}
+	for _, tc := range []struct{ elig, want string }{
+		{"human_led", "human-led"},
+		{"running", "issue:20 is running"},
+	} {
+		if got := dropCampaignDependenciesNextStep("issue:20", tc.elig, nil); !strings.Contains(got, tc.want) {
+			t.Errorf("next_step(%s) = %q, want %q", tc.elig, got, tc.want)
+		}
+	}
+}
+
+// TestDropCampaignDependenciesTool_LocalValidation: a non-UUID campaign_id, a
+// blank item, and refs outside 1..50 are refused BEFORE the HTTP hop. The fake
+// backend ACCEPTS any body and counts requests, so a missing local bound would
+// reach it; exactly 1 and exactly 50 refs do reach it.
+func TestDropCampaignDependenciesTool_LocalValidation(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"campaign":{},"item":{"issue_ref":"issue:20"},"dropped":[],"eligibility":"eligible","remaining_blockers":[]}`)
+	}))
+	t.Cleanup(srv.Close)
+	r := newResolver(srv, nil)
+	refs := func(n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = fmt.Sprintf("issue:%d", 1000+i)
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name string
+		in   dropCampaignDependenciesInput
+		want string
+	}{
+		{"bad uuid", dropCampaignDependenciesInput{CampaignID: "nope", Item: "20", Refs: refs(1)}, "not a valid UUID"},
+		{"blank item", dropCampaignDependenciesInput{CampaignID: uuid.NewString(), Item: "  ", Refs: refs(1)}, "item is required"},
+		{"zero refs", dropCampaignDependenciesInput{CampaignID: uuid.NewString(), Item: "20"}, "between 1 and 50"},
+		{"51 refs", dropCampaignDependenciesInput{CampaignID: uuid.NewString(), Item: "20", Refs: refs(51)}, "between 1 and 50"},
+	} {
+		if _, _, err := r.dropCampaignDependencies(context.Background(), nil, tc.in); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want %q", tc.name, err, tc.want)
+		}
+	}
+	if n := hits.Load(); n != 0 {
+		t.Errorf("a local refusal dialed the backend %d time(s)", n)
+	}
+	for _, n := range []int{1, 50} {
+		if _, _, err := r.dropCampaignDependencies(context.Background(), nil, dropCampaignDependenciesInput{CampaignID: uuid.NewString(), Item: "20", Refs: refs(n)}); err != nil {
+			t.Errorf("%d refs: err = %v, want admitted", n, err)
+		}
+	}
+	if n := hits.Load(); n != 2 {
+		t.Errorf("backend hits = %d, want 2 (the 1-ref and 50-ref calls)", n)
+	}
+}
+
+// TestDropCampaignDependenciesTool_RemedyPerRefusal: every code in the backend
+// drop error map (and the run-bound refusal) maps to an operator move naming
+// the specifics from details, and the free-text reason is never echoed into a
+// remedy.
+func TestDropCampaignDependenciesTool_RemedyPerRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		status    int
+		code      string
+		details   string
+		wantParts []string
+	}{
+		{503, "campaign_audit_unavailable", `{}`, []string{"nothing was dropped", "retry"}},
+		{409, "campaign_item_started", `{"state":"running","linked":true}`, []string{"state running", "linked run true"}},
+		{422, "campaign_dependency_not_held", `{"refs":["issue:7"],"depends_on":["issue:5","issue:6"]}`, []string{"issue:7", "issue:5, issue:6", "fishhawk_get_campaign_status"}},
+		{409, "campaign_dependency_drop_unsafe", `{"targets":[{"ref":"issue:5","state":"pending"},{"ref":"issue:6","state":"succeeded"}]}`, []string{"issue:5 (pending), issue:6 (succeeded)", "no override", "cancel it first"}},
+		{404, "campaign_not_found", `{}`, []string{"fishhawk_start_campaign"}},
+		{404, "campaign_item_not_found", `{"issue_ref":"issue:20"}`, []string{"no such item", "fishhawk_get_campaign_status"}},
+		{409, "campaign_terminal", `{"state":"cancelled"}`, []string{"terminal", "nothing to release"}},
+		{422, "campaign_item_ref_invalid", `{}`, []string{"issue:N"}},
+		{400, "validation_failed", `{"field":"refs"}`, []string{"1..50 distinct refs", "1000 bytes"}},
+		{403, "run_token_forbidden", `{}`, []string{"operator token", "write:campaigns"}},
+		{500, "internal_error", `{}`, []string{"unexpected", "still holds the ref"}},
+	} {
+		srv, _, _ := appendBackend(t, tc.status, `{"error":{"code":"`+tc.code+`","message":"m","details":`+tc.details+`}}`)
+		_, _, err := newResolver(srv, nil).dropCampaignDependencies(context.Background(), nil, dropCampaignDependenciesInput{
+			CampaignID: uuid.NewString(), Item: "20", Refs: []string{"999"}, Reason: "SECRET-REASON-TEXT",
+		})
+		if err == nil {
+			t.Fatalf("%s: err = nil", tc.code)
+		}
+		for _, want := range append([]string{tc.code}, tc.wantParts...) {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: err %q missing %q", tc.code, err.Error(), want)
+			}
+		}
+		if strings.Contains(err.Error(), "SECRET-REASON-TEXT") {
+			t.Errorf("%s: the free-text reason leaked into the error: %q", tc.code, err.Error())
+		}
+	}
+	// An unmapped code passes through the generic wrap with no remedy, and
+	// malformed details render as "?".
+	srv, _, _ := appendBackend(t, 403, `{"error":{"code":"insufficient_scope","message":"needs write:campaigns"}}`)
+	if _, _, err := newResolver(srv, nil).dropCampaignDependencies(context.Background(), nil, dropCampaignDependenciesInput{CampaignID: uuid.NewString(), Item: "20", Refs: []string{"999"}}); err == nil || !strings.HasPrefix(err.Error(), "drop campaign dependencies:") {
+		t.Errorf("unmapped err = %v, want the generic wrap", err)
+	}
+	if got := formatUnsafeDropTargets("x"); got != "?" {
+		t.Errorf("formatUnsafeDropTargets malformed = %q, want ?", got)
+	}
+	if got := formatUnsafeDropTargets([]any{"x", map[string]any{"ref": "issue:5"}}); got != "?, issue:5 (?)" {
+		t.Errorf("formatUnsafeDropTargets partial = %q", got)
+	}
+}

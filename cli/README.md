@@ -104,6 +104,7 @@ On a **stuck** run the bundle also carries a `wedge context` section naming why 
 `export` is the producer half of the audit-grade external-verification flow (ADR-008 / ADR-054):
 
 1. Issue a `read:audit-export`-scoped token for the auditor (or run `export` yourself with an operator token).
+   `fishhawk export` needs a human token (holding `read:audit-export`) or a human session: agent identities, including `operator-agent/` tokens, are refused `403 audit_export_requires_human` (#6009).
 2. `fishhawk export --from <RFC3339> --to <RFC3339> --repo owner/name --out export.json` (or `--run <UUID>` for an explicit set; add `--csv` for the spreadsheet rendering).
 3. Hand `export.json` — which carries each run's public signing key and full chained audit trail — to the external party.
 4. The external party runs `fishhawk-verify --export export.json`. It recomputes every entry hash and chain link with no backend trust required and exits `0` (every chain verified), `1` (one or more issues, e.g. `kind=hash_mismatch` for a tampered entry), or `2` (usage error: missing flag, unreadable file, malformed JSON).

@@ -360,6 +360,9 @@ func registerTools(srv *mcp.Server, resolver *runResolver) {
 	registerCancelCampaign(srv, resolver)
 	registerAppendCampaignItems(srv, resolver)
 	registerCampaignHotfix(srv, resolver)
+	// E86.95 / #4512: the operator-only campaign edge-drop verb, beside the
+	// other campaign write tools.
+	registerDropCampaignDependencies(srv, resolver)
 	registerCancelRun(srv, resolver)
 	registerConsolidateSlices(srv, resolver)
 	registerResetRunBranch(srv, resolver)

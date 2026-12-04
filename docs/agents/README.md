@@ -10,7 +10,7 @@ This directory is linked, not imported wholesale into every prompt.
 |---|---|
 | PR/tracker lifecycle | [contributing](contributing.md) |
 | Docs/site/generated sources | [documentation](documentation.md) |
-| Schema/API/auth/audit/module/review-prompt scope | [change checklists](change-checklists.md) |
+| Schema/API/auth/audit/config value/module/review-prompt scope | [change checklists](change-checklists.md) |
 | Gate invocation and interpretation | [verification](verification.md), verify-gate skill |
 | Fixtures, concurrency, security-control tests, wire parity | [testing](testing.md) |
 | Deploy/restart/cache/host failures | [operations](operations.md), relevant operational skill |
