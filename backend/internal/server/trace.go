@@ -374,6 +374,13 @@ func (s *Server) handleShipTrace(w http.ResponseWriter, r *http.Request) {
 		// evidence appends nothing.
 		s.recordGateIsolation(r.Context(), runID, stageID, contentHash, body)
 
+		// Demand-source record (ADR-161 D6 / #5996). Same placement and
+		// rationale as the isolation record: once per stage bundle, from the
+		// runner-signed gate_evidence, with an unreported entry for every
+		// registered runner field the runner did not report. Best-effort;
+		// nothing to record appends nothing.
+		s.recordDemandSources(r.Context(), runID, stageID, contentHash, body)
+
 		// Absorbed outside-only verify flake (#4229). Same placement and
 		// rationale as the isolation record: once per stage bundle, from the
 		// runner-signed gate_evidence. Best-effort; absent evidence appends

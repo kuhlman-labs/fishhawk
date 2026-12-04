@@ -103,6 +103,19 @@ type stageResponse struct {
 	// Populated only by the two observability read handlers (handleGetStage,
 	// handleListRunStages).
 	AcceptanceProvisioner string `json:"acceptance_provisioner,omitempty"`
+	// AcceptanceProvisionEntitlement is ADR-160 D3's entitlement verdict
+	// (#5989) for an acceptance stage whose run spec declares
+	// target.provision. Three states: absent (omitempty) on a non-acceptance
+	// stage, on an acceptance stage that does not declare target.provision,
+	// and on every action endpoint; enabled when the run record's repository
+	// is listed (case-folded) in Config.AcceptanceSpecProvisionerRepos;
+	// not_enabled otherwise, in which case the signed /prompt refuses the
+	// stage 409 acceptance_provisioner_not_enabled. It is the verdict the MCP
+	// dispatch surfaces (#5991) refuse on before spawning a runner, and it
+	// never carries argv. Resolved by stageAcceptanceProvisionEntitlement
+	// (acceptance_provision.go). Populated only by the two observability read
+	// handlers (handleGetStage, handleListRunStages).
+	AcceptanceProvisionEntitlement string `json:"acceptance_provision_entitlement,omitempty"`
 
 	// Progress is the runner's mid-execution stage_progress heartbeat projected
 	// onto the stage row (#2541): last_event / turns_this_attempt /
@@ -408,6 +421,7 @@ func (s *Server) handleListRunStages(w http.ResponseWriter, r *http.Request) {
 		}
 		resp.ReviewAgentsConfigured = stageReviewAgentsConfigured(runRow, st)
 		resp.AcceptanceProvisioner = stageAcceptanceProvisioner(runRow, st)
+		resp.AcceptanceProvisionEntitlement = s.stageAcceptanceProvisionEntitlement(runRow, st)
 		if p, ok := progressByStage[st.ID]; ok {
 			resp.Progress = toStageProgress(&p)
 		}
@@ -453,6 +467,7 @@ func (s *Server) handleGetStage(w http.ResponseWriter, r *http.Request) {
 	}
 	resp.ReviewAgentsConfigured = stageReviewAgentsConfigured(runRow, got)
 	resp.AcceptanceProvisioner = stageAcceptanceProvisioner(runRow, got)
+	resp.AcceptanceProvisionEntitlement = s.stageAcceptanceProvisionEntitlement(runRow, got)
 	if got.Type == run.StageTypeReview && got.ExecutorKind == run.ExecutorHuman {
 		resp.ReviewGateAdmission = reviewGateAdmissionForRun(got, runRow).String()
 	}
