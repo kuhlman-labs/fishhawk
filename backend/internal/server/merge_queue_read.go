@@ -48,7 +48,8 @@ const (
 type mergeQueueReadResponse struct {
 	Repo string `json:"repo"`
 	// Bases is one block per base ref: the requested one, or every base of
-	// the repository with an active entry in the caller's account. Never nil.
+	// the repository in the caller's account with an active entry, a
+	// standing merge window or a standing occupancy. Never nil.
 	Bases []mergeQueueBaseView `json:"bases"`
 }
 
@@ -98,6 +99,18 @@ type mergeQueueBaseView struct {
 	// windows. Set by handleGetMergeQueue only (the REST read, mirrored over
 	// MCP by fishhawk_get_merge_queue), never by mergeQueueBaseViewFor.
 	MergeWindow *mergeWindowView `json:"merge_window,omitempty"`
+	// Occupancies are the base's ADR-152 D2 occupancies (#5721): each
+	// standing dispatch occupancy with its run, PR and age, oldest first, then
+	// the in-effect merge window (ADR-156 D1/D5; mergeQueueOccupanciesFor).
+	// Never nil on the REST read; no dispatch rows without the
+	// mergequeue.OccupancyStore capability. Set by handleGetMergeQueue only.
+	Occupancies []mergeQueueOccupancyView `json:"occupancies"`
+	// ExternalAdvances are the base's newest ADR-152 D4 external-advance
+	// records (#5721), newest first, at most mergeQueueExternalAdvanceLimit
+	// (mergeQueueExternalAdvancesFor). Never nil on the REST read; empty
+	// without the mergequeue.ExternalAdvanceStore capability. Set by
+	// handleGetMergeQueue only.
+	ExternalAdvances []mergeQueueExternalAdvanceView `json:"external_advances"`
 }
 
 // mergeQueueEntryView is one active entry.
@@ -399,6 +412,22 @@ func (s *Server) handleGetMergeQueue(w http.ResponseWriter, r *http.Request) {
 				bases = append(bases, b)
 			}
 		}
+		// A base with a standing ADR-152 D2 occupancy and neither an entry nor
+		// a window is listed too, so an occupied base is visible (#5721).
+		// OccupiedBases lists every account's bases; filter as ActiveBases.
+		if occ, ok := s.cfg.MergeQueue.(mergequeue.OccupancyStore); ok {
+			occupied, err := occ.OccupiedBases(ctx)
+			if err != nil {
+				s.writeError(w, r, http.StatusInternalServerError, "internal_error",
+					"list occupied merge bases failed", nil)
+				return
+			}
+			for _, b := range occupied {
+				if b.AccountID == account && b.Repo == repo && !slices.Contains(bases, b) {
+					bases = append(bases, b)
+				}
+			}
+		}
 	}
 
 	resp := mergeQueueReadResponse{Repo: repo, Bases: make([]mergeQueueBaseView, 0, len(bases))}
@@ -422,9 +451,192 @@ func (s *Server) handleGetMergeQueue(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		view.MergeWindow = win
+		if view.Occupancies, err = s.mergeQueueOccupanciesFor(ctx, b, win); err != nil {
+			s.cfg.Logger.Warn("merge-queue read: base occupancy read failed", "repo", repo, "base_ref", b.BaseRef, "error", err.Error())
+			s.writeError(w, r, http.StatusInternalServerError, "internal_error",
+				"read the base occupancies failed", map[string]any{"base_ref": b.BaseRef})
+			return
+		}
+		if view.ExternalAdvances, err = s.mergeQueueExternalAdvancesFor(ctx, b); err != nil {
+			s.cfg.Logger.Warn("merge-queue read: external advance read failed", "repo", repo, "base_ref", b.BaseRef, "error", err.Error())
+			s.writeError(w, r, http.StatusInternalServerError, "internal_error",
+				"read the external advances failed", map[string]any{"base_ref": b.BaseRef})
+			return
+		}
 		resp.Bases = append(resp.Bases, view)
 	}
 	s.writeJSON(w, r, http.StatusOK, resp)
+}
+
+// The occupancy kinds of a base's occupancies[] (ADR-152 D2, #5721).
+const (
+	// mergeQueueOccupancyDispatch: a merge_base_occupancies row, a claimed
+	// merge dispatch that owns the base until its PR is observed merged or
+	// closed, or a typed refusal releases it.
+	mergeQueueOccupancyDispatch = "dispatch"
+	// mergeQueueOccupancyMergeWindow: an operator merge window in effect,
+	// an occupancy from take-effect (ADR-156 D1/D5).
+	mergeQueueOccupancyMergeWindow = "merge_window"
+)
+
+// mergeQueueOccupancyView is one occupancy of a base (#5721). It names other
+// runs, so it is on the REST read only (never the watch passthrough).
+type mergeQueueOccupancyView struct {
+	// Kind is dispatch or merge_window.
+	Kind string `json:"kind"`
+	// RunID is a dispatch occupancy's run; omitted for a window.
+	RunID string `json:"run_id,omitempty"`
+	// WindowID is a merge_window occupancy's window; omitted for a dispatch.
+	WindowID string `json:"window_id,omitempty"`
+	// Path (inline, delegated or queue) and HeadSHA are a dispatch
+	// occupancy's claimed dispatch path and head; omitted for a window.
+	Path    string `json:"path,omitempty"`
+	HeadSHA string `json:"head_sha,omitempty"`
+	// PRNumber and PullRequestURL are the run's PR (a dispatch, read from the
+	// run) or the window's named PR. Omitted when PullRequestUnavailable is
+	// set.
+	PRNumber       int64  `json:"pr_number,omitempty"`
+	PullRequestURL string `json:"pull_request_url,omitempty"`
+	// PullRequestUnavailable names why a dispatch occupancy's PR is absent:
+	// run_read_failed (the run read failed or no run repository is wired)
+	// or pull_request_unresolvable (the run names no PR). The read still
+	// answers 200.
+	PullRequestUnavailable string `json:"pull_request_unavailable,omitempty"`
+	// OccupiedSince is when the occupancy began: the claim's occupancy row,
+	// or the window's take-effect.
+	OccupiedSince time.Time `json:"occupied_since"`
+	// AgeSeconds is the occupancy's age at read time (a dispatch on the
+	// database clock).
+	AgeSeconds int64 `json:"age_seconds"`
+	// UncertainAt is set on a dispatch occupancy marked uncertain (a
+	// dispatch_failed claim or an orphan release): it never moves and only
+	// the PR's observed outcome ends it.
+	UncertainAt *time.Time `json:"uncertain_at,omitempty"`
+}
+
+// mergeQueueOccupanciesFor projects b's occupancies: its dispatch
+// occupancies in store order (OccupanciesForBase: oldest first), each with
+// its run's PR read best-effort, then win when it is in effect (a window
+// takes effect only once no dispatch is outstanding, ADR-156 D5). Never nil;
+// the dispatch rows are absent without the mergequeue.OccupancyStore
+// capability. A store read error is returned.
+func (s *Server) mergeQueueOccupanciesFor(ctx context.Context, b mergequeue.Base, win *mergeWindowView) ([]mergeQueueOccupancyView, error) {
+	out := []mergeQueueOccupancyView{}
+	if occ, ok := s.cfg.MergeQueue.(mergequeue.OccupancyStore); ok {
+		rows, err := occ.OccupanciesForBase(ctx, b)
+		if err != nil {
+			return nil, err
+		}
+		for _, st := range rows {
+			v := mergeQueueOccupancyView{
+				Kind: mergeQueueOccupancyDispatch, RunID: st.RunID.String(), Path: st.Path, HeadSHA: st.HeadSHA,
+				OccupiedSince: st.OccupiedSince.UTC(), AgeSeconds: max(int64(st.Age/time.Second), 0),
+				UncertainAt: utcPtr(st.UncertainAt),
+			}
+			v.PRNumber, v.PullRequestURL, v.PullRequestUnavailable = s.mergeQueueOccupancyPR(ctx, st.RunID)
+			out = append(out, v)
+		}
+	}
+	if win != nil && win.EffectiveAt != nil { // a standing window with effective_at is in effect
+		out = append(out, mergeQueueOccupancyView{
+			Kind: mergeQueueOccupancyMergeWindow, WindowID: win.WindowID, PRNumber: win.PRNumber, PullRequestURL: win.PRURL,
+			OccupiedSince: *win.EffectiveAt, AgeSeconds: max(int64(time.Since(*win.EffectiveAt)/time.Second), 0),
+		})
+	}
+	return out, nil
+}
+
+// mergeQueueOccupancyPR reads a dispatch occupancy's run for its PR,
+// best-effort: (number, url, "") or (0, "", the degrade reason).
+func (s *Server) mergeQueueOccupancyPR(ctx context.Context, runID uuid.UUID) (int64, string, string) {
+	if s.cfg.RunRepo == nil {
+		return 0, "", mergeQueueHeadRunReadFailed
+	}
+	r, err := s.cfg.RunRepo.GetRun(ctx, runID)
+	if err != nil || r == nil {
+		if err == nil {
+			err = errors.New("the run read returned no run")
+		}
+		s.cfg.Logger.Warn("merge-queue read: occupancy run read failed; omitting its pull request",
+			"run_id", runID.String(), "error", err.Error())
+		return 0, "", mergeQueueHeadRunReadFailed
+	}
+	n := parsePRNumberFromURL(r.PullRequestURL)
+	if n <= 0 {
+		return 0, "", mergeQueueHeadPullRequestUnknown
+	}
+	return int64(n), *r.PullRequestURL, ""
+}
+
+// mergeQueueExternalAdvanceLimit bounds a base's external_advances[].
+const mergeQueueExternalAdvanceLimit = 10
+
+// mergeQueueExternalAdvanceView is one ADR-152 D4 external-advance record
+// (#5721; ADR-156 D5 adds window_id). Actor is forge-derived text, sanitised
+// when stored AND again on this egress.
+type mergeQueueExternalAdvanceView struct {
+	ID             string `json:"id"`
+	ObservedTipSHA string `json:"observed_tip_sha"`
+	PriorTipSHA    string `json:"prior_tip_sha,omitempty"`
+	// PRNumber and PullRequestURL name the merged pull request;
+	// PushedCommitSHA (the observed tip) names a direct push with no PR.
+	PRNumber        int64  `json:"pr_number,omitempty"`
+	PullRequestURL  string `json:"pull_request_url,omitempty"`
+	PushedCommitSHA string `json:"pushed_commit_sha,omitempty"`
+	// Actor is the forge-reported merger or push sender; omitted when the
+	// forge reported none.
+	Actor string `json:"actor,omitempty"`
+	// Attribution is fishhawk, external or unknown; AttributionBasis is the
+	// closed server vocabulary naming the evidence it rests on.
+	Attribution      string `json:"attribution"`
+	AttributionBasis string `json:"attribution_basis"`
+	// AttributedRunID is the in-account run whose dispatch evidence made the
+	// attribution fishhawk; omitted otherwise.
+	AttributedRunID string `json:"attributed_run_id,omitempty"`
+	// WindowID is the in-effect merge window whose OWN named PR merged
+	// (ADR-156 D5); omitted for any other advance, and when the window read
+	// failed (prescan_read_failed merge_windows).
+	WindowID string `json:"window_id,omitempty"`
+	// PrescanReadFailed names the ONE pre-scan read that failed while the
+	// other established the base in scope: ownership or merge_windows.
+	PrescanReadFailed string    `json:"prescan_read_failed,omitempty"`
+	DeliveryID        string    `json:"delivery_id,omitempty"`
+	ObservedAt        time.Time `json:"observed_at"`
+}
+
+// mergeQueueExternalAdvancesFor projects b's newest external-advance
+// records, newest first. Never nil; empty without the
+// mergequeue.ExternalAdvanceStore capability. A store read error is
+// returned.
+func (s *Server) mergeQueueExternalAdvancesFor(ctx context.Context, b mergequeue.Base) ([]mergeQueueExternalAdvanceView, error) {
+	out := []mergeQueueExternalAdvanceView{}
+	ea, ok := s.cfg.MergeQueue.(mergequeue.ExternalAdvanceStore)
+	if !ok {
+		return out, nil
+	}
+	rows, err := ea.ExternalAdvancesForBase(ctx, b, mergeQueueExternalAdvanceLimit)
+	if err != nil {
+		return nil, err
+	}
+	for _, a := range rows {
+		v := mergeQueueExternalAdvanceView{
+			ID: a.ID.String(), ObservedTipSHA: a.ObservedTipSHA, PriorTipSHA: a.PriorTipSHA, PRNumber: a.PRNumber,
+			PullRequestURL: a.PRURL, PushedCommitSHA: a.PushedCommitSHA, Attribution: string(a.Attribution),
+			AttributionBasis: string(a.Basis), PrescanReadFailed: string(a.PrescanReadFailed), DeliveryID: a.DeliveryID,
+			ObservedAt: a.ObservedAt.UTC(),
+		}
+		if a.Actor != "" {
+			v.Actor = sanitizeForgeReadDetail("", a.Actor) // forge-derived: sanitised again on egress
+		}
+		if a.AttributedRunID != nil {
+			v.AttributedRunID = a.AttributedRunID.String()
+		}
+		if a.WindowID != nil {
+			v.WindowID = a.WindowID.String()
+		}
+		out = append(out, v)
+	}
+	return out, nil
 }
 
 // mergeWindowStandingBases lists the bases of repo in account with a standing
