@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +20,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaign"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/captain"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
 
 // holdAudit is the dispatch-hold tests' audit repository: an auditFake that
@@ -1530,4 +1532,310 @@ func TestDispatchHold_SittingCaptainRenewsWatchEpisode(t *testing.T) {
 		t.Fatalf("renewed row = %+v; want renews %d by github:cap to %v", p, seq, want)
 	}
 	f.s.bgHoldNotices.Wait()
+}
+
+// --- #6036 slice 2: the clearance hold cores (C0a, C0b, U2, L3, L6, V6, W5).
+// Every test reads COMMITTED chain state after the call and seeds prior state
+// BY CONSTRUCTION.
+
+// clearanceHoldSetPayload is a clearance-shaped set payload for runID's seat.
+func clearanceHoldSetPayload(seat watchseat.Seat, gen int, marker watchClearanceHoldMarker) runDispatchHoldAuditPayload {
+	p := runDispatchHoldAuditPayload{Action: runDispatchHoldActionSet, Reason: watchClearanceHoldReason, Actor: seat.Subject()}
+	p.Setter = &dispatchHoldSetter{Kind: dispatchHoldSetterWatch, SeatID: seat.ID, SeatGeneration: gen, DelayThresholdMinutes: 60, DelayKey: "lineage:x"}
+	p.watchClearanceHoldMarker = marker
+	return p
+}
+
+// clearanceHoldSeedSet seeds one set row for runID BY CONSTRUCTION and
+// returns its sequence.
+func clearanceHoldSeedSet(t *testing.T, f *watchHoldCommitFixture, runID uuid.UUID, p runDispatchHoldAuditPayload) int64 {
+	t.Helper()
+	return watchHoldHandlerSeed(t, f.aud, runID, CategoryRunDispatchHoldSet, audit.ActorAgent, f.seat.Subject(), p)
+}
+
+func clearanceHoldAdmit(context.Context, audit.ChainReader) error { return nil }
+
+// clearanceHoldPayloadOf decodes a committed row's payload.
+func clearanceHoldPayloadOf(t *testing.T, row audit.ChainAppendParams) runDispatchHoldAuditPayload {
+	t.Helper()
+	var p runDispatchHoldAuditPayload
+	if err := json.Unmarshal(row.Payload, &p); err != nil {
+		t.Fatalf("decode %s: %v", row.Category, err)
+	}
+	return p
+}
+
+// C0a: the inner core refuses a seat without hold_dispatch with
+// errWatchClearanceNoGrant and records NOTHING (the run's audit is read
+// back). The same call with the grant commits one row, so the refusal is the
+// grant check's alone.
+func TestClearanceCommitHoldSet_RefusesSeatWithoutGrant(t *testing.T) {
+	ctx := context.Background()
+	f := newWatchHoldCommitFixture(t)
+	grantless := f.seat
+	grantless.Grants = []string{watchseat.GrantAllStop}
+	grantless.DelayThresholdMinutes = nil
+	payload := clearanceHoldSetPayload(f.seat, f.seat.Generation, watchClearanceHoldMarker{})
+	if _, err := f.s.clearanceCommitHoldSet(ctx, nil, grantless, f.params(), payload, clearanceHoldAdmit); !errors.Is(err, errWatchClearanceNoGrant) {
+		t.Fatalf("grant-less core: err = %v, want errWatchClearanceNoGrant", err)
+	}
+	if rows, err := f.aud.ListForRunByCategory(ctx, f.runID, CategoryRunDispatchHoldSet); err != nil || len(rows) != 0 {
+		t.Fatalf("grant-less core committed %d set rows (err %v), want 0", len(rows), err)
+	}
+	if _, err := f.s.clearanceCommitHoldSet(ctx, nil, f.seat, f.params(), payload, clearanceHoldAdmit); err != nil {
+		t.Fatalf("granted core: %v", err)
+	}
+	if rows, _ := f.aud.ListForRunByCategory(ctx, f.runID, CategoryRunDispatchHoldSet); len(rows) != 1 {
+		t.Fatalf("granted core committed %d set rows, want 1", len(rows))
+	}
+}
+
+// C0b: a clearance-initiated set carries the marker (initiated_by, trigger,
+// clearance_id) and the evidence counts on the committed row; the core keeps
+// the given evidence order (it never sorts or caps).
+func TestClearanceCommitHoldSet_InitiationMarker(t *testing.T) {
+	ctx := context.Background()
+	f := newWatchHoldCommitFixture(t)
+	cid := uuid.NewString()
+	payload := clearanceHoldSetPayload(f.seat, f.seat.Generation, watchClearanceHoldMarker{
+		InitiatedBy: watchClearanceInitiatedBy, Trigger: watchClearanceTriggerPlanSubmitted, ClearanceID: cid})
+	payload.EvidencePaths = []string{"z/a.go", "a/b.go"}
+	payload.EvidenceDroppedInvalid, payload.EvidenceOverflow = 1, 5
+	base := f.params()
+	base.Category = CategoryRunDispatchHoldCleared // the core forces the set category
+	entry, err := f.s.clearanceCommitHoldSet(ctx, nil, f.seat, base, payload, clearanceHoldAdmit)
+	if err != nil || entry == nil {
+		t.Fatalf("core: entry %v, err %v", entry, err)
+	}
+	rows := f.aud.untilMergedRowsOf(f.runID, CategoryRunDispatchHoldSet)
+	if len(rows) != 1 {
+		t.Fatalf("set rows = %d, want 1", len(rows))
+	}
+	got := clearanceHoldPayloadOf(t, rows[0])
+	if got.InitiatedBy != watchClearanceInitiatedBy || got.Trigger != watchClearanceTriggerPlanSubmitted || got.ClearanceID != cid {
+		t.Fatalf("marker = %+v, want clearance_trigger / plan_submitted / %s", got.watchClearanceHoldMarker, cid)
+	}
+	if got.Reason != watchClearanceHoldReason || got.EvidenceDroppedInvalid != 1 || got.EvidenceOverflow != 5 {
+		t.Fatalf("reason %q, dropped %d, overflow %d; want the fixed reason, 1, 5", got.Reason, got.EvidenceDroppedInvalid, got.EvidenceOverflow)
+	}
+	if strings.Join(got.EvidencePaths, ",") != "z/a.go,a/b.go" {
+		t.Fatalf("evidence = %v, want the given order", got.EvidencePaths)
+	}
+}
+
+// U2: the trigger's evidence bound drops invalid paths (counted), dedupes,
+// sorts and keeps the first holdEvidenceMaxPaths (the rest counted).
+func TestClearanceBoundEvidencePaths(t *testing.T) {
+	var in []string
+	for i := 25; i >= 1; i-- {
+		in = append(in, fmt.Sprintf("p/f%02d.go", i))
+	}
+	in = append(in, "../x")
+	got, dropped, overflow := clearanceBoundEvidencePaths(in)
+	if len(got) != holdEvidenceMaxPaths || dropped != 1 || overflow != 5 {
+		t.Fatalf("bounded %d paths, dropped %d, overflow %d; want %d, 1, 5", len(got), dropped, overflow, holdEvidenceMaxPaths)
+	}
+	for i, p := range got {
+		if want := fmt.Sprintf("p/f%02d.go", i+1); p != want {
+			t.Fatalf("bounded[%d] = %q, want %q (the lowest sorted valid paths)", i, p, want)
+		}
+	}
+	got, dropped, overflow = clearanceBoundEvidencePaths([]string{"b.go", "a.go", "b.go", "/abs", ""})
+	if strings.Join(got, ",") != "a.go,b.go" || dropped != 2 || overflow != 0 {
+		t.Fatalf("dedupe row: %v dropped %d overflow %d; want [a.go b.go] 2 0", got, dropped, overflow)
+	}
+	if got, dropped, overflow = clearanceBoundEvidencePaths(nil); len(got) != 0 || dropped != 0 || overflow != 0 {
+		t.Fatalf("empty row: %v %d %d", got, dropped, overflow)
+	}
+}
+
+// L3: a seat VERB set keeps the request's evidence order on the committed
+// row: the core never sorts.
+func TestRunDispatchHold_VerbEvidenceOrderPreserved(t *testing.T) {
+	f := newWatchHoldHandlerFixture(t, 1)
+	r := f.rr.seedRun()
+	body := `{"action":"set","reason":"watch: order","expires_in_minutes":30,"evidence_paths":["z/a.go","a/b.go","m/c.go"]}`
+	if w := f.post(t, r.ID, body, f.asWatch); w.Code != http.StatusOK {
+		t.Fatalf("set = %d %s", w.Code, w.Body.String())
+	}
+	rows := f.aud.untilMergedRowsOf(r.ID, CategoryRunDispatchHoldSet)
+	if len(rows) != 1 {
+		t.Fatalf("set rows = %d, want 1", len(rows))
+	}
+	if got := clearanceHoldPayloadOf(t, rows[0]).EvidencePaths; strings.Join(got, ",") != "z/a.go,a/b.go,m/c.go" {
+		t.Fatalf("stored evidence = %v, want the request order z/a.go,a/b.go,m/c.go", got)
+	}
+}
+
+// W5: the rerouted seat verb set writes exactly one set row whose payload KEY
+// SET is today's (no marker or evidence count keys), and a grant-less seat
+// still gets the route's refusal (403 watch_grant_not_held), nothing recorded.
+func TestRunDispatchHold_VerbSeatSetUnchanged(t *testing.T) {
+	f := newWatchHoldHandlerFixture(t, 1)
+	r := f.rr.seedRun()
+	if w := f.post(t, r.ID, watchHoldHandlerValidSet, f.asWatch); w.Code != http.StatusOK {
+		t.Fatalf("set = %d %s", w.Code, w.Body.String())
+	}
+	rows := f.aud.untilMergedRowsOf(r.ID, CategoryRunDispatchHoldSet)
+	if len(rows) != 1 {
+		t.Fatalf("set rows = %d, want 1", len(rows))
+	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(rows[0].Payload, &keys); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for k := range keys {
+		got = append(got, k)
+	}
+	sort.Strings(got)
+	if want := []string{"action", "actor", "evidence_paths", "expires_at", "reason", "setter"}; strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("verb set payload keys = %v, want %v", got, want)
+	}
+
+	grantless := f.seat
+	grantless.Grants = []string{watchseat.GrantAllStop}
+	grantless.DelayThresholdMinutes = nil
+	other := f.rr.seedRun()
+	req := httptest.NewRequest(http.MethodPost, "/v0/runs/"+other.ID.String()+"/dispatch-hold", strings.NewReader(watchHoldHandlerValidSet))
+	w := httptest.NewRecorder()
+	if _, ok := f.s.fenceWatchSeat(w, req, Identity{Subject: grantless.Subject(), TokenID: grantless.TokenID}, &grantless); ok {
+		t.Fatal("the route admitted a seat without hold_dispatch")
+	}
+	watchHoldHandlerWant(t, w, http.StatusForbidden, "watch_grant_not_held")
+	if n := watchHoldHandlerCount(f, other.ID, CategoryRunDispatchHoldSet); n != 0 {
+		t.Fatalf("grant-less route committed %d set rows, want 0", n)
+	}
+}
+
+// L6: the verb cannot stamp initiated_by: a seat body carrying it is 400
+// validation_failed (unknown field) and no set row is read back.
+func TestRunDispatchHold_VerbCannotStampInitiatedBy(t *testing.T) {
+	f := newWatchHoldHandlerFixture(t, 1)
+	r := f.rr.seedRun()
+	body := `{"action":"set","reason":"watch: x","expires_in_minutes":30,"evidence_paths":["p/a.go"],"initiated_by":"clearance_trigger"}`
+	watchHoldHandlerWant(t, f.post(t, r.ID, body, f.asWatch), http.StatusBadRequest, "validation_failed")
+	if n := watchHoldHandlerCount(f, r.ID, CategoryRunDispatchHoldSet); n != 0 {
+		t.Fatalf("set rows = %d, want 0", n)
+	}
+}
+
+// clearanceHoldClears returns runID's committed cleared rows.
+func clearanceHoldClears(f *watchHoldCommitFixture, runID uuid.UUID) []audit.ChainAppendParams {
+	return f.aud.untilMergedRowsOf(runID, CategoryRunDispatchHoldCleared)
+}
+
+// V6: two subjects, same seat generation: a MANUAL watch-set episode (no
+// marker) is not released (no cleared row read back), a clearance episode
+// is, and its cleared row carries the fixed reason, release manual, cleared
+// setter kind watch, the seat's subject and the marker, with no authority.
+func TestClearanceCommitHoldRelease_OnlyClearanceEpisodes(t *testing.T) {
+	ctx := context.Background()
+	f := newWatchHoldCommitFixture(t)
+	manualRun, clearRun := uuid.New(), uuid.New()
+	manual := clearanceHoldSetPayload(f.seat, f.seat.Generation, watchClearanceHoldMarker{})
+	manual.Reason = "watch: manual"
+	manualSeq := clearanceHoldSeedSet(t, f, manualRun, manual)
+	cid := uuid.NewString()
+	clearSeq := clearanceHoldSeedSet(t, f, clearRun, clearanceHoldSetPayload(f.seat, f.seat.Generation, watchClearanceHoldMarker{
+		InitiatedBy: watchClearanceInitiatedBy, Trigger: watchClearanceTriggerPlanSubmitted, ClearanceID: cid}))
+
+	// The manual episode is passed its OWN (empty) clearance_id, so only
+	// clearanceEpisodeReleasable can refuse it (the clearance_id match admits).
+	if _, err := f.s.clearanceCommitHoldRelease(ctx, nil, f.seat, manualRun, manualSeq, "", watchClearanceTriggerPlanSubmitted); !errors.Is(err, errWatchClearanceNotReleasable) {
+		t.Fatalf("manual episode release: err = %v, want errWatchClearanceNotReleasable", err)
+	}
+	if n := len(clearanceHoldClears(f, manualRun)); n != 0 {
+		t.Fatalf("manual episode: %d cleared rows, want 0", n)
+	}
+
+	entry, err := f.s.clearanceCommitHoldRelease(ctx, nil, f.seat, clearRun, clearSeq, cid, watchClearanceTriggerAmendmentPending)
+	if err != nil || entry == nil {
+		t.Fatalf("clearance episode release: entry %v, err %v", entry, err)
+	}
+	rows := clearanceHoldClears(f, clearRun)
+	if len(rows) != 1 {
+		t.Fatalf("clearance episode: %d cleared rows, want 1", len(rows))
+	}
+	got := clearanceHoldPayloadOf(t, rows[0])
+	if got.Reason != watchClearanceReleaseReason || got.Release != dispatchHoldReleaseManual || got.ClearedSetterKind != dispatchHoldSetterWatch ||
+		got.ClearsSetSequence != clearSeq || got.Actor != f.seat.Subject() || *rows[0].ActorSubject != f.seat.Subject() {
+		t.Fatalf("cleared row = %+v; want the fixed release by %s of %d", got, f.seat.Subject(), clearSeq)
+	}
+	if got.InitiatedBy != watchClearanceInitiatedBy || got.Trigger != watchClearanceTriggerAmendmentPending || got.ClearanceID != cid {
+		t.Fatalf("cleared marker = %+v", got.watchClearanceHoldMarker)
+	}
+	if got.Authority != nil {
+		t.Fatalf("a granted release stamped authority %+v, want none", got.Authority)
+	}
+}
+
+// V6: the release guard refuses, recording nothing, an episode of another
+// seat generation, a clearance_id other than the one decided on, and an
+// observed episode that is no longer the active one.
+func TestClearanceCommitHoldRelease_OtherGenerationRefused(t *testing.T) {
+	ctx := context.Background()
+	marker := func(cid string) watchClearanceHoldMarker {
+		return watchClearanceHoldMarker{InitiatedBy: watchClearanceInitiatedBy, Trigger: watchClearanceTriggerPlanSubmitted, ClearanceID: cid}
+	}
+	t.Run("other generation", func(t *testing.T) {
+		f := newWatchHoldCommitFixture(t)
+		cid := uuid.NewString()
+		seq := clearanceHoldSeedSet(t, f, f.runID, clearanceHoldSetPayload(f.seat, f.seat.Generation+1, marker(cid)))
+		if _, err := f.s.clearanceCommitHoldRelease(ctx, nil, f.seat, f.runID, seq, cid, watchClearanceTriggerPlanSubmitted); !errors.Is(err, errWatchClearanceNotReleasable) {
+			t.Fatalf("err = %v, want errWatchClearanceNotReleasable", err)
+		}
+		if n := len(clearanceHoldClears(f, f.runID)); n != 0 {
+			t.Fatalf("%d cleared rows, want 0", n)
+		}
+	})
+	t.Run("different clearance id", func(t *testing.T) {
+		f := newWatchHoldCommitFixture(t)
+		seq := clearanceHoldSeedSet(t, f, f.runID, clearanceHoldSetPayload(f.seat, f.seat.Generation, marker(uuid.NewString())))
+		if _, err := f.s.clearanceCommitHoldRelease(ctx, nil, f.seat, f.runID, seq, uuid.NewString(), watchClearanceTriggerPlanSubmitted); !errors.Is(err, errWatchClearanceNotReleasable) {
+			t.Fatalf("err = %v, want errWatchClearanceNotReleasable", err)
+		}
+		if n := len(clearanceHoldClears(f, f.runID)); n != 0 {
+			t.Fatalf("%d cleared rows, want 0", n)
+		}
+	})
+	t.Run("observed episode moved", func(t *testing.T) {
+		f := newWatchHoldCommitFixture(t)
+		oldCID := uuid.NewString()
+		oldSeq := clearanceHoldSeedSet(t, f, f.runID, clearanceHoldSetPayload(f.seat, f.seat.Generation, marker(oldCID)))
+		cleared := runDispatchHoldAuditPayload{Action: runDispatchHoldActionClear, Reason: "human", Actor: "github:human", ClearsSetSequence: oldSeq}
+		watchHoldHandlerSeed(t, f.aud, f.runID, CategoryRunDispatchHoldCleared, audit.ActorUser, "github:human", cleared)
+		clearanceHoldSeedSet(t, f, f.runID, clearanceHoldSetPayload(f.seat, f.seat.Generation, marker(uuid.NewString())))
+		if _, err := f.s.clearanceCommitHoldRelease(ctx, nil, f.seat, f.runID, oldSeq, oldCID, watchClearanceTriggerPlanSubmitted); !errors.Is(err, errRunDispatchHoldEpisodeMoved) {
+			t.Fatalf("err = %v, want errRunDispatchHoldEpisodeMoved", err)
+		}
+		if n := len(clearanceHoldClears(f, f.runID)); n != 1 {
+			t.Fatalf("%d cleared rows, want only the seeded 1", n)
+		}
+	})
+}
+
+// L6 / Y7: a release by a seat WITHOUT hold_dispatch still ends its own
+// clearance episode and stamps authority {kind clearance_release_no_grant}.
+// The grant-less seat is HAND-BUILT: seat grants are immutable (migration
+// 0123 watch_seats_refuse_update), so production cannot produce it.
+func TestClearanceCommitHoldRelease_GrantlessMarksAuthority(t *testing.T) {
+	ctx := context.Background()
+	f := newWatchHoldCommitFixture(t)
+	cid := uuid.NewString()
+	seq := clearanceHoldSeedSet(t, f, f.runID, clearanceHoldSetPayload(f.seat, f.seat.Generation, watchClearanceHoldMarker{
+		InitiatedBy: watchClearanceInitiatedBy, Trigger: watchClearanceTriggerPlanSubmitted, ClearanceID: cid}))
+	grantless := f.seat
+	grantless.Grants = nil
+	grantless.DelayThresholdMinutes = nil
+	if _, err := f.s.clearanceCommitHoldRelease(ctx, nil, grantless, f.runID, seq, cid, watchClearanceTriggerPlanSubmitted); err != nil {
+		t.Fatalf("grant-less release: %v", err)
+	}
+	rows := clearanceHoldClears(f, f.runID)
+	if len(rows) != 1 {
+		t.Fatalf("cleared rows = %d, want 1", len(rows))
+	}
+	if got := clearanceHoldPayloadOf(t, rows[0]); got.Authority == nil || got.Authority.Kind != watchClearanceAuthorityNoGrant {
+		t.Fatalf("authority = %+v, want kind %s", got.Authority, watchClearanceAuthorityNoGrant)
+	}
 }
