@@ -244,8 +244,9 @@ func TestDropCampaignDependencies_RepoInvisibleRefusedWritesNothing(t *testing.T
 	c := seedDropFixture(h, campaign.ItemStateCancelled)
 	h.repo.accounts[c.ID] = testOperatorAccountID
 	w := postDrop(t, h.s, c.ID.String(), dropExternal999, testOperatorIdentity())
-	if w.Code == http.StatusOK || vis.callCount() == 0 {
-		t.Fatalf("drop = %d %s (visibility asked %d times), want a visibility refusal", w.Code, w.Body.String(), vis.callCount())
+	wantDropCode(t, w, http.StatusForbidden, "repo_forbidden")
+	if vis.callCount() == 0 {
+		t.Errorf("visibility asked %d times, want the refusal to come from the visibility check", vis.callCount())
 	}
 	assertDropNothingWritten(t, h, c, fixtureDeps, h.aud.count(categoryCampaignDependenciesDropped))
 }

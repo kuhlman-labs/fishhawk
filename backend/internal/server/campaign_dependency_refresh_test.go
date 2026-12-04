@@ -1309,6 +1309,52 @@ func TestRefresh_DroppedEdgeClosingCycleReportsNoCycle(t *testing.T) {
 	}
 }
 
+// TestRefresh_RacingDropOfCycleEdgeReportsNoCycle (approval condition C3,
+// racing arm): the refresh reads the (empty) dropped set and observes
+// issue:11 -> issue:10, which closes a cycle with the persisted issue:10 ->
+// issue:11 (issue:10 is cancelled, so the edge onto it is droppable). Inside
+// AppendCampaignItems, before the adapter's lock, the operator's drop of that
+// edge commits, so only the under-lock filter skips it; the kept issue:11 ->
+// issue:12 forces the write. Neither the response's cycle_members nor the
+// campaign_dependencies_refreshed payload may name the cycle: both derive from
+// what was applied, not from the pre-write additions.
+func TestRefresh_RacingDropOfCycleEdgeReportsNoCycle(t *testing.T) {
+	h := newRefreshHarness(t, Config{})
+	h.rr.snapshot = true
+	c := h.seed(
+		cItem("issue:10", []string{"issue:11"}, campaign.ItemStateCancelled),
+		cItem("issue:11", nil, campaign.ItemStatePending),
+		cItem("issue:12", nil, campaign.ItemStateSucceeded),
+	)
+	b := h.repo.itemByRef(c.ID, "issue:11")
+	h.res.deps[11] = []int{10, 12}
+	h.rr.beforeAppend = func() {
+		h.repo.mu.Lock()
+		h.repo.droppedDeps = map[uuid.UUID][]string{b.ID: {"issue:10"}} // the racing drop, by construction
+		h.repo.mu.Unlock()
+	}
+	st := mustStatus(t, h.s, c.ID)
+	if n := h.rr.appendCount(); n != 1 {
+		t.Fatalf("AppendCampaignItems calls = %d, want exactly 1 (the pre-filter did not see the drop)", n)
+	}
+	if got := h.itemDeps(c.ID, "issue:11"); !reflect.DeepEqual(got, []string{"issue:12"}) {
+		t.Errorf("issue:11 depends_on = %v, want [issue:12] (the under-lock filter skips the dropped edge)", got)
+	}
+	if cm := st.DependencyRefresh.CycleMembers; len(cm) != 0 {
+		t.Errorf("cycle_members = %v, want none (the cycle was closed only by the edge dropped under the lock)", cm)
+	}
+	rows := h.auditPayloads(categoryCampaignDependenciesRefreshed)
+	if len(rows) != 1 {
+		t.Fatalf("refreshed rows = %d, want 1", len(rows))
+	}
+	if cm, _ := rows[0]["cycle_members"].([]any); len(cm) != 0 {
+		t.Errorf("audit cycle_members = %v, want none", cm)
+	}
+	if strings.Contains(mustJSON(t, rows[0]["added"]), "issue:10\"") {
+		t.Errorf("audit added = %v names the dropped edge", rows[0]["added"])
+	}
+}
+
 // TestRefresh_RestartAfterDropDoesNotRestoreEdge (approval condition C2):
 // drop A -> T with T cancelled, restart T, refresh with the tracker still
 // reporting A -> T: the recorded drop is permanent, so A stays released.
@@ -1394,8 +1440,9 @@ func TestStart_NoNewEdgeStartsUnderDroppedReadFault(t *testing.T) {
 // clock: t0 a status poll caches the unrecorded hold {issue:10: [issue:999]};
 // t0+1s a start persists issue:999 (the start bypasses the gate, so the slot
 // still caches it) and is refused; t0+2s the operator drops it. The caller
-// then replays the cached hold inside the 30 s interval.
-func cachedHoldDroppedFixture(t *testing.T) (*Server, *refreshRepo, *campaign.Campaign, *testClock) {
+// then replays the cached hold, inside the 30 s interval or (with the
+// returned resolver failing the tracker read) past it.
+func cachedHoldDroppedFixture(t *testing.T) (*Server, *refreshRepo, *campaign.Campaign, *testClock, *appendResolver) {
 	t.Helper()
 	s, rr, _, aud, res := newRefreshStartServer(t)
 	clk := &testClock{t: time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC)}
@@ -1421,7 +1468,7 @@ func cachedHoldDroppedFixture(t *testing.T) (*Server, *refreshRepo, *campaign.Ca
 		t.Fatalf("t0+2s drop = %d %s, want 200 eligible", w.Code, w.Body.String())
 	}
 	clk.advance(time.Second)
-	return s, rr, c, clk
+	return s, rr, c, clk, res
 }
 
 // TestStatus_CachedHoldDoesNotReblockDroppedEdge: a status read inside the
@@ -1430,7 +1477,7 @@ func cachedHoldDroppedFixture(t *testing.T) (*Server, *refreshRepo, *campaign.Ca
 // in dependency_refresh.added (C1.6). Two concurrent replays run under -race
 // to prove the filter never mutates the slot's shared hold (condition C4).
 func TestStatus_CachedHoldDoesNotReblockDroppedEdge(t *testing.T) {
-	s, _, c, _ := cachedHoldDroppedFixture(t)
+	s, _, c, _, _ := cachedHoldDroppedFixture(t)
 	assertReleased := func(phase string, code int, body []byte) {
 		t.Helper()
 		var st refreshStatusBody
@@ -1499,7 +1546,7 @@ func firstID(m map[uuid.UUID][]string) uuid.UUID {
 // recorded drops cannot be read keeps the hold and warns (fails toward
 // blocked).
 func TestStatus_CachedHoldDroppedReadErrorKeepsHold(t *testing.T) {
-	s, rr, c, _ := cachedHoldDroppedFixture(t)
+	s, rr, c, _, _ := cachedHoldDroppedFixture(t)
 	rr.mu.Lock()
 	rr.fakeCampaignRepo.mu.Lock()
 	rr.listDroppedErr = errors.New("dropped read failed")
@@ -1514,5 +1561,34 @@ func TestStatus_CachedHoldDroppedReadErrorKeepsHold(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(st.DependencyRefresh.Warnings, " | "), "drops could not be read") {
 		t.Errorf("warnings = %v, want the dropped-read warning", st.DependencyRefresh.Warnings)
+	}
+}
+
+// TestStatus_DeferredHoldDoesNotReblockDroppedEdge: the DEFERRED status return
+// path. The cached hold {issue:10: [issue:999]} outlives the drop; a poll PAST
+// the 30 s interval acquires the gate, its tracker read fails, so release()
+// keeps the hold and carryInto replays it. Only the deferred
+// excludeDroppedFromHold stops issue:10 re-blocking on the dropped edge.
+func TestStatus_DeferredHoldDoesNotReblockDroppedEdge(t *testing.T) {
+	s, _, c, clk, res := cachedHoldDroppedFixture(t)
+	clk.advance(campaignDependencyRefreshMinInterval)
+	res.mu.Lock()
+	res.err = errors.New("tracker unavailable")
+	res.mu.Unlock()
+	code, st := getRefreshStatus(t, s, c.ID, refreshWriteIdentity(testOperatorAccountID))
+	if code != http.StatusOK || st.DependencyRefresh == nil {
+		t.Fatalf("status = %d %+v", code, st.DependencyRefresh)
+	}
+	d := st.DependencyRefresh
+	if d.SkippedReason != "" || !d.Performed || !strings.Contains(strings.Join(d.Warnings, " | "), "tracker read failed") {
+		t.Fatalf("dependency_refresh = %+v, want a performed refresh whose tracker read failed (the deferred path)", d)
+	}
+	if !containsRef(st.Rollup.Eligible, "issue:10") {
+		t.Errorf("rollup eligible = %v, want issue:10 (the carried hold re-blocked a dropped edge)", st.Rollup.Eligible)
+	}
+	for _, a := range d.Added {
+		if containsRef(a.Refs, "issue:999") {
+			t.Errorf("dependency_refresh.added = %+v names the dropped edge", d.Added)
+		}
 	}
 }

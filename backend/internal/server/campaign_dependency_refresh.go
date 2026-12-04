@@ -542,7 +542,9 @@ func (s *Server) applyObservedDependencies(ctx context.Context, c *campaign.Camp
 				return nil // every target started under the lock: nothing written
 			}
 			added := make([]map[string]any, 0, len(out.Added))
+			recorded := make(map[uuid.UUID][]string, len(out.Added))
 			for _, a := range out.Added {
+				recorded[a.ItemID] = a.Refs
 				ext := []string{}
 				for _, ref := range a.Refs {
 					if containsRef(external[a.IssueRef], ref) {
@@ -558,7 +560,9 @@ func (s *Server) applyObservedDependencies(ctx context.Context, c *campaign.Camp
 				"added":           added,
 				"skipped_started": nonNilStrings(out.SkippedStarted),
 				"unparsable":      nonNilStrings(res.Unparsable),
-				"cycle_members":   nonNilStrings(res.CycleMembers),
+				// From what is being written, not the pre-write additions: an
+				// edge the under-lock filter skipped closes no reported cycle.
+				"cycle_members": nonNilStrings(heldCycleMembers(members, recorded)),
 			})
 		},
 	})
@@ -574,12 +578,13 @@ func (s *Server) applyObservedDependencies(ctx context.Context, c *campaign.Camp
 	res.SkippedStarted = out.SkippedStarted
 	// Re-describe from what was actually written, after EVERY append: an item
 	// that started, or an edge the adapter's under-lock dropped-edge filter
-	// skipped, is never reported as added or held.
+	// skipped, is never reported as added, held or on a cycle.
 	applied := make(map[uuid.UUID][]string, len(out.Added))
 	for _, a := range out.Added {
 		applied[a.ItemID] = a.Refs
 	}
 	res.observed = applied
+	res.CycleMembers = heldCycleMembers(members, applied)
 	res.Added = describeAdditions(members, applied, external)
 	return res, nil
 }
