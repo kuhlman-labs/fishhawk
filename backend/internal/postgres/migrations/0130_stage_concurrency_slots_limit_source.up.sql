@@ -1,4 +1,4 @@
--- 0129: stage_concurrency_slots limit provenance (ADR-154 D3, #5745). Each
+-- 0130: stage_concurrency_slots limit provenance (ADR-154 D3, #5745). Each
 -- slot row records WHERE its slot_limit came from, beside the limit itself.
 -- backend/internal/concurrency is the only writer; its README § "Limit
 -- provenance (ADR-154 D3)" is the contract.

@@ -90,7 +90,7 @@ func TestRecordedLimitSource(t *testing.T) {
 		in   pgtype.Text
 		want string
 	}{
-		{"NULL (pre-0129 row)", pgtype.Text{}, LimitSourceUnavailable},
+		{"NULL (pre-0130 row)", pgtype.Text{}, LimitSourceUnavailable},
 		{"spec", pgtype.Text{String: LimitSourceSpec, Valid: true}, LimitSourceSpec},
 		{"declaration", pgtype.Text{String: LimitSourceDeclaration, Valid: true}, LimitSourceDeclaration},
 		{"fishhawkd_default", pgtype.Text{String: LimitSourceFishhawkdDefault, Valid: true}, LimitSourceFishhawkdDefault},
@@ -103,7 +103,7 @@ func TestRecordedLimitSource(t *testing.T) {
 }
 
 // TestRequestValidate_LimitProvenance calls validate() directly, with no
-// database, so the 0129 CHECKs cannot mask a missing Go check: each refusal
+// database, so the 0130 CHECKs cannot mask a missing Go check: each refusal
 // row is a request that is valid in every other respect. COUNTERFACTUAL:
 // delete the g.Provenance.validate() call in Request.validate → every refusal
 // row reddens on "validate() = nil".
@@ -170,7 +170,7 @@ func TestRequestValidate_LimitProvenance(t *testing.T) {
 // populated row pins the round trip of all three columns at once.
 // COUNTERFACTUAL (C2): swapping any NULLIF to sentinel-first
 // (NULLIF(”, g.src), NULLIF(”, g.ign), NULLIF(0, g.ign_lim)) writes the
-// sentinel for a populated row, which the 0129 CHECK refuses → the admit
+// sentinel for a populated row, which the 0130 CHECK refuses → the admit
 // assertion reddens.
 func TestAdmit_RecordsLimitProvenancePerGroup(t *testing.T) {
 	f := newFixture(t)
@@ -289,7 +289,7 @@ func TestAdmit_LimitSourceTracksLatestEvaluation(t *testing.T) {
 // TestStatusForStages_UnrecordedSourceReadsUnavailable: a row whose source
 // was never recorded reads `unavailable` with no ignored declaration, on a
 // held and a queued status alike. The held fixture is admitted with a full
-// trio and then nulled (the pre-0129 row shape), so a reading that reused the
+// trio and then nulled (the pre-0130 row shape), so a reading that reused the
 // request or guessed `default` would differ from the recorded NULL.
 func TestStatusForStages_UnrecordedSourceReadsUnavailable(t *testing.T) {
 	f := newFixture(t)
@@ -309,7 +309,7 @@ WHERE stage_id = ANY($1)`, []uuid.UUID{held.ID, queued.ID})
 	}
 }
 
-// TestSlotRow_LimitSourceCheckRefusesOutOfVocabulary pins the 0129 CHECKs
+// TestSlotRow_LimitSourceCheckRefusesOutOfVocabulary pins the 0130 CHECKs
 // against raw writes that bypass validate(): each out-of-vocabulary value is
 // refused with check_violation (23514), and every shape the store writes is
 // accepted. COUNTERFACTUAL: remove the migration's limit_source CHECK on a

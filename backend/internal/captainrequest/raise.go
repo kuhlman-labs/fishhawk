@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -58,17 +59,21 @@ type RaiseResult struct {
 //     superseding raise, which leaves the open count unchanged (D4);
 //  7. REFERENCES: every run, campaign and request reference, in blocks and
 //     in retire_when, must resolve in the request's account AND repository
-//     (D5), else ErrReferenceNotFound; a store-owned predicate that already
-//     holds (expires_at not after now, request_closed on a terminal request
-//     or on the request being superseded) is ErrPredicateMet; an expires_at
-//     past the horizon is ErrInvalid (RuleBeyondHorizon);
+//     (D5), else ErrReferenceNotFound; a predicate that already holds
+//     (expires_at not after now, request_closed on a terminal request or on
+//     the request being superseded, and run_terminal, run_merged or
+//     campaign_terminal read through its source) is ErrPredicateMet; an
+//     expires_at past the horizon is ErrInvalid (RuleBeyondHorizon);
 //  8. takes allocLockKey(account, kind), allocates MAX(number)+1 read from
 //     the CHAIN, and appends captain_request_raised;
 //  9. when superseding, appends the target's captain_request_retired
 //     (predicate superseded, superseded_by the new ID, evidence the raised
 //     entry's sequence) as the system actor;
 //  10. projects every request it appended for with the monotonic Upsert of
-//     the post-append fold.
+//     the post-append fold;
+//  11. AFTER the transaction committed, fires the Desk's request-terminal
+//     observer for a superseded target, so the evaluator's request_closed
+//     cascade runs in its own transactions holding none of these locks.
 //
 // Every refusal appends nothing. The subject lock plus the chain re-read of
 // the target under its request lock are the SOLE collapse, topic, cap and
@@ -85,31 +90,66 @@ func (d *Desk) Raise(ctx context.Context, p RaiseParams) (*RaiseResult, error) {
 	}
 	in := cloneInput(p.Input)
 	canonicalize(in)
+	canonicalizeUUIDRefs(in)
 
-	var out *RaiseResult
+	var (
+		out        *RaiseResult
+		superseded *ID
+	)
 	err := d.withTenant(ctx, p.AccountID, func(tx pgx.Tx) error {
-		res, err := d.raiseTx(ctx, tx, p.AccountID, p.Actor, in)
-		out = res
+		res, target, err := d.raiseTx(ctx, tx, p.AccountID, p.Actor, in)
+		out, superseded = res, target
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
+	if superseded != nil {
+		d.notifyTerminal(ctx, p.AccountID, in.Repository, *superseded)
+	}
 	return out, nil
 }
 
-func (d *Desk) raiseTx(ctx context.Context, tx pgx.Tx, account *uuid.UUID, actor Actor, in *RaiseInput) (*RaiseResult, error) {
+// canonicalizeUUIDRefs rewrites every run and campaign retire_when reference
+// to uuid.UUID.String()'s lower-case form, on the raise's own copy, so the
+// evaluator's JSONB containment on the canonical text (evaluate.go) matches
+// every raise whatever case the raiser used. ValidateRaise has already
+// admitted only the hyphenated form, so a parse failure is unreachable and
+// leaves the reference as it is.
+func canonicalizeUUIDRefs(in *RaiseInput) {
+	for i, w := range in.RetireWhen {
+		switch w.Predicate {
+		case PredicateRunMerged, PredicateRunTerminal, PredicateCampaignTerminal:
+			if id, err := uuid.Parse(w.Ref); err == nil {
+				in.RetireWhen[i].Ref = id.String()
+			}
+		}
+	}
+}
+
+// raiseTx returns the raise's result and, when it superseded a request, that
+// request's ID for the post-commit observer.
+func (d *Desk) raiseTx(ctx context.Context, tx pgx.Tx, account *uuid.UUID, actor Actor, in *RaiseInput) (*RaiseResult, *ID, error) {
+	res, target, err := d.raiseLocked(ctx, tx, account, actor, in)
+	if err != nil || target == nil {
+		return res, nil, err
+	}
+	id := target.ID()
+	return res, &id, nil
+}
+
+func (d *Desk) raiseLocked(ctx context.Context, tx pgx.Tx, account *uuid.UUID, actor Actor, in *RaiseInput) (*RaiseResult, *Request, error) {
 	repo := in.Repository
 	if err := lockXact(ctx, tx, subjectLockKey(account, repo, actor.Subject), "subject"); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	entries, err := readRepositoryEntries(ctx, tx, account, repo)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	folded, err := fold(entries)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if d.afterChainRead != nil {
 		d.afterChainRead(ctx)
@@ -124,22 +164,22 @@ func (d *Desk) raiseTx(ctx context.Context, tx pgx.Tx, account *uuid.UUID, actor
 	// Collapse is checked first: before topic, supersession and the cap (D4).
 	want, err := semanticKey(in)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, r := range mine {
 		got, err := semanticKey(r.Raised.Input())
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if got == want {
-			return &RaiseResult{Request: r, Collapsed: true}, nil
+			return &RaiseResult{Request: r, Collapsed: true}, nil, nil
 		}
 	}
 
 	if in.Topic != "" {
 		for _, r := range mine {
 			if r.Raised.Topic == in.Topic && in.Supersedes != r.ID().String() {
-				return nil, fmt.Errorf("%w: %s", ErrTopicOpen, QualifiedRef(repo, r.ID()))
+				return nil, nil, fmt.Errorf("%w: %s", ErrTopicOpen, QualifiedRef(repo, r.ID()))
 			}
 		}
 	}
@@ -148,24 +188,24 @@ func (d *Desk) raiseTx(ctx context.Context, tx pgx.Tx, account *uuid.UUID, actor
 	if in.Supersedes != "" {
 		target, err = lockTarget(ctx, tx, account, repo, actor, in.Supersedes)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
 	if target == nil && len(mine) >= d.limits.Cap {
-		return nil, fmt.Errorf("%w: %d open in %s", ErrCapReached, len(mine), repo)
+		return nil, nil, fmt.Errorf("%w: %d open in %s", ErrCapReached, len(mine), repo)
 	}
 
 	if err := d.resolveReferences(ctx, tx, account, repo, in, target); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if err := lockXact(ctx, tx, allocLockKey(account, in.Kind), "alloc"); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	n, err := maxNumber(ctx, tx, account, in.Kind)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if d.afterCounterRead != nil {
 		d.afterCounterRead(ctx)
@@ -177,7 +217,7 @@ func (d *Desk) raiseTx(ctx context.Context, tx pgx.Tx, account *uuid.UUID, actor
 		Payload: NewRaisedPayload(id, in),
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if target != nil {
 		if _, err := appendEntry(ctx, tx, AppendParams{
@@ -187,27 +227,27 @@ func (d *Desk) raiseTx(ctx context.Context, tx pgx.Tx, account *uuid.UUID, actor
 				Evidence: Evidence{Sequence: raised.Sequence},
 			},
 		}); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	// The hook runs after EVERY append of the raise, so a failure here proves
 	// the raised and retired entries commit or roll back together.
 	if d.afterRaisedAppend != nil {
 		if err := d.afterRaisedAppend(ctx); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
 	r, err := project(ctx, tx, account, repo, id)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if target != nil {
 		if _, err := project(ctx, tx, account, repo, target.ID()); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return &RaiseResult{Request: r}, nil
+	return &RaiseResult{Request: r}, target, nil
 }
 
 // lockTarget takes the supersession target's request lock and re-reads it
@@ -244,9 +284,11 @@ const (
 
 // resolveReferences resolves every run, campaign and request reference in
 // blocks and retire_when within the request's account and repository, and
-// refuses the store-owned predicates that already hold. issue and
-// pull_request blocks are display references and are not resolved. The run
-// and campaign predicates' "already met" checks are the evaluator's (#5935).
+// refuses every predicate that already holds (ADR-159 D4: "a predicate
+// already true at raise is refused"). issue and pull_request blocks are
+// display references and are not resolved. The run and campaign predicates
+// are read through the SAME source the evaluator's Recheck runs
+// (predicates.go), so the raise and the evaluator never disagree.
 func (d *Desk) resolveReferences(ctx context.Context, tx pgx.Tx, account *uuid.UUID, repo string, in *RaiseInput, target *Request) error {
 	for i, b := range in.Blocks {
 		field := fmt.Sprintf("blocks[%d].ref", i)
@@ -273,8 +315,14 @@ func (d *Desk) resolveReferences(ctx context.Context, tx pgx.Tx, account *uuid.U
 			if err := resolveRow(ctx, tx, runInScopeSQL, field+".ref", w.Ref, account, repo); err != nil {
 				return err
 			}
+			if err := refuseIfHolds(ctx, tx, account, repo, field, w, now); err != nil {
+				return err
+			}
 		case PredicateCampaignTerminal:
 			if err := resolveRow(ctx, tx, campaignInScopeSQL, field+".ref", w.Ref, account, repo); err != nil {
+				return err
+			}
+			if err := refuseIfHolds(ctx, tx, account, repo, field, w, now); err != nil {
 				return err
 			}
 		case PredicateRequestClosed:
@@ -302,6 +350,21 @@ func (d *Desk) resolveReferences(ctx context.Context, tx pgx.Tx, account *uuid.U
 				return &FieldError{Field: field + ".at", Rule: RuleBeyondHorizon}
 			}
 		}
+	}
+	return nil
+}
+
+// refuseIfHolds reads a run or campaign predicate through its source. A
+// predicate that holds is ErrPredicateMet; a source error (an unknown state,
+// an unreadable row) refuses the raise with that error, fail closed. Either
+// refusal appends nothing.
+func refuseIfHolds(ctx context.Context, tx pgx.Tx, account *uuid.UUID, repo, field string, w RetirePredicate, now time.Time) error {
+	_, holds, err := source(ctx, tx, account, repo, w, now)
+	if err != nil {
+		return fmt.Errorf("captainrequest: %s: %w", field, err)
+	}
+	if holds {
+		return fmt.Errorf("%w: %s", ErrPredicateMet, field)
 	}
 	return nil
 }

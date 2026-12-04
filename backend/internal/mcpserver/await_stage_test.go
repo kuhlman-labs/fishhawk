@@ -65,6 +65,7 @@ func stageReads(fb *fakeBackend, stageID uuid.UUID) int {
 // --- happy paths ---
 
 func TestAwaitStage_SettledOnFastPath(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "succeeded", true)
@@ -93,6 +94,7 @@ func TestAwaitStage_SettledOnFastPath(t *testing.T) {
 }
 
 func TestAwaitStage_SettlesMidPoll(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "running", false)
@@ -127,6 +129,7 @@ func TestAwaitStage_SettlesMidPoll(t *testing.T) {
 // stageStateIsTerminal(state) instead of the envelope's terminal flag, this
 // stage would never resolve on the fast path and the wait would time out.
 func TestAwaitStage_ParkedStageIsSettled(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	seedStageWait(fb, runID, "implement", "awaiting_approval", true)
@@ -152,6 +155,7 @@ func TestAwaitStage_ParkedStageIsSettled(t *testing.T) {
 }
 
 func TestAwaitStage_DefaultsToImplement(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	seedStageWait(fb, runID, "implement", "succeeded", true)
@@ -171,6 +175,7 @@ func TestAwaitStage_DefaultsToImplement(t *testing.T) {
 // --- timeout ---
 
 func TestAwaitStage_TimeoutIsResumable(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "running", false)
@@ -223,6 +228,7 @@ func TestAwaitStage_TimeoutIsResumable(t *testing.T) {
 // <clamped>s"), so deleting the clamp (raw passthrough) goes red on the
 // over-cap-without-long_wait row (600 -> 99999).
 func TestAwaitStage_TimeoutClampTable(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name        string
 		timeoutSec  int
@@ -290,6 +296,7 @@ func TestAwaitStage_TimeoutClampTable(t *testing.T) {
 // --- run-terminal backstop ---
 
 func TestAwaitStage_RunTerminalBackstop(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	seedStageWait(fb, runID, "implement", "running", false)
@@ -322,6 +329,7 @@ func TestAwaitStage_RunTerminalBackstop(t *testing.T) {
 // read (fast path = read 1 found it unsettled; the pre-loop backstop's final
 // read = read 2).
 func TestAwaitStage_RunTerminalBackstop_FinalReadWins(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "running", false)
@@ -351,6 +359,7 @@ func TestAwaitStage_RunTerminalBackstop_FinalReadWins(t *testing.T) {
 // charge and a mid-poll settlement still resolves. Without the best-effort
 // swallow a GetRun error would fail the wait.
 func TestAwaitStage_BackstopReadFailureKeepsPolling(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "running", false)
@@ -376,6 +385,7 @@ func TestAwaitStage_BackstopReadFailureKeepsPolling(t *testing.T) {
 // --- per-failure-mode / error branches ---
 
 func TestAwaitStage_InvalidRunID(t *testing.T) {
+	t.Parallel()
 	_, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 	// "not-a-uuid" is non-parseable BY CONSTRUCTION, so the red lands on the
@@ -390,6 +400,7 @@ func TestAwaitStage_InvalidRunID(t *testing.T) {
 }
 
 func TestAwaitStage_UnknownStageType(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	// Only a plan stage exists; awaiting implement finds zero matches.
@@ -406,6 +417,7 @@ func TestAwaitStage_UnknownStageType(t *testing.T) {
 }
 
 func TestAwaitStage_AmbiguousStage(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	seedStageWait(fb, runID, "implement", "running", false)
@@ -422,6 +434,7 @@ func TestAwaitStage_AmbiguousStage(t *testing.T) {
 }
 
 func TestAwaitStage_ExplicitStageIDMismatch(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	seedStageWait(fb, runID, "implement", "running", false)
@@ -445,6 +458,7 @@ func TestAwaitStage_ExplicitStageIDMismatch(t *testing.T) {
 }
 
 func TestAwaitStage_TransportErrorSurfaces(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "running", false)
@@ -472,6 +486,7 @@ func TestAwaitStage_TransportErrorSurfaces(t *testing.T) {
 // TestAwaitStage_TransportErrorSurfaces (fast path) and
 // TestAwaitStage_TimeoutIsResumable (deadline-hit disambiguation) do not.
 func TestAwaitStage_PollTransportErrorSurfaces(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "running", false)
@@ -518,6 +533,7 @@ func TestAwaitStage_PollTransportErrorSurfaces(t *testing.T) {
 // cross-package control that CANNOT reference the constant; this unit test now
 // stands on the same independent literal so it holds on a host without Docker.)
 func TestAwaitStage_PerCallWaitStaysUnderClientTimeout(t *testing.T) {
+	t.Parallel()
 	// Separately pin the constant so a change to it is loud here too — this is a
 	// named pin, distinct from the wire-value bound below which does NOT depend
 	// on it.
@@ -575,6 +591,7 @@ func TestAwaitStage_PerCallWaitStaysUnderClientTimeout(t *testing.T) {
 // ticks that COULD emit occur). Deleting the progressToken nil-guard so a
 // heartbeat is emitted without a token fails the notes==0 assertion.
 func TestAwaitStage_NoHeartbeatWithoutToken(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
@@ -639,6 +656,7 @@ func TestAwaitStage_NoHeartbeatWithoutToken(t *testing.T) {
 // NotifyProgress FAILS (a closed session) is swallowed — the wait still
 // resolves settled.
 func TestAwaitStage_HeartbeatFailureDoesNotFailWait(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "running", false)
@@ -670,6 +688,7 @@ func TestAwaitStage_HeartbeatFailureDoesNotFailWait(t *testing.T) {
 // the real MCP boundary: a call carrying a progressToken reports heartbeat=true
 // + the raised 7200 cap and receives at least one keep-alive.
 func TestAwaitStage_SuppliedTokenRaisesCapAndEmits(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
@@ -876,6 +895,7 @@ func TestAwaitStage_ReleasesOnPendingAmendmentMidPoll(t *testing.T) {
 // carries wait=0 (the arm read + the settledness re-check), so no poll tick
 // (which issues ?wait=15) was ever taken.
 func TestAwaitStage_ReleasesOnAmendmentAlreadyPendingAtArmTime(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "running", false)
@@ -928,6 +948,7 @@ func TestAwaitStage_ReleasesOnAmendmentAlreadyPendingAtArmTime(t *testing.T) {
 // reads, because the wait short-circuits before the probe. Moving the probe
 // above the sw.Terminal check drives that count to 1.
 func TestAwaitStage_SettledStageWinsOverPendingAmendment(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "succeeded", true)
@@ -963,6 +984,7 @@ func TestAwaitStage_SettledStageWinsOverPendingAmendment(t *testing.T) {
 // re-check makes this return amendment_pending for a stage that has in fact
 // settled.
 func TestAwaitStage_SettledDuringAmendmentProbeWinsTheRace(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "running", false)
@@ -1006,6 +1028,7 @@ func TestAwaitStage_SettledDuringAmendmentProbeWinsTheRace(t *testing.T) {
 // settledness merely could not be confirmed) rather than failing the wait or
 // dereferencing a nil envelope.
 func TestAwaitStage_AmendmentReleaseSurvivesReCheckReadFailure(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "running", false)
@@ -1040,6 +1063,7 @@ func TestAwaitStage_AmendmentReleaseSurvivesReCheckReadFailure(t *testing.T) {
 // branch: a row carrying no paths must render "(no paths listed)" rather than a
 // dangling "for ." — the message is what the operator reads to decide.
 func TestAwaitStage_AmendmentMessageWithNoPaths(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	// Seeded with NO paths by construction (the variadic is empty), so the red
@@ -1070,6 +1094,7 @@ func TestAwaitStage_AmendmentMessageWithNoPaths(t *testing.T) {
 // and must not release a re-armed wait. Deleting the Status=="pending" filter
 // makes this release instead of timing out.
 func TestAwaitStage_DecidedAmendmentDoesNotRelease(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "running", false)
@@ -1106,6 +1131,7 @@ func TestAwaitStage_DecidedAmendmentDoesNotRelease(t *testing.T) {
 // amendment_pending — the wait resolves on its own deadline instead. Widening
 // the Status=="pending" filter to "not approved/denied" makes this release.
 func TestAwaitStage_LapsedAmendmentDoesNotRelease(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "running", false)
@@ -1142,6 +1168,7 @@ func TestAwaitStage_LapsedAmendmentDoesNotRelease(t *testing.T) {
 // not release this stage's wait. Deleting the StageID equality filter makes
 // this release instead of timing out.
 func TestAwaitStage_AmendmentForAnotherStageDoesNotRelease(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "running", false)
@@ -1176,6 +1203,7 @@ func TestAwaitStage_AmendmentForAnotherStageDoesNotRelease(t *testing.T) {
 // the wait — the stage still settles mid-poll. Replacing the nil-on-error
 // return with a returned error fails this.
 func TestAwaitStage_AmendmentListErrorDoesNotFailTheWait(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "running", false)
@@ -1205,6 +1233,7 @@ func TestAwaitStage_AmendmentListErrorDoesNotFailTheWait(t *testing.T) {
 // probe is inserted BEFORE the backstop, so a probe that swallowed the
 // no-amendment case incorrectly (or resolved on it) would shadow run_terminal.
 func TestAwaitStage_RunTerminalStillWinsWhenNoAmendment(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	seedStageWait(fb, runID, "implement", "running", false)
@@ -1229,6 +1258,7 @@ func TestAwaitStage_RunTerminalStillWinsWhenNoAmendment(t *testing.T) {
 // verb must advertise its SECOND release condition, and must not imply the
 // settled-state set is the only one.
 func TestAwaitStageToolDescription_NamesAmendmentRelease(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, srv := newFakeBackend(t)
 	server := mcp.NewServer(&mcp.Implementation{Name: "test-server", Version: "0"}, nil)
@@ -1310,6 +1340,7 @@ func TestAwaitStageProgressMessage(t *testing.T) {
 // misleading about the fix-up — so the response must carry the marker on
 // stage_wait_status AND repeat its advisory at the top level.
 func TestAwaitStage_SettledCarriesFixupRecoveryMarker(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "succeeded", true)
@@ -1353,6 +1384,7 @@ func TestAwaitStage_SettledCarriesFixupRecoveryMarker(t *testing.T) {
 // genuinely LANDED writes no stage_fixup_recovered entry, so the settled
 // response must be byte-identical to today — no marker, no message.
 func TestAwaitStage_SucceededFixupCarriesNoMarker(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "succeeded", true)
@@ -1384,6 +1416,7 @@ func TestAwaitStage_SucceededFixupCarriesNoMarker(t *testing.T) {
 // alone — an output-only assertion would pass even if the probe ran and found
 // nothing.
 func TestAwaitStage_NonImplementStageNeverProbes(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	seedStageWait(fb, runID, "plan", "succeeded", true)
@@ -1416,6 +1449,7 @@ func TestAwaitStage_NonImplementStageNeverProbes(t *testing.T) {
 // advisory, so the settled response must come back INTACT with the marker
 // simply absent — not an error, not a degraded status.
 func TestAwaitStage_AuditErrorStillReturnsTheSettledResponse(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "succeeded", true)
@@ -1458,6 +1492,7 @@ func TestAwaitStage_AuditErrorStillReturnsTheSettledResponse(t *testing.T) {
 // sites all route through awaitStageSettled, so a stage that settles mid-poll
 // carries the marker as well.
 func TestAwaitStage_MarkerSurvivesTheMidPollSettlePath(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "running", false)
@@ -1493,6 +1528,7 @@ func TestAwaitStage_MarkerSurvivesTheMidPollSettlePath(t *testing.T) {
 // the pure awaitStageSettledOutput would drop the marker silently while patch
 // coverage stayed green.
 func TestAwaitStage_MarkerSurvivesTheBackstopFinalReadPath(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "running", false)
@@ -1533,6 +1569,7 @@ func TestAwaitStage_MarkerSurvivesTheBackstopFinalReadPath(t *testing.T) {
 // and resolves through awaitStageSettled, so the marker must ride out on that
 // path too.
 func TestAwaitStage_MarkerSurvivesTheAmendmentReleaseSettlePath(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "running", false)
@@ -1580,6 +1617,7 @@ func TestAwaitStage_MarkerSurvivesTheAmendmentReleaseSettlePath(t *testing.T) {
 // future refactor that makes the field optional is caught rather than silently
 // emitting a warning with no block to act on.
 func TestDecorateSettledWithFixupRecovery_PairsBlockAndMessage(t *testing.T) {
+	t.Parallel()
 	rec := &FixupRecovery{Message: "the fix-up pass FAILED", DetailsAvailable: true}
 
 	// No block to attach to: neither half is written.
@@ -1636,6 +1674,7 @@ func setStageBudget(fb *fakeBackend, runID, stageID uuid.UUID, agentTimeoutSecon
 // CLAMPS an overrun to 0, so only a non-nil ZERO means "exhausted" and nil must
 // never be laundered into it.
 func TestAwaitStageTimeoutKind_Table(t *testing.T) {
+	t.Parallel()
 	zero := 0
 	remaining := 1800
 	cases := []struct {
@@ -1671,6 +1710,7 @@ func TestAwaitStageTimeoutKind_Table(t *testing.T) {
 // own deadline has not expired, so the UNKNOWN variant must not carry the
 // "not the stage's own deadline" denial the health-known variant earns.
 func TestAwaitStageTimeoutOutput_MessageVariants(t *testing.T) {
+	t.Parallel()
 	stageID := uuid.New()
 	start := time.Now()
 	zero := 0
@@ -1937,6 +1977,7 @@ func TestAwaitStage_TimeoutHealthProbeFailsOpen(t *testing.T) {
 // say the timeout is the CLIENT's cap, name both kinds, and state that a stage
 // blowing its OWN agent deadline arrives settled/failed instead.
 func TestAwaitStageToolDescription_NamesDiscriminatedTimeout(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, srv := newFakeBackend(t)
 	server := mcp.NewServer(&mcp.Implementation{Name: "test-server", Version: "0"}, nil)
@@ -2022,6 +2063,7 @@ func seedQueuedStageWait(fb *fakeBackend, runID uuid.UUID, live *bool) uuid.UUID
 // predicate: only a SETTLED awaiting_host_dispatch read whose block is queued
 // with waiter_live true holds.
 func TestStageWaitHeldForSlot_Table(t *testing.T) {
+	t.Parallel()
 	holding := queuedSlotBlock(boolPtr(true))
 	holding.Status = concurrencyStatusHolding
 	cases := []struct {
@@ -2056,6 +2098,7 @@ func TestStageWaitHeldForSlot_Table(t *testing.T) {
 // releases only on succeeded. Deleting the hold releases on the first read with
 // awaiting_host_dispatch.
 func TestAwaitStage_HoldsWhileQueuedWithLiveWaiter(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedQueuedStageWait(fb, runID, boolPtr(true))
@@ -2099,6 +2142,7 @@ func TestAwaitStage_HoldsWhileQueuedWithLiveWaiter(t *testing.T) {
 // mid-hold (live, then stale). A parked awaiting_host_dispatch stage with no
 // block keeps today's bare settled release.
 func TestAwaitStage_ReleasesWhenWaiterGone(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name      string
 		live      *bool
@@ -2172,6 +2216,7 @@ func TestAwaitStage_ReleasesWhenWaiterGone(t *testing.T) {
 // held queued stage on a terminal run resolves run_terminal (it will never be
 // admitted) rather than settled.
 func TestAwaitStage_QueuedWithLiveWaiterOnTerminalRunIsRunTerminal(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	seedQueuedStageWait(fb, runID, boolPtr(true))
@@ -2194,6 +2239,7 @@ func TestAwaitStage_QueuedWithLiveWaiterOnTerminalRunIsRunTerminal(t *testing.T)
 // release's settledness re-read goes through the same predicate, so a held
 // queued stage does NOT turn a pending amendment into a "settled" release.
 func TestAwaitStage_HeldQueueDoesNotWinTheAmendmentReCheck(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedQueuedStageWait(fb, runID, boolPtr(true))
@@ -2216,6 +2262,7 @@ func TestAwaitStage_HeldQueueDoesNotWinTheAmendmentReCheck(t *testing.T) {
 // inside the caller's cap times out resumably, and the timeout's health read
 // carries the queue block on stage_wait_status.
 func TestAwaitStage_HeldQueueTimesOutWithBlockVisible(t *testing.T) {
+	// Sequential (#5817): needs >= 2 stage reads on later poll ticks before a 1s tool-side timeout_seconds deadline.
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedQueuedStageWait(fb, runID, boolPtr(true))
@@ -2252,6 +2299,7 @@ func TestAwaitStage_HeldQueueTimesOutWithBlockVisible(t *testing.T) {
 // fishhawk_run_children. The old "fishhawk_dispatch_stage started one" claim
 // is gone.
 func TestAwaitStageToolDescription_NamesConcurrencyHold(t *testing.T) {
+	t.Parallel()
 	// Collapse the description's line wraps so a phrase is pinned, not its
 	// wrap point.
 	desc := strings.Join(strings.Fields(awaitStageToolDescription(t)), " ")
@@ -2332,6 +2380,7 @@ func recentAuditReads(fb *fakeBackend, runID uuid.UUID) int {
 // Counterfactual (run): return the settled output without the hold -> RED
 // (acceptance_verdict "", 0 audit reads).
 func TestAwaitStage_AcceptanceHoldsForVerdict(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedSettledAcceptance(fb, runID, time.Now().UTC())
@@ -2478,6 +2527,7 @@ func TestAwaitAcceptanceVerdict_CancelledCtxReleasesPending(t *testing.T) {
 // acceptanceVerdictHoldUntil ignore endedAt -> RED on the read count; force
 // Pending=true -> RED on the flag.
 func TestAwaitStage_AcceptanceVerdictMissingAfterWindow(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	seedSettledAcceptance(fb, runID, time.Now().UTC().Add(-time.Hour))
@@ -2506,6 +2556,7 @@ func TestAwaitStage_AcceptanceVerdictMissingAfterWindow(t *testing.T) {
 // attempt's dispatch anchor, so it must not be reported as this attempt's
 // verdict. Counterfactual (run): anchor case -> continue -> RED (failed).
 func TestAwaitStage_AcceptanceStalePriorAttemptVerdictNotReported(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "acceptance", "succeeded", true)
@@ -2534,6 +2585,7 @@ func TestAwaitStage_AcceptanceStalePriorAttemptVerdictNotReported(t *testing.T) 
 // it, even inside a 1h window. Counterfactual (run): treat a Disposition as
 // no-verdict -> the wait holds to the 2s cap, reads > 1 and pending -> RED.
 func TestAwaitStage_AcceptanceNamedDispositionsReleaseImmediately(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name, category string
 	}{
@@ -2575,6 +2627,7 @@ func TestAwaitStage_AcceptanceNamedDispositionsReleaseImmediately(t *testing.T) 
 // undetermined to Pending=false -> RED. (There is no error-propagation
 // mutation to run: awaitStageSettled has no error return BY CONSTRUCTION.)
 func TestAwaitStage_AcceptanceAuditReadErrorFailsSafe(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	seedSettledAcceptance(fb, runID, time.Now().UTC().Add(-time.Hour))
@@ -2603,6 +2656,7 @@ func TestAwaitStage_AcceptanceAuditReadErrorFailsSafe(t *testing.T) {
 // implement stage is caught by the earlier implement case of the switch, so
 // it cannot isolate this condition; plan and review can.)
 func TestAwaitStage_NonAcceptanceSettledMakesNoVerdictRead(t *testing.T) {
+	t.Parallel()
 	for _, stageType := range []string{"plan", "review", "implement"} {
 		t.Run(stageType, func(t *testing.T) {
 			fb, srv := newFakeBackend(t)
@@ -2628,6 +2682,7 @@ func TestAwaitStage_NonAcceptanceSettledMakesNoVerdictRead(t *testing.T) {
 // acceptance stage holds — a failed one has no verdict to wait for.
 // Counterfactual (run): drop the state condition -> RED.
 func TestAwaitStage_AcceptanceFailedMakesNoVerdictRead(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	seedStageWait(fb, runID, "acceptance", "failed", true)
@@ -2648,6 +2703,7 @@ func TestAwaitStage_AcceptanceFailedMakesNoVerdictRead(t *testing.T) {
 // TestAwaitStageToolDescription_NamesAcceptanceVerdictHold pins the operator-
 // facing contract in the tool description.
 func TestAwaitStageToolDescription_NamesAcceptanceVerdictHold(t *testing.T) {
+	t.Parallel()
 	desc := awaitStageToolDescription(t)
 	for _, want := range []string{"verdict_pending", "acceptance_verdict", "do\nNOT fishhawk_retry_stage"} {
 		if !strings.Contains(desc, want) {
@@ -2661,6 +2717,7 @@ func TestAwaitStageToolDescription_NamesAcceptanceVerdictHold(t *testing.T) {
 // (not the agent budget), says the agent phase already finished, and keeps the
 // get_run_status / reap routing with no blind re-arm.
 func TestAwaitStageTimeoutOutput_GatePhaseDeadlineExceededNamesGateBudget(t *testing.T) {
+	t.Parallel()
 	zero := 0
 	out := awaitStageTimeoutOutput("implement", uuid.New(), 600, time.Now(), false, 600, "running",
 		&StageWaitStatus{Stage: "implement", Status: "running", AgentTimeoutSeconds: 3600,
@@ -2686,6 +2743,7 @@ func TestAwaitStageTimeoutOutput_GatePhaseDeadlineExceededNamesGateBudget(t *tes
 // and its remaining; the agent phase names the agent phase; neither claims the
 // other budget.
 func TestAwaitStageTimeoutOutput_GatePhaseClientWaitCapNamesPhase(t *testing.T) {
+	t.Parallel()
 	gateRem := 4970
 	gate := awaitStageTimeoutOutput("implement", uuid.New(), 600, time.Now(), false, 600, "running",
 		&StageWaitStatus{Stage: "implement", Status: "running", AgentTimeoutSeconds: 3600,
@@ -2725,6 +2783,7 @@ func TestAwaitStageTimeoutOutput_GatePhaseClientWaitCapNamesPhase(t *testing.T) 
 // TestAwaitStageTimeoutOutput_LegacyMessagesUnchanged pins that a status with no
 // reported phase keeps the pre-#4023 message bytes (no phase wording added).
 func TestAwaitStageTimeoutOutput_LegacyMessagesUnchanged(t *testing.T) {
+	t.Parallel()
 	zero, rem := 0, 1800
 	exceeded := awaitStageTimeoutOutput("implement", uuid.New(), 600, time.Now(), false, 600, "running",
 		&StageWaitStatus{Stage: "implement", Status: "running", AgentTimeoutSeconds: 3600, DeadlineSecondsRemaining: &zero})
@@ -2750,6 +2809,7 @@ func TestAwaitStageTimeoutOutput_LegacyMessagesUnchanged(t *testing.T) {
 // campaign route returns another run's live amendment only from its SECOND read
 // (read 1 is the fast-path probe), so only the tick arm can release it.
 func TestAwaitStage_ReleasesOnCampaignAmendmentMidPoll(t *testing.T) {
+	// Sequential (#5817): releases only on campaign read 2, a later poll tick before a 3s tool-side timeout_seconds deadline.
 	fb, srv := newFakeBackend(t)
 	runID, filing := uuid.New(), uuid.New()
 	seedStageWait(fb, runID, "implement", "running", false)
@@ -2810,6 +2870,7 @@ func TestAwaitStage_ReleasesOnCampaignAmendmentMidPoll(t *testing.T) {
 // TestAwaitStage_ReleasesOnCampaignAmendmentAtArmTime: the fast-path call
 // releases with no poll tick (every stage read carries wait=0).
 func TestAwaitStage_ReleasesOnCampaignAmendmentAtArmTime(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID, filing := uuid.New(), uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "running", false)
@@ -2844,6 +2905,7 @@ func TestAwaitStage_ReleasesOnCampaignAmendmentAtArmTime(t *testing.T) {
 // request releases first, with no campaign fields and the awaited run as
 // pending_amendment_run_id; the campaign route is never read.
 func TestAwaitStage_OwnStageAmendmentWinsOverCampaign(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "running", false)
@@ -2875,6 +2937,7 @@ func TestAwaitStage_OwnStageAmendmentWinsOverCampaign(t *testing.T) {
 // the own arm owns it (and keeps its settled-wins re-read), so that row never
 // releases through the campaign arm.
 func TestAwaitStage_CampaignAmendmentOnAwaitedStageIsSkipped(t *testing.T) {
+	// Sequential (#5817): needs >= 2 campaign reads on later poll ticks before a 1s tool-side timeout_seconds deadline.
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "running", false)
@@ -2897,6 +2960,7 @@ func TestAwaitStage_CampaignAmendmentOnAwaitedStageIsSkipped(t *testing.T) {
 // TestAwaitStage_SettledWinsOverCampaignAmendment: the stage settles while the
 // campaign read is in flight; the re-read prefers settled.
 func TestAwaitStage_SettledWinsOverCampaignAmendment(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "running", false)
@@ -2930,6 +2994,7 @@ func TestAwaitStage_SettledWinsOverCampaignAmendment(t *testing.T) {
 // TestAwaitStage_NotLiveCampaignAmendmentDoesNotRelease: a pending request on
 // a settled stage of another run is listed but never releases.
 func TestAwaitStage_NotLiveCampaignAmendmentDoesNotRelease(t *testing.T) {
+	// Sequential (#5817): asserts the timeout of a 1s tool-side timeout_seconds poll deadline.
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	seedStageWait(fb, runID, "implement", "running", false)
@@ -2949,6 +3014,7 @@ func TestAwaitStage_NotLiveCampaignAmendmentDoesNotRelease(t *testing.T) {
 // TestAwaitStage_CampaignProbeErrorDoesNotFailTheWait: a 500 from the route
 // leaves a resumable timeout, never an error.
 func TestAwaitStage_CampaignProbeErrorDoesNotFailTheWait(t *testing.T) {
+	// Sequential (#5817): needs >= 2 campaign reads on later poll ticks before a 1s tool-side timeout_seconds deadline.
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	seedStageWait(fb, runID, "implement", "running", false)
@@ -2971,6 +3037,7 @@ func TestAwaitStage_CampaignProbeErrorDoesNotFailTheWait(t *testing.T) {
 
 // TestAwaitStage_NotInCampaignDoesNotRelease: campaign_id null keeps the wait.
 func TestAwaitStage_NotInCampaignDoesNotRelease(t *testing.T) {
+	// Sequential (#5817): asserts the timeout of a 1s tool-side timeout_seconds poll deadline.
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	seedStageWait(fb, runID, "implement", "running", false)
@@ -2992,6 +3059,7 @@ func TestAwaitStage_NotInCampaignDoesNotRelease(t *testing.T) {
 // TestAwaitStageToolDescription_NamesCampaignAmendmentRelease pins the tool
 // text for the #4486 release.
 func TestAwaitStageToolDescription_NamesCampaignAmendmentRelease(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, srv := newFakeBackend(t)
 	server := mcp.NewServer(&mcp.Implementation{Name: "test-server", Version: "0"}, nil)
@@ -3041,6 +3109,7 @@ func TestAwaitStageToolDescription_NamesCampaignAmendmentRelease(t *testing.T) {
 // advisory. Counterfactual (run): restore the 'Verdict != ""' early return ->
 // RED (scenarios_persist absent).
 func TestAwaitStage_AcceptanceHoldsForScenarioPersist(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedSettledAcceptance(fb, runID, time.Now().UTC())

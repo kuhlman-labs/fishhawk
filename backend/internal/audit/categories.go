@@ -656,6 +656,7 @@ var KnownCategories = map[string]struct{}{
 	"campaign_advanced":                       {},
 	"campaign_auto_start_refused":             {},
 	"campaign_cancelled":                      {},
+	"campaign_dependencies_dropped":           {}, // E86.95 / #4512: POST /v0/campaigns/{id}/drop-dependencies released named held depends_on edges from a pending item, recorded before commit (server/campaign_drop_dependencies.go) — INTERNAL, not an issue-comment surface; a run-less global-chain row naming the actor and carrying the operator's untrusted reason, WITHHELD from run-bound readers (server/reads.go withholdScopeOverlapFromRunBound) until ADR-106's registry flag lands (E89 #4537)
 	"campaign_dependencies_refreshed":         {}, // E86.47 / #4358: the monotone tracker-edge refresh added held depends_on edges (server/campaign_dependency_refresh.go) — INTERNAL
 	"campaign_driver_act_awaiting_operator":   {},
 	"campaign_gate_acted":                     {},
@@ -737,6 +738,7 @@ var KnownCategories = map[string]struct{}{
 	"delegation_confirmed":                    {},
 	"delegation_lower_proposed":               {},
 	"delegation_shadow_evaluated":             {},
+	"demand_sources_recorded":                 {}, // ADR-161 D6 / #5996: where each migrated repository demand field a stage resolved came from (spec | host_fallback | default | unreported), recorded at raw trace upload from gate_evidence.demand_sources plus an unreported entry per registered runner field the runner did not report (server/demand_sources.go) — INTERNAL, not an issue-comment activity line, read by the gate view; run-bound readable (ADR-106): the payload names only the same run's stage_id, spec field paths and deprecated variable names, never a value
 	"deploy_preflight_refused":                {},
 	"deploy_run":                              {},
 	"deployment_dispatch_failed":              {},

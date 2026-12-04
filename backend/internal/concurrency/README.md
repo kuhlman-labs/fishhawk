@@ -9,7 +9,7 @@ behind every promoted waiter with the second placement mode (ADR-094 A7,
 § "Placement modes").
 Table: `stage_concurrency_slots` (migration 0097; `order_key` added by 0102;
 one row per (stage, group) since 0118, § "Migration 0118: deploy and rollback
-order"; the limit provenance columns added by 0129, § "Limit provenance
+order"; the limit provenance columns added by 0130, § "Limit provenance
 (ADR-154 D3)"). A stage is admitted into a SET of groups, all or nothing (ADR-094
 D2/D3, #4240, § "Group sets and scoped keys"). Every host-dispatched agent
 stage's set includes the host capacity group, which is exempt from the
@@ -468,7 +468,7 @@ fishhawkd's `--default-host-implement-limit` /
 group is capped at min(spec value, host value) and never raised. The value is
 read current at every marker request, a queued waiter's re-POST included.
 Each row stores its `slot_limit` and,
-since 0129, the rung the server recorded for it (§ "Limit provenance
+since 0130, the rung the server recorded for it (§ "Limit provenance
 (ADR-154 D3)"); the store never derives either. As for every group, the admitting stage's limit governs its own
 decision (ADR-087), so a holder admitted under an earlier value keeps holding
 when the value changes. A heartbeat read error falls through to rung (b) and
@@ -659,7 +659,7 @@ replica), migrate down through 0118, and start the reverted binary.
 ## Limit provenance (ADR-154 D3)
 
 Each slot row records where its `slot_limit` came from (#5745, migration
-0129). The server computes it per group at each marker evaluation and hands
+0130). The server computes it per group at each marker evaluation and hands
 it to `Admit` as `GroupRequest.Provenance` (`LimitProvenance{Source,
 IgnoredDeclaration, IgnoredDeclarationLimit}`); the store records it and
 never reads it for a decision.
@@ -682,7 +682,7 @@ never reads it for a decision.
   first, so only the empty sentinel becomes NULL
   (`TestAdmit_RecordsLimitProvenancePerGroup`).
 - **Read.** `StatusForStages` returns each group's recorded trio on
-  `GroupState.Provenance`. A NULL `limit_source` (a row written before 0129,
+  `GroupState.Provenance`. A NULL `limit_source` (a row written before 0130,
   or by a binary that never recorded one) reads `LimitSourceUnavailable`
   (`"unavailable"`, `recordedLimitSource`): never `default`, and never
   reconstructed from the current heartbeat
@@ -693,7 +693,7 @@ never reads it for a decision.
 - **Validation.** `Request.validate` refuses, with `ErrInvalidRequest`, a
   source outside the four writable values (`unavailable` is read-only), an
   unknown ignored reason, a `stale` entry without a limit in `1..MaxLimit`,
-  and a limit beside a `dropped` or empty reason. The 0129 CHECKs refuse the
+  and a limit beside a `dropped` or empty reason. The 0130 CHECKs refuse the
   same out-of-vocabulary values for a raw write; the limit CHECK uses
   `IS NOT DISTINCT FROM 'stale'`, because `= 'stale'` on a NULL reason is
   NULL, which a CHECK accepts (`TestSlotRow_LimitSourceCheckRefusesOutOfVocabulary`).
@@ -710,7 +710,7 @@ never reads it for a decision.
   upgrade note: a single-binary stack has no mixed window, and such a pair
   lasts at most one admission episode. No detector exists.
 - **Rollback.** The columns are additive and nullable, so a reverted binary
-  ignores them and needs no down migration. 0129's down drops the three
+  ignores them and needs no down migration. 0130's down drops the three
   columns (their CHECKs go with them) and leaves every row, its `slot_limit`
   and its queue/held state intact
   (`TestMigrateDown_StageConcurrencySlotsLimitSourceReversal`).

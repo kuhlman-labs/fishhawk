@@ -34,6 +34,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/captain"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concern"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concurrency"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/configsource"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/defaultbranch"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/digest"
@@ -1110,6 +1111,17 @@ type Config struct {
 	MergeWindowWaitBound time.Duration
 	MergeWindowOpenBound time.Duration
 
+	// AcceptanceSpecProvisionerRepos is ADR-160 D3's entitlement list (#5989):
+	// the owner/name repositories whose spec-declared acceptance provisioner
+	// (target.provision) this server will serve to a runner. An entry matches
+	// the RUN RECORD's repo under case folding (strings.EqualFold), never spec
+	// text, runner input or request data. Nil or empty entitles no repository,
+	// and there is no wildcard. fishhawkd sets it from
+	// --acceptance-spec-provisioner-repos /
+	// FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS; a malformed entry fails
+	// startup. See acceptance_provision.go.
+	AcceptanceSpecProvisionerRepos []string
+
 	// MergeCandidateTransfer is the ADR-096 verdict-transfer switch (E87.2 /
 	// #4293): off | shadow | enforce plus the classifier. The ZERO VALUE is
 	// off, so an in-process server is unchanged; fishhawkd defaults shadow
@@ -1294,6 +1306,19 @@ type Config struct {
 	// the README's interim loopback obligation is the operational control. Wired
 	// from --oauth-require-loopback / FISHHAWKD_OAUTH_REQUIRE_LOOPBACK in serve.go.
 	OAuthASRequireLoopback bool
+
+	// CaptainRequestRetirer is the captain-request evaluator's merge-evidence
+	// hook (ADR-159 D4 run_merged; #5935). writePRMergedAudit,
+	// writePostMergeObservedAudit and appendMergeObservation call it after each
+	// SUCCESSFUL append. nil disables the hook; the evaluator's sweep still
+	// retires within one SweepInterval. Wired in serve.go from the one
+	// captainrequest.Evaluator. See captain_request_hooks.go.
+	CaptainRequestRetirer MergeEvidenceRetirer
+	// ConfigSources is the deprecated-configuration registry (ADR-161 D6,
+	// #5996) the trace ingest reads to synthesize an unreported demand source
+	// for a registered runner field the runner did not report. Nil means
+	// configsource.Default(), the shipped table; a test injects its own.
+	ConfigSources *configsource.Registry
 }
 
 // DefaultMergeWindowWaitBound and DefaultMergeWindowOpenBound are ADR-156's

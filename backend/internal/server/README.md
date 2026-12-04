@@ -66,6 +66,7 @@ This README is an INDEX (split 2026-10-29). Each section below lives, verbatim, 
 - Diff secrets check (`diff_secrets.go`, E80.3 / #3760, ADR-084 D5 / rule 5)
 - Permission-drift check (`permission_drift.go`, E80.4 / #3761, ADR-084 D5 / rule 5)
 - Runner-observed counterfactuals (`counterfactual_observed.go`, E85.3 / #4143)
+- Demand-source record and gate-view block (`demand_sources.go`, ADR-161 D6 / #5996): see the gate decision view's "Demand-sources block"
 - Gate decision view (`gateview.go`, E48.13 / #1960)
 - Run concern listing (`run_concerns.go`, #4101)
 - Plan-gate surface sweep (#763)
@@ -87,6 +88,7 @@ This README is an INDEX (split 2026-10-29). Each section below lives, verbatim, 
 
 - Acceptance stage seam (E31, ADR-049 / ADR-050)
 - Replayable scenario corpus — backend half (E72.4 / #3328)
+- Spec-declared acceptance provisioner serving (`acceptance_provision.go`, ADR-160 D3 / D7, #5989)
 - Pre-spawn acceptance-dispatch admission (E31.23 / #1928)
 - Plan-gate acceptance pre-check (#1533, ADR-049 decision #4)
 - Acceptance-stage omission at plan approval (`acceptance_omission.go`, E72.1 / #3325)

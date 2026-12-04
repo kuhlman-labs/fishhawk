@@ -959,7 +959,9 @@ func (s *Server) writePRMergedAudit(ctx context.Context, runID uuid.UUID, stageI
 			"pull_request.closed: pr_merged audit append failed",
 			slog.String("run_id", runID.String()),
 			slog.String("error", err.Error()))
+		return
 	}
+	s.notifyMergeEvidence(ctx, runID)
 }
 
 // writePostMergeObservedAudit appends a post_merge_observed audit row
@@ -998,7 +1000,9 @@ func (s *Server) writePostMergeObservedAudit(ctx context.Context, runID uuid.UUI
 			"resolve review on merge: post_merge_observed audit append failed",
 			slog.String("run_id", runID.String()),
 			slog.String("error", err.Error()))
+		return
 	}
+	s.notifyMergeEvidence(ctx, runID)
 }
 
 // economicsMarkerBegin / economicsMarkerEnd delimit the idempotent economics

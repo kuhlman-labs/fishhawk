@@ -17,7 +17,7 @@ verifies; we do not assert.
 |---|---|
 | [`fishhawk-dev-audit-export.json`](fishhawk-dev-audit-export.json) | The machine-verifiable `Export v1` audit log: every run in the window, each carrying its run-scoped public signing key and full chained audit trail. This is the file `fishhawk-verify` consumes. |
 | [`fishhawk-dev-agent-changes.md`](fishhawk-dev-agent-changes.md) | The human-readable agent-changes report generated from the same audit data: per change, who approved it, what reviewed it, and what validated it. |
-| [`prompt-injection-evidence.md`](prompt-injection-evidence.md) | What the #2290 untrusted-issue-body, #3192 verify-output, #3738 crew-message and E81.3 / #3773 user-report quarantine envelopes, and the E55.3 / #2244 review-conventions section, are PROVEN to do (offline structural containment across eleven attack classes, four renders and the user-report render) and what remains UNMEASURED (behavioural resistance and the plan-quality delta — #3187), with the re-run recipe for both live arms (E60.2 / #2291). |
+| [`prompt-injection-evidence.md`](prompt-injection-evidence.md) | What the #2290 untrusted-issue-body, #3192 verify-output, #3738 crew-message, E81.3 / #3773 user-report and E119.4 / #5936 captain-request quarantine envelopes, and the E55.3 / #2244 review-conventions section, are PROVEN to do (offline structural containment across thirteen attack classes, four renders, the user-report render and the `captain_request_response` render) and what remains UNMEASURED (behavioural resistance and the plan-quality delta — #3187), with the re-run recipe for both live arms (E60.2 / #2291). |
 | [`planreview-catchrate-evidence.md`](planreview-catchrate-evidence.md) | The operator run-book for the E55.4 / #2245 two-arm plan-review catch-rate measurement (with vs without the E55.3 / #2244 review conventions): the rule, the pinned baseline, the live record command and the results table — a baseline is pinned (first on 2026-10-10) and is re-pinned when the instrument changes. |
 
 Both files are **redacted-tier** evidence per ADR-054 (see the caveat below).
@@ -52,6 +52,10 @@ window IS stable — the audit chain is append-only and the window is in the
 past.
 
 ### Exact generation commands
+
+These commands need a human token or Web UI session holding
+`read:audit-export`; agent identities are refused `403
+audit_export_requires_human` (#6009).
 
 The export (the CLI follows the `X-Fishhawk-Export-Complete` /
 `X-Fishhawk-Export-Next-Cursor` continuation headers and assembles one

@@ -123,7 +123,7 @@ type ScopedGroup struct {
 var ErrInvalidGroupKey = errors.New("concurrency: invalid group identity")
 
 // Limit-source vocabulary (ADR-154 D3, #5745): the rung that governed a
-// group's limit for one stage, recorded on its slot row (0129 limit_source).
+// group's limit for one stage, recorded on its slot row (0130 limit_source).
 // README.md § "Limit provenance (ADR-154 D3)".
 const (
 	// LimitSourceSpec: the stage's own declared value governed.
@@ -135,7 +135,7 @@ const (
 	// LimitSourceDefault: a built-in or stage-type default governed.
 	LimitSourceDefault = "default"
 	// LimitSourceUnavailable is READ-ONLY: StatusForStages reports it for a
-	// row whose source was never recorded (written before 0129). A request
+	// row whose source was never recorded (written before 0130). A request
 	// carrying it is refused (validate).
 	LimitSourceUnavailable = "unavailable"
 )
@@ -166,7 +166,7 @@ type LimitProvenance struct {
 	IgnoredDeclarationLimit int
 }
 
-// validate refuses a provenance the 0129 CHECKs would refuse, plus the
+// validate refuses a provenance the 0130 CHECKs would refuse, plus the
 // read-only LimitSourceUnavailable and a stale entry without its limit.
 func (p LimitProvenance) validate() error {
 	switch p.Source {

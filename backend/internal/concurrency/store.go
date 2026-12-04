@@ -956,7 +956,7 @@ WHERE s.stage_id = ANY($1)`, stageIDs)
 
 // recordedLimitSource maps a slot row's limit_source column to the read
 // vocabulary (ADR-154 D3): a recorded value reads as itself, and NULL (a row
-// written before 0129, or by a binary that never recorded one) reads
+// written before 0130, or by a binary that never recorded one) reads
 // LimitSourceUnavailable. It never guesses `default` and never consults the
 // current heartbeat.
 func recordedLimitSource(src pgtype.Text) string {

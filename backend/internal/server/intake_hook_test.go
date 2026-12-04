@@ -1028,6 +1028,7 @@ func TestIntakeHook_CharterSeamTimeoutIsBudgetExceeded(t *testing.T) {
 // whose input (an expired context plus an opaque error) is seeded exactly by
 // construction here.
 func TestIntakeCharterFailureReason_ClassifiesTheContextLimb(t *testing.T) {
+	t.Parallel()
 	live, cancelLive := context.WithCancel(context.Background())
 	defer cancelLive()
 	expired, cancelExpired := context.WithTimeout(context.Background(), time.Nanosecond)
@@ -2032,6 +2033,7 @@ func TestIntakeHook_DegradedScanStillReportsDerivesFrom(t *testing.T) {
 // refs become SourceNumbers, and a malformed list yields NONE (the adapter is
 // total, like the hook; refusing a malformed ref is the filing core's job).
 func TestIntakeFilingFor_MapsSourceRefs(t *testing.T) {
+	t.Parallel()
 	item := workmgmt.WorkItem{Title: "t", Body: "b"}
 
 	ok := intakeFilingFor(workmgmt.FilingRequest{SourceRefs: []string{"#12", " 7 ", "12"}}, item)
@@ -2074,6 +2076,7 @@ func igCharterConv() workmgmt.Conventions {
 // ids parsed from the SAME document as its rubric, through both the core and
 // the logging wrapper.
 func TestIntakeCharter_CarriesNonGoals(t *testing.T) {
+	t.Parallel()
 	s := New(igCharterConfig(igCharterWithNonGoals, false))
 	ctx := context.Background()
 
@@ -2107,6 +2110,7 @@ func TestIntakeCharter_CarriesNonGoals(t *testing.T) {
 // message — the behaviour every TestIntakeHook_* degrade test already relies on.
 // A clean read logs nothing from either.
 func TestResolveCharterDocument_LogFree(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		conv workmgmt.Conventions

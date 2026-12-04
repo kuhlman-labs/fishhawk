@@ -447,6 +447,43 @@ func TestValidateText_RefusesEachClass(t *testing.T) {
 	}
 }
 
+// TestParseRaise_RefusesCommandDelimiterRun pins approval condition C1(a)
+// (ADR-159 D6: the command code span carries its bytes unchanged). A command
+// carrying a run of three or more '<' or '>' is refused, because the CAPTAIN
+// REQUEST envelope would neutralize the run and deliver an altered command.
+// The refusal names the field and rule and never echoes the value. A heredoc
+// (<<), an append (>>) and a <<< run in a question are admitted. Mutation:
+// hasDelimiterRun returns false; every refuse row goes red.
+func TestParseRaise_RefusesCommandDelimiterRun(t *testing.T) {
+	for _, cmd := range []string{"<<<", ">>>", ">>>>", "a<<<b", "grep x <<< \"$y\"", "cat >>> out"} {
+		t.Run("refuse/"+cmd, func(t *testing.T) {
+			in := actionInput()
+			in.Command = cmd
+			_, err := ParseRaise(mustJSON(t, in))
+			wantField(t, err, "command", RuleDelimiterRun)
+			if strings.Contains(err.Error(), cmd) {
+				t.Fatalf("error %q echoes the command", err.Error())
+			}
+		})
+	}
+	for _, cmd := range []string{"cat <<EOF", "echo x >> log", "a << b >> c", "<< >>"} {
+		t.Run("admit/"+cmd, func(t *testing.T) {
+			in := actionInput()
+			in.Command = cmd
+			if _, err := ParseRaise(mustJSON(t, in)); err != nil {
+				t.Fatalf("command %q refused: %v", cmd, err)
+			}
+		})
+	}
+	t.Run("admit/question", func(t *testing.T) {
+		in := decisionInput()
+		in.Question = "Keep the <<< and >>> runs in the parser?"
+		if _, err := ParseRaise(mustJSON(t, in)); err != nil {
+			t.Fatalf("question with a delimiter run refused: %v", err)
+		}
+	})
+}
+
 // TestValidateText_DetailAllowsNewline is the accept arm: detail admits LF
 // (and only LF). Mutation: refuse LF in detail (allowNewline ignored); this
 // goes red.
@@ -853,6 +890,7 @@ func TestDefaultLimits(t *testing.T) {
 		TopicMax: 64, SeatLabelMax: 40, ReasonMax: 500, BlocksMax: 16, RetireWhenMax: 8, Cap: 10,
 		StaleAge: 7 * 24 * time.Hour, ExpiresHorizon: 30 * 24 * time.Hour, LedgerWindow: 5,
 		WaitMax: 60 * time.Second, SweepInterval: 5 * time.Minute, RecheckTimeout: 5 * time.Second,
+		SweepBatch: 200, HookTimeout: 2 * time.Second,
 	}
 	if got != want {
 		t.Fatalf("DefaultLimits() = %+v\nwant %+v (update README.md § Defaults with any change)", got, want)

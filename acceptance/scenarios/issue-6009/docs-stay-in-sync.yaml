@@ -1,0 +1,14 @@
+id: scenario:issue-6009/docs-stay-in-sync
+statement: 'The API docs and the generated site reference stay in sync with the refusal: `scripts/gen-site-reference --check` exits 0 (no drift in site/src/content/docs/reference/api.md, which is not edited because docgen renders only the unchanged operation summaries), and TestOpenAPI_AuditExportAgentRefusalDocumented passes, proving both export operations in docs/api/v0.openapi.yaml and docs/api/v0.md name audit_export_requires_human.'
+verify_hint: 'CLI exit code in the sandbox checkout: `scripts/gen-site-reference --check` exits 0 with no drift reported on stderr. The OpenAPI/v0.md naming is decided by the in-repository TestOpenAPI_AuditExportAgentRefusalDocumented (backend/internal/server/audit_export_auth_test.go), and can also be observed by searching docs/api/v0.openapi.yaml''s exportAudit and exportAuditCSV 403 responses and docs/api/v0.md for audit_export_requires_human.'
+steps: 'In the sanctioned checkout /tmp/fishhawk-acceptance-tree-4597a497-… at 3fba92db1: ran scripts/gen-site-reference --check; ran cd backend && go test ./internal/server -run TestOpenAPI_AuditExportAgentRefusalDocumented -count=1 -v; ran grep -c audit_export_requires_human docs/api/v0.openapi.yaml docs/api/v0.md; git status confirmed the tree was clean.'
+assertions:
+    expected: --check exits 0 with no drift, and the OpenAPI test passes.
+    observed_at_record: gen-site-reference printed 'all generated reference pages are up to date' and exited 0. TestOpenAPI_AuditExportAgentRefusalDocumented passed. audit_export_requires_human appears 5 times in v0.openapi.yaml and 5 times in v0.md.
+    repro_handle: scripts/gen-site-reference --check; cd backend && go test ./internal/server -run TestOpenAPI_AuditExportAgentRefusalDocumented
+origin:
+    issue: 6009
+    pr: 6051
+    run_id: 4597a497-1aeb-41f6-8afa-bdfc8f792018
+    head_sha: 3fba92db10484c2e71b1dc267fe86e6d49ce241d
+    recorded_at: 2026-12-04T06:41:38Z

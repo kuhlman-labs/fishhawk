@@ -40,6 +40,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaign"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaigndriver"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/captain"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/captainrequest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/childcompletion"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/claudecode"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/codex"
@@ -2156,6 +2157,9 @@ func runServe(args []string, logSink io.Writer) int {
 	schedulerRepos := fs.String("scheduler-repos",
 		envOr("FISHHAWKD_SCHEDULER_REPOS", ""),
 		"comma-separated owner/name repositories whose .fishhawk/workflows.yaml the scheduler reads at the default branch each tick. Required for --enable-scheduler to start the ticker. A malformed entry fails startup.")
+	acceptanceSpecProvisionerRepos := fs.String("acceptance-spec-provisioner-repos",
+		envOr("FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS", ""),
+		"comma-separated owner/name repositories entitled to run a spec-declared acceptance provisioner (target.provision, ADR-160 D3 / #5989); env FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS. An entry matches the run record's repository case-folded; there is no wildcard, and unset or empty entitles no repository, so the signed /prompt refuses every target.provision acceptance stage 409 acceptance_provisioner_not_enabled. A malformed entry fails startup.")
 	schedulerRunnerKind := fs.String("scheduler-runner-kind",
 		envOr("FISHHAWKD_SCHEDULER_RUNNER_KIND", runpkg.RunnerKindGitHubActions),
 		"runner_kind every scheduled run is created with (a POST /v0/runs runner_kind; default github_actions). With local, a started run parks at awaiting_host_dispatch until a host dispatches it — the scheduler does not auto-dispatch. An unknown value fails startup.")
@@ -2488,6 +2492,11 @@ func runServe(args []string, logSink io.Writer) int {
 		logger.Error("invalid --scheduler-repos", slog.String("error", err.Error()))
 		return exitFailure
 	}
+	specProvisionerRepos, specProvisionerErr := parseSchedulerRepos(*acceptanceSpecProvisionerRepos)
+	if specProvisionerErr != nil {
+		logger.Error("invalid --acceptance-spec-provisioner-repos", slog.String("error", specProvisionerErr.Error()))
+		return exitFailure
+	}
 	// Ops monitor flags (E85.1 / #4142), validated only when the monitor is
 	// enabled and before anything dials a database: a misconfigured monitor
 	// the operator turned on fails startup loudly rather than silently
@@ -2715,6 +2724,7 @@ func runServe(args []string, logSink io.Writer) int {
 	cfg.MergeQueueGateWait = gateWait
 	cfg.MergeWindowWaitBound = windowWaitBound
 	cfg.MergeWindowOpenBound = windowOpenBound
+	cfg.AcceptanceSpecProvisionerRepos = specProvisionerRepos
 
 	// Wire the MCP tool registry into the /mcp route (ADR-076 / #2390). The
 	// route takes a FACTORY rather than importing mcpserver itself: an import
@@ -2858,6 +2868,10 @@ func runServe(args []string, logSink io.Writer) int {
 	// the dispatcher FAILS CLOSED on: no database means no registry means no
 	// GitLab run creation.
 	var gitlabProjects webhook.GitLabProjectAuthorizer
+	// captainRequestEvaluator is the captain-request retirement evaluator
+	// (ADR-159 D4, #5935), built in the DB block below on the ONE
+	// captainRequestDesk; nil without a pool, which leaves the sweeper unstarted.
+	var captainRequestEvaluator *captainrequest.Evaluator
 	if *dbURL != "" {
 		var err error
 		pool, err = pgxpool.New(context.Background(), *dbURL)
@@ -2972,6 +2986,17 @@ func runServe(args []string, logSink io.Writer) int {
 		// failed stage or run keeps it pending). InstallLapseHooks WARNs
 		// when either repository lacks the capability.
 		scopeamendment.InstallLapseHooks(cfg.RunRepo, cfg.ScopeAmendmentRepo, logger)
+		// ADR-159 D4 captain-request retirement (#5935). ONE Desk per process:
+		// the captain-request routes (#5934) reuse captainRequestDesk, because a
+		// second Desk would fire no request_closed cascade. NewEvaluator installs
+		// that cascade on the Desk; InstallRetirementHooks APPENDS the run
+		// observer (the lapse hook above keeps the Set slot and fires first) and
+		// installs the campaign observer; the server notifies the evaluator after
+		// each merge-evidence append. The sweeper starts beside the tickers.
+		captainRequestDesk := captainrequest.NewDesk(pool, captainrequest.Options{})
+		captainRequestEvaluator = captainrequest.NewEvaluator(captainRequestDesk, captainrequest.EvaluatorOptions{Logger: logger})
+		captainrequest.InstallRetirementHooks(cfg.RunRepo, cfg.CampaignRepo, captainRequestEvaluator, logger)
+		cfg.CaptainRequestRetirer = captainRequestEvaluator
 		cfg.ConcernRepo = concern.NewPostgresRepository(pool)
 		// Host-dispatcher heartbeats (#5489): POST /v0/host-dispatchers/heartbeat
 		// writes, the campaign status awaiting block reads. Nil (no pool) keeps
@@ -4435,6 +4460,17 @@ func runServe(args []string, logSink io.Writer) int {
 			slog.Duration("approval_wait", approvalWait), slog.Duration("gate_wait", gateWait))
 	}
 
+	// ADR-159 D4 captain-request retirement sweep (#5935): every
+	// Limits.SweepInterval, a bounded batch of open requests with a declared
+	// predicate is re-evaluated, repairing any transition a hook missed and
+	// retiring expires_at. Stops on ctx cancellation like the other tickers.
+	if captainRequestEvaluator != nil {
+		go captainRequestEvaluator.RunSweeper(ctx)
+		logger.Info("captain-request retirement sweeper started",
+			slog.Duration("interval", captainrequest.DefaultLimits().SweepInterval),
+			slog.Int("batch", captainrequest.DefaultLimits().SweepBatch))
+	}
+
 	// E116.5 / #5714 R6: the traffic-independent watch-hold sweep releases
 	// lapsed episodes, repairs a lost supersede release, retries pending hold
 	// notices and escalates crossed delay multiples with no client reading a
@@ -4952,9 +4988,12 @@ func validateAutoStartRunnerKind(kind string) error {
 	return fmt.Errorf("%q is not an auto-start runner kind; want one of %s", kind, strings.Join(autoStartRunnerKinds, ", "))
 }
 
-// parseSchedulerRepos splits --scheduler-repos on commas, trims each entry,
-// drops empties and duplicates (first occurrence wins, so the scan order is
-// the operator's), and refuses any entry that is not exactly owner/name.
+// parseSchedulerRepos splits a comma-separated owner/name repository list on
+// commas, trims each entry, drops empties and duplicates (first occurrence
+// wins, so the scan order is the operator's), and refuses any entry that is
+// not exactly owner/name. It is shared by both repo-list flags:
+// --scheduler-repos and --acceptance-spec-provisioner-repos (ADR-160 D3 /
+// #5989).
 func parseSchedulerRepos(raw string) ([]string, error) {
 	var out []string
 	seen := map[string]bool{}

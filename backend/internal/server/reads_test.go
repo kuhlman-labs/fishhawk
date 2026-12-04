@@ -3017,8 +3017,8 @@ func TestListGlobalAudit_RunBoundWithholdsEscapeRecorded(t *testing.T) {
 // bundle renders no audit payload and its failing-surface pick skips
 // stage-less rows, which every escape row is; the audit_sequence_range span
 // is the documented residual. (b) Both audit export projections refuse a
-// run-bound token holding every scope mcptoken.go mints, because none is
-// read:audit-export. (c) The product-report body a run-bound token files is
+// run-bound token with 403 audit_export_requires_human before the scope
+// check and any read (#6009), whatever scopes mcptoken.go mints it. (c) The product-report body a run-bound token files is
 // built from that same bundle. These pin EXISTING controls; the counterfactual
 // for the new withhold is the list-read tests above.
 func TestEscapeRecorded_RunBoundEgressCarriesNoPayload(t *testing.T) {
@@ -3073,8 +3073,8 @@ func TestEscapeRecorded_RunBoundEgressCarriesNoPayload(t *testing.T) {
 		} {
 			w := httptest.NewRecorder()
 			h(w, withIdentity(httptest.NewRequest(http.MethodGet, path, nil), minted))
-			if w.Code != http.StatusForbidden || !bodyHasCode(w, "insufficient_scope") {
-				t.Fatalf("%s as run-bound: status = %d body = %s, want 403 insufficient_scope", path, w.Code, w.Body.String())
+			if w.Code != http.StatusForbidden || !bodyHasCode(w, errCodeAuditExportRequiresHuman) {
+				t.Fatalf("%s as run-bound: status = %d body = %s, want 403 audit_export_requires_human", path, w.Code, w.Body.String())
 			}
 			assertClean(t, path+" refusal", w.Body.String())
 		}
@@ -3616,6 +3616,77 @@ func TestPromptResponse_AcceptanceStageEnvironment(t *testing.T) {
 		}
 		if n := len(warnRecords(t, logBuf)); n != 0 {
 			t.Errorf("logged %d %s records, want 0", n, warnMsg)
+		}
+	})
+}
+
+// TestWithholdScopeOverlapFromRunBound_CampaignDependenciesDroppedWithheld
+// pins the #4512 interim ADR-106 deny-list entry: the predicate, then the
+// global feed with and without ?category=campaign_dependencies_dropped. The
+// seeded row is RUN-LESS (the campaign edge-drop verb writes it on the global
+// chain) and sits in the run-bound caller's own account, and the run-bound
+// caller holds the global feed's read scope, so only the deny-list entry
+// withholds it. An operator reads it.
+func TestWithholdScopeOverlapFromRunBound_CampaignDependenciesDroppedWithheld(t *testing.T) {
+	const cat = categoryCampaignDependenciesDropped
+	t.Run("predicate", func(t *testing.T) {
+		in := []*audit.Entry{{Sequence: 1, Category: cat}, {Sequence: 2, Category: "campaign_items_appended"}}
+		out := withholdScopeOverlapFromRunBound(in, "mcp:run:"+uuid.NewString())
+		if len(out) != 1 || out[0].Category != "campaign_items_appended" {
+			t.Fatalf("run-bound withhold kept %d rows, want only campaign_items_appended", len(out))
+		}
+		if got := withholdScopeOverlapFromRunBound(in, "github:op"); len(got) != 2 {
+			t.Fatalf("operator withhold kept %d rows, want 2 (unchanged)", len(got))
+		}
+	})
+	t.Run("global feed", func(t *testing.T) {
+		acct := uuid.MustParse(testOperatorAccountID)
+		au := newAuditFake()
+		au.seeded = []*audit.Entry{
+			{
+				ID: uuid.New(), Sequence: 1, AccountID: &acct,
+				Timestamp: time.Date(2026, 12, 3, 12, 0, 1, 0, time.UTC),
+				Category:  cat,
+				Payload:   json.RawMessage(`{"actor":"github:op","reason":"` + scopeOverlapWithholdMarker + `"}`),
+			},
+			{
+				ID: uuid.New(), Sequence: 2, AccountID: &acct,
+				Timestamp: time.Date(2026, 12, 3, 12, 0, 2, 0, time.UTC),
+				Category:  "campaign_items_appended",
+				Payload:   json.RawMessage(`{}`),
+			},
+		}
+		s := New(Config{Addr: "127.0.0.1:0", AuditRepo: chainReadingAudit{au}})
+		read := func(c string, id Identity) *httptest.ResponseRecorder {
+			q := ""
+			if c != "" {
+				q = "?category=" + c
+			}
+			req := httptest.NewRequest(http.MethodGet, "/v0/audit"+q, nil)
+			w := httptest.NewRecorder()
+			s.handleListGlobalAudit(w, withIdentity(req, id))
+			return w
+		}
+		for _, subject := range scopeOverlapWithholdSubjects(uuid.New()) {
+			runBound := Identity{Subject: subject, TokenID: "tok-run", AccountID: testOperatorAccountID, Scopes: []string{"mcp:read", scopeGateViewRead}}
+			if n := countAuditItemsInCategory(readAuditItems(t, read("", runBound)), "campaign_items_appended"); n != 1 {
+				t.Fatalf("run-bound %s: %d ordinary run-less rows, want 1 (the fixture must reach the caller)", subject, n)
+			}
+			for _, c := range []string{"", cat} {
+				w := read(c, runBound)
+				if n := countAuditItemsInCategory(readAuditItems(t, w), cat); n != 0 {
+					t.Fatalf("run-bound %s (category=%q): %d campaign_dependencies_dropped rows, want 0 — the entry is missing from withholdScopeOverlapFromRunBound", subject, c, n)
+				}
+				if strings.Contains(w.Body.String(), scopeOverlapWithholdMarker) {
+					t.Fatalf("run-bound %s (category=%q) leaks the row payload:\n%s", subject, c, w.Body.String())
+				}
+			}
+		}
+		op := Identity{Subject: "github:op", TokenID: "tok-op", AccountID: testOperatorAccountID, Scopes: []string{scopeGateViewRead}}
+		for _, c := range []string{"", cat} {
+			if n := countAuditItemsInCategory(readAuditItems(t, read(c, op)), cat); n != 1 {
+				t.Fatalf("operator (category=%q): %d campaign_dependencies_dropped rows, want 1", c, n)
+			}
 		}
 	})
 }

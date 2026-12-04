@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2033,6 +2034,205 @@ func TestGateView_GateIsolationUndecodableIsGap(t *testing.T) {
 			}
 			if !resp.HistoryIncomplete || !slices.Contains(resp.HistoryGaps, CategoryGateIsolationRecorded) {
 				t.Errorf("history_incomplete=%v gaps=%v, want a gate_isolation_recorded gap", resp.HistoryIncomplete, resp.HistoryGaps)
+			}
+		})
+	}
+}
+
+// --- demand sources (ADR-161 D6 / #5996) ----------------------------------
+
+// demandSourcesGateViewBlock is the gate-view demand_sources block the real
+// handler renders in TestGateView_DemandSources_EndToEnd, with sequence and
+// recorded_at normalized (approval condition C3). The IDENTICAL literal is
+// the consumer fixture of mcpserver's TestDemandSources_WireShape, and
+// TestDemandSources_GateViewLiteralSharedWithMCPConsumer fails unless that
+// file carries these exact bytes, so a server-side shape change reddens the
+// consumer test too.
+const demandSourcesGateViewBlock = `{"stages":[{"stage_id":"5996d6c1-0000-4000-8000-000000005996","sequence":7,"recorded_at":"2026-12-03T12:00:00Z","sources":[` +
+	`{"field":"stages[].verify.max_iterations","source":"spec","level":"stage"},` +
+	`{"field":"verify.timeout_seconds","source":"spec","level":"workflow"},` +
+	`{"field":"stages[].gate_bounds.memory","source":"host_fallback","variable":"FISHHAWK_GATE_MEMORY"},` +
+	`{"field":"stages[].agent_timeout_seconds","source":"default"},` +
+	`{"field":"stages[].gate_container","source":"host_fallback","variable":"FISHHAWK_GATE_IMAGE","declared_unhonored":true},` +
+	`{"field":"stages[].demand_probe","source":"unreported"}]}]}`
+
+// TestGateView_DemandSources_EndToEnd is the cross-layer pin: a bundle packed
+// around the SHARED runner golden is POSTed through the real trace handler for
+// an implement stage of the same run (seeded in the RunRepo BEFORE the POST),
+// under a registry with one extra runner field the golden does not report;
+// GET gate-view then renders both the reported entries and the synthesized
+// unreported one, byte-for-byte the shared consumer literal.
+func TestGateView_DemandSources_EndToEnd(t *testing.T) {
+	fixedStage := uuid.MustParse("5996d6c1-0000-4000-8000-000000005996")
+	s, sf, au, repo, runID, stageID := dsSetup(t, run.StageTypeImplement, dsRegistry(t, dsProbeEntry))
+	for _, st := range repo.stagesFor(runID) {
+		if st.ID == stageID {
+			st.ID = fixedStage
+		}
+	}
+	au.stampSequence = true
+	priv, _ := sf.issue(t, runID)
+	body := gateIsolationBundle(t, nil, `{"demand_sources":`+string(dsGolden(t))+`}`)
+	if w := shipRequest(t, s, runID, fixedStage, "raw", priv, body, ""); w.Code != http.StatusAccepted {
+		t.Fatalf("trace POST status = %d:\n%s", w.Code, w.Body.String())
+	}
+	s.cfg.ConcernRepo = newFakeConcernRepo()
+
+	w := getGateView(t, s, runID, "")
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(w.Body.Bytes(), &top); err != nil {
+		t.Fatalf("decode gate-view: %v\n%s", err, w.Body.String())
+	}
+	raw, ok := top["demand_sources"]
+	if !ok {
+		t.Fatalf("demand_sources key absent after an evidence-bearing upload:\n%s", w.Body.String())
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("decode block: %v", err)
+	}
+	stages, _ := got["stages"].([]any)
+	if len(stages) != 1 {
+		t.Fatalf("stages = %s, want one", raw)
+	}
+	st := stages[0].(map[string]any)
+	if seq, _ := st["sequence"].(float64); seq <= 0 {
+		t.Errorf("sequence = %v, want the row's stamped sequence", st["sequence"])
+	}
+	if at, _ := st["recorded_at"].(string); at == "" || strings.HasPrefix(at, "0001-") {
+		t.Errorf("recorded_at = %v, want the row's timestamp", st["recorded_at"])
+	}
+	st["sequence"], st["recorded_at"] = float64(7), "2026-12-03T12:00:00Z"
+	var want map[string]any
+	if err := json.Unmarshal([]byte(demandSourcesGateViewBlock), &want); err != nil {
+		t.Fatalf("decode shared literal: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		norm, _ := json.Marshal(got)
+		t.Errorf("demand_sources =\n%s\nwant the shared consumer literal\n%s", norm, demandSourcesGateViewBlock)
+	}
+}
+
+// TestDemandSources_GateViewLiteralSharedWithMCPConsumer binds the two halves
+// of approval condition C3: mcpserver/client_test.go must carry the server's
+// literal byte-for-byte.
+func TestDemandSources_GateViewLiteralSharedWithMCPConsumer(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "mcpserver", "client_test.go"))
+	if err != nil {
+		t.Fatalf("read mcpserver/client_test.go: %v", err)
+	}
+	body := "const demandSourcesGateViewBlock = " + demandSourcesGateViewLiteralSource(t)
+	if !strings.Contains(string(src), body) {
+		t.Fatalf("backend/internal/mcpserver/client_test.go does not carry the server's demandSourcesGateViewBlock literal verbatim; update its TestDemandSources_WireShape fixture to match backend/internal/server/gateview_test.go")
+	}
+}
+
+// demandSourcesGateViewLiteralSource returns this file's own source text of
+// the demandSourcesGateViewBlock initializer, up to its closing line.
+func demandSourcesGateViewLiteralSource(t *testing.T) string {
+	t.Helper()
+	src, err := os.ReadFile(filepath.Join(pkgSrcDir, "gateview_test.go"))
+	if err != nil {
+		t.Fatalf("read gateview_test.go: %v", err)
+	}
+	const decl = "const demandSourcesGateViewBlock = "
+	i := strings.Index(string(src), decl)
+	if i < 0 {
+		t.Fatal("gateview_test.go lost its demandSourcesGateViewBlock declaration")
+	}
+	rest := string(src[i+len(decl):])
+	j := strings.Index(rest, "]}]}`")
+	if j < 0 {
+		t.Fatal("demandSourcesGateViewBlock initializer has no closing ]}]}`")
+	}
+	return rest[:j+len("]}]}`")]
+}
+
+// TestGateView_DemandSourcesNewestRowPerStage: each stage shows its NEWEST
+// row, ordered by that row's sequence.
+func TestGateView_DemandSourcesNewestRowPerStage(t *testing.T) {
+	s, repo, au, _ := gateViewServer(t)
+	runID := seedGateRun(t, repo)
+	a, b := uuid.New(), uuid.New()
+	row := func(stage uuid.UUID, field string) json.RawMessage {
+		p, _ := json.Marshal(demandSourcesRecordedPayload{StageID: stage.String(), StageType: "implement", ContentHash: field,
+			Sources: []demandSourceEntry{{Field: field, Source: "default"}}})
+		return p
+	}
+	seedDemandSourcesRow(au, runID, a, 10, row(a, "a.old"))
+	seedDemandSourcesRow(au, runID, b, 20, row(b, "b.only"))
+	seedDemandSourcesRow(au, runID, a, 30, row(a, "a.new"))
+	ds := decodeGateView(t, getGateView(t, s, runID, "")).DemandSources
+	if ds == nil || len(ds.Stages) != 2 {
+		t.Fatalf("demand_sources = %+v, want two stages", ds)
+	}
+	if ds.Stages[0].StageID != b.String() || ds.Stages[0].Sequence != 20 || ds.Stages[0].Sources[0].Field != "b.only" {
+		t.Errorf("stage 0 = %+v, want b at sequence 20", ds.Stages[0])
+	}
+	if ds.Stages[1].StageID != a.String() || ds.Stages[1].Sequence != 30 || ds.Stages[1].Sources[0].Field != "a.new" {
+		t.Errorf("stage 1 = %+v, want a's NEWEST row (sequence 30, a.new)", ds.Stages[1])
+	}
+}
+
+// seedDemandSourcesRow seeds one demand_sources_recorded row.
+func seedDemandSourcesRow(au *auditFake, runID, stageID uuid.UUID, seq int64, payload json.RawMessage) {
+	rid, sid := runID, stageID
+	au.seeded = append(au.seeded, &audit.Entry{
+		Sequence: seq, RunID: &rid, StageID: &sid,
+		Category: CategoryDemandSourcesRecorded, Payload: payload,
+	})
+}
+
+func TestGateView_DemandSourcesAbsentKeyOmitted(t *testing.T) {
+	s, repo, _, _ := gateViewServer(t)
+	runID := seedGateRun(t, repo)
+	w := getGateView(t, s, runID, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d", w.Code)
+	}
+	if strings.Contains(w.Body.String(), `"demand_sources"`) {
+		t.Errorf("a run with no demand_sources_recorded row carried the key:\n%s", w.Body.String())
+	}
+	if resp := decodeGateView(t, w); slices.Contains(resp.HistoryGaps, CategoryDemandSourcesRecorded) {
+		t.Errorf("a quiet run recorded a demand_sources gap: %v", resp.HistoryGaps)
+	}
+}
+
+func TestGateView_DemandSourcesListErrorIsGap(t *testing.T) {
+	s, repo, au, _ := gateViewServer(t)
+	runID := seedGateRun(t, repo)
+	seedDemandSourcesRow(au, runID, uuid.New(), 10, json.RawMessage(`{"stage_id":"x","sources":[]}`))
+	au.listByCategoryErrCategory = CategoryDemandSourcesRecorded
+	resp := decodeGateView(t, getGateView(t, s, runID, ""))
+	if resp.DemandSources != nil {
+		t.Errorf("block = %+v, want nil on a read failure", resp.DemandSources)
+	}
+	if !resp.HistoryIncomplete || !slices.Contains(resp.HistoryGaps, CategoryDemandSourcesRecorded) {
+		t.Errorf("history_incomplete=%v gaps=%v, want a demand_sources_recorded gap", resp.HistoryIncomplete, resp.HistoryGaps)
+	}
+}
+
+// TestGateView_DemandSourcesUndecodableIsGap pins the wholesale degrade: an
+// undecodable row — newest OR older — omits the block with a gap.
+func TestGateView_DemandSourcesUndecodableIsGap(t *testing.T) {
+	for _, undecodableNewest := range []bool{true, false} {
+		t.Run(fmt.Sprintf("undecodable newest=%v", undecodableNewest), func(t *testing.T) {
+			s, repo, au, _ := gateViewServer(t)
+			runID := seedGateRun(t, repo)
+			bad := json.RawMessage(`{"stage_id":"x","sources":"nope"}`)
+			good := json.RawMessage(`{"stage_id":"y","sources":[{"field":"a","source":"default"}]}`)
+			first, second := bad, good
+			if undecodableNewest {
+				first, second = good, bad
+			}
+			seedDemandSourcesRow(au, runID, uuid.New(), 10, first)
+			seedDemandSourcesRow(au, runID, uuid.New(), 20, second)
+			resp := decodeGateView(t, getGateView(t, s, runID, ""))
+			if resp.DemandSources != nil {
+				t.Errorf("block = %+v, want nil when a row does not decode", resp.DemandSources)
+			}
+			if !resp.HistoryIncomplete || !slices.Contains(resp.HistoryGaps, CategoryDemandSourcesRecorded) {
+				t.Errorf("history_incomplete=%v gaps=%v, want a demand_sources_recorded gap", resp.HistoryIncomplete, resp.HistoryGaps)
 			}
 		})
 	}

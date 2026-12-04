@@ -103,6 +103,19 @@ type stageResponse struct {
 	// Populated only by the two observability read handlers (handleGetStage,
 	// handleListRunStages).
 	AcceptanceProvisioner string `json:"acceptance_provisioner,omitempty"`
+	// AcceptanceProvisionEntitlement is ADR-160 D3's entitlement verdict
+	// (#5989) for an acceptance stage whose run spec declares
+	// target.provision. Three states: absent (omitempty) on a non-acceptance
+	// stage, on an acceptance stage that does not declare target.provision,
+	// and on every action endpoint; enabled when the run record's repository
+	// is listed (case-folded) in Config.AcceptanceSpecProvisionerRepos;
+	// not_enabled otherwise, in which case the signed /prompt refuses the
+	// stage 409 acceptance_provisioner_not_enabled. It is the verdict the MCP
+	// dispatch surfaces (#5991) refuse on before spawning a runner, and it
+	// never carries argv. Resolved by stageAcceptanceProvisionEntitlement
+	// (acceptance_provision.go). Populated only by the two observability read
+	// handlers (handleGetStage, handleListRunStages).
+	AcceptanceProvisionEntitlement string `json:"acceptance_provision_entitlement,omitempty"`
 
 	// Progress is the runner's mid-execution stage_progress heartbeat projected
 	// onto the stage row (#2541): last_event / turns_this_attempt /
@@ -408,6 +421,7 @@ func (s *Server) handleListRunStages(w http.ResponseWriter, r *http.Request) {
 		}
 		resp.ReviewAgentsConfigured = stageReviewAgentsConfigured(runRow, st)
 		resp.AcceptanceProvisioner = stageAcceptanceProvisioner(runRow, st)
+		resp.AcceptanceProvisionEntitlement = s.stageAcceptanceProvisionEntitlement(runRow, st)
 		if p, ok := progressByStage[st.ID]; ok {
 			resp.Progress = toStageProgress(&p)
 		}
@@ -453,6 +467,7 @@ func (s *Server) handleGetStage(w http.ResponseWriter, r *http.Request) {
 	}
 	resp.ReviewAgentsConfigured = stageReviewAgentsConfigured(runRow, got)
 	resp.AcceptanceProvisioner = stageAcceptanceProvisioner(runRow, got)
+	resp.AcceptanceProvisionEntitlement = s.stageAcceptanceProvisionEntitlement(runRow, got)
 	if got.Type == run.StageTypeReview && got.ExecutorKind == run.ExecutorHuman {
 		resp.ReviewGateAdmission = reviewGateAdmissionForRun(got, runRow).String()
 	}
@@ -855,6 +870,7 @@ func (s *Server) handleListGlobalAudit(w http.ResponseWriter, r *http.Request) {
 	// Repository all stop rows (E116.1 / #5710, V4): withheld from an
 	// anonymous caller, category-named read included.
 	entries = withholdAllStopFromAnonymous(entries, IdentityFrom(r.Context()))
+	entries = containCaptainRequestAuditEntries(entries) // ADR-159 D6 (#5936): captain_request_* payloads enveloped for every caller (captainrequest_audit.go)
 
 	page, nextCursor := pageOffset(entries, offset, limit)
 
@@ -913,6 +929,13 @@ func withholdDelegationShadow(entries []*audit.Entry, requestedCategory string) 
 	}
 	return out
 }
+
+// categoryCampaignDependenciesDropped is the audit category the campaign
+// edge-drop verb (E86.95 / #4512, server/campaign_drop_dependencies.go) writes
+// before commit. It is declared HERE, beside its run-bound withhold entry, so
+// a rollback of the verb that keeps the withhold (see below) still compiles.
+// Registered in audit/categories.go.
+const categoryCampaignDependenciesDropped = "campaign_dependencies_dropped"
 
 // withholdScopeOverlapFromRunBound drops `plan_scope_overlap` entries
 // (E83.60 / #4118), `merge_overlap_overridden` entries (E83.61 / #4119) and
@@ -999,6 +1022,19 @@ func withholdDelegationShadow(entries []*audit.Entry, requestedCategory string) 
 // while it was live name operators and pull requests and outlive the revert.
 // A revert that drops them must re-add them by hand.
 //
+// `campaign_dependencies_dropped` entries (E86.95 / #4512) are withheld
+// because each is a run-less global-chain row (appendCampaignAuditStrict
+// writes AppendGlobalChained) that names the operator who released a held
+// campaign edge and carries the operator's untrusted free-text reason; no
+// run-bound reader needs either. This entry is INTERIM under ADR-106 (it MUST
+// migrate into the per-category registry flag with escape_recorded, owned by
+// E89 #4537) and is guarded by
+// TestWithholdScopeOverlapFromRunBound_CampaignDependenciesDroppedWithheld. A
+// rollback of #4512 KEEPS this entry, the categoryCampaignDependenciesDropped
+// constant beside it and the audit/categories.go registration: rows written
+// while the verb was live outlive the revert. A revert that drops them must
+// re-add them by hand.
+//
 // A watch seat identity (`watch/<repository>`, E116.2 / #5711) is withheld
 // the same set: the seat is repository-bound and these rows name other runs.
 // The three watch_* categories are withheld because they name the seat's
@@ -1018,7 +1054,8 @@ func withholdScopeOverlapFromRunBound(entries []*audit.Entry, subject string) []
 			e.Category == CategoryMergeWindowOpened || e.Category == CategoryMergeWindowInEffect ||
 			e.Category == CategoryMergeWindowWaitOverdue || e.Category == CategoryMergeWindowClosed ||
 			e.Category == "watch_action_refused" || e.Category == "watch_seat_attached" || e.Category == "watch_seat_retired" ||
-			e.Category == allstop.CategoryEngaged || e.Category == allstop.CategoryReleased) {
+			e.Category == allstop.CategoryEngaged || e.Category == allstop.CategoryReleased ||
+			e.Category == categoryCampaignDependenciesDropped) {
 			continue
 		}
 		out = append(out, e)

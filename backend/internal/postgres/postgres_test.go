@@ -10852,15 +10852,149 @@ VALUES ('o/r', 'main', 7, 'https://github.com/o/r/pull/7', 'operator:a', 60, 60)
 	}
 }
 
-// TestMigrate_0129_StageConcurrencySlotsLimitSource pins 0129 (#5745, ADR-154
+// campaignItemDroppedDependenciesMigration is the version of the migration
+// that creates campaign_item_dropped_dependencies (#4512). It is the ONE
+// place the number is named: the migration takes main's max+1 at the final
+// rebase, and a renumber touches only the up/down pair and this const.
+const campaignItemDroppedDependenciesMigration = "0129"
+
+// TestMigrate_CampaignItemDroppedDependencies_Constraints pins the edge-drop
+// record table (#4512): the shape CHECK admits only external and
+// cancelled_member, the ref CHECK admits only the canonical issue:N form, the
+// (item_id, ref) primary key refuses a duplicate record, and deleting the item
+// cascades its records.
+func TestMigrate_CampaignItemDroppedDependencies_Constraints(t *testing.T) {
+	t.Parallel()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp: %v", err)
+	}
+	pool, err := postgres.Connect(context.Background(), url)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer pool.Close()
+	ctx := context.Background()
+
+	campaignID := uuid.New()
+	if _, err := pool.Exec(ctx, `INSERT INTO campaigns (id, repo, epic_ref) VALUES ($1, 'o/r', 'issue:1')`, campaignID); err != nil {
+		t.Fatalf("seed campaign: %v", err)
+	}
+	next := 1
+	seedItem := func() uuid.UUID {
+		t.Helper()
+		itemID := uuid.New()
+		next++
+		if _, err := pool.Exec(ctx,
+			`INSERT INTO campaign_items (id, campaign_id, issue_ref) VALUES ($1, $2, $3)`,
+			itemID, campaignID, "issue:"+strconv.Itoa(next)); err != nil {
+			t.Fatalf("seed item: %v", err)
+		}
+		return itemID
+	}
+	const insert = `INSERT INTO campaign_item_dropped_dependencies (item_id, campaign_id, ref, shape, dropped_at) VALUES ($1, $2, $3, $4, $5)`
+	t0 := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+
+	itemID := seedItem()
+	if _, err := pool.Exec(ctx, insert, itemID, campaignID, "issue:7", "external", t0); err != nil {
+		t.Fatalf("insert a valid external record: %v", err)
+	}
+	if _, err := pool.Exec(ctx, insert, itemID, campaignID, "issue:12", "cancelled_member", t0); err != nil {
+		t.Fatalf("insert a valid cancelled_member record: %v", err)
+	}
+	var pgErr *pgconn.PgError
+	for name, tc := range map[string]struct {
+		ref, shape, constraint string
+	}{
+		"shape outside the set": {"issue:8", "other", "campaign_item_dropped_dependencies_shape_check"},
+		"empty shape":           {"issue:9", "", "campaign_item_dropped_dependencies_shape_check"},
+		"ref issue:0":           {"issue:0", "external", "campaign_item_dropped_dependencies_ref_check"},
+		"ref #5":                {"#5", "external", "campaign_item_dropped_dependencies_ref_check"},
+		"ref leading zero":      {"issue:05", "external", "campaign_item_dropped_dependencies_ref_check"},
+	} {
+		// A fresh item per case, so the primary key never masks the CHECK.
+		_, err := pool.Exec(ctx, insert, seedItem(), campaignID, tc.ref, tc.shape, t0)
+		if !errors.As(err, &pgErr) || pgErr.ConstraintName != tc.constraint {
+			t.Errorf("%s: err = %v, want a %s violation", name, err, tc.constraint)
+		}
+	}
+	if _, err := pool.Exec(ctx, insert, itemID, campaignID, "issue:7", "cancelled_member", t0); !errors.As(err, &pgErr) || pgErr.ConstraintName != "campaign_item_dropped_dependencies_pkey" {
+		t.Errorf("duplicate (item_id, ref): err = %v, want a campaign_item_dropped_dependencies_pkey violation", err)
+	}
+
+	if _, err := pool.Exec(ctx, `DELETE FROM campaign_items WHERE id = $1`, itemID); err != nil {
+		t.Fatalf("delete the item: %v", err)
+	}
+	var left int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM campaign_item_dropped_dependencies WHERE item_id = $1`, itemID).Scan(&left); err != nil {
+		t.Fatalf("read cascade: %v", err)
+	}
+	if left != 0 {
+		t.Errorf("records after deleting the item = %d, want 0 (ON DELETE CASCADE)", left)
+	}
+}
+
+// TestMigrateDown_CampaignItemDroppedDependenciesReversal pins the edge-drop
+// record migration's down (#4512): rolling it back drops
+// campaign_item_dropped_dependencies and leaves campaign_items and the item
+// intact; MigrateUp again restores the table.
+func TestMigrateDown_CampaignItemDroppedDependenciesReversal(t *testing.T) {
+	t.Parallel()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp: %v", err)
+	}
+	pool, err := postgres.Connect(context.Background(), url)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer pool.Close()
+	ctx := context.Background()
+
+	campaignID, itemID := uuid.New(), uuid.New()
+	if _, err := pool.Exec(ctx, `INSERT INTO campaigns (id, repo, epic_ref) VALUES ($1, 'o/r', 'issue:1')`, campaignID); err != nil {
+		t.Fatalf("seed campaign: %v", err)
+	}
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO campaign_items (id, campaign_id, issue_ref, depends_on) VALUES ($1, $2, 'issue:2', '["issue:3"]')`, itemID, campaignID); err != nil {
+		t.Fatalf("seed item: %v", err)
+	}
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO campaign_item_dropped_dependencies (item_id, campaign_id, ref, shape, dropped_at) VALUES ($1, $2, 'issue:9', 'external', $3)`,
+		itemID, campaignID, time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("insert record after MigrateUp: %v", err)
+	}
+
+	downThrough(t, url, campaignItemDroppedDependenciesMigration)
+
+	if tableExists(t, url, "campaign_item_dropped_dependencies") {
+		t.Errorf("campaign_item_dropped_dependencies exists after rolling back %s, want dropped", campaignItemDroppedDependenciesMigration)
+	}
+	var deps string
+	if err := pool.QueryRow(ctx, `SELECT depends_on::text FROM campaign_items WHERE id = $1`, itemID).Scan(&deps); err != nil {
+		t.Fatalf("read campaign_items after rollback: %v", err)
+	}
+	if deps != `["issue:3"]` {
+		t.Errorf("item depends_on after rollback = %s, want [\"issue:3\"] (campaign_items untouched)", deps)
+	}
+
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp again: %v", err)
+	}
+	if !tableExists(t, url, "campaign_item_dropped_dependencies") {
+		t.Errorf("campaign_item_dropped_dependencies missing after re-applying %s", campaignItemDroppedDependenciesMigration)
+	}
+}
+
+// TestMigrate_0130_StageConcurrencySlotsLimitSource pins 0130 (#5745, ADR-154
 // D3): stage_concurrency_slots gains three NULLABLE provenance columns, a row
-// inserted without them reads three NULLs (the pre-0129 shape read surfaces
+// inserted without them reads three NULLs (the pre-0130 shape read surfaces
 // render `unavailable`), and each named CHECK refuses an out-of-vocabulary
 // value with check_violation (23514) — including a limit beside a NULL reason,
 // which a plain `ignored_declaration = 'stale'` would let through (NULL passes
 // a CHECK). The store-side vocabulary table is
 // backend/internal/concurrency TestSlotRow_LimitSourceCheckRefusesOutOfVocabulary.
-func TestMigrate_0129_StageConcurrencySlotsLimitSource(t *testing.T) {
+func TestMigrate_0130_StageConcurrencySlotsLimitSource(t *testing.T) {
 	t.Parallel()
 	url := startContainer(t)
 	if err := postgres.MigrateUp(url); err != nil {
@@ -10879,7 +11013,7 @@ func TestMigrate_0129_StageConcurrencySlotsLimitSource(t *testing.T) {
 		var dataType, nullable string
 		if err := pool.QueryRow(ctx, `SELECT data_type, is_nullable FROM information_schema.columns
 WHERE table_name = 'stage_concurrency_slots' AND column_name = $1`, col).Scan(&dataType, &nullable); err != nil {
-			t.Fatalf("read column %s (0129 missing?): %v", col, err)
+			t.Fatalf("read column %s (0130 missing?): %v", col, err)
 		}
 		if dataType != wantType || nullable != "YES" {
 			t.Errorf("column %s = %s nullable %s, want %s nullable YES", col, dataType, nullable, wantType)
@@ -10911,7 +11045,7 @@ VALUES (gen_random_uuid(), $1, 1, 'implement', 'agent', 'claude-code', 'awaiting
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO stage_concurrency_slots (stage_id, run_id, group_key, slot_limit, state)
 VALUES ($1, $2, 'local-implement:h1', 1, 'queued')`, stageID, runID); err != nil {
-		t.Fatalf("insert a slot row without provenance: %v — 0129 must keep it insertable", err)
+		t.Fatalf("insert a slot row without provenance: %v — 0130 must keep it insertable", err)
 	}
 	var src, ign *string
 	var lim *int32
@@ -10940,8 +11074,8 @@ SET limit_source = 'fishhawkd_default', ignored_declaration = 'stale', ignored_d
 	}
 }
 
-// TestMigrateDown_StageConcurrencySlotsLimitSourceReversal pins 0129's down
-// migration (#2815 convention): rolling back through 0129 drops the three
+// TestMigrateDown_StageConcurrencySlotsLimitSourceReversal pins 0130's down
+// migration (#2815 convention): rolling back through 0130 drops the three
 // provenance columns (and their CHECKs with them) while a seeded slot row
 // survives with its slot_limit and state.
 func TestMigrateDown_StageConcurrencySlotsLimitSourceReversal(t *testing.T) {
@@ -10972,7 +11106,7 @@ VALUES ($1, $2, 'local-implement:h1', 3, 'queued', 'fishhawkd_default', 'stale',
 		t.Fatalf("seed a slot row with provenance: %v", err)
 	}
 
-	downThrough(t, url, "0129")
+	downThrough(t, url, "0130")
 
 	var cols, checks int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM information_schema.columns
@@ -10988,12 +11122,12 @@ WHERE conrelid = 'stage_concurrency_slots'::regclass AND conname IN (
 		t.Fatalf("count constraints: %v", err)
 	}
 	if cols != 0 || checks != 0 {
-		t.Errorf("after rolling back 0129: %d provenance columns and %d CHECKs remain, want 0 and 0", cols, checks)
+		t.Errorf("after rolling back 0130: %d provenance columns and %d CHECKs remain, want 0 and 0", cols, checks)
 	}
 	var limit int
 	var state string
 	if err := pool.QueryRow(ctx, `SELECT slot_limit, state FROM stage_concurrency_slots WHERE stage_id = $1`, stageID).Scan(&limit, &state); err != nil {
-		t.Fatalf("re-read the seeded slot row after rolling back 0129: %v", err)
+		t.Fatalf("re-read the seeded slot row after rolling back 0130: %v", err)
 	}
 	if limit != 3 || state != "queued" {
 		t.Errorf("seeded slot row after rollback = (slot_limit %d, state %q), want (3, queued)", limit, state)

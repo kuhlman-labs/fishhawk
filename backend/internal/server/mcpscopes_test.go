@@ -612,6 +612,65 @@ func TestMCPToolScopeTable_CampaignHotfixMirrorsHandler(t *testing.T) {
 	}
 }
 
+// TestMCPToolScopeTable_DropCampaignDependenciesMirrorsHandler (E86.95 /
+// #4512): fishhawk_drop_campaign_dependencies carries EXACTLY the scope
+// predicate handleDropCampaignDependencies enforces —
+// requireWriteScope("write:campaigns") — and no run-bound subject exemption,
+// because the handler refuses a run-bound token for the whole verb. A
+// write:campaigns operator token passes both (the handler reaches the campaign
+// lookup, 404); a read:campaigns token and other write scopes are refused by
+// both; a run-bound subject is refused by both, even holding write:campaigns.
+// A delegated operator-agent token is admitted by both (the handler reaches the
+// campaign lookup), as on the append verb.
+func TestMCPToolScopeTable_DropCampaignDependenciesMirrorsHandler(t *testing.T) {
+	rule, ok := mcpToolScopeFor("fishhawk_drop_campaign_dependencies")
+	if !ok {
+		t.Fatal("fishhawk_drop_campaign_dependencies has no scope rule")
+	}
+	if strings.Join(rule.anyOf, ",") != "write:campaigns" || rule.runBoundSubjectOK {
+		t.Errorf("rule = %+v, want anyOf [write:campaigns], no run-bound subject", rule)
+	}
+	s := New(Config{Addr: "127.0.0.1:0", CampaignRepo: newFakeCampaignRepo()})
+	id := uuid.NewString()
+	post := func(ident Identity) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v0/campaigns/"+id+"/drop-dependencies", strings.NewReader(`{"item":"20","refs":["30"]}`))
+		req.SetPathValue("campaign_id", id)
+		w := httptest.NewRecorder()
+		s.handleDropCampaignDependencies(w, withIdentity(req, ident))
+		return w
+	}
+	op := Identity{Subject: "github:op", TokenID: "tok", Scopes: []string{"write:campaigns"}}
+	if w := post(op); w.Code != http.StatusNotFound {
+		t.Errorf("write:campaigns = %d %s, want past the scope guard (404)", w.Code, w.Body.String())
+	}
+	if !rule.satisfiedBy(op) {
+		t.Error("row refuses write:campaigns, which the handler admits")
+	}
+	for _, scopes := range [][]string{{"read:campaigns"}, {"write:runs", "write:approvals", "write:stages"}} {
+		other := Identity{Subject: "github:op", TokenID: "tok", Scopes: scopes}
+		if w := post(other); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "insufficient_scope") {
+			t.Errorf("scopes %v = %d %s, want 403 insufficient_scope", scopes, w.Code, w.Body.String())
+		}
+		if rule.satisfiedBy(other) {
+			t.Errorf("row admits scopes %v, which the handler refuses", scopes)
+		}
+	}
+	runBound := Identity{Subject: "mcp:run:" + uuid.NewString(), TokenID: "tok", Scopes: []string{"write:campaigns", scopeRunBoundRead}}
+	if w := post(runBound); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "run_token_forbidden") {
+		t.Errorf("run-bound = %d %s, want 403 run_token_forbidden", w.Code, w.Body.String())
+	}
+	if rule.satisfiedBy(Identity{Subject: runBound.Subject, TokenID: "tok", Scopes: []string{scopeRunBoundRead}}) {
+		t.Error("row admits a run-bound token without write:campaigns")
+	}
+	agent := Identity{Subject: "operator-agent/v1", TokenID: "tok", Scopes: []string{"write:campaigns"}}
+	if w := post(agent); w.Code != http.StatusNotFound {
+		t.Errorf("operator-agent = %d %s, want admitted past the scope guard (404)", w.Code, w.Body.String())
+	}
+	if !rule.satisfiedBy(agent) {
+		t.Error("row refuses a delegated operator-agent token, which the handler admits")
+	}
+}
+
 // TestMCPToolScopeTable_GetMergeQueueMirrorsHandler (E87.4 / #4295):
 // fishhawk_get_merge_queue carries EXACTLY the predicate handleGetMergeQueue
 // enforces — a run-bound subject refused 403 run_token_forbidden (approval
