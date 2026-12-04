@@ -265,11 +265,25 @@ func validHostLabel(h string) bool {
 // group; both unreachable for a validated spec) fails closed: the marker
 // answers 500 and admits nothing.
 func (s *Server) resolveStageConcurrency(ctx context.Context, runRow *run.Run, stage *run.Stage, host string, limits hostLimits) ([]concurrency.GroupRequest, error) {
+	set, _, err := s.resolveStageConcurrencySet(ctx, runRow, stage, host, limits)
+	return set, err
+}
+
+// resolveStageConcurrencySet is resolveStageConcurrency plus specSized, the
+// keys of set whose limit the stage's own declaration sized (ADR-154 D3,
+// #5745; read by stageGroupProvenance): the bare {limit: N} form's
+// local-implement:<host>, the named shorthand's spec:<repo>:<name>, and every
+// repository-scope `groups` entry. A host-scope `groups` entry never reads its
+// own limit (declaredGroupRequests), so it is never spec-sized, and a
+// merge-candidate verify pass declares nothing. specSized is nil when nothing
+// is.
+func (s *Server) resolveStageConcurrencySet(ctx context.Context, runRow *run.Run, stage *run.Stage, host string, limits hostLimits) ([]concurrency.GroupRequest, map[string]bool, error) {
 	if s.isMergeCandidateVerifyPass(ctx, stage) {
 		set := applyHostGroupLimits([]concurrency.GroupRequest{{Key: concurrency.VerifyGroupKey(host), Limit: concurrency.DefaultVerifyLimit}}, host, limits)
-		return withHostCapacity(set, host, limits.capacity), nil
+		return withHostCapacity(set, host, limits.capacity), nil, nil
 	}
 	var set []concurrency.GroupRequest
+	var specSized map[string]bool
 	if stage.Type == run.StageTypeImplement {
 		set = []concurrency.GroupRequest{{Key: concurrency.DefaultGroupKey(host), Limit: concurrency.DefaultLimit}}
 	}
@@ -279,12 +293,30 @@ func (s *Server) resolveStageConcurrency(ctx context.Context, runRow *run.Run, s
 	if decl, ok := s.declaredStageConcurrency(ctx, runRow, stage.Type); ok {
 		declared, err := declaredStageGroups(decl, runRow.Repo, host)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		set = unionGroupRequests(set, declared)
+		specSized = specSizedKeys(decl, declared)
 	}
 	set = applyHostGroupLimits(set, host, limits)
-	return withHostCapacity(set, host, limits.capacity), nil
+	return withHostCapacity(set, host, limits.capacity), specSized, nil
+}
+
+// specSizedKeys marks the declared keys whose limit decl itself sized: both
+// shorthand forms' single entry, and a `groups` list's repository-scope
+// entries (a host-scope entry's limit is forced, declaredGroupRequests).
+func specSizedKeys(decl *spec.StageConcurrency, declared []concurrency.GroupRequest) map[string]bool {
+	var out map[string]bool
+	for _, g := range declared {
+		if len(decl.Groups) > 0 && groupScopeOf(g.Key) != string(concurrency.ScopeRepository) {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]bool, len(declared))
+		}
+		out[g.Key] = true
+	}
+	return out
 }
 
 // declaredStageGroups maps one declaration form onto its group requests: the
@@ -333,11 +365,12 @@ func withHostCapacity(set []concurrency.GroupRequest, host string, limit int) []
 
 // Governing host limit sources (ADR-094 A5 item 2, A6 item 2): the
 // capacity_warning `source` values, and the rung a host group's governing
-// limit came from (hostLimits.groupLimit).
+// limit came from (hostLimits.groupLimit). They alias the slot store's
+// limit-source vocabulary (ADR-154 D3, #5745), so one vocabulary exists.
 const (
-	hostCapacitySourceDeclaration      = "declaration"
-	hostCapacitySourceFishhawkdDefault = "fishhawkd_default"
-	hostCapacitySourceDefault          = "default"
+	hostCapacitySourceDeclaration      = concurrency.LimitSourceDeclaration
+	hostCapacitySourceFishhawkdDefault = concurrency.LimitSourceFishhawkdDefault
+	hostCapacitySourceDefault          = concurrency.LimitSourceDefault
 )
 
 // hostGroupNameVerify is local-verify:<host>'s name in host_group_limits and
@@ -356,7 +389,9 @@ const hostGroupNameVerify = "verify"
 // declaringTokenID is the fresh exact-account heartbeat row's token id, empty
 // when no fresh row was read (absent, stale, another account's, or a read
 // error); hostGroupProvenance attaches it only to a group on the declaration
-// rung (#5672). The maps make hostLimits non-comparable.
+// rung (#5672). stale and droppedDeclaration name a declaration that did NOT
+// govern (ADR-154 D3, #5745), recorded beside the fallback that did
+// (ignoredDeclaration). The maps make hostLimits non-comparable.
 type hostLimits struct {
 	capacity         int
 	source           string
@@ -368,6 +403,71 @@ type hostLimits struct {
 	defaultImplement int
 	declaredGroups   map[string]int
 	defaultGroups    map[string]int
+	// stale is the valid declaration values of a FOUND exact-account row
+	// that is NOT fresh (staleHostDeclaration), nil for none. A read error
+	// sets nothing: unknown is not stale.
+	stale *hostStaleDeclaration
+	// droppedDeclaration reports that a FRESH row's declaration was cleared
+	// at ingest (its dropped_declaration re-validates through
+	// renderableDroppedDeclaration): ingest drops all three declaration
+	// parts together (ADR-094 A6 item 1), so every host-ladder group of the
+	// host fell back.
+	droppedDeclaration bool
+}
+
+// hostStaleDeclaration is the valid declaration values a stale heartbeat row
+// carried (ADR-154 D3): capacity is host_capacity, implement
+// host_implement_limit (0 for none), and groups the valid host_group_limits
+// entries (nil for none).
+type hostStaleDeclaration struct {
+	capacity  int
+	implement int
+	groups    map[string]int
+}
+
+// staleHostDeclaration is rec's VALID declaration values, the same validity
+// the fresh path applies (validHostLimit, validHostGroupLimits), or nil when
+// it carries none. Pure: the caller decides rec is found and not fresh.
+func staleHostDeclaration(rec dispatcherheartbeat.Record) *hostStaleDeclaration {
+	var out hostStaleDeclaration
+	if v := rec.Heartbeat.HostCapacity; validHostLimit(v) {
+		out.capacity = *v
+	}
+	if v := rec.Heartbeat.HostImplementLimit; validHostLimit(v) {
+		out.implement = *v
+	}
+	out.groups = validHostGroupLimits(rec.Heartbeat.HostGroupLimits)
+	if out.capacity == 0 && out.implement == 0 && out.groups == nil {
+		return nil
+	}
+	return &out
+}
+
+// ignoredDeclaration is the declaration that did not govern the host-ladder
+// group name (capacity, implement, verify or any host:<host>:<name>), as an
+// ignored-declaration reason and limit (ADR-154 D3): dropped (no limit) when
+// the fresh row's declaration was dropped at ingest, else stale with the
+// stale row's valid value for name's ladder field, else none ("", 0).
+func (l hostLimits) ignoredDeclaration(name string) (string, int) {
+	if l.droppedDeclaration {
+		return concurrency.IgnoredDeclarationDropped, 0
+	}
+	if l.stale == nil {
+		return "", 0
+	}
+	var n int
+	switch name {
+	case hostdispatcher.HostGroupLimitKeyCapacity:
+		n = l.stale.capacity
+	case hostdispatcher.HostGroupLimitKeyImplement:
+		n = l.stale.implement
+	default:
+		n = l.stale.groups[name]
+	}
+	if n < 1 {
+		return "", 0
+	}
+	return concurrency.IgnoredDeclarationStale, n
 }
 
 // implementCeiling is the host value for local-implement:<host> (ADR-154 D2, amending ADR-094 A5 items 1 and 5): a fresh declared host_implement_limit, else fishhawkd's --default-host-implement-limit, else 0 (no host value: the spec value governs). applyHostImplementCeiling applies it as min(spec value, host value), never raising the spec value.
@@ -442,13 +542,18 @@ func applyHostGroupLimits(set []concurrency.GroupRequest, host string, limits ho
 	return set
 }
 
-// hostLimitProvenance is where one host-sized group's governing limit came
-// from (#5672): Source is the host-ladder rung (declaration,
-// fishhawkd_default or default) and DeclaringTokenID the fresh heartbeat
-// row's token id, set only on the declaration rung.
+// hostLimitProvenance is where one group's governing limit came from (#5672,
+// ADR-154 D3): Source is the host-ladder rung (declaration, fishhawkd_default
+// or default) or, from stageGroupProvenance, spec; DeclaringTokenID the fresh
+// heartbeat row's token id, set only on the declaration rung; and
+// IgnoredDeclaration / IgnoredDeclarationLimit a host declaration that did
+// not govern (hostLimits.ignoredDeclaration): stale with its value, or
+// dropped with 0. Flat fields keep it comparable.
 type hostLimitProvenance struct {
-	Source           string
-	DeclaringTokenID string
+	Source                  string
+	DeclaringTokenID        string
+	IgnoredDeclaration      string
+	IgnoredDeclarationLimit int
 }
 
 // hostGroupProvenance is the rung each host-sized group of set took its
@@ -461,9 +566,10 @@ type hostLimitProvenance struct {
 // host value binds, i.e. the entry's limit (already min(spec, host) after
 // applyHostImplementCeiling) equals the host value, equality reporting the
 // host source (ADR-154 D2). Repository groups, another host's groups, and an
-// implement group the spec or stage-type value governs are absent: #5745
-// adds ADR-154 D3's spec source. The token id is attached on the declaration
-// rung only, and is empty when the fresh row carried none.
+// implement group the spec or stage-type value governs are absent here;
+// stageGroupProvenance completes them (ADR-154 D3, #5745). The token id is
+// attached on the declaration rung only, and is empty when the fresh row
+// carried none.
 func hostGroupProvenance(set []concurrency.GroupRequest, host string, limits hostLimits) map[string]hostLimitProvenance {
 	if host == "" {
 		host = concurrency.UnknownHost
@@ -495,6 +601,70 @@ func hostGroupProvenance(set []concurrency.GroupRequest, host string, limits hos
 		out[g.Key] = p
 	}
 	return out
+}
+
+// stageGroupProvenance is the provenance of EVERY group of set (ADR-154 D3,
+// #5745), completing hostGroupProvenance's host-only view, keyed by group key.
+// It starts from hostGroupProvenance (so equal spec and host values keep
+// reporting the host rung), then:
+//
+//   - local-implement:<host> that the host value does not bind reports spec
+//     when the stage's declaration sized it (specSized, from
+//     resolveStageConcurrencySet), else default (the stage-type DefaultLimit,
+//     or a {implement, host} entry's forced DefaultLimit);
+//   - a repository group reports spec (the declaration's own EffectiveLimit);
+//   - every host-ladder group of host (capacity, local-implement,
+//     local-verify, host:<host>:<name>) carries limits.ignoredDeclaration:
+//     dropped when the fresh row's declaration was dropped at ingest, else
+//     stale with the stale row's value for its ladder field. A group on the
+//     declaration rung never carries one (a stale or dropped row yields no
+//     declaration rung). Repository groups never do.
+//
+// Another host's group and an unparseable key are absent.
+func stageGroupProvenance(set []concurrency.GroupRequest, host string, limits hostLimits, specSized map[string]bool) map[string]hostLimitProvenance {
+	if host == "" {
+		host = concurrency.UnknownHost
+	}
+	out := hostGroupProvenance(set, host, limits)
+	for _, g := range set {
+		k, ok := concurrency.ParseGroupKey(g.Key)
+		if !ok {
+			continue
+		}
+		p := out[g.Key]
+		switch {
+		case k.Scope == concurrency.ScopeRepository:
+			p.Source = concurrency.LimitSourceSpec
+		case k.Scope == concurrency.ScopeHost && k.ScopeID == host:
+			if p.Source == "" && k.Name == hostdispatcher.HostGroupLimitKeyImplement {
+				p.Source = concurrency.LimitSourceDefault
+				if specSized[g.Key] {
+					p.Source = concurrency.LimitSourceSpec
+				}
+			}
+			p.IgnoredDeclaration, p.IgnoredDeclarationLimit = limits.ignoredDeclaration(k.Name)
+		default:
+			continue
+		}
+		out[g.Key] = p
+	}
+	return out
+}
+
+// withGroupProvenance stamps each group of groups with its provenance from
+// prov (stageGroupProvenance), so Admit records it on the group's slot row
+// (ADR-154 D3). A group prov does not name keeps the zero value (NULL
+// columns). groups is modified in place and returned.
+func withGroupProvenance(groups []concurrency.GroupRequest, prov map[string]hostLimitProvenance) []concurrency.GroupRequest {
+	for i := range groups {
+		p := prov[groups[i].Key]
+		groups[i].Provenance = concurrency.LimitProvenance{
+			Source:                  p.Source,
+			IgnoredDeclaration:      p.IgnoredDeclaration,
+			IgnoredDeclarationLimit: p.IgnoredDeclarationLimit,
+		}
+	}
+	return groups
 }
 
 // hostLimitsRead is what readHostLimits read on the way to a hostLimits:
@@ -540,6 +710,11 @@ type hostLimitsRead struct {
 // group to fishhawkd's default or the built-in 1 while the read fails. Holders
 // admitted earlier keep holding
 // whatever the value becomes (the store is unchanged).
+//
+// ADR-154 D3 (#5745): a found exact-account row that is NOT fresh sets stale
+// (its valid values, which never govern), and a fresh row whose declaration
+// was dropped at ingest sets droppedDeclaration; stageGroupProvenance records
+// either beside the fallback that governed. A read error sets neither.
 func (s *Server) resolveHostLimits(ctx context.Context, runRow *run.Run, host string) hostLimits {
 	limits, read := s.readHostLimits(ctx, runRow.AccountID, host)
 	if read.err != nil {
@@ -565,8 +740,10 @@ func (s *Server) readHostLimits(ctx context.Context, accountID, host string) (ho
 		rec, found, err := repo.Get(ctx, accountID, host)
 		read.rec, read.found, read.err = rec, found, err
 		read.fresh = err == nil && found && hostDispatcherRecordFresh(rec, s.nowFunc())
-		if read.fresh {
+		switch {
+		case read.fresh:
 			out.declaringTokenID = rec.TokenID
+			_, out.droppedDeclaration = renderableDroppedDeclaration(rec.DroppedDeclaration)
 			if v := rec.Heartbeat.HostImplementLimit; validHostLimit(v) {
 				out.implementLimit = *v
 			}
@@ -575,6 +752,11 @@ func (s *Server) readHostLimits(ctx context.Context, accountID, host string) (ho
 				out.capacity, out.source = *v, hostCapacitySourceDeclaration
 				return out, read
 			}
+		case err == nil && found:
+			// Found but not fresh (past StaleAfter, or beyond FutureSkew):
+			// its values never govern, and are recorded beside the
+			// fallback (ADR-154 D3).
+			out.stale = staleHostDeclaration(rec)
 		}
 	}
 	if d := s.cfg.DefaultHostCapacity; d >= 1 && d <= concurrency.MaxLimit {
@@ -820,13 +1002,36 @@ type concurrencyGroupRef struct {
 // concurrencyGroupState is one group of a set with its live state: the 409
 // details' and the Stage block's `groups` entries (docs/api/v0.openapi.yaml
 // ConcurrencyGroupState). Position is the 1-based queue position in this
-// group while queued (omitted holding).
+// group while queued (omitted holding). Source and IgnoredDeclaration are the
+// slot row's RECORDED limit provenance (ADR-154 D3, #5745), set on the Stage
+// block's entries only (toStageConcurrencyGroupStates); the 409 details'
+// entries (toConcurrencyGroupStates) never carry them.
 type concurrencyGroupState struct {
-	Group    string              `json:"group"`
-	Scope    string              `json:"scope,omitempty"`
-	Limit    int                 `json:"limit"`
-	Position int                 `json:"position,omitempty"`
-	Holders  []concurrencyHolder `json:"holders"`
+	Group              string                         `json:"group"`
+	Scope              string                         `json:"scope,omitempty"`
+	Limit              int                            `json:"limit"`
+	Position           int                            `json:"position,omitempty"`
+	Holders            []concurrencyHolder            `json:"holders"`
+	Source             string                         `json:"source,omitempty"`
+	IgnoredDeclaration *concurrencyIgnoredDeclaration `json:"ignored_declaration,omitempty"`
+}
+
+// concurrencyIgnoredDeclaration is a host declaration that did not govern a
+// group's limit (ADR-154 D3; docs/api/v0.openapi.yaml
+// ConcurrencyIgnoredDeclaration): reason stale carries the stale row's limit,
+// reason dropped none.
+type concurrencyIgnoredDeclaration struct {
+	Reason string `json:"reason"`
+	Limit  int    `json:"limit,omitempty"`
+}
+
+// toConcurrencyIgnoredDeclaration is the wire form of an ignored-declaration
+// reason and limit, nil for no reason.
+func toConcurrencyIgnoredDeclaration(reason string, limit int) *concurrencyIgnoredDeclaration {
+	if reason == "" {
+		return nil
+	}
+	return &concurrencyIgnoredDeclaration{Reason: reason, Limit: limit}
 }
 
 // groupScopeOf is the wire scope of key: "" when it does not parse.
@@ -888,17 +1093,20 @@ func toConcurrencyGroupRefs(groups []concurrency.GroupState) []concurrencyGroupR
 
 // concurrencyAuditGroupRef is one `groups` entry of the
 // stage_concurrency_queued and stage_concurrency_admitted audit rows:
-// concurrencyGroupRef plus the governing limit's provenance (#5672). Source
-// and DeclaringTokenID are omitted for a group the host ladder does not size
-// (hostGroupProvenance), and DeclaringTokenID off the declaration rung. The
-// field names mirror GET /v0/host-dispatchers/{host}/capacity's (#5615). The
-// marker's 200/409 bodies never carry this type.
+// concurrencyGroupRef plus the governing limit's provenance (#5672, ADR-154
+// D3). The marker's set carries a Source on EVERY group
+// (stageGroupProvenance); Source is omitted only for a group prov does not
+// name (another host's, an unparseable key). DeclaringTokenID is omitted off
+// the declaration rung, and IgnoredDeclaration when no host declaration was
+// ignored. The field names mirror GET /v0/host-dispatchers/{host}/capacity's
+// (#5615). The marker's 200/409 bodies never carry this type.
 type concurrencyAuditGroupRef struct {
-	Group            string `json:"group"`
-	Scope            string `json:"scope,omitempty"`
-	Limit            int    `json:"limit"`
-	Source           string `json:"source,omitempty"`
-	DeclaringTokenID string `json:"declaring_token_id,omitempty"`
+	Group              string                         `json:"group"`
+	Scope              string                         `json:"scope,omitempty"`
+	Limit              int                            `json:"limit"`
+	Source             string                         `json:"source,omitempty"`
+	DeclaringTokenID   string                         `json:"declaring_token_id,omitempty"`
+	IgnoredDeclaration *concurrencyIgnoredDeclaration `json:"ignored_declaration,omitempty"`
 }
 
 // toConcurrencyAuditGroupRefs projects groups with their provenance, looked
@@ -911,6 +1119,7 @@ func toConcurrencyAuditGroupRefs(groups []concurrency.GroupState, prov map[strin
 		out = append(out, concurrencyAuditGroupRef{
 			Group: g.Key, Scope: wireScope(g), Limit: g.Limit,
 			Source: p.Source, DeclaringTokenID: p.DeclaringTokenID,
+			IgnoredDeclaration: toConcurrencyIgnoredDeclaration(p.IgnoredDeclaration, p.IgnoredDeclarationLimit),
 		})
 	}
 	return out
@@ -924,6 +1133,21 @@ func toConcurrencyGroupStates(groups []concurrency.GroupState, queued bool) []co
 			e.Position = g.Position
 		}
 		out = append(out, e)
+	}
+	return out
+}
+
+// toStageConcurrencyGroupStates is the Stage block's projection:
+// toConcurrencyGroupStates plus each group's RECORDED provenance
+// (GroupState.Provenance from StatusForStages, ADR-154 D3), so a held stage
+// shows its admission pair, a queued stage its latest marker evaluation, and a
+// row recorded before the upgrade `unavailable`. It never consults the
+// current heartbeat.
+func toStageConcurrencyGroupStates(groups []concurrency.GroupState, queued bool) []concurrencyGroupState {
+	out := toConcurrencyGroupStates(groups, queued)
+	for i, g := range groups {
+		out[i].Source = g.Provenance.Source
+		out[i].IgnoredDeclaration = toConcurrencyIgnoredDeclaration(g.Provenance.IgnoredDeclaration, g.Provenance.IgnoredDeclarationLimit)
 	}
 	return out
 }
@@ -988,7 +1212,8 @@ type stageConcurrency struct {
 	AdmissionNonce   string     `json:"admission_nonce,omitempty"`
 	// Groups lists every group of the stage's set (ADR-094 D2); the
 	// top-level Group, Limit, Position and Holders describe the binding
-	// group, retained for pre-#4240 clients.
+	// group, retained for pre-#4240 clients. Each entry carries its recorded
+	// source and ignored_declaration (ADR-154 D3, #5745).
 	Groups []concurrencyGroupState `json:"groups"`
 }
 
@@ -1005,7 +1230,7 @@ func toStageConcurrency(st concurrency.Status) *stageConcurrency {
 		// top-level fields.
 		groups = []concurrency.GroupState{{Key: st.GroupKey, Limit: st.Limit, Position: st.Position, Holders: st.Holders}}
 	}
-	out.Groups = toConcurrencyGroupStates(groups, st.State != concurrency.SlotHeld)
+	out.Groups = toStageConcurrencyGroupStates(groups, st.State != concurrency.SlotHeld)
 	if st.State == concurrency.SlotHeld {
 		out.Status = stageConcurrencyStatusHolding
 		out.AcquiredAt = st.AcquiredAt
@@ -1122,10 +1347,11 @@ func concurrencyQueuedMessage(group string, limit int, adm concurrency.Admission
 // QueueTTL and it forfeited its FIFO place. Every other queued row carries
 // none of the three keys (absent, never null or empty).
 //
-// Each row's `groups` entry also carries source and, on the declaration rung,
-// declaring_token_id for a group the host ladder sized (prov, from
-// hostGroupProvenance; #5672): the queued row records the queue-time
-// provenance and the admitted row the admission-time one.
+// Each row's `groups` entry also carries source on every group of the set,
+// declaring_token_id on the declaration rung, and ignored_declaration when a
+// stale or dropped host declaration did not govern (prov, from
+// stageGroupProvenance; #5672, ADR-154 D3): the queued row records the
+// queue-time provenance and the admitted row the admission-time one.
 func (s *Server) emitStageConcurrencyQueued(ctx context.Context, stage *run.Stage, req []concurrency.GroupRequest, host string, adm concurrency.Admission, prov map[string]hostLimitProvenance) {
 	groups := admissionGroups(adm, req)
 	b := bindingGroup(groups, false)
@@ -1203,9 +1429,10 @@ func (s *Server) emitStageConcurrency(ctx context.Context, stage *run.Stage, cat
 // expedited item is auto-promoted to the head of its group
 // (autoPromoteExpeditedWaiter, fail-open), and the 409 reports the
 // post-promote position. warning is the request's capacity_warning (nil for
-// none), carried on the queued 409's details. prov is the set's host-limit
-// provenance (hostGroupProvenance), recorded on the queued and admitted audit
-// rows only (#5672).
+// none), carried on the queued 409's details. prov is the set's limit
+// provenance (stageGroupProvenance), recorded on the queued and admitted
+// audit rows (#5672); groups already carry the same provenance stamped
+// (withGroupProvenance), which Admit records on each slot row (ADR-154 D3).
 func (s *Server) admitGroupedStage(w http.ResponseWriter, r *http.Request, stage *run.Stage, groups []concurrency.GroupRequest, host, nonce string, expedited *campaign.Item, warning *hostCapacityWarning, prov map[string]hostLimitProvenance) (updated *run.Stage, block *hostDispatchConcurrency, done bool, err error) {
 	adm, err := s.cfg.Concurrency.Admit(r.Context(), concurrency.Request{
 		StageID:        stage.ID,
