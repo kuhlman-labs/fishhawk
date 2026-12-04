@@ -3733,6 +3733,182 @@ workflows:
 	}
 }
 
+// verifyScopedPrepassDoc is a workflow-v2 document whose one implement
+// stage declares executor.verify.scoped_prepass as the given raw YAML
+// scalar (E118.30 / #6000). An empty scalar omits the key.
+func verifyScopedPrepassDoc(scalar string) []byte {
+	key := ""
+	if scalar != "" {
+		key = "\n            scoped_prepass: " + scalar
+	}
+	return []byte(`
+version: "2"
+workflows:
+  wf:
+    stages:
+      - id: implement
+        type: implement
+        executor:
+          agent: claude-code
+          verify:
+            command: "scripts/test verify"
+            max_iterations: 2` + key + `
+`)
+}
+
+// TestParse_VerifyScopedPrepass_RoundTrip asserts each schema member of
+// executor.verify.scoped_prepass decodes into VerifyConfig.ScopedPrepass and
+// survives a re-marshal (E118.30 / #6000).
+func TestParse_VerifyScopedPrepass_RoundTrip(t *testing.T) {
+	for _, member := range []string{"auto", "always", "never"} {
+		t.Run(member, func(t *testing.T) {
+			s, err := spec.ParseBytes(verifyScopedPrepassDoc(member))
+			if err != nil {
+				t.Fatalf("ParseBytes: %v", err)
+			}
+			v := s.Workflows["wf"].Stages[0].Executor.Verify
+			if v == nil {
+				t.Fatal("Verify = nil, want the declared block")
+			}
+			if v.ScopedPrepass != member {
+				t.Errorf("ScopedPrepass = %q, want %q", v.ScopedPrepass, member)
+			}
+			out, err := json.Marshal(v)
+			if err != nil {
+				t.Fatalf("re-marshal verify: %v", err)
+			}
+			if want := `"scoped_prepass":"` + member + `"`; !strings.Contains(string(out), want) {
+				t.Errorf("re-marshalled verify = %s, want it to carry %s", out, want)
+			}
+		})
+	}
+}
+
+// TestParse_VerifyScopedPrepass_AbsentIsEmpty asserts a verify block that
+// does not declare scoped_prepass decodes to "" (the spec is silent, so the
+// runner falls through to its host fallback or the auto default) and that
+// the key is omitted on re-marshal, keeping a silent spec byte-identical.
+func TestParse_VerifyScopedPrepass_AbsentIsEmpty(t *testing.T) {
+	s, err := spec.ParseBytes(verifyScopedPrepassDoc(""))
+	if err != nil {
+		t.Fatalf("ParseBytes: %v", err)
+	}
+	v := s.Workflows["wf"].Stages[0].Executor.Verify
+	if v == nil {
+		t.Fatal("Verify = nil, want the declared block")
+	}
+	if v.ScopedPrepass != "" {
+		t.Errorf("ScopedPrepass = %q, want empty when absent", v.ScopedPrepass)
+	}
+	for _, enc := range []struct {
+		name    string
+		marshal func(any) ([]byte, error)
+	}{{"json", json.Marshal}, {"yaml", yaml.Marshal}} {
+		out, err := enc.marshal(v)
+		if err != nil {
+			t.Fatalf("%s re-marshal: %v", enc.name, err)
+		}
+		if strings.Contains(string(out), "scoped_prepass") {
+			t.Errorf("%s re-marshal of a silent verify = %s, want scoped_prepass omitted", enc.name, out)
+		}
+	}
+}
+
+// TestParse_VerifyScopedPrepass_RejectsUnknown asserts the schema enum is
+// the whole rule: an unknown member, a wrong-case member and a non-string
+// are each refused by ParseBytes with a schema error naming the field. The
+// enum is the control: without it `sometimes` and `Always` are strings the
+// type-only schema admits.
+func TestParse_VerifyScopedPrepass_RejectsUnknown(t *testing.T) {
+	for name, scalar := range map[string]string{
+		"unknown_member": "sometimes",
+		"wrong_case":     "Always",
+		"integer":        "1",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := spec.ParseBytes(verifyScopedPrepassDoc(scalar))
+			if err == nil {
+				t.Fatalf("ParseBytes accepted scoped_prepass: %s, want a schema rejection", scalar)
+			}
+			var se *spec.SchemaError
+			if !errors.As(err, &se) {
+				t.Fatalf("err = %v (%T), want *SchemaError", err, err)
+			}
+			if !strings.Contains(err.Error(), "scoped_prepass") {
+				t.Errorf("err = %v, want it to name scoped_prepass", err)
+			}
+		})
+	}
+}
+
+// TestParse_VerifyScopedPrepass_InheritsThroughDefaultsAndExtends asserts
+// scoped_prepass rides the key-wise executor merge like every other verify
+// key: a file-level defaults.executor.verify value reaches a stage whose own
+// verify block omits it, an extends base value reaches a deriving stage that
+// is silent, and a deriving stage's own value wins.
+func TestParse_VerifyScopedPrepass_InheritsThroughDefaultsAndExtends(t *testing.T) {
+	s, err := spec.ParseBytes([]byte(`
+version: "2"
+defaults:
+  executor:
+    agent: claude-code
+    verify:
+      command: "scripts/test verify"
+      scoped_prepass: never
+workflows:
+  from_defaults:
+    stages:
+      - id: implement
+        type: implement
+        executor:
+          agent: claude-code
+          verify:
+            command: "scripts/test verify --stage"
+  base:
+    stages:
+      - id: implement
+        type: implement
+        executor:
+          agent: claude-code
+          verify:
+            command: "scripts/test verify"
+            scoped_prepass: always
+  inherits:
+    extends: base
+  overrides:
+    extends: base
+    stages:
+      - id: implement
+        type: implement
+        executor:
+          agent: claude-code
+          verify:
+            command: "scripts/test verify"
+            scoped_prepass: auto
+`))
+	if err != nil {
+		t.Fatalf("ParseBytes: %v", err)
+	}
+	for wf, want := range map[string]string{
+		"from_defaults": "never",
+		"base":          "always",
+		"inherits":      "always",
+		"overrides":     "auto",
+	} {
+		stages := s.Workflows[wf].Stages
+		if len(stages) != 1 || stages[0].Executor.Verify == nil {
+			t.Fatalf("workflow %q: stages = %+v, want one implement stage with a verify block", wf, stages)
+		}
+		v := stages[0].Executor.Verify
+		if v.ScopedPrepass != want {
+			t.Errorf("workflow %q: ScopedPrepass = %q, want %q", wf, v.ScopedPrepass, want)
+		}
+	}
+	if got := s.Workflows["from_defaults"].Stages[0].Executor.Verify.Command; got != "scripts/test verify --stage" {
+		t.Errorf("from_defaults Command = %q, want the stage's own command (key-wise merge, the stage wins)", got)
+	}
+}
+
 // TestParse_RequiredOutcomes_VerificationReported pins the workflow-v1
 // enum member added in v1.5 (#1886 / ADR-059) against the BACKEND's
 // embedded mirror. workflow-v0 stays frozen: the same declaration under
