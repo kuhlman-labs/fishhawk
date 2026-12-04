@@ -1,0 +1,14 @@
+id: scenario:issue-5988/validate-refuses-oversized-argv
+statement: '`fishhawk validate` exits non-zero when argv plus teardown_argv total more than 4096 bytes, reporting at the stage''s `target/provision`. A document totalling exactly 4096 bytes is accepted.'
+verify_hint: Run the `fishhawk validate` CLI on a 4097-byte and a 4096-byte fixture split across argv and teardown_argv. Observe a non-zero exit naming `/target/provision` and the byte counts for the first, and exit 0 for the second.
+steps: 'Built the CLI from the sanctioned checkout. Wrote size4096.yaml: argv [2048×''a''], teardown_argv [2048×''b'']. size4097.yaml: argv [2048×''a''], teardown_argv [2048×''b'' + ''c'']. size4097_argvonly.yaml: argv with two elements totalling 4097 bytes. Ran fishhawk validate on each, and the backend fishhawk_validate via POST /mcp.'
+assertions:
+    expected: non-zero exit naming /target/provision and the byte counts for 4097; exit 0 for 4096
+    observed_at_record: 'size4096 exits 0, and the backend reports no diagnostics. Both 4097 docs exit 1 at /workflows/wf/stages/1/target/provision: "target.provision argv and teardown_argv total 4097 bytes, over the 4096-byte cap". The backend gives the same path and message.'
+    repro_handle: fishhawk validate size4096.yaml size4097.yaml
+origin:
+    issue: 5988
+    pr: 6039
+    run_id: da932f9d-6c40-46b6-b3b3-08d7ed2aad0c
+    head_sha: ec4e45231dfbd1578484119517f5cb56dc7e2eb1
+    recorded_at: 2026-12-04T00:21:14Z
