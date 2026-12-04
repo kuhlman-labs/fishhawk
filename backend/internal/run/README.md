@@ -289,6 +289,17 @@ Note the STAGE machine is separate and does NOT have this property: `stageFixupT
 - **What it does NOT decide.** Whether a reopen is a revive at all — the close cancelled a RUNNING run with its review parked at the gate, the reopen lands inside the window at an unchanged head, no stage is in flight, no acceptance retirement-drop row was recorded on the cancel — is the caller's decision. The only caller is the server's `pull_request.reopened` handler (`backend/internal/server/`, contract in its README). The capability re-parks only; it never calls orchestrator `Advance`.
 - **Pins.** `TestRunReopenTransitions`, `TestStageReopenTransitions` (the admitted pair on every other stage type is refused), `TestStageReopenEdgeDoesNotLeak` (every other stage table refuses `cancelled → awaiting_approval`), `TestRunSucceededIsAbsorbing` (no `succeeded` key in the reopen table; `cancelled → running` absent from the retry and ordinary tables), `TestPostgres_ReviveRunOnReopen_RevivesPRClosedRun` (real close shape → revive → the ordinary merge path resolves it), `TestPostgres_ReviveRunOnReopen_Refusals` (run succeeded / failed / running, non-review stage, another run's review stage, review still `awaiting_approval`, stage not found — each re-reading every row it could have written) and `TestPostgres_ReopenEdgesRefusedByOrdinaryPaths`.
 
+## Added run-terminal observers (`TerminalRunObserverAdder`, #5935)
+
+`TerminalRunObservable.SetRunTerminalObserver` is a single slot, and `scopeamendment.InstallLapseHooks` owns it. A second consumer appends instead, through the optional `TerminalRunObserverAdder.AddRunTerminalObserver` capability (`repository.go`; off `Repository`, so fakes keep compiling; `var _ TerminalRunObserverAdder = (*postgresRepo)(nil)` pins the production repo). The only consumer today is `captainrequest.InstallRetirementHooks` (ADR-159 D4 retirement).
+
+- **Order.** `notifyRunTerminal` fires the Set observer first, then each added observer in the order added. The Set slot's behaviour and its place in that order are unchanged.
+- **Independence.** `SetRunTerminalObserver`, including `Set(nil)`, touches only its own slot and never clears an added observer. A nil added observer is ignored.
+- **Contract.** It is the same as `TerminalRunObserver`: post-commit, synchronous on the `TransitionRun` caller's goroutine, best-effort, idempotent. `RetryRun` and `ReviveRunOnReopen` fire nothing. An added observer must bound its own work; the captain-request evaluator detaches and runs under `Limits.HookTimeout`.
+- **Storage.** The added list is copy-on-write (`atomic.Pointer` to a slice; adds serialize on a mutex), so the notify path reads it without a lock.
+
+`TestPostgres_TerminalRunObserver_AddedObserversFire` pins all four. Observed counterfactuals (#5935): the added loop made a no-op → RED (`[set:cancelled]`, want Set then both added); added fired before Set → RED (order `[added1 added2 set]`); `Set(nil)` also clearing the added list → RED (no `added*:failed` calls).
+
 ## Stage-row gate persistence (#213, #254)
 
 The dispatcher captures the workflow-spec gate shape on each stage row at create time, alongside the existing `gate_sla` / `requires_approval` columns from #207.

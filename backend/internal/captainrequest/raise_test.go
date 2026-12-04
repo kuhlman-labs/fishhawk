@@ -715,3 +715,83 @@ func TestDesk_LiveProjectionEqualsRebuildAndGet(t *testing.T) {
 		}
 	}
 }
+
+// TestDesk_Raise_RunAndCampaignPredicateMet (ADR-159 D4: "a predicate already
+// true at raise is refused"): a failed run with run_terminal, a run carrying a
+// pr_merged entry with run_merged, and a cancelled campaign with
+// campaign_terminal are each refused captain_request_predicate_met, and the
+// CHAIN holds no new raised entry. Isolation: a succeeded run with no merge
+// evidence + run_merged, and a running run + run_terminal, are admitted.
+// COUNTERFACTUAL: delete the holds -> ErrPredicateMet branch -> fixtures 1-3
+// are admitted -> raised count rises -> red; make run_merged hold on a
+// succeeded run -> fixture 4 is refused -> red.
+func TestDesk_Raise_RunAndCampaignPredicateMet(t *testing.T) {
+	f := newDeskFixture(t, Options{})
+	ctx := context.Background()
+	failed := seedRunIn(t, f.pool, f.acct, "o/r", "failed")
+	merged := seedRun(t, f.pool, f.acct, "o/r")
+	seedRunEntry(t, f.pool, merged, "pr_merged", "system:webhook", testBase, `{"merged":true}`)
+	cancelled := seedCampaignIn(t, f.pool, f.acct, "o/r", "cancelled")
+	for _, tc := range []struct {
+		name string
+		w    RetirePredicate
+	}{
+		{"run_terminal on failed", RetirePredicate{Predicate: PredicateRunTerminal, Ref: failed}},
+		{"run_merged with pr_merged", RetirePredicate{Predicate: PredicateRunMerged, Ref: merged}},
+		{"campaign_terminal on cancelled", RetirePredicate{Predicate: PredicateCampaignTerminal, Ref: cancelled}},
+	} {
+		before := f.raisedCount(t)
+		b := qBody("o/r", tc.name)
+		b.RetireWhen = []RetirePredicate{tc.w}
+		_, err := f.desk.Raise(ctx, RaiseParams{AccountID: f.acct, Actor: raiser, Input: b})
+		if !errors.Is(err, ErrPredicateMet) || Code(err) != CodePredicateMet {
+			t.Errorf("%s: err = %v, want captain_request_predicate_met", tc.name, err)
+		}
+		if got := f.raisedCount(t); got != before {
+			t.Errorf("%s: raised entries %d -> %d, want unchanged", tc.name, before, got)
+		}
+	}
+	succeeded := seedRunIn(t, f.pool, f.acct, "o/r", "succeeded")
+	running := seedRun(t, f.pool, f.acct, "o/r")
+	for _, w := range []RetirePredicate{
+		{Predicate: PredicateRunMerged, Ref: succeeded},
+		{Predicate: PredicateRunTerminal, Ref: running},
+	} {
+		b := qBody("o/r", "admitted "+string(w.Predicate))
+		b.RetireWhen = []RetirePredicate{w}
+		if _, err := f.desk.Raise(ctx, RaiseParams{AccountID: f.acct, Actor: raiser, Input: b}); err != nil {
+			t.Errorf("%s on a not-yet-met run: %v, want admitted", w.Predicate, err)
+		}
+	}
+}
+
+// TestDesk_Raise_PredicateSourceErrorRefuses: a run whose state the source
+// does not recognize refuses the raise with that error (fail closed) and
+// appends nothing. The state is seeded past the runs CHECK constraint by
+// dropping it in this test's own database.
+// COUNTERFACTUAL: ignore the source error in refuseIfHolds -> admitted ->
+// red.
+func TestDesk_Raise_PredicateSourceErrorRefuses(t *testing.T) {
+	f := newDeskFixture(t, Options{})
+	ctx := context.Background()
+	runID := seedRun(t, f.pool, f.acct, "o/r")
+	if _, err := f.pool.Exec(ctx, `DO $$ DECLARE c text; BEGIN
+		FOR c IN SELECT conname FROM pg_constraint WHERE conrelid = 'runs'::regclass AND contype = 'c' LOOP
+			EXECUTE format('ALTER TABLE runs DROP CONSTRAINT %I', c);
+		END LOOP; END $$`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.pool.Exec(ctx, `UPDATE runs SET state = 'mystery' WHERE id = $1`, runID); err != nil {
+		t.Fatal(err)
+	}
+	b := qBody("o/r", "q")
+	b.RetireWhen = []RetirePredicate{{Predicate: PredicateRunTerminal, Ref: runID}}
+	before := f.raisedCount(t)
+	_, err := f.desk.Raise(ctx, RaiseParams{AccountID: f.acct, Actor: raiser, Input: b})
+	if !errors.Is(err, errUnknownEvidence) {
+		t.Fatalf("err = %v, want the source's unknown-evidence error", err)
+	}
+	if got := f.raisedCount(t); got != before {
+		t.Fatalf("raised entries %d -> %d, want unchanged", before, got)
+	}
+}
