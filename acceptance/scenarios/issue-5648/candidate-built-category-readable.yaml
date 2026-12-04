@@ -4,12 +4,12 @@ verify_hint: 'HTTP: create a fixture run (POST /v0/dev/fixtures {"scenario":"tra
 steps: 'POST http://localhost:8090/v0/dev/fixtures {"scenario":"trace-upload-target"} -> 201; read run_id from the 201 body. GET /v0/runs/{run_id}/audit?category=merge_queue_candidate_built. Control: GET /v0/runs/{run_id}/audit?category=merge_queue_bogus_cat. Extra: GET /v0/runs/{run_id}/audit?category=merge_queue_candidate_invalidated.'
 steps_carried_from: head 323b3437e0e1b29205197904e7512eec20016ea8 recorded_at 2026-12-04T16:44:05Z
 assertions:
-    expected: 200 with an empty entry list; the control answers 400 naming field=category
-    observed_at_record: merge_queue_candidate_built -> 200 {"items":[],"next_cursor":""}. merge_queue_bogus_cat -> 400 validation_failed, details.field=category. merge_queue_candidate_invalidated -> 200 empty.
-    repro_handle: curl -s 'http://localhost:8090/v0/runs/{run_id}/audit?category=merge_queue_candidate_built'
+    expected: 200 empty list; control 400 field=category
+    observed_at_record: merge_queue_candidate_built -> 200 {"items":[],"next_cursor":""}; bogus -> 400 validation_failed details.field=category; candidate_invalidated -> 200 empty
+    repro_handle: curl -s 'http://localhost:8090/v0/runs/<run_id>/audit?category=merge_queue_candidate_built'
 origin:
     issue: 5648
     pr: 6063
     run_id: 16473a67-fee1-4f29-979b-db6f99013451
-    head_sha: ddc643813c48584417957a9679eafd21fe296dee
-    recorded_at: 2026-12-04T18:24:44Z
+    head_sha: 2aa6d2b7b0bcc2aad52a5c38e3f5b0aa1ad87412
+    recorded_at: 2026-12-04T19:18:07Z
