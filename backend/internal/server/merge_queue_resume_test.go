@@ -895,7 +895,7 @@ func TestMergeQueueMergeInFlight_ClearedAfterOutcomeApplied(t *testing.T) {
 // outcome. Counterfactual: deleting the pump's in-flight skip on the passed
 // arm lets the second pump claim and PUT, RED.
 func TestMergeQueueMergeInFlight_SameProcessPumpSkipsReleasedPassedEntry(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): asserts pump A reaches its readvance UnadmitPassed within time.After(timescale.D(30s)).
 	w := newMQMWorld(t)
 	r, req := w.ready("ifs", "h1", mcvUndelegatedSpecYAML)
 	w.merger.err = fmt.Errorf("pinned: %w", forge.ErrMergeConflict)

@@ -1236,7 +1236,7 @@ func TestMergeQueueE2E_InlineRefusedByHeldIntentEntry(t *testing.T) {
 // passes and merge-on-pass decides; merge-on-pass waits on the lock, then
 // meets the inline dispatch and holds. Exactly one forge dispatch.
 func TestMergeQueueE2E_InlineHoldsLockMergeOnPassWaits(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): asserts merge-on-pass stays undecided for time.After(timescale.D(300ms)) while the inline merge holds the lock.
 	w, m := newMQEWorld(t)
 	r := w.verified("race", "h1")
 	entered, release := make(chan struct{}), make(chan struct{})

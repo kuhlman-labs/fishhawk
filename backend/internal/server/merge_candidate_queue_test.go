@@ -1333,7 +1333,7 @@ func TestMergeCandidateQueue_PeriodicPumpListErrorPumpsNothing(t *testing.T) {
 // boot sweep. TestMergeCandidateQueue_PeriodicPumpRunsAtBootAndOnTick cannot
 // pin this: its 5ms ticker makes its >= 2 wait satisfiable by two ticks alone.
 func TestMergeCandidateQueue_PeriodicPumpSweepsOnceAtBootBeforeAnyTick(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): asserts the boot sweep and the loop's exit each land within a time.After(timescale.D(10s)) bound.
 	swept := make(chan struct{}, 1)
 	fs := &mcqFaultStore{activeBases: func() ([]mergequeue.Base, error) {
 		select {
@@ -1371,7 +1371,7 @@ func TestMergeCandidateQueue_PeriodicPumpSweepsOnceAtBootBeforeAnyTick(t *testin
 // TICK pin: with a 5ms ticker its >= 2 wait is satisfied by ticks alone, so the
 // boot arm is pinned by ..._PeriodicPumpSweepsOnceAtBootBeforeAnyTick.
 func TestMergeCandidateQueue_PeriodicPumpRunsAtBootAndOnTick(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): asserts two sweeps inside a 10s wall-clock deadline and the loop's exit within time.After(10s).
 	fs := &mcqFaultStore{activeBases: func() ([]mergequeue.Base, error) { return []mergequeue.Base{}, nil }}
 	srv := New(Config{Addr: "127.0.0.1:0", MergeQueue: fs})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1958,7 +1958,7 @@ func TestMergeCandidateQueue_EnqueueErrorRefuses(t *testing.T) {
 // Unadmit, leaving B admitted at b1 with no trigger, and leaves SetPhase with
 // no deadline.
 func TestMergeCandidateQueue_PeriodicPumpSurvivesSignalCancellation(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): asserts the loop returns within time.After(timescale.D(30s)) and compares SetPhase's deadline to its call time.
 	f := newMCQFixture(t)
 	a, b := f.wave()
 	f.exec(`UPDATE runs SET state = 'failed' WHERE id = $1`, a.id)
@@ -2016,7 +2016,7 @@ func TestMergeCandidateQueue_PeriodicPumpSurvivesSignalCancellation(t *testing.T
 // budget per BASE in PumpMergeCandidateQueues instead, leaves all three on the
 // hook's one deadline (D_A == D_B).
 func TestMergeCandidateQueue_AdmissionBudgetIsPerEntry(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): compares the context deadlines of three chained admissions (want strictly increasing).
 	f := newMCQFixture(t)
 	a, b, c := f.waveABC()
 	f.seedTrigger(b, "b1")
@@ -2136,7 +2136,7 @@ func (f *mcqFixture) blockedPumpAdmission(shutdownTimeout time.Duration) (b *mcq
 // inside the drain: B ends live and verifying at b2. Counterfactual: deleting
 // the bgMergeQueuePump Wait (or its Add/Done) returns Shutdown at once.
 func TestShutdown_DrainsMergeCandidateQueuePump(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): asserts Shutdown stays blocked for time.After(timescale.D(300ms)), then returns within 10s and the loop exits within 5s.
 	f := newMCQFixture(t)
 	b, cancel, release, done := f.blockedPumpAdmission(timescale.D(30 * time.Second))
 	cancel() // the SIGINT/SIGTERM stand-in
@@ -2177,7 +2177,7 @@ func TestShutdown_DrainsMergeCandidateQueuePump(t *testing.T) {
 // loop exits. Counterfactual: a synchronous bgMergeQueuePump.Wait outside the
 // shutdown-context select holds Shutdown until release.
 func TestShutdown_MergeCandidateQueuePumpDrainBoundedByDeadline(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): asserts Shutdown returns within time.After(timescale.D(5s)) while a wedged pump admission holds a 200ms deadline.
 	f := newMCQFixture(t)
 	_, cancel, release, done := f.blockedPumpAdmission(timescale.D(200 * time.Millisecond))
 	cancel()
@@ -2562,7 +2562,7 @@ func TestMergeCandidateQueue_ShadowAdmissionStillStartsPass(t *testing.T) {
 // undecidable:deadline_exceeded — a recorded refusal — and the pass still
 // starts; the entry is not stranded in phase admitted.
 func TestMergeCandidateQueue_AdmissionClassifierPastSubBudgetStillStartsPass(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): asserts the deadline_exceeded outcome of a timescale.D(50ms) classifier sub-budget.
 	f := newMCQFixture(t)
 	cls := &fakeTransferClassifier{block: true}
 	a, b := f.wave()
@@ -2589,7 +2589,7 @@ func TestMergeCandidateQueue_AdmissionClassifierPastSubBudgetStillStartsPass(t *
 // condition S2): even with a transfer Deadline far past the hand-off budget,
 // the classification gets at most the hand-off budget minus the 60s reserve.
 func TestMergeCandidateQueue_AdmissionSubBudgetLeavesHandOffReserve(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): compares the classifier's time.Until(deadline) against the hand-off budget minus its reserve.
 	f := newMCQFixture(t)
 	cls := independentClassifier()
 	a, b := f.wave()
@@ -2627,7 +2627,7 @@ func (f *mcqFixture) appendSystemRow(r *mcqRun, category string, payload any) {
 // release. Counterfactual: classify on the admission goroutine and the pump
 // waits on the classifier — RED.
 func TestMergeCandidateQueue_ShadowBlockingClassifierNeverDelaysAdmission(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): asserts the admission hand-off returns within time.After(timescale.D(20s)).
 	f := newMCQFixture(t)
 	cls := gatedClassifier(t)
 	a, b := f.wave()

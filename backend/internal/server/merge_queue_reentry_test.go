@@ -508,7 +508,7 @@ func (w *mqmWorld) reentryCommitted(r *mcqRun, ej mergequeue.Entry) bool {
 // MECHANISM: removing the sweepMergeQueueReentries call from the loop leaves
 // no re-entry: RED at the scaled deadline.
 func TestRunMergeQueueYieldReprobe_ReentersThroughTheTicker(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): asserts a re-entry commits inside a timescale.D(10s) wall-clock deadline.
 	w := newMQMWorld(t)
 	r, ej := w.rentReady("a", mcvDelegatedV0SpecYAML)
 	ctx, cancel := context.WithCancel(context.Background())

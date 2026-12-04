@@ -849,7 +849,7 @@ WHERE run_id = $1 AND state = 'held'`, r.id, n+1-(i+1))
 // (a yield older than the tick is posted) and returns on cancellation,
 // draining through bgMergeQueuePump.
 func TestRunMergeQueueYieldReprobe_TicksAndStops(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): asserts the loop posts a yield inside a timescale.D(10s) wall-clock deadline.
 	w, a, _ := newYieldWorld(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	go w.srv.RunMergeQueueYieldReprobe(ctx, 5*time.Millisecond)

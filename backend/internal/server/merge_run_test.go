@@ -3715,7 +3715,7 @@ func decodeMergeRunResponse(t *testing.T, w *httptest.ResponseRecorder) mergeRun
 // second row while A is parked — two rows, two sequences, RED. Both write
 // paths are covered: a fresh Enqueue and MarkMergeIntent on a held entry.
 func TestMergeRun_ConcurrentMergesRecordOneIntent(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): each subtest waits time.After(timescale.D(300ms)) for a second merge that only the lock can stop.
 	for _, held := range []bool{false, true} {
 		t.Run(fmt.Sprintf("held=%v", held), func(t *testing.T) {
 			f, r, _ := mqMergeFixture(t, true)
