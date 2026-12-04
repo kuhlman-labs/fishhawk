@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
@@ -388,13 +389,65 @@ func TestVerifyRun_Seam_RunBoundTokenRefusedExplicitly(t *testing.T) {
 	if !strings.Contains(msg, "audit chain was NOT verified") {
 		t.Errorf("error = %q, want it to say the audit chain was NOT verified", msg)
 	}
-	for _, want := range []string{"not a chain break", "operator token", "fishhawk export --run " + runID.String(), "fishhawk-verify", "run_token_forbidden"} {
+	for _, want := range []string{
+		"not a chain break", "operator token", "needs a human token or session", "human token",
+		"audit_export_requires_human", "fishhawk-verify", "run_token_forbidden",
+	} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("error = %q, want it to contain %q", msg, want)
 		}
 	}
 	if out.Verified || out.FailureReason != "" || out.ChainLength != 0 {
 		t.Errorf("output = %+v, want the zero value alongside the error", out)
+	}
+}
+
+// TestVerifyRun_ToolDescriptionRemedy pins the REGISTERED fishhawk_verify_run
+// description (read over ListTools): its remedy keeps the agent on
+// fishhawk_verify_run under an operator token and says `fishhawk export`
+// needs a human token or session, naming the server's refusal code
+// audit_export_requires_human (#6009), so no agent is told to run an export
+// it cannot run.
+func TestVerifyRun_ToolDescriptionRemedy(t *testing.T) {
+	ctx := context.Background()
+	cfg := config{backendURL: "http://localhost:8080", apiToken: "tok"}
+	srv := buildServer(cfg)
+	registerVerifyRun(srv, &runResolver{api: newAPIClient(cfg), getenv: envFuncFromMap(nil)})
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	serverSession, err := srv.Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	defer serverSession.Close()
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer clientSession.Close()
+	res, err := clientSession.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	var desc string
+	for _, tl := range res.Tools {
+		if tl.Name == "fishhawk_verify_run" {
+			desc = tl.Description
+		}
+	}
+	if desc == "" {
+		t.Fatal("fishhawk_verify_run is not registered or has no description")
+	}
+	for _, want := range []string{
+		"operator token", "needs a human token or session", "human token",
+		"audit_export_requires_human", "fishhawk-verify",
+	} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("fishhawk_verify_run description does not contain %q:\n%s", want, desc)
+		}
+	}
+	if strings.Contains(desc, "or run \"fishhawk export") {
+		t.Errorf("fishhawk_verify_run description still tells an agent to run the export:\n%s", desc)
 	}
 }
 
