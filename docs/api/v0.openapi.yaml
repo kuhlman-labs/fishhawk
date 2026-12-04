@@ -9650,6 +9650,28 @@ components:
             (`GET /v0/stages/{stage_id}` and
             `GET /v0/runs/{run_id}/stages`).
           example: dev_preview
+        acceptance_provision_entitlement:
+          type: string
+          enum: [enabled, not_enabled]
+          description: |
+            ADR-160 D3 entitlement verdict (#5989) for an acceptance
+            stage whose run spec declares a spec-declared provisioner
+            (`target.provision`). `enabled` when the run record's
+            repository is listed, case-folded, in fishhawkd's
+            `--acceptance-spec-provisioner-repos` /
+            `FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS`;
+            `not_enabled` otherwise, in which case the signed
+            `GET /v0/stages/{stage_id}/prompt` refuses the stage
+            `409 acceptance_provisioner_not_enabled`. The MCP dispatch
+            surfaces refuse on `not_enabled` before spawning a runner.
+            Never carries argv. Omitted on a non-acceptance stage, an
+            acceptance stage that does not declare `target.provision`
+            (including a named `target.provisioner`), an older backend,
+            and every action-endpoint response that builds a Stage.
+            Populated only on the observability read paths
+            (`GET /v0/stages/{stage_id}` and
+            `GET /v0/runs/{run_id}/stages`).
+          example: enabled
         progress:
           oneOf:
             - type: "null"
@@ -29963,6 +29985,14 @@ paths:
             `409 stage_environment_capability_missing`: no prompt is built,
             one WARN is logged and the stage is failed category C, so an
             older runner never provisions it at the declared fixed port.
+            `spec-provisioner` (ADR-160 D7, #5989) — this runner decodes
+            `acceptance_provision` and executes a spec-declared acceptance
+            provisioner (`target.provision`). A request WITHOUT it for an
+            acceptance stage whose spec declares `target.provision` is
+            REFUSED `409 spec_provisioner_capability_missing`: no prompt is
+            built, one WARN is logged and the stage is failed category C,
+            so an older runner never falls back to the legacy
+            `FISHHAWK_ACCEPTANCE_PREVIEW_*` pair.
       responses:
         '200':
           description: Constructed prompt for the stage.
@@ -30422,6 +30452,39 @@ paths:
                       in. Served only to a runner advertising
                       `stage-environment`; any other runner is refused
                       `409 stage_environment_capability_missing`.
+                  acceptance_provision:
+                    type: object
+                    required: [argv, repo]
+                    description: |
+                      ADR-160's spec-declared acceptance provisioner (D3 / D7,
+                      #5989): the acceptance stage's `target.provision` block
+                      plus the run record's repository. Served ONLY on an
+                      acceptance stage whose spec declares `target.provision`,
+                      whose repository is entitled
+                      (`FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS`), to a
+                      runner advertising `spec-provisioner`; any other fetch of
+                      such a stage is refused `409` before a prompt is built,
+                      so a `target.provision` stage is never served without
+                      this block (and never with `acceptance_provisioner`).
+                      Absent on every other stage.
+                    properties:
+                      argv:
+                        type: array
+                        items: { type: string }
+                        description: The provision command argv, verbatim from the spec.
+                      teardown_argv:
+                        type: array
+                        items: { type: string }
+                        description: The optional teardown argv; absent when the spec declares none.
+                      timeout_secs:
+                        type: integer
+                        description: The optional provision budget in seconds; absent means the runner's default (300).
+                      ready_timeout_secs:
+                        type: integer
+                        description: The optional readiness budget in seconds; absent means the runner's default (60).
+                      repo:
+                        type: string
+                        description: The run record's `owner/name` repository the entitlement matched.
                   acceptance_criteria_ids:
                     type: array
                     items: { type: string }
@@ -30768,6 +30831,8 @@ paths:
                       - `decomposed_scope_unresolved` — the run is a decomposed child of a plan that declares a decomposition, but its slice scope could not be resolved (its persisted `slice_index` is out of range for the parent plan's sub_plans, or the matched sub-plan declares no scope files). The dispatch fails closed rather than serving the parent's full scope (#1721). `error.details.run_id` holds the child run UUID, `error.details.slice_index` the child's 0-based slice index (`-1` when the row carries none), and `error.details.parent_run_id` the parent (decomposed_from) run UUID.
                       - `capability_absent` — the implement stage carries a live ADR-150 D3 TRAIN candidate verify trigger (cause `train_candidate`) and the request's `X-Fishhawk-Runner-Capabilities` does not carry both `merge-candidate-verify` and `merge-candidate-train-verify` (#5647). Checked before the depth-1 `runner_capability_missing` gate: no prompt is built, the pass is settled as `merge_candidate_verified{result: not_executed, runner_train_capability: absent}` (FailStage C, then restore to the pre-pass gate), and the candidate is never re-triggered (ADR-150 D1 clamps the base to depth 1). `error.details` carries `run_id`, `stage_id`, `required_capability`, `candidate_id`, `expected_head_sha`, `diff_base_sha` and `settled`. Remedy: rebuild the runner or bump the runner action pin.
                       - `stage_environment_capability_missing` — the acceptance stage's target opts into ADR-115's per-stage environment (`target.stage_environment`, #4019) and the request's `X-Fishhawk-Runner-Capabilities` does not carry `stage-environment`. Checked right after the signature, before the liveness flip and any prompt construction: no prompt is built, one WARN `acceptance_stage_environment_runner_capability_missing` is logged, and the stage is failed category C with a reason led by `stage_environment_capability_missing`. `error.details` carries `run_id`, `stage_id`, `required_capability` and `failed` (false when the transition did not complete). Remedy: rebuild the runner from a release that advertises `stage-environment`, then retry the stage.
+                      - `spec_provisioner_capability_missing` — the acceptance stage's spec declares a spec-declared provisioner (`target.provision`, ADR-160 D7 / #5989) and the request's `X-Fishhawk-Runner-Capabilities` does not carry `spec-provisioner`. Checked after the `stage_environment_capability_missing` arm and BEFORE the entitlement check, the liveness flip and any prompt construction: no prompt is built, one WARN `acceptance_spec_provisioner_runner_capability_missing` is logged, and the stage is failed category C with a reason led by `spec_provisioner_capability_missing`. `error.details` carries `run_id`, `stage_id`, `required_capability` and `failed`. Remedy: the runner either predates the capability (rebuild `bin/fishhawk-runner` from a release that carries it) or its operator has not switched spec-declared provisioners on (`FISHHAWK_RUNNER_SPEC_PROVISIONERS=1`); then retry the stage.
+                      - `acceptance_provisioner_not_enabled` — the acceptance stage's spec declares `target.provision`, the runner advertises `spec-provisioner`, and the run record's repository is not listed (case-folded) in fishhawkd's `FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS` (ADR-160 D3 / #5989). Checked after the capability, before the liveness flip and any prompt construction: no prompt is built, one WARN `acceptance_provisioner_not_enabled` is logged, and the stage is failed category C with a reason led by `acceptance_provisioner_not_enabled`. `error.details` carries `run_id`, `stage_id`, `repo`, `entitlement_variable` and `failed`; argv is never echoed. Remedy: add the repository to `FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS` on fishhawkd and restart the server, then retry the stage.
                       - `runner_capability_missing` — the implement stage carries a live ADR-090 merge-candidate verify trigger and the request's `X-Fishhawk-Runner-Capabilities` does not carry `merge-candidate-verify` (#4183). Checked right after the signature, before the liveness flip and any prompt construction: no prompt is built, the pass is settled as `merge_candidate_verified{result: not_executed}` (FailStage C, then restore to the pre-pass gate), and the head stays re-triggerable. `error.details` carries `run_id`, `stage_id`, `required_capability`, `expected_head_sha` and `settled` (false when the settlement did not complete; if the row could not be appended, nothing was transitioned and the trigger stays live). Remedy: rebuild the runner, then re-trigger the pass with `fishhawk_rebase_run_branch`.
         '422':
           description: |
@@ -31184,6 +31249,16 @@ paths:
                   acceptance_stage_environment:
                     type: boolean
                     description: True ONLY on an acceptance stage whose target opts into ADR-115's per-stage environment (`target.stage_environment`, #4019), same derivation as the signed `/prompt`. Absent (never `false`) on every other stage type and on an acceptance stage that has not opted in. `/prompt-render` is never a runner, so it is not capability-gated.
+                  acceptance_provision:
+                    type: object
+                    required: [argv, repo]
+                    description: The acceptance stage's spec-declared provisioner block (ADR-160 D3 / #5989; `argv`, `teardown_argv`, `timeout_secs`, `ready_timeout_secs`, `repo`), same derivation as the signed `/prompt`. On an acceptance stage whose spec declares `target.provision`, an absent `acceptance_provision` means the repository is not entitled; the stage read's `acceptance_provision_entitlement` `not_enabled` carries that verdict. `/prompt-render` is never a runner path, so it is never capability-gated, never refuses and never fails the stage. Absent on every other stage.
+                    properties:
+                      argv: { type: array, items: { type: string } }
+                      teardown_argv: { type: array, items: { type: string } }
+                      timeout_secs: { type: integer }
+                      ready_timeout_secs: { type: integer }
+                      repo: { type: string }
                   acceptance_criteria_ids:
                     type: array
                     items: { type: string }

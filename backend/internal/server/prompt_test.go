@@ -15217,6 +15217,7 @@ func TestResumeKindWireValues(t *testing.T) {
 		{capabilityMergeCandidateTrainVerify, "merge-candidate-train-verify", "capabilityMergeCandidateTrainVerify"},
 		{trainRunnerCapabilities, "push-resume,merge-candidate-verify,child-push-resume,reverify-resume,review-obligation-resume,merge-candidate-train-verify", "trainRunnerCapabilities"},
 		{capabilityStageEnvironment, "stage-environment", "capabilityStageEnvironment"},
+		{capabilitySpecProvisioner, "spec-provisioner", "capabilitySpecProvisioner"},
 		{stageEnvRunnerCapabilities, "push-resume,merge-candidate-verify,child-push-resume,reverify-resume,review-obligation-resume,merge-candidate-train-verify,stage-environment", "stageEnvRunnerCapabilities"},
 		{stageEnvironmentReasonCapabilityMissing, "stage_environment_capability_missing", "stageEnvironmentReasonCapabilityMissing"},
 		{CategoryPushResumeCheckpoint, "push_resume_checkpoint", "CategoryPushResumeCheckpoint"},

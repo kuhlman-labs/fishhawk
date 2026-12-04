@@ -9708,3 +9708,71 @@ func TestServe_MergeWindowBounds(t *testing.T) {
 		})
 	}
 }
+
+// TestRunServe_AcceptanceSpecProvisionerReposFailStartup binds ADR-160 D3's
+// entitlement flag (#5989) to the REAL runServe flag set: a malformed entry,
+// through the flag and separately through
+// FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS, must fail startup naming
+// `invalid --acceptance-spec-provisioner-repos`. Every invocation carries the
+// invalid --operator-min-permission backstop validated later, so a deleted
+// check fails on THAT line (the assertion goes RED) instead of booting a real
+// server, and a valid value must get past the check to that backstop.
+func TestRunServe_AcceptanceSpecProvisionerReposFailStartup(t *testing.T) {
+	run := func(args ...string) string {
+		t.Helper()
+		var sink bytes.Buffer
+		if code := runServe(args, &sink); code == 0 {
+			t.Fatalf("runServe(%v) = 0, want non-zero; output: %s", args, sink.String())
+		}
+		return sink.String()
+	}
+	const refusal = "invalid --acceptance-spec-provisioner-repos"
+
+	if out := run("--acceptance-spec-provisioner-repos", "not-a-repo", "--operator-min-permission", "not-a-permission"); !strings.Contains(out, refusal) {
+		t.Errorf("a malformed flag entry must fail startup naming the flag; output: %s", out)
+	}
+
+	t.Run("env var", func(t *testing.T) {
+		t.Setenv("FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS", "not-a-repo")
+		if out := run("--operator-min-permission", "not-a-permission"); !strings.Contains(out, refusal) {
+			t.Errorf("a malformed env entry must fail startup naming the flag; output: %s", out)
+		}
+	})
+
+	valid := run("--acceptance-spec-provisioner-repos", "kuhlman-labs/fishhawk,acme/widgets", "--operator-min-permission", "not-a-permission")
+	if strings.Contains(valid, refusal) || strings.Contains(valid, "not defined") {
+		t.Errorf("a valid entitlement list was refused; output: %s", valid)
+	}
+	if !strings.Contains(valid, "invalid --operator-min-permission") {
+		t.Errorf("expected the later backstop failure, meaning the list parsed; output: %s", valid)
+	}
+}
+
+// TestServe_AcceptanceSpecProvisionerReposReachConfig asserts the parsed list
+// reaches the server.Config runServe hands to server.New: entries trimmed,
+// empties dropped, order kept; unset yields an empty list (entitles none).
+func TestServe_AcceptanceSpecProvisionerReposReachConfig(t *testing.T) {
+	t.Run("set", func(t *testing.T) {
+		captured := captureServerConfig(t)
+		code, log := serveWithProfile(t, "-acceptance-spec-provisioner-repos= kuhlman-labs/fishhawk, ,acme/widgets", "-s3-bucket=", bootstrapAbortFlag)
+		if code != exitFailure {
+			t.Fatalf("runServe exit = %d, want %d; log:\n%s", code, exitFailure, log)
+		}
+		want := []string{"kuhlman-labs/fishhawk", "acme/widgets"}
+		if !reflect.DeepEqual(captured.AcceptanceSpecProvisionerRepos, want) {
+			t.Errorf("AcceptanceSpecProvisionerRepos = %q, want %q; log:\n%s", captured.AcceptanceSpecProvisionerRepos, want, log)
+		}
+	})
+	t.Run("unset", func(t *testing.T) {
+		t.Setenv("FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS", "")
+		captured := captureServerConfig(t)
+		captured.AcceptanceSpecProvisionerRepos = []string{"sentinel/not-overwritten"}
+		code, log := serveWithProfile(t, "-s3-bucket=", bootstrapAbortFlag)
+		if code != exitFailure {
+			t.Fatalf("runServe exit = %d, want %d; log:\n%s", code, exitFailure, log)
+		}
+		if len(captured.AcceptanceSpecProvisionerRepos) != 0 {
+			t.Errorf("AcceptanceSpecProvisionerRepos = %q with the flag unset, want empty", captured.AcceptanceSpecProvisionerRepos)
+		}
+	})
+}

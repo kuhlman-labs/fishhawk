@@ -1111,6 +1111,17 @@ type Config struct {
 	MergeWindowWaitBound time.Duration
 	MergeWindowOpenBound time.Duration
 
+	// AcceptanceSpecProvisionerRepos is ADR-160 D3's entitlement list (#5989):
+	// the owner/name repositories whose spec-declared acceptance provisioner
+	// (target.provision) this server will serve to a runner. An entry matches
+	// the RUN RECORD's repo under case folding (strings.EqualFold), never spec
+	// text, runner input or request data. Nil or empty entitles no repository,
+	// and there is no wildcard. fishhawkd sets it from
+	// --acceptance-spec-provisioner-repos /
+	// FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS; a malformed entry fails
+	// startup. See acceptance_provision.go.
+	AcceptanceSpecProvisionerRepos []string
+
 	// MergeCandidateTransfer is the ADR-096 verdict-transfer switch (E87.2 /
 	// #4293): off | shadow | enforce plus the classifier. The ZERO VALUE is
 	// off, so an in-process server is unchanged; fishhawkd defaults shadow
