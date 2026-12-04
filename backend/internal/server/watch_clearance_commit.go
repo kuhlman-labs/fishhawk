@@ -22,9 +22,12 @@ package server
 // the Postgres path, and no WithLiveSeat nests (ADR-108 invariant 1). On the
 // memory store (nil pgx.Tx) the recheck falls back to AuditRepo (Y1).
 //
-// The outcome hold_set or hold_released, its hold_sequence, and the
-// post-commit notice and delay calls come ONLY from a nil error out of
-// WithLiveSeatClearance, i.e. a successful COMMIT (V7).
+// The outcome hold_set or hold_released and its hold_sequence come ONLY from
+// a nil error out of WithLiveSeatClearance, i.e. a successful COMMIT (V7).
+// The post-commit notice and delay calls run after a nil error and after a
+// pglock.ErrLockLapsed, whose fn (COMMIT included) succeeded: the row exists,
+// only the exclusion may have lapsed, so the answer is
+// unknown/clearance_lock_lapsed and the hold's notice and delay still run.
 
 import (
 	"context"
@@ -37,6 +40,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/pglock"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
@@ -133,7 +137,12 @@ func (r watchClearanceTxReader) ListForRunByCategory(ctx context.Context, runID 
 // clearanceBoundEvidencePaths, U2); trigger is the clearance trigger.
 //
 // A decision whose action is neither hold nor release returns its own
-// answer before the locker is touched (L1). Error mapping (V2, V3, V7):
+// answer before the locker is touched (L1). An acting decision for a subject
+// outside the seat's exact account or repository answers
+// unknown/admission_refused before the locker: the seat may act only on its
+// own repository's runs (the binding fenceWatchRun gives the verb), and the
+// lock is keyed by the seat's repository, so it would not serialize another
+// repository's subject. Error mapping (V2, V3, V7):
 //
 //   - ErrSeatRetired: hold_withheld/seat_retired;
 //   - the lock never held (pglock budget refusal or timeout, the wait
@@ -146,6 +155,9 @@ func (r watchClearanceTxReader) ListForRunByCategory(ctx context.Context, runID 
 //   - the in-lock reciprocity recheck: hold_recommended/reciprocal_hold_present;
 //     an unreadable recheck chain: unknown/peer_hold_unreadable;
 //   - any other guard refusal: hold_withheld/commit_refused;
+//   - pglock.ErrLockLapsed (fn and its COMMIT succeeded, the unlock failed):
+//     unknown/clearance_lock_lapsed; the committed row's notice and delay
+//     still run;
 //   - anything else, a failed COMMIT included: unknown/commit_failed.
 func (s *Server) watchClearanceCommitLocked(ctx context.Context, seat watchseat.Seat, subject *run.Run, pairs watchClearancePairs, decision watchClearanceDecision, trigger string) watchClearanceCommitResult {
 	if decision.Action != watchClearanceActionHold && decision.Action != watchClearanceActionRelease {
@@ -153,6 +165,9 @@ func (s *Server) watchClearanceCommitLocked(ctx context.Context, seat watchseat.
 	}
 	unknown := func(evidence string) watchClearanceCommitResult {
 		return watchClearanceCommitResult{Outcome: watchClearanceOutcomeUnknown, Evidence: []string{evidence}}
+	}
+	if subject == nil || subject.AccountID != seat.AccountID || subject.Repo != seat.Repository {
+		return unknown(watchClearanceEvidenceAdmissionRefused)
 	}
 	locker := watchClearanceLockerFor(s)
 	if locker == nil || s.cfg.AuditRepo == nil {
@@ -231,6 +246,9 @@ func (s *Server) watchClearanceCommitHold(ctx context.Context, locker watchClear
 		return cerr
 	})
 	if err != nil {
+		if errors.Is(err, pglock.ErrLockLapsed) && entry != nil {
+			watchClearancePostCommit(ctx, s, subject.ID, entry)
+		}
 		return s.watchClearanceCommitError(ctx, subject.ID, err)
 	}
 	if entry == nil {
@@ -263,22 +281,30 @@ func (s *Server) watchClearanceCommitRelease(ctx context.Context, locker watchCl
 		entry, cerr = s.clearanceCommitHoldRelease(ctx, tx, live, subject.ID, decision.EpisodeSetSequence, decision.EpisodeClearanceID, trigger)
 		return cerr
 	})
+	post := func() {
+		if episode != nil {
+			watchClearancePostCommit(ctx, s, subject.ID, episode)
+		} else {
+			watchClearancePostCommit(ctx, s, subject.ID, entry)
+		}
+	}
 	if err != nil {
+		if errors.Is(err, pglock.ErrLockLapsed) && entry != nil {
+			post()
+		}
 		return s.watchClearanceCommitError(ctx, subject.ID, err)
 	}
 	if entry == nil {
 		return watchClearanceCommitResult{Outcome: watchClearanceOutcomeUnknown, Evidence: []string{watchClearanceEvidenceCommitFailed}}
 	}
-	if episode != nil {
-		watchClearancePostCommit(ctx, s, subject.ID, episode)
-	} else {
-		watchClearancePostCommit(ctx, s, subject.ID, entry)
-	}
+	post()
 	return watchClearanceCommitResult{Outcome: watchClearanceOutcomeHoldReleased, ClearanceID: decision.EpisodeClearanceID, HoldSequence: entry.Sequence}
 }
 
 // watchClearanceCommitError maps an error out of WithLiveSeatClearance; see
-// watchClearanceCommitLocked. Nothing committed on any of these paths.
+// watchClearanceCommitLocked. Nothing committed on any of these paths except
+// pglock.ErrLockLapsed, which pglock returns only when fn returned nil, so
+// the transaction COMMITTED and only the unlock failed.
 func (s *Server) watchClearanceCommitError(ctx context.Context, subjectID uuid.UUID, err error) watchClearanceCommitResult {
 	out := func(outcome, reason, evidence string) watchClearanceCommitResult {
 		r := watchClearanceCommitResult{Outcome: outcome, Reason: reason}
@@ -303,6 +329,11 @@ func (s *Server) watchClearanceCommitError(ctx context.Context, subjectID uuid.U
 	case errors.Is(err, errRunDispatchHoldEpisodeMoved), errors.Is(err, errWatchClearanceNotReleasable),
 		errors.Is(err, watchseat.ErrClearanceRepositoryMismatch):
 		return out(watchClearanceOutcomeHoldWithheld, watchClearanceReasonCommitRefused, "")
+	case errors.Is(err, pglock.ErrLockLapsed):
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
+			"watch clearance: the locked commit COMMITTED but the clearance lock lapsed before its unlock; the row stands, its exclusion is unproven, reporting unknown",
+			slog.String("run_id", subjectID.String()), slog.String("error", err.Error()))
+		return out(watchClearanceOutcomeUnknown, "", watchClearanceEvidenceLockLapsed)
 	}
 	if ref := asWatchHoldRefusal(err); ref != nil {
 		switch ref.Code {

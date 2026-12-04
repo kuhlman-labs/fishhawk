@@ -75,6 +75,7 @@ var watchClearanceEvidenceVocabulary = map[string]struct{}{
 	watchClearanceEvidencePeerHoldUnreadable: {},
 	watchClearanceEvidenceClearanceCapacity:  {},
 	watchClearanceEvidenceLockUnavailable:    {},
+	watchClearanceEvidenceLockLapsed:         {},
 	watchClearanceEvidenceCommitFailed:       {},
 }
 

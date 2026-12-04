@@ -1668,8 +1668,10 @@ func TestRunDispatchHold_VerbEvidenceOrderPreserved(t *testing.T) {
 }
 
 // W5: the rerouted seat verb set writes exactly one set row whose payload KEY
-// SET is today's (no marker or evidence count keys), and a grant-less seat
-// still gets the route's refusal (403 watch_grant_not_held), nothing recorded.
+// SET is today's (no marker or evidence count keys), and the route's seat
+// fence still refuses a grant-less seat (403 watch_grant_not_held). The
+// grant-less half drives fenceWatchSeat only, not the handler, so it pins
+// the refusal and makes no claim about rows.
 func TestRunDispatchHold_VerbSeatSetUnchanged(t *testing.T) {
 	f := newWatchHoldHandlerFixture(t, 1)
 	r := f.rr.seedRun()
@@ -1703,9 +1705,6 @@ func TestRunDispatchHold_VerbSeatSetUnchanged(t *testing.T) {
 		t.Fatal("the route admitted a seat without hold_dispatch")
 	}
 	watchHoldHandlerWant(t, w, http.StatusForbidden, "watch_grant_not_held")
-	if n := watchHoldHandlerCount(f, other.ID, CategoryRunDispatchHoldSet); n != 0 {
-		t.Fatalf("grant-less route committed %d set rows, want 0", n)
-	}
 }
 
 // L6: the verb cannot stamp initiated_by: a seat body carrying it is 400

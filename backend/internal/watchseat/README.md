@@ -280,7 +280,9 @@ holds. The trigger lands in phase 2 (#6037); until then nothing calls it.
   succeeded, and an outcome is claimed only from a nil return (V7). A
   non-nil return after the lock was held is fn's, the transaction's or
   `pglock.ErrLockLapsed`. A lapse means fn's writes committed, but the
-  exclusion may have lapsed, so the clearance reports unknown.
+  exclusion may have lapsed, so the clearance reports unknown /
+  `clearance_lock_lapsed` (never `commit_failed`) and still runs the
+  committed row's notice and delay calls.
 - **Repository check.** `repository` must be the seat's, because the lock
   is keyed by it. Otherwise the call returns `ErrClearanceRepositoryMismatch`
   and fn never runs.

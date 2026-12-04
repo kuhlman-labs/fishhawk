@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/pglock"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
@@ -72,10 +73,18 @@ func (l *clearanceCountingLocker) count() int {
 	return l.calls
 }
 
-// clearancePostCounter counts post-commit calls (notices and delay).
+// clearancePostCounter counts post-commit calls (notices and delay) and keeps
+// the last episode row passed.
 type clearancePostCounter struct {
 	mu    sync.Mutex
 	calls int
+	last  *audit.Entry
+}
+
+func (c *clearancePostCounter) lastEntry() *audit.Entry {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.last
 }
 
 func (c *clearancePostCounter) count() int {
@@ -100,9 +109,10 @@ func newClearanceCommitFixture(t *testing.T) *clearanceCommitFixture {
 	watchClearanceLockerFor = func(*Server) watchClearanceLocker { return f.locks }
 	f.posts = &clearancePostCounter{}
 	prevPost := watchClearancePostCommit
-	watchClearancePostCommit = func(context.Context, *Server, uuid.UUID, *audit.Entry) {
+	watchClearancePostCommit = func(_ context.Context, _ *Server, _ uuid.UUID, e *audit.Entry) {
 		f.posts.mu.Lock()
 		f.posts.calls++
+		f.posts.last = e
 		f.posts.mu.Unlock()
 	}
 	t.Cleanup(func() {
@@ -289,16 +299,26 @@ func TestWatchClearanceCommit_ResetGuardAfterHumanClear(t *testing.T) {
 	}
 }
 
-// V2: an admission refusal (hotfix lineage) is a non-acting decision and a
-// grant-less seat (nil delay threshold) given a forged hold decision is
-// refused by the core: neither commits a row.
+// V2: a hotfix subject's decision, derived through watchClearanceDecide (not
+// hand-built), is hold_withheld/hotfix_lineage; the commit returns it without
+// taking the lock and no hold row is read back.
 func TestWatchClearanceCommit_AdmissionHotfixCommitsNothing(t *testing.T) {
-	f := newClearanceCommitFixture(t)
-	outcome, reason, _ := watchClearanceAdmissionOutcome(&watchHoldRefusal{Code: watchHoldCodeHotfixItem})
-	d := watchClearanceDecision{Action: watchClearanceActionNone, Outcome: outcome, Reason: reason}
-	wantCommit(t, f.commit(f.seat, codePairs(f.peer.ID), d), watchClearanceOutcomeHoldWithheld, watchClearanceReasonHotfixLineage)
-	if n := len(f.aud.holdRows(f.subject.ID)); n != 0 {
-		t.Fatalf("rows = %d, want 0", n)
+	f := newWatchClearanceFixture(t)
+	subject, peer := f.rr.seedRun(), f.rr.seedRun()
+	f.link(subject.ID, uuid.New(), true)
+	seat := grantedSeat(t)
+	pairs := codePairs(peer.ID)
+	d := f.decide(seat, subject, pairs)
+	wantDecision(t, d, watchClearanceActionNone, watchClearanceOutcomeHoldWithheld, watchClearanceReasonHotfixLineage)
+	locks := &clearanceCountingLocker{fail: errors.New("the locker must not be called")}
+	prev := watchClearanceLockerFor
+	watchClearanceLockerFor = func(*Server) watchClearanceLocker { return locks }
+	t.Cleanup(func() { watchClearanceLockerFor = prev })
+	got := f.s.watchClearanceCommitLocked(context.Background(), seat, subject, pairs, d, watchClearanceTriggerPlanSubmitted)
+	wantCommit(t, got, watchClearanceOutcomeHoldWithheld, watchClearanceReasonHotfixLineage)
+	rows, err := f.au.ListForRunByCategory(context.Background(), subject.ID, CategoryRunDispatchHoldSet)
+	if err != nil || len(rows) != 0 || locks.count() != 0 {
+		t.Fatalf("set rows %d (err %v), locker %d; want 0, 0", len(rows), err, locks.count())
 	}
 }
 
@@ -352,6 +372,9 @@ func TestWatchClearanceCommit_ReleaseStaleEpisode(t *testing.T) {
 	if ep, _ := readRunDispatchEpisode(context.Background(), f.aud, f.subject.ID, time.Now()); ep != nil || f.posts.count() != 1 {
 		t.Fatalf("episode %+v post-commit %d; want released, 1", ep, f.posts.count())
 	}
+	if last := f.posts.lastEntry(); last == nil || last.Sequence != setSeq {
+		t.Fatalf("post-commit episode %+v, want the released set row %d", last, setSeq)
+	}
 }
 
 // A release of a manual watch episode is refused by the core's guard.
@@ -388,6 +411,48 @@ func TestWatchClearanceCommit_OutcomeOnlyFromCommit(t *testing.T) {
 	if got.HoldSequence != 0 || f.posts.count() != 0 {
 		t.Fatalf("hold_sequence %d post-commit %d, want 0, 0", got.HoldSequence, f.posts.count())
 	}
+}
+
+// A pglock.ErrLockLapsed is returned only when fn (COMMIT included)
+// succeeded and the unlock then failed: the row EXISTS. The answer is
+// unknown/clearance_lock_lapsed (never commit_failed, never hold_set or
+// hold_released, hold_sequence 0), and the committed row's notice and delay
+// still run, on the set row for a hold and on the released set row for a
+// release. The locker returns the lapse only after the inner fn committed,
+// as pglock's endLock does.
+func TestWatchClearanceCommit_LockLapsedAfterCommit(t *testing.T) {
+	lapse := fmt.Errorf("%w: %s: conn closed", pglock.ErrLockLapsed, "watch clearance")
+	t.Run("hold", func(t *testing.T) {
+		f := newClearanceCommitFixture(t)
+		f.locks.after = lapse
+		got := f.commit(f.seat, codePairs(f.peer.ID), f.holdDecision())
+		wantCommit(t, got, watchClearanceOutcomeUnknown, "", watchClearanceEvidenceLockLapsed)
+		ep, err := readRunDispatchEpisode(context.Background(), f.aud, f.subject.ID, time.Now())
+		if err != nil || ep == nil || len(f.sets(f.subject.ID)) != 1 {
+			t.Fatalf("committed episode %+v (err %v), set rows %d; want the one committed set row", ep, err, len(f.sets(f.subject.ID)))
+		}
+		if got.HoldSequence != 0 || got.ClearanceID != "" {
+			t.Fatalf("hold_sequence %d clearance_id %q on an unknown answer, want 0, empty", got.HoldSequence, got.ClearanceID)
+		}
+		if last := f.posts.lastEntry(); f.posts.count() != 1 || last == nil || last.Sequence != ep.Sequence {
+			t.Fatalf("post-commit calls %d on %+v, want 1 on the committed set row %d", f.posts.count(), last, ep.Sequence)
+		}
+	})
+	t.Run("release", func(t *testing.T) {
+		f := newClearanceCommitFixture(t)
+		setSeq, cid := f.seedClearanceSet(t, f.subject.ID, true)
+		f.locks.after = lapse
+		d := watchClearanceDecision{Action: watchClearanceActionRelease, Outcome: watchClearanceOutcomeClearance,
+			EpisodeSetSequence: setSeq, EpisodeClearanceID: cid}
+		got := f.commit(f.seat, watchClearancePairs{}.finish(), d)
+		wantCommit(t, got, watchClearanceOutcomeUnknown, "", watchClearanceEvidenceLockLapsed)
+		if n := len(f.aud.untilMergedRowsOf(f.subject.ID, CategoryRunDispatchHoldCleared)); n != 1 {
+			t.Fatalf("cleared rows = %d, want the one committed", n)
+		}
+		if last := f.posts.lastEntry(); f.posts.count() != 1 || last == nil || last.Sequence != setSeq {
+			t.Fatalf("post-commit calls %d on %+v, want 1 on the released set row %d", f.posts.count(), last, setSeq)
+		}
+	})
 }
 
 // The lock never held (a pglock budget refusal, the wait bound, a cancelled
@@ -466,6 +531,7 @@ func TestWatchClearanceCommitError(t *testing.T) {
 		"not fresh":    {&watchHoldRefusal{Code: watchHoldCodeReasonNotFresh}, watchClearanceOutcomeHoldRecommended, watchClearanceReasonHumanCleared, ""},
 		"reset limit":  {&watchHoldRefusal{Code: watchHoldCodeResetLimit}, watchClearanceOutcomeHoldRecommended, watchClearanceReasonHumanCleared, ""},
 		"other refuse": {&watchHoldRefusal{Code: "watch_hold_other"}, watchClearanceOutcomeHoldWithheld, watchClearanceReasonCommitRefused, ""},
+		"lapsed":       {fmt.Errorf("%w: watch clearance: x", pglock.ErrLockLapsed), watchClearanceOutcomeUnknown, "", watchClearanceEvidenceLockLapsed},
 		"other":        {errors.New("store down"), watchClearanceOutcomeUnknown, "", watchClearanceEvidenceCommitFailed},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -487,5 +553,128 @@ func TestWatchClearanceCommit_ResultCarriesNoPaths(t *testing.T) {
 	raw, err := json.Marshal(got)
 	if err != nil || strings.Contains(string(raw), "secret/path.go") {
 		t.Fatalf("result %s (err %v) carries a path", raw, err)
+	}
+}
+
+// The core binds the seat to the subject as fenceWatchRun binds the verb: an
+// acting decision for a subject in another repository or another account
+// answers unknown/admission_refused before the locker, and no hold row is
+// read back. Each fixture would otherwise commit: the peer is in the
+// subject's account, so the recheck admits it.
+func TestWatchClearanceCommit_SubjectOutsideSeatBinding(t *testing.T) {
+	for name, move := range map[string]func(f *clearanceCommitFixture){
+		"other repository": func(f *clearanceCommitFixture) { f.subject.Repo = "x/other" },
+		"other account": func(f *clearanceCommitFixture) {
+			acct := uuid.NewString()
+			f.subject.AccountID, f.peer.AccountID = acct, acct
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newClearanceCommitFixture(t)
+			f.rr.mu.Lock()
+			move(f)
+			f.rr.mu.Unlock()
+			wantCommit(t, f.commit(f.seat, codePairs(f.peer.ID), f.holdDecision()), watchClearanceOutcomeUnknown, "", watchClearanceEvidenceAdmissionRefused)
+			if n := len(f.aud.holdRows(f.subject.ID)); n != 0 || f.locks.count() != 0 || f.posts.count() != 0 {
+				t.Fatalf("rows %d locker %d post-commit %d; want 0, 0, 0", n, f.locks.count(), f.posts.count())
+			}
+		})
+	}
+}
+
+// The fail-closed branches of the locked commit, driven THROUGH
+// watchClearanceCommitLocked with committed state read back: each answers
+// unknown, commits no hold row and makes no post-commit call.
+func TestWatchClearanceCommit_FailClosedThroughCommit(t *testing.T) {
+	injected := errors.New("injected: hold read failed")
+	t.Run("in-lock recheck read fails", func(t *testing.T) {
+		f := newClearanceCommitFixture(t)
+		// Armed by the locker's before hook: every pre-lock read succeeded,
+		// only the reads under the lock fail.
+		f.locks.before = func() { f.aud.holdListErr = injected }
+		wantCommit(t, f.commit(f.seat, codePairs(f.peer.ID), f.holdDecision()), watchClearanceOutcomeUnknown, "", watchClearanceEvidencePeerHoldUnreadable)
+		if n := len(f.aud.holdRows(f.subject.ID)); n != 0 || f.locks.count() != 1 || f.posts.count() != 0 {
+			t.Fatalf("rows %d locker %d post-commit %d; want 0, 1, 0", n, f.locks.count(), f.posts.count())
+		}
+	})
+	t.Run("in-lock recheck chain is a full page", func(t *testing.T) {
+		f := newClearanceCommitFixture(t)
+		f.locks.before = func() {
+			for i := 0; i < watchClearanceTxReadLimit; i++ {
+				f.aud.seed(t, f.peer.ID, CategoryRunDispatchHoldCleared, "filler")
+			}
+		}
+		wantCommit(t, f.commit(f.seat, codePairs(f.peer.ID), f.holdDecision()), watchClearanceOutcomeUnknown, "", watchClearanceEvidencePeerHoldUnreadable)
+		if n := len(f.aud.holdRows(f.subject.ID)); n != 0 || f.locks.count() != 1 || f.posts.count() != 0 {
+			t.Fatalf("rows %d locker %d post-commit %d; want 0, 1, 0", n, f.locks.count(), f.posts.count())
+		}
+	})
+	t.Run("pre-lock own-episode evaluation fails", func(t *testing.T) {
+		f := newClearanceCommitFixture(t)
+		f.aud.holdListErr = injected
+		wantCommit(t, f.commit(f.seat, codePairs(f.peer.ID), f.holdDecision()), watchClearanceOutcomeUnknown, "", watchClearanceEvidenceCommitFailed)
+		if n := len(f.aud.holdRows(f.subject.ID)); n != 0 || f.locks.count() != 0 || f.posts.count() != 0 {
+			t.Fatalf("rows %d locker %d post-commit %d; want 0, 0, 0", n, f.locks.count(), f.posts.count())
+		}
+	})
+	t.Run("release pre-lock chain read fails", func(t *testing.T) {
+		f := newClearanceCommitFixture(t)
+		setSeq, cid := f.seedClearanceSet(t, f.subject.ID, true)
+		// evaluateOwnUntilMerged's own-chain hold reads succeed; the release
+		// arm's pre-lock chain read (the next hold read) fails. A failure in
+		// evaluateOwnUntilMerged instead would answer commit_failed.
+		f.aud.holdListFailAfter = clearanceOwnEvalHoldReads(t)
+		d := watchClearanceDecision{Action: watchClearanceActionRelease, Outcome: watchClearanceOutcomeClearance,
+			EpisodeSetSequence: setSeq, EpisodeClearanceID: cid}
+		wantCommit(t, f.commit(f.seat, watchClearancePairs{}.finish(), d), watchClearanceOutcomeUnknown, "", watchClearanceEvidencePeerHoldUnreadable)
+		if n := len(f.aud.untilMergedRowsOf(f.subject.ID, CategoryRunDispatchHoldCleared)); n != 0 || f.locks.count() != 0 || f.posts.count() != 0 {
+			t.Fatalf("clear rows %d locker %d post-commit %d; want 0, 0, 0", n, f.locks.count(), f.posts.count())
+		}
+	})
+}
+
+// clearanceOwnEvalHoldReads counts the hold reads evaluateOwnUntilMerged
+// makes on a subject with one open clearance episode.
+func clearanceOwnEvalHoldReads(t *testing.T) int {
+	t.Helper()
+	f := newClearanceCommitFixture(t)
+	f.seedClearanceSet(t, f.subject.ID, true)
+	if _, err := f.s.evaluateOwnUntilMerged(context.Background(), f.subject.ID, true); err != nil {
+		t.Fatalf("evaluateOwnUntilMerged: %v", err)
+	}
+	f.aud.mu.Lock()
+	defer f.aud.mu.Unlock()
+	if f.aud.holdReads == 0 {
+		t.Fatal("evaluateOwnUntilMerged made no hold read")
+	}
+	return f.aud.holdReads
+}
+
+// The release arm's episode == nil fallback: the released set row was not in
+// the pre-lock chain (it committed after that read, before the lock), so the
+// post-commit call gets the CLEARED row the commit appended.
+func TestWatchClearanceCommit_ReleaseEpisodeNotInPreLockChain(t *testing.T) {
+	f := newClearanceCommitFixture(t)
+	cid := uuid.NewString()
+	// Nothing is appended before the hook, so the seeded set row is sequence 1.
+	const setSeq = int64(1)
+	f.locks.before = func() {
+		p := clearanceHoldSetPayload(f.seat, f.seat.Generation, watchClearanceHoldMarker{
+			InitiatedBy: watchClearanceInitiatedBy, Trigger: watchClearanceTriggerPlanSubmitted, ClearanceID: cid})
+		if seq := watchHoldHandlerSeed(t, f.aud, f.subject.ID, CategoryRunDispatchHoldSet, audit.ActorAgent, f.seat.Subject(), p); seq != setSeq {
+			t.Errorf("seeded set sequence = %d, want %d", seq, setSeq)
+		}
+	}
+	d := watchClearanceDecision{Action: watchClearanceActionRelease, Outcome: watchClearanceOutcomeClearance,
+		EpisodeSetSequence: setSeq, EpisodeClearanceID: cid}
+	got := f.commit(f.seat, watchClearancePairs{}.finish(), d)
+	wantCommit(t, got, watchClearanceOutcomeHoldReleased, "")
+	clears := f.aud.untilMergedRowsOf(f.subject.ID, CategoryRunDispatchHoldCleared)
+	if len(clears) != 1 {
+		t.Fatalf("cleared rows = %d, want 1", len(clears))
+	}
+	last := f.posts.lastEntry()
+	if f.posts.count() != 1 || last == nil || last.Sequence == setSeq || last.Sequence != got.HoldSequence {
+		t.Fatalf("post-commit calls %d on %+v, want 1 on the cleared row %d (not the set row %d)", f.posts.count(), last, got.HoldSequence, setSeq)
 	}
 }

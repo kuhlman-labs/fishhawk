@@ -300,19 +300,116 @@ func TestWatchClearanceCommit_CancelledCallerReleases_PG(t *testing.T) {
 	}
 }
 
-// V7: a hold that commits is READ back with the result's sequence; a
-// cancelled caller after the lock is held does not cut the commit off.
+// clearanceCancelLocker cancels the CALLER's context once the clearance lock
+// is held, inside fn, before the commit's own fn runs.
+type clearanceCancelLocker struct {
+	inner     watchClearanceLocker
+	caller    context.Context
+	cancel    context.CancelFunc
+	cancelled atomic.Bool
+}
+
+func (l *clearanceCancelLocker) WithLiveSeatClearance(ctx context.Context, accountID, seatID, repository string, fn func(context.Context, pgx.Tx, watchseat.Seat) error) error {
+	return l.inner.WithLiveSeatClearance(ctx, accountID, seatID, repository, func(fctx context.Context, tx pgx.Tx, seat watchseat.Seat) error {
+		l.cancel()
+		l.cancelled.Store(errors.Is(l.caller.Err(), context.Canceled))
+		return fn(fctx, tx, seat)
+	})
+}
+
+// V7: the caller is cancelled INSIDE the locked section (after the lock is
+// held, before the guarded append): the commit is not cut off. The result is
+// hold_set, its hold_sequence is the committed row read back, and the
+// post-commit call ran.
 func TestWatchClearanceCommit_CommitReadBack_PG(t *testing.T) {
 	f := newClearanceCommitPG(t)
 	pool := f.pool(6)
 	s := f.server(pool)
 	subject, peer := f.seedRun(pool), f.seedRun(pool)
-	got := f.commit(context.Background(), s, subject, peer.ID)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	locks := &clearanceCancelLocker{inner: s.cfg.WatchSeatRepo, caller: ctx, cancel: cancel}
+	prev := watchClearanceLockerFor
+	watchClearanceLockerFor = func(*Server) watchClearanceLocker { return locks }
+	t.Cleanup(func() { watchClearanceLockerFor = prev })
+
+	got := f.commit(ctx, s, subject, peer.ID)
+	if !locks.cancelled.Load() {
+		t.Fatal("the caller's context was not cancelled inside the locked section")
+	}
 	rows, err := audit.NewPostgresRepository(pool).ListForRunByCategory(context.Background(), subject.ID, CategoryRunDispatchHoldSet)
 	if err != nil || len(rows) != 1 || got.Outcome != watchClearanceOutcomeHoldSet || rows[0].Sequence != got.HoldSequence {
-		t.Fatalf("result %+v rows %d (err %v)", got, len(rows), err)
+		t.Fatalf("result %+v, committed set rows %d (err %v); want hold_set at the one committed row", got, len(rows), err)
 	}
-	if errors.Is(err, context.Canceled) {
-		t.Fatal("unexpected cancellation")
+	if f.posts.Load() != 1 {
+		t.Fatalf("post-commit calls = %d, want 1", f.posts.Load())
+	}
+}
+
+// U3, S1: six concurrent hold-deciding triggers in ONE repository, as three
+// reciprocal pairs (i waits on j and j on i), spread over three pools (three
+// replicas) so each pair crosses pools, behind one start barrier. One
+// clearance lock key serializes all six: every caller returns within 15s, and
+// per reciprocal pair at most one hold commits. A hold_set answer has its
+// committed row, reciprocal_hold_present answers only when the partner's
+// hold committed, and clearance_lock_unavailable commits nothing.
+func TestWatchClearanceCommit_SixTriggersOneRepo_PG(t *testing.T) {
+	f := newClearanceCommitPG(t)
+	pools := []*pgxpool.Pool{f.pool(6), f.pool(6), f.pool(6)}
+	servers := []*Server{f.server(pools[0]), f.server(pools[1]), f.server(pools[2])}
+	const pairs = 3
+	for round := 0; round < 3; round++ {
+		runs := make([][2]*run.Run, pairs)
+		for p := range runs {
+			runs[p] = [2]*run.Run{f.seedRun(pools[0]), f.seedRun(pools[0])}
+		}
+		results := make([]watchClearanceCommitResult, 2*pairs)
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i := 0; i < 2*pairs; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				p, side := i/2, i%2
+				<-start
+				results[i] = f.commit(context.Background(), servers[i%len(servers)], runs[p][side], runs[p][1-side].ID)
+			}(i)
+		}
+		begin := time.Now()
+		close(start)
+		wg.Wait()
+		if elapsed := time.Since(begin); elapsed > 15*time.Second {
+			t.Fatalf("round %d: six triggers took %v, want under 15s", round, elapsed)
+		}
+		for p := range runs {
+			held := [2]int{f.sets(pools[0], runs[p][0].ID), f.sets(pools[0], runs[p][1].ID)}
+			if held[0]+held[1] > 1 {
+				t.Fatalf("round %d pair %d: %d reciprocal holds committed (%+v, %+v), want at most 1", round, p, held[0]+held[1], results[2*p], results[2*p+1])
+			}
+			unavailable := 0
+			for side := 0; side < 2; side++ {
+				r := results[2*p+side]
+				switch {
+				case r.Outcome == watchClearanceOutcomeHoldSet:
+					if held[side] != 1 {
+						t.Fatalf("round %d pair %d side %d: hold_set with no committed row", round, p, side)
+					}
+				case r.Outcome == watchClearanceOutcomeHoldRecommended && r.Reason == watchClearanceReasonReciprocalHold:
+					if held[1-side] != 1 {
+						t.Fatalf("round %d pair %d side %d: reciprocal_hold_present but the partner holds nothing", round, p, side)
+					}
+				case r.Outcome == watchClearanceOutcomeUnknown && len(r.Evidence) == 1 && r.Evidence[0] == watchClearanceEvidenceLockUnavailable:
+					unavailable++
+					if held[side] != 0 {
+						t.Fatalf("round %d pair %d side %d: refused but committed a row", round, p, side)
+					}
+				default:
+					t.Fatalf("round %d pair %d side %d: result %+v, want hold_set, reciprocal_hold_present or clearance_lock_unavailable", round, p, side, r)
+				}
+			}
+			if held[0]+held[1] == 0 && unavailable == 0 {
+				t.Fatalf("round %d pair %d: no hold committed and no lock refusal (%+v, %+v)", round, p, results[2*p], results[2*p+1])
+			}
+		}
 	}
 }

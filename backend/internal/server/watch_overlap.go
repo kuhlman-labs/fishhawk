@@ -59,6 +59,7 @@ const (
 	watchClearanceEvidencePeerHoldUnreadable = "peer_hold_unreadable"
 	watchClearanceEvidenceClearanceCapacity  = "clearance_capacity"
 	watchClearanceEvidenceLockUnavailable    = "clearance_lock_unavailable"
+	watchClearanceEvidenceLockLapsed         = "clearance_lock_lapsed"
 	watchClearanceEvidenceCommitFailed       = "commit_failed"
 )
 

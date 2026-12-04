@@ -347,7 +347,8 @@ func TestWatchClearanceVocabulary_Closed(t *testing.T) {
 			watchClearanceEvidenceLineageUnavailable: "lineage_unavailable", watchClearanceEvidenceAdmissionRefused: "admission_refused",
 			watchClearanceEvidenceUntenantedPeer: "untenanted_peer_present", watchClearanceEvidenceTargetStateUnknown: "target_state_unknown",
 			watchClearanceEvidencePeerHoldUnreadable: "peer_hold_unreadable", watchClearanceEvidenceClearanceCapacity: "clearance_capacity",
-			watchClearanceEvidenceLockUnavailable: "clearance_lock_unavailable", watchClearanceEvidenceCommitFailed: "commit_failed",
+			watchClearanceEvidenceLockUnavailable: "clearance_lock_unavailable", watchClearanceEvidenceLockLapsed: "clearance_lock_lapsed",
+			watchClearanceEvidenceCommitFailed: "commit_failed",
 		},
 		"outcome": {
 			watchClearanceOutcomeClearance: "clearance", watchClearanceOutcomeUnknown: "unknown",
@@ -369,7 +370,7 @@ func TestWatchClearanceVocabulary_Closed(t *testing.T) {
 			watchClearanceActionHold: "hold", watchClearanceActionRelease: "release", watchClearanceActionNone: "none",
 		},
 	}
-	wantSizes := map[string]int{"class": 3, "evidence": 14, "outcome": 7, "reason": 10, "trigger": 2, "action": 3}
+	wantSizes := map[string]int{"class": 3, "evidence": 15, "outcome": 7, "reason": 10, "trigger": 2, "action": 3}
 	for name, set := range sets {
 		if len(set) != wantSizes[name] {
 			t.Errorf("%s: %d distinct values, want %d (a duplicate constant collapses the map)", name, len(set), wantSizes[name])
