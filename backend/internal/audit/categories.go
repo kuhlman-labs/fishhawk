@@ -656,6 +656,7 @@ var KnownCategories = map[string]struct{}{
 	"campaign_advanced":                       {},
 	"campaign_auto_start_refused":             {},
 	"campaign_cancelled":                      {},
+	"campaign_dependencies_dropped":           {}, // E86.95 / #4512: POST /v0/campaigns/{id}/drop-dependencies released named held depends_on edges from a pending item, recorded before commit (server/campaign_drop_dependencies.go) — INTERNAL, not an issue-comment surface; a run-less global-chain row naming the actor and carrying the operator's untrusted reason, WITHHELD from run-bound readers (server/reads.go withholdScopeOverlapFromRunBound) until ADR-106's registry flag lands (E89 #4537)
 	"campaign_dependencies_refreshed":         {}, // E86.47 / #4358: the monotone tracker-edge refresh added held depends_on edges (server/campaign_dependency_refresh.go) — INTERNAL
 	"campaign_driver_act_awaiting_operator":   {},
 	"campaign_gate_acted":                     {},
