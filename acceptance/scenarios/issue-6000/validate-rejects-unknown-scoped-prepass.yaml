@@ -1,0 +1,14 @@
+id: scenario:issue-6000/validate-rejects-unknown-scoped-prepass
+statement: '`fishhawk validate` exits non-zero on a document declaring executor.verify.scoped_prepass as `sometimes` or `Always`, and its output names the stage''s executor path.'
+verify_hint: 'CLI exit code and stderr/stdout of `fishhawk validate <file>`: non-zero exit, output naming /workflows/<wf>/stages/<n>/executor.'
+steps: 'Same CLI build and document shape as above, with scoped_prepass: sometimes (sp_sometimes.yaml) and scoped_prepass: Always (sp_cap_Always.yaml). Ran fishhawk validate on each. Cross-checked via the target''s MCP fishhawk_validate.'
+assertions:
+    expected: non-zero exit with output naming /workflows/<wf>/stages/<n>/executor
+    observed_at_record: 'Both exit 1. Stderr: ''sp_sometimes.yaml/workflows/wf/stages/1/executor/verify/scoped_prepass: value must be one of ''auto'', ''always'', ''never'''' (and likewise for Always), plus oneOf-branch lines at /workflows/wf/stages/1/executor. The backend returns a schema diagnostic with the same message and a /workflows/… path.'
+    repro_handle: /tmp/fhacc6000/bin/fishhawk validate /tmp/fhacc6000/sp_sometimes.yaml
+origin:
+    issue: 6000
+    pr: 6073
+    run_id: 2a1de52c-5e78-4eac-9c68-88fe95ee2d0c
+    head_sha: 8bbd6abb6a498e0fc8b28feec64c9099f19cbe0e
+    recorded_at: 2026-12-04T17:37:47Z

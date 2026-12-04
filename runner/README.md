@@ -240,7 +240,7 @@ Both values are injected **after** sanitization, through `runBoundedGateArgv`'s 
 2. verify that SHA with the **SCOPED** form when a package set was derived and the pre-pass applies — the fast pre-pass, **not** the authority. Under the default (`auto`, #5693 below) the pre-pass applies only to a **verify-fix iteration**, after a fix agent re-invoke: the **first** iteration — and every in-place re-run of it — runs the **FULL** form once instead, as the deciding verify, and step 3 is skipped;
 3. the moment the scoped form **passes**, immediately re-verify the **SAME committed SHA** with the **FULL** form, before the `reset --soft`, and adopt its outcome and output.
 
-**First-iteration skip ([#5693](https://github.com/kuhlman-labs/fishhawk/issues/5693)).** The scoped pre-pass pays off on iterations 2..N of a fix loop; on the first iteration it rarely catches anything (about one early scoped catch in 35 measured implements), yet a passing first iteration still paid scoped (~737 s) plus full (~1,172 s). `FISHHAWK_GATE_SCOPED_PREPASS` selects when the pre-pass runs on an ordinary iteration with a non-empty package set:
+**First-iteration skip ([#5693](https://github.com/kuhlman-labs/fishhawk/issues/5693)).** The scoped pre-pass pays off on iterations 2..N of a fix loop; on the first iteration it rarely catches anything (about one early scoped catch in 35 measured implements), yet a passing first iteration still paid scoped (~737 s) plus full (~1,172 s). The workflow spec field `executor.verify.scoped_prepass` ([#6000](https://github.com/kuhlman-labs/fishhawk/issues/6000), ADR-161 D6) selects when the pre-pass runs on an ordinary iteration with a non-empty package set; `FISHHAWK_GATE_SCOPED_PREPASS` is its deprecated host fallback:
 
 | Value | Pre-pass runs on |
 |---|---|
@@ -248,7 +248,15 @@ Both values are injected **after** sanitization, through `runBoundedGateArgv`'s 
 | `always` | every iteration (the pre-#5693 shape) — the no-deploy operational rollback |
 | `never` | no iteration: every iteration runs the full form once |
 
-Any other value (including a wrong-case member) is a startup config error — `runner_failed` `reason=config`, exit 2 — like the other `FISHHAWK_GATE_*` variables. The fail-fast is an operator design decision taken at #5693's plan approval, not an issue requirement. A directly-run full form is the deciding verify: it carries the fresh #4229 absorb nonce, so an outside-only failure at exhaustion stays absorbable. Each skip logs one `verify_scoped_prepass_skipped` line (`iteration`, `mode`). The slice gate, the empty-package-set path, the #4229 absorb re-run, the single-shot gate and the #960 strict re-verify are unchanged. The setting is read by the runner process; host-dispatch passthrough to dispatcher-spawned runners is tracked in [#5696](https://github.com/kuhlman-labs/fishhawk/issues/5696), so until then they use the `auto` default.
+**Where the mode comes from ([#6000](https://github.com/kuhlman-labs/fishhawk/issues/6000)).** On a verify-gated implement stage, `run()` resolves the mode right after the prompt fetch, before any worktree, lock or agent (`resolveScopedPrepass`, through the stage's `demandsource.Recorder`; § "Demand sources"):
+
+1. the served `verify_scoped_prepass` (the stage's resolved `executor.verify.scoped_prepass`) wins: demand source `spec`, level `stage` (a value inherited through `defaults` or `extends` also reports `stage`, because the backend serves the resolved executor);
+2. else a non-empty `FISHHAWK_GATE_SCOPED_PREPASS`: demand source `host_fallback`, with one `config_deprecated_source` log line naming the variable and the field, never the value;
+3. else `auto`: demand source `default`.
+
+No `--verify-*` flag overrides it. A spec-silent stage therefore runs exactly the host value it ran before #6000. A served value that is not `auto`, `always` or `never` refuses the stage: `runner_failed` `reason=config` names the field, the served value, the accepted members and the remedy (correct the spec value, or upgrade the runner if the member is newer). Nothing is recorded or logged, and there is no fallback to the host value or `auto`. A future enum member therefore needs a runner-first rollout. A stage that is not a verify-gated implement stage never resolves the field and keeps the startup host value; the fix loop is the only reader.
+
+Any other host value (including a wrong-case member) is a startup config error — `runner_failed` `reason=config`, exit 2 — like the other `FISHHAWK_GATE_*` variables, even when the spec will declare the field (the spec is unknown until the prompt fetch). The fail-fast is an operator design decision taken at #5693's plan approval, not an issue requirement. A directly-run full form is the deciding verify: it carries the fresh #4229 absorb nonce, so an outside-only failure at exhaustion stays absorbable. Each skip logs one `verify_scoped_prepass_skipped` line (`iteration`, `mode`). The slice gate, the empty-package-set path, the #4229 absorb re-run, the single-shot gate and the #960 strict re-verify are unchanged. The host fallback is read by the runner process; host-dispatch passthrough to dispatcher-spawned runners is tracked in [#5696](https://github.com/kuhlman-labs/fishhawk/issues/5696), so until then a spec-silent stage on such a runner uses the `auto` default. A spec value reaches every runner through the prompt, so #5696 matters only for the fallback.
 
 Consequences, all deliberate:
 
@@ -784,10 +792,15 @@ docker host, run them with `scripts/test single -run 'TestGate' ./cmd/fishhawk-r
 
 `run()` constructs one `demandsource.Recorder` per stage process, from the log
 sink and `os.Getenv`, beside the gate-isolation setup. Each migrated field's
-call site resolves through it; this change adds none, so the recorder stays
-empty until a D6 migration (#5998-#6003) adds its call site and its
+call site resolves through it and has a matching
 `backend/internal/configsource` registry entry. Contract:
 [`internal/demandsource/README.md`](internal/demandsource/README.md).
+
+| Field | Variable | Call site | Resolved on |
+|---|---|---|---|
+| `stages[].executor.verify.scoped_prepass` | `FISHHAWK_GATE_SCOPED_PREPASS` | `resolveScopedPrepass` (`cmd/fishhawk-runner/verifyscope.go`, [#6000](https://github.com/kuhlman-labs/fishhawk/issues/6000)) | verify-gated implement stages, after the prompt fetch (§ "Scoped verify") |
+
+The other D6 migrations (#5998-#6003) add their own rows.
 
 **Log line.** A `host_fallback` resolution this runner can honour writes one
 line per variable per stage, naming the variable and the spec field and never
@@ -817,8 +830,18 @@ acceptance) that resolves a demand therefore emits `gate_evidence` carrying
 only `scope_facts` and `demand_sources`, which moves that stage's review prompt
 off the no-evidence path (the backend then holds non-nil gate evidence, so the
 ADR-059 no-evidence correctness lens no longer renders), as an isolation-only
-or counterfactual-only record already does. No production call site exists yet; the first
-migration with a gate-less call site owns pinning that render.
+or counterfactual-only record already does. The `scoped_prepass` call site is
+not gate-less: it resolves only on verify-gated implement stages, so a
+gate-less stage records nothing for it, keeps the no-evidence lens, and the
+backend records `unreported` for the field (expected there; it does not mean
+an older runner). The first migration with a gate-less call site owns pinning
+that render.
+
+A verify-gated implement pass whose gate never runs (for example, the agent
+fails first) resolved the field before the agent ran. Its `gate_evidence` is
+`scope_facts` plus `demand_sources` only, with no `verify_runs` and no
+`gate_isolation`, so the backend records the applied source, not `unreported`
+(`TestRun_ScopedPrepassGateNeverRuns`).
 
 The json tags match `backend/internal/bundle.DemandSourceEvidence`, paired
 ModeExact in `backend/internal/wirecontract` (`demand_source_evidence`) and
@@ -831,7 +854,14 @@ resolutions byte-equal to the golden, with no host value in the payload and
 exactly one log line; `TestComposeGateEvidence_DemandSourcesMember`,
 `TestComposeGateEvidence_DemandSourcesNotFoldedFromStream` and
 `TestComposeGateEvidence_DemandSourcesCapped` pin the evidence-bearing record,
-the stream exclusion and the cap.
+the stream exclusion and the cap. The `scoped_prepass` call site is pinned
+in `cmd/fishhawk-runner/verifyscope_test.go` (`TestResolveScopedPrepass*`, one
+row per source plus the refusal; `TestScopedPrepassDemand_MatchesSharedFixture`
+against `testdata/wire/scoped_prepass_demand.json`) and through `run()` in
+`main_test.go` (`TestRun_ScopedPrepass*`: spec over host, host `always` and
+`never` when the spec is silent, the `auto` default, the refusal, a gate that
+never runs, gate-less and plan stages, and the served golden through the real
+upload client).
 
 ## Run-bound MCP token refresh ([E68.38 / #3255](https://github.com/kuhlman-labs/fishhawk/issues/3255))
 

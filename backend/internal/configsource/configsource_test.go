@@ -2,7 +2,10 @@ package configsource
 
 import (
 	"bytes"
+	"encoding/json"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -224,6 +227,51 @@ func TestValidVariableAndField(t *testing.T) {
 	for f, want := range map[string]bool{"stages[].verify.gate_image": true, "a": true, "": false, "A": false, "a-b": false, "a b": false} {
 		if got := ValidField(f); got != want {
 			t.Errorf("ValidField(%q) = %v, want %v", f, got, want)
+		}
+	}
+}
+
+// TestDefaultRegistry_ScopedPrepassEntry pins the first shipped entry
+// (E118.30 / #6000) against the shared cross-module fixture
+// testdata/wire/scoped_prepass_demand.json, which the runner's
+// demandsource.Demand for the same field is also pinned to: the runner module
+// cannot import this package, so the fixture is the only check that the two
+// name the same field and variable. The entry is a runner entry for implement
+// only, so a plan-stage upload synthesizes nothing for it.
+func TestDefaultRegistry_ScopedPrepassEntry(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "..", "testdata", "wire", "scoped_prepass_demand.json"))
+	if err != nil {
+		t.Fatalf("read shared scoped_prepass demand fixture: %v", err)
+	}
+	var want struct {
+		Field    string `json:"field"`
+		Variable string `json:"variable"`
+	}
+	if err := json.Unmarshal(b, &want); err != nil || want.Field == "" || want.Variable == "" {
+		t.Fatalf("decode fixture: %v (%+v)", err, want)
+	}
+	e, ok := Default().Lookup(want.Variable)
+	if !ok {
+		t.Fatalf("Default().Lookup(%q) found no entry, want the shipped #6000 entry", want.Variable)
+	}
+	if e.Variable != want.Variable || e.Field != want.Field || e.Process != ProcessRunner ||
+		!reflect.DeepEqual(e.StageKinds, []run.StageType{run.StageTypeImplement}) {
+		t.Errorf("entry = %+v, want {%s %s runner [implement]}", e, want.Variable, want.Field)
+	}
+	has := func(kind run.StageType) bool {
+		for _, r := range Default().RunnerEntriesFor(kind) {
+			if r.Variable == want.Variable && r.Field == want.Field {
+				return true
+			}
+		}
+		return false
+	}
+	if !has(run.StageTypeImplement) {
+		t.Errorf("RunnerEntriesFor(implement) lacks %s", want.Field)
+	}
+	for _, kind := range []run.StageType{run.StageTypePlan, run.StageTypeReview, run.StageTypeAcceptance, run.StageTypeDeploy} {
+		if has(kind) {
+			t.Errorf("RunnerEntriesFor(%s) includes %s, want implement only", kind, want.Field)
 		}
 	}
 }

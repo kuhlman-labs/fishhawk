@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/kuhlman-labs/fishhawk/runner/internal/demandsource"
 )
 
 // Scoped-verify wire contract (#3315).
@@ -277,8 +279,11 @@ func logVerifyFormOutcome(logSink io.Writer, cfg config, iteration int, form, ou
 // The #3315 scoped pre-pass exists to make iterations 2..N of a fix loop
 // cheap. On the FIRST iteration it rarely catches anything the full form
 // would not, yet a passing first iteration still pays the full form after
-// it. FISHHAWK_GATE_SCOPED_PREPASS selects when the pre-pass runs on an
-// ordinary (non-slice-gate) iteration with a non-empty package set:
+// it. The workflow spec field executor.verify.scoped_prepass (E118.30 /
+// #6000, ADR-161 D6) selects when the pre-pass runs on an ordinary
+// (non-slice-gate) iteration with a non-empty package set; when the spec is
+// silent the deprecated host fallback FISHHAWK_GATE_SCOPED_PREPASS does, and
+// when both are silent the product default auto does (resolveScopedPrepass):
 //
 //   - auto (the default; also the empty value): only on a verify-fix
 //     iteration, after a fix agent re-invoke. The first iteration — and
@@ -287,13 +292,67 @@ func logVerifyFormOutcome(logSink io.Writer, cfg config, iteration int, form, ou
 //   - always: on every iteration (the pre-#5693 shape);
 //   - never: on no iteration, so every iteration runs the full form once.
 //
-// Any other value is a startup config error, like the other FISHHAWK_GATE_*
-// variables (runner_failed reason=config, exit 2).
+// Any other HOST value is a startup config error, like the other
+// FISHHAWK_GATE_* variables (runner_failed reason=config, exit 2). Any other
+// SERVED value refuses the stage after the prompt fetch (runner_failed
+// reason=config, before any worktree, lock or agent).
 const gateScopedPrepassEnvVar = "FISHHAWK_GATE_SCOPED_PREPASS"
 
-// scopedPrepassMode is a parsed FISHHAWK_GATE_SCOPED_PREPASS value. The zero
-// value "" behaves as scopedPrepassAuto, so a config{} literal gets the
-// production default.
+// scopedPrepassField is the spec field that replaces gateScopedPrepassEnvVar.
+// It and the variable MUST match the backend/internal/configsource registry
+// entry; TestScopedPrepassDemand_MatchesSharedFixture pins both against
+// testdata/wire/scoped_prepass_demand.json, the fixture the backend registry
+// test reads too.
+const scopedPrepassField = "stages[].executor.verify.scoped_prepass"
+
+// scopedPrepassDemand names the migrated field and its deprecated host
+// fallback for the stage's demandsource.Recorder.
+var scopedPrepassDemand = demandsource.Demand{Field: scopedPrepassField, Variable: gateScopedPrepassEnvVar}
+
+// resolveScopedPrepass resolves the stage's scoped pre-pass mode from the
+// served executor.verify.scoped_prepass value and records where it came from:
+//
+//   - spec (level stage): the served value is a known member and wins over
+//     any host value. The backend serves the stage's RESOLVED executor, so a
+//     value inherited through defaults or extends also reports stage;
+//   - host_fallback: the spec is silent and FISHHAWK_GATE_SCOPED_PREPASS is
+//     non-empty; the recorder logs config_deprecated_source once and the
+//     applied value is exactly the one it classified (HostValue);
+//   - default: both are silent, so auto.
+//
+// A served value that is not a member this runner knows is unhonourable: the
+// recorder refuses it (demandsource.ErrDeclaredFieldUnhonoured), records and
+// logs nothing, and the returned error names the field, the served value, the
+// accepted members and the remedy. The mode is then empty: the caller refuses
+// the stage and never falls back to the host value or auto.
+func resolveScopedPrepass(rec *demandsource.Recorder, served string) (scopedPrepassMode, error) {
+	specMode, perr := parseScopedPrepassMode(served)
+	res, err := rec.Resolve(demandsource.Input{
+		Demand:        scopedPrepassDemand,
+		StageDeclared: strings.TrimSpace(served) != "",
+		CanHonour:     perr == nil,
+	})
+	if err != nil {
+		return "", fmt.Errorf("%s: served value %q is not a member this runner knows (accepted: auto, always, never); correct the spec value, or upgrade the runner if the member is newer: %w",
+			scopedPrepassField, strings.TrimSpace(served), err)
+	}
+	switch res.Source {
+	case demandsource.SourceSpec:
+		return specMode, nil
+	case demandsource.SourceHostFallback:
+		mode, herr := parseScopedPrepassMode(res.HostValue())
+		if herr != nil {
+			return "", fmt.Errorf("%s: %w", gateScopedPrepassEnvVar, herr)
+		}
+		return mode, nil
+	default:
+		return scopedPrepassAuto, nil
+	}
+}
+
+// scopedPrepassMode is a parsed scoped pre-pass value (the spec field or its
+// FISHHAWK_GATE_SCOPED_PREPASS fallback). The zero value "" behaves as
+// scopedPrepassAuto, so a config{} literal gets the production default.
 type scopedPrepassMode string
 
 const (
@@ -302,7 +361,7 @@ const (
 	scopedPrepassNever  scopedPrepassMode = "never"
 )
 
-// parseScopedPrepassMode parses a FISHHAWK_GATE_SCOPED_PREPASS value: empty
+// parseScopedPrepassMode parses a scoped pre-pass value (served or host): empty
 // (after trimming) is auto, the three members are themselves, and anything
 // else — including a wrong-case member — is an error naming the valid values.
 func parseScopedPrepassMode(raw string) (scopedPrepassMode, error) {
