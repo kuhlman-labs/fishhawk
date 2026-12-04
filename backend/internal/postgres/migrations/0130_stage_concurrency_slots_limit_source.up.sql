@@ -19,7 +19,9 @@
 -- or dropped (a fresh row whose declaration was cleared at ingest, ADR-094 A6
 -- item 1; it carries no limit). Both NULL when nothing was ignored. The limit
 -- CHECK compares with IS NOT DISTINCT FROM, not =: with a NULL reason, `=`
--- yields NULL and a CHECK accepts NULL, so a reasonless limit would pass.
+-- yields NULL and a CHECK accepts NULL, so a reasonless limit would pass. The
+-- stale-limit CHECK is the converse: a stale reason must carry its limit, so
+-- a raw write cannot leave a {stale} entry with no value to render.
 --
 -- Additive and nullable, so a reverted binary ignores the columns (ADR-154 D2
 -- upgrade note). No index: every read already filters by stage_id.
@@ -32,4 +34,6 @@ ALTER TABLE stage_concurrency_slots
     CHECK (ignored_declaration IS NULL OR ignored_declaration IN ('stale', 'dropped')),
   ADD COLUMN ignored_declaration_limit INT NULL
     CONSTRAINT stage_concurrency_slots_ignored_declaration_limit_check
-    CHECK (ignored_declaration_limit IS NULL OR (ignored_declaration IS NOT DISTINCT FROM 'stale' AND ignored_declaration_limit BETWEEN 1 AND 64));
+    CHECK (ignored_declaration_limit IS NULL OR (ignored_declaration IS NOT DISTINCT FROM 'stale' AND ignored_declaration_limit BETWEEN 1 AND 64)),
+  ADD CONSTRAINT stage_concurrency_slots_stale_limit_required_check
+    CHECK (ignored_declaration IS DISTINCT FROM 'stale' OR ignored_declaration_limit IS NOT NULL);

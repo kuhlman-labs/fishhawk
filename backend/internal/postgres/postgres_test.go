@@ -10992,7 +10992,7 @@ func TestMigrateDown_CampaignItemDroppedDependenciesReversal(t *testing.T) {
 // render `unavailable`), and each named CHECK refuses an out-of-vocabulary
 // value with check_violation (23514) — including a limit beside a NULL reason,
 // which a plain `ignored_declaration = 'stale'` would let through (NULL passes
-// a CHECK). The store-side vocabulary table is
+// a CHECK), and a stale reason without its limit. The store-side vocabulary table is
 // backend/internal/concurrency TestSlotRow_LimitSourceCheckRefusesOutOfVocabulary.
 func TestMigrate_0130_StageConcurrencySlotsLimitSource(t *testing.T) {
 	t.Parallel()
@@ -11023,6 +11023,7 @@ WHERE table_name = 'stage_concurrency_slots' AND column_name = $1`, col).Scan(&d
 		"stage_concurrency_slots_limit_source_check",
 		"stage_concurrency_slots_ignored_declaration_check",
 		"stage_concurrency_slots_ignored_declaration_limit_check",
+		"stage_concurrency_slots_stale_limit_required_check",
 	} {
 		var n int
 		if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_constraint
@@ -11063,6 +11064,7 @@ FROM stage_concurrency_slots WHERE stage_id = $1`, stageID).Scan(&src, &ign, &li
 		"limit beside NULL reason": `ignored_declaration = NULL, ignored_declaration_limit = 3`,
 		"limit beside dropped":     `ignored_declaration = 'dropped', ignored_declaration_limit = 3`,
 		"stale limit 65":           `ignored_declaration = 'stale', ignored_declaration_limit = 65`,
+		"stale without a limit":    `ignored_declaration = 'stale', ignored_declaration_limit = NULL`,
 	} {
 		if _, err := pool.Exec(ctx, `UPDATE stage_concurrency_slots SET `+set+` WHERE stage_id = $1`, stageID); err == nil || !strings.Contains(err.Error(), "23514") {
 			t.Errorf("%s: UPDATE err = %v, want a CHECK violation (23514)", name, err)
@@ -11118,7 +11120,8 @@ WHERE table_name = 'stage_concurrency_slots'
 WHERE conrelid = 'stage_concurrency_slots'::regclass AND conname IN (
   'stage_concurrency_slots_limit_source_check',
   'stage_concurrency_slots_ignored_declaration_check',
-  'stage_concurrency_slots_ignored_declaration_limit_check')`).Scan(&checks); err != nil {
+  'stage_concurrency_slots_ignored_declaration_limit_check',
+  'stage_concurrency_slots_stale_limit_required_check')`).Scan(&checks); err != nil {
 		t.Fatalf("count constraints: %v", err)
 	}
 	if cols != 0 || checks != 0 {

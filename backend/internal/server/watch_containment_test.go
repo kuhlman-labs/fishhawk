@@ -3,12 +3,16 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/campaign"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/concurrency"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/scopeamendment"
 )
 
@@ -120,8 +124,11 @@ var watchTrustedStringPaths = map[string]string{
 	// The awaiting concurrency block (ADR-154 D3 / #5745) rides the status
 	// read only: campaignItemAwaitingProjected never attaches it. These
 	// entries only classify the type's leaves; absence on the watch read is
-	// proved by TestCampaignItemAwaiting_ConcurrencyBlock's "watch projection
-	// never attaches the block" counterfactual (block nil, no slot read).
+	// proved at the handler by
+	// TestWatchStatus_CampaignItemAwaitingCarriesNoConcurrency (an operator
+	// and a watch seat, a slot store answering for the item stage) and one
+	// call up by TestCampaignItemAwaiting_ConcurrencyBlock's "watch
+	// projection never attaches the block" (block nil, no slot read).
 	"campaigns[].items[].awaiting.concurrency.status":                              "never set on the watch read: campaignItemAwaitingProjected passes withConcurrency false",
 	"campaigns[].items[].awaiting.concurrency.group":                               "never set on the watch read: campaignItemAwaitingProjected passes withConcurrency false",
 	"campaigns[].items[].awaiting.concurrency.host":                                "never set on the watch read: campaignItemAwaitingProjected passes withConcurrency false",
@@ -587,5 +594,107 @@ func TestWatchContainment_HeadOfLineWireMergeRefusalEnveloped(t *testing.T) {
 	}
 	if entry.MergeRefusal.Blocking[0].IssueRef != "MK-ISSUE-E" || head.MergeRefusal.Blocking[0].Paths[0] != "MK-PATH-A-H" {
 		t.Fatal("containment wrote through the shared merge_refusal")
+	}
+}
+
+// TestWatchStatus_CampaignItemAwaitingCarriesNoConcurrency pins, at the
+// watch-status handler, that campaigns[].items[].awaiting never carries a
+// `concurrency` key: composeItems assigns the projected awaiting payload
+// straight onto the watch item, so a block attached there would bypass
+// watchRedactConcurrency (account-scoped holders, source and
+// ignored_declaration). The slot store answers a provenance-bearing block for
+// the item's pending stage, so only the projection's withConcurrency false
+// keeps it off. Fixture-validity control: the same caller's campaign status
+// read DOES carry the block on the same item, and the watch read's own
+// runs[].stages[] carries the stage's (redacted) block, so the store answers.
+// COUNTERFACTUAL: pass withConcurrency true in campaignItemAwaitingProjected
+// → both arms report a concurrency key on the watch item.
+func TestWatchStatus_CampaignItemAwaitingCarriesNoConcurrency(t *testing.T) {
+	f := newWatchStatusFixture(t)
+	r, impl := f.run(wstAcctA, true)
+	f.conc.rows[impl.ID] = concurrency.Status{
+		State: concurrency.SlotQueued, GroupKey: "local-implement:h1", Limit: 2, Position: 1,
+		Holders: []concurrency.Holder{}, EnqueuedAt: wsNow, WaiterLive: true,
+		Groups: []concurrency.GroupState{{Key: "local-implement:h1", Scope: concurrency.ScopeHost, Limit: 2, Position: 1,
+			Holders: []concurrency.Holder{}, Provenance: concurrency.LimitProvenance{Source: concurrency.LimitSourceFishhawkdDefault,
+				IgnoredDeclaration: concurrency.IgnoredDeclarationStale, IgnoredDeclarationLimit: 3}}},
+	}
+	item := &campaign.Item{IssueRef: "issue:10", State: campaign.ItemStateRunning, RunID: &r.ID}
+	c := f.campaign(wstAcctA, campaign.StateRunning, item)
+
+	itemAwaiting := func(t *testing.T, body []byte) map[string]json.RawMessage {
+		t.Helper()
+		var m struct {
+			Campaigns []struct {
+				Items []map[string]json.RawMessage `json:"items"`
+			} `json:"campaigns"`
+		}
+		if err := json.Unmarshal(body, &m); err != nil {
+			t.Fatalf("decode: %v\n%s", err, body)
+		}
+		for _, cp := range m.Campaigns {
+			for _, it := range cp.Items {
+				if string(it["issue_ref"]) != `"issue:10"` {
+					continue
+				}
+				var aw map[string]json.RawMessage
+				if err := json.Unmarshal(it["awaiting"], &aw); err != nil || aw == nil {
+					t.Fatalf("issue:10 awaiting = %s (%v), want an awaiting block", it["awaiting"], err)
+				}
+				return aw
+			}
+		}
+		t.Fatalf("no issue:10 item in %s", body)
+		return nil
+	}
+
+	for _, arm := range []struct {
+		name string
+		get  func() *httptest.ResponseRecorder
+	}{
+		{"operator", func() *httptest.ResponseRecorder { return f.get(wstIdentity(wstAcctA)) }},
+		{"watch seat", func() *httptest.ResponseRecorder { return f.getAs(wstSeatIdentity(wstAcctA), wstRepo, wstSeat()) }},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			w := arm.get()
+			if w.Code != http.StatusOK {
+				t.Fatalf("watch status = %d %s", w.Code, w.Body.String())
+			}
+			if aw := itemAwaiting(t, w.Body.Bytes()); aw["concurrency"] != nil {
+				t.Fatalf("watch item awaiting carries concurrency %s; only the redacted runs[].stages[] block may", aw["concurrency"])
+			}
+			var m map[string]any
+			if err := json.Unmarshal(w.Body.Bytes(), &m); err != nil {
+				t.Fatal(err)
+			}
+			if blk := wstStageConcurrency(t, m, r.ID); blk["status"] != stageConcurrencyStatusQueued {
+				t.Fatalf("fixture invalid: runs[].stages[] concurrency = %v, want the queued block", blk)
+			}
+		})
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/v0/campaigns/"+c.ID.String()+"/status", nil)
+	req.SetPathValue("campaign_id", c.ID.String())
+	w := httptest.NewRecorder()
+	f.server().handleGetCampaignStatus(w, withIdentity(req, wstIdentity(wstAcctA)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("campaign status = %d %s", w.Code, w.Body.String())
+	}
+	var status struct {
+		Items []map[string]json.RawMessage `json:"items"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &status); err != nil {
+		t.Fatalf("decode campaign status: %v", err)
+	}
+	var got json.RawMessage
+	for _, it := range status.Items {
+		if string(it["issue_ref"]) == `"issue:10"` {
+			var aw map[string]json.RawMessage
+			_ = json.Unmarshal(it["awaiting"], &aw)
+			got = aw["concurrency"]
+		}
+	}
+	if !strings.Contains(string(got), `"ignored_declaration":{"reason":"stale","limit":3}`) {
+		t.Fatalf("fixture invalid: campaign status item awaiting concurrency = %s, want the provenance-bearing block\n%s", got, w.Body.String())
 	}
 }

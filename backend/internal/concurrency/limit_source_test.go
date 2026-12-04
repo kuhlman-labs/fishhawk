@@ -313,7 +313,8 @@ WHERE stage_id = ANY($1)`, []uuid.UUID{held.ID, queued.ID})
 // against raw writes that bypass validate(): each out-of-vocabulary value is
 // refused with check_violation (23514), and every shape the store writes is
 // accepted. COUNTERFACTUAL: remove the migration's limit_source CHECK on a
-// fresh test database → the "source host" row reddens.
+// fresh test database → the "source host" row reddens; remove its
+// stale_limit_required CHECK → the "stale without a limit" row reddens.
 func TestSlotRow_LimitSourceCheckRefusesOutOfVocabulary(t *testing.T) {
 	f := newFixture(t)
 	st := f.stage()
@@ -332,6 +333,7 @@ WHERE stage_id = $1`, st.ID)
 		{"ignored empty", "'default'", "''", "NULL"},
 		{"stale limit 0", "'default'", "'stale'", "0"},
 		{"stale limit 65", "'default'", "'stale'", "65"},
+		{"stale without a limit", "'default'", "'stale'", "NULL"},
 		{"dropped with a limit", "'default'", "'dropped'", "3"},
 		{"limit without a reason", "'default'", "NULL", "3"},
 	} {

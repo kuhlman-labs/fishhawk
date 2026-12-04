@@ -694,9 +694,10 @@ never reads it for a decision.
   source outside the four writable values (`unavailable` is read-only), an
   unknown ignored reason, a `stale` entry without a limit in `1..MaxLimit`,
   and a limit beside a `dropped` or empty reason. The 0130 CHECKs refuse the
-  same out-of-vocabulary values for a raw write; the limit CHECK uses
+  same values for a raw write; the limit CHECK uses
   `IS NOT DISTINCT FROM 'stale'`, because `= 'stale'` on a NULL reason is
-  NULL, which a CHECK accepts (`TestSlotRow_LimitSourceCheckRefusesOutOfVocabulary`).
+  NULL, which a CHECK accepts, and `stale_limit_required` refuses a `stale`
+  reason with a NULL limit (`TestSlotRow_LimitSourceCheckRefusesOutOfVocabulary`).
   The store does not judge cross-field ladder semantics (for example, the
   server never pairs `declaration` with an ignored declaration).
 - **Mixed limits.** A group may carry different `slot_limit`s across its

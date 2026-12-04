@@ -166,7 +166,7 @@ type LimitProvenance struct {
 	IgnoredDeclarationLimit int
 }
 
-// validate refuses a provenance the 0130 CHECKs would refuse, plus the
+// validate refuses a provenance the 0130 CHECKs would refuse, including the
 // read-only LimitSourceUnavailable and a stale entry without its limit.
 func (p LimitProvenance) validate() error {
 	switch p.Source {
