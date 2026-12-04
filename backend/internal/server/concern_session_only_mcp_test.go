@@ -73,6 +73,7 @@ var webOnlyClearVerbs = map[string]bool{
 }
 
 func TestConcernClearTools_TableCoversEveryVerb(t *testing.T) {
+	t.Parallel()
 	// The web-only set is pinned: growing it removes a verb from this
 	// MCP-refusal coverage, so it is a visible change here.
 	if len(webOnlyClearVerbs) != 2 || !webOnlyClearVerbs[clearVerbConfirmWaiveProposal] || !webOnlyClearVerbs[clearVerbRejectWaiveProposal] {

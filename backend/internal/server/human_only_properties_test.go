@@ -202,6 +202,7 @@ const signInCallbackSite = "internal/server/auth.go:handleForgeCallback"
 // route minting a session some other way) fails here naming it. See
 // COUNTERFACTUAL 1.
 func TestHumanOnlyProperty_SingleSignInCaller(t *testing.T) {
+	t.Parallel()
 	var sites []string
 	walkBackendNonTest(t, func(rel string, f *ast.File) {
 		eachFunc(f, func(fn string, body ast.Node) {
@@ -247,6 +248,7 @@ func isSessionCookieName(e ast.Expr) bool {
 // matching state and no bearer — does set one, so the observation channel is
 // live. See COUNTERFACTUAL 2.
 func TestHumanOnlyProperty_SessionMintedOnlyByCallback(t *testing.T) {
+	t.Parallel()
 	var minting, literals []string
 	walkBackendNonTest(t, func(rel string, f *ast.File) {
 		eachFunc(f, func(fn string, body ast.Node) {

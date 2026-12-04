@@ -173,6 +173,7 @@ func anonymous() Identity { return Identity{Subject: "anonymous"} }
 // TestRestartBlockers_UndispatchedChild — counterfactual: mutating the child
 // predicate to never match yields zero items.
 func TestRestartBlockers_UndispatchedChild(t *testing.T) {
+	t.Parallel()
 	for _, state := range []run.StageState{run.StageStatePending, run.StageStateAwaitingHostDispatch} {
 		t.Run(string(state), func(t *testing.T) {
 			f := newRBFixture()
@@ -198,6 +199,7 @@ func TestRestartBlockers_UndispatchedChild(t *testing.T) {
 // TestRestartBlockers_ChildDispatched_NotBlocker: a child whose implement
 // stage already left pending/awaiting_host_dispatch blocks nothing.
 func TestRestartBlockers_ChildDispatched_NotBlocker(t *testing.T) {
+	t.Parallel()
 	for _, state := range []run.StageState{run.StageStateDispatched, run.StageStateRunning, run.StageStateSucceeded} {
 		t.Run(string(state), func(t *testing.T) {
 			f := newRBFixture()
@@ -222,6 +224,7 @@ func TestRestartBlockers_ChildDispatched_NotBlocker(t *testing.T) {
 // IS reported. Counterfactuals: forcing the terminal test to false reports the
 // terminal arms; forcing it to true drops the live arms.
 func TestRestartBlockers_TerminalParentChild_NotBlocker(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		parent      run.State
 		wantItems   int
@@ -263,6 +266,7 @@ func TestRestartBlockers_TerminalParentChild_NotBlocker(t *testing.T) {
 // parents, plus one pending child under a SUCCEEDED parent. None can ever
 // dispatch, so the response is 200 with zero items.
 func TestRestartBlockers_IncidentShape_TerminalParents_NoItems(t *testing.T) {
+	t.Parallel()
 	f := newRBFixture()
 	cancelledA, cancelledB, succeeded := attnID(10), attnID(11), attnID(12)
 	f.seedParent(cancelledA, run.StateCancelled, attnT0)
@@ -301,6 +305,7 @@ func TestRestartBlockers_IncidentShape_TerminalParents_NoItems(t *testing.T) {
 // (resolveRunForAuthz) the mux would add. Counterfactual: bypassing the memo
 // makes getRunCalls 2.
 func TestRestartBlockers_ParentReadMemoized(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		parent    run.State
@@ -328,6 +333,7 @@ func TestRestartBlockers_ParentReadMemoized(t *testing.T) {
 // TestRestartBlockers_NonChildPendingImplement_NotBlocker — counterfactual:
 // deleting the DecomposedFrom check reports a non-child's pending implement.
 func TestRestartBlockers_NonChildPendingImplement_NotBlocker(t *testing.T) {
+	t.Parallel()
 	f := newRBFixture()
 	f.runs.seed(attnID(1), "acme/app", run.StateRunning, attnT0, "")
 	f.runs.addStage(attnID(1), attnID(3), run.StageTypeImplement, run.StageStatePending, attnT0)
@@ -341,6 +347,7 @@ func TestRestartBlockers_NonChildPendingImplement_NotBlocker(t *testing.T) {
 // process with fewer verdicts than configured reviewers is a blocker, for both
 // stages — the next boot would not re-dispatch it.
 func TestRestartBlockers_ReviewInFlight(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"plan", "implement"} {
 		t.Run(kind, func(t *testing.T) {
 			f := newRBFixture()
@@ -369,6 +376,7 @@ func TestRestartBlockers_ReviewInFlight(t *testing.T) {
 // asserted ELIGIBLE first (approval condition C3), so the eligible arm cannot
 // pass through another branch.
 func TestRestartBlockers_AdvisoryRound(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"plan", "implement"} {
 		t.Run(kind+"/eligible_not_blocker", func(t *testing.T) {
 			f := newRBFixture()
@@ -405,6 +413,7 @@ func TestRestartBlockers_AdvisoryRound(t *testing.T) {
 // failed / cancelled items; refusing every terminal state (IsTerminal)
 // reports the succeeded arm.
 func TestRestartBlockers_ImplementRoundOnTerminalStage(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		state     run.StageState
 		wantItems int
@@ -449,6 +458,7 @@ func TestRestartBlockers_ImplementRoundOnTerminalStage(t *testing.T) {
 // Counterfactual: a permissive authority or depth branch in
 // redispatchEligibility drops the item.
 func TestRestartBlockers_IneligibleWiredRoundIsBlocker(t *testing.T) {
+	t.Parallel()
 	cases := map[string]planreview.ReviewStartedPayload{
 		"gating":    {ConfiguredAgents: 2, Authority: planreview.AuthorityGating},
 		"depth_cap": rbAdvisoryStarted("plan", maxReviewRoundRedispatches),
@@ -515,6 +525,7 @@ func TestRestartBlockers_PendingRedispatchIsBlocker(t *testing.T) {
 // TestRestartBlockers_ReviewSettled_NotBlocker — counterfactual: mutating the
 // landed comparison reports a settled round.
 func TestRestartBlockers_ReviewSettled_NotBlocker(t *testing.T) {
+	t.Parallel()
 	f := newRBFixture()
 	f.runs.seed(attnID(1), "acme/app", run.StateRunning, attnT0, "")
 	f.seedReviewRound(t, attnID(1), "implement", 1, afterBoot, 2)
@@ -531,6 +542,7 @@ func TestRestartBlockers_ReviewSettled_NotBlocker(t *testing.T) {
 // (this process's boot sweep already re-dispatched or closed it; a restart
 // loses nothing more).
 func TestRestartBlockers_PriorProcessOrphan_NotBlocker(t *testing.T) {
+	t.Parallel()
 	f := newRBFixture()
 	f.runs.seed(attnID(1), "acme/app", run.StateRunning, attnT0, "")
 	f.seedReviewRound(t, attnID(1), "plan", 1, beforeBoot, 1)
@@ -543,6 +555,7 @@ func TestRestartBlockers_PriorProcessOrphan_NotBlocker(t *testing.T) {
 // TestRestartBlockers_ZeroConfigured_NotBlocker: a round with no configured
 // reviewer is never pending.
 func TestRestartBlockers_ZeroConfigured_NotBlocker(t *testing.T) {
+	t.Parallel()
 	f := newRBFixture()
 	f.runs.seed(attnID(1), "acme/app", run.StateRunning, attnT0, "")
 	f.seedReviewRound(t, attnID(1), "plan", 1, afterBoot, 0)
@@ -557,6 +570,7 @@ func TestRestartBlockers_ZeroConfigured_NotBlocker(t *testing.T) {
 // round reports the settled arm; a run-wide terminal count hides the
 // unsettled arm.
 func TestRestartBlockers_AttemptCorrelation(t *testing.T) {
+	t.Parallel()
 	t.Run("latest_settled_earlier_unsettled", func(t *testing.T) {
 		f := newRBFixture()
 		f.runs.seed(attnID(1), "acme/app", run.StateRunning, attnT0, "")
@@ -589,6 +603,7 @@ func TestRestartBlockers_AttemptCorrelation(t *testing.T) {
 // terminal rounds are scanned; see the ADR-140 suite below. Counterfactual: forcing
 // the discovery window open reads and scans this run.
 func TestRestartBlockers_TerminalRunPastWindow_NotScanned(t *testing.T) {
+	t.Parallel()
 	f := newRBFixture()
 	f.runs.seed(attnID(1), "acme/app", run.StateSucceeded, attnT0, "")
 	f.seedReviewRound(t, attnID(1), "implement", 1, afterBoot, 1)
@@ -603,6 +618,7 @@ func TestRestartBlockers_TerminalRunPastWindow_NotScanned(t *testing.T) {
 // silently dropped. Counterfactual: mutating each error branch to `continue`
 // drops the item.
 func TestRestartBlockers_CheckFailed(t *testing.T) {
+	t.Parallel()
 	t.Run("stage_read", func(t *testing.T) {
 		f := newRBFixture()
 		f.seedChild(attnID(1), attnID(2), attnID(3), run.StageStatePending, attnT0)
@@ -688,6 +704,7 @@ func TestRestartBlockers_CheckFailed(t *testing.T) {
 
 // TestRestartBlockers_Truncated: the scan cap bites observably.
 func TestRestartBlockers_Truncated(t *testing.T) {
+	t.Parallel()
 	f := newRBFixture()
 	for i := 0; i < restartBlockersRunScanLimit+1; i++ {
 		f.runs.seed(uuid.New(), "acme/app", run.StateRunning, attnT0.Add(time.Duration(i)*time.Second), "")
@@ -700,6 +717,7 @@ func TestRestartBlockers_Truncated(t *testing.T) {
 
 // TestRestartBlockers_Unconfigured: each required repository 503s by name.
 func TestRestartBlockers_Unconfigured(t *testing.T) {
+	t.Parallel()
 	f := newRBFixture()
 	cfg := f.config()
 	cfg.RunRepo = nil
@@ -721,6 +739,7 @@ func TestRestartBlockers_Unconfigured(t *testing.T) {
 // TestRestartBlockers_ListRunsError: a run-scan failure is a 500, not an
 // empty (clean-looking) list.
 func TestRestartBlockers_ListRunsError(t *testing.T) {
+	t.Parallel()
 	f := newRBFixture()
 	f.runs.listErr = errors.New("db down")
 	rec := getRestartBlockers(t, f.server(), anonymous())
@@ -733,6 +752,7 @@ func TestRestartBlockers_ListRunsError(t *testing.T) {
 // and the repo-visibility filter, exactly as GET /v0/runs; a filter fault
 // fails the whole request closed.
 func TestRestartBlockers_Narrowing(t *testing.T) {
+	t.Parallel()
 	memberServer := func(f *rbFixture, vis RepoVisibility) *Server {
 		cfg := f.config()
 		cfg.AccountRoles = fakeAccountRoles{role: "member"}
@@ -784,6 +804,7 @@ func TestRestartBlockers_Narrowing(t *testing.T) {
 // blocker naming stage merge; a cleared registry, or a terminal run, blocks
 // nothing. Counterfactual C1: deleting check (c)'s append drops the item.
 func TestRestartBlockers_MergeInFlight(t *testing.T) {
+	t.Parallel()
 	t.Run("marked", func(t *testing.T) {
 		f := newRBFixture()
 		f.runs.seed(attnID(1), "acme/app", run.StateRunning, attnT0, "")
@@ -827,6 +848,7 @@ func TestRestartBlockers_MergeInFlight(t *testing.T) {
 // applied the outcome (ruling R8c) the list is empty. Counterfactual C1:
 // deleting check (c) empties the mid-call list.
 func TestRestartBlockers_LiveQueueMergeListed_EndToEnd(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	a := w.seed("a", "h1", []byte(mcvUndelegatedSpecYAML))
 	w.mqeRebased(a, "pre-h1", "h1", "h1", false)
@@ -876,6 +898,7 @@ func restartBlockersGoldenPath(t *testing.T) string {
 // either side fails one of the two. Regenerate with
 // FISHHAWK_UPDATE_WIRE_GOLDEN=1.
 func TestRestartBlockers_EndToEnd_Golden(t *testing.T) {
+	t.Parallel()
 	f := newRBFixture()
 	// undispatched_child (the parent, attnID(2), is seeded LIVE below)
 	f.seedChild(attnID(1), attnID(2), attnID(3), run.StageStateAwaitingHostDispatch, attnT0)
@@ -922,6 +945,7 @@ func TestRestartBlockers_EndToEnd_Golden(t *testing.T) {
 // TestOpenAPI_RestartBlockersRouteDocumented: the route, its schemas and both
 // closed enums are in the OpenAPI source of truth.
 func TestOpenAPI_RestartBlockersRouteDocumented(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "docs", "api", "v0.openapi.yaml"))
 	if err != nil {
 		t.Fatalf("read openapi: %v", err)
@@ -1079,6 +1103,7 @@ func assertGenericUnavailable(t *testing.T, rec *httptest.ResponseRecorder, raw 
 }
 
 func TestRestartBlockers_TerminalRunRound_Ineligible_IsBlocker(t *testing.T) {
+	t.Parallel()
 	child, parent := attnID(50), attnID(51)
 	t.Run("running_parent_listed", func(t *testing.T) {
 		f := newRBTerminal()
@@ -1109,6 +1134,7 @@ func TestRestartBlockers_TerminalRunRound_Ineligible_IsBlocker(t *testing.T) {
 }
 
 func TestRestartBlockers_TerminalRunRound_Eligible_NotBlocker(t *testing.T) {
+	t.Parallel()
 	f := newRBTerminal()
 	runID := attnID(52)
 	f.runs.seed(runID, "acme/app", run.StateSucceeded, attnT0, "")
@@ -1123,6 +1149,7 @@ func TestRestartBlockers_TerminalRunRound_Eligible_NotBlocker(t *testing.T) {
 }
 
 func TestRestartBlockers_TerminalRunRound_PastBudget_NotBlocker(t *testing.T) {
+	t.Parallel()
 	runID := attnID(53)
 	seed := func(t *testing.T, reviewCap time.Duration, configured int, age time.Duration) restartBlockersResponse {
 		t.Helper()
@@ -1174,6 +1201,7 @@ func TestRestartBlockers_TerminalRunRound_PastBudget_NotBlocker(t *testing.T) {
 }
 
 func TestRestartBlockers_TerminalRun_MixedRoundBudgets(t *testing.T) {
+	t.Parallel()
 	runID := attnID(54)
 	started := func(kind string, configured int) planreview.ReviewStartedPayload {
 		p := rbAdvisoryStarted(kind, 0)
@@ -1292,6 +1320,7 @@ func (f *rbTerminal) seedRefusal(t *testing.T, runID uuid.UUID, arm rbRefusalArm
 }
 
 func TestRestartBlockers_TerminalRunRound_NoConsumer_NotBlocker(t *testing.T) {
+	t.Parallel()
 	runID, parent := attnID(57), attnID(58)
 	for _, state := range []struct {
 		name    string
@@ -1321,6 +1350,7 @@ func TestRestartBlockers_TerminalRunRound_NoConsumer_NotBlocker(t *testing.T) {
 }
 
 func TestRestartBlockers_TerminalRunRound_Failed_KeepsRefusal(t *testing.T) {
+	t.Parallel()
 	runID := attnID(59)
 	newFailed := func() *rbTerminal {
 		f := newRBTerminal()
@@ -1359,6 +1389,7 @@ func TestRestartBlockers_TerminalRunRound_Failed_KeepsRefusal(t *testing.T) {
 }
 
 func TestRestartBlockers_TerminalRunRound_ConsumerLive_KeepsRefusal(t *testing.T) {
+	t.Parallel()
 	runID, parent := attnID(60), attnID(61)
 	for _, state := range []struct {
 		name    string
@@ -1408,6 +1439,7 @@ func TestRestartBlockers_TerminalRunRound_PendingRedispatchIsBlocker(t *testing.
 }
 
 func TestRestartBlockers_TerminalRun_CandidateVisibility(t *testing.T) {
+	t.Parallel()
 	candidate, other, parent := attnID(63), attnID(64), attnID(65)
 	acctA, acctB := uuid.NewString(), uuid.NewString()
 	t.Run("repo_inaccessible", func(t *testing.T) {
@@ -1562,6 +1594,7 @@ func TestRestartBlockers_TerminalRun_CandidateVisibility(t *testing.T) {
 }
 
 func TestAccountWindowAdmits_Modes(t *testing.T) {
+	t.Parallel()
 	a, b := uuid.NewString(), uuid.NewString()
 	for _, tc := range []struct {
 		name          string
@@ -1585,6 +1618,7 @@ func TestAccountWindowAdmits_Modes(t *testing.T) {
 }
 
 func TestRestartBlockers_TerminalRun_ReadModes(t *testing.T) {
+	t.Parallel()
 	runID := attnID(66)
 	t.Run("list_all_error", func(t *testing.T) {
 		f := newRBTerminal()
@@ -1639,6 +1673,7 @@ func (r *rbFlipRepo) ListRuns(ctx context.Context, fil run.ListRunsFilter) ([]*r
 }
 
 func TestRestartBlockers_TerminalRun_Truncated(t *testing.T) {
+	t.Parallel()
 	runID := attnID(67)
 	seedRows := func(t *testing.T, f *rbTerminal, count int, age time.Duration) {
 		t.Helper()
@@ -1674,6 +1709,7 @@ func TestRestartBlockers_TerminalRun_Truncated(t *testing.T) {
 }
 
 func TestRestartBlockers_TerminalRun_ReadBound(t *testing.T) {
+	t.Parallel()
 	f := newRBTerminal()
 	both, one, expired := attnID(68), attnID(69), attnID(70)
 	settle := func(runID uuid.UUID, kind string, seq int64) {
@@ -1719,6 +1755,7 @@ func TestRestartBlockers_TerminalRun_ReadBound(t *testing.T) {
 // --- rehomed real-store visibility suites (§33): pgtest skip, real roles and accounts
 
 func TestDiscoverTerminalRunRounds_NullAccountCandidate_PG(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	pool := pgtest.NewPool(t)
 	runRepo := run.NewPostgresRepository(pool)
@@ -1755,6 +1792,7 @@ func TestDiscoverTerminalRunRounds_NullAccountCandidate_PG(t *testing.T) {
 }
 
 func TestAccountWindowMatchesListRuns_PG(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	pool := pgtest.NewPool(t)
 	runRepo := run.NewPostgresRepository(pool)
@@ -1791,6 +1829,7 @@ func TestAccountWindowMatchesListRuns_PG(t *testing.T) {
 }
 
 func TestDiscoverTerminalRunRounds_RLSProbeRole_PG(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	dbURL := pgtest.NewURL(t)
