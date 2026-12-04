@@ -1015,6 +1015,16 @@ func withholdDelegationShadow(entries []*audit.Entry, requestedCategory string) 
 // while it was live name operators and pull requests and outlive the revert.
 // A revert that drops them must re-add them by hand.
 //
+// `merge_queue_external_advance` entries (#5721, ADR-152 D4) are withheld
+// because each run-less global-chain row names a forge actor and a pull
+// request outside the bearer's run, and the global feed is the only read that
+// reaches them, where a run-bound bearer has a nil repository filter. This
+// entry is INTERIM under ADR-106 (it MUST migrate into the per-category
+// registry flag with escape_recorded, owned by E89 #4537) and is guarded by
+// TestMergeQueueExternalAdvanceAudit_WithheldFromRunBound. A rollback of #5721
+// KEEPS this entry and the audit/categories.go registration: rows written
+// while it was live name forge actors and outlive the revert.
+//
 // A watch seat identity (`watch/<repository>`, E116.2 / #5711) is withheld
 // the same set: the seat is repository-bound and these rows name other runs.
 // The three watch_* categories are withheld because they name the seat's
@@ -1033,6 +1043,7 @@ func withholdScopeOverlapFromRunBound(entries []*audit.Entry, subject string) []
 			e.Category == CategoryAcceptanceScenariosNotPushed ||
 			e.Category == CategoryMergeWindowOpened || e.Category == CategoryMergeWindowInEffect ||
 			e.Category == CategoryMergeWindowWaitOverdue || e.Category == CategoryMergeWindowClosed ||
+			e.Category == CategoryMergeQueueExternalAdvance ||
 			e.Category == "watch_action_refused" || e.Category == "watch_seat_attached" || e.Category == "watch_seat_retired" ||
 			e.Category == allstop.CategoryEngaged || e.Category == allstop.CategoryReleased) {
 			continue
