@@ -970,7 +970,9 @@ func (s *Server) runHasSupersededStage(ctx context.Context, runID uuid.UUID) boo
 // observation — a pr_merged, post_merge_observed or merge_observation_recorded
 // entry. It is the evidence the reconcile verb and the completion_blocked
 // recovery discrimination both key on, so the two can never disagree about
-// whether a reconcile applies.
+// whether a reconcile applies. The category set is audit.MergeEvidenceCategories,
+// the SAME list captainrequest's run_merged retirement predicate (ADR-159 D4)
+// reads, so a reconcile and a run_merged retirement agree on what a merge is.
 //
 // merge_observation_recorded (E64.32 / #3136) is the THIRD category, and adding
 // it is NOT a loosening of the #3083 gate. Evidence is still REQUIRED, it is
@@ -984,7 +986,7 @@ func (s *Server) runHasSupersededStage(ctx context.Context, runID uuid.UUID) boo
 // never recorded — now has a way onto the chain; what does not change is that
 // an unmerged run can never acquire one.
 func (s *Server) runPRObservablyMerged(ctx context.Context, runID uuid.UUID) (bool, error) {
-	for _, category := range []string{CategoryPRMerged, CategoryPostMergeObserved, CategoryMergeObservationRecorded} {
+	for _, category := range audit.MergeEvidenceCategories() {
 		entries, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, category)
 		if err != nil {
 			return false, err
