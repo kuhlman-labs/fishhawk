@@ -1,0 +1,13 @@
+id: scenario:issue-6036/run-bound-global-feed-withholds-runless-crew-rows
+statement: A run-bound token's read of the global audit feed returns no crew message row that has no run id, while an operator token's read of the same feed still returns it and the run-bound token still sees crew rows anchored on its own run.
+verify_hint: 'HTTP surface: send a repository-anchored crew message with an operator token (POST /v0/crew-messages), then GET /v0/audit?category=crew_message_sent with the run-bound token (no row with an empty run_id) and with the operator token (the row is present). Also decided by TestWatchClearanceGlobalFeed_RunBoundWithholdsRunlessCrew.'
+steps: 'Live: seed plan-gate-parked and mint a run-bound fhm_ token. POST /v0/crew-messages with a repository anchor (recipient watch) and with an issue_ref anchor, then with a run anchor on the token''s own run (recipient operator). GET /v0/audit?category=crew_message_sent and GET /v0/runs/{run}/audit?category=crew_message_sent with the run-bound token. No operator token can be minted on the preview, so the operator half used Posture B, as the verify_hint names the test: go test ./internal/server -run TestWatchClearanceGlobalFeed_RunBoundWithholdsRunlessCrew -count=1 -v in the sanctioned checkout.'
+assertions:
+    expected: 'run-bound read: no run-less crew row, own-run crew rows still visible; operator read: run-less row present'
+    observed_at_record: 'Run-bound sends with a run-less anchor are refused (403 cross_run_crew_message). The own-run send returned 201. The run-bound global feed returns exactly that own-run row and no row with an empty run_id. TestWatchClearanceGlobalFeed_RunBoundWithholdsRunlessCrew PASS: the run-bound read withholds the run-less row while the operator read still returns it.'
+origin:
+    issue: 6036
+    pr: 6068
+    run_id: ca52f2d9-7cc4-4864-98fd-082dc94778f3
+    head_sha: cdfab945fa161a41e143dfb34262a3a7afdd19fd
+    recorded_at: 2026-12-04T16:38:35Z
