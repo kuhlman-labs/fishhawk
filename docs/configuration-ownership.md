@@ -23,7 +23,12 @@ requires this table. It starts from ADR-161 Appendix A.
 - **Reader convention.** The Reader column cites the read site (the
   `getenv`, `LookupEnv` or `envOr*` call, or the prefix scan for a family),
   and that line names either the variable literal or a Go constant (or a
-  one-line helper returning it) bound to that literal.
+  one-line helper returning it) bound to that literal. Where a loop reads
+  each entry of a list of constants, no line is both the call and the name,
+  so the cell cites the list line naming the constant; the call is in the
+  loop below it. A name with several reads cites the read that consumes the
+  value, not a presence probe or unset warning; a name that several binaries
+  consume lists one such read per binary.
 - **Reader suffixes.** `(writes)` marks a name Go only writes into a child
   environment or CI variable set. `(mention)` marks a name Go only names in a
   deny-list or message; its reader is outside the sweep.
@@ -54,8 +59,8 @@ A fishhawkd flag and its `FISHHAWKD_*` twin are one row.
 | Runner supply | 25 | 24 | `FISHHAWK_FORGE_WRITES` added: the runner honours `deny` from its own environment, a restriction under D1 test 2. |
 | Server configuration | 144 | 143 | Appendix A's per-name list is not committed, so the one-name difference cannot be attributed. |
 | Client configuration | 4 | 4 | none |
-| Secret | 3 | 1 | `FISHHAWK_RUNNER_ATTEST_TOKEN` and `FISHHAWK_GITHUB_TOKEN` are credentials (D1 "Secret values"). |
-| Plumbing, test hooks, development toggles | 36 | 45 | Three names moved to supply and secret above. The rest cannot be attributed without Appendix A's per-name list. |
+| Secret | 4 | 1 | `FISHHAWK_RUNNER_ATTEST_TOKEN`, `FISHHAWK_GITHUB_TOKEN` and `FISHHAWKD_ANTHROPIC_AUTH_TOKEN` are credentials (D1 "Secret values"), including a name Go handles only to keep its value out of an output. |
+| Plumbing, test hooks, development toggles | 35 | 45 | Four names moved to supply and secret above. The rest cannot be attributed without Appendix A's per-name list. |
 | Excluded fragments | 24 | 23 | The pattern matches 267 strings at `e1754a9c6`, against 268. |
 
 The three prefix-family rows each cover a prefix and its named members: 240 rows,
@@ -131,14 +136,15 @@ deployment serves more than one account.
 | `FISHHAWK_MCP_ALLOWED_ROOTS` | `backend/cmd/fishhawk-mcp/host_dispatch.go:149` | Runner supply | checkout roots the local MCP process accepts |
 | `FISHHAWK_MCP_SHIM_STATE_DIR` | `backend/cmd/fishhawk-mcp-shim/state.go:99` | Runner supply | MCP shim state directory |
 | `FISHHAWK_ORPHAN_SWEEP` | `runner/cmd/fishhawk-runner/orphansweep.go:87` | Runner supply | operator switch: orphan sweep on or off |
-| `FISHHAWK_RUNNER_BIN` | `backend/internal/mcpserver/run_stage.go:1324` | Runner supply | runner binary the MCP process spawns |
+| `FISHHAWK_RUNNER_BIN` | `backend/internal/mcpserver/run_stage.go:1324`, `cli/cmd/fishhawk/runner.go:142` | Runner supply | runner binary the MCP process and the `fishhawk` CLI spawn |
 | `FISHHAWK_STAGE_PORT_POOL` | `runner/cmd/fishhawk-runner/acceptancestageenv.go:78` | Runner supply | port pool for per-stage acceptance environments |
 
 ## Server configuration
 
-Rows marked `seed (D5)` are the single-account seeds Appendix A names. The ops
-monitor's host probes observe a colocated runner host and apply only when the
-resolved deployment is `local`.
+Rows marked `seed (D5)` are the single-account seeds Appendix A names. Its
+`FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS` seed has no Go reader at
+`e1754a9c6`, so it has no row. The ops monitor's host probes observe a
+colocated runner host and apply only when the resolved deployment is `local`.
 
 | Name | Reader | Owner | Controls |
 |---|---|---|---|
@@ -291,18 +297,19 @@ resolved deployment is `local`.
 
 | Name | Reader | Owner | Controls |
 |---|---|---|---|
-| `FISHHAWK_API_TOKEN` | `backend/cmd/fishhawk-mcp/main.go:361` | Client configuration | bearer credential a client presents |
-| `FISHHAWK_BACKEND_URL` | `backend/cmd/fishhawk-distill-corpus/main.go:115` | Client configuration | backend a client talks to |
-| `FISHHAWK_TOKEN` | `backend/cmd/fishhawk-distill-corpus/main.go:116` | Client configuration | bearer credential for `fishhawk-distill-corpus` |
+| `FISHHAWK_API_TOKEN` | `backend/cmd/fishhawk-mcp/main.go:361`, `runner/cmd/fishhawk-runner/specialistjob.go:203` | Client configuration | bearer credential `fishhawk-mcp` presents, and a runner specialist job's fallback bearer |
+| `FISHHAWK_BACKEND_URL` | `backend/cmd/fishhawk-distill-corpus/main.go:115`, `backend/cmd/fishhawk-mcp/main.go:360`, `cli/cmd/fishhawk/run.go:65` | Client configuration | backend a client talks to |
+| `FISHHAWK_TOKEN` | `backend/cmd/fishhawk-distill-corpus/main.go:116`, `cli/cmd/fishhawk/run.go:68` | Client configuration | bearer credential for `fishhawk-distill-corpus` and the `fishhawk` CLI |
 | `FISHHAWK_OAUTH_CLIENT_ID` | `cli/cmd/fishhawk/token.go:175` | Client configuration | OAuth client id for `fishhawk token login` |
 
 ## Secret
 
 | Name | Reader | Owner | Controls |
 |---|---|---|---|
-| `FISHHAWK_GITLAB_TOKEN` | `backend/internal/mcpserver/onboard.go:743` | Secret | host-wide GitLab push credential of the runner |
-| `FISHHAWK_RUNNER_ATTEST_TOKEN` | `backend/internal/mcpserver/specialist_job.go:246` | Secret | runner credential holding `attest:specialist-jobs` |
+| `FISHHAWK_GITLAB_TOKEN` | `runner/cmd/fishhawk-runner/main.go:10476` | Secret | host-wide GitLab push credential of the runner |
+| `FISHHAWK_RUNNER_ATTEST_TOKEN` | `runner/cmd/fishhawk-runner/specialistjob.go:201` | Secret | runner credential holding `attest:specialist-jobs` |
 | `FISHHAWK_GITHUB_TOKEN` | `cli/cmd/fishhawk/doctor_verify.go:483` (mention) | Secret | GitHub credential name kept out of child environments (deny-lists only) |
+| `FISHHAWKD_ANTHROPIC_AUTH_TOKEN` | `backend/internal/agenteval/planreviewdiag.go:300` | Secret | Anthropic OAuth bearer of the live agenteval harnesses; non-test Go reads it only to redact its value |
 
 ## Plumbing, test hooks and development toggles
 
@@ -340,7 +347,6 @@ resolved deployment is `local`.
 | `FISHHAWK_AGENTEVAL_PLANREVIEW_PIN_REASON` | `backend/internal/agenteval/planreviewevidence.go:888` (mention) | Test hook | agenteval harness input |
 | `FISHHAWK_AGENTEVAL_PLANREVIEW_RECORD` | `backend/internal/agenteval/planreviewevidence.go:1009` (mention) | Test hook | agenteval harness input |
 | `FISHHAWK_AGENTEVAL_PLANREVIEW_TRIALS` | `backend/internal/agenteval/planreviewdiag.go:185` | Test hook | agenteval harness input |
-| `FISHHAWKD_ANTHROPIC_AUTH_TOKEN` | `backend/internal/agenteval/planreviewdiag.go:300` | Test hook | agenteval harness: read only to redact its value |
 | `FISHHAWKD_DEV_FIXTURES` | `backend/cmd/fishhawkd/serve.go:1949` | Development toggle | loopback-only seeded-fixture routes (flag `--dev-fixtures`) |
 | `FISHHAWKD_DEV_STUB_FORGE` | `backend/cmd/fishhawkd/serve.go:1958` | Development toggle | in-process stub forge (flag `--dev-stub-forge`) |
 | `FISHHAWKD_DEV_TRACE_STORE` | `backend/cmd/fishhawkd/serve.go:1966` | Development toggle | in-memory trace store (flag `--dev-trace-store`) |
