@@ -732,7 +732,7 @@ func TestStartClaimedCampaignItemRun_ClientDisconnectMidMint_StartCompletes(t *t
 // the expired start context. The cleanup must still release, cancel and
 // record on its own context.
 func TestStartClaimedCampaignItemRun_MintOutlivesBudget_CleanupRunsOnItsOwnContext(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): needs every pre-mint step to finish inside a 2s itemStartBudgets.Start wall-clock budget.
 	for _, tc := range []struct {
 		name       string
 		cancelErr  error
@@ -776,7 +776,7 @@ func TestStartClaimedCampaignItemRun_MintOutlivesBudget_CleanupRunsOnItsOwnConte
 // from the clock read AFTER the lock is granted, so it still covers the start
 // and cleanup budgets and the start proceeds.
 func TestStartClaimedCampaignItemRun_LockWaitConsumesMostOfTTL_StampsAfterLockAndStarts(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): waitForItemStartLockWaiter polls the item lock against a 15s time.Now() deadline.
 	f := newItemStartServerPG(t, newHookedSpecGitHub(t, gatedSpecYAML))
 	ctx := context.Background()
 	tx, err := f.pool.Begin(ctx)
