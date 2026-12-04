@@ -464,6 +464,24 @@ type promptResponse struct {
 	// convention as AcceptanceProvisioner above. A tag drift silently drops
 	// the opt-in and the runner provisions at the declared fixed port.
 	AcceptanceStageEnvironment bool `json:"acceptance_stage_environment,omitempty"`
+	// AcceptanceProvision is ADR-160's spec-declared acceptance provisioner
+	// (D3 / D7, #5989): the acceptance stage's target.provision argv, teardown
+	// argv and budgets plus the run record's repository. Served ONLY on an
+	// acceptance stage whose spec declares target.provision AND whose
+	// repository is entitled (Config.AcceptanceSpecProvisionerRepos); the
+	// signed /prompt serves it only to a runner advertising
+	// capabilitySpecProvisioner and otherwise refuses 409 before a prompt is
+	// built (refuseAcceptanceProvision), so a target.provision stage is never
+	// served as undeclared. Absent on every other stage. Resolved by
+	// acceptanceProvisionForResponse (acceptance_provision.go).
+	//
+	// CROSS-MODULE WIRE CONTRACT: the json tag (`acceptance_provision`) and
+	// the acceptanceProvision leaf tags MUST stay byte-identical to the
+	// runner's upload.FetchedPrompt.AcceptanceProvision decoder and its
+	// upload.AcceptanceProvision type (runner/internal/upload/upload.go);
+	// wirecontract pair acceptance_provision and the golden
+	// testdata/wire/acceptance_provision_prompt.json pin both sides.
+	AcceptanceProvision *acceptanceProvision `json:"acceptance_provision,omitempty"`
 	// AcceptanceCriteriaIDs is the approved plan's
 	// verification.acceptance_criteria id list (the E31.1 join keys) plus every
 	// operator-added id (#3181, the effective seam's AllIDs superset), served
@@ -697,6 +715,25 @@ type promptResponse struct {
 	// present on BOTH the enforced scope_files and this agent-facing narrowing.
 	// omitempty, so every non-decomposed response is byte-identical to today.
 	ScopeConstraint *promptScopeConstraint `json:"scope_constraint,omitempty"`
+}
+
+// acceptanceProvision is the prompt response's acceptance_provision block
+// (ADR-160 D3 / D7, #5989): the spec-declared provisioner argv, the optional
+// teardown argv, the optional budgets and the run record's repository. The
+// budgets are pointers so an undeclared budget stays absent on the wire, which
+// the runner reads as its own defaults (300 s / 60 s).
+//
+// CROSS-MODULE WIRE CONTRACT: the json tags MUST stay byte-identical to the
+// runner's upload.AcceptanceProvision decoder
+// (runner/internal/upload/upload.go), pinned by the ModeExact wirecontract
+// pair acceptance_provision and the shared golden
+// testdata/wire/acceptance_provision_prompt.json.
+type acceptanceProvision struct {
+	Argv             []string `json:"argv"`
+	TeardownArgv     []string `json:"teardown_argv,omitempty"`
+	TimeoutSecs      *int     `json:"timeout_secs,omitempty"`
+	ReadyTimeoutSecs *int     `json:"ready_timeout_secs,omitempty"`
+	Repo             string   `json:"repo"`
 }
 
 // promptScopeConstraint is the serialized view of prompt.ScopeConstraint for a
@@ -1788,6 +1825,17 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Spec-declared acceptance provisioner (ADR-160 D7 then D3, #5989),
+	// resolved HERE for the same reason as the stage-environment arm above:
+	// before the liveness flip, the issue fetch and every prompt-construction
+	// row. A target.provision stage fetched by a runner without the
+	// spec-provisioner capability, or for an unentitled repository, fails
+	// category C and is answered 409 with no prompt, so it is never served
+	// as undeclared.
+	if s.refuseAcceptanceProvision(w, r, runRow, stage) {
+		return
+	}
+
 	// Liveness flip (#1924): a valid signature proves a runner holding
 	// THIS run's signing key is fetching THIS stage's prompt, and that
 	// fetch lands within seconds of spawn — so it is the earliest
@@ -2457,6 +2505,7 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 	if stage.Type == run.StageTypeAcceptance {
 		resp.EgressTargetHosts = s.resolveAcceptanceEgressTargetHosts(r.Context(), runRow)
 		resp.AcceptanceProvisioner = acceptanceProvisionerFromSpec(runRow)
+		resp.AcceptanceProvision = s.acceptanceProvisionForResponse(runRow)
 		resp.AcceptanceStageEnvironment = acceptanceStageEnvironmentFromSpec(runRow)
 		resp.AcceptanceCriteriaIDs = acceptanceCriteriaIDsFromPlan(trigger.ApprovedPlan)
 		resp.AcceptanceExpectedHeadSHA = s.resolveAcceptanceExpectedHeadSHA(r.Context(), runRow.ID, stage.ID)
@@ -3273,6 +3322,7 @@ func (s *Server) handleGetStagePromptRender(w http.ResponseWriter, r *http.Reque
 	if stage.Type == run.StageTypeAcceptance {
 		resp.EgressTargetHosts = s.resolveAcceptanceEgressTargetHosts(r.Context(), runRow)
 		resp.AcceptanceProvisioner = acceptanceProvisionerFromSpec(runRow)
+		resp.AcceptanceProvision = s.acceptanceProvisionForResponse(runRow)
 		resp.AcceptanceStageEnvironment = acceptanceStageEnvironmentFromSpec(runRow)
 		resp.AcceptanceCriteriaIDs = acceptanceCriteriaIDsFromPlan(trigger.ApprovedPlan)
 		resp.AcceptanceExpectedHeadSHA = s.resolveAcceptanceExpectedHeadSHA(r.Context(), runRow.ID, stage.ID)

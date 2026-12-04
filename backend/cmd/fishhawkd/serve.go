@@ -2156,6 +2156,9 @@ func runServe(args []string, logSink io.Writer) int {
 	schedulerRepos := fs.String("scheduler-repos",
 		envOr("FISHHAWKD_SCHEDULER_REPOS", ""),
 		"comma-separated owner/name repositories whose .fishhawk/workflows.yaml the scheduler reads at the default branch each tick. Required for --enable-scheduler to start the ticker. A malformed entry fails startup.")
+	acceptanceSpecProvisionerRepos := fs.String("acceptance-spec-provisioner-repos",
+		envOr("FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS", ""),
+		"comma-separated owner/name repositories entitled to run a spec-declared acceptance provisioner (target.provision, ADR-160 D3 / #5989); env FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS. An entry matches the run record's repository case-folded; there is no wildcard, and unset or empty entitles no repository, so the signed /prompt refuses every target.provision acceptance stage 409 acceptance_provisioner_not_enabled. A malformed entry fails startup.")
 	schedulerRunnerKind := fs.String("scheduler-runner-kind",
 		envOr("FISHHAWKD_SCHEDULER_RUNNER_KIND", runpkg.RunnerKindGitHubActions),
 		"runner_kind every scheduled run is created with (a POST /v0/runs runner_kind; default github_actions). With local, a started run parks at awaiting_host_dispatch until a host dispatches it — the scheduler does not auto-dispatch. An unknown value fails startup.")
@@ -2488,6 +2491,11 @@ func runServe(args []string, logSink io.Writer) int {
 		logger.Error("invalid --scheduler-repos", slog.String("error", err.Error()))
 		return exitFailure
 	}
+	specProvisionerRepos, specProvisionerErr := parseSchedulerRepos(*acceptanceSpecProvisionerRepos)
+	if specProvisionerErr != nil {
+		logger.Error("invalid --acceptance-spec-provisioner-repos", slog.String("error", specProvisionerErr.Error()))
+		return exitFailure
+	}
 	// Ops monitor flags (E85.1 / #4142), validated only when the monitor is
 	// enabled and before anything dials a database: a misconfigured monitor
 	// the operator turned on fails startup loudly rather than silently
@@ -2715,6 +2723,7 @@ func runServe(args []string, logSink io.Writer) int {
 	cfg.MergeQueueGateWait = gateWait
 	cfg.MergeWindowWaitBound = windowWaitBound
 	cfg.MergeWindowOpenBound = windowOpenBound
+	cfg.AcceptanceSpecProvisionerRepos = specProvisionerRepos
 
 	// Wire the MCP tool registry into the /mcp route (ADR-076 / #2390). The
 	// route takes a FACTORY rather than importing mcpserver itself: an import
@@ -4952,9 +4961,12 @@ func validateAutoStartRunnerKind(kind string) error {
 	return fmt.Errorf("%q is not an auto-start runner kind; want one of %s", kind, strings.Join(autoStartRunnerKinds, ", "))
 }
 
-// parseSchedulerRepos splits --scheduler-repos on commas, trims each entry,
-// drops empties and duplicates (first occurrence wins, so the scan order is
-// the operator's), and refuses any entry that is not exactly owner/name.
+// parseSchedulerRepos splits a comma-separated owner/name repository list on
+// commas, trims each entry, drops empties and duplicates (first occurrence
+// wins, so the scan order is the operator's), and refuses any entry that is
+// not exactly owner/name. It is shared by both repo-list flags:
+// --scheduler-repos and --acceptance-spec-provisioner-repos (ADR-160 D3 /
+// #5989).
 func parseSchedulerRepos(raw string) ([]string, error) {
 	var out []string
 	seen := map[string]bool{}

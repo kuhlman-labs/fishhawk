@@ -113,6 +113,7 @@ func SeedManifest() Manifest {
 				AllowedEmitterOnly: []Allowance{
 					{JSONName: "gate", Reason: "the MCP stage DTO does not consume gate rendering"},
 					{JSONName: "resolved_model", Reason: "the MCP stage DTO does not consume model rendering"},
+					{JSONName: "acceptance_provision_entitlement", Reason: "consumed by the MCP dispatch preflight (#5991), which adds the Stage DTO field; this slice (#5989) does not touch backend/internal/mcpserver"},
 				},
 			},
 			// ---- ModeExact leaf pairs (round-trip both ways) ----
@@ -240,6 +241,16 @@ func SeedManifest() Manifest {
 				Name: "held_commit_review_obligation", Anchor: "ADR-140/#5047",
 				Emitter:  Endpoint{File: reviewRecoveryGo, Type: "reviewObligation"},
 				Consumer: Endpoint{File: uploadFile, Type: "ReviewObligation"},
+				Mode:     ModeExact,
+			},
+			{
+				// ADR-160's spec-declared acceptance provisioner block (D3 / D7,
+				// #5989), served on promptResponse.acceptance_provision. The bytes
+				// are ALSO pinned by the shared golden
+				// testdata/wire/acceptance_provision_prompt.json.
+				Name: "acceptance_provision", Anchor: "ADR-160/#5989",
+				Emitter:  Endpoint{File: promptFile, Type: "acceptanceProvision"},
+				Consumer: Endpoint{File: uploadFile, Type: "AcceptanceProvision"},
 				Mode:     ModeExact,
 			},
 			// ---- ModeSubset: prompt response -> fetched prompt ----

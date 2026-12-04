@@ -47,6 +47,15 @@ the manifest is kept in lockstep, so a field either side adds alone fails;
 `testdata/wire/bundle_manifest_verify_pin.json` pins `verify_pin_head_sha`).
 Both files are in `CoveredFiles`.
 
+ADR-160's spec-declared acceptance provisioner (#5989) adds the ModeExact pair
+`acceptance_provision` (`acceptanceProvision` in `server/prompt.go` →
+`upload.AcceptanceProvision`, decode-only on the runner until #5990), also
+pinned by the shared golden `testdata/wire/acceptance_provision_prompt.json`
+(the backend test renders it from the real signed `/prompt`; the runner test
+decodes it into `FetchedPrompt`). The `stage_read_api` pair carries an
+`acceptance_provision_entitlement` emitter-only allowance until the MCP
+dispatch preflight (#5991) adds the field to its `Stage` DTO.
+
 A consumer name the emitter never emits is ALWAYS a violation in both modes —
 that is the #2558 failure shape (a backend rename leaving the runner decoding a
 key nobody sends).
