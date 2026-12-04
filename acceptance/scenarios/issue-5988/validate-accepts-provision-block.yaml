@@ -1,0 +1,14 @@
+id: scenario:issue-5988/validate-accepts-provision-block
+statement: '`fishhawk validate` exits 0 for a workflow-v2 document whose acceptance stage declares `target.provision` with argv, teardown_argv, timeout_secs and ready_timeout_secs, with no `provisioner` key and exactly one egress target host.'
+verify_hint: Run the candidate's `fishhawk validate <file>` CLI on such a document. Observe exit code 0 and no error on stderr.
+steps: 'Built the CLI from the sanctioned checkout ec4e45231 (cd cli && go build -o /tmp/fhacc5988/bin/fishhawk ./cmd/fishhawk). Wrote ok_full.yaml: version "2", workflow wf, an implement stage (executor agent claude-code) and an acceptance stage (executor agent claude-code, egress target_hosts [localhost:8090], target.provision {argv: [scripts/dev, preview], teardown_argv: [scripts/dev, preview-down], timeout_secs: 900, ready_timeout_secs: 120}, no provisioner key, produces artifact acceptance). Ran fishhawk validate ok_full.yaml, with stdout and stderr captured separately. Cross-check: minted an fhm_ token from the plan-gate-parked seed and POSTed /mcp tools/call fishhawk_validate {workflow_spec: <doc>} (headers Mcp-Method tools/call, Mcp-Name fishhawk_validate).'
+assertions:
+    expected: exit 0 and no error on stderr
+    observed_at_record: 'CLI exit 0, ''ok_full.yaml: OK'' on stdout and 0 bytes on stderr. Backend fishhawk_validate on the running target (serverInfo dev+ec4e45231) returns diagnostics []. A minimal {argv: [x]} doc also exits 0.'
+    repro_handle: /tmp/fhacc5988/bin/fishhawk validate /tmp/fhacc5988/fx/ok_full.yaml
+origin:
+    issue: 5988
+    pr: 6039
+    run_id: da932f9d-6c40-46b6-b3b3-08d7ed2aad0c
+    head_sha: ec4e45231dfbd1578484119517f5cb56dc7e2eb1
+    recorded_at: 2026-12-04T00:21:14Z

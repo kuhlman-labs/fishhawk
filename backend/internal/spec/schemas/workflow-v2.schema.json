@@ -387,10 +387,19 @@
     "stage_target": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "provisioner"
+      "oneOf": [
+        {
+          "required": [
+            "provisioner"
+          ]
+        },
+        {
+          "required": [
+            "provision"
+          ]
+        }
       ],
-      "description": "The acceptance target declaration (ADR-086 decision 4 / #3796). Valid ONLY on an acceptance stage: `fishhawk validate` and fishhawkd reject it on any other stage type with an error naming the stage's `target` key, and reject a workflow whose acceptance stages declare different targets. `provisioner` NAMES an operator-registered provisioner, resolved on the runner host from FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD / _TEARDOWN_CMD / _TIMEOUT_SECS / _READY_TIMEOUT_SECS (NAME uppercased); the reserved literal `none` declares an externally managed target (no provisioning; the target-identity gate still runs). Command text is never declared here and never repo-committed (#1953). A declaration takes precedence over the runner host's legacy FISHHAWK_ACCEPTANCE_PREVIEW_CMD; an absent `target` keeps that legacy behaviour. Under `extends` a deriving stage's `target` is taken WHOLE, never blended with the base stage's. Optional `stage_environment: true` opts the stage into ADR-115's per-stage environment (#4019): the runner allocates the stage its own port block and namespace, and the NAMED provisioner's provision and teardown commands and the acceptance agent consume FISHHAWK_STAGE_PORT_BASE / FISHHAWK_STAGE_NAMESPACE / FISHHAWK_STAGE_ID. See docs/spec/workflow-v2.md § 'Acceptance target (target)'.",
+      "description": "The acceptance target declaration (ADR-086 decision 4 / #3796; ADR-160 D1). Valid ONLY on an acceptance stage: `fishhawk validate` and fishhawkd reject it on any other stage type with an error naming the stage's `target` key, and reject a workflow whose acceptance stages declare different targets. The block declares EXACTLY ONE of `provisioner` and `provision`; neither, or both, is refused. `provisioner` NAMES an operator-registered provisioner, resolved on the runner host from FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD / _TEARDOWN_CMD / _TIMEOUT_SECS / _READY_TIMEOUT_SECS (NAME uppercased); the reserved literal `none` declares an externally managed target (no provisioning; the target-identity gate still runs). `provision` is the spec-declared alternative: the provision and teardown argv themselves, which the runner executes only as served from the run's pinned spec, as trusted host code in the credential-stripped gate environment (ADR-160 D1/D2). A declaration takes precedence over the runner host's legacy FISHHAWK_ACCEPTANCE_PREVIEW_CMD; an absent `target` keeps that legacy behaviour. Under `extends` a deriving stage's `target` is taken WHOLE, never blended with the base stage's. Optional `stage_environment: true` opts the stage into ADR-115's per-stage environment (#4019): the runner allocates the stage its own port block and namespace, and the declared provisioner's provision and teardown commands and the acceptance agent consume FISHHAWK_STAGE_PORT_BASE / FISHHAWK_STAGE_NAMESPACE / FISHHAWK_STAGE_ID. See docs/spec/workflow-v2.md § 'Acceptance target (target)'.",
       "properties": {
         "provisioner": {
           "type": "string",
@@ -398,11 +407,56 @@
           "not": {
             "pattern": "_(teardown|ready)$"
           },
-          "description": "The provisioner NAME (lowercase letter first, then lowercase letters, digits and underscores; at most 32 characters), or the reserved `none` for an externally managed target. A name ending in `_teardown` or `_ready` is rejected: its registry variables would alias another name's (`x_teardown`'s _CMD is `x`'s _TEARDOWN_CMD; `x_ready`'s _TIMEOUT_SECS is `x`'s _READY_TIMEOUT_SECS)."
+          "description": "The provisioner NAME (lowercase letter first, then lowercase letters, digits and underscores; at most 32 characters), or the reserved `none` for an externally managed target. A name ending in `_teardown` or `_ready` is rejected: its registry variables would alias another name's (`x_teardown`'s _CMD is `x`'s _TEARDOWN_CMD; `x_ready`'s _TIMEOUT_SECS is `x`'s _READY_TIMEOUT_SECS). Mutually exclusive with `provision`."
+        },
+        "provision": {
+          "$ref": "#/$defs/stage_target_provision"
         },
         "stage_environment": {
           "type": "boolean",
-          "description": "Opt the acceptance stage into ADR-115's per-stage environment (#4019). `true` declares that the NAMED provisioner's provision and teardown commands and the acceptance agent consume FISHHAWK_STAGE_PORT_BASE (the first port of a runner-allocated 10-port block), FISHHAWK_STAGE_NAMESPACE (a per-stage token for isolating databases, schemas, containers and caches) and FISHHAWK_STAGE_ID; the runner rebinds the declared target host to `<host>:<port_base>`. The validators (not this schema) additionally require a named provisioner (not `none`) and exactly one egress target host `localhost:<port>` or `127.0.0.1:<port>`, and refuse a declared `{group: preview-target, scope: host}` concurrency entry, because an opted-in target is per-stage. `false` or absent keeps the fixed declared target and its ADR-094 A8 admission default: a stage whose served egress list is absent, empty or holds a host-local entry also holds `host:<host>:preview-target`. `true` exempts the stage from that default (its own lease isolates it), and no repository group replaces it (ADR-115 A3). Needs a runner that advertises the `stage-environment` capability."
+          "description": "Opt the acceptance stage into ADR-115's per-stage environment (#4019). `true` declares that the declared provisioner's provision and teardown commands (a named provisioner's or `provision`'s argv) and the acceptance agent consume FISHHAWK_STAGE_PORT_BASE (the first port of a runner-allocated 10-port block), FISHHAWK_STAGE_NAMESPACE (a per-stage token for isolating databases, schemas, containers and caches) and FISHHAWK_STAGE_ID; the runner rebinds the declared target host to `<host>:<port_base>`. The validators (not this schema) additionally require a named provisioner or a `provision` block (not `none`) and exactly one egress target host `localhost:<port>` or `127.0.0.1:<port>`, and refuse a declared `{group: preview-target, scope: host}` concurrency entry, because an opted-in target is per-stage. `false` or absent keeps the fixed declared target and its ADR-094 A8 admission default: a stage whose served egress list is absent, empty or holds a host-local entry also holds `host:<host>:preview-target`. `true` exempts the stage from that default (its own lease isolates it), and no repository group replaces it (ADR-115 A3). Needs a runner that advertises the `stage-environment` capability."
+        }
+      }
+    },
+    "stage_target_provision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "argv"
+      ],
+      "description": "A spec-declared acceptance provisioner (ADR-160 D1), the alternative to a registered `provisioner` NAME. The runner executes `argv` (and `teardown_argv`) DIRECTLY as an argument vector: no `sh -c`, no templating (a repository that wants a shell writes [\"sh\", \"-c\", \"…\"] itself). Inputs reach the commands through the environment only: FISHHAWK_PREVIEW_SHA, FISHHAWK_PREVIEW_TARGET_HOST, and the FISHHAWK_STAGE_* variables of a stage opted into `stage_environment`. Both validators (not this schema) also cap the TOTAL of argv plus teardown_argv at 4096 bytes (the sum of every element's UTF-8 byte length), and require a stage declaring `provision` to resolve exactly one egress target host, refused at the stage's `target/provision`. The runner executes only argv served from the run's pinned spec, as trusted host code with the credential-stripped gate environment and no filesystem or network isolation (ADR-160 D2).",
+      "properties": {
+        "argv": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "description": "REQUIRED. The provision command's argument vector: argv[0] is the program (a relative path containing a slash resolves against the dispatch checkout, an absolute path stays absolute, a bare name resolves through the runner's PATH), exec'd directly with no shell and no templating. Non-empty, and every element a non-empty string."
+        },
+        "teardown_argv": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "description": "Optional. The teardown command's argument vector, under the same rules as `argv`; it runs detached from cancellation, bounded by `timeout_secs`. Absent declares no teardown; an empty list is refused."
+        },
+        "timeout_secs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400,
+          "description": "Optional. The provision budget in whole seconds (1-86400), also bounding teardown. Absent keeps the runner's legacy default of 300 s."
+        },
+        "ready_timeout_secs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400,
+          "description": "Optional. The readiness budget in whole seconds (1-86400): how long the runner waits for the declared target host to answer after provisioning. Absent keeps the runner's legacy default of 60 s."
         }
       }
     },

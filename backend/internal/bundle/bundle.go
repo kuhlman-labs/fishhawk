@@ -223,10 +223,11 @@ var (
 	// gate_evidence event — the ordinary case for older bundles (runners
 	// predating the emitter) and for stages where no gate ran (the runner
 	// composes nil when there is no verify_run/verify_summary/policy_event
-	// to digest). Returned by ExtractGateEvidence so the caller can fail
-	// open: an absent evidence event must never block or alter the
-	// implement-review dispatch, only omit the prompt's Gate evidence
-	// section. Mirrors ErrNoHeadSHA.
+	// to digest and no runner-owned record: gate isolation, counterfactual
+	// observations or demand sources). Returned by ExtractGateEvidence so
+	// the caller can fail open: an absent evidence event must never block
+	// or alter the implement-review dispatch, only omit the prompt's Gate
+	// evidence section. Mirrors ErrNoHeadSHA.
 	ErrNoGateEvidence = errors.New("bundle: no gate_evidence event found")
 )
 
@@ -456,6 +457,35 @@ type GateEvidence struct {
 	// token, and a consumer rendering it re-validates. The json tag MUST stay
 	// identical to the runner's composer.
 	FixupCommitClaims *FixupCommitClaimsEvidence `json:"fixup_commit_claims_unbacked,omitempty"`
+	// DemandSources records where each migrated repository demand field the
+	// stage resolved came from (ADR-161 D6 steps 1-2, #5996): spec (with a
+	// stage | workflow level), host_fallback (naming the deprecated variable,
+	// never its value) or default. The runner's OWN record, capped by the
+	// runner at 32 entries. Nil (the byte-identical default) on an older
+	// bundle or a stage that resolved no demand; an older fishhawkd ignores
+	// the member. Runner-reported, so a consumer normalizes it fail-closed
+	// against the closed vocabulary before recording. The json tag MUST stay
+	// identical to the runner's composer.
+	DemandSources []DemandSourceEvidence `json:"demand_sources,omitempty"`
+}
+
+// DemandSourceEvidence is the flat record of one resolved demand field
+// (ADR-161 D6 / #5996): Field is the spec field path; Source is spec |
+// host_fallback | default; Level (stage | workflow) is set only on spec;
+// Variable names the deprecated host variable only on host_fallback;
+// DeclaredUnhonored marks a spec declaration the runner could not honour,
+// resolved through the field's opted-in fallback. No value is carried.
+//
+// CROSS-MODULE WIRE CONTRACT: mirrors the runner's demandSourceEvidence
+// (runner/cmd/fishhawk-runner/gateevidence.go), paired ModeExact in
+// backend/internal/wirecontract and pinned from both modules by
+// testdata/wire/demand_sources_evidence.json.
+type DemandSourceEvidence struct {
+	Field             string `json:"field"`
+	Source            string `json:"source"`
+	Level             string `json:"level,omitempty"`
+	Variable          string `json:"variable,omitempty"`
+	DeclaredUnhonored bool   `json:"declared_unhonored,omitempty"`
 }
 
 // FixupCommitClaimsEvidence is the #4337 commit-message claims cross-check

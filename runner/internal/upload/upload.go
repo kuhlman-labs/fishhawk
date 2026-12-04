@@ -693,6 +693,23 @@ type FetchPromptArgs struct {
 	PrivateKey ed25519.PrivateKey
 }
 
+// AcceptanceProvision is the decode-only twin of the backend's
+// acceptance_provision block (ADR-160 D3 / D7, #5989): the spec-declared
+// provisioner argv, the optional teardown argv, the optional budgets (absent =
+// the runner's own defaults) and the run record's repository.
+//
+// CROSS-MODULE WIRE CONTRACT: the json tags MUST stay byte-identical to the
+// backend's acceptanceProvision (backend/internal/server/prompt.go), pinned by
+// the ModeExact wirecontract pair acceptance_provision and the shared golden
+// testdata/wire/acceptance_provision_prompt.json.
+type AcceptanceProvision struct {
+	Argv             []string `json:"argv"`
+	TeardownArgv     []string `json:"teardown_argv,omitempty"`
+	TimeoutSecs      *int     `json:"timeout_secs,omitempty"`
+	ReadyTimeoutSecs *int     `json:"ready_timeout_secs,omitempty"`
+	Repo             string   `json:"repo"`
+}
+
 // FetchedPrompt is the (stage_id, stage_type, prompt, prompt_hash,
 // agent_timeout_seconds) tuple the backend returns. Mirrors docs/api/v0.openapi.yaml.
 // AgentTimeoutSeconds is the spec-resolved wall-clock cap for the agent
@@ -1257,6 +1274,20 @@ type FetchedPrompt struct {
 	// (backend/internal/server/prompt.go) — the same independent-struct-by-tag
 	// convention as AcceptanceProvisioner above.
 	AcceptanceStageEnvironment bool `json:"acceptance_stage_environment,omitempty"`
+	// AcceptanceProvision is ADR-160's spec-declared acceptance provisioner
+	// (D3 / D7, #5989): the acceptance stage's target.provision argv, teardown
+	// argv, budgets and the run record's repository. The backend serves it
+	// ONLY for an entitled target.provision acceptance stage to a runner
+	// advertising the spec-provisioner capability, and refuses the prompt
+	// otherwise. Decode-only in this slice: execution, the capability constant
+	// and the FISHHAWK_RUNNER_SPEC_PROVISIONERS supply switch are #5990.
+	//
+	// CROSS-MODULE WIRE CONTRACT: the json tag (acceptance_provision) MUST
+	// stay byte-identical to the backend's promptResponse.AcceptanceProvision
+	// (backend/internal/server/prompt.go); wirecontract pair
+	// acceptance_provision and the golden
+	// testdata/wire/acceptance_provision_prompt.json pin both sides.
+	AcceptanceProvision *AcceptanceProvision `json:"acceptance_provision,omitempty"`
 	// AcceptanceCriteriaIDs is the approved plan's
 	// verification.acceptance_criteria ids in plan order, served ONLY on
 	// acceptance-stage prompt responses (E31.7 / #1535). The runner

@@ -1,0 +1,14 @@
+id: scenario:issue-5988/validate-refuses-malformed-provision
+statement: '`fishhawk validate` exits non-zero when `target.provision` has a missing or empty argv, an empty-string argv element, an empty teardown_argv, a timeout_secs or ready_timeout_secs of 0, or an unknown key.'
+verify_hint: Run the `fishhawk validate` CLI on one document per malformation. Observe a non-zero exit with stderr naming a path under `/target`.
+steps: 'Built the CLI from the sanctioned checkout. Wrote one v2 doc per malformation (implement plus acceptance stage, egress [localhost:8090], target.provision varied): missing argv (teardown_argv only); argv []; argv [a, ""]; teardown_argv []; teardown_argv [""]; timeout_secs 0; ready_timeout_secs 0; timeout_secs -5; timeout_secs "300"; an unknown key env. Ran fishhawk validate on each, and the backend fishhawk_validate via POST /mcp on a subset.'
+assertions:
+    expected: non-zero exit naming a path under /target
+    observed_at_record: 'Every doc exits 1 with a path under /target/provision: missing property ''argv'' at /target/provision; got 0, want 1 at /argv, /argv/1, /teardown_argv, /teardown_argv/0, /timeout_secs and /ready_timeout_secs; got -5 at /timeout_secs; got string, want integer; "additional properties ''env'' not allowed" at /target/provision. The backend gives identical paths and messages.'
+    repro_handle: fishhawk validate missing_argv.yaml empty_argv.yaml emptystr_argv.yaml empty_teardown.yaml timeout0.yaml ready0.yaml unknown.yaml
+origin:
+    issue: 5988
+    pr: 6039
+    run_id: da932f9d-6c40-46b6-b3b3-08d7ed2aad0c
+    head_sha: ec4e45231dfbd1578484119517f5cb56dc7e2eb1
+    recorded_at: 2026-12-04T00:21:14Z

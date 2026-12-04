@@ -1,7 +1,10 @@
 package spec
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,8 +49,10 @@ import (
 //   - a stage's concurrency.groups (ADR-094 / #4240; A2 / #4241): the
 //     reserved host verify and host capacity entries, a duplicate (scope,
 //     group) pair, and a limit on any scope-host entry.
-//   - a stage's acceptance `target` (ADR-086 decision 4 / #3796):
-//     acceptance-only, no `_teardown` / `_ready` provisioner suffix, and one
+//   - a stage's acceptance `target` (ADR-086 decision 4 / #3796; ADR-160
+//     D1): acceptance-only, exactly one of `provisioner` and `provision`, no
+//     `_teardown` / `_ready` provisioner suffix, a `provision` block's argv,
+//     budgets, keys, 4 KiB size cap and single egress target host, and one
 //     target across every acceptance stage of a workflow.
 //
 // It operates on the yaml.v3-decoded map[string]any / []any tree (never
@@ -242,7 +247,7 @@ func checkStagePermissions(stage map[string]any, base, wfName string, errs *[]Va
 // inherits `target` through `extends` is checked too.
 
 // MsgFmtTargetNotAcceptance rejects a `target` block on a non-acceptance stage.
-const MsgFmtTargetNotAcceptance = "workflow %q stage %q: `target` (target.provisioner) is valid only on an acceptance stage, not a %q stage: it names the operator-registered provisioner that brings up the acceptance target (ADR-086 decision 4)"
+const MsgFmtTargetNotAcceptance = "workflow %q stage %q: `target` (target.provisioner or target.provision) is valid only on an acceptance stage, not a %q stage: it declares how the acceptance target is brought up, by an operator-registered provisioner name or a spec-declared target.provision argv (ADR-086 decision 4, ADR-160 D1)"
 
 // MsgFmtTargetProvisionerReservedSuffix rejects a provisioner name ending in `_teardown` or `_ready`.
 const MsgFmtTargetProvisionerReservedSuffix = "workflow %q stage %q: target.provisioner %q ends in the reserved suffix `_teardown` or `_ready`: its runner-host registry variables would alias another provisioner's (`x_teardown`'s FISHHAWK_ACCEPTANCE_PROVISIONER_X_TEARDOWN_CMD is `x`'s teardown command, and `x_ready`'s _TIMEOUT_SECS is `x`'s _READY_TIMEOUT_SECS), so choose a name without that suffix"
@@ -251,13 +256,51 @@ const MsgFmtTargetProvisionerReservedSuffix = "workflow %q stage %q: target.prov
 const MsgFmtTargetAcceptanceStagesDiffer = "workflow %q: acceptance stage %q declares %s but the first acceptance stage %q declares %s: every acceptance stage of a workflow must declare the same `target`, because a run's acceptance provisioner is resolved from the workflow's first acceptance stage"
 
 // MsgFmtTargetStageEnvironmentExternal rejects target.stage_environment with provisioner `none`.
-const MsgFmtTargetStageEnvironmentExternal = "workflow %q stage %q: target.stage_environment is true but target.provisioner is `none`: a per-stage environment is brought up by a NAMED provisioner whose provision and teardown commands consume FISHHAWK_STAGE_PORT_BASE, FISHHAWK_STAGE_NAMESPACE and FISHHAWK_STAGE_ID, and an externally managed target cannot be moved to the stage's allocated port (ADR-115); name a registered provisioner or drop stage_environment"
+const MsgFmtTargetStageEnvironmentExternal = "workflow %q stage %q: target.stage_environment is true but target.provisioner is `none`: a per-stage environment is brought up by a NAMED provisioner or a target.provision argv whose provision and teardown commands consume FISHHAWK_STAGE_PORT_BASE, FISHHAWK_STAGE_NAMESPACE and FISHHAWK_STAGE_ID, and an externally managed target cannot be moved to the stage's allocated port (ADR-115); name a registered provisioner, declare target.provision, or drop stage_environment"
 
 // MsgFmtTargetStageEnvironmentEgress rejects target.stage_environment without exactly one loopback egress target host.
 const MsgFmtTargetStageEnvironmentEgress = "workflow %q stage %q: target.stage_environment requires exactly one egress target host `localhost:<port>` or `127.0.0.1:<port>` (port 1-65535), got %q: the runner rebinds that single loopback target to the stage's allocated port block, and checks the block free on exactly the loopback addresses that host dials (ADR-115)"
 
 // MsgFmtTargetStageEnvironmentPreviewTarget rejects target.stage_environment alongside the host preview-target concurrency group.
 const MsgFmtTargetStageEnvironmentPreviewTarget = "workflow %q stage %q: target.stage_environment cannot be combined with the concurrency group {group: preview-target, scope: host}: an opted-in target is per-stage, which is ADR-094 D5's exit condition for that shared slot (ADR-115); remove the entry, or drop stage_environment to keep the fixed shared target"
+
+// MsgFmtTargetNoSource rejects a `target` block declaring neither target.provisioner nor target.provision.
+const MsgFmtTargetNoSource = "workflow %q stage %q: `target` declares neither target.provisioner nor target.provision: declare exactly one, an operator-registered provisioner name or a spec-declared provision argv (ADR-160 D1)"
+
+// MsgFmtTargetBothSources rejects a `target` block declaring both target.provisioner and target.provision.
+const MsgFmtTargetBothSources = "workflow %q stage %q: `target` declares both target.provisioner and target.provision: declare exactly one, because the runner brings the target up from either a registered provisioner name or the spec-declared provision argv, never both (ADR-160 D1)"
+
+// MsgFmtTargetProvisionArgv rejects a target.provision argv or teardown_argv that is absent (argv only), empty, or holds an empty or non-string element.
+const MsgFmtTargetProvisionArgv = "workflow %q stage %q: target.provision.%s must be a non-empty list of non-empty strings: the runner execs it directly as an argument vector (argv[0] the program, no shell, no templating), so an empty list or element declares no command (ADR-160 D1)"
+
+// MsgFmtTargetProvisionBudget rejects a target.provision timeout_secs or ready_timeout_secs outside 1..targetProvisionBudgetMaxSecs.
+const MsgFmtTargetProvisionBudget = "workflow %q stage %q: target.provision.%s must be a whole number of seconds from 1 to %d: omit it to keep the runner's default (300 s to provision, 60 s for readiness) (ADR-160 D1)"
+
+// MsgFmtTargetProvisionArgvTooLarge rejects a target.provision whose argv plus teardown_argv exceed targetProvisionArgvMaxBytes.
+const MsgFmtTargetProvisionArgvTooLarge = "workflow %q stage %q: target.provision argv and teardown_argv total %d bytes, over the %d-byte cap (the sum of every element's UTF-8 byte length): move a longer command into a repository script the argv invokes (ADR-160 D1)"
+
+// MsgFmtTargetProvisionEgress rejects a target.provision stage that does not resolve exactly one egress target host.
+const MsgFmtTargetProvisionEgress = "workflow %q stage %q: target.provision requires exactly one egress target host, got %q: the runner hands that single host to the provision command as FISHHAWK_PREVIEW_TARGET_HOST and probes it for the target's identity (ADR-160 D1)"
+
+// targetProvisionArgvMaxBytes is the 4 KiB cap on a target.provision block's
+// argv plus teardown_argv: the sum of every element's len() (UTF-8 bytes), with
+// no separator or terminator bytes (ADR-160 D1).
+const targetProvisionArgvMaxBytes = 4096
+
+// targetProvisionBudgetMaxSecs is the largest target.provision timeout_secs or
+// ready_timeout_secs (one day), so every accepted budget fits int and
+// time.Duration on every platform. The schema declares the same maximum.
+const targetProvisionBudgetMaxSecs = 86400
+
+// msgFmtTargetProvisionUnknownKey rejects a key inside target.provision that
+// the block does not declare. CLI-only, so not parity-held: the backend's
+// typed StageProvision cannot carry an unknown key past ParseBytes'
+// DisallowUnknownFields decode. Its arguments are the workflow, the stage id
+// and the key; it is reported at `…/target/provision/<key>`.
+const msgFmtTargetProvisionUnknownKey = "workflow %q stage %q: target.provision declares the unknown key %q: the block accepts only argv, teardown_argv, timeout_secs and ready_timeout_secs (ADR-160 D1)"
+
+// targetProvisionKeys are the keys a target.provision block may declare.
+var targetProvisionKeys = map[string]bool{"argv": true, "teardown_argv": true, "timeout_secs": true, "ready_timeout_secs": true}
 
 // targetProvisionerNone mirrors the backend's spec.ProvisionerNone: the
 // reserved provisioner name declaring an externally managed target.
@@ -280,16 +323,19 @@ func provisionerHasReservedSuffix(name string) bool {
 
 // checkStageTarget mirrors the backend's validateStageTarget: a `target`
 // block is valid only on an acceptance stage (reported at base+"/target"),
-// and its provisioner must not end in a reserved suffix (reported at
-// base+"/target/provisioner"). A stage that opts into the per-stage
-// environment (target.stage_environment true, ADR-115 / #4019) must also
-// name a provisioner (R1), resolve exactly one loopback egress target host
-// under either spelling (R2) and not declare the host preview-target group
-// (R3), each reported at base+"/target/stage_environment". The backend
-// returns its first refusal; this sweep reports each that applies, in the
-// same order, so its list leads with the backend's entry. Shape mismatches
-// are skipped, as everywhere in this file — the schema already rejected
-// genuinely malformed structure.
+// declares exactly one of `provisioner` and `provision` by key presence
+// (reported at base+"/target", ADR-160 D1), and a non-empty provisioner must
+// not end in a reserved suffix (reported at base+"/target/provisioner"). A
+// `provision` block is then checked by checkStageProvision. A stage that opts
+// into the per-stage environment (target.stage_environment true, ADR-115 /
+// #4019) must also not name `none` (R1), resolve exactly one loopback egress
+// target host under either spelling (R2) and not declare the host
+// preview-target group (R3), each reported at
+// base+"/target/stage_environment" and each applied to a `provision` stage
+// unchanged. The backend returns its first refusal; this sweep reports each
+// that applies, in the same order, so its list leads with the backend's
+// entry. Other shape mismatches are skipped, as everywhere in this file — the
+// schema already rejected genuinely malformed structure.
 func checkStageTarget(stage map[string]any, base, wfName string, errs *[]ValidationErrorEntry) {
 	target, ok := stage["target"].(map[string]any)
 	if !ok {
@@ -304,12 +350,30 @@ func checkStageTarget(stage map[string]any, base, wfName string, errs *[]Validat
 		})
 		return
 	}
+	_, named := target["provisioner"]
+	provisionRaw, hasProvision := target["provision"]
+	switch {
+	case !named && !hasProvision:
+		*errs = append(*errs, ValidationErrorEntry{
+			Path:    base + "/target",
+			Message: fmt.Sprintf(MsgFmtTargetNoSource, wfName, stageID),
+		})
+	case named && hasProvision:
+		*errs = append(*errs, ValidationErrorEntry{
+			Path:    base + "/target",
+			Message: fmt.Sprintf(MsgFmtTargetBothSources, wfName, stageID),
+		})
+	}
 	provisioner, _ := target["provisioner"].(string)
-	if provisionerHasReservedSuffix(provisioner) {
+	if provisioner != "" && provisionerHasReservedSuffix(provisioner) {
 		*errs = append(*errs, ValidationErrorEntry{
 			Path:    base + "/target/provisioner",
 			Message: fmt.Sprintf(MsgFmtTargetProvisionerReservedSuffix, wfName, stageID, provisioner),
 		})
+	}
+	if hasProvision {
+		provision, _ := provisionRaw.(map[string]any)
+		checkStageProvision(stage, provision, base, wfName, stageID, errs)
 	}
 	stageEnvironment, _ := target["stage_environment"].(bool)
 	ptr := base + "/target/stage_environment"
@@ -332,6 +396,121 @@ func checkStageTarget(stage map[string]any, base, wfName string, errs *[]Validat
 			Message: fmt.Sprintf(MsgFmtTargetStageEnvironmentPreviewTarget, wfName, stageID),
 		})
 	}
+}
+
+// checkStageProvision mirrors the backend's validateStageProvision over the
+// raw `provision` map (nil when the value is not a map), in the backend's
+// order: argv, teardown_argv, timeout_secs, ready_timeout_secs (each at
+// …/target/provision/<key>), then any undeclared key in sorted order (the
+// backend's equivalent is its DisallowUnknownFields decode), the argv size cap
+// and the egress target count (each at …/target/provision).
+func checkStageProvision(stage, provision map[string]any, base, wfName, stageID string, errs *[]ValidationErrorEntry) {
+	ptr := base + "/target/provision"
+	for _, key := range []string{"argv", "teardown_argv"} {
+		value, present := provision[key]
+		if (present || key == "argv") && !rawProvisionArgvValid(value) {
+			*errs = append(*errs, ValidationErrorEntry{
+				Path:    ptr + "/" + key,
+				Message: fmt.Sprintf(MsgFmtTargetProvisionArgv, wfName, stageID, key),
+			})
+		}
+	}
+	for _, key := range []string{"timeout_secs", "ready_timeout_secs"} {
+		if value, present := provision[key]; present {
+			if _, ok := rawProvisionBudget(value); !ok {
+				*errs = append(*errs, ValidationErrorEntry{
+					Path:    ptr + "/" + key,
+					Message: fmt.Sprintf(MsgFmtTargetProvisionBudget, wfName, stageID, key, targetProvisionBudgetMaxSecs),
+				})
+			}
+		}
+	}
+	for _, key := range sortedKeys(provision) {
+		if !targetProvisionKeys[key] {
+			*errs = append(*errs, ValidationErrorEntry{
+				Path:    ptr + "/" + key,
+				Message: fmt.Sprintf(msgFmtTargetProvisionUnknownKey, wfName, stageID, key),
+			})
+		}
+	}
+	if total := rawProvisionArgvBytes(provision); total > targetProvisionArgvMaxBytes {
+		*errs = append(*errs, ValidationErrorEntry{
+			Path:    ptr,
+			Message: fmt.Sprintf(MsgFmtTargetProvisionArgvTooLarge, wfName, stageID, total, targetProvisionArgvMaxBytes),
+		})
+	}
+	if hosts := rawStageEgressTargetHosts(stage); !provisionEgressTargetCountValid(hosts) {
+		*errs = append(*errs, ValidationErrorEntry{
+			Path:    ptr,
+			Message: fmt.Sprintf(MsgFmtTargetProvisionEgress, wfName, stageID, hosts),
+		})
+	}
+}
+
+// rawProvisionArgvValid reports whether node is a non-empty list whose every
+// element is a non-empty string.
+func rawProvisionArgvValid(node any) bool {
+	list, ok := node.([]any)
+	if !ok || len(list) == 0 {
+		return false
+	}
+	for _, item := range list {
+		if s, ok := item.(string); !ok || s == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// rawProvisionBudget projects a raw target.provision budget onto int when it
+// is a whole number in 1..targetProvisionBudgetMaxSecs, the backend's range:
+// a yaml.v3 int, int64 or uint64, or an INTEGRAL float64 (a `300.0` scalar,
+// which the backend's JSON re-marshal decodes into *int), through rawInt. The
+// range and integrality are checked BEFORE any conversion, so no
+// out-of-range or fractional value wraps or truncates into range.
+func rawProvisionBudget(node any) (int, bool) {
+	switch v := node.(type) {
+	case uint64:
+		if v < 1 || v > targetProvisionBudgetMaxSecs {
+			return 0, false
+		}
+		return int(v), true
+	case int64:
+		if v < 1 || v > targetProvisionBudgetMaxSecs {
+			return 0, false
+		}
+	case float64:
+		if v != math.Trunc(v) || v < 1 || v > targetProvisionBudgetMaxSecs {
+			return 0, false
+		}
+	}
+	n, ok := rawInt(node)
+	if !ok || n < 1 || n > targetProvisionBudgetMaxSecs {
+		return 0, false
+	}
+	return n, true
+}
+
+// rawProvisionArgvBytes mirrors the backend's provisionArgvBytes over the raw
+// map: the sum of the UTF-8 byte lengths of every string element of argv and
+// teardown_argv.
+func rawProvisionArgvBytes(provision map[string]any) int {
+	total := 0
+	for _, key := range []string{"argv", "teardown_argv"} {
+		list, _ := provision[key].([]any)
+		for _, item := range list {
+			if s, ok := item.(string); ok {
+				total += len(s)
+			}
+		}
+	}
+	return total
+}
+
+// provisionEgressTargetCountValid mirrors the backend's rule of the same name:
+// a `provision` stage resolves exactly one egress target host (ADR-160 D1).
+func provisionEgressTargetCountValid(hosts []string) bool {
+	return len(hosts) == 1
 }
 
 // rawStageEgressTargetHosts returns a raw stage's egress target hosts under
@@ -408,18 +587,53 @@ func rawDeclaresHostPreviewTarget(stage map[string]any) bool {
 
 // targetDeclLabel renders a raw stage's target declaration exactly as the
 // backend's targetDeclLabel renders the typed one: a true stage_environment
-// adds a suffix, and false renders exactly as absent.
+// adds a suffix, false renders exactly as absent, and a `provision` block
+// renders as `target.provision (sha256:<12 hex>)` over the same canonical
+// string, so the message never echoes argv. The label only RENDERS:
+// agreement is decided on targetDeclKey.
 func targetDeclLabel(stage map[string]any) string {
+	return renderTargetDecl(stage, provisionFingerprint)
+}
+
+// targetDeclKey mirrors the backend's: the label's shape with a `provision`
+// block's FULL canonical string in place of its truncated fingerprint.
+func targetDeclKey(stage map[string]any) string {
+	return renderTargetDecl(stage, func(canonical string) string { return canonical })
+}
+
+// renderTargetDecl renders a raw stage's target with a `provision` block's
+// canonical string passed through provision.
+func renderTargetDecl(stage map[string]any, provision func(canonical string) string) string {
 	target, ok := stage["target"].(map[string]any)
 	if !ok {
 		return "no target"
 	}
 	name, _ := target["provisioner"].(string)
 	label := fmt.Sprintf("target.provisioner %q", name)
+	if p, ok := target["provision"].(map[string]any); ok {
+		label = "target.provision " + provision(rawProvisionCanonical(p))
+	}
 	if stageEnvironment, _ := target["stage_environment"].(bool); stageEnvironment {
 		label += ", target.stage_environment true"
 	}
 	return label
+}
+
+// rawProvisionCanonical builds the backend's provisionCanonical string from
+// the raw map: budgets as declared (absent renders 0; an integral float
+// renders as its integer, as the backend's *int decode reads it).
+func rawProvisionCanonical(p map[string]any) string {
+	timeout, _ := rawProvisionBudget(p["timeout_secs"])
+	ready, _ := rawProvisionBudget(p["ready_timeout_secs"])
+	return fmt.Sprintf("argv=%q;teardown_argv=%q;timeout_secs=%d;ready_timeout_secs=%d",
+		rawStringList(p["argv"]), rawStringList(p["teardown_argv"]), timeout, ready)
+}
+
+// provisionFingerprint mirrors the backend's: `(sha256:<first 12 hex>)` of a
+// canonical string.
+func provisionFingerprint(canonical string) string {
+	sum := sha256.Sum256([]byte(canonical))
+	return "(sha256:" + hex.EncodeToString(sum[:])[:12] + ")"
 }
 
 // checkAcceptanceTargetsAgree mirrors the backend's
@@ -442,10 +656,10 @@ func checkAcceptanceTargetsAgree(stages []any, wfName string, errs *[]Validation
 			first = st
 			continue
 		}
-		got, want := targetDeclLabel(st), targetDeclLabel(first)
-		if got == want {
+		if targetDeclKey(st) == targetDeclKey(first) {
 			continue
 		}
+		got, want := targetDeclLabel(st), targetDeclLabel(first)
 		ptr := fmt.Sprintf("/workflows/%s/stages/%d", wfName, i)
 		if _, declared := st["target"].(map[string]any); declared {
 			ptr += "/target"
