@@ -30228,6 +30228,10 @@ paths:
                   verify_max_iterations:
                     type: integer
                     description: Verify-fix loop budget from executor.verify.max_iterations; 0 or absent preserves the single-shot demote-on-failure gate, >0 caps the total verify-fix agent invocations across the stage.
+                  verify_scoped_prepass:
+                    type: string
+                    enum: [auto, always, never]
+                    description: 'The stage''s executor.verify.scoped_prepass (E118.30 / #6000, ADR-161 D6), served verbatim; omitted when the spec does not declare it. Selects when the runner''s scoped verify pre-pass runs inside the verify-fix loop. Advisory: no runner capability is read for it, and an older runner ignores it. The runner prefers it over the deprecated FISHHAWK_GATE_SCOPED_PREPASS host variable and falls back to auto; no --verify-* flag overrides it.'
                   min_runner_version:
                     type: string
                     description: Minimum runner version the backend requires; absent when the backend has no constraint. Runners older than this value must exit with code 3 (version_skew) rather than invoking the agent.
@@ -31155,6 +31159,10 @@ paths:
                   verify_max_iterations:
                     type: integer
                     description: Verify-fix loop budget from executor.verify.max_iterations; 0 or absent preserves the single-shot demote-on-failure gate, >0 caps the total verify-fix agent invocations across the stage.
+                  verify_scoped_prepass:
+                    type: string
+                    enum: [auto, always, never]
+                    description: 'The stage''s executor.verify.scoped_prepass (E118.30 / #6000, ADR-161 D6), served verbatim; omitted when the spec does not declare it. Selects when the runner''s scoped verify pre-pass runs inside the verify-fix loop. Advisory: no runner capability is read for it, and an older runner ignores it. The runner prefers it over the deprecated FISHHAWK_GATE_SCOPED_PREPASS host variable and falls back to auto; no --verify-* flag overrides it.'
                   min_runner_version:
                     type: string
                     description: Minimum runner version the backend requires; absent when the backend has no constraint.
