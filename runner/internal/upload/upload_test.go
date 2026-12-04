@@ -7862,3 +7862,56 @@ func TestFetchedPrompt_DecodesAcceptanceProvisionGolden(t *testing.T) {
 		t.Errorf("Repo = %q, want kuhlman-labs/fishhawk", ap.Repo)
 	}
 }
+
+// TestFetchedPrompt_VerifyScopedPrepassDecodesSharedGolden decodes the shared
+// golden testdata/wire/verify_scoped_prepass_prompt.json — the exact subset
+// the backend's REAL /prompt and /prompt-render handlers emit for a pinned
+// spec declaring executor.verify.scoped_prepass: never (E118.30 / #6000) —
+// first directly into FetchedPrompt, then through the REAL FetchPrompt client
+// against a fake backend serving those bytes. A tag drift on either side goes
+// RED here as well as in the backend's golden comparison.
+func TestFetchedPrompt_VerifyScopedPrepassDecodesSharedGolden(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", "verify_scoped_prepass_prompt.json"))
+	if err != nil {
+		t.Fatalf("setup: read shared verify_scoped_prepass golden: %v", err)
+	}
+	check := func(where string, got *FetchedPrompt) {
+		t.Helper()
+		if got.VerifyScopedPrepass != "never" {
+			t.Errorf("%s: VerifyScopedPrepass = %q, want never", where, got.VerifyScopedPrepass)
+		}
+		if got.StageType != "implement" || got.VerifyCommand != "scripts/test verify" {
+			t.Errorf("%s: stage_type/verify_command = %q/%q, want implement/scripts/test verify", where, got.StageType, got.VerifyCommand)
+		}
+	}
+	var direct FetchedPrompt
+	if err := json.Unmarshal(b, &direct); err != nil {
+		t.Fatalf("decode golden: %v", err)
+	}
+	check("json.Unmarshal", &direct)
+
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	fb.promptBody = string(b)
+	got, err := quickClient(srv).FetchPrompt(context.Background(), FetchPromptArgs{StageID: "stage-abc", PrivateKey: priv})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	check("FetchPrompt", got)
+}
+
+// TestFetchPrompt_VerifyScopedPrepassOmittedWhenAbsent: a backend that serves
+// no verify_scoped_prepass (a silent spec, or a fishhawkd predating the
+// field) decodes to "", which the runner treats as the spec being silent.
+func TestFetchPrompt_VerifyScopedPrepassOmittedWhenAbsent(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	priv, _ := makeKey(t, fb)
+	fb.promptBody = `{"stage_id":"stage-abc","stage_type":"implement","prompt":"p","prompt_hash":"h","verify_command":"scripts/test verify"}`
+	got, err := quickClient(srv).FetchPrompt(context.Background(), FetchPromptArgs{StageID: "stage-abc", PrivateKey: priv})
+	if err != nil {
+		t.Fatalf("FetchPrompt: %v", err)
+	}
+	if got.VerifyScopedPrepass != "" {
+		t.Errorf("VerifyScopedPrepass = %q, want empty when absent", got.VerifyScopedPrepass)
+	}
+}

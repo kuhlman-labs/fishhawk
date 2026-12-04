@@ -737,6 +737,19 @@ type FetchedPrompt struct {
 	// single-shot demote-on-failure gate; >0 enables the bounded fix
 	// loop. Decoded and threaded through but not yet consumed.
 	VerifyMaxIterations int `json:"verify_max_iterations,omitempty"`
+	// VerifyScopedPrepass is the stage's executor.verify.scoped_prepass
+	// (E118.30 / #6000, ADR-161 D6): auto | always | never as the spec
+	// declares it, "" when the spec is silent or the backend predates the
+	// field. Decoded verbatim; the runner validates it and owns the
+	// precedence over the deprecated FISHHAWK_GATE_SCOPED_PREPASS host
+	// fallback. No --verify-* flag overrides it.
+	//
+	// CROSS-MODULE WIRE CONTRACT: the json tag MUST stay byte-identical to
+	// the backend's promptResponse.VerifyScopedPrepass
+	// (backend/internal/server/prompt.go), pinned by the wirecontract
+	// prompt_response pair and the shared golden
+	// testdata/wire/verify_scoped_prepass_prompt.json.
+	VerifyScopedPrepass string `json:"verify_scoped_prepass,omitempty"`
 	// DiffCoverage is the stage's spec-declared `diff_coverage` constraint
 	// (workflow-v1.6, ADR-059 / #1888), echoed by the backend so the runner
 	// knows what coverage command to run, where it writes its report, and
