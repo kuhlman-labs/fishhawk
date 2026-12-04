@@ -612,10 +612,14 @@ type SetCampaignItemDependsOnParams struct {
 	DependsOn []byte    `json:"depends_on"`
 }
 
-// Overwrites an item's depends_on with the MONOTONE union the append path
-// computed (E86.47 / #4358). The caller holds the campaign row lock, then this
-// item's LockCampaignItemForUpdate lock, applies it only to a pending/blocked
-// item with no run, and passes a superset of the persisted edges.
+// Overwrites an item's depends_on (E86.47 / #4358). The append path passes the
+// MONOTONE union it computed: a superset of the persisted edges. The ONE
+// subset writer is the audited operator edge-drop verb (#4512,
+// DropCampaignItemDependencies), which records each removed edge in
+// campaign_item_dropped_dependencies before commit so the refresh never
+// re-adds it. Either caller holds the campaign row lock, then this item's
+// LockCampaignItemForUpdate lock, and applies it only to a pending/blocked
+// item with no run.
 func (q *Queries) SetCampaignItemDependsOn(ctx context.Context, arg SetCampaignItemDependsOnParams) (CampaignItem, error) {
 	row := q.db.QueryRow(ctx, setCampaignItemDependsOn, arg.ID, arg.DependsOn)
 	var i CampaignItem

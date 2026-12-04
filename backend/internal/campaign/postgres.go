@@ -707,7 +707,10 @@ func (r *postgresRepo) AppendCampaignItems(ctx context.Context, p AppendCampaign
 
 		// 3. Additions, in queue order for a deterministic outcome. Each item
 		// row is locked AFTER the campaign row; a started item is skipped and
-		// reported, never written.
+		// reported, never written. An addition naming one of the item's
+		// RECORDED dropped edges (#4512) is filtered out under the lock, so an
+		// operator drop that committed after the caller's own pre-filter read
+		// is still never re-added; an empty remainder writes nothing.
 		outcome := AppendOutcome{Campaign: rowToCampaign(current)}
 		for _, it := range existing {
 			add, ok := p.AddDependencies[it.ID]
@@ -723,6 +726,11 @@ func (r *postgresRepo) AppendCampaignItems(ctx context.Context, p AppendCampaign
 				outcome.SkippedStarted = append(outcome.SkippedStarted, item.IssueRef)
 				continue
 			}
+			dropped, err := droppedRefsForItem(ctx, tx, item.ID)
+			if err != nil {
+				return err
+			}
+			add = FilterDroppedAdditions(add, dropped)
 			merged := MergeDependsOn(item.DependsOn, add)
 			if len(merged) == len(item.DependsOn) {
 				continue // the union adds nothing: no write
