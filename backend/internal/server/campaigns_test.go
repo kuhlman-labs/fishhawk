@@ -161,6 +161,21 @@ type fakeCampaignRepo struct {
 	// afterTransItem, when set, runs after a SUCCESSFUL TransitionCampaignItem
 	// releases the fake's mutex (the X1 client-disconnect seam).
 	afterTransItem func()
+
+	// Recorded dependency drops (#4512), shared by DropCampaignItemDependencies,
+	// ListDroppedDependencies and the under-lock filter in AppendCampaignItems
+	// (campaign_drop_dependencies_test.go, campaign_append_test.go).
+	// droppedDeps is item id -> sorted dropped refs. listDroppedErr fails
+	// ListDroppedDependencies; listDroppedCalls counts its calls. dropErr fails
+	// DropCampaignItemDependencies after its counter, before any read;
+	// dropCalls counts calls. beforeDrop, when set, runs at the start of each
+	// drop BEFORE the fake's lock (the under-lock race seam).
+	droppedDeps      map[uuid.UUID][]string
+	listDroppedErr   error
+	listDroppedCalls int
+	dropErr          error
+	dropCalls        int
+	beforeDrop       func()
 }
 
 // ClaimCampaignItemStart mirrors the Postgres adapter (#5266): under the
