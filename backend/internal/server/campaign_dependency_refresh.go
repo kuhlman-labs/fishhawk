@@ -23,7 +23,12 @@ package server
 // (requireWriteScope), so it needs no second check.
 //
 // Monotone means a tracker edit can only HOLD an item, never release one:
-// removing a native link or a Depends-on line changes nothing persisted. An
+// removing a native link or a Depends-on line changes nothing persisted. The
+// one exception is an operator's RECORDED drop (E86.95 / #4512,
+// campaign_drop_dependencies.go): an edge the operator released is never
+// re-added while the tracker still reports it. It is skipped at three points:
+// the pre-write filter here, the under-lock filter in AppendCampaignItems, and
+// the replay of the status gate's cached hold (excludeDroppedFromHold). An
 // edge onto a non-member is held and marked external; an unparsable target is
 // reported and never written; a running item is skipped and reported, never
 // interrupted; a cycle closed by tracker edges among members is held (both
@@ -283,16 +288,71 @@ func (s *Server) refreshCampaignDependenciesForStatus(ctx context.Context, c *ca
 	if !ok {
 		res = &dependencyRefreshResult{SkippedReason: reason}
 		held.carryInto(res)
+		s.excludeDroppedFromHold(ctx, c, items, res)
 		return res
 	}
 	var err error
-	defer func() { s.campaignRefreshGate.release(c.ID, s.nowFunc(), res, err).carryInto(res) }()
+	defer func() {
+		s.campaignRefreshGate.release(c.ID, s.nowFunc(), res, err).carryInto(res)
+		s.excludeDroppedFromHold(ctx, c, items, res)
+	}()
 	res, err = s.refreshCampaignDependencies(ctx, c, items, dependencyRefreshOpts{trigger: refreshTriggerStatus})
 	if err != nil {
 		s.cfg.Logger.WarnContext(ctx, "campaign dependency refresh failed on status read; serving the persisted DAG",
 			"campaign_id", c.ID.String(), "error", err.Error())
 	}
 	return res
+}
+
+// excludeDroppedFromHold filters an UNCOMMITTED hold (the gate slot's cached
+// observation, or this refresh's own unrecorded one) through the campaign's
+// RECORDED dropped edges (#4512) before holdObservedEdges applies it, so an
+// edge the operator dropped after the hold was cached never re-blocks its
+// item. It consults the committed record on every replay rather than clearing
+// the slot, so a refresh that read the dropped set before a drop committed and
+// then re-cached the edge still cannot re-block it. It runs only when there is
+// a hold, so a poll with nothing held makes no extra read. It builds NEW
+// observed / Added values and never filters the slot's shared ones in place. A
+// read error keeps the hold unfiltered and warns (failing toward blocked).
+func (s *Server) excludeDroppedFromHold(ctx context.Context, c *campaign.Campaign, items []*campaign.Item, res *dependencyRefreshResult) {
+	if res == nil || res.Committed || len(res.observed) == 0 {
+		return
+	}
+	dropped, err := s.cfg.CampaignRepo.ListDroppedDependencies(ctx, c.ID)
+	if err != nil {
+		res.Warnings = append(append([]string(nil), res.Warnings...),
+			"the recorded dependency drops could not be read, so every held blocker is served unfiltered")
+		return
+	}
+	observed := make(map[uuid.UUID][]string, len(res.observed))
+	for id, refs := range res.observed {
+		stillHeld := campaign.FilterDroppedAdditions(refs, dropped[id])
+		if len(stillHeld) > 0 {
+			observed[id] = stillHeld
+		}
+	}
+	idByRef := make(map[string]uuid.UUID, len(items))
+	for _, it := range items {
+		idByRef[it.IssueRef] = it.ID
+	}
+	var added []dependencyRefreshAddition
+	for _, a := range res.Added {
+		var skip []string
+		if id, ok := idByRef[a.IssueRef]; ok {
+			skip = dropped[id]
+		}
+		refs := campaign.FilterDroppedAdditions(a.Refs, skip)
+		if len(refs) == 0 {
+			continue
+		}
+		var ext []string
+		if len(a.External) > 0 {
+			ext = campaign.FilterDroppedAdditions(a.External, skip)
+		}
+		added = append(added, dependencyRefreshAddition{IssueRef: a.IssueRef, Refs: refs, External: ext})
+	}
+	res.observed = observed
+	res.Added = added
 }
 
 // refreshStartTarget is the start trigger: a STRICT refresh of the one target
@@ -340,7 +400,9 @@ func (s *Server) refreshStartTarget(w http.ResponseWriter, r *http.Request, c *c
 // refreshCampaignDependencies re-reads the tracker for the unstarted members
 // (only opts.target on the start trigger) and adds every newly observed edge.
 // It is a no-op unless Config.CampaignDependencyRefresh. When nothing is new
-// it makes NO repository call and writes NO audit row.
+// it makes NO repository call and writes NO audit row; the recorded dropped
+// edges (#4512) are read only once a candidate addition exists, and an
+// addition that names only dropped edges is no addition.
 //
 // On error the result is still non-nil: a forge error observed nothing; an
 // unrecordable or unwritable change carries the observed additions with
@@ -440,6 +502,31 @@ func (s *Server) applyObservedDependencies(ctx context.Context, c *campaign.Camp
 		res.Committed = true
 		return res, nil
 	}
+	// A candidate exists: read the operator's recorded drops (#4512) and skip
+	// them. A read error writes nothing and HOLDS the observed edges (failing
+	// toward blocked); the start trigger fails closed on the error.
+	dropped, err := s.cfg.CampaignRepo.ListDroppedDependencies(ctx, c.ID)
+	if err != nil {
+		res.observed = additions
+		res.Added = describeAdditions(members, additions, external)
+		res.Warnings = append(res.Warnings, "the recorded dependency drops could not be read, so the observed blockers were NOT persisted; they are held in every status response until a refresh records them")
+		return res, fmt.Errorf("%w: list dropped dependencies: %w", errDependencyRefreshPersist, err)
+	}
+	for id, add := range additions {
+		kept := campaign.FilterDroppedAdditions(add, dropped[id])
+		if len(kept) == 0 {
+			delete(additions, id)
+			continue
+		}
+		additions[id] = kept
+	}
+	if len(additions) == 0 {
+		// Every observed edge was dropped by the operator: no write, no row.
+		res.Committed = true
+		return res, nil
+	}
+	// Derived from the FILTERED additions only, so a dropped edge never appears
+	// in the hold, cycle_members or the audit payload.
 	res.observed = additions
 	res.CycleMembers = heldCycleMembers(members, additions)
 	res.Added = describeAdditions(members, additions, external)
@@ -485,15 +572,15 @@ func (s *Server) applyObservedDependencies(ctx context.Context, c *campaign.Camp
 	}
 	res.Committed = true
 	res.SkippedStarted = out.SkippedStarted
-	if len(out.SkippedStarted) > 0 {
-		// Re-describe from what was actually written.
-		applied := make(map[uuid.UUID][]string, len(out.Added))
-		for _, a := range out.Added {
-			applied[a.ItemID] = a.Refs
-		}
-		res.observed = applied
-		res.Added = describeAdditions(members, applied, external)
+	// Re-describe from what was actually written, after EVERY append: an item
+	// that started, or an edge the adapter's under-lock dropped-edge filter
+	// skipped, is never reported as added or held.
+	applied := make(map[uuid.UUID][]string, len(out.Added))
+	for _, a := range out.Added {
+		applied[a.ItemID] = a.Refs
 	}
+	res.observed = applied
+	res.Added = describeAdditions(members, applied, external)
 	return res, nil
 }
 

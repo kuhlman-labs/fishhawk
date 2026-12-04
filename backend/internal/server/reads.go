@@ -915,6 +915,13 @@ func withholdDelegationShadow(entries []*audit.Entry, requestedCategory string) 
 	return out
 }
 
+// categoryCampaignDependenciesDropped is the audit category the campaign
+// edge-drop verb (E86.95 / #4512, server/campaign_drop_dependencies.go) writes
+// before commit. It is declared HERE, beside its run-bound withhold entry, so
+// a rollback of the verb that keeps the withhold (see below) still compiles.
+// Registered in audit/categories.go.
+const categoryCampaignDependenciesDropped = "campaign_dependencies_dropped"
+
 // withholdScopeOverlapFromRunBound drops `plan_scope_overlap` entries
 // (E83.60 / #4118), `merge_overlap_overridden` entries (E83.61 / #4119) and
 // `escape_recorded` entries (E94.3 / #4694, ADR-117 A1.6) when subject is a
@@ -1000,6 +1007,19 @@ func withholdDelegationShadow(entries []*audit.Entry, requestedCategory string) 
 // while it was live name operators and pull requests and outlive the revert.
 // A revert that drops them must re-add them by hand.
 //
+// `campaign_dependencies_dropped` entries (E86.95 / #4512) are withheld
+// because each is a run-less global-chain row (appendCampaignAuditStrict
+// writes AppendGlobalChained) that names the operator who released a held
+// campaign edge and carries the operator's untrusted free-text reason; no
+// run-bound reader needs either. This entry is INTERIM under ADR-106 (it MUST
+// migrate into the per-category registry flag with escape_recorded, owned by
+// E89 #4537) and is guarded by
+// TestWithholdScopeOverlapFromRunBound_CampaignDependenciesDroppedWithheld. A
+// rollback of #4512 KEEPS this entry, the categoryCampaignDependenciesDropped
+// constant beside it and the audit/categories.go registration: rows written
+// while the verb was live outlive the revert. A revert that drops them must
+// re-add them by hand.
+//
 // A watch seat identity (`watch/<repository>`, E116.2 / #5711) is withheld
 // the same set: the seat is repository-bound and these rows name other runs.
 // The three watch_* categories are withheld because they name the seat's
@@ -1019,7 +1039,8 @@ func withholdScopeOverlapFromRunBound(entries []*audit.Entry, subject string) []
 			e.Category == CategoryMergeWindowOpened || e.Category == CategoryMergeWindowInEffect ||
 			e.Category == CategoryMergeWindowWaitOverdue || e.Category == CategoryMergeWindowClosed ||
 			e.Category == "watch_action_refused" || e.Category == "watch_seat_attached" || e.Category == "watch_seat_retired" ||
-			e.Category == allstop.CategoryEngaged || e.Category == allstop.CategoryReleased) {
+			e.Category == allstop.CategoryEngaged || e.Category == allstop.CategoryReleased ||
+			e.Category == categoryCampaignDependenciesDropped) {
 			continue
 		}
 		out = append(out, e)
