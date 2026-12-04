@@ -65,6 +65,12 @@ const (
 	// CauseOperatorWindow records that a candidate's build result committed
 	// while an operator merge window stood on its base (ADR-156 D3).
 	CauseOperatorWindow InvalidationCause = "operator_window"
+	// CauseBuildStale records that a candidate stayed building past the build
+	// bound, or its build failed at position 1 (ADR-150 D4; #5648 R8).
+	CauseBuildStale InvalidationCause = "build_stale"
+	// CausePassNotExecuted records that a candidate's verify pass could not run
+	// at Cₖ (ADR-150 D3's fetch-failure class; #5648).
+	CausePassNotExecuted InvalidationCause = "pass_not_executed"
 )
 
 // invalidationCauses is the closed set, in declaration order.
@@ -73,6 +79,7 @@ var invalidationCauses = []InvalidationCause{
 	CauseEntryDropped, CauseEntryUnadmitted, CauseEntryYielded, CauseYieldCleared, CausePromoted,
 	CauseIntentWithdrawn, CauseMergeConflict, CauseBarrierChanged, CauseTrainStopped,
 	CauseBaseTreeChanged, CauseDepthChanged, CauseBranchMissing, CauseOperatorWindow,
+	CauseBuildStale, CausePassNotExecuted,
 }
 
 // Valid reports whether c is one of the closed D4 causes.
@@ -83,7 +90,10 @@ func (c InvalidationCause) Valid() bool { return slices.Contains(invalidationCau
 // it", plus promotion of an entry holding a candidate), so reorderStep's rule
 // (b) invalidates the mutated entry's own live candidate and everything
 // behind it even when the order diff is empty (operator_window, a late
-// candidate result under an ADR-156 window, is one too). entry_unadmitted is
+// candidate result under an ADR-156 window, is one too, and so are the
+// candidate-scoped build_stale and pass_not_executed, #5648: InvalidateCandidate
+// changes no order, so a cause outside rule (b) would commit an EMPTY
+// invalidation). entry_unadmitted is
 // deliberately NOT one (approval condition 7): returning a live entry to held
 // invalidates only what its order diff does. entry_joined, yield_cleared and
 // barrier_changed are order mutations only; the invalidate-all causes never
@@ -92,7 +102,7 @@ func (c InvalidationCause) invalidatesMutated() bool {
 	switch c {
 	case CauseHeadChanged, CauseBaseChanged, CauseEntryMerged, CauseEntryEjected, CauseEntryDropped,
 		CauseEntryYielded, CausePromoted, CauseIntentWithdrawn, CauseMergeConflict, CauseBranchMissing,
-		CauseOperatorWindow:
+		CauseOperatorWindow, CauseBuildStale, CausePassNotExecuted:
 		return true
 	}
 	return false
@@ -122,9 +132,9 @@ type Invalidation struct {
 // InvalidationHook receives every non-empty invalidation set of one base in
 // the mutation's own transaction, after the writes and before COMMIT, with
 // the train revision the mutation left. An error rolls the whole mutation
-// back (ErrInvalidationUnrecorded). #5648 installs the production hook, which
-// appends merge_queue_candidate_invalidated on each invalidated candidate's
-// run chain.
+// back (ErrInvalidationUnrecorded). #5648 installs the production hook
+// (server trainInvalidationHook), which appends merge_queue_candidate_invalidated
+// on each invalidated candidate's run chain in run-id order.
 type InvalidationHook func(ctx context.Context, tx pgx.Tx, base Base, revision int64, invalidated []Invalidation) error
 
 // Train is one merge_queue_trains row (0122). Stop columns are retained as
