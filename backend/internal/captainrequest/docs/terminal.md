@@ -1,6 +1,6 @@
 # Captain-request Desk: terminal transitions
 
-The Desk (`desk.go`) and its terminal transitions (`terminal.go`) for [ADR-159](../../../../docs/adr/159-captain-requests.md) D3 and D4: `Answer`, `Withdraw`, `Dismiss` and the `Retire` primitive, plus the lock-free `Get`. The package contract is [`../README.md`](../README.md); the chain and projection are in [`store.md`](store.md), and the raise in [`raise.md`](raise.md).
+The Desk (`desk.go`) and its terminal transitions (`terminal.go`) for [ADR-159](../../../../docs/adr/159-captain-requests.md) D3 and D4: `Answer`, `Withdraw`, `Dismiss` and the `Retire` primitive, plus the lock-free `Get`. The package contract is [`../README.md`](../README.md); the chain and projection are in [`store.md`](store.md), the raise in [`raise.md`](raise.md), and the evaluator that calls `Retire` in [`evaluate.md`](evaluate.md).
 
 ## The Desk
 
@@ -35,6 +35,8 @@ The global lock order is **subject → target request → alloc → the audit gl
 5. appends the terminal entry;
 6. projects with `Upsert` of the post-append fold.
 
+Only AFTER that transaction committed does the Desk fire its request-terminal observer (`notifyTerminal`), which `NewEvaluator` installs: the `request_closed` cascade ([`evaluate.md`](evaluate.md)). The cascade retires each dependent in its OWN `Retire` transaction, taking only that dependent's lock, so it never holds the closed request's lock while it waits. A refused operation fires nothing. A superseding `Raise` fires the observer for its target after the raise committed.
+
 **The chain check under the request lock is the SOLE terminal-ordering control (approval condition C2).** The first terminal entry in chain order wins; a later operation appends nothing and is refused `captain_request_closed`. The projection is never read to admit or refuse: a missing or stale row is overwritten by `Upsert`, and no projection condition produces `captain_request_closed` or `captain_request_not_found`. Every refusal appends nothing.
 
 | Operation | Own check | Entry |
@@ -48,7 +50,7 @@ Every operation needs a non-empty actor subject and kind (`Retire` acts as the s
 
 ## No authorization in the store
 
-**The store performs NO authorization for `Answer`, `Dismiss` or `Retire` (approval condition C6 d).** The callers (#5934) must refuse agent, run-bound, seat and dispatcher subjects, and must derive `NotSittingCaptain`, `Confirmed` and `CredentialKind` server-side. Only the evaluator (#5935) may call `Retire`. `Withdraw`'s raiser check is the only identity check inside the package, and the caller still owns raise eligibility and the `write:stages` check (D4).
+**The store performs NO authorization for `Answer`, `Dismiss` or `Retire` (approval condition C6 d).** The callers (#5934) must refuse agent, run-bound, seat and dispatcher subjects, and must derive `NotSittingCaptain`, `Confirmed` and `CredentialKind` server-side. Only the evaluator (`evaluate.go`) may call `Retire`. `Withdraw`'s raiser check is the only identity check inside the package, and the caller still owns raise eligibility and the `write:stages` check (D4).
 
 ## `Retire` and its `Recheck` contract
 
@@ -77,5 +79,6 @@ Each control was mutated, run, observed red and restored. The PR's counterfactua
 | D3 flags and passthroughs | `TestDesk_AnswerRecordsFlagsAndCredential` | hard-code `answered_by_raiser`, `non_session_credential`, `not_sitting_captain` or `confirmed` false |
 | `Recheck` required, result, evidence, deadline, declared predicate, `superseded` refused | `TestDesk_RetireRequiresRecheck` | drop each check |
 | lock-key separation | `TestLockKeys_DomainSeparated` | drop the length prefix; drop the account |
+| observer fires after commit, once, never on a refusal | `TestDesk_TerminalObserverFiresAfterCommit` | fire inside the transaction: the observer's pool read sees the request open |
 
 The racing test's barrier (approval condition C5) releases an op that passed the chain check as soon as every other op is past its check or observed waiting on that request's advisory lock in `pg_locks` (`granted = false`). Five seconds is only a backstop; on correct code each iteration takes about 0.1 s.

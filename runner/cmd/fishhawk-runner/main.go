@@ -120,8 +120,15 @@ type uploadClient interface {
 
 // newUploadClient returns the production uploadClient for the
 // given backend URL. Overridable by tests.
+//
+// It sets the ADR-160 D3 supply switch (FISHHAWK_RUNNER_SPEC_PROVISIONERS,
+// exactly "1", #5990) on the client, so every client this runner builds — the
+// prompt fetch and every ship — advertises upload.CapabilitySpecProvisioner
+// consistently, and only when the operator switched supply on at launch.
 var newUploadClient = func(baseURL string) uploadClient {
-	return upload.New(baseURL)
+	c := upload.New(baseURL)
+	c.SpecProvisioners = specProvisionersEnabled(os.Getenv)
+	return c
 }
 
 func main() {
@@ -1652,7 +1659,23 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		// to the runner cwd (os/exec semantics), preserving prior behavior.
 		// A declared but unregistered provisioner fails category-C
 		// acceptance_provisioner_unregistered here, before any spawn.
-		gcfg := previewGateConfigFor(os.Getenv, acceptanceProvisioner)
+		//
+		// Resolution order (ADR-160 D4, #5990): a served acceptance_provision
+		// (the stage's target.provision) is the ONLY command source for its
+		// stage. specProvisionGateConfig builds the gate config from the served
+		// block alone (source spec_argv) and never reads the named registry's
+		// or the legacy pair's values, so a supply-off, checkout-mismatch,
+		// provision or identity refusal never falls back to either. Only a
+		// stage served no block resolves through previewGateConfigFor
+		// (declared name → registry, `none`, else the legacy pair), and the gate
+		// logs acceptance_provisioner_deprecated_source for those on a runner
+		// dispatched with a working_dir.
+		var gcfg previewGateConfig
+		if acceptanceReplayIn.provision != nil {
+			gcfg = specProvisionGateConfig(os.Getenv, os.Environ(), acceptanceReplayIn.provision)
+		} else {
+			gcfg = previewGateConfigFor(os.Getenv, acceptanceProvisioner)
+		}
 		gcfg.hookDir = dispatchWorkingDir
 		if stageEnv != nil {
 			gcfg.stageEnv = stageEnv.lease.Env()

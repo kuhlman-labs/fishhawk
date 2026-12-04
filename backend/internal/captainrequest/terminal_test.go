@@ -649,3 +649,36 @@ func TestNewDesk_DefaultsAndNoHooks(t *testing.T) {
 		t.Errorf("Limits = %+v, want %+v", got, lim)
 	}
 }
+
+// TestDesk_TerminalObserverFiresAfterCommit (ADR-159 D4 Cascade): the
+// request-terminal observer fires once per successful terminal operation,
+// AFTER its transaction committed (a pool read inside the observer already
+// sees the request closed), and a refused operation fires nothing.
+// COUNTERFACTUAL: fire the observer inside closeLocked's transaction -> the
+// pool read sees the request open -> red; fire it on a refusal -> 2 calls ->
+// red.
+func TestDesk_TerminalObserverFiresAfterCommit(t *testing.T) {
+	f := newDeskFixture(t, Options{})
+	ctx := context.Background()
+	id := f.seed(t, actionBody("o/r"))
+	var (
+		calls   int
+		sawOpen bool
+	)
+	f.desk.setTerminalObserver(func(ctx context.Context, account *uuid.UUID, repository string, got ID) {
+		calls++
+		r, err := loadRequest(ctx, f.pool, account, repository, got)
+		if err != nil || r.Open() {
+			sawOpen = true
+		}
+	})
+	if _, err := f.desk.Withdraw(ctx, closeBy(f, raiser, id)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.desk.Dismiss(ctx, closeBy(f, captain, id)); !errors.Is(err, ErrClosed) {
+		t.Fatalf("second close: %v, want ErrClosed", err)
+	}
+	if calls != 1 || sawOpen {
+		t.Fatalf("observer calls %d (saw open %v), want 1 after commit", calls, sawOpen)
+	}
+}

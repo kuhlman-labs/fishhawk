@@ -823,3 +823,121 @@ func TestAcceptanceTargetGate_Release_DirtyDeployedTargetStale(t *testing.T) {
 		t.Fatalf("reason = %q (%s), want %q", reason, detail, acceptanceReasonTargetStale)
 	}
 }
+
+// --- deprecated provisioner sources (ADR-160 D4 / #5990) --------------------
+
+// deprecatedGate runs the gate over a config resolved by previewGateConfigFor
+// from env (a fixed, verified target) with the given hookDir.
+func deprecatedGate(t *testing.T, env map[string]string, declared, hookDir string) string {
+	t.Helper()
+	ts, _ := healthzServer(t, 200, `{"git_sha":"abc1234"}`)
+	gcfg := previewGateConfigFor(func(k string) string { return env[k] }, declared)
+	gcfg.hookDir = hookDir
+	gcfg.readyTimeout = 300 * time.Millisecond
+	gcfg.pollInterval = 20 * time.Millisecond
+	var log strings.Builder
+	if teardown, _, _ := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log); teardown != nil {
+		teardown()
+	}
+	return log.String()
+}
+
+func TestAcceptanceTargetGate_DeprecatedSource_LoggedWithWorkingDir(t *testing.T) {
+	for _, tc := range []struct {
+		name, declared, source string
+		env                    map[string]string
+	}{
+		{"named", "dev_preview", provisionerSourceSpec, map[string]string{"FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD": "true # CMD-SENTINEL"}},
+		{"named_unregistered", "dev_preview", provisionerSourceSpec, map[string]string{}},
+		{"legacy_env", "", provisionerSourceLegacyEnv, map[string]string{previewCmdEnv: "true # CMD-SENTINEL"}},
+	} {
+		for _, sw := range []string{"", "1"} {
+			t.Run(tc.name+"/switch="+sw, func(t *testing.T) {
+				env := map[string]string{specProvisionersEnv: sw}
+				for k, v := range tc.env {
+					env[k] = v
+				}
+				log := deprecatedGate(t, env, tc.declared, t.TempDir())
+				line := ""
+				for _, l := range strings.Split(log, "\n") {
+					if strings.Contains(l, `"event":"`+acceptanceEventProvisionerDeprecatedSource+`"`) {
+						line = l
+					}
+				}
+				if line == "" {
+					t.Fatalf("no %s line:\n%s", acceptanceEventProvisionerDeprecatedSource, log)
+				}
+				for _, want := range []string{`"replacement":"target.provision"`, `"source":"` + tc.source + `"`} {
+					if !strings.Contains(line, want) {
+						t.Errorf("line missing %s: %s", want, line)
+					}
+				}
+				hasPrecondition := strings.Contains(line, `"precondition":"FISHHAWK_RUNNER_SPEC_PROVISIONERS=1"`)
+				if hasPrecondition != (sw != "1") {
+					t.Errorf("precondition named=%v with switch %q: %s", hasPrecondition, sw, line)
+				}
+				if strings.Contains(log, "CMD-SENTINEL") {
+					t.Errorf("a command value was logged:\n%s", log)
+				}
+			})
+		}
+	}
+}
+
+func TestAcceptanceTargetGate_DeprecatedSource_NotLoggedWithoutWorkingDir(t *testing.T) {
+	for _, tc := range []struct {
+		name, declared string
+		env            map[string]string
+	}{
+		{"named", "dev_preview", map[string]string{"FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD": "true"}},
+		{"legacy_env", "", map[string]string{previewCmdEnv: "true"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := deprecatedGate(t, tc.env, tc.declared, "")
+			if !strings.Contains(log, `"event":"acceptance_provisioner_resolved"`) {
+				t.Fatalf("gate did not resolve:\n%s", log)
+			}
+			if strings.Contains(log, acceptanceEventProvisionerDeprecatedSource) {
+				t.Errorf("a runner dispatched without a working_dir logged the deprecation:\n%s", log)
+			}
+		})
+	}
+}
+
+func TestAcceptanceTargetGate_DeprecatedSource_NotLoggedForNoneOrUnconfigured(t *testing.T) {
+	for _, tc := range []struct{ name, declared string }{{"none", provisionerNone}, {"unconfigured", ""}} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := deprecatedGate(t, map[string]string{}, tc.declared, t.TempDir())
+			if strings.Contains(log, acceptanceEventProvisionerDeprecatedSource) {
+				t.Errorf("source %s logged the deprecation:\n%s", tc.name, log)
+			}
+		})
+	}
+}
+
+// Named and `none` stages keep warn-and-proceed on an unverifiable target;
+// only a target.provision stage refuses it (ADR-160 D7).
+func TestAcceptanceTargetGate_NamedProvisioner_UnverifiableStillWarns(t *testing.T) {
+	ts, _ := healthzServer(t, 200, `{"git_sha":""}`)
+	for _, tc := range []struct {
+		name, declared string
+		env            map[string]string
+	}{
+		{"named", "dev_preview", map[string]string{"FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD": "true", specProvisionersEnv: "1"}},
+		{"none", provisionerNone, map[string]string{specProvisionersEnv: "1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gcfg := previewGateConfigFor(func(k string) string { return tc.env[k] }, tc.declared)
+			gcfg.readyTimeout = 200 * time.Millisecond
+			gcfg.pollInterval = 20 * time.Millisecond
+			var log strings.Builder
+			_, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
+			if reason != "" {
+				t.Fatalf("reason = %q (%s), want warn-and-proceed", reason, detail)
+			}
+			if !strings.Contains(log.String(), `"event":"acceptance_target_unverified"`) {
+				t.Errorf("missing acceptance_target_unverified warn:\n%s", log.String())
+			}
+		})
+	}
+}

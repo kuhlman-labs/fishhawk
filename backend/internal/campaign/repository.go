@@ -785,3 +785,24 @@ type Repository interface {
 type AccountGetter interface {
 	GetCampaignAccountID(ctx context.Context, id uuid.UUID) (string, error)
 }
+
+// TerminalCampaignObserver is called with the committed campaign after
+// TransitionCampaign lands in a terminal state (completed, failed, cancelled;
+// #5935). The run package's TerminalRunObserver contract applies: it runs
+// POST-COMMIT and synchronously on the caller's goroutine, it is best-effort
+// (it returns nothing, so it can never fail or roll back the transition), and
+// it may fire again for a same-state re-application, so it must be idempotent.
+// fishhawkd wires it, through captainrequest.InstallRetirementHooks, to the
+// captain-request evaluator's campaign_terminal hook.
+type TerminalCampaignObserver func(ctx context.Context, c *Campaign)
+
+// TerminalCampaignObservable is an OPTIONAL capability on the concrete
+// postgres repo (#5935): install (or, with nil, clear) the campaign-terminal
+// observer. Only TransitionCampaign fires it; ReopenCampaignForItemRestart
+// moves a campaign OUT of a terminal state and does not. A terminal write
+// outside TransitionCampaign is repaired by the captain-request sweep.
+//
+// Kept OFF the Repository interface so in-memory fakes keep compiling.
+type TerminalCampaignObservable interface {
+	SetCampaignTerminalObserver(TerminalCampaignObserver)
+}
