@@ -4093,7 +4093,9 @@ components:
             (E85.4 / #4147). The slice-reviews block adds `slice_reviews` when
             a coverage read failed (the block is omitted), or a recovery read
             failed or the round moved between the two reads (that entry
-            reports `rerun_eligibility: unknown`), ADR-140 D6 (#5047).
+            reports `rerun_eligibility: unknown`), ADR-140 D6 (#5047). The
+            demand-sources block adds `demand_sources_recorded` when its read,
+            or the decode of any of its rows, failed (ADR-161 D6 / #5996).
         slice_reviews_lost:
           type: array
           items: { $ref: '#/components/schemas/GateViewSliceReviewLost' }
@@ -4115,6 +4117,8 @@ components:
           $ref: '#/components/schemas/GateViewReviewHeadMismatch'
         gate_isolation:
           $ref: '#/components/schemas/GateViewGateIsolation'
+        demand_sources:
+          $ref: '#/components/schemas/GateViewDemandSources'
         captain:
           $ref: '#/components/schemas/GateViewCaptain'
         precedent:
@@ -6050,6 +6054,75 @@ components:
           type: integer
           format: int64
           description: Audit sequence of the row that recorded `worst_class`.
+
+    GateViewDemandSources:
+      type: object
+      description: |
+        ADR-161 D6 / #5996. Where each migrated repository demand field came
+        from, per stage. Distilled from the stage-scoped
+        `demand_sources_recorded` audit rows the trace handler appends at RAW
+        upload from the bundle's `gate_evidence.demand_sources` member, after
+        normalizing it fail-closed: a field outside the spec-path charset (or
+        over 200 bytes) is dropped; a source outside `spec` | `host_fallback` |
+        `default`, or `spec` without a `stage` | `workflow` level, is recorded
+        `unreported`. Every runner field the deprecated-configuration registry
+        registers for the stage's kind that the runner did not report (an
+        older runner, a missing `gate_evidence` or member, an omitted field)
+        is appended as `unreported`, never as honoured. A row carries at most
+        32 reported entries plus the registered runner fields for the stage
+        kind; a re-POST of the same raw bundle for the same stage is
+        deduplicated on `stage_id` + `content_hash`. Run-level: the
+        `stage_kind` filter does not apply. Omitted when no row was recorded;
+        omitted with a `demand_sources_recorded` `history_gaps` entry when the
+        read, or the decode of ANY row, fails — never built from a partial
+        read.
+      required: [stages]
+      properties:
+        stages:
+          type: array
+          description: One entry per stage that recorded demand sources, its NEWEST row, ordered by that row's sequence.
+          items: { $ref: '#/components/schemas/GateViewDemandSourcesStage' }
+
+    GateViewDemandSourcesStage:
+      type: object
+      required: [stage_id, sequence, recorded_at, sources]
+      properties:
+        stage_id:
+          type: string
+          description: The stage whose demand sources the row records.
+        sequence:
+          type: integer
+          format: int64
+          description: Audit sequence of the stage's newest `demand_sources_recorded` row.
+        recorded_at:
+          type: string
+          format: date-time
+          description: When the row was recorded (raw trace upload).
+        sources:
+          type: array
+          items: { $ref: '#/components/schemas/GateViewDemandSource' }
+
+    GateViewDemandSource:
+      type: object
+      required: [field, source]
+      properties:
+        field:
+          type: string
+          description: The workflow-spec field path the stage resolved.
+        source:
+          type: string
+          enum: [spec, host_fallback, default, unreported]
+          description: Where the value came from. `unreported` means the runner did not report the field or reported it outside the vocabulary; it is never read as honoured.
+        level:
+          type: string
+          enum: [stage, workflow]
+          description: The spec level that declared the field; only on `spec`.
+        variable:
+          type: string
+          description: The deprecated host variable NAME that supplied the value (never its value); only on `host_fallback`, and only when it matches `^FISHHAWKD?_[A-Z0-9_]+$`.
+        declared_unhonored:
+          type: boolean
+          description: The spec declared the field but the runner could not honour it, so the field's opted-in fallback applied.
 
     GateViewReviewHeadMismatch:
       type: object

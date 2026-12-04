@@ -1270,6 +1270,15 @@ type GateView struct {
 	// entry), or against an older backend. The json tag MUST byte-match the
 	// backend's gateViewResponse or the block silently decodes to nil.
 	GateIsolation *gateViewGateIsolation `json:"gate_isolation,omitempty"`
+	// DemandSources mirrors the backend's gate-view demand_sources block
+	// (ADR-161 D6 / #5996): per stage, the NEWEST demand_sources_recorded row —
+	// where each migrated repository demand field came from (spec with a
+	// stage | workflow level, host_fallback naming the deprecated variable,
+	// default, or unreported). Omitted (nil) when no row was recorded, the read
+	// degraded (a demand_sources_recorded history_gaps entry), or against an
+	// older backend. The json tag MUST byte-match the backend's
+	// gateViewResponse or the block silently decodes to nil.
+	DemandSources *gateViewDemandSources `json:"demand_sources,omitempty" jsonschema:"per stage, where each migrated repository demand field came from (spec | host_fallback | default | unreported); omitted when no stage recorded one"`
 	// Captain mirrors the backend's gate-view captain block (E76.3 / #3766,
 	// ADR-083 rule 4): the repository's current captain and the non-captain
 	// approval note. INFORMATIONAL — never an input to quorum or eligibility.
@@ -1664,6 +1673,32 @@ type gateViewGateIsolation struct {
 	WorstClass           string    `json:"worst_class" jsonschema:"the most severe class recorded on ANY stage of the run (refused > fallback > container), so an earlier fallback or refusal is never masked by a later container stage"`
 	WorstStageID         string    `json:"worst_stage_id" jsonschema:"the stage that recorded worst_class (the newest such stage on a tie)"`
 	WorstSequence        int64     `json:"worst_sequence" jsonschema:"audit sequence of the row that recorded worst_class"`
+}
+
+// gateViewDemandSources mirrors the backend's gateViewDemandSources (ADR-161
+// D6 / #5996). The json tags MUST byte-match the backend or each field
+// silently decodes to its zero value (the #371-class
+// hand-maintained-wire-mirror trap). Deliberately UNEXPORTED — same rationale
+// as gateViewReviewDiffTruncated.
+type gateViewDemandSources struct {
+	Stages []gateViewDemandSourcesStage `json:"stages" jsonschema:"one entry per stage that recorded demand sources, its NEWEST row, in sequence order"`
+}
+
+// gateViewDemandSourcesStage mirrors the backend's gateViewDemandSourcesStage.
+type gateViewDemandSourcesStage struct {
+	StageID    string                 `json:"stage_id" jsonschema:"the stage whose demand sources this row records"`
+	Sequence   int64                  `json:"sequence" jsonschema:"audit sequence of the stage's newest demand_sources_recorded row"`
+	RecordedAt time.Time              `json:"recorded_at" jsonschema:"when the row was recorded (raw trace upload)"`
+	Sources    []gateViewDemandSource `json:"sources" jsonschema:"at most 32 runner-reported entries, then one unreported entry per registered runner field for the stage kind the runner did not report"`
+}
+
+// gateViewDemandSource mirrors the backend's demandSourceEntry.
+type gateViewDemandSource struct {
+	Field             string `json:"field" jsonschema:"the workflow-spec field path the stage resolved"`
+	Source            string `json:"source" jsonschema:"spec | host_fallback | default | unreported — unreported means the runner did not report the field or reported it outside the vocabulary; never read it as honoured"`
+	Level             string `json:"level,omitempty" jsonschema:"stage | workflow — the spec level that declared the field; only on spec"`
+	Variable          string `json:"variable,omitempty" jsonschema:"the deprecated host variable NAME that supplied the value (never its value); only on host_fallback"`
+	DeclaredUnhonored bool   `json:"declared_unhonored,omitempty" jsonschema:"the spec declared the field but this runner could not honour it, so the field's opted-in fallback applied"`
 }
 
 // gateViewReviewDiffTruncated mirrors the backend's gateViewReviewDiffTruncated

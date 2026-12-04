@@ -481,6 +481,18 @@ func SeedManifest() Manifest {
 				Mode:     ModeExact,
 			},
 			{
+				// The runner's record of where each migrated repository demand
+				// field came from (ADR-161 D6 / #5996), folded into
+				// gate_evidence.demand_sources and decoded by the backend for
+				// the demand_sources_recorded audit row. ModeExact: both sides
+				// are flat leaves; the bytes are ALSO pinned by the shared
+				// golden testdata/wire/demand_sources_evidence.json.
+				Name: "demand_source_evidence", Anchor: "#5996",
+				Emitter:  Endpoint{File: runnerGateEvidenceGo, Type: "demandSourceEvidence"},
+				Consumer: Endpoint{File: bundleGo, Type: "DemandSourceEvidence"},
+				Mode:     ModeExact,
+			},
+			{
 				// The runner's stage-progress heartbeat (#2541), carrying the
 				// optional agent/gate phase fields (#4023). ModeExact: a flat
 				// leaf the backend decodes under DisallowUnknownFields, so a
