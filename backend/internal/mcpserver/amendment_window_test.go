@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,12 +27,12 @@ import (
 //     literal it is forbidden to name.
 //
 // go test runs with the package directory as the working directory, so a plain
-// ReadDir(".") enumerates the source files and README beside them.
-func operatorFacingSources(t *testing.T) []string {
-	t.Helper()
+// ReadDir(".") enumerates the source files and README beside them. No test in
+// this package changes the working directory, so the walk is seam-free.
+func operatorFacingSources() ([]string, error) {
 	entries, err := os.ReadDir(".")
 	if err != nil {
-		t.Fatalf("read package dir: %v", err)
+		return nil, fmt.Errorf("read package dir: %w", err)
 	}
 	var files []string
 	for _, e := range entries {
@@ -50,7 +51,7 @@ func operatorFacingSources(t *testing.T) []string {
 			files = append(files, name)
 		}
 	}
-	return files
+	return files, nil
 }
 
 type wordingFinding struct {
@@ -60,16 +61,26 @@ type wordingFinding struct {
 	name   string
 }
 
-// walkAmendmentWordingFindings runs staleAmendmentWordingFindings over every
-// line of every operator-facing source and collects the findings. Shared by the
-// two done-means guard tests so each reports its own failure mode independently.
-func walkAmendmentWordingFindings(t *testing.T) []wordingFinding {
-	t.Helper()
+// The repository walk is memoized once per process (#5817): both guard tests
+// read the same findings, and the walk reads only committed source files.
+var (
+	toolRegCacheWordingOnce     sync.Once
+	toolRegCacheWordingFindings []wordingFinding
+	toolRegCacheWordingErr      error
+)
+
+// toolRegCacheScanWording runs staleAmendmentWordingFindings over every line of
+// every operator-facing source and collects the findings.
+func toolRegCacheScanWording() ([]wordingFinding, error) {
+	files, err := operatorFacingSources()
+	if err != nil {
+		return nil, err
+	}
 	var out []wordingFinding
-	for _, f := range operatorFacingSources(t) {
+	for _, f := range files {
 		data, err := os.ReadFile(f)
 		if err != nil {
-			t.Fatalf("read %s: %v", f, err)
+			return nil, fmt.Errorf("read %s: %w", f, err)
 		}
 		for i, line := range strings.Split(string(data), "\n") {
 			for _, name := range staleAmendmentWordingFindings(line) {
@@ -77,7 +88,21 @@ func walkAmendmentWordingFindings(t *testing.T) []wordingFinding {
 			}
 		}
 	}
-	return out
+	return out, nil
+}
+
+// walkAmendmentWordingFindings returns a private copy of the memoized findings.
+// Shared by the two done-means guard tests so each reports its own failure mode
+// independently. A failed walk fails every caller with its error.
+func walkAmendmentWordingFindings(t *testing.T) []wordingFinding {
+	t.Helper()
+	toolRegCacheWordingOnce.Do(func() {
+		toolRegCacheWordingFindings, toolRegCacheWordingErr = toolRegCacheScanWording()
+	})
+	if toolRegCacheWordingErr != nil {
+		t.Fatalf("walk operator-facing sources: %v", toolRegCacheWordingErr)
+	}
+	return append([]wordingFinding(nil), toolRegCacheWordingFindings...)
 }
 
 // TestNoRetiredProceedAsDeniedWording is a #2617 done-means guard: no
@@ -86,6 +111,7 @@ func walkAmendmentWordingFindings(t *testing.T) []wordingFinding {
 // and README — so a comment-only / no-op touch that leaves the retired wording
 // in place fails here, which the scope-completeness gate cannot catch.
 func TestNoRetiredProceedAsDeniedWording(t *testing.T) {
+	t.Parallel()
 	for _, f := range walkAmendmentWordingFindings(t) {
 		if f.name == findingProceedAsDenied {
 			t.Errorf("%s:%d carries retired proceed-as-denied wording: %q", f.file, f.lineNo, strings.TrimSpace(f.line))
@@ -97,6 +123,7 @@ func TestNoRetiredProceedAsDeniedWording(t *testing.T) {
 // stale ~5-minute figure. Separate from the wording guard so each failure mode
 // reports independently.
 func TestNoStaleAmendmentWindowFigure(t *testing.T) {
+	t.Parallel()
 	for _, f := range walkAmendmentWordingFindings(t) {
 		if f.name == findingStaleFigure {
 			t.Errorf("%s:%d carries a stale ~5-minute amendment window figure: %q", f.file, f.lineNo, strings.TrimSpace(f.line))
@@ -109,6 +136,7 @@ func TestNoStaleAmendmentWindowFigure(t *testing.T) {
 // marker) fires only there — and that the figure regexp does not false-positive
 // on stage_wait.go's "~5.5 minutes" nor on a bare "5 minute" (condition 4).
 func TestStaleWordingHistoricalExemptionIsNarrow(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name    string
 		line    string
@@ -275,8 +303,11 @@ func TestAwaitStageAmendmentMessageRendersWindowConstant(t *testing.T) {
 //
 // Per condition 2 the mutation value is derived (orig+2), never a hardcoded 17:
 // a literal target would make both arms vacuous if the window were ever
-// legitimately set to that value. The var is restored via t.Cleanup and the
-// package uses no t.Parallel(), so the mutation cannot leak across tests.
+// legitimately set to that value. The var is restored via t.Cleanup, and this
+// test never calls t.Parallel(), so Go finishes it before any parallel test
+// resumes and the mutation cannot leak across tests. It reads the UNCACHED
+// toolRegCacheFreshDescriptions: the cached listing is built at package init
+// and would not follow the mutation.
 func TestToolDescriptionsRenderWindowConstant(t *testing.T) {
 	orig := amendmentPollWindowMinutes
 	t.Cleanup(func() { amendmentPollWindowMinutes = orig })
@@ -290,7 +321,7 @@ func TestToolDescriptionsRenderWindowConstant(t *testing.T) {
 	mutatedAdj := fmt.Sprintf("~%d-minute", mutated)
 
 	amendmentPollWindowMinutes = mutated
-	descByName := listToolDescriptions(t)
+	descByName := toolRegCacheFreshDescriptions(t)
 
 	// POSITIVE arm: the three descriptions that render the figure must follow the
 	// mutated value. await_stage renders BOTH forms (the adjectival poll window and
@@ -339,6 +370,7 @@ func TestToolDescriptionsRenderWindowConstant(t *testing.T) {
 // backend/internal/mcpserver/README.md's "proceeds as denied" sentence survived
 // #2601 and #2617 untouched.
 func TestStaleAmendmentWording_MatchesBareAsDenied(t *testing.T) {
+	t.Parallel()
 	// The historical README:282 sentence, verbatim in shape.
 	const stale = "the child proceeds as denied and ships an inferior fallback"
 	got := staleAmendmentWordingFindings(stale)

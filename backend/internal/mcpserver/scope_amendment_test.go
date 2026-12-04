@@ -14,6 +14,7 @@ import (
 // --- fishhawk_list_scope_amendments / fishhawk_decide_scope_amendment (#961) ---
 
 func TestListScopeAmendments_HappyPath(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 	runID := uuid.New()
@@ -46,6 +47,7 @@ func TestListScopeAmendments_HappyPath(t *testing.T) {
 }
 
 func TestListScopeAmendments_EmptyRun(t *testing.T) {
+	t.Parallel()
 	_, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 
@@ -61,6 +63,7 @@ func TestListScopeAmendments_EmptyRun(t *testing.T) {
 }
 
 func TestListScopeAmendments_InvalidUUID(t *testing.T) {
+	t.Parallel()
 	_, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 
@@ -73,6 +76,7 @@ func TestListScopeAmendments_InvalidUUID(t *testing.T) {
 }
 
 func TestDecideScopeAmendment_ApproveThreadsBody(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 	runID := uuid.New()
@@ -106,6 +110,7 @@ func TestDecideScopeAmendment_ApproveThreadsBody(t *testing.T) {
 }
 
 func TestDecideScopeAmendment_RejectsBadDecisionBeforeHTTP(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 	amendmentID := uuid.New()
@@ -124,6 +129,7 @@ func TestDecideScopeAmendment_RejectsBadDecisionBeforeHTTP(t *testing.T) {
 }
 
 func TestDecideScopeAmendment_BackendErrorsSurfaced(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		status  int
@@ -163,6 +169,7 @@ func TestDecideScopeAmendment_BackendErrorsSurfaced(t *testing.T) {
 }
 
 func TestListScopeAmendments_BudgetExhaustedErrorSurfaced(t *testing.T) {
+	t.Parallel()
 	// The amendment_budget_exhausted code originates on the agent's
 	// POST, but an operator-side list against a failed backend must
 	// surface the envelope code the same way.
@@ -184,6 +191,7 @@ func TestListScopeAmendments_BudgetExhaustedErrorSurfaced(t *testing.T) {
 func headroomInt(v int) *int { return &v }
 
 func TestListScopeAmendments_OverCapHeadroom_RendersWarning(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 	runID := uuid.New()
@@ -227,6 +235,7 @@ func TestListScopeAmendments_OverCapHeadroom_RendersWarning(t *testing.T) {
 }
 
 func TestListScopeAmendments_UnderCapOrFieldsAbsent_NoWarning(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 	runID := uuid.New()
@@ -259,6 +268,7 @@ func TestListScopeAmendments_UnderCapOrFieldsAbsent_NoWarning(t *testing.T) {
 }
 
 func TestDecideScopeAmendment_OverCapHeadroom_RendersWarning(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 	runID := uuid.New()
@@ -293,6 +303,7 @@ func TestDecideScopeAmendment_OverCapHeadroom_RendersWarning(t *testing.T) {
 }
 
 func TestDecideScopeAmendment_FieldsAbsent_NoWarning(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 	runID := uuid.New()
@@ -328,29 +339,8 @@ func TestDecideScopeAmendment_FieldsAbsent_NoWarning(t *testing.T) {
 // red; drop the binding sentence from the description and the positive anchors
 // go red.
 func TestDecideScopeAmendment_DescriptionStatesApprovalBinding(t *testing.T) {
-	ctx := context.Background()
-	cfg := config{backendURL: "http://localhost:8080", apiToken: "tok"}
-	srv := buildServer(cfg)
-	resolver := &runResolver{api: newAPIClient(cfg), getenv: envFuncFromMap(nil)}
-	registerTools(srv, resolver)
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := srv.Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatalf("server connect: %v", err)
-	}
-	defer serverSession.Close()
-	clientSession, err := client.Connect(ctx, clientTransport, nil)
-	if err != nil {
-		t.Fatalf("client connect: %v", err)
-	}
-	defer clientSession.Close()
-
-	res, err := clientSession.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatalf("ListTools: %v", err)
-	}
+	t.Parallel()
+	res := &mcp.ListToolsResult{Tools: toolRegCacheTools(t)}
 	var tool *mcp.Tool
 	for _, tl := range res.Tools {
 		if tl.Name == "fishhawk_decide_scope_amendment" {
@@ -411,29 +401,8 @@ func TestDecideScopeAmendment_DescriptionStatesApprovalBinding(t *testing.T) {
 // (fishhawk_await_stage's description is pinned by
 // TestAwaitStageToolDescription_NamesAmendmentRelease.)
 func TestScopeAmendmentTools_DescriptionsQualifyLapse(t *testing.T) {
-	ctx := context.Background()
-	cfg := config{backendURL: "http://localhost:8080", apiToken: "tok"}
-	srv := buildServer(cfg)
-	resolver := &runResolver{api: newAPIClient(cfg), getenv: envFuncFromMap(nil)}
-	registerTools(srv, resolver)
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := srv.Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatalf("server connect: %v", err)
-	}
-	defer serverSession.Close()
-	clientSession, err := client.Connect(ctx, clientTransport, nil)
-	if err != nil {
-		t.Fatalf("client connect: %v", err)
-	}
-	defer clientSession.Close()
-
-	res, err := clientSession.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatalf("ListTools: %v", err)
-	}
+	t.Parallel()
+	res := &mcp.ListToolsResult{Tools: toolRegCacheTools(t)}
 	desc := map[string]string{}
 	for _, tl := range res.Tools {
 		desc[tl.Name] = strings.Join(strings.Fields(tl.Description), " ")
@@ -483,28 +452,7 @@ func TestScopeAmendmentTools_DescriptionsQualifyLapse(t *testing.T) {
 // an agent sees, not the Go struct tag (#5211 condition E4).
 func servedListAmendmentItemPropertyDescription(t *testing.T, property string) string {
 	t.Helper()
-	ctx := context.Background()
-	cfg := config{backendURL: "http://localhost:8080", apiToken: "tok"}
-	srv := buildServer(cfg)
-	registerTools(srv, &runResolver{api: newAPIClient(cfg), getenv: envFuncFromMap(nil)})
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := srv.Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatalf("server connect: %v", err)
-	}
-	t.Cleanup(func() { _ = serverSession.Close() })
-	clientSession, err := client.Connect(ctx, clientTransport, nil)
-	if err != nil {
-		t.Fatalf("client connect: %v", err)
-	}
-	t.Cleanup(func() { _ = clientSession.Close() })
-
-	res, err := clientSession.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatalf("ListTools: %v", err)
-	}
+	res := &mcp.ListToolsResult{Tools: toolRegCacheTools(t)}
 	for _, tool := range res.Tools {
 		if tool.Name != "fishhawk_list_scope_amendments" {
 			continue
@@ -562,6 +510,7 @@ func servedListAmendmentItemPropertyDescription(t *testing.T, property string) s
 // Counterfactual: deleting the union or own-diff sentence from the field tag
 // reddens the matching assertion.
 func TestScopeAmendment_EffectiveAfterApproval_DescriptionNamesWholePlanUnion(t *testing.T) {
+	t.Parallel()
 	desc := servedListAmendmentItemPropertyDescription(t, "effective_scope_files_after_approval")
 	for _, want := range []string{
 		"WHOLE-PLAN union",

@@ -174,6 +174,7 @@ func decodeArbitrationResponse(t *testing.T, w *httptest.ResponseRecorder) accep
 // against real Postgres records exactly one chained arbitration bound to the
 // outcome, and the response reports it.
 func TestAcceptanceArbitration_PG_HappyPath(t *testing.T) {
+	t.Parallel()
 	f, seq := newArbFixture(t)
 
 	w := f.post(t)
@@ -213,6 +214,7 @@ func TestAcceptanceArbitration_PG_HappyPath(t *testing.T) {
 // change normalizes the payload type on read, the test loses its determinism and
 // must be re-based on an explicit test seam.
 func TestAcceptanceArbitration_PG_IndexCollisionRecovery(t *testing.T) {
+	t.Parallel()
 	f, seq := newArbFixture(t)
 
 	acc := f.accID
@@ -263,6 +265,7 @@ func TestAcceptanceArbitration_PG_IndexCollisionRecovery(t *testing.T) {
 // row, with EXACTLY ONE of them already_recorded:false (the winner that actually
 // appended) and every other one true.
 func TestAcceptanceArbitration_PG_ConcurrentDuplicatePosts(t *testing.T) {
+	t.Parallel()
 	f, _ := newArbFixture(t)
 
 	const n = 8
@@ -326,6 +329,7 @@ func TestAcceptanceArbitration_PG_ConcurrentDuplicatePosts(t *testing.T) {
 // re-wedges the gate so the operator arbitrates B. That re-wedge is the correct
 // FAIL-CLOSED consequence of the legal ordering, not a defect.
 func TestAcceptanceArbitration_ArbitrationFirstOrdering(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f, outcomeA := newArbFixture(t)
 
@@ -422,6 +426,7 @@ func TestAcceptanceArbitration_ArbitrationFirstOrdering(t *testing.T) {
 // it is reported rather than failed if a loaded runner always resolves the same
 // way.
 func TestAcceptanceArbitration_PG_ConcurrentAnchorMove(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	const rounds = 20
 	sawSuperseded, sawNotApplicable, sawArbitrated := 0, 0, 0
@@ -518,6 +523,7 @@ func TestAcceptanceArbitration_PG_ConcurrentAnchorMove(t *testing.T) {
 // POST, so the in-transaction re-read refuses with 409
 // acceptance_outcome_superseded naming both sequences and writes nothing.
 func TestAcceptanceArbitration_PG_AnchorMovedRefuses(t *testing.T) {
+	t.Parallel()
 	f, stale := newArbFixture(t)
 	// The fast-path idempotence scan and the guards all evaluate the NEWEST
 	// outcome, so to reach the in-transaction anchor check with a STALE anchor

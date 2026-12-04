@@ -174,6 +174,7 @@ func mqeCode(t *testing.T, body []byte) string {
 // forge (D1). Counterfactual (dropping the UNIQUE constraint): merge-on-pass
 // claims again and merges pinned, two dispatches, RED.
 func TestMergeQueueE2E_H1InlineRetryDuringVerifyingDispatchesOnce(t *testing.T) {
+	t.Parallel()
 	w, m := newMQEWorld(t)
 	r := w.verified("h1", "h1")
 	m.inlineErr = errors.New("forge 500")
@@ -219,6 +220,7 @@ func TestMergeQueueE2E_H1InlineRetryDuringVerifyingDispatchesOnce(t *testing.T) 
 // (D3), so a later inline call answers 200 already_merged, never 409, with no
 // dispatch. Every order ends with exactly one forge dispatch at most.
 func TestMergeQueueE2E_InlineVsMergeOnPassMergeOnce(t *testing.T) {
+	t.Parallel()
 	t.Run("a entry passed: named refusal, pump merges", func(t *testing.T) {
 		w, m := newMQEWorld(t)
 		r := w.verified("a", "h1")
@@ -294,6 +296,7 @@ func TestMergeQueueE2E_InlineVsMergeOnPassMergeOnce(t *testing.T) {
 // forge; a re-invoke whose PR has not merged meets the claim, answers 409
 // merge_already_dispatched and never calls the forge again (D1).
 func TestMergeQueueE2E_InlineDispatchClaimsAndRefusesSecond(t *testing.T) {
+	t.Parallel()
 	w, m := newMQEWorld(t)
 	r := w.verified("i", "h1")
 	if resp := w.mergeRun(r); resp.Code != http.StatusOK {
@@ -314,6 +317,7 @@ func TestMergeQueueE2E_InlineDispatchClaimsAndRefusesSecond(t *testing.T) {
 // TestMergeQueueE2E_ExistingClaimButMergedAnswersAlreadyMerged: an existing
 // claim whose PR has landed answers already_merged, not 409 (D1).
 func TestMergeQueueE2E_ExistingClaimButMergedAnswersAlreadyMerged(t *testing.T) {
+	t.Parallel()
 	w, m := newMQEWorld(t)
 	r := w.verified("l", "h1")
 	if _, err := w.store.ClaimMergeDispatch(context.Background(), r.id, mergequeue.DispatchPathDelegated, "h1"); err != nil {
@@ -341,6 +345,7 @@ func TestMergeQueueE2E_ExistingClaimButMergedAnswersAlreadyMerged(t *testing.T) 
 // nothing, so it RELEASES the inline claim and the re-invoke, once the checks
 // pass, claims again and dispatches. Against the real postgres ledger.
 func TestMergeQueueE2E_InlineChecksPendingThenRetryMerges(t *testing.T) {
+	t.Parallel()
 	w, m := newMQEWorld(t)
 	r := w.verified("cp", "h1")
 	m.mu.Lock()
@@ -391,6 +396,7 @@ func mqeErrorDetails(t *testing.T, body []byte) (code, msg string, details map[s
 // admitted and the claim records. Counterfactual: passing "" at the
 // merge_run.go call site records an empty pin, RED.
 func TestMergeQueueE2E_InlineDispatchPinsGateHead(t *testing.T) {
+	t.Parallel()
 	w, m := newMQEWorld(t)
 	r := w.verified("pin", "h1")
 	if resp := w.mergeRun(r); resp.Code != http.StatusOK {
@@ -420,6 +426,7 @@ func TestMergeQueueE2E_InlineDispatchPinsGateHead(t *testing.T) {
 // merge_dispatch_failed; neutralising mergeDispatchHeadMismatchUncertain
 // releases the graphql_reread claim (re-invoke 200), RED.
 func TestMergeQueueE2E_InlineHeadMovedRefusalReleasesClaim(t *testing.T) {
+	t.Parallel()
 	const uncertainClause = "does not prove the forge applied nothing"
 	for _, tc := range []struct {
 		name         string
@@ -534,6 +541,7 @@ func (mqeReleaseFailQueue) ReleaseMergeDispatch(context.Context, mergequeue.Disp
 // claim is never stranded as 'dispatched'; a re-invoke is refused (no
 // automatic redispatch) and the operator re-arm DELETE then admits one.
 func TestMergeQueueE2E_InlineCancelledRequestLeavesDispatchFailed(t *testing.T) {
+	t.Parallel()
 	w, m := newMQEWorld(t)
 	r := w.verified("cx", "h1")
 	ctx, cancel := context.WithCancel(context.Background())
@@ -621,6 +629,7 @@ func (w *mqmWorld) requirePuts(want ...string) {
 // second advances onto that base, passes there and merges pinned to the new
 // head, with no human act in between (the pass is the runner's verdict).
 func TestMergeQueueE2E_TwoPRsMergeBackToBack(t *testing.T) {
+	t.Parallel()
 	w := newMQELineWorld(t)
 	a := w.seed("a", "a1", []byte(mcvUndelegatedSpecYAML))
 	b := w.seed("b", "b1", []byte(mcvUndelegatedSpecYAML))
@@ -654,6 +663,7 @@ func TestMergeQueueE2E_TwoPRsMergeBackToBack(t *testing.T) {
 // no-episode pre-filter, its in-lock ApprovalWait (COALESCE) STAMPS a fresh
 // anchor on an entry that never waited, RED.
 func TestMergeQueueE2E_BaseMovesBetweenPassAndMergeReadvances(t *testing.T) {
+	t.Parallel()
 	w := newMQELineWorld(t)
 	a := w.seed("a", "a1", []byte(mcvUndelegatedSpecYAML))
 	w.mqpHeldIntent(a, "a1", false)
@@ -727,6 +737,7 @@ WHERE run_id = $1 AND state IN ('held', 'live') AND approval_wait_started_at IS 
 // (CF4): the pump stopping after a yield leaves B held behind A with no b1
 // PUT, RED — only the same pump's continuation can admit B here.
 func TestMergeQueueE2E_ForgeApprovalDismissedEjectsAndLineContinues(t *testing.T) {
+	t.Parallel()
 	w := newMQELineWorld(t)
 	a := w.seed("a", "a1", []byte(mqeSpecYAML))
 	b := w.seed("b", "b1", []byte(mqeSpecYAML))
@@ -766,6 +777,7 @@ func TestMergeQueueE2E_ForgeApprovalDismissedEjectsAndLineContinues(t *testing.T
 // forge_review_required with next_step approve_pr (never ejects) while B
 // still merges in the same pump.
 func TestMergeQueueE2E_GatelessBlockedRefusalEjectsReviewRequired(t *testing.T) {
+	t.Parallel()
 	w := newMQELineWorld(t)
 	a := w.seed("a", "a1", []byte(mcvUndelegatedSpecYAML))
 	b := w.seed("b", "b1", []byte(mcvUndelegatedSpecYAML))
@@ -794,6 +806,7 @@ func TestMergeQueueE2E_GatelessBlockedRefusalEjectsReviewRequired(t *testing.T) 
 // clearing on the approved fold alone re-admits A on the first sweep and
 // re-PUTs a1 on every probe, RED.
 func TestMergeQueueE2E_GatelessRowFourYieldIsNotReprobedIntoALoop(t *testing.T) {
+	t.Parallel()
 	w, a, y := newRowFourYieldWorld(t)
 	ctx := context.Background()
 
@@ -826,6 +839,7 @@ func TestMergeQueueE2E_GatelessRowFourYieldIsNotReprobedIntoALoop(t *testing.T) 
 // (An anchor already expired at the readvance now yields at the readvance by
 // design: TestMergeQueueE2E_ExpiredApprovalWaitYieldsOnRepeatedBaseMovement.)
 func TestMergeQueueE2E_ApprovalWaitAnchorSurvivesReadvance(t *testing.T) {
+	t.Parallel()
 	w := newMQELineWorld(t)
 	a := w.seed("a", "a1", []byte(mqeSpecYAML))
 	w.mqpHeldIntent(a, "a1", false)
@@ -905,6 +919,7 @@ func (w *mqmWorld) requireHeldBehind(b *mcqRun) {
 // (CF1); without the base-move fold the expiry yield is the generic
 // forge_approval_undetermined and the reason assertion fails (CF5).
 func TestMergeQueueE2E_ExpiredApprovalWaitYieldsOnRepeatedBaseMovement(t *testing.T) {
+	t.Parallel()
 	w := newMQELineWorld(t)
 	a := w.seed("a", "a1", []byte(mqeSpecYAML))
 	b := w.seed("b", "b1", []byte(mqeSpecYAML))
@@ -952,6 +967,7 @@ func TestMergeQueueE2E_ExpiredApprovalWaitYieldsOnRepeatedBaseMovement(t *testin
 // fold, so without the enforcement no expiry judgement ever runs and A holds
 // the line forever.
 func TestMergeQueueE2E_ExpiredApprovalWaitYieldsOnRepeatedTransientHold(t *testing.T) {
+	t.Parallel()
 	w := newMQELineWorld(t)
 	a := w.seed("a", "a1", []byte(mqeSpecYAML))
 	b := w.seed("b", "b1", []byte(mqeSpecYAML))
@@ -987,6 +1003,7 @@ func TestMergeQueueE2E_ExpiredApprovalWaitYieldsOnRepeatedTransientHold(t *testi
 // has no anchor after pump 1, the no-episode pre-filter skips the
 // enforcement, and A holds the line forever.
 func TestMergeQueueE2E_SnapshotFailureWaitsThenYields(t *testing.T) {
+	t.Parallel()
 	w := newMQELineWorld(t)
 	a := w.seed("a", "a1", []byte(mqeSpecYAML))
 	b := w.seed("b", "b1", []byte(mqeSpecYAML))
@@ -1039,6 +1056,7 @@ func TestMergeQueueE2E_SnapshotFailureWaitsThenYields(t *testing.T) {
 // arm's ExpiryYield clear the readvance keeps the generic ExpiryYield and the
 // expired wait yields an approved entry.
 func TestMergeQueueE2E_ApprovedFoldOnBaseMoveReadvancesPastAnExpiredWait(t *testing.T) {
+	t.Parallel()
 	w := newMQELineWorld(t)
 	a := w.seed("a", "a1", []byte(mqeSpecYAML))
 	w.mqpHeldIntent(a, "a1", false)
@@ -1079,6 +1097,7 @@ func TestMergeQueueE2E_ApprovedFoldOnBaseMoveReadvancesPastAnExpiredWait(t *test
 // enforcement the readvance re-advances A (no merge_queue_yielded row; A live
 // at a1b).
 func TestMergeQueueE2E_HeadMovedReadvancePastExpiryYieldsThenReanchorsAndClears(t *testing.T) {
+	t.Parallel()
 	w := newMQELineWorld(t)
 	ctx := context.Background()
 	a := w.seed("a", "a1", []byte(mqeSpecYAML))
@@ -1132,6 +1151,7 @@ func TestMergeQueueE2E_HeadMovedReadvancePastExpiryYieldsThenReanchorsAndClears(
 // admission check admits A (no yield row), RED; yielding on any reason set
 // containing the veto yields the co-occurrence case instead of dropping, RED.
 func TestMergeQueueE2E_AdmissionVetoYieldsAndLineContinues(t *testing.T) {
+	t.Parallel()
 	t.Run("veto alone yields", func(t *testing.T) {
 		w := newMQELineWorld(t)
 		a := w.seed("a", "a1", []byte(mqeSpecYAML))
@@ -1186,6 +1206,7 @@ func (q mqeEnqueueOnLock) WithMergeIntentLock(ctx context.Context, runID uuid.UU
 // inline surface: 409 merge_queue_owns_merge, the forge never called and no
 // claim taken.
 func TestMergeQueueE2E_InlineRefusedByHeldIntentEntry(t *testing.T) {
+	t.Parallel()
 	w, m := newMQEWorld(t)
 	r := w.verified("heldown", "h1")
 	w.srv.cfg.MergeQueue = mqeEnqueueOnLock{Store: w.store, once: &sync.Once{}, onRun: func() {
@@ -1215,6 +1236,7 @@ func TestMergeQueueE2E_InlineRefusedByHeldIntentEntry(t *testing.T) {
 // passes and merge-on-pass decides; merge-on-pass waits on the lock, then
 // meets the inline dispatch and holds. Exactly one forge dispatch.
 func TestMergeQueueE2E_InlineHoldsLockMergeOnPassWaits(t *testing.T) {
+	// Sequential (#5817): asserts merge-on-pass stays undecided for time.After(timescale.D(300ms)) while the inline merge holds the lock.
 	w, m := newMQEWorld(t)
 	r := w.verified("race", "h1")
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -1261,6 +1283,7 @@ func TestMergeQueueE2E_InlineHoldsLockMergeOnPassWaits(t *testing.T) {
 // UNCERTAIN outcome (GitHub may have applied the merge), so the inline claim
 // is dispatch_failed (never released) on the real ledger.
 func TestMergeQueueE2E_InlinePinnedUncertainPutLeavesDispatchFailed(t *testing.T) {
+	t.Parallel()
 	w, _ := newMQEWorld(t)
 	r := w.verified("uput", "h1")
 	w.mergeable(r, "clean")
@@ -1298,6 +1321,7 @@ func (m mqeAutoMerger) MergePullRequest(ctx context.Context, runRow *run.Run, he
 // re-observed BEFORE the ledger is settled, so it answers already_merged,
 // the claim stays 'dispatched' and no merge_dispatch_settled row is written.
 func TestMergeQueueE2E_InlineUncertainErrorButMergedKeepsClaimDispatched(t *testing.T) {
+	t.Parallel()
 	w, m := newMQEWorld(t)
 	r := w.verified("lm", "h1")
 	m.mu.Lock()
@@ -1331,6 +1355,7 @@ func TestMergeQueueE2E_InlineUncertainErrorButMergedKeepsClaimDispatched(t *test
 // merge intent at the TAIL behind C, under the SYSTEM actor (security c),
 // its entry naming the re-entry row's sequence.
 func TestMergeQueueE2E_RedPassDelegatedFixupReentersAtTail(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	ctx := context.Background()
 	a, b := w.waveSpec(mcvDelegatedV0SpecYAML)
@@ -1394,6 +1419,7 @@ func TestMergeQueueE2E_RedPassDelegatedFixupReentersAtTail(t *testing.T) {
 // [a2 a3]: the producer's payload, the audit chain, the qualifying-head walk,
 // the Postgres queue and the HTTP queue read.
 func TestMergeQueueE2E_AcceptanceScenarioCommitAfterFixupReenters(t *testing.T) {
+	t.Parallel()
 	w := newMQMWorld(t)
 	ctx := context.Background()
 	a, b := w.waveSpec(mcvDelegatedV0SpecYAML)
@@ -1497,6 +1523,7 @@ func (w *mqmWorld) mqeA3OnVerified(fn func()) {
 // holds spend the budget and the fourth yields at once; (g) a budget
 // recovered by a 61-minute refill gets a window and merges on that hold.
 func TestMergeQueueE2E_A3MergeGateLegsHoldOrYieldNeverDrop(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	redCI := "[" + mqeA3Run(1, 1, "ci", "completed", "failure") + "]"
 	pendingCI := "[" + mqeA3Run(1, 1, "ci", "in_progress", "") + "]"

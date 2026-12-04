@@ -333,27 +333,27 @@ func pin(reason string) RecordCatchRateOptions {
 	return RecordCatchRateOptions{PinBaseline: true, Reason: reason}
 }
 
-// freshCatchEvidence records a pinned, all-caught measurement (and its trial
-// sidecar) in a temp dir.
+// freshCatchEvidence is a pinned, all-caught measurement (and its trial
+// sidecar) in a temp dir: a private copy of the once-per-process recording
+// (catchCacheAllCaught, catchfixture_cache_test.go).
 func freshCatchEvidence(t *testing.T) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "evidence.json")
-	all := committedCatchTrials(t)
-	if _, err := record(t, newScriptedCatchSender(t, all, all), path, catchT0, pin("initial baseline")); err != nil {
+	path, err := catchCacheWrite(t, catchCacheAllCaught)
+	if err != nil {
 		t.Fatalf("record fresh evidence: %v", err)
 	}
 	return path
 }
 
-// freshMixedCatchEvidence records a pinned, passing 0.95 measurement: the
+// freshMixedCatchEvidence is a pinned, passing 0.95 measurement: the
 // scripted sender catches each arm's first calls, so the LAST case's last
 // trials are missed in both arms — a fixture carrying caught AND missed
-// trials, which the sidecar's per-sub-check rows need.
+// trials, which the sidecar's per-sub-check rows need. A private copy of the
+// once-per-process recording (catchCacheMixed).
 func freshMixedCatchEvidence(t *testing.T) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "evidence.json")
-	k := catchesAtRate(t, 0.95)
-	if _, err := record(t, newScriptedCatchSender(t, k, k), path, catchT0, pin("initial baseline")); err != nil {
+	path, err := catchCacheWrite(t, catchCacheMixed)
+	if err != nil {
 		t.Fatalf("record fresh mixed evidence: %v", err)
 	}
 	return path
@@ -466,6 +466,7 @@ func copyCatchCorpus(t *testing.T) string {
 // ---------------------------------------------------------------------------
 
 func TestCheckCatchRateEvidence_PassesOnFreshRecord(t *testing.T) {
+	t.Parallel()
 	path := freshCatchEvidence(t)
 	report, err := CheckCatchRateEvidence(path, committedCatchInputs(), testCatchModel)
 	if err != nil {
@@ -483,6 +484,7 @@ func TestCheckCatchRateEvidence_PassesOnFreshRecord(t *testing.T) {
 // row isolates its control: the perturbation leaves every OTHER check passing,
 // so deleting the named control turns the row's refusal into a pass.
 func TestCheckCatchRateEvidence_FailClosed(t *testing.T) {
+	t.Parallel()
 	trials := committedCatchTrials(t)
 	cases, _ := loadCommittedCatch(t)
 	samples := SamplesPerCaseForPower(len(cases))
@@ -697,6 +699,7 @@ func TestCheckCatchRateEvidence_FailClosed(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			sidecarRow := tc.trials != nil || tc.trialsRaw != nil || tc.deleteTrials
 			var path string
 			if sidecarRow {
@@ -768,6 +771,7 @@ func TestCheckCatchRateEvidence_FailClosed(t *testing.T) {
 // TestCheckCatchRateEvidence_StaleFingerprint is mode (4): a record taken
 // against a conventions file one byte different from the committed one.
 func TestCheckCatchRateEvidence_StaleFingerprint(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	conv := mustRead(t, committedCatchConventions)
 	conv[len(conv)-2] ^= 0x01
@@ -800,6 +804,7 @@ func TestCheckCatchRateEvidence_StaleFingerprint(t *testing.T) {
 // the pinned 0.90 baseline. The fourth (0.66) fails too. Against the
 // previous record only, every step would pass.
 func TestRecordCatchRateEvidence_PinnedBaselineSeries(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "evidence.json")
 	var afterSecond []byte
 	for i, rate := range []float64{0.90, 0.82, 0.74, 0.66} {
@@ -834,6 +839,7 @@ func TestRecordCatchRateEvidence_PinnedBaselineSeries(t *testing.T) {
 // measurement is refused and the evidence file is byte-identical — with and
 // without a pin (a failed run can never become a baseline).
 func TestRecordCatchRateEvidence_RefusesFailingMeasurement(t *testing.T) {
+	t.Parallel()
 	all := committedCatchTrials(t)
 	for _, tc := range []struct {
 		name    string
@@ -847,6 +853,7 @@ func TestRecordCatchRateEvidence_RefusesFailingMeasurement(t *testing.T) {
 		{name: "baseline regression, pinning", without: catchesAtRate(t, 0.74), with: catchesAtRate(t, 0.74), opts: pin("lower the bar"), want: "against the pinned baseline"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			path := freshCatchEvidence(t)
 			before := mustRead(t, path)
 			beforeTrials := mustRead(t, CatchRateTrialsPath(path))
@@ -868,6 +875,7 @@ func TestRecordCatchRateEvidence_RefusesFailingMeasurement(t *testing.T) {
 }
 
 func TestRecordCatchRateEvidence_CarriesBaselineForward(t *testing.T) {
+	t.Parallel()
 	path := freshCatchEvidence(t)
 	pinned := readCatchEvidence(t, path).Baseline
 	k := catchesAtRate(t, 0.95)
@@ -890,6 +898,7 @@ func TestRecordCatchRateEvidence_CarriesBaselineForward(t *testing.T) {
 }
 
 func TestRecordCatchRateEvidence_PinMovesBaselineWithReasonAndTimestamp(t *testing.T) {
+	t.Parallel()
 	path := freshCatchEvidence(t)
 	k := catchesAtRate(t, 0.95)
 	later := catchT0.Add(24 * time.Hour)
@@ -910,6 +919,7 @@ func TestRecordCatchRateEvidence_PinMovesBaselineWithReasonAndTimestamp(t *testi
 }
 
 func TestRecordCatchRateEvidence_RefusesBeforeAnyModelCall(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "evidence.json")
 	for _, tc := range []struct {
@@ -977,6 +987,7 @@ func TestRecordCatchRateEvidence_RefusesBeforeAnyModelCall(t *testing.T) {
 }
 
 func TestRecordCatchRateEvidence_FailClosed(t *testing.T) {
+	t.Parallel()
 	all := committedCatchTrials(t)
 	t.Run("transport error", func(t *testing.T) {
 		path := freshCatchEvidence(t)
@@ -1041,6 +1052,7 @@ func (f *failingWithArmSender) Messages(ctx context.Context, sys, userText strin
 // change the pinned baseline is a different instrument. An ordinary
 // recording is refused; an explicit pin replaces it.
 func TestRecordCatchRateEvidence_NonComparableBaselineNeedsRePin(t *testing.T) {
+	t.Parallel()
 	path := freshCatchEvidence(t)
 	before := mustRead(t, path)
 	corpus := copyCatchCorpus(t)
@@ -1131,6 +1143,7 @@ func armRow(t *testing.T, rows []catchRateArmRow, name string) catchRateArmRow {
 // ordinary recording is refused with both files byte-identical (read back
 // after the call); an explicit pin replaces the baseline.
 func TestRecordCatchRateEvidence_ChangedInstrumentNeedsRePin(t *testing.T) {
+	t.Parallel()
 	all := committedCatchTrials(t)
 	assertRefusedUnchanged := func(t *testing.T, path string, in CatchRateInputs, want ...string) {
 		t.Helper()
@@ -1214,6 +1227,7 @@ func TestRecordCatchRateEvidence_ChangedInstrumentNeedsRePin(t *testing.T) {
 // and an input_digest on every arm of both, each equal to the CURRENT arm
 // table's, and the written pair passes the gate.
 func TestRecordCatchRateEvidence_StampsInstrumentTerms(t *testing.T) {
+	t.Parallel()
 	path := freshCatchEvidence(t)
 	raw := mustRead(t, path)
 	for _, key := range []string{`"catch_rule_version"`, `"input_digest"`} {
@@ -1253,6 +1267,7 @@ func TestRecordCatchRateEvidence_StampsInstrumentTerms(t *testing.T) {
 // with nothing the model is merely SHOWN (the conventions fixture, the remit),
 // while the arm fingerprint moves with both.
 func TestArmInputDigest_InstrumentNotTreatment(t *testing.T) {
+	t.Parallel()
 	base, err := catchRateArmTable(committedCatchInputs())
 	if err != nil {
 		t.Fatal(err)
@@ -1367,6 +1382,7 @@ func TestArmInputDigest_InstrumentNotTreatment(t *testing.T) {
 }
 
 func TestRecordCatchRateEvidence_DryRunNeverWrites(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "evidence.json")
 	all := committedCatchTrials(t)
 	report, err := record(t, newScriptedCatchSender(t, all, all), path, catchT0, RecordCatchRateOptions{DryRun: true})
@@ -1471,22 +1487,22 @@ func newCyclingTrialSender(t *testing.T) *trialScriptSender {
 	}}
 }
 
-// recordCyclingSidecar records a pinned measurement through the cycling sender
-// and returns the evidence path, the record and the raw sidecar bytes.
+// recordCyclingSidecar is a pinned measurement recorded through the cycling
+// sender — a private copy of the once-per-process recording
+// (catchCacheCycling, which also requires the report to name the written
+// sidecar) — and returns the evidence path, the record and the raw sidecar
+// bytes.
 func recordCyclingSidecar(t *testing.T) (string, CatchRateEvidence, []byte) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "evidence.json")
-	report, err := record(t, newCyclingTrialSender(t), path, catchT0, pin("sidecar fixture"))
+	path, err := catchCacheWrite(t, catchCacheCycling)
 	if err != nil {
 		t.Fatalf("record: %v", err)
-	}
-	if !strings.Contains(report, "Trial sidecar written: "+CatchRateTrialsPath(path)) {
-		t.Errorf("report does not name the written sidecar:\n%s", report)
 	}
 	return path, readCatchEvidence(t, path), mustRead(t, CatchRateTrialsPath(path))
 }
 
 func TestCatchRateTrialsPath(t *testing.T) {
+	t.Parallel()
 	for in, want := range map[string]string{
 		"testdata/planreview-catchrate/evidence.json": "testdata/planreview-catchrate/evidence.trials.json",
 		"/x/e.json": "/x/e.trials.json",
@@ -1502,6 +1518,7 @@ func TestCatchRateTrialsPath(t *testing.T) {
 // including the equal-size, different-name branch the extra-case row cannot
 // reach.
 func TestSameTrialCaseSet(t *testing.T) {
+	t.Parallel()
 	counts := map[string]CaseCatchCounts{"a": {}, "b": {}}
 	for _, tc := range []struct {
 		name   string
@@ -1526,6 +1543,7 @@ func TestSameTrialCaseSet(t *testing.T) {
 // undecodable trial a response excerpt; and the pair is bound by
 // recorded_at and prompt_fingerprint — so the offline gate passes it.
 func TestRecordCatchRateEvidence_WritesTrialSidecar(t *testing.T) {
+	t.Parallel()
 	path, rec, raw := recordCyclingSidecar(t)
 	var tr CatchRateTrials
 	if err := decodeStrictJSON(raw, &tr); err != nil {
@@ -1602,6 +1620,7 @@ func TestRecordCatchRateEvidence_WritesTrialSidecar(t *testing.T) {
 // the committed sidecar as attribution "phrase", never rewritten to "id", so
 // the id-attributed share the run-book's jq reads is not inflated.
 func TestRecordCatchRateEvidence_SidecarRecordsPhraseAttribution(t *testing.T) {
+	t.Parallel()
 	cases, _ := loadCommittedCatch(t)
 	terms := make([]string, 0, 2*len(cases))
 	for _, c := range cases {
@@ -1653,6 +1672,7 @@ func TestRecordCatchRateEvidence_SidecarRecordsPhraseAttribution(t *testing.T) {
 // model-derived field, so a refactor that bypasses sanitizeCatchTrialText for
 // one of them fails here.
 func TestRecordCatchRateEvidence_TrialSidecarRedacts(t *testing.T) {
+	t.Parallel()
 	_, _, raw := recordCyclingSidecar(t)
 	if bytes.Contains(raw, []byte(fabricatedCatchToken)) {
 		t.Fatal("the trial sidecar carries the fabricated token verbatim")
@@ -1691,6 +1711,7 @@ func TestRecordCatchRateEvidence_TrialSidecarRedacts(t *testing.T) {
 // or under note_max_runes, ending in the marker, and is exactly the note's
 // leading runes plus the marker.
 func TestRecordCatchRateEvidence_TrialSidecarTruncatesRuneSafely(t *testing.T) {
+	t.Parallel()
 	_, _, raw := recordCyclingSidecar(t)
 	var tr CatchRateTrials
 	if err := decodeStrictJSON(raw, &tr); err != nil {
@@ -1735,6 +1756,7 @@ func TestRecordCatchRateEvidence_TrialSidecarTruncatesRuneSafely(t *testing.T) {
 // at most max_concerns_per_trial concerns, in emitted order, and
 // concerns_total records the uncapped count.
 func TestRecordCatchRateEvidence_TrialSidecarCapsConcerns(t *testing.T) {
+	t.Parallel()
 	_, _, raw := recordCyclingSidecar(t)
 	var tr CatchRateTrials
 	if err := decodeStrictJSON(raw, &tr); err != nil {
@@ -1759,6 +1781,7 @@ func TestRecordCatchRateEvidence_TrialSidecarCapsConcerns(t *testing.T) {
 // sidecar cannot be renamed into place, neither file is written and no
 // staged temp file is left behind.
 func TestRecordCatchRateEvidence_SidecarWriteFailureLeavesNoPair(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "evidence.json")
 	// A non-empty directory at the sidecar path makes its rename fail.
@@ -1788,6 +1811,7 @@ func TestRecordCatchRateEvidence_SidecarWriteFailureLeavesNoPair(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestCatchRatePromptFingerprint_Deterministic(t *testing.T) {
+	t.Parallel()
 	a, err := CatchRatePromptFingerprint(committedCatchInputs(), testCatchModel)
 	if err != nil {
 		t.Fatal(err)
@@ -1819,6 +1843,7 @@ func TestCatchRatePromptFingerprint_Deterministic(t *testing.T) {
 }
 
 func TestCatchRatePromptFingerprint_Sensitive(t *testing.T) {
+	t.Parallel()
 	base, err := CatchRatePromptFingerprint(committedCatchInputs(), testCatchModel)
 	if err != nil {
 		t.Fatal(err)
@@ -1874,6 +1899,7 @@ func TestCatchRatePromptFingerprint_Sensitive(t *testing.T) {
 }
 
 func TestCatchRatePromptFingerprint_RenderErrorPropagates(t *testing.T) {
+	t.Parallel()
 	cases, _ := loadCommittedCatch(t)
 	if _, err := conventionsArmFingerprint(cases, prompt.ReviewConvention{}, ArmWithConventions); err == nil {
 		t.Fatal("fingerprint over an empty convention succeeded; want the with-arm render error")
@@ -1968,6 +1994,7 @@ func frozenPersonaRepo(t *testing.T) CatchRateInputs {
 // must document the v2 record the gate accepts. Adding a corpus case obliges a
 // README update.
 func TestREADMEMinimalCatchRateEvidenceIsValid(t *testing.T) {
+	t.Parallel()
 	readme := string(mustRead(t, "README.md"))
 	const begin, end = "<!-- BEGIN minimal-catchrate-evidence -->", "<!-- END minimal-catchrate-evidence -->"
 	i, j := strings.Index(readme, begin), strings.Index(readme, end)
@@ -2047,6 +2074,7 @@ func setCounts(arms CatchRateEvidenceArms, arm, name string, f func(*CaseCatchCo
 // TestCheckCatchRateEvidence_PerArmModes is one row per new v2 mode, each on
 // a fresh all-arm record with one perturbation.
 func TestCheckCatchRateEvidence_PerArmModes(t *testing.T) {
+	t.Parallel()
 	catchCase, cleanCase := personaCaseNames(t)
 	for _, tc := range []struct {
 		name      string
@@ -2127,6 +2155,7 @@ func TestCheckCatchRateEvidence_PerArmModes(t *testing.T) {
 		}, want: "arm set"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			path := freshCatchEvidence(t)
 			if tc.mutate != nil {
 				rec := readCatchEvidence(t, path)
@@ -2162,6 +2191,7 @@ func TestCheckCatchRateEvidence_PerArmModes(t *testing.T) {
 // The gate fails STALE naming the architect arm only — the conventions arms
 // are fresh.
 func TestCheckCatchRateEvidence_PerArmStaleness(t *testing.T) {
+	t.Parallel()
 	in := copyPersonaRepo(t)
 	path := filepath.Join(t.TempDir(), "evidence.json")
 	all := committedCatchTrials(t)
@@ -2219,6 +2249,7 @@ func personaScriptForInputs(t *testing.T, in CatchRateInputs) map[string]persona
 // false-alarming (0.116 above the pinned 0.000). The recording is REFUSED for
 // the regression reason and the files stay byte-identical.
 func TestRecordCatchRateEvidence_FalseAlarmRiseRegresses(t *testing.T) {
+	t.Parallel()
 	path := freshCatchEvidence(t)
 	before, beforeTrials := mustRead(t, path), mustRead(t, CatchRateTrialsPath(path))
 	all := committedCatchTrials(t)
@@ -2280,6 +2311,7 @@ func baselineOf(rec CatchRateEvidence) *CatchRateBaseline {
 // an architect catch-rate drop of EXACTLY 0.10 passes, one trial more fails;
 // the same for a false-alarm rise. Exact rationals over 3 x 50 trials.
 func TestJudgeCatchRate_PerArmBaselineBoundary(t *testing.T) {
+	t.Parallel()
 	ref := baselineOf(judgeFixture(50, 3, 3, 150, 0))
 	for _, tc := range []struct {
 		name           string
@@ -2310,6 +2342,7 @@ func TestJudgeCatchRate_PerArmBaselineBoundary(t *testing.T) {
 // the floor (3 x 50 = 150) but the clean class does not (1 x 50); the
 // measurement is refused naming the clean class.
 func TestJudgeCatchRate_UnderPoweredClass(t *testing.T) {
+	t.Parallel()
 	_, err := judgeCatchRate(judgeFixture(50, 3, 1, 150, 0), nil, false)
 	if err == nil || !strings.Contains(err.Error(), `catch arm "architect" clean class is under-powered: 50 trials < 136`) {
 		t.Fatalf("err = %v, want the clean class refused as under-powered", err)
@@ -2324,6 +2357,7 @@ func TestJudgeCatchRate_UnderPoweredClass(t *testing.T) {
 // byte-identical (read back after the call); a dry run proceeds and writes
 // nothing; a pin replaces the pair with a v2 one.
 func TestRecordCatchRateEvidence_V1ExistingRequiresPin(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "evidence.json")
 	legacy := []byte(`{"schema":"planreview-catchrate-evidence-v1","samples_per_case":12,"arms":{"without_conventions":{"per_case":{}},"with_conventions":{"per_case":{}}}}` + "\n")
@@ -2373,6 +2407,7 @@ func TestRecordCatchRateEvidence_V1ExistingRequiresPin(t *testing.T) {
 // loses nothing in either conventions arm. Holds for the v1 pair and for the
 // v2 pair the shared recording writes.
 func TestCatchRuleV5_CommittedSidecarRescoresUnchanged(t *testing.T) {
+	t.Parallel()
 	r, err := RescoreCatchRateTrials(CatchRateTrialsPath(committedCatchEvidence), committedCatchInputs())
 	if err != nil {
 		t.Fatal(err)
@@ -2425,6 +2460,7 @@ func securityCaseSets(t *testing.T) (catch, clean []string) {
 // over the clean cases only, both persona-kind and partitioned — the record
 // passes the gate, and the report carries the persona diagnostics.
 func TestRecordCatchRateEvidence_RecordsFiveArms(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "evidence.json")
 	all := committedCatchTrials(t)
 	report, err := record(t, newScriptedCatchSender(t, all, all), path, catchT0, pin("five arms"))
@@ -2479,6 +2515,7 @@ func TestRecordCatchRateEvidence_RecordsFiveArms(t *testing.T) {
 // ErrPortabilityRepoSpecificFinding, and NEITHER file exists afterwards. The
 // same answer on the security arm (shown the convention) records.
 func TestRecordCatchRateEvidence_PortabilityRepoSpecificFindingRefused(t *testing.T) {
+	t.Parallel()
 	all := committedCatchTrials(t)
 	sender := func(arm string) *scriptedCatchSender {
 		s := newScriptedCatchSender(t, all, all)
@@ -2525,6 +2562,7 @@ func TestRecordCatchRateEvidence_PortabilityRepoSpecificFindingRefused(t *testin
 // gateenv.go, absent_control) is stored with both annotations in the WRITTEN
 // sidecar, and the other arms' concerns carry none.
 func TestRecordCatchRateEvidence_SidecarCarriesAbsenceAnnotations(t *testing.T) {
+	t.Parallel()
 	all := committedCatchTrials(t)
 	s := newScriptedCatchSender(t, all, all)
 	var hit string
@@ -2588,6 +2626,7 @@ func partitionSender(t *testing.T, cats map[string]string) *scriptedCatchSender 
 // trial, in the sidecar, survives Record → Check, and every inconsistency
 // between the two is refused.
 func TestCatchRateFalseAlarmPartition_RoundTrips(t *testing.T) {
+	t.Parallel()
 	_, clean := securityCaseSets(t)
 	if len(clean) < 2 {
 		t.Fatal("fixture premise: at least two clean security cases")
@@ -2713,6 +2752,7 @@ func TestCatchRateFalseAlarmPartition_RoundTrips(t *testing.T) {
 // TestCatchRateArmTable_RefusesAnUnsetDecisionRecordRoot: an empty
 // DecisionRecordRoot is refused by name, never read as the live tree.
 func TestCatchRateArmTable_RefusesAnUnsetDecisionRecordRoot(t *testing.T) {
+	t.Parallel()
 	in := committedCatchInputs()
 	in.DecisionRecordRoot = ""
 	if _, err := catchRateArmTable(in); err == nil || !strings.Contains(err.Error(), "CatchRateInputs.DecisionRecordRoot is unset") {
@@ -2727,6 +2767,7 @@ func TestCatchRateArmTable_RefusesAnUnsetDecisionRecordRoot(t *testing.T) {
 // checked against the LIVE index (RepoRoot), never the frozen one — a premise
 // broken in L alone fails the load naming it; broken in F alone it does not.
 func TestCatchRateArmTable_PremisesReadTheLiveIndex(t *testing.T) {
+	t.Parallel()
 	const old = `"path": "docs/adr/002-postgres-access-layer-sqlc-pgx-vs-orm.md",
       "status": "accepted",`
 	const broken = `"path": "docs/adr/002-postgres-access-layer-sqlc-pgx-vs-orm.md",
