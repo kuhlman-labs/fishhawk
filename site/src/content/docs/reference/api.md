@@ -112,6 +112,19 @@ read refuses with 503 `merge_queue_unreadable`. Without `read:audit`, these
 answers give counts in place of the other runs' ids. The delegated merge and
 the `auto_merge` stage do not take this check yet.
 
+A merge outside Fishhawk is not blocked, but it is recorded (ADR-152 D4).
+When a GitHub push advances a base that the queue owns, or a base with an
+operator merge window in effect, and the advance is not a queue landing,
+Fishhawk records it once per base and tip. The record names the pull request
+(or the pushed commit), the actor the forge reports and an attribution:
+`fishhawk` when a Fishhawk dispatch or settlement exists for the pull request,
+`external` when the forge names another actor, and `unknown` when the
+evidence is missing or unreadable, never `external`. A window's own pull
+request also carries the window id. `GET /v0/repos/{owner}/{name}/merge-queue`
+shows each base's newest ten records as `external_advances`, and its
+`occupancies`: each Fishhawk merge that still owns the base, with its run,
+pull request and age, and an operator merge window in effect.
+
 A decomposed parent's consolidated pull request can also fall behind while it
 waits for review: once its base branch moves past the head, the merge verb
 would refuse `merge_base_behind`. `GET /v0/runs/{run_id}` and the gate view

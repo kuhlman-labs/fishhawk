@@ -1702,7 +1702,11 @@ contract (columns, CAS keys, `GateWait`, budget): `backend/internal/mergequeue/R
   repository and base is structurally unreadable; an untenanted caller reads
   the untenanted queue; a non-UUID account fails closed 500
   (`callerAccountUUID`). Without `base_ref` the bases are `ActiveBases`
-  filtered to that account and repository.
+  filtered to that account and repository, plus each base with a standing
+  merge window (§ "Operator merge window") and each base with a standing
+  ADR-152 D2 occupancy (`OccupancyStore.OccupiedBases`, which lists every
+  account's bases, filtered in the handler exactly like `ActiveBases`;
+  approval condition K1 of #5721), each listed once.
 - **Body.** Per base: `entries` from `ListForBase` (live first, then
   unmarked held FIFO unless promoted, then yielded held) with `position`
   (1-based among held), `merge_intent` / `merge_intent_at`, `promoted`,
@@ -1715,7 +1719,9 @@ contract (columns, CAS keys, `GateWait`, budget): `backend/internal/mergequeue/R
   `{samples, median_seconds?, note}`; `ejections[]` (§ "Ejection, re-entry
   and promote (ADR-093 slice 3)"); and the ADR-150 D8 fields (#5651,
   `merge_queue_train_read.go`) `effective_depth`, `train_revision`,
-  `train[]`, `unplaced_reservation?` and `wait`, below.
+  `train[]`, `unplaced_reservation?` and `wait`, below; `merge_window?`
+  (§ "Operator merge window"); and `occupancies[]` and
+  `external_advances[]` (§ "External advances (ADR-152 D4)").
 - **Head-of-line run, read once.** `mergeQueueBaseViewFor` reads
   `entries[0]`'s run ONCE (`mergeQueueHeadOfLineRun`; a nil `RunRepo` is
   `errMergeQueueRunRepoUnwired`) and hands the same row, or the same error, to
@@ -1774,7 +1780,9 @@ contract (columns, CAS keys, `GateWait`, budget): `backend/internal/mergequeue/R
   `unplaced_reservation` or `wait` through. A later passthrough of `train[]`
   / `unplaced_reservation` (both name other runs) MUST apply the same
   per-run visibility filter (K4) that `entries`, `head_of_line` and
-  `ejections` get in `readMergeQueue`.
+  `ejections` get in `readMergeQueue`. The #5721 `occupancies[]` and
+  `external_advances[]` are set by `handleGetMergeQueue` only, so the watch
+  status carries neither (both name other runs).
 - **ETA basis.** `eta_seconds` = `position` x the median of
   `RecentLineTurns(base, 10)` (admission to merge of the base's newest merged
   entries, database clock, account-scoped), rounded to the second; omitted
@@ -1790,7 +1798,12 @@ contract (columns, CAS keys, `GateWait`, budget): `backend/internal/mergequeue/R
   `RecentLandingWaits`; a store without either capability degrades (train
   `[]`, revision 0, wait samples 0) and answers 200; a head-of-line run read
   failure clamps the depth (above) and answers 200; the forge reads (current
-  head, protection) never fail the read.
+  head, protection) never fail the read. The #5721 reads (`OccupiedBases`,
+  `OccupanciesForBase`, `ExternalAdvancesForBase`) fail closed 500 too; a
+  store without `mergequeue.OccupancyStore` or
+  `mergequeue.ExternalAdvanceStore` answers `occupancies []` (an in-effect
+  window still listed) and `external_advances []`, and an occupancy's run read
+  degrades to `pull_request_unavailable` and answers 200.
 - **Tests.** `merge_queue_read_test.go` over the real store (mcq fixture):
   FIFO positions, intent, head of line and ETA together; account isolation
   (A / B / untenanted on one repo and base); the auth ladder (including the
@@ -1816,7 +1829,8 @@ contract (columns, CAS keys, `GateWait`, budget): `backend/internal/mergequeue/R
   `TestOpenAPIDocumentsMergeQueueTrainRead`, which pins each D8 schema's
   OpenAPI property names to the Go json tags. `runs_get_test.go` /
   `gateview_test.go` pin `merge_intent` (and `runs_get_test.go` the yield
-  fields and note) on the run read and the gate view.
+  fields and note) on the run read and the gate view. The #5721 fields:
+  § "External advances (ADR-152 D4)" lists their tests.
 
 ### Head-of-line wire projections (`merge_candidate_pass.go`, [#5683](https://github.com/kuhlman-labs/fishhawk/issues/5683))
 
@@ -2654,7 +2668,9 @@ REST verbs). Delivery is PARTIAL; the remaining lines are listed at the end.
   per-base `merge_window` block (window id, PR, state, opened/effective
   times, age, wait page, opener, last forge read error) and lists a base
   with a standing window and no entry. `last_forge_error` is sanitised when
-  stored AND again on this egress (X8a).
+  stored AND again on this egress (X8a). An in-effect window is also the
+  base's `merge_window` occupancy in `occupancies[]` (§ "External advances
+  (ADR-152 D4)").
 - **Accepted residuals.**
   - Long wait (X8c): a window that never takes effect ends only by release
     or by the named PR's merge or close; the wait bound records overdue
@@ -2669,10 +2685,103 @@ REST verbs). Delivery is PARTIAL; the remaining lines are listed at the end.
   - Merge intent is stamped without the base lock, so a take-effect racing
     an intent stamp can reach merge-on-pass's authorization and verdict
     writes; the step-3 claim refusal still stops the forge merge (X6).
-- **Remaining scope.** The ADR-152 D4 external-advance record with the
-  window id (#5721); the arming assertion (#5737); ADR-151 D5 all-stop
+- **Remaining scope.** The arming assertion (#5737); ADR-151 D5 all-stop
   lines; run-less page delivery. The MCP verbs and queue-read mirror are
   delivered (`fishhawk_merge_window`, `fishhawk_get_merge_queue`, #5886).
+  The ADR-152 D4 external-advance record with the window id is delivered
+  (#5721, § "External advances (ADR-152 D4)").
+
+### External advances (ADR-152 D4)
+
+[#5721](https://github.com/kuhlman-labs/fishhawk/issues/5721), ADR-152 D4
+as amended by ADR-156 D5. Merges outside Fishhawk stay unblocked (ADR-093
+D5) but are recorded: one `merge_queue_external_advances` row (migration
+0129; store contract: [mergequeue README § "External advances"](../../mergequeue/README.md))
+plus one run-less `merge_queue_external_advance` global-chain row per base
+advance that was not a queue landing. The push observer, its attribution and
+its drop paths are [merge.md § "External advances"](merge.md); this section
+is the window rules and the queue-read surface.
+
+- **In scope.** A base advance is observed from the GitHub `push` webhook.
+  It is recorded on a base the queue owns (a live or held entry, yielded
+  included, or an unresolved landing reservation), and on a base carrying an
+  operator merge window IN EFFECT (ADR-156 D1/D5: the window is an ADR-152
+  D2 occupancy from take-effect), even when the queue does not own it. A
+  just-closed in-effect window whose `merge_commit_sha` is the observed tip
+  counts too. A queue landing (a queue claim still `dispatched` naming the
+  merged head) writes nothing.
+- **Window rules (ADR-156 D5).** The window's OWN named pull request is
+  recorded with `window_id`. An unnamed pull request merged during an
+  in-effect window is a plain D4 record with no `window_id` (ADR-156 Risks).
+  A merge while the window still WAITS is an ordinary outside merge: recorded
+  only when the queue owns the base, without `window_id`. A window id never
+  sets the attribution; the window names a run-less PR, so its own merge is
+  normally `external/merged_by`, or `unknown` when the evidence is
+  unreadable.
+- **Attribution.** `fishhawk` (a Fishhawk dispatch or settlement exists for
+  the pull request in the base's account, including a late landing after a
+  release, ADR-109 A2), `external` (no Fishhawk evidence; the forge names the
+  actor), or `unknown` (the evidence is missing or unreadable; never
+  `external`). `attribution_basis` names the evidence (closed vocabulary,
+  merge.md). Dedup is `(account, repository, base, observed tip)`, restart
+  proof.
+- **Queue read.** Each base block carries:
+  - `occupancies[]` (`mergeQueueOccupanciesFor`). Each standing dispatch
+    occupancy from `OccupanciesForBase`, oldest first: `{kind: dispatch,
+    run_id, path, head_sha, pr_number?, pull_request_url?,
+    pull_request_unavailable?, occupied_since, age_seconds (database
+    clock), uncertain_at?}`. The PR comes from a best-effort run read
+    (`mergeQueueOccupancyPR`): `run_read_failed` when the read fails or no
+    run repository is wired, `pull_request_unresolvable` when the run names
+    no PR. The base's in-effect window follows as `{kind: merge_window,
+    window_id, pr_number, pull_request_url, occupied_since (take-effect),
+    age_seconds}`, from the same window read as the `merge_window` block. A
+    waiting window is no occupancy. A window takes effect only once no
+    dispatch is outstanding (ADR-156 D5), so it is listed last without a
+    sort.
+  - `external_advances[]` (`mergeQueueExternalAdvancesFor`).
+    `ExternalAdvancesForBase(base, 10)`, newest first, account-scoped:
+    `{id, observed_tip_sha, prior_tip_sha?, pr_number?, pull_request_url?,
+    pushed_commit_sha?, actor?, attribution, attribution_basis,
+    attributed_run_id?, window_id?, prescan_read_failed?, delivery_id?,
+    observed_at}`. `actor` is forge-derived and passes through
+    `sanitizeForgeReadDetail` again on this egress (control characters
+    dropped, cut at the first line break, tokens redacted), on top of the
+    observer's ingress pass.
+  - Without `base_ref`, an occupied base with neither an entry nor a window
+    is listed (§ "Merge queue read", Account scope).
+- **Pre-scan read residual (approval condition K6).** The observer reads
+  ownership and in-effect windows before any forge call, each bounded by
+  2 s. When ONE read fails and the other establishes the base, the base is
+  attributed normally from the readable evidence and the record carries
+  `prescan_read_failed` (`ownership` or `merge_windows`), an evidence field
+  rather than an attribution. A record whose window read failed has no
+  `window_id`, and `prescan_read_failed: merge_windows` says why, so the
+  read cannot tell a window's own PR from an unnamed one there. When both
+  reads fail, or one fails and the other finds nothing, no base is known:
+  the WARN is the only trace and nothing is recorded. A store outage logs
+  one WARN per failed read per push.
+- **Other residuals.** A push delivery that never arrives (GitHub does not
+  redeliver on its own) and a saturated-observer skip (a WARN; pump-side
+  reconciliation is an operator follow-up) leave no record. Ownership and
+  windows are judged at observation time, so an unnamed merge during a
+  window that closes before the push is processed is not recorded on an
+  unowned base. The MCP `fishhawk_get_merge_queue` mirror does not yet pass
+  the two arrays through.
+- **Tests.** `merge_queue_read_test.go`:
+  `TestMergeQueueRead_OccupanciesWithRunPRAndAge` (run, PR, path, head, age,
+  uncertain; a waiting window is no occupancy, an in-effect one is),
+  `_OccupancyPullRequestDegrades`, `_ListsOccupiedBaseWithoutEntry`
+  (the K1 union, account- and repository-filtered),
+  `_ExternalAdvancesNewestFirstAccountScoped`,
+  `_ExternalAdvanceActorResanitised`, `_OccupancyAndAdvanceCapabilityAbsent`,
+  `_OccupancyAndAdvanceReadErrorsFailClosed` and
+  `TestOpenAPIDocumentsMergeQueueOccupancyAndExternalAdvance`.
+  `merge_queue_read_external_e2e_test.go`:
+  `TestMergeQueueRead_OccupancyAndExternalAdvanceE2E` (the real
+  `ClaimMergeDispatchAt` and `RecordExternalAdvance` into the HTTP read) and
+  `TestMergeQueueRead_ExternalAdvanceFromPushE2E` (a signed push through the
+  webhook handler, then the read carries the record).
 
 ## Merge overlap guard (`merge_overlap_guard.go`, E83.61 / [#4119](https://github.com/kuhlman-labs/fishhawk/issues/4119))
 
