@@ -87,6 +87,47 @@ func normalizePRBodyFallbackReason(v string) string {
 	return "unknown"
 }
 
+// Patch-coverage outcomes (#5825, ADR-157 D2(b)): the closed set a
+// pull_request_opened, fixup_pushed or executed merge_candidate_verified row
+// records as patch_coverage_outcome. The runner reads it from the
+// nonce-attested `fishhawk-verify-patchcov-attest` line of the deciding full
+// verify (runner/cmd/fishhawk-runner/verifypatchcov.go).
+const (
+	patchCoverageOutcomePassed        = "passed"
+	patchCoverageOutcomeNotApplicable = "not_applicable"
+	patchCoverageOutcomeSkipped       = "skipped"
+	patchCoverageOutcomeFailed        = "failed"
+)
+
+// normalizePatchCoverageOutcome maps the wire value onto the recorded set: ""
+// for absent (the key is then omitted from the row, so an old runner's report
+// stays byte-identical), the value itself when it is in the closed set, and
+// skipped for anything else.
+//
+// FAIL CLOSED, NEVER REJECTED. An unrecognized value is recorded as skipped,
+// the outcome ADR-157 D2(b) never accepts, so a runner/backend skew can only
+// cost a local merge-candidate pass, never satisfy the gate. It is not a 400:
+// the success report arrives AFTER the pull request exists on the forge, and
+// rejecting it over this field would strand the stage in `running`.
+func normalizePatchCoverageOutcome(v string) string {
+	switch v {
+	case "":
+		return ""
+	case patchCoverageOutcomePassed, patchCoverageOutcomeNotApplicable,
+		patchCoverageOutcomeSkipped, patchCoverageOutcomeFailed:
+		return v
+	}
+	return patchCoverageOutcomeSkipped
+}
+
+// stampPatchCoverageOutcome records the normalized outcome on an audit row's
+// fields, leaving the key OFF when the report carried none.
+func stampPatchCoverageOutcome(fields map[string]any, v string) {
+	if o := normalizePatchCoverageOutcome(v); o != "" {
+		fields["patch_coverage_outcome"] = o
+	}
+}
+
 type pullRequestBody struct {
 	PRNumber          int    `json:"pr_number"`
 	PRURL             string `json:"pr_url"`
@@ -410,6 +451,26 @@ type pullRequestBody struct {
 	CheckpointRef string `json:"checkpoint_ref,omitempty"`
 	// CROSS-MODULE WIRE CONTRACT: see PendingAmendmentIDs.
 	CheckpointSHA string `json:"checkpoint_sha,omitempty"`
+
+	// PatchCoverageOutcome is the runner's nonce-attested patch-coverage
+	// outcome (#5825, ADR-157 D2(b)) of the deciding full verify: passed |
+	// not_applicable | skipped | failed. It rides the success PR artifact,
+	// the fixup_pushed report and the merge_candidate_verified report, and is
+	// sent only by a runner the prompt response advertised
+	// supports_patch_coverage_outcome to, so an older runner's body is
+	// byte-identical. It must be DECLARED here: the handler decodes with
+	// DisallowUnknownFields. normalizePatchCoverageOutcome records an
+	// unrecognized value as skipped; validate() never rejects on it. It is
+	// PRODUCER-ATTESTED (the head tree's own scripts/test printed it), not a
+	// backend observation.
+	//
+	// CROSS-MODULE WIRE CONTRACT: the json tag MUST stay byte-identical to the
+	// runner's upload.pullRequestChildPushBody and
+	// upload.pullRequestMergeCandidateBody PatchCoverageOutcome fields (the
+	// ship_child_push and ship_merge_candidate pairs in
+	// backend/internal/wirecontract) and to the success artifact key
+	// (testdata/wire/patch_coverage_pr_artifact.json).
+	PatchCoverageOutcome string `json:"patch_coverage_outcome,omitempty"`
 }
 
 // mergeCandidateFailureSummary is the structured failing-name summary of a
@@ -981,7 +1042,7 @@ func (s *Server) handleShipPullRequest(w http.ResponseWriter, r *http.Request) {
 		// only; review-first replays also heal URL backfill and initialization below.
 		if _, herr := s.ensureGovernanceAuditEntry(r.Context(), runID,
 			"pull_request_opened", existing.ID.String(), func() error {
-				auditPayload, _ := json.Marshal(map[string]any{
+				healFields := map[string]any{
 					"run_id":              runID.String(),
 					"stage_id":            stageID.String(),
 					"artifact_id":         existing.ID.String(),
@@ -994,7 +1055,12 @@ func (s *Server) handleShipPullRequest(w http.ResponseWriter, r *http.Request) {
 					"files_changed_count": pr.FilesChangedCount,
 					"size_bytes":          len(body),
 					"auth_method":         authMethod,
-				})
+				}
+				// #5825: the healed row carries the same outcome the create
+				// path would have (the retry's bytes hash to the stored
+				// artifact, so pr is that artifact's decode).
+				stampPatchCoverageOutcome(healFields, pr.PatchCoverageOutcome)
+				auditPayload, _ := json.Marshal(healFields)
 				_, aerr := s.cfg.AuditRepo.AppendChained(r.Context(), audit.ChainAppendParams{
 					RunID:        runID,
 					StageID:      &stageID,
@@ -1144,6 +1210,9 @@ func (s *Server) handleShipPullRequest(w http.ResponseWriter, r *http.Request) {
 	if reason := normalizePRBodyFallbackReason(pr.PRBodyFallbackReason); reason != "" {
 		auditFields["pr_body_fallback_reason"] = reason
 	}
+	// #5825: the head report's attested patch-coverage outcome, key omitted
+	// when the runner sent none.
+	stampPatchCoverageOutcome(auditFields, pr.PatchCoverageOutcome)
 	auditPayload, _ := json.Marshal(auditFields)
 	if _, err := s.cfg.AuditRepo.AppendChained(r.Context(), audit.ChainAppendParams{
 		RunID:        runID,
@@ -2043,6 +2112,9 @@ func (s *Server) succeedFixupPushStage(w http.ResponseWriter, r *http.Request, r
 	if ap := normalizeFixupApplyPath(pr.ApplyPath); ap != "" {
 		auditFields["apply_path"] = ap
 	}
+	// #5825: the fix-up head's attested patch-coverage outcome, key omitted
+	// when the runner sent none.
+	stampPatchCoverageOutcome(auditFields, pr.PatchCoverageOutcome)
 	auditPayload, _ := json.Marshal(auditFields)
 	if _, err := s.cfg.AuditRepo.AppendChained(r.Context(), audit.ChainAppendParams{
 		RunID:        runID,
@@ -3212,6 +3284,8 @@ func (s *Server) succeedMergeCandidateVerifiedStage(w http.ResponseWriter, r *ht
 		Failures:        pr.MergeCandidateFailures,
 		Summary:         pr.MergeCandidateFailureSummary,
 		TrainCapability: trainCapability,
+		// #5825: recorded on executed rows only (mergeCandidatePatchCoverage).
+		PatchCoverageOutcome: pr.PatchCoverageOutcome,
 	}, actorKind, subject)
 	if err != nil {
 		if errors.Is(err, errMergeCandidateNoLiveTrigger) || errors.Is(err, errMergeCandidateTriggerPayload) {

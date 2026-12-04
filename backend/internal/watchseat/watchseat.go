@@ -288,18 +288,22 @@ const ProofBasisInterimCaptainCredential = "interim_captain_credential"
 // precedent, ADR-089). write:messages admits only the crew-message send: the
 // route table below and the handler's watch lane confine it to a notice or
 // an escalation, to captain or operator, anchored inside the seat's
-// repository. Later E116 items widen the profile together with flipping
-// their route entries live.
+// repository. write:runs (E116.5 / #5714, ADR-151 D2(a)) admits only POST
+// /v0/runs/{run_id}/dispatch-hold under the hold_dispatch grant: every other
+// write:runs route is off the route table and refused watch_route_forbidden.
+// Later E116 items widen the profile together with flipping their route
+// entries live.
 const (
 	ScopeReadRuns      = "read:runs"
 	ScopeReadAudit     = "read:audit"
 	ScopeWriteMessages = "write:messages"
+	ScopeWriteRuns     = "write:runs"
 )
 
 // Scopes returns the fixed watch scope profile. A fresh slice per call, so no
 // caller can widen the profile for every other caller by appending.
 func Scopes() []string {
-	return []string{ScopeReadRuns, ScopeReadAudit, ScopeWriteMessages}
+	return []string{ScopeReadRuns, ScopeReadAudit, ScopeWriteMessages, ScopeWriteRuns}
 }
 
 // ClampScopes returns in ∩ Scopes(), in in's order with duplicates dropped.
@@ -412,7 +416,11 @@ var routes = []Route{
 	{Method: "POST", Pattern: "/v0/crew-messages", Status: StatusLive, Binding: BindingPayload},
 	{Method: "GET", Pattern: "/v0/crew-messages", Status: StatusLive, Binding: BindingRepositoryQuery},
 	{Method: "GET", Pattern: "/v0/crew-messages/{sequence}", Status: StatusLive, Binding: BindingPayload},
-	{Method: "POST", Pattern: "/v0/runs/{run_id}/dispatch-hold", Grant: GrantHoldDispatch, Status: StatusPending, Binding: BindingRunPath},
+	// The watch-set dispatch hold (E116.5 / #5714, ADR-151 D2(a)): the only
+	// write:runs route a watch seat reaches. The handler's watch arm (setter
+	// generation, release condition, evidence, lineage, ownership) commits
+	// under the live seat (server/run_dispatch_hold_watch.go).
+	{Method: "POST", Pattern: "/v0/runs/{run_id}/dispatch-hold", Grant: GrantHoldDispatch, Status: StatusLive, Binding: BindingRunPath},
 	{Method: "POST", Pattern: "/v0/stages/{stage_id}/concurrency/promote", Grant: GrantPromotion, Status: StatusPending, Binding: BindingPayload},
 	{Method: "POST", Pattern: "/v0/runs/{run_id}/merge-queue/promote", Grant: GrantPromotion, Status: StatusPending, Binding: BindingRunPath},
 	{Method: "POST", Pattern: "/v0/specialist-jobs", Grant: GrantVerificationJobs, Status: StatusPending, Binding: BindingPayload},
@@ -502,7 +510,9 @@ type Tool struct {
 // /v0/repos/{owner}/{name}/watch-status; fishhawk_await_watch_events dials GET
 // /v0/repos/{owner}/{name}/watch-events; fishhawk_send_crew_message dials POST
 // /v0/crew-messages; fishhawk_read_crew_messages dials GET
-// /v0/crew-messages?repository= and GET /v0/crew-messages/{sequence} (#5845).
+// /v0/crew-messages?repository= and GET /v0/crew-messages/{sequence} (#5845);
+// fishhawk_hold_dispatch dials POST /v0/runs/{run_id}/dispatch-hold and
+// nothing else (#5714).
 // A read_crew_messages listing by run_id, issue_ref or decision_record_id
 // dials GET /v0/crew-messages without the seat's ?repository=, so the fence
 // refuses it watch_repository_mismatch. fishhawk_get_run_status is NOT listed: it
@@ -516,7 +526,7 @@ var tools = []Tool{
 	{Name: "fishhawk_await_watch_events", Status: StatusLive},
 	{Name: "fishhawk_send_crew_message", Status: StatusLive},
 	{Name: "fishhawk_read_crew_messages", Status: StatusLive},
-	{Name: "fishhawk_hold_dispatch", Grant: GrantHoldDispatch, Status: StatusPending},
+	{Name: "fishhawk_hold_dispatch", Grant: GrantHoldDispatch, Status: StatusLive},
 	{Name: "fishhawk_promote_queued_stage", Grant: GrantPromotion, Status: StatusPending},
 	{Name: "fishhawk_promote_merge_queue_entry", Grant: GrantPromotion, Status: StatusPending},
 }

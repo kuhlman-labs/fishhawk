@@ -50,7 +50,9 @@ Every single-line field refuses (ADR-159 D1): `question`, `step`, option `label`
 
 `detail` follows the same rules, except that it may contain `\n` (not `\r`). The same rules apply to answer `other` text, to answer reasons and to withdrawal and dismissal notes.
 
-The schema expresses only the line-break and backtick part of these rules, through the `line` definition's pattern. The rest are enforced only by the Go validator, so a `check-jsonschema` pass is not a valid raise. Required fields must be non-blank after trimming.
+`command` also refuses a run of three or more `<` or three or more `>` (rule `delimiter_run`); a heredoc `<<` and an append `>>` pass. The rule derives from ADR-159 D6, as the backtick rule does: the command code span carries its bytes unchanged, and the `CAPTAIN REQUEST` envelope neutralizes such runs, so a command carrying one is refused at raise rather than delivered altered. No other field takes this rule.
+
+The schema expresses only the line-break and backtick part of these rules, through the `line` definition's pattern. The rest, the `command` delimiter-run rule included, are enforced only by the Go validator, so a `check-jsonschema` pass is not a valid raise. Required fields must be non-blank after trimming.
 
 ## References
 

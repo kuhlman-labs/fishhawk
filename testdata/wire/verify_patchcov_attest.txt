@@ -1,0 +1,1 @@
+fishhawk-verify-patchcov-attest 0123456789abcdef0123456789abcdef outcome=passed reason=gate_passed

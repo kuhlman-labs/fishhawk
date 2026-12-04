@@ -137,8 +137,9 @@ fingerprints, never matched bytes. Agent and operator free text (reasons,
 review summaries) is credential-scanned best effort only, the same posture as
 every other `read:audit` reader. Through the heartbeat it can also declare its
 own host's admission limits (ADR-094 A5; § Server heartbeat), sizing that
-host's `host:<label>:capacity` up to 64. It cannot approve, merge, mint,
-recover, cancel or decide a gate.
+host's `host:<label>:capacity` up to 64; every admission a declaration sized
+names the declaring token id on its slot audit rows (#5672). It cannot
+approve, merge, mint, recover, cancel or decide a gate.
 
 ## Server heartbeat (#5489, ADR-104 Amendment A2)
 
@@ -163,7 +164,10 @@ so the same token can size its own host's `local-verify:<label>`,
 `host:<label>:preview-target` and other host groups up to 64 each. It cannot
 start, approve or dispatch a stage, and it reaches no other host's or
 account's limits. It writes no audit row, because a heartbeat
-is state, not an event.
+is state, not an event. The admission it governs is recorded instead: each
+`stage_concurrency_queued` / `stage_concurrency_admitted` row names, per
+host-sized group, the `source` rung of its governing limit and, for a
+declaration, the `declaring_token_id` (#5672).
 
 Fields: `interval_seconds`, `started_at`, `last_tick_at`,
 `last_complete_tick_at` (omitted when unknown), `paused`, `tick_failure_code`,

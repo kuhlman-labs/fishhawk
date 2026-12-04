@@ -4338,12 +4338,14 @@ components:
         - `campaigns[].campaign.working_dir`
         - `campaigns[].items[].expedite_reason`
         - `campaigns[].items[].awaiting.dispatch_hold.reason`
+        - `campaigns[].items[].awaiting.dispatch_hold.evidence_paths[]`
         - `campaigns[].items[].awaiting.dispatch_hold.until_merged[].ref`
         - `campaigns[].items[].awaiting.dispatch_hold.until_merged[].reason`
         - `campaigns[].items[].awaiting.dispatch_hold.until_merged_unsatisfiable[].ref`
         - `campaigns[].items[].awaiting.dispatch_hold.until_merged_unsatisfiable[].reason`
         - `campaigns[].items[].awaiting.host_dispatcher.refusal_detail`
         - `runs[].dispatch_hold.reason`
+        - `runs[].dispatch_hold.evidence_paths[]`
         - `runs[].dispatch_hold.until_merged[].ref`
         - `runs[].dispatch_hold.until_merged[].reason`
         - `runs[].dispatch_hold.until_merged_unsatisfiable[].ref`
@@ -8173,6 +8175,30 @@ components:
             watch status or an anonymous read, or an audit repository without
             the atomic guarded append. The next write-capable read or merge
             observation clears the hold. Absent means false.
+        setter:
+          type: object
+          description: |
+            The stamped setter of the episode (#5714); absent on a legacy
+            row (read as an operator hold). Omitted for a run-bound caller.
+          required: [kind]
+          properties:
+            kind: { type: string, enum: [watch, operator, human] }
+            subject: { type: string }
+            seat_id: { type: string }
+            seat_generation: { type: integer }
+            delay_threshold_minutes: { type: integer }
+            campaign_id: { type: string }
+            delay_key:
+              type: string
+              description: '`campaign:<uuid>`, or `lineage:<root run uuid>` for a run outside every campaign.'
+        expires_at:
+          type: string
+          format: date-time
+          description: The episode's EFFECTIVE expiry (the newest renewal, else the set's own); absent when it has none. Omitted for a run-bound caller.
+        evidence_paths:
+          type: array
+          items: { type: string }
+          description: The watch's repo-relative evidence paths (untrusted text). Omitted for a run-bound caller.
 
     RunDispatchHoldTarget:
       type: object
@@ -8211,13 +8237,29 @@ components:
       properties:
         action:
           type: string
-          enum: [set, clear]
+          enum: [set, clear, renew]
           default: set
         reason:
           type: string
           minLength: 1
           maxLength: 1000
-          description: Why the run's dispatches are held or released; 1..1000 bytes after trimming.
+          description: Why the run's dispatches are held, released or renewed; 1..1000 bytes after trimming.
+        expires_in_minutes:
+          type: integer
+          minimum: 1
+          maximum: 1440
+          description: 'Set: the episode lapses this many minutes from now. Renew (required): the new expiry is now plus this. Refused on clear.'
+        evidence_paths:
+          type: array
+          minItems: 1
+          maxItems: 20
+          items: { type: string, maxLength: 512 }
+          description: 'Set only: repo-relative evidence paths (no leading `/`, backslash, control byte or `..` segment). A watch set needs these or `until_merged`.'
+        episode_sequence:
+          type: integer
+          format: int64
+          minimum: 1
+          description: 'Clear and renew: the `dispatch_hold.audit_sequence` the act targets (compare-and-swap). Required for a watch seat.'
         until_merged:
           type: array
           minItems: 1
@@ -8267,7 +8309,7 @@ components:
         run_id: { $ref: '#/components/schemas/UUID' }
         action:
           type: string
-          enum: [set, clear]
+          enum: [set, clear, renew]
         changed:
           type: boolean
           description: |
@@ -8289,6 +8331,13 @@ components:
           type: integer
           format: int64
           description: The appended row's sequence; present only when `changed` is true.
+        notice_sequence:
+          type: integer
+          format: int64
+          description: The crew sequence of the operator notice the act owed, delivered inline (#5714).
+        notice_unavailable:
+          type: boolean
+          description: True when an owed notice could not be delivered now; the act stands and the watch-hold sweep retries it. Absent means false.
 
     AllStopStop:
       type: object
@@ -10495,6 +10544,22 @@ components:
             lossy:
               type: boolean
               description: 'True when any list dropped an entry past the cap or cut one at the byte cap.'
+        patch_coverage_outcome:
+          type: string
+          description: |
+            #5825 (ADR-157 D2(b)): the runner's nonce-attested patch-coverage
+            outcome of the deciding full committed-tree verify — `passed`,
+            `not_applicable`, `skipped` or `failed`. Accepted on the success
+            ship, `fixup_pushed` and `merge_candidate_verified`, and sent only
+            by a runner the implement prompt advertised
+            `supports_patch_coverage_outcome: true` to (a fishhawkd that
+            predates the field rejects it, 400 unknown field). Never rejected:
+            any other non-empty value is recorded as `skipped`. Recorded as
+            `patch_coverage_outcome` on the `pull_request_opened` and
+            `fixup_pushed` audit rows, and on a `merge_candidate_verified` row
+            only for an executed (`passed` or `failed`) result; omitted from
+            every row when absent. Producer-attested by the head tree's own
+            `scripts/test`, not observed by the backend.
         scenario_ids:
           type: array
           items: { type: string }
@@ -23505,6 +23570,21 @@ paths:
         for a run-bound `mcp:run:` caller and for an anonymous caller, even
         when the request names the category, BEFORE pagination. A human
         caller still sees them.
+
+        **Captain-request rows are contained (ADR-159 D6, E119.4 / #5936).**
+        For EVERY caller, category-named reads included, an entry of
+        category `captain_request_raised`, `captain_request_answered`,
+        `captain_request_withdrawn`, `captain_request_dismissed` or
+        `captain_request_retired` carries
+        `{repository, kind, number, id, reference, captain_request}` in
+        place of its stored payload. `captain_request` is the WHOLE stored
+        payload text inside the `CAPTAIN REQUEST` untrusted-text envelope,
+        attributed to the repository-qualified reference; the reference
+        members are present only when the stored payload names a valid
+        reference. No question, option, command, detail, answer or note
+        text is a structured member. The chain is not rewritten, so
+        `entry_hash` does not hash the response payload for these rows;
+        `GET /v0/audit/export` keeps the raw payload bytes.
       tags: [audit]
       parameters:
         - name: category
@@ -25481,9 +25561,11 @@ paths:
         ADR-151 D1/D2 (E116.2 / #5711). The sitting captain attaches ONE
         officer-of-the-watch seat per (account, repository). The seat holds an
         api token whose subject is `watch/<repository>`, pinned to
-        `[read:runs, read:audit, write:messages]` (`write:messages` since
-        E116.4 / #5713; a seat attached earlier holds the two read scopes
-        until the captain retires and re-attaches it) and account-bound. The plaintext `token` is
+        `[read:runs, read:audit, write:messages, write:runs]` (`write:messages`
+        since E116.4 / #5713; a seat attached earlier holds the two read scopes
+        until the captain retires and re-attaches it; `write:runs` since #5714,
+        so a seat attached before it lacks the dispatch hold until the captain
+        retires and re-attaches it) and account-bound. The plaintext `token` is
         returned ONCE. The `grant` subset of D2(a)-(e) (`hold_dispatch`,
         `all_stop`, `promotion`, `maintenance_window`, `verification_jobs`)
         and its parameters are FIXED for the seat's life: there is no update
@@ -30531,6 +30613,17 @@ paths:
                       sends the park report ONLY when it saw this; against an
                       older backend it keeps the pre-#5412 path, and a pass that
                       hit the wait-poll bound fails rather than parks.
+                  supports_patch_coverage_outcome:
+                    type: boolean
+                    description: |
+                      The BACKEND half of the #5825 patch-coverage outcome
+                      capability, `true` on every implement-stage response
+                      from a build that declares `patch_coverage_outcome` on
+                      the /pull-request body and records it. It describes the
+                      BUILD, not a per-run decision. A runner sends the key
+                      ONLY when it saw this, so against an older backend its
+                      success, `fixup_pushed` and `merge_candidate_verified`
+                      bodies stay byte-identical.
                   supports_review_obligation_resume:
                     type: boolean
                     description: |
@@ -31079,6 +31172,9 @@ paths:
                   supports_amendment_park:
                     type: boolean
                     description: The BACKEND half of the #5412 amendment-park capability, `true` on every implement-stage response from a build that holds an `amendment_park_pending` trace and accepts the `amendment_park` /pull-request outcome. It describes the build, not a per-run decision.
+                  supports_patch_coverage_outcome:
+                    type: boolean
+                    description: The BACKEND half of the #5825 patch-coverage outcome capability, `true` on every implement-stage response from a build that declares and records `patch_coverage_outcome` on the /pull-request body. It describes the build, not a per-run decision.
                   supports_review_obligation_resume:
                     type: boolean
                     description: The BACKEND half of the ADR-140 D9 (#5047) capability handshake, `true` on every implement-stage response from a build that retains a required supplemental review across a held-commit resume.
@@ -34092,16 +34188,60 @@ paths:
         on the next write-capable read. The marker's 409 details carry no
         target list.
 
+        **Expiry, renew and supersede (#5714, ADR-151 D2(a)).** A set may
+        carry `expires_in_minutes` (1..1440): the episode LAPSES BY
+        DERIVATION at its effective expiry (no write is needed to stop
+        enforcing it), and the next write-capable read or the watch-hold
+        sweep records a guarded system release
+        `{release: expired, actor: system:dispatch-hold}`. `action: renew`
+        replaces an active episode's expiry with now plus
+        `expires_in_minutes`; it is refused 409 `dispatch_hold_not_renewable`
+        (no active episode, or one without an expiry),
+        `dispatch_hold_expired`, `dispatch_hold_reason_not_fresh` (a reason
+        the episode already used) or `dispatch_hold_renew_shortens`.
+        `episode_sequence` (the set row's `audit_sequence`) makes clear and
+        renew compare-and-swap: a stale one is 200 `changed: false`. A watch
+        seat's set needs `until_merged` or an expiry and evidence
+        (`until_merged` or `evidence_paths`, at most 20 repo-relative paths
+        of at most 512 bytes) and records the setter `{kind: watch, seat_id,
+        seat_generation, delay_threshold_minutes, campaign_id?, delay_key}`.
+        A watch-PROTECTED episode (a watch set, or a set that superseded one)
+        is cleared or renewed by another caller only with the clear
+        authority: the forge-verified sitting captain, a human meeting every
+        leg of one of the run's approval gates (`not: author` included), or a
+        captain-tier human, each on a `write:approvals` token or a browser
+        session; an agent never. A refused act is 403
+        `dispatch_hold_clear_forbidden` / `dispatch_hold_renew_forbidden`
+        with one deduplicated `run_dispatch_hold_clear_refused` row per
+        (set sequence, actor, code); an unevaluable one is 503
+        `dispatch_hold_clear_unevaluable` (nothing recorded). A non-watch set
+        over an active watch-protected episode SUPERSEDES it: a new set row
+        `{supersedes_watch_set_sequence}` and a system
+        `{release: superseded, superseded_by_set_sequence}` clear of the old
+        one. The superseding episode is clear-protected and may carry
+        `expires_in_minutes` or `until_merged` only with the clear authority
+        (else 403 `dispatch_hold_supersede_forbidden`), so an unauthorized
+        supersede creates an INDEFINITE episode that its setter cannot clear
+        or shorten. An inherited WATCH hold never parks a run whose own
+        lineage positively resolves to a campaign hotfix item. A committed
+        act owing a notice delivers it inline: `notice_sequence`, or
+        `notice_unavailable` (the act stands; the sweep retries).
+
         **Refusals, each decided before anything is written.**
         `401 authentication_required`; `403 run_token_forbidden` (a run-bound
         agent token, even for its own run); `403 insufficient_scope` (no
         `write:runs`); `403 account_forbidden` (the run belongs to another
         workspace account); `400 validation_failed` (a non-UUID `run_id`, an
-        action other than `set` or `clear`, a body that is not exactly one
-        `{"action", "reason", "until_merged"?}` object (unknown keys and
+        action other than `set`, `clear` or `renew`, a body that is not exactly one
+        `{"action", "reason", "until_merged"?, "expires_in_minutes"?,
+        "evidence_paths"?, "episode_sequence"?}` object (unknown keys and
         trailing content are refused), a reason empty after trimming or over
         1000 bytes, or an `until_merged` that is `null`, empty, over 10
-        entries, holds a malformed ref or rides on `action: clear`);
+        entries, holds a malformed ref or rides on `action: clear` or
+        `renew`, an `expires_in_minutes` outside 1..1440 or on clear (it is
+        required on renew), malformed `evidence_paths` or ones off a set, an
+        `episode_sequence` on a set or not positive, or a watch clear or
+        renew without `episode_sequence`);
         `503 dispatch_hold_unavailable` (no run or audit repository, or the
         audit repository lacks the atomic guarded append);
         `404 run_not_found`; `409 run_terminal` (`action: set` on a terminal
@@ -34149,7 +34289,7 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
-          description: '`run_token_forbidden` (a run-bound agent token), `insufficient_scope` (no `write:runs`), or `account_forbidden` (the run belongs to another workspace account).'
+          description: '`run_token_forbidden` (a run-bound agent token), `insufficient_scope` (no `write:runs`), `account_forbidden` (the run belongs to another workspace account), `dispatch_hold_clear_forbidden` / `dispatch_hold_renew_forbidden` / `dispatch_hold_supersede_forbidden` (a clear, renew or time-limited supersede of a watch-protected episode without the clear authority; `details.required_scope` is `write:approvals` when the credential is short; one deduplicated `run_dispatch_hold_clear_refused` row is recorded), or `watch_hold_not_owned` (a watch seat clearing or renewing an episode another seat generation set).'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -34159,12 +34299,12 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
-          description: '`run_terminal` — `action: set` on a terminal run (`details.run_state`). Nothing was written.'
+          description: '`run_terminal` — `action: set` on a terminal run (`details.run_state`); `dispatch_hold_not_renewable`, `dispatch_hold_expired`, `dispatch_hold_reason_not_fresh` or `dispatch_hold_renew_shortens` (renew); `watch_hold_hotfix_item`, `watch_hold_lineage_unresolved`, `watch_hold_reset_limit` or `watch_hold_reason_not_fresh` (a watch seat act). Nothing was written.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '422':
-          description: '`until_merged_target_invalid` — one or more `until_merged` targets cannot be waited on; nothing was written. `details.run_id` names the held run and `details.targets[]` each refused target `{ref, run_id?, reason, remedy}`, reason one of `not_found` (no such run in the held run''s account and repository: a missing, cross-account and other-repository target answer identical details), `no_run_for_pr_in_repository`, `lineage` (the run itself, an ancestor, a descendant or a sibling slice), `decomposition_child` (the remedy names the parent run), `cannot_merge` (already unsatisfiable), or `already_merged` (EVERY target already merged: nothing to wait for).'
+          description: '`until_merged_target_invalid` — one or more `until_merged` targets cannot be waited on; nothing was written. `details.run_id` names the held run and `details.targets[]` each refused target `{ref, run_id?, reason, remedy}`, reason one of `not_found` (no such run in the held run''s account and repository: a missing, cross-account and other-repository target answer identical details), `no_run_for_pr_in_repository`, `lineage` (the run itself, an ancestor, a descendant or a sibling slice), `decomposition_child` (the remedy names the parent run), `cannot_merge` (already unsatisfiable), or `already_merged` (EVERY target already merged: nothing to wait for). A watch seat set without a release condition or evidence is `watch_hold_release_condition_required` / `watch_hold_evidence_required`.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -34174,7 +34314,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: '`dispatch_hold_unavailable` — no run or audit repository is configured, or the audit repository lacks the atomic guarded append (`details.missing`); set and clear fail closed rather than append unguarded. Nothing was written.'
+          description: '`dispatch_hold_unavailable` — no run or audit repository is configured, or the audit repository lacks the atomic guarded append (`details.missing`); set and clear fail closed rather than append unguarded. `dispatch_hold_clear_unevaluable` — no clear-authority leg admitted the caller and one could not be evaluated (retry). `watch_hold_lineage_unavailable` / `watch_seat_unverifiable` — a watch seat set whose lineage or seat threshold cannot be read. Nothing was written.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
