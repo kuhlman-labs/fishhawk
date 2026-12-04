@@ -1,10 +1,10 @@
 id: scenario:issue-5646/candidate-invalidated-category-readable
 statement: GET /v0/runs/{run_id}/audit?category=merge_queue_candidate_invalidated answers 200 with an entry list (empty on a fresh run) instead of 400 validation_failed naming an unknown category, so a fishhawk_await_audit wait can be armed on it.
 verify_hint: 'HTTP: GET /v0/runs/{run_id}/audit?category=merge_queue_candidate_invalidated on any existing run returns 200, not 400 with field=category.'
-steps: 'POST http://localhost:8090/v0/dev/fixtures {"scenario":"trace-upload-target"} and read runs.target-run.run_id from the 201. GET /v0/runs/{run_id}/audit?category=merge_queue_candidate_invalidated. Control 1: GET with category=merge_queue_bogus_cat. Control 2: GET with category=merge_queue_candidate_invalidate (a near miss that stays unregistered; #5648 registered merge_queue_candidate_built, the control this scenario first recorded).'
+steps: 'POST http://localhost:8090/v0/dev/fixtures {"scenario":"trace-upload-target"} and read runs.target-run.run_id from the 201. GET /v0/runs/{run_id}/audit?category=merge_queue_candidate_invalidated. Control 1: GET with category=merge_queue_bogus_cat. Control 2: GET with category=merge_queue_candidate_built (unregistered by this child).'
 assertions:
     expected: 200 with an entry list (empty on a fresh run), not 400 with field=category
-    observed_at_record: 200 {"items":[],"next_cursor":""}. Both controls returned 400 validation_failed with field=category, and the candidate_built control suggests merge_queue_candidate_invalidated. (Recorded when Control 2 was merge_queue_candidate_built; #5648 registered that category, so Control 2 now names merge_queue_candidate_invalidate.)
+    observed_at_record: 200 {"items":[],"next_cursor":""}. Both controls returned 400 validation_failed with field=category, and the candidate_built control suggests merge_queue_candidate_invalidated.
     repro_handle: curl -s 'http://localhost:8090/v0/runs/<run_id>/audit?category=merge_queue_candidate_invalidated'
 origin:
     issue: 5646

@@ -628,3 +628,176 @@ func TestMergeTrainBuild_UnapprovedHeadExcluded(t *testing.T) {
 		t.Fatalf("built %d (refs %v) for an unapproved head", len(res.Built), f.fg.created)
 	}
 }
+
+// errCreateRefForge fails CreateRef.
+type errCreateRefForge struct{ *trainFakeForge }
+
+func (errCreateRefForge) CreateRef(context.Context, forge.CredentialScope, forge.RepoRef, string, string) error {
+	return errors.New("create ref fault")
+}
+
+// TestMergeTrainBuild_MembershipRefusalsTruncate: every membership refusal
+// stops the build at that slot with its reason and creates nothing.
+func TestMergeTrainBuild_MembershipRefusalsTruncate(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		setup      func(f *trainBuildFixture, runs []*mcqRun)
+	}{
+		{"no run repository", "no run repository is wired", func(f *trainBuildFixture, _ []*mcqRun) { f.srv.cfg.RunRepo = nil }},
+		{"run unreadable", "is unreadable", func(f *trainBuildFixture, runs []*mcqRun) {
+			rr := &faultRunRepo{Repository: f.srv.cfg.RunRepo, getRun: map[uuid.UUID]bool{runs[0].id: true}}
+			rr.armed.Store(true)
+			f.srv.cfg.RunRepo = rr
+		}},
+		{"eligibility undeterminable", "ineligible: undeterminable", func(f *trainBuildFixture, _ []*mcqRun) { f.srv.cfg.GitHub = nil }},
+		{"pull request unreadable", "the pull request is unreadable", func(f *trainBuildFixture, runs []*mcqRun) { delete(f.fg.prs, runs[0].pr) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTrainBuildFixture(t)
+			runs, _ := f.three()
+			tc.setup(f, runs)
+			res := f.build(3)
+			if len(res.Built) != 0 || !strings.Contains(res.Stopped, tc.want) {
+				t.Fatalf("build = %+v, want stopped naming %q", res, tc.want)
+			}
+			if n := f.countCandidatesWhere(`true`); n != 0 || len(f.fg.created) != 0 {
+				t.Fatalf("%d candidates, refs %v; want none", n, f.fg.created)
+			}
+		})
+	}
+}
+
+// TestMergeTrainBuild_FaultsStopTheBuild: an unreadable base tip or tree, a
+// failed CreateRef (whose invalidation also fails), a refused conflict hold,
+// a barrier write fault, depth 1 and a non-train store each stop the build
+// with nothing built past the fault.
+func TestMergeTrainBuild_FaultsStopTheBuild(t *testing.T) {
+	t.Run("depth 1 or no train store", func(t *testing.T) {
+		f := newTrainBuildFixture(t)
+		f.three()
+		if res := f.build(1); res.Stopped != "no train store" || len(res.Built) != 0 {
+			t.Fatalf("depth-1 build = %+v", res)
+		}
+		f.srv.cfg.MergeQueue = plainQueueStore{f.store}
+		if res := f.build(3); res.Stopped != "no train store" || len(res.Built) != 0 {
+			t.Fatalf("plain-store build = %+v", res)
+		}
+	})
+	t.Run("base tip unreadable", func(t *testing.T) {
+		f := newTrainBuildFixture(t)
+		f.three()
+		delete(f.fg.refs, mcqBase)
+		if res := f.build(3); res.Stopped != "the base tip is unreadable" || len(f.fg.created) != 0 {
+			t.Fatalf("build = %+v, refs %v", res, f.fg.created)
+		}
+	})
+	t.Run("base tip tree unreadable", func(t *testing.T) {
+		f := newTrainBuildFixture(t)
+		f.three()
+		delete(f.fg.commits, "B")
+		if res := f.build(3); res.Stopped != "the base tip's tree is unreadable" || len(f.fg.created) != 0 {
+			t.Fatalf("build = %+v, refs %v", res, f.fg.created)
+		}
+	})
+	t.Run("create ref fails and its invalidation fails", func(t *testing.T) {
+		f := newTrainBuildFixture(t)
+		f.three()
+		f.srv.train.forge = errCreateRefForge{f.fg}
+		fs := newFaultTrainStore(f, true, map[string]faultSpec{"InvalidateCandidate": {n: -1}})
+		if res := f.build(3); res.Stopped != "create ref failed" || len(res.Built) != 0 || fs.hit("InvalidateCandidate") != 1 {
+			t.Fatalf("build = %+v (%d invalidate faults)", res, fs.hit("InvalidateCandidate"))
+		}
+		if n := f.countCandidatesWhere(`state = 'building'`); n != 1 {
+			t.Fatalf("%d building candidates, want the unbuilt one left for build_stale", n)
+		}
+	})
+	t.Run("conflict hold refused", func(t *testing.T) {
+		f := newTrainBuildFixture(t)
+		f.three()
+		f.fg.conflict["H2"] = true
+		newFaultTrainStore(f, true, map[string]faultSpec{"HoldForConflict": {n: -1}})
+		if res := f.build(3); res.Stopped != "merge conflict held" || len(res.Built) != 1 {
+			t.Fatalf("build = %+v, want C1 built and the conflict stop", res)
+		}
+	})
+	t.Run("no-verify barrier write fails", func(t *testing.T) {
+		f := newTrainBuildFixture(t)
+		f.member("nv", "H1", 30*time.Second, nil)
+		fs := newFaultTrainStore(f, true, map[string]faultSpec{"SetTrainBarrier": {n: -1}})
+		if res := f.build(3); res.Stopped != "no_verify_command" || fs.hit("SetTrainBarrier") != 1 {
+			t.Fatalf("build = %+v (%d barrier faults), want the no-verify stop", res, fs.hit("SetTrainBarrier"))
+		}
+	})
+}
+
+// TestMergeTrainBuild_CandidateBuiltAppendBestEffort: an unwired audit
+// repository or a failed append leaves the build itself standing.
+func TestMergeTrainBuild_CandidateBuiltAppendBestEffort(t *testing.T) {
+	f := newTrainBuildFixture(t)
+	runs, _ := f.three()
+	ar := &faultAuditRepo{Repository: f.srv.cfg.AuditRepo, append: map[string]bool{mergeQueueCandidateBuiltCategory: true}}
+	ar.armed.Store(true)
+	f.srv.cfg.AuditRepo = ar
+	res := f.build(3)
+	f.srv.cfg.AuditRepo = ar.Repository
+	if len(res.Built) != 3 {
+		t.Fatalf("build = %+v, want 3 built despite the append fault", res)
+	}
+	if n := len(f.rows(runs[0], mergeQueueCandidateBuiltCategory)); n != 0 {
+		t.Fatalf("%d built rows, want none (the append failed)", n)
+	}
+	f.srv.cfg.AuditRepo = nil
+	f.srv.appendTrainCandidateBuilt(context.Background(), mqtBase, res.Built[0])
+	f.srv.cfg.AuditRepo = ar.Repository
+	if n := len(f.rows(runs[0], mergeQueueCandidateBuiltCategory)); n != 0 {
+		t.Fatalf("%d built rows with no audit repository, want none", n)
+	}
+}
+
+// TestTrainForgeFor: the injected train forge wins, the GitHub client is the
+// fallback, and a run with no installation or an unparseable repository has
+// none.
+func TestTrainForgeFor(t *testing.T) {
+	f := newTrainBuildFixture(t)
+	r := f.seed("tf", "H1", nil)
+	runRow, err := f.repo.GetRun(context.Background(), r.id)
+	if err != nil {
+		t.Fatalf("GetRun: %v", err)
+	}
+	if fg, _, repo, ok := f.srv.trainForgeFor(runRow); !ok || fg != trainForge(f.fg) || repo.Name != "y" {
+		t.Fatalf("injected forge: ok %v repo %+v", ok, repo)
+	}
+	f.srv.train.forge = nil
+	if fg, _, _, ok := f.srv.trainForgeFor(runRow); !ok || fg == nil {
+		t.Fatal("the GitHub client is not the fallback train forge")
+	}
+	if _, _, _, ok := f.srv.trainForgeFor(nil); ok {
+		t.Fatal("a nil run resolved a forge")
+	}
+	bad := *runRow
+	bad.Repo = "not-a-repo"
+	if _, _, _, ok := f.srv.trainForgeFor(&bad); ok {
+		t.Fatal("an unparseable repository resolved a forge")
+	}
+}
+
+// TestNewTrainInvalidationHook: the exported constructor publishes an
+// invalidated candidate's branch to the pending set.
+func TestNewTrainInvalidationHook(t *testing.T) {
+	f := newTrainBuildFixture(t)
+	f.three()
+	pending := &TrainPendingSet{}
+	store := mergequeue.NewPostgresStore(f.pool, mergequeue.WithInvalidationHook(NewTrainInvalidationHook(pending)))
+	f.store, f.srv.cfg.MergeQueue = store, store
+	res := f.build(2)
+	if len(res.Built) != 2 {
+		t.Fatalf("build = %+v", res)
+	}
+	if _, err := store.InvalidateCandidate(context.Background(), res.Built[1].Ref(), mergequeue.CauseBranchMissing); err != nil {
+		t.Fatalf("InvalidateCandidate: %v", err)
+	}
+	recs := pending.forBase(mqtBase)
+	if len(recs) != 1 || recs[0].CandidateID != res.Built[1].ID || recs[0].Branch != trainCandidateBranch(mqtBase, res.Built[1].ID) {
+		t.Fatalf("pending = %+v, want C2's record", recs)
+	}
+}

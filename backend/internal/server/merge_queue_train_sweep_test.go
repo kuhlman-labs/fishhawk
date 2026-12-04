@@ -22,6 +22,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/orchestrator"
@@ -619,4 +620,257 @@ func TestMergeTrainSweep_DrainNoForgeDropsRecord(t *testing.T) {
 	if n := len(f.srv.train.pending.forBase(mqtBase)); n != 0 {
 		t.Fatalf("pending = %d, want 0", n)
 	}
+}
+
+// plainQueueStore exposes only mergequeue.Store: no candidate or train
+// capability.
+type plainQueueStore struct{ mergequeue.Store }
+
+// nilPRForge answers a nil pull request with no error.
+type nilPRForge struct{ *trainFakeForge }
+
+func (nilPRForge) GetPullRequest(context.Context, forge.CredentialScope, forge.RepoRef, int) (*forge.PullRequest, error) {
+	return nil, nil
+}
+
+// requireSweepNothing asserts a sweep neither rebuilt nor invalidated and no
+// candidate is invalidated.
+func (f *trainSweepFixture) requireSweepNothing(res trainSweepResult) {
+	f.t.Helper()
+	if res.Rebuilt != "" || len(res.Invalidated) != 0 {
+		f.t.Fatalf("sweep = %+v, want nothing", res)
+	}
+	f.requireNothingInvalidated()
+}
+
+// TestMergeTrainSweep_FaultsLeaveStateUnchanged: a store without train
+// capability, a store, run or forge read failing, or a refused write leaves
+// every candidate as it is; the next pump retries.
+func TestMergeTrainSweep_FaultsLeaveStateUnchanged(t *testing.T) {
+	// arm makes every sweep signal fire: the base tip's tree moved, C2's
+	// branch is missing, C3's PR head drifted and C1 is building past the
+	// stale bound is not seeded (it is built).
+	arm := func(f *trainSweepFixture) {
+		f.fg.refs[mcqBase] = "B2"
+		f.fg.commits["B2"] = &forge.GitCommit{SHA: "B2", TreeSHA: "tree-B2"}
+		delete(f.fg.refs, trainCandidateBranch(mqtBase, f.cands[1].ID))
+		f.fg.prs[f.runs[2].pr].HeadSHA = "H3-moved"
+	}
+	t.Run("no train capability", func(t *testing.T) {
+		f := newTrainSweepFixture(t, 3)
+		arm(f)
+		f.srv.cfg.MergeQueue = plainQueueStore{f.store}
+		f.requireSweepNothing(f.sweep(sweepD3))
+		f.srv.train.pending.add(trainPendingRecord{Base: mqtBase, CandidateID: uuid.New(), RunID: f.runs[0].id, Branch: "b"})
+		if res := f.srv.drainTrainPending(context.Background(), mqtBase); res != (trainDrainResult{}) {
+			t.Fatalf("drain without a candidate store = %+v, want nothing", res)
+		}
+	})
+	t.Run("candidates unreadable", func(t *testing.T) {
+		f := newTrainSweepFixture(t, 3)
+		arm(f)
+		fs := newFaultTrainStore(f.trainBuildFixture, true, map[string]faultSpec{"Candidates": {n: -1}})
+		f.requireSweepNothing(f.sweep(sweepD3))
+		if fs.hit("Candidates") < 2 {
+			t.Fatalf("%d Candidates faults, want the base-tree and candidate sweeps to read", fs.hit("Candidates"))
+		}
+	})
+	t.Run("runs unreadable", func(t *testing.T) {
+		f := newTrainSweepFixture(t, 3)
+		arm(f)
+		rr := &faultRunRepo{Repository: f.srv.cfg.RunRepo, getRun: map[uuid.UUID]bool{}}
+		for _, r := range f.runs {
+			rr.getRun[r.id] = true
+		}
+		rr.armed.Store(true)
+		f.srv.cfg.RunRepo = rr
+		f.requireSweepNothing(f.sweep(sweepD3))
+	})
+	t.Run("no forge", func(t *testing.T) {
+		f := newTrainSweepFixture(t, 3)
+		arm(f)
+		f.srv.train.forge, f.srv.cfg.GitHub = nil, nil
+		f.requireSweepNothing(f.sweep(sweepD3))
+	})
+	t.Run("base branch missing", func(t *testing.T) {
+		f := newTrainSweepFixture(t, 3)
+		delete(f.fg.refs, mcqBase)
+		f.requireSweepNothing(f.sweep(sweepD3))
+	})
+	t.Run("base tip tree unreadable", func(t *testing.T) {
+		f := newTrainSweepFixture(t, 3)
+		f.fg.refs[mcqBase] = "B-unknown"
+		f.requireSweepNothing(f.sweep(sweepD3))
+	})
+	t.Run("base_tree_changed rebuild refused", func(t *testing.T) {
+		f := newTrainSweepFixture(t, 3)
+		f.fg.refs[mcqBase] = "B2"
+		f.fg.commits["B2"] = &forge.GitCommit{SHA: "B2", TreeSHA: "tree-B2"}
+		fs := newFaultTrainStore(f.trainBuildFixture, true, map[string]faultSpec{"Rebuild": {n: -1}})
+		f.requireSweepNothing(f.sweep(sweepD3))
+		if fs.hit("Rebuild") != 1 {
+			t.Fatalf("%d Rebuild faults, want 1", fs.hit("Rebuild"))
+		}
+	})
+	t.Run("invalidations refused", func(t *testing.T) {
+		for name, setup := range map[string]func(f *trainSweepFixture){
+			"branch missing": func(f *trainSweepFixture) { delete(f.fg.refs, trainCandidateBranch(mqtBase, f.cands[1].ID)) },
+			"head changed":   func(f *trainSweepFixture) { f.fg.prs[f.runs[2].pr].HeadSHA = "H3-moved" },
+			"build stale": func(f *trainSweepFixture) {
+				f.srv.nowFunc = func() time.Time { return time.Now().Add(time.Hour) }
+				f.exec(`UPDATE merge_queue_candidates SET state = 'building', candidate_sha = NULL, candidate_tree_sha = NULL WHERE id = $1`, f.cands[2].ID)
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				f := newTrainSweepFixture(t, 3)
+				setup(f)
+				fs := newFaultTrainStore(f.trainBuildFixture, true, map[string]faultSpec{"InvalidateCandidate": {n: -1}})
+				f.requireSweepNothing(f.sweep(sweepD3))
+				if fs.hit("InvalidateCandidate") != 1 {
+					t.Fatalf("%d InvalidateCandidate faults, want 1", fs.hit("InvalidateCandidate"))
+				}
+			})
+		}
+	})
+	t.Run("queue unreadable at the PR drift sweep", func(t *testing.T) {
+		f := newTrainSweepFixture(t, 3)
+		f.fg.prs[f.runs[2].pr].HeadSHA = "H3-moved"
+		newFaultTrainStore(f.trainBuildFixture, true, map[string]faultSpec{"ListForBase": {n: -1}})
+		f.requireSweepNothing(f.sweep(sweepD3))
+	})
+	t.Run("pull request absent", func(t *testing.T) {
+		f := newTrainSweepFixture(t, 3)
+		f.srv.train.forge = nilPRForge{f.fg}
+		f.requireSweepNothing(f.sweep(sweepD3))
+	})
+}
+
+// TestTrainState_RestoreDepthSignalForgets: restoring a snapshot taken when
+// the base held no signal forgets the base.
+func TestTrainState_RestoreDepthSignalForgets(t *testing.T) {
+	f := newTrainBuildFixture(t)
+	f.srv.train.observeDepthSignal(mqtBase, sweepD3.Signal())
+	if !f.srv.train.tracked(mqtBase) {
+		t.Fatal("fixture: the base is not tracked")
+	}
+	f.srv.train.restoreDepthSignal(mqtBase, depthSignalState{}, false)
+	if f.srv.train.tracked(mqtBase) {
+		t.Fatal("restore(had=false) kept the base's signal")
+	}
+}
+
+// faultStageRewrite answers GetStage for one stage at a rewritten state.
+type faultStageRewrite struct {
+	run.Repository
+	stage uuid.UUID
+	state run.StageState
+}
+
+func (r faultStageRewrite) GetStage(ctx context.Context, id uuid.UUID) (*run.Stage, error) {
+	st, err := r.Repository.GetStage(ctx, id)
+	if err == nil && id == r.stage {
+		cp := *st
+		cp.State = r.state
+		return &cp, nil
+	}
+	return st, err
+}
+
+// TestMergeTrainSweep_DrainFaultsKeepRecord: every read or write the drain's
+// trigger settle cannot complete keeps the record (nothing deleted, the
+// trigger live); an unfenced settle, a malformed newest trigger and a
+// dispatch landing under the fence delete the branch without settling.
+func TestMergeTrainSweep_DrainFaultsKeepRecord(t *testing.T) {
+	prep := func(t *testing.T) *trainSweepFixture {
+		f := newTrainSweepFixture(t, 2)
+		f.startTrainPass(1)
+		if _, err := f.store.InvalidateCandidate(context.Background(), f.cands[1].Ref(), mergequeue.CauseBranchMissing); err != nil {
+			t.Fatalf("InvalidateCandidate: %v", err)
+		}
+		return f
+	}
+	requireKept := func(f *trainSweepFixture, res trainDrainResult) {
+		f.t.Helper()
+		if res.Kept != 1 || res.Deleted != 0 || len(f.fg.deleted) != 0 || len(f.srv.train.pending.forBase(mqtBase)) != 1 {
+			f.t.Fatalf("drain = %+v, deleted %v; want the record kept", res, f.fg.deleted)
+		}
+		f.requireTriggerSettled(1, false)
+	}
+	requireDeletedUnsettled := func(f *trainSweepFixture, res trainDrainResult) {
+		f.t.Helper()
+		if res.Deleted != 1 || !slices.Contains(f.fg.deleted, trainCandidateBranch(mqtBase, f.cands[1].ID)) {
+			f.t.Fatalf("drain = %+v, deleted %v; want C2's branch deleted", res, f.fg.deleted)
+		}
+		if n := len(f.rows(f.runs[1], CategoryMergeCandidateVerified)); n != 0 {
+			f.t.Fatalf("%d verified rows, want the trigger left unsettled", n)
+		}
+	}
+	t.Run("liveness read fails", func(t *testing.T) {
+		f := prep(t)
+		newFaultTrainStore(f.trainBuildFixture, true, map[string]faultSpec{"CandidateLiveUnderBaseLock": {n: -1}})
+		requireKept(f, f.srv.drainTrainPending(context.Background(), mqtBase))
+	})
+	t.Run("implement stage list unreadable", func(t *testing.T) {
+		f := prep(t)
+		rr := &faultStageRepo{Repository: f.srv.cfg.RunRepo, runs: map[uuid.UUID]bool{f.runs[1].id: true}}
+		rr.armed.Store(true)
+		f.srv.cfg.RunRepo = rr
+		requireKept(f, f.srv.drainTrainPending(context.Background(), mqtBase))
+	})
+	t.Run("stage re-read under the fence fails", func(t *testing.T) {
+		f := prep(t)
+		rr := &faultStageRepo{Repository: f.srv.cfg.RunRepo, stages: map[uuid.UUID]bool{f.runs[1].impl.ID: true}}
+		rr.armed.Store(true)
+		f.srv.cfg.RunRepo = rr
+		requireKept(f, f.srv.drainTrainPending(context.Background(), mqtBase))
+	})
+	t.Run("live trigger unreadable", func(t *testing.T) {
+		f := prep(t)
+		ar := &faultAuditRepo{Repository: f.srv.cfg.AuditRepo, list: map[string]bool{CategoryStageMergeCandidateVerifyTriggered: true}}
+		ar.armed.Store(true)
+		f.srv.cfg.AuditRepo = ar
+		res := f.srv.drainTrainPending(context.Background(), mqtBase)
+		f.srv.cfg.AuditRepo = ar.Repository
+		requireKept(f, res)
+	})
+	t.Run("settle record fails", func(t *testing.T) {
+		f := prep(t)
+		ar := &faultAuditRepo{Repository: f.srv.cfg.AuditRepo, append: map[string]bool{CategoryMergeCandidateVerified: true}}
+		ar.armed.Store(true)
+		f.srv.cfg.AuditRepo = ar
+		res := f.srv.drainTrainPending(context.Background(), mqtBase)
+		f.srv.cfg.AuditRepo = ar.Repository
+		requireKept(f, res)
+	})
+	t.Run("run unreadable after the settle", func(t *testing.T) {
+		f := prep(t)
+		rr := &faultRunRepo{Repository: f.srv.cfg.RunRepo, getRun: map[uuid.UUID]bool{f.runs[1].id: true}}
+		rr.armed.Store(true)
+		f.srv.cfg.RunRepo = rr
+		res := f.srv.drainTrainPending(context.Background(), mqtBase)
+		if res.Kept != 1 || len(f.fg.deleted) != 0 {
+			t.Fatalf("drain = %+v, deleted %v; want the record kept", res, f.fg.deleted)
+		}
+	})
+	t.Run("unfenced settle deletes only", func(t *testing.T) {
+		f := prep(t)
+		f.srv.cfg.Orchestrator = nil
+		requireDeletedUnsettled(f, f.srv.drainTrainPending(context.Background(), mqtBase))
+	})
+	t.Run("dispatch landed under the fence deletes only", func(t *testing.T) {
+		f := prep(t)
+		f.srv.cfg.RunRepo = faultStageRewrite{Repository: f.srv.cfg.RunRepo, stage: f.runs[1].impl.ID, state: run.StageStateDispatched}
+		requireDeletedUnsettled(f, f.srv.drainTrainPending(context.Background(), mqtBase))
+	})
+	t.Run("malformed newest trigger deletes only", func(t *testing.T) {
+		f := prep(t)
+		kind, subject := audit.ActorSystem, mergeCandidateSystemSubject
+		stageID := f.runs[1].impl.ID
+		if _, err := f.audit.AppendChained(context.Background(), audit.ChainAppendParams{RunID: f.runs[1].id, StageID: &stageID,
+			Timestamp: time.Now().UTC(), Category: CategoryStageMergeCandidateVerifyTriggered, ActorKind: &kind, ActorSubject: &subject,
+			Payload: []byte(`{"branch":""}`)}); err != nil {
+			t.Fatalf("append malformed trigger: %v", err)
+		}
+		requireDeletedUnsettled(f, f.srv.drainTrainPending(context.Background(), mqtBase))
+	})
 }
