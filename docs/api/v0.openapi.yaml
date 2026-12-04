@@ -8897,7 +8897,11 @@ components:
         Native blocked-by links and `Depends-on:` lines are re-read for
         unstarted (pending/blocked, no run) items and any edge the persisted
         `depends_on` lacks is ADDED — never removed — recorded before commit
-        as a `campaign_dependencies_refreshed` audit row. An edge onto a
+        as a `campaign_dependencies_refreshed` audit row. An edge an operator
+        dropped (`POST /v0/campaigns/{campaign_id}/drop-dependencies`, #4512)
+        is never re-added: it is filtered before the write, under the append
+        lock, and from a replayed unrecorded hold, so it never appears under
+        `added` or `cycle_members`. An edge onto a
         non-member is held and listed under `external`; an unparsable tracker
         token is reported under `unparsable` and never written; an item that
         started under the lock is reported under `skipped_started` and never
@@ -9046,6 +9050,75 @@ components:
         dispatch_hold:
           $ref: '#/components/schemas/CampaignDispatchHold'
           description: The hold placed by `hold_dispatch`; absent without it.
+
+    DropCampaignDependenciesRequest:
+      type: object
+      additionalProperties: false
+      description: The POST /v0/campaigns/{campaign_id}/drop-dependencies body (E86.95 / #4512).
+      required: [item, refs]
+      properties:
+        item:
+          type: string
+          description: The campaign item whose edges to drop (`N`, `#N` or `issue:N`).
+        refs:
+          type: array
+          minItems: 1
+          maxItems: 50
+          uniqueItems: true
+          items: { type: string }
+          description: |
+            The held `depends_on` refs to drop (`N`, `#N` or `issue:N`), no
+            duplicates. Each must be in the item's persisted `depends_on` and
+            target a non-member or a cancelled or failed member.
+        reason:
+          type: string
+          maxLength: 1000
+          description: |
+            Why the edge is released, at most 1000 bytes. Recorded on the
+            `campaign_dependencies_dropped` audit row. Untrusted-origin free
+            text, rendered only as data.
+
+    DroppedCampaignDependency:
+      type: object
+      description: One released edge.
+      required: [ref, shape]
+      properties:
+        ref:
+          type: string
+          description: The released `depends_on` ref (`issue:N`).
+        shape:
+          type: string
+          enum: [external, cancelled_member]
+          description: |
+            `external` — the target is not a campaign member;
+            `cancelled_member` — the target is a cancelled or failed member.
+        target_state:
+          type: string
+          enum: [cancelled, failed]
+          description: The member target's state, read from its locked row; absent for an `external` ref.
+
+    DropCampaignDependenciesResult:
+      type: object
+      description: The 200 body of POST /v0/campaigns/{campaign_id}/drop-dependencies.
+      required: [campaign, item, dropped, eligibility, remaining_blockers]
+      properties:
+        campaign: { $ref: '#/components/schemas/Campaign' }
+        item:
+          $ref: '#/components/schemas/CampaignItem'
+          description: The item after the drop; `depends_on` no longer carries the dropped refs.
+        dropped:
+          type: array
+          items: { $ref: '#/components/schemas/DroppedCampaignDependency' }
+        eligibility:
+          type: string
+          description: |
+            The item's readiness bucket after the drop: `eligible`,
+            `human_led` or `blocked`, or the item's state when it is in none of
+            them.
+        remaining_blockers:
+          type: array
+          items: { type: string }
+          description: The item's `depends_on` refs whose target has not succeeded (an external ref never has), sorted.
 
     StartCampaignItemRunRequest:
       type: object
@@ -27591,6 +27664,100 @@ paths:
             written; `workflow_spec_unavailable` — no GitHub client is
             configured; or `campaign_repo_unconfigured`.
 
+  /v0/campaigns/{campaign_id}/drop-dependencies:
+    post:
+      operationId: dropCampaignDependencies
+      summary: Release named held depends_on edges from a not-yet-started item
+      description: |
+        The campaign edge-drop verb (E86.95 / #4512): an explicit, audited,
+        operator-only release of named held `depends_on` edges from ONE
+        campaign item. The monotone dependency refresh never removes an edge;
+        this verb is the only release.
+
+        The caller names the item and the exact refs. Each ref must already be
+        in the item's persisted `depends_on`, and each is classified as
+        `external` (the target is not a campaign member) or `cancelled_member`
+        (the target is a cancelled or failed member). An edge onto a pending,
+        blocked, running, paused, replanning or succeeded member is refused,
+        with no override. The item must be pending or blocked with no linked
+        run, and the campaign non-terminal. The drop is all or nothing.
+
+        Under the drop transaction the repository locks the campaign row, then
+        the item row, then each member TARGET row in queue order, and
+        re-validates the item and every target from the LOCKED rows, so a
+        concurrent restart of a cancelled target serializes with the drop.
+
+        The drop is RECORDED (`campaign_item_dropped_dependencies`), so the
+        dependency refresh never re-adds the edge: it is skipped before the
+        write, under the append lock, and when a cached status hold is
+        replayed. Restarting a dropped cancelled member does not restore the
+        edge; there is no un-drop. Exactly ONE `campaign_dependencies_dropped`
+        audit row is written before commit; an unrecordable drop writes
+        nothing. Every refusal writes nothing.
+
+        Access: operator-only. `write:campaigns`, then a run-bound
+        (`mcp:run:*`) token is refused 403 `run_token_forbidden` (a delegated
+        operator-agent token is admitted); then account ownership and repo
+        visibility, both checked before any item read.
+      tags: [campaigns]
+      parameters:
+        - { name: campaign_id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DropCampaignDependenciesRequest' }
+      responses:
+        '200':
+          description: The campaign, the item after the drop, the released edges and the item's eligibility.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DropCampaignDependenciesResult' }
+        '400':
+          description: |
+            `validation_failed` — `campaign_id` is not a valid UUID, the body
+            is not JSON or carries unknown fields, `item` is missing, `refs`
+            is empty or names more than 50 refs, a ref is named twice
+            (`details.duplicate`), or `reason` exceeds 1000 bytes
+            (`details.field`).
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: |
+            `insufficient_scope` — bearer token missing `write:campaigns`;
+            `run_token_forbidden` — a run-bound agent token, even one holding
+            `write:campaigns`; `account_forbidden` — the campaign belongs to
+            another workspace account; `repo_forbidden` — the caller cannot
+            read the repo.
+        '404':
+          description: |
+            `campaign_not_found` — no campaign with that id;
+            `campaign_item_not_found` — the campaign has no item `item`.
+        '409':
+          description: |
+            `campaign_terminal` — the campaign is cancelled, succeeded or
+            failed (`details.state`); `campaign_item_started` — the item is not
+            pending or blocked, or carries a run (`details.state`,
+            `details.linked`); `campaign_dependency_drop_unsafe` — a ref
+            targets a live member (`details.targets`: `ref` and `state` per
+            target, and `details.remedy`). There is no override.
+        '422':
+          description: |
+            `campaign_item_ref_invalid` — `item` or a ref is not an issue
+            reference; `campaign_dependency_not_held` — a ref is not in the
+            item's persisted `depends_on` (`details.refs`,
+            `details.depends_on`). An edge a status read holds pending a record
+            is not persisted, so it cannot be dropped until a refresh records
+            it.
+        '500':
+          description: |
+            `internal_error` — an unexpected repository failure. The cause is
+            logged server-side and never returned in the body.
+        '503':
+          description: |
+            `campaign_audit_unavailable` — the `campaign_dependencies_dropped`
+            row could not be written, so nothing was dropped; or
+            `campaign_repo_unconfigured`.
+
   /v0/campaigns/{campaign_id}/status:
     get:
       operationId: getCampaignStatus
@@ -27621,7 +27788,9 @@ paths:
 
         Dependency refresh (E86.47 / #4358): after the reconcile, the read
         re-reads tracker dependencies for unstarted items and ADDS newly
-        observed edges (never removes one) — see `CampaignDependencyRefresh`.
+        observed edges (never removes one, and never re-adds an edge an
+        operator dropped through `POST .../drop-dependencies`) — see
+        `CampaignDependencyRefresh`.
         It runs only for a caller holding `write:campaigns` (a cookie session
         passes, as on the write routes; a run-bound `mcp:run` token never does,
         even one holding the scope; a caller without it gets
