@@ -411,6 +411,78 @@ func approvedAmendmentPaths(items []*scopeamendment.Amendment) []string {
 	return paths
 }
 
+// clearanceResolveScope is the watch clearance's STRICT effective scope
+// (E5717.1, #6036 R1, S2, V11): the same set resolveOverlapScope builds (the
+// slice or full-union base, plus the approval add_scope_files, plus APPROVED
+// amendments, minus the approval remove_scope_files), but every degraded read
+// is evidence instead of a smaller set. evidence is "" on success, else one
+// watchClearanceEvidence* value and a nil set:
+//   - plan_absent: no plan on the run or its ParentRunID walk;
+//   - scope_unresolved: a nil ArtifactRepo, RunRepo, AuditRepo or
+//     ScopeAmendmentRepo, a depth-capped walk, or an approval entry whose
+//     plan stage cannot be verified (a nil ScopeAmendmentRepo is NOT read as
+//     "no amendments": an unwired store cannot prove the absence);
+//   - scope_read_failed: any read error, a malformed plan (never a walk to the
+//     parent) or an undecodable approval payload.
+//
+// resolveOverlapScope and overlayOverlapScope are unchanged (advisory,
+// fail-open).
+func (s *Server) clearanceResolveScope(ctx context.Context, runRow *run.Run) (map[string]struct{}, string) {
+	p, err := s.clearanceLoadApprovedPlanForRun(ctx, runRow.ID)
+	if err != nil {
+		return nil, clearanceScopeEvidence(err)
+	}
+	if p == nil {
+		return nil, watchClearanceEvidencePlanAbsent
+	}
+	set := map[string]struct{}{}
+	if sub, _ := matchDecomposedSubPlan(runRow, p); sub != nil && sub.Scope != nil && len(sub.Scope.Files) > 0 {
+		for _, f := range sub.Scope.Files {
+			set[f.Path] = struct{}{}
+		}
+	} else {
+		for _, f := range scopeFilesFromApprovedPlanFull(p) {
+			set[f.Path] = struct{}{}
+		}
+	}
+	added, err := s.clearanceLoadApprovalAddScopeFiles(ctx, runRow.ID)
+	if err != nil {
+		return nil, clearanceScopeEvidence(err)
+	}
+	for _, path := range added {
+		set[path] = struct{}{}
+	}
+	if s.cfg.ScopeAmendmentRepo == nil {
+		return nil, watchClearanceEvidenceScopeUnresolved
+	}
+	items, err := s.cfg.ScopeAmendmentRepo.ListByRun(ctx, runRow.ID)
+	if err != nil {
+		return nil, watchClearanceEvidenceScopeReadFailed
+	}
+	for _, path := range approvedAmendmentPaths(items) {
+		set[path] = struct{}{}
+	}
+	removed, err := s.clearanceLoadApprovalRemoveScopeFiles(ctx, runRow.ID)
+	if err != nil {
+		return nil, clearanceScopeEvidence(err)
+	}
+	for _, path := range removed {
+		delete(set, path)
+	}
+	return set, ""
+}
+
+// clearanceScopeEvidence maps a strict loader error to evidence: an unwired
+// repository, a depth cap or an unverifiable approval stage is
+// scope_unresolved; anything else (a read error, a malformed plan, an
+// undecodable approval payload) is scope_read_failed.
+func clearanceScopeEvidence(err error) string {
+	if errors.Is(err, errClearanceScopeUnresolved) || errors.Is(err, errClearanceStageUnverifiable) {
+		return watchClearanceEvidenceScopeUnresolved
+	}
+	return watchClearanceEvidenceScopeReadFailed
+}
+
 // isOverlapLineage reports whether other is self or in self's own
 // decomposition/recovery lineage: parent and child, sibling slices of one
 // decomposition (governed by the within-plan checkCrossSliceSharedFiles rule
