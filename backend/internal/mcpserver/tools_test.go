@@ -3717,7 +3717,18 @@ func TestToolDescriptions_ConformToHouseStyle(t *testing.T) {
 	// credential may engage (#5742 tracks the residual); a release needs the
 	// engager or captain tier in a partition the stop binds. Its own tool,
 	// not a hold mode: it binds a repository, not a run. 91 -> 92.
-	const wantToolCount = 92
+	//
+	// ADR-156 (E115.25 / #5886) adds exactly ONE tool — fishhawk_merge_window,
+	// the wrapper over POST /v0/repos/{owner}/{name}/merge-windows (open) and
+	// POST .../merge-windows/{window_id}/release (release). WHEN: a run-less
+	// pull request must be merged on the forge between merge-queue line
+	// turns. ELIGIBILITY: write:runs on an operator token (a delegated
+	// operator-agent token is admitted); a run-bound token is refused
+	// run_token_forbidden and a watch seat watch_route_forbidden /
+	// watch_tool_forbidden. Its own tool, not a merge_run mode: a window names
+	// a PR no run owns. Bumped by exactly ONE from main's count at implement
+	// start: 92 -> 93.
+	const wantToolCount = 93
 
 	if len(res.Tools) != wantToolCount {
 		t.Errorf("registered tool count = %d, want %d (a new tool must be added here with a when/eligibility-leading description)",
@@ -3864,6 +3875,37 @@ func TestToolDescriptions_ConformToHouseStyle(t *testing.T) {
 			if !strings.Contains(withdrawDesc, want) {
 				t.Errorf("fishhawk_withdraw_merge_intent description is missing %q", want)
 			}
+		}
+	}
+	// fishhawk_merge_window (ADR-156, #5886) must likewise be wire-visible,
+	// lead with WHEN and name its procedure's read, scope, in_effect state and
+	// release; fishhawk_get_merge_queue must name the merge_window block it
+	// watches.
+	var mergeWindowDesc string
+	var sawMergeWindow bool
+	for _, tool := range res.Tools {
+		if tool.Name == "fishhawk_merge_window" {
+			sawMergeWindow = true
+			mergeWindowDesc = tool.Description
+			break
+		}
+	}
+	if !sawMergeWindow {
+		t.Error("fishhawk_merge_window is not in the registered tool list — a run-less pull request cannot be merged between line turns over MCP")
+	} else {
+		if !strings.HasPrefix(mergeWindowDesc, "WHEN:") {
+			t.Errorf("fishhawk_merge_window description must lead with WHEN; got %q", mergeWindowDesc[:min(len(mergeWindowDesc), 80)])
+		}
+		for _, want := range []string{"ELIGIBILITY", "fishhawk_get_merge_queue", "write:runs", "read:audit", "in_effect", "release",
+			"watch_route_forbidden", "watch_tool_forbidden", "ADR-156 D2"} {
+			if !strings.Contains(mergeWindowDesc, want) {
+				t.Errorf("fishhawk_merge_window description is missing %q", want)
+			}
+		}
+	}
+	for _, tool := range res.Tools {
+		if tool.Name == "fishhawk_get_merge_queue" && !strings.Contains(tool.Description, "merge_window") {
+			t.Error("fishhawk_get_merge_queue description does not name the merge_window block (ADR-156, #5886)")
 		}
 	}
 	// fishhawk_get_merge_queue's "do NOT re-invoke fishhawk_merge_run" advice

@@ -726,7 +726,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			return exitFailure
 		}
 		issuedKey = key
-		path, sType, agentTimeoutSecs, specVerifyCmd, specVerifyTimeoutSecs, specVerifyMaxIterations, decomposedFromRunID, minRunnerVersion, agentVersionRange, agentSelfRetry, maxRetriesSnapshot, retryAttempt, scopeFiles, commitAuthorName, commitAuthorEmail, fixup, fixupBranch, expectedHeadSHA, promptBindingAssertions, applyPatches, sliceIndex, promptScopeExemptions, openPRFromHeldCommit, heldCommitSHA, heldCommitBranch, heldCommitBaseSHA, heldCommitResumeKind, heldCommitVerifiedTreeSHA, promptSupportsPushResume, heldCommitPRTitle, heldCommitPRBody, promptImplementModel, promptPlanModel, promptEgressTargetHosts, promptAcceptanceCriteriaIDs, promptAcceptanceExpectedHeadSHA, promptDiffCoverage, promptConflictResolution, promptAcceptanceReplay, promptForgeWrites, promptStageAttempt, promptReasoningEffort, promptGateContainer, promptMergeCandidateVerify, fetchedCounterfactuals, promptFixupPolicyIncrement, promptHeldCommitReviewObligation, promptSupportsReviewObligationResume, promptPlanRevision, promptSliceGate, promptAcceptanceProvisioner, promptSupportsAmendmentPark, fetchErr := fetchPromptToFile(ctx, client, cfg, key, logSink)
+		path, sType, agentTimeoutSecs, specVerifyCmd, specVerifyTimeoutSecs, specVerifyMaxIterations, decomposedFromRunID, minRunnerVersion, agentVersionRange, agentSelfRetry, maxRetriesSnapshot, retryAttempt, scopeFiles, commitAuthorName, commitAuthorEmail, fixup, fixupBranch, expectedHeadSHA, promptBindingAssertions, applyPatches, sliceIndex, promptScopeExemptions, openPRFromHeldCommit, heldCommitSHA, heldCommitBranch, heldCommitBaseSHA, heldCommitResumeKind, heldCommitVerifiedTreeSHA, promptSupportsPushResume, heldCommitPRTitle, heldCommitPRBody, promptImplementModel, promptPlanModel, promptEgressTargetHosts, promptAcceptanceCriteriaIDs, promptAcceptanceExpectedHeadSHA, promptDiffCoverage, promptConflictResolution, promptAcceptanceReplay, promptForgeWrites, promptStageAttempt, promptReasoningEffort, promptGateContainer, promptMergeCandidateVerify, fetchedCounterfactuals, promptFixupPolicyIncrement, promptHeldCommitReviewObligation, promptSupportsReviewObligationResume, promptPlanRevision, promptSliceGate, promptAcceptanceProvisioner, promptSupportsAmendmentPark, promptSupportsPatchCoverage, fetchErr := fetchPromptToFile(ctx, client, cfg, key, logSink)
 		stageAttempt = promptStageAttempt
 		// Arm the retirement-drop reporter IMMEDIATELY (E72.4 / #3328, binding
 		// condition 1) — and BEFORE the fetchErr check (#3396): the guarantee
@@ -835,6 +835,9 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		supportsPushResume = promptSupportsPushResume
 		// #5412: the backend half of the amendment-pending park handshake.
 		supportsAmendmentPark = promptSupportsAmendmentPark
+		// #5825: the backend half of the patch-coverage outcome handshake.
+		// Without it no report carries patch_coverage_outcome.
+		cfg.backendSupportsPatchCoverage = promptSupportsPatchCoverage
 		// Required-review retention (ADR-140 (#5047) D9): what the backend served and
 		// whether it advertised the capability, plus this dispatch's attempt token
 		// the reports bind to. Held on cfg so every arming site reads one answer.
@@ -3102,9 +3105,15 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	// cannot converge.
 	if res.OK && !appliedFixup && !parkBound && stageType == "implement" && !cfg.noPR &&
 		cfg.verifyCmd != "" && (cfg.verifyMaxIterations == 0 || amendmentsUndecided) {
-		evs, tree, demote := runVerifyGateCommitted(ctx, cfg, logSink)
+		evs, tree, pc, demote := runVerifyGateCommittedAttested(ctx, cfg, logSink)
 		res.Events = append(res.Events, evs...)
 		verifiedTreeSHA = tree
+		if demote == nil {
+			// #5825: the deciding single-shot verify's attestation, shipped by
+			// openPRAndShipArtifact behind the capability.
+			cfg.verifiedPatchCoverage = pc
+			logPatchCoverageRecorded(logSink, cfg, pc)
+		}
 		if demote != nil {
 			res.OK = false
 			res.FailureCategory = committedGateFailureCategory(demote)
@@ -4666,13 +4675,13 @@ type reasoningEffort struct {
 // The temp file is 0o600 — bundle-style defense in depth, since prompts
 // may include issue bodies that the customer would prefer not to leave on
 // the runner's filesystem world-readable.
-func fetchPromptToFile(ctx context.Context, client uploadClient, cfg config, key *upload.IssuedKey, logSink io.Writer) (path string, stageType string, agentTimeoutSecs int, verifyCmd string, verifyTimeoutSecs int, verifyMaxIterations int, decomposedFromRunID string, minRunnerVersion string, agentVersionRange string, agentSelfRetry bool, maxRetriesSnapshot int, retryAttempt int, scopeFiles []upload.ScopeFile, commitAuthorName string, commitAuthorEmail string, fixup bool, fixupBranch string, fixupExpectedHeadSHA string, bindingAssertions []upload.BindingAssertion, fixupApplyPatches []upload.FixupApplyPatch, sliceIndex int, scopeExemptions []upload.ScopeExemption, openPRFromHeldCommit bool, heldCommitSHA string, heldCommitBranch string, heldCommitBaseSHA string, heldCommitResumeKind string, heldCommitVerifiedTreeSHA string, supportsPushResume bool, heldCommitPRTitle string, heldCommitPRBody string, implementModel string, planModel string, egressTargetHosts []string, acceptanceCriteriaIDs []string, acceptanceExpectedHeadSHA string, diffCoverage *upload.DiffCoverageConfig, conflictResolution *conflictResolutionRequest, acceptanceReplay acceptanceReplayInputs, forgeWrites string, stageAttempt string, effort reasoningEffort, gateContainer *upload.GateContainerConfig, mergeCandidate *mergeCandidateVerifyRequest, counterfactuals []upload.CounterfactualSpec, fixupPolicyIncrement bool, heldCommitReviewObligation *upload.ReviewObligation, supportsReviewObligationResume bool, planRevision bool, sliceGate *upload.SliceGateConfig, acceptanceProvisioner string, supportsAmendmentPark bool, err error) {
+func fetchPromptToFile(ctx context.Context, client uploadClient, cfg config, key *upload.IssuedKey, logSink io.Writer) (path string, stageType string, agentTimeoutSecs int, verifyCmd string, verifyTimeoutSecs int, verifyMaxIterations int, decomposedFromRunID string, minRunnerVersion string, agentVersionRange string, agentSelfRetry bool, maxRetriesSnapshot int, retryAttempt int, scopeFiles []upload.ScopeFile, commitAuthorName string, commitAuthorEmail string, fixup bool, fixupBranch string, fixupExpectedHeadSHA string, bindingAssertions []upload.BindingAssertion, fixupApplyPatches []upload.FixupApplyPatch, sliceIndex int, scopeExemptions []upload.ScopeExemption, openPRFromHeldCommit bool, heldCommitSHA string, heldCommitBranch string, heldCommitBaseSHA string, heldCommitResumeKind string, heldCommitVerifiedTreeSHA string, supportsPushResume bool, heldCommitPRTitle string, heldCommitPRBody string, implementModel string, planModel string, egressTargetHosts []string, acceptanceCriteriaIDs []string, acceptanceExpectedHeadSHA string, diffCoverage *upload.DiffCoverageConfig, conflictResolution *conflictResolutionRequest, acceptanceReplay acceptanceReplayInputs, forgeWrites string, stageAttempt string, effort reasoningEffort, gateContainer *upload.GateContainerConfig, mergeCandidate *mergeCandidateVerifyRequest, counterfactuals []upload.CounterfactualSpec, fixupPolicyIncrement bool, heldCommitReviewObligation *upload.ReviewObligation, supportsReviewObligationResume bool, planRevision bool, sliceGate *upload.SliceGateConfig, acceptanceProvisioner string, supportsAmendmentPark bool, supportsPatchCoverageOutcome bool, err error) {
 	got, fetchErr := client.FetchPrompt(ctx, upload.FetchPromptArgs{
 		StageID:    cfg.stageID,
 		PrivateKey: key.PrivateKey,
 	})
 	if fetchErr != nil {
-		return "", "", 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplayInputs{}, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, fetchErr
+		return "", "", 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplayInputs{}, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, false, fetchErr
 	}
 	_, _ = fmt.Fprintf(logSink,
 		`{"event":"prompt_fetched","stage_id":%q,"stage_type":%q,"prompt_hash":%q,"prompt_bytes":%d}`+"\n",
@@ -4687,20 +4696,20 @@ func fetchPromptToFile(ctx context.Context, client uploadClient, cfg config, key
 	acceptanceReplay = acceptanceReplayInputsFromPrompt(got)
 	tmp, tmpErr := os.CreateTemp("", "fishhawk-prompt-*.txt")
 	if tmpErr != nil {
-		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, fmt.Errorf("create prompt temp file: %w", tmpErr)
+		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, false, fmt.Errorf("create prompt temp file: %w", tmpErr)
 	}
 	if err := os.Chmod(tmp.Name(), 0o600); err != nil {
 		_ = tmp.Close()
-		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, fmt.Errorf("chmod prompt temp file: %w", err)
+		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, false, fmt.Errorf("chmod prompt temp file: %w", err)
 	}
 	if _, err := tmp.WriteString(got.Prompt); err != nil {
 		_ = tmp.Close()
-		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, fmt.Errorf("write prompt temp file: %w", err)
+		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, false, fmt.Errorf("write prompt temp file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, fmt.Errorf("close prompt temp file: %w", err)
+		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, false, fmt.Errorf("close prompt temp file: %w", err)
 	}
-	return tmp.Name(), got.StageType, got.AgentTimeoutSeconds, got.VerifyCommand, got.VerifyTimeoutSeconds, got.VerifyMaxIterations, got.DecomposedFromRunID, got.MinRunnerVersion, got.AgentVersionRange, got.AgentSelfRetry, got.MaxRetriesSnapshot, got.RetryAttempt, got.ScopeFiles, got.CommitAuthorName, got.CommitAuthorEmail, got.Fixup, got.FixupBranch, got.FixupExpectedHeadSHA, got.BindingAssertions, got.FixupApplyPatches, got.SliceIndex, got.ScopeExemptions, got.OpenPRFromHeldCommit, got.HeldCommitSHA, got.HeldCommitBranch, got.HeldCommitBaseSHA, got.HeldCommitResumeKind, got.HeldCommitVerifiedTreeSHA, got.SupportsPushResume, got.HeldCommitPRTitle, got.HeldCommitPRBody, got.ImplementModel, got.PlanModel, got.EgressTargetHosts, got.AcceptanceCriteriaIDs, got.AcceptanceExpectedHeadSHA, got.DiffCoverage, conflictResolutionFromPrompt(got), acceptanceReplayInputsFromPrompt(got), got.ForgeWrites, got.StageAttempt, reasoningEffort{value: got.ReasoningEffort, source: got.ReasoningEffortSource}, got.GateContainer, mergeCandidateVerifyFromPrompt(got), got.Counterfactuals, got.FixupPolicyIncrement, got.HeldCommitReviewObligation, got.SupportsReviewObligationResume, got.PlanRevision, got.SliceGate, got.AcceptanceProvisioner, got.SupportsAmendmentPark, nil
+	return tmp.Name(), got.StageType, got.AgentTimeoutSeconds, got.VerifyCommand, got.VerifyTimeoutSeconds, got.VerifyMaxIterations, got.DecomposedFromRunID, got.MinRunnerVersion, got.AgentVersionRange, got.AgentSelfRetry, got.MaxRetriesSnapshot, got.RetryAttempt, got.ScopeFiles, got.CommitAuthorName, got.CommitAuthorEmail, got.Fixup, got.FixupBranch, got.FixupExpectedHeadSHA, got.BindingAssertions, got.FixupApplyPatches, got.SliceIndex, got.ScopeExemptions, got.OpenPRFromHeldCommit, got.HeldCommitSHA, got.HeldCommitBranch, got.HeldCommitBaseSHA, got.HeldCommitResumeKind, got.HeldCommitVerifiedTreeSHA, got.SupportsPushResume, got.HeldCommitPRTitle, got.HeldCommitPRBody, got.ImplementModel, got.PlanModel, got.EgressTargetHosts, got.AcceptanceCriteriaIDs, got.AcceptanceExpectedHeadSHA, got.DiffCoverage, conflictResolutionFromPrompt(got), acceptanceReplayInputsFromPrompt(got), got.ForgeWrites, got.StageAttempt, reasoningEffort{value: got.ReasoningEffort, source: got.ReasoningEffortSource}, got.GateContainer, mergeCandidateVerifyFromPrompt(got), got.Counterfactuals, got.FixupPolicyIncrement, got.HeldCommitReviewObligation, got.SupportsReviewObligationResume, got.PlanRevision, got.SliceGate, got.AcceptanceProvisioner, got.SupportsAmendmentPark, got.SupportsPatchCoverageOutcome, nil
 }
 
 func logStartup(w io.Writer, cfg config) {
@@ -6315,7 +6324,8 @@ func verifyFailureExcerpt(out string) string {
 //     form's, and a break in a package the scope did not name cannot slip
 //     past the gate — the one exception is step 7's outside-only absorb
 //     (#4229). An EMPTY package set skips the pre-pass and runs the full
-//     form exactly once, as before #3315 (no absorb nonce);
+//     form exactly once, as before #3315 (no absorb nonce; since #5825 it
+//     carries a patch-coverage nonce only);
 //
 //  3. on PASS: undoes the throwaway commit (git reset --soft HEAD~1, which
 //     leaves the converged working-tree edits + index intact) so the real
@@ -6527,7 +6537,16 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 		absorbPending    *flakeAbsorbPlan // the admitted absorb the NEXT iteration re-runs, scoped
 		absorbed         *flakeAbsorbPlan // the absorb whose scoped re-run passed
 		absorbRefusal    string           // why a candidate absorb was refused
+
+		// Nonce-bound patch-coverage attest (#5825, verifypatchcov.go). Kept
+		// SEPARATE from decidingNonce so absorb eligibility is unchanged: the
+		// empty-package-set full form carries a patch-coverage nonce while its
+		// decidingNonce stays "".
+		patchcovNonce string                   // the nonce injected into this iteration's deciding full-form verify; "" for any other
+		patchcov      patchCoverageAttestation // the attestation selected on the passing settle
 	)
+	// A fresh loop records nothing until a pass settles it (zero ships skipped).
+	cfg.verifiedPatchCoverage = patchCoverageAttestation{}
 
 	// refuseAbsorb settles a refused absorb re-run back onto the failed full
 	// verify it was admitted for: lastOutput and form are restored and nothing
@@ -6577,6 +6596,7 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 			// openPRAndShipArtifact will hit its NoChanges short-circuit; treat
 			// the loop as satisfied so it doesn't demote a no-op stage.
 			passed = true
+			patchcov = skippedPatchCoverage(patchCovReasonNoVerifyRun)
 			break
 		}
 
@@ -6649,6 +6669,7 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 			disp    gateDisposition
 		)
 		decidingNonce = ""
+		patchcovNonce = ""
 		sliceEligible := false
 		prepassRan := false // this iteration ran the #3315 scoped pre-pass, so (c2) decides
 		if absorbing != nil {
@@ -6695,12 +6716,16 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 				if form == verifyFormFull {
 					decidingNonce = nonce
 				}
+				// #5825: the hooked verify is the deciding verify whatever its
+				// form; patchCoverageFromVerify records a non-full form skipped.
+				patchcovNonce = nonce
 				logVerifyFormOutcome(logSink, *cfg, iter+1, form, outcome)
 			} else {
 				// (c) Verify against the committed tree. Three arms:
 				//
-				//   - an EMPTY package set: the full form once, no nonce (as
-				//     before #3315; never an absorb candidate);
+				//   - an EMPTY package set: the full form once, with a
+				//     patch-coverage nonce only (#5825; never an absorb
+				//     candidate, so decidingNonce stays "");
 				//   - the scoped pre-pass applies (scopedPrepassApplies, #5693:
 				//     always, or auto on a verify-fix iteration): the SCOPED form
 				//     — a fast pre-pass over the touched packages, NOT the
@@ -6714,7 +6739,16 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 				case len(scopePkgs) == 0 || prepassRan:
 					form = verifyFormName(scopePkgs)
 					res.Events = append(res.Events, hostProbe.sample(ctx)...)
-					ev, out, outcome, disp = runVerifyCommittedTree(ctx, cfg.verifyCmd, repoDir, headSHA, timeout, scopePkgs)
+					// #5825: the EMPTY-set full form is a deciding full verify,
+					// so it carries a fresh patch-coverage nonce. decidingNonce
+					// stays "" here, so decideFlakeAbsorb still refuses it. The
+					// scoped pre-pass carries no nonce: (c2) decides.
+					var pcEnv []string
+					if len(scopePkgs) == 0 {
+						patchcovNonce = newVerifyAbsorbNonce()
+						pcEnv = patchCovNonceEnv(patchcovNonce)
+					}
+					ev, out, outcome, disp = runVerifyCommittedTreeEnv(ctx, cfg.verifyCmd, repoDir, headSHA, timeout, scopePkgs, pcEnv...)
 					res.Events = append(res.Events, stampVerifyRunChangeID(ev, changeID))
 					attempts++
 					lastOutput = out
@@ -6733,6 +6767,7 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 					attempts++
 					lastOutput = out
 					decidingNonce = nonce // #5693: the first-iteration full form is the deciding verify
+					patchcovNonce = nonce // #5825
 					logVerifyFormOutcome(logSink, *cfg, iter+1, verifyFormFull, outcome)
 				}
 			}
@@ -6786,6 +6821,7 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 			ev, out, outcome, disp = fev, fout, foutcome, fdisp
 			lastOutput = fout
 			decidingNonce = nonce
+			patchcovNonce = nonce // #5825
 			logVerifyFormOutcome(logSink, *cfg, iter+1, form, outcome)
 		}
 
@@ -6834,6 +6870,8 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 			if outcome == "passed" && disp == gateExecuted {
 				passed = true
 				absorbed = absorbing
+				// #5825: the full loop did not pass, so nothing is attested.
+				patchcov = patchCoverageFromVerify(form, patchcovNonce, out, true)
 				res.Events = append(res.Events, logVerifyFlakeAbsorbed(logSink, *cfg, iter+1, *absorbing))
 				break
 			}
@@ -6854,6 +6892,8 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 		// pass and pushed an unverified tree.
 		if outcome == "passed" {
 			passed = true
+			// #5825: the deciding verify's attest, against ITS nonce and form.
+			patchcov = patchCoverageFromVerify(form, patchcovNonce, out, false)
 			if flakeRerun {
 				// The identical tree passed: the failure the no-op fix agent
 				// was given did not reproduce (#4036). Still a pass — the full
@@ -7523,6 +7563,10 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 			cfg.verifyCmd, attempts, lastOutput)
 		return reinvoked, "", nil
 	}
+	// The passing settle (#5825): record the deciding verify's attestation for
+	// openPRAndShipArtifact. Every non-pass return above leaves the zero value.
+	cfg.verifiedPatchCoverage = patchcov
+	logPatchCoverageRecorded(logSink, *cfg, patchcov)
 	return reinvoked, verifiedTreeSHA, nil
 }
 
@@ -7603,6 +7647,29 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 // for the paths where no gate verdict exists: the nothing-staged no-op (the
 // only nil-error empty return) and the failure paths.
 func runVerifyGateCommitted(ctx context.Context, cfg config, logSink io.Writer) ([]agent.Event, string, error) {
+	return runVerifyGateCommittedImpl(ctx, cfg, logSink, nil)
+}
+
+// runVerifyGateCommittedAttested is runVerifyGateCommitted plus the #5825
+// patch-coverage attest: EACH runVerifyCommittedTree execution (the initial
+// run, the lock/temp-fail re-runs, the infra-flake re-run and the
+// skipped-gate re-run) carries its own fresh nonce, and only the DECIDING
+// (last) execution's output is parsed, against that execution's nonce and
+// form (a non-full slice-gate form records skipped). The attestation is the
+// zero value on every non-pass return and skipped/no_verify_run on the
+// nothing-staged no-op. run() records it for openPRAndShipArtifact. The
+// plain wrapper injects no nonce, so its callers (the deterministic fix-up
+// gate among them) keep today's verify environment byte-for-byte.
+func runVerifyGateCommittedAttested(ctx context.Context, cfg config, logSink io.Writer) ([]agent.Event, string, patchCoverageAttestation, error) {
+	var a patchCoverageAttestation
+	evs, tree, err := runVerifyGateCommittedImpl(ctx, cfg, logSink, &a)
+	return evs, tree, a, err
+}
+
+// runVerifyGateCommittedImpl is the gate body. A nil attest injects no nonce
+// and records nothing; a non-nil one receives the attestation (see
+// runVerifyGateCommittedAttested).
+func runVerifyGateCommittedImpl(ctx context.Context, cfg config, logSink io.Writer, attest *patchCoverageAttestation) ([]agent.Event, string, error) {
 	repoDir := cfg.workingDir
 	if repoDir == "" {
 		repoDir = "."
@@ -7630,6 +7697,9 @@ func runVerifyGateCommitted(ctx context.Context, cfg config, logSink io.Writer) 
 	if !committed {
 		// Nothing staged — no scope-only change to gate. The real push hits its
 		// NoChanges short-circuit; treat as a no-op skip (no demotion).
+		if attest != nil {
+			*attest = skippedPatchCoverage(patchCovReasonNoVerifyRun)
+		}
 		return []agent.Event{verifyRunEvent(cfg.verifyCmd, "", "", 0, "no scope-only changes to gate", "skipped")}, "", nil
 	}
 
@@ -7688,11 +7758,25 @@ func runVerifyGateCommitted(ctx context.Context, cfg config, logSink io.Writer) 
 		}
 	}
 
+	// verifyOnce runs ONE committed-tree verify. When attesting (#5825) every
+	// execution gets its own fresh nonce, and nonce always names the LAST
+	// execution's, so the attest is parsed against the deciding run only.
+	var nonce string
+	verifyOnce := func() (agent.Event, string, string, gateDisposition) {
+		nonce = ""
+		var env []string
+		if attest != nil {
+			nonce = newVerifyAbsorbNonce()
+			env = patchCovNonceEnv(nonce)
+		}
+		return runVerifyCommittedTreeEnv(gateCtx, cfg.verifyCmd, repoDir, headSHA, timeout, nil, env...)
+	}
+
 	// (d) Verify against the committed scope-only tree.
 	// nil scope set = the FULL verify form (#3315); only the slice-gate hook
 	// above may narrow it.
 	events = append(events, hostProbe.sample(ctx)...)
-	ev, out, outcome, disp := runVerifyCommittedTree(gateCtx, cfg.verifyCmd, repoDir, headSHA, timeout, nil)
+	ev, out, outcome, disp := verifyOnce()
 	events = append(events, stampVerifyRunChangeID(ev, changeID))
 	takeSliceDecision()
 
@@ -7760,7 +7844,7 @@ func runVerifyGateCommitted(ctx context.Context, cfg config, logSink io.Writer) 
 			events = append(events, logVerifyTempFailRerun(logSink, cfg, 1, tempFailState.reruns))
 		}
 		events = append(events, hostProbe.sample(ctx)...)
-		ev, out, outcome, disp = runVerifyCommittedTree(gateCtx, cfg.verifyCmd, repoDir, headSHA, timeout, nil)
+		ev, out, outcome, disp = verifyOnce()
 		events = append(events, stampVerifyRunChangeID(ev, changeID))
 		takeSliceDecision()
 		verifyAttempts++
@@ -7788,7 +7872,7 @@ func runVerifyGateCommitted(ctx context.Context, cfg config, logSink io.Writer) 
 			}),
 		})
 		events = append(events, hostProbe.sample(ctx)...)
-		ev, out, outcome, disp = runVerifyCommittedTree(gateCtx, cfg.verifyCmd, repoDir, headSHA, timeout, nil)
+		ev, out, outcome, disp = verifyOnce()
 		events = append(events, stampVerifyRunChangeID(ev, changeID))
 		takeSliceDecision()
 		// The re-run's own disposition decides (f): a host that went away
@@ -7814,7 +7898,7 @@ func runVerifyGateCommitted(ctx context.Context, cfg config, logSink io.Writer) 
 	if skipDetail, infra := reverifySkipGateInfraDetail(ctx, ev, disp); outcome == "skipped" && infra {
 		events = append(events, logVerifyGateSkippedRerun(logSink, cfg, 1, skipDetail))
 		events = append(events, hostProbe.sample(ctx)...)
-		ev, out, outcome, disp = runVerifyCommittedTree(gateCtx, cfg.verifyCmd, repoDir, headSHA, timeout, nil)
+		ev, out, outcome, disp = verifyOnce()
 		events = append(events, stampVerifyRunChangeID(ev, changeID))
 		takeSliceDecision()
 		verifyAttempts++
@@ -7938,6 +8022,9 @@ func runVerifyGateCommitted(ctx context.Context, cfg config, logSink io.Writer) 
 		// verified tree, and not a red tree — category C, retryable in place.
 		return events, "", fmt.Errorf("%w: %w: %s",
 			gitops.ErrVerifyInfraFailure, errVerifyGateSkipped, verifyGateSkippedReason(cfg.verifyCmd, skippedVerifyRunOutput(ev)))
+	}
+	if attest != nil {
+		*attest = patchCoverageFromVerify(gateForm(), nonce, out, false)
 	}
 	return events, verifiedTreeSHA, nil
 }
@@ -11012,6 +11099,13 @@ func openHeldCommitPR(ctx context.Context, cfg config, heldSHA, heldBranch, held
 		}
 		heldArtifactFields["supplemental_scope_exemptions"] = wire
 	}
+	// #5825: a held-commit PR open (scope park, push / pr_open resume, and the
+	// reverify resume via runReverifyResume) never carries an attestation for
+	// the tree it opens, so it records skipped BY DESIGN. Only with the
+	// capability; without it the bytes match held_commit_pr_artifact.json.
+	if cfg.backendSupportsPatchCoverage {
+		heldArtifactFields["patch_coverage_outcome"] = patchCoverageOutcomeSkipped
+	}
 	artifactBody, _ := json.Marshal(heldArtifactFields)
 	shipRes, err := client.ShipPullRequest(ctx, upload.ShipPullRequestArgs{
 		RunID:      cfg.runID,
@@ -11404,6 +11498,10 @@ func openPRAndShipArtifact(ctx context.Context, cfg config, logSink io.Writer, c
 	// Captured here because the post-push arm below assigns the whole struct.
 	supportsPushResume := checkpoint != nil && checkpoint.backendSupportsPushResume
 	traceHeldForPush := checkpoint != nil && checkpoint.traceHeldForPush
+	// #5825: the deciding verify's patch-coverage attestation, copied so the
+	// #969 rebind below can reset it. Shipped only to a backend that
+	// advertised supports_patch_coverage_outcome.
+	patchCoverage := cfg.verifiedPatchCoverage
 
 	// Local-runner mode (E22.8 / #406): --no-pr skips the entire
 	// push + PR-open + artifact-ship chain. The trace has already
@@ -12279,6 +12377,9 @@ func openPRAndShipArtifact(ctx context.Context, cfg config, logSink io.Writer, c
 		// unconditionally — the audit trail's equality claim holds on the
 		// reverify-pass path too (#969).
 		verifiedTreeSHA = realTree
+		// #5825: the pushed tree is not the tree the deciding verify attested,
+		// and the strict re-verify carries no nonce, so the outcome is skipped.
+		patchCoverage = skippedPatchCoverage(patchCovReasonReverifiedTree)
 		return parkResult()
 	}
 
@@ -12674,7 +12775,7 @@ func openPRAndShipArtifact(ctx context.Context, cfg config, logSink io.Writer, c
 				`{"event":"fixup_push_files_changed_unavailable","run_id":%q,"stage_id":%q,"detail":%q}`+"\n",
 				cfg.runID, cfg.stageID, err.Error())
 		}
-		if _, err := client.ShipPullRequest(ctx, upload.ShipPullRequestArgs{
+		fixupArgs := upload.ShipPullRequestArgs{
 			RunID:             cfg.runID,
 			StageID:           cfg.stageID,
 			PrivateKey:        issued.PrivateKey,
@@ -12684,7 +12785,13 @@ func openPRAndShipArtifact(ctx context.Context, cfg config, logSink io.Writer, c
 			BaseSHA:           cap.BaseSHA,
 			FilesChangedCount: filesChanged,
 			ApplyPath:         applyPath,
-		}); err != nil {
+		}
+		// #5825: only a backend that advertised the capability decodes the
+		// key; without it the report stays byte-identical to today.
+		if cfg.backendSupportsPatchCoverage {
+			fixupArgs.PatchCoverageOutcome = patchCoverage.wireOutcome()
+		}
+		if _, err := client.ShipPullRequest(ctx, fixupArgs); err != nil {
 			return fmt.Errorf("report fix-up push: %w", err)
 		}
 		_, _ = fmt.Fprintf(logSink,
@@ -12940,6 +13047,12 @@ func openPRAndShipArtifact(ctx context.Context, cfg config, logSink io.Writer, c
 			wire = append(wire, scopeExemptionEvidence(e))
 		}
 		artifactFields["supplemental_scope_exemptions"] = wire
+	}
+	// #5825: the attested patch-coverage outcome (zero value -> skipped), only
+	// when the backend advertised supports_patch_coverage_outcome; /pull-request
+	// decodes with DisallowUnknownFields, so an old backend never sees the key.
+	if cfg.backendSupportsPatchCoverage {
+		artifactFields["patch_coverage_outcome"] = patchCoverage.wireOutcome()
 	}
 	artifactBody, _ := json.Marshal(artifactFields)
 

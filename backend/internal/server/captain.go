@@ -613,46 +613,52 @@ func captainActorIsAgent(subject string) bool {
 //
 // The newest run's cached spec is the handleGetRepoPosture precedent: the
 // claim path never fetches the spec live from the forge.
-func (s *Server) classifyRepoPredicate(ctx context.Context, repo, subject string) (captain.PredicateOutcome, string) {
+func (s *Server) classifyRepoPredicateNewest(ctx context.Context, repo, subject string) (captain.PredicateOutcome, string, *run.Run) {
 	if s.cfg.RunRepo == nil {
-		return captain.PredicateUndeterminable, "undeterminable:no_run_repository"
+		return captain.PredicateUndeterminable, "undeterminable:no_run_repository", nil
 	}
 	rows, err := s.cfg.RunRepo.ListRuns(ctx, run.ListRunsFilter{
 		Repo: repo, AccountID: IdentityFrom(ctx).AccountID, Limit: 1,
 	})
 	if err != nil {
-		return captain.PredicateUndeterminable, "undeterminable:list_runs_failed"
+		return captain.PredicateUndeterminable, "undeterminable:list_runs_failed", nil
 	}
 	if len(rows) == 0 {
-		return captain.PredicateUndeterminable, "undeterminable:no_run"
+		return captain.PredicateUndeterminable, "undeterminable:no_run", nil
 	}
 	newest := rows[0]
 	if len(bytes.TrimSpace(newest.WorkflowSpec)) == 0 {
-		return captain.PredicateUndeterminable, "undeterminable:no_cached_spec"
+		return captain.PredicateUndeterminable, "undeterminable:no_cached_spec", newest
 	}
 	parsed, err := spec.ParseBytes(newest.WorkflowSpec)
 	if err != nil {
-		return captain.PredicateUndeterminable, "undeterminable:spec_unparseable"
+		return captain.PredicateUndeterminable, "undeterminable:spec_unparseable", newest
 	}
 	folded, legacy := foldRepoApprovals(parsed)
 	if legacy {
-		return captain.PredicateUndeterminable, "undeterminable:legacy_approvers_gate"
+		return captain.PredicateUndeterminable, "undeterminable:legacy_approvers_gate", newest
 	}
 	if folded.minPermission == "" && len(folded.memberOf) == 0 {
-		return captain.PredicateTrivial, captainTrivialBasis
+		return captain.PredicateTrivial, captainTrivialBasis, newest
 	}
 	basis := captainPredicateBasis(folded)
 	outcome, _, _ := s.resolvePredicates(ctx, observationForgeID(newest.InstallationRef), repo, subject, folded)
 	switch outcome {
 	case predicateSatisfied:
-		return captain.PredicateNonTrivialSatisfied, basis
+		return captain.PredicateNonTrivialSatisfied, basis, newest
 	case predicateRejected:
-		return captain.PredicateNonTrivialRejected, basis
+		return captain.PredicateNonTrivialRejected, basis, newest
 	case predicateUnconfigured:
-		return captain.PredicateUndeterminable, "undeterminable:identity_unconfigured"
+		return captain.PredicateUndeterminable, "undeterminable:identity_unconfigured", newest
 	default: // predicateUnavailable
-		return captain.PredicateUndeterminable, "undeterminable:identity_unavailable"
+		return captain.PredicateUndeterminable, "undeterminable:identity_unavailable", newest
 	}
+}
+
+// classifyRepoPredicate is classifyRepoPredicateNewest without the newest run (the captain claim path).
+func (s *Server) classifyRepoPredicate(ctx context.Context, repo, subject string) (captain.PredicateOutcome, string) {
+	o, b, _ := s.classifyRepoPredicateNewest(ctx, repo, subject)
+	return o, b
 }
 
 // foldRepoApprovals folds every approval gate's *spec.Approvals block of

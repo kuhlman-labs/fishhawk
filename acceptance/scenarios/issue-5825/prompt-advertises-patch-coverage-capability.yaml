@@ -1,0 +1,14 @@
+id: scenario:issue-5825/prompt-advertises-patch-coverage-capability
+statement: 'An implement-stage prompt response from the backend carries supports_patch_coverage_outcome: true, so a runner knows it may send patch_coverage_outcome; a non-implement stage''s prompt response does not carry it.'
+verify_hint: 'HTTP: GET the implement stage''s prompt (`GET /v0/stages/{stage_id}/prompt`) on the localhost preview and read supports_patch_coverage_outcome in the JSON body; compare with a plan stage''s prompt.'
+steps: 1) POST http://localhost:8090/v0/dev/fixtures {"scenario":"implement-running"} and read the run_id and implement stage id from the 201 body. POST /v0/runs/{run}/signing-key {}. POST /v0/dev/sign with body 'prompt:<implement_stage_id>' and header X-Fishhawk-Dev-Private-Key. GET /v0/stages/{implement}/prompt with X-Fishhawk-Signature. 2) Same steps for the plan stage of POST /v0/dev/fixtures {"scenario":"trace-upload-target"}.
+assertions:
+    expected: The implement prompt carries true, and the non-implement prompt does not carry the key.
+    observed_at_record: 'The implement prompt returned 200 with supports_patch_coverage_outcome: true. The plan prompt returned 200 with no supports_patch_coverage_outcome key.'
+    repro_handle: GET /v0/stages/{stage_id}/prompt with X-Fishhawk-Signature over 'prompt:<stage_id>'
+origin:
+    issue: 5825
+    pr: 5928
+    run_id: a1464b5d-3af8-4e6f-9353-bfb632d125a3
+    head_sha: b2ecf6c1f78da10b8cf1080e4ec9ee9bba86049d
+    recorded_at: 2026-12-02T23:57:57Z

@@ -1587,3 +1587,48 @@ func TestShipPullRequest_AcceptanceScenariosNotPushed_WireBody(t *testing.T) {
 		}
 	})
 }
+
+// TestShipPullRequest_FixupPushedOutcome_MarshalsPatchCoverageOutcome (#5825):
+// the fixup_pushed report carries patch_coverage_outcome when the caller set
+// it and omits it when unset, and every OTHER outcome sharing
+// pullRequestChildPushBody drops it even when the caller set it, so those
+// signed bodies stay byte-identical. Counterfactual: drop the fixup_pushed
+// gate and the pushed / fixup_no_changes / conflict_resolution_pushed bodies
+// carry the key.
+func TestShipPullRequest_FixupPushedOutcome_MarshalsPatchCoverageOutcome(t *testing.T) {
+	priv := makePRKey(t)
+	ship := func(t *testing.T, outcome, patchCoverage string) []byte {
+		t.Helper()
+		pf, srv := newPRFakeBackend(t)
+		pf.status = http.StatusOK
+		pf.body = `{"stage_id":"stage-bbb","outcome":"` + outcome + `","branch":"fishhawk/run-aaa","head_sha":"head-abc"}`
+		args := ShipPullRequestArgs{
+			RunID: "run-aaa", StageID: "stage-bbb", PrivateKey: priv,
+			Outcome: outcome, Branch: "fishhawk/run-aaa", HeadSHA: "head-abc", BaseSHA: "base-def",
+			FilesChangedCount: 2, PatchCoverageOutcome: patchCoverage,
+		}
+		if outcome == "conflict_resolution_pushed" {
+			args.ResolvedPaths = []string{"a.go"}
+		}
+		if _, err := quickPRClient(srv).ShipPullRequest(context.Background(), args); err != nil {
+			t.Fatalf("ShipPullRequest (%s): %v", outcome, err)
+		}
+		return pf.receivedBody
+	}
+
+	var sent pullRequestChildPushBody
+	if err := json.Unmarshal(ship(t, "fixup_pushed", "passed"), &sent); err != nil {
+		t.Fatal(err)
+	}
+	if sent.PatchCoverageOutcome != "passed" {
+		t.Errorf("fixup_pushed PatchCoverageOutcome = %q, want passed", sent.PatchCoverageOutcome)
+	}
+	if body := ship(t, "fixup_pushed", ""); strings.Contains(string(body), "patch_coverage_outcome") {
+		t.Errorf("fixup_pushed body without an outcome must omit the key: %s", body)
+	}
+	for _, other := range []string{"pushed", "fixup_no_changes", "conflict_resolution_pushed"} {
+		if body := ship(t, other, "passed"); strings.Contains(string(body), "patch_coverage_outcome") {
+			t.Errorf("%s body carries patch_coverage_outcome; only fixup_pushed may: %s", other, body)
+		}
+	}
+}

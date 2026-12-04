@@ -1,0 +1,4 @@
+▶ ACTION A3 · kuhlman-labs/fishhawk · blocks PR #5830 · from operator-agent/v1 (self-declared "C10 first officer")
+Rotate the staging deploy key
+raiser-supplied, not checked by Fishhawk: `fishhawk keys rotate --env staging`
+Reply: `A3 done` | `A3 declined: <reason>` — record with `fishhawk inbox answer` or Needs You

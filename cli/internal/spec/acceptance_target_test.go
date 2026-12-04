@@ -188,9 +188,11 @@ func TestValidateBytes_AcceptanceTargetsDiffer(t *testing.T) {
 	}
 }
 
-// TestTargetMessageParity is the mechanical drift guard for the six
-// hand-duplicated target messages: both source files must declare each
-// constant on one identical line.
+// TestTargetMessageParity is the mechanical drift guard for the twelve
+// hand-duplicated target messages and the two target.provision caps: both
+// source files must declare each constant on one identical line. The
+// wants are built from the CLI's own values, so an edit to one module's
+// copy fails against the other file.
 func TestTargetMessageParity(t *testing.T) {
 	wants := []string{
 		`const MsgFmtTargetNotAcceptance = ` + strconv.Quote(MsgFmtTargetNotAcceptance),
@@ -199,6 +201,14 @@ func TestTargetMessageParity(t *testing.T) {
 		`const MsgFmtTargetStageEnvironmentExternal = ` + strconv.Quote(MsgFmtTargetStageEnvironmentExternal),
 		`const MsgFmtTargetStageEnvironmentEgress = ` + strconv.Quote(MsgFmtTargetStageEnvironmentEgress),
 		`const MsgFmtTargetStageEnvironmentPreviewTarget = ` + strconv.Quote(MsgFmtTargetStageEnvironmentPreviewTarget),
+		`const MsgFmtTargetNoSource = ` + strconv.Quote(MsgFmtTargetNoSource),
+		`const MsgFmtTargetBothSources = ` + strconv.Quote(MsgFmtTargetBothSources),
+		`const MsgFmtTargetProvisionArgv = ` + strconv.Quote(MsgFmtTargetProvisionArgv),
+		`const MsgFmtTargetProvisionBudget = ` + strconv.Quote(MsgFmtTargetProvisionBudget),
+		`const MsgFmtTargetProvisionArgvTooLarge = ` + strconv.Quote(MsgFmtTargetProvisionArgvTooLarge),
+		`const MsgFmtTargetProvisionEgress = ` + strconv.Quote(MsgFmtTargetProvisionEgress),
+		`const targetProvisionArgvMaxBytes = ` + strconv.Itoa(targetProvisionArgvMaxBytes),
+		`const targetProvisionBudgetMaxSecs = ` + strconv.Itoa(targetProvisionBudgetMaxSecs),
 	}
 	for _, path := range []string{
 		"../../../backend/internal/spec/validate.go",
@@ -469,5 +479,356 @@ func TestValidateBytes_StageEnvironmentShape(t *testing.T) {
 				t.Errorf("entries = %+v, want a schema error under /workflows/wf/stages/1/target", entries)
 			}
 		})
+	}
+}
+
+// The CLI mirror of the spec-declared provisioner (ADR-160 D1 / #5988). Every
+// fixture is the backend test's fixture (backend/internal/spec/
+// acceptance_target_test.go), with the same expected outcome and the same
+// literal labels.
+
+func cliProvisionBlock(lines ...string) string {
+	out := "          provision:\n"
+	for _, l := range lines {
+		out += "            " + l + "\n"
+	}
+	return out
+}
+
+const cliProvisionEgress = "        egress:\n          target_hosts:\n            - \"preview.example.com:443\"\n"
+
+func cliProvisionTarget(lines ...string) string {
+	return cliProvisionBlock(lines...) + cliProvisionEgress
+}
+
+const cliProvisionPath = "/workflows/wf/stages/2/target/provision"
+
+// wantCLIEntries asserts err carries exactly want, in order.
+func wantCLIEntries(t *testing.T, err error, want ...ValidationErrorEntry) {
+	t.Helper()
+	entries := validationEntries(t, err)
+	if !reflect.DeepEqual(entries, want) {
+		t.Errorf("entries = %+v,\nwant exactly %+v", entries, want)
+	}
+}
+
+// cliProvisionSemanticMessages are every semantic target.provision message a
+// fixture of stage "acceptance" could carry, so a schema-shape test can
+// assert none of its entries came from the semantic copy.
+func cliProvisionSemanticMessages() map[string]bool {
+	out := map[string]bool{
+		fmt.Sprintf(MsgFmtTargetNoSource, "wf", "acceptance"):    true,
+		fmt.Sprintf(MsgFmtTargetBothSources, "wf", "acceptance"): true,
+	}
+	for _, k := range []string{"argv", "teardown_argv"} {
+		out[fmt.Sprintf(MsgFmtTargetProvisionArgv, "wf", "acceptance", k)] = true
+	}
+	for _, k := range []string{"timeout_secs", "ready_timeout_secs"} {
+		out[fmt.Sprintf(MsgFmtTargetProvisionBudget, "wf", "acceptance", k, targetProvisionBudgetMaxSecs)] = true
+	}
+	out[fmt.Sprintf(msgFmtTargetProvisionUnknownKey, "wf", "acceptance", "x")] = true
+	return out
+}
+
+// TestValidateBytes_TargetProvision is the CLI done-means: the full block and
+// the minimal argv-only block validate.
+func TestValidateBytes_TargetProvision(t *testing.T) {
+	full := cliProvisionTarget(
+		`argv: ["scripts/dev", "preview"]`,
+		`teardown_argv: ["scripts/dev", "preview-down"]`,
+		"timeout_secs: 900",
+		"ready_timeout_secs: 30",
+	)
+	for name, block := range map[string]string{"full": full, "minimal": cliProvisionTarget(`argv: ["scripts/dev", "preview"]`)} {
+		if err := ValidateBytes(cliTargetDoc("", block)); err != nil {
+			t.Errorf("%s: ValidateBytes = %v, want nil", name, err)
+		}
+	}
+}
+
+// TestValidateBytes_TargetProvisionShape mirrors the backend's schema-shape
+// table. The CLI collector can expand one schema failure (a oneOf above all)
+// into several leaves, so each case asserts at least one entry, EVERY entry
+// under the stage's target, and none carrying a semantic message: with the
+// schema rule deleted, the semantic copy's message surfaces and fails it.
+func TestValidateBytes_TargetProvisionShape(t *testing.T) {
+	argv := `argv: ["scripts/dev", "preview"]`
+	cases := map[string]string{
+		"neither key":              "          stage_environment: false\n" + cliProvisionEgress,
+		"both keys":                cliProvisioner("dev_preview") + cliProvisionTarget(argv),
+		"argv missing":             cliProvisionTarget(`teardown_argv: ["down"]`),
+		"argv empty":               cliProvisionTarget("argv: []"),
+		"argv empty element":       cliProvisionTarget(`argv: ["a", ""]`),
+		"argv non-string element":  cliProvisionTarget(`argv: ["a", 1]`),
+		"teardown_argv empty":      cliProvisionTarget(argv, "teardown_argv: []"),
+		"teardown empty element":   cliProvisionTarget(argv, `teardown_argv: [""]`),
+		"timeout_secs 0":           cliProvisionTarget(argv, "timeout_secs: 0"),
+		"timeout_secs -1":          cliProvisionTarget(argv, "timeout_secs: -1"),
+		"timeout_secs string":      cliProvisionTarget(argv, `timeout_secs: "300"`),
+		"timeout_secs 86401":       cliProvisionTarget(argv, "timeout_secs: 86401"),
+		"timeout_secs 2^63":        cliProvisionTarget(argv, "timeout_secs: 9223372036854775808"),
+		"ready_timeout_secs 0":     cliProvisionTarget(argv, "ready_timeout_secs: 0"),
+		"ready_timeout_secs 1.5":   cliProvisionTarget(argv, "ready_timeout_secs: 1.5"),
+		"unknown provision key":    cliProvisionTarget(argv, "x: 1"),
+		"argv element over 4096 B": cliProvisionTarget(`argv: ["` + strings.Repeat("a", 4097) + `"]`),
+	}
+	semantic := cliProvisionSemanticMessages()
+	for name, block := range cases {
+		t.Run(name, func(t *testing.T) {
+			entries := validationEntries(t, ValidateBytes(cliTargetDoc("", block)))
+			if len(entries) == 0 {
+				t.Fatal("no entries, want at least one schema error under the target")
+			}
+			for _, e := range entries {
+				if !strings.HasPrefix(e.Path, "/workflows/wf/stages/2/target") {
+					t.Errorf("entry %+v is not under /workflows/wf/stages/2/target", e)
+				}
+				if semantic[e.Message] {
+					t.Errorf("entry %+v is a semantic message; the schema did not reject the block", e)
+				}
+			}
+		})
+	}
+}
+
+// TestValidateBytes_TargetProvisionBudgetEdges mirrors the backend's
+// (approval condition 1c): 300.0 and 86400 are accepted; the refusals are in
+// TestValidateBytes_TargetProvisionShape.
+func TestValidateBytes_TargetProvisionBudgetEdges(t *testing.T) {
+	for _, line := range []string{"timeout_secs: 300.0", "timeout_secs: 86400"} {
+		if err := ValidateBytes(cliTargetDoc("", cliProvisionTarget(`argv: ["preview"]`, line))); err != nil {
+			t.Errorf("%s: ValidateBytes = %v, want nil", line, err)
+		}
+	}
+}
+
+// TestValidateBytes_TargetProvisionArgvCap mirrors the backend's size-cap test.
+func TestValidateBytes_TargetProvisionArgvCap(t *testing.T) {
+	doc := func(teardown int) []byte {
+		return cliTargetDoc("", cliProvisionTarget(
+			`argv: ["`+strings.Repeat("a", 2000)+`", "`+strings.Repeat("b", 1000)+`"]`,
+			`teardown_argv: ["`+strings.Repeat("c", teardown)+`"]`,
+		))
+	}
+	if err := ValidateBytes(doc(1096)); err != nil {
+		t.Errorf("ValidateBytes(4096 bytes) = %v, want nil", err)
+	}
+	wantCLIEntries(t, ValidateBytes(doc(1097)), ValidationErrorEntry{
+		Path:    cliProvisionPath,
+		Message: fmt.Sprintf(MsgFmtTargetProvisionArgvTooLarge, "wf", "acceptance", 4097, 4096),
+	})
+}
+
+// TestValidateBytes_TargetProvisionEgressCount mirrors the backend's
+// egress-count test: stage_environment OFF, so R2 cannot mask the count.
+func TestValidateBytes_TargetProvisionEgressCount(t *testing.T) {
+	block := cliProvisionBlock(`argv: ["preview"]`)
+	cases := []struct {
+		name   string
+		egress string
+		hosts  []string
+	}{
+		{"no egress block", "", nil},
+		{"two hosts", cliStageEnvEgress("a.example.com:443", "b.example.com:443"), []string{"a.example.com:443", "b.example.com:443"}},
+		{"two hosts, permissions spelling", cliStageEnvNetwork("a.example.com:443", "b.example.com:443"), []string{"a.example.com:443", "b.example.com:443"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wantCLIEntries(t, ValidateBytes(cliTargetDoc("", block+tc.egress)), ValidationErrorEntry{
+				Path:    cliProvisionPath,
+				Message: fmt.Sprintf(MsgFmtTargetProvisionEgress, "wf", "acceptance", tc.hosts),
+			})
+		})
+	}
+	if err := ValidateBytes(cliTargetDoc("", block+cliStageEnvEgress("preview.example.com:443"))); err != nil {
+		t.Errorf("ValidateBytes(one non-loopback host) = %v, want nil", err)
+	}
+}
+
+// TestValidateBytes_TargetProvisionStageEnvironment mirrors the backend's:
+// R1-R3 apply to a provision stage unchanged.
+func TestValidateBytes_TargetProvisionStageEnvironment(t *testing.T) {
+	target := "        target:\n" + cliProvisionBlock(`argv: ["preview"]`) + "          stage_environment: true\n"
+	if err := ValidateBytes(cliStageEnvDoc(target, cliStageEnvEgress("localhost:8090"))); err != nil {
+		t.Errorf("ValidateBytes(one loopback host) = %v, want nil", err)
+	}
+	wantCLIStageEnvRefusal(t, ValidateBytes(cliStageEnvDoc(target, cliStageEnvEgress("preview.example.com:443"))),
+		fmt.Sprintf(MsgFmtTargetStageEnvironmentEgress, "wf", "acceptance", []string{"preview.example.com:443"}))
+	wantCLIStageEnvRefusal(t, ValidateBytes(cliStageEnvDoc(target, cliStageEnvEgress("localhost:8090"), cliStageEnvGroups("preview-target", "host"))),
+		fmt.Sprintf(MsgFmtTargetStageEnvironmentPreviewTarget, "wf", "acceptance"))
+}
+
+// The literal labels the backend test asserts for the same fixtures.
+const (
+	cliLabelProvisionPreview   = "target.provision (sha256:2f8d9bf9f4df)"
+	cliLabelProvisionPreviewA  = "target.provision (sha256:ccf1d1e3d3a0)"
+	cliLabelProvisionPreviewB  = "target.provision (sha256:4de13ae8fcbd)"
+	cliLabelProvisionCollision = "target.provision (sha256:259d40d939bb)"
+)
+
+// TestValidateBytes_AcceptanceTargetsDifferProvision mirrors the backend's,
+// with the same literal labels and the fingerprint-collision row (approval
+// condition 3).
+func TestValidateBytes_AcceptanceTargetsDifferProvision(t *testing.T) {
+	pv := func(argv string) string { return cliProvisionTarget("argv: " + argv) }
+	cases := []struct {
+		name                       string
+		first, second              string
+		wantPath, wantGot, wantFst string
+	}{
+		{"provision vs name", cliProvisioner("a"), pv(`["preview"]`), "/workflows/wf/stages/2/target", cliLabelProvisionPreview, `target.provisioner "a"`},
+		{"two provision blocks", pv(`["preview", "a"]`), pv(`["preview", "b"]`), "/workflows/wf/stages/2/target", cliLabelProvisionPreviewB, cliLabelProvisionPreviewA},
+		{"provision vs absent", pv(`["preview"]`), "", "/workflows/wf/stages/2", "no target", cliLabelProvisionPreview},
+		{"fingerprint collision", pv(`["preview", "22724114"]`), pv(`["preview", "30997285"]`), "/workflows/wf/stages/2/target", cliLabelProvisionCollision, cliLabelProvisionCollision},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wantCLIEntries(t, ValidateBytes(cliTwoAcceptanceDoc(tc.first, tc.second)), ValidationErrorEntry{
+				Path:    tc.wantPath,
+				Message: fmt.Sprintf(MsgFmtTargetAcceptanceStagesDiffer, "wf", "acceptance_2", tc.wantGot, "acceptance", tc.wantFst),
+			})
+		})
+	}
+	if err := ValidateBytes(cliTwoAcceptanceDoc(pv(`["preview", "a"]`), pv(`["preview", "a"]`))); err != nil {
+		t.Errorf("identical provision blocks: ValidateBytes = %v, want nil", err)
+	}
+	// 300.0 and 300 declare the same budget, as the backend's *int decode
+	// reads them, so the two stages agree.
+	if err := ValidateBytes(cliTwoAcceptanceDoc(cliProvisionTarget(`argv: ["preview"]`, "timeout_secs: 300.0"), cliProvisionTarget(`argv: ["preview"]`, "timeout_secs: 300"))); err != nil {
+		t.Errorf("300.0 vs 300: ValidateBytes = %v, want nil", err)
+	}
+}
+
+// TestTargetDeclKey_ComparesFullCanonical mirrors the backend's (approval
+// condition 3) over the raw tree: the labels collide, the keys do not, and an
+// integral float budget keys as its integer.
+func TestTargetDeclKey_ComparesFullCanonical(t *testing.T) {
+	stage := func(argv ...any) map[string]any {
+		return map[string]any{"target": map[string]any{"provision": map[string]any{"argv": argv}}}
+	}
+	a, b := stage("preview", "22724114"), stage("preview", "30997285")
+	if targetDeclLabel(a) != targetDeclLabel(b) {
+		t.Fatalf("fixture: labels %q and %q no longer collide", targetDeclLabel(a), targetDeclLabel(b))
+	}
+	if want := `target.provision argv=["preview" "22724114"];teardown_argv=[];timeout_secs=0;ready_timeout_secs=0`; targetDeclKey(a) != want {
+		t.Errorf("targetDeclKey = %q, want %q", targetDeclKey(a), want)
+	}
+	if targetDeclKey(a) == targetDeclKey(b) {
+		t.Errorf("targetDeclKey(a) == targetDeclKey(b) = %q: two different blocks compare equal", targetDeclKey(a))
+	}
+	declared := map[string]any{"target": map[string]any{
+		"provision":         map[string]any{"argv": []any{"preview"}, "timeout_secs": float64(300)},
+		"stage_environment": true,
+	}}
+	if want := `target.provision argv=["preview"];teardown_argv=[];timeout_secs=300;ready_timeout_secs=0, target.stage_environment true`; targetDeclKey(declared) != want {
+		t.Errorf("targetDeclKey(declared budget) = %q, want %q", targetDeclKey(declared), want)
+	}
+}
+
+// TestCheckStageTarget_ProvisionRawBypass pins every raw semantic copy:
+// validateAgentVersions runs over a resolved accepted tree whose provision
+// block is mutated by exactly one delta, skipping the schema, so the branch
+// under test is the only thing that can report it.
+func TestCheckStageTarget_ProvisionRawBypass(t *testing.T) {
+	const target = "/workflows/wf/stages/2/target"
+	argvEntry := func(key string) ValidationErrorEntry {
+		return ValidationErrorEntry{Path: cliProvisionPath + "/" + key, Message: fmt.Sprintf(MsgFmtTargetProvisionArgv, "wf", "acceptance", key)}
+	}
+	budgetEntry := func(key string) ValidationErrorEntry {
+		return ValidationErrorEntry{Path: cliProvisionPath + "/" + key, Message: fmt.Sprintf(MsgFmtTargetProvisionBudget, "wf", "acceptance", key, targetProvisionBudgetMaxSecs)}
+	}
+	cases := []struct {
+		name   string
+		mutate func(target, provision map[string]any)
+		want   ValidationErrorEntry
+	}{
+		{"neither", func(tg, _ map[string]any) { delete(tg, "provision") },
+			ValidationErrorEntry{Path: target, Message: fmt.Sprintf(MsgFmtTargetNoSource, "wf", "acceptance")}},
+		{"both", func(tg, _ map[string]any) { tg["provisioner"] = "dev_preview" },
+			ValidationErrorEntry{Path: target, Message: fmt.Sprintf(MsgFmtTargetBothSources, "wf", "acceptance")}},
+		{"argv absent", func(_, p map[string]any) { delete(p, "argv") }, argvEntry("argv")},
+		{"argv empty", func(_, p map[string]any) { p["argv"] = []any{} }, argvEntry("argv")},
+		{"argv not a list", func(_, p map[string]any) { p["argv"] = "preview" }, argvEntry("argv")},
+		{"argv empty element", func(_, p map[string]any) { p["argv"] = []any{"a", ""} }, argvEntry("argv")},
+		{"argv non-string element", func(_, p map[string]any) { p["argv"] = []any{"a", 1} }, argvEntry("argv")},
+		{"teardown_argv empty", func(_, p map[string]any) { p["teardown_argv"] = []any{} }, argvEntry("teardown_argv")},
+		{"teardown_argv empty element", func(_, p map[string]any) { p["teardown_argv"] = []any{""} }, argvEntry("teardown_argv")},
+		{"timeout_secs 0", func(_, p map[string]any) { p["timeout_secs"] = 0 }, budgetEntry("timeout_secs")},
+		{"timeout_secs -1", func(_, p map[string]any) { p["timeout_secs"] = -1 }, budgetEntry("timeout_secs")},
+		{"timeout_secs 1.5", func(_, p map[string]any) { p["timeout_secs"] = 1.5 }, budgetEntry("timeout_secs")},
+		{"timeout_secs string", func(_, p map[string]any) { p["timeout_secs"] = "300" }, budgetEntry("timeout_secs")},
+		{"timeout_secs 86401", func(_, p map[string]any) { p["timeout_secs"] = 86401 }, budgetEntry("timeout_secs")},
+		{"timeout_secs 86401.0", func(_, p map[string]any) { p["timeout_secs"] = float64(86401) }, budgetEntry("timeout_secs")},
+		{"timeout_secs int64 86401", func(_, p map[string]any) { p["timeout_secs"] = int64(86401) }, budgetEntry("timeout_secs")},
+		{"timeout_secs uint64 2^63", func(_, p map[string]any) { p["timeout_secs"] = uint64(1) << 63 }, budgetEntry("timeout_secs")},
+		{"timeout_secs float 2^64", func(_, p map[string]any) { p["timeout_secs"] = float64(1 << 64) }, budgetEntry("timeout_secs")},
+		{"ready_timeout_secs 0", func(_, p map[string]any) { p["ready_timeout_secs"] = 0 }, budgetEntry("ready_timeout_secs")},
+		{"unknown key", func(_, p map[string]any) { p["x"] = 1 },
+			ValidationErrorEntry{Path: cliProvisionPath + "/x", Message: fmt.Sprintf(msgFmtTargetProvisionUnknownKey, "wf", "acceptance", "x")}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, _, _, err := decodeAndResolve(cliTargetDoc("", cliProvisionTarget(`argv: ["scripts/dev", "preview"]`)))
+			if err != nil {
+				t.Fatalf("decodeAndResolve: %v", err)
+			}
+			if err := validateAgentVersions(raw); err != nil {
+				t.Fatalf("validateAgentVersions(accepted fixture) = %v, want nil", err)
+			}
+			stage := raw.(map[string]any)["workflows"].(map[string]any)["wf"].(map[string]any)["stages"].([]any)[2].(map[string]any)
+			tg := stage["target"].(map[string]any)
+			p, _ := tg["provision"].(map[string]any)
+			tc.mutate(tg, p)
+			wantCLIEntries(t, validateAgentVersions(raw), tc.want)
+		})
+	}
+	// Every accepted budget form, at both bounds.
+	for name, v := range map[string]any{"int 1": 1, "int64 86400": int64(86400), "uint64 86400": uint64(86400), "float64 300.0": float64(300), "int 86400": 86400} {
+		raw, _, _, err := decodeAndResolve(cliTargetDoc("", cliProvisionTarget(`argv: ["preview"]`)))
+		if err != nil {
+			t.Fatalf("decodeAndResolve: %v", err)
+		}
+		stage := raw.(map[string]any)["workflows"].(map[string]any)["wf"].(map[string]any)["stages"].([]any)[2].(map[string]any)
+		stage["target"].(map[string]any)["provision"].(map[string]any)["ready_timeout_secs"] = v
+		if err := validateAgentVersions(raw); err != nil {
+			t.Errorf("budget %s: validateAgentVersions = %v, want nil", name, err)
+		}
+	}
+}
+
+// TestValidateBytes_TargetProvisionThroughExtends mirrors the backend's: a
+// provision block is inherited whole, and a deriving provisioner name replaces
+// it whole rather than blending into a both-keys block.
+func TestValidateBytes_TargetProvisionThroughExtends(t *testing.T) {
+	doc := []byte(`version: "2"
+workflows:
+  base:
+    stages:
+      - id: implement
+        type: implement
+        executor:
+          agent: claude-code
+      - id: acceptance
+        type: acceptance
+        executor:
+          agent: claude-code
+        target:
+          provision:
+            argv: ["scripts/dev", "preview"]
+            timeout_secs: 900
+        egress:
+          target_hosts:
+            - "preview.example.com:443"
+  inherits:
+    extends: base
+  overrides:
+    extends: base
+    stages:
+      - id: acceptance
+        target:
+          provisioner: none
+`)
+	if err := ValidateBytes(doc); err != nil {
+		t.Errorf("ValidateBytes = %v, want nil", err)
 	}
 }

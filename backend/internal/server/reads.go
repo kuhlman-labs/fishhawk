@@ -847,12 +847,15 @@ func (s *Server) handleListGlobalAudit(w http.ResponseWriter, r *http.Request) {
 	// overrides (E83.61 / #4119): withheld from a run-bound subject,
 	// category-named read included, before pagination.
 	entries = withholdScopeOverlapFromRunBound(entries, IdentityFrom(r.Context()).Subject)
-	// Run dispatch hold set rows and until_merged notices (#4762): withheld
-	// from a run-bound subject only, category-named read included.
+	// Run dispatch hold set rows and until_merged notices (#4762), and the
+	// renewed, notice and delay-escalated rows (#5714, interim under
+	// ADR-106): withheld from a run-bound subject only, category-named read
+	// included.
 	entries = withholdDispatchHoldDetailFromRunBound(entries, IdentityFrom(r.Context()).Subject)
 	// Repository all stop rows (E116.1 / #5710, V4): withheld from an
 	// anonymous caller, category-named read included.
 	entries = withholdAllStopFromAnonymous(entries, IdentityFrom(r.Context()))
+	entries = containCaptainRequestAuditEntries(entries) // ADR-159 D6 (#5936): captain_request_* payloads enveloped for every caller (captainrequest_audit.go)
 
 	page, nextCursor := pageOffset(entries, offset, limit)
 
@@ -1047,7 +1050,9 @@ func withholdAllStopFromAnonymous(entries []*audit.Entry, id Identity) []*audit.
 }
 
 // withholdDispatchHoldDetailFromRunBound drops `run_dispatch_hold_set` and
-// `run_dispatch_hold_until_merged_unsatisfiable` entries (#4762) when subject
+// `run_dispatch_hold_until_merged_unsatisfiable` entries (#4762), and the
+// watch-hold `run_dispatch_hold_renewed`, `run_dispatch_hold_notice` and
+// `run_dispatch_hold_delay_escalated` entries (#5714), when subject
 // is a run-bound agent token (the isRunBoundSubject prefix match). A set row
 // may carry the resolved until_merged list, which names other runs' ids and
 // PR numbers, and a notice names its target run; per ADR-106 per-category
@@ -1057,6 +1062,19 @@ func withholdAllStopFromAnonymous(entries []*audit.Entry, id Identity) []*audit.
 // action, a reason, the actor and clears_set_sequence, never a target id. The
 // run's own hold state stays readable through GET /v0/runs/{id}, whose
 // until_merged detail is redacted for the same subject (runs.go).
+//
+// The three #5714 entries are INTERIM under ADR-106 (per-category
+// readability), pending the #4599 registry flag that would declare run-bound
+// readability on the category itself: a renewed row carries expires_at, a
+// notice row names the act it reports, and a delay row lists other runs' ids
+// (held_runs[]). `run_dispatch_hold_cleared` (its new release token, setter
+// kind, same-run sequences and an authority naming repository policy) and
+// `run_dispatch_hold_clear_refused` (set_sequence, setter kind, actor, code,
+// action) name no other run and stay readable. The run-anchored hold notices
+// on the mailbox carry no cross-run detail (evidence_paths, until_merged
+// targets, expires_at are by audit_entry reference), so crew_message_sent
+// needs no entry here. A revert of #5714 keeps these entries: the rows
+// outlive it.
 //
 // A watch seat (`watch/<repository>`) is deliberately NOT withheld here,
 // unlike withholdScopeOverlapFromRunBound: the seat reads its own holds. It
@@ -1074,7 +1092,13 @@ func withholdDispatchHoldDetailFromRunBound(entries []*audit.Entry, subject stri
 	}
 	out := make([]*audit.Entry, 0, len(entries))
 	for _, e := range entries {
-		if e != nil && (e.Category == CategoryRunDispatchHoldSet || e.Category == CategoryRunDispatchHoldUntilMergedUnsatisfiable) {
+		if e != nil && (e.Category == CategoryRunDispatchHoldSet || e.Category == CategoryRunDispatchHoldUntilMergedUnsatisfiable ||
+			// interim under ADR-106 (#5714; #4599 registry flag follow-up)
+			e.Category == CategoryRunDispatchHoldRenewed ||
+			// interim under ADR-106 (#5714; #4599 registry flag follow-up)
+			e.Category == CategoryRunDispatchHoldNotice ||
+			// interim under ADR-106 (#5714; #4599 registry flag follow-up)
+			e.Category == CategoryRunDispatchHoldDelayEscalated) {
 			continue
 		}
 		out = append(out, e)

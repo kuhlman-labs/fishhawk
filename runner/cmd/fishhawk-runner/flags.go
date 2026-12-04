@@ -66,6 +66,17 @@ type config struct {
 	heldReviewObligation            *upload.ReviewObligation
 	backendSupportsReviewObligation bool
 
+	// backendSupportsPatchCoverage and verifiedPatchCoverage are set at runtime
+	// (not flags), in run() (#5825, ADR-157 D2(b)). backendSupportsPatchCoverage
+	// is the prompt's supports_patch_coverage_outcome capability: the runner
+	// sends patch_coverage_outcome only when it is true, because /pull-request
+	// decodes with DisallowUnknownFields. verifiedPatchCoverage is the attested
+	// outcome of the deciding full-form committed-tree verify, set by
+	// runVerifyFixLoop or from runVerifyGateCommittedAttested; its zero value
+	// ships skipped. Same runtime-set idiom as agentBinary/agentVersion above.
+	backendSupportsPatchCoverage bool
+	verifiedPatchCoverage        patchCoverageAttestation
+
 	// mcpTokens lazily re-mints the run-bound fhm_ bearer (and the signing
 	// key that authorizes minting it) when it nears expiry (#3255). Set at
 	// runtime ONLY on the successful FetchMCPToken path in run(); nil for the
