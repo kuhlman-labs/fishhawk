@@ -153,6 +153,7 @@ func sortedKeys(m map[string]string) []string {
 // (1) Issue AC1: an applies_to: [] ADR touching no selected record leaves the
 // tripwire green and the architect arm's fingerprint byte-equal.
 func TestFrozenDecisionRecord_AppliesToEmptyADRLeavesTripwireGreenAndFingerprintUnchanged(t *testing.T) {
+	t.Parallel()
 	in := frozenPersonaRepo(t)
 	before := architectFingerprint(t, in)
 	appendIndexRecord(t, in.RepoRoot, `{"id": "ADR-999", "title": "Synthetic unrelated decision", "path": "docs/adr/999-synthetic-unrelated.md", "status": "accepted", "supersedes": [], "superseded_by": [], "applies_to": []}`)
@@ -171,6 +172,7 @@ func TestFrozenDecisionRecord_AppliesToEmptyADRLeavesTripwireGreenAndFingerprint
 // (2) A byte change to an included record trips, naming the case, the ADR, the
 // half and the remedy; the arm (which renders F) is unchanged.
 func TestFrozenDecisionRecord_IncludedRecordBytesChangeTripsNamingTheADR(t *testing.T) {
+	t.Parallel()
 	in := frozenPersonaRepo(t)
 	before := architectFingerprint(t, in)
 	replaceOnce(t, filepath.Join(in.RepoRoot, filepath.FromSlash(adr002Rel)), "The Go backend needs a way", "The Go backend neads a way")
@@ -191,6 +193,7 @@ func TestFrozenDecisionRecord_IncludedRecordBytesChangeTripsNamingTheADR(t *test
 // (3) An index-entry change to a selected record, with every record file
 // untouched, trips naming the ADR and the index-entry half.
 func TestFrozenDecisionRecord_IncludedIndexEntryChangeTripsNamingTheADR(t *testing.T) {
+	t.Parallel()
 	in := frozenPersonaRepo(t)
 	replaceOnce(t, filepath.Join(in.RepoRoot, filepath.FromSlash(personaArchitectIndexPath)),
 		`"title": "Apache 2.0 / BSL boundary for enterprise modules"`, `"title": "Apache 2.0 / BSL boundary for enterprise moduleZ"`)
@@ -211,6 +214,7 @@ func TestFrozenDecisionRecord_IncludedIndexEntryChangeTripsNamingTheADR(t *testi
 // (4) A NON-reciprocal amendment of an included record is followed by Assemble
 // (the union of AmendedBy and Amends), so it is newly selected live: trips.
 func TestFrozenDecisionRecord_NewlySelectedAmendmentTripsNamingTheADR(t *testing.T) {
+	t.Parallel()
 	in := frozenPersonaRepo(t)
 	appendIndexRecord(t, in.RepoRoot, `{"id": "ADR-998", "title": "Synthetic amendment of ADR-002", "path": "docs/adr/998-synthetic-amendment.md", "status": "accepted", "supersedes": [], "superseded_by": [], "amends": ["ADR-002"], "applies_to": []}`)
 	writeRecordFile(t, in.RepoRoot, "docs/adr/998-synthetic-amendment.md", "# ADR-998: Synthetic amendment of ADR-002\n\n## Decision\n\nAmend ADR-002.\n")
@@ -242,6 +246,7 @@ func TestFrozenDecisionRecord_NewlySelectedAmendmentTripsNamingTheADR(t *testing
 // (5) A change to an EXCERPTED record outside its Decision section leaves the
 // shown excerpt byte-equal but moves its content hash: trips naming it.
 func TestFrozenDecisionRecord_ExcerptedRecordChangeOutsideDecisionTrips(t *testing.T) {
+	t.Parallel()
 	in := frozenPersonaRepo(t)
 	c := committedPersonaCase(t, adr040Case)
 	_, exc, _ := selectedIDs(mustAssemble(t, c, in.RepoRoot))
@@ -283,6 +288,7 @@ func TestFrozenDecisionRecord_ExcerptedRecordChangeOutsideDecisionTrips(t *testi
 // (6) The frozen tree IS the arm's render source: a byte edit in F moves the
 // architect fingerprint.
 func TestFrozenDecisionRecord_FrozenTreeIsTheArmRenderSource(t *testing.T) {
+	t.Parallel()
 	in := frozenPersonaRepo(t)
 	before := architectFingerprint(t, in)
 	replaceOnce(t, filepath.Join(in.DecisionRecordRoot, filepath.FromSlash(adr002Rel)), "The Go backend needs a way", "The Go backend neads a way")
@@ -317,6 +323,7 @@ func cloneSelection(sel *decisionrecord.Selection) *decisionrecord.Selection {
 // (7) Each digested field, changed alone, moves the digest; the excluded
 // residual does not.
 func TestDecisionRecordSelectionDigest_CoversEachRenderedField(t *testing.T) {
+	t.Parallel()
 	base := cloneSelection(mustAssemble(t, committedPersonaCase(t, adr040Case), committedFrozenRecordRoot))
 	if len(base.Included) == 0 || len(base.Excerpted) < 2 {
 		t.Fatalf("premise: %s has included and at least two excerpted records; got %d and %d", adr040Case, len(base.Included), len(base.Excerpted))
@@ -395,6 +402,7 @@ func TestDecisionRecordSelectionDigest_CoversEachRenderedField(t *testing.T) {
 // truncated record, so CapBytes (read only on a truncated document) is safely
 // excluded.
 func TestDecisionRecordSelectionDigest_RecordBlocksDependOnlyOnDigestedFields(t *testing.T) {
+	t.Parallel()
 	for _, c := range loadCommittedPersona(t) {
 		t.Run(c.Name, func(t *testing.T) {
 			sel := mustAssemble(t, c, committedFrozenRecordRoot)
@@ -435,6 +443,7 @@ func TestDecisionRecordSelectionDigest_RecordBlocksDependOnlyOnDigestedFields(t 
 
 // (9) The prompt-leak self-check over the FROZEN render.
 func TestFrozenDecisionRecord_CorpusNotLeakedIntoFrozenRender(t *testing.T) {
+	t.Parallel()
 	cases := loadCommittedPersona(t)
 	neutral := neutralPersonaCase(t)
 	r, err := PersonaArmPromptWithRecord(neutral, personaTestRepoRoot, committedFrozenRecordRoot)
@@ -475,6 +484,7 @@ func TestFrozenDecisionRecord_CorpusNotLeakedIntoFrozenRender(t *testing.T) {
 
 // (12) The tripwire fails closed, one distinct error per mode.
 func TestDecisionRecordTripwire_FailsClosed(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		break_ func(t *testing.T, in CatchRateInputs) string
@@ -525,6 +535,7 @@ func TestDecisionRecordTripwire_FailsClosed(t *testing.T) {
 // and its parent), and the live docs/adr — README and unselected records
 // included — is left byte-identical.
 func TestFreezeDecisionRecord_RefusesTheLiveTreeAsTarget(t *testing.T) {
+	t.Parallel()
 	in := copyPersonaRepo(t)
 	liveADR := filepath.Join(in.RepoRoot, "docs", "adr")
 	before := dirSnapshot(t, liveADR)
@@ -554,6 +565,7 @@ func TestFreezeDecisionRecord_RefusesTheLiveTreeAsTarget(t *testing.T) {
 
 // (14) A frozen root whose docs dir is a symlink onto the live docs is refused.
 func TestFreezeDecisionRecord_RefusesASymlinkedFrozenDocsDir(t *testing.T) {
+	t.Parallel()
 	in := copyPersonaRepo(t)
 	liveADR := filepath.Join(in.RepoRoot, "docs", "adr")
 	before := dirSnapshot(t, liveADR)
@@ -574,6 +586,7 @@ func TestFreezeDecisionRecord_RefusesASymlinkedFrozenDocsDir(t *testing.T) {
 // anything is written, even when its bytes are identical to the real record
 // (so nothing downstream masks the refusal).
 func TestFreezeDecisionRecord_RefusesASourceOutsideTheLiveRecord(t *testing.T) {
+	t.Parallel()
 	in := copyPersonaRepo(t)
 	src := filepath.Join(in.RepoRoot, filepath.FromSlash(adr002Rel))
 	outside := filepath.Join(t.TempDir(), "002-elsewhere.md")
@@ -600,6 +613,7 @@ func TestFreezeDecisionRecord_RefusesASourceOutsideTheLiveRecord(t *testing.T) {
 // resolves into it through a symlink — is refused: the frozen tree holds only
 // docs/adr.
 func TestFreezeDecisionRecord_RefusesASourcePathOutsideDocsADR(t *testing.T) {
+	t.Parallel()
 	in := copyPersonaRepo(t)
 	alias := "docs/adr-alias/002-postgres-access-layer-sqlc-pgx-vs-orm.md"
 	if err := os.MkdirAll(filepath.Join(in.RepoRoot, "docs", "adr-alias"), 0o755); err != nil {
@@ -786,6 +800,7 @@ func TestFreezeDecisionRecord_RelativeLiveRootKeepsTheRefusals(t *testing.T) {
 // (16) The freeze replaces the frozen docs/adr wholesale: a stale file is
 // gone, and the tree holds exactly the written set.
 func TestFreezeDecisionRecord_ReplacesStaleFiles(t *testing.T) {
+	t.Parallel()
 	in := copyPersonaRepo(t)
 	frozen := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(frozen, "docs", "adr"), 0o755); err != nil {
@@ -815,6 +830,7 @@ func TestFreezeDecisionRecord_ReplacesStaleFiles(t *testing.T) {
 // (17) The committed frozen tree is its own freeze: freezing from a live root
 // made of docs/review plus the COMMITTED frozen docs/adr reproduces it exactly.
 func TestFreezeDecisionRecord_CommittedTreeIsItsOwnFreeze(t *testing.T) {
+	t.Parallel()
 	live := t.TempDir()
 	for rel, src := range map[string]string{
 		"docs/review": filepath.Join(personaTestRepoRoot, "docs", "review"),
@@ -854,6 +870,7 @@ func TestFreezeDecisionRecord_CommittedTreeIsItsOwnFreeze(t *testing.T) {
 
 // A nil selection is refused, never digested as empty.
 func TestDecisionRecordSelectionDigest_NilSelectionFailsClosed(t *testing.T) {
+	t.Parallel()
 	d, err := DecisionRecordSelectionDigest(nil)
 	if err == nil || !strings.Contains(err.Error(), "decision-record selection digest: no selection") || d != "" {
 		t.Fatalf("DecisionRecordSelectionDigest(nil) = %q, %v; want the no-selection refusal", d, err)
@@ -863,6 +880,7 @@ func TestDecisionRecordSelectionDigest_NilSelectionFailsClosed(t *testing.T) {
 // An invalid FROZEN index is a frozen-assembly failure carrying the remedy,
 // never a live-assembly failure or a selection mismatch.
 func TestDecisionRecordTripwire_InvalidFrozenIndexIsAFrozenAssemblyFailure(t *testing.T) {
+	t.Parallel()
 	in := frozenPersonaRepo(t)
 	writeRecordFile(t, in.DecisionRecordRoot, personaArchitectIndexPath, "{not json")
 	err := CheckDecisionRecordTripwire(committedPersonaCorpus, in.RepoRoot, in.DecisionRecordRoot)
@@ -901,6 +919,7 @@ func syntheticSelection() *decisionrecord.Selection {
 // rank-key difference, a record-path difference and a promoted-amendment
 // difference, each of which also moves the selection digest.
 func TestDiagnoseSelectionDiff_NamesEachDifference(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		mutate func(frozen *decisionrecord.Selection)
@@ -934,6 +953,7 @@ func TestDiagnoseSelectionDiff_NamesEachDifference(t *testing.T) {
 // identical), the diagnosis still reports the digest difference, never an
 // empty list.
 func TestDiagnoseSelectionDiff_UnexplainedDifferenceIsNeverDropped(t *testing.T) {
+	t.Parallel()
 	got, err := diagnoseSelectionDiff(syntheticSelection(), syntheticSelection())
 	if err != nil {
 		t.Fatal(err)
@@ -947,6 +967,7 @@ func TestDiagnoseSelectionDiff_UnexplainedDifferenceIsNeverDropped(t *testing.T)
 // A record shown on one side and dropped on the other is named as such, and
 // two dropped entries compare on their Match alone.
 func TestDifferingHalves_ShownVersusDropped(t *testing.T) {
+	t.Parallel()
 	shown := syntheticShown(syntheticMatch("ADR-001", 1))
 	got, err := differingHalves(selectionEntry{m: shown.Match, doc: &shown.Document}, selectionEntry{m: shown.Match})
 	if err != nil {
@@ -979,6 +1000,7 @@ func requirePathError(t *testing.T, err error, op, path string, cause error) {
 // regular file and a frozen root whose docs is a regular file; nothing is
 // written.
 func TestFreezeDecisionRecord_FailsClosedOnUnresolvableRoots(t *testing.T) {
+	t.Parallel()
 	in := copyPersonaRepo(t)
 	plainFile := filepath.Join(t.TempDir(), "plain-file")
 	if err := os.WriteFile(plainFile, []byte("x"), 0o644); err != nil {
@@ -1013,6 +1035,7 @@ func TestFreezeDecisionRecord_FailsClosedOnUnresolvableRoots(t *testing.T) {
 // An absent corpus fails the freeze after the guard and before anything is
 // written.
 func TestFreezeDecisionRecord_AbsentCorpusFailsBeforeWriting(t *testing.T) {
+	t.Parallel()
 	in := copyPersonaRepo(t)
 	frozen := t.TempDir()
 	_, err := FreezeDecisionRecord(filepath.Join(t.TempDir(), "no-corpus"), in.RepoRoot, frozen)
@@ -1057,6 +1080,7 @@ func restoreWritable(t *testing.T, root string) {
 // A freeze whose swap cannot create its temp dir fails, and the previous tree
 // is untouched.
 func TestFreezeDecisionRecord_SwapFailureFailsTheFreeze(t *testing.T) {
+	t.Parallel()
 	skipUnlessModeBitsEnforced(t)
 	in := copyPersonaRepo(t)
 	frozen := t.TempDir()
@@ -1081,6 +1105,7 @@ func TestFreezeDecisionRecord_SwapFailureFailsTheFreeze(t *testing.T) {
 // swapFrozenADR fails closed on each write error and leaves the previous
 // frozen docs/adr in place.
 func TestSwapFrozenADR_FailsClosedOnWriteErrors(t *testing.T) {
+	t.Parallel()
 	t.Run("frozen root is a regular file", func(t *testing.T) {
 		root := filepath.Join(t.TempDir(), "plain-file")
 		if err := os.WriteFile(root, []byte("x"), 0o644); err != nil {

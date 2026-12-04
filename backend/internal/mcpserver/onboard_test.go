@@ -22,7 +22,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"go.yaml.in/yaml/v3"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
@@ -860,40 +859,13 @@ func TestDoctor_MergeGateAbsent_PreservesAbsence(t *testing.T) {
 
 // registeredToolDescription returns a tool's WIRE-VISIBLE description, read
 // back over an in-memory MCP session through the same registration path
-// tools_test.go walks. Reading the shipped string (rather than the source
+// tools_test.go walks (the once-per-process listing in
+// toolregistry_cache_test.go). Reading the shipped string (rather than the source
 // literal) is what makes the assertion a done-means test: a comment-only touch
 // of onboard.go cannot satisfy it (#1169).
 func registeredToolDescription(t *testing.T, name string) string {
 	t.Helper()
-	ctx := context.Background()
-	cfg := config{backendURL: "http://localhost:8080", apiToken: "tok"}
-	srv := buildServer(cfg)
-	registerTools(srv, &runResolver{api: newAPIClient(cfg), getenv: envFuncFromMap(nil)})
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := srv.Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatalf("server connect: %v", err)
-	}
-	defer serverSession.Close()
-	clientSession, err := client.Connect(ctx, clientTransport, nil)
-	if err != nil {
-		t.Fatalf("client connect: %v", err)
-	}
-	defer clientSession.Close()
-
-	res, err := clientSession.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatalf("ListTools: %v", err)
-	}
-	for _, tool := range res.Tools {
-		if tool.Name == name {
-			return tool.Description
-		}
-	}
-	t.Fatalf("%s: not registered/visible over ListTools", name)
-	return ""
+	return toolRegCacheTool(t, name).Description
 }
 
 // TestDoctorToolDescription_DescribesMergeGate pins the SHIPPED tool
