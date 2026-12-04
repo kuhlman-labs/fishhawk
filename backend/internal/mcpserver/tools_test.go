@@ -3756,7 +3756,16 @@ func TestToolDescriptions_ConformToHouseStyle(t *testing.T) {
 	// watch_tool_forbidden. Its own tool, not a merge_run mode: a window names
 	// a PR no run owns. Bumped by exactly ONE from main's count at implement
 	// start: 92 -> 93.
-	const wantToolCount = 93
+	//
+	// E86.95 (#4512) adds exactly ONE tool — fishhawk_drop_campaign_dependencies,
+	// the wrapper over POST /v0/campaigns/{campaign_id}/drop-dependencies. WHEN:
+	// a not-yet-started campaign item is held blocked by an edge that will never
+	// clear (an external blocker, or a cancelled or failed member).
+	// ELIGIBILITY: write:campaigns on an operator token (a delegated
+	// operator-agent token is admitted); a run-bound token is refused
+	// run_token_forbidden. Its own tool, not an append mode: it removes an edge
+	// the monotone refresh never removes. 93 -> 94.
+	const wantToolCount = 94
 
 	if len(res.Tools) != wantToolCount {
 		t.Errorf("registered tool count = %d, want %d (a new tool must be added here with a when/eligibility-leading description)",

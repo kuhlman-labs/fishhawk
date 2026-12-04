@@ -87,6 +87,11 @@ scope amendment on it).
    the mid-stage scope-amendment recipe — file the amendment; an in-scope workaround is the #1170
    silent wrong-fix class.
 
+## Configuration value checklist
+
+A new `FISHHAWK_*` or `FISHHAWKD_*` variable, flag or spec field states its
+ADR-161 D1 owner in its owning README or spec section, and the same change
+updates `docs/configuration-ownership.md`.
 
 ## Adding a Go module
 

@@ -26,3 +26,18 @@ func TestBaseFake_ItemStartClaims(t *testing.T) {
 		t.Errorf("ReleaseCampaignItemStart = %v, want nil", err)
 	}
 }
+
+// TestBaseFake_DropDependencies pins the BaseFake edge-drop defaults (#4512):
+// the drop reports ErrNotFound (a fake that drives a drop overrides it), and
+// the dropped-edge read is an empty, non-nil map with no error.
+func TestBaseFake_DropDependencies(t *testing.T) {
+	ctx := context.Background()
+	var f campaign.BaseFake
+	if got, err := f.DropCampaignItemDependencies(ctx, campaign.DropCampaignItemDependenciesParams{ItemID: uuid.New()}); got != nil || !errors.Is(err, campaign.ErrNotFound) {
+		t.Errorf("DropCampaignItemDependencies = %+v, %v; want nil, ErrNotFound", got, err)
+	}
+	got, err := f.ListDroppedDependencies(ctx, uuid.New())
+	if err != nil || got == nil || len(got) != 0 {
+		t.Errorf("ListDroppedDependencies = %v (nil map: %t), %v; want an empty non-nil map, nil", got, got == nil, err)
+	}
+}

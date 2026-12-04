@@ -75,7 +75,11 @@ func (f csvRowFilter) keep(e *exportEntry) bool {
 func (s *Server) handleAuditExportCSV(w http.ResponseWriter, r *http.Request) {
 	// Same read:audit-export gate as the JSON handler (E9.5 / #1608):
 	// the CSV is a projection of the same evidence, so it carries the
-	// same exfiltration risk class. Auth before the config probe.
+	// same exfiltration risk class. Auth before the config probe, and the
+	// same agent refusal first, before the scope check (#6009).
+	if s.refuseAgentAuditExport(w, r) {
+		return
+	}
 	if !s.requireWriteScope(w, r, scopeAuditExport) {
 		return
 	}
