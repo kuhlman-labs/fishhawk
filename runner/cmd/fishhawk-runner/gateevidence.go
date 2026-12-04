@@ -7,6 +7,7 @@ import (
 
 	"github.com/kuhlman-labs/fishhawk/redaction"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agent"
+	"github.com/kuhlman-labs/fishhawk/runner/internal/demandsource"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/gateiso"
 )
 
@@ -58,6 +59,12 @@ const diffCoverageMaxUncovered = 10
 // over-long delivery is neither executed past it nor able to grow the signed
 // bundle's evidence beyond what the backend records.
 const gateEvidenceCounterfactualCap = 8
+
+// gateEvidenceDemandSourceCap bounds the demand_sources member (ADR-161 D6 /
+// #5996). It equals the backend ingest's reported-entry cap, so a stage that
+// resolved more fields cannot grow the signed bundle's evidence past what the
+// backend records.
+const gateEvidenceDemandSourceCap = 32
 
 // gateEvidencePayload is the body of a gate_evidence event in the
 // bundle. The json tags MUST stay identical to the backend's
@@ -170,6 +177,37 @@ type gateEvidencePayload struct {
 	// backed or undecidable. The json tag MUST stay identical to the backend's
 	// bundle.GateEvidence.FixupCommitClaims.
 	FixupCommitClaims *fixupCommitClaimsEvidence `json:"fixup_commit_claims_unbacked,omitempty"`
+	// DemandSources records where each migrated repository demand field this
+	// stage resolved came from (ADR-161 D6 steps 1-2, #5996): spec (with its
+	// stage | workflow level), host_fallback (naming the deprecated variable,
+	// never its value) or default. Taken only from the runner's OWN
+	// demandsource.Recorder (passed to composeGateEvidence as
+	// runnerDemandSources) — never folded from a stream event, the
+	// gate_isolation precedent — and capped at gateEvidenceDemandSourceCap.
+	// Absent (the byte-identical default) when the stage resolved no demand.
+	// The json tag MUST stay identical to the backend's
+	// bundle.GateEvidence.DemandSources.
+	DemandSources []demandSourceEvidence `json:"demand_sources,omitempty"`
+}
+
+// demandSourceEvidence is the FLAT record of one resolved demand field
+// (ADR-161 D6 / #5996). Field is the spec field path; Source is spec |
+// host_fallback | default; Level (stage | workflow) is set only on spec;
+// Variable names the deprecated host variable only on host_fallback;
+// DeclaredUnhonored marks a spec declaration this runner could not honour
+// (ADR-160 D4), resolved through the field's opted-in fallback. No value is
+// ever carried: every string is a validated field path, a closed-vocabulary
+// word or a validated variable NAME.
+//
+// CROSS-MODULE WIRE CONTRACT: mirrored by backend/internal/bundle's
+// DemandSourceEvidence, paired ModeExact in backend/internal/wirecontract and
+// pinned from both modules by testdata/wire/demand_sources_evidence.json.
+type demandSourceEvidence struct {
+	Field             string `json:"field"`
+	Source            string `json:"source"`
+	Level             string `json:"level,omitempty"`
+	Variable          string `json:"variable,omitempty"`
+	DeclaredUnhonored bool   `json:"declared_unhonored,omitempty"`
 }
 
 // fixupCommitClaimsEvidence is the gate_evidence member of the #4337
@@ -300,8 +338,9 @@ type counterfactualObservationEvidence struct {
 }
 
 // gateEvidenceRecord is a runner-owned record composeGateEvidence takes beside
-// the event stream: *gateIsolationEvidence or runnerCounterfactualObservations.
-// The marker method keeps any other type (and so any stream-derived value) out.
+// the event stream: *gateIsolationEvidence, runnerCounterfactualObservations or
+// runnerDemandSources. The marker method keeps any other type (and so any
+// stream-derived value) out.
 type gateEvidenceRecord interface{ gateEvidenceRecord() }
 
 func (*gateIsolationEvidence) gateEvidenceRecord() {}
@@ -311,6 +350,36 @@ func (*gateIsolationEvidence) gateEvidenceRecord() {}
 type runnerCounterfactualObservations []counterfactualObservationEvidence
 
 func (runnerCounterfactualObservations) gateEvidenceRecord() {}
+
+// runnerDemandSources wraps the resolutions the stage's demandsource.Recorder
+// recorded (ADR-161 D6 / #5996) so composeGateEvidence can take them as a
+// runner-owned record.
+type runnerDemandSources []demandsource.Resolution
+
+func (runnerDemandSources) gateEvidenceRecord() {}
+
+// demandSourcesEvidence flattens at most gateEvidenceDemandSourceCap
+// resolutions, in recorded order, into the wire shape. Nil when there are
+// none.
+func demandSourcesEvidence(rs runnerDemandSources) []demandSourceEvidence {
+	if len(rs) == 0 {
+		return nil
+	}
+	if len(rs) > gateEvidenceDemandSourceCap {
+		rs = rs[:gateEvidenceDemandSourceCap]
+	}
+	out := make([]demandSourceEvidence, 0, len(rs))
+	for _, r := range rs {
+		out = append(out, demandSourceEvidence{
+			Field:             r.Field,
+			Source:            string(r.Source),
+			Level:             string(r.Level),
+			Variable:          r.Variable,
+			DeclaredUnhonored: r.DeclaredUnhonored,
+		})
+	}
+	return out
+}
 
 // counterfactualObservedEvent builds the counterfactual_observed trace event
 // for one executed counterfactual (E85.3 / #4143). The counterfactual phase
@@ -666,7 +735,8 @@ type policyViolationEvidence struct {
 // (post-amendment-fold, the same count every gate enforces).
 //
 // Returns nil when no gate ran — no verify_run, verify_summary, or
-// policy_event in the slice and no isolation record — so stages without
+// policy_event in the slice and no isolation, counterfactual or demand-source
+// record — so stages without
 // gates add no event and the backend's no-evidence prompt path stays
 // byte-identical. Individual payloads that fail to decode are skipped
 // best-effort: the evidence is advisory prompt context, never a gate
@@ -684,9 +754,17 @@ type policyViolationEvidence struct {
 //     rule: a counterfactual_observed-kind event in the stream is not folded
 //     and does not count as a gate having run, so a forged one can neither
 //     fill the cap ahead of a genuine GREEN nor supply the member on its own.
+//   - runnerDemandSources: the stage's demandsource.Recorder resolutions
+//     (ADR-161 D6 / #5996). They are the ONLY source of the demand_sources
+//     member, on the same rule. A non-empty record is evidence-bearing on its
+//     own: a stage that resolved a demand but ran no gate still emits
+//     gate_evidence (scope_facts + demand_sources), which moves a gate-less
+//     stage's review prompt off the no-evidence path. An empty record leaves
+//     the payload byte-identical.
 func composeGateEvidence(events []agent.Event, declaredScopeCount int, records ...gateEvidenceRecord) *agent.Event {
 	var iso *gateIsolationEvidence
 	var observations []counterfactualObservationEvidence
+	var demandSources []demandSourceEvidence
 	for _, r := range records {
 		switch v := r.(type) {
 		case *gateIsolationEvidence:
@@ -695,9 +773,11 @@ func composeGateEvidence(events []agent.Event, declaredScopeCount int, records .
 			}
 		case runnerCounterfactualObservations:
 			observations = v
+		case runnerDemandSources:
+			demandSources = demandSourcesEvidence(v)
 		}
 	}
-	gateRan := iso != nil || len(observations) > 0
+	gateRan := iso != nil || len(observations) > 0 || len(demandSources) > 0
 	for _, e := range events {
 		switch e.Kind {
 		case "verify_run", "verify_summary", "policy_event", "binding_assertion", "scope_files_exempted", "fixup_selfreport_divergence", "fixup_reporting_obligations", "fixup_counterfactuals", "diff_coverage", "approval_condition_responses", fixupCommitClaimsUnbackedEvent:
@@ -718,6 +798,7 @@ func composeGateEvidence(events []agent.Event, declaredScopeCount int, records .
 	if len(observations) > 0 {
 		payload.CounterfactualObservations = append([]counterfactualObservationEvidence(nil), observations...)
 	}
+	payload.DemandSources = demandSources
 
 	for _, e := range events {
 		switch e.Kind {
