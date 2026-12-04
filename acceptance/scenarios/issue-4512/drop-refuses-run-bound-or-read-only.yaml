@@ -1,14 +1,14 @@
 id: scenario:issue-4512/drop-refuses-run-bound-or-read-only
 statement: POST /v0/campaigns/{campaign_id}/drop-dependencies called with a run-bound agent token, or with a token that lacks write:campaigns, is refused with HTTP 403 (error code run_token_forbidden or insufficient_scope) and changes nothing.
 verify_hint: 'HTTP: POST the route with the acceptance agent''s own run-bound token, any campaign UUID and the body {item: 1, refs: [2]}. Observe status 403 and the error code in the JSON body: insufficient_scope for a run-bound token without write:campaigns, run_token_forbidden for one that holds it.'
-steps: 'POST /v0/dev/fixtures {"scenario":"plan-gate-parked"}. Mint an fhm_ run-bound token: POST /v0/runs/{run}/signing-key {}, POST /v0/dev/sign over ''{}'', POST /v0/runs/{run}/mcp-token. POST /v0/campaigns/{random uuid}/drop-dependencies {"item":1,"refs":[2]} with Bearer, then the same with a reason. Control: the same POST with no token. Then GET /v0/audit?category=campaign_dependencies_dropped and GET /v0/runs/{run}/audit?category=campaign_dependencies_dropped.'
+steps: POST /v0/dev/fixtures {"scenario":"plan-gate-parked"}; minted a run-bound fhm_ token (POST /v0/runs/{run}/signing-key {}, POST /v0/dev/sign over '{}', POST /v0/runs/{run}/mcp-token). POST /v0/campaigns/{random uuid}/drop-dependencies {"item":1,"refs":[2]} with the Bearer, then with reason 'probe'; control with no token. GET /v0/audit?category=campaign_dependencies_dropped and GET /v0/runs/{run}/audit?category=campaign_dependencies_dropped. GET on the drop route.
 assertions:
-    expected: HTTP 403 insufficient_scope or run_token_forbidden; nothing written
-    observed_at_record: 403 {error.code insufficient_scope, details.required_scope write:campaigns} on both bearer calls. 401 authentication_required with no token. Both audit reads return 200 {"items":[]}, so nothing was written. A bogus category returns 400 suggesting campaign_dependencies_dropped, so the category is registered. GET on the route returns 405, which shows the verb is never exposed as a GET.
-    repro_handle: 'curl -X POST -H ''Authorization: Bearer <fhm_>'' http://localhost:8090/v0/campaigns/<uuid>/drop-dependencies -d ''{"item":1,"refs":[2]}'''
+    expected: HTTP 403 with insufficient_scope or run_token_forbidden; nothing written
+    observed_at_record: 403 {code insufficient_scope, details.required_scope write:campaigns} both times; the no-token control returned 401; both audit reads returned items []; the GET on the route returned 405, so the verb is not exposed on a GET.
+    repro_handle: 'curl -X POST -H ''Authorization: Bearer <run-bound fhm_>'' -d ''{"item":1,"refs":[2]}'' http://localhost:8090/v0/campaigns/$(uuidgen)/drop-dependencies'
 origin:
     issue: 4512
     pr: 6054
     run_id: dc80bfd8-d2cd-4372-8ca6-ec5ac867b567
-    head_sha: 41e199e1f1029362c10c1b903d956e94adf9f737
-    recorded_at: 2026-12-04T07:36:45Z
+    head_sha: 62315a4fd132c4b296be3b752814e573ae78ee56
+    recorded_at: 2026-12-04T08:48:14Z
