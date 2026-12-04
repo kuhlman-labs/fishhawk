@@ -866,6 +866,7 @@ executor:
     command: 'scripts/test verify'
     timeout: 10m
     max_iterations: 0
+    scoped_prepass: auto    # optional; auto | always | never
 ```
 
 - **`agent`** — a free-form string the runner resolves to a coding-agent adapter. Two providers ship: `claude-code` (the default — Anthropic's Claude Code CLI, reading `ANTHROPIC_API_KEY`) and `codex` (the OpenAI Codex CLI, reading `OPENAI_API_KEY`). An unknown id fails the stage category-A before the agent is invoked.
@@ -884,12 +885,32 @@ An in-band test gate that fires after the agent exits cleanly and before the bun
 | `command` | Executed via `sh -c`. Classified by exit code per the [verify exit-code contract](#verify-exit-code-contract): only `0` passes, `75` and `73` mean the change was NOT judged, and any other non-zero exit is a category-A failure. |
 | `timeout` | Go duration string; defaults to 10 minutes when absent. Bounds each verify execution, and also sizes the stage's per-gate-phase budget (below). |
 | `max_iterations` | Verify-fix loop budget, integer `>= 0`, default `0`. |
+| `scoped_prepass` | When the runner's scoped verify pre-pass runs inside the verify-fix loop: `auto`, `always` or `never`. Optional and advisory; see [Scoped pre-pass](#scoped-pre-pass-scoped_prepass) below. |
 
 `max_iterations: 0` is a single-shot demote-on-failure gate. A value `> 0` enables a bounded evaluator-optimizer fix loop against the committed scope-only tree, capping total verify-fix agent invocations across the stage at that value. The runner captures combined stdout and stderr into a `verify_run` bundle event (`command`, `exit_code`, `output`, `outcome`) so an operator can see why the gate failed without re-running it. The gate fires only when the agent itself succeeded — re-running the tests against a broken working tree would be misleading.
 
 **Two budgets (#4023).** `executor.timeout` bounds each agent invocation only: the initial pass, every verify-fix re-invoke and a base-rebase re-invoke each get it afresh, and the time the verify gate spends never counts against it. Each GATE phase (the stretch after an agent invocation exits, up to the next invocation or the push) gets its own budget of `17 × verify.timeout` of verify-execution time. 17 is the runner's enumerated maximum of verify executions one gate phase runs: the scoped and full forms of an iteration plus every in-place absorb and re-run, and the strict re-verify before push with its re-runs. Only time spent executing the verify command is charged. Each verify's timeout is clipped to what remains, and an exhausted gate budget ends the stage category C with a reason beginning `verify gate timed out` that names the gate budget, retryable in place. The worst-case wall clock is therefore bounded by `(max_iterations+1) × executor.timeout` of agent time plus `(max_iterations+1) × 17 × verify.timeout` of verify time, plus the uncharged runner plumbing between them. The runner reports the current phase, its elapsed time and the gate budget left on the stage-progress ingest, so stage health reads the current phase's remaining budget instead of `executor.timeout` minus the stage's age.
 
 A workflow declaring the `verification_reported` required outcome **must** configure `verify` on that stage, or the outcome can never be satisfied.
+
+#### Scoped pre-pass (`scoped_prepass`)
+
+Inside the verify-fix loop, the runner can run a **scoped** verify (only the touched Go packages, passed to the command as `FISHHAWK_VERIFY_PACKAGES`) before the full one. The scoped form is a fast pre-pass. The full form always decides. `scoped_prepass` (E118.30 / #6000; the #5693 modes) selects when the pre-pass runs on an iteration with a non-empty package set:
+
+| Value | Pre-pass runs on |
+|---|---|
+| `auto` (the default) | verify-fix iterations only, after a fix agent re-invoke. The first iteration and its in-place re-runs run the full form once. |
+| `always` | every iteration (the pre-#5693 shape). |
+| `never` | no iteration: every iteration runs the full form once. |
+
+- **Precedence (ADR-161 D6).** The spec value wins, with demand source `spec`. When the spec is silent, the runner falls back to the deprecated `FISHHAWK_GATE_SCOPED_PREPASS` host variable, with source `host_fallback`. That fallback logs one `config_deprecated_source` line naming the variable and this field, never the value. With neither set, the product default `auto` applies, with source `default`. A malformed host value still fails the runner at startup, as before.
+- **Owner.** Repository demand (ADR-161 D1): how much pre-verification the repository's own fix loop pays for.
+- **Advisory.** The pre-pass is an optimisation, so the field ships no runner capability token and no prompt refusal. An older runner ignores the key and applies its host value or `auto`. It reports no source, so the backend records `unreported` for the stage, never `spec`.
+- **`unreported` on a gate-less implement stage is expected.** The runner resolves the field only on an implement stage that configures `verify`. An implement stage with no `verify` command reports no source, so the backend records `unreported` for it. There, `unreported` does not mean an older runner.
+- **Level.** The backend serves the stage's resolved executor, after `defaults` and `extends`, which keeps no provenance. A value inherited from `defaults.executor.verify` therefore reports level `stage`, not `workflow`.
+- **Inert outside the loop's ordinary iterations.** It changes nothing at `max_iterations: 0` (the single-shot gate), in the strict re-verify before push, in a decomposition child's slice gate (one verify per gate decision, see [Verify exit-code contract](#verify-exit-code-contract)), on an empty package set, or for a `command` that ignores `FISHHAWK_VERIFY_PACKAGES`.
+- **Unknown members refuse; extend runner-first.** Both validators accept only the three members above, so a runner is served an unknown member only when fishhawkd's schema is newer than the runner. A runner that knows this field refuses such a stage before any worktree, lock or agent, with `runner_failed` `reason=config` naming the field, the served value, the accepted members and the remedy: correct the spec value, or upgrade the runner if the member is newer. It never falls back to the host value or `auto` after that refusal (ADR-161 D2 item 5). So a future member needs a runner-first rollout: upgrade every runner before any spec declares it.
+- **Rollback.** Reverting fishhawkd past this field's schema first requires draining or cancelling every run pinned to a spec that declares `executor.verify.scoped_prepass` (ADR-161 D6 step 5).
 
 #### Verify exit-code contract
 
@@ -1842,6 +1863,7 @@ merge_queue:
 | `executor.agent_self_retry` | `true` \| `false` (default `false`) | agent branch only |
 | `executor.timeout`, `executor.verify.timeout`, `policy.max_stage_runtime`, `budget.max_runtime` | `^([0-9]+(ns\|us\|ms\|s\|m\|h))+$` | one duration grammar throughout v2 |
 | `executor.verify.max_iterations` | integer `>= 0` (default `0`) | `0` = single-shot gate |
+| `executor.verify.scoped_prepass` | `auto` \| `always` \| `never` | advisory; absent = the deprecated `FISHHAWK_GATE_SCOPED_PREPASS` host fallback, else `auto` |
 | `executor.delegate.target` | `github_actions` \| `webhook` | `workflow_ref` (+ optional `git_ref`), or `url` (+ optional `secret_env`, `secret_header` \| `secret_field`) |
 | `reviewers.agents[].provider` | `anthropic` \| `claudecode` \| `codex` | must be a configured capability on the deployment |
 | `reviewers.agents[].reasoning_effort` | `low` \| `medium` \| `high` \| `xhigh` \| `max` | codex (env-default ladder) and claudecode (spec value only); ignored by anthropic |

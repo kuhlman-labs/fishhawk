@@ -702,6 +702,15 @@
                   "minimum": 0,
                   "default": 0,
                   "description": "0 (default) preserves today's single-shot demote-on-failure verify gate; >0 enables a bounded evaluator-optimizer fix loop run against the committed scope-only tree, capping the TOTAL verify-fix agent invocations across the stage at this value. Worst-case wall clock is bounded by (max_iterations+1) x executor.timeout plus (max_iterations+1) x verify.timeout; max_iterations is the control surface and ties to the periodic cost budget (ADR-030)."
+                },
+                "scoped_prepass": {
+                  "type": "string",
+                  "enum": [
+                    "auto",
+                    "always",
+                    "never"
+                  ],
+                  "description": "When the runner's scoped verify pre-pass runs on an ordinary verify-fix-loop iteration of an implement stage (E118.30 / #6000, ADR-161 D6; the #5693 modes). auto = verify-fix iterations only (the first iteration runs the full form once); always = every iteration; never = no iteration (every iteration runs the full form once). Precedence: this spec value wins; when it is absent the runner falls back to the deprecated FISHHAWK_GATE_SCOPED_PREPASS host variable (demand source host_fallback, logging config_deprecated_source), else the product default auto. Owner: repository demand (ADR-161 D1). Advisory: the full verify form always decides, so no runner capability is required and an older runner ignores the key and reports no source. Inert outside the verify-fix loop (max_iterations 0) and for a verify command that ignores FISHHAWK_VERIFY_PACKAGES. A runner that knows this field refuses a stage declaring a member it does not know before the agent runs, so a new member needs a runner-first rollout."
                 }
               }
             },
