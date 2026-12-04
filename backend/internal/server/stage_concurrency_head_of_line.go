@@ -34,7 +34,8 @@ const (
 // included, so a pass already first is keyed in place) for an implement
 // stage whose resolved set includes local-verify:<host> (only a live
 // merge-candidate verify pass routes there, resolveStageConcurrency) and
-// whose run holds its base's line (a LIVE merge-queue entry). It promotes at
+// whose run holds its base's line (a LIVE merge-queue entry) and whose live
+// trigger is a depth-1 pass, never a train candidate pass. It promotes at
 // most once per queue episode: a status already Promoted (any writer) is
 // skipped before the transaction, and the store's ErrAlreadyPromoted stays
 // the authority inside it. It returns adm with the post-promote position,
@@ -64,6 +65,15 @@ func (s *Server) headOfLineAdmitPromote(ctx context.Context, stage *run.Stage, g
 		return adm
 	}
 	if entry == nil || entry.Entry.State != mergequeue.StateLive {
+		return adm
+	}
+	// A train candidate pass (ADR-150 D3) is never promoted: only the live
+	// head's depth-1 pass holds the line (#5648). An unreadable trigger keeps
+	// the FIFO position (fail open, item 4).
+	if train, terr := s.stageRunsTrainPass(ctx, stage.RunID, stage); terr != nil {
+		log(slog.LevelWarn, "host-dispatch: the verify pass's trigger is unreadable; keeping its FIFO position", terr)
+		return adm
+	} else if train {
 		return adm
 	}
 	statuses, err := s.cfg.Concurrency.StatusForStages(ctx, []uuid.UUID{stage.ID})

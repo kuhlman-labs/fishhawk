@@ -11,6 +11,7 @@ package mergequeue
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -742,8 +743,8 @@ func TestInvalidateCandidate_BranchMissing(t *testing.T) {
 	s, h := f.hooked()
 	ref := func(id uuid.UUID) CandidateRef { return f.readCandidate(id).Ref() }
 
-	if _, err := s.InvalidateCandidate(context.Background(), ref(tr.candB), CauseHeadChanged); !errors.Is(err, ErrInvalidRequest) {
-		t.Fatalf("head_changed err = %v, want ErrInvalidRequest", err)
+	if _, err := s.InvalidateCandidate(context.Background(), ref(tr.candB), CauseEntryUnadmitted); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("entry_unadmitted err = %v, want ErrInvalidRequest", err)
 	}
 	stale := ref(tr.candB)
 	stale.TrainRevision++
@@ -760,5 +761,358 @@ func TestInvalidateCandidate_BranchMissing(t *testing.T) {
 	f.expectLive(tr.candA)
 	if rev := f.trainRevision(tr.trainID); rev != 1 {
 		t.Fatalf("revision = %d, want 1", rev)
+	}
+}
+
+// TestCandidateStore_InvalidateCandidateCauses (#5648 S1): every accepted
+// candidate-scoped cause, at position 2 of a three-candidate train, leaves C2
+// and C3 invalidated with that cause and C1 live (states READ after the
+// call), with one hook call naming both; merge_conflict is accepted at
+// position 1 only. entry_unadmitted, train_stopped and an unknown cause are
+// refused and write nothing. Every accepted cause is a rule-(b) cause: a
+// non-(b) cause would commit an EMPTY invalidation (trainStep changes no
+// order), leaving C2 verifying.
+func TestCandidateStore_InvalidateCandidateCauses(t *testing.T) {
+	for _, cause := range invalidateCandidateCauses {
+		if !cause.invalidatesMutated() {
+			t.Fatalf("accepted cause %q is not a rule-(b) cause", cause)
+		}
+		t.Run(string(cause), func(t *testing.T) {
+			f := newFixture(t)
+			tr := f.abc(StateHeld, "verifying")
+			s, h := f.hooked()
+			target, want := tr.candB, []uuid.UUID{tr.candB, tr.candC}
+			if cause == CauseMergeConflict {
+				// Past position 1 a conflict is HoldForConflict's: refused.
+				if _, err := s.InvalidateCandidate(context.Background(), f.readCandidate(tr.candB).Ref(), cause); !errors.Is(err, ErrInvalidRequest) {
+					t.Fatalf("merge_conflict at position 2 err = %v, want ErrInvalidRequest", err)
+				}
+				f.expectLive(tr.candidates...)
+				target, want = tr.candA, tr.candidates
+			}
+			invs, err := s.InvalidateCandidate(context.Background(), f.readCandidate(target).Ref(), cause)
+			if err != nil {
+				t.Fatalf("InvalidateCandidate(%s): %v", cause, err)
+			}
+			f.expectHook(h, invs, cause, want...)
+			states := map[uuid.UUID][2]string{}
+			for _, id := range want {
+				states[id] = [2]string{"invalidated", string(cause)}
+			}
+			if cause != CauseMergeConflict {
+				states[tr.candA] = [2]string{"verifying", ""}
+			}
+			f.assertStates(states)
+		})
+	}
+	t.Run("refused", func(t *testing.T) {
+		f := newFixture(t)
+		tr := f.abc(StateHeld, "verifying")
+		s, h := f.hooked()
+		for _, bad := range []InvalidationCause{CauseEntryUnadmitted, CauseTrainStopped, "no_such_cause"} {
+			if _, err := s.InvalidateCandidate(context.Background(), f.readCandidate(tr.candB).Ref(), bad); !errors.Is(err, ErrInvalidRequest) {
+				t.Fatalf("%q err = %v, want ErrInvalidRequest", bad, err)
+			}
+		}
+		f.expectLive(tr.candidates...)
+		if len(h.all()) != 0 || f.trainRevision(tr.trainID) != 0 {
+			t.Fatalf("a refused cause called the hook or moved the revision")
+		}
+	})
+}
+
+// TestCandidateStore_MarkBuiltCauses: a MarkBuilt arriving after
+// InvalidateCandidate(build_stale) or (pass_not_executed) is refused
+// ErrStaleCandidate and leaves the candidate invalidated with that cause
+// (operator_window's MarkBuilt path is TestMergeWindowBarrier_LateMarkBuiltInvalidated).
+func TestCandidateStore_MarkBuiltCauses(t *testing.T) {
+	for _, cause := range []InvalidationCause{CauseBuildStale, CausePassNotExecuted} {
+		t.Run(string(cause), func(t *testing.T) {
+			f := newTrainFix(t)
+			ca := f.built(f.a, 1, nil)
+			cb := f.create(f.req(f.b, 2, &ca))
+			if _, err := f.s.InvalidateCandidate(context.Background(), cb.Ref(), cause); err != nil {
+				t.Fatalf("InvalidateCandidate(%s): %v", cause, err)
+			}
+			_, err := f.s.MarkBuilt(context.Background(), cb.Ref(), "c-late", "t-late")
+			wantErr(t, err, ErrStaleCandidate)
+			f.assertStates(map[uuid.UUID][2]string{cb.ID: {"invalidated", string(cause)}, ca.ID: {"verifying", ""}})
+			if got := f.readCandidate(cb.ID); got.CandidateSHA != "" {
+				t.Fatalf("late MarkBuilt recorded %q", got.CandidateSHA)
+			}
+		})
+	}
+}
+
+// TestCandidateStore_StartCandidatePassFences (#5648 S2, R5, R0): each
+// refusal leaves Record uncalled and pass_started_at NULL, read after the
+// call. Bad state is seeded by construction.
+func TestCandidateStore_StartCandidatePassFences(t *testing.T) {
+	ctx := context.Background()
+	start := func(t *testing.T, f *trainFix, id uuid.UUID, want error) {
+		t.Helper()
+		rec := &sentinelRecord{}
+		_, err := f.s.StartCandidatePass(ctx, StartCandidatePassRequest{CandidateID: id, Record: rec.record})
+		wantErr(t, err, want)
+		if rec.calls != 0 || f.readCandidate(id).PassStartedAt != nil || f.sentinels() != 0 {
+			t.Fatalf("refused start: Record calls %d, pass_started_at %v", rec.calls, f.readCandidate(id).PassStartedAt)
+		}
+	}
+	t.Run("live entry", func(t *testing.T) {
+		f := newTrainFix(t)
+		ca := f.built(f.a, 1, nil)
+		// The entry goes LIVE while its candidate stays verifying (admission
+		// keeps the live entry's slot and rebinds the epoch).
+		f.exec(`UPDATE merge_candidate_queue_entries SET state = 'live', admitted_at = clock_timestamp() WHERE id = $1`, f.a)
+		start(t, f, ca.ID, ErrStaleCandidate)
+		if got := f.readCandidate(ca.ID); got.State != CandidateVerifying {
+			t.Fatalf("candidate = %s, want verifying (the fence is the entry state alone)", got.State)
+		}
+	})
+	t.Run("epoch moved", func(t *testing.T) {
+		f := newTrainFix(t)
+		ca := f.built(f.a, 1, nil)
+		f.exec(`UPDATE merge_candidate_queue_entries SET admission_epoch = admission_epoch + 1 WHERE id = $1`, f.a)
+		start(t, f, ca.ID, ErrStaleCandidate)
+	})
+	t.Run("occupied by another run", func(t *testing.T) {
+		f := newTrainFix(t)
+		ca := f.built(f.a, 1, nil)
+		f.baseOwnSeedOccupancy(f.runOf(f.b), mainBase().BaseRef, false)
+		start(t, f, ca.ID, ErrBaseOccupied)
+		// The candidate's own run occupying the base is not a refusal.
+		f.exec(`DELETE FROM merge_base_occupancies`)
+		f.baseOwnSeedOccupancy(f.runOf(f.a), mainBase().BaseRef, false)
+		rec := &sentinelRecord{}
+		if _, err := f.s.StartCandidatePass(ctx, StartCandidatePassRequest{CandidateID: ca.ID, Record: rec.record}); err != nil || rec.calls != 1 {
+			t.Fatalf("own-occupancy start = %v, calls %d; want started", err, rec.calls)
+		}
+	})
+	t.Run("invalidated candidate", func(t *testing.T) {
+		f := newTrainFix(t)
+		ca := f.built(f.a, 1, nil)
+		if _, err := f.s.InvalidateCandidate(ctx, ca.Ref(), CauseBranchMissing); err != nil {
+			t.Fatalf("invalidate: %v", err)
+		}
+		start(t, f, ca.ID, ErrStaleCandidate)
+	})
+}
+
+// TestCandidateStore_OccupiedBaseRefusesCreate (R0, K5): another run's
+// occupancy refuses CreateCandidate with ErrBaseOccupied and no row; the
+// entry's own run's occupancy does not.
+func TestCandidateStore_OccupiedBaseRefusesCreate(t *testing.T) {
+	f := newTrainFix(t)
+	f.baseOwnSeedOccupancy(f.runOf(f.c), mainBase().BaseRef, false)
+	_, err := f.s.CreateCandidate(context.Background(), f.req(f.a, 1, nil))
+	wantErr(t, err, ErrBaseOccupied)
+	if n := f.countCandidates(); n != 0 {
+		t.Fatalf("candidates = %d after an occupied refusal, want 0", n)
+	}
+	f.exec(`DELETE FROM merge_base_occupancies`)
+	f.baseOwnSeedOccupancy(f.runOf(f.a), mainBase().BaseRef, false)
+	f.create(f.req(f.a, 1, nil))
+}
+
+// failed records a failing verdict on c.
+func (f *trainFix) failed(c Candidate) Candidate {
+	f.t.Helper()
+	got, err := f.s.RecordVerdict(context.Background(), c.Ref(), VerdictFailed)
+	if err != nil {
+		f.t.Fatalf("RecordVerdict(failed %s): %v", c.ID, err)
+	}
+	return got
+}
+
+// TestCandidateStore_EjectOnTrainRed (#5648 R3): the entry settles ejected
+// only when every slot ahead is passed and the candidate is current; each
+// failed check settles nothing (entry state read after the call).
+func TestCandidateStore_EjectOnTrainRed(t *testing.T) {
+	ctx := context.Background()
+	req := func(f *trainFix, c Candidate) EjectOnTrainRedRequest {
+		return EjectOnTrainRedRequest{Ref: f.readCandidate(c.ID).Ref(), EntryEpoch: f.entry(c.EntryID).AdmissionEpoch, Reason: ReentryReason}
+	}
+	notSettled := func(t *testing.T, f *trainFix, entry uuid.UUID, got TrainRedEjection, err error) {
+		t.Helper()
+		if err != nil || got.Settled || got.Refusal == "" {
+			t.Fatalf("EjectOnTrainRed = %+v, %v; want Settled=false with a refusal", got, err)
+		}
+		if st := f.entry(entry).State; st != StateHeld {
+			t.Fatalf("entry %s = %s after a refused ejection, want held", entry, st)
+		}
+	}
+	t.Run("settles when every slot ahead passed", func(t *testing.T) {
+		f := newTrainFix(t)
+		a := f.passed(f.a, 1, nil)
+		b := f.passed(f.b, 2, &a)
+		c := f.failed(f.built(f.c, 3, &b))
+		got, err := f.s.EjectOnTrainRed(ctx, req(f, c))
+		if err != nil || !got.Settled {
+			t.Fatalf("EjectOnTrainRed = %+v, %v; want settled", got, err)
+		}
+		if e := f.entry(f.c); e.State != StateEjected || e.EjectReason != ReentryReason {
+			t.Fatalf("entry C = %s/%s, want ejected/%s", e.State, e.EjectReason, ReentryReason)
+		}
+		f.assertStates(map[uuid.UUID][2]string{c.ID: {"invalidated", string(CauseEntryEjected)}, a.ID: {"passed", ""}, b.ID: {"passed", ""}})
+	})
+	t.Run("slot ahead not passed", func(t *testing.T) {
+		f := newTrainFix(t)
+		a := f.passed(f.a, 1, nil)
+		b := f.built(f.b, 2, &a) // verifying, no verdict
+		c := f.failed(f.built(f.c, 3, &b))
+		got, err := f.s.EjectOnTrainRed(ctx, req(f, c))
+		notSettled(t, f, f.c, got, err)
+		f.assertStates(map[uuid.UUID][2]string{c.ID: {"failed", ""}})
+	})
+	t.Run("stale candidate id", func(t *testing.T) {
+		f := newTrainFix(t)
+		a := f.passed(f.a, 1, nil)
+		b := f.failed(f.built(f.b, 2, &a))
+		r := req(f, b)
+		r.Ref.TrainRevision++
+		got, err := f.s.EjectOnTrainRed(ctx, r)
+		notSettled(t, f, f.b, got, err)
+	})
+	t.Run("moved epoch", func(t *testing.T) {
+		f := newTrainFix(t)
+		a := f.passed(f.a, 1, nil)
+		b := f.failed(f.built(f.b, 2, &a))
+		r := req(f, b)
+		r.EntryEpoch++
+		got, err := f.s.EjectOnTrainRed(ctx, r)
+		notSettled(t, f, f.b, got, err)
+	})
+	t.Run("live position 1 tree", func(t *testing.T) {
+		f := newTrainFix(t)
+		a := f.built(f.a, 1, nil) // the LIVE head's C1 stays verifying
+		b := f.failed(f.built(f.b, 2, &a))
+		f.exec(`UPDATE merge_candidate_queue_entries SET state = 'live', admitted_at = clock_timestamp() WHERE id = $1`, f.a)
+		r := req(f, b)
+		r.LiveHeadVerifiedTreeSHA = "some-other-tree"
+		got, err := f.s.EjectOnTrainRed(ctx, r)
+		notSettled(t, f, f.b, got, err)
+		r.LiveHeadVerifiedTreeSHA = ""
+		got, err = f.s.EjectOnTrainRed(ctx, r)
+		notSettled(t, f, f.b, got, err)
+		r.LiveHeadVerifiedTreeSHA = a.CandidateTreeSHA
+		if got, err := f.s.EjectOnTrainRed(ctx, r); err != nil || !got.Settled {
+			t.Fatalf("EjectOnTrainRed with the live head verified at C1's tree = %+v, %v; want settled", got, err)
+		}
+	})
+	t.Run("empty reason", func(t *testing.T) {
+		f := newTrainFix(t)
+		a := f.passed(f.a, 1, nil)
+		b := f.failed(f.built(f.b, 2, &a))
+		r := req(f, b)
+		r.Reason = ""
+		got, err := f.s.EjectOnTrainRed(ctx, r)
+		wantErr(t, err, ErrInvalidRequest)
+		if got.Settled {
+			t.Fatalf("EjectOnTrainRed with no reason = %+v, want unsettled", got)
+		}
+		if st := f.entry(f.b).State; st != StateHeld {
+			t.Fatalf("entry B = %s after a refused ejection, want held", st)
+		}
+	})
+	// invalidateRaw invalidates one candidate by direct SQL, bypassing the
+	// store's cascade, so the derived train holds exactly the seeded state.
+	invalidateRaw := func(f *trainFix, id uuid.UUID) {
+		f.exec(`UPDATE merge_queue_candidates SET state = 'invalidated', invalidation_cause = 'branch_missing',
+  invalidated_at = clock_timestamp() WHERE id = $1`, id)
+	}
+	t.Run("entry not in the derived train", func(t *testing.T) {
+		f := newTrainFix(t)
+		a := f.passed(f.a, 1, nil)
+		b := f.passed(f.b, 2, &a)
+		c := f.failed(f.built(f.c, 3, &b))
+		f.exec(`UPDATE merge_candidate_queue_entries SET train_barrier = 'no_verify_command' WHERE id = $1`, f.b)
+		got, err := f.s.EjectOnTrainRed(ctx, req(f, c))
+		notSettled(t, f, f.c, got, err)
+		if !strings.Contains(got.Refusal, "derived-train slot") {
+			t.Fatalf("refusal = %q, want the slot-currency check", got.Refusal)
+		}
+		f.assertStates(map[uuid.UUID][2]string{c.ID: {"failed", ""}})
+	})
+	t.Run("predecessor no longer the slot ahead", func(t *testing.T) {
+		f := newTrainFix(t)
+		a := f.passed(f.a, 1, nil)
+		b := f.passed(f.b, 2, &a)
+		c := f.failed(f.built(f.c, 3, &b))
+		invalidateRaw(f, b.ID)
+		got, err := f.s.EjectOnTrainRed(ctx, req(f, c))
+		notSettled(t, f, f.c, got, err)
+		if !strings.Contains(got.Refusal, "was built on") {
+			t.Fatalf("refusal = %q, want the predecessor-currency check", got.Refusal)
+		}
+		f.assertStates(map[uuid.UUID][2]string{c.ID: {"failed", ""}})
+	})
+	t.Run("slot ahead holds no live candidate", func(t *testing.T) {
+		f := newTrainFix(t)
+		a := f.passed(f.a, 1, nil)
+		b := f.passed(f.b, 2, &a)
+		c := f.failed(f.built(f.c, 3, &b))
+		invalidateRaw(f, a.ID)
+		got, err := f.s.EjectOnTrainRed(ctx, req(f, c))
+		notSettled(t, f, f.c, got, err)
+		if !strings.Contains(got.Refusal, "position 1 holds no live candidate") {
+			t.Fatalf("refusal = %q, want the empty-slot-ahead check", got.Refusal)
+		}
+		f.assertStates(map[uuid.UUID][2]string{c.ID: {"failed", ""}})
+	})
+}
+
+// TestCandidateStore_CandidateLiveUnderBaseLock (#5648 K2, the lock half):
+// while an invalidating transaction holds the base lock uncommitted, the
+// read blocks instead of answering the pre-commit "live"; after COMMIT it
+// answers not live. An unknown candidate is not live.
+func TestCandidateStore_CandidateLiveUnderBaseLock(t *testing.T) {
+	f := newTrainFix(t)
+	ctx := context.Background()
+	ca := f.built(f.a, 1, nil)
+	if live, err := f.s.CandidateLiveUnderBaseLock(ctx, mainBase(), ca.ID); err != nil || !live {
+		t.Fatalf("live candidate = %v, %v; want live", live, err)
+	}
+	if live, err := f.s.CandidateLiveUnderBaseLock(ctx, mainBase(), uuid.New()); err != nil || live {
+		t.Fatalf("unknown candidate = %v, %v; want not live", live, err)
+	}
+	if live, err := f.s.CandidateLiveUnderBaseLock(ctx, Base{Repo: mainBase().Repo}, ca.ID); !errors.Is(err, ErrInvalidRequest) || live {
+		t.Fatalf("base without a ref = %v, %v; want %v", live, err, ErrInvalidRequest)
+	}
+	tx, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := lockTx(ctx, tx, lockKey("", mainBase().Repo, mainBase().BaseRef)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE merge_queue_candidates SET state = 'invalidated', invalidation_cause = 'branch_missing',
+  invalidated_at = clock_timestamp() WHERE id = $1`, ca.ID); err != nil {
+		t.Fatal(err)
+	}
+	type answer struct {
+		live bool
+		err  error
+	}
+	done := make(chan answer, 1)
+	go func() {
+		live, err := f.s.CandidateLiveUnderBaseLock(ctx, mainBase(), ca.ID)
+		done <- answer{live, err}
+	}()
+	select {
+	case a := <-done:
+		t.Fatalf("read answered %+v while the invalidation was uncommitted; want it to wait for the base lock", a)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case a := <-done:
+		if a.err != nil || a.live {
+			t.Fatalf("read after COMMIT = %+v, want not live", a)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("read never returned after COMMIT")
 	}
 }
