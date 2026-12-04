@@ -91,7 +91,7 @@ func (s *Server) watchClearanceDecide(ctx context.Context, seat watchseat.Seat, 
 	}
 	stale := map[uuid.UUID]bool{}
 	var refs []untilMergedRef
-	for _, id := range watchClearanceSortedIDs(targetRows) {
+	for _, id := range watchClearanceSortedKeys(targetRows) {
 		switch watchClearancePRState(ctx, s, targetRows[id]) {
 		case overlapPRStateMerged, overlapPRStateClosed:
 			stale[id] = true
@@ -423,8 +423,8 @@ func watchClearanceSortedSet(set map[uuid.UUID]bool) []uuid.UUID {
 	return out
 }
 
-// watchClearanceSortedIDs returns the keys of m sorted by their string form.
-func watchClearanceSortedIDs(m map[uuid.UUID]*run.Run) []uuid.UUID {
+// watchClearanceSortedKeys returns the keys of m sorted by their string form.
+func watchClearanceSortedKeys(m map[uuid.UUID]*run.Run) []uuid.UUID {
 	out := make([]uuid.UUID, 0, len(m))
 	for id := range m {
 		out = append(out, id)
