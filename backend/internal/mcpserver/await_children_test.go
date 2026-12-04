@@ -148,7 +148,7 @@ func TestAwaitChildren_DispatchableReleasesOnFirstPoll(t *testing.T) {
 // announce a dispatch the server refuses 409 wave_not_integrated. The dependent
 // child must stay unreleased until the integration set is EXTENDED to cover it.
 func TestAwaitChildren_SucceededButNotCoveredDoesNotRelease(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): the first wait asserts the timeout of a 1s tool-side timeout_seconds poll deadline.
 	fb, r := newAwaitResolver(t)
 	parent, a, b := uuid.New(), uuid.New(), uuid.New()
 	seedChildWithSlice(fb, a, "succeeded", "succeeded", 0, nil)
@@ -222,7 +222,7 @@ func TestAwaitChildren_AllTerminalReleasesSettled(t *testing.T) {
 // --- release condition (4): timeout ---
 
 func TestAwaitChildren_TimeoutIsResumable(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): asserts the timeout of a 1s tool-side timeout_seconds poll deadline.
 	fb, r := newAwaitResolver(t)
 	parent, a := uuid.New(), uuid.New()
 	// running: not dispatchable, not terminal, no amendment.
@@ -296,7 +296,7 @@ func TestAwaitChildren_AmendmentPendingReleasesWithPrefilledDecide(t *testing.T)
 // one whose status is not exactly "pending", must NOT release. A re-derivation
 // that loosened either half would go green on the positive test above.
 func TestAwaitChildren_StrictAmendmentPredicate(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): each case polls without releasing until a 1s tool-side timeout_seconds deadline.
 	cases := []struct {
 		name    string
 		mutate  func(item *ScopeAmendmentItem)
@@ -339,7 +339,7 @@ func TestAwaitChildren_StrictAmendmentPredicate(t *testing.T) {
 // remaining amendment (the re-arm), and a third await no longer releases on
 // amendment_pending.
 func TestAwaitChildren_TwoPendingAmendments_DeterministicSelectionAndReArm(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): the third wait polls without releasing until a 1s tool-side timeout_seconds deadline.
 	fb, r := newAwaitResolver(t)
 	parent, a, b := uuid.New(), uuid.New(), uuid.New()
 	// Seed slice 1 FIRST so plan_decomposed order does NOT coincide with slice
@@ -856,7 +856,7 @@ func seedWedgeWithUnreadableParent(fb *fakeBackend, parent uuid.UUID) {
 // On the lost-record wedge the wait keeps polling (re-reading the parent each
 // tick) and surfaces the resumable timeout — never children_settled.
 func TestAwaitChildren_ParentGETErrorOnWedgeNeverSettles(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): needs >= 2 parent reads on later poll ticks before a 1s tool-side timeout_seconds deadline.
 	fb, r := newAwaitResolver(t)
 	parent := uuid.New()
 	seedWedgeWithUnreadableParent(fb, parent)
@@ -970,7 +970,7 @@ func seedLostRecordRace(t *testing.T, fb *fakeBackend, parent uuid.UUID) []uuid.
 // children_settled is released on the NEXT tick (approval condition G4): the
 // test drives two evaluate calls and the real poll loop, never one return.
 func TestAwaitChildren_LostRecordRace_ReReadBeforeNamingIntegrateWave(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): its poll-loop subtest must reach a later tick before awaitIn's 2s tool-side timeout_seconds deadline.
 	t.Run("evaluate keeps polling on the race, then settles on the next tick", func(t *testing.T) {
 		fb, r := newAwaitResolver(t)
 		parent := uuid.New()
@@ -1780,7 +1780,7 @@ func TestAwaitChildren_FailedSliceBlocksUndispatchedDependents_ReleasesChildFail
 // nor failure-blocked; a predicate that skipped in-flight children would
 // release on the first await.
 func TestAwaitChildren_FailedSliceWithInFlightIndependentSiblingWaits(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): the first wait asserts the timeout of a 1s tool-side timeout_seconds poll deadline.
 	fb, r := newAwaitResolver(t)
 	parent, a, b, c := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	seedChildWithSlice(fb, a, "failed", "failed", 0, nil)
@@ -1850,7 +1850,7 @@ func TestAwaitChildren_FailedSliceTransitiveDependentsRelease(t *testing.T) {
 // possible and the wait stays armed. MECHANISM: treating an uncovered (but not
 // failed) dependency as failure-blocking would release child_failed here.
 func TestAwaitChildren_FailedSliceBesideIntegrationWaitingSiblingWaits(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): asserts the timeout of a 1s tool-side timeout_seconds poll deadline.
 	fb, r := newAwaitResolver(t)
 	parent, a, b, c := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	seedChildWithSlice(fb, a, "failed", "failed", 0, nil)
@@ -2228,7 +2228,7 @@ func seedParkedChild(fb *fakeBackend, childID uuid.UUID, sliceIndex int, depends
 // without (3c) no arm fires and the call times out; without the R5 widening
 // row (d)'s non-terminal parked sibling closes child_failed.
 func TestAwaitChildren_ChildParkedReleases(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): cases g and h assert the timeout of a 1s tool-side timeout_seconds poll deadline.
 	t.Run("a: parked beside an in-flight sibling releases child_parked", func(t *testing.T) {
 		fb, r := newAwaitResolver(t)
 		parent, a, b := uuid.New(), uuid.New(), uuid.New()
@@ -2445,7 +2445,7 @@ func TestAwaitChildren_ChildParkedReleases(t *testing.T) {
 // release; a slice of parent B (another item of the same campaign) files a live
 // amendment mid-poll, and A's wait releases amendment_pending naming it.
 func TestAwaitChildren_ReleasesOnOtherParentsSliceAmendment(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): releases only on campaign read 2, a later poll tick before awaitIn's 2s tool-side timeout_seconds deadline.
 	fb, r := newAwaitResolver(t)
 	parentA, childA, sliceB := uuid.New(), uuid.New(), uuid.New()
 	seedChildWithSlice(fb, childA, "running", "running", 0, nil)
@@ -2543,7 +2543,7 @@ func TestAwaitChildren_OwnChildAmendmentWinsOverCampaign(t *testing.T) {
 // TestAwaitChildren_NotLiveCampaignAmendmentDoesNotRelease: a pending request
 // on a settled stage elsewhere in the campaign keeps the wait.
 func TestAwaitChildren_NotLiveCampaignAmendmentDoesNotRelease(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): asserts the timeout of a 1s tool-side timeout_seconds poll deadline.
 	fb, r := newAwaitResolver(t)
 	parent, a := uuid.New(), uuid.New()
 	seedChildWithSlice(fb, a, "running", "running", 0, nil)
@@ -2567,7 +2567,7 @@ func TestAwaitChildren_NotLiveCampaignAmendmentDoesNotRelease(t *testing.T) {
 // TestAwaitChildren_CampaignProbeErrorDoesNotFailTheWait: a 500 from the route
 // leaves a resumable timeout, never an error.
 func TestAwaitChildren_CampaignProbeErrorDoesNotFailTheWait(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): needs >= 2 campaign reads on later poll ticks before a 1s tool-side timeout_seconds deadline.
 	fb, r := newAwaitResolver(t)
 	parent, a := uuid.New(), uuid.New()
 	seedChildWithSlice(fb, a, "running", "running", 0, nil)

@@ -2262,7 +2262,7 @@ func TestAwaitStage_HeldQueueDoesNotWinTheAmendmentReCheck(t *testing.T) {
 // inside the caller's cap times out resumably, and the timeout's health read
 // carries the queue block on stage_wait_status.
 func TestAwaitStage_HeldQueueTimesOutWithBlockVisible(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): needs >= 2 stage reads on later poll ticks before a 1s tool-side timeout_seconds deadline.
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedQueuedStageWait(fb, runID, boolPtr(true))
@@ -2809,7 +2809,7 @@ func TestAwaitStageTimeoutOutput_LegacyMessagesUnchanged(t *testing.T) {
 // campaign route returns another run's live amendment only from its SECOND read
 // (read 1 is the fast-path probe), so only the tick arm can release it.
 func TestAwaitStage_ReleasesOnCampaignAmendmentMidPoll(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): releases only on campaign read 2, a later poll tick before a 3s tool-side timeout_seconds deadline.
 	fb, srv := newFakeBackend(t)
 	runID, filing := uuid.New(), uuid.New()
 	seedStageWait(fb, runID, "implement", "running", false)
@@ -2937,7 +2937,7 @@ func TestAwaitStage_OwnStageAmendmentWinsOverCampaign(t *testing.T) {
 // the own arm owns it (and keeps its settled-wins re-read), so that row never
 // releases through the campaign arm.
 func TestAwaitStage_CampaignAmendmentOnAwaitedStageIsSkipped(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): needs >= 2 campaign reads on later poll ticks before a 1s tool-side timeout_seconds deadline.
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	stageID := seedStageWait(fb, runID, "implement", "running", false)
@@ -2994,7 +2994,7 @@ func TestAwaitStage_SettledWinsOverCampaignAmendment(t *testing.T) {
 // TestAwaitStage_NotLiveCampaignAmendmentDoesNotRelease: a pending request on
 // a settled stage of another run is listed but never releases.
 func TestAwaitStage_NotLiveCampaignAmendmentDoesNotRelease(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): asserts the timeout of a 1s tool-side timeout_seconds poll deadline.
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	seedStageWait(fb, runID, "implement", "running", false)
@@ -3014,7 +3014,7 @@ func TestAwaitStage_NotLiveCampaignAmendmentDoesNotRelease(t *testing.T) {
 // TestAwaitStage_CampaignProbeErrorDoesNotFailTheWait: a 500 from the route
 // leaves a resumable timeout, never an error.
 func TestAwaitStage_CampaignProbeErrorDoesNotFailTheWait(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): needs >= 2 campaign reads on later poll ticks before a 1s tool-side timeout_seconds deadline.
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	seedStageWait(fb, runID, "implement", "running", false)
@@ -3037,7 +3037,7 @@ func TestAwaitStage_CampaignProbeErrorDoesNotFailTheWait(t *testing.T) {
 
 // TestAwaitStage_NotInCampaignDoesNotRelease: campaign_id null keeps the wait.
 func TestAwaitStage_NotInCampaignDoesNotRelease(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): asserts the timeout of a 1s tool-side timeout_seconds poll deadline.
 	fb, srv := newFakeBackend(t)
 	runID := uuid.New()
 	seedStageWait(fb, runID, "implement", "running", false)

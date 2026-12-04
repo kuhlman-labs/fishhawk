@@ -1970,7 +1970,7 @@ func TestMergeRun_MergeCandidateHeldReturnsImmediately(t *testing.T) {
 // error (a retryable read failure, not a precondition), and that an
 // unrelated 409 code is NOT swallowed as a merge-candidate status.
 func TestMergeRun_MergeCandidateCheckFailedIsToolError(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): the POST runs under a 1s tool-side timeout_seconds deadline; a late POST errors without the backend code.
 	for _, tc := range []struct {
 		status int
 		code   string
@@ -2789,7 +2789,7 @@ func TestMergeRun_OverlapRefusalDuringChecksPendingWait(t *testing.T) {
 // (retryable failures, not preconditions), and the 400 overlap_reason
 // validation passes through as one.
 func TestMergeRun_OverlapRetryableFailuresAreToolErrors(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): the POST runs under a 1s tool-side timeout_seconds deadline; a late POST errors without the backend code.
 	for _, tc := range []struct {
 		status int
 		code   string
