@@ -5292,6 +5292,57 @@ func TestStageMirrors_DecodeConcurrency(t *testing.T) {
 	if bare.Concurrency != nil || bare.Concurrency.waiterLive() {
 		t.Errorf("absent block = %+v, want nil (and nil-safe waiterLive false)", bare.Concurrency)
 	}
+
+	// ADR-154 D3 (#5745): the server-shaped groups[] carry each group's
+	// recorded source and ignored_declaration; per-group holders are not
+	// mirrored.
+	const grouped = `{"status":"awaiting_concurrency_slot","group":"local-implement:h1","limit":2,"position":1,"holders":[],` +
+		`"enqueued_at":"2026-10-05T10:01:00Z","waiter_live":true,"groups":[` +
+		`{"group":"host:h1:capacity","scope":"host","limit":3,"position":1,"holders":[],"source":"fishhawkd_default"},` +
+		`{"group":"local-implement:h1","scope":"host","limit":2,"position":1,"holders":[],"source":"fishhawkd_default","ignored_declaration":{"reason":"stale","limit":3}},` +
+		`{"group":"spec:acme/widgets:x","scope":"repository","limit":1,"holders":[],"source":"unavailable"}]}`
+	var gst Stage
+	if err := json.Unmarshal([]byte(`{"id":"s","type":"implement","state":"awaiting_host_dispatch","concurrency":`+grouped+`}`), &gst); err != nil {
+		t.Fatalf("decode grouped Stage: %v", err)
+	}
+	assertMirrorGroups(t, gst.Concurrency)
+
+	// The campaign status awaiting block carries the same block.
+	var item CampaignItem
+	if err := json.Unmarshal([]byte(`{"issue_ref":"issue:1","state":"running","awaiting":{"kind":"host_dispatcher","reason":"host_dispatch",`+
+		`"run_id":"r","stage_id":"s","stage_state":"awaiting_host_dispatch","next_step":"n","concurrency":`+grouped+`}}`), &item); err != nil {
+		t.Fatalf("decode CampaignItem: %v", err)
+	}
+	if item.Awaiting == nil {
+		t.Fatal("CampaignItem.Awaiting = nil, want the awaiting block")
+	}
+	assertMirrorGroups(t, item.Awaiting.Concurrency)
+	// Re-emitting keeps the provenance verbatim (passthrough).
+	raw, _ := json.Marshal(item.Awaiting.Concurrency.Groups[1])
+	if want := `{"group":"local-implement:h1","scope":"host","limit":2,"position":1,"source":"fishhawkd_default","ignored_declaration":{"reason":"stale","limit":3}}`; string(raw) != want {
+		t.Errorf("re-emitted group = %s, want %s", raw, want)
+	}
+}
+
+// assertMirrorGroups checks c decoded TestStageMirrors_DecodeConcurrency's
+// grouped body: three groups with their recorded provenance.
+func assertMirrorGroups(t *testing.T, c *StageConcurrency) {
+	t.Helper()
+	if c == nil || len(c.Groups) != 3 {
+		t.Fatalf("concurrency = %+v, want three groups", c)
+	}
+	capG, impl, spec := c.Groups[0], c.Groups[1], c.Groups[2]
+	if capG.Group != "host:h1:capacity" || capG.Scope != "host" || capG.Limit != 3 || capG.Position != 1 ||
+		capG.Source != "fishhawkd_default" || capG.IgnoredDeclaration != nil {
+		t.Errorf("capacity group = %+v, want host:h1:capacity {3, fishhawkd_default}", capG)
+	}
+	if impl.Group != "local-implement:h1" || impl.Limit != 2 || impl.Source != "fishhawkd_default" ||
+		impl.IgnoredDeclaration == nil || impl.IgnoredDeclaration.Reason != "stale" || impl.IgnoredDeclaration.Limit != 3 {
+		t.Errorf("implement group = %+v (ignored %+v), want {2, fishhawkd_default} beside a stale declaration of 3", impl, impl.IgnoredDeclaration)
+	}
+	if spec.Group != "spec:acme/widgets:x" || spec.Scope != "repository" || spec.Position != 0 || spec.Source != "unavailable" || spec.IgnoredDeclaration != nil {
+		t.Errorf("repository group = %+v, want {1, unavailable} with no position", spec)
+	}
 }
 
 // TestConcurrencySlot_ClientCrossBoundary ties the MCP client's concurrency

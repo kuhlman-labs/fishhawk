@@ -117,6 +117,20 @@ var watchTrustedStringPaths = map[string]string{
 	"campaigns[].items[].awaiting.dispatch_hold.until_merged_unsatisfiable[].run_id": "uuid validated at set (resolveUntilMergedTargets)",
 	"campaigns[].items[].awaiting.dispatch_hold.until_merged_unsatisfiable[].state":  "closed enum (untilMergedState*)",
 
+	// The awaiting concurrency block (ADR-154 D3 / #5745) rides the status
+	// read only: campaignItemAwaitingProjected never attaches it. These
+	// entries only classify the type's leaves; absence on the watch read is
+	// proved by TestCampaignItemAwaiting_ConcurrencyBlock's "watch projection
+	// never attaches the block" counterfactual (block nil, no slot read).
+	"campaigns[].items[].awaiting.concurrency.status":                              "never set on the watch read: campaignItemAwaitingProjected passes withConcurrency false",
+	"campaigns[].items[].awaiting.concurrency.group":                               "never set on the watch read: campaignItemAwaitingProjected passes withConcurrency false",
+	"campaigns[].items[].awaiting.concurrency.host":                                "never set on the watch read: campaignItemAwaitingProjected passes withConcurrency false",
+	"campaigns[].items[].awaiting.concurrency.admission_nonce":                     "never set on the watch read: campaignItemAwaitingProjected passes withConcurrency false",
+	"campaigns[].items[].awaiting.concurrency.groups[].group":                      "never set on the watch read: campaignItemAwaitingProjected passes withConcurrency false",
+	"campaigns[].items[].awaiting.concurrency.groups[].scope":                      "never set on the watch read: campaignItemAwaitingProjected passes withConcurrency false",
+	"campaigns[].items[].awaiting.concurrency.groups[].source":                     "never set on the watch read: campaignItemAwaitingProjected passes withConcurrency false",
+	"campaigns[].items[].awaiting.concurrency.groups[].ignored_declaration.reason": "never set on the watch read: campaignItemAwaitingProjected passes withConcurrency false",
+
 	// Concurrency groups.
 	"concurrency_groups[].group": "group key from the spec or a validated host label",
 	"concurrency_groups[].scope": "closed enum",

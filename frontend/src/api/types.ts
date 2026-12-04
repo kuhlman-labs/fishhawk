@@ -352,8 +352,9 @@ export interface CampaignItemAwaitingHostDispatcher {
  * Mirrors docs/api/v0.openapi.yaml's `CampaignItemAwaiting` schema and the
  * json tags on campaignItemAwaitingPayload in
  * backend/internal/server/campaign_item_awaiting.go. `reason` is typed as a
- * string so a reason added server-side still renders. `decision` and
- * `dispatch_hold` are typed loosely: this page renders neither.
+ * string so a reason added server-side still renders. `decision`,
+ * `dispatch_hold` and `concurrency` (the stage's `StageConcurrency` slot
+ * block, ADR-154 D3 / #5745) are typed loosely: this page renders none.
  */
 export interface CampaignItemAwaiting {
   kind: CampaignItemAwaitingKind;
@@ -369,6 +370,7 @@ export interface CampaignItemAwaiting {
   decision_unavailable?: boolean;
   dispatch_hold?: Record<string, unknown>;
   host_dispatcher?: CampaignItemAwaitingHostDispatcher;
+  concurrency?: Record<string, unknown>;
 }
 
 /**
