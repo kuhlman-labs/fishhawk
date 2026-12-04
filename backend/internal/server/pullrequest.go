@@ -20,6 +20,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/orchestrator"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/planreview"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/prompt"
@@ -3205,6 +3206,13 @@ type pullRequestMergeCandidateResponse struct {
 	FixupRefusal string    `json:"fixup_refusal,omitempty"`
 }
 
+// trainVerdictPumpLaunch launches the base's queue pump (which runs the train
+// cycle) after a train verdict's stage restore (#5648 S3). A variable only so
+// a test can observe the implement stage's state at the launch.
+var trainVerdictPumpLaunch = func(s *Server, ctx context.Context, base mergequeue.Base) {
+	s.pumpMergeCandidateQueueDetached(ctx, base)
+}
+
 // mergeCandidateRunnerSubject is the actor subject recorded for a
 // signature-authenticated (runner) merge-candidate report, which carries no
 // token subject.
@@ -3232,9 +3240,12 @@ const mergeCandidateRunnerSubject = "runner"
 // missing or differ from the live trigger's as not_executed; the row stamps
 // runner_train_capability present when the request advertised
 // capabilityMergeCandidateTrainVerify (any pass, depth 1 included; a
-// SELF-ASSERTED observation); and after step 3 a train verdict returns: no
-// audit-check republish and no D6 fix-up route. Acting on a train result is
-// ADR-150 D6's, owned by #5648.
+// SELF-ASSERTED observation); the queue verdict hook is skipped for a train
+// trigger (#5648); and after step 3 a train verdict launches the base's train
+// pump (pumpMergeCandidateQueueDetached) and returns: no audit-check
+// republish and no fix-up route here. ADR-150 D6 acts on the train result in
+// the pump, which ejects, binds the candidate and routes the fix-up
+// (routeTrainCandidateFailure).
 func (s *Server) succeedMergeCandidateVerifiedStage(w http.ResponseWriter, r *http.Request, runID uuid.UUID,
 	stage *run.Stage, pr *pullRequestBody, actorKind audit.ActorKind, actorSubject *string) {
 	ctx := r.Context()
@@ -3316,17 +3327,20 @@ func (s *Server) succeedMergeCandidateVerifiedStage(w http.ResponseWriter, r *ht
 		s.settleMergeCandidateVerifyStage(ctx, runID, stage, rec.Trigger)
 	}
 
-	// TRAIN VERDICT NOT ACTED ON (ADR-150 D3/D6, #5647). A train verdict is
-	// recorded and the stage restored, but it publishes no audit check (the
-	// head is the candidate commit C(k), not the run head) and routes no D6
-	// fix-up (a train red is held until #5648 acts on it). A deferred
-	// queue-ejection row, should the verdict hook have ejected an entry, is
-	// still written so the D4 record is never lost.
+	// TRAIN VERDICT (ADR-150 D3/D6, #5648). A train verdict is recorded (the
+	// queue verdict hook is skipped for it) and the stage restored above. It
+	// publishes no audit check (the head is the candidate commit C(k), not the
+	// run head) and routes no fix-up here: the train pump reads the verdict by
+	// candidate_id and D6 acts on it there. ORDERING IS LOAD-BEARING (S3): the
+	// pump is launched only AFTER settleMergeCandidateVerifyStage returned the
+	// implement stage to its gate, because FixupStage refuses a running stage.
 	if rec.Trigger.isTrain() {
-		if rec.Ejected != nil {
-			routed := false
-			s.writeMergeQueueEjected(ctx, *rec.Ejected, mergeQueueEjection{FixupRouted: &routed,
-				Refusal: "a merge-train candidate verdict routes no fix-up (ADR-150 D6, #5648)"})
+		if runRow, gerr := s.cfg.RunRepo.GetRun(ctx, runID); gerr == nil {
+			trainVerdictPumpLaunch(s, ctx, mergequeue.Base{AccountID: runRow.AccountID, Repo: runRow.Repo, BaseRef: rec.Trigger.BaseRef})
+		} else {
+			s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
+				"merge train: the run could not be read, so the train pump was not launched; the periodic pump acts on the verdict",
+				slog.String("run_id", runID.String()), slog.String("error", gerr.Error()))
 		}
 		s.writeJSON(w, r, http.StatusOK, resp)
 		return

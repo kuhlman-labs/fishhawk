@@ -17,6 +17,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/planreview"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
 )
 
 // ADR-090 (E83.33 / #4018): Fishhawk verifies the MERGE CANDIDATE, not the
@@ -90,6 +91,10 @@ const (
 // pass refused to a runner lacking the train capability, and the refusal of a
 // re-start of that candidate (ADR-150 D3: the candidate is never re-triggered).
 const mergeCandidateReasonCapabilityAbsent = "capability_absent"
+
+// mergeCandidateReasonSupersededByHeadOfLine leads the not_executed reason of
+// an undispatched train pass a depth-1 start superseded (ADR-150 D3, #5648 R5).
+const mergeCandidateReasonSupersededByHeadOfLine = "superseded_by_head_of_line"
 
 // Recorded pass results (D3). not_executed means the pass did not reach a
 // verdict (head moved, infrastructure, a crashed runner); the head may be
@@ -452,6 +457,11 @@ func (s *Server) startMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 	return s.beginMergeCandidateVerifyPass(ctx, runID, p, actor)
 }
 
+// trainStartAfterLiveRead is a TEST-ONLY seam (#5648 S2): when set, a train
+// start calls it right after its live-trigger read, so a test can interleave
+// two concurrent starts inside the authorization interval. Nil in production.
+var trainStartAfterLiveRead func()
+
 // beginMergeCandidateVerifyPass is the direct start: the trigger append and
 // the implement-stage re-open (or, for a pending pass, the trigger
 // REPLACEMENT). The queue's admission calls it for the admitted head.
@@ -491,20 +501,57 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 		return nil, &mergeCandidateVerifyRefusal{Reason: "the run has no implement stage to re-open, so no merge-candidate verify pass can be started"}
 	}
 
+	// TRAIN START FENCE (ADR-150 D3, #5648 S2). A train start takes the
+	// implement stage's admission fence FIRST and holds it across the whole
+	// authorization interval — the live-trigger read, the verdict read, the
+	// append (which runs inside StartCandidatePass's base-locked transaction)
+	// and the FixupStage re-open, plus any reopen_failed settle — by
+	// re-entering begin on the marked context, exactly as the pending-
+	// replacement arm does. Without it two concurrent starts for one candidate
+	// both read no live trigger, both append, and the loser's re-open refusal
+	// settles the winner's trigger reopen_failed. A busy fence is a Transient
+	// refusal with nothing written; the next pump retries. With no
+	// Orchestrator there is no fence (holdStageAdmission takes nothing) and
+	// the train pump starts no pass.
+	if p.isTrain() && s.cfg.Orchestrator != nil && !stageAdmissionHeldBy(ctx, impl.ID) {
+		fctx, unlock, acquired := s.tryHoldStageAdmission(ctx, impl.ID, stageAdmissionTryWait)
+		if !acquired {
+			return nil, &mergeCandidateVerifyRefusal{Transient: true, Reason: fmt.Sprintf(
+				"the implement stage %s's admission fence is busy (a host dispatch, a stale-pass settle or another start holds it), so train candidate %s was not started at %s; nothing was written; the next queue pump retries",
+				impl.ID, p.CandidateID, p.HeadSHA)}
+		}
+		defer unlock()
+		return s.beginMergeCandidateVerifyPass(fctx, runID, p, actor)
+	}
+
 	// PER-HEAD IDEMPOTENCE. A live pass for this head is returned as-is; a
 	// recorded passed/failed verdict starts nothing; not_executed (or nothing)
 	// falls through to a fresh trigger. The live match is also CANDIDATE-aware
 	// (ADR-150 D3, #5647): a live train pass answers in_flight only to a start
 	// naming the same candidate_id (a depth-1 pass and a depth-1 start both
-	// name none).
+	// name none) and the same diff base (#5648: the ADR-150 D3 three-part key
+	// (C(k), candidate_id, diff_base_sha)).
 	live, err := s.liveMergeCandidateTrigger(ctx, runID, impl.ID)
 	if err != nil {
 		return nil, &mergeCandidateVerifyRefusal{Reason: "the merge-candidate verify chain could not be read (" + err.Error() + "); refusing to authorize a pass on an uncertain state"}
 	}
-	if live != nil && live.payload.ExpectedHeadSHA == p.HeadSHA && live.payload.CandidateID == p.CandidateID {
+	if p.isTrain() && trainStartAfterLiveRead != nil {
+		trainStartAfterLiveRead()
+	}
+	if live != nil && live.payload.ExpectedHeadSHA == p.HeadSHA && live.payload.CandidateID == p.CandidateID &&
+		live.payload.DiffBaseSHA == p.DiffBaseSHA {
 		return &mergeCandidateVerifyStart{State: mergeCandidateStateInFlight, StageID: impl.ID}, nil
 	}
-	verdict, err := s.newestMergeCandidateVerdict(ctx, runID, p.HeadSHA)
+	// A depth-1 start reads the newest DEPTH-1 verdict for the head (train
+	// rows are fenced out); a train start reads only rows on its own
+	// three-part key, so a verdict for another candidate or diff base is
+	// never reused (#5648).
+	var verdict *mergeCandidateVerifiedPayload
+	if p.isTrain() {
+		verdict, err = s.newestTrainCandidateVerdict(ctx, runID, p.HeadSHA, p.CandidateID, p.DiffBaseSHA)
+	} else {
+		verdict, err = s.newestMergeCandidateVerdict(ctx, runID, p.HeadSHA)
+	}
 	if err != nil {
 		return nil, &mergeCandidateVerifyRefusal{Reason: "the merge-candidate verify chain could not be read (" + err.Error() + "); refusing to authorize a pass on an uncertain state"}
 	}
@@ -521,6 +568,51 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 		return nil, &mergeCandidateVerifyRefusal{CapabilityAbsent: true, Reason: fmt.Sprintf(
 			"%s: train candidate %s at %s was already settled not_executed because the runner did not advertise the merge-candidate-train-verify capability; the candidate is not re-triggered and ADR-150 D1 clamps the base to depth 1 (rebuild bin/fishhawk-runner or bump the runner action pin); nothing was written",
 			mergeCandidateReasonCapabilityAbsent, p.CandidateID, p.HeadSHA)}
+	}
+
+	// LIVE TRAIN TRIGGER, DEPTH-1 START (ADR-150 D3, #5648 R5). The run's
+	// implement stage carries a speculative train pass while a depth-1 start
+	// (admission, resume, merge-on-pass re-verify) needs the stage. Its
+	// caller ran the admission's advance and head re-anchor BEFORE calling
+	// begin, so this arm only decides the stage. Under the implement stage's
+	// admission fence: an UNDISPATCHED train pass is settled not_executed
+	// superseded_by_head_of_line and the stage restored to its gate, then
+	// begin is re-entered so the depth-1 trigger is appended; a dispatched or
+	// running train pass, a busy fence or an unfinished settle is a Transient
+	// refusal, so the admission un-admits to held at its place. It never
+	// answers pass_not_startable. With no Orchestrator there is no fence and
+	// no train pass is ever started, so the arm is skipped.
+	if live != nil && live.payload.isTrain() && !p.isTrain() && s.cfg.Orchestrator != nil {
+		switch impl.State {
+		case run.StageStatePending, run.StageStateAwaitingHostDispatch:
+			if !stageAdmissionHeldBy(ctx, impl.ID) {
+				fctx, unlock, acquired := s.tryHoldStageAdmission(ctx, impl.ID, stageAdmissionTryWait)
+				if !acquired {
+					return nil, &mergeCandidateVerifyRefusal{Transient: true, Reason: fmt.Sprintf(
+						"the implement stage %s's admission fence is busy, so its undispatched train candidate pass %s was not superseded and no depth-1 pass was started for %s; nothing was written",
+						impl.ID, live.payload.CandidateID, p.HeadSHA)}
+				}
+				defer unlock()
+				return s.beginMergeCandidateVerifyPass(fctx, runID, p, actor)
+			}
+			reason := fmt.Sprintf("%s: a depth-1 merge-candidate pass (cause %s) for head %s needs the implement stage, so the undispatched train candidate pass %s was superseded; no verify ran",
+				mergeCandidateReasonSupersededByHeadOfLine, p.Cause, p.HeadSHA, live.payload.CandidateID)
+			step, serr := s.settleTrainTriggerSuperseded(ctx, runID, impl, live, reason)
+			if serr != nil || step != mergeCandidateSettled {
+				detail := mergeCandidateSettleStepName(step)
+				if serr != nil {
+					detail += ": " + serr.Error()
+				}
+				return nil, &mergeCandidateVerifyRefusal{Transient: true, Reason: fmt.Sprintf(
+					"superseding the undispatched train candidate pass %s did not finish (%s), so no depth-1 pass was started for %s",
+					live.payload.CandidateID, detail, p.HeadSHA)}
+			}
+			return s.beginMergeCandidateVerifyPass(ctx, runID, p, actor)
+		case run.StageStateDispatched, run.StageStateRunning:
+			return nil, &mergeCandidateVerifyRefusal{Transient: true, Reason: fmt.Sprintf(
+				"the implement stage %s is %s with train candidate pass %s, so no depth-1 pass was started for %s; nothing was written; the entry waits at its place until that pass reports",
+				impl.ID, impl.State, live.payload.CandidateID, p.HeadSHA)}
+		}
 	}
 
 	// PENDING REPLACEMENT (ADR-092 D2). A live pass for an OLDER head whose
@@ -909,9 +1001,100 @@ func (s *Server) recordMergeCandidateVerifiedEvidenceAt(ctx context.Context, run
 		}
 		return &mergeCandidateVerifiedRecord{Trigger: trigger, Result: result, TrainCapability: ev.TrainCapability}, nil
 	}
+	// ADR-150 D1 (#5648 R2): a capability observation is stored only when it
+	// can change the base's depth answer.
+	s.recordTrainCapabilityOutcome(ctx, runID, trigger, result, reason, ev.TrainCapability)
+	// TRAIN VERDICT (ADR-150 D3/D6, #5648): the queue verdict hook keys on the
+	// live entry's anchored head, so a train verdict — whose head is the
+	// candidate commit C(k) — never reaches it. The train pump reads the
+	// verdict by candidate_id and D6 acts on it there; the report handler
+	// launches that pump after it restores the stage (S3).
+	if trigger.isTrain() {
+		return &mergeCandidateVerifiedRecord{Trigger: trigger, Result: result, TrainCapability: ev.TrainCapability}, nil
+	}
 	ejected := s.mergeCandidateQueueOnVerdict(ctx, runID, trigger.ExpectedHeadSHA, result)
 	return &mergeCandidateVerifiedRecord{Trigger: trigger, Result: result, Ejected: ejected,
 		TrainCapability: ev.TrainCapability}, nil
+}
+
+// trainCapabilityOutcomeFor maps a recorded row to the ADR-150 D1 capability
+// outcome it evidences, or "" for none: present on an EXECUTED pass (passed
+// or failed) whose report advertised the train capability; absent on a train
+// pass refused to a runner lacking it (the row's runner_train_capability is
+// absent, or a train not_executed reason is capability_absent or
+// runner_capability_missing).
+func trainCapabilityOutcomeFor(trigger mergeCandidateVerifyTrigger, result, reason, capability string) mergequeue.TrainCapability {
+	switch {
+	case capability == mergeCandidateTrainCapabilityPresent &&
+		(result == mergeCandidateResultPassed || result == mergeCandidateResultFailed):
+		return mergequeue.CapabilityPresent
+	case capability == mergeCandidateTrainCapabilityAbsent:
+		return mergequeue.CapabilityAbsent
+	case trigger.isTrain() && result == mergeCandidateResultNotExecuted &&
+		(strings.HasPrefix(reason, mergeCandidateReasonCapabilityAbsent) ||
+			strings.HasPrefix(reason, mergeCandidateReasonRunnerCapabilityMissing)):
+		return mergequeue.CapabilityAbsent
+	}
+	return ""
+}
+
+// recordTrainCapabilityOutcome stores a recorded row's capability outcome
+// (trainCapabilityOutcomeFor) through TrainStore.RecordCapabilityOutcome
+// (#5648 R2), GUARDED so a depth-1 repository's capability-advertising pass
+// never creates a merge_queue_trains row: the record is written only when it
+// can change D1's answer — the run's spec declares merge_queue.depth above
+// 1, the base already has a train row, or the repository has a stored absent
+// outcome a present one would clear. Otherwise nothing further is read and
+// nothing is written. Best effort: every error is logged and swallowed.
+func (s *Server) recordTrainCapabilityOutcome(ctx context.Context, runID uuid.UUID,
+	trigger mergeCandidateVerifyTrigger, result, reason, capability string) {
+	outcome := trainCapabilityOutcomeFor(trigger, result, reason, capability)
+	if outcome == "" || s.cfg.RunRepo == nil {
+		return
+	}
+	ts, ok := s.cfg.MergeQueue.(mergequeue.TrainStore)
+	if !ok {
+		return
+	}
+	warn := func(msg string, err error) {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "merge train: "+msg+"; the capability outcome was not recorded",
+			slog.String("run_id", runID.String()), slog.String("outcome", string(outcome)),
+			slog.String("error", err.Error()))
+	}
+	runRow, err := s.cfg.RunRepo.GetRun(ctx, runID)
+	if err != nil {
+		warn("reading the run failed", err)
+		return
+	}
+	base := mergequeue.Base{AccountID: runRow.AccountID, Repo: runRow.Repo, BaseRef: trigger.BaseRef}
+	matters, err := trainCapabilityRecordMatters(ctx, ts, runRow, base)
+	if err != nil {
+		warn("reading the train state failed", err)
+		return
+	}
+	if !matters {
+		return
+	}
+	if _, err := ts.RecordCapabilityOutcome(ctx, base, outcome); err != nil {
+		warn("recording the capability outcome failed", err)
+	}
+}
+
+// trainCapabilityRecordMatters is recordTrainCapabilityOutcome's guard (R2).
+func trainCapabilityRecordMatters(ctx context.Context, ts mergequeue.TrainStore, runRow *run.Run, base mergequeue.Base) (bool, error) {
+	if len(runRow.WorkflowSpec) > 0 {
+		if parsed, err := spec.ParseBytes(runRow.WorkflowSpec); err == nil && parsed.DeclaredMergeQueueDepth() > 1 {
+			return true, nil
+		}
+	}
+	if _, found, err := ts.Train(ctx, base); err != nil || found {
+		return found, err
+	}
+	reading, found, err := ts.CapabilityOutcome(ctx, base.AccountID, base.Repo)
+	if err != nil {
+		return false, err
+	}
+	return found && reading.Outcome == mergequeue.CapabilityAbsent, nil
 }
 
 // Gate-shape values a merge_candidate_verified row records (#5498).
@@ -1667,7 +1850,9 @@ func (s *Server) newestMergeCandidateVerdict(ctx context.Context, runID uuid.UUI
 	var newestSeq int64
 	for _, e := range entries {
 		var p mergeCandidateVerifiedPayload
-		if json.Unmarshal(e.Payload, &p) != nil || p.HeadSHA != headSHA {
+		// ADR-150 D3 (#5648): a train row (candidate_id set) is a verdict
+		// about a speculative candidate commit, never a depth-1 answer.
+		if json.Unmarshal(e.Payload, &p) != nil || p.HeadSHA != headSHA || p.CandidateID != "" {
 			continue
 		}
 		p.Source, p.Sequence = mergeCandidateSourceRecorded, e.Sequence
@@ -1698,6 +1883,29 @@ func (s *Server) newestMergeCandidateVerdict(ctx context.Context, runID uuid.UUI
 			Sequence: e.Sequence,
 		}
 		newestSeq = e.Sequence
+	}
+	return newest, nil
+}
+
+// newestTrainCandidateVerdict is the newest recorded TRAIN verdict on the
+// ADR-150 D3 three-part key: head C(k), candidate_id and diff_base_sha
+// (C(k-1)) all equal (#5648). A train start reuses only such a row; a depth-1
+// row, another candidate's row and a row measured against another diff base
+// are never read. Transfers never apply. A read error is returned.
+func (s *Server) newestTrainCandidateVerdict(ctx context.Context, runID uuid.UUID, headSHA, candidateID, diffBaseSHA string) (*mergeCandidateVerifiedPayload, error) {
+	entries, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, CategoryMergeCandidateVerified)
+	if err != nil {
+		return nil, err
+	}
+	var newest *mergeCandidateVerifiedPayload
+	for _, e := range entries {
+		var p mergeCandidateVerifiedPayload
+		if json.Unmarshal(e.Payload, &p) != nil || p.HeadSHA != headSHA || p.CandidateID == "" ||
+			p.CandidateID != candidateID || p.DiffBaseSHA != diffBaseSHA {
+			continue
+		}
+		p.Source, p.Sequence = mergeCandidateSourceRecorded, e.Sequence
+		newest = &p
 	}
 	return newest, nil
 }
@@ -1741,6 +1949,52 @@ func (s *Server) routeMergeCandidateFailure(ctx context.Context, runRow *run.Run
 	if runRow == nil || trigger == nil || !trigger.populated() {
 		return false, "no complete merge-candidate verify trigger accompanies the failed result, so no fix-up was routed. " + mergeCandidateFixupRoute
 	}
+	return s.routeMergeCandidateFailureNote(ctx, runRow, stageID, mergeCandidateConcernNote(trigger))
+}
+
+// trainAheadEntry is one train entry ahead of the failed candidate. It is
+// carried for the COUNT only: trainCandidateConcernNote never renders any of
+// its fields (#5648 K3, ADR-106 — another run's identity never reaches this
+// run's fix-up).
+type trainAheadEntry struct {
+	RunID    uuid.UUID
+	PRNumber int
+	HeadSHA  string
+}
+
+// trainRedContext is the trusted context of a failed train candidate pass
+// (ADR-150 D6, #5648 R4): the run's own head H(k), the candidate's 1-based
+// position, and the entries ahead of it.
+type trainRedContext struct {
+	HeadSHA  string
+	Position int
+	Ahead    []trainAheadEntry
+}
+
+// routeTrainCandidateFailure applies ADR-090 D6 to a failed TRAIN candidate
+// pass the D6 path ejected (ADR-150 D6, #5648 R4). It shares
+// routeMergeCandidateFailure's delegation and budget body, but the routed
+// concern is trainCandidateConcernNote: the failure is on the combined tree,
+// which the agent's own verify gate on the run branch may not reproduce. A
+// refusal names the train candidate id and keeps the fishhawk_fixup_stage
+// remedy. The D6 path writes the run's merge_candidate_queue_settled row
+// carrying the candidate_id BEFORE calling this, so the fix-up's evidence
+// binds to exactly that candidate (resolveMergeCandidateFixupEvidence).
+func (s *Server) routeTrainCandidateFailure(ctx context.Context, runRow *run.Run, stageID uuid.UUID,
+	trigger *mergeCandidateVerifyTrigger, red trainRedContext) (bool, string) {
+	if runRow == nil || trigger == nil || !trigger.populated() || !trigger.isTrain() || red.HeadSHA == "" {
+		return false, "no complete merge-train candidate trigger accompanies the failed result, so no fix-up was routed. " + mergeCandidateFixupRoute
+	}
+	routed, refusal := s.routeMergeCandidateFailureNote(ctx, runRow, stageID, trainCandidateConcernNote(trigger, red))
+	if !routed {
+		refusal = fmt.Sprintf("merge-train candidate %s failed: %s", trigger.CandidateID, refusal)
+	}
+	return routed, refusal
+}
+
+// routeMergeCandidateFailureNote is the shared D6 route body: delegation,
+// budget and the fixupStageAs call, with note as the routed concern.
+func (s *Server) routeMergeCandidateFailureNote(ctx context.Context, runRow *run.Run, stageID uuid.UUID, note string) (bool, string) {
 	res, _, ok := s.evaluateRunDelegation(ctx, runRow, nil)
 	if !ok {
 		return false, "the run's fix-up delegation could not be evaluated, so no fix-up was routed. " + mergeCandidateFixupRoute
@@ -1768,7 +2022,7 @@ func (s *Server) routeMergeCandidateFailure(ctx context.Context, runRow *run.Run
 	selected := []planreview.Concern{{
 		Severity: planreview.SeverityHigh,
 		Category: "merge_candidate",
-		Note:     mergeCandidateConcernNote(trigger),
+		Note:     note,
 	}}
 	id := Identity{Subject: mergeCandidateSystemSubject, Scopes: []string{"write:fixups"}}
 	if _, _, err := s.fixupStageAs(ctx, id, fixupActionParams{
@@ -1885,4 +2139,15 @@ func (s *Server) voidFailedMergeCandidateVerdict(ctx context.Context, runID uuid
 func mergeCandidateConcernNote(t *mergeCandidateVerifyTrigger) string {
 	return fmt.Sprintf("The merge-candidate verify pass FAILED for head %s (cause %s): the declared verify command `%s` is red on the combined tree (ADR-090). Make the declared verify command pass on this head. The pass's output is untrusted and is deliberately not reproduced here; your own verify gate shows it.",
 		t.ExpectedHeadSHA, t.Cause, t.VerifyCommand)
+}
+
+// trainCandidateConcernNote renders a failed train candidate's routed concern
+// from TRUSTED, OWN-RUN fields only (#5648 K3): this run's head H(k), its
+// candidate id, its position, the declared command and a COUNT of the entries
+// ahead. It names no other entry's run id, PR number or head, and not the
+// predecessor candidate C(k-1) (ADR-106). The verify output is deliberately
+// absent: it reaches the fix-up only through the untrusted-output envelope.
+func trainCandidateConcernNote(t *mergeCandidateVerifyTrigger, red trainRedContext) string {
+	return fmt.Sprintf("The merge-train candidate verify pass FAILED for this run's head %s (train candidate %s at position %d, with %d entries ahead of it): the declared verify command `%s` is red on the COMBINED tree that merges this head onto the base plus the entries ahead (ADR-150 D6), not on this head alone. Your own verify gate on the run branch may NOT reproduce it; look for an interaction between this change and the current base. Make the declared verify command pass on the combined tree. The pass's output is untrusted and is deliberately not reproduced here.",
+		red.HeadSHA, t.CandidateID, red.Position, len(red.Ahead), t.VerifyCommand)
 }

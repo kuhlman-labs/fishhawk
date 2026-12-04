@@ -31,6 +31,16 @@ import (
 // The routed concern stays trusted-only (ADR-090 D6); this evidence reaches the
 // agent through its own enveloped prompt section instead (the D6 amendment the
 // Captain ruled on 2026-10-11).
+//
+// TRAIN ROWS (ADR-150 D6, #5648 R4/S10). A merge_candidate_verified row
+// carrying a candidate_id is evidence ONLY when that id equals the
+// candidate_id on the run's newest merge_candidate_queue_settled row carrying
+// one inside the same (previous fix-up, live fix-up) window — the binding the
+// train D6 path writes before it routes. Every other train row (another
+// candidate of the run, a discarded held red, a stale one) is SKIPPED, so it
+// can neither feed nor suppress depth-1 evidence; with no binding in the
+// window (the best-effort settled append failed) no train evidence renders
+// (fail closed).
 func (s *Server) resolveMergeCandidateFixupEvidence(ctx context.Context, runID, stageID uuid.UUID) *prompt.MergeCandidateFailure {
 	if s.cfg.AuditRepo == nil {
 		return nil
@@ -59,6 +69,7 @@ func (s *Server) resolveMergeCandidateFixupEvidence(ctx context.Context, runID, 
 		warn("verdict read failed", err)
 		return nil
 	}
+	bound, boundRead := "", false
 	for i := len(verdicts) - 1; i >= 0; i-- {
 		v := verdicts[i]
 		if v.Sequence >= live {
@@ -71,6 +82,18 @@ func (s *Server) resolveMergeCandidateFixupEvidence(ctx context.Context, runID, 
 		if err := json.Unmarshal(v.Payload, &p); err != nil {
 			warn("verdict decode failed", err)
 			return nil
+		}
+		if p.CandidateID != "" {
+			if !boundRead {
+				if bound, err = s.trainFixupCandidateBinding(ctx, runID, previous, live); err != nil {
+					warn("train binding read failed", err)
+					return nil
+				}
+				boundRead = true
+			}
+			if bound == "" || p.CandidateID != bound {
+				continue
+			}
 		}
 		if p.Result != mergeCandidateResultFailed {
 			return nil
@@ -94,4 +117,36 @@ func (s *Server) resolveMergeCandidateFixupEvidence(ctx context.Context, runID, 
 		return mf
 	}
 	return nil
+}
+
+// mergeCandidateQueueSettledCandidateIDKey is the merge_candidate_queue_settled
+// payload key naming the train candidate a D6 train ejection acted on
+// (ADR-150 D6, #5648 R4/S10). The train D6 path writes it before it routes
+// the fix-up; resolveMergeCandidateFixupEvidence binds train evidence to it.
+// The category is INTERNAL and not a watch-feed category.
+const mergeCandidateQueueSettledCandidateIDKey = "candidate_id"
+
+// trainFixupCandidateBinding returns the candidate_id on the run's NEWEST
+// merge_candidate_queue_settled row carrying one with previous < sequence <
+// live, or "" when none does. A read error is returned; an undecodable row
+// binds nothing.
+func (s *Server) trainFixupCandidateBinding(ctx context.Context, runID uuid.UUID, previous, live int64) (string, error) {
+	rows, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, CategoryMergeCandidateQueueSettled)
+	if err != nil {
+		return "", err
+	}
+	for i := len(rows) - 1; i >= 0; i-- {
+		r := rows[i]
+		if r.Sequence >= live || r.Sequence <= previous {
+			continue
+		}
+		var fields map[string]any
+		if json.Unmarshal(r.Payload, &fields) != nil {
+			continue
+		}
+		if id, ok := fields[mergeCandidateQueueSettledCandidateIDKey].(string); ok && id != "" {
+			return id, nil
+		}
+	}
+	return "", nil
 }

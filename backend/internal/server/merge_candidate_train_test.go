@@ -346,14 +346,47 @@ func TestStartMergeCandidateVerifyPass_TrainInFlightIsCandidateAware(t *testing.
 			t.Errorf("trigger rows = %d, want %d", n, before)
 		}
 	})
+	// #5648 R5: the train pass never satisfies the depth-1 in_flight
+	// idempotence match; the depth-1 start supersedes the UNDISPATCHED train
+	// pass and appends its own fresh trigger.
 	t.Run("depth-1 start against a live train pass at the head is not in_flight", func(t *testing.T) {
 		f := newMCVFixture(t, mcvUndelegatedSpecYAML)
 		id := f.impl.ID
 		f.appendRow(&id, CategoryStageMergeCandidateVerifyTriggered, trainTrigger(mcvHead, mcvCandidateID))
 		f.impl.State = run.StageStatePending
-		start, _ := f.start(t, mcvHead, mergeCandidateCauseBaseAdvance, mcvOperator())
-		if start != nil && start.State == mergeCandidateStateInFlight {
-			t.Fatalf("start = %+v: a train pass answered a depth-1 start as in_flight", start)
+		train, err := f.s.liveMergeCandidateTrigger(context.Background(), f.runID, f.impl.ID)
+		if err != nil || train == nil || train.payload.CandidateID != mcvCandidateID {
+			t.Fatalf("seeded train trigger = %+v err = %v", train, err)
+		}
+		start, refusal := f.start(t, mcvHead, mergeCandidateCauseBaseAdvance, mcvOperator())
+		if refusal != nil || start == nil || start.State != mergeCandidateStateInFlight || !start.Triggered {
+			t.Fatalf("start=%+v refusal=%+v, want a fresh depth-1 trigger (Triggered), never the train pass's untriggered in_flight", start, refusal)
+		}
+		if start.SupersededFixupSequence != 0 {
+			t.Errorf("start carries sequence %d, want none (the depth-1 answer names no train trigger)", start.SupersededFixupSequence)
+		}
+		triggers := mcvTriggerRows(f.au)
+		if len(triggers) != 2 {
+			t.Fatalf("trigger rows = %d, want 2 (the train trigger and a NEW depth-1 trigger)", len(triggers))
+		}
+		if d1 := decodeTrigger(t, triggers[1].Payload); d1.CandidateID != "" || d1.DiffBaseSHA != "" || d1.Cause != mergeCandidateCauseBaseAdvance {
+			t.Errorf("new trigger = %+v, want a depth-1 trigger with no candidate_id", d1)
+		}
+		live, err := f.s.liveMergeCandidateTrigger(context.Background(), f.runID, f.impl.ID)
+		if err != nil || live == nil || live.sequence == train.sequence || live.payload.CandidateID != "" {
+			t.Errorf("live trigger = %+v err = %v, want the depth-1 trigger, distinct from the train trigger (sequence %d)", live, err, train.sequence)
+		}
+		rows := mcvVerifiedRows(f.au)
+		if len(rows) != 1 {
+			t.Fatalf("verified rows = %d, want 1 (the train trigger's settle)", len(rows))
+		}
+		var p mergeCandidateVerifiedPayload
+		if err := json.Unmarshal(rows[0].Payload, &p); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if p.Result != mergeCandidateResultNotExecuted || p.CandidateID != mcvCandidateID || p.TriggerSequence != train.sequence ||
+			!strings.HasPrefix(p.Reason, mergeCandidateReasonSupersededByHeadOfLine+":") {
+			t.Errorf("settle row = %+v, want the train trigger settled not_executed %s", p, mergeCandidateReasonSupersededByHeadOfLine)
 		}
 	})
 }
