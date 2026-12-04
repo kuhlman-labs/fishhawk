@@ -1,0 +1,14 @@
+id: scenario:issue-5988/validate-stage-environment-rules-apply
+statement: 'With `target.provision` and `stage_environment: true`, `fishhawk validate` accepts a single `localhost:<port>` egress host. It refuses a single non-loopback host, and a `{group: preview-target, scope: host}` concurrency entry, at the stage''s `target/stage_environment`.'
+verify_hint: Run the `fishhawk validate` CLI on three documents. Observe exit 0 for the first, and for the other two a non-zero exit naming `/target/stage_environment`.
+steps: 'Built the CLI from the sanctioned checkout. Wrote se_ok.yaml (target {provision: {argv: [a]}, stage_environment: true}, hosts [localhost:8090]), se_nonloop.yaml (the same with [staging.example.com:443]) and se_conc.yaml (se_ok plus concurrency groups [{group: preview-target, scope: host}]). Ran fishhawk validate on each, and the backend fishhawk_validate via POST /mcp.'
+assertions:
+    expected: exit 0 for the first; non-zero naming /target/stage_environment for the other two
+    observed_at_record: 'se_ok exits 0. se_nonloop exits 1 at /workflows/wf/stages/1/target/stage_environment ("requires exactly one egress target host localhost:<port> or 127.0.0.1:<port> ... got [staging.example.com:443]"). se_conc exits 1 at /target/stage_environment ("cannot be combined with the concurrency group {group: preview-target, scope: host}"). The backend agrees on all three.'
+    repro_handle: fishhawk validate se_ok.yaml se_nonloop.yaml se_conc.yaml
+origin:
+    issue: 5988
+    pr: 6039
+    run_id: da932f9d-6c40-46b6-b3b3-08d7ed2aad0c
+    head_sha: ec4e45231dfbd1578484119517f5cb56dc7e2eb1
+    recorded_at: 2026-12-04T00:21:14Z
