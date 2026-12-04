@@ -204,6 +204,12 @@ type trainCandidateRows struct {
 
 // trainRowsFor reads run's verdict and trigger rows for candidate id.
 func (s *Server) trainRowsFor(ctx context.Context, runID, id uuid.UUID) (trainCandidateRows, error) {
+	return s.trainRowsForCandidate(ctx, runID, id.String())
+}
+
+// trainRowsForCandidate is trainRowsFor keyed by the candidate_id string the
+// rows carry (begin's fenced K1 re-read holds only that string).
+func (s *Server) trainRowsForCandidate(ctx context.Context, runID uuid.UUID, cid string) (trainCandidateRows, error) {
 	out := trainCandidateRows{triggers: map[int64]mergeCandidateVerifyTrigger{}}
 	vs, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, CategoryMergeCandidateVerified)
 	if err != nil {
@@ -211,7 +217,7 @@ func (s *Server) trainRowsFor(ctx context.Context, runID, id uuid.UUID) (trainCa
 	}
 	for _, e := range vs {
 		var p mergeCandidateVerifiedPayload
-		if json.Unmarshal(e.Payload, &p) != nil || p.CandidateID != id.String() {
+		if json.Unmarshal(e.Payload, &p) != nil || p.CandidateID != cid {
 			continue
 		}
 		p.Sequence = e.Sequence
@@ -227,7 +233,7 @@ func (s *Server) trainRowsFor(ctx context.Context, runID, id uuid.UUID) (trainCa
 	}
 	for _, e := range ts {
 		var t mergeCandidateVerifyTrigger
-		if json.Unmarshal(e.Payload, &t) != nil || t.CandidateID != id.String() {
+		if json.Unmarshal(e.Payload, &t) != nil || t.CandidateID != cid {
 			continue
 		}
 		out.triggers[e.Sequence] = t
@@ -240,7 +246,7 @@ func (s *Server) trainRowsFor(ctx context.Context, runID, id uuid.UUID) (trainCa
 		}
 		for _, e := range held {
 			var m map[string]any
-			if json.Unmarshal(e.Payload, &m) == nil && m["candidate_id"] == id.String() && m[trainPassParkedKey] != nil &&
+			if json.Unmarshal(e.Payload, &m) == nil && m["candidate_id"] == cid && m[trainPassParkedKey] != nil &&
 				e.Sequence > out.retryNE[n-1].Sequence {
 				out.parkedLogged = true
 			}
@@ -260,13 +266,19 @@ func (r trainCandidateRows) newest() *mergeCandidateVerifiedPayload {
 	return &r.verdicts[len(r.verdicts)-1]
 }
 
-// parked reports K1's park: two or more retry-class not_executed verdicts and
-// no trigger after the newest verdict, which is itself one of them.
-func (r trainCandidateRows) parked() bool {
+// retryBoundReached reports K1's one-retry bound spent: two or more
+// retry-class not_executed verdicts, the newest verdict itself one of them.
+// beginMergeCandidateVerifyPass re-reads it under the stage admission fence,
+// so two pumps racing one candidate cannot start a third pass.
+func (r trainCandidateRows) retryBoundReached() bool {
 	n := r.newest()
-	return len(r.retryNE) >= 2 && !r.inFlight() && n != nil && n.Result == mergeCandidateResultNotExecuted &&
+	return len(r.retryNE) >= 2 && n != nil && n.Result == mergeCandidateResultNotExecuted &&
 		trainNotExecutedClassOf(n.Reason) == trainNERetry
 }
+
+// parked reports K1's park: the retry bound is reached and no trigger
+// follows the newest verdict.
+func (r trainCandidateRows) parked() bool { return r.retryBoundReached() && !r.inFlight() }
 
 // trainPullVerdicts records each verifying candidate's reported verdict,
 // applies the not_executed classes and then D6 to the first failed
@@ -508,7 +520,7 @@ func (s *Server) trainStartPasses(ctx context.Context, cs mergequeue.CandidateSt
 		if err != nil {
 			return
 		}
-		if rows.inFlight() || rows.parked() {
+		if rows.inFlight() || rows.parked() { // a cheap early exit; begin's fenced re-read is the authority
 			continue // started (a parked pass counts as started; positions behind stay held under D6)
 		}
 		if n := rows.newest(); n != nil && n.Result == mergeCandidateResultNotExecuted {

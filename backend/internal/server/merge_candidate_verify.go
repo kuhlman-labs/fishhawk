@@ -526,7 +526,8 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 
 	// PER-HEAD IDEMPOTENCE. A live pass for this head is returned as-is; a
 	// recorded passed/failed verdict starts nothing; not_executed (or nothing)
-	// falls through to a fresh trigger. The live match is also CANDIDATE-aware
+	// falls through to a fresh trigger (a train start within K1's retry
+	// bound, below). The live match is also CANDIDATE-aware
 	// (ADR-150 D3, #5647): a live train pass answers in_flight only to a start
 	// naming the same candidate_id (a depth-1 pass and a depth-1 start both
 	// name none) and the same diff base (#5648: the ADR-150 D3 three-part key
@@ -561,13 +562,29 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 	// NOT RE-TRIGGERED (ADR-150 D3, #5647). A candidate whose pass was settled
 	// capability_absent (refused to a runner lacking the train capability) is
 	// never re-triggered: ADR-150 D1 clamps the base to depth 1 instead. Every
-	// other not_executed train verdict falls through to a fresh trigger, as
-	// ADR-090 D3 re-triggers a not_executed pass.
+	// other not_executed train verdict falls through to the K1 retry-bound
+	// check below and then a fresh trigger, as ADR-090 D3 re-triggers a
+	// not_executed pass.
 	if p.isTrain() && verdict != nil && verdict.Result == mergeCandidateResultNotExecuted &&
 		verdict.RunnerTrainCapability == mergeCandidateTrainCapabilityAbsent && verdict.CandidateID == p.CandidateID {
 		return nil, &mergeCandidateVerifyRefusal{CapabilityAbsent: true, Reason: fmt.Sprintf(
 			"%s: train candidate %s at %s was already settled not_executed because the runner did not advertise the merge-candidate-train-verify capability; the candidate is not re-triggered and ADR-150 D1 clamps the base to depth 1 (rebuild bin/fishhawk-runner or bump the runner action pin); nothing was written",
 			mergeCandidateReasonCapabilityAbsent, p.CandidateID, p.HeadSHA)}
+	}
+	// K1 RETRY BOUND, FENCED (ADR-150 D3, #5648). The pump's parked() check
+	// reads the chain before it takes the fence, so a concurrent pump can
+	// spend the one retry in between. Re-read the candidate's own chain here,
+	// under the fence, and refuse — writing nothing — once the bound is spent.
+	if p.isTrain() {
+		rows, rerr := s.trainRowsForCandidate(ctx, runID, p.CandidateID)
+		if rerr != nil {
+			return nil, &mergeCandidateVerifyRefusal{Reason: "the merge-candidate verify chain could not be read (" + rerr.Error() + "); refusing to authorize a pass on an uncertain state"}
+		}
+		if rows.retryBoundReached() { // parked() without its in-flight clause: no third pass either way
+			return nil, &mergeCandidateVerifyRefusal{Reason: fmt.Sprintf(
+				"train candidate %s at %s was already not executed twice (last: %s); its pass is parked for an operator re-trigger and is not re-triggered; nothing was written",
+				p.CandidateID, p.HeadSHA, rows.newest().Reason)}
+		}
 	}
 
 	// LIVE TRAIN TRIGGER, DEPTH-1 START (ADR-150 D3, #5648 R5). The run's

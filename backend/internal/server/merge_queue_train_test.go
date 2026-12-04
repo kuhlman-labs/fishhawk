@@ -335,6 +335,60 @@ func TestMergeTrain_NotExecutedTwiceParksNoRebuild(t *testing.T) {
 	}
 }
 
+// TestMergeTrain_ConcurrentPumpsRespectRetryBound (K1, concern aed44841):
+// pump A reads C2's chain with one retry-class not_executed and pauses at
+// the trainPumpBeforeBegin seam; pump B spends the one retry, its pass is
+// settled not_executed again and the stage restored; A then resumes. Begin's
+// fenced re-read refuses A's start: no third trigger, C2 parked, A skipped.
+func TestMergeTrain_ConcurrentPumpsRespectRetryBound(t *testing.T) {
+	f := newMTFixture(t, 2, mtSpec)
+	f.cycle()
+	c2 := f.candidateFor(1)
+	f.report(1, mergeCandidateResultNotExecuted, mergeCandidateRunnerFailedReasonPrefix+" first crash", false)
+	var armed atomic.Bool
+	armed.Store(true)
+	reached, release := make(chan struct{}), make(chan struct{})
+	trainPumpBeforeBegin = func(c mergequeue.Candidate) {
+		if c.ID == c2.ID && armed.CompareAndSwap(true, false) { // pump A only
+			close(reached)
+			<-release
+		}
+	}
+	t.Cleanup(func() { trainPumpBeforeBegin = nil })
+	resA := make(chan trainCycleResult, 1)
+	go func() { resA <- f.srv.runTrainCycle(context.Background(), mqtBase) }()
+	select {
+	case <-reached:
+	case <-time.After(30 * time.Second):
+		t.Fatal("pump A never reached the seam")
+	}
+	if b := f.cycle(); len(b.Started) != 1 || b.Started[0] != c2.ID { // pump B spends the one retry
+		close(release)
+		t.Fatalf("pump B started %v, want C2's one re-trigger", b.Started)
+	}
+	f.report(1, mergeCandidateResultNotExecuted, mergeCandidateRunnerFailedReasonPrefix+" second crash", false)
+	close(release)
+	var a trainCycleResult
+	select {
+	case a = <-resA:
+	case <-time.After(30 * time.Second):
+		t.Fatal("pump A never finished")
+	}
+	if n := len(f.trainTriggers(1, c2.ID)); n != 2 {
+		t.Fatalf("C2 has %d triggers, want 2 (pump A's stale read must not start a third pass)", n)
+	}
+	if len(a.Started) != 0 || len(a.Skipped) != 1 || a.Skipped[0] != c2.ID {
+		t.Fatalf("pump A started %v skipped %v, want C2's start refused (skipped)", a.Started, a.Skipped)
+	}
+	rows, err := f.srv.trainRowsFor(context.Background(), f.runs[1].id, c2.ID)
+	if err != nil || !rows.parked() {
+		t.Fatalf("C2 rows parked = %v (err %v), want parked", rows.parked(), err)
+	}
+	if res := f.cycle(); len(res.Parked) != 1 || res.Parked[0] != c2.ID || len(f.trainTriggers(1, c2.ID)) != 2 {
+		t.Fatalf("next pump parked %v with %d triggers, want C2 parked at 2", res.Parked, len(f.trainTriggers(1, c2.ID)))
+	}
+}
+
 // TestMergeTrain_NotExecutedCountsOwnCandidateOnly (K1): the park counts
 // not_executed verdicts for THAT candidate_id only. An invalidated C2's
 // runner_failed row on run 2's chain does not count toward the rebuilt
