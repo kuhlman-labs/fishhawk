@@ -42,7 +42,12 @@ import (
  *               provisioner NAME and source only, never a command; a declared
  *               name with no registered _CMD (or a malformed / reserved-suffix
  *               name) fails category-C acceptance_provisioner_unregistered
- *               naming the missing variable.
+ *               naming the missing variable. A served target.provision
+ *               (ADR-160, source spec_argv) is instead the stage's ONLY
+ *               command source: supply switch, checkout check, argv exec and
+ *               strict identity are described in specprovision.go. The named
+ *               and legacy sources log acceptance_provisioner_deprecated_source
+ *               on a runner dispatched with a working_dir.
  *   provision — when a provision command resolved, runs it via `sh -c` in
  *               the operator's dispatch working_dir (falling back to the
  *               runner cwd when none was dispatched) with
@@ -399,6 +404,57 @@ type previewGateConfig struct {
 	// hook env byte-identical. Set by the acceptance call site, never from
 	// the runner env.
 	stageEnv []string
+
+	// Spec-declared provisioner (ADR-160 / #5990, specprovision.go). Set only
+	// by specProvisionGateConfig, whose source is spec_argv.
+	//
+	// provisionArgv / teardownArgv are the served target.provision argv and
+	// teardown_argv, exec'd directly (no shell) in the checked checkout.
+	provisionArgv []string
+	teardownArgv  []string
+	// checkoutRepo is the run's repository (owner/name) the dispatch
+	// working_dir's origin remote must name.
+	checkoutRepo string
+	// requireIdentity turns an unverifiable target into a category-C
+	// acceptance_target_unverifiable refusal instead of warn-and-proceed.
+	requireIdentity bool
+	// specSupplyOn is the D3 supply switch (FISHHAWK_RUNNER_SPEC_PROVISIONERS
+	// exactly "1"). Its zero value is OFF, so a spec_argv config built without
+	// consulting the switch refuses. previewGateConfigFor also records it so
+	// the deprecation log can name the switch as a precondition.
+	specSupplyOn bool
+	// shadowed names the set host-family variables a served target.provision
+	// shadows (names only, never values).
+	shadowed []string
+}
+
+// isSpecArgv reports whether the config came from a served target.provision.
+func (g previewGateConfig) isSpecArgv() bool {
+	return g.provisionerSource == provisionerSourceSpecArgv
+}
+
+// hasProvision reports whether the gate runs a provision hook. A spec_argv
+// config always does: an empty served argv is refused by runPreviewArgv rather
+// than silently skipping provisioning.
+func (g previewGateConfig) hasProvision() bool {
+	return g.isSpecArgv() || g.provisionCmd != ""
+}
+
+// hasTeardown reports whether the gate has a teardown hook to run.
+func (g previewGateConfig) hasTeardown() bool {
+	if g.isSpecArgv() {
+		return len(g.teardownArgv) > 0
+	}
+	return g.teardownCmd != ""
+}
+
+// runHook runs one provision or teardown hook from the config's source: the
+// served argv for spec_argv, the registered command otherwise.
+func (g previewGateConfig) runHook(ctx context.Context, argv []string, command, expectedSHA, host string) error {
+	if g.isSpecArgv() {
+		return runPreviewArgv(ctx, argv, expectedSHA, host, g.hookDir, g.provisionTimeout, g.stageEnv)
+	}
+	return runPreviewCommand(ctx, command, expectedSHA, host, g.hookDir, g.provisionTimeout, g.stageEnv)
 }
 
 // previewGateConfigFromEnv reads the legacy FISHHAWK_ACCEPTANCE_PREVIEW_*
@@ -436,6 +492,7 @@ func previewGateConfigFor(getenv func(string) string, declared string) previewGa
 		quickInterval:    defaultPreviewQuickPollInterval,
 		quickAttempts:    defaultPreviewQuickProbeAttempts,
 		provisioner:      declared,
+		specSupplyOn:     specProvisionersEnabled(getenv),
 	}
 	if declared == "" {
 		gcfg.provisionCmd = getenv(previewCmdEnv)
@@ -542,9 +599,20 @@ var errPreviewCommandTimedOut = errors.New("timed out")
 // of blocking until the holder exits. The worst case is timeout +
 // previewCommandWaitDelay.
 func runPreviewCommand(ctx context.Context, command, expectedSHA, host, dir string, timeout time.Duration, extraEnv []string) error {
+	return runPreviewHook(ctx, "sh", []string{"-c", command}, expectedSHA, host, dir, timeout, extraEnv)
+}
+
+// runPreviewHook is the ONE hook contract runPreviewCommand (`sh -c`) and
+// runPreviewArgv (a spec-declared argv, ADR-160) share: path with args in dir,
+// the credential-stripped env plus FISHHAWK_PREVIEW_* and extraEnv last, its
+// own process group, a group SIGKILL on timeout and the WaitDelay bound. A
+// non-timeout failure wraps the os/exec error with %w, so a caller can still
+// classify a start failure by type (runPreviewArgv scrubs the command path
+// from those).
+func runPreviewHook(ctx context.Context, path string, args []string, expectedSHA, host, dir string, timeout time.Duration, extraEnv []string) error {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, "sh", "-c", command)
+	cmd := exec.CommandContext(cctx, path, args...)
 	cmd.Dir = dir
 	cmd.Env = append(sanitizedGateEnv(),
 		"FISHHAWK_PREVIEW_SHA="+expectedSHA,
@@ -566,7 +634,7 @@ func runPreviewCommand(ctx context.Context, command, expectedSHA, host, dir stri
 	if cctx.Err() == context.DeadlineExceeded {
 		return fmt.Errorf("%w after %s: output tail: %s", errPreviewCommandTimedOut, timeout, outputTail(out))
 	}
-	return fmt.Errorf("%v: output tail: %s", err, outputTail(out))
+	return fmt.Errorf("%w: output tail: %s", err, outputTail(out))
 }
 
 // outputTail returns the last 2KiB of a hook's combined output so a
@@ -609,8 +677,30 @@ func outputTail(out []byte) string {
 // is logged (acceptance_provisioner_legacy_ignored), and a declared
 // provisioner this host has not registered fails category-C
 // acceptance_provisioner_unregistered before any hook runs (#3796).
+//
+// A served target.provision (source spec_argv, ADR-160 / #5990) is the only
+// command source for its stage and adds, in order: the supply-switch refusal
+// (spec_provisioner_capability_missing) BEFORE every other branch, the no-hosts
+// skip included; a zero-host refusal (acceptance_target_unverifiable); the
+// shadowed host-family names logged (names only); the checkout check
+// (acceptance_provisioner_checkout_mismatch, nothing provisioned); and an
+// unverifiable target refused acceptance_target_unverifiable instead of
+// warn-and-proceed. No refusal or failure falls back to another source. A
+// resolution through the deprecated named registry or legacy pair logs
+// acceptance_provisioner_deprecated_source, only on a runner dispatched with a
+// working_dir.
 func acceptanceTargetGate(ctx context.Context, gcfg previewGateConfig, targetHosts []string, expectedSHA, runID string, logSink io.Writer) (teardown func() string, failReason, failDetail string) {
+	specArgv := gcfg.isSpecArgv()
+	if specArgv && !gcfg.specSupplyOn {
+		return nil, acceptanceReasonSpecProvisionerSupplyOff, fmt.Sprintf(
+			"the acceptance stage declares target.provision (a spec-declared provisioner), but this runner host does not supply spec-declared provisioners; set %s=%s in the runner's launch environment, or dispatch the stage to a runner host that has",
+			specProvisionersEnv, specProvisionersEnabledValue)
+	}
 	if len(targetHosts) == 0 {
+		if specArgv {
+			return nil, acceptanceReasonTargetUnverifiable,
+				"the acceptance stage declares target.provision but serves no egress target host, so the provisioned target's identity cannot be verified; declare exactly one egress.target_hosts entry for the acceptance stage"
+		}
 		return nil, "", ""
 	}
 	host := targetHosts[0]
@@ -641,6 +731,16 @@ func acceptanceTargetGate(ctx context.Context, gcfg previewGateConfig, targetHos
 	_, _ = fmt.Fprintf(logSink,
 		`{"event":%q,"run_id":%q,"host":%q,"provisioner":%q,"source":%q}`+"\n",
 		acceptanceEventProvisionerResolved, runID, host, gcfg.provisioner, source)
+	if specArgv && len(gcfg.shadowed) > 0 {
+		names, _ := json.Marshal(gcfg.shadowed)
+		_, _ = fmt.Fprintf(logSink,
+			`{"event":%q,"run_id":%q,"host":%q,"provisioner":%q,"variables":%s,"reason":%q}`+"\n",
+			acceptanceEventProvisionerLegacyIgnored, runID, host, gcfg.provisioner, names,
+			fmt.Sprintf("the acceptance stage declares %s, the only command source for this stage; the runner host's %s are not read", specProvisionReplacement, strings.Join(gcfg.shadowed, " / ")))
+	}
+	if (source == provisionerSourceSpec || source == provisionerSourceLegacyEnv) && gcfg.hookDir != "" {
+		logDeprecatedProvisionerSource(logSink, gcfg, runID, host, source)
+	}
 	if len(gcfg.legacyIgnored) > 0 {
 		names, _ := json.Marshal(gcfg.legacyIgnored)
 		_, _ = fmt.Fprintf(logSink,
@@ -660,6 +760,17 @@ func acceptanceTargetGate(ctx context.Context, gcfg previewGateConfig, targetHos
 			provisionerRegistryVar(gcfg.provisioner, provisionerTeardownCmdSuffix))
 	}
 
+	// The checkout check (ADR-160 D2 item 3) runs before either hook, and the
+	// ABSOLUTE directory it checked is the one the hooks run in and argv[0]
+	// resolves against: the checked value is the used value.
+	if specArgv {
+		absDir, detail := checkProvisionCheckout(ctx, gcfg.hookDir, gcfg.checkoutRepo)
+		if detail != "" {
+			return nil, acceptanceReasonProvisionerCheckoutMismatch, detail
+		}
+		gcfg.hookDir = absDir
+	}
+
 	// Advisory diagnostic: a provision command with NO teardown command
 	// leaks the provisioned preview instance — nothing tears it down after
 	// the verdict ships. Warn (never fail) so an operator who intentionally
@@ -668,7 +779,12 @@ func acceptanceTargetGate(ctx context.Context, gcfg previewGateConfig, targetHos
 	// path where provisioning actually runs — it never false-warns on a
 	// skipped gate. The text names the variables of the source in use, never
 	// a command or a tool.
-	if gcfg.provisionCmd != "" && gcfg.teardownCmd == "" {
+	if specArgv && !gcfg.hasTeardown() {
+		_, _ = fmt.Fprintf(logSink,
+			`{"event":%q,"run_id":%q,"host":%q,"reason":%q}`+"\n",
+			acceptanceEventTeardownMissing, runID, host,
+			"the acceptance stage's target.provision declares no teardown_argv — the provisioned preview instance will not be torn down; declare target.provision.teardown_argv in the workflow spec, or make the provision argv release the target itself")
+	} else if gcfg.hasProvision() && !gcfg.hasTeardown() {
 		cmdVar, teardownVar := previewCmdEnv, previewTeardownCmdEnv
 		if source == provisionerSourceSpec {
 			cmdVar = provisionerRegistryVar(gcfg.provisioner, provisionerCmdSuffix)
@@ -680,7 +796,7 @@ func acceptanceTargetGate(ctx context.Context, gcfg previewGateConfig, targetHos
 			cmdVar+" is set but "+teardownVar+" is not — the provisioned preview instance will not be torn down; set "+teardownVar+" on the runner host (a provision command never receives a default teardown), or make the provision command release the target itself")
 	}
 
-	if gcfg.teardownCmd != "" {
+	if gcfg.hasTeardown() {
 		// sync.Once (#4308): the caller both defers the teardown (fallback)
 		// and calls it synchronously after the agent exits, so without the
 		// guard the happy path would fork the teardown hook twice.
@@ -692,10 +808,14 @@ func acceptanceTargetGate(ctx context.Context, gcfg previewGateConfig, targetHos
 		}
 	}
 
-	if gcfg.provisionCmd != "" {
-		if err := runPreviewCommand(ctx, gcfg.provisionCmd, expectedSHA, host, gcfg.hookDir, gcfg.provisionTimeout, gcfg.stageEnv); err != nil {
+	if gcfg.hasProvision() {
+		if err := gcfg.runHook(ctx, gcfg.provisionArgv, gcfg.provisionCmd, expectedSHA, host); err != nil {
+			what := "preview provision command"
+			if specArgv {
+				what = "spec-declared provision argv (target.provision)"
+			}
 			return teardown, acceptanceReasonProvisionFailed,
-				fmt.Sprintf("preview provision command failed: %v", err)
+				fmt.Sprintf("%s failed: %v", what, err)
 		}
 		_, _ = fmt.Fprintf(logSink,
 			`{"event":"acceptance_preview_provisioned","run_id":%q,"host":%q,"expected_sha":%q}`+"\n",
@@ -710,6 +830,13 @@ func acceptanceTargetGate(ctx context.Context, gcfg previewGateConfig, targetHos
 			runID, host, res.gitSHA)
 		return teardown, "", ""
 	case probeUnverifiable:
+		if gcfg.requireIdentity {
+			// A spec-declared target must prove it serves the merge
+			// candidate (ADR-160 D7); teardown is returned so the caller's
+			// defer releases what was provisioned.
+			return teardown, acceptanceReasonTargetUnverifiable, res.detail +
+				"; a target.provision stage requires the target's /healthz to expose the git_sha build identifier — make the provisioned build report it"
+		}
 		// The issue's probe-verified clause applies only where the target
 		// exposes a build identifier — warn loudly and proceed.
 		_, _ = fmt.Fprintf(logSink,
@@ -721,6 +848,34 @@ func acceptanceTargetGate(ctx context.Context, gcfg previewGateConfig, targetHos
 	default:
 		return teardown, acceptanceReasonTargetUnreach, res.detail
 	}
+}
+
+// logDeprecatedProvisionerSource emits acceptance_provisioner_deprecated_source
+// (ADR-160 D4) for a resolution through the named registry (source spec) or
+// the legacy pair (legacy_env). The caller logs it only on a runner dispatched
+// with a working_dir. It names target.provision as the replacement and, when
+// the supply switch is off, FISHHAWK_RUNNER_SPEC_PROVISIONERS=1 as the
+// runner-side precondition: names only, never argv, commands or values.
+func logDeprecatedProvisionerSource(logSink io.Writer, gcfg previewGateConfig, runID, host, source string) {
+	reason := fmt.Sprintf("the acceptance stage resolved its provisioner through the deprecated %s; declare %s in the workflow spec instead", deprecatedSourceLabel(source), specProvisionReplacement)
+	precondition := ""
+	if !gcfg.specSupplyOn {
+		precondition = specProvisionersEnv + "=" + specProvisionersEnabledValue
+		reason += "; a " + specProvisionReplacement + " stage also needs " + precondition + " on this runner host"
+	}
+	_, _ = fmt.Fprintf(logSink,
+		`{"event":%q,"run_id":%q,"host":%q,"provisioner":%q,"source":%q,"replacement":%q,"precondition":%q,"reason":%q}`+"\n",
+		acceptanceEventProvisionerDeprecatedSource, runID, host, gcfg.provisioner, source,
+		specProvisionReplacement, precondition, reason)
+}
+
+// deprecatedSourceLabel describes a deprecated resolution source by its
+// variable family (names only).
+func deprecatedSourceLabel(source string) string {
+	if source == provisionerSourceSpec {
+		return "runner-host named provisioner registry (" + provisionerRegistryPrefix + "<NAME>_*)"
+	}
+	return "legacy runner-host pair (" + previewCmdEnv + " / " + previewTeardownCmdEnv + ")"
 }
 
 // runTeardown runs the operator's teardown hook once and maps the result to
@@ -738,7 +893,7 @@ func runTeardown(ctx context.Context, gcfg previewGateConfig, expectedSHA, host,
 	// WithTimeout), so a hung teardown cannot stall runner exit
 	// indefinitely. Do NOT collapse this back to ctx: the teardown must
 	// outlive the cancellation that triggered it.
-	err := runPreviewCommand(context.WithoutCancel(ctx), gcfg.teardownCmd, expectedSHA, host, gcfg.hookDir, gcfg.provisionTimeout, gcfg.stageEnv)
+	err := gcfg.runHook(context.WithoutCancel(ctx), gcfg.teardownArgv, gcfg.teardownCmd, expectedSHA, host)
 	if err == nil {
 		return previewReleaseOK
 	}
@@ -759,7 +914,7 @@ func runTeardown(ctx context.Context, gcfg previewGateConfig, expectedSHA, host,
 // connection failures, quickAttempts times, so definitive answers gate
 // immediately.
 func awaitTargetReady(ctx context.Context, gcfg previewGateConfig, host, expectedSHA string) probeResult {
-	if gcfg.provisionCmd == "" {
+	if !gcfg.hasProvision() {
 		res := probeTargetIdentity(ctx, host, expectedSHA)
 		for attempt := 1; res.outcome == probeUnreachable && attempt < gcfg.quickAttempts; attempt++ {
 			if !sleepCtx(ctx, gcfg.quickInterval) {

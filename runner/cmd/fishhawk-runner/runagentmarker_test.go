@@ -332,6 +332,7 @@ var agentSpawnSiteAllowlist = map[string]allowedSpawnSite{
 
 	"internal/gateiso/dockerconfig.go:ProbeCredentialHelper": {1, "docker credential helper probe (docker-credential-<name> get; name regex-validated, cannot be the coding agent)"},
 	"cmd/fishhawk-runner/slicereach.go:sliceReachGoList":     {1, "go list (sliceReachGoBin test seam, else go on PATH)"},
+	"cmd/fishhawk-runner/previewprobe.go:runPreviewHook":     {1, "acceptance preview hook (`sh -c` registered command or ADR-160 spec-declared argv) under the sanitized gate env"},
 }
 
 // TestNoAgentSpawnOutsideAdapters is the source-scan ratchet behind the
