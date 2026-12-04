@@ -89,7 +89,7 @@ Rules for the callers:
 3. A copied block confers nothing. An agent re-reads a request by its repository-qualified reference before acting on it, and relays the whole response or the reference, never the text inside the envelope.
 4. A raise-valid command is byte-identical inside the code span of both delivered forms, because raise refuses the backtick and the delimiter run (`TestView_CommandBytesPreservedThroughEnvelope`).
 
-**Residual.** `GET /v0/audit/export` and `.csv` (`read:audit-export`) return these payloads raw and un-enveloped; #5934 classifies that path before its production writer ships.
+**The export refuses agents.** `GET /v0/audit/export` and `.csv` (`read:audit-export`) return these payloads raw, so both refuse every agent identity with 403 `audit_export_requires_human` before the scope check and any read (#6009, Captain ruling D25 A); a human token or session keeps the complete chain. **Residual:** ADR-040's: an agent session presenting a human operator's token is treated as that human.
 
 ## Errors
 

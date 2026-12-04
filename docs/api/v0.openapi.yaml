@@ -23585,6 +23585,7 @@ paths:
         text is a structured member. The chain is not rewritten, so
         `entry_hash` does not hash the response payload for these rows;
         `GET /v0/audit/export` keeps the raw payload bytes.
+        The export refuses agent identities `403 audit_export_requires_human` (#6009).
       tags: [audit]
       parameters:
         - name: category
@@ -26151,6 +26152,18 @@ paths:
         contract. The export carries entry payloads and content-hash
         POINTERS only — trace bundle bytes are never inlined; the
         raw-variant bundle stays behind the existing compliance gate.
+
+        **Agent identities are refused (#6009, Captain ruling D25 A).**
+        Holding the scope is not sufficient for an agent: the export
+        returns entry payloads raw, including `captain_request_*`
+        question and answer text, outside the ADR-159 D6 `CAPTAIN
+        REQUEST` envelope. Every agent identity (operator-agent token,
+        run-bound token, first-officer seat, watch seat, host dispatcher)
+        is refused `403 audit_export_requires_human` before the scope
+        check and any read; `details.subject` names the caller. Remedy: a
+        human token or Web UI session, or `GET /v0/audit`, which returns
+        those payloads inside the envelope. Human callers keep the
+        complete, verifiable chain; no row is withheld.
       tags: [audit]
       parameters:
         - name: run_id
@@ -26188,7 +26201,12 @@ paths:
             `from` after `to`, or `run_id` combined with `repo`/`from`/`to`;
             `cursor_invalid` — opaque cursor failed to decode.
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
+        '403':
+          description: |
+            `audit_export_requires_human` — any agent identity (operator-agent token, run-bound token, first-officer seat, watch seat, host dispatcher); refused before the scope check and any read; `details.subject` names the caller; remedy: a human token or session, or `GET /v0/audit`. `insufficient_scope` — a human token lacking `read:audit-export`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '404':
           description: "`run_not_found` — an explicitly requested run does not exist (fail-closed)."
         '503':
@@ -26246,6 +26264,11 @@ paths:
         the JSON endpoint: anonymous `401`, token without the scope
         `403`, cookie-session bypass. Pointer-only — bundle bytes are
         never inlined.
+
+        Agent identities are refused `403 audit_export_requires_human`
+        before the scope check and any read, exactly as on the JSON
+        endpoint (#6009): the rows carry raw payloads outside the ADR-159
+        D6 envelope.
       tags: [audit]
       parameters:
         - name: run_id
@@ -26289,7 +26312,12 @@ paths:
             `from` after `to`, or `run_id` combined with `repo`/`from`/`to`;
             `cursor_invalid` — opaque cursor failed to decode.
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
+        '403':
+          description: |
+            `audit_export_requires_human` — any agent identity (operator-agent token, run-bound token, first-officer seat, watch seat, host dispatcher); refused before the scope check and any read; `details.subject` names the caller; remedy: a human token or session, or `GET /v0/audit`. `insufficient_scope` — a human token lacking `read:audit-export`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '404':
           description: "`run_not_found` — an explicitly requested run does not exist (fail-closed)."
         '500':

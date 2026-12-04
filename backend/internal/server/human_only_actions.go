@@ -92,6 +92,11 @@ var humanOnlyActions = []humanOnlyAction{serverCheckClearAction, watchSeatAttach
 // the credential rule for engage and release. It also carries the watch-hold
 // clear and renew authority (server.dispatchHoldClearAuthority): ADR-151
 // D2(a) states its credential rule.
+// It also carries the compliance export's agent refusal
+// (server.refuseAgentAuditExport, #6009): Captain ruling D25 A states the
+// credential rule; the guard admits human api tokens, so it is not D1's
+// session-only test, and it refuses more than (iv)'s run-bound and
+// operator-agent tokens.
 var humanOnlyExclusions = []humanOnlyExclusion{
 	{
 		Clause: "(i)",
@@ -119,8 +124,8 @@ var humanOnlyExclusions = []humanOnlyExclusion{
 	},
 	{
 		Clause: "(v)",
-		Reason: "actions whose own decided record states a credential kind or a channel (ADR-126 D5 security dispositions, ADR-139 human acts, ADR-151 D2(a) watch-hold clear and renew authority, ADR-151 D5 repository all stop engage and release)",
-		Sites:  []string{"server.dispatchHoldClearAuthority", "server.allStopVerbGuard"},
+		Reason: "actions whose own decided record states a credential kind or a channel (ADR-126 D5 security dispositions, ADR-139 human acts, ADR-151 D2(a) watch-hold clear and renew authority, ADR-151 D5 repository all stop engage and release), and the compliance export's agent refusal (#6009, Captain ruling D25 A: every agent identity refused, a human token or session admitted)",
+		Sites:  []string{"server.dispatchHoldClearAuthority", "server.allStopVerbGuard", "server.refuseAgentAuditExport"},
 	},
 	{
 		Clause: "(vi)",
