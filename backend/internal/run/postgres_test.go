@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -5503,6 +5504,71 @@ func TestPostgres_TerminalRunObserver_FiresOnTerminalOnly(t *testing.T) {
 	}
 	if _, runs := rec.snapshot(); len(runs) != 2 {
 		t.Fatalf("observer calls after SetRunTerminalObserver(nil) = %v, want no new call", runs)
+	}
+}
+
+// TestPostgres_TerminalRunObserver_AddedObserversFire pins the added-observer
+// fan-out (#5935): the Set slot (scopeamendment's lapse hook) fires FIRST,
+// then each added observer in order, once per terminal transition; a
+// non-terminal transition fires none; Set(nil) clears only the Set slot.
+func TestPostgres_TerminalRunObserver_AddedObserversFire(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	repo := run.NewPostgresRepository(pool)
+	ctx := context.Background()
+
+	var (
+		mu    sync.Mutex
+		calls []string
+	)
+	record := func(name string) run.TerminalRunObserver {
+		return func(_ context.Context, r *run.Run) {
+			mu.Lock()
+			defer mu.Unlock()
+			calls = append(calls, name+":"+string(r.State))
+		}
+	}
+	snapshot := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), calls...)
+	}
+
+	adder, ok := repo.(run.TerminalRunObserverAdder)
+	if !ok {
+		t.Fatalf("postgres repo %T lacks run.TerminalRunObserverAdder", repo)
+	}
+	// Add BEFORE Set: the firing order is Set-first by construction, not by
+	// installation order.
+	adder.AddRunTerminalObserver(record("added1"))
+	repo.(run.TerminalRunObservable).SetRunTerminalObserver(record("set"))
+	adder.AddRunTerminalObserver(record("added2"))
+	adder.AddRunTerminalObserver(nil) // ignored
+
+	r := makeRun(t, repo)
+	if _, err := repo.TransitionRun(ctx, r.ID, run.StateRunning); err != nil {
+		t.Fatalf("→running: %v", err)
+	}
+	if got := snapshot(); len(got) != 0 {
+		t.Fatalf("observer calls after pending → running = %v, want none", got)
+	}
+	if _, err := repo.TransitionRun(ctx, r.ID, run.StateCancelled); err != nil {
+		t.Fatalf("→cancelled: %v", err)
+	}
+	want := []string{"set:cancelled", "added1:cancelled", "added2:cancelled"}
+	if got := snapshot(); !slices.Equal(got, want) {
+		t.Fatalf("observer calls after running → cancelled = %v, want %v (Set first, then added in order)", got, want)
+	}
+
+	repo.(run.TerminalRunObservable).SetRunTerminalObserver(nil)
+	r2 := makeRun(t, repo)
+	for _, to := range []run.State{run.StateRunning, run.StateFailed} {
+		if _, err := repo.TransitionRun(ctx, r2.ID, to); err != nil {
+			t.Fatalf("→%s: %v", to, err)
+		}
+	}
+	want = append(want, "added1:failed", "added2:failed")
+	if got := snapshot(); !slices.Equal(got, want) {
+		t.Fatalf("observer calls after Set(nil) and running → failed = %v, want %v (added observers keep firing)", got, want)
 	}
 }
 

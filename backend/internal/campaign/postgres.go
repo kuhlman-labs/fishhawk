@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -20,6 +21,36 @@ import (
 // the same posture as run.postgresRepo.
 type postgresRepo struct {
 	pool *pgxpool.Pool
+
+	// terminalObserver is the post-commit campaign-terminal hook (#5935);
+	// nil when none is installed.
+	terminalObserver atomic.Pointer[TerminalCampaignObserver]
+}
+
+// Compile-time assertion that the concrete repo carries the campaign-terminal
+// observer capability captainrequest.InstallRetirementHooks probes (#5935).
+var _ TerminalCampaignObservable = (*postgresRepo)(nil)
+
+// SetCampaignTerminalObserver installs the TerminalCampaignObserver; nil
+// clears it.
+func (r *postgresRepo) SetCampaignTerminalObserver(obs TerminalCampaignObserver) {
+	if obs == nil {
+		r.terminalObserver.Store(nil)
+		return
+	}
+	r.terminalObserver.Store(&obs)
+}
+
+// notifyCampaignTerminal fires the installed TerminalCampaignObserver for a
+// committed campaign in a terminal state. Call it only AFTER the transaction
+// committed.
+func (r *postgresRepo) notifyCampaignTerminal(ctx context.Context, c *Campaign) {
+	if c == nil || !c.State.IsTerminal() {
+		return
+	}
+	if obs := r.terminalObserver.Load(); obs != nil {
+		(*obs)(ctx, c)
+	}
 }
 
 // NewPostgresRepository wraps a pgxpool.Pool to satisfy Repository. Caller
@@ -210,6 +241,7 @@ func (r *postgresRepo) TransitionCampaign(ctx context.Context, id uuid.UUID, to 
 	if err != nil {
 		return nil, err
 	}
+	r.notifyCampaignTerminal(ctx, result)
 	return result, nil
 }
 
@@ -707,7 +739,10 @@ func (r *postgresRepo) AppendCampaignItems(ctx context.Context, p AppendCampaign
 
 		// 3. Additions, in queue order for a deterministic outcome. Each item
 		// row is locked AFTER the campaign row; a started item is skipped and
-		// reported, never written.
+		// reported, never written. An addition naming one of the item's
+		// RECORDED dropped edges (#4512) is filtered out under the lock, so an
+		// operator drop that committed after the caller's own pre-filter read
+		// is still never re-added; an empty remainder writes nothing.
 		outcome := AppendOutcome{Campaign: rowToCampaign(current)}
 		for _, it := range existing {
 			add, ok := p.AddDependencies[it.ID]
@@ -723,6 +758,11 @@ func (r *postgresRepo) AppendCampaignItems(ctx context.Context, p AppendCampaign
 				outcome.SkippedStarted = append(outcome.SkippedStarted, item.IssueRef)
 				continue
 			}
+			dropped, err := droppedRefsForItem(ctx, tx, item.ID)
+			if err != nil {
+				return err
+			}
+			add = FilterDroppedAdditions(add, dropped)
 			merged := MergeDependsOn(item.DependsOn, add)
 			if len(merged) == len(item.DependsOn) {
 				continue // the union adds nothing: no write

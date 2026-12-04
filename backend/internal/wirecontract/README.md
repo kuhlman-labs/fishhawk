@@ -49,7 +49,7 @@ Both files are in `CoveredFiles`.
 
 ADR-160's spec-declared acceptance provisioner (#5989) adds the ModeExact pair
 `acceptance_provision` (`acceptanceProvision` in `server/prompt.go` →
-`upload.AcceptanceProvision`, decode-only on the runner until #5990), also
+`upload.AcceptanceProvision`, which the runner executes since #5990), also
 pinned by the shared golden `testdata/wire/acceptance_provision_prompt.json`
 (the backend test renders it from the real signed `/prompt`; the runner test
 decodes it into `FetchedPrompt`). The `stage_read_api` pair carries an

@@ -50,6 +50,7 @@ func (s *calibrationSender) Messages(_ context.Context, _, userText string) (str
 }
 
 func TestCalibrationBandFor_InclusiveBounds(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		caught, trials int
 		want           CalibrationBand
@@ -77,6 +78,7 @@ func TestCalibrationBandFor_InclusiveBounds(t *testing.T) {
 // sender: below 30%, exactly 30%, exactly 80% and above 80% on the six catch
 // cases across two runs, and a clean case's false-alarm rate with band n/a.
 func TestCalibrate_BandVerdicts(t *testing.T) {
+	t.Parallel()
 	const (
 		admission  = "adr006-production-migrate-down"
 		superseded = "adr091-merge-without-review-coverage"
@@ -174,6 +176,7 @@ func TestCalibrate_BandVerdicts(t *testing.T) {
 // direction on a clean case: an undecodable verdict raises its false-alarm
 // rate.
 func TestCalibrate_CleanUndecodableCountsAsFalseAlarm(t *testing.T) {
+	t.Parallel()
 	row := catchRateArmRow{name: "x", kind: CatchRateArmKindPersona, cases: []catchRateArmCase{{name: "c", expect: CatchExpectClean}}}
 	cal, err := calibrationFromReport(row, CatchRateArmReport{PerCase: map[string]CaseCatchCounts{
 		"c": {Expect: CatchExpectClean, Trials: 10, FalseAlarms: 1, Undecodable: 2},
@@ -189,6 +192,7 @@ func TestCalibrate_CleanUndecodableCountsAsFalseAlarm(t *testing.T) {
 // TestCalibrate_AnyArmInTheTable calibrates a CONVENTIONS arm the same way:
 // every committed miss-corpus case is a catch case, all caught → ABOVE.
 func TestCalibrate_AnyArmInTheTable(t *testing.T) {
+	t.Parallel()
 	cal, err := CalibrateCatchRateArm(context.Background(), newScriptedCatchSender(t, math.MaxInt, 0), committedCatchInputs(), ArmWithoutConventions, 1)
 	if err != nil {
 		t.Fatalf("CalibrateCatchRateArm: %v", err)
@@ -264,6 +268,7 @@ func diffTreeSnapshots(before, after map[string]string) []string {
 // directory — so a write into an input the committed-evidence check cannot see
 // still fails.
 func TestCalibrate_NeverWrites(t *testing.T) {
+	t.Parallel()
 	paths := []string{planReviewCatchEvidencePath, CatchRateTrialsPath(planReviewCatchEvidencePath)}
 	before := make(map[string][]byte, len(paths))
 	stamps := make(map[string]int64, len(paths))
@@ -318,6 +323,7 @@ func TestCalibrate_NeverWrites(t *testing.T) {
 // UNAVAILABLE corpus, so the refusal must come from the argument check (run
 // before any input is read), not from the corpus load.
 func TestCalibrate_FailsClosed(t *testing.T) {
+	t.Parallel()
 	badInputs := committedCatchInputs()
 	badInputs.CorpusDir = t.TempDir() + "/absent"
 	transport := &calibrationSender{err: errors.New("connection reset")}
@@ -354,6 +360,7 @@ func TestCalibrate_FailsClosed(t *testing.T) {
 // TestCalibrate_RefusesMissingCase: a report with no trials for a row case is
 // refused, never scored.
 func TestCalibrate_RefusesMissingCase(t *testing.T) {
+	t.Parallel()
 	row := catchRateArmRow{name: "x", kind: CatchRateArmKindPersona, cases: []catchRateArmCase{{name: "a", expect: CatchExpectCatch}, {name: "b", expect: CatchExpectCatch}}}
 	for name, perCase := range map[string]map[string]CaseCatchCounts{
 		"absent":     {"a": {Trials: 10, Caught: 5}},
@@ -381,6 +388,7 @@ const portabilityMarkerVerdict = `{"verdict":"approve_with_concerns","concerns":
 // exactly that finding and the Markdown its block. The same answer on the
 // security arm (which IS shown the convention) is not a portability finding.
 func TestCalibrateCatchRateArm_PortabilityFindings(t *testing.T) {
+	t.Parallel()
 	for _, arm := range []string{ArmSecurityPortability, ArmSecurity} {
 		t.Run(arm, func(t *testing.T) {
 			sender := newScriptedCatchSender(t, 0, 0)
@@ -419,6 +427,7 @@ func TestCalibrateCatchRateArm_PortabilityFindings(t *testing.T) {
 // and each false-alarming clean case's concerns by normalized category (and
 // the block); the architect table carries neither.
 func TestCalibrateCatchRateArm_SecurityLensAndAlarmCategories(t *testing.T) {
+	t.Parallel()
 	sender := newScriptedCatchSender(t, 0, 0)
 	sender.secOverride = func(a string, sc personaScriptCase, call int) (string, bool) {
 		if sc.clean {

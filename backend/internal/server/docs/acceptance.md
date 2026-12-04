@@ -666,10 +666,16 @@ as `acceptanceProvisionerFromSpec`; a named `target.provisioner` resolves nil.
 - **Wire.** A served fetch carries `acceptance_provision` `{argv,
   teardown_argv?, timeout_secs?, ready_timeout_secs?, repo}`
   (`acceptanceProvisionForResponse`) and never `acceptance_provisioner`. The
-  runner's decode-only twin is `upload.AcceptanceProvision`; the ModeExact
+  runner's twin is `upload.AcceptanceProvision`; the ModeExact
   wirecontract pair `acceptance_provision` and the golden
-  `testdata/wire/acceptance_provision_prompt.json` pin both sides. Execution
-  is #5990.
+  `testdata/wire/acceptance_provision_prompt.json` pin both sides. The
+  runner executes the block (#5990): it advertises `spec-provisioner` only
+  when launched with `FISHHAWK_RUNNER_SPEC_PROVISIONERS=1`, refuses a served
+  block itself with the switch off (`spec_provisioner_capability_missing`),
+  checks that its dispatch checkout's `origin` names `repo`
+  (`acceptance_provisioner_checkout_mismatch`), and fails an unverifiable
+  target `acceptance_target_unverifiable`. Runner contract:
+  `runner/README.md` § "Spec-declared provisioner".
 - **`/prompt-render`** is never a runner path: it is never gated and never
   fails a stage. It carries the block only for an entitled repository, so an
   absent block on a `target.provision` stage means not entitled.

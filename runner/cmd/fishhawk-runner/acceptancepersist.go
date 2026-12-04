@@ -722,6 +722,13 @@ type acceptanceReplayInputs struct {
 	// authority rewrite (#4019), set by run() after allocation; nil when the
 	// stage has not opted in. Copied onto acceptancePersistInputs.
 	restoreAuthority func(string) string
+	// provision is FetchedPrompt.AcceptanceProvision: the stage's served
+	// target.provision (ADR-160, #5990), nil when the stage declares none.
+	// When set, run() builds the acceptance gate config from it ALONE
+	// (specProvisionGateConfig); it is the stage's only command source. Carried
+	// in this bundle, like stageEnvironment, so fetchPromptToFile's signature
+	// is unchanged.
+	provision *upload.AcceptanceProvision
 }
 
 func acceptanceReplayInputsFromPrompt(got *upload.FetchedPrompt) acceptanceReplayInputs {
@@ -736,6 +743,7 @@ func acceptanceReplayInputsFromPrompt(got *upload.FetchedPrompt) acceptanceRepla
 		retired:   got.AcceptanceRetiredScenarios,
 
 		stageEnvironment: got.AcceptanceStageEnvironment,
+		provision:        got.AcceptanceProvision,
 	}
 }
 

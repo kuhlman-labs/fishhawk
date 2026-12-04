@@ -890,6 +890,7 @@ func TestDefaultLimits(t *testing.T) {
 		TopicMax: 64, SeatLabelMax: 40, ReasonMax: 500, BlocksMax: 16, RetireWhenMax: 8, Cap: 10,
 		StaleAge: 7 * 24 * time.Hour, ExpiresHorizon: 30 * 24 * time.Hour, LedgerWindow: 5,
 		WaitMax: 60 * time.Second, SweepInterval: 5 * time.Minute, RecheckTimeout: 5 * time.Second,
+		SweepBatch: 200, HookTimeout: 2 * time.Second,
 	}
 	if got != want {
 		t.Fatalf("DefaultLimits() = %+v\nwant %+v (update README.md § Defaults with any change)", got, want)

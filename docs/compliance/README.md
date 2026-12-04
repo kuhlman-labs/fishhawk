@@ -53,6 +53,10 @@ past.
 
 ### Exact generation commands
 
+These commands need a human token or Web UI session holding
+`read:audit-export`; agent identities are refused `403
+audit_export_requires_human` (#6009).
+
 The export (the CLI follows the `X-Fishhawk-Export-Complete` /
 `X-Fishhawk-Export-Next-Cursor` continuation headers and assembles one
 complete file — a single raw-endpoint `curl` would be silently partial):

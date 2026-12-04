@@ -165,7 +165,7 @@ A campaign's DAG is no longer frozen at assembly. Two writers grow it, both thro
 
 Existing members are never re-checked on append: their external edges are HELD by the refresh rather than refused on append (`CheckExternal` runs over new nodes only).
 
-**Refresh** (`backend/internal/server/campaign_dependency_refresh.go`). Native blocked-by links and `Depends-on:` lines are re-read for members that have not started (pending/blocked, no run). It is MONOTONE: `MergeDependsOn` only ever adds, so a tracker edit can HOLD an item and never release one — removing a native link or a `Depends-on:` line changes nothing persisted. An edge onto a non-member is held and marked external; an unparsable tracker token is reported and never written; an item that started between the read and the lock is skipped (`SkippedStarted`) and never touched; a cycle the tracker closes among members is held (both items blocked) and named in `cycle_members`. When nothing new is observed there is NO repository call and NO audit row. Each write is recorded before commit as `campaign_dependencies_refreshed`.
+**Refresh** (`backend/internal/server/campaign_dependency_refresh.go`). Native blocked-by links and `Depends-on:` lines are re-read for members that have not started (pending/blocked, no run). It is MONOTONE: `MergeDependsOn` only ever adds, so a tracker edit can HOLD an item and never release one — removing a native link or a `Depends-on:` line changes nothing persisted. The one release is the operator's recorded edge drop (below), which the refresh never re-adds. An edge onto a non-member is held and marked external; an unparsable tracker token is reported and never written; an item that started between the read and the lock is skipped (`SkippedStarted`) and never touched; a cycle the tracker closes among members is held (both items blocked) and named in `cycle_members`. When nothing new is observed there is NO repository call and NO audit row. Each write is recorded before commit as `campaign_dependencies_refreshed`.
 
 | Trigger | Scope | Gate | Tracker read fails | Audit row / write fails |
 |---|---|---|---|---|
@@ -174,18 +174,30 @@ Existing members are never re-checked on append: their external edges are HELD b
 
 A caller failing the access predicate skips the refresh entirely (zero tracker reads, zero writes) and the read or start otherwise behaves as before. The access predicate is account ownership + repo visibility (`campaignRefreshAccess`), shared with the start trigger and the status read's dispatch-hold release; the status trigger's `write:campaigns` check (`campaignStatusRefreshScopeHeld`, #4571) runs before it and after the kill switch, so a scope-denied poll touches neither the interval slot nor its hold. The status read stays a 200 for every caller: only the refresh side effect is gated, so no token loses route access, and the start trigger still re-reads the tracker and fails closed. `Config.CampaignDependencyRefresh` (set in `serve.go`) is the kill switch: false makes no refresh read or write.
 
-### Releasing a held edge (interim)
+### Releasing a held edge (E86.95 / #4512)
 
-The refresh never removes an edge, and an admitted external blocker holds its item by design. The explicit, audited, operator-only edge-drop act (an operator flag on the append verb, pending/blocked items only, recorded before commit) is the remaining, ruling-derived scope of #4358 and is filed separately by the operator. Until it lands, release a held item this way:
+The refresh never removes an edge, and an admitted external blocker holds its item by design. The explicit, audited, operator-only release is the edge-drop verb: `POST /v0/campaigns/{campaign_id}/drop-dependencies` (`backend/internal/server/campaign_drop_dependencies.go`), MCP `fishhawk_drop_campaign_dependencies`. The caller names the item and the exact `depends_on` refs to drop, with an optional `reason` (at most 1000 bytes).
 
-1. A wrong edge onto a fellow MEMBER clears on its own once that member succeeds.
-2. Otherwise drive the issue standalone with `fishhawk_start_run`, outside the campaign rollup (the campaign will not track it).
-3. As a last resort the operator edits `campaign_items.depends_on` by SQL and records the edit by hand as a comment on the campaign's issue (no audit row is written for it):
+**Shapes.** Each ref must already be held (in the item's persisted `depends_on`; otherwise 422 `campaign_dependency_not_held`) and is classified by `ClassifyDrop` (`dropdeps.go`) as:
 
-```sql
-UPDATE campaign_items SET depends_on = '["issue:11"]'::jsonb
-WHERE campaign_id = '<campaign uuid>' AND issue_ref = 'issue:10' AND state IN ('pending','blocked') AND run_id IS NULL;
-```
+- `external` — the target is not a campaign member;
+- `cancelled_member` — the target is a member that is `cancelled` or `failed` (its state is recorded as `target_state`).
+
+**Refusals**, each writing nothing: the item must be pending or blocked with no linked run (`ValidateDropTarget`; 409 `campaign_item_started`); the campaign must be non-terminal (409 `campaign_terminal`); an edge onto a pending, blocked, running, paused, replanning or succeeded member is refused 409 `campaign_dependency_drop_unsafe`. There is **no override**: wait for the target to succeed, or cancel it first and drop the edge as `cancelled_member`. The drop is all or nothing. Run-bound (`mcp:run:*`) tokens are refused; a delegated operator-agent token is admitted, as on the append verb. A cached status hold that was never persisted cannot be dropped (422 `campaign_dependency_not_held`) until a refresh records it.
+
+**Locking.** `DropCampaignItemDependencies` (`dropdeps_postgres.go`) locks the campaign row, then the item row, then each member TARGET row being dropped, in queue order, and re-runs `ValidateDropTarget` and `ClassifyDrop` over the LOCKED rows, so a concurrent `RestartCampaignItem` of a cancelled target serializes with the drop and the drop never commits against a target the restart already reset. Every multi-row campaign writer takes the campaign row first, and every single-row writer locks one item row only, so the order cannot deadlock.
+
+**The recorded drop.** The drop rewrites `depends_on` (`RemoveDependsOn`, persisted order kept) and records one `campaign_item_dropped_dependencies` row per ref (`item_id`, `campaign_id`, `ref`, `shape`, `dropped_at` from the fishhawkd clock). The monotone refresh skips a recorded edge at THREE points, so a tracker that still reports it never re-adds it:
+
+1. **pre-write** — `applyObservedDependencies` reads `ListDroppedDependencies` only once a candidate addition exists and filters it out (`FilterDroppedAdditions`); an addition naming only dropped edges is no addition (no write, no audit row), and the hold, `cycle_members` and the `campaign_dependencies_refreshed` payload are derived from the filtered set;
+2. **under the lock** — `AppendCampaignItems` re-reads the item's dropped refs after the item lock and filters `AddDependencies`, so a drop that commits after the refresh's pre-filter read still wins;
+3. **cached-hold replay** — `excludeDroppedFromHold` filters an unrecorded status hold through the recorded set on every replay (into NEW slices; the gate slot's cached hold is never mutated), so a hold cached before the drop never re-blocks the item. A failed read keeps the hold and warns (failing toward blocked).
+
+**Restart after drop.** Restarting a member after an edge onto it was dropped as `cancelled_member` does NOT restore the edge: the recorded drop makes the refresh skip it permanently, and there is no un-drop in this delivery. An operator who restarts a dropped target must sequence the two items by hand (for example, start the released item only after the restarted target succeeds); the same (item, ref) edge cannot be re-added, because the refresh and the append's under-lock filter both skip a recorded drop. Pinned by `TestDropCampaignItemDependencies_PG_RestartAfterDropDoesNotRestoreEdge` and `TestRefresh_RestartAfterDropDoesNotRestoreEdge`.
+
+**Audit.** Exactly ONE strict `campaign_dependencies_dropped` row (`campaign_id`, `repo`, `item_id`, `issue_ref`, `dropped[] {ref, shape, target_state}`, `depends_on_before`, `depends_on_after`, `reason`, `actor`) is written on the global chain BEFORE commit; a failure rolls the drop back (`ErrDropUnrecorded`, 503 `campaign_audit_unavailable`). The row names the actor and carries the operator's untrusted `reason`, so it is WITHHELD from run-bound readers (`withholdScopeOverlapFromRunBound`, `backend/internal/server/reads.go`) until ADR-106's per-category registry flag lands (E89 #4537).
+
+**Rollback.** Revert the binary first, then migrate down, which drops `campaign_item_dropped_dependencies`. A dropped edge stays absent from `depends_on`, but the reverted refresh has no record of the drop, so it RE-ADDS any dropped edge the tracker still reports; remove the tracker edge too if a release must survive the rollback. The rollback KEEPS the `campaign_dependencies_dropped` category registration (`backend/internal/audit/categories.go`) and its run-bound withhold entry with the `categoryCampaignDependenciesDropped` constant (`backend/internal/server/reads.go`): rows written while the verb was live outlive the revert.
 
 ## Expedited items and the dispatch hold (E83.100 / #4234)
 
@@ -251,6 +263,15 @@ Both campaign item starters — the operator item start (`POST /v0/campaigns/{ca
 **Hand-written pgx, no sqlc (U5).** The child table and its queries are hand-written pgx on the `0106` precedent, ratified at the #5266 plan gate: new `campaign_items` columns would change every sqlc `SELECT *` / `RETURNING *` scan of that table. `queries.sql` and `db/queries.sql.go` are unchanged; a later need for a sqlc query goes through a scope amendment, not a workaround.
 
 **Rollback.** `0119` is additive. Revert the binary first (it reads and writes the table on every start), then migrate down: the down migration drops the table and claims in flight vanish, which a reverted binary never reads.
+
+## Campaign-terminal observer (`TerminalCampaignObservable`, #5935)
+
+`TerminalCampaignObservable.SetCampaignTerminalObserver` (`repository.go`) installs, or with nil clears, a single `TerminalCampaignObserver`. It is optional and off `Repository`, so fakes keep compiling, and `var _ TerminalCampaignObservable = (*postgresRepo)(nil)` pins the production repo. Its consumer is `captainrequest.InstallRetirementHooks` (the ADR-159 D4 `campaign_terminal` predicate).
+
+- **When it fires.** `TransitionCampaign` fires it AFTER its transaction commits, when the committed state `IsTerminal` (succeeded, failed, cancelled), including an idempotent same-state re-application. A refused or rolled-back transition fires nothing, and so does `ReopenCampaignForItemRestart`, which moves a campaign out of `failed`.
+- **Contract.** This mirrors `run.TerminalRunObserver`: synchronous on the caller's goroutine, best-effort (it returns nothing), idempotent. A terminal write outside `TransitionCampaign` is repaired by the captain-request sweep within one `SweepInterval`.
+
+`TestPostgres_TerminalCampaignObserver_FiresPostCommitOnTerminal` pins it. The observer reads the row through the POOL, so it sees the terminal state only post-commit. Observed counterfactuals (#5935): the notify call dropped → RED (no call after `running → cancelled`); the notify moved inside the transaction → RED (the pool read saw `running`); the `IsTerminal` guard dropped → RED (calls on `running` and `paused`).
 
 ## The third campaign source: an approved grooming order (E54.6 / #2238)
 

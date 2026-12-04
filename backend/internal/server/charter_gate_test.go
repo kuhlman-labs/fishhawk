@@ -48,8 +48,10 @@ func mustParseWorkflow(t *testing.T, doc, name string) spec.Workflow {
 // GLOBAL audit entry), so the refusal tests read the fakes AFTER the call
 // returns rather than trusting the error envelope alone.
 //
-// conventionsLoader is a process-wide package var, so every case here swaps it
-// with a t.Cleanup restore and none may call t.Parallel.
+// conventionsLoader is a process-wide package var, so every case that swaps it
+// (stubConventions / installConventions, each with a t.Cleanup restore) stays
+// sequential and none of them may call t.Parallel. Only the cases that never
+// reach the swap run in parallel (#5817).
 
 // groomingSpecYAML is a minimal workflow that PRODUCES a grooming report. The
 // workflow key is deliberately NOT `backlog_grooming`: the gate discriminates
@@ -329,6 +331,7 @@ func TestCharterGate_AuditAppendFailure_RefusalStands(t *testing.T) {
 // itself: it keys on the PRODUCED ARTIFACT, so a rename cannot evade it and a
 // workflow named backlog_grooming that produces no report does not trip it.
 func TestWorkflowRequiresCharter_StructuralDiscriminator(t *testing.T) {
+	t.Parallel()
 	grooming := mustParseWorkflow(t, groomingSpecYAML, "tidy_the_backlog")
 	if !WorkflowRequiresCharter(grooming) {
 		t.Error("WorkflowRequiresCharter = false for a workflow producing grooming_report, want true")
@@ -734,6 +737,7 @@ func TestCharterGate_CampaignSeam_NonGroomingWithoutCharter_Admits(t *testing.T)
 // regex misses an aliased receiver and a multi-line call), keyed by enclosing
 // function, and FAIL-CLOSED on a parse error.
 func TestCharterGate_EveryCreateRunForTriggerCallerIsGated(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(pkgSrcDir, "..", "..") // backend/
 
 	// The gate calls that discharge the obligation. Both arms consume the same
@@ -840,6 +844,7 @@ func TestCharterGate_EveryCreateRunForTriggerCallerIsGated(t *testing.T) {
 // MsgCharterConventionsUnreadableSuffix and the conventions_unavailable
 // expectation goes RED.
 func TestCharterRefusalMessage_Golden(t *testing.T) {
+	t.Parallel()
 	const base = "workflow tidy_the_backlog in octo/repo produces a grooming report, but no backlog charter is declared: a grooming run ranks the backlog against the charter's rubric, and there is no unanchored-grooming mode. Declare a `charter:` block with its `path:` key in .fishhawk/work-management.yaml pointing at the checked-in charter document (conventionally .fishhawk/charter.md), then start the run again."
 	const unavailableSuffix = " The work-management conventions could not be read for this repo, and an unreadable conventions file is refused rather than assumed to declare a charter."
 
@@ -912,6 +917,7 @@ func mintViaCreateRunForTrigger(t *testing.T, p CreateRunForTriggerParams) *run.
 // COUNTERFACTUAL: delete `createParams.RequiresCharter = &requiresCharter` in
 // CreateRunForTrigger and every cell goes RED on the nil check.
 func TestCharterGate_CreateRunPersistsGroomingDetermination(t *testing.T) {
+	t.Parallel()
 	grooming := mustParseWorkflow(t, groomingSpecYAML, "tidy_the_backlog")
 	ordinary := mustParseWorkflow(t, nonGroomingSpecYAML, "feature_change")
 	ref := "issue:2806"
@@ -958,6 +964,7 @@ func TestCharterGate_CreateRunPersistsGroomingDetermination(t *testing.T) {
 // rendering `null` or a fabricated `false` — the operator-visible distinction
 // between "decided non-grooming" and "no determination recorded".
 func TestRunResponse_RequiresCharterRendersTriState(t *testing.T) {
+	t.Parallel()
 	tr, fa := true, false
 	cases := []struct {
 		name string

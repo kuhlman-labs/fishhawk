@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -2902,9 +2903,37 @@ printf '%s %s %s %s\n' "$1" "$FISHHAWK_PREVIEW_SHA" "$FISHHAWK_PREVIEW_TARGET_HO
 			t.Setenv(previewTeardownCmdEnv, teardown)
 		}
 		withFakeInvoker(t, &fakeInvoker{canned: agent.Result{OK: true, StructuredOutput: []byte(passedVerdict)}})
+		// Supply switch pinned off so the deprecation line's runner-side
+		// precondition is deterministic (ADR-160 D4, #5990).
+		t.Setenv(specProvisionersEnv, "")
 		var stderr strings.Builder
 		if got := run(args, &stderr); got != exitOK {
 			t.Fatalf("run = %d, want exitOK:\n%s", got, stderr.String())
+		}
+		// A resolution through either deprecated source, on a runner dispatched
+		// with a working_dir (--working-dir above), names target.provision as
+		// the replacement and the supply switch as the precondition — names
+		// only, never the hook commands.
+		wantSource := provisionerSourceLegacyEnv
+		if declared {
+			wantSource = provisionerSourceSpec
+		}
+		dep := gateEventLine(t, stderr.String(), acceptanceEventProvisionerDeprecatedSource)
+		var depEv struct {
+			Source       string `json:"source"`
+			Replacement  string `json:"replacement"`
+			Precondition string `json:"precondition"`
+		}
+		if err := json.Unmarshal([]byte(dep), &depEv); err != nil {
+			t.Fatalf("decode %s: %v: %s", acceptanceEventProvisionerDeprecatedSource, err, dep)
+		}
+		if depEv.Source != wantSource || depEv.Replacement != specProvisionReplacement ||
+			depEv.Precondition != specProvisionersEnv+"="+specProvisionersEnabledValue {
+			t.Errorf("deprecated_source = %+v, want source %q, replacement %q, precondition %s=%s: %s",
+				depEv, wantSource, specProvisionReplacement, specProvisionersEnv, specProvisionersEnabledValue, dep)
+		}
+		if strings.Contains(dep, stub) || strings.Contains(dep, logPath) {
+			t.Errorf("deprecated_source must never carry a hook command: %s", dep)
 		}
 		b, err := os.ReadFile(logPath)
 		if err != nil {
@@ -2952,6 +2981,329 @@ func TestRun_AcceptanceStage_DeclaredProvisionWithoutTeardown_NamesRegistryVar(t
 	}
 	if strings.Contains(line, previewCmdEnv) || strings.Contains(line, "scripts/dev") {
 		t.Errorf("teardown-missing for a declared provisioner must not name the legacy variable or a tool: %s", line)
+	}
+}
+
+// --- Spec-declared provisioner (ADR-160 D2/D3/D4/D7, #5990) run()-level ----
+
+// specProvisionPromptJSON is a raw acceptance prompt body carrying an
+// acceptance_provision block, as the backend serves it (#5989).
+func specProvisionPromptJSON(host, headSHA string, argv []string, repo string) string {
+	b, err := json.Marshal(map[string]any{
+		"stage_id":                     "22222222-3333-4444-5555-666666666666",
+		"stage_type":                   "acceptance",
+		"prompt":                       "Validate the running instance against the criteria.",
+		"prompt_hash":                  "deadbeef",
+		"acceptance_criteria_ids":      []string{"AC1"},
+		"egress_target_hosts":          []string{host},
+		"acceptance_expected_head_sha": headSHA,
+		"acceptance_provision":         map[string]any{"argv": argv, "repo": repo},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return string(b)
+}
+
+// specProvisionBackend is an httptest backend serving a signing key and
+// promptJSON on /prompt. It records the RunnerCapabilitiesHeader of every
+// request by path; every other path answers 404.
+type specProvisionBackend struct {
+	srv  *httptest.Server
+	mu   sync.Mutex
+	caps map[string][]string
+}
+
+func newSpecProvisionBackend(t *testing.T, promptJSON string) *specProvisionBackend {
+	t.Helper()
+	b := &specProvisionBackend{caps: map[string][]string{}}
+	b.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b.mu.Lock()
+		b.caps[r.URL.Path] = append(b.caps[r.URL.Path], r.Header.Get(upload.RunnerCapabilitiesHeader))
+		b.mu.Unlock()
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/signing-key"):
+			_, priv, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Error(err)
+				http.Error(w, "keygen", 500)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"run_id":      "11111111-2222-3333-4444-555555555555",
+				"public_key":  base64.StdEncoding.EncodeToString(priv.Public().(ed25519.PublicKey)),
+				"private_key": base64.StdEncoding.EncodeToString(priv),
+				"issued_at":   time.Date(2026, 7, 2, 12, 0, 0, 0, time.UTC),
+				"expires_at":  time.Date(2026, 7, 2, 12, 30, 0, 0, time.UTC),
+			})
+		case strings.HasSuffix(r.URL.Path, "/prompt"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(promptJSON))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(b.srv.Close)
+	return b
+}
+
+// promptCaps returns the capability header of every /prompt fetch.
+func (b *specProvisionBackend) promptCaps() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []string
+	for path, caps := range b.caps {
+		if strings.HasSuffix(path, "/prompt") {
+			out = append(out, caps...)
+		}
+	}
+	return out
+}
+
+// allCaps returns the non-empty capability header of every request.
+func (b *specProvisionBackend) allCaps() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []string
+	for _, caps := range b.caps {
+		for _, c := range caps {
+			if c != "" {
+				out = append(out, c)
+			}
+		}
+	}
+	return out
+}
+
+// runSpecProvisionRun runs an acceptance stage against backend through the
+// PRODUCTION newUploadClient (not overridden), so the client the runner itself
+// constructs is the one that advertises and decodes.
+func runSpecProvisionRun(t *testing.T, backendURL, repo string, invoker *fakeInvoker) (int, string) {
+	t.Helper()
+	withFakeInvoker(t, invoker)
+	var stderr strings.Builder
+	got := run([]string{
+		"--run-id", "11111111-2222-3333-4444-555555555555",
+		"--backend-url", backendURL,
+		"--workflow", "feature_change",
+		"--stage", "acceptance",
+		"--stage-id", "22222222-3333-4444-5555-666666666666",
+		"--fetch-prompt",
+		"--working-dir", repo,
+		"--upload-trace",
+	}, &stderr)
+	return got, stderr.String()
+}
+
+// specProvisionRunRepo is a committed git repository for a run()-level spec
+// provisioner test, with origin set when non-empty, and its HEAD. The tests
+// expect the HEAD as the merge-candidate head, so the acceptance-tree object
+// is local and nothing is ever fetched.
+func specProvisionRunRepo(t *testing.T, origin string) (repo, head string) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	repo, runGit := compileGateRepo(t)
+	mustWrite(t, filepath.Join(repo, "README.md"), "hello\n")
+	runGit("add", "-A")
+	runGit("commit", "-m", "initial")
+	if origin != "" {
+		runGit("remote", "add", "origin", origin)
+	}
+	return repo, gitHead(t, repo)
+}
+
+// TestRun_SpecProvisionerCapability_HeaderFollowsSwitch: the PRODUCTION
+// newUploadClient advertises spec-provisioner on the prompt fetch exactly when
+// FISHHAWK_RUNNER_SPEC_PROVISIONERS is "1" (ADR-160 D3), and every request the
+// run sends carries the same capability value (one runner, one answer).
+func TestRun_SpecProvisionerCapability_HeaderFollowsSwitch(t *testing.T) {
+	for _, tc := range []struct {
+		name, value string
+		want        bool
+	}{
+		{"switch_on", "1", true},
+		{"switch_unset", "", false},
+		{"switch_true_is_not_on", "true", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pinAcceptanceModelCredentials(t, "", "", "")
+			clearLegacyPreviewEnv(t)
+			t.Setenv(specProvisionersEnv, tc.value)
+			repo, head := specProvisionRunRepo(t, "")
+			healthz, _ := healthzServer(t, 200, `{"git_sha":"`+head+`"}`)
+			// The repo has no origin, so with the switch on the stage stops at
+			// the checkout check, and with it off at the supply refusal: both
+			// pre-spawn, so the run ends fast either way.
+			backend := newSpecProvisionBackend(t, specProvisionPromptJSON(hostOf(healthz), head, []string{"/bin/true"}, specTestRepo))
+			invoker := &fakeInvoker{canned: agent.Result{OK: true, StructuredOutput: []byte(passedVerdict)}}
+			_, out := runSpecProvisionRun(t, backend.srv.URL, repo, invoker)
+
+			prompt := backend.promptCaps()
+			if len(prompt) == 0 {
+				t.Fatalf("no prompt fetch reached the backend:\n%s", out)
+			}
+			for _, caps := range prompt {
+				if got := slices.Contains(strings.Split(caps, ","), upload.CapabilitySpecProvisioner); got != tc.want {
+					t.Errorf("prompt fetch capability header %q: advertises %s = %t, want %t", caps, upload.CapabilitySpecProvisioner, got, tc.want)
+				}
+			}
+			for _, caps := range backend.allCaps() {
+				if caps != prompt[0] {
+					t.Errorf("capability header %q differs from the prompt fetch's %q: every client must advertise consistently", caps, prompt[0])
+				}
+			}
+			if invoker.callIdx != 0 {
+				t.Errorf("agent invoked %d times, want 0 (pre-spawn stop)", invoker.callIdx)
+			}
+		})
+	}
+}
+
+// TestRun_AcceptanceStage_SpecProvision_JSONToGate: acceptance_provision
+// travels from raw prompt JSON through the production client's decode,
+// acceptanceReplayInputs and the gate-config selection into the gate. With
+// the supply switch unset the runner refuses spec_provisioner_capability_missing
+// itself (even though this backend served the block), the agent never runs,
+// and the legacy pair — set to a marker-writing sentinel — never runs either.
+func TestRun_AcceptanceStage_SpecProvision_JSONToGate(t *testing.T) {
+	pinAcceptanceModelCredentials(t, "", "", "")
+	t.Setenv(specProvisionersEnv, "")
+	repo, head := specProvisionRunRepo(t, specTestOrigin)
+	marker := filepath.Join(t.TempDir(), "legacy-ran")
+	clearLegacyPreviewEnv(t)
+	t.Setenv(previewCmdEnv, "echo legacy >> '"+marker+"'")
+	t.Setenv(previewTeardownCmdEnv, "echo legacy-teardown >> '"+marker+"'")
+	healthz, _ := healthzServer(t, 200, `{"git_sha":"`+head+`"}`)
+	backend := newSpecProvisionBackend(t, specProvisionPromptJSON(hostOf(healthz), head, []string{"./bin/provision"}, specTestRepo))
+	invoker := &fakeInvoker{canned: agent.Result{OK: true, StructuredOutput: []byte(passedVerdict)}}
+
+	got, out := runSpecProvisionRun(t, backend.srv.URL, repo, invoker)
+	if got != exitFailure {
+		t.Fatalf("run = %d, want exitFailure (supply switch off):\n%s", got, out)
+	}
+	failed := gateEventLine(t, out, "runner_failed")
+	if !strings.Contains(failed, `"reason":"`+acceptanceReasonSpecProvisionerSupplyOff+`","category":"C"`) ||
+		!strings.Contains(failed, specProvisionersEnv+"=1") {
+		t.Errorf("runner_failed must be category-C %s naming %s=1: %s", acceptanceReasonSpecProvisionerSupplyOff, specProvisionersEnv, failed)
+	}
+	if invoker.callIdx != 0 {
+		t.Errorf("agent invoked %d times, want 0", invoker.callIdx)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		b, _ := os.ReadFile(marker)
+		t.Errorf("the legacy pair ran on a target.provision stage (fallback): %q", b)
+	}
+	if strings.Contains(out, acceptanceEventProvisionerDeprecatedSource) {
+		t.Errorf("a target.provision stage must not resolve through a deprecated source:\n%s", out)
+	}
+}
+
+// TestRun_AcceptanceStage_SpecProvision_ExecutesArgvAndTearsDown: with the
+// switch on and a dispatch checkout whose origin names the served repository
+// (case-folded), run() executes the served argv directly in the checkout,
+// verifies the target, spawns the agent, then runs teardown_argv. The legacy
+// pair (a sentinel) is shadowed, and no argv element reaches the runner log.
+func TestRun_AcceptanceStage_SpecProvision_ExecutesArgvAndTearsDown(t *testing.T) {
+	repo, fu, args := acceptanceStageSetup(t)
+	fixtureGit(t, repo, "remote", "add", "origin", specTestOrigin)
+	head := gitHead(t, repo)
+	t.Setenv(specProvisionersEnv, "1")
+	clearLegacyPreviewEnv(t)
+	sentinel := filepath.Join(t.TempDir(), "legacy-ran")
+	t.Setenv(previewCmdEnv, "echo legacy >> '"+sentinel+"'")
+
+	record := filepath.Join(t.TempDir(), "record")
+	writeExec(t, filepath.Join(repo, "bin", "prov-SENTINELA"),
+		`printf 'provision [%s] [%s] [%s] %s %s\n' "$1" "$2" "$3" "$FISHHAWK_PREVIEW_SHA" "$(pwd -P)" >> '`+record+`'`)
+	writeExec(t, filepath.Join(repo, "bin", "down-SENTINELB"),
+		`printf 'teardown [%s] %s\n' "$1" "$(pwd -P)" >> '`+record+`'`)
+	ts, _ := healthzServer(t, 200, `{"git_sha":"`+head+`"}`)
+	fu.promptResp.EgressTargetHosts = []string{hostOf(ts)}
+	fu.promptResp.AcceptanceExpectedHeadSHA = head
+	fu.promptResp.AcceptanceProvision = &upload.AcceptanceProvision{
+		Argv:         []string{"./bin/prov-SENTINELA", "lit eral-SENTINELC", "$(touch PWNED-SENTINELD)", "*"},
+		TeardownArgv: []string{"./bin/down-SENTINELB", "x-SENTINELE"},
+		Repo:         specTestRepo,
+	}
+	invoker := &fakeInvoker{canned: agent.Result{OK: true, StructuredOutput: []byte(passedVerdict)}}
+	withFakeInvoker(t, invoker)
+
+	var stderr strings.Builder
+	if got := run(args, &stderr); got != exitOK {
+		t.Fatalf("run = %d, want exitOK:\n%s", got, stderr.String())
+	}
+	out := stderr.String()
+	if invoker.callIdx != 1 {
+		t.Errorf("agent invoked %d times, want 1", invoker.callIdx)
+	}
+	realRepo, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "provision [lit eral-SENTINELC] [$(touch PWNED-SENTINELD)] [*] " + head + " " + realRepo + "\n" +
+		"teardown [x-SENTINELE] " + realRepo + "\n"
+	if got := readMarker(t, record); got != want {
+		t.Errorf("hooks ran as %q, want %q (literal argv, cwd = dispatch checkout, provision before teardown)", got, want)
+	}
+	if _, err := os.Stat(filepath.Join(realRepo, "PWNED-SENTINELD")); err == nil {
+		t.Error("an argv element was shell-interpreted")
+	}
+	if _, err := os.Stat(sentinel); err == nil {
+		t.Error("the legacy pair ran on a target.provision stage")
+	}
+	assertProvisionerResolved(t, out, "", provisionerSourceSpecArgv)
+	gateEventLine(t, out, "acceptance_target_verified")
+	if strings.Contains(out, "SENTINEL") {
+		t.Errorf("an argv element reached the runner log:\n%s", out)
+	}
+	if strings.Contains(out, acceptanceEventProvisionerDeprecatedSource) {
+		t.Errorf("spec_argv is not a deprecated source:\n%s", out)
+	}
+	if fu.gotAcceptanceArgs == nil {
+		t.Error("ShipAcceptance was not called on the verified path")
+	}
+}
+
+// TestRun_AcceptanceStage_SpecProvision_CheckoutMismatch_FailsPreSpawn: with
+// the switch on, a dispatch checkout whose origin names another repository
+// fails category-C acceptance_provisioner_checkout_mismatch before either hook
+// or the agent runs, although the target would verify.
+func TestRun_AcceptanceStage_SpecProvision_CheckoutMismatch_FailsPreSpawn(t *testing.T) {
+	repo, fu, args := acceptanceStageSetup(t)
+	fixtureGit(t, repo, "remote", "add", "origin", "https://example.invalid/other/widgets.git")
+	head := gitHead(t, repo)
+	t.Setenv(specProvisionersEnv, "1")
+	clearLegacyPreviewEnv(t)
+	marker := filepath.Join(t.TempDir(), "provisioned")
+	stub := filepath.Join(t.TempDir(), "provision")
+	appendMarkerScript(t, stub, marker, "provision")
+	ts, _ := healthzServer(t, 200, `{"git_sha":"`+head+`"}`)
+	fu.promptResp.EgressTargetHosts = []string{hostOf(ts)}
+	fu.promptResp.AcceptanceExpectedHeadSHA = head
+	fu.promptResp.AcceptanceProvision = &upload.AcceptanceProvision{Argv: []string{stub}, TeardownArgv: []string{stub}, Repo: specTestRepo}
+	invoker := &fakeInvoker{canned: agent.Result{OK: true, StructuredOutput: []byte(passedVerdict)}}
+	withFakeInvoker(t, invoker)
+
+	var stderr strings.Builder
+	if got := run(args, &stderr); got != exitFailure {
+		t.Fatalf("run = %d, want exitFailure:\n%s", got, stderr.String())
+	}
+	failed := gateEventLine(t, stderr.String(), "runner_failed")
+	if !strings.Contains(failed, `"reason":"`+acceptanceReasonProvisionerCheckoutMismatch+`","category":"C"`) ||
+		!strings.Contains(failed, specTestRepo) {
+		t.Errorf("runner_failed must be category-C %s naming the run's repository: %s", acceptanceReasonProvisionerCheckoutMismatch, failed)
+	}
+	if invoker.callIdx != 0 {
+		t.Errorf("agent invoked %d times, want 0", invoker.callIdx)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("a hook ran despite the checkout mismatch")
+	}
+	if fu.gotAcceptanceArgs != nil {
+		t.Error("ShipAcceptance must not be called on a pre-spawn refusal")
 	}
 }
 

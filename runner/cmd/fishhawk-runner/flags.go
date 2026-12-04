@@ -185,11 +185,15 @@ type config struct {
 	// runner/cmd/fishhawk-runner/README.md.
 	sliceGate *upload.SliceGateConfig
 
-	// scopedPrepass is set at runtime (not a flag) by run() from
-	// FISHHAWK_GATE_SCOPED_PREPASS (#5693, gateScopedPrepassEnvVar): auto,
-	// always or never. The zero value "" behaves as auto (skip the #3315 scoped
-	// pre-pass until a fix agent re-invoke has run), so a config{} literal gets
-	// the production default. An unknown value fails startup as a config error.
+	// scopedPrepass is set at runtime (not a flag) by run(): auto, always or
+	// never (#5693). On a verify-gated implement stage it is the served spec
+	// field executor.verify.scoped_prepass (#6000, resolveScopedPrepass), else
+	// the deprecated FISHHAWK_GATE_SCOPED_PREPASS host fallback
+	// (gateScopedPrepassEnvVar), else auto; no --verify-* flag overrides it.
+	// The zero value "" behaves as auto (skip the #3315 scoped pre-pass until a
+	// fix agent re-invoke has run), so a config{} literal gets the production
+	// default. An unknown host value fails startup as a config error; an
+	// unknown served value refuses the stage after the prompt fetch.
 	// Read only by runVerifyFixLoop.
 	scopedPrepass scopedPrepassMode
 

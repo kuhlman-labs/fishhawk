@@ -1,0 +1,14 @@
+id: scenario:issue-6009/agent-bearer-refused-on-both-exports
+statement: 'An operator-agent bearer token (subject operator-agent/operator-role-v0) holding read:audit-export, and a run-bound fhm_ token, each get HTTP 403 with error.code audit_export_requires_human on BOTH GET /v0/audit/export and GET /v0/audit/export.csv. The response body carries no audit payload: no runs map, no audit_entries, no CSV rows. The error message names the remedy (a human token or session, or GET /v0/audit).'
+verify_hint: 'HTTP surface on the localhost preview: issue an operator-agent token with read:audit-export (fishhawkd token issue --subject operator-agent/operator-role-v0) and use a run-bound fhm_ token. GET both export paths with each and observe 403, the error.code and a body without runs/audit_entries/CSV rows. Decided at the HTTP surface; also decided by TestExportSurfaces_AgentBearerRefused.'
+steps: '1) POST http://localhost:8090/v0/dev/fixtures {"scenario":"plan-gate-parked"}; read run_id from the 201 body. 2) POST /v0/runs/{run}/signing-key {}; POST /v0/dev/sign with body ''{}'' and header X-Fishhawk-Dev-Private-Key; POST /v0/runs/{run}/mcp-token with X-Fishhawk-Signature to mint a run-bound fhm_ bearer. 3) GET /v0/audit/export and GET /v0/audit/export.csv with [REDACTED:authorization-bearer]…. 4) Operator-agent half (Posture B, because the verify_hint names the test and an operator-agent token cannot be minted without the preview DB): in the sanctioned checkout ran cd backend && go test ./internal/server -run ''TestExportSurfaces_AgentBearerRefused|TestAuditExport_AgentSubjectsRefusedBeforeAnyRead'' -count=1 -v.'
+assertions:
+    expected: 403 with audit_export_requires_human on both exports for both agent token classes, no audit payload, and a remedy that names a human token or GET /v0/audit.
+    observed_at_record: Both paths returned HTTP 403 with body {"error":{"code":"audit_export_requires_human","message":"...use a human token or Web UI session, or read GET /v0/audit...","details":{"remedy":"a human token or Web UI session, or GET /v0/audit","subject":"mcp:run:<uuid>"}}}. The body had no runs map, no audit_entries and no CSV rows. Anonymous requests got 401 authentication_required. TestExportSurfaces_AgentBearerRefused passed for operator-agent-scoped, run-bound-scoped and run-bound-without-scope on both export-json and export-csv. TestAuditExport_AgentSubjectsRefusedBeforeAnyRead passed.
+    repro_handle: 'curl -H ''Authorization: Bearer <fhm_ from plan-gate-parked>'' http://localhost:8090/v0/audit/export.csv'
+origin:
+    issue: 6009
+    pr: 6051
+    run_id: 4597a497-1aeb-41f6-8afa-bdfc8f792018
+    head_sha: 3fba92db10484c2e71b1dc267fe86e6d49ce241d
+    recorded_at: 2026-12-04T06:41:38Z

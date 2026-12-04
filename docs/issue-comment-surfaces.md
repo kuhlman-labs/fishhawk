@@ -2955,11 +2955,13 @@ Notes:
   caller (#5936): each payload is replaced by the reference members and the
   whole stored payload inside the envelope, so no question, detail, command
   or note reaches a reader there as a structured member. The compliance
-  export (`GET /v0/audit/export` and `.csv`, scope `read:audit-export`, which
-  default operator credentials hold) still returns them raw and
-  un-enveloped. No production writer exists yet. The first one (#5934) must
+  export (`GET /v0/audit/export` and `.csv`, scope `read:audit-export`)
+  returns them raw, so it refuses every agent identity `403
+  audit_export_requires_human` before the scope check and any read (#6009);
+  a human token or session keeps the complete chain. No production writer
+  exists yet. The first one (#5934) must
   add the run-bound and seat withhold (a `withholdScopeOverlapFromRunBound`
-  entry) or the ADR-106 classification, and classify the export path, before
+  entry) or the ADR-106 classification before
   it ships.
 - The in-flight advisory pass kind — `upkeep_inflight_pass_completed` (E80.6 /
   #3763) — is an **internal, audit-only category, not an issue-comment

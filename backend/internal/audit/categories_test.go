@@ -196,6 +196,16 @@ func TestKnownCategories_CampaignDriverActAwaitingOperator(t *testing.T) {
 	}
 }
 
+// TestKnownCategories_CampaignDependenciesDropped pins the #4512 edge-drop
+// category: server/campaign_drop_dependencies.go appends it before commit and
+// fails the drop closed when it cannot, so an unregistered category would
+// redden TestKnownCategoriesCoversEmittedCategories and be un-awaitable.
+func TestKnownCategories_CampaignDependenciesDropped(t *testing.T) {
+	if !IsKnownCategory("campaign_dependencies_dropped") {
+		t.Fatal("campaign_dependencies_dropped is not in KnownCategories; fishhawk_await_audit would reject a wait armed on it")
+	}
+}
+
 // TestKnownCategories_StallWatchPages pins the two #5497 stall-watch page
 // categories: server/stall_watch.go and server/stall_watch_children.go append
 // them, and an unregistered category would redden

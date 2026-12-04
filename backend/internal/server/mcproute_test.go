@@ -112,6 +112,7 @@ func loopbackLookup(string) ([]net.IP, error) { return []net.IP{net.ParseIP("127
 // every interface per net.Listen's documented behaviour, so it must be
 // reported non-loopback and NOT clamped to 127.0.0.1.
 func TestMCPLoopbackHost(t *testing.T) {
+	t.Parallel()
 	lookupErr := errors.New("dns is down")
 	mixed := func(string) ([]net.IP, error) {
 		return []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("192.0.2.7")}, nil
@@ -171,6 +172,7 @@ func TestMCPLoopbackHost(t *testing.T) {
 // reason net.JoinHostPort is used instead of concatenation: "::1"+":8080"
 // would produce the unparseable "http://::1:8080".
 func TestMCPSelfURLDerivation(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name     string
 		addr     string
@@ -218,6 +220,7 @@ func TestMCPSelfURLDerivation(t *testing.T) {
 // pinned IP — is TestMCPRoute_SelfURLPinnedToResolvedIP in
 // mcproute_integration_test.go.
 func TestResolveMCPRouteState_PinsResolvedLoopbackIP(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	flipped := false
 	lookup := func(string) ([]net.IP, error) {
@@ -257,6 +260,7 @@ func TestResolveMCPRouteState_PinsResolvedLoopbackIP(t *testing.T) {
 // The end-to-end companion — Start actually binding the pinned literal — is
 // TestMCPRoute_StartBindsPinnedLoopbackIP below.
 func TestResolveMCPRouteState_PinsListenAddr(t *testing.T) {
+	t.Parallel()
 	st := resolveMCPRouteState(
 		Config{Addr: "flipflop.test:8080", MCPServerFactory: testMCPServerFactory},
 		oauthASState{}, loopbackLookup)
@@ -284,6 +288,7 @@ func TestResolveMCPRouteState_PinsListenAddr(t *testing.T) {
 // switched off) must bind EXACTLY the address it configured, so this change
 // cannot move a non-MCP deployment's listener.
 func TestMCPRoute_ListenAddrUntouchedWhenRouteNotServed(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		cfg  Config
@@ -314,6 +319,7 @@ func TestMCPRoute_ListenAddrUntouchedWhenRouteNotServed(t *testing.T) {
 // surface off-host behind a route that still reported itself loopback-only.
 // A clean bind on the pinned literal is the proof.
 func TestMCPRoute_StartBindsPinnedLoopbackIP(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	construction := true
 	lookup := func(string) ([]net.IP, error) {
@@ -370,6 +376,7 @@ func (a stringAddr) String() string { return string(a) }
 // disagrees with the verdict resolved at New(), the whole listener fails
 // closed rather than serving a bare-bearer tool surface off-host.
 func TestVerifyMCPListenerLoopback(t *testing.T) {
+	t.Parallel()
 	enabled := mcpRouteState{mode: mcpRouteEnabled, listenAddr: "127.0.0.1:8080"}
 	tests := []struct {
 		name    string
@@ -421,6 +428,7 @@ func TestVerifyMCPListenerLoopback(t *testing.T) {
 // resolveMCPRouteState: every rejected shape is a 503 diagnosis, and an
 // accepted one is rewritten to its resolved loopback IP.
 func TestResolveMCPRouteState_SelfURLValidation(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name    string
 		selfURL string
@@ -493,6 +501,7 @@ func TestResolveMCPRouteState_SelfURLValidation(t *testing.T) {
 // fishhawkd's job (TestResolveMCPRouteMode in cmd/fishhawkd); this layer is
 // deliberately permissive so an embedder's zero Config still serves.
 func TestNormalizeMCPRoute(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ in, want string }{
 		{"", "on"}, {"on", "on"}, {"ON", "on"}, {"off", "off"},
 		{"OFF", "off"}, {" off ", "off"}, {"anything-else", "on"},
@@ -511,6 +520,7 @@ func TestNormalizeMCPRoute(t *testing.T) {
 // registering every leg on handleMCP is what makes a disabled route report
 // itself consistently instead of one leg 404ing as "unrouted".
 func TestMCPRoute_Off_404(t *testing.T) {
+	t.Parallel()
 	s, token := mcpTestServer(t, Config{Addr: "127.0.0.1:8080", MCPRoute: "off"})
 	for _, m := range []string{http.MethodPost, http.MethodGet, http.MethodDelete} {
 		t.Run(m, func(t *testing.T) {
@@ -543,6 +553,7 @@ func TestMCPRoute_Off_404(t *testing.T) {
 // tool list. The listener here is loopback, so the address ladder would
 // otherwise have let the request through.
 func TestMCPRoute_NoServerFactory_503(t *testing.T) {
+	t.Parallel()
 	repo, token := mcpTestTokens(t)
 	s := New(Config{Addr: "127.0.0.1:8080", APITokenRepo: repo})
 	if s.mcpHandler != nil {
@@ -569,6 +580,7 @@ func TestMCPRoute_NoServerFactory_503(t *testing.T) {
 // REACHABLE: it is diagnosed ahead of the loopback predicate, which would
 // otherwise swallow every unparseable address into a 403.
 func TestMCPRoute_MalformedAddr_503(t *testing.T) {
+	t.Parallel()
 	for _, addr := range []string{"nonsense", "::::", "127.0.0.1:80:90"} {
 		t.Run(addr, func(t *testing.T) {
 			s, token := mcpTestServer(t, Config{Addr: addr})
@@ -595,6 +607,7 @@ func TestMCPRoute_MalformedAddr_503(t *testing.T) {
 // row is the shipped FISHHAWKD_ADDR default and must never silently flip to
 // loopback.
 func TestMCPRoute_NonLoopbackListener_403(t *testing.T) {
+	t.Parallel()
 	for _, addr := range []string{":8080", "0.0.0.0:8080", "192.0.2.1:8080", "[::]:8080"} {
 		t.Run(addr, func(t *testing.T) {
 			s, token := mcpTestServer(t, Config{Addr: addr})
@@ -623,6 +636,7 @@ func TestMCPRoute_NonLoopbackListener_403(t *testing.T) {
 // LOOPBACK listener, so the only thing that can produce the 503 is the self
 // URL — the branch would be unreachable if the listener check absorbed it.
 func TestMCPRoute_NonLoopbackSelfURL_503(t *testing.T) {
+	t.Parallel()
 	s, token := mcpTestServer(t, Config{
 		Addr:        "127.0.0.1:8080",
 		MCPSelfURL:  "https://evil.example.com",
@@ -649,6 +663,7 @@ func TestMCPRoute_NonLoopbackSelfURL_503(t *testing.T) {
 // self URL whose resolution FAILS refuses rather than being accepted
 // unclassified.
 func TestMCPRoute_SelfURLLookupFailure_503(t *testing.T) {
+	t.Parallel()
 	s, token := mcpTestServer(t, Config{
 		Addr:        "127.0.0.1:8080",
 		MCPSelfURL:  "http://mcp.internal:8080",
@@ -672,6 +687,7 @@ func TestMCPRoute_SelfURLLookupFailure_503(t *testing.T) {
 // diagnosis, not the 403 loopback refusal — the route cannot classify the
 // address at all.
 func TestMCPRoute_ListenerLookupFailure_503(t *testing.T) {
+	t.Parallel()
 	s, token := mcpTestServer(t, Config{
 		Addr:        "broken.internal:8080",
 		mcpLookupIP: func(string) ([]net.IP, error) { return nil, errors.New("nxdomain") },
@@ -709,6 +725,7 @@ func mcpAuthEnvelope(t *testing.T, s *Server, decorate func(*http.Request)) (int
 // be refused, and asserts the MISSING and UNKNOWN bearer cases return a
 // BYTE-IDENTICAL envelope: discriminating them would leak token validity.
 func TestMCPRoute_AuthGate_401(t *testing.T) {
+	t.Parallel()
 	sessions, cookie := mcpTestSession(t)
 	tokenRepo, _ := mcpTestTokens(t)
 	s := New(Config{Addr: "127.0.0.1:8080", APITokenRepo: tokenRepo, AuthRepo: sessions,
@@ -754,6 +771,7 @@ func TestMCPRoute_AuthGate_401(t *testing.T) {
 // handleMCP, which refuses it 401 on its own terms — so the exemption can
 // never become a browser-driven CSRF path onto the tool surface.
 func TestMCPRoute_CookieSessionReachesHandlerNotCSRF(t *testing.T) {
+	t.Parallel()
 	if !csrfExemptPath("/mcp") {
 		t.Fatal("/mcp is not csrf-exempt; this test's premise is gone")
 	}
@@ -775,6 +793,7 @@ func TestMCPRoute_CookieSessionReachesHandlerNotCSRF(t *testing.T) {
 // TestMCPRoute_BearerBypassesCSRF asserts a bearer POST and a bearer DELETE
 // with no X-CSRF-Token are not rejected by the CSRF middleware.
 func TestMCPRoute_BearerBypassesCSRF(t *testing.T) {
+	t.Parallel()
 	s, token := mcpTestServer(t, Config{Addr: "127.0.0.1:8080"})
 
 	// A conforming 2026-07-28 tools/list POST: the per-tool authorization gate
@@ -810,6 +829,7 @@ func TestMCPRoute_BearerBypassesCSRF(t *testing.T) {
 // standalone SSE stream, so GET answers the streamable-HTTP spec's
 // prescribed 405 with an Allow header (RFC 9110 §15.5.6).
 func TestMCPRoute_GET_405WithAllow(t *testing.T) {
+	t.Parallel()
 	s, token := mcpTestServer(t, Config{Addr: "127.0.0.1:8080"})
 	req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
 	req.Header.Set("Accept", "text/event-stream")
@@ -838,6 +858,7 @@ func TestMCPRoute_GET_405WithAllow(t *testing.T) {
 // per-request token binding this route's security argument rests on no
 // longer holds.
 func TestMCPRoute_DELETE_405WithAllow(t *testing.T) {
+	t.Parallel()
 	s, token := mcpTestServer(t, Config{Addr: "127.0.0.1:8080"})
 	req := httptest.NewRequest(http.MethodDelete, "/mcp", nil)
 	req.Header.Set("Mcp-Session-Id", "fabricated-session")
@@ -862,6 +883,7 @@ func TestMCPRoute_DELETE_405WithAllow(t *testing.T) {
 // mcpserver.NewServer registers directly. A COUNT would pass a forked list of
 // the same size; the set is what proves there is ONE registration path.
 func TestMCPRoute_ToolRegistryParity(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ts := httptest.NewServer(nil)
 	defer ts.Close()
@@ -924,6 +946,7 @@ func mcpToolNamesDirect(t *testing.T, ctx context.Context) map[string]bool {
 // resolver outage must not be able to intermittently flip a serving route to
 // 403, and no caller should pay a blocking lookup.
 func TestMCPRoute_LoopbackVerdictResolvedOnce(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	calls := 0
 	lookup := func(string) ([]net.IP, error) {
@@ -958,6 +981,7 @@ func TestMCPRoute_LoopbackVerdictResolvedOnce(t *testing.T) {
 // it is asserted directly — the comment on it says the guard MUST NOT be
 // simplified away, and this is what would fail if it were.
 func TestMCPRoute_FactoryRefusesTokenlessRequest(t *testing.T) {
+	t.Parallel()
 	h := newMCPHandler(mcpRouteState{mode: mcpRouteEnabled, selfURL: "http://127.0.0.1:1"}, testMCPServerFactory, nil)
 	req := newMCPPost(mcpInitializeBody)
 	rec := httptest.NewRecorder()
@@ -1052,6 +1076,7 @@ func enabledOAuthState(t *testing.T) oauthASState {
 // TestResolveMCPRouteState_LiftedWhenASEnabled: a non-loopback bind with the AS
 // enabled LIFTS the loopback refusal into authenticated-only mode.
 func TestResolveMCPRouteState_LiftedWhenASEnabled(t *testing.T) {
+	t.Parallel()
 	st := resolveMCPRouteState(
 		Config{Addr: "0.0.0.0:8080", MCPServerFactory: testMCPServerFactory},
 		enabledOAuthState(t), nil)
@@ -1077,6 +1102,7 @@ func TestResolveMCPRouteState_LiftedWhenASEnabled(t *testing.T) {
 // refused (403). Deleting the as.mode != oauthASEnabled condition (so a
 // non-loopback bind always lifts) reddens this.
 func TestResolveMCPRouteState_StillRefusedWithoutAS(t *testing.T) {
+	t.Parallel()
 	st := resolveMCPRouteState(
 		Config{Addr: "0.0.0.0:8080", MCPServerFactory: testMCPServerFactory},
 		oauthASState{}, nil)
@@ -1092,6 +1118,7 @@ func TestResolveMCPRouteState_StillRefusedWithoutAS(t *testing.T) {
 // on a public bind drives the AS verdict to oauthASNotLoopback (not enabled), so
 // the /mcp refusal survives too — the flag keeps BOTH surfaces loopback-only.
 func TestResolveMCPRouteState_RequireLoopbackKeepsMCPRefused(t *testing.T) {
+	t.Parallel()
 	as := resolveOAuthASState(Config{
 		Addr:                   "0.0.0.0:8080",
 		OAuthASRequireLoopback: true,
@@ -1113,6 +1140,7 @@ func TestResolveMCPRouteState_RequireLoopbackKeepsMCPRefused(t *testing.T) {
 // unspecified listen host yields the loopback dial-back, because net.Listen on
 // such a host binds every local address INCLUDING loopback.
 func TestResolveMCPRouteState_LiftedSelfURLForUnspecifiedHost(t *testing.T) {
+	t.Parallel()
 	for _, addr := range []string{":8080", "0.0.0.0:8080", "[::]:8080"} {
 		t.Run(addr, func(t *testing.T) {
 			st := resolveMCPRouteState(
@@ -1132,6 +1160,7 @@ func TestResolveMCPRouteState_LiftedSelfURLForUnspecifiedHost(t *testing.T) {
 // local literal pins itself in the dial-back (a documented NARROWING of
 // ADR-033's always-127.0.0.1 posture).
 func TestResolveMCPRouteState_LiftedSelfURLForSpecificHost(t *testing.T) {
+	t.Parallel()
 	st := resolveMCPRouteState(
 		Config{Addr: "192.0.2.10:8080", MCPServerFactory: testMCPServerFactory},
 		enabledOAuthState(t), nil)
@@ -1146,6 +1175,7 @@ func TestResolveMCPRouteState_LiftedSelfURLForSpecificHost(t *testing.T) {
 // TestResolveMCPRouteState_LiftedSelfURLForHostname: a hostname is resolved and
 // its first address pinned.
 func TestResolveMCPRouteState_LiftedSelfURLForHostname(t *testing.T) {
+	t.Parallel()
 	lookup := func(string) ([]net.IP, error) { return []net.IP{net.ParseIP("203.0.113.5")}, nil }
 	st := resolveMCPRouteState(
 		Config{Addr: "public.example:8080", MCPServerFactory: testMCPServerFactory},
@@ -1162,6 +1192,7 @@ func TestResolveMCPRouteState_LiftedSelfURLForHostname(t *testing.T) {
 // hostname bind whose resolution FAILS is 503 misconfigured, never a silent
 // accept.
 func TestResolveMCPRouteState_LiftedSelfURLResolutionFailureIsMisconfigured(t *testing.T) {
+	t.Parallel()
 	lookup := func(string) ([]net.IP, error) { return nil, errors.New("nxdomain") }
 	st := resolveMCPRouteState(
 		Config{Addr: "broken.example:8080", MCPServerFactory: testMCPServerFactory},
@@ -1187,6 +1218,7 @@ func TestResolveMCPRouteState_LiftedSelfURLResolutionFailureIsMisconfigured(t *t
 // BOTH selfURL and the bind, which the selfURL-host == bind equality proves
 // regardless of whether a second lookup would agree.
 func TestResolveMCPRouteState_LiftedBindPinnedToSelfURLHost(t *testing.T) {
+	t.Parallel()
 	lookup := func(string) ([]net.IP, error) { return []net.IP{net.ParseIP("203.0.113.5")}, nil }
 	s := New(Config{
 		Addr:             "public.example:8080",
@@ -1227,6 +1259,7 @@ func TestResolveMCPRouteState_LiftedBindPinnedToSelfURLHost(t *testing.T) {
 // bind-time fail-closed guard: a lift constructed with no audience to enforce
 // refuses the whole listener; with a resource it passes even off-host.
 func TestVerifyMCPListenerLoopback_LiftWithoutResourceFailsClosed(t *testing.T) {
+	t.Parallel()
 	if err := verifyMCPListenerLoopback(
 		mcpRouteState{mode: mcpRouteEnabled, authenticatedOnly: true, challengeResource: ""},
 		&net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: 8080}); err == nil {
@@ -1246,6 +1279,7 @@ func TestVerifyMCPListenerLoopback_LiftWithoutResourceFailsClosed(t *testing.T) 
 // challenge-emission counterfactual must break — byte-equality alone stays green
 // when both paths lose the header together.
 func TestHandleMCP_ChallengeIdenticalForMissingAndUnknownBearer(t *testing.T) {
+	t.Parallel()
 	sessions, cookie := mcpTestSession(t)
 	tokenRepo, _ := mcpTestTokens(t)
 	store := newFakeOAuthStore()
@@ -1306,6 +1340,7 @@ func TestHandleMCP_ChallengeIdenticalForMissingAndUnknownBearer(t *testing.T) {
 // TestHandleMCP_ChallengeRealmOnlyWhenASDisabled: with no AS configured the
 // challenge is the realm-only form (no resource_metadata).
 func TestHandleMCP_ChallengeRealmOnlyWhenASDisabled(t *testing.T) {
+	t.Parallel()
 	s, _ := mcpTestServer(t, Config{Addr: "127.0.0.1:8080"})
 	req := newMCPPost(mcpInitializeBody)
 	rec := httptest.NewRecorder()
@@ -1325,6 +1360,7 @@ func TestHandleMCP_ChallengeRealmOnlyWhenASDisabled(t *testing.T) {
 // `authenticatedOnly && OAuthAudience == ""` gate lets the bare token reach the
 // streamable handler (status no longer 401), reddening this.
 func TestHandleMCP_LiftedRefusesBareBearerToken(t *testing.T) {
+	t.Parallel()
 	store := newFakeOAuthStore()
 	store.seedAccessToken(testFhoToken, "github:octocat", testResource, "", []string{"read:runs"})
 	tokenRepo, bareToken := mcpTestTokens(t)
@@ -1478,6 +1514,7 @@ func assertMCPGateRefusal(t *testing.T, s *Server, f *countingMCPFactory, req *h
 // the body, so the headers are unauthenticated hints and the call cannot be
 // authorized from them.
 func TestHandleMCP_RefusesWithoutStandardHeaders(t *testing.T) {
+	t.Parallel()
 	s, bearer, f := mcpGateServer(t, "write:runs")
 	req := newMCPToolCall("fishhawk_start_run", bearer)
 	// ISOLATE rung (1): Mcp-Method and Mcp-Name stay SET, so rung (2) and
@@ -1494,6 +1531,7 @@ func TestHandleMCP_RefusesWithoutStandardHeaders(t *testing.T) {
 // BELOW the floor. It is also the test that would fail if the lexical
 // comparison against "2026-07-28" were not a correct ordering test.
 func TestHandleMCP_RefusesStaleProtocolVersion(t *testing.T) {
+	t.Parallel()
 	s, bearer, f := mcpGateServer(t, "write:runs")
 	req := newMCPToolCall("fishhawk_start_run", bearer)
 	req.Header.Set("Mcp-Protocol-Version", "2025-11-25")
@@ -1506,6 +1544,7 @@ func TestHandleMCP_RefusesStaleProtocolVersion(t *testing.T) {
 // TestHandleMCP_RefusesMissingMcpMethod covers rung (2): at or above the floor
 // the SDK REQUIRES Mcp-Method, so its absence leaves nothing to authorize.
 func TestHandleMCP_RefusesMissingMcpMethod(t *testing.T) {
+	t.Parallel()
 	s, bearer, f := mcpGateServer(t, "write:runs")
 	req := newMCPToolCall("fishhawk_start_run", bearer)
 	req.Header.Del("Mcp-Method")
@@ -1514,6 +1553,7 @@ func TestHandleMCP_RefusesMissingMcpMethod(t *testing.T) {
 
 // TestHandleMCP_RefusesToolCallWithoutMcpName covers rung (4).
 func TestHandleMCP_RefusesToolCallWithoutMcpName(t *testing.T) {
+	t.Parallel()
 	s, bearer, f := mcpGateServer(t, "write:runs")
 	req := newMCPToolCall("fishhawk_start_run", bearer)
 	req.Header.Del("Mcp-Name")
@@ -1524,6 +1564,7 @@ func TestHandleMCP_RefusesToolCallWithoutMcpName(t *testing.T) {
 // DEFINITIONALLY unregistered, so the bad state is seeded by construction and
 // the red lands on the behavioral assertion.
 func TestHandleMCP_RefusesUnmappedTool(t *testing.T) {
+	t.Parallel()
 	s, bearer, f := mcpGateServer(t, "write:runs")
 	const unmapped = "fishhawk_definitely_not_a_registered_tool"
 	if _, ok := mcpToolScopeFor(unmapped); ok {
@@ -1540,6 +1581,7 @@ func TestHandleMCP_RefusesUnmappedTool(t *testing.T) {
 // with a scope set DISJOINT from the requirement, so no fixture-setup guard is
 // involved in producing the refusal.
 func TestHandleMCP_RefusesInsufficientScope(t *testing.T) {
+	t.Parallel()
 	s, bearer, f := mcpGateServer(t, "read:runs")
 	rule, ok := mcpToolScopeFor("fishhawk_start_run")
 	if !ok {
@@ -1569,6 +1611,7 @@ func TestHandleMCP_RefusesInsufficientScope(t *testing.T) {
 // write:runs and NEVER reaches the per-request tool registry, and a bearer
 // minted write:runs passes the gate into the SDK.
 func TestHandleMCP_MergeRecoveryPairRequiresWriteRuns(t *testing.T) {
+	t.Parallel()
 	for _, tool := range []string{"fishhawk_record_merge_observation", "fishhawk_reconcile_merge"} {
 		t.Run(tool+"/refused", func(t *testing.T) {
 			s, bearer, f := mcpGateServer(t, "read:runs")
@@ -1613,6 +1656,7 @@ func TestHandleMCP_MergeRecoveryPairRequiresWriteRuns(t *testing.T) {
 // tools/call. The gate must refuse the whole request by its own identity, with
 // the factory never invoked.
 func TestHandleMCP_RefusesBatch(t *testing.T) {
+	t.Parallel()
 	s, bearer, f := mcpGateServer(t, "read:runs")
 	batch := `[` + mcpToolCallBody("fishhawk_get_run_status") + `,` +
 		mcpToolCallBody("fishhawk_start_run") + `]`
@@ -1630,6 +1674,7 @@ func TestHandleMCP_RefusesBatch(t *testing.T) {
 // skip: JSON permits leading whitespace, so a batch indented past the first
 // byte must still be classified as a batch.
 func TestHandleMCP_RefusesBatchWithLeadingWhitespace(t *testing.T) {
+	t.Parallel()
 	s, bearer, f := mcpGateServer(t, "read:runs")
 	req := newMCPPost("\n\t  \r\n[" + mcpToolCallBody("fishhawk_get_run_status") + "]")
 	req.Header.Set("Authorization", "Bearer "+bearer)
@@ -1644,6 +1689,7 @@ func TestHandleMCP_RefusesBatchWithLeadingWhitespace(t *testing.T) {
 // byte at all. Neither can be classified as a single message or a batch, so
 // both are refused rather than forwarded unauthorized.
 func TestHandleMCP_RefusesUnclassifiableBody(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		body io.Reader
@@ -1680,6 +1726,7 @@ func TestHandleMCP_RefusesUnclassifiableBody(t *testing.T) {
 // non-zero — the positive control that proves the counter is wired at all and
 // that a zero is therefore evidence rather than an artifact.
 func TestHandleMCP_RefusalPrecedesServerFactory(t *testing.T) {
+	t.Parallel()
 	s, bearer, f := mcpGateServer(t, "read:runs")
 	assertMCPGateRefusal(t, s, f, newMCPToolCall("fishhawk_start_run", bearer),
 		http.StatusForbidden, "insufficient_scope")
@@ -1698,6 +1745,7 @@ func TestHandleMCP_RefusalPrecedesServerFactory(t *testing.T) {
 // token holding the required scope reaches the SDK, so the response is a
 // JSON-RPC answer rather than the gate's error envelope.
 func TestHandleMCP_AllowsGrantedScope(t *testing.T) {
+	t.Parallel()
 	s, bearer, f := mcpGateServer(t, "write:runs")
 	status, body := mcpGateResult(t, s, newMCPToolCall("fishhawk_start_run", bearer))
 	if status == http.StatusForbidden {
@@ -1719,6 +1767,7 @@ func TestHandleMCP_AllowsGrantedScope(t *testing.T) {
 // ONLY write:retries must still reach fishhawk_retry_stage, exactly as
 // retry.go's `write:stages OR write:retries` admits it.
 func TestHandleMCP_AnyOfSatisfiedByEitherMember(t *testing.T) {
+	t.Parallel()
 	for _, scope := range []string{"write:stages", "write:retries"} {
 		s, bearer, f := mcpGateServer(t, scope)
 		status, body := mcpGateResult(t, s, newMCPToolCall("fishhawk_retry_stage", bearer))
@@ -1735,6 +1784,7 @@ func TestHandleMCP_AnyOfSatisfiedByEitherMember(t *testing.T) {
 // a non-tools/call method carries no tool to authorize, so it passes the gate
 // and is answered by the SDK.
 func TestHandleMCP_NonToolCallMethodPasses(t *testing.T) {
+	t.Parallel()
 	s, bearer, f := mcpGateServer(t, "read:runs")
 	req := newMCPPost(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":` +
 		`{"_meta":` + mcpProtocolMetaJSON + `}}`)
@@ -1754,6 +1804,7 @@ func TestHandleMCP_NonToolCallMethodPasses(t *testing.T) {
 // draw its spec-prescribed 405 + Allow: POST, rather than the gate's own
 // refusal — they carry no JSON-RPC message to authorize.
 func TestHandleMCP_GateIsPOSTOnly(t *testing.T) {
+	t.Parallel()
 	for _, method := range []string{http.MethodGet, http.MethodDelete} {
 		s, bearer, _ := mcpGateServer(t, "read:runs")
 		req := httptest.NewRequest(method, "/mcp", nil)
@@ -1812,6 +1863,7 @@ var recoveryVerbToolByVerb = map[string]string{
 // A fourth recovery verb added to the slice without a tool fails on the map
 // lookup; a tool registration dropped fails on the registry lookup.
 func TestCompletionBlockedRecoveryVerbsHaveMCPTools(t *testing.T) {
+	t.Parallel()
 	registered := mcpToolNamesDirect(t, context.Background())
 	if len(registered) == 0 {
 		t.Fatal("mcpserver.NewServer advertised zero tools; the comparison would be vacuous")
@@ -1871,6 +1923,7 @@ func TestCompletionBlockedRecoveryVerbsHaveMCPTools(t *testing.T) {
 // naming file:line, rather than being skipped. A scan that silently ignores what
 // it cannot resolve is not a guard.
 func TestCompletionBlockedRecoveryVerbsMatchEmission(t *testing.T) {
+	t.Parallel()
 	scan := scanRecoveryEmissions(t)
 
 	got := map[string]bool{}
