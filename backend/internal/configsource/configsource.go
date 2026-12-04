@@ -1,7 +1,8 @@
 // Package configsource is the single registry of deprecated configuration
 // variables and the workflow-spec fields that replace them (ADR-161 D6
 // steps 1-2, #5996). Each D6 migration (#5998-#6003) adds exactly ONE entry
-// to the shipped table; the table ships EMPTY.
+// to the shipped table; the first shipped entry is
+// FISHHAWK_GATE_SCOPED_PREPASS (#6000).
 //
 // Three readers share it: the fishhawk_doctor deprecated_config rung
 // (backend/internal/mcpserver), fishhawkd's once-per-variable
@@ -232,12 +233,25 @@ func (r *Registry) RunnerEntriesFor(kind run.StageType) []Entry {
 	return out
 }
 
-// shipped is the D6 migration table. It ships EMPTY: each D6 migration issue
-// (#5998-#6003) adds exactly ONE entry here, in the same PR that moves its
-// variable's consumer onto the spec field, and its own tests then see the
-// entry through Default(). TestDefaultRegistry_Validates fails an invalid
-// entry at test time, not at fishhawkd start.
-var shipped = []Entry{}
+// shipped is the D6 migration table. Each D6 migration issue (#5998-#6003)
+// adds exactly ONE entry here, in the same PR that moves its variable's
+// consumer onto the spec field, and its own tests then see the entry through
+// Default(). TestDefaultRegistry_Validates fails an invalid entry at test
+// time, not at fishhawkd start.
+var shipped = []Entry{
+	// #6000: the runner's scoped verify pre-pass mode (#5693). The runner's
+	// demandsource call site (runner/cmd/fishhawk-runner/verifyscope.go
+	// scopedPrepassDemand) names the same field and variable; the shared
+	// fixture testdata/wire/scoped_prepass_demand.json pins both sides.
+	// Implement only: the runner resolves it on verify-gated implement
+	// stages, so a gate-less implement stage records unreported.
+	{
+		Variable:   "FISHHAWK_GATE_SCOPED_PREPASS",
+		Field:      "stages[].executor.verify.scoped_prepass",
+		Process:    ProcessRunner,
+		StageKinds: []run.StageType{run.StageTypeImplement},
+	},
+}
 
 var (
 	defaultOnce sync.Once

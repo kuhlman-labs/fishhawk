@@ -3857,10 +3857,12 @@ func TestDeprecatedConfigRungFrom_PostureAndEnvSeam(t *testing.T) {
 
 // TestDoctor_DeprecatedConfigRungThroughHandler drives the real handler
 // through NewServer: in the operator's stdio posture the output carries a
-// deprecated_config key with status none for the empty shipped registry,
-// beside report and not inside it; for a run-bound bearer and off the stdio
-// posture it reports not_applicable.
+// deprecated_config key with status none when no shipped registry variable is
+// set (FISHHAWK_GATE_SCOPED_PREPASS, the first shipped entry, is pinned empty
+// so the host's environment cannot leak in), beside report and not inside it;
+// for a run-bound bearer and off the stdio posture it reports not_applicable.
 func TestDoctor_DeprecatedConfigRungThroughHandler(t *testing.T) {
+	t.Setenv("FISHHAWK_GATE_SCOPED_PREPASS", "")
 	for _, tc := range []struct {
 		name       string
 		cfg        func(url string) Config
@@ -3900,6 +3902,42 @@ func TestDoctor_DeprecatedConfigRungThroughHandler(t *testing.T) {
 				t.Errorf("deprecated_config = %+v, want status %s reason %q with a note and no variables", rung, tc.wantStatus, tc.wantReason)
 			}
 		})
+	}
+}
+
+// TestDoctor_DeprecatedConfigRung_ShippedScopedPrepass drives the real
+// handler through NewServer over the SHIPPED registry: with
+// FISHHAWK_GATE_SCOPED_PREPASS (E118.30 / #6000) set to always in this
+// process's environment, the rung reads set with exactly that one variable,
+// its replacement_field and read_by runner, and the value appears nowhere in
+// the marshalled rung.
+func TestDoctor_DeprecatedConfigRung_ShippedScopedPrepass(t *testing.T) {
+	t.Setenv("FISHHAWK_GATE_SCOPED_PREPASS", "always")
+	_, srv := newDoctorFakeBackend(t)
+	withFakeClaude(t, nil, `{"loggedIn":true}`, nil)
+	_, raw := doctorViaNewServer(t, Config{BackendURL: srv.URL, APIToken: "fhk_x", CredentialSource: credentialSourceEnv, LocalHostRungs: true}, "kuhlman-labs/fishhawk")
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &top); err != nil {
+		t.Fatal(err)
+	}
+	rawRung, ok := top["deprecated_config"]
+	if !ok {
+		t.Fatalf("output has no top-level deprecated_config key:\n%s", raw)
+	}
+	var rung deprecatedConfigRung
+	if err := json.Unmarshal(rawRung, &rung); err != nil {
+		t.Fatal(err)
+	}
+	want := []deprecatedConfigVariable{{
+		Variable:         "FISHHAWK_GATE_SCOPED_PREPASS",
+		ReplacementField: "stages[].executor.verify.scoped_prepass",
+		ReadBy:           "runner",
+	}}
+	if rung.Status != deprecatedConfigSet || !reflect.DeepEqual(rung.Variables, want) {
+		t.Errorf("deprecated_config = %+v, want status set with exactly %+v", rung, want)
+	}
+	if strings.Contains(string(rawRung), "always") {
+		t.Errorf("deprecated_config carries the variable's value:\n%s", rawRung)
 	}
 }
 

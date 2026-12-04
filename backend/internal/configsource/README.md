@@ -29,10 +29,26 @@ charsets for the ingest to reuse.
 invalid entry. `TestDefaultRegistry_Validates` pins the table at test time, so
 an invalid entry never reaches fishhawkd start.
 
+## Shipped entries
+
+| Variable | Field | Process | Stage kinds | Issue |
+|---|---|---|---|---|
+| `FISHHAWK_GATE_SCOPED_PREPASS` | `stages[].executor.verify.scoped_prepass` | `runner` | `implement` | [#6000](https://github.com/kuhlman-labs/fishhawk/issues/6000) |
+
+`FISHHAWK_GATE_SCOPED_PREPASS` is the first shipped entry. The runner's
+`scopedPrepassDemand` (`runner/cmd/fishhawk-runner/verifyscope.go`) names the
+same field and variable, and both sides are pinned to the shared fixture
+`testdata/wire/scoped_prepass_demand.json` (`TestDefaultRegistry_ScopedPrepassEntry`
+here). The runner resolves the field only on a verify-gated implement stage.
+A gate-less implement stage (no verify command) therefore reports no source,
+and the backend records `unreported` for it. That `unreported` is EXPECTED
+for a gate-less stage and does not mean an older runner
+(`TestRecordDemandSources_ShippedScopedPrepassEntry` in `backend/internal/server`).
+
 ## Adding an entry (D6 migrations #5998-#6003)
 
-The shipped table (`shipped` in `configsource.go`) is EMPTY. Each D6 migration
-adds exactly ONE entry, in the PR that moves its variable's consumer onto the
+Each D6 migration adds exactly ONE entry to the shipped table (`shipped` in
+`configsource.go`), in the PR that moves its variable's consumer onto the
 spec field. A runner migration also adds a `runner/internal/demandsource`
 call site whose `Demand{Field, Variable}` names the same field and variable:
 the runner module cannot import this package, so that match is not
@@ -45,10 +61,12 @@ for the registry's field.
 A runner reports each registered field's source as `spec` (with level `stage`
 or `workflow`), `host_fallback` (naming the variable, never its value) or
 `default`. The backend records `unreported` for a registered runner field the
-runner did not report for an applicable stage kind (an older runner) or
-reported outside that set, and never records it as honoured. The constants
-`SourceSpec`, `SourceHostFallback`, `SourceDefault`, `SourceUnreported`,
-`LevelStage` and `LevelWorkflow` name them.
+runner did not report for an applicable stage kind or reported outside that
+set, and never records it as honoured. A missing report usually means an
+older runner, but not always: a field the runner resolves only on some stages
+of that kind (see Shipped entries) also reads `unreported` on the others. The
+constants `SourceSpec`, `SourceHostFallback`, `SourceDefault`,
+`SourceUnreported`, `LevelStage` and `LevelWorkflow` name them.
 
 ## config_deprecated_source
 
