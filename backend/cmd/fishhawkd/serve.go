@@ -2881,7 +2881,12 @@ func runServe(args []string, logSink io.Writer) int {
 		// ADR-092 held-pass queue (#4200): serializes merge-candidate verify
 		// passes per base. Dropping this line reverts to ADR-090's
 		// start-immediately behaviour without touching any other surface.
-		cfg.MergeQueue = mergequeue.NewPostgresStore(pool)
+		// ADR-150 speculative train (#5648): the production InvalidationHook
+		// appends merge_queue_candidate_invalidated on each invalidated
+		// candidate's run chain inside the invalidating transaction and
+		// publishes its branch to the pending set the train sweep drains.
+		cfg.TrainPending = server.NewTrainPendingSet()
+		cfg.MergeQueue = mergequeue.NewPostgresStore(pool, mergequeue.WithInvalidationHook(server.NewTrainInvalidationHook(cfg.TrainPending)))
 		cfg.CampaignRepo = campaign.NewPostgresRepository(pool)
 		// Monotone campaign dependency refresh (E86.47 / #4358): status polls
 		// and item starts re-read tracker edges for unstarted members and ADD

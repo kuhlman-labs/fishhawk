@@ -3,8 +3,9 @@ package mergequeue
 // candidate.go is the speculative train's candidate store (ADR-150 D6, D7;
 // #5646): candidate creation under the at-most-d cap, the fenced commits of
 // candidate results (built, verdict, test-merge wait, landing reservation),
-// verdict reuse on the three-part key, the D6 train-conflict hold and the
-// branch-missing invalidation. Persistence only: nothing here builds a
+// verdict reuse on the three-part key, the D6 train-conflict hold, the
+// candidate-scoped D4 invalidations, the D6 train-red ejection and the locked
+// liveness read the branch-deletion drain uses. Persistence only: nothing here builds a
 // candidate or calls the forge. README.md § "Train" is the contract.
 //
 // The D7 fence: every candidate result commits by compare-and-swap on the
@@ -85,7 +86,22 @@ var (
 	// InvalidationHook: a candidate never exists unaudited, so no
 	// invalidation set of one is ever discarded.
 	ErrNoInvalidationHook = errors.New("mergequeue: creating a candidate requires an installed invalidation hook")
+	// ErrBaseOccupied refuses a candidate creation or a candidate pass start
+	// while ANOTHER run occupies the base (merge_base_occupancies, #4832):
+	// the occupant's landing owns the base tip, so nothing builds or verifies
+	// a train candidate on top of it. Nothing was written. A train pump treats
+	// it as "skip this candidate this pump" (no eject, no invalidation).
+	ErrBaseOccupied = fmt.Errorf("mergequeue: the base is occupied by another run: %w", ErrStateConflict)
 )
+
+// invalidateCandidateCauses is InvalidateCandidate's closed accepted set:
+// the D4 candidate-scoped causes. Each is a rule-(b) cause
+// (invalidatesMutated), because InvalidateCandidate changes no order and a
+// non-(b) cause would commit an EMPTY invalidation (#5648 S1).
+var invalidateCandidateCauses = []InvalidationCause{
+	CauseBranchMissing, CauseMergeConflict, CauseHeadChanged, CauseBaseChanged,
+	CauseBuildStale, CauseOperatorWindow, CausePassNotExecuted,
+}
 
 // CandidateRef names one candidate for a fenced commit: its identity (ID plus
 // its CREATION train revision) and the admission epoch the caller's decision
@@ -268,8 +284,16 @@ type CandidateStore interface {
 	// invalidating its own candidate and every one behind it.
 	HoldForConflict(ctx context.Context, ref CandidateRef) ([]Invalidation, error)
 	// InvalidateCandidate invalidates the candidate and every one behind it
-	// with cause (only branch_missing).
+	// with a candidate-scoped D4 cause (invalidateCandidateCauses).
 	InvalidateCandidate(ctx context.Context, ref CandidateRef, cause InvalidationCause) ([]Invalidation, error)
+	// EjectOnTrainRed settles a failed candidate's entry ejected (D6) only
+	// while every slot ahead of it is passed; any failed check settles
+	// nothing (Settled=false).
+	EjectOnTrainRed(ctx context.Context, req EjectOnTrainRedRequest) (TrainRedEjection, error)
+	// CandidateLiveUnderBaseLock reads whether the candidate is live while
+	// holding the base lock, so it never reads a row an uncommitted
+	// invalidation is still writing.
+	CandidateLiveUnderBaseLock(ctx context.Context, base Base, candidateID uuid.UUID) (bool, error)
 	// Candidates lists the base's live candidates in queue (slot) order.
 	Candidates(ctx context.Context, base Base) ([]Candidate, error)
 }
@@ -410,6 +434,9 @@ WHERE e.id = $4 AND `+basePredicate+` FOR UPDATE OF e`, base.Repo, base.BaseRef,
 		if e.AnchoredHeadSHA != req.HeadSHA { // CreateCandidate head-equality refusal
 			return fmt.Errorf("%w: entry %s is anchored at %s, the request builds %s", ErrStaleCandidate, e.ID, e.AnchoredHeadSHA, req.HeadSHA)
 		}
+		if err := refuseOtherOccupantTx(ctx, tx, base, e.RunID); err != nil { // CreateCandidate occupancy refusal (#4832)
+			return err
+		}
 		queue, err := readSnapshotTx(ctx, tx, base)
 		if err != nil {
 			return err
@@ -539,15 +566,19 @@ type StartCandidatePassRequest struct {
 // StartCandidatePass is the ATOMIC candidate-path pass start (ADR-156 W2),
 // StartEntryPass's shape: ONE transaction under the base lock that refuses a
 // candidate not in state verifying (ErrStaleCandidate) and a standing window
-// (*MergeWindowBarrierError), both writing nothing with Record not called;
-// then calls Record; then stamps pass_started_at (kept when already set);
-// then commits. A Record error rolls back both.
+// (*MergeWindowBarrierError); then, AFTER the window check so ADR-156's
+// refusal precedence is unchanged (#5648 S2), a candidate whose admission
+// epoch differs from its entry's, an entry that is LIVE or terminal (both
+// ErrStaleCandidate) and a base another run occupies (ErrBaseOccupied); every
+// refusal writes nothing with Record not called. Then it calls Record, stamps
+// pass_started_at (kept when already set) and commits. A Record error rolls
+// back both.
 func (s *PostgresStore) StartCandidatePass(ctx context.Context, req StartCandidatePassRequest) (Candidate, error) {
 	if req.Record == nil {
 		return Candidate{}, fmt.Errorf("%w: a Record callback is required", ErrInvalidRequest)
 	}
 	var out Candidate
-	err := s.withCandidate(ctx, CandidateRef{ID: req.CandidateID}, func(tx pgx.Tx, c Candidate, _ Entry) error {
+	err := s.withCandidate(ctx, CandidateRef{ID: req.CandidateID}, func(tx pgx.Tx, c Candidate, e Entry) error {
 		if c.State != CandidateVerifying { // StartCandidatePass verifying-state refusal
 			return fmt.Errorf("%w: candidate %s is %s, want %s", ErrStaleCandidate, c.ID, c.State, CandidateVerifying)
 		}
@@ -557,6 +588,15 @@ func (s *PostgresStore) StartCandidatePass(ctx context.Context, req StartCandida
 		}
 		if win != nil { // ADR-156 D3 candidate pass-start barrier
 			return &MergeWindowBarrierError{Window: *win}
+		}
+		if c.AdmissionEpoch != e.AdmissionEpoch { // StartCandidatePass candidate-epoch = entry-epoch refusal (S2)
+			return fmt.Errorf("%w: candidate %s is at admission epoch %d, its entry at %d", ErrStaleCandidate, c.ID, c.AdmissionEpoch, e.AdmissionEpoch)
+		}
+		if e.State != StateHeld { // StartCandidatePass LIVE/terminal entry refusal (S2, R5)
+			return fmt.Errorf("%w: candidate %s's entry %s is %s, a train pass runs only for a held entry", ErrStaleCandidate, c.ID, e.ID, e.State)
+		}
+		if err := refuseOtherOccupantTx(ctx, tx, c.Base, c.RunID); err != nil { // StartCandidatePass occupancy refusal (R0)
+			return err
 		}
 		if err := req.Record(ctx, tx); err != nil {
 			return err
@@ -870,16 +910,21 @@ WHERE id = $1 AND train_conflict_at IS NULL`, e.ID)
 }
 
 // InvalidateCandidate invalidates a live candidate and every one behind it,
-// fenced, with cause; only branch_missing (D4: a candidate branch missing or
-// not at Cₖ) is accepted. A reserved candidate is never invalidated.
+// fenced, with a candidate-scoped D4 cause (invalidateCandidateCauses:
+// branch_missing, merge_conflict for a position-1 build only, head_changed,
+// base_changed, build_stale, operator_window, pass_not_executed). A reserved
+// candidate is never invalidated.
 func (s *PostgresStore) InvalidateCandidate(ctx context.Context, ref CandidateRef, cause InvalidationCause) ([]Invalidation, error) {
-	if cause != CauseBranchMissing { // InvalidateCandidate closed cause set
-		return nil, fmt.Errorf("%w: candidate invalidation cause %q, want %s", ErrInvalidRequest, cause, CauseBranchMissing)
+	if !slices.Contains(invalidateCandidateCauses, cause) { // InvalidateCandidate closed cause set
+		return nil, fmt.Errorf("%w: candidate invalidation cause %q, want one of %v", ErrInvalidRequest, cause, invalidateCandidateCauses)
 	}
 	var out []Invalidation
 	err := s.withCandidate(ctx, ref, func(tx pgx.Tx, c Candidate, e Entry) error {
 		if err := fenceCandidate(c, e, ref, liveCandidateStates...); err != nil {
 			return err
+		}
+		if cause == CauseMergeConflict && c.PredecessorCandidateID != uuid.Nil { // InvalidateCandidate position-1 merge_conflict refusal
+			return fmt.Errorf("%w: candidate %s builds past position 1; its conflict is HoldForConflict's", ErrInvalidRequest, c.ID)
 		}
 		var steps trainSteps
 		// No order changes: rule (b) on the candidate's own entry selects it
@@ -920,4 +965,150 @@ ORDER BY (e.state = 'live') DESC, `+effectiveKeySQL+`, e.id`, base.Repo, base.Ba
 		out = []Candidate{}
 	}
 	return out, nil
+}
+
+// refuseOtherOccupantTx refuses (ErrBaseOccupied) when a run other than runID
+// occupies base. The caller holds the base lock.
+func refuseOtherOccupantTx(ctx context.Context, tx pgx.Tx, base Base, runID uuid.UUID) error {
+	occupants, err := occupantsTx(ctx, tx, base)
+	if err != nil {
+		return err
+	}
+	for _, r := range occupants {
+		if r != runID {
+			return fmt.Errorf("%w: run %s occupies %s %s", ErrBaseOccupied, r, base.Repo, base.BaseRef)
+		}
+	}
+	return nil
+}
+
+// EjectOnTrainRedRequest asks EjectOnTrainRed to act on a failed candidate.
+// EntryEpoch is the admission epoch the caller observed on the candidate's
+// entry; LiveHeadVerifiedTreeSHA is the tree of the LIVE head's anchored
+// head when its depth-1 verdict passed ("" otherwise).
+type EjectOnTrainRedRequest struct {
+	Ref                     CandidateRef
+	EntryEpoch              int64
+	LiveHeadVerifiedTreeSHA string
+	Reason                  string
+}
+
+// TrainRedEjection is EjectOnTrainRed's outcome. Settled=false settled
+// nothing and Refusal names the failed check.
+type TrainRedEjection struct {
+	Settled bool
+	Refusal string
+	Settle  SettleResult
+}
+
+// EjectOnTrainRed is ADR-150 D6's train-red ejection (#5648 R3), under the
+// base lock: the failed candidate must be current (fenceCandidate, from-state
+// failed), its entry active at EntryEpoch, the candidate its entry's derived
+// slot built on the slot ahead's live candidate, and EVERY slot ahead must
+// hold a live candidate in state passed, except a LIVE position 1, which
+// counts only when LiveHeadVerifiedTreeSHA is non-empty and equals that
+// slot's candidate tree. Then the entry settles ejected with Reason through
+// settleStep (its entry_ejected step invalidates the candidate and every one
+// behind it through the hook). Any failed check writes nothing and returns
+// Settled=false with the check named in Refusal: the red stays held.
+func (s *PostgresStore) EjectOnTrainRed(ctx context.Context, req EjectOnTrainRedRequest) (TrainRedEjection, error) {
+	if req.Reason == "" {
+		return TrainRedEjection{}, fmt.Errorf("%w: a train-red ejection requires a reason", ErrInvalidRequest)
+	}
+	var out TrainRedEjection
+	err := s.withCandidate(ctx, req.Ref, func(tx pgx.Tx, c Candidate, e Entry) error {
+		if err := fenceCandidate(c, e, req.Ref, CandidateFailed); err != nil { // EjectOnTrainRed candidate currency
+			out.Refusal = err.Error()
+			return nil
+		}
+		if !e.State.Active() || e.AdmissionEpoch != req.EntryEpoch { // EjectOnTrainRed entry epoch
+			out.Refusal = fmt.Sprintf("entry %s is %s at admission epoch %d, the caller observed %d", e.ID, e.State, e.AdmissionEpoch, req.EntryEpoch)
+			return nil
+		}
+		queue, err := readSnapshotTx(ctx, tx, c.Base)
+		if err != nil {
+			return err
+		}
+		slots := deriveSlots(queue)
+		idx := slices.IndexFunc(slots, func(sl TrainSlot) bool { return sl.EntryID == e.ID })
+		if idx < 0 || slots[idx].LiveCandidateID != c.ID { // EjectOnTrainRed slot currency
+			out.Refusal = fmt.Sprintf("candidate %s is not its entry's derived-train slot", c.ID)
+			return nil
+		}
+		wantPred := uuid.Nil
+		if idx > 0 {
+			wantPred = slots[idx-1].LiveCandidateID
+		}
+		if c.PredecessorCandidateID != wantPred { // EjectOnTrainRed predecessor currency
+			out.Refusal = fmt.Sprintf("candidate %s was built on %s, the slot ahead holds %s", c.ID, c.PredecessorCandidateID, wantPred)
+			return nil
+		}
+		for i := range idx { // EjectOnTrainRed every-slot-ahead-passed
+			why, err := slotAheadPassedTx(ctx, tx, queue, slots[i], i, req.LiveHeadVerifiedTreeSHA)
+			if err != nil || why != "" {
+				out.Refusal = why
+				return err
+			}
+		}
+		res, err := s.settleStep(ctx, tx, e, StateEjected, req.Reason)
+		if err != nil {
+			return err
+		}
+		out = TrainRedEjection{Settled: true, Settle: res}
+		return nil
+	})
+	if err != nil {
+		return TrainRedEjection{}, err
+	}
+	return out, nil
+}
+
+// slotAheadPassedTx answers "" when the slot ahead at index i counts as
+// passed for D6, else why not: it holds a live candidate in state passed, or
+// it is the LIVE position 1 whose candidate tree equals liveHeadTree (the
+// head's depth-1 verdict passed at that tree).
+func slotAheadPassedTx(ctx context.Context, tx pgx.Tx, queue []queueRow, slot TrainSlot, i int, liveHeadTree string) (string, error) {
+	if slot.LiveCandidateID == uuid.Nil {
+		return fmt.Sprintf("position %d holds no live candidate", i+1), nil
+	}
+	p, err := getCandidateTx(ctx, tx, slot.LiveCandidateID)
+	if err != nil {
+		return "", err
+	}
+	live := i == 0 && slices.ContainsFunc(queue, func(q queueRow) bool { return q.EntryID == slot.EntryID && q.Live })
+	if live {
+		if liveHeadTree == "" || liveHeadTree != p.CandidateTreeSHA { // LIVE position-1 tree equality
+			return fmt.Sprintf("the live head's verified tree %q does not equal C1's tree %q", liveHeadTree, p.CandidateTreeSHA), nil
+		}
+		return "", nil
+	}
+	if p.State != CandidatePassed { // slot-ahead passed-state check
+		return fmt.Sprintf("position %d's candidate %s is %s, not passed", i+1, p.ID, p.State), nil
+	}
+	return "", nil
+}
+
+// CandidateLiveUnderBaseLock reports whether the candidate is live (building,
+// verifying, passed or failed) on base, read in a transaction holding the
+// SAME per-base advisory lock every invalidating transaction holds until its
+// COMMIT, so it waits out an in-flight invalidation and never reads its
+// pre-commit row (#5648 K2). A candidate absent on base is not live.
+func (s *PostgresStore) CandidateLiveUnderBaseLock(ctx context.Context, base Base, candidateID uuid.UUID) (bool, error) {
+	if err := base.validate(); err != nil {
+		return false, err
+	}
+	var live bool
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := lockTx(ctx, tx, lockKey(base.AccountID, base.Repo, base.BaseRef)); err != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1`+candidateFrom+`
+WHERE c.id = $4 AND t.repo = $1 AND t.base_ref = $2 AND t.account_id IS NOT DISTINCT FROM $3
+  AND c.account_id IS NOT DISTINCT FROM $3 AND c.state IN `+liveCandidateStatesSQL+`)`,
+			base.Repo, base.BaseRef, acctArg(base.AccountID), candidateID).Scan(&live)
+	})
+	if err != nil {
+		return false, fmt.Errorf("mergequeue: read candidate liveness under the base lock: %w", err)
+	}
+	return live, nil
 }
