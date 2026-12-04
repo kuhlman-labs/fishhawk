@@ -1,0 +1,21 @@
+{
+  "acceptance_provision": {
+    "argv": [
+      "scripts/dev",
+      "preview",
+      "provision-argv-sentinel-5989"
+    ],
+    "teardown_argv": [
+      "scripts/dev",
+      "preview-down"
+    ],
+    "timeout_secs": 900,
+    "ready_timeout_secs": 120,
+    "repo": "kuhlman-labs/fishhawk"
+  },
+  "egress_target_hosts": [
+    "localhost:8090"
+  ],
+  "stage_id": "59890000-0000-4000-8000-000000000003",
+  "stage_type": "acceptance"
+}

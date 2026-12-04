@@ -45,6 +45,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agentenv"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/bundle"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/constraint"
+	"github.com/kuhlman-labs/fishhawk/runner/internal/demandsource"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/diffcov"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/egressproxy"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/gateiso"
@@ -431,6 +432,13 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	// embeds them (E51.18 / #3967).
 	gateState.bindOwner(cfg.runID, cfg.stageID)
 	defer gateState.cleanup()
+
+	// Demand sources (ADR-161 D6 / #5996): one recorder per stage process,
+	// so config_deprecated_source logs once per variable per stage. Each
+	// migrated field's call site resolves through it; its resolutions ride
+	// gate_evidence.demand_sources as a runner-owned record, never folded
+	// from the stream.
+	demandSources := demandsource.NewRecorder(logSink, os.Getenv)
 
 	// The #5693 first-iteration scoped pre-pass setting (FISHHAWK_GATE_SCOPED_PREPASS)
 	// is parsed beside the other FISHHAWK_GATE_* variables, with the same
@@ -3595,7 +3603,8 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		// dispatches on the raw variant (#793). Nil when no gate ran.
 		// The gate_isolation member (#2135) comes from the runner's OWN
 		// recorded selection — never from an event in the stream — and
-		// is absent when no gate reached the exec seam.
+		// is absent when no gate reached the exec seam. The demand_sources
+		// member (#5996) likewise comes only from the stage's recorder.
 		// Plan-declared counterfactuals (E85.3 / #4143): on an implement
 		// (or fix-up) pass whose committed-tree verify gate passed, execute
 		// every delivered spec against a scratch clone of the verified head
@@ -3614,7 +3623,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			cfEvents, cfObservations = runPlanCounterfactuals(ctx, cfg, repoDir, res.Events, verifiedTreeSHA, planCounterfactuals, logSink)
 			res.Events = append(res.Events, cfEvents...)
 		}
-		if ev := composeGateEvidence(res.Events, len(scopePaths(cfg.scopeFiles)), gateIsolationEvidenceFor(gateIsolation), runnerCounterfactualObservations(cfObservations)); ev != nil {
+		if ev := composeGateEvidence(res.Events, len(scopePaths(cfg.scopeFiles)), gateIsolationEvidenceFor(gateIsolation), runnerCounterfactualObservations(cfObservations), runnerDemandSources(demandSources.Resolutions())); ev != nil {
 			res.Events = append(res.Events, *ev)
 		}
 

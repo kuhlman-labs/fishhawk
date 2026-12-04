@@ -26,8 +26,10 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/configsource"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/dispatcherheartbeat"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/hostdispatcher"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/scaffold"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/server"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
@@ -2614,6 +2616,9 @@ func assertHostRungsNotApplicable(t *testing.T, out DoctorOutput, reason string)
 	if b := out.HostDispatchBudget; b == nil || b.Status != hostDispatchBudgetNotApplicable || b.Reason != reason || b.Note == "" || len(b.Refusals) != 0 || len(b.PathsTried) != 0 {
 		t.Errorf("host_dispatch_budget = %+v, want not_applicable reason %s with a note and nothing probed", b, reason)
 	}
+	if d := out.DeprecatedConfig; d == nil || d.Status != deprecatedConfigNotApplicable || d.Reason != reason || d.Note == "" || len(d.Variables) != 0 {
+		t.Errorf("deprecated_config = %+v, want not_applicable reason %s with a note and no variables", d, reason)
+	}
 }
 
 // TestDoctor_CredentialRung_Sources covers each source on the stdio posture.
@@ -2739,7 +2744,7 @@ func TestDoctor_IdentityFields_E2E_ThroughRealServer(t *testing.T) {
 func TestDoctorToolDescription_DescribesHostRungs(t *testing.T) {
 	desc := strings.Join(strings.Fields(registeredToolDescription(t, "fishhawk_doctor")), " ")
 	for _, want := range []string{
-		"six rungs", "credential —", "model_credential —", "env:FISHHAWK_API_TOKEN", "mcp_route_request_bearer",
+		"seven rungs", "credential —", "model_credential —", "env:FISHHAWK_API_TOKEN", "mcp_route_request_bearer",
 		"shadowed_stored_login", "report.scopes.subject", "claude auth status --json", "within 72h",
 		"not_applicable", "run_bound_token", "not_local_stdio_process", "no expiry reported",
 	} {
@@ -2863,7 +2868,7 @@ func TestDoctor_HostDispatchBudgetRung(t *testing.T) {
 // description documents the rung, its statuses and both budget sources.
 func TestDoctorToolDescription_DescribesHostDispatchBudget(t *testing.T) {
 	desc := strings.Join(strings.Fields(registeredToolDescription(t, "fishhawk_doctor")), " ")
-	for _, want := range []string{"six rungs", "host_dispatch_budget —", "budget_blocked", "ok (", "blocked (", "absent (", "unverified (",
+	for _, want := range []string{"seven rungs", "host_dispatch_budget —", "budget_blocked", "ok (", "blocked (", "absent (", "unverified (",
 		"not_applicable (", "live_spec", "admission_spec", "budget_override", "not budget-gated"} {
 		if !strings.Contains(desc, want) {
 			t.Errorf("fishhawk_doctor description lacks %q", want)
@@ -3651,5 +3656,272 @@ func TestHostCapacityDoctorE2E_HostGroupLimits(t *testing.T) {
 		if !strings.Contains(rung.Warning, want) {
 			t.Errorf("(b) warning = %q; want it to contain %q", rung.Warning, want)
 		}
+	}
+}
+
+// --- deprecated_config (ADR-161 D6 / #5996) ---
+
+// deprecatedConfigTestRegistry registers two runner variables and one
+// fishhawkd variable.
+func deprecatedConfigTestRegistry(t *testing.T) *configsource.Registry {
+	t.Helper()
+	reg, err := configsource.NewRegistry(
+		configsource.Entry{Variable: "FISHHAWK_Z_RUNNER", Field: "stages[].z", Process: configsource.ProcessRunner, StageKinds: []run.StageType{run.StageTypeImplement}},
+		configsource.Entry{Variable: "FISHHAWKD_DAEMON", Field: "review.model", Process: configsource.ProcessFishhawkd},
+		configsource.Entry{Variable: "FISHHAWK_A_RUNNER", Field: "stages[].a", Process: configsource.ProcessRunner, StageKinds: []run.StageType{run.StageTypeImplement}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return reg
+}
+
+// TestDeprecatedConfigRung_NoneWhenNothingSet: registered variables that are
+// unset, empty or whitespace-only read as unset (the TrimSpace rule), so the
+// rung is none with no variables; a nil getenv reads everything as unset.
+func TestDeprecatedConfigRung_NoneWhenNothingSet(t *testing.T) {
+	reg := deprecatedConfigTestRegistry(t)
+	getenv := envFuncFromMap(map[string]string{"FISHHAWK_A_RUNNER": "", "FISHHAWKD_DAEMON": "   ", "UNREGISTERED": "x"})
+	for name, rung := range map[string]*deprecatedConfigRung{
+		"empty and whitespace": newDeprecatedConfigRung(reg, getenv, nil),
+		"nil getenv":           newDeprecatedConfigRung(reg, nil, nil),
+	} {
+		if rung.Status != deprecatedConfigNone || len(rung.Variables) != 0 {
+			t.Errorf("%s: rung = %+v, want none with no variables", name, rung)
+		}
+		if !strings.Contains(rung.Note, "only this MCP process's own environment") {
+			t.Errorf("%s: note = %q, want it to state the rung covers only this process's environment", name, rung.Note)
+		}
+	}
+}
+
+// TestDeprecatedConfigRung_ReportsSetVariablesWithoutValues: two set
+// registered variables are listed, sorted, with replacement_field and
+// read_by; the unset one is not; neither sentinel value reaches the JSON.
+func TestDeprecatedConfigRung_ReportsSetVariablesWithoutValues(t *testing.T) {
+	const sentinelA, sentinelD = "SENTINEL-VALUE-A-5996", "SENTINEL-VALUE-D-5996"
+	reg := deprecatedConfigTestRegistry(t)
+	rung := newDeprecatedConfigRung(reg, envFuncFromMap(map[string]string{"FISHHAWK_A_RUNNER": sentinelA, "FISHHAWKD_DAEMON": sentinelD}), nil)
+	want := []deprecatedConfigVariable{
+		{Variable: "FISHHAWKD_DAEMON", ReplacementField: "review.model", ReadBy: "fishhawkd"},
+		{Variable: "FISHHAWK_A_RUNNER", ReplacementField: "stages[].a", ReadBy: "runner"},
+	}
+	if rung.Status != deprecatedConfigSet || !reflect.DeepEqual(rung.Variables, want) {
+		t.Fatalf("rung = %+v, want set with %+v", rung, want)
+	}
+	raw, err := json.Marshal(rung)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{sentinelA, sentinelD} {
+		if strings.Contains(string(raw), s) {
+			t.Errorf("rung JSON carries a variable's value %q:\n%s", s, raw)
+		}
+	}
+	for _, key := range []string{`"variable":"FISHHAWKD_DAEMON"`, `"replacement_field":"stages[].a"`, `"read_by":"runner"`, `"status":"set"`} {
+		if !strings.Contains(string(raw), key) {
+			t.Errorf("rung JSON lacks %s:\n%s", key, raw)
+		}
+	}
+	if !strings.Contains(rung.Note, "FISHHAWKD_DAEMON, FISHHAWK_A_RUNNER") || !strings.Contains(rung.Note, "only this MCP process's own environment") {
+		t.Errorf("note = %q, want both names and the environment scope", rung.Note)
+	}
+}
+
+// TestDeprecatedConfigRung_ExcludesAdvisedVariable: a registered, set
+// variable that another rung advises setting is not listed, so the rung
+// reads none rather than calling the advised variable deprecated.
+func TestDeprecatedConfigRung_ExcludesAdvisedVariable(t *testing.T) {
+	reg, err := configsource.NewRegistry(configsource.Entry{Variable: gateImageEnv, Field: "stages[].verify.gate_image", Process: configsource.ProcessRunner, StageKinds: []run.StageType{run.StageTypeImplement}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	getenv := envFuncFromMap(map[string]string{gateImageEnv: "ghcr.io/example/gate:1"})
+	if rung := newDeprecatedConfigRung(reg, getenv, []string{gateImageEnv}); rung.Status != deprecatedConfigNone || len(rung.Variables) != 0 {
+		t.Errorf("advised rung = %+v, want none with the advised variable omitted", rung)
+	}
+	if rung := newDeprecatedConfigRung(reg, getenv, nil); rung.Status != deprecatedConfigSet || len(rung.Variables) != 1 {
+		t.Errorf("unadvised rung = %+v, want set listing %s", rung, gateImageEnv)
+	}
+}
+
+// TestApplyGoverningHostCapacity_RecordsGateImageAdvice: advises holds
+// FISHHAWK_GATE_IMAGE exactly when the ADR-094 A6 item 5 warning fires
+// (governing verify limit above 1, no gate image here), and the field is
+// never serialized.
+func TestApplyGoverningHostCapacity_RecordsGateImageAdvice(t *testing.T) {
+	res := hostCapacityResolution{Capacity: 3, Source: hostCapacitySourceDefault}
+	for _, tc := range []struct {
+		name         string
+		verifyLimit  int
+		gateImageSet bool
+		want         []string
+	}{
+		{"verify 2, no image", 2, false, []string{gateImageEnv}},
+		{"verify 1, no image", 1, false, nil},
+		{"verify 2, image set", 2, true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gov := &hostGoverningLimits{}
+			if err := json.Unmarshal([]byte(hostGroupsGoverningBody(tc.verifyLimit, "declaration")), gov); err != nil {
+				t.Fatal(err)
+			}
+			rung := newHostCapacityRung(res, nil, "doc-pin")
+			applyGoverningHostCapacity(rung, res, gov, nil, tc.gateImageSet)
+			if !reflect.DeepEqual(rung.advises, tc.want) {
+				t.Errorf("advises = %v, want %v (warning %q)", rung.advises, tc.want, rung.Warning)
+			}
+			raw, err := json.Marshal(rung)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(raw), "advises") {
+				t.Errorf("advises serialized:\n%s", raw)
+			}
+		})
+	}
+}
+
+// TestDoctor_AdvisedVariablesFollowHostCapacity: through the handler, the
+// advised list the deprecated_config rung is built with is host_capacity's
+// gate-image advice in the same result.
+func TestDoctor_AdvisedVariablesFollowHostCapacity(t *testing.T) {
+	const served = `{"repo": "x/y", "forge": "github",
+	  "app": {"installed": true, "installation_id": 4242}, "spec": {"source": "fetched", "valid": true},
+	  "reviewers": [], "scopes": {"adequate": true, "required": [], "missing": []}}`
+	for _, tc := range []struct {
+		verifyLimit int
+		want        []string
+	}{{2, []string{gateImageEnv}}, {1, nil}} {
+		fb, srv := newDoctorFakeBackend(t)
+		fb.rawBody = served
+		fb.capStatus, fb.capBody = http.StatusOK, hostGroupsGoverningBody(tc.verifyLimit, "declaration")
+		r := newResolver(srv, nil)
+		r.api.hostLabel = fixedHostLabel("doc-pin")
+		r.api.hostCapacity = fixedHostCapacity(hostCapacityResolution{Capacity: 3, Source: hostCapacitySourceDefault}, nil)
+		_, out, err := r.doctor(context.Background(), nil, DoctorInput{Repo: "x/y"})
+		if err != nil {
+			t.Fatalf("doctor: %v", err)
+		}
+		if got := doctorAdvisedVariables(&out); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("verify %d: advised = %v, want %v", tc.verifyLimit, got, tc.want)
+		}
+	}
+	if got := doctorAdvisedVariables(&DoctorOutput{}); got != nil {
+		t.Errorf("no host_capacity rung: advised = %v, want none", got)
+	}
+}
+
+// TestDeprecatedConfigRungFrom_PostureAndEnvSeam: the rung reads the
+// resolver's injected getenv seam (hostDispatchEnv, host_capacity's seam) in
+// the operator's stdio posture, and in the run-bound and non-local postures
+// reports not_applicable without reading a single variable.
+func TestDeprecatedConfigRungFrom_PostureAndEnvSeam(t *testing.T) {
+	reg := deprecatedConfigTestRegistry(t)
+	for _, tc := range []struct {
+		name       string
+		local      bool
+		runBound   bool
+		wantStatus string
+		wantReason string
+	}{
+		{"stdio operator", true, false, deprecatedConfigSet, ""},
+		{"run-bound token", true, true, deprecatedConfigNotApplicable, hostRungRunBoundToken},
+		{"not local stdio", false, false, deprecatedConfigNotApplicable, hostRungNotLocalStdio},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads := 0
+			r := &runResolver{localHostRungs: tc.local, runBoundToken: tc.runBound, getenv: func(k string) string {
+				reads++
+				if k == "FISHHAWK_Z_RUNNER" {
+					return "set-5996"
+				}
+				return ""
+			}}
+			rung := r.deprecatedConfigRungFrom(reg, nil)
+			if rung.Status != tc.wantStatus || rung.Reason != tc.wantReason {
+				t.Fatalf("rung = %+v, want status %s reason %q", rung, tc.wantStatus, tc.wantReason)
+			}
+			if tc.wantStatus == deprecatedConfigSet {
+				if len(rung.Variables) != 1 || rung.Variables[0].Variable != "FISHHAWK_Z_RUNNER" || reads == 0 {
+					t.Errorf("rung = %+v after %d reads, want FISHHAWK_Z_RUNNER read through the injected seam", rung, reads)
+				}
+				return
+			}
+			if reads != 0 || len(rung.Variables) != 0 || rung.Note == "" {
+				t.Errorf("not_applicable rung = %+v after %d reads, want a note and zero reads", rung, reads)
+			}
+		})
+	}
+}
+
+// TestDoctor_DeprecatedConfigRungThroughHandler drives the real handler
+// through NewServer: in the operator's stdio posture the output carries a
+// deprecated_config key with status none for the empty shipped registry,
+// beside report and not inside it; for a run-bound bearer and off the stdio
+// posture it reports not_applicable.
+func TestDoctor_DeprecatedConfigRungThroughHandler(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		cfg        func(url string) Config
+		wantStatus string
+		wantReason string
+	}{
+		{"stdio operator", func(url string) Config {
+			return Config{BackendURL: url, APIToken: "fhk_x", CredentialSource: credentialSourceEnv, LocalHostRungs: true}
+		}, deprecatedConfigNone, ""},
+		{"run-bound token", func(url string) Config {
+			return Config{BackendURL: url, APIToken: "fhm_RUN_BOUND_5996", CredentialSource: credentialSourceEnv, LocalHostRungs: true}
+		}, deprecatedConfigNotApplicable, hostRungRunBoundToken},
+		{"LocalHostRungs off", func(url string) Config {
+			return Config{BackendURL: url, APIToken: "fhk_x", HTTPTransport: true, CredentialSource: credentialSourceRouteBearer}
+		}, deprecatedConfigNotApplicable, hostRungNotLocalStdio},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, srv := newDoctorFakeBackend(t)
+			withFakeClaude(t, nil, `{"loggedIn":true}`, nil)
+			_, raw := doctorViaNewServer(t, tc.cfg(srv.URL), "kuhlman-labs/fishhawk")
+			var top map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(raw), &top); err != nil {
+				t.Fatal(err)
+			}
+			rawRung, ok := top["deprecated_config"]
+			if !ok {
+				t.Fatalf("output has no top-level deprecated_config key:\n%s", raw)
+			}
+			if strings.Contains(string(top["report"]), "deprecated_config") {
+				t.Errorf("deprecated_config rendered inside report:\n%s", top["report"])
+			}
+			var rung deprecatedConfigRung
+			if err := json.Unmarshal(rawRung, &rung); err != nil {
+				t.Fatal(err)
+			}
+			if rung.Status != tc.wantStatus || rung.Reason != tc.wantReason || rung.Note == "" || len(rung.Variables) != 0 {
+				t.Errorf("deprecated_config = %+v, want status %s reason %q with a note and no variables", rung, tc.wantStatus, tc.wantReason)
+			}
+		})
+	}
+}
+
+// TestDoctorToolDescription_DescribesDeprecatedConfig: the wire-visible
+// description documents the seventh rung, its statuses and its scope.
+func TestDoctorToolDescription_DescribesDeprecatedConfig(t *testing.T) {
+	desc := strings.Join(strings.Fields(registeredToolDescription(t, "fishhawk_doctor")), " ")
+	for _, want := range []string{"seven rungs", "deprecated_config —", "ONLY this MCP process's own environment", "replacement_field", "read_by", "none |", "set (", "not_applicable (", "never a value", "FISHHAWK_GATE_IMAGE advice"} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("fishhawk_doctor description lacks %q", want)
+		}
+	}
+}
+
+// TestDoctorOutput_DeprecatedConfigSchemaStatesScope: the output schema's
+// description says the rung covers only this MCP process's environment.
+func TestDoctorOutput_DeprecatedConfigSchemaStatesScope(t *testing.T) {
+	f, ok := reflect.TypeOf(DoctorOutput{}).FieldByName("DeprecatedConfig")
+	if !ok {
+		t.Fatal("DoctorOutput has no DeprecatedConfig field")
+	}
+	if tag := f.Tag.Get("jsonschema"); !strings.Contains(tag, "ONLY this MCP process's own environment") || !strings.Contains(tag, "never a value") {
+		t.Errorf("DeprecatedConfig jsonschema = %q, want it to state the environment scope and that no value is reported", tag)
 	}
 }

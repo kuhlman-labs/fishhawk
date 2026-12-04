@@ -1,0 +1,14 @@
+id: scenario:issue-5989/undeclared-stage-prompt-not-refused
+statement: A signed GET /v0/stages/{stage_id}/prompt for the acceptance stage of a seeded acceptance-dispatched run returns 200 with no acceptance_provision key and the stage is not failed. The request carries an X-Fishhawk-Runner-Capabilities header that lacks spec-provisioner. The new capability and entitlement refusals never fire on a stage that does not declare target.provision.
+verify_hint: 'Seed acceptance-dispatched. POST /v0/runs/{run_id}/signing-key, then POST /v0/dev/sign with body prompt:<stage_id> and the returned private key. GET /v0/stages/{stage_id}/prompt with X-Fishhawk-Signature and X-Fishhawk-Runner-Capabilities: push-resume returns 200 with no acceptance_provision key. GET /v0/stages/{stage_id} then shows a state other than failed.'
+steps: 'POST http://localhost:8090/v0/dev/fixtures {"scenario":"acceptance-dispatched"}. Read run_id and stages.acceptance. POST /v0/runs/{run_id}/signing-key {}. POST /v0/dev/sign with body ''prompt:<stage_id>'' and X-Fishhawk-Dev-Private-Key. GET /v0/stages/{stage_id}/prompt with X-Fishhawk-Signature and X-Fishhawk-Runner-Capabilities: push-resume. Then GET /v0/stages/{stage_id}.'
+assertions:
+    expected: 200 without acceptance_provision; stage not failed
+    observed_at_record: The prompt returns 200 (stage_type acceptance) with no acceptance_provision key. The stage then reads state 'running' (not failed), with failure_reason null.
+    repro_handle: 'signed GET /v0/stages/c555c644-e5e4-4826-b712-45c7345493f0/prompt with X-Fishhawk-Runner-Capabilities: push-resume'
+origin:
+    issue: 5989
+    pr: 6046
+    run_id: f9498383-74e6-4bf6-a698-0bca4481c687
+    head_sha: cf705e970825c3dca203d0c8ded56b3ac6930e9f
+    recorded_at: 2026-12-04T05:01:03Z

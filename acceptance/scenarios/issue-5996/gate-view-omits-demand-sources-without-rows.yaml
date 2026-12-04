@@ -1,0 +1,14 @@
+id: scenario:issue-5996/gate-view-omits-demand-sources-without-rows
+statement: For a run whose stages recorded no demand_sources_recorded row, GET /v0/runs/{run_id}/gate-view returns 200, omits the demand_sources key and does not add demand_sources_recorded to history_gaps. The existing gate_isolation block is unchanged.
+verify_hint: 'HTTP: GET /v0/runs/{run_id}/gate-view on the preview for any existing run. Expect status 200, no demand_sources key, and no demand_sources_recorded entry in history_gaps.'
+steps: 1) POST http://localhost:8090/v0/dev/fixtures {"scenario":"plan-gate-parked"}, then mint an fhm_ bearer for its run (signing-key, dev/sign over '{}', mcp-token). GET /v0/runs/{run_id}/gate-view with Authorization Bearer. 2) Same for POST /v0/dev/fixtures {"scenario":"acceptance-dispatched"} (plan/implement/review succeeded), plus POST /mcp tools/call fishhawk_get_gate_view {run_id}.
+assertions:
+    expected: 200, no demand_sources key, no demand_sources_recorded in history_gaps, gate_isolation unchanged
+    observed_at_record: Both GETs 200 with keys run_id, open, settled, suppressed_relitigations, history_incomplete, captain, consults, merge_candidate_verdict. No demand_sources key and no demand_sources_recorded text anywhere; history_gaps absent; history_incomplete false. gate_isolation is absent, the default for runs with no gate_isolation_recorded row (no fixture seeds one). MCP get_gate_view also carries no demand_sources.
+    repro_handle: GET /v0/runs/{run_id}/gate-view with a run-bound fhm_ bearer
+origin:
+    issue: 5996
+    pr: 6045
+    run_id: 98b9c4a1-83eb-42f0-bf8a-7669a1135140
+    head_sha: 6f3b794d24fce00321069130b18f028ab81946e3
+    recorded_at: 2026-12-04T05:09:23Z

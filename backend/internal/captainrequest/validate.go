@@ -398,6 +398,9 @@ func (l Limits) ValidateRaise(in *RaiseInput) error {
 		if err := optionalLine("command", in.Command, l.LineMax); err != nil {
 			return err
 		}
+		if hasDelimiterRun(in.Command) {
+			return &FieldError{Field: "command", Rule: RuleDelimiterRun}
+		}
 	}
 
 	if in.Detail != "" {
@@ -693,6 +696,20 @@ func checkText(field, s string, allowNewline bool) error {
 		}
 	}
 	return nil
+}
+
+// RuleDelimiterRun is a command carrying a run of three or more '<' or three
+// or more '>'. It is derived from ADR-159 D6 ("the command code span carries
+// its bytes unchanged"), as the backtick rule is: the CAPTAIN REQUEST envelope
+// neutralizes every such run, so a command carrying one would reach the
+// captain altered. It applies to command only; every other text field keeps
+// D1's rules and is delimiter-neutralized inside the envelope instead.
+const RuleDelimiterRun = "delimiter_run"
+
+// hasDelimiterRun reports whether s carries three or more consecutive '<' or
+// three or more consecutive '>'. A heredoc (<<) and an append (>>) pass.
+func hasDelimiterRun(s string) bool {
+	return strings.Contains(s, "<<<") || strings.Contains(s, ">>>")
 }
 
 func isLineBreak(r rune) bool {

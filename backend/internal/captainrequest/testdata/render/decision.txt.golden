@@ -1,0 +1,4 @@
+⚑ DECISION D7 · kuhlman-labs/fishhawk · blocks #5714, run 6c72abe4 · from brett@local-mcp (self-declared "coordinator")
+Merge the retry change before the release cut?
+A — Merge now · B (recommended) — Merge after the cut · C — Drop the change
+Reply: `D7 A` | `D7 B` | `D7 C` | `D7 other: <text>` — record with `fishhawk inbox answer` or Needs You

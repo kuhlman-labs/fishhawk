@@ -1,6 +1,8 @@
 package spec
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -592,5 +594,426 @@ func TestParseBytes_StageEnvironmentShape(t *testing.T) {
 				t.Errorf("SchemaError.Path = %q, want under /workflows/wf/stages/1/target", se.Path)
 			}
 		})
+	}
+}
+
+// The spec-declared provisioner (ADR-160 D1 / #5988): an acceptance stage's
+// `target.provision` block. These tests pin the parse, the schema shape
+// (oneOf exactly-one, the closed block, argv and budget shapes), every
+// semantic copy, the 4 KiB argv cap, the single egress target host, R1-R3
+// applied unchanged, the one-target rule's fingerprinted label and the
+// whole-block extends merge. Every provision fixture carries exactly one
+// egress target host unless the case is about the count, so the count rule
+// cannot mask the rule under test. The CLI tests in
+// cli/internal/spec/acceptance_target_test.go run the same fixtures with the
+// same expected outcomes and literal labels.
+
+// provisionBlock renders a `provision:` block under a stage's `target:`, one
+// key line per argument.
+func provisionBlock(lines ...string) string {
+	out := "          provision:\n"
+	for _, l := range lines {
+		out += "            " + l + "\n"
+	}
+	return out
+}
+
+// provisionEgress is the single non-loopback egress target host every
+// provision fixture carries, rendered at stage level after the target block.
+const provisionEgress = "        egress:\n          target_hosts:\n            - \"preview.example.com:443\"\n"
+
+// provisionTarget is a provision block plus the single egress host: the body
+// targetDoc / twoAcceptanceDoc insert after `target:`.
+func provisionTarget(lines ...string) string {
+	return provisionBlock(lines...) + provisionEgress
+}
+
+// provisionTargetPath is where the size cap and egress count report.
+const provisionTargetPath = "/workflows/wf/stages/2/target/provision"
+
+func intPtr(n int) *int { return &n }
+
+// wantTargetRefusal asserts err is a *ValidationError with exactly path and
+// message.
+func wantTargetRefusal(t *testing.T, err error, path, message string) {
+	t.Helper()
+	var ve *ValidationError
+	if !errors.As(err, &ve) {
+		t.Fatalf("error = %v (%T), want *ValidationError", err, err)
+	}
+	if ve.Path != path {
+		t.Errorf("Path = %q, want %q", ve.Path, path)
+	}
+	if ve.Message != message {
+		t.Errorf("Message = %q,\nwant %q", ve.Message, message)
+	}
+}
+
+// TestParseBytes_TargetProvision is the done-means: a full `target.provision`
+// block decodes onto Stage.Target.Provision with every value through the
+// DisallowUnknownFields decode and validates; a minimal argv-only block keeps
+// absent distinct from empty and zero.
+func TestParseBytes_TargetProvision(t *testing.T) {
+	parsed, err := ParseBytes(targetDoc("", provisionTarget(
+		`argv: ["scripts/dev", "preview"]`,
+		`teardown_argv: ["scripts/dev", "preview-down"]`,
+		"timeout_secs: 900",
+		"ready_timeout_secs: 30",
+	)))
+	if err != nil {
+		t.Fatalf("ParseBytes: %v", err)
+	}
+	target := parsed.Workflows["wf"].Stages[2].Target
+	if target == nil || target.Provision == nil {
+		t.Fatalf("Target = %+v, want a decoded Provision block", target)
+	}
+	if target.Provisioner != "" {
+		t.Errorf("Provisioner = %q, want empty", target.Provisioner)
+	}
+	want := StageProvision{
+		Argv:             []string{"scripts/dev", "preview"},
+		TeardownArgv:     []string{"scripts/dev", "preview-down"},
+		TimeoutSecs:      intPtr(900),
+		ReadyTimeoutSecs: intPtr(30),
+	}
+	if !reflect.DeepEqual(*target.Provision, want) {
+		t.Errorf("Provision = %+v, want %+v", *target.Provision, want)
+	}
+
+	minimal, err := ParseBytes(targetDoc("", provisionTarget(`argv: ["scripts/dev", "preview"]`)))
+	if err != nil {
+		t.Fatalf("ParseBytes(minimal): %v", err)
+	}
+	p := minimal.Workflows["wf"].Stages[2].Target.Provision
+	if p == nil || p.TeardownArgv != nil || p.TimeoutSecs != nil || p.ReadyTimeoutSecs != nil {
+		t.Errorf("minimal Provision = %+v, want argv only with nil teardown_argv and nil budgets", p)
+	}
+}
+
+// TestParseBytes_TargetProvisionShape: every malformed block is a SCHEMA
+// rejection under the stage's target. Asserting the *SchemaError TYPE isolates
+// the schema from the semantic copy, which would otherwise reject neither,
+// both, the argv shapes and the budgets with a *ValidationError.
+func TestParseBytes_TargetProvisionShape(t *testing.T) {
+	argv := `argv: ["scripts/dev", "preview"]`
+	cases := map[string]string{
+		"neither key":              "          stage_environment: false\n" + provisionEgress,
+		"both keys":                provisionerBlock("dev_preview") + provisionTarget(argv),
+		"argv missing":             provisionTarget(`teardown_argv: ["down"]`),
+		"argv empty":               provisionTarget("argv: []"),
+		"argv empty element":       provisionTarget(`argv: ["a", ""]`),
+		"argv non-string element":  provisionTarget(`argv: ["a", 1]`),
+		"teardown_argv empty":      provisionTarget(argv, "teardown_argv: []"),
+		"teardown empty element":   provisionTarget(argv, `teardown_argv: [""]`),
+		"timeout_secs 0":           provisionTarget(argv, "timeout_secs: 0"),
+		"timeout_secs -1":          provisionTarget(argv, "timeout_secs: -1"),
+		"timeout_secs string":      provisionTarget(argv, `timeout_secs: "300"`),
+		"timeout_secs 86401":       provisionTarget(argv, "timeout_secs: 86401"),
+		"timeout_secs 2^63":        provisionTarget(argv, "timeout_secs: 9223372036854775808"),
+		"ready_timeout_secs 0":     provisionTarget(argv, "ready_timeout_secs: 0"),
+		"ready_timeout_secs 1.5":   provisionTarget(argv, "ready_timeout_secs: 1.5"),
+		"unknown provision key":    provisionTarget(argv, "x: 1"),
+		"argv element over 4096 B": provisionTarget(`argv: ["` + strings.Repeat("a", 4097) + `"]`),
+	}
+	for name, block := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := ParseBytes(targetDoc("", block))
+			var se *SchemaError
+			if !errors.As(err, &se) {
+				t.Fatalf("ParseBytes error = %v (%T), want a *SchemaError", err, err)
+			}
+			if !strings.HasPrefix(se.Path, "/workflows/wf/stages/2/target") {
+				t.Errorf("SchemaError.Path = %q, want under /workflows/wf/stages/2/target", se.Path)
+			}
+		})
+	}
+}
+
+// TestParseBytes_TargetProvisionBudgetEdges (approval condition 1c): the
+// budget boundaries both validators must agree on. 300.0 is an integral float
+// the schema's integer type admits and the JSON re-marshal decodes into *int;
+// 86400 is the maximum. The refusals are asserted in
+// TestParseBytes_TargetProvisionShape (86401, 2^63 and 1.5 as *SchemaError,
+// never the untyped "internal: decode to Spec" error).
+func TestParseBytes_TargetProvisionBudgetEdges(t *testing.T) {
+	for line, want := range map[string]int{"timeout_secs: 300.0": 300, "timeout_secs: 86400": 86400} {
+		t.Run(line, func(t *testing.T) {
+			parsed, err := ParseBytes(targetDoc("", provisionTarget(`argv: ["preview"]`, line)))
+			if err != nil {
+				t.Fatalf("ParseBytes: %v", err)
+			}
+			got := parsed.Workflows["wf"].Stages[2].Target.Provision.TimeoutSecs
+			if got == nil || *got != want {
+				t.Errorf("TimeoutSecs = %v, want %d", got, want)
+			}
+		})
+	}
+}
+
+// TestValidate_TargetProvisionSemantic pins every semantic copy: the accepted
+// fixture is parsed (the schema has passed), mutated by exactly one delta and
+// passed straight to Validate, so the branch under test is the only thing in
+// the path that can reject it.
+func TestValidate_TargetProvisionSemantic(t *testing.T) {
+	const target = "/workflows/wf/stages/2/target"
+	argvMsg := func(key string) string { return fmt.Sprintf(MsgFmtTargetProvisionArgv, "wf", "acceptance", key) }
+	budgetMsg := func(key string) string {
+		return fmt.Sprintf(MsgFmtTargetProvisionBudget, "wf", "acceptance", key, targetProvisionBudgetMaxSecs)
+	}
+	cases := []struct {
+		name     string
+		mutate   func(*StageTarget)
+		wantPath string
+		wantMsg  string
+	}{
+		{"neither", func(tg *StageTarget) { tg.Provision = nil }, target, fmt.Sprintf(MsgFmtTargetNoSource, "wf", "acceptance")},
+		{"both", func(tg *StageTarget) { tg.Provisioner = "dev_preview" }, target, fmt.Sprintf(MsgFmtTargetBothSources, "wf", "acceptance")},
+		{"argv nil", func(tg *StageTarget) { tg.Provision.Argv = nil }, target + "/provision/argv", argvMsg("argv")},
+		{"argv empty", func(tg *StageTarget) { tg.Provision.Argv = []string{} }, target + "/provision/argv", argvMsg("argv")},
+		{"argv empty element", func(tg *StageTarget) { tg.Provision.Argv = []string{"a", ""} }, target + "/provision/argv", argvMsg("argv")},
+		{"teardown_argv non-nil empty", func(tg *StageTarget) { tg.Provision.TeardownArgv = []string{} }, target + "/provision/teardown_argv", argvMsg("teardown_argv")},
+		{"teardown_argv empty element", func(tg *StageTarget) { tg.Provision.TeardownArgv = []string{""} }, target + "/provision/teardown_argv", argvMsg("teardown_argv")},
+		{"timeout_secs 0", func(tg *StageTarget) { tg.Provision.TimeoutSecs = intPtr(0) }, target + "/provision/timeout_secs", budgetMsg("timeout_secs")},
+		{"timeout_secs -1", func(tg *StageTarget) { tg.Provision.TimeoutSecs = intPtr(-1) }, target + "/provision/timeout_secs", budgetMsg("timeout_secs")},
+		{"timeout_secs 86401", func(tg *StageTarget) { tg.Provision.TimeoutSecs = intPtr(86401) }, target + "/provision/timeout_secs", budgetMsg("timeout_secs")},
+		{"ready_timeout_secs 0", func(tg *StageTarget) { tg.Provision.ReadyTimeoutSecs = intPtr(0) }, target + "/provision/ready_timeout_secs", budgetMsg("ready_timeout_secs")},
+		{"ready_timeout_secs 86401", func(tg *StageTarget) { tg.Provision.ReadyTimeoutSecs = intPtr(86401) }, target + "/provision/ready_timeout_secs", budgetMsg("ready_timeout_secs")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed, err := ParseBytes(targetDoc("", provisionTarget(`argv: ["scripts/dev", "preview"]`)))
+			if err != nil {
+				t.Fatalf("ParseBytes(accepted fixture): %v", err)
+			}
+			tc.mutate(parsed.Workflows["wf"].Stages[2].Target)
+			wantTargetRefusal(t, Validate(parsed), tc.wantPath, tc.wantMsg)
+		})
+	}
+	// The boundary budgets stay accepted by the semantic copy.
+	parsed, err := ParseBytes(targetDoc("", provisionTarget(`argv: ["preview"]`)))
+	if err != nil {
+		t.Fatalf("ParseBytes: %v", err)
+	}
+	p := parsed.Workflows["wf"].Stages[2].Target.Provision
+	p.TimeoutSecs, p.ReadyTimeoutSecs = intPtr(1), intPtr(targetProvisionBudgetMaxSecs)
+	if err := Validate(parsed); err != nil {
+		t.Errorf("Validate(budgets 1 and %d) = %v, want nil", targetProvisionBudgetMaxSecs, err)
+	}
+}
+
+// TestStageProvision_DisallowUnknownFields: the typed decode ParseBytes runs
+// refuses a key StageProvision or StageTarget does not declare, and a full
+// valid block round-trips, proving the struct declares every schema key.
+func TestStageProvision_DisallowUnknownFields(t *testing.T) {
+	decode := func(doc string, into any) error {
+		dec := json.NewDecoder(bytes.NewReader([]byte(doc)))
+		dec.DisallowUnknownFields()
+		return dec.Decode(into)
+	}
+	if err := decode(`{"argv":["a"],"x":1}`, &StageProvision{}); err == nil {
+		t.Error("StageProvision decode of an unknown key = nil, want an error")
+	}
+	if err := decode(`{"provision":{"argv":["a"]},"x":1}`, &StageTarget{}); err == nil {
+		t.Error("StageTarget decode of an unknown key = nil, want an error")
+	}
+	var got StageTarget
+	full := `{"provision":{"argv":["a","b"],"teardown_argv":["c"],"timeout_secs":900,"ready_timeout_secs":30},"stage_environment":true}`
+	if err := decode(full, &got); err != nil {
+		t.Fatalf("decode(full block) = %v, want nil", err)
+	}
+	want := StageTarget{
+		Provision:        &StageProvision{Argv: []string{"a", "b"}, TeardownArgv: []string{"c"}, TimeoutSecs: intPtr(900), ReadyTimeoutSecs: intPtr(30)},
+		StageEnvironment: true,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("decoded = %+v, want %+v", got, want)
+	}
+	out, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if string(out) != full {
+		t.Errorf("round-trip = %s, want %s", out, full)
+	}
+}
+
+// TestParseBytes_TargetProvisionArgvCap: the 4 KiB cap counts every argv and
+// teardown_argv element's bytes. Each element is under the schema's
+// per-element maxLength and the stage has exactly one egress host, so the
+// semantic cap is the only control in the path.
+func TestParseBytes_TargetProvisionArgvCap(t *testing.T) {
+	doc := func(teardown int) []byte {
+		return targetDoc("", provisionTarget(
+			`argv: ["`+strings.Repeat("a", 2000)+`", "`+strings.Repeat("b", 1000)+`"]`,
+			`teardown_argv: ["`+strings.Repeat("c", teardown)+`"]`,
+		))
+	}
+	if _, err := ParseBytes(doc(1096)); err != nil {
+		t.Errorf("ParseBytes(4096 bytes) = %v, want accepted", err)
+	}
+	_, err := ParseBytes(doc(1097))
+	wantTargetRefusal(t, err, provisionTargetPath, fmt.Sprintf(MsgFmtTargetProvisionArgvTooLarge, "wf", "acceptance", 4097, 4096))
+}
+
+// TestParseBytes_TargetProvisionEgressCount: a provision stage must resolve
+// exactly one egress target host. stage_environment is OFF in every fixture,
+// so R2 cannot mask the count; the accepted single non-loopback host proves
+// the rule is a count, not R2's loopback rule.
+func TestParseBytes_TargetProvisionEgressCount(t *testing.T) {
+	block := provisionBlock(`argv: ["preview"]`)
+	cases := []struct {
+		name   string
+		egress string
+		hosts  []string
+	}{
+		{"no egress block", "", nil},
+		{"two hosts", stageEnvEgressBlock("a.example.com:443", "b.example.com:443"), []string{"a.example.com:443", "b.example.com:443"}},
+		{"two hosts, permissions spelling", stageEnvNetworkBlock("a.example.com:443", "b.example.com:443"), []string{"a.example.com:443", "b.example.com:443"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseBytes(targetDoc("", block+tc.egress))
+			wantTargetRefusal(t, err, provisionTargetPath, fmt.Sprintf(MsgFmtTargetProvisionEgress, "wf", "acceptance", tc.hosts))
+		})
+	}
+	if _, err := ParseBytes(targetDoc("", block+stageEnvEgressBlock("preview.example.com:443"))); err != nil {
+		t.Errorf("ParseBytes(one non-loopback host) = %v, want accepted", err)
+	}
+}
+
+// TestValidate_TargetProvisionStageEnvironment: R1-R3 apply to a provision
+// stage unchanged. One loopback host is accepted; a single non-loopback host
+// passes the count and gets R2's refusal only; the host preview-target group
+// gets R3's.
+func TestValidate_TargetProvisionStageEnvironment(t *testing.T) {
+	target := "        target:\n" + provisionBlock(`argv: ["preview"]`) + "          stage_environment: true\n"
+	parsed, err := ParseBytes(stageEnvDoc(target, stageEnvEgressBlock("localhost:8090")))
+	if err != nil {
+		t.Fatalf("ParseBytes(accepted): %v", err)
+	}
+	if tg := parsed.Workflows["wf"].Stages[1].Target; tg.Provision == nil || !tg.StageEnvironment {
+		t.Errorf("Target = %+v, want Provision with StageEnvironment true", tg)
+	}
+	_, err = ParseBytes(stageEnvDoc(target, stageEnvEgressBlock("preview.example.com:443")))
+	wantStageEnvRefusal(t, err, fmt.Sprintf(MsgFmtTargetStageEnvironmentEgress, "wf", "acceptance", []string{"preview.example.com:443"}))
+	_, err = ParseBytes(stageEnvDoc(target, stageEnvEgressBlock("localhost:8090"), stageEnvGroupsBlock("preview-target", "host")))
+	wantStageEnvRefusal(t, err, fmt.Sprintf(MsgFmtTargetStageEnvironmentPreviewTarget, "wf", "acceptance"))
+}
+
+// The literal labels both modules render for the provision fixtures below
+// (sha256 of the canonical string, first 12 hex). The CLI test asserts the
+// same literals.
+const (
+	labelProvisionPreview  = "target.provision (sha256:2f8d9bf9f4df)" // argv ["preview"]
+	labelProvisionPreviewA = "target.provision (sha256:ccf1d1e3d3a0)" // argv ["preview" "a"]
+	labelProvisionPreviewB = "target.provision (sha256:4de13ae8fcbd)" // argv ["preview" "b"]
+	// argv ["preview" "22724114"] and ["preview" "30997285"]: distinct
+	// canonical strings whose 12-hex fingerprints COLLIDE.
+	labelProvisionCollision = "target.provision (sha256:259d40d939bb)"
+)
+
+// TestValidate_AcceptanceTargetsDifferProvision extends the one-target rule to
+// provision blocks: provision vs a name, two different blocks and provision vs
+// absent are refused with literal fingerprinted labels; identical blocks
+// agree. The collision row (approval condition 3) has two blocks whose
+// LABELS are identical: only the full canonical comparison refuses it.
+func TestValidate_AcceptanceTargetsDifferProvision(t *testing.T) {
+	pv := func(argv string) string { return provisionTarget("argv: " + argv) }
+	cases := []struct {
+		name          string
+		first, second string
+		wantPath      string
+		wantGot       string
+		wantFirst     string
+	}{
+		{"provision vs name", provisionerBlock("a"), pv(`["preview"]`), "/workflows/wf/stages/2/target", labelProvisionPreview, `target.provisioner "a"`},
+		{"two provision blocks", pv(`["preview", "a"]`), pv(`["preview", "b"]`), "/workflows/wf/stages/2/target", labelProvisionPreviewB, labelProvisionPreviewA},
+		{"provision vs absent", pv(`["preview"]`), "", "/workflows/wf/stages/2", "no target", labelProvisionPreview},
+		{"fingerprint collision", pv(`["preview", "22724114"]`), pv(`["preview", "30997285"]`), "/workflows/wf/stages/2/target", labelProvisionCollision, labelProvisionCollision},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseBytes(twoAcceptanceDoc(tc.first, tc.second))
+			want := fmt.Sprintf(MsgFmtTargetAcceptanceStagesDiffer, "wf", "acceptance_2", tc.wantGot, "acceptance", tc.wantFirst)
+			wantTargetRefusal(t, err, tc.wantPath, want)
+		})
+	}
+	if _, err := ParseBytes(twoAcceptanceDoc(pv(`["preview", "a"]`), pv(`["preview", "a"]`))); err != nil {
+		t.Errorf("identical provision blocks: ParseBytes = %v, want accepted", err)
+	}
+	// 300.0 and 300 declare the same budget once decoded into *int, so the
+	// two stages agree.
+	if _, err := ParseBytes(twoAcceptanceDoc(provisionTarget(`argv: ["preview"]`, "timeout_secs: 300.0"), provisionTarget(`argv: ["preview"]`, "timeout_secs: 300"))); err != nil {
+		t.Errorf("300.0 vs 300: ParseBytes = %v, want accepted", err)
+	}
+}
+
+// TestTargetDeclKey_ComparesFullCanonical (approval condition 3): agreement is
+// decided on the FULL canonical string, never the truncated fingerprint the
+// label renders. Budgets compare as declared.
+func TestTargetDeclKey_ComparesFullCanonical(t *testing.T) {
+	a := &StageTarget{Provision: &StageProvision{Argv: []string{"preview", "22724114"}}}
+	b := &StageTarget{Provision: &StageProvision{Argv: []string{"preview", "30997285"}}}
+	if targetDeclLabel(a) != targetDeclLabel(b) {
+		t.Fatalf("fixture: labels %q and %q no longer collide", targetDeclLabel(a), targetDeclLabel(b))
+	}
+	if want := `target.provision argv=["preview" "22724114"];teardown_argv=[];timeout_secs=0;ready_timeout_secs=0`; targetDeclKey(a) != want {
+		t.Errorf("targetDeclKey = %q, want %q", targetDeclKey(a), want)
+	}
+	if targetDeclKey(a) == targetDeclKey(b) {
+		t.Errorf("targetDeclKey(a) == targetDeclKey(b) = %q: two different blocks compare equal", targetDeclKey(a))
+	}
+	declared := &StageTarget{Provision: &StageProvision{Argv: []string{"preview"}, TimeoutSecs: intPtr(300)}, StageEnvironment: true}
+	if want := `target.provision argv=["preview"];teardown_argv=[];timeout_secs=300;ready_timeout_secs=0, target.stage_environment true`; targetDeclKey(declared) != want {
+		t.Errorf("targetDeclKey(declared budget) = %q, want %q", targetDeclKey(declared), want)
+	}
+}
+
+// TestParseBytes_TargetProvisionThroughExtends: a provision block is
+// inherited whole, and a deriving provisioner name replaces a base provision
+// block whole (a key-wise blend would declare both and be refused).
+func TestParseBytes_TargetProvisionThroughExtends(t *testing.T) {
+	doc := []byte(`version: "2"
+workflows:
+  base:
+    stages:
+      - id: implement
+        type: implement
+        executor:
+          agent: claude-code
+      - id: acceptance
+        type: acceptance
+        executor:
+          agent: claude-code
+        target:
+          provision:
+            argv: ["scripts/dev", "preview"]
+            timeout_secs: 900
+        egress:
+          target_hosts:
+            - "preview.example.com:443"
+  inherits:
+    extends: base
+  overrides:
+    extends: base
+    stages:
+      - id: acceptance
+        target:
+          provisioner: none
+`)
+	parsed, err := ParseBytes(doc)
+	if err != nil {
+		t.Fatalf("ParseBytes: %v", err)
+	}
+	for _, wf := range []string{"base", "inherits"} {
+		tg := parsed.Workflows[wf].Stages[1].Target
+		if tg == nil || tg.Provision == nil || tg.Provisioner != "" ||
+			!reflect.DeepEqual(tg.Provision.Argv, []string{"scripts/dev", "preview"}) ||
+			tg.Provision.TimeoutSecs == nil || *tg.Provision.TimeoutSecs != 900 {
+			t.Errorf("workflow %s acceptance Target = %+v, want the base provision block", wf, tg)
+		}
+	}
+	if tg := parsed.Workflows["overrides"].Stages[1].Target; tg == nil || tg.Provision != nil || tg.Provisioner != ProvisionerNone {
+		t.Errorf("workflow overrides acceptance Target = %+v, want provisioner none and no provision block", tg)
 	}
 }

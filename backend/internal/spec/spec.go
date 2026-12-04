@@ -944,8 +944,9 @@ type Stage struct {
 	// EffectiveGateContainer.
 	GateContainer *GateContainer `json:"gate_container,omitempty" yaml:"gate_container,omitempty"`
 	// Target is the workflow-v2 acceptance target declaration (ADR-086
-	// decision 4 / #3796): the NAME of the operator-registered provisioner
-	// that brings the acceptance target up, or ProvisionerNone. Nil means
+	// decision 4 / #3796; ADR-160 D1): EXACTLY ONE of the NAME of the
+	// operator-registered provisioner that brings the acceptance target up
+	// (or ProvisionerNone), and a spec-declared Provision block. Nil means
 	// the stage declared none (the runner host's legacy
 	// FISHHAWK_ACCEPTANCE_PREVIEW_CMD behaviour). Valid only on an
 	// acceptance stage (Validate). REQUIRED for the schema-permitted key to
@@ -954,16 +955,23 @@ type Stage struct {
 }
 
 // StageTarget is an acceptance stage's target declaration (ADR-086 decision
-// 4 / #3796). It carries a provisioner NAME, never command text: the name is
-// resolved on the runner host from FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD
-// and its siblings, so command text stays runner-deployment config (#1953).
-// The schema pins the name shape (^[a-z][a-z0-9_]{0,31}$, no `_teardown` /
-// `_ready` suffix).
+// 4 / #3796; ADR-160 D1). It declares EXACTLY ONE of a provisioner NAME and a
+// Provision block (the schema's oneOf, and Validate's semantic copy). A name
+// is resolved on the runner host from
+// FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD and its siblings; the schema
+// pins its shape (^[a-z][a-z0-9_]{0,31}$, no `_teardown` / `_ready` suffix).
+// A Provision block carries the argv itself, which the runner executes only
+// as served from the run's pinned spec (ADR-160 D2).
 type StageTarget struct {
-	Provisioner string `json:"provisioner" yaml:"provisioner"`
+	Provisioner string `json:"provisioner,omitempty" yaml:"provisioner,omitempty"`
+	// Provision is the spec-declared provisioner (ADR-160 D1): the provision
+	// and teardown argv and their budgets. Nil means the block names a
+	// Provisioner instead.
+	Provision *StageProvision `json:"provision,omitempty" yaml:"provision,omitempty"`
 	// StageEnvironment is ADR-115's per-stage environment opt-in (#4019):
-	// true declares that the NAMED provisioner's provision and teardown
-	// commands and the acceptance agent consume FISHHAWK_STAGE_PORT_BASE,
+	// true declares that the declared provisioner's provision and teardown
+	// commands (a NAMED provisioner's, or Provision's argv) and the
+	// acceptance agent consume FISHHAWK_STAGE_PORT_BASE,
 	// FISHHAWK_STAGE_NAMESPACE and FISHHAWK_STAGE_ID, and the runner
 	// rebinds the single declared egress target host to its allocated port.
 	// Validate refuses it with ProvisionerNone, with anything but exactly
@@ -972,6 +980,20 @@ type StageTarget struct {
 	// per-stage, ADR-094 D5's exit condition). False and absent are the
 	// same declaration: the fixed target and today's admission set.
 	StageEnvironment bool `json:"stage_environment,omitempty" yaml:"stage_environment,omitempty"`
+}
+
+// StageProvision is a spec-declared acceptance provisioner (ADR-160 D1). The
+// runner execs Argv (and TeardownArgv) directly, with no shell and no
+// templating; inputs arrive only through FISHHAWK_PREVIEW_SHA,
+// FISHHAWK_PREVIEW_TARGET_HOST and the FISHHAWK_STAGE_* variables. The
+// budgets are pointers and TeardownArgv keeps nil distinct from empty, so
+// Validate's semantic copy tells absent (the runner's 300 s / 60 s defaults,
+// no teardown) from an explicit zero or an empty list (both refused).
+type StageProvision struct {
+	Argv             []string `json:"argv" yaml:"argv"`
+	TeardownArgv     []string `json:"teardown_argv,omitempty" yaml:"teardown_argv,omitempty"`
+	TimeoutSecs      *int     `json:"timeout_secs,omitempty" yaml:"timeout_secs,omitempty"`
+	ReadyTimeoutSecs *int     `json:"ready_timeout_secs,omitempty" yaml:"ready_timeout_secs,omitempty"`
 }
 
 // ProvisionerNone is the reserved provisioner name declaring an externally
