@@ -119,11 +119,19 @@ func TestEvaluator_NoDeadlock_SupersedeRaceWithCascade(t *testing.T) {
 
 // TestEvaluator_ConcurrentSupersedeAnswerCascade is the load variant: in each
 // iteration, superseding raises, answers and the cascades they fire race on
-// R1 and R2 (R2 declares request_closed on R1). Each request ends with
-// exactly one terminal entry, every operation succeeds or is refused
-// captain_request_closed, and none fails with SQLSTATE 40P01.
+// R1 and R2 (R2 declares request_closed on R1). It pins exactly one terminal
+// entry per request under load: every operation succeeds or is refused
+// captain_request_closed, and none fails with SQLSTATE 40P01. The operations
+// are released together but their overlap is not forced, so this test does
+// NOT decide deadlock freedom; TestEvaluator_NoDeadlock_SupersedeRaceWithCascade
+// does. HookTimeout is raised above the per-iteration completion deadline, so
+// a cascade stalled on a lock fails the test at that deadline instead of
+// being swallowed by the hook's own timeout.
 func TestEvaluator_ConcurrentSupersedeAnswerCascade(t *testing.T) {
-	f := newEvalFixture(t, Limits{})
+	limits := DefaultLimits()
+	limits.HookTimeout = 10 * time.Second
+	const completion = 5 * time.Second
+	f := newEvalFixture(t, limits)
 	ctx := context.Background()
 	for i := 0; i < 5; i++ {
 		r1 := f.mustRaise(t, raiser, qBody("o/r", "r1"))
@@ -156,7 +164,16 @@ func TestEvaluator_ConcurrentSupersedeAnswerCascade(t *testing.T) {
 			}()
 		}
 		close(start)
-		wg.Wait()
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(completion):
+			t.Fatalf("iteration %d: the operations did not return within %v (HookTimeout %v)", i, completion, limits.HookTimeout)
+		}
 		for j, err := range errs {
 			if isDeadlock(err) || (err != nil && !errors.Is(err, ErrClosed)) {
 				t.Fatalf("iteration %d op %d: %v", i, j, err)

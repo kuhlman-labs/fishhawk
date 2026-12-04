@@ -446,14 +446,18 @@ type Limits struct {
 	LedgerWindow int
 	// WaitMax bounds a read's long-poll wait (D3, D5).
 	WaitMax time.Duration
-	// SweepInterval is the retirement sweep period (D4).
+	// SweepInterval is the retirement sweep period (D4). The evaluator
+	// replaces a non-positive value with the default.
 	SweepInterval time.Duration
 	// RecheckTimeout bounds a Retire Recheck; an expiry retires nothing.
 	RecheckTimeout time.Duration
-	// SweepBatch bounds the open requests one sweep examines (D4).
+	// SweepBatch bounds the open requests one sweep examines (D4). The
+	// evaluator replaces a non-positive value with the default.
 	SweepBatch int
 	// HookTimeout is the total deadline of one evaluator hook, cascade
-	// included; the hook is detached from its caller's cancellation.
+	// included; the hook is detached from its caller's cancellation. It is
+	// also the deadline of each sweep Retire call. The evaluator replaces a
+	// non-positive value with the default.
 	HookTimeout time.Duration
 }
 

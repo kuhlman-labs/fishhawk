@@ -43,6 +43,13 @@ type Evaluator struct {
 	logger *slog.Logger
 	now    func() time.Time
 
+	// hookTimeout, sweepBatch and sweepInterval are the Desk's Limits with
+	// each non-positive value replaced by its DefaultLimits value
+	// (evaluatorLimits).
+	hookTimeout   time.Duration
+	sweepBatch    int
+	sweepInterval time.Duration
+
 	// mu serializes sweeps and guards cursor, the sequence of the last raised
 	// entry the previous sweep examined (0 = start over).
 	mu     sync.Mutex
@@ -67,8 +74,30 @@ func NewEvaluator(desk *Desk, opts EvaluatorOptions) *Evaluator {
 		now = desk.now
 	}
 	e := &Evaluator{desk: desk, logger: logger, now: now, retire: desk.Retire}
+	e.hookTimeout, e.sweepBatch, e.sweepInterval = evaluatorLimits(desk.limits)
 	desk.setTerminalObserver(e.onRequestTerminal)
 	return e
+}
+
+// evaluatorLimits returns HookTimeout, SweepBatch and SweepInterval from
+// limits, each non-positive value replaced by its DefaultLimits value.
+// NewDesk defaults Limits all-or-nothing, so a partially populated Limits
+// leaves these zero, and a zero would give every hook an already-expired
+// context, make Sweep read LIMIT 0 and index an empty batch, and make
+// RunSweeper's time.NewTicker panic outside any recover.
+func evaluatorLimits(limits Limits) (time.Duration, int, time.Duration) {
+	def := DefaultLimits()
+	hook, batch, interval := limits.HookTimeout, limits.SweepBatch, limits.SweepInterval
+	if hook <= 0 {
+		hook = def.HookTimeout
+	}
+	if batch <= 0 {
+		batch = def.SweepBatch
+	}
+	if interval <= 0 {
+		interval = def.SweepInterval
+	}
+	return hook, batch, interval
 }
 
 // hookDepthKey carries the cascade depth of a hook context. Its presence
@@ -88,7 +117,7 @@ func (e *Evaluator) guard(ctx context.Context, hook string, fn func(ctx context.
 	}()
 	if _, ok := ctx.Value(hookDepthKey{}).(int); !ok {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), e.desk.limits.HookTimeout)
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), e.hookTimeout)
 		defer cancel()
 		ctx = context.WithValue(ctx, hookDepthKey{}, 0)
 	}
@@ -145,7 +174,7 @@ func (e *Evaluator) onRequestTerminal(ctx context.Context, account *uuid.UUID, r
 			return
 		}
 		for _, c := range cands {
-			e.retireFirst(ctx, "request_closed", c, func(w RetirePredicate) bool {
+			e.retireFirst(ctx, "request_closed", c, 0, func(w RetirePredicate) bool {
 				if w.Predicate != PredicateRequestClosed {
 					return false
 				}
@@ -171,7 +200,7 @@ func (e *Evaluator) evaluateUUID(ctx context.Context, predicate Predicate, ref u
 		return
 	}
 	for _, c := range cands {
-		e.retireFirst(ctx, string(predicate), c, func(w RetirePredicate) bool {
+		e.retireFirst(ctx, string(predicate), c, 0, func(w RetirePredicate) bool {
 			if w.Predicate != predicate {
 				return false
 			}
@@ -185,16 +214,26 @@ func (e *Evaluator) evaluateUUID(ctx context.Context, predicate Predicate, ref u
 // declaration order, until one retires. It reports whether the request
 // retired and how many Retire calls failed. ErrClosed and a predicate that
 // does not hold are benign; every other error is logged at WARN.
-func (e *Evaluator) retireFirst(ctx context.Context, hook string, c candidate, match func(RetirePredicate) bool) (bool, int) {
+//
+// A positive callTimeout bounds each Retire call on its own: the sweep passes
+// HookTimeout, so a request lock held by a stuck transaction costs a sweep at
+// most that per call (counted in Errors) instead of stalling it. Hooks pass
+// 0: the hook's one total deadline (guard) already bounds every call.
+func (e *Evaluator) retireFirst(ctx context.Context, hook string, c candidate, callTimeout time.Duration, match func(RetirePredicate) bool) (bool, int) {
 	failed := 0
 	for _, w := range c.retireWhen {
 		if !match(w) {
 			continue
 		}
-		_, retired, err := e.retire(ctx, RetireParams{
+		rctx, cancel := ctx, context.CancelFunc(func() {})
+		if callTimeout > 0 {
+			rctx, cancel = context.WithTimeout(ctx, callTimeout)
+		}
+		_, retired, err := e.retire(rctx, RetireParams{
 			Account: c.account, Repository: c.repository, ID: c.id, Predicate: w.Predicate,
 			Recheck: recheckFor(c.account, c.repository, w, e.now),
 		})
+		cancel()
 		if errors.Is(err, ErrClosed) {
 			return false, failed
 		}
@@ -233,13 +272,14 @@ type SweepResult struct {
 // once per declared predicate until one retires (ADR-159 D4: a bounded
 // periodic sweep for missed transitions and expires_at). It is cross-account
 // system work: the read carries no tenant GUC (postgres/tenant.go), and each
-// retirement runs in Desk.Retire's own tenant transaction. The error is a
-// failed candidate read; per-request failures are counted, logged and
+// retirement runs in Desk.Retire's own tenant transaction, each under its own
+// HookTimeout deadline. The error is a failed candidate read; per-request
+// failures, a Retire that hit its deadline included, are counted, logged and
 // swallowed.
 func (e *Evaluator) Sweep(ctx context.Context) (SweepResult, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	batch := e.desk.limits.SweepBatch
+	batch := e.sweepBatch
 	cands, err := e.candidates(ctx, sweepCandidatesSQL, e.cursor, batch)
 	if err != nil {
 		return SweepResult{}, err
@@ -252,7 +292,7 @@ func (e *Evaluator) Sweep(ctx context.Context) (SweepResult, error) {
 	var res SweepResult
 	for _, c := range cands {
 		res.Examined++
-		retired, failed := e.retireFirst(ctx, "sweep", c, func(RetirePredicate) bool { return true })
+		retired, failed := e.retireFirst(ctx, "sweep", c, e.hookTimeout, func(RetirePredicate) bool { return true })
 		res.Errors += failed
 		if retired {
 			res.Retired++
@@ -264,7 +304,7 @@ func (e *Evaluator) Sweep(ctx context.Context) (SweepResult, error) {
 // RunSweeper runs Sweep every Limits.SweepInterval until ctx is done. A
 // failed or panicking sweep is logged at WARN and the ticker continues.
 func (e *Evaluator) RunSweeper(ctx context.Context) {
-	t := time.NewTicker(e.desk.limits.SweepInterval)
+	t := time.NewTicker(e.sweepInterval)
 	defer t.Stop()
 	for {
 		select {
@@ -298,8 +338,10 @@ type candidate struct {
 
 // openRaised selects raised entries on the global chain with NO terminal
 // entry for the same (account, kind, number): the no-terminal-entry
-// anti-join every selector shares, so candidate selection never grows with
-// closed history. It reads the CHAIN, never the projection.
+// anti-join every selector shares, so a closed request is never a candidate.
+// The candidates are bounded by open requests; the rows the scan reads still
+// grow with raised history (docs/evaluate.md, Hook cost). It reads the
+// CHAIN, never the projection.
 const openRaised = `SELECT r.sequence, r.account_id, r.payload FROM audit_entries r
 	WHERE r.run_id IS NULL
 	  AND r.category = 'captain_request_raised'

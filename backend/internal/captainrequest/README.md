@@ -135,13 +135,13 @@ ADR-159 delegates these numbers to this README. D1 says "the bounds are defaults
 | `SweepInterval` | 5 min | D4 bounded periodic sweep; Consequences, Defaults: sweep interval |
 | `RecheckTimeout`: the deadline on a `Retire` `Recheck` | 5 s | D4 "re-reads the predicate's source under the request lock"; an expiry retires nothing |
 | `SweepBatch`: open requests one sweep examines | 200 | D4 bounded periodic sweep; the latency bound is ceil(open-with-predicates / `SweepBatch`) × `SweepInterval` |
-| `HookTimeout`: one evaluator hook's total deadline, cascade included | 2 s | D4 Evaluation; bounds the latency a hook adds to a transition caller |
+| `HookTimeout`: one evaluator hook's total deadline, cascade included; also each sweep `Retire` call's deadline | 2 s | D4 Evaluation; bounds the latency a hook adds to a transition caller, and how long a held request lock can stall a sweep |
 
-`StaleAge`, `LedgerWindow` and `WaitMax` are consumed by #5934 and #5936; `SweepInterval`, `SweepBatch` and `HookTimeout` by the evaluator. They are documented here so one place owns every number.
+`StaleAge`, `LedgerWindow` and `WaitMax` are consumed by #5934 and #5936; `SweepInterval`, `SweepBatch` and `HookTimeout` by the evaluator, which replaces each non-positive one with its default (`NewDesk` defaults `Limits` only when the whole struct is zero; [`docs/evaluate.md`](docs/evaluate.md)). They are documented here so one place owns every number.
 
 ## Controls
 
-Each control below has a pure test, and each was mutated, observed red and restored. The PR's counterfactual record lists the runs. The store, Desk, raise and evaluator controls are in the `docs/` files above; the evaluator's table in [`docs/evaluate.md`](docs/evaluate.md) also carries the design rows for `install.go` (`TestInstallRetirementHooks_EndToEnd`), the server merge-evidence notify sites (`TestMergeEvidenceAppend_NotifiesCaptainRequestRetirer`) and the fishhawkd wiring pin, each **observed in slice 2**.
+Each control below has a pure test, and each was mutated, observed red and restored. The PR's counterfactual record lists the runs. The store, Desk, raise and evaluator controls are in the `docs/` files above; the evaluator's table in [`docs/evaluate.md`](docs/evaluate.md) also carries the observed outcomes for `install.go` (`TestInstallRetirementHooks_EndToEnd`), the server merge-evidence notify sites (`TestMergeEvidenceAppend_NotifiesCaptainRequestRetirer`) and the fishhawkd wiring pin (`TestServeGo_WiresCaptainRequestRetirement`).
 
 | Control | Test | Mutation that turns it red |
 |---|---|---|

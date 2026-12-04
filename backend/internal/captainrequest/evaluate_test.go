@@ -1,9 +1,11 @@
 package captainrequest
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strconv"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 )
@@ -653,4 +656,325 @@ func TestEvaluator_RacingAnswerAndRetire(t *testing.T) {
 			t.Fatalf("iteration %d: %d terminal entries, want 1", i, n)
 		}
 	}
+}
+
+// noPanic runs fn and fails the test, instead of crashing the binary, when fn
+// panics.
+func noPanic(t *testing.T, name string, fn func()) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("%s panicked: %v", name, r)
+		}
+	}()
+	fn()
+}
+
+// TestEvaluator_PartialLimitsFallBackToDefaults: a Limits with every field
+// set except HookTimeout, SweepBatch and SweepInterval (NewDesk keeps a
+// non-zero Limits as is) still retires through a hook and a sweep, and
+// RunSweeper returns on a cancelled context without panicking.
+// COUNTERFACTUAL: drop one fallback in evaluatorLimits -> HookTimeout 0: the
+// hook's context is already expired and it retires nothing -> red;
+// SweepBatch 0: LIMIT 0 then cands[-1] panics -> red; SweepInterval 0:
+// time.NewTicker panics -> red.
+func TestEvaluator_PartialLimitsFallBackToDefaults(t *testing.T) {
+	limits := DefaultLimits()
+	limits.HookTimeout, limits.SweepBatch, limits.SweepInterval = 0, 0, 0
+	f := newEvalFixture(t, limits)
+	if f.desk.limits != limits {
+		t.Fatal("fixture: NewDesk replaced the partial Limits")
+	}
+	ctx := context.Background()
+
+	t.Run("hook", func(t *testing.T) {
+		runID := seedRun(t, f.pool, f.acct, "o/r")
+		r := f.mustRaise(t, raiser, retireBody("o/r", "hook", RetirePredicate{Predicate: PredicateRunTerminal, Ref: runID}))
+		f.setRunState(t, runID, "failed")
+		f.eval.OnRunTerminal(ctx, uuid.MustParse(runID))
+		f.assertRetiredOnce(t, r.ID(), PredicateRunTerminal)
+	})
+
+	t.Run("sweep", func(t *testing.T) {
+		at := testBase.Add(time.Hour)
+		r := f.mustRaise(t, raiser, retireBody("o/r", "sweep", RetirePredicate{Predicate: PredicateExpiresAt, At: at.Format(time.RFC3339)}))
+		f.clock.Set(at.Add(time.Second))
+		var (
+			res SweepResult
+			err error
+		)
+		noPanic(t, "Sweep", func() { res, err = f.eval.Sweep(ctx) })
+		if err != nil || res.Retired != 1 {
+			t.Fatalf("sweep = %+v, %v; want 1 retired", res, err)
+		}
+		f.assertRetiredOnce(t, r.ID(), PredicateExpiresAt)
+	})
+
+	t.Run("sweeper", func(t *testing.T) {
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		noPanic(t, "RunSweeper", func() { f.eval.RunSweeper(cancelled) })
+	})
+}
+
+// TestEvaluator_HeldRequestLockIsBounded (approval condition C4; ADR-159 D4
+// bounded sweep): another transaction holds the request's lock. A hook
+// returns within HookTimeout plus slack and appends nothing; a sweep returns
+// within HookTimeout plus slack and counts the blocked Retire in Errors; once
+// the lock is released, the next sweep retires.
+// COUNTERFACTUAL: drop the hook timeout in guard -> the hook waits on the
+// lock -> completion deadline -> red; drop the per-call deadline in
+// retireFirst -> the sweep waits on the lock -> completion deadline -> red.
+func TestEvaluator_HeldRequestLockIsBounded(t *testing.T) {
+	limits := DefaultLimits()
+	limits.HookTimeout = 300 * time.Millisecond
+	completion := limits.HookTimeout + 3*time.Second
+	f := newEvalFixture(t, limits)
+	ctx := context.Background()
+	runID := seedRun(t, f.pool, f.acct, "o/r")
+	r := f.mustRaise(t, raiser, retireBody("o/r", "q", RetirePredicate{Predicate: PredicateRunTerminal, Ref: runID}))
+	f.setRunState(t, runID, "failed")
+
+	holder, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := sync.OnceFunc(func() { _ = holder.Rollback(ctx) })
+	t.Cleanup(release)
+	if _, err := holder.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, requestLockKey(f.acct, r.ID())); err != nil {
+		t.Fatal(err)
+	}
+
+	within := func(name string, fn func()) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			fn()
+		}()
+		select {
+		case <-done:
+		case <-time.After(completion):
+			release()
+			<-done
+			t.Fatalf("%s did not return within %v while the request lock was held (HookTimeout %v)", name, completion, limits.HookTimeout)
+		}
+	}
+
+	within("OnRunTerminal", func() { f.eval.OnRunTerminal(ctx, uuid.MustParse(runID)) })
+	if n := f.retiresOf(f.acct, r.ID()); n != 1 {
+		t.Fatalf("hook called Retire %d times, want 1 (blocked on the lock)", n)
+	}
+	var (
+		res      SweepResult
+		sweepErr error
+	)
+	within("Sweep", func() { res, sweepErr = f.eval.Sweep(ctx) })
+	if sweepErr != nil || res.Examined != 1 || res.Errors != 1 || res.Retired != 0 {
+		t.Fatalf("sweep under a held lock = %+v, %v; want 1 examined, 1 error, 0 retired", res, sweepErr)
+	}
+	if n := len(f.retiredEntries(t, f.acct, r.ID())); n != 0 {
+		t.Fatalf("%d retired entries under a held lock, want 0", n)
+	}
+
+	release()
+	if res, err := f.eval.Sweep(ctx); err != nil || res.Retired != 1 {
+		t.Fatalf("sweep after release = %+v, %v; want 1 retired", res, err)
+	}
+	f.assertRetiredOnce(t, r.ID(), PredicateRunTerminal)
+}
+
+// TestEvaluator_HookCandidateReadFailureWarns: when a hook's candidate read
+// fails (here the evaluator's pool is closed), evaluateUUID and
+// onRequestTerminal each log one WARN naming the hook and return without
+// calling Retire.
+// COUNTERFACTUAL: drop the warn in either read-failure arm -> that hook's
+// WARN is missing -> red.
+func TestEvaluator_HookCandidateReadFailureWarns(t *testing.T) {
+	f := newDeskFixture(t, Options{})
+	ctx := context.Background()
+	closed, err := pgxpool.New(ctx, f.pool.Config().ConnString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed.Close()
+	var buf bytes.Buffer
+	e := NewEvaluator(NewDesk(closed, Options{}), EvaluatorOptions{Logger: slog.New(slog.NewTextHandler(&buf, nil))})
+	calls := 0
+	e.retire = func(context.Context, RetireParams) (*Request, bool, error) {
+		calls++
+		return nil, false, nil
+	}
+	for _, tc := range []struct {
+		hook string
+		fire func()
+	}{
+		{"campaign_terminal", func() { e.OnCampaignTerminal(ctx, uuid.New()) }},
+		{"request_closed", func() { e.onRequestTerminal(ctx, f.acct, "o/r", ID{Kind: KindDecision, Number: 1}) }},
+	} {
+		buf.Reset()
+		tc.fire()
+		out := buf.String()
+		if !strings.Contains(out, "level=WARN") || !strings.Contains(out, "hook="+tc.hook) || !strings.Contains(out, "read retirement candidates") {
+			t.Errorf("%s: log = %q, want a WARN naming the hook and the failed candidate read", tc.hook, out)
+		}
+	}
+	if calls != 0 {
+		t.Fatalf("Retire called %d times after a failed read, want 0", calls)
+	}
+}
+
+// TestEvaluator_CascadeIgnoresOtherRepositorySameAccount (approval condition
+// C5, the repository arm alone): a request in the SAME account but another
+// repository, written to the chain directly (a raise would refuse its
+// cross-repository ref), declares request_closed on o/r's D1. Closing D1
+// never passes it to Retire (the counting seam).
+// COUNTERFACTUAL: drop only `r.payload->>'repository' = $3` from
+// cascadeCandidatesSQL -> Retire is called for it -> count 1 -> red.
+func TestEvaluator_CascadeIgnoresOtherRepositorySameAccount(t *testing.T) {
+	f := newEvalFixture(t, Limits{})
+	ctx := context.Background()
+	d1 := f.mustRaise(t, raiser, qBody("o/r", "d1"))
+	other := ID{Kind: KindDecision, Number: d1.ID().Number + 1}
+	payload := strings.TrimSuffix(raisedJSON("o/other", KindDecision, other.Number), "}") +
+		fmt.Sprintf(`,"retire_when":[{"predicate":"request_closed","ref":%q}]}`, d1.ID().String())
+	seedEntry(t, f.pool, f.acct, CategoryRaised, raiserSubject, testBase, payload)
+	key, err := containsKey(PredicateRequestClosed, d1.ID().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cands, err := f.eval.candidates(ctx, cascadeCandidatesSQL, key, f.acct, "o/other")
+	if err != nil || len(cands) != 1 || cands[0].id != other || len(cands[0].retireWhen) != 1 {
+		t.Fatalf("fixture: o/other candidates = %+v, %v; want only %s with its request_closed", cands, err, other)
+	}
+	f.answer(t, d1.ID())
+	if n := f.retiresOf(f.acct, other); n != 0 {
+		t.Fatalf("closing o/r's %s passed o/other's %s to Retire %d times, want 0", d1.ID(), other, n)
+	}
+}
+
+// predicatesRetired lists the predicates the evaluator passed to Retire for
+// (account, id), in call order.
+func (f *evalFixture) predicatesRetired(account *uuid.UUID, id ID) []Predicate {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []Predicate
+	for _, p := range f.retires {
+		if p.ID == id && tenantOf(p.Account) == tenantOf(account) {
+			out = append(out, p.Predicate)
+		}
+	}
+	return out
+}
+
+// TestEvaluator_SweepTriesEachPredicateInOrder (ADR-159 D4 sweep): a request
+// declaring [run_terminal, expires_at] whose first predicate does not hold
+// (the run is running) or cannot be read (the run is deleted) is still
+// retired by the later expires_at, after one Retire per predicate in
+// declaration order; the deleted run's failed Retire counts in Errors.
+// COUNTERFACTUAL: return from retireFirst after the first non-holding or
+// failing predicate -> open -> red.
+func TestEvaluator_SweepTriesEachPredicateInOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		deleteRun  bool
+		wantErrors int
+	}{{"first_does_not_hold", false, 0}, {"first_fails", true, 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newEvalFixture(t, Limits{})
+			ctx := context.Background()
+			runID := seedRun(t, f.pool, f.acct, "o/r")
+			at := testBase.Add(time.Hour)
+			r := f.mustRaise(t, raiser, retireBody("o/r", "q",
+				RetirePredicate{Predicate: PredicateRunTerminal, Ref: runID},
+				RetirePredicate{Predicate: PredicateExpiresAt, At: at.Format(time.RFC3339)}))
+			if tc.deleteRun {
+				if _, err := f.pool.Exec(ctx, `DELETE FROM runs WHERE id = $1`, runID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			past := at.Add(time.Second)
+			f.clock.Set(past)
+			res, err := f.eval.Sweep(ctx)
+			if err != nil || res.Examined != 1 || res.Retired != 1 || res.Errors != tc.wantErrors {
+				t.Fatalf("sweep = %+v, %v; want 1 examined, 1 retired, %d errors", res, err, tc.wantErrors)
+			}
+			e := f.assertRetiredOnce(t, r.ID(), PredicateExpiresAt)
+			assertObserved(t, e.payload.Evidence, "expired", past)
+			if got := f.predicatesRetired(f.acct, r.ID()); len(got) != 2 || got[0] != PredicateRunTerminal || got[1] != PredicateExpiresAt {
+				t.Fatalf("Retire predicates = %v, want [run_terminal expires_at]", got)
+			}
+		})
+	}
+}
+
+// TestEvaluator_HookMatchesALaterPredicate: a request declaring [expires_at
+// (in the future), run_terminal] is retired by OnRunTerminal on its SECOND
+// predicate; the hook never passes expires_at to Retire.
+// COUNTERFACTUAL: stop at the first declared predicate the hook does not
+// match -> open -> red.
+func TestEvaluator_HookMatchesALaterPredicate(t *testing.T) {
+	f := newEvalFixture(t, Limits{})
+	runID := seedRun(t, f.pool, f.acct, "o/r")
+	r := f.mustRaise(t, raiser, retireBody("o/r", "q",
+		RetirePredicate{Predicate: PredicateExpiresAt, At: testBase.Add(time.Hour).Format(time.RFC3339)},
+		RetirePredicate{Predicate: PredicateRunTerminal, Ref: runID}))
+	f.setRunState(t, runID, "failed")
+	f.eval.OnRunTerminal(context.Background(), uuid.MustParse(runID))
+	f.assertRetiredOnce(t, r.ID(), PredicateRunTerminal)
+	if got := f.predicatesRetired(f.acct, r.ID()); len(got) != 1 || got[0] != PredicateRunTerminal {
+		t.Fatalf("Retire predicates = %v, want [run_terminal]", got)
+	}
+}
+
+// TestEvaluator_UntenantedHookAndCascade: the untenanted partition (a nil
+// account) retires through a hook and through a request_closed cascade, and
+// a retired untenanted request is never a candidate again.
+// COUNTERFACTUAL: `= $2` for `IS NOT DISTINCT FROM $2` in runStateSQL -> the
+// untenanted run is never found -> red; the same in cascadeCandidatesSQL ->
+// U2 stays open -> red; `=` in the anti-join's account match -> the retired
+// request is a candidate again -> 2 Retire calls -> red.
+func TestEvaluator_UntenantedHookAndCascade(t *testing.T) {
+	f := newEvalFixture(t, Limits{})
+	ctx := context.Background()
+	raiseNil := func(t *testing.T, a Actor, in *RaiseInput) *Request {
+		t.Helper()
+		res, err := f.desk.Raise(ctx, RaiseParams{AccountID: nil, Actor: a, Input: in})
+		if err != nil {
+			t.Fatalf("untenanted raise: %v", err)
+		}
+		return res.Request
+	}
+	retiredBy := func(t *testing.T, id ID, predicate Predicate) {
+		t.Helper()
+		got := f.retiredEntries(t, nil, id)
+		if len(got) != 1 || got[0].payload.Predicate != predicate {
+			t.Fatalf("untenanted %s retired entries %+v, want one with %s", id, got, predicate)
+		}
+		r, err := f.desk.Get(ctx, nil, "o/r", id)
+		if err != nil || r.State != StateRetired {
+			t.Fatalf("untenanted %s = %v, %v; want retired", id, r, err)
+		}
+	}
+
+	t.Run("hook", func(t *testing.T) {
+		runID := seedRun(t, f.pool, nil, "o/r")
+		r := raiseNil(t, raiser, retireBody("o/r", "hook", RetirePredicate{Predicate: PredicateRunTerminal, Ref: runID}))
+		f.setRunState(t, runID, "failed")
+		f.eval.OnRunTerminal(ctx, uuid.MustParse(runID))
+		retiredBy(t, r.ID(), PredicateRunTerminal)
+		f.eval.OnRunTerminal(ctx, uuid.MustParse(runID))
+		if n := f.retiresOf(nil, r.ID()); n != 1 {
+			t.Fatalf("Retire called %d times for the untenanted request, want 1 (a retired request is no candidate)", n)
+		}
+	})
+
+	t.Run("cascade", func(t *testing.T) {
+		u1 := raiseNil(t, raiser, qBody("o/r", "u1"))
+		u2 := raiseNil(t, otherRaiser, retireBody("o/r", "u2", RetirePredicate{Predicate: PredicateRequestClosed, Ref: u1.ID().String()}))
+		if _, err := f.desk.Answer(ctx, AnswerParams{Repository: "o/r", ID: u1.ID(), Actor: captain, Input: AnswerInput{Choice: "A"}}); err != nil {
+			t.Fatalf("answer untenanted %s: %v", u1.ID(), err)
+		}
+		retiredBy(t, u2.ID(), PredicateRequestClosed)
+	})
 }
