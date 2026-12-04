@@ -59,10 +59,12 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
@@ -144,14 +146,24 @@ type runDispatchHoldPayload struct {
 // own action, the reason and the actor subject. A set row may carry the
 // resolved until_merged list (fixed at set time); a cleared row carries
 // clears_set_sequence, the set row it ends (absent on a legacy row).
+//
+// The watch clearance (#6036) adds, all omitempty so a verb row carries none
+// of them: the embedded watchClearanceHoldMarker (initiated_by, trigger,
+// clearance_id) on a clearance-set row and on its release, and
+// evidence_dropped_invalid / evidence_overflow, the counts
+// clearanceBoundEvidencePaths dropped (invalid) or cut (over the cap) on the
+// trigger path.
 type runDispatchHoldAuditPayload struct {
-	Action            string              `json:"action"`
-	Reason            string              `json:"reason"`
-	Actor             string              `json:"actor"`
-	UntilMerged       []untilMergedTarget `json:"until_merged,omitempty"`
-	ClearsSetSequence int64               `json:"clears_set_sequence,omitempty"`
+	Action                 string              `json:"action"`
+	Reason                 string              `json:"reason"`
+	Actor                  string              `json:"actor"`
+	UntilMerged            []untilMergedTarget `json:"until_merged,omitempty"`
+	ClearsSetSequence      int64               `json:"clears_set_sequence,omitempty"`
+	EvidenceDroppedInvalid int                 `json:"evidence_dropped_invalid,omitempty"`
+	EvidenceOverflow       int                 `json:"evidence_overflow,omitempty"`
 	dispatchHoldSetFields
 	dispatchHoldClearFields
+	watchClearanceHoldMarker
 }
 
 // runDispatchHoldRequest is the verb's body: {action, reason, until_merged?,
@@ -955,7 +967,7 @@ func (h *holdActHandler) set(untilMerged []untilMergedTarget) (holdActOutcome, b
 	}
 	reason := h.act.Reason
 	watch := h.seat != nil
-	entry, err := h.commit(p, func(ctx context.Context, read audit.ChainReader) error {
+	guard := func(ctx context.Context, read audit.ChainReader) error {
 		ep, err := readRunDispatchEpisode(ctx, read, runID, s.nowFunc())
 		if err != nil {
 			return err
@@ -967,7 +979,20 @@ func (h *holdActHandler) set(untilMerged []untilMergedTarget) (holdActOutcome, b
 			return watchResetGuard(ctx, read, runID, reason)
 		}
 		return nil
-	})
+	}
+	var entry *audit.Entry
+	if watch {
+		// The seat's set runs through the clearance's grant-checked core on
+		// the live-seat transaction, with the request's evidence order and
+		// payload keys unchanged (L3, W5). The route already refused a seat
+		// without hold_dispatch (watch_grant_not_held), so the core's own
+		// grant refusal is defence in depth here.
+		entry, err = s.commitWatchHoldActWith(ctx, *h.seat, func(ctx context.Context, tx pgx.Tx, live watchseat.Seat) (*audit.Entry, error) {
+			return s.clearanceCommitHoldSet(ctx, tx, live, p, payload, guard)
+		})
+	} else {
+		entry, err = h.commit(p, guard)
+	}
 	if err != nil {
 		return h.commitErr(err, errRunDispatchHoldAlreadyHeld)
 	}
@@ -1272,4 +1297,133 @@ func (s *Server) triggerHoldDelay(ctx context.Context, episode *audit.Entry) {
 		account = episode.AccountID.String()
 	}
 	s.evaluateWatchHoldDelayDetached(ctx, account, setterOf(episode).DelayKey)
+}
+
+// errWatchClearanceNotReleasable is the clearance release guard's refusal:
+// the observed episode is active but is not a clearance episode this seat
+// may release (clearanceEpisodeReleasable), or its clearance_id is not the
+// one the caller decided on. Nothing is recorded.
+var errWatchClearanceNotReleasable = errors.New("watch clearance: the active episode is not a clearance hold this seat may release")
+
+// clearanceCommitHoldSet is the INNER hold-set core (#6036 C0a, C0b, L3): it
+// appends one run_dispatch_hold_set row carrying payload under guard, on the
+// caller's live-seat transaction tx (the audit repository's
+// GuardedChainAppender when tx is nil, the memory store). base supplies the
+// run, timestamp and actor; the core forces the category and encodes payload
+// as given.
+//
+// A seat without hold_dispatch is refused errWatchClearanceNoGrant before
+// anything is encoded or appended, so nothing is recorded. The core never
+// reorders, filters or caps evidence_paths: the verb's request order stands
+// (L3), and the trigger path bounds its evidence with
+// clearanceBoundEvidencePaths BEFORE calling it. A guard refusal is returned
+// unwrapped.
+func (s *Server) clearanceCommitHoldSet(ctx context.Context, tx pgx.Tx, seat watchseat.Seat, base audit.ChainAppendParams, payload runDispatchHoldAuditPayload, guard audit.AppendGuard) (*audit.Entry, error) {
+	if !seat.Holds(watchseat.GrantHoldDispatch) {
+		return nil, errWatchClearanceNoGrant
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("encode %s: %w", CategoryRunDispatchHoldSet, err)
+	}
+	base.Category = CategoryRunDispatchHoldSet
+	base.Payload = raw
+	return s.watchHoldAppendTx(ctx, tx, base, guard)
+}
+
+// clearanceBoundEvidencePaths bounds the clearance TRIGGER's evidence paths
+// (#6036 U2): every path holdEvidencePathInvalid refuses is dropped and
+// counted (droppedInvalid), the valid paths are deduplicated and sorted, and
+// only the first holdEvidenceMaxPaths are kept; the rest are counted
+// (overflow). The verb never calls it: a verb set keeps its validated request
+// order (L3).
+func clearanceBoundEvidencePaths(paths []string) (bounded []string, droppedInvalid, overflow int) {
+	seen := make(map[string]struct{}, len(paths))
+	valid := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if holdEvidencePathInvalid(p) != "" {
+			droppedInvalid++
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		valid = append(valid, p)
+	}
+	sort.Strings(valid)
+	if len(valid) > holdEvidenceMaxPaths {
+		overflow = len(valid) - holdEvidenceMaxPaths
+		valid = valid[:holdEvidenceMaxPaths]
+	}
+	return valid, droppedInvalid, overflow
+}
+
+// clearanceCommitHoldRelease is the clearance RELEASE core (#6036 V6, L6): a
+// guarded clear of subjectID's episode observedSetSeq, on the caller's
+// live-seat transaction tx (the GuardedChainAppender when tx is nil). Its
+// guard, over the tx-bound reader of the subject's OWN chain, requires:
+//
+//   - episodeStillActive: the active episode (lapse applied) is still
+//     observedSetSeq, else errRunDispatchHoldEpisodeMoved;
+//   - clearanceEpisodeReleasable: this seat's own generation set it, the
+//     clearance trigger initiated it and its clearance_id parses; and that
+//     clearance_id equals clearanceID, else errWatchClearanceNotReleasable.
+//
+// So a manual watch set, an operator set, another generation's episode or a
+// different clearance is never released here. Because the episode is read
+// from the subject's own chain and the verb cannot stamp initiated_by, a
+// releasable episode's clearance_id belongs to this subject (Y6).
+//
+// It does NOT require hold_dispatch: it removes only a restriction the server
+// set for this seat generation, and requiring the grant would strand the hold
+// after a grant change. A release by a seat without the grant stamps
+// authority {kind clearance_release_no_grant} on the cleared row. That is
+// defence in depth: seat grants are immutable (migration 0123
+// watch_seats_refuse_update), so it is unreachable in production and its test
+// fixture is hand-built (Y7).
+//
+// The cleared row carries the fixed watchClearanceReleaseReason, release
+// manual, cleared_setter_kind watch, the seat's subject as actor and the
+// clearance marker {initiated_by, trigger, clearance_id}.
+func (s *Server) clearanceCommitHoldRelease(ctx context.Context, tx pgx.Tx, seat watchseat.Seat, subjectID uuid.UUID, observedSetSeq int64, clearanceID, trigger string) (*audit.Entry, error) {
+	subject := seat.Subject()
+	payload := runDispatchHoldAuditPayload{Action: runDispatchHoldActionClear, Reason: watchClearanceReleaseReason,
+		Actor: subject, ClearsSetSequence: observedSetSeq}
+	payload.Release = dispatchHoldReleaseManual
+	payload.ClearedSetterKind = dispatchHoldSetterWatch
+	payload.watchClearanceHoldMarker = watchClearanceHoldMarker{InitiatedBy: watchClearanceInitiatedBy, Trigger: trigger, ClearanceID: clearanceID}
+	if !seat.Holds(watchseat.GrantHoldDispatch) {
+		payload.Authority = &dispatchHoldAuthority{Kind: watchClearanceAuthorityNoGrant}
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("encode %s: %w", CategoryRunDispatchHoldCleared, err)
+	}
+	kind := actorKindForSubject(subject)
+	p := audit.ChainAppendParams{RunID: subjectID, Timestamp: s.nowFunc().UTC(), Category: CategoryRunDispatchHoldCleared,
+		ActorKind: &kind, ActorSubject: &subject, Payload: raw}
+	return s.watchHoldAppendTx(ctx, tx, p, func(ctx context.Context, read audit.ChainReader) error {
+		if err := episodeStillActive(ctx, read, subjectID, observedSetSeq, s.nowFunc()); err != nil {
+			return err
+		}
+		sets, err := read.ListForRunByCategory(ctx, subjectID, CategoryRunDispatchHoldSet)
+		if err != nil {
+			return fmt.Errorf("list %s for run %s: %w", CategoryRunDispatchHoldSet, subjectID, err)
+		}
+		var set *audit.Entry
+		for _, e := range sets {
+			if e != nil && e.Sequence == observedSetSeq {
+				set = e
+			}
+		}
+		var sp runDispatchHoldAuditPayload
+		if set == nil || !decodeHoldPayload(set, &sp) {
+			return errWatchClearanceNotReleasable
+		}
+		if !clearanceEpisodeReleasable(seat, setterOf(set), sp.watchClearanceHoldMarker) || sp.ClearanceID != clearanceID {
+			return errWatchClearanceNotReleasable
+		}
+		return nil
+	})
 }
