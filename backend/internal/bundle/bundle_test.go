@@ -2355,6 +2355,62 @@ func TestExtractGateEvidence_CounterfactualObservationsSharedGolden(t *testing.T
 	}
 }
 
+// TestExtractGateEvidence_DemandSourcesGolden is the BACKEND half of the
+// ADR-161 D6 / #5996 demand_source_evidence seam: the shared golden
+// testdata/wire/demand_sources_evidence.json — the bytes the runner's
+// composeGateEvidence marshals from a real demandsource.Recorder — decodes
+// through ExtractGateEvidence field by field (spec/stage, spec/workflow,
+// host_fallback with its variable, default, host_fallback with
+// declared_unhonored), then re-encodes to the SAME bytes, so a dropped or
+// renamed field loses bytes on the round trip.
+func TestExtractGateEvidence_DemandSourcesGolden(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", "demand_sources_evidence.json"))
+	if err != nil {
+		t.Fatalf("read shared wire fixture: %v", err)
+	}
+	golden := strings.TrimSuffix(string(raw), "\n")
+	ge, err := ExtractGateEvidence(gateEvidenceBundle(t, golden))
+	if err != nil {
+		t.Fatalf("ExtractGateEvidence: %v", err)
+	}
+	want := []DemandSourceEvidence{
+		{Field: "stages[].verify.max_iterations", Source: "spec", Level: "stage"},
+		{Field: "verify.timeout_seconds", Source: "spec", Level: "workflow"},
+		{Field: "stages[].gate_bounds.memory", Source: "host_fallback", Variable: "FISHHAWK_GATE_MEMORY"},
+		{Field: "stages[].agent_timeout_seconds", Source: "default"},
+		{Field: "stages[].gate_container", Source: "host_fallback", Variable: "FISHHAWK_GATE_IMAGE", DeclaredUnhonored: true},
+	}
+	if len(ge.DemandSources) != len(want) {
+		t.Fatalf("demand_sources = %+v, want %d entries", ge.DemandSources, len(want))
+	}
+	for i, w := range want {
+		if ge.DemandSources[i] != w {
+			t.Errorf("demand_sources[%d] = %+v, want %+v", i, ge.DemandSources[i], w)
+		}
+	}
+	reencoded, err := json.Marshal(struct {
+		DemandSources []DemandSourceEvidence `json:"demand_sources"`
+	}{ge.DemandSources})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(reencoded) != golden {
+		t.Fatalf("re-encode drifted from the shared golden:\n got %s\nwant %s", reencoded, golden)
+	}
+}
+
+// TestExtractGateEvidence_NoDemandSourcesIsNil: an older bundle's
+// gate_evidence (no demand_sources key) decodes to a nil list.
+func TestExtractGateEvidence_NoDemandSourcesIsNil(t *testing.T) {
+	ge, err := ExtractGateEvidence(gateEvidenceBundle(t, `{"verify_runs":[{"command":"true","exit_code":0,"outcome":"passed"}]}`))
+	if err != nil {
+		t.Fatalf("ExtractGateEvidence: %v", err)
+	}
+	if ge.DemandSources != nil {
+		t.Errorf("DemandSources = %+v, want nil", ge.DemandSources)
+	}
+}
+
 // TestExtractGateEvidence_NoCounterfactualObservationsIsNil: an older bundle's
 // gate_evidence (no counterfactual_observations key) decodes to a nil list.
 func TestExtractGateEvidence_NoCounterfactualObservationsIsNil(t *testing.T) {

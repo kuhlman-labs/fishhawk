@@ -520,6 +520,53 @@ func TestSeedManifest_RegistersVerifyFlakeAbsorbedEvidencePair(t *testing.T) {
 	}
 }
 
+// TestSeedManifest_RegistersDemandSourceEvidencePair pins the ADR-161 D6 /
+// #5996 registration: the runner's flat demandSourceEvidence is paired EXACT
+// with bundle.DemandSourceEvidence, resolving every wire field on both sides —
+// so dropping the row or a field fails here, and a one-sided json-tag edit
+// reddens here and in the manifest-wide TestCrossModuleWireParity.
+func TestSeedManifest_RegistersDemandSourceEvidencePair(t *testing.T) {
+	m := SeedManifest()
+	var pair *Pair
+	for i := range m.Pairs {
+		if m.Pairs[i].Name == "demand_source_evidence" {
+			pair = &m.Pairs[i]
+		}
+	}
+	if pair == nil {
+		t.Fatal("seed manifest has no demand_source_evidence pair")
+	}
+	if pair.Mode != ModeExact || pair.Anchor != "#5996" {
+		t.Errorf("demand_source_evidence mode/anchor = %v/%s, want ModeExact/#5996", pair.Mode, pair.Anchor)
+	}
+	if pair.Emitter != (Endpoint{File: runnerGateEvidenceGo, Type: "demandSourceEvidence"}) ||
+		pair.Consumer != (Endpoint{File: bundleGo, Type: "DemandSourceEvidence"}) {
+		t.Errorf("demand_source_evidence endpoints = %+v -> %+v", pair.Emitter, pair.Consumer)
+	}
+	root, err := RepoRoot()
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	for _, ep := range []Endpoint{pair.Emitter, pair.Consumer} {
+		fields, err := ExtractStruct(filepath.Join(root, filepath.FromSlash(ep.File)), ep.Type)
+		if err != nil {
+			t.Fatalf("extract %s.%s: %v", ep.File, ep.Type, err)
+		}
+		names := map[string]bool{}
+		for _, f := range fields {
+			names[f.JSONName] = true
+		}
+		for _, want := range []string{"field", "source", "level", "variable", "declared_unhonored"} {
+			if !names[want] {
+				t.Errorf("%s.%s carries no %s wire field: %+v", ep.File, ep.Type, want, fields)
+			}
+		}
+	}
+	if violations := Check(root, Manifest{Pairs: []Pair{*pair}}); len(violations) != 0 {
+		t.Errorf("demand_source_evidence pair has tag drift: %v", violations)
+	}
+}
+
 // TestSeedManifest_RegistersStageProgressReportPair pins the #4023
 // registration: stage_progress.go is a covered file and the runner's progress
 // heartbeat body is paired EXACT with the server's stageProgressReport,

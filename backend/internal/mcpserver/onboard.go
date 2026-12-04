@@ -11,6 +11,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/configsource"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/hostdispatcher"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/scaffold"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
@@ -40,7 +41,8 @@ type DoctorInput struct {
 // ModelCredential (#5227) are the third and fourth, and HostCapacity (#4241)
 // is the fifth; since #5615 it also carries the served governing block, kept
 // in the rung (not in `report`) beside this process's own value.
-// HostDispatchBudget (#5473) is the sixth.
+// HostDispatchBudget (#5473) is the sixth, and DeprecatedConfig (#5996) the
+// seventh.
 type DoctorOutput struct {
 	Report            OnboardingReadinessReport `json:"report"`
 	RunnerCredentials *runnerCredentialsRung    `json:"runner_credentials,omitempty" jsonschema:"computed LOCALLY by this MCP server about its OWN process environment (NOT served by fishhawkd): whether the RUNNER-held GitLab push credential a local runner would inherit is present; reports PRESENCE only and says nothing about a gitlab_ci runner"`
@@ -56,6 +58,98 @@ type DoctorOutput struct {
 	// locally-computed sibling, under the same provenance rule and the same
 	// HOST-LOCAL posture as Credential.
 	HostDispatchBudget *hostDispatchBudgetRung `json:"host_dispatch_budget,omitempty" jsonschema:"computed LOCALLY by this MCP server (NOT served by fishhawkd) from the host dispatcher's status.json: the runs a blocking periodic budget holds (budget_blocked refusals), with each verdict's budget_source"`
+	// DeprecatedConfig (ADR-161 D6 / #5996) is the seventh locally-computed
+	// sibling, under the same provenance rule and the same HOST-LOCAL posture
+	// as Credential.
+	DeprecatedConfig *deprecatedConfigRung `json:"deprecated_config,omitempty" jsonschema:"computed LOCALLY by this MCP server (NOT served by fishhawkd), covering ONLY this MCP process's own environment (not fishhawkd's or a runner's): which registered deprecated configuration variables (ADR-161 D6) it sets, by name with each one's replacement spec field, never a value. A variable another rung in this result advises setting is not listed"`
+}
+
+// deprecated_config rung statuses (#5996).
+const (
+	deprecatedConfigNone          = "none"
+	deprecatedConfigSet           = "set"
+	deprecatedConfigNotApplicable = "not_applicable"
+)
+
+// deprecatedConfigScope is the clause every deprecated_config note carries:
+// whose environment was read and that only presence was.
+const deprecatedConfigScope = "This rung covers only this MCP process's own environment, not fishhawkd's or a runner's, and reports presence only, never a value."
+
+// deprecatedConfigRung is the LOCALLY-computed doctor rung listing the
+// registered deprecated configuration variables (backend/internal/configsource,
+// ADR-161 D6) this MCP process's environment sets. It holds names only: no
+// value is read into it. Unexported for the export-surface reason
+// runnerCredentialsRung documents.
+type deprecatedConfigRung struct {
+	Status    string                     `json:"status" jsonschema:"none (no registered deprecated variable is set in this MCP process's environment), set (variables lists each one), or not_applicable (not the operator's stdio fishhawk-mcp process, or a run-bound token: no environment variable is read)"`
+	Reason    string                     `json:"reason,omitempty" jsonschema:"on not_applicable: not_local_stdio_process or run_bound_token"`
+	Variables []deprecatedConfigVariable `json:"variables,omitempty" jsonschema:"on set: each registered deprecated variable this MCP process's environment sets (non-empty after trimming whitespace), sorted by name; never a value"`
+	Note      string                     `json:"note" jsonschema:"the human sentence, stating that the rung covers only this MCP process's environment"`
+}
+
+// deprecatedConfigVariable is one set deprecated variable on the rung.
+type deprecatedConfigVariable struct {
+	Variable         string `json:"variable" jsonschema:"the deprecated environment variable"`
+	ReplacementField string `json:"replacement_field" jsonschema:"the workflow-spec field that replaces it"`
+	ReadBy           string `json:"read_by" jsonschema:"the process that reads it as a host fallback: runner or fishhawkd"`
+}
+
+// newDeprecatedConfigRung lists every entry of reg whose variable getenv
+// reports set (non-empty after strings.TrimSpace, the gateImageSet
+// convention), sorted by name, omitting each variable in advised: a variable
+// another rung in the same result recommends setting is never reported as
+// deprecated beside that advice. A nil getenv reads every variable as unset.
+// Only presence is kept; the value getenv returns is dropped here.
+func newDeprecatedConfigRung(reg *configsource.Registry, getenv func(string) string, advised []string) *deprecatedConfigRung {
+	skip := make(map[string]bool, len(advised))
+	for _, v := range advised {
+		skip[v] = true
+	}
+	rung := &deprecatedConfigRung{}
+	for _, e := range reg.Entries() {
+		if skip[e.Variable] || getenv == nil || strings.TrimSpace(getenv(e.Variable)) == "" {
+			continue
+		}
+		rung.Variables = append(rung.Variables, deprecatedConfigVariable{
+			Variable:         e.Variable,
+			ReplacementField: e.Field,
+			ReadBy:           string(e.Process),
+		})
+	}
+	if len(rung.Variables) == 0 {
+		rung.Status = deprecatedConfigNone
+		rung.Note = "No registered deprecated configuration variable is set in this MCP process's environment. " + deprecatedConfigScope
+		return rung
+	}
+	rung.Status = deprecatedConfigSet
+	names := make([]string, 0, len(rung.Variables))
+	for _, v := range rung.Variables {
+		names = append(names, v.Variable)
+	}
+	rung.Note = fmt.Sprintf("This MCP process's environment sets %d deprecated configuration variable(s): %s. Each is read only as a host fallback when the spec does not declare its replacement_field (ADR-161 D6); declare that field in the workflow spec and unset the variable. %s",
+		len(names), strings.Join(names, ", "), deprecatedConfigScope)
+	return rung
+}
+
+// deprecatedConfigRungFrom renders the deprecated_config rung over reg,
+// reading through hostDispatchEnv, the getenv seam host_capacity's gate-image
+// check reads. In a posture the host-local rungs do not run in it returns
+// not_applicable before any variable is read.
+func (r *runResolver) deprecatedConfigRungFrom(reg *configsource.Registry, advised []string) *deprecatedConfigRung {
+	if reason := r.hostRungNotApplicableReason(); reason != "" {
+		return &deprecatedConfigRung{Status: deprecatedConfigNotApplicable, Reason: reason,
+			Note: notApplicableNote(reason, "no environment variable is read for deprecated configuration")}
+	}
+	return newDeprecatedConfigRung(reg, r.hostDispatchEnv, advised)
+}
+
+// doctorAdvisedVariables is every variable a rung in out advises setting:
+// today host_capacity's ADR-094 A6 item 5 gate-image advice.
+func doctorAdvisedVariables(out *DoctorOutput) []string {
+	if out.HostCapacity == nil {
+		return nil
+	}
+	return out.HostCapacity.advises
 }
 
 // host_dispatch_budget rung statuses (#5473).
@@ -412,6 +506,11 @@ type hostCapacityRung struct {
 	Variable       string                     `json:"variable" jsonschema:"the env var: FISHHAWK_HOST_CAPACITY"`
 	Note           string                     `json:"note" jsonschema:"the human sentence: the governing value and source first, with each host group's governing limit and source (or, on source invalid, the fail-closed note first), then this process's own value"`
 	Remediation    string                     `json:"remediation,omitempty" jsonschema:"on source invalid: the operator next step, naming FISHHAWK_HOST_CAPACITY and the accepted range"`
+	// advises names each variable this rung's warning recommends setting
+	// (FISHHAWK_GATE_IMAGE exactly when gateImageWarning fires). Unexported,
+	// so never serialized: the deprecated_config rung reads it so the same
+	// result never reports an advised variable as deprecated (#5996).
+	advises []string
 }
 
 // hostCapacityGoverningView is the served governing block, every server
@@ -563,6 +662,7 @@ func applyGoverningHostCapacity(rung *hostCapacityRung, res hostCapacityResoluti
 	}
 	if w := gateImageWarning(view, gateImageSet); w != "" {
 		warnings = append(warnings, w)
+		rung.advises = append(rung.advises, gateImageEnv)
 	}
 	rung.Warning = strings.Join(warnings, " ")
 	rung.Note = leadNote(rung, fmt.Sprintf("The server admits %s at %d (source %s)%s; %s.", view.CapacityGroup, governing, view.Source, hostGroupsClause(view.HostGroups), accountResidual), local)
@@ -1034,10 +1134,11 @@ work_item_provider rung (see below):
               fishhawkd; absence means the backend cannot answer, which is
               NOT the same claim as unregistered.
 
-Alongside the report key the output carries six rungs, each a SIBLING key,
+Alongside the report key the output carries seven rungs, each a SIBLING key,
 never a field inside it: runner_credentials, host_label, host_capacity,
-credential, model_credential and host_dispatch_budget, computed LOCALLY by this
-MCP server about its own process and NOT served by fishhawkd. host_capacity
+credential, model_credential, host_dispatch_budget and deprecated_config,
+computed LOCALLY by this MCP server about its own process and NOT served by
+fishhawkd. host_capacity
 also carries the served governing block, read from fishhawkd:
 
   - runner_credentials — a GitLab run needs TWO credentials: fishhawkd's
@@ -1183,6 +1284,17 @@ also carries the served governing block, read from fishhawkd:
               dispatcher's next tick; admission_spec means only the period
               rollover or a new run with budget_override clears it. A hand
               fishhawk_dispatch_stage is not budget-gated.
+  - deprecated_config — which registered deprecated configuration variables
+              (ADR-161 D6: a host variable a workflow-spec field replaces)
+              this MCP process's environment sets. It covers ONLY this MCP
+              process's own environment, not fishhawkd's or a runner's.
+              status is none | set (variables lists each one as {variable,
+              replacement_field, read_by (runner | fishhawkd)}, sorted by
+              name) | not_applicable (the same host-local posture as
+              credential: nothing is read). A variable counts as set when it
+              is non-empty after trimming whitespace. Presence only: never a
+              value. A variable another rung in this result advises setting
+              (host_capacity's FISHHAWK_GATE_IMAGE advice) is not listed.
 
 The report's forge field names the family that answered (github|gitlab). repo
 is owner/name on GitHub, or a namespace/project path on GitLab — nested groups
@@ -1352,6 +1464,10 @@ func (r *runResolver) doctor(ctx context.Context, _ *mcp.CallToolRequest, in Doc
 	// budget holds, from the host dispatcher's status.json. Host-local, with
 	// no run read.
 	out.HostDispatchBudget = hostDispatchBudgetRungFrom(hostDispatch)
+	// The seventh LOCALLY-computed rung (#5996): the registered deprecated
+	// variables this process sets, omitting any variable a rung above
+	// advises setting. Host-local, by name only.
+	out.DeprecatedConfig = r.deprecatedConfigRungFrom(configsource.Default(), doctorAdvisedVariables(&out))
 	return nil, out, nil
 }
 

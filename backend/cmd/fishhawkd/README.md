@@ -984,6 +984,18 @@ A page-only ticker. It pages the operator when a failed stage, or a dispatchable
 
 `scripts/dev up` does not derive it from `FISHHAWK_HOST_IMPLEMENT_LIMIT`; set `FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT` in `.env` (sourced by `up`) to reach fishhawkd. Tests: `TestResolveDefaultHostImplementLimit`, `TestServe_InvalidDefaultHostImplementLimitRefusesStart` and `TestServe_ValidDefaultHostImplementLimitBoots` in `serve_test.go`; the ladder in `TestHostImplementDefault_*` and `TestResolveHostLimits_ImplementDefault` (`backend/internal/server/host_capacity_declaration_test.go`).
 
+## Spec-declared acceptance provisioner entitlement: `serve --acceptance-spec-provisioner-repos` (ADR-160 D3 / #5989)
+
+`--acceptance-spec-provisioner-repos` (`FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS`, unset by default) lists the `owner/name` repositories whose acceptance stages may run a spec-declared provisioner (`target.provision`). It sets `server.Config.AcceptanceSpecProvisionerRepos`; the serving and refusal contract is in `backend/internal/server/docs/acceptance.md` § "Spec-declared acceptance provisioner serving".
+
+- **Format.** Comma-separated `owner/name` entries, parsed by the same `parseSchedulerRepos` as `--scheduler-repos`: entries are trimmed, empties and exact duplicates dropped. A malformed entry (`not-a-repo`, `a/b/c`, an empty owner or name) **fails startup** with `invalid --acceptance-spec-provisioner-repos` before anything dials a database.
+- **Matching.** An entry matches the RUN RECORD's repository under case folding (`strings.EqualFold`), never spec text, runner input or request data. There is no wildcard, and unset or empty entitles no repository: every `target.provision` acceptance stage is then refused `409 acceptance_provisioner_not_enabled` on the signed prompt fetch and fails category C.
+- **Supply is separate.** The runner host's own switch, `FISHHAWK_RUNNER_SPEC_PROVISIONERS`, and its `spec-provisioner` capability token land with #5990. A runner without the token is refused `409 spec_provisioner_capability_missing` first, whatever this list says.
+- **Read once.** The value is read at start-up and not hot-reloaded: restart fishhawkd to apply a change.
+- **Residual (ADR-160 D3).** On the local stack the value lives in the launch configuration (`.env`), which any process running as the same OS user can read and edit; the entitlement is an operator-intent switch, not a boundary against that user.
+
+Tests: `TestRunServe_AcceptanceSpecProvisionerReposFailStartup` and `TestServe_AcceptanceSpecProvisionerReposReachConfig` in `serve_test.go`.
+
 ## Ops monitor: `serve --enable-ops-monitor` and `ops-probe` (E85.1 / #4142)
 
 Host and process health probes: data-volume free space, sampled GOCACHE size, 1-minute load vs cores, Docker reachability, Postgres reachability (both with an EIO indicator), `fishhawk-runner` processes whose stage or run is terminal, (E85.2 / #4146) the `amendment_window` and `amendment_terminal` probes: pending scope amendments whose decision window is closing or whose stage is terminal, and (E85.11 / #4330) the host-health `memory` and `workload_containers` probes plus load attribution (`host_load_io_wait`). Probe semantics, the fail-safe sweep, the quiet-window dedup and its residuals, the hysteresis latches, the `ops_monitor_alert` trigger row and the comment surface: `backend/internal/opsmonitor/README.md`; the host readers: `backend/internal/hosthealth/README.md`. Wiring: `ops_monitor.go`.

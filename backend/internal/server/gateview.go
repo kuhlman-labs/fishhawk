@@ -240,6 +240,16 @@ type gateViewResponse struct {
 	// reports rerun_eligibility unknown with the same gap. See
 	// sliceReviewsLostForRun.
 	SliceReviewsLost []gateViewSliceReviewLost `json:"slice_reviews_lost,omitempty"`
+	// DemandSources is where each migrated repository demand field came from
+	// on each stage (ADR-161 D6 / #5996): the NEWEST demand_sources_recorded
+	// row per stage, in sequence order, each source spec (stage | workflow),
+	// host_fallback (naming the deprecated variable, never its value), default
+	// or unreported (a registered runner field the runner did not report or
+	// reported outside the vocabulary — never read as honoured). Run-level —
+	// the stage_kind filter does not apply. Omitted (nil) when no row was
+	// recorded; omitted with a demand_sources_recorded history_gaps entry when
+	// the read or ANY row's decode fails. See demandSourcesForRun.
+	DemandSources *gateViewDemandSources `json:"demand_sources,omitempty"`
 }
 
 // gateViewFanInConflict is the gate view's fan_in_conflict block (#4343).
@@ -1822,6 +1832,10 @@ func (s *Server) buildGateView(ctx context.Context, runID uuid.UUID, stageKind s
 	// under, without reading runner logs. Degrades to nil plus a history_gaps
 	// entry on a read or decode failure.
 	resp.GateIsolation = s.gateIsolationForRun(ctx, runID, &resp)
+	// Demand-source surface (ADR-161 D6 / #5996): where each migrated demand
+	// field came from per stage. Degrades to nil plus a history_gaps entry on
+	// a read or decode failure.
+	resp.DemandSources = s.demandSourcesForRun(ctx, runID, &resp)
 	// Crew-consult surface (E77.8 / #3742): what this run ASKED and what came
 	// back, so the captain reads the consult beside the gate it shaped. Reads
 	// only existing chain and derived rows; degrades to an empty array plus a

@@ -1,0 +1,14 @@
+id: scenario:issue-5989/malformed-entry-fails-startup
+statement: fishhawkd serve with a malformed --acceptance-spec-provisioner-repos or FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS entry (not owner/name) exits non-zero and logs 'invalid --acceptance-spec-provisioner-repos'.
+verify_hint: 'CLI exit code and log output of fishhawkd serve --acceptance-spec-provisioner-repos not-a-repo, built from the merge-candidate tree. Repository-local check: TestRunServe_AcceptanceSpecProvisionerReposFailStartup in backend/cmd/fishhawkd/serve_test.go.'
+steps: 'Posture B (the verify_hint names this CLI check). Built fishhawkd from the sanctioned checkout /tmp/fishhawk-acceptance-tree-f9498383-74e6-4bf6-a698-0bca4481c687-1a3a5b8f-a3bb-460d-9d74-28a705cd6958 (HEAD cf705e970). With env -i PATH=/usr/bin:/bin and no database, ran timeout 5 fishhawkd serve --addr 127.0.0.1:0 with each of: --acceptance-spec-provisioner-repos not-a-repo; =a/b/c; =*; env FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS=not-a-repo; and the control =Kuhlman-Labs/Fishhawk. Read serve -h.'
+assertions:
+    expected: non-zero exit and log 'invalid --acceptance-spec-provisioner-repos'
+    observed_at_record: All four malformed cases exit 1 with ERROR msg 'invalid --acceptance-spec-provisioner-repos' and error '"not-a-repo" is not an owner/name repository' (likewise for a/b/c and *). The valid control gets past config parsing and runs until the timeout (exit 124). Help documents the flag, the env var, the case-folded match, no wildcard, and that unset entitles no repository.
+    repro_handle: env -i PATH=/usr/bin:/bin fishhawkd serve --addr 127.0.0.1:0 --acceptance-spec-provisioner-repos not-a-repo
+origin:
+    issue: 5989
+    pr: 6046
+    run_id: f9498383-74e6-4bf6-a698-0bca4481c687
+    head_sha: cf705e970825c3dca203d0c8ded56b3ac6930e9f
+    recorded_at: 2026-12-04T05:01:03Z
