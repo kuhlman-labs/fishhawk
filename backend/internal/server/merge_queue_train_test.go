@@ -967,6 +967,48 @@ func TestMergeTrain_AdoptsIdenticalKeyVerdict(t *testing.T) {
 	}
 }
 
+// TestMergeTrain_DoesNotAdoptFailedIdenticalKeyVerdict (D3, D6): a rebuilt
+// candidate whose identical three-part key carries a recorded FAILED verdict
+// is not adopted: it starts its own pass (one trigger under its own
+// candidate_id at C(k)), and when that pass fails with every slot ahead
+// passed, D6 ejects the entry and routes the fix-up.
+func TestMergeTrain_DoesNotAdoptFailedIdenticalKeyVerdict(t *testing.T) {
+	f := newMTFixture(t, 2, mtSpec)
+	f.build(3) // built, no pass started
+	c2 := f.candidateFor(1)
+	if c2.State != mergequeue.CandidateVerifying || c2.CandidateTreeSHA == "" {
+		t.Fatalf("fixture: C2 = %+v, want a built verifying candidate", c2)
+	}
+	if _, err := f.store.RecordVerdict(context.Background(), c2.Ref(), mergequeue.VerdictFailed); err != nil {
+		t.Fatalf("RecordVerdict(C2 failed): %v", err)
+	}
+	if _, err := f.store.Rebuild(context.Background(), mqtBase, mergequeue.CauseDepthChanged); err != nil {
+		t.Fatalf("Rebuild: %v", err)
+	}
+	f.cycle()
+	nc := f.candidateFor(1)
+	if nc.ID == uuid.Nil || nc.ID == c2.ID || nc.PredecessorTreeSHA != c2.PredecessorTreeSHA || nc.CandidateTreeSHA != c2.CandidateTreeSHA {
+		t.Fatalf("rebuilt C2 = %+v, want a new candidate on C2's key (%s, %s)", nc, c2.PredecessorTreeSHA, c2.CandidateTreeSHA)
+	}
+	if nc.State != mergequeue.CandidateVerifying || nc.VerdictReused {
+		t.Fatalf("rebuilt C2 = %s (reused %v), want the failed verdict NOT adopted (verifying, own pass)", nc.State, nc.VerdictReused)
+	}
+	tr := f.trainTriggers(1, nc.ID)
+	if len(tr) != 1 || tr[0].ExpectedHeadSHA != nc.CandidateSHA {
+		t.Fatalf("rebuilt C2 triggers %+v, want its own pass at C(k)=%s", tr, nc.CandidateSHA)
+	}
+	f.report(0, mergeCandidateResultPassed, "", false)
+	f.report(1, mergeCandidateResultFailed, "", false)
+	res := f.cycle()
+	if len(res.Ejected) != 1 || res.Ejected[0] != nc.ID {
+		t.Fatalf("ejected %v, want rebuilt C2 %s", res.Ejected, nc.ID)
+	}
+	if st := f.entryState(f.entries[1]); st != mergequeue.StateEjected {
+		t.Fatalf("entry 2 = %s, want ejected", st)
+	}
+	f.requireRoutedEjection(1, nc)
+}
+
 // TestMergeTrain_HeldRedBehindUnpassedSlot (D6): a red at C3 while C2 has no
 // verdict is held; entry 3 stays held.
 func TestMergeTrain_HeldRedBehindUnpassedSlot(t *testing.T) {

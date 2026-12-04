@@ -465,7 +465,9 @@ func (s *Server) trainLiveHeadVerifiedTree(ctx context.Context, e *mergequeue.En
 }
 
 // trainStartPasses starts passes in position order: never for the LIVE
-// entry's run; an identical-key verdict is adopted; a parked, clamped or
+// entry's run; an identical-key PASSED verdict is adopted (a failed one is
+// not: the candidate runs its own pass so D6 has its own verdict and trigger
+// rows to settle, eject and route); a parked, clamped or
 // in-flight candidate is left; and no candidate starts while one ahead of it
 // has neither started nor a verdict. A refused start (ErrBaseOccupied,
 // ErrStaleCandidate, a busy fence, a standing window, ...) skips the
@@ -493,9 +495,12 @@ func (s *Server) trainStartPasses(ctx context.Context, cs mergequeue.CandidateSt
 			}
 			continue
 		}
-		if _, found, err := cs.ReusableVerdict(ctx, mergequeue.VerdictKey{AccountID: c.Base.AccountID, Repo: c.Base.Repo,
+		if v, found, err := cs.ReusableVerdict(ctx, mergequeue.VerdictKey{AccountID: c.Base.AccountID, Repo: c.Base.Repo,
 			VerifyConfig: c.VerifyConfig, PredecessorTreeSHA: c.PredecessorTreeSHA, CandidateTreeSHA: c.CandidateTreeSHA}); err == nil && found {
-			if _, err := cs.AdoptVerdict(ctx, c.Ref()); err == nil {
+			if v.Outcome != mergequeue.VerdictPassed { // D3 permits reuse; D6 needs a red's own chain rows
+				s.cfg.Logger.LogAttrs(ctx, slog.LevelInfo, "merge train: non-passed reusable verdict not adopted; starting the candidate's own pass",
+					slog.String("candidate_id", c.ID.String()), slog.String("outcome", string(v.Outcome)))
+			} else if _, err := cs.AdoptVerdict(ctx, c.Ref()); err == nil {
 				continue
 			}
 		}
