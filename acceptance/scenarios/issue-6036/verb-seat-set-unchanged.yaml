@@ -1,13 +1,14 @@
 id: scenario:issue-6036/verb-seat-set-unchanged
 statement: A watch seat's dispatch-hold set through the HTTP verb still records exactly one run_dispatch_hold_set entry with the same payload keys as before, carrying no initiated_by, trigger or clearance_id, and a seat without the hold_dispatch grant is still refused with the route's existing status and code.
 verify_hint: 'HTTP surface: POST /v0/runs/{run_id}/dispatch-hold with a watch-seat bearer, then GET /v0/runs/{run_id}/audit (operator token) shows one run_dispatch_hold_set without those keys; a grant-less seat gets the existing refusal. In-repo: TestRunDispatchHold_VerbSeatSetUnchanged.'
-steps: 'Live probe: POST /v0/runs/{run}/dispatch-hold with a run-bound token returned 403 run_token_forbidden, confirming the route exists. No watch-seat bearer can be minted on the preview, so Posture B was used, as the verify_hint names the test: go test ./internal/server -run TestRunDispatchHold_VerbSeatSetUnchanged -count=1 -v in the sanctioned checkout. Also TestClearanceCommitHoldSet_RefusesSeatWithoutGrant.'
+steps: '1) POST /v0/dev/fixtures {"scenario":"plan-gate-parked"}; mint a run-bound fhm_ token (signing-key, dev/sign over ''{}'', mcp-token). 2) POST /v0/runs/{run}/dispatch-hold {"action":"set","reason":"probe"} with the bearer. 3) Posture B: in the sanctioned checkout at 9ced98e4c, cd backend && go test ./internal/server -run ''TestRunDispatchHold_VerbSeatSetUnchanged|TestClearanceCommitHoldSet_RefusesSeatWithoutGrant'' -count=1 -v.'
 assertions:
-    expected: one run_dispatch_hold_set row without initiated_by/trigger/clearance_id; a grant-less seat gets the existing refusal
-    observed_at_record: Both tests PASS.
+    expected: Exactly one run_dispatch_hold_set with no initiated_by/trigger/clearance_id; a grant-less seat refused with the existing status and code
+    observed_at_record: 'Live: 403 run_token_forbidden (the route exists, and the existing refusal is unchanged for agent tokens). Both tests PASS.'
+    repro_handle: go test ./internal/server -run TestRunDispatchHold_VerbSeatSetUnchanged -count=1 -v
 origin:
     issue: 6036
     pr: 6068
     run_id: ca52f2d9-7cc4-4864-98fd-082dc94778f3
-    head_sha: cdfab945fa161a41e143dfb34262a3a7afdd19fd
-    recorded_at: 2026-12-04T16:38:35Z
+    head_sha: 9ced98e4ca56ed6e8ad67306d6bfc9ff5a0d790e
+    recorded_at: 2026-12-04T17:51:24Z
