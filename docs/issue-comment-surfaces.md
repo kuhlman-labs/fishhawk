@@ -2937,14 +2937,19 @@ Notes:
   `audit.AppendGlobalChainedTx`, and the derived `captain_requests` table
   (0128) is rebuilt from them. Nothing in `issuecomment` posts them, they have
   no Notifier method, and none is in `activityCategories`. Request text must
-  reach agents only through the `CAPTAIN REQUEST` envelope (#5936). They are
+  reach agents only through the `CAPTAIN REQUEST` envelope, which ships in
+  `backend/internal/captainrequest/envelope.go` (#5936). They are
   **not yet classified for run-bound reads**, an interim deviation from
-  ADR-106: once written, the generic `GET /v0/audit` feed would return their
-  payloads (question, detail, command, notes) to `read:audit` agent and
-  run-bound identities. No production writer exists yet. The first one
-  (#5934) must add the withhold (a `withholdScopeOverlapFromRunBound` entry)
-  or the ADR-106 classification, and the `CAPTAIN REQUEST` envelope (#5936),
-  before it ships.
+  ADR-106. The generic `GET /v0/audit` feed CONTAINS their payloads for every
+  caller (#5936): each payload is replaced by the reference members and the
+  whole stored payload inside the envelope, so no question, detail, command
+  or note reaches a reader there as a structured member. The compliance
+  export (`GET /v0/audit/export` and `.csv`, scope `read:audit-export`, which
+  default operator credentials hold) still returns them raw and
+  un-enveloped. No production writer exists yet. The first one (#5934) must
+  add the run-bound and seat withhold (a `withholdScopeOverlapFromRunBound`
+  entry) or the ADR-106 classification, and classify the export path, before
+  it ships.
 - The in-flight advisory pass kind — `upkeep_inflight_pass_completed` (E80.6 /
   #3763) — is an **internal, audit-only category, not an issue-comment
   surface**, like the other upkeep rows (`upkeep_report_recorded`,

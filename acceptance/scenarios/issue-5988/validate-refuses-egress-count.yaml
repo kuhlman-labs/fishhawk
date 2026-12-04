@@ -1,0 +1,14 @@
+id: scenario:issue-5988/validate-refuses-egress-count
+statement: '`fishhawk validate` exits non-zero for a `target.provision` stage that declares no egress target host or two of them, reporting at the stage''s `target/provision`.'
+verify_hint: Run the `fishhawk validate` CLI on a no-egress and a two-host document. Observe a non-zero exit with stderr naming `/target/provision`.
+steps: 'Built the CLI from the sanctioned checkout. Wrote noegress.yaml (acceptance stage with target.provision {argv: [a]} and no egress block) and twohosts.yaml (egress target_hosts [localhost:8090, 127.0.0.1:9000]). Ran fishhawk validate on both, and the backend fishhawk_validate via POST /mcp. Control: one non-loopback host without stage_environment.'
+assertions:
+    expected: non-zero exit naming /target/provision
+    observed_at_record: 'Both exit 1 at /workflows/wf/stages/1/target/provision: "target.provision requires exactly one egress target host, got []" / got ["localhost:8090" "127.0.0.1:9000"]. The backend agrees. The single non-loopback host without stage_environment exits 0, as the spec says.'
+    repro_handle: fishhawk validate noegress.yaml twohosts.yaml
+origin:
+    issue: 5988
+    pr: 6039
+    run_id: da932f9d-6c40-46b6-b3b3-08d7ed2aad0c
+    head_sha: ec4e45231dfbd1578484119517f5cb56dc7e2eb1
+    recorded_at: 2026-12-04T00:21:14Z

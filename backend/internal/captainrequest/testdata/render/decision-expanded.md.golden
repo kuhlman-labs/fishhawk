@@ -1,0 +1,10 @@
+> ⚑ **DECISION D6** · kuhlman-labs/fishhawk · blocks #5714, run 6c72abe4 · from brett\@local\-mcp (self-declared "coordinator")
+> Merge the retry change before the release cut\?
+> **A** — Merge now · **B (recommended)** — Merge after the cut · **C** — Drop the change
+> **Outcome:** answered · other: Merge it behind the flag · reason: The cut cannot slip · closed by brett\@web
+> retires when: run\_merged 6c72abe4\-beae\-4196\-bcb2\-27b9caddee6f, expires\_at 2026\-12\-20T00\:00\:00Z
+> topic: retry\-merge
+> raised: 2026-12-02T15:04:05Z
+> detail: The retry change touches the merge gate\.
+> detail: It passed verify twice\.
+> detail: Release cut is Friday\.

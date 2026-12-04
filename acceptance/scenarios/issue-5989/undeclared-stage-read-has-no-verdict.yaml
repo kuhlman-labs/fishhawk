@@ -1,0 +1,14 @@
+id: scenario:issue-5989/undeclared-stage-read-has-no-verdict
+statement: For the acceptance stage of a freshly seeded acceptance-dispatched run (its target declares no provision), GET /v0/stages/{stage_id} and GET /v0/runs/{run_id}/stages return 200 and carry no acceptance_provision_entitlement key.
+verify_hint: POST /v0/dev/fixtures {"scenario":"acceptance-dispatched"}, then GET /v0/stages/{acceptance stage_id} returns 200 with no acceptance_provision_entitlement key, and GET /v0/runs/{run_id}/stages returns 200 with the key absent on every item.
+steps: POST http://localhost:8090/v0/dev/fixtures {"scenario":"acceptance-dispatched"}. Read runs['target-run'].run_id and stages.acceptance. GET /v0/stages/{acceptance_stage_id}. GET /v0/runs/{run_id}/stages. Checked every item for an acceptance_provision_entitlement key.
+assertions:
+    expected: 200 on both reads and no acceptance_provision_entitlement key anywhere
+    observed_at_record: 'GET /v0/stages/{id}: 200, state dispatched, no acceptance_provision_entitlement key. GET /v0/runs/{id}/stages: 200 with 4 items (plan, implement, review, acceptance); the key is absent on all of them.'
+    repro_handle: GET /v0/stages/c555c644-e5e4-4826-b712-45c7345493f0; GET /v0/runs/13628a19-9d70-4226-ada3-0c8f78a0a0c5/stages
+origin:
+    issue: 5989
+    pr: 6046
+    run_id: f9498383-74e6-4bf6-a698-0bca4481c687
+    head_sha: cf705e970825c3dca203d0c8ded56b3ac6930e9f
+    recorded_at: 2026-12-04T05:01:03Z

@@ -233,6 +233,26 @@ verify a child slice over the packages its change can reach; the parent's
 merge-candidate pass still verifies everything. Without the object the
 runner runs the full gate.
 
+On an acceptance stage whose workflow declares its own provisioner command
+(`target.provision`), the same two responses carry an `acceptance_provision`
+object: `argv`, the optional `teardown_argv`, `timeout_secs` and
+`ready_timeout_secs`, and the run's `repo`. The server serves it only when
+the run's repository is listed in fishhawkd's
+`--acceptance-spec-provisioner-repos`
+(`FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS`), compared without regard to
+case. Unset lists no repository, and there is no wildcard. The signed
+`GET /v0/stages/{stage_id}/prompt` refuses such a stage before it builds a
+prompt and fails the stage. A runner that does not advertise
+`spec-provisioner` gets 409 `spec_provisioner_capability_missing`; rebuild
+the runner, or turn on `FISHHAWK_RUNNER_SPEC_PROVISIONERS`. A runner fetching
+for an unlisted repository gets 409 `acceptance_provisioner_not_enabled`; add
+the repository and restart fishhawkd. Either way, retry the stage. The
+capability check comes first. `prompt-render` is never refused: there, a
+missing object means the repository is not listed. The stage reads
+(`GET /v0/stages/{stage_id}` and `GET /v0/runs/{run_id}/stages`) report the
+same answer ahead of dispatch as `acceptance_provision_entitlement`,
+`enabled` or `not_enabled`. It is absent on every other stage.
+
 The host-dispatch spawn marker
 (`POST /v0/runs/{run_id}/stages/{stage_id}/host-dispatch`) also holds a stage
 that sits behind a deploy, which the table does not spell out. A `pending`

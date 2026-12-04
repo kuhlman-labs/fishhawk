@@ -1941,6 +1941,70 @@ func TestGateIsolation_WireShape(t *testing.T) {
 	})
 }
 
+// demandSourcesGateViewBlock is the gate-view demand_sources block the REAL
+// backend handler renders in server's TestGateView_DemandSources_EndToEnd
+// (approval condition C3). It MUST stay byte-identical to the literal in
+// backend/internal/server/gateview_test.go —
+// TestDemandSources_GateViewLiteralSharedWithMCPConsumer there fails
+// otherwise — so a server-side shape change reddens this consumer test.
+const demandSourcesGateViewBlock = `{"stages":[{"stage_id":"5996d6c1-0000-4000-8000-000000005996","sequence":7,"recorded_at":"2026-12-03T12:00:00Z","sources":[` +
+	`{"field":"stages[].verify.max_iterations","source":"spec","level":"stage"},` +
+	`{"field":"verify.timeout_seconds","source":"spec","level":"workflow"},` +
+	`{"field":"stages[].gate_bounds.memory","source":"host_fallback","variable":"FISHHAWK_GATE_MEMORY"},` +
+	`{"field":"stages[].agent_timeout_seconds","source":"default"},` +
+	`{"field":"stages[].gate_container","source":"host_fallback","variable":"FISHHAWK_GATE_IMAGE","declared_unhonored":true},` +
+	`{"field":"stages[].demand_probe","source":"unreported"}]}]}`
+
+// TestDemandSources_WireShape drives the real handler's demand_sources body
+// (the shared literal above) through GetGateView and asserts the mirror field
+// by field; an old-backend body decodes to nil.
+func TestDemandSources_WireShape(t *testing.T) {
+	runID := uuid.New()
+	serve := func(t *testing.T, extra string) *GateView {
+		t.Helper()
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"run_id":"` + runID.String() + `","open":[],"settled":[],"suppressed_relitigations":[]` + extra + `}`))
+		}))
+		defer ts.Close()
+		c := newAPIClient(config{backendURL: ts.URL, apiToken: "tok-test"})
+		gv, err := c.GetGateView(context.Background(), runID, "")
+		if err != nil {
+			t.Fatalf("GetGateView: %v", err)
+		}
+		return gv
+	}
+
+	t.Run("block decodes field by field", func(t *testing.T) {
+		ds := serve(t, `,"demand_sources":`+demandSourcesGateViewBlock).DemandSources
+		if ds == nil {
+			t.Fatal("GateView.DemandSources is nil; the demand_sources json tag does not byte-match the backend")
+		}
+		want := gateViewDemandSources{Stages: []gateViewDemandSourcesStage{{
+			StageID:    "5996d6c1-0000-4000-8000-000000005996",
+			Sequence:   7,
+			RecordedAt: time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC),
+			Sources: []gateViewDemandSource{
+				{Field: "stages[].verify.max_iterations", Source: "spec", Level: "stage"},
+				{Field: "verify.timeout_seconds", Source: "spec", Level: "workflow"},
+				{Field: "stages[].gate_bounds.memory", Source: "host_fallback", Variable: "FISHHAWK_GATE_MEMORY"},
+				{Field: "stages[].agent_timeout_seconds", Source: "default"},
+				{Field: "stages[].gate_container", Source: "host_fallback", Variable: "FISHHAWK_GATE_IMAGE", DeclaredUnhonored: true},
+				{Field: "stages[].demand_probe", Source: "unreported"},
+			},
+		}}}
+		if !reflect.DeepEqual(*ds, want) {
+			t.Errorf("DemandSources =\n%+v\nwant\n%+v", *ds, want)
+		}
+	})
+
+	t.Run("old-backend body omits the block -> nil", func(t *testing.T) {
+		if gv := serve(t, ""); gv.DemandSources != nil {
+			t.Errorf("DemandSources = %+v, want nil when the backend omits demand_sources", gv.DemandSources)
+		}
+	})
+}
+
 // TestGateViewReviewDiffTruncated_WireShape pins the hand-maintained MCP wire
 // mirror for the gate-view review_diff_truncated block (#2875): the backend tags
 // MUST byte-match GateView.ReviewDiffTruncated / gateViewReviewDiffTruncated or

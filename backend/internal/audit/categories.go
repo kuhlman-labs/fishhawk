@@ -751,6 +751,7 @@ var KnownCategories = map[string]struct{}{
 	"delegation_confirmed":                    {},
 	"delegation_lower_proposed":               {},
 	"delegation_shadow_evaluated":             {},
+	"demand_sources_recorded":                 {}, // ADR-161 D6 / #5996: where each migrated repository demand field a stage resolved came from (spec | host_fallback | default | unreported), recorded at raw trace upload from gate_evidence.demand_sources plus an unreported entry per registered runner field the runner did not report (server/demand_sources.go) — INTERNAL, not an issue-comment activity line, read by the gate view; run-bound readable (ADR-106): the payload names only the same run's stage_id, spec field paths and deprecated variable names, never a value
 	"deploy_preflight_refused":                {},
 	"deploy_run":                              {},
 	"deployment_dispatch_failed":              {},

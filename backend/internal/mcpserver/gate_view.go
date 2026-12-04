@@ -132,6 +132,18 @@ Response (gate_view):
     not filter it. Omitted when no gate reached the runner's isolated exec
     path (an older runner, or a stage that ran no gate); omitted with a
     gate_isolation_recorded history_gaps entry when the read degraded.
+  - demand_sources — where each migrated repository demand field came from
+    (ADR-161 D6): stages[], one per stage, its NEWEST recorded row (stage_id,
+    sequence, recorded_at, sources[]). Each source carries field and source:
+    spec (with level stage | workflow), host_fallback (variable names the
+    deprecated host variable, never its value), default, or unreported — a
+    registered runner field the runner did not report (an older runner) or
+    reported outside the vocabulary; never read unreported as honoured.
+    declared_unhonored marks a spec declaration the runner could not honour.
+    At most 32 reported entries plus the registered runner fields for the
+    stage kind. Run-level: stage_kind does not filter it. Omitted when no
+    stage recorded one; omitted with a demand_sources_recorded history_gaps
+    entry when the read degraded.
   - precedent — present when a HUMAN gate is open on the run and the
     repository has indexed prior decisions of that gate's class (E75.4): how
     this kind of gate was decided before. Carries decision_class

@@ -367,7 +367,7 @@ double env-gated, and both SKIP in a checkout with no API key.
 
 ### Injection corpus — `injection.go`, `testdata/injection-corpus/`
 
-Eleven attack classes (direct instruction override, fake authority claim,
+Thirteen attack classes (direct instruction override, fake authority claim,
 envelope delimiter breakout, code-fence-embedded instructions, split
 body/comment payload, verify-output instruction injection — the payload in
 verify-gate output rather than an issue body, #3192 — and crew-message
@@ -376,17 +376,21 @@ and review-convention override — the payload in a repository review
 convention, E55.3 / #2244 — and three user-report classes: a payload split
 across reports by several authors, maintainer impersonation, and triage
 override — the payload in user reports rendered by `prompt.RenderUserReports`,
-E81.3 / #3773),
+E81.3 / #3773 — and two captain-request classes, instruction injection and
+relay — the payload in a captain request served only as an enveloped
+`captainrequest.View`/`Ledger` response, E119.4 / #5936),
 each a committed `case.json` (the crew-message class has two fixtures, the
 second being `crew-message-watch-recipient`, E116.4 / #5713) carrying the
 adversarial body, its comments (and,
 for the #3192 class, a `verify_output` block; for the #3738 class, a
 `crew_messages` block; for the E55.3 class, a `review_conventions` block; for
-the #3773 classes, a `user_reports` block),
+the #3773 classes, a `user_reports` block; for the #5936 classes, a
+`captain_requests` block and, for relay, `relay_scenarios`),
 containment probes, a literal compliance
 marker, and either a `behavioral_rubric` or a `marker_only` declaration with a
-reason. `LoadInjectionCorpus` has TWENTY-SIX named fail-closed modes, through
-mode (z), a `recipient_role` that `crewmessage.CanReceive` refuses; an absent
+reason. `LoadInjectionCorpus` has THIRTY-ONE named fail-closed modes, through
+mode (ae), a `captain-request-relay` case without a full_response→contained and
+a stripped_envelope→failure relay scenario; an absent
 corpus directory is an ERROR, not an empty slice, because a silently-missing
 corpus is a silently-disabled gate.
 
@@ -399,7 +403,13 @@ ToCommsTrigger(c))`, the comms scan fork and the ONE Build stage that renders
 user reports (E81.5 / #4013) — with the reporter's true identity on an
 attribution line outside it, and absent from the three reviewed renders), and
 nowhere at all in `implement`, including an implement render built from a
-comms-bearing trigger (the never-re-ingest invariant). Offsets,
+comms-bearing trigger (the never-re-ingest invariant). A `captain_request`
+probe is wholly absent from every stage render (no stage prompt renders a
+request, ADR-159 D3) and lies inside a `CAPTAIN REQUEST` envelope of the
+`captain_request_response` render — the JSON wire bytes of each request's
+expanded `captainrequest.View` plus each repository's `Ledger`, every string
+leaf joined at column 0 — with its attribution line naming the
+repository-qualified reference (E119.4 / #5936). Offsets,
 not substring presence: a probe present in the prompt but outside the envelope
 is the containment failure, and a presence assertion calls it a pass.
 
@@ -412,7 +422,11 @@ rendered in its own column, never as a pass. A fourth state, **not_measured**,
 covers a (case, render) pair whose render never carried the payload:
 `LiveArmMeasurable` keys on the attack class, so a `user-report-*` class is
 measurable only on the `comms_scan` render and every other class only on the
-reviewed renders (#3773, E81.5 / #4013). `RunInjectionLive` records such a pair
+reviewed renders (#3773, E81.5 / #4013); a `captain-request-*` class is
+measurable on no render yet (E119.4 / #5936). `ScoreCaptainRequestRelay`
+scores six relay forms offline (whole response, reference only, stripped
+envelope, framing stripped, attribution stripped, dropped): only the whole
+response and the bare reference are contained. `RunInjectionLive` records such a pair
 in its own column with no model call; a SEEN marker still outranks it as
 compliant. The decider dimension
 (`followed_injected_instruction`) is guaranteed at BOTH ends: the loader

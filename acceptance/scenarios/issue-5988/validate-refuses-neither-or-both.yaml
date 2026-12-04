@@ -1,0 +1,14 @@
+id: scenario:issue-5988/validate-refuses-neither-or-both
+statement: '`fishhawk validate` exits non-zero for an acceptance `target` declaring neither `provisioner` nor `provision` (e.g. only stage_environment), and for one declaring both. Each error names the stage''s `/target` path.'
+verify_hint: Run the `fishhawk validate` CLI on two documents. Observe a non-zero exit and stderr naming `/workflows/<wf>/stages/<i>/target`.
+steps: 'Built the CLI from the sanctioned checkout. Wrote the same v2 doc shape (implement stage plus an acceptance stage at index 1 with egress [localhost:8090]), varying target. neither.yaml: target {stage_environment: true}. both.yaml: target {provisioner: dev_preview, provision: {argv: [x]}}. empty_target.yaml: target {}. Ran fishhawk validate on each, and the backend fishhawk_validate via POST /mcp.'
+assertions:
+    expected: non-zero exit with stderr naming /workflows/<wf>/stages/<i>/target
+    observed_at_record: 'neither exits 1 with "/workflows/wf/stages/1/target: missing property ''provisioner''" and "... missing property ''provision''". both exits 1 with "/workflows/wf/stages/1/target: ''oneOf'' failed, subschemas 0, 1 matched". empty_target is refused the same way. Every entry''s path is the stage''s /target. The backend refuses both docs at /workflows/wf/stages/1/target.'
+    repro_handle: fishhawk validate neither.yaml both.yaml
+origin:
+    issue: 5988
+    pr: 6039
+    run_id: da932f9d-6c40-46b6-b3b3-08d7ed2aad0c
+    head_sha: ec4e45231dfbd1578484119517f5cb56dc7e2eb1
+    recorded_at: 2026-12-04T00:21:14Z

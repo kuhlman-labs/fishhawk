@@ -7817,3 +7817,48 @@ func TestShipPullRequest_MergeCandidateVerifiedBody_PatchCoverageOutcome(t *test
 		t.Errorf("shrunk body lost patch_coverage_outcome: %v", got["patch_coverage_outcome"])
 	}
 }
+
+// TestFetchedPrompt_DecodesAcceptanceProvisionGolden decodes the shared golden
+// testdata/wire/acceptance_provision_prompt.json — the exact subset the
+// backend's REAL signed /prompt serves for an entitled target.provision
+// acceptance stage (ADR-160 / #5989) — into FetchedPrompt and asserts every
+// AcceptanceProvision field, so a tag drift on either side goes RED here as
+// well as in the backend's golden comparison.
+func TestFetchedPrompt_DecodesAcceptanceProvisionGolden(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", "acceptance_provision_prompt.json"))
+	if err != nil {
+		t.Fatalf("setup: read shared acceptance-provision golden: %v", err)
+	}
+	var got FetchedPrompt
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatalf("decode golden: %v", err)
+	}
+	if got.StageType != "acceptance" || got.StageID != "59890000-0000-4000-8000-000000000003" {
+		t.Errorf("stage = %q/%q, want the golden's acceptance stage", got.StageID, got.StageType)
+	}
+	if want := []string{"localhost:8090"}; !reflect.DeepEqual(got.EgressTargetHosts, want) {
+		t.Errorf("EgressTargetHosts = %v, want %v", got.EgressTargetHosts, want)
+	}
+	if got.AcceptanceProvisioner != "" {
+		t.Errorf("AcceptanceProvisioner = %q, want empty on a target.provision stage", got.AcceptanceProvisioner)
+	}
+	ap := got.AcceptanceProvision
+	if ap == nil {
+		t.Fatal("AcceptanceProvision = nil, want the golden block")
+	}
+	if want := []string{"scripts/dev", "preview", "provision-argv-sentinel-5989"}; !reflect.DeepEqual(ap.Argv, want) {
+		t.Errorf("Argv = %v, want %v", ap.Argv, want)
+	}
+	if want := []string{"scripts/dev", "preview-down"}; !reflect.DeepEqual(ap.TeardownArgv, want) {
+		t.Errorf("TeardownArgv = %v, want %v", ap.TeardownArgv, want)
+	}
+	if ap.TimeoutSecs == nil || *ap.TimeoutSecs != 900 {
+		t.Errorf("TimeoutSecs = %v, want 900", ap.TimeoutSecs)
+	}
+	if ap.ReadyTimeoutSecs == nil || *ap.ReadyTimeoutSecs != 120 {
+		t.Errorf("ReadyTimeoutSecs = %v, want 120", ap.ReadyTimeoutSecs)
+	}
+	if ap.Repo != "kuhlman-labs/fishhawk" {
+		t.Errorf("Repo = %q, want kuhlman-labs/fishhawk", ap.Repo)
+	}
+}
