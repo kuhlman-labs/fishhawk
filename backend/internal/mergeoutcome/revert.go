@@ -53,17 +53,28 @@ const runsPerPRLimit = 20
 // sourcePushWebhook is the payload's source tag for run_merge_reverted.
 const sourcePushWebhook = "github_push_webhook"
 
-// PushEvent is the slice of a GitHub `push` delivery the revert observer
-// reads. Nothing else in the payload is decoded.
+// PushEvent is the slice of a GitHub `push` delivery the revert observer and
+// the server's external-advance observer (ADR-152 D4, #5721) read. Nothing
+// else in the payload is decoded. Before, Created, SenderLogin, PusherName,
+// HeadCommitID and HeadCommitMessage serve the base-advance observer only:
+// the sender and pusher are forge-supplied text, sanitised by that observer
+// before they are stored, and HeadCommitMessage is read for a pull-request
+// POINTER that is confirmed against forge state and never recorded.
 type PushEvent struct {
-	Ref            string
-	Deleted        bool
-	After          string
-	FullName       string
-	HTMLURL        string
-	DefaultBranch  string
-	InstallationID int64
-	Commits        []PushCommit
+	Ref               string
+	Deleted           bool
+	Created           bool
+	Before            string
+	After             string
+	FullName          string
+	HTMLURL           string
+	DefaultBranch     string
+	InstallationID    int64
+	SenderLogin       string
+	PusherName        string
+	HeadCommitID      string
+	HeadCommitMessage string
+	Commits           []PushCommit
 }
 
 // PushCommit is one commit of a push delivery. Message is read for revert
@@ -76,9 +87,21 @@ type PushCommit struct {
 // ParsePush decodes the fields of a GitHub push payload the observer needs.
 func ParsePush(raw []byte) (*PushEvent, error) {
 	var body struct {
-		Ref        string `json:"ref"`
-		Deleted    bool   `json:"deleted"`
-		After      string `json:"after"`
+		Ref     string `json:"ref"`
+		Deleted bool   `json:"deleted"`
+		Created bool   `json:"created"`
+		Before  string `json:"before"`
+		After   string `json:"after"`
+		Sender  struct {
+			Login string `json:"login"`
+		} `json:"sender"`
+		Pusher struct {
+			Name string `json:"name"`
+		} `json:"pusher"`
+		HeadCommit *struct {
+			ID      string `json:"id"`
+			Message string `json:"message"`
+		} `json:"head_commit"`
 		Repository struct {
 			FullName      string `json:"full_name"`
 			HTMLURL       string `json:"html_url"`
@@ -98,11 +121,19 @@ func ParsePush(raw []byte) (*PushEvent, error) {
 	p := &PushEvent{
 		Ref:            body.Ref,
 		Deleted:        body.Deleted,
+		Created:        body.Created,
+		Before:         body.Before,
 		After:          body.After,
 		FullName:       body.Repository.FullName,
 		HTMLURL:        strings.TrimSuffix(body.Repository.HTMLURL, "/"),
 		DefaultBranch:  body.Repository.DefaultBranch,
 		InstallationID: body.Installation.ID,
+		SenderLogin:    body.Sender.Login,
+		PusherName:     body.Pusher.Name,
+	}
+	if body.HeadCommit != nil { // null on a branch delete
+		p.HeadCommitID = body.HeadCommit.ID
+		p.HeadCommitMessage = body.HeadCommit.Message
 	}
 	for _, c := range body.Commits {
 		p.Commits = append(p.Commits, PushCommit{ID: c.ID, Message: c.Message})
@@ -118,6 +149,19 @@ func (p *PushEvent) IsDefaultBranchPush() bool {
 		return false
 	}
 	return p.Ref == "refs/heads/"+p.DefaultBranch
+}
+
+// BranchName is the branch a push moved: Ref without its refs/heads/
+// prefix, or "" for a tag or any other non-branch ref (and a nil push).
+func (p *PushEvent) BranchName() string {
+	if p == nil {
+		return ""
+	}
+	name, ok := strings.CutPrefix(p.Ref, "refs/heads/")
+	if !ok || name == "" {
+		return ""
+	}
+	return name
 }
 
 // HasRevertSignals reports whether any commit of the push carries a revert

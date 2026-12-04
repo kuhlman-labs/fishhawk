@@ -604,6 +604,20 @@ import "sort"
 // re-add them by hand. The same change adds return_to_place to
 // merge_queue_resumed's action list: the restart resume finishing a window
 // refusal's return of a verifying entry to its place (ADR-156 X2).
+// E115.15 / #5721 (ADR-152 D4, amended by ADR-156 D5) added
+// merge_queue_external_advance: one GLOBAL-CHAIN INTERNAL row per recorded
+// base advance the queue did not land, appended on the base account's chain
+// through audit.AppendGlobalChainedTx inside the store transaction that
+// writes the merge_queue_external_advances record (mergequeue
+// store_external_advance.go Record; writer server/merge_queue_external_advance.go),
+// actor system, not an issue-comment surface. It carries no run id (RunID
+// nil). Its payload names a forge actor and a pull request outside any
+// bearer's run, so server/reads.go withholdScopeOverlapFromRunBound carries a
+// deny-list entry for it, withholding it from run-bound and watch-seat
+// subjects. That entry is INTERIM under ADR-106's existing audit-category
+// mechanism and MUST migrate to ADR-106's per-category registry flag with
+// E89 #4537. A revert of #5721 KEEPS this registration and the deny-list
+// entry, because rows written while it was live outlive the revert.
 // E119.1 / #5933 (ADR-159 D1 Storage) added the five captain-request
 // categories: captain_request_raised, captain_request_answered,
 // captain_request_withdrawn, captain_request_dismissed and
@@ -809,6 +823,7 @@ var KnownCategories = map[string]struct{}{
 	"merge_queue_advanced":                    {}, // E87.5 / #4296 (ADR-093 D3): a merge-intent queue entry's admission auto-advanced its branch, naming prior/new head, merge commit, clean and admission epoch (server/merge_candidate_queue.go) — INTERNAL, not an issue-comment surface
 	"merge_queue_authorized":                  {}, // E89.22 / #4619 (ADR-112 R4): the forge-approval fold's evidence row — qualifying approvals (review id, commit, actor, resolved permission), predicate snapshot, policy version, basis and path — appended in-lock BEFORE any merge verdict row or dispatch claim (server/forge_approval.go) — INTERNAL, not an issue-comment surface
 	"merge_queue_candidate_invalidated":       {}, // E115.3 / #5646 (ADR-150 D4, D7): FORWARD registration — a live speculative-train candidate was invalidated by an order-changing store write, naming only its own candidate, entry, run, position, creation train revision, head and the D4 cause; appended on the invalidated run's chain inside the invalidating transaction (mergequeue InvalidationHook, writer #5648) — run-bound-readable under ADR-106; INTERNAL, not an issue-comment surface
+	"merge_queue_external_advance":            {}, // E115.15 / #5721 (ADR-152 D4, ADR-156 D5): a base advance the queue did not land, on a base the queue owns or under an in-effect merge window, naming the tip, pull request or pushed commit, sanitised forge actor, attribution (fishhawk, external, unknown) and basis, global chain, RunID nil, actor system (server/merge_queue_external_advance.go) — INTERNAL, not an issue-comment surface; WITHHELD from run-bound and watch-seat audit reads by the interim withholdScopeOverlapFromRunBound deny-list entry; a revert KEEPS the registration and the entry
 	"merge_queue_ejected":                     {}, // E87.6 / #4297 (ADR-093 D4): ONE row per ejected merge-queue entry, written only by the settling call, naming reason (verify_failed, advance_conflict, forge_merge_refused, pass_not_startable), next_step from the closed vocabulary, fixup_routed (verify_failed), forge_reason and sanitised forge_detail (server/merge_queue_eject.go) — INTERNAL, not an issue-comment surface
 	"merge_queue_intent_withdrawn":            {}, // E87.17 / #4685 (ADR-112 R3): the operator withdrew a YIELDED merge-queue entry's merge intent, settling it dropped intent_withdrawn, appended INSIDE the withdrawal transaction (server/merge_queue_withdraw.go); payload carries only this run's ids and no yield_detail, so it is run-bound-readable under ADR-106 — INTERNAL, not an issue-comment surface
 	"merge_queue_merged":                      {}, // E87.5 / #4296 (ADR-093 D3): merge-on-pass merged the head of line through the forge pinned to the verified head, naming verdict_head_sha and approval basis (server/merge_queue_merge.go) — INTERNAL, not an issue-comment surface

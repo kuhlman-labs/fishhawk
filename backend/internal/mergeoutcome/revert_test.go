@@ -217,6 +217,44 @@ func TestParsePush_Fields(t *testing.T) {
 	}
 }
 
+// TestParsePush_BaseAdvanceFields pins the push fields the server's
+// external-advance observer reads (ADR-152 D4, #5721): before/after tips, the
+// created flag, sender.login, pusher.name and head_commit, plus BranchName.
+// A null head_commit (a branch delete) leaves the head fields empty.
+func TestParsePush_BaseAdvanceFields(t *testing.T) {
+	raw := []byte(`{"ref":"refs/heads/release/1","before":"b0","after":"a1","created":true,"deleted":false,
+		"sender":{"login":"alice","type":"User"},"pusher":{"name":"alice-p","email":"a@example.com"},
+		"head_commit":{"id":"a1","message":"Merge pull request #7 from x/y"},
+		"repository":{"full_name":"acme/widgets","html_url":"https://github.com/acme/widgets","default_branch":"main"},
+		"installation":{"id":9}}`)
+	p, err := ParsePush(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Before != "b0" || p.After != "a1" || !p.Created || p.Deleted || p.SenderLogin != "alice" ||
+		p.PusherName != "alice-p" || p.HeadCommitID != "a1" || p.HeadCommitMessage != "Merge pull request #7 from x/y" {
+		t.Fatalf("parsed %+v", p)
+	}
+	if got := p.BranchName(); got != "release/1" {
+		t.Errorf("BranchName = %q, want release/1", got)
+	}
+	del, err := ParsePush([]byte(`{"ref":"refs/heads/gone","deleted":true,"head_commit":null,"after":"0000000000000000000000000000000000000000"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !del.Deleted || del.Created || del.HeadCommitID != "" || del.HeadCommitMessage != "" {
+		t.Errorf("delete parsed %+v, want deleted with empty head fields", del)
+	}
+	for ref, want := range map[string]string{"refs/heads/main": "main", "refs/tags/v1": "", "refs/heads/": "", "main": ""} {
+		if got := (&PushEvent{Ref: ref}).BranchName(); got != want {
+			t.Errorf("BranchName(%q) = %q, want %q", ref, got, want)
+		}
+	}
+	if got := (*PushEvent)(nil).BranchName(); got != "" {
+		t.Errorf("nil push BranchName = %q, want empty", got)
+	}
+}
+
 func TestParsePush_MissingDefaultBranch_NotDefault(t *testing.T) {
 	// The bare "refs/heads/" ref isolates the guard: it is the one ref that
 	// equals "refs/heads/"+"" once default_branch is missing.
