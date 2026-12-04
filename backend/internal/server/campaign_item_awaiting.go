@@ -118,6 +118,14 @@ type campaignItemAwaitingPayload struct {
 	// host_dispatcher/host_dispatch block, after the dispatch hold, with the
 	// heartbeat store wired. Omitted otherwise.
 	HostDispatcher *hostDispatcherObservation `json:"host_dispatcher,omitempty"`
+	// Concurrency is the classified stage's ACTIVE concurrency slot block
+	// (the Stage read's `concurrency`, with each group's recorded limit
+	// source, ADR-154 D3 / #5745), for a READABLE caller on the status read
+	// only, while the stage is pending or awaiting_host_dispatch. Never set
+	// on the ADR-151 watch projection, which withholds host-scoped limits
+	// from watch seats (#5845). Best-effort: omitted when no slot store is
+	// wired, the read fails or the stage has no active slot row.
+	Concurrency *stageConcurrency `json:"concurrency,omitempty"`
 }
 
 // campaignItemAwaitingDecision is the current (uncleared) decision marker the
@@ -332,25 +340,31 @@ func latestAuditEntry(entries []*audit.Entry) *audit.Entry {
 // the gate campaignDispatchHoldForStatus applies to the campaign hotfix
 // hold's release. Any other caller reads the pure projection and drives no
 // write. The ADR-151 watch status uses campaignItemAwaitingProjected.
+//
+// A readable caller's block also carries the classified stage's concurrency
+// slot block (awaitingStageConcurrency, ADR-154 D3 / #5745).
 func (s *Server) campaignItemAwaitingForStatus(ctx context.Context, c *campaign.Campaign, it *campaign.Item, readable bool, pending *campaignPendingAmendmentsPayload, loadHeartbeats hostDispatcherHeartbeatLoader) *campaignItemAwaitingPayload {
 	return s.campaignItemAwaiting(ctx, c, it, readable, pending, loadHeartbeats, func() bool {
 		ok, _ := s.campaignRefreshAccess(ctx, c)
 		return ok
-	})
+	}, true)
 }
 
 // campaignItemAwaitingProjected is campaignItemAwaitingForStatus with the
 // item run's dispatch hold read through the PURE projection for every caller
-// (projectRunDispatchHold): the ADR-151 D3 watch status writes nothing.
+// (projectRunDispatchHold): the ADR-151 D3 watch status writes nothing. It
+// never attaches the concurrency block: the watch read withholds host-scoped
+// limits from watch seats (#5845).
 func (s *Server) campaignItemAwaitingProjected(ctx context.Context, c *campaign.Campaign, it *campaign.Item, readable bool, pending *campaignPendingAmendmentsPayload, loadHeartbeats hostDispatcherHeartbeatLoader) *campaignItemAwaitingPayload {
-	return s.campaignItemAwaiting(ctx, c, it, readable, pending, loadHeartbeats, func() bool { return false })
+	return s.campaignItemAwaiting(ctx, c, it, readable, pending, loadHeartbeats, func() bool { return false }, false)
 }
 
 // campaignItemAwaiting is the shared body. writeHold is consulted only when
 // the dispatch hold is read (a readable caller, a running item with a live
 // run), so a status read pays no access lookup otherwise; true selects the
-// write-capable resolver.
-func (s *Server) campaignItemAwaiting(ctx context.Context, c *campaign.Campaign, it *campaign.Item, readable bool, pending *campaignPendingAmendmentsPayload, loadHeartbeats hostDispatcherHeartbeatLoader, writeHold func() bool) *campaignItemAwaitingPayload {
+// write-capable resolver. withConcurrency attaches the classified stage's
+// concurrency block for a readable caller (the status read only).
+func (s *Server) campaignItemAwaiting(ctx context.Context, c *campaign.Campaign, it *campaign.Item, readable bool, pending *campaignPendingAmendmentsPayload, loadHeartbeats hostDispatcherHeartbeatLoader, writeHold func() bool, withConcurrency bool) *campaignItemAwaitingPayload {
 	if s.cfg.RunRepo == nil || it.State != campaign.ItemStateRunning || it.RunID == nil {
 		return nil
 	}
@@ -397,7 +411,29 @@ func (s *Server) campaignItemAwaiting(ctx context.Context, c *campaign.Campaign,
 				"campaign_id", c.ID.String(), "run_id", runID.String(), "error", hberr.Error())
 		}
 	}
+	if readable && withConcurrency {
+		blk.Concurrency = s.awaitingStageConcurrency(ctx, blk)
+	}
 	return &blk
+}
+
+// awaitingStageConcurrency is the classified stage's ACTIVE concurrency slot
+// block (stageConcurrencyBlocks, the Stage read's projection: each group's
+// RECORDED limit source and ignored declaration, ADR-154 D3 / #5745), read
+// only while the stage is pending or awaiting_host_dispatch (the states a
+// queued or about-to-queue stage reads; an in-flight holder's block is on
+// its stage read). Best-effort like the Stage read: nil when no slot store
+// is wired, the read fails (WARN-logged there) or the stage has no active
+// slot row. The block's classification is never changed by it.
+func (s *Server) awaitingStageConcurrency(ctx context.Context, blk campaignItemAwaitingPayload) *stageConcurrency {
+	if blk.StageState != string(run.StageStatePending) && blk.StageState != string(run.StageStateAwaitingHostDispatch) {
+		return nil
+	}
+	id, err := uuid.Parse(blk.StageID)
+	if err != nil {
+		return nil
+	}
+	return s.stageConcurrencyBlocks(ctx, []uuid.UUID{id})[id]
 }
 
 // applyAwaitingDispatchHold attaches the item run's effective dispatch hold
