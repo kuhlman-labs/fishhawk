@@ -2206,9 +2206,10 @@ func TestShutdown_MergeCandidateQueuePumpDrainBoundedByDeadline(t *testing.T) {
 // admitMergeCandidateEntry branch the other tests do not reach. Each frees
 // A's line through the store and pumps the base directly, so B's answer is
 // read from the pump's map; every verdict is read back from committed queue,
-// trigger and stage rows.
+// trigger and stage rows. Sequential (#5817): case g swaps the package-level
+// mergeWindowTriggerRecordFault seam, which would fail every concurrent
+// parallel test's in-transaction trigger Record.
 func TestMergeCandidateQueue_AdmissionBranches(t *testing.T) {
-	t.Parallel()
 	t.Run("a: already failed at admission ejects verify_failed", func(t *testing.T) {
 		f := newMCQFixture(t)
 		a, b := f.wave()

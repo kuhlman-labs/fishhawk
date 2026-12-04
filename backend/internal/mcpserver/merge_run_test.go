@@ -462,7 +462,7 @@ func TestMergeRun_HappyPath_MergedWithPostMergeStep(t *testing.T) {
 // non-terminal and no merge entry lands, so the bounded await returns
 // status=timeout with an actionable resume message and no next_action.
 func TestMergeRun_Timeout_Resumable(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): asserts mergeRun's outcome under a 120ms caller context deadline.
 	fb := &mergeRunFakeBackend{
 		prURL:            "https://github.com/x/y/pull/7",
 		stateBeforeMerge: "running",
@@ -539,7 +539,7 @@ func TestMergeRun_RunTerminal_Backstop(t *testing.T) {
 // succeeded the bounded await resolves timeout (resumable), never
 // run_terminal.
 func TestMergeRun_SucceededRun_AwaitsQueuedMerge(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): asserts mergeRun's outcome under a 120ms caller context deadline.
 	fb := &mergeRunFakeBackend{
 		prURL:            "https://github.com/x/y/pull/7",
 		stateBeforeMerge: "succeeded", // already terminal-on-succeeded; merge still queued
@@ -606,7 +606,7 @@ func TestMergeRun_Backstop_FinalReadWins(t *testing.T) {
 // with the poll deadline still live, so the loop continues rather than
 // aborting, and the next tick's read settles the merge.
 func TestMergeRun_PollLoop_TransientAuditError(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): asserts mergeRun's outcome under a 2s caller context deadline.
 	fb := &mergeRunFakeBackend{
 		prURL:            "https://github.com/x/y/pull/7",
 		stateBeforeMerge: "running",
@@ -785,7 +785,7 @@ func TestMergeRun_ChecksPendingThenSuccess(t *testing.T) {
 // deleting isChecksPending's code check makes this RED (the 409 becomes a tool
 // error).
 func TestMergeRun_ChecksPendingUntilDeadline(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): asserts mergeRun's outcome under a 150ms caller context deadline.
 	fb := &mergeRunFakeBackend{
 		prURL:             "https://github.com/x/y/pull/7",
 		stateBeforeMerge:  "running",
@@ -1267,7 +1267,7 @@ const mergeChecksPendingBodyWithAuditDetail = `{"error":{"code":"merge_checks_pe
 // deleting the auditCompleteDetailSuffix call in checksPendingOutput makes this
 // RED.
 func TestChecksPendingOutput_CarriesAuditCompleteDetail(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): asserts mergeRun's outcome under a 150ms caller context deadline.
 	fb := &mergeRunFakeBackend{
 		prURL:             "https://github.com/x/y/pull/7",
 		stateBeforeMerge:  "running",
@@ -1312,7 +1312,7 @@ func TestChecksPendingOutput_CarriesAuditCompleteDetail(t *testing.T) {
 // One case per rejected shape, so a guard that only handles some of them fails
 // here rather than panicking in front of an operator.
 func TestChecksPendingOutput_MalformedAuditDetail_DegradesToFixedMessage(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): asserts mergeRun's outcome under a 150ms caller context deadline.
 	const prefix = `{"error":{"code":"merge_checks_pending","message":"required checks have not all passed","details":{"reason":"checks_pending",`
 	cases := []struct {
 		name string
@@ -1425,7 +1425,7 @@ func controlTimeoutMessage(t *testing.T) string {
 }
 
 func TestMergeRun_Timeout_AcceptanceReopenedDispatchable(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): runMergeAdvisory runs mergeRun under a 120ms caller deadline.
 	for _, st := range []string{"pending", "awaiting_host_dispatch"} {
 		t.Run(st, func(t *testing.T) {
 			out := runMergeAdvisory(t, mergeAdvisoryFake(st, advisoryAccStageID))
@@ -1451,7 +1451,7 @@ func TestMergeRun_Timeout_AcceptanceReopenedDispatchable(t *testing.T) {
 // on this surface: an in-flight re-run is not one the operator can dispatch, so
 // the message must never name a dispatch.
 func TestMergeRun_Timeout_AcceptanceReopenedInFlight(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): runMergeAdvisory runs mergeRun under a 120ms caller deadline.
 	for _, st := range []string{"dispatched", "running"} {
 		t.Run(st, func(t *testing.T) {
 			out := runMergeAdvisory(t, mergeAdvisoryFake(st, advisoryAccStageID))
@@ -1472,7 +1472,7 @@ func TestMergeRun_Timeout_AcceptanceReopenedInFlight(t *testing.T) {
 // merge exactly as hard as a re-opened one, so the advisory still ships — just
 // without the re-opened claim.
 func TestMergeRun_Timeout_AcceptanceGenericNonTerminal(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): runMergeAdvisory runs mergeRun under a 120ms caller deadline.
 	out := runMergeAdvisory(t, mergeAdvisoryFake("pending", ""))
 	if strings.Contains(out.Message, "re-opened by a fix-up push") {
 		t.Errorf("no acceptance_reopened entry exists, yet the message claims one: %q", out.Message)
@@ -1491,7 +1491,7 @@ func TestMergeRun_Timeout_AcceptanceGenericNonTerminal(t *testing.T) {
 // the generic wording must ship. An absence-only test (degrade D4 below) passes
 // just as happily against an implementation that matches on the category alone.
 func TestMergeRun_Timeout_AcceptanceReopenedScopedToStage(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): runMergeAdvisory runs mergeRun under a 120ms caller deadline.
 	other := uuid.NewString()
 	out := runMergeAdvisory(t, mergeAdvisoryFake("pending", other))
 	if strings.Contains(out.Message, "re-opened by a fix-up push") {
@@ -1510,7 +1510,7 @@ func TestMergeRun_Timeout_AcceptanceReopenedScopedToStage(t *testing.T) {
 // genuinely blocking. The stage list is sequence-ordered with the stale row
 // FIRST, which is the ordering that discriminates.
 func TestMergeRun_Timeout_MultipleAcceptanceStages(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): runMergeAdvisory runs mergeRun under a 120ms caller deadline.
 	const staleAccStageID = "11111111-2222-3333-4444-555555555555"
 
 	// twoAcceptanceRows builds the multi-acceptance shape: a stale acceptance
@@ -1577,7 +1577,7 @@ func TestMergeRun_Timeout_MultipleAcceptanceStages(t *testing.T) {
 }
 
 func TestMergeRun_ChecksPending_CarriesAcceptanceAdvisory(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): asserts mergeRun's outcome under a 120ms caller context deadline.
 	fb := mergeAdvisoryFake("pending", advisoryAccStageID)
 	// Every POST refuses with the checks-not-all-passed 409, so the shared
 	// deadline expires into the resumable checks_pending checkpoint.
@@ -1612,7 +1612,7 @@ func TestMergeRun_ChecksPending_CarriesAcceptanceAdvisory(t *testing.T) {
 // TestMergeRun_AcceptanceAdvisory_D1_StagesReadFails: we know NOTHING, so we say
 // nothing — the message is BYTE-IDENTICAL to the no-advisory control.
 func TestMergeRun_AcceptanceAdvisory_D1_StagesReadFails(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): runMergeAdvisory runs mergeRun under a 120ms caller deadline.
 	control := controlTimeoutMessage(t)
 	fb := mergeAdvisoryFake("pending", advisoryAccStageID)
 	fb.stagesStatus = http.StatusInternalServerError
@@ -1626,7 +1626,7 @@ func TestMergeRun_AcceptanceAdvisory_D1_StagesReadFails(t *testing.T) {
 // merge. Both shapes — a TERMINAL acceptance stage, and no acceptance stage at
 // all — are byte-identical to the control.
 func TestMergeRun_AcceptanceAdvisory_D2_TerminalOrAbsent(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): runMergeAdvisory runs mergeRun under a 120ms caller deadline.
 	control := controlTimeoutMessage(t)
 	t.Run("terminal", func(t *testing.T) {
 		// The acceptance_reopened entry is HISTORY and never goes away, so it is
@@ -1648,7 +1648,7 @@ func TestMergeRun_AcceptanceAdvisory_D2_TerminalOrAbsent(t *testing.T) {
 // so we KNOW a non-terminal acceptance stage blocks the merge — we just cannot
 // claim a fix-up re-opened it. The GENERIC wording still ships.
 func TestMergeRun_AcceptanceAdvisory_D3_AuditReadFails(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): runMergeAdvisory runs mergeRun under a 120ms caller deadline.
 	fb := mergeAdvisoryFake("pending", advisoryAccStageID)
 	fb.acceptanceAuditStatus = http.StatusInternalServerError
 	out := runMergeAdvisory(t, fb)
@@ -1666,7 +1666,7 @@ func TestMergeRun_AcceptanceAdvisory_D3_AuditReadFails(t *testing.T) {
 // TestMergeRun_AcceptanceAdvisory_D4_NoMatchingEntry: the audit read SUCCEEDS
 // and matches nothing — the same generic wording as D3.
 func TestMergeRun_AcceptanceAdvisory_D4_NoMatchingEntry(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): runMergeAdvisory runs mergeRun under a 120ms caller deadline.
 	out := runMergeAdvisory(t, mergeAdvisoryFake("running", ""))
 	if strings.Contains(out.Message, "re-opened by a fix-up push") {
 		t.Errorf("zero entries must not yield the re-opened claim: %q", out.Message)
@@ -3284,7 +3284,7 @@ func mergeRunOnce(t *testing.T, body string) (MergeRunOutput, *mergeRunFakeBacke
 // per state and blocked_by, decoded from real 409 bodies; the legacy body with
 // no reason keeps today's message byte-identical.
 func TestChecksPendingOutput_NotMergeReadyNamesStateAndRemedy(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): mergeRunOnce runs mergeRun under a 60ms caller deadline.
 	for _, tc := range []struct {
 		name, extra, state, blockedBy string
 		resumable                     *bool
@@ -3377,7 +3377,7 @@ func TestConflictingOutput_PostVerdictRace(t *testing.T) {
 // TestMergeRun_NotMergeReadyNonResumableReturnsImmediately (Z6, C18): a draft
 // 409 with resumable false is ONE POST, no wait tick.
 func TestMergeRun_NotMergeReadyNonResumableReturnsImmediately(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): mergeRunOnce runs mergeRun under a 60ms caller deadline.
 	out, fb := mergeRunOnce(t, mergeNotReadyBody(`,"mergeable_state":"draft","resumable":false`))
 	if out.Status != "checks_pending" || fb.mergeCalls != 1 {
 		t.Fatalf("status=%q POSTs=%d, want checks_pending after exactly 1 POST", out.Status, fb.mergeCalls)
@@ -3389,7 +3389,7 @@ func TestMergeRun_NotMergeReadyNonResumableReturnsImmediately(t *testing.T) {
 // reviewPollInterval: at 100ms over a 350ms window at most 6 POSTs (the 1ms
 // tick would make more than 50), then the merge lands.
 func TestMergeRun_NotMergeReadyResumableUsesSlowCadence(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): counts POSTs at a 100ms cadence against a 350ms time.AfterFunc flip.
 	fb := &mergeRunFakeBackend{prURL: "https://github.com/x/y/pull/7", stateBeforeMerge: "running", stateAfterMerge: "succeeded",
 		mergeStickyStatus: http.StatusConflict, mergeErrBody: mergeNotReadyBody(`,"mergeable_state":"blocked","resumable":true`),
 		mergeResp:    MergeRunResult{MergeQueued: true, VerdictSequence: 5, PRURL: "https://github.com/x/y/pull/7"},

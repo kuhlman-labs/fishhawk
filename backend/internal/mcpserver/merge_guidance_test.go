@@ -145,7 +145,7 @@ func TestMergeRun_ChecksPendingNamesBoundedWait(t *testing.T) {
 // branch protection, and free of the phrase the timeout control forbids (rule
 // 15).
 func TestMergeRun_TimeoutNamesAuditCompleteRead(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): runMergeAdvisory runs mergeRun under a 120ms caller deadline.
 	out := runMergeAdvisory(t, mergeAdvisoryFake("", ""))
 	for _, want := range []string{
 		"BLOCKED",

@@ -439,7 +439,7 @@ func TestClampAwaitChildrenTimeout(t *testing.T) {
 // compilation cannot enforce. The caller ctx is cancelled after a few poll
 // intervals to force the timeout path deterministically.
 func TestAwaitChildren_OmittedTimeoutDefaultsTo600s(t *testing.T) {
-	t.Parallel()
+	// Sequential (#5817): a 30ms timer cancels the caller context, which must land after the fast-path read.
 	fb, r := newAwaitResolver(t)
 	parent, a := uuid.New(), uuid.New()
 	// running: not dispatchable, not terminal, no amendment → never releases.
