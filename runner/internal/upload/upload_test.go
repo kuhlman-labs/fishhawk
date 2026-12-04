@@ -4529,9 +4529,11 @@ func TestReportRunnerFailure_TruncatesOversizeReason(t *testing.T) {
 }
 
 // TestFetchPrompt_SendsRunnerCapabilities pins the RUNNER half of the E45.86 /
-// #3621 handshake: the capability header rides EVERY prompt fetch. It is a
-// build-time property, so there is no call shape that omits it — an old runner
-// simply does not have this code.
+// #3621 handshake: the capability header rides EVERY prompt fetch. Its static
+// token set is a build-time property, so there is no call shape that omits it —
+// an old runner simply does not have this code. (The launch-time
+// spec-provisioner token is pinned separately by
+// TestFetchPrompt_SpecProvisionerAdvertisedOnlyWhenSwitchOn.)
 func TestFetchPrompt_SendsRunnerCapabilities(t *testing.T) {
 	var gotHeader string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -4599,6 +4601,110 @@ func TestRunnerCapabilityWireValues(t *testing.T) {
 	const want = "push-resume,merge-candidate-verify,child-push-resume,reverify-resume,review-obligation-resume,merge-candidate-train-verify,stage-environment"
 	if got := RunnerCapabilitiesValue(); got != want {
 		t.Errorf("RunnerCapabilitiesValue() = %q, want %q", got, want)
+	}
+	// ADR-160 D7 (#5990): the spec-provisioner token is pinned against the same
+	// literal backend TestResumeKindWireValues pins for capabilitySpecProvisioner,
+	// and the switched-on value against the backend's provisionRunnerCapabilities
+	// composition (stage-environment set + spec-provisioner). It stays OUT of the
+	// static build-time value above: it is a launch-time supply switch.
+	if CapabilitySpecProvisioner != "spec-provisioner" {
+		t.Errorf("CapabilitySpecProvisioner = %q, want %q", CapabilitySpecProvisioner, "spec-provisioner")
+	}
+	const wantOn = "push-resume,merge-candidate-verify,child-push-resume,reverify-resume,review-obligation-resume,merge-candidate-train-verify,stage-environment,spec-provisioner"
+	if got := (&Client{SpecProvisioners: true}).capabilitiesValue(); got != wantOn {
+		t.Errorf("capabilitiesValue() with the switch on = %q, want %q", got, wantOn)
+	}
+	if got := (&Client{}).capabilitiesValue(); got != want {
+		t.Errorf("capabilitiesValue() with the switch off = %q, want %q", got, want)
+	}
+}
+
+// hasCapabilityToken reports whether the comma-separated header value carries
+// token as a whole element.
+func hasCapabilityToken(header, token string) bool {
+	for _, tok := range strings.Split(header, ",") {
+		if strings.TrimSpace(tok) == token {
+			return true
+		}
+	}
+	return false
+}
+
+// TestFetchPrompt_SpecProvisionerAdvertisedOnlyWhenSwitchOn pins ADR-160 D3 on
+// the prompt fetch: the spec-provisioner token rides the capability header ONLY
+// when the client's SpecProvisioners supply switch is on; off, the header is
+// exactly the static build-time value.
+func TestFetchPrompt_SpecProvisionerAdvertisedOnlyWhenSwitchOn(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, on := range []bool{true, false} {
+		t.Run(fmt.Sprintf("switch_%t", on), func(t *testing.T) {
+			var gotHeader string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotHeader = r.Header.Get(RunnerCapabilitiesHeader)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"stage_id":"s","stage_type":"acceptance","prompt":"hi"}`))
+			}))
+			defer srv.Close()
+			c := &Client{BaseURL: srv.URL, HTTP: srv.Client(), SpecProvisioners: on}
+			if _, err := c.FetchPrompt(context.Background(), FetchPromptArgs{StageID: "s", PrivateKey: priv}); err != nil {
+				t.Fatal(err)
+			}
+			if on {
+				if want := RunnerCapabilitiesValue() + "," + CapabilitySpecProvisioner; gotHeader != want {
+					t.Errorf("switch on: capability header = %q, want %q", gotHeader, want)
+				}
+				return
+			}
+			if hasCapabilityToken(gotHeader, CapabilitySpecProvisioner) {
+				t.Errorf("switch off: capability header %q advertises %q", gotHeader, CapabilitySpecProvisioner)
+			}
+			if gotHeader != RunnerCapabilitiesValue() {
+				t.Errorf("switch off: capability header = %q, want the static %q", gotHeader, RunnerCapabilitiesValue())
+			}
+		})
+	}
+}
+
+// TestShipPullRequest_SpecProvisionerAdvertisedOnlyWhenSwitchOn is the ship
+// half: every client of one runner advertises consistently, so a ship request
+// carries spec-provisioner exactly when the prompt fetch did.
+func TestShipPullRequest_SpecProvisionerAdvertisedOnlyWhenSwitchOn(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, on := range []bool{true, false} {
+		t.Run(fmt.Sprintf("switch_%t", on), func(t *testing.T) {
+			var gotHeader string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotHeader = r.Header.Get(RunnerCapabilitiesHeader)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"transitioned":true}`)
+			}))
+			defer srv.Close()
+			c := &Client{BaseURL: srv.URL, HTTP: srv.Client(), Backoff: time.Millisecond, SpecProvisioners: on}
+			if _, err := c.ShipPullRequest(context.Background(), ShipPullRequestArgs{
+				RunID: "r", StageID: "s", PrivateKey: priv, Outcome: "failed", Category: "C", Reason: "boom",
+			}); err != nil {
+				t.Fatalf("ShipPullRequest: %v", err)
+			}
+			if on {
+				if want := RunnerCapabilitiesValue() + "," + CapabilitySpecProvisioner; gotHeader != want {
+					t.Errorf("switch on: ship capability header = %q, want %q", gotHeader, want)
+				}
+				return
+			}
+			if hasCapabilityToken(gotHeader, CapabilitySpecProvisioner) {
+				t.Errorf("switch off: ship capability header %q advertises %q", gotHeader, CapabilitySpecProvisioner)
+			}
+			if gotHeader != RunnerCapabilitiesValue() {
+				t.Errorf("switch off: ship capability header = %q, want the static %q", gotHeader, RunnerCapabilitiesValue())
+			}
+		})
 	}
 }
 
