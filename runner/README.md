@@ -18,6 +18,7 @@ Tag prefix `runner/v…` follows the Go module convention for non-root modules i
 - `internal/plan/` — plan-artifact validator against `standard_v1` (E1.5 schema; embedded copy under `schemas/`).
 - `internal/constraint/` — workflow-spec constraint evaluator (`forbidden_paths`, `allowed_paths`, `max_files_changed`, `required_outcomes`).
 - `internal/gitdiff/` — thin shim around `git diff --cached --name-status -z <base>` producing a `constraint.Diff`. Compares <base>'s tree to the index, so the caller must stage everything with `git add -A` first (the runner's `computeAndEmitDiff` does this). Pre-#296 the form was `<base>...HEAD` and silently produced empty diffs when the agent's edits weren't committed yet. `RunPatch` (#585) additionally captures the full unified-diff hunk text (`git diff --cached <base>`, no `--name-status`) for content-level implement-review; the patch is size-capped at 256 KiB with a truncation marker and rides in the `git_diff` event's optional `patch` field (redacted with the rest of the event). It is additive trace content only — the policy engine reads the name-status list, never the patch — and a patch-compute failure degrades gracefully without failing the diff.
+- `internal/demandsource/` — classifies a migrated repository demand field as `spec` / `host_fallback` / `default` and logs `config_deprecated_source` once per variable (ADR-161 D6, #5996). See § "Demand sources".
 - `internal/upload/` — HTTP client for the backend's signing-key + trace endpoints; signs the bundle and POSTs.
 - `internal/version/` — build-version package; set via `-ldflags` at release time.
 
@@ -778,6 +779,59 @@ no runtime is safe, and the package `TestMain` sentinel — gated on an
 INDEPENDENT runtime probe, not `DetectRuntime` (approval condition 3) — fails
 the binary when a runtime is present but no docker-gated fixture ran. On a
 docker host, run them with `scripts/test single -run 'TestGate' ./cmd/fishhawk-runner/`.
+
+## Demand sources (ADR-161 D6 / [#5996](https://github.com/kuhlman-labs/fishhawk/issues/5996))
+
+`run()` constructs one `demandsource.Recorder` per stage process, from the log
+sink and `os.Getenv`, beside the gate-isolation setup. Each migrated field's
+call site resolves through it; this change adds none, so the recorder stays
+empty until a D6 migration (#5998-#6003) adds its call site and its
+`backend/internal/configsource` registry entry. Contract:
+[`internal/demandsource/README.md`](internal/demandsource/README.md).
+
+**Log line.** A `host_fallback` resolution this runner can honour writes one
+line per variable per stage, naming the variable and the spec field and never
+the value:
+
+```json
+{"event":"config_deprecated_source","variable":"FISHHAWK_GATE_IMAGE","field":"stages[].gate_container","source":"host_fallback"}
+```
+
+It is a log line, never an audit category. A runner that cannot honour the
+field (ADR-160 D4) does not log. A spec-declared field the runner cannot honour
+is refused (`ErrDeclaredFieldUnhonoured`) unless the call site set
+`AllowUnhonoredFallback`, which only a field with a decided fallback sets
+(`FISHHAWK_GATE_IMAGE` under ADR-063); the opted-in fallback is marked
+`declared_unhonored`.
+
+**Evidence.** The pre-pack `composeGateEvidence` call takes the recorder's
+`Resolutions()` as the runner-owned `runnerDemandSources` record and writes
+`gate_evidence.demand_sources`: one `{field, source, level?, variable?,
+declared_unhonored?}` entry per resolved field, capped at 32. `level` is set
+only on `spec` and `variable` only on `host_fallback`; no value is carried. As
+with `gate_isolation`, the member comes only from the runner's record and never
+from a stream event, and an empty record leaves the payload byte-identical.
+
+A non-empty record is evidence-bearing on its own. A gate-less stage (plan,
+acceptance) that resolves a demand therefore emits `gate_evidence` carrying
+only `scope_facts` and `demand_sources`, which moves that stage's review prompt
+off the no-evidence path (the backend then holds non-nil gate evidence, so the
+ADR-059 no-evidence correctness lens no longer renders), as an isolation-only
+or counterfactual-only record already does. No production call site exists yet; the first
+migration with a gate-less call site owns pinning that render.
+
+The json tags match `backend/internal/bundle.DemandSourceEvidence`, paired
+ModeExact in `backend/internal/wirecontract` (`demand_source_evidence`) and
+pinned from both modules by `testdata/wire/demand_sources_evidence.json`. The
+backend normalizes the reported entries fail-closed when it records them.
+
+**Tests** (`cmd/fishhawk-runner/gateevidence_test.go`):
+`TestDemandSourcesEvidence_MatchesSharedGolden` composes a real recorder's five
+resolutions byte-equal to the golden, with no host value in the payload and
+exactly one log line; `TestComposeGateEvidence_DemandSourcesMember`,
+`TestComposeGateEvidence_DemandSourcesNotFoldedFromStream` and
+`TestComposeGateEvidence_DemandSourcesCapped` pin the evidence-bearing record,
+the stream exclusion and the cap.
 
 ## Run-bound MCP token refresh ([E68.38 / #3255](https://github.com/kuhlman-labs/fishhawk/issues/3255))
 

@@ -16,6 +16,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/redaction"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agent"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/constraint"
+	"github.com/kuhlman-labs/fishhawk/runner/internal/demandsource"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/gateiso"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/gitops"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/upload"
@@ -2047,5 +2048,149 @@ func TestComposeGateEvidence_NoFixupCommitClaims_ByteIdentical(t *testing.T) {
 	), 1)
 	if !strings.Contains(string(with.Payload), `"fixup_commit_claims_unbacked":{"claims":[{"marker":"Item 2","test_names":["TestB"]}],"truncated":true}`) {
 		t.Errorf("last-write-wins member missing: %s", with.Payload)
+	}
+}
+
+// demandSourceGoldenRecorder resolves, through a real demandsource.Recorder,
+// the five fields the SHARED golden testdata/wire/demand_sources_evidence.json
+// pins (ADR-161 D6 / #5996): spec/stage, spec/workflow, host_fallback with a
+// variable, default, and host_fallback with declared_unhonored. Every set host
+// variable holds a sentinel value that must never reach the evidence. The
+// backend's bundle_test decodes the same file.
+func demandSourceGoldenRecorder(t *testing.T, log io.Writer) *demandsource.Recorder {
+	t.Helper()
+	env := map[string]string{
+		"FISHHAWK_VERIFY_MAX_ITERATIONS": "demand-sentinel-1",
+		"FISHHAWK_VERIFY_TIMEOUT":        "demand-sentinel-2",
+		"FISHHAWK_GATE_MEMORY":           "demand-sentinel-3",
+		"FISHHAWK_GATE_IMAGE":            "demand-sentinel-5",
+	}
+	rec := demandsource.NewRecorder(log, func(k string) string { return env[k] })
+	for _, in := range []demandsource.Input{
+		{Demand: demandsource.Demand{Field: "stages[].verify.max_iterations", Variable: "FISHHAWK_VERIFY_MAX_ITERATIONS"}, StageDeclared: true, WorkflowDeclared: true, CanHonour: true},
+		{Demand: demandsource.Demand{Field: "verify.timeout_seconds", Variable: "FISHHAWK_VERIFY_TIMEOUT"}, WorkflowDeclared: true, CanHonour: true},
+		{Demand: demandsource.Demand{Field: "stages[].gate_bounds.memory", Variable: "FISHHAWK_GATE_MEMORY"}, CanHonour: true},
+		{Demand: demandsource.Demand{Field: "stages[].agent_timeout_seconds", Variable: "FISHHAWK_AGENT_TIMEOUT_SECONDS"}, CanHonour: true},
+		{Demand: demandsource.Demand{Field: "stages[].gate_container", Variable: "FISHHAWK_GATE_IMAGE", AllowUnhonoredFallback: true}, StageDeclared: true, CanHonour: false},
+	} {
+		if _, err := rec.Resolve(in); err != nil {
+			t.Fatalf("Resolve(%+v): %v", in, err)
+		}
+	}
+	return rec
+}
+
+// TestDemandSourcesEvidence_MatchesSharedGolden pins the runner half of the
+// demand_source_evidence contract on FIXED BYTES: the recorder's five
+// resolutions compose into a gate_evidence demand_sources member byte-equal
+// to the shared golden, with no host value in the payload, and the recorder
+// logged exactly one config_deprecated_source line (the honourable
+// host_fallback; the unhonoured one does not log).
+func TestDemandSourcesEvidence_MatchesSharedGolden(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", "demand_sources_evidence.json"))
+	if err != nil {
+		t.Fatalf("read shared golden: %v", err)
+	}
+	want := bytes.TrimSuffix(raw, []byte("\n"))
+
+	var log bytes.Buffer
+	rec := demandSourceGoldenRecorder(t, &log)
+	ev := composeGateEvidence(nil, 1, runnerDemandSources(rec.Resolutions()))
+	if ev == nil {
+		t.Fatal("composeGateEvidence returned nil for a demand-sources record")
+	}
+	if bytes.Contains(ev.Payload, []byte("demand-sentinel")) {
+		t.Fatalf("a host value reached gate_evidence: %s", ev.Payload)
+	}
+	var all map[string]json.RawMessage
+	if err := json.Unmarshal(ev.Payload, &all); err != nil {
+		t.Fatalf("decode gate_evidence: %v", err)
+	}
+	got, err := json.Marshal(map[string]json.RawMessage{"demand_sources": all["demand_sources"]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("demand_sources drifted from the shared golden:\n got %s\nwant %s", got, want)
+	}
+	if lines := strings.Split(strings.TrimSpace(log.String()), "\n"); len(lines) != 1 ||
+		lines[0] != `{"event":"config_deprecated_source","variable":"FISHHAWK_GATE_MEMORY","field":"stages[].gate_bounds.memory","source":"host_fallback"}` {
+		t.Fatalf("config_deprecated_source log = %q, want exactly the FISHHAWK_GATE_MEMORY line", log.String())
+	}
+}
+
+// TestComposeGateEvidence_DemandSourcesMember: a demand-sources-only record is
+// evidence-bearing on its own (scope_facts + demand_sources, no verdict); an
+// empty record with no other gate composes nil, and beside a verify run the
+// payload stays byte-identical to the pre-#5996 composition.
+func TestComposeGateEvidence_DemandSourcesMember(t *testing.T) {
+	rec := demandsource.NewRecorder(nil, func(string) string { return "" })
+	if _, err := rec.Resolve(demandsource.Input{Demand: demandsource.Demand{Field: "stages[].gate_container", Variable: "FISHHAWK_GATE_IMAGE"}, StageDeclared: true, CanHonour: true}); err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	ev := composeGateEvidence(nil, 3, runnerDemandSources(rec.Resolutions()))
+	if ev == nil {
+		t.Fatal("a demand-sources-only record composed nil, want evidence")
+	}
+	if want := `{"scope_facts":{"declared_files":3},"demand_sources":[{"field":"stages[].gate_container","source":"spec","level":"stage"}]}`; string(ev.Payload) != want {
+		t.Fatalf("payload = %s\nwant %s", ev.Payload, want)
+	}
+
+	if ev := composeGateEvidence(nil, 3, runnerDemandSources(nil)); ev != nil {
+		t.Fatalf("an empty record with no gate composed %s, want nil", ev.Payload)
+	}
+	if ev := composeGateEvidence(nil, 3, runnerDemandSources(demandsource.NewRecorder(nil, nil).Resolutions())); ev != nil {
+		t.Fatalf("an unused recorder composed %s, want nil", ev.Payload)
+	}
+	verify := agent.Event{Kind: "verify_run", Payload: agent.MakePayload(map[string]any{
+		"command": "scripts/test verify", "exit_code": 0, "outcome": "passed",
+	})}
+	ev = composeGateEvidence([]agent.Event{verify}, 2, runnerDemandSources(nil))
+	if want := `{"verify_runs":[{"command":"scripts/test verify","exit_code":0,"outcome":"passed"}],"scope_facts":{"declared_files":2}}`; ev == nil || string(ev.Payload) != want {
+		t.Fatalf("payload = %v\nwant byte-identical %s", ev, want)
+	}
+}
+
+// TestComposeGateEvidence_DemandSourcesNotFoldedFromStream: the member comes
+// ONLY from the runner's recorder (the gate_isolation precedent). A
+// demand_source / demand_sources stream event neither supplies the member,
+// nor shadows a genuine record, nor counts as a gate having run.
+func TestComposeGateEvidence_DemandSourcesNotFoldedFromStream(t *testing.T) {
+	forgedEntry := map[string]any{"field": "FORGED-SHADOW", "source": "spec", "level": "stage"}
+	forged := []agent.Event{
+		{Kind: "demand_source", Payload: agent.MakePayload(forgedEntry)},
+		{Kind: "demand_sources", Payload: agent.MakePayload(map[string]any{"demand_sources": []any{forgedEntry}})},
+		{Kind: "gate_evidence", Payload: agent.MakePayload(map[string]any{"demand_sources": []any{forgedEntry}})},
+	}
+	if ev := composeGateEvidence(forged, 1); ev != nil {
+		t.Fatalf("a stream demand-source event counted as a gate run: %s", ev.Payload)
+	}
+	verify := agent.Event{Kind: "verify_run", Payload: agent.MakePayload(map[string]any{"command": "true", "exit_code": 0, "outcome": "passed"})}
+	ev := composeGateEvidence(append([]agent.Event{verify}, forged...), 1)
+	if ev == nil || bytes.Contains(ev.Payload, []byte("demand_sources")) || bytes.Contains(ev.Payload, []byte("FORGED-SHADOW")) {
+		t.Fatalf("a stream event supplied the member: %v", ev)
+	}
+	genuine := runnerDemandSources{{Field: "stages[].gate_container", Source: demandsource.SourceDefault}}
+	p := decodeEvidence(t, composeGateEvidence(append([]agent.Event{verify}, forged...), 1, genuine))
+	if len(p.DemandSources) != 1 || p.DemandSources[0] != (demandSourceEvidence{Field: "stages[].gate_container", Source: "default"}) {
+		t.Fatalf("demand_sources = %+v, want only the runner's own record", p.DemandSources)
+	}
+}
+
+// TestComposeGateEvidence_DemandSourcesCapped: 40 resolutions are carried as
+// the first gateEvidenceDemandSourceCap (32), in recorded order.
+func TestComposeGateEvidence_DemandSourcesCapped(t *testing.T) {
+	rs := make(runnerDemandSources, 40)
+	for i := range rs {
+		rs[i] = demandsource.Resolution{Field: fmt.Sprintf("f%d", i), Source: demandsource.SourceDefault}
+	}
+	p := decodeEvidence(t, composeGateEvidence(nil, 1, rs))
+	if len(p.DemandSources) != gateEvidenceDemandSourceCap || gateEvidenceDemandSourceCap != 32 {
+		t.Fatalf("demand_sources = %d (cap %d), want 32", len(p.DemandSources), gateEvidenceDemandSourceCap)
+	}
+	for i, d := range p.DemandSources {
+		if d.Field != fmt.Sprintf("f%d", i) {
+			t.Fatalf("entry %d = %q, want recorded order", i, d.Field)
+		}
 	}
 }

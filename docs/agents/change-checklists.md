@@ -87,6 +87,11 @@ scope amendment on it).
    the mid-stage scope-amendment recipe — file the amendment; an in-scope workaround is the #1170
    silent wrong-fix class.
 
+## Configuration value checklist
+
+A new `FISHHAWK_*` or `FISHHAWKD_*` variable, flag or spec field states its
+ADR-161 D1 owner in its owning README or spec section, and the same change
+updates `docs/configuration-ownership.md`.
 
 ## Adding a Go module
 
@@ -115,7 +120,7 @@ Changing untrusted-intake framing in `backend/internal/prompt/` also requires th
 injection and envelope-quality corpora (#2291). Offline containment runs in
 verify; live behavioral resistance and quality arms are opt-in, gated by the
 live-eval flags and model key. The issue-body, verify-output, crew-message,
-review-convention and user-report framing each have harness-side byte-exact
+review-convention, user-report and captain-request framing each have harness-side byte-exact
 copies that must move together. Never add a production envelope off-switch to
 make the no-envelope arm. See [injection evidence](../compliance/prompt-injection-evidence.md)
 for measured/unmeasured status and [agenteval](../../backend/internal/agenteval/README.md)
