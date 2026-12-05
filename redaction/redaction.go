@@ -83,8 +83,9 @@ type Hit struct {
 // References: GitHub Token Formats (PAT, fine-grained, App
 // installation, OAuth gho_, user-to-server ghu_, refresh ghr_), GitLab
 // personal access tokens (glpat-), OpenAI API Keys, Anthropic API Keys
-// (sk-ant-…), AWS Access Key IDs (AKIA…), Authorization Bearer
-// headers, generic password/token/secret values inside JSON.
+// (sk-ant-…), Google/Gemini API Keys (AIza…), AWS Access Key IDs (AKIA…),
+// Authorization Bearer headers, generic password/token/secret values inside
+// JSON.
 var DefaultPatterns = []Pattern{
 	{
 		Name:  "github-pat-classic",
@@ -150,6 +151,12 @@ var DefaultPatterns = []Pattern{
 	{
 		Name:  "anthropic-api-key",
 		Regex: regexp.MustCompile(`sk-ant-api03-[A-Za-z0-9_\-]{40,}`),
+	},
+	{
+		Name: "google-api-key",
+		// Google / Gemini API keys (ADR-162 D3): 39-char fixed format
+		// (`AIza` prefix + 35 base64url-alphabet characters).
+		Regex: regexp.MustCompile(`AIza[0-9A-Za-z\-_]{35}`),
 	},
 	{
 		Name:  "aws-access-key-id",

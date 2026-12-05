@@ -5,12 +5,13 @@ repository path a coding agent's CLI auto-discovers and loads as instructions.
 
 ## Contract
 
-- `ConfigDirs()` — `.agents`, `.claude`, `.codex`. A path is an instruction
-  path when ANY component equals one of these (so a file named `.claude` and
-  everything under a `.claude/` directory at any depth both match).
+- `ConfigDirs()` — `.agent`, `.agents`, `.claude`, `.codex`, `_agent`,
+  `_agents`. A path is an instruction path when ANY component equals one of
+  these (so a file named `.claude` and everything under a `.claude/` directory
+  at any depth both match).
 - `InstructionFiles()` — `AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`,
-  `CLAUDE.local.md`. A path is an instruction path when its FINAL component
-  equals one of these, at any depth.
+  `CLAUDE.local.md`, `GEMINI.md`. A path is an instruction path when its FINAL
+  component equals one of these, at any depth.
 - `IsInstructionPath(rel)` — the predicate over a cleaned, forward-slash,
   repo-relative path. Every comparison is case-insensitive: on a
   case-insensitive filesystem (macOS APFS by default) a CLI opening
@@ -20,9 +21,10 @@ repository path a coding agent's CLI auto-discovers and loads as instructions.
 
 The discovery rationale per entry (codex reads `AGENTS.md` and
 `AGENTS.override.md` per directory and `.agents/skills` up to the repo root;
-Claude Code reads `CLAUDE.md` and `CLAUDE.local.md` per directory; `.claude/`
-and `.codex/` are the CLIs' config dirs) is the doc comment on
-`IsInstructionPath`.
+Claude Code reads `CLAUDE.md` and `CLAUDE.local.md` per directory; Antigravity
+reads `GEMINI.md` per directory and `.agents/`, `.agent/`, `_agents/`, `_agent/`
+up to the repo root; `.claude/` and `.codex/` are those CLIs' config dirs) is
+the doc comment on `IsInstructionPath`.
 
 ## Consumers
 

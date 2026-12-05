@@ -45,6 +45,8 @@ func TestDefaultPatterns_PositiveCases(t *testing.T) {
 		{"openai-api-key", "sk-" + strings.Repeat("A", 48)},
 		{"openai-project-key", "sk-proj-" + strings.Repeat("A", 50)},
 		{"anthropic-api-key", "sk-ant-api03-" + strings.Repeat("A", 50)},
+		{"google-api-key", "AIza" + strings.Repeat("A", 35)},
+		{"google-api-key", "AIza" + "SyA1-2_" + strings.Repeat("b", 28)},
 		{"aws-access-key-id", "AKIAABCDEFGHIJKLMNOP"},
 		{"npm-publish-token", "npm_" + strings.Repeat("a", 36)},
 		{"authorization-bearer", "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig"},
@@ -108,6 +110,45 @@ func TestDefaultPatterns_CodexOpenAIKeySurfaces(t *testing.T) {
 	}
 }
 
+// TestDefaultPatterns_AntigravityGoogleAPIKeySurfaces asserts the google-api-key
+// pattern (ADR-162 D3) fires across Antigravity/Gemini trace and diff surfaces
+// (GEMINI_API_KEY env leaks, agy stream-json trace events, and added diff lines)
+// and preserves surrounding boundaries verbatim.
+func TestDefaultPatterns_AntigravityGoogleAPIKeySurfaces(t *testing.T) {
+	apiKey := "AIzaSy" + strings.Repeat("A", 20) + "-_" + strings.Repeat("9", 11)
+	cases := []struct {
+		name string
+		line string
+	}{
+		{
+			name: "env_surface",
+			line: `GEMINI_API_KEY=` + apiKey + ` agy --print ""`,
+		},
+		{
+			name: "agy_stream_json_event",
+			line: `{"event":"step_update","step_type":"agent_response","text_delta":"key=` + apiKey + `"}`,
+		},
+		{
+			name: "diff_added_line",
+			line: `+const geminiKey = "` + apiKey + `"`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, hits := redaction.RedactDefault([]byte(tc.line))
+			if findHit(hits, "google-api-key") != 1 {
+				t.Errorf("expected 1 google-api-key hit; hits = %+v", hits)
+			}
+			if bytes.Contains(out, []byte(apiKey)) {
+				t.Errorf("redacted output still contains the Google API key: %s", out)
+			}
+			if !bytes.Contains(out, []byte("[REDACTED:google-api-key]")) {
+				t.Errorf("redacted output missing [REDACTED:google-api-key] marker: %s", out)
+			}
+		})
+	}
+}
+
 // TestDefaultPatterns_NegativeCases checks for false positives on
 // strings that look secret-shaped but shouldn't match. If we
 // accidentally redact ordinary text, that's a regression.
@@ -127,6 +168,9 @@ func TestDefaultPatterns_NegativeCases(t *testing.T) {
 		"ghu_short",                             // below the github-user-to-server-token floor
 		"glpat-" + strings.Repeat("a", 19),      // one char below the gitlab-pat floor
 		"glpat_" + strings.Repeat("a", 20),      // underscore, not the gitlab-pat hyphen
+		"AIza" + strings.Repeat("a", 34),        // one char below the 39-char google-api-key length
+		"aiza" + strings.Repeat("a", 35),        // lowercase prefix does not match google-api-key
+		"AIzaShortIdentifier",                   // ordinary identifier with AIza prefix
 	}
 	for _, sample := range cases {
 		t.Run(sample[:min(30, len(sample))], func(t *testing.T) {

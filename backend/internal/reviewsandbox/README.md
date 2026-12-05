@@ -122,17 +122,18 @@ local-only `rev-parse` silently degraded every such review to diff-only.
   the sandbox skip and the implement gate cannot disagree;
   `TestExtractTar_SkipsSharedFixtureProbes` drives every probe of the shared
   fixture `testdata/policy/agent-instruction-classes.json` through the
-  extractor. Enumerated against both CLIs' documented discovery: `AGENTS.md` and
-  `AGENTS.override.md` (codex — the `.override.` variant is codex's local-only
-  override, checked BEFORE `AGENTS.md` at each directory level, so it loads as an
-  instruction exactly like `AGENTS.md`; its omission was the reopened C1 bypass
-  in the #2486 fix-up), `CLAUDE.md` and `CLAUDE.local.md` (claude-code), at ANY
-  depth, plus everything under a `.claude/` or `.codex/` directory (the CLIs'
-  config/state dirs: settings, commands, agents, skills, `config.toml`) or an
-  `.agents/` directory (the cross-tool Agent Skills path codex scans for
-  `.agents/skills/*/SKILL.md` at every level up to the repo root; skipped
-  wholesale, not just `skills/`, so a later discovery path there is closed by
-  default). Every match is case-insensitive: the tree lands on the host
+  extractor. Enumerated against supported CLIs' documented discovery: `AGENTS.md`
+  and `AGENTS.override.md` (codex — the `.override.` variant is codex's
+  local-only override, checked BEFORE `AGENTS.md` at each directory level, so it
+  loads as an instruction exactly like `AGENTS.md`; its omission was the
+  reopened C1 bypass in the #2486 fix-up), `CLAUDE.md` and `CLAUDE.local.md`
+  (claude-code), and `GEMINI.md` (Antigravity / `agy`; ADR-162 D5), at ANY
+  depth, plus everything under a `.claude/` or `.codex/` directory (those CLIs'
+  config/state dirs: settings, commands, agents, skills, `config.toml`), an
+  `.agents/` directory (the cross-tool Agent Skills path scanned by codex and
+  Antigravity), or Antigravity's workspace customization directory aliases
+  (`.agent/`, `_agents/`, `_agent/`), all skipped wholesale so a later discovery
+  path under any of them is closed by default. Every match is case-insensitive: the tree lands on the host
   filesystem, and on a case-insensitive one (macOS APFS) a CLI opening
   `.agents/skills` or `AGENTS.md` resolves to a tracked `.Agents/` or
   `agents.md`. This
