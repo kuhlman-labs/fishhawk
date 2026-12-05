@@ -761,6 +761,9 @@ workflows:
             # classes. Pinned by runner/internal/constraint's
             # TestRepoSpecForbidsAgentInstructionPaths.
             - "**/.[aA][gG][eE][nN][tT][sS]/**"
+            - "**/.[aA][gG][eE][nN][tT]/**"
+            - "**/_[aA][gG][eE][nN][tT][sS]/**"
+            - "**/_[aA][gG][eE][nN][tT]/**"
             - "**/.[cC][lL][aA][uU][dD][eE]/**"
             - "**/.[cC][oO][dD][eE][xX]/**"
             # The instruction files every CLI auto-loads, except the ROOT
@@ -768,12 +771,13 @@ workflows:
             # change that adds a trap or workflow, and this workflow has human
             # plan approval and review. Nothing requires an agent to write a
             # nested AGENTS.md (`*/**/` needs at least one directory), the
-            # codex AGENTS.override.md (read BEFORE AGENTS.md), or either
-            # CLAUDE file.
+            # codex AGENTS.override.md (read BEFORE AGENTS.md), either
+            # CLAUDE file, or GEMINI.md.
             - "*/**/[aA][gG][eE][nN][tT][sS].[mM][dD]"
             - "**/[aA][gG][eE][nN][tT][sS].[oO][vV][eE][rR][rR][iI][dD][eE].[mM][dD]"
             - "**/[cC][lL][aA][uU][dD][eE].[mM][dD]"
             - "**/[cC][lL][aA][uU][dD][eE].[lL][oO][cC][aA][lL].[mM][dD]"
+            - "**/[gG][eE][mM][iI][nN][iI].[mM][dD]"
             # Root-level letter-case VARIANTS of AGENTS.md (`agents.md`,
             # `Agents.MD`, ...): each pattern forces ONE letter to differ from
             # the exact `AGENTS.md` (a lowercase name letter, or an uppercase
@@ -1023,6 +1027,9 @@ workflows:
             - ".fishhawk/**"
             # Agent-config directories at ANY depth and in ANY letter case.
             - "**/.[aA][gG][eE][nN][tT][sS]/**"
+            - "**/.[aA][gG][eE][nN][tT]/**"
+            - "**/_[aA][gG][eE][nN][tT][sS]/**"
+            - "**/_[aA][gG][eE][nN][tT]/**"
             - "**/.[cC][lL][aA][uU][dD][eE]/**"
             - "**/.[cC][oO][dD][eE][xX]/**"
             # The instruction files every CLI auto-loads, at any depth and in
@@ -1031,6 +1038,7 @@ workflows:
             - "**/[aA][gG][eE][nN][tT][sS].[oO][vV][eE][rR][rR][iI][dD][eE].[mM][dD]"
             - "**/[cC][lL][aA][uU][dD][eE].[mM][dD]"
             - "**/[cC][lL][aA][uU][dD][eE].[lL][oO][cC][aA][lL].[mM][dD]"
+            - "**/[gG][eE][mM][iI][nN][iI].[mM][dD]"
             # The operator-only skill guard and its harness.
             - "scripts/is-run-agent"
             - "scripts/test-is-run-agent"
@@ -1173,12 +1181,16 @@ workflows:
             # classes. Pinned by runner/internal/constraint's
             # TestRepoSpecForbidsAgentInstructionPaths.
             - "**/.[aA][gG][eE][nN][tT][sS]/**"
+            - "**/.[aA][gG][eE][nN][tT]/**"
+            - "**/_[aA][gG][eE][nN][tT][sS]/**"
+            - "**/_[aA][gG][eE][nN][tT]/**"
             - "**/.[cC][lL][aA][uU][dD][eE]/**"
             - "**/.[cC][oO][dD][eE][xX]/**"
             - "**/[aA][gG][eE][nN][tT][sS].[mM][dD]"
             - "**/[aA][gG][eE][nN][tT][sS].[oO][vV][eE][rR][rR][iI][dD][eE].[mM][dD]"
             - "**/[cC][lL][aA][uU][dD][eE].[mM][dD]"
             - "**/[cC][lL][aA][uU][dD][eE].[lL][oO][cC][aA][lL].[mM][dD]"
+            - "**/[gG][eE][mM][iI][nN][iI].[mM][dD]"
             # The operator-only skill guard and its harness. allowed_paths above
             # already excludes scripts/, but forbidding them here pins that
             # independently of how the allow-list may later widen.

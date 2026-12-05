@@ -202,8 +202,12 @@ func TestIsInstructionPath_Shapes(t *testing.T) {
 	}{
 		{".claude", true},
 		{"a/b/.codex", true},
+		{".agent", true},
+		{"a/b/_agents", true},
+		{"a/b/_agent", true},
 		{"AGENTS.md/notes.txt", false},
 		{"CLAUDE.md/x", false},
+		{"GEMINI.md/x", false},
 		{"", false},
 		{"docs", false},
 	} {
