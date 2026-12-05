@@ -1550,11 +1550,11 @@ actions:
     defaults:                       # applied under explicit_defaults; each stage optional
       plan: claude-opus-4-8
       implement: claude-sonnet-4-6
-      review: gpt-5.5
+      review: gpt-6.2-astra
     allowed:                        # composes with — never widens — the deployment allow-list
       - claude-opus-4-8
       - claude-sonnet-4-6
-      - gpt-5.5
+      - gpt-6.2-astra
 ```
 
 - **`strategy`** — `follow_plan_recommendation` (the operator agent follows the plan artifact's per-stage model recommendation) or `explicit_defaults` (it applies the `defaults` map, falling back to the deployment default for any unset stage).
