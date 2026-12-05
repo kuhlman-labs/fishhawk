@@ -572,7 +572,8 @@
       "supersedes": [],
       "superseded_by": [],
       "amended_by": [
-        "ADR-103"
+        "ADR-103",
+        "ADR-162"
       ],
       "applies_to": []
     },
@@ -2114,6 +2115,18 @@
       "amends": [
         "ADR-063",
         "ADR-154"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-162",
+      "title": "Antigravity (agy) harness: identity, credentials, confinement and instruction paths",
+      "path": "docs/adr/162-antigravity-harness.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-050"
       ],
       "applies_to": []
     }
