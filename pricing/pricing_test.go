@@ -70,7 +70,7 @@ func TestCost_KnownTiers(t *testing.T) {
 			model:  "gpt-5.6-sol",
 			input:  1_000_000,
 			output: 1_000_000,
-			want:   4 + 20, // $4 input + $20 output per 1M
+			want:   5 + 30, // $5 input + $30 output per 1M
 		},
 		{
 			name:   "gpt-5.6-terra mid tier",
@@ -198,26 +198,9 @@ func TestCost_KnownTiers(t *testing.T) {
 
 // TestCost_PricesLiveModelIDs is the drift guard: every model id the
 // product actually dispatches today must price (ok==true), so a live
-// model the table never covers fails CI here instead of silently
-// recording $0. Two sources feed this list: the default allow-list in
-// backend/cmd/fishhawkd/serve.go and backend/internal/server/modelpolicy.go
-// (claudecode=claude-opus-4-8,claude-sonnet-4-6; codex=gpt-5.5), AND the
-// models pinned in .fishhawk/workflows.yaml, which overrides the defaults
-// with claude-opus-5-5 (plan and implement executors), claude-fable-5-2
-// (every claudecode reviewer, since #5145) and gpt-6-astra (every codex
-// reviewer, since #3234). claude-opus-5, claude-fable-5 and
-// claude-fable-5-1 are the previous pins and
-// claude-sonnet-5-5 is the current Sonnet, so a swap to any of them
-// prices.
-// gpt-5.6-terra is retained as future-swap insurance — it was the codex
-// reviewer before #3234 and stays priced so a swap back can't silently
-// record $0. claude-sonnet-5 is included so a future family-prefix change
-// can't silently drop it (it prices via the claude-sonnet prefix). The
-// pricing module is standalone (no dependency on backend/server or the
-// spec), so this literal list is the manual mirror, and this comment is
-// the guard against it going stale when a maintainer changes a dispatched
-// model. TestLiveModelIDs_CoverWorkflowPinnedModels below closes the
-// workflow half of that gap mechanically.
+// model the table never covers fails CI here. This list also exercises
+// previous selections. TestLiveModelIDs_CoverWorkflowPinnedModels checks
+// the actual workflow pins independently.
 func TestCost_PricesLiveModelIDs(t *testing.T) {
 	live := []string{
 		"claude-opus-4-8",
@@ -235,6 +218,9 @@ func TestCost_PricesLiveModelIDs(t *testing.T) {
 		"gpt-5.6-terra",
 		"gpt-6-astra",
 		"gpt-6.1-sol",
+		"gpt-6.2-astra",
+		"gpt-6.2-sol",
+		"gpt-6.1-terra",
 	}
 	for _, model := range live {
 		if _, ok := Cost(model, 1, 1); !ok {
@@ -299,7 +285,7 @@ func TestCacheRates_Multipliers(t *testing.T) {
 		// gpt-5.5: read = $0.50/1M (0.1x input), write = input rate ($5/1M).
 		{family: "gpt-5.5", wantReadMultiplier: 0.1, wantReadPerToken: 0.5 / 1_000_000, wantWritePerToken: 5.0 / 1_000_000},
 		// gpt-5.6 tiers: read = 0.1x input, write = 1.25x input (the 5.6 premium).
-		{family: "gpt-5.6-sol", wantReadMultiplier: 0.1, wantReadPerToken: 0.4 / 1_000_000, wantWritePerToken: 5.0 / 1_000_000},
+		{family: "gpt-5.6-sol", wantReadMultiplier: 0.1, wantReadPerToken: 0.5 / 1_000_000, wantWritePerToken: 6.25 / 1_000_000},
 		{family: "gpt-5.6-terra", wantReadMultiplier: 0.1, wantReadPerToken: 0.2 / 1_000_000, wantWritePerToken: 2.5 / 1_000_000},
 		{family: "gpt-5.6-luna", wantReadMultiplier: 0.1, wantReadPerToken: 0.02 / 1_000_000, wantWritePerToken: 0.25 / 1_000_000},
 		// gpt-6 tiers: read = 0.1x input except gpt-6.1-sol (0.05x); write = 1.25x.

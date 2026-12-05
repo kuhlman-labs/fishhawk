@@ -2,17 +2,18 @@
 
 Model-pricing tables and the community-dataset drift alarm.
 
+The Codex estimates use OpenAI standard short-context prices and the
+30-minute retention rate for cache writes. Fishhawk pins GPT-6.2 Astra
+for Codex reviews. GPT-6.2 Sol and GPT-6.1 Terra are also priced for
+workflows that select them. [OpenAI API pricing](https://developers.openai.com/api/docs/pricing)
+
 ## Long-context surcharge (documented, not implemented)
 
 GPT-6 Astra bills any request whose input exceeds **272K tokens** at 2x
 the input/cache rates and 1.5x the output rate, applied to the full
 request. This registry prices **every** request at the base rate, so a
 hypothetical over-threshold request would be under-priced by those
-multipliers. Observed evidence (not a universal claim): the only Astra
-call sites in the shipped workflow are the two reviewer stages; the
-observed plan-review request on run 12aaac69 was 26,853 input tokens;
-implement reviews carry a diff and are larger, but have not been
-measured. Implementing the surcharge correctly needs a
+multipliers. Implementing the surcharge correctly needs a
 per-provider-request usage split that the codex/claudecode/anthropic
 adapters do not yet report — an invocation-wide aggregate spanning
 several turns cannot decide the per-request threshold.

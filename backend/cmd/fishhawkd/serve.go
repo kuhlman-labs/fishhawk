@@ -2417,7 +2417,7 @@ func runServe(args []string, logSink io.Writer) int {
 		envOr("FISHHAWKD_IMPLEMENT_ALLOWED_MODELS", ""),
 		"per-adapter allowed-model policy the approval gate validates the RESOLVED implement model "+
 			"against (#1013). Format: `adapter=model1,model2;adapter2=model3`, e.g. "+
-			"`claudecode=claude-opus-4-8,claude-sonnet-4-6;codex=gpt-5.5`. Empty (the default) or an "+
+			"`claudecode=claude-opus-4-8,claude-sonnet-4-6;codex=gpt-6.2-astra`. Empty (the default) or an "+
 			"adapter with no configured set fails OPEN — any model accepted, byte-identical to today")
 	planAllowedModels := fs.String("plan-allowed-models",
 		envOr("FISHHAWKD_PLAN_ALLOWED_MODELS", ""),

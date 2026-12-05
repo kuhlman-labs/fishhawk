@@ -288,7 +288,7 @@ func (a AllowedModels) IsAllowed(adapter, model string) bool {
 // ParseAllowedModels parses the per-adapter allowed-model deployment config.
 // The format is a semicolon-separated list of `adapter=model1,model2` groups:
 //
-//	claudecode=claude-opus-4-8,claude-sonnet-4-6;codex=gpt-5.5
+//	claudecode=claude-opus-4-8,claude-sonnet-4-6;codex=gpt-6.2-astra
 //
 // Whitespace around adapters and models is trimmed; empty groups and empty
 // model entries are skipped. An empty/blank input yields an empty policy, which

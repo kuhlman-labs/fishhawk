@@ -144,7 +144,7 @@ workflows:
           #   - provider: claudecode
           #     model: claude-opus-4-8
           #   - provider: codex
-          #     model: gpt-5.5
+          #     model: gpt-6.2-astra
           #     # A codex reviewer may likewise pin the reviewer CLI
           #     # versions it was validated against: an out-of-range CLI
           #     # fails the review dispatch; an unprobeable version
@@ -222,7 +222,7 @@ workflows:
           #   - provider: claudecode
           #     model: claude-opus-4-8
           #   - provider: codex
-          #     model: gpt-5.5
+          #     model: gpt-6.2-astra
           human: 1
         inputs:
           - artifact: plan

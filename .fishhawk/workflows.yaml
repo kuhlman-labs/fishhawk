@@ -582,7 +582,7 @@ workflows:
               model: claude-fable-5-2
               reasoning_effort: high
             - provider: codex
-              model: gpt-6-astra
+              model: gpt-6.2-astra
               reasoning_effort: high
           human: 1
           # Hand the security convention to this stage's reviewers when the
@@ -708,7 +708,7 @@ workflows:
               model: claude-fable-5-2
               reasoning_effort: high
             - provider: codex
-              model: gpt-6-astra
+              model: gpt-6.2-astra
               reasoning_effort: high
           human: 1
           # The security convention, on a diff touching a sensitive path.
@@ -1124,7 +1124,7 @@ workflows:
               model: claude-fable-5-2
               reasoning_effort: high
             - provider: codex
-              model: gpt-6-astra
+              model: gpt-6.2-astra
               reasoning_effort: high
         produces:
           - artifact: pull_request
