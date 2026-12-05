@@ -178,6 +178,111 @@ func TestCost_KnownTiers(t *testing.T) {
 			want:   2 + 10,
 		},
 		{
+			name:   "agy opus 5.5 effort-suffixed inherits opus 5.5 price",
+			model:  "claude-opus-5-5-high",
+			input:  1_000_000,
+			output: 1_000_000,
+			want:   4 + 20,
+		},
+		{
+			name:   "agy sonnet 5.5 effort-suffixed inherits sonnet 5 price",
+			model:  "claude-sonnet-5-5-medium",
+			input:  1_000_000,
+			output: 1_000_000,
+			want:   2 + 10,
+		},
+		{
+			name:   "gemini 4 neon exact family id",
+			model:  "gemini-4-neon",
+			input:  1_000_000,
+			output: 1_000_000,
+			want:   3 + 15,
+		},
+		{
+			name:   "gemini 4 neon effort-suffixed",
+			model:  "gemini-4-neon-high",
+			input:  2_000_000,
+			output: 1_000_000,
+			want:   2*3 + 1*15,
+		},
+		{
+			name:   "gemini 4 carbon effort-suffixed",
+			model:  "gemini-4-carbon-low",
+			input:  1_000_000,
+			output: 1_000_000,
+			want:   4 + 20,
+		},
+		{
+			name:   "gemini 4 argon exact family id",
+			model:  "gemini-4-argon",
+			input:  1_000_000,
+			output: 1_000_000,
+			want:   4 + 20,
+		},
+		{
+			name:   "gemini 4 hydrogen effort-suffixed",
+			model:  "gemini-4-hydrogen-xhigh",
+			input:  1_000_000,
+			output: 1_000_000,
+			want:   1.5 + 7.5,
+		},
+		{
+			name:   "gemini pro orchestrator carbon alias",
+			model:  "gemini-pro-orchestrator",
+			input:  1_000_000,
+			output: 1_000_000,
+			want:   4 + 20,
+		},
+		{
+			name:   "gemini pro orchestrator argon alias inherits orchestrator price",
+			model:  "gemini-pro-orchestrator-argon",
+			input:  1_000_000,
+			output: 1_000_000,
+			want:   4 + 20,
+		},
+		{
+			name:   "gemini pro orchestrator neon longest-prefix override",
+			model:  "gemini-pro-orchestrator-neon",
+			input:  1_000_000,
+			output: 1_000_000,
+			want:   3 + 15,
+		},
+		{
+			name:   "gemini 3.1 pro preview via GEMINI_API_KEY",
+			model:  "gemini-3.1-pro-preview",
+			input:  1_000_000,
+			output: 1_000_000,
+			want:   2 + 12,
+		},
+		{
+			name:   "gemini 3 pro via GEMINI_API_KEY",
+			model:  "gemini-3-pro",
+			input:  1_000_000,
+			output: 1_000_000,
+			want:   2 + 12,
+		},
+		{
+			name:   "gemini 3 flash preview via GEMINI_API_KEY",
+			model:  "gemini-3-flash-preview",
+			input:  1_000_000,
+			output: 1_000_000,
+			want:   0.5 + 3,
+		},
+		{
+			name:   "gemini 2.5 pro via GEMINI_API_KEY",
+			model:  "gemini-2.5-pro",
+			input:  1_000_000,
+			output: 1_000_000,
+			want:   1.25 + 10,
+		},
+		{
+			name:   "gemini 2.5 flash via GEMINI_API_KEY",
+			model:  "gemini-2.5-flash",
+			input:  1_000_000,
+			output: 1_000_000,
+			want:   0.3 + 2.5,
+		},
+		{
 			name:   "zero usage is zero cost",
 			model:  "claude-opus-4-8",
 			input:  0,
@@ -221,6 +326,26 @@ func TestCost_PricesLiveModelIDs(t *testing.T) {
 		"gpt-6.2-astra",
 		"gpt-6.2-sol",
 		"gpt-6.1-terra",
+		"gemini-4-neon-high",
+		"gemini-4-neon-xhigh",
+		"gemini-4-neon-medium",
+		"gemini-4-neon-low",
+		"gemini-4-carbon-high",
+		"gemini-4-carbon-medium",
+		"gemini-4-carbon-low",
+		"gemini-4-hydrogen-high",
+		"gemini-4-hydrogen-xhigh",
+		"gemini-4-hydrogen-medium",
+		"gemini-4-hydrogen-low",
+		"gemini-pro-orchestrator-neon",
+		"gemini-pro-orchestrator",
+		"gemini-pro-orchestrator-argon",
+		"claude-opus-5-5-low",
+		"claude-opus-5-5-medium",
+		"claude-opus-5-5-high",
+		"claude-sonnet-5-5-low",
+		"claude-sonnet-5-5-medium",
+		"claude-sonnet-5-5-high",
 	}
 	for _, model := range live {
 		if _, ok := Cost(model, 1, 1); !ok {
@@ -294,6 +419,19 @@ func TestCacheRates_Multipliers(t *testing.T) {
 		{family: "gpt-6-luna", wantReadMultiplier: 0.1, wantReadPerToken: 0.01 / 1_000_000, wantWritePerToken: 0.125 / 1_000_000},
 		// gpt-6-astra: read = $1/1M (0.1x its $10/1M input), write = $12.50/1M (1.25x).
 		{family: "gpt-6-astra", wantReadMultiplier: 0.1, wantReadPerToken: 1.0 / 1_000_000, wantWritePerToken: 12.5 / 1_000_000},
+		// Gemini 4 & orchestrator aliases: implicit caching at 0.05x input, no cache-write fee.
+		{family: "gemini-4-carbon", wantReadMultiplier: 0.05, wantReadPerToken: 0.2 / 1_000_000, wantWritePerToken: 0},
+		{family: "gemini-4-argon", wantReadMultiplier: 0.05, wantReadPerToken: 0.2 / 1_000_000, wantWritePerToken: 0},
+		{family: "gemini-4-neon", wantReadMultiplier: 0.05, wantReadPerToken: 0.15 / 1_000_000, wantWritePerToken: 0},
+		{family: "gemini-4-hydrogen", wantReadMultiplier: 0.05, wantReadPerToken: 0.075 / 1_000_000, wantWritePerToken: 0},
+		{family: "gemini-pro-orchestrator", wantReadMultiplier: 0.05, wantReadPerToken: 0.2 / 1_000_000, wantWritePerToken: 0},
+		{family: "gemini-pro-orchestrator-neon", wantReadMultiplier: 0.05, wantReadPerToken: 0.15 / 1_000_000, wantWritePerToken: 0},
+		// Gemini 2.5 / 3: cached read at 0.1x input, no separate cache-write fee.
+		{family: "gemini-3.1-pro", wantReadMultiplier: 0.1, wantReadPerToken: 0.2 / 1_000_000, wantWritePerToken: 0},
+		{family: "gemini-3-pro", wantReadMultiplier: 0.1, wantReadPerToken: 0.2 / 1_000_000, wantWritePerToken: 0},
+		{family: "gemini-3-flash", wantReadMultiplier: 0.1, wantReadPerToken: 0.05 / 1_000_000, wantWritePerToken: 0},
+		{family: "gemini-2.5-pro", wantReadMultiplier: 0.1, wantReadPerToken: 0.125 / 1_000_000, wantWritePerToken: 0},
+		{family: "gemini-2.5-flash", wantReadMultiplier: 0.1, wantReadPerToken: 0.03 / 1_000_000, wantWritePerToken: 0},
 	}
 	for _, tc := range tests {
 		t.Run(tc.family, func(t *testing.T) {
@@ -322,7 +460,7 @@ func TestCacheRates_Multipliers(t *testing.T) {
 // for every live model id, so a non-cache-aware caller routed through the new
 // entry point is unaffected.
 func TestCostWithCache_ReducesToCost(t *testing.T) {
-	for _, model := range []string{"claude-opus-4-8", "claude-opus-5-5", "claude-fable-5", "claude-fable-5-1", "claude-fable-5-2", "claude-sonnet-4-6", "claude-sonnet-5-5", "claude-haiku-4-5", "gpt-5.5", "gpt-5.6-terra", "gpt-6-astra"} {
+	for _, model := range []string{"claude-opus-4-8", "claude-opus-5-5", "claude-fable-5", "claude-fable-5-1", "claude-fable-5-2", "claude-sonnet-4-6", "claude-sonnet-5-5", "claude-haiku-4-5", "gpt-5.5", "gpt-5.6-terra", "gpt-6-astra", "gemini-4-neon-high", "gemini-4-carbon-low", "gemini-4-hydrogen-medium", "gemini-pro-orchestrator-neon", "gemini-2.5-pro"} {
 		t.Run(model, func(t *testing.T) {
 			wantUSD, wantOK := Cost(model, 1_234_567, 89_012)
 			gotUSD, gotOK := CostWithCache(model, 1_234_567, 0, 0, 89_012)
@@ -350,6 +488,15 @@ func TestCostWithCache_PricesAllFour(t *testing.T) {
 		t.Fatal("ok = false for known model gpt-6-astra")
 	}
 	approx(t, got, 10+1+12.5+50) // = 73.5
+
+	// gemini-4-neon-high: fresh input 3, cacheRead 0.15, cacheWrite 0, output 15 per 1M.
+	// Matches agy stream-json cumulative usage where input_tokens is fresh and
+	// cache_read_tokens is reported separately (ADR-162 D2).
+	got, ok = CostWithCache("gemini-4-neon-high", 1_000_000, 2_000_000, 0, 500_000)
+	if !ok {
+		t.Fatal("ok = false for known model gemini-4-neon-high")
+	}
+	approx(t, got, 3+2*0.15+0.5*15) // = 10.8
 }
 
 // TestCostWithCache_NegativeClamped pins the per-arg defensive clamp: each of
@@ -507,5 +654,13 @@ func TestLookup_LongestPrefixWins(t *testing.T) {
 	}
 	if r != familyRates["claude-sonnet"] {
 		t.Errorf("resolved rate = %+v, want sonnet rate", r)
+	}
+	// gemini-pro-orchestrator-neon must win over the shorter gemini-pro-orchestrator prefix.
+	r, ok = lookup("gemini-pro-orchestrator-neon")
+	if !ok {
+		t.Fatal("gemini-pro-orchestrator-neon not found")
+	}
+	if r != familyRates["gemini-pro-orchestrator-neon"] {
+		t.Errorf("resolved rate = %+v, want gemini-pro-orchestrator-neon rate", r)
 	}
 }

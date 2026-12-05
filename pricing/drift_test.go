@@ -34,6 +34,15 @@ const fixtureNoDrift = `{
   "gpt-6-sol":         {"input_cost_per_token": 2e-6, "output_cost_per_token": 10e-6, "cache_read_input_token_cost": 0.2e-6, "cache_creation_input_token_cost": 2.5e-6},
   "gpt-6.1-sol":       {"input_cost_per_token": 2e-6, "output_cost_per_token": 10e-6, "cache_read_input_token_cost": 0.1e-6, "cache_creation_input_token_cost": 2.5e-6},
   "gpt-6-luna":        {"input_cost_per_token": 0.1e-6, "output_cost_per_token": 0.5e-6, "cache_read_input_token_cost": 0.01e-6, "cache_creation_input_token_cost": 0.125e-6},
+  "gemini-4-carbon":   {"input_cost_per_token": 4e-6, "output_cost_per_token": 20e-6, "cache_read_input_token_cost": 0.2e-6},
+  "gemini-4-argon":    {"input_cost_per_token": 4e-6, "output_cost_per_token": 20e-6, "cache_read_input_token_cost": 0.2e-6},
+  "gemini-4-neon":     {"input_cost_per_token": 3e-6, "output_cost_per_token": 15e-6, "cache_read_input_token_cost": 0.15e-6},
+  "gemini-4-hydrogen": {"input_cost_per_token": 1.5e-6, "output_cost_per_token": 7.5e-6, "cache_read_input_token_cost": 0.075e-6},
+  "gemini-3.1-pro":    {"input_cost_per_token": 2e-6, "output_cost_per_token": 12e-6, "cache_read_input_token_cost": 0.2e-6},
+  "gemini-3-pro":      {"input_cost_per_token": 2e-6, "output_cost_per_token": 12e-6, "cache_read_input_token_cost": 0.2e-6},
+  "gemini-3-flash":    {"input_cost_per_token": 0.5e-6, "output_cost_per_token": 3e-6, "cache_read_input_token_cost": 0.05e-6},
+  "gemini-2.5-pro":    {"input_cost_per_token": 1.25e-6, "output_cost_per_token": 10e-6, "cache_read_input_token_cost": 0.125e-6},
+  "gemini-2.5-flash":  {"input_cost_per_token": 0.3e-6, "output_cost_per_token": 2.5e-6, "cache_read_input_token_cost": 0.03e-6},
   "some-unreferenced-model": {"input_cost_per_token": 9e-6, "output_cost_per_token": 9e-6}
 }`
 
