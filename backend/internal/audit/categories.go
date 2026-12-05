@@ -412,6 +412,16 @@ import "sort"
 // run-bound-readable under ADR-106 (no ADR-106 registry flag exists yet) and
 // withholdScopeOverlapFromRunBound needs no entry for it — INTERNAL, actor
 // system, not an issue-comment surface.
+// E115.5 / #5648 (ADR-150 D2) registered merge_queue_candidate_built, the
+// speculative train's record that a candidate commit C(k) was built for an
+// entry (merge(C(k-1), H(k)) created on its fishhawk-queue/** branch with the
+// exact parents checked, then marked built under the per-base lock). One row
+// per built candidate, on the BUILT entry's own run chain
+// (server/merge_queue_train_build.go). Its payload carries OWN-RUN fields
+// only — candidate_id, run_id, position, head_sha (the entry's own H(k)),
+// base_ref and train_revision — never C(k-1), C(k) or another run's id or
+// head (ADR-106), so it is run-bound-readable (no ADR-106 registry flag
+// exists yet) — INTERNAL, actor system, not an issue-comment surface.
 // E88.1 / #4525 added campaign_auto_start_refused, the campaign driver's
 // global-chain record that a running campaign cannot be auto-started (its
 // RunStarter returned a campaigndriver.StartRefusal, e.g. a local resolution
@@ -810,6 +820,7 @@ var KnownCategories = map[string]struct{}{
 	"merge_dispatch_settled":                  {}, // E87.5 / #4296 (ADR-093 D1, first-officer ruling R1): what became of a run's merge-dispatch claim after a failed forge dispatch (released, dispatch_failed) or on reconciliation (reconciled_merged), naming path, head and reason (server/merge_queue_merge.go) — INTERNAL, not an issue-comment surface
 	"merge_queue_advanced":                    {}, // E87.5 / #4296 (ADR-093 D3): a merge-intent queue entry's admission auto-advanced its branch, naming prior/new head, merge commit, clean and admission epoch (server/merge_candidate_queue.go) — INTERNAL, not an issue-comment surface
 	"merge_queue_authorized":                  {}, // E89.22 / #4619 (ADR-112 R4): the forge-approval fold's evidence row — qualifying approvals (review id, commit, actor, resolved permission), predicate snapshot, policy version, basis and path — appended in-lock BEFORE any merge verdict row or dispatch claim (server/forge_approval.go) — INTERNAL, not an issue-comment surface
+	"merge_queue_candidate_built":             {}, // E115.5 / #5648 (ADR-150 D2): a speculative-train candidate C(k) was built for an entry and marked built, naming only its own candidate_id, run_id, position, head_sha (its own H(k)), base_ref and train_revision, never C(k-1), C(k) or another run's id or head; on the built entry's own run chain (server/merge_queue_train_build.go) — run-bound-readable under ADR-106; INTERNAL, not an issue-comment surface
 	"merge_queue_candidate_invalidated":       {}, // E115.3 / #5646 (ADR-150 D4, D7): FORWARD registration — a live speculative-train candidate was invalidated by an order-changing store write, naming only its own candidate, entry, run, position, creation train revision, head and the D4 cause; appended on the invalidated run's chain inside the invalidating transaction (mergequeue InvalidationHook, writer #5648) — run-bound-readable under ADR-106; INTERNAL, not an issue-comment surface
 	"merge_queue_ejected":                     {}, // E87.6 / #4297 (ADR-093 D4): ONE row per ejected merge-queue entry, written only by the settling call, naming reason (verify_failed, advance_conflict, forge_merge_refused, pass_not_startable), next_step from the closed vocabulary, fixup_routed (verify_failed), forge_reason and sanitised forge_detail (server/merge_queue_eject.go) — INTERNAL, not an issue-comment surface
 	"merge_queue_intent_withdrawn":            {}, // E87.17 / #4685 (ADR-112 R3): the operator withdrew a YIELDED merge-queue entry's merge intent, settling it dropped intent_withdrawn, appended INSIDE the withdrawal transaction (server/merge_queue_withdraw.go); payload carries only this run's ids and no yield_detail, so it is run-bound-readable under ADR-106 — INTERNAL, not an issue-comment surface

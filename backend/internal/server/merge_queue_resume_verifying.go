@@ -341,8 +341,9 @@ func (s *Server) decideMergeQueueResumeVerifying(ctx context.Context, e mergeque
 // mergeQueueRedispatchEligible decides the database-side re-dispatch
 // preconditions for a not_executed newest verdict: the entry carries merge
 // intent; the verdict's reason starts with runner_failed:; the head carries
-// EXACTLY ONE such runner_failed not_executed verdict (the at-most-once
-// bound: the re-dispatched pass failing the same way makes two); the run has
+// EXACTLY ONE such DEPTH-1 runner_failed not_executed verdict (the
+// at-most-once bound: the re-dispatched pass failing the same way makes two;
+// a train candidate's row, ADR-150 D3, is never counted: #5648); the run has
 // no live stage or trigger (R7); the implement stage is succeeded or
 // awaiting_approval; and no operator merge window stands on the entry's base
 // (ADR-156 X2: the pass start would refuse at the barrier, so the redispatch
@@ -363,7 +364,7 @@ func (s *Server) mergeQueueRedispatchEligible(ctx context.Context, e mergequeue.
 	failed := 0
 	for _, row := range rows {
 		var p mergeCandidateVerifiedPayload
-		if json.Unmarshal(row.Payload, &p) != nil || p.HeadSHA != e.AnchoredHeadSHA {
+		if json.Unmarshal(row.Payload, &p) != nil || p.HeadSHA != e.AnchoredHeadSHA || mergeCandidateTrainRow(p) {
 			continue
 		}
 		if p.Result == mergeCandidateResultNotExecuted && strings.HasPrefix(p.Reason, mergeCandidateRunnerFailedReasonPrefix) {

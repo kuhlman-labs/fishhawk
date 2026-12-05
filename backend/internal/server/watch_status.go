@@ -977,7 +977,8 @@ func (c *watchComposer) readMergeQueue() []watchQueueRead {
 }
 
 // passStage is the entry run's newest implement stage, the stage a verify
-// pass runs as.
+// pass runs as; none when that stage runs a train candidate pass
+// (stageRunsTrainPass, #5648).
 func (c *watchComposer) passStage(rawRunID string) watchQueuePass {
 	id, err := uuid.Parse(rawRunID)
 	if err != nil {
@@ -992,6 +993,15 @@ func (c *watchComposer) passStage(rawRunID string) watchQueuePass {
 		if st != nil && st.Type == run.StageTypeImplement && (pass == nil || st.Sequence > pass.Sequence) {
 			pass = st
 		}
+	}
+	train, err := c.s.stageRunsTrainPass(c.ctx, id, pass)
+	if err != nil {
+		return watchQueuePass{err: err}
+	}
+	if train {
+		// A train candidate pass (ADR-150 D3) is not the entry's depth-1
+		// pass: no pass stage, so the phase is omitted (#5648).
+		return watchQueuePass{}
 	}
 	return watchQueuePass{stage: pass}
 }

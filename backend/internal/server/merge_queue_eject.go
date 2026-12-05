@@ -276,9 +276,19 @@ func (s *Server) mergeQueueVerifyFailedRouted(ctx context.Context, runID uuid.UU
 	if s.cfg.AuditRepo == nil || head == "" {
 		return false
 	}
-	verdicts, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, CategoryMergeCandidateVerified)
+	all, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, CategoryMergeCandidateVerified)
 	if err != nil {
 		return false
+	}
+	// Train rows (ADR-150 D3, #5648) are a candidate's verdicts: they neither
+	// name the failed head nor close its route window.
+	verdicts := make([]*audit.Entry, 0, len(all))
+	for _, v := range all {
+		var p mergeCandidateVerifiedPayload
+		if json.Unmarshal(v.Payload, &p) == nil && mergeCandidateTrainRow(p) {
+			continue
+		}
+		verdicts = append(verdicts, v)
 	}
 	var failed *audit.Entry
 	for _, v := range verdicts {

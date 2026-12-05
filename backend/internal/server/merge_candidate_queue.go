@@ -709,7 +709,7 @@ func (s *Server) applyMergeOnPassOutcome(ctx context.Context, e mergequeue.Entry
 // by mergeCandidateAdmissionContext and tracked by bgMergeQueuePump (so
 // Server.Shutdown drains it): the merge_run enqueue arm answers without
 // waiting on an admission's auto-advance or pass start (approval condition
-// C6).
+// C6). It runs the train cycle after the depth-1 pump (K8: detached).
 func (s *Server) pumpMergeCandidateQueueDetached(ctx context.Context, base mergequeue.Base) {
 	if s.cfg.MergeQueue == nil {
 		return
@@ -719,7 +719,7 @@ func (s *Server) pumpMergeCandidateQueueDetached(ctx context.Context, base merge
 	go func() {
 		defer s.bgMergeQueuePump.Done()
 		defer cancel()
-		s.pumpMergeCandidateQueue(pctx, base)
+		s.pumpMergeCandidateQueueCycle(pctx, base, true) // K8: detached, so the train cycle runs
 	}()
 }
 
@@ -789,8 +789,11 @@ func (s *Server) PumpMergeCandidateQueues(ctx context.Context) int {
 		return 0
 	}
 	for _, b := range bases {
-		s.pumpMergeCandidateQueue(ctx, b)
+		s.pumpMergeCandidateQueueCycle(ctx, b, true) // K8: the periodic pump runs the train cycle
 	}
+	// ADR-150 D4 (#5648 S8): a base that left the active set still owes its
+	// pending branch deletions.
+	s.drainTrainPendingInactive(ctx, bases)
 	return len(bases)
 }
 

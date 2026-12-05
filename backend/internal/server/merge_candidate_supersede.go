@@ -137,6 +137,8 @@ type staleMergeCandidatePass struct {
 //   - a malformed or half-populated newest trigger reads as NO live pass
 //     (R6), matching resolveMergeCandidateVerifyTrigger, so a dispatch never
 //     loops on a 500; every other read error is returned;
+//   - a live TRAIN trigger (ADR-150 D3) reads as no stale depth-1 pass
+//     (#5648 R9): settleTrainTriggerSuperseded is its only supersede;
 //   - stale when a recorded head write sequenced after the trigger names a
 //     different head (a recorded row wins for the details), or when
 //     producerHead is set and differs from the trigger's expected head.
@@ -165,7 +167,12 @@ func (s *Server) detectStaleMergeCandidatePass(ctx context.Context, runID, stage
 		}
 		return nil, err
 	}
-	if live == nil {
+	if live == nil || live.payload.isTrain() {
+		// R9 (ADR-150 D3, #5648): a train trigger expects the candidate
+		// commit C(k), never the run head, so a head comparison would always
+		// read it stale. A live train trigger is superseded only through
+		// settleTrainTriggerSuperseded (the head-of-line start's R5 arm and
+		// the train pending drain).
 		return nil, nil
 	}
 	rec, found, err := s.newestRecordedHeadAfter(ctx, runID, live.sequence)
@@ -204,6 +211,45 @@ func (s *Server) settleStaleMergeCandidatePass(ctx context.Context, runID uuid.U
 	reason := supersededReason(stale)
 	return s.settleMergeCandidatePassNotExecutedPinned(ctx, runID, stale.StageID, stale.TriggerSequence, reason, func() error {
 		_, err := run.FailStage(ctx, s.cfg.RunRepo, stale.StageID, run.FailureC, reason)
+		return err
+	})
+}
+
+// errTrainSupersedeUnfenced is settleTrainTriggerSuperseded's refusal when the
+// caller does not hold the implement stage's admission fence (#5648 K4).
+var errTrainSupersedeUnfenced = errors.New("settling a train trigger superseded requires the implement stage's admission fence; nothing was written")
+
+// errTrainSupersedeNotTrain is its refusal for a trigger that is not a train
+// candidate pass: a depth-1 pass is superseded by supersedeStaleMergeCandidatePass.
+var errTrainSupersedeNotTrain = errors.New("the live merge-candidate trigger is not a train candidate pass; nothing was written")
+
+// settleTrainTriggerSuperseded settles the live TRAIN trigger live on the
+// implement stage impl not_executed with reason, PINNED to live.sequence, then
+// fails and restores the stage to its review gate: the stale-pass settle body
+// (settleStaleMergeCandidatePass) for a train candidate pass (ADR-150 D3,
+// #5648). Its callers are the head-of-line start that supersedes an
+// undispatched train pass (R5, reason superseded_by_head_of_line: ...) and the
+// train pending drain for an invalidated candidate.
+//
+// PRECONDITION, enforced (K4): the caller holds impl's admission fence (the
+// fence-marked context stageAdmissionHeldBy reads, as the pending-replacement
+// arm of beginMergeCandidateVerifyPass checks it on re-entry), so no host
+// dispatch or depth-1 start lands between the caller's state read and the
+// settle. An unfenced call, a nil trigger and a depth-1 trigger are refused
+// with an error and NOTHING is written. With no Orchestrator wired there is no
+// fence to hold (holdStageAdmission takes nothing), so every call refuses; the
+// train pump starts no pass in that configuration. Every other answer is the settle
+// step, as settleMergeCandidatePassNotExecutedPinned reports it.
+func (s *Server) settleTrainTriggerSuperseded(ctx context.Context, runID uuid.UUID, impl *run.Stage,
+	live *liveTrigger, reason string) (mergeCandidateSettleStep, error) {
+	if impl == nil || !stageAdmissionHeldBy(ctx, impl.ID) {
+		return mergeCandidateSettleNoLiveTrigger, errTrainSupersedeUnfenced
+	}
+	if live == nil || !live.payload.isTrain() {
+		return mergeCandidateSettleNoLiveTrigger, errTrainSupersedeNotTrain
+	}
+	return s.settleMergeCandidatePassNotExecutedPinned(ctx, runID, impl.ID, live.sequence, reason, func() error {
+		_, err := run.FailStage(ctx, s.cfg.RunRepo, impl.ID, run.FailureC, reason)
 		return err
 	})
 }
