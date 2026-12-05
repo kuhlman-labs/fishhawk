@@ -27,6 +27,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaign"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaigndriver"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/concurrency"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
@@ -4770,6 +4771,89 @@ func TestGetCampaignStatus_Awaiting_ThroughRealServer(t *testing.T) {
 			raw, _ := json.Marshal(parked)
 			if !strings.Contains(string(raw), `"awaiting":{"kind":"human","reason":"gate_approval"`) {
 				t.Fatalf("re-emitted item = %s, want the awaiting block", raw)
+			}
+		})
+	}
+}
+
+// TestGetCampaignStatus_AwaitingConcurrency_ThroughRealServer (ADR-154 D3,
+// #5745) drives the REAL status handler through the real MCP HTTP client: a
+// running item whose implement stage is queued at awaiting_host_dispatch
+// carries the server's concurrency block on its awaiting block, and each
+// group's recorded source and ignored_declaration decode into the
+// fishhawk_get_campaign_status output, for a caller that may read decision
+// sources; a caller without read:audit gets no block.
+func TestGetCampaignStatus_AwaitingConcurrency_ThroughRealServer(t *testing.T) {
+	now := time.Now().UTC()
+	c := &campaign.Campaign{
+		ID: uuid.New(), Repo: "acme/widgets", EpicRef: "issue:1",
+		State: campaign.StateRunning, PausePolicy: campaign.PausePolicyPauseCampaign,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	runRow := &runpkg.Run{ID: uuid.New(), Repo: "acme/widgets", State: runpkg.StateRunning,
+		AutoDispatch: true, RunnerKind: runpkg.RunnerKindLocal, CreatedAt: now, UpdatedAt: now}
+	impl := &runpkg.Stage{ID: uuid.New(), RunID: runRow.ID, Sequence: 1, Type: runpkg.StageTypeImplement,
+		State: runpkg.StageStateAwaitingHostDispatch, CreatedAt: now, UpdatedAt: now}
+	runID := runRow.ID
+	repo := &autoStartStatusRepo{c: c, items: []*campaign.Item{
+		{ID: uuid.New(), CampaignID: c.ID, IssueRef: "issue:2", State: campaign.ItemStateRunning, RunID: &runID, CreatedAt: now, UpdatedAt: now},
+	}}
+	conc := &wsmConc{rows: map[uuid.UUID]concurrency.Status{impl.ID: {
+		State: concurrency.SlotQueued, GroupKey: "local-implement:h1", Limit: 2, Position: 1,
+		Holders: []concurrency.Holder{}, EnqueuedAt: now, WaiterLive: true,
+		Groups: []concurrency.GroupState{
+			{Key: "host:h1:capacity", Scope: concurrency.ScopeHost, Limit: 3, Position: 1, Holders: []concurrency.Holder{},
+				Provenance: concurrency.LimitProvenance{Source: concurrency.LimitSourceDeclaration}},
+			{Key: "local-implement:h1", Scope: concurrency.ScopeHost, Limit: 2, Position: 1, Holders: []concurrency.Holder{},
+				Provenance: concurrency.LimitProvenance{Source: concurrency.LimitSourceFishhawkdDefault,
+					IgnoredDeclaration: concurrency.IgnoredDeclarationStale, IgnoredDeclarationLimit: 3}},
+		},
+	}}}
+	for _, tc := range []struct {
+		name     string
+		scopes   []string
+		wantConc bool
+	}{
+		{"read:audit caller sees the recorded provenance", []string{"read:campaigns", "read:runs", "read:audit"}, true},
+		{"caller without read:audit gets no block", []string{"read:campaigns", "read:runs"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const bearer = "fhk_awaiting_concurrency_e2e"
+			tokRepo := &stubMCPAPITokens{tok: &apitoken.Token{ID: uuid.New(), Subject: "github:op", Scopes: tc.scopes, PlainText: bearer}}
+			s := server.New(server.Config{CampaignRepo: repo, RunRepo: &awaitingStatusRunRepo{r: runRow, stages: []*runpkg.Stage{impl}},
+				Concurrency: conc, APITokenRepo: tokRepo})
+			httpSrv := httptest.NewServer(s.Handler())
+			t.Cleanup(httpSrv.Close)
+			r := &runResolver{api: newAPIClient(config{backendURL: httpSrv.URL, apiToken: bearer})}
+
+			_, out, err := r.getCampaignStatus(context.Background(), nil, GetCampaignStatusInput{CampaignID: c.ID.String()})
+			if err != nil {
+				t.Fatalf("getCampaignStatus through the real server: %v", err)
+			}
+			if len(out.Items) != 1 || out.Items[0].Awaiting == nil {
+				t.Fatalf("items = %+v, want one item with an awaiting block", out.Items)
+			}
+			blk := out.Items[0].Awaiting
+			if blk.StageID != impl.ID.String() || blk.StageState != "awaiting_host_dispatch" {
+				t.Fatalf("awaiting = %+v, want the awaiting_host_dispatch implement stage", blk)
+			}
+			if !tc.wantConc {
+				if blk.Concurrency != nil || !blk.DecisionWithheld {
+					t.Fatalf("awaiting = %+v (concurrency %+v), want decision_withheld and no concurrency", blk, blk.Concurrency)
+				}
+				return
+			}
+			cb := blk.Concurrency
+			if cb == nil || cb.Status != concurrencyStatusAwaitingSlot || cb.Group != "local-implement:h1" || len(cb.Groups) != 2 {
+				t.Fatalf("concurrency = %+v, want the queued block with two groups", cb)
+			}
+			capG, ig := cb.Groups[0], cb.Groups[1]
+			if capG.Group != "host:h1:capacity" || capG.Limit != 3 || capG.Source != "declaration" || capG.IgnoredDeclaration != nil {
+				t.Fatalf("capacity group = %+v, want {3, declaration}", capG)
+			}
+			if ig.Group != "local-implement:h1" || ig.Limit != 2 || ig.Source != "fishhawkd_default" || ig.IgnoredDeclaration == nil ||
+				ig.IgnoredDeclaration.Reason != "stale" || ig.IgnoredDeclaration.Limit != 3 {
+				t.Fatalf("implement group = %+v (ignored %+v), want {2, fishhawkd_default} beside a stale 3", ig, ig.IgnoredDeclaration)
 			}
 		})
 	}

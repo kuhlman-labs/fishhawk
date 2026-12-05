@@ -7812,6 +7812,14 @@ components:
         unwired heartbeat store leaves the block unchanged with no
         `host_dispatcher`; a read error leaves it unchanged with
         `decision_unavailable`.
+
+        (e) For the same readable caller, a block whose classified stage is
+        `pending` or `awaiting_host_dispatch` carries `concurrency`, that
+        stage's active concurrency slot block (ADR-154 D3, #5745): the Stage
+        read's `concurrency`, each group with its recorded `source` and
+        `ignored_declaration`. It is best-effort and never changes the
+        classification. It is set on the status read only: the ADR-151
+        watch status (`GET /v0/repos/{owner}/{name}/watch-status`) never carries it.
       required: [kind, reason, run_id, next_step]
       properties:
         kind:
@@ -7881,6 +7889,17 @@ components:
             caller only. Omitted when the caller is not readable, the block
             did not read `host_dispatcher` / `host_dispatch` after the
             dispatch hold, the heartbeat store is unwired, or the read failed.
+        concurrency:
+          $ref: '#/components/schemas/StageConcurrency'
+          description: |
+            The classified stage's active concurrency slot block (ADR-154 D3,
+            #5745), each group carrying its recorded `source` and
+            `ignored_declaration`: for a readable caller on the status read
+            only, while `stage_state` is `pending` or
+            `awaiting_host_dispatch`. Omitted when the caller is not
+            readable, the stage is in any other state, no slot store is
+            wired, the slot read failed, or the stage has no active slot row.
+            Never on the watch status.
 
     CampaignItemAwaitingHostDispatcher:
       type: object
@@ -10062,6 +10081,45 @@ components:
           type: array
           description: This group's live holders; always a list (`[]` when none).
           items: { $ref: '#/components/schemas/ConcurrencyHolder' }
+        source:
+          type: string
+          enum: [spec, declaration, fishhawkd_default, default, unavailable]
+          description: |
+            Where `limit` came from (ADR-154 D3, #5745), as RECORDED on the
+            group's slot row: a queued stage's latest marker evaluation, a
+            holding stage's admission. `spec` — the stage's own declared
+            value governed; `declaration` — a fresh host-dispatcher
+            declaration; `fishhawkd_default` — a fishhawkd
+            `--default-host-*` flag; `default` — a built-in or stage-type
+            default; `unavailable` — the row was recorded before the server
+            started recording a source (never reconstructed from the current
+            heartbeat). Equal spec and host values report the host rung.
+            Present on the Stage `concurrency` block's entries (and so on a
+            campaign status awaiting block's `concurrency`); absent on the
+            409 `concurrency_slot_queued` details' entries.
+        ignored_declaration:
+          $ref: '#/components/schemas/ConcurrencyIgnoredDeclaration'
+    ConcurrencyIgnoredDeclaration:
+      description: |
+        A host-dispatcher declaration that did NOT govern a host-sized
+        group's limit (ADR-154 D3, #5745), recorded beside the fallback
+        that did. `stale` — the exact-account heartbeat row was found but is
+        not fresh, and declared a valid value for this group (`limit`);
+        `dropped` — a fresh row's whole declaration was cleared at ingest
+        (ADR-094 A6 item 1). Never on a repository-scoped group, and never
+        on a group whose `source` is `declaration`. Omitted when no
+        declaration was ignored; Stage block entries only.
+      type: object
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          enum: [stale, dropped]
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 64
+          description: The stale declaration's value; present for `stale` only.
     ConcurrencyHolder:
       type: object
       required: [run_id, stage_id, since]

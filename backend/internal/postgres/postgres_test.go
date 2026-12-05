@@ -10985,3 +10985,154 @@ func TestMigrateDown_CampaignItemDroppedDependenciesReversal(t *testing.T) {
 		t.Errorf("campaign_item_dropped_dependencies missing after re-applying %s", campaignItemDroppedDependenciesMigration)
 	}
 }
+
+// TestMigrate_0130_StageConcurrencySlotsLimitSource pins 0130 (#5745, ADR-154
+// D3): stage_concurrency_slots gains three NULLABLE provenance columns, a row
+// inserted without them reads three NULLs (the pre-0130 shape read surfaces
+// render `unavailable`), and each named CHECK refuses an out-of-vocabulary
+// value with check_violation (23514) — including a limit beside a NULL reason,
+// which a plain `ignored_declaration = 'stale'` would let through (NULL passes
+// a CHECK), and a stale reason without its limit. The store-side vocabulary table is
+// backend/internal/concurrency TestSlotRow_LimitSourceCheckRefusesOutOfVocabulary.
+func TestMigrate_0130_StageConcurrencySlotsLimitSource(t *testing.T) {
+	t.Parallel()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp: %v", err)
+	}
+	ctx := context.Background()
+	pool, err := postgres.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer pool.Close()
+
+	for col, wantType := range map[string]string{
+		"limit_source": "text", "ignored_declaration": "text", "ignored_declaration_limit": "integer",
+	} {
+		var dataType, nullable string
+		if err := pool.QueryRow(ctx, `SELECT data_type, is_nullable FROM information_schema.columns
+WHERE table_name = 'stage_concurrency_slots' AND column_name = $1`, col).Scan(&dataType, &nullable); err != nil {
+			t.Fatalf("read column %s (0130 missing?): %v", col, err)
+		}
+		if dataType != wantType || nullable != "YES" {
+			t.Errorf("column %s = %s nullable %s, want %s nullable YES", col, dataType, nullable, wantType)
+		}
+	}
+	for _, name := range []string{
+		"stage_concurrency_slots_limit_source_check",
+		"stage_concurrency_slots_ignored_declaration_check",
+		"stage_concurrency_slots_ignored_declaration_limit_check",
+		"stage_concurrency_slots_stale_limit_required_check",
+	} {
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_constraint
+WHERE conrelid = 'stage_concurrency_slots'::regclass AND contype = 'c' AND conname = $1`, name).Scan(&n); err != nil {
+			t.Fatalf("read constraint %s: %v", name, err)
+		}
+		if n != 1 {
+			t.Errorf("CHECK %s count = %d, want 1", name, n)
+		}
+	}
+
+	var runID, stageID uuid.UUID
+	if err := pool.QueryRow(ctx, `INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, state)
+VALUES (gen_random_uuid(), 'o/r', 'w', 'sha', 'cli', 'running') RETURNING id`).Scan(&runID); err != nil {
+		t.Fatalf("seed run: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO stages (id, run_id, sequence, stage_type, executor_kind, executor_ref, state)
+VALUES (gen_random_uuid(), $1, 1, 'implement', 'agent', 'claude-code', 'awaiting_host_dispatch') RETURNING id`, runID).Scan(&stageID); err != nil {
+		t.Fatalf("seed stage: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO stage_concurrency_slots (stage_id, run_id, group_key, slot_limit, state)
+VALUES ($1, $2, 'local-implement:h1', 1, 'queued')`, stageID, runID); err != nil {
+		t.Fatalf("insert a slot row without provenance: %v — 0130 must keep it insertable", err)
+	}
+	var src, ign *string
+	var lim *int32
+	if err := pool.QueryRow(ctx, `SELECT limit_source, ignored_declaration, ignored_declaration_limit
+FROM stage_concurrency_slots WHERE stage_id = $1`, stageID).Scan(&src, &ign, &lim); err != nil {
+		t.Fatalf("read provenance: %v", err)
+	}
+	if src != nil || ign != nil || lim != nil {
+		t.Errorf("unset provenance = (%v, %v, %v), want three NULLs", src, ign, lim)
+	}
+	for name, set := range map[string]string{
+		"source out of vocabulary": `limit_source = 'host'`,
+		"source unavailable":       `limit_source = 'unavailable'`,
+		"reason out of vocabulary": `ignored_declaration = 'expired'`,
+		"limit beside NULL reason": `ignored_declaration = NULL, ignored_declaration_limit = 3`,
+		"limit beside dropped":     `ignored_declaration = 'dropped', ignored_declaration_limit = 3`,
+		"stale limit 65":           `ignored_declaration = 'stale', ignored_declaration_limit = 65`,
+		"stale without a limit":    `ignored_declaration = 'stale', ignored_declaration_limit = NULL`,
+	} {
+		if _, err := pool.Exec(ctx, `UPDATE stage_concurrency_slots SET `+set+` WHERE stage_id = $1`, stageID); err == nil || !strings.Contains(err.Error(), "23514") {
+			t.Errorf("%s: UPDATE err = %v, want a CHECK violation (23514)", name, err)
+		}
+	}
+	if _, err := pool.Exec(ctx, `UPDATE stage_concurrency_slots
+SET limit_source = 'fishhawkd_default', ignored_declaration = 'stale', ignored_declaration_limit = 3 WHERE stage_id = $1`, stageID); err != nil {
+		t.Errorf("a valid stale trio: UPDATE = %v, want accepted", err)
+	}
+}
+
+// TestMigrateDown_StageConcurrencySlotsLimitSourceReversal pins 0130's down
+// migration (#2815 convention): rolling back through 0130 drops the three
+// provenance columns (and their CHECKs with them) while a seeded slot row
+// survives with its slot_limit and state.
+func TestMigrateDown_StageConcurrencySlotsLimitSourceReversal(t *testing.T) {
+	t.Parallel()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp: %v", err)
+	}
+	ctx := context.Background()
+	pool, err := postgres.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer pool.Close()
+
+	var runID, stageID uuid.UUID
+	if err := pool.QueryRow(ctx, `INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, state)
+VALUES (gen_random_uuid(), 'o/r', 'w', 'sha', 'cli', 'running') RETURNING id`).Scan(&runID); err != nil {
+		t.Fatalf("seed run: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO stages (id, run_id, sequence, stage_type, executor_kind, executor_ref, state)
+VALUES (gen_random_uuid(), $1, 1, 'implement', 'agent', 'claude-code', 'awaiting_host_dispatch') RETURNING id`, runID).Scan(&stageID); err != nil {
+		t.Fatalf("seed stage: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO stage_concurrency_slots
+  (stage_id, run_id, group_key, slot_limit, state, limit_source, ignored_declaration, ignored_declaration_limit)
+VALUES ($1, $2, 'local-implement:h1', 3, 'queued', 'fishhawkd_default', 'stale', 2)`, stageID, runID); err != nil {
+		t.Fatalf("seed a slot row with provenance: %v", err)
+	}
+
+	downThrough(t, url, "0130")
+
+	var cols, checks int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM information_schema.columns
+WHERE table_name = 'stage_concurrency_slots'
+  AND column_name IN ('limit_source', 'ignored_declaration', 'ignored_declaration_limit')`).Scan(&cols); err != nil {
+		t.Fatalf("count columns: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_constraint
+WHERE conrelid = 'stage_concurrency_slots'::regclass AND conname IN (
+  'stage_concurrency_slots_limit_source_check',
+  'stage_concurrency_slots_ignored_declaration_check',
+  'stage_concurrency_slots_ignored_declaration_limit_check',
+  'stage_concurrency_slots_stale_limit_required_check')`).Scan(&checks); err != nil {
+		t.Fatalf("count constraints: %v", err)
+	}
+	if cols != 0 || checks != 0 {
+		t.Errorf("after rolling back 0130: %d provenance columns and %d CHECKs remain, want 0 and 0", cols, checks)
+	}
+	var limit int
+	var state string
+	if err := pool.QueryRow(ctx, `SELECT slot_limit, state FROM stage_concurrency_slots WHERE stage_id = $1`, stageID).Scan(&limit, &state); err != nil {
+		t.Fatalf("re-read the seeded slot row after rolling back 0130: %v", err)
+	}
+	if limit != 3 || state != "queued" {
+		t.Errorf("seeded slot row after rollback = (slot_limit %d, state %q), want (3, queued)", limit, state)
+	}
+}

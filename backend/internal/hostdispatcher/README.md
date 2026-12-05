@@ -165,9 +165,12 @@ so the same token can size its own host's `local-verify:<label>`,
 start, approve or dispatch a stage, and it reaches no other host's or
 account's limits. It writes no audit row, because a heartbeat
 is state, not an event. The admission it governs is recorded instead: each
-`stage_concurrency_queued` / `stage_concurrency_admitted` row names, per
-host-sized group, the `source` rung of its governing limit and, for a
-declaration, the `declaring_token_id` (#5672).
+`stage_concurrency_queued` / `stage_concurrency_admitted` row names, for every
+group of the set, the `source` of its governing limit (the host rung, or
+`spec` / `default` for a group the host ladder does not size) and, for a
+declaration, the `declaring_token_id` (#5672); a stale or dropped declaration
+that did not govern may appear beside it as `ignored_declaration` (ADR-154 D3,
+#5745).
 
 Fields: `interval_seconds`, `started_at`, `last_tick_at`,
 `last_complete_tick_at` (omitted when unknown), `paused`, `tick_failure_code`,

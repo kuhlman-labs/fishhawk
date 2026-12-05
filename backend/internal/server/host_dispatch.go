@@ -770,10 +770,15 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 	// --default-host-implement-limit (ADR-154 D2), caps local-implement:<host>
 	// (applyHostImplementCeiling), and a request capacity that differs from
 	// the governing one is answered with capacity_warning on the 200 and on
-	// the queued 409. The resolved provenance (the rung per host-sized group,
-	// the A8 default preview-target included, and on the declaration rung the
-	// declaring token id) is recorded on the queued and admitted audit rows
-	// (hostGroupProvenance, #5672).
+	// the queued 409. The resolved provenance of EVERY group of the set
+	// (stageGroupProvenance: the host rung per host-sized group, the A8
+	// default preview-target included, spec or default for an implement group
+	// the host value does not bind, spec for a repository group; on the
+	// declaration rung the declaring token id; and a stale or dropped host
+	// declaration that did not govern as ignored_declaration) is stamped on
+	// the group requests, so Admit records it on each slot row (ADR-154 D3,
+	// #5745), and is recorded on the queued and admitted audit rows (#5672).
+	// The 200 block and the 409 details carry none of it.
 	var groups []concurrency.GroupRequest
 	var capWarning *hostCapacityWarning
 	var prov map[string]hostLimitProvenance
@@ -782,7 +787,8 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 		limits := s.resolveHostLimits(r.Context(), runRow, host)
 		capWarning = capacityWarning(body.capacity, limits)
 		var rerr error
-		groups, rerr = s.resolveStageConcurrency(r.Context(), runRow, stage, host, limits)
+		var specSized map[string]bool
+		groups, specSized, rerr = s.resolveStageConcurrencySet(r.Context(), runRow, stage, host, limits)
 		groups = applyHostImplementCeiling(groups, host, limits.implementCeiling())
 		grouped = true
 		if rerr != nil {
@@ -794,7 +800,8 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 				map[string]any{"stage_id": stageID.String(), "error": rerr.Error()})
 			return
 		}
-		prov = hostGroupProvenance(groups, host, limits)
+		prov = stageGroupProvenance(groups, host, limits, specSized)
+		groups = withGroupProvenance(groups, prov)
 	}
 	liveCAS, isLiveCAS := s.cfg.RunRepo.(run.StageLiveRunCASTransitioner)
 	switch cas, isCAS := s.cfg.RunRepo.(run.StageCASTransitioner); {
