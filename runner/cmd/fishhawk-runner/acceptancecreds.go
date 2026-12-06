@@ -74,7 +74,7 @@ func resolveAcceptanceCredentialIsolation(getenv func(string) string, environ []
 	if !hasCredential && mode == netsandbox.ModeRequire {
 		detail := fmt.Sprintf("%s=require but no env-carried model credential is set for agent %q: "+
 			"run `claude setup-token` and export the printed token as CLAUDE_CODE_OAUTH_TOKEN "+
-			"(or set ANTHROPIC_API_KEY; OPENAI_API_KEY for codex) on the runner env",
+			"(or set ANTHROPIC_API_KEY; OPENAI_API_KEY for codex; GEMINI_API_KEY for antigravity) on the runner env",
 			acceptanceCredentialIsolationEnvVar, agentID)
 		_, _ = fmt.Fprintf(logSink,
 			`{"event":"acceptance_credential_isolation_required","mode":%q,"detail":%q}`+"\n", mode, detail)

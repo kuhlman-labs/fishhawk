@@ -140,9 +140,13 @@ func patternMatches(pattern, cleaned string) bool {
 }
 
 // DefaultModelHosts are the model API endpoints admitted for the acceptance
-// agent (allow-list class 2, ADR-050 decision #1). Ports default to 443/80
-// per the host-only entry rule.
-var DefaultModelHosts = []string{"api.anthropic.com", "api.openai.com"}
+// agent (allow-list class 2, ADR-050 decision #1; amended by ADR-162 D4). Ports
+// default to 443/80 per the host-only entry rule.
+var DefaultModelHosts = []string{
+	"api.anthropic.com",
+	"api.openai.com",
+	"generativelanguage.googleapis.com",
+}
 
 // BuildAllowlist composes the full acceptance egress allow-list from its
 // three ADR-050 classes: the spec-declared target hosts (the only

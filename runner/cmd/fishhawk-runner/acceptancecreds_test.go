@@ -59,6 +59,13 @@ func TestResolveAcceptanceCredentialIsolation_Rows(t *testing.T) {
 			environ: []string{"OPENAI_API_KEY=k"}, wantHomes: true,
 			want: acceptanceCredentialIsolation{mode: netsandbox.ModeRequire, active: true, homeIsolated: true,
 				deny: netsandbox.CredentialDeny{Files: true, Keychain: true, SSHAgent: true}}},
+		{name: "antigravity with gemini key isolates", mode: "require", agentID: "antigravity",
+			environ: []string{"GEMINI_API_KEY=g"}, wantHomes: true,
+			want: acceptanceCredentialIsolation{mode: netsandbox.ModeRequire, active: true, homeIsolated: true,
+				deny: netsandbox.CredentialDeny{Files: true, Keychain: true, SSHAgent: true}}},
+		{name: "antigravity without gemini key fails require naming GEMINI_API_KEY", mode: "require", agentID: "antigravity",
+			environ: []string{"OPENAI_API_KEY=k"}, wantFail: "acceptance_credential_isolation_required",
+			wantLog: []string{`"event":"acceptance_credential_isolation_required"`, "GEMINI_API_KEY for antigravity"}},
 	}
 	for _, r := range rows {
 		t.Run(r.name, func(t *testing.T) {

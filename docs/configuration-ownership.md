@@ -117,7 +117,8 @@ deployment serves more than one account.
 | `FISHHAWK_ACCEPTANCE_NET_SANDBOX` | `runner/cmd/fishhawk-runner/acceptancesandbox.go:64` | Runner supply | acceptance network-sandbox posture |
 | `FISHHAWK_AGENT_BIN` | `runner/cmd/fishhawk-runner/agentbin.go:32` | Runner supply | agent CLI binary override |
 | `FISHHAWK_AGENT_ENV_<NAME>` | `runner/internal/agentenv/agentenv.go:272`; members: `FISHHAWK_AGENT_ENV_GOFLAGS`, `FISHHAWK_AGENT_ENV_AWS_BEARER_TOKEN_BEDROCK` | Runner supply (transport) | transport: passes `<NAME>` into the agent environment; payload classified by D1 (model auth and proxies are supply; a repository toolchain setting such as `GOFLAGS` is demand and waits on Direction (e)) |
-| `FISHHAWK_CODEX_BIN` | `runner/cmd/fishhawk-runner/agentbin.go:32` | Runner supply | Codex CLI binary override |
+| `FISHHAWK_ANTIGRAVITY_BIN` | `runner/cmd/fishhawk-runner/agentbin.go:25` | Runner supply | Antigravity (`agy`) CLI binary override (ADR-162 D1) |
+| `FISHHAWK_CODEX_BIN` | `runner/cmd/fishhawk-runner/agentbin.go:23` | Runner supply | Codex CLI binary override |
 | `FISHHAWK_DEPLOYMENT_PROFILE` | `runner/cmd/fishhawk-runner/gateisolation.go:541` | Runner supply | runner deployment profile |
 | `FISHHAWK_FIXUP_RESUME` | `runner/cmd/fishhawk-runner/fixupresume.go:234` | Runner supply | operator switch: fix-up session resume opt-in |
 | `FISHHAWK_FORGE_WRITES` | `runner/cmd/fishhawk-runner/forgewrites.go:158` | Runner supply | `deny` refuses forge writes from this runner process |

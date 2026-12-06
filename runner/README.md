@@ -143,6 +143,7 @@ By default each adapter resolves its CLI by name against `PATH` (`claude` for `c
 |---|---|---|
 | `claude-code` | `FISHHAWK_AGENT_BIN` | the `claude` binary |
 | `codex` | `FISHHAWK_CODEX_BIN` | the `codex` binary |
+| `antigravity` | `FISHHAWK_ANTIGRAVITY_BIN` | the `agy` binary |
 
 The value may be an absolute path or a name resolvable on `PATH`. A whitespace-only value is treated as unset, so an empty export never shadows the adapter default. The resolved binary is both probed for its version (recorded as `agent_version`) and invoked as the agent — the log and the invocation can never disagree.
 
