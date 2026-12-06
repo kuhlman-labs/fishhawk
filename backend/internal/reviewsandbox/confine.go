@@ -19,6 +19,14 @@ package reviewsandbox
 //     a mounted volume) stays readable. It is defence-in-depth, NOT confinement,
 //     and a CI non-vacuity control asserts the gap rather than papering over it.
 //
+//   - antigravity → AntigravityDenyRules emits `--settings permissions.deny`
+//     rules over the same FIXED set of credential roots (`read_file(<path>/)`
+//     and `read_file(<path>)`), plus `command(*)` and `write_file(*)`. Like
+//     claude, this is a tool-layer BLOCKLIST, NOT OS-enforced confinement:
+//     `agy --sandbox` sandboxes shell commands (already denied by `command(*)`),
+//     whereas `read_file` runs in-process and paths outside the named roots
+//     remain readable.
+//
 // Why a fixed root list and not ancestor-sibling enumeration: ${TMPDIR} on the
 // operator host holds 111,026 entries. Enumerating siblings at the two-rule-form
 // x three-tool shape is ~666,000 rules and, at ~60 bytes each, an argv on the
@@ -211,6 +219,51 @@ func claudeDenyRules(hp HostPaths, exportDir string, candidates []string) ([]str
 			rules = append(rules, tool+"("+abs+")", tool+"("+abs+"/**)")
 		}
 	}
+	return rules, nil
+}
+
+// AntigravityDenyRules builds the antigravity `--settings permissions.deny` rule
+// set: a BOUNDED static credential-root BLOCKLIST plus `command(*)` and
+// `write_file(*)`, never called confinement. exportDir is the tree the reviewer
+// must still be able to read; goos selects the platform table.
+//
+// Rule syntax was pinned empirically against `agy 1.5.25`: a trailing slash
+// `read_file(<dir>/)` denies reads beneath `<dir>` (the `/**` suffix is NOT
+// matched by `agy`), the bare `read_file(<path>)` form covers a deny root that
+// is itself a plain file, and `command(*)` / `write_file(*)` deny shell
+// execution and file writes.
+func AntigravityDenyRules(hp HostPaths, exportDir, goos string) ([]string, error) {
+	return antigravityDenyRules(hp, exportDir, platformDenyRoots(hp, goos))
+}
+
+// antigravityDenyRules is AntigravityDenyRules over an explicit candidate list,
+// so tests drive both platform tables and every fail-closed guard hermetically.
+func antigravityDenyRules(hp HostPaths, exportDir string, candidates []string) ([]string, error) {
+	canonExport, err := hp.canonical(exportDir)
+	if err != nil {
+		return nil, fmt.Errorf("reviewsandbox: canonicalize export dir %q: %w", exportDir, err)
+	}
+
+	spellings, err := denySpellings(hp, canonExport, candidates)
+	if err != nil {
+		return nil, err
+	}
+
+	rules := make([]string, 0, len(spellings)*2+2)
+	for _, p := range spellings {
+		trimmed := strings.TrimRight(p, "/")
+		if trimmed == "" {
+			// Guard against "/" becoming "//" or matching everything; denySpellings
+			// already refused overlap with canonExport above, so this is defensive.
+			trimmed = "/"
+		}
+		dirRule := trimmed + "/"
+		if trimmed == "/" {
+			dirRule = "/"
+		}
+		rules = append(rules, "read_file("+p+")", "read_file("+dirRule+")")
+	}
+	rules = append(rules, "command(*)", "write_file(*)")
 	return rules, nil
 }
 

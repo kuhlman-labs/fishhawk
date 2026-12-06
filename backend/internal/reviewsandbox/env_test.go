@@ -63,6 +63,34 @@ func TestEnv_CodexAllowScoping(t *testing.T) {
 	}
 }
 
+// TestEnv_AntigravityAllowScoping proves AntigravityAllow admits only its exact
+// documented env vars and strips daemon secrets and other adapters' keys.
+func TestEnv_AntigravityAllowScoping(t *testing.T) {
+	parent := []string{
+		"PATH=/usr/bin",
+		"HOME=/home/x",
+		"GEMINI_API_KEY=gemini-key",
+		"AGY_CLI_DISABLE_AUTO_UPDATE=true",
+		"AGY_PROJECT=proj-1",
+		"AGY_EXTRA_SECRET=nope", // shares prefix AGY_ but is not on the allow-list
+		"FISHHAWKD_DATABASE_URL=postgres://secret",
+		"GITHUB_TOKEN=ghs_secret",
+		"OPENAI_API_KEY=sk-openai",
+		"ANTHROPIC_API_KEY=sk-ant",
+	}
+	got := names(Env(parent, AntigravityAllow, nil))
+	for _, want := range []string{"PATH", "HOME", "GEMINI_API_KEY", "AGY_CLI_DISABLE_AUTO_UPDATE", "AGY_PROJECT"} {
+		if !slices.Contains(got, want) {
+			t.Errorf("AntigravityAllow dropped expected var %q; got %v", want, got)
+		}
+	}
+	for _, forbidden := range []string{"AGY_EXTRA_SECRET", "FISHHAWKD_DATABASE_URL", "GITHUB_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"} {
+		if slices.Contains(got, forbidden) {
+			t.Errorf("AntigravityAllow leaked %q; got %v", forbidden, got)
+		}
+	}
+}
+
 // TestEnv_EmptyPassthroughNameIgnored proves an empty passthrough entry does not
 // admit malformed environ lines (a "=value" with no name).
 func TestEnv_EmptyPassthroughNameIgnored(t *testing.T) {

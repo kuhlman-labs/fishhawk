@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
@@ -350,14 +351,60 @@ func TestAgentReviewerDefIsSharedByAgentsAndPersonas(t *testing.T) {
 		t.Errorf("reviewer_persona.remit.$ref = %v, want #/$defs/persona_remit", got)
 	}
 	v2Enum := rpObj(t, defs, "agent_reviewer", "properties", "provider")["enum"]
-	want := []any{"anthropic", "claudecode", "codex"}
+	want := []any{"anthropic", "claudecode", "codex", "antigravity"}
 	if !reflect.DeepEqual(v2Enum, want) {
 		t.Errorf("agent_reviewer provider enum = %v, want %v", v2Enum, want)
 	}
 	v1 := schemaDefs(t, decodeSchemaMirror(t, "schemas/workflow-v1.schema.json"))
 	v1Enum := rpObj(t, v1, "reviewers_config", "properties", "agents", "items", "properties", "provider")["enum"]
-	if !reflect.DeepEqual(v2Enum, v1Enum) {
-		t.Errorf("v2 agent_reviewer provider enum %v != v1 inline agents provider enum %v", v2Enum, v1Enum)
+	v2List, _ := v2Enum.([]any)
+	v1List, _ := v1Enum.([]any)
+	for _, p := range v1List {
+		found := false
+		for _, p2 := range v2List {
+			if p2 == p {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("v2 agent_reviewer provider enum %v dropped frozen v1 provider %v", v2Enum, p)
+		}
+	}
+}
+
+// TestWorkflowV2_AntigravityReviewerProviderValidates pins ADR-162 D6 (#6098):
+// a workflow-v2 spec declaring reviewers.agents[].provider: antigravity with
+// reasoning_effort and agent_version parses and validates cleanly.
+func TestWorkflowV2_AntigravityReviewerProviderValidates(t *testing.T) {
+	const raw = `
+version: "2"
+workflows:
+  ag_review:
+    applies_to:
+      trigger: [on_demand]
+    stages:
+      - id: plan
+        type: plan
+        executor:
+          agent: claude-code
+        reviewers:
+          agents:
+            - provider: antigravity
+              model: gemini-2.5-pro
+              reasoning_effort: high
+              agent_version: ">=1.5 <2.0"
+`
+	ws, err := spec.Parse(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("spec.Parse(antigravity reviewer): %v", err)
+	}
+	if err := spec.Validate(ws); err != nil {
+		t.Fatalf("spec.Validate(antigravity reviewer): %v", err)
+	}
+	got := ws.Workflows["ag_review"].Stages[0].Reviewers.Agents[0]
+	if got.Provider != "antigravity" || got.Model != "gemini-2.5-pro" || got.ReasoningEffort != "high" || got.AgentVersion != ">=1.5 <2.0" {
+		t.Errorf("parsed agent reviewer = %+v, want antigravity fields", got)
 	}
 }
 
