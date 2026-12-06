@@ -185,6 +185,8 @@ var allowPrefix = []string{
 	"ANTHROPIC_",
 	"OPENAI_",
 	"CLAUDE_",
+	"AGY_",
+	"GEMINI_",
 }
 
 // denyExact is the explicit known-secret denylist, applied BEFORE the
@@ -212,6 +214,7 @@ var denyExact = map[string]struct{}{
 	"GH_TOKEN":              {},
 	"ANTHROPIC_API_KEY":     {},
 	"OPENAI_API_KEY":        {},
+	"GEMINI_API_KEY":        {},
 	"NPM_TOKEN":             {},
 	"DOCKER_AUTH_CONFIG":    {},
 	"SSH_AUTH_SOCK":         {},

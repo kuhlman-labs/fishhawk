@@ -391,11 +391,27 @@ func TestHasModelCredential_Table(t *testing.T) {
 		{"codex with openai key", []string{"OPENAI_API_KEY=o"}, "codex", true},
 		{"codex with only anthropic key", []string{"ANTHROPIC_API_KEY=k", "CLAUDE_CODE_OAUTH_TOKEN=t"}, "codex", false},
 		{"codex with empty openai key", []string{"OPENAI_API_KEY="}, "codex", false},
+		{"antigravity with gemini key", []string{"GEMINI_API_KEY=g"}, "antigravity", true},
+		{"antigravity with only anthropic/openai keys", []string{"ANTHROPIC_API_KEY=k", "OPENAI_API_KEY=o"}, "antigravity", false},
+		{"antigravity with empty gemini key", []string{"GEMINI_API_KEY="}, "antigravity", false},
 	}
 	for _, r := range rows {
 		if got := acceptenv.HasModelCredential(r.base, r.agent); got != r.want {
 			t.Errorf("%s: HasModelCredential = %v, want %v", r.name, got, r.want)
 		}
+	}
+	env, _ := acceptenv.Env([]string{"GEMINI_API_KEY=g", "GITHUB_TOKEN=secret"}, "http://127.0.0.1:9999")
+	hasGemini := false
+	for _, kv := range env {
+		if kv == "GEMINI_API_KEY=g" {
+			hasGemini = true
+		}
+		if strings.HasPrefix(kv, "GITHUB_TOKEN=") {
+			t.Errorf("acceptenv leaked GITHUB_TOKEN: %q", kv)
+		}
+	}
+	if !hasGemini {
+		t.Errorf("acceptenv dropped GEMINI_API_KEY from acceptance env: %v", env)
 	}
 }
 

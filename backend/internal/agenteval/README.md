@@ -25,6 +25,10 @@ Agent-evaluation harness. Two families live here:
   `catchrategate` command. See
   [Plan-review catch-rate gate](#plan-review-catch-rate-gate-e554--2245).
 
+[The matched implementer brief pilot](trials/brief/README.md) replays two
+historical plans against their pre-change trees, captures independent blinded
+review inputs and scores the paired receipts (#6114).
+
 ---
 
 ## Why these two corpora exist
@@ -2299,3 +2303,38 @@ The #2291 live tests SKIP with a message naming both credential variables, #3187
 and the criteria they leave undecided; the #3309 live arms SKIP naming #3309 and
 `docs/compliance/severity-calibration-evidence.md`. The #2245 live arm SKIPS naming
 `docs/compliance/planreview-catchrate-evidence.md`.
+
+## Cost per accepted change
+
+Run `python3 backend/internal/agenteval/trials/accepted_cost.py EXPORT COHORT`
+with a complete v1 audit export and a JSON cohort manifest. Pin the export
+digest and freeze attribution before comparing treatments. Example manifest:
+
+```json
+{"from":"2026-10-01T00:00:00Z","until":"2026-11-01T00:00:00Z","captain_subjects":["github:maintainer"],"changes":{"issue-42":{"runs":["initial-run-id","retry-run-id"],"outcome_run":"retry-run-id"}}}
+```
+
+List every run in each change family, including unsuccessful retries and
+decomposition children. Use distinct change IDs for different trial arms.
+Select the run responsible for final independent acceptance. Its latest
+recorded verdict in the half-open time window determines the outcome. Include
+cases without a pass in the denominator of acceptance rate and their spend
+in the numerator of cost per accepted change. A pass requires a validated
+criterion. Missing outcomes appear as unobserved. The report counts explicit
+decisions by the listed user subjects in the categories in `DECISIONS`.
+Offline work, unrecorded interventions and elapsed captain time are unmeasured.
+
+The amount is estimated model spend from the cost ledger (including priced
+cache usage). A missing run ledger or an explicitly unpriced record makes
+the ratio unknown. A partially missing invocation with no cost event cannot
+be identified from a ledger alone. Verify trace and review coverage when
+selecting a cohort. Run the focused fixtures with
+`python3 -m unittest discover -s backend/internal/agenteval/trials`.
+
+The included `trials/historical-cohort.json` selects two archived dogfood runs.
+With `docs/compliance/fishhawk-dev-audit-export.json` it yields $10.93 in
+recorded estimates, one fix-up and five decisions attributed to the recorded
+operator subject. Both outcomes are unobserved, so cost per accepted change
+is undefined even though both changes produced a PR. Attributed decisions
+identify the authenticated subject, which may include actions through its MCP
+credential; they do not establish a person's attention time.

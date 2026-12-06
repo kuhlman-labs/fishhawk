@@ -121,4 +121,32 @@ describe('<TranscriptSection>', () => {
       expect(screen.getByText(/bundle sha256: abcdef012345/i)).toBeInTheDocument();
     });
   });
+
+  it('renders an end-to-end Antigravity stream-json trace bundle with tool invocation and usage', async () => {
+    vi.spyOn(api, 'getStageTraceStream').mockResolvedValue(
+      bundleResponse([
+        '{"seq":1,"ts":"2026-12-06T12:00:00Z","kind":"manifest","data":{"agent":"antigravity","model":"gemini-3.1-pro"}}',
+        '{"seq":2,"ts":"2026-12-06T12:00:01Z","kind":"init","data":{"event":"init","conversation_id":"c-1","init":{"model":"gemini-3.1-pro","cwd":"/repo","permission_mode":"bypass"}}}',
+        '{"seq":3,"ts":"2026-12-06T12:00:02Z","kind":"step_update","data":{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"Checking main.go"}}}',
+        '{"seq":4,"ts":"2026-12-06T12:00:03Z","kind":"step_update","data":{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/repo/main.go"}}}}}',
+        '{"seq":5,"ts":"2026-12-06T12:00:04Z","kind":"step_update","data":{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","duration_seconds":0.1,"tool_info":{"name":"read_file","output":"package main\\n"}}}}',
+        '{"seq":6,"ts":"2026-12-06T12:00:05Z","kind":"result","data":{"event":"result","result":{"status":"SUCCESS","num_turns":2,"duration_seconds":4.2,"usage":{"input_tokens":500,"output_tokens":120,"thinking_tokens":30,"cache_read_tokens":200,"total_tokens":820}}}}',
+        '{"seq":7,"ts":"2026-12-06T12:00:06Z","kind":"trailer","data":{"event_count":5,"content_hash":"1234567890abcdef"}}',
+      ]),
+    );
+
+    render(<TranscriptSection stageId="bbbbbbbb-2222-2222-2222-222222222222" />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/antigravity · gemini-3\.1-pro · 5 events · 820 tokens/),
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByText('Session started')).toBeInTheDocument();
+    expect(screen.getByText('Checking main.go')).toBeInTheDocument();
+    expect(screen.getByText(/Tool · read_file/)).toBeInTheDocument();
+    expect(screen.getByText('Tool result')).toBeInTheDocument();
+    expect(screen.getByText('result · SUCCESS')).toBeInTheDocument();
+    expect(screen.getByText(/500 in \/ 120 out \/ 200 cached tokens/)).toBeInTheDocument();
+  });
 });

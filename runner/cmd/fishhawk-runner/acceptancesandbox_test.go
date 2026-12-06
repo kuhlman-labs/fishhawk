@@ -287,3 +287,24 @@ func TestConfigureAcceptanceNetSandbox_SignalConfinement(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigureAcceptanceNetSandbox_LocalLoopbackIPC(t *testing.T) {
+	avail := func(context.Context) (bool, string) { return true, "" }
+	var log strings.Builder
+	wrapper, failReason, failDetail := configureAcceptanceNetSandbox(
+		context.Background(),
+		fakeEnv(map[string]string{acceptanceNetSandboxEnvVar: "auto"}),
+		"http://127.0.0.1:8090",
+		[]string{"generativelanguage.googleapis.com"},
+		isoOff,
+		avail,
+		&log,
+		netsandbox.WithLocalLoopbackIPC(),
+	)
+	if failReason != "" {
+		t.Fatalf("failReason = %q (%s), want none", failReason, failDetail)
+	}
+	if len(wrapper) != 3 || !strings.Contains(wrapper[2], `(allow network-outbound (remote ip "localhost:*"))`) {
+		t.Errorf("wrapper profile missing localhost:* loopback IPC allow:\n%v", wrapper)
+	}
+}
