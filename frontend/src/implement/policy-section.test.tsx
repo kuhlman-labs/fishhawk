@@ -215,6 +215,24 @@ describe('<PolicySection>', () => {
     expect(screen.queryByText(/^Policy passed$/i)).not.toBeInTheDocument();
   });
 
+  it('shows an unreadable bundle as a failed evaluation and preserves the diagnostic', async () => {
+    vi.spyOn(api, 'listRunAudit').mockResolvedValue({
+      items: [
+        policyEntry({
+          passed: false,
+          skip_reason: 'bundle_unreadable',
+          skip_detail: 'unexpected EOF',
+        }),
+      ],
+      next_cursor: null,
+    });
+    render(<PolicySection runId={RUN_ID} stageId={STAGE_ID} />);
+    expect(await screen.findByText('Policy evaluation failed')).toBeInTheDocument();
+    expect(screen.getByText(/could not read the trace bundle/i)).toBeInTheDocument();
+    expect(screen.getByText('unexpected EOF')).toBeInTheDocument();
+    expect(screen.queryByText('Policy evaluation skipped')).not.toBeInTheDocument();
+  });
+
   it('renders the skipped arm with no_diff_in_bundle reason', async () => {
     vi.spyOn(api, 'listRunAudit').mockResolvedValue({
       items: [
