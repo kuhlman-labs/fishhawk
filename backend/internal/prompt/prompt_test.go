@@ -1060,6 +1060,123 @@ func TestBuild_Plan_ModelRecommendationInstruction(t *testing.T) {
 	}
 }
 
+// TestBuild_Plan_ModelRecommendationScopedToImplementExecutor pins #6132:
+// plan-stage model_recommendation guidance reflects the implement stage's
+// declared executor.agent, keeping default/claude-code byte-identical while
+// steering antigravity, codex, and custom executors away from Claude model IDs.
+func TestBuild_Plan_ModelRecommendationScopedToImplementExecutor(t *testing.T) {
+	base, err := Build("plan", Trigger{
+		IssueNumber: 7,
+		IssueTitle:  "Plan a refactor",
+		Repo:        "x/y",
+	})
+	if err != nil {
+		t.Fatalf("Build default: %v", err)
+	}
+	for _, agent := range []string{"claude-code", "claudecode", " claude-code "} {
+		got, err := Build("plan", Trigger{
+			IssueNumber:            7,
+			IssueTitle:             "Plan a refactor",
+			Repo:                   "x/y",
+			ImplementExecutorAgent: agent,
+			ImplementExecutorModel: "claude-opus-4-8",
+		})
+		if err != nil {
+			t.Fatalf("Build %q: %v", agent, err)
+		}
+		if got != base {
+			t.Errorf("agent %q changed default plan prompt bytes", agent)
+		}
+	}
+
+	cases := []struct {
+		name       string
+		agent      string
+		model      string
+		wantSubstr []string
+		wantAbsent []string
+	}{
+		{
+			name:  "antigravity with spec default model",
+			agent: "antigravity",
+			model: "gemini-4-hydrogen-low",
+			wantSubstr: []string{
+				"Model recommendation",
+				"The implement stage runs on `antigravity` (`agy`)",
+				"gemini-4-neon-medium",
+				"do NOT recommend Claude or OpenAI model ids",
+				"executor.model: gemini-4-hydrogen-low",
+				"model_recommendation",
+				"implement_model",
+				"complexity_assessed",
+				"low | medium | high",
+				"operator",
+				"override",
+				"#1013",
+			},
+			wantAbsent: []string{
+				"e.g. claude-opus-4-8",
+			},
+		},
+		{
+			name:  "codex without spec default model",
+			agent: "codex",
+			wantSubstr: []string{
+				"Model recommendation",
+				"The implement stage runs on `codex`",
+				"gpt-6.2-sol",
+				"do NOT recommend Claude or Gemini model ids",
+				"model_recommendation",
+				"implement_model",
+				"complexity_assessed",
+				"#1013",
+			},
+			wantAbsent: []string{
+				"e.g. claude-opus-4-8",
+				"This workflow declares implement `executor.model:",
+			},
+		},
+		{
+			name:  "custom non-claude executor",
+			agent: "custom-harness",
+			model: "custom-pro",
+			wantSubstr: []string{
+				"The implement stage runs on `custom-harness`",
+				"do NOT recommend an incompatible Claude-only model id",
+				"executor.model: custom-pro",
+			},
+			wantAbsent: []string{
+				"e.g. claude-opus-4-8",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := Build("plan", Trigger{
+				IssueNumber:            7,
+				IssueTitle:             "Plan a refactor",
+				Repo:                   "x/y",
+				ImplementExecutorAgent: tc.agent,
+				ImplementExecutorModel: tc.model,
+			})
+			if err != nil {
+				t.Fatalf("Build(%q): %v", tc.agent, err)
+			}
+			for _, w := range tc.wantSubstr {
+				if !strings.Contains(got, w) {
+					t.Errorf("plan prompt for %q missing %q", tc.agent, w)
+				}
+			}
+			for _, bad := range tc.wantAbsent {
+				if strings.Contains(got, bad) {
+					t.Errorf("plan prompt for %q must not contain %q", tc.agent, bad)
+				}
+			}
+		})
+	}
+}
+
 // TestBuild_Plan_StructuredOutputParkViaFile pins the defensive sentence
 // (#1325): the structured-output channel constrains the PLAN artifact only, so
 // to PARK the planner must still write the clarification_request to the plan

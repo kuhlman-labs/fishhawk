@@ -94,6 +94,10 @@ class WorkflowContracts(unittest.TestCase):
         self.assertNotIn("if", fact_steps[0])
         self.assertNotIn("continue-on-error", fact_steps[0])
         self.assertIn("command -v zsh", commands)
+        install_zsh, = (s["run"] for s in jobs["repository-checks"]["steps"]
+                        if "command -v zsh" in s.get("run", ""))
+        shim_install, = (s for s in jobs["go-test"]["steps"] if s.get("run") == install_zsh)
+        self.assertEqual(shim_install["if"], "matrix.leg == 'backend-rest'")
         self.assertIn('scripts/check-review-prompt-eval --base "$BASE_SHA"', commands)
         for job in ["publish-backend", "publish-gate"]:
             self.assertIn("ci-pass", jobs[job]["needs"])
@@ -290,6 +294,28 @@ class WorkflowContracts(unittest.TestCase):
         self.assertEqual(set(jobs["apply"]["needs"]), {"protections", "validate"})
         self.assertNotIn("id-token", jobs["protections"]["permissions"])
         self.assertIn("scripts/check-deploy-environment.py", jobs["protections"]["steps"][-1]["run"])
+
+    def test_runner_action_pins_antigravity_cli_and_gates_credentials(self):
+        action = yaml.load((ROOT / "runner/action.yml").read_text(), Loader=yaml.BaseLoader)
+        inputs = action["inputs"]
+        self.assertIn("antigravity", inputs["agent"]["description"])
+        self.assertIn("gemini-api-key", inputs)
+
+        steps = action["runs"]["steps"]
+        install = next((s for s in steps if s.get("name") == "Install Antigravity CLI"), None)
+        self.assertIsNotNone(install, "runner/action.yml must define Install Antigravity CLI step")
+        self.assertEqual(install["if"], "${{ inputs.agent == 'antigravity' }}")
+        run_script = install["run"]
+        self.assertIn('AGY_VERSION="1.5.25"', run_script)
+        self.assertIn("sha512=", run_script)
+        self.assertIn("GITHUB_PATH", run_script)
+        self.assertNotIn("install.sh", run_script, "must pin immutable release archives, not floating install.sh")
+
+        runner_step = next(s for s in steps if s.get("name") == "Run fishhawk-runner")
+        env = runner_step["env"]
+        self.assertEqual(env["ANTHROPIC_API_KEY"], "${{ inputs.agent == 'claude-code' && inputs.anthropic-api-key || '' }}")
+        self.assertEqual(env["OPENAI_API_KEY"], "${{ inputs.agent == 'codex' && inputs.openai-api-key || '' }}")
+        self.assertEqual(env["GEMINI_API_KEY"], "${{ inputs.agent == 'antigravity' && inputs.gemini-api-key || '' }}")
 
 
 class ImageFreshness(unittest.TestCase):

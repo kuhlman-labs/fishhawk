@@ -17072,3 +17072,35 @@ func TestAmendmentPark_RunnerOrder_ParkRefused_FailedReport_EmptyDiff_FailsC(t *
 		t.Fatalf("stage = %q category %v, want failed C", st.State, st.FailureCategory)
 	}
 }
+
+func TestTraceManifestAgent(t *testing.T) {
+	bundleWithAgent := func(agent string) []byte {
+		return packManifestBundle(t, bundle.Manifest{
+			BundleSchema: "v1",
+			Agent:        agent,
+			GeneratedAt:  time.Now().UTC().Format(time.RFC3339),
+		})
+	}
+	tests := []struct {
+		name string
+		body []byte
+		want string
+	}{
+		{name: "claude-code", body: bundleWithAgent("claude-code"), want: "claude-code"},
+		{name: "codex", body: bundleWithAgent("codex"), want: "codex"},
+		{name: "antigravity", body: bundleWithAgent("antigravity"), want: "antigravity"},
+		{name: "empty", body: bundleWithAgent(""), want: ""},
+		{name: "alias omitted", body: bundleWithAgent("claudecode"), want: ""},
+		{name: "case sensitive", body: bundleWithAgent("Antigravity"), want: ""},
+		{name: "whitespace omitted", body: bundleWithAgent(" antigravity "), want: ""},
+		{name: "unknown omitted", body: bundleWithAgent("not-a-provider"), want: ""},
+		{name: "unreadable bundle", body: []byte("not-gzip"), want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := traceManifestAgent(tt.body); got != tt.want {
+				t.Fatalf("traceManifestAgent = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

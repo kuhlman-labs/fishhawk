@@ -42,7 +42,7 @@ confusing failure rather than as a missing dependency.
 | [Go](https://go.dev/dl/) 1.27.0 or newer | Every module in the workspace declares `go 1.27.0`; an older toolchain refuses the build outright | `go version` |
 | A container runtime with Compose v2 | `make up` shells to `docker compose up -d` for Postgres and RustFS | `docker compose version` |
 | `make` | The repository's loops are Makefile targets | `make --version` |
-| The [Claude Code](https://claude.com/claude-code) CLI on `PATH` as `claude`, with `ANTHROPIC_API_KEY` exported | The runner spawns that binary for the default `claude-code` executor and reads that variable for the key | `claude --version` |
+| Your configured coding-agent CLI on `PATH`: [Claude Code](https://claude.com/claude-code) (`claude` + `ANTHROPIC_API_KEY`, the default), Codex (`codex` + `OPENAI_API_KEY`), or Antigravity (`agy` + `GEMINI_API_KEY` or host Google Account login) | The runner spawns the binary matching the stage's `executor.agent` (`claude-code`, `codex`, or `antigravity`) and reads its provider API key variable | `claude --version` (or `codex --version` / `agy --version`) |
 | [`gh`](https://cli.github.com/), authenticated | `fishhawk run start --issue` shells to `gh issue view` to ship the issue body inline | `gh auth status` |
 
 One nuance on the last row: the issue fetch is **best-effort**. A missing or
@@ -633,9 +633,12 @@ fishhawk run retry <plan-stage-id>
 ```
 
 `run retry` takes a **stage** id, not a run id. If it times out repeatedly with
-no agent output, check that `claude` is on `PATH` and `ANTHROPIC_API_KEY` is
-exported in the shell you ran `fishhawk runner start` from — the runner spawns
-that binary and reads that variable, and neither is inherited from the backend.
+no agent output, check that the CLI for your configured `executor.agent` is on
+`PATH` and its credential is available in the shell you ran
+`fishhawk runner start` from (`claude` + `ANTHROPIC_API_KEY` by default,
+`codex` + `OPENAI_API_KEY`, or `agy` + `GEMINI_API_KEY` or host Google Account
+login) — the runner spawns that binary and reads that variable, and neither is
+inherited from the backend.
 
 ## Where to go next
 

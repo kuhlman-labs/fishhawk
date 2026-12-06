@@ -19,8 +19,7 @@ import (
 )
 
 // requireZsh skips a test that needs the real evaluator when zsh is absent
-// (CI's ubuntu Go legs). The fail-closed vehicles use a fake /bin/sh shell
-// instead, so they run everywhere.
+// from PATH. The fail-closed tests use a fake /bin/sh shell.
 func requireZsh(t *testing.T) {
 	t.Helper()
 	if _, err := exec.LookPath("zsh"); err != nil {

@@ -12,7 +12,7 @@ import {
   type TrailerData,
 } from './transcript-bundle';
 import {
-  describeEvent,
+  describeEvents,
   totalTokens,
   type ContentBlock,
   type DescribedEvent,
@@ -68,7 +68,7 @@ export function TranscriptSection({ stageId }: Props) {
         }
         const lines: BundleLine[] = await parseBundle(res.body);
         if (cancelled) return;
-        const events = eventLines(lines).map(describeEvent);
+        const events = describeEvents(eventLines(lines));
         setState({
           kind: 'ok',
           manifest: findManifest(lines),
