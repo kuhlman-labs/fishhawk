@@ -2745,6 +2745,25 @@ func TestMergeRun_MergeCandidate_UnverifiedRefused(t *testing.T) {
 	}
 }
 
+// An unresolved scenario chain can require a pass without any base merge.
+func TestMergeRun_UnresolvedScenarioNeedsExactHeadPass(t *testing.T) {
+	t.Parallel()
+	g := newMCGateFixture(t, mcvUndelegatedSpecYAML)
+	scHeadRow(g.mcvFixture, "pull_request_opened", scS)
+	scScenario(g.mcvFixture, mcvHead, nil)
+
+	env := g.assertRefused(t, g.post(t), http.StatusConflict, mergeCodeCandidateUnverified)
+	if env.Error.Details["cause"] != mergeCandidateCauseBaseAdvance ||
+		env.Error.Details["next_step"] != "fishhawk_rebase_run_branch" {
+		t.Fatalf("unexpected refusal details: %v", env.Error.Details)
+	}
+	for _, want := range []string{mcvHead, "for this exact SHA", "unresolved scenario chain", "fishhawk_rebase_run_branch"} {
+		if !strings.Contains(env.Error.Message, want) {
+			t.Errorf("refusal %q missing %q", env.Error.Message, want)
+		}
+	}
+}
+
 // TestMergeRun_OperatorVouchedBaseMergeNeedsPass pins ADR-090 D8 Amendment 1
 // (#4368) through the real merge handler: the chain carries a runner-gated
 // head P and an operator vouch for the live head, and the stub's P...head
@@ -2765,9 +2784,8 @@ func TestMergeRun_OperatorVouchedBaseMergeNeedsPass(t *testing.T) {
 			d["next_step"] != "fishhawk_rebase_run_branch" || d["head_sha"] != mcvHead {
 			t.Errorf("details = %v, want cause base_advance, verify_state unverified, next_step fishhawk_rebase_run_branch, head %s", d, mcvHead)
 		}
-		// C1: the message reads correctly for an operator-vouched base merge.
-		if !strings.Contains(env.Error.Message, "operator-vouched merge") {
-			t.Errorf("message does not name the operator-vouched merge: %q", env.Error.Message)
+		if !strings.Contains(env.Error.Message, mcvHead) {
+			t.Errorf("message does not identify the head that needs verification: %q", env.Error.Message)
 		}
 	})
 	t.Run("passed on exactly that head admits", func(t *testing.T) {
