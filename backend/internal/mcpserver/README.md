@@ -1467,7 +1467,7 @@ Every local spawn path runs a stage under the provider its cached workflow decla
 |---|---|
 | `kind` other than `agent` | no flag (runner default) |
 | empty `ref` | no flag (runner default) |
-| `claude-code`, `codex` | itself |
+| `claude-code`, `codex`, `antigravity` | itself |
 | `claudecode` | `claude-code` (the alias `adapterForImplementAgent` already treats as the Claude adapter) |
 | anything else | `unsupported_executor_agent` refusal naming the run, stage, value and supported providers |
 

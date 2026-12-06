@@ -2051,7 +2051,7 @@ func driveDecisionActions(state string, runID uuid.UUID, workingDir string) *Nex
 		return &NextActions{State: state, Actions: []SuggestedAction{{
 			Action:       "fishhawk_cancel_run",
 			Params:       params,
-			Precondition: "the dispatchable stage declares an executor agent outside the supported providers (claude-code, codex); no act was recorded and no runner was spawned, so the stage stays parked",
+			Precondition: "the dispatchable stage declares an executor agent outside the supported providers (claude-code, codex, antigravity); no act was recorded and no runner was spawned, so the stage stays parked",
 			Consumes:     consumesNone,
 			Reason:       "correct executor.agent in the workflow source, cancel this run, then start a new one with fishhawk_start_run (consumes a new run); or leave it parked and invoke fishhawk-runner directly with --agent to run this stage under a supported provider",
 		}}}
