@@ -33,6 +33,8 @@ If the intent is ambiguous between process and k8s, use the process mode (`up`) 
 
 Plain `up` is a **no-op when fishhawkd is already running** — it prints `fishhawkd already running` and does not rebuild. To pick up code changes, use `reload`.
 
+Reload checks MCP shim registration before the final guards and teardown. It bounds the `claude mcp get fishhawk` probe and carries the result into startup. A timeout or unusable answer leaves registration undetermined. See the [probe contract](../../../scripts/README.md#bounded-registration-probe-4875).
+
 ## 2. Preflight (run before `up`/`reload`/`k8s`)
 
 ```sh
@@ -74,6 +76,7 @@ curl -fsS "http://${FISHHAWKD_ADDR:-localhost:8080}/healthz" | python3 -m json.t
 One short block: mode, URL, pid, `git_sha`, which binaries rebuilt, and **the MCP banner verbatim if one printed** — it is the only thing the user must act on:
 - `ACTION REQUIRED` / shim-rebuilt banner → the user must reconnect their MCP client (`/mcp` in Claude Code).
 - auto-swap / `schema_major_shim` → expectation only; verify with `fishhawk_doctor` (`spec.valid: true`) or a version-returning tool reflecting the new GitSHA. If stale: `bin/fishhawk-mcp-shim --status`, then reconnect the MCP client.
+- An ordinary MCP rebuild with undetermined registration prints `VERIFY`. Call a version-returning MCP tool and compare its GitSHA with the new build. If it still reports the old SHA, inspect `bin/fishhawk-mcp-shim --status` and reconnect the client.
 - `fishhawk-runner` is spawned fresh from `bin/` per stage, and `reload` rebuilds it (`--all`). If the change touched runner stages, confirm `bin/fishhawk-runner version` shows the new GitSHA. Never restart fishhawkd alone: a stale runner silently ignores new stage instructions (#4183).
 
 ## Troubleshooting

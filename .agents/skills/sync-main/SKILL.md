@@ -72,5 +72,6 @@ scripts/dev post-merge <issue-number-if-known> --start-deps
 - **fishhawk-mcp:** relay the closing banner verbatim.
   - `auto-swap` / `schema_major_shim`: this is an expectation, not a confirmed swap. Confirm with `fishhawk_doctor` or a version-returning MCP call showing the new GitSHA. If it is stale, run `bin/fishhawk-mcp-shim --status`, then the user reconnects the MCP client.
   - `ACTION REQUIRED` / shim rebuilt: the user must reconnect their MCP client (`/mcp` in Claude Code).
+  - An ordinary MCP rebuild can print `VERIFY` when the bounded registration probe was inconclusive before teardown. Check the GitSHA with a version-returning MCP call. If it is stale, inspect `bin/fishhawk-mcp-shim --status` and reconnect.
 
 Report: the new HEAD, which branches were pruned, the healthz SHA, and the banner. Flag anything you held back.
