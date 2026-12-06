@@ -132,11 +132,14 @@ reviewable proposals to improve the process. Intervention counts, waiting time
 and active human effort are different quantities; fewer interventions alone do
 not prove better outcomes. This advances V3 and T12 without adding an alpha exit
 criterion. Evidence-based crew selection is later depth, not an alpha blocker.
-The concrete proposals are drafts: [ADR-127 / #4880](https://github.com/kuhlman-labs/fishhawk/issues/4880)
-(interventions), [ADR-128 / #4881](https://github.com/kuhlman-labs/fishhawk/issues/4881)
-(process improvements), and [ADR-129 / #4882](https://github.com/kuhlman-labs/fishhawk/issues/4882)
-(crew recommendations). Existing rules for human adoption, protected judges and
-self-improvement enablement still govern; this direction grants no new authority.
+Three accepted decisions govern this direction.
+[ADR-127](../docs/adr/127-captain-interventions-by-cause.md) makes intervention
+tracking a scoped alpha candidate under T8/T12 and V3. [#4880](https://github.com/kuhlman-labs/fishhawk/issues/4880)
+[ADR-128](../docs/adr/128-process-improvement-proposals.md) defines process
+improvement proposals. Neither decision adds an alpha exit criterion. [#4881](https://github.com/kuhlman-labs/fishhawk/issues/4881)
+The first crew-recommendation slice under [ADR-129](../docs/adr/129-crew-configuration-suggestions.md)
+depends on the product evidence contract. Existing rules for human adoption,
+protected judges and self-improvement enablement still govern. [#4882](https://github.com/kuhlman-labs/fishhawk/issues/4882)
 
 Project coordination proceeds from visibility to coordinated execution, with
 coordinated releases considered only after delivery and partial-failure recovery
@@ -144,10 +147,11 @@ have been demonstrated. **Revisit trigger:** a concrete product change spanning
 at least two repositories demonstrates recurring manual coordination that the
 existing campaign surfaces cannot represent. Record the example and the expected
 reduction in coordination work before prioritizing implementation. Until then,
-project work advances a later phase (V5, D9). Its proposed architecture is
-[ADR-130 / #4883](https://github.com/kuhlman-labs/fishhawk/issues/4883), pending
-ratification; coordinated execution needs its own authorization and recovery
-decision before it can ship.
+project work advances a later phase (V5, D9). The accepted
+[ADR-130](../docs/adr/130-cross-repository-project-coordination.md) sets
+constraints on any project feature. Coordinated execution needs its own ADR
+covering authorization and recovery before it can ship. Coordinated releases
+also require their own ADR. [#4883](https://github.com/kuhlman-labs/fishhawk/issues/4883)
 
 ---
 
@@ -275,3 +279,7 @@ improvement direction. The alpha done-means are unchanged. ADR-127–130 remain
 draft proposals; this charter amendment does not ratify their technical decisions
 or enable new runtime capabilities. The amendment takes effect after merge as
 specified above.
+
+**Amendment 2026-12-06.** Section 2 now reflects the 2026-11-04 acceptance of
+ADR-127 through ADR-130 and records the delivery prerequisites for crew
+recommendations and cross-repository coordination.
