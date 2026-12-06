@@ -25,6 +25,10 @@ Agent-evaluation harness. Two families live here:
   `catchrategate` command. See
   [Plan-review catch-rate gate](#plan-review-catch-rate-gate-e554--2245).
 
+[The matched implementer brief pilot](trials/brief/README.md) replays two
+historical plans against their pre-change trees, captures independent blinded
+review inputs and scores the paired receipts (#6114).
+
 ---
 
 ## Why these two corpora exist

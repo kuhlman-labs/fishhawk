@@ -45,6 +45,23 @@ owns the rebuild/activation tables, guards, flags and their residuals.
   scratch worktree, verify it and re-dispatch; never switch the run's lineage
   checkout underneath it. [runner bootstrap procedure](../../runner/README.md), #3086.
 
+## Host capacity for three concurrent implements
+
+The feature and routine workflows allow three concurrent implement stages
+(#5690). Each container gate has a private verify lock, lint cache and Postgres
+service. One verify was measured at about 4.2 GiB and 12 of 14 cores. Allocate
+at least 20 GiB to Docker Desktop and at least five host slots so plans,
+acceptance and verify passes have room alongside the three implements.
+Set host capacity through `FISHHAWK_HOST_CAPACITY` or the dispatcher's ADR-094
+A5 declaration. If setting a separate dispatcher limit, allow at least five
+in flight. `scripts/dev` translates `FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT` to
+`fishhawk-mcp host-dispatch --max-in-flight`. With the setting unset, the
+dispatcher uses the governing host capacity.
+
+Merge-candidate verification still serializes on `local-verify:<host>`.
+Acceptance has its own concurrency limit. Wait for an overlapping implement
+to finish before merging its competing PR (#4083).
+
 ## Host and container diagnostics
 
 - Check uptime/core count before attributing unrelated test failures to code.
