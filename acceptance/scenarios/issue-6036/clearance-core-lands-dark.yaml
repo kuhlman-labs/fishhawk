@@ -1,0 +1,14 @@
+id: scenario:issue-6036/clearance-core-lands-dark
+statement: No plan upload or scope amendment request produces a watch_clearance_answered audit row or a clearance-initiated dispatch hold, because nothing calls the clearance core in this phase.
+verify_hint: 'HTTP surface: after a plan upload on a run in the preview, GET /v0/runs/{run_id}/audit with an operator token carries no watch_clearance_answered entry and GET /v0/runs/{run_id} shows no dispatch_hold set by the watch.'
+steps: 1) POST /v0/dev/fixtures {"scenario":"plan-gate-parked"} (a run whose plan stage is parked at the plan gate); mint a run-bound fhm_ token. 2) GET /v0/runs/{run}/audit?limit=500, ?category=watch_clearance_answered and ?category=run_dispatch_hold_set. 3) GET /v0/runs/{run}. 4) GET /v0/audit?category=watch_clearance_answered&limit=500 and ?category=run_dispatch_hold_set across every run seeded in this session (plan-gate-parked, acceptance-dispatched, implement-running). 5) In the sanctioned checkout, grep for callers of watchClearance* outside watch_clearance*/watch_overlap files.
+assertions:
+    expected: No watch_clearance_answered row and no clearance-initiated hold
+    observed_at_record: watch_clearance_answered is a known category (200) with no items on the run or the global feed. No run_dispatch_hold_set rows; no dispatch_hold on the run. The only production caller outside the clearance files is the reads.go withhold filter; no plan or scope-amendment hook calls the core.
+    repro_handle: GET /v0/audit?category=watch_clearance_answered
+origin:
+    issue: 6036
+    pr: 6068
+    run_id: ca52f2d9-7cc4-4864-98fd-082dc94778f3
+    head_sha: 9ced98e4ca56ed6e8ad67306d6bfc9ff5a0d790e
+    recorded_at: 2026-12-04T17:51:24Z
