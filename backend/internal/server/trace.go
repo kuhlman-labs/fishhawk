@@ -256,6 +256,32 @@ func (s *Server) handleShipTrace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Resolve the stage before any side effect (#5587): a holder of run A's
+	// signing key must not store a trace, append audit/cost/isolation/
+	// counterfactual records, or transition a stage belonging to run B. When
+	// RunRepo is wired, a missing or foreign stage is refused with 404
+	// stage_not_found, and an unexpected lookup error fails closed.
+	if s.cfg.RunRepo != nil {
+		stage, err := s.cfg.RunRepo.GetStage(r.Context(), stageID)
+		if err != nil {
+			if errors.Is(err, run.ErrNotFound) {
+				s.writeError(w, r, http.StatusNotFound, "stage_not_found",
+					"stage does not exist",
+					map[string]any{"stage_id": stageID.String()})
+				return
+			}
+			s.writeError(w, r, http.StatusInternalServerError, "internal_error",
+				"load stage failed", map[string]any{"error": err.Error()})
+			return
+		}
+		if stage == nil || stage.RunID != runID {
+			s.writeError(w, r, http.StatusNotFound, "stage_not_found",
+				"stage does not belong to the supplied run",
+				map[string]any{"stage_id": stageID.String(), "run_id": runID.String()})
+			return
+		}
+	}
+
 	contentHash := sha256Hex(body)
 	ref := tracestore.BundleRef{
 		RunID:       runID,
