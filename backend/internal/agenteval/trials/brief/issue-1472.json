@@ -1,0 +1,69 @@
+{
+  "approach": [
+    {
+      "description": "In backend/internal/prompt/prompt.go buildPlan(), add a new decomposition guidance bullet alongside the existing Cross-slice seam rule and Per-slice coupling rule (around lines 1390-1392). State the Single-owner file rule explicitly: every file path appears in EXACTLY ONE sub-plan's scope.files; the decomposition validator rejects any plan where a file is scoped by two or more slices ('file X is scoped by multiple slices … keep all edits to one file in a single slice or re-slice along file boundaries'). Give the resolution: when an early slice needs a file ONLY as a 'so the slice compiles' shim while a later slice owns its substantive change, prefer making the early change additive/backward-compatible so the shim edit is unnecessary; otherwise move the whole file into the slice that owns its substantive change.",
+      "step": 1
+    },
+    {
+      "description": "In backend/internal/prompt/prompt_test.go, extend/add a plan-prompt assertion (mirroring existing buildPlan content tests) that the built plan_stage prompt contains the new single-owner-file guidance anchor. Done-means test: fails on a dropped or comment-only edit.",
+      "step": 2
+    },
+    {
+      "description": "In backend/internal/server/plan.go runPlanReviews(), at the plan.Parse failure branch (lines 951-958): replace the stale comment and emit a terminal plan_review_failed audit entry before returning false — planreview.ReviewFailedPayload{Reason: err.Error(), Authority: authority}, json.Marshal, append via s.cfg.AuditRepo.AppendChained with Category 'plan_review_failed', system ActorKind, mirroring the plan_review_skipped emission at lines 922-940 (guard AuditRepo != nil, WARN-log and continue on append error). No MCP change needed: reviewStatusFor maps it to 'failed' (review.go:411) and decodeFailedReviews surfaces the Reason.",
+      "step": 3
+    },
+    {
+      "description": "In backend/internal/server/plan_test.go, add a behavioral test (mirroring TestShipPlan_ReviewAgents_Gating_NilReviewer_SkippedAudit) with a wired stub reviewer that ships a schema-valid plan whose decomposition scopes one file into two sub-plans. Assert exactly one plan_review_failed entry whose Reason contains 'scoped by multiple slices' and 're-slice along file boundaries', and zero plan_reviewed entries.",
+      "step": 4
+    },
+    {
+      "description": "Run scripts/test single -run on ./backend/internal/prompt/ and ./backend/internal/server/, golangci-lint on the two touched packages, then scripts/test verify on the affected modules.",
+      "step": 5
+    }
+  ],
+  "generated_by": {
+    "agent": "claude-code",
+    "model": "claude-opus-4-8",
+    "timestamp": "2026-06-29T00:00:00Z"
+  },
+  "plan_version": "standard_v1",
+  "predicted_runtime_confidence": "medium",
+  "predicted_runtime_minutes": 13,
+  "risks_and_assumptions": [
+    "handleShipPlan validates schema-only and does NOT run semanticCheck, so a cross-slice-shared-file decomposition is schema-valid, parks at awaiting_approval, and only fails at plan.Parse in runPlanReviews — verified by reading plan.go:275 (plan.Validate) versus backend/internal/plan/validate.go semanticCheck/checkCrossSliceSharedFiles (run only by plan.Parse). The new plan_test.go test reaches exactly this state and would fail if ship-time validation were tightened to reject it earlier.",
+    "The existing MCP reviewStatusFor already maps a plan_review_failed audit entry to status 'failed' and decodeFailedReviews projects its Reason into the synthesized review verdict (backend/cmd/fishhawk-mcp/review.go:411 and :199-233), so emitting the entry is sufficient to surface the validator message via fishhawk_get_run_status / fishhawk_await_review with no MCP-side change. Concrete check: the new server test asserts the entry payload; the unchanged review.go decode path retains its own coverage.",
+    "Emitting plan_review_failed at plan.go:951 is correct only when a reviewer was actually configured and wired — by that line the reviewersCfg.AgentCount()>0 guard (plan.go:908) and the defaultPlanReviewer()!=nil guard (plan.go:922, which otherwise emits plan_review_skipped and returns) have both passed, so the entry is never emitted when no review was configured (status legitimately stays 'none').",
+    "This PR addresses defect 2 by surfacing the failure at the review status (the issue's chosen approach), not by tightening handleShipPlan to reject the invalid decomposition at ship time. Tightening ship-time validation would be a larger behavioral change (failing the plan stage rather than parking it) and is out of scope here; if desired it is a separate follow-up."
+  ],
+  "scope": {
+    "estimated_lines_changed": 90,
+    "files": [
+      {
+        "operation": "modify",
+        "path": "backend/internal/prompt/prompt.go"
+      },
+      {
+        "operation": "modify",
+        "path": "backend/internal/prompt/prompt_test.go"
+      },
+      {
+        "operation": "modify",
+        "path": "backend/internal/server/plan.go"
+      },
+      {
+        "operation": "modify",
+        "path": "backend/internal/server/plan_test.go"
+      }
+    ]
+  },
+  "summary": "Close two related plan-decomposition defects. (1) Add explicit plan-agent prompt guidance that each file path appears in EXACTLY ONE sub-plan's scope.files — when an early slice needs a file only as a compile shim, prefer making the early change additive/backward-compatible so the shim is unnecessary, otherwise move the whole file into the slice that owns its substantive change. This pre-empts the recurrent decomposition that scopes one file into two slices (runs d0d78b93/#1445, b522fec1/#1446), which the validator rejects with 'file X is scoped by multiple slices … re-slice along file boundaries'. (2) Surface the resulting parse failure instead of leaving the review silently hung. Today handleShipPlan validates schema-only (plan.Validate, plan.go:275), so a cross-slice-shared-file decomposition parks at awaiting_approval and only fails at plan.Parse inside runPlanReviews (plan.go:951), which WARN-logs and returns false BEFORE emitting any audit entry — so reviewStatusFor resolves to 'none' and fishhawk_await_review returns status:none with no actionable signal. Fix: on that parse failure, emit a terminal plan_review_failed audit entry carrying the validator message, reusing the existing failed-status machinery (review.go:411 / decodeFailedReviews) so the operator sees status 'failed' plus the re-slice instruction in fishhawk_get_run_status / fishhawk_await_review without log-diving.",
+  "ticket_reference": {
+    "id": "kuhlman-labs/fishhawk#1472",
+    "type": "github_issue",
+    "url": "https://github.com/kuhlman-labs/fishhawk/issues/1472"
+  },
+  "verification": {
+    "rollback_plan": "Revert the PR. The change is purely additive: prompt prose, a new plan_review_failed audit entry on a path that previously emitted nothing, and two tests. No schema change, no data migration, no HTTP-surface or status-enum change (the 'failed' plan_review_status value already exists), so a revert fully restores prior behavior.",
+    "test_strategy": "Two behavioral tests, one per fix. (a) Prompt done-means test (#1169): a backend/internal/prompt/prompt_test.go assertion that the built plan_stage prompt string contains the new single-owner-file guidance anchor — fails on a dropped or comment-only edit where the pre-PR presence gate would pass. (b) Per-failure-mode test (#1182) for the surfacing fix: a backend/internal/server/plan_test.go test that ships a schema-valid plan whose decomposition partitions one file into two slices, with a wired stub reviewer, and asserts exactly one plan_review_failed audit entry whose payload Reason contains both 'scoped by multiple slices' and 're-slice along file boundaries', and that zero plan_reviewed entries exist. The end-to-end surfacing chain (audit entry -> reviewStatusFor 'failed' -> fishhawk_get_run_status / fishhawk_await_review) reuses the existing MCP failed-status decode (review.go:411, decodeFailedReviews) which already has its own coverage and is unchanged by this PR, so the new server-side test plus the unchanged MCP decode together prove the operator-facing surfacing. Run via scripts/test single -run on ./backend/internal/prompt/ and ./backend/internal/server/, then golangci-lint on the two touched packages, then scripts/test verify on the affected modules."
+  }
+}
