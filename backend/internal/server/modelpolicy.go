@@ -257,7 +257,8 @@ type modelResolvedPayload struct {
 
 // AllowedModels is the per-adapter allowed-model policy sourced from deployment
 // config (ParseAllowedModels). It maps an adapter name (claudecode | codex |
-// anthropic) to the set of model ids the operator permits for that adapter.
+// antigravity | anthropic) to the set of model ids the operator permits for
+// that adapter.
 //
 // An adapter with no configured set — or an empty whole policy — FAILS OPEN:
 // IsAllowed returns true for any model, byte-identical to today's behavior
@@ -551,20 +552,23 @@ func (s *Server) gateResolveImplementModel(ctx context.Context, runRow *run.Run,
 
 // adapterForImplementAgent maps an implement stage's executor.agent id to the
 // AllowedModels adapter key the gate validates against. The workflow spec's
-// implement executor names the agent id ("claude-code" | "codex"; runner
-// --agent default is "claude-code"), while the allow-list — and the reviewer
-// `provider` vocabulary — key on the adapter name ("claudecode" | "codex" |
-// "anthropic"). An empty/absent agent therefore maps to "claudecode" (the
-// default spawn's adapter); an unrecognized id passes through verbatim so a
-// future agent keys its own configured set rather than silently failing open
-// under a mismatched key. This is the deterministic bridge that keeps the gate
-// validating against the operator's configured set for the run's real adapter.
+// implement executor names the agent id ("claude-code" | "codex" |
+// "antigravity"; runner --agent default is "claude-code"), while the allow-list
+// — and the reviewer `provider` vocabulary — key on the adapter name
+// ("claudecode" | "codex" | "antigravity" | "anthropic"). An empty/absent agent
+// therefore maps to "claudecode" (the default spawn's adapter); an unrecognized
+// id passes through verbatim so a future agent keys its own configured set
+// rather than silently failing open under a mismatched key. This is the
+// deterministic bridge that keeps the gate validating against the operator's
+// configured set for the run's real adapter.
 func adapterForImplementAgent(agent string) string {
 	switch strings.TrimSpace(agent) {
 	case "", "claude-code", "claudecode":
 		return "claudecode"
 	case "codex":
 		return "codex"
+	case "antigravity":
+		return "antigravity"
 	default:
 		return strings.TrimSpace(agent)
 	}

@@ -2592,7 +2592,7 @@ func traceManifestAgent(body []byte) string {
 		return ""
 	}
 	switch manifest.Agent {
-	case "claude-code", "codex":
+	case "claude-code", "codex", "antigravity":
 		return manifest.Agent
 	default:
 		return ""
