@@ -473,7 +473,7 @@ type FixupConcern struct {
 // something on a report surface (the PR body's `## Notes`, a run log) rather
 // than to change code. ID is the stable `ob-N` join key
 // (backend/internal/fixupobligation), Source names the routed channel the
-// instruction arrived on (`concern` | `operator_concern` | `reason`), and Text
+// instruction arrived on (`concern` | `operator_concern`), and Text
 // is the bounded excerpt. writeFixupReportObligations names each one to the
 // agent and requires a matching entry in the fix-up self-report sidecar —
 // necessary because the slim fix-up prompt renders NO PR-description block, so
