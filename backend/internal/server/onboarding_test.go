@@ -4110,10 +4110,11 @@ func TestReviewGroundingReadinessFor(t *testing.T) {
 			}
 			// The adapter table renders in BOTH postures — it is what an
 			// operator deciding whether to opt IN needs — and its vocabulary
-			// is closed at exactly these two rows.
+			// is closed at exactly these three rows.
 			want := []reviewGroundingAdapterBound{
 				{Adapter: "codex", Bound: reviewGroundingBoundConfined, Note: reviewGroundingCodexNote},
 				{Adapter: "claude", Bound: reviewGroundingBoundBlocklist, Note: reviewGroundingClaudeNote},
+				{Adapter: "antigravity", Bound: reviewGroundingBoundBlocklist, Note: reviewGroundingAntigravityNote},
 			}
 			if !reflect.DeepEqual(got.Adapters, want) {
 				t.Errorf("Adapters = %+v, want exactly %+v", got.Adapters, want)
@@ -4133,38 +4134,39 @@ func TestReviewGroundingReadinessFor(t *testing.T) {
 }
 
 // TestReviewGroundingReadiness_HonestLabelInvariant pins the asymmetry
-// backend/internal/reviewsandbox/README.md § "Reviewer read bounds (#2522) —
-// TWO mechanisms, NOT the same strength" forbids collapsing: the CLAUDE row is
-// a blocklist and its note makes NO confinement claim, while the CODEX row is
-// the one that actually has confinement. Labelling claude's tool-layer
-// blocklist as confinement would be the exact over-claim that epic removed, so
-// it is asserted here rather than left to prose.
+// backend/internal/reviewsandbox/README.md forbids collapsing: the CLAUDE and
+// ANTIGRAVITY rows are blocklists and their notes make NO confinement claim,
+// while the CODEX row is the one that actually has confinement.
 func TestReviewGroundingReadiness_HonestLabelInvariant(t *testing.T) {
 	for _, disabled := range []bool{true, false} {
 		got := reviewGroundingReadinessFor(disabled)
-		var codex, claude *reviewGroundingAdapterBound
+		var codex, claude, agy *reviewGroundingAdapterBound
 		for i := range got.Adapters {
 			switch got.Adapters[i].Adapter {
 			case "codex":
 				codex = &got.Adapters[i]
 			case "claude":
 				claude = &got.Adapters[i]
+			case "antigravity":
+				agy = &got.Adapters[i]
 			}
 		}
-		if codex == nil || claude == nil {
-			t.Fatalf("disabled=%v: both adapter rows must render, got %+v", disabled, got.Adapters)
+		if codex == nil || claude == nil || agy == nil {
+			t.Fatalf("disabled=%v: all three adapter rows must render, got %+v", disabled, got.Adapters)
 		}
-		if claude.Bound != reviewGroundingBoundBlocklist {
-			t.Errorf("disabled=%v: claude bound = %q, want %q — claude is NEVER confined",
-				disabled, claude.Bound, reviewGroundingBoundBlocklist)
-		}
-		if strings.Contains(strings.ToLower(claude.Note), "confin") {
-			t.Errorf("disabled=%v: the claude note claims confinement, which it does not have: %q",
-				disabled, claude.Note)
-		}
-		if !strings.Contains(claude.Note, "blocklist") || !strings.Contains(claude.Note, "defence-in-depth") {
-			t.Errorf("disabled=%v: the claude note must name its blocklist/defence-in-depth posture: %q",
-				disabled, claude.Note)
+		for _, bl := range []*reviewGroundingAdapterBound{claude, agy} {
+			if bl.Bound != reviewGroundingBoundBlocklist {
+				t.Errorf("disabled=%v: %s bound = %q, want %q — never confined",
+					disabled, bl.Adapter, bl.Bound, reviewGroundingBoundBlocklist)
+			}
+			if strings.Contains(strings.ToLower(bl.Note), "confin") {
+				t.Errorf("disabled=%v: the %s note claims confinement, which it does not have: %q",
+					disabled, bl.Adapter, bl.Note)
+			}
+			if !strings.Contains(bl.Note, "blocklist") || !strings.Contains(bl.Note, "defence-in-depth") {
+				t.Errorf("disabled=%v: the %s note must name its blocklist/defence-in-depth posture: %q",
+					disabled, bl.Adapter, bl.Note)
+			}
 		}
 		if codex.Bound != reviewGroundingBoundConfined {
 			t.Errorf("disabled=%v: codex bound = %q, want %q", disabled, codex.Bound, reviewGroundingBoundConfined)
@@ -4201,8 +4203,8 @@ func TestOnboardingReadiness_ReviewGrounding_NotInstalledStillCarriesRung(t *tes
 		t.Errorf("review_grounding.remediation = %q, want it to name FISHHAWKD_REVIEW_GROUNDING", rem)
 	}
 	adapters, _ := rg["adapters"].([]any)
-	if len(adapters) != 2 {
-		t.Errorf("review_grounding.adapters = %v, want the two-row table on the wire", rg["adapters"])
+	if len(adapters) != 3 {
+		t.Errorf("review_grounding.adapters = %v, want the three-row table on the wire", rg["adapters"])
 	}
 }
 
