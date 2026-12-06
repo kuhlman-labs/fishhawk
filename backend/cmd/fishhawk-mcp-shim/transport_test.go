@@ -1059,7 +1059,7 @@ func TestShimDefaultEnvFileBesideBinDir(t *testing.T) {
 // TestShimDefaultEnvFileReleaseLayoutSourcesNothing pins S0-1 end to end: a
 // release-style layout (no .git or scripts/dev beside bin/) sources nothing
 // from the default, and says so once with the --env-file remedy. It needs no
-// zsh, so it runs on CI's zsh-less legs. The "zsh-free PATH" arm runs on every
+// zsh. The "zsh-free PATH" arm runs on every
 // host: there, a shim that skipped the gate would reach the evaluator and say
 // "zsh not found on PATH" instead of the skip line.
 func TestShimDefaultEnvFileReleaseLayoutSourcesNothing(t *testing.T) {
