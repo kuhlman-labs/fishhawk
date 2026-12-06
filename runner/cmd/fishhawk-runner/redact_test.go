@@ -210,3 +210,147 @@ func TestScrubKnownString(t *testing.T) {
 		t.Errorf("hits = %+v", hits)
 	}
 }
+
+func agyAgentResponseDeltaEvent(convID string, stepIdx int, state, delta string) agent.Event {
+	step := map[string]any{
+		"step_index": stepIdx,
+		"state":      state,
+		"step_type":  "agent_response",
+	}
+	if delta != "" {
+		step["text_delta"] = delta
+	}
+	raw, err := json.Marshal(map[string]any{
+		"event":           "step_update",
+		"conversation_id": convID,
+		"step_update":     step,
+	})
+	if err != nil {
+		panic(err)
+	}
+	return agent.Event{Kind: "step_update", Payload: raw}
+}
+
+func TestRedactEvents_RedactsSplitAntigravityGoogleAPIKey(t *testing.T) {
+	// Construct the synthetic key at runtime so no literal secret token lives
+	// in source (diffsecrets / push protection).
+	p1 := "AI" + "zaSyD123"
+	p2 := "4567890abcdefghij"
+	p3 := "klmnopqrstuvwxyz12"
+	full := p1 + p2 + p3
+	if len(full) != 45 {
+		t.Fatalf("fixture sanity: len(full) = %d", len(full))
+	}
+
+	donePayload := json.RawMessage(`{"event":"step_update","conversation_id":"c1","step_update":{"step_index":5,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":120,"output_tokens":30}}}`)
+	events := []agent.Event{
+		agyAgentResponseDeltaEvent("c1", 5, "ACTIVE", "ran `echo "+p1),
+		agyAgentResponseDeltaEvent("c1", 5, "ACTIVE", p2),
+		agyAgentResponseDeltaEvent("c1", 5, "ACTIVE", p3+"` cleanly"),
+		{Kind: "step_update", Payload: donePayload},
+	}
+	origFirst := string(events[0].Payload)
+
+	got, hits := redactEvents(events)
+	if len(got) != len(events) {
+		t.Fatalf("len = %d, want %d", len(got), len(events))
+	}
+	if string(events[0].Payload) != origFirst {
+		t.Errorf("input slice mutated")
+	}
+	if findHitCount(hits, "google-api-key") != 1 {
+		t.Errorf("hits = %+v, want 1 google-api-key", hits)
+	}
+	for i, ev := range got {
+		s := string(ev.Payload)
+		for _, frag := range []string{full, p1, p2, p3} {
+			if strings.Contains(s, frag) {
+				t.Errorf("event[%d] leaked fragment %q: %s", i, frag, s)
+			}
+		}
+	}
+	if !strings.Contains(string(got[0].Payload), "ran `echo [REDACTED:google-api-key]") {
+		t.Errorf("event[0] missing coalesced redacted text: %s", got[0].Payload)
+	}
+	if !strings.Contains(string(got[3].Payload), `"input_tokens":120`) {
+		t.Errorf("DONE event usage metadata lost: %s", got[3].Payload)
+	}
+}
+
+func TestRedactEvents_RedactsSplitAntigravityOpenAIKeyWithInterleavedStderr(t *testing.T) {
+	head := "sk" + "-" + strings.Repeat("a", 16)
+	tail := strings.Repeat("b", 32)
+	events := []agent.Event{
+		agyAgentResponseDeltaEvent("c2", 0, "ACTIVE", "key="+head),
+		{Kind: "stderr", Payload: json.RawMessage(`{"text":"diagnostic note"}`)},
+		agyAgentResponseDeltaEvent("c2", 0, "DONE", tail+" ok"),
+	}
+
+	got, hits := redactEvents(events)
+	if findHitCount(hits, "openai-api-key") != 1 {
+		t.Errorf("hits = %+v, want 1 openai-api-key", hits)
+	}
+	for i, ev := range got {
+		s := string(ev.Payload)
+		for _, frag := range []string{head, tail} {
+			if strings.Contains(s, frag) {
+				t.Errorf("event[%d] leaked fragment %q: %s", i, frag, s)
+			}
+		}
+	}
+	if string(got[1].Payload) != `{"text":"diagnostic note"}` {
+		t.Errorf("interleaved stderr altered: %s", got[1].Payload)
+	}
+	if !strings.Contains(string(got[0].Payload), "key=[REDACTED:openai-api-key] ok") {
+		t.Errorf("event[0] missing redacted key text: %s", got[0].Payload)
+	}
+}
+
+func TestRedactEvents_LeavesCleanAntigravityDeltasByteIdentical(t *testing.T) {
+	events := []agent.Event{
+		agyAgentResponseDeltaEvent("c3", 1, "ACTIVE", "Hello "),
+		agyAgentResponseDeltaEvent("c3", 1, "ACTIVE", "world!"),
+		agyAgentResponseDeltaEvent("c3", 1, "DONE", ""),
+	}
+	got, hits := redactEvents(events)
+	if hits != nil {
+		t.Errorf("hits = %+v, want nil", hits)
+	}
+	for i := range events {
+		if string(got[i].Payload) != string(events[i].Payload) {
+			t.Errorf("clean event[%d] payload changed:\n got: %s\nwant: %s", i, got[i].Payload, events[i].Payload)
+		}
+	}
+}
+
+func TestScrubKnownEvents_RedactsSplitAntigravityKnownValue(t *testing.T) {
+	v := knownTestValue()
+	kv := knownTestSet(t, v)
+	mid := len(v) / 2
+	part1, part2 := v[:mid], v[mid:]
+
+	events := []agent.Event{
+		agyAgentResponseDeltaEvent("c4", 2, "ACTIVE", "bound="+part1),
+		agyAgentResponseDeltaEvent("c4", 2, "ACTIVE", part2+" end"),
+	}
+	orig0 := string(events[0].Payload)
+
+	got, hits := scrubKnownEvents(events, kv)
+	if string(events[0].Payload) != orig0 {
+		t.Errorf("input slice mutated")
+	}
+	if findHitCount(hits, "credential:ACC_TOKEN") != 1 {
+		t.Errorf("hits = %+v, want 1 credential:ACC_TOKEN", hits)
+	}
+	for i, ev := range got {
+		s := string(ev.Payload)
+		for _, frag := range []string{v, part1, part2} {
+			if strings.Contains(s, frag) {
+				t.Errorf("event[%d] leaked bound fragment %q: %s", i, frag, s)
+			}
+		}
+	}
+	if !strings.Contains(string(got[0].Payload), "bound=[REDACTED:credential:ACC_TOKEN] end") {
+		t.Errorf("event[0] missing scrubbed text: %s", got[0].Payload)
+	}
+}
