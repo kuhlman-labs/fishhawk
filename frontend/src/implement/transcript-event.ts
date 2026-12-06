@@ -1,5 +1,5 @@
 /*
- * Agent stream-json shape adapter (#218, Antigravity #6097).
+ * Agent stream-json shape adapter (#218, Antigravity #6097, coalescing #6134).
  *
  * Each captured event's `data` is the verbatim JSON line the agent
  * runtime emitted:
@@ -13,6 +13,12 @@
  * UI-ready shape — "what kind of turn is this, and what's the
  * shape of its body" — so the renderer is a simple switch over
  * known kinds and a default branch that surfaces the rest as raw.
+ *
+ * `describeEvents` projects an ordered slice of bundle lines,
+ * coalescing consecutive Antigravity `step_update` `agent_response`
+ * `text_delta` lines that share a `step_index` into a single
+ * Assistant turn (preserving final usage and duration from the
+ * `DONE` event).
  */
 
 import type { BundleLine } from './transcript-bundle';
@@ -153,6 +159,140 @@ function isAntigravityRecord(line: BundleLine): line is BundleLine & { data: Ant
     return true;
   }
   return false;
+}
+
+function isAntigravityAgentResponseLine(
+  line: BundleLine,
+): line is BundleLine & { data: AntigravityRecord & { step_update: AntigravityStepUpdate } } {
+  if (!isAntigravityRecord(line)) return false;
+  const kind = line.data.event ?? (line.data.step_update ? 'step_update' : undefined);
+  if (kind !== 'step_update') return false;
+  const step = line.data.step_update;
+  return (
+    step != null &&
+    step.step_type === 'agent_response' &&
+    typeof step.step_index === 'number' &&
+    Number.isFinite(step.step_index)
+  );
+}
+
+function antigravityConversationId(data: AntigravityRecord): string | undefined {
+  return data.step_update?.conversation_id ?? data.conversation_id;
+}
+
+/**
+ * Projects an ordered slice of transcript bundle lines into UI-ready events,
+ * coalescing consecutive Antigravity `step_update` `agent_response` events
+ * sharing the same `step_index` (and `conversation_id`, when present) into a
+ * single `Assistant` entry (#6134).
+ */
+export function describeEvents(lines: BundleLine[]): DescribedEvent[] {
+  const out: DescribedEvent[] = [];
+
+  for (let i = 0; i < lines.length;) {
+    const first = lines[i];
+    if (!first || !isAntigravityAgentResponseLine(first)) {
+      if (first) out.push(describeEvent(first));
+      i++;
+      continue;
+    }
+
+    const stepIndex = first.data.step_update.step_index;
+    const convId = antigravityConversationId(first.data);
+    const group: Array<
+      BundleLine & { data: AntigravityRecord & { step_update: AntigravityStepUpdate } }
+    > = [first];
+    i++;
+
+    while (i < lines.length) {
+      const prev = group[group.length - 1];
+      if ((prev?.data.step_update.state ?? '').toUpperCase() === 'DONE') {
+        break;
+      }
+      const next = lines[i];
+      if (
+        !next ||
+        !isAntigravityAgentResponseLine(next) ||
+        next.data.step_update.step_index !== stepIndex ||
+        antigravityConversationId(next.data) !== convId
+      ) {
+        break;
+      }
+      group.push(next);
+      i++;
+    }
+
+    if (group.length === 1) {
+      out.push(describeEvent(first));
+      continue;
+    }
+
+    out.push(describeCoalescedAntigravityAgentResponse(group));
+  }
+
+  return out;
+}
+
+function describeCoalescedAntigravityAgentResponse(
+  group: Array<BundleLine & { data: AntigravityRecord & { step_update: AntigravityStepUpdate } }>,
+): DescribedEvent {
+  const first = group[0]!;
+  const last = group[group.length - 1]!;
+
+  let deltaText = '';
+  let lastFullText: string | undefined;
+  let lastUsage: AntigravityUsage | undefined;
+  let lastDuration: number | undefined;
+
+  for (const item of group) {
+    const step = item.data.step_update;
+    if (typeof step.text_delta === 'string') {
+      deltaText += step.text_delta;
+    } else if (typeof step.text === 'string' && step.text.length > 0) {
+      lastFullText = step.text;
+    }
+    if (step.usage) {
+      lastUsage = step.usage;
+    }
+    if (typeof step.duration_seconds === 'number' && Number.isFinite(step.duration_seconds)) {
+      lastDuration = step.duration_seconds;
+    }
+  }
+
+  const combinedText =
+    deltaText.length > 0
+      ? lastFullText && lastFullText.length >= deltaText.length
+        ? lastFullText
+        : deltaText
+      : (lastFullText ?? '');
+
+  const usageDetail = formatAntigravityUsage(lastUsage);
+  const durationDetail = formatDuration(lastDuration);
+  const detailParts = [usageDetail, durationDetail].filter(Boolean);
+
+  const coalescedStep: AntigravityStepUpdate = {
+    ...last.data.step_update,
+    ...(combinedText.length > 0 ? { text_delta: combinedText } : {}),
+    ...(lastUsage ? { usage: lastUsage } : {}),
+    ...(lastDuration !== undefined ? { duration_seconds: lastDuration } : {}),
+  };
+
+  const raw: AntigravityRecord = {
+    ...last.data,
+    event: last.data.event ?? 'step_update',
+    step_update: coalescedStep,
+  };
+
+  return {
+    id: `turn-${first.seq}`,
+    seq: first.seq,
+    ts: first.ts,
+    role: 'assistant',
+    label: 'Assistant',
+    blocks: combinedText.length > 0 ? [{ kind: 'text', text: combinedText }] : undefined,
+    detail: detailParts.length > 0 ? detailParts.join(' · ') : undefined,
+    raw,
+  };
 }
 
 export function describeEvent(line: BundleLine): DescribedEvent {

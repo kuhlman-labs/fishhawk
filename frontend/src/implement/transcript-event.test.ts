@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { describeEvent, totalTokens } from './transcript-event';
+import { describeEvent, describeEvents, totalTokens } from './transcript-event';
 import type { BundleLine } from './transcript-bundle';
 
 function line(over: Partial<BundleLine> & { kind: string }): BundleLine {
@@ -457,5 +457,261 @@ describe('describeEvent (Antigravity stream-json)', () => {
     expect(fail.label).toBe('result · ERROR');
     expect(fail.detail).toContain('0 turns');
     expect(fail.detail).toContain('conversation "missing" not found');
+  });
+});
+
+describe('describeEvents (Antigravity agent_response coalescing)', () => {
+  it('coalesces consecutive ACTIVE text_delta and DONE events sharing a step_index', () => {
+    const lines: BundleLine[] = [
+      line({
+        seq: 1,
+        ts: '2026-12-06T12:00:00Z',
+        kind: 'init',
+        data: {
+          event: 'init',
+          conversation_id: 'conv-1',
+          init: { model: 'gemini-4-hydrogen-low' },
+        },
+      }),
+      line({
+        seq: 2,
+        ts: '2026-12-06T12:00:01Z',
+        kind: 'step_update',
+        data: {
+          event: 'step_update',
+          conversation_id: 'conv-1',
+          step_update: {
+            step_index: 5,
+            state: 'ACTIVE',
+            step_type: 'agent_response',
+            text_delta: 'Updated ',
+          },
+        },
+      }),
+      line({
+        seq: 3,
+        ts: '2026-12-06T12:00:02Z',
+        kind: 'step_update',
+        data: {
+          event: 'step_update',
+          conversation_id: 'conv-1',
+          step_update: {
+            step_index: 5,
+            state: 'ACTIVE',
+            step_type: 'agent_response',
+            text_delta: 'the handler ',
+          },
+        },
+      }),
+      line({
+        seq: 4,
+        ts: '2026-12-06T12:00:03Z',
+        kind: 'step_update',
+        data: {
+          event: 'step_update',
+          conversation_id: 'conv-1',
+          step_update: {
+            step_index: 5,
+            state: 'ACTIVE',
+            step_type: 'agent_response',
+            text_delta: 'and tests.',
+          },
+        },
+      }),
+      line({
+        seq: 5,
+        ts: '2026-12-06T12:00:04Z',
+        kind: 'step_update',
+        data: {
+          event: 'step_update',
+          conversation_id: 'conv-1',
+          step_update: {
+            step_index: 5,
+            state: 'DONE',
+            step_type: 'agent_response',
+            duration_seconds: 2.3,
+            usage: { input_tokens: 800, output_tokens: 45, cache_read_tokens: 200 },
+          },
+        },
+      }),
+    ];
+
+    const events = describeEvents(lines);
+    expect(events).toHaveLength(2);
+    expect(events[0]?.label).toBe('Session started');
+
+    const assistant = events[1]!;
+    expect(assistant.id).toBe('turn-2');
+    expect(assistant.seq).toBe(2);
+    expect(assistant.ts).toBe('2026-12-06T12:00:01Z');
+    expect(assistant.role).toBe('assistant');
+    expect(assistant.label).toBe('Assistant');
+    expect(assistant.blocks).toEqual([{ kind: 'text', text: 'Updated the handler and tests.' }]);
+    expect(assistant.detail).toBe('800 in / 45 out / 200 cached tokens · 2.3s');
+    expect(totalTokens(events)).toBe(1045);
+  });
+
+  it('keeps distinct step_index values, interleaved tool steps, and distinct conversations separate', () => {
+    const lines: BundleLine[] = [
+      line({
+        seq: 1,
+        kind: 'step_update',
+        data: {
+          event: 'step_update',
+          conversation_id: 'conv-1',
+          step_update: {
+            step_index: 1,
+            state: 'ACTIVE',
+            step_type: 'agent_response',
+            text_delta: 'Checking ',
+          },
+        },
+      }),
+      line({
+        seq: 2,
+        kind: 'step_update',
+        data: {
+          event: 'step_update',
+          conversation_id: 'conv-1',
+          step_update: {
+            step_index: 1,
+            state: 'DONE',
+            step_type: 'agent_response',
+            text_delta: 'files.',
+          },
+        },
+      }),
+      line({
+        seq: 3,
+        kind: 'step_update',
+        data: {
+          event: 'step_update',
+          conversation_id: 'conv-1',
+          step_update: {
+            step_index: 2,
+            state: 'ACTIVE',
+            step_type: 'tool',
+            tool_name: 'read_file',
+            tool_info: { name: 'read_file', parameters: { Path: 'a.go' } },
+          },
+        },
+      }),
+      line({
+        seq: 4,
+        kind: 'step_update',
+        data: {
+          event: 'step_update',
+          conversation_id: 'conv-1',
+          step_update: {
+            step_index: 3,
+            state: 'ACTIVE',
+            step_type: 'agent_response',
+            text_delta: 'Done',
+          },
+        },
+      }),
+      line({
+        seq: 5,
+        kind: 'step_update',
+        data: {
+          event: 'step_update',
+          conversation_id: 'conv-2',
+          step_update: {
+            step_index: 3,
+            state: 'ACTIVE',
+            step_type: 'agent_response',
+            text_delta: 'Other conv',
+          },
+        },
+      }),
+      line({
+        seq: 6,
+        kind: 'step_update',
+        data: {
+          event: 'step_update',
+          step_update: {
+            state: 'ACTIVE',
+            step_type: 'agent_response',
+            text_delta: 'No index 1',
+          },
+        },
+      }),
+      line({
+        seq: 7,
+        kind: 'step_update',
+        data: {
+          event: 'step_update',
+          step_update: {
+            state: 'ACTIVE',
+            step_type: 'agent_response',
+            text_delta: 'No index 2',
+          },
+        },
+      }),
+    ];
+
+    const events = describeEvents(lines);
+    expect(events).toHaveLength(6);
+    expect(events[0]?.blocks).toEqual([{ kind: 'text', text: 'Checking files.' }]);
+    expect(events[1]?.blocks?.[0]).toMatchObject({ kind: 'tool_use', name: 'read_file' });
+    expect(events[2]?.blocks).toEqual([{ kind: 'text', text: 'Done' }]);
+    expect(events[3]?.blocks).toEqual([{ kind: 'text', text: 'Other conv' }]);
+    expect(events[4]?.blocks).toEqual([{ kind: 'text', text: 'No index 1' }]);
+    expect(events[5]?.blocks).toEqual([{ kind: 'text', text: 'No index 2' }]);
+  });
+
+  it('uses full DONE text without duplicating prior deltas', () => {
+    const lines: BundleLine[] = [
+      line({
+        seq: 1,
+        kind: 'step_update',
+        data: {
+          event: 'step_update',
+          step_update: {
+            step_index: 2,
+            state: 'ACTIVE',
+            step_type: 'agent_response',
+            text_delta: 'Hello ',
+          },
+        },
+      }),
+      line({
+        seq: 2,
+        kind: 'step_update',
+        data: {
+          event: 'step_update',
+          step_update: {
+            step_index: 2,
+            state: 'DONE',
+            step_type: 'agent_response',
+            text: 'Hello world!',
+            duration_seconds: 0.9,
+          },
+        },
+      }),
+    ];
+
+    const events = describeEvents(lines);
+    expect(events).toHaveLength(1);
+    expect(events[0]?.blocks).toEqual([{ kind: 'text', text: 'Hello world!' }]);
+    expect(events[0]?.detail).toBe('0.9s');
+  });
+
+  it('leaves non-Antigravity Claude streams unchanged', () => {
+    const lines: BundleLine[] = [
+      line({ seq: 1, kind: 'system.init', data: {} }),
+      line({
+        seq: 2,
+        kind: 'assistant',
+        data: { type: 'assistant', message: { role: 'assistant', content: 'First' } },
+      }),
+      line({
+        seq: 3,
+        kind: 'assistant',
+        data: { type: 'assistant', message: { role: 'assistant', content: 'Second' } },
+      }),
+    ];
+
+    expect(describeEvents(lines)).toEqual(lines.map(describeEvent));
   });
 });
