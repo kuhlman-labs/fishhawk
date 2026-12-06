@@ -60,7 +60,7 @@ var probeNetSandbox = netsandbox.Probe
 // home_isolated, keychain_denied, ssh_agent_denied, credential_files_denied
 // (each true only when the profile applied with that deny), and
 // home_isolation_skipped when auto kept the real HOME.
-func configureAcceptanceNetSandbox(ctx context.Context, getenv func(string) string, proxyURL string, allowHosts []string, iso acceptanceCredentialIsolation, probe func(context.Context) (bool, string), logSink io.Writer) (wrapper []string, failReason, failDetail string) {
+func configureAcceptanceNetSandbox(ctx context.Context, getenv func(string) string, proxyURL string, allowHosts []string, iso acceptanceCredentialIsolation, probe func(context.Context) (bool, string), logSink io.Writer, extraOpts ...netsandbox.ProfileOption) (wrapper []string, failReason, failDetail string) {
 	mode, err := netsandbox.ParseMode(getenv(acceptanceNetSandboxEnvVar))
 	if err != nil {
 		_, _ = fmt.Fprintf(logSink,
@@ -102,6 +102,7 @@ func configureAcceptanceNetSandbox(ctx context.Context, getenv func(string) stri
 	if iso.active {
 		opts = append(opts, netsandbox.WithCredentialDeny(iso.deny))
 	}
+	opts = append(opts, extraOpts...)
 	profile, err := netsandbox.Profile(u.Host, allowHosts, opts...)
 	if err != nil {
 		_, _ = fmt.Fprintf(logSink,

@@ -201,6 +201,7 @@ func TestDecideFixupResume(t *testing.T) {
 		{name: "order pin: opt-in before channel", in: withKind(base, runnerKindGitHubActions), rec: &rec,
 			getenv: func(string) string { return "" }, want: fixupResumeReasonDisabled},
 		{name: "unsupported agent", in: withAgent(base, "codex"), rec: recWithAgent(rec, "codex"), getenv: on, want: fixupResumeReasonUnsupportedAgent},
+		{name: "antigravity resumes", in: withAgent(base, "antigravity"), rec: recWithAgent(rec, "antigravity"), getenv: on, want: fixupResumeReasonResumed},
 		{name: "ledger unreadable", in: base, rec: &rec, readErr: errors.New("corrupt"), getenv: on, want: fixupResumeReasonLedgerUnreadable},
 		{name: "no session recorded", in: base, rec: nil, getenv: on, want: fixupResumeReasonNoSessionRecorded},
 		{name: "empty session id", in: base, rec: recWithSession(rec, ""), getenv: on, want: fixupResumeReasonNoSessionRecorded},

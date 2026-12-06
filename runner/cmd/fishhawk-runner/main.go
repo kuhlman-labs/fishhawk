@@ -51,6 +51,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/runner/internal/gateiso"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/gitdiff"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/gitops"
+	"github.com/kuhlman-labs/fishhawk/runner/internal/netsandbox"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/otelemit"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/plan"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/reachability"
@@ -1618,10 +1619,14 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		// — the same shape as the proxy-start failure right above. While
 		// credential isolation is active the profile also carries its
 		// keychain / credential-file / ssh-agent denies (#3792).
+		var sandboxExtraOpts []netsandbox.ProfileOption
+		if cfg.agent == "antigravity" {
+			sandboxExtraOpts = append(sandboxExtraOpts, netsandbox.WithLocalLoopbackIPC())
+		}
 		sandboxWrapper, sandboxFailReason, sandboxFailDetail := configureAcceptanceNetSandbox(
 			ctx, os.Getenv, proxy.URL(),
 			egressproxy.BuildAllowlist(egressTargetHosts, cfg.backendURL),
-			credIso, probeNetSandbox, logSink)
+			credIso, probeNetSandbox, logSink, sandboxExtraOpts...)
 		if sandboxFailReason != "" {
 			_, _ = fmt.Fprintf(logSink,
 				`{"event":"runner_failed","reason":%q,"category":"C","detail":%q}`+"\n",
