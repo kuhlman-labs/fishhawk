@@ -2467,6 +2467,26 @@ func Build(stageType string, t Trigger) (string, error) {
 // only, never IssueBody / IssueComments). The non-fix-up prompt below is
 // byte-unchanged.
 func buildImplement(t Trigger) string {
+	return renderImplement(t, false)
+}
+
+// BuildImplementTrial renders a pinned, initial implement invocation for offline
+// comparison. The production Build path always selects the current brief.
+func BuildImplementTrial(t Trigger, arm string) (string, error) {
+	if t.ApprovedPlan == nil || len(t.FixupConcerns) != 0 {
+		return "", errors.New("implement trial requires an approved plan and an initial implementation")
+	}
+	switch arm {
+	case "current":
+		return buildImplement(t), nil
+	case "short":
+		return renderImplement(t, true), nil
+	default:
+		return "", fmt.Errorf("unknown implement trial arm %q", arm)
+	}
+}
+
+func renderImplement(t Trigger, short bool) string {
 	if len(t.FixupConcerns) > 0 {
 		return buildImplementFixup(t)
 	}
@@ -2731,12 +2751,20 @@ func buildImplement(t Trigger) string {
 	// returns before reaching here (early-dispatched at the top of buildImplement
 	// via FixupConcerns) and does not call this helper, so a fix-up pass is never
 	// re-demanded a full fresh-branch defensive-branch enumeration.
-	writeFailureModeTestChecklist(&b)
+	if short {
+		b.WriteString("\n### Failure-mode evidence\n\nIn PR Notes, map each changed defensive branch and named failure mode to an observable assertion, or explain why it cannot be tested.\n")
+	} else {
+		writeFailureModeTestChecklist(&b)
+	}
 
 	// Counterfactual attainability (#2444): execute-and-record complement of the
 	// plan-prompt rule. Rendered on the full implement path here and — unlike
 	// writeFailureModeTestChecklist — ALSO on the fix-up path (see buildImplementFixup).
-	writeCounterfactualDiscipline(&b)
+	if short {
+		b.WriteString("\n### Counterfactual evidence\n\nFor each new or changed control, temporarily disable it, observe a behavioral test fail for the intended reason, and restore the file byte-for-byte. Include the observed output in PR Notes. If a counterfactual is unattainable, report what you ran and observed.\n")
+	} else {
+		writeCounterfactualDiscipline(&b)
+	}
 
 	// Machine-readable carrier for the counterfactual evidence the block above
 	// demands (#2929). Full-implement path ONLY: the fix-up agent is already
@@ -2756,7 +2784,11 @@ func buildImplement(t Trigger) string {
 	// Behavior-change claim sweep (#3013): the no-assertion-at-all sibling of the
 	// counterfactual block. Rendered on the full implement path here and — like
 	// writeCounterfactualDiscipline — ALSO on the fix-up path (see buildImplementFixup).
-	writeBehaviorClaimSweep(&b)
+	if short {
+		b.WriteString("\n### Behavior-change evidence\n\nKeep repository-wide descriptions and rationales accurate for each changed behavior. Choose how to locate affected claims. Validate documented commands only inside the sandbox and its egress policy; exclude pushes, publication, undeclared hosts and commands combining repository input with credentials or network egress. Pin or derive load-bearing facts. In PR Notes identify the changed claims and the sites you inspected and deliberately left alone.\n")
+	} else {
+		writeBehaviorClaimSweep(&b)
+	}
 	return b.String()
 }
 

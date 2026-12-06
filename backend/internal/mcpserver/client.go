@@ -8531,7 +8531,7 @@ func (c *apiClient) ListRecentRunAudit(ctx context.Context, runID uuid.UUID, lim
 // effective concurrency cap (0 == unlimited). The fishhawk_run_children
 // tool reads it to discover which children to dispatch and at what
 // concurrency — the MCP cannot reach the workflow spec or the
-// FISHHAWK_MAX_PARALLEL_CHILDREN default, so the cap is read from here.
+// FISHHAWKD_MAX_PARALLEL_CHILDREN default, so the cap is read from here.
 type PlanDecomposed struct {
 	ChildRunIDs          []string `json:"child_run_ids"`
 	EffectiveMaxParallel int      `json:"effective_max_parallel"`

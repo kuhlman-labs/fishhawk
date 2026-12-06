@@ -1,7 +1,7 @@
 // Package reviewsandbox builds the constrained execution environment a local
-// review adapter (backend/internal/codex, backend/internal/claudecode) hands to
-// its reviewer subprocess: a scrubbed child environment (Env) and an exported,
-// read-only source tree (ExportTree).
+// review adapter (backend/internal/codex, backend/internal/claudecode,
+// backend/internal/antigravity) hands to its reviewer subprocess: a scrubbed
+// child environment (Env) and an exported, read-only source tree (ExportTree).
 //
 // Both halves exist to bound what a tool-enabled reviewer — which processes
 // untrusted diff and issue text — can reach. Env replaces the wholesale
@@ -61,6 +61,16 @@ var ClaudeAllow = extend(BaseAllow,
 // directory.
 var CodexAllow = extend(BaseAllow,
 	"OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME",
+)
+
+// AntigravityAllow is the antigravity adapter's allow-list: BaseAllow plus the
+// exact variables the `agy` CLI reads. GEMINI_API_KEY carries the optional
+// Gemini API credential; AGY_CLI_DISABLE_AUTO_UPDATE suppresses startup
+// update-check traffic; AGY_PROJECT selects the Antigravity project. Host
+// OAuth/Google-login config under ~/.gemini is located via HOME from BaseAllow.
+// Exact variable names only — never a prefix match or wildcard.
+var AntigravityAllow = extend(BaseAllow,
+	"GEMINI_API_KEY", "AGY_CLI_DISABLE_AUTO_UPDATE", "AGY_PROJECT",
 )
 
 // extend returns a fresh slice of base followed by extra, so the exported
