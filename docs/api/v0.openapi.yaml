@@ -19721,7 +19721,9 @@ paths:
            and fix-up heads need nothing more. An operator-vouched head needs
            nothing more ONLY when it brings in no base commit the run's newest
            verified head lacks: an operator merge of the base is classified
-           `base_advance` (ADR-090 D8 Amendment 1, #4368).
+           `base_advance` (ADR-090 D8 Amendment 1, #4368). On a probeable run,
+           an unresolved scenario chain also requires an exact-head pass under
+           `base_advance`, even without evidence of a base merge (ADR-142 D3).
 
         Fail posture (D7): any read error on a fully wired run fails CLOSED
         with `502 merge_candidate_check_failed` and records nothing. A run the
@@ -20104,9 +20106,8 @@ paths:
             `POST /v0/runs/{run_id}/rebase-branch`, which also authorizes a
             verify-only merge-candidate pass for the new head when a verify
             command is declared, then re-invoke.
-            (6) The live head was written by Fishhawk, or brings in base
-            commits through an operator-vouched merge (ADR-090 D8 Amendment 1,
-            #4368), and has no passing merge-candidate verify for exactly that
+            (6) The classifier requires verification for the live head and
+            there is no passing merge-candidate verify for exactly that
             SHA (`merge_candidate_unverified`, ADR-090 D2). `details` carry
             `{run_id, pr_url, head_sha, cause, verify_state, next_step}` where
             `cause` is `base_advance` / `conflict_resolution` / `fan_in` and
