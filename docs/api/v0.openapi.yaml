@@ -14165,24 +14165,26 @@ components:
                   adapter:
                     type: string
                     description: The reviewer adapter this bound applies to.
-                    enum: [codex, claude]
+                    enum: [codex, claude, antigravity]
                   bound:
                     type: string
                     description: |
                       `confined` — codex: a synthesized `confined` permission
                       profile, an OS-level deny-by-default ALLOWLIST; an
-                      out-of-tree read returns EPERM. `blocklist` — claude: a
-                      bounded `--disallowed-tools` deny-rule list over a fixed
-                      set of credential roots, enforced at the TOOL layer.
-                      The two are NOT the same strength and must never be
-                      collapsed into one word: `blocklist` is
+                      out-of-tree read returns EPERM. `blocklist` — claude
+                      (`--disallowed-tools`) and antigravity (`--sandbox` plus
+                      `--settings permissions.deny`): bounded deny-rule lists
+                      over a fixed set of credential roots, enforced at the
+                      TOOL layer. The two are NOT the same strength and must
+                      never be collapsed into one word: `blocklist` is
                       defence-in-depth, NOT confinement.
                     enum: [confined, blocklist]
                   note:
                     type: string
                     description: |
                       The human sentence stating this adapter's bound
-                      honestly. The claude row makes no confinement claim.
+                      honestly. Neither the claude nor the antigravity row
+                      makes a confinement claim.
             note:
               type: string
               description: |
@@ -16676,8 +16678,8 @@ paths:
         DEPLOYMENT-scoped `review_grounding` rung (#3625): whether the review
         agents are grounded against an exported read-only tree or DIFF-ONLY
         (`enabled: false` is the supported default), with the per-adapter read
-        bound (`confined` on codex, `blocklist` on claude — NOT the same
-        strength), likewise set on every report and never cascading.
+        bound (`confined` on codex, `blocklist` on claude and antigravity —
+        NOT the same strength), likewise set on every report and never cascading.
 
         Forge-family resolution, in order: an explicit `forge` query value;
         else the account registry's provider for the repo's owner (the same
