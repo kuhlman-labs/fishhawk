@@ -63,7 +63,7 @@ scripts/dev post-merge <issue-number-if-known> --start-deps
 ```
 
 - A diverged local `main` fails loudly by design. Don't resolve it with a merge commit; show `git log --oneline origin/main..main` and ask.
-- `post-merge` runs the **old** `scripts/dev`. If the merge changed `scripts/dev` itself, the change applies from the next invocation.
+- When the pull changes `scripts/dev`, `post-merge` re-executes the pulled copy with the original arguments. It validates the hand-off and repeats the restart guards before continuing. Set `FISHHAWK_DEV_POST_MERGE_REEXEC=0` to keep running the loaded copy. If the pulled script fails at top level, fix it before running `scripts/dev reload` to restore the dispatcher (#5404). See the [post-merge hand-off](../../../scripts/README.md#re-exec-of-a-pulled-scriptsdev-5224).
 
 ## 4. Confirm the new code is live
 
