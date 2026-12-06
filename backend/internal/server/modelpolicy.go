@@ -360,7 +360,7 @@ func (s *Server) resolveImplementModelForRun(ctx context.Context, runRow *run.Ru
 	}
 	deflt := s.cfg.ImplementModelDefault
 	specModel := specImplementExecutorModel(runRow.WorkflowSpec, runRow.WorkflowID)
-	planModel := s.planImplementModelRecommendation(ctx, runRow.ID)
+	planModel := s.compatiblePlanImplementModel(ctx, runRow)
 	return resolveImplementModel(deflt, specModel, planModel, "")
 }
 
@@ -546,8 +546,63 @@ func (s *Server) fixupResolvedModelFromAudit(ctx context.Context, runID, stageID
 func (s *Server) gateResolveImplementModel(ctx context.Context, runRow *run.Run, operator string) ResolvedModel {
 	deflt := s.cfg.ImplementModelDefault
 	specModel := specImplementExecutorModel(runRow.WorkflowSpec, runRow.WorkflowID)
-	planModel := s.planImplementModelRecommendation(ctx, runRow.ID)
+	planModel := s.compatiblePlanImplementModel(ctx, runRow)
 	return resolveImplementModel(deflt, specModel, planModel, strings.TrimSpace(operator))
+}
+
+// compatiblePlanImplementModel reads the run's advisory plan
+// model_recommendation.implement_model and drops it when the deployment has no
+// explicit allow-list configured for the implement adapter AND the model id
+// belongs to a known incompatible vendor family (e.g. a `claude-*`
+// recommendation on an `antigravity` or `codex` implement stage, #6132).
+//
+// When the deployment configures an explicit allow-list for that adapter, the
+// recommendation passes through untouched so checkPlanModelAllowed surfaces
+// 422 plan_invalid_model with source="plan" as configured. Operator overrides
+// never pass through this helper.
+func (s *Server) compatiblePlanImplementModel(ctx context.Context, runRow *run.Run) string {
+	planModel := s.planImplementModelRecommendation(ctx, runRow.ID)
+	if planModel == "" {
+		return ""
+	}
+	adapter := adapterForImplementAgent(specImplementExecutorAgent(runRow.WorkflowSpec, runRow.WorkflowID))
+	if len(s.cfg.ImplementAllowedModels[adapter]) > 0 {
+		return planModel
+	}
+	if advisoryPlanModelMatchesAdapter(adapter, planModel) {
+		return planModel
+	}
+	if s.cfg.Logger != nil {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "model policy: ignoring advisory plan model_recommendation incompatible with implement executor",
+			slog.String("run_id", runRow.ID.String()),
+			slog.String("adapter", adapter),
+			slog.String("plan_model", planModel),
+		)
+	}
+	return ""
+}
+
+// advisoryPlanModelMatchesAdapter reports whether an advisory plan
+// model_recommendation is compatible with the resolved implement adapter when
+// no explicit operator allow-list is configured (#6132). Only cross-vendor
+// mismatches between known model-id prefixes (`claude-`, `gpt-`, `gemini-`)
+// are rejected so custom/synthetic model IDs and future vendor aliases remain
+// unaffected.
+func advisoryPlanModelMatchesAdapter(adapter, model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" {
+		return true
+	}
+	switch adapter {
+	case "antigravity":
+		return !strings.HasPrefix(m, "claude-") && !strings.HasPrefix(m, "gpt-")
+	case "codex":
+		return !strings.HasPrefix(m, "claude-") && !strings.HasPrefix(m, "gemini-")
+	case "claudecode":
+		return !strings.HasPrefix(m, "gemini-") && !strings.HasPrefix(m, "gpt-")
+	default:
+		return true
+	}
 }
 
 // adapterForImplementAgent maps an implement stage's executor.agent id to the

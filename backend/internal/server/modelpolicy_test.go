@@ -1514,3 +1514,140 @@ workflows:
 		})
 	}
 }
+
+// TestGateResolveImplementModel_IgnoresCrossVendorPlanRecommendation pins
+// #6132: when a workflow targets antigravity or codex and no explicit
+// per-adapter allow-list is configured, a default plan approval ignores an
+// incompatible Claude model_recommendation so the ladder falls through to
+// spec.executor.model rather than spawning agy/codex with claude-*.
+func TestGateResolveImplementModel_IgnoresCrossVendorPlanRecommendation(t *testing.T) {
+	antigravitySpec := []byte(`version: "2"
+defaults:
+  executor:
+    agent: antigravity
+    model: gemini-4-hydrogen-low
+workflows:
+  wf:
+    stages:
+      - id: plan
+        type: plan
+      - id: implement
+        type: implement
+`)
+	codexSpec := []byte(`version: "2"
+workflows:
+  wf:
+    stages:
+      - id: plan
+        type: plan
+      - id: implement
+        type: implement
+        executor:
+          agent: codex
+          model: gpt-6.2-sol
+`)
+	claudeSpec := []byte(`version: "2"
+workflows:
+  wf:
+    stages:
+      - id: plan
+        type: plan
+      - id: implement
+        type: implement
+        executor:
+          agent: claude-code
+          model: claude-sonnet-4-6
+`)
+
+	tests := []struct {
+		name       string
+		spec       []byte
+		allow      AllowedModels
+		planModel  string
+		operator   string
+		wantValue  string
+		wantSource ModelSource
+	}{
+		{
+			name:       "antigravity ignores claude plan recommendation and falls back to spec model",
+			spec:       antigravitySpec,
+			planModel:  "claude-haiku-4-5",
+			wantValue:  "gemini-4-hydrogen-low",
+			wantSource: ModelSourceSpec,
+		},
+		{
+			name:       "antigravity ignores gpt plan recommendation and falls back to spec model",
+			spec:       antigravitySpec,
+			planModel:  "gpt-6.2-sol",
+			wantValue:  "gemini-4-hydrogen-low",
+			wantSource: ModelSourceSpec,
+		},
+		{
+			name:       "antigravity honors compatible gemini plan recommendation",
+			spec:       antigravitySpec,
+			planModel:  "gemini-4-neon-medium",
+			wantValue:  "gemini-4-neon-medium",
+			wantSource: ModelSourcePlan,
+		},
+		{
+			name:       "codex ignores claude plan recommendation and falls back to spec model",
+			spec:       codexSpec,
+			planModel:  "claude-opus-4-8",
+			wantValue:  "gpt-6.2-sol",
+			wantSource: ModelSourceSpec,
+		},
+		{
+			name:       "codex honors compatible gpt plan recommendation",
+			spec:       codexSpec,
+			planModel:  "gpt-6.1-terra",
+			wantValue:  "gpt-6.1-terra",
+			wantSource: ModelSourcePlan,
+		},
+		{
+			name:       "claude-code ignores gemini plan recommendation and falls back to spec model",
+			spec:       claudeSpec,
+			planModel:  "gemini-4-hydrogen-low",
+			wantValue:  "claude-sonnet-4-6",
+			wantSource: ModelSourceSpec,
+		},
+		{
+			name:       "operator override is never filtered by advisory check",
+			spec:       antigravitySpec,
+			planModel:  "claude-haiku-4-5",
+			operator:   "claude-sonnet-4-6",
+			wantValue:  "claude-sonnet-4-6",
+			wantSource: ModelSourceOperator,
+		},
+		{
+			name:       "explicit adapter allow-list lets plan rung reach allow-list gate for 422",
+			spec:       antigravitySpec,
+			allow:      AllowedModels{"antigravity": {"gemini-4-hydrogen-low": true}},
+			planModel:  "claude-haiku-4-5",
+			wantValue:  "claude-haiku-4-5",
+			wantSource: ModelSourcePlan,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			art := newFakeArtifactRepo()
+			s, rr, _, _ := newModelGateServer(t, art, tt.allow, "")
+			runRow, _ := seedBudgetRun(t, rr, art, planWithRecommendation(tt.planModel))
+			runRow.WorkflowID = "wf"
+			runRow.WorkflowSpec = tt.spec
+
+			gotGate := s.gateResolveImplementModel(context.Background(), runRow, tt.operator)
+			if gotGate.Value != tt.wantValue || gotGate.Source != tt.wantSource {
+				t.Errorf("gateResolveImplementModel = {%q,%q}, want {%q,%q}",
+					gotGate.Value, gotGate.Source, tt.wantValue, tt.wantSource)
+			}
+			if tt.operator == "" {
+				gotRun := s.resolveImplementModelForRun(context.Background(), runRow)
+				if gotRun.Value != tt.wantValue || gotRun.Source != tt.wantSource {
+					t.Errorf("resolveImplementModelForRun = {%q,%q}, want {%q,%q}",
+						gotRun.Value, gotRun.Source, tt.wantValue, tt.wantSource)
+				}
+			}
+		})
+	}
+}
