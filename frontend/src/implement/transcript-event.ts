@@ -1,21 +1,18 @@
 /*
- * Claude-Code stream-json shape adapter (#218).
+ * Agent stream-json shape adapter (#218, Antigravity #6097).
  *
  * Each captured event's `data` is the verbatim JSON line the agent
- * runtime emitted. For Claude Code, that's a stream-json record:
- * `{type, subtype?, message?, ...}` where `message` carries the
- * actual content blocks (text, tool_use, tool_result).
+ * runtime emitted:
+ *
+ *   - Claude Code: `{type, subtype?, message?, ...}` where `message`
+ *     carries content blocks (`text`, `tool_use`, `tool_result`).
+ *   - Antigravity (`agy 1.5.25`): `{event: "init" | "step_update" | "result", ...}`
+ *     with nested `init`, `step_update`, or `result` objects.
  *
  * `describeEvent` projects one of those records onto a small
  * UI-ready shape — "what kind of turn is this, and what's the
  * shape of its body" — so the renderer is a simple switch over
  * known kinds and a default branch that surfaces the rest as raw.
- *
- * Acknowledged Claude-Code coupling: when a second agent runtime
- * lands (Cursor / Aider / etc.), this file is where the
- * polymorphism goes — either dispatch on the bundle's manifest
- * `agent` field, or bake the shape into a per-agent adapter
- * package. Out of scope for v0 per the parent issue.
  */
 
 import type { BundleLine } from './transcript-bundle';
@@ -83,6 +80,81 @@ interface ClaudeRecord {
   text?: string;
 }
 
+interface AntigravityUsage {
+  input_tokens?: number;
+  output_tokens?: number;
+  thinking_tokens?: number;
+  cache_read_tokens?: number;
+  total_tokens?: number;
+}
+
+interface AntigravityInit {
+  model?: string;
+  cwd?: string;
+  permission_mode?: string;
+  tools?: string[];
+}
+
+interface AntigravityToolError {
+  type?: string;
+  message?: string;
+}
+
+interface AntigravityToolInfo {
+  name?: string;
+  parameters?: unknown;
+  output?: string | unknown;
+  error?: AntigravityToolError | string;
+}
+
+interface AntigravityStepUpdate {
+  conversation_id?: string;
+  step_index?: number;
+  state?: string;
+  step_type?: string;
+  text_delta?: string;
+  text?: string;
+  tool_name?: string;
+  tool_info?: AntigravityToolInfo;
+  duration_seconds?: number;
+  usage?: AntigravityUsage;
+}
+
+interface AntigravityResult {
+  conversation_id?: string;
+  status?: string;
+  response?: string;
+  error?: string;
+  duration_seconds?: number;
+  num_turns?: number;
+  structured_output?: unknown;
+  usage?: AntigravityUsage;
+}
+
+interface AntigravityRecord {
+  event?: string;
+  conversation_id?: string;
+  init?: AntigravityInit;
+  step_update?: AntigravityStepUpdate;
+  result?: AntigravityResult;
+}
+
+function isAntigravityRecord(line: BundleLine): line is BundleLine & { data: AntigravityRecord } {
+  if (!line.data || typeof line.data !== 'object') return false;
+  const rec = line.data as AntigravityRecord;
+  if (rec.event === 'init' || rec.event === 'step_update') return true;
+  if (rec.event === 'result' && rec.result != null && typeof rec.result === 'object') return true;
+  if (line.kind === 'init' && rec.init != null && typeof rec.init === 'object') return true;
+  if (
+    line.kind === 'step_update' &&
+    rec.step_update != null &&
+    typeof rec.step_update === 'object'
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function describeEvent(line: BundleLine): DescribedEvent {
   const id = `turn-${line.seq}`;
   const base = { id, seq: line.seq, ts: line.ts, raw: line.data ?? line.unparsed };
@@ -113,6 +185,10 @@ export function describeEvent(line: BundleLine): DescribedEvent {
       label: 'raw',
       detail: text ? truncate(text, 80) : undefined,
     };
+  }
+
+  if (isAntigravityRecord(line)) {
+    return describeAntigravityEvent(base, line.data);
   }
 
   // Stream-json kinds use `type[.subtype]` — see runner's
@@ -175,6 +251,165 @@ export function describeEvent(line: BundleLine): DescribedEvent {
   }
 }
 
+function describeAntigravityEvent(
+  base: Pick<DescribedEvent, 'id' | 'seq' | 'ts' | 'raw'>,
+  data: AntigravityRecord,
+): DescribedEvent {
+  const kind = data.event ?? (data.init ? 'init' : data.step_update ? 'step_update' : 'result');
+
+  switch (kind) {
+    case 'init': {
+      const init = data.init;
+      const parts = [
+        init?.model,
+        init?.cwd,
+        init?.permission_mode ? `mode: ${init.permission_mode}` : undefined,
+      ].filter(Boolean);
+      return {
+        ...base,
+        role: 'system',
+        label: 'Session started',
+        detail: parts.length > 0 ? parts.join(' · ') : undefined,
+      };
+    }
+
+    case 'step_update':
+      return describeAntigravityStepUpdate(base, data.step_update);
+
+    case 'result': {
+      const res = data.result ?? {};
+      const status = (res.status || (res.error ? 'ERROR' : 'SUCCESS')).toUpperCase();
+      const turns =
+        typeof res.num_turns === 'number'
+          ? `${res.num_turns} turn${res.num_turns === 1 ? '' : 's'}`
+          : undefined;
+      const usage = formatAntigravityUsage(res.usage);
+      const duration = formatDuration(res.duration_seconds);
+      const errText = res.error ? truncate(res.error, 200) : undefined;
+      const parts = [turns, usage, duration, errText].filter(Boolean);
+      return {
+        ...base,
+        role: 'result',
+        label: `result · ${status}`,
+        detail: parts.length > 0 ? parts.join(' · ') : undefined,
+      };
+    }
+
+    default:
+      return {
+        ...base,
+        role: 'other',
+        label: kind,
+      };
+  }
+}
+
+function describeAntigravityStepUpdate(
+  base: Pick<DescribedEvent, 'id' | 'seq' | 'ts' | 'raw'>,
+  step: AntigravityStepUpdate | undefined,
+): DescribedEvent {
+  if (!step) {
+    return {
+      ...base,
+      role: 'system',
+      label: 'step_update',
+    };
+  }
+
+  const duration = formatDuration(step.duration_seconds);
+  const usage = formatAntigravityUsage(step.usage);
+
+  switch (step.step_type) {
+    case 'user_input': {
+      const text = step.text_delta ?? step.text;
+      return {
+        ...base,
+        role: 'user',
+        label: 'User',
+        blocks: typeof text === 'string' && text.length > 0 ? [{ kind: 'text', text }] : undefined,
+      };
+    }
+
+    case 'agent_response': {
+      const text = step.text_delta ?? step.text;
+      const detailParts = [usage, duration].filter(Boolean);
+      return {
+        ...base,
+        role: 'assistant',
+        label: 'Assistant',
+        blocks: typeof text === 'string' && text.length > 0 ? [{ kind: 'text', text }] : undefined,
+        detail: detailParts.length > 0 ? detailParts.join(' · ') : undefined,
+      };
+    }
+
+    case 'tool': {
+      const toolName = step.tool_name || step.tool_info?.name || '(unnamed)';
+      const toolId = `step-${step.step_index ?? base.seq}`;
+      const state = (step.state ?? '').toUpperCase();
+      if (state === 'DONE' || state === 'ERROR') {
+        const err = step.tool_info?.error;
+        const isError = state === 'ERROR' || err != null;
+        const errContent =
+          typeof err === 'string'
+            ? err
+            : err && typeof err === 'object'
+              ? (err.message ?? err)
+              : '';
+        const content = isError ? errContent : (step.tool_info?.output ?? '');
+        const detailParts = [duration, usage].filter(Boolean);
+        return {
+          ...base,
+          role: 'user',
+          label: `Tool: ${toolName}`,
+          blocks: [
+            {
+              kind: 'tool_result',
+              tool_use_id: toolId,
+              isError,
+              content,
+            },
+          ],
+          detail: detailParts.length > 0 ? detailParts.join(' · ') : undefined,
+        };
+      }
+      return {
+        ...base,
+        role: 'assistant',
+        label: 'Assistant',
+        blocks: [
+          {
+            kind: 'tool_use',
+            id: toolId,
+            name: toolName,
+            input: step.tool_info?.parameters ?? {},
+          },
+        ],
+        detail: duration,
+      };
+    }
+
+    case 'finish': {
+      const parts = [step.state, duration, usage].filter(Boolean);
+      return {
+        ...base,
+        role: 'system',
+        label: 'Finish',
+        detail: parts.length > 0 ? parts.join(' · ') : undefined,
+      };
+    }
+
+    default: {
+      const parts = [step.state, duration, usage].filter(Boolean);
+      return {
+        ...base,
+        role: 'system',
+        label: step.step_type ? `step · ${step.step_type}` : 'step_update',
+        detail: parts.length > 0 ? parts.join(' · ') : undefined,
+      };
+    }
+  }
+}
+
 function extractBlocks(message: ClaudeMessage | undefined): ContentBlock[] | undefined {
   if (!message) return undefined;
   const content = message.content;
@@ -228,19 +463,61 @@ function formatUsage(usage: ClaudeUsage | undefined | null): string | undefined 
   return totals.length > 0 ? totals.join(' / ') + ' tokens' : undefined;
 }
 
+function formatAntigravityUsage(usage: AntigravityUsage | undefined | null): string | undefined {
+  if (!usage) return undefined;
+  const totals: string[] = [];
+  if (typeof usage.input_tokens === 'number') totals.push(`${usage.input_tokens} in`);
+  if (typeof usage.output_tokens === 'number') totals.push(`${usage.output_tokens} out`);
+  if (typeof usage.cache_read_tokens === 'number' && usage.cache_read_tokens > 0) {
+    totals.push(`${usage.cache_read_tokens} cached`);
+  }
+  return totals.length > 0 ? totals.join(' / ') + ' tokens' : undefined;
+}
+
+function formatDuration(seconds: number | undefined): string | undefined {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds)) return undefined;
+  return `${seconds.toFixed(1)}s`;
+}
+
 function truncate(s: string, max: number): string {
   return s.length > max ? `${s.slice(0, max - 1)}…` : s;
 }
 
+function sumAntigravityUsage(usage: AntigravityUsage): number {
+  if (typeof usage.total_tokens === 'number') return usage.total_tokens;
+  return (usage.input_tokens ?? 0) + (usage.output_tokens ?? 0) + (usage.cache_read_tokens ?? 0);
+}
+
 /** Sums input + output tokens across a parsed bundle's events. */
 export function totalTokens(events: DescribedEvent[]): number | null {
-  let total = 0;
-  let saw = false;
+  let claudeTotal = 0;
+  let sawClaude = false;
+  let agyResultTotal: number | null = null;
+  let agyStepTotal = 0;
+  let sawAgyStep = false;
+
   for (const e of events) {
-    const usage = (e.raw as ClaudeRecord | undefined)?.usage;
-    if (!usage) continue;
-    total += (usage.input_tokens ?? 0) + (usage.output_tokens ?? 0);
-    saw = true;
+    const raw = e.raw;
+    if (!raw || typeof raw !== 'object') continue;
+
+    const claudeUsage = (raw as ClaudeRecord).usage;
+    if (claudeUsage) {
+      claudeTotal += (claudeUsage.input_tokens ?? 0) + (claudeUsage.output_tokens ?? 0);
+      sawClaude = true;
+      continue;
+    }
+
+    const agy = raw as AntigravityRecord;
+    if (agy.event === 'result' && agy.result?.usage) {
+      agyResultTotal = sumAntigravityUsage(agy.result.usage);
+    } else if (agy.event === 'step_update' && agy.step_update?.usage) {
+      agyStepTotal += sumAntigravityUsage(agy.step_update.usage);
+      sawAgyStep = true;
+    }
   }
-  return saw ? total : null;
+
+  if (sawClaude) return claudeTotal;
+  if (agyResultTotal !== null) return agyResultTotal;
+  if (sawAgyStep) return agyStepTotal;
+  return null;
 }
