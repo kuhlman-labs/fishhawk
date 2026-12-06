@@ -4800,9 +4800,9 @@ components:
             ejected entries that are still their run's newest queue row (no
             re-entry since), newest settle first, at most 10, in the caller's
             account. Always present; empty when the store lacks the ejection
-            read. Listed per listed base: without `base_ref` only bases with an
-            active entry are listed, so pass `base_ref` to read the ejections
-            of a base whose line is empty.
+            read. Without `base_ref`, the response includes bases with an active
+            entry or a standing merge window. Pass `base_ref` to read the
+            ejections of a base with neither.
           items: { $ref: '#/components/schemas/MergeQueueEjection' }
         effective_depth:
           allOf: [{ $ref: '#/components/schemas/MergeQueueEffectiveDepth' }]
@@ -29699,7 +29699,7 @@ paths:
           in: query
           required: false
           schema: { type: string }
-          description: One base ref. Omitted (or empty) lists every base with an active entry in the caller's account.
+          description: One base ref. Omitted (or empty) lists every base with an active entry or a standing merge window in the caller's account.
       responses:
         '200':
           description: The merge queue.
