@@ -525,6 +525,8 @@ func TestAdapterForImplementAgent(t *testing.T) {
 		{"claudecode", "claudecode"},
 		{"  claude-code  ", "claudecode"},
 		{"codex", "codex"},
+		{"antigravity", "antigravity"},
+		{"  antigravity  ", "antigravity"},
 		{"anthropic", "anthropic"},
 		{"future-agent", "future-agent"},
 	}
@@ -1460,6 +1462,54 @@ workflows:
 			}
 			if allowed.IsAllowed(adapter, "claude-only") {
 				t.Error("a Claude-only model must be rejected for the codex adapter")
+			}
+		})
+	}
+}
+
+// TestInheritedAntigravityStage_KeysAntigravityAllowList pins that an
+// antigravity executor maps through adapterForImplementAgent to the
+// "antigravity" allow-list key parsed from FISHHAWKD_IMPLEMENT_ALLOWED_MODELS,
+// accepting an Antigravity-allowed model and rejecting Claude/Codex models.
+func TestInheritedAntigravityStage_KeysAntigravityAllowList(t *testing.T) {
+	doc := []byte(`version: "2"
+defaults:
+  executor:
+    agent: antigravity
+    model: gemini-3.1-pro
+workflows:
+  wf:
+    stages:
+      - id: plan
+        type: plan
+      - id: implement
+        type: implement
+`)
+	allowed := ParseAllowedModels("claudecode=claude-only;codex=gpt-only;antigravity=gemini-3.1-pro")
+	for _, tt := range []struct {
+		name  string
+		agent func([]byte, string) string
+		model func([]byte, string) string
+	}{
+		{"implement", specImplementExecutorAgent, specImplementExecutorModel},
+		{"plan", specPlanExecutorAgent, specPlanExecutorModel},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			adapter := adapterForImplementAgent(tt.agent(doc, "wf"))
+			if adapter != "antigravity" {
+				t.Fatalf("adapter = %q, want antigravity", adapter)
+			}
+			model := tt.model(doc, "wf")
+			if model != "gemini-3.1-pro" {
+				t.Fatalf("model = %q, want gemini-3.1-pro", model)
+			}
+			if !allowed.IsAllowed(adapter, model) {
+				t.Errorf("%q must be allowed for the antigravity adapter", model)
+			}
+			for _, other := range []string{"claude-only", "gpt-only"} {
+				if allowed.IsAllowed(adapter, other) {
+					t.Errorf("%q must be rejected for the antigravity adapter", other)
+				}
 			}
 		})
 	}
