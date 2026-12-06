@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agent"
+	"github.com/kuhlman-labs/fishhawk/runner/internal/agent/antigravity"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agent/claudecode"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agent/codex"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agentenv"
@@ -1569,6 +1570,7 @@ func TestRun_AgentFlagStampsBundleManifest(t *testing.T) {
 		{name: "default", agentArgs: nil, wantAgent: "claude-code"},
 		{name: "explicit-claude", agentArgs: []string{"--agent", "claude-code"}, wantAgent: "claude-code"},
 		{name: "explicit-codex", agentArgs: []string{"--agent", "codex"}, wantAgent: "codex"},
+		{name: "explicit-antigravity", agentArgs: []string{"--agent", "antigravity"}, wantAgent: "antigravity"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -1578,14 +1580,16 @@ func TestRun_AgentFlagStampsBundleManifest(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// Fake both provider seams so codex routing doesn't hit the
-			// not-implemented placeholder — we only care that the selected
-			// id reaches the manifest, not the agent's behavior.
+			// Fake all provider seams — we only care that the selected id
+			// reaches the manifest, not the agent's behavior.
 			fake := &fakeInvoker{canned: agent.Result{OK: true}}
 			withFakeInvoker(t, fake)
 			origCodex := newCodexInvoker
 			newCodexInvoker = func(_, _ string) agent.Invoker { return fake }
 			t.Cleanup(func() { newCodexInvoker = origCodex })
+			origAntigravity := newAntigravityInvoker
+			newAntigravityInvoker = func(_, _ string) agent.Invoker { return fake }
+			t.Cleanup(func() { newAntigravityInvoker = origAntigravity })
 
 			args := []string{
 				"--run-id", "11111111-2222-3333-4444-555555555555",
@@ -7905,12 +7909,14 @@ func TestRun_StampsAgentProvenanceOnStartup(t *testing.T) {
 	}{
 		{name: "claude-code", agent: "claude-code", wantKind: "claude-code", wantBinary: claudecode.DefaultBinary},
 		{name: "codex", agent: "codex", wantKind: "codex", wantBinary: codex.DefaultBinary},
+		{name: "antigravity", agent: "antigravity", wantKind: "antigravity", wantBinary: antigravity.DefaultBinary},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			// No operator override: assert the adapter default is recorded.
 			t.Setenv("FISHHAWK_AGENT_BIN", "")
 			t.Setenv("FISHHAWK_CODEX_BIN", "")
+			t.Setenv("FISHHAWK_ANTIGRAVITY_BIN", "")
 			withCannedAgentVersion(t, "test-agent 9.9.9")
 
 			fake := &fakeInvoker{canned: agent.Result{OK: true}}
@@ -7918,6 +7924,9 @@ func TestRun_StampsAgentProvenanceOnStartup(t *testing.T) {
 			origCodex := newCodexInvoker
 			newCodexInvoker = func(_, _ string) agent.Invoker { return fake }
 			t.Cleanup(func() { newCodexInvoker = origCodex })
+			origAntigravity := newAntigravityInvoker
+			newAntigravityInvoker = func(_, _ string) agent.Invoker { return fake }
+			t.Cleanup(func() { newAntigravityInvoker = origAntigravity })
 
 			var out strings.Builder
 			got := run([]string{
@@ -33129,6 +33138,8 @@ func TestRun_ReasoningEffortPinnedToSpawn(t *testing.T) {
 		{name: "claude-code absent", agent: "claude-code", stripEffort: true, wantEffort: ""},
 		{name: "codex present", agent: "codex", wantEffort: "high"},
 		{name: "codex absent", agent: "codex", stripEffort: true, wantEffort: ""},
+		{name: "antigravity present", agent: "antigravity", wantEffort: "high"},
+		{name: "antigravity absent", agent: "antigravity", stripEffort: true, wantEffort: ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -33172,12 +33183,21 @@ func TestRun_ReasoningEffortPinnedToSpawn(t *testing.T) {
 			}
 			origCodex := newCodexInvoker
 			t.Cleanup(func() { newCodexInvoker = origCodex })
-			if tc.agent == "codex" {
+			origAntigravity := newAntigravityInvoker
+			t.Cleanup(func() { newAntigravityInvoker = origAntigravity })
+			switch tc.agent {
+			case "codex":
 				withFakeInvoker(t, wrong)
 				newCodexInvoker = func(_, _ string) agent.Invoker { return capture }
-			} else {
+				newAntigravityInvoker = func(_, _ string) agent.Invoker { return wrong }
+			case "antigravity":
+				withFakeInvoker(t, wrong)
+				newCodexInvoker = func(_, _ string) agent.Invoker { return wrong }
+				newAntigravityInvoker = func(_, _ string) agent.Invoker { return capture }
+			default:
 				withFakeInvoker(t, capture)
 				newCodexInvoker = func(_, _ string) agent.Invoker { return wrong }
+				newAntigravityInvoker = func(_, _ string) agent.Invoker { return wrong }
 			}
 
 			fu := newFakeUploader(t)

@@ -249,13 +249,14 @@ func TestStart_RejectsMalformedEntries(t *testing.T) {
 func TestBuildAllowlist(t *testing.T) {
 	got := egressproxy.BuildAllowlist([]string{"staging.example.com:8443"}, "https://fishhawk.example.com:8080")
 	want := map[string]bool{
-		"staging.example.com:8443":  true,
-		"api.anthropic.com":         true,
-		"api.openai.com":            true,
-		"fishhawk.example.com:8080": true,
+		"staging.example.com:8443":          true,
+		"api.anthropic.com":                 true,
+		"api.openai.com":                    true,
+		"generativelanguage.googleapis.com": true,
+		"fishhawk.example.com:8080":         true,
 	}
 	if len(got) != len(want) {
-		t.Fatalf("BuildAllowlist = %v, want the 4 composed entries", got)
+		t.Fatalf("BuildAllowlist = %v, want the %d composed entries", got, len(want))
 	}
 	for _, h := range got {
 		if !want[h] {

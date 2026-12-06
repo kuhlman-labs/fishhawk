@@ -69,3 +69,7 @@ The claudecode feed loop skips feeding the sanctioned scope-amendments `?wait=` 
 That long-poll is a deliberately-repeated identical action the prompt instructs the agent to issue (`backend/internal/prompt/prompt.go`, ~line 1020), so without the exemption it tripped `loop_detected` (~8 polls / ~4 min) before the prompt's ~15-minute wait-poll cap.
 
 The skip is a no-op exactly like the empty-signature case — it neither accumulates nor resets a streak — so an interleaved real loop still trips; a genuinely-stuck poller is reached by the agent's own EXPIRY branch at that cap (#2601 retired the older proceed-as-denied wording: an expired window is the absence of a decision, so the agent adapts-and-discloses or stops and fails loud, never treating operator silence as a refusal) and, failing that, backstopped by the implement-stage budget (ADR-025), not the loop detector.
+
+The [offline fix-up meter trial](../../cmd/fishhawk-trial-meter/README.md)
+compares elapsed-time and spend feedback with optional stage-local notes on
+one historical fix-up (#6115).

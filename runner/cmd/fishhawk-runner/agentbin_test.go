@@ -7,16 +7,19 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kuhlman-labs/fishhawk/runner/internal/agent/antigravity"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agent/claudecode"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agent/codex"
 )
 
 // TestAgentBinaryEnvVar pins the per-provider override env var: codex
-// reads FISHHAWK_CODEX_BIN, everything else (the claude-code default and
-// any unknown id) reads FISHHAWK_AGENT_BIN.
+// reads FISHHAWK_CODEX_BIN, antigravity reads FISHHAWK_ANTIGRAVITY_BIN,
+// everything else (the claude-code default and any unknown id) reads
+// FISHHAWK_AGENT_BIN.
 func TestAgentBinaryEnvVar(t *testing.T) {
 	cases := map[string]string{
 		"codex":       "FISHHAWK_CODEX_BIN",
+		"antigravity": "FISHHAWK_ANTIGRAVITY_BIN",
 		"claude-code": "FISHHAWK_AGENT_BIN",
 		"unknown":     "FISHHAWK_AGENT_BIN",
 	}
@@ -90,6 +93,22 @@ func TestEffectiveAgentBinary(t *testing.T) {
 	t.Run("codex default when unset", func(t *testing.T) {
 		if got := effectiveAgentBinary("codex", func(string) string { return "" }); got != codex.DefaultBinary {
 			t.Errorf("effectiveAgentBinary(codex, unset) = %q, want %q", got, codex.DefaultBinary)
+		}
+	})
+	t.Run("antigravity override wins", func(t *testing.T) {
+		getenv := func(k string) string {
+			if k == "FISHHAWK_ANTIGRAVITY_BIN" {
+				return "/opt/agy-good"
+			}
+			return ""
+		}
+		if got := effectiveAgentBinary("antigravity", getenv); got != "/opt/agy-good" {
+			t.Errorf("effectiveAgentBinary(antigravity, override) = %q, want /opt/agy-good", got)
+		}
+	})
+	t.Run("antigravity default when unset", func(t *testing.T) {
+		if got := effectiveAgentBinary("antigravity", func(string) string { return "" }); got != antigravity.DefaultBinary {
+			t.Errorf("effectiveAgentBinary(antigravity, unset) = %q, want %q", got, antigravity.DefaultBinary)
 		}
 	})
 }

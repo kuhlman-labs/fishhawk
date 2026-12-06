@@ -237,7 +237,7 @@ func decideFixupResume(in fixupResumeInputs, rec *agentSessionRecord, readErr er
 		return fallback(fixupResumeReasonUnsupportedChannel, "runner kind "+in.runnerKind)
 	case !in.available:
 		return fallback(fixupResumeReasonDisabled, fixupResumeUnavailableDetail)
-	case in.agent != "claude-code":
+	case in.agent != "claude-code" && in.agent != "antigravity":
 		return fallback(fixupResumeReasonUnsupportedAgent, "")
 	case readErr != nil:
 		return fallback(fixupResumeReasonLedgerUnreadable, "")

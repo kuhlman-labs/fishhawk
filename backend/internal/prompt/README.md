@@ -1635,3 +1635,24 @@ Caveat, as for the all-skip line: these are prompt INSTRUCTIONS to an LLM
 reviewer, not enforced controls. The tests prove the lines render; they cannot
 prove a reviewer obeys them. Promotion of either rule to a refusal is
 deferred by the issue.
+
+## Experimental initial implementer brief
+
+For matched offline trials, provide the same trusted, JSON-encoded
+`prompt.Trigger` (including the approved plan, scope, repository documents
+and approval conditions) to both arms of the renderer:
+
+```sh
+go run ./backend/cmd/fishhawk-trial-brief current < trigger.json > current.json
+go run ./backend/cmd/fishhawk-trial-brief short < trigger.json > short.json
+```
+
+Each result records the selected arm and the SHA-256 of its prompt text.
+Supply the prompt and the common acceptance_criteria field to the implementer; keep the arm and digest in the experiment record. The current arm uses the
+production renderer. The short arm condenses three pieces of Fishhawk-authored
+guidance: mapping defensive branches to tests, executing counterfactual
+checks, and locating documentation affected by behavior changes. It drops example tactics and retains the required evidence. The plan,
+approval conditions, scope-amendment procedure, repository instructions,
+commit/PR artifacts, concurrent verification rule and sidecar formats use the
+same renderers. The experiment covers initial implementation. Fix-up prompts
+and production dispatch continue to use their existing paths.
