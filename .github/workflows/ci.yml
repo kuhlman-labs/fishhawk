@@ -187,7 +187,7 @@ jobs:
         with:
           version: v4.3.2
       - name: Install the dev-harness shell
-        run: |
+        run: &install-zsh |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y zsh=5.9-6ubuntu2
           command -v zsh
@@ -273,6 +273,10 @@ jobs:
       # the backend-rest leg). A no-op on a warm cache.
       - name: Download workspace modules
         run: go mod download
+
+      - name: Install zsh for the shim's .env evaluator
+        if: matrix.leg == 'backend-rest'
+        run: *install-zsh
 
       - name: Test leg ${{ matrix.leg }}
         run: scripts/ci-test-leg "${{ matrix.leg }}" coverage-profiles
