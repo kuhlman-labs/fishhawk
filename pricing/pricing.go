@@ -7,8 +7,9 @@
 // sides can never drift to different numbers for the same usage.
 //
 // The table is a point-in-time snapshot keyed by model family,
-// covering the Anthropic (claude-*) and OpenAI (gpt-*) families in
-// active use. Model vendors change published prices over time, so any
+// covering the Anthropic (claude-*), OpenAI (gpt-*), and Google
+// (gemini-*) families in active use. Model vendors change published
+// prices over time, so any
 // value derived from this table is an ESTIMATE — see AsOf for the
 // snapshot date. An unknown model id returns ok=false and a zero cost
 // rather than a guess, so a future model the table doesn't know about
@@ -98,6 +99,17 @@ func perMillionCache(input, output, cacheRead, cacheWrite float64) rate {
 //	gpt-6.1-sol   2   / 10  / 0.1  / 2.5    (OpenAI 6.1 near-flagship)
 //	gpt-6-sol     2   / 10  / 0.2  / 2.5    (OpenAI 6, superseded by 6.1-sol)
 //	gpt-6-luna    0.1 / 0.5 / 0.01 / 0.125  (OpenAI 6 cost-optimized)
+//	gemini-4-carbon              4    / 20   / 0.2   / 0  (Google Gemini 4 flagship; implicit cache 0.05x)
+//	gemini-4-argon               4    / 20   / 0.2   / 0  (Google Gemini 4 flagship; implicit cache 0.05x)
+//	gemini-4-neon                3    / 15   / 0.15  / 0  (Google Gemini 4 balanced; implicit cache 0.05x)
+//	gemini-4-hydrogen            1.5  / 7.5  / 0.075 / 0  (Google Gemini 4 fast; implicit cache 0.05x)
+//	gemini-pro-orchestrator      4    / 20   / 0.2   / 0  (Antigravity Carbon/Argon orchestrator alias)
+//	gemini-pro-orchestrator-neon 3    / 15   / 0.15  / 0  (Antigravity Neon orchestrator alias)
+//	gemini-3.1-pro               2    / 12   / 0.2   / 0  (Google Gemini 3.1 Pro, <=200K; cache 0.1x)
+//	gemini-3-pro                 2    / 12   / 0.2   / 0  (Google Gemini 3 Pro, <=200K; cache 0.1x)
+//	gemini-3-flash               0.5  / 3    / 0.05  / 0  (Google Gemini 3 Flash; cache 0.1x)
+//	gemini-2.5-pro               1.25 / 10   / 0.125 / 0  (Google Gemini 2.5 Pro, <=200K; cache 0.1x)
+//	gemini-2.5-flash             0.3  / 2.5  / 0.03  / 0  (Google Gemini 2.5 Flash; cache 0.1x)
 //
 // The Anthropic cache rates are the 5-minute-TTL baseline (#1343):
 // cache READ = 0.1x the family input rate, cache WRITE = 1.25x the
@@ -130,31 +142,55 @@ func perMillionCache(input, output, cacheRead, cacheWrite float64) rate {
 // because it keeps the stem's 5/25 price.
 // OpenAI keys include the full tier ID because the tiers have different
 // prices. Older IDs remain available for explicit model selections.
-// Rates are standard short-context estimates. See README.md for the
+//
+// Gemini 4 models support implicit context caching only at a 95% discount
+// (cache READ = 0.05x input, no separate cache-write fee, so cacheWrite = 0).
+// Gemini 2.5 / 3 models price cached reads at a 90% discount (0.1x input) with
+// no per-token cache-write fee. Gemini 4 output rates already include thinking
+// tokens (matching agy stream-json usage, ADR-162 D2). Antigravity's
+// gemini-pro-orchestrator* aliases route to the underlying Gemini 4 tiers and
+// are priced at their target tier's list rate (gemini-pro-orchestrator covers
+// Carbon and Argon at 4/20; gemini-pro-orchestrator-neon overrides for Neon at
+// 3/15). Claude models exposed via agy (claude-opus-5-5-*, claude-sonnet-5-5-*)
+// inherit the existing Anthropic prefixes above.
+//
+// Rates are standard short-context estimates (<=272K for GPT-6 Astra; <=200K
+// for Gemini 2.5 Pro and Gemini 3 / 3.1 Pro). See README.md for the
 // limitations of pricing aggregated usage.
 var familyRates = map[string]rate{
-	"claude-opus":       perMillionCache(5, 25, 0.5, 6.25),
-	"claude-opus-5-5":   perMillionCache(4, 20, 0.2, 5),
-	"claude-fable":      perMillionCache(10, 50, 1, 12.5),
-	"claude-fable-5-1":  perMillionCache(10, 50, 0.25, 12.5),
-	"claude-fable-5-2":  perMillionCache(8, 40, 0.2, 10),
-	"claude-mythos-5":   perMillionCache(10, 50, 1, 12.5),
-	"claude-mythos-5-1": perMillionCache(10, 50, 0.25, 12.5),
-	"claude-mythos-5-2": perMillionCache(8, 40, 0.2, 10),
-	"claude-sonnet":     perMillionCache(3, 15, 0.3, 3.75),
-	"claude-sonnet-5":   perMillionCache(2, 10, 0.2, 2.5),
-	"claude-haiku":      perMillionCache(1, 5, 0.1, 1.25),
-	"gpt-5.5":           perMillionCache(5, 30, 0.5, 5),
-	"gpt-5.6-sol":       perMillionCache(5, 30, 0.5, 6.25),
-	"gpt-5.6-terra":     perMillionCache(2, 12, 0.2, 2.5),
-	"gpt-5.6-luna":      perMillionCache(0.2, 1.2, 0.02, 0.25),
-	"gpt-6.2-astra":     perMillionCache(8, 40, 0.4, 10),
-	"gpt-6.2-sol":       perMillionCache(2, 10, 0.1, 2.5),
-	"gpt-6.1-terra":     perMillionCache(1, 5, 0.05, 1.25),
-	"gpt-6-astra":       perMillionCache(10, 50, 1, 12.5),
-	"gpt-6-sol":         perMillionCache(2, 10, 0.2, 2.5),
-	"gpt-6.1-sol":       perMillionCache(2, 10, 0.1, 2.5),
-	"gpt-6-luna":        perMillionCache(0.1, 0.5, 0.01, 0.125),
+	"claude-opus":                  perMillionCache(5, 25, 0.5, 6.25),
+	"claude-opus-5-5":              perMillionCache(4, 20, 0.2, 5),
+	"claude-fable":                 perMillionCache(10, 50, 1, 12.5),
+	"claude-fable-5-1":             perMillionCache(10, 50, 0.25, 12.5),
+	"claude-fable-5-2":             perMillionCache(8, 40, 0.2, 10),
+	"claude-mythos-5":              perMillionCache(10, 50, 1, 12.5),
+	"claude-mythos-5-1":            perMillionCache(10, 50, 0.25, 12.5),
+	"claude-mythos-5-2":            perMillionCache(8, 40, 0.2, 10),
+	"claude-sonnet":                perMillionCache(3, 15, 0.3, 3.75),
+	"claude-sonnet-5":              perMillionCache(2, 10, 0.2, 2.5),
+	"claude-haiku":                 perMillionCache(1, 5, 0.1, 1.25),
+	"gpt-5.5":                      perMillionCache(5, 30, 0.5, 5),
+	"gpt-5.6-sol":                  perMillionCache(5, 30, 0.5, 6.25),
+	"gpt-5.6-terra":                perMillionCache(2, 12, 0.2, 2.5),
+	"gpt-5.6-luna":                 perMillionCache(0.2, 1.2, 0.02, 0.25),
+	"gpt-6.2-astra":                perMillionCache(8, 40, 0.4, 10),
+	"gpt-6.2-sol":                  perMillionCache(2, 10, 0.1, 2.5),
+	"gpt-6.1-terra":                perMillionCache(1, 5, 0.05, 1.25),
+	"gpt-6-astra":                  perMillionCache(10, 50, 1, 12.5),
+	"gpt-6-sol":                    perMillionCache(2, 10, 0.2, 2.5),
+	"gpt-6.1-sol":                  perMillionCache(2, 10, 0.1, 2.5),
+	"gpt-6-luna":                   perMillionCache(0.1, 0.5, 0.01, 0.125),
+	"gemini-4-carbon":              perMillionCache(4, 20, 0.2, 0),
+	"gemini-4-argon":               perMillionCache(4, 20, 0.2, 0),
+	"gemini-4-neon":                perMillionCache(3, 15, 0.15, 0),
+	"gemini-4-hydrogen":            perMillionCache(1.5, 7.5, 0.075, 0),
+	"gemini-pro-orchestrator":      perMillionCache(4, 20, 0.2, 0),
+	"gemini-pro-orchestrator-neon": perMillionCache(3, 15, 0.15, 0),
+	"gemini-3.1-pro":               perMillionCache(2, 12, 0.2, 0),
+	"gemini-3-pro":                 perMillionCache(2, 12, 0.2, 0),
+	"gemini-3-flash":               perMillionCache(0.5, 3, 0.05, 0),
+	"gemini-2.5-pro":               perMillionCache(1.25, 10, 0.125, 0),
+	"gemini-2.5-flash":             perMillionCache(0.3, 2.5, 0.03, 0),
 }
 
 // Cost returns the estimated US-dollar cost of an invocation that
