@@ -71,7 +71,7 @@ ADRs before choosing boundaries.
 | Workflow/plan schema or REST API | `spec-change`; [change checklists](docs/agents/change-checklists.md), [workflow reference](docs/spec/workflow-v2.md), [API companion](docs/api/v0.md) |
 | Handler authorization or audit category | [change checklists](docs/agents/change-checklists.md): token-impact inventory, migration, category registry and comment surfaces |
 | New Go module | `new-go-module`; [change checklists](docs/agents/change-checklists.md) |
-| Tests, fixtures, cross-module wire types | [testing rules](docs/agents/testing.md) |
+| Tests, fixtures, security-control tests, check-then-use, cross-module wire types | [testing rules](docs/agents/testing.md) |
 | GitHub Actions, CI or publishing | [verification guide](docs/agents/verification.md) § Required GitHub Actions validation; [scripts contract](scripts/README.md) |
 | Verify / unexplained red | `verify-gate` / `diagnose-red`; [verification guide](docs/agents/verification.md) |
 | Deploy, sync, stop, clean | `deploy-local`, `sync-main`, `teardown-local`, `dev-clean`; [operations](docs/agents/operations.md) |
