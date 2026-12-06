@@ -857,7 +857,7 @@ The allowlist (`FISHHAWK_GATE_IMAGE_ALLOWLIST`) is validated at runner startup; 
 
 ```yaml
 executor:
-  agent: claude-code        # provider id; claude-code (default) or codex
+  agent: claude-code        # provider id; claude-code (default), codex, or antigravity
   model: claude-opus-4-8    # optional; per-stage model override
   agent_version: ">=2.1 <2.2" # optional; semver comparator RANGE
   reasoning_effort: high    # optional; low | medium | high | xhigh | max
@@ -870,12 +870,12 @@ executor:
     scoped_prepass: auto    # optional; auto | always | never
 ```
 
-- **`agent`** — a free-form string the runner resolves to a coding-agent adapter. Two providers ship: `claude-code` (the default — Anthropic's Claude Code CLI, reading `ANTHROPIC_API_KEY`) and `codex` (the OpenAI Codex CLI, reading `OPENAI_API_KEY`). An unknown id fails the stage category-A before the agent is invoked.
+- **`agent`** — a free-form string the runner resolves to a coding-agent adapter. Three providers ship: `claude-code` (the default — Anthropic's Claude Code CLI, reading `ANTHROPIC_API_KEY`), `codex` (the OpenAI Codex CLI, reading `OPENAI_API_KEY`), and `antigravity` (the Google Antigravity CLI `agy`, reading `GEMINI_API_KEY` or local host Google Account login, ADR-162). An unknown id fails the stage category-A before the agent is invoked.
 - **`model`** — a per-stage model override, one rung of the implement-model resolution ladder (lowest precedence first): deployment default < `executor.model` < the plan artifact's `model_recommendation` < the operator's gate decision. The highest non-empty rung wins; an empty resolved model spawns the agent on the deployment default. The resolved model is validated against the deployment's per-adapter allowed-model set at the approval gate, and an unknown model is rejected there, naming its source.
 - **`timeout`** — a Go duration string; the highest rung of the [stage-timeout precedence](#policymax_stage_runtime).
 - **`agent_self_retry`** — opt-in (default `false`, per ADR-023): the agent may perform one self-initiated retry when it detects a recoverable failure, before the workflow's `on_ci_failure` policy applies.
 - **`agent_version`** — see [Agent version compatibility](#agent-version-compatibility) below.
-- **`reasoning_effort`** — `low | medium | high | xhigh | max`; a per-stage reasoning-effort pin (E28.5 / #3896) for any agent stage (plan, implement including fix-up passes, acceptance). Today it has a single rung — this spec value; there is no deployment default and no gate override. The backend resolves it for the dispatched stage and returns it on the stage's `/prompt` and `/prompt-render` responses as `reasoning_effort` + `reasoning_effort_source`; for the implement stage it is also stamped on the `model_resolved` audit entry the approval gate already writes (a plan stage's effort is observable on its prompt response only — the gate mints no new plan `model_resolved` entry for it). The runner passes it verbatim: `claude-code` as `--effort <effort>`, `codex` as `-c model_reasoning_effort=<effort>`. Absent = today's spawn, byte-identical (no effort flag; the agent's own default). It is a pass-through: not every model accepts every level, and the agent CLI/API rejects a level its model does not support. A CLI too old to know the flag fails at startup — declare `agent_version` as the loud pre-spawn guard. Inheritable from `defaults.executor` like any other agent-branch key.
+- **`reasoning_effort`** — `low | medium | high | xhigh | max`; a per-stage reasoning-effort pin (E28.5 / #3896) for any agent stage (plan, implement including fix-up passes, acceptance). Today it has a single rung — this spec value; there is no deployment default and no gate override. The backend resolves it for the dispatched stage and returns it on the stage's `/prompt` and `/prompt-render` responses as `reasoning_effort` + `reasoning_effort_source`; for the implement stage it is also stamped on the `model_resolved` audit entry the approval gate already writes (a plan stage's effort is observable on its prompt response only — the gate mints no new plan `model_resolved` entry for it). The runner passes it verbatim: `claude-code` and `antigravity` as `--effort <effort>`, `codex` as `-c model_reasoning_effort=<effort>`. Absent = today's spawn, byte-identical (no effort flag; the agent's own default). It is a pass-through: not every model accepts every level, and the agent CLI/API rejects a level its model does not support. A CLI too old to know the flag fails at startup — declare `agent_version` as the loud pre-spawn guard. Inheritable from `defaults.executor` like any other agent-branch key.
 
 ### The `verify` gate
 
@@ -981,7 +981,7 @@ executor:
 
 `agent_version` declares the semver comparator **range** of agent CLI versions a workflow was validated against, on two surfaces: the executor's agent branch, and each entry of `reviewers.agents[]`. Absent on both surfaces means **no constraint**.
 
-**It is a range, not an exact pin.** CLIs release near-daily; the binary pin stays a host concern via the `FISHHAWK_AGENT_BIN` / `FISHHAWK_CODEX_BIN` overrides. A value is a space-separated AND list of comparators, each an operator (`>=`, `>`, `<=`, `<`, `=`, `==`) immediately followed by a 1-to-3-part dotted version (`2`, `2.1`, `2.1.5`; partial bounds zero-pad, so `>=2.1` means `>=2.1.0`). Examples: `">=2.1 <2.2"`, `"=3.0.1"`. A malformed range is rejected by the semantic validator at parse time, not silently accepted.
+**It is a range, not an exact pin.** CLIs release near-daily; the binary pin stays a host concern via the `FISHHAWK_AGENT_BIN` / `FISHHAWK_CODEX_BIN` / `FISHHAWK_ANTIGRAVITY_BIN` overrides. A value is a space-separated AND list of comparators, each an operator (`>=`, `>`, `<=`, `<`, `=`, `==`) immediately followed by a 1-to-3-part dotted version (`2`, `2.1`, `2.1.5`; partial bounds zero-pad, so `>=2.1` means `>=2.1.0`). Examples: `">=2.1 <2.2"`, `"=3.0.1"`. A malformed range is rejected by the semantic validator at parse time, not silently accepted.
 
 The comparison extracts the first semver token from the probed version string, so `"2.1.5 (Claude Code)"` compares as `2.1.5`. Behaviour per outcome:
 
@@ -1001,9 +1001,9 @@ The `reviewers` block declares who must weigh in before a stage advances (ADR-02
 reviewers:
   authority: advisory             # optional; advisory | gating; absent -> count-derived default
   agents:
-    - provider: anthropic         # anthropic | claudecode | codex
+    - provider: anthropic         # anthropic | claudecode | codex | antigravity
       model: claude-opus-4-8      # optional; empty -> the provider's deployment default
-      reasoning_effort: high      # optional; codex and claudecode
+      reasoning_effort: high      # optional; codex, claudecode, and antigravity
       agent_version: ">=0.30 <0.31" # optional; codex-only
       optional: false             # optional; default false
     - provider: codex
@@ -1729,7 +1729,7 @@ workflows:
 ```
 
 - **`reviewer_personas`** — a map from a `snake_case` persona name (`^[a-z][a-z0-9_]*$`) to one persona; at least one entry when the key is present. A persona entry is closed over exactly `agent` and `remit` (both required) and the optional `decision_record`.
-- **`agent`** — the persona's model configuration. It is the **same schema** (`$defs/agent_reviewer`) as one [`reviewers.agents[]`](#reviewers) entry, so `provider` (required; `anthropic | claudecode | codex`), `model`, `reasoning_effort`, `agent_version` and `optional` mean exactly what they mean there. A malformed `agent_version` range is refused at the persona's own path (`/reviewer_personas/<name>/agent/agent_version`).
+- **`agent`** — the persona's model configuration. It is the **same schema** (`$defs/agent_reviewer`) as one [`reviewers.agents[]`](#reviewers) entry, so `provider` (required; `anthropic | claudecode | codex | antigravity`), `model`, `reasoning_effort`, `agent_version` and `optional` mean exactly what they mean there. A malformed `agent_version` range is refused at the persona's own path (`/reviewer_personas/<name>/agent/agent_version`).
 - **`remit`** — the document the persona reviews against: `path` (required) and `severity_cap` (optional). The remit **reuses the review-conventions machinery inline** rather than naming a `review_conventions` entry: `path` is held to the same canonical repo-relative path rule (refused with the same reasons as a [review convention](#review-conventions) `path`), and `severity_cap` is the same closed set (`low` | `medium`; `high` is not declarable). Like a convention, a remit names a file in the repository under review — there is no inline `text:` alternative. Unlike a convention it carries no `required` and no `applies_to`: an attached persona reviews every change its stage reviews, and a remit that cannot be resolved degrades only the persona (below), never the stage.
 - **`decision_record`** — optional; opts the persona into the [decision-record selection](#decision-record-selection) (ADR-084 D4(b) / binding rule 4 / E78.5 / #3756). Closed over exactly `index` (required): the repo-relative path of the decision-record index (`adr-index-v1`, e.g. `docs/adr/index.json`), held to the same canonical path rule as `remit.path` and refused at `/reviewer_personas/<name>/decision_record/index` with the same reasons. The rule runs after the remit rule and before the `agent_version` rule, in both the backend and `fishhawk validate`. A persona without `decision_record` reads no decision record and its prompt is exactly as described below.
 
@@ -1860,14 +1860,14 @@ merge_queue:
 | Executor branch | `agent: <string>` xor `human: true` xor `delegate: {...}` | mutually exclusive; `delegate` is deploy-only |
 | `executor.model` | non-empty string | agent branch only |
 | `executor.agent_version` | space-separated comparator range | agent branch only; malformed ranges rejected by the validator |
-| `executor.reasoning_effort` | `low` \| `medium` \| `high` \| `xhigh` \| `max` | agent branch only; claude-code `--effort`, codex `-c model_reasoning_effort=` |
+| `executor.reasoning_effort` | `low` \| `medium` \| `high` \| `xhigh` \| `max` | agent branch only; claude-code and antigravity `--effort`, codex `-c model_reasoning_effort=` |
 | `executor.agent_self_retry` | `true` \| `false` (default `false`) | agent branch only |
 | `executor.timeout`, `executor.verify.timeout`, `policy.max_stage_runtime`, `budget.max_runtime` | `^([0-9]+(ns\|us\|ms\|s\|m\|h))+$` | one duration grammar throughout v2 |
 | `executor.verify.max_iterations` | integer `>= 0` (default `0`) | `0` = single-shot gate |
 | `executor.verify.scoped_prepass` | `auto` \| `always` \| `never` | advisory; absent = the deprecated `FISHHAWK_GATE_SCOPED_PREPASS` host fallback, else `auto` |
 | `executor.delegate.target` | `github_actions` \| `webhook` | `workflow_ref` (+ optional `git_ref`), or `url` (+ optional `secret_env`, `secret_header` \| `secret_field`) |
-| `reviewers.agents[].provider` | `anthropic` \| `claudecode` \| `codex` | must be a configured capability on the deployment |
-| `reviewers.agents[].reasoning_effort` | `low` \| `medium` \| `high` \| `xhigh` \| `max` | codex (env-default ladder) and claudecode (spec value only); ignored by anthropic |
+| `reviewers.agents[].provider` | `anthropic` \| `claudecode` \| `codex` \| `antigravity` | must be a configured capability on the deployment |
+| `reviewers.agents[].reasoning_effort` | `low` \| `medium` \| `high` \| `xhigh` \| `max` | codex and antigravity (env-default ladder), claudecode (spec value only); ignored by anthropic |
 | `reviewers.agents[].optional` | `true` \| `false` (default `false`) | per-reviewer degradation policy |
 | `reviewers.human` | integer `>= 0` (default `0`) | absent block → no reviewers configured; `Reviewers` nil; agent count `0`; resolves `gateless` (no `{human: 1}` default) |
 | `reviewers.review_timeout` | duration string | this stage's review-budget floor |

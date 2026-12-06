@@ -58,6 +58,7 @@ func pinGetwd(t *testing.T, dir string) {
 
 const testBackend = "http://127.0.0.1:8080"
 const wantClaudeCmd = "claude mcp add --transport http fishhawk-http http://127.0.0.1:8080/mcp"
+const wantAgyCmd = "agy mcp add --type http fishhawk-http http://127.0.0.1:8080/mcp"
 
 var claudeVersion = map[string]mcpAnswer{"claude --version": {out: "2.1.0 (Claude Code)"}}
 
@@ -83,7 +84,7 @@ func TestRegisterMCP_NoCLIPrintsCommandAndSucceeds(t *testing.T) {
 	if got := run([]string{"init", "--working-dir", dir, "--backend-url", testBackend}, &stdout, io.Discard); got != exitOK {
 		t.Fatalf("status = %d\n%s", got, stdout.String())
 	}
-	if !strings.Contains(stdout.String(), "no supported agent CLI found on PATH (claude, codex); register by running:\n    "+wantClaudeCmd+"\n") {
+	if !strings.Contains(stdout.String(), "no supported agent CLI found on PATH (claude, codex, agy); register by running:\n    "+wantClaudeCmd+"\n") {
 		t.Errorf("stdout missing the exact command:\n%s", stdout.String())
 	}
 	if stub.called("claude mcp add") {
@@ -137,8 +138,72 @@ func TestRegisterMCP_CodexPrintsCommandAndRunsNoAdd(t *testing.T) {
 	if strings.Contains(out, "claude mcp add") {
 		t.Errorf("codex-only branch printed a claude command:\n%s", out)
 	}
-	if stub.called("codex mcp") || stub.called("claude mcp") {
+	if stub.called("codex mcp") || stub.called("claude mcp") || stub.called("agy mcp") {
 		t.Errorf("codex-only branch executed an mcp subcommand: %v", stub.calls)
+	}
+}
+
+// TestRegisterMCP_AgyPrintsCommandAndRunsNoAdd: Antigravity detected, Claude
+// Code and Codex not — print the exact `agy mcp add --type http` command
+// (flags before <name>), never a claude one, and execute no add.
+func TestRegisterMCP_AgyPrintsCommandAndRunsNoAdd(t *testing.T) {
+	t.Run("registerMCP direct", func(t *testing.T) {
+		stub := installMCPStub(t, map[string]mcpAnswer{"agy --version": {out: "1.5.25"}})
+		var buf strings.Builder
+		registerMCP(&buf, t.TempDir(), testBackend, false)
+		out := buf.String()
+		if !strings.Contains(out, "Antigravity CLI detected (Claude Code not found); register by running:\n    "+wantAgyCmd+"\n") {
+			t.Errorf("output missing exact agy command:\n%s", out)
+		}
+		if strings.Contains(out, "claude mcp add") || strings.Contains(out, "codex mcp add") {
+			t.Errorf("agy-only branch printed another CLI's command:\n%s", out)
+		}
+		if stub.called("agy mcp") || stub.called("claude mcp") || stub.called("codex mcp") {
+			t.Errorf("agy-only branch executed an mcp subcommand: %v", stub.calls)
+		}
+	})
+
+	t.Run("fishhawk init end to end", func(t *testing.T) {
+		stubDoctorSeams(t)
+		stubOrigin(t, "", fmt.Errorf("no origin"))
+		stub := installMCPStub(t, map[string]mcpAnswer{"agy --version": {out: "1.5.25"}})
+		dir := newInitRepo(t)
+		var stdout strings.Builder
+		if got := run([]string{"init", "--working-dir", dir, "--backend-url", testBackend}, &stdout, io.Discard); got != exitOK {
+			t.Fatalf("status = %d\n%s", got, stdout.String())
+		}
+		if !strings.Contains(stdout.String(), "    "+wantAgyCmd+"\n") {
+			t.Errorf("init stdout missing exact agy command:\n%s", stdout.String())
+		}
+		if stub.called("claude mcp add") || stub.called("agy mcp") {
+			t.Errorf("agy-only init invoked an mcp add: %v", stub.calls)
+		}
+	})
+}
+
+// TestRegisterMCP_CodexAndAgyPrintBothCommandsAndRunNoAdd: both Codex and
+// Antigravity installed (Claude Code absent) — print both commands and run no
+// add.
+func TestRegisterMCP_CodexAndAgyPrintBothCommandsAndRunNoAdd(t *testing.T) {
+	stub := installMCPStub(t, map[string]mcpAnswer{
+		"codex --version": {out: "codex-cli 0.153.4"},
+		"agy --version":   {out: "1.5.25"},
+	})
+	var buf strings.Builder
+	registerMCP(&buf, t.TempDir(), testBackend, false)
+	out := buf.String()
+	wantCodexCmd := "codex mcp add fishhawk-http --url http://127.0.0.1:8080/mcp"
+	if !strings.Contains(out, "    "+wantCodexCmd+"\n") {
+		t.Errorf("output missing codex command:\n%s", out)
+	}
+	if !strings.Contains(out, "    "+wantAgyCmd+"\n") {
+		t.Errorf("output missing agy command:\n%s", out)
+	}
+	if strings.Contains(out, "claude mcp add") {
+		t.Errorf("codex+agy branch printed a claude command:\n%s", out)
+	}
+	if stub.called("codex mcp") || stub.called("claude mcp") || stub.called("agy mcp") {
+		t.Errorf("codex+agy branch executed an mcp subcommand: %v", stub.calls)
 	}
 }
 

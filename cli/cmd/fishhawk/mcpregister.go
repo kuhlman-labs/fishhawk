@@ -28,6 +28,13 @@ func codexMCPAddArgs(backendURL string) []string {
 	return []string{"mcp", "add", mcpHTTPRegistrationName, "--url", mcpEndpoint(backendURL)}
 }
 
+// agyMCPAddArgs is the Antigravity CLI streamable-HTTP registration argv
+// (`agy mcp add --type http <name> <url>`, flags before <name>, verified
+// against agy 1.5.25).
+func agyMCPAddArgs(backendURL string) []string {
+	return []string{"mcp", "add", "--type", "http", mcpHTTPRegistrationName, mcpEndpoint(backendURL)}
+}
+
 func mcpEndpoint(backendURL string) string {
 	return strings.TrimRight(backendURL, "/") + "/mcp"
 }
@@ -85,8 +92,9 @@ func shellCommand(name string, args []string) string {
 //  4. `claude` present — run `claude mcp add --transport http ...`; a
 //     non-zero exit is a warning naming the exit and the command (the flag
 //     shape is Claude-Code-version dependent).
-//  5. only `codex` present — print the Codex command, run nothing.
-//  6. neither — print the Claude Code command, run nothing.
+//  5. `claude` absent, `codex` and/or `agy` present — print the detected CLI
+//     command(s), run nothing.
+//  6. none — print the Claude Code command, run nothing.
 func registerMCP(w io.Writer, root, backendURL string, skip bool) {
 	claudeCmd := shellCommand("claude", claudeMCPAddArgs(backendURL))
 	_, _ = fmt.Fprintln(w, "")
@@ -98,12 +106,24 @@ func registerMCP(w io.Writer, root, backendURL string, skip bool) {
 
 	_, claudeErr := doctorRunOutput("claude", "--version")
 	if claudeErr != nil {
-		if _, codexErr := doctorRunOutput("codex", "--version"); codexErr == nil {
+		_, codexErr := doctorRunOutput("codex", "--version")
+		_, agyErr := doctorRunOutput("agy", "--version")
+		switch {
+		case codexErr == nil && agyErr == nil:
+			_, _ = fmt.Fprintf(w, "  Codex and Antigravity CLIs detected (Claude Code not found); register by running:\n    %s\n    %s\n",
+				shellCommand("codex", codexMCPAddArgs(backendURL)),
+				shellCommand("agy", agyMCPAddArgs(backendURL)))
+			return
+		case codexErr == nil:
 			_, _ = fmt.Fprintf(w, "  Codex CLI detected (Claude Code not found); register by running:\n    %s\n",
 				shellCommand("codex", codexMCPAddArgs(backendURL)))
 			return
+		case agyErr == nil:
+			_, _ = fmt.Fprintf(w, "  Antigravity CLI detected (Claude Code not found); register by running:\n    %s\n",
+				shellCommand("agy", agyMCPAddArgs(backendURL)))
+			return
 		}
-		_, _ = fmt.Fprintf(w, "  no supported agent CLI found on PATH (claude, codex); register by running:\n    %s\n", claudeCmd)
+		_, _ = fmt.Fprintf(w, "  no supported agent CLI found on PATH (claude, codex, agy); register by running:\n    %s\n", claudeCmd)
 		return
 	}
 

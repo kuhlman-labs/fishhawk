@@ -113,21 +113,24 @@ func ValidateModels(s *Spec, oracle modeloracle.ModelOracle) (warnings []Warning
 }
 
 // providerForExecutorAgent maps an executor.agent id to the provider key the
-// oracle is queried by. The executor names an agent id ("claude-code" | "codex";
-// the runner default is "claude-code") while the reviewer/provider vocabulary
-// uses adapter names ("claudecode" | "codex" | "anthropic"). An empty/absent
-// agent maps to "claudecode" (the default spawn's adapter); an unrecognized id
-// passes through verbatim so a future agent keys its own provider rather than
-// silently colliding. Mirrors the server's adapterForImplementAgent so the
-// validity layer and the allow-list gate agree on the key. Because the wired
-// no-data oracle ignores the key, today's correctness does not depend on the
-// exact mapping; this is the thin seam to reconcile with #1335's namespace.
+// oracle is queried by. The executor names an agent id ("claude-code" | "codex"
+// | "antigravity"; the runner default is "claude-code") while the
+// reviewer/provider vocabulary uses adapter names ("claudecode" | "codex" |
+// "antigravity" | "anthropic"). An empty/absent agent maps to "claudecode" (the
+// default spawn's adapter); an unrecognized id passes through verbatim so a
+// future agent keys its own provider rather than silently colliding. Mirrors
+// the server's adapterForImplementAgent so the validity layer and the
+// allow-list gate agree on the key. Because the wired no-data oracle ignores
+// the key, today's correctness does not depend on the exact mapping; this is
+// the thin seam to reconcile with #1335's namespace.
 func providerForExecutorAgent(agent string) string {
 	switch strings.TrimSpace(agent) {
 	case "", "claude-code", "claudecode":
 		return "claudecode"
 	case "codex":
 		return "codex"
+	case "antigravity":
+		return "antigravity"
 	default:
 		return strings.TrimSpace(agent)
 	}
