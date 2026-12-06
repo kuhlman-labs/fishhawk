@@ -94,6 +94,10 @@ class WorkflowContracts(unittest.TestCase):
         self.assertNotIn("if", fact_steps[0])
         self.assertNotIn("continue-on-error", fact_steps[0])
         self.assertIn("command -v zsh", commands)
+        install_zsh, = (s["run"] for s in jobs["repository-checks"]["steps"]
+                        if "command -v zsh" in s.get("run", ""))
+        shim_install, = (s for s in jobs["go-test"]["steps"] if s.get("run") == install_zsh)
+        self.assertEqual(shim_install["if"], "matrix.leg == 'backend-rest'")
         self.assertIn('scripts/check-review-prompt-eval --base "$BASE_SHA"', commands)
         for job in ["publish-backend", "publish-gate"]:
             self.assertIn("ci-pass", jobs[job]["needs"])
