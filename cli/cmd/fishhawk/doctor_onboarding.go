@@ -550,7 +550,7 @@ func reviewGroundingRung(rg *reviewGroundingReadiness) (checkResult, bool) {
 	if !rg.Enabled {
 		remediate := rg.Remediation
 		if remediate == "" {
-			remediate = "set FISHHAWKD_REVIEW_GROUNDING=true to ground reviews against an exported read-only tree; it is an opt-in posture for a single-tenant host you control, and the per-adapter read bounds are not equivalent (codex: OS-enforced confinement; claude: a tool-layer blocklist, defence-in-depth only)"
+			remediate = "set FISHHAWKD_REVIEW_GROUNDING=true to ground reviews against an exported read-only tree; it is an opt-in posture for a single-tenant host you control, and the per-adapter read bounds are not equivalent (codex: OS-enforced confinement; claude and antigravity: a tool-layer blocklist, defence-in-depth only)"
 		}
 		return checkResult{
 			label: label, detail: "off (reviews are diff-only)", status: "ok",
@@ -563,7 +563,7 @@ func reviewGroundingRung(rg *reviewGroundingReadiness) (checkResult, bool) {
 	}
 	remediate := rg.Remediation
 	if remediate == "" {
-		remediate = "the per-adapter read bounds are not equivalent: codex gets OS-enforced confinement, claude gets a tool-layer blocklist that is defence-in-depth only"
+		remediate = "the per-adapter read bounds are not equivalent: codex gets OS-enforced confinement, while claude and antigravity get a tool-layer blocklist that is defence-in-depth only"
 	}
 	return checkResult{label: label, detail: detail, status: "ok", remediate: remediate}, true
 }
