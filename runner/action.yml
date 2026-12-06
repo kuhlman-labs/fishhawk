@@ -35,7 +35,7 @@ inputs:
     description: 'Stage ID within the workflow (e.g. plan, implement, review).'
     required: true
   agent:
-    description: 'Coding-agent provider to invoke (claude-code|codex). Defaults to claude-code. Both adapters are implemented; codex spawns the Codex CLI in non-interactive exec mode.'
+    description: 'Coding-agent provider to invoke (claude-code|codex|antigravity). Defaults to claude-code. All three adapters are implemented; codex spawns the Codex CLI in non-interactive exec mode, and antigravity spawns the Antigravity CLI (agy) in stream-json print mode.'
     required: false
     default: 'claude-code'
   prompt-file:
@@ -59,7 +59,11 @@ inputs:
     required: false
     default: ''
   openai-api-key:
-    description: 'API key forwarded to the Codex CLI as OPENAI_API_KEY when agent=codex. Customers populate this from a GitHub Secret. Unused when agent=claude-code.'
+    description: 'API key forwarded to the Codex CLI as OPENAI_API_KEY when agent=codex. Customers populate this from a GitHub Secret. Unused for other providers.'
+    required: false
+    default: ''
+  gemini-api-key:
+    description: 'API key forwarded to the Antigravity CLI (agy) as GEMINI_API_KEY when agent=antigravity. Customers populate this from a GitHub Secret. Unused for other providers.'
     required: false
     default: ''
   bundle-out:
@@ -148,16 +152,79 @@ runs:
         npm install -g @openai/codex@0.169.0
         codex --version
 
+    # The Antigravity CLI (`agy`) is Google's native binary invoked by the
+    # antigravity adapter (antigravity.go). Installed only when selected.
+    # The version, immutable release archive path, and SHA-512 checksums are
+    # pinned directly (never floating on install.sh's latest manifest, per
+    # AGENTS.md's run-time-tool pinning rule). Validate CLI flags and adapter
+    # fixtures when updating this pin.
+    - name: Install Antigravity CLI
+      if: ${{ inputs.agent == 'antigravity' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        AGY_VERSION="1.5.25"
+        AGY_RELEASE="1.5.25-4542227695927296"
+        os="$(uname -s)"
+        arch="$(uname -m)"
+        case "${os}:${arch}" in
+          Linux:x86_64|Linux:amd64)
+            asset="linux-x64/cli_linux_x64.tar.gz"
+            sha512="b14aeb6be86ba4111ed327e18c6b7b624bb17d34dbf9d72b9e3abb77af7caf1108a45fe6f480764f1e95adeb684bc4112642bc0ce4d5a7637a6eef74edf85e0a"
+            ;;
+          Linux:arm64|Linux:aarch64)
+            asset="linux-arm/cli_linux_arm64.tar.gz"
+            sha512="dc0b974affde9623b159eec34d72fd48f0d220538a7fa60c68ff78615e65b732a3e02069f0c46c3c7d25493a19f9a6da6fe60dd71d35dc3eb1dc5718b747d446"
+            ;;
+          Darwin:arm64|Darwin:aarch64)
+            asset="darwin-arm/cli_mac_arm64.tar.gz"
+            sha512="e007426b67a3fbff14bd954c1061cb839b3229562731a5a4968448bddcf4a68c0d6d55e5ed6de0bbf049673e31a4fd3b50522848b6e0c142996ed79352c2e40a"
+            ;;
+          Darwin:x86_64|Darwin:amd64)
+            asset="darwin-x64/cli_mac_x64.tar.gz"
+            sha512="243220c0275aa4349300cbbe9e59da3ed0eb60c753d0acaada777aa5bfe5862a03cc883df19e2cd126ed3e537d10faf1d38681ec61cb0e4edf278fb6300ccac5"
+            ;;
+          *)
+            echo "Unsupported platform for Antigravity CLI: ${os}/${arch}" >&2
+            exit 1
+            ;;
+        esac
+        tmpdir="$(mktemp -d)"
+        trap 'rm -rf "$tmpdir"' EXIT
+        archive="$tmpdir/agy.tar.gz"
+        curl -fsSL -o "$archive" "https://storage.googleapis.com/antigravity-public/antigravity-cli/${AGY_RELEASE}/${asset}"
+        if [ "$os" = "Darwin" ]; then
+          actual="$(shasum -a 512 "$archive" | awk '{print $1}')"
+        else
+          actual="$(sha512sum "$archive" | awk '{print $1}')"
+        fi
+        if [ "$actual" != "$sha512" ]; then
+          echo "Antigravity CLI SHA-512 mismatch: expected $sha512, got $actual" >&2
+          exit 1
+        fi
+        mkdir -p "$HOME/.local/bin"
+        tar -xzf "$archive" -C "$tmpdir" antigravity
+        install -m 0755 "$tmpdir/antigravity" "$HOME/.local/bin/agy"
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        got_version="$(AGY_CLI_DISABLE_AUTO_UPDATE=true "$HOME/.local/bin/agy" --version)"
+        echo "agy ${got_version}"
+        if [ "$got_version" != "$AGY_VERSION" ]; then
+          echo "Antigravity CLI version mismatch: expected $AGY_VERSION, got $got_version" >&2
+          exit 1
+        fi
+
     - name: Run fishhawk-runner
       shell: bash
       working-directory: ${{ github.action_path }}
       # Export only the key the selected agent consumes: ANTHROPIC_API_KEY
-      # for claude-code, OPENAI_API_KEY for codex. Forwarding the unused
-      # provider's key would needlessly widen the secret surface inside the
-      # runner subprocess; the conditional collapses the other to ''.
+      # for claude-code, OPENAI_API_KEY for codex, GEMINI_API_KEY for
+      # antigravity. Forwarding an unused provider's key would needlessly
+      # widen the secret surface inside the runner subprocess; the
+      # conditionals collapse the others to ''.
       env:
         ANTHROPIC_API_KEY: ${{ inputs.agent == 'claude-code' && inputs.anthropic-api-key || '' }}
         OPENAI_API_KEY: ${{ inputs.agent == 'codex' && inputs.openai-api-key || '' }}
+        GEMINI_API_KEY: ${{ inputs.agent == 'antigravity' && inputs.gemini-api-key || '' }}
       run: |
         go run ./cmd/fishhawk-runner \
           --run-id "${{ inputs.run-id }}" \
