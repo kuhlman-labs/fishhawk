@@ -45,7 +45,7 @@ A full verify takes many minutes. Run it in the background (or with your shell t
 
 | Failure | Meaning / fix |
 |---|---|
-| golangci-lint / gofmt | Fix the code; the matching pinned `gofmt -w` / `goimports -w` on the named files |
+| Lint or formatting findings after the host pin check passes | Fix the reported lint findings. For formatting findings, apply the pinned formatter to the named files. |
 | `Schema sync` drift | A `docs/spec/` canonical file changed without mirroring it: run `scripts/sync-schemas` and commit the mirrors |
 | Doc-line budget | A `docs/ARCHITECTURE.md` line is over 1000 chars; move the prose to the package README |
 | `check-adr` | Record/index mismatch: `scripts/check-adr --write-index` (see the `record-adr` skill) |

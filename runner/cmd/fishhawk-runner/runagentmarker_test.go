@@ -387,8 +387,9 @@ var agentSpawnSiteAllowlist = map[string]allowedSpawnSite{
 func TestNoAgentSpawnOutsideAdapters(t *testing.T) {
 	root := filepath.Clean(filepath.Join(pkgSrcDir, "..", ".."))
 	skipDirs := map[string]bool{
-		filepath.Join(root, "internal", "agent", "claudecode"): true,
-		filepath.Join(root, "internal", "agent", "codex"):      true,
+		filepath.Join(root, "internal", "agent", "antigravity"): true,
+		filepath.Join(root, "internal", "agent", "claudecode"):  true,
+		filepath.Join(root, "internal", "agent", "codex"):       true,
 	}
 	sitesByKey := map[string][]execSite{}
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
@@ -605,7 +606,7 @@ func execSites(f *ast.File) []execSite {
 				}
 				if lit, ok := node.Args[argIdx].(*ast.BasicLit); ok && lit.Kind == token.STRING {
 					prog, _ := strconv.Unquote(lit.Value)
-					if base := filepath.Base(prog); base == "claude" || base == "codex" {
+					if base := filepath.Base(prog); base == "claude" || base == "codex" || base == "agy" {
 						sites = append(sites, execSite{owner: owner, why: "literal agent program " + prog, pos: node.Pos(), agentLiteral: true})
 					}
 					return true
