@@ -62,6 +62,7 @@ unset FISHHAWK_TEST_LIB_ONLY
 # server 199, postgres 84, integration/mcp 59). Module-relative.
 HEAVY_BACKEND="./internal/mcpserver ./internal/server ./internal/postgres ./internal/integration/mcp"
 RUNNER_MAIN="./cmd/fishhawk-runner"
+MCP_SHIM="./cmd/fishhawk-mcp-shim"
 # ^TestRun splits fishhawk-runner's test time ~52/48.
 RUNNER_SPLIT='^TestRun'
 LEGS="backend-mcp backend-server backend-storage backend-rest runner-main-a runner-main-b rest"
@@ -134,7 +135,9 @@ _leg_parts() {
       echo "backend||./internal/postgres ./internal/integration/mcp"
       ;;
     backend-rest)
-      pkgs="$(_module_pkgs backend | _except "$HEAVY_BACKEND" | tr '\n' ' ')" || return 1
+      # Show each real-zsh evaluator test's PASS or SKIP in the job log.
+      echo "backend|-v|$MCP_SHIM"
+      pkgs="$(_module_pkgs backend | _except "$HEAVY_BACKEND $MCP_SHIM" | tr '\n' ' ')" || return 1
       echo "backend||${pkgs% }"
       ;;
     runner-main-a)

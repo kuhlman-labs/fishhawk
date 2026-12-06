@@ -4,8 +4,9 @@ package mcpe2e_test
 // cached workflow declares. TestE2E_ExecutorAgentRouting crosses the cached
 // workflow, stage row, stage API, MCP verb, runner argv, provider adapter, signed
 // trace and audit row with a real backend, Postgres, fishhawk-mcp and
-// fishhawk-runner. Only the provider CLIs are fake: `codex` and `claude` shims
-// on PATH record their argv, so every assertion reads what was actually spawned.
+// fishhawk-runner. Only the provider CLIs are fake: `codex`, `claude`, and
+// `agy` shims on PATH record their argv, so every assertion reads what was
+// actually spawned.
 //
 // TestE2E_TraceUploaded_AgentClosedSet drives real trace ingest with hand-built
 // signed bundles, for the manifest values a real runner never produces.
@@ -49,12 +50,13 @@ import (
 )
 
 const (
-	routingRepo     = "kuhlman-labs/fishhawk"
-	routingWorkflow = "feature_change"
-	routingModel    = "declared-model"
-	routingEffort   = "high"
-	codexShimName   = "codex"
-	claudeShimName  = "claude"
+	routingRepo         = "kuhlman-labs/fishhawk"
+	routingWorkflow     = "feature_change"
+	routingModel        = "declared-model"
+	routingEffort       = "high"
+	codexShimName       = "codex"
+	claudeShimName      = "claude"
+	antigravityShimName = "agy"
 )
 
 // routingBackend is a real backend over a per-test database, wired so a real
@@ -211,9 +213,12 @@ func (p *routingProbe) installShims(t *testing.T, runID, stageID string) {
 {"type":"turn.started"}
 {"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"planned"}}
 {"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":1,"reasoning_output_tokens":0}}`
+	const antigravityStream = `{"event":"init","conversation_id":"conv-1","init":{"model":"declared-model"}}
+{"event":"result","conversation_id":"conv-1","result":{"status":"SUCCESS","num_turns":1,"usage":{"input_tokens":1,"cache_read_tokens":0,"output_tokens":1}}}`
 	for name, stream := range map[string]string{
-		codexShimName:  codexStream,
-		claudeShimName: `{"type":"result"}`,
+		codexShimName:       codexStream,
+		claudeShimName:      `{"type":"result"}`,
+		antigravityShimName: antigravityStream,
 	} {
 		body := fmt.Sprintf(`#!/bin/sh
 printf '%%s\0' "$@" > %q/%s.$$.argv
@@ -525,9 +530,10 @@ func assertArgvPair(t *testing.T, argv []string, flag, value string) {
 }
 
 // assertRan asserts the whole provider chain for a run that executed under
-// provider through shim: the runner's own argv, the single agent invocation, the
-// other shim's silence, the runner_started provenance and the audited agent.
-func assertRan(t *testing.T, ctx context.Context, backend *routingBackend, probe *routingProbe, out routingRunResult, runID uuid.UUID, provider, shim, otherShim string, wantRunnerFlag bool) []string {
+// provider through shim: the runner's own argv, the single agent invocation,
+// every other shim's silence, the runner_started provenance and the audited
+// agent.
+func assertRan(t *testing.T, ctx context.Context, backend *routingBackend, probe *routingProbe, out routingRunResult, runID uuid.UUID, provider, shim string, otherShims []string, wantRunnerFlag bool) []string {
 	t.Helper()
 	if out.StageState != string(runpkg.StageStateSucceeded) {
 		t.Errorf("stage_state = %q, want %q", out.StageState, runpkg.StageStateSucceeded)
@@ -546,8 +552,10 @@ func assertRan(t *testing.T, ctx context.Context, backend *routingBackend, probe
 	if len(invocations) != 1 {
 		t.Fatalf("%s shim agent invocations = %d, want 1: %q", shim, len(invocations), invocations)
 	}
-	if other := probe.records(t, otherShim); len(other) != 0 {
-		t.Errorf("%s shim must never start, not even for --version: %q", otherShim, other)
+	for _, otherShim := range otherShims {
+		if other := probe.records(t, otherShim); len(other) != 0 {
+			t.Errorf("%s shim must never start, not even for --version: %q", otherShim, other)
+		}
 	}
 
 	started := false
@@ -610,11 +618,20 @@ func TestE2E_ExecutorAgentRouting(t *testing.T) {
 		assertArgvPair(t, argv, "-c", "model_reasoning_effort="+routingEffort)
 	}
 
+	assertAntigravityDeclaredControls := func(t *testing.T, argv []string) {
+		t.Helper()
+		assertArgvPair(t, argv, "--print", "")
+		assertArgvPair(t, argv, "--input-format", "stream-json")
+		assertArgvPair(t, argv, "--output-format", "stream-json")
+		assertArgvPair(t, argv, "--model", routingModel)
+		assertArgvPair(t, argv, "--effort", routingEffort)
+	}
+
 	t.Run("codex_per_stage", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), timescale.D(2*time.Minute))
 		defer cancel()
 		probe, out, runID := runSpec(t, ctx, declaredOnStageSpec("codex"), "codex")
-		argv := assertRan(t, ctx, backend, probe, out, runID, "codex", codexShimName, claudeShimName, true)
+		argv := assertRan(t, ctx, backend, probe, out, runID, "codex", codexShimName, []string{claudeShimName, antigravityShimName}, true)
 		assertCodexDeclaredControls(t, argv)
 	})
 
@@ -622,15 +639,31 @@ func TestE2E_ExecutorAgentRouting(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), timescale.D(2*time.Minute))
 		defer cancel()
 		probe, out, runID := runSpec(t, ctx, inheritedSpec("codex"), "codex")
-		argv := assertRan(t, ctx, backend, probe, out, runID, "codex", codexShimName, claudeShimName, true)
+		argv := assertRan(t, ctx, backend, probe, out, runID, "codex", codexShimName, []string{claudeShimName, antigravityShimName}, true)
 		assertCodexDeclaredControls(t, argv)
+	})
+
+	t.Run("antigravity_per_stage", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), timescale.D(2*time.Minute))
+		defer cancel()
+		probe, out, runID := runSpec(t, ctx, declaredOnStageSpec("antigravity"), "antigravity")
+		argv := assertRan(t, ctx, backend, probe, out, runID, "antigravity", antigravityShimName, []string{claudeShimName, codexShimName}, true)
+		assertAntigravityDeclaredControls(t, argv)
+	})
+
+	t.Run("antigravity_inherited_defaults", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), timescale.D(2*time.Minute))
+		defer cancel()
+		probe, out, runID := runSpec(t, ctx, inheritedSpec("antigravity"), "antigravity")
+		argv := assertRan(t, ctx, backend, probe, out, runID, "antigravity", antigravityShimName, []string{claudeShimName, codexShimName}, true)
+		assertAntigravityDeclaredControls(t, argv)
 	})
 
 	t.Run("claude_control", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), timescale.D(2*time.Minute))
 		defer cancel()
 		probe, out, runID := runSpec(t, ctx, declaredOnStageSpec("claude-code"), "claude-code")
-		argv := assertRan(t, ctx, backend, probe, out, runID, "claude-code", claudeShimName, codexShimName, true)
+		argv := assertRan(t, ctx, backend, probe, out, runID, "claude-code", claudeShimName, []string{codexShimName, antigravityShimName}, true)
 		assertArgvPair(t, argv, "--model", routingModel)
 		assertArgvPair(t, argv, "--effort", routingEffort)
 	})
@@ -668,7 +701,7 @@ func TestE2E_ExecutorAgentRouting(t *testing.T) {
 		}
 		probe.installShims(t, seeded.ID.String(), stage.ID.String())
 		out := runPlanStage(t, ctx, session, seeded.ID, probe.workingDir)
-		assertRan(t, ctx, backend, probe, out, seeded.ID, "claude-code", claudeShimName, codexShimName, false)
+		assertRan(t, ctx, backend, probe, out, seeded.ID, "claude-code", claudeShimName, []string{codexShimName, antigravityShimName}, false)
 	})
 
 	t.Run("unsupported_refused", func(t *testing.T) {
@@ -688,7 +721,7 @@ func TestE2E_ExecutorAgentRouting(t *testing.T) {
 			t.Fatalf("fishhawk_run_stage should refuse %q: %s", declared, toolContentString(t, result))
 		}
 		text := toolContentString(t, result)
-		for _, want := range []string{"unsupported_executor_agent", declared, runID.String(), stage.ID.String(), "claude-code", "codex"} {
+		for _, want := range []string{"unsupported_executor_agent", declared, runID.String(), stage.ID.String(), "claude-code", "codex", "antigravity"} {
 			if !strings.Contains(text, want) {
 				t.Errorf("refusal should name %q: %s", want, text)
 			}
@@ -701,7 +734,7 @@ func TestE2E_ExecutorAgentRouting(t *testing.T) {
 		if reread.State != stage.State {
 			t.Errorf("stage state moved from %q to %q on a refusal", stage.State, reread.State)
 		}
-		for _, name := range []string{"runner", codexShimName, claudeShimName} {
+		for _, name := range []string{"runner", codexShimName, claudeShimName, antigravityShimName} {
 			if records := probe.records(t, name); len(records) != 0 {
 				t.Errorf("%s must never start on a refusal: %q", name, records)
 			}
@@ -761,11 +794,13 @@ func TestE2E_TraceUploaded_AgentClosedSet(t *testing.T) {
 	}{
 		{name: "present_codex", bundle: manifest(map[string]any{"agent": "codex"}), wantAgent: "codex"},
 		{name: "present_claude_code", bundle: manifest(map[string]any{"agent": "claude-code"}), wantAgent: "claude-code"},
+		{name: "present_antigravity", bundle: manifest(map[string]any{"agent": "antigravity"}), wantAgent: "antigravity"},
 		{name: "absent", bundle: manifest(nil)},
 		{name: "empty", bundle: manifest(map[string]any{"agent": ""})},
 		{name: "invalid", bundle: manifest(map[string]any{"agent": "not-a-provider"})},
 		{name: "alias_is_not_an_identifier", bundle: manifest(map[string]any{"agent": "claudecode"})},
 		{name: "case_variant", bundle: manifest(map[string]any{"agent": "Codex"})},
+		{name: "case_variant_antigravity", bundle: manifest(map[string]any{"agent": "Antigravity"})},
 		{name: "surrounding_whitespace", bundle: manifest(map[string]any{"agent": " codex "})},
 		{name: "oversized", bundle: manifest(map[string]any{"agent": strings.Repeat("codex", 20000)})},
 		{name: "oversized_past_the_line_cap", bundle: manifest(map[string]any{"agent": strings.Repeat("codex", 1<<20)})},

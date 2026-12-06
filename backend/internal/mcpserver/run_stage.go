@@ -1569,8 +1569,9 @@ func (r *runResolver) composeRunnerArgv(in RunStageInput, resolvedStageID, repo,
 // a provider means updating all three, and a missed mirror refuses loudly here
 // rather than picking the wrong provider.
 const (
-	runnerAgentClaudeCode = "claude-code"
-	runnerAgentCodex      = "codex"
+	runnerAgentClaudeCode  = "claude-code"
+	runnerAgentCodex       = "codex"
+	runnerAgentAntigravity = "antigravity"
 	// runnerAgentClaudeCodeAlias is the id adapterForImplementAgent already
 	// treats as the Claude adapter, so it spawns as claude-code and the
 	// allow-list key and the spawned adapter agree.
@@ -1583,10 +1584,11 @@ const (
 // which CreateStagesFromSpec snapshots from the reuse-resolved cached workflow
 // (#5095). A non-agent kind or an empty ref returns "": no flag, so the runner
 // keeps its default. An empty ref on an agent stage is the legacy default-spawn
-// residual, a row that never declared a provider. claude-code and codex return
-// themselves and the claudecode alias returns claude-code. Anything else is an
-// unsupported_executor_agent refusal, because the runner would otherwise fail the
-// stage only after a marker and a spawn had already been committed.
+// residual, a row that never declared a provider. claude-code, codex, and
+// antigravity return themselves and the claudecode alias returns claude-code.
+// Anything else is an unsupported_executor_agent refusal, because the runner
+// would otherwise fail the stage only after a marker and a spawn had already
+// been committed.
 //
 // The refusal's remedy deliberately does not ask anyone to edit the run's stored
 // workflow, which is immutable: correct the source for future runs, or use the
@@ -1598,14 +1600,14 @@ func stageRunnerAgent(runID, stageID string, ex StageExecutor) (string, error) {
 	switch ref := strings.TrimSpace(ex.Ref); ref {
 	case "":
 		return "", nil
-	case runnerAgentClaudeCode, runnerAgentCodex:
+	case runnerAgentClaudeCode, runnerAgentCodex, runnerAgentAntigravity:
 		return ref, nil
 	case runnerAgentClaudeCodeAlias:
 		return runnerAgentClaudeCode, nil
 	default:
 		return "", fmt.Errorf(
-			"unsupported_executor_agent: run %s stage %s declares executor agent %q; supported providers are %s and %s; NOT spawning. Correct executor.agent in the workflow source and start a new run (a run keeps the workflow it was admitted with), or invoke fishhawk-runner directly with --agent to run this stage under a supported provider",
-			runID, stageID, ref, runnerAgentClaudeCode, runnerAgentCodex)
+			"unsupported_executor_agent: run %s stage %s declares executor agent %q; supported providers are %s, %s, and %s; NOT spawning. Correct executor.agent in the workflow source and start a new run (a run keeps the workflow it was admitted with), or invoke fishhawk-runner directly with --agent to run this stage under a supported provider",
+			runID, stageID, ref, runnerAgentClaudeCode, runnerAgentCodex, runnerAgentAntigravity)
 	}
 }
 

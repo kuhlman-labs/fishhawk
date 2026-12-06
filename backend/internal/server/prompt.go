@@ -2274,6 +2274,13 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 		if constraints, _, ok := s.resolveImplementConstraints(r.Context(), runRow); ok {
 			trigger.MaxFilesChanged = constraints.MaxFilesChanged
 		}
+		// Implement-stage executor scoping (#6132): thread the implement
+		// stage's reuse-resolved executor.agent (and optional executor.model)
+		// into the plan prompt so `### Model recommendation` steers non-Claude
+		// workflows away from Claude model IDs. Set on BOTH prompt handlers so
+		// the signed prompt and the render preview stay byte-identical.
+		trigger.ImplementExecutorAgent = specImplementExecutorAgent(runRow.WorkflowSpec, runRow.WorkflowID)
+		trigger.ImplementExecutorModel = specImplementExecutorModel(runRow.WorkflowSpec, runRow.WorkflowID)
 	}
 
 	trigger.PlanStageTimeout = time.Duration(s.resolveAgentTimeout(r.Context(), runRow, run.StageTypePlan)) * time.Second
@@ -3141,6 +3148,10 @@ func (s *Server) handleGetStagePromptRender(w http.ResponseWriter, r *http.Reque
 		if constraints, _, ok := s.resolveImplementConstraints(r.Context(), runRow); ok {
 			trigger.MaxFilesChanged = constraints.MaxFilesChanged
 		}
+		// Implement-stage executor scoping (#6132), resolved identically to
+		// handleGetStagePrompt so preview and signed serve stay byte-identical.
+		trigger.ImplementExecutorAgent = specImplementExecutorAgent(runRow.WorkflowSpec, runRow.WorkflowID)
+		trigger.ImplementExecutorModel = specImplementExecutorModel(runRow.WorkflowSpec, runRow.WorkflowID)
 	}
 
 	trigger.PlanStageTimeout = time.Duration(s.resolveAgentTimeout(r.Context(), runRow, run.StageTypePlan)) * time.Second

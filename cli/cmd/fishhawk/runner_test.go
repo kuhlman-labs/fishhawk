@@ -1166,9 +1166,11 @@ func TestRunnerStart_RoutesStageExecutorAgent(t *testing.T) {
 		wantAgent string
 	}{
 		{name: "codex", kind: "agent", ref: "codex", wantAgent: "codex"},
+		{name: "antigravity", kind: "agent", ref: "antigravity", wantAgent: "antigravity"},
 		{name: "claude-code", kind: "agent", ref: "claude-code", wantAgent: "claude-code"},
 		{name: "claudecode alias", kind: "agent", ref: "claudecode", wantAgent: "claude-code"},
 		{name: "surrounding whitespace", kind: "agent", ref: "  codex ", wantAgent: "codex"},
+		{name: "antigravity surrounding whitespace", kind: "agent", ref: "  antigravity ", wantAgent: "antigravity"},
 		{name: "uppercase stage id", kind: "agent", ref: "codex", rowID: lettersStageID, stageArg: strings.ToUpper(lettersStageID), wantAgent: "codex"},
 		{name: "compact stage id", kind: "agent", ref: "codex", rowID: lettersStageID, stageArg: strings.ReplaceAll(lettersStageID, "-", ""), wantAgent: "codex"},
 		{name: "braced stage id", kind: "agent", ref: "codex", rowID: lettersStageID, stageArg: "{" + lettersStageID + "}", wantAgent: "codex"},
@@ -1246,7 +1248,7 @@ func TestRunnerStart_UnsupportedExecutorAgent_RefusesBeforeSpawn(t *testing.T) {
 	got := run(explicitForgeRunnerArgs(fixtureRunID, fixtureStageID), &stdout, &stderr)
 	assertRefusedBeforeSpawn(t, got, cap, stderr.String(),
 		"unsupported_executor_agent", fixtureRunID, fixtureStageID, `"not-a-provider"`,
-		"claude-code", "codex", "workflow source", "start a new run", "fishhawk-runner directly with --agent")
+		"claude-code", "codex", "antigravity", "workflow source", "start a new run", "fishhawk-runner directly with --agent")
 }
 
 // TestRunnerStart_StageReadFails_RefusesSpawn: an unreadable stage list never

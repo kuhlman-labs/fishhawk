@@ -221,8 +221,10 @@ does not apply. `--spec-only` runs none of them.
   original before deleting it.
 - **golangci-lint pin** — warns when the local `golangci-lint version` differs
   from the CI pin (`deploy/gate-image/Dockerfile`'s `ARG GOLANGCI_LINT_VERSION`) or
-  is not on PATH: in-loop lint can pass while CI's gofmt/lint goes red. Remedy:
-  install the pinned version, or run `scripts/test lint --in-gate-image`. An
+  is missing from PATH. Doctor only warns. With coherent repository pins,
+  `scripts/test lint` refuses the missing or mismatched tool before checking
+  source files and reports `host_toolchain_mismatch` (exit 75). Install the
+  pinned toolchain or run `scripts/test lint --in-gate-image`. An
   external repo without that Dockerfile has no pin site, so the rung is skipped;
   so is a pin that is not `vX.Y[.Z]`, which is never echoed into the remedy
   command (a freshly cloned checkout is untrusted input).
