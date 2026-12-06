@@ -1100,3 +1100,145 @@ func TestGuardCredentialShape_NullIsNotAnObject(t *testing.T) {
 		t.Errorf("guardCredentialShape(`null`) = %v, want errCredentialShapeChanged", err)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// AntigravityDenyRules (ADR-162 D6 / #6098) — tool-layer BLOCKLIST.
+// ---------------------------------------------------------------------------
+
+func TestAntigravityDenyRules_FailClosedGuards(t *testing.T) {
+	t.Run("unresolvable root", func(t *testing.T) {
+		hp := fixtureHostPaths(t, nil)
+		hp.Canonical = func(p string) (string, error) {
+			if p == "/etc" {
+				return "", errors.New("permission denied")
+			}
+			return p, nil
+		}
+		if _, err := antigravityDenyRules(hp, t.TempDir(), []string{hp.HomeDir, "/etc"}); !errors.Is(err, errDenyRootUnresolvable) {
+			t.Fatalf("err = %v, want errDenyRootUnresolvable", err)
+		}
+	})
+
+	t.Run("empty home", func(t *testing.T) {
+		hp := fixtureHostPaths(t, nil)
+		hp.HomeDir = ""
+		if _, err := AntigravityDenyRules(hp, t.TempDir(), "linux"); !errors.Is(err, errDenyRootUnresolvable) {
+			t.Fatalf("err = %v, want errDenyRootUnresolvable", err)
+		}
+	})
+
+	t.Run("metacharacter in raw spelling", func(t *testing.T) {
+		rawHome := "/Users/op (work)"
+		hp := fixtureHostPaths(t, map[string]string{rawHome: "/Users/op-work"})
+		hp.HomeDir = rawHome
+		if _, err := antigravityDenyRules(hp, t.TempDir(), []string{hp.HomeDir}); !errors.Is(err, errDenyRuleMetacharacter) {
+			t.Fatalf("err = %v, want errDenyRuleMetacharacter", err)
+		}
+	})
+
+	t.Run("overlap with export dir", func(t *testing.T) {
+		hp := fixtureHostPaths(t, nil)
+		exportUnderHome := filepath.Join(hp.HomeDir, "export")
+		if _, err := antigravityDenyRules(hp, exportUnderHome, []string{hp.HomeDir}); !errors.Is(err, errDenyOverlapsExport) {
+			t.Fatalf("err = %v, want errDenyOverlapsExport", err)
+		}
+	})
+}
+
+func TestAntigravityDenyRules_DeterministicRuleCountAndShape(t *testing.T) {
+	hp := fixtureHostPaths(t, map[string]string{
+		"/etc":      "/private/etc",
+		"/var/root": "/private/var/root",
+	})
+	hp.HomeDir = "/Users/op"
+	darwinRules, err := antigravityDenyRules(hp, t.TempDir(), darwinFixtureRoots(hp))
+	if err != nil {
+		t.Fatalf("darwin: %v", err)
+	}
+	// 5 spellings x 2 rules (bare + trailing-slash) + command(*) + write_file(*) = 12.
+	if len(darwinRules) != 12 {
+		t.Errorf("darwin rule count = %d, want 12:\n%v", len(darwinRules), darwinRules)
+	}
+	for _, want := range []string{
+		"read_file(/Users/op)",
+		"read_file(/Users/op/)",
+		"read_file(/etc)",
+		"read_file(/etc/)",
+		"read_file(/private/etc/)",
+		"command(*)",
+		"write_file(*)",
+	} {
+		if !slices.Contains(darwinRules, want) {
+			t.Errorf("darwin rules missing %q in %v", want, darwinRules)
+		}
+	}
+
+	linuxHP := fixtureHostPaths(t, nil)
+	linuxHP.HomeDir = "/home/op"
+	linuxRules, err := antigravityDenyRules(linuxHP, t.TempDir(), platformDenyRoots(linuxHP, "linux"))
+	if err != nil {
+		t.Fatalf("linux: %v", err)
+	}
+	// 3 spellings x 2 + 2 = 8.
+	if len(linuxRules) != 8 {
+		t.Errorf("linux rule count = %d, want 8:\n%v", len(linuxRules), linuxRules)
+	}
+}
+
+// TestAntigravityDenyRules_InTreeAndOutsideBlocklistNonVacuity pins both sides
+// of the honest blocklist posture: paths inside the export stay readable AND
+// paths outside the named credential roots are NOT matched by any read_file
+// rule (machine-asserted admission that antigravity is a blocklist, not
+// OS-enforced confinement).
+func TestAntigravityDenyRules_InTreeAndOutsideBlocklistNonVacuity(t *testing.T) {
+	hp := fixtureHostPaths(t, nil)
+	export := t.TempDir()
+	rules, err := antigravityDenyRules(hp, export, platformDenyRoots(hp, "linux"))
+	if err != nil {
+		t.Fatalf("antigravityDenyRules: %v", err)
+	}
+
+	matchesReadDeny := func(target string) (string, bool) {
+		for _, r := range rules {
+			if !strings.HasPrefix(r, "read_file(") || !strings.HasSuffix(r, ")") {
+				continue
+			}
+			pat := strings.TrimSuffix(strings.TrimPrefix(r, "read_file("), ")")
+			if strings.HasSuffix(pat, "/") {
+				if strings.HasPrefix(target, pat) {
+					return pat, true
+				}
+			} else if target == pat {
+				return pat, true
+			}
+		}
+		return "", false
+	}
+
+	// Denied: credential root under HOME and /etc.
+	for _, denied := range []string{
+		filepath.Join(hp.HomeDir, ".ssh", "id_ed25519"),
+		"/etc/passwd",
+	} {
+		if _, matched := matchesReadDeny(denied); !matched {
+			t.Errorf("expected credential path %q to match a read_file deny rule; rules=%v", denied, rules)
+		}
+	}
+
+	// Permitted: in-tree file.
+	inTree := filepath.Join(export, "pkg", "a.go")
+	if pat, matched := matchesReadDeny(inTree); matched {
+		t.Errorf("in-tree path %q matched deny rule %q", inTree, pat)
+	}
+
+	// Non-vacuity honesty control: paths outside the fixed credential roots are
+	// NOT covered by the blocklist.
+	for _, outside := range []string{
+		filepath.Join(hp.TempDir, "sentinel.txt"),
+		"/opt/secrets/token",
+	} {
+		if pat, matched := matchesReadDeny(outside); matched {
+			t.Errorf("non-vacuity violated: outside path %q matched rule %q", outside, pat)
+		}
+	}
+}

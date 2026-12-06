@@ -591,9 +591,17 @@ Four properties, each test-pinned in `TestPlanReviewerSetForRequiresBinaryOnPATH
   and the PATH check runs BEFORE `verifyModel`, so a deployment that cannot spawn the CLI at all is
   not first told its model is wrong.
 - **The binary checked is the binary that will be spawned.** An empty `--local-claude-binary` /
-  `--codex-reviewer-binary` resolves the adapter's own `DefaultBinary` constant, mirroring
-  `claudecode.NewClient`/`codex.NewClient`'s zero-value defaulting; a configured absolute path is
-  resolved verbatim (`exec.LookPath` treats a name containing a separator as a direct path).
+  `--codex-reviewer-binary` / `--antigravity-reviewer-binary` resolves the adapter's own
+  `DefaultBinary` constant, mirroring `claudecode.NewClient`/`codex.NewClient`/`antigravity.NewClient`'s
+  zero-value defaulting; a configured absolute path is resolved verbatim (`exec.LookPath` treats a
+  name containing a separator as a direct path).
+- **Antigravity reviewer flags (ADR-162 D6 / #6098):** `--enable-antigravity-reviewer`
+  (`FISHHAWKD_ENABLE_ANTIGRAVITY_REVIEWER`, default `false`), `--antigravity-reviewer-binary`
+  (`FISHHAWKD_ANTIGRAVITY_BINARY`, default `agy`), `--antigravity-reviewer-model`
+  (`FISHHAWKD_ANTIGRAVITY_MODEL`), `--antigravity-reviewer-effort`
+  (`FISHHAWKD_ANTIGRAVITY_REASONING_EFFORT`), and `--gemini-api-key`
+  (`FISHHAWKD_GEMINI_API_KEY`). Follows the same capability-gate, PATH-check, and
+  region-scoped subprocess refusal rules as `claudecode` and `codex`.
 - **`anthropic` is never probed.** It is an SDK adapter and spawns no subprocess.
 - **`Default()` is deliberately NOT gated.** It has no error channel, so it cannot refuse; the bare
   count form still constructs the adapter and fails at spawn with the adapter's own
