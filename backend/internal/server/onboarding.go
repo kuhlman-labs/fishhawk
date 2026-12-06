@@ -236,21 +236,23 @@ const (
 )
 
 const (
-	reviewGroundingAdapterCodex  = "codex"
-	reviewGroundingAdapterClaude = "claude"
+	reviewGroundingAdapterCodex       = "codex"
+	reviewGroundingAdapterClaude      = "claude"
+	reviewGroundingAdapterAntigravity = "antigravity"
 
-	// The codex note is the ONLY place either note claims confinement, and it
+	// The codex note is the ONLY place any note claims confinement, and it
 	// is the adapter that actually has it.
 	reviewGroundingCodexNote = "codex reviews run under a synthesized `confined` permission profile: an OS-level deny-by-default allowlist over the exported tree, so a read outside it returns EPERM rather than a model refusal"
-	// The claude note deliberately makes NO confinement claim — the honest
-	// label reviewsandbox/README.md pins. A resolver test asserts the word is
-	// absent from this string.
-	reviewGroundingClaudeNote = "claude reviews are bounded by a `--disallowed-tools` blocklist over a fixed set of credential roots, enforced at the TOOL layer: defence-in-depth, and NOT the OS-enforced bound codex gets"
+	// The claude and antigravity notes deliberately make NO confinement claim —
+	// the honest label reviewsandbox/README.md pins. A resolver test asserts
+	// the word is absent from both strings.
+	reviewGroundingClaudeNote      = "claude reviews are bounded by a `--disallowed-tools` blocklist over a fixed set of credential roots, enforced at the TOOL layer: defence-in-depth, and NOT the OS-enforced bound codex gets"
+	reviewGroundingAntigravityNote = "antigravity reviews run with `--sandbox` and a `--settings permissions.deny` blocklist over a fixed set of credential roots (plus `command(*)` and `write_file(*)`), enforced at the TOOL layer: defence-in-depth, and NOT the OS-enforced bound codex gets"
 
 	reviewGroundingOffNote        = "review grounding is OFF on this deployment (the supported default): the plan- and implement-review agents are DIFF-ONLY, so a reviewer downgrades a diff-invisible question to UNTRACED / UNESTABLISHED and calibrates the severity DOWN rather than reading the repository to settle it"
-	reviewGroundingOffRemediation = "set FISHHAWKD_REVIEW_GROUNDING=true (or --review-grounding) to ground reviews against an exported read-only tree at the reviewed commit. It is an OPT-IN posture for a single-tenant host you control: a grounded reviewer processing untrusted diff content gets read access bounded per adapter, and the two bounds are NOT equivalent — codex gets OS-enforced confinement, claude gets a tool-layer blocklist that is defence-in-depth only"
+	reviewGroundingOffRemediation = "set FISHHAWKD_REVIEW_GROUNDING=true (or --review-grounding) to ground reviews against an exported read-only tree at the reviewed commit. It is an OPT-IN posture for a single-tenant host you control: a grounded reviewer processing untrusted diff content gets read access bounded per adapter, and the bounds are NOT equivalent — codex gets OS-enforced confinement, while claude and antigravity get a tool-layer blocklist that is defence-in-depth only"
 	reviewGroundingOnNote         = "review grounding is ON: plan- and implement-review agents read an exported read-only tree at the reviewed commit. The per-adapter read bounds below are NOT equivalent — see adapters[].bound"
-	reviewGroundingOnRemediation  = "set FISHHAWKD_REVIEW_GROUNDING=false (the default) to revert both adapters to the diff-only posture. While it is on, keep this deployment single-tenant: claude's bound is a tool-layer blocklist, not confinement, so a reviewer's verdict text remains an egress path for anything it can still read"
+	reviewGroundingOnRemediation  = "set FISHHAWKD_REVIEW_GROUNDING=false (the default) to revert all adapters to the diff-only posture. While it is on, keep this deployment single-tenant: claude and antigravity use a tool-layer blocklist, not confinement, so a reviewer's verdict text remains an egress path for anything it can still read"
 )
 
 // reviewGroundingReadinessFor resolves the review_grounding rung from the
@@ -258,14 +260,15 @@ const (
 // traceStoreReadinessFor is: onboarding_test tables every branch without
 // booting a server.
 //
-// The adapter table is STATIC — it restates the posture #2522 shipped
-// (reviewsandbox/confine.go CodexConfinedHome / ClaudeDenyRules), it is not a
-// live probe of the adapter argv, and the backend never spawns a reviewer to
-// measure confinement at readiness time.
+// The adapter table is STATIC — it restates the posture #2522 / #6098 shipped
+// (reviewsandbox/confine.go CodexConfinedHome / ClaudeDenyRules /
+// AntigravityDenyRules), it is not a live probe of the adapter argv, and the
+// backend never spawns a reviewer to measure confinement at readiness time.
 func reviewGroundingReadinessFor(disabled bool) reviewGroundingReadiness {
 	adapters := []reviewGroundingAdapterBound{
 		{Adapter: reviewGroundingAdapterCodex, Bound: reviewGroundingBoundConfined, Note: reviewGroundingCodexNote},
 		{Adapter: reviewGroundingAdapterClaude, Bound: reviewGroundingBoundBlocklist, Note: reviewGroundingClaudeNote},
+		{Adapter: reviewGroundingAdapterAntigravity, Bound: reviewGroundingBoundBlocklist, Note: reviewGroundingAntigravityNote},
 	}
 	if disabled {
 		return reviewGroundingReadiness{

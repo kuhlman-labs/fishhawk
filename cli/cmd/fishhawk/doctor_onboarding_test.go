@@ -1148,7 +1148,7 @@ func TestDoctorOnboarding_ReviewGroundingOff_EmptyRemediationFallback(t *testing
 	if r.status != "ok" {
 		t.Errorf("status = %q, want ok", r.status)
 	}
-	for _, want := range []string{"FISHHAWKD_REVIEW_GROUNDING=true", "codex", "confinement", "claude", "blocklist"} {
+	for _, want := range []string{"FISHHAWKD_REVIEW_GROUNDING=true", "codex", "confinement", "claude", "antigravity", "blocklist"} {
 		if !strings.Contains(r.remediate, want) {
 			t.Errorf("remediate = %q, want it to name %q", r.remediate, want)
 		}
@@ -1160,15 +1160,15 @@ func TestDoctorOnboarding_ReviewGroundingOff_EmptyRemediationFallback(t *testing
 // terms. Collapsing the asymmetry into one word would fail here.
 func TestDoctorOnboarding_ReviewGroundingOn_NamesBothBounds(t *testing.T) {
 	r, ok := reviewGroundingRungFrom(t, reviewGroundingBody(`{"enabled": true,
-	  "adapters": [{"adapter": "codex", "bound": "confined"}, {"adapter": "claude", "bound": "blocklist"}],
-	  "remediation": "claude's bound is a tool-layer blocklist, not confinement"}`))
+	  "adapters": [{"adapter": "codex", "bound": "confined"}, {"adapter": "claude", "bound": "blocklist"}, {"adapter": "antigravity", "bound": "blocklist"}],
+	  "remediation": "claude and antigravity use a tool-layer blocklist, not confinement"}`))
 	if !ok {
 		t.Fatalf("no review grounding rung for enabled:true")
 	}
 	if r.status != "ok" {
 		t.Errorf("status = %q, want ok", r.status)
 	}
-	for _, want := range []string{"codex: confined", "claude: blocklist"} {
+	for _, want := range []string{"codex: confined", "claude: blocklist", "antigravity: blocklist"} {
 		if !strings.Contains(r.detail, want) {
 			t.Errorf("detail = %q, want it to name %q", r.detail, want)
 		}

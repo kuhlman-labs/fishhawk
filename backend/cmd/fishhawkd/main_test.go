@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/anthropic"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/antigravity"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/claudecode"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/codex"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/planreview"
@@ -434,8 +435,74 @@ func TestResolvePlanReviewers(t *testing.T) {
 		if _, err := set.For("codex", ""); err == nil || !strings.Contains(err.Error(), "FISHHAWKD_ENABLE_CODEX_REVIEWER") {
 			t.Errorf("For(codex) error = %v, want unconfigured error naming FISHHAWKD_ENABLE_CODEX_REVIEWER", err)
 		}
+		if _, err := set.For("antigravity", ""); err == nil || !strings.Contains(err.Error(), "FISHHAWKD_ENABLE_ANTIGRAVITY_REVIEWER") {
+			t.Errorf("For(antigravity) error = %v, want unconfigured error naming FISHHAWKD_ENABLE_ANTIGRAVITY_REVIEWER", err)
+		}
 		if _, err := set.For("banana", ""); err == nil {
 			t.Error("For(banana) should error on an unknown provider")
+		}
+	})
+
+	t.Run("For resolves antigravity, Default falls back to it, and effort ladder applies", func(t *testing.T) {
+		stub := filepath.Join(t.TempDir(), "agy-stub")
+		if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatalf("write agy stub: %v", err)
+		}
+		set, err := resolvePlanReviewers(planReviewerOptions{
+			enableAntigravityReviewer: true,
+			antigravityBinary:         stub,
+			antigravityModel:          "gemini-2.5-pro",
+			antigravityEffort:         "medium",
+		}, logger)
+		if err != nil {
+			t.Fatalf("resolvePlanReviewers: %v", err)
+		}
+		if _, ok := set.Default().(*antigravity.Reviewer); !ok {
+			t.Errorf("Default() = %T, want *antigravity.Reviewer", set.Default())
+		}
+		got, err := set.For("antigravity", "")
+		if err != nil {
+			t.Fatalf("For(antigravity, default): %v", err)
+		}
+		rev, ok := got.(*antigravity.Reviewer)
+		if !ok {
+			t.Fatalf("For(antigravity) = %T, want *antigravity.Reviewer", got)
+		}
+		if rev.ReviewerBinaryPath() != stub {
+			t.Errorf("ReviewerBinaryPath = %q, want %q", rev.ReviewerBinaryPath(), stub)
+		}
+		if rev.ReasoningEffort() != "medium" {
+			t.Errorf("ReasoningEffort (env default) = %q, want medium", rev.ReasoningEffort())
+		}
+		gotOverride, err := set.For("antigravity", "gemini-3.1-pro", "high")
+		if err != nil {
+			t.Fatalf("For(antigravity, override): %v", err)
+		}
+		if gotOverride.(*antigravity.Reviewer).ReasoningEffort() != "high" {
+			t.Errorf("ReasoningEffort (spec override) = %q, want high", gotOverride.(*antigravity.Reviewer).ReasoningEffort())
+		}
+		if m, ok := set.(*planReviewerSet).ResolvedReviewerModel("antigravity"); !ok || m != "gemini-2.5-pro" {
+			t.Errorf("ResolvedReviewerModel(antigravity) = (%q, %v), want (gemini-2.5-pro, true)", m, ok)
+		}
+	})
+
+	t.Run("For refuses antigravity when binary is missing on PATH", func(t *testing.T) {
+		set, _ := resolvePlanReviewers(planReviewerOptions{
+			enableAntigravityReviewer: true,
+			antigravityBinary:         "/nonexistent/agy-cli-missing",
+		}, logger)
+		if _, err := set.For("antigravity", ""); err == nil || !strings.Contains(err.Error(), "not found on PATH") {
+			t.Errorf("For(antigravity) with missing binary = %v, want PATH refusal", err)
+		}
+	})
+
+	t.Run("region-scoped cell refuses antigravity without in-region inference", func(t *testing.T) {
+		_, err := resolvePlanReviewers(planReviewerOptions{
+			homeRegion:                "eu",
+			enableAntigravityReviewer: true,
+		}, logger)
+		if err == nil || !strings.Contains(err.Error(), "region-scoped cell") {
+			t.Errorf("resolvePlanReviewers(region-scoped + antigravity) = %v, want refusal", err)
 		}
 	})
 
