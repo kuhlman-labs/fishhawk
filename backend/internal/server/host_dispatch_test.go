@@ -113,6 +113,14 @@ func (r *resolveHostKindRepo) ResolveRunnerKind(ctx context.Context, id uuid.UUI
 }
 
 func TestHostDispatch_RunnerKindConfirmation(t *testing.T) {
+	t.Run("repository cannot confirm routing", func(t *testing.T) {
+		s, rr, runID, stageID := hostDispatchServer(t, run.StageStatePending)
+		s.cfg.RunRepo = struct{ run.Repository }{rr}
+		w := postHostDispatch(t, s, runID, stageID, withHostDispatchOperator)
+		if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "host_dispatch_unconfigured") {
+			t.Fatalf("unavailable confirmation = %d: %s", w.Code, w.Body)
+		}
+	})
 	t.Run("replay after confirmation error", func(t *testing.T) {
 		s, rr, runID, stageID := hostDispatchServer(t, run.StageStatePending)
 		repo := &resolveHostKindRepo{orchestratorRepo: rr, resolveErr: errors.New("write failed")}
