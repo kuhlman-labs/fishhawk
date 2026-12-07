@@ -7,6 +7,8 @@ Drive mode: the rule engine classifying a drive-enabled run's named transition p
 - **Mechanical** (auto-advance or auto-detect): `plan_approved_dispatch`, `plan_approved_human_gate` (#3014 — the plan-approved successor rule for a workflow declaring NO implement stage: it names the real `plan:approved` -> `review:awaiting_approval` edge, parks, and carries NO next action because the human-executor gate is approved via the `fishhawk approve-review-gate` CLI verb, not a host dispatch), `reviews_settled_gate`, `fixup_rereview_repark`, `checks_green_awaiting_merge`, `ci_failed`, `ci_recovered` (#3414), `ci_cancelled` (#4706), `children_dispatch`, `deploy_initialization`.
 - **Judgment** (always park): `gate_approval`, `concern_routing`, `merge` — absent ADR-040 delegation.
 
+For a stage retry, `retry_reopen` records the disposition the orchestrator returned for that stage. A local park carries its host action. A hosted dispatch carries the dispatched state. A walk that fails or advances a different stage supplies no retry disposition.
+
 The package also owns the `run_auto_advanced` audit emission (`Engine.Record`) and two idempotency reads:
 
 - `Engine.Recorded` — per-(run, stage, rule) "was this rule EVER stamped for this stage". The dedup for the poll-driven mergereconciler tick and the re-checkable gates whose staleness does not affect the drive loop.

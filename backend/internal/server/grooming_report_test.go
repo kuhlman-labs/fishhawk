@@ -583,6 +583,44 @@ func replaceFirst(s, old, new string) string {
 //
 // Counterfactual vehicle: deleting the groomingIngestMu Lock/Unlock pair makes
 // "first POST, concurrent" write several artifacts and several audit entries.
+// syncStageRunRepo serializes stage reads and transitions and returns shallow
+// copies of *run.Stage so concurrent POSTs in
+// TestHandleShipPlan_GroomingReport_ConcurrentIdenticalPosts do not race
+// between handleShipPlan reading stage.State and TransitionStage updating
+// promptRunRepo's stored stage pointer in place.
+type syncStageRunRepo struct {
+	run.Repository
+	mu sync.Mutex
+}
+
+func (r *syncStageRunRepo) GetStage(ctx context.Context, id uuid.UUID) (*run.Stage, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	st, err := r.Repository.GetStage(ctx, id)
+	if err != nil || st == nil {
+		return st, err
+	}
+	cp := *st
+	return &cp, nil
+}
+
+func (r *syncStageRunRepo) GetRun(ctx context.Context, id uuid.UUID) (*run.Run, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.Repository.GetRun(ctx, id)
+}
+
+func (r *syncStageRunRepo) TransitionStage(ctx context.Context, id uuid.UUID, to run.StageState, c *run.StageCompletion) (*run.Stage, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	st, err := r.Repository.TransitionStage(ctx, id, to, c)
+	if err != nil || st == nil {
+		return st, err
+	}
+	cp := *st
+	return &cp, nil
+}
+
 func TestHandleShipPlan_GroomingReport_ConcurrentIdenticalPosts(t *testing.T) {
 	const n = 8
 
@@ -609,6 +647,7 @@ func TestHandleShipPlan_GroomingReport_ConcurrentIdenticalPosts(t *testing.T) {
 	t.Run("first POST, concurrent", func(t *testing.T) {
 		runID, stageID := uuid.New(), uuid.New()
 		s, sf, ar, au, _ := newGroomingServer(t, runID, stageID, run.StageTypePlan)
+		s.cfg.RunRepo = &syncStageRunRepo{Repository: s.cfg.RunRepo}
 		priv, _ := sf.issue(t, runID)
 		body := validGroomingReportBytes(t)
 
@@ -640,6 +679,7 @@ func TestHandleShipPlan_GroomingReport_ConcurrentIdenticalPosts(t *testing.T) {
 	t.Run("concurrent retries heal a gapped chain exactly once", func(t *testing.T) {
 		runID, stageID := uuid.New(), uuid.New()
 		s, sf, ar, au, _ := newGroomingServer(t, runID, stageID, run.StageTypePlan)
+		s.cfg.RunRepo = &syncStageRunRepo{Repository: s.cfg.RunRepo}
 		priv, _ := sf.issue(t, runID)
 		body := validGroomingReportBytes(t)
 
