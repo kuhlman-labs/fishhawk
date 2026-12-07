@@ -70,6 +70,89 @@ func lockRunRunnerKind(rr *orchestratorRepo, runID uuid.UUID, kind string) {
 	row.RunnerKindResolved = true
 }
 
+func (r *orchestratorRepo) ResolveRunnerKind(_ context.Context, id uuid.UUID, observed string) (run.RunnerKindResolution, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return resolveTestRunnerKind(r.runs[id], observed)
+}
+
+func (r *mcvRepo) ResolveRunnerKind(_ context.Context, id uuid.UUID, observed string) (run.RunnerKindResolution, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return resolveTestRunnerKind(r.runs[id], observed)
+}
+
+func resolveTestRunnerKind(row *run.Run, observed string) (run.RunnerKindResolution, error) {
+	if row == nil {
+		return run.RunnerKindResolution{}, run.ErrNotFound
+	}
+	prior := row.RunnerKind
+	if row.RunnerKindResolved {
+		return run.RunnerKindResolution{Locked: prior, Prior: prior, Observed: observed, Mismatch: prior != observed}, nil
+	}
+	row.RunnerKind, row.RunnerKindResolved = observed, true
+	return run.RunnerKindResolution{Locked: observed, Prior: prior, Observed: observed, Changed: prior != observed}, nil
+}
+
+// resolveHostKindRepo can fail once after the grant commits, or simulate a
+// hosted trace winning the runner-kind lock after the marker's pre-read.
+type resolveHostKindRepo struct {
+	*orchestratorRepo
+	resolveErr error
+	hostedWins bool
+}
+
+func (r *resolveHostKindRepo) ResolveRunnerKind(ctx context.Context, id uuid.UUID, observed string) (run.RunnerKindResolution, error) {
+	if r.resolveErr != nil {
+		return run.RunnerKindResolution{}, r.resolveErr
+	}
+	if r.hostedWins {
+		lockRunRunnerKind(r.orchestratorRepo, id, run.RunnerKindGitHubActions)
+	}
+	return r.orchestratorRepo.ResolveRunnerKind(ctx, id, observed)
+}
+
+func TestHostDispatch_RunnerKindConfirmation(t *testing.T) {
+	t.Run("repository cannot confirm routing", func(t *testing.T) {
+		s, rr, runID, stageID := hostDispatchServer(t, run.StageStatePending)
+		s.cfg.RunRepo = struct{ run.Repository }{rr}
+		w := postHostDispatch(t, s, runID, stageID, withHostDispatchOperator)
+		if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "host_dispatch_unconfigured") {
+			t.Fatalf("unavailable confirmation = %d: %s", w.Code, w.Body)
+		}
+	})
+	t.Run("replay after confirmation error", func(t *testing.T) {
+		s, rr, runID, stageID := hostDispatchServer(t, run.StageStatePending)
+		repo := &resolveHostKindRepo{orchestratorRepo: rr, resolveErr: errors.New("write failed")}
+		s.cfg.RunRepo = repo
+		first := postHostDispatch(t, s, runID, stageID, withHostDispatchOperator)
+		if first.Code != http.StatusInternalServerError {
+			t.Fatalf("failed confirmation = %d: %s", first.Code, first.Body)
+		}
+		repo.resolveErr = nil
+		replay := postHostDispatch(t, s, runID, stageID, withHostDispatchOperator)
+		if replay.Code != http.StatusOK || decodeHostDispatch(t, replay).Transitioned {
+			t.Fatalf("replay = %d: %s", replay.Code, replay.Body)
+		}
+		row, err := rr.GetRun(t.Context(), runID)
+		if err != nil || !row.RunnerKindResolved || row.RunnerKind != run.RunnerKindLocal {
+			t.Fatalf("replayed grant did not confirm local: %+v, %v", row, err)
+		}
+	})
+	t.Run("hosted trace wins before confirmation", func(t *testing.T) {
+		s, rr, runID, stageID := hostDispatchServer(t, run.StageStatePending)
+		s.cfg.RunRepo = &resolveHostKindRepo{orchestratorRepo: rr, hostedWins: true}
+		w := postHostDispatch(t, s, runID, stageID, withHostDispatchOperator)
+		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "dispatch_not_admissible") {
+			t.Fatalf("concurrent hosted confirmation = %d: %s", w.Code, w.Body)
+		}
+		row, err := rr.GetRun(t.Context(), runID)
+		if err != nil || row.RunnerKind != run.RunnerKindGitHubActions {
+			t.Fatalf("hosted lock changed: %+v, %v", row, err)
+		}
+	})
+}
+
 // resolvedKindObservingRepo records the RunnerKind / RunnerKindResolved the
 // handler's GetRun actually READ, so a test can assert its lock reached the
 // handler rather than inferring it from an outcome an un-locked run would share
@@ -3035,8 +3118,8 @@ func TestHostDispatch_MalformedMergeCandidateTrigger_Admits(t *testing.T) {
 	if resp := decodeHostDispatch(t, w); !resp.Transitioned || resp.StageState != string(run.StageStateDispatched) {
 		t.Errorf("resp = %+v, want transitioned:true dispatched", resp)
 	}
-	if n := len(chainDelta(f.au, before)); n != 0 {
-		t.Errorf("rows appended = %d, want 0", n)
+	if rows := chainDelta(f.au, before); len(rows) != 1 || rows[0].Category != "runner_kind_resolved" {
+		t.Errorf("admission audit = %+v, want only the first host confirmation", rows)
 	}
 }
 
@@ -3123,8 +3206,8 @@ func TestHostDispatch_SupersededMergeCandidatePass_DispatchedArmUnchanged(t *tes
 	if resp := decodeHostDispatch(t, w); resp.Transitioned || resp.StageState != string(run.StageStateDispatched) {
 		t.Errorf("resp = %+v, want transitioned:false dispatched", resp)
 	}
-	if n := len(chainDelta(f.au, before)); n != 0 {
-		t.Errorf("rows appended = %d, want 0", n)
+	if rows := chainDelta(f.au, before); len(rows) != 1 || rows[0].Category != "runner_kind_resolved" {
+		t.Errorf("admission audit = %+v, want only the first host confirmation", rows)
 	}
 }
 
