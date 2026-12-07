@@ -11,6 +11,7 @@ import fnmatch
 import importlib.util
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -161,6 +162,82 @@ class WorkflowContracts(unittest.TestCase):
         # It gates the profiles only after every leg is proven to have delivered.
         names = [s.get("name", "") for s in job["steps"]]
         self.assertLess(names.index("Every leg delivered profiles"), names.index(gate["name"]))
+
+    def test_install_zsh_is_resilient_to_mirror_dns(self):
+        # #5177: a transient azure.archive.ubuntu.com DNS failure must not fail
+        # the required Repository validation or backend-rest legs.
+        install_zsh, = (s["run"] for s in CI["jobs"]["repository-checks"]["steps"]
+                        if "command -v zsh" in s.get("run", ""))
+        self.assertIn("zsh=5.9-6ubuntu2", install_zsh)
+        self.assertIn("archive.ubuntu.com", install_zsh)
+
+        def run_script(preinstalled: bool, fail_until_fallback: bool, always_fail: bool):
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                fake_bin = td_path / "bin"
+                fake_bin.mkdir()
+                for tool in ("sed", "cp", "rm", "mktemp", "sleep", "cat", "grep", "chmod"):
+                    resolved = shutil.which(tool)
+                    if resolved:
+                        (fake_bin / tool).symlink_to(resolved)
+                sources = td_path / "ubuntu.sources"
+                sources.write_text("URIs: http://azure.archive.ubuntu.com/ubuntu/\n")
+                sudo_log = td_path / "sudo.log"
+                if preinstalled:
+                    zsh_stub = fake_bin / "zsh"
+                    zsh_stub.write_text("#!/bin/sh\nexit 0\n")
+                    zsh_stub.chmod(0o755)
+                sudo_stub = fake_bin / "sudo"
+                sudo_stub.write_text(
+                    "#!/bin/sh\n"
+                    f'printf "%s\\n" "$*" >> "{sudo_log}"\n'
+                    'case "$1" in\n'
+                    "  apt-get)\n"
+                    f'    if [ "{int(always_fail)}" = "1" ]; then exit 100; fi\n'
+                    f'    if [ "{int(fail_until_fallback)}" = "1" ] && grep -q "azure\\.archive\\.ubuntu\\.com" "{sources}"; then\n'
+                    "      echo \"Temporary failure resolving 'azure.archive.ubuntu.com'\" >&2\n"
+                    "      exit 100\n"
+                    "    fi\n"
+                    '    if [ "$2" = "install" ]; then\n'
+                    f'      printf "#!/bin/sh\\nexit 0\\n" > "{fake_bin}/zsh"\n'
+                    f'      chmod +x "{fake_bin}/zsh"\n'
+                    "    fi\n"
+                    "    exit 0\n"
+                    "    ;;\n"
+                    '  *) exec "$@" ;;\n'
+                    "esac\n"
+                )
+                sudo_stub.chmod(0o755)
+                env = {
+                    "PATH": str(fake_bin),
+                    "APT_SOURCES_FILE": str(sources),
+                    "APT_SLEEP_STEP": "0",
+                    "TMPDIR": str(td_path),
+                }
+                res = subprocess.run(
+                    [shutil.which("bash") or "/bin/bash", "-euo", "pipefail", "-c", install_zsh],
+                    env=env, capture_output=True, text=True,
+                )
+                log_text = sudo_log.read_text() if sudo_log.exists() else ""
+                return res, log_text, sources.read_text()
+
+        with self.subTest("preinstalled zsh skips apt-get"):
+            res, log_text, _ = run_script(preinstalled=True, fail_until_fallback=False, always_fail=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(log_text, "")
+            self.assertIn("/bin/zsh", res.stdout)
+
+        with self.subTest("azure mirror DNS failure falls back to archive.ubuntu.com"):
+            res, log_text, sources_after = run_script(preinstalled=False, fail_until_fallback=True, always_fail=False)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertNotIn("azure.archive.ubuntu.com", sources_after)
+            self.assertIn("archive.ubuntu.com", sources_after)
+            self.assertIn("apt-get install", log_text)
+            self.assertIn("/bin/zsh", res.stdout)
+
+        with self.subTest("persistent apt failure fails closed"):
+            res, _, _ = run_script(preinstalled=False, fail_until_fallback=False, always_fail=True)
+            self.assertNotEqual(res.returncode, 0)
 
     # ADR-157 (#5826): the leaf jobs a forge-check declaration may credit. A
     # declaration names them by check-run name, so a rename here strands it.
