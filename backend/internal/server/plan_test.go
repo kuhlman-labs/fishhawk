@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -7359,5 +7360,122 @@ func TestShipPlan_ParseInvalidPlan_RecordsEverySweepSkip(t *testing.T) {
 	}
 	if r, _ := failed[0]["reason"].(string); !strings.Contains(r, "scoped by multiple slices") {
 		t.Errorf("plan_review_failed reason = %q, want the shared-file Parse failure", r)
+	}
+}
+
+// TestShipPlan_TerminalStageRefused_409NoSideEffects pins #5601: once a plan
+// stage is terminal (succeeded, failed, cancelled, or superseded), uploading a
+// new plan is refused with 409 stage_terminal before any artifact or audit row
+// is created, while a byte-identical retry of the already-stored artifact still
+// returns 200 idempotent:true.
+//
+// COUNTERFACTUAL: delete the stage.State.IsTerminal() guard in handleShipPlan —
+// uploading a distinct plan onto a succeeded plan stage returns 201 and creates
+// a second unreviewed plan artifact → RED.
+func TestShipPlan_TerminalStageRefused_409NoSideEffects(t *testing.T) {
+	// Build two distinct valid plans so the second upload has a different hash.
+	planA := validPlanBytes(t)
+	mB := planfixture.Valid()
+	mB["summary"] = "Replacement plan smuggled after approval"
+	planB, err := json.Marshal(mB)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, terminalState := range []run.StageState{
+		run.StageStateSucceeded,
+		run.StageStateFailed,
+		run.StageStateCancelled,
+		run.StageStateSuperseded,
+	} {
+		t.Run(string(terminalState), func(t *testing.T) {
+			runID, stageID := uuid.New(), uuid.New()
+			s, sf, ar, au, rr := newPlanServer(t, runID, stageID)
+			priv, _ := sf.issue(t, runID)
+
+			// Upload planA while the stage is running (normal path unchanged).
+			rr.getStages[stageID].State = run.StageStateRunning
+			w1 := shipPlanRequest(t, s, runID, stageID, priv, planA, "")
+			if w1.Code != http.StatusCreated {
+				t.Fatalf("initial upload status = %d, want 201:\n%s", w1.Code, w1.Body.String())
+			}
+			artifactsBefore := len(ar.all)
+			auditsBefore := len(au.appended)
+			transitionsBefore := len(rr.transitionStageCalls)
+
+			// Move the stage to the terminal state under test.
+			rr.getStages[stageID].State = terminalState
+
+			// New plan upload (planB) → 409 stage_terminal, zero side effects.
+			wNew := shipPlanRequest(t, s, runID, stageID, priv, planB, "")
+			if wNew.Code != http.StatusConflict {
+				t.Fatalf("new upload on %s stage: status = %d, want 409:\n%s", terminalState, wNew.Code, wNew.Body.String())
+			}
+			var env errorEnvelope
+			if err := json.Unmarshal(wNew.Body.Bytes(), &env); err != nil {
+				t.Fatalf("decode error envelope: %v", err)
+			}
+			if env.Error.Code != "stage_terminal" {
+				t.Errorf("error code = %q, want stage_terminal", env.Error.Code)
+			}
+			if got := env.Error.Details["stage_id"]; got != stageID.String() {
+				t.Errorf("details.stage_id = %v, want %s", got, stageID)
+			}
+			if got := env.Error.Details["state"]; got != string(terminalState) {
+				t.Errorf("details.state = %v, want %s", got, terminalState)
+			}
+			if len(ar.all) != artifactsBefore {
+				t.Errorf("artifacts = %d, want %d (no new artifact on refusal)", len(ar.all), artifactsBefore)
+			}
+			if len(au.appended) != auditsBefore {
+				t.Errorf("audit entries = %d, want %d (no audit row on refusal)", len(au.appended), auditsBefore)
+			}
+			if len(rr.transitionStageCalls) != transitionsBefore {
+				t.Errorf("transitions = %d, want %d (no stage transition on refusal)", len(rr.transitionStageCalls), transitionsBefore)
+			}
+
+			// Byte-identical retry (planA) → 200 idempotent:true unchanged.
+			wRetry := shipPlanRequest(t, s, runID, stageID, priv, planA, "")
+			if wRetry.Code != http.StatusOK {
+				t.Fatalf("idempotent retry on %s stage: status = %d, want 200:\n%s", terminalState, wRetry.Code, wRetry.Body.String())
+			}
+			var resp planResponse
+			if err := json.Unmarshal(wRetry.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode retry response: %v", err)
+			}
+			if !resp.Idempotent {
+				t.Errorf("idempotent retry response Idempotent = false, want true")
+			}
+			if len(ar.all) != artifactsBefore {
+				t.Errorf("artifacts after retry = %d, want %d", len(ar.all), artifactsBefore)
+			}
+		})
+	}
+}
+
+type failingArtifactHashRepo struct {
+	*fakeArtifactRepo
+	getByHashErr error
+}
+
+func (f *failingArtifactHashRepo) GetByHash(_ context.Context, _ uuid.UUID, _ string) (*artifact.Artifact, error) {
+	return nil, f.getByHashErr
+}
+
+// TestShipPlan_TerminalStageHashLookupError_500 pins fail-closed behavior when
+// GetByHash returns an unexpected error on a terminal plan stage.
+func TestShipPlan_TerminalStageHashLookupError_500(t *testing.T) {
+	runID, stageID := uuid.New(), uuid.New()
+	s, sf, ar, au, rr := newPlanServer(t, runID, stageID)
+	s.cfg.ArtifactRepo = &failingArtifactHashRepo{fakeArtifactRepo: ar, getByHashErr: errors.New("db unavailable")}
+	rr.getStages[stageID].State = run.StageStateSucceeded
+	priv, _ := sf.issue(t, runID)
+
+	w := shipPlanRequest(t, s, runID, stageID, priv, validPlanBytes(t), "")
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500:\n%s", w.Code, w.Body.String())
+	}
+	if len(ar.all) != 0 || len(au.appended) != 0 {
+		t.Errorf("expected zero side effects; artifacts=%d audits=%d", len(ar.all), len(au.appended))
 	}
 }
