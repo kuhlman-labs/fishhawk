@@ -629,7 +629,7 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 		if s.refuseMergeWindowPassDispatched(w, r, runRow, stage, &postUnlock) { // ADR-156 C1 dispatched-arm window check
 			return
 		}
-		s.writeJSON(w, r, http.StatusOK, s.hostDispatchIdempotent(r, runRow, stage.State, baseBranch))
+		s.writeHostDispatch(w, r, runRow, stageID, s.hostDispatchIdempotent(r, runRow, stage.State, baseBranch))
 		return
 	case run.StageStatePending, run.StageStateAwaitingHostDispatch:
 		// Admissible: mark the spawn. Fall through to the CAS below.
@@ -843,7 +843,7 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 					}
 					// The same idempotent arm as the early dispatched one,
 					// so it carries the all_stop block too (V6b, #5710).
-					s.writeJSON(w, r, http.StatusOK, s.hostDispatchIdempotent(r, runRow, cur.State, baseBranch))
+					s.writeHostDispatch(w, r, runRow, stageID, s.hostDispatchIdempotent(r, runRow, cur.State, baseBranch))
 					return
 				}
 				s.writeError(w, r, http.StatusConflict, "dispatch_not_admissible",
@@ -902,13 +902,41 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 		s.emitHostDispatchAcceptanceAnchor(r.Context(), runID, stage)
 	}
 
-	s.writeJSON(w, r, http.StatusOK, hostDispatchResponse{
+	s.writeHostDispatch(w, r, runRow, stageID, hostDispatchResponse{
 		Transitioned:    true,
 		StageState:      string(updated.State),
 		BaseBranch:      baseBranch,
 		Concurrency:     slot,
 		CapacityWarning: capWarning,
 	})
+}
+
+// writeHostDispatch confirms the local channel before releasing a spawn to the
+// caller. Both a fresh grant and an authorized replay can be the first
+// observation. A queued, stopped or undone grant cannot establish the channel.
+func (s *Server) writeHostDispatch(w http.ResponseWriter, r *http.Request, row *run.Run, stageID uuid.UUID, resp hostDispatchResponse) {
+	if !row.RunnerKindResolved && resp.AllStop == nil && !resp.AllStopUnavailable {
+		resolver, ok := s.cfg.RunRepo.(runnerKindResolver)
+		if !ok {
+			s.writeError(w, r, http.StatusServiceUnavailable, "host_dispatch_unconfigured", "host dispatch requires runner kind resolution", nil)
+			return
+		}
+		res, err := resolver.ResolveRunnerKind(r.Context(), row.ID, run.RunnerKindLocal)
+		if err != nil {
+			// The grant already committed. Replaying the marker retries the
+			// confirmation before authorizing the caller to spawn.
+			s.writeError(w, r, http.StatusInternalServerError, "internal_error", "could not confirm local runner kind", nil)
+			return
+		}
+		s.emitRunnerKindReconcileAudit(r.Context(), row.ID, stageID, res)
+		if res.Mismatch {
+			s.writeError(w, r, http.StatusConflict, "dispatch_not_admissible",
+				"run is locked to a non-local runner_kind; host-dispatch marks a LOCAL host spawn",
+				map[string]any{"run_id": row.ID.String(), "runner_kind": res.Locked})
+			return
+		}
+	}
+	s.writeJSON(w, r, http.StatusOK, resp)
 }
 
 // guardRepositoryAllStop is the marker's repository all stop refusal

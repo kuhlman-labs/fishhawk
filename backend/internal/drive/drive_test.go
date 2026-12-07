@@ -175,7 +175,7 @@ func TestEvaluateRetryReopen_Local_ParksPerStageType(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			out := EvaluateRetryReopen(run.RunnerKindLocal, tc.stageType)
+			out := EvaluateRetryReopen(run.StageStateAwaitingHostDispatch, tc.stageType)
 			if out.Advance {
 				t.Fatal("Advance = true, want false: the backend cannot spawn the host-side runner (ADR-024)")
 			}
@@ -197,7 +197,7 @@ func TestEvaluateRetryReopen_GitHubActions_Advances(t *testing.T) {
 	// workflow_dispatch edge is the re-run); only the reopened-to-pending
 	// plan/implement paths reach this in practice.
 	for _, st := range []run.StageType{run.StageTypePlan, run.StageTypeImplement} {
-		out := EvaluateRetryReopen(run.RunnerKindGitHubActions, st)
+		out := EvaluateRetryReopen(run.StageStateDispatched, st)
 		if !out.Advance {
 			t.Fatalf("Advance = false for stage type %q, want true for runner_kind github_actions", st)
 		}

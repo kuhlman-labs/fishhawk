@@ -615,6 +615,38 @@ func TestAdvance_LocalLockedRun_ParksAwaitingHostDispatch(t *testing.T) {
 	}
 }
 
+func TestAdvanceRetriedStage_ReportsOnlyRequestedDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		local             bool
+		requestOtherStage bool
+		want              run.StageState
+	}{
+		{"host park", true, false, run.StageStateAwaitingHostDispatch},
+		{"hosted dispatch", false, false, run.StageStateDispatched},
+		{"walk advanced another stage", true, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, repo, _ := newOrchestrator(t)
+			row, stages := repo.seed(t, "x/y", int64Ptr(42), []stageSeed{
+				{Type: run.StageTypePlan, ExecutorKind: run.ExecutorAgent, State: run.StageStatePending},
+				{Type: run.StageTypeImplement, ExecutorKind: run.ExecutorAgent, State: run.StageStatePending},
+			})
+			if tc.local {
+				row.RunnerKind, row.RunnerKindResolved = run.RunnerKindLocal, true
+			}
+			requested := stages[0].ID
+			if tc.requestOtherStage {
+				requested = stages[1].ID
+			}
+			state, err := o.AdvanceRetriedStage(t.Context(), row.ID, requested)
+			if err != nil || state != tc.want {
+				t.Fatalf("disposition = %q, %v; want %q", state, err, tc.want)
+			}
+		})
+	}
+}
+
 // TestAdvance_LocalUnresolvedRun_DispatchesNotParked is the negative control for
 // the #1912 park: an UN-resolved run (RunnerKindResolved == false) is NOT parked
 // even if its RunnerKind string happens to read local — the park engages only on
