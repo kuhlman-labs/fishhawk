@@ -184,3 +184,26 @@ The image's entrypoint is `/fishhawkd serve`; override with the `migrate` subcom
 ## See also
 
 Larger context: `docs/MVP_SPEC.md` §5.1.1 (component) and §5.2 (execution flow); `docs/ARCHITECTURE.md` §4–§6 for the workflow lifecycle, storage model, and invariants.
+
+## Report model usage for an adopted PR
+
+Use the external coding tool's usage for the individual turns spent on the
+change. Give each turn a durable ID including its tool and session. When a
+provider's input count includes cache hits, subtract those hits to obtain
+fresh input. The following example reports 900 fresh input tokens, 100 cache
+reads and 60 output tokens. Replace the example ID, model and counts with
+the session's actual evidence.
+
+```sh
+curl --fail-with-body -X POST "$FISHHAWK_URL/v0/runs/$RUN_ID/external-usage" \
+  -H "Authorization: Bearer $FISHHAWK_TOKEN" -H 'Content-Type: application/json' \
+  --data '{"turn_id":"codex/session-123/turn-7","model":"gpt-6.2-sol","input_tokens":900,"cache_read_input_tokens":100,"output_tokens":60}'
+curl --fail-with-body "$FISHHAWK_URL/v0/runs/$RUN_ID/cost" -H "Authorization: Bearer $FISHHAWK_TOKEN"
+```
+
+Use an operator token with `write:runs`. Submit one request per attributable
+turn. An identical retry returns 204, including after the run ends. Reusing the
+ID with changed counts or for another run in the same workspace returns 409.
+The cost report shows known external estimates under `operator_reported` and
+includes them in run and merged-PR totals. Check `unpriced_turns` for partial
+coverage. Reported usage leaves runtime budget and authorization inputs unchanged.

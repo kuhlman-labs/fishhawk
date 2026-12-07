@@ -319,7 +319,7 @@ _Generated from the canonical sources by `scripts/gen-site-reference`; do not ed
 
 ## Operations
 
-The v0 REST API exposes **203 operations** across the paths below, generated from [`docs/api/v0.openapi.yaml`](https://github.com/kuhlman-labs/fishhawk/blob/main/docs/api/v0.openapi.yaml). That document is the source of truth; this table is its published rendering.
+The v0 REST API exposes **204 operations** across the paths below, generated from [`docs/api/v0.openapi.yaml`](https://github.com/kuhlman-labs/fishhawk/blob/main/docs/api/v0.openapi.yaml). That document is the source of truth; this table is its published rendering.
 
 | Method | Path | Summary |
 |---|---|---|
@@ -386,6 +386,7 @@ The v0 REST API exposes **203 operations** across the paths below, generated fro
 | `GET` | `/v0/runs/{run_id}/campaign-pending-amendments` | Pending scope amendments on every run of this run's campaign |
 | `GET` | `/v0/runs/{run_id}/budget` | Current periodic-budget status for a run's workflow |
 | `GET` | `/v0/runs/{run_id}/cache-efficiency` | Per-run prompt-cache efficiency metric |
+| `POST` | `/v0/runs/{run_id}/external-usage` | Attribute one external model turn to a PR adoption run |
 | `GET` | `/v0/runs/{run_id}/cost` | Per-run estimated cost with per-stage and per-merged-PR rollup |
 | `GET` | `/v0/runs/{run_id}/latency` | Per-run gate-latency (wait-on-human) rollup |
 | `GET` | `/v0/runs/{run_id}/diagnostics` | Product-facts-only diagnostic bundle for a run |

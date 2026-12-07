@@ -13,21 +13,22 @@ import (
 )
 
 // costSummaryResponse is the GET /v0/runs/{run_id}/cost body: the per-run
-// estimated cost derived from the run's cost_recorded audit ledger, with a
+// estimated cost derived from recorded runtime spend and external usage, with a
 // per-stage (agent / plan_review / implement_review) breakdown and — when the
 // run resolved to a merged PR — a cost-per-merged-PR rollup summed across
 // every run sharing that PR URL. DISPLAY-ONLY — it never gates a run; it
 // surfaces the cost to land work so the operator can see per-stage spend and
 // the total cost of a merged PR.
 //
-// When the run has no cost_recorded entries the endpoint returns 200 with an
+// When there is no cost evidence the endpoint returns 200 with an
 // empty object instead of this shape, so callers branch on the presence of a
 // field rather than on the status code — mirroring the /cache-efficiency
 // precedent.
 type costSummaryResponse struct {
-	TotalCostUSD float64           `json:"total_cost_usd"`
-	Stages       []costStageResult `json:"stages,omitempty"`
-	MergedPR     *mergedPRCost     `json:"merged_pr,omitempty"`
+	OperatorReported *run.OperatorUsageSummary `json:"operator_reported,omitempty"`
+	TotalCostUSD     float64                   `json:"total_cost_usd"`
+	Stages           []costStageResult         `json:"stages,omitempty"`
+	MergedPR         *mergedPRCost             `json:"merged_pr,omitempty"`
 }
 
 // costStageResult is the per-source cost breakdown row.
@@ -41,9 +42,10 @@ type costStageResult struct {
 // fixup/follow-up runs), present only when the run resolved to a merged PR (a
 // pr_merged audit row exists AND the run carries a PullRequestURL).
 type mergedPRCost struct {
-	PullRequestURL     string  `json:"pull_request_url"`
-	CostPerMergedPRUSD float64 `json:"cost_per_merged_pr_usd"`
-	RunCount           int     `json:"run_count"`
+	OperatorReported   *run.OperatorUsageSummary `json:"operator_reported,omitempty"`
+	PullRequestURL     string                    `json:"pull_request_url"`
+	CostPerMergedPRUSD float64                   `json:"cost_per_merged_pr_usd"`
+	RunCount           int                       `json:"run_count"`
 }
 
 // runCostListLimit bounds the per-PR lineage ListRuns query. Runs-per-PR is
@@ -58,7 +60,7 @@ const runCostListLimit = 1000
 // the cost-per-merged-PR rollup.
 //
 // Returns (nil, nil) — "nothing to report" — when the AuditRepo is
-// unconfigured or the run has no cost_recorded entries, so the handler renders
+// unconfigured or the run and PR have no applicable cost evidence. The handler renders
 // an empty object and callers branch on presence like /cache-efficiency. A
 // list failure is returned as an error for the handler to map; an individual
 // unparsable payload is skipped (best-effort).
@@ -70,8 +72,9 @@ func (s *Server) runCostSummary(ctx context.Context, runID uuid.UUID, runRow *ru
 	if err != nil {
 		return nil, err
 	}
-	if len(entries) == 0 {
-		return nil, nil
+	reported, err := s.sumReportedUsage(ctx, []uuid.UUID{runID})
+	if err != nil {
+		return nil, err
 	}
 
 	costEntries := make([]cost.RunCostEntry, 0, len(entries))
@@ -89,14 +92,15 @@ func (s *Server) runCostSummary(ctx context.Context, runID uuid.UUID, runRow *ru
 		}
 		costEntries = append(costEntries, cost.RunCostEntry{Source: p.Source, USD: p.USD})
 	}
-	if len(costEntries) == 0 {
-		return nil, nil
+	total := runRow.CostUSDTotal
+	if reported != nil && reported.EstimatedUSD != nil {
+		total += *reported.EstimatedUSD
+		costEntries = append(costEntries, cost.RunCostEntry{Source: "operator_reported", USD: *reported.EstimatedUSD})
 	}
 
 	agg := cost.AggregateRunCost(costEntries)
-	// total_cost_usd is the run record's authoritative rolled total
-	// (CostUSDTotal), which the per-stage sum reconstructs from the ledger.
-	resp := &costSummaryResponse{TotalCostUSD: runRow.CostUSDTotal}
+	// The display total includes external estimates. Budget readers retain the runtime-only total.
+	resp := &costSummaryResponse{TotalCostUSD: total, OperatorReported: reported}
 	for _, st := range agg.Stages {
 		resp.Stages = append(resp.Stages, costStageResult{Source: st.Source, CostUSD: st.CostUSD})
 	}
@@ -108,6 +112,9 @@ func (s *Server) runCostSummary(ctx context.Context, runID uuid.UUID, runRow *ru
 	mergedPR, err := s.mergedPRCostFor(ctx, runID, runRow)
 	if err != nil {
 		return nil, err
+	}
+	if len(costEntries) == 0 && reported == nil && (mergedPR == nil || mergedPR.OperatorReported == nil) {
+		return nil, nil
 	}
 	resp.MergedPR = mergedPR
 	return resp, nil
@@ -134,20 +141,47 @@ func (s *Server) mergedPRCostFor(ctx context.Context, runID uuid.UUID, runRow *r
 	url := *runRow.PullRequestURL
 	runs, err := s.cfg.RunRepo.ListRuns(ctx, run.ListRunsFilter{
 		PullRequestURL: &url,
+		AccountID:      runRow.AccountID,
+		Repo:           runRow.Repo,
 		Limit:          runCostListLimit,
 	})
 	if err != nil {
 		return nil, err
 	}
 	var total float64
+	ids := make([]uuid.UUID, 0, len(runs))
 	for _, rn := range runs {
+		if rn.AccountID != runRow.AccountID {
+			continue
+		}
+		ids = append(ids, rn.ID)
 		total += rn.CostUSDTotal
+	}
+	reported, err := s.sumReportedUsage(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	if reported != nil && reported.EstimatedUSD != nil {
+		total += *reported.EstimatedUSD
 	}
 	return &mergedPRCost{
 		PullRequestURL:     url,
 		CostPerMergedPRUSD: total,
-		RunCount:           len(runs),
+		RunCount:           len(ids),
+		OperatorReported:   reported,
 	}, nil
+}
+
+func (s *Server) sumReportedUsage(ctx context.Context, ids []uuid.UUID) (*run.OperatorUsageSummary, error) {
+	store, ok := s.cfg.RunRepo.(run.OperatorUsageStore)
+	if !ok {
+		return nil, nil
+	}
+	summary, err := store.SumOperatorUsage(ctx, ids)
+	if err != nil || summary.Turns == 0 {
+		return nil, err
+	}
+	return &summary, nil
 }
 
 // handleGetRunCost implements GET /v0/runs/{run_id}/cost. Returns the per-run
