@@ -37313,10 +37313,14 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
           description: |
-            `review_round_interrupted`: a byte-identical retry reached a process
-            after the plan stage's gating review round was lost (ADR-140 D8,
-            #5047). Nothing advances and no reviewer runs; recovery is a stage
-            retry.
+            - `stage_terminal`: the plan stage is already terminal (`succeeded`,
+              `failed`, `cancelled` or `superseded`) and no longer accepts a new
+              artifact (#5601). Byte-identical retries of an already-stored
+              artifact still return 200 `idempotent:true`.
+            - `review_round_interrupted`: a byte-identical retry reached a process
+              after the plan stage's gating review round was lost (ADR-140 D8,
+              #5047). Nothing advances and no reviewer runs; recovery is a stage
+              retry.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
