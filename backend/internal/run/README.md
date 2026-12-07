@@ -13,13 +13,11 @@ Detection — the runner observes its OWN environment (`runner/cmd/fishhawk-runn
 
 The runner stamps the value into the manifest (`runner_kind` field, lockstep `runner/internal/bundle/bundle.go::ManifestData` ↔ `backend/internal/bundle/bundle.go::Manifest`) and surfaces it on `runner_started`.
 
-Reconciliation: the trace handler reconciles via `trace.go::reconcileRunnerKind` → `run.(runnerKindResolver).ResolveRunnerKind` (an optional concrete-repo capability like `AddRunCost`):
+An accepted host-dispatch marker confirms `local` before the host can spawn the runner. Both new admissions and eligible replays use the same row-locked `ResolveRunnerKind` operation as signed trace ingestion. Queueing, refusing or undoing a grant leaves the creation-time hint unresolved. A run whose first evidence arrives in a signed manifest locks to that manifest’s channel.
 
-- The FIRST report LOCKS `runner_kind` (`runs.runner_kind_resolved=true`, migration 0036), correcting the create-time hint.
-- A later report disagreeing with the locked kind is FLAGGED (`runner_kind_mismatch` audit) and does NOT mutate the row (warn, never silently flip).
-- Because the plan stage ships its trace (`--upload-trace`) BEFORE the operator approves the plan, `runner_kind` is locked to the truth by the time the drive's plan-approval gate (`recordDrivePlanApproved` → `drive.EvaluatePlanApproved`) decides auto-dispatch (`github_actions`) vs park (`local`).
-- The mismatch guardrail is post-execution AUDIT only this slice; a pre-dispatch host-endpoint block (the issue's level-1) is a deferred follow-up.
-- Best-effort throughout: any reconciliation error WARN-logs and never unwinds the stored trace.
+A first observation that corrects the hint emits `runner_kind_resolved`. A conflicting signed trace emits `runner_kind_mismatch` and preserves the existing lock. A competing host admission that loses to a hosted channel receives `dispatch_not_admissible`. If confirmation fails after the stage grant commits, the marker returns an error before authorizing the spawn and a replay retries confirmation.
+
+A stage retried before its first trace therefore parks at `awaiting_host_dispatch` if the host already received admission. The retry audit records the retried stage’s disposition from the orchestrator walk (#6145).
 
 ## `predicted_runtime_minutes` stamp (E48.62 / #2489)
 
