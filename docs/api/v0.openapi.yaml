@@ -37069,7 +37069,7 @@ paths:
                       runner's `/pull-request` report (a push-gated implement
                       stage). `failed` carries `stage_failure_kind` when the
                       failure is classified. Absent when the stage cannot be
-                      read or does not belong to `run_id` (see #5587).
+                      read or `RunRepo` is unwired.
                   stage_failure_kind:
                     type: string
                     enum: [trace_rejected, implement_review_rejected]
@@ -37096,7 +37096,14 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
-        '404': { $ref: '#/components/responses/NotFound' }
+        '404':
+          description: |
+            `signing_key_not_found`: no signing key issued for this run.
+            `stage_not_found`: `stage_id` does not exist or does not belong to
+            `run_id` (#5587).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '409':
           description: |
             `review_round_interrupted`: a byte-identical retry reached a process

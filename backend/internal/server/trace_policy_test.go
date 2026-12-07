@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -29,6 +30,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/policy"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/tracestore"
 )
 
 // stubWorkflowSpecFetcher returns a canned workflow spec.
@@ -3921,11 +3923,12 @@ func TestShipTrace_HeldOversizedLineStage_ReportsRunning(t *testing.T) {
 	}
 }
 
-// TestShipTrace_StageStateOmittedForOtherRunOrLookupError pins W7 (see
-// #5587): the 202 reports stage_state and stage_failure_kind only for a stage
-// that belongs to the URL's run. A stage seeded FAILED with a trace-time
-// reason under ANOTHER run id gets neither field, and so does an upload whose
-// stage lookup fails.
+// TestShipTrace_StageStateOmittedForOtherRunOrLookupError pins W7 as defense
+// in depth on writeTraceAccepted (after #5587 made handleShipTrace refuse
+// foreign and missing stages before any side effect): writeTraceAccepted
+// reports stage_state and stage_failure_kind only for a stage that belongs to
+// the URL's run. A stage seeded FAILED with a trace-time reason under ANOTHER
+// run id gets neither field, and so does a failed stage lookup.
 func TestShipTrace_StageStateOmittedForOtherRunOrLookupError(t *testing.T) {
 	assertOmitted := func(t *testing.T, w []byte) {
 		t.Helper()
@@ -3938,31 +3941,30 @@ func TestShipTrace_StageStateOmittedForOtherRunOrLookupError(t *testing.T) {
 	}
 	t.Run("stage of another run", func(t *testing.T) {
 		clean := []map[string]string{{"path": "backend/main.go", "status": "M"}}
-		s, sf, repo, _ := newPolicyTraceServer(t, clean)
+		s, _, repo, _ := newPolicyTraceServer(t, clean)
 		reason := policyViolationsTraceReason
 		cat := run.FailureB
 		repo.stage.RunID = uuid.New()
 		repo.stage.State = run.StageStateFailed
 		repo.stage.FailureReason = &reason
 		repo.stage.FailureCategory = &cat
-		priv, _ := sf.issue(t, repo.runRow.ID)
-		w := shipRequest(t, s, repo.runRow.ID, repo.stage.ID, "raw", priv, makeTestBundle(t, clean), "")
-		if w.Code != http.StatusAccepted {
-			t.Fatalf("status = %d:\n%s", w.Code, w.Body.String())
-		}
-		// The fake repo does not refuse the transition (that handler gap is
-		// #5587); whatever state the stage reached, it is readable, so only
-		// the RunID guard keeps it out of the 202.
 		if got, err := repo.GetStage(t.Context(), repo.stage.ID); err != nil || got.State == "" {
 			t.Fatalf("fixture: stage lookup = %v, %v; want a readable stage so only the RunID guard omits the fields", got, err)
+		}
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v0/runs/"+repo.runRow.ID.String()+"/trace", nil)
+		s.writeTraceAccepted(w, req, repo.runRow.ID, repo.stage.ID, tracestore.VariantRaw, strings.Repeat("a", 64))
+		if w.Code != http.StatusAccepted {
+			t.Fatalf("status = %d:\n%s", w.Code, w.Body.String())
 		}
 		assertOmitted(t, w.Body.Bytes())
 	})
 	t.Run("stage lookup error", func(t *testing.T) {
 		clean := []map[string]string{{"path": "backend/main.go", "status": "M"}}
-		s, sf, repo, _ := newPolicyTraceServer(t, clean)
-		priv, _ := sf.issue(t, repo.runRow.ID)
-		w := shipRequest(t, s, repo.runRow.ID, uuid.New(), "raw", priv, makeTestBundle(t, clean), "")
+		s, _, repo, _ := newPolicyTraceServer(t, clean)
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v0/runs/"+repo.runRow.ID.String()+"/trace", nil)
+		s.writeTraceAccepted(w, req, repo.runRow.ID, uuid.New(), tracestore.VariantRaw, strings.Repeat("a", 64))
 		if w.Code != http.StatusAccepted {
 			t.Fatalf("status = %d:\n%s", w.Code, w.Body.String())
 		}
