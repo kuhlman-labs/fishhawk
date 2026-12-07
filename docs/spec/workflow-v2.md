@@ -894,6 +894,26 @@ An in-band test gate that fires after the agent exits cleanly and before the bun
 
 A workflow declaring the `verification_reported` required outcome **must** configure `verify` on that stage, or the outcome can never be satisfied.
 
+#### Verify command environment
+
+The runner supplies test-concurrency settings to repository verify commands.
+A command that uses them can schedule its tests within the gate's resource
+budget. The settings also apply to repositories with their own test wrapper.
+
+- `FISHHAWK_TEST_OVERLAP` selects sequential test groups (`0`) or permits
+  independent groups to run concurrently (`1`). The runner trims surrounding
+  whitespace and defaults an unset or empty setting to `0`. Any other value
+  fails runner startup. The runner pins the selected value on every gate,
+  including the working-tree gate, overriding inherited and extra environment
+  values. Fishhawk's `scripts/test` uses `1` to permit overlapping module lanes.
+- `FISHHAWK_TEST_P` is a positive integer for package parallelism
+  (`go test -p` in Fishhawk's wrapper). For a container gate with a CPU limit
+  of C cores, the runner supplies `min(4, max(1, floor(C/2)))`. It keeps a
+  smaller positive integer already in the gate environment. Missing, malformed
+  or non-positive values take the derived value. Without a CPU limit the
+  runner derives no value, including for a memory-only limit. The reference
+  wrapper defaults an unset or empty value to `4`.
+
 #### Scoped pre-pass (`scoped_prepass`)
 
 Inside the verify-fix loop, the runner can run a **scoped** verify (only the touched Go packages, passed to the command as `FISHHAWK_VERIFY_PACKAGES`) before the full one. The scoped form is a fast pre-pass. The full form always decides. `scoped_prepass` (E118.30 / #6000; the #5693 modes) selects when the pre-pass runs on an iteration with a non-empty package set:
