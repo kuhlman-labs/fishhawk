@@ -1178,3 +1178,172 @@ func TestSwapFrozenADR_FailsClosedOnWriteErrors(t *testing.T) {
 		}
 	})
 }
+
+// TestFrozenDecisionRecord_RefusesLiveAliasAndSymlinks pins #5771: both
+// CheckDecisionRecordTripwire and catchRateArmTable must fail closed when the
+// frozen decision-record root aliases the live tree (repo root, symlinked root,
+// symlinked docs or docs/adr) or carries a symlinked index.json or individual
+// frozen record file.
+func TestFrozenDecisionRecord_RefusesLiveAliasAndSymlinks(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, in *CatchRateInputs)
+	}{
+		{
+			name: "frozen root equals live repo root",
+			setup: func(_ *testing.T, in *CatchRateInputs) {
+				in.DecisionRecordRoot = in.RepoRoot
+			},
+		},
+		{
+			name: "frozen root symlinked to live repo root",
+			setup: func(t *testing.T, in *CatchRateInputs) {
+				link := filepath.Join(t.TempDir(), "live-link")
+				if err := os.Symlink(in.RepoRoot, link); err != nil {
+					t.Fatal(err)
+				}
+				in.DecisionRecordRoot = link
+			},
+		},
+		{
+			name: "frozen docs symlinked to live docs",
+			setup: func(t *testing.T, in *CatchRateInputs) {
+				frozen := t.TempDir()
+				if err := os.Symlink(filepath.Join(in.RepoRoot, "docs"), filepath.Join(frozen, "docs")); err != nil {
+					t.Fatal(err)
+				}
+				in.DecisionRecordRoot = frozen
+			},
+		},
+		{
+			name: "frozen docs/adr symlinked to live docs/adr",
+			setup: func(t *testing.T, in *CatchRateInputs) {
+				frozen := t.TempDir()
+				if err := os.MkdirAll(filepath.Join(frozen, "docs"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(filepath.Join(in.RepoRoot, "docs", "adr"), filepath.Join(frozen, "docs", "adr")); err != nil {
+					t.Fatal(err)
+				}
+				in.DecisionRecordRoot = frozen
+			},
+		},
+		{
+			name: "frozen docs/adr symlinked to non-live directory",
+			setup: func(t *testing.T, in *CatchRateInputs) {
+				other := filepath.Join(t.TempDir(), "other-adr")
+				if err := os.MkdirAll(other, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				frozen := t.TempDir()
+				if err := os.MkdirAll(filepath.Join(frozen, "docs"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(other, filepath.Join(frozen, "docs", "adr")); err != nil {
+					t.Fatal(err)
+				}
+				in.DecisionRecordRoot = frozen
+			},
+		},
+		{
+			name: "frozen index.json symlinked to live index.json",
+			setup: func(t *testing.T, in *CatchRateInputs) {
+				frozenIdx := filepath.Join(in.DecisionRecordRoot, filepath.FromSlash(personaArchitectIndexPath))
+				if err := os.Remove(frozenIdx); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(filepath.Join(in.RepoRoot, filepath.FromSlash(personaArchitectIndexPath)), frozenIdx); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "frozen individual record symlinked to live record",
+			setup: func(t *testing.T, in *CatchRateInputs) {
+				frozenRec := filepath.Join(in.DecisionRecordRoot, filepath.FromSlash(adr002Rel))
+				if err := os.Remove(frozenRec); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(filepath.Join(in.RepoRoot, filepath.FromSlash(adr002Rel)), frozenRec); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			in := frozenPersonaRepo(t)
+			tc.setup(t, &in)
+
+			tripErr := CheckDecisionRecordTripwire(committedPersonaCorpus, in.RepoRoot, in.DecisionRecordRoot)
+			if !errors.Is(tripErr, errFrozenRootAlias) {
+				t.Errorf("CheckDecisionRecordTripwire err = %v, want errFrozenRootAlias", tripErr)
+			}
+			if errors.Is(tripErr, ErrDecisionRecordTripwire) {
+				t.Errorf("alias/symlink refusal must not read as a selection mismatch: %v", tripErr)
+			}
+
+			_, armErr := catchRateArmTable(in)
+			if !errors.Is(armErr, errFrozenRootAlias) {
+				t.Errorf("catchRateArmTable err = %v, want errFrozenRootAlias", armErr)
+			}
+		})
+	}
+
+	t.Run("empty frozen root on tripwire", func(t *testing.T) {
+		t.Parallel()
+		in := frozenPersonaRepo(t)
+		err := CheckDecisionRecordTripwire(committedPersonaCorpus, in.RepoRoot, "")
+		if !errors.Is(err, errFrozenRootAlias) {
+			t.Fatalf("CheckDecisionRecordTripwire(empty) err = %v, want errFrozenRootAlias", err)
+		}
+	})
+
+	t.Run("frozen docs is a regular file (ENOTDIR on docs/adr)", func(t *testing.T) {
+		t.Parallel()
+		in := frozenPersonaRepo(t)
+		frozen := t.TempDir()
+		if err := os.WriteFile(filepath.Join(frozen, "docs"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		err := CheckDecisionRecordTripwire(committedPersonaCorpus, in.RepoRoot, frozen)
+		if !errors.Is(err, syscall.ENOTDIR) {
+			t.Fatalf("err = %v, want ENOTDIR", err)
+		}
+	})
+
+	t.Run("unreadable live root surfaces underlying error", func(t *testing.T) {
+		t.Parallel()
+		missing := filepath.Join(t.TempDir(), "no-such-live-root")
+		err := checkFrozenRootNotLiveAlias(missing, t.TempDir())
+		if err == nil || errors.Is(err, errFrozenRootAlias) {
+			t.Fatalf("err = %v, want non-alias underlying error", err)
+		}
+	})
+
+	t.Run("missing docs/adr falls through to errFrozenIndexAbsent", func(t *testing.T) {
+		t.Parallel()
+		in := frozenPersonaRepo(t)
+		err := CheckDecisionRecordTripwire(committedPersonaCorpus, in.RepoRoot, t.TempDir())
+		if !errors.Is(err, errFrozenIndexAbsent) {
+			t.Fatalf("err = %v, want errFrozenIndexAbsent", err)
+		}
+	})
+
+	t.Run("unreadable frozen docs/adr fails closed", func(t *testing.T) {
+		skipUnlessModeBitsEnforced(t)
+		in := frozenPersonaRepo(t)
+		frozenADR := filepath.Join(in.DecisionRecordRoot, "docs", "adr")
+		if err := os.Chmod(frozenADR, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		restoreWritable(t, in.DecisionRecordRoot)
+		err := CheckDecisionRecordTripwire(committedPersonaCorpus, in.RepoRoot, in.DecisionRecordRoot)
+		if !errors.Is(err, errFrozenRootAlias) {
+			t.Fatalf("err = %v, want errFrozenRootAlias", err)
+		}
+	})
+}

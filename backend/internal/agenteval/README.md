@@ -1347,8 +1347,12 @@ the fingerprint unchanged, while a byte or index-entry change to a selected
 record, a newly selected amendment, or a change outside an excerpt's Decision
 section (its `ContentHash` moves) trips it (`TestFrozenDecisionRecord_*`). It
 fails closed, with distinct wrapped errors, on an absent corpus, a frozen root
+that aliases the live tree or holds a symlink at `docs`, `docs/adr`,
+`index.json`, or any frozen record file (`errFrozenRootAlias`, also enforced by
+`catchRateArmTable` before arm rendering, #5771), a frozen root
 with no `docs/adr/index.json`, a missing frozen record and a live assembly
-error (`TestDecisionRecordTripwire_FailsClosed`). The verify leg skips only
+error (`TestDecisionRecordTripwire_FailsClosed`,
+`TestFrozenDecisionRecord_RefusesLiveAliasAndSymlinks`). The verify leg skips only
 when the `catchrategate` package directory is absent; a present directory
 without `main.go` fails (`scripts/README.md` § "Decision-record tripwire").
 
