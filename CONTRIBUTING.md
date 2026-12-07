@@ -15,7 +15,9 @@ Fishhawk is in pre-alpha. The v0 abstractions described in [`docs/MVP_SPEC.md`](
 ## Pull requests (when we begin accepting them)
 
 - One logical change per PR. Small is better than thorough.
-- Reference the issue the PR addresses.
+- Use the same Conventional Commits subject for the initial commit and PR title.
+  The [contribution guide](docs/agents/contributing.md#change-lifecycle) covers
+  commit messages, the reviewer checklist, and how to reference the issue.
 - Tests are required for behavior changes.
 - Once Fishhawk is self-hosting (target: day 21 of the v0 build), every PR will flow through a Fishhawk workflow run, including PRs from external contributors. The workflow spec at [`.fishhawk/workflows.yaml`](.fishhawk/workflows.yaml) is the source of truth for what that means in practice.
 
