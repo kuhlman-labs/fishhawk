@@ -50,7 +50,6 @@ import (
 // promptRunRepo is a run.Repository fake that supports GetStage +
 // GetRun. Other methods panic to make accidental calls loud.
 type promptRunRepo struct {
-	mu       sync.Mutex
 	stage    *run.Stage
 	stageErr error
 	runRow   *run.Run
@@ -105,8 +104,6 @@ func newPromptRunRepo() *promptRunRepo {
 }
 
 func (r *promptRunRepo) GetStage(_ context.Context, id uuid.UUID) (*run.Stage, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.stageErr != nil {
 		return nil, r.stageErr
 	}
@@ -120,8 +117,6 @@ func (r *promptRunRepo) GetStage(_ context.Context, id uuid.UUID) (*run.Stage, e
 }
 
 func (r *promptRunRepo) GetRun(_ context.Context, id uuid.UUID) (*run.Run, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.runErr != nil {
 		return nil, r.runErr
 	}
@@ -138,8 +133,6 @@ func (r *promptRunRepo) GetRun(_ context.Context, id uuid.UUID) (*run.Run, error
 // capability (#681) so the plan-review cost-rollup seam test can assert the
 // per-run total accumulates via a real AddRunCost call (not a vacuous skip).
 func (r *promptRunRepo) AddRunCost(_ context.Context, id uuid.UUID, deltaUSD float64, resolvedModel string) (*run.Run, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.addRunCostDeltas = append(r.addRunCostDeltas, deltaUSD)
 	rn, ok := r.getRuns[id]
 	if !ok {
@@ -161,8 +154,6 @@ func (r *promptRunRepo) AddRunCost(_ context.Context, id uuid.UUID, deltaUSD flo
 // campaign-mint → prompt cross-boundary test (#1721) can drive
 // StartRunForCampaignIssue against this same fake the prompt handler reads.
 func (r *promptRunRepo) CreateRun(_ context.Context, p run.CreateRunParams) (*run.Run, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	runnerKind := p.RunnerKind
 	if runnerKind == "" {
 		runnerKind = run.RunnerKindGitHubActions
@@ -190,8 +181,6 @@ func (r *promptRunRepo) CreateRun(_ context.Context, p run.CreateRunParams) (*ru
 // CreateStage appends a stage row into stagesByRunID + getStages so a run
 // minted through CreateRun is later resolvable by the prompt handler.
 func (r *promptRunRepo) CreateStage(_ context.Context, p run.CreateStageParams) (*run.Stage, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	st := &run.Stage{
 		ID:           uuid.New(),
 		RunID:        p.RunID,
@@ -218,8 +207,6 @@ func (r *promptRunRepo) GetRunByIdempotencyKey(context.Context, string, string) 
 // Filters the fake doesn't model return empty, preserving existing call
 // sites.
 func (r *promptRunRepo) ListRuns(_ context.Context, f run.ListRunsFilter) ([]*run.Run, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.listRunsErr != nil {
 		return nil, r.listRunsErr
 	}
@@ -243,8 +230,6 @@ func (r *promptRunRepo) RetryRun(context.Context, uuid.UUID, run.State) (*run.Ru
 	return nil, errors.New("not used")
 }
 func (r *promptRunRepo) SetRunPullRequestURL(_ context.Context, id uuid.UUID, url string) (*run.Run, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.setPRURLCalls = append(r.setPRURLCalls, promptSetPRURLCall{RunID: id, URL: url})
 	if rn, ok := r.getRuns[id]; ok {
 		u := url
@@ -261,15 +246,10 @@ func (r *promptRunRepo) SetRunPullRequestURL(_ context.Context, id uuid.UUID, ur
 	return &run.Run{ID: id}, nil
 }
 func (r *promptRunRepo) ListStagesForRun(_ context.Context, runID uuid.UUID) ([]*run.Stage, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.stagesByRunID == nil {
 		return nil, errors.New("not used")
 	}
-	src := r.stagesByRunID[runID]
-	out := make([]*run.Stage, len(src))
-	copy(out, src)
-	return out, nil
+	return r.stagesByRunID[runID], nil
 }
 func (r *promptRunRepo) ListStagesAwaitingApproval(context.Context) ([]*run.Stage, error) {
 	return nil, errors.New("not used")
@@ -290,14 +270,9 @@ func (r *promptRunRepo) RetryStage(context.Context, uuid.UUID, run.StageState) (
 	return nil, errors.New("not used")
 }
 func (r *promptRunRepo) TransitionStage(_ context.Context, id uuid.UUID, to run.StageState, c *run.StageCompletion) (*run.Stage, error) {
-	r.mu.Lock()
-	cb := r.onTransitionStage
-	r.mu.Unlock()
-	if cb != nil {
-		cb(id, to)
+	if r.onTransitionStage != nil {
+		r.onTransitionStage(id, to)
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.transitionStageCalls = append(r.transitionStageCalls, promptTransitionStageCall{
 		StageID:    id,
 		To:         to,
@@ -307,27 +282,8 @@ func (r *promptRunRepo) TransitionStage(_ context.Context, id uuid.UUID, to run.
 		return nil, r.transitionStageErr
 	}
 	if st, ok := r.getStages[id]; ok {
-		// Copy-on-write so concurrent readers holding a prior *run.Stage
-		// returned by GetStage do not race with TransitionStage mutating
-		// State in place.
-		cp := *st
-		cp.State = to
-		updated := &cp
-		r.getStages[id] = updated
-		if r.stage == st {
-			r.stage = updated
-		}
-		if list, ok := r.stagesByRunID[st.RunID]; ok {
-			next := make([]*run.Stage, len(list))
-			copy(next, list)
-			for i, item := range next {
-				if item == st {
-					next[i] = updated
-				}
-			}
-			r.stagesByRunID[st.RunID] = next
-		}
-		return updated, nil
+		st.State = to
+		return st, nil
 	}
 	return &run.Stage{ID: id, State: to}, nil
 }
