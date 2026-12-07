@@ -26936,17 +26936,25 @@ paths:
         '400':
           description: "`validation_failed` — malformed body, missing `repo`/`tag`/`run_id`/`artifact_id`, or a non-UUID id."
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
+        '403':
+          description: |
+            `run_token_forbidden` — run-bound (`mcp:run:`) tokens cannot publish
+            releases; `insufficient_scope` — bearer token lacks `write:runs`;
+            `account_forbidden` / `account_unresolved` — `run_id` belongs to a
+            different workspace account or cookie session has no account (#5676).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '404':
-          description: "`artifact_not_found` — no artifact with that id; `release_not_found` — no published GitHub Release for the tag."
+          description: "`run_not_found` — no run with that id; `stage_not_found` — optional `stage_id` does not exist or does not belong to `run_id`; `artifact_not_found` — no artifact with that id; `release_not_found` — no published GitHub Release for the tag."
         '409':
-          description: "`artifact_wrong_kind` — the artifact is not a `release_notes` artifact."
+          description: "`artifact_run_mismatch` — the artifact does not belong to `run_id` (#5676); `artifact_wrong_kind` — the artifact is not a `release_notes` artifact."
         '500':
-          description: "`release_publish_failed` — an artifact load/decode fault; `release_publish_audit_failed` — the durable `release_published` audit append failed after the Release was updated (`details.publish_step: audit_append`)."
+          description: "`release_publish_failed` — a run/stage/artifact load or decode fault; `release_publish_audit_failed` — the durable `release_published` audit append failed after the Release was updated (`details.publish_step: audit_append`)."
         '502':
           description: "`installation_resolution_failed` / `release_lookup_failed` / `release_publish_failed` — a GitHub round-trip failed. A failed write's `release_publish_failed` details carry `publish_step` (`asset_delete` | `asset_upload` | `body_update`). Asset steps add `body_modified: false` and `asset_deleted`; `body_update` adds `asset_replaced`. `partial_state_recorded` says whether the `release_publish_partial` audit entry was written."
         '503':
-          description: "`release_publish_unconfigured` — artifact/audit repo or GitHub client not wired; `github_app_not_installed` — the App is not installed on the target repo."
+          description: "`release_publish_unconfigured` — run/artifact/audit repo or GitHub client not wired; `github_app_not_installed` — the App is not installed on the target repo."
 
   # ---------------------------------------------------------------------
   # Campaigns (ADR-047 / #1437)
@@ -37069,7 +37077,7 @@ paths:
                       runner's `/pull-request` report (a push-gated implement
                       stage). `failed` carries `stage_failure_kind` when the
                       failure is classified. Absent when the stage cannot be
-                      read or does not belong to `run_id` (see #5587).
+                      read or `RunRepo` is unwired.
                   stage_failure_kind:
                     type: string
                     enum: [trace_rejected, implement_review_rejected]
@@ -37096,7 +37104,14 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
-        '404': { $ref: '#/components/responses/NotFound' }
+        '404':
+          description: |
+            `signing_key_not_found`: no signing key issued for this run.
+            `stage_not_found`: `stage_id` does not exist or does not belong to
+            `run_id` (#5587).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '409':
           description: |
             `review_round_interrupted`: a byte-identical retry reached a process
@@ -37306,10 +37321,14 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
           description: |
-            `review_round_interrupted`: a byte-identical retry reached a process
-            after the plan stage's gating review round was lost (ADR-140 D8,
-            #5047). Nothing advances and no reviewer runs; recovery is a stage
-            retry.
+            - `stage_terminal`: the plan stage is already terminal (`succeeded`,
+              `failed`, `cancelled` or `superseded`) and no longer accepts a new
+              artifact (#5601). Byte-identical retries of an already-stored
+              artifact still return 200 `idempotent:true`.
+            - `review_round_interrupted`: a byte-identical retry reached a process
+              after the plan stage's gating review round was lost (ADR-140 D8,
+              #5047). Nothing advances and no reviewer runs; recovery is a stage
+              retry.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

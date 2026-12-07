@@ -256,6 +256,32 @@ func (s *Server) handleShipTrace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Resolve the stage before any side effect (#5587): a holder of run A's
+	// signing key must not store a trace, append audit/cost/isolation/
+	// counterfactual records, or transition a stage belonging to run B. When
+	// RunRepo is wired, a missing or foreign stage is refused with 404
+	// stage_not_found, and an unexpected lookup error fails closed.
+	if s.cfg.RunRepo != nil {
+		stage, err := s.cfg.RunRepo.GetStage(r.Context(), stageID)
+		if err != nil {
+			if errors.Is(err, run.ErrNotFound) {
+				s.writeError(w, r, http.StatusNotFound, "stage_not_found",
+					"stage does not exist",
+					map[string]any{"stage_id": stageID.String()})
+				return
+			}
+			s.writeError(w, r, http.StatusInternalServerError, "internal_error",
+				"load stage failed", map[string]any{"error": err.Error()})
+			return
+		}
+		if stage == nil || stage.RunID != runID {
+			s.writeError(w, r, http.StatusNotFound, "stage_not_found",
+				"stage does not belong to the supplied run",
+				map[string]any{"stage_id": stageID.String(), "run_id": runID.String()})
+			return
+		}
+	}
+
 	contentHash := sha256Hex(body)
 	ref := tracestore.BundleRef{
 		RunID:       runID,
@@ -2599,14 +2625,9 @@ func traceManifestAgent(body []byte) string {
 	}
 }
 
-// runnerKindResolver is the optional capability the trace handler uses to
-// reconcile a runner self-report against the run's persisted runner_kind
-// and LOCK it on the first report (#1346 / ADR-045). The Postgres run
-// repository implements it; like runCostRecorder it is deliberately NOT
-// part of run.Repository — adding it would break the many hand-rolled test
-// fakes that implement the interface without embedding BaseFake — so the
-// trace handler asserts for it at runtime and skips reconciliation
-// (warn-only) when the wired RunRepo doesn't satisfy it.
+// runnerKindResolver locks the channel observed at host admission or in a
+// signed trace. Trace ingestion treats reconciliation as best effort. A host
+// marker must confirm the channel before authorizing a spawn.
 type runnerKindResolver interface {
 	ResolveRunnerKind(ctx context.Context, runID uuid.UUID, observed string) (run.RunnerKindResolution, error)
 }
@@ -2650,19 +2671,8 @@ func (s *Server) reconcileRunnerKind(ctx context.Context, runID uuid.UUID, body 
 	return res
 }
 
-// emitRunnerKindReconcileAudit chains the runner_kind reconciliation
-// guardrail audit entry after trace_uploaded (#1346 / ADR-045):
-//
-//   - Changed → category runner_kind_resolved, payload {from, to}: the
-//     first signed report corrected the create-time hint (the #1344 fix).
-//   - Mismatch → category runner_kind_mismatch, payload {declared,
-//     observed}: a later report disagreed with the already-locked kind; the
-//     row was left unchanged (warn, never silently flip). This is the
-//     post-execution guardrail.
-//
-// A no-op / re-affirmation resolution emits nothing. Best-effort: a
-// nil AuditRepo or an append failure WARN-logs and never unwinds the
-// already-stored, already-trace_uploaded-audited upload.
+// emitRunnerKindReconcileAudit records a corrected hint or a conflict with
+// a locked channel. A matching observation leaves the audit chain unchanged.
 func (s *Server) emitRunnerKindReconcileAudit(ctx context.Context, runID, stageID uuid.UUID, res run.RunnerKindResolution) {
 	if s.cfg.AuditRepo == nil {
 		return
@@ -2700,7 +2710,7 @@ func (s *Server) emitRunnerKindReconcileAudit(ctx context.Context, runID, stageI
 		Payload:   payload,
 	}); err != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
-			"trace upload: append runner_kind reconcile audit failed",
+			"append runner_kind reconciliation audit failed",
 			slog.String("run_id", runID.String()),
 			slog.String("stage_id", stageID.String()),
 			slog.String("category", category),

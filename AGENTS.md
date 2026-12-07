@@ -11,9 +11,10 @@ workflow. Inspect the checkout before assuming a feature is absent or complete.
   skill and CI changes cannot be delegated to an implement stage whose paths
   forbid them. Preserve the human approval gate on the human-led route.
 - Branch from `origin/main`; use an issue/description branch name. Preserve other
-  work. Commit with `git commit -s` (DCO), an imperative title, and no
-  conventional-commits prefix. PR bodies use `## Summary`, `## Test plan`, optional
-  `## Notes`, and `Closes #<issue>`.
+  work. Sign off commits with `git commit -s` (DCO). Use the same imperative
+  Conventional Commits subject for the initial commit and PR title. PR bodies
+  use `## Summary`, a reviewer checklist under `## Test plan`, optional
+  `## Notes`, and a final issue reference.
 - Update affected documentation and generated surfaces in the same PR. File
   deferred work before opening the PR and link it in Notes. After merge, update
   affected parent/sibling issues. Details: [contributing](docs/agents/contributing.md).
