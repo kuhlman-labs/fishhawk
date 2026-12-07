@@ -704,9 +704,10 @@ The same rulings appended a partial-supersession clarification to the bodies
 of ADR-018, ADR-033, ADR-043, ADR-058, ADR-080, ADR-087, ADR-090, ADR-092 and
 ADR-096. They stay `accepted` and keep their links. The automatically appended
 "Intake signals" sections of ADR-080 and ADR-087 were removed from their
-tracker bodies before re-transcription. ADR-090's record keeps the in-repo
-"Amendment 1 (2026-10-14)" section added by #4424, which its tracker body
-does not carry, and takes the clarification after it.
+tracker bodies before re-transcription. ADR-090's record retained the
+"Amendment 1 (2026-10-14)" section added by #4424 and placed the clarification
+after it. The tracker body for [#4170](https://github.com/kuhlman-labs/fishhawk/issues/4170)
+now includes that amendment.
 
 A record the inference rule leaves `unknown` from here on is listed here
 again, quoting its source verbatim (Upkeep rule).
