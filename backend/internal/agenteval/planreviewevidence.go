@@ -570,6 +570,11 @@ func catchRateArmTableWith(in CatchRateInputs, render personaArmRenderer, secRen
 	if err != nil {
 		return nil, fmt.Errorf("persona corpus unavailable: %w", err)
 	}
+	if in.DecisionRecordRoot != "" {
+		if err := checkFrozenRootNotLiveAlias(in.RepoRoot, in.DecisionRecordRoot); err != nil {
+			return nil, err
+		}
+	}
 	secCases, markers, err := LoadSecurityCatchCorpus(in.SecurityCorpusDir, in.RepoRoot)
 	if err != nil {
 		return nil, fmt.Errorf("security corpus unavailable: %w", err)
