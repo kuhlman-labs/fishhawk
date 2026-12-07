@@ -773,13 +773,31 @@ func TestRun_DecisionRecordModesAreExclusive(t *testing.T) {
 
 // TestRun_DecisionRecordRootDefault: with no --decision-record-root the CLI
 // reads the committed frozen tree — the tripwire against a live root built
-// FROM that tree is green — and the flag reaches the arm table (an explicit
-// root with no frozen tree fails --print-fingerprint closed).
+// FROM that tree is green, and a same-length edit to a selected record in that
+// live root trips the default-root tripwire naming the ADR — and the flag
+// reaches the arm table (an explicit root with no frozen tree fails
+// --print-fingerprint closed).
 func TestRun_DecisionRecordRootDefault(t *testing.T) {
 	live := liveCopy(t, filepath.Join(testDecisionRecord, "docs", "adr"))
 	code, stdout, stderr := runGate("--decision-record-tripwire", "--repo-root", live)
 	if code != 0 || !strings.Contains(stdout, "selection-equivalent") {
 		t.Fatalf("default-root tripwire: exit %d, stdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	rec := filepath.Join(live, "docs", "adr", "002-postgres-access-layer-sqlc-pgx-vs-orm.md")
+	b, err := os.ReadFile(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited := bytes.Replace(b, []byte("needs a way"), []byte("neads a way"), 1)
+	if bytes.Equal(edited, b) {
+		t.Fatalf("premise: %s does not contain expected phrase to mutate", rec)
+	}
+	if err := os.WriteFile(rec, edited, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr = runGate("--decision-record-tripwire", "--repo-root", live)
+	if code != 1 || !strings.Contains(stderr, "ADR-002") {
+		t.Fatalf("default-root tripwire after same-length live edit: exit %d, stderr:\n%s\nwant exit 1 naming ADR-002", code, stderr)
 	}
 	empty := t.TempDir()
 	code, _, stderr = runGate("--print-fingerprint", "--decision-record-root", empty)

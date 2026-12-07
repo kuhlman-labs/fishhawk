@@ -1363,9 +1363,14 @@ ADR-120 D2 lands) plus every matched record. It refuses, before anything is
 written:
 
 - an empty frozen root;
-- a frozen root that is or contains the live root, and a frozen `docs/adr` that
-  resolves (symlinks evaluated on its longest existing ancestor) onto, into or
-  above the live `docs/adr`;
+- a frozen root that is or contains the live root (including case-variant
+  spellings caught via `os.SameFile` and relative paths resolved from the
+  physical working directory), and a frozen `docs/adr` that resolves (symlinks
+  evaluated on its longest existing ancestor) onto, into or above the live
+  `docs/adr`;
+- a target root containing `.git` (another checkout or worktree) or an existing
+  target `docs/adr` carrying non-freeze content (`README.md`, arbitrary files,
+  subdirectories, or symlinks);
 - a source path outside `docs/adr/`, and a source that is not a regular file or
   resolves outside the live `docs/adr`.
 
@@ -1373,7 +1378,7 @@ It writes to a temp dir beside the target and swaps it in, so stale files go,
 then re-runs the tripwire and returns its error: a freeze is never reported
 done unless it is selection-equivalent.
 `TestFreezeDecisionRecord_CommittedTreeIsItsOwnFreeze` pins the committed
-tree's exact file set and bytes. Tests that mutate either tree build their own
+tree's exact file set. Tests that mutate either tree build their own
 temp freeze (`frozenPersonaRepo`) and never write under the committed tree.
 The operator's recording sequence (freeze, tripwire, record, one commit) is in
 `docs/compliance/planreview-catchrate-evidence.md`.

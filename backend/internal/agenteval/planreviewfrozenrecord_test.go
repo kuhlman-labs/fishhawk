@@ -3,6 +3,7 @@ package agenteval
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -827,8 +828,11 @@ func TestFreezeDecisionRecord_ReplacesStaleFiles(t *testing.T) {
 	}
 }
 
-// (17) The committed frozen tree is its own freeze: freezing from a live root
-// made of docs/review plus the COMMITTED frozen docs/adr reproduces it exactly.
+// (17) The committed frozen tree's file set is its own freeze: freezing from a
+// live root made of docs/review plus the COMMITTED frozen docs/adr reproduces
+// its exact file set (byte equality is tautological because the input comes
+// from the committed tree itself; drift from the live tree is caught by the
+// tripwire).
 func TestFreezeDecisionRecord_CommittedTreeIsItsOwnFreeze(t *testing.T) {
 	t.Parallel()
 	live := t.TempDir()
@@ -1344,6 +1348,334 @@ func TestFrozenDecisionRecord_RefusesLiveAliasAndSymlinks(t *testing.T) {
 		err := CheckDecisionRecordTripwire(committedPersonaCorpus, in.RepoRoot, in.DecisionRecordRoot)
 		if !errors.Is(err, errFrozenRootAlias) {
 			t.Fatalf("err = %v, want errFrozenRootAlias", err)
+		}
+	})
+}
+
+// TestFreezeDecisionRecord_GuardDisjunctsAndHardening pins #5772:
+//   - the 2nd disjunct (frozenRoot = <live>/docs/adr) and 3rd disjunct
+//     (frozen docs/adr symlinked to <live>/docs) on their own;
+//   - os.SameFile refusal on case-variant spellings on case-insensitive FS;
+//   - refusing an existing target docs/adr holding non-freeze content
+//     (README.md, arbitrary files, subdirectories, or another checkout with .git);
+//   - resolving a relative frozenRoot against the physical working directory
+//     under a symlinked cwd.
+func TestFreezeDecisionRecord_GuardDisjunctsAndHardening(t *testing.T) {
+	t.Run("2nd disjunct: frozenRoot equals live docs/adr", func(t *testing.T) {
+		t.Parallel()
+		in := copyPersonaRepo(t)
+		liveADR := filepath.Join(in.RepoRoot, "docs", "adr")
+		before := dirSnapshot(t, liveADR)
+		_, err := FreezeDecisionRecord(committedPersonaCorpus, in.RepoRoot, liveADR)
+		if !errors.Is(err, errFreezeTarget) {
+			t.Fatalf("err = %v, want errFreezeTarget", err)
+		}
+		if after := dirSnapshot(t, liveADR); !reflect.DeepEqual(after, before) {
+			t.Errorf("live docs/adr changed: before %v, after %v", sortedKeys(before), sortedKeys(after))
+		}
+	})
+
+	t.Run("3rd disjunct: frozen docs/adr symlinked to live docs", func(t *testing.T) {
+		t.Parallel()
+		in := copyPersonaRepo(t)
+		liveADR := filepath.Join(in.RepoRoot, "docs", "adr")
+		before := dirSnapshot(t, liveADR)
+		frozen := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(frozen, "docs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(in.RepoRoot, "docs"), filepath.Join(frozen, "docs", "adr")); err != nil {
+			t.Fatal(err)
+		}
+		_, err := FreezeDecisionRecord(committedPersonaCorpus, in.RepoRoot, frozen)
+		if !errors.Is(err, errFreezeTarget) {
+			t.Fatalf("err = %v, want errFreezeTarget", err)
+		}
+		if after := dirSnapshot(t, liveADR); !reflect.DeepEqual(after, before) {
+			t.Errorf("live docs/adr changed: before %v, after %v", sortedKeys(before), sortedKeys(after))
+		}
+	})
+
+	t.Run("case-variant live root refused via os.SameFile", func(t *testing.T) {
+		t.Parallel()
+		in := copyPersonaRepo(t)
+		base := t.TempDir()
+		mixedLive := filepath.Join(base, "LiveRepo")
+		if err := os.Rename(in.RepoRoot, mixedLive); err != nil {
+			t.Fatal(err)
+		}
+		altCase := filepath.Join(base, "liverepo")
+		infoLive, err := os.Stat(mixedLive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		infoAlt, err := os.Stat(altCase)
+		if err != nil || !os.SameFile(infoLive, infoAlt) {
+			t.Skip("filesystem is case-sensitive")
+		}
+		liveADR := filepath.Join(mixedLive, "docs", "adr")
+		before := dirSnapshot(t, liveADR)
+		_, err = FreezeDecisionRecord(committedPersonaCorpus, mixedLive, altCase)
+		if !errors.Is(err, errFreezeTarget) {
+			t.Fatalf("case-variant freeze err = %v, want errFreezeTarget", err)
+		}
+		if after := dirSnapshot(t, liveADR); !reflect.DeepEqual(after, before) {
+			t.Errorf("live docs/adr changed on case-variant target")
+		}
+	})
+
+	t.Run("target holding non-freeze content refused", func(t *testing.T) {
+		t.Parallel()
+		in := copyPersonaRepo(t)
+		for _, tc := range []struct {
+			name  string
+			setup func(t *testing.T, targetRoot string)
+			want  string
+		}{
+			{
+				name: "README.md in target docs/adr",
+				setup: func(t *testing.T, targetRoot string) {
+					adrDir := filepath.Join(targetRoot, "docs", "adr")
+					if err := os.MkdirAll(adrDir, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					writeRecordFile(t, targetRoot, "docs/adr/README.md", "# ADR index\n")
+				},
+				want: "README.md",
+			},
+			{
+				name: "non-freeze file in target docs/adr",
+				setup: func(t *testing.T, targetRoot string) {
+					adrDir := filepath.Join(targetRoot, "docs", "adr")
+					if err := os.MkdirAll(adrDir, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					writeRecordFile(t, targetRoot, "docs/adr/draft-notes.txt", "uncommitted notes\n")
+				},
+				want: "draft-notes.txt",
+			},
+			{
+				name: "subdirectory in target docs/adr",
+				setup: func(t *testing.T, targetRoot string) {
+					if err := os.MkdirAll(filepath.Join(targetRoot, "docs", "adr", "archive"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				},
+				want: "archive",
+			},
+			{
+				name: "another checkout root carrying .git",
+				setup: func(t *testing.T, targetRoot string) {
+					if err := os.WriteFile(filepath.Join(targetRoot, ".git"), []byte("gitdir: /tmp/other\n"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.MkdirAll(filepath.Join(targetRoot, "docs", "adr"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					writeRecordFile(t, targetRoot, "docs/adr/094-unselected.md", "# ADR-094\n")
+				},
+				want: ".git",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				target := t.TempDir()
+				tc.setup(t, target)
+				before := dirSnapshot(t, filepath.Join(target, "docs", "adr"))
+				_, err := FreezeDecisionRecord(committedPersonaCorpus, in.RepoRoot, target)
+				if !errors.Is(err, errFreezeTarget) || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("err = %v, want errFreezeTarget naming %q", err, tc.want)
+				}
+				if after := dirSnapshot(t, filepath.Join(target, "docs", "adr")); !reflect.DeepEqual(after, before) {
+					t.Errorf("refused target changed: before %v, after %v", sortedKeys(before), sortedKeys(after))
+				}
+			})
+		}
+	})
+}
+
+// TestFreezeDecisionRecord_SymlinkedCWDResolvesPhysically pins #5772: under a
+// symlinked working directory, a relative frozenRoot using ".." must be checked
+// and written against the physical working directory rather than lexical PWD.
+// Not parallel: mutates process cwd.
+func TestFreezeDecisionRecord_SymlinkedCWDResolvesPhysically(t *testing.T) {
+	in := copyPersonaRepo(t)
+	corpus, err := filepath.Abs(committedPersonaCorpus)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subDir := filepath.Join(in.RepoRoot, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	otherDir := t.TempDir()
+	cwdLink := filepath.Join(otherDir, "linked-sub")
+	if err := os.Symlink(subDir, cwdLink); err != nil {
+		t.Fatal(err)
+	}
+	liveADR := filepath.Join(in.RepoRoot, "docs", "adr")
+	before := dirSnapshot(t, liveADR)
+
+	chdirForTest(t, cwdLink)
+	// Force PWD to the symlink path so os.Getwd() returns cwdLink (mirroring a
+	// shell whose working directory is a symlinked path).
+	t.Setenv("PWD", cwdLink)
+
+	_, err = FreezeDecisionRecord(corpus, in.RepoRoot, "..")
+	if !errors.Is(err, errFreezeTarget) {
+		t.Fatalf("FreezeDecisionRecord under symlinked cwd err = %v, want errFreezeTarget", err)
+	}
+	if after := dirSnapshot(t, liveADR); !reflect.DeepEqual(after, before) {
+		t.Errorf("live docs/adr changed under symlinked cwd")
+	}
+}
+
+// TestSameOrAncestorBySameFile pins the os.SameFile helper independently of
+// filesystem case-sensitivity so both macOS and Linux exercise its true/false
+// branches.
+func TestSameOrAncestorBySameFile(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	child := filepath.Join(root, "docs", "adr")
+	if err := os.MkdirAll(child, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !sameOrAncestorBySameFile(child, root) {
+		t.Fatalf("expected %s to have ancestor %s via os.SameFile", child, root)
+	}
+	if !sameOrAncestorBySameFile(filepath.Join(child, "does-not-exist", "nested"), child) {
+		t.Fatalf("expected non-existent descendant of %s to match via ancestor", child)
+	}
+	if sameOrAncestorBySameFile(t.TempDir(), root) {
+		t.Fatalf("unrelated temp dirs must not match")
+	}
+	if sameOrAncestorBySameFile(child, filepath.Join(root, "missing")) {
+		t.Fatalf("missing target b must return false")
+	}
+}
+
+// TestCheckFreezeTargetContents_RefusesSymlinkedTargetAndTopicsAllowed pins
+// the remaining branches of checkFreezeTargetContents: a symlinked target
+// docs/adr is refused, and a directory holding index.json + topics.yaml + a
+// numbered ADR is allowed.
+func TestCheckFreezeTargetContents_RefusesSymlinkedTargetAndTopicsAllowed(t *testing.T) {
+	t.Parallel()
+	t.Run("symlinked target docs/adr refused", func(t *testing.T) {
+		target := t.TempDir()
+		other := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(target, "docs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(other, filepath.Join(target, "docs", "adr")); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkFreezeTargetContents(target); !errors.Is(err, errFreezeTarget) {
+			t.Fatalf("err = %v, want errFreezeTarget", err)
+		}
+	})
+	t.Run("topics.yaml and numbered ADRs allowed", func(t *testing.T) {
+		target := t.TempDir()
+		adrDir := filepath.Join(target, "docs", "adr")
+		if err := os.MkdirAll(adrDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeRecordFile(t, target, "docs/adr/index.json", "{}")
+		writeRecordFile(t, target, "docs/adr/topics.yaml", "topics: []\n")
+		writeRecordFile(t, target, "docs/adr/002-example.md", "# ADR-002\n")
+		if err := checkFreezeTargetContents(target); err != nil {
+			t.Fatalf("valid freeze target refused: %v", err)
+		}
+	})
+	t.Run("stat and read errors surface underlying cause", func(t *testing.T) {
+		plainFile := filepath.Join(t.TempDir(), "plain")
+		if err := os.WriteFile(plainFile, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkFreezeTargetContents(plainFile); !errors.Is(err, syscall.ENOTDIR) {
+			t.Fatalf("plainFile root err = %v, want ENOTDIR", err)
+		}
+		docsFile := t.TempDir()
+		writeRecordFile(t, docsFile, "docs", "not-a-dir")
+		if err := checkFreezeTargetContents(docsFile); !errors.Is(err, syscall.ENOTDIR) {
+			t.Fatalf("docs-as-file err = %v, want ENOTDIR", err)
+		}
+		skipUnlessModeBitsEnforced(t)
+		unreadable := t.TempDir()
+		adrDir := filepath.Join(unreadable, "docs", "adr")
+		if err := os.MkdirAll(adrDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(adrDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		restoreWritable(t, unreadable)
+		if err := checkFreezeTargetContents(unreadable); !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("unreadable docs/adr err = %v, want ErrPermission", err)
+		}
+	})
+}
+
+// TestFreezeDecisionRecord_PostSwapTripwireFailureAndSwapRollback pins the two
+// previously uncovered failure branches (#5772):
+//  1. FreezeDecisionRecord's post-swap tripwire returning an error surfaces
+//     both the written paths and the wrapped "not selection-equivalent" error.
+//  2. swapFrozenADR failing on the final os.Rename(tmp, target) rolls back the
+//     previous docs/adr byte-for-byte and leaves no .adr-freeze-* dirs behind.
+func TestFreezeDecisionRecord_PostSwapTripwireFailureAndSwapRollback(t *testing.T) {
+	t.Parallel()
+	t.Run("post-swap tripwire failure returns paths and wrapped error", func(t *testing.T) {
+		t.Parallel()
+		in := copyPersonaRepo(t)
+		frozen := t.TempDir()
+		injected := fmt.Errorf("%w: injected post-swap mismatch", ErrDecisionRecordTripwire)
+		paths, err := freezeDecisionRecordWith(committedPersonaCorpus, in.RepoRoot, frozen, func(_, _, _ string) error {
+			return injected
+		})
+		if !errors.Is(err, ErrDecisionRecordTripwire) || !strings.Contains(err.Error(), "the written tree is not selection-equivalent") {
+			t.Fatalf("err = %v, want wrapped ErrDecisionRecordTripwire naming not selection-equivalent", err)
+		}
+		if len(paths) == 0 || !slices.Contains(paths, personaArchitectIndexPath) {
+			t.Fatalf("paths = %v, want non-empty written paths including %s", paths, personaArchitectIndexPath)
+		}
+		if _, statErr := os.Stat(filepath.Join(frozen, filepath.FromSlash(personaArchitectIndexPath))); statErr != nil {
+			t.Fatalf("expected written tree on disk despite post-swap error: %v", statErr)
+		}
+	})
+
+	t.Run("swapFrozenADR rolls back previous tree when final rename fails", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		adrDir := filepath.Join(root, "docs", "adr")
+		if err := os.MkdirAll(adrDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeRecordFile(t, root, "docs/adr/index.json", `{"prior":true}`)
+		writeRecordFile(t, root, "docs/adr/002-prior.md", "prior-content\n")
+		before := dirSnapshot(t, adrDir)
+
+		renameCalls := 0
+		err := swapFrozenADRWith(root, map[string][]byte{
+			personaArchitectIndexPath: []byte(`{"new":true}`),
+		}, func(oldpath, newpath string) error {
+			renameCalls++
+			if renameCalls == 2 {
+				return errors.New("injected final rename failure")
+			}
+			return os.Rename(oldpath, newpath)
+		})
+		if err == nil || !strings.Contains(err.Error(), "swap in the new tree") || !strings.Contains(err.Error(), "injected final rename failure") {
+			t.Fatalf("err = %v, want swap-in error wrapping injected failure", err)
+		}
+		if after := dirSnapshot(t, adrDir); !reflect.DeepEqual(after, before) {
+			t.Fatalf("previous docs/adr was not restored byte-for-byte: got %v, want %v", after, before)
+		}
+		docsEntries, err := os.ReadDir(filepath.Join(root, "docs"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range docsEntries {
+			if strings.HasPrefix(e.Name(), ".adr-freeze-") {
+				t.Errorf("leftover temp dir %q after rollback", e.Name())
+			}
 		}
 	})
 }
