@@ -389,13 +389,8 @@ workflows:
   # pull request already covers. Rejecting it files nothing. The run
   # never creates another run and produces no code diff.
   #
-  # Modelled on docs/spec/examples/workflow-v2-upkeep-scan.yaml, minus
-  # that example's `file` implement stage: since #3924 the filing runs on
-  # the scan gate's decision, server-side, with no agent stage between
-  # the decision and the tracker write, so an apply stage would spawn an
-  # agent with nothing left to do (the same reasoning as
-  # backlog_grooming above). The one-stage shape matches the newer
-  # user-report scan example.
+  # Like docs/spec/examples/workflow-v2-upkeep-scan.yaml, this workflow has
+  # one stage. The server files approved findings on the scan gate's decision.
   #
   # The advisory source has no switch: the scan prompt always asks for it.
   # It needs network egress to the advisory databases; without egress the

@@ -7563,34 +7563,18 @@ func parseShippedUpkeepScanExample(t *testing.T) spec.Workflow {
 	return wf
 }
 
-// TestShippedUpkeepScanExample_ProposeStageShape reads the shipped bytes from
-// disk and asserts exactly one stage produces the upkeep_report, that it is a
-// plan-typed stage declaring upkeep_report_v1, and that no stage produces a
-// pull_request (the workflow is a no-diff one).
+// Filing happens on gate approval, so the shipped workflow needs only the scan.
 func TestShippedUpkeepScanExample_ProposeStageShape(t *testing.T) {
 	wf := parseShippedUpkeepScanExample(t)
-	var scans []spec.Stage
-	for _, st := range wf.Stages {
-		if spec.StageProducesUpkeepReport(st) {
-			scans = append(scans, st)
-		}
-		for _, p := range st.Produces {
-			if p.Artifact == spec.ArtifactPullRequest {
-				t.Errorf("stage %q declares the pull_request artifact; the upkeep scan must stay a NON-code-change workflow", st.ID)
-			}
-		}
+	if len(wf.Stages) != 1 {
+		t.Fatalf("got %d stages, want only the scan stage", len(wf.Stages))
 	}
-	if len(scans) != 1 {
-		t.Fatalf("%d stages produce upkeep_report, want exactly 1", len(scans))
+	scan := wf.Stages[0]
+	if scan.ID != "scan" || scan.Type != spec.StageTypePlan {
+		t.Errorf("stage = %q (%s), want scan (plan)", scan.ID, scan.Type)
 	}
-	scan := scans[0]
-	if scan.Type != spec.StageTypePlan {
-		t.Errorf("upkeep_report is produced by a %q stage, want a plan (PROPOSE) stage", scan.Type)
-	}
-	for _, p := range scan.Produces {
-		if p.Artifact == spec.ArtifactUpkeepReport && p.Schema != spec.UpkeepReportSchemaVersion {
-			t.Errorf("upkeep_report schema = %q, want %q", p.Schema, spec.UpkeepReportSchemaVersion)
-		}
+	if len(scan.Produces) != 1 || scan.Produces[0].Artifact != spec.ArtifactUpkeepReport || scan.Produces[0].Schema != spec.UpkeepReportSchemaVersion {
+		t.Errorf("scan produces = %+v, want only upkeep_report with schema %s", scan.Produces, spec.UpkeepReportSchemaVersion)
 	}
 }
 
