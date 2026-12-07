@@ -49,136 +49,127 @@ func shippedIndex(t *testing.T) (*Index, []byte) {
 	return idx, raw
 }
 
-// shippedLinks is the E78.13 / #4471 encoding docs/adr/README.md § "Amendment
-// relation" records. A record not listed here is not pinned.
-var shippedLinks = map[string]struct{ supersedes, supersededBy, amends, amendedBy []string }{
-	"ADR-040": {nil, nil, nil, []string{"ADR-066", "ADR-097", "ADR-101", "ADR-132"}},
-	"ADR-082": {nil, nil, nil, []string{"ADR-125"}},
-	"ADR-087": {nil, []string{"ADR-094"}, nil, []string{"ADR-100"}},
-	"ADR-089": {nil, nil, nil, []string{"ADR-097", "ADR-101", "ADR-148", "ADR-155"}},
-	"ADR-091": {nil, nil, nil, []string{"ADR-095", "ADR-140"}},
-	"ADR-094": {[]string{"ADR-087"}, nil, nil, []string{"ADR-100", "ADR-115", "ADR-151", "ADR-154"}},
-	"ADR-095": {nil, nil, []string{"ADR-091"}, nil},
-	"ADR-097": {nil, nil, []string{"ADR-040", "ADR-089"}, []string{"ADR-101", "ADR-148", "ADR-151", "ADR-155"}},
-	"ADR-098": {[]string{"ADR-096"}, nil, nil, []string{"ADR-124"}},
-	"ADR-100": {nil, nil, []string{"ADR-087", "ADR-094"}, nil},
-	"ADR-101": {nil, nil, []string{"ADR-040", "ADR-085", "ADR-089", "ADR-097"}, []string{"ADR-121", "ADR-122", "ADR-148", "ADR-149"}},
-	// Amendments recorded under the upkeep rule since #4471.
-	"ADR-022": {nil, nil, nil, []string{"ADR-045", "ADR-104"}},
-	"ADR-024": {nil, nil, nil, []string{"ADR-104"}},
-	"ADR-025": {nil, nil, nil, []string{"ADR-107"}},
-	"ADR-050": {nil, nil, nil, []string{"ADR-103", "ADR-162"}},
-	"ADR-057": {[]string{"ADR-061"}, nil, nil, []string{"ADR-105", "ADR-147"}},
-	"ADR-061": {[]string{"ADR-058"}, []string{"ADR-057"}, nil, []string{"ADR-105"}},
-	"ADR-085": {nil, nil, nil, []string{"ADR-101", "ADR-122"}},
-	"ADR-093": {[]string{"ADR-090", "ADR-092"}, nil, nil, []string{"ADR-109", "ADR-112", "ADR-115", "ADR-150", "ADR-151", "ADR-152", "ADR-157"}},
-	"ADR-103": {nil, nil, []string{"ADR-050"}, []string{"ADR-126"}},
-	"ADR-104": {nil, nil, []string{"ADR-022", "ADR-024"}, []string{"ADR-151"}},
-	"ADR-105": {nil, nil, []string{"ADR-057", "ADR-061"}, nil},
-	"ADR-107": {nil, nil, []string{"ADR-025"}, nil},
-	"ADR-109": {nil, nil, []string{"ADR-093"}, []string{"ADR-150", "ADR-152"}},
-	"ADR-041": {nil, nil, []string{"ADR-032"}, []string{"ADR-116"}},
-	"ADR-055": {nil, nil, nil, []string{"ADR-113", "ADR-132"}},
-	"ADR-063": {nil, nil, nil, []string{"ADR-115", "ADR-149", "ADR-161"}},
-	"ADR-068": {nil, nil, nil, []string{"ADR-118"}},
-	"ADR-084": {nil, nil, nil, []string{"ADR-118", "ADR-120", "ADR-139", "ADR-143", "ADR-147"}},
-	"ADR-092": {[]string{"ADR-090"}, []string{"ADR-093"}, nil, []string{"ADR-115", "ADR-150", "ADR-157"}},
-	"ADR-112": {nil, nil, []string{"ADR-093"}, []string{"ADR-115", "ADR-121", "ADR-150", "ADR-157"}},
-	"ADR-113": {nil, nil, []string{"ADR-055"}, []string{"ADR-120", "ADR-123", "ADR-139", "ADR-148"}},
-	"ADR-115": {nil, nil, []string{"ADR-063", "ADR-092", "ADR-093", "ADR-094", "ADR-112"}, []string{"ADR-116", "ADR-149", "ADR-150"}},
-	"ADR-116": {nil, nil, []string{"ADR-041", "ADR-115"}, nil},
-	"ADR-117": {nil, nil, nil, []string{"ADR-118", "ADR-126"}},
-	"ADR-118": {nil, nil, []string{"ADR-068", "ADR-084", "ADR-117"}, []string{"ADR-121", "ADR-122", "ADR-129"}},
-	"ADR-121": {nil, nil, []string{"ADR-101", "ADR-112", "ADR-118"}, []string{"ADR-148"}},
-	"ADR-122": {nil, nil, []string{"ADR-085", "ADR-101", "ADR-118"}, []string{"ADR-149"}},
-	"ADR-123": {nil, nil, []string{"ADR-020", "ADR-113"}, []string{"ADR-132", "ADR-148"}},
-	"ADR-124": {nil, nil, []string{"ADR-098"}, nil},
-	"ADR-125": {nil, nil, []string{"ADR-082"}, []string{"ADR-128"}},
-	"ADR-126": {nil, nil, []string{"ADR-103", "ADR-117"}, []string{"ADR-148"}},
-	"ADR-042": {nil, nil, nil, []string{"ADR-119"}},
-	"ADR-119": {nil, nil, []string{"ADR-042"}, []string{"ADR-149"}},
-	"ADR-120": {nil, nil, []string{"ADR-084", "ADR-113"}, nil},
-	// ADR-127 to ADR-139, ratified 2026-11-03/04 (relations from their record-metadata lines, ADR-113 D3).
-	"ADR-128": {nil, nil, []string{"ADR-125"}, nil},
-	"ADR-129": {nil, nil, []string{"ADR-118"}, nil},
-	"ADR-130": {nil, nil, []string{"ADR-080"}, nil},
-	"ADR-131": {nil, nil, []string{"ADR-073"}, nil},
-	"ADR-132": {nil, nil, []string{"ADR-038", "ADR-040", "ADR-049", "ADR-051", "ADR-053", "ADR-055", "ADR-079", "ADR-123"}, []string{"ADR-148"}},
-	"ADR-133": {nil, nil, []string{"ADR-053"}, nil},
-	"ADR-135": {nil, nil, []string{"ADR-065"}, nil},
-	"ADR-136": {nil, nil, []string{"ADR-079"}, nil},
-	"ADR-137": {nil, nil, []string{"ADR-073"}, nil},
-	"ADR-138": {[]string{"ADR-001"}, nil, []string{"ADR-003", "ADR-009", "ADR-016", "ADR-073"}, nil},
-	"ADR-139": {nil, nil, []string{"ADR-084", "ADR-113"}, nil},
-	"ADR-001": {nil, []string{"ADR-138"}, nil, nil},
-	// ADR-140, ratified 2026-11-05 (relations from its record-metadata line, ADR-113 D3).
-	"ADR-140": {nil, nil, []string{"ADR-091"}, nil},
-	// ADR-141, ratified 2026-11-04 (relations from its record-metadata line, ADR-113 D3).
-	"ADR-141": {nil, nil, []string{"ADR-035"}, nil},
-	"ADR-035": {nil, nil, nil, []string{"ADR-141"}},
-	// ADR-142, ratified 2026-11-06 (relations from its record-metadata line, ADR-113 D3).
-	"ADR-142": {nil, nil, []string{"ADR-090"}, []string{"ADR-150"}},
-	// ADR-143, ratified 2026-11-12 (relations from its record-metadata line, ADR-113 D3).
-	"ADR-143": {nil, nil, []string{"ADR-084"}, []string{"ADR-148", "ADR-151"}},
-	// ADR-145, ratified 2026-11-13 (relations from its record-metadata line, ADR-113 D3).
-	"ADR-145": {nil, nil, []string{"ADR-144"}, nil},
-	"ADR-144": {nil, nil, nil, []string{"ADR-145"}},
-	"ADR-090": {[]string{"ADR-043"}, []string{"ADR-092", "ADR-093", "ADR-096"}, nil, []string{"ADR-142", "ADR-150", "ADR-152", "ADR-157"}},
-	// The Captain's 2026-11-14 #5271 rulings: the D13 clarification lines and ADR-123 A1 (docs/adr/README.md
-	// "Amendment relation").
-	"ADR-009": {nil, nil, nil, []string{"ADR-073", "ADR-138"}},
-	"ADR-020": {nil, nil, nil, []string{"ADR-123"}},
-	"ADR-034": {nil, nil, nil, []string{"ADR-073"}},
-	"ADR-045": {nil, nil, []string{"ADR-022"}, nil},
-	"ADR-066": {nil, nil, []string{"ADR-040"}, []string{"ADR-147"}},
-	"ADR-072": {nil, nil, nil, []string{"ADR-074", "ADR-147"}},
-	"ADR-073": {nil, nil, []string{"ADR-009", "ADR-034"}, []string{"ADR-131", "ADR-137", "ADR-138"}},
-	"ADR-074": {nil, nil, []string{"ADR-072"}, []string{"ADR-147"}},
-	// ADR-147, ratified 2026-11-14 (relations from its record-metadata line, ADR-113 D3).
-	"ADR-147": {nil, nil, []string{"ADR-027", "ADR-057", "ADR-062", "ADR-066", "ADR-072", "ADR-074", "ADR-078", "ADR-084"}, nil},
-	// ADR-148 and ADR-149, ratified 2026-11-14 (relations from their record-metadata lines, ADR-113 D3).
-	"ADR-148": {nil, nil, []string{"ADR-019", "ADR-083", "ADR-089", "ADR-097", "ADR-101", "ADR-113", "ADR-121", "ADR-123", "ADR-126", "ADR-132", "ADR-143"}, []string{"ADR-151"}},
-	"ADR-149": {nil, nil, []string{"ADR-028", "ADR-029", "ADR-063", "ADR-101", "ADR-115", "ADR-119", "ADR-122"}, nil},
-	// ADR-150, ratified 2026-11-28 (relations from its record-metadata line, ADR-113 D3).
-	"ADR-150": {nil, nil, []string{"ADR-090", "ADR-092", "ADR-093", "ADR-109", "ADR-112", "ADR-115", "ADR-142"}, []string{"ADR-156"}},
-	// ADR-151, ADR-152 and ADR-153, ratified 2026-11-29 (relations from their record-metadata lines, ADR-113 D3).
-	"ADR-151": {nil, nil, []string{"ADR-080", "ADR-081", "ADR-093", "ADR-094", "ADR-097", "ADR-104", "ADR-143", "ADR-148"}, nil},
-	"ADR-152": {nil, nil, []string{"ADR-017", "ADR-090", "ADR-093", "ADR-109"}, []string{"ADR-156"}},
-	"ADR-153": {nil, nil, []string{"ADR-080", "ADR-099"}, []string{"ADR-155"}},
-	// ADR-154, ratified 2026-11-29 (relations from its record-metadata line, ADR-113 D3).
-	"ADR-154": {nil, nil, []string{"ADR-094"}, []string{"ADR-161"}},
-	// ADR-155, ratified 2026-11-29 (relations from its record-metadata line, ADR-113 D3).
-	"ADR-155": {nil, nil, []string{"ADR-080", "ADR-081", "ADR-089", "ADR-097", "ADR-099", "ADR-153"}, nil},
-	// ADR-156, ratified 2026-11-29 (relations from its record-metadata line, ADR-113 D3).
-	"ADR-156": {nil, nil, []string{"ADR-150", "ADR-152"}, nil},
-	// ADR-157, ratified 2026-11-30 (relations from its record-metadata line, ADR-113 D3).
-	"ADR-157": {nil, nil, []string{"ADR-090", "ADR-092", "ADR-093", "ADR-112"}, nil},
-	// ADR-161, ratified 2026-12-03 (relations from its record-metadata line, ADR-113 D3).
-	"ADR-161": {nil, nil, []string{"ADR-063", "ADR-154"}, nil},
-	// ADR-162, ratified 2026-12-05 (relations from its record-metadata line, ADR-113 D3).
-	"ADR-162": {nil, nil, []string{"ADR-050"}, nil},
-	// The Captain's 2026-10-23 status rulings (ADR-041 amends ADR-032).
-	"ADR-032": {nil, nil, nil, []string{"ADR-041"}},
+// frontMatterLinks holds the four relation lists declared in a shipped ADR
+// markdown file's restricted YAML front matter (docs/adr/README.md).
+type frontMatterLinks struct {
+	supersedes   []string
+	supersededBy []string
+	amends       []string
+	amendedBy    []string
 }
 
-// TestShippedIndex_EncodesAmendments pins the exact four link lists of every
-// re-encoded record, as the strict parser reads them from the committed index.
-func TestShippedIndex_EncodesAmendments(t *testing.T) {
-	idx, _ := shippedIndex(t)
-	byID := map[string]Record{}
-	for _, r := range idx.Records {
-		byID[r.ID] = r
+// parseFrontMatterLinks extracts id and the four link lists from a shipped ADR
+// markdown file using the restricted front-matter grammar of docs/adr/README.md.
+func parseFrontMatterLinks(raw []byte) (string, frontMatterLinks, error) {
+	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	if len(lines) == 0 || lines[0] != "---" {
+		return "", frontMatterLinks{}, fmt.Errorf("missing opening front-matter delimiter")
 	}
+	closeIdx := -1
+	for i := 1; i < len(lines); i++ {
+		if lines[i] == "---" {
+			closeIdx = i
+			break
+		}
+	}
+	if closeIdx == -1 {
+		return "", frontMatterLinks{}, fmt.Errorf("missing closing front-matter delimiter")
+	}
+	var id string
+	var links frontMatterLinks
+	parseList := func(key, val string) ([]string, error) {
+		var out []string
+		if err := json.Unmarshal([]byte(val), &out); err != nil {
+			return nil, fmt.Errorf("key %q: %w", key, err)
+		}
+		return out, nil
+	}
+	for _, line := range lines[1:closeIdx] {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		key, val, ok := strings.Cut(line, ": ")
+		if !ok {
+			continue
+		}
+		val = strings.TrimSpace(val)
+		var err error
+		switch key {
+		case "id":
+			if strings.HasPrefix(val, `"`) {
+				if err := json.Unmarshal([]byte(val), &id); err != nil {
+					return "", frontMatterLinks{}, fmt.Errorf("key \"id\": %w", err)
+				}
+			} else {
+				id = val
+			}
+		case "supersedes":
+			links.supersedes, err = parseList(key, val)
+		case "superseded_by":
+			links.supersededBy, err = parseList(key, val)
+		case "amends":
+			links.amends, err = parseList(key, val)
+		case "amended_by":
+			links.amendedBy, err = parseList(key, val)
+		}
+		if err != nil {
+			return "", frontMatterLinks{}, err
+		}
+	}
+	if id == "" {
+		return "", frontMatterLinks{}, fmt.Errorf("front matter missing id")
+	}
+	return id, links, nil
+}
+
+// loadShippedFrontMatterLinks reads every shipped ADR markdown file under
+// <root>/docs/adr (excluding README.md) and returns its front-matter links
+// keyed by ADR id.
+func loadShippedFrontMatterLinks(t *testing.T, repoRoot string) map[string]frontMatterLinks {
+	t.Helper()
+	adrDir := filepath.Join(repoRoot, "docs", "adr")
+	entries, err := os.ReadDir(adrDir)
+	if err != nil {
+		t.Fatalf("read %s: %v", adrDir, err)
+	}
+	out := make(map[string]frontMatterLinks, len(entries))
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".md") || name == "README.md" {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(adrDir, name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		id, links, err := parseFrontMatterLinks(raw)
+		if err != nil {
+			t.Fatalf("parse front matter of %s: %v", name, err)
+		}
+		out[id] = links
+	}
+	return out
+}
+
+// diffIndexAgainstFrontMatter compares the strict-parsed index against the
+// front-matter relation map derived from docs/adr/*.md, returning every drift
+// or reciprocity violation.
+func diffIndexAgainstFrontMatter(idx *Index, fromMD map[string]frontMatterLinks) []string {
 	norm := func(s []string) []string {
 		if len(s) == 0 {
 			return nil
 		}
 		return s
 	}
-	for id, want := range shippedLinks {
+	byID := make(map[string]Record, len(idx.Records))
+	for _, r := range idx.Records {
+		byID[r.ID] = r
+	}
+	var errs []string
+	for id, want := range fromMD {
 		r, ok := byID[id]
 		if !ok {
-			t.Errorf("%s is absent from the shipped index", id)
+			errs = append(errs, fmt.Sprintf("%s is present in docs/adr/*.md but absent from docs/adr/index.json", id))
 			continue
 		}
 		for _, f := range []struct {
@@ -191,9 +182,90 @@ func TestShippedIndex_EncodesAmendments(t *testing.T) {
 			{"amended_by", r.AmendedBy, want.amendedBy},
 		} {
 			if !slices.Equal(norm(f.got), norm(f.want)) {
-				t.Errorf("%s %s = %v, want %v (docs/adr/README.md § \"Amendment relation\")", id, f.field, f.got, f.want)
+				errs = append(errs, fmt.Sprintf("%s %s = %v in index.json, want %v from front matter", id, f.field, f.got, f.want))
 			}
 		}
+	}
+	for id := range byID {
+		if _, ok := fromMD[id]; !ok {
+			errs = append(errs, fmt.Sprintf("%s is present in docs/adr/index.json but has no shipped markdown record", id))
+		}
+	}
+	for _, r := range idx.Records {
+		for _, target := range r.Amends {
+			other, ok := byID[target]
+			if !ok || !slices.Contains(other.AmendedBy, r.ID) {
+				errs = append(errs, fmt.Sprintf("%s amends %s, but %s.amended_by does not list %s", r.ID, target, target, r.ID))
+			}
+		}
+		for _, target := range r.AmendedBy {
+			other, ok := byID[target]
+			if !ok || !slices.Contains(other.Amends, r.ID) {
+				errs = append(errs, fmt.Sprintf("%s amended_by %s, but %s.amends does not list %s", r.ID, target, target, r.ID))
+			}
+		}
+		for _, target := range r.Supersedes {
+			other, ok := byID[target]
+			if !ok || !slices.Contains(other.SupersededBy, r.ID) {
+				errs = append(errs, fmt.Sprintf("%s supersedes %s, but %s.superseded_by does not list %s", r.ID, target, target, r.ID))
+			}
+		}
+		for _, target := range r.SupersededBy {
+			other, ok := byID[target]
+			if !ok || !slices.Contains(other.Supersedes, r.ID) {
+				errs = append(errs, fmt.Sprintf("%s superseded_by %s, but %s.supersedes does not list %s", r.ID, target, target, r.ID))
+			}
+		}
+	}
+	return errs
+}
+
+// TestShippedIndex_EncodesAmendments derives the expected relation graph
+// directly from every shipped docs/adr/*.md record's front matter (#5836) and
+// asserts that docs/adr/index.json — as Go's strict parser reads it — matches
+// every record's supersedes, superseded_by, amends and amended_by lists with
+// full reciprocity.
+func TestShippedIndex_EncodesAmendments(t *testing.T) {
+	idx, _ := shippedIndex(t)
+	fromMD := loadShippedFrontMatterLinks(t, shippedRepoRoot)
+	if len(fromMD) == 0 {
+		t.Fatalf("no shipped ADR markdown files found under %s/docs/adr", shippedRepoRoot)
+	}
+	for _, msg := range diffIndexAgainstFrontMatter(idx, fromMD) {
+		t.Error(msg)
+	}
+	// Non-vacuity: confirm the derived graph actually exercised both relation families.
+	var amendsEdges, supersedesEdges int
+	for _, l := range fromMD {
+		amendsEdges += len(l.amends)
+		supersedesEdges += len(l.supersedes)
+	}
+	if amendsEdges == 0 || supersedesEdges == 0 {
+		t.Fatalf("derived front-matter graph is vacuous: amends=%d, supersedes=%d", amendsEdges, supersedesEdges)
+	}
+}
+
+// TestShippedIndex_FrontMatterDriftDetected is the #5836 counterfactual: a
+// records edit that updates amended_by in front matter without regenerating
+// index.json (or breaks reciprocity) fails diffIndexAgainstFrontMatter naming
+// the ADR and field.
+func TestShippedIndex_FrontMatterDriftDetected(t *testing.T) {
+	idx, _ := shippedIndex(t)
+	fromMD := loadShippedFrontMatterLinks(t, shippedRepoRoot)
+
+	// Mutate ADR-090's front-matter amended_by without updating index.json.
+	drifted := make(map[string]frontMatterLinks, len(fromMD))
+	for k, v := range fromMD {
+		drifted[k] = v
+	}
+	l := drifted["ADR-090"]
+	l.amendedBy = append(slices.Clone(l.amendedBy), "ADR-999")
+	drifted["ADR-090"] = l
+
+	errs := diffIndexAgainstFrontMatter(idx, drifted)
+	joined := strings.Join(errs, "\n")
+	if !strings.Contains(joined, "ADR-090 amended_by") || !strings.Contains(joined, "ADR-999") {
+		t.Fatalf("expected drift error naming ADR-090 amended_by and ADR-999, got: %v", errs)
 	}
 }
 
