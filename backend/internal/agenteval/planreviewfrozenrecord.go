@@ -29,6 +29,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -79,6 +80,9 @@ var (
 	// errFreezeSource: a freeze source is not a regular file inside the live
 	// docs/adr.
 	errFreezeSource = errors.New("agenteval: freeze decision record: a source is outside the live decision record")
+	// errFrozenRootAlias: the frozen decision-record root aliases the live
+	// tree or contains a symlink under docs/adr.
+	errFrozenRootAlias = errors.New("agenteval: frozen decision record: the frozen tree aliases the live decision record or contains a symlink")
 )
 
 // selectionSection is one of a Selection's three record sections, by name.
@@ -217,6 +221,9 @@ func CheckDecisionRecordTripwire(corpusDir, liveRoot, frozenRoot string) error {
 	cases, err := LoadPersonaCatchCorpus(corpusDir, liveRoot, ArmArchitect)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errDecisionRecordCorpus, err)
+	}
+	if err := checkFrozenRootNotLiveAlias(liveRoot, frozenRoot); err != nil {
+		return err
 	}
 	frozenIndex := filepath.Join(frozenRoot, filepath.FromSlash(personaArchitectIndexPath))
 	if _, err := os.Stat(frozenIndex); err != nil {
@@ -445,6 +452,48 @@ func freezeTargetGuard(liveRoot, frozenRoot string) (string, string, error) {
 			errFreezeTarget, frozenRoot, targetR, liveR, liveADRR)
 	}
 	return liveR, liveADRR, nil
+}
+
+// checkFrozenRootNotLiveAlias refuses a frozen decision-record root that is
+// empty, aliases the live tree (via direct path or symlinks onto liveRoot,
+// docs, or docs/adr), or carries any symlink at docs, docs/adr, or anywhere
+// inside docs/adr (such as a symlinked index.json or individual record file).
+// personaFSFetcher follows symlinks, so any symlink inside the frozen tree
+// could silently read live records while leaving the tripwire green and the
+// architect arm fingerprint unchanged (#5771).
+func checkFrozenRootNotLiveAlias(liveRoot, frozenRoot string) error {
+	if frozenRoot == "" {
+		return fmt.Errorf("%w: the frozen root is empty", errFrozenRootAlias)
+	}
+	if _, _, err := freezeTargetGuard(liveRoot, frozenRoot); err != nil {
+		if errors.Is(err, errFreezeTarget) {
+			return fmt.Errorf("%w: %w", errFrozenRootAlias, err)
+		}
+		return err
+	}
+	for _, rel := range []string{"docs", frozenRecordADRDir} {
+		p := filepath.Join(frozenRoot, filepath.FromSlash(rel))
+		info, err := os.Lstat(p)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("%w: stat %s: %w", errFrozenRootAlias, p, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: %s is a symlink (frozen decision-record trees must hold real directories and regular files)", errFrozenRootAlias, p)
+		}
+	}
+	frozenADR := filepath.Join(frozenRoot, filepath.FromSlash(frozenRecordADRDir))
+	return filepath.WalkDir(frozenADR, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return fmt.Errorf("%w: walk %s: %w", errFrozenRootAlias, p, err)
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: %s is a symlink (frozen decision-record files must be regular files, not symlinks)", errFrozenRootAlias, p)
+		}
+		return nil
+	})
 }
 
 // recordingFetcher wraps a fetcher and records every path requested of it.
