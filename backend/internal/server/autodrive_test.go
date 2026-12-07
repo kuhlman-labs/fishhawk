@@ -81,6 +81,7 @@ workflows:
         type: implement
         executor:
           agent: claude-code
+          timeout: 60m
         reviewers:
           agent: 2
         produces:
@@ -1567,6 +1568,7 @@ workflows:
         type: implement
         executor:
           agent: claude-code
+          timeout: 60m
         reviewers:
           agents:
             - provider: anthropic
@@ -4037,7 +4039,7 @@ func TestAutoDriveRunGate_ArchitecturalDecision_NonStandardSchemaVersionNotHeld(
 	if err != nil {
 		t.Fatalf("AutoDriveRunGate: %v", err)
 	}
-	if !out.DecisionRequired || out.DecisionState != autoDriveDecisionStateExclusivityUnverifiable || out.Acted {
+	if !out.DecisionRequired || out.DecisionState != operatorrole.DecisionStateExclusivityUnverifiable || out.Acted {
 		t.Fatalf("outcome = %+v, want decision_required exclusivity_unverifiable (no standard_v1 plan, fail-closed)", out)
 	}
 	if n := countAudit(au, "approval_submitted"); n != 0 {
@@ -4221,7 +4223,7 @@ func TestPlanExclusivityAutoDriveHold_WarnLogNamesRunStageState(t *testing.T) {
 
 	seedStandardPlanArtifact(t, arts, planStage.ID, exclusivityBothPlanJSON(t))
 	out, held := s.planExclusivityAutoDriveHold(context.Background(), planStage)
-	if !held || out.DecisionState != autoDriveDecisionStateExclusivityRefused {
+	if !held || out.DecisionState != operatorrole.DecisionStateExclusivityRefused {
 		t.Fatalf("hold = (%+v, %v), want held exclusivity_refused", out, held)
 	}
 	logged := buf.String()

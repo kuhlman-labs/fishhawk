@@ -3392,18 +3392,39 @@ func resolveSpecStageForRun(runRow *run.Run, stageType run.StageType) (spec.Work
 // shape first, so the decomposition credit below is granted only to a
 // decomposition that will fan out. A split plan over budget is therefore
 // cleared only by --override-budget.
-func (s *Server) checkPlanBudget(w http.ResponseWriter, r *http.Request, stage *run.Stage, comment string) bool {
-	if s.cfg.ArtifactRepo == nil {
-		return true
+// planGateVerdict is the channel-independent result of a plan-approval gate
+// (scope cap or budget, #5684). The HTTP approve route, the auto-drive
+// may_approve arm, and the legacy issue-comment approval channel all call the
+// same evaluate* classifier so thresholds, override rules, and refusal codes
+// cannot drift across channels.
+type planGateVerdict struct {
+	refused bool
+	code    string
+	message string
+	details map[string]any
+}
+
+// evaluatePlanBudget runs the plan-stage runtime-budget gate (#986, #2862,
+// #5684) for any plan-approval channel. Non-plan stages always pass. When
+// recordAudit is true (HTTP and issue-comment channels), it records the
+// calibration-crossing and violation/override-acknowledged audit rows; the
+// polling auto-drive channel passes recordAudit=false so repeated passes do
+// not append duplicate rows.
+func (s *Server) evaluatePlanBudget(ctx context.Context, stage *run.Stage, comment string, recordAudit bool) planGateVerdict {
+	if stage == nil || stage.Type != run.StageTypePlan {
+		return planGateVerdict{}
+	}
+	if s.cfg.ArtifactRepo == nil || s.cfg.RunRepo == nil {
+		return planGateVerdict{}
 	}
 
-	runRow, err := s.cfg.RunRepo.GetRun(r.Context(), stage.RunID)
+	runRow, err := s.cfg.RunRepo.GetRun(ctx, stage.RunID)
 	if err != nil {
-		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn, "budget check: get run failed",
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "budget check: get run failed",
 			slog.String("stage_id", stage.ID.String()),
 			slog.String("error", err.Error()),
 		)
-		return true
+		return planGateVerdict{}
 	}
 
 	// Resolve the IMPLEMENT stage's spec budget explicitly — the gate
@@ -3412,21 +3433,21 @@ func (s *Server) checkPlanBudget(w http.ResponseWriter, r *http.Request, stage *
 	// to resolve.
 	wf, specStage, timeoutSource, err := resolveSpecStageForRun(runRow, run.StageTypeImplement)
 	if err != nil {
-		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn, "budget check: resolve spec stage failed",
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "budget check: resolve spec stage failed",
 			slog.String("stage_id", stage.ID.String()),
 			slog.String("error", err.Error()),
 		)
-		return true
+		return planGateVerdict{}
 	}
 
 	specBudget := spec.ResolveStageTimeout(wf, specStage, spec.DefaultStageTimeout)
-	budget, budgetSource := s.resolvePlanGateBudget(r.Context(), runRow.WorkflowID, specBudget)
+	budget, budgetSource := s.resolvePlanGateBudget(ctx, runRow.WorkflowID, specBudget)
 	budgetMinutes := int(budget.Minutes())
 	specBudgetMinutes := int(specBudget.Minutes())
 
-	approvedPlan, err := s.loadApprovedPlanForRun(r.Context(), stage.RunID)
+	approvedPlan, err := s.loadApprovedPlanForRun(ctx, stage.RunID)
 	if err != nil || approvedPlan == nil {
-		return true
+		return planGateVerdict{}
 	}
 
 	// #2862: the gate reads max(predicted, raw), NOT predicted alone. The
@@ -3455,8 +3476,8 @@ func (s *Server) checkPlanBudget(w http.ResponseWriter, r *http.Request, stage *
 	// can never cross: there is no second number to straddle with.
 	crossed := rawMinutes > 0 &&
 		((rawMinutes > budgetMinutes) != (predictedMinutes > budgetMinutes))
-	if crossed && s.cfg.AuditRepo != nil {
-		s.appendBudgetCalibrationCrossing(r.Context(), runRow, stage,
+	if recordAudit && crossed && s.cfg.AuditRepo != nil {
+		s.appendBudgetCalibrationCrossing(ctx, runRow, stage,
 			budgetCrossingFacts{
 				RawMinutes:        rawMinutes,
 				PredictedMinutes:  predictedMinutes,
@@ -3469,14 +3490,14 @@ func (s *Server) checkPlanBudget(w http.ResponseWriter, r *http.Request, stage *
 	}
 
 	if gateMinutes <= budgetMinutes {
-		return true
+		return planGateVerdict{}
 	}
 
 	// Over budget: decomposition satisfies the gate without override. Such a
 	// decomposition never rides alongside a split_proposal: the exclusivity
 	// gate refused that shape before this one (#5392), so it will fan out.
 	if approvedPlan.Decomposition != nil {
-		return true
+		return planGateVerdict{}
 	}
 
 	// budget_minutes is the resolved (p95-aware) value the gate enforces;
@@ -3489,7 +3510,7 @@ func (s *Server) checkPlanBudget(w http.ResponseWriter, r *http.Request, stage *
 	// max(predicted, raw), and a zero raw_predicted_minutes means the plan
 	// reported no pre-calibration estimate (the legacy shape, gated on
 	// predicted alone).
-	auditPayload, _ := json.Marshal(map[string]any{
+	details := map[string]any{
 		"stage_id":               stage.ID.String(),
 		"predicted_minutes":      approvedPlan.PredictedRuntimeMinutes,
 		"raw_predicted_minutes":  rawMinutes,
@@ -3498,12 +3519,13 @@ func (s *Server) checkPlanBudget(w http.ResponseWriter, r *http.Request, stage *
 		"budget_source":          budgetSource,
 		"spec_budget_minutes":    specBudgetMinutes,
 		"timeout_source":         timeoutSource,
-	})
+	}
+	auditPayload, _ := json.Marshal(details)
 	systemKind := audit.ActorKind("system")
 
 	if strings.Contains(comment, "--override-budget") {
-		if s.cfg.AuditRepo != nil {
-			if _, err := s.cfg.AuditRepo.AppendChained(r.Context(), audit.ChainAppendParams{
+		if recordAudit && s.cfg.AuditRepo != nil {
+			if _, err := s.cfg.AuditRepo.AppendChained(ctx, audit.ChainAppendParams{
 				RunID:     stage.RunID,
 				StageID:   &stage.ID,
 				Timestamp: time.Now().UTC(),
@@ -3515,11 +3537,11 @@ func (s *Server) checkPlanBudget(w http.ResponseWriter, r *http.Request, stage *
 					"run_id", stage.RunID, "stage_id", stage.ID, "error", err.Error())
 			}
 		}
-		return true
+		return planGateVerdict{}
 	}
 
-	if s.cfg.AuditRepo != nil {
-		if _, err := s.cfg.AuditRepo.AppendChained(r.Context(), audit.ChainAppendParams{
+	if recordAudit && s.cfg.AuditRepo != nil {
+		if _, err := s.cfg.AuditRepo.AppendChained(ctx, audit.ChainAppendParams{
 			RunID:     stage.RunID,
 			StageID:   &stage.ID,
 			Timestamp: time.Now().UTC(),
@@ -3532,18 +3554,20 @@ func (s *Server) checkPlanBudget(w http.ResponseWriter, r *http.Request, stage *
 		}
 	}
 
-	s.writeError(w, r, http.StatusUnprocessableEntity, "plan_violates_budget",
-		"plan runtime estimate exceeds the resolved implement-stage budget; the gate reads max(predicted_runtime_minutes, raw_predicted_runtime_minutes) — add decomposition.sub_plans or include --override-budget in the comment. A plan carrying a split_proposal must use --override-budget and never add a decomposition: the two are mutually exclusive (#5392)",
-		map[string]any{
-			"stage_id":               stage.ID.String(),
-			"predicted_minutes":      approvedPlan.PredictedRuntimeMinutes,
-			"raw_predicted_minutes":  rawMinutes,
-			"gate_predicted_minutes": gateMinutes,
-			"budget_minutes":         budgetMinutes,
-			"budget_source":          budgetSource,
-			"spec_budget_minutes":    specBudgetMinutes,
-			"timeout_source":         timeoutSource,
-		})
+	return planGateVerdict{
+		refused: true,
+		code:    "plan_violates_budget",
+		message: "plan runtime estimate exceeds the resolved implement-stage budget; the gate reads max(predicted_runtime_minutes, raw_predicted_runtime_minutes) — add decomposition.sub_plans or include --override-budget in the comment. A plan carrying a split_proposal must use --override-budget and never add a decomposition: the two are mutually exclusive (#5392)",
+		details: details,
+	}
+}
+
+func (s *Server) checkPlanBudget(w http.ResponseWriter, r *http.Request, stage *run.Stage, comment string) bool {
+	v := s.evaluatePlanBudget(r.Context(), stage, comment, true)
+	if !v.refused {
+		return true
+	}
+	s.writeError(w, r, http.StatusUnprocessableEntity, v.code, v.message, v.details)
 	return false
 }
 
@@ -4963,16 +4987,23 @@ func (s *Server) checkRemoveScopeFiles(w http.ResponseWriter, r *http.Request, s
 // missing plan skips the check (effectiveScopePathSetWithOps WARN-logs), so a
 // degraded backend can never brick the approval gate. A cap of 0 means
 // no cap is configured — nothing to enforce.
-func (s *Server) checkPlanScopeCap(w http.ResponseWriter, r *http.Request, stage *run.Stage, comment string, addScopeFiles, removeScopeFiles []string) bool {
+// evaluatePlanScopeCap runs the plan-stage scope-cap gate (#983, #2415, #5684)
+// for any plan-approval channel. Non-plan stages always pass. When recordAudit
+// is true (HTTP and issue-comment channels), it records the violation or
+// override audit row; the polling auto-drive channel passes recordAudit=false.
+func (s *Server) evaluatePlanScopeCap(ctx context.Context, stage *run.Stage, comment string, addScopeFiles, removeScopeFiles []string, recordAudit bool) planGateVerdict {
+	if stage == nil || stage.Type != run.StageTypePlan {
+		return planGateVerdict{}
+	}
 	// Subtract the gate-time removals (#1726) so a cap overflow can be
 	// reconciled entirely at the gate (remove or remove+add-replace) without a
 	// re-plan. Use effectiveScopePathSetWithOps so the per-path declared
 	// operations are available for the minimum-physical-count estimate (#2415);
 	// the three early returns below stay byte-identical to the prior gate.
-	paths, ops, maxFiles, ok := s.effectiveScopePathSetWithOps(r.Context(), stage.RunID, addScopeFiles, removeScopeFiles)
+	paths, ops, maxFiles, ok := s.effectiveScopePathSetWithOps(ctx, stage.RunID, addScopeFiles, removeScopeFiles)
 	effectiveCount := len(paths)
 	if !ok || maxFiles <= 0 || effectiveCount <= maxFiles {
-		return true
+		return planGateVerdict{}
 	}
 
 	// The minimum PHYSICAL changed-file count the hard gate counts (#2415).
@@ -4997,9 +5028,9 @@ func (s *Server) checkPlanScopeCap(w http.ResponseWriter, r *http.Request, stage
 		// this run. Refuse instead of granting an exception the implement stage
 		// will not honor.
 		if minPhysical > maxFiles {
-			if s.cfg.AuditRepo != nil {
+			if recordAudit && s.cfg.AuditRepo != nil {
 				refusedPayload, _ := json.Marshal(basePayload)
-				if _, err := s.cfg.AuditRepo.AppendChained(r.Context(), audit.ChainAppendParams{
+				if _, err := s.cfg.AuditRepo.AppendChained(ctx, audit.ChainAppendParams{
 					RunID:     stage.RunID,
 					StageID:   &stage.ID,
 					Timestamp: time.Now().UTC(),
@@ -5011,22 +5042,24 @@ func (s *Server) checkPlanScopeCap(w http.ResponseWriter, r *http.Request, stage
 						"run_id", stage.RunID, "stage_id", stage.ID, "error", err.Error())
 				}
 			}
-			s.writeError(w, r, http.StatusUnprocessableEntity, "plan_scope_cap_override_unavailable",
-				"--override-scope-cap cannot authorize this landing. The effective declared scope is "+
-					strconv.Itoa(effectiveCount)+" files and its minimum physical changed-file count is "+
-					strconv.Itoa(minPhysical)+", both against the implement stage's constraints.max_files_changed cap of "+
-					strconv.Itoa(maxFiles)+". The override clears only the declared-scope pre-check; the implement stage "+
-					"re-evaluates constraints.max_files_changed against the REAL diff, and that cap is fixed for this run "+
-					"(the run-row spec snapshot), so an override that cannot fit today can never fit later in this run. "+
-					"Drop declared paths the change will not touch via remove_scope_files, or raise "+
+			return planGateVerdict{
+				refused: true,
+				code:    "plan_scope_cap_override_unavailable",
+				message: "--override-scope-cap cannot authorize this landing. The effective declared scope is " +
+					strconv.Itoa(effectiveCount) + " files and its minimum physical changed-file count is " +
+					strconv.Itoa(minPhysical) + ", both against the implement stage's constraints.max_files_changed cap of " +
+					strconv.Itoa(maxFiles) + ". The override clears only the declared-scope pre-check; the implement stage " +
+					"re-evaluates constraints.max_files_changed against the REAL diff, and that cap is fixed for this run " +
+					"(the run-row spec snapshot), so an override that cannot fit today can never fit later in this run. " +
+					"Drop declared paths the change will not touch via remove_scope_files, or raise " +
 					"constraints.max_files_changed through a governed spec change and start a fresh run.",
-				basePayload)
-			return false
+				details: basePayload,
+			}
 		}
 		// Override honored: the declared scope is over cap but the minimum
 		// physical count still fits, so the landing can plausibly succeed.
 		// Record that the override covers the declared-scope pre-check ONLY.
-		if s.cfg.AuditRepo != nil {
+		if recordAudit && s.cfg.AuditRepo != nil {
 			ackPayload := map[string]any{
 				"stage_id":                 stage.ID.String(),
 				"scoped_files":             effectiveCount,
@@ -5037,7 +5070,7 @@ func (s *Server) checkPlanScopeCap(w http.ResponseWriter, r *http.Request, stage
 				"note":                     "override covers the declared-scope pre-check only; the implement stage re-evaluates max_files_changed against the real diff",
 			}
 			ackJSON, _ := json.Marshal(ackPayload)
-			if _, err := s.cfg.AuditRepo.AppendChained(r.Context(), audit.ChainAppendParams{
+			if _, err := s.cfg.AuditRepo.AppendChained(ctx, audit.ChainAppendParams{
 				RunID:     stage.RunID,
 				StageID:   &stage.ID,
 				Timestamp: time.Now().UTC(),
@@ -5049,12 +5082,12 @@ func (s *Server) checkPlanScopeCap(w http.ResponseWriter, r *http.Request, stage
 					"run_id", stage.RunID, "stage_id", stage.ID, "error", err.Error())
 			}
 		}
-		return true
+		return planGateVerdict{}
 	}
 
-	if s.cfg.AuditRepo != nil {
+	if recordAudit && s.cfg.AuditRepo != nil {
 		violationPayload, _ := json.Marshal(basePayload)
-		if _, err := s.cfg.AuditRepo.AppendChained(r.Context(), audit.ChainAppendParams{
+		if _, err := s.cfg.AuditRepo.AppendChained(ctx, audit.ChainAppendParams{
 			RunID:     stage.RunID,
 			StageID:   &stage.ID,
 			Timestamp: time.Now().UTC(),
@@ -5078,9 +5111,20 @@ func (s *Server) checkPlanScopeCap(w http.ResponseWriter, r *http.Request, stage
 			") already exceeds the cap, so --override-scope-cap will be refused — raise constraints.max_files_changed " +
 			"through a governed spec change and start a fresh run, or drop declared paths via remove_scope_files"
 	}
-	s.writeError(w, r, http.StatusUnprocessableEntity, "plan_violates_scope_cap",
-		msg,
-		basePayload)
+	return planGateVerdict{
+		refused: true,
+		code:    "plan_violates_scope_cap",
+		message: msg,
+		details: basePayload,
+	}
+}
+
+func (s *Server) checkPlanScopeCap(w http.ResponseWriter, r *http.Request, stage *run.Stage, comment string, addScopeFiles, removeScopeFiles []string) bool {
+	v := s.evaluatePlanScopeCap(r.Context(), stage, comment, addScopeFiles, removeScopeFiles, true)
+	if !v.refused {
+		return true
+	}
+	s.writeError(w, r, http.StatusUnprocessableEntity, v.code, v.message, v.details)
 	return false
 }
 

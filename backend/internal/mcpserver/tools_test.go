@@ -37,6 +37,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concern"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/operatorrole"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/orchestrator"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/plan"
@@ -20656,7 +20657,7 @@ func TestApprovePlanTool_DescriptionNamesSplitExclusivityCodes(t *testing.T) {
 // DOES map to fishhawk_approve_plan.
 func TestDriveDecisionActions_ExclusivityStates_DoNotSuggestApprovePlan(t *testing.T) {
 	runID := uuid.New()
-	for _, state := range []string{"exclusivity_refused", "exclusivity_unverifiable"} {
+	for _, state := range []string{operatorrole.DecisionStateExclusivityRefused, operatorrole.DecisionStateExclusivityUnverifiable} {
 		na := driveDecisionActions(state, runID, "/work")
 		if na == nil || len(na.Actions) == 0 {
 			t.Fatalf("%s: no next actions: %+v", state, na)
@@ -20809,7 +20810,7 @@ func TestDriveRun_CrossBoundary_RealServerExclusivityRefused(t *testing.T) {
 	if err != nil {
 		t.Fatalf("real AutoDriveRunGate: %v", err)
 	}
-	if !gate.DecisionRequired || gate.DecisionState != "exclusivity_refused" || gate.Acted || gate.Action != "approve" {
+	if !gate.DecisionRequired || gate.DecisionState != operatorrole.DecisionStateExclusivityRefused || gate.Acted || gate.Action != "approve" {
 		t.Fatalf("real handleAutoDrive outcome = %+v, want decision_required exclusivity_refused (action approve, not acted)", gate)
 	}
 	if strings.HasPrefix(gate.DecisionState, "plan_") {
@@ -20858,7 +20859,7 @@ func TestDriveRun_CrossBoundary_RealServerExclusivityRefused(t *testing.T) {
 	if err != nil {
 		t.Fatalf("driveRun: %v", err)
 	}
-	if out.StoppedReason != "decision_required:exclusivity_refused" || realGateCalls.Load() != 1 || f.gateCalls != 0 {
+	if out.StoppedReason != "decision_required:"+operatorrole.DecisionStateExclusivityRefused || realGateCalls.Load() != 1 || f.gateCalls != 0 {
 		t.Fatalf("stopped_reason = %q after %d real gate calls (%d fake), want decision_required:exclusivity_refused after 1 real, 0 fake",
 			out.StoppedReason, realGateCalls.Load(), f.gateCalls)
 	}
