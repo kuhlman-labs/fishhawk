@@ -3110,8 +3110,8 @@ func TestHostDispatch_MalformedMergeCandidateTrigger_Admits(t *testing.T) {
 	if resp := decodeHostDispatch(t, w); !resp.Transitioned || resp.StageState != string(run.StageStateDispatched) {
 		t.Errorf("resp = %+v, want transitioned:true dispatched", resp)
 	}
-	if n := len(chainDelta(f.au, before)); n != 0 {
-		t.Errorf("rows appended = %d, want 0", n)
+	if rows := chainDelta(f.au, before); len(rows) != 1 || rows[0].Category != "runner_kind_resolved" {
+		t.Errorf("admission audit = %+v, want only the first host confirmation", rows)
 	}
 }
 
@@ -3198,8 +3198,8 @@ func TestHostDispatch_SupersededMergeCandidatePass_DispatchedArmUnchanged(t *tes
 	if resp := decodeHostDispatch(t, w); resp.Transitioned || resp.StageState != string(run.StageStateDispatched) {
 		t.Errorf("resp = %+v, want transitioned:false dispatched", resp)
 	}
-	if n := len(chainDelta(f.au, before)); n != 0 {
-		t.Errorf("rows appended = %d, want 0", n)
+	if rows := chainDelta(f.au, before); len(rows) != 1 || rows[0].Category != "runner_kind_resolved" {
+		t.Errorf("admission audit = %+v, want only the first host confirmation", rows)
 	}
 }
 
