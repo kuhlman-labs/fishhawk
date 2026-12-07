@@ -11136,3 +11136,18 @@ WHERE conrelid = 'stage_concurrency_slots'::regclass AND conname IN (
 		t.Errorf("seeded slot row after rollback = (slot_limit %d, state %q), want (3, queued)", limit, state)
 	}
 }
+
+func TestMigrateDown_OperatorModelUsageReversal(t *testing.T) {
+	t.Parallel()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatal(err)
+	}
+	if !tableExists(t, url, "operator_model_usage") {
+		t.Fatal("operator usage table missing")
+	}
+	downThrough(t, url, "0131")
+	if tableExists(t, url, "operator_model_usage") || !tableExists(t, url, "runs") {
+		t.Fatal("rollback must remove only usage storage")
+	}
+}

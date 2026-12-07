@@ -12713,56 +12713,40 @@ components:
               write_penalty_usd: { type: number }
               net_savings_usd: { type: number }
 
+    OperatorUsageSummary:
+      type: object
+      required: [turns, unpriced_turns, estimated_usd]
+      properties:
+        turns: { type: integer, description: Number of attributed external turns. }
+        unpriced_turns: { type: integer, description: Number with an unknown model price. }
+        estimated_usd: { type: [number, 'null'], description: Sum for priced turns or null when every turn is unpriced. }
+
     RunCost:
       type: object
       description: |
-        Per-run estimated cost derived from the run's `cost_recorded`
-        ledger (#1372). **Display-only** — never gates or blocks a run.
-
-        When the run has no cost data the endpoint returns an **empty
-        object** (none of the fields below present); clients detect "no
-        data" by the absence of a field. The fields below are present only
-        when the run has cost data.
+        Display-only estimate from recorded runtime cost and any operator-reported
+        external usage. Returns an empty object when there is no cost evidence.
+        Numeric totals sum known estimates. A positive unpriced_turns count means
+        the total is partial.
       properties:
-        total_cost_usd:
-          type: number
-          description: |
-            The run's rolled estimated US-dollar cost (the run record's
-            `cost_usd_total`), reconstructed per-stage from the ledger.
+        operator_reported: { $ref: '#/components/schemas/OperatorUsageSummary' }
+        total_cost_usd: { type: number, description: Runtime spend plus known external estimates for this run. }
         stages:
           type: array
-          description: |
-            Per-source cost breakdown (`agent` / `plan_review` /
-            `implement_review`, sorted by source), each carrying the summed
-            US dollars attributed to that stage bucket.
+          description: Cost breakdown by source, sorted by source.
           items:
             type: object
             properties:
-              source:
-                type: string
-                description: 'Stage bucket: `plan_review`, `implement_review`, or `agent` (the runner stage-agent path, which carries no `source`).'
-              cost_usd:
-                type: number
-                description: Summed estimated US dollars for this stage bucket.
+              source: { type: string, description: 'Source such as agent, plan_review, implement_review or operator_reported.' }
+              cost_usd: { type: number }
         merged_pr:
           type: object
-          description: |
-            Cost-per-merged-PR rollup, present **only** when the run
-            resolved to a merged PR (a `pr_merged` audit row exists AND the
-            run carries a pull-request URL). Omitted otherwise.
+          description: Present after recorded PR merge for a run carrying the PR URL.
           properties:
-            pull_request_url:
-              type: string
-              description: The merged pull-request URL the rollup is summed over.
-            cost_per_merged_pr_usd:
-              type: number
-              description: |
-                Sum of `cost_usd_total` across every run sharing this PR URL
-                (the original run plus any fixup/follow-up runs) — the total
-                estimated cost to land the PR.
-            run_count:
-              type: integer
-              description: Number of runs contributing to the rollup.
+            operator_reported: { $ref: '#/components/schemas/OperatorUsageSummary' }
+            pull_request_url: { type: string }
+            cost_per_merged_pr_usd: { type: number, description: Runtime spend plus known external estimates across runs on the PR. }
+            run_count: { type: integer }
 
     RunLatency:
       type: object
@@ -23493,29 +23477,56 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '503': { description: Run repository unavailable. }
 
+  /v0/runs/{run_id}/external-usage:
+    post:
+      operationId: reportExternalModelUsage
+      summary: Attribute one external model turn to a PR adoption run
+      description: |
+        Requires a workspace member session or an operator bearer with write:runs.
+        The pinned workflow must consume an external pull request at human review
+        and produce no pull request. Terminal runs accept attributable past usage.
+        A stable turn_id is unique within the workspace (repository for untenanted
+        runs). Identical retries preserve the original estimate and reporter.
+        Send non-overlapping per-turn deltas. Missing token buckets default to
+        zero and at least one bucket must be positive. Supply fresh input exclusive
+        of cache reads and writes. Unknown model prices are stored as unknown.
+      tags: [runs]
+      parameters:
+        - { name: run_id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [turn_id, model]
+              properties:
+                turn_id: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$' }
+                model: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$' }
+                input_tokens: { type: integer, minimum: 0, maximum: 2147483647 }
+                cache_read_input_tokens: { type: integer, minimum: 0, maximum: 2147483647 }
+                cache_write_input_tokens: { type: integer, minimum: 0, maximum: 2147483647 }
+                output_tokens: { type: integer, minimum: 0, maximum: 2147483647 }
+      responses:
+        '204': { description: Usage recorded or identical replay. }
+        '400': { description: Invalid run ID or usage report. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Insufficient scope or account access, or a run-bound credential.' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: Run cannot adopt an external PR or the turn was already attributed differently. }
+        '503': { description: Operator usage storage unavailable. }
+
   /v0/runs/{run_id}/cost:
     get:
       operationId: getRunCost
       summary: Per-run estimated cost with per-stage and per-merged-PR rollup
       description: |
-        Returns the run's estimated cost, derived purely from the run's
-        `cost_recorded` audit ledger (#1372): the run's total estimated
-        US-dollar cost, a per-stage breakdown keyed on the entry's `source`
-        (`plan_review` / `implement_review`, with the runner stage-agent
-        path — entries that carry no `source` — bucketed as `agent`), and —
-        when the run resolved to a merged PR (a `pr_merged` audit row exists
-        AND the run carries a pull-request URL) — a cost-per-merged-PR
-        rollup summing `cost_usd_total` across every run sharing that PR URL
-        plus the contributing run count.
-
-        **Display-only.** This endpoint never gates or blocks a run; it
-        exists so the MCP loop can surface the cost to land work. It has no
-        write path and no migration — it reads existing audit and run data;
-        merge state is read from the audit ledger, never the GitHub API.
-
-        When the run has no `cost_recorded` data the response is **200 with
-        an empty object** (`{}`) rather than a 404, so clients branch on the
-        presence of a field.
+        Sum runtime model costs and known operator-reported estimates by run
+        and source. The merged PR rollup includes runs sharing the PR in the
+        workspace. An absent operator_reported block means no external usage
+        was reported. Estimates are display-only. The empty object indicates
+        an absence of cost evidence.
       tags: [runs]
       parameters:
         - { name: run_id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
