@@ -20,17 +20,20 @@ type OperatorUsage struct {
 	OutputTokens          int32  `json:"output_tokens"`
 }
 
+// OperatorUsageSummary counts external turns and sums the estimates with known prices.
 type OperatorUsageSummary struct {
 	Turns         int64    `json:"turns"`
 	UnpricedTurns int64    `json:"unpriced_turns"`
 	EstimatedUSD  *float64 `json:"estimated_usd"`
 }
 
+// OperatorUsageStore persists external usage separately from the runtime budget ledger.
 type OperatorUsageStore interface {
 	RecordOperatorUsage(context.Context, *Run, string, OperatorUsage) error
 	SumOperatorUsage(context.Context, []uuid.UUID) (OperatorUsageSummary, error)
 }
 
+// ErrUsageConflict indicates that a previously reported turn has different attribution or counts.
 var ErrUsageConflict = errors.New("turn already attributed with a different run or usage")
 
 // The unique key arbitrates concurrent reports, including attempts to charge
