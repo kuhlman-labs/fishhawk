@@ -1433,6 +1433,69 @@ func TestServeGo_StartsMergeCandidateQueuePump(t *testing.T) {
 	}
 }
 
+// TestServeGo_StartsWatchActNoticeSweep pins the #6019 (ADR-151 D2(c)) watch
+// act-notice wiring in runServe, following
+// TestServeGo_StartsMergeCandidateQueuePump's AST precedent: runServe assigns
+// cfg.AuditSequence = audit.NewSequenceReader(pool) (the sweep's act and
+// notice reads) and calls srv.StartWatchActNoticeSweep(ctx,
+// server.WatchActNoticeSweepInterval) as a plain statement, never a bare `go`
+// (the Start registers with the server's drain before its goroutine starts).
+// COUNTERFACTUAL: delete the Start call or the AuditSequence assignment, or
+// wrap the Start in `go` -> RED.
+func TestServeGo_StartsWatchActNoticeSweep(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "serve.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse serve.go: %v", err)
+	}
+	var fn *ast.FuncDecl
+	for _, d := range file.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil && fd.Name.Name == "runServe" {
+			fn = fd
+			break
+		}
+	}
+	if fn == nil || fn.Body == nil {
+		t.Fatal("serve.go has no runServe function body to inspect")
+	}
+	isSel := func(e ast.Expr, pkg, name string) bool {
+		sel, ok := e.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != name {
+			return false
+		}
+		id, ok := sel.X.(*ast.Ident)
+		return ok && id.Name == pkg
+	}
+	var started, assigned bool
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.GoStmt:
+			return false // a bare `go` Start does not count
+		case *ast.ExprStmt:
+			call, ok := n.X.(*ast.CallExpr)
+			if ok && isSel(call.Fun, "srv", "StartWatchActNoticeSweep") && len(call.Args) == 2 {
+				if id, ok := call.Args[0].(*ast.Ident); ok && id.Name == "ctx" && isSel(call.Args[1], "server", "WatchActNoticeSweepInterval") {
+					started = true
+				}
+			}
+		case *ast.AssignStmt:
+			if len(n.Lhs) == 1 && len(n.Rhs) == 1 && isSel(n.Lhs[0], "cfg", "AuditSequence") {
+				if call, ok := n.Rhs[0].(*ast.CallExpr); ok && isSel(call.Fun, "audit", "NewSequenceReader") {
+					assigned = true
+				}
+			}
+		}
+		return true
+	})
+	if !started {
+		t.Error("runServe has no `srv.StartWatchActNoticeSweep(ctx, server.WatchActNoticeSweepInterval)` statement; " +
+			"watch act notices the detached inline delivery missed would never be delivered")
+	}
+	if !assigned {
+		t.Error("runServe does not assign cfg.AuditSequence = audit.NewSequenceReader(...); " +
+			"the watch act-notice sweep would log a WARN and never start")
+	}
+}
+
 // TestServeGo_WiresCaptainRequestRetirement pins the ADR-159 D4 retirement
 // wiring in runServe (#5935, approval conditions C2 and C3), following
 // TestServeGo_StartsMergeCandidateQueuePump's AST precedent. In source order:

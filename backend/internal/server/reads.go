@@ -879,8 +879,9 @@ func (s *Server) handleListGlobalAudit(w http.ResponseWriter, r *http.Request) {
 	entries = withholdScopeOverlapFromRunBound(entries, id.Subject)
 	// Run dispatch hold set rows and until_merged notices (#4762), and the
 	// renewed, notice and delay-escalated rows (#5714, interim under
-	// ADR-106): withheld from a run-bound subject only, category-named read
-	// included.
+	// ADR-106), and the watch promotion act and notice rows (#6019, interim
+	// under ADR-106): withheld from a run-bound subject only, category-named
+	// read included.
 	entries = withholdDispatchHoldDetailFromRunBound(entries, id.Subject)
 	// Run-less crew_message_* rows (#6036, V4/L5; interim under ADR-106):
 	// withheld from a run-bound subject only, category-named read included.
@@ -1112,6 +1113,19 @@ func isDispatchHoldDetailCategory(cat string) bool {
 		cat == CategoryWatchClearanceAnswered
 }
 
+// isWatchActDetailCategory reports whether cat is a watch promotion act or
+// its notice protocol (#6019), withheld from run-bound subjects only (not
+// from callers lacking read:audit: the promotion categories predate the
+// watch and no other reader's access changes).
+func isWatchActDetailCategory(cat string) bool {
+	// interim under ADR-106 (#4599 registry flag follow-up)
+	return cat == CategoryMergeQueuePromoted ||
+		// interim under ADR-106 (#4599 registry flag follow-up)
+		cat == CategoryStageConcurrencyPromoted ||
+		// interim under ADR-106 (#4599 registry flag follow-up)
+		cat == CategoryWatchActNotice
+}
+
 // withholdRestrictedAuditWithoutScope drops every cross-run and restricted
 // audit category (the full withholdScopeOverlapFromRunBound set plus the
 // cross-run dispatch-hold detail categories) when id lacks read:audit —
@@ -1207,6 +1221,17 @@ func withholdAllStopFromAnonymous(entries []*audit.Entry, id Identity) []*audit.
 // #6036 keeps this entry and the category registration: answer rows written
 // after phase 2 (#6037) outlive it.
 //
+// `merge_queue_promoted`, `stage_concurrency_promoted` and
+// `watch_act_notice` (#6019, ADR-151 D2(c)) are withheld on the same interim
+// footing (isWatchActDetailCategory): a watch promotion's act row names
+// every passed run (passed, notice_runs) and a notice row names its act. The
+// WHOLE category is withheld whatever its payload, so a run-bound reader
+// also loses the human and system promotion rows on its own chain (no
+// runner, frontend or prompt reads either category). The watch seat keeps
+// reading its own same-repository acts. Guarded by
+// TestWatchActReadPolicy_RunBoundWithheld. A revert of #6019 keeps these
+// entries: act and notice rows outlive it.
+//
 // A watch seat (`watch/<repository>`) is deliberately NOT withheld here,
 // unlike withholdScopeOverlapFromRunBound: the seat reads its own holds. It
 // is guarded by TestAuditReads_RunBoundWithholdsHoldSetAndNotice. A rollback
@@ -1223,7 +1248,7 @@ func withholdDispatchHoldDetailFromRunBound(entries []*audit.Entry, subject stri
 	}
 	out := make([]*audit.Entry, 0, len(entries))
 	for _, e := range entries {
-		if e != nil && isDispatchHoldDetailCategory(e.Category) {
+		if e != nil && (isDispatchHoldDetailCategory(e.Category) || isWatchActDetailCategory(e.Category)) {
 			continue
 		}
 		out = append(out, e)
