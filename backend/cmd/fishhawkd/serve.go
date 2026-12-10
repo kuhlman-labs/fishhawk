@@ -2994,6 +2994,10 @@ func runServe(args []string, logSink io.Writer) int {
 		// The ADR-151 D3 / #5716 repository audit feed behind the watch
 		// events read. Pinned by TestServeGo_WiresWatchEventsAuditFeed.
 		cfg.AuditFeed = audit.NewRepositoryFeedReader(pool)
+		// The #6019 ascending sequence-cursor system read behind the watch
+		// act-notice sweep (audit README "Sequence read"). Pinned by
+		// TestServeGo_StartsWatchActNoticeSweep.
+		cfg.AuditSequence = audit.NewSequenceReader(pool)
 		// The E75.6 / #3734 digest reads (GET /v0/digest, POST
 		// /v0/digest/mark-read): the watermark + chain store and the same
 		// decision_index store newAuditRepository projects into.
@@ -4558,6 +4562,14 @@ func runServe(args []string, logSink io.Writer) int {
 	// held run. It enumerates every set row each tick (no window).
 	srv.StartWatchHoldSweep(ctx, server.WatchHoldSweepInterval)
 	logger.Info("watch-hold sweep started", slog.Duration("interval", server.WatchHoldSweepInterval))
+	// The #6019 (ADR-151 D2(c)) watch act-notice sweep: delivers every
+	// notice a watch promotion owes that its detached inline delivery did not
+	// finish. It pages every watch act from sequence 0 each tick (no window,
+	// no newest-N), registers with the server's drain before its goroutine
+	// starts, and logs a WARN and starts nothing without the sequence reader,
+	// the guarded append or the crew mailbox. Pinned by
+	// TestServeGo_StartsWatchActNoticeSweep.
+	srv.StartWatchActNoticeSweep(ctx, server.WatchActNoticeSweepInterval)
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Start() }()

@@ -210,6 +210,13 @@ type Config struct {
 	// beside AuditRepo; nil leaves the route 503 watch_events_unconfigured.
 	AuditFeed audit.RepositoryFeedReader
 
+	// AuditSequence is the ascending sequence-cursor system read (#6019;
+	// audit README "Sequence read") behind the watch act-notice sweep
+	// (watch_act_notice.go). Wired from serve.go beside AuditRepo; nil
+	// leaves the sweep unstarted (a WARN), so watch act notices are then
+	// delivered inline only.
+	AuditSequence audit.SequenceReader
+
 	// ApprovalRepo persists gate decisions. Wired by
 	// POST /v0/stages/{id}/approvals; nil leaves it 503.
 	ApprovalRepo approval.Repository
@@ -1468,6 +1475,12 @@ type Server struct {
 	// bgBranchSweeps, bounded by the shutdown context.
 	bgHoldNotices sync.WaitGroup
 
+	// bgWatchActNotices tracks the DETACHED watch act-notice deliveries and
+	// the watch act-notice sweep (#6019, watch_act_notice.go). Every Add runs
+	// on the caller's goroutine before its goroutine starts. Shutdown drains
+	// it beside bgHoldNotices, bounded by the shutdown context.
+	bgWatchActNotices sync.WaitGroup
+
 	// bgCampaignBoardSweeps tracks the DETACHED campaign_started board sweep
 	// (#5266): the pending -> running edge moves the campaign's still-queued
 	// items onto the board's Up Next column on a goroutine in this group under
@@ -2035,6 +2048,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		s.bgUpkeepInflight.Wait()
 		s.bgBranchSweeps.Wait()
 		s.bgHoldNotices.Wait()
+		s.bgWatchActNotices.Wait()
 		s.bgCampaignBoardSweeps.Wait()
 		s.bgRefinementFiling.Wait()
 		s.bgSplitFiling.Wait()
