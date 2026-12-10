@@ -715,14 +715,21 @@ func (s *Server) handleListRunAudit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	chain := q.Get("chain") == "true"
-	// Run-bound chain read refused (E83.60 / #4118): the chain=true feed stays
-	// COMPLETE for hash-chain verification, so it cannot withhold the
-	// cross-run scope-overlap rows a run-bound agent must not see — refuse it
-	// for that subject instead of filtering it. Operators are unchanged.
-	if chain && isRunBoundSubject(IdentityFrom(r.Context()).Subject) {
-		s.writeError(w, r, http.StatusForbidden, "run_token_forbidden",
-			"a run-bound agent token may not read the complete chain=true audit feed; it carries other runs' scope-overlap records", nil)
-		return
+	// Complete chain=true read requires read:audit and refuses run-bound
+	// subjects (E83.60 / #4118, #5637): the chain=true feed stays COMPLETE for
+	// hash-chain verification, so it cannot withhold cross-run or restricted
+	// rows — refuse callers lacking read:audit (401 anonymous, 403
+	// insufficient_scope) and run-bound subjects (403 run_token_forbidden).
+	if chain {
+		id := IdentityFrom(r.Context())
+		if isRunBoundSubject(id.Subject) {
+			s.writeError(w, r, http.StatusForbidden, "run_token_forbidden",
+				"a run-bound agent token may not read the complete chain=true audit feed; it carries other runs' scope-overlap records", nil)
+			return
+		}
+		if !s.requireWriteScope(w, r, scopeGateViewRead) {
+			return
+		}
 	}
 	var entries []*audit.Entry
 	if chain {
@@ -777,9 +784,11 @@ func (s *Server) handleListRunAudit(w http.ResponseWriter, r *http.Request) {
 	// on a read that names their category; chain=true is refused above for
 	// that subject.
 	if !chain {
+		id := IdentityFrom(r.Context())
 		entries = withholdDelegationShadow(entries, category)
-		entries = withholdScopeOverlapFromRunBound(entries, IdentityFrom(r.Context()).Subject)
-		entries = withholdDispatchHoldDetailFromRunBound(entries, IdentityFrom(r.Context()).Subject)
+		entries = withholdRestrictedAuditWithoutScope(entries, id)
+		entries = withholdScopeOverlapFromRunBound(entries, id.Subject)
+		entries = withholdDispatchHoldDetailFromRunBound(entries, id.Subject)
 	}
 
 	page, nextCursor := pageOffset(entries, offset, limit)
@@ -854,26 +863,31 @@ func (s *Server) handleListGlobalAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	id := IdentityFrom(r.Context())
 	// Blind delegation shadow stamp (E82.1 / #3778): withheld unless the
 	// request names the category, BEFORE pagination — this is the read
 	// fishhawk_get_run_status's recent_audit makes (run_id + limit), so a
 	// newest stamp must not cost it a visible row.
 	entries = withholdDelegationShadow(entries, q.Get("category"))
+	// Cross-run and restricted rows (#5637): withheld from any caller lacking
+	// read:audit (anonymous callers and bearer tokens without read:audit),
+	// category-named read included, before pagination.
+	entries = withholdRestrictedAuditWithoutScope(entries, id)
 	// Cross-run scope-overlap rows (E83.60 / #4118) and merge overlap
 	// overrides (E83.61 / #4119): withheld from a run-bound subject,
 	// category-named read included, before pagination.
-	entries = withholdScopeOverlapFromRunBound(entries, IdentityFrom(r.Context()).Subject)
+	entries = withholdScopeOverlapFromRunBound(entries, id.Subject)
 	// Run dispatch hold set rows and until_merged notices (#4762), and the
 	// renewed, notice and delay-escalated rows (#5714, interim under
 	// ADR-106): withheld from a run-bound subject only, category-named read
 	// included.
-	entries = withholdDispatchHoldDetailFromRunBound(entries, IdentityFrom(r.Context()).Subject)
+	entries = withholdDispatchHoldDetailFromRunBound(entries, id.Subject)
 	// Run-less crew_message_* rows (#6036, V4/L5; interim under ADR-106):
 	// withheld from a run-bound subject only, category-named read included.
-	entries = watchClearanceWithholdRunlessCrewFromRunBound(entries, IdentityFrom(r.Context()).Subject)
+	entries = watchClearanceWithholdRunlessCrewFromRunBound(entries, id.Subject)
 	// Repository all stop rows (E116.1 / #5710, V4): withheld from an
 	// anonymous caller, category-named read included.
-	entries = withholdAllStopFromAnonymous(entries, IdentityFrom(r.Context()))
+	entries = withholdAllStopFromAnonymous(entries, id)
 	entries = containCaptainRequestAuditEntries(entries) // ADR-159 D6 (#5936): captain_request_* payloads enveloped for every caller (captainrequest_audit.go)
 
 	page, nextCursor := pageOffset(entries, offset, limit)
@@ -1046,20 +1060,77 @@ const categoryCampaignDependenciesDropped = "campaign_dependencies_dropped"
 //
 // It returns a NEW slice and never filters in place: the input may be a
 // repository's shared backing array.
+// hasAuditReadScope reports whether id clears the read:audit tier (#5637):
+// non-anonymous, and either an interactive cookie session (TokenID == "") or
+// a bearer token carrying read:audit (scopeGateViewRead). Mirrors
+// requireWriteScope(..., scopeGateViewRead) and overlapDetailsVisible's scope
+// check.
+func hasAuditReadScope(id Identity) bool {
+	if id.IsAnonymous() {
+		return false
+	}
+	return id.TokenID == "" || hasScope(id, scopeGateViewRead)
+}
+
+// isRestrictedScopeOverlapCategory reports whether cat is in the cross-run /
+// restricted audit set withheld from run-bound subjects, watch seats, and
+// callers lacking read:audit.
+func isRestrictedScopeOverlapCategory(cat string) bool {
+	return cat == planScopeOverlapCategory || cat == CategoryMergeOverlapOverridden || cat == CategoryEscapeRecorded ||
+		cat == CategoryScopeAmendmentRefused || cat == CategoryRunBudgetOverrideBound || cat == CategoryMergeQueueOverlapRefused ||
+		cat == CategoryAcceptanceScenariosNotPushed ||
+		cat == CategoryMergeWindowOpened || cat == CategoryMergeWindowInEffect ||
+		cat == CategoryMergeWindowWaitOverdue || cat == CategoryMergeWindowClosed ||
+		cat == "watch_action_refused" || cat == "watch_seat_attached" || cat == "watch_seat_retired" ||
+		cat == allstop.CategoryEngaged || cat == allstop.CategoryReleased ||
+		cat == categoryCampaignDependenciesDropped
+}
+
+// isDispatchHoldDetailCategory reports whether cat carries cross-run dispatch
+// hold targets or hold-renewal/delay details withheld from run-bound subjects
+// and callers lacking read:audit.
+func isDispatchHoldDetailCategory(cat string) bool {
+	return cat == CategoryRunDispatchHoldSet || cat == CategoryRunDispatchHoldUntilMergedUnsatisfiable ||
+		// interim under ADR-106 (#5714; #4599 registry flag follow-up)
+		cat == CategoryRunDispatchHoldRenewed ||
+		// interim under ADR-106 (#5714; #4599 registry flag follow-up)
+		cat == CategoryRunDispatchHoldNotice ||
+		// interim under ADR-106 (#5714; #4599 registry flag follow-up)
+		cat == CategoryRunDispatchHoldDelayEscalated ||
+		// interim under ADR-106 (#6036; #4599 registry flag follow-up)
+		cat == CategoryWatchClearanceAnswered
+}
+
+// withholdRestrictedAuditWithoutScope drops every cross-run and restricted
+// audit category (the full withholdScopeOverlapFromRunBound set plus the
+// cross-run dispatch-hold detail categories) when id lacks read:audit —
+// covering anonymous callers (including a run-bound agent that omits its
+// token) and authenticated bearer tokens without read:audit (#5637). Access
+// control by scope/auth, so naming the category does not bypass it. Non-
+// restricted categories (such as split_parent_closed on the credential-free
+// dev-forge acceptance path) stay readable. Returns a NEW slice and never
+// filters in place.
+func withholdRestrictedAuditWithoutScope(entries []*audit.Entry, id Identity) []*audit.Entry {
+	if hasAuditReadScope(id) {
+		return entries
+	}
+	out := make([]*audit.Entry, 0, len(entries))
+	for _, e := range entries {
+		if e != nil && (isRestrictedScopeOverlapCategory(e.Category) || isDispatchHoldDetailCategory(e.Category)) {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
 func withholdScopeOverlapFromRunBound(entries []*audit.Entry, subject string) []*audit.Entry {
 	if !isRunBoundSubject(subject) && !watchseat.IsSubject(subject) {
 		return entries
 	}
 	out := make([]*audit.Entry, 0, len(entries))
 	for _, e := range entries {
-		if e != nil && (e.Category == planScopeOverlapCategory || e.Category == CategoryMergeOverlapOverridden || e.Category == CategoryEscapeRecorded ||
-			e.Category == CategoryScopeAmendmentRefused || e.Category == CategoryRunBudgetOverrideBound || e.Category == CategoryMergeQueueOverlapRefused ||
-			e.Category == CategoryAcceptanceScenariosNotPushed ||
-			e.Category == CategoryMergeWindowOpened || e.Category == CategoryMergeWindowInEffect ||
-			e.Category == CategoryMergeWindowWaitOverdue || e.Category == CategoryMergeWindowClosed ||
-			e.Category == "watch_action_refused" || e.Category == "watch_seat_attached" || e.Category == "watch_seat_retired" ||
-			e.Category == allstop.CategoryEngaged || e.Category == allstop.CategoryReleased ||
-			e.Category == categoryCampaignDependenciesDropped) {
+		if e != nil && isRestrictedScopeOverlapCategory(e.Category) {
 			continue
 		}
 		out = append(out, e)
@@ -1141,15 +1212,7 @@ func withholdDispatchHoldDetailFromRunBound(entries []*audit.Entry, subject stri
 	}
 	out := make([]*audit.Entry, 0, len(entries))
 	for _, e := range entries {
-		if e != nil && (e.Category == CategoryRunDispatchHoldSet || e.Category == CategoryRunDispatchHoldUntilMergedUnsatisfiable ||
-			// interim under ADR-106 (#5714; #4599 registry flag follow-up)
-			e.Category == CategoryRunDispatchHoldRenewed ||
-			// interim under ADR-106 (#5714; #4599 registry flag follow-up)
-			e.Category == CategoryRunDispatchHoldNotice ||
-			// interim under ADR-106 (#5714; #4599 registry flag follow-up)
-			e.Category == CategoryRunDispatchHoldDelayEscalated ||
-			// interim under ADR-106 (#6036; #4599 registry flag follow-up)
-			e.Category == CategoryWatchClearanceAnswered) {
+		if e != nil && isDispatchHoldDetailCategory(e.Category) {
 			continue
 		}
 		out = append(out, e)
