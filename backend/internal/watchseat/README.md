@@ -233,3 +233,78 @@ bound for both verbs.
 The grant verbs (#5714, #5715) commit their acts under it. This item has no
 production caller. `MemoryRepository.WithLiveSeat` gives the same exclusion
 with a nil `pgx.Tx`.
+
+## `WithLiveSeatClearance`: the watch clearance lock (E5717.1, #6036)
+
+`WithLiveSeatClearance(account, seatID, repository, fn)` is `WithLiveSeat`
+under one advisory lock per (account, repository). The watch clearance
+(`backend/internal/server/watch_clearance_commit.go`) re-reads peer holds,
+decides and commits a dispatch hold or its release inside it. Two clearances
+in one repository therefore cannot interleave and both commit reciprocal
+holds. The trigger lands in phase 2 (#6037); until then nothing calls it.
+
+- **ADR-108 shape.** The lock is a `pglock.WithSessionLock` session lock on
+  the pool's ONE `pglock.BudgetFor(pool)` budget, taken in
+  `NewPostgresRepository`. It adds no private connection budget, and the
+  `pglock.ReservedConns` reserve stays intact. A holder uses one lock
+  connection plus one fn connection: `WithLiveSeat`'s transaction. `fn`
+  does every locked read and write on that `tx`
+  (`audit.ListForRunByCategoryTx` reads peer chains on it). It never
+  acquires from the pool, never takes another pglock lock (the context
+  carries pglock's nesting marker, so one is refused `ErrNestedLock`) and
+  never calls back into the store.
+- **Key.** `clearanceLockKey` is the first 8 bytes of sha256 over
+  `fishhawk:watch-clearance:`, the account UUID (or the literal
+  `untenanted`), `0x00` and the repository. It is computed in Go, so an
+  untenanted call has a key of its own, never a NULL one. It uses the
+  `seatGateKey` encoding under its own prefix. Disjointness from the seat
+  gate is load-bearing: the holder's own transaction takes the seat gate
+  SHARED while its session holds this key EXCLUSIVE.
+  `TestClearanceLockKey` pins both.
+- **Order.** Clearance lock, then (in fn's transaction) the shared seat
+  gate, the seat row FOR SHARE, then the row locks fn takes. The hold verb
+  and `Retire` never take the clearance lock, so no cycle exists.
+- **Wait.** The budget slot, connection and try-lock poll run on the
+  caller's context, bounded by `ClearanceLockWait` (5s). A call that never
+  held the lock (the wait ended, the budget stayed full, the pool is below
+  `pglock.MinPoolConns`, or the call is nested) returns an error wrapping
+  `ErrClearanceLockUnavailable` and pglock's or the context's error, and fn
+  never ran. The clearance maps that to unknown /
+  `clearance_lock_unavailable`, never to a clearance. A cancelled waiter
+  returns within one `pglock.Poll` and holds no connection.
+- **fn budget and commit.** Once the lock is held, BEGIN, the seat reads,
+  fn and COMMIT run on a context that keeps pglock's values, drops the
+  caller's cancellation and is bounded by `ClearanceFnBudget` (5s, also the
+  pglock `FnTimeout`). The caller can abandon the wait, but it cannot abandon
+  a transaction that holds the lock. A nil return therefore means COMMIT
+  succeeded, and an outcome is claimed only from a nil return (V7). A
+  non-nil return after the lock was held is fn's, the transaction's or
+  `pglock.ErrLockLapsed`. A lapse means fn's writes committed, but the
+  exclusion may have lapsed, so the clearance reports unknown /
+  `clearance_lock_lapsed` (never `commit_failed`) and still runs the
+  committed row's notice and delay calls.
+- **Repository check.** `repository` must be the seat's, because the lock
+  is keyed by it. Otherwise the call returns `ErrClearanceRepositoryMismatch`
+  and fn never runs.
+- **Memory.** `MemoryRepository` keeps one 1-slot channel per (account,
+  repository). The wait is cancellable and bounded the same way, fn runs on
+  the same detached context with a nil `pgx.Tx`, and there is no connection
+  budget.
+
+Pins (`store_test.go`; the Postgres ones use two pools on one database, so
+one pool's budget never masks the lock):
+`TestWithLiveSeatClearance_SerializesPerRepository` (tenanted and
+untenanted), `_RetiredSeat`, `_RepositoryMismatch`, `_LockRefusals`,
+`_CancelledWaiterReleases`, `_FnDeadlineDetached`,
+`_CommitSurvivesCallerCancel`, `_SaturationProgressesOrRefuses` (MaxConns+2
+callers on a production-sized pool: each commits or is refused within the
+stated bound, connections stay within the pglock budget, and an unrelated
+query completes), `_PglockHoldersShareTheBudget` (pglock holders beside
+clearance callers), and `TestMemoryWithLiveSeatClearance_Serializes`.
+
+**The clearance row.** The clearance records `watch_clearance_answered`
+(INTERNAL). The row carries exact-account run ids and per-run path counts
+only: no path strings, and untenanted peers as a count. It is withheld from
+run-bound readers, but unlike the scope-overlap set it stays readable on the
+seat's own run audit read (ADR-151 D4). The server's
+`TestWatchClearanceAnswered_SeatReadableNoPathsNoUntenanted` pins this.
