@@ -22,10 +22,12 @@ package server
 //     (a held verify pass, ADR-092 Q4): 403 watch_promotion_not_granted; a
 //     trigger read error: 503 watch_promotion_unverifiable. This is the fast
 //     path; the Guard re-checks it under the group locks (condition L3).
-//  4. The store Promote runs INSIDE WatchSeatRepo.WithLiveSeat: its own
-//     transaction commits while the seat row is held FOR SHARE, so a
-//     retirement either waits for the act or wins and the act is refused 401
-//     watch_seat_retired with nothing recorded.
+//  4. The store Promote runs INSIDE WatchSeatRepo.WithLiveSeat, ON its
+//     transaction (PromoteRequest.Tx, a savepoint): the order key, the act
+//     row and the seat row's FOR SHARE lock commit or roll back together, so
+//     a retirement either waits for the act or wins and the act is refused
+//     401 watch_seat_retired with nothing recorded, and a failed seat COMMIT
+//     leaves nothing committed.
 //  5. The store's in-transaction Guard (mergequeue / concurrency README §
 //     "Promote guard") decides on the complete passed set. Merge queue: a
 //     non-empty ADR-150 D4 invalidation set is 403
@@ -43,11 +45,14 @@ package server
 //     (basis promotion_record_missing). An audit read error is 503
 //     watch_promotion_unverifiable. Any refusal rolls the promotion back.
 //
-// CONNECTIONS (approval condition T2). Every Guard read runs on the
-// transaction the store hands it (watchPromotionReader), never on another
-// pooled connection while the base or group advisory lock is held. One watch
-// act therefore holds at most two connections: the seat connection
-// (WithLiveSeat) plus the promote connection.
+// CONNECTIONS (approval condition T2). The promotion and every Guard read run
+// on WithLiveSeat's transaction (watchPromotionReader on the savepoint the
+// store hands it), never on another pooled connection while the seat lock or
+// the base or group advisory lock is held. One watch act therefore holds ONE
+// connection, within T2's bound of the seat connection plus the promote
+// connection, and never waits for a second while holding the first (the
+// hold-and-wait pglock.go invariant 1 forbids): concurrent watch promotes
+// progress however many fill the pool.
 //
 // On success the act row's payload gains seat_id, seat_generation, passed
 // (entry or stage ids) and notice_runs (the promoted run plus every passed
@@ -146,6 +151,11 @@ var (
 // the caller and before WithLiveSeat, so a test can retire the seat there.
 var watchPromotionBeforeCommit func(ctx context.Context, seat watchseat.Seat)
 
+// watchPromotionInSeatTx is a test-only hook run inside WithLiveSeat's
+// transaction, before the promote (promoted false) and after it returns nil
+// (promoted true). A non-nil error rolls the seat transaction back.
+var watchPromotionInSeatTx func(ctx context.Context, promoted bool) error
+
 // watchPromotionArm classifies the caller. A non-watch caller returns (nil,
 // true) and the handler proceeds unchanged. A watch caller returns its
 // promotion, or writes the refusal and returns false.
@@ -170,17 +180,32 @@ func (s *Server) watchPromotionArm(w http.ResponseWriter, r *http.Request, id Id
 }
 
 // watchPromotionCommit runs promote under the seat's WithLiveSeat lock, with
-// the seat as read under that lock on wp.
-func (s *Server) watchPromotionCommit(ctx context.Context, wp *watchPromotion, promote func(ctx context.Context) error) error {
+// the seat as read under that lock on wp. promote receives WithLiveSeat's
+// transaction (nil on the memory seat store) and must run the store's
+// Promote on it (PromoteRequest.Tx), so the act takes no second connection
+// and commits with the seat transaction.
+func (s *Server) watchPromotionCommit(ctx context.Context, wp *watchPromotion, promote func(ctx context.Context, tx pgx.Tx) error) error {
 	if s.cfg.WatchSeatRepo == nil {
 		return errWatchPromotionUnavailable
 	}
 	if hook := watchPromotionBeforeCommit; hook != nil {
 		hook(ctx, wp.seat)
 	}
-	err := s.cfg.WatchSeatRepo.WithLiveSeat(ctx, wp.seat.AccountID, wp.seat.ID, func(ctx context.Context, _ pgx.Tx, live watchseat.Seat) error {
+	err := s.cfg.WatchSeatRepo.WithLiveSeat(ctx, wp.seat.AccountID, wp.seat.ID, func(ctx context.Context, tx pgx.Tx, live watchseat.Seat) error {
 		wp.seat = live
-		return promote(ctx)
+		hook := watchPromotionInSeatTx
+		if hook != nil {
+			if err := hook(ctx, false); err != nil {
+				return err
+			}
+		}
+		if err := promote(ctx, tx); err != nil {
+			return err
+		}
+		if hook != nil {
+			return hook(ctx, true)
+		}
+		return nil
 	})
 	if errors.Is(err, watchseat.ErrSeatRetired) || errors.Is(err, watchseat.ErrNotFound) {
 		return errWatchPromotionSeatRetired
@@ -345,7 +370,11 @@ func (s *Server) watchStageGuard(wp *watchPromotion, stageID uuid.UUID) func(ctx
 		}
 		for _, pw := range passed {
 			if pw.Repo != wp.seat.Repository {
-				return &watchPromotionRefusal{kind: watchRefuseCrossesRepository, passed: pw.StageID.String()}
+				// The refusal names no foreign stage, run or repository: the
+				// watch learns only that its promotion would pass another
+				// repository's waiter (the rule it is refused under), as
+				// watch_status withholds cross-repository host detail.
+				return &watchPromotionRefusal{kind: watchRefuseCrossesRepository}
 			}
 		}
 		ids := make([]string, 0, len(passed))
@@ -478,7 +507,7 @@ func (s *Server) writeWatchPromotionError(w http.ResponseWriter, r *http.Request
 		case watchRefuseCrossesRepository:
 			s.writeError(w, r, http.StatusForbidden, "watch_promotion_crosses_repository",
 				"this promotion would pass a waiter of another repository; the watch may reorder only its own repository's work. Nothing was changed",
-				map[string]any{"passed": ref.passed})
+				nil)
 		case watchRefuseHeldVerifyPass:
 			s.writeError(w, r, http.StatusForbidden, "watch_promotion_not_granted",
 				"the stage holds a merge-candidate verify pass (ADR-092 Q4); the watch may not promote a held verify pass", nil)

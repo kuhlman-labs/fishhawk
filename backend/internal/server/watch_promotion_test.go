@@ -535,14 +535,37 @@ func TestWatchStagePromote_PastCampaignHotfixPromotionRefused(t *testing.T) {
 }
 
 // P9: a passed waiter of another repository is refused even when it is not
-// promoted (so the promotion rule cannot mask it).
+// promoted (so the promotion rule cannot mask it). The refusal preserves
+// repository confidentiality (#6019 review 1aed9ba6): the foreign waiter's
+// stage id, run id and repository appear in neither the 403 body nor the
+// seat-readable watch_action_refused row. Counterfactual: put the foreign
+// stage id back into the refusal's details -> RED.
 func TestWatchStagePromote_CrossRepositoryWaiterRefused(t *testing.T) {
 	f := newWPFixture(t)
 	sw := f.stageWorld([]bool{false}, "other/repo")
-	wpWant(t, f.postStage(sw.stage.ID, f.asWatch), http.StatusForbidden, "watch_promotion_crosses_repository")
+	w := f.postStage(sw.stage.ID, f.asWatch)
+	wpWant(t, w, http.StatusForbidden, "watch_promotion_crosses_repository")
 	f.requireNothingCommitted(t, sw.p.ID, CategoryStageConcurrencyPromoted, f.cs.recordCalls)
 	if n := f.allRefusals(); n != 1 {
 		t.Errorf("refusal rows = %d, want 1", n)
+	}
+	foreign := []string{sw.sIDs[0].String(), sw.passed[0].ID.String(), "other/repo"}
+	for _, id := range foreign {
+		if strings.Contains(w.Body.String(), id) {
+			t.Errorf("403 body discloses foreign %q: %s", id, w.Body.String())
+		}
+	}
+	f.aud.auditFake.mu.Lock()
+	defer f.aud.auditFake.mu.Unlock()
+	for _, p := range f.aud.globalAppended {
+		if p.Category != auditWatchActionRefused {
+			continue
+		}
+		for _, id := range foreign {
+			if strings.Contains(string(p.Payload), id) {
+				t.Errorf("refusal row discloses foreign %q: %s", id, p.Payload)
+			}
+		}
 	}
 }
 

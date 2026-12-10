@@ -218,7 +218,8 @@ func (s *Server) handleMergeQueuePromote(w http.ResponseWriter, r *http.Request)
 		p, err = promoter.Promote(ctx, req)
 	} else {
 		req.Guard = s.watchMergeQueueGuard(wp)
-		err = s.watchPromotionCommit(ctx, wp, func(ctx context.Context) error {
+		err = s.watchPromotionCommit(ctx, wp, func(ctx context.Context, tx pgx.Tx) error {
+			req.Tx = tx // one connection: the seat transaction (T2)
 			var perr error
 			p, perr = promoter.Promote(ctx, req)
 			return perr

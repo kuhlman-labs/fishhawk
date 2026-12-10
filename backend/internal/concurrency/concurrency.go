@@ -388,6 +388,15 @@ type PromoteRequest struct {
 	// written and Record is not called. Guard with PlaceBehindPromoted is
 	// ErrInvalidRequest.
 	Guard func(ctx context.Context, tx pgx.Tx, passed []PassedWaiter) error
+	// Tx is OPTIONAL. When non-nil, the Postgres store runs the promotion on
+	// a savepoint of Tx (pgx.BeginFunc on Tx) instead of beginning its own
+	// transaction on the pool: it takes no second connection, and the
+	// promotion commits or rolls back with the caller's transaction. The
+	// watch promote passes WithLiveSeat's transaction (#6019, approval
+	// condition T2). Tx's tenant GUC, when set, applies to the promotion's
+	// statements; their account scoping stays explicit. The memory store
+	// ignores it.
+	Tx pgx.Tx
 }
 
 // PassedWaiter is one fresh waiter a promote passes: strictly ahead of the

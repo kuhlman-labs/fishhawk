@@ -660,7 +660,9 @@ next `After` until a short page (`TestReadAfterSequence_AscendingPagesComplete`:
 each returned once). There is no time window. A sweep that pages every
 matching row from `After` 0 each tick reads cost linear in all rows of the
 registered categories (the actor prefix filters within them); this read adds
-no index.
+no index. The act-notice sweep sets aside, in memory until restart, a pair
+whose claim append failed `holdNoticeMaxAttempts` times, so an unappendable
+recipient cannot keep its act open and its notice rows re-read every tick.
 
 **Never persist a watermark.** `sequence` is a BIGSERIAL: values are
 allocated at insert but transactions commit in any order, so a row with a

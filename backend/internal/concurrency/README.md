@@ -870,7 +870,12 @@ A step-6 guard miss after the Guard admitted is still the no-op answer.
 The Guard's reads must run on the `tx` it is handed, never on another pooled
 connection while the group locks are held, so a guarded promote uses ONE
 connection (`TestPromote_GuardOnSmallPoolCompletes`: six guarded promotes and
-an admission on a 3-connection pool all complete). A Guard with
+an admission on a 3-connection pool all complete). `PromoteRequest.Tx`, when
+set, runs the promotion on a savepoint of the caller's transaction instead
+of a new one on the pool: no second connection, and it commits or rolls back
+with the caller. The watch promote passes `WithLiveSeat`'s transaction
+(server `TestWatchTraffic_SaturatedPoolWatchPromotesProgress`,
+`TestWatchTraffic_SeatTxFailureRollsBackPromotion`). A Guard with
 `PlaceBehindPromoted` (ADR-094 A7's head-of-line placement) is
 `ErrInvalidRequest` before any SQL (`TestPromote_GuardWithBehindPromotedInvalid`).
 

@@ -34570,7 +34570,8 @@ paths:
         row. A watch act's row adds `seat_id`, `seat_generation`, `passed`
         (entry ids) and `notice_runs` (the promoted run and every passed run),
         and each run in `notice_runs` is owed an operator notice. The
-        `merge_queue_promoted` category is withheld from run-bound readers.
+        `merge_queue_promoted` category is withheld from run-bound readers
+        and from callers lacking `read:audit`.
       tags: [runs]
       parameters:
         - { name: run_id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
@@ -35323,7 +35324,8 @@ paths:
         `holders` empty. A watch act's row adds `seat_id`, `seat_generation`,
         `passed` (stage ids) and `notice_runs`; each run in `notice_runs` is
         owed an operator notice. The `stage_concurrency_promoted` category is
-        withheld from run-bound readers.
+        withheld from run-bound readers and from callers lacking
+        `read:audit`.
       tags: [stages]
       parameters:
         - { name: stage_id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }

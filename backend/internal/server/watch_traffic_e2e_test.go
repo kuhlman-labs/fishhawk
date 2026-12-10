@@ -13,6 +13,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -473,9 +474,10 @@ func TestWatchTraffic_MergeQueueActNextAdmissionOnly(t *testing.T) {
 	}
 }
 
-// T2 (approval condition T2): the Guard reads on the store's own
-// transaction, so one watch act holds at most the seat connection plus the
-// promote connection. On a MaxConns=3 pool, two concurrent watch promotes
+// T2 (approval condition T2): the promotion and the Guard's reads run on the
+// seat's transaction, so one watch act holds ONE connection (within T2's
+// bound of the seat connection plus the promote connection). On a MaxConns=3
+// pool, two concurrent watch promotes
 // and one non-watch promote of the same base all complete, none hitting
 // its context deadline.
 func TestWatchTraffic_SmallPoolConcurrentPromotes(t *testing.T) {
@@ -529,4 +531,196 @@ func TestWatchTraffic_SmallPoolConcurrentPromotes(t *testing.T) {
 			t.Errorf("promote did not complete cleanly: %s", r)
 		}
 	}
+}
+
+// smallWatchPool opens a pgtest pool capped at conns connections.
+func smallWatchPool(t *testing.T, conns int32) *pgxpool.Pool {
+	t.Helper()
+	cfg, err := pgxpool.ParseConfig(pgtest.NewURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.MaxConns = conns
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("open pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
+}
+
+// watchSeatTxBarrier installs watchPromotionInSeatTx so each of n watch
+// promotes, before its store promote, waits INSIDE its seat transaction
+// (holding that connection) until all n hold one, or 5s pass. Restored on
+// cleanup.
+func watchSeatTxBarrier(t *testing.T, n int) {
+	t.Helper()
+	var mu sync.Mutex
+	arrived := 0
+	all := make(chan struct{})
+	prev := watchPromotionInSeatTx
+	watchPromotionInSeatTx = func(ctx context.Context, promoted bool) error {
+		if promoted {
+			return nil
+		}
+		mu.Lock()
+		arrived++
+		if arrived == n {
+			close(all)
+		}
+		mu.Unlock()
+		select {
+		case <-all:
+		case <-time.After(5 * time.Second):
+		case <-ctx.Done():
+		}
+		return nil
+	}
+	t.Cleanup(func() { watchPromotionInSeatTx = prev })
+}
+
+// postAll sends every path concurrently as the watch bearer under ctx, then
+// drains the detached notice delivery once.
+func (f *watchTrafficE2E) postAll(ctx context.Context, paths []string, bearer string) []*httptest.ResponseRecorder {
+	out := make([]*httptest.ResponseRecorder, len(paths))
+	var wg sync.WaitGroup
+	for i, path := range paths {
+		wg.Add(1)
+		go func(i int, path string) {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"reason":"WATCH-REASON unblocks the line"}`)).WithContext(ctx)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+bearer)
+			w := httptest.NewRecorder()
+			f.srv.Handler().ServeHTTP(w, req)
+			out[i] = w
+		}(i, path)
+	}
+	wg.Wait()
+	f.srv.bgWatchActNotices.Wait()
+	return out
+}
+
+// #6019 review 10b3530e / 33b3171f / c2c8e0e7 (approval condition T2): a
+// COMPLETE watch promote (bearer auth, the seat's WithLiveSeat transaction,
+// the store promote with its in-transaction Guard, the act row, notice
+// delivery) holds ONE pooled connection and never waits for a second while
+// holding it. On a MaxConns=3 pool, three concurrent watch promotes each
+// park inside their seat transaction until all three hold one (every pooled
+// connection is then a seat transaction), and all three still complete
+// before the deadline with an answer, never a 5xx. Counterfactual: drop the
+// PromoteRequest.Tx handoff (the store begins its own transaction on the
+// pool) -> each seat transaction waits for a connection none can release
+// and the deadline expires: RED. One subtest per store.
+func TestWatchTraffic_SaturatedPoolWatchPromotesProgress(t *testing.T) {
+	const conns = 3
+	check := func(t *testing.T, f *watchTrafficE2E, paths []string, bearer string) {
+		t.Helper()
+		watchSeatTxBarrier(t, len(paths))
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		results := f.postAll(ctx, paths, bearer)
+		if ctx.Err() != nil {
+			t.Fatalf("a watch promote hit the context deadline on a saturated pool: %v", ctx.Err())
+		}
+		for i, w := range results {
+			// A later watch promote may be refused past an earlier act (a
+			// guardrail answer); every call must complete, never a 5xx.
+			if w.Code != http.StatusOK && f.code(w) != "watch_promotion_past_human_promotion" {
+				t.Errorf("watch promote %d = %d %s", i, w.Code, w.Body.String())
+			}
+		}
+	}
+	t.Run("merge queue", func(t *testing.T) {
+		f := newWatchTrafficE2E(t, smallWatchPool(t, conns))
+		bearer, _ := f.seat(watchseat.GrantPromotion)
+		var paths []string
+		for i := 0; i < conns+1; i++ {
+			_, r := f.entry("held", 50-i*10)
+			if i > 0 {
+				paths = append(paths, f.mqPromotePath(r))
+			}
+		}
+		check(t, f, paths, bearer)
+	})
+	t.Run("stage", func(t *testing.T) {
+		f := newWatchTrafficE2E(t, smallWatchPool(t, conns))
+		bearer, _ := f.seat(watchseat.GrantPromotion)
+		f.admitted(f.stage("other/holder-repo", run.StageTypeImplement), hostBody("h1"))
+		var paths []string
+		for i := 0; i < conns+1; i++ {
+			st := f.impl()
+			f.queued(st, hostBody("h1"))
+			if i > 0 {
+				paths = append(paths, "/v0/stages/"+st.ID.String()+"/concurrency/promote")
+			}
+		}
+		check(t, f, paths, bearer)
+	})
+}
+
+// #6019 review b6d1b94c: the promotion commits WITH the seat transaction. A
+// seat transaction that fails after the store's Promote returned (the
+// watchPromotionInSeatTx hook stands in for a failed seat COMMIT or a
+// dropped seat connection) leaves nothing committed: no order key, no act
+// row, no notice, so the 500 "rolled back; the order is unchanged" answer is
+// true. Counterfactual: drop the PromoteRequest.Tx handoff -> the promote
+// commits on its own connection before the seat transaction fails, and the
+// order key and the act row persist: RED. One subtest per store.
+func TestWatchTraffic_SeatTxFailureRollsBackPromotion(t *testing.T) {
+	failAfterPromote := func(t *testing.T) {
+		prev := watchPromotionInSeatTx
+		watchPromotionInSeatTx = func(_ context.Context, promoted bool) error {
+			if promoted {
+				return errors.New("the seat transaction fails after the promote")
+			}
+			return nil
+		}
+		t.Cleanup(func() { watchPromotionInSeatTx = prev })
+	}
+	t.Run("merge queue", func(t *testing.T) {
+		f := newWatchTrafficE2E(t, nil)
+		bearer, _ := f.seat(watchseat.GrantPromotion)
+		a, _ := f.entry("held", 30)
+		b, bRun := f.entry("held", 20)
+		failAfterPromote(t)
+		w := f.post(context.Background(), f.mqPromotePath(bRun), bearer)
+		if w.Code != http.StatusInternalServerError || f.code(w) != mqPromoteCodeFailed {
+			t.Fatalf("watch promote = %d %s, want 500 %s", w.Code, w.Body.String(), mqPromoteCodeFailed)
+		}
+		if f.entryOrderKeySet(bRun) {
+			t.Error("the order key committed although the seat transaction rolled back")
+		}
+		if got := f.heldOrder(); !samePositions(got, []uuid.UUID{a, b}) {
+			t.Errorf("held order = %v, want unchanged [A B]", got)
+		}
+		if n := f.scalar(`SELECT count(*)::text FROM audit_entries WHERE category = $1`, CategoryMergeQueuePromoted); n != "0" {
+			t.Errorf("merge_queue_promoted rows = %s, want 0", n)
+		}
+		if n := f.totalSends(); n != 0 {
+			t.Errorf("notices sent = %d, want 0", n)
+		}
+	})
+	t.Run("stage", func(t *testing.T) {
+		f := newWatchTrafficE2E(t, nil)
+		bearer, _ := f.seat(watchseat.GrantPromotion)
+		f.admitted(f.stage("other/holder-repo", run.StageTypeImplement), hostBody("h1"))
+		first, last := f.impl(), f.impl()
+		f.queued(first, hostBody("h1"))
+		f.queued(last, hostBody("h1"))
+		failAfterPromote(t)
+		w := f.post(context.Background(), "/v0/stages/"+last.ID.String()+"/concurrency/promote", bearer)
+		if w.Code != http.StatusInternalServerError || f.code(w) != promoteCodeFailed {
+			t.Fatalf("watch promote = %d %s, want 500 %s", w.Code, w.Body.String(), promoteCodeFailed)
+		}
+		if n := f.scalar(`SELECT count(*)::text FROM stage_concurrency_slots WHERE stage_id = $1 AND order_key IS NOT NULL`, last.ID); n != "0" {
+			t.Errorf("keyed slot rows = %s, want 0 (the order key rolled back)", n)
+		}
+		if rows := f.promotedRows(); len(rows) != 0 {
+			t.Errorf("stage_concurrency_promoted rows = %+v, want none", rows)
+		}
+		if n := f.totalSends(); n != 0 {
+			t.Errorf("notices sent = %d, want 0", n)
+		}
+	})
 }

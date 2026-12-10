@@ -504,7 +504,12 @@ decides INSIDE the base serialization and a refusal rolls everything back.
   holds the base lock); a read on another pooled connection could wait on a
   connection the lock's waiters hold. A guarded promote therefore uses ONE
   connection (`TestPromote_GuardOnSmallPoolCompletes`: six guarded promotes
-  and an Enqueue on a 3-connection pool all complete).
+  and an Enqueue on a 3-connection pool all complete). `PromoteRequest.Tx`,
+  when set, runs the promotion on a savepoint of the caller's transaction
+  instead of a new one on the pool: no second connection, and it commits or
+  rolls back with the caller. The watch promote passes `WithLiveSeat`'s
+  transaction (server `TestWatchTraffic_SaturatedPoolWatchPromotesProgress`,
+  `TestWatchTraffic_SeatTxFailureRollsBackPromotion`).
 
 ### Withdraw intent
 

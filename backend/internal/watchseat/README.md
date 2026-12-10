@@ -95,8 +95,9 @@ the mux.
   (`backend/internal/server/docs/dispatch.md`). The two promotion entries
   are live since #6019: each handler's watch arm (in-flight pass, latest
   non-agent or unrecorded promotion, cross-repository waiter, held verify
-  pass, grant) decides inside the store's transaction and commits under the
-  live seat (`backend/internal/server/watch_promotion.go`); the stage route
+  pass, grant) decides inside the store's promotion, which runs on the live
+  seat's own transaction (one connection; it commits or rolls back with the
+  seat lock) (`backend/internal/server/watch_promotion.go`); the stage route
   is `payload` bound, so that arm binds the stage's run to the seat's
   repository (403 `watch_repository_mismatch`). `pending` entries are the
   existing routes of grant verbs that later E116 items ship. They are refused `watch_verb_unavailable` for every

@@ -50,7 +50,8 @@ package server
 // condition T4), because the reason is free text that may name other runs.
 // Evidence is exactly [{audit_entry: act sequence}, {run: recipient}]: no
 // other run id enters a notice, and the cross-run detail is read by reference
-// through the act row, which reads.go withholds from run-bound readers.
+// through the act row, which reads.go withholds from run-bound readers and
+// from callers lacking read:audit.
 //
 // DELIVERY PATHS. Inline: startWatchActNoticeDelivery, DETACHED on a
 // bgWatchActNotices goroutine with a watchActNoticeDetachedBudget budget;
@@ -68,7 +69,15 @@ package server
 // abandoned without sending on partial data; the next tick retries from
 // sequence 0. The settled set (acts whose every recipient is sent or
 // exhausted) is in memory only and never persisted as a watermark: sequence
-// is a BIGSERIAL, so allocation order is not commit order.
+// is a BIGSERIAL, so allocation order is not commit order. An UNAPPENDABLE
+// pair (its claim append failed on holdNoticeMaxAttempts sweep passes, e.g. a
+// notice_runs id with no run row) is set aside in memory: logged once at
+// ERROR, no longer owed for the rest of the sweep goroutine's life, so its act
+// can settle and stops pinning the notice read. A failed claim append spends
+// no attempt, so without this bound such a pair would be retried, and its
+// act's notice rows re-read, on every tick forever. Nothing durable records
+// the set-aside: after a restart the pair is derived again from its act row
+// and gets the same bounded tries.
 
 import (
 	"context"
@@ -89,7 +98,8 @@ import (
 
 // CategoryWatchActNotice is the durable claim / outcome protocol of one
 // mandatory watch-act notice, on the recipient run's chain
-// (watchActNoticePayload). Withheld from run-bound readers.
+// (watchActNoticePayload). Withheld from run-bound readers and from callers
+// lacking read:audit.
 const CategoryWatchActNotice = "watch_act_notice"
 
 // watchActCategories is the registry of watch act categories: a row of one of
@@ -322,6 +332,9 @@ type watchActDelivery struct {
 	Recipient    uuid.UUID
 	Phase        string
 	CrewSequence int64
+	// ClaimAppendFailed reports the claim's guarded append failed (an
+	// infrastructure error, not a lost claim): nothing was claimed or sent.
+	ClaimAppendFailed bool
 }
 
 // watchActReport is one deliverWatchActNotices pass. Claims counts the
@@ -426,6 +439,7 @@ func (s *Server) deliverWatchActNotice(ctx context.Context, ga audit.GuardedChai
 	}
 	if err != nil {
 		s.watchActNoticeWarn(ctx, "watch act notice: claim append failed; retried next pass", act, rcpt, err)
+		d.ClaimAppendFailed = true
 		return d, false
 	}
 	if budget != nil {
@@ -571,14 +585,39 @@ func (s *Server) startWatchActNoticeDelivery(ctx context.Context, act *audit.Ent
 // returned (tests).
 func (s *Server) waitWatchActNotices() { s.bgWatchActNotices.Wait() }
 
-// watchActSweepState is the sweep goroutine's in-memory settled set: act
-// sequences whose every recipient is sent or exhausted. Never persisted.
+// watchActSweepState is the sweep goroutine's in-memory state, never
+// persisted: the settled set (act sequences whose every recipient is sent,
+// exhausted or set aside), each pair's failed claim appends, and the pairs
+// set aside as unappendable after holdNoticeMaxAttempts of them.
 type watchActSweepState struct {
-	settled map[int64]bool
+	settled       map[int64]bool
+	claimFailures map[watchActPairKey]int
+	setAside      map[watchActPairKey]bool
 }
 
 func newWatchActSweepState() *watchActSweepState {
-	return &watchActSweepState{settled: map[int64]bool{}}
+	return &watchActSweepState{settled: map[int64]bool{}, claimFailures: map[watchActPairKey]int{}, setAside: map[watchActPairKey]bool{}}
+}
+
+// noteDeliveries counts one act's failed claim appends per pair; the
+// holdNoticeMaxAttempts-th sets the pair aside with one ERROR.
+func (st *watchActSweepState) noteDeliveries(ctx context.Context, s *Server, act int64, ds []watchActDelivery) {
+	for _, d := range ds {
+		if !d.ClaimAppendFailed {
+			continue
+		}
+		k := watchActPairKey{act: act, recipient: d.Recipient}
+		st.claimFailures[k]++
+		if st.claimFailures[k] < holdNoticeMaxAttempts {
+			continue
+		}
+		delete(st.claimFailures, k)
+		st.setAside[k] = true
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelError,
+			"watch act notice sweep: the claim could not be appended; the obligation is set aside until restart and its notice is NOT delivered",
+			slog.String("run_id", d.Recipient.String()), slog.Int64("act_sequence", act),
+			slog.Int("failed_claim_appends", holdNoticeMaxAttempts))
+	}
 }
 
 // watchActSweepTick is one tick's counts (logging and tests).
@@ -716,8 +755,9 @@ func (s *Server) sweepWatchActNotices(ctx context.Context, st *watchActSweepStat
 		}
 		var owed []uuid.UUID
 		for _, rcpt := range act.recipients {
-			ps := watchActNoticeStateOf(byPair[watchActPairKey{act: e.Sequence, recipient: rcpt}], e.Sequence)
-			if !ps.sent && !ps.exhausted {
+			k := watchActPairKey{act: e.Sequence, recipient: rcpt}
+			ps := watchActNoticeStateOf(byPair[k], e.Sequence)
+			if !ps.sent && !ps.exhausted && !st.setAside[k] {
 				owed = append(owed, rcpt)
 			}
 		}
@@ -738,6 +778,7 @@ func (s *Server) sweepWatchActNotices(ctx context.Context, st *watchActSweepStat
 				slog.Int64("act_sequence", e.Sequence), slog.String("error", err.Error()))
 			continue
 		}
+		st.noteDeliveries(ctx, s, e.Sequence, rep.Deliveries)
 		tick.Claims += rep.Claims
 		tick.Deferred += rep.Deferred
 	}

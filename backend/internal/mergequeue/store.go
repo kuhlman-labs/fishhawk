@@ -1870,7 +1870,13 @@ func (s *PostgresStore) Promote(ctx context.Context, req PromoteRequest) (Promot
 		return Promotion{}, fmt.Errorf("%w: a Record callback is required (a promotion never commits unaudited)", ErrInvalidRequest)
 	}
 	var out Promotion
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	var db interface {
+		Begin(context.Context) (pgx.Tx, error)
+	} = s.pool
+	if req.Tx != nil { // the caller's transaction: a savepoint, no second connection
+		db = req.Tx
+	}
+	err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
 		var err error
 		out, err = s.promoteTx(ctx, tx, req)
 		return err

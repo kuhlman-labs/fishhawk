@@ -739,6 +739,15 @@ type PromoteRequest struct {
 	// no-change paths (already at the promote target) and the no-room refusal
 	// never call it.
 	Guard func(ctx context.Context, tx pgx.Tx, c PromoteCheck) error
+	// Tx is OPTIONAL. When non-nil, the Postgres store runs the promotion on
+	// a savepoint of Tx (pgx.BeginFunc on Tx) instead of beginning its own
+	// transaction on the pool: it takes no second connection, and the
+	// promotion commits or rolls back with the caller's transaction. The
+	// watch promote passes WithLiveSeat's transaction (#6019, approval
+	// condition T2). Tx's tenant GUC, when set, applies to the promotion's
+	// statements; their account scoping stays explicit. The memory store
+	// ignores it.
+	Tx pgx.Tx
 }
 
 // PromoteCheck is what a promote Guard decides on.

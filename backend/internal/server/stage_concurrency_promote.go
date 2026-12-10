@@ -233,9 +233,10 @@ func (s *Server) handlePromoteQueuedStage(w http.ResponseWriter, r *http.Request
 		if !s.watchStagePrecheck(w, r, id, wp, stageID) {
 			return
 		}
-		err = s.watchPromotionCommit(r.Context(), wp, func(ctx context.Context) error {
+		err = s.watchPromotionCommit(r.Context(), wp, func(ctx context.Context, tx pgx.Tx) error {
 			var perr error
-			p, auditSeq, perr = s.promoteQueuedStageCore(ctx, concurrency.PromoteRequest{StageID: stageID, Guard: s.watchStageGuard(wp, stageID)},
+			// Tx: one connection, the seat transaction (T2).
+			p, auditSeq, perr = s.promoteQueuedStageCore(ctx, concurrency.PromoteRequest{StageID: stageID, Guard: s.watchStageGuard(wp, stageID), Tx: tx},
 				reason, actorKindForSubject(id.Subject), id.Subject, wp)
 			return perr
 		})

@@ -906,6 +906,44 @@ func TestWatchActReadPolicy_RunBoundWithheld(t *testing.T) {
 	}
 }
 
+// #6019 review e3bb46bc / b60d96f2: the watch-act categories are withheld
+// from every caller lacking read:audit, not only from run-bound tokens: an
+// anonymous caller (a run-bound agent that omits its bearer on an
+// untenanted run) and a same-account bearer without read:audit read neither
+// the three categories nor B's id, through the per-run and the global read,
+// category named or not, and keep the unrelated row. Counterfactual: drop
+// isWatchActDetailCategory from withholdRestrictedAuditWithoutScope -> the
+// rows and B's id return.
+func TestWatchActReadPolicy_ScopelessAndAnonymousWithheld(t *testing.T) {
+	for name, id := range map[string]Identity{
+		"anonymous":            {},
+		"bearer no read:audit": {Subject: "github:dev", TokenID: "tok-dev", Scopes: []string{"read:runs"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, a, b := watchActReadFixture(t)
+			if hasAuditReadScope(id) {
+				t.Fatalf("fixture holds read:audit")
+			}
+			for _, global := range []bool{false, true} {
+				for _, category := range append([]string{""}, watchActWithheld...) {
+					got, body := watchActRead(t, f, a, id, global, category)
+					for _, c := range watchActWithheld {
+						if got[c] != 0 {
+							t.Errorf("global=%v category=%q: read returned %s", global, category, c)
+						}
+					}
+					if strings.Contains(body, b.String()) {
+						t.Errorf("global=%v category=%q: body names run B", global, category)
+					}
+					if category == "" && got[watchActUnrelatedCategory] != 1 {
+						t.Errorf("global=%v: read lost an unrelated row: %v", global, got)
+					}
+				}
+			}
+		})
+	}
+}
+
 // B15 (C5): the withholding is wholesale: a human promotion row on A's own
 // chain is withheld from A's run-bound token and readable by the operator.
 func TestWatchActReadPolicy_HumanPromotionRowsWithheldFromRunBound(t *testing.T) {
@@ -1256,6 +1294,53 @@ func TestWatchActNoticeSweep_BudgetDefersLaterActs(t *testing.T) {
 	w.sweepOnce(st)
 	if ph := w.phases(second, act2.Sequence); ph[holdNoticePhaseSent] != 1 {
 		t.Fatalf("tick 2 phases = %v, want the deferred act sent", ph)
+	}
+}
+
+// watchActAppendRefusedFor is a guarded appender that refuses every append
+// on one run's chain, as a notice_runs id with no run row would, and counts
+// those attempts.
+type watchActAppendRefusedFor struct {
+	*holdNoticeAudit
+	bad      uuid.UUID
+	attempts *int
+}
+
+func (a watchActAppendRefusedFor) AppendChainedGuarded(ctx context.Context, p audit.ChainAppendParams, guard audit.AppendGuard) (*audit.Entry, error) {
+	if p.RunID == a.bad {
+		*a.attempts++
+		return nil, errHoldFault
+	}
+	return a.holdNoticeAudit.AppendChainedGuarded(ctx, p, guard)
+}
+
+// #6019 review 792e7751: a recipient whose claim can never be appended (a
+// failed claim append spends no attempt) is set aside after
+// holdNoticeMaxAttempts sweep passes with one ERROR, so its act settles and
+// later ticks neither retry it nor re-read its notices. The other recipient
+// is sent once. Counterfactual: drop the set-aside check from the owed set
+// -> the pair is retried on every tick and the act never settles: RED.
+func TestWatchActNoticeSweep_UnappendableClaimSetAside(t *testing.T) {
+	w := newWatchActFixture(t)
+	p, bad := uuid.New(), uuid.New()
+	act := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", p, w.clock().Add(-time.Hour), "r", []uuid.UUID{p, bad})
+	attempts := 0
+	w.s.cfg.AuditRepo = watchActAppendRefusedFor{holdNoticeAudit: w.aud, bad: bad, attempts: &attempts}
+	st := newWatchActSweepState()
+	for i := 0; i < holdNoticeMaxAttempts+3; i++ {
+		w.sweepOnce(st)
+	}
+	if attempts != holdNoticeMaxAttempts {
+		t.Errorf("claim appends on the unappendable chain = %d, want %d", attempts, holdNoticeMaxAttempts)
+	}
+	if !st.settled[act.Sequence] {
+		t.Error("the act never settled: the unappendable pair keeps it open")
+	}
+	if n := strings.Count(w.log.String(), "set aside until restart"); n != 1 {
+		t.Errorf("set-aside ERROR logged %d times, want 1:\n%s", n, w.log.String())
+	}
+	if ph := w.phases(p, act.Sequence); ph[holdNoticePhaseSent] != 1 || len(w.sender.all()) != 1 {
+		t.Errorf("deliverable recipient phases = %v sends = %d, want sent once", ph, len(w.sender.all()))
 	}
 }
 

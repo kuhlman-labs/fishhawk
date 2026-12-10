@@ -2117,12 +2117,14 @@ ADR-093 D4 plus the D2 promote verb (E87.6 / [#4297](https://github.com/kuhlman-
   unchanged (no Guard, no new payload keys, no notice). Before the store: 401
   `watch_seat_invalid` (a watch subject with no resolved seat on the
   context) and 403 `watch_grant_not_held` (defense in depth behind the
-  fence). The store's promote then runs INSIDE `WatchSeatRepo.WithLiveSeat`
-  (a seat retired first answers 401 `watch_seat_retired`, nothing recorded)
-  with `PromoteRequest.Guard` (mergequeue README § "Promote guard"), which
+  fence). The store's promote then runs INSIDE `WatchSeatRepo.WithLiveSeat`,
+  ON its transaction (`PromoteRequest.Tx`, a savepoint; a seat retired first
+  answers 401 `watch_seat_retired`, nothing recorded), so the order key, the
+  act row and the seat lock commit or roll back together, with
+  `PromoteRequest.Guard` (mergequeue README § "Promote guard"), which
   decides under the base lock on the complete passed set and reads only on
-  the transaction it is handed, so one act holds at most two connections
-  (the seat connection plus the promote connection). Refusals, each rolling
+  the transaction it is handed, so one act holds ONE connection and never
+  waits for a second while holding it. Refusals, each rolling
   the promotion back: 403 `watch_promotion_invalidates_pass` (a non-empty
   ADR-150 D4 invalidation set: the watch never cancels an in-flight pass;
   `details.invalidated_run_ids`); 403 `watch_promotion_past_human_promotion`
