@@ -1158,3 +1158,38 @@ func TestKnownCategories_MergeWindow(t *testing.T) {
 		}
 	}
 }
+
+// TestKnownCategories_WatchClearanceAnswered pins the E5717.1 / #6036 watch
+// clearance answer row (server/watch_clearance_audit.go). An unregistered
+// category reddens TestKnownCategoriesCoversEmittedCategories once phase 2
+// (#6037) emits it and is un-awaitable through fishhawk_await_audit. Its
+// registry line must say INTERNAL, name its run-bound withhold and mark it
+// interim under ADR-106 pending the #4599 registry flag (server/reads.go's
+// withholdDispatchHoldDetailFromRunBound enforces the withhold; the HTTP pin
+// is server's TestWatchClearanceAnswered_WithheldFromRunBound).
+//
+// Counterfactual: delete the map entry, or drop INTERNAL, the withhold phrase
+// or the interim ADR-106 / #4599 marker from its comment, and this test goes
+// RED naming it.
+func TestKnownCategories_WatchClearanceAnswered(t *testing.T) {
+	const c = "watch_clearance_answered"
+	if !IsKnownCategory(c) {
+		t.Fatalf("%s is not in KnownCategories; fishhawk_await_audit would reject a wait armed on it", c)
+	}
+	src, err := os.ReadFile("categories.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var line string
+	for _, l := range strings.Split(string(src), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(l), strconv.Quote(c)+":") {
+			line = l
+			break
+		}
+	}
+	for _, want := range []string{"INTERNAL", "WITHHELD from run-bound readers", "readable by the watch seat", "interim ADR-106", "#4599"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("%s registry line = %q; want it to say %q", c, line, want)
+		}
+	}
+}

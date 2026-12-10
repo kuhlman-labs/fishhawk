@@ -15,6 +15,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/allstop"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/issuecomment"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
@@ -867,6 +868,9 @@ func (s *Server) handleListGlobalAudit(w http.ResponseWriter, r *http.Request) {
 	// ADR-106): withheld from a run-bound subject only, category-named read
 	// included.
 	entries = withholdDispatchHoldDetailFromRunBound(entries, IdentityFrom(r.Context()).Subject)
+	// Run-less crew_message_* rows (#6036, V4/L5; interim under ADR-106):
+	// withheld from a run-bound subject only, category-named read included.
+	entries = watchClearanceWithholdRunlessCrewFromRunBound(entries, IdentityFrom(r.Context()).Subject)
 	// Repository all stop rows (E116.1 / #5710, V4): withheld from an
 	// anonymous caller, category-named read included.
 	entries = withholdAllStopFromAnonymous(entries, IdentityFrom(r.Context()))
@@ -1112,6 +1116,15 @@ func withholdAllStopFromAnonymous(entries []*audit.Entry, id Identity) []*audit.
 // needs no entry here. A revert of #5714 keeps these entries: the rows
 // outlive it.
 //
+// `watch_clearance_answered` (#6036, R6f/V9) is withheld on the same interim
+// footing: the clearance's answer row names other runs (the overlapping
+// peers and the stale and excluded until_merged targets). It carries no path
+// and no untenanted id (watchClearanceAnsweredFrom), so unlike
+// plan_scope_overlap it stays readable by the watch seat that acts on it. It
+// is guarded by TestWatchClearanceAnswered_WithheldFromRunBound. A revert of
+// #6036 keeps this entry and the category registration: answer rows written
+// after phase 2 (#6037) outlive it.
+//
 // A watch seat (`watch/<repository>`) is deliberately NOT withheld here,
 // unlike withholdScopeOverlapFromRunBound: the seat reads its own holds. It
 // is guarded by TestAuditReads_RunBoundWithholdsHoldSetAndNotice. A rollback
@@ -1134,7 +1147,49 @@ func withholdDispatchHoldDetailFromRunBound(entries []*audit.Entry, subject stri
 			// interim under ADR-106 (#5714; #4599 registry flag follow-up)
 			e.Category == CategoryRunDispatchHoldNotice ||
 			// interim under ADR-106 (#5714; #4599 registry flag follow-up)
-			e.Category == CategoryRunDispatchHoldDelayEscalated) {
+			e.Category == CategoryRunDispatchHoldDelayEscalated ||
+			// interim under ADR-106 (#6036; #4599 registry flag follow-up)
+			e.Category == CategoryWatchClearanceAnswered) {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// watchClearanceWithholdRunlessCrewFromRunBound drops every RUN-LESS
+// (RunID nil) crew_message_sent, crew_message_delivered,
+// crew_message_disposed and crew_message_escalated entry when subject is a
+// run-bound agent token (the isRunBoundSubject prefix match), for the global
+// feed GET /v0/audit (#6036, V4/L5). A run-less crew row is anchored on a
+// repository, an account or a campaign, and the crew read route already
+// refuses every run-less anchor to a run-bound token
+// (writeCrossRunCrewMessage, cross_run_crew_message); the global feed was
+// the one read that still returned those rows to it. A run-ANCHORED crew row
+// is unaffected (the bearer's own run's messages stay readable), and a watch
+// seat, an operator and an anonymous caller get the input unchanged. No
+// payload is decoded, so a malformed row cannot leak (fail closed). Like
+// withholdScopeOverlapFromRunBound it is access control by subject, so
+// naming the category does not bypass it.
+//
+// interim under ADR-106 (#4599 registry flag follow-up). It is an input to
+// the #4599 registry design: this withhold is ANCHOR-CONDITIONED, and a
+// category-only readability flag cannot say "withhold only when run_id is
+// nil": the same four categories are run-bound readable on a run anchor.
+// The registry needs a per-anchor rule (or this filter stays beside it).
+// Guarded by TestWatchClearanceGlobalFeed_RunBoundWithholdsRunlessCrew. A
+// revert of #6036 keeps this filter: run-less crew rows outlive it.
+//
+// It returns a NEW slice and never filters in place: the input may be a
+// repository's shared backing array.
+func watchClearanceWithholdRunlessCrewFromRunBound(entries []*audit.Entry, subject string) []*audit.Entry {
+	if !isRunBoundSubject(subject) {
+		return entries
+	}
+	out := make([]*audit.Entry, 0, len(entries))
+	for _, e := range entries {
+		if e != nil && e.RunID == nil && (e.Category == crewmessage.CategorySent || e.Category == CategoryCrewMessageDelivered ||
+			e.Category == crewmessage.CategoryDisposed || e.Category == crewmessage.CategoryEscalated) {
 			continue
 		}
 		out = append(out, e)

@@ -8364,3 +8364,187 @@ func (s *Server) resolveApprovalBindingAssertions(ctx context.Context, runRow *r
 	}
 	return a
 }
+
+// Strict scope evidence for the watch clearance (E5717.1, #6036 R1, S2, V11).
+// The legacy loaders above are best-effort for the prompt path: a read failure
+// logs and yields nothing, a malformed plan walks to the parent, and a stage
+// lookup that cannot be verified folds the approval entry. The clearance must
+// never read "no scope" or "path removed" from a failed read, because either
+// can turn an overlap into a clearance. The clearance* loaders below mirror the
+// legacy scans exactly but return an error on every degraded branch;
+// clearanceResolveScope (scope_overlap.go) maps the error to evidence. The
+// legacy loaders are unchanged, so the prompt path is byte-identical.
+var (
+	// errClearanceScopeUnresolved: a repository the read needs is not wired
+	// (nil ArtifactRepo, RunRepo or AuditRepo) or the parent walk hit its
+	// depth cap, so the scope cannot be resolved. Evidence scope_unresolved.
+	errClearanceScopeUnresolved = errors.New("clearance scope unresolved")
+	// errClearancePlanMalformed: the run's newest standard_v1 plan artifact
+	// does not unmarshal. The strict loader stops here and never walks to the
+	// parent's plan. Evidence scope_read_failed.
+	errClearancePlanMalformed = errors.New("clearance plan artifact malformed")
+	// errClearanceStageUnverifiable: an approval entry's stage could not be
+	// verified as a plan stage (no run repository, no or unparseable stage_id,
+	// a GetStage error or nil stage, an empty stage type). Evidence
+	// scope_unresolved.
+	errClearanceStageUnverifiable = errors.New("clearance approval stage unverifiable")
+	// errClearanceApprovalUndecodable: an approval_submitted payload does not
+	// decode. Evidence scope_read_failed.
+	errClearanceApprovalUndecodable = errors.New("clearance approval payload undecodable")
+)
+
+// clearanceLoadApprovedPlanForRun is loadApprovedPlanForRun's strict twin: the
+// same ParentRunID walk bounded by retryPlanChainDepth, but a nil ArtifactRepo
+// or RunRepo and a depth cap are errClearanceScopeUnresolved, a malformed plan
+// is errClearancePlanMalformed (never a walk to the parent), and a GetRun
+// error is returned. (nil, nil) means no plan anywhere on the walk.
+func (s *Server) clearanceLoadApprovedPlanForRun(ctx context.Context, runID uuid.UUID) (*plan.Plan, error) {
+	if s.cfg.ArtifactRepo == nil || s.cfg.RunRepo == nil {
+		return nil, errClearanceScopeUnresolved
+	}
+	current := runID
+	for depth := 0; depth < retryPlanChainDepth; depth++ {
+		p, found, err := s.clearanceTryLoadPlanForRun(ctx, current)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			return p, nil
+		}
+		runRow, err := s.cfg.RunRepo.GetRun(ctx, current)
+		if err != nil {
+			return nil, fmt.Errorf("get run for parent walk: %w", err)
+		}
+		if runRow.ParentRunID == nil {
+			return nil, nil
+		}
+		current = *runRow.ParentRunID
+	}
+	return nil, fmt.Errorf("%w: parent walk from run %s hit depth cap %d", errClearanceScopeUnresolved, runID, retryPlanChainDepth)
+}
+
+// clearanceTryLoadPlanForRun is tryLoadPlanForRun's strict twin: it picks the
+// same artifact, but an artifact that does not unmarshal is
+// errClearancePlanMalformed instead of (nil, false, nil).
+func (s *Server) clearanceTryLoadPlanForRun(ctx context.Context, runID uuid.UUID) (*plan.Plan, bool, error) {
+	stages, err := s.cfg.RunRepo.ListStagesForRun(ctx, runID)
+	if err != nil {
+		return nil, false, fmt.Errorf("list stages for run: %w", err)
+	}
+	var planStageID uuid.UUID
+	for _, st := range stages {
+		if st.Type == run.StageTypePlan {
+			planStageID = st.ID
+			break
+		}
+	}
+	if planStageID == uuid.Nil {
+		return nil, false, nil
+	}
+	arts, err := s.cfg.ArtifactRepo.ListForStage(ctx, planStageID)
+	if err != nil {
+		return nil, false, fmt.Errorf("list plan stage artifacts: %w", err)
+	}
+	var picked *artifact.Artifact
+	for _, a := range arts {
+		if a.Kind != artifact.KindPlan {
+			continue
+		}
+		if a.SchemaVersion == nil || *a.SchemaVersion != "standard_v1" {
+			continue
+		}
+		if picked == nil || a.CreatedAt.After(picked.CreatedAt) {
+			picked = a
+		}
+	}
+	if picked == nil {
+		return nil, false, nil
+	}
+	var p plan.Plan
+	if err := json.Unmarshal(picked.Content, &p); err != nil {
+		return nil, false, fmt.Errorf("%w: run %s artifact %s: %v", errClearancePlanMalformed, runID, picked.ID, err)
+	}
+	return &p, true, nil
+}
+
+// clearanceApprovalEntryStageIsPlan is approvalEntryStageIsPlan's strict
+// twin. It answers (true, nil) for a plan stage and (false, nil) for a
+// positively resolved non-plan stage; every branch where the legacy filter
+// degrades and folds is errClearanceStageUnverifiable instead.
+func (s *Server) clearanceApprovalEntryStageIsPlan(ctx context.Context, entry *audit.Entry) (bool, error) {
+	if s.cfg.RunRepo == nil {
+		return false, fmt.Errorf("%w: no run repository", errClearanceStageUnverifiable)
+	}
+	var payload struct {
+		StageID string `json:"stage_id"`
+	}
+	if err := json.Unmarshal(entry.Payload, &payload); err != nil || payload.StageID == "" {
+		return false, fmt.Errorf("%w: entry %s carries no stage_id", errClearanceStageUnverifiable, entry.ID)
+	}
+	stageID, err := uuid.Parse(payload.StageID)
+	if err != nil {
+		return false, fmt.Errorf("%w: entry %s stage_id unparseable", errClearanceStageUnverifiable, entry.ID)
+	}
+	stage, err := s.cfg.RunRepo.GetStage(ctx, stageID)
+	if err != nil || stage == nil {
+		return false, fmt.Errorf("%w: entry %s stage %s lookup failed", errClearanceStageUnverifiable, entry.ID, stageID)
+	}
+	if stage.Type == "" {
+		return false, fmt.Errorf("%w: entry %s stage %s has an empty type", errClearanceStageUnverifiable, entry.ID, stageID)
+	}
+	return stage.Type == run.StageTypePlan, nil
+}
+
+// clearanceLoadApprovalAddScopeFiles is loadApprovalAddScopeFiles' strict
+// twin; see clearanceLoadApprovalScopeField.
+func (s *Server) clearanceLoadApprovalAddScopeFiles(ctx context.Context, runID uuid.UUID) ([]string, error) {
+	return s.clearanceLoadApprovalScopeField(ctx, runID, false)
+}
+
+// clearanceLoadApprovalRemoveScopeFiles is loadApprovalRemoveScopeFiles'
+// strict twin; see clearanceLoadApprovalScopeField.
+func (s *Server) clearanceLoadApprovalRemoveScopeFiles(ctx context.Context, runID uuid.UUID) ([]string, error) {
+	return s.clearanceLoadApprovalScopeField(ctx, runID, true)
+}
+
+// clearanceLoadApprovalScopeField runs the legacy newest-first scan for the
+// first approve entry with a non-empty add_scope_files (remove false) or
+// remove_scope_files (remove true) recorded on a plan stage. A nil AuditRepo
+// is errClearanceScopeUnresolved, a list error is returned wrapped, an
+// undecodable payload is errClearanceApprovalUndecodable and an unverifiable
+// stage is errClearanceStageUnverifiable; none of them is "no paths".
+func (s *Server) clearanceLoadApprovalScopeField(ctx context.Context, runID uuid.UUID, remove bool) ([]string, error) {
+	if s.cfg.AuditRepo == nil {
+		return nil, fmt.Errorf("%w: no audit repository", errClearanceScopeUnresolved)
+	}
+	entries, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, "approval_submitted")
+	if err != nil {
+		return nil, fmt.Errorf("list approval_submitted for run %s: %w", runID, err)
+	}
+	for i := len(entries) - 1; i >= 0; i-- {
+		var payload struct {
+			Decision         string   `json:"decision"`
+			AddScopeFiles    []string `json:"add_scope_files"`
+			RemoveScopeFiles []string `json:"remove_scope_files"`
+		}
+		if err := json.Unmarshal(entries[i].Payload, &payload); err != nil {
+			return nil, fmt.Errorf("%w: entry %s: %v", errClearanceApprovalUndecodable, entries[i].ID, err)
+		}
+		paths := payload.AddScopeFiles
+		if remove {
+			paths = payload.RemoveScopeFiles
+		}
+		if payload.Decision != "approve" || len(paths) == 0 {
+			continue
+		}
+		isPlan, err := s.clearanceApprovalEntryStageIsPlan(ctx, entries[i])
+		if err != nil {
+			return nil, err
+		}
+		if !isPlan {
+			continue
+		}
+		return paths, nil
+	}
+	return nil, nil
+}
