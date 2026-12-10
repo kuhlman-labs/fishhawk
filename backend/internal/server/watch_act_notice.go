@@ -69,15 +69,21 @@ package server
 // abandoned without sending on partial data; the next tick retries from
 // sequence 0. The settled set (acts whose every recipient is sent or
 // exhausted) is in memory only and never persisted as a watermark: sequence
-// is a BIGSERIAL, so allocation order is not commit order. An UNAPPENDABLE
-// pair (its claim append failed on holdNoticeMaxAttempts sweep passes, e.g. a
-// notice_runs id with no run row) is set aside in memory: logged once at
-// ERROR, no longer owed for the rest of the sweep goroutine's life, so its act
-// can settle and stops pinning the notice read. A failed claim append spends
-// no attempt, so without this bound such a pair would be retried, and its
-// act's notice rows re-read, on every tick forever. Nothing durable records
-// the set-aside: after a restart the pair is derived again from its act row
-// and gets the same bounded tries.
+// is a BIGSERIAL, so allocation order is not commit order. A failed claim
+// append spends no attempt and is classified by error IDENTITY, never by its
+// message: only a NON-RECOVERABLE failure counts, the recipient's run not
+// existing (the run store answers run.ErrNotFound for it after the append
+// failed). Every other append error (a write outage, a timeout, a read-only
+// failover, an unreadable run store) stays retryable, like the dispatch-hold
+// notices, spends no count and never sets the pair aside, so the notice is
+// delivered once the writes recover. A pair whose recipient run is missing on
+// holdNoticeMaxAttempts CONSECUTIVE sweep passes is set aside in memory:
+// logged once at ERROR, no longer owed for the rest of the sweep goroutine's
+// life, so its act can settle and stops pinning the notice read; any other
+// outcome for the pair (its claim appended, a retryable failure, a pre-check
+// answer) resets its count. Nothing durable records the set-aside: after a
+// restart the pair is derived again from its act row and gets the same
+// bounded tries.
 
 import (
 	"context"
@@ -93,6 +99,7 @@ import (
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
 
@@ -332,9 +339,11 @@ type watchActDelivery struct {
 	Recipient    uuid.UUID
 	Phase        string
 	CrewSequence int64
-	// ClaimAppendFailed reports the claim's guarded append failed (an
-	// infrastructure error, not a lost claim): nothing was claimed or sent.
-	ClaimAppendFailed bool
+	// RecipientMissing reports the claim's guarded append failed AND the run
+	// store answered run.ErrNotFound for the recipient: the one
+	// non-recoverable claim failure. Nothing was claimed or sent. Any other
+	// claim append failure leaves it false (retryable, counted by nobody).
+	RecipientMissing bool
 }
 
 // watchActReport is one deliverWatchActNotices pass. Claims counts the
@@ -438,8 +447,12 @@ func (s *Server) deliverWatchActNotice(ctx context.Context, ga audit.GuardedChai
 		return d, false
 	}
 	if err != nil {
+		if s.watchActRecipientMissing(ctx, rcpt) {
+			s.watchActNoticeWarn(ctx, "watch act notice: claim append failed and the recipient run does not exist", act, rcpt, err)
+			d.RecipientMissing = true
+			return d, false
+		}
 		s.watchActNoticeWarn(ctx, "watch act notice: claim append failed; retried next pass", act, rcpt, err)
-		d.ClaimAppendFailed = true
 		return d, false
 	}
 	if budget != nil {
@@ -463,6 +476,18 @@ func (s *Server) deliverWatchActNotice(ctx context.Context, ga audit.GuardedChai
 	}
 	d.Phase, d.CrewSequence = outcome.Phase, crewSeq
 	return d, true
+}
+
+// watchActRecipientMissing classifies a failed claim append by error
+// IDENTITY: true only when the run store answers run.ErrNotFound for rcpt.
+// A run store error, or no run store, is not proof the run is gone, so the
+// failure stays retryable.
+func (s *Server) watchActRecipientMissing(ctx context.Context, rcpt uuid.UUID) bool {
+	if s.cfg.RunRepo == nil {
+		return false
+	}
+	_, err := s.cfg.RunRepo.GetRun(ctx, rcpt)
+	return errors.Is(err, run.ErrNotFound)
 }
 
 // sendWatchActNotice builds and sends one notice under the
@@ -587,36 +612,40 @@ func (s *Server) waitWatchActNotices() { s.bgWatchActNotices.Wait() }
 
 // watchActSweepState is the sweep goroutine's in-memory state, never
 // persisted: the settled set (act sequences whose every recipient is sent,
-// exhausted or set aside), each pair's failed claim appends, and the pairs
-// set aside as unappendable after holdNoticeMaxAttempts of them.
+// exhausted or set aside), each pair's CONSECUTIVE missing-recipient claim
+// failures, and the pairs set aside after holdNoticeMaxAttempts of them.
 type watchActSweepState struct {
-	settled       map[int64]bool
-	claimFailures map[watchActPairKey]int
-	setAside      map[watchActPairKey]bool
+	settled        map[int64]bool
+	missingStreaks map[watchActPairKey]int
+	setAside       map[watchActPairKey]bool
 }
 
 func newWatchActSweepState() *watchActSweepState {
-	return &watchActSweepState{settled: map[int64]bool{}, claimFailures: map[watchActPairKey]int{}, setAside: map[watchActPairKey]bool{}}
+	return &watchActSweepState{settled: map[int64]bool{}, missingStreaks: map[watchActPairKey]int{}, setAside: map[watchActPairKey]bool{}}
 }
 
-// noteDeliveries counts one act's failed claim appends per pair; the
-// holdNoticeMaxAttempts-th sets the pair aside with one ERROR.
+// noteDeliveries counts one act's missing-recipient claim failures per pair;
+// the holdNoticeMaxAttempts-th CONSECUTIVE one sets the pair aside with one
+// ERROR. Any other outcome for the pair (its claim appended, a retryable
+// append failure, a pre-check answer) resets its count: a retryable failure
+// never counts toward the set-aside.
 func (st *watchActSweepState) noteDeliveries(ctx context.Context, s *Server, act int64, ds []watchActDelivery) {
 	for _, d := range ds {
-		if !d.ClaimAppendFailed {
-			continue
-		}
 		k := watchActPairKey{act: act, recipient: d.Recipient}
-		st.claimFailures[k]++
-		if st.claimFailures[k] < holdNoticeMaxAttempts {
+		if !d.RecipientMissing {
+			delete(st.missingStreaks, k)
 			continue
 		}
-		delete(st.claimFailures, k)
+		st.missingStreaks[k]++
+		if st.missingStreaks[k] < holdNoticeMaxAttempts {
+			continue
+		}
+		delete(st.missingStreaks, k)
 		st.setAside[k] = true
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelError,
-			"watch act notice sweep: the claim could not be appended; the obligation is set aside until restart and its notice is NOT delivered",
+			"watch act notice sweep: the recipient run does not exist, so the claim cannot be appended; the obligation is set aside until restart and its notice is NOT delivered",
 			slog.String("run_id", d.Recipient.String()), slog.Int64("act_sequence", act),
-			slog.Int("failed_claim_appends", holdNoticeMaxAttempts))
+			slog.Int("missing_recipient_passes", holdNoticeMaxAttempts))
 	}
 }
 

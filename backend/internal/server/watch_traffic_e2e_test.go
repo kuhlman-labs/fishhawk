@@ -111,14 +111,23 @@ func (f *watchTrafficE2E) seat(grants ...string) (string, watchseat.Seat) {
 	return tok.PlainText, seat
 }
 
-// post sends a watch request through s.Handler() and drains the detached
-// notice delivery.
-func (f *watchTrafficE2E) post(ctx context.Context, path, bearer string) *httptest.ResponseRecorder {
+// serve sends a watch request through s.Handler() WITHOUT draining the
+// detached notice delivery: safe from concurrent goroutines, whose caller
+// drains bgWatchActNotices once after every request returned.
+func (f *watchTrafficE2E) serve(ctx context.Context, path, bearer string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"reason":"WATCH-REASON unblocks the line"}`)).WithContext(ctx)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+bearer)
 	w := httptest.NewRecorder()
 	f.srv.Handler().ServeHTTP(w, req)
+	return w
+}
+
+// post is serve followed by draining the detached notice delivery. It is for
+// SEQUENTIAL use only: a drain (WaitGroup.Wait) racing another request's Add
+// is a WaitGroup misuse, so concurrent callers use serve and drain once.
+func (f *watchTrafficE2E) post(ctx context.Context, path, bearer string) *httptest.ResponseRecorder {
+	w := f.serve(ctx, path, bearer)
 	f.srv.bgWatchActNotices.Wait()
 	return w
 }
@@ -443,6 +452,57 @@ func TestWatchTraffic_StagePromoteNotifiesEveryRun(t *testing.T) {
 	}
 }
 
+// E4b (#6019 D45 item 2, T3): the end-to-end cross-repository negative. On
+// local-implement:h1 (limit 1) a holder of this repository holds the slot,
+// a waiter of ANOTHER repository queues, then this repository's waiter
+// queues behind it. The watch promote of its own waiter would pass the
+// foreign waiter: 403 watch_promotion_crosses_repository, the order key is
+// unchanged, exactly one watch_action_refused row, and neither the response
+// body nor that persisted row names the foreign stage, run or repository.
+// Counterfactual: delete the cross-repository check in watchStageGuard ->
+// the promote commits (200) and writes an order key: RED.
+func TestWatchTraffic_CrossRepositoryPassRefused(t *testing.T) {
+	f := newWatchTrafficE2E(t, nil)
+	bearer, _ := f.seat(watchseat.GrantPromotion)
+	const foreignRepo = "other/foreign-waiter-repo"
+	f.admitted(f.impl(), hostBody("h1"))
+	foreign := f.stage(foreignRepo, run.StageTypeImplement)
+	f.queued(foreign, hostBody("h1"))
+	own := f.impl()
+	f.queued(own, hostBody("h1"))
+	ownKey, foreignKey := f.orderKey(own.ID), f.orderKey(foreign.ID)
+
+	w := f.post(context.Background(), "/v0/stages/"+own.ID.String()+"/concurrency/promote", bearer)
+	if w.Code != http.StatusForbidden || f.code(w) != "watch_promotion_crosses_repository" {
+		t.Fatalf("watch promote = %d %s; want 403 watch_promotion_crosses_repository", w.Code, w.Body.String())
+	}
+	if got := f.orderKey(own.ID); (got == nil) != (ownKey == nil) || (got != nil && !got.Equal(*ownKey)) {
+		t.Errorf("own waiter order key = %v, want unchanged %v", got, ownKey)
+	}
+	if got := f.orderKey(foreign.ID); (got == nil) != (foreignKey == nil) || (got != nil && !got.Equal(*foreignKey)) {
+		t.Errorf("foreign waiter order key = %v, want unchanged %v", got, foreignKey)
+	}
+	if n := f.scalar(`SELECT count(*)::text FROM audit_entries WHERE category = $1`, auditWatchActionRefused); n != "1" {
+		t.Fatalf("watch_action_refused rows = %s, want exactly one", n)
+	}
+	row := f.scalar(`SELECT payload::text FROM audit_entries WHERE category = $1 AND payload->>'code' = 'watch_promotion_crosses_repository'`,
+		auditWatchActionRefused)
+	for _, secret := range []string{foreign.ID.String(), foreign.RunID.String(), foreignRepo} {
+		if strings.Contains(w.Body.String(), secret) {
+			t.Errorf("the refusal body %s names the foreign %q", w.Body.String(), secret)
+		}
+		if strings.Contains(row, secret) {
+			t.Errorf("the persisted refusal row %s names the foreign %q", row, secret)
+		}
+	}
+	if rows := f.promotedRows(); len(rows) != 0 {
+		t.Errorf("stage_concurrency_promoted rows = %+v after a refused act, want none", rows)
+	}
+	if f.totalSends() != 0 {
+		t.Error("a refused act sent a notice")
+	}
+}
+
 // E5 (C10): [A live, B held, C held] with no candidates. The watch promote
 // of C answers 200 new_position 1; A is still live and C still held. The
 // existing never-preempt property, so it has no counterfactual.
@@ -506,7 +566,7 @@ func TestWatchTraffic_SmallPoolConcurrentPromotes(t *testing.T) {
 		wg.Add(1)
 		go func(i int, r uuid.UUID) {
 			defer wg.Done()
-			w := f.post(ctx, f.mqPromotePath(r), bearer)
+			w := f.serve(ctx, f.mqPromotePath(r), bearer)
 			results[i] = fmt.Sprintf("watch %d: %d %s", i, w.Code, w.Body.String())
 		}(i, r)
 	}
@@ -521,6 +581,7 @@ func TestWatchTraffic_SmallPoolConcurrentPromotes(t *testing.T) {
 		results[2] = fmt.Sprintf("human: %d %s", w.Code, w.Body.String())
 	}()
 	wg.Wait()
+	f.srv.bgWatchActNotices.Wait() // drained once, after every handler returned
 	if ctx.Err() != nil {
 		t.Fatalf("a promote hit the context deadline: %v (%v)", ctx.Err(), results)
 	}
@@ -551,13 +612,17 @@ func smallWatchPool(t *testing.T, conns int32) *pgxpool.Pool {
 
 // watchSeatTxBarrier installs watchPromotionInSeatTx so each of n watch
 // promotes, before its store promote, waits INSIDE its seat transaction
-// (holding that connection) until all n hold one, or 5s pass. Restored on
+// (holding that connection) until all n hold one. It never releases
+// silently: if fewer than n arrive within 5s, or a request context ends
+// first, the test FAILS naming how many arrived (the pool was never
+// saturated). The returned channel closes when all n arrived. Restored on
 // cleanup.
-func watchSeatTxBarrier(t *testing.T, n int) {
+func watchSeatTxBarrier(t *testing.T, n int) <-chan struct{} {
 	t.Helper()
 	var mu sync.Mutex
 	arrived := 0
 	all := make(chan struct{})
+	count := func() int { mu.Lock(); defer mu.Unlock(); return arrived }
 	prev := watchPromotionInSeatTx
 	watchPromotionInSeatTx = func(ctx context.Context, promoted bool) error {
 		if promoted {
@@ -572,32 +637,30 @@ func watchSeatTxBarrier(t *testing.T, n int) {
 		select {
 		case <-all:
 		case <-time.After(5 * time.Second):
+			t.Errorf("seat-transaction barrier timed out: %d of %d watch promotes arrived; the pool was never saturated", count(), n)
 		case <-ctx.Done():
+			t.Errorf("seat-transaction barrier: a request context ended with %d of %d watch promotes arrived: %v", count(), n, ctx.Err())
 		}
 		return nil
 	}
 	t.Cleanup(func() { watchPromotionInSeatTx = prev })
+	return all
 }
 
-// postAll sends every path concurrently as the watch bearer under ctx, then
-// drains the detached notice delivery once.
-func (f *watchTrafficE2E) postAll(ctx context.Context, paths []string, bearer string) []*httptest.ResponseRecorder {
+// serveAll sends every path concurrently as the watch bearer under ctx and
+// returns once all answered, WITHOUT draining the detached notice delivery
+// (the caller drains once).
+func (f *watchTrafficE2E) serveAll(ctx context.Context, paths []string, bearer string) []*httptest.ResponseRecorder {
 	out := make([]*httptest.ResponseRecorder, len(paths))
 	var wg sync.WaitGroup
 	for i, path := range paths {
 		wg.Add(1)
 		go func(i int, path string) {
 			defer wg.Done()
-			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"reason":"WATCH-REASON unblocks the line"}`)).WithContext(ctx)
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Authorization", "Bearer "+bearer)
-			w := httptest.NewRecorder()
-			f.srv.Handler().ServeHTTP(w, req)
-			out[i] = w
+			out[i] = f.serve(ctx, path, bearer)
 		}(i, path)
 	}
 	wg.Wait()
-	f.srv.bgWatchActNotices.Wait()
 	return out
 }
 
@@ -607,55 +670,106 @@ func (f *watchTrafficE2E) postAll(ctx context.Context, paths []string, bearer st
 // delivery) holds ONE pooled connection and never waits for a second while
 // holding it. On a MaxConns=3 pool, three concurrent watch promotes each
 // park inside their seat transaction until all three hold one (every pooled
-// connection is then a seat transaction), and all three still complete
-// before the deadline with an answer, never a 5xx. Counterfactual: drop the
-// PromoteRequest.Tx handoff (the store begins its own transaction on the
-// pool) -> each seat transaction waits for a connection none can release
-// and the deadline expires: RED. One subtest per store.
+// connection is then a seat transaction; the barrier FAILS the test if they
+// never all arrive), and one concurrent NON-watch (human operator) promote
+// of the same base starts the moment they do. Every call completes before
+// the deadline with an answer, never a 5xx, and at least one watch promote
+// answers 200. Counterfactual: drop the PromoteRequest.Tx handoff (the store
+// begins its own transaction on the pool) -> each seat transaction waits for
+// a connection none can release and the deadline expires: RED. One subtest
+// per store.
 func TestWatchTraffic_SaturatedPoolWatchPromotesProgress(t *testing.T) {
 	const conns = 3
-	check := func(t *testing.T, f *watchTrafficE2E, paths []string, bearer string) {
+	check := func(t *testing.T, f *watchTrafficE2E, paths []string, bearer string, human func(ctx context.Context) *httptest.ResponseRecorder) {
 		t.Helper()
-		watchSeatTxBarrier(t, len(paths))
+		saturated := watchSeatTxBarrier(t, len(paths))
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		results := f.postAll(ctx, paths, bearer)
+		var hw *httptest.ResponseRecorder
+		humanDone := make(chan struct{})
+		go func() {
+			defer close(humanDone)
+			select {
+			case <-saturated:
+				hw = human(ctx)
+			case <-ctx.Done():
+			}
+		}()
+		results := f.serveAll(ctx, paths, bearer)
+		<-humanDone
+		f.srv.bgWatchActNotices.Wait() // drained once, after every handler returned
 		if ctx.Err() != nil {
-			t.Fatalf("a watch promote hit the context deadline on a saturated pool: %v", ctx.Err())
+			t.Fatalf("a promote hit the context deadline on a saturated pool: %v", ctx.Err())
 		}
+		ok := 0
 		for i, w := range results {
-			// A later watch promote may be refused past an earlier act (a
-			// guardrail answer); every call must complete, never a 5xx.
-			if w.Code != http.StatusOK && f.code(w) != "watch_promotion_past_human_promotion" {
+			// A later watch promote may be refused past an earlier act or the
+			// human's promotion (a guardrail answer); every call must
+			// complete, never a 5xx.
+			if w.Code == http.StatusOK {
+				ok++
+			} else if f.code(w) != "watch_promotion_past_human_promotion" {
 				t.Errorf("watch promote %d = %d %s", i, w.Code, w.Body.String())
 			}
+		}
+		if ok == 0 {
+			t.Errorf("no watch promote answered 200 on the saturated pool")
+		}
+		if hw == nil {
+			t.Fatal("the concurrent human promote never ran")
+		}
+		if hw.Code >= http.StatusInternalServerError {
+			t.Errorf("concurrent human promote = %d %s, want a non-5xx answer", hw.Code, hw.Body.String())
 		}
 	}
 	t.Run("merge queue", func(t *testing.T) {
 		f := newWatchTrafficE2E(t, smallWatchPool(t, conns))
 		bearer, _ := f.seat(watchseat.GrantPromotion)
 		var paths []string
-		for i := 0; i < conns+1; i++ {
-			_, r := f.entry("held", 50-i*10)
-			if i > 0 {
+		var humanRun uuid.UUID
+		for i := 0; i < conns+2; i++ {
+			_, r := f.entry("held", 60-i*10)
+			switch {
+			case i == conns+1:
+				humanRun = r
+			case i > 0:
 				paths = append(paths, f.mqPromotePath(r))
 			}
 		}
-		check(t, f, paths, bearer)
+		check(t, f, paths, bearer, func(ctx context.Context) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodPost, f.mqPromotePath(humanRun), strings.NewReader(`{"reason":"human expedite"}`)).WithContext(ctx)
+			req.SetPathValue("run_id", humanRun.String())
+			req = req.WithContext(context.WithValue(req.Context(), ctxKeyIdentity, promoteOperator))
+			w := httptest.NewRecorder()
+			f.srv.handleMergeQueuePromote(w, req)
+			return w
+		})
 	})
 	t.Run("stage", func(t *testing.T) {
 		f := newWatchTrafficE2E(t, smallWatchPool(t, conns))
 		bearer, _ := f.seat(watchseat.GrantPromotion)
 		f.admitted(f.stage("other/holder-repo", run.StageTypeImplement), hostBody("h1"))
 		var paths []string
-		for i := 0; i < conns+1; i++ {
+		var humanStage uuid.UUID
+		for i := 0; i < conns+2; i++ {
 			st := f.impl()
 			f.queued(st, hostBody("h1"))
-			if i > 0 {
+			switch {
+			case i == conns+1:
+				humanStage = st.ID
+			case i > 0:
 				paths = append(paths, "/v0/stages/"+st.ID.String()+"/concurrency/promote")
 			}
 		}
-		check(t, f, paths, bearer)
+		check(t, f, paths, bearer, func(ctx context.Context) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodPost, "/v0/stages/"+humanStage.String()+"/concurrency/promote",
+				strings.NewReader(promoteBody("human expedite"))).WithContext(ctx)
+			req.SetPathValue("stage_id", humanStage.String())
+			req = req.WithContext(context.WithValue(req.Context(), ctxKeyIdentity, promoteOperator))
+			w := httptest.NewRecorder()
+			f.srv.handlePromoteQueuedStage(w, req)
+			return w
+		})
 	})
 }
 

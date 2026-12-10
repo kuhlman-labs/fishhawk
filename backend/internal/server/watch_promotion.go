@@ -276,7 +276,10 @@ func watchPassableRow(e *audit.Entry, p watchPromotionRowPayload) bool {
 // watchPassedPromotionStands decides one passed entry or waiter that carries
 // an order key: its LATEST promotion row of category on runID whose payload
 // names id (entry_id for the merge queue, stage_id for a stage) must be
-// passable. No such row fails closed.
+// passable. No such row fails closed. A row whose payload cannot be read
+// names no id, so it may be id's: when it is newer than every row naming id
+// it is the latest and is NOT passable (basis non_agent_promotion), never
+// skipped so that an older passable row stands.
 func watchPassedPromotionStands(ctx context.Context, read audit.ChainReader, runID uuid.UUID, category, id string) error {
 	if read == nil {
 		return &watchPromotionRefusal{kind: watchRefuseUnverifiable, cause: errors.New("no audit reader")}
@@ -286,12 +289,16 @@ func watchPassedPromotionStands(ctx context.Context, read audit.ChainReader, run
 		return &watchPromotionRefusal{kind: watchRefuseUnverifiable, cause: err}
 	}
 	var (
-		latest *audit.Entry
-		lp     watchPromotionRowPayload
+		latest     *audit.Entry
+		lp         watchPromotionRowPayload
+		unreadable *audit.Entry
 	)
 	for _, e := range rows {
 		var p watchPromotionRowPayload
 		if json.Unmarshal(e.Payload, &p) != nil {
+			if unreadable == nil || e.Sequence > unreadable.Sequence {
+				unreadable = e
+			}
 			continue
 		}
 		named := p.EntryID
@@ -304,6 +311,9 @@ func watchPassedPromotionStands(ctx context.Context, read audit.ChainReader, run
 		if latest == nil || e.Sequence > latest.Sequence {
 			latest, lp = e, p
 		}
+	}
+	if unreadable != nil && (latest == nil || unreadable.Sequence > latest.Sequence) {
+		return &watchPromotionRefusal{kind: watchRefusePastPromotion, basis: watchPromotionBasisNonAgent, passed: id}
 	}
 	if latest == nil {
 		return &watchPromotionRefusal{kind: watchRefusePastPromotion, basis: watchPromotionBasisMissing, passed: id}

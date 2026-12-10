@@ -18,6 +18,7 @@ import (
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
 // watchActSeqReader is an in-memory audit.SequenceReader over a
@@ -1314,12 +1315,13 @@ func (a watchActAppendRefusedFor) AppendChainedGuarded(ctx context.Context, p au
 	return a.holdNoticeAudit.AppendChainedGuarded(ctx, p, guard)
 }
 
-// #6019 review 792e7751: a recipient whose claim can never be appended (a
-// failed claim append spends no attempt) is set aside after
-// holdNoticeMaxAttempts sweep passes with one ERROR, so its act settles and
-// later ticks neither retry it nor re-read its notices. The other recipient
-// is sent once. Counterfactual: drop the set-aside check from the owed set
-// -> the pair is retried on every tick and the act never settles: RED.
+// #6019 review 792e7751: a recipient whose run does not exist (its claim
+// append fails and the run store answers run.ErrNotFound; a failed claim
+// append spends no attempt) is set aside after holdNoticeMaxAttempts
+// consecutive sweep passes with one ERROR, so its act settles and later ticks
+// neither retry it nor re-read its notices. The other recipient is sent once.
+// Counterfactual: drop the set-aside check from the owed set -> the pair is
+// retried on every tick and the act never settles: RED.
 func TestWatchActNoticeSweep_UnappendableClaimSetAside(t *testing.T) {
 	w := newWatchActFixture(t)
 	p, bad := uuid.New(), uuid.New()
@@ -1363,5 +1365,113 @@ func TestWatchActNoticeSweep_UnavailableRetriedNextTick(t *testing.T) {
 	w.sweepOnce(st)
 	if n := len(w.sender.all()); n != 1 {
 		t.Fatalf("tick 2 sends = %d, want 1", n)
+	}
+}
+
+// watchActAppendFlaky is a guarded appender that refuses every append on one
+// run's chain while *refusing is true, with a retryable infrastructure error
+// (errHoldFault, no identity the classification recognises), and counts the
+// refused appends.
+type watchActAppendFlaky struct {
+	*holdNoticeAudit
+	rcpt     uuid.UUID
+	refusing *bool
+	refused  *int
+}
+
+func (a watchActAppendFlaky) AppendChainedGuarded(ctx context.Context, p audit.ChainAppendParams, guard audit.AppendGuard) (*audit.Entry, error) {
+	if p.RunID == a.rcpt && *a.refusing {
+		*a.refused++
+		return nil, errHoldFault
+	}
+	return a.holdNoticeAudit.AppendChainedGuarded(ctx, p, guard)
+}
+
+// watchActRunProbe answers run.ErrNotFound for every run while *missing is
+// true, and otherwise defers to the fixture's run repository.
+type watchActRunProbe struct {
+	*orchestratorRepo
+	missing *bool
+}
+
+func (r watchActRunProbe) GetRun(ctx context.Context, id uuid.UUID) (*run.Run, error) {
+	if *r.missing {
+		return nil, run.ErrNotFound
+	}
+	return r.orchestratorRepo.GetRun(ctx, id)
+}
+
+// #6019 concerns f4e53080 / b60c33ce: a RECOVERABLE claim append failure (a
+// write outage while reads still work; the recipient's run exists) never sets
+// the pair aside. holdNoticeMaxAttempts+2 sweep passes fail the claim append,
+// the writes recover, and the same sweep goroutine (no restart) sends the
+// notice exactly once. Counterfactual: restore the any-error classification
+// (every non-lost append error counts toward the set-aside) -> the pair is
+// set aside at the fifth failure and never sent: RED.
+func TestWatchActNoticeSweep_TransientClaimFailuresRecover(t *testing.T) {
+	w := newWatchActFixture(t)
+	p := w.newRun().ID
+	act := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", p, w.clock().Add(-time.Hour), "r", []uuid.UUID{p})
+	refusing, refused := true, 0
+	w.s.cfg.AuditRepo = watchActAppendFlaky{holdNoticeAudit: w.aud, rcpt: p, refusing: &refusing, refused: &refused}
+	st := newWatchActSweepState()
+	for i := 0; i < holdNoticeMaxAttempts+2; i++ {
+		w.sweepOnce(st)
+	}
+	if refused != holdNoticeMaxAttempts+2 || len(w.sender.all()) != 0 {
+		t.Fatalf("refused claim appends = %d, sends = %d; want %d refused and nothing sent during the outage",
+			refused, len(w.sender.all()), holdNoticeMaxAttempts+2)
+	}
+	if st.setAside[watchActPairKey{act: act.Sequence, recipient: p}] || st.settled[act.Sequence] {
+		t.Fatal("a recoverable claim append failure set the pair aside or settled the act")
+	}
+	refusing = false
+	for i := 0; i < 3; i++ {
+		w.sweepOnce(st)
+	}
+	if ph := w.phases(p, act.Sequence); ph[holdNoticePhaseClaimed] != 1 || ph[holdNoticePhaseSent] != 1 || len(w.sender.all()) != 1 {
+		t.Fatalf("after recovery phases = %v sends = %d, want exactly one claim and one send", ph, len(w.sender.all()))
+	}
+	if !st.settled[act.Sequence] {
+		t.Error("the act did not settle once its notice was sent")
+	}
+	if strings.Contains(w.log.String(), "set aside until restart") {
+		t.Errorf("a recoverable failure logged a set-aside:\n%s", w.log.String())
+	}
+}
+
+// #6019 concerns f4e53080 / b60c33ce: only CONSECUTIVE missing-recipient
+// passes set a pair aside. Three cycles of holdNoticeMaxAttempts-1
+// missing-recipient failures, each broken by one retryable failure (the run
+// store finds the run), are 12 missing failures and never a set-aside; once
+// the writes recover the notice is sent exactly once. Counterfactual: drop
+// the count reset in noteDeliveries -> the fifth missing failure sets the
+// pair aside and the notice is never sent: RED.
+func TestWatchActNoticeSweep_NonConsecutiveFailuresNeverSetAside(t *testing.T) {
+	w := newWatchActFixture(t)
+	p := w.newRun().ID
+	act := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", p, w.clock().Add(-time.Hour), "r", []uuid.UUID{p})
+	refusing, refused, missing := true, 0, false
+	w.s.cfg.AuditRepo = watchActAppendFlaky{holdNoticeAudit: w.aud, rcpt: p, refusing: &refusing, refused: &refused}
+	w.s.cfg.RunRepo = watchActRunProbe{orchestratorRepo: w.rr, missing: &missing}
+	st := newWatchActSweepState()
+	for cycle := 0; cycle < 3; cycle++ {
+		missing = true
+		for i := 0; i < holdNoticeMaxAttempts-1; i++ {
+			w.sweepOnce(st)
+		}
+		missing = false
+		w.sweepOnce(st)
+	}
+	if refused != 3*holdNoticeMaxAttempts {
+		t.Fatalf("refused claim appends = %d, want %d", refused, 3*holdNoticeMaxAttempts)
+	}
+	if st.setAside[watchActPairKey{act: act.Sequence, recipient: p}] || strings.Contains(w.log.String(), "set aside until restart") {
+		t.Fatalf("non-consecutive missing-recipient failures set the pair aside:\n%s", w.log.String())
+	}
+	refusing = false
+	w.sweepOnce(st)
+	if ph := w.phases(p, act.Sequence); ph[holdNoticePhaseSent] != 1 || len(w.sender.all()) != 1 {
+		t.Fatalf("after recovery phases = %v sends = %d, want sent exactly once", ph, len(w.sender.all()))
 	}
 }

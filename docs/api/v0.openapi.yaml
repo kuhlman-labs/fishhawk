@@ -34563,7 +34563,9 @@ paths:
         `details.invalidated_run_ids`), `403
         watch_promotion_past_human_promotion` (a passed entry whose latest
         `merge_queue_promoted` row is not an agent's, `details.basis`
-        `non_agent_promotion`, or is missing, `promotion_record_missing`),
+        `non_agent_promotion` (a newer row whose payload cannot be read is
+        the latest and is not passable), or is missing,
+        `promotion_record_missing`),
         `503 watch_promotion_unverifiable` (a guardrail read failed; retry),
         `401 watch_seat_retired` (the seat retired before the act committed).
         Each refusal changes nothing and writes one `watch_action_refused`
@@ -35314,7 +35316,8 @@ paths:
         watch_promotion_crosses_repository` (a passed waiter of another
         repository), `403 watch_promotion_past_human_promotion` (a passed
         waiter whose latest `stage_concurrency_promoted` row is not an
-        agent's, or is missing; the ADR-094 A7 head-of-line row — actor
+        agent's, or is missing, or is a newer row whose payload cannot be
+        read; the ADR-094 A7 head-of-line row — actor
         system, reason `head_of_line` — is the one non-agent promotion the
         watch may pass), `503 watch_promotion_unverifiable`, `401
         watch_seat_retired`. Each refusal changes nothing and writes one

@@ -2130,8 +2130,10 @@ ADR-093 D4 plus the D2 promote verb (E87.6 / [#4297](https://github.com/kuhlman-
   `details.invalidated_run_ids`); 403 `watch_promotion_past_human_promotion`
   for a passed entry carrying an order key whose LATEST `merge_queue_promoted`
   row for that `entry_id` is not an agent's (`details.basis`
-  `non_agent_promotion`; human and system rows both stand) or does not exist
-  (`promotion_record_missing`, fail closed); 503
+  `non_agent_promotion`; human and system rows both stand; a newer row on
+  that run whose payload cannot be read is the latest and is not passable,
+  the same basis) or does not exist (`promotion_record_missing`, fail
+  closed); 503
   `watch_promotion_unverifiable` when the chain read fails. 403s write their
   `watch_action_refused` row through `writeError`'s hook, the 401s and 503
   explicitly, so each refusal writes exactly one. A changed watch act's row

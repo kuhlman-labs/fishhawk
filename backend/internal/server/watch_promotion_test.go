@@ -399,6 +399,39 @@ func TestWatchMergeQueuePromote_LatestRowDecides(t *testing.T) {
 	})
 }
 
+// P5b (#6019 D45 low (a)): a newest promotion row whose payload cannot be
+// read (entry_id is not a string) may name the passed entry, so it is the
+// latest and NOT passable, even as an agent's row; an older agent row naming
+// the entry does not stand behind it. The mirror: an unreadable row OLDER
+// than the agent row decides nothing. Counterfactual: skip an unreadable row
+// again -> the older agent row admits the promote: RED.
+func TestWatchMergeQueuePromote_UnreadableNewestRowRefused(t *testing.T) {
+	unreadable := func(f *wpFixture, t *testing.T, m *mqWorld) {
+		f.seedRow(t, m.passed[0].ID, nil, CategoryMergeQueuePromoted, audit.ActorAgent, "watch/o/r",
+			map[string]any{"entry_id": 42, "run_id": m.passed[0].ID.String()})
+	}
+	t.Run("newest unreadable refuses", func(t *testing.T) {
+		f := newWPFixture(t)
+		m := f.mqWorld([]bool{true})
+		f.seedMQPromotion(t, m.passed[0].ID, m.eIDs[0], audit.ActorAgent, "watch/o/r")
+		unreadable(f, t, m)
+		d := wpWant(t, f.postMQ(m.p.ID, f.asWatch), http.StatusForbidden, "watch_promotion_past_human_promotion")
+		if d["basis"] != watchPromotionBasisNonAgent || d["passed"] != m.eIDs[0].String() {
+			t.Errorf("details = %v, want basis %s passed %s", d, watchPromotionBasisNonAgent, m.eIDs[0])
+		}
+		f.requireNothingCommitted(t, m.p.ID, CategoryMergeQueuePromoted, f.mq.recordCalls)
+	})
+	t.Run("older unreadable decides nothing", func(t *testing.T) {
+		f := newWPFixture(t)
+		m := f.mqWorld([]bool{true})
+		unreadable(f, t, m)
+		f.seedMQPromotion(t, m.passed[0].ID, m.eIDs[0], audit.ActorAgent, "watch/o/r")
+		if resp := decodeMQPromote(t, f.postMQ(m.p.ID, f.asWatch)); !resp.Promoted {
+			t.Fatalf("promote = %+v, want promoted past the newer agent row", resp)
+		}
+	})
+}
+
 // P6: an agent row for an EARLIER entry of the same run does not vouch for
 // the current entry. Counterfactual: drop the entry_id filter -> admitted.
 func TestWatchMergeQueuePromote_OtherEntryRowIgnored(t *testing.T) {
