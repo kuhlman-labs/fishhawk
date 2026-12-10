@@ -2112,6 +2112,34 @@ ADR-093 D4 plus the D2 promote verb (E87.6 / [#4297](https://github.com/kuhlman-
   answers `promoted: false` with no row. The MCP tool is
   `fishhawk_promote_merge_queue_entry`; a stage concurrency waiter's promote
   stays `fishhawk_promote_queued_stage`.
+- **Watch promotion (`watch_promotion.go`, ADR-151 D2(c), [#6019](https://github.com/kuhlman-labs/fishhawk/issues/6019)).**
+  A watch seat holding `promotion` runs an extra arm; every other caller is
+  unchanged (no Guard, no new payload keys, no notice). Before the store: 401
+  `watch_seat_invalid` (a watch subject with no resolved seat on the
+  context) and 403 `watch_grant_not_held` (defense in depth behind the
+  fence). The store's promote then runs INSIDE `WatchSeatRepo.WithLiveSeat`
+  (a seat retired first answers 401 `watch_seat_retired`, nothing recorded)
+  with `PromoteRequest.Guard` (mergequeue README § "Promote guard"), which
+  decides under the base lock on the complete passed set and reads only on
+  the transaction it is handed, so one act holds at most two connections
+  (the seat connection plus the promote connection). Refusals, each rolling
+  the promotion back: 403 `watch_promotion_invalidates_pass` (a non-empty
+  ADR-150 D4 invalidation set: the watch never cancels an in-flight pass;
+  `details.invalidated_run_ids`); 403 `watch_promotion_past_human_promotion`
+  for a passed entry carrying an order key whose LATEST `merge_queue_promoted`
+  row for that `entry_id` is not an agent's (`details.basis`
+  `non_agent_promotion`; human and system rows both stand) or does not exist
+  (`promotion_record_missing`, fail closed); 503
+  `watch_promotion_unverifiable` when the chain read fails. 403s write their
+  `watch_action_refused` row through `writeError`'s hook, the 401s and 503
+  explicitly, so each refusal writes exactly one. A changed watch act's row
+  adds `seat_id`, `seat_generation`, `passed` (entry ids) and `notice_runs`
+  (the promoted run plus every passed run, deduplicated, never capped), and
+  after commit `startWatchActNoticeDelivery` owes each a notice
+  (`watch_act_notice.go`). A no-change watch promote writes no act and sends
+  nothing. The act takes effect at the next admission only: the live entry
+  is never preempted (`merge_queue_entry_live`). Tests:
+  `watch_promotion_test.go` (P-series).
 - **Visibility (`merge_queue_read.go`, `runs.go`, `gateview.go`).** ONE
   projection, `mergeQueueEjectionProjectionFor`, feeds the queue read's
   per-base `ejections[]` (`UnresolvedEjections(base, 10)`, newest first,
