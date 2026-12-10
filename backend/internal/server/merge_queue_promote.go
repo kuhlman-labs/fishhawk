@@ -67,6 +67,9 @@ type mergeQueuePromotedPayload struct {
 	NewPosition int    `json:"new_position"`
 	Reason      string `json:"reason"`
 	Actor       string `json:"actor"`
+	// watchActFields is set only for a watch act (watch_promotion.go):
+	// seat_id, seat_generation, passed and notice_runs. nil omits them.
+	*watchActFields
 }
 
 // mergeQueuePromoter returns the configured store's Promote capability, or
@@ -115,6 +118,16 @@ func (s *Server) mergeQueuePromoter() mergequeue.Promoter {
 // Auth: memberWrite via requireRunAccount, the run-scoped operator controls'
 // tier. A delegated operator-agent token IS admitted, like the concurrency
 // promote: an ordering control, not an approval; the row records the actor.
+//
+// The officer of the watch (a watch seat holding promotion, #6019) runs the
+// watch arm (watch_promotion.go): 401 watch_seat_invalid / 403
+// watch_grant_not_held before the store; then the store's promote under the
+// seat's WithLiveSeat lock with an in-transaction Guard: 403
+// watch_promotion_invalidates_pass (an in-flight pass), 403
+// watch_promotion_past_human_promotion (a passed entry whose latest promotion
+// is non-agent or unrecorded), 503 watch_promotion_unverifiable, 401
+// watch_seat_retired. A watch act's row carries seat_id, seat_generation,
+// passed and notice_runs, and its notices are delivered after commit.
 func (s *Server) handleMergeQueuePromote(w http.ResponseWriter, r *http.Request) {
 	id := IdentityFrom(r.Context())
 	if id.IsAnonymous() {
@@ -151,12 +164,18 @@ func (s *Server) handleMergeQueuePromote(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	wp, ok := s.watchPromotionArm(w, r, id)
+	if !ok {
+		return
+	}
+
 	ctx := r.Context()
 	subject := id.Subject
 	actorKind := actorKindForSubject(subject)
 	var auditSeq int64
+	var act *audit.Entry
 	record := func(ctx context.Context, tx pgx.Tx, p mergequeue.Promotion) error {
-		raw, err := json.Marshal(mergeQueuePromotedPayload{
+		payload := mergeQueuePromotedPayload{
 			EntryID:     p.Entry.ID.String(),
 			RunID:       p.Entry.RunID.String(),
 			Repo:        p.Entry.Repo,
@@ -165,7 +184,16 @@ func (s *Server) handleMergeQueuePromote(w http.ResponseWriter, r *http.Request)
 			NewPosition: p.NewPosition,
 			Reason:      reason,
 			Actor:       subject,
-		})
+		}
+		if wp != nil {
+			if wp.fields == nil {
+				// The Guard runs before Record on every changed write; a
+				// watch act never commits without its notice obligations.
+				return errors.New("watch promotion: the guard did not record the act's notice obligations")
+			}
+			payload.watchActFields = wp.fields
+		}
+		raw, err := json.Marshal(payload)
 		if err != nil {
 			return fmt.Errorf("marshal %s payload: %w", CategoryMergeQueuePromoted, err)
 		}
@@ -181,10 +209,25 @@ func (s *Server) handleMergeQueuePromote(w http.ResponseWriter, r *http.Request)
 			return fmt.Errorf("append %s: %w", CategoryMergeQueuePromoted, err)
 		}
 		auditSeq = entry.Sequence
+		act = entry
 		return nil
 	}
-	p, err := promoter.Promote(ctx, mergequeue.PromoteRequest{RunID: runID, Record: record})
+	req := mergequeue.PromoteRequest{RunID: runID, Record: record}
+	var p mergequeue.Promotion
+	if wp == nil {
+		p, err = promoter.Promote(ctx, req)
+	} else {
+		req.Guard = s.watchMergeQueueGuard(wp)
+		err = s.watchPromotionCommit(ctx, wp, func(ctx context.Context) error {
+			var perr error
+			p, perr = promoter.Promote(ctx, req)
+			return perr
+		})
+	}
 	if err != nil {
+		if wp != nil && s.writeWatchPromotionError(w, r, id, wp, err) {
+			return
+		}
 		s.writeMergeQueuePromoteError(w, r, runID, err)
 		return
 	}
@@ -205,6 +248,9 @@ func (s *Server) handleMergeQueuePromote(w http.ResponseWriter, r *http.Request)
 		// The promoted entry may now be the next to admit: hand the base
 		// to the pump without waiting on an admission.
 		s.pumpMergeCandidateQueueDetached(ctx, p.Entry.Base())
+		if wp != nil && act != nil {
+			s.startWatchActNoticeDelivery(ctx, act)
+		}
 	}
 	s.writeJSON(w, r, http.StatusOK, resp)
 }
