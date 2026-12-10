@@ -218,11 +218,21 @@ func TestMergeQueueExternalAdvance_PushWebhookE2E(t *testing.T) {
 		t.Fatalf("row = %+v", r)
 	}
 
-	// Same-GUID redelivery is refused at the dedup layer: no forge call.
+	// Same-GUID redelivery is refused at the DELIVERY-DEDUP layer (K4,
+	// concerns f130785c/724ebf24). g-dup first reaches an unowned base and
+	// records nothing; the base is then owned and its tip merged, so the
+	// tip is NOT yet recorded and the observer's replay pre-check would let
+	// a redelivery through. Only the dedup layer refuses it: no record and
+	// no forge call.
+	f.push(s, "g-dup", "rel-dup", "t-dup")
+	f.own(acct, "rel-dup")
+	f.merged("t-dup", extAdvE2EPR{number: 14, head: "h14", merger: "alice"})
 	before := f.hits.Load()
-	f.push(s, "g-1", "main", "t-ext")
-	if got := f.hits.Load(); got != before {
-		t.Fatalf("forge calls after same-GUID redelivery = %d, want %d", got, before)
+	if code := f.push(s, "g-dup", "rel-dup", "t-dup"); code != http.StatusAccepted {
+		t.Fatalf("same-GUID redelivery status = %d, want 202", code)
+	}
+	if rows := f.rows("rel-dup"); len(rows) != 0 || f.hits.Load() != before {
+		t.Fatalf("same-GUID redelivery of an unrecorded tip: rows %+v, forge calls %d (want none, %d)", rows, f.hits.Load(), before)
 	}
 
 	// Restart replay (approval condition K4): a NEW Server with a fresh
@@ -284,6 +294,20 @@ func TestMergeQueueExternalAdvance_PushWebhookE2E(t *testing.T) {
 	if rows := f.rows("rel-landed"); len(rows) != 0 || f.auditRows("rel-landed") != 0 {
 		t.Fatalf("queue landing recorded %+v, want nothing", rows)
 	}
+
+	// A Fishhawk queue landing on a rebase-merged tip whose commit->PR
+	// association lags (no listed PR, no subject pointer) while the run's
+	// queue claim stands on the base: unknown/pr_association_missing, never
+	// external (concern 7625408f).
+	f.own(acct, "rel-rebase")
+	rebased := f.newRun(acct, 13)
+	f.exec(`INSERT INTO merge_candidate_queue_entries (id, run_id, repo, base_ref, state, phase, enqueued_at, anchored_head_sha, admitted_at)
+VALUES (gen_random_uuid(), $1, 'x/y', 'rel-rebase', 'live', 'verifying', clock_timestamp(), 'h13', clock_timestamp())`, rebased)
+	if _, err := f.store.ClaimMergeDispatch(ctx, rebased, mergequeue.DispatchPathQueue, "h13"); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	f.push(s, "g-8", "rel-rebase", "t-rebase")
+	f.one("rel-rebase", "unknown", "pr_association_missing", nil)
 
 	// Two accounts own the same repo and base: B's run carries the inline
 	// claim, so B's record is fishhawk and A's stays external with no run.

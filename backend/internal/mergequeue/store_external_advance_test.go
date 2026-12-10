@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -449,6 +450,82 @@ WHERE run_id IN (SELECT id FROM runs WHERE account_id = $1)`, resolved)
 	}
 }
 
+// extAdvSeedClaim claims runID's dispatch on path, claimed ago.
+func (f *fixture) extAdvSeedClaim(runID uuid.UUID, path string, ago time.Duration) {
+	f.t.Helper()
+	if _, err := f.store.ClaimMergeDispatch(context.Background(), runID, path, "h-"+runID.String()); err != nil {
+		f.t.Fatalf("claim: %v", err)
+	}
+	f.exec(`UPDATE merge_dispatch_claims SET claimed_at = clock_timestamp() - make_interval(secs => $2::float8)
+WHERE run_id = $1`, runID, ago.Seconds())
+}
+
+// TestExternalAdvanceDispatchWithin (#5721 concern 7625408f): the PR-less
+// advance's "not the queue" evidence. A claim of a run with a queue entry on
+// the base counts within the look-back (either state); a standing occupancy's
+// claim counts at any age. An older claim, a claim on another base, a claim
+// in another account and an entry with no claim do not.
+func TestExternalAdvanceDispatchWithin(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	within := time.Hour
+	answer := func(acct uuid.UUID) bool {
+		t.Helper()
+		ok, err := f.store.ExternalAdvanceDispatchWithin(ctx, extAdvBase(acct), within)
+		if err != nil {
+			t.Fatalf("ExternalAdvanceDispatchWithin: %v", err)
+		}
+		return ok
+	}
+	merged := func(runID uuid.UUID) { // a settled queue entry on main
+		t.Helper()
+		f.exec(`UPDATE merge_candidate_queue_entries SET state = 'merged', settled_at = clock_timestamp() WHERE id = $1`,
+			f.baseOwnSeedEntry(runID, "main", StateHeld, 0))
+	}
+	recent, failed, inline, old, otherRef, noClaim, occupied := f.extAdvAccount(), f.extAdvAccount(), f.extAdvAccount(),
+		f.extAdvAccount(), f.extAdvAccount(), f.extAdvAccount(), f.extAdvAccount()
+	for _, acct := range []uuid.UUID{recent, failed, inline, old, otherRef, noClaim, occupied, uuid.Nil} {
+		if answer(acct) {
+			t.Fatalf("account %s answered a dispatch before any claim", acct)
+		}
+	}
+	r := f.extAdvRunIn(recent)
+	f.baseOwnSeedEntry(r, "main", StateLive, 0)
+	f.extAdvSeedClaim(r, DispatchPathQueue, time.Minute)
+	fr := f.extAdvRunIn(failed)
+	merged(fr)
+	f.extAdvSeedClaim(fr, DispatchPathQueue, time.Minute)
+	if err := f.store.MarkMergeDispatchFailed(ctx, fr, "timeout"); err != nil {
+		t.Fatalf("mark failed: %v", err)
+	}
+	ir := f.extAdvRunIn(inline)
+	merged(ir)
+	f.extAdvSeedClaim(ir, DispatchPathInline, time.Minute)
+	or := f.extAdvRunIn(old)
+	merged(or)
+	f.extAdvSeedClaim(or, DispatchPathQueue, 2*within)
+	xr := f.extAdvRunIn(otherRef)
+	f.baseOwnSeedEntry(xr, "release", StateLive, 0)
+	f.extAdvSeedClaim(xr, DispatchPathQueue, time.Minute)
+	f.baseOwnSeedEntry(f.extAdvRunIn(noClaim), "main", StateLive, 0)
+	occ := f.extAdvRunIn(occupied)
+	f.baseOwnSeedOccupancy(occ, "main", true)
+	f.extAdvSeedClaim(occ, DispatchPathInline, 2*within)
+
+	for acct, want := range map[uuid.UUID]bool{recent: true, failed: true, inline: true, occupied: true,
+		old: false, otherRef: false, noClaim: false, uuid.Nil: false} {
+		if got := answer(acct); got != want {
+			t.Errorf("account %s answered %v, want %v", acct, got, want)
+		}
+	}
+	if _, err := f.store.ExternalAdvanceDispatchWithin(ctx, mainBase(), 0); !errors.Is(err, ErrInvalidRequest) {
+		t.Errorf("zero look-back err = %v, want ErrInvalidRequest", err)
+	}
+	if _, err := f.store.ExternalAdvanceDispatchWithin(ctx, Base{Repo: testRepo}, within); !errors.Is(err, ErrInvalidRequest) {
+		t.Errorf("invalid base err = %v, want ErrInvalidRequest", err)
+	}
+}
+
 // extAdvSeedWindow seeds a window on base by construction: in effect when
 // effective; closed with closeReason and mergeSHA when closeReason is set.
 func (f *fixture) extAdvSeedWindow(base Base, pr int64, effective bool, closeReason, mergeSHA string) uuid.UUID {
@@ -556,6 +633,11 @@ func TestExternalAdvance_UnreachableDatabaseFails(t *testing.T) {
 	failed("OwnedBasesForRef", err)
 	windows, err := s.MergeWindowsForAdvance(ctx, testRepo, "main", "t1")
 	failed("MergeWindowsForAdvance", err)
+	dispatched, err := s.ExternalAdvanceDispatchWithin(ctx, mainBase(), time.Hour)
+	failed("ExternalAdvanceDispatchWithin", err)
+	if dispatched {
+		t.Error("ExternalAdvanceDispatchWithin on a closed pool answered a dispatch")
+	}
 	if list != nil || owned != nil || windows != nil {
 		t.Errorf("failed reads answered rows: %v, %v, %v; want nil", list, owned, windows)
 	}

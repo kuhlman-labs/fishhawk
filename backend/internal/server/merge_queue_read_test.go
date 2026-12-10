@@ -1906,6 +1906,7 @@ func TestOpenAPIDocumentsMergeQueueOccupancyAndExternalAdvance(t *testing.T) {
 		mergequeue.BasisDispatchSettled, mergequeue.BasisMergedBy, mergequeue.BasisPushSender,
 		mergequeue.BasisPREvidenceUnreadable, mergequeue.BasisRunsUnreadable, mergequeue.BasisClaimUnreadable,
 		mergequeue.BasisSettledUnreadable, mergequeue.BasisEvidenceTimeout, mergequeue.BasisNoActor,
+		mergequeue.BasisPRAssociationMissing,
 	}
 	var basis []string
 	for _, b := range bases {

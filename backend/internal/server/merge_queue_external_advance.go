@@ -34,10 +34,19 @@ import (
 // watch-seat readers by the interim server/reads.go deny-list entry).
 const CategoryMergeQueueExternalAdvance = "merge_queue_external_advance"
 
-// externalAdvancePrescanTimeout bounds the two pre-scan store reads the push
-// route runs on the webhook goroutine before taking a slot (approval
-// condition K6). They never influence the 202; an expiry is a read error.
-const externalAdvancePrescanTimeout = 2 * time.Second
+// externalAdvancePrescanTimeout bounds EACH of the two pre-scan store reads
+// the push route runs on the webhook goroutine before taking a slot (approval
+// condition K6): each read gets its own deadline, so a slow first read cannot
+// starve the second (#5721 concern c02a2b5d). They never influence the 202;
+// an expiry is a read error. A package var only so tests can shorten it.
+var externalAdvancePrescanTimeout = 2 * time.Second
+
+// externalAdvanceAssociationLag is the look-back of a PR-less advance's
+// dispatch evidence (#5721 concern 7625408f): a Fishhawk dispatch claim on
+// the base this recent, or a standing occupancy, means the commit->PR
+// association may still lag behind a Fishhawk landing, so the advance is
+// unknown/pr_association_missing, never external.
+const externalAdvanceAssociationLag = time.Hour
 
 // externalAdvanceRecordReserve is the part of pushObserveTimeout kept back
 // from forge and run evidence reads for the record write.
@@ -213,13 +222,20 @@ func (o *externalAdvanceObserver) route(ctx context.Context, push *mergeoutcome.
 
 // prescan reads the bases the advance is in scope for (approval condition
 // K6). A read error is logged; a base established by the other read is still
-// observed, carrying the failed read as an evidence field.
+// observed, carrying the failed read as an evidence field. Each read runs
+// under its OWN externalAdvancePrescanTimeout (concern c02a2b5d).
 func (o *externalAdvanceObserver) prescan(ctx context.Context, push *mergeoutcome.PushEvent, deliveryID string) []externalAdvanceTarget {
-	pctx, cancel := context.WithTimeout(ctx, externalAdvancePrescanTimeout)
-	defer cancel()
 	repo, ref, tip := push.FullName, push.BranchName(), push.After
-	owned, ownErr := o.store.OwnedBasesForRef(pctx, repo, ref)
-	windows, winErr := o.store.MergeWindowsForAdvance(pctx, repo, ref, tip)
+	var owned []mergequeue.Base
+	var ownErr error
+	externalAdvancePrescanRead(ctx, func(rctx context.Context) {
+		owned, ownErr = o.store.OwnedBasesForRef(rctx, repo, ref)
+	})
+	var windows []mergequeue.MergeWindow
+	var winErr error
+	externalAdvancePrescanRead(ctx, func(rctx context.Context) {
+		windows, winErr = o.store.MergeWindowsForAdvance(rctx, repo, ref, tip)
+	})
 	if ownErr != nil {
 		o.warn(ctx, "external advance: queue ownership read failed", push, deliveryID, slog.String("error", ownErr.Error()))
 	}
@@ -260,6 +276,13 @@ func (o *externalAdvanceObserver) prescan(ctx context.Context, push *mergeoutcom
 	return targets
 }
 
+// externalAdvancePrescanRead runs one pre-scan read under its own deadline.
+func externalAdvancePrescanRead(ctx context.Context, read func(context.Context)) {
+	rctx, cancel := context.WithTimeout(ctx, externalAdvancePrescanTimeout)
+	defer cancel()
+	read(rctx)
+}
+
 // externalAdvancePREvidence is the push's shared pull-request evidence.
 type externalAdvancePREvidence struct {
 	pr         *forge.PullRequest // the confirmed PR, nil when none
@@ -278,13 +301,18 @@ type externalAdvanceRunEvidence struct {
 	timedOut    bool
 }
 
-// externalAdvanceInput is one base's attribution input.
+// externalAdvanceInput is one base's attribution input. The dispatch fields
+// are read only when no PR is confirmed: whether a Fishhawk dispatch claim
+// stands on the base within externalAdvanceAssociationLag.
 type externalAdvanceInput struct {
-	pr           externalAdvancePREvidence
-	runsErr      bool
-	runsTimedOut bool
-	runs         []externalAdvanceRunEvidence
-	sender       string
+	pr               externalAdvancePREvidence
+	runsErr          bool
+	runsTimedOut     bool
+	runs             []externalAdvanceRunEvidence
+	dispatchOnBase   bool
+	dispatchErr      bool
+	dispatchTimedOut bool
+	sender           string
 }
 
 // externalAdvanceDecision is one base's attribution.
@@ -302,15 +330,25 @@ func externalAdvanceUnknown(basis mergequeue.AttributionBasis, actor string) ext
 
 // attributeBaseAdvance attributes one base's advance (ADR-152 D4). Precedence:
 // a queue landing (write nothing) > fishhawk > unknown > external. Unreadable
-// evidence is unknown, never external.
+// evidence is unknown, never external. With no confirmed PR the advance is
+// external/push_sender only on positive evidence it is not a Fishhawk
+// landing: no dispatch claim on the base within the association-lag
+// look-back (concern 7625408f); otherwise unknown/pr_association_missing.
 func attributeBaseAdvance(in externalAdvanceInput) externalAdvanceDecision {
 	switch {
 	case in.pr.timedOut:
 		return externalAdvanceUnknown(mergequeue.BasisEvidenceTimeout, in.sender)
 	case in.pr.unreadable:
 		return externalAdvanceUnknown(mergequeue.BasisPREvidenceUnreadable, in.sender)
-	case in.pr.pr == nil: // a direct push: no confirmed PR
-		if in.sender == "" {
+	case in.pr.pr == nil: // no confirmed PR: a direct push or a lagging association
+		switch {
+		case in.dispatchTimedOut:
+			return externalAdvanceUnknown(mergequeue.BasisEvidenceTimeout, in.sender)
+		case in.dispatchErr:
+			return externalAdvanceUnknown(mergequeue.BasisClaimUnreadable, in.sender)
+		case in.dispatchOnBase:
+			return externalAdvanceUnknown(mergequeue.BasisPRAssociationMissing, in.sender)
+		case in.sender == "":
 			return externalAdvanceUnknown(mergequeue.BasisNoActor, "")
 		}
 		return externalAdvanceDecision{attribution: mergequeue.AttributionExternal, basis: mergequeue.BasisPushSender, actor: in.sender}
@@ -410,9 +448,12 @@ func (o *externalAdvanceObserver) observe(ctx context.Context, push *mergeoutcom
 	for _, t := range pending {
 		in := externalAdvanceInput{pr: prEv, sender: sender}
 		prURL := ""
-		if prEv.pr != nil {
+		switch {
+		case prEv.pr != nil:
 			prURL = push.HTMLURL + "/pull/" + strconv.Itoa(prEv.number)
 			in.runs, in.runsErr, in.runsTimedOut = o.runEvidence(evidenceCtx, t.base, push.FullName, prURL)
+		case !prEv.unreadable && !prEv.timedOut:
+			in.dispatchOnBase, in.dispatchErr, in.dispatchTimedOut = o.dispatchEvidence(evidenceCtx, t.base)
 		}
 		dec := attributeBaseAdvance(in)
 		if dec.landing {
@@ -545,6 +586,17 @@ func (o *externalAdvanceObserver) runEvidence(ctx context.Context, base mergeque
 			return out, false, false
 		}
 	}
+}
+
+// dispatchEvidence reads whether a Fishhawk dispatch claim stands on base
+// within externalAdvanceAssociationLag: the PR-less advance's positive "not
+// the queue" evidence (concern 7625408f). A read error is never "none".
+func (o *externalAdvanceObserver) dispatchEvidence(ctx context.Context, base mergequeue.Base) (onBase, failed, timedOut bool) {
+	onBase, err := o.store.ExternalAdvanceDispatchWithin(ctx, base, externalAdvanceAssociationLag)
+	if err != nil {
+		return false, true, ctx.Err() != nil
+	}
+	return onBase, false, false
 }
 
 // runFishhawkEvidence reads one in-account run's dispatch claim and, with no

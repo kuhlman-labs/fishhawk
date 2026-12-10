@@ -579,7 +579,7 @@ type mergeQueueExternalAdvanceView struct {
 	ObservedTipSHA string `json:"observed_tip_sha"`
 	PriorTipSHA    string `json:"prior_tip_sha,omitempty"`
 	// PRNumber and PullRequestURL name the merged pull request;
-	// PushedCommitSHA (the observed tip) names a direct push with no PR.
+	// PushedCommitSHA (the observed tip) names an advance with no confirmed PR.
 	PRNumber        int64  `json:"pr_number,omitempty"`
 	PullRequestURL  string `json:"pull_request_url,omitempty"`
 	PushedCommitSHA string `json:"pushed_commit_sha,omitempty"`

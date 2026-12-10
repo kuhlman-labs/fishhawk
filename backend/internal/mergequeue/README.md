@@ -1176,7 +1176,7 @@ advances"). `ExternalAdvanceStore` is the capability, pinned to
   `queue_claim_dispatch_failed`, `dispatch_claim`, `dispatch_settled`;
   external: `merged_by`, `push_sender`; unknown: `pr_evidence_unreadable`,
   `runs_unreadable`, `claim_unreadable`, `settled_unreadable`,
-  `evidence_timeout`, `no_actor`); a fishhawk attribution names its run and
+  `evidence_timeout`, `no_actor`, `pr_association_missing`); a fishhawk attribution names its run and
   no other attribution names one; a window id names the window's own merged
   pull request; `PrescanReadFailed` is `""`, `ownership` or
   `merge_windows`, and `merge_windows` carries no window id. The actor is
@@ -1202,6 +1202,14 @@ advances"). `ExternalAdvanceStore` is the capability, pinned to
   (`effective_at` set): a standing window, or a closed one whose
   `merge_commit_sha` is the tip. A waiting window is excluded: a merge while
   it waits is an ordinary outside merge (ADR-156 D5). Never nil.
+- **`ExternalAdvanceDispatchWithin`.** The PR-less advance's positive "not
+  the queue" evidence: whether the base, account-scoped, carries a dispatch
+  claim (either state, any path) of a run with a queue entry on the base
+  claimed at or after the database clock minus `within`, or of a run whose
+  occupancy still stands on the base (not time-bounded: a standing
+  occupancy is a dispatch in flight). `within` must be positive. Only
+  `false` lets the server record a PR-less advance `external`; a read error
+  is never "none".
 - **Occupied bases.** No new read: the queue read reuses
   `OccupiedBases(ctx)` (§ "Base ownership") and filters by account and
   repository in the handler (approval condition K1).

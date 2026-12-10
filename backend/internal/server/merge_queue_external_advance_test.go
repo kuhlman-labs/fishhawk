@@ -42,6 +42,16 @@ type extAdvFakeStore struct {
 	preErr    error
 	recordErr error
 	reqs      []mergequeue.ExternalAdvanceRequest
+	// blockOwn / blockWin make that pre-scan read block until its context
+	// is done; every pre-scan read honours its context.
+	blockOwn, blockWin bool
+	// winBudget is the deadline budget the window read saw at its start.
+	winBudget time.Duration
+	// dispatched names the bases carrying a Fishhawk dispatch claim within
+	// the look-back; dispatchErr fails that read.
+	dispatched  map[mergequeue.Base]bool
+	dispatchErr error
+	dispatchLag time.Duration
 }
 
 func (f *extAdvFakeStore) RecordExternalAdvance(_ context.Context, req mergequeue.ExternalAdvanceRequest) (mergequeue.ExternalAdvance, bool, error) {
@@ -71,12 +81,34 @@ func (f *extAdvFakeStore) ExternalAdvancesForBase(context.Context, mergequeue.Ba
 	return []mergequeue.ExternalAdvance{}, nil
 }
 
-func (f *extAdvFakeStore) OwnedBasesForRef(context.Context, string, string) ([]mergequeue.Base, error) {
+func (f *extAdvFakeStore) OwnedBasesForRef(ctx context.Context, _, _ string) ([]mergequeue.Base, error) {
+	if f.blockOwn {
+		<-ctx.Done()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return f.owned, f.ownErr
 }
 
-func (f *extAdvFakeStore) MergeWindowsForAdvance(context.Context, string, string, string) ([]mergequeue.MergeWindow, error) {
+func (f *extAdvFakeStore) MergeWindowsForAdvance(ctx context.Context, _, _, _ string) ([]mergequeue.MergeWindow, error) {
+	if dl, ok := ctx.Deadline(); ok {
+		f.winBudget = time.Until(dl)
+	}
+	if f.blockWin {
+		<-ctx.Done()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return f.windows, f.winErr
+}
+
+func (f *extAdvFakeStore) ExternalAdvanceDispatchWithin(_ context.Context, b mergequeue.Base, within time.Duration) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.dispatchLag = within
+	return f.dispatched[b], f.dispatchErr
 }
 
 func (f *extAdvFakeStore) Pool() *pgxpool.Pool { return nil }
@@ -301,6 +333,31 @@ func TestAttributeBaseAdvance_ExternalByPushSender(t *testing.T) {
 	if r := g.one(mergequeue.AttributionExternal, mergequeue.BasisPushSender); r.PRNumber != 7 {
 		t.Fatalf("record = %+v", r)
 	}
+}
+
+// TestAttributeBaseAdvance_LaggingAssociationAfterFishhawkDispatchIsUnknown
+// (#5721 concern 7625408f): a Fishhawk queue landing on a rebase-merged tip
+// whose commit->PR association lags (no listed PR, no subject pointer, the
+// bot as sender) while a queue dispatch claim stands on the base is
+// unknown/pr_association_missing, never external. A failed dispatch read is
+// unknown/claim_unreadable. With no claim on the base the push stays
+// external/push_sender (TestAttributeBaseAdvance_ExternalByPushSender).
+func TestAttributeBaseAdvance_LaggingAssociationAfterFishhawkDispatchIsUnknown(t *testing.T) {
+	f := newExtAdvFixture(t)
+	f.forge.refs, f.forge.prs = nil, nil
+	f.push.SenderLogin, f.push.HeadCommitMessage = "fishhawk-dev[bot]", "feat: widgets"
+	f.store.dispatched = map[mergequeue.Base]bool{extAdvBaseIn(extAdvAcctA): true}
+	r := f.one(mergequeue.AttributionUnknown, mergequeue.BasisPRAssociationMissing)
+	if r.PRNumber != 0 || r.PushedCommitSHA != extAdvTip || r.AttributedRunID != nil || r.Actor != "fishhawk-dev[bot]" {
+		t.Fatalf("record = %+v, want the pushed commit with no PR or run", r)
+	}
+	if f.store.dispatchLag != externalAdvanceAssociationLag {
+		t.Fatalf("dispatch look-back = %v, want %v", f.store.dispatchLag, externalAdvanceAssociationLag)
+	}
+	g := newExtAdvFixture(t)
+	g.forge.refs, g.forge.prs = nil, nil
+	g.store.dispatchErr = errExtAdvRead
+	g.one(mergequeue.AttributionUnknown, mergequeue.BasisClaimUnreadable)
 }
 
 func TestAttributeBaseAdvance_NoActorIsUnknown(t *testing.T) {
@@ -600,6 +657,36 @@ func TestExternalAdvance_WindowReadErrorRecordsOwnedBase(t *testing.T) {
 		t.Fatalf("record = %+v, want prescan_read_failed merge_windows and no window id", r)
 	}
 	f.log.requireWarn(t, "merge window read failed")
+}
+
+// TestExternalAdvance_SlowPrescanReadKeepsOtherReadFullBudget (#5721 concern
+// c02a2b5d): each pre-scan read has its OWN deadline. An ownership read that
+// blocks past its deadline still lets the window read run with its full
+// budget, so the window base is recorded with prescan_read_failed ownership;
+// the reverse order records the owned base with merge_windows.
+func TestExternalAdvance_SlowPrescanReadKeepsOtherReadFullBudget(t *testing.T) {
+	old := externalAdvancePrescanTimeout
+	externalAdvancePrescanTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { externalAdvancePrescanTimeout = old })
+
+	f := newExtAdvFixture(t)
+	f.store.owned, f.store.blockOwn = nil, true
+	w := extAdvWindow(extAdvAcctA, 7, false)
+	f.store.windows = []mergequeue.MergeWindow{w}
+	r := f.one(mergequeue.AttributionExternal, mergequeue.BasisMergedBy)
+	if r.PrescanReadFailed != mergequeue.PrescanOwnershipReadFailed || r.WindowID == nil || *r.WindowID != w.ID {
+		t.Fatalf("record = %+v, want the window base with prescan_read_failed ownership", r)
+	}
+	if f.store.winBudget < externalAdvancePrescanTimeout/2 {
+		t.Fatalf("window read started with %v of budget, want its own %v", f.store.winBudget, externalAdvancePrescanTimeout)
+	}
+	f.log.requireWarn(t, "queue ownership read failed")
+
+	g := newExtAdvFixture(t)
+	g.store.blockWin = true
+	if r := g.one(mergequeue.AttributionExternal, mergequeue.BasisMergedBy); r.PrescanReadFailed != mergequeue.PrescanMergeWindowsReadFailed {
+		t.Fatalf("record = %+v, want the owned base with prescan_read_failed merge_windows", r)
+	}
 }
 
 // TestExternalAdvance_ReplayPrecheckErrorStillRecords (CF-R4d).

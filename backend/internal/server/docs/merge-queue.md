@@ -2751,8 +2751,10 @@ is the window rules and the queue-read surface.
   - Without `base_ref`, an occupied base with neither an entry nor a window
     is listed (§ "Merge queue read", Account scope).
 - **Pre-scan read residual (approval condition K6).** The observer reads
-  ownership and in-effect windows before any forge call, each bounded by
-  2 s. When ONE read fails and the other establishes the base, the base is
+  ownership and in-effect windows before any forge call, each under its own
+  2 s deadline (a slow first read cannot starve the second; a degraded
+  store delays the 202 by at most 4 s). When ONE read
+  fails and the other establishes the base, the base is
   attributed normally from the readable evidence and the record carries
   `prescan_read_failed` (`ownership` or `merge_windows`), an evidence field
   rather than an attribution. A record whose window read failed has no
@@ -2766,8 +2768,15 @@ is the window rules and the queue-read surface.
   reconciliation is an operator follow-up) leave no record. Ownership and
   windows are judged at observation time, so an unnamed merge during a
   window that closes before the push is processed is not recorded on an
-  unowned base. The MCP `fishhawk_get_merge_queue` mirror does not yet pass
-  the two arrays through.
+  unowned base. A PR-less advance (a direct push, or a rebase merge or
+  custom squash title whose commit->PR association lags) is `external` only
+  when no Fishhawk dispatch claim stands on the base within the 1 h
+  association-lag look-back; otherwise it is
+  `unknown/pr_association_missing`. So a direct push within that hour reads
+  `unknown`, and a lagging Fishhawk landing observed more than an hour after
+  its claim (a late manual redelivery) with no standing occupancy still
+  reads `external`. The MCP `fishhawk_get_merge_queue` mirror does not yet
+  pass the two arrays through.
 - **Tests.** `merge_queue_read_test.go`:
   `TestMergeQueueRead_OccupanciesWithRunPRAndAge` (run, PR, path, head, age,
   uncertain; a waiting window is no occupancy, an in-effect one is),

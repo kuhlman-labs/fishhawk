@@ -4931,9 +4931,9 @@ components:
         pr_number:
           type: integer
           format: int64
-          description: The merged pull request, confirmed by the forge (merged, and its merge commit is the observed tip); omitted for a direct push.
-        pull_request_url: { type: string, description: The merged pull request's URL; omitted for a direct push. }
-        pushed_commit_sha: { type: string, description: A direct push with no confirmed pull request names the pushed commit (the observed tip). }
+          description: The merged pull request, confirmed by the forge (merged, and its merge commit is the observed tip); omitted when no pull request is confirmed.
+        pull_request_url: { type: string, description: The merged pull request's URL; omitted when no pull request is confirmed. }
+        pushed_commit_sha: { type: string, description: "An advance with no confirmed pull request (a direct push, or a merge whose commit-to-PR association lags: `pr_association_missing`) names the pushed commit (the observed tip)." }
         actor:
           type: string
           description: |
@@ -4951,11 +4951,15 @@ components:
             evidence is missing or unreadable; never reported as `external`.
         attribution_basis:
           type: string
-          enum: [queue_claim_other_head, queue_claim_dispatch_failed, dispatch_claim, dispatch_settled, merged_by, push_sender, pr_evidence_unreadable, runs_unreadable, claim_unreadable, settled_unreadable, evidence_timeout, no_actor]
+          enum: [queue_claim_other_head, queue_claim_dispatch_failed, dispatch_claim, dispatch_settled, merged_by, push_sender, pr_evidence_unreadable, runs_unreadable, claim_unreadable, settled_unreadable, evidence_timeout, no_actor, pr_association_missing]
           description: |
             The evidence the attribution rests on. Each basis belongs to one
             attribution: the first four to `fishhawk`, `merged_by` and
             `push_sender` to `external`, the rest to `unknown`.
+            `pr_association_missing`: no pull request is confirmed for the
+            tip while a Fishhawk dispatch claim stands on the base, so the
+            advance may be a Fishhawk landing whose commit-to-PR association
+            lags.
         attributed_run_id: { type: string, format: uuid, description: The in-account run whose dispatch evidence made the attribution `fishhawk`; omitted otherwise. }
         window_id:
           type: string

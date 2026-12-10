@@ -31,6 +31,11 @@ type ExternalAdvanceStore interface {
 	// MergeWindowsForAdvance lists every account's IN-EFFECT window on
 	// (repo, baseRef) that an advance to tip falls under.
 	MergeWindowsForAdvance(ctx context.Context, repo, baseRef, tip string) ([]MergeWindow, error)
+	// ExternalAdvanceDispatchWithin reports whether base carries a Fishhawk
+	// dispatch claim a PR-less advance could be the landing of: a claim of a
+	// run with a queue entry on base, claimed within the look-back, or of a
+	// run still occupying base.
+	ExternalAdvanceDispatchWithin(ctx context.Context, base Base, within time.Duration) (bool, error)
 	// Pool is the store's pool, compared with the audit repository's pool so
 	// a Record callback's in-transaction append lands on the same database
 	// (ADR-156 X8b).
@@ -72,6 +77,11 @@ const (
 	BasisSettledUnreadable    AttributionBasis = "settled_unreadable"
 	BasisEvidenceTimeout      AttributionBasis = "evidence_timeout"
 	BasisNoActor              AttributionBasis = "no_actor"
+	// BasisPRAssociationMissing: no pull request is confirmed for the tip
+	// while a Fishhawk dispatch claim stands on the base within the
+	// association-lag look-back, so the advance may be a Fishhawk landing
+	// whose commit->PR association lags (#5721 concern 7625408f).
+	BasisPRAssociationMissing AttributionBasis = "pr_association_missing"
 )
 
 // externalAdvanceBasisAttribution maps each basis to the one attribution it
@@ -89,6 +99,7 @@ var externalAdvanceBasisAttribution = map[AttributionBasis]Attribution{
 	BasisSettledUnreadable:        AttributionUnknown,
 	BasisEvidenceTimeout:          AttributionUnknown,
 	BasisNoActor:                  AttributionUnknown,
+	BasisPRAssociationMissing:     AttributionUnknown,
 }
 
 // PrescanReadFailure names the ONE pre-scan read that failed while the other
@@ -394,4 +405,36 @@ func (s *PostgresStore) MergeWindowsForAdvance(ctx context.Context, repo, baseRe
 WHERE repo = $1 AND base_ref = $2 AND effective_at IS NOT NULL
   AND (closed_at IS NULL OR merge_commit_sha = $3)
 ORDER BY COALESCE(account_id::text, ''), opened_at, id`, repo, baseRef, tip))
+}
+
+// ExternalAdvanceDispatchWithin is the PR-less advance's positive "not the
+// queue" evidence (#5721 concern 7625408f): whether base, account-scoped,
+// carries a dispatch claim (either state, any path) of a run that has a queue
+// entry on base and claimed at or after the database clock minus within, or
+// of a run whose occupancy still stands on base (a standing occupancy is a
+// dispatch in flight, so it is not time-bounded). false is the only answer
+// that lets the observer record a PR-less advance external.
+func (s *PostgresStore) ExternalAdvanceDispatchWithin(ctx context.Context, base Base, within time.Duration) (bool, error) {
+	if err := base.validate(); err != nil {
+		return false, err
+	}
+	if within <= 0 {
+		return false, fmt.Errorf("%w: the dispatch look-back must be positive", ErrInvalidRequest)
+	}
+	var ok bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS (
+  SELECT 1 FROM merge_dispatch_claims c
+  JOIN merge_candidate_queue_entries e ON e.run_id = c.run_id
+  JOIN runs r ON r.id = c.run_id
+  WHERE e.repo = $1 AND e.base_ref = $2 AND r.account_id IS NOT DISTINCT FROM $3
+    AND c.claimed_at >= clock_timestamp() - make_interval(secs => $4::float8)
+) OR EXISTS (
+  SELECT 1 FROM merge_dispatch_claims c
+  JOIN merge_base_occupancies o ON o.run_id = c.run_id
+  WHERE o.repo = $1 AND o.base_ref = $2 AND o.account_id IS NOT DISTINCT FROM $3
+)`, base.Repo, base.BaseRef, acctArg(base.AccountID), within.Seconds()).Scan(&ok)
+	if err != nil {
+		return false, fmt.Errorf("mergequeue: read dispatch claims on base: %w", err)
+	}
+	return ok, nil
 }
