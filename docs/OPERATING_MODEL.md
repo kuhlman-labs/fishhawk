@@ -33,7 +33,7 @@ Authority sits with the captain; the operator's autonomy tier (docs/METHODOLOGY.
 | a coordinator session keeping one view over every campaign on a repository | watch status and watch events (ADR-151 D3), read by the officer of the watch | § 11 |
 | hand-made cross-campaign file-overlap checks | watch clearance at `plan_submitted` and `scope_amendment_pending` (ADR-151 D4; pending #5717) | § 11 |
 | "hold until X merges" requests every operator had to agree to | watch-set `until_merged` holds under the `hold_dispatch` grant (ADR-151 D2(a), D8; live, #5714) | § 11 |
-| per-run holds standing in for a freeze around a stack reload | the repository all stop and the maintenance window (ADR-151 D5, D6; pending #5710, #5715, #5718) | § 11 |
+| per-run holds standing in for a freeze around a stack reload | the repository all stop and the maintenance window (ADR-151 D5, D6; pending #5710, #6020, #5718) | § 11 |
 | relaying the captain's rulings to operators | nothing: the watch relays no ruling as authority, and the captain rules by acting (ADR-151 D2) | § 11 |
 
 ## 2. Attaching a lookout seat
@@ -336,8 +336,8 @@ The MCP runbook's *Review arbitration, filing and grooming judgement* section an
 | watch status read (`fishhawk_get_watch_status`) | built; the seat reads its own repository only, with host-wide state withheld | E116.3 #5712; seat access #5845 |
 | watch events (`fishhawk_await_watch_events`) | built; the seat reads its own repository only, with host-wide state withheld | E116.7 #5716; seat access #5845 |
 | `hold_dispatch`: watch-set holds with `until_merged` or an expiry, episodes, clear rules, hotfix refusal, delay threshold | built and live under the grant; a seat attached before it must be re-attached (403 `insufficient_scope`) | E116.5 #5714 |
-| `all_stop`: the repository all stop and the watch's engage and release | pending | E116.1 #5710 (the record), E116.6 #5715 (the watch verb) |
-| `promotion`: queued stage and merge-queue entry | pending (`watch_verb_unavailable`) | E116.6 #5715 |
+| `all_stop`: the repository all stop and the watch's engage and release | pending | E116.1 #5710 (the record), #6020 (the watch verb, phase 2 of E116.6 #5715) |
+| `promotion`: queued stage and merge-queue entry, under the guardrails below, with a durable notice to every affected run | built and live under the grant | #6019 (phase 1 of E116.6 #5715) |
 | `maintenance_window`: the window record and the drain read | pending | E116.9 #5718 |
 | `verification_jobs` and the ADR-151 D9 spend cap | pending (`watch_verb_unavailable`) | E116.12 #5735 |
 | cross-campaign overlap and clearance (ADR-151 D4) | pending | E116.8 #5717 |
@@ -387,8 +387,8 @@ The captain chooses a subset of the five ADR-151 D2 grants at attach. An empty g
 | Grant | D2 | Requires | Parameter | Verb | State |
 |---|---|---|---|---|---|
 | `hold_dispatch` | (a) | | `delay_threshold_minutes` (default 240, 15 to 10080) | `fishhawk_hold_dispatch` | live #5714 |
-| `all_stop` | (b) | | | the repository all stop | pending #5710, #5715 |
-| `promotion` | (c) | | | `fishhawk_promote_queued_stage`, `fishhawk_promote_merge_queue_entry` | pending #5715 |
+| `all_stop` | (b) | | | the repository all stop | pending #5710, #6020 |
+| `promotion` | (c) | | | `fishhawk_promote_queued_stage`, `fishhawk_promote_merge_queue_entry` | live #6019 |
 | `maintenance_window` | (d) | `all_stop` | | the maintenance-window record | pending #5718 |
 | `verification_jobs` | (e) | | `spend_cap_usd` (required, 0 or more) | `POST /v0/specialist-jobs`, REST only: `fishhawk_request_specialist_job` spawns a host runner and stays off the tool table | pending #5735 |
 
@@ -398,13 +398,15 @@ The tool-by-tool refusals over both transports are `backend/internal/mcpserver/R
 
 **As built.**
 
-- **The fence.** The token is confined to the route allow-list (REST and stdio) and the `/mcp` tool allow-list. An unlisted route is 403 `watch_route_forbidden`, an unlisted tool 403 `watch_tool_forbidden`; then a grant not held, then a pending entry; then the repository binding: a run of another repository, or a watch status or events read of another repository, is 403 `watch_repository_mismatch`, a run in another account 404 `run_not_found`. A read that widens past its run (`include`, `chain=true`) is refused too. The scope profile is clamped to `read:runs`, `read:audit`, `write:messages` and `write:runs`; `write:runs` reaches only `POST /v0/runs/{run_id}/dispatch-hold`.
+- **The fence.** The token is confined to the route allow-list (REST and stdio) and the `/mcp` tool allow-list. An unlisted route is 403 `watch_route_forbidden`, an unlisted tool 403 `watch_tool_forbidden`; then a grant not held, then a pending entry; then the repository binding: a run of another repository, or a watch status or events read of another repository, is 403 `watch_repository_mismatch`, a run in another account 404 `run_not_found`. A read that widens past its run (`include`, `chain=true`) is refused too. The scope profile is clamped to `read:runs`, `read:audit`, `write:messages` and `write:runs`; `write:runs` reaches only `POST /v0/runs/{run_id}/dispatch-hold` and the two promotion routes (`POST /v0/stages/{stage_id}/concurrency/promote`, `POST /v0/runs/{run_id}/merge-queue/promote`).
 - **The crew-message lane.** The watch sends only `notice` and `escalation` (403 `watch_type_not_permitted`), an escalation only to the captain and a notice to the captain or the operators (403 `watch_recipient_not_permitted`), anchored inside its seat (403 `watch_anchor_out_of_seat`). Every refusal comes before anything is recorded on a message chain.
 - **The refusal record.** A refusal the daemon serves appends one `watch_action_refused` row on the account's global chain. It is best-effort, never guaranteed: `appendWatchRefusal` skips it when no audit repository is configured and only logs a failed append. A tool the stdio process refuses locally writes no row.
-- **The retirement race.** `WithLiveSeat` makes an act either commit before the seat retires or be refused. The watch dispatch hold (#5714) commits under it; the promotion verbs (#5715) will.
+- **The retirement race.** `WithLiveSeat` makes an act either commit before the seat retires or be refused. The watch dispatch hold (#5714) and the watch promotions (#6019) commit under it; a promotion that loses the race is 401 `watch_seat_retired` with nothing changed.
 - **Watch dispatch holds (#5714).** A watch set needs `until_merged` or `expires_in_minutes` (1 to 1440), plus evidence (`until_merged` or `evidence_paths`), and is refused on a hotfix campaign item or an unresolved lineage. It notices the operator of the held run (the reason inline; paths, targets and expiry by reference to the audit row). Renewal replaces the expiry from now, never shortens it, and needs a fresh reason. The watch clears or renews only episodes its own seat generation set, naming `episode_sequence`. A watch-set episode is cleared by a human who is the forge-verified sitting captain, meets every leg of one of the run's approval gates, or meets the captain tier, on a `write:approvals` token or a session; an agent's clear is refused. An operator set over a watch episode SUPERSEDES it: without clear authority the new episode carries no expiry or `until_merged`, is indefinite and clear-protected, and the setting agent cannot clear or shorten it. Watch hold time past the seat's threshold, per campaign (or per lineage root outside a campaign), escalates once per multiple to the captain. Contract: `backend/internal/server/docs/dispatch.md`.
 
-**Decided, pending with the grant verbs.** ADR-151 D2, D5 and D6 decide these; the server enforces each when its verb ships.
+- **Watch promotions (#6019).** `fishhawk_promote_queued_stage` and `fishhawk_promote_merge_queue_entry` are live under `promotion`. The server decides each guardrail inside the promote's own transaction, so a refusal changes nothing: a promote that would invalidate an in-flight speculative verify pass is 403 `watch_promotion_invalidates_pass`; passing an entry or stage whose latest promotion was not an agent's, or is unrecorded, is 403 `watch_promotion_past_human_promotion` (the ADR-094 A7 head-of-line promote is the one non-agent promotion the watch may pass; a human's and the campaign-hotfix auto-promote stand); passing a waiter of another repository is 403 `watch_promotion_crosses_repository`; promoting a stage that holds a merge-candidate verify pass is 403 `watch_promotion_not_granted`; a guardrail read that fails is 503 `watch_promotion_unverifiable`. Every act owes a run-anchored notice to the operator of each run it affects (the promoted run and every passed run), delivered at least once by the act and retried by a sweep. On a host-scoped concurrency group the watch never reads the group's limit, positions or holders. Contract: `backend/internal/server/docs/dispatch.md` and `docs/merge-queue.md`.
+
+**Decided, pending with the grant verbs.** ADR-151 D2, D5 and D6 decide these; the server enforces each when its verb ships (the hold since #5714, the promotions since #6019; the stops are pending #6020).
 
 - **Next dispatch only.** A hold, promotion or stop takes effect at the next admission. It never interrupts a running stage or an in-flight pass.
 - **Reason and evidence.** Every act carries a reason and evidence (the overlapping paths, or the merge it waits on), and notices the operator of every run it affects.

@@ -50,10 +50,12 @@ before E116.4 holds a `read:runs` + `read:audit` token: it is inside the
 profile, so it still reads, but its send is `insufficient_scope` until the
 captain retires the seat and attaches again. `write:runs` (E116.5 / #5714,
 ADR-151 D2(a)) admits only `POST /v0/runs/{run_id}/dispatch-hold` under the
-`hold_dispatch` grant: every other `write:runs` route is off the route table
-and refused `watch_route_forbidden` before its handler
-(`TestWatchSeat_WriteRoutesFencedExceptDispatchHold` walks the registered
-route table). A seat attached before E116.5 holds a token without
+`hold_dispatch` grant and the two promotion routes under `promotion` (#6019,
+D2(c)): every other `write:runs` route is off the route table and refused
+`watch_route_forbidden` before its handler
+(`TestWatchSeat_WriteRoutesFencedExceptWatchVerbs` walks the registered
+route table). The promotion verbs needed no profile change: `write:runs`
+shipped with #5714. A seat attached before E116.5 holds a token without
 `write:runs`: it still reads and sends, but its hold verb is 403
 `insufficient_scope` until the captain retires the seat and attaches again.
 `ClampScopes(in)` returns `in ∩ Scopes()`. `OutsideProfile` names what a
@@ -83,14 +85,20 @@ the mux.
 | `GET /v0/crew-messages` | | live | `repository_query` |
 | `GET /v0/crew-messages/{sequence}` | | live | `payload` |
 | `POST /v0/runs/{run_id}/dispatch-hold` | `hold_dispatch` | live | `run_path` |
-| `POST /v0/stages/{stage_id}/concurrency/promote` | `promotion` | pending | `payload` |
-| `POST /v0/runs/{run_id}/merge-queue/promote` | `promotion` | pending | `run_path` |
+| `POST /v0/stages/{stage_id}/concurrency/promote` | `promotion` | live | `payload` |
+| `POST /v0/runs/{run_id}/merge-queue/promote` | `promotion` | live | `run_path` |
 | `POST /v0/specialist-jobs` | `verification_jobs` | pending | `payload` |
 
 - **Status.** The dispatch-hold entry is live since E116.5 (#5714): its
   handler's watch arm (setter generation, release condition, evidence,
   lineage bound, own-generation clear and renew) commits under the live seat
-  (`backend/internal/server/docs/dispatch.md`). `pending` entries are the
+  (`backend/internal/server/docs/dispatch.md`). The two promotion entries
+  are live since #6019: each handler's watch arm (in-flight pass, latest
+  non-agent or unrecorded promotion, cross-repository waiter, held verify
+  pass, grant) decides inside the store's transaction and commits under the
+  live seat (`backend/internal/server/watch_promotion.go`); the stage route
+  is `payload` bound, so that arm binds the stage's run to the seat's
+  repository (403 `watch_repository_mismatch`). `pending` entries are the
   existing routes of grant verbs that later E116 items ship. They are refused `watch_verb_unavailable` for every
   seat until that item flips the entry live together with its handler
   guardrails.
@@ -137,12 +145,16 @@ table is a reviewed contract change: update both pins and this README.
 | `fishhawk_send_crew_message` | | live |
 | `fishhawk_read_crew_messages` | | live |
 | `fishhawk_hold_dispatch` | `hold_dispatch` | live |
-| `fishhawk_promote_queued_stage` | `promotion` | pending |
-| `fishhawk_promote_merge_queue_entry` | `promotion` | pending |
+| `fishhawk_promote_queued_stage` | `promotion` | live |
+| `fishhawk_promote_merge_queue_entry` | `promotion` | live |
 
 A tool is live only if every REST route it dials is a live route entry.
 `fishhawk_list_audit` dials only `GET /v0/runs/{run_id}/audit`;
 `fishhawk_hold_dispatch` dials only `POST /v0/runs/{run_id}/dispatch-hold`.
+`fishhawk_promote_merge_queue_entry` dials only `POST
+/v0/runs/{run_id}/merge-queue/promote`; `fishhawk_promote_queued_stage`
+dials `POST /v0/stages/{stage_id}/concurrency/promote` and, for its next
+action, `GET /v0/runs/{run_id}/stages` (#6019).
 `fishhawk_get_watch_status` dials `GET /v0/repos/{owner}/{name}/watch-status`
 and `fishhawk_await_watch_events` dials `.../watch-events` (#5845).
 `fishhawk_send_crew_message` dials `POST /v0/crew-messages`, and
@@ -170,6 +182,10 @@ cause (`state`, `host`, the refusal fields, `tick_failure_code`,
 `cap_resets_at`, `stranded_stages` and `dispatcher_blocked_stages`) and its
 own holders. The full contract is the "Watch seat" paragraph under each
 read in `backend/internal/server/docs/endpoints.md`.
+The watch's own stage promote on a host-scoped group (#6019) follows the
+same rule: its 200 and `promoted:false` bodies, the tool's message and the
+`stage_concurrency_promoted` act row withhold `limit`, `old_position`,
+`new_position` and `holders[]`.
 A lookout seat, on either anchor (`first_officer/` subjects), stays refused
 the reads `watch_status_subject_forbidden`.
 `fishhawk_get_run_status` also reads routes outside the table, so it is not
