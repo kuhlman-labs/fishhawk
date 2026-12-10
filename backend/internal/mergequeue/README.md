@@ -1165,8 +1165,8 @@ type assertion, so fakes are untouched.
     primary stop; this is the backstop. `MergeWindowPassStarter` names the
     four pass methods for the server's type assertion.
 - **Reads.** `StandingMergeWindows` (the pump tick, so a window-only base is
-  covered); `MergeWindowForBase` (unlocked: the queue read and #5721's
-  ADR-152 D4 record); `MergeWindowStands` and `MergeWindowInEffect` (their
+  covered); `MergeWindowForBase` (unlocked: the queue read; #5721's
+  ADR-152 D4 record reads `MergeWindowsForAdvance`, § "External advances"); `MergeWindowStands` and `MergeWindowInEffect` (their
   `Tx` forms in their own transaction under the base lock: the X1 post-CAS
   slot-grant re-check and the merge-on-pass hold); `BaseOccupancies`, which
   lists each ledger-claim occupancy (`ledger_claim`, with its run) and an
@@ -1185,6 +1185,80 @@ type assertion, so fakes are untouched.
   admission fence (when held) before the base advisory lock, then rows. Every
   window method reads the window's base unlocked first, then takes the base
   lock, then re-reads the row `FOR UPDATE`.
+
+## External advances
+
+ADR-152 D4, as amended by ADR-156 D5 (#5721): a base advance that is NOT a
+queue landing, on a base in scope, is recorded once in
+`merge_queue_external_advances` (migration 0132). `store_external_advance.go`
+is the persistence half; the server's push observer decides scope and
+attribution and calls it (server `docs/merge-queue.md` § "External
+advances"). `ExternalAdvanceStore` is the capability, pinned to
+`PostgresStore`; callers reach it by type assertion.
+
+- **Identity.** One row per `(account, repo, base_ref, observed_tip_sha)`:
+  a unique index over `COALESCE(account_id, nil UUID)`, so the untenanted
+  scope is one scope and each account is its own. A replayed push (a fresh
+  delivery id, or a restarted server on the same database) writes nothing.
+- **`RecordExternalAdvance`.** Validates (below), then in ONE transaction:
+  the account scope (an `AttributedRunID` must name a run whose
+  `account_id IS NOT DISTINCT FROM` the base's, else
+  `ErrAttributedRunAccountMismatch`; a `WindowID` must name a window on the
+  same account, repository and base ref, else
+  `ErrExternalAdvanceWindowMismatch`), then `INSERT ... ON CONFLICT DO
+  NOTHING` on the identity. A fresh insert runs `Record` before COMMIT (the
+  server's `merge_queue_external_advance` global-chain append through
+  `audit.AppendGlobalChainedTx`); a `Record` error rolls the insert back. A
+  conflict answers the existing row with `recorded=false` and runs no
+  `Record`. A refusal writes nothing. `attributed_run_id` and `window_id`
+  carry no foreign key, so a record outlives a run or window delete; the
+  scope check is at write time.
+- **Validation** (`ErrInvalidRequest`, before any SQL): a valid base; a
+  non-empty tip; a pull request (`PRNumber > 0`) or a pushed commit; a
+  pull-request URL only with its number; a basis from the closed vocabulary
+  paired with its ONE attribution (fishhawk: `queue_claim_other_head`,
+  `queue_claim_dispatch_failed`, `dispatch_claim`, `dispatch_settled`;
+  external: `merged_by`, `push_sender`; unknown: `pr_evidence_unreadable`,
+  `runs_unreadable`, `claim_unreadable`, `settled_unreadable`,
+  `evidence_timeout`, `no_actor`, `pr_association_missing`); a fishhawk attribution names its run and
+  no other attribution names one; a window id names the window's own merged
+  pull request; `PrescanReadFailed` is `""`, `ownership` or
+  `merge_windows`, and `merge_windows` carries no window id. The actor is
+  sanitised by the server and truncated here to
+  `MaxExternalAdvanceActorBytes` (256) on a rune boundary as a backstop.
+- **Pre-scan evidence field.** `PrescanReadFailed` names the ONE pre-scan
+  read that failed while the other established the base in scope (approval
+  condition K6). It is evidence, never an attribution: the record keeps the
+  attribution its forge and run evidence support. A window-base record whose
+  window read failed carries no `window_id`, and the field says why.
+- **`ExternalAdvanceRecorded`.** The replay pre-check the observer runs per
+  base before any forge read.
+- **`ExternalAdvancesForBase`.** The base's records newest first
+  (`observed_at`, then id), account-scoped, at most `limit`
+  (1..`MaxExternalAdvancesRead`, 100); never nil.
+- **`OwnedBasesForRef`.** Every account's base on `(repo, base_ref)` the
+  queue owns for D4: a live or held entry (a yielded entry is held) or an
+  unresolved landing reservation on the base's train. Terminal entries and
+  resolved reservations own nothing. Unlocked, one row per account; never
+  nil.
+- **`MergeWindowsForAdvance`.** Every account's window on `(repo,
+  base_ref)` an advance to `tip` falls under, IN EFFECT only
+  (`effective_at` set): a standing window, or a closed one whose
+  `merge_commit_sha` is the tip. A waiting window is excluded: a merge while
+  it waits is an ordinary outside merge (ADR-156 D5). Never nil.
+- **`ExternalAdvanceDispatchWithin`.** The PR-less advance's positive "not
+  the queue" evidence: whether the base, account-scoped, carries a dispatch
+  claim (either state, any path) of a run with a queue entry on the base
+  claimed at or after the database clock minus `within`, or of a run whose
+  occupancy still stands on the base (not time-bounded: a standing
+  occupancy is a dispatch in flight). `within` must be positive. Only
+  `false` lets the server record a PR-less advance `external`; a read error
+  is never "none".
+- **Occupied bases.** No new read: the queue read reuses
+  `OccupiedBases(ctx)` (§ "Base ownership") and filters by account and
+  repository in the handler (approval condition K1).
+- **Tenancy.** RLS is OFF, as for 0126 and 0127; every read and write
+  scopes by account explicitly.
 
 ## Atomicity and lock order
 

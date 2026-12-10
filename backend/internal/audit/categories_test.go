@@ -1159,6 +1159,16 @@ func TestKnownCategories_MergeWindow(t *testing.T) {
 	}
 }
 
+// TestKnownCategories_MergeQueueExternalAdvance pins ADR-152 D4's run-less,
+// global-chain external-advance row (#5721): server/merge_queue_external_advance.go
+// appends it, and an unregistered category would redden
+// TestKnownCategoriesCoversEmittedCategories and be un-awaitable.
+func TestKnownCategories_MergeQueueExternalAdvance(t *testing.T) {
+	if !IsKnownCategory("merge_queue_external_advance") {
+		t.Error("merge_queue_external_advance is not in KnownCategories; fishhawk_await_audit would reject a wait armed on it")
+	}
+}
+
 // TestKnownCategories_WatchClearanceAnswered pins the E5717.1 / #6036 watch
 // clearance answer row (server/watch_clearance_audit.go). An unregistered
 // category reddens TestKnownCategoriesCoversEmittedCategories once phase 2

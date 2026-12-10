@@ -4318,8 +4318,9 @@ components:
           type: array
           description: |
             One block per base ref: the requested `base_ref`, or every base of
-            the repository holding an active (held or live) entry in the
-            caller's account. Empty when nothing is queued.
+            the repository in the caller's account holding an active (held or
+            live) entry, a standing operator merge window or a standing
+            ADR-152 D2 occupancy. Empty when none does.
           items: { $ref: '#/components/schemas/MergeQueueBase' }
 
     WatchStatus:
@@ -4801,8 +4802,8 @@ components:
             re-entry since), newest settle first, at most 10, in the caller's
             account. Always present; empty when the store lacks the ejection
             read. Without `base_ref`, the response includes bases with an active
-            entry or a standing merge window. Pass `base_ref` to read the
-            ejections of a base with neither.
+            entry, a standing merge window or a standing occupancy. Pass
+            `base_ref` to read the ejections of a base with none of these.
           items: { $ref: '#/components/schemas/MergeQueueEjection' }
         effective_depth:
           allOf: [{ $ref: '#/components/schemas/MergeQueueEffectiveDepth' }]
@@ -4843,6 +4844,140 @@ components:
             `waiting` or `in_effect`. Omitted when no window stands. A base
             with a standing window and no active entry is listed too.
             `last_forge_error` is sanitised again on this read.
+        occupancies:
+          type: array
+          description: |
+            The base's ADR-152 D2 occupancies (#5721): each standing dispatch
+            occupancy (`kind: dispatch`) with its run, the run's pull request
+            and its age, oldest first, then the operator merge window in
+            effect (`kind: merge_window`, ADR-156 D1/D5). Always present;
+            without the store's occupancy read only the window is listed. A
+            base with a standing occupancy and neither an active entry nor a
+            window is listed too.
+          items: { $ref: '#/components/schemas/MergeQueueOccupancy' }
+        external_advances:
+          type: array
+          description: |
+            The base's newest ADR-152 D4 external-advance records (#5721),
+            newest first, at most 10, in the caller's account: each advance of
+            the base that was not a queue landing, observed from the GitHub
+            push webhook while the queue owned the base or an operator merge
+            window was in effect on it (ADR-156 D5). Always present; empty
+            when the store keeps no external-advance record.
+          items: { $ref: '#/components/schemas/MergeQueueExternalAdvance' }
+
+    MergeQueueOccupancy:
+      type: object
+      description: |
+        One ADR-152 D2 occupancy of a base (#5721). A `dispatch` occupancy is
+        a claimed merge dispatch bound to the base: it owns the base until
+        the run's pull request is observed merged or closed, or a typed
+        refusal of the first dispatch releases it. A `merge_window` occupancy
+        is an operator merge window in effect (ADR-156 D1/D5).
+      required: [kind, occupied_since, age_seconds]
+      properties:
+        kind:
+          type: string
+          enum: [dispatch, merge_window]
+        run_id: { type: string, format: uuid, description: A dispatch occupancy's run; omitted for a window. }
+        window_id: { type: string, format: uuid, description: A merge_window occupancy's window; omitted for a dispatch. }
+        path:
+          type: string
+          enum: [inline, delegated, queue]
+          description: A dispatch occupancy's claimed dispatch path; omitted for a window.
+        head_sha: { type: string, description: A dispatch occupancy's claimed head; omitted for a window. }
+        pr_number:
+          type: integer
+          format: int64
+          description: The run's pull request (read from the run) or the window's named pull request; omitted when `pull_request_unavailable` is set.
+        pull_request_url: { type: string, description: The pull request's URL; omitted when `pull_request_unavailable` is set. }
+        pull_request_unavailable:
+          type: string
+          enum: [run_read_failed, pull_request_unresolvable]
+          description: |
+            Why a dispatch occupancy's pull request is absent: the run read
+            failed (or no run repository is wired), or the run names no pull
+            request. The read still answers 200.
+        occupied_since:
+          type: string
+          format: date-time
+          description: When the occupancy began (the claim's occupancy row, or the window's take-effect).
+        age_seconds:
+          type: integer
+          format: int64
+          minimum: 0
+          description: The occupancy's age at read time; a dispatch occupancy's on the database clock.
+        uncertain_at:
+          type: string
+          format: date-time
+          description: |
+            Set when the dispatch occupancy was marked uncertain (a
+            `dispatch_failed` claim or an orphan release): it never moves and
+            only the pull request's observed outcome ends it.
+
+    MergeQueueExternalAdvance:
+      type: object
+      description: |
+        One ADR-152 D4 external-advance record (#5721; ADR-156 D5 adds
+        `window_id`): an advance of the base to `observed_tip_sha` that was
+        not a queue landing. One record per (account, repository, base,
+        observed tip); a replayed push writes nothing.
+      required: [id, observed_tip_sha, attribution, attribution_basis, observed_at]
+      properties:
+        id: { type: string, format: uuid }
+        observed_tip_sha: { type: string, description: The base tip the push advanced to. }
+        prior_tip_sha: { type: string, description: The base tip before the push; omitted when unknown. }
+        pr_number:
+          type: integer
+          format: int64
+          description: The merged pull request, confirmed by the forge (merged, and its merge commit is the observed tip); omitted when no pull request is confirmed.
+        pull_request_url: { type: string, description: The merged pull request's URL; omitted when no pull request is confirmed. }
+        pushed_commit_sha: { type: string, description: "An advance with no confirmed pull request (a direct push, or a merge whose commit-to-PR association lags: `pr_association_missing`) names the pushed commit (the observed tip)." }
+        actor:
+          type: string
+          description: |
+            The forge-reported merger, or the push sender. Forge-derived text:
+            sanitised when stored and again on this read (control characters
+            dropped, cut at the first line break, tokens redacted). Omitted
+            when the forge reported none.
+        attribution:
+          type: string
+          enum: [fishhawk, external, unknown]
+          description: |
+            `fishhawk`: a Fishhawk dispatch or settlement exists for the pull
+            request in the base's account. `external`: no Fishhawk evidence,
+            and the forge names another actor. `unknown`: the attribution
+            evidence is missing or unreadable; never reported as `external`.
+        attribution_basis:
+          type: string
+          enum: [queue_claim_other_head, queue_claim_dispatch_failed, dispatch_claim, dispatch_settled, merged_by, push_sender, pr_evidence_unreadable, runs_unreadable, claim_unreadable, settled_unreadable, evidence_timeout, no_actor, pr_association_missing]
+          description: |
+            The evidence the attribution rests on. Each basis belongs to one
+            attribution: the first four to `fishhawk`, `merged_by` and
+            `push_sender` to `external`, the rest to `unknown`.
+            `pr_association_missing`: no pull request is confirmed for the
+            tip while a Fishhawk dispatch claim stands on the base, so the
+            advance may be a Fishhawk landing whose commit-to-PR association
+            lags.
+        attributed_run_id: { type: string, format: uuid, description: The in-account run whose dispatch evidence made the attribution `fishhawk`; omitted otherwise. }
+        window_id:
+          type: string
+          format: uuid
+          description: |
+            The in-effect operator merge window whose OWN named pull request
+            merged at this advance (ADR-156 D5). Omitted for any other
+            advance, including an unnamed pull request merged during the
+            window, and when the window read failed
+            (`prescan_read_failed: merge_windows`).
+        prescan_read_failed:
+          type: string
+          enum: [ownership, merge_windows]
+          description: |
+            The ONE pre-observation read that failed while the other
+            established the base in scope. It is an evidence field, not an
+            attribution; `merge_windows` means `window_id` could not be read.
+        delivery_id: { type: string, description: The GitHub webhook delivery that carried the push. }
+        observed_at: { type: string, format: date-time }
 
     MergeWindow:
       type: object
@@ -29706,10 +29841,18 @@ paths:
         with its reason, the derived `next_step` and `remedy`, and how the run
         re-enters at the tail (`reentry`). See `MergeQueueEjection`.
 
-        Store reads fail closed (`500`); the head-of-line forge read is
-        best-effort (`current_head_unavailable` names the degrade), and an
-        unreadable `merge_queue_ejected` row degrades that ejection to its
-        reason default.
+        **Occupancy and external advances (ADR-152 D2/D4, #5721).** Each base
+        block carries `occupancies[]` (each standing dispatch occupancy with
+        its run, pull request and age, then an in-effect operator merge
+        window) and `external_advances[]` (the newest 10 records of base
+        advances that were not queue landings, with their attribution). See
+        `MergeQueueOccupancy` and `MergeQueueExternalAdvance`.
+
+        Store reads fail closed (`500`); the head-of-line forge read and an
+        occupancy's run read are best-effort (`current_head_unavailable` and
+        `pull_request_unavailable` name the degrade), and an unreadable
+        `merge_queue_ejected` row degrades that ejection to its reason
+        default.
       tags: [repos]
       parameters:
         - { name: owner, in: path, required: true, schema: { type: string }, description: Repository owner (first `owner/name` segment). }
@@ -29718,7 +29861,7 @@ paths:
           in: query
           required: false
           schema: { type: string }
-          description: One base ref. Omitted (or empty) lists every base with an active entry or a standing merge window in the caller's account.
+          description: One base ref. Omitted (or empty) lists every base with an active entry, a standing merge window or a standing occupancy in the caller's account.
       responses:
         '200':
           description: The merge queue.

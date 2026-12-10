@@ -1040,6 +1040,16 @@ const categoryCampaignDependenciesDropped = "campaign_dependencies_dropped"
 // while it was live name operators and pull requests and outlive the revert.
 // A revert that drops them must re-add them by hand.
 //
+// `merge_queue_external_advance` entries (#5721, ADR-152 D4) are withheld
+// because each run-less global-chain row names a forge actor and a pull
+// request outside the bearer's run, and the global feed is the only read that
+// reaches them, where a run-bound bearer has a nil repository filter. This
+// entry is INTERIM under ADR-106 (it MUST migrate into the per-category
+// registry flag with escape_recorded, owned by E89 #4537) and is guarded by
+// TestMergeQueueExternalAdvanceAudit_WithheldFromRunBound. A rollback of #5721
+// KEEPS this entry and the audit/categories.go registration: rows written
+// while it was live name forge actors and outlive the revert.
+//
 // `campaign_dependencies_dropped` entries (E86.95 / #4512) are withheld
 // because each is a run-less global-chain row (appendCampaignAuditStrict
 // writes AppendGlobalChained) that names the operator who released a held
@@ -1081,6 +1091,7 @@ func isRestrictedScopeOverlapCategory(cat string) bool {
 		cat == CategoryAcceptanceScenariosNotPushed ||
 		cat == CategoryMergeWindowOpened || cat == CategoryMergeWindowInEffect ||
 		cat == CategoryMergeWindowWaitOverdue || cat == CategoryMergeWindowClosed ||
+		cat == CategoryMergeQueueExternalAdvance ||
 		cat == "watch_action_refused" || cat == "watch_seat_attached" || cat == "watch_seat_retired" ||
 		cat == allstop.CategoryEngaged || cat == allstop.CategoryReleased ||
 		cat == categoryCampaignDependenciesDropped
