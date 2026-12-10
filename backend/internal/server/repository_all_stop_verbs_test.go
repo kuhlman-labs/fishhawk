@@ -436,7 +436,9 @@ func TestListGlobalAudit_RunBoundWithholdsAllStopRows(t *testing.T) {
 			t.Fatalf("run-bound read %q leaks stop rows: %s", q, got)
 		}
 	}
-	if got := listGlobalAuditAs(t, s, allStopHuman("github:h", ""), ""); !strings.Contains(got, allstop.CategoryEngaged) || !strings.Contains(got, allstop.CategoryReleased) {
+	human := allStopHuman("github:h", "")
+	human.Scopes = append(human.Scopes, scopeGateViewRead)
+	if got := listGlobalAuditAs(t, s, human, ""); !strings.Contains(got, allstop.CategoryEngaged) || !strings.Contains(got, allstop.CategoryReleased) {
 		t.Fatalf("human read lacks stop rows: %s", got)
 	}
 }

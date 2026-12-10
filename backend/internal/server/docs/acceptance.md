@@ -103,8 +103,10 @@ deterministic triage.
   `ListAllParams.AccountID` with the documented NULL-allow semantics; the
   watcher writes with a nil `AccountID` (untenanted partition), and
   `handleListGlobalAudit` passes the anonymous identity's empty
-  `AccountID` (unconstrained), so the row IS globally visible — an
-  established fact, not an assumption. Contract:
+  `AccountID` (unconstrained) and `split_parent_closed` is not a cross-run /
+  restricted category withheld by `withholdRestrictedAuditWithoutScope`
+  (#5637), so the row IS globally visible — an established fact, not an
+  assumption. Contract:
   `backend/internal/forge/stub/README.md`; operator view:
   `docs/acceptance-preview.md` § "Stub forge".
 - **Ingest + triage**: `acceptance.go::handleShipAcceptance` verifies
