@@ -1,0 +1,532 @@
+package server
+
+// Cross-boundary tests for the watch promotion verbs (E5715.1 / #6019,
+// ADR-151 D2(c)). Each request crosses every seam the enablement joins: a
+// minted watch/<repository> token from the Postgres token store, bearerAuth's
+// resolveWatchSeat (the Postgres seat store), fenceWatchSeat (the watchseat
+// route table with both promotion entries live), the promote handlers' watch
+// arm, WithLiveSeat's transaction, the Postgres merge-queue and concurrency
+// stores (their in-transaction Guards), the audit chain and the act-notice
+// engine with a stubbed watchCrewSend. Every verdict is read back from
+// COMMITTED state after the call.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/captain"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/concurrency"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
+)
+
+const watchTrafficRepo = "kuhlman-labs/fishhawk"
+
+type watchTrafficE2E struct {
+	*scPG
+	tokens apitoken.Repository
+	seats  *watchseat.PostgresRepository
+	mu     sync.Mutex
+	sent   map[uuid.UUID][]crewmessage.Message
+}
+
+// newWatchTrafficE2E is the newSCPG harness (the Postgres run, audit and
+// concurrency stores) plus the merge queue, the token and seat stores, and a
+// recording watchCrewSend. pool, when non-nil, replaces the pgtest pool.
+func newWatchTrafficE2E(t *testing.T, pool *pgxpool.Pool) *watchTrafficE2E {
+	t.Helper()
+	f := &watchTrafficE2E{sent: map[uuid.UUID][]crewmessage.Message{}}
+	var sc *scPG
+	if pool == nil {
+		sc = newSCPGWith(t, pgStore, func(cfg *Config, pool *pgxpool.Pool) { f.wire(cfg, pool) })
+	} else {
+		sc = &scPG{t: t, pool: pool, repo: run.NewPostgresRepository(pool), audit: audit.NewPostgresRepository(pool)}
+		cfg := Config{Addr: "127.0.0.1:0", RunRepo: sc.repo, AuditRepo: sc.audit, Concurrency: concurrency.NewPostgresStore(pool)}
+		f.wire(&cfg, pool)
+		sc.srv = New(cfg)
+	}
+	f.scPG = sc
+	f.srv.watchCaptainRead = func(context.Context, *uuid.UUID, string) (*captain.Record, error) {
+		return &captain.Record{Subject: "github:captain", AssignedSequence: 1}, nil
+	}
+	prevSend, prevReady := watchCrewSend, watchCrewSendReady
+	watchCrewSend = func(_ *Server, _ context.Context, p crewmessage.SendParams) (int64, error) {
+		msg, err := crewmessage.Parse(p.RawMessage)
+		if err != nil {
+			return 0, err
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		id := uuid.MustParse(msg.Anchor.RunID)
+		f.sent[id] = append(f.sent[id], *msg)
+		return int64(len(f.sent)), nil
+	}
+	watchCrewSendReady = func(*Server) bool { return true }
+	t.Cleanup(func() { watchCrewSend, watchCrewSendReady = prevSend, prevReady })
+	return f
+}
+
+func (f *watchTrafficE2E) wire(cfg *Config, pool *pgxpool.Pool) {
+	f.tokens = apitoken.NewPostgresRepository(pool)
+	f.seats = watchseat.NewPostgresRepository(pool)
+	cfg.APITokenRepo = f.tokens
+	cfg.WatchSeatRepo = f.seats
+	cfg.MergeQueue = mergequeue.NewPostgresStore(pool)
+}
+
+// seat mints a profile watch token and attaches a live seat with grants.
+func (f *watchTrafficE2E) seat(grants ...string) (string, watchseat.Seat) {
+	f.t.Helper()
+	ctx := context.Background()
+	subject, err := watchseat.SubjectFor(watchTrafficRepo)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	tok, err := f.tokens.Issue(ctx, subject, watchseat.Scopes())
+	if err != nil {
+		f.t.Fatalf("issue: %v", err)
+	}
+	seat, err := f.seats.Attach(ctx, watchseat.AttachParams{Repository: watchTrafficRepo, Grants: grants, TokenID: tok.ID.String(),
+		AttachedBy: "github:captain", CaptainSubject: "github:captain", CaptainSequence: 1,
+		Unproven: true, ProofBasis: watchseat.ProofBasisInterimCaptainCredential})
+	if err != nil {
+		f.t.Fatalf("attach: %v", err)
+	}
+	return tok.PlainText, seat
+}
+
+// post sends a watch request through s.Handler() and drains the detached
+// notice delivery.
+func (f *watchTrafficE2E) post(ctx context.Context, path, bearer string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"reason":"WATCH-REASON unblocks the line"}`)).WithContext(ctx)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	w := httptest.NewRecorder()
+	f.srv.Handler().ServeHTTP(w, req)
+	f.srv.bgWatchActNotices.Wait()
+	return w
+}
+
+func (f *watchTrafficE2E) code(w *httptest.ResponseRecorder) string {
+	var env struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &env)
+	return env.Error.Code
+}
+
+// refusals counts the committed watch_action_refused rows carrying code.
+func (f *watchTrafficE2E) refusals(code string) int {
+	f.t.Helper()
+	var n int
+	if err := f.pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM audit_entries WHERE category = $1 AND payload->>'code' = $2`, auditWatchActionRefused, code).Scan(&n); err != nil {
+		f.t.Fatalf("count refusals: %v", err)
+	}
+	return n
+}
+
+func (f *watchTrafficE2E) newRun(repo string) uuid.UUID {
+	f.t.Helper()
+	r, err := f.repo.CreateRun(context.Background(), run.CreateRunParams{Repo: repo, WorkflowID: "feature_change", WorkflowSHA: "sha", TriggerSource: run.TriggerCLI})
+	if err != nil {
+		f.t.Fatalf("create run: %v", err)
+	}
+	return r.ID
+}
+
+// entry seeds a merge-queue entry of a fresh seat-repository run on main,
+// enqueued ago seconds back (the mergequeue store tests' seed shape).
+func (f *watchTrafficE2E) entry(state string, ago int) (entryID, runID uuid.UUID) {
+	f.t.Helper()
+	entryID, runID = uuid.New(), f.newRun(watchTrafficRepo)
+	f.exec(`INSERT INTO merge_candidate_queue_entries (id, run_id, repo, base_ref, state, phase, enqueued_at, anchored_head_sha, admitted_at)
+VALUES ($1::uuid, $2, $3, 'main', $4::text, CASE WHEN $4::text = 'live' THEN 'verifying' END,
+  clock_timestamp() - make_interval(secs => $5::float8), 'h-' || $1::text, CASE WHEN $4::text = 'live' THEN clock_timestamp() END)`,
+		entryID, runID, watchTrafficRepo, state, float64(ago))
+	return entryID, runID
+}
+
+// candidate seeds a speculative-train candidate for entryID at position.
+func (f *watchTrafficE2E) candidate(trainID, entryID uuid.UUID, position int, state string) uuid.UUID {
+	f.t.Helper()
+	var id uuid.UUID
+	if err := f.pool.QueryRow(context.Background(), `INSERT INTO merge_queue_candidates
+  (account_id, train_id, entry_id, run_id, position, train_revision, admission_epoch, predecessor_candidate_id,
+   predecessor_sha, predecessor_tree_sha, head_sha, candidate_sha, candidate_tree_sha, verify_config, state)
+SELECT r.account_id, $1, e.id, e.run_id, $3, 0, e.admission_epoch, CASE WHEN $3::int = 1 THEN NULL ELSE gen_random_uuid() END,
+  'pred', 'pred-tree', e.anchored_head_sha, 'c-' || e.id, 't-' || e.id, 'scripts/test verify', $4::text
+FROM merge_candidate_queue_entries e JOIN runs r ON r.id = e.run_id WHERE e.id = $2
+RETURNING id`, trainID, entryID, position, state).Scan(&id); err != nil {
+		f.t.Fatalf("seed candidate: %v", err)
+	}
+	return id
+}
+
+// heldOrder reads the committed held order on main.
+func (f *watchTrafficE2E) heldOrder() []uuid.UUID {
+	f.t.Helper()
+	rows, err := f.pool.Query(context.Background(), `SELECT id FROM merge_candidate_queue_entries
+WHERE repo = $1 AND base_ref = 'main' AND state = 'held' ORDER BY COALESCE(order_key, enqueued_at), id`, watchTrafficRepo)
+	if err != nil {
+		f.t.Fatalf("read order: %v", err)
+	}
+	defer rows.Close()
+	var out []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			f.t.Fatal(err)
+		}
+		out = append(out, id)
+	}
+	return out
+}
+
+func (f *watchTrafficE2E) scalar(sql string, args ...any) string {
+	f.t.Helper()
+	var s string
+	if err := f.pool.QueryRow(context.Background(), sql, args...).Scan(&s); err != nil {
+		f.t.Fatalf("query %q: %v", sql, err)
+	}
+	return s
+}
+
+func (f *watchTrafficE2E) sends(id uuid.UUID) []crewmessage.Message {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]crewmessage.Message(nil), f.sent[id]...)
+}
+
+func (f *watchTrafficE2E) totalSends() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, ms := range f.sent {
+		n += len(ms)
+	}
+	return n
+}
+
+// noticePhases counts runID's watch_act_notice rows by phase.
+func (f *watchTrafficE2E) noticePhases(runID uuid.UUID) map[string]int {
+	f.t.Helper()
+	rows, err := f.audit.ListForRunByCategory(context.Background(), runID, CategoryWatchActNotice)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	out := map[string]int{}
+	for _, e := range rows {
+		var p watchActNoticePayload
+		if json.Unmarshal(e.Payload, &p) == nil {
+			out[p.Phase]++
+		}
+	}
+	return out
+}
+
+func (f *watchTrafficE2E) mqPromotePath(runID uuid.UUID) string {
+	return "/v0/runs/" + runID.String() + "/merge-queue/promote"
+}
+
+func samePositions(a, b []uuid.UUID) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// E1 (C10, the issue's counterfactual): held [A, B, C], each holding a
+// VERIFYING train candidate. Promoting C would invalidate B's in-flight pass
+// (ADR-150 D4), so the watch is refused 403 watch_promotion_invalidates_pass
+// with one refusal row; the committed order stays [A, B, C] and B's
+// candidate stays verifying. Counterfactual: deleting the Invalidated branch
+// of watchMergeQueueGuard commits C ahead of B and invalidates B's pass: RED.
+func TestWatchTraffic_PromotionNeverCancelsInFlightPass(t *testing.T) {
+	f := newWatchTrafficE2E(t, nil)
+	bearer, _ := f.seat(watchseat.GrantPromotion)
+	var trainID uuid.UUID
+	if err := f.pool.QueryRow(context.Background(), `INSERT INTO merge_queue_trains (account_id, repo, base_ref) VALUES (NULL, $1, 'main') RETURNING id`,
+		watchTrafficRepo).Scan(&trainID); err != nil {
+		t.Fatalf("seed train: %v", err)
+	}
+	a, _ := f.entry("held", 30)
+	b, _ := f.entry("held", 20)
+	c, cRun := f.entry("held", 10)
+	f.candidate(trainID, a, 1, "verifying")
+	candB := f.candidate(trainID, b, 2, "verifying")
+	f.candidate(trainID, c, 3, "verifying")
+
+	w := f.post(context.Background(), f.mqPromotePath(cRun), bearer)
+	if w.Code != http.StatusForbidden || f.code(w) != "watch_promotion_invalidates_pass" {
+		t.Fatalf("watch promote of C = %d %s; want 403 watch_promotion_invalidates_pass", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "invalidated_run_ids") {
+		t.Errorf("refusal %s names no invalidated_run_ids", w.Body.String())
+	}
+	if n := f.refusals("watch_promotion_invalidates_pass"); n != 1 {
+		t.Fatalf("watch_action_refused rows = %d, want exactly one", n)
+	}
+	if got := f.heldOrder(); !samePositions(got, []uuid.UUID{a, b, c}) {
+		t.Fatalf("committed held order = %v, want [A B C] unchanged", got)
+	}
+	if st := f.scalar(`SELECT state FROM merge_queue_candidates WHERE id = $1`, candB); st != "verifying" {
+		t.Fatalf("B's candidate = %q, want verifying (the in-flight pass stands)", st)
+	}
+	if n := f.scalar(`SELECT count(*)::text FROM audit_entries WHERE category = $1`, CategoryMergeQueuePromoted); n != "0" {
+		t.Fatalf("merge_queue_promoted rows = %s after a refused act, want 0", n)
+	}
+	if f.totalSends() != 0 {
+		t.Fatal("a refused act sent a notice")
+	}
+}
+
+// E2: [A live] then held [X, B, C]; a human first promotes B through the human route
+// (its merge_queue_promoted row is actor_kind user), so the order is
+// [B, X, C]. The watch promote of C would pass B: 403
+// watch_promotion_past_human_promotion, nothing committed. Counterfactual:
+// deleting the non-agent branch of watchPassedPromotionStands admits it.
+func TestWatchTraffic_PastHumanPromotionRefused(t *testing.T) {
+	f := newWatchTrafficE2E(t, nil)
+	bearer, _ := f.seat(watchseat.GrantPromotion)
+	// A live entry holds the line, so the pump the human promote triggers
+	// admits nothing and B stays held.
+	f.entry("live", 40)
+	x, _ := f.entry("held", 30)
+	b, bRun := f.entry("held", 20)
+	c, cRun := f.entry("held", 10)
+
+	req := httptest.NewRequest(http.MethodPost, f.mqPromotePath(bRun), strings.NewReader(`{"reason":"human expedite"}`))
+	req.SetPathValue("run_id", bRun.String())
+	req = req.WithContext(context.WithValue(req.Context(), ctxKeyIdentity, promoteOperator))
+	hw := httptest.NewRecorder()
+	f.srv.handleMergeQueuePromote(hw, req)
+	if hw.Code != http.StatusOK || !strings.Contains(hw.Body.String(), `"promoted":true`) {
+		t.Fatalf("human promote of B = %d %s", hw.Code, hw.Body.String())
+	}
+	if got := f.heldOrder(); !samePositions(got, []uuid.UUID{b, x, c}) {
+		t.Fatalf("order after the human promote = %v, want [B X C]", got)
+	}
+
+	w := f.post(context.Background(), f.mqPromotePath(cRun), bearer)
+	if w.Code != http.StatusForbidden || f.code(w) != "watch_promotion_past_human_promotion" || !strings.Contains(w.Body.String(), watchPromotionBasisNonAgent) {
+		t.Fatalf("watch promote of C = %d %s; want 403 watch_promotion_past_human_promotion basis non_agent_promotion", w.Code, w.Body.String())
+	}
+	if got := f.heldOrder(); !samePositions(got, []uuid.UUID{b, x, c}) {
+		t.Fatalf("committed order = %v, want [B X C] unchanged", got)
+	}
+	if f.refusals("watch_promotion_past_human_promotion") != 1 || f.totalSends() != 0 {
+		t.Fatalf("refusal rows %d, sends %d; want one row and no notice", f.refusals("watch_promotion_past_human_promotion"), f.totalSends())
+	}
+}
+
+// E3: a seat without the promotion grant is refused by the fence on both
+// routes, 403 watch_grant_not_held, one row each, nothing written.
+func TestWatchTraffic_SeatWithoutGrantRefused(t *testing.T) {
+	f := newWatchTrafficE2E(t, nil)
+	bearer, _ := f.seat(watchseat.GrantAllStop)
+	_, cRun := f.entry("held", 10)
+	_, ws := f.holderAndWaiters(2)
+	for i, path := range []string{f.mqPromotePath(cRun), "/v0/stages/" + ws[1].ID.String() + "/concurrency/promote"} {
+		w := f.post(context.Background(), path, bearer)
+		if w.Code != http.StatusForbidden || f.code(w) != "watch_grant_not_held" {
+			t.Fatalf("POST %s = %d %s; want 403 watch_grant_not_held", path, w.Code, w.Body.String())
+		}
+		if n := f.refusals("watch_grant_not_held"); n != i+1 {
+			t.Fatalf("refusal rows = %d, want %d", n, i+1)
+		}
+	}
+	if f.orderKey(ws[1].ID) != nil || f.entryOrderKeySet(cRun) {
+		t.Fatal("a refused promote wrote an order key")
+	}
+}
+
+func (f *watchTrafficE2E) entryOrderKeySet(runID uuid.UUID) bool {
+	return f.scalar(`SELECT (order_key IS NOT NULL)::text FROM merge_candidate_queue_entries WHERE run_id = $1`, runID) == "true"
+}
+
+// E4 (C10, T3): a holder of ANOTHER repository holds local-implement:h1 and
+// four fresh seat-repository waiters queue behind it; the watch promotes the
+// last. 200; the act's notice_runs names the four runs and each run's chain
+// carries claimed and sent watch_act_notice rows, with one run-anchored
+// operator notice each. The host-scoped group's counts are withheld from the
+// 200 body and the act row. The holder still holds and the promoted waiter
+// is still queued (next admission only). Counterfactual: skipping
+// startWatchActNoticeDelivery after commit leaves no notice rows (no sweep
+// runs here): RED.
+func TestWatchTraffic_StagePromoteNotifiesEveryRun(t *testing.T) {
+	f := newWatchTrafficE2E(t, nil)
+	bearer, seat := f.seat(watchseat.GrantPromotion)
+	h := f.stage("other/holder-repo", run.StageTypeImplement)
+	f.admitted(h, hostBody("h1"))
+	ws := make([]*run.Stage, 4)
+	for i := range ws {
+		ws[i] = f.impl()
+		f.queued(ws[i], hostBody("h1"))
+	}
+	last := ws[3]
+
+	w := f.post(context.Background(), "/v0/stages/"+last.ID.String()+"/concurrency/promote", bearer)
+	resp := decodePromote(t, w)
+	if !resp.Promoted || resp.AuditSequence == nil || resp.Group != "local-implement:h1" {
+		t.Fatalf("watch promote = %+v; want promoted with an audit sequence", resp)
+	}
+	if resp.Limit != 0 || resp.OldPosition != 0 || resp.NewPosition != 0 || len(resp.Holders) != 0 || strings.Contains(w.Body.String(), h.RunID.String()) {
+		t.Fatalf("watch 200 body %s carries host-group counts or the other repository's holder; want them withheld", w.Body.String())
+	}
+	rows := f.promotedRows()
+	if len(rows) != 1 || rows[0].actorSubject != seat.Subject() {
+		t.Fatalf("promoted rows = %+v, want one watch act", rows)
+	}
+	act := rows[0].payload
+	for _, k := range []string{"limit", "old_position", "new_position"} {
+		if v, ok := act[k]; ok && v != float64(0) {
+			t.Errorf("act row %s = %v, want withheld on a host-scoped group", k, v)
+		}
+	}
+	if act["seat_id"] != seat.ID {
+		t.Errorf("act seat_id = %v, want %s", act["seat_id"], seat.ID)
+	}
+	noticeRuns, _ := act["notice_runs"].([]any)
+	want := map[string]bool{}
+	for _, st := range ws {
+		want[st.RunID.String()] = true
+	}
+	if len(noticeRuns) != 4 {
+		t.Fatalf("notice_runs = %v, want the promoted run and the three passed runs", noticeRuns)
+	}
+	for _, id := range noticeRuns {
+		if !want[id.(string)] {
+			t.Errorf("notice_runs names %v, not one of the four waiters' runs", id)
+		}
+	}
+	for _, st := range ws {
+		if ph := f.noticePhases(st.RunID); ph["claimed"] != 1 || ph["sent"] != 1 {
+			t.Errorf("run %s notice phases = %v, want one claimed and one sent", st.RunID, ph)
+		}
+		msgs := f.sends(st.RunID)
+		if len(msgs) != 1 || msgs[0].RecipientRole != crewmessage.RoleOperator || msgs[0].Anchor.RunID != st.RunID.String() {
+			t.Errorf("run %s notices = %+v, want one operator notice anchored on it", st.RunID, msgs)
+		}
+	}
+	if len(f.sends(h.RunID)) != 0 {
+		t.Error("the holder's run (not passed) was noticed")
+	}
+	if blk := f.blocks(h)["get"]; blk == nil || blk.Status != "holding" {
+		t.Errorf("holder block = %+v, want still holding (never preempted)", blk)
+	}
+	if got := f.state(last.ID); got != run.StageStateAwaitingHostDispatch {
+		t.Errorf("promoted stage = %s, want still awaiting_host_dispatch (next admission only)", got)
+	}
+}
+
+// E5 (C10): [A live, B held, C held] with no candidates. The watch promote
+// of C answers 200 new_position 1; A is still live and C still held. The
+// existing never-preempt property, so it has no counterfactual.
+func TestWatchTraffic_MergeQueueActNextAdmissionOnly(t *testing.T) {
+	f := newWatchTrafficE2E(t, nil)
+	bearer, _ := f.seat(watchseat.GrantPromotion)
+	a, aRun := f.entry("live", 40)
+	b, bRun := f.entry("held", 20)
+	c, cRun := f.entry("held", 10)
+
+	w := f.post(context.Background(), f.mqPromotePath(cRun), bearer)
+	if w.Code != http.StatusOK {
+		t.Fatalf("watch promote of C = %d %s", w.Code, w.Body.String())
+	}
+	var resp mergeQueuePromoteResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || !resp.Promoted || resp.NewPosition != 1 || resp.LiveRunID != aRun.String() {
+		t.Fatalf("response = %s (%v); want promoted to 1 behind live A", w.Body.String(), err)
+	}
+	if st := f.scalar(`SELECT state FROM merge_candidate_queue_entries WHERE id = $1`, a); st != "live" {
+		t.Fatalf("A = %s, want still live", st)
+	}
+	if got := f.heldOrder(); !samePositions(got, []uuid.UUID{c, b}) {
+		t.Fatalf("held order = %v, want [C B] with C still held", got)
+	}
+	for _, id := range []uuid.UUID{cRun, bRun} {
+		if len(f.sends(id)) != 1 {
+			t.Errorf("run %s notices = %d, want one (promoted and passed runs)", id, len(f.sends(id)))
+		}
+	}
+}
+
+// T2 (approval condition T2): the Guard reads on the store's own
+// transaction, so one watch act holds at most the seat connection plus the
+// promote connection. On a MaxConns=3 pool, two concurrent watch promotes
+// and one non-watch promote of the same base all complete, none hitting
+// its context deadline.
+func TestWatchTraffic_SmallPoolConcurrentPromotes(t *testing.T) {
+	cfg, err := pgxpool.ParseConfig(pgtest.NewURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.MaxConns = 3
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("open pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	f := newWatchTrafficE2E(t, pool)
+	bearer, _ := f.seat(watchseat.GrantPromotion)
+	var runs []uuid.UUID
+	for i := 0; i < 4; i++ {
+		_, r := f.entry("held", 50-i*10)
+		runs = append(runs, r)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	results := make([]string, 3)
+	for i, r := range runs[2:] {
+		wg.Add(1)
+		go func(i int, r uuid.UUID) {
+			defer wg.Done()
+			w := f.post(ctx, f.mqPromotePath(r), bearer)
+			results[i] = fmt.Sprintf("watch %d: %d %s", i, w.Code, w.Body.String())
+		}(i, r)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		req := httptest.NewRequest(http.MethodPost, f.mqPromotePath(runs[1]), strings.NewReader(`{"reason":"human"}`)).WithContext(ctx)
+		req.SetPathValue("run_id", runs[1].String())
+		req = req.WithContext(context.WithValue(req.Context(), ctxKeyIdentity, promoteOperator))
+		w := httptest.NewRecorder()
+		f.srv.handleMergeQueuePromote(w, req)
+		results[2] = fmt.Sprintf("human: %d %s", w.Code, w.Body.String())
+	}()
+	wg.Wait()
+	if ctx.Err() != nil {
+		t.Fatalf("a promote hit the context deadline: %v (%v)", ctx.Err(), results)
+	}
+	for _, r := range results {
+		// A watch promote may be refused past the human's promotion (the
+		// guardrail); every call must complete with an answer, never a 5xx.
+		if !strings.Contains(r, " 200 ") && !strings.Contains(r, "watch_promotion_past_human_promotion") {
+			t.Errorf("promote did not complete cleanly: %s", r)
+		}
+	}
+}

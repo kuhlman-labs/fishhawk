@@ -49,25 +49,31 @@ func TestWatchSeat_MCPHTTPGate(t *testing.T) {
 	if n := f.mcp.calls.Load(); n != 0 {
 		t.Fatalf("the tool registry was built %d time(s) for a refused watch call", n)
 	}
-	// Grant-tagged tools: not held, then held but still pending (the
-	// promotion verbs; fishhawk_hold_dispatch is live since E116.5 / #5714).
-	status, body := mcpGateResult(t, f.s, newMCPToolCall("fishhawk_hold_dispatch", bearer))
-	if status != http.StatusForbidden || !strings.Contains(body, "watch_grant_not_held") {
-		t.Fatalf("hold_dispatch without the grant: %d %s", status, body)
+	// Grant-tagged tools without the grant: watch_grant_not_held, one row,
+	// before the registry is built.
+	for _, tool := range []string{"fishhawk_hold_dispatch", "fishhawk_promote_queued_stage", "fishhawk_promote_merge_queue_entry"} {
+		before := len(f.refusals())
+		status, body := mcpGateResult(t, f.s, newMCPToolCall(tool, bearer))
+		if status != http.StatusForbidden || !strings.Contains(body, "watch_grant_not_held") || len(f.refusals()) != before+1 {
+			t.Fatalf("%s without the grant: %d %s rows %d", tool, status, body, len(f.refusals())-before)
+		}
 	}
-	g := newWatchFixture(t)
-	promote, _ := g.attach("", watchseat.GrantPromotion)
-	status, body = mcpGateResult(t, g.s, newMCPToolCall("fishhawk_promote_queued_stage", promote))
-	if status != http.StatusForbidden || !strings.Contains(body, "watch_verb_unavailable") || len(g.refusals()) != 1 {
-		t.Fatalf("promote_queued_stage with the grant: %d %s rows %d", status, body, len(g.refusals()))
-	}
-	if g.mcp.calls.Load() != 0 || f.mcp.calls.Load() != 0 {
+	if f.mcp.calls.Load() != 0 {
 		t.Fatal("a refused grant tool built the registry")
+	}
+	// The promotion tools with the grant pass the gate (live since #6019).
+	for _, tool := range []string{"fishhawk_promote_queued_stage", "fishhawk_promote_merge_queue_entry"} {
+		p := newWatchFixture(t)
+		promote, _ := p.attach("", watchseat.GrantPromotion)
+		status, body := mcpGateResult(t, p.s, newMCPToolCall(tool, promote))
+		if status == http.StatusForbidden || status == http.StatusUnauthorized || p.mcp.calls.Load() == 0 || len(p.refusals()) != 0 {
+			t.Fatalf("%s with the grant: status %d, registry builds %d, rows %d; want it past the gate:\n%s", tool, status, p.mcp.calls.Load(), len(p.refusals()), body)
+		}
 	}
 	// fishhawk_hold_dispatch with the grant passes the gate (it is live).
 	h := newWatchFixture(t)
 	hold, _ := h.attach("", watchseat.GrantHoldDispatch)
-	status, body = mcpGateResult(t, h.s, newMCPToolCall("fishhawk_hold_dispatch", hold))
+	status, body := mcpGateResult(t, h.s, newMCPToolCall("fishhawk_hold_dispatch", hold))
 	if status == http.StatusForbidden || status == http.StatusUnauthorized || h.mcp.calls.Load() == 0 || len(h.refusals()) != 0 {
 		t.Fatalf("hold_dispatch with the grant: status %d, registry builds %d, rows %d; want it past the gate:\n%s", status, h.mcp.calls.Load(), len(h.refusals()), body)
 	}
@@ -94,6 +100,54 @@ func TestWatchSeat_MCPHTTPGate(t *testing.T) {
 			t.Fatalf("%s: status %d, registry builds %d→%d (want more), refusal rows %d→%d; the watch bearer must pass the gate:\n%s",
 				c.tool, status, builds, f.mcp.calls.Load(), before, len(f.refusals()), body)
 		}
+	}
+}
+
+// TestWatchSeat_MCPPendingToolGate (#6019 C9, approval condition L1): every
+// PENDING tool on the watch table is refused watch_verb_unavailable to a seat
+// that holds its grant, with one refusal row naming the tool and grant, and
+// before the registry is built. No watch tool is pending today (asserted, so
+// the loop re-arms when one returns); the watchseat.PresentPendingToolForTest
+// seam presents one, so authorizeWatchMCPTool's Status != StatusLive branch
+// keeps a behavioural vehicle. Counterfactual: deleting that branch lets the
+// presented tool through the gate (the registry builds): RED.
+func TestWatchSeat_MCPPendingToolGate(t *testing.T) {
+	var pending []watchseat.Tool
+	for _, tool := range watchseat.Tools() {
+		if tool.Status != watchseat.StatusLive {
+			pending = append(pending, tool)
+		}
+	}
+	if len(pending) != 0 {
+		t.Fatalf("pending watch tools = %v; none is pending since #6019 flipped promotion live. If one returned, the loop below covers it: drop this assertion", pending)
+	}
+	restore, err := watchseat.PresentPendingToolForTest("fishhawk_watch_pending_probe", watchseat.GrantAllStop)
+	if err != nil {
+		t.Fatalf("present pending tool: %v", err)
+	}
+	t.Cleanup(restore)
+	for _, tool := range watchseat.Tools() {
+		if tool.Status == watchseat.StatusLive {
+			continue
+		}
+		pending = append(pending, tool)
+		f := newWatchFixture(t)
+		bearer, seat := f.attach("", tool.Grant)
+		status, body := mcpGateResult(t, f.s, newMCPToolCall(tool.Name, bearer))
+		if status != http.StatusForbidden || !strings.Contains(body, "watch_verb_unavailable") {
+			t.Fatalf("%s (pending, grant %s held): %d %s; want 403 watch_verb_unavailable", tool.Name, tool.Grant, status, body)
+		}
+		rows := f.refusals()
+		if len(rows) != 1 || rows[0]["code"] != "watch_verb_unavailable" || rows[0]["tool"] != tool.Name ||
+			rows[0]["grant"] != tool.Grant || rows[0]["seat_id"] != seat.ID {
+			t.Fatalf("%s: rows = %v, want one watch_verb_unavailable row naming the tool and grant", tool.Name, rows)
+		}
+		if n := f.mcp.calls.Load(); n != 0 {
+			t.Fatalf("%s: a pending tool built the registry %d time(s)", tool.Name, n)
+		}
+	}
+	if len(pending) != 1 {
+		t.Fatalf("the loop visited %d pending tools, want the presented one", len(pending))
 	}
 }
 
