@@ -1,0 +1,15 @@
+{
+  "from": "2026-06-25T00:00:00Z",
+  "until": "2026-07-03T00:00:00Z",
+  "captain_subjects": ["brett@local-mcp"],
+  "changes": {
+    "issue-1383": {
+      "runs": ["5db2719b-be8f-4d94-bd59-75cd64b27844"],
+      "outcome_run": "5db2719b-be8f-4d94-bd59-75cd64b27844"
+    },
+    "issue-1472": {
+      "runs": ["70dffbc8-d543-46d8-93f4-13b8d764664c"],
+      "outcome_run": "70dffbc8-d543-46d8-93f4-13b8d764664c"
+    }
+  }
+}

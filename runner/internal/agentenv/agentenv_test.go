@@ -266,6 +266,36 @@ func TestAllowedConsultsAllowRungsOnly(t *testing.T) {
 	if !Denied("OPENAI_API_KEY") {
 		t.Error("Denied(OPENAI_API_KEY) = false, want true — the raw model key must not ride in from the base env")
 	}
+	if !Allowed("GEMINI_API_KEY") || !Denied("GEMINI_API_KEY") {
+		t.Error("GEMINI_API_KEY must match GEMINI_ allowPrefix and be stripped by denyExact")
+	}
+	// Antigravity (ADR-162 D3): AGY_* and GEMINI_* config vars survive while
+	// GEMINI_API_KEY is stripped from base and GOOGLE_* stays unconditionally
+	// denied (including via FISHHAWK_AGENT_ENV_GOOGLE_* passthrough).
+	agEnv, agRefused := Env([]string{
+		"AGY_PROJECT=proj-1",
+		"AGY_CLI_DISABLE_AUTO_UPDATE=true",
+		"GEMINI_MODEL=gemini-2.5-pro",
+		"GEMINI_API_KEY=gemini-ambient-secret",
+		"GOOGLE_API_KEY=google-secret",
+		"GOOGLE_APPLICATION_CREDENTIALS=/tmp/adc.json",
+		PassthroughPrefix + "GOOGLE_API_KEY=smuggle",
+		PassthroughPrefix + "GEMINI_API_KEY=smuggle",
+	})
+	agMap := envMap(t, agEnv)
+	for _, want := range []string{"AGY_PROJECT", "AGY_CLI_DISABLE_AUTO_UPDATE", "GEMINI_MODEL"} {
+		if _, ok := agMap[want]; !ok {
+			t.Errorf("Antigravity config var %q dropped from agentenv", want)
+		}
+	}
+	for _, forbidden := range []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"} {
+		if _, ok := agMap[forbidden]; ok {
+			t.Errorf("forbidden var %q leaked through agentenv", forbidden)
+		}
+	}
+	if len(agRefused) != 2 || agRefused[0] != "GEMINI_API_KEY" || agRefused[1] != "GOOGLE_API_KEY" {
+		t.Errorf("refused = %v, want [GEMINI_API_KEY GOOGLE_API_KEY]", agRefused)
+	}
 	// The composition of the two layers: the raw key is stripped while a
 	// sibling ANTHROPIC_* configuration var survives.
 	got := envMap(t, mustEnv(t, []string{"ANTHROPIC_API_KEY=sk-ambient", "ANTHROPIC_BASE_URL=https://gw"}))

@@ -1876,6 +1876,12 @@ func (c *Client) GetPullRequest(ctx context.Context, scope forge.CredentialScope
 		Head struct {
 			SHA string `json:"sha"`
 			Ref string `json:"ref"`
+			// Repo is a pointer: GitHub returns `head.repo: null` when the
+			// head fork was deleted, and that must decode to an empty
+			// HeadRepoFullName (unknown), never a guessed repository (#5648).
+			Repo *struct {
+				FullName string `json:"full_name"`
+			} `json:"repo"`
 		} `json:"head"`
 		Base struct {
 			Ref string `json:"ref"`
@@ -1891,19 +1897,24 @@ func (c *Client) GetPullRequest(ctx context.Context, scope forge.CredentialScope
 	if body.MergedBy != nil {
 		mergedBy = body.MergedBy.Login
 	}
+	headRepo := ""
+	if body.Head.Repo != nil {
+		headRepo = body.Head.Repo.FullName
+	}
 	return &PullRequest{
-		NodeID:         body.NodeID,
-		HeadSHA:        body.Head.SHA,
-		State:          body.State,
-		Merged:         body.Merged,
-		BaseRef:        body.Base.Ref,
-		HeadRef:        body.Head.Ref,
-		Body:           body.Body,
-		Mergeable:      body.Mergeable,
-		MergeableState: body.MergeableState,
-		MergedAt:       body.MergedAt,
-		MergeCommitSHA: body.MergeCommitSHA,
-		MergedBy:       mergedBy,
+		NodeID:           body.NodeID,
+		HeadSHA:          body.Head.SHA,
+		State:            body.State,
+		Merged:           body.Merged,
+		BaseRef:          body.Base.Ref,
+		HeadRef:          body.Head.Ref,
+		HeadRepoFullName: headRepo,
+		Body:             body.Body,
+		Mergeable:        body.Mergeable,
+		MergeableState:   body.MergeableState,
+		MergedAt:         body.MergedAt,
+		MergeCommitSHA:   body.MergeCommitSHA,
+		MergedBy:         mergedBy,
 	}, nil
 }
 

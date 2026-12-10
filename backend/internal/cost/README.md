@@ -35,3 +35,10 @@ Plan-review / implement-review agents run server-side inside `fishhawkd` (claude
 ## Cache-efficiency aggregation (`efficiency.go`)
 
 `AggregateCacheEfficiency` is the pure fold behind `GET /v0/runs/{run_id}/cache-efficiency` — see the budget/cost display notes in `backend/internal/budget/README.md`.
+
+## External model usage in PR adoption
+
+The cost read adds known external estimates to runtime spend for display. The
+`operator_reported` block gives total turns, unpriced turns and the sum of
+priced turns. Its estimate is null when all reported turns lack a price.
+An absent block means no usage was reported. See the [operator example](../../README.md#report-model-usage-for-an-adopted-pr).

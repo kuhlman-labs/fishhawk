@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"sort"
+	"strings"
 
 	"github.com/kuhlman-labs/fishhawk/redaction"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agent"
@@ -47,24 +49,14 @@ import (
 // through Redact — secrets can appear in any field of the verbatim
 // JSON we capture, so per-field redaction would miss anywhere we
 // don't think to look.
+//
+// In addition, consecutive/grouped Antigravity `step_update`
+// `agent_response` `text_delta` streams are reassembled per
+// `(conversation_id, step_index)` and scanned across delta boundaries
+// (#6133) so a secret split across incremental ~12-char chunks cannot
+// pass through unredacted.
 func redactEvents(events []agent.Event) ([]agent.Event, []redaction.Hit) {
-	if len(events) == 0 {
-		return events, nil
-	}
-	out := make([]agent.Event, len(events))
-	totals := map[string]int{}
-	for i, e := range events {
-		out[i] = e
-		if len(e.Payload) == 0 {
-			continue
-		}
-		redacted, hits := redaction.RedactDefault([]byte(e.Payload))
-		out[i].Payload = json.RawMessage(redacted)
-		for _, h := range hits {
-			totals[h.Pattern] += h.Count
-		}
-	}
-	return out, hitsFromMap(totals)
+	return redactEventStream(events, redaction.RedactDefault)
 }
 
 // redactString runs RedactDefault on a single string and returns the
@@ -81,12 +73,52 @@ func redactString(s string) (string, []redaction.Hit) {
 
 // scrubKnownEvents replaces every acceptance-bound known value (in each
 // encoded form redaction.KnownValues covers) in each event's payload and
-// returns a FRESH slice plus the aggregated hits; the input slice and its
-// payloads are never mutated. Events with a nil/empty payload pass through.
-// A nil or empty kv returns the input slice itself and nil hits, so a
-// stage with nothing bound packs byte-identical events.
+// across incremental Antigravity `step_update` `agent_response` `text_delta`
+// chunks (#6133), returning a FRESH slice plus the aggregated hits; the input
+// slice and its payloads are never mutated. Events with a nil/empty payload
+// pass through. A nil or empty kv returns the input slice itself and nil hits,
+// so a stage with nothing bound packs byte-identical events.
 func scrubKnownEvents(events []agent.Event, kv *redaction.KnownValues) ([]agent.Event, []redaction.Hit) {
 	if kv.Len() == 0 || len(events) == 0 {
+		return events, nil
+	}
+	return redactEventStream(events, kv.Redact)
+}
+
+type agyDeltaProbe struct {
+	Event          string `json:"event"`
+	ConversationID string `json:"conversation_id"`
+	StepUpdate     *struct {
+		ConversationID string `json:"conversation_id"`
+		StepIndex      *int   `json:"step_index"`
+		State          string `json:"state"`
+		StepType       string `json:"step_type"`
+		TextDelta      string `json:"text_delta"`
+	} `json:"step_update"`
+}
+
+type agyDeltaKey struct {
+	conversationID string
+	hasStepIndex   bool
+	stepIndex      int
+}
+
+type agyDeltaPiece struct {
+	eventIndex int
+	text       string
+}
+
+type agyDeltaGroup struct {
+	pieces []agyDeltaPiece
+}
+
+// redactEventStream runs redactFn over every event payload individually and
+// then scans reassembled Antigravity `step_update` `agent_response`
+// `text_delta` streams per `(conversation_id, step_index)` so secrets split
+// across streaming chunks are redacted with zero surviving fragments (#6133).
+// When no cross-delta hit occurs, the per-event outputs stay byte-identical.
+func redactEventStream(events []agent.Event, redactFn func([]byte) ([]byte, []redaction.Hit)) ([]agent.Event, []redaction.Hit) {
+	if len(events) == 0 {
 		return events, nil
 	}
 	out := make([]agent.Event, len(events))
@@ -96,13 +128,110 @@ func scrubKnownEvents(events []agent.Event, kv *redaction.KnownValues) ([]agent.
 		if len(e.Payload) == 0 {
 			continue
 		}
-		scrubbed, hits := kv.Redact([]byte(e.Payload))
-		out[i].Payload = json.RawMessage(scrubbed)
+		redacted, hits := redactFn([]byte(e.Payload))
+		out[i].Payload = json.RawMessage(redacted)
 		for _, h := range hits {
 			totals[h.Pattern] += h.Count
 		}
 	}
+
+	active := map[agyDeltaKey]*agyDeltaGroup{}
+	var groups []*agyDeltaGroup
+	for i, e := range out {
+		if len(e.Payload) == 0 {
+			continue
+		}
+		var probe agyDeltaProbe
+		if err := json.Unmarshal(e.Payload, &probe); err != nil {
+			continue
+		}
+		if probe.StepUpdate == nil || probe.StepUpdate.StepType != "agent_response" {
+			continue
+		}
+		if probe.Event != "step_update" && e.Kind != "step_update" {
+			continue
+		}
+		convID := probe.StepUpdate.ConversationID
+		if convID == "" {
+			convID = probe.ConversationID
+		}
+		key := agyDeltaKey{conversationID: convID}
+		if probe.StepUpdate.StepIndex != nil {
+			key.hasStepIndex = true
+			key.stepIndex = *probe.StepUpdate.StepIndex
+		}
+		g, ok := active[key]
+		if !ok {
+			g = &agyDeltaGroup{}
+			active[key] = g
+			groups = append(groups, g)
+		}
+		if probe.StepUpdate.TextDelta != "" {
+			g.pieces = append(g.pieces, agyDeltaPiece{
+				eventIndex: i,
+				text:       probe.StepUpdate.TextDelta,
+			})
+		}
+		if strings.EqualFold(probe.StepUpdate.State, "DONE") {
+			delete(active, key)
+		}
+	}
+
+	for _, g := range groups {
+		if len(g.pieces) < 2 {
+			continue
+		}
+		var combined strings.Builder
+		for _, p := range g.pieces {
+			combined.WriteString(p.text)
+		}
+		redactedCombined, crossHits := redactFn([]byte(combined.String()))
+		if len(crossHits) == 0 {
+			continue
+		}
+		for _, h := range crossHits {
+			totals[h.Pattern] += h.Count
+		}
+		// Place the complete redacted text on the first delta event and strip
+		// text_delta from the remaining split events so zero secret fragments
+		// survive anywhere in the bundle while preserving step metadata
+		// (state, usage, duration_seconds) and coalesced transcript text.
+		if updated, ok := rewriteAgyTextDelta(out[g.pieces[0].eventIndex].Payload, string(redactedCombined), true); ok {
+			out[g.pieces[0].eventIndex].Payload = updated
+		}
+		for _, p := range g.pieces[1:] {
+			if updated, ok := rewriteAgyTextDelta(out[p.eventIndex].Payload, "", false); ok {
+				out[p.eventIndex].Payload = updated
+			}
+		}
+	}
+
 	return out, hitsFromMap(totals)
+}
+
+// rewriteAgyTextDelta updates or removes `step_update.text_delta` inside a
+// JSON event payload while preserving every other field verbatim.
+func rewriteAgyTextDelta(payload json.RawMessage, text string, keep bool) (json.RawMessage, bool) {
+	var top map[string]any
+	if err := json.Unmarshal(payload, &top); err != nil {
+		return nil, false
+	}
+	step, ok := top["step_update"].(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	if keep {
+		step["text_delta"] = text
+	} else {
+		delete(step, "text_delta")
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(top); err != nil {
+		return nil, false
+	}
+	return json.RawMessage(bytes.TrimSuffix(buf.Bytes(), []byte("\n"))), true
 }
 
 // scrubKnownString is scrubKnownEvents for one string — the manifest's

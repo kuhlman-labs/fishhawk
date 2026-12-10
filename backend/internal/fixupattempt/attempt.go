@@ -347,19 +347,16 @@ func Unattempted(routed []Concern, touched map[string]struct{}) (findings []Find
 // Untouched returns the subset of paths absent from touched, order-preserving
 // and deduped.
 //
-// It backs the UNATTRIBUTED half of the signal: paths named in the routed
-// instruction text as a whole (the operator's fix-up reason and free-text
-// operator_concern) rather than inside one concern's own note. When a pass
+// It backs the UNATTRIBUTED half of the signal for paths named in the
+// shared, free-text operator_concern. When a pass
 // routes SEVERAL concerns, a path in that shared text cannot be attributed to
 // one of them without guessing — and guessing is exactly what Position and the
 // ambiguous-suffix rule refuse to do — so such a path is reported as a FILE the
 // routed instructions named and the pass never touched, with no claim about
 // WHICH concern it belongs to.
 //
-// This is what makes the check non-inert on the incident that motivated it: in
-// run 925addab neither routed concern NOTE named a file, but the operator's
-// routed reason named both `docs/onboarding.md` and
-// `backend/internal/server/README.md`, and the pass touched only the second.
+// A shared instruction can name several files even when the individual
+// concern notes name none. Untouched reports each file the pass missed.
 func Untouched(paths []string, touched map[string]struct{}) []string {
 	var out []string
 	seen := make(map[string]struct{}, len(paths))

@@ -2,6 +2,9 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +13,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/kuhlman-labs/fishhawk/runner/internal/demandsource"
 )
 
 // ---------------------------------------------------------------------------
@@ -797,5 +802,162 @@ func TestRun_ScopedPrepassConfigErrorExitsUsage(t *testing.T) {
 	}
 	if gateIsolation != nil {
 		t.Errorf("the config error left the process-wide gate isolation state set")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// E118.30 / #6000 — executor.verify.scoped_prepass: the spec field wins, the
+// deprecated FISHHAWK_GATE_SCOPED_PREPASS is the host fallback, auto is the
+// default, and an unknown served member refuses.
+// ---------------------------------------------------------------------------
+
+// countDeprecatedSourceLines counts config_deprecated_source log lines.
+func countDeprecatedSourceLines(log string) int {
+	return strings.Count(log, `"event":"config_deprecated_source"`)
+}
+
+func TestResolveScopedPrepass(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		served     string
+		host       string
+		want       scopedPrepassMode
+		wantSource demandsource.Source
+		wantLevel  demandsource.Level
+		wantVar    string
+		wantLogs   int
+	}{
+		// (a) spec over host: the served never beats a host always.
+		{name: "spec wins over host", served: "never", host: "always", want: scopedPrepassNever, wantSource: demandsource.SourceSpec, wantLevel: demandsource.LevelStage},
+		{name: "spec always over host never", served: " always ", host: "never", want: scopedPrepassAlways, wantSource: demandsource.SourceSpec, wantLevel: demandsource.LevelStage},
+		{name: "spec auto with host unset", served: "auto", want: scopedPrepassAuto, wantSource: demandsource.SourceSpec, wantLevel: demandsource.LevelStage},
+		// (b) host fallback: the spec is silent, the host value applies.
+		{name: "host fallback always", served: "", host: "always", want: scopedPrepassAlways, wantSource: demandsource.SourceHostFallback, wantVar: gateScopedPrepassEnvVar, wantLogs: 1},
+		{name: "host fallback never, whitespace-only served", served: "  ", host: " never ", want: scopedPrepassNever, wantSource: demandsource.SourceHostFallback, wantVar: gateScopedPrepassEnvVar, wantLogs: 1},
+		// (c) product default: neither supplies a value.
+		{name: "default with host unset", served: "", want: scopedPrepassAuto, wantSource: demandsource.SourceDefault},
+		{name: "default with whitespace host", served: "", host: "   ", want: scopedPrepassAuto, wantSource: demandsource.SourceDefault},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var log bytes.Buffer
+			env := map[string]string{gateScopedPrepassEnvVar: tc.host}
+			rec := demandsource.NewRecorder(&log, func(k string) string { return env[k] })
+			got, err := resolveScopedPrepass(rec, tc.served)
+			if err != nil {
+				t.Fatalf("resolveScopedPrepass(%q) error: %v", tc.served, err)
+			}
+			if got != tc.want {
+				t.Errorf("mode = %q, want %q", got, tc.want)
+			}
+			rs := rec.Resolutions()
+			if len(rs) != 1 {
+				t.Fatalf("Resolutions = %+v, want exactly one", rs)
+			}
+			r := rs[0]
+			if r.Field != scopedPrepassField || r.Source != tc.wantSource || r.Level != tc.wantLevel || r.Variable != tc.wantVar {
+				t.Errorf("resolution = %+v, want field %q source %q level %q variable %q", r, scopedPrepassField, tc.wantSource, tc.wantLevel, tc.wantVar)
+			}
+			if n := countDeprecatedSourceLines(log.String()); n != tc.wantLogs {
+				t.Errorf("config_deprecated_source lines = %d, want %d:\n%s", n, tc.wantLogs, log.String())
+			}
+			if tc.wantLogs > 0 {
+				line := log.String()
+				for _, want := range []string{gateScopedPrepassEnvVar, scopedPrepassField} {
+					if !strings.Contains(line, want) {
+						t.Errorf("config_deprecated_source line does not name %q:\n%s", want, line)
+					}
+				}
+				if v := strings.TrimSpace(tc.host); strings.Contains(line, `"`+v+`"`) {
+					t.Errorf("config_deprecated_source line carries the host value %q:\n%s", v, line)
+				}
+			}
+		})
+	}
+}
+
+// TestResolveScopedPrepass_UnknownServedMemberRefuses: (d) a served member this
+// runner does not know is ErrDeclaredFieldUnhonoured, records and logs nothing,
+// returns no mode (no host or auto fallback), and its message names the field,
+// the served value, the accepted members and the remedy (C7).
+func TestResolveScopedPrepass_UnknownServedMemberRefuses(t *testing.T) {
+	for _, served := range []string{"sometimes", "Always", " never-ever "} {
+		t.Run(served, func(t *testing.T) {
+			var log bytes.Buffer
+			rec := demandsource.NewRecorder(&log, func(k string) string {
+				if k == gateScopedPrepassEnvVar {
+					return "always"
+				}
+				return ""
+			})
+			got, err := resolveScopedPrepass(rec, served)
+			if !errors.Is(err, demandsource.ErrDeclaredFieldUnhonoured) {
+				t.Fatalf("err = %v, want ErrDeclaredFieldUnhonoured", err)
+			}
+			if got != "" {
+				t.Errorf("mode = %q, want empty (no fallback to the host value or auto)", got)
+			}
+			if rs := rec.Resolutions(); len(rs) != 0 {
+				t.Errorf("Resolutions = %+v, want none recorded on a refusal", rs)
+			}
+			if log.Len() != 0 {
+				t.Errorf("a refusal must log nothing:\n%s", log.String())
+			}
+			for _, want := range []string{
+				scopedPrepassField,
+				fmt.Sprintf("%q", strings.TrimSpace(served)),
+				"auto, always, never",
+				"correct the spec value",
+				"upgrade the runner if the member is newer",
+			} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("refusal %q does not name %q", err, want)
+				}
+			}
+		})
+	}
+}
+
+// TestResolveScopedPrepass_MalformedHostValueErrors: a host value the startup
+// parse would refuse (run() never reaches here with one) is an error naming
+// the variable, never a silent auto.
+func TestResolveScopedPrepass_MalformedHostValueErrors(t *testing.T) {
+	rec := demandsource.NewRecorder(io.Discard, func(k string) string {
+		if k == gateScopedPrepassEnvVar {
+			return "bogus"
+		}
+		return ""
+	})
+	got, err := resolveScopedPrepass(rec, "")
+	if err == nil || got != "" {
+		t.Fatalf("resolveScopedPrepass = (%q, %v), want an error and no mode", got, err)
+	}
+	if !strings.Contains(err.Error(), gateScopedPrepassEnvVar) || !strings.Contains(err.Error(), `"bogus"`) {
+		t.Errorf("error %q must name %s and the bad value", err, gateScopedPrepassEnvVar)
+	}
+}
+
+// TestScopedPrepassDemand_MatchesSharedFixture pins the runner's Demand to
+// testdata/wire/scoped_prepass_demand.json, which the backend configsource
+// registry test also reads: the two modules cannot import each other, so this
+// fixture is the cross-module seam for the field path and the variable name.
+func TestScopedPrepassDemand_MatchesSharedFixture(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", "scoped_prepass_demand.json"))
+	if err != nil {
+		t.Fatalf("read shared fixture: %v", err)
+	}
+	var want struct {
+		Field    string `json:"field"`
+		Variable string `json:"variable"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&want); err != nil {
+		t.Fatalf("decode shared fixture: %v", err)
+	}
+	if scopedPrepassDemand.Field != want.Field || scopedPrepassDemand.Variable != want.Variable {
+		t.Errorf("scopedPrepassDemand = %+v, want the shared fixture %+v", scopedPrepassDemand, want)
+	}
+	if scopedPrepassDemand.AllowUnhonoredFallback {
+		t.Error("scopedPrepassDemand must not opt into an unhonoured fallback: an unknown served member refuses")
 	}
 }

@@ -119,6 +119,7 @@ var modelKeys = map[string]struct{}{
 	"ANTHROPIC_API_KEY":       {},
 	"CLAUDE_CODE_OAUTH_TOKEN": {},
 	"OPENAI_API_KEY":          {},
+	"GEMINI_API_KEY":          {},
 }
 
 // deny is the belt-and-suspenders explicit denylist. These keys never
@@ -246,10 +247,11 @@ func Env(base []string, proxyURL string, opts ...EnvOption) (env []string, refus
 }
 
 // HasModelCredential reports whether base carries a non-empty env model
-// credential for agentID: OPENAI_API_KEY for codex; ANTHROPIC_API_KEY or
-// CLAUDE_CODE_OAUTH_TOKEN for any other agent. A synthetic home hides the
-// keychain/file subscription login, so the runner isolates the home only
-// when this is true. The last entry for a key wins, as in os/exec.
+// credential for agentID: OPENAI_API_KEY for codex; GEMINI_API_KEY for
+// antigravity (ADR-162 D4); ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN for
+// any other agent. A synthetic home hides the keychain/file subscription
+// login, so the runner isolates the home only when this is true. The last
+// entry for a key wins, as in os/exec.
 func HasModelCredential(base []string, agentID string) bool {
 	vals := map[string]string{}
 	for _, kv := range base {
@@ -257,10 +259,14 @@ func HasModelCredential(base []string, agentID string) bool {
 			vals[k] = v
 		}
 	}
-	if agentID == "codex" {
+	switch agentID {
+	case "codex":
 		return vals["OPENAI_API_KEY"] != ""
+	case "antigravity":
+		return vals["GEMINI_API_KEY"] != ""
+	default:
+		return vals["ANTHROPIC_API_KEY"] != "" || vals["CLAUDE_CODE_OAUTH_TOKEN"] != ""
 	}
-	return vals["ANTHROPIC_API_KEY"] != "" || vals["CLAUDE_CODE_OAUTH_TOKEN"] != ""
 }
 
 // Git config pins IsolateCredentials always applies: no global

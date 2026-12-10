@@ -1332,6 +1332,80 @@ func TestPostgres_TransitionCampaign_Paused(t *testing.T) {
 	}
 }
 
+// TestPostgres_TerminalCampaignObserver_FiresPostCommitOnTerminal pins the
+// campaign-terminal observer (#5935). The observer reads the campaign row
+// through the POOL, a separate connection: it sees the terminal state only if
+// it fires AFTER the commit. Non-terminal transitions (pending → running →
+// paused → running) fire nothing; Set(nil) clears it.
+func TestPostgres_TerminalCampaignObserver_FiresPostCommitOnTerminal(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	repo := campaign.NewPostgresRepository(pool)
+	ctx := context.Background()
+
+	obs, ok := repo.(campaign.TerminalCampaignObservable)
+	if !ok {
+		t.Fatalf("postgres repo %T lacks campaign.TerminalCampaignObservable", repo)
+	}
+	type call struct {
+		id         uuid.UUID
+		state      campaign.State
+		poolState  string
+		poolReadOK bool
+	}
+	var (
+		mu    sync.Mutex
+		calls []call
+	)
+	obs.SetCampaignTerminalObserver(func(ctx context.Context, c *campaign.Campaign) {
+		var st string
+		err := pool.QueryRow(ctx, `SELECT state FROM campaigns WHERE id = $1`, c.ID).Scan(&st)
+		mu.Lock()
+		defer mu.Unlock()
+		calls = append(calls, call{id: c.ID, state: c.State, poolState: st, poolReadOK: err == nil})
+	})
+	snapshot := func() []call {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]call(nil), calls...)
+	}
+
+	c := makeCampaign(t, repo)
+	for _, to := range []campaign.State{campaign.StateRunning, campaign.StatePaused, campaign.StateRunning} {
+		if _, err := repo.TransitionCampaign(ctx, c.ID, to); err != nil {
+			t.Fatalf("→%s: %v", to, err)
+		}
+	}
+	if got := snapshot(); len(got) != 0 {
+		t.Fatalf("observer calls after non-terminal transitions = %+v, want none", got)
+	}
+
+	if _, err := repo.TransitionCampaign(ctx, c.ID, campaign.StateCancelled); err != nil {
+		t.Fatalf("→cancelled: %v", err)
+	}
+	got := snapshot()
+	if len(got) != 1 {
+		t.Fatalf("observer calls after running → cancelled = %+v, want exactly one", got)
+	}
+	if got[0].id != c.ID || got[0].state != campaign.StateCancelled {
+		t.Fatalf("observer call = %+v, want campaign %s in state cancelled", got[0], c.ID)
+	}
+	if !got[0].poolReadOK || got[0].poolState != string(campaign.StateCancelled) {
+		t.Fatalf("observer's pool read of the campaign = %q (ok=%v), want %q: the observer fired before the transition committed",
+			got[0].poolState, got[0].poolReadOK, campaign.StateCancelled)
+	}
+
+	obs.SetCampaignTerminalObserver(nil)
+	c2 := makeCampaign(t, repo)
+	for _, to := range []campaign.State{campaign.StateRunning, campaign.StateFailed} {
+		if _, err := repo.TransitionCampaign(ctx, c2.ID, to); err != nil {
+			t.Fatalf("→%s: %v", to, err)
+		}
+	}
+	if got := snapshot(); len(got) != 1 {
+		t.Fatalf("observer calls after SetCampaignTerminalObserver(nil) = %+v, want no new call", got)
+	}
+}
+
 // TestPostgres_TransitionCampaign_AwaitingHuman is the ONLY test that proves
 // migration 0087's widened campaigns_state_check actually shipped (E72.33 /
 // #3660). A Go-only transition test passes with the migration MISSING and the

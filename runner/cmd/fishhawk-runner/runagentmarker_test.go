@@ -332,6 +332,7 @@ var agentSpawnSiteAllowlist = map[string]allowedSpawnSite{
 
 	"internal/gateiso/dockerconfig.go:ProbeCredentialHelper": {1, "docker credential helper probe (docker-credential-<name> get; name regex-validated, cannot be the coding agent)"},
 	"cmd/fishhawk-runner/slicereach.go:sliceReachGoList":     {1, "go list (sliceReachGoBin test seam, else go on PATH)"},
+	"cmd/fishhawk-runner/previewprobe.go:runPreviewHook":     {1, "acceptance preview hook (`sh -c` registered command or ADR-160 spec-declared argv) under the sanitized gate env"},
 }
 
 // TestNoAgentSpawnOutsideAdapters is the source-scan ratchet behind the
@@ -386,8 +387,9 @@ var agentSpawnSiteAllowlist = map[string]allowedSpawnSite{
 func TestNoAgentSpawnOutsideAdapters(t *testing.T) {
 	root := filepath.Clean(filepath.Join(pkgSrcDir, "..", ".."))
 	skipDirs := map[string]bool{
-		filepath.Join(root, "internal", "agent", "claudecode"): true,
-		filepath.Join(root, "internal", "agent", "codex"):      true,
+		filepath.Join(root, "internal", "agent", "antigravity"): true,
+		filepath.Join(root, "internal", "agent", "claudecode"):  true,
+		filepath.Join(root, "internal", "agent", "codex"):       true,
 	}
 	sitesByKey := map[string][]execSite{}
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
@@ -604,7 +606,7 @@ func execSites(f *ast.File) []execSite {
 				}
 				if lit, ok := node.Args[argIdx].(*ast.BasicLit); ok && lit.Kind == token.STRING {
 					prog, _ := strconv.Unquote(lit.Value)
-					if base := filepath.Base(prog); base == "claude" || base == "codex" {
+					if base := filepath.Base(prog); base == "claude" || base == "codex" || base == "agy" {
 						sites = append(sites, execSite{owner: owner, why: "literal agent program " + prog, pos: node.Pos(), agentLiteral: true})
 					}
 					return true

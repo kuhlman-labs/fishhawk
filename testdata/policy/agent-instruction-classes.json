@@ -1,15 +1,19 @@
 {
   "_comment": "Shared fixture for the ONE agent-instruction-path definition (E80.12 / #3942): backend/internal/agentpaths (the canonical list, read by the review sandbox and the backend policy gate) and its twin runner/internal/constraint/agentpaths.go. Both modules' tests assert their Go lists equal config_dirs and instruction_files, and drive match (must be an instruction path) and no_match (must not) through the sandbox extractor and both constraint evaluators, so any divergence fails a test. Probes cover every dir and basename at the root, nested, and re-cased. Every path here is DATA ONLY: never create a file at one of them.",
   "config_dirs": [
+    ".agent",
     ".agents",
     ".claude",
-    ".codex"
+    ".codex",
+    "_agent",
+    "_agents"
   ],
   "instruction_files": [
     "AGENTS.md",
     "AGENTS.override.md",
     "CLAUDE.md",
-    "CLAUDE.local.md"
+    "CLAUDE.local.md",
+    "GEMINI.md"
   ],
   "match": [
     ".agents/skills/x/SKILL.md",
@@ -39,7 +43,23 @@
     "CLAUDE.local.md",
     "web/src/CLAUDE.local.md",
     "claude.LOCAL.md",
-    "web/claude.LOCAL.md"
+    "web/claude.LOCAL.md",
+    ".agent/rules/x.md",
+    "backend/.agent/skills/x/SKILL.md",
+    ".Agent/rules/x.md",
+    "docs/.AGENT/rules/x.md",
+    "_agents/skills/x/SKILL.md",
+    "backend/_agents/skills/x/SKILL.md",
+    "_Agents/skills/x/SKILL.md",
+    "backend/_AGENTS/skills/x/SKILL.md",
+    "_agent/rules/x.md",
+    "backend/_agent/rules/x.md",
+    "_Agent/rules/x.md",
+    "docs/_AGENT/rules/x.md",
+    "GEMINI.md",
+    "backend/GEMINI.md",
+    "Gemini.md",
+    "docs/gemini.md"
   ],
   "no_match": [
     "docs/README.md",
@@ -51,9 +71,14 @@
     "web/.claudeignore",
     "backend/.agentsrc/config.json",
     "docs/my.agents/notes.md",
+    "docs/my.agent/notes.md",
+    "backend/my_agent/notes.md",
+    "backend/my_agents/notes.md",
     "docs/x.agents.md",
     "docs/AGENTS.md.bak",
+    "docs/GEMINI.md.bak",
     "docs/notes-CLAUDE.md",
+    "docs/notes-GEMINI.md",
     "docs/notes.md"
   ]
 }

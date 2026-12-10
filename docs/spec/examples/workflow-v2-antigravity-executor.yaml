@@ -1,0 +1,73 @@
+# Antigravity executor example (ADR-162 / E120.6).
+#
+# Demonstrates selecting Google Antigravity (`agy`) as the coding agent via
+# `executor.agent: antigravity` in a workflow-v2 document. Validates with
+# `fishhawk validate docs/spec/examples/workflow-v2-antigravity-executor.yaml`.
+#
+# Provider setup (GEMINI_API_KEY secret for CI or host Google Account login
+# for local runs, `runner/action.yml` input wiring, and `FISHHAWK_ANTIGRAVITY_BIN`)
+# is documented in ../../../runner/README.md ("Choosing the coding agent").
+
+version: "2"
+
+defaults:
+  executor:
+    agent: antigravity
+    agent_version: ">=1.5.25"
+
+workflows:
+  feature_change:
+    description: "Feature workflow driven by the Google Antigravity (agy) coding agent."
+
+    stages:
+      - id: plan
+        type: plan
+        inputs:
+          - source: github_issue
+            required: true
+        produces:
+          - artifact: plan
+            schema: standard_v1
+            persistence:
+              - target: originating_issue
+                mode: rendered_comment
+                update_on_change: true
+              - target: fishhawk_audit_log
+                mode: canonical
+        gates:
+          - type: approval
+            approvals:
+              count: 1
+              not: [author, agent]
+            sla: 4_business_hours
+
+      - id: implement
+        type: implement
+        needs: [plan]
+        executor:
+          reasoning_effort: high
+          verify:
+            command: 'scripts/test'
+            timeout: '10m'
+        produces:
+          - artifact: pull_request
+        constraints:
+          max_files_changed: 30
+          forbidden_paths:
+            - "infra/**"
+            - ".github/workflows/**"
+            - ".fishhawk/**"
+          required_outcomes:
+            - tests_added_or_updated
+            - ci_green
+
+      - id: review
+        type: review
+        needs: [implement]
+        executor:
+          human: true
+        gates:
+          - type: approval
+            approvals:
+              count: 1
+              not: [author, agent]

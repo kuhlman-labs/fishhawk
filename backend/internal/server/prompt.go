@@ -66,6 +66,17 @@ type promptResponse struct {
 	// single-shot demote-on-failure gate; >0 enables the bounded fix
 	// loop. Wired through but not yet consumed by the runner.
 	VerifyMaxIterations int `json:"verify_max_iterations,omitempty"`
+	// VerifyScopedPrepass is the stage's executor.verify.scoped_prepass
+	// (E118.30 / #6000, ADR-161 D6): auto | always | never, served verbatim
+	// by resolveVerifyScopedPrepass and omitted when the spec is silent.
+	// Advisory: no runner capability is read for it.
+	//
+	// CROSS-MODULE WIRE CONTRACT: the json tag MUST stay byte-identical to
+	// the runner's upload.FetchedPrompt.VerifyScopedPrepass
+	// (runner/internal/upload/upload.go), pinned by the wirecontract
+	// prompt_response pair and the shared golden
+	// testdata/wire/verify_scoped_prepass_prompt.json.
+	VerifyScopedPrepass string `json:"verify_scoped_prepass,omitempty"`
 	// DiffCoverage is the stage's spec-declared `diff_coverage` constraint
 	// (workflow-v1.6, ADR-059 / #1888), echoed so the runner knows what
 	// coverage command to run, where it writes its report, and what
@@ -2263,6 +2274,13 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 		if constraints, _, ok := s.resolveImplementConstraints(r.Context(), runRow); ok {
 			trigger.MaxFilesChanged = constraints.MaxFilesChanged
 		}
+		// Implement-stage executor scoping (#6132): thread the implement
+		// stage's reuse-resolved executor.agent (and optional executor.model)
+		// into the plan prompt so `### Model recommendation` steers non-Claude
+		// workflows away from Claude model IDs. Set on BOTH prompt handlers so
+		// the signed prompt and the render preview stay byte-identical.
+		trigger.ImplementExecutorAgent = specImplementExecutorAgent(runRow.WorkflowSpec, runRow.WorkflowID)
+		trigger.ImplementExecutorModel = specImplementExecutorModel(runRow.WorkflowSpec, runRow.WorkflowID)
 	}
 
 	trigger.PlanStageTimeout = time.Duration(s.resolveAgentTimeout(r.Context(), runRow, run.StageTypePlan)) * time.Second
@@ -2370,6 +2388,7 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 		VerifyCommand:        verifyCmd,
 		VerifyTimeoutSeconds: verifyTimeoutSecs,
 		VerifyMaxIterations:  verifyMaxIterations,
+		VerifyScopedPrepass:  s.resolveVerifyScopedPrepass(r.Context(), runRow, stage.Type),
 		ForgeWrites:          s.forgeWritesPolicy(),
 		DiffCoverage:         s.resolveDiffCoverageConfig(r.Context(), runRow, stage.Type),
 		GateContainer:        s.resolveGateContainerConfig(r.Context(), runRow, stage),
@@ -3129,6 +3148,10 @@ func (s *Server) handleGetStagePromptRender(w http.ResponseWriter, r *http.Reque
 		if constraints, _, ok := s.resolveImplementConstraints(r.Context(), runRow); ok {
 			trigger.MaxFilesChanged = constraints.MaxFilesChanged
 		}
+		// Implement-stage executor scoping (#6132), resolved identically to
+		// handleGetStagePrompt so preview and signed serve stay byte-identical.
+		trigger.ImplementExecutorAgent = specImplementExecutorAgent(runRow.WorkflowSpec, runRow.WorkflowID)
+		trigger.ImplementExecutorModel = specImplementExecutorModel(runRow.WorkflowSpec, runRow.WorkflowID)
 	}
 
 	trigger.PlanStageTimeout = time.Duration(s.resolveAgentTimeout(r.Context(), runRow, run.StageTypePlan)) * time.Second
@@ -3204,6 +3227,7 @@ func (s *Server) handleGetStagePromptRender(w http.ResponseWriter, r *http.Reque
 		VerifyCommand:        verifyCmd,
 		VerifyTimeoutSeconds: verifyTimeoutSecs,
 		VerifyMaxIterations:  verifyMaxIterations,
+		VerifyScopedPrepass:  s.resolveVerifyScopedPrepass(r.Context(), runRow, stage.Type),
 		ForgeWrites:          s.forgeWritesPolicy(),
 		DiffCoverage:         s.resolveDiffCoverageConfig(r.Context(), runRow, stage.Type),
 		GateContainer:        s.resolveGateContainerConfig(r.Context(), runRow, stage),

@@ -1433,6 +1433,149 @@ func TestServeGo_StartsMergeCandidateQueuePump(t *testing.T) {
 	}
 }
 
+// TestServeGo_WiresCaptainRequestRetirement pins the ADR-159 D4 retirement
+// wiring in runServe (#5935, approval conditions C2 and C3), following
+// TestServeGo_StartsMergeCandidateQueuePump's AST precedent. In source order:
+//  1. captainrequest.InstallRetirementHooks is called AFTER
+//     scopeamendment.InstallLapseHooks (the lapse hook keeps the run
+//     observer's Set slot; the retirement hook is appended beside it);
+//  2. cfg.CaptainRequestRetirer is assigned;
+//  3. captainRequestEvaluator.RunSweeper is started in a `go` statement.
+//
+// It also pins exactly ONE captainrequest.NewDesk call, bound to
+// captainRequestDesk, with NewEvaluator built on that same variable: a second
+// Desk fires no request_closed cascade.
+// COUNTERFACTUAL: delete any one of the three, add a second NewDesk, or build
+// the evaluator on another Desk -> RED.
+func TestServeGo_WiresCaptainRequestRetirement(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "serve.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse serve.go: %v", err)
+	}
+	var fn *ast.FuncDecl
+	for _, d := range file.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil && fd.Name.Name == "runServe" {
+			fn = fd
+			break
+		}
+	}
+	if fn == nil || fn.Body == nil {
+		t.Fatal("serve.go has no runServe function body to inspect")
+	}
+
+	isPkgCall := func(n ast.Node, pkg, name string) (*ast.CallExpr, bool) {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return nil, false
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != name {
+			return nil, false
+		}
+		id, ok := sel.X.(*ast.Ident)
+		return call, ok && id.Name == pkg
+	}
+	var (
+		lapsePos, installPos, retirerPos, sweeperPos token.Pos
+		newDesks                                     int
+		deskBoundTo                                  string
+		evaluatorOnDesk                              bool
+	)
+	// sweeperGuarded: the go statement's nearest enclosing if is
+	// `captainRequestEvaluator != nil` (a database-less boot has no evaluator).
+	var sweeperGuarded bool
+	var stack []ast.Node
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return true
+		}
+		defer func() { stack = append(stack, n) }()
+		if _, ok := isPkgCall(n, "scopeamendment", "InstallLapseHooks"); ok && lapsePos == token.NoPos {
+			lapsePos = n.Pos()
+		}
+		if _, ok := isPkgCall(n, "captainrequest", "InstallRetirementHooks"); ok && installPos == token.NoPos {
+			installPos = n.Pos()
+		}
+		if _, ok := isPkgCall(n, "captainrequest", "NewDesk"); ok {
+			newDesks++
+		}
+		if call, ok := isPkgCall(n, "captainrequest", "NewEvaluator"); ok && len(call.Args) > 0 {
+			if id, ok := call.Args[0].(*ast.Ident); ok && id.Name == "captainRequestDesk" {
+				evaluatorOnDesk = true
+			}
+		}
+		if as, ok := n.(*ast.AssignStmt); ok {
+			for i, lhs := range as.Lhs {
+				if i < len(as.Rhs) {
+					if _, ok := isPkgCall(as.Rhs[i], "captainrequest", "NewDesk"); ok {
+						if id, ok := lhs.(*ast.Ident); ok {
+							deskBoundTo = id.Name
+						}
+					}
+				}
+				sel, ok := lhs.(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != "CaptainRequestRetirer" {
+					continue
+				}
+				if id, ok := sel.X.(*ast.Ident); ok && id.Name == "cfg" {
+					retirerPos = as.Pos()
+				}
+			}
+		}
+		if gs, ok := n.(*ast.GoStmt); ok {
+			if sel, ok := gs.Call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "RunSweeper" {
+				if id, ok := sel.X.(*ast.Ident); ok && id.Name == "captainRequestEvaluator" {
+					sweeperPos = gs.Pos()
+					for i := len(stack) - 1; i >= 0; i-- {
+						ifs, ok := stack[i].(*ast.IfStmt)
+						if !ok {
+							continue
+						}
+						if be, ok := ifs.Cond.(*ast.BinaryExpr); ok && be.Op == token.NEQ {
+							x, xok := be.X.(*ast.Ident)
+							y, yok := be.Y.(*ast.Ident)
+							sweeperGuarded = xok && yok && x.Name == "captainRequestEvaluator" && y.Name == "nil"
+						}
+						break
+					}
+				}
+			}
+		}
+		return true
+	})
+
+	if lapsePos == token.NoPos {
+		t.Fatal("runServe no longer calls scopeamendment.InstallLapseHooks; this pin orders the retirement hooks after it")
+	}
+	if installPos == token.NoPos {
+		t.Error("runServe does not call captainrequest.InstallRetirementHooks: no run or campaign transition retires a captain request until the next sweep")
+	} else if installPos < lapsePos {
+		t.Error("captainrequest.InstallRetirementHooks is called BEFORE scopeamendment.InstallLapseHooks; it must follow it")
+	}
+	if retirerPos == token.NoPos {
+		t.Error("runServe does not assign cfg.CaptainRequestRetirer: merge-evidence appends never retire a run_merged request")
+	} else if installPos != token.NoPos && retirerPos < installPos {
+		t.Error("cfg.CaptainRequestRetirer is assigned before captainrequest.InstallRetirementHooks; keep the wiring order")
+	}
+	if sweeperPos == token.NoPos {
+		t.Error("runServe has no `go captainRequestEvaluator.RunSweeper(ctx)`: missed transitions and expires_at are never retired")
+	} else if retirerPos != token.NoPos && sweeperPos < retirerPos {
+		t.Error("the captain-request sweeper starts before cfg.CaptainRequestRetirer is assigned; keep the wiring order")
+	} else if !sweeperGuarded {
+		t.Error("`go captainRequestEvaluator.RunSweeper(ctx)` is not inside `if captainRequestEvaluator != nil`: a database-less boot would start a sweeper on a nil evaluator")
+	}
+	if newDesks != 1 {
+		t.Errorf("runServe has %d captainrequest.NewDesk calls, want exactly 1 (one Desk per process, shared with the routes)", newDesks)
+	}
+	if deskBoundTo != "captainRequestDesk" {
+		t.Errorf("captainrequest.NewDesk is bound to %q, want captainRequestDesk", deskBoundTo)
+	}
+	if !evaluatorOnDesk {
+		t.Error("captainrequest.NewEvaluator is not built on captainRequestDesk")
+	}
+}
+
 // isMergeQueuePumpGo reports whether gs is `go srv.RunMergeCandidateQueuePump(
 // <ctx>, server.MergeCandidateQueuePumpInterval)`.
 func isMergeQueuePumpGo(gs *ast.GoStmt) bool {

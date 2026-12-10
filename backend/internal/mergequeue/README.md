@@ -540,7 +540,7 @@ change nothing (ADR-093 slice 2, rejection item 1):
 | `YieldPassed` | live AND epoch AND phase `passed` (#4876) | merge-on-pass yields applied outside the merge-intent lock (expired `await_approval`, immediate yield) |
 | `ClearYield` / `UpdateYield` / `ReanchorYielded` | held AND marked AND `anchored_head_sha` AND `yield_revision` | the yield re-probe |
 | `Settle` / `Reanchor` | active (unconditional) | EXTERNAL facts only: PR resolved, cancel / re-open release, run terminal, the rebase transfer re-anchor, the merged settle after the forge accepted a queue merge |
-| `MarkBuilt` / `RecordVerdict` / `AdoptVerdict` / `StartTestMergeWait` / `ReserveLanding` / `HoldForConflict` / `InvalidateCandidate` | candidate id AND creation `train_revision` AND from-state AND the caller's `CandidateRef.AdmissionEpoch` AND `candidate.admission_epoch = entry.admission_epoch` (ADR-150 D7; `fenceCandidate`, on rows locked under the base lock) | the train builder and landing (#5647, #5649) |
+| `MarkBuilt` / `RecordVerdict` / `AdoptVerdict` / `StartTestMergeWait` / `ReserveLanding` / `HoldForConflict` / `InvalidateCandidate` / `EjectOnTrainRed` | candidate id AND creation `train_revision` AND from-state AND the caller's `CandidateRef.AdmissionEpoch` AND `candidate.admission_epoch = entry.admission_epoch` (ADR-150 D7; `fenceCandidate`, on rows locked under the base lock) | the train builder, D6 and landing (#5647, #5648, #5649) |
 
 Admission REBINDS the candidate fence: `AdmitNext`'s promotion to live, its
 stale re-claim and `AdmitNextReclaiming`'s boot re-claim update the
@@ -778,8 +778,8 @@ train state (`TestReorderStep_NoTrainRowFastPath`).
   the unchanged prefix `new[:firstChange]`; (b) for D4's per-entry events
   (`head_changed`, `base_changed`, `entry_merged`, `entry_ejected`,
   `entry_dropped`, `entry_yielded`, `promoted`, `intent_withdrawn`,
-  `merge_conflict`, `branch_missing`, `operator_window`), the mutated
-  entry's own live candidate and everything behind it even when the order
+  `merge_conflict`, `branch_missing`, `operator_window`, `build_stale`,
+  `pass_not_executed`), the mutated entry's own live candidate and everything behind it even when the order
   diff is empty.
   `entry_unadmitted` is NOT a rule-(b) cause: `Unadmit` and `UnadmitPassed`
   invalidate only what their order diff does. A candidate an unresolved
@@ -796,8 +796,13 @@ train state (`TestReorderStep_NoTrainRowFastPath`).
   and before COMMIT, with the revision it left and the `[]Invalidation`
   (each names only the invalidated candidate's own id, entry, run, creation
   position and revision, head and cause). A hook error rolls the WHOLE
-  mutation back (`ErrInvalidationUnrecorded`). #5648 installs the production
-  hook, which appends `merge_queue_candidate_invalidated`. A HOOKLESS store
+  mutation back (`ErrInvalidationUnrecorded`). fishhawkd installs the
+  production hook (#5648, server `NewTrainInvalidationHook`), which appends
+  `merge_queue_candidate_invalidated` on each invalidated candidate's run
+  chain IN RUN-ID ORDER inside the invalidating transaction (which already
+  holds the base lock), returns any append error (so the invalidation rolls
+  back) and only then publishes each branch to the server's pending
+  branch-deletion set. A HOOKLESS store
   still invalidates, so state stays correct and no mutation is refused, and
   logs one warning naming the count and the causes; rows invalidated
   hookless carry NO audit row (`TestReorder_HooklessStoreInvalidates`).
@@ -809,7 +814,11 @@ train state (`TestReorderStep_NoTrainRowFastPath`).
   `promoted`, `intent_withdrawn`, `merge_conflict`, `barrier_changed`,
   `train_stopped`, `base_tree_changed`, `depth_changed`, `branch_missing`,
   `operator_window` (ADR-156 D3: a candidate build whose result commits
-  while an operator merge window stands; § "Operator merge window").
+  while an operator merge window stands; § "Operator merge window"),
+  `build_stale` (a candidate left building past the build bound, or whose
+  build failed) and `pass_not_executed` (D3's fetch-failure class: the
+  candidate's pass could not run at Cₖ) — 20 causes, pinned by
+  `TestInvalidationCause_ClosedSetAndRuleB`.
 - **Order-changing writes** (each through `reorderStep`): `Enqueue`'s insert
   (`entry_joined`), base-change drop on the old base (`base_changed`), and
   same-base re-anchor arm (`head_changed`, then the held-entry yield mark,
@@ -819,7 +828,12 @@ train state (`TestReorderStep_NoTrainRowFastPath`).
   `ClearYield` (`yield_cleared`); `Promote` (`promoted`); `WithdrawIntent`
   (`intent_withdrawn`); `Reanchor`, `ReanchorAt`, `ReanchorYielded`
   (`head_changed`, only when the anchor moved); `HoldForConflict`
-  (`merge_conflict`); `InvalidateCandidate` (`branch_missing`);
+  (`merge_conflict`); `InvalidateCandidate` (the candidate-scoped causes
+  `branch_missing`, `merge_conflict` at position 1 only, `head_changed`,
+  `base_changed`, `build_stale`, `operator_window`, `pass_not_executed`;
+  each is a rule-(b) cause because the call changes no order, so a non-(b)
+  cause would commit an EMPTY invalidation; anything else is
+  `ErrInvalidRequest`, `TestCandidateStore_InvalidateCandidateCauses`);
   `SetTrainBarrier` (`barrier_changed`). `Stop` (`train_stopped`) and
   `Rebuild` (`base_tree_changed`, `depth_changed`) invalidate every
   unreserved live candidate (`invalidateAllTx`).
@@ -866,8 +880,9 @@ train state (`TestReorderStep_NoTrainRowFastPath`).
   (inactive, yielded, conflict-held, behind a barrier or another account's
   entry all fail this one check), a predecessor that is not that slot's
   predecessor's live BUILT candidate (id, Cₖ₋₁ and tree), an entry already
-  holding a live candidate, and a train already holding *d* live candidates
-  (`ErrTrainFull`). Results commit through the fence in § "Admission-epoch
+  holding a live candidate, a base ANOTHER run occupies (`ErrBaseOccupied`,
+  #4832; the entry's own run's occupancy is not a refusal) and a train
+  already holding *d* live candidates (`ErrTrainFull`). Results commit through the fence in § "Admission-epoch
   CAS". `RecordVerdict` upserts the verdict on the candidate's OWN key
   (INSERT ... ON CONFLICT on the expression index
   `merge_queue_verdicts_key_idx`); `AdoptVerdict` takes a stored outcome
@@ -879,6 +894,30 @@ train state (`TestReorderStep_NoTrainRowFastPath`).
   `HoldForConflict` sets the D6 hold on a building or verifying candidate's
   entry past position 1 (a position-1 conflict is the depth-1 cycle's,
   `ErrStaleCandidate`).
+- **Train-red ejection (D6, #5648).** `EjectOnTrainRed(ref, EntryEpoch,
+  LiveHeadVerifiedTreeSHA, Reason)` settles a failed candidate's entry
+  ejected under the base lock ONLY when the candidate is current
+  (`fenceCandidate`, from-state `failed`), its entry is active at
+  `EntryEpoch`, the candidate is its entry's derived slot built on the slot
+  ahead's live candidate, and EVERY slot ahead holds a live candidate in
+  state `passed` — except a LIVE position 1, which counts only when
+  `LiveHeadVerifiedTreeSHA` is non-empty and equals that slot's candidate
+  tree. The settle runs through the fenced `settleStep` core (its
+  `entry_ejected` step invalidates the candidate and everything behind it
+  through the hook); any failed check writes nothing and answers
+  `Settled=false` with the check in `Refusal`, so the red stays held
+  (`TestCandidateStore_EjectOnTrainRed`).
+- **Locked liveness read (#5648 K2).** `CandidateLiveUnderBaseLock(base, id)`
+  reads whether a candidate is live in a transaction holding the SAME
+  per-base advisory lock every invalidating transaction holds until COMMIT,
+  so the branch-deletion drain waits out an in-flight invalidation instead
+  of reading its pre-commit row (`TestCandidateStore_CandidateLiveUnderBaseLock`).
+- **`ErrBaseOccupied`.** The exported sentinel (wrapping `ErrStateConflict`)
+  `CreateCandidate` and `StartCandidatePass` answer when a run OTHER than the
+  candidate's occupies the base (`merge_base_occupancies`). Nothing was
+  written; a train pump treats it, like `ErrStaleCandidate` from
+  `StartCandidatePass`, as "skip this candidate this pump" (no eject, no
+  invalidation).
 - **Reservation (D7).** `ReserveLanding(ref, trainRevision)` refuses, writing
   nothing, a stopped train, an unresolved reservation on the base
   (`ErrReservationHeld`; the partial unique index backs it), a candidate not
@@ -1097,7 +1136,12 @@ type assertion, so fakes are untouched.
     non-`fan_in` trigger whatever the phase, so a started pass is visible
     from its trigger append until it settles. `StartCandidatePass` is the
     same shape for a candidate in state `verifying`, stamping
-    `pass_started_at` (kept when already set).
+    `pass_started_at` (kept when already set). AFTER its window check (so
+    ADR-156's refusal precedence is unchanged) it also refuses, with `Record`
+    not called, a candidate whose admission epoch differs from its entry's
+    and an entry that is LIVE or terminal (`ErrStaleCandidate`), and a base
+    another run occupies (`ErrBaseOccupied`); #5648 S2,
+    `TestCandidateStore_StartCandidatePassFences`.
   - *Return to place (W1).* `ReturnEntryToPrePass` is `Unadmit` with a
     `verifying` phase compare-and-swap: the entry returns to held at its
     ORIGINAL `enqueued_at`, phase and `admitted_at` cleared, so the next
@@ -1304,9 +1348,10 @@ first.
   `InvalidateCandidate`) take no caller account: they act on the candidate
   the id names. Any future route over them must authorize the caller against
   the candidate's account first.
-- Until #5648 installs the production `InvalidationHook`, a hookless store's
-  invalidations carry no `merge_queue_candidate_invalidated` row (one warning
-  each); `CreateCandidate` refuses hookless, so none can exist in production.
+- A hookless store's invalidations (a test or tool constructing the store
+  without `WithInvalidationHook`) carry no `merge_queue_candidate_invalidated`
+  row (one warning each); `CreateCandidate` refuses hookless, and fishhawkd
+  installs the production hook, so none can exist in production.
 
 - The store never observes run or PR state. A `live` entry holds its base
   until a caller settles it; the serializer drops a terminal-run live entry

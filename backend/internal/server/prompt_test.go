@@ -18508,3 +18508,70 @@ func TestPrompt_SupportsPatchCoverageOutcome_AdvertisedOnBothServePaths(t *testi
 		}
 	})
 }
+
+// TestPlanPrompt_ModelRecommendationScopedToImplementExecutor_BothServePaths
+// pins #6132 end-to-end across both the signed /prompt serve and the unsigned
+// /prompt-render preview: a workflow whose implement stage inherits
+// `defaults.executor.agent: antigravity` and `defaults.executor.model:
+// gemini-4-hydrogen-low` serves identical Antigravity-scoped model guidance
+// (without Claude model ID examples) on both endpoints.
+func TestPlanPrompt_ModelRecommendationScopedToImplementExecutor_BothServePaths(t *testing.T) {
+	noCharter := false
+	agySpec := []byte(`version: "2"
+defaults:
+  executor:
+    agent: antigravity
+    model: gemini-4-hydrogen-low
+workflows:
+  feature_change:
+    stages:
+      - id: plan
+        type: plan
+      - id: implement
+        type: implement
+`)
+	s, runID, stageID, priv := exemptPromptFixtureRun(t, nil,
+		func(uuid.UUID) audit.Repository { return &exemptAuditFake{} },
+		func(r *run.Run) {
+			r.RequiresCharter = &noCharter
+			r.WorkflowID = "feature_change"
+			r.WorkflowSpec = agySpec
+		})
+	rr, ok := s.cfg.RunRepo.(*promptRunRepo)
+	if !ok {
+		t.Fatalf("fixture: RunRepo is %T, want *promptRunRepo", s.cfg.RunRepo)
+	}
+	rr.stage.Type = run.StageTypePlan
+
+	served := map[string]string{}
+	for name, w := range map[string]*httptest.ResponseRecorder{
+		"/prompt":        promptRequest(t, s, runID, stageID, priv, ""),
+		"/prompt-render": promptRenderRequest(t, s, stageID),
+	} {
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d, want 200; body = %s", name, w.Code, w.Body.String())
+		}
+		var body struct {
+			Prompt string `json:"prompt"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatalf("%s: decode response: %v", name, err)
+		}
+		served[name] = body.Prompt
+		for _, want := range []string{
+			"The implement stage runs on `antigravity` (`agy`)",
+			"executor.model: gemini-4-hydrogen-low",
+			"do NOT recommend Claude or OpenAI model ids",
+		} {
+			if !strings.Contains(body.Prompt, want) {
+				t.Errorf("%s: plan prompt missing %q", name, want)
+			}
+		}
+		if strings.Contains(body.Prompt, "e.g. claude-opus-4-8") {
+			t.Errorf("%s: antigravity plan prompt must not suggest claude-opus-4-8", name)
+		}
+	}
+	if served["/prompt"] != served["/prompt-render"] {
+		t.Errorf("/prompt and /prompt-render diverged for antigravity plan prompt")
+	}
+}

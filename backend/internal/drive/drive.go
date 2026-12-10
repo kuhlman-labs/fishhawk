@@ -353,20 +353,10 @@ func EvaluateReviseReplan(runnerKind string) Outcome {
 	return Outcome{Advance: true}
 }
 
-// EvaluateRetryReopen classifies a failed stage retried back into
-// pending → dispatched (#1271) for the run's runner kind, mirroring
-// EvaluateReviseReplan (the dispatch primitive is the same
-// runner-kind-aware Advance edge). github_actions auto-advances (the
-// orchestrator's existing workflow_dispatch edge is the re-run); local
-// parks with a host-side next action — run_plan_stage for a retried plan
-// stage, run_implement_stage for a retried implement stage — because the
-// runner is a host-spawned subprocess (ADR-024) the backend cannot start.
-// Any other stage type returns no next action (Advance false, NextAction
-// nil): review/D-timeout retries re-open at awaiting_approval, not
-// pending, so they never reach this classification — the defensive arm
-// keeps a stray call from emitting a bogus next action.
-func EvaluateRetryReopen(runnerKind string, stageType run.StageType) Outcome {
-	if runnerKind == run.RunnerKindLocal {
+// EvaluateRetryReopen derives the next operator action from the disposition
+// of the retried stage. A parked plan or implement stage needs a host spawn.
+func EvaluateRetryReopen(state run.StageState, stageType run.StageType) Outcome {
+	if state == run.StageStateAwaitingHostDispatch {
 		switch stageType {
 		case run.StageTypePlan:
 			return Outcome{
@@ -388,7 +378,7 @@ func EvaluateRetryReopen(runnerKind string, stageType run.StageType) Outcome {
 			return Outcome{Advance: false, NextAction: nil}
 		}
 	}
-	return Outcome{Advance: true}
+	return Outcome{Advance: state == run.StageStateDispatched}
 }
 
 // EvaluateRecoverRedispatch classifies a failed decomposition child

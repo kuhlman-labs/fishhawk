@@ -256,6 +256,15 @@ type PullRequest struct {
 	// the run branch. The ADR-035 reset remediation (#867) force-updates
 	// THIS ref to rewind a foreign on-top commit off the run branch.
 	HeadRef string
+	// HeadRepoFullName is the "owner/name" of the repository the PR's head
+	// branch lives in (GitHub's `head.repo.full_name`, #5648). It differs
+	// from the base repository on a fork PR, and is EMPTY when GitHub returns
+	// `head.repo: null` (the head fork was deleted) or the adapter does not
+	// populate it (CreatePullRequest / ListOpenPullRequestsByHead, GitLab).
+	// Empty means UNKNOWN: the merge-train membership check (ADR-150 D2)
+	// excludes an entry whose head repository is empty or differs from the
+	// base repository. Populated by GetPullRequest on the GitHub adapter.
+	HeadRepoFullName string
 	// Number and HTMLURL are populated by CreatePullRequest and
 	// ListOpenPullRequestsByHead (the consolidated-PR path, #714).
 	// GetPullRequest leaves HTMLURL empty — its callers only need

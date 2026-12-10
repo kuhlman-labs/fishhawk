@@ -13,13 +13,11 @@ Detection — the runner observes its OWN environment (`runner/cmd/fishhawk-runn
 
 The runner stamps the value into the manifest (`runner_kind` field, lockstep `runner/internal/bundle/bundle.go::ManifestData` ↔ `backend/internal/bundle/bundle.go::Manifest`) and surfaces it on `runner_started`.
 
-Reconciliation: the trace handler reconciles via `trace.go::reconcileRunnerKind` → `run.(runnerKindResolver).ResolveRunnerKind` (an optional concrete-repo capability like `AddRunCost`):
+An accepted host-dispatch marker confirms `local` before the host can spawn the runner. Both new admissions and eligible replays use the same row-locked `ResolveRunnerKind` operation as signed trace ingestion. Queueing, refusing or undoing a grant leaves the creation-time hint unresolved. A run whose first evidence arrives in a signed manifest locks to that manifest’s channel.
 
-- The FIRST report LOCKS `runner_kind` (`runs.runner_kind_resolved=true`, migration 0036), correcting the create-time hint.
-- A later report disagreeing with the locked kind is FLAGGED (`runner_kind_mismatch` audit) and does NOT mutate the row (warn, never silently flip).
-- Because the plan stage ships its trace (`--upload-trace`) BEFORE the operator approves the plan, `runner_kind` is locked to the truth by the time the drive's plan-approval gate (`recordDrivePlanApproved` → `drive.EvaluatePlanApproved`) decides auto-dispatch (`github_actions`) vs park (`local`).
-- The mismatch guardrail is post-execution AUDIT only this slice; a pre-dispatch host-endpoint block (the issue's level-1) is a deferred follow-up.
-- Best-effort throughout: any reconciliation error WARN-logs and never unwinds the stored trace.
+A first observation that corrects the hint emits `runner_kind_resolved`. A conflicting signed trace emits `runner_kind_mismatch` and preserves the existing lock. A competing host admission that loses to a hosted channel receives `dispatch_not_admissible`. If confirmation fails after the stage grant commits, the marker returns an error before authorizing the spawn and a replay retries confirmation.
+
+A stage retried before its first trace therefore parks at `awaiting_host_dispatch` if the host already received admission. The retry audit records the retried stage’s disposition from the orchestrator walk (#6145).
 
 ## `predicted_runtime_minutes` stamp (E48.62 / #2489)
 
@@ -288,6 +286,17 @@ Note the STAGE machine is separate and does NOT have this property: `stageFixupT
 - **`RunReopenReviver.ReviveRunOnReopen(ctx, runID, reviewStageID)`** (`repository.go`, implemented by `postgresRepo`, `postgres.go`). Optional and off `Repository` — the `StageCASTransitioner` precedent — so no hand-written fake needs a stub; `var _ RunReopenReviver = (*postgresRepo)(nil)` pins the production repo. ONE `pgx.BeginFunc` transaction, existing queries only (no new SQL, no sqlc regen): `LockStageForUpdate(reviewStageID)` → refuse unless `stage.run_id == runID` and `ValidStageReopenTransition(stage_type, state, awaiting_approval)`; then `LockRunForUpdate(runID)` → refuse unless `ValidRunReopenTransition(state, running)`; then `UpdateStageState(awaiting_approval)` (ended_at and failure fields written NULL, started_at COALESCEd so kept) and `UpdateRunState(running)`. Lock order stage row → run row, matching `TransitionStageFromLiveRunTx`. Every refusal wraps `ErrReopenNotApplicable` naming the failed precondition and rolls back, so both rows move or neither does; a missing stage row returns `ErrNotFound`.
 - **What it does NOT decide.** Whether a reopen is a revive at all — the close cancelled a RUNNING run with its review parked at the gate, the reopen lands inside the window at an unchanged head, no stage is in flight, no acceptance retirement-drop row was recorded on the cancel — is the caller's decision. The only caller is the server's `pull_request.reopened` handler (`backend/internal/server/`, contract in its README). The capability re-parks only; it never calls orchestrator `Advance`.
 - **Pins.** `TestRunReopenTransitions`, `TestStageReopenTransitions` (the admitted pair on every other stage type is refused), `TestStageReopenEdgeDoesNotLeak` (every other stage table refuses `cancelled → awaiting_approval`), `TestRunSucceededIsAbsorbing` (no `succeeded` key in the reopen table; `cancelled → running` absent from the retry and ordinary tables), `TestPostgres_ReviveRunOnReopen_RevivesPRClosedRun` (real close shape → revive → the ordinary merge path resolves it), `TestPostgres_ReviveRunOnReopen_Refusals` (run succeeded / failed / running, non-review stage, another run's review stage, review still `awaiting_approval`, stage not found — each re-reading every row it could have written) and `TestPostgres_ReopenEdgesRefusedByOrdinaryPaths`.
+
+## Added run-terminal observers (`TerminalRunObserverAdder`, #5935)
+
+`TerminalRunObservable.SetRunTerminalObserver` is a single slot, and `scopeamendment.InstallLapseHooks` owns it. A second consumer appends instead, through the optional `TerminalRunObserverAdder.AddRunTerminalObserver` capability (`repository.go`; off `Repository`, so fakes keep compiling; `var _ TerminalRunObserverAdder = (*postgresRepo)(nil)` pins the production repo). The only consumer today is `captainrequest.InstallRetirementHooks` (ADR-159 D4 retirement).
+
+- **Order.** `notifyRunTerminal` fires the Set observer first, then each added observer in the order added. The Set slot's behaviour and its place in that order are unchanged.
+- **Independence.** `SetRunTerminalObserver`, including `Set(nil)`, touches only its own slot and never clears an added observer. A nil added observer is ignored.
+- **Contract.** It is the same as `TerminalRunObserver`: post-commit, synchronous on the `TransitionRun` caller's goroutine, best-effort, idempotent. `RetryRun` and `ReviveRunOnReopen` fire nothing. An added observer must bound its own work; the captain-request evaluator detaches and runs under `Limits.HookTimeout`.
+- **Storage.** The added list is copy-on-write (`atomic.Pointer` to a slice; adds serialize on a mutex), so the notify path reads it without a lock.
+
+`TestPostgres_TerminalRunObserver_AddedObserversFire` pins all four. Observed counterfactuals (#5935): the added loop made a no-op → RED (`[set:cancelled]`, want Set then both added); added fired before Set → RED (order `[added1 added2 set]`); `Set(nil)` also clearing the added list → RED (no `added*:failed` calls).
 
 ## Stage-row gate persistence (#213, #254)
 

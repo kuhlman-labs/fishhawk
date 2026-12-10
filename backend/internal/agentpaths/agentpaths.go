@@ -18,8 +18,8 @@ import "strings"
 // one at any depth. Both are compared case-insensitively by IsInstructionPath.
 // See IsInstructionPath for the discovery rationale behind each entry.
 var (
-	configDirs       = []string{".agents", ".claude", ".codex"}
-	instructionFiles = []string{"AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "CLAUDE.local.md"}
+	configDirs       = []string{".agent", ".agents", ".claude", ".codex", "_agent", "_agents"}
+	instructionFiles = []string{"AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "CLAUDE.local.md", "GEMINI.md"}
 )
 
 // ConfigDirs returns a copy of the agent config directory names.
@@ -34,7 +34,7 @@ func InstructionFiles() []string {
 
 // IsInstructionPath reports whether a cleaned, forward-slash repo-relative
 // path is an agent-instruction file or lives under an agent-config directory,
-// enumerated against both CLIs' documented discovery:
+// enumerated against supported CLIs' documented discovery (ADR-162 D5):
 //
 //   - AGENTS.md, AGENTS.override.md: codex auto-discovers BOTH at every
 //     directory level. AGENTS.override.md is codex's local-only override,
@@ -43,15 +43,17 @@ func InstructionFiles() []string {
 //     fix-up).
 //   - CLAUDE.md, CLAUDE.local.md: claude-code auto-discovers these at every
 //     directory level.
-//   - any component named .claude or .codex: the two CLIs' config/state
+//   - GEMINI.md: Antigravity (agy) auto-discovers this hierarchically at every
+//     directory level.
+//   - any component named .claude or .codex: those CLIs' config/state
 //     directories (settings, commands, agents, skills, config.toml), matched
 //     wholesale so nothing under them is loaded as instructions.
-//   - any component named .agents: the cross-tool Agent Skills directory
-//     (agentskills.io). Codex auto-discovers skills from .agents/skills at
-//     every directory level up to the repository root, so a tracked SKILL.md
-//     there loads as an instruction exactly like AGENTS.md. Matched wholesale
-//     like .claude/.codex rather than narrowed to .agents/skills, so a future
-//     discovery path under the same directory is closed by default.
+//   - any component named .agents, .agent, _agents or _agent: the cross-tool
+//     Agent Skills directory (agentskills.io, auto-discovered by codex and
+//     Antigravity) and Antigravity's workspace customization directory aliases
+//     (.agent/, _agents/, _agent/). Matched wholesale like .claude/.codex
+//     rather than narrowed to a single subdirectory, so a future discovery
+//     path under any of them is closed by default.
 //
 // Every comparison is CASE-INSENSITIVE. On a case-insensitive filesystem
 // (macOS APFS by default) a CLI opening `.agents/skills` or `AGENTS.md`

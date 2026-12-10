@@ -27,6 +27,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaign"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaigndriver"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/concurrency"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
@@ -43,6 +44,7 @@ import (
 // repo/epic_ref/pause_policy reach the backend request body, and the created
 // Campaign decodes back out.
 func TestStartCampaign_HappyPath_PostsBodyReturnsCampaign(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 
@@ -83,6 +85,7 @@ func TestStartCampaign_HappyPath_PostsBodyReturnsCampaign(t *testing.T) {
 // Counterfactual: drop `workingDir` from the r.api.CreateCampaign argument list
 // (pass "") → the POST body carries no binding → RED.
 func TestStartCampaign_ThreadsWorkingDirThroughRealClient(t *testing.T) {
+	t.Parallel()
 	t.Run("bound", func(t *testing.T) {
 		fb, srv := newFakeBackend(t)
 		r := newResolver(srv, nil)
@@ -124,6 +127,7 @@ func TestStartCampaign_ThreadsWorkingDirThroughRealClient(t *testing.T) {
 // tool output, and an omitted value sends no runner_kind (never defaulted
 // client-side).
 func TestStartCampaign_ThreadsRunnerKindThroughRealClient(t *testing.T) {
+	t.Parallel()
 	t.Run("recorded", func(t *testing.T) {
 		fb, srv := newFakeBackend(t)
 		fb.createCampaignResp = Campaign{
@@ -164,6 +168,7 @@ func TestStartCampaign_ThreadsRunnerKindThroughRealClient(t *testing.T) {
 // TestStartCampaignItemRun_SurfacesRunnerKindResolution: the backend's
 // runner_kind_resolution reaches the tool output through the real client.
 func TestStartCampaignItemRun_SurfacesRunnerKindResolution(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.startCampaignItemRunResp = StartCampaignItemRunResult{
 		RunnerKindResolution: &campaignRunnerKindResolution{RunnerKind: "local", Source: "campaign_working_dir"},
@@ -232,6 +237,7 @@ func assertCampaignCheckoutWording(t *testing.T, ws []string) {
 // base reports in the campaign wording, a clean checkout on its base omits the
 // field, and the campaign is created either way.
 func TestStartCampaign_CheckoutWarnings_Wired(t *testing.T) {
+	t.Parallel()
 	start := func(t *testing.T, wd string) StartCampaignOutput {
 		t.Helper()
 		fb, srv := newFakeBackend(t)
@@ -268,6 +274,7 @@ func TestStartCampaign_CheckoutWarnings_Wired(t *testing.T) {
 // clean checkout leaves the non-omitempty field null (approval condition C2
 // keeps it on the wire), and the run is minted either way.
 func TestStartCampaignItemRun_CheckoutWarnings_Wired(t *testing.T) {
+	t.Parallel()
 	start := func(t *testing.T, bound string) StartCampaignItemRunOutput {
 		t.Helper()
 		fb, srv := newFakeBackend(t)
@@ -309,6 +316,7 @@ func TestStartCampaignItemRun_CheckoutWarnings_Wired(t *testing.T) {
 // never zeroed, and the reduction is itemised as a computed entry with no
 // pointer.
 func TestStartCampaignItemRun_CheckoutWarnings_SurviveFloor(t *testing.T) {
+	t.Parallel()
 	in := campaignItemFloorFixture(uuid.NewString(), 1)
 	in.CheckoutWarnings = nil
 	for i := 0; i < floorCarryCollectionCap+2; i++ {
@@ -351,6 +359,7 @@ func TestStartCampaignItemRun_CheckoutWarnings_SurviveFloor(t *testing.T) {
 // → the tool dials the backend and returns no error → RED on both the error
 // assertion and the zero-request assertion.
 func TestStartCampaign_RelativeWorkingDir_Refused(t *testing.T) {
+	t.Parallel()
 	// A REACHABLE in-test server that counts every request it receives. Pointing
 	// at an unreachable address instead would make a connection error
 	// indistinguishable from the guard firing.
@@ -395,6 +404,7 @@ func TestStartCampaign_RelativeWorkingDir_Refused(t *testing.T) {
 // filter (#2003): a non-empty items list travels in the POST body verbatim so
 // the backend scopes the campaign to just the named children.
 func TestStartCampaign_ItemsSubset_PostsItemsInBody(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 
@@ -415,6 +425,7 @@ func TestStartCampaign_ItemsSubset_PostsItemsInBody(t *testing.T) {
 // default: omitting items sends no items field (nil), so the backend sweeps
 // every child.
 func TestStartCampaign_OmittedItems_LeavesBodyEmpty(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 
@@ -434,6 +445,7 @@ func TestStartCampaign_OmittedItems_LeavesBodyEmpty(t *testing.T) {
 // campaign_item_not_child wire code: a requested item that is not a child of
 // the epic maps to an actionable client-side message naming the code and epic.
 func TestStartCampaign_ItemNotChild_MapsActionableError(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.createCampaignStatus = http.StatusUnprocessableEntity
 	fb.createCampaignErr = `{"error":{"code":"campaign_item_not_child","message":"issue:999 is not a child of the epic"}}`
@@ -468,6 +480,7 @@ func TestStartCampaign_ItemNotChild_MapsActionableError(t *testing.T) {
 // (the generic apiError surface, with no remedy naming the accepted ref forms).
 // Restored byte-identically; green again.
 func TestStartCampaign_InvalidItemRef_MapsActionableError(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.createCampaignStatus = http.StatusUnprocessableEntity
 	fb.createCampaignErr = `{"error":{"code":"campaign_item_ref_invalid","message":"\"not-a-ref\" is not a valid issue ref"}}`
@@ -495,6 +508,7 @@ func TestStartCampaign_InvalidItemRef_MapsActionableError(t *testing.T) {
 // alternative, on a provider that DOES serve items mode
 // (campaign_sources_supported=["items"]).
 func TestStartCampaign_GroupEpicRef_MapsItemsAlternative(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.createCampaignStatus = http.StatusUnprocessableEntity
 	fb.createCampaignErr = `{"error":{"code":"campaign_epic_ref_group_unsupported","message":"group epics not modeled","details":{"epic_ref_form":"gitlab_group_epic","campaign_sources_supported":["items"]}}}`
@@ -515,6 +529,7 @@ func TestStartCampaign_GroupEpicRef_MapsItemsAlternative(t *testing.T) {
 // campaign_epic_ref_invalid onto a remedy naming the three accepted same-repo
 // ref forms.
 func TestStartCampaign_EpicRefInvalid_NamesThreeForms(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.createCampaignStatus = http.StatusUnprocessableEntity
 	fb.createCampaignErr = `{"error":{"code":"campaign_epic_ref_invalid","message":"not a recognized issue reference","details":{"epic_ref_form":"unrecognized"}}}`
@@ -535,6 +550,7 @@ func TestStartCampaign_EpicRefInvalid_NamesThreeForms(t *testing.T) {
 // epic_children_unsupported with campaign_sources_supported=["items"] onto a
 // remedy naming items and NOT naming epic_ref (the source that just failed).
 func TestStartCampaign_EpicChildrenUnsupported_ItemsSources_NamesItems(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.createCampaignStatus = http.StatusNotImplemented
 	fb.createCampaignErr = `{"error":{"code":"epic_children_unsupported","message":"cannot query epic children","details":{"provider":"someprov","campaign_sources_supported":["items"]}}}`
@@ -558,6 +574,7 @@ func TestStartCampaign_EpicChildrenUnsupported_ItemsSources_NamesItems(t *testin
 // The remedy names NEITHER items nor epic_ref and falls back to
 // fishhawk_start_run (operator condition 1).
 func TestStartCampaign_EpicChildrenUnsupported_EmptySources_NamesNeitherMode(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.createCampaignStatus = http.StatusNotImplemented
 	fb.createCampaignErr = `{"error":{"code":"epic_children_unsupported","message":"cannot query epic children","details":{"provider":"gitlab","campaign_sources_supported":[]}}}`
@@ -585,6 +602,7 @@ func TestStartCampaign_EpicChildrenUnsupported_EmptySources_NamesNeitherMode(t *
 // older-backend path: a 501 with NO campaign_sources_supported detail degrades to
 // the same source-agnostic fishhawk_start_run remedy as the empty-list case.
 func TestStartCampaign_EpicChildrenUnsupported_AbsentDetail_FallsBack(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.createCampaignStatus = http.StatusNotImplemented
 	fb.createCampaignErr = `{"error":{"code":"epic_children_unsupported","message":"cannot query epic children"}}`
@@ -607,6 +625,7 @@ func TestStartCampaign_EpicChildrenUnsupported_AbsentDetail_FallsBack(t *testing
 // advertise NEITHER items nor epic_ref (both would also 501). This is the
 // issue-set sibling of the group-epic fallback the concern flags as untested.
 func TestStartCampaign_IssueSetResolutionUnsupported_EmptySources_NamesNeitherMode(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.createCampaignStatus = http.StatusNotImplemented
 	fb.createCampaignErr = `{"error":{"code":"issue_set_resolution_unsupported","message":"cannot resolve an issue set","details":{"provider":"gitlab","campaign_sources_supported":[]}}}`
@@ -636,6 +655,7 @@ func TestStartCampaign_IssueSetResolutionUnsupported_EmptySources_NamesNeitherMo
 // epic_ref must have its remedy name epic decomposition (and, since items is the
 // source that just 501'd, must NOT recommend items).
 func TestStartCampaign_IssueSetResolutionUnsupported_EpicSources_NamesEpic(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.createCampaignStatus = http.StatusNotImplemented
 	fb.createCampaignErr = `{"error":{"code":"issue_set_resolution_unsupported","message":"cannot resolve an issue set","details":{"provider":"someprov","campaign_sources_supported":["epic_ref"]}}}`
@@ -657,6 +677,7 @@ func TestStartCampaign_IssueSetResolutionUnsupported_EpicSources_NamesEpic(t *te
 // hasEpic&&hasItems arm of campaignSourcesRemedy: a provider serving both
 // sources must have its remedy name both epic_ref and items.
 func TestStartCampaign_EpicChildrenUnsupported_BothSources_NamesBoth(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.createCampaignStatus = http.StatusNotImplemented
 	fb.createCampaignErr = `{"error":{"code":"epic_children_unsupported","message":"cannot query epic children","details":{"provider":"someprov","campaign_sources_supported":["epic_ref","items"]}}}`
@@ -676,6 +697,7 @@ func TestStartCampaign_EpicChildrenUnsupported_BothSources_NamesBoth(t *testing.
 // TestStartCampaign_OmittedPausePolicy_LeavesBodyEmpty pins the optional
 // pause_policy: omitting it sends an empty value (the backend normalizes it).
 func TestStartCampaign_OmittedPausePolicy_LeavesBodyEmpty(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 
@@ -696,6 +718,7 @@ func TestStartCampaign_OmittedPausePolicy_LeavesBodyEmpty(t *testing.T) {
 // body as opaque JSON AND round-trips back on the created Campaign mirror — the
 // surface that lets the rollup show the contract governing every issue-run.
 func TestStartCampaign_OperatorAgentOverride_CarriedAndReturned(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	id := uuid.New()
 	override := map[string]any{"may_approve": "always", "must_page_human": []any{"deploy"}}
@@ -734,6 +757,7 @@ func TestStartCampaign_OperatorAgentOverride_CarriedAndReturned(t *testing.T) {
 // operator_agent: omitting it sends NO operator_agent key (the byte-identical
 // default — each issue-run inherits its workflow contract).
 func TestStartCampaign_OmittedOperatorAgent_LeavesBodyEmpty(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 
@@ -755,6 +779,7 @@ func TestStartCampaign_OmittedOperatorAgent_LeavesBodyEmpty(t *testing.T) {
 // "{}" while dropping the omitted case. This guards the regression path where
 // `len(...) > 0` incorrectly collapses both cases.
 func TestStartCampaign_EmptyOperatorAgent_CarriedAsEmptyObject(t *testing.T) {
+	t.Parallel()
 	// Part (a): omitted operator_agent → nil map → no operator_agent key in body.
 	{
 		var omittedIn StartCampaignInput
@@ -814,6 +839,7 @@ func TestStartCampaign_EmptyOperatorAgent_CarriedAsEmptyObject(t *testing.T) {
 // TestStartCampaign_MissingRepo_FailsLocally proves the empty-repo guard
 // rejects before any HTTP call.
 func TestStartCampaign_MissingRepo_FailsLocally(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 
@@ -832,6 +858,7 @@ func TestStartCampaign_MissingRepo_FailsLocally(t *testing.T) {
 // one-of-epic_ref-or-items message. (An items-only call is accepted — see
 // TestStartCampaign_ItemsOnly_NoEpicRef_Forwarded.)
 func TestStartCampaign_NeitherEpicRefNorItems_FailsLocally(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 
@@ -849,6 +876,7 @@ func TestStartCampaign_NeitherEpicRefNorItems_FailsLocally(t *testing.T) {
 // passes local validation and forwards to the backend with an EMPTY epic_ref
 // (no omitempty on the wire) and the items list — the server owns the branch.
 func TestStartCampaign_ItemsOnly_NoEpicRef_Forwarded(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 
@@ -871,6 +899,7 @@ func TestStartCampaign_ItemsOnly_NoEpicRef_Forwarded(t *testing.T) {
 }
 
 func TestStartCampaign_RepoNotInstalled_MapsActionableError(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.createCampaignStatus = http.StatusUnprocessableEntity
 	fb.createCampaignErr = `{"error":{"code":"repo_not_installed","message":"GitHub App is not installed on the target repository"}}`
@@ -891,6 +920,7 @@ func TestStartCampaign_RepoNotInstalled_MapsActionableError(t *testing.T) {
 // branch: an error WITHOUT the #2120 category details (an older backend) keeps
 // the pre-existing "not a fellow child" fix-the-edges wording.
 func TestStartCampaign_DanglingDependency_MapsActionableError(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.createCampaignStatus = http.StatusUnprocessableEntity
 	fb.createCampaignErr = `{"error":{"code":"campaign_dangling_dependency","message":"child #27 depends on #99 which is not a fellow child"}}`
@@ -915,6 +945,7 @@ func TestStartCampaign_DanglingDependency_MapsActionableError(t *testing.T) {
 // not_child branch: details carrying only dangling_not_child render the
 // unchanged "not a fellow child" wording, not the excluded-incomplete remedy.
 func TestStartCampaign_DanglingNotChildDetails_KeepsNotChildWording(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.createCampaignStatus = http.StatusUnprocessableEntity
 	fb.createCampaignErr = `{"error":{"code":"campaign_dangling_dependency","message":"dangling edge","details":{"epic_ref":"#25","dangling_not_child":["issue:27->issue:999"]}}}`
@@ -939,6 +970,7 @@ func TestStartCampaign_DanglingNotChildDetails_KeepsNotChildWording(t *testing.T
 // dangling_excluded_incomplete render the include-in-items / omit-items remedy
 // naming the real cause, NOT the generic fix-the-edges wording.
 func TestStartCampaign_DanglingExcludedIncompleteDetails_NamesIncludeOmitRemedy(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.createCampaignStatus = http.StatusUnprocessableEntity
 	fb.createCampaignErr = `{"error":{"code":"campaign_dangling_dependency","message":"dangling edge","details":{"epic_ref":"#25","dangling_excluded_incomplete":["issue:101->issue:100"]}}}`
@@ -962,6 +994,7 @@ func TestStartCampaign_DanglingExcludedIncompleteDetails_NamesIncludeOmitRemedy(
 // both-present branch: details carrying BOTH category keys render both the
 // not_child and the excluded-incomplete remedies.
 func TestStartCampaign_DanglingBothDetails_RendersBothCauses(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.createCampaignStatus = http.StatusUnprocessableEntity
 	fb.createCampaignErr = `{"error":{"code":"campaign_dangling_dependency","message":"dangling edges","details":{"epic_ref":"#25","dangling_not_child":["issue:27->issue:999"],"dangling_excluded_incomplete":["issue:101->issue:100"]}}}`
@@ -990,6 +1023,7 @@ func TestStartCampaign_DanglingBothDetails_RendersBothCauses(t *testing.T) {
 // is produced by the server (not a literal), so the MCP consumer's key lookups
 // must agree with what the server actually emits for the remedy to render.
 func TestStartCampaign_DanglingDetails_SourceToConsumer(t *testing.T) {
+	t.Parallel()
 	// A real categorized error: one out-of-epic edge (NotChild) and one
 	// included→excluded-incomplete edge, exactly as campaign.Assemble returns.
 	de := &campaign.DanglingDependencyError{
@@ -1034,6 +1068,7 @@ func TestStartCampaign_DanglingDetails_SourceToConsumer(t *testing.T) {
 // retry remedy both render — and that neither wrongly offers the include/omit
 // (excluded) remedy.
 func TestStartCampaign_DanglingClosedIncompleteUnreadable_SourceToConsumer(t *testing.T) {
+	t.Parallel()
 	de := &campaign.DanglingDependencyError{
 		ClosedIncomplete: []workmgmt.DependsEdge{{From: 1642, To: 1641, Reason: workmgmt.DropTargetClosedIncomplete}},
 		StateUnreadable:  []workmgmt.DependsEdge{{From: 2032, To: 1700, Reason: workmgmt.DropTargetStateUnreadable}},
@@ -1073,6 +1108,7 @@ func TestStartCampaign_DanglingClosedIncompleteUnreadable_SourceToConsumer(t *te
 // target must NOT offer raising grooming_order_limit — no limit value can include
 // a not_planned close.
 func TestStartCampaignGroomingClosedTargetOmitsLimitRemedy(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.createCampaignStatus = http.StatusUnprocessableEntity
 	// A closed-ONLY grooming details map (no dangling_not_child).
@@ -1096,6 +1132,7 @@ func TestStartCampaignGroomingClosedTargetOmitsLimitRemedy(t *testing.T) {
 // batch target (dangling_not_child) and a closed-incomplete target renders BOTH
 // the WIDEN clause (offering grooming_order_limit) AND the closed clause.
 func TestStartCampaignGroomingMixedCausesRenderBoth(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.createCampaignStatus = http.StatusUnprocessableEntity
 	fb.createCampaignErr = `{"error":{"code":"campaign_dangling_dependency","message":"batch edges","details":{"dangling_source":"grooming_order","grooming_run_id":"abc","grooming_order_limit":3,"dangling_not_child":["issue:5->issue:9"],"dangling_closed_incomplete":["issue:1642->issue:1641"]}}}`
@@ -1115,6 +1152,7 @@ func TestStartCampaignGroomingMixedCausesRenderBoth(t *testing.T) {
 }
 
 func TestStartCampaign_RepoUnconfigured_MapsActionableError(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.createCampaignStatus = http.StatusServiceUnavailable
 	fb.createCampaignErr = `{"error":{"code":"campaign_repo_unconfigured","message":"campaigns endpoint requires a configured campaign repository"}}`
@@ -1130,6 +1168,7 @@ func TestStartCampaign_RepoUnconfigured_MapsActionableError(t *testing.T) {
 // 403 (no write:campaigns) surfaces as a tool error rather than a silent
 // success — the auth path the plan notes is covered by an error-mapping test.
 func TestStartCampaign_ForbiddenScope_SurfacesError(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.createCampaignStatus = http.StatusForbidden
 	fb.createCampaignErr = `{"error":{"code":"insufficient_scope","message":"token lacks write:campaigns"}}`
@@ -1147,6 +1186,7 @@ func TestStartCampaign_ForbiddenScope_SurfacesError(t *testing.T) {
 // wire → decode chain on a VALID report: the source fields reach the POST body
 // and the wave-ordered DAG decodes back out onto the tool result.
 func TestPreviewCampaign_ValidReport_Passthrough(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	waveCount := 2
 	waveZero, waveOne := 0, 1
@@ -1189,6 +1229,7 @@ func TestPreviewCampaign_ValidReport_Passthrough(t *testing.T) {
 // error. The dangling edges, their reasons/remedies, the closure candidates AND
 // the partial item graph must all reach the tool result.
 func TestPreviewCampaign_InvalidReport_Passthrough(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.previewCampaignResp = CampaignPreview{
 		Valid: false, Repo: "kuhlman-labs/fishhawk", ItemCount: 1,
@@ -1239,6 +1280,7 @@ func TestPreviewCampaign_InvalidReport_Passthrough(t *testing.T) {
 // stays a refusal, and the operator message names the offending ref the backend
 // reported.
 func TestPreviewCampaign_RefusalMapping_ItemRefInvalid(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.previewCampaignStatus = http.StatusUnprocessableEntity
 	fb.previewCampaignErr = `{"error":{"code":"campaign_item_ref_invalid","message":"invalid item ref \"not-a-ref\""}}`
@@ -1266,6 +1308,7 @@ func TestPreviewCampaign_RefusalMapping_ItemRefInvalid(t *testing.T) {
 // (previewCampaignCalls == 0) against a REACHABLE in-test server, so a local
 // refusal is distinguishable from a backend rejection or a connection error.
 func TestPreviewCampaign_SourceGuards_RefuseBeforeDialing(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		in   PreviewCampaignInput
@@ -1302,6 +1345,7 @@ func TestPreviewCampaign_SourceGuards_RefuseBeforeDialing(t *testing.T) {
 // block is actually threaded into the client call rather than dropped: a test
 // that marshalled campaignPreviewRequest itself could not detect that.
 func TestPreviewCampaign_ThreadsGroomingSourceThroughRealClient(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 	const runID = "11111111-1111-1111-1111-111111111111"
@@ -1438,6 +1482,7 @@ func previewThroughRealServer(t *testing.T, in PreviewCampaignInput) PreviewCamp
 // end-to-end: the path id round-trips, and the rollup + next_action + the
 // embedded next_actions classification all decode back.
 func TestGetCampaignStatus_HappyPath_ReturnsRollupAndNextActions(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	id := uuid.New()
 	fb.campaignStatusByID[id] = CampaignStatus{
@@ -1479,6 +1524,7 @@ func TestGetCampaignStatus_HappyPath_ReturnsRollupAndNextActions(t *testing.T) {
 // (E25.12 / #1451) so the rollup can display the contract governing every
 // issue-run wholesale.
 func TestGetCampaignStatus_OperatorAgentOverride_Returned(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	id := uuid.New()
 	fb.campaignStatusByID[id] = CampaignStatus{
@@ -1502,6 +1548,7 @@ func TestGetCampaignStatus_OperatorAgentOverride_Returned(t *testing.T) {
 }
 
 func TestGetCampaignStatus_InvalidUUID_FailsLocally(t *testing.T) {
+	t.Parallel()
 	_, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 
@@ -1512,6 +1559,7 @@ func TestGetCampaignStatus_InvalidUUID_FailsLocally(t *testing.T) {
 }
 
 func TestGetCampaignStatus_NotFound_MapsActionableError(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.campaignStatusStatus = http.StatusNotFound
 	fb.campaignStatusErr = `{"error":{"code":"campaign_not_found","message":"no campaign with that id"}}`
@@ -1580,6 +1628,7 @@ func TestGetCampaignStatus_AcceptanceSlot_EndToEnd(t *testing.T) {
 // returns AcceptanceSlot == nil and leaves the pre-existing rollup / next_actions
 // assertions intact.
 func TestGetCampaignStatus_NoAcceptanceParticipant_OmitsSlot(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	id := uuid.New()
 	fb.campaignStatusByID[id] = CampaignStatus{
@@ -1613,6 +1662,7 @@ func TestGetCampaignStatus_NoAcceptanceParticipant_OmitsSlot(t *testing.T) {
 // TestResumeCampaign_HappyPath_PostsToResumePath drives the chain: the path id
 // round-trips and the updated (resumed) campaign decodes back.
 func TestResumeCampaign_HappyPath_PostsToResumePath(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	id := uuid.New()
 	fb.resumeCampaignResp = Campaign{ID: id.String(), Repo: "x/y", EpicRef: "#25", State: "running", PausePolicy: "pause_campaign"}
@@ -1631,6 +1681,7 @@ func TestResumeCampaign_HappyPath_PostsToResumePath(t *testing.T) {
 }
 
 func TestResumeCampaign_InvalidUUID_FailsLocally(t *testing.T) {
+	t.Parallel()
 	_, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 
@@ -1641,6 +1692,7 @@ func TestResumeCampaign_InvalidUUID_FailsLocally(t *testing.T) {
 }
 
 func TestResumeCampaign_NotPaused_MapsActionableError(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.resumeCampaignStatus = http.StatusConflict
 	fb.resumeCampaignErr = `{"error":{"code":"campaign_not_paused","message":"campaign has no paused state to resume"}}`
@@ -1658,6 +1710,7 @@ func TestResumeCampaign_NotPaused_MapsActionableError(t *testing.T) {
 }
 
 func TestResumeCampaign_NotFound_MapsActionableError(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.resumeCampaignStatus = http.StatusNotFound
 	fb.resumeCampaignErr = `{"error":{"code":"campaign_not_found","message":"no campaign with that id"}}`
@@ -1674,6 +1727,7 @@ func TestResumeCampaign_NotFound_MapsActionableError(t *testing.T) {
 // TestCancelCampaignTool_RoundTrip drives the tool→client→wire→decode chain: the
 // path id round-trips to the backend and the cancelled campaign decodes back.
 func TestCancelCampaignTool_RoundTrip(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	id := uuid.New()
 	fb.cancelCampaignResp = Campaign{ID: id.String(), Repo: "x/y", EpicRef: "#25", State: "cancelled", PausePolicy: "pause_campaign"}
@@ -1692,6 +1746,7 @@ func TestCancelCampaignTool_RoundTrip(t *testing.T) {
 }
 
 func TestCancelCampaign_InvalidUUID_FailsLocally(t *testing.T) {
+	t.Parallel()
 	_, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 
@@ -1702,6 +1757,7 @@ func TestCancelCampaign_InvalidUUID_FailsLocally(t *testing.T) {
 }
 
 func TestCancelCampaign_NotCancellable_MapsActionableError(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.cancelCampaignStatus = http.StatusConflict
 	fb.cancelCampaignErr = `{"error":{"code":"campaign_not_cancellable","message":"campaign is already in a terminal state and cannot be cancelled"}}`
@@ -1719,6 +1775,7 @@ func TestCancelCampaign_NotCancellable_MapsActionableError(t *testing.T) {
 }
 
 func TestCancelCampaign_NotFound_MapsActionableError(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.cancelCampaignStatus = http.StatusNotFound
 	fb.cancelCampaignErr = `{"error":{"code":"campaign_not_found","message":"no campaign with that id"}}`
@@ -1738,6 +1795,7 @@ func TestCancelCampaign_NotFound_MapsActionableError(t *testing.T) {
 // {run,item} response — including the run's echoed working_dir binding (E48.69 /
 // #2498) — decodes back out (E2 of the plan's cross-boundary strategy).
 func TestStartCampaignItemRun_HappyPath_PostsBodyDecodesRunItem(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	id := uuid.New()
 	runID := uuid.NewString()
@@ -1788,6 +1846,7 @@ func TestStartCampaignItemRun_HappyPath_PostsBodyDecodesRunItem(t *testing.T) {
 // omitted here (the github_actions path), so the local-requires-working_dir
 // guard does not fire.
 func TestStartCampaignItemRun_OmittedOptionalFields_LeavesBodyEmpty(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 
@@ -1820,6 +1879,7 @@ func TestStartCampaignItemRun_OmittedOptionalFields_LeavesBodyEmpty(t *testing.T
 // Counterfactual: restoring the removed local+omitted guard refuses locally and
 // dials nothing → RED on the reached-the-backend assertion.
 func TestStartCampaignItemRun_LocalOmittedWorkingDirReachesBackend(t *testing.T) {
+	t.Parallel()
 	t.Run("local_no_working_dir_reaches_backend", func(t *testing.T) {
 		fb, srv := newFakeBackend(t)
 		r := newResolver(srv, nil)
@@ -1867,6 +1927,7 @@ func TestStartCampaignItemRun_LocalOmittedWorkingDirReachesBackend(t *testing.T)
 // runner_kind local AND github_actions, naming working_dir and absolute, and the
 // backend is never dialed. Deleting the IsAbs guard lets both through → RED.
 func TestStartCampaignItemRun_RelativeWorkingDirRefusedAnyRunnerKind(t *testing.T) {
+	t.Parallel()
 	for _, rk := range []string{"local", "github_actions"} {
 		t.Run(rk, func(t *testing.T) {
 			fb, srv := newFakeBackend(t)
@@ -1893,6 +1954,7 @@ func TestStartCampaignItemRun_RelativeWorkingDirRefusedAnyRunnerKind(t *testing.
 // absolute (but un-cleaned) working_dir is filepath.Clean'd and passed through to
 // the POST body (E48.69 / #2498) rather than refused.
 func TestStartCampaignItemRun_AbsoluteWorkingDirPassedThroughCleaned(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 
@@ -1919,6 +1981,7 @@ func TestStartCampaignItemRun_AbsoluteWorkingDirPassedThroughCleaned(t *testing.
 // fall-through to the client's cwd, so this test goes red against today's code
 // and against any implementation that copies start_run's HTTP-only guard.
 func TestStartCampaignItemRun_RefusalIsTransportIndependent(t *testing.T) {
+	t.Parallel()
 	type refusalCase struct {
 		name string
 		in   StartCampaignItemRunInput
@@ -1970,6 +2033,7 @@ func TestStartCampaignItemRun_RefusalIsTransportIndependent(t *testing.T) {
 // resolveWorkingDirForRun over HTTP falls through to resolveWorkingDir("") which
 // refuses, so the inherit assertion goes RED (an error instead of the bound dir).
 func TestStartCampaignItemRun_BindsWorkingDirInheritedByResolver(t *testing.T) {
+	t.Parallel()
 	_, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 	r.httpTransport = true // the inheriting verbs run over HTTP; stdio would fall back to cwd
@@ -2008,6 +2072,7 @@ func TestStartCampaignItemRun_BindsWorkingDirInheritedByResolver(t *testing.T) {
 // TestStartCampaignItemRun_BadCampaignID_FailsLocally proves the UUID guard
 // rejects before any HTTP call.
 func TestStartCampaignItemRun_BadCampaignID_FailsLocally(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 
@@ -2025,6 +2090,7 @@ func TestStartCampaignItemRun_BadCampaignID_FailsLocally(t *testing.T) {
 // TestStartCampaignItemRun_MissingIssueRef_FailsLocally proves the empty
 // issue_ref guard rejects before any HTTP call.
 func TestStartCampaignItemRun_MissingIssueRef_FailsLocally(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 
@@ -2042,6 +2108,7 @@ func TestStartCampaignItemRun_MissingIssueRef_FailsLocally(t *testing.T) {
 // TestStartCampaignItemRun_MissingWorkflowID_FailsLocally proves the empty
 // workflow_id guard rejects before any HTTP call.
 func TestStartCampaignItemRun_MissingWorkflowID_FailsLocally(t *testing.T) {
+	t.Parallel()
 	_, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 
@@ -2069,6 +2136,7 @@ func TestStartCampaignItemRun_MissingWorkflowID_FailsLocally(t *testing.T) {
 // passed under the deletion until the fixture was made terse). Every assertion
 // below is therefore on wording the TOOL adds.
 func TestStartCampaignItemRun_WorkingDirRequired_MapsRemedy(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.startCampaignItemRunStatus = http.StatusBadRequest
 	fb.startCampaignItemRunErr = `{"error":{"code":"working_dir_required","message":"no checkout bound"}}`
@@ -2097,6 +2165,7 @@ func TestStartCampaignItemRun_WorkingDirRequired_MapsRemedy(t *testing.T) {
 // TestStartCampaignItemRun_ItemNotEligible_MapsActionableError maps the DAG-gate
 // refusal onto an operator-actionable error naming the surface to poll.
 func TestStartCampaignItemRun_ItemNotEligible_MapsActionableError(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.startCampaignItemRunStatus = http.StatusConflict
 	fb.startCampaignItemRunErr = `{"error":{"code":"item_not_eligible","message":"blocked on dependency issue:99; it must succeed before this item can start"}}`
@@ -2123,6 +2192,7 @@ func TestStartCampaignItemRun_ItemNotEligible_MapsActionableError(t *testing.T) 
 // the human-led detail shape), so the decode/wrap path runs against the true
 // wire shape rather than a hand-built apiError.
 func TestStartCampaignItemRun_ItemHumanLed_MapsActionableError(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.startCampaignItemRunStatus = http.StatusConflict
 	fb.startCampaignItemRunErr = `{"error":{"code":"item_human_led","message":"item is deps-satisfied but autonomy:low (human-led); a human must lead it — do not start an agent run (next_action: attend_human_led)"}}`
@@ -2147,6 +2217,7 @@ func TestStartCampaignItemRun_ItemHumanLed_MapsActionableError(t *testing.T) {
 // TestStartCampaignItemRun_CampaignNotStartable_MapsActionableError maps the
 // paused/terminal-campaign refusal.
 func TestStartCampaignItemRun_CampaignNotStartable_MapsActionableError(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.startCampaignItemRunStatus = http.StatusConflict
 	fb.startCampaignItemRunErr = `{"error":{"code":"campaign_not_startable","message":"campaign is not in a state that can start an item run"}}`
@@ -2166,6 +2237,7 @@ func TestStartCampaignItemRun_CampaignNotStartable_MapsActionableError(t *testin
 // TestStartCampaignItemRun_ItemNotFound_MapsActionableError maps the
 // unknown-issue_ref refusal.
 func TestStartCampaignItemRun_ItemNotFound_MapsActionableError(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.startCampaignItemRunStatus = http.StatusNotFound
 	fb.startCampaignItemRunErr = `{"error":{"code":"campaign_item_not_found","message":"no campaign item with that issue_ref"}}`
@@ -2350,6 +2422,7 @@ func TestStartCampaign_NoEpic_E2E_ThroughRealServer(t *testing.T) {
 // and the elisions block must survive the SDK's in-handler output-schema
 // validation.
 func TestStartCampaignItemRun_OversizedRow_BoundedThroughHandler(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	campaignID := uuid.New()
 	runID := uuid.NewString()
@@ -2555,6 +2628,7 @@ func TestGetCampaignStatus_Closed_E2E_ThroughRealServer(t *testing.T) {
 // Counterfactual: give StartCampaignItemRunOutput.RunnerKindResolution
 // omitempty → the floor drops it → RED.
 func TestStartCampaignItemRun_FloorTier_CarriesRunnerKindResolution(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	fb, srv := newFakeBackend(t)
 	campaignID := uuid.New()
@@ -2630,6 +2704,7 @@ func TestStartCampaignItemRun_FloorTier_CarriesRunnerKindResolution(t *testing.T
 // the caller's campaign_id. Per-layer units would each pass while that seam
 // broke.
 func TestStartCampaignItemRun_FloorTier_BoundedThroughHandler(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	fb, srv := newFakeBackend(t)
 	campaignID := uuid.New()
@@ -2717,6 +2792,7 @@ func TestStartCampaignItemRun_FloorTier_BoundedThroughHandler(t *testing.T) {
 // a grooming_run_id (plus its cap and supersession acknowledgement) reaches the
 // backend as the typed grooming_source block, and epic_ref/items stay empty.
 func TestStartCampaign_GroomingRunID_Forwarded(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 
@@ -2746,6 +2822,7 @@ func TestStartCampaign_GroomingRunID_Forwarded(t *testing.T) {
 // guarantee: an epic campaign sends NO grooming_source key at all, so a
 // pre-#2238 backend sees a byte-identical body.
 func TestStartCampaign_GroomingSourceOmittedWhenUnused(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 	if _, _, err := r.startCampaign(context.Background(), nil, StartCampaignInput{
@@ -2762,6 +2839,7 @@ func TestStartCampaign_GroomingSourceOmittedWhenUnused(t *testing.T) {
 // refusal — one case per conflicting source, each asserting the backend was
 // never dialed (the point of refusing locally).
 func TestStartCampaign_GroomingSourceConflicts(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name    string
 		in      StartCampaignInput
@@ -2792,6 +2870,7 @@ func TestStartCampaign_GroomingSourceConflicts(t *testing.T) {
 // body, so the mapping is exercised end to end rather than asserted by
 // inspection.
 func TestStartCampaign_GroomingRefusalRemedies(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name    string
 		body    string
@@ -2870,6 +2949,7 @@ func TestStartCampaign_GroomingRefusalRemedies(t *testing.T) {
 // the pre-#2238 epic wording. Without this, adding the grooming branch could
 // silently retarget every epic campaign's remedy.
 func TestStartCampaign_GroomingDanglingDoesNotStealEpicRemedy(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.createCampaignStatus = 422
 	fb.createCampaignErr = `{"error":{"code":"campaign_dangling_dependency","message":"bad edge","details":{"dangling_not_child":["issue:5->issue:9"]}}}`
@@ -2888,6 +2968,7 @@ func TestStartCampaign_GroomingDanglingDoesNotStealEpicRemedy(t *testing.T) {
 // `unparsable:` ref renders the token INSIDE the unreadable remedy clause (which
 // previously named no edges) AND the cross-repo explanation.
 func TestStartCampaign_UnreadableUnparsableToken_NamesTokenAndExplanation(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.createCampaignStatus = http.StatusUnprocessableEntity
 	fb.createCampaignErr = `{"error":{"code":"campaign_dangling_dependency","message":"unreadable edge","details":{"epic_ref":"#25","dangling_state_unreadable":["issue:2032->unparsable:0123456789abcdef:\"other/repo#12\""]}}}`
@@ -2913,6 +2994,7 @@ func TestStartCampaign_UnreadableUnparsableToken_NamesTokenAndExplanation(t *tes
 // unparsable: prefix) must NOT append the cross-repo explanation — that would be
 // misleading noise on the common transient-error case.
 func TestStartCampaign_UnreadableNumericToken_OmitsCrossRepoExplanation(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.createCampaignStatus = http.StatusUnprocessableEntity
 	fb.createCampaignErr = `{"error":{"code":"campaign_dangling_dependency","message":"unreadable edge","details":{"epic_ref":"#25","dangling_state_unreadable":["issue:2032->issue:1700"]}}}`
@@ -2939,6 +3021,7 @@ func TestStartCampaign_UnreadableNumericToken_OmitsCrossRepoExplanation(t *testi
 // entry — and asserts the token AND the conditional cross-repo sentence appear in
 // the grooming remedy too.
 func TestStartCampaign_GroomingUnreadableUnparsableToken_NamesTokenAndExplanation(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.createCampaignStatus = http.StatusUnprocessableEntity
 	fb.createCampaignErr = `{"error":{"code":"campaign_dangling_dependency","message":"unreadable edge","details":{"dangling_source":"grooming_order","grooming_run_id":"abc","grooming_order_limit":3,"dangling_state_unreadable":["issue:2032->unparsable:0123456789abcdef:\"other/repo#12\""]}}}`
@@ -3083,6 +3166,7 @@ func (f *unparsableE2EGHAPI) ProjectsTokenConfigured() bool { return false }
 // reduced cross-repo number 12 — the anchored regex kept the cross-repo ref from
 // ever reaching a local lookup.
 func TestStartCampaign_UnparseableDependsOnToken_ReachesOperatorMessageEndToEnd(t *testing.T) {
+	t.Parallel()
 	stub := &unparsableE2EGHAPI{issues: map[int]*githubclient.Issue{
 		// The in-set item whose body carries the mixed marker.
 		2032: {Number: 2032, Title: "in-set", Body: "Depends on: #1639, other/repo#12, 42", State: "open"},
@@ -3173,6 +3257,7 @@ func TestStartCampaign_UnparseableDependsOnToken_ReachesOperatorMessageEndToEnd(
 // races on the very first run — where the end-to-end test above only races
 // intermittently at fetchIssuesBounded's 8-way fan-out.
 func TestUnparsableE2EGHAPI_GetIssueIsConcurrencySafe(t *testing.T) {
+	t.Parallel()
 	numbers := []int{2032, 1639, 42}
 	stub := &unparsableE2EGHAPI{
 		issues: map[int]*githubclient.Issue{
@@ -3391,6 +3476,7 @@ func TestStartCampaignIssueSetTimeoutClampedBudgetOnTheWire(t *testing.T) {
 // wrong-typed value must degrade to the generic remedy rather than render a
 // bogus zero. Each branch gets its own assertion.
 func TestIssueSetTimeoutRemedyDegrades(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		details map[string]any
@@ -3453,6 +3539,7 @@ func TestIssueSetTimeoutRemedyDegrades(t *testing.T) {
 // path), a hand-built int (the unit-test path), and every other type / an
 // absent key reporting ABSENT so callers degrade instead of rendering a zero.
 func TestDetailInt(t *testing.T) {
+	t.Parallel()
 	details := map[string]any{
 		"f": float64(7), "i": 9, "s": "7", "b": true, "n": nil, "neg": float64(-3),
 	}
@@ -3562,6 +3649,7 @@ func TestStartCampaign_ProviderReachesRequestBody(t *testing.T) {
 // 400 validation_failed tool-error arm: the message names the offending value
 // and the registered set from the backend details.
 func TestStartCampaign_ProviderUnregistered_MapsActionableError(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.createCampaignStatus = http.StatusBadRequest
 	fb.createCampaignErr = `{"error":{"code":"validation_failed","message":"provider must name a work-item provider this deployment has registered","details":{"field":"provider","got":"nope","registered":["github_projects","gitlab"]}}}`
@@ -3585,6 +3673,7 @@ func TestStartCampaign_ProviderUnregistered_MapsActionableError(t *testing.T) {
 // half of the validation_failed arm's guard: a validation_failed on a DIFFERENT
 // field falls out of the switch to the generic wrapper, byte-unchanged.
 func TestStartCampaign_OtherValidationFailed_KeepsGenericWrapper(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.createCampaignStatus = http.StatusBadRequest
 	fb.createCampaignErr = `{"error":{"code":"validation_failed","message":"working_dir must be an absolute path","details":{"field":"working_dir","got":"rel"}}}`
@@ -3617,6 +3706,7 @@ func TestStartCampaign_OtherValidationFailed_KeepsGenericWrapper(t *testing.T) {
 // absence of the `create campaign:` wrapper prefix, and the arm's own
 // connective phrasing.
 func TestStartCampaign_ProviderUnimplemented_SurfacesRemedy(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		body     string
@@ -3678,6 +3768,7 @@ func TestStartCampaign_ProviderUnimplemented_SurfacesRemedy(t *testing.T) {
 // dropped at the tool boundary. A preview resolved against a different provider
 // than the start it precedes is not a preview of that start.
 func TestPreviewCampaign_ThreadsProviderThroughRealClient(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 
@@ -3696,6 +3787,7 @@ func TestPreviewCampaign_ThreadsProviderThroughRealClient(t *testing.T) {
 // validation_failed arm: the refusal must name the offending id AND the
 // deployment's accepted set, rather than falling out to the generic wrapper.
 func TestPreviewCampaign_UnregisteredProvider_NamesRegisteredSet(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.previewCampaignStatus = http.StatusBadRequest
 	fb.previewCampaignErr = `{"error":{"code":"validation_failed","message":"provider must name a work-item provider this deployment has registered","details":{"field":"provider","got":"nope","registered":["github_projects","gitlab"]}}}`
@@ -3720,6 +3812,7 @@ func TestPreviewCampaign_UnregisteredProvider_NamesRegisteredSet(t *testing.T) {
 // own struct) decodes through the REAL client into StartCampaignOutput with
 // the typed findings intact; a response omitting it decodes to nil.
 func TestStartCampaign_AdmissionScreen_SurvivesDecode(t *testing.T) {
+	t.Parallel()
 	serve := func(body string) *httptest.Server {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost || r.URL.Path != "/v0/campaigns" {
@@ -3774,6 +3867,7 @@ func TestStartCampaign_AdmissionScreen_SurvivesDecode(t *testing.T) {
 // as REFUSED — never presented as an example. A jsonschema tag is not
 // compiler-enforced, so this is what makes the description non-droppable.
 func TestPreviewCampaignToolDescription_NamesAcceptedEpicRefForms(t *testing.T) {
+	t.Parallel()
 	desc := toolInputPropertyDescription(t, "fishhawk_preview_campaign", "epic_ref")
 	for _, want := range []string{"(25)", "#25", "issue:25", "campaign_epic_ref_invalid", "campaign_epic_ref_group_unsupported"} {
 		if !strings.Contains(desc, want) {
@@ -3816,6 +3910,7 @@ func overlapCampaign(fb *fakeBackend, items []CampaignItem) uuid.UUID {
 // dropped, and terminal, pending and runless items are never read.
 // Counterfactual I: dropping the decomposed_from arm empties #1's overlaps.
 func TestGetCampaignStatus_ScopeOverlap_FiltersToOtherInFlightItems(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runA, runB, runC := uuid.New(), uuid.New(), uuid.New()
 	sliceOfB := uuid.NewString()
@@ -3884,6 +3979,7 @@ func TestGetCampaignStatus_ScopeOverlap_FiltersToOtherInFlightItems(t *testing.T
 // lists the item in read_failures and never fails the snapshot; the other
 // item's entry still lands.
 func TestGetCampaignStatus_ScopeOverlap_ReadFailureListed(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	runA, runB := uuid.New(), uuid.New()
 	fb.scopeOverlapByRun[runA] = scopeOverlap{RunID: runA.String(), SelfScopeResolved: true, Overlaps: []scopeOverlapRun{}}
@@ -3921,6 +4017,7 @@ func TestGetCampaignStatus_ScopeOverlap_ReadFailureListed(t *testing.T) {
 // TestGetCampaignStatus_ScopeOverlap_AbsentWhenNothingInFlight: no running or
 // paused item with a run -> no block and no read.
 func TestGetCampaignStatus_ScopeOverlap_AbsentWhenNothingInFlight(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	id := overlapCampaign(fb, []CampaignItem{
 		{ID: uuid.NewString(), IssueRef: "#1", State: "succeeded", RunID: uuid.NewString()},
@@ -3944,6 +4041,7 @@ func TestGetCampaignStatus_ScopeOverlap_AbsentWhenNothingInFlight(t *testing.T) 
 // set; an item beyond the cap still counts as "another in-flight item" for the
 // filter, since its run id needs no read.
 func TestGetCampaignStatus_ScopeOverlap_TruncatedPastCap(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	n := campaignScopeOverlapMaxItemReads + 2
 	items := make([]CampaignItem, 0, n)
@@ -3997,6 +4095,7 @@ func appendBackend(t *testing.T, status int, body string) (*httptest.Server, *ma
 }
 
 func TestAppendCampaignItemsTool_RoundTrip(t *testing.T) {
+	t.Parallel()
 	id := uuid.New()
 	srv, got, path := appendBackend(t, http.StatusCreated, `{"campaign":{"id":"`+id.String()+`","state":"running"},"appended":[{"id":"`+uuid.NewString()+`","issue_ref":"issue:20","depends_on":["issue:999"],"state":"pending","external_depends_on":["issue:999"]}],"satisfied_dependencies":[{"from":20,"to":500,"state":"closed","state_reason":"completed"}]}`)
 	r := newResolver(srv, nil)
@@ -4019,6 +4118,7 @@ func TestAppendCampaignItemsTool_RoundTrip(t *testing.T) {
 }
 
 func TestAppendCampaignItemsTool_LocalValidation(t *testing.T) {
+	t.Parallel()
 	srv, _, path := appendBackend(t, http.StatusCreated, `{}`)
 	r := newResolver(srv, nil)
 	if _, _, err := r.appendCampaignItems(context.Background(), nil, appendCampaignItemsInput{CampaignID: "nope", Items: []string{"1"}}); err == nil || !strings.Contains(err.Error(), "not a valid UUID") {
@@ -4035,6 +4135,7 @@ func TestAppendCampaignItemsTool_LocalValidation(t *testing.T) {
 // TestAppendCampaignItemsTool_RemedyPerRefusal: every refusal code maps to an
 // operator move naming the specifics from details.
 func TestAppendCampaignItemsTool_RemedyPerRefusal(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		status    int
 		code      string
@@ -4074,6 +4175,7 @@ func TestAppendCampaignItemsTool_RemedyPerRefusal(t *testing.T) {
 // TestGetCampaignStatusTool_PassesDependencyRefresh: the status tool passes the
 // backend's dependency_refresh block through.
 func TestGetCampaignStatusTool_PassesDependencyRefresh(t *testing.T) {
+	t.Parallel()
 	id := uuid.New()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -4097,6 +4199,7 @@ const hotfixOKBody = `{"campaign":{"id":"%s","state":"running"},"item":{"id":"%s
 // and the 201 decodes into the expedited item, its negative head position, the
 // hold and a next_step naming the recorded workflow and the hold's expiry.
 func TestCampaignHotfixTool_RoundTrip(t *testing.T) {
+	t.Parallel()
 	id, itemID := uuid.New(), uuid.NewString()
 	srv, got, path := appendBackend(t, http.StatusCreated, fmt.Sprintf(hotfixOKBody, id, itemID, itemID))
 	r := newResolver(srv, nil)
@@ -4137,6 +4240,7 @@ func TestCampaignHotfixTool_RoundTrip(t *testing.T) {
 // issue set, the body carries ONLY issue, so the backend applies its own
 // hotfix_change default and no hold; the unheld next_step names no hold.
 func TestCampaignHotfixTool_OptionalsOmittedSoBackendDefaults(t *testing.T) {
+	t.Parallel()
 	id, itemID := uuid.New(), uuid.NewString()
 	srv, got, _ := appendBackend(t, http.StatusCreated, `{"campaign":{"id":"`+id.String()+`"},"item":{"id":"`+itemID+`","issue_ref":"issue:77","depends_on":[],"state":"pending","position":-1,"expedited":true,"expedite_kind":"hotfix","workflow":"hotfix_change"}}`)
 	_, out, err := newResolver(srv, nil).campaignHotfix(context.Background(), nil, campaignHotfixInput{CampaignID: id.String(), Issue: "77"})
@@ -4166,6 +4270,7 @@ func TestCampaignHotfixTool_OptionalsOmittedSoBackendDefaults(t *testing.T) {
 // description and auto_dispatch property say why. Whitespace is normalised so
 // a re-wrap does not redden it.
 func TestCampaignHotfix_ToolTextNamesAutoDispatch(t *testing.T) {
+	t.Parallel()
 	norm := func(s string) string { return strings.Join(strings.Fields(s), " ") }
 	descs := listToolDescriptions(t)
 	const hotfixSentence = "Start the expedited item with auto_dispatch: true so the host dispatcher drives it."
@@ -4182,6 +4287,7 @@ func TestCampaignHotfix_ToolTextNamesAutoDispatch(t *testing.T) {
 }
 
 func TestCampaignHotfixTool_LocalValidation(t *testing.T) {
+	t.Parallel()
 	srv, _, path := appendBackend(t, http.StatusCreated, `{}`)
 	r := newResolver(srv, nil)
 	if _, _, err := r.campaignHotfix(context.Background(), nil, campaignHotfixInput{CampaignID: "nope", Issue: "1"}); err == nil || !strings.Contains(err.Error(), "not a valid UUID") {
@@ -4199,6 +4305,7 @@ func TestCampaignHotfixTool_LocalValidation(t *testing.T) {
 // operator move naming the specifics from details, and the free-text reason is
 // never echoed into a remedy.
 func TestCampaignHotfixTool_RemedyPerRefusal(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		status    int
 		code      string
@@ -4251,6 +4358,7 @@ func TestCampaignHotfixTool_RemedyPerRefusal(t *testing.T) {
 // tool passes the dispatch_hold block and the expedited item tags through, and
 // an ordinary item re-emits with no expedite key at all.
 func TestGetCampaignStatusTool_PassesDispatchHoldAndExpeditedTags(t *testing.T) {
+	t.Parallel()
 	id, hot := uuid.New(), uuid.NewString()
 	body := `{"campaign":{"id":"` + id.String() + `","state":"running"},"items":[` +
 		`{"id":"` + hot + `","issue_ref":"issue:77","depends_on":[],"state":"pending","expedited":true,"expedite_kind":"hotfix","workflow":"hotfix_change","expedite_reason":"prod outage"},` +
@@ -4316,6 +4424,7 @@ func (f hotfixRealServerRepo) GetCampaignAccountID(context.Context, uuid.UUID) (
 // extra request key (a 400) cannot pass. The two token-class refusals cross
 // the same boundary with their remedies.
 func TestCampaignHotfixTool_ThroughRealServer(t *testing.T) {
+	t.Parallel()
 	c := &campaign.Campaign{ID: uuid.New(), Repo: "kuhlman-labs/fishhawk", State: campaign.StateRunning, PausePolicy: campaign.PausePolicyPauseCampaign}
 	call := func(subject string) error {
 		const bearer = "fhk_hotfix_e2e"
@@ -4346,6 +4455,7 @@ func TestCampaignHotfixTool_ThroughRealServer(t *testing.T) {
 // stays present, and an absent block stays ABSENT on the tool output's wire
 // bytes — absent (not computed) is not the same claim as items [].
 func TestGetCampaignStatus_PassesThroughPendingAmendments(t *testing.T) {
+	t.Parallel()
 	base := func(id uuid.UUID) CampaignStatus {
 		return CampaignStatus{
 			Campaign:   Campaign{ID: id.String(), Repo: "acme/widgets", EpicRef: "#25", State: "running", PausePolicy: "pause_campaign"},
@@ -4406,6 +4516,7 @@ func TestGetCampaignStatus_PassesThroughPendingAmendments(t *testing.T) {
 // present auto_start_refusal block passes through fishhawk_get_campaign_status
 // verbatim, and an absent block stays ABSENT on the tool output's wire bytes.
 func TestGetCampaignStatus_PassesThroughAutoStartRefusal(t *testing.T) {
+	t.Parallel()
 	block := &campaignAutoStartRefusal{
 		Reason:           "working_dir_unbound",
 		RunnerKind:       "local",
@@ -4483,6 +4594,7 @@ func (f *autoStartStatusRepo) ListCampaignItemsForCampaign(_ context.Context, id
 // whose campaign driver runs, carries auto_start_refusal {reason
 // working_dir_unbound, remedy}; with the driver off the block is absent.
 func TestGetCampaignStatus_AutoStartRefusal_ThroughRealServer(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name       string
 		driverKind string
@@ -4578,6 +4690,7 @@ func (a *awaitingStatusAudit) ListForRunByCategory(_ context.Context, runID uuid
 // is wired, so pending amendments were not computed), decision_withheld for a
 // caller without it — and an unstarted item carries no awaiting key.
 func TestGetCampaignStatus_Awaiting_ThroughRealServer(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	c := &campaign.Campaign{
 		ID: uuid.New(), Repo: "acme/widgets", EpicRef: "issue:1",
@@ -4663,6 +4776,89 @@ func TestGetCampaignStatus_Awaiting_ThroughRealServer(t *testing.T) {
 	}
 }
 
+// TestGetCampaignStatus_AwaitingConcurrency_ThroughRealServer (ADR-154 D3,
+// #5745) drives the REAL status handler through the real MCP HTTP client: a
+// running item whose implement stage is queued at awaiting_host_dispatch
+// carries the server's concurrency block on its awaiting block, and each
+// group's recorded source and ignored_declaration decode into the
+// fishhawk_get_campaign_status output, for a caller that may read decision
+// sources; a caller without read:audit gets no block.
+func TestGetCampaignStatus_AwaitingConcurrency_ThroughRealServer(t *testing.T) {
+	now := time.Now().UTC()
+	c := &campaign.Campaign{
+		ID: uuid.New(), Repo: "acme/widgets", EpicRef: "issue:1",
+		State: campaign.StateRunning, PausePolicy: campaign.PausePolicyPauseCampaign,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	runRow := &runpkg.Run{ID: uuid.New(), Repo: "acme/widgets", State: runpkg.StateRunning,
+		AutoDispatch: true, RunnerKind: runpkg.RunnerKindLocal, CreatedAt: now, UpdatedAt: now}
+	impl := &runpkg.Stage{ID: uuid.New(), RunID: runRow.ID, Sequence: 1, Type: runpkg.StageTypeImplement,
+		State: runpkg.StageStateAwaitingHostDispatch, CreatedAt: now, UpdatedAt: now}
+	runID := runRow.ID
+	repo := &autoStartStatusRepo{c: c, items: []*campaign.Item{
+		{ID: uuid.New(), CampaignID: c.ID, IssueRef: "issue:2", State: campaign.ItemStateRunning, RunID: &runID, CreatedAt: now, UpdatedAt: now},
+	}}
+	conc := &wsmConc{rows: map[uuid.UUID]concurrency.Status{impl.ID: {
+		State: concurrency.SlotQueued, GroupKey: "local-implement:h1", Limit: 2, Position: 1,
+		Holders: []concurrency.Holder{}, EnqueuedAt: now, WaiterLive: true,
+		Groups: []concurrency.GroupState{
+			{Key: "host:h1:capacity", Scope: concurrency.ScopeHost, Limit: 3, Position: 1, Holders: []concurrency.Holder{},
+				Provenance: concurrency.LimitProvenance{Source: concurrency.LimitSourceDeclaration}},
+			{Key: "local-implement:h1", Scope: concurrency.ScopeHost, Limit: 2, Position: 1, Holders: []concurrency.Holder{},
+				Provenance: concurrency.LimitProvenance{Source: concurrency.LimitSourceFishhawkdDefault,
+					IgnoredDeclaration: concurrency.IgnoredDeclarationStale, IgnoredDeclarationLimit: 3}},
+		},
+	}}}
+	for _, tc := range []struct {
+		name     string
+		scopes   []string
+		wantConc bool
+	}{
+		{"read:audit caller sees the recorded provenance", []string{"read:campaigns", "read:runs", "read:audit"}, true},
+		{"caller without read:audit gets no block", []string{"read:campaigns", "read:runs"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const bearer = "fhk_awaiting_concurrency_e2e"
+			tokRepo := &stubMCPAPITokens{tok: &apitoken.Token{ID: uuid.New(), Subject: "github:op", Scopes: tc.scopes, PlainText: bearer}}
+			s := server.New(server.Config{CampaignRepo: repo, RunRepo: &awaitingStatusRunRepo{r: runRow, stages: []*runpkg.Stage{impl}},
+				Concurrency: conc, APITokenRepo: tokRepo})
+			httpSrv := httptest.NewServer(s.Handler())
+			t.Cleanup(httpSrv.Close)
+			r := &runResolver{api: newAPIClient(config{backendURL: httpSrv.URL, apiToken: bearer})}
+
+			_, out, err := r.getCampaignStatus(context.Background(), nil, GetCampaignStatusInput{CampaignID: c.ID.String()})
+			if err != nil {
+				t.Fatalf("getCampaignStatus through the real server: %v", err)
+			}
+			if len(out.Items) != 1 || out.Items[0].Awaiting == nil {
+				t.Fatalf("items = %+v, want one item with an awaiting block", out.Items)
+			}
+			blk := out.Items[0].Awaiting
+			if blk.StageID != impl.ID.String() || blk.StageState != "awaiting_host_dispatch" {
+				t.Fatalf("awaiting = %+v, want the awaiting_host_dispatch implement stage", blk)
+			}
+			if !tc.wantConc {
+				if blk.Concurrency != nil || !blk.DecisionWithheld {
+					t.Fatalf("awaiting = %+v (concurrency %+v), want decision_withheld and no concurrency", blk, blk.Concurrency)
+				}
+				return
+			}
+			cb := blk.Concurrency
+			if cb == nil || cb.Status != concurrencyStatusAwaitingSlot || cb.Group != "local-implement:h1" || len(cb.Groups) != 2 {
+				t.Fatalf("concurrency = %+v, want the queued block with two groups", cb)
+			}
+			capG, ig := cb.Groups[0], cb.Groups[1]
+			if capG.Group != "host:h1:capacity" || capG.Limit != 3 || capG.Source != "declaration" || capG.IgnoredDeclaration != nil {
+				t.Fatalf("capacity group = %+v, want {3, declaration}", capG)
+			}
+			if ig.Group != "local-implement:h1" || ig.Limit != 2 || ig.Source != "fishhawkd_default" || ig.IgnoredDeclaration == nil ||
+				ig.IgnoredDeclaration.Reason != "stale" || ig.IgnoredDeclaration.Limit != 3 {
+				t.Fatalf("implement group = %+v (ignored %+v), want {2, fishhawkd_default} beside a stale 3", ig, ig.IgnoredDeclaration)
+			}
+		})
+	}
+}
+
 // --- #5214: campaign-start guidance folded into the campaign surfaces ---
 
 // toolOutputSchemaPropertyDescription returns one TOP-LEVEL output-schema
@@ -4670,29 +4866,7 @@ func TestGetCampaignStatus_Awaiting_ThroughRealServer(t *testing.T) {
 // result an agent actually sees (not the Go struct tag).
 func toolOutputSchemaPropertyDescription(t *testing.T, toolName, property string) string {
 	t.Helper()
-	ctx := context.Background()
-	cfg := config{backendURL: "http://localhost:8080", apiToken: "tok"}
-	srv := buildServer(cfg)
-	resolver := &runResolver{api: newAPIClient(cfg), getenv: envFuncFromMap(nil)}
-	registerTools(srv, resolver)
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := srv.Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatalf("server connect: %v", err)
-	}
-	t.Cleanup(func() { _ = serverSession.Close() })
-	clientSession, err := client.Connect(ctx, clientTransport, nil)
-	if err != nil {
-		t.Fatalf("client connect: %v", err)
-	}
-	t.Cleanup(func() { _ = clientSession.Close() })
-
-	res, err := clientSession.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatalf("ListTools: %v", err)
-	}
+	res := &mcp.ListToolsResult{Tools: toolRegCacheTools(t)}
 	for _, tool := range res.Tools {
 		if tool.Name != toolName {
 			continue
@@ -4727,6 +4901,7 @@ func toolOutputSchemaPropertyDescription(t *testing.T, toolName, property string
 // human_led names exactly the low one. A filter that drops everything misses
 // issue:100; one that admits everything adds issue:101 and issue:102.
 func TestPreviewCampaign_HumanLed_ListsOnlyLowAutonomy(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	waveCount := 1
 	waveZero := 0
@@ -4775,6 +4950,7 @@ func TestPreviewCampaign_HumanLed_ListsOnlyLowAutonomy(t *testing.T) {
 // high (never listed); E is low with nothing behind it, so its
 // blocked_dependents marshal as [] rather than null.
 func TestPreviewHumanLed_ReportsTransitiveBlockedDependents(t *testing.T) {
+	t.Parallel()
 	items := []CampaignPreviewItem{
 		{IssueRef: "issue:1", DependsOn: []string{}, Autonomy: "low", Position: 0},
 		{IssueRef: "issue:2", DependsOn: []string{"issue:1"}, Autonomy: "medium", Position: 1},
@@ -4816,6 +4992,7 @@ func TestPreviewHumanLed_ReportsTransitiveBlockedDependents(t *testing.T) {
 // grooming_run_id, so the remedy takes the grooming_order_limit form: the
 // handler, not just the remedy function, must know the source.
 func TestPreviewCampaign_HumanLed_GroomingSourceRemedy(t *testing.T) {
+	t.Parallel()
 	fb, srv := newFakeBackend(t)
 	fb.previewCampaignResp = CampaignPreview{
 		Valid: true, Repo: "x/y", ItemCount: 3,
@@ -4838,6 +5015,7 @@ func TestPreviewCampaign_HumanLed_GroomingSourceRemedy(t *testing.T) {
 // TestPreviewHumanLed_CycleTerminates: A (low) depends on B and B on A. The
 // visited set must stop the walk; A's dependents are [B] and never A itself.
 func TestPreviewHumanLed_CycleTerminates(t *testing.T) {
+	t.Parallel()
 	items := []CampaignPreviewItem{
 		{IssueRef: "issue:1", DependsOn: []string{"issue:2"}, Autonomy: "low", Position: 0},
 		{IssueRef: "issue:2", DependsOn: []string{"issue:1"}, Position: 1},
@@ -4858,6 +5036,7 @@ func TestPreviewHumanLed_CycleTerminates(t *testing.T) {
 // position. grooming_order_limit=N keeps the top N, and 0 means no cap, so a
 // position-0 grooming item must NOT be told grooming_order_limit=0.
 func TestPreviewHumanLed_RemedyByPositionAndSource(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		position int
@@ -4891,36 +5070,11 @@ func TestPreviewHumanLed_RemedyByPositionAndSource(t *testing.T) {
 // outputSchema, read over ListTools, as a generic map.
 func previewOutputSchema(t *testing.T) map[string]any {
 	t.Helper()
-	ctx := context.Background()
-	cfg := config{backendURL: "http://localhost:8080", apiToken: "tok"}
-	srv := buildServer(cfg)
-	registerTools(srv, &runResolver{api: newAPIClient(cfg), getenv: envFuncFromMap(nil)})
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := srv.Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatalf("server connect: %v", err)
+	tool := toolRegCacheTool(t, "fishhawk_preview_campaign")
+	if tool.OutputSchema == nil {
+		t.Fatal("fishhawk_preview_campaign advertises no output schema")
 	}
-	t.Cleanup(func() { _ = serverSession.Close() })
-	clientSession, err := client.Connect(ctx, clientTransport, nil)
-	if err != nil {
-		t.Fatalf("client connect: %v", err)
-	}
-	t.Cleanup(func() { _ = clientSession.Close() })
-	res, err := clientSession.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatalf("ListTools: %v", err)
-	}
-	for _, tool := range res.Tools {
-		if tool.Name == "fishhawk_preview_campaign" {
-			if tool.OutputSchema == nil {
-				t.Fatal("fishhawk_preview_campaign advertises no output schema")
-			}
-			return outputMap(t, tool.OutputSchema)
-		}
-	}
-	t.Fatal("fishhawk_preview_campaign is not registered")
-	return nil
+	return outputMap(t, tool.OutputSchema)
 }
 
 // schemaProps returns a schema object's properties map.
@@ -4953,6 +5107,7 @@ func humanLedKeys(m map[string]any) []string {
 // surface (#5221 V1): the top level advertises exactly human_led, its items
 // carry the four entry fields, and the backend preview mirror carries none.
 func TestPreviewCampaign_OutputSchema_ExactlyOneHumanLedBlock(t *testing.T) {
+	t.Parallel()
 	top := schemaProps(t, previewOutputSchema(t), "outputSchema")
 	if got := humanLedKeys(top); strings.Join(got, ",") != "human_led" {
 		t.Fatalf("top-level human_led-named properties = %v, want exactly [human_led]", got)
@@ -4975,6 +5130,7 @@ func TestPreviewCampaign_OutputSchema_ExactlyOneHumanLedBlock(t *testing.T) {
 // TestPreviewCampaign_Description_NamesScreens pins the wire-visible guidance
 // on the two advisory screen blocks and the path_overlap remedy.
 func TestPreviewCampaign_Description_NamesScreens(t *testing.T) {
+	t.Parallel()
 	desc := listToolDescriptions(t)["fishhawk_preview_campaign"]
 	for _, want := range []string{"admission_screen", "path_overlap", "docs_only", "blocked-by", "writes no audit row"} {
 		if !strings.Contains(desc, want) {
@@ -4998,6 +5154,7 @@ func TestPreviewCampaign_Description_NamesScreens(t *testing.T) {
 // the tool output back as a generic map, so a client mirror tag that drifts
 // from the server's drops the field and fails here.
 func TestPreviewCampaign_ScreensPassthrough(t *testing.T) {
+	t.Parallel()
 	srv := campaignJSONBackend(t, "/v0/campaigns/preview", http.StatusOK, `{
 		"valid":true,"repo":"kuhlman-labs/fishhawk","item_count":2,"wave_count":1,
 		"waves":[["issue:1","issue:2"]],
@@ -5185,6 +5342,7 @@ func TestPreviewCampaign_E2E_ScreensThroughRegisteredTool(t *testing.T) {
 // wire-visible fishhawk_start_campaign description to the preview-first and
 // prose-sequencing rules (#5214 rules 3 and 16).
 func TestStartCampaign_Description_PointsAtPreviewAndNoEdgeProse(t *testing.T) {
+	t.Parallel()
 	desc := listToolDescriptions(t)["fishhawk_start_campaign"]
 	for _, want := range []string{
 		"Preview first",
@@ -5205,6 +5363,7 @@ func TestStartCampaign_Description_PointsAtPreviewAndNoEdgeProse(t *testing.T) {
 // TestPreviewCampaign_Description_NamesHumanLed pins both the tool description
 // and the human_led output-schema description an agent reads.
 func TestPreviewCampaign_Description_NamesHumanLed(t *testing.T) {
+	t.Parallel()
 	desc := listToolDescriptions(t)["fishhawk_preview_campaign"]
 	for _, want := range []string{"human_led", "never agent-starts", "item_human_led", "blocked_dependents", "zero-based", "0 means no cap"} {
 		if !strings.Contains(desc, want) {
@@ -5223,6 +5382,7 @@ func TestPreviewCampaign_Description_NamesHumanLed(t *testing.T) {
 // overlapping-predecessor rule (#5214 rule 2) on the wire-visible scope_overlap
 // output-schema description.
 func TestGetCampaignStatus_ScopeOverlapDescription_NamesPredecessorRule(t *testing.T) {
+	t.Parallel()
 	desc := toolOutputSchemaPropertyDescription(t, "fishhawk_get_campaign_status", "scope_overlap")
 	for _, want := range []string{"LAST still-open overlapping item in queue order", "PR has opened", "unstarted item has no plan scope"} {
 		if !strings.Contains(desc, want) {
@@ -5421,6 +5581,7 @@ func requireNotContains(t *testing.T, err error, nots ...string) {
 // slower than the item-start client is a lost response, so the start may have
 // landed; the error says so and names the status read.
 func TestStartCampaignItemRun_TransportTimeout_ReportsUnknownOutcome(t *testing.T) {
+	t.Parallel()
 	release := make(chan struct{})
 	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
@@ -5443,6 +5604,7 @@ func TestStartCampaignItemRun_TransportTimeout_ReportsUnknownOutcome(t *testing.
 // TestStartCampaignItemRun_Unmapped5xx_ReportsUnknownOutcome: a 5xx the switch
 // does not map (and that names no abandoned run) is not definitive.
 func TestStartCampaignItemRun_Unmapped5xx_ReportsUnknownOutcome(t *testing.T) {
+	t.Parallel()
 	err := startItemAgainst(t, http.StatusInternalServerError,
 		itemStartErrEnvelope(t, "internal_error", "something broke", map[string]any{"item_id": uuid.NewString()}))
 	requireContains(t, err, "outcome unknown", "fishhawk_get_campaign_status", "fishhawk_list_runs")
@@ -5452,12 +5614,14 @@ func TestStartCampaignItemRun_Unmapped5xx_ReportsUnknownOutcome(t *testing.T) {
 // whose body cannot be decoded means the start likely LANDED; the caller is
 // told to read the status, never that it failed.
 func TestStartCampaignItemRun_UndecodableSuccessBody_ReportsUnknownOutcome(t *testing.T) {
+	t.Parallel()
 	err := startItemAgainst(t, http.StatusCreated, "{not json")
 	requireContains(t, err, "outcome unknown", "decode response", "fishhawk_get_campaign_status")
 }
 
 // TestStartCampaignItemRun_RunStartIncomplete_Cancelled_NamesRunAndSaysRestartable.
 func TestStartCampaignItemRun_RunStartIncomplete_Cancelled_NamesRunAndSaysRestartable(t *testing.T) {
+	t.Parallel()
 	runID := uuid.NewString()
 	err := startItemAgainst(t, http.StatusInternalServerError, itemStartErrEnvelope(t, "campaign_run_start_incomplete",
 		"the backend minted a run for the campaign item but could not create its stages; the run was not linked to the item",
@@ -5468,6 +5632,7 @@ func TestStartCampaignItemRun_RunStartIncomplete_Cancelled_NamesRunAndSaysRestar
 
 // TestStartCampaignItemRun_RunStartIncomplete_CancelFailed_NamesLiveRunAndCancelRun.
 func TestStartCampaignItemRun_RunStartIncomplete_CancelFailed_NamesLiveRunAndCancelRun(t *testing.T) {
+	t.Parallel()
 	runID := uuid.NewString()
 	err := startItemAgainst(t, http.StatusInternalServerError, itemStartErrEnvelope(t, "campaign_run_start_incomplete",
 		"the backend minted a run for the campaign item but could not create its stages; the run was not linked to the item",
@@ -5480,6 +5645,7 @@ func TestStartCampaignItemRun_RunStartIncomplete_CancelFailed_NamesLiveRunAndCan
 // pre-mint failure (nothing was minted), so the mapped case wins over the
 // >=500 outcome-unknown branch.
 func TestStartCampaignItemRun_RunStartFailed502_StaysDefinitive(t *testing.T) {
+	t.Parallel()
 	err := startItemAgainst(t, http.StatusBadGateway, itemStartErrEnvelope(t, "campaign_run_start_failed",
 		"could not start a run for the campaign item", map[string]any{"issue_ref": "issue:100"}))
 	requireContains(t, err, "campaign_run_start_failed", "workflow_id exists")
@@ -5489,6 +5655,7 @@ func TestStartCampaignItemRun_RunStartFailed502_StaysDefinitive(t *testing.T) {
 // TestStartCampaignItemRun_StartInProgress409_SaysDoNotRetry: another
 // starter's live claim holds the item; this call minted nothing.
 func TestStartCampaignItemRun_StartInProgress409_SaysDoNotRetry(t *testing.T) {
+	t.Parallel()
 	err := startItemAgainst(t, http.StatusConflict, itemStartErrEnvelope(t, "item_not_eligible",
 		"another start of this item is in progress; poll fishhawk_get_campaign_status for its run_id instead of retrying",
 		map[string]any{"campaign_id": uuid.NewString(), "issue_ref": "issue:100", "item_state": "pending",
@@ -5501,6 +5668,7 @@ func TestStartCampaignItemRun_StartInProgress409_SaysDoNotRetry(t *testing.T) {
 // start's OWN claim was too short to start under (X4), so it is not "another
 // starter" and the item may be started again after a status read.
 func TestStartCampaignItemRun_ClaimBudgetShort409_SaysNothingMinted(t *testing.T) {
+	t.Parallel()
 	err := startItemAgainst(t, http.StatusConflict, itemStartErrEnvelope(t, "item_not_eligible",
 		"this start's item claim no longer covers the start and cleanup budgets, so no run was minted",
 		map[string]any{"campaign_id": uuid.NewString(), "issue_ref": "issue:100", "item_state": "pending",
@@ -5512,6 +5680,7 @@ func TestStartCampaignItemRun_ClaimBudgetShort409_SaysNothingMinted(t *testing.T
 // TestStartCampaignItemRun_AlreadyLinked409_NamesRun: the item already carries
 // a run (X3), so the error names it to drive rather than the generic DAG text.
 func TestStartCampaignItemRun_AlreadyLinked409_NamesRun(t *testing.T) {
+	t.Parallel()
 	runID := uuid.NewString()
 	err := startItemAgainst(t, http.StatusConflict, itemStartErrEnvelope(t, "item_not_eligible",
 		"item is running", map[string]any{"campaign_id": uuid.NewString(), "issue_ref": "issue:100", "item_state": "running", "run_id": runID}))
@@ -5522,6 +5691,7 @@ func TestStartCampaignItemRun_AlreadyLinked409_NamesRun(t *testing.T) {
 // TestStartCampaignItemRun_PlainNotEligible409_KeepsDAGText: a refusal with no
 // claim keys keeps the pre-#5266 text.
 func TestStartCampaignItemRun_PlainNotEligible409_KeepsDAGText(t *testing.T) {
+	t.Parallel()
 	err := startItemAgainst(t, http.StatusConflict, itemStartErrEnvelope(t, "item_not_eligible",
 		"blocked on issue:99", map[string]any{"campaign_id": uuid.NewString(), "issue_ref": "issue:100", "item_state": "pending"}))
 	requireContains(t, err, "item_not_eligible: blocked on issue:99", "start the ref its next_action names")
@@ -5529,6 +5699,7 @@ func TestStartCampaignItemRun_PlainNotEligible409_KeepsDAGText(t *testing.T) {
 
 // TestStartCampaignItemRun_ClaimLost409_Cancelled_SaysCancelled.
 func TestStartCampaignItemRun_ClaimLost409_Cancelled_SaysCancelled(t *testing.T) {
+	t.Parallel()
 	minted, winner := uuid.NewString(), uuid.NewString()
 	err := startItemAgainst(t, http.StatusConflict, itemStartErrEnvelope(t, "item_not_eligible",
 		"another starter won this campaign item while this start was minting; the run this call minted was abandoned",
@@ -5540,6 +5711,7 @@ func TestStartCampaignItemRun_ClaimLost409_Cancelled_SaysCancelled(t *testing.T)
 // TestStartCampaignItemRun_ClaimLost409_CancelFailed_NeverSaysCancelled: the
 // cancel failed, so the error must never claim the run was cancelled.
 func TestStartCampaignItemRun_ClaimLost409_CancelFailed_NeverSaysCancelled(t *testing.T) {
+	t.Parallel()
 	minted := uuid.NewString()
 	err := startItemAgainst(t, http.StatusConflict, itemStartErrEnvelope(t, "item_not_eligible",
 		"another starter won this campaign item while this start was minting; the run this call minted was abandoned",
@@ -5552,6 +5724,7 @@ func TestStartCampaignItemRun_ClaimLost409_CancelFailed_NeverSaysCancelled(t *te
 // transition failure is an unmapped code that still names its abandoned run,
 // so the outcome is definitive, not unknown.
 func TestStartCampaignItemRun_AbandonedOn500_NamesTheRunsOutcome(t *testing.T) {
+	t.Parallel()
 	minted := uuid.NewString()
 	err := startItemAgainst(t, http.StatusInternalServerError, itemStartErrEnvelope(t, "internal_error",
 		"link campaign item to run failed", map[string]any{"item_id": uuid.NewString(), "run_id": minted, "cancelled_run_id": minted}))
@@ -5562,6 +5735,7 @@ func TestStartCampaignItemRun_AbandonedOn500_NamesTheRunsOutcome(t *testing.T) {
 // TestStartCampaignItemRun_RunTokenForbidden_Mapped: X2 refuses every
 // run-bound subject on the item start.
 func TestStartCampaignItemRun_RunTokenForbidden_Mapped(t *testing.T) {
+	t.Parallel()
 	err := startItemAgainst(t, http.StatusForbidden, itemStartErrEnvelope(t, "run_token_forbidden",
 		"a run-bound agent token may not start a campaign item run", nil))
 	requireContains(t, err, "run_token_forbidden", "operator action", "operator token")
@@ -5571,6 +5745,7 @@ func TestStartCampaignItemRun_RunTokenForbidden_Mapped(t *testing.T) {
 // TestStartCampaignItemRun_AutoDispatchInput_ReachesTheRequest: the tool
 // input's auto_dispatch reaches the POST body; omitted, it stays false.
 func TestStartCampaignItemRun_AutoDispatchInput_ReachesTheRequest(t *testing.T) {
+	t.Parallel()
 	for _, flag := range []bool{true, false} {
 		fb, srv := newFakeBackend(t)
 		r := newResolver(srv, nil)
@@ -5777,6 +5952,7 @@ func TestStartCampaignItemRun_FullPath_ClaimHeld_ReportsStartInProgress(t *testi
 // TestStartCampaignItemRun_Unmapped4xx_StaysDefinitive: an unmapped 4xx is a
 // refusal the backend decided before minting, so it is never outcome unknown.
 func TestStartCampaignItemRun_Unmapped4xx_StaysDefinitive(t *testing.T) {
+	t.Parallel()
 	err := startItemAgainst(t, http.StatusBadRequest, itemStartErrEnvelope(t, "validation_failed",
 		"workflow_id is required", map[string]any{"field": "workflow_id"}))
 	requireContains(t, err, "validation_failed", "workflow_id is required")

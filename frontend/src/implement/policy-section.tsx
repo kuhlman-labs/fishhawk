@@ -21,8 +21,8 @@ import { Section } from '@/plan/sections';
  *   - skipped: the backend wrote a policy_evaluated entry with a
  *     structured skip_reason (#283) — e.g., the run row had no
  *     cached spec, the bundle's diff event was malformed, the
- *     stage type wasn't in the workflow. Renders as informational
- *     (gray) with the reason inline, distinct from pass / fail.
+ *     stage type wasn't in the workflow. An unreadable bundle
+ *     fails the evaluation. Other skips are informational.
  *
  * The audit category is constant (`policy_evaluated`); the per-
  * file, per-violation, and skip detail lives in the payload,
@@ -37,8 +37,8 @@ interface PolicyPayload {
   violations?: PolicyViolation[];
   passed?: boolean;
   // skip_reason / skip_detail populated when the backend couldn't
-  // carry out a meaningful evaluation (#283). When present, the
-  // section renders the skipped arm regardless of `passed`.
+  // carry out a meaningful evaluation (#283). A false `passed`
+  // records a failure even though the evaluation could not run.
   skip_reason?: SkipReason;
   skip_detail?: string;
   // deferred_outcomes names required_outcomes the backend declined
@@ -55,7 +55,8 @@ type SkipReason =
   | 'spec_unparseable'
   | 'workflow_not_in_spec'
   | 'stage_not_in_spec'
-  | 'no_diff_in_bundle';
+  | 'no_diff_in_bundle'
+  | 'bundle_unreadable';
 
 interface PolicyDiffEntry {
   path?: string;
@@ -130,13 +131,14 @@ export function PolicySection({ runId, stageId }: Props) {
 }
 
 function PolicyBody({ payload }: { payload: PolicyPayload }) {
-  // Skipped state takes priority over pass/fail — the backend
-  // emits skip_reason when it couldn't run a meaningful evaluation
-  // (#283). The payload's `passed` is true in those cases (so
-  // downstream gates don't trip), but the SPA wording must reflect
-  // that no actual check happened.
   if (payload.skip_reason) {
-    return <SkippedBody reason={payload.skip_reason} detail={payload.skip_detail} />;
+    return (
+      <SkippedBody
+        reason={payload.skip_reason}
+        detail={payload.skip_detail}
+        failed={payload.passed === false}
+      />
+    );
   }
   const passed = payload.passed === true;
   return (
@@ -185,15 +187,31 @@ const skipReasonLabel: Record<SkipReason, string> = {
   workflow_not_in_spec: "the run's workflow_id is not in the cached spec",
   stage_not_in_spec: 'this stage type is not declared in the workflow',
   no_diff_in_bundle: 'the trace bundle did not include a git_diff event',
+  bundle_unreadable: 'could not read the trace bundle',
 };
 
-function SkippedBody({ reason, detail }: { reason: SkipReason; detail?: string }) {
+function SkippedBody({
+  reason,
+  detail,
+  failed,
+}: {
+  reason: SkipReason;
+  detail?: string;
+  failed: boolean;
+}) {
   return (
     <div className="space-y-2">
-      <div className="flex items-center gap-2 text-sm font-medium text-neutral-700 dark:text-neutral-300">
-        <Info className="size-4" aria-hidden />
-        Policy evaluation skipped
-      </div>
+      {failed ? (
+        <div className="flex items-center gap-2 text-sm font-medium text-rose-800 dark:text-rose-300">
+          <AlertTriangle className="size-4" aria-hidden />
+          Policy evaluation failed
+        </div>
+      ) : (
+        <div className="flex items-center gap-2 text-sm font-medium text-neutral-700 dark:text-neutral-300">
+          <Info className="size-4" aria-hidden />
+          Policy evaluation skipped
+        </div>
+      )}
       <p className="text-xs text-neutral-600 dark:text-neutral-400">
         Reason: {skipReasonLabel[reason] ?? reason}
       </p>

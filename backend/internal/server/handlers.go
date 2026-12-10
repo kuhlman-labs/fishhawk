@@ -139,6 +139,7 @@ func (s *Server) registerRoutes(mux routeRegistrar) {
 	mux.HandleFunc("GET /v0/runs/{run_id}/campaign-pending-amendments", s.requireRunAccount(readAccess, s.handleGetRunCampaignPendingAmendments))
 	mux.HandleFunc("GET /v0/runs/{run_id}/budget", s.requireRunAccount(readAccess, s.handleGetRunBudget))
 	mux.HandleFunc("GET /v0/runs/{run_id}/cache-efficiency", s.requireRunAccount(readAccess, s.handleGetRunCacheEfficiency))
+	mux.HandleFunc("POST /v0/runs/{run_id}/external-usage", s.requireRunAccount(memberWrite, s.handleReportOperatorUsage))
 	mux.HandleFunc("GET /v0/runs/{run_id}/cost", s.requireRunAccount(readAccess, s.handleGetRunCost))
 	mux.HandleFunc("GET /v0/runs/{run_id}/latency", s.requireRunAccount(readAccess, s.handleGetRunLatency))
 	mux.HandleFunc("GET /v0/runs/{run_id}/diagnostics", s.requireRunAccount(readAccess, s.handleGetRunDiagnostics))

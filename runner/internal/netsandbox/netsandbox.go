@@ -311,6 +311,9 @@ func Profile(proxyAddr string, allowHosts []string, opts ...ProfileOption) (stri
 	b.WriteString(cred)
 	b.WriteString(denyClause)
 	b.WriteString("\n")
+	if o.localLoopbackIPC {
+		b.WriteString("(allow network-outbound (remote ip \"localhost:*\"))\n")
+	}
 	for _, p := range sorted {
 		fmt.Fprintf(&b, "(allow network-outbound (remote ip \"localhost:%d\"))\n", p)
 	}
@@ -321,8 +324,20 @@ func Profile(proxyAddr string, allowHosts []string, opts ...ProfileOption) (stri
 type ProfileOption func(*profileOptions)
 
 type profileOptions struct {
-	signals bool
-	cred    *CredentialDeny
+	signals          bool
+	cred             *CredentialDeny
+	localLoopbackIPC bool
+}
+
+// WithLocalLoopbackIPC (ADR-162 D4, #6094) admits outbound loopback TCP
+// connections on ephemeral localhost ports (`(allow network-outbound (remote ip
+// "localhost:*"))`) while keeping all non-loopback outbound IP traffic denied.
+// Required for agents such as Google Antigravity (`agy`) that spawn an internal
+// `language_server` subprocess on an ephemeral loopback port. Omitted for
+// agents that do not need it so their per-port loopback allow-list stays
+// byte-identical.
+func WithLocalLoopbackIPC() ProfileOption {
+	return func(o *profileOptions) { o.localLoopbackIPC = true }
 }
 
 // WithSignalConfinement (#4855) adds the signal section: no process under

@@ -904,6 +904,12 @@ func TestShipTrace_StampsRunnerKindInAuditPayload(t *testing.T) {
 		RunnerKind: run.RunnerKindLocal,
 		State:      run.StatePending,
 	}
+	rr.stagesByRun[runID] = []*run.Stage{{
+		ID:    stageID,
+		RunID: runID,
+		Type:  run.StageTypePlan,
+		State: run.StageStateRunning,
+	}}
 
 	s := New(Config{
 		Addr:        "127.0.0.1:0",
@@ -918,13 +924,9 @@ func TestShipTrace_StampsRunnerKindInAuditPayload(t *testing.T) {
 		t.Fatalf("status = %d, want 202:\n%s", w.Code, w.Body.String())
 	}
 
-	au.mu.Lock()
-	defer au.mu.Unlock()
-	if len(au.appended) != 1 {
-		t.Fatalf("audit appended %d, want 1", len(au.appended))
-	}
+	traceEntry := findAppendedByCategory(t, au, "trace_uploaded")
 	var payload map[string]any
-	if err := json.Unmarshal(au.appended[0].Payload, &payload); err != nil {
+	if err := json.Unmarshal(traceEntry.Payload, &payload); err != nil {
 		t.Fatalf("decode payload: %v", err)
 	}
 	if got, _ := payload["runner_kind"].(string); got != run.RunnerKindLocal {
@@ -1082,6 +1084,7 @@ func TestShipTrace_RunnerKind_ChangedLocksAndAudits(t *testing.T) {
 		},
 	}
 	rr.runs[runID] = &run.Run{ID: runID, Repo: "x/y", RunnerKind: run.RunnerKindGitHubActions, State: run.StatePending}
+	rr.stagesByRun[runID] = []*run.Stage{{ID: stageID, RunID: runID, Type: run.StageTypeImplement, State: run.StageStateRunning}}
 
 	s := New(Config{
 		Addr:        "127.0.0.1:0",
@@ -1152,6 +1155,7 @@ func TestShipTrace_RunnerKind_MismatchAudits(t *testing.T) {
 		},
 	}
 	rr.runs[runID] = &run.Run{ID: runID, Repo: "x/y", RunnerKind: run.RunnerKindLocal, State: run.StatePending}
+	rr.stagesByRun[runID] = []*run.Stage{{ID: stageID, RunID: runID, Type: run.StageTypeImplement, State: run.StageStateRunning}}
 
 	s := New(Config{
 		Addr:        "127.0.0.1:0",
@@ -1207,6 +1211,7 @@ func TestShipTrace_RunnerKind_LegacyBundleSkipsReconcile(t *testing.T) {
 
 	rr := &runnerKindResolverFake{fakeRepo: newFakeRepo()}
 	rr.runs[runID] = &run.Run{ID: runID, Repo: "x/y", RunnerKind: run.RunnerKindGitHubActions, State: run.StatePending}
+	rr.stagesByRun[runID] = []*run.Stage{{ID: stageID, RunID: runID, Type: run.StageTypeImplement, State: run.StageStateRunning}}
 
 	s := New(Config{
 		Addr:        "127.0.0.1:0",
@@ -1256,6 +1261,7 @@ func TestShipTrace_RunnerKind_ResolveErrorDegrades(t *testing.T) {
 		resolveErr: errors.New("db down"),
 	}
 	rr.runs[runID] = &run.Run{ID: runID, Repo: "x/y", RunnerKind: run.RunnerKindGitHubActions, State: run.StatePending}
+	rr.stagesByRun[runID] = []*run.Stage{{ID: stageID, RunID: runID, Type: run.StageTypeImplement, State: run.StageStateRunning}}
 
 	s := New(Config{
 		Addr:        "127.0.0.1:0",
@@ -17071,4 +17077,210 @@ func TestAmendmentPark_RunnerOrder_ParkRefused_FailedReport_EmptyDiff_FailsC(t *
 	if st.State != run.StageStateFailed || st.FailureCategory == nil || *st.FailureCategory != run.FailureC {
 		t.Fatalf("stage = %q category %v, want failed C", st.State, st.FailureCategory)
 	}
+}
+
+func TestTraceManifestAgent(t *testing.T) {
+	bundleWithAgent := func(agent string) []byte {
+		return packManifestBundle(t, bundle.Manifest{
+			BundleSchema: "v1",
+			Agent:        agent,
+			GeneratedAt:  time.Now().UTC().Format(time.RFC3339),
+		})
+	}
+	tests := []struct {
+		name string
+		body []byte
+		want string
+	}{
+		{name: "claude-code", body: bundleWithAgent("claude-code"), want: "claude-code"},
+		{name: "codex", body: bundleWithAgent("codex"), want: "codex"},
+		{name: "antigravity", body: bundleWithAgent("antigravity"), want: "antigravity"},
+		{name: "empty", body: bundleWithAgent(""), want: ""},
+		{name: "alias omitted", body: bundleWithAgent("claudecode"), want: ""},
+		{name: "case sensitive", body: bundleWithAgent("Antigravity"), want: ""},
+		{name: "whitespace omitted", body: bundleWithAgent(" antigravity "), want: ""},
+		{name: "unknown omitted", body: bundleWithAgent("not-a-provider"), want: ""},
+		{name: "unreadable bundle", body: []byte("not-gzip"), want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := traceManifestAgent(tt.body); got != tt.want {
+				t.Fatalf("traceManifestAgent = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestShipTrace_ForeignStageRefused_404NoSideEffects pins #5587: a signed trace
+// upload for run A naming a stage belonging to run B is refused with 404
+// stage_not_found BEFORE storing the bundle, appending any audit/cost/isolation
+// /counterfactual rows, or transitioning run B's stage. Uploading the same
+// signed bundle to run A's own stage succeeds unchanged.
+//
+// COUNTERFACTUAL: delete the stage.RunID != runID check in handleShipTrace —
+// the foreign-stage upload returns 202, stores the trace, appends audit rows,
+// and transitions run B's stage → RED.
+func TestShipTrace_ForeignStageRefused_404NoSideEffects(t *testing.T) {
+	sf := newSigningFake()
+	ts := newTraceStoreFake()
+	au := newAuditFake()
+	rr := newApprovalRunRepo()
+
+	runA := uuid.New()
+	runB := uuid.New()
+	stageA := uuid.New()
+	stageB := uuid.New()
+	privA, _ := sf.issue(t, runA)
+
+	rr.runs[runA] = &run.Run{ID: runA, Repo: "x/y", State: run.StateRunning}
+	rr.runs[runB] = &run.Run{ID: runB, Repo: "x/y", State: run.StateRunning}
+	rr.stages[stageA] = &run.Stage{
+		ID:    stageA,
+		RunID: runA,
+		Type:  run.StageTypeImplement,
+		State: run.StageStateRunning,
+	}
+	rr.stages[stageB] = &run.Stage{
+		ID:    stageB,
+		RunID: runB,
+		Type:  run.StageTypeImplement,
+		State: run.StageStateRunning,
+	}
+
+	s := New(Config{
+		Addr:        "127.0.0.1:0",
+		SigningRepo: sf,
+		TraceStore:  ts,
+		AuditRepo:   au,
+		RunRepo:     rr,
+	})
+
+	// Build a valid signed bundle carrying usage + agent_failed so any missed
+	// guard would trigger storage, audit, cost, and stage transition side effects.
+	body := packManifestBundle(t, bundle.Manifest{
+		BundleSchema:         "v1",
+		GeneratedAt:          time.Now().UTC().Format(time.RFC3339),
+		AgentFailed:          true,
+		AgentFailureReason:   "boom",
+		AgentFailureCategory: "C",
+		Model:                "claude-opus-5-5",
+		InputTokens:          1000,
+		OutputTokens:         200,
+	})
+
+	// Foreign stage (belongs to runB, signed by runA) → 404 stage_not_found, zero side effects.
+	w := shipRequest(t, s, runA, stageB, "raw", privA, body, "")
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("foreign stage status = %d, want 404:\n%s", w.Code, w.Body.String())
+	}
+	var env errorEnvelope
+	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode error envelope: %v", err)
+	}
+	if env.Error.Code != "stage_not_found" {
+		t.Errorf("error code = %q, want stage_not_found", env.Error.Code)
+	}
+	if got := env.Error.Details["stage_id"]; got != stageB.String() {
+		t.Errorf("details.stage_id = %v, want %s", got, stageB)
+	}
+	if got := env.Error.Details["run_id"]; got != runA.String() {
+		t.Errorf("details.run_id = %v, want %s", got, runA)
+	}
+	if ts.last != nil {
+		t.Errorf("tracestore.Put called on foreign-stage refusal: %+v", ts.last)
+	}
+	au.mu.Lock()
+	appended := len(au.appended)
+	au.mu.Unlock()
+	if appended != 0 {
+		t.Errorf("audit appended %d entries on foreign-stage refusal, want 0", appended)
+	}
+	if rr.stages[stageB].State != run.StageStateRunning {
+		t.Errorf("foreign stage state = %q, want running (unchanged)", rr.stages[stageB].State)
+	}
+	if len(rr.transitions) != 0 {
+		t.Errorf("transitions = %d, want 0", len(rr.transitions))
+	}
+
+	// Own stage (belongs to runA, signed by runA) → 202 unchanged.
+	wOwn := shipRequest(t, s, runA, stageA, "raw", privA, body, "")
+	if wOwn.Code != http.StatusAccepted {
+		t.Fatalf("own stage status = %d, want 202:\n%s", wOwn.Code, wOwn.Body.String())
+	}
+	if ts.last == nil || ts.last.RunID != runA {
+		t.Errorf("tracestore.Put ref = %+v, want RunID %s", ts.last, runA)
+	}
+	if rr.stages[stageB].State != run.StageStateRunning {
+		t.Errorf("foreign stage state mutated after own-stage upload: %q", rr.stages[stageB].State)
+	}
+}
+
+type failingStageGetRepo struct {
+	*approvalRunRepo
+	err error
+}
+
+func (f *failingStageGetRepo) GetStage(_ context.Context, _ uuid.UUID) (*run.Stage, error) {
+	return nil, f.err
+}
+
+// TestShipTrace_MissingOrUnreadableStageRefused pins #5587's companion bounds
+// when RunRepo is wired: an unknown stage_id is 404 stage_not_found, and an
+// unexpected GetStage error fails closed with 500 internal_error; neither
+// writes storage or audit state.
+func TestShipTrace_MissingOrUnreadableStageRefused(t *testing.T) {
+	t.Run("missing stage returns 404", func(t *testing.T) {
+		sf := newSigningFake()
+		ts := newTraceStoreFake()
+		au := newAuditFake()
+		rr := newApprovalRunRepo()
+		runID := uuid.New()
+		priv, _ := sf.issue(t, runID)
+		rr.runs[runID] = &run.Run{ID: runID, Repo: "x/y", State: run.StateRunning}
+
+		s := New(Config{
+			Addr: "127.0.0.1:0", SigningRepo: sf, TraceStore: ts, AuditRepo: au, RunRepo: rr,
+		})
+		w := shipRequest(t, s, runID, uuid.New(), "raw", priv, []byte("bundle"), "")
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404:\n%s", w.Code, w.Body.String())
+		}
+		var env errorEnvelope
+		if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if env.Error.Code != "stage_not_found" {
+			t.Errorf("code = %q, want stage_not_found", env.Error.Code)
+		}
+		if ts.last != nil || len(au.appended) != 0 {
+			t.Errorf("expected zero side effects; ts=%+v audit=%d", ts.last, len(au.appended))
+		}
+	})
+
+	t.Run("stage lookup error fails closed 500", func(t *testing.T) {
+		sf := newSigningFake()
+		ts := newTraceStoreFake()
+		au := newAuditFake()
+		rr := &failingStageGetRepo{approvalRunRepo: newApprovalRunRepo(), err: errors.New("db unavailable")}
+		runID := uuid.New()
+		priv, _ := sf.issue(t, runID)
+
+		s := New(Config{
+			Addr: "127.0.0.1:0", SigningRepo: sf, TraceStore: ts, AuditRepo: au, RunRepo: rr,
+		})
+		w := shipRequest(t, s, runID, uuid.New(), "raw", priv, []byte("bundle"), "")
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500:\n%s", w.Code, w.Body.String())
+		}
+		var env errorEnvelope
+		if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if env.Error.Code != "internal_error" {
+			t.Errorf("code = %q, want internal_error", env.Error.Code)
+		}
+		if ts.last != nil || len(au.appended) != 0 {
+			t.Errorf("expected zero side effects; ts=%+v audit=%d", ts.last, len(au.appended))
+		}
+	})
 }

@@ -13,8 +13,8 @@ import (
 // modules' tests pin their lists to. The discovery rationale per entry is on
 // backend/internal/agentpaths.IsInstructionPath.
 var (
-	agentConfigDirs       = []string{".agents", ".claude", ".codex"}
-	agentInstructionFiles = []string{"AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "CLAUDE.local.md"}
+	agentConfigDirs       = []string{".agent", ".agents", ".claude", ".codex", "_agent", "_agents"}
+	agentInstructionFiles = []string{"AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "CLAUDE.local.md", "GEMINI.md"}
 )
 
 // isAgentInstructionPath mirrors backend/internal/agentpaths.IsInstructionPath

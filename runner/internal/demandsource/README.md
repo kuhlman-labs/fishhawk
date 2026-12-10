@@ -85,8 +85,17 @@ it is visible: the backend records the runner's reported field and synthesizes
 `unreported` for the registry's field, so a mismatched migration shows two
 entries in its own end-to-end test.
 
-This change adds no production `Resolve` call site. Each D6 migration
-(#5998-#6003) adds its own beside its registry entry.
+The first production call site is `resolveScopedPrepass` in
+`runner/cmd/fishhawk-runner/verifyscope.go`
+([#6000](https://github.com/kuhlman-labs/fishhawk/issues/6000)): its `Demand`
+names `stages[].executor.verify.scoped_prepass` and
+`FISHHAWK_GATE_SCOPED_PREPASS`, pinned to the registry entry through
+`testdata/wire/scoped_prepass_demand.json`. It sets `StageDeclared` when the
+served value is non-empty and `CanHonour` only when it is a member this runner
+knows, so an unknown member is `ErrDeclaredFieldUnhonoured` (the field does
+not set `AllowUnhonoredFallback`) and the runner refuses the stage. It resolves
+only on verify-gated implement stages. Each other D6 migration (#5998-#6003)
+adds its own call site beside its registry entry.
 
 ## Tests
 

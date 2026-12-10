@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaign"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaigndriver"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concern"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/concurrency"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/dispatcherheartbeat"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/hostdispatcher"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/orchestrator"
@@ -1189,4 +1191,220 @@ func TestCampaignStatus_UntilMergedNonOwnerPureProjection(t *testing.T) {
 			}
 		})
 	}
+}
+
+// --- The classified stage's concurrency block (ADR-154 D3 / #5745) ---
+
+// awaitingConcStore answers StatusForStages with a queued, provenance-bearing
+// block for EVERY requested stage (unless none or err is set), so in the
+// tests below only the awaiting gates decide whether the block is attached.
+// It records every requested stage id.
+type awaitingConcStore struct {
+	concurrency.Store
+	mu    sync.Mutex
+	err   error
+	none  bool
+	asked []uuid.UUID
+}
+
+func (c *awaitingConcStore) StatusForStages(_ context.Context, ids []uuid.UUID) (map[uuid.UUID]concurrency.Status, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.asked = append(c.asked, ids...)
+	if c.err != nil {
+		return nil, c.err
+	}
+	out := map[uuid.UUID]concurrency.Status{}
+	if c.none {
+		return out, nil
+	}
+	for _, id := range ids {
+		out[id] = awaitingConcStatus()
+	}
+	return out, nil
+}
+
+func (c *awaitingConcStore) askedIDs() []uuid.UUID {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]uuid.UUID(nil), c.asked...)
+}
+
+// awaitingConcStatus is a queued two-group set: the capacity group under the
+// fishhawkd default, and local-implement:h1 under the fishhawkd default
+// beside a stale declaration of 3.
+func awaitingConcStatus() concurrency.Status {
+	return concurrency.Status{
+		State: concurrency.SlotQueued, GroupKey: "local-implement:h1", Limit: 2, Position: 1,
+		Holders: []concurrency.Holder{}, EnqueuedAt: hdhNow, WaiterLive: true,
+		Groups: []concurrency.GroupState{
+			{Key: "host:h1:capacity", Scope: concurrency.ScopeHost, Limit: 3, Position: 1, Holders: []concurrency.Holder{},
+				Provenance: concurrency.LimitProvenance{Source: concurrency.LimitSourceFishhawkdDefault}},
+			{Key: "local-implement:h1", Scope: concurrency.ScopeHost, Limit: 2, Position: 1, Holders: []concurrency.Holder{},
+				Provenance: concurrency.LimitProvenance{Source: concurrency.LimitSourceFishhawkdDefault,
+					IgnoredDeclaration: concurrency.IgnoredDeclarationStale, IgnoredDeclarationLimit: 3}},
+		},
+	}
+}
+
+// assertAwaitingConcurrencyBlock checks blk carries awaitingConcStatus's
+// projection, provenance included.
+func assertAwaitingConcurrencyBlock(t *testing.T, blk *campaignItemAwaitingPayload) {
+	t.Helper()
+	if blk == nil || blk.Concurrency == nil {
+		t.Fatalf("awaiting = %+v, want a concurrency block", blk)
+	}
+	c := blk.Concurrency
+	if c.Status != stageConcurrencyStatusQueued || c.Group != "local-implement:h1" || c.Limit != 2 || len(c.Groups) != 2 {
+		t.Fatalf("concurrency = %+v, want the queued local-implement:h1 block with two groups", c)
+	}
+	capG, impl := c.Groups[0], c.Groups[1]
+	if capG.Group != "host:h1:capacity" || capG.Source != concurrency.LimitSourceFishhawkdDefault || capG.IgnoredDeclaration != nil {
+		t.Fatalf("capacity group = %+v, want source fishhawkd_default and no ignored_declaration", capG)
+	}
+	if impl.Group != "local-implement:h1" || impl.Source != concurrency.LimitSourceFishhawkdDefault || impl.IgnoredDeclaration == nil ||
+		impl.IgnoredDeclaration.Reason != concurrency.IgnoredDeclarationStale || impl.IgnoredDeclaration.Limit != 3 {
+		t.Fatalf("implement group = %+v (ignored %+v), want fishhawkd_default beside a stale declaration of 3", impl, impl.IgnoredDeclaration)
+	}
+}
+
+// TestCampaignItemAwaiting_ConcurrencyBlock: the awaiting block carries the
+// classified stage's concurrency block, recorded provenance included, only
+// for a READABLE caller on the STATUS read while the stage is pending or
+// awaiting_host_dispatch. The fake store answers a block for every stage it
+// is asked about, so each absent case is decided by a gate, not by the
+// store.
+func TestCampaignItemAwaiting_ConcurrencyBlock(t *testing.T) {
+	ctx := context.Background()
+	item := func(r *run.Run) *campaign.Item {
+		return &campaign.Item{IssueRef: "issue:x", State: campaign.ItemStateRunning, RunID: idp(r.ID)}
+	}
+	withStore := func(t *testing.T) (*awaitingFixture, *awaitingConcStore) {
+		t.Helper()
+		f := newAwaitingFixture(t)
+		cs := &awaitingConcStore{}
+		f.s.cfg.Concurrency = cs
+		return f, cs
+	}
+	mk := func(f *awaitingFixture, state run.StageState) (*run.Run, *run.Stage) {
+		r := seedPARun(f.rr.pendingAmendRunRepo, "acme/widgets", nil, nil)
+		r.AutoDispatch, r.RunnerKind = true, run.RunnerKindLocal
+		st := f.rr.seedStage(r.ID, 1, state)
+		st.Type = run.StageTypeImplement
+		return r, st
+	}
+
+	t.Run("readable status read carries the recorded provenance on the wire", func(t *testing.T) {
+		f, cs := withStore(t)
+		w := callCampaignStatusAs(f.s, f.c.ID, gateViewReadIdentity())
+		got, keys := statusAwaitingByRef(t, w)
+		assertAwaitingConcurrencyBlock(t, got["issue:1"])
+		if host := got["issue:1"]; host.Kind != awaitingKindHostDispatcher || host.Reason != awaitingReasonHostDispatch {
+			t.Fatalf("host item = %s/%s, want the classification unchanged", host.Kind, host.Reason)
+		}
+		if gate := got["issue:3"]; gate == nil || gate.Concurrency != nil || slices.Contains(keys["issue:3"], "concurrency") {
+			t.Fatalf("awaiting_approval item = %+v (keys %v), want no concurrency key", gate, keys["issue:3"])
+		}
+		raw := statusRawAwaiting(t, w)["issue:1"]
+		var wire struct {
+			Groups []map[string]json.RawMessage `json:"groups"`
+		}
+		if err := json.Unmarshal(raw["concurrency"], &wire); err != nil || len(wire.Groups) != 2 {
+			t.Fatalf("decode concurrency: %v (%s)", err, raw["concurrency"])
+		}
+		if string(wire.Groups[1]["source"]) != `"fishhawkd_default"` ||
+			string(wire.Groups[1]["ignored_declaration"]) != `{"reason":"stale","limit":3}` {
+			t.Fatalf("implement group wire = %v, want source + ignored_declaration", wire.Groups[1])
+		}
+		// The store is asked only about the item runs' own pending stages.
+		own := map[uuid.UUID]bool{}
+		for _, r := range []*run.Run{f.host, f.manual} {
+			stages, _ := f.rr.ListStagesForRun(ctx, r.ID)
+			own[stages[0].ID] = true
+		}
+		asked := cs.askedIDs()
+		if len(asked) != 2 {
+			t.Fatalf("StatusForStages asked %v, want the two pending item stages", asked)
+		}
+		for _, id := range asked {
+			if !own[id] {
+				t.Fatalf("StatusForStages asked about %s, not a pending item stage", id)
+			}
+		}
+	})
+	t.Run("awaiting_host_dispatch stage carries the block", func(t *testing.T) {
+		f, _ := withStore(t)
+		r, _ := mk(f, run.StageStateAwaitingHostDispatch)
+		assertAwaitingConcurrencyBlock(t, f.s.campaignItemAwaitingForStatus(ctx, f.c, item(r), true, nil, nil))
+	})
+	t.Run("unreadable caller gets no block and no read", func(t *testing.T) {
+		f, cs := withStore(t)
+		w := callCampaignStatusAs(f.s, f.c.ID, Identity{Subject: "github:op", TokenID: "tok-x", Scopes: []string{"read:runs"}})
+		for ref, raw := range statusRawAwaiting(t, w) {
+			if _, ok := raw["concurrency"]; ok {
+				t.Fatalf("%s: unreadable caller got a concurrency key: %s", ref, raw["concurrency"])
+			}
+		}
+		if blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(f.host), false, nil, nil); blk == nil || blk.Concurrency != nil || !blk.DecisionWithheld {
+			t.Fatalf("unreadable awaiting = %+v, want decision_withheld and no concurrency", blk)
+		}
+		if asked := cs.askedIDs(); len(asked) != 0 {
+			t.Fatalf("StatusForStages asked %v for an unreadable caller, want no read", asked)
+		}
+	})
+	t.Run("watch projection never attaches the block", func(t *testing.T) {
+		f, cs := withStore(t)
+		blk := f.s.campaignItemAwaitingProjected(ctx, f.c, item(f.host), true, nil, nil)
+		if blk == nil || blk.Reason != awaitingReasonHostDispatch || blk.Concurrency != nil {
+			t.Fatalf("projected awaiting = %+v, want the host_dispatch block with no concurrency", blk)
+		}
+		if asked := cs.askedIDs(); len(asked) != 0 {
+			t.Fatalf("StatusForStages asked %v on the watch projection, want no read", asked)
+		}
+	})
+	t.Run("store read error omits the field and keeps the block", func(t *testing.T) {
+		f, cs := withStore(t)
+		cs.err = errors.New("slots down")
+		blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(f.host), true, nil, nil)
+		if blk == nil || blk.Concurrency != nil || blk.Kind != awaitingKindHostDispatcher || blk.Reason != awaitingReasonHostDispatch || blk.StageID == "" {
+			t.Fatalf("awaiting = %+v, want the unchanged host_dispatch block with no concurrency", blk)
+		}
+		if len(cs.askedIDs()) != 1 {
+			t.Fatalf("StatusForStages asked %v, want one read (the error path must be reached)", cs.askedIDs())
+		}
+	})
+	t.Run("no active slot row omits the field", func(t *testing.T) {
+		f, cs := withStore(t)
+		cs.none = true
+		if blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(f.host), true, nil, nil); blk == nil || blk.Concurrency != nil {
+			t.Fatalf("awaiting = %+v, want no concurrency without an active slot row", blk)
+		}
+	})
+	t.Run("no slot store wired omits the field", func(t *testing.T) {
+		f := newAwaitingFixture(t)
+		if blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(f.host), true, nil, nil); blk == nil || blk.Concurrency != nil {
+			t.Fatalf("awaiting = %+v, want no concurrency with no slot store", blk)
+		}
+	})
+	t.Run("in_flight stage gets no block and no read", func(t *testing.T) {
+		f, cs := withStore(t)
+		r, _ := mk(f, run.StageStateRunning)
+		blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(r), true, nil, nil)
+		if blk == nil || blk.Reason != awaitingReasonInFlight || blk.Concurrency != nil {
+			t.Fatalf("awaiting = %+v, want in_flight with no concurrency", blk)
+		}
+		if asked := cs.askedIDs(); len(asked) != 0 {
+			t.Fatalf("StatusForStages asked %v for an in-flight stage, want no read", asked)
+		}
+	})
+	t.Run("unparseable stage id reads no block", func(t *testing.T) {
+		f, cs := withStore(t)
+		blk := campaignItemAwaitingPayload{StageID: "not-a-uuid", StageState: string(run.StageStatePending)}
+		if got := f.s.awaitingStageConcurrency(ctx, blk); got != nil {
+			t.Fatalf("awaitingStageConcurrency = %+v for an unparseable stage id, want nil", got)
+		}
+		if asked := cs.askedIDs(); len(asked) != 0 {
+			t.Fatalf("StatusForStages asked %v for an unparseable stage id, want no read", asked)
+		}
+	})
 }

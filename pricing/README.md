@@ -2,18 +2,39 @@
 
 Model-pricing tables and the community-dataset drift alarm.
 
+The Codex estimates use OpenAI standard short-context prices and the
+30-minute retention rate for cache writes. Fishhawk pins GPT-6.2 Astra
+for Codex reviews. GPT-6.2 Sol and GPT-6.1 Terra are also priced for
+workflows that select them. [OpenAI API pricing](https://developers.openai.com/api/docs/pricing)
+
+## Pricing vintage and vendor sources
+
+`pricing.AsOf` is currently **`2026-12-05`**, reconciled against published
+standard paid-tier list prices from:
+
+- **Anthropic** (`claude-*`): Anthropic API pricing (5-minute prompt-cache TTL
+  baseline; `claude-opus-5-5-*` and `claude-sonnet-5-5-*` prefixes also cover
+  Claude effort-suffixed IDs exposed by Antigravity `agy`).
+- **OpenAI** (`gpt-*`): OpenAI API pricing (standard short-context tier).
+- **Google** (`gemini-*`): Google Gemini Developer API pricing (`ai.google.dev`
+  standard paid tier). Gemini 4 families (`gemini-4-carbon`, `gemini-4-argon`,
+  `gemini-4-neon`, `gemini-4-hydrogen`) use implicit context caching only at a
+  95% cached-input discount (0.05x input, no separate cache-write fee) and
+  include thinking tokens in output tokens (ADR-162 D2). Antigravity's
+  `gemini-pro-orchestrator*` aliases map to their underlying Gemini 4 tiers
+  (Carbon/Argon at $4/$20; Neon at $3/$15). Gemini 2.5 / 3 families price
+  cached reads at 0.1x input with no separate cache-write fee.
+
 ## Long-context surcharge (documented, not implemented)
 
 GPT-6 Astra bills any request whose input exceeds **272K tokens** at 2x
 the input/cache rates and 1.5x the output rate, applied to the full
-request. This registry prices **every** request at the base rate, so a
-hypothetical over-threshold request would be under-priced by those
-multipliers. Observed evidence (not a universal claim): the only Astra
-call sites in the shipped workflow are the two reviewer stages; the
-observed plan-review request on run 12aaac69 was 26,853 input tokens;
-implement reviews carry a diff and are larger, but have not been
-measured. Implementing the surcharge correctly needs a
-per-provider-request usage split that the codex/claudecode/anthropic
+request. Gemini 2.5 Pro and Gemini 3 / 3.1 Pro likewise step up above
+**200K input tokens** ($2.50/$15 per 1M for Gemini 2.5 Pro; $4/$18 per 1M
+for Gemini 3 / 3.1 Pro). This registry prices **every** request at the base
+rate, so a hypothetical over-threshold request would be under-priced by those
+multipliers. Implementing the surcharge correctly needs a
+per-provider-request usage split that the codex/claudecode/anthropic/antigravity
 adapters do not yet report — an invocation-wide aggregate spanning
 several turns cannot decide the per-request threshold.
 

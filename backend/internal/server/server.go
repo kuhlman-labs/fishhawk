@@ -1062,6 +1062,13 @@ type Config struct {
 	// merge_candidate_queue.go and backend/internal/mergequeue/README.md.
 	MergeQueue mergequeue.Store
 
+	// TrainPending is the speculative train's pending branch-deletion set
+	// (ADR-150 D4, #5648): serve.go builds it, installs the production
+	// InvalidationHook (NewTrainInvalidationHook) publishing into it on the
+	// MergeQueue store, and passes it here so the train sweep drains it. nil:
+	// New makes a private set (no hook publishes into it).
+	TrainPending *TrainPendingSet
+
 	// MergeQueueBootAt is the ADR-093 D8 boot instant (#4298): a
 	// DATABASE-clock instant (mergequeue.Resumer.DatabaseNow) runServe
 	// captures before the daemon can admit. The boot pump's first admission
@@ -1307,6 +1314,13 @@ type Config struct {
 	// from --oauth-require-loopback / FISHHAWKD_OAUTH_REQUIRE_LOOPBACK in serve.go.
 	OAuthASRequireLoopback bool
 
+	// CaptainRequestRetirer is the captain-request evaluator's merge-evidence
+	// hook (ADR-159 D4 run_merged; #5935). writePRMergedAudit,
+	// writePostMergeObservedAudit and appendMergeObservation call it after each
+	// SUCCESSFUL append. nil disables the hook; the evaluator's sweep still
+	// retires within one SweepInterval. Wired in serve.go from the one
+	// captainrequest.Evaluator. See captain_request_hooks.go.
+	CaptainRequestRetirer MergeEvidenceRetirer
 	// ConfigSources is the deprecated-configuration registry (ADR-161 D6,
 	// #5996) the trace ingest reads to synthesize an unreported demand source
 	// for a registered runner field the runner did not report. Nil means
@@ -1532,6 +1546,9 @@ type Server struct {
 	// trainDepth resolves a base's effective merge-train depth (ADR-150 D1,
 	// #5645, merge_queue_depth.go) through resolveTrainDepth.
 	trainDepth *trainDepthResolver
+	// train is the speculative train's per-Server state (#5648): the pending
+	// branch-deletion set and the per-base depth-signal confirmation state.
+	train *trainState
 	// yieldServiced is THIS process's per-entry yield re-probe service mark
 	// (sweepMergeQueueYields, ADR-112 Amendment A2.1, #4622/#4748): the
 	// yield episode and age at which the sweep last probed the entry, and its
@@ -1787,6 +1804,7 @@ func New(cfg Config) *Server {
 	}
 	s.trainDepth = newTrainDepthResolver(trainProtection, trainDepthStateReaderFor(cfg.MergeQueue),
 		func() time.Time { return s.nowFunc() }, cfg.Logger)
+	s.train = newTrainState(cfg.TrainPending)
 	// Stamp the boot marker the startup orphaned-review reconcile compares
 	// audit timestamps against (#1781). Default to now; a test-injected
 	// Config.ProcessStart lets the boot-marker gate be exercised deterministically.
@@ -3088,4 +3106,98 @@ func (s *Server) resolveTrainDepth(ctx context.Context, base mergequeue.Base, ru
 func (s *Server) identityProviderFor(provider string) (identity.IdentityProvider, bool) {
 	p, ok := s.configuredIdentityProviders()[provider]
 	return p, ok
+}
+
+// trainState is the speculative train's per-Server state (#5648, S8
+// in-process residuals): the pending branch-deletion set, and per base the
+// last confirmed DepthSignal with its two-read confirmation state (R7).
+type trainState struct {
+	pending *TrainPendingSet
+	// forge is a TEST-ONLY override of the train's forge (nil: cfg.GitHub).
+	forge trainForge
+
+	mu      sync.Mutex
+	signals map[mergequeue.Base]*depthSignalState
+}
+
+// depthSignalState is one base's confirmation state: the confirmed signal
+// and, while a change is unconfirmed, the candidate signal seen once.
+type depthSignalState struct {
+	confirmed mergequeue.DepthSignal
+	pending   *mergequeue.DepthSignal
+}
+
+// depthSignalDecision is observeDepthSignal's verdict for one read.
+type depthSignalDecision struct {
+	// Rebuild: the change is confirmed; the caller calls Rebuild(depth_changed).
+	Rebuild bool
+	// HoldBuild: a change is unconfirmed; the caller builds nothing and
+	// starts no pass this pump, and invalidates nothing.
+	HoldBuild bool
+}
+
+func newTrainState(pending *TrainPendingSet) *trainState {
+	if pending == nil {
+		pending = NewTrainPendingSet()
+	}
+	return &trainState{pending: pending, signals: map[mergequeue.Base]*depthSignalState{}}
+}
+
+// tracked reports whether base holds a depth signal (it was train-tracked
+// earlier in this process).
+func (t *trainState) tracked(base mergequeue.Base) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, ok := t.signals[base]
+	return ok
+}
+
+// observeDepthSignal applies one read of base's DepthSignal (R7 damping):
+//
+//   - the first read is recorded as confirmed; nothing rebuilds;
+//   - a read equal to the confirmed signal clears any unconfirmed change
+//     (recovery rebuilds nothing);
+//   - a Depth change from READABLE inputs (any changed input other than
+//     ProtectionUnreadable / TrainStateUnreadable, e.g. a capability_absent
+//     or stop clamp to 1) rebuilds at once;
+//   - any other change (only the unreadable inputs changed, or inputs changed
+//     at the same Depth) is unconfirmed until the SAME signal is read on two
+//     consecutive reads: the first answers HoldBuild, the second Rebuild.
+func (t *trainState) observeDepthSignal(base mergequeue.Base, sig mergequeue.DepthSignal) depthSignalDecision {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	st, ok := t.signals[base]
+	if !ok {
+		t.signals[base] = &depthSignalState{confirmed: sig}
+		return depthSignalDecision{}
+	}
+	if sig == st.confirmed {
+		st.pending = nil
+		return depthSignalDecision{}
+	}
+	if sig.Depth != st.confirmed.Depth && !onlyUnreadableChanged(st.confirmed.Inputs, sig.Inputs) { // readable depth change: immediate
+		st.confirmed, st.pending = sig, nil
+		return depthSignalDecision{Rebuild: true}
+	}
+	if st.pending != nil && *st.pending == sig { // second consecutive read confirms
+		st.confirmed, st.pending = sig, nil
+		return depthSignalDecision{Rebuild: true}
+	}
+	st.pending = &sig
+	return depthSignalDecision{HoldBuild: true}
+}
+
+// forgetDepthSignal drops base's confirmation state (it left train tracking).
+func (t *trainState) forgetDepthSignal(base mergequeue.Base) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.signals, base)
+}
+
+// onlyUnreadableChanged reports whether a and b differ ONLY in the
+// unreadable inputs (ProtectionUnreadable, TrainStateUnreadable).
+func onlyUnreadableChanged(a, b mergequeue.DepthInputs) bool {
+	a.ProtectionUnreadable, b.ProtectionUnreadable = false, false
+	a.TrainStateUnreadable, b.TrainStateUnreadable = false, false
+	return a == b
 }

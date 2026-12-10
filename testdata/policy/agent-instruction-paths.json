@@ -6,6 +6,13 @@
       "backend/.agents/skills/x/SKILL.md",
       ".Agents/skills/x/SKILL.md",
       "docs/.AGENTS/skills/x/SKILL.md",
+      ".agent/rules/x.md",
+      "backend/.agent/skills/x/SKILL.md",
+      ".Agent/rules/x.md",
+      "_agents/skills/x/SKILL.md",
+      "backend/_AGENTS/skills/x/SKILL.md",
+      "_agent/rules/x.md",
+      "docs/_Agent/rules/x.md",
       ".claude/settings.json",
       "backend/.claude/skills/x/SKILL.md",
       ".CLAUDE/settings.json",
@@ -20,7 +27,9 @@
       "CLAUDE.md",
       "docs/claude.md",
       "CLAUDE.local.md",
-      "web/claude.LOCAL.md"
+      "web/claude.LOCAL.md",
+      "GEMINI.md",
+      "docs/gemini.md"
     ],
     "root_agents": [
       "AGENTS.md"

@@ -140,6 +140,7 @@ With `WithSignalConfinement` composed with the credential and network rules (Dar
 | admitted preview port; forge via the proxy (case `g`) | 200 |
 | the same kill / pkill / killall under the profile rendered WITHOUT the signal section (case `h`, in-test counterfactual) | victim dies |
 | real `claude -p` (2.1.314) and `codex exec` (0.153.4) each running one shell tool call under the composed profile, through the egress proxy (implement-stage smoke, #4855) | exit 0 |
+| real `agy` (1.5.25, macOS 27.2.1 / Darwin 27.2.0, 2026-12-06) running one shell tool call (`echo "sandbox-smoke-ok"`) under `WithSignalConfinement()` + `WithLocalLoopbackIPC()` + `egressproxy` (E120.9 / #6099) | default `DefaultModelHosts`: `egressproxy` denied host-login endpoints (`daily-cloudcode-pa.googleapis.com`, `www.googleapis.com`, `play.googleapis.com`); with `daily-cloudcode-pa.googleapis.com` and `www.googleapis.com` admitted: exit 0 (`status: SUCCESS`), telemetry/avatar hosts (`play.googleapis.com`, `aicode.googleapis.com`, `lh3.googleusercontent.com`) denied; with `WithCredentialDeny({Keychain: true})`: macOS Keychain denied (host Google Account OAuth blocked, confirming `GEMINI_API_KEY` is required for credential-isolated acceptance runs) |
 
 With `SignalProfile()` alone (Darwin 27.0.1, the `signal_only` arm of the same test; same victims, same assertions):
 
@@ -153,10 +154,11 @@ With `SignalProfile()` alone (Darwin 27.0.1, the `signal_only` arm of the same t
 
 Real-CLI smoke under `SignalProfile()` (#4858 step 9; run by hand, not committed). Prompt: one shell call that starts `sleep 30 &`, kills it and echoes the wait status.
 
-| CLI (2026-11-12, macOS 27.0.1) | Runner flags | Own child killed | Session exit; EPERM text in stream | Direct parent-signal check |
+| CLI (date, macOS) | Runner flags | Own child killed | Session exit; EPERM text in stream | Direct parent-signal check |
 |---|---|---|---|---|
-| `claude` 2.1.323 | `--print --verbose --output-format stream-json --dangerously-skip-permissions` | `wait_status=143` | exit 0, result `success`; no `Operation not permitted` | UNOBSERVABLE |
-| `codex` 0.166.0 | `exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check` | `wait_status=143` | exit 0; no `Operation not permitted` | UNOBSERVABLE |
+| `claude` 2.1.323 (2026-11-12, macOS 27.0.1) | `--print --verbose --output-format stream-json --dangerously-skip-permissions` | `wait_status=143` | exit 0, result `success`; no `Operation not permitted` | UNOBSERVABLE |
+| `codex` 0.166.0 (2026-11-12, macOS 27.0.1) | `exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check` | `wait_status=143` | exit 0; no `Operation not permitted` | UNOBSERVABLE |
+| `agy` 1.5.25 (2026-12-06, macOS 27.2.1) | `--print "" --input-format stream-json --output-format stream-json --dangerously-skip-permissions --disable-slash-commands` | `wait_status=143` | exit 0, status `SUCCESS`; no `Operation not permitted` | UNOBSERVABLE |
 
 Claude's first attempt never reached the sandbox: its own tool policy blocks a Bash command that STARTS with `sleep N`, so the recorded row used `true; /bin/sleep 30 & …`. The direct parent-signal check is UNOBSERVABLE, not "no parent signal": the calibration denial (`sandbox-exec -p <SignalProfile> /bin/kill -0 $$` → `Operation not permitted`) did not appear in `/usr/bin/log show --last 1m --style compact --predicate 'eventMessage CONTAINS "deny(1) signal"'`; the predicate's one match was `log`'s own argv line. (Use `/usr/bin/log`: zsh shadows the bare `log` with a builtin; `(deny signal (with report))` is rejected on a deny action.) The behavioural proxy is the normal, EPERM-free session exit above. The live walk's `verify_hint` names the adapter the operator verifies; the other adapter is intentionally unverified live, covered by this smoke and the darwin spawn e2e.
 
@@ -197,6 +199,7 @@ Implement-stage residuals (#4858), each with the kill switch `FISHHAWK_IMPLEMENT
 12. **Nested sandboxes** (residual 1): an operator-enabled Claude Code built-in Bash sandbox breaks, and the acceptance-profile e2es in this package Probe-skip inside a confined shell (a different profile cannot be applied), while a nested IDENTICAL apply is a no-op — so `ProbeSignalConfinement` reports the "not refused" reason there, never a false available.
 13. **Cross-invocation liveness in `scripts/dev` and `scripts/test` reads only `ESRCH` as dead**: a confined shell gets `EPERM` for every pid outside its sandbox, which must read live. Contract: `scripts/README.md`.
 14. **Signal confinement does not protect pid, lease or lock FILES** — the profile has no file rules, so a confined agent can still write them; it only stops the agent signalling the processes they name.
+15. **Antigravity (`agy`) local loopback IPC (`WithLocalLoopbackIPC`, ADR-162 D4 / #6094, #6099).** `agy` spawns an internal `language_server` subprocess on an ephemeral loopback port and writes state (`installation_id`, logs) under `$HOME/.gemini/antigravity-cli/`. For `agent == "antigravity"` acceptance stages, the runner appends `WithLocalLoopbackIPC()`, rendering `(allow network-outbound (remote ip "localhost:*"))` ahead of the explicit port allows while keeping `(deny network-outbound (remote ip "*:*"))`, `WithSignalConfinement`, and `WithCredentialDeny` intact (`$HOME/.gemini/antigravity-cli/` is outside `fileEntries` and stays writable). Verified live on Darwin (`sandbox-exec`, macOS 27.2.1 / Darwin 27.2.0): ephemeral loopback TCP connect and writes under `$HOME/.gemini/antigravity-cli/installation_id` exit `0`, direct public IP connect (`1.1.1.1:443`) fails with `EPERM` (`errno 1`), and real `agy 1.5.25` executes a shell tool call through `egressproxy` under `WithSignalConfinement()` + `WithLocalLoopbackIPC()` (see empirical rows above). Residual: unlike `claude-code` / `codex` (which keep exact per-port loopback allows), an `antigravity` acceptance process can reach other loopback services on the host.
 
 ## Relationship to ADR-063
 

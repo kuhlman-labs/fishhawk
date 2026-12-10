@@ -629,7 +629,7 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 		if s.refuseMergeWindowPassDispatched(w, r, runRow, stage, &postUnlock) { // ADR-156 C1 dispatched-arm window check
 			return
 		}
-		s.writeJSON(w, r, http.StatusOK, s.hostDispatchIdempotent(r, runRow, stage.State, baseBranch))
+		s.writeHostDispatch(w, r, runRow, stageID, s.hostDispatchIdempotent(r, runRow, stage.State, baseBranch))
 		return
 	case run.StageStatePending, run.StageStateAwaitingHostDispatch:
 		// Admissible: mark the spawn. Fall through to the CAS below.
@@ -770,10 +770,15 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 	// --default-host-implement-limit (ADR-154 D2), caps local-implement:<host>
 	// (applyHostImplementCeiling), and a request capacity that differs from
 	// the governing one is answered with capacity_warning on the 200 and on
-	// the queued 409. The resolved provenance (the rung per host-sized group,
-	// the A8 default preview-target included, and on the declaration rung the
-	// declaring token id) is recorded on the queued and admitted audit rows
-	// (hostGroupProvenance, #5672).
+	// the queued 409. The resolved provenance of EVERY group of the set
+	// (stageGroupProvenance: the host rung per host-sized group, the A8
+	// default preview-target included, spec or default for an implement group
+	// the host value does not bind, spec for a repository group; on the
+	// declaration rung the declaring token id; and a stale or dropped host
+	// declaration that did not govern as ignored_declaration) is stamped on
+	// the group requests, so Admit records it on each slot row (ADR-154 D3,
+	// #5745), and is recorded on the queued and admitted audit rows (#5672).
+	// The 200 block and the 409 details carry none of it.
 	var groups []concurrency.GroupRequest
 	var capWarning *hostCapacityWarning
 	var prov map[string]hostLimitProvenance
@@ -782,7 +787,8 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 		limits := s.resolveHostLimits(r.Context(), runRow, host)
 		capWarning = capacityWarning(body.capacity, limits)
 		var rerr error
-		groups, rerr = s.resolveStageConcurrency(r.Context(), runRow, stage, host, limits)
+		var specSized map[string]bool
+		groups, specSized, rerr = s.resolveStageConcurrencySet(r.Context(), runRow, stage, host, limits)
 		groups = applyHostImplementCeiling(groups, host, limits.implementCeiling())
 		grouped = true
 		if rerr != nil {
@@ -794,7 +800,8 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 				map[string]any{"stage_id": stageID.String(), "error": rerr.Error()})
 			return
 		}
-		prov = hostGroupProvenance(groups, host, limits)
+		prov = stageGroupProvenance(groups, host, limits, specSized)
+		groups = withGroupProvenance(groups, prov)
 	}
 	liveCAS, isLiveCAS := s.cfg.RunRepo.(run.StageLiveRunCASTransitioner)
 	switch cas, isCAS := s.cfg.RunRepo.(run.StageCASTransitioner); {
@@ -836,7 +843,7 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 					}
 					// The same idempotent arm as the early dispatched one,
 					// so it carries the all_stop block too (V6b, #5710).
-					s.writeJSON(w, r, http.StatusOK, s.hostDispatchIdempotent(r, runRow, cur.State, baseBranch))
+					s.writeHostDispatch(w, r, runRow, stageID, s.hostDispatchIdempotent(r, runRow, cur.State, baseBranch))
 					return
 				}
 				s.writeError(w, r, http.StatusConflict, "dispatch_not_admissible",
@@ -895,13 +902,41 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 		s.emitHostDispatchAcceptanceAnchor(r.Context(), runID, stage)
 	}
 
-	s.writeJSON(w, r, http.StatusOK, hostDispatchResponse{
+	s.writeHostDispatch(w, r, runRow, stageID, hostDispatchResponse{
 		Transitioned:    true,
 		StageState:      string(updated.State),
 		BaseBranch:      baseBranch,
 		Concurrency:     slot,
 		CapacityWarning: capWarning,
 	})
+}
+
+// writeHostDispatch confirms the local channel before releasing a spawn to the
+// caller. Both a fresh grant and an authorized replay can be the first
+// observation. A queued, stopped or undone grant cannot establish the channel.
+func (s *Server) writeHostDispatch(w http.ResponseWriter, r *http.Request, row *run.Run, stageID uuid.UUID, resp hostDispatchResponse) {
+	if !row.RunnerKindResolved && resp.AllStop == nil && !resp.AllStopUnavailable {
+		resolver, ok := s.cfg.RunRepo.(runnerKindResolver)
+		if !ok {
+			s.writeError(w, r, http.StatusServiceUnavailable, "host_dispatch_unconfigured", "host dispatch requires runner kind resolution", nil)
+			return
+		}
+		res, err := resolver.ResolveRunnerKind(r.Context(), row.ID, run.RunnerKindLocal)
+		if err != nil {
+			// The grant already committed. Replaying the marker retries the
+			// confirmation before authorizing the caller to spawn.
+			s.writeError(w, r, http.StatusInternalServerError, "internal_error", "could not confirm local runner kind", nil)
+			return
+		}
+		s.emitRunnerKindReconcileAudit(r.Context(), row.ID, stageID, res)
+		if res.Mismatch {
+			s.writeError(w, r, http.StatusConflict, "dispatch_not_admissible",
+				"run is locked to a non-local runner_kind; host-dispatch marks a LOCAL host spawn",
+				map[string]any{"run_id": row.ID.String(), "runner_kind": res.Locked})
+			return
+		}
+	}
+	s.writeJSON(w, r, http.StatusOK, resp)
 }
 
 // guardRepositoryAllStop is the marker's repository all stop refusal

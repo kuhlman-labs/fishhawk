@@ -1,0 +1,73 @@
+{
+  "approach": [
+    {
+      "description": "In docs/MVP_SPEC.md §9, add the delegating `deploy` stage line to the `### v1` list using the framing comment's verbatim entry: type: deploy for post-merge release governance, delegating mode only (Fishhawk triggers and monitors an external pipeline, no prod credentials), gates the intent pre-execution, records a signed deploy artifact; governance envelope not deploy mechanics; cites ADR-038, epic #924, workflow-v1 bump, and agentic deferred to ADR-039 / #937.",
+      "step": 1
+    },
+    {
+      "description": "In docs/MVP_SPEC.md §9 `### Explicitly out of scope`, replace the line `- Deploy monitoring, incident response, rollback orchestration (entirely separate product, possibly v2 or never)` (currently line 429) with the framing comment's narrower exclusion: deploy *mechanics* as a product — pipeline logic, prod-credential custody, agentic rollout execution (deferred to ADR-039 / #937), incident response, and standalone rollback/monitoring tooling; Fishhawk does not compete with Argo / Spinnaker / Terraform Cloud / GitHub Environments; refined by ADR-038 — the governed deploy gate + signed record moves into workflow-v1, the deploy mechanics remain out.",
+      "step": 2
+    },
+    {
+      "description": "In docs/MVP_SPEC.md §9 `### Explicitly out of scope`, replace the line `- Custom stage types beyond plan/implement/review` (currently line 430) with the framing comment's replacement: user-extensible / open-ended stage types stay out; the stage set stays a small closed set; ADR-038 adds exactly one (`deploy`) in workflow-v1 — a deliberate closed-set expansion, not a custom-type mechanism; workflow conditionals remain out. Leave the `### v0` line `stage (3 types)` (line 399) UNCHANGED per the framing comment's note.",
+      "step": 3
+    },
+    {
+      "description": "In docs/ARCHITECTURE.md §1, append the framing comment's sentence to the system-summary paragraph after \"…the agent itself is pluggable.\": with ADR-038 (workflow-v1) the envelope extends past merge to a governed `deploy` stage; the invariant holds — Fishhawk holds no deploy logic and no prod credentials, the external pipeline runs under its own identity, and the product surface stays the gate + the signed deploy record, not the deploy mechanics.",
+      "step": 4
+    },
+    {
+      "description": "In docs/ARCHITECTURE.md §4, add a new ordered step 8 after step 7 (Merge, line 66): Deploy (workflow-v1, ADR-038; optional stage) — runs after merge, inverts the pre-merge model (the effect IS the side effect), pre-execution approval gate (approve the intent: this sha → this environment, like a plan gate), pre-flight constraints (allowed_environments, change_freeze, required_upstream) NOT post-hoc against a produced diff, Fishhawk triggers and monitors an external pipeline (delegating mode, no prod credentials) and records a signed `deployment` artifact {environment, ref/sha, external_run_url, outcome, rollback_handle}.",
+      "step": 5
+    },
+    {
+      "description": "In docs/ARCHITECTURE.md §4, amend the failure-category paragraph (line 68, ending \"…Re-execution is allowed for all four; idempotency keys prevent double-fire.\") with the framing comment's note: ADR-038 adds `partial` / `rolled_back` terminal outcomes for the deploy stage; unlike A–D a partially-succeeded deploy is NOT safely re-executable — rollback is an explicit sub-action, not a blind retry; the pre-execution gate + pre-flight constraints are a distinct evaluation point and do not reuse the post-hoc diff-evaluation path.",
+      "step": 6
+    },
+    {
+      "description": "Per the framing comment's item 4, make NO change to the canonical one-liner / head noun (keep 'development'; do not widen to 'delivery' / 'SDLC'). Confirm no such widening was introduced anywhere in the diff.",
+      "step": 7
+    },
+    {
+      "description": "Re-read the full diff of both files against the verbatim draft wording in #925's framing comment to confirm wording fidelity, internal cross-references (§1/§4/§9, ADR-038/#925, ADR-039/#937, epic #924, workflow-v1), and markdown integrity (the new §4 step renumbers cleanly as 8; no duplicate or skipped ordered-list numbers; the failure-category paragraph follows the new step 8).",
+      "step": 8
+    }
+  ],
+  "generated_by": {
+    "agent": "claude",
+    "model": "claude-opus-4-8",
+    "timestamp": "2026-06-27T00:00:00Z"
+  },
+  "plan_version": "standard_v1",
+  "predicted_runtime_confidence": "medium",
+  "predicted_runtime_minutes": 9,
+  "risks_and_assumptions": [
+    "The exact replacement wording is supplied verbatim in #925's framing comment (the delegating-only revision, updated 2026-06-09 and ratified 2026-06-27); the implement stage should paste it rather than paraphrase, since the operator already reviewed this prose at the ADR. Verifiable by diffing the committed text against the comment.",
+    "Assumes the two exclusion lines to be replaced still read exactly as in the current tree — confirmed by grep at plan time: line 429 `- Deploy monitoring, incident response, rollback orchestration (entirely separate product, possibly v2 or never)` and line 430 `- Custom stage types beyond plan/implement/review`. If a sibling E23.x PR edits §9 first, re-locate the lines before substituting.",
+    "Assumes the §4 step list is currently numbered through 7 (Merge) so the deploy step becomes step 8 — confirmed by grep at plan time: step 7 `Merge` at line 66, failure-category paragraph at line 68. If E23.4 / E23.2 land a §4 edit first, renumber accordingly.",
+    "No docs/spec schema or docs/api surface is touched, so the CI schema-sync and redocly API-lint gates are not engaged by this change."
+  ],
+  "scope": {
+    "estimated_lines_changed": 40,
+    "files": [
+      {
+        "operation": "modify",
+        "path": "docs/MVP_SPEC.md"
+      },
+      {
+        "operation": "modify",
+        "path": "docs/ARCHITECTURE.md"
+      }
+    ]
+  },
+  "summary": "Reconcile the canonical docs with ADR-038 (#925, Accepted 2026-06-27, delegating-only). In MVP_SPEC §9: add the governed delegating `deploy` stage to the `### v1` list and replace the two reversed `### Explicitly out of scope` lines (deploy monitoring/incident response/rollback orchestration; custom stage types) with the narrower exclusions ADR-038 actually preserves (deploy *mechanics* / prod-credential custody / agentic rollout deferred to ADR-039 #937; and open-ended/user-extensible stage types — deploy is a deliberate closed-set expansion). In ARCHITECTURE §4: add a post-merge deploy step (step 8) after step 7 (Merge) describing the pre-execution intent gate, pre-flight constraints, the delegating external-pipeline trigger/monitor, the signed `deployment` artifact, and amend the failure-category paragraph for the `partial`/`rolled_back` terminal outcomes; in §1 note the envelope extends past merge while Fishhawk holds no deploy logic or prod credentials. Documentation-only framing pass — no schema, state-machine, or code change. Exact draft wording supplied verbatim in #925's framing comment (delegating-only revision).",
+  "ticket_reference": {
+    "id": "kuhlman-labs/fishhawk#1383",
+    "type": "github_issue",
+    "url": "https://github.com/kuhlman-labs/fishhawk/issues/1383"
+  },
+  "verification": {
+    "rollback_plan": "Revert the PR. The change is purely substitutive/additive doc prose with no schema, code, data, or API dependency — reverting restores the prior §9 / §1 / §4 text with zero runtime or migration impact.",
+    "test_strategy": "Documentation-only change to two agent-consumed Markdown files; there is no compiled artifact or automated test gate for this prose — no docs/spec schema, no docs/api surface, and no Go package is touched, so scripts/test, scripts/sync-schemas, and the redocly API lint do not apply. Done-means is verified by direct review of the rendered diff: (1) grep docs/MVP_SPEC.md §9 to confirm the two reversed exclusion lines are GONE and replaced by the narrower deploy-mechanics and closed-set-expansion exclusions, and that the `### v1` list now carries the delegating deploy line; (2) grep docs/ARCHITECTURE.md to confirm §1 carries the past-merge / no-prod-credentials sentence, §4 carries a step 8 Deploy after step 7 Merge with the pre-execution gate + pre-flight constraints + deployment artifact, and the failure-category paragraph names `partial` / `rolled_back`; (3) confirm the §9 `### v0` `stage (3 types)` line and the canonical one-liner head noun ('development') are both unchanged; (4) eyeball both files for markdown ordered-list / list integrity and no broken intra-doc references. Cross-check every edited sentence against the verbatim draft wording in issue #925's framing comment."
+  }
+}

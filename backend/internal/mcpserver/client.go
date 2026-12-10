@@ -20,6 +20,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/handoverbrief"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/precedent"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/prompt"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
 // apiClient is the MCP server's typed wrapper around the Fishhawk
@@ -2069,9 +2070,10 @@ func (c *apiClient) GetRunCacheEfficiency(ctx context.Context, runID uuid.UUID) 
 // The scalar fields are omitempty so the no-data path — which GetRunCost
 // collapses to a nil pointer — never marshals a half-empty block.
 type RunCost struct {
-	TotalCostUSD float64          `json:"total_cost_usd,omitempty"`
-	Stages       []RunCostStage   `json:"stages,omitempty"`
-	MergedPR     *RunMergedPRCost `json:"merged_pr,omitempty"`
+	OperatorReported *run.OperatorUsageSummary `json:"operator_reported,omitempty"`
+	TotalCostUSD     float64                   `json:"total_cost_usd,omitempty"`
+	Stages           []RunCostStage            `json:"stages,omitempty"`
+	MergedPR         *RunMergedPRCost          `json:"merged_pr,omitempty"`
 }
 
 // RunCostStage is the per-source cost breakdown row (agent / plan_review /
@@ -2085,23 +2087,22 @@ type RunCostStage struct {
 // across every run sharing the PR URL, present only when the run resolved to a
 // merged PR.
 type RunMergedPRCost struct {
-	PullRequestURL     string  `json:"pull_request_url"`
-	CostPerMergedPRUSD float64 `json:"cost_per_merged_pr_usd"`
-	RunCount           int     `json:"run_count"`
+	OperatorReported   *run.OperatorUsageSummary `json:"operator_reported,omitempty"`
+	PullRequestURL     string                    `json:"pull_request_url"`
+	CostPerMergedPRUSD float64                   `json:"cost_per_merged_pr_usd"`
+	RunCount           int                       `json:"run_count"`
 }
 
 // GetRunCost fetches the run's cost summary. The backend returns 200 with an
 // empty object when the run has no cost data; GetRunCost collapses that to
 // (nil, nil) so every caller treats "no data" uniformly by checking for a nil
-// pointer. The presence sentinel is "no per-stage rows AND no merged-PR
-// rollup" — the empty object has neither, while any costed run reports at
-// least one stage, so the empty object never false-collapses a real metric.
+// pointer. Unpriced external turns still carry an operator_reported block.
 func (c *apiClient) GetRunCost(ctx context.Context, runID uuid.UUID) (*RunCost, error) {
 	var rc RunCost
 	if err := c.do(ctx, http.MethodGet, "/v0/runs/"+runID.String()+"/cost", nil, &rc); err != nil {
 		return nil, err
 	}
-	if len(rc.Stages) == 0 && rc.MergedPR == nil {
+	if len(rc.Stages) == 0 && rc.MergedPR == nil && rc.OperatorReported == nil {
 		return nil, nil
 	}
 	return &rc, nil
@@ -3133,6 +3134,33 @@ type StageConcurrency struct {
 	Host             string     `json:"host,omitempty" jsonschema:"while holding: the host label the slot was admitted for"`
 	HeldDispatchedAt *time.Time `json:"held_dispatched_at,omitempty" jsonschema:"while holding: the dispatched_at of the dispatch attempt the slot admitted"`
 	AdmissionNonce   string     `json:"admission_nonce,omitempty" jsonschema:"while holding, and on the host-dispatch admission block: the slot waiter nonce the admitting request carried (absent for a direct fishhawk_dispatch_stage admission). It identifies which waiter's request admitted the stage"`
+	// Groups mirrors the server block's groups (ADR-094 D2): every group of
+	// the stage's set. On the stage reads each entry carries its RECORDED
+	// limit source and ignored declaration (ADR-154 D3, #5745).
+	Groups []stageConcurrencyGroup `json:"groups,omitempty" jsonschema:"every group of the stage's set, in canonical key order, always including host:<host>:capacity; the top-level group, limit, position and holders describe the binding group. Each entry has its own limit: stages in one group may legitimately carry different limits, because each admission is evaluated against the limit its own run resolved"`
+}
+
+// stageConcurrencyGroup mirrors one `groups` entry of the server's Stage
+// concurrency block (server concurrencyGroupState; docs/api/v0.openapi.yaml
+// ConcurrencyGroupState) and of the host-dispatch admission block
+// (ConcurrencyGroupRef: group, scope and limit only). Per-group holders are
+// deliberately not mirrored: the top-level holders name the binding group's.
+// Unexported like campaignItemAwaiting, so the export baseline is unchanged.
+type stageConcurrencyGroup struct {
+	Group              string                         `json:"group" jsonschema:"the canonical group key: host:<host>:capacity, local-implement:<host>, local-verify:<host>, host:<host>:<name> or spec:<repo>:<name>"`
+	Scope              string                         `json:"scope,omitempty" jsonschema:"host | repository | account; absent when the key does not parse"`
+	Limit              int                            `json:"limit" jsonschema:"how many stages this group admits at once, as this stage's own evaluation resolved it"`
+	Position           int                            `json:"position,omitempty" jsonschema:"1-based queue position in this group while awaiting_concurrency_slot; absent while holding"`
+	Source             string                         `json:"source,omitempty" jsonschema:"stage reads only: where limit came from, as recorded on the slot row (a queued stage's latest marker evaluation, a holding stage's admission): spec (the stage's own declared value), declaration (a fresh host-dispatcher declaration), fishhawkd_default (a fishhawkd --default-host-* flag), default (a built-in or stage-type default), or unavailable (a row recorded before the upgrade that started recording it; never reconstructed from the current heartbeat)"`
+	IgnoredDeclaration *concurrencyIgnoredDeclaration `json:"ignored_declaration,omitempty" jsonschema:"stage reads only: a host-dispatcher declaration that did NOT govern limit: reason stale (the exact-account heartbeat was found but not fresh; limit is its value) or dropped (the declaration was cleared at ingest)"`
+}
+
+// concurrencyIgnoredDeclaration mirrors the server's
+// concurrencyIgnoredDeclaration (docs/api/v0.openapi.yaml
+// ConcurrencyIgnoredDeclaration).
+type concurrencyIgnoredDeclaration struct {
+	Reason string `json:"reason" jsonschema:"stale | dropped"`
+	Limit  int    `json:"limit,omitempty" jsonschema:"the stale declaration's value; absent for dropped"`
 }
 
 // waiterLive is the nil-safe read of WaiterLive: absent reads as false, the
@@ -6403,6 +6431,12 @@ type campaignItemAwaiting struct {
 	// stdio overlay's host-local read (#5402); both may be present.
 	HostDispatcher *campaignItemAwaitingHostDispatcher `json:"host_dispatcher,omitempty"`
 	HostDispatch   *hostDispatchObservation            `json:"host_dispatch,omitempty"`
+	// Concurrency mirrors the backend block's concurrency (ADR-154 D3,
+	// #5745): the classified stage's active concurrency slot block with each
+	// group's recorded source, on the status read for a caller that may read
+	// decision sources, while the stage is pending or awaiting_host_dispatch.
+	// The watch status never carries it.
+	Concurrency *StageConcurrency `json:"concurrency,omitempty" jsonschema:"status read only, for a caller that may read decision sources: the pending or awaiting_host_dispatch stage's active concurrency slot block (the stage read's concurrency, groups[].source included); absent when the stage has no active slot row or it could not be read"`
 }
 
 // campaignItemAwaitingHostDispatcher mirrors the backend's
@@ -8498,7 +8532,7 @@ func (c *apiClient) ListRecentRunAudit(ctx context.Context, runID uuid.UUID, lim
 // effective concurrency cap (0 == unlimited). The fishhawk_run_children
 // tool reads it to discover which children to dispatch and at what
 // concurrency — the MCP cannot reach the workflow spec or the
-// FISHHAWK_MAX_PARALLEL_CHILDREN default, so the cap is read from here.
+// FISHHAWKD_MAX_PARALLEL_CHILDREN default, so the cap is read from here.
 type PlanDecomposed struct {
 	ChildRunIDs          []string `json:"child_run_ids"`
 	EffectiveMaxParallel int      `json:"effective_max_parallel"`

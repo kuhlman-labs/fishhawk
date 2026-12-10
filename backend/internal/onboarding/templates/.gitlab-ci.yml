@@ -11,7 +11,7 @@
 #   - FISHHAWK_STAGE_ID     — stage UUID for this dispatch
 #   - FISHHAWK_WORKFLOW_ID  — workflow ID from .fishhawk/workflows.yaml
 #   - FISHHAWK_STAGE        — stage executor ref / agent provider
-#                             (claude-code|codex); defaults to claude-code
+#                             (claude-code|codex|antigravity); defaults to claude-code
 #   - FISHHAWK_PARENT_RUN_ID — decomposition-parent run UUID, set ONLY for
 #                             fan-out children; keys the resource_group guard
 #
@@ -28,6 +28,7 @@
 #                             (masked; the --forge=gitlab push-path credential)
 #   - ANTHROPIC_API_KEY      — forwarded to Claude Code (agent=claude-code)
 #   - OPENAI_API_KEY         — forwarded to the Codex CLI (agent=codex)
+#   - GEMINI_API_KEY         — forwarded to the Antigravity CLI (agent=antigravity)
 
 stages:
   - fishhawk

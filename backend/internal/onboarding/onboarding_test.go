@@ -59,6 +59,9 @@ func TestScaffoldFiles_Content(t *testing.T) {
 	if strings.Contains(string(wf), "uses: ./runner") {
 		t.Errorf("fishhawk.yml references the local ./runner path, not the published action")
 	}
+	if !strings.Contains(string(wf), "gemini-api-key: ${{ secrets.GEMINI_API_KEY }}") {
+		t.Errorf("fishhawk.yml does not forward gemini-api-key secret for antigravity")
+	}
 }
 
 // --- GitLab CI template tests ---
@@ -98,7 +101,7 @@ func TestGitLabCITemplate_ParsesAndInvokesRunner(t *testing.T) {
 	}
 	// The backend-supplied run/stage identifiers are wired through.
 	for _, v := range []string{
-		"$FISHHAWK_RUN_ID", "$FISHHAWK_STAGE_ID", "$FISHHAWK_WORKFLOW_ID", "$FISHHAWK_STAGE",
+		"$FISHHAWK_RUN_ID", "$FISHHAWK_STAGE_ID", "$FISHHAWK_WORKFLOW_ID", "$FISHHAWK_STAGE", "GEMINI_API_KEY",
 	} {
 		if !strings.Contains(s, v) {
 			t.Errorf(".gitlab-ci.yml does not reference %s", v)

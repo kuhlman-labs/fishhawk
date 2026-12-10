@@ -8,8 +8,16 @@ universal DCO, branch and verification rules.
 1. Pick a child issue from Project #7; resolve a blocking ADR before implementing.
 2. Branch from `origin/main`, named for the issue and change (e.g.
    `e97.28-agent-context`). Use a separate checkout when other work is present.
-3. Commit with `git commit -s`, imperative title, no conventional-commits prefix.
-   Preserve real newlines in multiline bodies (a quoted heredoc/file is suitable).
+3. Sign off each commit with `git commit -s`. On human-led and implement runs,
+   use the same Conventional Commits subject for the initial commit and PR title,
+   e.g. `docs(runner): explain how to resume a run`. Use a lowercase type
+   (`feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `perf`, or `build`),
+   an optional lowercase scope, and an imperative description. Aim for 50
+   characters and keep the subject within 72. Mark breaking changes with `!`
+   before the colon or a `BREAKING CHANGE:` footer. After a blank line, explain
+   what changed and why in a short plain-text commit body. Give each follow-up
+   commit its own subject describing that change. Preserve real newlines in
+   multiline messages when scripting Git.
 4. Update the relevant documentation in the same PR:
    - New package, route, env var or flag: an architecture §10 pointer plus the
      owning package contract; operator inputs also belong in the component README.
@@ -29,7 +37,13 @@ universal DCO, branch and verification rules.
    for repository conventions, numbering, parent links and board placement.
    For product friction during a run, use `fishhawk_report_product_issue` with
    the run ID so the diagnostic bundle is redacted and deduplicated.
-6. PR body: `## Summary`, `## Test plan`, optional `## Notes`, `Closes #<issue>`.
+6. Write the PR body in this order. Under `## Summary`, use one to three
+   bullets covering the motivation and main changes. Under `## Test plan`,
+   give reviewers unchecked steps (`- [ ]`) with commands or observable
+   outcomes. Include `## Notes` for deferred work or details a reviewer could
+   otherwise miss. End with `Closes #<issue>` on its own line for full delivery.
+   For partial delivery, end with `Refs #<issue>` and keep closing keywords
+   for that issue out of both the PR description and commit message.
    Use `verify-gate` before push/open; add `frontend-check` for frontend changes.
 7. After merge, inspect parent sub-issue links and tracker Status (not a body
    checklist), update siblings if scope shifted, and record/close resolved ADRs.

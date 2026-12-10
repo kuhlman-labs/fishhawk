@@ -257,7 +257,8 @@ type modelResolvedPayload struct {
 
 // AllowedModels is the per-adapter allowed-model policy sourced from deployment
 // config (ParseAllowedModels). It maps an adapter name (claudecode | codex |
-// anthropic) to the set of model ids the operator permits for that adapter.
+// antigravity | anthropic) to the set of model ids the operator permits for
+// that adapter.
 //
 // An adapter with no configured set — or an empty whole policy — FAILS OPEN:
 // IsAllowed returns true for any model, byte-identical to today's behavior
@@ -288,7 +289,7 @@ func (a AllowedModels) IsAllowed(adapter, model string) bool {
 // ParseAllowedModels parses the per-adapter allowed-model deployment config.
 // The format is a semicolon-separated list of `adapter=model1,model2` groups:
 //
-//	claudecode=claude-opus-4-8,claude-sonnet-4-6;codex=gpt-5.5
+//	claudecode=claude-opus-4-8,claude-sonnet-4-6;codex=gpt-6.2-astra
 //
 // Whitespace around adapters and models is trimmed; empty groups and empty
 // model entries are skipped. An empty/blank input yields an empty policy, which
@@ -359,7 +360,7 @@ func (s *Server) resolveImplementModelForRun(ctx context.Context, runRow *run.Ru
 	}
 	deflt := s.cfg.ImplementModelDefault
 	specModel := specImplementExecutorModel(runRow.WorkflowSpec, runRow.WorkflowID)
-	planModel := s.planImplementModelRecommendation(ctx, runRow.ID)
+	planModel := s.compatiblePlanImplementModel(ctx, runRow)
 	return resolveImplementModel(deflt, specModel, planModel, "")
 }
 
@@ -545,26 +546,84 @@ func (s *Server) fixupResolvedModelFromAudit(ctx context.Context, runID, stageID
 func (s *Server) gateResolveImplementModel(ctx context.Context, runRow *run.Run, operator string) ResolvedModel {
 	deflt := s.cfg.ImplementModelDefault
 	specModel := specImplementExecutorModel(runRow.WorkflowSpec, runRow.WorkflowID)
-	planModel := s.planImplementModelRecommendation(ctx, runRow.ID)
+	planModel := s.compatiblePlanImplementModel(ctx, runRow)
 	return resolveImplementModel(deflt, specModel, planModel, strings.TrimSpace(operator))
+}
+
+// compatiblePlanImplementModel reads the run's advisory plan
+// model_recommendation.implement_model and drops it when the deployment has no
+// explicit allow-list configured for the implement adapter AND the model id
+// belongs to a known incompatible vendor family (e.g. a `claude-*`
+// recommendation on an `antigravity` or `codex` implement stage, #6132).
+//
+// When the deployment configures an explicit allow-list for that adapter, the
+// recommendation passes through untouched so checkPlanModelAllowed surfaces
+// 422 plan_invalid_model with source="plan" as configured. Operator overrides
+// never pass through this helper.
+func (s *Server) compatiblePlanImplementModel(ctx context.Context, runRow *run.Run) string {
+	planModel := s.planImplementModelRecommendation(ctx, runRow.ID)
+	if planModel == "" {
+		return ""
+	}
+	adapter := adapterForImplementAgent(specImplementExecutorAgent(runRow.WorkflowSpec, runRow.WorkflowID))
+	if len(s.cfg.ImplementAllowedModels[adapter]) > 0 {
+		return planModel
+	}
+	if advisoryPlanModelMatchesAdapter(adapter, planModel) {
+		return planModel
+	}
+	if s.cfg.Logger != nil {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "model policy: ignoring advisory plan model_recommendation incompatible with implement executor",
+			slog.String("run_id", runRow.ID.String()),
+			slog.String("adapter", adapter),
+			slog.String("plan_model", planModel),
+		)
+	}
+	return ""
+}
+
+// advisoryPlanModelMatchesAdapter reports whether an advisory plan
+// model_recommendation is compatible with the resolved implement adapter when
+// no explicit operator allow-list is configured (#6132). Only cross-vendor
+// mismatches between known model-id prefixes (`claude-`, `gpt-`, `gemini-`)
+// are rejected so custom/synthetic model IDs and future vendor aliases remain
+// unaffected.
+func advisoryPlanModelMatchesAdapter(adapter, model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" {
+		return true
+	}
+	switch adapter {
+	case "antigravity":
+		return !strings.HasPrefix(m, "claude-") && !strings.HasPrefix(m, "gpt-")
+	case "codex":
+		return !strings.HasPrefix(m, "claude-") && !strings.HasPrefix(m, "gemini-")
+	case "claudecode":
+		return !strings.HasPrefix(m, "gemini-") && !strings.HasPrefix(m, "gpt-")
+	default:
+		return true
+	}
 }
 
 // adapterForImplementAgent maps an implement stage's executor.agent id to the
 // AllowedModels adapter key the gate validates against. The workflow spec's
-// implement executor names the agent id ("claude-code" | "codex"; runner
-// --agent default is "claude-code"), while the allow-list — and the reviewer
-// `provider` vocabulary — key on the adapter name ("claudecode" | "codex" |
-// "anthropic"). An empty/absent agent therefore maps to "claudecode" (the
-// default spawn's adapter); an unrecognized id passes through verbatim so a
-// future agent keys its own configured set rather than silently failing open
-// under a mismatched key. This is the deterministic bridge that keeps the gate
-// validating against the operator's configured set for the run's real adapter.
+// implement executor names the agent id ("claude-code" | "codex" |
+// "antigravity"; runner --agent default is "claude-code"), while the allow-list
+// — and the reviewer `provider` vocabulary — key on the adapter name
+// ("claudecode" | "codex" | "antigravity" | "anthropic"). An empty/absent agent
+// therefore maps to "claudecode" (the default spawn's adapter); an unrecognized
+// id passes through verbatim so a future agent keys its own configured set
+// rather than silently failing open under a mismatched key. This is the
+// deterministic bridge that keeps the gate validating against the operator's
+// configured set for the run's real adapter.
 func adapterForImplementAgent(agent string) string {
 	switch strings.TrimSpace(agent) {
 	case "", "claude-code", "claudecode":
 		return "claudecode"
 	case "codex":
 		return "codex"
+	case "antigravity":
+		return "antigravity"
 	default:
 		return strings.TrimSpace(agent)
 	}

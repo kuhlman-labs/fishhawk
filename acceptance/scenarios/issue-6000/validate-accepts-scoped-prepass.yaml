@@ -1,0 +1,14 @@
+id: scenario:issue-6000/validate-accepts-scoped-prepass
+statement: '`fishhawk validate` exits 0 on a workflow-v2 document whose implement stage declares executor.verify.scoped_prepass as each of auto, always and never.'
+verify_hint: 'CLI exit code: run the built `fishhawk validate <file>` on three fixture documents differing only in the scoped_prepass value; each exits 0.'
+steps: 'Built the CLI from the sanctioned checkout 8bbd6abb6 (cd cli && go build -o /tmp/fhacc6000/bin/fishhawk ./cmd/fishhawk). Wrote sp_auto.yaml, sp_lc_always.yaml and sp_never.yaml: version "2", workflow wf, stages plan (id plan, agent claude-code) and implement (id implement, agent claude-code, verify {command: go test ./..., scoped_prepass: <value>}), differing only in the value. Ran fishhawk validate on each. Cross-check against the running target: POST /mcp tools/call fishhawk_validate {workflow_spec: <doc>} with a run-bound fhm_ token from a plan-gate-parked seed.'
+assertions:
+    expected: exit 0 for each of auto, always and never
+    observed_at_record: 'The CLI prints ''<file>: OK'' and exits 0 for auto, always and never. The backend fishhawk_validate returns diagnostics [] for all three.'
+    repro_handle: /tmp/fhacc6000/bin/fishhawk validate /tmp/fhacc6000/sp_never.yaml
+origin:
+    issue: 6000
+    pr: 6073
+    run_id: 2a1de52c-5e78-4eac-9c68-88fe95ee2d0c
+    head_sha: 8bbd6abb6a498e0fc8b28feec64c9099f19cbe0e
+    recorded_at: 2026-12-04T17:37:47Z

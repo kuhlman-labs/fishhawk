@@ -117,7 +117,8 @@ deployment serves more than one account.
 | `FISHHAWK_ACCEPTANCE_NET_SANDBOX` | `runner/cmd/fishhawk-runner/acceptancesandbox.go:64` | Runner supply | acceptance network-sandbox posture |
 | `FISHHAWK_AGENT_BIN` | `runner/cmd/fishhawk-runner/agentbin.go:32` | Runner supply | agent CLI binary override |
 | `FISHHAWK_AGENT_ENV_<NAME>` | `runner/internal/agentenv/agentenv.go:272`; members: `FISHHAWK_AGENT_ENV_GOFLAGS`, `FISHHAWK_AGENT_ENV_AWS_BEARER_TOKEN_BEDROCK` | Runner supply (transport) | transport: passes `<NAME>` into the agent environment; payload classified by D1 (model auth and proxies are supply; a repository toolchain setting such as `GOFLAGS` is demand and waits on Direction (e)) |
-| `FISHHAWK_CODEX_BIN` | `runner/cmd/fishhawk-runner/agentbin.go:32` | Runner supply | Codex CLI binary override |
+| `FISHHAWK_ANTIGRAVITY_BIN` | `runner/cmd/fishhawk-runner/agentbin.go:25` | Runner supply | Antigravity (`agy`) CLI binary override (ADR-162 D1) |
+| `FISHHAWK_CODEX_BIN` | `runner/cmd/fishhawk-runner/agentbin.go:23` | Runner supply | Codex CLI binary override |
 | `FISHHAWK_DEPLOYMENT_PROFILE` | `runner/cmd/fishhawk-runner/gateisolation.go:541` | Runner supply | runner deployment profile |
 | `FISHHAWK_FIXUP_RESUME` | `runner/cmd/fishhawk-runner/fixupresume.go:234` | Runner supply | operator switch: fix-up session resume opt-in |
 | `FISHHAWK_FORGE_WRITES` | `runner/cmd/fishhawk-runner/forgewrites.go:158` | Runner supply | `deny` refuses forge writes from this runner process |
@@ -152,6 +153,9 @@ colocated runner host and apply only when the resolved deployment is `local`.
 | `FISHHAWKD_ALERT_REPLAY_WINDOW` | `backend/cmd/fishhawkd/serve.go:2169` | Server configuration | timestamp tolerance of the alert ingress (flag `--alert-replay-window`) |
 | `FISHHAWKD_ALERT_SOURCES_FILE` | `backend/cmd/fishhawkd/serve.go:2166` | Server configuration, seed (D5) | alert sources the alert ingress accepts (flag `--alert-sources-file`) |
 | `FISHHAWKD_ANTHROPIC_API_KEY` | `backend/cmd/fishhawkd/serve.go:2273` | Server configuration | Anthropic API key for plan-review agent invocations (flag `--anthropic-api-key`) |
+| `FISHHAWKD_ANTIGRAVITY_BINARY` | `backend/cmd/fishhawkd/serve.go:2366` | Server configuration | executable name or path for the Antigravity reviewer CLI (flag `--antigravity-reviewer-binary`) |
+| `FISHHAWKD_ANTIGRAVITY_MODEL` | `backend/cmd/fishhawkd/serve.go:2369` | Server configuration | model the Antigravity reviewer runs, passed to `agy --model` (flag `--antigravity-reviewer-model`) |
+| `FISHHAWKD_ANTIGRAVITY_REASONING_EFFORT` | `backend/cmd/fishhawkd/serve.go:2372` | Server configuration | reasoning effort passed to the Antigravity reviewer via `agy --effort` (flag `--antigravity-reviewer-effort`) |
 | `FISHHAWKD_AUTO_START_RUNNER_KIND` | `backend/cmd/fishhawkd/serve.go:2163` | Server configuration, seed (D5) | runner_kind both auto-start paths mint runs with (flag `--auto-start-runner-kind`) |
 | `FISHHAWKD_CODEX_BINARY` | `backend/cmd/fishhawkd/serve.go:2291` | Server configuration | executable name or path for the Codex reviewer CLI (flag `--codex-reviewer-binary`) |
 | `FISHHAWKD_CODEX_MODEL` | `backend/cmd/fishhawkd/serve.go:2294` | Server configuration | model the Codex reviewer runs, passed to `codex exec --model`, and recorded for its invocations (flag `--codex-reviewer-model`) |
@@ -160,6 +164,7 @@ colocated runner host and apply only when the resolved deployment is `local`.
 | `FISHHAWKD_DEFAULT_HOST_CAPACITY` | `backend/cmd/fishhawkd/serve.go:2345` | Server configuration | host capacity when no fresh heartbeat declares one (flag `--default-host-capacity`) |
 | `FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS` | `backend/cmd/fishhawkd/serve.go:2623` | Server configuration | host group limits when no fresh heartbeat declares them |
 | `FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT` | `backend/cmd/fishhawkd/serve.go:2354` | Server configuration | host implement limit when no fresh heartbeat declares one (flag `--default-host-implement-limit`) |
+| `FISHHAWKD_ENABLE_ANTIGRAVITY_REVIEWER` | `backend/cmd/fishhawkd/serve.go:2363` | Server configuration | opt-in Antigravity plan review (flag `--enable-antigravity-reviewer`) |
 | `FISHHAWKD_ENABLE_CAMPAIGN_DRIVER` | `backend/cmd/fishhawkd/serve.go:2139` | Server configuration | start the campaign-driver ticker (flag `--enable-campaign-driver`) |
 | `FISHHAWKD_ENABLE_CHILD_COMPLETION_SWEEPER` | `backend/cmd/fishhawkd/serve.go:2133` | Server configuration | start the child-completion sweeper (flag `--enable-child-completion-sweeper`) |
 | `FISHHAWKD_ENABLE_CODEX_REVIEWER` | `backend/cmd/fishhawkd/serve.go:2288` | Server configuration | opt-in Codex plan review (flag `--enable-codex-reviewer`) |
@@ -175,6 +180,7 @@ colocated runner host and apply only when the resolved deployment is `local`.
 | `FISHHAWKD_ENABLE_SLA_TIMER` | `backend/cmd/fishhawkd/serve.go:2066` | Server configuration | start the approval SLA timeout ticker (flag `--enable-sla-timer`) |
 | `FISHHAWKD_ENABLE_STALL_WATCH` | `backend/cmd/fishhawkd/serve.go:2085` | Server configuration | start the stall watch ticker (flag `--enable-stall-watch`) |
 | `FISHHAWKD_EXTERNAL_URL` | `backend/cmd/fishhawkd/serve.go:2270` | Server configuration | operator-facing root URL used in links (flag `--external-url`) |
+| `FISHHAWKD_GEMINI_API_KEY` | `backend/cmd/fishhawkd/serve.go:2375` | Server configuration | Gemini API key forwarded as GEMINI_API_KEY to the Antigravity reviewer subprocess (flag `--gemini-api-key`) |
 | `FISHHAWKD_GITHUB_API_URL` | `backend/cmd/fishhawkd/serve.go:1991` | Server configuration | GitHub REST + App API base URL (flag `--github-api-url`) |
 | `FISHHAWKD_GITHUB_APP_ID` | `backend/cmd/fishhawkd/serve.go:1976` | Server configuration | GitHub App numeric ID (flag `--github-app-id`) |
 | `FISHHAWKD_GITHUB_APP_PRIVATE_KEY_FILE` | `backend/cmd/fishhawkd/serve.go:1979` | Server configuration | path to the GitHub App's PEM-encoded RSA private key (flag `--github-app-private-key-file`) |

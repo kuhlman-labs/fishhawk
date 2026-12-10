@@ -7,8 +7,9 @@
 // sides can never drift to different numbers for the same usage.
 //
 // The table is a point-in-time snapshot keyed by model family,
-// covering the Anthropic (claude-*) and OpenAI (gpt-*) families in
-// active use. Model vendors change published prices over time, so any
+// covering the Anthropic (claude-*), OpenAI (gpt-*), and Google
+// (gemini-*) families in active use. Model vendors change published
+// prices over time, so any
 // value derived from this table is an ESTIMATE — see AsOf for the
 // snapshot date. An unknown model id returns ok=false and a zero cost
 // rather than a guess, so a future model the table doesn't know about
@@ -21,7 +22,7 @@ import "strings"
 // AsOf is the date the price table was last reconciled against
 // published vendor pricing. Surfaced alongside any rolled cost so
 // consumers can label the figure as an estimate of a known vintage.
-const AsOf = "2026-11-10"
+const AsOf = "2026-12-05"
 
 // rate is the per-token price for a single model family, in US
 // dollars. Vendors publish per-million-token prices; we store the
@@ -88,13 +89,27 @@ func perMillionCache(input, output, cacheRead, cacheWrite float64) rate {
 //	Sonnet 5      2   / 10 / 0.2  / 2.5    (Anthropic Sonnet 5 + 5.5)
 //	Haiku         1   / 5  / 0.1  / 1.25   (Anthropic)
 //	gpt-5.5       5   / 30 / 0.5  / 5      (OpenAI standard short-context)
-//	gpt-5.6-sol   4   / 20  / 0.4  / 5      (OpenAI 5.6 flagship; promo price "through at least 2026-11-21")
+//	gpt-5.6-sol   5   / 30  / 0.5  / 6.25   (OpenAI 5.6 flagship)
 //	gpt-5.6-terra 2   / 12  / 0.2  / 2.5    (OpenAI 5.6 balanced)
 //	gpt-5.6-luna  0.2 / 1.2 / 0.02 / 0.25   (OpenAI 5.6 cost-optimized)
+//	gpt-6.2-astra 8   / 40  / 0.4  / 10     (OpenAI 6.2 flagship)
+//	gpt-6.2-sol   2   / 10  / 0.1  / 2.5    (OpenAI 6.2 balanced)
+//	gpt-6.1-terra 1   / 5   / 0.05 / 1.25   (OpenAI 6.1)
 //	gpt-6-astra   10  / 50  / 1.0  / 12.5   (OpenAI 6 flagship)
 //	gpt-6.1-sol   2   / 10  / 0.1  / 2.5    (OpenAI 6.1 near-flagship)
 //	gpt-6-sol     2   / 10  / 0.2  / 2.5    (OpenAI 6, superseded by 6.1-sol)
 //	gpt-6-luna    0.1 / 0.5 / 0.01 / 0.125  (OpenAI 6 cost-optimized)
+//	gemini-4-carbon              4    / 20   / 0.2   / 0  (Google Gemini 4 flagship; implicit cache 0.05x)
+//	gemini-4-argon               4    / 20   / 0.2   / 0  (Google Gemini 4 flagship; implicit cache 0.05x)
+//	gemini-4-neon                3    / 15   / 0.15  / 0  (Google Gemini 4 balanced; implicit cache 0.05x)
+//	gemini-4-hydrogen            1.5  / 7.5  / 0.075 / 0  (Google Gemini 4 fast; implicit cache 0.05x)
+//	gemini-pro-orchestrator      4    / 20   / 0.2   / 0  (Antigravity Carbon/Argon orchestrator alias)
+//	gemini-pro-orchestrator-neon 3    / 15   / 0.15  / 0  (Antigravity Neon orchestrator alias)
+//	gemini-3.1-pro               2    / 12   / 0.2   / 0  (Google Gemini 3.1 Pro, <=200K; cache 0.1x)
+//	gemini-3-pro                 2    / 12   / 0.2   / 0  (Google Gemini 3 Pro, <=200K; cache 0.1x)
+//	gemini-3-flash               0.5  / 3    / 0.05  / 0  (Google Gemini 3 Flash; cache 0.1x)
+//	gemini-2.5-pro               1.25 / 10   / 0.125 / 0  (Google Gemini 2.5 Pro, <=200K; cache 0.1x)
+//	gemini-2.5-flash             0.3  / 2.5  / 0.03  / 0  (Google Gemini 2.5 Flash; cache 0.1x)
 //
 // The Anthropic cache rates are the 5-minute-TTL baseline (#1343):
 // cache READ = 0.1x the family input rate, cache WRITE = 1.25x the
@@ -114,11 +129,9 @@ func perMillionCache(input, output, cacheRead, cacheWrite float64) rate {
 // discount ($1/1M against $10/1M input) and its cache WRITE the 1.25x
 // premium ($12.50/1M). Either way the codex adapter maps cache writes
 // to 0, so every gpt cacheWrite rate is effectively unexercised in the
-// reviewer path. The gpt-6 Sol / Luna tiers follow the same 0.1x read /
-// 1.25x write convention, except gpt-6.1-sol, which reads at 0.05x
-// ($0.10/1M against $2/1M input). The gpt-5.6 tiers were repriced after
-// launch (Terra and Luna on 2026-07-30, Sol on 2026-08-21 — Sol's cut is
-// promotional, so re-check it after 2026-11-21).
+// reviewer path. GPT-6.1 Terra and Sol and both GPT-6.2 tiers use
+// a 0.05x cache read rate and the standard 30-minute cache write rate.
+// Source: https://developers.openai.com/api/docs/pricing
 //
 // Family-key convention: Anthropic keys are the tier stem (claude-opus,
 // claude-fable) so every dated point release inherits the tier price; a
@@ -127,49 +140,57 @@ func perMillionCache(input, output, cacheRead, cacheWrite float64) rate {
 // longest-prefix lookup. claude-sonnet-5 deliberately covers both Sonnet 5
 // and Sonnet 5.5 (same price); claude-opus-5 needs no key of its own
 // because it keeps the stem's 5/25 price.
-// OpenAI's gpt-5.6 splits into distinctly-priced tiers, so each is keyed
-// by its full tier id (gpt-5.6-sol / gpt-5.6-terra / gpt-5.6-luna) — a
-// bare gpt-5.6 would mis-price the other two; the gpt-6 tiers are keyed
-// the same way (gpt-6-sol / gpt-6.1-sol / gpt-6-luna). gpt-6-astra is the OpenAI
-// model dispatched today (.fishhawk/workflows.yaml pins it at both codex
-// reviewer sites since #3234); the whole gpt-5.6 tier set (Sol / Terra /
-// Luna), the gpt-6 Sol / Luna tiers and gpt-5.5 (retiring 2026-10-14) are
-// retained as future-swap insurance so a model swap can't silently record
-// $0.
+// OpenAI keys include the full tier ID because the tiers have different
+// prices. Older IDs remain available for explicit model selections.
 //
-// LONG-CONTEXT SURCHARGE — stated, NOT implemented. GPT-6 Astra bills
-// any request whose input exceeds 272K tokens at 2x the input and cache
-// rates and 1.5x the output rate, applied to the FULL request. This
-// registry prices every request at the base rate, so a hypothetical
-// over-threshold request would be UNDER-priced by those multipliers.
-// Observed evidence (not a universal claim): the only Astra call sites
-// in the shipped workflow are the two reviewer stages; the observed
-// plan-review request on run 12aaac69 was 26,853 input tokens; implement
-// reviews carry a diff and are larger, but have not been measured.
-// Implementing the surcharge correctly needs a per-provider-request
-// usage split that the codex/claudecode/anthropic adapters do not yet
-// report — an invocation-wide aggregate spanning several turns cannot
-// decide the per-request threshold.
+// Gemini 4 models support implicit context caching only at a 95% discount
+// (cache READ = 0.05x input, no separate cache-write fee, so cacheWrite = 0).
+// Gemini 2.5 / 3 models price cached reads at a 90% discount (0.1x input) with
+// no per-token cache-write fee. Gemini 4 output rates already include thinking
+// tokens (matching agy stream-json usage, ADR-162 D2). Antigravity's
+// gemini-pro-orchestrator* aliases route to the underlying Gemini 4 tiers and
+// are priced at their target tier's list rate (gemini-pro-orchestrator covers
+// Carbon and Argon at 4/20; gemini-pro-orchestrator-neon overrides for Neon at
+// 3/15). Claude models exposed via agy (claude-opus-5-5-*, claude-sonnet-5-5-*)
+// inherit the existing Anthropic prefixes above.
+//
+// Rates are standard short-context estimates (<=272K for GPT-6 Astra; <=200K
+// for Gemini 2.5 Pro and Gemini 3 / 3.1 Pro). See README.md for the
+// limitations of pricing aggregated usage.
 var familyRates = map[string]rate{
-	"claude-opus":       perMillionCache(5, 25, 0.5, 6.25),
-	"claude-opus-5-5":   perMillionCache(4, 20, 0.2, 5),
-	"claude-fable":      perMillionCache(10, 50, 1, 12.5),
-	"claude-fable-5-1":  perMillionCache(10, 50, 0.25, 12.5),
-	"claude-fable-5-2":  perMillionCache(8, 40, 0.2, 10),
-	"claude-mythos-5":   perMillionCache(10, 50, 1, 12.5),
-	"claude-mythos-5-1": perMillionCache(10, 50, 0.25, 12.5),
-	"claude-mythos-5-2": perMillionCache(8, 40, 0.2, 10),
-	"claude-sonnet":     perMillionCache(3, 15, 0.3, 3.75),
-	"claude-sonnet-5":   perMillionCache(2, 10, 0.2, 2.5),
-	"claude-haiku":      perMillionCache(1, 5, 0.1, 1.25),
-	"gpt-5.5":           perMillionCache(5, 30, 0.5, 5),
-	"gpt-5.6-sol":       perMillionCache(4, 20, 0.4, 5),
-	"gpt-5.6-terra":     perMillionCache(2, 12, 0.2, 2.5),
-	"gpt-5.6-luna":      perMillionCache(0.2, 1.2, 0.02, 0.25),
-	"gpt-6-astra":       perMillionCache(10, 50, 1, 12.5),
-	"gpt-6-sol":         perMillionCache(2, 10, 0.2, 2.5),
-	"gpt-6.1-sol":       perMillionCache(2, 10, 0.1, 2.5),
-	"gpt-6-luna":        perMillionCache(0.1, 0.5, 0.01, 0.125),
+	"claude-opus":                  perMillionCache(5, 25, 0.5, 6.25),
+	"claude-opus-5-5":              perMillionCache(4, 20, 0.2, 5),
+	"claude-fable":                 perMillionCache(10, 50, 1, 12.5),
+	"claude-fable-5-1":             perMillionCache(10, 50, 0.25, 12.5),
+	"claude-fable-5-2":             perMillionCache(8, 40, 0.2, 10),
+	"claude-mythos-5":              perMillionCache(10, 50, 1, 12.5),
+	"claude-mythos-5-1":            perMillionCache(10, 50, 0.25, 12.5),
+	"claude-mythos-5-2":            perMillionCache(8, 40, 0.2, 10),
+	"claude-sonnet":                perMillionCache(3, 15, 0.3, 3.75),
+	"claude-sonnet-5":              perMillionCache(2, 10, 0.2, 2.5),
+	"claude-haiku":                 perMillionCache(1, 5, 0.1, 1.25),
+	"gpt-5.5":                      perMillionCache(5, 30, 0.5, 5),
+	"gpt-5.6-sol":                  perMillionCache(5, 30, 0.5, 6.25),
+	"gpt-5.6-terra":                perMillionCache(2, 12, 0.2, 2.5),
+	"gpt-5.6-luna":                 perMillionCache(0.2, 1.2, 0.02, 0.25),
+	"gpt-6.2-astra":                perMillionCache(8, 40, 0.4, 10),
+	"gpt-6.2-sol":                  perMillionCache(2, 10, 0.1, 2.5),
+	"gpt-6.1-terra":                perMillionCache(1, 5, 0.05, 1.25),
+	"gpt-6-astra":                  perMillionCache(10, 50, 1, 12.5),
+	"gpt-6-sol":                    perMillionCache(2, 10, 0.2, 2.5),
+	"gpt-6.1-sol":                  perMillionCache(2, 10, 0.1, 2.5),
+	"gpt-6-luna":                   perMillionCache(0.1, 0.5, 0.01, 0.125),
+	"gemini-4-carbon":              perMillionCache(4, 20, 0.2, 0),
+	"gemini-4-argon":               perMillionCache(4, 20, 0.2, 0),
+	"gemini-4-neon":                perMillionCache(3, 15, 0.15, 0),
+	"gemini-4-hydrogen":            perMillionCache(1.5, 7.5, 0.075, 0),
+	"gemini-pro-orchestrator":      perMillionCache(4, 20, 0.2, 0),
+	"gemini-pro-orchestrator-neon": perMillionCache(3, 15, 0.15, 0),
+	"gemini-3.1-pro":               perMillionCache(2, 12, 0.2, 0),
+	"gemini-3-pro":                 perMillionCache(2, 12, 0.2, 0),
+	"gemini-3-flash":               perMillionCache(0.5, 3, 0.05, 0),
+	"gemini-2.5-pro":               perMillionCache(1.25, 10, 0.125, 0),
+	"gemini-2.5-flash":             perMillionCache(0.3, 2.5, 0.03, 0),
 }
 
 // Cost returns the estimated US-dollar cost of an invocation that
