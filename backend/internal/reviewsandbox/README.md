@@ -1,8 +1,9 @@
 # reviewsandbox
 
 Constrains what a local review adapter (`backend/internal/codex`,
-`backend/internal/claudecode`) hands its reviewer subprocess: a scrubbed child
-environment (`Env`) and an exported, read-only source tree (`ExportTree`).
+`backend/internal/claudecode`, `backend/internal/antigravity`) hands its
+reviewer subprocess: a scrubbed child environment (`Env`) and an exported,
+read-only source tree (`ExportTree`).
 Both exist to bound what a tool-enabled reviewer — which processes untrusted
 diff and issue text — can reach. Introduced by #2486 (E48.59).
 
@@ -26,6 +27,9 @@ Per-adapter allow-lists (exported vars):
 - `ClaudeAllow` = Base + `ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
   ANTHROPIC_BASE_URL CLAUDE_CONFIG_DIR` (credential, endpoint, config dir).
 - `CodexAllow` = Base + `OPENAI_API_KEY OPENAI_BASE_URL CODEX_HOME`.
+- `AntigravityAllow` = Base + `GEMINI_API_KEY AGY_CLI_DISABLE_AUTO_UPDATE
+  AGY_PROJECT` (exact names only; `~/.gemini` auth config is resolved via
+  `HOME` from `BaseAllow`).
 
 Anything a specific deployment additionally needs — Bedrock/Vertex routing vars,
 an unusual CA-bundle var — is named EXPLICITLY via
@@ -122,17 +126,18 @@ local-only `rev-parse` silently degraded every such review to diff-only.
   the sandbox skip and the implement gate cannot disagree;
   `TestExtractTar_SkipsSharedFixtureProbes` drives every probe of the shared
   fixture `testdata/policy/agent-instruction-classes.json` through the
-  extractor. Enumerated against both CLIs' documented discovery: `AGENTS.md` and
-  `AGENTS.override.md` (codex — the `.override.` variant is codex's local-only
-  override, checked BEFORE `AGENTS.md` at each directory level, so it loads as an
-  instruction exactly like `AGENTS.md`; its omission was the reopened C1 bypass
-  in the #2486 fix-up), `CLAUDE.md` and `CLAUDE.local.md` (claude-code), at ANY
-  depth, plus everything under a `.claude/` or `.codex/` directory (the CLIs'
-  config/state dirs: settings, commands, agents, skills, `config.toml`) or an
-  `.agents/` directory (the cross-tool Agent Skills path codex scans for
-  `.agents/skills/*/SKILL.md` at every level up to the repo root; skipped
-  wholesale, not just `skills/`, so a later discovery path there is closed by
-  default). Every match is case-insensitive: the tree lands on the host
+  extractor. Enumerated against supported CLIs' documented discovery: `AGENTS.md`
+  and `AGENTS.override.md` (codex — the `.override.` variant is codex's
+  local-only override, checked BEFORE `AGENTS.md` at each directory level, so it
+  loads as an instruction exactly like `AGENTS.md`; its omission was the
+  reopened C1 bypass in the #2486 fix-up), `CLAUDE.md` and `CLAUDE.local.md`
+  (claude-code), and `GEMINI.md` (Antigravity / `agy`; ADR-162 D5), at ANY
+  depth, plus everything under a `.claude/` or `.codex/` directory (those CLIs'
+  config/state dirs: settings, commands, agents, skills, `config.toml`), an
+  `.agents/` directory (the cross-tool Agent Skills path scanned by codex and
+  Antigravity), or Antigravity's workspace customization directory aliases
+  (`.agent/`, `_agents/`, `_agent/`), all skipped wholesale so a later discovery
+  path under any of them is closed by default. Every match is case-insensitive: the tree lands on the host
   filesystem, and on a case-insensitive one (macOS APFS) a CLI opening
   `.agents/skills` or `AGENTS.md` resolves to a tracked `.Agents/` or
   `agents.md`. This
@@ -297,22 +302,22 @@ no plausible reason to roll back, and it stands on its own merits.
 `GET /v0/onboarding/readiness` carries a deployment-scoped `review_grounding`
 rung, rendered by `fishhawk doctor` and by the `fishhawk_doctor` MCP tool, that
 reports whether grounding is on AND restates the per-adapter read bounds in the
-table below — `confined` on codex, `blocklist` on claude — verbatim, never
-collapsed into one word. The rung is a READOUT, not a policy change: the default
-stays FALSE, and the CLI renders `off` at status `ok` with a hint rather than a
-warning, so a correctly configured deployment is not nagged and the doctor's exit
-code does not move. Its adapter table is a STATIC restatement of what
-`confine.go` ships, not a live probe — if the posture below changes, the table
-drifts silently unless updated, which is why the backend resolver test pins the
-exact two-row vocabulary and the honest-label invariant (the claude row is never
-labelled confinement). Contract: `backend/internal/server/README.md`
-§ "Review-grounding rung".
+table below — `confined` on codex, `blocklist` on claude and antigravity —
+verbatim, never collapsed into one word. The rung is a READOUT, not a policy
+change: the default stays FALSE, and the CLI renders `off` at status `ok` with a
+hint rather than a warning, so a correctly configured deployment is not nagged
+and the doctor's exit code does not move. Its adapter table is a STATIC
+restatement of what `confine.go` ships, not a live probe — if the posture below
+changes, the table drifts silently unless updated, which is why the backend
+resolver test pins the exact three-row vocabulary and the honest-label invariant
+(neither the claude nor the antigravity row is ever labelled confinement).
+Contract: `backend/internal/server/README.md` § "Review-grounding rung".
 
-## Reviewer read bounds (#2522) — TWO mechanisms, NOT the same strength
+## Reviewer read bounds (#2522, #6098) — NOT the same strength
 
 `Env` scrubs the child ENVIRONMENT and `ExportTree` bounds what the reviewer is
 POINTED at. Neither bounds what a tool-enabled reviewer can ASK the filesystem
-for. `confine.go` adds that bound — **per adapter, and the two are not
+for. `confine.go` adds that bound — **per adapter, and the bounds are not
 equivalent**. This asymmetry is load-bearing and is never collapsed into one
 word here or in `docs/ARCHITECTURE.md`:
 
@@ -320,6 +325,7 @@ word here or in `docs/ARCHITECTURE.md`:
 |---|---|---|---|
 | codex | `confined` permission profile in a synthesized `CODEX_HOME`, selected by `--profile confined` | OS-level, deny-by-default ALLOWLIST (an out-of-tree read returns EPERM, `Operation not permitted` — not a model refusal) | **confinement** |
 | claude | `--disallowed-tools` rules over a FIXED set of credential roots | TOOL layer, BLOCKLIST | **defence-in-depth, NOT confinement** |
+| antigravity | `--sandbox` plus `--settings permissions.deny` rules (`read_file(<root>/)`, `read_file(<root>)`, `command(*)`, `write_file(*)`) over the same FIXED set of credential roots (pinned against `agy 1.5.25`) | TOOL layer, BLOCKLIST (`--sandbox` only sandboxes shell commands; `read_file` runs in-process) | **defence-in-depth, NOT confinement** |
 
 ### codex: the synthesized confined `CODEX_HOME`
 

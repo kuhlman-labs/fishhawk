@@ -2,9 +2,11 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,9 +15,14 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/signing"
 )
@@ -365,7 +372,15 @@ func TestMergeCandidateTrainReport_AnchorRefusals(t *testing.T) {
 				!strings.HasPrefix(rows[0].Reason, tc.wantReasonPrefix+":") {
 				t.Fatalf("rows = %+v, want one not_executed %s row", rows, tc.wantReasonPrefix)
 			}
+			// A train row is read only on its own three-part key (#5648); the
+			// depth-1 reader is fenced from it.
 			v, err := f.s.newestMergeCandidateVerdict(t.Context(), f.runID, mcvHead)
+			if !tc.depthOne {
+				if err != nil || v != nil {
+					t.Errorf("depth-1 newest verdict = %+v, %v; want none (train rows are fenced)", v, err)
+				}
+				v, err = f.s.newestTrainCandidateVerdict(t.Context(), f.runID, mcvHead, mcvCandidateID, mcvDiffBase)
+			}
 			if err != nil || v == nil || v.Result == mergeCandidateResultPassed {
 				t.Errorf("newest verdict = %+v, %v; want a non-passed verdict", v, err)
 			}
@@ -536,4 +551,522 @@ func TestPromptRender_TrainPassServesAnchorsUngated(t *testing.T) {
 	if live := f.s.resolveMergeCandidateVerifyTrigger(t.Context(), f.runID, f.impl.ID); live == nil || live.CandidateID != mcvCandidateID {
 		t.Errorf("live trigger = %+v, want still live after the preview", live)
 	}
+}
+
+// --- #5648 slice 0b: the verify path -----------------------------------------
+
+// trainTriggerRowsFor counts the trigger rows naming candidateID.
+func trainTriggerRowsFor(t *testing.T, au *auditFake, candidateID string) int {
+	t.Helper()
+	n := 0
+	for _, row := range mcvTriggerRows(au) {
+		if decodeTrigger(t, row.Payload).CandidateID == candidateID {
+			n++
+		}
+	}
+	return n
+}
+
+// notExecutedRows counts the not_executed verdict rows.
+func notExecutedRows(au *auditFake) int {
+	n := 0
+	for _, p := range mcvVerdictRows(au) {
+		if p.Result == mergeCandidateResultNotExecuted {
+			n++
+		}
+	}
+	return n
+}
+
+// TestBeginMergeCandidateVerifyPass_ConcurrentTrainStartsOneTrigger is S2's
+// server half: two concurrent train starts for one candidate. The seam parks
+// the FIRST start after its live-trigger read until the second has also read
+// (or 500 ms elapse). With the fence the second start cannot read inside the
+// first's interval, so exactly one trigger, one re-open and no not_executed
+// row land. Without it both read no live trigger, both append, and the
+// loser's re-open refusal settles the winner's trigger reopen_failed.
+func TestBeginMergeCandidateVerifyPass_ConcurrentTrainStartsOneTrigger(t *testing.T) {
+	f := newMCVFixture(t, mcvUndelegatedSpecYAML)
+	var mu sync.Mutex
+	reads := 0
+	second := make(chan struct{})
+	trainStartAfterLiveRead = func() {
+		mu.Lock()
+		reads++
+		n := reads
+		mu.Unlock()
+		if n == 1 {
+			select {
+			case <-second:
+			case <-time.After(500 * time.Millisecond):
+			}
+			return
+		}
+		if n == 2 {
+			close(second)
+		}
+	}
+	t.Cleanup(func() { trainStartAfterLiveRead = nil })
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = f.s.beginMergeCandidateVerifyPass(context.Background(), f.runID, trainParams(mcvHead, mcvCandidateID), mcvOperator())
+		}()
+		time.Sleep(20 * time.Millisecond)
+	}
+	wg.Wait()
+	if n := trainTriggerRowsFor(t, f.au, mcvCandidateID); n != 1 {
+		t.Errorf("train trigger rows for the candidate = %d, want exactly 1", n)
+	}
+	if n := notExecutedRows(f.au); n != 0 {
+		t.Errorf("not_executed rows = %d, want 0 (no reopen_failed settle consumed the winner's trigger)", n)
+	}
+	if live, err := f.s.liveMergeCandidateTrigger(context.Background(), f.runID, f.impl.ID); err != nil || live == nil || live.payload.CandidateID != mcvCandidateID {
+		t.Errorf("live trigger = %+v err = %v, want the candidate's pass live", live, err)
+	}
+	if got := f.stageState(t); got != run.StageStatePending {
+		t.Errorf("implement state = %q, want pending (re-opened once)", got)
+	}
+}
+
+// stageState reads the implement stage's state under the repo lock.
+func (f *mcvFixture) stageState(t *testing.T) run.StageState {
+	t.Helper()
+	f.repo.mu.Lock()
+	defer f.repo.mu.Unlock()
+	return f.impl.State
+}
+
+// TestBeginMergeCandidateVerifyPass_TrainStartFenceBusyTransient: a train
+// start whose implement stage fence is held answers Transient and writes
+// nothing. Mutation: fall through on a busy fence -> a trigger row appears.
+func TestBeginMergeCandidateVerifyPass_TrainStartFenceBusyTransient(t *testing.T) {
+	f := newMCVFixture(t, mcvUndelegatedSpecYAML)
+	_, unlock, ok := f.s.tryHoldStageAdmission(context.Background(), f.impl.ID, time.Second)
+	if !ok {
+		t.Fatal("fence not acquired")
+	}
+	defer unlock()
+	start, refusal := f.begin(trainParams(mcvHead, mcvCandidateID))
+	if start != nil || refusal == nil || !refusal.Transient || !strings.Contains(refusal.Reason, "admission fence is busy") {
+		t.Fatalf("start=%+v refusal=%+v, want the Transient busy-fence refusal", start, refusal)
+	}
+	if n := len(mcvTriggerRows(f.au)); n != 0 {
+		t.Errorf("trigger rows = %d, want 0 (nothing written)", n)
+	}
+	if got := f.stageState(t); got != run.StageStateAwaitingApproval {
+		t.Errorf("implement state = %q, want awaiting_approval (untouched)", got)
+	}
+}
+
+// TestBeginMergeCandidateVerifyPass_TrainVerdictKeyedOnCandidate: a train
+// start reuses only a verdict on its own three-part key (ADR-150 D3).
+func TestBeginMergeCandidateVerifyPass_TrainVerdictKeyedOnCandidate(t *testing.T) {
+	const otherBase = "4444444444444444444444444444444444444444"
+	passed := func(candidate, diffBase string) mergeCandidateVerifiedPayload {
+		return mergeCandidateVerifiedPayload{HeadSHA: mcvHead, Cause: mergeCandidateCauseTrainCandidate,
+			VerifyCommand: mcvCommand, Result: mergeCandidateResultPassed, OutputUntrusted: true,
+			CandidateID: candidate, DiffBaseSHA: diffBase}
+	}
+	t.Run("another candidate or diff base is never reused", func(t *testing.T) {
+		f := newMCVFixture(t, mcvUndelegatedSpecYAML)
+		id := f.impl.ID
+		f.appendRow(&id, CategoryMergeCandidateVerified, passed(mcvCandidateID, mcvDiffBase))
+		f.appendRow(&id, CategoryMergeCandidateVerified, passed(mcvOtherCandidateID, otherBase))
+		start, refusal := f.begin(trainParams(mcvHead, mcvOtherCandidateID))
+		if refusal != nil || start == nil || start.State != mergeCandidateStateInFlight || !start.Triggered {
+			t.Fatalf("start=%+v refusal=%+v, want a fresh pass (no verdict on the key (C, B, original diff base))", start, refusal)
+		}
+	})
+	t.Run("the identical key is reused", func(t *testing.T) {
+		f := newMCVFixture(t, mcvUndelegatedSpecYAML)
+		id := f.impl.ID
+		f.appendRow(&id, CategoryMergeCandidateVerified, passed(mcvCandidateID, mcvDiffBase))
+		start, refusal := f.begin(trainParams(mcvHead, mcvCandidateID))
+		if refusal != nil || start == nil || start.State != mergeCandidateStatePassed || start.Triggered {
+			t.Fatalf("start=%+v refusal=%+v, want the recorded passed verdict", start, refusal)
+		}
+	})
+	t.Run("a depth-1 start never reads a train verdict", func(t *testing.T) {
+		f := newMCVFixture(t, mcvUndelegatedSpecYAML)
+		id := f.impl.ID
+		f.appendRow(&id, CategoryMergeCandidateVerified, passed(mcvCandidateID, mcvDiffBase))
+		start, refusal := f.start(t, mcvHead, mergeCandidateCauseBaseAdvance, mcvOperator())
+		if refusal != nil || start == nil || !start.Triggered {
+			t.Fatalf("start=%+v refusal=%+v, want a fresh depth-1 pass (the train row is fenced)", start, refusal)
+		}
+	})
+	t.Run("a live pass for another diff base is not in_flight", func(t *testing.T) {
+		f := newMCVFixture(t, mcvUndelegatedSpecYAML)
+		id := f.impl.ID
+		tr := trainTrigger(mcvHead, mcvCandidateID)
+		tr.DiffBaseSHA = otherBase
+		f.appendRow(&id, CategoryStageMergeCandidateVerifyTriggered, tr)
+		f.impl.State = run.StageStatePending
+		start, refusal := f.begin(trainParams(mcvHead, mcvCandidateID))
+		if start != nil && start.State == mergeCandidateStateInFlight {
+			t.Fatalf("start = %+v: a live pass on another diff base answered in_flight", start)
+		}
+		if refusal == nil {
+			t.Fatal("refusal = nil, want the prior-state refusal")
+		}
+	})
+}
+
+// seedPendingTrainPass seeds a live train trigger on a re-opened stage in state.
+func (f *mcvFixture) seedPendingTrainPass(state run.StageState) {
+	id := f.impl.ID
+	f.appendRow(&id, CategoryStageMergeCandidateVerifyTriggered, trainTrigger(mcvOtherHead, mcvCandidateID))
+	f.repo.mu.Lock()
+	f.impl.State = state
+	f.repo.mu.Unlock()
+}
+
+// TestBeginMergeCandidateVerifyPass_SupersedesUndispatchedTrainTrigger is R5:
+// a depth-1 start against an UNDISPATCHED train pass settles it
+// superseded_by_head_of_line and appends the depth-1 trigger. Mutation:
+// delete the arm -> the non-transient "in state pending" refusal.
+func TestBeginMergeCandidateVerifyPass_SupersedesUndispatchedTrainTrigger(t *testing.T) {
+	for _, state := range []run.StageState{run.StageStatePending, run.StageStateAwaitingHostDispatch} {
+		t.Run(string(state), func(t *testing.T) {
+			f := newMCVFixture(t, mcvUndelegatedSpecYAML)
+			f.seedPendingTrainPass(state)
+			start, refusal := f.start(t, mcvHead, mergeCandidateCauseBaseAdvance, mcvOperator())
+			if refusal != nil || start == nil || !start.Triggered {
+				t.Fatalf("start=%+v refusal=%+v, want the depth-1 trigger appended", start, refusal)
+			}
+			rows := mcvVerdictRows(f.au)
+			if len(rows) != 1 || rows[0].Result != mergeCandidateResultNotExecuted || rows[0].CandidateID != mcvCandidateID ||
+				!strings.HasPrefix(rows[0].Reason, mergeCandidateReasonSupersededByHeadOfLine+":") {
+				t.Fatalf("verdict rows = %+v, want the train trigger settled %s", rows, mergeCandidateReasonSupersededByHeadOfLine)
+			}
+			live, err := f.s.liveMergeCandidateTrigger(context.Background(), f.runID, f.impl.ID)
+			if err != nil || live == nil || live.payload.isTrain() || live.payload.ExpectedHeadSHA != mcvHead {
+				t.Errorf("live trigger = %+v err = %v, want the depth-1 trigger for the head", live, err)
+			}
+		})
+	}
+	t.Run("busy fence is Transient and writes nothing", func(t *testing.T) {
+		f := newMCVFixture(t, mcvUndelegatedSpecYAML)
+		f.seedPendingTrainPass(run.StageStatePending)
+		_, unlock, ok := f.s.tryHoldStageAdmission(context.Background(), f.impl.ID, time.Second)
+		if !ok {
+			t.Fatal("fence not acquired")
+		}
+		defer unlock()
+		before := len(mcvTriggerRows(f.au))
+		start, refusal := f.start(t, mcvHead, mergeCandidateCauseBaseAdvance, mcvOperator())
+		if start != nil || refusal == nil || !refusal.Transient {
+			t.Fatalf("start=%+v refusal=%+v, want Transient", start, refusal)
+		}
+		if n := len(mcvTriggerRows(f.au)); n != before || len(mcvVerdictRows(f.au)) != 0 {
+			t.Errorf("trigger rows = %d (want %d), verdict rows = %d (want 0)", n, before, len(mcvVerdictRows(f.au)))
+		}
+	})
+	// An unfinished settle (the not_executed record append fails) is a
+	// Transient refusal naming the step and its error, and starts no depth-1
+	// pass. Mutation: ignore the settle step -> a depth-1 trigger appended.
+	t.Run("unfinished settle is Transient and starts no depth-1 pass", func(t *testing.T) {
+		f := newMCVFixture(t, mcvUndelegatedSpecYAML)
+		f.seedPendingTrainPass(run.StageStatePending)
+		f.au.appendErrCategory = CategoryMergeCandidateVerified
+		before := len(mcvTriggerRows(f.au))
+		start, refusal := f.start(t, mcvHead, mergeCandidateCauseBaseAdvance, mcvOperator())
+		if start != nil || refusal == nil || !refusal.Transient {
+			t.Fatalf("start=%+v refusal=%+v, want Transient", start, refusal)
+		}
+		for _, want := range []string{mcvCandidateID, "record_failed: ", "no depth-1 pass was started for " + mcvHead} {
+			if !strings.Contains(refusal.Reason, want) {
+				t.Errorf("refusal reason = %q, want it to carry %q", refusal.Reason, want)
+			}
+		}
+		if n := len(mcvTriggerRows(f.au)); n != before || len(mcvVerdictRows(f.au)) != 0 {
+			t.Errorf("trigger rows = %d (want %d), verdict rows = %d (want 0)", n, before, len(mcvVerdictRows(f.au)))
+		}
+		if got := f.stageState(t); got != run.StageStatePending {
+			t.Errorf("implement state = %q, want pending (untouched)", got)
+		}
+	})
+}
+
+// TestBeginMergeCandidateVerifyPass_TransientOnRunningTrainTrigger is R5's
+// other arm: a dispatched or running train pass makes a depth-1 start
+// Transient (the admission un-admits to held), never pass_not_startable.
+// Mutation: delete the arm -> Transient false.
+func TestBeginMergeCandidateVerifyPass_TransientOnRunningTrainTrigger(t *testing.T) {
+	for _, state := range []run.StageState{run.StageStateDispatched, run.StageStateRunning} {
+		t.Run(string(state), func(t *testing.T) {
+			f := newMCVFixture(t, mcvUndelegatedSpecYAML)
+			f.seedPendingTrainPass(state)
+			before := len(mcvTriggerRows(f.au))
+			start, refusal := f.start(t, mcvHead, mergeCandidateCauseBaseAdvance, mcvOperator())
+			if start != nil || refusal == nil || !refusal.Transient {
+				t.Fatalf("start=%+v refusal=%+v, want a Transient refusal", start, refusal)
+			}
+			if n := len(mcvTriggerRows(f.au)); n != before || len(mcvVerdictRows(f.au)) != 0 {
+				t.Errorf("rows written: triggers %d (want %d), verdicts %d (want 0)", n, before, len(mcvVerdictRows(f.au)))
+			}
+			if got := f.stageState(t); got != state {
+				t.Errorf("implement state = %q, want %q (untouched)", got, state)
+			}
+		})
+	}
+}
+
+// trainCapSpy is a TrainStore spy for the R2 guard: only the three methods
+// the guard and the record call are implemented.
+type trainCapSpy struct {
+	mergequeue.Store
+	mergequeue.TrainStore
+	trainFound bool
+	stored     *mergequeue.CapabilityReading
+	recorded   []mergequeue.TrainCapability
+	reads      int
+	trainErr   error // returned by Train
+	recordErr  error // returned by RecordCapabilityOutcome (after recording)
+}
+
+func (s *trainCapSpy) Train(context.Context, mergequeue.Base) (mergequeue.Train, bool, error) {
+	s.reads++
+	return mergequeue.Train{}, s.trainFound, s.trainErr
+}
+
+func (s *trainCapSpy) CapabilityOutcome(context.Context, string, string) (mergequeue.CapabilityReading, bool, error) {
+	s.reads++
+	if s.stored == nil {
+		return mergequeue.CapabilityReading{}, false, nil
+	}
+	return *s.stored, true, nil
+}
+
+func (s *trainCapSpy) RecordCapabilityOutcome(_ context.Context, _ mergequeue.Base, o mergequeue.TrainCapability) (bool, error) {
+	s.recorded = append(s.recorded, o)
+	return s.recordErr == nil, s.recordErr
+}
+
+// trainCapGetRunErrRepo fails GetRun while every other method reads through.
+type trainCapGetRunErrRepo struct{ run.Repository }
+
+func (trainCapGetRunErrRepo) GetRun(context.Context, uuid.UUID) (*run.Run, error) {
+	return nil, errors.New("injected run read failure")
+}
+
+// TestMergeCandidateTrain_DepthOneCapabilityWritesNoTrainRow is R2: a depth-1
+// repository's capability-advertising pass records nothing (no
+// merge_queue_trains row); the guard's three arms each admit the record.
+// Mutation: drop the guard -> one record on the depth-1 arm.
+func TestMergeCandidateTrain_DepthOneCapabilityWritesNoTrainRow(t *testing.T) {
+	depthOne := trainTrigger(mcvHead, "")
+	depthOne.Cause, depthOne.DiffBaseSHA = mergeCandidateCauseBaseAdvance, ""
+	t.Run("depth-1 spec, no train row, no stored absent: nothing recorded", func(t *testing.T) {
+		f := newMCVFixture(t, mcvUndelegatedSpecYAML)
+		spy := &trainCapSpy{stored: &mergequeue.CapabilityReading{Outcome: mergequeue.CapabilityPresent}}
+		f.s.cfg.MergeQueue = spy
+		f.s.recordTrainCapabilityOutcome(context.Background(), f.runID, depthOne, mergeCandidateResultPassed, "", mergeCandidateTrainCapabilityPresent)
+		if len(spy.recorded) != 0 {
+			t.Fatalf("recorded = %v, want none (a depth-1 repository creates no train row)", spy.recorded)
+		}
+	})
+	t.Run("an existing train row admits the record", func(t *testing.T) {
+		f := newMCVFixture(t, mcvUndelegatedSpecYAML)
+		spy := &trainCapSpy{trainFound: true}
+		f.s.cfg.MergeQueue = spy
+		f.s.recordTrainCapabilityOutcome(context.Background(), f.runID, depthOne, mergeCandidateResultPassed, "", mergeCandidateTrainCapabilityPresent)
+		if !reflect.DeepEqual(spy.recorded, []mergequeue.TrainCapability{mergequeue.CapabilityPresent}) {
+			t.Fatalf("recorded = %v, want [present]", spy.recorded)
+		}
+	})
+	t.Run("a stored absent outcome admits a present record", func(t *testing.T) {
+		f := newMCVFixture(t, mcvUndelegatedSpecYAML)
+		spy := &trainCapSpy{stored: &mergequeue.CapabilityReading{Outcome: mergequeue.CapabilityAbsent}}
+		f.s.cfg.MergeQueue = spy
+		f.s.recordTrainCapabilityOutcome(context.Background(), f.runID, depthOne, mergeCandidateResultFailed, "", mergeCandidateTrainCapabilityPresent)
+		if !reflect.DeepEqual(spy.recorded, []mergequeue.TrainCapability{mergequeue.CapabilityPresent}) {
+			t.Fatalf("recorded = %v, want [present]", spy.recorded)
+		}
+	})
+	// Best effort: a run read, train read or record error is WARN-logged and
+	// swallowed. Mutation: drop a branch's return -> a nil dereference, or
+	// a record after a failed read.
+	t.Run("read and record errors are logged and swallowed", func(t *testing.T) {
+		for name, c := range map[string]struct {
+			runErr    bool
+			spy       *trainCapSpy
+			wantLog   string
+			wantCount int
+		}{
+			"run read fails":     {runErr: true, spy: &trainCapSpy{trainFound: true}, wantLog: "reading the run failed"},
+			"train read fails":   {spy: &trainCapSpy{trainErr: errors.New("injected train read failure")}, wantLog: "reading the train state failed"},
+			"record write fails": {spy: &trainCapSpy{trainFound: true, recordErr: errors.New("injected record failure")}, wantLog: "recording the capability outcome failed", wantCount: 1},
+		} {
+			t.Run(name, func(t *testing.T) {
+				f := newMCVFixture(t, mcvUndelegatedSpecYAML)
+				f.s.cfg.MergeQueue = c.spy
+				if c.runErr {
+					f.s.cfg.RunRepo = trainCapGetRunErrRepo{f.repo}
+				}
+				logs := f.captureLogs()
+				f.s.recordTrainCapabilityOutcome(context.Background(), f.runID, depthOne, mergeCandidateResultPassed, "", mergeCandidateTrainCapabilityPresent)
+				if len(c.spy.recorded) != c.wantCount {
+					t.Errorf("recorded = %v, want %d record(s)", c.spy.recorded, c.wantCount)
+				}
+				if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), c.wantLog) ||
+					!strings.Contains(logs.String(), "the capability outcome was not recorded") {
+					t.Errorf("log = %q, want a WARN naming %q", logs.String(), c.wantLog)
+				}
+			})
+		}
+	})
+	t.Run("a declared depth above 1 admits the record without a store read", func(t *testing.T) {
+		spy := &trainCapSpy{}
+		ok, err := trainCapabilityRecordMatters(context.Background(), spy, &run.Run{WorkflowSpec: []byte(depthSpec3)},
+			mergequeue.Base{Repo: "x/y", BaseRef: mcvBaseRef})
+		if err != nil || !ok || spy.reads != 0 {
+			t.Fatalf("matters = %v err = %v reads = %d, want true from the spec alone", ok, err, spy.reads)
+		}
+	})
+}
+
+// TestMergeCandidateTrain_CapabilityAbsentStoredClampsDepth is R2's absent
+// half: a train pass refused to an incapable runner, or a train not_executed
+// naming the capability, records absent (so ADR-150 D1 clamps the base); a
+// not_executed pass advertising present records nothing (it proves nothing).
+// Mutation: delete the record call -> nothing recorded.
+func TestMergeCandidateTrain_CapabilityAbsentStoredClampsDepth(t *testing.T) {
+	train := trainTrigger(mcvHead, mcvCandidateID)
+	cases := map[string]struct {
+		result, reason, capability string
+		want                       []mergequeue.TrainCapability
+	}{
+		"refused row stamped absent": {mergeCandidateResultNotExecuted, "capability_absent: x", mergeCandidateTrainCapabilityAbsent,
+			[]mergequeue.TrainCapability{mergequeue.CapabilityAbsent}},
+		"runner_capability_missing reason": {mergeCandidateResultNotExecuted, mergeCandidateReasonRunnerCapabilityMissing + ": x", "",
+			[]mergequeue.TrainCapability{mergequeue.CapabilityAbsent}},
+		"executed pass advertising present": {mergeCandidateResultPassed, "", mergeCandidateTrainCapabilityPresent,
+			[]mergequeue.TrainCapability{mergequeue.CapabilityPresent}},
+		"not_executed advertising present records nothing": {mergeCandidateResultNotExecuted, "head_moved: x", mergeCandidateTrainCapabilityPresent, nil},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newMCVFixture(t, mcvUndelegatedSpecYAML)
+			spy := &trainCapSpy{trainFound: true}
+			f.s.cfg.MergeQueue = spy
+			f.s.recordTrainCapabilityOutcome(context.Background(), f.runID, train, c.result, c.reason, c.capability)
+			if !reflect.DeepEqual(spy.recorded, c.want) {
+				t.Fatalf("recorded = %v, want %v", spy.recorded, c.want)
+			}
+		})
+	}
+	t.Run("through the report handler", func(t *testing.T) {
+		f := newMCVShipFixture(t, mcvUndelegatedSpecYAML)
+		f.startTrainRunning(t)
+		spy := &trainCapSpy{trainFound: true}
+		f.s.cfg.MergeQueue = spy
+		launched := 0
+		prev := trainVerdictPumpLaunch
+		trainVerdictPumpLaunch = func(*Server, context.Context, mergequeue.Base) { launched++ }
+		t.Cleanup(func() { trainVerdictPumpLaunch = prev })
+		w, _ := shipPRRequestWithCapabilities(t, f,
+			mcvTrainReportBody(mcvHead, mergeCandidateResultPassed, "", "ok", mcvCandidateID, mcvDiffBase), trainRunnerCapabilities)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d:\n%s", w.Code, w.Body.String())
+		}
+		if !reflect.DeepEqual(spy.recorded, []mergequeue.TrainCapability{mergequeue.CapabilityPresent}) || launched != 1 {
+			t.Fatalf("recorded = %v launched = %d, want [present] and one pump launch", spy.recorded, launched)
+		}
+	})
+}
+
+// activeForRunSpy counts the queue verdict hook's entry reads; it answers a
+// LIVE entry anchored at the train trigger's expected head, so the hook would
+// act on it if it ran.
+type activeForRunSpy struct {
+	mergequeue.Store
+	mu    sync.Mutex
+	calls int
+}
+
+func (s *activeForRunSpy) ActiveForRun(_ context.Context, runID uuid.UUID) (mergequeue.Status, bool, error) {
+	s.mu.Lock()
+	s.calls++
+	s.mu.Unlock()
+	return mergequeue.Status{}, false, nil
+}
+
+// TestMergeCandidateTrainWire_VerdictHookSkipped: a train verdict never
+// reaches mergeCandidateQueueOnVerdict (it keys only on the live entry's
+// anchored head, so a train red would eject the live entry). Mutation: delete
+// the skip -> the hook reads the run's entry.
+func TestMergeCandidateTrainWire_VerdictHookSkipped(t *testing.T) {
+	for _, result := range []string{mergeCandidateResultPassed, mergeCandidateResultFailed, mergeCandidateResultNotExecuted} {
+		t.Run(result, func(t *testing.T) {
+			f := newMCVShipFixture(t, mcvUndelegatedSpecYAML)
+			f.startTrainRunning(t)
+			spy := &activeForRunSpy{}
+			f.s.cfg.MergeQueue = spy
+			prev := trainVerdictPumpLaunch
+			trainVerdictPumpLaunch = func(*Server, context.Context, mergequeue.Base) {}
+			t.Cleanup(func() { trainVerdictPumpLaunch = prev })
+			w, _ := shipPRRequestWithCapabilities(t, f,
+				mcvTrainReportBody(mcvHead, result, "verify_failed", "out", mcvCandidateID, mcvDiffBase), trainRunnerCapabilities)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d:\n%s", w.Code, w.Body.String())
+			}
+			if spy.calls != 0 {
+				t.Errorf("verdict hook entry reads = %d, want 0 (a train verdict never reaches the queue verdict hook)", spy.calls)
+			}
+			if n := len(auditEntries(f.au, CategoryMergeQueueEjected)); n != 0 {
+				t.Errorf("merge_queue_ejected rows = %d, want 0", n)
+			}
+		})
+	}
+	t.Run("depth-1 contrast reaches the hook", func(t *testing.T) {
+		f := newMCVShipFixture(t, mcvUndelegatedSpecYAML)
+		f.startRunning(t, mcvHead)
+		spy := &activeForRunSpy{}
+		f.s.cfg.MergeQueue = spy
+		shipPRRequestWithCapabilities(t, f, mcvReportBody(mcvHead, mergeCandidateResultFailed, "verify_failed", "red"), "")
+		if spy.calls != 1 {
+			t.Fatalf("verdict hook entry reads = %d, want 1 (the fixture reaches the hook for a depth-1 verdict)", spy.calls)
+		}
+	})
+}
+
+// TestMergeCandidateTrainWire_PumpLaunchedAfterStageRestore is S3's handler
+// half: the train pump is launched only after the implement stage is back at
+// its gate, never while it is running (FixupStage refuses a running stage).
+// Mutation: move the launch above settleMergeCandidateVerifyStage.
+func TestMergeCandidateTrainWire_PumpLaunchedAfterStageRestore(t *testing.T) {
+	f := newMCVShipFixture(t, mcvUndelegatedSpecYAML)
+	f.startTrainRunning(t)
+	var seen []run.StageState
+	var bases []mergequeue.Base
+	prev := trainVerdictPumpLaunch
+	trainVerdictPumpLaunch = func(_ *Server, _ context.Context, b mergequeue.Base) {
+		seen = append(seen, f.stageState(t, f.impl.ID))
+		bases = append(bases, b)
+	}
+	t.Cleanup(func() { trainVerdictPumpLaunch = prev })
+	w, _ := shipPRRequestWithCapabilities(t, f,
+		mcvTrainReportBody(mcvHead, mergeCandidateResultFailed, "verify_failed", "red", mcvCandidateID, mcvDiffBase), trainRunnerCapabilities)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d:\n%s", w.Code, w.Body.String())
+	}
+	if len(seen) != 1 || seen[0] != run.StageStateAwaitingApproval {
+		t.Fatalf("stage state at pump launch = %v, want exactly [awaiting_approval] (restored before the launch)", seen)
+	}
+	if bases[0].BaseRef != mcvBaseRef || bases[0].Repo != "x/y" {
+		t.Errorf("pumped base = %+v, want the run's repo on the trigger's base ref", bases[0])
+	}
+	t.Run("a depth-1 verdict launches no train pump", func(t *testing.T) {
+		g := newMCVShipFixture(t, mcvUndelegatedSpecYAML)
+		g.startRunning(t, mcvHead)
+		n := len(seen)
+		shipPRRequestWithCapabilities(t, g, mcvReportBody(mcvHead, mergeCandidateResultPassed, "", "ok"), "")
+		if len(seen) != n {
+			t.Errorf("pump launches = %d, want %d", len(seen), n)
+		}
+	})
 }

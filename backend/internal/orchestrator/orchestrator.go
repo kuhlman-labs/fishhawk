@@ -476,17 +476,32 @@ const (
 // orchestrator is intended to be called from a request handler,
 // not from a background loop.
 func (o *Orchestrator) Advance(ctx context.Context, runID uuid.UUID) (Outcome, error) {
-	return o.advance(ctx, runID, false)
+	return o.advance(ctx, runID, false, nil)
 }
 
 // InitializeHumanReviewFirst only initializes the first human review. Unlike
 // Advance, it cannot dispatch a later stage if another publisher parks the
 // review between the caller's eligibility check and this fresh repository read.
 func (o *Orchestrator) InitializeHumanReviewFirst(ctx context.Context, runID uuid.UUID) (Outcome, error) {
-	return o.advance(ctx, runID, true)
+	return o.advance(ctx, runID, true, nil)
 }
 
-func (o *Orchestrator) advance(ctx context.Context, runID uuid.UUID, firstHumanReviewOnly bool) (Outcome, error) {
+// AdvanceRetriedStage also returns the dispatch disposition of the requested
+// stage. A walk that advanced a different stage or reached a gate leaves it
+// empty. Capture it during dispatch because the host can claim a park before
+// the retry handler reads the stage back.
+func (o *Orchestrator) AdvanceRetriedStage(ctx context.Context, runID, stageID uuid.UUID) (run.StageState, error) {
+	receipt := retryDispatch{stageID: stageID}
+	_, err := o.advance(ctx, runID, false, &receipt)
+	return receipt.state, err
+}
+
+type retryDispatch struct {
+	stageID uuid.UUID
+	state   run.StageState
+}
+
+func (o *Orchestrator) advance(ctx context.Context, runID uuid.UUID, firstHumanReviewOnly bool, retry *retryDispatch) (Outcome, error) {
 	if o.Runs == nil {
 		return OutcomeNoOp, errors.New("orchestrator: Runs is nil")
 	}
@@ -785,6 +800,12 @@ func (o *Orchestrator) advance(ctx context.Context, runID uuid.UUID, firstHumanR
 	}
 
 	out, parked, err := o.dispatchStage(ctx, r, next)
+	if err == nil && retry != nil && retry.stageID == next.ID && next.ExecutorKind == run.ExecutorAgent && out == OutcomeDispatched {
+		retry.state = run.StageStateDispatched
+		if parked {
+			retry.state = run.StageStateAwaitingHostDispatch
+		}
+	}
 
 	// Acceptance dispatch audit (E31.6 / #1534, ADR-049): when an
 	// acceptance-typed stage was successfully advanced (the agent fireDispatch

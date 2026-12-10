@@ -104,6 +104,7 @@ On a **stuck** run the bundle also carries a `wedge context` section naming why 
 `export` is the producer half of the audit-grade external-verification flow (ADR-008 / ADR-054):
 
 1. Issue a `read:audit-export`-scoped token for the auditor (or run `export` yourself with an operator token).
+   `fishhawk export` needs a human token (holding `read:audit-export`) or a human session: agent identities, including `operator-agent/` tokens, are refused `403 audit_export_requires_human` (#6009).
 2. `fishhawk export --from <RFC3339> --to <RFC3339> --repo owner/name --out export.json` (or `--run <UUID>` for an explicit set; add `--csv` for the spreadsheet rendering).
 3. Hand `export.json` — which carries each run's public signing key and full chained audit trail — to the external party.
 4. The external party runs `fishhawk-verify --export export.json`. It recomputes every entry hash and chain link with no backend trust required and exits `0` (every chain verified), `1` (one or more issues, e.g. `kind=hash_mismatch` for a tampered entry), or `2` (usage error: missing flag, unreadable file, malformed JSON).
@@ -250,7 +251,7 @@ a reachable backend before the spawn. The runner it spawns already needs the sam
 |---|---|
 | `kind` other than `agent` | no `--agent` (runner default) |
 | empty `ref` | no `--agent` (runner default) |
-| `claude-code`, `codex` | `--agent <ref>` |
+| `claude-code`, `codex`, `antigravity` | `--agent <ref>` |
 | `claudecode` | `--agent claude-code` |
 | anything else | **REFUSES** with `unsupported_executor_agent` |
 
@@ -533,10 +534,11 @@ unchanged.
 - `bridge.EnsureAgentDocs` (E29.2, `cli/internal/bridge`) ensures the AGENTS.md managed block + the CLAUDE.md
   `@AGENTS.md` import — idempotent, with per-file status reported.
 - `registerMCP` (`mcpregister.go`) registers `fishhawk-http` at `<--backend-url>/mcp` over the `doctorRunOutput`
-  seam: skip flag → print; `claude` absent and `codex` present → print `codex mcp add fishhawk-http --url …`; neither →
-  print the Claude Code command; cwd ≠ repo root → print `cd <root> && …`; `claude` present at the root + already
-  registered (`matchMCPRegistration` / `mcpGetFallback`) → no add; else `claude mcp add --transport http` (a non-zero
-  exit is a warning). It never fails init. **The cwd check precedes the already-registered probes** because Claude
+  seam: skip flag → print; `claude` absent and `codex` and/or `agy` present → print `codex mcp add fishhawk-http --url …`
+  and/or `agy mcp add --type http fishhawk-http …`; none → print the Claude Code command; cwd ≠ repo root → print
+  `cd <root> && …`; `claude` present at the root + already registered (`matchMCPRegistration` / `mcpGetFallback`) →
+  no add; else `claude mcp add --transport http` (a non-zero exit is a warning). It never fails init. **The cwd check
+  precedes the already-registered probes** because Claude
   Code's default scope is cwd-keyed, so `claude mcp list` answers for the CURRENT directory: a match seen from
   somewhere else would report the TARGET repository as registered without anything about the target having been
   inspected. Every interpolated word goes through `shellQuote`, so a root or backend URL holding a space or a shell

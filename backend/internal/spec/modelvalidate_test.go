@@ -36,9 +36,10 @@ func specWith(agent, execModel string, reviewers *spec.ReviewersConfig) *spec.Sp
 func freshOracle() modeloracle.Static {
 	return modeloracle.Static{
 		Models: map[string][]string{
-			"claudecode": {"claude-opus-4-8", "claude-sonnet-4-6"},
-			"anthropic":  {"claude-opus-4-8", "claude-sonnet-4-6"},
-			"codex":      {"gpt-5.5"},
+			"claudecode":  {"claude-opus-4-8", "claude-sonnet-4-6"},
+			"anthropic":   {"claude-opus-4-8", "claude-sonnet-4-6"},
+			"codex":       {"gpt-5.5"},
+			"antigravity": {"gemini-3.1-pro"},
 		},
 		Fresh: true,
 	}
@@ -183,4 +184,32 @@ func TestValidateModels_MatchesOracleRejectMessage(t *testing.T) {
 	if ve.Message != want {
 		t.Errorf("ValidateModels message = %q\nVerify.RejectMessage  = %q\nwant byte-identical", ve.Message, want)
 	}
+}
+
+func TestValidateModels_AntigravityExecutorProvider(t *testing.T) {
+	t.Run("accepts model in antigravity snapshot", func(t *testing.T) {
+		for _, agent := range []string{"antigravity", "  antigravity  "} {
+			warnings, err := spec.ValidateModels(specWith(agent, "gemini-3.1-pro", nil), freshOracle())
+			if err != nil {
+				t.Fatalf("agent %q: err = %v, want nil", agent, err)
+			}
+			if len(warnings) != 0 {
+				t.Fatalf("agent %q: warnings = %v, want none", agent, warnings)
+			}
+		}
+	})
+
+	t.Run("rejects model outside antigravity snapshot", func(t *testing.T) {
+		_, err := spec.ValidateModels(specWith("antigravity", "claude-opus-4-8", nil), freshOracle())
+		if err == nil {
+			t.Fatal("err = nil, want rejection for Claude model under antigravity executor")
+		}
+		var ve *spec.ValidationError
+		if !errors.As(err, &ve) {
+			t.Fatalf("err type = %T, want *spec.ValidationError", err)
+		}
+		if !strings.Contains(ve.Message, "gemini-3.1-pro") {
+			t.Errorf("message %q should list the antigravity available set", ve.Message)
+		}
+	})
 }

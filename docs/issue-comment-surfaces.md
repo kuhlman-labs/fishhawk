@@ -2178,12 +2178,13 @@ Notes:
   transition) and `merge_queue_yield_cleared` (the resolution) rows are
   DELIBERATELY not registered.
 
-- The merge-queue ejection, promote, withdraw-intent and train-invalidation
-  audit kinds `merge_queue_ejected` (ADR-093 D4, E87.6 / #4297),
+- The merge-queue ejection, promote, withdraw-intent, train-invalidation and
+  train-build audit kinds `merge_queue_ejected` (ADR-093 D4, E87.6 / #4297),
   `merge_queue_promoted` (ADR-093 D7, same issue; forward-registered, its
   writer is the promote verb), `merge_queue_intent_withdrawn` (ADR-112 R3,
-  E87.17 / #4685) and `merge_queue_candidate_invalidated` (ADR-150 D4 and D7,
-  E115.3 / #5646; forward-registered, its writer is #5648) are
+  E87.17 / #4685), `merge_queue_candidate_invalidated` (ADR-150 D4 and D7,
+  E115.3 / #5646; forward-registered, its writer is #5648) and
+  `merge_queue_candidate_built` (ADR-150 D2, E115.5 / #5648) are
   **INTERNAL, deliberately-not-a-surface** rows: no Notifier method, NOT in
   `activityCategories`, nothing in `issuecomment` renders or posts them.
   `merge_queue_ejected` (`server/merge_queue_eject.go`) is written ONCE per
@@ -2202,6 +2203,16 @@ Notes:
   payload names only that run's candidate, entry, position, creation train
   revision and head plus the closed D4 cause, never the triggering run or
   the C(k-1) / C(k) SHAs.
+  `merge_queue_candidate_built` is appended once per built speculative-train
+  candidate, on that candidate's own run chain, after the build is marked
+  built; its payload is OWN-RUN fields only (`candidate_id`, `run_id`,
+  `position`, `head_sha` = the entry's own head, `base_ref`,
+  `train_revision`), never C(k-1), C(k) or another run's id or head
+  (ADR-106). A train red never reaches this surface either: the train D6
+  ejection's routed `stage_fixup_triggered` concern carries only this run's
+  head, candidate id, position and a COUNT of the entries ahead, and the
+  `candidate_id` that binds the fix-up's evidence rides the INTERNAL
+  `merge_candidate_queue_settled` row, never `merge_queue_ejected`.
   Read them through `GET /v0/runs/{id}/audit`.
 
 - The operator per-run dispatch hold kinds `run_dispatch_hold_set` and
@@ -2944,11 +2955,13 @@ Notes:
   caller (#5936): each payload is replaced by the reference members and the
   whole stored payload inside the envelope, so no question, detail, command
   or note reaches a reader there as a structured member. The compliance
-  export (`GET /v0/audit/export` and `.csv`, scope `read:audit-export`, which
-  default operator credentials hold) still returns them raw and
-  un-enveloped. No production writer exists yet. The first one (#5934) must
+  export (`GET /v0/audit/export` and `.csv`, scope `read:audit-export`)
+  returns them raw, so it refuses every agent identity `403
+  audit_export_requires_human` before the scope check and any read (#6009);
+  a human token or session keeps the complete chain. No production writer
+  exists yet. The first one (#5934) must
   add the run-bound and seat withhold (a `withholdScopeOverlapFromRunBound`
-  entry) or the ADR-106 classification, and classify the export path, before
+  entry) or the ADR-106 classification before
   it ships.
 - The in-flight advisory pass kind — `upkeep_inflight_pass_completed` (E80.6 /
   #3763) — is an **internal, audit-only category, not an issue-comment

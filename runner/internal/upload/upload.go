@@ -259,6 +259,16 @@ type Client struct {
 	PushReportBackoffCap time.Duration
 	PushReportBudget     time.Duration
 
+	// SpecProvisioners is ADR-160 D3's runner-side supply switch
+	// (FISHHAWK_RUNNER_SPEC_PROVISIONERS, #5990): when true, FetchPrompt and
+	// ShipPullRequest append CapabilitySpecProvisioner to the
+	// RunnerCapabilitiesHeader value. The runner's client constructor sets it
+	// from the launch environment; the zero value advertises nothing beyond
+	// the static RunnerCapabilitiesValue(), so a client built without it is
+	// never served a target.provision acceptance prompt (the server refuses
+	// 409 spec_provisioner_capability_missing).
+	SpecProvisioners bool
+
 	// terminalEgressDeadline is the shared terminal-egress deadline as Unix
 	// nanoseconds, armed by whichever terminal call OPENS the phase and
 	// reused by every terminal call that joins it, then DISARMED (back to 0)
@@ -693,7 +703,7 @@ type FetchPromptArgs struct {
 	PrivateKey ed25519.PrivateKey
 }
 
-// AcceptanceProvision is the decode-only twin of the backend's
+// AcceptanceProvision is the runner twin of the backend's
 // acceptance_provision block (ADR-160 D3 / D7, #5989): the spec-declared
 // provisioner argv, the optional teardown argv, the optional budgets (absent =
 // the runner's own defaults) and the run record's repository.
@@ -737,6 +747,19 @@ type FetchedPrompt struct {
 	// single-shot demote-on-failure gate; >0 enables the bounded fix
 	// loop. Decoded and threaded through but not yet consumed.
 	VerifyMaxIterations int `json:"verify_max_iterations,omitempty"`
+	// VerifyScopedPrepass is the stage's executor.verify.scoped_prepass
+	// (E118.30 / #6000, ADR-161 D6): auto | always | never as the spec
+	// declares it, "" when the spec is silent or the backend predates the
+	// field. Decoded verbatim; the runner validates it and owns the
+	// precedence over the deprecated FISHHAWK_GATE_SCOPED_PREPASS host
+	// fallback. No --verify-* flag overrides it.
+	//
+	// CROSS-MODULE WIRE CONTRACT: the json tag MUST stay byte-identical to
+	// the backend's promptResponse.VerifyScopedPrepass
+	// (backend/internal/server/prompt.go), pinned by the wirecontract
+	// prompt_response pair and the shared golden
+	// testdata/wire/verify_scoped_prepass_prompt.json.
+	VerifyScopedPrepass string `json:"verify_scoped_prepass,omitempty"`
 	// DiffCoverage is the stage's spec-declared `diff_coverage` constraint
 	// (workflow-v1.6, ADR-059 / #1888), echoed by the backend so the runner
 	// knows what coverage command to run, where it writes its report, and
@@ -1279,8 +1302,9 @@ type FetchedPrompt struct {
 	// argv, budgets and the run record's repository. The backend serves it
 	// ONLY for an entitled target.provision acceptance stage to a runner
 	// advertising the spec-provisioner capability, and refuses the prompt
-	// otherwise. Decode-only in this slice: execution, the capability constant
-	// and the FISHHAWK_RUNNER_SPEC_PROVISIONERS supply switch are #5990.
+	// otherwise. The runner executes it (#5990) as the ONLY command source of
+	// its stage, and advertises CapabilitySpecProvisioner only when its
+	// Client.SpecProvisioners supply switch is on.
 	//
 	// CROSS-MODULE WIRE CONTRACT: the json tag (acceptance_provision) MUST
 	// stay byte-identical to the backend's promptResponse.AcceptanceProvision
@@ -1569,7 +1593,7 @@ func (c *Client) FetchPrompt(ctx context.Context, args FetchPromptArgs) (*Fetche
 		req.Header.Set("Accept", "application/json")
 		// Runner half of the E45.86 / #3621 capability handshake, on EVERY prompt
 		// fetch. See RunnerCapabilitiesHeader.
-		req.Header.Set(RunnerCapabilitiesHeader, RunnerCapabilitiesValue())
+		req.Header.Set(RunnerCapabilitiesHeader, c.capabilitiesValue())
 
 		resp, err := c.HTTP.Do(req)
 		if err != nil {
@@ -2162,11 +2186,15 @@ const PlanSeedHeader = "X-Fishhawk-Plan-Seed-SHA"
 // describing what THIS runner BINARY understands, so the backend never serves
 // a resume shape an older runner would mishandle.
 //
-// It is a BUILD-TIME property, not a per-call option: FetchPrompt sets it on
+// It is a per-CLIENT property, not a per-call option: FetchPrompt sets it on
 // every prompt fetch, and ShipPullRequest on every ship request (#5647, where
 // the backend records the merge-candidate-train-verify token as the
-// SELF-ASSERTED runner_train_capability observation), with no arg threading
-// and no opt-in. An older binary that
+// SELF-ASSERTED runner_train_capability observation), with no arg threading.
+// Every token is a BUILD-TIME property (runnerCapabilities) except
+// CapabilitySpecProvisioner, which is a LAUNCH-TIME operator choice: it is
+// appended only when the client's SpecProvisioners supply switch is on
+// (ADR-160 D3, #5990), so one binary advertises it on one host and not on
+// another, but every client of one runner process agrees. An older binary that
 // omits a token is never served the shape that token gates: the backend
 // declines to serve a push-kind checkpoint AT ALL (not a degraded pr_open,
 // which would open a PR on a branch that was never pushed), and it REFUSES a
@@ -2269,6 +2297,19 @@ const CapabilityMergeCandidateTrainVerify = "merge-candidate-train-verify"
 // acceptance prompt is refused.
 const CapabilityStageEnvironment = "stage-environment"
 
+// CapabilitySpecProvisioner is the RunnerCapabilitiesHeader token for ADR-160
+// D7 (#5990): this runner decodes acceptance_provision and executes the
+// spec-declared target.provision argv. Unlike every other token it is NOT in
+// the static runnerCapabilities list: it is advertised only when the client's
+// SpecProvisioners supply switch (FISHHAWK_RUNNER_SPEC_PROVISIONERS=1, D3) is
+// on. The backend REFUSES a target.provision acceptance stage's prompt (409
+// spec_provisioner_capability_missing) to a runner that omits it.
+//
+// WIRE VALUE: byte-identical to the backend's capabilitySpecProvisioner
+// (backend/internal/server/acceptance_provision.go). A drift is fail-SAFE:
+// every target.provision acceptance prompt is refused.
+const CapabilitySpecProvisioner = "spec-provisioner"
+
 // runnerCapabilities is the full static token list FetchPrompt (and, since
 // #5647, ShipPullRequest) advertises. APPEND-ONLY: a new token goes at the end,
 // so the combined header value the tests pin only ever grows.
@@ -2278,6 +2319,16 @@ var runnerCapabilities = []string{CapabilityPushResume, CapabilityMergeCandidate
 // sends. Exported so the backend-facing tests and the runner's own seam tests
 // assert one derivation rather than a re-spelled literal.
 func RunnerCapabilitiesValue() string { return strings.Join(runnerCapabilities, ",") }
+
+// capabilitiesValue is the RunnerCapabilitiesHeader value THIS client sends:
+// the static RunnerCapabilitiesValue(), plus CapabilitySpecProvisioner only
+// when the SpecProvisioners supply switch is on (ADR-160 D3).
+func (c *Client) capabilitiesValue() string {
+	if c.SpecProvisioners {
+		return RunnerCapabilitiesValue() + "," + CapabilitySpecProvisioner
+	}
+	return RunnerCapabilitiesValue()
+}
 
 // maxReachabilityHeaderBytes caps the serialized reachability header ShipPlan
 // will attach (#2056). The advisory MUST NEVER break the plan upload: a
@@ -4396,7 +4447,7 @@ func (c *Client) ShipPullRequest(ctx context.Context, args ShipPullRequestArgs) 
 		// backend reads it to stamp the SELF-ASSERTED runner_train_capability
 		// observation on a merge_candidate_verified row; an older fishhawkd
 		// ignores it.
-		req.Header.Set(RunnerCapabilitiesHeader, RunnerCapabilitiesValue())
+		req.Header.Set(RunnerCapabilitiesHeader, c.capabilitiesValue())
 		req.ContentLength = int64(len(body))
 
 		resp, err := c.HTTP.Do(req)

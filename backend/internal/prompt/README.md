@@ -100,6 +100,8 @@ The runner applies operator `--verify-cmd`/`--verify-timeout`/`--verify-max-iter
 
 `verify_max_iterations` (additive, optional, default 0, no version-enum bump) is consumed only by the committed-tree verify-fix loop on the implement push path — see `runner/cmd/fishhawk-runner/README.md` ("Committed-tree verify-fix loop") and `docs/ARCHITECTURE.md` §4 step 5.
 
+`verify_scoped_prepass` (E118.30 / [#6000](https://github.com/kuhlman-labs/fishhawk/issues/6000), ADR-161 D6; additive, optional, omitted when silent) is the stage's `executor.verify.scoped_prepass` (`auto` | `always` | `never`), served verbatim on both prompt responses by `resolveVerifyScopedPrepass` (`server/verify_scoped_prepass.go`), which looks the stage up exactly as `resolveVerifyConfig` does. It is advisory: the server reads no runner capability for it and refuses nothing, and no `--verify-*` flag overrides it. The runner resolves it ahead of the deprecated `FISHHAWK_GATE_SCOPED_PREPASS` host fallback, else `auto`. The shared golden `testdata/wire/verify_scoped_prepass_prompt.json` pins the emitted subset (`TestVerifyScopedPrepassPrompt_MatchesSharedGolden`) and the runner's decode.
+
 Both server prompt handlers (signed `GET /v0/stages/{id}/prompt` and unsigned `/prompt-render`) call `resolveVerifyConfig` BEFORE `Build` and set `Trigger.VerifyGateConfigured` from it (#5148): true when the run's own workflow-spec snapshot resolves a non-empty `executor.verify.command`, forced false on a conflict-resolution pass (the runner's `runConflictResolutionStage` returns before every verify gate). The field is server-internal, not on the wire. `false` is the FAIL-CLOSED default: a spec-parse failure, an absent `executor.verify`, or an unthreaded caller all render the run-the-full-verify-yourself arm. A merge-candidate verify pass needs no override: the runner runs the declared verify there (`runner/cmd/fishhawk-runner/mergecandidateverify.go`). **Accepted gap:** a runner-local `--verify-cmd` flag replaces the spec command (flag wins, above), so the prompt's "full verification" wording assumes the spec command is the one the runner runs; the server cannot see the flag.
 
 ## Implement-prompt verify rules (#3315, #5148)
@@ -1633,3 +1635,24 @@ Caveat, as for the all-skip line: these are prompt INSTRUCTIONS to an LLM
 reviewer, not enforced controls. The tests prove the lines render; they cannot
 prove a reviewer obeys them. Promotion of either rule to a refusal is
 deferred by the issue.
+
+## Experimental initial implementer brief
+
+For matched offline trials, provide the same trusted, JSON-encoded
+`prompt.Trigger` (including the approved plan, scope, repository documents
+and approval conditions) to both arms of the renderer:
+
+```sh
+go run ./backend/cmd/fishhawk-trial-brief current < trigger.json > current.json
+go run ./backend/cmd/fishhawk-trial-brief short < trigger.json > short.json
+```
+
+Each result records the selected arm and the SHA-256 of its prompt text.
+Supply the prompt and the common acceptance_criteria field to the implementer; keep the arm and digest in the experiment record. The current arm uses the
+production renderer. The short arm condenses three pieces of Fishhawk-authored
+guidance: mapping defensive branches to tests, executing counterfactual
+checks, and locating documentation affected by behavior changes. It drops example tactics and retains the required evidence. The plan,
+approval conditions, scope-amendment procedure, repository instructions,
+commit/PR artifacts, concurrent verification rule and sidecar formats use the
+same renderers. The experiment covers initial implementation. Fix-up prompts
+and production dispatch continue to use their existing paths.

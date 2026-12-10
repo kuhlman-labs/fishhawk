@@ -32,6 +32,7 @@ func samples() map[string]string {
 		"openai-api-key":              "sk-" + strings.Repeat("D", 48),
 		"openai-project-key":          "sk-proj-" + strings.Repeat("E", 40),
 		"anthropic-api-key":           "sk-ant-api03-" + strings.Repeat("F", 40),
+		"google-api-key":              "AIza" + strings.Repeat("O", 35),
 		"aws-access-key-id":           "AKIA" + strings.Repeat("G", 16),
 		"authorization-bearer":        "Author" + "ization: Bea" + "rer " + strings.Repeat("h", 12),
 		"npm-publish-token":           "npm_" + strings.Repeat("I", 36),
@@ -48,7 +49,7 @@ var (
 	highEntropyClasses = []string{
 		"github-pat-classic", "github-pat-fine-grained", "github-app-token", "github-oauth-token",
 		"github-user-to-server-token", "github-refresh-token", "gitlab-pat", "openai-api-key",
-		"openai-project-key", "anthropic-api-key", "aws-access-key-id", "npm-publish-token",
+		"openai-project-key", "anthropic-api-key", "google-api-key", "aws-access-key-id", "npm-publish-token",
 	}
 	lowEntropyClasses = []string{"json-password-field", "authorization-bearer"}
 )

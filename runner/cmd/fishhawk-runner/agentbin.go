@@ -6,20 +6,26 @@ import (
 	"os/exec"
 	"strings"
 
+	"github.com/kuhlman-labs/fishhawk/runner/internal/agent/antigravity"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agent/claudecode"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agent/codex"
 )
 
 // agentBinaryEnvVar returns the operator env var that overrides the
-// agent CLI binary for the given provider id. The codex executor reads
-// FISHHAWK_CODEX_BIN; every other provider (the claude-code default)
-// reads FISHHAWK_AGENT_BIN. These let an operator pin a known-good CLI
-// build without touching a global PATH symlink (#1741).
+// agent CLI binary for the given provider id. codex reads FISHHAWK_CODEX_BIN,
+// antigravity reads FISHHAWK_ANTIGRAVITY_BIN (ADR-162 D1), and every other
+// provider (the claude-code default) reads FISHHAWK_AGENT_BIN. These let an
+// operator pin a known-good CLI build without touching a global PATH symlink
+// (#1741).
 func agentBinaryEnvVar(agentID string) string {
-	if agentID == "codex" {
+	switch agentID {
+	case "codex":
 		return "FISHHAWK_CODEX_BIN"
+	case "antigravity":
+		return "FISHHAWK_ANTIGRAVITY_BIN"
+	default:
+		return "FISHHAWK_AGENT_BIN"
 	}
-	return "FISHHAWK_AGENT_BIN"
 }
 
 // agentBinaryOverride returns the trimmed operator binary override for
@@ -43,10 +49,14 @@ func effectiveAgentBinary(agentID string, getenv func(string) string) string {
 	if override := agentBinaryOverride(agentID, getenv); override != "" {
 		return override
 	}
-	if agentID == "codex" {
+	switch agentID {
+	case "codex":
 		return codex.DefaultBinary
+	case "antigravity":
+		return antigravity.DefaultBinary
+	default:
+		return claudecode.DefaultBinary
 	}
-	return claudecode.DefaultBinary
 }
 
 // probeVersionCmd is the exec seam for the version-probe subprocess.

@@ -531,7 +531,9 @@ type StageTerminalObserver func(ctx context.Context, s *Stage)
 // TerminalRunObserver is the run-level sibling of StageTerminalObserver: called
 // with the committed run after TransitionRun lands in a terminal state
 // (succeeded, failed, cancelled). Same post-commit, synchronous, best-effort,
-// idempotent contract. fishhawkd wires it to scopeamendment.LapseOnRunTerminal.
+// idempotent contract. fishhawkd wires it to scopeamendment.LapseOnRunTerminal
+// (the Set slot) and, through TerminalRunObserverAdder, to the captain-request
+// evaluator (#5935).
 type TerminalRunObserver func(ctx context.Context, r *Run)
 
 // StageTerminalObservable is an OPTIONAL capability on the concrete postgres
@@ -554,6 +556,18 @@ type StageTerminalObservable interface {
 // ReviveRunOnReopen do not (they move a run OUT of a terminal state).
 type TerminalRunObservable interface {
 	SetRunTerminalObserver(TerminalRunObserver)
+}
+
+// TerminalRunObserverAdder is an OPTIONAL capability on the concrete postgres
+// repo (#5935): append a TerminalRunObserver BESIDE the single Set slot that
+// scopeamendment.InstallLapseHooks owns. TransitionRun fires the Set observer
+// first, then each added observer in the order added. SetRunTerminalObserver
+// (including Set(nil)) touches only its own slot, never an added observer.
+// captainrequest.InstallRetirementHooks is the consumer.
+//
+// Kept OFF the Repository interface so in-memory fakes keep compiling.
+type TerminalRunObserverAdder interface {
+	AddRunTerminalObserver(TerminalRunObserver)
 }
 
 // ConsolidatedPROpenLocker is an OPTIONAL capability on the concrete postgres

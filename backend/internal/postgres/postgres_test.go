@@ -10852,7 +10852,307 @@ VALUES ('o/r', 'main', 7, 'https://github.com/o/r/pull/7', 'operator:a', 60, 60)
 	}
 }
 
-// TestMigrate_0129_MergeQueueExternalAdvances pins ADR-152 D4's
+// campaignItemDroppedDependenciesMigration is the version of the migration
+// that creates campaign_item_dropped_dependencies (#4512). It is the ONE
+// place the number is named: the migration takes main's max+1 at the final
+// rebase, and a renumber touches only the up/down pair and this const.
+const campaignItemDroppedDependenciesMigration = "0129"
+
+// TestMigrate_CampaignItemDroppedDependencies_Constraints pins the edge-drop
+// record table (#4512): the shape CHECK admits only external and
+// cancelled_member, the ref CHECK admits only the canonical issue:N form, the
+// (item_id, ref) primary key refuses a duplicate record, and deleting the item
+// cascades its records.
+func TestMigrate_CampaignItemDroppedDependencies_Constraints(t *testing.T) {
+	t.Parallel()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp: %v", err)
+	}
+	pool, err := postgres.Connect(context.Background(), url)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer pool.Close()
+	ctx := context.Background()
+
+	campaignID := uuid.New()
+	if _, err := pool.Exec(ctx, `INSERT INTO campaigns (id, repo, epic_ref) VALUES ($1, 'o/r', 'issue:1')`, campaignID); err != nil {
+		t.Fatalf("seed campaign: %v", err)
+	}
+	next := 1
+	seedItem := func() uuid.UUID {
+		t.Helper()
+		itemID := uuid.New()
+		next++
+		if _, err := pool.Exec(ctx,
+			`INSERT INTO campaign_items (id, campaign_id, issue_ref) VALUES ($1, $2, $3)`,
+			itemID, campaignID, "issue:"+strconv.Itoa(next)); err != nil {
+			t.Fatalf("seed item: %v", err)
+		}
+		return itemID
+	}
+	const insert = `INSERT INTO campaign_item_dropped_dependencies (item_id, campaign_id, ref, shape, dropped_at) VALUES ($1, $2, $3, $4, $5)`
+	t0 := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+
+	itemID := seedItem()
+	if _, err := pool.Exec(ctx, insert, itemID, campaignID, "issue:7", "external", t0); err != nil {
+		t.Fatalf("insert a valid external record: %v", err)
+	}
+	if _, err := pool.Exec(ctx, insert, itemID, campaignID, "issue:12", "cancelled_member", t0); err != nil {
+		t.Fatalf("insert a valid cancelled_member record: %v", err)
+	}
+	var pgErr *pgconn.PgError
+	for name, tc := range map[string]struct {
+		ref, shape, constraint string
+	}{
+		"shape outside the set": {"issue:8", "other", "campaign_item_dropped_dependencies_shape_check"},
+		"empty shape":           {"issue:9", "", "campaign_item_dropped_dependencies_shape_check"},
+		"ref issue:0":           {"issue:0", "external", "campaign_item_dropped_dependencies_ref_check"},
+		"ref #5":                {"#5", "external", "campaign_item_dropped_dependencies_ref_check"},
+		"ref leading zero":      {"issue:05", "external", "campaign_item_dropped_dependencies_ref_check"},
+	} {
+		// A fresh item per case, so the primary key never masks the CHECK.
+		_, err := pool.Exec(ctx, insert, seedItem(), campaignID, tc.ref, tc.shape, t0)
+		if !errors.As(err, &pgErr) || pgErr.ConstraintName != tc.constraint {
+			t.Errorf("%s: err = %v, want a %s violation", name, err, tc.constraint)
+		}
+	}
+	if _, err := pool.Exec(ctx, insert, itemID, campaignID, "issue:7", "cancelled_member", t0); !errors.As(err, &pgErr) || pgErr.ConstraintName != "campaign_item_dropped_dependencies_pkey" {
+		t.Errorf("duplicate (item_id, ref): err = %v, want a campaign_item_dropped_dependencies_pkey violation", err)
+	}
+
+	if _, err := pool.Exec(ctx, `DELETE FROM campaign_items WHERE id = $1`, itemID); err != nil {
+		t.Fatalf("delete the item: %v", err)
+	}
+	var left int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM campaign_item_dropped_dependencies WHERE item_id = $1`, itemID).Scan(&left); err != nil {
+		t.Fatalf("read cascade: %v", err)
+	}
+	if left != 0 {
+		t.Errorf("records after deleting the item = %d, want 0 (ON DELETE CASCADE)", left)
+	}
+}
+
+// TestMigrateDown_CampaignItemDroppedDependenciesReversal pins the edge-drop
+// record migration's down (#4512): rolling it back drops
+// campaign_item_dropped_dependencies and leaves campaign_items and the item
+// intact; MigrateUp again restores the table.
+func TestMigrateDown_CampaignItemDroppedDependenciesReversal(t *testing.T) {
+	t.Parallel()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp: %v", err)
+	}
+	pool, err := postgres.Connect(context.Background(), url)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer pool.Close()
+	ctx := context.Background()
+
+	campaignID, itemID := uuid.New(), uuid.New()
+	if _, err := pool.Exec(ctx, `INSERT INTO campaigns (id, repo, epic_ref) VALUES ($1, 'o/r', 'issue:1')`, campaignID); err != nil {
+		t.Fatalf("seed campaign: %v", err)
+	}
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO campaign_items (id, campaign_id, issue_ref, depends_on) VALUES ($1, $2, 'issue:2', '["issue:3"]')`, itemID, campaignID); err != nil {
+		t.Fatalf("seed item: %v", err)
+	}
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO campaign_item_dropped_dependencies (item_id, campaign_id, ref, shape, dropped_at) VALUES ($1, $2, 'issue:9', 'external', $3)`,
+		itemID, campaignID, time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("insert record after MigrateUp: %v", err)
+	}
+
+	downThrough(t, url, campaignItemDroppedDependenciesMigration)
+
+	if tableExists(t, url, "campaign_item_dropped_dependencies") {
+		t.Errorf("campaign_item_dropped_dependencies exists after rolling back %s, want dropped", campaignItemDroppedDependenciesMigration)
+	}
+	var deps string
+	if err := pool.QueryRow(ctx, `SELECT depends_on::text FROM campaign_items WHERE id = $1`, itemID).Scan(&deps); err != nil {
+		t.Fatalf("read campaign_items after rollback: %v", err)
+	}
+	if deps != `["issue:3"]` {
+		t.Errorf("item depends_on after rollback = %s, want [\"issue:3\"] (campaign_items untouched)", deps)
+	}
+
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp again: %v", err)
+	}
+	if !tableExists(t, url, "campaign_item_dropped_dependencies") {
+		t.Errorf("campaign_item_dropped_dependencies missing after re-applying %s", campaignItemDroppedDependenciesMigration)
+	}
+}
+
+// TestMigrate_0130_StageConcurrencySlotsLimitSource pins 0130 (#5745, ADR-154
+// D3): stage_concurrency_slots gains three NULLABLE provenance columns, a row
+// inserted without them reads three NULLs (the pre-0130 shape read surfaces
+// render `unavailable`), and each named CHECK refuses an out-of-vocabulary
+// value with check_violation (23514) — including a limit beside a NULL reason,
+// which a plain `ignored_declaration = 'stale'` would let through (NULL passes
+// a CHECK), and a stale reason without its limit. The store-side vocabulary table is
+// backend/internal/concurrency TestSlotRow_LimitSourceCheckRefusesOutOfVocabulary.
+func TestMigrate_0130_StageConcurrencySlotsLimitSource(t *testing.T) {
+	t.Parallel()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp: %v", err)
+	}
+	ctx := context.Background()
+	pool, err := postgres.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer pool.Close()
+
+	for col, wantType := range map[string]string{
+		"limit_source": "text", "ignored_declaration": "text", "ignored_declaration_limit": "integer",
+	} {
+		var dataType, nullable string
+		if err := pool.QueryRow(ctx, `SELECT data_type, is_nullable FROM information_schema.columns
+WHERE table_name = 'stage_concurrency_slots' AND column_name = $1`, col).Scan(&dataType, &nullable); err != nil {
+			t.Fatalf("read column %s (0130 missing?): %v", col, err)
+		}
+		if dataType != wantType || nullable != "YES" {
+			t.Errorf("column %s = %s nullable %s, want %s nullable YES", col, dataType, nullable, wantType)
+		}
+	}
+	for _, name := range []string{
+		"stage_concurrency_slots_limit_source_check",
+		"stage_concurrency_slots_ignored_declaration_check",
+		"stage_concurrency_slots_ignored_declaration_limit_check",
+		"stage_concurrency_slots_stale_limit_required_check",
+	} {
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_constraint
+WHERE conrelid = 'stage_concurrency_slots'::regclass AND contype = 'c' AND conname = $1`, name).Scan(&n); err != nil {
+			t.Fatalf("read constraint %s: %v", name, err)
+		}
+		if n != 1 {
+			t.Errorf("CHECK %s count = %d, want 1", name, n)
+		}
+	}
+
+	var runID, stageID uuid.UUID
+	if err := pool.QueryRow(ctx, `INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, state)
+VALUES (gen_random_uuid(), 'o/r', 'w', 'sha', 'cli', 'running') RETURNING id`).Scan(&runID); err != nil {
+		t.Fatalf("seed run: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO stages (id, run_id, sequence, stage_type, executor_kind, executor_ref, state)
+VALUES (gen_random_uuid(), $1, 1, 'implement', 'agent', 'claude-code', 'awaiting_host_dispatch') RETURNING id`, runID).Scan(&stageID); err != nil {
+		t.Fatalf("seed stage: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO stage_concurrency_slots (stage_id, run_id, group_key, slot_limit, state)
+VALUES ($1, $2, 'local-implement:h1', 1, 'queued')`, stageID, runID); err != nil {
+		t.Fatalf("insert a slot row without provenance: %v — 0130 must keep it insertable", err)
+	}
+	var src, ign *string
+	var lim *int32
+	if err := pool.QueryRow(ctx, `SELECT limit_source, ignored_declaration, ignored_declaration_limit
+FROM stage_concurrency_slots WHERE stage_id = $1`, stageID).Scan(&src, &ign, &lim); err != nil {
+		t.Fatalf("read provenance: %v", err)
+	}
+	if src != nil || ign != nil || lim != nil {
+		t.Errorf("unset provenance = (%v, %v, %v), want three NULLs", src, ign, lim)
+	}
+	for name, set := range map[string]string{
+		"source out of vocabulary": `limit_source = 'host'`,
+		"source unavailable":       `limit_source = 'unavailable'`,
+		"reason out of vocabulary": `ignored_declaration = 'expired'`,
+		"limit beside NULL reason": `ignored_declaration = NULL, ignored_declaration_limit = 3`,
+		"limit beside dropped":     `ignored_declaration = 'dropped', ignored_declaration_limit = 3`,
+		"stale limit 65":           `ignored_declaration = 'stale', ignored_declaration_limit = 65`,
+		"stale without a limit":    `ignored_declaration = 'stale', ignored_declaration_limit = NULL`,
+	} {
+		if _, err := pool.Exec(ctx, `UPDATE stage_concurrency_slots SET `+set+` WHERE stage_id = $1`, stageID); err == nil || !strings.Contains(err.Error(), "23514") {
+			t.Errorf("%s: UPDATE err = %v, want a CHECK violation (23514)", name, err)
+		}
+	}
+	if _, err := pool.Exec(ctx, `UPDATE stage_concurrency_slots
+SET limit_source = 'fishhawkd_default', ignored_declaration = 'stale', ignored_declaration_limit = 3 WHERE stage_id = $1`, stageID); err != nil {
+		t.Errorf("a valid stale trio: UPDATE = %v, want accepted", err)
+	}
+}
+
+// TestMigrateDown_StageConcurrencySlotsLimitSourceReversal pins 0130's down
+// migration (#2815 convention): rolling back through 0130 drops the three
+// provenance columns (and their CHECKs with them) while a seeded slot row
+// survives with its slot_limit and state.
+func TestMigrateDown_StageConcurrencySlotsLimitSourceReversal(t *testing.T) {
+	t.Parallel()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp: %v", err)
+	}
+	ctx := context.Background()
+	pool, err := postgres.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer pool.Close()
+
+	var runID, stageID uuid.UUID
+	if err := pool.QueryRow(ctx, `INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, state)
+VALUES (gen_random_uuid(), 'o/r', 'w', 'sha', 'cli', 'running') RETURNING id`).Scan(&runID); err != nil {
+		t.Fatalf("seed run: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO stages (id, run_id, sequence, stage_type, executor_kind, executor_ref, state)
+VALUES (gen_random_uuid(), $1, 1, 'implement', 'agent', 'claude-code', 'awaiting_host_dispatch') RETURNING id`, runID).Scan(&stageID); err != nil {
+		t.Fatalf("seed stage: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO stage_concurrency_slots
+  (stage_id, run_id, group_key, slot_limit, state, limit_source, ignored_declaration, ignored_declaration_limit)
+VALUES ($1, $2, 'local-implement:h1', 3, 'queued', 'fishhawkd_default', 'stale', 2)`, stageID, runID); err != nil {
+		t.Fatalf("seed a slot row with provenance: %v", err)
+	}
+
+	downThrough(t, url, "0130")
+
+	var cols, checks int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM information_schema.columns
+WHERE table_name = 'stage_concurrency_slots'
+  AND column_name IN ('limit_source', 'ignored_declaration', 'ignored_declaration_limit')`).Scan(&cols); err != nil {
+		t.Fatalf("count columns: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_constraint
+WHERE conrelid = 'stage_concurrency_slots'::regclass AND conname IN (
+  'stage_concurrency_slots_limit_source_check',
+  'stage_concurrency_slots_ignored_declaration_check',
+  'stage_concurrency_slots_ignored_declaration_limit_check',
+  'stage_concurrency_slots_stale_limit_required_check')`).Scan(&checks); err != nil {
+		t.Fatalf("count constraints: %v", err)
+	}
+	if cols != 0 || checks != 0 {
+		t.Errorf("after rolling back 0130: %d provenance columns and %d CHECKs remain, want 0 and 0", cols, checks)
+	}
+	var limit int
+	var state string
+	if err := pool.QueryRow(ctx, `SELECT slot_limit, state FROM stage_concurrency_slots WHERE stage_id = $1`, stageID).Scan(&limit, &state); err != nil {
+		t.Fatalf("re-read the seeded slot row after rolling back 0130: %v", err)
+	}
+	if limit != 3 || state != "queued" {
+		t.Errorf("seeded slot row after rollback = (slot_limit %d, state %q), want (3, queued)", limit, state)
+	}
+}
+
+func TestMigrateDown_OperatorModelUsageReversal(t *testing.T) {
+	t.Parallel()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatal(err)
+	}
+	if !tableExists(t, url, "operator_model_usage") {
+		t.Fatal("operator usage table missing")
+	}
+	downThrough(t, url, "0131")
+	if tableExists(t, url, "operator_model_usage") || !tableExists(t, url, "runs") {
+		t.Fatal("rollback must remove only usage storage")
+	}
+}
+
+// TestMigrate_0132_MergeQueueExternalAdvances pins ADR-152 D4's
 // merge_queue_external_advances table (#5721): its columns, its CHECKs (the
 // closed attribution set, a pull request or a pushed commit named, a run
 // named only by a fishhawk attribution, no window after a failed window
@@ -10860,7 +11160,7 @@ VALUES ('o/r', 'main', 7, 'https://github.com/o/r/pull/7', 'operator:a', 60, 60)
 // and the (COALESCE(account_id, nil UUID), repo, base_ref, observed_tip_sha)
 // unique identity: a second untenanted row for one tip is refused, another
 // account's row for the same tip is admitted.
-func TestMigrate_0129_MergeQueueExternalAdvances(t *testing.T) {
+func TestMigrate_0132_MergeQueueExternalAdvances(t *testing.T) {
 	t.Parallel()
 	url := startContainer(t)
 	if err := postgres.MigrateUp(url); err != nil {
@@ -10970,8 +11270,8 @@ VALUES (`+strings.Join(vals, ", ")+`)`, tip)
 	}
 }
 
-// TestMigrateDown_MergeQueueExternalAdvancesReversal pins 0129's down
-// migration: rolling back through 0129 drops merge_queue_external_advances,
+// TestMigrateDown_MergeQueueExternalAdvancesReversal pins 0132's down
+// migration: rolling back through 0132 drops merge_queue_external_advances,
 // lands on 0128, and leaves rows seeded first in the tables 0127
 // (merge_windows) and 0128 (captain_requests) created untouched.
 func TestMigrateDown_MergeQueueExternalAdvancesReversal(t *testing.T) {
@@ -10997,10 +11297,10 @@ VALUES ('o/r', 'main', 7, 'https://github.com/o/r/pull/7', 'operator:a', 60, 60)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO merge_queue_external_advances (repo, base_ref, observed_tip_sha, pr_number, attribution, attribution_basis)
 VALUES ('o/r', 'main', 't', 7, 'external', 'merged_by')`); err != nil {
-		t.Fatalf("seed 0129 row: %v", err)
+		t.Fatalf("seed 0132 row: %v", err)
 	}
 
-	downThrough(t, url, "0129")
+	downThrough(t, url, "0132")
 
 	var table bool
 	var windows, requests int
@@ -11008,13 +11308,13 @@ VALUES ('o/r', 'main', 't', 7, 'external', 'merged_by')`); err != nil {
 		t.Fatalf("read table: %v", err)
 	}
 	if table {
-		t.Error("after rolling back 0129: merge_queue_external_advances still exists, want it dropped")
+		t.Error("after rolling back 0132: merge_queue_external_advances still exists, want it dropped")
 	}
 	if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM merge_windows WHERE pr_number = 7), (SELECT count(*) FROM captain_requests)`).
 		Scan(&windows, &requests); err != nil {
 		t.Fatalf("re-read 0127/0128 rows: %v", err)
 	}
 	if windows != 1 || requests != 1 {
-		t.Errorf("after rolling back 0129: merge_windows rows %d, captain_requests rows %d; want 1 and 1 (untouched)", windows, requests)
+		t.Errorf("after rolling back 0132: merge_windows rows %d, captain_requests rows %d; want 1 and 1 (untouched)", windows, requests)
 	}
 }

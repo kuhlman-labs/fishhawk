@@ -257,6 +257,7 @@ var markerSuppressiblePatterns = map[string]bool{
 	"openai-api-key":              true,
 	"openai-project-key":          true,
 	"anthropic-api-key":           true,
+	"google-api-key":              true,
 	"aws-access-key-id":           true,
 	"npm-publish-token":           true,
 }

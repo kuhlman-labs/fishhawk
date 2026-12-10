@@ -1,0 +1,14 @@
+id: scenario:issue-4512/drop-mcp-tool-round-trips
+statement: The MCP server lists fishhawk_drop_campaign_dependencies with campaign_id, item, refs and reason inputs, and calling it reaches the REST verb and returns the server's own refusal code together with the tool's remedy text.
+verify_hint: 'MCP tool result: start backend/cmd/fishhawk-mcp against the preview with the acceptance token and run tools/list; the tool is listed with its four inputs. Then tools/call it with a random campaign UUID, item 1 and refs [2]. The result is an error carrying a code only the server produces (campaign_not_found for an operator token; run_token_forbidden or insufficient_scope for the run-bound acceptance token) plus the tool''s remedy text, which shows the call reached the verb. In-suite this is decided by TestDropCampaignDependenciesTool_RoundTrip.'
+steps: 'Seeded plan-gate-parked and minted a run-bound fhm_ token. (1) Hosted POST /mcp tools/list: fishhawk_drop_campaign_dependencies is listed with inputs campaign_id, item, refs and reason (required campaign_id, item, refs). (2) Posture B: built backend/cmd/fishhawk-mcp from the sanctioned checkout (sha256:091b8f22…) and ran it over stdio with FISHHAWK_BACKEND_URL=http://localhost:8090 and that token. Sent initialize, tools/list, then tools/call fishhawk_drop_campaign_dependencies {campaign_id: random uuid, item ''1'', refs [''2''], reason ''acceptance probe''}.'
+assertions:
+    expected: Tool listed with four inputs; the call reaches the REST verb and returns the server's refusal code with the tool's remedy text
+    observed_at_record: 'stdio tools/list includes the tool with the four inputs. tools/call returns isError with ''drop campaign dependencies: fishhawk: HTTP 403 (insufficient_scope): token is missing required scope: write:campaigns; details: {"required_scope":"write:campaigns"}''. That is the server-produced code from the REST verb''s route. No remedy sentence is attached for insufficient_scope: the tool''s remedy map covers run_token_forbidden, campaign_not_found and the verb''s other codes, but not this scope-gate code. The hosted /mcp call is refused at the MCP scope gate with the same code. In-suite TestDropCampaignDependenciesTool_RoundTrip could not run here because its httptest loopback dial is sandbox-denied.'
+    repro_handle: FISHHAWK_BACKEND_URL=http://localhost:8090 FISHHAWK_API_TOKEN=<fhm_> fishhawk-mcp <<< initialize + tools/call fishhawk_drop_campaign_dependencies
+origin:
+    issue: 4512
+    pr: 6054
+    run_id: dc80bfd8-d2cd-4372-8ca6-ec5ac867b567
+    head_sha: 41e199e1f1029362c10c1b903d956e94adf9f737
+    recorded_at: 2026-12-04T07:36:45Z

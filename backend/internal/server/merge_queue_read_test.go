@@ -98,6 +98,7 @@ func (f *mcqFixture) mqrAccount() uuid.UUID {
 // give B eta 60 and C eta 120; A's PR has moved past its anchor, so the head
 // of line carries both heads.
 func TestMergeQueueRead_FIFOPositionsIntentHeadOfLineAndETA(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	f.srv.cfg.GateMerger = &fakeMerger{}
 	a, b := f.wave()
@@ -222,6 +223,7 @@ func TestMergeQueueRead_FIFOPositionsIntentHeadOfLineAndETA(t *testing.T) {
 // TestMergeQueueRead_ETAOmittedWithoutHistory: with no merged line turn on
 // the base, held entries carry no eta_seconds and the basis no median.
 func TestMergeQueueRead_ETAOmittedWithoutHistory(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	f.wave()
 	w := getMergeQueue(t, f.srv, "", mqrOperator(""))
@@ -245,6 +247,7 @@ func TestMergeQueueRead_ETAOmittedWithoutHistory(t *testing.T) {
 // reason), so a dispatch_failed claim holding the line is visible; an entry
 // with no claim carries no dispatch_claim key.
 func TestMergeQueueRead_DispatchClaimSurfaced(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, _ := f.wave()
 	ctx := context.Background()
@@ -272,6 +275,7 @@ func TestMergeQueueRead_DispatchClaimSurfaced(t *testing.T) {
 // TestMedianLineTurnSeconds pins the median: odd and even counts (mean of the
 // middle two), rounding to the second, input order, and no samples.
 func TestMedianLineTurnSeconds(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		turns []time.Duration
@@ -306,6 +310,7 @@ func TestMedianLineTurnSeconds(t *testing.T) {
 // listing every base and naming the base. B's merged history never reaches
 // A's ETA basis.
 func TestMergeQueueRead_OtherAccountInvisible(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	ctx := context.Background()
 	acctA, acctB := f.mqrAccount(), f.mqrAccount()
@@ -364,6 +369,7 @@ func TestMergeQueueRead_OtherAccountInvisible(t *testing.T) {
 // without read:audit is 403 insufficient_scope; an operator token with it and
 // a cookie-session operator read 200.
 func TestMergeQueueRead_AuthLadder(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	f.wave()
 	runBound := Identity{Subject: "mcp:run:" + uuid.NewString(), TokenID: "tok-run", Scopes: []string{scopeRunBoundRead, scopeGateViewRead}}
@@ -390,6 +396,7 @@ func TestMergeQueueRead_AuthLadder(t *testing.T) {
 // run-bound or under-scoped caller learns nothing about whether a queue is
 // wired (the sibling merge verb's order).
 func TestMergeQueueRead_Unconfigured(t *testing.T) {
+	t.Parallel()
 	s := New(Config{Addr: "127.0.0.1:0"})
 	requireErrorCode(t, getMergeQueue(t, s, "", mqrOperator("")), http.StatusServiceUnavailable, "merge_queue_unconfigured")
 	requireErrorCode(t, getMergeQueue(t, s, "", Identity{Subject: "anonymous"}), http.StatusUnauthorized, "authentication_required")
@@ -402,6 +409,7 @@ func TestMergeQueueRead_Unconfigured(t *testing.T) {
 // TestMergeQueueRead_NonUUIDAccountFailsClosed: a corrupted session account
 // is a 500, never a read widened to the untenanted queue.
 func TestMergeQueueRead_NonUUIDAccountFailsClosed(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	f.wave()
 	requireErrorCode(t, getMergeQueue(t, f.srv, "", mqrOperator("not-a-uuid")), http.StatusInternalServerError, "internal_error")
@@ -410,6 +418,7 @@ func TestMergeQueueRead_NonUUIDAccountFailsClosed(t *testing.T) {
 // TestMergeQueueRead_RepoForbidden: a repository the caller cannot see on
 // the forge is a point-read DENY (403 repo_forbidden).
 func TestMergeQueueRead_RepoForbidden(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	f.wave()
 	f.srv.cfg.RepoVisibility = newFakeRepoVisibility(map[string]bool{})
@@ -454,6 +463,7 @@ func (s *mqrFaultStore) RecentLineTurns(ctx context.Context, b mergequeue.Base, 
 // TestMergeQueueRead_StoreErrorsFailClosed: each store read error is a 500
 // with no partial body, never a 200 that drops a base or an entry.
 func TestMergeQueueRead_StoreErrorsFailClosed(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	f.wave()
 	for _, tc := range []struct {
@@ -489,6 +499,7 @@ func (mqrFailGetRun) GetRun(context.Context, uuid.UUID) (*run.Run, error) {
 // answers 200 with the entries intact, no current_head_sha and the named
 // reason.
 func TestMergeQueueRead_CurrentHeadUnavailable(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		mutate func(f *mcqFixture, a *mcqRun)
@@ -525,6 +536,7 @@ func TestMergeQueueRead_CurrentHeadUnavailable(t *testing.T) {
 // TestMergeQueueRead_HeldHeadOfLine: with no live entry the head of line is
 // the next held entry to admit, carrying no phase and its current head.
 func TestMergeQueueRead_HeldHeadOfLine(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	r := f.seed("solo", "s0", []byte(mcvUndelegatedSpecYAML))
 	if _, err := f.store.Enqueue(context.Background(), mergequeue.EnqueueRequest{RunID: r.id, BaseRef: mcqBase, HeadSHA: "s-anchor"}); err != nil {
@@ -577,6 +589,7 @@ var mqrYieldKeys = []string{"yield_reason", "yield_detail", "yielded_at", "next_
 // mergeQueueYieldProjectionFor's sanitiser → the injected text reaches the
 // wire → RED; deriving next_step from nothing → next_step empty → RED.
 func TestMergeQueueRead_YieldedEntryOrderedLastNoETAAndSanitised(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, b := f.wave()
 	c := f.seed("c", "c0", []byte(mcvUndelegatedSpecYAML))
@@ -633,6 +646,7 @@ func TestMergeQueueRead_YieldedEntryOrderedLastNoETAAndSanitised(t *testing.T) {
 // line carries the wait anchor and no yield key. Counterfactual: deleting the
 // projection assignment in mergeQueueHeadOfLineFor → both arms RED.
 func TestMergeQueueRead_HeadOfLineYieldFields(t *testing.T) {
+	t.Parallel()
 	t.Run("only_yielded", func(t *testing.T) {
 		f := newMCQFixture(t)
 		r := f.seed("solo", "s0", []byte(mcvUndelegatedSpecYAML))
@@ -732,6 +746,7 @@ var mqrEjectionKeys = []string{"run_id", "entry_id", "repo", "base_ref", "reason
 // reads operator_merge_run (RED); dropping the Ejections assignment → an
 // empty list (RED).
 func TestMergeQueueRead_EjectionsUnresolvedNewestFirstSanitised(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	ctx := context.Background()
 	// Built at runtime so no source line matches a credential pattern (the
@@ -826,6 +841,7 @@ func TestMergeQueueRead_EjectionsUnresolvedNewestFirstSanitised(t *testing.T) {
 // (nor the remedy). Counterfactual: copying rec.ForgeReason unchecked → the
 // bogus code is projected (RED).
 func TestMergeQueueEjectionProjection_RecordedForgeReasonOutsideClosedSetDropped(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	r := f.seed("bogus", "b0", []byte(mcvUndelegatedSpecYAML))
 	e := f.mqrEject(r, mcqBase, "b1", mergeCandidateQueueReasonForgeMergeRefused, true)
@@ -854,6 +870,7 @@ func (a mqrEjAuditFault) ListForRunByCategory(ctx context.Context, runID uuid.UU
 // reason_default, fixup_routed omitted. Counterfactual: returning the audit
 // error up (failing the read) → a 500 / omitted block (RED).
 func TestMergeQueueEjection_AuditReadFailureDegradesToReasonDefault(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	r := f.seed("deg", "d0", []byte(mcvUndelegatedSpecYAML))
 	e := f.mqrEject(r, mcqBase, "d1", mergeCandidateQueueReasonVerifyFailed, true)
@@ -916,6 +933,7 @@ func mqrGateView(t *testing.T, s *Server, runID uuid.UUID) (*mergeQueueEjectionV
 // state check (`latest.State != StateEjected`) → the re-entered run still
 // carries a block (RED); dropping the run-read assignment → absent (RED).
 func TestRunReadAndGateView_MergeQueueEjectionOnlyWhileNewestRowEjected(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	ctx := context.Background()
 	r := f.seed("ej", "e0", []byte(mcvUndelegatedSpecYAML))
@@ -979,6 +997,7 @@ func (s *mqrEjectionFaultStore) UnresolvedEjections(ctx context.Context, b merge
 // append → no gap (RED); swallowing the UnresolvedEjections error → a 200
 // with an empty list (RED).
 func TestMergeQueueEjection_StoreReadFailures(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	r := f.seed("sf", "s0", []byte(mcvUndelegatedSpecYAML))
 	f.mqrEject(r, mcqBase, "s1", mergeCandidateQueueReasonVerifyFailed, true)
@@ -1008,6 +1027,7 @@ func TestMergeQueueEjection_StoreReadFailures(t *testing.T) {
 // type-asserting mergeQueueEjectionReader with an unchecked assertion →
 // panic (RED).
 func TestMergeQueueEjection_CapabilityAbsentDegrades(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, _ := f.wave()
 	r := f.seed("cap", "c0", []byte(mcvUndelegatedSpecYAML))
@@ -1033,6 +1053,7 @@ func TestMergeQueueEjection_CapabilityAbsentDegrades(t *testing.T) {
 // TestOpenAPIDocumentsMergeQueuePromote pins the API contract doc to the
 // merge-queue promote route (slice 3's handler; this slice owns the doc).
 func TestOpenAPIDocumentsMergeQueuePromote(t *testing.T) {
+	t.Parallel()
 	doc := mqrOpenAPI(t)
 	for _, want := range []string{
 		"/v0/runs/{run_id}/merge-queue/promote:",
@@ -1052,6 +1073,7 @@ func TestOpenAPIDocumentsMergeQueuePromote(t *testing.T) {
 // the run read, the gate view and the queue read reference it, and entries
 // document promoted.
 func TestOpenAPIDocumentsMergeQueueEjection(t *testing.T) {
+	t.Parallel()
 	doc := mqrOpenAPI(t)
 	const header = "\n    MergeQueueEjection:\n"
 	start := strings.Index(doc, header)
@@ -1099,6 +1121,7 @@ func mqrOpenAPI(t *testing.T) string {
 // member, so it is projected with its own remedy. Counterfactual: dropping the
 // member from the closed set filters it out (RED).
 func TestMergeQueueEjectionProjection_MergeMethodRefusedSurvivesClosedSet(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	r := f.seed("mmr", "b0", []byte(mcvUndelegatedSpecYAML))
 	e := f.mqrEject(r, mcqBase, "b1", mergeCandidateQueueReasonForgeMergeRefused, true)
@@ -1114,6 +1137,7 @@ func TestMergeQueueEjectionProjection_MergeMethodRefusedSurvivesClosedSet(t *tes
 // #4711) one condition per row: deleting the path, state, cause, clock,
 // zero-time or age condition flips exactly the row that isolates it.
 func TestMergeQueueDispatchClaimOrphan_Table(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)
 	aged := now.Add(-mergeQueueCrashLeftClaimAge - 20*time.Second)
 	young := now.Add(-mergeQueueCrashLeftClaimAge + 20*time.Second)
@@ -1245,6 +1269,7 @@ func mqrReadOrphan(t *testing.T, s *Server, runID uuid.UUID) mqrOrphanSurfaces {
 // runs.go helper call → the run-read rows go RED; making the orphaned note
 // clause unconditional → the approval-wait row goes RED.
 func TestMergeQueueRead_DispatchClaimOrphan(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, b := f.wave()
 	ctx := context.Background()
@@ -1358,6 +1383,7 @@ func TestMergeQueueRead_DispatchClaimOrphan(t *testing.T) {
 // → getRunRaw's 200 check RED; returning ok on a clock error → "orphaned"
 // labelled (RED).
 func TestMergeQueueRead_DispatchClaimOrphanDegrades(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	a, b := f.wave()
 	ctx := context.Background()

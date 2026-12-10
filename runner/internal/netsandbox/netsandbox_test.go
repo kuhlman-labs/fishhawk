@@ -127,6 +127,50 @@ func TestProfile_DeterministicAcrossOrderings(t *testing.T) {
 	}
 }
 
+// TestProfile_WithLocalLoopbackIPC pins ADR-162 D4 (#6094): opting into
+// WithLocalLoopbackIPC adds `(allow network-outbound (remote ip "localhost:*"))`
+// for agy's internal language_server ephemeral loopback IPC while keeping the
+// outbound IP deny clause intact and never blocking $HOME/.gemini/antigravity-cli/.
+func TestProfile_WithLocalLoopbackIPC(t *testing.T) {
+	home := filepath.Join("/Users", "operator")
+	got, err := Profile(
+		"127.0.0.1:8090",
+		[]string{"api.anthropic.com", "generativelanguage.googleapis.com"},
+		WithSignalConfinement(),
+		WithCredentialDeny(CredentialDeny{
+			Homes:        []string{home},
+			Files:        true,
+			Keychain:     true,
+			SSHAgent:     true,
+			EvalSymlinks: func(p string) (string, error) { return "", fs.ErrNotExist },
+		}),
+		WithLocalLoopbackIPC(),
+	)
+	if err != nil {
+		t.Fatalf("Profile(WithLocalLoopbackIPC): %v", err)
+	}
+	for _, want := range []string{
+		`(deny network-outbound (remote ip "*:*"))`,
+		`(allow network-outbound (remote ip "localhost:*"))`,
+		`(allow network-outbound (remote ip "localhost:8090"))`,
+		`(subpath "` + home + `/.ssh")`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("profile missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, ".gemini") {
+		t.Errorf("credential deny must not block $HOME/.gemini/antigravity-cli state writes:\n%s", got)
+	}
+	plain, err := Profile("127.0.0.1:8090", nil)
+	if err != nil {
+		t.Fatalf("Profile(plain): %v", err)
+	}
+	if strings.Contains(plain, `localhost:*`) {
+		t.Errorf("plain profile must not admit wildcard localhost:*:\n%s", plain)
+	}
+}
+
 // signalGolden is the signal section WithSignalConfinement renders, spelled
 // out literally so the golden pins the exact grammar (#4855): a blanket deny
 // and exactly one allow, `(target same-sandbox)`, with no pid, process-name

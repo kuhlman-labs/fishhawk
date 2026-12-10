@@ -323,6 +323,34 @@ func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Terminal-stage guard (#5601): once the plan stage is terminal
+	// (succeeded, failed, cancelled, superseded) it no longer accepts a new
+	// artifact. Preserve the byte-identical idempotent retry branch (200
+	// idempotent:true) when an artifact with the same content hash already
+	// exists for this stage; refuse every other upload with 409 stage_terminal
+	// before validation, coercion, ticket guard, or any side effect.
+	if stage.State.IsTerminal() {
+		contentHash := sha256Hex(body)
+		if existing, err := s.cfg.ArtifactRepo.GetByHash(r.Context(), stageID, contentHash); err == nil {
+			s.writeJSON(w, r, http.StatusOK, planResponse{
+				ID:            existing.ID,
+				StageID:       existing.StageID,
+				ContentHash:   existing.ContentHash,
+				SchemaVersion: deref(existing.SchemaVersion),
+				Idempotent:    true,
+			})
+			return
+		} else if !errors.Is(err, artifact.ErrNotFound) {
+			s.writeError(w, r, http.StatusInternalServerError, "internal_error",
+				"check existing plan failed", map[string]any{"error": err.Error()})
+			return
+		}
+		s.writeError(w, r, http.StatusConflict, "stage_terminal",
+			"plan stage is no longer accepting uploads",
+			map[string]any{"stage_id": stageID.String(), "state": string(stage.State)})
+		return
+	}
+
 	// Discriminate the plan-stage artifact by its top-level "kind" BEFORE
 	// schema validation (#1057). A clarification_request is the additive
 	// standard_v1 sibling the planner emits when an issue is not yet

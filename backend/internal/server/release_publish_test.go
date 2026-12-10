@@ -17,6 +17,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
 // --- fakes for the release-publish path (offline: artifact load -> GitHub
@@ -220,27 +221,43 @@ func (f *fakeChainAuditRepo) ListForRun(_ context.Context, runID uuid.UUID) ([]*
 	return out, nil
 }
 
-// publishHarness wires a Server over the fake artifact + audit repos and the
-// fake publisher, plus a seeded release_notes artifact.
+// publishHarness wires a Server over the fake run + artifact + audit repos and
+// the fake publisher, plus a seeded run, stage, and release_notes artifact.
 type publishHarness struct {
 	t          *testing.T
 	server     *Server
+	runRepo    *approvalRunRepo
 	artRepo    *fakeArtifactRepo
 	auditRepo  *fakeChainAuditRepo
 	publisher  *fakeReleasePublisher
 	artifactID uuid.UUID
 	runID      uuid.UUID
+	stageID    uuid.UUID
 	markdown   string
 }
 
 func newPublishHarness(t *testing.T, markdown string, pub *fakeReleasePublisher) *publishHarness {
 	t.Helper()
+	runID := uuid.New()
+	stageID := uuid.New()
+	runRepo := newApprovalRunRepo()
+	runRepo.runs[runID] = &run.Run{
+		ID:    runID,
+		Repo:  "kuhlman-labs/fishhawk",
+		State: run.StateRunning,
+	}
+	runRepo.stages[stageID] = &run.Stage{
+		ID:    stageID,
+		RunID: runID,
+		Type:  run.StageTypeDeploy,
+		State: run.StageStateRunning,
+	}
 	artRepo := newFakeArtifactRepo()
 	content, _ := json.Marshal(releaseNotesContent{
 		Repo: "kuhlman-labs/fishhawk", From: "v0.1.0", To: "v0.2.0", Markdown: markdown,
 	})
 	created, err := artRepo.Create(context.Background(), artifact.CreateParams{
-		StageID:     uuid.New(),
+		StageID:     stageID,
 		Kind:        artifact.KindReleaseNotes,
 		Content:     content,
 		ContentHash: sha256Hex(content),
@@ -251,6 +268,7 @@ func newPublishHarness(t *testing.T, markdown string, pub *fakeReleasePublisher)
 	auditRepo := &fakeChainAuditRepo{}
 	s := New(Config{
 		Addr:         "127.0.0.1:0",
+		RunRepo:      runRepo,
 		ArtifactRepo: artRepo,
 		AuditRepo:    auditRepo,
 	})
@@ -258,11 +276,13 @@ func newPublishHarness(t *testing.T, markdown string, pub *fakeReleasePublisher)
 	return &publishHarness{
 		t:          t,
 		server:     s,
+		runRepo:    runRepo,
 		artRepo:    artRepo,
 		auditRepo:  auditRepo,
 		publisher:  pub,
 		artifactID: created.ID,
-		runID:      uuid.New(),
+		runID:      runID,
+		stageID:    stageID,
 		markdown:   markdown,
 	}
 }
@@ -629,7 +649,7 @@ func TestReleasePublish_WrongKind(t *testing.T) {
 	// Seed a non-release_notes artifact and target it.
 	planContent, _ := json.Marshal(map[string]any{"kind": "plan"})
 	planArt, err := h.artRepo.Create(context.Background(), artifact.CreateParams{
-		StageID: uuid.New(), Kind: artifact.KindPlan, Content: planContent, ContentHash: sha256Hex(planContent),
+		StageID: h.stageID, Kind: artifact.KindPlan, Content: planContent, ContentHash: sha256Hex(planContent),
 	})
 	if err != nil {
 		t.Fatalf("seed plan artifact: %v", err)
@@ -794,7 +814,7 @@ func TestReleasePublish_InstallResolutionError(t *testing.T) {
 func TestReleasePublish_DecodeContentError(t *testing.T) {
 	h := newPublishHarness(t, "md", newAuthedPublisher())
 	bad, err := h.artRepo.Create(context.Background(), artifact.CreateParams{
-		StageID:     uuid.New(),
+		StageID:     h.stageID,
 		Kind:        artifact.KindReleaseNotes,
 		Content:     []byte("this is not json"),
 		ContentHash: sha256Hex([]byte("this is not json")),
@@ -981,9 +1001,23 @@ func TestReleasePublish_ImmutableUpdateBodyError(t *testing.T) {
 // for it under tag.
 func (h *publishHarness) bodyFor(markdown, tag string) string {
 	h.t.Helper()
+	if _, ok := h.runRepo.runs[h.runID]; !ok {
+		h.runRepo.runs[h.runID] = &run.Run{
+			ID:    h.runID,
+			Repo:  "kuhlman-labs/fishhawk",
+			State: run.StateRunning,
+		}
+	}
+	stageID := uuid.New()
+	h.runRepo.stages[stageID] = &run.Stage{
+		ID:    stageID,
+		RunID: h.runID,
+		Type:  run.StageTypeDeploy,
+		State: run.StageStateRunning,
+	}
 	content, _ := json.Marshal(releaseNotesContent{Repo: "kuhlman-labs/fishhawk", Markdown: markdown})
 	art, err := h.artRepo.Create(context.Background(), artifact.CreateParams{
-		StageID: uuid.New(), Kind: artifact.KindReleaseNotes, Content: content, ContentHash: sha256Hex(content),
+		StageID: stageID, Kind: artifact.KindReleaseNotes, Content: content, ContentHash: sha256Hex(content),
 	})
 	if err != nil {
 		h.t.Fatalf("seed artifact: %v", err)
@@ -1178,5 +1212,262 @@ func TestReleasePublish_HistoryUnreadableRewrites(t *testing.T) {
 			{RunID: &h.runID, Category: CategoryReleasePublished, Payload: []byte(`{"content_hash":"deadbeef","content_hash":1}`)},
 		}
 		assertKeys(t, "publish", h.mustPublish(h.validBody()), map[string]any{"published": false, "idempotent": true})
+	})
+}
+
+// TestReleasePublish_RunBoundTokenRefused pins #5676 check 1: a run-bound
+// (`mcp:run:`) token is refused with 403 run_token_forbidden even when it
+// holds write:runs and matches the run's own ID and workspace account.
+//
+// COUNTERFACTUAL: delete the isRunBoundSubject check in handleReleasePublish —
+// the run-bound token carrying write:runs and matching account publishes the
+// release and returns 200 → RED.
+func TestReleasePublish_RunBoundTokenRefused(t *testing.T) {
+	pub := newAuthedPublisher()
+	h := newPublishHarness(t, "# Release v0.2.0\n", pub)
+	h.runRepo.runs[h.runID].AccountID = "acct-a"
+
+	withRunBound := func(req *http.Request) *http.Request {
+		return req.WithContext(context.WithValue(req.Context(), ctxKeyIdentity, Identity{
+			Subject:   "mcp:run:" + h.runID.String(),
+			TokenID:   "tok-run",
+			AccountID: "acct-a",
+			Scopes:    []string{"write:runs"},
+		}))
+	}
+
+	rec := h.post(h.validBody(), withRunBound)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403:\n%s", rec.Code, rec.Body.String())
+	}
+	var env errorEnvelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode error envelope: %v", err)
+	}
+	if env.Error.Code != "run_token_forbidden" {
+		t.Errorf("code = %q, want run_token_forbidden", env.Error.Code)
+	}
+	if len(pub.calls) != 0 || len(h.auditRepo.appendSeen) != 0 {
+		t.Errorf("expected zero side effects; calls=%v audits=%d", pub.calls, len(h.auditRepo.appendSeen))
+	}
+}
+
+// TestReleasePublish_ForeignAccountRunRefused pins #5676 check 2: an operator
+// bearer bound to account B (or untenanted) cannot publish against a run owned
+// by account A (403 account_forbidden), while an operator in account A succeeds.
+//
+// COUNTERFACTUAL: delete the enforceAccount(w, r, memberWrite, runRow) check
+// in handleReleasePublish — the foreign-account caller publishes the release
+// and returns 200 → RED.
+func TestReleasePublish_ForeignAccountRunRefused(t *testing.T) {
+	pub := newAuthedPublisher()
+	h := newPublishHarness(t, "# Release v0.2.0\n", pub)
+	h.runRepo.runs[h.runID].AccountID = "acct-a"
+
+	withAccount := func(acct string) func(*http.Request) *http.Request {
+		return func(req *http.Request) *http.Request {
+			return req.WithContext(context.WithValue(req.Context(), ctxKeyIdentity, Identity{
+				Subject:   "github:ops",
+				TokenID:   "tok-op",
+				AccountID: acct,
+				Scopes:    []string{"write:runs"},
+			}))
+		}
+	}
+
+	for _, acct := range []string{"acct-b", ""} {
+		t.Run("caller_account_"+acct, func(t *testing.T) {
+			rec := h.post(h.validBody(), withAccount(acct))
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403:\n%s", rec.Code, rec.Body.String())
+			}
+			var env errorEnvelope
+			if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+				t.Fatalf("decode error envelope: %v", err)
+			}
+			if env.Error.Code != "account_forbidden" {
+				t.Errorf("code = %q, want account_forbidden", env.Error.Code)
+			}
+			if len(pub.calls) != 0 || len(h.auditRepo.appendSeen) != 0 {
+				t.Errorf("expected zero side effects; calls=%v audits=%d", pub.calls, len(h.auditRepo.appendSeen))
+			}
+		})
+	}
+
+	// Same-account operator succeeds.
+	recOK := h.post(h.validBody(), withAccount("acct-a"))
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("same-account status = %d, want 200:\n%s", recOK.Code, recOK.Body.String())
+	}
+}
+
+// TestReleasePublish_ForeignArtifactRefused pins #5676 check 3: publishing a
+// release_notes artifact whose stage belongs to a different run (even in the
+// same account) is refused with 409 artifact_run_mismatch and never leaks the
+// foreign run's ID or touches GitHub/audit.
+//
+// COUNTERFACTUAL: delete the artStage.RunID != runID check in
+// handleReleasePublish — the foreign-run artifact is published onto run A and
+// returns 200 → RED.
+func TestReleasePublish_ForeignArtifactRefused(t *testing.T) {
+	pub := newAuthedPublisher()
+	h := newPublishHarness(t, "# Release v0.2.0\n", pub)
+	h.runRepo.runs[h.runID].AccountID = "acct-a"
+
+	otherRunID := uuid.New()
+	otherStageID := uuid.New()
+	h.runRepo.runs[otherRunID] = &run.Run{
+		ID:        otherRunID,
+		AccountID: "acct-a",
+		Repo:      "kuhlman-labs/fishhawk",
+		State:     run.StateRunning,
+	}
+	h.runRepo.stages[otherStageID] = &run.Stage{
+		ID:    otherStageID,
+		RunID: otherRunID,
+		Type:  run.StageTypeDeploy,
+		State: run.StageStateRunning,
+	}
+	otherContent, _ := json.Marshal(releaseNotesContent{
+		Repo: "kuhlman-labs/fishhawk", From: "v0.1.0", To: "v0.2.0", Markdown: "# Foreign notes\n",
+	})
+	otherArt, err := h.artRepo.Create(context.Background(), artifact.CreateParams{
+		StageID:     otherStageID,
+		Kind:        artifact.KindReleaseNotes,
+		Content:     otherContent,
+		ContentHash: sha256Hex(otherContent),
+	})
+	if err != nil {
+		t.Fatalf("seed foreign artifact: %v", err)
+	}
+
+	body, _ := json.Marshal(releasePublishRequest{
+		Repo: "kuhlman-labs/fishhawk", Tag: "v0.2.0",
+		RunID: h.runID.String(), ArtifactID: otherArt.ID.String(),
+	})
+	withAcctA := func(req *http.Request) *http.Request {
+		return req.WithContext(context.WithValue(req.Context(), ctxKeyIdentity, Identity{
+			Subject:   "github:ops",
+			TokenID:   "tok-op",
+			AccountID: "acct-a",
+			Scopes:    []string{"write:runs"},
+		}))
+	}
+
+	rec := h.post(string(body), withAcctA)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409:\n%s", rec.Code, rec.Body.String())
+	}
+	var env errorEnvelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode error envelope: %v", err)
+	}
+	if env.Error.Code != "artifact_run_mismatch" {
+		t.Errorf("code = %q, want artifact_run_mismatch", env.Error.Code)
+	}
+	if strings.Contains(rec.Body.String(), otherRunID.String()) {
+		t.Errorf("error body leaked foreign run_id %s:\n%s", otherRunID, rec.Body.String())
+	}
+	if len(pub.calls) != 0 || len(h.auditRepo.appendSeen) != 0 {
+		t.Errorf("expected zero side effects; calls=%v audits=%d", pub.calls, len(h.auditRepo.appendSeen))
+	}
+}
+
+type errRunRepo struct {
+	run.Repository
+	getRunErr   error
+	getStageErr error
+}
+
+func (r *errRunRepo) GetRun(ctx context.Context, id uuid.UUID) (*run.Run, error) {
+	if r.getRunErr != nil {
+		return nil, r.getRunErr
+	}
+	return r.Repository.GetRun(ctx, id)
+}
+
+func (r *errRunRepo) GetStage(ctx context.Context, id uuid.UUID) (*run.Stage, error) {
+	if r.getStageErr != nil {
+		return nil, r.getStageErr
+	}
+	return r.Repository.GetStage(ctx, id)
+}
+
+// TestReleasePublish_RunAndStageLookupRefusals pins companion bounds for #5676:
+// missing run_id -> 404 run_not_found, run lookup error -> 500, optional
+// stage_id missing or from another run -> 404 stage_not_found, optional stage
+// lookup error -> 500, artifact stage missing -> 409 artifact_run_mismatch,
+// and artifact stage lookup error -> 500.
+func TestReleasePublish_RunAndStageLookupRefusals(t *testing.T) {
+	t.Run("missing-run", func(t *testing.T) {
+		h := newPublishHarness(t, "# Notes\n", newAuthedPublisher())
+		body, _ := json.Marshal(releasePublishRequest{
+			Repo: "kuhlman-labs/fishhawk", Tag: "v0.2.0",
+			RunID: uuid.New().String(), ArtifactID: h.artifactID.String(),
+		})
+		rec := h.post(string(body), withReleaseOperator)
+		if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "run_not_found") {
+			t.Fatalf("status=%d body=%s, want 404 run_not_found", rec.Code, rec.Body.String())
+		}
+	})
+	t.Run("run-lookup-error", func(t *testing.T) {
+		h := newPublishHarness(t, "# Notes\n", newAuthedPublisher())
+		h.server.cfg.RunRepo = &errRunRepo{Repository: h.runRepo, getRunErr: errors.New("db down")}
+		rec := h.post(h.validBody(), withReleaseOperator)
+		if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "load run failed") {
+			t.Fatalf("status=%d body=%s, want 500 load run failed", rec.Code, rec.Body.String())
+		}
+	})
+	t.Run("optional-stage-missing", func(t *testing.T) {
+		h := newPublishHarness(t, "# Notes\n", newAuthedPublisher())
+		body, _ := json.Marshal(releasePublishRequest{
+			Repo: "kuhlman-labs/fishhawk", Tag: "v0.2.0",
+			RunID: h.runID.String(), StageID: uuid.New().String(), ArtifactID: h.artifactID.String(),
+		})
+		rec := h.post(string(body), withReleaseOperator)
+		if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "stage_not_found") {
+			t.Fatalf("status=%d body=%s, want 404 stage_not_found", rec.Code, rec.Body.String())
+		}
+	})
+	t.Run("optional-stage-lookup-error", func(t *testing.T) {
+		h := newPublishHarness(t, "# Notes\n", newAuthedPublisher())
+		h.server.cfg.RunRepo = &errRunRepo{Repository: h.runRepo, getStageErr: errors.New("db down")}
+		body, _ := json.Marshal(releasePublishRequest{
+			Repo: "kuhlman-labs/fishhawk", Tag: "v0.2.0",
+			RunID: h.runID.String(), StageID: h.stageID.String(), ArtifactID: h.artifactID.String(),
+		})
+		rec := h.post(string(body), withReleaseOperator)
+		if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "load stage failed") {
+			t.Fatalf("status=%d body=%s, want 500 load stage failed", rec.Code, rec.Body.String())
+		}
+	})
+	t.Run("optional-stage-foreign", func(t *testing.T) {
+		h := newPublishHarness(t, "# Notes\n", newAuthedPublisher())
+		foreignStage := uuid.New()
+		h.runRepo.stages[foreignStage] = &run.Stage{ID: foreignStage, RunID: uuid.New(), Type: run.StageTypeDeploy}
+		body, _ := json.Marshal(releasePublishRequest{
+			Repo: "kuhlman-labs/fishhawk", Tag: "v0.2.0",
+			RunID: h.runID.String(), StageID: foreignStage.String(), ArtifactID: h.artifactID.String(),
+		})
+		rec := h.post(string(body), withReleaseOperator)
+		if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "stage_not_found") {
+			t.Fatalf("status=%d body=%s, want 404 stage_not_found", rec.Code, rec.Body.String())
+		}
+	})
+	t.Run("artifact-stage-missing", func(t *testing.T) {
+		h := newPublishHarness(t, "# Notes\n", newAuthedPublisher())
+		delete(h.runRepo.stages, h.stageID)
+		rec := h.post(h.validBody(), withReleaseOperator)
+		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "artifact_run_mismatch") {
+			t.Fatalf("status=%d body=%s, want 409 artifact_run_mismatch", rec.Code, rec.Body.String())
+		}
+	})
+	t.Run("artifact-stage-lookup-error", func(t *testing.T) {
+		h := newPublishHarness(t, "# Notes\n", newAuthedPublisher())
+		h.server.cfg.RunRepo = &errRunRepo{Repository: h.runRepo, getStageErr: errors.New("db down")}
+		rec := h.post(h.validBody(), withReleaseOperator)
+		if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "load artifact stage failed") {
+			t.Fatalf("status=%d body=%s, want 500 load artifact stage failed", rec.Code, rec.Body.String())
+		}
 	})
 }

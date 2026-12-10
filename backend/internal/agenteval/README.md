@@ -25,6 +25,10 @@ Agent-evaluation harness. Two families live here:
   `catchrategate` command. See
   [Plan-review catch-rate gate](#plan-review-catch-rate-gate-e554--2245).
 
+[The matched implementer brief pilot](trials/brief/README.md) replays two
+historical plans against their pre-change trees, captures independent blinded
+review inputs and scores the paired receipts (#6114).
+
 ---
 
 ## Why these two corpora exist
@@ -1343,8 +1347,12 @@ the fingerprint unchanged, while a byte or index-entry change to a selected
 record, a newly selected amendment, or a change outside an excerpt's Decision
 section (its `ContentHash` moves) trips it (`TestFrozenDecisionRecord_*`). It
 fails closed, with distinct wrapped errors, on an absent corpus, a frozen root
+that aliases the live tree or holds a symlink at `docs`, `docs/adr`,
+`index.json`, or any frozen record file (`errFrozenRootAlias`, also enforced by
+`catchRateArmTable` before arm rendering, #5771), a frozen root
 with no `docs/adr/index.json`, a missing frozen record and a live assembly
-error (`TestDecisionRecordTripwire_FailsClosed`). The verify leg skips only
+error (`TestDecisionRecordTripwire_FailsClosed`,
+`TestFrozenDecisionRecord_RefusesLiveAliasAndSymlinks`). The verify leg skips only
 when the `catchrategate` package directory is absent; a present directory
 without `main.go` fails (`scripts/README.md` § "Decision-record tripwire").
 
@@ -1355,9 +1363,14 @@ ADR-120 D2 lands) plus every matched record. It refuses, before anything is
 written:
 
 - an empty frozen root;
-- a frozen root that is or contains the live root, and a frozen `docs/adr` that
-  resolves (symlinks evaluated on its longest existing ancestor) onto, into or
-  above the live `docs/adr`;
+- a frozen root that is or contains the live root (including case-variant
+  spellings caught via `os.SameFile` and relative paths resolved from the
+  physical working directory), and a frozen `docs/adr` that resolves (symlinks
+  evaluated on its longest existing ancestor) onto, into or above the live
+  `docs/adr`;
+- a target root containing `.git` (another checkout or worktree) or an existing
+  target `docs/adr` carrying non-freeze content (`README.md`, arbitrary files,
+  subdirectories, or symlinks);
 - a source path outside `docs/adr/`, and a source that is not a regular file or
   resolves outside the live `docs/adr`.
 
@@ -1365,7 +1378,7 @@ It writes to a temp dir beside the target and swaps it in, so stale files go,
 then re-runs the tripwire and returns its error: a freeze is never reported
 done unless it is selection-equivalent.
 `TestFreezeDecisionRecord_CommittedTreeIsItsOwnFreeze` pins the committed
-tree's exact file set and bytes. Tests that mutate either tree build their own
+tree's exact file set. Tests that mutate either tree build their own
 temp freeze (`frozenPersonaRepo`) and never write under the committed tree.
 The operator's recording sequence (freeze, tripwire, record, one commit) is in
 `docs/compliance/planreview-catchrate-evidence.md`.
@@ -2299,3 +2312,38 @@ The #2291 live tests SKIP with a message naming both credential variables, #3187
 and the criteria they leave undecided; the #3309 live arms SKIP naming #3309 and
 `docs/compliance/severity-calibration-evidence.md`. The #2245 live arm SKIPS naming
 `docs/compliance/planreview-catchrate-evidence.md`.
+
+## Cost per accepted change
+
+Run `python3 backend/internal/agenteval/trials/accepted_cost.py EXPORT COHORT`
+with a complete v1 audit export and a JSON cohort manifest. Pin the export
+digest and freeze attribution before comparing treatments. Example manifest:
+
+```json
+{"from":"2026-10-01T00:00:00Z","until":"2026-11-01T00:00:00Z","captain_subjects":["github:maintainer"],"changes":{"issue-42":{"runs":["initial-run-id","retry-run-id"],"outcome_run":"retry-run-id"}}}
+```
+
+List every run in each change family, including unsuccessful retries and
+decomposition children. Use distinct change IDs for different trial arms.
+Select the run responsible for final independent acceptance. Its latest
+recorded verdict in the half-open time window determines the outcome. Include
+cases without a pass in the denominator of acceptance rate and their spend
+in the numerator of cost per accepted change. A pass requires a validated
+criterion. Missing outcomes appear as unobserved. The report counts explicit
+decisions by the listed user subjects in the categories in `DECISIONS`.
+Offline work, unrecorded interventions and elapsed captain time are unmeasured.
+
+The amount is estimated model spend from the cost ledger (including priced
+cache usage). A missing run ledger or an explicitly unpriced record makes
+the ratio unknown. A partially missing invocation with no cost event cannot
+be identified from a ledger alone. Verify trace and review coverage when
+selecting a cohort. Run the focused fixtures with
+`python3 -m unittest discover -s backend/internal/agenteval/trials`.
+
+The included `trials/historical-cohort.json` selects two archived dogfood runs.
+With `docs/compliance/fishhawk-dev-audit-export.json` it yields $10.93 in
+recorded estimates, one fix-up and five decisions attributed to the recorded
+operator subject. Both outcomes are unobserved, so cost per accepted change
+is undefined even though both changes produced a PR. Attributed decisions
+identify the authenticated subject, which may include actions through its MCP
+credential; they do not establish a person's attention time.

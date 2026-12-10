@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agent"
+	"github.com/kuhlman-labs/fishhawk/runner/internal/agent/antigravity"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agent/claudecode"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agent/codex"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agentenv"
@@ -1569,6 +1570,7 @@ func TestRun_AgentFlagStampsBundleManifest(t *testing.T) {
 		{name: "default", agentArgs: nil, wantAgent: "claude-code"},
 		{name: "explicit-claude", agentArgs: []string{"--agent", "claude-code"}, wantAgent: "claude-code"},
 		{name: "explicit-codex", agentArgs: []string{"--agent", "codex"}, wantAgent: "codex"},
+		{name: "explicit-antigravity", agentArgs: []string{"--agent", "antigravity"}, wantAgent: "antigravity"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -1578,14 +1580,16 @@ func TestRun_AgentFlagStampsBundleManifest(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// Fake both provider seams so codex routing doesn't hit the
-			// not-implemented placeholder — we only care that the selected
-			// id reaches the manifest, not the agent's behavior.
+			// Fake all provider seams — we only care that the selected id
+			// reaches the manifest, not the agent's behavior.
 			fake := &fakeInvoker{canned: agent.Result{OK: true}}
 			withFakeInvoker(t, fake)
 			origCodex := newCodexInvoker
 			newCodexInvoker = func(_, _ string) agent.Invoker { return fake }
 			t.Cleanup(func() { newCodexInvoker = origCodex })
+			origAntigravity := newAntigravityInvoker
+			newAntigravityInvoker = func(_, _ string) agent.Invoker { return fake }
+			t.Cleanup(func() { newAntigravityInvoker = origAntigravity })
 
 			args := []string{
 				"--run-id", "11111111-2222-3333-4444-555555555555",
@@ -7905,12 +7909,14 @@ func TestRun_StampsAgentProvenanceOnStartup(t *testing.T) {
 	}{
 		{name: "claude-code", agent: "claude-code", wantKind: "claude-code", wantBinary: claudecode.DefaultBinary},
 		{name: "codex", agent: "codex", wantKind: "codex", wantBinary: codex.DefaultBinary},
+		{name: "antigravity", agent: "antigravity", wantKind: "antigravity", wantBinary: antigravity.DefaultBinary},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			// No operator override: assert the adapter default is recorded.
 			t.Setenv("FISHHAWK_AGENT_BIN", "")
 			t.Setenv("FISHHAWK_CODEX_BIN", "")
+			t.Setenv("FISHHAWK_ANTIGRAVITY_BIN", "")
 			withCannedAgentVersion(t, "test-agent 9.9.9")
 
 			fake := &fakeInvoker{canned: agent.Result{OK: true}}
@@ -7918,6 +7924,9 @@ func TestRun_StampsAgentProvenanceOnStartup(t *testing.T) {
 			origCodex := newCodexInvoker
 			newCodexInvoker = func(_, _ string) agent.Invoker { return fake }
 			t.Cleanup(func() { newCodexInvoker = origCodex })
+			origAntigravity := newAntigravityInvoker
+			newAntigravityInvoker = func(_, _ string) agent.Invoker { return fake }
+			t.Cleanup(func() { newAntigravityInvoker = origAntigravity })
 
 			var out strings.Builder
 			got := run([]string{
@@ -13098,6 +13107,397 @@ func TestRun_ScopedPrepassEnvAlwaysReachesLoop(t *testing.T) {
 	if strings.Contains(stderr.String(), `"event":"verify_scoped_prepass_skipped"`) {
 		t.Errorf("always must never skip the pre-pass:\n%s", stderr.String())
 	}
+}
+
+// --- executor.verify.scoped_prepass through run() (E118.30 / #6000) ---
+
+// scopedPrepassRun is one run() of a verify-gated implement stage on the
+// #5693 harness: a green module, VerifyMaxIterations 1, a recorded verify
+// command and a Go package in scope, so the scoped pre-pass decision is
+// observable from the verify invocations.
+type scopedPrepassRun struct {
+	exit     int
+	log      string
+	verifies []string
+	events   []bundle.Line
+	invoker  *fakeInvoker
+}
+
+// runScopedPrepassStage runs the harness with host as FISHHAWK_GATE_SCOPED_PREPASS
+// and served as the prompt's verify_scoped_prepass. agentOK false makes the
+// agent fail before any gate runs.
+func runScopedPrepassStage(t *testing.T, served, host string, agentOK bool, mutate ...func(*upload.FetchedPrompt)) scopedPrepassRun {
+	t.Helper()
+	t.Setenv(gateScopedPrepassEnvVar, host)
+	repo := verifyFixBaseRepo(t)
+	mustWrite(t, filepath.Join(repo, "mod", "reg.go"), regGetFixed)
+	mustWrite(t, filepath.Join(repo, "mod", "reg_test.go"), regGetTest)
+	canned := agent.Result{OK: true, Events: []agent.Event{{Kind: "invocation_start"}}}
+	if !agentOK {
+		canned = agent.Result{OK: false, FailureCategory: "A", FailureReason: "agent failed before the gate", Events: []agent.Event{{Kind: "invocation_start"}}}
+	}
+	invoker := &fakeInvoker{mirrorWorkingTreeFrom: repo, canned: canned}
+	withFakeInvoker(t, invoker)
+	implementEnv(t, "kuhlman-labs/fishhawk", "main")
+	logPath := filepath.Join(t.TempDir(), "verifyforms.log")
+	fu := newFakeUploader(t)
+	fu.promptResp = &upload.FetchedPrompt{
+		StageID:             verifyFixStageID,
+		StageType:           "implement",
+		Prompt:              "implement",
+		PromptHash:          "h",
+		VerifyCommand:       verifyFormRecorder(logPath, 0, 0),
+		VerifyMaxIterations: 1,
+		VerifyScopedPrepass: served,
+		ScopeFiles: []upload.ScopeFile{
+			{Path: "mod/reg.go", Operation: "modify"},
+			{Path: "mod/reg_test.go", Operation: "create"},
+		},
+	}
+	for _, m := range mutate {
+		m(fu.promptResp)
+	}
+	withFakeUploader(t, fu)
+	withFakeGitOps(t, &fakePusher{}, &fakePROpener{})
+	bundlePath := filepath.Join(t.TempDir(), "trace.jsonl.gz")
+	var stderr strings.Builder
+	got := run(verifyFixRunArgs(repo, bundlePath), &stderr)
+	out := scopedPrepassRun{exit: got, log: stderr.String(), verifies: readVerifyFormLog(t, logPath), invoker: invoker}
+	if _, err := os.Stat(bundlePath); err == nil {
+		out.events = readBundleEvents(t, bundlePath)
+	}
+	return out
+}
+
+// scopedPrepassGateEvidence decodes the members of the bundle's gate_evidence
+// event these tests pin. ok is false when there is no gate_evidence event.
+type scopedPrepassGateEvidence struct {
+	VerifyRuns    []json.RawMessage      `json:"verify_runs"`
+	ScopeFacts    *scopeFactsEvidence    `json:"scope_facts"`
+	GateIsolation json.RawMessage        `json:"gate_isolation"`
+	DemandSources []demandSourceEvidence `json:"demand_sources"`
+}
+
+func scopedPrepassEvidence(t *testing.T, events []bundle.Line) (scopedPrepassGateEvidence, bool) {
+	t.Helper()
+	var ge scopedPrepassGateEvidence
+	for _, ev := range events {
+		if ev.Kind != "gate_evidence" {
+			continue
+		}
+		if err := json.Unmarshal(ev.Data, &ge); err != nil {
+			t.Fatalf("gate_evidence unmarshal: %v (%s)", err, ev.Data)
+		}
+		return ge, true
+	}
+	return ge, false
+}
+
+// assertScopedPrepassDemandSource pins gate_evidence.demand_sources to exactly
+// the one scoped_prepass entry.
+func assertScopedPrepassDemandSource(t *testing.T, events []bundle.Line, want demandSourceEvidence) {
+	t.Helper()
+	ge, ok := scopedPrepassEvidence(t, events)
+	if !ok {
+		t.Fatal("no gate_evidence event in the bundle")
+	}
+	if len(ge.DemandSources) != 1 || ge.DemandSources[0] != want {
+		t.Errorf("gate_evidence.demand_sources = %+v, want [%+v]", ge.DemandSources, want)
+	}
+}
+
+// assertTwoFormFirstIteration: the scoped pre-pass then the full re-verify.
+func assertTwoFormFirstIteration(t *testing.T, r scopedPrepassRun) {
+	t.Helper()
+	if len(r.verifies) != 2 || !strings.Contains(r.verifies[0], "pkgs=[mod]") || !strings.Contains(r.verifies[1], "pkgs=[]") {
+		t.Errorf("verify invocations = %q, want [pkgs=[mod] …, pkgs=[] …] (scoped pre-pass then full re-verify)", r.verifies)
+	}
+	if strings.Contains(r.log, `"event":"verify_scoped_prepass_skipped"`) {
+		t.Errorf("the pre-pass must not be skipped:\n%s", r.log)
+	}
+}
+
+// assertOneFullFirstIteration: the full form once, after one skip line naming mode.
+func assertOneFullFirstIteration(t *testing.T, r scopedPrepassRun, mode scopedPrepassMode) {
+	t.Helper()
+	if len(r.verifies) != 1 || !strings.Contains(r.verifies[0], "pkgs=[]") {
+		t.Errorf("verify invocations = %q, want one full form [pkgs=[] …]", r.verifies)
+	}
+	want := fmt.Sprintf(`"event":"verify_scoped_prepass_skipped","run_id":%q,"stage_id":%q,"iteration":1,"mode":%q`, verifyFixRunID, verifyFixStageID, mode)
+	if n := strings.Count(r.log, `"event":"verify_scoped_prepass_skipped"`); n != 1 || !strings.Contains(r.log, want) {
+		t.Errorf("want exactly one skip line %s, got %d:\n%s", want, n, r.log)
+	}
+}
+
+// TestRun_ScopedPrepassSpecOverridesHost: a served always wins over a host
+// never — scoped then full on the first iteration, no skip line, no
+// config_deprecated_source line, and demand_sources records spec/stage.
+func TestRun_ScopedPrepassSpecOverridesHost(t *testing.T) {
+	r := runScopedPrepassStage(t, "always", "never", true)
+	if r.exit != exitOK {
+		t.Fatalf("run = %d, want exitOK:\n%s", r.exit, r.log)
+	}
+	assertTwoFormFirstIteration(t, r)
+	if n := countDeprecatedSourceLines(r.log); n != 0 {
+		t.Errorf("config_deprecated_source lines = %d, want 0 on the spec path:\n%s", n, r.log)
+	}
+	assertScopedPrepassDemandSource(t, r.events, demandSourceEvidence{Field: scopedPrepassField, Source: "spec", Level: "stage"})
+}
+
+// TestRun_ScopedPrepassHostFallbackWhenSpecSilent (C2, always): the spec is
+// silent, so the host always applies exactly as before #6000 — scoped then
+// full — with one config_deprecated_source line and a host_fallback record.
+func TestRun_ScopedPrepassHostFallbackWhenSpecSilent(t *testing.T) {
+	r := runScopedPrepassStage(t, "", "always", true)
+	if r.exit != exitOK {
+		t.Fatalf("run = %d, want exitOK:\n%s", r.exit, r.log)
+	}
+	assertTwoFormFirstIteration(t, r)
+	if n := countDeprecatedSourceLines(r.log); n != 1 {
+		t.Errorf("config_deprecated_source lines = %d, want 1:\n%s", n, r.log)
+	}
+	want := fmt.Sprintf(`{"event":"config_deprecated_source","variable":%q,"field":%q,"source":"host_fallback"}`, gateScopedPrepassEnvVar, scopedPrepassField)
+	if !strings.Contains(r.log, want) {
+		t.Errorf("missing %s:\n%s", want, r.log)
+	}
+	assertScopedPrepassDemandSource(t, r.events, demandSourceEvidence{Field: scopedPrepassField, Source: "host_fallback", Variable: gateScopedPrepassEnvVar})
+}
+
+// TestRun_ScopedPrepassHostNeverWhenSpecSilent (C2, never): the spec is silent,
+// so the host never applies exactly as before #6000 — one full form and one
+// skip line naming mode=never.
+func TestRun_ScopedPrepassHostNeverWhenSpecSilent(t *testing.T) {
+	r := runScopedPrepassStage(t, "", "never", true)
+	if r.exit != exitOK {
+		t.Fatalf("run = %d, want exitOK:\n%s", r.exit, r.log)
+	}
+	assertOneFullFirstIteration(t, r, scopedPrepassNever)
+	if n := countDeprecatedSourceLines(r.log); n != 1 {
+		t.Errorf("config_deprecated_source lines = %d, want 1:\n%s", n, r.log)
+	}
+	assertScopedPrepassDemandSource(t, r.events, demandSourceEvidence{Field: scopedPrepassField, Source: "host_fallback", Variable: gateScopedPrepassEnvVar})
+}
+
+// TestRun_ScopedPrepassDefaultWhenNeitherSet (C2, host unset): auto — one
+// full form and one skip line naming mode=auto, no config_deprecated_source
+// line, and a default record.
+func TestRun_ScopedPrepassDefaultWhenNeitherSet(t *testing.T) {
+	r := runScopedPrepassStage(t, "", "", true)
+	if r.exit != exitOK {
+		t.Fatalf("run = %d, want exitOK:\n%s", r.exit, r.log)
+	}
+	assertOneFullFirstIteration(t, r, scopedPrepassAuto)
+	if n := countDeprecatedSourceLines(r.log); n != 0 {
+		t.Errorf("config_deprecated_source lines = %d, want 0 on the default path:\n%s", n, r.log)
+	}
+	assertScopedPrepassDemandSource(t, r.events, demandSourceEvidence{Field: scopedPrepassField, Source: "default"})
+}
+
+// TestRun_ScopedPrepassUnknownServedValueRefused (C7): a served member this
+// runner does not know refuses the stage with runner_failed reason=config
+// naming the field, the served value, the accepted members and the remedy,
+// before the agent or any verify runs, with no fallback to the host value.
+func TestRun_ScopedPrepassUnknownServedValueRefused(t *testing.T) {
+	r := runScopedPrepassStage(t, "sometimes", "always", true)
+	if r.exit != exitFailure {
+		t.Fatalf("run = %d, want exitFailure (%d):\n%s", r.exit, exitFailure, r.log)
+	}
+	failed := strings.Index(r.log, `"event":"runner_failed","reason":"config"`)
+	if failed < 0 {
+		t.Fatalf("missing runner_failed reason=config:\n%s", r.log)
+	}
+	line := r.log[failed:]
+	if nl := strings.IndexByte(line, '\n'); nl >= 0 {
+		line = line[:nl]
+	}
+	for _, want := range []string{scopedPrepassField, `\"sometimes\"`, "auto, always, never", "correct the spec value", "upgrade the runner if the member is newer"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("refusal line does not name %q:\n%s", want, line)
+		}
+	}
+	if r.invoker.callIdx != 0 {
+		t.Errorf("agent invocations = %d, want 0 (refused before the agent)", r.invoker.callIdx)
+	}
+	if len(r.verifies) != 0 {
+		t.Errorf("verify invocations = %q, want none", r.verifies)
+	}
+	if n := countDeprecatedSourceLines(r.log); n != 0 {
+		t.Errorf("config_deprecated_source lines = %d, want 0 (no host fallback after a refusal):\n%s", n, r.log)
+	}
+}
+
+// TestRun_ScopedPrepassGateNeverRuns (C5a): a verify-configured implement pass
+// whose agent fails before the gate. The field resolved before the agent ran,
+// so gate_evidence is scope_facts plus demand_sources only — no verify_runs and
+// no gate_isolation — and the backend records the source rather than
+// unreported.
+func TestRun_ScopedPrepassGateNeverRuns(t *testing.T) {
+	r := runScopedPrepassStage(t, "", "", false)
+	if r.exit == exitOK {
+		t.Fatalf("run = exitOK, want a failure (the agent failed):\n%s", r.log)
+	}
+	if len(r.verifies) != 0 {
+		t.Fatalf("verify invocations = %q, want none (the gate never ran)", r.verifies)
+	}
+	ge, ok := scopedPrepassEvidence(t, r.events)
+	if !ok {
+		t.Fatalf("no gate_evidence event in the bundle:\n%s", r.log)
+	}
+	if len(ge.VerifyRuns) != 0 || len(ge.GateIsolation) != 0 {
+		t.Errorf("gate_evidence carries gate members (verify_runs %d, gate_isolation %s), want none", len(ge.VerifyRuns), ge.GateIsolation)
+	}
+	if ge.ScopeFacts == nil || ge.ScopeFacts.DeclaredFiles != 2 {
+		t.Errorf("gate_evidence.scope_facts = %+v, want declared_files 2", ge.ScopeFacts)
+	}
+	assertScopedPrepassDemandSource(t, r.events, demandSourceEvidence{Field: scopedPrepassField, Source: "default"})
+}
+
+// TestRun_ScopedPrepassGateLessImplementDoesNotResolve: an implement stage
+// with no verify command never applies the field, so it does not resolve it:
+// even an unknown served member is not refused, no config_deprecated_source
+// line is written for a set host value, and gate_evidence carries no
+// demand_sources (the backend records unreported, and the ADR-059 no-evidence
+// lens is not suppressed by this field).
+func TestRun_ScopedPrepassGateLessImplementDoesNotResolve(t *testing.T) {
+	r := runScopedPrepassStage(t, "sometimes", "always", true, func(p *upload.FetchedPrompt) {
+		p.VerifyCommand = ""
+		p.VerifyMaxIterations = 0
+	})
+	if strings.Contains(r.log, `"event":"runner_failed","reason":"config"`) {
+		t.Fatalf("a gate-less implement stage must not resolve (or refuse) the field:\n%s", r.log)
+	}
+	if r.invoker.callIdx == 0 {
+		t.Errorf("the agent was never invoked:\n%s", r.log)
+	}
+	if n := countDeprecatedSourceLines(r.log); n != 0 {
+		t.Errorf("config_deprecated_source lines = %d, want 0:\n%s", n, r.log)
+	}
+	if ge, ok := scopedPrepassEvidence(t, r.events); ok && len(ge.DemandSources) != 0 {
+		t.Errorf("gate_evidence.demand_sources = %+v, want none", ge.DemandSources)
+	}
+}
+
+// TestRun_ScopedPrepassPlanStageDoesNotResolve: a non-implement stage carrying
+// a verify command does not resolve the field either (the verify-fix loop is
+// implement-only), so an unknown served member does not refuse it.
+func TestRun_ScopedPrepassPlanStageDoesNotResolve(t *testing.T) {
+	t.Setenv(gateScopedPrepassEnvVar, "always")
+	invoker := &fakeInvoker{canned: agent.Result{OK: true}}
+	withFakeInvoker(t, invoker)
+	fu := newFakeUploader(t)
+	fu.promptResp = &upload.FetchedPrompt{
+		StageID:             verifyFixStageID,
+		StageType:           "plan",
+		Prompt:              "Hello agent.",
+		PromptHash:          "deadbeef",
+		VerifyCommand:       "true",
+		VerifyScopedPrepass: "sometimes",
+	}
+	withFakeUploader(t, fu)
+	var stderr strings.Builder
+	got := run([]string{
+		"--run-id", verifyFixRunID,
+		"--backend-url", "https://api.fishhawk.test",
+		"--workflow", "feature_change", "--stage", "plan",
+		"--stage-id", verifyFixStageID,
+		"--working-dir", verifyFixBaseRepo(t),
+		"--fetch-prompt",
+	}, &stderr)
+	if strings.Contains(stderr.String(), scopedPrepassField) {
+		t.Fatalf("a plan stage must not resolve (or refuse) the field:\n%s", stderr.String())
+	}
+	if got != exitOK || invoker.callIdx == 0 {
+		t.Errorf("run = %d, agent calls = %d, want exitOK and the agent invoked:\n%s", got, invoker.callIdx, stderr.String())
+	}
+	if n := countDeprecatedSourceLines(stderr.String()); n != 0 {
+		t.Errorf("config_deprecated_source lines = %d, want 0:\n%s", n, stderr.String())
+	}
+}
+
+// realPromptClient is the fake uploader with FetchPrompt replaced by the REAL
+// upload client, so the prompt crosses HTTP and the production JSON decode.
+type realPromptClient struct {
+	*fakeUploader
+	real *upload.Client
+}
+
+func (c *realPromptClient) FetchPrompt(ctx context.Context, args upload.FetchPromptArgs) (*upload.FetchedPrompt, error) {
+	return c.real.FetchPrompt(ctx, args)
+}
+
+// TestRun_ScopedPrepassServedGoldenThroughRealClient (C3): the real upload
+// client fetches the prompt from an httptest server whose body is the bytes of
+// testdata/wire/verify_scoped_prepass_prompt.json (the golden the backend
+// handler test compares the real handler's output against), followed only by
+// the scope_files member the harness needs for a non-empty package set. The
+// served never reaches the verify loop as the applied mode over a host always:
+// one full form and a skip line naming mode=never. The golden's
+// verify_command is overridden by the operator --verify-cmd flag (operator
+// flag over spec) so the recorder runs, and --verify-max-iterations 1 enables
+// the fix loop.
+func TestRun_ScopedPrepassServedGoldenThroughRealClient(t *testing.T) {
+	t.Setenv(gateScopedPrepassEnvVar, "always")
+	golden, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", "verify_scoped_prepass_prompt.json"))
+	if err != nil {
+		t.Fatalf("read shared golden: %v", err)
+	}
+	trimmed := bytes.TrimSpace(golden)
+	if !bytes.HasSuffix(trimmed, []byte("}")) || !bytes.Contains(trimmed, []byte(`"verify_scoped_prepass":"never"`)) {
+		t.Fatalf("golden is not the expected object declaring never: %s", golden)
+	}
+	body := append(append([]byte(nil), trimmed[:len(trimmed)-1]...),
+		[]byte(`,"scope_files":[{"path":"mod/reg.go","operation":"modify"},{"path":"mod/reg_test.go","operation":"create"}]}`)...)
+	if !bytes.HasPrefix(body, trimmed[:len(trimmed)-1]) {
+		t.Fatal("served body must carry the golden bytes verbatim")
+	}
+	var hits int
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v0/stages/"+verifyFixStageID+"/prompt" {
+			http.Error(w, "unexpected "+r.Method+" "+r.URL.Path, http.StatusNotFound)
+			return
+		}
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(srv.Close)
+
+	repo := verifyFixBaseRepo(t)
+	mustWrite(t, filepath.Join(repo, "mod", "reg.go"), regGetFixed)
+	mustWrite(t, filepath.Join(repo, "mod", "reg_test.go"), regGetTest)
+	invoker := &fakeInvoker{mirrorWorkingTreeFrom: repo, canned: agent.Result{OK: true, Events: []agent.Event{{Kind: "invocation_start"}}}}
+	withFakeInvoker(t, invoker)
+	implementEnv(t, "kuhlman-labs/fishhawk", "main")
+	logPath := filepath.Join(t.TempDir(), "verifyforms.log")
+	client := &realPromptClient{fakeUploader: newFakeUploader(t), real: upload.New(srv.URL)}
+	orig := newUploadClient
+	newUploadClient = func(_ string) uploadClient { return client }
+	t.Cleanup(func() { newUploadClient = orig })
+	withFakeGitOps(t, &fakePusher{}, &fakePROpener{})
+
+	bundlePath := filepath.Join(t.TempDir(), "trace.jsonl.gz")
+	args := append(verifyFixRunArgs(repo, bundlePath),
+		"--verify-cmd", verifyFormRecorder(logPath, 0, 0),
+		"--verify-max-iterations", "1")
+	var stderr strings.Builder
+	if got := run(args, &stderr); got != exitOK {
+		t.Fatalf("run = %d, want exitOK:\n%s", got, stderr.String())
+	}
+	mu.Lock()
+	gotHits := hits
+	mu.Unlock()
+	if gotHits != 1 {
+		t.Errorf("prompt fetches served = %d, want 1 (the real client must cross HTTP)", gotHits)
+	}
+	r := scopedPrepassRun{exit: exitOK, log: stderr.String(), verifies: readVerifyFormLog(t, logPath), events: readBundleEvents(t, bundlePath)}
+	assertOneFullFirstIteration(t, r, scopedPrepassNever)
+	if n := countDeprecatedSourceLines(r.log); n != 0 {
+		t.Errorf("config_deprecated_source lines = %d, want 0 (the spec won):\n%s", n, r.log)
+	}
+	assertScopedPrepassDemandSource(t, r.events, demandSourceEvidence{Field: scopedPrepassField, Source: "spec", Level: "stage"})
 }
 
 // TestRun_VerifyFixLoop_PersistentInfraFlake_FallsThroughToFixLoop: the flake
@@ -32738,6 +33138,8 @@ func TestRun_ReasoningEffortPinnedToSpawn(t *testing.T) {
 		{name: "claude-code absent", agent: "claude-code", stripEffort: true, wantEffort: ""},
 		{name: "codex present", agent: "codex", wantEffort: "high"},
 		{name: "codex absent", agent: "codex", stripEffort: true, wantEffort: ""},
+		{name: "antigravity present", agent: "antigravity", wantEffort: "high"},
+		{name: "antigravity absent", agent: "antigravity", stripEffort: true, wantEffort: ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -32781,12 +33183,21 @@ func TestRun_ReasoningEffortPinnedToSpawn(t *testing.T) {
 			}
 			origCodex := newCodexInvoker
 			t.Cleanup(func() { newCodexInvoker = origCodex })
-			if tc.agent == "codex" {
+			origAntigravity := newAntigravityInvoker
+			t.Cleanup(func() { newAntigravityInvoker = origAntigravity })
+			switch tc.agent {
+			case "codex":
 				withFakeInvoker(t, wrong)
 				newCodexInvoker = func(_, _ string) agent.Invoker { return capture }
-			} else {
+				newAntigravityInvoker = func(_, _ string) agent.Invoker { return wrong }
+			case "antigravity":
+				withFakeInvoker(t, wrong)
+				newCodexInvoker = func(_, _ string) agent.Invoker { return wrong }
+				newAntigravityInvoker = func(_, _ string) agent.Invoker { return capture }
+			default:
 				withFakeInvoker(t, capture)
 				newCodexInvoker = func(_, _ string) agent.Invoker { return wrong }
+				newAntigravityInvoker = func(_, _ string) agent.Invoker { return wrong }
 			}
 
 			fu := newFakeUploader(t)

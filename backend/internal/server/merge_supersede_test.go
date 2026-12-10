@@ -1497,3 +1497,75 @@ func TestReconcileMergeAdmitsWriteRunsBearer(t *testing.T) {
 		t.Errorf("stage_superseded_by_merge rows = %d, want 2", len(rows))
 	}
 }
+
+// TestRunPRObservablyMerged_EachSharedCategory pins runPRObservablyMerged to
+// the shared audit.MergeEvidenceCategories set (ADR-159 D4 run_merged reads the
+// same list). Each sub-test seeds a FRESH run whose own chain carries exactly
+// ONE entry of one category, so that category is the run's only merge
+// evidence. The list below is LITERAL (approval condition C7a): dropping a
+// category from MergeEvidenceCategories turns its sub-test red instead of
+// silently removing it. A run carrying only a run_completed entry, and a run
+// whose only pr_merged entry is on ANOTHER run's chain, are not merged.
+// COUNTERFACTUAL: drop "post_merge_observed" from MergeEvidenceCategories ->
+// sub-test post_merge_observed reports false -> red.
+func TestRunPRObservablyMerged_EachSharedCategory(t *testing.T) {
+	ctx := context.Background()
+	pool := pgtest.NewPool(t)
+	runRepo := run.NewPostgresRepository(pool)
+	auditRepo := audit.NewPostgresRepository(pool)
+	s := New(Config{Addr: "127.0.0.1:0", RunRepo: runRepo, AuditRepo: auditRepo})
+
+	freshRun := func(t *testing.T) uuid.UUID {
+		t.Helper()
+		r, err := runRepo.CreateRun(ctx, run.CreateRunParams{
+			Repo: "x/y", WorkflowID: "feature_change", WorkflowSHA: "abc", TriggerSource: run.TriggerCLI,
+		})
+		if err != nil {
+			t.Fatalf("create run: %v", err)
+		}
+		return r.ID
+	}
+	appendOn := func(t *testing.T, runID uuid.UUID, category string) {
+		t.Helper()
+		if _, err := auditRepo.AppendChained(ctx, audit.ChainAppendParams{
+			RunID: runID, Timestamp: time.Now().UTC(), Category: category, Payload: json.RawMessage(`{"merged":true}`),
+		}); err != nil {
+			t.Fatalf("append %s: %v", category, err)
+		}
+	}
+	merged := func(t *testing.T, runID uuid.UUID) bool {
+		t.Helper()
+		got, err := s.runPRObservablyMerged(ctx, runID)
+		if err != nil {
+			t.Fatalf("runPRObservablyMerged: %v", err)
+		}
+		return got
+	}
+
+	for _, category := range []string{CategoryPRMerged, CategoryPostMergeObserved, CategoryMergeObservationRecorded} {
+		t.Run(category, func(t *testing.T) {
+			id := freshRun(t)
+			if merged(t, id) {
+				t.Fatal("a fresh run with no evidence reported merged")
+			}
+			appendOn(t, id, category)
+			if !merged(t, id) {
+				t.Errorf("a run whose only merge evidence is %s reported NOT merged", category)
+			}
+		})
+	}
+	t.Run("run_completed_only", func(t *testing.T) {
+		id := freshRun(t)
+		appendOn(t, id, "run_completed")
+		if merged(t, id) {
+			t.Error("a run carrying only run_completed reported merged")
+		}
+	})
+	t.Run("evidence_on_another_run", func(t *testing.T) {
+		id, other := freshRun(t), freshRun(t)
+		appendOn(t, other, CategoryPRMerged)
+		if merged(t, id) {
+			t.Error("another run's pr_merged entry made this run merged")
+		}
+	})
+}

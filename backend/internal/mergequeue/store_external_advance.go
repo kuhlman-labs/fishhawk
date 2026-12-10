@@ -13,7 +13,7 @@ import (
 
 // ExternalAdvanceStore is the ADR-152 D4 external-advance capability, as
 // amended by ADR-156 D5 (#5721): the merge_queue_external_advances record
-// (0129), its replay pre-check, its newest-first read, and the two pre-scan
+// (0132), its replay pre-check, its newest-first read, and the two pre-scan
 // reads the server's push observer runs before any forge call (README.md §
 // "External advances"). Callers reach it through a type assertion, so a store
 // without it (every fake) is unchanged.

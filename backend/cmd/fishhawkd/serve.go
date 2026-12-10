@@ -31,6 +31,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/alerttrigger"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/allstop"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/anthropic"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/antigravity"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/approval"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
@@ -40,6 +41,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaign"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaigndriver"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/captain"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/captainrequest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/childcompletion"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/claudecode"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/codex"
@@ -253,6 +255,11 @@ type planReviewerOptions struct {
 	codexModel                string
 	codexEffort               string
 	openAIAPIKey              string
+	enableAntigravityReviewer bool
+	antigravityBinary         string
+	antigravityModel          string
+	antigravityEffort         string
+	geminiAPIKey              string
 	planReviewMaxTokens       int
 	planReviewMaxRetries      int
 	planReviewTimeout         time.Duration
@@ -306,7 +313,7 @@ func (p *planReviewerOptions) regionInferenceFullyConfigured() bool {
 // reviewer configured has no egress risk and still boots (the existing
 // configured==0 warning path is unchanged), so the refusal gates on this.
 func (p *planReviewerOptions) anyReviewerConfigured() bool {
-	return p.anthropicAPIKey != "" || p.enableLocalClaudeReviewer || p.enableCodexReviewer
+	return p.anthropicAPIKey != "" || p.enableLocalClaudeReviewer || p.enableCodexReviewer || p.enableAntigravityReviewer
 }
 
 // inferenceAPIKey resolves the credential the Anthropic SDK adapter presents.
@@ -470,6 +477,27 @@ func (p *planReviewerSet) newCodex(model, reasoningEffort string) server.PlanRev
 	return reviewer
 }
 
+func (p *planReviewerSet) newAntigravity(model, reasoningEffort string) server.PlanReviewer {
+	reviewer := antigravity.NewReviewer(antigravity.Config{
+		Binary:          p.opts.antigravityBinary,
+		APIKey:          p.opts.geminiAPIKey,
+		Model:           model,
+		ReasoningEffort: reasoningEffort,
+		MaxTokens:       p.opts.planReviewMaxTokens,
+		Timeout:         p.opts.planReviewTimeout,
+		EnvPassthrough:  p.opts.reviewerEnvPassthrough,
+	})
+	reviewer.SetMaxRetries(p.opts.planReviewMaxRetries)
+	return reviewer
+}
+
+// resolveAntigravityEffort applies the per-reviewer reasoning-effort ladder for
+// the antigravity adapter (ADR-162 / #6098): deployment default
+// (FISHHAWKD_ANTIGRAVITY_REASONING_EFFORT) < spec reasoning_effort.
+func (p *planReviewerSet) resolveAntigravityEffort(specEffort string) string {
+	return server.ResolveReviewerReasoningEffort(p.opts.antigravityEffort, specEffort).Value
+}
+
 // Default returns the precedence-selected adapter for the bare `agent: N`
 // count form (anthropic > claudecode > codex — unchanged from the
 // single-adapter era), or a literal nil interface (never a typed-nil) when
@@ -495,6 +523,8 @@ func (p *planReviewerSet) Default() server.PlanReviewer {
 		// Bare count form carries no spec reasoning_effort — resolve to the
 		// deployment default (#1493), byte-identical to today.
 		return p.newCodex(p.opts.codexModel, p.resolveCodexEffort(""))
+	case p.opts.enableAntigravityReviewer:
+		return p.newAntigravity(p.opts.antigravityModel, p.resolveAntigravityEffort(""))
 	default:
 		return nil
 	}
@@ -580,8 +610,22 @@ func (p *planReviewerSet) For(provider, model string, reasoningEffort ...string)
 			return nil, err
 		}
 		return p.newCodex(model, p.resolveCodexEffort(effort)), nil
+	case "antigravity":
+		if !p.opts.enableAntigravityReviewer {
+			return nil, fmt.Errorf("reviewer provider %q is not configured: set FISHHAWKD_ENABLE_ANTIGRAVITY_REVIEWER", provider)
+		}
+		if err := p.resolveBinary(provider, p.opts.antigravityBinary, antigravity.DefaultBinary); err != nil {
+			return nil, err
+		}
+		if model == "" {
+			model = p.opts.antigravityModel
+		}
+		if err := p.verifyModel(provider, model); err != nil {
+			return nil, err
+		}
+		return p.newAntigravity(model, p.resolveAntigravityEffort(effort)), nil
 	default:
-		return nil, fmt.Errorf("unknown reviewer provider %q (expected anthropic, claudecode, or codex)", provider)
+		return nil, fmt.Errorf("unknown reviewer provider %q (expected anthropic, claudecode, codex, or antigravity)", provider)
 	}
 }
 
@@ -600,6 +644,8 @@ func (p *planReviewerSet) ResolvedReviewerModel(provider string) (string, bool) 
 		return p.opts.localClaudeModel, p.opts.localClaudeModel != ""
 	case "codex":
 		return p.opts.codexModel, p.opts.codexModel != ""
+	case "antigravity":
+		return p.opts.antigravityModel, p.opts.antigravityModel != ""
 	default:
 		return "", false
 	}
@@ -665,7 +711,7 @@ func resolvePlanReviewers(opts planReviewerOptions, logger *slog.Logger) (server
 		// emit no refusal log at all, which the call-site test asserts on.
 		return nil, fmt.Errorf("region-scoped cell (FISHHAWKD_HOME_REGION=%s) has incompletely-configured in-region inference: %s not set. "+
 			"A configured reviewer adapter would egress residency-sensitive plan/implement-review text outside the region "+
-			"(a claudecode/codex subprocess via its own unverified global endpoint; the anthropic SDK adapter via the SDK's global default endpoint), "+
+			"(a claudecode/codex/antigravity subprocess via its own unverified global endpoint; the anthropic SDK adapter via the SDK's global default endpoint), "+
 			"so this cell will not run ANY reviewer. Set %s to the region-scoped inference endpoint and credential, "+
 			"or unset FISHHAWKD_HOME_REGION to run a non-region-scoped deployment", opts.homeRegion, joined, joined)
 	}
@@ -700,12 +746,23 @@ func resolvePlanReviewers(opts planReviewerOptions, logger *slog.Logger) (server
 			slog.Int("max_retries", opts.planReviewMaxRetries),
 			slog.Duration("timeout", opts.planReviewTimeout))
 	}
+	if opts.enableAntigravityReviewer {
+		configured++
+		logger.Info("plan review adapter configured",
+			slog.String("adapter", "antigravity"),
+			slog.String("binary", opts.antigravityBinary),
+			slog.String("model", opts.antigravityModel),
+			slog.String("reasoning_effort", opts.antigravityEffort),
+			slog.Int("max_tokens", opts.planReviewMaxTokens),
+			slog.Int("max_retries", opts.planReviewMaxRetries),
+			slog.Duration("timeout", opts.planReviewTimeout))
+	}
 	if configured == 0 {
 		// #574 / ADR-027: tightened from the plain "gateless" warning so the
 		// operator can predict what a workflow declaring reviewers.agent > 0
 		// will do with no reviewer wired — fail dispatch up front in gating
 		// mode, skip with an audit trail in advisory mode.
-		logger.Warn("plan-review agent not configured (set FISHHAWKD_ANTHROPIC_API_KEY, or FISHHAWKD_ENABLE_LOCAL_CLAUDE_REVIEWER, or FISHHAWKD_ENABLE_CODEX_REVIEWER for local mode, to enable); any workflow declaring reviewers.agent > 0 will fail dispatch in gating mode and skip with a plan_review_skipped audit entry in advisory mode")
+		logger.Warn("plan-review agent not configured (set FISHHAWKD_ANTHROPIC_API_KEY, or FISHHAWKD_ENABLE_LOCAL_CLAUDE_REVIEWER, or FISHHAWKD_ENABLE_CODEX_REVIEWER, or FISHHAWKD_ENABLE_ANTIGRAVITY_REVIEWER for local mode, to enable); any workflow declaring reviewers.agent > 0 will fail dispatch in gating mode and skip with a plan_review_skipped audit entry in advisory mode")
 	}
 	if opts.modelBaseURL != "" {
 		// Log the endpoint, never the key. Both review paths (plan and
@@ -2302,6 +2359,21 @@ func runServe(args []string, logSink io.Writer) int {
 	openAIAPIKey := fs.String("openai-api-key",
 		envOr("FISHHAWKD_OPENAI_API_KEY", ""),
 		"OpenAI API key forwarded as OPENAI_API_KEY to the Codex reviewer subprocess; empty is fine when Codex is authenticated via a ChatGPT login on the host")
+	enableAntigravityReviewer := fs.Bool("enable-antigravity-reviewer",
+		envOr("FISHHAWKD_ENABLE_ANTIGRAVITY_REVIEWER", "false") == "true",
+		"opt-in Antigravity plan review: spawn the `agy` CLI as a subprocess for advisory review. Lower precedence than --anthropic-api-key, --enable-local-claude-reviewer, and --enable-codex-reviewer. Off by default")
+	antigravityBinary := fs.String("antigravity-reviewer-binary",
+		envOr("FISHHAWKD_ANTIGRAVITY_BINARY", "agy"),
+		"executable name or path for the Antigravity reviewer CLI; used only when --enable-antigravity-reviewer is set")
+	antigravityModel := fs.String("antigravity-reviewer-model",
+		envOr("FISHHAWKD_ANTIGRAVITY_MODEL", ""),
+		"model the Antigravity reviewer runs, passed to `agy --model`; empty inherits the host `agy` default; used only when --enable-antigravity-reviewer is set")
+	antigravityEffort := fs.String("antigravity-reviewer-effort",
+		envOr("FISHHAWKD_ANTIGRAVITY_REASONING_EFFORT", ""),
+		"reasoning effort passed to the Antigravity reviewer via `agy --effort`, e.g. low/medium/high/xhigh/max; empty inherits the host `agy` default; used only when --enable-antigravity-reviewer is set")
+	geminiAPIKey := fs.String("gemini-api-key",
+		envOr("FISHHAWKD_GEMINI_API_KEY", ""),
+		"Gemini API key forwarded as GEMINI_API_KEY to the Antigravity reviewer subprocess (enabling modelProvider=gemini); empty is fine when `agy` is authenticated via a host Google login")
 	modelBaseURL := fs.String("model-base-url",
 		envOr("FISHHAWKD_MODEL_BASE_URL", ""),
 		"region-scoped inference endpoint for the Anthropic SDK reviewer (ADR-062, E44.7 / #1831). "+
@@ -2416,7 +2488,7 @@ func runServe(args []string, logSink io.Writer) int {
 		envOr("FISHHAWKD_IMPLEMENT_ALLOWED_MODELS", ""),
 		"per-adapter allowed-model policy the approval gate validates the RESOLVED implement model "+
 			"against (#1013). Format: `adapter=model1,model2;adapter2=model3`, e.g. "+
-			"`claudecode=claude-opus-4-8,claude-sonnet-4-6;codex=gpt-5.5`. Empty (the default) or an "+
+			"`claudecode=claude-opus-4-8,claude-sonnet-4-6;codex=gpt-6.2-astra`. Empty (the default) or an "+
 			"adapter with no configured set fails OPEN — any model accepted, byte-identical to today")
 	planAllowedModels := fs.String("plan-allowed-models",
 		envOr("FISHHAWKD_PLAN_ALLOWED_MODELS", ""),
@@ -2790,6 +2862,11 @@ func runServe(args []string, logSink io.Writer) int {
 		codexModel:                *codexModel,
 		codexEffort:               *codexEffort,
 		openAIAPIKey:              *openAIAPIKey,
+		enableAntigravityReviewer: *enableAntigravityReviewer,
+		antigravityBinary:         *antigravityBinary,
+		antigravityModel:          *antigravityModel,
+		antigravityEffort:         *antigravityEffort,
+		geminiAPIKey:              *geminiAPIKey,
 		planReviewMaxTokens:       *planReviewMaxTokens,
 		planReviewMaxRetries:      *planReviewMaxRetries,
 		planReviewTimeout:         *planReviewTimeout,
@@ -2867,6 +2944,10 @@ func runServe(args []string, logSink io.Writer) int {
 	// the dispatcher FAILS CLOSED on: no database means no registry means no
 	// GitLab run creation.
 	var gitlabProjects webhook.GitLabProjectAuthorizer
+	// captainRequestEvaluator is the captain-request retirement evaluator
+	// (ADR-159 D4, #5935), built in the DB block below on the ONE
+	// captainRequestDesk; nil without a pool, which leaves the sweeper unstarted.
+	var captainRequestEvaluator *captainrequest.Evaluator
 	if *dbURL != "" {
 		var err error
 		pool, err = pgxpool.New(context.Background(), *dbURL)
@@ -2890,7 +2971,12 @@ func runServe(args []string, logSink io.Writer) int {
 		// ADR-092 held-pass queue (#4200): serializes merge-candidate verify
 		// passes per base. Dropping this line reverts to ADR-090's
 		// start-immediately behaviour without touching any other surface.
-		cfg.MergeQueue = mergequeue.NewPostgresStore(pool)
+		// ADR-150 speculative train (#5648): the production InvalidationHook
+		// appends merge_queue_candidate_invalidated on each invalidated
+		// candidate's run chain inside the invalidating transaction and
+		// publishes its branch to the pending set the train sweep drains.
+		cfg.TrainPending = server.NewTrainPendingSet()
+		cfg.MergeQueue = mergequeue.NewPostgresStore(pool, mergequeue.WithInvalidationHook(server.NewTrainInvalidationHook(cfg.TrainPending)))
 		cfg.CampaignRepo = campaign.NewPostgresRepository(pool)
 		// Monotone campaign dependency refresh (E86.47 / #4358): status polls
 		// and item starts re-read tracker edges for unstarted members and ADD
@@ -2981,6 +3067,17 @@ func runServe(args []string, logSink io.Writer) int {
 		// failed stage or run keeps it pending). InstallLapseHooks WARNs
 		// when either repository lacks the capability.
 		scopeamendment.InstallLapseHooks(cfg.RunRepo, cfg.ScopeAmendmentRepo, logger)
+		// ADR-159 D4 captain-request retirement (#5935). ONE Desk per process:
+		// the captain-request routes (#5934) reuse captainRequestDesk, because a
+		// second Desk would fire no request_closed cascade. NewEvaluator installs
+		// that cascade on the Desk; InstallRetirementHooks APPENDS the run
+		// observer (the lapse hook above keeps the Set slot and fires first) and
+		// installs the campaign observer; the server notifies the evaluator after
+		// each merge-evidence append. The sweeper starts beside the tickers.
+		captainRequestDesk := captainrequest.NewDesk(pool, captainrequest.Options{})
+		captainRequestEvaluator = captainrequest.NewEvaluator(captainRequestDesk, captainrequest.EvaluatorOptions{Logger: logger})
+		captainrequest.InstallRetirementHooks(cfg.RunRepo, cfg.CampaignRepo, captainRequestEvaluator, logger)
+		cfg.CaptainRequestRetirer = captainRequestEvaluator
 		cfg.ConcernRepo = concern.NewPostgresRepository(pool)
 		// Host-dispatcher heartbeats (#5489): POST /v0/host-dispatchers/heartbeat
 		// writes, the campaign status awaiting block reads. Nil (no pool) keeps
@@ -4442,6 +4539,17 @@ func runServe(args []string, logSink io.Writer) int {
 		logger.Info("merge-queue yield re-probe started",
 			slog.Duration("interval", server.MergeCandidateQueuePumpInterval),
 			slog.Duration("approval_wait", approvalWait), slog.Duration("gate_wait", gateWait))
+	}
+
+	// ADR-159 D4 captain-request retirement sweep (#5935): every
+	// Limits.SweepInterval, a bounded batch of open requests with a declared
+	// predicate is re-evaluated, repairing any transition a hook missed and
+	// retiring expires_at. Stops on ctx cancellation like the other tickers.
+	if captainRequestEvaluator != nil {
+		go captainRequestEvaluator.RunSweeper(ctx)
+		logger.Info("captain-request retirement sweeper started",
+			slog.Duration("interval", captainrequest.DefaultLimits().SweepInterval),
+			slog.Int("batch", captainrequest.DefaultLimits().SweepBatch))
 	}
 
 	// E116.5 / #5714 R6: the traffic-independent watch-hold sweep releases

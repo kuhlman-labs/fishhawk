@@ -196,6 +196,16 @@ func TestKnownCategories_CampaignDriverActAwaitingOperator(t *testing.T) {
 	}
 }
 
+// TestKnownCategories_CampaignDependenciesDropped pins the #4512 edge-drop
+// category: server/campaign_drop_dependencies.go appends it before commit and
+// fails the drop closed when it cannot, so an unregistered category would
+// redden TestKnownCategoriesCoversEmittedCategories and be un-awaitable.
+func TestKnownCategories_CampaignDependenciesDropped(t *testing.T) {
+	if !IsKnownCategory("campaign_dependencies_dropped") {
+		t.Fatal("campaign_dependencies_dropped is not in KnownCategories; fishhawk_await_audit would reject a wait armed on it")
+	}
+}
+
 // TestKnownCategories_StallWatchPages pins the two #5497 stall-watch page
 // categories: server/stall_watch.go and server/stall_watch_children.go append
 // them, and an unregistered category would redden
@@ -1006,6 +1016,22 @@ func TestKnownCategories_MergeQueueIntentWithdrawn(t *testing.T) {
 func TestKnownCategories_MergeQueueCandidateInvalidated(t *testing.T) {
 	if !IsKnownCategory("merge_queue_candidate_invalidated") {
 		t.Fatal("merge_queue_candidate_invalidated is not in KnownCategories; fishhawk_await_audit would reject a wait armed on it")
+	}
+}
+
+// TestKnownCategories_MergeQueueCandidateBuilt pins the E115.5 / #5648
+// (ADR-150 D2) registration: the train build appends
+// merge_queue_candidate_built on the built entry's own run chain once its
+// candidate commit is marked built (server/merge_queue_train_build.go). An
+// unregistered category reddens TestKnownCategoriesCoversEmittedCategories
+// once the writer lands and is un-awaitable through fishhawk_await_audit. The
+// row is run-bound-readable under ADR-106 (its payload carries only its own
+// run's candidate, position and head, never another run's id or head and
+// never the C(k-1) or C(k) SHAs); the ADR-106 registry flag that will
+// classify it does not exist yet (E89).
+func TestKnownCategories_MergeQueueCandidateBuilt(t *testing.T) {
+	if !IsKnownCategory("merge_queue_candidate_built") {
+		t.Fatal("merge_queue_candidate_built is not in KnownCategories; fishhawk_await_audit would reject a wait armed on it")
 	}
 }
 

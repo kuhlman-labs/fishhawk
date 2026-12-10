@@ -473,7 +473,7 @@ type FixupConcern struct {
 // something on a report surface (the PR body's `## Notes`, a run log) rather
 // than to change code. ID is the stable `ob-N` join key
 // (backend/internal/fixupobligation), Source names the routed channel the
-// instruction arrived on (`concern` | `operator_concern` | `reason`), and Text
+// instruction arrived on (`concern` | `operator_concern`), and Text
 // is the bounded excerpt. writeFixupReportObligations names each one to the
 // agent and requires a matching entry in the fix-up self-report sidecar —
 // necessary because the slim fix-up prompt renders NO PR-description block, so
@@ -696,6 +696,20 @@ type Trigger struct {
 	// prompt byte-unchanged) — the fail-open value the server assigns when the
 	// spec has no implement stage or no max_files_changed constraint.
 	MaxFilesChanged int
+	// ImplementExecutorAgent is the spec-resolved implement stage's
+	// executor.agent (e.g. "", "claude-code", "codex", "antigravity"),
+	// threaded into buildPlan so the `### Model recommendation` guidance names
+	// models compatible with the declared implement executor (#6132). Empty
+	// and "claude-code"/"claudecode" keep the prompt byte-identical to the
+	// pre-change golden.
+	ImplementExecutorAgent string
+	// ImplementExecutorModel is the spec-resolved implement stage's
+	// executor.model (optional). Surfaced inside the non-Claude
+	// `### Model recommendation` guidance so the planner knows the workflow's
+	// spec default when deciding whether to omit `model_recommendation`
+	// (#6132). Ignored on the default/claude-code branch so existing prompts
+	// stay byte-identical.
+	ImplementExecutorModel string
 	// DecomposeRequired signals that the previous plan for this run
 	// was rejected because its predicted runtime exceeded the
 	// implement-stage budget without a decomposition block. When true,
@@ -2164,7 +2178,21 @@ type ScopePrecheckEvidence struct {
 	// MaxFilesChanged is the resolved implement-stage cap; 0 means no cap
 	// configured (line omitted).
 	MaxFilesChanged int
-	Violations      []GateViolation
+	// ImplementExecutorAgent is the spec-resolved implement stage's
+	// executor.agent (e.g. "", "claude-code", "codex", "antigravity"),
+	// threaded into buildPlan so the `### Model recommendation` guidance names
+	// models compatible with the declared implement executor (#6132). Empty
+	// and "claude-code"/"claudecode" keep the prompt byte-identical to the
+	// pre-change golden.
+	ImplementExecutorAgent string
+	// ImplementExecutorModel is the spec-resolved implement stage's
+	// executor.model (optional). Surfaced inside the non-Claude
+	// `### Model recommendation` guidance so the planner knows the workflow's
+	// spec default when deciding whether to omit `model_recommendation`
+	// (#6132). Ignored on the default/claude-code branch so existing prompts
+	// stay byte-identical.
+	ImplementExecutorModel string
+	Violations             []GateViolation
 }
 
 // GateViolation is one machine-verified constraint hit in the scope
@@ -2467,6 +2495,26 @@ func Build(stageType string, t Trigger) (string, error) {
 // only, never IssueBody / IssueComments). The non-fix-up prompt below is
 // byte-unchanged.
 func buildImplement(t Trigger) string {
+	return renderImplement(t, false)
+}
+
+// BuildImplementTrial renders a pinned, initial implement invocation for offline
+// comparison. The production Build path always selects the current brief.
+func BuildImplementTrial(t Trigger, arm string) (string, error) {
+	if t.ApprovedPlan == nil || len(t.FixupConcerns) != 0 {
+		return "", errors.New("implement trial requires an approved plan and an initial implementation")
+	}
+	switch arm {
+	case "current":
+		return buildImplement(t), nil
+	case "short":
+		return renderImplement(t, true), nil
+	default:
+		return "", fmt.Errorf("unknown implement trial arm %q", arm)
+	}
+}
+
+func renderImplement(t Trigger, short bool) string {
 	if len(t.FixupConcerns) > 0 {
 		return buildImplementFixup(t)
 	}
@@ -2731,12 +2779,20 @@ func buildImplement(t Trigger) string {
 	// returns before reaching here (early-dispatched at the top of buildImplement
 	// via FixupConcerns) and does not call this helper, so a fix-up pass is never
 	// re-demanded a full fresh-branch defensive-branch enumeration.
-	writeFailureModeTestChecklist(&b)
+	if short {
+		b.WriteString("\n### Failure-mode evidence\n\nIn PR Notes, map each changed defensive branch and named failure mode to an observable assertion, or explain why it cannot be tested.\n")
+	} else {
+		writeFailureModeTestChecklist(&b)
+	}
 
 	// Counterfactual attainability (#2444): execute-and-record complement of the
 	// plan-prompt rule. Rendered on the full implement path here and — unlike
 	// writeFailureModeTestChecklist — ALSO on the fix-up path (see buildImplementFixup).
-	writeCounterfactualDiscipline(&b)
+	if short {
+		b.WriteString("\n### Counterfactual evidence\n\nFor each new or changed control, temporarily disable it, observe a behavioral test fail for the intended reason, and restore the file byte-for-byte. Include the observed output in PR Notes. If a counterfactual is unattainable, report what you ran and observed.\n")
+	} else {
+		writeCounterfactualDiscipline(&b)
+	}
 
 	// Machine-readable carrier for the counterfactual evidence the block above
 	// demands (#2929). Full-implement path ONLY: the fix-up agent is already
@@ -2756,7 +2812,11 @@ func buildImplement(t Trigger) string {
 	// Behavior-change claim sweep (#3013): the no-assertion-at-all sibling of the
 	// counterfactual block. Rendered on the full implement path here and — like
 	// writeCounterfactualDiscipline — ALSO on the fix-up path (see buildImplementFixup).
-	writeBehaviorClaimSweep(&b)
+	if short {
+		b.WriteString("\n### Behavior-change evidence\n\nKeep repository-wide descriptions and rationales accurate for each changed behavior. Choose how to locate affected claims. Validate documented commands only inside the sandbox and its egress policy; exclude pushes, publication, undeclared hosts and commands combining repository input with credentials or network egress. Pin or derive load-bearing facts. In PR Notes identify the changed claims and the sites you inspected and deliberately left alone.\n")
+	} else {
+		writeBehaviorClaimSweep(&b)
+	}
 	return b.String()
 }
 
@@ -5894,17 +5954,7 @@ func buildPlan(t Trigger) string {
 		"Run golangci-lint on touched packages only (e.g. `golangci-lint run ./internal/foo/...`), not the whole repo. " +
 		"Reserve expensive gates (e.g. -count >= 50, full-repo -race) for the final iteration once you are confident the implementation is correct. " +
 		"If your plan commits to an expensive step, allocate explicit minutes for it in predicted_runtime_minutes.\n")
-	b.WriteString("\n### Model recommendation\n\n")
-	b.WriteString("Populate the optional `model_recommendation` object in your plan artifact with the implement-stage model best suited to the change you assessed. " +
-		"Emit all three fields: `implement_model` (the recommended implement-stage model id, e.g. claude-opus-4-8), " +
-		"`rationale` (a sentence on why that model fits the assessed complexity), and " +
-		"`complexity_assessed` (one of low | medium | high). " +
-		"Match the model to complexity: reserve the most capable model for genuinely hard, multi-file, or subtle-logic changes; " +
-		"a smaller/faster model is appropriate for mechanical or low-risk changes.\n")
-	b.WriteString("This recommendation is ADVISORY and explicitly subordinate to the operator's plan-approval gate decision: " +
-		"the operator ratifies or overrides it at the gate, and the resolved value is validated against the per-adapter allow-list before any spawn. " +
-		"The field is optional in the schema, but emit it reliably — it is the `plan` rung of the implement-model resolution ladder (#1013/#1415), " +
-		"and omitting it falls the ladder through to the spec default.\n")
+	writeModelRecommendationGuidance(&b, t.ImplementExecutorAgent, t.ImplementExecutorModel)
 	// New-architectural-decision declaration (E78.4 / #3748). Unconditional, so
 	// every plan prompt carries it; it sits between the model recommendation and
 	// the optional calibration hint.
@@ -5964,6 +6014,60 @@ func buildPlan(t Trigger) string {
 		}
 	}
 	return b.String()
+}
+
+// writeModelRecommendationGuidance appends the plan-stage `### Model
+// recommendation` section, scoping the model-id examples and compatibility
+// rule to the implement stage's declared executor.agent (#6132). Empty,
+// "claude-code", and "claudecode" emit the exact historical bytes so
+// plan-prompt-pre-change.golden stays byte-identical.
+func writeModelRecommendationGuidance(b *strings.Builder, implementAgent, implementModel string) {
+	b.WriteString("\n### Model recommendation\n\n")
+	agent := strings.TrimSpace(implementAgent)
+	specModel := strings.TrimSpace(implementModel)
+
+	switch agent {
+	case "", "claude-code", "claudecode":
+		b.WriteString("Populate the optional `model_recommendation` object in your plan artifact with the implement-stage model best suited to the change you assessed. " +
+			"Emit all three fields: `implement_model` (the recommended implement-stage model id, e.g. claude-opus-4-8), " +
+			"`rationale` (a sentence on why that model fits the assessed complexity), and " +
+			"`complexity_assessed` (one of low | medium | high). " +
+			"Match the model to complexity: reserve the most capable model for genuinely hard, multi-file, or subtle-logic changes; " +
+			"a smaller/faster model is appropriate for mechanical or low-risk changes.\n")
+		b.WriteString("This recommendation is ADVISORY and explicitly subordinate to the operator's plan-approval gate decision: " +
+			"the operator ratifies or overrides it at the gate, and the resolved value is validated against the per-adapter allow-list before any spawn. " +
+			"The field is optional in the schema, but emit it reliably — it is the `plan` rung of the implement-model resolution ladder (#1013/#1415), " +
+			"and omitting it falls the ladder through to the spec default.\n")
+		return
+
+	case "antigravity":
+		b.WriteString("Populate the optional `model_recommendation` object in your plan artifact with the implement-stage model best suited to the change you assessed. " +
+			"The implement stage runs on `antigravity` (`agy`): recommend an Antigravity/Gemini model id (e.g. gemini-4-neon-medium or gemini-4-hydrogen-low) — " +
+			"do NOT recommend Claude or OpenAI model ids (such as claude-* or gpt-*), which `agy` rejects at startup. ")
+
+	case "codex":
+		b.WriteString("Populate the optional `model_recommendation` object in your plan artifact with the implement-stage model best suited to the change you assessed. " +
+			"The implement stage runs on `codex`: recommend an OpenAI/Codex model id (e.g. gpt-6.2-sol or gpt-6.1-terra) — " +
+			"do NOT recommend Claude or Gemini model ids (such as claude-* or gemini-*), which `codex` rejects at startup. ")
+
+	default:
+		fmt.Fprintf(b, "Populate the optional `model_recommendation` object in your plan artifact with the implement-stage model best suited to the change you assessed. "+
+			"The implement stage runs on `%s`: recommend a model id supported by `%s` — "+
+			"do NOT recommend an incompatible Claude-only model id (such as claude-*). ", agent, agent)
+	}
+
+	if specModel != "" {
+		fmt.Fprintf(b, "This workflow declares implement `executor.model: %s`; omit `model_recommendation` if that spec default fits. ", specModel)
+	}
+	b.WriteString("When you populate `model_recommendation`, emit all three fields: `implement_model` (the recommended implement-stage model id), " +
+		"`rationale` (a sentence on why that model fits the assessed complexity), and " +
+		"`complexity_assessed` (one of low | medium | high). " +
+		"Match the model to complexity: reserve the most capable model for genuinely hard, multi-file, or subtle-logic changes; " +
+		"a smaller/faster model is appropriate for mechanical or low-risk changes.\n")
+	b.WriteString("This recommendation is ADVISORY and explicitly subordinate to the operator's plan-approval gate decision: " +
+		"the operator ratifies or overrides it at the gate, and the resolved value is validated against the per-adapter allow-list before any spawn. " +
+		"The field is optional in the schema — it is the `plan` rung of the implement-model resolution ladder (#1013/#1415), " +
+		"and omitting it falls the ladder through to the spec default.\n")
 }
 
 // buildGroomingPropose renders the backlog-grooming PROPOSE prompt (E54.28 /

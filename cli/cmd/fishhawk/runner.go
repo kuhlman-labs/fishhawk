@@ -443,6 +443,7 @@ func runRunnerStart(args []string, stdout, stderr io.Writer) int {
 const (
 	runnerAgentClaudeCode      = "claude-code"
 	runnerAgentCodex           = "codex"
+	runnerAgentAntigravity     = "antigravity"
 	runnerAgentClaudeCodeAlias = "claudecode"
 	stageExecutorKindAgent     = "agent"
 )
@@ -485,10 +486,10 @@ func resolveStageRunnerAgent(cf commonFlags, runID, stageID string) (string, err
 // stageRunnerAgent maps a stage row's executor to a --agent value. A non-agent
 // kind or an empty ref returns "": no flag, so the runner keeps its default.
 // An empty ref on an agent stage is the legacy default-spawn residual, a row
-// that never declared a provider. claude-code and codex return themselves and
-// the claudecode alias returns claude-code. Anything else refuses. A run keeps
-// the workflow it was admitted with, so the remedy is the workflow source for a
-// new run, or the direct runner override for this stage.
+// that never declared a provider. claude-code, codex, and antigravity return
+// themselves and the claudecode alias returns claude-code. Anything else
+// refuses. A run keeps the workflow it was admitted with, so the remedy is the
+// workflow source for a new run, or the direct runner override for this stage.
 func stageRunnerAgent(runID, stageID string, ex httpclient.StageExecutor) (string, error) {
 	if ex.Kind != stageExecutorKindAgent {
 		return "", nil
@@ -496,14 +497,14 @@ func stageRunnerAgent(runID, stageID string, ex httpclient.StageExecutor) (strin
 	switch ref := strings.TrimSpace(ex.Ref); ref {
 	case "":
 		return "", nil
-	case runnerAgentClaudeCode, runnerAgentCodex:
+	case runnerAgentClaudeCode, runnerAgentCodex, runnerAgentAntigravity:
 		return ref, nil
 	case runnerAgentClaudeCodeAlias:
 		return runnerAgentClaudeCode, nil
 	default:
 		return "", fmt.Errorf(
-			"unsupported_executor_agent: run %s stage %s declares executor agent %q; supported providers are %s and %s; not spawning. Correct executor.agent in the workflow source and start a new run (a run keeps the workflow it was admitted with), or invoke fishhawk-runner directly with --agent to run this stage under a supported provider",
-			runID, stageID, ref, runnerAgentClaudeCode, runnerAgentCodex)
+			"unsupported_executor_agent: run %s stage %s declares executor agent %q; supported providers are %s, %s, and %s; not spawning. Correct executor.agent in the workflow source and start a new run (a run keeps the workflow it was admitted with), or invoke fishhawk-runner directly with --agent to run this stage under a supported provider",
+			runID, stageID, ref, runnerAgentClaudeCode, runnerAgentCodex, runnerAgentAntigravity)
 	}
 }
 

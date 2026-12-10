@@ -63,7 +63,7 @@ scripts/dev post-merge <issue-number-if-known> --start-deps
 ```
 
 - A diverged local `main` fails loudly by design. Don't resolve it with a merge commit; show `git log --oneline origin/main..main` and ask.
-- `post-merge` runs the **old** `scripts/dev`. If the merge changed `scripts/dev` itself, the change applies from the next invocation.
+- When the pull changes `scripts/dev`, `post-merge` re-executes the pulled copy with the original arguments. It validates the hand-off and repeats the restart guards before continuing. Set `FISHHAWK_DEV_POST_MERGE_REEXEC=0` to keep running the loaded copy. If the pulled script fails at top level, fix it before running `scripts/dev reload` to restore the dispatcher (#5404). See the [post-merge hand-off](../../../scripts/README.md#re-exec-of-a-pulled-scriptsdev-5224).
 
 ## 4. Confirm the new code is live
 
@@ -72,5 +72,6 @@ scripts/dev post-merge <issue-number-if-known> --start-deps
 - **fishhawk-mcp:** relay the closing banner verbatim.
   - `auto-swap` / `schema_major_shim`: this is an expectation, not a confirmed swap. Confirm with `fishhawk_doctor` or a version-returning MCP call showing the new GitSHA. If it is stale, run `bin/fishhawk-mcp-shim --status`, then the user reconnects the MCP client.
   - `ACTION REQUIRED` / shim rebuilt: the user must reconnect their MCP client (`/mcp` in Claude Code).
+  - An ordinary MCP rebuild can print `VERIFY` when the bounded registration probe was inconclusive before teardown. Check the GitSHA with a version-returning MCP call. If it is stale, inspect `bin/fishhawk-mcp-shim --status` and reconnect.
 
 Report: the new HEAD, which branches were pruned, the healthz SHA, and the banner. Flag anything you held back.

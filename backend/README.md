@@ -93,7 +93,7 @@ Optional flags:
 - `--external-url` (or `FISHHAWKD_EXTERNAL_URL`) — operator-facing root URL of the SPA, e.g. `https://app.fishhawk.example.com`. Used to build links in surfaces that escape the backend (today: GitHub Check Runs, #231 — `details_url` on the published `fishhawk_audit_complete` check points back here so a reviewer who clicks the check on github.com lands in Fishhawk). Empty disables the publish-to-GitHub paths cleanly; the in-Fishhawk gate enforcement still works without it.
 - `--spend-alert-multiple` (or `FISHHAWKD_SPEND_ALERT_MULTIPLE`, default `3`) — warn-only spend-anomaly threshold (#649). The trace upload handler writes a `spend_alert` audit entry when the current hour's estimated model spend exceeds this multiple of the rolling average of prior hours (24h window). It never gates or fails a run; the detector stays quiet until a baseline of prior hours with spend exists.
 
-- **Per-stage allowed-model policies** (#1013, #1416) — the approval gate validates the RESOLVED model for each agent stage against an optional per-adapter allow-list. Format is `adapter=model1,model2;adapter2=model3` (e.g. `claudecode=claude-opus-4-8,claude-sonnet-4-6;codex=gpt-5.5`); an unset policy — or an adapter/provider with no configured set — **fails open** (any model accepted, byte-identical to today). A disallowed resolved model is rejected `422` at the gate, naming the resolved source.
+- **Per-stage allowed-model policies** (#1013, #1416) — the approval gate validates the RESOLVED model for each agent stage against an optional per-adapter allow-list. Format is `adapter=model1,model2;adapter2=model3` (e.g. `claudecode=claude-opus-4-8,claude-sonnet-4-6;codex=gpt-6.2-astra`); an unset policy — or an adapter/provider with no configured set — **fails open** (any model accepted, byte-identical to today). A disallowed resolved model is rejected `422` at the gate, naming the resolved source.
   - `--implement-allowed-models` (or `FISHHAWKD_IMPLEMENT_ALLOWED_MODELS`) — validates the resolved **implement** model, keyed by the implement stage's `executor.agent` adapter (rejection code `plan_invalid_model`).
   - `--plan-allowed-models` (or `FISHHAWKD_PLAN_ALLOWED_MODELS`) — validates the resolved **plan** model (plan `executor.model` or the `plan_model` approval override), keyed by the plan stage's `executor.agent` adapter (rejection code `plan_model_not_allowed`).
   - `--review-allowed-models` (or `FISHHAWKD_REVIEW_ALLOWED_MODELS`) — validates the resolved **review** model (review `executor.model` or the `review_model` approval override), keyed by each implement-stage reviewer provider the override is applied to; a run with no agent reviewers has nothing to validate and fails open (rejection code `review_model_not_allowed`).
@@ -184,3 +184,26 @@ The image's entrypoint is `/fishhawkd serve`; override with the `migrate` subcom
 ## See also
 
 Larger context: `docs/MVP_SPEC.md` §5.1.1 (component) and §5.2 (execution flow); `docs/ARCHITECTURE.md` §4–§6 for the workflow lifecycle, storage model, and invariants.
+
+## Report model usage for an adopted PR
+
+Use the external coding tool's usage for the individual turns spent on the
+change. Give each turn a durable ID including its tool and session. When a
+provider's input count includes cache hits, subtract those hits to obtain
+fresh input. The following example reports 900 fresh input tokens, 100 cache
+reads and 60 output tokens. Replace the example ID, model and counts with
+the session's actual evidence.
+
+```sh
+curl --fail-with-body -X POST "$FISHHAWK_URL/v0/runs/$RUN_ID/external-usage" \
+  -H "Authorization: Bearer $FISHHAWK_TOKEN" -H 'Content-Type: application/json' \
+  --data '{"turn_id":"codex/session-123/turn-7","model":"gpt-6.2-sol","input_tokens":900,"cache_read_input_tokens":100,"output_tokens":60}'
+curl --fail-with-body "$FISHHAWK_URL/v0/runs/$RUN_ID/cost" -H "Authorization: Bearer $FISHHAWK_TOKEN"
+```
+
+Use an operator token with `write:runs`. Submit one request per attributable
+turn. An identical retry returns 204, including after the run ends. Reusing the
+ID with changed counts or for another run in the same workspace returns 409.
+The cost report shows known external estimates under `operator_reported` and
+includes them in run and merged-PR totals. Check `unpriced_turns` for partial
+coverage. Reported usage leaves runtime budget and authorization inputs unchanged.

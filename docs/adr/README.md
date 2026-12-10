@@ -441,6 +441,7 @@ Amendments recorded under the upkeep rule since:
 - ADR-159: `amends: [ADR-019]`. ADR-019 gains `amended_by: [ADR-159]` and keeps `status: accepted` (from its record-metadata line, ADR-113 D3). ADR-159 makes an ask to the captain a typed `decision` or `action` record, with a server-assigned ID, typed blockers, explicit retirement predicates and one human answer. The amendment to ADR-019: answers and dismissals are reachable from the Web UI, the CLI and REST only, with no MCP or GitHub channel.
 - ADR-160: `amends: [ADR-086]`. ADR-086 gains `amended_by: [ADR-160]` and keeps `status: accepted` (from its record-metadata line, ADR-113 D3). ADR-160 replaces ADR-086 D4 and its rejection of option C: an acceptance stage declares its provisioner argv in the workflow spec (`target.provision`), fishhawkd holds the per-repository entitlement, each runner states whether it executes spec-declared provisioners, and both host-environment families are deprecated. It reverses #1953's command-source restriction.
 - ADR-161: `amends: [ADR-063, ADR-154]`. ADR-063 and ADR-154 gain `amended_by: [ADR-161]` and keep `status: accepted` (from its record-metadata line, ADR-113 D3). ADR-161 gives every configuration value one owner, classified by authority: tenant entitlement in server-held account policy, runner supply in the runner's launcher configuration, repository demand in `.fishhawk/`, and server configuration in fishhawkd flags and environment. The amendments: ADR-154 D1's owner split now covers every configuration value (D3 unchanged), and ADR-063 #2136's `FISHHAWK_GATE_IMAGE` precedence rung becomes a deprecated fallback.
+- ADR-162: `amends: [ADR-050]`. ADR-050 gains `amended_by: [ADR-162]` and keeps `status: accepted` (from its record-metadata line, ADR-113 D3). ADR-162 establishes the Google Antigravity (`agy`) coding harness contract: unified `"antigravity"` identity, stdin `stream-json` prompt transport, `GEMINI_API_KEY` + local login posture (keeping `GOOGLE_*` denied), `GEMINI.md`/`.agent`/`_agents`/`_agent` instruction-path protection, and measured backend reviewer confinement. The amendment to ADR-050: acceptance-stage credential isolation recognizes `GEMINI_API_KEY` for `antigravity`, and `egressproxy.DefaultModelHosts` admits `generativelanguage.googleapis.com`.
 - ADR-090 and ADR-124: no edge added. ADR-090's in-body "Amendment A3: a decomposition child's runner gate is a scoped slice gate, and the fan-in pass is its full verify" and ADR-124's in-body "Amendment A1: a second, weaker consumer" (decided by the Captain 2026-11-21 on #5498, recorded with #5498; final text confirmed by the first officer before #5520 merges, on the Captain's 2026-11-22 confirmation of the D5 and scope positions) are part of the bodies. A3 narrows ADR-124 D3 and D5 for the slice-gate consumer only. No `amends` edge is recorded, because one would make selection follow ADR-090's supersession links from ADR-124 into superseded records, so `index.json` is unchanged. The #4170 and #4754 tracker bodies do not yet carry A3 and A1, so the records are not verbatim transcriptions until those bodies are updated.
 - ADR-090: no edge added. Its A3.7 "The ADR-063 boundary" is amended in-body (decided by the Captain 2026-11-23 as option 1 on #5524, recorded with #5524; final text confirmed by the first officer before that change merges). On the container gate path under a non-hosted profile the slice gate's reach load runs inside the gate image instead of widening. The host load, the hosted-profile refusal and ADR-149 D3's refusal of host paths for charter work are unchanged, and no other record is edited. It changes no front-matter field, so `index.json` is unchanged. The #4170 tracker body does not yet carry the amended A3.7, so the record is not a verbatim transcription until that body is updated.
 - ADR-051: its tracker body gained "## Amendment (2026-10-16)", an in-place amendment of its own text, so the body is re-transcribed and no `amends`/`amended_by` edge is added.
@@ -681,6 +682,7 @@ ADR-079, ADR-080, ADR-088, ADR-089, ADR-090, ADR-091 → no edge.
 | [ADR-159](159-captain-requests.md) | Captain requests: typed asks with an ID, a state, blockers and one reply, in one inbox | `accepted` | [#5931](https://github.com/kuhlman-labs/fishhawk/issues/5931) |
 | [ADR-160](160-spec-declared-acceptance-provisioners.md) | Spec-declared acceptance provisioners, with server entitlement and runner supply | `accepted` | [#5986](https://github.com/kuhlman-labs/fishhawk/issues/5986) |
 | [ADR-161](161-configuration-ownership.md) | Configuration ownership: repository demand in the spec, runner supply, tenant entitlement | `accepted` | [#5994](https://github.com/kuhlman-labs/fishhawk/issues/5994) |
+| [ADR-162](162-antigravity-harness.md) | Antigravity (agy) harness: identity, credentials, confinement and instruction paths | `accepted` | [#6089](https://github.com/kuhlman-labs/fishhawk/issues/6089) |
 
 ## Status unknown — needs captain confirmation
 
@@ -702,9 +704,10 @@ The same rulings appended a partial-supersession clarification to the bodies
 of ADR-018, ADR-033, ADR-043, ADR-058, ADR-080, ADR-087, ADR-090, ADR-092 and
 ADR-096. They stay `accepted` and keep their links. The automatically appended
 "Intake signals" sections of ADR-080 and ADR-087 were removed from their
-tracker bodies before re-transcription. ADR-090's record keeps the in-repo
-"Amendment 1 (2026-10-14)" section added by #4424, which its tracker body
-does not carry, and takes the clarification after it.
+tracker bodies before re-transcription. ADR-090's record retained the
+"Amendment 1 (2026-10-14)" section added by #4424 and placed the clarification
+after it. The tracker body for [#4170](https://github.com/kuhlman-labs/fishhawk/issues/4170)
+now includes that amendment.
 
 A record the inference rule leaves `unknown` from here on is listed here
 again, quoting its source verbatim (Upkeep rule).

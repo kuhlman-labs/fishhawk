@@ -1288,10 +1288,22 @@ func (d *DelegateConfig) SecretPlacement() (header, field string) {
 // tree, capping total verify-fix agent invocations across the stage at
 // this value. No behavior consumes it yet — it is wired through the
 // prompt response so the runner can read it.
+//
+// ScopedPrepass is executor.verify.scoped_prepass (E118.30 / #6000,
+// ADR-161 D6): when the runner's scoped verify pre-pass runs inside the
+// verify-fix loop — "auto", "always" or "never" (the #5693 modes), ""
+// when the spec is silent. The schema enum is the whole validation rule
+// (both validators), so no semantic check reads it. It is repository
+// demand (ADR-161 D1) and ADVISORY: the full verify form always decides,
+// so it ships no runner capability token. The runner resolves it ahead of
+// the deprecated FISHHAWK_GATE_SCOPED_PREPASS host fallback, else the
+// product default "auto". It inherits key-wise through defaults.executor
+// and extends like every other verify key (mergeKeyWise).
 type VerifyConfig struct {
 	Command       string   `json:"command" yaml:"command"`
 	Timeout       Duration `json:"timeout,omitempty" yaml:"timeout,omitempty"`
 	MaxIterations int      `json:"max_iterations,omitempty" yaml:"max_iterations,omitempty"`
+	ScopedPrepass string   `json:"scoped_prepass,omitempty" yaml:"scoped_prepass,omitempty"`
 }
 
 // Input is either a trigger (Source set) or an artifact handoff from

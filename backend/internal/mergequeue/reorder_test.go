@@ -153,14 +153,15 @@ func TestInvalidationSet(t *testing.T) {
 	}
 }
 
-// TestInvalidationCause_ClosedSetAndRuleB pins the 18-cause vocabulary and
+// TestInvalidationCause_ClosedSetAndRuleB pins the 20-cause vocabulary and
 // approval condition 7: rule (b) applies to D4's per-entry events and never
 // to entry_unadmitted.
 func TestInvalidationCause_ClosedSetAndRuleB(t *testing.T) {
 	want := []string{"entry_joined", "head_changed", "base_changed", "entry_merged", "entry_ejected",
 		"entry_dropped", "entry_unadmitted", "entry_yielded", "yield_cleared", "promoted",
 		"intent_withdrawn", "merge_conflict", "barrier_changed", "train_stopped",
-		"base_tree_changed", "depth_changed", "branch_missing", "operator_window"}
+		"base_tree_changed", "depth_changed", "branch_missing", "operator_window",
+		"build_stale", "pass_not_executed"}
 	if len(invalidationCauses) != len(want) {
 		t.Fatalf("invalidationCauses has %d causes, want %d", len(invalidationCauses), len(want))
 	}
@@ -178,6 +179,7 @@ func TestInvalidationCause_ClosedSetAndRuleB(t *testing.T) {
 		CauseHeadChanged: true, CauseBaseChanged: true, CauseEntryMerged: true, CauseEntryEjected: true,
 		CauseEntryDropped: true, CauseEntryYielded: true, CausePromoted: true, CauseIntentWithdrawn: true,
 		CauseMergeConflict: true, CauseBranchMissing: true, CauseOperatorWindow: true,
+		CauseBuildStale: true, CausePassNotExecuted: true,
 	}
 	for _, c := range invalidationCauses {
 		if got := c.invalidatesMutated(); got != ruleB[c] {

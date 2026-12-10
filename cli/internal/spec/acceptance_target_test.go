@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"go.yaml.in/yaml/v3"
 )
 
 // The CLI mirror of the acceptance target rules (ADR-086 decision 4 / #3796;
@@ -527,6 +529,11 @@ func cliProvisionSemanticMessages() map[string]bool {
 		out[fmt.Sprintf(MsgFmtTargetProvisionBudget, "wf", "acceptance", k, targetProvisionBudgetMaxSecs)] = true
 	}
 	out[fmt.Sprintf(msgFmtTargetProvisionUnknownKey, "wf", "acceptance", "x")] = true
+	// The total-size cap for the one 4097-byte argv element of the "argv
+	// element over 4096 B" shape case (#5988 carry-forward 2a): with the
+	// schema's per-element maxLength deleted, this semantic message is the
+	// only entry left, and listing it here turns that case RED.
+	out[fmt.Sprintf(MsgFmtTargetProvisionArgvTooLarge, "wf", "acceptance", 4097, 4096)] = true
 	return out
 }
 
@@ -830,5 +837,43 @@ workflows:
 `)
 	if err := ValidateBytes(doc); err != nil {
 		t.Errorf("ValidateBytes = %v, want nil", err)
+	}
+
+	// ValidateBytes accepts the document whether or not inheritance ran, so
+	// the resolved tree is what proves it (#5988 carry-forward 2b): inherits'
+	// acceptance stage carries the base provision block whole, and overrides'
+	// target is exactly the deriving provisioner with no provision key.
+	var raw any
+	if err := yaml.Unmarshal(doc, &raw); err != nil {
+		t.Fatalf("yaml.Unmarshal: %v", err)
+	}
+	if err := resolveV2Reuse(raw); err != nil {
+		t.Fatalf("resolveV2Reuse: %v", err)
+	}
+	workflows, _ := raw.(map[string]any)["workflows"].(map[string]any)
+	acceptanceTarget := func(wf string) map[string]any {
+		t.Helper()
+		w, _ := workflows[wf].(map[string]any)
+		stages, _ := w["stages"].([]any)
+		for _, st := range stages {
+			m, _ := st.(map[string]any)
+			if m["id"] == "acceptance" {
+				target, _ := m["target"].(map[string]any)
+				return target
+			}
+		}
+		t.Fatalf("workflow %q resolved no acceptance stage; stages = %v", wf, stages)
+		return nil
+	}
+	wantProvision := map[string]any{
+		"argv":         []any{"scripts/dev", "preview"},
+		"timeout_secs": 900,
+	}
+	if got := acceptanceTarget("inherits")["provision"]; !reflect.DeepEqual(got, wantProvision) {
+		t.Errorf("inherits acceptance target.provision = %#v, want %#v (inherited whole from base)", got, wantProvision)
+	}
+	wantOverride := map[string]any{"provisioner": "none"}
+	if got := acceptanceTarget("overrides"); !reflect.DeepEqual(got, wantOverride) {
+		t.Errorf("overrides acceptance target = %#v, want exactly %#v (no provision key blended in)", got, wantOverride)
 	}
 }

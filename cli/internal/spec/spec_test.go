@@ -487,6 +487,54 @@ func TestValidateBytes_V2ExecutorReasoningEffort_Rejected(t *testing.T) {
 	}
 }
 
+// TestValidateBytes_VerifyScopedPrepass asserts the CLI validator (what
+// `fishhawk validate` runs) accepts each member of
+// executor.verify.scoped_prepass and refuses an unknown or wrong-case member
+// with at least one entry under the stage's executor path that names the
+// field (E118.30 / #6000). The mirrored schema enum is the whole rule:
+// without it both reject rows are strings the type-only schema admits.
+func TestValidateBytes_VerifyScopedPrepass(t *testing.T) {
+	withPrepass := func(value string) string {
+		return v2SpecWithExecutorEffort("          agent: claude-code\n" +
+			"          verify:\n" +
+			"            command: \"scripts/test verify\"\n" +
+			"            max_iterations: 2\n" +
+			"            scoped_prepass: " + value + "\n")
+	}
+	for _, member := range []string{"auto", "always", "never"} {
+		t.Run("accepts_"+member, func(t *testing.T) {
+			if err := spec.ValidateBytes([]byte(withPrepass(member))); err != nil {
+				t.Errorf("scoped_prepass: %s: ValidateBytes = %v, want nil", member, err)
+			}
+		})
+	}
+	for name, value := range map[string]string{
+		"rejects_unknown_member": "sometimes",
+		"rejects_wrong_case":     "Always",
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := spec.ValidateBytes([]byte(withPrepass(value)))
+			var ve *spec.ValidationError
+			if !errors.As(err, &ve) {
+				t.Fatalf("scoped_prepass: %s: err = %v, want *ValidationError", value, err)
+			}
+			const stageExecutor = "/workflows/trivial/stages/0/executor"
+			var under int
+			for _, e := range ve.Errors {
+				if strings.HasPrefix(e.Path, stageExecutor) {
+					under++
+				}
+			}
+			if under == 0 {
+				t.Errorf("no ValidationErrorEntry under %s; got %v", stageExecutor, messageStrings(ve))
+			}
+			if !strings.Contains(err.Error(), "scoped_prepass") {
+				t.Errorf("error = %q, want it to name scoped_prepass", err.Error())
+			}
+		})
+	}
+}
+
 // TestValidateBytes_AgentVersion_Valid asserts a workflow-v1.4 spec declaring
 // agent_version ranges on both the executor and a reviewer passes CLI
 // validation (schema + the #1743 semantic range sweep).

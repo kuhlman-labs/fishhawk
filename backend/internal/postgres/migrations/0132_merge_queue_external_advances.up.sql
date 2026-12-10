@@ -1,4 +1,4 @@
--- 0129: ADR-152 D4 external-advance record, as amended by ADR-156 D5 (#5721,
+-- 0132: ADR-152 D4 external-advance record, as amended by ADR-156 D5 (#5721,
 -- E115.15).
 --
 -- merge_queue_external_advances holds one row per observed advance of an

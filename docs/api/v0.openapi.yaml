@@ -4801,10 +4801,9 @@ components:
             ejected entries that are still their run's newest queue row (no
             re-entry since), newest settle first, at most 10, in the caller's
             account. Always present; empty when the store lacks the ejection
-            read. Listed per listed base: without `base_ref` only bases with an
-            active entry, a standing window or a standing occupancy are
-            listed, so pass `base_ref` to read the ejections of any other
-            base.
+            read. Without `base_ref`, the response includes bases with an active
+            entry, a standing merge window or a standing occupancy. Pass
+            `base_ref` to read the ejections of a base with none of these.
           items: { $ref: '#/components/schemas/MergeQueueEjection' }
         effective_depth:
           allOf: [{ $ref: '#/components/schemas/MergeQueueEffectiveDepth' }]
@@ -7948,6 +7947,14 @@ components:
         unwired heartbeat store leaves the block unchanged with no
         `host_dispatcher`; a read error leaves it unchanged with
         `decision_unavailable`.
+
+        (e) For the same readable caller, a block whose classified stage is
+        `pending` or `awaiting_host_dispatch` carries `concurrency`, that
+        stage's active concurrency slot block (ADR-154 D3, #5745): the Stage
+        read's `concurrency`, each group with its recorded `source` and
+        `ignored_declaration`. It is best-effort and never changes the
+        classification. It is set on the status read only: the ADR-151
+        watch status (`GET /v0/repos/{owner}/{name}/watch-status`) never carries it.
       required: [kind, reason, run_id, next_step]
       properties:
         kind:
@@ -8017,6 +8024,17 @@ components:
             caller only. Omitted when the caller is not readable, the block
             did not read `host_dispatcher` / `host_dispatch` after the
             dispatch hold, the heartbeat store is unwired, or the read failed.
+        concurrency:
+          $ref: '#/components/schemas/StageConcurrency'
+          description: |
+            The classified stage's active concurrency slot block (ADR-154 D3,
+            #5745), each group carrying its recorded `source` and
+            `ignored_declaration`: for a readable caller on the status read
+            only, while `stage_state` is `pending` or
+            `awaiting_host_dispatch`. Omitted when the caller is not
+            readable, the stage is in any other state, no slot store is
+            wired, the slot read failed, or the stage has no active slot row.
+            Never on the watch status.
 
     CampaignItemAwaitingHostDispatcher:
       type: object
@@ -9106,7 +9124,11 @@ components:
         Native blocked-by links and `Depends-on:` lines are re-read for
         unstarted (pending/blocked, no run) items and any edge the persisted
         `depends_on` lacks is ADDED — never removed — recorded before commit
-        as a `campaign_dependencies_refreshed` audit row. An edge onto a
+        as a `campaign_dependencies_refreshed` audit row. An edge an operator
+        dropped (`POST /v0/campaigns/{campaign_id}/drop-dependencies`, #4512)
+        is never re-added: it is filtered before the write, under the append
+        lock, and from a replayed unrecorded hold, so it never appears under
+        `added` or `cycle_members`. An edge onto a
         non-member is held and listed under `external`; an unparsable tracker
         token is reported under `unparsable` and never written; an item that
         started under the lock is reported under `skipped_started` and never
@@ -9255,6 +9277,75 @@ components:
         dispatch_hold:
           $ref: '#/components/schemas/CampaignDispatchHold'
           description: The hold placed by `hold_dispatch`; absent without it.
+
+    DropCampaignDependenciesRequest:
+      type: object
+      additionalProperties: false
+      description: The POST /v0/campaigns/{campaign_id}/drop-dependencies body (E86.95 / #4512).
+      required: [item, refs]
+      properties:
+        item:
+          type: string
+          description: The campaign item whose edges to drop (`N`, `#N` or `issue:N`).
+        refs:
+          type: array
+          minItems: 1
+          maxItems: 50
+          uniqueItems: true
+          items: { type: string }
+          description: |
+            The held `depends_on` refs to drop (`N`, `#N` or `issue:N`), no
+            duplicates. Each must be in the item's persisted `depends_on` and
+            target a non-member or a cancelled or failed member.
+        reason:
+          type: string
+          maxLength: 1000
+          description: |
+            Why the edge is released, at most 1000 bytes. Recorded on the
+            `campaign_dependencies_dropped` audit row. Untrusted-origin free
+            text, rendered only as data.
+
+    DroppedCampaignDependency:
+      type: object
+      description: One released edge.
+      required: [ref, shape]
+      properties:
+        ref:
+          type: string
+          description: The released `depends_on` ref (`issue:N`).
+        shape:
+          type: string
+          enum: [external, cancelled_member]
+          description: |
+            `external` — the target is not a campaign member;
+            `cancelled_member` — the target is a cancelled or failed member.
+        target_state:
+          type: string
+          enum: [cancelled, failed]
+          description: The member target's state, read from its locked row; absent for an `external` ref.
+
+    DropCampaignDependenciesResult:
+      type: object
+      description: The 200 body of POST /v0/campaigns/{campaign_id}/drop-dependencies.
+      required: [campaign, item, dropped, eligibility, remaining_blockers]
+      properties:
+        campaign: { $ref: '#/components/schemas/Campaign' }
+        item:
+          $ref: '#/components/schemas/CampaignItem'
+          description: The item after the drop; `depends_on` no longer carries the dropped refs.
+        dropped:
+          type: array
+          items: { $ref: '#/components/schemas/DroppedCampaignDependency' }
+        eligibility:
+          type: string
+          description: |
+            The item's readiness bucket after the drop: `eligible`,
+            `human_led` or `blocked`, or the item's state when it is in none of
+            them.
+        remaining_blockers:
+          type: array
+          items: { type: string }
+          description: The item's `depends_on` refs whose target has not succeeded (an external ref never has), sorted.
 
     StartCampaignItemRunRequest:
       type: object
@@ -10125,6 +10216,45 @@ components:
           type: array
           description: This group's live holders; always a list (`[]` when none).
           items: { $ref: '#/components/schemas/ConcurrencyHolder' }
+        source:
+          type: string
+          enum: [spec, declaration, fishhawkd_default, default, unavailable]
+          description: |
+            Where `limit` came from (ADR-154 D3, #5745), as RECORDED on the
+            group's slot row: a queued stage's latest marker evaluation, a
+            holding stage's admission. `spec` — the stage's own declared
+            value governed; `declaration` — a fresh host-dispatcher
+            declaration; `fishhawkd_default` — a fishhawkd
+            `--default-host-*` flag; `default` — a built-in or stage-type
+            default; `unavailable` — the row was recorded before the server
+            started recording a source (never reconstructed from the current
+            heartbeat). Equal spec and host values report the host rung.
+            Present on the Stage `concurrency` block's entries (and so on a
+            campaign status awaiting block's `concurrency`); absent on the
+            409 `concurrency_slot_queued` details' entries.
+        ignored_declaration:
+          $ref: '#/components/schemas/ConcurrencyIgnoredDeclaration'
+    ConcurrencyIgnoredDeclaration:
+      description: |
+        A host-dispatcher declaration that did NOT govern a host-sized
+        group's limit (ADR-154 D3, #5745), recorded beside the fallback
+        that did. `stale` — the exact-account heartbeat row was found but is
+        not fresh, and declared a valid value for this group (`limit`);
+        `dropped` — a fresh row's whole declaration was cleared at ingest
+        (ADR-094 A6 item 1). Never on a repository-scoped group, and never
+        on a group whose `source` is `declaration`. Omitted when no
+        declaration was ignored; Stage block entries only.
+      type: object
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          enum: [stale, dropped]
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 64
+          description: The stale declaration's value; present for `stale` only.
     ConcurrencyHolder:
       type: object
       required: [run_id, stage_id, since]
@@ -12718,56 +12848,40 @@ components:
               write_penalty_usd: { type: number }
               net_savings_usd: { type: number }
 
+    OperatorUsageSummary:
+      type: object
+      required: [turns, unpriced_turns, estimated_usd]
+      properties:
+        turns: { type: integer, description: Number of attributed external turns. }
+        unpriced_turns: { type: integer, description: Number with an unknown model price. }
+        estimated_usd: { type: [number, 'null'], description: Sum for priced turns or null when every turn is unpriced. }
+
     RunCost:
       type: object
       description: |
-        Per-run estimated cost derived from the run's `cost_recorded`
-        ledger (#1372). **Display-only** — never gates or blocks a run.
-
-        When the run has no cost data the endpoint returns an **empty
-        object** (none of the fields below present); clients detect "no
-        data" by the absence of a field. The fields below are present only
-        when the run has cost data.
+        Display-only estimate from recorded runtime cost and any operator-reported
+        external usage. Returns an empty object when there is no cost evidence.
+        Numeric totals sum known estimates. A positive unpriced_turns count means
+        the total is partial.
       properties:
-        total_cost_usd:
-          type: number
-          description: |
-            The run's rolled estimated US-dollar cost (the run record's
-            `cost_usd_total`), reconstructed per-stage from the ledger.
+        operator_reported: { $ref: '#/components/schemas/OperatorUsageSummary' }
+        total_cost_usd: { type: number, description: Runtime spend plus known external estimates for this run. }
         stages:
           type: array
-          description: |
-            Per-source cost breakdown (`agent` / `plan_review` /
-            `implement_review`, sorted by source), each carrying the summed
-            US dollars attributed to that stage bucket.
+          description: Cost breakdown by source, sorted by source.
           items:
             type: object
             properties:
-              source:
-                type: string
-                description: 'Stage bucket: `plan_review`, `implement_review`, or `agent` (the runner stage-agent path, which carries no `source`).'
-              cost_usd:
-                type: number
-                description: Summed estimated US dollars for this stage bucket.
+              source: { type: string, description: 'Source such as agent, plan_review, implement_review or operator_reported.' }
+              cost_usd: { type: number }
         merged_pr:
           type: object
-          description: |
-            Cost-per-merged-PR rollup, present **only** when the run
-            resolved to a merged PR (a `pr_merged` audit row exists AND the
-            run carries a pull-request URL). Omitted otherwise.
+          description: Present after recorded PR merge for a run carrying the PR URL.
           properties:
-            pull_request_url:
-              type: string
-              description: The merged pull-request URL the rollup is summed over.
-            cost_per_merged_pr_usd:
-              type: number
-              description: |
-                Sum of `cost_usd_total` across every run sharing this PR URL
-                (the original run plus any fixup/follow-up runs) — the total
-                estimated cost to land the PR.
-            run_count:
-              type: integer
-              description: Number of runs contributing to the rollup.
+            operator_reported: { $ref: '#/components/schemas/OperatorUsageSummary' }
+            pull_request_url: { type: string }
+            cost_per_merged_pr_usd: { type: number, description: Runtime spend plus known external estimates across runs on the PR. }
+            run_count: { type: integer }
 
     RunLatency:
       type: object
@@ -14170,24 +14284,26 @@ components:
                   adapter:
                     type: string
                     description: The reviewer adapter this bound applies to.
-                    enum: [codex, claude]
+                    enum: [codex, claude, antigravity]
                   bound:
                     type: string
                     description: |
                       `confined` — codex: a synthesized `confined` permission
                       profile, an OS-level deny-by-default ALLOWLIST; an
-                      out-of-tree read returns EPERM. `blocklist` — claude: a
-                      bounded `--disallowed-tools` deny-rule list over a fixed
-                      set of credential roots, enforced at the TOOL layer.
-                      The two are NOT the same strength and must never be
-                      collapsed into one word: `blocklist` is
+                      out-of-tree read returns EPERM. `blocklist` — claude
+                      (`--disallowed-tools`) and antigravity (`--sandbox` plus
+                      `--settings permissions.deny`): bounded deny-rule lists
+                      over a fixed set of credential roots, enforced at the
+                      TOOL layer. The two are NOT the same strength and must
+                      never be collapsed into one word: `blocklist` is
                       defence-in-depth, NOT confinement.
                     enum: [confined, blocklist]
                   note:
                     type: string
                     description: |
                       The human sentence stating this adapter's bound
-                      honestly. The claude row makes no confinement claim.
+                      honestly. Neither the claude nor the antigravity row
+                      makes a confinement claim.
             note:
               type: string
               description: |
@@ -16681,8 +16797,8 @@ paths:
         DEPLOYMENT-scoped `review_grounding` rung (#3625): whether the review
         agents are grounded against an exported read-only tree or DIFF-ONLY
         (`enabled: false` is the supported default), with the per-adapter read
-        bound (`confined` on codex, `blocklist` on claude — NOT the same
-        strength), likewise set on every report and never cascading.
+        bound (`confined` on codex, `blocklist` on claude and antigravity —
+        NOT the same strength), likewise set on every report and never cascading.
 
         Forge-family resolution, in order: an explicit `forge` query value;
         else the account registry's provider for the repo's owner (the same
@@ -19724,7 +19840,9 @@ paths:
            and fix-up heads need nothing more. An operator-vouched head needs
            nothing more ONLY when it brings in no base commit the run's newest
            verified head lacks: an operator merge of the base is classified
-           `base_advance` (ADR-090 D8 Amendment 1, #4368).
+           `base_advance` (ADR-090 D8 Amendment 1, #4368). On a probeable run,
+           an unresolved scenario chain also requires an exact-head pass under
+           `base_advance`, even without evidence of a base merge (ADR-142 D3).
 
         Fail posture (D7): any read error on a fully wired run fails CLOSED
         with `502 merge_candidate_check_failed` and records nothing. A run the
@@ -20107,9 +20225,8 @@ paths:
             `POST /v0/runs/{run_id}/rebase-branch`, which also authorizes a
             verify-only merge-candidate pass for the new head when a verify
             command is declared, then re-invoke.
-            (6) The live head was written by Fishhawk, or brings in base
-            commits through an operator-vouched merge (ADR-090 D8 Amendment 1,
-            #4368), and has no passing merge-candidate verify for exactly that
+            (6) The classifier requires verification for the live head and
+            there is no passing merge-candidate verify for exactly that
             SHA (`merge_candidate_unverified`, ADR-090 D2). `details` carry
             `{run_id, pr_url, head_sha, cause, verify_state, next_step}` where
             `cause` is `base_advance` / `conflict_resolution` / `fan_in` and
@@ -23495,29 +23612,56 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '503': { description: Run repository unavailable. }
 
+  /v0/runs/{run_id}/external-usage:
+    post:
+      operationId: reportExternalModelUsage
+      summary: Attribute one external model turn to a PR adoption run
+      description: |
+        Requires a workspace member session or an operator bearer with write:runs.
+        The pinned workflow must consume an external pull request at human review
+        and produce no pull request. Terminal runs accept attributable past usage.
+        A stable turn_id is unique within the workspace (repository for untenanted
+        runs). Identical retries preserve the original estimate and reporter.
+        Send non-overlapping per-turn deltas. Missing token buckets default to
+        zero and at least one bucket must be positive. Supply fresh input exclusive
+        of cache reads and writes. Unknown model prices are stored as unknown.
+      tags: [runs]
+      parameters:
+        - { name: run_id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [turn_id, model]
+              properties:
+                turn_id: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$' }
+                model: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$' }
+                input_tokens: { type: integer, minimum: 0, maximum: 2147483647 }
+                cache_read_input_tokens: { type: integer, minimum: 0, maximum: 2147483647 }
+                cache_write_input_tokens: { type: integer, minimum: 0, maximum: 2147483647 }
+                output_tokens: { type: integer, minimum: 0, maximum: 2147483647 }
+      responses:
+        '204': { description: Usage recorded or identical replay. }
+        '400': { description: Invalid run ID or usage report. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'Insufficient scope or account access, or a run-bound credential.' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: Run cannot adopt an external PR or the turn was already attributed differently. }
+        '503': { description: Operator usage storage unavailable. }
+
   /v0/runs/{run_id}/cost:
     get:
       operationId: getRunCost
       summary: Per-run estimated cost with per-stage and per-merged-PR rollup
       description: |
-        Returns the run's estimated cost, derived purely from the run's
-        `cost_recorded` audit ledger (#1372): the run's total estimated
-        US-dollar cost, a per-stage breakdown keyed on the entry's `source`
-        (`plan_review` / `implement_review`, with the runner stage-agent
-        path — entries that carry no `source` — bucketed as `agent`), and —
-        when the run resolved to a merged PR (a `pr_merged` audit row exists
-        AND the run carries a pull-request URL) — a cost-per-merged-PR
-        rollup summing `cost_usd_total` across every run sharing that PR URL
-        plus the contributing run count.
-
-        **Display-only.** This endpoint never gates or blocks a run; it
-        exists so the MCP loop can surface the cost to land work. It has no
-        write path and no migration — it reads existing audit and run data;
-        merge state is read from the audit ledger, never the GitHub API.
-
-        When the run has no `cost_recorded` data the response is **200 with
-        an empty object** (`{}`) rather than a 404, so clients branch on the
-        presence of a field.
+        Sum runtime model costs and known operator-reported estimates by run
+        and source. The merged PR rollup includes runs sharing the PR in the
+        workspace. An absent operator_reported block means no external usage
+        was reported. Estimates are display-only. The empty object indicates
+        an absence of cost evidence.
       tags: [runs]
       parameters:
         - { name: run_id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
@@ -23816,6 +23960,7 @@ paths:
         text is a structured member. The chain is not rewritten, so
         `entry_hash` does not hash the response payload for these rows;
         `GET /v0/audit/export` keeps the raw payload bytes.
+        The export refuses agent identities `403 audit_export_requires_human` (#6009).
       tags: [audit]
       parameters:
         - name: category
@@ -26382,6 +26527,18 @@ paths:
         contract. The export carries entry payloads and content-hash
         POINTERS only — trace bundle bytes are never inlined; the
         raw-variant bundle stays behind the existing compliance gate.
+
+        **Agent identities are refused (#6009, Captain ruling D25 A).**
+        Holding the scope is not sufficient for an agent: the export
+        returns entry payloads raw, including `captain_request_*`
+        question and answer text, outside the ADR-159 D6 `CAPTAIN
+        REQUEST` envelope. Every agent identity (operator-agent token,
+        run-bound token, first-officer seat, watch seat, host dispatcher)
+        is refused `403 audit_export_requires_human` before the scope
+        check and any read; `details.subject` names the caller. Remedy: a
+        human token or Web UI session, or `GET /v0/audit`, which returns
+        those payloads inside the envelope. Human callers keep the
+        complete, verifiable chain; no row is withheld.
       tags: [audit]
       parameters:
         - name: run_id
@@ -26419,7 +26576,12 @@ paths:
             `from` after `to`, or `run_id` combined with `repo`/`from`/`to`;
             `cursor_invalid` — opaque cursor failed to decode.
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
+        '403':
+          description: |
+            `audit_export_requires_human` — any agent identity (operator-agent token, run-bound token, first-officer seat, watch seat, host dispatcher); refused before the scope check and any read; `details.subject` names the caller; remedy: a human token or session, or `GET /v0/audit`. `insufficient_scope` — a human token lacking `read:audit-export`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '404':
           description: "`run_not_found` — an explicitly requested run does not exist (fail-closed)."
         '503':
@@ -26477,6 +26639,11 @@ paths:
         the JSON endpoint: anonymous `401`, token without the scope
         `403`, cookie-session bypass. Pointer-only — bundle bytes are
         never inlined.
+
+        Agent identities are refused `403 audit_export_requires_human`
+        before the scope check and any read, exactly as on the JSON
+        endpoint (#6009): the rows carry raw payloads outside the ADR-159
+        D6 envelope.
       tags: [audit]
       parameters:
         - name: run_id
@@ -26520,7 +26687,12 @@ paths:
             `from` after `to`, or `run_id` combined with `repo`/`from`/`to`;
             `cursor_invalid` — opaque cursor failed to decode.
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
+        '403':
+          description: |
+            `audit_export_requires_human` — any agent identity (operator-agent token, run-bound token, first-officer seat, watch seat, host dispatcher); refused before the scope check and any read; `details.subject` names the caller; remedy: a human token or session, or `GET /v0/audit`. `insufficient_scope` — a human token lacking `read:audit-export`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '404':
           description: "`run_not_found` — an explicitly requested run does not exist (fail-closed)."
         '500':
@@ -26910,17 +27082,25 @@ paths:
         '400':
           description: "`validation_failed` — malformed body, missing `repo`/`tag`/`run_id`/`artifact_id`, or a non-UUID id."
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
+        '403':
+          description: |
+            `run_token_forbidden` — run-bound (`mcp:run:`) tokens cannot publish
+            releases; `insufficient_scope` — bearer token lacks `write:runs`;
+            `account_forbidden` / `account_unresolved` — `run_id` belongs to a
+            different workspace account or cookie session has no account (#5676).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '404':
-          description: "`artifact_not_found` — no artifact with that id; `release_not_found` — no published GitHub Release for the tag."
+          description: "`run_not_found` — no run with that id; `stage_not_found` — optional `stage_id` does not exist or does not belong to `run_id`; `artifact_not_found` — no artifact with that id; `release_not_found` — no published GitHub Release for the tag."
         '409':
-          description: "`artifact_wrong_kind` — the artifact is not a `release_notes` artifact."
+          description: "`artifact_run_mismatch` — the artifact does not belong to `run_id` (#5676); `artifact_wrong_kind` — the artifact is not a `release_notes` artifact."
         '500':
-          description: "`release_publish_failed` — an artifact load/decode fault; `release_publish_audit_failed` — the durable `release_published` audit append failed after the Release was updated (`details.publish_step: audit_append`)."
+          description: "`release_publish_failed` — a run/stage/artifact load or decode fault; `release_publish_audit_failed` — the durable `release_published` audit append failed after the Release was updated (`details.publish_step: audit_append`)."
         '502':
           description: "`installation_resolution_failed` / `release_lookup_failed` / `release_publish_failed` — a GitHub round-trip failed. A failed write's `release_publish_failed` details carry `publish_step` (`asset_delete` | `asset_upload` | `body_update`). Asset steps add `body_modified: false` and `asset_deleted`; `body_update` adds `asset_replaced`. `partial_state_recorded` says whether the `release_publish_partial` audit entry was written."
         '503':
-          description: "`release_publish_unconfigured` — artifact/audit repo or GitHub client not wired; `github_app_not_installed` — the App is not installed on the target repo."
+          description: "`release_publish_unconfigured` — run/artifact/audit repo or GitHub client not wired; `github_app_not_installed` — the App is not installed on the target repo."
 
   # ---------------------------------------------------------------------
   # Campaigns (ADR-047 / #1437)
@@ -27822,6 +28002,100 @@ paths:
             written; `workflow_spec_unavailable` — no GitHub client is
             configured; or `campaign_repo_unconfigured`.
 
+  /v0/campaigns/{campaign_id}/drop-dependencies:
+    post:
+      operationId: dropCampaignDependencies
+      summary: Release named held depends_on edges from a not-yet-started item
+      description: |
+        The campaign edge-drop verb (E86.95 / #4512): an explicit, audited,
+        operator-only release of named held `depends_on` edges from ONE
+        campaign item. The monotone dependency refresh never removes an edge;
+        this verb is the only release.
+
+        The caller names the item and the exact refs. Each ref must already be
+        in the item's persisted `depends_on`, and each is classified as
+        `external` (the target is not a campaign member) or `cancelled_member`
+        (the target is a cancelled or failed member). An edge onto a pending,
+        blocked, running, paused, replanning or succeeded member is refused,
+        with no override. The item must be pending or blocked with no linked
+        run, and the campaign non-terminal. The drop is all or nothing.
+
+        Under the drop transaction the repository locks the campaign row, then
+        the item row, then each member TARGET row in queue order, and
+        re-validates the item and every target from the LOCKED rows, so a
+        concurrent restart of a cancelled target serializes with the drop.
+
+        The drop is RECORDED (`campaign_item_dropped_dependencies`), so the
+        dependency refresh never re-adds the edge: it is skipped before the
+        write, under the append lock, and when a cached status hold is
+        replayed. Restarting a dropped cancelled member does not restore the
+        edge; there is no un-drop. Exactly ONE `campaign_dependencies_dropped`
+        audit row is written before commit; an unrecordable drop writes
+        nothing. Every refusal writes nothing.
+
+        Access: operator-only. `write:campaigns`, then a run-bound
+        (`mcp:run:*`) token is refused 403 `run_token_forbidden` (a delegated
+        operator-agent token is admitted); then account ownership and repo
+        visibility, both checked before any item read.
+      tags: [campaigns]
+      parameters:
+        - { name: campaign_id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DropCampaignDependenciesRequest' }
+      responses:
+        '200':
+          description: The campaign, the item after the drop, the released edges and the item's eligibility.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DropCampaignDependenciesResult' }
+        '400':
+          description: |
+            `validation_failed` — `campaign_id` is not a valid UUID, the body
+            is not JSON or carries unknown fields, `item` is missing, `refs`
+            is empty or names more than 50 refs, a ref is named twice
+            (`details.duplicate`), or `reason` exceeds 1000 bytes
+            (`details.field`).
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: |
+            `insufficient_scope` — bearer token missing `write:campaigns`;
+            `run_token_forbidden` — a run-bound agent token, even one holding
+            `write:campaigns`; `account_forbidden` — the campaign belongs to
+            another workspace account; `repo_forbidden` — the caller cannot
+            read the repo.
+        '404':
+          description: |
+            `campaign_not_found` — no campaign with that id;
+            `campaign_item_not_found` — the campaign has no item `item`.
+        '409':
+          description: |
+            `campaign_terminal` — the campaign is cancelled, succeeded or
+            failed (`details.state`); `campaign_item_started` — the item is not
+            pending or blocked, or carries a run (`details.state`,
+            `details.linked`); `campaign_dependency_drop_unsafe` — a ref
+            targets a live member (`details.targets`: `ref` and `state` per
+            target, and `details.remedy`). There is no override.
+        '422':
+          description: |
+            `campaign_item_ref_invalid` — `item` or a ref is not an issue
+            reference; `campaign_dependency_not_held` — a ref is not in the
+            item's persisted `depends_on` (`details.refs`,
+            `details.depends_on`). An edge a status read holds pending a record
+            is not persisted, so it cannot be dropped until a refresh records
+            it.
+        '500':
+          description: |
+            `internal_error` — an unexpected repository failure. The cause is
+            logged server-side and never returned in the body.
+        '503':
+          description: |
+            `campaign_audit_unavailable` — the `campaign_dependencies_dropped`
+            row could not be written, so nothing was dropped; or
+            `campaign_repo_unconfigured`.
+
   /v0/campaigns/{campaign_id}/status:
     get:
       operationId: getCampaignStatus
@@ -27852,7 +28126,9 @@ paths:
 
         Dependency refresh (E86.47 / #4358): after the reconcile, the read
         re-reads tracker dependencies for unstarted items and ADDS newly
-        observed edges (never removes one) — see `CampaignDependencyRefresh`.
+        observed edges (never removes one, and never re-adds an edge an
+        operator dropped through `POST .../drop-dependencies`) — see
+        `CampaignDependencyRefresh`.
         It runs only for a caller holding `write:campaigns` (a cookie session
         passes, as on the write routes; a run-bound `mcp:run` token never does,
         even one holding the scope; a caller without it gets
@@ -29585,7 +29861,7 @@ paths:
           in: query
           required: false
           schema: { type: string }
-          description: One base ref. Omitted (or empty) lists every base in the caller's account with an active entry, a standing operator merge window or a standing occupancy.
+          description: One base ref. Omitted (or empty) lists every base with an active entry, a standing merge window or a standing occupancy in the caller's account.
       responses:
         '200':
           description: The merge queue.
@@ -30175,6 +30451,10 @@ paths:
                   verify_max_iterations:
                     type: integer
                     description: Verify-fix loop budget from executor.verify.max_iterations; 0 or absent preserves the single-shot demote-on-failure gate, >0 caps the total verify-fix agent invocations across the stage.
+                  verify_scoped_prepass:
+                    type: string
+                    enum: [auto, always, never]
+                    description: 'The stage''s executor.verify.scoped_prepass (E118.30 / #6000, ADR-161 D6), served verbatim; omitted when the spec does not declare it. Selects when the runner''s scoped verify pre-pass runs inside the verify-fix loop. Advisory: no runner capability is read for it, and an older runner ignores it. The runner prefers it over the deprecated FISHHAWK_GATE_SCOPED_PREPASS host variable and falls back to auto; no --verify-* flag overrides it.'
                   min_runner_version:
                     type: string
                     description: Minimum runner version the backend requires; absent when the backend has no constraint. Runners older than this value must exit with code 3 (version_skew) rather than invoking the agent.
@@ -31102,6 +31382,10 @@ paths:
                   verify_max_iterations:
                     type: integer
                     description: Verify-fix loop budget from executor.verify.max_iterations; 0 or absent preserves the single-shot demote-on-failure gate, >0 caps the total verify-fix agent invocations across the stage.
+                  verify_scoped_prepass:
+                    type: string
+                    enum: [auto, always, never]
+                    description: 'The stage''s executor.verify.scoped_prepass (E118.30 / #6000, ADR-161 D6), served verbatim; omitted when the spec does not declare it. Selects when the runner''s scoped verify pre-pass runs inside the verify-fix loop. Advisory: no runner capability is read for it, and an older runner ignores it. The runner prefers it over the deprecated FISHHAWK_GATE_SCOPED_PREPASS host variable and falls back to auto; no --verify-* flag overrides it.'
                   min_runner_version:
                     type: string
                     description: Minimum runner version the backend requires; absent when the backend has no constraint.
@@ -36947,7 +37231,7 @@ paths:
                       runner's `/pull-request` report (a push-gated implement
                       stage). `failed` carries `stage_failure_kind` when the
                       failure is classified. Absent when the stage cannot be
-                      read or does not belong to `run_id` (see #5587).
+                      read or `RunRepo` is unwired.
                   stage_failure_kind:
                     type: string
                     enum: [trace_rejected, implement_review_rejected]
@@ -36974,7 +37258,14 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
-        '404': { $ref: '#/components/responses/NotFound' }
+        '404':
+          description: |
+            `signing_key_not_found`: no signing key issued for this run.
+            `stage_not_found`: `stage_id` does not exist or does not belong to
+            `run_id` (#5587).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '409':
           description: |
             `review_round_interrupted`: a byte-identical retry reached a process
@@ -37184,10 +37475,14 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
           description: |
-            `review_round_interrupted`: a byte-identical retry reached a process
-            after the plan stage's gating review round was lost (ADR-140 D8,
-            #5047). Nothing advances and no reviewer runs; recovery is a stage
-            retry.
+            - `stage_terminal`: the plan stage is already terminal (`succeeded`,
+              `failed`, `cancelled` or `superseded`) and no longer accepts a new
+              artifact (#5601). Byte-identical retries of an already-stored
+              artifact still return 200 `idempotent:true`.
+            - `review_round_interrupted`: a byte-identical retry reached a process
+              after the plan stage's gating review round was lost (ADR-140 D8,
+              #5047). Nothing advances and no reviewer runs; recovery is a stage
+              retry.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

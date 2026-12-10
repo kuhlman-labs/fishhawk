@@ -88,9 +88,8 @@ type config struct {
 	mcpTokens *mcpTokenSource
 
 	// agent selects the coding-agent provider the runner invokes
-	// (E22.X / #839). Maps 1:1 onto an agent.Invoker via
-	// selectInvoker: "claude-code" (default) wires the existing
-	// claudecode adapter; "codex" wires a deferred placeholder; any
+	// (E22.X / #839, ADR-162 / #6094). Maps 1:1 onto an agent.Invoker via
+	// selectInvoker: "claude-code" (default), "codex", or "antigravity"; any
 	// other value fails fast as a category-A runner/agent error. The
 	// default preserves the historical Claude-only behavior for
 	// invocations that omit the flag. The selected id is also stamped
@@ -185,11 +184,15 @@ type config struct {
 	// runner/cmd/fishhawk-runner/README.md.
 	sliceGate *upload.SliceGateConfig
 
-	// scopedPrepass is set at runtime (not a flag) by run() from
-	// FISHHAWK_GATE_SCOPED_PREPASS (#5693, gateScopedPrepassEnvVar): auto,
-	// always or never. The zero value "" behaves as auto (skip the #3315 scoped
-	// pre-pass until a fix agent re-invoke has run), so a config{} literal gets
-	// the production default. An unknown value fails startup as a config error.
+	// scopedPrepass is set at runtime (not a flag) by run(): auto, always or
+	// never (#5693). On a verify-gated implement stage it is the served spec
+	// field executor.verify.scoped_prepass (#6000, resolveScopedPrepass), else
+	// the deprecated FISHHAWK_GATE_SCOPED_PREPASS host fallback
+	// (gateScopedPrepassEnvVar), else auto; no --verify-* flag overrides it.
+	// The zero value "" behaves as auto (skip the #3315 scoped pre-pass until a
+	// fix agent re-invoke has run), so a config{} literal gets the production
+	// default. An unknown host value fails startup as a config error; an
+	// unknown served value refuses the stage after the prompt fetch.
 	// Read only by runVerifyFixLoop.
 	scopedPrepass scopedPrepassMode
 
@@ -307,7 +310,7 @@ func parseFlags(args []string, w io.Writer) (config, error) {
 	fs.StringVar(&cfg.stage, "stage", "", "stage ID within the workflow")
 
 	fs.StringVar(&cfg.agent, "agent", "claude-code",
-		"coding-agent provider to invoke (claude-code|codex); defaults to claude-code")
+		"coding-agent provider to invoke (claude-code|codex|antigravity); defaults to claude-code")
 	fs.StringVar(&cfg.promptFile, "prompt-file", "",
 		"path to a UTF-8 file containing the prompt; when empty the runner exits 0 without invoking the agent")
 	fs.StringVar(&cfg.workingDir, "working-dir", "",

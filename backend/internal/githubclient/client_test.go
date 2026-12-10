@@ -3503,6 +3503,41 @@ func TestGetPullRequest_MergedBy(t *testing.T) {
 	})
 }
 
+// TestGetPullRequest_HeadRepoFullName pins the head-repository decode the
+// merge-train fork exclusion reads (ADR-150 D2, #5648): head.repo.full_name
+// reaches PullRequest.HeadRepoFullName, a fork's differs from the base, and
+// GitHub's `head.repo: null` (a deleted fork) or an absent repo stays empty.
+func TestGetPullRequest_HeadRepoFullName(t *testing.T) {
+	cases := []struct {
+		name string
+		head string
+		want string
+	}{
+		{"same repository", `{"sha":"abc","ref":"fishhawk/run-1","repo":{"full_name":"o/r"}}`, "o/r"},
+		{"fork", `{"sha":"abc","ref":"patch-1","repo":{"full_name":"forker/r"}}`, "forker/r"},
+		{"deleted fork: repo null", `{"sha":"abc","ref":"patch-1","repo":null}`, ""},
+		{"repo absent", `{"sha":"abc","ref":"patch-1"}`, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fg, srv := newFakeGitHub(t)
+			fg.getPullRequestBody = `{"node_id":"PR_x","state":"open","merged":false,` +
+				`"head":` + tc.head + `,"base":{"ref":"main","repo":{"full_name":"o/r"}}}`
+			c, _ := newTestClient(t, srv, nil)
+			pr, err := c.GetPullRequest(context.Background(), forge.FromGitHubInstallationID(42), RepoRef{Owner: "o", Name: "r"}, 7)
+			if err != nil {
+				t.Fatalf("GetPullRequest: %v", err)
+			}
+			if pr.HeadRepoFullName != tc.want {
+				t.Errorf("HeadRepoFullName = %q, want %q", pr.HeadRepoFullName, tc.want)
+			}
+			if pr.HeadSHA != "abc" {
+				t.Errorf("HeadSHA = %q, want abc (the head object still decodes)", pr.HeadSHA)
+			}
+		})
+	}
+}
+
 func TestListOpenPullRequestsByHead_HappyPath(t *testing.T) {
 	fg, srv := newFakeGitHub(t)
 	fg.listPullsBody = `[{"number":99,"node_id":"PR_kw99","state":"open","html_url":"https://github.com/x/y/pull/99","head":{"sha":"def456"}}]`

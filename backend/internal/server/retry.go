@@ -638,23 +638,11 @@ func (s *Server) retryStageAs(ctx context.Context, id Identity, p retryActionPar
 		}
 	}
 
-	// Capture the re-open shape BEFORE the post-Advance GetStage re-fetch
-	// below overwrites dec.Stage.State: the drive recording keys off
-	// whether the retry re-opened the stage to pending (only the
-	// retryable A/C paths do — D-timeout retries land at awaiting_approval),
-	// independent of whatever state the orchestrator advance then reached.
-	reopenedToPending := dec.Stage.State == run.StageStatePending
-	retriedStageType := dec.Stage.Type
-	retriedStageID := dec.Stage.ID
-	retriedRunID := dec.Stage.RunID
-
-	// A/C retries land the stage in pending; hand off to the
-	// orchestrator to walk pending → dispatched and fire
-	// workflow_dispatch. D-timeout retries land at
-	// awaiting_approval and don't need the orchestrator (no
-	// dispatch to fire — the gate just re-opens).
+	// A retry reopened to pending goes through the orchestrator. A gate
+	// timeout reopened to awaiting_approval already has its disposition.
 	if dec.Stage.State == run.StageStatePending && s.cfg.Orchestrator != nil {
-		if _, err := s.cfg.Orchestrator.Advance(ctx, dec.Stage.RunID); err != nil {
+		state, err := s.cfg.Orchestrator.AdvanceRetriedStage(ctx, dec.Stage.RunID, dec.Stage.ID)
+		if err != nil {
 			s.cfg.Logger.LogAttrs(ctx, slog.LevelError,
 				"orchestrator advance failed for retry",
 				slog.String("run_id", dec.Stage.RunID.String()),
@@ -665,27 +653,14 @@ func (s *Server) retryStageAs(ctx context.Context, id Identity, p retryActionPar
 			// can re-fire Advance manually. Re-fetch the stage so
 			// the response reflects whatever state the orchestrator
 			// did manage to reach before failing.
+		} else if state != "" && runRow != nil && runRow.Drive && s.drive != nil {
+			s.recordDriveRetryStage(ctx, dec.Stage, state)
 		}
 		// Re-fetch the stage post-orchestrator so the response
 		// reflects dispatched / awaiting_approval, not pending.
 		if updated, err := s.cfg.RunRepo.GetStage(ctx, dec.Stage.ID); err == nil {
 			dec.Stage = updated
 		}
-	}
-
-	// Drive (#1271): a retry that re-opened the stage to pending is the
-	// retry_reopen transition point — the orchestrator handoff above IS
-	// the auto-advance (workflow_dispatch for runner_kind github_actions),
-	// so stamp the run_auto_advanced entry that surfaces the required next
-	// action on the authoritative REST run resource; runner_kind local
-	// parks with a host-side run_<stage>_stage next action instead
-	// (ADR-024: the runner is host-spawned, the backend has no execution
-	// channel to it). Mirrors recordDriveReviseReplan; gated on the
-	// re-opened-to-pending shape captured before the re-fetch so it fires
-	// only for the retryable A/C re-opens, never the D-timeout
-	// awaiting_approval re-open.
-	if reopenedToPending {
-		s.recordDriveRetryStage(ctx, retriedStageType, retriedStageID, retriedRunID)
 	}
 
 	// Sticky status comment (E20.4 / #330). A retry flips a failed
@@ -696,34 +671,17 @@ func (s *Server) retryStageAs(ctx context.Context, id Identity, p retryActionPar
 	return dec.Stage, nil
 }
 
-// recordDriveRetryStage stamps the drive engine's retry_reopen rule
-// (#1271) after a retry re-opens a failed stage to pending. No-ops for
-// non-drive runs, when no engine is wired, or on a run read failure
-// (best-effort: the retry already landed; a missing stamp degrades
-// attribution, never the run). For runner_kind github_actions the entry
-// records the advance the orchestrator's workflow_dispatch fired; for
-// runner_kind local it records the park (Parked=true) with the
-// run_<stage>_stage next action that surfaces on the REST run resource and
-// MCP get_run_status. A stage type with no host-side next action (the
-// defensive EvaluateRetryReopen nil arm — review/D-timeout never reach the
-// pending re-open) records nothing. The entry is keyed to the re-opened
-// stage.
-func (s *Server) recordDriveRetryStage(ctx context.Context, stageType run.StageType, stageID, runID uuid.UUID) {
-	if s.drive == nil || s.cfg.RunRepo == nil {
-		return
-	}
-	runRow, err := s.cfg.RunRepo.GetRun(ctx, runID)
-	if err != nil || !runRow.Drive {
-		return
-	}
-	out := drive.EvaluateRetryReopen(runRow.RunnerKind, stageType)
+// recordDriveRetryStage records the disposition returned by the dispatching walk.
+func (s *Server) recordDriveRetryStage(ctx context.Context, stage *run.Stage, state run.StageState) {
+	stageType := stage.Type
+	out := drive.EvaluateRetryReopen(state, stageType)
 	adv := drive.Advance{
 		Rule: drive.RuleRetryReopen,
 		From: string(stageType) + ":retried",
 	}
 	if out.Advance {
 		adv.To = string(stageType) + ":dispatched"
-		adv.Event = "failed " + string(stageType) + " stage retried; orchestrator re-dispatched the stage via workflow_dispatch"
+		adv.Event = "failed " + string(stageType) + " stage retried; orchestrator dispatched the stage to the CI backend"
 	} else {
 		if out.NextAction == nil {
 			// Unsupported stage type for a pending re-open (defensive): emit
@@ -740,7 +698,7 @@ func (s *Server) recordDriveRetryStage(ctx context.Context, stageType run.StageT
 		adv.Parked = true
 		adv.NextAction = out.NextAction
 	}
-	s.drive.Record(ctx, runID, &stageID, adv)
+	s.drive.Record(ctx, stage.RunID, &stage.ID, adv)
 }
 
 // retryReplaysLiveMergeCandidatePass reports whether a just-retried stage

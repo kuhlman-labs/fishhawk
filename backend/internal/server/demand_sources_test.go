@@ -461,3 +461,67 @@ func TestRecordDemandSources_DefaultRegistryWhenUnset(t *testing.T) {
 		t.Fatalf("configSources() = %p, want configsource.Default() %p", got, configsource.Default())
 	}
 }
+
+// TestRecordDemandSources_ShippedScopedPrepassEntry drives the SHIPPED table
+// (nil ConfigSources reads configsource.Default()) through a real raw trace
+// upload, with the first shipped entry, executor.verify.scoped_prepass
+// (E118.30 / #6000), named from the shared fixture
+// testdata/wire/scoped_prepass_demand.json.
+//
+// A gate-less implement stage (no verify command, so the runner never
+// resolves the field and ships no gate_evidence) records exactly
+// {field, unreported} — EXPECTED for a gate-less stage, not a sign of an
+// older runner. A runner that resolved the spec value records spec/stage, and
+// a plan stage records no row. With the shipped entry removed, the gate-less
+// arm records no row at all.
+func TestRecordDemandSources_ShippedScopedPrepassEntry(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", "scoped_prepass_demand.json"))
+	if err != nil {
+		t.Fatalf("read shared scoped_prepass demand fixture: %v", err)
+	}
+	var demand struct {
+		Field    string `json:"field"`
+		Variable string `json:"variable"`
+	}
+	if err := json.Unmarshal(b, &demand); err != nil || demand.Field == "" {
+		t.Fatalf("decode fixture: %v (%+v)", err, demand)
+	}
+	upload := func(t *testing.T, kind run.StageType, evidence string) *auditFake {
+		t.Helper()
+		s, sf, au, _, runID, stageID := dsSetup(t, kind, nil)
+		priv, _ := sf.issue(t, runID)
+		if w := shipRequest(t, s, runID, stageID, "raw", priv, gateIsolationBundle(t, nil, evidence), ""); w.Code != http.StatusAccepted {
+			t.Fatalf("status = %d:\n%s", w.Code, w.Body.String())
+		}
+		return au
+	}
+
+	t.Run("gate-less implement stage records unreported", func(t *testing.T) {
+		p := dsOnlyRow(t, upload(t, run.StageTypeImplement, ""))
+		want := []demandSourceEntry{{Field: demand.Field, Source: configsource.SourceUnreported}}
+		if !reflect.DeepEqual(p.Sources, want) || p.StageType != "implement" {
+			t.Errorf("row = %+v, want implement with exactly %+v", p, want)
+		}
+	})
+	t.Run("spec-resolved implement stage records spec", func(t *testing.T) {
+		ev := dsEvidence(t, []map[string]any{{"field": demand.Field, "source": "spec", "level": "stage"}})
+		p := dsOnlyRow(t, upload(t, run.StageTypeImplement, ev))
+		want := []demandSourceEntry{{Field: demand.Field, Source: configsource.SourceSpec, Level: configsource.LevelStage}}
+		if !reflect.DeepEqual(p.Sources, want) {
+			t.Errorf("sources = %+v, want exactly %+v", p.Sources, want)
+		}
+	})
+	t.Run("host-fallback implement stage records the variable", func(t *testing.T) {
+		ev := dsEvidence(t, []map[string]any{{"field": demand.Field, "source": "host_fallback", "variable": demand.Variable}})
+		p := dsOnlyRow(t, upload(t, run.StageTypeImplement, ev))
+		want := []demandSourceEntry{{Field: demand.Field, Source: configsource.SourceHostFallback, Variable: demand.Variable}}
+		if !reflect.DeepEqual(p.Sources, want) {
+			t.Errorf("sources = %+v, want exactly %+v", p.Sources, want)
+		}
+	})
+	t.Run("plan stage records no row", func(t *testing.T) {
+		if rows := dsRows(upload(t, run.StageTypePlan, "")); len(rows) != 0 {
+			t.Fatalf("plan stage recorded %d rows for the implement-only shipped field, want 0", len(rows))
+		}
+	})
+}

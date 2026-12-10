@@ -17,14 +17,15 @@ import (
 
 const unsupportedAgent = "not-a-provider"
 
-// agentRouteCases are the row executors every verb pins: codex, the claude-code
-// control, and the empty-ref absent-flag control.
+// agentRouteCases are the row executors every verb pins: codex, antigravity,
+// the claude-code control, and the empty-ref absent-flag control.
 var agentRouteCases = []struct {
 	name     string
 	executor StageExecutor
 	want     string // "" means no --agent flag at all
 }{
 	{"codex", StageExecutor{Kind: "agent", Ref: "codex"}, "codex"},
+	{"antigravity", StageExecutor{Kind: "agent", Ref: "antigravity"}, "antigravity"},
 	{"claude-code", StageExecutor{Kind: "agent", Ref: "claude-code"}, "claude-code"},
 	{"empty ref keeps the runner default", StageExecutor{Kind: "agent"}, ""},
 }
@@ -54,7 +55,7 @@ func assertAgentFlag(t *testing.T, argv []string, want string) {
 // not send the operator to the run's stored workflow.
 func assertAgentRefusal(t *testing.T, msg string) {
 	t.Helper()
-	for _, want := range []string{"unsupported_executor_agent", unsupportedAgent, "claude-code", "codex", "NOT spawning", "workflow source", "fishhawk-runner directly with --agent"} {
+	for _, want := range []string{"unsupported_executor_agent", unsupportedAgent, "claude-code", "codex", "antigravity", "NOT spawning", "workflow source", "fishhawk-runner directly with --agent"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("refusal should name %q: %s", want, msg)
 		}
@@ -75,9 +76,11 @@ func TestStageRunnerAgent(t *testing.T) {
 		refused string // the value named in the refusal; "" means no refusal
 	}{
 		{name: "codex", ex: StageExecutor{Kind: "agent", Ref: "codex"}, want: "codex"},
+		{name: "antigravity", ex: StageExecutor{Kind: "agent", Ref: "antigravity"}, want: "antigravity"},
 		{name: "claude-code", ex: StageExecutor{Kind: "agent", Ref: "claude-code"}, want: "claude-code"},
 		{name: "claudecode alias", ex: StageExecutor{Kind: "agent", Ref: "claudecode"}, want: "claude-code"},
 		{name: "surrounding whitespace", ex: StageExecutor{Kind: "agent", Ref: "  codex\n"}, want: "codex"},
+		{name: "antigravity surrounding whitespace", ex: StageExecutor{Kind: "agent", Ref: "  antigravity\n"}, want: "antigravity"},
 		{name: "empty ref", ex: StageExecutor{Kind: "agent"}, want: ""},
 		{name: "whitespace-only ref", ex: StageExecutor{Kind: "agent", Ref: "  "}, want: ""},
 		{name: "human kind", ex: StageExecutor{Kind: "human", Ref: "human"}, want: ""},
@@ -85,6 +88,7 @@ func TestStageRunnerAgent(t *testing.T) {
 		{name: "unknown", ex: StageExecutor{Kind: "agent", Ref: unsupportedAgent}, refused: unsupportedAgent},
 		{name: "bare claude is not an alias", ex: StageExecutor{Kind: "agent", Ref: "claude"}, refused: "claude"},
 		{name: "the set is case-sensitive", ex: StageExecutor{Kind: "agent", Ref: "Codex"}, refused: "Codex"},
+		{name: "antigravity is case-sensitive", ex: StageExecutor{Kind: "agent", Ref: "Antigravity"}, refused: "Antigravity"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -104,7 +108,7 @@ func TestStageRunnerAgent(t *testing.T) {
 			if got != "" {
 				t.Errorf("a refusal must return no agent, got %q", got)
 			}
-			for _, want := range []string{"unsupported_executor_agent", runID, stageID, `"` + tt.refused + `"`, "claude-code", "codex"} {
+			for _, want := range []string{"unsupported_executor_agent", runID, stageID, `"` + tt.refused + `"`, "claude-code", "codex", "antigravity"} {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("refusal should name %q: %v", want, err)
 				}
@@ -119,6 +123,9 @@ func TestRunnerAgentArgv(t *testing.T) {
 	}
 	if got := runnerAgentArgv("codex"); !reflect.DeepEqual(got, []string{"--agent", "codex"}) {
 		t.Errorf("runnerAgentArgv(codex) = %v", got)
+	}
+	if got := runnerAgentArgv("antigravity"); !reflect.DeepEqual(got, []string{"--agent", "antigravity"}) {
+		t.Errorf("runnerAgentArgv(antigravity) = %v", got)
 	}
 }
 

@@ -1697,7 +1697,7 @@ func (s *Server) mergeCandidateGate(ctx context.Context, runRow *run.Run) mergeC
 	case mergeCandidateStateUnverified:
 		return mergeCandidateGateResult{
 			Code: mergeCodeCandidateUnverified,
-			Message: fmt.Sprintf("head %s (cause %s) was written by Fishhawk or brings in base commits through an operator-vouched merge, and has no passing merge-candidate verify, so the merge is refused (ADR-090 D2, D8 Amendment 1). Re-invoke fishhawk_rebase_run_branch: its already-up-to-date arm triggers a verify-only pass for the live head. Dispatch and await that stage, then re-invoke the merge. No merge verdict was recorded.",
+			Message: fmt.Sprintf("head %s (cause %s) requires a passing merge-candidate verify for this exact SHA. No such pass is recorded. An unresolved scenario chain can also require verification under base_advance (ADR-142 D3). Re-invoke fishhawk_rebase_run_branch: its already-up-to-date arm triggers a verify-only pass for the live head. Dispatch and await that stage, then re-invoke the merge. No merge verdict was recorded.",
 				headSHA, st.Cause),
 			Details: map[string]any{
 				"head_sha":     headSHA,

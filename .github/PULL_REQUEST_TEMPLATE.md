@@ -1,23 +1,18 @@
 <!--
-Thanks for the contribution. A few things to confirm before this can be merged.
-See CONTRIBUTING.md for the full guidelines.
+Use the initial commit subject as the PR title, e.g. "docs(runner): explain how to resume a run".
+Sign off each commit with git commit -s. Include tests for behavior changes and
+update documentation for user-facing changes. See CONTRIBUTING.md for the
+project's policy on external feature PRs and docs/agents/contributing.md for the format.
 -->
 
 ## Summary
 
-<!-- What does this PR change, and why? Keep it short. -->
+<!-- In one to three bullets, explain why the change is needed and what it does. -->
 
-## Related issue
+## Test plan
 
-<!-- Link the issue this PR addresses, e.g. "Closes #123". -->
+- [ ] <!-- Give the reviewer a concrete check and the expected result. -->
 
-## How this was tested
+<!-- Add a "## Notes" section here for deferred work or details a reviewer could miss. -->
 
-<!-- Tests added or updated, manual verification steps, etc. -->
-
-## Checklist
-
-- [ ] Commits are signed off (`git commit -s`) per the [DCO](https://developercertificate.org/). See [CONTRIBUTING.md](../CONTRIBUTING.md).
-- [ ] I have read [CONTRIBUTING.md](../CONTRIBUTING.md) and understand that feature PRs from outside contributors are not yet being accepted while v0 abstractions are still being fixed in place.
-- [ ] Tests are added or updated for behavior changes.
-- [ ] Documentation is updated if user-facing behavior changes.
+<!-- End with "Closes #<issue>" on its own line for full delivery, or "Refs #<issue>" for partial delivery. -->

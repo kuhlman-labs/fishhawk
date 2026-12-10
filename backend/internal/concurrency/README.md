@@ -9,7 +9,8 @@ behind every promoted waiter with the second placement mode (ADR-094 A7,
 § "Placement modes").
 Table: `stage_concurrency_slots` (migration 0097; `order_key` added by 0102;
 one row per (stage, group) since 0118, § "Migration 0118: deploy and rollback
-order"). A stage is admitted into a SET of groups, all or nothing (ADR-094
+order"; the limit provenance columns added by 0130, § "Limit provenance
+(ADR-154 D3)"). A stage is admitted into a SET of groups, all or nothing (ADR-094
 D2/D3, #4240, § "Group sets and scoped keys"). Every host-dispatched agent
 stage's set includes the host capacity group, which is exempt from the
 multi-group FIFO rule (ADR-094 D4, #4241, § "Host capacity group").
@@ -23,14 +24,16 @@ The SQL is hand-written pgx, with no sqlc (same precedent as
 - `Admit(ctx, Request) (Admission, error)`. `Request{StageID, RunID, From,
   GroupKey, Limit, Groups, Host, AdmissionNonce}`. A request names its groups
   EITHER with the single-group shorthand `GroupKey`/`Limit` OR with
-  `Groups []GroupRequest{Key, Limit}`, the stage's group set; the shorthand
-  is a one-element set and behaves identically
+  `Groups []GroupRequest{Key, Limit, Provenance}`, the stage's group set; the
+  shorthand is a one-element set with no provenance and behaves identically
   (`TestAdmitSet_ShorthandEqualsOneElementSet`). Refused with
   `ErrInvalidRequest` before any SQL runs: a nil stage or run id; `From` not
   `pending`/`awaiting_host_dispatch`; the shorthand and `Groups` both set; an
   empty set; more than `MaxGroups` groups; an empty key; a duplicate key; a
   limit outside `1..MaxLimit` (`TestAdmitSet_ValidateRefusesBeforeSQL`, one
-  subtest per mode, reads back that no slot row exists). A `RunID` that is
+  subtest per mode, reads back that no slot row exists); a group provenance
+  outside the writable vocabulary (§ "Limit provenance (ADR-154 D3)",
+  `TestRequestValidate_LimitProvenance`). A `RunID` that is
   not the stage's own run returns `run.ErrNotFound`.
   - **Admitted**: the stage was CAS'd `From → dispatched`
     (`run.TransitionStageFromLiveRunTx`, which runs inside the admission
@@ -50,7 +53,8 @@ The SQL is hand-written pgx, with no sqlc (same precedent as
     because a queued row was stale past `QueueTTL` (#5725, step 4); they are
     zero/nil on every other queued verdict and on every admitted verdict.
   - **Groups**: `Admission.Groups` lists every group of the set in canonical
-    key order as `{Key, Scope, Limit, Position, Holders}`. The top-level
+    key order as `{Key, Scope, Limit, Position, Holders, Provenance}`
+    (`Provenance` echoes the request's, queued or admitted). The top-level
     `Position` and `Holders` describe the BINDING group (§ "Group sets and
     scoped keys"), so a single-group admission reads exactly as before.
   - **Drift**: if the row-locked stage state is not `From`, the call returns
@@ -72,8 +76,10 @@ The SQL is hand-written pgx, with no sqlc (same precedent as
     with positions, holders and `WaiterLive` (refreshed within `QueueTTL`);
   - `held` rows that currently count (same attempt and live).
 
-  `Status.Groups` lists every group with its scope, limit, holders and (when
-  queued) position; the top-level fields describe the binding group
+  `Status.Groups` lists every group with its scope, limit, holders, (when
+  queued) position and recorded limit provenance (a row with none reads
+  `unavailable`, § "Limit provenance (ADR-154 D3)"); the top-level fields
+  describe the binding group
   (`TestStatusForStages_ListsGroupsAndBindingTopLevel`).
   Settled, parked, bypassed and previous-episode rows are omitted. A held
   status carries `Host` + `HeldDispatchedAt` (informational) and
@@ -106,8 +112,10 @@ The SQL is hand-written pgx, with no sqlc (same precedent as
    deleted, so a stage re-asking with a different set stops counting ahead
    in the groups it left (§ "Group sets and scoped keys"; the single-group
    case is the re-key of § "Verify group (ADR-092 D3)", approval condition 5
-   of #4200). In every case each row gets `last_seen_at` = now, and
-   `acquired_at`/`held_dispatched_at`/`admission_nonce` are cleared. Every
+   of #4200). In every case each row gets `last_seen_at` = now and its
+   group's provenance trio from the request (§ "Limit provenance (ADR-154
+   D3)"), and `acquired_at`/`held_dispatched_at`/`admission_nonce` are
+   cleared. Every
    row reads ONE timestamp (`WITH t AS MATERIALIZED (SELECT
    clock_timestamp() AS now)`). A restart also sets `order_key = NULL`: a
    promotion lasts for its queue episode only. The keep arm leaves
@@ -459,8 +467,9 @@ fishhawkd's `--default-host-implement-limit` /
 `FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT` (ADR-154 D2, #5744), else none; the
 group is capped at min(spec value, host value) and never raised. The value is
 read current at every marker request, a queued waiter's re-POST included.
-Nothing is stored here beyond each row's
-`slot_limit`. As for every group, the admitting stage's limit governs its own
+Each row stores its `slot_limit` and,
+since 0130, the rung the server recorded for it (§ "Limit provenance
+(ADR-154 D3)"); the store never derives either. As for every group, the admitting stage's limit governs its own
 decision (ADR-087), so a holder admitted under an earlier value keeps holding
 when the value changes. A heartbeat read error falls through to rung (b) and
 drops a declared implement ceiling while the read fails: the implement host
@@ -646,6 +655,66 @@ replica), migrate down through 0118, and start the reverted binary.
      AND workflow_spec IS NOT NULL
      AND convert_from(workflow_spec, 'UTF8') ~ '\mgroups\s*:';
    ```
+
+## Limit provenance (ADR-154 D3)
+
+Each slot row records where its `slot_limit` came from (#5745, migration
+0130). The server computes it per group at each marker evaluation and hands
+it to `Admit` as `GroupRequest.Provenance` (`LimitProvenance{Source,
+IgnoredDeclaration, IgnoredDeclarationLimit}`); the store records it and
+never reads it for a decision.
+
+| Column | Values | Meaning |
+|---|---|---|
+| `limit_source` | `spec`, `declaration`, `fishhawkd_default`, `default`, NULL | The rung that governed: the stage's declared value, a fresh host-dispatcher declaration, a fishhawkd `--default-host-*` flag, or a built-in / stage-type default. |
+| `ignored_declaration` | `stale`, `dropped`, NULL | A host-dispatcher declaration that did NOT govern: a found exact-account row past its freshness window, or a fresh row whose declaration was cleared at ingest (ADR-094 A6 item 1). |
+| `ignored_declaration_limit` | 1..64, NULL | The stale declaration's value; only beside `stale`. |
+
+- **Write points.** The step-4 upsert writes the trio on EVERY evaluation, on
+  both its insert and its `ON CONFLICT` arm and on the contended (lock-miss)
+  path too, so a queued row always shows its latest evaluation. The held
+  mark (step 7) never touches it, and a held row is never re-upserted in its
+  episode (the stage's drift check refuses the re-ask first), so a held row
+  keeps the pair its admitting evaluation wrote. A later episode's upsert
+  rewrites it. `TestAdmit_LimitSourceTracksLatestEvaluation`.
+- **Not recorded.** The zero `LimitProvenance` (and the single-group
+  shorthand) writes NULLs: `NULLIF(value, '')` / `NULLIF(value, 0)`, value
+  first, so only the empty sentinel becomes NULL
+  (`TestAdmit_RecordsLimitProvenancePerGroup`).
+- **Read.** `StatusForStages` returns each group's recorded trio on
+  `GroupState.Provenance`. A NULL `limit_source` (a row written before 0130,
+  or by a binary that never recorded one) reads `LimitSourceUnavailable`
+  (`"unavailable"`, `recordedLimitSource`): never `default`, and never
+  reconstructed from the current heartbeat
+  (`TestStatusForStages_UnrecordedSourceReadsUnavailable`,
+  `TestRecordedLimitSource`). Holders admitted before the upgrade read
+  `unavailable` until their episode ends; queued rows are re-stamped on their
+  next evaluation.
+- **Validation.** `Request.validate` refuses, with `ErrInvalidRequest`, a
+  source outside the four writable values (`unavailable` is read-only), an
+  unknown ignored reason, a `stale` entry without a limit in `1..MaxLimit`,
+  and a limit beside a `dropped` or empty reason. The 0130 CHECKs refuse the
+  same values for a raw write; the limit CHECK uses
+  `IS NOT DISTINCT FROM 'stale'`, because `= 'stale'` on a NULL reason is
+  NULL, which a CHECK accepts, and `stale_limit_required` refuses a `stale`
+  reason with a NULL limit (`TestSlotRow_LimitSourceCheckRefusesOutOfVocabulary`).
+  The store does not judge cross-field ladder semantics (for example, the
+  server never pairs `declaration` with an ignored declaration).
+- **Mixed limits.** A group may carry different `slot_limit`s across its
+  waiters and holders: each admission is evaluated against the limit its own
+  evaluation resolved (`Request.Limit`, ADR-087). The per-row provenance
+  makes each value's origin readable; it changes no admission.
+- **Mixed-version pair (accepted).** During a mixed-version deploy, or a
+  revert then re-upgrade, an older binary's `ON CONFLICT` arm rewrites
+  `slot_limit` but not `limit_source`, so a row can carry an old-binary limit
+  beside a source recorded earlier. This is accepted under ADR-154 D2's
+  upgrade note: a single-binary stack has no mixed window, and such a pair
+  lasts at most one admission episode. No detector exists.
+- **Rollback.** The columns are additive and nullable, so a reverted binary
+  ignores them and needs no down migration. 0130's down drops the three
+  columns (their CHECKs go with them) and leaves every row, its `slot_limit`
+  and its queue/held state intact
+  (`TestMigrateDown_StageConcurrencySlotsLimitSourceReversal`).
 
 ## Ordering and `order_key`
 

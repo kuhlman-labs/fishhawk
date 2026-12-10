@@ -218,8 +218,10 @@ func decodeD6FixupTrigger(t *audit.Entry) (fixupTriggerAnchors, string) {
 	return a, ""
 }
 
-// newestRecordedVerdict returns the newest merge_candidate_verified row for
-// EXACTLY head (the scan voidFailedMergeCandidateVerdict makes), or nil.
+// newestRecordedVerdict returns the newest DEPTH-1 merge_candidate_verified
+// row for EXACTLY head (the scan voidFailedMergeCandidateVerdict makes), or
+// nil. A train row (mergeCandidateTrainRow, ADR-150 D3) is skipped: it is a
+// candidate's verdict, never the run head's (#5648).
 func (s *Server) newestRecordedVerdict(ctx context.Context, runID uuid.UUID, head string) (*audit.Entry, mergeCandidateVerifiedPayload, error) {
 	entries, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, CategoryMergeCandidateVerified)
 	if err != nil {
@@ -229,7 +231,7 @@ func (s *Server) newestRecordedVerdict(ctx context.Context, runID uuid.UUID, hea
 	var payload mergeCandidateVerifiedPayload
 	for _, e := range entries {
 		var p mergeCandidateVerifiedPayload
-		if json.Unmarshal(e.Payload, &p) != nil || p.HeadSHA != head {
+		if json.Unmarshal(e.Payload, &p) != nil || p.HeadSHA != head || mergeCandidateTrainRow(p) {
 			continue
 		}
 		newest, payload = e, p

@@ -744,6 +744,152 @@ func TestTrainDepth_ConcurrentResolve(t *testing.T) {
 	}
 }
 
+// depthGatedStep is one scripted protection read. A step with a gate signals
+// entered once the read has begun and blocks until the gate closes, so a test
+// holds an OLDER read open while a NEWER one completes.
+type depthGatedStep struct {
+	req     githubclient.UpToDateRequirement
+	err     error
+	entered chan struct{}
+	gate    chan struct{}
+}
+
+// depthGatedReader answers the n-th protection read with steps[n].
+type depthGatedReader struct {
+	mu    sync.Mutex
+	calls int
+	steps []depthGatedStep
+}
+
+func (d *depthGatedReader) ReadBaseUpToDateRequirement(ctx context.Context, _ forge.CredentialScope, _ forge.RepoRef, _ string) (githubclient.UpToDateRequirement, error) {
+	d.mu.Lock()
+	if d.calls >= len(d.steps) {
+		d.mu.Unlock()
+		return githubclient.UpToDateRequirement{}, errors.New("unscripted protection read")
+	}
+	step := d.steps[d.calls]
+	d.calls++
+	d.mu.Unlock()
+	if step.entered != nil {
+		close(step.entered)
+	}
+	if step.gate != nil {
+		select {
+		case <-step.gate:
+		case <-ctx.Done():
+			return githubclient.UpToDateRequirement{}, ctx.Err()
+		case <-time.After(5 * time.Second):
+			return githubclient.UpToDateRequirement{}, errors.New("gated read never released")
+		}
+	}
+	return step.req, step.err
+}
+
+func (d *depthGatedReader) count() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.calls
+}
+
+// TestTrainDepthResolver_OlderFillNeverOverwritesNewer: two concurrent cache
+// misses on one base both read; the OLDER read (started first) returns after
+// the NEWER one has filled the cache. The cache must keep the newer read's
+// answer, whichever way the protection flipped between the reads, so an old
+// unclamped read can never unclamp a newer strict result (#5648). Run with
+// -race: the gated reader takes its own lock only around its script index, so
+// the resolver's mutex is what orders the cache writes.
+func TestTrainDepthResolver_OlderFillNeverOverwritesNewer(t *testing.T) {
+	strict := githubclient.UpToDateRequirement{RulesetStrict: true}
+	cases := []struct {
+		name        string
+		older       depthGatedStep
+		newer       depthGatedStep
+		wantDepth   int
+		wantReasons []mergequeue.DepthReason
+	}{
+		{name: "older strict lands after newer unclamped", older: depthGatedStep{req: strict},
+			newer: depthGatedStep{}, wantDepth: 3},
+		{name: "older unclamped lands after newer strict", older: depthGatedStep{},
+			newer: depthGatedStep{req: strict}, wantDepth: 1,
+			wantReasons: []mergequeue.DepthReason{mergequeue.DepthReasonBaseRequiresUpToDate}},
+		{name: "older unreadable lands after newer readable", older: depthGatedStep{err: errors.New("rules 500")},
+			newer: depthGatedStep{}, wantDepth: 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			older := tc.older
+			older.entered, older.gate = make(chan struct{}), make(chan struct{})
+			reader := &depthGatedReader{steps: []depthGatedStep{older, tc.newer}}
+			clock := newDepthClock()
+			r := newTrainDepthResolver(reader, &depthState{}, clock.now, nil)
+			req := trainDepthRequestForRun(depthBase, depthRun(depthSpec3))
+
+			olderDone := make(chan mergequeue.EffectiveDepth, 1)
+			go func() { olderDone <- r.Resolve(context.Background(), req) }()
+			select {
+			case <-older.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the older read never started")
+			}
+			// The newer read starts after the older one and completes first.
+			assertDepth(t, r.Resolve(context.Background(), req), tc.wantDepth, tc.wantReasons...)
+			close(older.gate)
+			<-olderDone
+
+			if n := reader.count(); n != 2 {
+				t.Fatalf("protection reads = %d, want 2 (both concurrent misses read)", n)
+			}
+			// No further read is scripted, so this answer is the cache's.
+			assertDepth(t, r.Resolve(context.Background(), req), tc.wantDepth, tc.wantReasons...)
+			if n := reader.count(); n != 2 {
+				t.Fatalf("protection reads after the fills = %d, want 2 (served from cache)", n)
+			}
+		})
+	}
+
+	// An older read arriving after the newer entry has EXPIRED must not
+	// revive the key with stale data under a fresh expiry: the key stays
+	// empty and the next Resolve reads afresh.
+	t.Run("older read never revives an expired newer entry", func(t *testing.T) {
+		older := depthGatedStep{req: strict, entered: make(chan struct{}), gate: make(chan struct{})}
+		reader := &depthGatedReader{steps: []depthGatedStep{older, {}, {}}}
+		clock := &depthLockedClock{t: newDepthClock().t}
+		r := newTrainDepthResolver(reader, &depthState{}, clock.now, nil)
+		req := trainDepthRequestForRun(depthBase, depthRun(depthSpec3))
+
+		olderDone := make(chan struct{})
+		go func() { r.Resolve(context.Background(), req); close(olderDone) }()
+		<-older.entered
+		assertDepth(t, r.Resolve(context.Background(), req), 3)
+		clock.advance(trainProtectionCacheTTL + time.Second)
+		close(older.gate)
+		<-olderDone
+
+		assertDepth(t, r.Resolve(context.Background(), req), 3)
+		if n := reader.count(); n != 3 {
+			t.Fatalf("protection reads = %d, want 3 (the expired key is read afresh, not served the older strict read)", n)
+		}
+	})
+}
+
+// depthLockedClock is a clock safe to advance while a gated Resolve runs.
+type depthLockedClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *depthLockedClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *depthLockedClock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+}
+
 // TestTrainDepth_StorePrunesExpiredEntries: a store drops entries already past
 // their expiry and keeps live ones.
 func TestTrainDepth_StorePrunesExpiredEntries(t *testing.T) {

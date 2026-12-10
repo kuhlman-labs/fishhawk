@@ -95,6 +95,7 @@ func requireReasons(t *testing.T, got mergeQueueEligibilityResult, want ...strin
 }
 
 func TestMergeQueueEligibility_Legs(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	gatedReviewers := strings.Replace(mqeSpecYAML,
 		"        produces:\n          - artifact: pull_request\n",
@@ -210,6 +211,7 @@ func TestMergeQueueEligibility_Legs(t *testing.T) {
 // TestMergeQueueEligibility_AcceptanceLeg pins leg (b): a pending acceptance
 // stage is not merge-eligible.
 func TestMergeQueueEligibility_AcceptanceLeg(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	spec := `version: "2"
 workflows:
@@ -257,6 +259,7 @@ func (mqeErrConcerns) ListOpenByRun(context.Context, uuid.UUID) ([]*concern.Conc
 // no approval gate passes, and a spec missing the run's workflow is
 // undeterminable.
 func TestMergeQueueEligibility_ApprovalGateShapes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	noMembers := strings.Replace(mqeSpecYAML, "              members: [\"github:alice\"]\n", "", 1)
 	noGate := mqeSpecYAML[:strings.Index(mqeSpecYAML, "        gates:\n")]
@@ -294,6 +297,7 @@ func TestMergeQueueEligibility_ApprovalGateShapes(t *testing.T) {
 // TestMergeQueueEligibility_UnreadableIsUndeterminable pins every leg's
 // unwired or failing read as undeterminable (never eligible).
 func TestMergeQueueEligibility_UnreadableIsUndeterminable(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	gatedReviewers := strings.Replace(mcvUndelegatedSpecYAML,
 		"        produces:\n          - artifact: pull_request\n",
@@ -439,6 +443,7 @@ func requireBasis(t *testing.T, got mergeQueueEligibilityResult, want string) {
 // LATEST implement-review round: an earlier fully terminal round never
 // satisfies a newer started round with zero terminals.
 func TestMergeQueueEligibility_ReviewLegBoundToLatestRound(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newMCQFixture(t)
 	r := f.seed("round", "h0", []byte(mqeGatedReviewersSpec))
@@ -472,6 +477,7 @@ func (a mqeErrStartedAudit) ListForRunByCategory(ctx context.Context, id uuid.UU
 // TestMergeQueueEligibility_ReviewRoundUnreadableIsUndeterminable pins an
 // unreadable round as undeterminable, never a pass or a pending.
 func TestMergeQueueEligibility_ReviewRoundUnreadableIsUndeterminable(t *testing.T) {
+	t.Parallel()
 	f := newMCQFixture(t)
 	r := f.seed("unr", "h0", []byte(mqeGatedReviewersSpec))
 	f.gh.set(func() { f.gh.reviews[r.pr] = mqeApprovedBy("alice") })
@@ -493,6 +499,7 @@ func TestMergeQueueEligibility_ReviewRoundUnreadableIsUndeterminable(t *testing.
 // merge variant nor an intent-bearing admission reads the REST listing (the
 // latter's veto is the fold's: TestMergeQueueEligibility_IntentAdmissionChecksOnlyTheVeto).
 func TestMergeQueueEligibility_ChangesRequestedFailsLegA(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	const requested = `[{"id":1,"user":{"login":"alice"},"state":"APPROVED"},{"id":2,"user":{"login":"bob"},"state":"COMMENTED"},` +
 		`{"id":3,"user":{"login":"bob"},"state":"CHANGES_REQUESTED"},{"id":4,"user":{"login":"bob"},"state":"COMMENTED"}]`
@@ -558,6 +565,7 @@ func (f *mcqFixture) mqeForgeReviews(r *mcqRun, writers []string, nodes ...mcqRe
 // BESIDE a determined non-approval reason, so the admission caller can drop
 // on row 1 rather than yield.
 func TestMergeQueueEligibility_IntentAdmissionChecksOnlyTheVeto(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	veto := func(f *mcqFixture, r *mcqRun) {
 		f.mqeForgeReviews(r, []string{"alice", "bob"}, mqmReview(1, "alice", "APPROVED", "h0"), mqmReview(2, "bob", "CHANGES_REQUESTED", "h0"))
@@ -629,6 +637,7 @@ func TestMergeQueueEligibility_IntentAdmissionChecksOnlyTheVeto(t *testing.T) {
 // approval requirement and read no snapshot, while an intent-bearing
 // admission of the SAME run admits with no approval at all, basis "".
 func TestMergeQueueEligibility_AnchorlessVariantsKeepApprovalRequirement(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newMCQFixture(t)
 	r := f.seed("al", "h0", []byte(mqeSpecYAML))
@@ -662,6 +671,7 @@ func TestMergeQueueEligibility_AnchorlessVariantsKeepApprovalRequirement(t *test
 // approval), and reads none of the walk's audit rows — each unreadable in
 // turn still admits.
 func TestMergeQueueEligibility_IntentAdmissionReadsNoTransferWalk(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for name, advance := range map[string]func(f *mcqFixture, r *mcqRun){
 		"conflict-resolution head": func(f *mcqFixture, r *mcqRun) {
@@ -705,6 +715,7 @@ func TestMergeQueueEligibility_IntentAdmissionReadsNoTransferWalk(t *testing.T) 
 // intent-bearing admission (#4632) makes no REST listing and exactly one
 // snapshot read, for its veto.
 func TestMergeQueueEligibility_MergeVariantMakesNoForgeReviewRead(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newMCQFixture(t)
 	r := f.seed("mv", "h0", []byte(mqeNoVerifySpecYAML))
@@ -752,6 +763,7 @@ func (a mqeErrCategoryAudit) ListForRunByCategory(ctx context.Context, id uuid.U
 // naming the base; an anchor naming no row or another base finds nothing; an
 // unreadable or unwired audit repository is an error.
 func TestMergeQueueEligibility_IntentRowSelectedByRecordedSequence(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newMCQFixture(t)
 	r := f.seed("seq", "h0", []byte(mqeNoVerifySpecYAML))
@@ -789,6 +801,7 @@ func TestMergeQueueEligibility_IntentRowSelectedByRecordedSequence(t *testing.T)
 // red, for the queue variants — admission passes and merge holds — while the
 // entry variant and a snapshot-named red stay checks_red.
 func TestMergeQueueEligibility_NilSnapshotOptionalRedHoldsAtAdmission(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	red := strings.Replace(mcqGreenChecks, `"success"`, `"failure"`, 1)
 	f := newMCQFixture(t)
@@ -815,6 +828,7 @@ func TestMergeQueueEligibility_NilSnapshotOptionalRedHoldsAtAdmission(t *testing
 // determined checks_not_green on this variant (docs/adr/112 A3.1(b)), never
 // undeterminable.
 func TestMergeQueueEligibility_MergeVariantRequiresGreen(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newMCQFixture(t)
 	r := f.seed("mg", "h0", []byte(mcvUndelegatedSpecYAML))
@@ -878,6 +892,7 @@ func mqeChecks(name string, attempts ...string) string {
 // refuses a cancelled latest attempt as checks_red, and keeps a read failure
 // undeterminable.
 func TestMergeQueueChecksLeg_A31(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	const snapCI = `UPDATE runs SET required_checks_snapshot = '{"contexts":["ci"]}' WHERE id = $1`
 	listing500 := func(f *mcqFixture) { f.gh.set(func() { f.gh.checksStatus["h0"] = http.StatusInternalServerError }) }
@@ -987,6 +1002,7 @@ func TestMergeQueueChecksLeg_A31(t *testing.T) {
 // TestMergeGateLegsOf pins the ONE mapping of reason codes onto A3.1's
 // merge-gate legs (docs/adr/112 A3.1), over every reason code.
 func TestMergeGateLegsOf(t *testing.T) {
+	t.Parallel()
 	cases := map[string]mergeGateLegs{
 		mergeQueueReasonChecksRed:                {Red: true},
 		mergeQueueReasonChecksNotGreen:           {Pending: true},
@@ -1077,6 +1093,7 @@ func mqeParentConcerns(t *testing.T, f *mcqFixture, r *mcqRun) []*concern.Concer
 // entry and the admission variant, exactly once, and fail closed when the
 // import itself fails.
 func TestMergeQueueEligibility_ReconcilesChildSliceConcerns(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	rolledUp := func(f *mcqFixture, r *mcqRun) []*audit.Entry {
 		t.Helper()

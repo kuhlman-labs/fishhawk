@@ -14,6 +14,7 @@ gh issue view <N> --json number,title,body,url
 ```
 
 - **Number:** the ADR number comes from the title (`[ADR-NNN] …`).
+- From ADR-119 onward, keep the record title within 100 characters. Follow the [ADR title rule](../../../docs/adr/README.md) when shortening a tracker title.
 - **File name:** `docs/adr/NNN-<kebab-slug>.md`, with a zero-padded 3-digit prefix.
 
 ## 2. Write the record
@@ -21,7 +22,7 @@ gh issue view <N> --json number,title,body,url
 ```
 ---
 id: ADR-NNN
-title: "<issue title without the [ADR-NNN] prefix>"
+title: "<record title without the [ADR-NNN] prefix>"
 status: <accepted|proposed|rejected|superseded|unknown>
 date: YYYY-MM-DD
 issue: https://github.com/kuhlman-labs/fishhawk/issues/<N>
