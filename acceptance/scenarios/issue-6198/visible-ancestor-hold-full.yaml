@@ -2,12 +2,14 @@ id: scenario:issue-6198/visible-ancestor-hold-full
 statement: 'GET /v0/runs/{run_id} for a run whose dispatch hold is inherited from an ancestor the caller can see (same account, or untenanted for a non-seat caller) returns the full dispatch_hold: held_run_id equal to the ancestor, inherited true, reason, held_by, held_at and audit_sequence, and no held key.'
 verify_hint: 'HTTP: GET /v0/runs/{child_run_id} after POST /v0/runs/{parent_run_id}/dispatch-hold {"action":"set","reason":"acceptance check"} on its decomposed_from / parent_run_id ancestor, if the preview can produce a child run; TestDispatchHoldRedaction_GetRunVisibleAncestor decides it otherwise.'
 steps: 'The preview cannot produce a child run with an ancestor hold: there is no fixture with parent lineage and no operator credential to set a hold. So per the verify_hint, Posture B in the sanctioned checkout at bc0f7e71c (= the target git_sha): cd backend && go test ./internal/server -count=1 -v -run ''TestRunDispatchHoldRedaction''. The hint''s name TestDispatchHoldRedaction_GetRunVisibleAncestor resolves to TestRunDispatchHoldRedaction_GetRunVisibleAncestor.'
+steps_carried_from: head bc0f7e71c6bab4dc8e82a43e3b48532639c18baf recorded_at 2026-12-11T14:12:17Z
 assertions:
-    expected: A visible ancestor's inherited hold renders in full (held_run_id = ancestor, inherited true, reason, held_by, held_at, audit_sequence, no held key).
-    observed_at_record: 'These PASS: TestRunDispatchHoldRedaction_GetRunVisibleAncestor, _GetRunSeatVisibleAncestor, _MarkerVisibleAncestorUnchanged and _RunBoundCallerVisibleAncestorBlanked, plus TestWatchStatusDispatchHoldRedaction_VisibleAncestor (log sha256:7a70a1e0… and sha256:b4ae5f0f…).'
+    expected: 'Full dispatch_hold: held_run_id = ancestor, inherited true, reason, held_by, held_at, audit_sequence, no held key.'
+    observed_at_record: TestRunDispatchHoldRedaction_GetRunVisibleAncestor, _GetRunSeatVisibleAncestor, _MarkerVisibleAncestorUnchanged and TestWatchStatusDispatchHoldRedaction_VisibleAncestor PASS.
+    repro_handle: go test ./internal/server -count=1 -run TestRunDispatchHoldRedaction_GetRunVisibleAncestor
 origin:
     issue: 6198
     pr: 6208
     run_id: 911cf6ec-e7b5-460d-8536-4216b5d2a993
-    head_sha: bc0f7e71c6bab4dc8e82a43e3b48532639c18baf
-    recorded_at: 2026-12-11T14:12:17Z
+    head_sha: 8eecfc766a268a31a6378d8427ff1d6bb8c907e2
+    recorded_at: 2026-12-11T15:39:46Z
