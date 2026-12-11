@@ -550,3 +550,48 @@ func TestWatchStatus_NilCampaignRepoIs503OverHTTP(t *testing.T) {
 		t.Fatalf("nil campaign repository = %d %s, want 503 watch_status_unconfigured", w.Code, w.Body.String())
 	}
 }
+
+// TestWatchStatus_OverlapChildAmendmentReadOnce (#6192, condition 7): a
+// scanned fan-out parent reads each child's amendments and a child that is
+// also scanned reads its own; the composition's ScopeAmendmentRepo.ListByRun
+// memo issues ONE store read per run id.
+func TestWatchStatus_OverlapChildAmendmentReadOnce(t *testing.T) {
+	f := newWatchStatusFixture(t)
+	fp := watchClearanceStatusOverlapTFanOut(f, "", run.StateRunning, 10, []string{"pkg/fp/top.yaml"},
+		[]string{"pkg/fp/a.yaml"}, []string{"pkg/fp/b.yaml"})
+	c0 := watchClearanceStatusOverlapTSliceChild(f, fp, "", run.StateRunning, 9, 0)
+	c1 := watchClearanceStatusOverlapTSliceChild(f, fp, "", run.StateRunning, 8, 1)
+	for _, r := range []*run.Run{fp, c0, c1} {
+		f.wstLinkRun(f.campaign("", campaign.StateRunning), r)
+	}
+	sar := &wstRecordingAmendments{Repository: f.sar}
+	f.cfg.ScopeAmendmentRepo = sar
+	var from, to int
+	prev := watchClearanceStatusObserve
+	watchClearanceStatusObserve = func(active bool) {
+		sar.mu.Lock()
+		defer sar.mu.Unlock()
+		if active {
+			from = len(sar.ids)
+		} else {
+			to = len(sar.ids)
+		}
+	}
+	t.Cleanup(func() { watchClearanceStatusObserve = prev })
+
+	sec, _ := watchClearanceStatusOverlapTRead(f)
+	if sec.ScannedRuns != 3 || len(sec.Unknown) != 0 {
+		t.Fatalf("scanned_runs %d unknown %+v, want 3 resolved runs (fixture validity)", sec.ScannedRuns, sec.Unknown)
+	}
+	count := map[uuid.UUID]int{}
+	sar.mu.Lock()
+	for _, id := range sar.ids[from:to] {
+		count[id]++
+	}
+	sar.mu.Unlock()
+	for _, r := range []*run.Run{fp, c0, c1} {
+		if count[r.ID] != 1 {
+			t.Errorf("ScopeAmendmentRepo.ListByRun(%s) issued %d times, want 1 (memoized per composition)", r.ID, count[r.ID])
+		}
+	}
+}

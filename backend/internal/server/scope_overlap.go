@@ -414,10 +414,10 @@ func approvedAmendmentPaths(items []*scopeamendment.Amendment) []string {
 
 // clearanceResolveScope is the watch clearance's STRICT effective scope
 // (E5717.1, #6036 R1, S2, V11; #6192): a read-only COPY of the implement
-// stage's scope composition over the run's whole lifetime. The resolver may
-// report a lifetime superset of served scope; it is never narrower. Where it
-// cannot mirror implement exactly it returns unknown evidence, never a
-// narrower set (coordinator D75). It reuses the pure helpers
+// stage's scope composition over the run's whole lifetime. Contract (D77):
+// the resolver may report a lifetime superset of served scope; it is never narrower.
+// Where it cannot mirror implement exactly it returns unknown evidence, never
+// a narrower set (coordinator D75). It reuses the pure helpers
 // (matchDecomposedSubPlan, scopeFilesFromScope, pathIsLost,
 // coupledTestSiblings) and never logs (the watch read polls).
 //

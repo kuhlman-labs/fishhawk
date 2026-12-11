@@ -1880,23 +1880,38 @@ func TestClearanceResolveScope_OperationInsensitiveSiblings(t *testing.T) {
 		set, ev := f.resolve(t, r)
 		assertClearanceScope(t, set, ev, "", "pkg/top/top.yaml", "pkg/x/x.go")
 	})
+	t.Run("cross-stage delete then modify amendment", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		r := f.seedPlannedRun(t, run.StateRunning, overlapPlan("pkg/y/keep.yaml"))
+		f.seedClearanceAmendmentOp(t, r.ID, "pkg/y/y.go", "delete")
+		f.seedClearanceAmendmentOp(t, r.ID, "pkg/y/y.go", "modify")
+		set, ev := f.resolve(t, r)
+		assertClearanceScope(t, set, ev, "", "pkg/y/keep.yaml", "pkg/y/y.go", "pkg/y/y_test.go")
+	})
 	t.Run("delete amendment on a gate-removed path", func(t *testing.T) {
 		f := newOverlapFixture(t)
 		r := f.seedPlannedRun(t, run.StateRunning, overlapPlan("pkg/r/keep.yaml", "pkg/r/r.go"))
 		f.seedClearanceApprovalBody(t, r.ID, map[string]any{"remove_scope_files": []string{"pkg/r/r.go"}})
-		a, err := f.sa.Create(context.Background(), scopeamendment.CreateParams{RunID: r.ID, StageID: uuid.New(),
-			Paths: []scopeamendment.PathEntry{{Path: "pkg/r/r.go", Operation: "modify"}}, Reason: "r"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		f.sa.mu.Lock()
-		// The fake's Create validates the operation; seed the delete directly.
-		f.sa.rows[a.ID].Paths = []scopeamendment.PathEntry{{Path: "pkg/r/r.go", Operation: "delete"}}
-		f.sa.rows[a.ID].Status = scopeamendment.StatusApproved
-		f.sa.mu.Unlock()
+		f.seedClearanceAmendmentOp(t, r.ID, "pkg/r/r.go", "delete")
 		set, ev := f.resolve(t, r)
 		assertClearanceScope(t, set, ev, "", "pkg/r/keep.yaml", "pkg/r/r.go", "pkg/r/r_test.go")
 	})
+}
+
+// seedClearanceAmendmentOp seeds an APPROVED amendment on its own stage
+// declaring path with op (the fake's Create validates the operation, so the
+// entry is set directly).
+func (f *overlapFixture) seedClearanceAmendmentOp(t *testing.T, runID uuid.UUID, path, op string) {
+	t.Helper()
+	a, err := f.sa.Create(context.Background(), scopeamendment.CreateParams{RunID: runID, StageID: uuid.New(),
+		Paths: []scopeamendment.PathEntry{{Path: path, Operation: "modify"}}, Reason: "r"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.sa.mu.Lock()
+	f.sa.rows[a.ID].Paths = []scopeamendment.PathEntry{{Path: path, Operation: op}}
+	f.sa.rows[a.ID].Status = scopeamendment.StatusApproved
+	f.sa.mu.Unlock()
 }
 
 // A4: a decomposed child whose slice does not resolve is scope_unresolved,
@@ -1950,24 +1965,18 @@ func TestClearanceResolveScope_SliceGrantFold(t *testing.T) {
 	assertClearanceScope(t, set, ev, "", "pkg/a/a.yaml", "pkg/b/b.yaml", "pkg/g/grant.yaml", "pkg/m/m.go", "pkg/m/m_test.go", "pkg/top/top.yaml")
 }
 
-// Condition 2 / A8: the would-empty guard is judged on implement's
-// amendment-free base set.
+// Condition 2: the would-empty guard is judged on the set implement judges it
+// on. For a non-slice run that is the top-level scope plus the flat add (every
+// non-slice pass, including merge-candidate verify, conflict resolution and
+// the split_proposal backstop, which skip decomposedParentFixupScope), not
+// the full-plan union: a parent whose top-level is a.yaml and whose sub-plan
+// is b.yaml, removing a.yaml, keeps a.yaml.
 func TestClearanceResolveScope_WouldEmptyGuard(t *testing.T) {
 	t.Run("non-slice: top-level emptied, sub-plan not", func(t *testing.T) {
 		f := newOverlapFixture(t)
 		r := f.seedPlannedRun(t, run.StateRunning, clearanceScopePlan([]string{"pkg/w/a.yaml"}, []string{"pkg/w/b.yaml"}))
 		f.seedClearanceApprovalBody(t, r.ID, map[string]any{"remove_scope_files": []string{"pkg/w/a.yaml"}})
 		set, ev := f.resolve(t, r)
-		assertClearanceScope(t, set, ev, "", "pkg/w/a.yaml", "pkg/w/b.yaml")
-	})
-	t.Run("slice: another stage's amendment does not defeat the guard", func(t *testing.T) {
-		f := newOverlapFixture(t)
-		parent := f.seedPlannedRun(t, run.StateRunning, clearanceScopePlan([]string{"pkg/q/q.yaml"},
-			[]string{"pkg/w/a.yaml"}, []string{"pkg/w/z.yaml"}))
-		f.seedClearanceApprovalBody(t, parent.ID, map[string]any{"remove_scope_files": []string{"pkg/w/a.yaml"}})
-		child := f.clearanceSliceChild(t, parent, 0)
-		f.seedAmendment(t, child.ID, scopeamendment.StatusApproved, "pkg/w/b.yaml")
-		set, ev := f.resolve(t, child)
 		assertClearanceScope(t, set, ev, "", "pkg/w/a.yaml", "pkg/w/b.yaml")
 	})
 	t.Run("control: a partial removal applies", func(t *testing.T) {
@@ -1977,6 +1986,45 @@ func TestClearanceResolveScope_WouldEmptyGuard(t *testing.T) {
 		set, ev := f.resolve(t, r)
 		assertClearanceScope(t, set, ev, "", "pkg/w/c.yaml")
 	})
+}
+
+// A8 (D75 item 3): the child's slice is only a.yaml, the parent removes it,
+// and ANOTHER implement stage's approved amendment adds b.yaml. Implement's
+// per-stage guard judges the amendment-free set, so the stage without the
+// amendment serves a.yaml; subtracting after the amendment fold would leave
+// {b.yaml}, skip the guard and lose a.yaml.
+func TestClearanceResolveScope_WouldEmptyOrdering(t *testing.T) {
+	f := newOverlapFixture(t)
+	parent := f.seedPlannedRun(t, run.StateRunning, clearanceScopePlan([]string{"pkg/q/q.yaml"},
+		[]string{"pkg/w/a.yaml"}, []string{"pkg/w/z.yaml"}))
+	f.seedClearanceApprovalBody(t, parent.ID, map[string]any{"remove_scope_files": []string{"pkg/w/a.yaml"}})
+	child := f.clearanceSliceChild(t, parent, 0)
+	f.seedAmendment(t, child.ID, scopeamendment.StatusApproved, "pkg/w/b.yaml")
+	set, ev := f.resolve(t, child)
+	assertClearanceScope(t, set, ev, "", "pkg/w/a.yaml", "pkg/w/b.yaml")
+}
+
+// A2 (isolation): the parent removes the slice's pkg/s/s.go, so s_test.go
+// exists only through the slice's own pre-removal sibling fold
+// (resolveDecomposedScopeFiles); the final fold cannot re-add it.
+func TestClearanceResolveScope_CoupledSiblingPair(t *testing.T) {
+	f := newOverlapFixture(t)
+	parent := f.seedPlannedRun(t, run.StateRunning, clearanceScopePlan([]string{"pkg/top/top.yaml"},
+		[]string{"pkg/s/s.go", "pkg/x/x.yaml"}, []string{"pkg/b/b.yaml"}))
+	f.seedClearanceApprovalBody(t, parent.ID, map[string]any{"remove_scope_files": []string{"pkg/s/s.go"}})
+	set, ev := f.resolve(t, f.clearanceSliceChild(t, parent, 0))
+	assertClearanceScope(t, set, ev, "", "pkg/s/s_test.go", "pkg/x/x.yaml")
+}
+
+// A7: m.go moved from slice 0 to slice 1 is subtracted from slice 0 BEFORE
+// its sibling fold, so slice 0 holds neither m.go nor m_test.go.
+func TestClearanceResolveScope_MoveLostBeforeSiblings(t *testing.T) {
+	f := newOverlapFixture(t)
+	parent := f.seedPlannedRun(t, run.StateRunning, clearanceScopePlan([]string{"pkg/top/top.yaml"},
+		[]string{"pkg/a/a.yaml", "pkg/m/m.go"}, []string{"pkg/b/b.yaml"}))
+	f.seedClearanceApprovalBody(t, parent.ID, map[string]any{"move_scope_files_to_slice": map[string][]string{"1": {"pkg/m/m.go"}}})
+	set, ev := f.resolve(t, f.clearanceSliceChild(t, parent, 0))
+	assertClearanceScope(t, set, ev, "", "pkg/a/a.yaml")
 }
 
 // A9: an approved amendment re-adds a gate-removed path.
