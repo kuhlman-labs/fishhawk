@@ -158,6 +158,92 @@ func TestStore_Entries_ScopedToRepoAndAccount(t *testing.T) {
 	}
 }
 
+// TestStore_Partitions_GroupsCaptainEntriesByAccount pins Store.Partitions
+// (#6207): one summary per partition holding repo's captain entries — the
+// untenanted partition included — with its entry count and last sequence,
+// ordered by last sequence descending. A non-captain category naming the repo
+// and a captain entry for another repo are never counted.
+func TestStore_Partitions_GroupsCaptainEntriesByAccount(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	st := NewStore(pool)
+	ctx := context.Background()
+	acctA, acctB := makeAccount(t, pool), makeAccount(t, pool)
+	const repo, other = "org/parts", "org/elsewhere"
+	relinquish := func(actor string) func(State) (Event, error) {
+		return func(s State) (Event, error) { return Relinquish(s, Params{Repo: repo, Actor: actor}) }
+	}
+
+	aClaim := mustApply(t, st, applyParams(&acctA, repo, "github:alice"), claimFn(repo, "github:alice"))
+	mustApply(t, st, applyParams(nil, repo, "github:dave"), claimFn(repo, "github:dave"))
+	mustApply(t, st, applyParams(&acctB, repo, "github:bob"), claimFn(repo, "github:bob"))
+	uLast := mustApply(t, st, applyParams(nil, repo, "github:dave"), relinquish("github:dave"))
+	bLast := mustApply(t, st, applyParams(&acctB, repo, "github:bob"), relinquish("github:bob"))
+	// Noise that must not count: a non-captain category in A naming repo (a
+	// LATER sequence, so counting it would move A's last sequence), a captain
+	// claim in A for another repo, and a RUN-scoped entry carrying a captain
+	// category and repo on an untenanted run (counting it would grow the
+	// untenanted partition).
+	runID := uuid.New()
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, state)
+		 VALUES ($1, 'org/parts', 'feature_change', 'sha', 'cli', 'pending')`, runID); err != nil {
+		t.Fatalf("insert run: %v", err)
+	}
+	if _, err := audit.NewPostgresRepository(pool).AppendChained(ctx, audit.ChainAppendParams{
+		RunID: runID, Timestamp: time.Now().UTC(), Category: CategoryClaimed,
+		Payload: json.RawMessage(`{"repo":"org/parts","subject":"github:eve"}`),
+	}); err != nil {
+		t.Fatalf("append run-scoped entry: %v", err)
+	}
+	if _, err := audit.NewPostgresRepository(pool).AppendGlobalChained(ctx, audit.GlobalChainAppendParams{
+		Timestamp: time.Now().UTC(), Category: "digest_marked_read",
+		Payload: json.RawMessage(`{"repo":"org/parts","subject":"github:alice"}`), AccountID: &acctA,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mustApply(t, st, applyParams(&acctA, other, "github:carol"), claimFn(other, "github:carol"))
+
+	got, err := st.Partitions(ctx, repo)
+	if err != nil {
+		t.Fatalf("Partitions: %v", err)
+	}
+	type row struct {
+		acct    string
+		entries int
+		last    int64
+	}
+	render := func(ps []PartitionSummary) []row {
+		out := make([]row, 0, len(ps))
+		for _, p := range ps {
+			a := "untenanted"
+			if p.AccountID != nil {
+				a = p.AccountID.String()
+			}
+			out = append(out, row{a, p.Entries, p.LastSequence})
+		}
+		return out
+	}
+	want := []row{
+		{acctB.String(), 2, bLast.Entry.Sequence},
+		{"untenanted", 2, uLast.Entry.Sequence},
+		{acctA.String(), 1, aClaim.Entry.Sequence},
+	}
+	if !reflect.DeepEqual(render(got), want) {
+		t.Errorf("Partitions(%s) = %+v, want %+v", repo, render(got), want)
+	}
+
+	none, err := st.Partitions(ctx, "org/never-claimed")
+	if err != nil {
+		t.Fatalf("Partitions(unclaimed): %v", err)
+	}
+	if none == nil || len(none) != 0 {
+		t.Errorf("Partitions(unclaimed) = %#v, want a non-nil empty slice", none)
+	}
+	if _, err := st.Partitions(ctx, ""); !errors.Is(err, ErrRepoRequired) {
+		t.Errorf("Partitions(\"\") err = %v, want ErrRepoRequired", err)
+	}
+}
+
 // TestStore_ConcurrentClaimsAtVacantSeat_ExactlyOneWins is C0's vehicle. The
 // barrier forces every claimant to have READ before any appends when the read
 // escapes the lock, so the mutation reddens every run, not by luck.

@@ -98,6 +98,10 @@ var sanctioned = map[string]string{
 	// forge.FromGitHubInstallationID, so the int64 never travels past the
 	// decode boundary.
 	"backend/internal/mergeoutcome/revert.go": "GitHub push webhook payload struct (PushEvent); ObservePush converts it via forge.FromGitHubInstallationID at the consumer",
+	// account.InstallationAccounts is the production backing of the
+	// webhook.InstallationAccountLookup seam (#6207), whose signature fixes
+	// the GitHub installation id as int64.
+	"backend/internal/account/installationaccount.go": "GitHub installation-id → account lookup implementing webhook.InstallationAccountLookup (installations row provider=github, installation_ref = decimal id)",
 
 	// Run persistence: installation_id is a nullable column on the run
 	// row (*int64). ADR-057's installation_ref migration owns this

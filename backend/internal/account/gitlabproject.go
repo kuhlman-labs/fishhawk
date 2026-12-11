@@ -3,6 +3,7 @@ package account
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -31,7 +32,22 @@ type GitLabInstallation struct {
 	// "" when the column is NULL / empty — the caller falls back to the
 	// deployment default (FISHHAWKD_GITLAB_BASE_URL) in that case.
 	ForgeBaseURL string
+	// AccountID is the workspace account UUID string the installation row is
+	// registered under (installations.account_id), the account the captain
+	// repository-partition resolver keys a GitLab project's captain record by
+	// (#6207 / Captain ruling D89). "" only for a row carrying the zero UUID,
+	// which the NOT NULL column never produces; a consumer reads "" as
+	// unregistered, never as an account.
+	AccountID string
 }
+
+// ErrGitLabProjectAmbiguous is ResolveGitLabProjectStrict's refusal when MORE
+// than one gitlab installation is registered for one project path (an operator
+// error the schema does not forbid). It is distinct from not-found so a caller
+// that must fail closed on ambiguity (the captain repository-partition
+// resolver, #6207 condition C3) never reads it as "unregistered" and falls
+// through to another forge's mapping.
+var ErrGitLabProjectAmbiguous = errors.New("account: more than one gitlab installation is registered for the project path")
 
 // GitLabProjectResolver resolves the registered gitlab installation for a
 // GitLab project path, so POST /v0/runs can stamp `installation_ref` on a
@@ -61,8 +77,23 @@ func NewGitLabProjectResolver(q GitLabInstallationQueries) *GitLabProjectResolve
 // fault rather than minting an unattributed run.
 //
 // projectPath is trimmed; an empty path is malformed and reports not-found
-// without a query.
+// without a query. It delegates to ResolveGitLabProjectStrict, which a caller
+// that must tell ambiguity apart from not-found uses instead.
 func (r *GitLabProjectResolver) ResolveGitLabProject(ctx context.Context, projectPath string) (GitLabInstallation, bool, error) {
+	inst, found, err := r.ResolveGitLabProjectStrict(ctx, projectPath)
+	if errors.Is(err, ErrGitLabProjectAmbiguous) {
+		return GitLabInstallation{}, false, nil
+	}
+	return inst, found, err
+}
+
+// ResolveGitLabProjectStrict is ResolveGitLabProject with ambiguity kept
+// DISTINCT from not-found (#6207 condition C3). Exactly one row resolves
+// (inst, true, nil); zero rows, an empty (trimmed) path, or a nil resolver /
+// query surface report (zero, false, nil); MORE than one row reports
+// (zero, false, err) with err wrapping ErrGitLabProjectAmbiguous and naming
+// the row count; a query error is propagated. Never an arbitrary first row.
+func (r *GitLabProjectResolver) ResolveGitLabProjectStrict(ctx context.Context, projectPath string) (GitLabInstallation, bool, error) {
 	if r == nil || r.q == nil {
 		return GitLabInstallation{}, false, nil
 	}
@@ -74,10 +105,14 @@ func (r *GitLabProjectResolver) ResolveGitLabProject(ctx context.Context, projec
 	if err != nil {
 		return GitLabInstallation{}, false, err
 	}
-	if len(rows) != 1 {
+	switch len(rows) {
+	case 0:
 		return GitLabInstallation{}, false, nil
+	case 1:
+		return gitlabInstallationFromRow(rows[0]), true, nil
+	default:
+		return GitLabInstallation{}, false, fmt.Errorf("%w: %d installations bound to %q", ErrGitLabProjectAmbiguous, len(rows), path)
 	}
-	return gitlabInstallationFromRow(rows[0]), true, nil
 }
 
 // ResolveGitLabInstallationByRef reads back the gitlab installation registered
@@ -106,9 +141,10 @@ func (r *GitLabProjectResolver) ResolveGitLabInstallationByRef(ctx context.Conte
 }
 
 // gitlabInstallationFromRow projects the persisted row onto the consumer
-// slice, collapsing a NULL or whitespace-only forge_base_url to "".
+// slice, collapsing a NULL or whitespace-only forge_base_url to "" and the
+// zero account UUID to "".
 func gitlabInstallationFromRow(row accountdb.Installation) GitLabInstallation {
-	out := GitLabInstallation{InstallationRef: row.InstallationRef}
+	out := GitLabInstallation{InstallationRef: row.InstallationRef, AccountID: accountIDString(row)}
 	if row.ProjectPath != nil {
 		out.ProjectPath = *row.ProjectPath
 	}

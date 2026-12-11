@@ -154,6 +154,60 @@ func (s *Store) Read(ctx context.Context, accountID *uuid.UUID, repo string) (*S
 	return &Snapshot{State: Derive(repo, entries), Entries: entries}, nil
 }
 
+// PartitionSummary is one account partition holding captain entries for a
+// repository: the partition (nil = untenanted), how many captain entries it
+// holds, and the highest sequence among them. Store.Partitions returns them so
+// a caller keyed to one partition can surface records in the others (#6207 /
+// Captain ruling D89 strays) without folding them.
+type PartitionSummary struct {
+	AccountID    *uuid.UUID
+	Entries      int
+	LastSequence int64
+}
+
+// partitionsSQL groups one repository's captain entries by account partition.
+// It is read-only and filters exactly as entriesSQL does, minus the partition
+// predicate.
+const partitionsSQL = `SELECT account_id, count(*), max(sequence)
+FROM audit_entries
+WHERE run_id IS NULL
+  AND category = ANY($1)
+  AND payload->>'repo' = $2
+GROUP BY account_id
+ORDER BY max(sequence) DESC`
+
+// Partitions lists every account partition holding captain entries for repo,
+// ordered by each partition's last sequence descending (most recently written
+// first). It is one read-only, lock-free query ACROSS partitions; Read and
+// Apply stay strict single-partition primitives. A repository with no captain
+// entries anywhere returns an empty slice. Like Read of a partition other
+// than the session's, it relies on the runtime role bypassing row-level
+// security; under an RLS-enforced role it would read empty (#6191 owns that).
+func (s *Store) Partitions(ctx context.Context, repo string) ([]PartitionSummary, error) {
+	if repo == "" {
+		return nil, ErrRepoRequired
+	}
+	rows, err := s.pool.Query(ctx, partitionsSQL, Categories(), repo)
+	if err != nil {
+		return nil, fmt.Errorf("captain: read partitions: %w", err)
+	}
+	defer rows.Close()
+	out := []PartitionSummary{}
+	for rows.Next() {
+		var p PartitionSummary
+		var entries int64
+		if err := rows.Scan(&p.AccountID, &entries, &p.LastSequence); err != nil {
+			return nil, fmt.Errorf("captain: read partitions: scan: %w", err)
+		}
+		p.Entries = int(entries)
+		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("captain: read partitions: %w", err)
+	}
+	return out, nil
+}
+
 // Apply runs one verb atomically: inside ONE WithTenant transaction it
 // (a) takes the repository's captain advisory lock, (b) reads the
 // repository's captain entries, (c) derives State, (d) calls decide — the
