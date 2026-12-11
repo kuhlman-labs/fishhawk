@@ -4417,6 +4417,11 @@ components:
         `unavailable` (source `cross_campaign_overlap`, reason
         `unconfigured`) and every scanned run is `scope_unresolved`. An
         unknown run is never clear and is never in a pair.
+        `scope_unresolved` also covers a decomposed child whose slice does
+        not resolve, any other run whose top-level plan scope is empty, and
+        a parent or child in another account or repository; and the
+        effective scope includes coupled `*_test.go` siblings, so a run
+        planning `foo.go` pairs with one planning `foo_test.go`.
       required: [pairs, unknown, scanned_runs, scan_truncated, pairs_truncated]
       properties:
         pairs: { type: array, items: { $ref: '#/components/schemas/WatchOverlapPair' } }
