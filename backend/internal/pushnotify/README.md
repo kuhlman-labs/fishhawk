@@ -10,13 +10,39 @@ payload contract and operator env table: `docs/notifications.md`.
 
 | Symbol | Contract |
 |---|---|
-| `Event` | One-screen decision payload. `source_sequence` is the originating audit entry's sequence: the dedup key and half of the delivery id. `issue` is omitted for a non-issue-anchored run; each `links` entry is omitted when its base URL is unset. `MarshalEvent` normalizes nil `verdicts` / `gate_latency.gates` to `[]` and is the exact byte sequence a signing sink signs. |
+| `Event` | One-screen decision payload. `source_sequence` is the originating audit entry's sequence: the dedup key and half of the delivery id. `issue` is omitted for a non-issue-anchored run; each `links` entry is omitted when its base URL is unset. `captain` (omitempty) names the captain a run-less page addresses. `AccountID` is routing-only (`json:"-"`): the account partition a run-less failure row chains in, never serialized. `MarshalEvent` normalizes nil `verdicts` / `gate_latency.gates` to `[]` and is the exact byte sequence a signing sink signs. |
 | `Sink` | `Name()` is the sink KIND (`webhook`, `slack`, `email`) and the only identifier ever surfaced (logs, `/healthz`, audit rows). `Deliver` must bound its own I/O independently of ctx and return errors only via `SanitizeTransportError`. Optional `Destination.DestinationHost()` exposes the host for error rendering. |
 | `Register` / `SinksFromEnv` | Self-registering registry (the `forge.Register` shape). Each sink file calls `Register(kind, factory)` from its own `init()`, so a new sink edits no shared file. A factory returns `(nil, nil)` when unconfigured and a NAMED error when half- or mis-configured. `SinksFromEnv` returns sinks in sorted kind order; on ANY configuration error it returns every error (joined) and NO sinks, so fishhawkd fails startup rather than running a partial set. Duplicate / empty kind or nil factory panics at init. |
 | `SanitizeTransportError` | The single credential scrubber. Output is always `*DeliveryError{Sink, Host, Reason}` rendering `push sink "<name>": <host>: <reason>`. The host comes from `AtHost`, a `*url.Error`'s URL (parsed; userinfo, path and query discarded), a `*net.DNSError` name, or a `*net.OpError` address. The reason is classified: `timeout`, `canceled`, `connection refused`, `connection reset`, `dns`, `tls`, `http status N`, `sink panicked`, else `delivery failed`. It retains NO cause (no `Unwrap`), so nested text — which for `net/http` embeds the full URL, i.e. a Slack credential — cannot escape via `Error()`, `%+v` or unwrapping. An existing `*DeliveryError` passes through unchanged. |
 | `Dispatcher` | Asynchronous delivery; see below. |
 | `WebhookSink` | Generic outbound webhook (`webhook.go`). |
 | `SlackSink` | Slack as a payload MODE of the same transport (`slack.go`). |
+
+## Run-less events
+
+A RUN-LESS Event (#5769) pages the sitting captain for a root crew escalation
+anchored on a repository. The issuecomment push channel builds it in
+`PageRepository`; this package only transports and renders it.
+
+- `run_id` and `run_short_id` are empty; `issue`, `stage`, `workflow_id` and
+  `links` are omitted; `verdicts` and `gate_latency.gates` are `[]`. `captain`
+  carries the captain subject and `repo` the repository. Both new fields are
+  additive, so `schema_version` stays 1.
+- `DeliveryID` returns `global:<source_sequence>` when `RunID` is empty (the
+  audit sequence is a global BIGSERIAL) and `<run_id>:<source_sequence>`
+  otherwise. Webhook receivers keyed on `run_id` must tolerate an empty one.
+- `Subject` renders the bare `<repo>` (no `run <short>` fragment), so the
+  decision line is `Crew escalation to the captain on <repo>`: the page's
+  `decision` omits the repository and the renderer names it exactly once.
+  Slack adds a `captain <subject>` context element; email adds a `Captain:`
+  line. Neither renders a Run line or a run link: every run-less branch keys
+  on `RunID == ""`, so a stray `run_short_id` or `links.run` is ignored.
+- Sinks are operator-owned, deployment-scoped destinations. A run-less page
+  carries the captain subject and the repository to EVERY configured sink,
+  including a shared team channel or distribution list (Captain D80 A). Sinks
+  are operator-owned and deployment-scoped; per-captain routing is a follow-up
+  (#6205). The claim, failure and `crew_escalation_page` contract is in
+  `docs/notifications.md`.
 
 ## Dispatcher
 
@@ -54,7 +80,8 @@ payload contract and operator env table: `docs/notifications.md`.
 → no sink. Either one without the other → named startup error. There is no
 unsigned mode. POSTs `MarshalEvent` output with `Content-Type:
 application/json`, `User-Agent: fishhawk/<version>`, `X-Fishhawk-Event: <kind>`,
-`X-Fishhawk-Delivery: <run_id>:<source_sequence>`, and
+`X-Fishhawk-Delivery: <run_id>:<source_sequence>` (`global:<source_sequence>`
+for a run-less event), and
 `X-Fishhawk-Signature-256: sha256=<lowercase hex HMAC-SHA256(secret, body)>` —
 the construction `internal/webhook` verifies inbound.
 Not to be confused with the runner's upload header `X-Fishhawk-Signature`

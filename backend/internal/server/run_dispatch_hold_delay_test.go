@@ -11,7 +11,10 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/captain"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/issuecomment"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/pushnotify"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
@@ -865,5 +868,147 @@ func TestHoldDelay_GuardHonoursBackoffOfLateFailedOutcome(t *testing.T) {
 	}
 	if p := holdDelayRowsByPhase(f, a.ID); p["claimed/1"] != 4 || p["sent/1"] != 0 {
 		t.Fatalf("delay rows = %v, want claim 5 refused (4 claims, none sent)", p)
+	}
+}
+
+// --- ADR-151 D10 / #5769: the hold-delay escalation pages the captain ----------
+
+// holdDelayFillingSender wraps the fake sender and fills the returned Row
+// from the parsed document and params, as the real crewmessage.Mailbox does
+// — including alongside a *ProjectionError (the real Send returns the filled
+// row with it), so a page call moved ahead of the send-outcome switch would
+// see a usable row on that arm.
+type holdDelayFillingSender struct {
+	inner *holdNoticeFakeSender
+	now   func() time.Time
+}
+
+func (w *holdDelayFillingSender) Send(ctx context.Context, p crewmessage.SendParams) (*crewmessage.Row, error) {
+	row, err := w.inner.Send(ctx, p)
+	var pe *crewmessage.ProjectionError
+	switch {
+	case errors.As(err, &pe):
+		row = &crewmessage.Row{SentSequence: pe.Sequence}
+	case err != nil:
+		return nil, err
+	}
+	msg, perr := crewmessage.Parse(p.RawMessage)
+	if perr != nil {
+		return nil, perr
+	}
+	row.AccountID, row.Repository = p.AccountID, msg.Anchor.Repository
+	row.MessageType, row.SenderRole, row.RecipientRole = msg.Type, msg.SenderRole, msg.RecipientRole
+	row.ThreadRootSequence, row.State, row.SentAt = row.SentSequence, crewmessage.StateOpen, w.now()
+	return row, err
+}
+
+// holdDelayGlobalRows returns the global-chain appends of category.
+func holdDelayGlobalRows(f *holdNoticeFixture, category string) []audit.GlobalChainAppendParams {
+	f.aud.auditFake.mu.Lock()
+	defer f.aud.auditFake.mu.Unlock()
+	var out []audit.GlobalChainAppendParams
+	for _, p := range f.aud.globalAppended {
+		if p.Category == category {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// TestHoldDelay_SentEscalationPagesCaptain: a committed hold-delay escalation
+// goes through the same page hook as the HTTP send. With a sitting captain
+// for (the anchor run's account, o/r) and a real Router -> PushChannel ->
+// Dispatcher -> sink, it records ONE crew_escalation_page row (paged, citing
+// the escalation's crew sequence) and delivers ONE run-less page to the
+// captain. A failed send (no row: the success arm's nil-row guard) and a
+// ProjectionError send (a filled row beside the error) page nothing.
+func TestHoldDelay_SentEscalationPagesCaptain(t *testing.T) {
+	ctx := context.Background()
+	setup := func(t *testing.T) (*holdNoticeFixture, *run.Run, holdDelayEvaluation, *gatedPushSink, *pushnotify.Dispatcher) {
+		t.Helper()
+		f, anchor, ev := holdDelayAnchorFixture(t)
+		w := &holdDelayFillingSender{inner: f.sender, now: f.clock}
+		holdNoticeMailbox = func(*Server) holdNoticeSender { return w }
+		acct := uuid.MustParse(anchor.AccountID)
+		f.s.watchCaptainRead = func(_ context.Context, a *uuid.UUID, repo string) (*captain.Record, error) {
+			if a != nil && *a == acct && repo == "o/r" {
+				return &captain.Record{Subject: "github:captain", IdentityVerified: true}, nil
+			}
+			return nil, nil
+		}
+		sink := &gatedPushSink{name: "webhook"}
+		d := realPushRouter(t, f.s, f.aud, sink, pushnotify.Options{})
+		return f, anchor, ev, sink, d
+	}
+
+	t.Run("sent", func(t *testing.T) {
+		f, anchor, ev, sink, d := setup(t)
+		phase, _, err := f.s.escalateHoldDelayOnAnchor(ctx, anchor, "campaign:c", 1, ev, f.clock())
+		if err != nil || phase != holdNoticePhaseSent {
+			t.Fatalf("= %q, %v; want sent", phase, err)
+		}
+		if err := d.Close(ctx); err != nil {
+			t.Fatalf("drain: %v", err)
+		}
+		var crewSeq int64
+		for _, e := range f.aud.rows(anchor.ID, CategoryRunDispatchHoldDelayEscalated) {
+			var p dispatchHoldDelayPayload
+			_ = json.Unmarshal(e.Payload, &p)
+			if p.Phase == holdNoticePhaseSent {
+				crewSeq = p.CrewSequence
+			}
+		}
+		if crewSeq == 0 {
+			t.Fatal("no sent outcome row carrying the crew sequence")
+		}
+		rows := holdDelayGlobalRows(f, CategoryCrewEscalationPage)
+		if len(rows) != 1 {
+			t.Fatalf("crew_escalation_page rows = %d; want 1", len(rows))
+		}
+		var p crewEscalationPagePayload
+		if err := json.Unmarshal(rows[0].Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		if p.Outcome != "paged" || p.SourceSequence != crewSeq || p.CaptainSubject != "github:captain" || p.Repository != "o/r" {
+			t.Fatalf("row = %+v; want paged at crew sequence %d", p, crewSeq)
+		}
+		if rows[0].AccountID == nil || rows[0].AccountID.String() != anchor.AccountID {
+			t.Errorf("row account = %v; want the anchor run's account %s", rows[0].AccountID, anchor.AccountID)
+		}
+		evs := sink.delivered()
+		if len(evs) != 1 || evs[0].RunID != "" || evs[0].Repo != "o/r" || evs[0].Captain != "github:captain" {
+			t.Fatalf("deliveries = %+v; want exactly one run-less page to github:captain", evs)
+		}
+	})
+
+	for _, c := range []struct {
+		name string
+		arm  func(*holdNoticeFixture)
+	}{
+		{"failed send", func(f *holdNoticeFixture) { f.sender.fail = 1 }},
+		{"projection error send", func(f *holdNoticeFixture) { f.sender.projection = true }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f, anchor, ev, sink, d := setup(t)
+			c.arm(f)
+			if _, _, err := f.s.escalateHoldDelayOnAnchor(ctx, anchor, "campaign:c", 1, ev, f.clock()); err != nil {
+				t.Fatalf("escalate: %v", err)
+			}
+			if err := d.Close(ctx); err != nil {
+				t.Fatalf("drain: %v", err)
+			}
+			if c.name == "projection error send" && len(holdDelayEscalations(f)) != 1 {
+				t.Fatalf("the projection-error escalation was not committed (%d sends)", len(holdDelayEscalations(f)))
+			}
+			if rows := holdDelayGlobalRows(f, CategoryCrewEscalationPage); len(rows) != 0 {
+				t.Errorf("crew_escalation_page rows = %d; want 0", len(rows))
+			}
+			if rows := holdDelayGlobalRows(f, issuecomment.CategoryPushNotificationSent); len(rows) != 0 {
+				t.Errorf("push claim rows = %d; want 0", len(rows))
+			}
+			if evs := sink.delivered(); len(evs) != 0 {
+				t.Errorf("deliveries = %+v; want none", evs)
+			}
+		})
 	}
 }

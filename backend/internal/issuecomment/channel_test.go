@@ -193,3 +193,90 @@ func TestRouter_NilSafety(t *testing.T) {
 		t.Errorf("live channel must still receive the call past a nil entry; got %d", live.statusUpdate)
 	}
 }
+
+// recordingPager is a recordingChannel that also implements RepositoryPager.
+type recordingPager struct {
+	recordingChannel
+	sinks []string
+	res   RepositoryPageResult
+	err   error
+	pages []RepositoryPage
+}
+
+func (p *recordingPager) RepositoryPageSinks() []string { return p.sinks }
+
+func (p *recordingPager) PageRepository(_ context.Context, pg RepositoryPage) (RepositoryPageResult, error) {
+	p.pages = append(p.pages, pg)
+	return p.res, p.err
+}
+
+var _ RepositoryPager = (*recordingPager)(nil)
+
+func TestRouter_RepositoryPager_FansOutOnlyToPagers(t *testing.T) {
+	pager := &recordingPager{sinks: []string{"webhook"}, res: RepositoryPageResult{Sinks: []string{"webhook"}, ClaimSequences: []int64{77}}}
+	plain := &recordingChannel{}
+	r := NewRouter(plain, nil, pager)
+
+	if got := r.RepositoryPageSinks(); len(got) != 1 || got[0] != "webhook" {
+		t.Fatalf("RepositoryPageSinks = %v; want [webhook]", got)
+	}
+	page := RepositoryPage{Repository: "o/r", SourceSequence: 9, CaptainSubject: "github:captain"}
+	res, err := r.PageRepository(context.Background(), page)
+	if err != nil {
+		t.Fatalf("PageRepository: %v", err)
+	}
+	if len(pager.pages) != 1 || pager.pages[0].Repository != "o/r" || pager.pages[0].SourceSequence != 9 {
+		t.Fatalf("pager calls = %+v; want exactly one with the page", pager.pages)
+	}
+	if len(res.Sinks) != 1 || res.Sinks[0] != "webhook" || len(res.ClaimSequences) != 1 || res.ClaimSequences[0] != 77 {
+		t.Fatalf("result = %+v; want sinks [webhook] claims [77]", res)
+	}
+	if plain.statusUpdate+plain.pageClass != 0 {
+		t.Fatalf("a non-pager channel was invoked: %+v", plain)
+	}
+
+	// Union is sorted and de-duplicated across pagers.
+	other := &recordingPager{sinks: []string{"slack", "webhook"}}
+	if got := NewRouter(pager, other).RepositoryPageSinks(); len(got) != 2 || got[0] != "slack" || got[1] != "webhook" {
+		t.Fatalf("sink union = %v; want [slack webhook]", got)
+	}
+
+	// A nil Router, and a Router with no pager, page nothing.
+	var nilRouter *Router
+	if got := nilRouter.RepositoryPageSinks(); got != nil {
+		t.Fatalf("nil Router sinks = %v", got)
+	}
+	if res, err := nilRouter.PageRepository(context.Background(), page); err != nil || len(res.Sinks)+len(res.ClaimSequences) != 0 {
+		t.Fatalf("nil Router PageRepository = %+v, %v; want zero, nil", res, err)
+	}
+	if got := NewRouter(plain).RepositoryPageSinks(); len(got) != 0 {
+		t.Fatalf("pager-less Router sinks = %v; want none", got)
+	}
+}
+
+func TestRouter_RepositoryPager_JoinsFailures(t *testing.T) {
+	ok := &recordingPager{sinks: []string{"webhook"}, res: RepositoryPageResult{Sinks: []string{"webhook"}, ClaimSequences: []int64{5}}}
+	// The failing pager reports a sink beside its error, so only the
+	// sinks-on-success rule keeps "email" out of the result.
+	bad := &recordingPager{sinks: []string{"email"}, res: RepositoryPageResult{Sinks: []string{"email"}}, err: ErrRepositoryPageClaimFailed}
+	res, err := NewRouter(ok, bad).PageRepository(context.Background(), RepositoryPage{Repository: "o/r"})
+	if !errors.Is(err, ErrRepositoryPageClaimFailed) {
+		t.Fatalf("err = %v; want it to wrap ErrRepositoryPageClaimFailed", err)
+	}
+	if len(res.Sinks) != 1 || res.Sinks[0] != "webhook" {
+		t.Fatalf("result sinks = %v; want only the succeeding pager's [webhook]", res.Sinks)
+	}
+}
+
+// Supplementary to the real-PushChannel deciding test in push_test.go: a
+// queue-full pager's committed claim sequence survives the Router fan-out.
+func TestRouter_RepositoryPager_PropagatesQueueFullClaim(t *testing.T) {
+	full := &recordingPager{sinks: []string{"webhook"}, res: RepositoryPageResult{ClaimSequences: []int64{9}}, err: ErrRepositoryPageQueueFull}
+	res, err := NewRouter(full).PageRepository(context.Background(), RepositoryPage{Repository: "o/r"})
+	if !errors.Is(err, ErrRepositoryPageQueueFull) {
+		t.Fatalf("err = %v; want ErrRepositoryPageQueueFull", err)
+	}
+	if len(res.Sinks) != 0 || len(res.ClaimSequences) != 1 || res.ClaimSequences[0] != 9 {
+		t.Fatalf("result = %+v; want no sinks and claims [9]", res)
+	}
+}

@@ -169,3 +169,38 @@ func TestSlackSink_TransportErrorLeaksNoURL(t *testing.T) {
 		}
 	}
 }
+
+// slackGoldenRunLess is the rendering of a run-less repository escalation
+// page (#5769): the repository named exactly once, a captain line, no run
+// fragment and no run link.
+const slackGoldenRunLess = `{
+  "text": "Crew escalation to the captain on o/r",
+  "blocks": [
+    {"type": "section", "text": {"type": "mrkdwn", "text": "*Crew escalation to the captain*\no/r"}},
+    {"type": "context", "elements": [{"type": "mrkdwn", "text": "captain github:captain · event crew_escalation_sent"}]}
+  ]
+}`
+
+func TestSlackRender_RunLessEvent(t *testing.T) {
+	e := runLessFixtureEvent()
+	got := string(RenderSlackMessage(e))
+	if want := compact(t, slackGoldenRunLess); got != want {
+		t.Fatalf("run-less Slack rendering drifted.\n got: %s\nwant: %s", got, want)
+	}
+	if strings.Contains(got, "run ") {
+		t.Fatalf("run-less Slack message carries a run fragment: %s", got)
+	}
+	var msg slackMessage
+	if err := json.Unmarshal([]byte(got), &msg); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(msg.Text, "o/r"); n != 1 {
+		t.Fatalf("decision line %q names the repository %d times; want exactly once", msg.Text, n)
+	}
+	// A stray links.run on a run-less event never renders as "Open run":
+	// there is no run to open.
+	e.Links.Run = "https://fishhawk.example.com/runs/stray"
+	if out := string(RenderSlackMessage(e)); strings.Contains(out, "Open run") || strings.Contains(out, "runs/stray") {
+		t.Fatalf("run-less Slack message rendered a run link: %s", out)
+	}
+}

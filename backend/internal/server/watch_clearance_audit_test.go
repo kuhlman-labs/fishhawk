@@ -283,3 +283,213 @@ func TestWatchClearanceGlobalFeed_RunBoundWithholdsRunlessCrew(t *testing.T) {
 		})
 	}
 }
+
+// The run-less escalation page rows (#5769) are seeded by their PERSISTED
+// category strings, never through reads.go's set or the emitters' constants:
+// the withhold must hold on what is on the chain, including rows written
+// before a revert of the page feature (approval condition 1), and seeding
+// from the withheld set would make removing a category from it vacuous.
+const (
+	runlessPageTestEscalationPage = "crew_escalation_page"
+	runlessPageTestPushSent       = "push_notification_sent"
+	runlessPageTestPushFailed     = "push_notification_failed"
+	runlessPageTestMarker         = "runless-page-marker"
+	runlessPageTestOwnRunMarker   = "own-run-push-marker"
+	runlessPageTestUnrelated      = "runless-unrelated-marker"
+)
+
+var runlessPageTestCategories = []string{runlessPageTestEscalationPage, runlessPageTestPushSent, runlessPageTestPushFailed}
+
+// runlessPageAuditFake serves GET /v0/audit from seeded rows (category and
+// run_id filters honoured, as audit.ListAll does) and keeps foAuditFake's
+// appends, so the watch fence's watch_action_refused rows still land.
+type runlessPageAuditFake struct {
+	*foAuditFake
+	entries []*audit.Entry
+}
+
+func (a runlessPageAuditFake) ListAll(_ context.Context, p audit.ListAllParams) ([]*audit.Entry, error) {
+	var out []*audit.Entry
+	for _, e := range a.entries {
+		if p.Category != nil && e.Category != *p.Category {
+			continue
+		}
+		if p.RunID != nil && (e.RunID == nil || *e.RunID != *p.RunID) {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out, nil
+}
+
+// runlessPageTestRows returns one run-less row per page category (payload
+// naming the captain and the repository, as the page rows do), the bearer
+// run's run-ANCHORED push_notification_sent row, and one unrelated run-less
+// row that no withhold touches.
+func runlessPageTestRows(bearerRun uuid.UUID) []*audit.Entry {
+	now := time.Now().UTC()
+	var rows []*audit.Entry
+	for i, c := range runlessPageTestCategories {
+		rows = append(rows, &audit.Entry{ID: uuid.New(), Sequence: int64(100 + i), Timestamp: now, Category: c,
+			Payload: json.RawMessage(`{"source_sequence":41,"repository":"acme/widgets","captain_subject":"github:captain","note":"` + runlessPageTestMarker + `"}`)})
+	}
+	rows = append(rows,
+		&audit.Entry{ID: uuid.New(), RunID: &bearerRun, Sequence: 110, Timestamp: now, Category: runlessPageTestPushSent,
+			Payload: json.RawMessage(`{"source_sequence":7,"note":"` + runlessPageTestOwnRunMarker + `"}`)},
+		&audit.Entry{ID: uuid.New(), Sequence: 111, Timestamp: now, Category: "token_issued",
+			Payload: json.RawMessage(`{"note":"` + runlessPageTestUnrelated + `"}`)})
+	return rows
+}
+
+// runlessPageTestFixture is a watchFixture (real token store, real
+// s.Handler(): bearer auth and the watch fence run) whose audit feed serves
+// runlessPageTestRows for a run seeded in the fixture.
+func runlessPageTestFixture(t *testing.T) (*watchFixture, uuid.UUID) {
+	t.Helper()
+	f := newWatchFixture(t)
+	bearerRun := f.seedRun(watchTestRepo, "")
+	f.s.cfg.AuditRepo = runlessPageAuditFake{foAuditFake: f.aud, entries: runlessPageTestRows(bearerRun)}
+	return f, bearerRun
+}
+
+// runlessPageTestGet reads GET /v0/audit (category-named when category is
+// set) through the public route and requires 200.
+func runlessPageTestGet(t *testing.T, f *watchFixture, bearer, category string) string {
+	t.Helper()
+	path := "/v0/audit"
+	if category != "" {
+		path += "?category=" + category
+	}
+	w := f.do(http.MethodGet, path, bearer, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d %s; want 200", path, w.Code, w.Body.String())
+	}
+	return w.Body.String()
+}
+
+// TestRunBoundWithholdsRunlessEscalationPageAndPushRows (#5769, approval
+// conditions 2-3 of the plan's slice 2): through the PUBLIC route, a
+// run-bound (mcp:run:) bearer's global feed and every category-named read
+// omit the run-less crew_escalation_page, push_notification_sent and
+// push_notification_failed rows and keep its own run-ANCHORED push row; an
+// operator bearer reads all three run-less rows; a watch bearer on GET
+// /v0/audit is refused 403 watch_route_forbidden by fenceWatchSeat (the
+// route is not on the watch allow-list) with one watch_action_refused row.
+// The direct handler call as the watch seat identity is supplementary.
+//
+// Counterfactuals: remove the three categories from
+// runlessWithheldFromRunBound (the run-less markers return: RED); drop the
+// RunID == nil condition (the run-anchored push row is withheld: RED).
+func TestRunBoundWithholdsRunlessEscalationPageAndPushRows(t *testing.T) {
+	f, bearerRun := runlessPageTestFixture(t)
+	runBound, _ := f.mintWatch("mcp:run:"+bearerRun.String(), "", "read:audit", "read:runs")
+	operator, _ := f.mintWatch("github:ops", "", "read:audit", "read:runs")
+
+	t.Run("run-bound feed", func(t *testing.T) {
+		body := runlessPageTestGet(t, f, runBound, "")
+		if strings.Contains(body, runlessPageTestMarker) {
+			t.Fatalf("run-bound GET /v0/audit = %s; want every run-less page row withheld", body)
+		}
+		if !strings.Contains(body, runlessPageTestOwnRunMarker) {
+			t.Fatalf("run-bound GET /v0/audit = %s; want its own run-anchored push row kept", body)
+		}
+		if !strings.Contains(body, runlessPageTestUnrelated) {
+			t.Fatalf("run-bound GET /v0/audit = %s; want the unrelated run-less row kept", body)
+		}
+	})
+	for _, c := range runlessPageTestCategories {
+		t.Run("run-bound category-named "+c, func(t *testing.T) {
+			body := runlessPageTestGet(t, f, runBound, c)
+			if strings.Contains(body, runlessPageTestMarker) {
+				t.Fatalf("run-bound GET /v0/audit?category=%s = %s; want the run-less row withheld", c, body)
+			}
+			if c == runlessPageTestPushSent && !strings.Contains(body, runlessPageTestOwnRunMarker) {
+				t.Fatalf("run-bound GET /v0/audit?category=%s = %s; want its own run-anchored push row kept", c, body)
+			}
+		})
+	}
+	t.Run("operator feed", func(t *testing.T) {
+		items := watchClearanceAuditItems(t, runlessPageTestGet(t, f, operator, ""))
+		got := map[string]bool{}
+		for _, it := range items {
+			if it.RunID == nil && strings.Contains(string(it.Payload), runlessPageTestMarker) {
+				got[it.Category] = true
+			}
+		}
+		for _, c := range runlessPageTestCategories {
+			if !got[c] {
+				t.Errorf("operator GET /v0/audit lacks the run-less %s row: %v", c, got)
+			}
+		}
+	})
+	t.Run("watch bearer refused", func(t *testing.T) {
+		watchBearer, _ := f.attach("")
+		before := len(f.refusals())
+		requireWatchRefusal(t, f, before, f.do(http.MethodGet, "/v0/audit", watchBearer, ""), http.StatusForbidden, "watch_route_forbidden")
+	})
+	t.Run("watch seat identity, direct handler (supplementary)", func(t *testing.T) {
+		body := watchClearanceAuditRead(t, f.s, watchClearanceSeat, "/v0/audit", uuid.Nil, "")
+		if n := strings.Count(body, runlessPageTestMarker); n != len(runlessPageTestCategories) {
+			t.Fatalf("watch seat identity read %d run-less page rows; want %d", n, len(runlessPageTestCategories))
+		}
+	})
+}
+
+// TestRunlessEscalationPageRows_WithheldWithoutReadAudit (#5769, approval
+// condition 4): an anonymous caller (no bearer) and a bearer lacking
+// read:audit reach GET /v0/audit (the dev-forge anonymous read) and get none
+// of the three run-less page rows, category-named reads included, through
+// the public route; each keeps the run-anchored push row and the unrelated
+// run-less row (the clause is anchor-conditioned, not wholesale).
+//
+// Counterfactual: delete the runlessEscalationPageCategories clause from
+// withholdRestrictedAuditWithoutScope (the run-less markers return: RED).
+func TestRunlessEscalationPageRows_WithheldWithoutReadAudit(t *testing.T) {
+	f, _ := runlessPageTestFixture(t)
+	scopeless, _ := f.mintWatch("github:dev", "", "read:runs")
+	for name, bearer := range map[string]string{"anonymous": "", "bearer without read:audit": scopeless} {
+		for _, category := range append([]string{""}, runlessPageTestCategories...) {
+			t.Run(name+" category="+category, func(t *testing.T) {
+				body := runlessPageTestGet(t, f, bearer, category)
+				if strings.Contains(body, runlessPageTestMarker) {
+					t.Fatalf("%s GET /v0/audit category=%q = %s; want every run-less page row withheld", name, category, body)
+				}
+				if (category == "" || category == runlessPageTestPushSent) && !strings.Contains(body, runlessPageTestOwnRunMarker) {
+					t.Fatalf("%s GET /v0/audit category=%q = %s; want the run-anchored push row kept", name, category, body)
+				}
+				if category == "" && !strings.Contains(body, runlessPageTestUnrelated) {
+					t.Fatalf("%s GET /v0/audit = %s; want the unrelated run-less row kept", name, body)
+				}
+			})
+		}
+	}
+}
+
+// TestRunlessEscalationPageRows_WithheldAfterSimulatedRevert (#5769,
+// approval condition 1): the withhold outlives a revert of the page feature.
+// The simulated revert is a server with NO page writer wired (no issue
+// notifier, no captain reader, no crew mailbox: nothing pages and nothing
+// writes a page row) whose chain still holds run-less page rows written
+// before the revert, under their persisted category strings. A run-bound
+// bearer reads none of them through the public route, the global feed and
+// every category-named read; an operator still reads them.
+//
+// Counterfactual: remove the three categories from
+// runlessWithheldFromRunBound (the pre-revert rows return: RED).
+func TestRunlessEscalationPageRows_WithheldAfterSimulatedRevert(t *testing.T) {
+	f, bearerRun := runlessPageTestFixture(t)
+	// The revert: the page feature's writers are gone; only the rows remain.
+	f.s.issueNotifier = nil
+	f.s.watchCaptainRead = nil
+	f.s.cfg.CrewMailbox = nil
+	runBound, _ := f.mintWatch("mcp:run:"+bearerRun.String(), "", "read:audit", "read:runs")
+	operator, _ := f.mintWatch("github:ops", "", "read:audit", "read:runs")
+	for _, category := range append([]string{""}, runlessPageTestCategories...) {
+		if body := runlessPageTestGet(t, f, runBound, category); strings.Contains(body, runlessPageTestMarker) {
+			t.Errorf("after the revert, run-bound GET /v0/audit category=%q = %s; want the pre-revert run-less page rows withheld", category, body)
+		}
+	}
+	if n := strings.Count(runlessPageTestGet(t, f, operator, ""), runlessPageTestMarker); n != len(runlessPageTestCategories) {
+		t.Fatalf("after the revert, the operator read %d pre-revert run-less page rows; want %d", n, len(runlessPageTestCategories))
+	}
+}

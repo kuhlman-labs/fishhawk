@@ -670,16 +670,24 @@ func (s *Server) handleSendCrewMessage(w http.ResponseWriter, r *http.Request) {
 // the projection never produces — the ping would find nothing new and the log
 // line would be the only trace. threadRoot non-nil therefore notifies NOTHING.
 //
-// A run-less anchor (issue_ref / decision_record_id / repository) has no run
-// chain and no anchor comment, so row.RunID == nil pages nothing; that residual
-// is stated in docs/issue-comment-surfaces.md rather than left implicit. Every
-// watch escalation is repository-anchored (authorizeWatchSend), so a watch
-// escalation pages nobody until ADR-151 D10 paging lands (#5769).
+// A run-less anchor has no run chain and no anchor comment, so row.RunID ==
+// nil never reaches the run page-class hook. An issue_ref or
+// decision_record_id anchor still pages nothing. A REPOSITORY anchor (every
+// watch escalation is one, authorizeWatchSend) addressed to the captain pages
+// the sitting captain through the run-less pager and records one
+// crew_escalation_page row (pageRepositoryEscalation, ADR-151 D10 / #5769).
+// Every send site goes through this one function: the HTTP send, the threaded
+// responder reply (a reply, so it pages nothing) and a successful hold-delay
+// escalation send (escalateHoldDelayOnAnchor).
 func (s *Server) notifyRootEscalationPage(ctx context.Context, msg *crewmessage.Message, threadRoot *int64, row *crewmessage.Row) {
-	if msg == nil || row == nil || row.RunID == nil {
+	if msg == nil || row == nil {
 		return
 	}
 	if msg.Type != crewmessage.TypeEscalation || threadRoot != nil {
+		return
+	}
+	if row.RunID == nil {
+		s.pageRepositoryEscalation(ctx, row)
 		return
 	}
 	s.notifyPageClass(ctx, *row.RunID, crewmessage.CategorySent)
