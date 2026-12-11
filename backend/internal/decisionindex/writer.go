@@ -31,7 +31,10 @@ const IndexTimeout = 5 * time.Second
 // GuardedChainAppender (E80.28 / #5229) is the ONLY path a proposal-linked
 // concern_waived (a human's confirm of an agent's waive proposal) reaches the
 // chain, so dropping it would both 503 every waive-proposal verb and lose
-// those concern_waive rows from the index.
+// those concern_waive rows from the index. GuardedStampAppender and
+// ObligationReader (#6184) are the notice-obligation claim path and its
+// bounded read: dropping either would put every notice claim on the
+// non-stamped fallback and every per-obligation read on the unbounded one.
 //
 // capabilities_test.go scans package audit's source for every exported
 // *Appender interface and fails when one is not satisfied by the decorator, so
@@ -43,6 +46,8 @@ type FullRepository interface {
 	audit.FamilyWindowAppender
 	audit.GroomingWindowAppender
 	audit.GuardedChainAppender
+	audit.GuardedStampAppender
+	audit.ObligationReader
 	audit.RetryBudgetAppender
 	audit.UpkeepWindowAppender
 }
@@ -77,7 +82,7 @@ var _ FullRepository = (*IndexingRepository)(nil)
 func NewIndexingRepository(inner audit.Repository, store *Store, resolver ContextResolver, logger *slog.Logger) (*IndexingRepository, error) {
 	full, ok := inner.(FullRepository)
 	if !ok {
-		return nil, fmt.Errorf("%w: %T must implement audit.AnchoredChainAppender, audit.DedupedChainAppender, audit.FamilyWindowAppender, audit.GroomingWindowAppender, audit.GuardedChainAppender, audit.RetryBudgetAppender and audit.UpkeepWindowAppender", ErrMissingCapability, inner)
+		return nil, fmt.Errorf("%w: %T must implement audit.AnchoredChainAppender, audit.DedupedChainAppender, audit.FamilyWindowAppender, audit.GroomingWindowAppender, audit.GuardedChainAppender, audit.GuardedStampAppender, audit.ObligationReader, audit.RetryBudgetAppender and audit.UpkeepWindowAppender", ErrMissingCapability, inner)
 	}
 	if logger == nil {
 		logger = slog.Default()
@@ -146,6 +151,19 @@ func (r *IndexingRepository) AppendChainedDeduped(ctx context.Context, p audit.C
 // keeps working.
 func (r *IndexingRepository) AppendChainedGuarded(ctx context.Context, p audit.ChainAppendParams, guard audit.AppendGuard) (*audit.Entry, error) {
 	e, err := r.FullRepository.AppendChainedGuarded(ctx, p, guard)
+	if err == nil {
+		r.index(ctx, e)
+	}
+	return e, err
+}
+
+// AppendChainedGuardedStamped forwards the GuardedStampAppender capability
+// (#6184), then indexes the entry. As for AppendChainedGuarded, the
+// lock-scoped guarantee is the inner repository's, and a stamp refusal wrote
+// nothing, so it is returned UNWRAPPED and unindexed. ReadObligationRows is a
+// read and is forwarded by the embedded FullRepository unchanged.
+func (r *IndexingRepository) AppendChainedGuardedStamped(ctx context.Context, p audit.ChainAppendParams, stamp audit.AppendStamp) (*audit.Entry, error) {
+	e, err := r.FullRepository.AppendChainedGuardedStamped(ctx, p, stamp)
 	if err == nil {
 		r.index(ctx, e)
 	}
