@@ -265,7 +265,9 @@ func TestWatchActNotice_DedupeKeyEqualsMailboxDocumentOnPostgres(t *testing.T) {
 		t.Fatalf("pass 1: rep = %+v err = %v, want claimed (outcome append failed)", rep, err)
 	}
 	second := New(Config{Addr: "127.0.0.1:0", AuditRepo: wrapped, AuditSequence: audit.NewSequenceReader(f.pool), CrewMailbox: mb})
-	later := rep.Deliveries[0].Due.Add(time.Second)
+	// Due is the claim's wakeAt (stamp + backoff(1)); the re-claim is admitted
+	// at stamp + max(lease, backoff(1)).
+	later := rep.Deliveries[0].Due.Add(-noticeRetryBackoff(1) + max(holdNoticeClaimLease, noticeRetryBackoff(1)) + time.Second)
 	second.nowFunc = func() time.Time { return later }
 	rep, err = second.deliverWatchActNotices(context.Background(), act, nil, nil)
 	if err != nil || rep.Deliveries[0].Phase != holdNoticePhaseSent {

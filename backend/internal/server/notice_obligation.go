@@ -38,8 +38,10 @@ package server
 //
 // LEASE RULE. The claim's STAMP is its row timestamp, taken before the
 // run-row lock is requested. Every other claimant reads the claim's lease
-// from that stamp, so the sender's deadline derives from it too:
-// noticeSendBudget = stamp + lease - noticeSendMargin - now. A sender whose
+// from that stamp, so the sender's deadline derives from it too: the send
+// context ends at the ABSOLUTE instant noticeSendDeadline = stamp + lease -
+// noticeSendMargin (context.WithDeadline), and noticeSendBudget = that
+// deadline - now. A sender whose
 // budget is below noticeMinSendWindow (10 s: a send shorter than that is
 // more likely to time out after the mailbox committed than to deliver)
 // writes a failed lease_short row and does not send. A lock wait therefore
@@ -53,19 +55,21 @@ package server
 // attempt equals the locked claims+1.
 //
 // READ BOUND. A per-obligation read (noticeObligationRows) returns the newest
-// noticeObligationReadLimit (32) rows above the act: 16 claim/outcome pairs,
-// enough to fold the newest attempt, its outcome and the newest failed class.
-// The fold derives claims from the highest attempt seen, so a newest-K read
-// still yields the next attempt.
+// noticeObligationReadLimit (32) rows above the act (16 claim/outcome pairs:
+// the newest attempt and its outcome) PLUS the newest exhausted row and the
+// newest failed row wherever they lie (noticePinPhases), at most 34 rows. The
+// fold derives claims from the highest attempt seen, so a newest-K read still
+// yields the next attempt.
 //
 // LEGACY (D60 Q2). A pre-#6184 exhausted row reopens the obligation: it folds
-// REFUSED only when its newest failed outcome is message_invalid, else OWED.
-// Terminal recipients are notified as today (no terminal-recipient refusal).
-// The fold is independent of whether the exhausted row is inside the read
-// window: rows newer than an exhausted row exist only if it folded OWED, and
-// after it no writer appends a failed message_invalid row (this binary writes
-// refused; an older binary reads exhausted as terminal), so the newest failed
-// class in any window that hides the exhausted row is not message_invalid.
+// REFUSED only when the obligation's newest failed outcome is message_invalid,
+// else OWED. Terminal recipients are notified as today (no terminal-recipient
+// refusal). The fold reads only two history-wide facts, "an exhausted row
+// exists" and "the newest failed class", and every obligation read (the bulk
+// sweep read, the bounded pre-read and the locked read) carries both pinned
+// rows, so a full and a bounded read fold the same result whatever the 32-row
+// window holds. That includes the mixed-version history an older replica can
+// write: a failed message_invalid, then outcome-less claims, then exhausted.
 //
 // FAIR SCHEDULER. A sweep tick is discovery, then EXECUTE, then settle.
 // scheduleNotices orders fresh candidates by Order and retries by Due then
@@ -87,8 +91,8 @@ package server
 // and the bound in ticks grows as L does.
 //
 // PARK CACHE. noticeParkCache holds an in-memory {due, failures} per OWED
-// obligation a sweep could not claim (a claim-append failure, lease_short, a
-// missing recipient). parkFailure applies noticeRetryBackoff(consecutive
+// obligation a sweep could not claim (a failed or timed-out pre-read, a
+// claim-append failure, lease_short, a missing recipient). parkFailure applies noticeRetryBackoff(consecutive
 // failures). A parked key is a retry candidate once due, never fresh. Entries
 // are evicted when the obligation is terminal or its act or run settles, and
 // pruned each tick, so the cache is bounded by the owed obligations the sweep
@@ -97,6 +101,17 @@ package server
 // deferUntil records a DURABLE backoff (a failed row's retry_at) the same
 // way, without logging, so an obligation inside its backoff does not pin a
 // bulk-read floor (#6184 approval condition C1).
+//
+// CACHE DEADLINES (D74 item iii). A cached or parked deadline never runs past
+// the obligation's wakeAt: an outcome-less claim is cached only until stamp +
+// backoff(attempt), the earliest it could become due if its failed outcome
+// lands after the read, never until stamp + lease. An outcome-less claim
+// whose wakeAt has passed while its lease still runs is not cached at all: it
+// is folded again next tick (at most the lease, 2 minutes). Each entry records
+// the newest row it was derived from (see); a later fold that returns a newer
+// row drops it (refresh), so a returned row with an earlier retry_at
+// overrides a later cached or parked deadline. A run or pair the tick does
+// not read returns no rows; its cached deadline is already at most wakeAt.
 //
 // DETACHED DRAIN BOUND (approval condition C4). An outcome append runs on its
 // own context (noticeOutcomeContext), detached from the caller's cancel and
@@ -154,9 +169,13 @@ const (
 	// noticeTickWallBudget: no attempt but each class's first starts once
 	// this much of the execute phase has elapsed.
 	noticeTickWallBudget = 45 * time.Second
-	// noticeObligationReadLimit bounds a per-obligation read.
+	// noticeObligationReadLimit bounds a per-obligation read's window.
 	noticeObligationReadLimit = 32
 )
+
+// noticePinPhases are the phases whose NEWEST row every obligation read also
+// returns, outside the window: the two facts the legacy fold reads (C2).
+var noticePinPhases = []string{holdNoticePhaseExhausted, holdNoticePhaseFailed}
 
 // errNoticeClaimLost: the claim was refused under the run-row lock (the
 // obligation is sent or refused, inside its backoff or lease, or, on the
@@ -254,7 +273,15 @@ type noticeState struct {
 	// retryAt is the earliest instant a claim is admitted: the latest of each
 	// failed claim's stamp + backoff(attempt) (or its row's retry_at) and each
 	// outcome-less claim's stamp + max(lease, backoff(attempt)).
-	retryAt      time.Time
+	retryAt time.Time
+	// wakeAt is the earliest instant the obligation COULD become claimable:
+	// retryAt with each outcome-less claim counted from stamp +
+	// backoff(attempt), because its failed outcome may still land. A cache or
+	// park deadline never runs past it (#6184 D74 item iii).
+	wakeAt time.Time
+	// newest is the highest row sequence folded: a cache entry recorded at a
+	// lower one is stale once a fold returns a newer row.
+	newest       int64
 	refused      bool
 	refusedClass string
 	// legacy: a pre-#6184 exhausted row was read (D60 Q2).
@@ -273,6 +300,7 @@ func foldNotice(rows []noticeRow) noticeState {
 	outcome := map[int64]bool{}
 	var failed []noticeRow
 	for _, r := range rows {
+		st.newest = max(st.newest, r.Sequence)
 		switch r.Phase {
 		case holdNoticePhaseClaimed:
 			if r.Attempt < 1 {
@@ -307,6 +335,9 @@ func foldNotice(rows []noticeRow) noticeState {
 		if due.After(st.retryAt) {
 			st.retryAt = due
 		}
+		if due.After(st.wakeAt) {
+			st.wakeAt = due
+		}
 	}
 	for seq, c := range claims {
 		if outcome[seq] {
@@ -317,6 +348,9 @@ func foldNotice(rows []noticeRow) noticeState {
 		}
 		if due := c.At.Add(max(holdNoticeClaimLease, noticeRetryBackoff(c.Attempt))); due.After(st.retryAt) {
 			st.retryAt = due
+		}
+		if wake := c.At.Add(noticeRetryBackoff(c.Attempt)); wake.After(st.wakeAt) {
+			st.wakeAt = wake
 		}
 	}
 	if st.legacy && !st.sent && !st.refused && noticeErrorTerminal(st.lastErrorClass) {
@@ -339,11 +373,34 @@ func noticeClaimAdmits(st noticeState, now time.Time) error {
 }
 
 // noticeSendBudget is the send's remaining window from its claim's stamp:
-// stamp + lease - noticeSendMargin - now. ok is false below
-// noticeMinSendWindow (the sender writes lease_short instead of sending).
+// noticeSendDeadline(stamp) - now. ok is false below noticeMinSendWindow (the
+// sender writes lease_short instead of sending).
 func noticeSendBudget(stamp, now time.Time) (time.Duration, bool) {
-	d := stamp.Add(holdNoticeClaimLease - noticeSendMargin).Sub(now)
+	d := noticeSendDeadline(stamp).Sub(now)
 	return d, d >= noticeMinSendWindow
+}
+
+// noticeSendDeadline is the send's ABSOLUTE deadline, stamp + lease -
+// noticeSendMargin. The send context is bounded by this instant
+// (noticeDeadlineContext), never by a duration computed earlier, so a pause
+// between the budget check and the send shortens the send and can never move
+// its end past the lease (#6184 D74 item ii).
+func noticeSendDeadline(stamp time.Time) time.Time {
+	return stamp.Add(holdNoticeClaimLease - noticeSendMargin)
+}
+
+// noticeAfterSendDeadline is a test-only hook run after a won claim's send
+// deadline is fixed and before the send's context is created, on both
+// engines.
+var noticeAfterSendDeadline func(ctx context.Context, key string)
+
+// noticeDeadlineContext bounds ctx by deadline, an instant on s.nowFunc's
+// clock, through context.WithDeadline. The instant is mapped to the wall
+// clock when the context is created (time.Now() + deadline - s.nowFunc()),
+// so in production (nowFunc = time.Now) it is the deadline itself, and any
+// time that passed since the deadline was computed is not added back.
+func (s *Server) noticeDeadlineContext(ctx context.Context, deadline time.Time) (context.Context, context.CancelFunc) {
+	return context.WithDeadline(ctx, time.Now().Add(deadline.Sub(s.nowFunc())))
 }
 
 // noticeOutcomeDeadline is min(now + noticeOutcomeTimeout, stamp + lease): an
@@ -497,6 +554,10 @@ const (
 	noticeParkClaimAppendFailed noticeParkReason = "claim_append_failed"
 	noticeParkLeaseShort        noticeParkReason = "lease_short"
 	noticeParkRecipientMissing  noticeParkReason = "recipient_missing"
+	// noticeParkReadFailed: the obligation's own pre-read failed (or timed
+	// out). Parking it stops it spending a fresh slot, and up to
+	// noticeClaimTimeout of the tick, every tick (D74 item v).
+	noticeParkReadFailed noticeParkReason = "read_failed"
 )
 
 // level is the reason's fixed log level: ERROR for a missing recipient, WARN
@@ -508,10 +569,12 @@ func (r noticeParkReason) level() slog.Level {
 	return slog.LevelWarn
 }
 
-// noticeParkEntry is one parked obligation.
+// noticeParkEntry is one parked obligation. seen is the obligation's newest
+// row sequence when the entry was recorded (zero: none known).
 type noticeParkEntry struct {
 	due      time.Time
 	failures int
+	seen     int64
 }
 
 // noticeParkCache is a sweep's in-memory park state, keyed by dedupe key.
@@ -573,6 +636,27 @@ func (*noticeParkCache) log(ctx context.Context, logger *slog.Logger, key string
 	logger.LogAttrs(ctx, reason.level(), "notice obligation parked; retried once due", all...)
 }
 
+// see records the newest row sequence the entry's deadline was derived from.
+func (c *noticeParkCache) see(key string, seen int64) {
+	if e, ok := c.entries[key]; ok {
+		e.seen = seen
+		c.entries[key] = e
+	}
+}
+
+// refresh drops key's entry when a fold of the obligation's rows holds a row
+// newer than the entry was recorded at (newest > seen): a row landed since,
+// so its deadline is the fold's, which may be EARLIER than the cached or
+// parked one (#6184 D74 item iii). It reports whether it dropped the entry.
+func (c *noticeParkCache) refresh(key string, newest int64) bool {
+	e, ok := c.entries[key]
+	if !ok || newest <= e.seen {
+		return false
+	}
+	delete(c.entries, key)
+	return true
+}
+
 // lookup returns key's entry.
 func (c *noticeParkCache) lookup(key string) (noticeParkEntry, bool) {
 	e, ok := c.entries[key]
@@ -630,10 +714,10 @@ func noticeCandidateClass(st noticeState, park *noticeParkCache, key string, now
 }
 
 // noticeObligationRows reads one obligation's newest q.Limit rows above its
-// act, ascending: through read's audit.ObligationReader when it has one (the
-// store and the tx-bound reader), else ListForRunByCategory with the same
-// filter and the newest-K cut in Go. The query is validated the same way on
-// both paths.
+// act plus the newest row of each q.PinPhases phase, ascending: through
+// read's audit.ObligationReader when it has one (the store and the tx-bound
+// reader), else ListForRunByCategory with the same filter, the newest-K cut
+// and the pins in Go. The query is validated the same way on both paths.
 func noticeObligationRows(ctx context.Context, read audit.ChainReader, q audit.ObligationQuery) ([]*audit.Entry, error) {
 	if read == nil {
 		return nil, errNoticeClaimUnavailable
@@ -666,9 +750,26 @@ func noticeObligationRows(ctx context.Context, read audit.ChainReader, q audit.O
 		out = append(out, e)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Sequence < out[j].Sequence })
-	if len(out) > q.Limit {
-		out = out[len(out)-q.Limit:]
+	if len(out) <= q.Limit {
+		return out, nil
 	}
+	cut := len(out) - q.Limit
+	var pinned []*audit.Entry
+	for _, phase := range q.PinPhases {
+		for i := len(out) - 1; i >= 0; i-- {
+			var p struct {
+				Phase string `json:"phase"`
+			}
+			if json.Unmarshal(out[i].Payload, &p) == nil && p.Phase == phase {
+				if i < cut {
+					pinned = append(pinned, out[i])
+				}
+				break
+			}
+		}
+	}
+	out = append(pinned, out[cut:]...)
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Sequence < out[j].Sequence })
 	return out, nil
 }
 

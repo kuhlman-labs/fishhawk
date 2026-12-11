@@ -115,6 +115,54 @@ func TestReadObligationRows_NewestKAscendingMatchesPoolRead(t *testing.T) {
 	}
 }
 
+// PinPhases (#6184 D74 item i, approval condition C2): with an exhausted row
+// and a failed row older than the newest 32, the read returns the window PLUS
+// the newest row of each pinned phase (the newer failed row, not the older),
+// ascending, with no duplicate when a pinned row is already inside the window.
+// Counterfactual: drop the UNION ALL branch of readObligationRowsSQL -> only
+// the 32-row window: RED.
+func TestReadObligationRows_PinsNewestPhaseRows(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	repo := audit.NewPostgresRepository(pool)
+	ctx := context.Background()
+	runID := makeRun(t, pool)
+	act := appendHead(t, repo, runID, "pull_request_opened", "act")
+	add := func(phase string) *audit.Entry {
+		return obligationAppend(t, repo, runID, map[string]any{"phase": phase, "act_sequence": act.Sequence})
+	}
+	add("failed")
+	failed := add("failed")
+	exhausted := add("exhausted")
+	for range 33 {
+		add("claimed")
+	}
+	q := audit.ObligationQuery{RunID: runID, Category: obligationCat, ActSequence: act.Sequence, Limit: 32,
+		PinPhases: []string{"exhausted", "failed"}}
+	rows, err := obligationReader(repo).ReadObligationRows(ctx, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := seqsOf(rows)
+	if len(got) != 34 || got[0] != failed.Sequence || got[1] != exhausted.Sequence {
+		t.Fatalf("rows %v, want the newest failed %d and exhausted %d, then the 32-row window", got, failed.Sequence, exhausted.Sequence)
+	}
+	for i := 1; i < len(got); i++ {
+		if got[i] <= got[i-1] {
+			t.Fatalf("rows %v not strictly ascending", got)
+		}
+	}
+	// A pinned phase already inside the window is not returned twice.
+	inside := add("failed")
+	rows, err = obligationReader(repo).ReadObligationRows(ctx, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = seqsOf(rows)
+	if len(got) != 33 || got[0] != exhausted.Sequence || got[len(got)-1] != inside.Sequence {
+		t.Fatalf("rows %v, want the exhausted row then the window ending at %d, no duplicate", got, inside.Sequence)
+	}
+}
+
 func TestReadObligationRows_TxReaderScopedToLockedRun(t *testing.T) {
 	pool := pgtest.NewPool(t)
 	repo := audit.NewPostgresRepository(pool)
@@ -155,6 +203,8 @@ func TestReadObligationRows_InvalidQueryRefusedBeforeSQL(t *testing.T) {
 		{RunID: run, Category: obligationCat, ActSequence: -4, Limit: 1},
 		{RunID: run, Category: obligationCat, ActSequence: 1, Limit: 0},
 		{RunID: run, Category: obligationCat, ActSequence: 1, Limit: audit.SequenceReadMaxLimit + 1},
+		{RunID: run, Category: obligationCat, ActSequence: 1, Limit: 1, PinPhases: []string{""}},
+		{RunID: run, Category: obligationCat, ActSequence: 1, Limit: 1, PinPhases: make([]string, audit.ObligationPinMax+1)},
 	} {
 		if _, err := or.ReadObligationRows(context.Background(), q); !errors.Is(err, audit.ErrInvalidObligationQuery) {
 			t.Errorf("%+v: err = %v, want ErrInvalidObligationQuery", q, err)

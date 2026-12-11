@@ -326,11 +326,6 @@ func TestHoldSweep_FailedRunNotSettled(t *testing.T) {
 	}{
 		{"evaluation fails", func(*holdNoticeFixture) {}, errors.New("evaluation failed")},
 		{"no mailbox", func(*holdNoticeFixture) { holdNoticeMailbox = func(*Server) holdNoticeSender { return nil } }, nil},
-		// Each tick reads the run's notices for its candidates, the obligation's
-		// pre-read (calls 2 and 5: failed, so never claimed) and the settle.
-		{"notice never claimed (pre-read fails)", func(f *holdNoticeFixture) {
-			f.fault(func(c string, n int) bool { return c == CategoryRunDispatchHoldNotice && (n == 2 || n == 5) }, nil)
-		}, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newHoldNoticeFixture(t)
@@ -348,6 +343,31 @@ func TestHoldSweep_FailedRunNotSettled(t *testing.T) {
 				t.Error("an unsettled run is cached")
 			}
 		})
+	}
+}
+
+// A notice whose pre-read fails is never claimed: it stays owed and is PARKED
+// (D74 item v), so the run is cached only until the park's due, never past
+// it, and the tick at that due re-evaluates the run and reads it again. Each
+// tick reads the run's notices for its candidates (call 1), the obligation's
+// pre-read (call 2: failed) and the settle (call 3).
+func TestHoldSweep_PreReadFailureParksUntilDue(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	r := f.newRun()
+	f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r", holdNoticeWatchSet("r", "campaign:c", 600, nil))
+	f.fault(func(c string, n int) bool { return c == CategoryRunDispatchHoldNotice && n == 2 }, nil)
+	calls := holdSweepStubEvaluate(t, nil)
+	st := newHoldSweepState()
+	if tick := f.s.sweepWatchHolds(context.Background(), st); tick.Parked != 1 || tick.Claims != 0 {
+		t.Fatalf("tick 1 = %+v, want the pre-read failure parked and nothing claimed", tick)
+	}
+	due := f.clock().Add(noticeRetryBackoff(1))
+	if c, ok := st.runs[r.ID]; !ok || !c.until.Equal(due) {
+		t.Fatalf("run cache = %+v %v, want cached only until the park due %v", c, ok, due)
+	}
+	f.advance(noticeRetryBackoff(1))
+	if tick := f.s.sweepWatchHolds(context.Background(), st); *calls != 2 || tick.RunsEvaluated != 1 || tick.Claims != 1 {
+		t.Errorf("evaluations = %d, tick at the due %+v; want the run re-evaluated and the notice claimed", *calls, tick)
 	}
 }
 
@@ -396,10 +416,9 @@ func holdSweepRunSettled(f *holdNoticeFixture, runID uuid.UUID) (bool, time.Time
 }
 
 // A notice in flight on another caller (a claim with no outcome) is OWED: the
-// run is never settled PAST it (#5714 bb0b3641). Under #6184 the claim's
-// retryAt (stamp + max(lease, backoff)) is the cache deadline: the run is
-// re-evaluated exactly when the claim becomes reclaimable, and no attempt is
-// spent before then.
+// run is never settled PAST it (#5714 bb0b3641). Under #6184 the cache
+// deadline is the claim's wakeAt (stamp + backoff, D74 item iii), at or
+// before its lease end, and no attempt is spent inside the lease.
 func TestHoldSweep_NoticeInFlightNotSettled(t *testing.T) {
 	f := newHoldNoticeFixture(t)
 	r := f.newRun()
@@ -413,6 +432,112 @@ func TestHoldSweep_NoticeInFlightNotSettled(t *testing.T) {
 	}
 	if n := len(f.sender.all()); n != 0 {
 		t.Errorf("sent %d inside the in-flight claim's lease, want 0", n)
+	}
+}
+
+// D74 item iii (hold): an inline caller's claim is in flight when the sweep
+// discovers it, and its FAILED outcome lands AFTER discovery (and after the
+// tick's settle read). The run is cached only until the claim's wakeAt
+// (stamp + backoff(1) = 30 s), so the first tick after the durable retry_at
+// (+65 s) retries it and sends. Counterfactual: cache until stamp + lease
+// (wakeAt = stamp + max(lease, backoff)) -> the run is skipped until +2 m and
+// nothing is sent at +65 s: RED.
+func TestHoldSweep_FailureAfterDiscoveryRetriedAtDurableDue(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	r := f.newRun()
+	set := f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r", holdNoticeWatchSet("r", "", 0, nil))
+	holdSweepStubEvaluate(t, nil)
+	stamp := f.clock()
+	claim := f.aud.seed(t, r.ID, CategoryRunDispatchHoldNotice, stamp, runDispatchHoldSystemActor,
+		dispatchHoldNoticePayload{Phase: holdNoticePhaseClaimed, ActSequence: set.Sequence, Recipient: holdNoticeRecipientOperator, Attempt: 1})
+	f.advance(5 * time.Second)
+	st := newHoldSweepState()
+	if tick := f.s.sweepWatchHolds(context.Background(), st); tick.Attempts != 0 || len(f.sender.all()) != 0 {
+		t.Fatalf("tick 1 = %+v, sends %d; want no attempt inside the claim's lease", tick, len(f.sender.all()))
+	}
+	if c, ok := st.runs[r.ID]; ok && (c.until.IsZero() || c.until.After(stamp.Add(noticeRetryBackoff(1)))) {
+		t.Fatalf("run cached until %v, past the claim's wakeAt %v", c.until, stamp.Add(noticeRetryBackoff(1)))
+	}
+	retry := stamp.Add(noticeRetryBackoff(1))
+	f.aud.seed(t, r.ID, CategoryRunDispatchHoldNotice, stamp.Add(6*time.Second), runDispatchHoldSystemActor,
+		dispatchHoldNoticePayload{Phase: holdNoticePhaseFailed, ActSequence: set.Sequence, Recipient: holdNoticeRecipientOperator, Attempt: 1,
+			ClaimSequence: claim.Sequence, ErrorClass: holdNoticeErrorClassSend, RetryAt: &retry})
+	f.advance(time.Minute) // stamp + 65 s: the first tick after retry_at
+	tick := f.s.sweepWatchHolds(context.Background(), st)
+	if len(f.sender.all()) != 1 || tick.Claims != 1 {
+		t.Fatalf("tick 2 = %+v, sends %d; want the retry sent on the first tick after its retry_at", tick, len(f.sender.all()))
+	}
+}
+
+// D74 item iii (hold): a returned row with an EARLIER retry_at overrides a
+// LATER park deadline. The sweep parked the obligation until +30 m having
+// seen no rows; an inline caller then claimed and failed it (retry_at in the
+// past). The next tick's discovery returns those newer rows, drops the park
+// (refresh) and retries at once. Counterfactual: refresh never drops (return
+// false) -> the park holds until +30 m and nothing is sent: RED.
+func TestHoldSweep_NewerRowOverridesLaterPark(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	r := f.newRun()
+	set := f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r", holdNoticeWatchSet("r", "", 0, nil))
+	holdSweepStubEvaluate(t, nil)
+	st := newHoldSweepState()
+	key := holdNoticeKey(r.ID, set.Sequence, holdNoticeRecipientOperator)
+	st.park.parkUntil(context.Background(), nil, key, noticeParkClaimAppendFailed, f.clock().Add(30*time.Minute), nil)
+	st.park.see(key, 0)
+	st.parkOwner[key] = r.ID
+	holdSweepSeedFailedNotice(t, f, r.ID, set.Sequence, holdNoticeRecipientOperator)
+	f.advance(time.Minute) // past the failed attempt's 30 s backoff
+	tick := f.s.sweepWatchHolds(context.Background(), st)
+	if len(f.sender.all()) != 1 || tick.Claims != 1 {
+		t.Fatalf("tick = %+v, sends %d; want the newer failed row's earlier retry_at to override the park", tick, len(f.sender.all()))
+	}
+}
+
+// D74 item iv: a run whose evaluation fails for one tick keeps its park
+// entries. The obligation's claim append fails (parked: 1 failure, due +30 s);
+// at +10 s the run's evaluation fails; at +20 s the entry still holds its
+// failure count and due, so the obligation is NOT re-attempted as fresh; at
+// +31 s it is a due retry and the ladder continues (2 failures, due +1 m).
+// Counterfactual: drop failed from the prune predicate -> the entry is pruned
+// at +10 s and the obligation is attempted as fresh at +20 s: RED.
+func TestHoldSweep_FailedRunKeepsParkEntries(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	r := f.newRun()
+	set := f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r", holdNoticeWatchSet("r", "", 0, nil))
+	f.s.cfg.AuditRepo = &holdRunFaultAudit{holdNoticeAudit: f.aud, fail: map[uuid.UUID]bool{r.ID: true}}
+	var evalErr error
+	prev := holdSweepEvaluate
+	holdSweepEvaluate = func(*Server, context.Context, uuid.UUID) (*runDispatchHoldPayload, error) { return nil, evalErr }
+	t.Cleanup(func() { holdSweepEvaluate = prev })
+	key := holdNoticeKey(r.ID, set.Sequence, holdNoticeRecipientOperator)
+	st := newHoldSweepState()
+	t0 := f.clock()
+	if tick := f.s.sweepWatchHolds(context.Background(), st); tick.Parked != 1 {
+		t.Fatalf("tick 1 = %+v, want the failed claim parked", tick)
+	}
+	due := t0.Add(noticeRetryBackoff(1))
+	f.advance(10 * time.Second)
+	evalErr = errors.New("evaluation failed")
+	// The run is cached until the park's due; drop that entry (as any new act
+	// on the run would) so this tick evaluates it, and the evaluation fails.
+	delete(st.runs, r.ID)
+	if tick := f.s.sweepWatchHolds(context.Background(), st); tick.RunsEvaluated != 1 {
+		t.Fatalf("tick at +10 s = %+v, want the run evaluated (and failing)", tick)
+	}
+	if e, ok := st.park.lookup(key); !ok || e.failures != 1 || !e.due.Equal(due) {
+		t.Fatalf("after the failed tick: entry = %+v %v, want 1 failure due %v kept", e, ok, due)
+	}
+	f.advance(10 * time.Second)
+	evalErr = nil
+	if tick := f.s.sweepWatchHolds(context.Background(), st); tick.Attempts != 0 {
+		t.Fatalf("tick at +20 s = %+v; want the parked obligation not attempted (not classified fresh)", tick)
+	}
+	f.advance(11 * time.Second)
+	if tick := f.s.sweepWatchHolds(context.Background(), st); tick.Attempts != 1 {
+		t.Fatalf("tick at +31 s = %+v; want the due retry attempted", tick)
+	}
+	if e, _ := st.park.lookup(key); e.failures != 2 || !e.due.Equal(f.clock().Add(noticeRetryBackoff(2))) {
+		t.Errorf("entry = %+v, want the ladder's second step", e)
 	}
 }
 
@@ -703,14 +828,16 @@ func holdSweepSeedWatchRuns(t *testing.T, f *holdNoticeFixture, n int, extra map
 	return out
 }
 
-// (9 hold) FreshNotStarved (approval condition C3, instantaneous failures):
-// 250 older obligations whose CLAIM APPEND fails, plus one newer healthy
-// one. Tick 1 attempts 200, all fresh (200 parked; 50 older and the newer
-// deferred). Tick 2, 60 s later: the 200 are parked retries due after the
-// 30 s park step, the 51 fresh all start (spill), and the newer is sent; the
-// failing claims follow the park ladder. ClaimAppendFailureParks: a parked
-// obligation is not re-attempted before its due. CF7 (no parkFailure call)
-// re-attempts the 200 as fresh every tick and starves the newer.
+// (9 hold) FreshNotStarved (approval condition C3, instantaneous failures;
+// D74 item vi): 250 older obligations whose CLAIM APPEND fails, plus one
+// newer healthy one, observed as PER-TICK deltas. Tick 1 (t0): 200 fresh
+// attempts (fresh share 100 + the unused retry share 100), 200 parked, 50
+// older and the newer deferred, 0 sent. Tick 2 (t0 + 60 s, the sweep
+// interval): the 200 parked are due retries (park step 30 s), the 51 fresh
+// fit the fresh share, the retries take the other 149 slots (100 + the 49 the
+// fresh class leaves unused), and exactly the newer is sent: on tick 2, with
+// the 200 retries due, not earlier. CF7 (no parkFailure call) re-attempts the
+// 200 as fresh on tick 2 and the newer is never reached.
 func TestHoldSweep_FreshNotStarvedByFailingClaims(t *testing.T) {
 	f := newHoldNoticeFixture(t)
 	holdSweepStubEvaluate(t, nil)
@@ -722,31 +849,41 @@ func TestHoldSweep_FreshNotStarvedByFailingClaims(t *testing.T) {
 	}
 	f.s.cfg.AuditRepo = &holdRunFaultAudit{holdNoticeAudit: f.aud, fail: fail}
 	st := newHoldSweepState()
+	sends := func() int { return len(f.sender.all()) }
 	tick := f.s.sweepWatchHolds(context.Background(), st)
-	if tick.Attempts != noticeTickBudget || tick.Parked != 200 || tick.Deferred != 51 || len(f.sender.all()) != 0 {
-		t.Fatalf("tick 1 = %+v, sends %d; want 200 fresh attempts, 200 parked, 51 deferred", tick, len(f.sender.all()))
+	if tick.Attempts != noticeTickBudget || tick.Parked != 200 || tick.Deferred != 51 || sends() != 0 {
+		t.Fatalf("tick 1 = %+v, sends %d; want 200 fresh attempts, 200 parked, 51 deferred, nothing sent", tick, sends())
 	}
 	if e, ok := st.park.lookup(holdNoticeKey(older[0], 1, holdNoticeRecipientOperator)); !ok || e.failures != 1 {
-		t.Fatalf("oldest park entry = %+v %v, want one failure", e, ok)
+		t.Errorf("oldest park entry = %+v %v, want one failure", e, ok)
 	}
 	// A run whose only owed obligation is parked is cached until the park's
 	// due, never past it; a run with a deferred (never-claimed) one is not.
 	if c, ok := st.runs[older[0]]; !ok || !c.until.Equal(f.clock().Add(noticeRetryBackoff(1))) {
-		t.Fatalf("parked run cache = %+v %v, want until the park due", c, ok)
+		t.Errorf("parked run cache = %+v %v, want until the park due", c, ok)
 	}
 	if _, ok := st.runs[newer]; ok {
-		t.Fatal("a run owing a deferred fresh notice was cached")
+		t.Error("a run owing a deferred fresh notice was cached")
 	}
-	// Inside the 30 s park step nothing parked is re-attempted.
-	f.advance(10 * time.Second)
-	if tick := f.s.sweepWatchHolds(context.Background(), st); tick.Parked != 50 {
-		t.Fatalf("tick inside the park step = %+v; want only the 50 never-attempted older parked", tick)
+	f.advance(WatchHoldSweepInterval)
+	due := 0
+	for _, id := range older[:200] {
+		if !st.park.waiting(holdNoticeKey(id, 1, holdNoticeRecipientOperator), f.clock()) {
+			due++
+		}
 	}
-	f.advance(50 * time.Second)
+	if due != 200 {
+		t.Errorf("at tick 2, %d of the 200 parked obligations are due, want all 200", due)
+	}
+	before := sends()
 	tick = f.s.sweepWatchHolds(context.Background(), st)
-	sent := f.sender.all()
+	sent := f.sender.all()[before:]
 	if len(sent) != 1 || !strings.Contains(sent[0].msg.Payload.Detail, newer.String()) {
-		t.Fatalf("tick 3 = %+v, sends %d; want the newer obligation sent", tick, len(sent))
+		t.Fatalf("tick 2 = %+v, sent %d this tick; want exactly the newer obligation sent", tick, len(sent))
+	}
+	// 51 fresh (50 failing, the newer sent) + 149 due retries (failing).
+	if tick.Attempts != noticeTickBudget || tick.Claims != 1 || tick.Parked != 50+149 || tick.Deferred != 51 {
+		t.Fatalf("tick 2 = %+v; want 200 attempts: 51 fresh and 149 of the 200 due retries", tick)
 	}
 	if e, _ := st.park.lookup(holdNoticeKey(older[0], 1, holdNoticeRecipientOperator)); e.failures != 2 || !e.due.Equal(f.clock().Add(noticeRetryBackoff(2))) {
 		t.Errorf("oldest park entry = %+v, want the ladder's second step", e)

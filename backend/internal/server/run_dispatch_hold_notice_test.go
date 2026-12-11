@@ -572,8 +572,10 @@ func TestHoldNotice_LostClaimSendsNothing(t *testing.T) {
 	if n := len(f.sender.all()); n != 0 {
 		t.Errorf("a lost claim sent %d notices, want 0", n)
 	}
-	if rep.Outstanding != 1 || !rep.NextDue.Equal(f.clock().Add(holdNoticeClaimLease)) {
-		t.Errorf("report = %+v, want one outstanding due at the competing claim's lease end", rep)
+	// NextDue is the competing claim's wakeAt (stamp + backoff(1)): its failed
+	// outcome may land before its lease ends (#6184 D74 item iii).
+	if rep.Outstanding != 1 || !rep.NextDue.Equal(f.clock().Add(noticeRetryBackoff(1))) {
+		t.Errorf("report = %+v, want one outstanding due at the competing claim's wakeAt", rep)
 	}
 	_ = set
 }
@@ -828,7 +830,9 @@ func TestHoldNotice_LegacyExhaustedReopens(t *testing.T) {
 			set := f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock().Add(-49*time.Hour), "watch/o/r", holdNoticeWatchSet("r", "", 0, nil))
 			holdNoticeSeedLegacy(t, f, r.ID, set.Sequence, c.class, c.pairs)
 			if c.pairs > 0 {
-				rows, err := f.s.noticeRows(context.Background(), holdNoticeQuery(r.ID, holdNoticeObligation{ActSequence: set.Sequence, Recipient: holdNoticeRecipientOperator}))
+				q := holdNoticeQuery(r.ID, holdNoticeObligation{ActSequence: set.Sequence, Recipient: holdNoticeRecipientOperator})
+				q.PinPhases = nil // the bare window, without the pinned rows
+				rows, err := f.s.noticeRows(context.Background(), q)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -861,6 +865,50 @@ func TestHoldNotice_LegacyExhaustedReopens(t *testing.T) {
 				if a.stamped != 1 {
 					t.Errorf("stamped claims = %d, want 1 (the stamped path)", a.stamped)
 				}
+			}
+		})
+	}
+}
+
+// C2 window independence (D74 item i), hold engine: for each c2Histories
+// history the sweep's discovery (holdNoticeCandidates: the full notice read)
+// and deliverHoldNotice's bounded pre-read and locked read (the stamped path,
+// noticeStampAudit's ObligationReader) fold the same. (a) and (b) are refused
+// by both with no claim and no send; (c) is owed and sent. Counterfactual:
+// drop the pin (holdNoticeQuery PinPhases nil) -> the delivery claims and
+// sends (a) and (b): RED.
+func TestHoldNotice_C2BoundedReadAgreesWithDiscovery(t *testing.T) {
+	for _, h := range c2Histories {
+		t.Run(h.name, func(t *testing.T) {
+			f := newHoldNoticeFixture(t)
+			useNoticeStampAudit(f)
+			r := f.newRun()
+			old := f.clock().Add(-49 * time.Hour)
+			set := f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, old, "watch/o/r", holdNoticeWatchSet("r", "", 0, nil))
+			c2Payloads(h.rows, func(p map[string]any) int64 {
+				p["act_sequence"], p["recipient"] = set.Sequence, holdNoticeRecipientOperator
+				return f.aud.seed(t, r.ID, CategoryRunDispatchHoldNotice, old.Add(time.Hour), runDispatchHoldSystemActor, p).Sequence
+			})
+			v, err := f.s.holdNoticeCandidates(context.Background(), r.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			discoveryRefused := len(v.deliveries) == 1 && v.deliveries[0].Phase == noticePhaseRefused
+			if discoveryRefused != h.refused || len(v.deliveries)+len(v.open) != 1 {
+				t.Fatalf("discovery: deliveries %+v open %d, want refused %v", v.deliveries, len(v.open), h.refused)
+			}
+			ob := holdNoticeObligations([]*audit.Entry{set}, nil, nil)[0]
+			claims := len(claimRows(f, r.ID))
+			d := f.s.deliverHoldNotice(context.Background(), f.sender, r, ob)
+			want, wantSends := holdNoticePhaseSent, 1
+			if h.refused {
+				want, wantSends = noticePhaseRefused, 0
+			}
+			if d.Phase != want || len(f.sender.all()) != wantSends {
+				t.Fatalf("delivery: %+v sends = %d, want %s with %d sends (discovery's fold)", d, len(f.sender.all()), want, wantSends)
+			}
+			if h.refused && len(claimRows(f, r.ID)) != claims {
+				t.Fatalf("delivery claimed a refused obligation")
 			}
 		})
 	}
@@ -947,8 +995,8 @@ func TestHoldNotice_AppendFailures(t *testing.T) {
 		f.fault(nil, func(n int) bool { return n == 2 })
 		rep, err := f.s.deliverHoldNotices(context.Background(), r.ID)
 		if err != nil || rep.Outstanding != 1 || rep.Deliveries[0].Phase != holdNoticePhaseClaimed ||
-			!rep.NextDue.Equal(f.clock().Add(holdNoticeClaimLease)) {
-			t.Errorf("deliverHoldNotices = %+v, %v; want claimed, due at the lease end", rep, err)
+			!rep.NextDue.Equal(f.clock().Add(noticeRetryBackoff(1))) {
+			t.Errorf("deliverHoldNotices = %+v, %v; want claimed, due at its wakeAt (stamp + backoff, D74 item iii)", rep, err)
 		}
 		if n := len(f.sender.all()); n != 1 {
 			t.Errorf("sends = %d, want the one send standing", n)
@@ -1083,16 +1131,44 @@ func TestHoldNotice_GuardHonoursBackoffOfLateFailedOutcome(t *testing.T) {
 	}
 }
 
-// holdNoticeKeyLine is the dedupe_key line of a sent document's detail.
+// holdNoticeKeyLine is the dedupe_key of a sent document's detail: its LAST
+// line, the one the server appends (noticeDetailWithKey), like the watch
+// helpers (docKey). A setter-supplied reason may itself carry a
+// "dedupe_key: ..." line; only the last line is the server's.
 func holdNoticeKeyLine(t *testing.T, m *crewmessage.Message) string {
 	t.Helper()
-	for _, line := range strings.Split(m.Payload.Detail, "\n") {
-		if k, ok := strings.CutPrefix(line, "dedupe_key: "); ok {
-			return k
-		}
+	i := strings.LastIndex(m.Payload.Detail, "\ndedupe_key: ")
+	if i < 0 {
+		t.Fatalf("no dedupe_key line in %q", m.Payload.Detail)
 	}
-	t.Fatalf("no dedupe_key line in %q", m.Payload.Detail)
-	return ""
+	k := m.Payload.Detail[i+len("\ndedupe_key: "):]
+	if strings.Contains(k, "\n") {
+		t.Fatalf("the dedupe_key line is not the detail's last line: %q", m.Payload.Detail)
+	}
+	return k
+}
+
+// D74 item vii: a hold reason carrying a forged "dedupe_key: <other key>"
+// line does not change the parsed key: holdNoticeKeyLine reads the LAST line,
+// the server-appended one. Counterfactual: first-line parsing (the first
+// "dedupe_key: " line wins) -> the forged key: RED.
+func TestHoldNotice_KeyLineIgnoresForgedReasonLine(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	r := f.newRun()
+	forged := holdNoticeKey(uuid.New(), 99, holdNoticeRecipientWatch)
+	set := f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r",
+		holdNoticeWatchSet("blocked\ndedupe_key: "+forged, "", 0, nil))
+	if _, err := f.s.deliverHoldNotices(context.Background(), r.ID); err != nil {
+		t.Fatal(err)
+	}
+	sent := f.sender.all()
+	if len(sent) != 1 || !strings.Contains(sent[0].msg.Payload.Detail, "dedupe_key: "+forged) {
+		t.Fatalf("fixture: want one notice whose reason carries the forged line, got %d", len(sent))
+	}
+	want := holdNoticeKey(r.ID, set.Sequence, holdNoticeRecipientOperator)
+	if got := holdNoticeKeyLine(t, sent[0].msg); got != want {
+		t.Fatalf("parsed key = %q, want the server-appended %q", got, want)
+	}
 }
 
 // (3) LeaseCoversSendAfterLockWait: noticeClaimLockedHook advances the clock

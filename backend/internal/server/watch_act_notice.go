@@ -32,8 +32,9 @@ package server
 //     run-row lock and refuses a sent, refused or not-yet-due obligation
 //     (noticeClaimAdmits); there is no attempt-count bound.
 //  3. SEND: only after a winning claim, through the watchCrewSend seam, under
-//     noticeSendBudget(claim stamp, now): the deadline derives from the claim's
-//     stamp plus the lease, so a lock wait shortens the send, never the lease.
+//     the ABSOLUTE noticeSendDeadline(claim stamp): the deadline derives from
+//     the claim's stamp plus the lease, so a lock wait or any later pause
+//     shortens the send, never the lease.
 //     Below noticeMinSendWindow a failed lease_short row (with retry_at) is
 //     written instead of sending. A *crewmessage.ProjectionError counts as
 //     sent.
@@ -42,7 +43,8 @@ package server
 //     stamp + noticeRetryBackoff(attempt)) for every other failure, which stays
 //     owed under capped backoff. The outcome append runs on
 //     noticeOutcomeContext, detached from the caller's cancel; if it fails,
-//     the pair reports claimed with Due = stamp + max(lease, backoff).
+//     the pair reports claimed with Due = stamp + backoff (its wakeAt; the
+//     claim is re-admitted at stamp + max(lease, backoff)).
 //
 // Delivery is AT-LEAST-ONCE with a stable dedupe_key (notice_obligation.go's
 // delivery contract). No guarded append or no mailbox: nothing is claimed or
@@ -85,8 +87,9 @@ package server
 //     the inline delivery's turn); RETRY when claimed or parked and due.
 //   - EXECUTE: scheduleNotices and a noticeTick (created after discovery)
 //     share the tick between the classes; every claim attempt spends one unit.
-//     A claim-append failure parks the pair (parkFailure); lease_short parks
-//     until its retry_at.
+//     A failed or timed-out pre-read or a claim-append failure parks the pair
+//     (parkFailure), so a slow recipient stops spending a fresh slot and the
+//     tick's wall budget every tick; lease_short parks until its retry_at.
 //   - SETTLE: an act whose every pair is terminal is settled, which evicts its
 //     park entries; the cache is pruned to the open acts' owed pairs.
 //
@@ -274,9 +277,11 @@ func watchActNoticeStateOf(rows []*audit.Entry, actSequence int64) noticeState {
 }
 
 // watchActNoticeQuery is one obligation's bounded read: the recipient's
-// watch_act_notice rows above the act, newest noticeObligationReadLimit.
+// watch_act_notice rows above the act, newest noticeObligationReadLimit, plus
+// the pinned legacy-fold rows (noticePinPhases).
 func watchActNoticeQuery(rcpt uuid.UUID, actSequence int64) audit.ObligationQuery {
-	return audit.ObligationQuery{RunID: rcpt, Category: CategoryWatchActNotice, ActSequence: actSequence, Limit: noticeObligationReadLimit}
+	return audit.ObligationQuery{RunID: rcpt, Category: CategoryWatchActNotice, ActSequence: actSequence, Limit: noticeObligationReadLimit,
+		PinPhases: noticePinPhases}
 }
 
 // watchActDelivery is one recipient's state after a pass. Phase is sent or
@@ -287,7 +292,9 @@ type watchActDelivery struct {
 	Recipient    uuid.UUID
 	Phase        string
 	CrewSequence int64
-	// Due is when the owed obligation is next claimable; zero when unknown.
+	// Due is the earliest instant the owed obligation could next be claimable
+	// (its wakeAt: an outcome-less claim counts from stamp + backoff, since
+	// its failed outcome may still land); zero when unknown.
 	Due time.Time
 	// Won reports this pass appended a claim.
 	Won bool
@@ -296,6 +303,9 @@ type watchActDelivery struct {
 	LeaseShort bool
 	// ClaimErr is the claim's guarded-append failure (not a guard refusal).
 	ClaimErr error
+	// ReadErr is the obligation's pre-read failure: nothing was claimed. The
+	// inline pass logs it; the sweep parks the pair (D74 item v).
+	ReadErr error
 	// RecipientMissing reports the run store answered run.ErrNotFound for the
 	// recipient: after a failed claim append, or before claiming a legacy
 	// obligation. Nothing was claimed or sent.
@@ -347,6 +357,8 @@ func (s *Server) deliverWatchActNotices(ctx context.Context, e *audit.Entry, onl
 			s.watchActNoticeWarn(ctx, "watch act notice: claim append failed and the recipient run does not exist; the sweep parks it", act, rcpt, d.ClaimErr)
 		case d.RecipientMissing:
 			s.watchActNoticeWarn(ctx, "watch act notice: the legacy obligation's recipient run does not exist; nothing claimed, the sweep parks it", act, rcpt, nil)
+		case d.ReadErr != nil:
+			s.watchActNoticeWarn(ctx, "watch act notice: notice read failed; the obligation stays owed for the sweep", act, rcpt, d.ReadErr)
 		case d.ClaimErr != nil:
 			s.watchActNoticeWarn(ctx, "watch act notice: claim append failed; the obligation stays owed for the sweep", act, rcpt, d.ClaimErr)
 		case d.LeaseShort:
@@ -371,8 +383,9 @@ func (s *Server) watchActNoticeReady() bool {
 }
 
 // deliverWatchActNotice runs one (act, recipient) obligation's protocol. It
-// logs the pre-read, send, refusal and outcome failures; the caller logs (or
-// parks) a claim-append failure, a missing recipient and lease_short.
+// logs the send, refusal and outcome failures; the caller logs (or parks) a
+// pre-read failure, a claim-append failure, a missing recipient and
+// lease_short.
 func (s *Server) deliverWatchActNotice(ctx context.Context, act watchAct, rcpt uuid.UUID) watchActDelivery {
 	d := watchActDelivery{Recipient: rcpt}
 	seq := act.entry.Sequence
@@ -383,7 +396,7 @@ func (s *Server) deliverWatchActNotice(ctx context.Context, act watchAct, rcpt u
 	defer cancel()
 	rows, err := s.noticeRows(cctx, q)
 	if err != nil {
-		s.watchActNoticeWarn(ctx, "watch act notice: notice read failed; retried next pass", act, rcpt, err)
+		d.ReadErr = err
 		return d
 	}
 	st := watchActNoticeStateOf(rows, seq)
@@ -396,7 +409,7 @@ func (s *Server) deliverWatchActNotice(ctx context.Context, act watchAct, rcpt u
 		d.Phase = noticePhaseRefused
 		return d
 	case now.Before(st.retryAt):
-		d.Phase, d.Due = holdNoticePhaseFailed, st.retryAt
+		d.Phase, d.Due = holdNoticePhaseFailed, st.wakeAt
 		if !st.pendingClaimAt.IsZero() && now.Before(st.pendingClaimAt.Add(holdNoticeClaimLease)) {
 			d.Phase = holdNoticePhaseClaimed
 		}
@@ -432,14 +445,18 @@ func (s *Server) deliverWatchActNotice(ctx context.Context, act watchAct, rcpt u
 	stamp := claim.Timestamp.UTC()
 	out := base
 	out.Attempt, out.ClaimSequence = attempt, claim.Sequence
-	budget, ok := noticeSendBudget(stamp, s.nowFunc().UTC())
+	_, ok := noticeSendBudget(stamp, s.nowFunc().UTC())
 	switch {
 	case !ok:
 		retry := stamp.Add(noticeRetryBackoff(attempt))
 		out.Phase, out.ErrorClass, out.RetryAt = holdNoticePhaseFailed, noticeErrorClassLeaseShort, &retry
 		d.LeaseShort = true
 	default:
-		crewSeq, class, serr := s.sendWatchActNotice(ctx, act, rcpt, budget)
+		deadline := noticeSendDeadline(stamp)
+		if hook := noticeAfterSendDeadline; hook != nil {
+			hook(ctx, key)
+		}
+		crewSeq, class, serr := s.sendWatchActNotice(ctx, act, rcpt, deadline)
 		switch {
 		case class == "":
 			out.Phase, out.CrewSequence = holdNoticePhaseSent, crewSeq
@@ -461,7 +478,9 @@ func (s *Server) deliverWatchActNotice(ctx context.Context, act watchAct, rcpt u
 	if _, oerr := s.appendWatchActNoticeRow(octx, rcpt, out); oerr != nil {
 		// The send (if any) stands; the claim's lease and backoff decide a retry.
 		s.watchActNoticeWarn(ctx, "watch act notice: outcome append failed; the claim's lease and backoff decide a retry", act, rcpt, oerr)
-		d.Phase, d.Due = holdNoticePhaseClaimed, stamp.Add(max(holdNoticeClaimLease, noticeRetryBackoff(attempt)))
+		// Due is the earliest it could be claimable (the append may have
+		// committed with its ack lost): stamp + backoff, not the lease.
+		d.Phase, d.Due = holdNoticePhaseClaimed, stamp.Add(noticeRetryBackoff(attempt))
 		return d
 	}
 	d.Phase, d.CrewSequence = out.Phase, out.CrewSequence
@@ -482,14 +501,14 @@ func (s *Server) watchActRecipientMissing(ctx context.Context, rcpt uuid.UUID) b
 	return errors.Is(err, run.ErrNotFound)
 }
 
-// sendWatchActNotice builds and sends one notice under budget (the claim's
-// noticeSendBudget). errorClass is empty on success.
-func (s *Server) sendWatchActNotice(ctx context.Context, act watchAct, rcpt uuid.UUID, budget time.Duration) (int64, string, error) {
+// sendWatchActNotice builds and sends one notice under the claim's ABSOLUTE
+// send deadline (noticeSendDeadline). errorClass is empty on success.
+func (s *Server) sendWatchActNotice(ctx context.Context, act watchAct, rcpt uuid.UUID, deadline time.Time) (int64, string, error) {
 	raw, err := watchActNoticeMessage(act, rcpt)
 	if err != nil {
 		return 0, holdNoticeErrorClassInvalid, err
 	}
-	sctx, cancel := context.WithTimeout(ctx, budget)
+	sctx, cancel := s.noticeDeadlineContext(ctx, deadline)
 	defer cancel()
 	crewSeq, err := watchCrewSend(s, sctx, crewmessage.SendParams{
 		RawMessage: raw, Actor: crewmessage.Actor{Kind: actorKindForSubject(act.actor), Subject: act.actor},
@@ -680,10 +699,12 @@ type watchActPairKey struct {
 	recipient uuid.UUID
 }
 
-// watchActPair is one scheduled obligation.
+// watchActPair is one scheduled obligation; seen is the newest row sequence
+// its classification read (the park cache records it).
 type watchActPair struct {
 	act  watchAct
 	rcpt uuid.UUID
+	seen int64
 }
 
 // sweepWatchActNotices runs one tick: discovery, execute, settle.
@@ -756,10 +777,14 @@ func (s *Server) sweepWatchActNotices(ctx context.Context, st *watchActSweepStat
 		}
 	}
 	// Classification: terminal, fresh (never claimed, past the grace) or a
-	// due retry (claimed, or parked and due). A waiting pair is skipped.
+	// due retry (claimed, or parked and due). A waiting pair is skipped. A pair
+	// at or above the floor is COVERED: the bulk read returned its whole
+	// history, and a row newer than its park entry drops the entry (refresh,
+	// D74 item iii). Every unparked pair is covered (it pins the floor).
 	var cands []noticeCandidate[watchActPair]
 	for _, act := range open {
 		seq := act.entry.Sequence
+		covered := floor != 0 && seq >= floor
 		for _, rcpt := range act.recipients {
 			k := watchActPairKey{act: seq, recipient: rcpt}
 			if st.terminal[k] {
@@ -767,24 +792,39 @@ func (s *Server) sweepWatchActNotices(ctx context.Context, st *watchActSweepStat
 			}
 			key := watchActNoticeKey(seq, rcpt)
 			var ps noticeState
-			park := st.park
-			if _, parked := st.park.lookup(key); !parked {
+			if covered {
 				ps = watchActNoticeStateOf(byPair[k], seq)
+				st.park.refresh(key, ps.newest)
+			}
+			park := st.park
+			seen := ps.newest
+			if e, parked := st.park.lookup(key); !parked {
 				if !ps.owed() {
 					st.terminal[k] = true
 					continue
 				}
 				park = nil
+			} else if !covered {
+				seen = e.seen
 			}
 			class, due, ready := noticeCandidateClass(ps, park, key, now)
 			switch {
 			case class == noticeClassFresh && now.Sub(act.entry.Timestamp) < watchActNoticeSweepGrace:
 				continue // the inline delivery's turn
 			case !ready:
-				st.park.deferUntil(key, due) // a durable backoff: off the floor (C1)
+				// Off the floor until the EARLIEST it could become due (C1,
+				// D74 item iii); a live park keeps its own due.
+				switch e, parked := st.park.lookup(key); {
+				case parked && e.due.After(now):
+				case ps.wakeAt.After(now):
+					st.park.deferUntil(key, ps.wakeAt)
+					st.park.see(key, ps.newest)
+				default:
+					st.park.evict(key) // an outcome-less claim past its wakeAt: re-folded next tick
+				}
 				continue
 			}
-			cands = append(cands, noticeCandidate[watchActPair]{Class: class, Order: seq, Due: due, Item: watchActPair{act: act, rcpt: rcpt}})
+			cands = append(cands, noticeCandidate[watchActPair]{Class: class, Order: seq, Due: due, Item: watchActPair{act: act, rcpt: rcpt, seen: seen}})
 		}
 	}
 	// EXECUTE.
@@ -800,7 +840,7 @@ func (s *Server) sweepWatchActNotices(ctx context.Context, st *watchActSweepStat
 	nt := newNoticeTick(s.nowFunc)
 	_, deferred := runNoticeSchedule(nt, sched, func(c noticeCandidate[watchActPair]) {
 		d := s.deliverWatchActNotice(ctx, c.Item.act, c.Item.rcpt)
-		s.noteWatchActDelivery(ctx, st, &tick, c.Item.act, d)
+		s.noteWatchActDelivery(ctx, st, &tick, c.Item.act, d, c.Item.seen)
 	})
 	tick.Deferred += deferred
 	tick.Attempts = nt.Attempts()
@@ -829,11 +869,14 @@ func (s *Server) sweepWatchActNotices(ctx context.Context, st *watchActSweepStat
 }
 
 // noteWatchActDelivery folds one executed pair into the sweep state: a
-// terminal pair is remembered and its park entry evicted; a claim-append
-// failure or a missing recipient parks it on the failure ladder; lease_short
+// terminal pair is remembered and its park entry evicted; a pre-read failure,
+// a claim-append failure or a missing recipient parks it on the failure
+// ladder; lease_short
 // parks it until its retry_at; a won claim restarts the ladder and, while it
-// stays owed, defers it to its due (off the floor, C1).
-func (s *Server) noteWatchActDelivery(ctx context.Context, st *watchActSweepState, tick *watchActSweepTick, act watchAct, d watchActDelivery) {
+// stays owed, defers it to its due (off the floor, C1) when that is ahead.
+// Every entry records seen, the newest row its classification read.
+func (s *Server) noteWatchActDelivery(ctx context.Context, st *watchActSweepState, tick *watchActSweepTick, act watchAct, d watchActDelivery,
+	seen int64) {
 	seq := act.entry.Sequence
 	key := watchActNoticeKey(seq, d.Recipient)
 	now := s.nowFunc().UTC()
@@ -845,6 +888,9 @@ func (s *Server) noteWatchActDelivery(ctx context.Context, st *watchActSweepStat
 	case d.Phase == holdNoticePhaseSent || d.Phase == noticePhaseRefused:
 		st.terminal[watchActPairKey{act: seq, recipient: d.Recipient}] = true
 		st.park.evict(key)
+	case d.ReadErr != nil:
+		st.park.parkFailure(ctx, s.cfg.Logger, key, noticeParkReadFailed, now, d.ReadErr, attrs...)
+		tick.Parked++
 	case d.RecipientMissing:
 		st.park.parkFailure(ctx, s.cfg.Logger, key, noticeParkRecipientMissing, now, d.ClaimErr, attrs...)
 		tick.Parked++
@@ -856,10 +902,13 @@ func (s *Server) noteWatchActDelivery(ctx context.Context, st *watchActSweepStat
 		tick.Parked++
 	case d.Won || d.Phase == "lost":
 		st.park.evict(key)
-		if !d.Due.IsZero() {
+		if d.Due.After(now) {
 			st.park.deferUntil(key, d.Due)
 		}
-	case !d.Due.IsZero():
+	case d.Due.After(now):
 		st.park.deferUntil(key, d.Due)
+	default:
+		st.park.evict(key) // past its wakeAt: re-folded next tick
 	}
+	st.park.see(key, seen)
 }

@@ -24,9 +24,10 @@ package server
 //   - EXECUTE: scheduleNotices and a noticeTick created after discovery
 //     share the tick between the classes (noticeTickFreshShare,
 //     noticeTickRetryShare, noticeTickBudget, noticeTickWallBudget); every
-//     claim attempt spends one unit. A claim-append failure parks the
-//     obligation (parkFailure, keyed by holdNoticeKey); lease_short parks it
-//     until its retry_at. A parked obligation is a retry once due, never
+//     claim attempt spends one unit. A failed pre-read or a claim-append
+//     failure parks the obligation (parkFailure, keyed by holdNoticeKey), so
+//     a slow read stops spending a fresh slot every tick; lease_short parks
+//     it until its retry_at. A parked obligation is a retry once due, never
 //     fresh.
 //   - SETTLE re-reads each evaluated run (below), then evaluateWatchHoldDelay
 //     runs once per distinct (account, delay key).
@@ -34,13 +35,18 @@ package server
 // FAIRNESS BOUND (approval condition C3). With instantaneous claim failures
 // (the tests), a tick starts min(F, share + spill) fresh attempts: 250 older
 // obligations whose claim append fails and one newer healthy one give 200
-// fresh attempts in tick 1 (200 parked, 50 older and the newer deferred); in
-// tick 2 the 200 are parked retries due after the 30 s park step, so the 51
-// fresh all start (spill) and the newer is sent. A fresh obligation with F
-// ahead is attempted within ceil((F+1)/k_f) completed ticks. ASSUMPTION, not
-// tested: when one claim attempt takes latency L, a tick starts about 45 s / L
-// attempts after its unconditional first per class, so k_f is about
-// max(1, 45 s / (2 L)) and the bound in ticks grows with L.
+// fresh attempts in tick 1 (fresh share 100 + the unused retry share 100: 200
+// parked, 50 older and the newer deferred, nothing sent). In tick 2, one
+// interval (60 s) later, the 200 are retries due after the 30 s park step:
+// the 51 fresh fit the fresh share, the due retries take the other 149 slots
+// (100 + the 49 the fresh class leaves unused), and the newer is sent on tick
+// 2, not earlier. A fresh obligation with F ahead is attempted within
+// ceil((F+1)/k_f) completed ticks, k_f >= noticeTickFreshShare while retries
+// are due. ASSUMPTION, not tested: when one claim attempt takes latency L, a
+// tick starts about 45 s / L attempts after its unconditional first per
+// class, so k_f is about max(1, 45 s / (2 L)) and the bound in ticks grows
+// with L. A pre-read that fails (or times out) parks its obligation like a
+// failed claim, so a slow obligation spends at most one slot per park step.
 //
 // The settled cache (#5714 condition Q1). A run is skipped only while the
 // cache holds its NEWEST HOLD-ROW SEQUENCE across the set, cleared and
@@ -63,8 +69,10 @@ package server
 // later: re-evaluating early is harmless, late is impossible. The cache and
 // the park cache are local to the sweep goroutine; nothing else reads them.
 // Park entries exist only for owed obligations: an entry is evicted when its
-// obligation turns terminal and pruned when an evaluated run no longer owes
-// it, so the cache is bounded by the owed obligations the sweep derives.
+// obligation turns terminal and pruned when a run read successfully no longer
+// owes it (a run whose evaluation or candidate read failed keeps its
+// entries), so the cache is bounded by the owed obligations the sweep
+// derives.
 
 import (
 	"context"
@@ -141,10 +149,12 @@ type holdSweepTick struct {
 	Parked        int
 }
 
-// holdNoticePair is one scheduled hold notice obligation.
+// holdNoticePair is one scheduled hold notice obligation; seen is the newest
+// row sequence discovery folded (the park cache records it).
 type holdNoticePair struct {
 	view *holdNoticeRunView
 	ob   holdNoticeObligation
+	seen int64
 }
 
 // StartWatchHoldSweep starts the watch-hold sweep on its own goroutine and
@@ -293,18 +303,26 @@ func (s *Server) sweepWatchHolds(ctx context.Context, st *holdSweepState) holdSw
 		for _, o := range v.open {
 			key := holdNoticeKey(runID, o.ob.ActSequence, o.ob.Recipient)
 			live[key] = true
+			// A row newer than the park entry drops it: the fold's (earlier)
+			// deadline wins (D74 item iii).
+			if st.park.refresh(key, o.st.newest) {
+				delete(st.parkOwner, key)
+			}
 			class, due, ready := noticeCandidateClass(o.st, st.park, key, now)
 			if !ready {
 				continue
 			}
 			cands = append(cands, noticeCandidate[holdNoticePair]{Class: class, Order: o.ob.ActSequence, Due: due,
-				Item: holdNoticePair{view: view, ob: o.ob}})
+				Item: holdNoticePair{view: view, ob: o.ob, seen: o.st.newest}})
 		}
 	}
 	// Prune: an entry survives only while its evaluated run still owes it, or
-	// while its run was skipped (cached) this tick.
+	// while its run was skipped (cached) or FAILED evaluation or the candidate
+	// read this tick: a transient read failure proves nothing about the
+	// obligation, so its backoff and failure count stand (D74 item iv).
 	st.park.prune(func(key string) bool {
-		keep := live[key] || skipped[st.parkOwner[key]]
+		owner := st.parkOwner[key]
+		keep := live[key] || skipped[owner] || failed[owner]
 		if !keep {
 			delete(st.parkOwner, key)
 		}
@@ -321,7 +339,7 @@ func (s *Server) sweepWatchHolds(ctx context.Context, st *holdSweepState) holdSw
 		nt := newNoticeTick(s.nowFunc)
 		_, deferred := runNoticeSchedule(nt, sched, func(c noticeCandidate[holdNoticePair]) {
 			d := s.deliverHoldNotice(ctx, sender, c.Item.view.heldRun, c.Item.ob)
-			s.noteHoldNoticeDelivery(ctx, st, &tick, c.Item.view.runID, c.Item.ob, d)
+			s.noteHoldNoticeDelivery(ctx, st, &tick, c.Item.view.runID, c.Item.ob, d, c.Item.seen)
 		})
 		tick.Deferred += deferred
 		tick.Attempts = nt.Attempts()
@@ -374,22 +392,30 @@ func (st *holdSweepState) parkEvict(key string) {
 }
 
 // noteHoldNoticeDelivery folds one executed obligation into the sweep state:
-// a terminal or claimed one drops its park entry; a claim-append failure
-// parks it on the failure ladder; lease_short parks it until its retry_at.
+// a terminal or claimed one drops its park entry; a pre-read failure or a
+// claim-append failure parks it on the failure ladder; lease_short parks it
+// until its retry_at. A park records seen, the newest row discovery folded.
 func (s *Server) noteHoldNoticeDelivery(ctx context.Context, st *holdSweepState, tick *holdSweepTick, runID uuid.UUID,
-	ob holdNoticeObligation, d holdNoticeDelivery) {
+	ob holdNoticeObligation, d holdNoticeDelivery, seen int64) {
 	key := holdNoticeKey(runID, ob.ActSequence, ob.Recipient)
 	attrs := []slog.Attr{slog.String("run_id", runID.String()), slog.Int64("act_sequence", ob.ActSequence), slog.String("recipient", ob.Recipient)}
 	if d.Won {
 		tick.Claims++
 	}
 	switch {
+	case d.ReadErr != nil:
+		st.park.parkFailure(ctx, s.cfg.Logger, key, noticeParkReadFailed, s.nowFunc().UTC(), d.ReadErr, attrs...)
+		st.park.see(key, seen)
+		st.parkOwner[key] = runID
+		tick.Parked++
 	case d.ClaimErr != nil:
 		st.park.parkFailure(ctx, s.cfg.Logger, key, noticeParkClaimAppendFailed, s.nowFunc().UTC(), d.ClaimErr, attrs...)
+		st.park.see(key, seen)
 		st.parkOwner[key] = runID
 		tick.Parked++
 	case d.LeaseShort:
 		st.park.parkUntil(ctx, s.cfg.Logger, key, noticeParkLeaseShort, d.Due, nil, attrs...)
+		st.park.see(key, seen)
 		st.parkOwner[key] = runID
 		tick.Parked++
 	case d.Phase != "":

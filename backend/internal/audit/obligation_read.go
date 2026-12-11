@@ -11,6 +11,13 @@ package audit
 // retried. Every such row is appended after its act committed, so the read is
 // FLOORED at the act: sequence > ActSequence.
 //
+// PINNED PHASES. A fold may depend on a row the newest-Limit window can push
+// out (a notice fold's newest exhausted marker and newest failed row, #6184
+// approval condition C2). PinPhases names such payload phases: the read ALSO
+// returns the newest row of each, wherever it lies, so a bounded read and a
+// full read fold the same result. The result holds at most Limit +
+// len(PinPhases) rows, still ascending and without duplicates.
+//
 // The read rides audit_entries_run_seq_idx (run_id, sequence): no migration.
 //
 // On postgresRepo it is a plain per-run POOL read, exactly like the
@@ -21,6 +28,7 @@ package audit
 // ErrGuardReaderRunScope before any query.
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -47,7 +55,13 @@ type ObligationQuery struct {
 	Recipient string
 	// Limit bounds the rows returned (the newest Limit), 1..SequenceReadMaxLimit.
 	Limit int
+	// PinPhases (at most ObligationPinMax, none empty) are payload phases whose
+	// NEWEST row is also returned, whatever the Limit window holds.
+	PinPhases []string
 }
+
+// ObligationPinMax bounds ObligationQuery.PinPhases.
+const ObligationPinMax = 4
 
 // ObligationReader is an OPTIONAL capability on the concrete audit Repository
 // and on the guarded append's tx-bound reader (#6184). It is kept OFF the
@@ -59,8 +73,9 @@ type ObligationReader interface {
 }
 
 // ErrInvalidObligationQuery is returned before any query for a nil run id, an
-// empty category, a non-positive act sequence, or a Limit outside
-// 1..SequenceReadMaxLimit.
+// empty category, a non-positive act sequence, a Limit outside
+// 1..SequenceReadMaxLimit, or more than ObligationPinMax (or an empty) pinned
+// phase.
 var ErrInvalidObligationQuery = errors.New("audit: invalid obligation query")
 
 // ValidateObligationQuery reports whether q may be read. It is exported so a
@@ -75,20 +90,37 @@ func ValidateObligationQuery(q ObligationQuery) error {
 		return fmt.Errorf("%w: act sequence %d must be positive", ErrInvalidObligationQuery, q.ActSequence)
 	case q.Limit < 1 || q.Limit > SequenceReadMaxLimit:
 		return fmt.Errorf("%w: limit %d outside 1..%d", ErrInvalidObligationQuery, q.Limit, SequenceReadMaxLimit)
+	case len(q.PinPhases) > ObligationPinMax:
+		return fmt.Errorf("%w: %d pinned phases, at most %d", ErrInvalidObligationQuery, len(q.PinPhases), ObligationPinMax)
+	case slices.Contains(q.PinPhases, ""):
+		return fmt.Errorf("%w: empty pinned phase", ErrInvalidObligationQuery)
 	}
 	return nil
 }
 
-// readObligationRowsSQL: the newest $6 rows of one obligation above its act.
-// $3 is the floor (bigint) and $4 the same act sequence as text for the
-// payload compare (one parameter cannot carry two deduced types).
-const readObligationRowsSQL = `SELECT id, sequence, run_id, stage_id, ts, category, actor_kind, actor_subject, payload, prev_hash, entry_hash, account_id
+// readObligationRowsSQL: the newest $6 rows of one obligation above its act,
+// plus (UNION ALL) the newest row of each pinned phase in $7; the caller
+// drops the duplicates. $3 is the floor (bigint) and $4 the same act sequence
+// as text for the payload compare (one parameter cannot carry two deduced
+// types). Each pinned lookup is a LIMIT 1 walk down the run's sequence index.
+const readObligationRowsSQL = `(SELECT id, sequence, run_id, stage_id, ts, category, actor_kind, actor_subject, payload, prev_hash, entry_hash, account_id
 FROM audit_entries
 WHERE run_id = $1 AND category = $2 AND sequence > $3
   AND payload->>'act_sequence' = $4
   AND ($5 = '' OR payload->>'recipient' = $5)
 ORDER BY sequence DESC
-LIMIT $6`
+LIMIT $6)
+UNION ALL
+(SELECT p.id, p.sequence, p.run_id, p.stage_id, p.ts, p.category, p.actor_kind, p.actor_subject, p.payload, p.prev_hash, p.entry_hash, p.account_id
+FROM unnest($7::text[]) AS ph(phase)
+CROSS JOIN LATERAL (
+  SELECT * FROM audit_entries
+  WHERE run_id = $1 AND category = $2 AND sequence > $3
+    AND payload->>'act_sequence' = $4
+    AND ($5 = '' OR payload->>'recipient' = $5)
+    AND payload->>'phase' = ph.phase
+  ORDER BY sequence DESC
+  LIMIT 1) p)`
 
 // obligationQuerier is the query surface shared by a pool and a transaction.
 type obligationQuerier interface {
@@ -102,25 +134,31 @@ func readObligationRows(ctx context.Context, db obligationQuerier, q ObligationQ
 		return nil, err
 	}
 	rid := q.RunID
+	pins := append([]string{}, q.PinPhases...)
 	rows, err := db.Query(ctx, readObligationRowsSQL, &rid, q.Category, q.ActSequence,
-		strconv.FormatInt(q.ActSequence, 10), q.Recipient, q.Limit)
+		strconv.FormatInt(q.ActSequence, 10), q.Recipient, q.Limit, pins)
 	if err != nil {
 		return nil, fmt.Errorf("audit: obligation read: %w", err)
 	}
 	defer rows.Close()
-	out := make([]*Entry, 0, min(q.Limit, 64))
+	out := make([]*Entry, 0, min(q.Limit, 64)+len(q.PinPhases))
+	seen := map[int64]bool{}
 	for rows.Next() {
 		var r auditdb.AuditEntry
 		if err := rows.Scan(&r.ID, &r.Sequence, &r.RunID, &r.StageID, &r.Ts, &r.Category,
 			&r.ActorKind, &r.ActorSubject, &r.Payload, &r.PrevHash, &r.EntryHash, &r.AccountID); err != nil {
 			return nil, fmt.Errorf("audit: obligation read: %w", err)
 		}
+		if seen[r.Sequence] {
+			continue // a pinned row already inside the window
+		}
+		seen[r.Sequence] = true
 		out = append(out, rowToEntry(r))
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("audit: obligation read: %w", err)
 	}
-	slices.Reverse(out)
+	slices.SortFunc(out, func(a, b *Entry) int { return cmp.Compare(a.Sequence, b.Sequence) })
 	return out, nil
 }
 

@@ -673,14 +673,19 @@ the park ladder once the writes recover (`server/notice_obligation.go`).
 ## Obligation read (`ObligationReader`, #6184)
 
 `ObligationReader.ReadObligationRows(ctx, ObligationQuery{RunID, Category,
-ActSequence, Recipient, Limit})` (`obligation_read.go`) returns one notice
-obligation's newest `Limit` rows above its act, ascending: `run_id`,
+ActSequence, Recipient, Limit, PinPhases})` (`obligation_read.go`) returns one
+notice obligation's newest `Limit` rows above its act, ascending: `run_id`,
 `category`, `sequence > act`, the payload's `act_sequence` and, when set, its
-`recipient`. It is a per-run pool read on `audit_entries_run_seq_idx` (no
+`recipient`. It ALSO returns the newest row of each `PinPhases` payload phase
+wherever it lies (at most `ObligationPinMax`; no duplicate when it is inside
+the window), so a fold that reads such a row (the notice legacy fold's
+exhausted marker and newest failed row, #6184 C2) is the same on a bounded
+and a full read. It is a per-run pool read on `audit_entries_run_seq_idx` (no
 migration, no `row_security` change, like the `ListForRunByCategory` it
-replaces). A nil run, an empty category, `ActSequence <= 0` or `Limit`
-outside 1..`SequenceReadMaxLimit` is `ErrInvalidObligationQuery` before any
-query. The tx-bound guard reader answers it for the locked run only
+replaces); each pinned row is a `LIMIT 1` walk down that index. A nil run, an
+empty category, `ActSequence <= 0`, `Limit` outside 1..`SequenceReadMaxLimit`
+or more than `ObligationPinMax` (or an empty) pinned phase is
+`ErrInvalidObligationQuery` before any query. The tx-bound guard reader answers it for the locked run only
 (`ErrGuardReaderRunScope` otherwise). The decorator forwards it. Callers
 without the capability filter `ListForRunByCategory` the same way in Go.
 

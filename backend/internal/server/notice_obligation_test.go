@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
 )
 
 // notice_obligation_test.go covers the shared notice-obligation model (#6184,
@@ -87,7 +88,25 @@ func (a *noticeStampAudit) ReadObligationRows(ctx context.Context, q audit.Oblig
 		out = append(out, e)
 	}
 	if len(out) > q.Limit {
-		out = out[len(out)-q.Limit:]
+		// The window plus the newest row of each pinned phase, ascending.
+		cut := len(out) - q.Limit
+		pin := map[int]bool{}
+		for _, phase := range q.PinPhases {
+			for i := len(out) - 1; i >= 0; i-- {
+				var p map[string]any
+				if json.Unmarshal(out[i].Payload, &p) == nil && p["phase"] == phase {
+					pin[i] = i < cut
+					break
+				}
+			}
+		}
+		var kept []*audit.Entry
+		for i, e := range out {
+			if i >= cut || pin[i] {
+				kept = append(kept, e)
+			}
+		}
+		out = kept
 	}
 	return out, nil
 }
@@ -298,6 +317,130 @@ func TestFoldNotice_LegacyIndependentOfReadWindow(t *testing.T) {
 	}
 }
 
+// c2Row is one row of a C2 window-independence history: phase, its error
+// class, and whether it answers the previous claim.
+type c2Row struct {
+	phase, class string
+	answers      bool
+}
+
+// c2Histories are the #6184 D74 item i histories (approval condition C2):
+//
+//	(a) a message_invalid failure, then exhausted (an older replica's marker),
+//	    then 33 outcome-less claims: refused.
+//	(b) exhausted older than the newest 32 rows, the newest failed outcome
+//	    message_invalid: refused.
+//	(c) the same as (b) with send_failed: owed.
+//
+// Each is longer than the 32-row window, so only the pinned rows carry the
+// exhausted marker and (in (a)) the newest failed row into a bounded read.
+var c2Histories = []struct {
+	name     string
+	rows     []c2Row
+	refused  bool
+	hideBoth bool // the window holds neither the exhausted nor the failed row
+}{
+	{"(a) message_invalid, exhausted, 33 outcome-less claims", func() []c2Row {
+		rs := []c2Row{{phase: holdNoticePhaseClaimed}, {phase: holdNoticePhaseFailed, class: holdNoticeErrorClassInvalid, answers: true},
+			{phase: holdNoticePhaseExhausted}}
+		for range 33 {
+			rs = append(rs, c2Row{phase: holdNoticePhaseClaimed})
+		}
+		return rs
+	}(), true, true},
+	{"(b) exhausted outside the window, newest failed message_invalid", c2Tail(holdNoticeErrorClassInvalid), true, false},
+	{"(c) exhausted outside the window, newest failed send_failed", c2Tail(holdNoticeErrorClassSend), false, false},
+}
+
+// c2Tail: 5 send_failed pairs, exhausted, 16 send_failed pairs, then one pair
+// failed with class (34 rows after the marker).
+func c2Tail(class string) []c2Row {
+	pair := func(c string) []c2Row {
+		return []c2Row{{phase: holdNoticePhaseClaimed}, {phase: holdNoticePhaseFailed, class: c, answers: true}}
+	}
+	var rs []c2Row
+	for range 5 {
+		rs = append(rs, pair(holdNoticeErrorClassSend)...)
+	}
+	rs = append(rs, c2Row{phase: holdNoticePhaseExhausted})
+	for range 16 {
+		rs = append(rs, pair(holdNoticeErrorClassSend)...)
+	}
+	return append(rs, pair(class)...)
+}
+
+// c2Payloads renders a history as payload maps (attempts numbered in claim
+// order, each outcome naming the claim it answers) and calls add for each.
+func c2Payloads(rows []c2Row, add func(p map[string]any) int64) {
+	attempt, lastClaim := 0, int64(0)
+	for _, r := range rows {
+		p := map[string]any{"phase": r.phase}
+		switch r.phase {
+		case holdNoticePhaseClaimed:
+			attempt++
+			p["attempt"] = attempt
+		case holdNoticePhaseExhausted:
+			p["attempt"] = attempt
+		default:
+			p["attempt"], p["claim_sequence"], p["error_class"] = attempt, lastClaim, r.class
+		}
+		seq := add(p)
+		if r.phase == holdNoticePhaseClaimed {
+			lastClaim = seq
+		}
+	}
+}
+
+// TestFoldNotice_PinnedReadFoldsLikeFull decides D74 item i at the model: each
+// C2 history folds the SAME on the full read and on the bounded read (the Go
+// fallback filter here; the store SQL in audit's
+// TestReadObligationRows_PinsNewestPhaseRows), and the bounded window alone
+// holds no exhausted row. Counterfactual: drop the pin (PinPhases nil, or the
+// fallback's pinned rows) -> (a) and (b) fold owed on the bounded read: RED.
+func TestFoldNotice_PinnedReadFoldsLikeFull(t *testing.T) {
+	act := int64(5)
+	for _, h := range c2Histories {
+		t.Run(h.name, func(t *testing.T) {
+			var entries []*audit.Entry
+			seq := act
+			c2Payloads(h.rows, func(p map[string]any) int64 {
+				seq++
+				p["act_sequence"] = act
+				raw, _ := json.Marshal(p)
+				entries = append(entries, &audit.Entry{Sequence: seq, Timestamp: noticeT0.Add(-3 * time.Hour), Category: CategoryWatchActNotice, Payload: raw})
+				return seq
+			})
+			q := watchActNoticeQuery(uuid.New(), act)
+			full := foldNotice(noticeRowsOf(entries, CategoryWatchActNotice, act, ""))
+			bare := q
+			bare.PinPhases = nil
+			window, err := noticeObligationRows(context.Background(), staticChainReader(entries), bare)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if w := foldNotice(noticeRowsOf(window, CategoryWatchActNotice, act, "")); w.legacy || (h.hideBoth && w.failed) {
+				t.Fatalf("fixture: the bare 32-row window still holds the pinned rows (%+v)", w)
+			}
+			pinned, err := noticeObligationRows(context.Background(), staticChainReader(entries), q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(pinned) > noticeObligationReadLimit+len(noticePinPhases) {
+				t.Fatalf("bounded read returned %d rows, want at most %d", len(pinned), noticeObligationReadLimit+len(noticePinPhases))
+			}
+			bounded := foldNotice(noticeRowsOf(pinned, CategoryWatchActNotice, act, ""))
+			for name, st := range map[string]noticeState{"full": full, "bounded": bounded} {
+				if st.refused != h.refused || st.owed() == h.refused {
+					t.Errorf("%s read: refused=%v, want %v (%+v)", name, st.refused, h.refused, st)
+				}
+			}
+			if full.claims != bounded.claims || full.legacy != bounded.legacy || full.lastErrorClass != bounded.lastErrorClass {
+				t.Errorf("full %+v and bounded %+v folds differ", full, bounded)
+			}
+		})
+	}
+}
+
 // staticChainReader serves fixed rows (no ObligationReader: the Go filter).
 type staticChainReader []*audit.Entry
 
@@ -335,6 +478,76 @@ func TestNoticeClaimAdmits(t *testing.T) {
 	if !noticeErrorTerminal(holdNoticeErrorClassInvalid) || noticeErrorTerminal(holdNoticeErrorClassSend) || noticeErrorTerminal(noticeErrorClassLeaseShort) {
 		t.Error("noticeErrorTerminal must be true for message_invalid only")
 	}
+}
+
+// deadlineSender records each send's context deadline, mapped back onto the
+// fixture's clock: clock-at-send + time remaining on the wall clock.
+type deadlineSender struct {
+	inner holdNoticeSender
+	clock func() time.Time
+	ends  []time.Time
+}
+
+func (d *deadlineSender) Send(ctx context.Context, p crewmessage.SendParams) (*crewmessage.Row, error) {
+	dl, ok := ctx.Deadline()
+	if !ok {
+		return nil, errors.New("send context carries no deadline")
+	}
+	d.ends = append(d.ends, d.clock().Add(time.Until(dl)))
+	return d.inner.Send(ctx, p)
+}
+
+// TestNoticeSendDeadline_AbsoluteAcrossPause decides D74 item ii on both
+// engines: noticeAfterSendDeadline pauses 60 s (on the fixture clock) after
+// the send deadline is fixed and before the send's context exists, and the
+// send context still ends no later than stamp + lease - noticeSendMargin.
+// Counterfactual: context.WithTimeout(ctx, budget) from the duration computed
+// before the pause -> the send ends at stamp + 150 s: RED.
+func TestNoticeSendDeadline_AbsoluteAcrossPause(t *testing.T) {
+	const pause = 60 * time.Second
+	const slack = time.Second // wall time the test itself takes
+	t.Run("hold", func(t *testing.T) {
+		f := newHoldNoticeFixture(t)
+		r := f.newRun()
+		set := f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r", holdNoticeWatchSet("r", "", 0, nil))
+		stamp := f.clock()
+		prev := noticeAfterSendDeadline
+		noticeAfterSendDeadline = func(context.Context, string) { f.advance(pause) }
+		t.Cleanup(func() { noticeAfterSendDeadline = prev })
+		ds := &deadlineSender{inner: f.sender, clock: f.clock}
+		d := f.s.deliverHoldNotice(context.Background(), ds, r, holdNoticeObligations([]*audit.Entry{set}, nil, nil)[0])
+		if d.Phase != holdNoticePhaseSent || len(ds.ends) != 1 {
+			t.Fatalf("delivery %+v, sends %d: want one send", d, len(ds.ends))
+		}
+		if limit := noticeSendDeadline(stamp); ds.ends[0].After(limit.Add(slack)) {
+			t.Fatalf("send context ends at stamp+%v, past stamp+lease-margin (%v)", ds.ends[0].Sub(stamp), limit.Sub(stamp))
+		}
+	})
+	t.Run("watch", func(t *testing.T) {
+		w := newWatchActFixture(t)
+		r := w.newRun()
+		act := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", r.ID, w.clock(), "r", []uuid.UUID{r.ID})
+		stamp := w.clock()
+		prev := noticeAfterSendDeadline
+		noticeAfterSendDeadline = func(context.Context, string) { w.advance(pause) }
+		t.Cleanup(func() { noticeAfterSendDeadline = prev })
+		var ends []time.Time
+		w.setSend(func(ctx context.Context, p crewmessage.SendParams) (int64, error) {
+			dl, ok := ctx.Deadline()
+			if !ok {
+				return 0, errors.New("send context carries no deadline")
+			}
+			ends = append(ends, w.clock().Add(time.Until(dl)))
+			return w.fakeSend(ctx, p)
+		})
+		rep, err := w.s.deliverWatchActNotices(context.Background(), act, nil, nil)
+		if err != nil || len(rep.Deliveries) != 1 || rep.Deliveries[0].Phase != holdNoticePhaseSent || len(ends) != 1 {
+			t.Fatalf("rep %+v err %v sends %d: want one send", rep, err, len(ends))
+		}
+		if limit := noticeSendDeadline(stamp); ends[0].After(limit.Add(slack)) {
+			t.Fatalf("send context ends at stamp+%v, past stamp+lease-margin (%v)", ends[0].Sub(stamp), limit.Sub(stamp))
+		}
+	})
 }
 
 func TestNoticeSendBudgetAndOutcomeDeadline(t *testing.T) {

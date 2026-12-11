@@ -1693,6 +1693,161 @@ func TestWatchActNotice_LegacyExhaustedReopens(t *testing.T) {
 	})
 }
 
+// C2 window independence (D74 item i), watch engine: for each c2Histories
+// history the sweep's discovery (the bulk read: the pair's full history)
+// and the inline delivery's bounded pre-read fold the same. (a) and (b) are
+// refused by both, with no claim and no send; (c) is owed and sent. This runs
+// the Go fallback read (the fixture's audit fake has no ObligationReader).
+// Counterfactual: drop the pin (watchActNoticeQuery PinPhases nil) -> the
+// delivery claims and sends (a) and (b): RED.
+func TestWatchActNotice_C2BoundedReadAgreesWithSweep(t *testing.T) {
+	for _, h := range c2Histories {
+		t.Run(h.name, func(t *testing.T) {
+			seedOne := func(w *watchActFixture) (*audit.Entry, uuid.UUID) {
+				r := w.newRun()
+				old := w.clock().Add(-3 * time.Hour)
+				act := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", r.ID, old, "r", []uuid.UUID{r.ID})
+				c2Payloads(h.rows, func(p map[string]any) int64 {
+					p["act_sequence"], p["act_category"] = act.Sequence, CategoryMergeQueuePromoted
+					return w.aud.seed(t, r.ID, CategoryWatchActNotice, old, runDispatchHoldSystemActor, p).Sequence
+				})
+				return act, r.ID
+			}
+			wantSends := 1
+			if h.refused {
+				wantSends = 0
+			}
+			// The sweep: discovery folds the full history.
+			w := newWatchActFixture(t)
+			act, rcpt := seedOne(w)
+			claimsBefore := w.phases(rcpt, act.Sequence)[holdNoticePhaseClaimed]
+			tick := w.sweepOnce(newWatchActSweepState())
+			if n := len(w.sender.all()); n != wantSends || (h.refused && tick.Attempts != 0) {
+				t.Fatalf("sweep: sends = %d attempts = %d, want %d sends (refused %v)", n, tick.Attempts, wantSends, h.refused)
+			}
+			// The inline delivery: the bounded pre-read and the locked read.
+			w2 := newWatchActFixture(t)
+			act2, rcpt2 := seedOne(w2)
+			rep, err := w2.s.deliverWatchActNotices(context.Background(), act2, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := holdNoticePhaseSent
+			if h.refused {
+				want = noticePhaseRefused
+			}
+			if len(rep.Deliveries) != 1 || rep.Deliveries[0].Phase != want || len(w2.sender.all()) != wantSends {
+				t.Fatalf("delivery: %+v sends = %d, want %s with %d sends (the sweep's fold)", rep.Deliveries, len(w2.sender.all()), want, wantSends)
+			}
+			if h.refused && w2.phases(rcpt2, act2.Sequence)[holdNoticePhaseClaimed] != claimsBefore {
+				t.Fatalf("delivery claimed a refused obligation: %v", w2.phases(rcpt2, act2.Sequence))
+			}
+		})
+	}
+}
+
+// D74 item iii (watch): an inline caller's claim is in flight when the
+// sweep discovers it, and its FAILED outcome lands AFTER discovery. The pair
+// is deferred only until the claim's wakeAt (stamp + backoff(1) = 30 s), so
+// the first tick after the durable retry_at (+65 s) retries it and sends.
+// Counterfactual: defer until stamp + lease (wakeAt = stamp + max(lease,
+// backoff)) -> not due at +65 s, nothing sent: RED.
+func TestWatchActNoticeSweep_FailureAfterDiscoveryRetriedAtDurableDue(t *testing.T) {
+	w := newWatchActFixture(t)
+	r := w.newRun()
+	act := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", r.ID, w.clock().Add(-2*time.Minute), "r", []uuid.UUID{r.ID})
+	stamp := w.clock()
+	claim := w.seedNotice(t, r.ID, stamp, watchActNoticePayload{Phase: holdNoticePhaseClaimed, ActSequence: act.Sequence, Attempt: 1})
+	w.advance(5 * time.Second)
+	st := newWatchActSweepState()
+	if tick := w.sweepOnce(st); tick.Attempts != 0 || len(w.sender.all()) != 0 {
+		t.Fatalf("tick 1 = %+v, sends %d; want no attempt inside the claim's lease", tick, len(w.sender.all()))
+	}
+	retry := stamp.Add(noticeRetryBackoff(1))
+	w.seedNotice(t, r.ID, stamp.Add(6*time.Second), watchActNoticePayload{Phase: holdNoticePhaseFailed, ActSequence: act.Sequence, Attempt: 1,
+		ClaimSequence: claim.Sequence, ErrorClass: holdNoticeErrorClassSend, RetryAt: &retry})
+	w.advance(time.Minute) // stamp + 65 s: the first tick after retry_at
+	tick := w.sweepOnce(st)
+	if ph := w.phases(r.ID, act.Sequence); ph[holdNoticePhaseSent] != 1 || tick.Claims != 1 {
+		t.Fatalf("tick 2 = %+v, phases %v; want the retry sent on the first tick after its retry_at", tick, ph)
+	}
+}
+
+// D74 item iii (watch): a returned row with an EARLIER retry_at overrides a
+// LATER park deadline. r1 is parked until +30 m having seen no rows; an
+// inline caller then claims and fails it (retry_at in the past). r2, an
+// unparked pair of the same act, pins the bulk-read floor, so the tick reads
+// r1's newer rows, drops the park (refresh) and retries r1 at once.
+// Counterfactual: refresh never drops -> r1 waits until +30 m: RED.
+func TestWatchActNoticeSweep_NewerRowOverridesLaterPark(t *testing.T) {
+	w := newWatchActFixture(t)
+	r1, r2 := w.newRun(), w.newRun()
+	act := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", r1.ID, w.clock().Add(-2*time.Minute), "r", []uuid.UUID{r1.ID, r2.ID})
+	st := newWatchActSweepState()
+	key := watchActNoticeKey(act.Sequence, r1.ID)
+	st.park.parkUntil(context.Background(), nil, key, noticeParkClaimAppendFailed, w.clock().Add(30*time.Minute), nil)
+	st.park.see(key, 0)
+	c := w.seedNotice(t, r1.ID, w.clock().Add(-time.Minute), watchActNoticePayload{Phase: holdNoticePhaseClaimed, ActSequence: act.Sequence, Attempt: 1})
+	w.seedNotice(t, r1.ID, w.clock().Add(-time.Minute), watchActNoticePayload{Phase: holdNoticePhaseFailed, ActSequence: act.Sequence, Attempt: 1,
+		ClaimSequence: c.Sequence, ErrorClass: holdNoticeErrorClassSend})
+	tick := w.sweepOnce(st)
+	if ph := w.phases(r1.ID, act.Sequence); ph[holdNoticePhaseSent] != 1 {
+		t.Fatalf("tick = %+v, r1 phases %v; want the newer failed row's earlier retry_at to override the park", tick, ph)
+	}
+}
+
+// watchSlowReadAudit fails the notice read of the runs in fail after
+// advancing the fixture clock by noticeClaimTimeout: a pre-read that times
+// out, on the clock the tick's wall budget reads (no real sleep).
+type watchSlowReadAudit struct {
+	*holdNoticeAudit
+	fail    map[uuid.UUID]bool
+	advance func(time.Duration)
+}
+
+func (a *watchSlowReadAudit) ListForRunByCategory(ctx context.Context, runID uuid.UUID, category string) ([]*audit.Entry, error) {
+	if category == CategoryWatchActNotice && a.fail[runID] {
+		a.advance(noticeClaimTimeout)
+		return nil, context.DeadlineExceeded
+	}
+	return a.holdNoticeAudit.ListForRunByCategory(ctx, runID, category)
+}
+
+// D74 item v: the two OLDEST fresh pairs' pre-reads time out (30 s each on
+// the tick's clock), and a third healthy pair follows them. Tick 1 spends the
+// 45 s wall budget on the two (both parked, read_failed) and defers the
+// healthy one; tick 2, a minute later, schedules the healthy pair FRESH ahead
+// of the two parked retries and sends it. Bound: sent by tick 2.
+// Counterfactual: no park on a pre-read failure -> the two stay the oldest
+// fresh pairs, fill every tick's wall budget, and the healthy pair is never
+// sent: RED.
+func TestWatchActNoticeSweep_SlowPreReadFailuresParkAndHealthyProgresses(t *testing.T) {
+	w := newWatchActFixture(t)
+	bad1, bad2, good := w.newRun(), w.newRun(), w.newRun()
+	act := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", bad1.ID, w.clock().Add(-2*time.Minute), "r",
+		[]uuid.UUID{bad1.ID, bad2.ID, good.ID})
+	w.s.cfg.AuditRepo = &watchSlowReadAudit{holdNoticeAudit: w.aud, fail: map[uuid.UUID]bool{bad1.ID: true, bad2.ID: true}, advance: w.advance}
+	st := newWatchActSweepState()
+	tick := w.sweepOnce(st)
+	if tick.Parked != 2 || tick.Deferred != 1 || len(w.sender.all()) != 0 {
+		t.Errorf("tick 1 = %+v, sends %d; want the two slow pairs parked and the healthy one deferred", tick, len(w.sender.all()))
+	}
+	if !strings.Contains(w.log.String(), "reason=read_failed") {
+		t.Errorf("want a read_failed park line:\n%s", w.log.String())
+	}
+	sentBy := 0
+	for i := 2; i <= 4 && sentBy == 0; i++ {
+		w.advance(WatchActNoticeSweepInterval)
+		w.sweepOnce(st)
+		if w.phases(good.ID, act.Sequence)[holdNoticePhaseSent] == 1 {
+			sentBy = i
+		}
+	}
+	if sentBy != 2 {
+		t.Fatalf("healthy pair sent by tick %d (0 = not within 4 ticks), want tick 2", sentBy)
+	}
+}
+
 // (9) FreshNotStarved (watch): 250 older pairs whose sends fail and are due,
 // plus one fresh healthy pair past its 60 s grace: the fresh pair is sent on
 // that tick. Counterfactual (CF2a): merge the classes by Order only -> the
