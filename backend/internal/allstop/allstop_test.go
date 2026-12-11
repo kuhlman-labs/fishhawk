@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -713,4 +714,546 @@ func newProbePool(ctx context.Context, t *testing.T, admin *pgxpool.Pool, dbURL 
 		t.Fatalf("probe rolsuper=%v rolbypassrls=%v, want false/false", super, bypass)
 	}
 	return probe
+}
+
+// ---- Watch verbs (#6185) ----
+
+const watchSubject = "watch:seat-subject"
+
+func watchOwner(gen int) *WatchOwner {
+	return &WatchOwner{SeatID: "seat-" + fmt.Sprint(gen), Generation: gen}
+}
+
+func tp(t time.Time) *time.Time { return &t }
+
+// watchEngageEv builds a watch-owned engage event BY CONSTRUCTION.
+func watchEngageEv(id string, partition *uuid.UUID, gen int, exp time.Time) Event {
+	return Event{Kind: CategoryEngaged, Repo: testRepo, StopID: id, Partition: partition,
+		Reason: "watch reason", OwnerSubject: watchSubject, OwnerKind: "agent", ExpiresAt: tp(exp),
+		SeatID: "seat-" + fmt.Sprint(gen), SeatGeneration: gen}
+}
+
+func watchEngageIn(partition *uuid.UUID, exp *time.Time, max time.Duration) EngageInput {
+	return EngageInput{Repo: testRepo, Actor: watchSubject, ActorKind: "agent", Agent: true,
+		Partition: partition, Reason: "freeze", ExpiresAt: exp, Now: t0,
+		Watch: watchOwner(1), WatchMaxExpiry: max}
+}
+
+func watchReleaseIn(id string, partition *uuid.UUID, gen int) ReleaseInput {
+	return ReleaseInput{Repo: testRepo, StopID: id, Actor: watchSubject, ActorKind: "agent", Agent: true,
+		Partition: partition, Acknowledgment: "ack", Watch: watchOwner(gen)}
+}
+
+func TestEngage_WatchExpiryBound(t *testing.T) {
+	max := DefaultWatchMaxExpiry
+	cases := []struct {
+		name string
+		exp  *time.Time
+		max  time.Duration
+		want error
+	}{
+		{"nil expiry", nil, max, ErrWatchExpiryRequired},
+		{"zero bound", tp(t0.Add(time.Hour)), 0, ErrWatchBoundInvalid},
+		{"negative bound", tp(t0.Add(time.Hour)), -time.Hour, ErrWatchBoundInvalid},
+		{"past", tp(t0.Add(-time.Second)), max, ErrExpiryNotFuture},
+		{"now", tp(t0), max, ErrExpiryNotFuture},
+		{"exactly max", tp(t0.Add(max)), max, nil},
+		{"max plus 1s", tp(t0.Add(max + time.Second)), max, ErrWatchExpiryTooFar},
+		{"30h under default", tp(t0.Add(30 * time.Hour)), max, ErrWatchExpiryTooFar},
+		{"30h under a non-default 48h", tp(t0.Add(30 * time.Hour)), 48 * time.Hour, nil},
+	}
+	for _, c := range cases {
+		err := CheckWatchExpiry(c.exp, t0, c.max)
+		if (c.want == nil) != (err == nil) || (c.want != nil && !errors.Is(err, c.want)) {
+			t.Errorf("%s: CheckWatchExpiry = %v, want %v", c.name, err, c.want)
+		}
+		ev, err := Engage(State{}, watchEngageIn(nil, c.exp, c.max))
+		if c.want != nil {
+			if !errors.Is(err, c.want) || ev.Kind != "" {
+				t.Errorf("%s: Engage = (%+v, %v), want the zero event and %v", c.name, ev, err, c.want)
+			}
+			continue
+		}
+		if err != nil || ev.ExpiresAt == nil || !ev.ExpiresAt.Equal(*c.exp) {
+			t.Errorf("%s: Engage = (%+v, %v), want an engage expiring at %v", c.name, ev, err, c.exp)
+		}
+	}
+	// A human engage is not bounded by the watch setting.
+	if _, err := Engage(State{}, EngageInput{Repo: testRepo, Actor: "github:h", Reason: "r", Now: t0,
+		ExpiresAt: tp(t0.Add(30 * 24 * time.Hour))}); err != nil {
+		t.Fatalf("human engage 30d ahead: %v, want admitted", err)
+	}
+}
+
+func TestEngage_WatchOwnerInvalid(t *testing.T) {
+	exp := tp(t0.Add(time.Hour))
+	for name, w := range map[string]*WatchOwner{
+		"empty seat id":  {SeatID: "", Generation: 1},
+		"blank seat id":  {SeatID: "  ", Generation: 1},
+		"generation 0":   {SeatID: "s", Generation: 0},
+		"generation < 0": {SeatID: "s", Generation: -1},
+	} {
+		in := watchEngageIn(nil, exp, time.Hour)
+		in.Watch = w
+		if _, err := Engage(State{}, in); !errors.Is(err, ErrWatchOwnerInvalid) {
+			t.Errorf("%s: engage err = %v, want ErrWatchOwnerInvalid", name, err)
+		}
+		rin := watchReleaseIn("x", nil, 1)
+		rin.Watch = w
+		if _, err := Release(State{}, rin); !errors.Is(err, ErrWatchOwnerInvalid) {
+			t.Errorf("%s: release err = %v, want ErrWatchOwnerInvalid", name, err)
+		}
+	}
+	// A WatchOwner on a non-agent actor is a programming error, refused.
+	in := watchEngageIn(nil, exp, time.Hour)
+	in.Agent = false
+	if _, err := Engage(State{}, in); !errors.Is(err, ErrWatchOwnerInvalid) {
+		t.Errorf("non-agent with Watch: engage err = %v, want ErrWatchOwnerInvalid", err)
+	}
+}
+
+func TestEngage_AgentWithoutWatchRefused(t *testing.T) {
+	in := watchEngageIn(nil, tp(t0.Add(time.Hour)), time.Hour)
+	in.Watch = nil
+	if _, err := Engage(State{}, in); !errors.Is(err, ErrActorIsAgent) {
+		t.Fatalf("agent without Watch: engage err = %v, want ErrActorIsAgent", err)
+	}
+	st := stateWith(t, watchEngageEv("w1", nil, 1, t0.Add(time.Hour)))
+	rin := watchReleaseIn("w1", nil, 1)
+	rin.Watch = nil
+	if _, err := Release(st, rin); !errors.Is(err, ErrActorIsAgent) {
+		t.Fatalf("agent without Watch: release err = %v, want ErrActorIsAgent", err)
+	}
+}
+
+func TestEngage_WatchRecordsSeatAndNoticeRuns(t *testing.T) {
+	runs := []uuid.UUID{uuid.New(), uuid.New()}
+	in := watchEngageIn(uid("A"), tp(t0.Add(time.Hour)), time.Hour)
+	in.NoticeRuns = runs
+	ev, err := Engage(State{}, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev.SeatID != "seat-1" || ev.SeatGeneration != 1 || fmt.Sprint(ev.NoticeRuns) != fmt.Sprint(runs) {
+		t.Fatalf("watch engage event = %+v, want seat-1/1 and notice runs %v", ev, runs)
+	}
+	runs[0] = uuid.Nil
+	if ev.NoticeRuns[0] == uuid.Nil {
+		t.Fatal("event NoticeRuns aliases the input slice, want a copy")
+	}
+	// A human engage never records watch fields, even if handed notice runs.
+	hev, err := Engage(State{}, EngageInput{Repo: testRepo, Actor: "github:h", Reason: "r", Now: t0, NoticeRuns: runs})
+	if err != nil || hev.watchAct() || hev.NoticeRuns != nil {
+		t.Fatalf("human engage = (%+v, %v), want no watch fields", hev, err)
+	}
+}
+
+func TestRelease_WatchOwnerReleases(t *testing.T) {
+	a := uid("A")
+	exp := t0.Add(3 * time.Hour)
+	st := stateWith(t, watchEngageEv("w1", a, 1, exp))
+	in := watchReleaseIn("w1", a, 1)
+	in.NoticeRuns = []uuid.UUID{uuid.New()}
+	ev, err := Release(st, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev.ReleaseBasis != BasisOwner || !ev.IdentityVerified || ev.SeatGeneration != 1 || ev.SeatID != "seat-1" ||
+		len(ev.NoticeRuns) != 1 || ev.StopExpiresAt == nil || !ev.StopExpiresAt.Equal(exp) {
+		t.Fatalf("watch release = %+v, want basis owner, verified, seat-1/1, one notice run, stop_expires_at %v", ev, exp)
+	}
+}
+
+func TestRelease_WatchReplacementGenerationRefused(t *testing.T) {
+	a := uid("A")
+	st := stateWith(t, watchEngageEv("w1", a, 1, t0.Add(time.Hour)))
+	// Same subject, same partition; only the generation differs.
+	ev, err := Release(st, watchReleaseIn("w1", a, 2))
+	if !errors.Is(err, ErrWatchStopNotOwned) || ev.Kind != "" {
+		t.Fatalf("gen-2 release of a gen-1 stop = (%+v, %v), want ErrWatchStopNotOwned and no event", ev, err)
+	}
+	if !WatchOwns(st.Engaged[0], watchSubject, a, *watchOwner(1)) {
+		t.Fatal("WatchOwns(gen 1) = false, want the engaging generation to own the stop")
+	}
+	if WatchOwns(st.Engaged[0], watchSubject, uid("B"), *watchOwner(1)) || WatchOwns(st.Engaged[0], "watch:other", a, *watchOwner(1)) {
+		t.Fatal("WatchOwns true for another partition or subject")
+	}
+}
+
+func TestRelease_WatchCannotReleaseHumanStop(t *testing.T) {
+	a := uid("A")
+	// A human-owned stop whose owner subject and partition equal the watch's,
+	// BY CONSTRUCTION: only WatchOwned() differs.
+	st := stateWith(t, engageEv("h1", a, watchSubject, "r"))
+	if _, err := Release(st, watchReleaseIn("h1", a, 1)); !errors.Is(err, ErrWatchStopNotOwned) {
+		t.Fatalf("watch release of a human stop: err = %v, want ErrWatchStopNotOwned", err)
+	}
+}
+
+func TestRelease_WatchNeverUsesCaptainTier(t *testing.T) {
+	a := uid("A")
+	st := stateWith(t, engageEv("h1", a, "github:h", "r"), watchEngageEv("w2", a, 2, t0.Add(time.Hour)))
+	for _, auth := range []ReleaseAuthority{AuthoritySittingCaptain, AuthorityPredicateVerified, AuthorityPredicateUnverified} {
+		for _, id := range []string{"h1", "w2"} {
+			in := watchReleaseIn(id, a, 1)
+			in.Authority = auth
+			if _, err := Release(st, in); !errors.Is(err, ErrWatchStopNotOwned) {
+				t.Errorf("watch gen 1 with authority %d releasing %s: err = %v, want ErrWatchStopNotOwned", auth, id, err)
+			}
+		}
+	}
+}
+
+func TestRelease_HumanReleasesWatchStopNeedsCaptainTier(t *testing.T) {
+	a := uid("A")
+	st := stateWith(t, watchEngageEv("w1", a, 1, t0.Add(time.Hour)))
+	// A non-watch release naming the watch's own subject and partition, BY
+	// CONSTRUCTION, is never the owner of a watch stop.
+	in := releaseIn("w1", watchSubject, a, AuthorityNone)
+	if _, err := Release(st, in); !errors.Is(err, ErrReleaseForbidden) {
+		t.Fatalf("non-watch release of a watch stop without captain tier: err = %v, want ErrReleaseForbidden", err)
+	}
+	capIn := releaseIn("w1", "github:cap", a, AuthoritySittingCaptain)
+	ev, err := Release(st, capIn)
+	if err != nil || ev.ReleaseBasis != BasisCaptain || ev.watchAct() || ev.StopExpiresAt != nil || ev.NoticeRuns != nil {
+		t.Fatalf("captain release of a watch stop = (%+v, %v), want basis captain and no watch fields", ev, err)
+	}
+}
+
+func TestPayload_HumanRowsByteIdentical(t *testing.T) {
+	exp := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	eng := Event{Kind: CategoryEngaged, Repo: testRepo, StopID: "s1", Reason: "r", OwnerSubject: "github:o", OwnerKind: "user", ExpiresAt: &exp}
+	rel := Event{Kind: CategoryReleased, Repo: testRepo, StopID: "s1", ReleaserSubject: "github:c", ReleaserKind: "user",
+		ReleaseBasis: BasisCaptain, IdentityVerified: true, ReleaserPartition: uid("A"), CrossPartition: true,
+		StopReason: "r", Acknowledgment: "ack", NoticeTo: "github:o", NoticeToKind: "user"}
+	want := map[string]string{
+		"engage":  `{"repo":"acme/widgets","stop_id":"s1","reason":"r","owner_subject":"github:o","owner_kind":"user","expires_at":"2026-12-02T00:00:00Z"}`,
+		"release": `{"repo":"acme/widgets","stop_id":"s1","releaser_subject":"github:c","releaser_kind":"user","release_basis":"captain","identity_verified":true,"releaser_partition":"` + uid("A").String() + `","cross_partition":true,"stop_reason":"r","acknowledgment":"ack","notice_to":"github:o","notice_to_kind":"user"}`,
+	}
+	for name, ev := range map[string]Event{"engage": eng, "release": rel} {
+		got, err := ev.Payload()
+		if err != nil || string(got) != want[name] {
+			t.Errorf("%s payload =\n%s (%v)\nwant\n%s", name, got, err, want[name])
+		}
+	}
+}
+
+func TestPayload_WatchRowsCarryNoticeRunsAndOriginalExpiry(t *testing.T) {
+	a := uid("A")
+	exp := t0.Add(5 * time.Hour)
+	runs := make([]uuid.UUID, 250)
+	for i := range runs {
+		runs[i] = uuid.New()
+	}
+	in := watchEngageIn(a, tp(exp), 24*time.Hour)
+	in.NoticeRuns = runs
+	ev, err := Engage(State{}, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := ev.Payload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ep engagePayload
+	if err := json.Unmarshal(body, &ep); err != nil || len(ep.NoticeRuns) != 250 || ep.SeatID != "seat-1" || ep.SeatGeneration != 1 {
+		t.Fatalf("engage payload: %d notice runs, seat %q/%d (%v); want all 250, seat-1/1", len(ep.NoticeRuns), ep.SeatID, ep.SeatGeneration, err)
+	}
+	if fmt.Sprint(ep.NoticeRuns) != fmt.Sprint(runs) {
+		t.Fatal("engage notice_runs changed order or content")
+	}
+	st := Derive(testRepo, []ChainEntry{{Sequence: 1, Category: CategoryEngaged, AccountID: a, Payload: body, Timestamp: t0}})
+	rin := watchReleaseIn(ev.StopID, a, 1)
+	rin.NoticeRuns = runs
+	rev, err := Release(st, rin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rbody, err := rev.Payload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rp releasePayload
+	if err := json.Unmarshal(rbody, &rp); err != nil || len(rp.NoticeRuns) != 250 || rp.StopExpiresAt == nil || !rp.StopExpiresAt.Equal(exp) ||
+		rp.SeatID != "seat-1" || rp.SeatGeneration != 1 {
+		t.Fatalf("release payload %s (%v): want 250 notice runs, stop_expires_at %v, seat-1/1", rbody, err, exp)
+	}
+}
+
+func TestPayload_RefusesMalformedWatchMarkers(t *testing.T) {
+	exp := t0
+	base := engageEv("s", nil, "github:o", "r")
+	cases := map[string]func(*Event){
+		"seat id without generation":        func(e *Event) { e.SeatID = "s" },
+		"generation without seat id":        func(e *Event) { e.SeatGeneration = 1 },
+		"notice runs on a human row":        func(e *Event) { e.NoticeRuns = []uuid.UUID{uuid.New()} },
+		"stop_expires_at on a human row":    func(e *Event) { e.StopExpiresAt = &exp },
+		"stop_expires_at on a watch engage": func(e *Event) { e.SeatID, e.SeatGeneration, e.StopExpiresAt = "s", 1, &exp },
+	}
+	for name, mut := range cases {
+		ev := base
+		mut(&ev)
+		if _, err := ev.Payload(); !errors.Is(err, ErrEventInvalid) {
+			t.Errorf("%s: Payload err = %v, want ErrEventInvalid", name, err)
+		}
+	}
+}
+
+func TestDerive_WatchOwner(t *testing.T) {
+	a := uid("A")
+	st := stateWith(t, watchEngageEv("w1", a, 3, t0.Add(time.Hour)), engageEv("h1", a, "github:h", "r"))
+	if len(st.Engaged) != 2 {
+		t.Fatalf("engaged = %+v", st.Engaged)
+	}
+	w, h := st.Engaged[0], st.Engaged[1]
+	if !w.WatchOwned() || w.OwnerSeatID != "seat-3" || w.OwnerSeatGeneration != 3 {
+		t.Fatalf("watch stop = %+v, want watch-owned seat-3/3", w)
+	}
+	if h.WatchOwned() || h.OwnerSeatID != "" || h.OwnerSeatGeneration != 0 {
+		t.Fatalf("human stop = %+v, want not watch-owned", h)
+	}
+}
+
+// ---- Apply on a caller's transaction (pgtest) ----
+
+func watchEngageApplyParams(partition *uuid.UUID, tx pgx.Tx, inLock func(context.Context, pgx.Tx) error) ApplyParams {
+	return ApplyParams{Partition: partition, Repo: testRepo, Actor: "github:o", ActorKind: audit.ActorUser,
+		Timestamp: time.Now().UTC(), Tx: tx, InLock: inLock}
+}
+
+func humanEngage(partition *uuid.UUID) func(State) (Event, error) {
+	return func(s State) (Event, error) {
+		return Engage(s, EngageInput{Repo: testRepo, Actor: "github:o", ActorKind: "user", Partition: partition, Reason: "r", Now: time.Now()})
+	}
+}
+
+func countCategory(t *testing.T, pool *pgxpool.Pool, cat string) int {
+	t.Helper()
+	var n int
+	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM audit_entries WHERE category = $1`, cat).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestStoreApply_TxSavepointNoSecondConnection(t *testing.T) {
+	dbURL := pgtest.NewURL(t)
+	cfg, err := pgxpool.ParseConfig(dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.MaxConns = 1
+	ctx := context.Background()
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	a := makeAccount(t, pool)
+	st := NewStore(pool)
+
+	for _, commit := range []bool{false, true} {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Runs before pool.Close (LIFO), so a failed assertion releases the
+		// pool's only connection instead of hanging Close.
+		t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+		if err := postgres.SetTenant(ctx, tx, a.String()); err != nil {
+			t.Fatal(err)
+		}
+		// The pool's only connection is held by tx: any second connection
+		// would block until this deadline.
+		actx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		var inLockTx pgx.Tx
+		applied, err := st.Apply(actx, watchEngageApplyParams(a, tx, func(_ context.Context, ltx pgx.Tx) error {
+			inLockTx = ltx
+			return nil
+		}), humanEngage(a))
+		cancel()
+		if err != nil {
+			t.Fatalf("Apply on the caller's tx (pool of one): %v", err)
+		}
+		if inLockTx == nil || inLockTx == tx {
+			t.Fatalf("InLock tx = %v, want a savepoint of the caller's tx", inLockTx)
+		}
+		if commit {
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := tx.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+		snap, err := st.Read(ctx, a, testRepo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, s := range snap.Engaged {
+			found = found || s.StopID == applied.Event.StopID
+		}
+		if found != commit {
+			t.Fatalf("commit=%v: stop recorded = %v; the append must ride the caller's transaction", commit, found)
+		}
+	}
+}
+
+func TestStoreApply_TxTenantMismatchRefused(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	ctx := context.Background()
+	a, b := makeAccount(t, pool), makeAccount(t, pool)
+	st := NewStore(pool)
+	cases := []struct {
+		name      string
+		guc       string
+		partition *uuid.UUID
+		want      error
+	}{
+		{"tx A, stop B", a.String(), b, ErrTxTenantMismatch},
+		{"tx A, untenanted stop", a.String(), nil, ErrTxTenantMismatch},
+		{"no tenant, stop A", "", a, ErrTxTenantMismatch},
+		{"tx A, stop A", a.String(), a, nil},
+		{"no tenant, untenanted stop", "", nil, nil},
+	}
+	for _, c := range cases {
+		before := countCategory(t, pool, CategoryEngaged)
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := postgres.SetTenant(ctx, tx, c.guc); err != nil {
+			t.Fatal(err)
+		}
+		inLock := 0
+		_, err = st.Apply(ctx, watchEngageApplyParams(c.partition, tx, func(context.Context, pgx.Tx) error { inLock++; return nil }), humanEngage(c.partition))
+		if cerr := tx.Commit(ctx); cerr != nil {
+			t.Fatalf("%s: commit: %v", c.name, cerr)
+		}
+		after := countCategory(t, pool, CategoryEngaged)
+		if c.want != nil {
+			if !errors.Is(err, c.want) || after != before || inLock != 0 {
+				t.Errorf("%s: err = %v, rows %d -> %d, InLock calls %d; want %v, nothing appended, InLock never run", c.name, err, before, after, inLock, c.want)
+			}
+			continue
+		}
+		if err != nil || after != before+1 {
+			t.Errorf("%s: err = %v, rows %d -> %d; want one engage appended", c.name, err, before, after)
+		}
+	}
+}
+
+var errInLockTest = errors.New("in-lock test failure")
+
+func TestStoreApply_InLockErrorRollsBack(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	ctx := context.Background()
+	a := makeAccount(t, pool)
+	st := NewStore(pool)
+	decided := 0
+	decide := func(s State) (Event, error) { decided++; return humanEngage(a)(s) }
+	failing := func(context.Context, pgx.Tx) error { return errInLockTest }
+
+	// Pool path.
+	if _, err := st.Apply(ctx, watchEngageApplyParams(a, nil, failing), decide); !errors.Is(err, errInLockTest) {
+		t.Fatalf("pool path: err = %v, want errInLockTest", err)
+	}
+	// Caller-tx path, then the caller COMMITS: the savepoint rollback leaves
+	// nothing behind.
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := postgres.SetTenant(ctx, tx, a.String()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Apply(ctx, watchEngageApplyParams(a, tx, failing), decide); !errors.Is(err, errInLockTest) {
+		t.Fatalf("tx path: err = %v, want errInLockTest", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("caller commit after a rolled-back savepoint: %v", err)
+	}
+	if n := countCategory(t, pool, CategoryEngaged); n != 0 || decided != 0 {
+		t.Fatalf("engage rows = %d, decide calls = %d; want 0 and 0", n, decided)
+	}
+
+	// The InLock error wins over a failing savepoint rollback: InLock closes
+	// the connection (as pgx does when a statement's deadline fires).
+	tx2, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := postgres.SetTenant(ctx, tx2, a.String()); err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.Apply(ctx, watchEngageApplyParams(a, tx2, func(ctx context.Context, ltx pgx.Tx) error {
+		_ = ltx.Conn().Close(ctx)
+		return errInLockTest
+	}), decide)
+	_ = tx2.Rollback(ctx)
+	if !errors.Is(err, errInLockTest) {
+		t.Fatalf("closed connection: err = %v, want errInLockTest to survive the failed savepoint rollback", err)
+	}
+	if !strings.Contains(err.Error(), "savepoint rollback also failed") {
+		t.Fatalf("closed connection: err = %v, want the failed rollback named", err)
+	}
+	if n := countCategory(t, pool, CategoryEngaged); n != 0 {
+		t.Fatalf("engage rows = %d, want 0", n)
+	}
+}
+
+func TestStoreApply_InLockRunsUnderRecordLock(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	ctx := context.Background()
+	a := makeAccount(t, pool)
+	st := NewStore(pool)
+
+	entered1 := make(chan struct{})
+	release1 := make(chan struct{})
+	var second atomic.Bool
+	errs := make(chan error, 2)
+	go func() {
+		_, err := st.Apply(ctx, watchEngageApplyParams(a, nil, func(context.Context, pgx.Tx) error {
+			close(entered1)
+			<-release1
+			return nil
+		}), humanEngage(a))
+		errs <- err
+	}()
+	<-entered1
+	go func() {
+		_, err := st.Apply(ctx, watchEngageApplyParams(a, nil, func(context.Context, pgx.Tx) error {
+			second.Store(true)
+			return nil
+		}), humanEngage(a))
+		errs <- err
+	}()
+	// Deterministic: wait until the second Apply is WAITING on an advisory
+	// lock (pg_locks), not on a timer.
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		var waiting int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the second Apply never waited on the record lock")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if second.Load() {
+		t.Fatal("the second Apply's InLock ran while the first held the record lock")
+	}
+	close(release1)
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !second.Load() {
+		t.Fatal("the second Apply's InLock never ran")
+	}
 }

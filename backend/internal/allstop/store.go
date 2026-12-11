@@ -46,17 +46,39 @@ var (
 	// partition than the one Apply locked and read. A release is written into
 	// the STOP's partition, so the caller must Apply there.
 	ErrEventPartitionMismatch = errors.New("allstop: event names a different partition than the one applied")
+	// ErrTxTenantMismatch refuses an Apply on a caller's transaction (ApplyParams.Tx)
+	// whose app.account_id setting is not the stop's partition: the append
+	// would be written, and the record read, under another tenant's scope.
+	// Nothing is appended.
+	ErrTxTenantMismatch = errors.New("allstop: the caller's transaction is not scoped to the stop's partition")
 )
 
 // ApplyParams scopes one Apply: the STOP's partition and repository whose
 // record is read and appended to, and the acting identity recorded as the
 // entry's actor.
+//
+// Tx, when set, is the caller's open transaction (the mergequeue
+// PromoteRequest.Tx precedent): Apply takes NO second connection, refuses
+// with ErrTxTenantMismatch unless the transaction's app.account_id is the
+// stop's partition, and runs its whole body inside a savepoint of Tx. The
+// append then commits or rolls back with the caller's transaction, and the
+// record lock is held until that transaction ends. The watch verbs pass the
+// seat transaction WithLiveSeat holds (#6185).
+//
+// InLock, when set, runs UNDER the record lock, after the fold is read and
+// derived and BEFORE decide: the watch verbs compute their notice audience
+// there. An InLock error rolls back with nothing appended and is returned
+// wrapped (errors.Is finds it). InLock may open its own nested savepoint on
+// the tx it is given; rolling that back keeps the record lock, which was
+// taken before it.
 type ApplyParams struct {
 	Partition *uuid.UUID
 	Repo      string
 	Actor     string
 	ActorKind audit.ActorKind
 	Timestamp time.Time
+	Tx        pgx.Tx
+	InLock    func(ctx context.Context, tx pgx.Tx) error
 }
 
 // Applied is the outcome of a successful Apply: the event recorded, the
@@ -192,11 +214,12 @@ func (s *Store) Read(ctx context.Context, partition *uuid.UUID, repo string) (St
 // every stop that binds scope (Binds). A tenanted scope reads its own
 // partition plus the untenanted one inside WithTenant(account). An untenanted
 // scope reads EVERY partition in a read-only transaction that first runs
-// SET LOCAL row_security = off: under a role the audit_entries policy applies
-// to (NOSUPERUSER NOBYPASSRLS), the query then ERRORS instead of returning a
-// silently filtered list, so the admission point fails closed. The read is
-// lock-free: an admission already past this read when an engage commits can
-// still complete.
+// SET LOCAL row_security = off. The SET itself succeeds under any role; under
+// a role the audit_entries policy applies to (NOSUPERUSER NOBYPASSRLS) the
+// subsequent QUERY on that policy-bearing table raises (SQLSTATE 42501)
+// instead of returning a silently filtered list, so the admission point
+// fails closed. The read is lock-free: an admission already past this read
+// when an engage commits can still complete.
 func (s *Store) ReadAdmission(ctx context.Context, scope AdmissionScope) (State, error) {
 	if scope.Repo == "" {
 		return State{}, ErrRepoRequired
@@ -290,14 +313,16 @@ func (s *Store) Related(ctx context.Context, partition *uuid.UUID, repo string) 
 }
 
 // Apply runs one verb atomically: inside ONE WithTenant(stop partition)
-// transaction it (a) takes the record's advisory lock, (b) reads the
-// partition's entries, (c) derives State, (d) calls decide on state that
-// cannot change before the append, (e) returns a decide error so the
-// transaction ROLLS BACK with nothing appended, and (f) appends the event via
+// transaction (or a savepoint of p.Tx) it (a) takes the record's advisory
+// lock, (b) reads the partition's entries, (c) derives State, (d) runs
+// p.InLock under the lock, (e) calls decide on state that cannot change
+// before the append, (f) returns an InLock or decide error so the
+// transaction ROLLS BACK with nothing appended, and (g) appends the event via
 // audit.AppendGlobalChainedTx into the stop's partition in the SAME
 // transaction. Lock order is fixed (the all-stop key, then the global-chain
 // partition key inside AppendGlobalChainedTx) and no other path takes the
-// all-stop key, so no deadlock cycle exists.
+// all-stop key, so no deadlock cycle exists. The only caller passing p.Tx
+// (WithLiveSeat) takes its seat FOR SHARE lock before both.
 func (s *Store) Apply(ctx context.Context, p ApplyParams, decide func(State) (Event, error)) (*Applied, error) {
 	if p.Repo == "" {
 		return nil, ErrRepoRequired
@@ -306,7 +331,66 @@ func (s *Store) Apply(ctx context.Context, p ApplyParams, decide func(State) (Ev
 		return nil, ErrDecideRequired
 	}
 	var applied *Applied
-	err := postgres.WithTenant(ctx, s.pool, tenantString(p.Partition), func(tx pgx.Tx) error {
+	body := func(tx pgx.Tx) error {
+		var err error
+		applied, err = s.applyLocked(ctx, tx, p, decide)
+		return err
+	}
+	var err error
+	if p.Tx != nil {
+		err = applyInTx(ctx, p.Tx, p.Partition, body)
+	} else {
+		err = postgres.WithTenant(ctx, s.pool, tenantString(p.Partition), body)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return applied, nil
+}
+
+// txTenantSQL reads the caller transaction's tenant setting; NULL when the
+// setting was never defined on the session.
+const txTenantSQL = `SELECT current_setting('` + postgres.TenantGUC + `', true)`
+
+// applyInTx runs body in a savepoint of the caller's transaction after
+// checking that the transaction is scoped to partition: app.account_id
+// equal to the partition, or unset (empty or NULL) for the untenanted
+// partition. A body error rolls the savepoint back and is returned as is,
+// winning over a failing savepoint rollback (a connection closed at a
+// deadline), so errors.Is still finds it.
+func applyInTx(ctx context.Context, tx pgx.Tx, partition *uuid.UUID, body func(pgx.Tx) error) error {
+	var guc *string
+	if err := tx.QueryRow(ctx, txTenantSQL).Scan(&guc); err != nil {
+		return fmt.Errorf("allstop: read the transaction's tenant: %w", err)
+	}
+	got := ""
+	if guc != nil {
+		got = *guc
+	}
+	if got != tenantString(partition) {
+		return fmt.Errorf("%w: %s is %q, stop partition %q", ErrTxTenantMismatch, postgres.TenantGUC, got, tenantString(partition))
+	}
+	sp, err := tx.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("allstop: savepoint: %w", err)
+	}
+	if err := body(sp); err != nil {
+		if rbErr := sp.Rollback(context.WithoutCancel(ctx)); rbErr != nil {
+			return fmt.Errorf("%w (savepoint rollback also failed: %v)", err, rbErr)
+		}
+		return err
+	}
+	if err := sp.Commit(ctx); err != nil {
+		return fmt.Errorf("allstop: release savepoint: %w", err)
+	}
+	return nil
+}
+
+// applyLocked is Apply's body on tx: lock, read, derive, InLock, decide,
+// append.
+func (s *Store) applyLocked(ctx context.Context, tx pgx.Tx, p ApplyParams, decide func(State) (Event, error)) (*Applied, error) {
+	var applied *Applied
+	err := func() error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", allStopLockKey(p.Partition, p.Repo)); err != nil {
 			return fmt.Errorf("allstop: acquire record lock: %w", err)
 		}
@@ -317,6 +401,11 @@ func (s *Store) Apply(ctx context.Context, p ApplyParams, decide func(State) (Ev
 		state := Derive(p.Repo, entries)
 		if s.afterRead != nil {
 			s.afterRead()
+		}
+		if p.InLock != nil {
+			if err := p.InLock(ctx, tx); err != nil {
+				return fmt.Errorf("allstop: in-lock step: %w", err)
+			}
 		}
 		ev, err := decide(state)
 		if err != nil {
@@ -360,7 +449,7 @@ func (s *Store) Apply(ctx context.Context, p ApplyParams, decide func(State) (Ev
 		})
 		applied = &Applied{Event: ev, Entry: entry, State: Derive(p.Repo, entries)}
 		return nil
-	})
+	}()
 	if err != nil {
 		return nil, err
 	}
