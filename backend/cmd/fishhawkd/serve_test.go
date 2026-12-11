@@ -9925,6 +9925,81 @@ func TestServe_MergeWindowBounds(t *testing.T) {
 	}
 }
 
+// TestServe_WatchAllStopMaxExpiryStartup binds the ADR-151 D5 watch all-stop
+// expiry bound (#6185) to the REAL runServe flag set and process environment:
+// an unparseable or non-positive value through FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY
+// or through --watch-all-stop-max-expiry fails startup naming the flag, the
+// env var and the value; an explicitly EMPTY env value is unset (approval
+// condition 10), so startup gets past the check to the later
+// bootstrapAbortFlag backstop without the refusal log.
+func TestServe_WatchAllStopMaxExpiryStartup(t *testing.T) {
+	const logLine = "invalid watch all-stop max expiry"
+	for _, tc := range []struct {
+		name, env, value string
+		args             []string
+	}{
+		{name: "env abc", env: "abc", value: "abc"},
+		{name: "env -1h", env: "-1h", value: "-1h"},
+		{name: "flag 0s", args: []string{"-watch-all-stop-max-expiry", "0s"}, value: "0s"},
+		{name: "flag abc beats env 48h", env: "48h", args: []string{"-watch-all-stop-max-expiry", "abc"}, value: "abc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(server.WatchAllStopMaxExpiryEnv, tc.env)
+			code, log := serveWithProfile(t, append(tc.args, bootstrapAbortFlag)...)
+			if code != exitFailure {
+				t.Fatalf("exit = %d, want %d; log:\n%s", code, exitFailure, log)
+			}
+			for _, want := range []string{logLine, "--watch-all-stop-max-expiry", server.WatchAllStopMaxExpiryEnv, tc.value} {
+				if !strings.Contains(log, want) {
+					t.Errorf("log does not name %q:\n%s", want, log)
+				}
+			}
+		})
+	}
+	for _, env := range []string{"", "48h"} {
+		t.Run("env ["+env+"] passes", func(t *testing.T) {
+			t.Setenv(server.WatchAllStopMaxExpiryEnv, env)
+			code, log := serveWithProfile(t, bootstrapAbortFlag)
+			if code != exitFailure {
+				t.Fatalf("exit = %d, want %d (aborts at the later --review-resolution backstop); log:\n%s", code, exitFailure, log)
+			}
+			if strings.Contains(log, logLine) {
+				t.Fatalf("a valid or empty (unset) env value was refused:\n%s", log)
+			}
+		})
+	}
+}
+
+// TestServeGo_WiresWatchAllStopMaxExpiry is a SUPPLEMENTARY source pin
+// (#6185): serve.go registers the watch all-stop bound through the server
+// seam, resolves it before the first database dial, and applies it to the
+// server.Config. The behavioural flag/env -> HTTP answer chain is
+// TestWatchAllStopBound_FlagOrEnvChangesHTTPAnswer in the server package.
+func TestServeGo_WiresWatchAllStopMaxExpiry(t *testing.T) {
+	src, err := os.ReadFile("serve.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(src)
+	register := strings.Index(body, "server.RegisterWatchAllStopMaxExpiry(fs, os.Getenv)")
+	parse := strings.Index(body, "if err := fs.Parse(args); err != nil {")
+	resolve := strings.Index(body, "watchAllStopMaxExpiry.Resolve()")
+	dial := strings.Index(body, "pgxpool.New(")
+	apply := strings.Index(body, "watchAllStopMaxExpiry.Apply(&cfg)")
+	cfg := strings.Index(body, "cfg := server.Config{")
+	if register < 0 || resolve < 0 || apply < 0 || parse < 0 || dial < 0 || cfg < 0 {
+		t.Fatalf("serve.go wiring missing: register=%d parse=%d resolve=%d dial=%d cfg=%d apply=%d",
+			register, parse, resolve, dial, cfg, apply)
+	}
+	if register >= parse || parse >= resolve || resolve >= dial || cfg >= apply {
+		t.Fatalf("serve.go order wrong: register=%d parse=%d resolve=%d dial=%d cfg=%d apply=%d; want register < parse < resolve < first dial, and apply after cfg",
+			register, parse, resolve, dial, cfg, apply)
+	}
+	if strings.Contains(body, "FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY") {
+		t.Fatal("serve.go reads FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY itself; the seam owns the env read (no duplicate parsing)")
+	}
+}
+
 // TestRunServe_AcceptanceSpecProvisionerReposFailStartup binds ADR-160 D3's
 // entitlement flag (#5989) to the REAL runServe flag set: a malformed entry,
 // through the flag and separately through
