@@ -567,7 +567,7 @@ workflows:
           reasoning_effort: xhigh
         # Advisory plan review: agent reviewers surface verdicts before the
         # human gate below, which stays authoritative (agent reviewers plus
-        # a human reviewer resolves to advisory authority). Two providers
+        # a human reviewer resolves to advisory authority). Three providers
         # review concurrently — independent models disagree in useful ways,
         # and a concern only one of them raises is still surfaced.
         reviewers:
@@ -578,6 +578,9 @@ workflows:
               reasoning_effort: high
             - provider: codex
               model: gpt-6.2-astra
+              reasoning_effort: high
+            - provider: antigravity
+              model: gemini-4-carbon
               reasoning_effort: high
           human: 1
           # Hand the security convention to this stage's reviewers when the
@@ -680,7 +683,7 @@ workflows:
             command: "scripts/verify-change"
             timeout: "55m"
             max_iterations: 1
-        # Advisory implement review: the same two providers read the diff
+        # Advisory implement review: the same three providers read the diff
         # against the approved plan and surface verdicts, including a
         # scope-drift flag when the diff exceeds what the plan declared.
         # Verdicts land shortly after the stage's trace is uploaded.
@@ -692,6 +695,9 @@ workflows:
               reasoning_effort: high
             - provider: codex
               model: gpt-6.2-astra
+              reasoning_effort: high
+            - provider: antigravity
+              model: gemini-4-carbon
               reasoning_effort: high
           human: 1
           # The security convention, on a diff touching a sensitive path.
