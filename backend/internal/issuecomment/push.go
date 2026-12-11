@@ -3,6 +3,7 @@ package issuecomment
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -27,12 +28,15 @@ const (
 	// CategoryPushNotificationSent is the CLAIM row: appended under the
 	// per-run claim lock BEFORE the Event reaches the dispatcher. Payload:
 	// source_sequence (the dedup key), event, sinks (target sink kinds) and,
-	// for a stale reviewer reject recorded without sending, suppressed.
+	// for a stale reviewer reject recorded without sending, suppressed. A
+	// RUN-LESS claim (PageRepository, #5769) chains on the account's GLOBAL
+	// chain and adds repository and captain_subject.
 	CategoryPushNotificationSent = "push_notification_sent"
 	// CategoryPushNotificationFailed records a delivery that did not land:
 	// appended from a dispatcher WORKER per failed sink, or from the request
 	// path with sink "*" when the queue was full. Payload: source_sequence,
-	// event, sink, error (sanitized), timed_out.
+	// event, sink, error (sanitized), timed_out. A RUN-LESS failure chains on
+	// the event's account GLOBAL chain and adds repository.
 	CategoryPushNotificationFailed = "push_notification_failed"
 )
 
@@ -61,6 +65,10 @@ type PushDeps struct {
 // dispatcher's non-blocking Enqueue. It does no network I/O and always
 // returns nil (advisory, never blocking). A failed claim append sends
 // nothing (fail toward silence).
+//
+// It is also the only RepositoryPager (#5769): PageRepository pushes a
+// run-less repository escalation page, claiming on the account's global
+// chain, and reports what it committed.
 type PushChannel struct {
 	runs        run.Repository
 	audit       audit.Repository
@@ -154,6 +162,107 @@ func (*PushChannel) NotifyRunNotApplicable(context.Context, string, forge.Creden
 
 // ArtifactListerWired is false: the push channel renders no anchor.
 func (*PushChannel) ArtifactListerWired() bool { return false }
+
+// RepositoryPageSinks names the configured sink kinds a run-less page
+// reaches: every deployment-wide sink (Captain D80 A — sinks are
+// operator-owned and deployment-scoped; per-captain routing is #6205).
+// Nil-safe.
+func (p *PushChannel) RepositoryPageSinks() []string {
+	if p == nil || p.dispatcher == nil {
+		return nil
+	}
+	return p.dispatcher.SinkNames()
+}
+
+// PageRepository pushes a run-less page (a repository-anchored crew
+// escalation to the sitting captain, #5769) to every configured sink.
+//
+// CLAIM FIRST, as for a run event: it appends a push_notification_sent row on
+// the page account's GLOBAL chain and only then enqueues. A failed claim
+// enqueues NOTHING and returns ErrRepositoryPageClaimFailed with a zero
+// result. A full queue appends a push_notification_failed row (sink "*",
+// queue_full) on the same global chain and returns
+// ErrRepositoryPageQueueFull beside the committed claim sequence. Success
+// returns the sink kinds and the claim sequence. A nil channel or dispatcher
+// is a no-op (zero result, nil error). The appends are detached from ctx's
+// cancellation: the escalation is already committed when this runs.
+func (p *PushChannel) PageRepository(ctx context.Context, pg RepositoryPage) (RepositoryPageResult, error) {
+	if p == nil || p.dispatcher == nil {
+		return RepositoryPageResult{}, nil
+	}
+	ctx = context.WithoutCancel(ctx)
+	sinks := p.dispatcher.SinkNames()
+	claimSeq, err := p.appendRepositoryClaim(ctx, pg, sinks)
+	if err != nil {
+		p.log.WarnContext(ctx, "push: repository page claim append failed; not sending",
+			slog.String("repository", pg.Repository),
+			slog.Int64("source_sequence", pg.SourceSequence),
+			slog.String("event", pg.Event),
+			slog.String("error", err.Error()))
+		return RepositoryPageResult{}, fmt.Errorf("%w: %v", ErrRepositoryPageClaimFailed, err)
+	}
+	occurred := pg.OccurredAt
+	if occurred.IsZero() {
+		occurred = p.now()
+	}
+	accountID := ""
+	if pg.AccountID != nil {
+		accountID = pg.AccountID.String()
+	}
+	ev := pushnotify.Event{
+		SchemaVersion:  pushnotify.SchemaVersion,
+		Event:          pg.Event,
+		SourceSequence: pg.SourceSequence,
+		Repo:           pg.Repository,
+		Captain:        pg.CaptainSubject,
+		AccountID:      accountID,
+		Decision:       pg.Decision,
+		Verdicts:       []pushnotify.Verdict{},
+		GateLatency:    pushnotify.GateLatency{Gates: []pushnotify.GateWait{}},
+		OccurredAt:     occurred.UTC(),
+	}
+	claims := []int64{claimSeq}
+	if !p.dispatcher.Enqueue(ev) {
+		p.log.WarnContext(ctx, "push: dispatcher queue full; repository page dropped",
+			slog.String("repository", pg.Repository),
+			slog.Int64("source_sequence", pg.SourceSequence),
+			slog.String("event", pg.Event))
+		appendGlobalPushFailure(ctx, p.audit, p.now, p.log, pg.AccountID, pg.Repository,
+			pg.SourceSequence, pg.Event, "*", pushQueueFullReason, false)
+		return RepositoryPageResult{ClaimSequences: claims}, ErrRepositoryPageQueueFull
+	}
+	return RepositoryPageResult{Sinks: sinks, ClaimSequences: claims}, nil
+}
+
+// appendRepositoryClaim appends the run-less claim row on the page account's
+// global chain and returns its audit sequence.
+func (p *PushChannel) appendRepositoryClaim(ctx context.Context, pg RepositoryPage, sinks []string) (int64, error) {
+	if sinks == nil {
+		sinks = []string{}
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"source_sequence": pg.SourceSequence,
+		"event":           pg.Event,
+		"sinks":           sinks,
+		"repository":      pg.Repository,
+		"captain_subject": pg.CaptainSubject,
+	})
+	systemKind := audit.ActorSystem
+	e, err := p.audit.AppendGlobalChained(ctx, audit.GlobalChainAppendParams{
+		Timestamp: p.now().UTC(),
+		Category:  CategoryPushNotificationSent,
+		ActorKind: &systemKind,
+		Payload:   payload,
+		AccountID: pg.AccountID,
+	})
+	if err != nil {
+		return 0, err
+	}
+	if e == nil {
+		return 0, errors.New("claim append returned no entry")
+	}
+	return e.Sequence, nil
+}
 
 // lockRun takes the per-run claim lock and returns its release. Keyed per
 // run so two runs never serialize against each other; the entry is dropped
@@ -312,6 +421,11 @@ func (p *PushChannel) appendClaim(ctx context.Context, runID uuid.UUID, ev pageE
 // worker under the worker's detached context. o.Err is always a sanitized
 // *pushnotify.DeliveryError, so its text carries sink, host and a classified
 // reason only — never a URL, path, query or credential.
+//
+// A run event's row chains on its run. A RUN-LESS event (empty RunID, a
+// repository page) chains on the GLOBAL chain in its Event.AccountID
+// partition ("" = untenanted); an unparseable AccountID logs a WARN and
+// writes no row rather than mis-partitioning it.
 func PushOutcomeRecorder(auditRepo audit.Repository, now func() time.Time, log *slog.Logger) pushnotify.OutcomeFunc {
 	if now == nil {
 		now = time.Now
@@ -321,6 +435,22 @@ func PushOutcomeRecorder(auditRepo audit.Repository, now func() time.Time, log *
 	}
 	return func(ctx context.Context, o pushnotify.Outcome) {
 		if o.Err == nil || auditRepo == nil {
+			return
+		}
+		if o.Event.RunID == "" {
+			var accountID *uuid.UUID
+			if o.Event.AccountID != "" {
+				parsed, err := uuid.Parse(o.Event.AccountID)
+				if err != nil {
+					log.WarnContext(ctx, "push: run-less failure row skipped; unparseable account id",
+						slog.Int64("source_sequence", o.Event.SourceSequence),
+						slog.String("sink", o.Sink))
+					return
+				}
+				accountID = &parsed
+			}
+			appendGlobalPushFailure(ctx, auditRepo, now, log, accountID, o.Event.Repo,
+				o.Event.SourceSequence, o.Event.Event, o.Sink, o.Err.Error(), o.TimedOut)
 			return
 		}
 		runID, err := uuid.Parse(o.Event.RunID)
@@ -350,6 +480,34 @@ func appendPushFailure(ctx context.Context, auditRepo audit.Repository, now func
 	}); err != nil {
 		log.WarnContext(ctx, "push: failure-row append failed",
 			slog.String("run_id", runID.String()),
+			slog.Int64("source_sequence", seq),
+			slog.String("sink", sink),
+			slog.String("error", err.Error()))
+	}
+}
+
+// appendGlobalPushFailure is appendPushFailure for a run-less event: the row
+// chains on the global chain in accountID's partition (nil = untenanted).
+func appendGlobalPushFailure(ctx context.Context, auditRepo audit.Repository, now func() time.Time, log *slog.Logger,
+	accountID *uuid.UUID, repository string, seq int64, kind, sink, reason string, timedOut bool) {
+	payload, _ := json.Marshal(map[string]any{
+		"source_sequence": seq,
+		"event":           kind,
+		"sink":            sink,
+		"error":           reason,
+		"timed_out":       timedOut,
+		"repository":      repository,
+	})
+	systemKind := audit.ActorSystem
+	if _, err := auditRepo.AppendGlobalChained(ctx, audit.GlobalChainAppendParams{
+		Timestamp: now().UTC(),
+		Category:  CategoryPushNotificationFailed,
+		ActorKind: &systemKind,
+		Payload:   payload,
+		AccountID: accountID,
+	}); err != nil {
+		log.WarnContext(ctx, "push: run-less failure-row append failed",
+			slog.String("repository", repository),
 			slog.Int64("source_sequence", seq),
 			slog.String("sink", sink),
 			slog.String("error", err.Error()))

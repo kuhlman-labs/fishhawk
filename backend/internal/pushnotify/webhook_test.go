@@ -328,3 +328,44 @@ func TestWebhookSink_TransportErrorLeaksNoURL(t *testing.T) {
 		}
 	}
 }
+
+// runLessFixtureEvent is a run-less repository escalation page (#5769): no
+// run, issue, stage or links; a captain; the repository named once.
+func runLessFixtureEvent() Event {
+	return Event{
+		SchemaVersion:  SchemaVersion,
+		Event:          "crew_escalation_sent",
+		SourceSequence: 41,
+		Repo:           "o/r",
+		Captain:        "github:captain",
+		Decision:       "Crew escalation to the captain",
+		OccurredAt:     time.Date(2026, 12, 11, 9, 30, 0, 0, time.UTC),
+	}
+}
+
+// W2b: a run-less event's delivery id is `global:<source_sequence>`; a run
+// event keeps `<run_id>:<source_sequence>`. The fixture's RunID is empty, so
+// with the run-less branch deleted the id reads ":41".
+func TestDeliveryID_RunLessEvent(t *testing.T) {
+	if got := DeliveryID(runLessFixtureEvent()); got != "global:41" {
+		t.Fatalf("DeliveryID(run-less) = %q; want %q", got, "global:41")
+	}
+	run := runLessFixtureEvent()
+	run.RunID = "4d50291a-8e55-48a7-a5c6-c39a060f7dac"
+	if got, want := DeliveryID(run), "4d50291a-8e55-48a7-a5c6-c39a060f7dac:41"; got != want {
+		t.Fatalf("DeliveryID(run) = %q; want %q", got, want)
+	}
+	// The real webhook sink carries the same id on the wire.
+	srv := newCaptureServer(t, http.StatusOK, "")
+	s := newWebhook(t, srv.URL, "k")
+	if err := s.Deliver(context.Background(), runLessFixtureEvent()); err != nil {
+		t.Fatal(err)
+	}
+	req := srv.only(t)
+	if got := req.header.Get(HeaderDelivery); got != "global:41" {
+		t.Fatalf("%s = %q; want global:41", HeaderDelivery, got)
+	}
+	if got, want := req.header.Get(HeaderSignature), mac("k", req.body); got != want {
+		t.Fatalf("run-less body not signed over the received bytes: %q vs %q", got, want)
+	}
+}

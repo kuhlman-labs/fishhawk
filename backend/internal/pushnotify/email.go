@@ -348,9 +348,10 @@ func oneLine(s string) string {
 }
 
 // RenderEmail renders e as a plain-text email: the subject is the decision
-// line (`[Fishhawk] <decision> on <repo>#<issue>`) and the body carries the
-// same one-screen context as the webhook payload. It is pure and
-// deterministic; lines with no value are omitted.
+// line (`[Fishhawk] <decision> on <repo>#<issue>`, or `... on <repo>` for a
+// run-less escalation page) and the body carries the same one-screen context
+// as the webhook payload, including the Captain a run-less page addresses.
+// It is pure and deterministic; lines with no value are omitted.
 func RenderEmail(e Event) (subject, body string) {
 	line := oneLine(decisionLine(e))
 	subject = EmailSubjectPrefix + line
@@ -364,14 +365,19 @@ func RenderEmail(e Event) (subject, body string) {
 	}
 	b.WriteString("\n")
 	field("Repository", e.Repo)
+	field("Captain", e.Captain)
 	if e.Issue != nil && e.Issue.Number > 0 {
 		field("Issue", joinNonEmpty(" ", "#"+strconv.Itoa(e.Issue.Number), e.Issue.URL))
 	}
-	run := e.RunShortID
-	if e.RunID != "" && e.RunID != e.RunShortID {
-		run = joinNonEmpty(" ", run, "("+e.RunID+")")
+	// A run-less event (a repository-anchored escalation page, #5769) has no
+	// run: the Run line and the run link are omitted.
+	if e.RunID != "" {
+		run := e.RunShortID
+		if e.RunID != e.RunShortID {
+			run = joinNonEmpty(" ", run, "("+e.RunID+")")
+		}
+		field("Run", run)
 	}
-	field("Run", run)
 	field("Workflow", e.WorkflowID)
 	if e.Stage != nil {
 		field("Stage", joinNonEmpty(" ", e.Stage.Type, parens(e.Stage.State)))
@@ -395,9 +401,10 @@ func RenderEmail(e Event) (subject, body string) {
 		}
 	}
 
-	if e.Links.Run != "" || e.Links.Issue != "" || e.Links.PullRequest != "" {
+	runLink := runLinkOf(e)
+	if runLink != "" || e.Links.Issue != "" || e.Links.PullRequest != "" {
 		b.WriteString("\n")
-		field("Open run", e.Links.Run)
+		field("Open run", runLink)
 		field("Issue link", e.Links.Issue)
 		field("Pull request", e.Links.PullRequest)
 	}
