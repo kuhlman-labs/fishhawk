@@ -10,9 +10,37 @@ package server
 // account filter: the system reader shape of the cost and alert scans), with
 // no time window, and keeps every run with a watch-protected row, TERMINAL
 // RUNS INCLUDED. It also lists every run_dispatch_hold_cleared and
-// run_dispatch_hold_renewed row, for the cache key only. For each such run it calls the shared write-capable evaluator
-// (evaluateOwnUntilMerged), then deliverHoldNotices; then evaluateWatchHoldDelay
-// once per distinct (account, delay key).
+// run_dispatch_hold_renewed row, for the cache key only. A tick is then
+// DISCOVERY, EXECUTE and SETTLE (the shared fair scheduler,
+// notice_obligation.go, #6184):
+//
+//   - DISCOVERY evaluates each unsettled protected run, NEWEST first, with the
+//     shared write-capable evaluator (evaluateOwnUntilMerged) under a
+//     sweep-owned context (withHoldNoticeSweepOwned): a release it commits
+//     spawns no detached delivery, so the release's notices are this tick's
+//     candidates. It then collects every owed notice obligation
+//     (holdNoticeCandidates): FRESH when never claimed (no grace: the first
+//     tick after its act), RETRY when claimed or parked and due.
+//   - EXECUTE: scheduleNotices and a noticeTick created after discovery
+//     share the tick between the classes (noticeTickFreshShare,
+//     noticeTickRetryShare, noticeTickBudget, noticeTickWallBudget); every
+//     claim attempt spends one unit. A claim-append failure parks the
+//     obligation (parkFailure, keyed by holdNoticeKey); lease_short parks it
+//     until its retry_at. A parked obligation is a retry once due, never
+//     fresh.
+//   - SETTLE re-reads each evaluated run (below), then evaluateWatchHoldDelay
+//     runs once per distinct (account, delay key).
+//
+// FAIRNESS BOUND (approval condition C3). With instantaneous claim failures
+// (the tests), a tick starts min(F, share + spill) fresh attempts: 250 older
+// obligations whose claim append fails and one newer healthy one give 200
+// fresh attempts in tick 1 (200 parked, 50 older and the newer deferred); in
+// tick 2 the 200 are parked retries due after the 30 s park step, so the 51
+// fresh all start (spill) and the newer is sent. A fresh obligation with F
+// ahead is attempted within ceil((F+1)/k_f) completed ticks. ASSUMPTION, not
+// tested: when one claim attempt takes latency L, a tick starts about 45 s / L
+// attempts after its unconditional first per class, so k_f is about
+// max(1, 45 s / (2 L)) and the bound in ticks grows with L.
 //
 // The settled cache (#5714 condition Q1). A run is skipped only while the
 // cache holds its NEWEST HOLD-ROW SEQUENCE across the set, cleared and
@@ -20,26 +48,28 @@ package server
 // new set, clear or renewal on the run unsettles it, and the notices that act
 // owes are delivered by the next tick with no other trigger (#5714 f886e33e).
 // The deadline is the earliest time-dependent event still ahead: the active
-// episode's effective expiry, or (per key) the next delay multiple's projected
-// crossing, the anchor's settle or a claim lease. A run is never settled while
-// its active episode carries until_merged, while ANY supersede on its chain
-// still owes its release (not only the latest set's), or while it owes ANY
-// notice DUE now: one never claimed, a claim with no outcome, or a failed
-// outcome under holdNoticeMaxAttempts past its retry backoff
-// (holdNoticesOwed). A failed notice still INSIDE its backoff keeps the run
-// owed but makes the backoff's end a deadline: the run is cached only until
-// then, so it is re-evaluated when the next attempt is due and never before
-// (#5714 concern 0a59b183). The owed checks read the
-// chain AFTER delivery, so an act committed between delivery's read and the
-// sweep's own read keeps the run unsettled (#5714 da0b0c67). Projected
-// crossings assume every open episode keeps running, so a clear or an expiry
-// only makes the real crossing later: re-evaluating early is harmless, late is
-// impossible. The cache is local to the sweep goroutine; nothing else reads
-// it.
+// episode's effective expiry, an owed notice's retryAt or park due, or (per
+// key) the next delay multiple's projected crossing, the anchor's settle or a
+// claim lease. A run is never settled while its active episode carries
+// until_merged, while ANY supersede on its chain still owes its release (not
+// only the latest set's), or while it owes ANY notice DUE now: one never
+// claimed (including one the tick's budget deferred), or one past its retryAt
+// and not parked (holdNoticesOwedParked). An owed notice inside its backoff,
+// lease or park makes that end a deadline: the run is cached only until then
+// (#5714 concern 0a59b183). The owed checks read the chain AFTER delivery, so
+// an act committed between delivery's read and the sweep's own read keeps the
+// run unsettled (#5714 da0b0c67). Projected crossings assume every open
+// episode keeps running, so a clear or an expiry only makes the real crossing
+// later: re-evaluating early is harmless, late is impossible. The cache and
+// the park cache are local to the sweep goroutine; nothing else reads them.
+// Park entries exist only for owed obligations: an entry is evicted when its
+// obligation turns terminal and pruned when an evaluated run no longer owes
+// it, so the cache is bounded by the owed obligations the sweep derives.
 
 import (
 	"context"
 	"log/slog"
+	"sort"
 	"time"
 
 	"github.com/google/uuid"
@@ -70,10 +100,14 @@ type holdSweepSettled struct {
 	until  time.Time
 }
 
-// holdSweepState is the sweep goroutine's cache.
+// holdSweepState is the sweep goroutine's cache: the settled runs and delay
+// keys, and the park cache of owed notice obligations it could not claim
+// (parkOwner names each parked key's held run, for pruning).
 type holdSweepState struct {
-	runs map[uuid.UUID]holdSweepSettled
-	keys map[holdSweepKey]holdSweepSettled
+	runs      map[uuid.UUID]holdSweepSettled
+	keys      map[holdSweepKey]holdSweepSettled
+	park      *noticeParkCache
+	parkOwner map[string]uuid.UUID
 }
 
 // holdSweepKey is one (account, delay key).
@@ -83,7 +117,8 @@ type holdSweepKey struct {
 }
 
 func newHoldSweepState() *holdSweepState {
-	return &holdSweepState{runs: map[uuid.UUID]holdSweepSettled{}, keys: map[holdSweepKey]holdSweepSettled{}}
+	return &holdSweepState{runs: map[uuid.UUID]holdSweepSettled{}, keys: map[holdSweepKey]holdSweepSettled{},
+		park: newNoticeParkCache(), parkOwner: map[string]uuid.UUID{}}
 }
 
 // holdSweepFresh reports whether c is settled at newest and now.
@@ -91,12 +126,25 @@ func holdSweepFresh(c holdSweepSettled, ok bool, newest int64, now time.Time) bo
 	return ok && c.newest == newest && (c.until.IsZero() || now.Before(c.until))
 }
 
-// holdSweepTick is one tick's counts (logging and tests).
+// holdSweepTick is one tick's counts (logging and tests). Attempts is the
+// notice claim attempts the tick spent, Claims the claims it won, Deferred
+// the owed candidates the budget left for a later tick, Parked the
+// obligations it parked.
 type holdSweepTick struct {
 	RunsEvaluated int
 	RunsSkipped   int
 	KeysEvaluated int
 	KeysSkipped   int
+	Attempts      int
+	Claims        int
+	Deferred      int
+	Parked        int
+}
+
+// holdNoticePair is one scheduled hold notice obligation.
+type holdNoticePair struct {
+	view *holdNoticeRunView
+	ob   holdNoticeObligation
 }
 
 // StartWatchHoldSweep starts the watch-hold sweep on its own goroutine and
@@ -140,9 +188,12 @@ type holdSweepRun struct {
 // keys a run's cache entry, after the set listing.
 var holdSweepKeyCategories = []string{CategoryRunDispatchHoldCleared, CategoryRunDispatchHoldRenewed}
 
-// sweepWatchHolds runs one tick. Every error is logged and the tick continues.
+// sweepWatchHolds runs one tick: discovery, execute, settle. Every error is
+// logged and the tick continues. Its context is sweep-owned, so a release it
+// commits is delivered by its own scheduler, not a detached pass.
 func (s *Server) sweepWatchHolds(ctx context.Context, st *holdSweepState) holdSweepTick {
 	var tick holdSweepTick
+	ctx = withHoldNoticeSweepOwned(ctx)
 	if s.cfg.AuditRepo == nil {
 		return tick
 	}
@@ -202,15 +253,86 @@ func (s *Server) sweepWatchHolds(ctx context.Context, st *holdSweepState) holdSw
 		}
 	}
 	now := s.nowFunc().UTC()
+	// DISCOVERY: evaluate each unsettled protected run, newest first, then
+	// collect its owed notice obligations.
+	order := make([]uuid.UUID, 0, len(protected))
 	for runID := range protected {
+		order = append(order, runID)
+	}
+	sort.Slice(order, func(i, j int) bool { return runs[order[i]].newest > runs[order[j]].newest })
+	var evaluated []uuid.UUID
+	skipped := map[uuid.UUID]bool{}
+	failed := map[uuid.UUID]bool{}
+	live := map[string]bool{}
+	var cands []noticeCandidate[holdNoticePair]
+	for _, runID := range order {
 		r := runs[runID]
 		c, ok := st.runs[runID]
 		if holdSweepFresh(c, ok, r.newest, now) {
 			tick.RunsSkipped++
+			skipped[runID] = true
 			continue
 		}
 		tick.RunsEvaluated++
-		settled, until := s.sweepWatchHoldRun(ctx, runID, now)
+		evaluated = append(evaluated, runID)
+		if _, err := holdSweepEvaluate(s, ctx, runID); err != nil {
+			s.holdSweepWarn(ctx, "dispatch hold sweep: run evaluation failed; retried next tick", runID, err)
+			failed[runID] = true
+			continue
+		}
+		v, err := s.holdNoticeCandidates(ctx, runID)
+		if err != nil {
+			s.holdSweepWarn(ctx, "dispatch hold sweep: notice candidates unreadable; retried next tick", runID, err)
+			failed[runID] = true
+			continue
+		}
+		for _, d := range v.deliveries {
+			st.parkEvict(holdNoticeKey(runID, d.ActSequence, d.Recipient))
+		}
+		view := &v
+		for _, o := range v.open {
+			key := holdNoticeKey(runID, o.ob.ActSequence, o.ob.Recipient)
+			live[key] = true
+			class, due, ready := noticeCandidateClass(o.st, st.park, key, now)
+			if !ready {
+				continue
+			}
+			cands = append(cands, noticeCandidate[holdNoticePair]{Class: class, Order: o.ob.ActSequence, Due: due,
+				Item: holdNoticePair{view: view, ob: o.ob}})
+		}
+	}
+	// Prune: an entry survives only while its evaluated run still owes it, or
+	// while its run was skipped (cached) this tick.
+	st.park.prune(func(key string) bool {
+		keep := live[key] || skipped[st.parkOwner[key]]
+		if !keep {
+			delete(st.parkOwner, key)
+		}
+		return keep
+	})
+	// EXECUTE.
+	if sender, ready := s.holdNoticeReady(); len(cands) > 0 && !ready {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "dispatch hold sweep: notice delivery unavailable; retried next tick",
+			slog.Int("candidates", len(cands)), slog.String("error", errHoldNoticeUnavailable.Error()))
+		tick.Deferred += len(cands)
+	} else if len(cands) > 0 {
+		sched := scheduleNotices(cands)
+		tick.Deferred += len(cands) - len(sched)
+		nt := newNoticeTick(s.nowFunc)
+		_, deferred := runNoticeSchedule(nt, sched, func(c noticeCandidate[holdNoticePair]) {
+			d := s.deliverHoldNotice(ctx, sender, c.Item.view.heldRun, c.Item.ob)
+			s.noteHoldNoticeDelivery(ctx, st, &tick, c.Item.view.runID, c.Item.ob, d)
+		})
+		tick.Deferred += deferred
+		tick.Attempts = nt.Attempts()
+	}
+	// SETTLE.
+	for _, runID := range evaluated {
+		r := runs[runID]
+		settled, until := false, time.Time{}
+		if !failed[runID] {
+			settled, until = s.holdSweepSettle(ctx, st, runID, now)
+		}
 		if settled {
 			st.runs[runID] = holdSweepSettled{newest: r.newest, until: until}
 		} else {
@@ -240,28 +362,50 @@ func (s *Server) sweepWatchHolds(ctx context.Context, st *holdSweepState) holdSw
 	return tick
 }
 
-// sweepWatchHoldRun evaluates one run and reports whether it is settled, and
-// until when. Not settled: an evaluation or read failed, a release or a
-// supersede repair is still owed, the active episode waits on until_merged (no
-// knowable deadline), or any notice is owed. The owed checks re-read the
-// chain and the notice rows AFTER delivery and fold them in, so an act
-// committed after delivery's own read is never settled over.
-func (s *Server) sweepWatchHoldRun(ctx context.Context, runID uuid.UUID, now time.Time) (bool, time.Time) {
-	warn := func(msg string, err error) {
-		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, msg, slog.String("run_id", runID.String()), slog.String("error", err.Error()))
+// holdSweepWarn logs one run's sweep failure.
+func (s *Server) holdSweepWarn(ctx context.Context, msg string, runID uuid.UUID, err error) {
+	s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, msg, slog.String("run_id", runID.String()), slog.String("error", err.Error()))
+}
+
+// parkEvict drops key's park entry and owner.
+func (st *holdSweepState) parkEvict(key string) {
+	st.park.evict(key)
+	delete(st.parkOwner, key)
+}
+
+// noteHoldNoticeDelivery folds one executed obligation into the sweep state:
+// a terminal or claimed one drops its park entry; a claim-append failure
+// parks it on the failure ladder; lease_short parks it until its retry_at.
+func (s *Server) noteHoldNoticeDelivery(ctx context.Context, st *holdSweepState, tick *holdSweepTick, runID uuid.UUID,
+	ob holdNoticeObligation, d holdNoticeDelivery) {
+	key := holdNoticeKey(runID, ob.ActSequence, ob.Recipient)
+	attrs := []slog.Attr{slog.String("run_id", runID.String()), slog.Int64("act_sequence", ob.ActSequence), slog.String("recipient", ob.Recipient)}
+	if d.Won {
+		tick.Claims++
 	}
-	if _, err := holdSweepEvaluate(s, ctx, runID); err != nil {
-		warn("dispatch hold sweep: run evaluation failed; retried next tick", err)
-		return false, time.Time{}
+	switch {
+	case d.ClaimErr != nil:
+		st.park.parkFailure(ctx, s.cfg.Logger, key, noticeParkClaimAppendFailed, s.nowFunc().UTC(), d.ClaimErr, attrs...)
+		st.parkOwner[key] = runID
+		tick.Parked++
+	case d.LeaseShort:
+		st.park.parkUntil(ctx, s.cfg.Logger, key, noticeParkLeaseShort, d.Due, nil, attrs...)
+		st.parkOwner[key] = runID
+		tick.Parked++
+	case d.Phase != "":
+		st.parkEvict(key)
 	}
-	rep, err := s.deliverHoldNotices(ctx, runID)
-	if err != nil {
-		warn("dispatch hold sweep: notice delivery failed; retried next tick", err)
-		return false, time.Time{}
-	}
-	if rep.Outstanding > 0 && !rep.NextDue.After(now) {
-		return false, time.Time{} // an owed notice due now: never settled
-	}
+}
+
+// holdSweepSettle re-reads one evaluated run and reports whether it is
+// settled, and until when. Not settled: a read failed, a release or a
+// supersede repair is still owed, the active episode waits on until_merged
+// (no knowable deadline), or any notice is owed and due now. The owed checks
+// re-read the chain and the notice rows AFTER the tick's execute phase and
+// fold them in, so an act committed after the candidates' read is never
+// settled over.
+func (s *Server) holdSweepSettle(ctx context.Context, st *holdSweepState, runID uuid.UUID, now time.Time) (bool, time.Time) {
+	warn := func(msg string, err error) { s.holdSweepWarn(ctx, msg, runID, err) }
 	if hook := holdSweepAfterDeliver; hook != nil {
 		hook(ctx, runID)
 	}
@@ -288,10 +432,10 @@ func (s *Server) sweepWatchHoldRun(ctx context.Context, runID uuid.UUID, now tim
 		return false, time.Time{}
 	}
 	// An act committed after delivery's read (a clear, a renewal) owes notices
-	// delivery never saw. An owed notice due now (never claimed, in flight
-	// elsewhere, past its backoff) is never settled; one inside a failed
-	// attempt's retry backoff caps the cache at the backoff's end.
-	if owed, due := holdNoticesOwed(sets, clears, renewals, notices, now); owed {
+	// delivery never saw. An owed notice due now (never claimed, deferred by
+	// the budget, past its retryAt and not parked) is never settled; one inside
+	// its backoff, lease or park caps the cache at that end.
+	if owed, due := holdNoticesOwedParked(runID, sets, clears, renewals, notices, now, st.park); owed {
 		if !due.After(now) {
 			return false, time.Time{}
 		}

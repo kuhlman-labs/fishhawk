@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -325,7 +326,11 @@ func TestHoldSweep_FailedRunNotSettled(t *testing.T) {
 	}{
 		{"evaluation fails", func(*holdNoticeFixture) {}, errors.New("evaluation failed")},
 		{"no mailbox", func(*holdNoticeFixture) { holdNoticeMailbox = func(*Server) holdNoticeSender { return nil } }, nil},
-		{"notice due now", func(f *holdNoticeFixture) { f.fault(nil, func(int) bool { return true }) }, nil},
+		// Each tick reads the run's notices for its candidates, the obligation's
+		// pre-read (calls 2 and 5: failed, so never claimed) and the settle.
+		{"notice never claimed (pre-read fails)", func(f *holdNoticeFixture) {
+			f.fault(func(c string, n int) bool { return c == CategoryRunDispatchHoldNotice && (n == 2 || n == 5) }, nil)
+		}, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newHoldNoticeFixture(t)
@@ -381,9 +386,20 @@ func TestHoldSweep_FailedNoticeBackoffIsTheDeadline(t *testing.T) {
 	}
 }
 
+// holdSweepRunSettled runs one tick on a fresh state and reports whether
+// runID was cached settled, and until when.
+func holdSweepRunSettled(f *holdNoticeFixture, runID uuid.UUID) (bool, time.Time) {
+	st := newHoldSweepState()
+	f.s.sweepWatchHolds(context.Background(), st)
+	e, ok := st.runs[runID]
+	return ok, e.until
+}
+
 // A notice in flight on another caller (a claim with no outcome) is OWED: the
-// run is never settled over it, not even until the claim's lease ends
-// (#5714 bb0b3641).
+// run is never settled PAST it (#5714 bb0b3641). Under #6184 the claim's
+// retryAt (stamp + max(lease, backoff)) is the cache deadline: the run is
+// re-evaluated exactly when the claim becomes reclaimable, and no attempt is
+// spent before then.
 func TestHoldSweep_NoticeInFlightNotSettled(t *testing.T) {
 	f := newHoldNoticeFixture(t)
 	r := f.newRun()
@@ -391,8 +407,12 @@ func TestHoldSweep_NoticeInFlightNotSettled(t *testing.T) {
 	f.aud.seed(t, r.ID, CategoryRunDispatchHoldNotice, f.clock(), runDispatchHoldSystemActor,
 		dispatchHoldNoticePayload{Phase: holdNoticePhaseClaimed, ActSequence: set.Sequence, Recipient: holdNoticeRecipientOperator, Attempt: 1})
 	holdSweepStubEvaluate(t, nil)
-	if settled, until := f.s.sweepWatchHoldRun(context.Background(), r.ID, f.clock()); settled {
-		t.Errorf("= settled until %v; want an in-flight notice to leave the run unsettled", until)
+	want := f.clock().Add(holdNoticeClaimLease)
+	if settled, until := holdSweepRunSettled(f, r.ID); settled && (until.IsZero() || until.After(want)) {
+		t.Errorf("= settled until %v; want an in-flight notice to cap the cache at its lease end %v", until, want)
+	}
+	if n := len(f.sender.all()); n != 0 {
+		t.Errorf("sent %d inside the in-flight claim's lease, want 0", n)
 	}
 }
 
@@ -518,7 +538,7 @@ func TestHoldSweep_EarlierSupersedeOwedReleaseNotSettled(t *testing.T) {
 	r := f.newRun()
 	s1, s2, _ := holdSeedDoubleSupersedeLostFirst(t, f, r.ID)
 	holdSweepStubEvaluate(t, nil)
-	if settled, _ := f.s.sweepWatchHoldRun(context.Background(), r.ID, f.clock()); settled {
+	if settled, _ := holdSweepRunSettled(f, r.ID); settled {
 		t.Errorf("settled; want S1 (%d, superseded by %d) owing its release to keep the run unsettled", s1.Sequence, s2.Sequence)
 	}
 }
@@ -568,7 +588,7 @@ func TestHoldSweep_OwedWorkNotSettled(t *testing.T) {
 				f.fault(c.fail, nil)
 			}
 			holdSweepStubEvaluate(t, nil)
-			if settled, _ := f.s.sweepWatchHoldRun(context.Background(), r.ID, f.clock()); settled {
+			if settled, _ := holdSweepRunSettled(f, r.ID); settled {
 				t.Error("the run settled, want it re-evaluated next tick")
 			}
 		})
@@ -653,5 +673,208 @@ func TestHoldSweep_StartRegistersBeforeDrain(t *testing.T) {
 		if !listed {
 			t.Fatalf("iteration %d: the drain returned before the boot sweep listed set rows", i)
 		}
+	}
+}
+
+// holdRunFaultAudit fails every guarded append (claims and outcomes) on the
+// runs in fail; other runs append normally (the fallback claim path).
+type holdRunFaultAudit struct {
+	*holdNoticeAudit
+	fail map[uuid.UUID]bool
+}
+
+func (h *holdRunFaultAudit) AppendChainedGuarded(ctx context.Context, p audit.ChainAppendParams, guard audit.AppendGuard) (*audit.Entry, error) {
+	if h.fail[p.RunID] {
+		return nil, errHoldFault
+	}
+	return h.holdNoticeAudit.AppendChainedGuarded(ctx, p, guard)
+}
+
+// holdSweepSeedWatchRuns seeds n runs, each with one indefinite watch set
+// (no delay key) owing one operator notice, and returns them oldest first.
+func holdSweepSeedWatchRuns(t *testing.T, f *holdNoticeFixture, n int, extra map[string]any) []uuid.UUID {
+	t.Helper()
+	out := make([]uuid.UUID, 0, n)
+	for i := 0; i < n; i++ {
+		r := f.newRun()
+		f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r", holdNoticeWatchSet("r", "", 0, extra))
+		out = append(out, r.ID)
+	}
+	return out
+}
+
+// (9 hold) FreshNotStarved (approval condition C3, instantaneous failures):
+// 250 older obligations whose CLAIM APPEND fails, plus one newer healthy
+// one. Tick 1 attempts 200, all fresh (200 parked; 50 older and the newer
+// deferred). Tick 2, 60 s later: the 200 are parked retries due after the
+// 30 s park step, the 51 fresh all start (spill), and the newer is sent; the
+// failing claims follow the park ladder. ClaimAppendFailureParks: a parked
+// obligation is not re-attempted before its due. CF7 (no parkFailure call)
+// re-attempts the 200 as fresh every tick and starves the newer.
+func TestHoldSweep_FreshNotStarvedByFailingClaims(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	holdSweepStubEvaluate(t, nil)
+	older := holdSweepSeedWatchRuns(t, f, 250, nil)
+	newer := holdSweepSeedWatchRuns(t, f, 1, nil)[0]
+	fail := map[uuid.UUID]bool{}
+	for _, id := range older {
+		fail[id] = true
+	}
+	f.s.cfg.AuditRepo = &holdRunFaultAudit{holdNoticeAudit: f.aud, fail: fail}
+	st := newHoldSweepState()
+	tick := f.s.sweepWatchHolds(context.Background(), st)
+	if tick.Attempts != noticeTickBudget || tick.Parked != 200 || tick.Deferred != 51 || len(f.sender.all()) != 0 {
+		t.Fatalf("tick 1 = %+v, sends %d; want 200 fresh attempts, 200 parked, 51 deferred", tick, len(f.sender.all()))
+	}
+	if e, ok := st.park.lookup(holdNoticeKey(older[0], 1, holdNoticeRecipientOperator)); !ok || e.failures != 1 {
+		t.Fatalf("oldest park entry = %+v %v, want one failure", e, ok)
+	}
+	// A run whose only owed obligation is parked is cached until the park's
+	// due, never past it; a run with a deferred (never-claimed) one is not.
+	if c, ok := st.runs[older[0]]; !ok || !c.until.Equal(f.clock().Add(noticeRetryBackoff(1))) {
+		t.Fatalf("parked run cache = %+v %v, want until the park due", c, ok)
+	}
+	if _, ok := st.runs[newer]; ok {
+		t.Fatal("a run owing a deferred fresh notice was cached")
+	}
+	// Inside the 30 s park step nothing parked is re-attempted.
+	f.advance(10 * time.Second)
+	if tick := f.s.sweepWatchHolds(context.Background(), st); tick.Parked != 50 {
+		t.Fatalf("tick inside the park step = %+v; want only the 50 never-attempted older parked", tick)
+	}
+	f.advance(50 * time.Second)
+	tick = f.s.sweepWatchHolds(context.Background(), st)
+	sent := f.sender.all()
+	if len(sent) != 1 || !strings.Contains(sent[0].msg.Payload.Detail, newer.String()) {
+		t.Fatalf("tick 3 = %+v, sends %d; want the newer obligation sent", tick, len(sent))
+	}
+	if e, _ := st.park.lookup(holdNoticeKey(older[0], 1, holdNoticeRecipientOperator)); e.failures != 2 || !e.due.Equal(f.clock().Add(noticeRetryBackoff(2))) {
+		t.Errorf("oldest park entry = %+v, want the ladder's second step", e)
+	}
+}
+
+// (10) RetriesNotStarvedByFresh: at least 200 new fresh obligations before
+// every tick, plus one owed retry due with a healed mailbox: it is sent
+// within 2 ticks. CF2b (noticeTickRetryShare = 0) leaves it no slot.
+func TestHoldSweep_RetriesNotStarvedByFresh(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	holdSweepStubEvaluate(t, nil)
+	r := f.newRun()
+	set := f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock().Add(-time.Hour), "watch/o/r", holdNoticeWatchSet("r", "", 0, nil))
+	holdSweepSeedFailedNotice(t, f, r.ID, set.Sequence, holdNoticeRecipientOperator)
+	f.advance(time.Hour)
+	st := newHoldSweepState()
+	for tick := 1; tick <= 2; tick++ {
+		holdSweepSeedWatchRuns(t, f, 200, nil)
+		f.s.sweepWatchHolds(context.Background(), st)
+		if holdSweepActPhases(f, r.ID, set.Sequence)["sent/operator"] == 1 {
+			return
+		}
+		f.advance(time.Minute)
+	}
+	t.Fatal("the due retry was not sent within 2 ticks of 200+ fresh obligations")
+}
+
+// (11) WallBudget: the tick starts at EXECUTE, after discovery. A discovery
+// that takes 100 s (the evaluator advances the clock) still leaves full
+// shares; a first claim that takes 46 s leaves exactly one fresh and one
+// retry attempt (each class's first is unconditional). CF13 (no
+// unconditional first) and CF14 (the tick starts at discovery) go RED.
+func TestHoldSweep_WallBudget(t *testing.T) {
+	seed := func(t *testing.T, f *holdNoticeFixture) {
+		holdSweepSeedWatchRuns(t, f, 3, nil) // fresh
+		for i := 0; i < 3; i++ {             // due retries
+			r := f.newRun()
+			set := f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock().Add(-time.Hour), "watch/o/r", holdNoticeWatchSet("r", "", 0, nil))
+			holdSweepSeedFailedNotice(t, f, r.ID, set.Sequence, holdNoticeRecipientOperator)
+		}
+	}
+	t.Run("slow discovery keeps full shares", func(t *testing.T) {
+		f := newHoldNoticeFixture(t)
+		seed(t, f)
+		f.advance(time.Hour)
+		once := false
+		prev := holdSweepEvaluate
+		holdSweepEvaluate = func(*Server, context.Context, uuid.UUID) (*runDispatchHoldPayload, error) {
+			if !once {
+				once = true
+				f.advance(100 * time.Second)
+			}
+			return nil, nil
+		}
+		t.Cleanup(func() { holdSweepEvaluate = prev })
+		if tick := f.s.sweepWatchHolds(context.Background(), newHoldSweepState()); tick.Attempts != 6 || tick.Deferred != 0 {
+			t.Errorf("tick = %+v, want all 6 attempted", tick)
+		}
+	})
+	t.Run("slow first claim leaves one per class", func(t *testing.T) {
+		f := newHoldNoticeFixture(t)
+		seed(t, f)
+		f.advance(time.Hour)
+		holdSweepStubEvaluate(t, nil)
+		once := false
+		holdNoticeBeforeClaim = func(context.Context, uuid.UUID, int64, string) {
+			if !once {
+				once = true
+				f.advance(46 * time.Second)
+			}
+		}
+		t.Cleanup(func() { holdNoticeBeforeClaim = nil })
+		if tick := f.s.sweepWatchHolds(context.Background(), newHoldSweepState()); tick.Attempts != 2 || tick.Deferred != 4 {
+			t.Errorf("tick = %+v, want exactly one fresh and one retry attempt", tick)
+		}
+	})
+}
+
+// (13) ReleasesOverBudgetUseScheduler (D67 1; criterion
+// sweep-releases-share-tick-budget, approval condition C5): 250 runs with
+// lapsed watch episodes (their set notices seeded sent). Tick 1 commits 250
+// releases through the real evaluator; after bgHoldNotices drains there are
+// exactly 200 release sends (no detached spawn) and 50 runs stay uncached.
+// Tick 2 sends the remaining 50. CF11 (no sweep-owned check in
+// deliverHoldNoticesDetached) sends 250 in tick 1.
+func TestHoldSweep_ReleasesOverBudgetUseScheduler(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	var ids []uuid.UUID
+	for i := 0; i < 250; i++ {
+		r := f.newRun()
+		set := f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock().Add(-time.Hour), "watch/o/r",
+			holdNoticeWatchSet("r", "", 0, map[string]any{"expires_at": f.clock().Add(-time.Minute)}))
+		c := f.aud.seed(t, r.ID, CategoryRunDispatchHoldNotice, f.clock().Add(-time.Hour), runDispatchHoldSystemActor,
+			dispatchHoldNoticePayload{Phase: holdNoticePhaseClaimed, ActSequence: set.Sequence, Recipient: holdNoticeRecipientOperator, Attempt: 1})
+		f.aud.seed(t, r.ID, CategoryRunDispatchHoldNotice, f.clock().Add(-time.Hour), runDispatchHoldSystemActor,
+			dispatchHoldNoticePayload{Phase: holdNoticePhaseSent, ActSequence: set.Sequence, Recipient: holdNoticeRecipientOperator,
+				Attempt: 1, ClaimSequence: c.Sequence, CrewSequence: 1})
+		ids = append(ids, r.ID)
+	}
+	releases := func() int {
+		n := 0
+		for _, s := range f.sender.all() {
+			if strings.Contains(s.msg.Payload.Summary, holdNoticeActReleaseExpired) {
+				n++
+			}
+		}
+		return n
+	}
+	st := newHoldSweepState()
+	tick := f.s.sweepWatchHolds(context.Background(), st)
+	f.s.waitHoldNotices()
+	if n := releases(); n != noticeTickBudget || tick.Attempts != noticeTickBudget {
+		t.Fatalf("tick 1 = %+v, release sends %d; want exactly 200 (the tick budget, no detached spawn)", tick, n)
+	}
+	cached := 0
+	for _, id := range ids {
+		if _, ok := st.runs[id]; ok {
+			cached++
+		}
+	}
+	if cached != 200 {
+		t.Errorf("cached runs after tick 1 = %d, want 200 (50 owe a deferred release notice)", cached)
+	}
+	f.advance(time.Minute)
+	f.s.sweepWatchHolds(context.Background(), st)
+	f.s.waitHoldNotices()
+	if n := releases(); n != 250 {
+		t.Errorf("release sends after tick 2 = %d, want 250", n)
 	}
 }

@@ -458,16 +458,38 @@ INTERNAL categories only.
   `until_merged_satisfied`, superseded), a human clear of one and a supersede
   owe an OPERATOR notice; a human clear and a supersede also owe a WATCH
   notice. Protocol per (act_sequence, recipient), each a
-  `run_dispatch_hold_notice` row: CLAIM (guarded; refused when a sent or
-  exhausted row exists, a claim younger than the 2-minute lease has no
-  outcome, a FAILED attempt is still inside its retry backoff, or 5 attempts
-  were spent), SEND only after a winning claim, OUTCOME (`sent` or `failed`).
-  RETRY SPACING (#5714 concern 0a59b183): a failed attempt n (1-4) admits the
-  next claim only from its claim time + 30 s, 1 m, 2 m or 4 m
-  (`holdNoticeRetryBackoff`), so passes at one instant (the verb, every
-  write-capable walk, the sweep) spend at most one attempt. After 5 claims
-  with no `sent` row the obligation is EXHAUSTED: one `exhausted` row names it
-  and a WARN is logged. CONTENT (#5714
+  `run_dispatch_hold_notice` row, is the SHARED notice-obligation model
+  (`notice_obligation.go`, #6184: its header is the contract): an
+  obligation is OWED, SENT or REFUSED. CLAIM (`noticeClaim`: the attempt is
+  derived under the held run's row lock; refused when the obligation is sent
+  or refused, or before its `retry_at`), SEND only after a winning claim and
+  under the claim's lease-derived deadline (`noticeSendBudget`: stamp + lease
+  - 30 s margin - now; below 10 s a `failed` `lease_short` row is written
+  instead), OUTCOME (`sent`; `refused` for `message_invalid`, logged at ERROR
+  and never retried; else `failed` with `retry_at`). RETRY SPACING (#5714
+  concern 0a59b183, capped by #6184): a failed attempt n admits the next
+  claim from its claim time + `noticeRetryBackoff(n)` (30 s, 1 m, 2 m, 4 m,
+  8 m, 16 m, then 30 min), an outcome-less claim from its claim time + max(2
+  m lease, that backoff); there is no attempt bound, so a recoverable failure
+  stays owed and is delivered once the mailbox recovers. Passes at one instant
+  (the verb, every write-capable walk, the sweep) spend at most one attempt.
+  A pre-#6184 `exhausted` row reopens the obligation unless its newest failed
+  class is `message_invalid` (D60 Q2); a terminal held run is notified as any
+  other. Every claim and outcome row and the notice detail carry the stable
+  `dedupe_key`. PATHS: the verb and the clearance commit run one inline pass
+  per committed act; a walk-committed release and a walk read finding a due
+  obligation run one detached pass (`holdNoticeDetachedBudget` 30 s; each
+  outcome append has its own `noticeOutcomeTimeout` deadline, so the drain
+  bound is 30 s + 30 s). The sweep marks its context sweep-owned, so a release
+  it commits spawns no detached pass: the tick's fair scheduler
+  (`scheduleNotices`, 100 fresh + 100 retry shares, 200 per tick, 45 s wall
+  budget after discovery) delivers it, and a claim-append failure parks the
+  obligation in the sweep's in-memory park cache. RESIDUALS: the lease is
+  stamp-relative on the claimant's clock, so a replica whose clock leads by
+  more than the 30 s margin can claim while a send is in flight; under an
+  RLS-enforced runtime role the guarded appends and `Mailbox.Send` set no
+  tenant GUC, so tenanted delivery fails and the obligation stays owed (H2,
+  #6191). CONTENT (#5714
   Q3): the operator notice is run-anchored (the crew schema admits only a run
   anchor for the `operator` recipient, and a run-bound reader of the held run
   can read that lane), so it carries the act's REASON INLINE (`GET
@@ -547,11 +569,13 @@ INTERNAL categories only.
 - **Known limits.** Delivery of notices and escalations is AT-LEAST-ONCE, not
   exactly-once: `Mailbox.Send` owns its own transaction, so a crash after a
   committed send and before its outcome row re-sends once the 2-minute lease
-  passes (#5714 Q4). The retry spacing bounds how fast the 5 attempts can be
-  spent, not how long a send may stay down: a mailbox failure lasting past
-  about 7.5 minutes (30 s + 1 m + 2 m + 4 m after the first failure) still
-  records the obligation `exhausted` (approver-accepted, #5714 Q4/Q5); the
-  `exhausted` row and the WARN are its surfaced state. The escalation guarantee is AT MOST ONE escalation per
+  passes (#5714 Q4). A NOTICE has no attempt bound (#6184): a mailbox outage
+  of any length leaves it owed, retried at most once per 30 minutes, and it is
+  delivered after recovery within its next due plus the sweep's fairness
+  bound. A DELAY ESCALATION keeps the 5-attempt bound until #6190: a mailbox
+  failure lasting past about 7.5 minutes (30 s + 1 m + 2 m + 4 m after the
+  first failure) still records its multiple `exhausted` (approver-accepted,
+  #5714 Q4/Q5). The escalation guarantee is AT MOST ONE escalation per
   (key, multiple) under IN-ORDER audit commits. Otherwise it is at most 1 +
   the number of times the anchor moves to a lower sequence (#5714 Q2,
   operator ruling): audit sequences are allocated at insert and transactions

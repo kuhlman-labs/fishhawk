@@ -89,8 +89,11 @@ const (
 	dispatchHoldReleaseSuperseded           = "superseded"
 )
 
-// Notice and escalation protocol phases. exhausted is the surfaced state of
-// an obligation whose holdNoticeMaxAttempts all failed.
+// Notice and escalation protocol phases. A hold NOTICE obligation is OWED,
+// SENT or REFUSED (noticePhaseRefused, notice_obligation.go, #6184): no new
+// notice row is exhausted, and a pre-#6184 exhausted notice row is read only
+// as legacy (D60 Q2). exhausted stays the delay escalation's terminal
+// (run_dispatch_hold_delay.go, until #6190).
 const (
 	holdNoticePhaseClaimed   = "claimed"
 	holdNoticePhaseSent      = "sent"
@@ -111,12 +114,13 @@ const (
 	// claim blocks a competing claim. After it, a crash between a committed
 	// send and its outcome row can re-send: delivery is AT-LEAST-ONCE.
 	holdNoticeClaimLease = 2 * time.Minute
-	// holdNoticeMaxAttempts bounds the claims of one notice obligation.
+	// holdNoticeMaxAttempts bounds the claims of one DELAY ESCALATION
+	// (run_dispatch_hold_delay.go only, until #6190). A hold notice has no
+	// attempt bound: it stays owed under noticeRetryBackoff (#6184).
 	holdNoticeMaxAttempts = 5
-	// holdNoticeRetryBackoffBase spaces the attempts of a notice or an
-	// escalation: after attempt n (1-4) records FAILED, the next claim is
-	// admitted only from that claim's time + base*2^(n-1), so 30 s, 1 m, 2 m
-	// and 4 m (holdNoticeRetryBackoff, #5714 concern 0a59b183). A transient
+	// holdNoticeRetryBackoffBase is the first step of both ladders: a delay
+	// escalation's holdNoticeRetryBackoff (30 s, 1 m, 2 m, 4 m) and a notice's
+	// capped noticeRetryBackoff (30 s doubling to the 30 m cap). A transient
 	// send failure cannot spend every attempt in one instant.
 	holdNoticeRetryBackoffBase = 30 * time.Second
 	// holdDelayAnchorSettle is the age a watch-set row needs before it can be
@@ -192,6 +196,11 @@ type dispatchHoldNoticePayload struct {
 	ClaimSequence int64  `json:"claim_sequence,omitempty"`
 	CrewSequence  int64  `json:"crew_sequence,omitempty"`
 	ErrorClass    string `json:"error_class,omitempty"`
+	// DedupeKey is the obligation's holdNoticeKey, on every claim and outcome
+	// row and in the notice's detail (#6184).
+	DedupeKey string `json:"dedupe_key,omitempty"`
+	// RetryAt is a failed row's next admissible claim (#6184).
+	RetryAt *time.Time `json:"retry_at,omitempty"`
 }
 
 // dispatchHoldDelayPayload is a run_dispatch_hold_delay_escalated row: one
