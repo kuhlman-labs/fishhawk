@@ -211,3 +211,101 @@ func TestWatchActNotice_ClaimGuardOnPostgres(t *testing.T) {
 		t.Fatalf("phases = %v, want one claim and one sent", ph)
 	}
 }
+
+// watchActPGOutcomeFailOnce fails the first non-claim guarded append (the
+// first outcome) and forwards the stamped append and the obligation read, so
+// claims take the production stamped path.
+type watchActPGOutcomeFailOnce struct {
+	audit.Repository
+	failed atomic.Bool
+}
+
+func (a *watchActPGOutcomeFailOnce) AppendChainedGuarded(ctx context.Context, p audit.ChainAppendParams, guard audit.AppendGuard) (*audit.Entry, error) {
+	var pl watchActNoticePayload
+	if json.Unmarshal(p.Payload, &pl) == nil && pl.Phase != holdNoticePhaseClaimed && a.failed.CompareAndSwap(false, true) {
+		return nil, errHoldFault
+	}
+	return a.Repository.(audit.GuardedChainAppender).AppendChainedGuarded(ctx, p, guard)
+}
+
+func (a *watchActPGOutcomeFailOnce) AppendChainedGuardedStamped(ctx context.Context, p audit.ChainAppendParams, stamp audit.AppendStamp) (*audit.Entry, error) {
+	return a.Repository.(audit.GuardedStampAppender).AppendChainedGuardedStamped(ctx, p, stamp)
+}
+
+func (a *watchActPGOutcomeFailOnce) ReadObligationRows(ctx context.Context, q audit.ObligationQuery) ([]*audit.Entry, error) {
+	return a.Repository.(audit.ObligationReader).ReadObligationRows(ctx, q)
+}
+
+// #6184 D67 9, CROSS-BOUNDARY: with the PRODUCTION watchCrewSend and the real
+// crewmessage mailbox, the first outcome append fails, so after stamp +
+// max(lease, backoff) a second server on the same database re-claims and
+// re-sends. Every claim and outcome row's dedupe_key equals the key line of
+// BOTH persisted crew_message_sent documents on the recipient's chain, and
+// the stamped attempts strictly increase across the two servers (1, then 2).
+// Counterfactual (CF9): include the attempt in the key -> RED.
+func TestWatchActNotice_DedupeKeyEqualsMailboxDocumentOnPostgres(t *testing.T) {
+	prodSend, prodReady := watchCrewSend, watchCrewSendReady
+	f := newWatchActPG(t)
+	watchCrewSend, watchCrewSendReady = prodSend, prodReady
+	for _, ok := range []bool{
+		func() bool { _, ok := f.ar.(audit.GuardedStampAppender); return ok }(),
+		func() bool { _, ok := f.ar.(audit.ObligationReader); return ok }(),
+	} {
+		if !ok {
+			t.Fatal("the postgres audit repository lacks the stamped append or the obligation read")
+		}
+	}
+	wrapped := &watchActPGOutcomeFailOnce{Repository: f.ar}
+	mb := crewmessage.NewMailbox(f.pool, 0)
+	f.s.cfg.AuditRepo, f.s.cfg.CrewMailbox = wrapped, mb
+	rcpt := f.seedRun(t)
+	act := f.seedAct(t, rcpt, "watch/kuhlman-labs/fishhawk", time.Now().UTC().Add(-time.Hour))
+	rep, err := f.s.deliverWatchActNotices(context.Background(), act, nil, nil)
+	if err != nil || rep.Deliveries[0].Phase != holdNoticePhaseClaimed {
+		t.Fatalf("pass 1: rep = %+v err = %v, want claimed (outcome append failed)", rep, err)
+	}
+	second := New(Config{Addr: "127.0.0.1:0", AuditRepo: wrapped, AuditSequence: audit.NewSequenceReader(f.pool), CrewMailbox: mb})
+	later := rep.Deliveries[0].Due.Add(time.Second)
+	second.nowFunc = func() time.Time { return later }
+	rep, err = second.deliverWatchActNotices(context.Background(), act, nil, nil)
+	if err != nil || rep.Deliveries[0].Phase != holdNoticePhaseSent {
+		t.Fatalf("pass 2: rep = %+v err = %v, want sent", rep, err)
+	}
+	want := watchActNoticeKey(act.Sequence, rcpt)
+	docs, err := f.ar.ListForRunByCategory(context.Background(), rcpt, crewmessage.CategorySent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(docs) != 2 {
+		t.Fatalf("persisted crew_message_sent documents = %d, want 2 (at-least-once re-send)", len(docs))
+	}
+	for _, d := range docs {
+		var sp struct {
+			Message json.RawMessage `json:"message"`
+		}
+		if err := json.Unmarshal(d.Payload, &sp); err != nil {
+			t.Fatal(err)
+		}
+		if k := docKey(t, sp.Message); k != want {
+			t.Fatalf("persisted document key line %q, want %q", k, want)
+		}
+	}
+	rows, err := f.ar.ListForRunByCategory(context.Background(), rcpt, CategoryWatchActNotice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attempts []int
+	for _, e := range rows {
+		var pl watchActNoticePayload
+		_ = json.Unmarshal(e.Payload, &pl)
+		if pl.DedupeKey != want {
+			t.Fatalf("%s row dedupe_key = %q, want %q", pl.Phase, pl.DedupeKey, want)
+		}
+		if pl.Phase == holdNoticePhaseClaimed {
+			attempts = append(attempts, pl.Attempt)
+		}
+	}
+	if len(attempts) != 2 || attempts[0] != 1 || attempts[1] != 2 {
+		t.Fatalf("claim attempts across the two servers = %v, want [1 2]", attempts)
+	}
+}
