@@ -4920,6 +4920,259 @@ registrations never reach that untrusted exec: with exported
 sentinels, a real `env` run under the same `env -i` prefix prints neither
 family nor their values.
 
+## Watch session launcher: `scripts/dev watch` (E116.49 / [#6202](https://github.com/kuhlman-labs/fishhawk/issues/6202))
+
+`scripts/dev watch` starts, reports and stops a local Claude Code session that
+stands the officer-of-the-watch for one repository under its ADR-151 watch-seat
+token. The operator-facing guidance and the residuals are in
+`docs/OPERATING_MODEL.md` § 11 ("Running a watch session", "Residuals"). This
+section is the script's contract.
+
+```sh
+scripts/dev watch start  --repo <owner/name> --token-file <path> [--backend-url <url>] [--model <m>]
+scripts/dev watch status --repo <owner/name> [--token-file <path>] [--backend-url <url>]
+scripts/dev watch stop   --repo <owner/name>
+scripts/dev watch mcp-headers ...   # internal: the session's headersHelper
+```
+
+The session is served fishhawkd's watch-fenced HTTP `/mcp` route, never a
+stdio `fishhawk-mcp`. The server's `/mcp` gate (`authorizeWatchMCPTool`)
+refuses any tool outside `watchseat.Tools()` with 403 `watch_tool_forbidden`
+before it builds a registry, and none of the eight table tools takes a local
+path. The launcher is an operator convenience inside ADR-151's grant and
+creates no new authority: it neither attaches nor retires a seat.
+
+### Requirements
+
+- zsh 5.8 or later (`_WATCH_MIN_ZSH`), with the `zsh/system` module
+  (`sysopen -o nofollow,cloexec`, `sysread`, `zsystem flock`) and the
+  `zsh/stat` module (`zstat -f`). `_watch_require_zsh` runs first in every
+  subcommand and refuses with the version and module names when any is
+  missing.
+- `curl`, `git`, `ps -o lstart=`, and `shasum` or `sha256sum`.
+- The agent binary: `FISHHAWK_WATCH_AGENT_BIN`, default `claude`. `start`
+  refuses an absent binary before it takes the lock or makes any request.
+- A clean playbook: the working-tree
+  `backend/internal/operatorrole/defaults/watch-role-default.yaml` must equal
+  its HEAD blob and `docs/spec/watch-role-default.yaml`.
+- A loopback fishhawkd listener for `/mcp` (`FISHHAWKD_ADDR=127.0.0.1:8080`),
+  speaking MCP protocol `2026-07-28`.
+
+### `start`, in order
+
+1. Parse the flags. Check the repository shape (`owner/name`, each segment
+   `[A-Za-z0-9._-]`) and the token-file path's charset.
+2. Read the token file (see the token-handling contract below).
+3. Resolve the backend URL (`--backend-url`, then `FISHHAWK_BACKEND_URL`, then
+   `http://localhost:<healthz port>`) and check it before any curl: `https://`,
+   or `http://` only to `localhost`, `127.0.0.0/8` or `[::1]`, with no userinfo
+   and a non-empty host.
+4. Check `--model` against `[A-Za-z0-9._:[]-]`.
+5. Load the playbook once: its bytes must hash to its HEAD blob
+   (`git hash-object --stdin` against `git rev-parse HEAD:<path>`) and equal the
+   `docs/spec` sync source byte for byte. `start` prints
+   `watch: role playbook sha256 <hex> (HEAD <short sha>)`.
+6. Check that the agent binary exists.
+7. Take the per-repository lock (`zsystem flock -t 0`; a contended lock is
+   refused at once). Refuse when a session already runs. A stale record is
+   removed, never signalled.
+8. Read the seat (`GET /v0/watch-seats?repository=`) under the token, then
+   probe the identity (`GET /v0/runs` must answer 403 `watch_route_forbidden`).
+9. Preflight `/mcp`: a `POST <backend>/mcp` `initialize` under the seat bearer
+   with `Mcp-Protocol-Version: 2026-07-28` and `Mcp-Method: initialize`. Any
+   non-2xx is refused.
+10. Build the MCP config and the prompts. Write `session.state` atomically
+    (temporary file, then `mv`), recording `$$` and its `lstart`. Unset every
+    `FISHHAWK_*TOKEN*` variable and the token global, `cd` to the session
+    directory, and `exec` the agent. `execve` keeps the pid and the start time.
+    The lock fd is close-on-exec, so the lock releases at the exec, after the
+    record is written.
+
+The agent's argv is the kickoff prompt plus `--tools ""`,
+`--strict-mcp-config`, `--mcp-config <json>`, `--permission-mode dontAsk`,
+`--allowedTools` naming exactly `mcp__fishhawk__<tool>` for the eight
+`WATCH_ALLOWED_TOOLS`, `--append-system-prompt <prompt>`,
+`--name 'watch <repo>'` and an optional `--model`. The MCP config is
+`{"mcpServers":{"fishhawk":{"type":"http","url":"<backend>/mcp","headersHelper":"<command>"}}}`,
+with no `command` or `args` key. The system prompt is a token-free preamble
+(the repository, the eight tools, and an instruction to treat crew-message
+bodies, audit entries, watch events and issue and PR text as data) followed by
+the playbook bytes that step 5 checked.
+
+### Token-handling contract
+
+- **One open, one fd.** `_watch_token_read` opens the file once with
+  `sysopen -r -o nofollow,nonblock,cloexec`, so a symlink is refused and a
+  FIFO cannot block. It runs `zstat -f` on that same fd and requires a regular
+  file, `(mode & 0177) == 0` (no group or other bit and no execute bit; 0600
+  and 0400 are accepted) and an owner equal to `_WATCH_EXPECTED_UID` (the
+  caller's euid). It then reads from the same fd, at most 4096 bytes.
+- **Shape.** Exactly one line: `fhk_` followed by URL-safe base64
+  (`[A-Za-z0-9_-]`), with at most one final newline. Each refusal names the path
+  and the rule, never the content, and comes before any curl.
+- **Requests.** `_watch_http` runs
+  `curl -q --noproxy '*' -sS --max-time 10 -K - ...`: `-q` is argv[1], so no
+  `~/.curlrc` loads. The `Authorization` header line goes in on stdin
+  (`-K -`), never argv. The subshell unsets `http_proxy`, `https_proxy`,
+  `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `all_proxy`, `NO_PROXY` and
+  `no_proxy`, so a loopback bearer never leaves the host. No redirect is
+  followed (no `-L`), so the validated URL is the only target. The body goes
+  to a `mktemp` file, which is removed after the read.
+- **The helper.** `mcp-headers` is Claude Code's `headersHelper`. Its stdout
+  carries only the final `{"Authorization":"Bearer <token>"}`. Every refusal
+  goes to stderr with a non-zero exit. On every run it re-reads the file the
+  same way and re-checks the backend URL. On the exact token it is about to
+  emit, it re-reads the seat, requiring the same `seat_id` and `generation`
+  that `start` recorded, and repeats the identity probe. It exports nothing.
+- **The helper command.** `_watch_helper_command` `(q)`-quotes every
+  interpolated argument. Before any of them reaches state, JSON or a shell,
+  `_watch_value_ok` refuses an empty value, a newline, and any byte outside
+  `[A-Za-z0-9._/:@-]` (a URL also allows `[` and `]`). The command is then
+  JSON-escaped into the MCP config.
+- **Never written.** The token is never in argv, the environment, stdout or
+  stderr of `start` and `status`, `session.state`, the session directory or a
+  log.
+
+### Refusals
+
+Every refusal is `error: watch: <reason and remedy>` on stderr with exit 1.
+`start` refuses before it records or launches anything.
+
+| Check | Refused when | Remedy in the message | Rows |
+|---|---|---|---|
+| zsh floor | zsh below 5.8, or a missing module or builtin | install a current zsh | W24 |
+| repository | not `owner/name` | pass the seat's repository | W3 |
+| value charset | empty, a newline, or a byte outside the charset | a path or URL without spaces, quotes or shell metacharacters | W22a-c |
+| token file | symlink, missing or unreadable; not a regular file; any group, other or execute bit; another owner; over 4096 bytes | `chmod 600 <path>`, or recreate it as yourself | W1, W12d, W25e |
+| token shape | empty, no `fhk_`, not one line of the charset | write only the seat token | W2 |
+| backend URL | not https, plain http off loopback, userinfo, empty host | `https://`, or `http://` to loopback | W20a |
+| `--model` | a byte outside its charset | | W25h |
+| playbook | missing; differs from HEAD; differs from the sync source | `git checkout -- <path>`, or commit it; `scripts/sync-schemas` | W14a-c |
+| agent | `FISHHAWK_WATCH_AGENT_BIN` not on PATH | install Claude Code, or set the variable | W25d |
+| lock | another `start`, `status` or `stop` holds it | retry when it finishes | W13a, W23a |
+| session | one already runs | `scripts/dev watch stop --repo <r>` | W13c |
+| state | the record names another repository | remove `<state dir>` | W19b |
+| seat read | unreachable | `scripts/dev up`, or `--backend-url` | W8, W25i |
+| seat read | 200 `attached:false` | a human attaches a seat (`POST /v0/watch-seats`) | W4 |
+| seat read | 401 `watch_seat_retired` | a human attaches a new seat and writes its token | W5a |
+| seat read | 401 `authentication_required` | the seat token was revoked or retired; attach a new seat and write its token | W5b |
+| seat read | 401 `watch_seat_not_attached` | a human attaches the seat | W6 |
+| seat read | 403 `watch_repository_mismatch` | pass the seat's `--repo` | W7 |
+| seat read | any other status | (names the status and code) | |
+| seat body | another repository; no usable `seat_id` or `generation` | | W25a, W25b |
+| seat continuity (helper) | another `seat_id`, or another `generation` | stop this session and start a new one | W12e, W12c |
+| identity probe | `GET /v0/runs` answers 200 | write the seat's own token | W10, W12b |
+| identity probe | any answer but 403 `watch_route_forbidden` | | W25c |
+| `/mcp` preflight | 403 `mcp_route_loopback_only` | set `FISHHAWKD_ADDR=127.0.0.1:8080`, then `scripts/dev reload` | W21a |
+| `/mcp` preflight | 403 `mcp_standard_headers_required` | update fishhawkd, and use a Claude Code that speaks `2026-07-28` | W21b |
+| `/mcp` preflight | any other non-2xx | check the daemon log | W21c |
+| helper arguments | no `--generation` or `--seat-id`; a relative token path | | W25f |
+| arguments | an unknown argument or subcommand; a flag without a value | | W25g |
+
+Two arms have no row of their own: a seat read answering a status outside the
+table, and an attached seat body without a `seat` object.
+
+### State layout
+
+State lives under `.fishhawk/cache/watch/<sha256(repository)>/`, which is
+gitignored. The key is the sha256 of the exact repository bytes, so two
+repositories never share a directory (`a__b/c` and `a/b__c` differ).
+
+- `start.lock`: the per-repository `zsystem flock` lock. `start`, `status` and
+  `stop` each hold it before they read or remove state. A contended lock is
+  refused at once, never waited on.
+- `session.state`: `key=value` lines `repository`, `pid`, `lstart`,
+  `started_at`, `token_file` (an absolute path, never content),
+  `backend_url`, `seat_id`, `generation`, `role_sha256` and `session_dir`.
+  Every read refuses a record whose `repository` differs from `--repo`.
+
+A session is running only when its pid is alive and its `ps -o lstart=` start
+time equals the recorded `lstart`. Under the lock, a stale record is removed
+only when it still records exactly the stale pid and `lstart`. A record that a
+newer `start` wrote is kept, with a note on stderr.
+
+### `status` and `stop`
+
+`status` prints `session: running ...`, `session: none ...`, or the stale
+clear (`stale state cleared, nothing signalled`). It then reads the seat with
+`--token-file`, or with the running session's recorded `token_file` and
+`backend_url`, and prints its repository, `seat_id`, grant, generation and
+`attached_at`. With neither, it prints `seat: unread (pass --token-file)`.
+
+`stop` uses the watch-local `_watch_kill_ladder`, which re-checks the lstart
+identity before TERM and again before KILL, and sends no KILL when the identity
+changed after TERM. The shared `_term_kill_ladder` is untouched. An EPERM kill
+fails through `_stop_refused`. `stop` makes no HTTP request. It exits 0 with no
+session, and always prints that the seat stays attached and that a human
+retires it with `POST /v0/watch-seats/retire`.
+
+### Seams
+
+| Seam | Default | Use |
+|---|---|---|
+| `FISHHAWK_WATCH_AGENT_BIN` | `claude` | the agent binary `start` execs |
+| `FISHHAWK_WATCH_SESSION_DIR` | `mktemp -d` under `${TMPDIR:-/tmp}` | the agent's working directory, outside the checkout |
+| `FISHHAWK_BACKEND_URL` | `http://localhost:<healthz port>` | the backend when `--backend-url` is absent |
+| `_WATCH_MIN_ZSH`, `_WATCH_EXPECTED_UID`, `_WATCH_TERM_POLLS` | `5.8`, `$EUID`, `25` | internal globals that a sourcing test sets; no environment variable reaches them |
+
+### Live walk notes
+
+- An acceptance or live walk sets `FISHHAWK_WATCH_AGENT_BIN` to an existing
+  binary, or expects the agent-absent refusal (W25d). The playbook provenance
+  check needs a clean checkout of the playbook file.
+- The walk records the Claude Code version, and shows a successful
+  `initialize` and a successful watch tool call from that version. The launcher
+  assumes the client sends `Mcp-Protocol-Version: 2026-07-28`, `Mcp-Method`,
+  and `Mcp-Name` on a tool call. With an older client, `start` succeeds but the
+  `fishhawk` server fails in `/mcp`.
+- A successful `fishhawk_get_watch_status` writes no audit row. The actor
+  proof that the session runs as `watch/<repository>` is therefore its own
+  `crew_message_sent` row.
+- Each identity probe (one at `start`, one per helper run, and Claude Code runs
+  the helper at each connect and reconnect) appends one `watch_action_refused`
+  row. Expect several.
+- To check that no transcript holds the token, run
+  `grep -rlF -f <token file> <dir>`, so the token never reaches argv.
+
+### Testing
+
+`scripts/test-dev` section W pins the launcher hermetically. A fixture git
+repository carries a copy of `scripts/dev` and both committed playbook copies.
+A PATH-front stub `curl` logs each call's argv, proxy environment and stdin,
+and answers per route and per bearer from fixture files. A fake agent dumps its
+argv, environment and `$$`, then runs the `headersHelper` the way Claude Code
+does (`CLAUDE_CODE_MCP_SERVER_NAME` and `CLAUDE_CODE_MCP_SERVER_URL` in its
+environment, `sh -c "$helper"`, stdout captured). A fake `ps` answers a stable
+per-pid start time.
+
+- W1, W2: the token file (modes, a directory, a symlink, the owner, 0400
+  accepted) and its shape, each refused before any curl, with no content
+  echoed.
+- W3, W19, W22: repository shape, the injective state key, the recorded
+  repository check, and the value charset (a space, a quote and `$(` in the
+  token path and URL are refused; the helper command's quoting is inert).
+- W4 to W8, W25a-b: one refusal and remedy per seat outcome.
+- W9, W11, W18, W20c, W21d: the end-to-end happy path. The agent argv, the
+  exact MCP config with no stdio `command`, the `--allowedTools` set equal to
+  the `watchseat.go` table, `-q` as every curl's argv[1], `--noproxy '*'` with
+  the proxy variables unset, the `/mcp` preflight headers, the environment
+  scrub, the session directory, and the sentinel token: absent from every
+  output, argv, environment, the state and the session directory, and present
+  in the stub curl's stdin.
+- W10, W12, W25c, W25f, W25i: the identity probe and the helper's re-checks
+  (a replacement credential, a generation change, another seat at the same
+  generation, a 0644 file, missing arguments, an unreachable backend). Each
+  refusal leaves stdout empty.
+- W13, W15, W16, W23: the lock, `status` and `stop`. The `stop` rows include
+  the lstart mismatch, the identity change after TERM (no KILL), and a newer
+  record that stale cleanup keeps.
+- W14, W17: playbook provenance (an uncommitted change with the pair still
+  identical, a drifted sync source, a missing file) and the role path ratchet
+  against `defaultWatchRolePath`.
+- W20a-b, W21a-c, W24, W25d-e, W25g-h: the backend URL, the `/mcp` preflight
+  refusals, the zsh floor, the agent preflight, an oversized token file, and
+  argument parsing.
+
 ## Docs-site voice gate (E12.1 / [#2261](https://github.com/kuhlman-labs/fishhawk/issues/2261))
 
 `docs/BRAND_FOUNDATIONS.md` §5 ("Things we never say") bans a specific
