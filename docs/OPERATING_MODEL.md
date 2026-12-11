@@ -341,7 +341,7 @@ The MCP runbook's *Review arbitration, filing and grooming judgement* section an
 | `maintenance_window`: the window record and the drain read | pending | E116.9 #5718 |
 | `verification_jobs` and the ADR-151 D9 spend cap | pending (`watch_verb_unavailable`) | E116.12 #5735 |
 | cross-campaign overlap and clearance (ADR-151 D4) | pending | E116.8 #5717 |
-| paging the captain on a watch escalation (ADR-151 D10) | pending: an escalation pages nobody | E116.16 #5769 |
+| paging the captain on a watch escalation (ADR-151 D10) | live: pages the sitting captain through every configured push sink; `no_channel` when none (per-captain routing #6205) | E116.16 #5769 |
 | the handover brief's listing of the watch's open holds, stops and windows (ADR-151 D10) | pending: decided, not built | ADR-151 D10 |
 | the watch role spec (the playbook) | built | E116.10 #5719 |
 
@@ -437,13 +437,13 @@ Nothing in the product starts a watch session: running an agent session under th
 - **Refused grant verbs.** A verb refused `watch_grant_not_held` or `watch_verb_unavailable` is never retried. The session follows that grant's fallback in the role spec: a notice recommending the act, or an escalation to the captain.
 - **Clearance fails closed.** A clearance notice goes out only when the overlap evidence was actually read, with no confirmed code overlap and nothing unknown. A refused, missing or truncated read yields a notice marked unknown, and unknown is never a clearance. While `verification_jobs` is pending, a clearance is unknown in practice.
 - **Restarts.** Follow the stop and window rules above: the window opens only once an all stop is engaged on every repository the host serves, a host serving a repository the watch cannot read has its window opened by the human host operator, a watch-engaged stop carries an expiry or names an open window, the watch's release is refused while a charter lease is active, and it releases only stops its current grant generation owns.
-- **Escalations.** A distilled summary with evidence, a recommended default and its tradeoffs; decisions that can wait are batched into one. Until #5769 an escalation pages nobody, so the captain reads them with `fishhawk_read_crew_messages` and `repository`.
+- **Escalations.** A distilled summary with evidence, a recommended default and its tradeoffs; decisions that can wait are batched into one. An escalation pages the sitting captain through every configured push sink (#5769) and records a `crew_escalation_page` outcome; a deployment with no push sink (GitHub-only) records `no_channel` and pages nobody, so the captain also reads escalations with `fishhawk_read_crew_messages` and `repository`.
 - **Turnover.** The seat holds the grant, not the session: a successor needs only the chain and the reads. The handover brief's listing of the watch's open holds, stops and windows is decided by ADR-151 D10 but not built. Until it is, a successor checks open holds through the run reads by id, or reports them as unknown.
 
 ### Residuals
 
 - A seat whose repository has three or more segments (a GitLab nested group) cannot reach its watch status or events read: the `/v0/repos/{owner}/{name}/...` routes match two segments, so the MCP tools refuse its repository as not `owner/name` before the HTTP hop, and any two-segment path names another repository (403 `watch_repository_mismatch`) ([#5845](https://github.com/kuhlman-labs/fishhawk/issues/5845)).
-- A watch escalation pages nobody until [#5769](https://github.com/kuhlman-labs/fishhawk/issues/5769).
+- A watch escalation pages every configured push sink, not the captain alone: sinks are operator-owned and deployment-scoped; per-captain routing is a follow-up ([#6205](https://github.com/kuhlman-labs/fishhawk/issues/6205)). A GitHub-only deployment records `no_channel`. A burst of escalations is not coalesced per repository ([#6206](https://github.com/kuhlman-labs/fishhawk/issues/6206)).
 - The `watch_action_refused` row is best-effort, and a stdio-local refusal writes none.
 - The restart ban is procedural.
 - The one-credential rule is behavior only: an empty `FISHHAWK_API_TOKEN` falls back to the stored login, and nothing in the server ties a session to its seat token.

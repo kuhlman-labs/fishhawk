@@ -452,8 +452,9 @@ Notes:
     registering it in `activityCategories` would render consults, findings and
     notices on the timeline too. It therefore reaches the operator through the
     pings-only `notifyPageClass` path (`server/crewmessage.go`'s
-    `notifyRootEscalationPage`, called from the send handler and from
-    `RespondToCrewMessage`) and nowhere else. Do NOT read its absence from
+    `notifyRootEscalationPage`, called from the send handler, from
+    `RespondToCrewMessage` and from the hold-delay escalation's success arm)
+    and nowhere else. Do NOT read its absence from
     `activityCategories` as a missing registration.
   - **Crew escalation round-bound exhausted (E77.6 / #3740)** —
     `crew_message_escalated`, written by `crewmessage.Mailbox.escalate` when a
@@ -480,6 +481,18 @@ Notes:
       are run-scoped (they take a run id and read that run's chain), and a
       run-less anchor has no run chain and no anchor comment. Stated here rather
       than left implicit; a run-less-anchor page surface is not in E77.6.
+    - **A REPOSITORY-anchored root escalation to the captain pages through the
+      push channel only (ADR-151 D10, #5769).** The HTTP send (every watch
+      escalation) and a successful hold-delay escalation call the same
+      `notifyRootEscalationPage`, whose run-less branch
+      (`pageRepositoryEscalation`) resolves the sitting captain and pages every
+      configured push sink through the run-less `RepositoryPager`, then records
+      ONE `crew_escalation_page` row on the account's global chain: `paged`,
+      `claim_failed`, `queue_full`, `vacant`, `unavailable` or `no_channel`.
+      It is NOT an issue-comment surface: a repository anchor has no issue
+      thread, so the GitHub comment channel pages nothing and a GitHub-only
+      deployment records `no_channel`. Sinks are operator-owned and
+      deployment-scoped; per-captain routing is a follow-up (#6205).
     - Neither kind is RESOLVABLE: `pageEventResolved` returns false for both, so
       a later approval or fix-up never records-and-skips a crew-escalation page.
       Only a reviewer-reject page, the #5308 acceptance dispatch page, the
