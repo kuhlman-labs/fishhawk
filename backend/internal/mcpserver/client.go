@@ -8358,12 +8358,18 @@ func (c *apiClient) GetHandoverBrief(ctx context.Context, repo, section string, 
 }
 
 // GetCaptain reads the captain record for repo via GET /v0/captain?repo=
-// (E76.2 / #3765). It never writes. 4xx/5xx surfaces as *apiError:
+// (E76.2 / #3765). It never writes. The record is the REPOSITORY partition's,
+// and the body's partition block carries the strays (#6207). 4xx/5xx surfaces
+// as *apiError:
 //   - 400 validation_failed (repo missing)
 //   - 401 authentication_required / 403 insufficient_scope (needs
 //     read:audit) / 403 repo_forbidden
+//   - 403 account_forbidden (the repository's record belongs to a different
+//     workspace account than the caller's)
 //   - 500 internal_error
 //   - 501 captain_unconfigured
+//   - 503 captain_partition_unavailable (the repository partition could not
+//     be resolved)
 func (c *apiClient) GetCaptain(ctx context.Context, repo string) (*CaptainState, error) {
 	q := url.Values{}
 	q.Set("repo", repo)
@@ -8393,9 +8399,14 @@ type captainVerbRequest struct {
 //     captain_predicate_rejected
 //   - 409 captain_no_captain / captain_no_offer / captain_exists /
 //     captain_self_handover
+//   - 409 captain_partition_mismatch (#6207: the caller's partition differs
+//     from the repository's; details.remedy names the credential to use and
+//     nothing is recorded)
 //   - 422 captain_predicate_undeterminable
 //   - 500 internal_error
 //   - 501 captain_unconfigured
+//   - 503 captain_partition_unavailable (the repository partition could not
+//     be resolved; nothing is recorded)
 func (c *apiClient) PostCaptainVerb(ctx context.Context, verb, repo, successor string) (*CaptainVerbResult, error) {
 	body, err := json.Marshal(captainVerbRequest{Repo: repo, Successor: successor})
 	if err != nil {

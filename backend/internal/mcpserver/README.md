@@ -52,16 +52,16 @@ consumes only the first two):
   `initialize` handshake, the public alias of the package-private
   `onboardingInstructions`.
 
-## Exported surface: why 393 identifiers, not 3
+## Exported surface: why 411 identifiers, not 3
 
-The package presents **393** exported top-level identifiers, but only the three
+The package presents **411** exported top-level identifiers, but only the three
 above are intended entry points, plus the five `host-dispatch` entry points
 (see "Host dispatcher" below), `ValidateHostCapacityEnv`, the fishhawk-mcp
 startup refusal of an invalid `FISHHAWK_HOST_CAPACITY` (#4241),
 `ResolveAcceptanceProvisioner`, the provisioning source/registered accessor the
 fishhawk-mcp-shim cross-boundary test resolves a child's sourced environment
 through (#5885; it carries no command text), and
-`ProcessHostLabel`, which fishhawkd's interim dispatch hold reads (#5619). The other 382 are the tool I/O
+`ProcessHostLabel`, which fishhawkd's interim dispatch hold reads (#5619). The other 400 are the tool I/O
 request/response structs. The MCP SDK's jsonschema reflection requires each
 tool's input/output type — and its exported fields — to build the tool's
 schema. Strictly it is the FIELDS that must be exported, not the type name:
@@ -4578,7 +4578,8 @@ detail is absent.
 
 - **Actions.** `read` (default — the only action that writes nothing), `offer` (+`successor`), `withdraw`, `accept`, `relinquish`, `claim`. An unknown action, a `successor` on a non-offer action, and a missing repo are refused BEFORE any request (`TestCaptainTool_LocalRefusals` counts backend hits). Every OTHER refusal is the backend's and passes through as the typed `*apiError` with its code (`TestCaptainTool_RefusalPassthrough`) — the tool never re-checks the agent guard, so there is one refusal site.
 - **Separate flags.** `CaptainRecord` carries `identity_verified` and `claim_verified` as distinct fields (`TestCaptainTool_ReadRendersFlagsSeparately`).
-- **ADR-077 bound** (`boundCaptainOutput`). B1 halves `record.history` from the OLDEST end, keeping the newest entries, under a stored elision naming the dropped count and `GET /v0/captain`; the FLOOR drops history and the verb event's payload and caps every retained string, keeping captain, pending offer and last captain under one aggregate elision. `TestCaptainTool_BoundsHistoryAtSessionBudget` and `TestCaptainTool_FloorWhenOneEntryDoesNotFit` pin both at the 4 KiB floor budget.
+- **ADR-077 bound** (`boundCaptainOutput`). B1 halves `record.history` from the OLDEST end, keeping the newest entries, under a stored elision naming the dropped count and `GET /v0/captain`; B1 never touches `record.partition`. The FLOOR drops history and the verb event's payload and caps every retained string, keeping captain, pending offer, last captain and the partition block under one aggregate elision. `TestCaptainTool_BoundsHistoryAtSessionBudget` and `TestCaptainTool_FloorWhenOneEntryDoesNotFit` pin both at the 4 KiB floor budget.
+- **Repository partition and strays ([#6207](https://github.com/kuhlman-labs/fishhawk/issues/6207), Captain ruling D89).** The record is keyed by the REPOSITORY's partition — the workspace account of the installation that maps the repository, else untenanted — never by the caller's account (resolution, visibility and refusals: `backend/internal/captain/README.md`). `CaptainState.Partition` (`CaptainPartition`, omitted only against a backend predating #6207) mirrors the GET body's `partition` block: `record` (`untenanted`/`account`), `account_id` (only for `account`), `basis` (`installation_account`/`installation_unregistered`/`app_not_installed`/`mapping_unwired`) and `strays[]` (`CaptainPartitionStray`): captain records for the repository in OTHER partitions the caller may see, newest `last_sequence` first, each with `partition`, `account_id`, the derived `captain`, `entries`, `last_sequence` and `agrees_with_record`. A stray is NEVER the captain and the tool never folds it in; re-claiming in the repository partition reconciles, and the chain is never mutated. Approval condition C8: `account_id`, `captain` and `agrees_with_record` reach only a caller in that account or an operator-scoped token; otherwise the stray carries `redacted: true`, `captain` and `agrees_with_record` null, no `account_id`, and a `redaction_note` naming the credential that can read them, while `partition`, `entries` and `last_sequence` always pass through. **Every stray is counted; up to 3 are listed** at the floor: `captainFloor` keeps the newest `captainFloorStrayCap` (3) strays with every string capped and, when it drops any, adds a `record.partition.strays` stored elision whose `omitted_count` is the exact number dropped (and names it in the aggregate reason). The tool description lists the new refusals: `captain_partition_mismatch` (409 on a verb; `details.remedy` names the credential to retry with), `account_forbidden` (403 on read) and `captain_partition_unavailable` (503); `client.go`'s `GetCaptain` / `PostCaptainVerb` doc comments list them too. Pinned by `TestCaptainTool_ReadSurfacesPartitionStrays`, `TestCaptainTool_ReadWithoutPartitionFromOlderBackend`, `TestCaptainTool_FloorKeepsPartitionStrays`, `TestCaptainTool_FloorWithinStrayCapNamesNoStrayElision`, `TestCaptainTool_PartitionPassesSDKOutputSchemaValidation` (a real MCP session, so the SDK's output-schema validation sees the nullable fields), `TestCaptainTool_ReadRefusalPassthrough` and the `captain_partition_mismatch` / `captain_partition_unavailable` rows of `TestCaptainTool_RefusalPassthrough`. The Web UI mirror is `frontend/src/api/captain.ts` (`CaptainPartition`, `CaptainPartitionStray`), type-only.
 
 ## Handover brief (`fishhawk_handover_brief`, [E76.4 / #3767](https://github.com/kuhlman-labs/fishhawk/issues/3767))
 
