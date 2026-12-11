@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -370,18 +371,20 @@ func TestWatchActNotice_ConcurrentSendersOneSend(t *testing.T) {
 	}
 }
 
-// B4 (C4): 4 failed attempts past their backoff; caller X pre-reads 4 claims
-// and is held by the hook while caller Y claims attempt 5, whose send fails
-// (no backoff after attempt 5, and Y's claim has an outcome, so neither lease
-// nor backoff refuses X). X's guard must refuse on the attempt count. Then
-// exactly 5 claims, and the next pass writes exactly one exhausted row.
-// Counterfactual: delete the claims >= holdNoticeMaxAttempts clause INSIDE the
-// guard (keep the pre-check) -> X claims a 6th attempt.
-func TestWatchActNotice_AttemptBoundUnderConcurrency(t *testing.T) {
+// (6) AttemptsMonotonicUnderInterleaving (D67 3), on the STAMPED path
+// (noticeStampAudit, approval condition C6): two failed attempts are seeded;
+// caller X pre-reads 2 claims and is held by the hook while caller Y claims
+// attempt 3 and fails, and the clock passes Y's retry_at; then X claims. The
+// attempt is derived from the LOCKED read, so the persisted attempts are 3
+// and 4, with retry_at = stamp + backoff(3) and then stamp' + backoff(4).
+// Counterfactual (CF10): the stamp uses the pre-read attempt -> attempt 3
+// persists twice and the second retry_at uses backoff(3).
+func TestWatchActNotice_AttemptsMonotonicUnderInterleaving(t *testing.T) {
 	w := newWatchActFixture(t)
+	stamped := useNoticeStampAudit(w.holdNoticeFixture)
 	p := uuid.New()
 	act := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", p, w.clock().Add(-time.Hour), "r", []uuid.UUID{p})
-	for i := 1; i <= 4; i++ {
+	for i := 1; i <= 2; i++ {
 		at := w.clock().Add(-time.Hour + time.Duration(i)*time.Minute)
 		c := w.seedNotice(t, p, at, watchActNoticePayload{Phase: holdNoticePhaseClaimed, ActSequence: act.Sequence, Attempt: i})
 		w.seedNotice(t, p, at, watchActNoticePayload{Phase: holdNoticePhaseFailed, ActSequence: act.Sequence, ClaimSequence: c.Sequence, ErrorClass: holdNoticeErrorClassSend})
@@ -390,21 +393,42 @@ func TestWatchActNotice_AttemptBoundUnderConcurrency(t *testing.T) {
 	var fired atomic.Bool
 	setWatchActHook(t, func(context.Context, uuid.UUID, int64) {
 		if fired.CompareAndSwap(false, true) {
-			_, _ = w.s.deliverWatchActNotices(context.Background(), act, nil, nil) // caller Y
+			_, _ = w.s.deliverWatchActNotices(context.Background(), act, nil, nil) // caller Y: attempt 3
+			w.advance(noticeRetryBackoff(3) + time.Second)
 		}
 	})
 	if _, err := w.s.deliverWatchActNotices(context.Background(), act, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if ph := w.phases(p, act.Sequence); ph[holdNoticePhaseClaimed] != 5 || ph[holdNoticePhaseExhausted] != 0 {
-		t.Fatalf("phases = %v, want exactly 5 claims and no exhausted row yet", ph)
+	if stamped.stamped != 2 {
+		t.Fatalf("stamped appends = %d, want 2 (both claims on the stamped path)", stamped.stamped)
 	}
-	setWatchActHook(t, nil)
-	if _, err := w.s.deliverWatchActNotices(context.Background(), act, nil, nil); err != nil {
-		t.Fatal(err)
+	type row struct {
+		attempt int
+		at      time.Time
+		retry   time.Time
 	}
-	if ph := w.phases(p, act.Sequence); ph[holdNoticePhaseClaimed] != 5 || ph[holdNoticePhaseExhausted] != 1 {
-		t.Fatalf("phases = %v, want 5 claims and exactly one exhausted row", ph)
+	claims := map[int64]row{}
+	var got []row
+	for _, e := range w.aud.rows(p, CategoryWatchActNotice) {
+		var pl watchActNoticePayload
+		_ = json.Unmarshal(e.Payload, &pl)
+		switch {
+		case pl.Phase == holdNoticePhaseClaimed && pl.Attempt > 2:
+			claims[e.Sequence] = row{attempt: pl.Attempt, at: e.Timestamp}
+		case pl.Phase == holdNoticePhaseFailed && pl.RetryAt != nil:
+			c := claims[pl.ClaimSequence]
+			c.retry = *pl.RetryAt
+			got = append(got, c)
+		}
+	}
+	if len(got) != 2 || got[0].attempt != 3 || got[1].attempt != 4 {
+		t.Fatalf("persisted attempts = %+v, want 3 then 4", got)
+	}
+	for _, r := range got {
+		if want := r.at.Add(noticeRetryBackoff(r.attempt)); !r.retry.Equal(want) {
+			t.Fatalf("attempt %d retry_at = %v, want stamp + backoff(%d) = %v", r.attempt, r.retry, r.attempt, want)
+		}
 	}
 }
 
@@ -456,43 +480,61 @@ func TestWatchActNotice_SweepGraceDefers(t *testing.T) {
 	}
 }
 
-// B7: five failed attempts exhaust the obligation: the next pass writes
-// exactly one exhausted row and a WARN and sends nothing; a later pass writes
-// nothing. Counterfactual: delete the attempt bound (pre-check and guard) -> a
-// sixth send.
-func TestWatchActNotice_ExhaustedAfterFiveAttempts(t *testing.T) {
+// (1) RecoversAfterMaxAttempts: the send fails 7 times with the clock at
+// each retry_at, then heals. Every failed row is readable (attempt,
+// error_class, retry_at), no exhausted row is written, and attempt 8 sends
+// without a restart. Counterfactual (CF1): add `|| st.claims >=
+// holdNoticeMaxAttempts` to noticeClaimAdmits -> claim 6 is refused.
+func TestWatchActNotice_RecoversAfterMaxAttempts(t *testing.T) {
 	w := newWatchActFixture(t)
 	p := uuid.New()
 	act := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", p, w.clock(), "r", []uuid.UUID{p})
 	calls := 0
-	w.setSend(func(context.Context, crewmessage.SendParams) (int64, error) {
+	w.setSend(func(ctx context.Context, sp crewmessage.SendParams) (int64, error) {
 		calls++
-		return 0, errors.New("mailbox down")
+		if calls <= 7 {
+			return 0, errors.New("mailbox down")
+		}
+		return w.fakeSend(ctx, sp)
 	})
-	for i := 1; i <= holdNoticeMaxAttempts; i++ {
-		if _, err := w.s.deliverWatchActNotices(context.Background(), act, nil, nil); err != nil {
+	for i := 1; i <= 8; i++ {
+		rep, err := w.s.deliverWatchActNotices(context.Background(), act, nil, nil)
+		if err != nil {
 			t.Fatal(err)
 		}
-		w.advance(holdNoticeRetryBackoff(i) + time.Second)
+		if i < 8 {
+			d := rep.Deliveries[0]
+			if d.Phase != holdNoticePhaseFailed || d.Due.IsZero() {
+				t.Fatalf("attempt %d: delivery = %+v, want failed with a due", i, d)
+			}
+			w.mu.Lock()
+			w.now = d.Due
+			w.mu.Unlock()
+		}
 	}
-	if calls != holdNoticeMaxAttempts {
-		t.Fatalf("send calls = %d, want %d", calls, holdNoticeMaxAttempts)
+	if calls != 8 || len(w.sender.all()) != 1 {
+		t.Fatalf("send calls = %d sends = %d, want 8 and 1", calls, len(w.sender.all()))
 	}
-	if _, err := w.s.deliverWatchActNotices(context.Background(), act, nil, nil); err != nil {
-		t.Fatal(err)
+	failed := 0
+	for _, e := range w.aud.rows(p, CategoryWatchActNotice) {
+		var pl watchActNoticePayload
+		_ = json.Unmarshal(e.Payload, &pl)
+		switch pl.Phase {
+		case holdNoticePhaseExhausted:
+			t.Fatalf("an exhausted row was written: %s", e.Payload)
+		case holdNoticePhaseFailed:
+			failed++
+			if pl.Attempt != failed || pl.ErrorClass != holdNoticeErrorClassSend || pl.RetryAt == nil {
+				t.Fatalf("failed row %d = %+v, want attempt %d, send_failed and a retry_at", failed, pl, failed)
+			}
+		case holdNoticePhaseSent:
+			if pl.Attempt != 8 {
+				t.Fatalf("sent on attempt %d, want 8", pl.Attempt)
+			}
+		}
 	}
-	if ph := w.phases(p, act.Sequence); calls != holdNoticeMaxAttempts || ph[holdNoticePhaseExhausted] != 1 || ph[holdNoticePhaseClaimed] != holdNoticeMaxAttempts {
-		t.Fatalf("after the cap: calls = %d phases = %v; want no sixth send and one exhausted row", calls, ph)
-	}
-	if !strings.Contains(w.log.String(), "delivery attempts exhausted") {
-		t.Fatalf("no exhausted WARN logged: %s", w.log.String())
-	}
-	w.advance(time.Hour)
-	if _, err := w.s.deliverWatchActNotices(context.Background(), act, nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	if ph := w.phases(p, act.Sequence); calls != holdNoticeMaxAttempts || ph[holdNoticePhaseExhausted] != 1 {
-		t.Fatalf("a later pass wrote or sent: calls = %d phases = %v", calls, ph)
+	if failed != 7 {
+		t.Fatalf("failed rows = %d, want 7", failed)
 	}
 }
 
@@ -519,7 +561,7 @@ func TestWatchActNotice_IgnoresNonWatchActs(t *testing.T) {
 	}
 }
 
-// B9: at most watchActNoticeTickBudget claims per tick; the remainder stays
+// B9: at most noticeTickBudget claims per tick; the remainder stays
 // owed and the next tick sends it. Counterfactual: delete the budget -> tick
 // 1 sends 250.
 func TestWatchActNotice_TickBudgetCarriesRemainder(t *testing.T) {
@@ -529,8 +571,8 @@ func TestWatchActNotice_TickBudgetCarriesRemainder(t *testing.T) {
 	w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", promoted, w.clock().Add(-time.Hour), "r", all)
 	st := newWatchActSweepState()
 	tick := w.sweepOnce(st)
-	if n := len(w.sender.all()); n != watchActNoticeTickBudget || tick.Deferred != 50 {
-		t.Fatalf("tick 1 sends = %d deferred = %d, want %d and 50", n, tick.Deferred, watchActNoticeTickBudget)
+	if n := len(w.sender.all()); n != noticeTickBudget || tick.Deferred != 50 {
+		t.Fatalf("tick 1 sends = %d deferred = %d, want %d and 50", n, tick.Deferred, noticeTickBudget)
 	}
 	w.sweepOnce(st)
 	if got := w.sentTo(); len(got) != 250 || len(w.sender.all()) != 250 {
@@ -702,8 +744,12 @@ func TestWatchCrewSend_NilMailbox(t *testing.T) {
 	}
 }
 
-// A committed send whose projection failed counts as sent; a schema-invalid
-// document is classified message_invalid; a read failure claims nothing.
+// A committed send whose projection failed counts as sent; a read failure
+// claims nothing. (2) InvalidRefusedTerminal: a schema-invalid document writes
+// one refused message_invalid row and one ERROR naming the run, the act and
+// the key, then nothing: a later pass neither claims nor sends, and the sweep
+// settles the act. Counterfactual (CF6): noticeErrorTerminal returns false ->
+// no refused row.
 func TestWatchActNotice_SendOutcomeClasses(t *testing.T) {
 	w := newWatchActFixture(t)
 	p := uuid.New()
@@ -727,12 +773,29 @@ func TestWatchActNotice_SendOutcomeClasses(t *testing.T) {
 	for _, e := range w.aud.rows(q, CategoryWatchActNotice) {
 		var pl watchActNoticePayload
 		_ = json.Unmarshal(e.Payload, &pl)
-		if pl.Phase == holdNoticePhaseFailed {
+		if pl.Phase == noticePhaseRefused {
 			classes = append(classes, pl.ErrorClass)
 		}
 	}
 	if len(classes) != 1 || classes[0] != holdNoticeErrorClassInvalid {
-		t.Fatalf("schema error classes = %v, want [%s]", classes, holdNoticeErrorClassInvalid)
+		t.Fatalf("schema error refused classes = %v, want [%s]", classes, holdNoticeErrorClassInvalid)
+	}
+	key := watchActNoticeKey(act2.Sequence, q)
+	if logs := w.log.String(); strings.Count(logs, "level=ERROR") != 1 || !strings.Contains(logs, "dedupe_key="+key) || !strings.Contains(logs, "act_sequence=") {
+		t.Fatalf("want exactly one ERROR naming the key %s:\n%s", key, logs)
+	}
+	w.advance(24 * time.Hour)
+	before := len(w.aud.rows(q, CategoryWatchActNotice))
+	if rep, err := w.s.deliverWatchActNotices(context.Background(), act2, nil, nil); err != nil || rep.Deliveries[0].Phase != noticePhaseRefused || rep.Claims != 0 {
+		t.Fatalf("a refused obligation: rep = %+v err = %v, want refused and no claim", rep, err)
+	}
+	if after := len(w.aud.rows(q, CategoryWatchActNotice)); after != before {
+		t.Fatalf("a refused obligation wrote %d more rows", after-before)
+	}
+	st := newWatchActSweepState()
+	w.sweepOnce(st)
+	if !st.settled[act2.Sequence] {
+		t.Fatalf("the refused act did not settle: %v", st.settled)
 	}
 	r := uuid.New()
 	act3 := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", r, w.clock(), "r", []uuid.UUID{r})
@@ -745,60 +808,121 @@ func TestWatchActNotice_SendOutcomeClasses(t *testing.T) {
 	}
 }
 
-// T5: every send runs under a deadline shorter than the claim lease minus the
-// stated margin, so a slow sender never outlives its claim. Sender 1 is slow
-// past its deadline; sender 2 claims after the lease; at most one send
-// completes. Counterfactual: drop the send deadline -> sender 1 completes too
-// (two sends).
-func TestWatchActNotice_SendDeadlineBeatsLease(t *testing.T) {
-	if watchActNoticeSendTimeout != holdNoticeClaimLease-watchActNoticeSendMargin || watchActNoticeSendMargin <= 0 {
-		t.Fatalf("send timeout %v is not the lease %v minus a positive margin %v", watchActNoticeSendTimeout, holdNoticeClaimLease, watchActNoticeSendMargin)
-	}
+// lockWaitFixture installs noticeClaimLockedHook to advance the fake clock
+// by wait inside the guard on the FIRST claim only.
+func lockWaitFixture(t *testing.T, w *watchActFixture, wait time.Duration) {
+	t.Helper()
+	var once sync.Once
+	setNoticeLockedHook(t, func(context.Context, string) { once.Do(func() { w.advance(wait) }) })
+}
+
+// (3) LeaseCoversSendAfterLockWait (D67 5): caller A waits 100 s for the lock
+// inside the guard, so its claim's send window (stamp + lease - margin - now)
+// is below noticeMinSendWindow. Caller B runs at stamp + lease + 1 s. Every
+// send blocks on a barrier, so a sender that starts stays in flight: max
+// in-flight senders = 1, and A wrote lease_short and sent nothing.
+// Counterfactual (CF3): take the send budget from s.nowFunc() at commit ->
+// A gets 90 s, is in flight when B claims, and 2 are in flight.
+func TestWatchActNotice_LeaseCoversSendAfterLockWait(t *testing.T) {
 	w := newWatchActFixture(t)
-	prev := watchActNoticeSendTimeout
-	watchActNoticeSendTimeout = 100 * time.Millisecond
-	t.Cleanup(func() { watchActNoticeSendTimeout = prev })
 	p := uuid.New()
 	act := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", p, w.clock(), "r", []uuid.UUID{p})
+	stamp := w.clock()
+	lockWaitFixture(t, w, 100*time.Second)
 	var mu sync.Mutex
-	calls, completed := 0, 0
-	release := make(chan struct{})
+	inFlight, maxInFlight := 0, 0
+	entered, release := make(chan struct{}, 2), make(chan struct{})
 	w.setSend(func(ctx context.Context, sp crewmessage.SendParams) (int64, error) {
 		mu.Lock()
-		calls++
-		first := calls == 1
+		inFlight++
+		maxInFlight = max(maxInFlight, inFlight)
 		mu.Unlock()
-		if first {
-			select {
-			case <-ctx.Done():
-				return 0, ctx.Err()
-			case <-release:
-			}
+		entered <- struct{}{}
+		select {
+		case <-release:
+		case <-ctx.Done():
 		}
 		mu.Lock()
-		completed++
+		inFlight--
 		mu.Unlock()
 		return w.fakeSend(ctx, sp)
 	})
-	done1 := make(chan struct{})
+	doneA := make(chan struct{})
 	go func() {
-		defer close(done1)
+		defer close(doneA)
+		_, _ = w.s.deliverWatchActNotices(context.Background(), act, nil, nil)
+	}()
+	select { // A either finished (lease_short) or is in flight
+	case <-doneA:
+	case <-entered:
+	}
+	w.mu.Lock()
+	w.now = stamp.Add(holdNoticeClaimLease + time.Second)
+	w.mu.Unlock()
+	doneB := make(chan struct{})
+	go func() {
+		defer close(doneB)
 		_, _ = w.s.deliverWatchActNotices(context.Background(), act, nil, nil)
 	}()
 	select {
-	case <-done1:
-	case <-time.After(2 * time.Second):
-	}
-	w.advance(holdNoticeClaimLease + time.Second)
-	if _, err := w.s.deliverWatchActNotices(context.Background(), act, nil, nil); err != nil {
-		t.Fatal(err)
+	case <-doneB:
+	case <-entered:
 	}
 	close(release)
-	<-done1
-	mu.Lock()
-	defer mu.Unlock()
-	if completed != 1 {
-		t.Fatalf("completed sends = %d, want at most one for the attempt", completed)
+	<-doneA
+	<-doneB
+	if maxInFlight != 1 {
+		t.Fatalf("max in-flight senders = %d, want 1", maxInFlight)
+	}
+	var leaseShort int
+	for _, e := range w.aud.rows(p, CategoryWatchActNotice) {
+		var pl watchActNoticePayload
+		_ = json.Unmarshal(e.Payload, &pl)
+		if pl.Phase == holdNoticePhaseFailed && pl.ErrorClass == noticeErrorClassLeaseShort && pl.Attempt == 1 && pl.RetryAt != nil {
+			leaseShort++
+		}
+	}
+	if leaseShort != 1 || len(w.sender.all()) != 1 {
+		t.Fatalf("lease_short rows = %d sends = %d, want A's lease_short and B's one send", leaseShort, len(w.sender.all()))
+	}
+}
+
+// (5) LeaseDeadlineEvidence (D67 5): the lock wait is 70 s, so the send's
+// deadline is real now + (stamp + lease - margin - fake now) = 20 s (+-1 s).
+// The sender records ctx.Deadline(), signals, and blocks on ctx.Done(); the
+// test then cancels the parent. Counterfactual (CF3): a budget from commit
+// time -> a 90 s deadline; no deadline at all -> ok = false.
+func TestWatchActNotice_LeaseDeadlineEvidence(t *testing.T) {
+	w := newWatchActFixture(t)
+	p := uuid.New()
+	act := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", p, w.clock(), "r", []uuid.UUID{p})
+	lockWaitFixture(t, w, 70*time.Second)
+	type evidence struct {
+		deadline time.Time
+		ok       bool
+		at       time.Time
+	}
+	got := make(chan evidence, 1)
+	w.setSend(func(ctx context.Context, _ crewmessage.SendParams) (int64, error) {
+		dl, ok := ctx.Deadline()
+		got <- evidence{deadline: dl, ok: ok, at: time.Now()}
+		<-ctx.Done()
+		return 0, ctx.Err()
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = w.s.deliverWatchActNotices(ctx, act, nil, nil)
+	}()
+	ev := <-got
+	cancel()
+	<-done
+	if !ev.ok {
+		t.Fatal("the send carries no deadline")
+	}
+	if d := ev.deadline.Sub(ev.at); d < 19*time.Second || d > 21*time.Second {
+		t.Fatalf("send deadline = now + %v, want 20 s (+-1 s): stamp + lease - margin - now", d)
 	}
 }
 
@@ -1034,16 +1158,16 @@ func TestWatchActNotice_DecodeAndFoldEdges(t *testing.T) {
 		{Sequence: 5, Timestamp: ts, Category: CategoryWatchActNotice, Payload: raw(watchActNoticePayload{Phase: holdNoticePhaseFailed, ActSequence: seq, ClaimSequence: 4})},
 	}
 	st := watchActNoticeStateOf(rows, seq)
-	if st.claims != 1 || st.sent || st.exhausted || !st.failed || !st.pendingClaimAt.IsZero() {
+	if st.claims != 1 || st.sent || st.refused || st.legacy || !st.failed || !st.pendingClaimAt.IsZero() {
 		t.Fatalf("state = %+v, want one failed claim and nothing else", st)
 	}
-	if want := holdNoticeRetryDue(ts, 1); !st.retryAt.Equal(want) {
+	if want := ts.Add(noticeRetryBackoff(1)); !st.retryAt.Equal(want) {
 		t.Fatalf("retryAt = %v, want attempt 1's %v", st.retryAt, want)
 	}
-	if err := watchActNoticeClaimAdmits(st, st.retryAt.Add(-time.Second)); !errors.Is(err, errWatchActNoticeClaimLost) {
-		t.Fatalf("inside the backoff: err = %v, want errWatchActNoticeClaimLost", err)
+	if err := noticeClaimAdmits(st, st.retryAt.Add(-time.Second)); !errors.Is(err, errNoticeClaimLost) {
+		t.Fatalf("inside the backoff: err = %v, want errNoticeClaimLost", err)
 	}
-	if err := watchActNoticeClaimAdmits(st, st.retryAt); err != nil {
+	if err := noticeClaimAdmits(st, st.retryAt); err != nil {
 		t.Fatalf("at the backoff's end: err = %v, want admitted", err)
 	}
 }
@@ -1103,8 +1227,8 @@ func (watchActGuardReadFail) AppendChainedGuarded(ctx context.Context, _ audit.C
 }
 
 // A failed append leaves the obligation owed and logs a WARN: the claim
-// (by the append or by its guard's read), the outcome (the claim's lease then
-// decides a retry, so the pass reports claimed) and the exhausted marker.
+// (by the append or by its guard's read) and the outcome (the claim's lease
+// and backoff then decide a retry, so the pass reports claimed).
 // Counterfactual: treat a failed claim append as a won claim -> a send.
 func TestWatchActNotice_AppendFailuresStayOwed(t *testing.T) {
 	t.Run("claim append", func(t *testing.T) {
@@ -1152,33 +1276,6 @@ func TestWatchActNotice_AppendFailuresStayOwed(t *testing.T) {
 			t.Fatalf("no outcome WARN: %s", w.log.String())
 		}
 	})
-	for name, install := range map[string]func(w *watchActFixture){
-		"exhausted append":     func(w *watchActFixture) { w.fault(nil, func(int) bool { return true }) },
-		"exhausted guard read": func(w *watchActFixture) { w.s.cfg.AuditRepo = watchActGuardReadFail{w.aud} },
-	} {
-		t.Run(name, func(t *testing.T) {
-			w := newWatchActFixture(t)
-			p := uuid.New()
-			old := w.clock().Add(-time.Hour)
-			act := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", p, old, "r", []uuid.UUID{p})
-			for i := 1; i <= holdNoticeMaxAttempts; i++ {
-				c := w.seedNotice(t, p, old, watchActNoticePayload{Phase: holdNoticePhaseClaimed, ActSequence: act.Sequence, Attempt: i})
-				w.seedNotice(t, p, old, watchActNoticePayload{Phase: holdNoticePhaseFailed, ActSequence: act.Sequence, Attempt: i,
-					ClaimSequence: c.Sequence, ErrorClass: holdNoticeErrorClassSend})
-			}
-			install(w)
-			rep, err := w.s.deliverWatchActNotices(context.Background(), act, nil, nil)
-			if err != nil || rep.Deliveries[0].Phase != "" || len(w.sender.all()) != 0 {
-				t.Fatalf("rep = %+v err = %v, want an unrecorded exhaustion and no send", rep, err)
-			}
-			if ph := w.phases(p, act.Sequence); ph[holdNoticePhaseExhausted] != 0 {
-				t.Fatalf("phases = %v, want no exhausted row", ph)
-			}
-			if !strings.Contains(w.log.String(), "exhausted append failed") {
-				t.Fatalf("no exhausted-append WARN: %s", w.log.String())
-			}
-		})
-	}
 }
 
 // A detached delivery that cannot run logs a WARN and leaves the act for the
@@ -1269,28 +1366,28 @@ func TestWatchActNoticeSweep_SkipsMalformedRows(t *testing.T) {
 	}}
 	st := newWatchActSweepState()
 	tick := w.sweepOnce(st)
-	if tick.ReadError || tick.Claims != 1 || !st.settled[runless] || st.settled[act.Sequence] {
-		t.Fatalf("tick = %+v settled = %v, want one claim and only the run-less row settled", tick, st.settled)
+	if tick.ReadError || tick.Claims != 1 || !st.settled[runless] || !st.settled[act.Sequence] {
+		t.Fatalf("tick = %+v settled = %v, want one claim, the run-less row settled and the sent act settled", tick, st.settled)
 	}
 	if ph := w.phases(p, act.Sequence); ph[holdNoticePhaseSent] != 1 {
 		t.Fatalf("phases = %v, want sent", ph)
 	}
 }
 
-// When one act spends the whole tick budget, a later act is deferred whole to
-// the next tick. Counterfactual: drop the per-act budget check -> act 2 is
-// delivered past the budget.
+// When one act's fresh pairs fill the tick budget, a later act is deferred to
+// the next tick. Counterfactual: drop the budget cap in scheduleNotices ->
+// act 2 is delivered past the budget.
 func TestWatchActNoticeSweep_BudgetDefersLaterActs(t *testing.T) {
 	w := newWatchActFixture(t)
 	old := w.clock().Add(-time.Hour)
 	first := uuid.New()
-	w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", first, old, "r", append([]uuid.UUID{first}, newRunIDs(watchActNoticeTickBudget-1)...))
+	w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", first, old, "r", append([]uuid.UUID{first}, newRunIDs(noticeTickBudget-1)...))
 	second := uuid.New()
 	act2 := w.seedAct(t, CategoryStageConcurrencyPromoted, "watch/o/r", second, old, "r", []uuid.UUID{second})
 	st := newWatchActSweepState()
 	tick := w.sweepOnce(st)
-	if tick.Claims != watchActNoticeTickBudget || tick.Deferred != 1 || len(w.aud.rows(second, CategoryWatchActNotice)) != 0 {
-		t.Fatalf("tick 1 = %+v, want %d claims and the second act deferred", tick, watchActNoticeTickBudget)
+	if tick.Claims != noticeTickBudget || tick.Deferred != 1 || len(w.aud.rows(second, CategoryWatchActNotice)) != 0 {
+		t.Fatalf("tick 1 = %+v, want %d claims and the second act deferred", tick, noticeTickBudget)
 	}
 	w.sweepOnce(st)
 	if ph := w.phases(second, act2.Sequence); ph[holdNoticePhaseSent] != 1 {
@@ -1315,31 +1412,42 @@ func (a watchActAppendRefusedFor) AppendChainedGuarded(ctx context.Context, p au
 	return a.holdNoticeAudit.AppendChainedGuarded(ctx, p, guard)
 }
 
-// #6019 review 792e7751: a recipient whose run does not exist (its claim
-// append fails and the run store answers run.ErrNotFound; a failed claim
-// append spends no attempt) is set aside after holdNoticeMaxAttempts
-// consecutive sweep passes with one ERROR, so its act settles and later ticks
-// neither retry it nor re-read its notices. The other recipient is sent once.
-// Counterfactual: drop the set-aside check from the owed set -> the pair is
-// retried on every tick and the act never settles: RED.
-func TestWatchActNoticeSweep_UnappendableClaimSetAside(t *testing.T) {
+// (12) ClaimAppendFailureParks (#6019 review 792e7751, reworked for #6184):
+// a recipient whose run does not exist (its claim append fails and the run
+// store answers run.ErrNotFound) is PARKED on the failure ladder: over 9
+// ticks a minute apart it is attempted only at ticks 1, 2, 3, 5 and 9 (30 s,
+// 1 m, 2 m, 4 m), each attempt counted in Attempts, each park logged once at
+// ERROR. The other recipient is sent once. Counterfactual (CF7): delete the
+// sweep's parkFailure call -> a claim attempt every tick: RED.
+func TestWatchActNoticeSweep_ClaimAppendFailureParks(t *testing.T) {
 	w := newWatchActFixture(t)
 	p, bad := uuid.New(), uuid.New()
 	act := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", p, w.clock().Add(-time.Hour), "r", []uuid.UUID{p, bad})
 	attempts := 0
 	w.s.cfg.AuditRepo = watchActAppendRefusedFor{holdNoticeAudit: w.aud, bad: bad, attempts: &attempts}
 	st := newWatchActSweepState()
-	for i := 0; i < holdNoticeMaxAttempts+3; i++ {
-		w.sweepOnce(st)
+	var attemptTicks []int
+	totalAttempts := 0
+	for i := 1; i <= 9; i++ {
+		before := attempts
+		tick := w.sweepOnce(st)
+		totalAttempts += tick.Attempts
+		if attempts > before {
+			attemptTicks = append(attemptTicks, i)
+		}
+		w.advance(time.Minute)
 	}
-	if attempts != holdNoticeMaxAttempts {
-		t.Errorf("claim appends on the unappendable chain = %d, want %d", attempts, holdNoticeMaxAttempts)
+	if want := []int{1, 2, 3, 5, 9}; fmt.Sprint(attemptTicks) != fmt.Sprint(want) {
+		t.Fatalf("claim appends on the unappendable chain at ticks %v, want %v (the park ladder)", attemptTicks, want)
 	}
-	if !st.settled[act.Sequence] {
-		t.Error("the act never settled: the unappendable pair keeps it open")
+	if totalAttempts != 5+1 {
+		t.Errorf("tick Attempts total = %d, want 6 (5 parked-pair attempts + 1 send)", totalAttempts)
 	}
-	if n := strings.Count(w.log.String(), "set aside until restart"); n != 1 {
-		t.Errorf("set-aside ERROR logged %d times, want 1:\n%s", n, w.log.String())
+	if n := strings.Count(w.log.String(), "notice obligation parked"); n != 5 || strings.Count(w.log.String(), "level=ERROR") != 5 {
+		t.Errorf("park lines = %d (want 5, one per park, each at ERROR):\n%s", n, w.log.String())
+	}
+	if st.settled[act.Sequence] {
+		t.Error("an owed pair's act settled")
 	}
 	if ph := w.phases(p, act.Sequence); ph[holdNoticePhaseSent] != 1 || len(w.sender.all()) != 1 {
 		t.Errorf("deliverable recipient phases = %v sends = %d, want sent once", ph, len(w.sender.all()))
@@ -1387,27 +1495,12 @@ func (a watchActAppendFlaky) AppendChainedGuarded(ctx context.Context, p audit.C
 	return a.holdNoticeAudit.AppendChainedGuarded(ctx, p, guard)
 }
 
-// watchActRunProbe answers run.ErrNotFound for every run while *missing is
-// true, and otherwise defers to the fixture's run repository.
-type watchActRunProbe struct {
-	*orchestratorRepo
-	missing *bool
-}
-
-func (r watchActRunProbe) GetRun(ctx context.Context, id uuid.UUID) (*run.Run, error) {
-	if *r.missing {
-		return nil, run.ErrNotFound
-	}
-	return r.orchestratorRepo.GetRun(ctx, id)
-}
-
-// #6019 concerns f4e53080 / b60c33ce: a RECOVERABLE claim append failure (a
-// write outage while reads still work; the recipient's run exists) never sets
-// the pair aside. holdNoticeMaxAttempts+2 sweep passes fail the claim append,
-// the writes recover, and the same sweep goroutine (no restart) sends the
-// notice exactly once. Counterfactual: restore the any-error classification
-// (every non-lost append error counts toward the set-aside) -> the pair is
-// set aside at the fifth failure and never sent: RED.
+// #6019 concerns f4e53080 / b60c33ce, reworked for #6184: a RECOVERABLE
+// claim append failure (a write outage; the recipient's run exists) parks the
+// pair on the ladder at WARN (claim_append_failed, never ERROR) and never
+// settles it; once the writes recover, the same sweep goroutine (no restart)
+// sends the notice exactly once and the act settles. Counterfactual: treat a
+// failed claim append as terminal -> never sent: RED.
 func TestWatchActNoticeSweep_TransientClaimFailuresRecover(t *testing.T) {
 	w := newWatchActFixture(t)
 	p := w.newRun().ID
@@ -1415,63 +1508,419 @@ func TestWatchActNoticeSweep_TransientClaimFailuresRecover(t *testing.T) {
 	refusing, refused := true, 0
 	w.s.cfg.AuditRepo = watchActAppendFlaky{holdNoticeAudit: w.aud, rcpt: p, refusing: &refusing, refused: &refused}
 	st := newWatchActSweepState()
-	for i := 0; i < holdNoticeMaxAttempts+2; i++ {
+	for i := 0; i < 7; i++ {
 		w.sweepOnce(st)
+		w.advance(time.Minute)
 	}
-	if refused != holdNoticeMaxAttempts+2 || len(w.sender.all()) != 0 {
-		t.Fatalf("refused claim appends = %d, sends = %d; want %d refused and nothing sent during the outage",
-			refused, len(w.sender.all()), holdNoticeMaxAttempts+2)
+	if refused != 4 || len(w.sender.all()) != 0 || st.settled[act.Sequence] {
+		t.Fatalf("refused = %d sends = %d settled = %v; want 4 ladder attempts, nothing sent, the act open",
+			refused, len(w.sender.all()), st.settled[act.Sequence])
 	}
-	if st.setAside[watchActPairKey{act: act.Sequence, recipient: p}] || st.settled[act.Sequence] {
-		t.Fatal("a recoverable claim append failure set the pair aside or settled the act")
+	logs := w.log.String()
+	if strings.Contains(logs, "level=ERROR") || strings.Count(logs, "reason=claim_append_failed") != 4 {
+		t.Fatalf("want 4 WARN park lines and no ERROR:\n%s", logs)
 	}
 	refusing = false
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 5 && !st.settled[act.Sequence]; i++ {
+		w.advance(time.Minute)
 		w.sweepOnce(st)
 	}
 	if ph := w.phases(p, act.Sequence); ph[holdNoticePhaseClaimed] != 1 || ph[holdNoticePhaseSent] != 1 || len(w.sender.all()) != 1 {
 		t.Fatalf("after recovery phases = %v sends = %d, want exactly one claim and one send", ph, len(w.sender.all()))
 	}
-	if !st.settled[act.Sequence] {
-		t.Error("the act did not settle once its notice was sent")
-	}
-	if strings.Contains(w.log.String(), "set aside until restart") {
-		t.Errorf("a recoverable failure logged a set-aside:\n%s", w.log.String())
+	if !st.settled[act.Sequence] || st.park.size() != 0 {
+		t.Errorf("settled = %v park entries = %d, want settled and evicted", st.settled[act.Sequence], st.park.size())
 	}
 }
 
-// #6019 concerns f4e53080 / b60c33ce: only CONSECUTIVE missing-recipient
-// passes set a pair aside. Three cycles of holdNoticeMaxAttempts-1
-// missing-recipient failures, each broken by one retryable failure (the run
-// store finds the run), are 12 missing failures and never a set-aside; once
-// the writes recover the notice is sent exactly once. Counterfactual: drop
-// the count reset in noteDeliveries -> the fifth missing failure sets the
-// pair aside and the notice is never sent: RED.
-func TestWatchActNoticeSweep_NonConsecutiveFailuresNeverSetAside(t *testing.T) {
+// docKey returns the dedupe_key line of a sent document's detail.
+func docKey(t *testing.T, raw []byte) string {
+	t.Helper()
+	var m crewmessage.Message
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	i := strings.LastIndex(m.Payload.Detail, "\ndedupe_key: ")
+	if i < 0 {
+		t.Fatalf("no dedupe_key line in %q", m.Payload.Detail)
+	}
+	return m.Payload.Detail[i+len("\ndedupe_key: "):]
+}
+
+// (7) DedupeKeyEveryRow (D67 9): the claimed, failed, lease_short, sent and
+// refused rows of an obligation carry one key, equal to the document's key
+// line. Counterfactual (CF9): include the attempt in the key -> RED.
+func TestWatchActNotice_DedupeKeyEveryRow(t *testing.T) {
 	w := newWatchActFixture(t)
-	p := w.newRun().ID
-	act := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", p, w.clock().Add(-time.Hour), "r", []uuid.UUID{p})
-	refusing, refused, missing := true, 0, false
-	w.s.cfg.AuditRepo = watchActAppendFlaky{holdNoticeAudit: w.aud, rcpt: p, refusing: &refusing, refused: &refused}
-	w.s.cfg.RunRepo = watchActRunProbe{orchestratorRepo: w.rr, missing: &missing}
-	st := newWatchActSweepState()
-	for cycle := 0; cycle < 3; cycle++ {
-		missing = true
-		for i := 0; i < holdNoticeMaxAttempts-1; i++ {
-			w.sweepOnce(st)
+	p, q := uuid.New(), uuid.New()
+	act := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", p, w.clock(), "r", []uuid.UUID{p})
+	actQ := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", q, w.clock(), "r", []uuid.UUID{q})
+	var docs [][]byte
+	calls := 0
+	w.setSend(func(ctx context.Context, sp crewmessage.SendParams) (int64, error) {
+		calls++
+		docs = append(docs, sp.RawMessage)
+		switch {
+		case strings.Contains(string(sp.RawMessage), q.String()):
+			return 0, &crewmessage.SchemaError{}
+		case calls == 1:
+			return 0, errors.New("mailbox down")
 		}
-		missing = false
+		return w.fakeSend(ctx, sp)
+	})
+	claimsSeen := 0
+	setNoticeLockedHook(t, func(_ context.Context, key string) {
+		if key == watchActNoticeKey(act.Sequence, p) {
+			if claimsSeen++; claimsSeen == 2 {
+				w.advance(100 * time.Second) // the second claim is lease_short
+			}
+		}
+	})
+	for i := 0; i < 3; i++ {
+		rep, _ := w.s.deliverWatchActNotices(context.Background(), act, nil, nil)
+		if d := rep.Deliveries[0]; !d.Due.IsZero() {
+			w.mu.Lock()
+			w.now = d.Due
+			w.mu.Unlock()
+		}
+	}
+	_, _ = w.s.deliverWatchActNotices(context.Background(), actQ, nil, nil)
+	for rcpt, seq := range map[uuid.UUID]int64{p: act.Sequence, q: actQ.Sequence} {
+		want := watchActNoticeKey(seq, rcpt)
+		for _, e := range w.aud.rows(rcpt, CategoryWatchActNotice) {
+			var pl watchActNoticePayload
+			_ = json.Unmarshal(e.Payload, &pl)
+			if pl.DedupeKey != want {
+				t.Fatalf("%s row (attempt %d) dedupe_key = %q, want %q", pl.Phase, pl.Attempt, pl.DedupeKey, want)
+			}
+		}
+	}
+	if ph := w.phases(p, act.Sequence); ph[holdNoticePhaseClaimed] != 3 || ph[holdNoticePhaseFailed] != 2 || ph[holdNoticePhaseSent] != 1 {
+		t.Fatalf("p phases = %v, want 3 claims, 2 failed (send, lease_short), 1 sent", ph)
+	}
+	if ph := w.phases(q, actQ.Sequence); ph[noticePhaseRefused] != 1 {
+		t.Fatalf("q phases = %v, want refused", ph)
+	}
+	if len(docs) != 3 {
+		t.Fatalf("documents sent = %d, want 3 (failed, sent, refused)", len(docs))
+	}
+	for _, d := range docs {
+		k := docKey(t, d)
+		if k != watchActNoticeKey(act.Sequence, p) && k != watchActNoticeKey(actQ.Sequence, q) {
+			t.Fatalf("document key line %q matches no obligation", k)
+		}
+	}
+}
+
+// seedLegacy seeds a pre-#6184 exhausted obligation: 5 claims + 5 failed of
+// class, then the exhausted row, then later claim/failure pairs, all at old.
+func (w *watchActFixture) seedLegacy(t *testing.T, rcpt uuid.UUID, act int64, old time.Time, class string, later int) {
+	t.Helper()
+	pair := func(i int, class string) {
+		c := w.seedNotice(t, rcpt, old, watchActNoticePayload{Phase: holdNoticePhaseClaimed, ActSequence: act, Attempt: i})
+		w.seedNotice(t, rcpt, old, watchActNoticePayload{Phase: holdNoticePhaseFailed, ActSequence: act, Attempt: i, ClaimSequence: c.Sequence, ErrorClass: class})
+	}
+	for i := 1; i <= 5; i++ {
+		pair(i, class)
+	}
+	w.seedNotice(t, rcpt, old, watchActNoticePayload{Phase: holdNoticePhaseExhausted, ActSequence: act, Attempt: 5})
+	for i := 1; i <= later; i++ {
+		pair(5+i, holdNoticeErrorClassSend)
+	}
+}
+
+// (8) LegacyExhaustedReopens (D60 Q2, approval condition C2): a legacy
+// send_failed obligation is delivered once due; a legacy message_invalid one
+// is refused and nothing is sent; a TERMINAL recipient is delivered, both with
+// the exhausted row inside the read window and with 17 later claim/failure
+// pairs pushing it out of the 32-row window; a MISSING recipient claims
+// nothing, and the sweep parks it with one ERROR. Counterfactuals: restore
+// the terminal-recipient refusal (or refuse every legacy obligation, CF5) ->
+// the in-window terminal case is refused: RED.
+func TestWatchActNotice_LegacyExhaustedReopens(t *testing.T) {
+	cases := []struct {
+		name     string
+		class    string
+		terminal bool
+		later    int
+		want     string
+	}{
+		{"send_failed delivered", holdNoticeErrorClassSend, false, 0, holdNoticePhaseSent},
+		{"message_invalid refused", holdNoticeErrorClassInvalid, false, 0, noticePhaseRefused},
+		{"terminal recipient delivered", holdNoticeErrorClassSend, true, 0, holdNoticePhaseSent},
+		{"terminal recipient past the window delivered", holdNoticeErrorClassSend, true, 17, holdNoticePhaseSent},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWatchActFixture(t)
+			r := w.newRun()
+			if tc.terminal {
+				w.rr.mu.Lock()
+				r.State = run.StateSucceeded
+				w.rr.mu.Unlock()
+			}
+			old := w.clock().Add(-3 * time.Hour)
+			act := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", r.ID, old, "r", []uuid.UUID{r.ID})
+			w.seedLegacy(t, r.ID, act.Sequence, old, tc.class, tc.later)
+			rep, err := w.s.deliverWatchActNotices(context.Background(), act, nil, nil)
+			if err != nil || rep.Deliveries[0].Phase != tc.want {
+				t.Fatalf("rep = %+v err = %v, want %s", rep, err, tc.want)
+			}
+			wantSends := 0
+			if tc.want == holdNoticePhaseSent {
+				wantSends = 1
+			}
+			if n := len(w.sender.all()); n != wantSends {
+				t.Fatalf("sends = %d, want %d", n, wantSends)
+			}
+		})
+	}
+	t.Run("missing recipient parked", func(t *testing.T) {
+		w := newWatchActFixture(t)
+		gone := uuid.New()
+		old := w.clock().Add(-3 * time.Hour)
+		act := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", gone, old, "r", []uuid.UUID{gone})
+		w.seedLegacy(t, gone, act.Sequence, old, holdNoticeErrorClassSend, 0)
+		before := w.phases(gone, act.Sequence)[holdNoticePhaseClaimed]
+		st := newWatchActSweepState()
+		tick := w.sweepOnce(st)
+		if tick.Parked != 1 || w.phases(gone, act.Sequence)[holdNoticePhaseClaimed] != before || len(w.sender.all()) != 0 {
+			t.Fatalf("tick = %+v, want parked with no claim and no send", tick)
+		}
+		if logs := w.log.String(); strings.Count(logs, "level=ERROR") != 1 || !strings.Contains(logs, "reason=recipient_missing") {
+			t.Fatalf("want one ERROR park line:\n%s", logs)
+		}
+	})
+}
+
+// (9) FreshNotStarved (watch): 250 older pairs whose sends fail and are due,
+// plus one fresh healthy pair past its 60 s grace: the fresh pair is sent on
+// that tick. Counterfactual (CF2a): merge the classes by Order only -> the
+// 250 lower-order retries fill all 200 slots: RED.
+func TestWatchActNoticeSweep_FreshNotStarved(t *testing.T) {
+	w := newWatchActFixture(t)
+	old := w.clock().Add(-time.Hour)
+	failing := newRunIDs(250)
+	a1 := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", failing[0], old, "r", failing)
+	for _, rcpt := range failing {
+		c := w.seedNotice(t, rcpt, old, watchActNoticePayload{Phase: holdNoticePhaseClaimed, ActSequence: a1.Sequence, Attempt: 1})
+		w.seedNotice(t, rcpt, old, watchActNoticePayload{Phase: holdNoticePhaseFailed, ActSequence: a1.Sequence, Attempt: 1, ClaimSequence: c.Sequence, ErrorClass: holdNoticeErrorClassSend})
+	}
+	fresh := uuid.New()
+	a2 := w.seedAct(t, CategoryStageConcurrencyPromoted, "watch/o/r", fresh, w.clock().Add(-61*time.Second), "r", []uuid.UUID{fresh})
+	w.setSend(func(ctx context.Context, sp crewmessage.SendParams) (int64, error) {
+		if !strings.Contains(string(sp.RawMessage), fresh.String()) {
+			return 0, errors.New("mailbox down")
+		}
+		return w.fakeSend(ctx, sp)
+	})
+	tick := w.sweepOnce(newWatchActSweepState())
+	if ph := w.phases(fresh, a2.Sequence); ph[holdNoticePhaseSent] != 1 || tick.Attempts != noticeTickBudget {
+		t.Fatalf("tick = %+v fresh phases = %v, want the fresh pair sent within %d attempts", tick, ph, noticeTickBudget)
+	}
+}
+
+// (10) RetriesNotStarvedByFresh: 250 new fresh obligations before every tick,
+// plus one owed retry due with a healed mailbox: the retry is sent within 2
+// ticks. Counterfactual (CF2b): noticeTickRetryShare = 0 -> no spill, the
+// retry gets 0 slots: RED.
+func TestWatchActNoticeSweep_RetriesNotStarvedByFresh(t *testing.T) {
+	w := newWatchActFixture(t)
+	old := w.clock().Add(-time.Hour)
+	r := uuid.New()
+	ra := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", r, old, "r", []uuid.UUID{r})
+	c := w.seedNotice(t, r, old, watchActNoticePayload{Phase: holdNoticePhaseClaimed, ActSequence: ra.Sequence, Attempt: 1})
+	w.seedNotice(t, r, old, watchActNoticePayload{Phase: holdNoticePhaseFailed, ActSequence: ra.Sequence, Attempt: 1, ClaimSequence: c.Sequence, ErrorClass: holdNoticeErrorClassSend})
+	st := newWatchActSweepState()
+	for i := 0; i < 2 && w.phases(r, ra.Sequence)[holdNoticePhaseSent] == 0; i++ {
+		runs := newRunIDs(250)
+		w.seedAct(t, CategoryStageConcurrencyPromoted, "watch/o/r", runs[0], w.clock().Add(-2*time.Minute), "r", runs)
+		w.sweepOnce(st)
+		w.advance(time.Minute)
+	}
+	if ph := w.phases(r, ra.Sequence); ph[holdNoticePhaseSent] != 1 {
+		t.Fatalf("retry phases = %v, want sent within 2 ticks", ph)
+	}
+}
+
+// (11) WallBudget: a 100 s discovery (the sequence reads) still leaves full
+// shares, because the tick starts at EXECUTE; a 46 s first attempt leaves
+// exactly one fresh and one retry attempt (each class's first is
+// unconditional). Counterfactuals: CF14 (start the tick at discovery) and
+// CF13 (no unconditional first attempt) -> RED.
+func TestWatchActNoticeSweep_WallBudget(t *testing.T) {
+	setup := func(t *testing.T) *watchActFixture {
+		w := newWatchActFixture(t)
+		old := w.clock().Add(-time.Hour)
+		fresh, retry := newRunIDs(3), newRunIDs(3)
+		w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", fresh[0], old, "r", fresh)
+		ra := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", retry[0], old, "r", retry)
+		for _, rc := range retry {
+			c := w.seedNotice(t, rc, old, watchActNoticePayload{Phase: holdNoticePhaseClaimed, ActSequence: ra.Sequence, Attempt: 1})
+			w.seedNotice(t, rc, old, watchActNoticePayload{Phase: holdNoticePhaseFailed, ActSequence: ra.Sequence, Attempt: 1, ClaimSequence: c.Sequence, ErrorClass: holdNoticeErrorClassSend})
+		}
+		return w
+	}
+	t.Run("slow discovery keeps full shares", func(t *testing.T) {
+		w := setup(t)
+		w.seq.fail = func(int, audit.SequenceReadParams) error { w.advance(100 * time.Second); return nil }
+		if tick := w.sweepOnce(newWatchActSweepState()); tick.Attempts != 6 {
+			t.Fatalf("attempts = %d, want 6", tick.Attempts)
+		}
+	})
+	t.Run("46 s at execute start", func(t *testing.T) {
+		w := setup(t)
+		lockWaitFixture(t, w, 46*time.Second)
+		if tick := w.sweepOnce(newWatchActSweepState()); tick.Attempts != 2 || tick.Deferred != 4 {
+			t.Fatalf("tick = %+v, want 2 attempts (one per class) and 4 deferred", tick)
+		}
+	})
+}
+
+// watchActOutcomeFail fails every guarded append that is not a claim.
+type watchActOutcomeFail struct{ *holdNoticeAudit }
+
+func (a watchActOutcomeFail) AppendChainedGuarded(ctx context.Context, p audit.ChainAppendParams, guard audit.AppendGuard) (*audit.Entry, error) {
+	var pl watchActNoticePayload
+	if json.Unmarshal(p.Payload, &pl) == nil && pl.Phase != holdNoticePhaseClaimed {
+		return nil, errHoldFault
+	}
+	return a.holdNoticeAudit.AppendChainedGuarded(ctx, p, guard)
+}
+
+// (4) StuckOutcomeAppendCapped: the outcome append always fails; a pass runs
+// every fake minute for 180 minutes. Claims land at minutes 0, 2, 4, 6, 10,
+// 18, 34, 64, 94, 124 and 154 (gaps max(lease, backoff(n)), capped at 30 m
+// from attempt 7), and sends never exceed claims. Counterfactual (CF4): an
+// outcome-less retryAt of At + lease -> the gaps stay 2 m: RED.
+func TestWatchActNotice_StuckOutcomeAppendCapped(t *testing.T) {
+	w := newWatchActFixture(t)
+	p := uuid.New()
+	act := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", p, w.clock(), "r", []uuid.UUID{p})
+	w.s.cfg.AuditRepo = watchActOutcomeFail{w.aud}
+	var at []int
+	for m := 0; m <= 180; m++ {
+		rep, _ := w.s.deliverWatchActNotices(context.Background(), act, nil, nil)
+		if rep.Claims > 0 {
+			at = append(at, m)
+		}
+		w.advance(time.Minute)
+	}
+	if want := []int{0, 2, 4, 6, 10, 18, 34, 64, 94, 124, 154}; fmt.Sprint(at) != fmt.Sprint(want) {
+		t.Fatalf("claims at minutes %v, want %v", at, want)
+	}
+	if n := len(w.sender.all()); n > len(at) {
+		t.Fatalf("sends = %d > claims = %d", n, len(at))
+	}
+}
+
+// (12) LeaseShortParks: a sweep claim whose lock wait leaves less than
+// noticeMinSendWindow writes lease_short, sends nothing and parks the pair
+// until its retry_at with one WARN; once due, the next tick sends it.
+func TestWatchActNoticeSweep_LeaseShortParks(t *testing.T) {
+	w := newWatchActFixture(t)
+	p := uuid.New()
+	act := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", p, w.clock().Add(-time.Hour), "r", []uuid.UUID{p})
+	lockWaitFixture(t, w, 100*time.Second)
+	st := newWatchActSweepState()
+	if tick := w.sweepOnce(st); tick.Parked != 1 || len(w.sender.all()) != 0 {
+		t.Fatalf("tick = %+v sends = %d, want parked and nothing sent", tick, len(w.sender.all()))
+	}
+	if logs := w.log.String(); strings.Count(logs, "reason=lease_short") != 1 || !strings.Contains(logs, "level=WARN") {
+		t.Fatalf("want one WARN lease_short park line:\n%s", logs)
+	}
+	w.advance(time.Minute)
+	w.sweepOnce(st)
+	if ph := w.phases(p, act.Sequence); ph[holdNoticePhaseSent] != 1 {
+		t.Fatalf("phases = %v, want sent once due", ph)
+	}
+}
+
+// bulkAfters records the After of every bulk notice read.
+func (w *watchActFixture) bulkAfters() *[]int64 {
+	var afters []int64
+	w.seq.fail = func(_ int, p audit.SequenceReadParams) error {
+		if p.Categories[0] == CategoryWatchActNotice {
+			afters = append(afters, p.After)
+		}
+		return nil
+	}
+	return &afters
+}
+
+// (12) ParkedActDoesNotPinRead and AllParkedSkipsBulkRead: a parked pair
+// (its recipient is missing) of an older act A1 never pins the bulk read's
+// floor: with a newer unparked act A2 the recorded After is A2-1 >= A1, and
+// with A1 alone no bulk notice read runs. Counterfactual (CF12): the floor
+// becomes the lowest open act, ignoring parking -> After = A1-1: RED.
+func TestWatchActNoticeSweep_ParkedActDoesNotPinRead(t *testing.T) {
+	w := newWatchActFixture(t)
+	bad := uuid.New()
+	attempts := 0
+	w.s.cfg.AuditRepo = watchActAppendRefusedFor{holdNoticeAudit: w.aud, bad: bad, attempts: &attempts}
+	a1 := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", bad, w.clock().Add(-time.Hour), "r", []uuid.UUID{bad})
+	st := newWatchActSweepState()
+	if tick := w.sweepOnce(st); tick.Parked != 1 {
+		t.Fatalf("tick 1 = %+v, want A1's pair parked", tick)
+	}
+	afters := w.bulkAfters()
+	if tick := w.sweepOnce(st); !tick.BulkReadSkipped || len(*afters) != 0 {
+		t.Fatalf("AllParkedSkipsBulkRead: tick = %+v bulk reads = %v, want skipped", tick, *afters)
+	}
+	p := uuid.New()
+	a2 := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", p, w.clock(), "r", []uuid.UUID{p})
+	w.sweepOnce(st)
+	if len(*afters) != 1 || (*afters)[0] != a2.Sequence-1 || (*afters)[0] < a1.Sequence {
+		t.Fatalf("bulk read Afters = %v, want [%d] (not A1-1 = %d)", *afters, a2.Sequence-1, a1.Sequence-1)
+	}
+}
+
+// (12) DurableBackoffDoesNotPinFloor (approval condition C1): an act whose
+// only owed pair has failed sends and is inside its durable backoff does not
+// pin the floor while newer notice traffic grows: after the tick that folds
+// it, the floor is above it (the newer act inside its grace pins instead). Once due it is read per obligation (limit
+// 32) and sent. Counterfactual: drop the sweep's deferUntil -> After = A1-1:
+// RED.
+func TestWatchActNoticeSweep_DurableBackoffDoesNotPinFloor(t *testing.T) {
+	w := newWatchActFixture(t)
+	stamped := useNoticeStampAudit(w.holdNoticeFixture)
+	old := w.clock().Add(-time.Hour)
+	p := uuid.New()
+	a1 := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", p, old, "r", []uuid.UUID{p})
+	for i := 1; i <= 3; i++ {
+		at := w.clock().Add(-time.Duration(4-i) * time.Second)
+		c := w.seedNotice(t, p, at, watchActNoticePayload{Phase: holdNoticePhaseClaimed, ActSequence: a1.Sequence, Attempt: i})
+		w.seedNotice(t, p, at, watchActNoticePayload{Phase: holdNoticePhaseFailed, ActSequence: a1.Sequence, Attempt: i, ClaimSequence: c.Sequence, ErrorClass: holdNoticeErrorClassSend})
+	}
+	st := newWatchActSweepState()
+	afters := w.bulkAfters()
+	w.sweepOnce(st) // folds A1's pair: inside its backoff (2 m)
+	for i := 0; i < 2; i++ {
+		q := uuid.New()
+		w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", q, w.clock(), "r", []uuid.UUID{q}) // newer traffic, inside its grace
+		w.advance(10 * time.Second)
 		w.sweepOnce(st)
 	}
-	if refused != 3*holdNoticeMaxAttempts {
-		t.Fatalf("refused claim appends = %d, want %d", refused, 3*holdNoticeMaxAttempts)
+	if len(*afters) != 3 || (*afters)[0] != a1.Sequence-1 || (*afters)[1] < a1.Sequence || (*afters)[2] < a1.Sequence {
+		t.Fatalf("bulk read Afters = %v, want A1-1 = %d once, then floors above A1", *afters, a1.Sequence-1)
 	}
-	if st.setAside[watchActPairKey{act: act.Sequence, recipient: p}] || strings.Contains(w.log.String(), "set aside until restart") {
-		t.Fatalf("non-consecutive missing-recipient failures set the pair aside:\n%s", w.log.String())
-	}
-	refusing = false
+	w.advance(3 * time.Minute)
 	w.sweepOnce(st)
-	if ph := w.phases(p, act.Sequence); ph[holdNoticePhaseSent] != 1 || len(w.sender.all()) != 1 {
-		t.Fatalf("after recovery phases = %v sends = %d, want sent exactly once", ph, len(w.sender.all()))
+	if ph := w.phases(p, a1.Sequence); ph[holdNoticePhaseSent] != 1 {
+		t.Fatalf("phases = %v, want sent once due", ph)
+	}
+	// PerPairReadBounded: every obligation read is floored on its act, names
+	// its recipient's chain and is limited to noticeObligationReadLimit.
+	reads := stamped.obligationReads()
+	if len(reads) == 0 {
+		t.Fatal("no per-obligation read recorded")
+	}
+	for _, q := range reads {
+		if q.Limit != noticeObligationReadLimit || q.Category != CategoryWatchActNotice || q.ActSequence <= 0 {
+			t.Fatalf("obligation read %+v, want floored on its act with limit %d", q, noticeObligationReadLimit)
+		}
+		if q.RunID == p && q.ActSequence != a1.Sequence {
+			t.Fatalf("p's read floored on %d, want %d", q.ActSequence, a1.Sequence)
+		}
 	}
 }
