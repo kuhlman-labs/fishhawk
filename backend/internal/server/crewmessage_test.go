@@ -593,7 +593,9 @@ func TestSendCrewMessage_EscalationWithoutRecommendedDefaultRefused(t *testing.T
 // condition 2 as a unit: the send-time notify condition MATCHES the projection.
 // The threaded-reply row differs from the root row ONLY in the threadRoot
 // argument, so the root condition is the sole discriminator; every other row is
-// a named guard of the helper.
+// a named guard of the helper. The run-less rows assert only that the RUN
+// page-class hook is not called: the repository route is pinned by
+// crew_escalation_page_test.go.
 func TestNotifyRootEscalationPage_OnlyRootEscalationNotifies(t *testing.T) {
 	runID := uuid.New()
 	root := int64(40)
@@ -601,6 +603,9 @@ func TestNotifyRootEscalationPage_OnlyRootEscalationNotifies(t *testing.T) {
 	consult := &crewmessage.Message{Type: crewmessage.TypeConsult}
 	runRow := &crewmessage.Row{SentSequence: 41, RunID: &runID}
 	anchorless := &crewmessage.Row{SentSequence: 41}
+	// A repository-anchored row routes to the run-less pager (#5769,
+	// crew_escalation_page_test.go), never to the run page-class hook.
+	repoRow := &crewmessage.Row{SentSequence: 41, Repository: "o/r", RecipientRole: crewmessage.RoleCaptain}
 
 	cases := map[string]struct {
 		msg        *crewmessage.Message
@@ -612,6 +617,7 @@ func TestNotifyRootEscalationPage_OnlyRootEscalationNotifies(t *testing.T) {
 		"THREADED escalation reply":       {escalation, &root, runRow, false},
 		"root consult":                    {consult, nil, runRow, false},
 		"escalation on a run-less anchor": {escalation, nil, anchorless, false},
+		"escalation on a repository":      {escalation, nil, repoRow, false},
 		"nil message":                     {nil, nil, runRow, false},
 		"nil row (send failed)":           {escalation, nil, nil, false},
 	}

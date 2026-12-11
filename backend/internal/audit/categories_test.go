@@ -245,6 +245,17 @@ func TestKnownCategories_EscalationFired(t *testing.T) {
 	}
 }
 
+// TestKnownCategories_CrewEscalationPage pins the E116.16 / #5769 category:
+// server/crew_escalation_page.go appends it on the global chain once per
+// repository-anchored root escalation to the captain. An unregistered category
+// reddens TestKnownCategoriesCoversEmittedCategories and is un-awaitable. It
+// is INTERNAL, so it must NOT be an issue-comment activity category.
+func TestKnownCategories_CrewEscalationPage(t *testing.T) {
+	if !IsKnownCategory("crew_escalation_page") {
+		t.Fatal("crew_escalation_page is not in KnownCategories; fishhawk_await_audit would reject a wait armed on it")
+	}
+}
+
 // TestKnownCategories_EscapeRecorded pins the E94.3 / #4694 category: the
 // escape verb (server/escape.go) appends it on every birth and closure, and an
 // unregistered category reddens TestKnownCategoriesCoversEmittedCategories and
