@@ -24015,9 +24015,15 @@ paths:
         (#6036): withheld from a run-bound caller, still readable by the
         watch seat. RUN-LESS (no `run_id`) `crew_message_sent`,
         `crew_message_delivered`, `crew_message_disposed` and
-        `crew_message_escalated` entries are also withheld from a run-bound
-        caller, category-named reads included; run-anchored crew rows are
-        unaffected.
+        `crew_message_escalated` entries, and the RUN-LESS
+        `crew_escalation_page`, `push_notification_sent` and
+        `push_notification_failed` entries a repository-anchored escalation
+        page writes (#5769; they name the captain subject and the
+        repository), are also withheld from a run-bound caller,
+        category-named reads included; run-anchored rows of these categories
+        are unaffected. The three run-less page entries are also withheld
+        from a caller lacking `read:audit` (anonymous and scopeless bearers).
+        A watch bearer is refused this route `403 watch_route_forbidden`.
 
         **Repository all stop rows (E116.1 / #5710).** The run-less
         global-chain categories `repository_all_stop_engaged` and
@@ -25425,9 +25431,12 @@ paths:
         escalation is addressed to `captain`, and any `read:audit` operator
         lists it with `?repository=`. A captain ruling on a watch escalation
         is advice to the watch: it is never folded into binding plan text. A
-        watch escalation pages nobody until ADR-151 D10 paging lands (#5769):
-        the root-escalation page needs a run, and a watch escalation is
-        always repository-anchored. A seat attached before this release holds
+        watch escalation (always repository-anchored, addressed to `captain`)
+        pages the sitting captain through every configured push sink and
+        records one `crew_escalation_page` row on the account's global chain
+        (ADR-151 D10, #5769): `paged`, `claim_failed`, `queue_full`,
+        `vacant`, `unavailable`, or `no_channel` when no push sink is
+        configured (a GitHub-only deployment). A seat attached before this release holds
         a token without `write:messages`, so its send is `403
         insufficient_scope` until the captain retires and re-attaches it.
       tags: [runs]

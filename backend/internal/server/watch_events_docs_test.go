@@ -14,6 +14,7 @@ import (
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/issuecomment"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
 
@@ -556,8 +557,14 @@ func watchClearanceStatusDocsTParagraph(t *testing.T, text, marker, where string
 // rows from the code, then requires both "Run-bound withhold" paragraphs to
 // name them: GET /v0/runs/{run_id}/audit names watch_clearance_answered
 // (withheld from a run-bound caller, still seat-readable); GET /v0/audit
-// names it too, plus every RUN-LESS crew category the global feed withholds
-// from a run-bound caller, and says run-anchored crew rows are unaffected.
+// names it too, plus every RUN-LESS category the global feed withholds from
+// a run-bound caller (iterated from runlessWithheldFromRunBound, so a new
+// entry needs its doc), says run-anchored rows are unaffected, and says the
+// three run-less escalation page rows (#5769) are also withheld from a
+// caller lacking read:audit. It also pins reads.go's persisted page
+// categories to the emitters' constants (crew_escalation_page.go,
+// issuecomment/push.go), so a renamed emitter category cannot silently
+// escape the withhold.
 func TestOpenAPI_RunBoundWithholdNamesClearanceRows(t *testing.T) {
 	const runBound = "mcp:run:00000000-0000-0000-0000-000000000001"
 	if got := withholdDispatchHoldDetailFromRunBound([]*audit.Entry{{Category: CategoryWatchClearanceAnswered}}, runBound); len(got) != 0 {
@@ -567,8 +574,29 @@ func TestOpenAPI_RunBoundWithholdNamesClearanceRows(t *testing.T) {
 		t.Fatalf("the code withholds %s from the watch seat; the docs say it stays seat-readable", CategoryWatchClearanceAnswered)
 	}
 	runID := uuid.New()
+	// The emitters' categories are in the withheld sets (the persisted
+	// strings reads.go names must match what the page feature writes).
+	if runlessCrewEscalationPageCategory != CategoryCrewEscalationPage {
+		t.Fatalf("reads.go withholds %q but crew_escalation_page.go writes %q", runlessCrewEscalationPageCategory, CategoryCrewEscalationPage)
+	}
+	for _, cat := range []string{crewmessage.CategorySent, CategoryCrewMessageDelivered, crewmessage.CategoryDisposed, crewmessage.CategoryEscalated,
+		CategoryCrewEscalationPage, issuecomment.CategoryPushNotificationSent, issuecomment.CategoryPushNotificationFailed} {
+		if !runlessWithheldFromRunBound[cat] {
+			t.Errorf("runlessWithheldFromRunBound lacks the run-less %s", cat)
+		}
+	}
+	for _, cat := range []string{CategoryCrewEscalationPage, issuecomment.CategoryPushNotificationSent, issuecomment.CategoryPushNotificationFailed} {
+		if !runlessEscalationPageCategories[cat] {
+			t.Errorf("runlessEscalationPageCategories lacks the run-less %s", cat)
+		}
+	}
+	var withheld []string
+	for cat := range runlessWithheldFromRunBound {
+		withheld = append(withheld, cat)
+	}
+	sort.Strings(withheld)
 	var crew []string
-	for _, cat := range []string{crewmessage.CategorySent, CategoryCrewMessageDelivered, crewmessage.CategoryDisposed, crewmessage.CategoryEscalated} {
+	for _, cat := range withheld {
 		if got := watchClearanceWithholdRunlessCrewFromRunBound([]*audit.Entry{{Category: cat}}, runBound); len(got) != 0 {
 			t.Errorf("the code no longer withholds a run-less %s from a run-bound caller", cat)
 			continue
@@ -579,6 +607,12 @@ func TestOpenAPI_RunBoundWithholdNamesClearanceRows(t *testing.T) {
 		}
 		crew = append(crew, cat)
 	}
+	anonymous := Identity{}
+	for cat := range runlessEscalationPageCategories {
+		if got := withholdRestrictedAuditWithoutScope([]*audit.Entry{{Category: cat}}, anonymous); len(got) != 0 {
+			t.Errorf("the code no longer withholds a run-less %s from a caller lacking read:audit; the docs say it does", cat)
+		}
+	}
 
 	doc := watchDocsOpenAPI(t)
 	const marker = "**Run-bound withhold"
@@ -588,7 +622,7 @@ func TestOpenAPI_RunBoundWithholdNamesClearanceRows(t *testing.T) {
 	}{
 		{"/v0/runs/{run_id}/audit", []string{"`" + CategoryWatchClearanceAnswered + "`", "withheld from a run-bound caller", "readable by the watch seat"}},
 		{"/v0/audit", append([]string{"`" + CategoryWatchClearanceAnswered + "`", "withheld from a run-bound caller", "readable by the watch seat",
-			"RUN-LESS", "run-anchored crew rows are unaffected"}, func() []string {
+			"RUN-LESS", "run-anchored rows of these categories are unaffected", "lacking `read:audit`"}, func() []string {
 			var out []string
 			for _, cat := range crew {
 				out = append(out, "`"+cat+"`")
