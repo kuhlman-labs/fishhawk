@@ -76,8 +76,67 @@ func TestResolveGitLabProject_ExactMatchResolves(t *testing.T) {
 	if got.InstallationRef != "gitlab:4242" || got.ProjectPath != "acme/platform/api" || got.ForgeBaseURL != "https://gitlab.example.com" {
 		t.Errorf("got = %+v", got)
 	}
+	if want := f.byPath["acme/platform/api"][0].AccountID.String(); got.AccountID != want {
+		t.Errorf("AccountID = %q, want the row's account_id %q", got.AccountID, want)
+	}
 	if f.lastPath != "acme/platform/api" {
 		t.Errorf("queried path = %q, want the TRIMMED path", f.lastPath)
+	}
+}
+
+// ResolveGitLabProjectStrict keeps ambiguity DISTINCT from not-found (#6207
+// C3): two rows bound to one path is ErrGitLabProjectAmbiguous, never
+// (false, nil) — a caller reading that as "unregistered" would fall through
+// to another forge's mapping — and never an arbitrary first row.
+// Counterfactual vehicle for the strict `default:` arm.
+func TestResolveGitLabProjectStrict_DuplicateRegistrationIsAmbiguousError(t *testing.T) {
+	f := &fakeGitLabInstallationQueries{byPath: map[string][]accountdb.Installation{
+		"acme/api": {instRow("gitlab:1", "acme/api", nil), instRow("gitlab:2", "acme/api", nil)},
+	}}
+	r := NewGitLabProjectResolver(f)
+	got, found, err := r.ResolveGitLabProjectStrict(context.Background(), "acme/api")
+	if !errors.Is(err, ErrGitLabProjectAmbiguous) {
+		t.Fatalf("err = %v, want ErrGitLabProjectAmbiguous for two rows bound to one path", err)
+	}
+	if found || got != (GitLabInstallation{}) {
+		t.Errorf("ambiguous = (%+v, found=%v), want the zero installation and found=false", got, found)
+	}
+}
+
+// Strict zero rows is (false, nil) — genuinely unregistered, not an error —
+// and exactly one row resolves with its account.
+func TestResolveGitLabProjectStrict_ZeroAndOneRows(t *testing.T) {
+	row := instRow("gitlab:7", "acme/one", nil)
+	f := &fakeGitLabInstallationQueries{byPath: map[string][]accountdb.Installation{"acme/one": {row}}}
+	r := NewGitLabProjectResolver(f)
+	if _, found, err := r.ResolveGitLabProjectStrict(context.Background(), "nobody/here"); found || err != nil {
+		t.Errorf("zero rows = (found=%v, err=%v), want (false, nil)", found, err)
+	}
+	got, found, err := r.ResolveGitLabProjectStrict(context.Background(), " acme/one ")
+	if err != nil || !found {
+		t.Fatalf("one row = (found=%v, err=%v), want found", found, err)
+	}
+	if got.InstallationRef != "gitlab:7" || got.AccountID != row.AccountID.String() {
+		t.Errorf("one row = %+v, want gitlab:7 in account %s", got, row.AccountID)
+	}
+}
+
+func TestResolveGitLabProjectStrict_ErrorEmptyAndNil(t *testing.T) {
+	boom := errors.New("connection reset")
+	f := &fakeGitLabInstallationQueries{listErr: boom}
+	r := NewGitLabProjectResolver(f)
+	if _, found, err := r.ResolveGitLabProjectStrict(context.Background(), "acme/api"); !errors.Is(err, boom) || found {
+		t.Errorf("query error = (found=%v, err=%v), want the error propagated", found, err)
+	}
+	if _, found, err := r.ResolveGitLabProjectStrict(context.Background(), "  "); found || err != nil || f.calls != 1 {
+		t.Errorf("empty path = (found=%v, err=%v, calls=%d), want (false, nil) without a query", found, err, f.calls)
+	}
+	var nilR *GitLabProjectResolver
+	if _, found, err := nilR.ResolveGitLabProjectStrict(context.Background(), "a/b"); found || err != nil {
+		t.Errorf("nil resolver = (found=%v, err=%v), want (false, nil)", found, err)
+	}
+	if _, found, err := NewGitLabProjectResolver(nil).ResolveGitLabProjectStrict(context.Background(), "a/b"); found || err != nil {
+		t.Errorf("nil queries = (found=%v, err=%v), want (false, nil)", found, err)
 	}
 }
 
@@ -182,6 +241,9 @@ func TestResolveGitLabInstallationByRef_Found(t *testing.T) {
 	if got.ForgeBaseURL != "https://gitlab.example.com" || got.ProjectPath != "acme/api" || got.InstallationRef != "gitlab:7" {
 		t.Errorf("got = %+v", got)
 	}
+	if want := f.byRef["gitlab:7"].AccountID.String(); got.AccountID != want {
+		t.Errorf("AccountID = %q, want %q", got.AccountID, want)
+	}
 	if f.lastProv != "gitlab" || f.lastRef != "gitlab:7" {
 		t.Errorf("queried (provider=%q, ref=%q), want (gitlab, gitlab:7)", f.lastProv, f.lastRef)
 	}
@@ -222,9 +284,15 @@ func TestGitLabInstallationFromRow_ForgeBaseURLThreeStates(t *testing.T) {
 			t.Errorf("%s: ForgeBaseURL = %q, want %q", tc.name, got.ForgeBaseURL, tc.want)
 		}
 	}
-	// NULL project_path (a pre-0078 row) projects to "" rather than panicking.
-	if got := gitlabInstallationFromRow(accountdb.Installation{InstallationRef: "gitlab:9"}); got.ProjectPath != "" {
+	// NULL project_path (a pre-0078 row) projects to "" rather than panicking,
+	// and a zero account UUID projects to "" (unregistered), never to the nil
+	// UUID string.
+	got := gitlabInstallationFromRow(accountdb.Installation{InstallationRef: "gitlab:9"})
+	if got.ProjectPath != "" {
 		t.Errorf("nil project_path projected to %q", got.ProjectPath)
+	}
+	if got.AccountID != "" {
+		t.Errorf("zero account_id projected to %q, want \"\"", got.AccountID)
 	}
 }
 
@@ -239,10 +307,12 @@ func TestResolveGitLabProject_Postgres(t *testing.T) {
 	q := accountdb.New(pool)
 	ctx := context.Background()
 
-	for _, provider := range []string{"gitlab", "github"} {
-		if _, err := CreateAccount(ctx, q, CreateAccountRequest{Provider: provider, AccountKey: "acme"}); err != nil {
-			t.Fatalf("create %s account: %v", provider, err)
-		}
+	gitlabAcct, err := CreateAccount(ctx, q, CreateAccountRequest{Provider: "gitlab", AccountKey: "acme"})
+	if err != nil {
+		t.Fatalf("create gitlab account: %v", err)
+	}
+	if _, err := CreateAccount(ctx, q, CreateAccountRequest{Provider: "github", AccountKey: "acme"}); err != nil {
+		t.Fatalf("create github account: %v", err)
 	}
 	if _, err := RegisterInstallation(ctx, q, RegisterInstallationRequest{
 		Provider: "gitlab", AccountKey: "acme", InstallationRef: "gitlab:4242",
@@ -270,6 +340,9 @@ func TestResolveGitLabProject_Postgres(t *testing.T) {
 	if got.InstallationRef != "gitlab:4242" || got.ForgeBaseURL != "https://gitlab.example.com" || got.ProjectPath != "acme/platform/api" {
 		t.Errorf("got = %+v", got)
 	}
+	if got.AccountID != gitlabAcct.ID.String() {
+		t.Errorf("AccountID = %q, want the registering account %q", got.AccountID, gitlabAcct.ID)
+	}
 	if _, found, err := r.ResolveGitLabProject(ctx, "acme/platform/API"); err != nil || found {
 		t.Errorf("case-mismatched path = (found=%v, err=%v), want (false, nil)", found, err)
 	}
@@ -279,5 +352,25 @@ func TestResolveGitLabProject_Postgres(t *testing.T) {
 	}
 	if _, found, err := r.ResolveGitLabInstallationByRef(ctx, "gitlab:0"); err != nil || found {
 		t.Errorf("ByRef unregistered = (found=%v, err=%v), want (false, nil)", found, err)
+	}
+
+	// Duplicate registration (#6207 C3): two gitlab refs bound to ONE path —
+	// the schema does not forbid it — is ErrGitLabProjectAmbiguous on the
+	// strict read and not-found on the run-creation read.
+	for _, ref := range []string{"gitlab:5001", "gitlab:5002"} {
+		if _, err := RegisterInstallation(ctx, q, RegisterInstallationRequest{
+			Provider: "gitlab", AccountKey: "acme", InstallationRef: ref, ProjectPath: "acme/dup",
+		}); err != nil {
+			t.Fatalf("register %s: %v", ref, err)
+		}
+	}
+	if _, found, err := r.ResolveGitLabProjectStrict(ctx, "acme/dup"); !errors.Is(err, ErrGitLabProjectAmbiguous) || found {
+		t.Errorf("strict duplicate = (found=%v, err=%v), want ErrGitLabProjectAmbiguous", found, err)
+	}
+	if _, found, err := r.ResolveGitLabProject(ctx, "acme/dup"); err != nil || found {
+		t.Errorf("duplicate = (found=%v, err=%v), want (false, nil)", found, err)
+	}
+	if strict, found, err := r.ResolveGitLabProjectStrict(ctx, "acme/platform/api"); err != nil || !found || strict.AccountID != gitlabAcct.ID.String() {
+		t.Errorf("strict single = (%+v, found=%v, err=%v), want gitlab:4242 in %s", strict, found, err, gitlabAcct.ID)
 	}
 }

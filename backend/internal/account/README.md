@@ -136,17 +136,55 @@ set so scan-order drift is caught).
   registration remedy instead of stamping a credential handle that may belong
   to a different binding. A query error is **propagated** so the caller fails
   closed on a transient fault rather than minting an unattributed run.
+- `ResolveGitLabProjectStrict(ctx, projectPath)` is the same read with
+  ambiguity kept **distinct** from not-found (#6207 condition C3): zero rows →
+  `(zero, false, nil)`; MORE than one row → `(zero, false, err)` with `err`
+  wrapping `ErrGitLabProjectAmbiguous` (naming the row count); a query error is
+  propagated. A caller that must fail closed on ambiguity — the captain
+  repository-partition resolver, which must never read a doubly-registered
+  project as "unregistered" and fall through to the GitHub mapping — uses
+  this; `ResolveGitLabProject` delegates to it and maps the ambiguity error to
+  not-found for the run-creation path.
 - `ResolveGitLabInstallationByRef(ctx, ref)` is the reverse read (`provider =
   'gitlab'`) the single-run `GET /v0/runs/{id}` uses to surface a gitlab run's
   `forge_base_url`; `pgx.ErrNoRows` → not-found, any other error propagated.
-- `GitLabInstallation{InstallationRef, ProjectPath, ForgeBaseURL}` projects the
-  row; `ForgeBaseURL` collapses a NULL or whitespace-only column to `""` so the
-  consumer's deployment-default fallback (`FISHHAWKD_GITLAB_BASE_URL`) fires
-  for both states.
+- `GitLabInstallation{InstallationRef, ProjectPath, ForgeBaseURL, AccountID}`
+  projects the row; `ForgeBaseURL` collapses a NULL or whitespace-only column
+  to `""` so the consumer's deployment-default fallback
+  (`FISHHAWKD_GITLAB_BASE_URL`) fires for both states. `AccountID` is the
+  row's `account_id` UUID string — the workspace account the captain
+  repository-partition resolver keys a GitLab project's captain record by
+  (#6207, Captain ruling D89); the zero UUID (which the NOT NULL column never
+  produces) projects to `""`, read as unregistered.
 - A `nil` resolver / `nil` query surface reports not-found without a query
   (the no-database posture, mirroring `NewResolver`); `serve.go` wires it under
   the same `pool != nil` gate as `RepoProviders`, and the server refuses a
   gitlab run 503 `gitlab_unconfigured` when it is absent.
+
+## InstallationAccounts — GitHub installation → workspace account (#6207)
+
+`installationaccount.go` maps a GitHub App installation id to the workspace
+account that registered it: `NewInstallationAccounts(q)` over the narrow
+`InstallationAccountQueries{GetInstallationByRef}` surface (satisfied by
+`*accountdb.Queries`). `AccountIDForInstallation(ctx, installationID)` reads
+`provider = 'github' AND installation_ref = <decimal id>` and returns the row's
+`account_id` string. Its method set structurally satisfies
+`webhook.InstallationAccountLookup` (this package does not import `webhook`),
+and it is the GitHub half of the server's captain repository-partition
+resolver (Captain ruling D89: a repository's captain record lives in the
+account of the installation that maps it).
+
+| Input / outcome | Result |
+|---|---|
+| Registered github installation | `(account UUID string, nil)` |
+| `pgx.ErrNoRows` (not registered) | `("", nil)` — unregistered, not a failure |
+| Any other query error | `("", err)` — propagated so the caller fails closed |
+| `nil` receiver or query surface | `("", nil)` without a query (no-database posture) |
+| `installationID <= 0` | `("", nil)` without a query |
+| Row carrying the zero account UUID | `("", nil)` |
+
+A gitlab row whose `installation_ref` happens to equal the decimal id is never
+returned (the provider filter; `TestInstallationAccounts_Postgres`).
 
 ## RegionPinner — the cell-side region pin (E44.7 / #1831, ADR-062)
 
