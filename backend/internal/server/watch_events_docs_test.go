@@ -9,7 +9,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	"go.yaml.in/yaml/v3"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
 
 // watch_events_docs_test.go pins the documentation of the ADR-151 D3 watch
@@ -501,5 +506,203 @@ func TestV0md_WatchEventsDocumented(t *testing.T) {
 		if !strings.Contains(text, delim) {
 			t.Errorf("docs/api/v0.md does not name the delimiter %q", delim)
 		}
+	}
+}
+
+// ---- Cross-campaign overlap and the Z1 withholds (#6187, slice 3) ----
+//
+// Helpers here carry the watchClearanceStatusDocsT prefix (C5).
+
+// watchClearanceStatusDocsTVisibility is the CONSTANT visibility sentence:
+// it never varies with what is hidden, so it reveals nothing.
+const watchClearanceStatusDocsTVisibility = "Runs outside the seat's visibility are not assessed by this section."
+
+// watchClearanceStatusDocsTTruncated is the list-bound rule (coordinator D68
+// item 1): a truncated section is read as unknown, never as clear.
+const watchClearanceStatusDocsTTruncated = "When `runs_truncated` is true, `scan_truncated` is true: live runs past the list bound are not listed, " +
+	"so the section is incomplete and must be read as unknown, never as clear."
+
+// watchClearanceStatusDocsTFlat collapses every whitespace run to one space,
+// so a wrapped sentence matches its one-line form.
+func watchClearanceStatusDocsTFlat(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// watchClearanceStatusDocsTParagraph is the paragraph of text that opens at
+// marker (up to the next blank line), flattened.
+func watchClearanceStatusDocsTParagraph(t *testing.T, text, marker, where string) string {
+	t.Helper()
+	i := strings.Index(text, marker)
+	if i < 0 {
+		t.Fatalf("%s lacks the paragraph %q", where, marker)
+	}
+	para := text[i:]
+	if end := strings.Index(para, "\n\n"); end >= 0 {
+		para = para[:end]
+	}
+	return watchClearanceStatusDocsTFlat(para)
+}
+
+// TestOpenAPI_RunBoundWithholdNamesClearanceRows (Z1) derives the withheld
+// rows from the code, then requires both "Run-bound withhold" paragraphs to
+// name them: GET /v0/runs/{run_id}/audit names watch_clearance_answered
+// (withheld from a run-bound caller, still seat-readable); GET /v0/audit
+// names it too, plus every RUN-LESS crew category the global feed withholds
+// from a run-bound caller, and says run-anchored crew rows are unaffected.
+func TestOpenAPI_RunBoundWithholdNamesClearanceRows(t *testing.T) {
+	const runBound = "mcp:run:00000000-0000-0000-0000-000000000001"
+	if got := withholdDispatchHoldDetailFromRunBound([]*audit.Entry{{Category: CategoryWatchClearanceAnswered}}, runBound); len(got) != 0 {
+		t.Fatalf("the code no longer withholds %s from a run-bound caller; update both Run-bound withhold paragraphs", CategoryWatchClearanceAnswered)
+	}
+	if got := withholdDispatchHoldDetailFromRunBound([]*audit.Entry{{Category: CategoryWatchClearanceAnswered}}, watchseat.SubjectPrefix+"acme/widgets"); len(got) != 1 {
+		t.Fatalf("the code withholds %s from the watch seat; the docs say it stays seat-readable", CategoryWatchClearanceAnswered)
+	}
+	runID := uuid.New()
+	var crew []string
+	for _, cat := range []string{crewmessage.CategorySent, CategoryCrewMessageDelivered, crewmessage.CategoryDisposed, crewmessage.CategoryEscalated} {
+		if got := watchClearanceWithholdRunlessCrewFromRunBound([]*audit.Entry{{Category: cat}}, runBound); len(got) != 0 {
+			t.Errorf("the code no longer withholds a run-less %s from a run-bound caller", cat)
+			continue
+		}
+		if got := watchClearanceWithholdRunlessCrewFromRunBound([]*audit.Entry{{Category: cat, RunID: &runID}}, runBound); len(got) != 1 {
+			t.Errorf("the code withholds a run-ANCHORED %s from a run-bound caller; the docs say it is unaffected", cat)
+			continue
+		}
+		crew = append(crew, cat)
+	}
+
+	doc := watchDocsOpenAPI(t)
+	const marker = "**Run-bound withhold"
+	for _, c := range []struct {
+		route string
+		want  []string
+	}{
+		{"/v0/runs/{run_id}/audit", []string{"`" + CategoryWatchClearanceAnswered + "`", "withheld from a run-bound caller", "readable by the watch seat"}},
+		{"/v0/audit", append([]string{"`" + CategoryWatchClearanceAnswered + "`", "withheld from a run-bound caller", "readable by the watch seat",
+			"RUN-LESS", "run-anchored crew rows are unaffected"}, func() []string {
+			var out []string
+			for _, cat := range crew {
+				out = append(out, "`"+cat+"`")
+			}
+			return out
+		}()...)},
+	} {
+		desc, _ := watchDocsAt(t, doc, "paths", c.route, "get")["description"].(string)
+		para := watchClearanceStatusDocsTParagraph(t, desc, marker, "docs/api/v0.openapi.yaml GET "+c.route)
+		for _, w := range c.want {
+			if !strings.Contains(para, w) {
+				t.Errorf("docs/api/v0.openapi.yaml GET %s \"Run-bound withhold\" paragraph does not state %q:\n%s", c.route, w, para)
+			}
+		}
+	}
+}
+
+// TestDocs_OverlapVisibilitySentenceConstant pins the constant visibility
+// sentence and the list-bound read-as-unknown sentence, verbatim, on every
+// documented copy of the section: the OpenAPI WatchCrossCampaignOverlap
+// description, endpoints.md's "Cross-campaign overlap" paragraph and v0.md's
+// watch status section.
+func TestDocs_OverlapVisibilitySentenceConstant(t *testing.T) {
+	desc, _ := watchDocsAt(t, watchDocsOpenAPI(t), "components", "schemas", "WatchCrossCampaignOverlap")["description"].(string)
+	endpoints := watchDocsRead(t, watchDocsEndpointsPath)
+	v0 := watchDocsRead(t, watchDocsV0mdPath)
+	for _, c := range []struct{ where, text string }{
+		{"docs/api/v0.openapi.yaml WatchCrossCampaignOverlap.description", desc},
+		{watchDocsEndpointsPath + " \"Cross-campaign overlap\"", endpoints[strings.Index(endpoints, "**Cross-campaign overlap"):]},
+		{watchDocsV0mdPath + " \"Cross-campaign overlap\"", v0[strings.Index(v0, "**Cross-campaign overlap**"):]},
+	} {
+		flat := watchClearanceStatusDocsTFlat(c.text)
+		for _, s := range []string{watchClearanceStatusDocsTVisibility, watchClearanceStatusDocsTTruncated} {
+			if !strings.Contains(flat, s) {
+				t.Errorf("%s does not carry the sentence %q verbatim", c.where, s)
+			}
+		}
+	}
+}
+
+// TestOpenAPI_WatchOverlapSchemasMatchWire pins the overlap schemas to the
+// wire structs (properties = json fields, required = non-omitempty fields),
+// the class and evidence enums to the section's constants, and the section's
+// presence on WatchStatus and WatchSnapshots and its unavailable source.
+func TestOpenAPI_WatchOverlapSchemasMatchWire(t *testing.T) {
+	schemas := watchDocsAt(t, watchDocsOpenAPI(t), "components", "schemas")
+	for _, c := range []struct {
+		name string
+		typ  reflect.Type
+	}{
+		{"WatchCrossCampaignOverlap", reflect.TypeFor[watchClearanceStatusSection]()},
+		{"WatchOverlapPair", reflect.TypeFor[watchClearanceStatusPair]()},
+		{"WatchOverlapUnknown", reflect.TypeFor[watchClearanceStatusUnknown]()},
+	} {
+		schema := watchDocsAt(t, schemas, c.name)
+		all, required := watchDocsJSONFields(c.typ)
+		props := map[string]bool{}
+		for k := range watchDocsAt(t, schema, "properties") {
+			props[k] = true
+		}
+		if got := watchDocsSorted(props); !reflect.DeepEqual(got, all) {
+			t.Errorf("docs/api/v0.openapi.yaml %s properties = %v, want the %s json fields %v", c.name, got, c.typ, all)
+		}
+		if got := watchDocsStrings(t, schema["required"], c.name+".required"); !reflect.DeepEqual(got, required) {
+			t.Errorf("docs/api/v0.openapi.yaml %s required = %v, want %v", c.name, got, required)
+		}
+	}
+	for _, c := range []struct {
+		where string
+		got   any
+		want  []string
+	}{
+		{"WatchOverlapPair.class", watchDocsAt(t, schemas, "WatchOverlapPair", "properties", "class")["enum"],
+			[]string{watchClearanceStatusClassCode, watchClearanceStatusClassDocsOnly}},
+		{"WatchOverlapUnknown.evidence", watchDocsAt(t, schemas, "WatchOverlapUnknown", "properties", "evidence")["enum"],
+			[]string{watchClearanceEvidencePlanAbsent, watchClearanceEvidenceScopeReadFailed, watchClearanceEvidenceScopeUnresolved,
+				watchClearanceEvidenceLineageUnresolved, watchClearanceEvidenceScanTruncated}},
+	} {
+		got := watchDocsStrings(t, c.got, c.where)
+		want := append([]string{}, c.want...)
+		sort.Strings(want)
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("docs/api/v0.openapi.yaml %s enum = %v, want %v", c.where, got, want)
+		}
+	}
+	for _, parent := range []string{"WatchStatus", "WatchSnapshots"} {
+		ref, _ := watchDocsAt(t, schemas, parent, "properties", "cross_campaign_overlap")["$ref"].(string)
+		if ref != "#/components/schemas/WatchCrossCampaignOverlap" {
+			t.Errorf("docs/api/v0.openapi.yaml %s.cross_campaign_overlap $ref = %q", parent, ref)
+		}
+	}
+	sources := watchDocsStrings(t, watchDocsAt(t, schemas, "WatchUnavailable", "properties", "source")["enum"], "WatchUnavailable.source")
+	if !slices.Contains(sources, watchSourceCrossCampaignOverlap) {
+		t.Errorf("docs/api/v0.openapi.yaml WatchUnavailable.source enum lacks %q", watchSourceCrossCampaignOverlap)
+	}
+}
+
+// TestV0md_WatchStatusOverlapDocumented pins v0.md's overlap bullet to the
+// code's vocabulary: the section key, every pair class, every evidence the
+// section emits, the enveloped path inventory entry, the unavailable source
+// and the snapshot fingerprint's plan_absent exception.
+func TestV0md_WatchStatusOverlapDocumented(t *testing.T) {
+	text := watchDocsRead(t, watchDocsV0mdPath)
+	start := strings.Index(text, "## Watch status read (`GET /v0/repos/{owner}/{name}/watch-status`)")
+	if start < 0 {
+		t.Fatalf("docs/api/v0.md lacks \"## Watch status read\"")
+	}
+	section := text[start:]
+	if end := strings.Index(section[1:], "\n## "); end >= 0 {
+		section = section[:end+1]
+	}
+	for _, tok := range []string{"cross_campaign_overlap", watchClearanceStatusClassCode, watchClearanceStatusClassDocsOnly,
+		watchClearanceEvidencePlanAbsent, watchClearanceEvidenceScopeReadFailed, watchClearanceEvidenceScopeUnresolved,
+		watchClearanceEvidenceLineageUnresolved, watchClearanceEvidenceScanTruncated, "cross_campaign_overlap.pairs[].paths[]",
+		watchSourceCrossCampaignOverlap, watchReasonUnconfigured} {
+		if !strings.Contains(section, "`"+tok+"`") {
+			t.Errorf("docs/api/v0.md \"## Watch status read\" does not name `%s`", tok)
+		}
+	}
+	if !strings.Contains(watchClearanceStatusDocsTFlat(section), "`503 watch_status_unconfigured`") {
+		t.Errorf("docs/api/v0.md \"## Watch status read\" does not name `503 watch_status_unconfigured` (a nil campaign or run repository)")
+	}
+	events := text[strings.Index(text, "## Watch events read"):]
+	if flat := watchClearanceStatusDocsTFlat(events); !strings.Contains(flat, "except `plan_absent`") ||
+		!strings.Contains(flat, "can flip `snapshot_changed`") {
+		t.Errorf("docs/api/v0.md \"## Watch events read\" does not state the overlap fingerprint classes (except `plan_absent`; transient evidence can flip `snapshot_changed`)")
 	}
 }

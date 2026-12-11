@@ -254,7 +254,7 @@ func TestAwaitWatchEvents_WireRoundTrip(t *testing.T) {
 	// Every snapshot section is populated.
 	snap, _ := rest["snapshots"].(map[string]any)
 	for _, k := range []string{"delivery", "replayed", "observed_at", "runners", "dispatchers", "host_thresholds",
-		"stranded_stages", "dispatcher_blocked_stages", "pending_amendments"} {
+		"stranded_stages", "dispatcher_blocked_stages", "pending_amendments", "cross_campaign_overlap"} {
 		v, ok := snap[k]
 		if !ok {
 			t.Errorf("snapshots lacks %q", k)
@@ -694,5 +694,64 @@ func TestAwaitWatchEvents_SeatShapedRoundTrip(t *testing.T) {
 	ctl, _ := call(wevmSeatBody(false))["snapshots"].(map[string]any)
 	if ctl["runners"] == nil || ctl["dispatchers"] == nil || ctl["host_thresholds"] == nil {
 		t.Fatalf("fixture invalid: the operator-shaped snapshots lack runners, dispatchers or host_thresholds: %v", ctl)
+	}
+}
+
+// TestAwaitWatchEvents_OverlapSnapshotRoundTrip (#6187): a canned events
+// body whose snapshots carry a populated cross_campaign_overlap section
+// (pairs with and without campaign ids, every evidence, scan_truncated)
+// passes through the snapshots mirror field for field.
+func TestAwaitWatchEvents_OverlapSnapshotRoundTrip(t *testing.T) {
+	var body map[string]any
+	if err := json.Unmarshal([]byte(wevmSeatBody(false)), &body); err != nil {
+		t.Fatal(err)
+	}
+	body["snapshots"].(map[string]any)["cross_campaign_overlap"] = wsmOverlapSection()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := wsmCannedSession(t, string(raw)).CallTool(context.Background(), &mcp.CallToolParams{Name: "fishhawk_await_watch_events",
+		Arguments: map[string]any{"repo": wsmRepo}})
+	if err != nil {
+		t.Fatalf("CallTool fishhawk_await_watch_events: %v", err)
+	}
+	out := wsmStructured(t, res)
+	if out["status"] != awaitWatchStatusInitialized {
+		t.Fatalf("status = %v, want initialized", out["status"])
+	}
+	for _, k := range wevmWaitKeys {
+		delete(out, k)
+	}
+	if !reflect.DeepEqual(out, body) {
+		t.Errorf("MCP structured output differs from the canned REST body:\n%s", wsmDiff("", out, body))
+	}
+}
+
+// TestAwaitWatchEvents_DescriptionNamesOverlapSnapshot pins the registered
+// description's snapshot line: snapshots.cross_campaign_overlap is the watch
+// status read's section, its classes move snapshot_fingerprint except
+// plan_absent, and transient unknown evidence can flip snapshot_changed.
+func TestAwaitWatchEvents_DescriptionNamesOverlapSnapshot(t *testing.T) {
+	_, _, cfg := wevmWorld(time.Now().UTC())
+	list, err := wevmSession(t, cfg, &wevmRecorder{}).ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var desc string
+	for _, tool := range list.Tools {
+		if tool.Name == "fishhawk_await_watch_events" {
+			desc = tool.Description
+		}
+	}
+	flat := strings.Join(strings.Fields(desc), " ")
+	for _, want := range []string{
+		"snapshots.cross_campaign_overlap is the watch status read's overlap section",
+		"its unknown runs (except plan_absent) and scan_truncated move snapshot_fingerprint",
+		"transient unknown evidence can flip snapshot_changed",
+	} {
+		if !strings.Contains(flat, want) {
+			t.Errorf("fishhawk_await_watch_events description lacks %q", want)
+		}
 	}
 }
