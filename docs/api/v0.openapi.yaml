@@ -4365,6 +4365,7 @@ components:
         - `merge_queue[].entries[].merge_refusal.blocking[].paths[]`
         - `merge_queue[].head_of_line.merge_refusal.blocking[].issue_ref`
         - `merge_queue[].head_of_line.merge_refusal.blocking[].paths[]`
+        - `cross_campaign_overlap.pairs[].paths[]`
 
         `campaigns[].campaign.operator_agent` is omitted on this read: it is
         caller-written delegation JSON that an envelope cannot contain. The
@@ -4387,7 +4388,65 @@ components:
         stranded_after_seconds: { type: integer, description: The quiet bound (600). }
         stranded_stages: { type: array, items: { $ref: '#/components/schemas/WatchStrandedStage' } }
         dispatcher_blocked_stages: { type: array, items: { $ref: '#/components/schemas/WatchDispatcherBlockedStage' } }
+        cross_campaign_overlap: { $ref: '#/components/schemas/WatchCrossCampaignOverlap' }
         unavailable: { type: array, items: { $ref: '#/components/schemas/WatchUnavailable' } }
+
+    WatchCrossCampaignOverlap:
+      type: object
+      description: |
+        Cross-campaign overlap (#6187): visible live runs in DIFFERENT
+        campaigns or lineages whose effective scopes share paths. Runs outside the seat's visibility are not assessed by this section.
+
+        Each run is resolved by the watch clearance's strict effective scope
+        and keyed by its campaign, else its lineage root. Runs with the same
+        key (one campaign, or one decomposition or recovery lineage) are never
+        paired. At most 50 runs are resolved per read, the oldest of the
+        LISTED live runs; a listed run past the cap is in `unknown` with
+        evidence `scan_truncated` and is never read. When `runs_truncated` is
+        true, `scan_truncated` is true: live runs past the list bound are not
+        listed, so the section is incomplete and must be read as unknown,
+        never as clear.
+
+        A run whose plan or lineage would be read through a run outside the
+        caller's visibility is in `unknown` with `lineage_unresolved` or
+        `scope_unresolved`. A run whose plan read exceeds the per-read
+        artifact byte budget is `scope_read_failed`. With no artifact, audit
+        or scope amendment repository wired, that store is named in
+        `unavailable` (source `cross_campaign_overlap`, reason
+        `unconfigured`) and every scanned run is `scope_unresolved`. An
+        unknown run is never clear and is never in a pair.
+      required: [pairs, unknown, scanned_runs, scan_truncated]
+      properties:
+        pairs: { type: array, items: { $ref: '#/components/schemas/WatchOverlapPair' } }
+        unknown: { type: array, items: { $ref: '#/components/schemas/WatchOverlapUnknown' } }
+        scanned_runs: { type: integer, description: 'Distinct runs resolved (at most 50).' }
+        scan_truncated: { type: boolean, description: 'A listed run was past the cap, or `runs_truncated` is true.' }
+
+    WatchOverlapPair:
+      type: object
+      description: |
+        Two runs sharing paths, `run_a` < `run_b` as strings. Sorted by
+        class (`code` first), `run_a`, `run_b`. A campaign id appears only
+        when that campaign is listed in `campaigns[]`; otherwise it is omitted
+        and the pair is still listed. `path_count` is the total; `paths` are
+        the first 20 sorted, each enveloped as untrusted watch text.
+      required: [run_a, run_b, class, path_count, paths]
+      properties:
+        run_a: { type: string, format: uuid }
+        run_b: { type: string, format: uuid }
+        campaign_a: { type: string, format: uuid }
+        campaign_b: { type: string, format: uuid }
+        class: { type: string, enum: [code, docs_only] }
+        path_count: { type: integer }
+        paths: { type: array, items: { type: string } }
+
+    WatchOverlapUnknown:
+      type: object
+      description: A run the section could not assess, sorted by `run_id`. It is never clear.
+      required: [run_id, evidence]
+      properties:
+        run_id: { type: string, format: uuid }
+        evidence: { type: string, enum: [plan_absent, scope_read_failed, scope_unresolved, lineage_unresolved, scan_truncated] }
 
     WatchCampaign:
       type: object
@@ -4625,7 +4684,8 @@ components:
           enum: [repository_all_stop, dispatch_hold_until_merged, merge_queue_wait_statistics, concurrency, host_dispatcher_heartbeats,
             dispatch_hold, run_stages, merge_queue, scope_amendments, campaign_items, campaign_account, campaign_item_awaiting,
             repository_visibility, event_visibility, event_run_visibility, host_admission_hold, host_threshold_crossings,
-            watch_status_snapshots, host_dispatchers, awaiting_host_dispatcher_counts, concurrency_host_groups]
+            watch_status_snapshots, host_dispatchers, awaiting_host_dispatcher_counts, concurrency_host_groups,
+            cross_campaign_overlap]
         reason: { type: string, enum: [not_implemented, read_failed, unconfigured, not_derived, withheld] }
         detail: { type: string }
         campaign_id: { type: string, format: uuid }
@@ -4651,7 +4711,15 @@ components:
           type: boolean
           description: The page stopped early (the limit was reached, or an event's visibility read failed); read again from `next_cursor`.
         next_cursor: { type: string, description: 'The opaque resume cursor (`w1.` + base64url JSON).' }
-        snapshot_fingerprint: { type: string, description: 'First 16 hex of a hash over the snapshot classes (never ages).' }
+        snapshot_fingerprint:
+          type: string
+          description: |
+            First 16 hex of a hash over the snapshot classes (never ages). The
+            classes include `cross_campaign_overlap`: each pair (runs and
+            class), each unknown run with its evidence except `plan_absent`,
+            and `scan_truncated`. Transient unknown evidence (for example
+            `scope_read_failed` after a read error) can flip
+            `snapshot_changed`.
         snapshot_changed: { type: boolean, description: 'The request cursor carried a different fingerprint.' }
         snapshots: { $ref: '#/components/schemas/WatchSnapshots' }
         unavailable: { type: array, items: { $ref: '#/components/schemas/WatchUnavailable' } }
@@ -4726,6 +4794,7 @@ components:
         stranded_stages: { type: array, items: { $ref: '#/components/schemas/WatchStrandedStage' } }
         dispatcher_blocked_stages: { type: array, items: { $ref: '#/components/schemas/WatchDispatcherBlockedStage' } }
         pending_amendments: { type: array, items: { $ref: '#/components/schemas/WatchPendingAmendment' } }
+        cross_campaign_overlap: { $ref: '#/components/schemas/WatchCrossCampaignOverlap' }
 
     WatchRunnerSnapshot:
       type: object
@@ -23313,7 +23382,10 @@ paths:
         reviews are measured against) are omitted from every non-chain read,
         a read that names the category included, BEFORE pagination; such a caller's
         `chain=true` read is refused `403 run_token_forbidden`. Operators are
-        unchanged.
+        unchanged. `watch_clearance_answered` (#6036, which names the
+        overlapping peer runs) is withheld from a run-bound caller on the same
+        footing, a read that names the category included; it stays readable
+        by the watch seat that acts on it.
       tags: [audit]
       parameters:
         - { name: run_id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
@@ -23936,7 +24008,13 @@ paths:
         `escape_recorded` (ADR-117 A1.6) are omitted even when the
         request names the category, BEFORE pagination. This one IS access
         control by subject;
-        operators are unchanged.
+        operators are unchanged. The same holds for `watch_clearance_answered`
+        (#6036): withheld from a run-bound caller, still readable by the
+        watch seat. RUN-LESS (no `run_id`) `crew_message_sent`,
+        `crew_message_delivered`, `crew_message_disposed` and
+        `crew_message_escalated` entries are also withheld from a run-bound
+        caller, category-named reads included; run-anchored crew rows are
+        unaffected.
 
         **Repository all stop rows (E116.1 / #5710).** The run-less
         global-chain categories `repository_all_stop_engaged` and

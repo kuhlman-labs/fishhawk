@@ -43,9 +43,14 @@ package server
 // own stages keep their dispatcher state and cause (stranded and
 // dispatcher-blocked stages, the awaiting block's state and refusal fields).
 //
-// Degrade. The campaign and run list reads fail the request (500). Every other
-// failed or unwired input is named in `unavailable` (read_failed or
-// unconfigured) and its derived section is OMITTED, never rendered empty; a
+// Degrade. A nil CampaignRepo or RunRepo answers 503 watch_status_unconfigured
+// before composition. The campaign and run list reads fail the request (500).
+// Every other failed or unwired input is named in `unavailable` (read_failed or
+// unconfigured) and its derived section is OMITTED, never rendered empty. The
+// one exception is cross_campaign_overlap (watch_status_overlap.go): a nil
+// ArtifactRepo, AuditRepo or ScopeAmendmentRepo is named in `unavailable`
+// (source cross_campaign_overlap, unconfigured) and the section is still
+// rendered with EVERY scanned run in unknown (scope_unresolved), never clear; a
 // failed concurrency, heartbeat, dispatch-hold or live-run stage read therefore
 // never yields a stranded stage (a failed stage read also omits
 // concurrency_groups), and a failed concurrency read never yields a
@@ -109,6 +114,9 @@ type watchStatusResponse struct {
 	HostDispatchers    *[]watchHostDispatcher       `json:"host_dispatchers,omitempty"`
 	MergeQueue         *[]watchQueueBase            `json:"merge_queue,omitempty"`
 	PendingAmendments  *[]watchPendingAmendmentView `json:"pending_amendments,omitempty"`
+	// CrossCampaignOverlap is the cross-campaign overlap section
+	// (watch_status_overlap.go).
+	CrossCampaignOverlap *watchClearanceStatusSection `json:"cross_campaign_overlap,omitempty"`
 	*watchStrandedSection
 	Unavailable []watchUnavailable `json:"unavailable"`
 }
@@ -547,6 +555,11 @@ func (s *Server) composeWatchStatus(ctx context.Context, sc watchReadScope) (*wa
 
 	// (8) Pending scope amendments on the visible live runs.
 	resp.PendingAmendments = c.pendingAmendments(live)
+
+	// (8b) Cross-campaign overlap over the visible live runs. It is fed
+	// resp.RunsTruncated: the local `truncated` was reassigned by
+	// listCampaigns (C1).
+	resp.CrossCampaignOverlap = c.watchClearanceStatusOverlap(live, resp.RunsTruncated, camps)
 
 	// (9) Stranded and dispatcher-blocked stages.
 	cands := make([]watchStrandedCandidate, 0, len(states))
