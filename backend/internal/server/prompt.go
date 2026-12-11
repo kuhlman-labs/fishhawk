@@ -2112,6 +2112,15 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 			conflictResolution = s.resolveConflictResolutionTrigger(r.Context(), runRow.ID, stage.ID)
 		}
 		if rendered := s.resolveFixupConcerns(r.Context(), runRow.ID, stage.ID); mergeCandidate == nil && len(rendered) > 0 {
+			// The decomposed-parent union reads its slice grants strictly
+			// (#6192 D96): a failed read REFUSES before this serve writes the
+			// obligations anchor below, rather than serve a union composed from
+			// a row whose stage lookup failed.
+			parentScope, err := s.decomposedParentFixupScope(r.Context(), runRow, approvedPlan, scopeFiles, removedScopeFiles)
+			if err != nil {
+				s.writeScopeApprovalUnreadable(w, r, runRow.ID, err)
+				return
+			}
 			trigger.FixupConcerns = rendered
 			// Routed reporting obligations (#2737) ride the same trigger, derived
 			// from the SAME newest stage-bound trigger entry — and this serve PINS
@@ -2121,8 +2130,7 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 			obligations, triggerSeq := s.resolveFixupReportObligations(r.Context(), runRow.ID, stage.ID, 0)
 			trigger.FixupReportObligations = fixupReportObligationsForPrompt(obligations)
 			s.recordFixupReportObligationsDeclared(r.Context(), runRow.ID, stage.ID, triggerSeq, obligations)
-			scopeFiles = s.decomposedParentFixupScope(r.Context(), runRow, approvedPlan, scopeFiles, removedScopeFiles)
-			scopeFiles = s.effectiveFixupScope(r.Context(), scopeFiles,
+			scopeFiles = s.effectiveFixupScope(r.Context(), parentScope,
 				s.resolveFixupAllowCreate(r.Context(), runRow.ID, stage.ID),
 				s.resolveApprovedScopeAmendments(r.Context(), runRow.ID, stage.ID))
 			// Inject the prior implement commit's diff (#1163) so the slim
@@ -3023,8 +3031,14 @@ func (s *Server) handleGetStagePromptRender(w http.ResponseWriter, r *http.Reque
 			// only the runner-facing serve pins the entry a review joins against.
 			obligations, _ := s.resolveFixupReportObligations(r.Context(), runRow.ID, stage.ID, 0)
 			trigger.FixupReportObligations = fixupReportObligationsForPrompt(obligations)
-			scopeFiles = s.decomposedParentFixupScope(r.Context(), runRow, approvedPlan, scopeFiles, removedScopeFiles)
-			scopeFiles = s.effectiveFixupScope(r.Context(), scopeFiles,
+			// The same strict decomposed-parent union as the dispatch path
+			// (#6192 D96): a failed slice-grant read refuses.
+			parentScope, err := s.decomposedParentFixupScope(r.Context(), runRow, approvedPlan, scopeFiles, removedScopeFiles)
+			if err != nil {
+				s.writeScopeApprovalUnreadable(w, r, runRow.ID, err)
+				return
+			}
+			scopeFiles = s.effectiveFixupScope(r.Context(), parentScope,
 				s.resolveFixupAllowCreate(r.Context(), runRow.ID, stage.ID),
 				s.resolveApprovedScopeAmendments(r.Context(), runRow.ID, stage.ID))
 			// Inject the prior implement commit's diff (#1163), identical
@@ -7893,8 +7907,11 @@ func appendRecoveryResumeReason(conditions, recoveryReason *string) *string {
 // writeSlashApprovalAudit) stamp stage_id unconditionally on every row the
 // server writes, so for a real approve this filter is decisive.
 //
-// The implement prompt's scope reads use approvalEntryStageIsPlanStrict
-// instead (#6192 D92), which refuses on a GetStage error.
+// The implement prompt's scope reads, including a decomposed parent's fix-up
+// slice-grant read, use approvalEntryStageIsPlanStrict instead (#6192 D92,
+// D96), which refuses on a GetStage error. This fail-open form serves no
+// scope: its callers are readApprovalScopeChannel's fail-open reads and the acceptance
+// amendment fold (acceptance_amendments.go), a verdict input.
 func (s *Server) approvalEntryStageIsPlan(ctx context.Context, entry *audit.Entry) bool {
 	isPlan, err := s.approvalEntryStageIsPlanStrict(ctx, entry)
 	if err != nil {
@@ -7979,7 +7996,9 @@ func (s *Server) approvalEntryStageIsPlanStrict(ctx context.Context, entry *audi
 // the implement prompt's scope (#6192 H1, D92): the add_scope_files,
 // remove_scope_files, add_scope_files_to_slice or move_scope_files_to_slice
 // read, on the run or on the DecomposedFrom / ParentRunID parent it inherits
-// from, or a failed GetStage lookup of a candidate row's stage. Both prompt
+// from, a decomposed parent's fix-up slice-grant read (D96,
+// parentSliceGrantRecords), or a failed GetStage lookup of a candidate row's
+// stage. Both prompt
 // endpoints refuse an implement stage on it (503 scope_approval_unreadable,
 // writeScopeApprovalUnreadable) rather than serve a scope composed from a
 // partial read: a missing removal, move or (through the would-empty guard)
@@ -8147,7 +8166,8 @@ func (s *Server) readApprovalAddScopeFiles(ctx context.Context, runID uuid.UUID,
 // function is what makes every consumer inherit it with no new call site to
 // miss. A run with no SliceIndex, or a slice with no recorded entry, unions
 // nothing and returns the identical result as before #2515. Every read is
-// fail-open here.
+// fail-open here: its callers (the shown set, the review baselines and trace
+// provenance) display or judge scope and serve none (#6192 D96).
 func (s *Server) resolveApprovalAddScopeFiles(ctx context.Context, runRow *run.Run) []string {
 	paths, _ := s.composeApprovalAddScopeFiles(ctx, runRow, false)
 	return paths
@@ -8230,7 +8250,11 @@ func (s *Server) resolveApprovalFlatAddScopeFiles(ctx context.Context, runRow *r
 // loadApprovalAddScopeFiles; the map is CANONICAL index-keyed form (the gate
 // canonicalises before recording), so the key is strconv.Itoa(slice_index).
 // Best-effort: WARN-logs and returns nil on any error. The implement prompt
-// reads the strict form (readApprovalSliceAddScopeFiles, #6192 D92).
+// reads the strict form (readApprovalSliceAddScopeFiles, #6192 D92), and so
+// does a decomposed parent's fix-up union (parentSliceGrantRecords strict,
+// D96). Its one remaining caller, the approve-time cap gate's
+// effectiveScopePathSet, counts headroom and serves no scope, so it stays
+// fail-open.
 //
 // A candidate row recorded off a PLAN stage is skipped (#2598,
 // approvalEntryStageIsPlan) and the scan continues to an older legitimate row.

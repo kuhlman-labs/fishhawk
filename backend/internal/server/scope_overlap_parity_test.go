@@ -683,16 +683,21 @@ type scopeParityFlakyAudit struct {
 	armed    bool
 	failCall int // 1-based; 0 disables the selector
 	calls    int
+	// selectRun, when set, restricts the per-call selector to reads of that
+	// run: only they are counted and only one of them fails.
+	selectRun uuid.UUID
 }
 
 func (f *scopeParityFlakyAudit) ListForRunByCategory(ctx context.Context, runID uuid.UUID, category string) ([]*audit.Entry, error) {
 	if category == "approval_submitted" {
-		f.calls++
 		if f.armed && runID == f.failRun {
 			return nil, errScopeParityAuditDown
 		}
-		if f.failCall > 0 && f.calls == f.failCall {
-			return nil, errScopeParityAuditDown
+		if f.selectRun == uuid.Nil || runID == f.selectRun {
+			f.calls++
+			if f.failCall > 0 && f.calls == f.failCall {
+				return nil, errScopeParityAuditDown
+			}
 		}
 	}
 	return f.feedbackAuditRepo.ListForRunByCategory(ctx, runID, category)
@@ -856,12 +861,15 @@ func TestClearanceResolveScope_DispatchRemovalReadFailsClosed(t *testing.T) {
 // sweepSingleReadFailures serves stage st on each surface once per read the
 // selector counts on a healthy serve, failing that ONE read alone. Each such
 // serve must either refuse with the typed 503 scope_approval_unreadable
-// (retryable, no scope_files, no leaked cause) or answer 200 with every served
-// path inside resolved (the healthy clearance set). It returns the refusal
-// messages, which name the failed read.
-func (w *scopeParityWorld) sweepSingleReadFailures(t *testing.T, r *run.Run, st *run.Stage, sel scopeParitySelector, resolved map[string]struct{}) []string {
+// (retryable, no scope_files, no leaked cause) or answer 200 with a NON-EMPTY
+// scope whose every path is inside resolved (the healthy clearance set). An
+// empty 200 fails the sweep: the runner treats an empty scope as unbounded
+// (runner/internal/gitops/commit.go), the widest serve there is (#6192 D96).
+// It returns each surface's refusal messages, which name the failed read, so
+// a caller asserts the refusal on dispatch and on render independently.
+func (w *scopeParityWorld) sweepSingleReadFailures(t *testing.T, r *run.Run, st *run.Stage, sel scopeParitySelector, resolved map[string]struct{}) map[string][]string {
 	t.Helper()
-	var refusals []string
+	refusals := map[string][]string{}
 	for _, surface := range []string{"dispatch", "render"} {
 		sel.reset(0)
 		if sv := w.serveOne(t, r, st, surface); sv.code != http.StatusOK {
@@ -897,8 +905,12 @@ func (w *scopeParityWorld) sweepSingleReadFailures(t *testing.T, r *run.Run, st 
 				if strings.Contains(sv.body, errScopeParityAuditDown.Error()) || strings.Contains(sv.body, errScopeParityStageDown.Error()) {
 					t.Errorf("%s read %d/%d: refusal leaks the read cause: %s", surface, k, n, sv.body)
 				}
-				refusals = append(refusals, env.Error.Message)
+				refusals[surface] = append(refusals[surface], env.Error.Message)
 			case http.StatusOK:
+				if len(sv.paths) == 0 {
+					t.Errorf("%s read %d/%d failed alone: the serve answered 200 with an EMPTY scope, which the runner treats as unbounded: %s",
+						surface, k, n, sv.body)
+				}
 				for _, path := range sv.paths {
 					if _, ok := resolved[path]; !ok {
 						t.Errorf("%s read %d/%d failed alone: the serve answered 200 with %s, MISSING from the resolved set %v (served %v)",
@@ -912,6 +924,18 @@ func (w *scopeParityWorld) sweepSingleReadFailures(t *testing.T, r *run.Run, st 
 		sel.reset(0)
 	}
 	return refusals
+}
+
+// assertScopeParityRefusalPerSurface requires a refusal naming read on EACH
+// surface independently: a refusal on one surface never stands in for the
+// other's (#6192 D96).
+func assertScopeParityRefusalPerSurface(t *testing.T, refusals map[string][]string, read string) {
+	t.Helper()
+	for _, surface := range []string{"dispatch", "render"} {
+		if !slices.ContainsFunc(refusals[surface], func(m string) bool { return strings.Contains(m, read) }) {
+			t.Errorf("%s: no single-read failure refused naming %q; %s refusals: %q", surface, read, surface, refusals[surface])
+		}
+	}
 }
 
 // TestClearanceResolveScope_DispatchApprovalReadsFailClosed is #6192 D92
@@ -1032,9 +1056,7 @@ func TestClearanceResolveScope_DispatchApprovalReadsFailClosed(t *testing.T) {
 			}
 
 			refusals := w.sweepSingleReadFailures(t, r, st, sel, resolved)
-			if !slices.ContainsFunc(refusals, func(m string) bool { return strings.Contains(m, a.read) }) {
-				t.Errorf("no single-read failure refused naming %q; refusals: %q", a.read, refusals)
-			}
+			assertScopeParityRefusalPerSurface(t, refusals, a.read)
 
 			// The retry after the transient error clears serves inside the
 			// resolved set.
@@ -1060,6 +1082,165 @@ func TestClearanceResolveScope_DispatchApprovalReadsFailClosed(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestClearanceResolveScope_ParentFixupGrantReadFailsClosed is #6192 D96
+// items 1-2 (concerns 6fe45c10, 63934bcc): a decomposed parent's fix-up
+// union reads its slice grants STRICTLY on both prompt surfaces.
+//
+// Fan-out parent P {top pkg/pg/top.go; sub0 pkg/pg/a.go; sub1 pkg/pg/b.go}
+// carries a plan-stage approval granting slice 0 pkg/pg/grant.yaml and a
+// NEWER legacy (pre-#2598) approve recorded on a REVIEW stage granting slice 1
+// pkg/pg/contested.go. Healthy, both the serve and the clearance positively
+// skip the review-stage row, so only pkg/pg/grant.yaml folds. P's implement
+// stage carries a routed fix-up, so its serve takes the parent union
+// (decomposedParentFixupScope).
+//
+//   - stage lookup: the selector fails ONLY a GetStage of the legacy row's
+//     stage, one lookup at a time. Each surface refuses 503
+//     scope_approval_unreadable naming the stage lookup. Fail-open, the
+//     failed lookup counts the row as a plan row and serves
+//     pkg/pg/contested.go and pkg/pg/contested_test.go, outside the resolved
+//     set.
+//   - list read: the selector fails one of P's approval_submitted reads at a
+//     time; each surface refuses naming the add_scope_files_to_slice read.
+//
+// After the retry (no failure) both surfaces serve inside the resolved set.
+// Counterfactual: decomposedParentFixupScope reading its grants with
+// strict=false turns both arms RED.
+func TestClearanceResolveScope_ParentFixupGrantReadFailsClosed(t *testing.T) {
+	const grant, contested, contestedTest = "pkg/pg/grant.yaml", "pkg/pg/contested.go", "pkg/pg/contested_test.go"
+	w := newScopeParityWorld(t)
+	p := w.planRun(t, &run.Run{}, clearanceScopePlan([]string{"pkg/pg/top.go"}, []string{"pkg/pg/a.go"}, []string{"pkg/pg/b.go"}),
+		map[string]any{"add_scope_files_to_slice": map[string][]string{"0": {grant}}})
+	legacy := w.addStage(p, run.StageTypeReview)
+	payload, _ := json.Marshal(map[string]any{"decision": "approve", "stage_id": legacy.ID.String(),
+		"add_scope_files_to_slice": map[string][]string{"1": {contested}}})
+	pid := p.ID
+	w.audit.byRunID[p.ID] = append(w.audit.byRunID[p.ID], &audit.Entry{ID: uuid.New(),
+		Category: "approval_submitted", RunID: &pid, Payload: payload, Sequence: 2})
+	pImpl := w.addStage(p, run.StageTypeImplement)
+	w.fixup(p, pImpl, nil)
+	w.child(t, p, scopeParityIdx(0), nil)
+	w.child(t, p, scopeParityIdx(1), nil)
+	stages := &scopeParityFlakyStages{promptRunRepo: w.rr, ids: map[uuid.UUID]bool{legacy.ID: true}}
+	w.s.cfg.RunRepo = stages
+	reads := &scopeParityFlakyAudit{feedbackAuditRepo: w.audit, selectRun: p.ID}
+	w.s.cfg.AuditRepo = reads
+
+	resolved, ev := w.s.clearanceResolveScope(context.Background(), p)
+	if ev != "" {
+		t.Fatalf("resolver evidence %q, want a resolved set", ev)
+	}
+	if _, ok := resolved[grant]; !ok {
+		t.Fatalf("fixture: the healthy resolved set %v lacks the plan-stage grant %s", scopeParitySorted(resolved), grant)
+	}
+	for _, path := range []string{contested, contestedTest} {
+		if _, ok := resolved[path]; ok {
+			t.Fatalf("fixture: the healthy resolved set %v holds %s; the arm needs it absent", scopeParitySorted(resolved), path)
+		}
+	}
+	for surface, sv := range w.serve(t, p, pImpl) {
+		if sv.code != http.StatusOK || !sv.fixup || !slices.Contains(sv.paths, grant) || slices.Contains(sv.paths, contested) {
+			t.Fatalf("fixture: healthy %s serve status %d fixup %v paths %v, want a 200 fix-up serving %s without %s",
+				surface, sv.code, sv.fixup, sv.paths, grant, contested)
+		}
+	}
+
+	t.Run("stage lookup", func(t *testing.T) {
+		refusals := w.sweepSingleReadFailures(t, p, pImpl, stages, resolved)
+		assertScopeParityRefusalPerSurface(t, refusals, "approval_submitted row's stage lookup failed")
+	})
+	t.Run("list read", func(t *testing.T) {
+		refusals := w.sweepSingleReadFailures(t, p, pImpl, reads, resolved)
+		assertScopeParityRefusalPerSurface(t, refusals, "the approval_submitted add_scope_files_to_slice read failed")
+	})
+
+	stages.reset(0)
+	reads.reset(0)
+	for surface, sv := range w.serve(t, p, pImpl) {
+		if sv.code != http.StatusOK {
+			t.Fatalf("retry %s: status %d, want 200: %s", surface, sv.code, sv.body)
+		}
+		if !slices.Contains(sv.paths, grant) {
+			t.Errorf("retry %s: served %v, want %s", surface, sv.paths, grant)
+		}
+		for _, path := range sv.paths {
+			if _, ok := resolved[path]; !ok {
+				t.Errorf("retry %s: served %s is MISSING from the resolved set %v", surface, path, scopeParitySorted(resolved))
+			}
+		}
+	}
+}
+
+// TestClearanceResolveScope_RecoveryChildParentReadsFailClosed is #6192 D96
+// item 3 (concerns 6fe45c10, 65af49aa): a recovery child R (ParentRunID only,
+// no approval row of its own) inherits its parent's approval through the
+// ParentRunID fallback of each strict read. P plans {pkg/rc/shared.yaml}
+// and approves add [pkg/rc/keep.yaml] and remove [pkg/rc/shared.yaml].
+//
+//   - list reads: the selector fails ONE of P's approval_submitted reads at a
+//     time. Each surface refuses naming the add_scope_files read and,
+//     separately, the remove_scope_files read. Fail-open, a missing add makes
+//     the removal would-empty (shared.yaml kept) and a missing removal serves
+//     shared.yaml; both are outside the resolved set.
+//   - stage lookup: the selector fails ONE GetStage of P's plan stage at a
+//     time; each surface refuses naming the stage lookup.
+//
+// The per-slice move and grant reads (move_scope_files_to_slice,
+// add_scope_files_to_slice) select on DecomposedFrom and SliceIndex, so R
+// issues neither on the ParentRunID hop: no refusal names them.
+func TestClearanceResolveScope_RecoveryChildParentReadsFailClosed(t *testing.T) {
+	const keep, shared = "pkg/rc/keep.yaml", "pkg/rc/shared.yaml"
+	w := newScopeParityWorld(t)
+	p := w.planRun(t, &run.Run{}, clearanceScopePlan([]string{shared}),
+		map[string]any{"add_scope_files": []string{keep}, "remove_scope_files": []string{shared}})
+	r := w.child(t, p, nil, nil)
+	st := w.addStage(r, run.StageTypeImplement)
+	planStages := map[uuid.UUID]bool{}
+	for _, s := range w.rr.stagesByRunID[p.ID] {
+		if s.Type == run.StageTypePlan {
+			planStages[s.ID] = true
+		}
+	}
+	stages := &scopeParityFlakyStages{promptRunRepo: w.rr, ids: planStages}
+	w.s.cfg.RunRepo = stages
+	reads := &scopeParityFlakyAudit{feedbackAuditRepo: w.audit, selectRun: p.ID}
+	w.s.cfg.AuditRepo = reads
+
+	resolved, ev := w.s.clearanceResolveScope(context.Background(), r)
+	if ev != "" {
+		t.Fatalf("resolver evidence %q, want a resolved set", ev)
+	}
+	if _, ok := resolved[shared]; ok {
+		t.Fatalf("fixture: the healthy resolved set %v holds the removed %s", scopeParitySorted(resolved), shared)
+	}
+
+	listRefusals := w.sweepSingleReadFailures(t, r, st, reads, resolved)
+	assertScopeParityRefusalPerSurface(t, listRefusals, "the approval_submitted add_scope_files read failed")
+	assertScopeParityRefusalPerSurface(t, listRefusals, "the approval_submitted remove_scope_files read failed")
+	reads.reset(0)
+	lookupRefusals := w.sweepSingleReadFailures(t, r, st, stages, resolved)
+	assertScopeParityRefusalPerSurface(t, lookupRefusals, "approval_submitted row's stage lookup failed")
+	stages.reset(0)
+	for surface, msgs := range listRefusals {
+		for _, m := range msgs {
+			if strings.Contains(m, "_to_slice") {
+				t.Errorf("%s: a recovery child refused on a per-slice read %q; the ParentRunID hop issues none", surface, m)
+			}
+		}
+	}
+
+	for surface, sv := range w.serve(t, r, st) {
+		if sv.code != http.StatusOK || !slices.Contains(sv.paths, keep) || slices.Contains(sv.paths, shared) {
+			t.Fatalf("retry %s: status %d paths %v, want 200 serving %s without %s: %s", surface, sv.code, sv.paths, keep, shared, sv.body)
+		}
+		for _, path := range sv.paths {
+			if _, ok := resolved[path]; !ok {
+				t.Errorf("retry %s: served %s is MISSING from the resolved set %v", surface, path, scopeParitySorted(resolved))
+			}
+		}
 	}
 }
 
