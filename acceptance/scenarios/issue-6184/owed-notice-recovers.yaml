@@ -1,14 +1,14 @@
 id: scenario:issue-6184/owed-notice-recovers
 statement: For both engines, a notice whose send fails 5 or more times stays owed and is delivered once the mailbox recovers, with no restart. Each failed attempt is a persisted row carrying attempt, error_class and retry_at, and no exhausted row is written.
 verify_hint: Rows on GET /v0/runs/{id}/audit (watch_act_notice, run_dispatch_hold_notice). Decided in the repository-local harness by RecoversAfterMaxAttempts.
-steps: 'Live: seed plan-gate-parked and mint an fhm_ token. GET /v0/runs/{run}/audit?category=watch_act_notice and ?category=run_dispatch_hold_notice both answer 200 with empty items (the preview has no watch acts or holds that would produce rows). Posture B in the sanctioned checkout 962dbd023: go test ./internal/server -run ''TestWatchActNotice|TestHoldNotice|…'' -v.'
+steps: 'Live: POST /v0/dev/fixtures {"scenario":"plan-gate-parked"}, then minted a run-bound fhm_ token (signing-key, dev/sign over ''{}'', mcp-token). GET /v0/runs/{run}/audit?category=watch_act_notice and ?category=run_dispatch_hold_notice both answered 200 with empty items. Posture B in the sanctioned checkout f1988384a: cd backend && go test ./internal/server -count=1 -v -run ''RecoversAfterMaxAttempts''.'
 assertions:
-    expected: Both engines keep a notice owed past 5 failures and deliver it after recovery with no restart; each failed row carries attempt, error_class and retry_at, and no exhausted row is written.
-    observed_at_record: TestWatchActNotice_RecoversAfterMaxAttempts and TestHoldNotice_RecoversAfterMaxAttempts PASS. TestFoldNotice_Table also passes.
-    repro_handle: cd backend && go test ./internal/server -run 'RecoversAfterMaxAttempts' -count=1 -v
+    expected: Both engines keep a notice owed past 5 failures and deliver it after recovery with no restart. Each failed row carries attempt, error_class and retry_at, and no exhausted row is written.
+    observed_at_record: TestWatchActNotice_RecoversAfterMaxAttempts and TestHoldNotice_RecoversAfterMaxAttempts PASS. Both categories are readable on the live target, which has no watch acts or holds to produce rows.
+    repro_handle: cd backend && go test ./internal/server -count=1 -run RecoversAfterMaxAttempts -v
 origin:
     issue: 6184
     pr: 6195
     run_id: ee676259-bd5e-414a-983c-a78e9d54d04c
-    head_sha: 962dbd0231572c59df6dd5ad4e6f2095e7571131
-    recorded_at: 2026-12-11T08:40:37Z
+    head_sha: f1988384af83290b4e32fa6f0b202d24f80033b3
+    recorded_at: 2026-12-11T09:52:51Z

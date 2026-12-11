@@ -1,14 +1,14 @@
 id: scenario:issue-6184/parked-act-floor-and-pair-read-bounded
 statement: 'A watch act whose owed pairs are all parked or inside durable backoff (retry_at in the future) does not pin the watch bulk-read floor: the floor advances to the oldest act that has a due, unparked owed pair, while newer notice traffic grows. Each per-obligation read is limited to 32 rows.'
 verify_hint: Decided in the repository-local harness by ParkedActDoesNotPinRead, AllParkedSkipsBulkRead, PerPairReadBounded and obligation_read_test.go.
-steps: 'Posture B: go test ./internal/server -run ''ParkedActDoesNotPinRead|DurableBackoffDoesNotPinFloor'' -v, and go test ./internal/audit -run Obligation -v.'
+steps: 'Posture B in the sanctioned checkout: cd backend && go test ./internal/server -count=1 -v -run ''ParkedActDoesNotPinRead|DurableBackoffDoesNotPinFloor'', and go test ./internal/audit -count=1 -v -run Obligation.'
 assertions:
     expected: Parked and in-backoff acts never pin the floor, and each per-obligation read is limited to 32 rows
-    observed_at_record: 'PASS: TestWatchActNoticeSweep_ParkedActDoesNotPinRead (covers AllParkedSkipsBulkRead) and TestWatchActNoticeSweep_DurableBackoffDoesNotPinFloor (approval C1: the floor rises above an act in backoff while newer traffic grows; once due, the pair is sent; every obligation read has Limit == noticeObligationReadLimit (32)). PASS: audit TestReadObligationRows_InvalidQueryRefusedBeforeSQL. The Postgres obligation_read tests were docker-denied.'
-    repro_handle: cd backend && go test ./internal/server -run 'ParkedActDoesNotPinRead|DurableBackoffDoesNotPinFloor' -count=1 -v
+    observed_at_record: TestWatchActNoticeSweep_ParkedActDoesNotPinRead (includes the AllParkedSkipsBulkRead assertion) and TestWatchActNoticeSweep_DurableBackoffDoesNotPinFloor (includes PerPairReadBounded, asserting Limit == noticeObligationReadLimit on every per-obligation read) PASS. TestReadObligationRows_InvalidQueryRefusedBeforeSQL PASS. The four Postgres-backed obligation_read_test.go cases could not start Postgres (Docker denied), so the SQL-level LIMIT was not exercised here.
+    repro_handle: cd backend && go test ./internal/server -count=1 -run 'ParkedActDoesNotPinRead|DurableBackoffDoesNotPinFloor' -v
 origin:
     issue: 6184
     pr: 6195
     run_id: ee676259-bd5e-414a-983c-a78e9d54d04c
-    head_sha: 962dbd0231572c59df6dd5ad4e6f2095e7571131
-    recorded_at: 2026-12-11T08:40:37Z
+    head_sha: f1988384af83290b4e32fa6f0b202d24f80033b3
+    recorded_at: 2026-12-11T09:52:51Z

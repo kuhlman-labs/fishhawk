@@ -1,14 +1,14 @@
 id: scenario:issue-6184/fresh-obligation-not-starved
 statement: 'Watch: while 250 older pairs fail every tick, a newer pair with a healthy mailbox is sent on the first tick after its 60 s grace. Hold (no grace): while 250 older obligations fail their claim append, a newer healthy obligation is sent within 2 ticks of its act.'
 verify_hint: The newer obligation's sent row on GET /v0/runs/{id}/audit. Decided by the FreshNotStarved tests (repository-local harness).
-steps: 'Posture B: go test ./internal/server -run ''TestWatchActNoticeSweep_FreshNotStarved|TestHoldSweep_FreshNotStarvedByFailingClaims'' -v.'
+steps: 'Posture B in the sanctioned checkout: cd backend && go test ./internal/server -count=1 -v -run ''TestWatchActNoticeSweep_FreshNotStarved|TestHoldSweep_FreshNotStarvedByFailingClaims''.'
 assertions:
     expected: 'Watch: the fresh pair is sent on the first tick after its grace. Hold: sent within 2 ticks.'
-    observed_at_record: Both PASS. The watch test seeds 250 failing due pairs and one fresh pair past its 60 s grace, and asserts the fresh pair is sent on that tick within noticeTickBudget attempts.
-    repro_handle: cd backend && go test ./internal/server -run FreshNotStarved -count=1 -v
+    observed_at_record: Both PASS.
+    repro_handle: cd backend && go test ./internal/server -count=1 -run FreshNotStarved -v
 origin:
     issue: 6184
     pr: 6195
     run_id: ee676259-bd5e-414a-983c-a78e9d54d04c
-    head_sha: 962dbd0231572c59df6dd5ad4e6f2095e7571131
-    recorded_at: 2026-12-11T08:40:37Z
+    head_sha: f1988384af83290b4e32fa6f0b202d24f80033b3
+    recorded_at: 2026-12-11T09:52:51Z

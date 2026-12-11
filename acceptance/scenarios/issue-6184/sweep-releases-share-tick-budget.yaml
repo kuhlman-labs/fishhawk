@@ -1,13 +1,13 @@
 id: scenario:issue-6184/sweep-releases-share-tick-budget
 statement: 'Hold releases committed by the sweep deliver their notices through the tick scheduler, not outside the budget: 250 sweep-committed releases give 200 sends in tick 1 and the remaining 50 in tick 2.'
-steps: 'Posture B: go test ./internal/server -run TestHoldSweep_ReleasesOverBudgetUseScheduler -v.'
+steps: 'Posture B in the sanctioned checkout: cd backend && go test ./internal/server -count=1 -v -run TestHoldSweep_ReleasesOverBudgetUseScheduler.'
 assertions:
     expected: 200 sends in tick 1 and 50 in tick 2
-    observed_at_record: PASS. The test commits 250 releases through the real evaluator, asserts exactly 200 release sends in tick 1 (no detached spawn) with 50 deferred, and the remaining 50 in tick 2.
-    repro_handle: cd backend && go test ./internal/server -run TestHoldSweep_ReleasesOverBudgetUseScheduler -count=1 -v
+    observed_at_record: PASS
+    repro_handle: cd backend && go test ./internal/server -count=1 -run TestHoldSweep_ReleasesOverBudgetUseScheduler -v
 origin:
     issue: 6184
     pr: 6195
     run_id: ee676259-bd5e-414a-983c-a78e9d54d04c
-    head_sha: 962dbd0231572c59df6dd5ad4e6f2095e7571131
-    recorded_at: 2026-12-11T08:40:37Z
+    head_sha: f1988384af83290b4e32fa6f0b202d24f80033b3
+    recorded_at: 2026-12-11T09:52:51Z

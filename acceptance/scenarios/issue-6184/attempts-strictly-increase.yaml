@@ -1,14 +1,14 @@
 id: scenario:issue-6184/attempts-strictly-increase
 statement: When another caller claims and fails between a caller's pre-read and its lock, the persisted attempts strictly increase and each retry_at uses its own attempt's backoff.
 verify_hint: The attempt and retry_at values on GET /v0/runs/{id}/audit. Decided by AttemptsMonotonicUnderInterleaving and StampedAttemptOnPostgres (repository-local harness).
-steps: 'Posture B: go test ./internal/server -run ''AttemptsMonotonicUnderInterleaving|TestNoticeClaim_StampedAttemptFromLockedRead'' -v.'
+steps: 'Posture B in the sanctioned checkout: cd backend && go test ./internal/server -count=1 -v -run ''AttemptsMonotonicUnderInterleaving|TestNoticeClaim_StampedAttemptFromLockedRead''.'
 assertions:
     expected: Persisted attempts strictly increase, and each retry_at uses its own attempt's backoff
-    observed_at_record: TestWatchActNotice_AttemptsMonotonicUnderInterleaving, TestHoldNotice_AttemptsMonotonicUnderInterleaving and TestNoticeClaim_StampedAttemptFromLockedRead PASS. The hold test asserts retry_at = stamp + noticeRetryBackoff(attempt) for attempts 2 and 3. No test named StampedAttemptOnPostgres exists; the stamped path is covered by StampedAttemptFromLockedRead.
-    repro_handle: cd backend && go test ./internal/server -run AttemptsMonotonicUnderInterleaving -count=1 -v
+    observed_at_record: Watch and hold AttemptsMonotonicUnderInterleaving and TestNoticeClaim_StampedAttemptFromLockedRead PASS. No test named StampedAttemptOnPostgres exists; the stamped-path unit test covers it.
+    repro_handle: cd backend && go test ./internal/server -count=1 -run 'AttemptsMonotonic|StampedAttempt' -v
 origin:
     issue: 6184
     pr: 6195
     run_id: ee676259-bd5e-414a-983c-a78e9d54d04c
-    head_sha: 962dbd0231572c59df6dd5ad4e6f2095e7571131
-    recorded_at: 2026-12-11T08:40:37Z
+    head_sha: f1988384af83290b4e32fa6f0b202d24f80033b3
+    recorded_at: 2026-12-11T09:52:51Z
