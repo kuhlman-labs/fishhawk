@@ -28,7 +28,13 @@ package server
 // (linked run, pause-reason run, amendment lineage, queue entry) in ANOTHER
 // repository also passes the request's repoFilter, the repository-visibility
 // half of requireRunAccount readAccess (runRowVisible); a filter fault fails
-// closed and names repository_visibility. Every concurrency block
+// closed and names repository_visibility. Every run dispatch hold
+// (runs[].dispatch_hold, items[].awaiting.dispatch_hold) is rendered through
+// forViewer(runRowVisible): an inherited hold whose held ancestor fails that
+// predicate is exactly {held, inherited} (E116.46 / #6198); plan_gate keeps
+// the unredacted hold for its presence decision only, and every
+// dispatch_hold_until_merged unavailable entry is derived from the projected
+// hold. Every concurrency block
 // passes watchRedactConcurrency, so a holder outside this repository's
 // visible live runs is a count, never an id.
 //
@@ -439,13 +445,20 @@ func (s *Server) composeWatchStatus(ctx context.Context, sc watchReadScope) (*wa
 			if err != nil {
 				failHold(watchUnavailable{Source: watchSourceDispatchHold, Reason: watchReasonReadFailed, RunID: r.ID.String()})
 			}
+			// The viewer's projection (E116.46 / #6198): an inherited hold
+			// whose held ancestor this caller could not GET directly
+			// (runRowVisible) renders redacted as {held, inherited}. It is
+			// never nil for a held run, so the stranded classifier below
+			// still sees the run as held.
+			projected := hold.forViewer(c.runRowVisible)
 			// An unknown until_merged target keeps the hold (fails toward
 			// held), so the stranded lists stay evaluable: addUnavailable,
-			// not failHold.
-			if u := watchUntilMergedUnavailable(r.ID, hold); u != nil {
+			// not failHold. Derived from the PROJECTED hold, so a hidden
+			// ancestor's unknown target names nothing.
+			if u := watchUntilMergedUnavailable(r.ID, projected); u != nil {
 				c.addUnavailable(*u)
 			}
-			ls.hold = hold
+			ls.hold = projected
 			clear, err := c.latestHoldClear(r)
 			if err != nil {
 				failHold(watchUnavailable{Source: watchSourceDispatchHold, Reason: watchReasonReadFailed, RunID: r.ID.String()})
@@ -738,8 +751,9 @@ func (c *watchComposer) composeItems(cp *campaign.Campaign, items []*campaign.It
 			out = append(out, wi)
 			continue
 		}
-		// The no-write variant: its dispatch hold is the pure projection.
-		wi.Awaiting = c.s.campaignItemAwaitingProjected(c.ctx, cp, it, true, pending, c.loader)
+		// The no-write variant: its dispatch hold is the pure projection,
+		// rendered through runRowVisible (E116.46 / #6198).
+		wi.Awaiting = c.s.campaignItemAwaitingProjected(c.ctx, cp, it, true, pending, c.loader, c.runRowVisible)
 		if c.seat {
 			watchWithholdAwaitingHostCounts(wi.Awaiting)
 		}
@@ -788,10 +802,15 @@ func (c *watchComposer) itemPlanGate(r *run.Run) *watchPlanGate {
 	} else {
 		// The PURE projection (#4762): the watch status writes nothing.
 		hold, holdErr = c.s.projectRunDispatchHold(c.ctx, r)
-		if u := watchUntilMergedUnavailable(r.ID, hold); u != nil {
+		// until_merged unavailable entries come from the VIEWER's projection
+		// (E116.46 / #6198), so a hidden ancestor's unknown target names
+		// nothing.
+		if u := watchUntilMergedUnavailable(r.ID, hold.forViewer(c.runRowVisible)); u != nil {
 			c.addUnavailable(*u)
 		}
 	}
+	// The presence decision keeps the UNREDACTED hold: a hidden ancestor's
+	// hold still suppresses plan_gate, which renders no hold field.
 	gate, u := watchItemPlanGate(r.ID, stages, hold, holdErr)
 	if u != nil {
 		c.addUnavailable(*u)
