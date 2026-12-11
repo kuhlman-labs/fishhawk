@@ -359,6 +359,16 @@ func TestNewAuditRepository_WiredRepoKeepsEveryCapability(t *testing.T) {
 	if _, ok := repo.(audit.GuardedChainAppender); !ok {
 		t.Error("wired audit repository lost audit.GuardedChainAppender (waive-proposal propose/confirm/reject would answer 503)")
 	}
+	// #6184: every notice-obligation claim stamps its attempt under the run
+	// lock through this capability, and every per-obligation notice read is
+	// bounded through ObligationReader. Dropping either puts the notice
+	// engines on their fallbacks (a pre-read attempt hint, an unbounded read).
+	if _, ok := repo.(audit.GuardedStampAppender); !ok {
+		t.Error("wired audit repository lost audit.GuardedStampAppender (notice claims would lose the locked attempt stamp)")
+	}
+	if _, ok := repo.(audit.ObligationReader); !ok {
+		t.Error("wired audit repository lost audit.ObligationReader (per-obligation notice reads would be unbounded)")
+	}
 }
 
 // TestNewAuditRepository_GuardedWaiveIndexes drives the wired repository's
