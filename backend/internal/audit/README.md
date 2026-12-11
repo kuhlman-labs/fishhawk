@@ -660,13 +660,38 @@ next `After` until a short page (`TestReadAfterSequence_AscendingPagesComplete`:
 each returned once). There is no time window. A sweep that pages every
 matching row from `After` 0 each tick reads cost linear in all rows of the
 registered categories (the actor prefix filters within them); this read adds
-no index. The act-notice sweep sets aside, in memory until restart, only a
-pair whose recipient run does not exist (the run store answers
-`run.ErrNotFound` after its claim append failed) on `holdNoticeMaxAttempts`
-consecutive passes, so a recipient with no run row cannot keep its act open
-and its notice rows re-read every tick. Every other claim append failure (a
-write outage, a timeout, a read-only failover) stays retryable, counts toward
-nothing and is delivered once the writes recover.
+no index. The act-notice sweep's notice read starts at a FLOOR: the lowest
+open act with an owed pair that is not waiting in its in-memory park cache
+(parked after a claim-append failure, `lease_short` or a missing recipient,
+or inside a durable `retry_at` backoff). A waiting pair is read per
+obligation once due (the bounded obligation read below), so neither a
+recipient with no run row nor a long backoff pins the floor, and when every
+owed pair is waiting the bulk read is skipped. Every claim-append failure (a
+write outage, a timeout, a read-only failover) stays owed and is retried on
+the park ladder once the writes recover (`server/notice_obligation.go`).
+
+## Obligation read (`ObligationReader`, #6184)
+
+`ObligationReader.ReadObligationRows(ctx, ObligationQuery{RunID, Category,
+ActSequence, Recipient, Limit})` (`obligation_read.go`) returns one notice
+obligation's newest `Limit` rows above its act, ascending: `run_id`,
+`category`, `sequence > act`, the payload's `act_sequence` and, when set, its
+`recipient`. It is a per-run pool read on `audit_entries_run_seq_idx` (no
+migration, no `row_security` change, like the `ListForRunByCategory` it
+replaces). A nil run, an empty category, `ActSequence <= 0` or `Limit`
+outside 1..`SequenceReadMaxLimit` is `ErrInvalidObligationQuery` before any
+query. The tx-bound guard reader answers it for the locked run only
+(`ErrGuardReaderRunScope` otherwise). The decorator forwards it. Callers
+without the capability filter `ListForRunByCategory` the same way in Go.
+
+## Stamped guarded append (`GuardedStampAppender`, #6184)
+
+`AppendChainedGuardedStamped(ctx, p, stamp)` is `AppendChainedGuarded` whose
+payload is built under the run-row lock: the stamp runs on the locked
+transaction's reader and returns the payload, so a notice claim persists the
+attempt derived from the LOCKED read. A stamp error is returned unwrapped and
+nothing is written; a nil stamp is `ErrNilAppendStamp`. It shares the
+guarded append's lock and reader core. The decorator forwards and indexes it.
 
 **Never persist a watermark.** `sequence` is a BIGSERIAL: values are
 allocated at insert but transactions commit in any order, so a row with a

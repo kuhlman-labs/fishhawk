@@ -13,25 +13,47 @@ package server
 // verb, the walk or the traffic-independent sweep) finds the obligation again.
 //
 // Protocol, per (act_sequence, recipient), each step a row on the held run's
-// chain (run_dispatch_hold_notice):
+// chain (run_dispatch_hold_notice): the SHARED notice-obligation model of
+// notice_obligation.go (#6184: OWED / SENT / REFUSED, the delivery contract,
+// the lease rule, the read and park bounds, the D60 Q2 legacy fold). Every
+// claim and outcome row carries the obligation's dedupe_key (holdNoticeKey),
+// also written into the notice's detail.
 //
-//  1. CLAIM: a guarded append of phase claimed, refused under the run-row lock
-//     when the obligation has a sent or exhausted row, a claim younger than
-//     holdNoticeClaimLease with no outcome, a FAILED attempt still inside its
-//     retry backoff (holdNoticeRetryBackoff: 30 s, 1 m, 2 m, 4 m after
-//     attempts 1-4, from the failed claim's time), or holdNoticeMaxAttempts
-//     claims.
-//  2. SEND: only after a winning claim. A *crewmessage.ProjectionError counts
-//     as sent (the chain entry committed; re-sending would record it twice).
-//  3. OUTCOME: phase sent (crew_sequence) or phase failed (error_class).
+//  1. PRE-READ: the obligation's newest noticeObligationReadLimit rows above
+//     the act for the recipient (s.noticeRows), under one noticeClaimTimeout
+//     context that also covers the claim. SENT or REFUSED is terminal; an
+//     obligation inside its retryAt reports Due. A LEGACY obligation (a
+//     pre-#6184 exhausted row, folded OWED) is delivered like any other: a
+//     terminal held run is notified as today (approval condition C2).
+//  2. CLAIM: noticeClaim, which derives the attempt under the held run's
+//     run-row lock and refuses a sent, refused or not-yet-due obligation
+//     (noticeClaimAdmits); there is no attempt-count bound.
+//  3. SEND: only after a winning claim, under noticeSendBudget(claim stamp,
+//     now); below noticeMinSendWindow a failed lease_short row (with
+//     retry_at) is written instead. A *crewmessage.ProjectionError counts as
+//     sent (the chain entry committed; re-sending would record it twice).
+//  4. OUTCOME: phase sent (crew_sequence); phase refused for message_invalid
+//     (logged at ERROR, never retried); phase failed (error_class, retry_at =
+//     stamp + noticeRetryBackoff(attempt)) for every other failure, which
+//     stays owed under capped backoff. The outcome append runs on
+//     noticeOutcomeContext; if it fails, the obligation reports claimed with
+//     Due = stamp + max(lease, backoff).
 //
-// A lost claim sends nothing. Delivery is AT-LEAST-ONCE, never exactly-once:
-// Mailbox.Send owns its own transaction, so a crash after a committed send and
-// before its outcome row leaves a claim with no outcome, and once the lease
-// passes the next caller claims and sends again (#5714 condition Q4). After
-// holdNoticeMaxAttempts claims with no sent row the obligation is EXHAUSTED:
-// one phase exhausted row names it (the surfaced state) and a WARN is logged.
+// A lost claim sends nothing. Delivery is AT-LEAST-ONCE with a stable
+// dedupe_key, never exactly-once: Mailbox.Send owns its own transaction, so a
+// crash after a committed send and before its outcome row leaves a claim with
+// no outcome, and once its lease and backoff pass the next caller claims and
+// sends again (#5714 condition Q4).
 //
+// PATHS. Outside the sweep each trigger runs ONE pass over the run's own
+// obligations (at most 2 per act): the verb and the clearance commit inline
+// per committed act; a walk-committed release and a walk read finding a due
+// obligation (retryHoldNoticesIfOwed) detached (deliverHoldNoticesDetached,
+// holdNoticeDetachedBudget). The sweep (run_dispatch_hold_watch_sweep.go)
+// marks its context sweep-owned, so a release it commits spawns no detached
+// pass: its own scheduler delivers it within the tick budget. Across all
+// callers the guard admits one claim per obligation per due window.
+
 // CONTENT (#5714 condition Q3). The OPERATOR notice is run-anchored (the crew
 // schema admits only a run anchor for the operator recipient), and a run-bound
 // reader of the held run can read that lane. It therefore carries the act's
@@ -119,10 +141,6 @@ var holdNoticeBeforeClaim func(ctx context.Context, runID uuid.UUID, actSequence
 // append; nothing was claimed, so no attempt is spent.
 var errHoldNoticeUnavailable = errors.New("dispatch hold notice: needs the crew mailbox and the audit repository's guarded append")
 
-// errHoldNoticeClaimLost: the claim guard refused (sent, exhausted, an
-// in-lease claim, or the attempt cap). Nothing is sent.
-var errHoldNoticeClaimLost = errors.New("dispatch hold notice: claim lost")
-
 // holdNoticeObligation is one notice owed for an act row.
 type holdNoticeObligation struct {
 	ActSequence int64
@@ -137,18 +155,28 @@ type holdNoticeObligation struct {
 	Episode *audit.Entry
 }
 
-// holdNoticeDelivery is one obligation's state after a deliverHoldNotices
-// pass. Phase is sent, exhausted, failed, claimed (in flight on another
-// caller) or empty (nothing attempted, e.g. unavailable).
+// holdNoticeDelivery is one obligation's state after a pass. Phase is sent or
+// refused (terminal), failed or claimed (owed; Due is the next admissible
+// claim), lost (the guard refused a claim), or empty (nothing claimed: a read
+// failure or a claim-append failure).
 type holdNoticeDelivery struct {
 	ActSequence  int64
 	Recipient    string
 	Phase        string
 	CrewSequence int64
+	// Due is when the owed obligation is next claimable; zero means now.
+	Due time.Time
+	// Won reports this pass appended a claim.
+	Won bool
+	// LeaseShort reports the won claim's send window was below
+	// noticeMinSendWindow: a failed lease_short row was written, nothing sent.
+	LeaseShort bool
+	// ClaimErr is the claim's guarded-append failure (not a guard refusal).
+	ClaimErr error
 }
 
 // holdNoticeReport is a deliverHoldNotices pass's result. Outstanding counts
-// the obligations neither sent nor exhausted; NextDue is the earliest instant
+// the obligations neither sent nor refused; NextDue is the earliest instant
 // a further pass can make progress on one (zero when none is outstanding).
 type holdNoticeReport struct {
 	Deliveries  []holdNoticeDelivery
@@ -320,7 +348,9 @@ func holdNoticeSummary(ob holdNoticeObligation) string {
 
 // holdNoticeMessage builds the crew-message-v1 document for ob on heldRun.
 // The operator notice carries the reason inline and NO cross-run detail
-// (condition Q3); the watch notice is repository-anchored.
+// (condition Q3); the watch notice is repository-anchored. The detail's last
+// line is the obligation's dedupe_key, whose ids (the held run and the act
+// sequence) are already the evidence.
 func holdNoticeMessage(ob holdNoticeObligation, heldRun *run.Run) ([]byte, *uuid.UUID, error) {
 	msg := crewmessage.Message{
 		SchemaVersion: crewmessage.SchemaVersion,
@@ -328,7 +358,7 @@ func holdNoticeMessage(ob holdNoticeObligation, heldRun *run.Run) ([]byte, *uuid
 		SenderRole:    holdNoticeSenderRole(ob.ActorSubject, ob.Episode),
 		Payload: crewmessage.Payload{
 			Summary: holdNoticeSummary(ob),
-			Detail:  "actor: " + ob.ActorSubject + "\nreason: " + ob.Reason,
+			Detail:  noticeDetailWithKey("actor: "+ob.ActorSubject+"\nreason: "+ob.Reason, holdNoticeKey(heldRun.ID, ob.ActSequence, ob.Recipient)),
 		},
 		Evidence: []crewmessage.EvidenceReference{
 			{Kind: crewmessage.EvidenceAuditEntry, Ref: strconv.FormatInt(ob.ActSequence, 10)},
@@ -351,22 +381,10 @@ func holdNoticeMessage(ob holdNoticeObligation, heldRun *run.Run) ([]byte, *uuid
 	return raw, account, err
 }
 
-// holdNoticeState is one obligation's protocol state read from notice rows.
-type holdNoticeState struct {
-	sent, exhausted bool
-	crewSequence    int64
-	claims          int
-	// pendingClaimAt is the newest claim with no outcome, zero when none.
-	pendingClaimAt time.Time
-	failed         bool
-	// retryAt is the end of the newest FAILED attempt's retry backoff: no
-	// claim is admitted before it. Zero when no attempt failed.
-	retryAt time.Time
-}
-
-// holdNoticeRetryBackoff is the spacing after FAILED attempt n:
+// holdNoticeRetryBackoff is the DELAY ESCALATION's spacing after FAILED
+// attempt n (run_dispatch_hold_delay.go only, until #6190):
 // holdNoticeRetryBackoffBase*2^(n-1) for n in 1..holdNoticeMaxAttempts-1, and
-// none after the last attempt (its failure exhausts the obligation).
+// none after the last attempt. A hold notice uses noticeRetryBackoff.
 func holdNoticeRetryBackoff(attempt int) time.Duration {
 	if attempt < 1 || attempt >= holdNoticeMaxAttempts {
 		return 0
@@ -374,79 +392,56 @@ func holdNoticeRetryBackoff(attempt int) time.Duration {
 	return holdNoticeRetryBackoffBase << (attempt - 1)
 }
 
-// holdNoticeRetryDue is when the attempt claimed at claimedAt may be retried
-// after it FAILED.
+// holdNoticeRetryDue is when the DELAY ESCALATION attempt claimed at
+// claimedAt may be retried after it FAILED (run_dispatch_hold_delay.go only).
 func holdNoticeRetryDue(claimedAt time.Time, attempt int) time.Time {
 	return claimedAt.Add(holdNoticeRetryBackoff(attempt))
 }
 
-// holdNoticeStateOf folds the notice rows for (actSequence, recipient).
-func holdNoticeStateOf(rows []*audit.Entry, actSequence int64, recipient string) holdNoticeState {
-	var st holdNoticeState
-	outcome := map[int64]bool{}
-	failed := map[int64]bool{}
-	type claim struct {
-		seq     int64
-		at      time.Time
-		attempt int
-	}
-	var claims []claim
-	for _, e := range rows {
-		var p dispatchHoldNoticePayload
-		if !decodeHoldPayload(e, &p) || p.ActSequence != actSequence || p.Recipient != recipient {
-			continue
-		}
-		switch p.Phase {
-		case holdNoticePhaseClaimed:
-			attempt := p.Attempt
-			if attempt < 1 {
-				attempt = len(claims) + 1
-			}
-			claims = append(claims, claim{e.Sequence, e.Timestamp, attempt})
-		case holdNoticePhaseSent:
-			st.sent, st.crewSequence = true, p.CrewSequence
-			outcome[p.ClaimSequence] = true
-		case holdNoticePhaseFailed:
-			st.failed = true
-			outcome[p.ClaimSequence] = true
-			failed[p.ClaimSequence] = true
-		case holdNoticePhaseExhausted:
-			st.exhausted = true
-		}
-	}
-	st.claims = len(claims)
-	for _, c := range claims {
-		if !outcome[c.seq] && c.at.After(st.pendingClaimAt) {
-			st.pendingClaimAt = c.at
-		}
-		if failed[c.seq] {
-			if due := holdNoticeRetryDue(c.at, c.attempt); due.After(st.retryAt) {
-				st.retryAt = due
-			}
-		}
-	}
-	return st
+// holdNoticeStateOf folds the notice rows for (actSequence, recipient)
+// through the shared model (foldNotice).
+func holdNoticeStateOf(rows []*audit.Entry, actSequence int64, recipient string) noticeState {
+	return foldNotice(noticeRowsOf(rows, CategoryRunDispatchHoldNotice, actSequence, recipient))
+}
+
+// holdNoticeQuery is one obligation's bounded read: the held run's notice
+// rows above the act for recipient, newest noticeObligationReadLimit.
+func holdNoticeQuery(heldRun uuid.UUID, ob holdNoticeObligation) audit.ObligationQuery {
+	return audit.ObligationQuery{RunID: heldRun, Category: CategoryRunDispatchHoldNotice, ActSequence: ob.ActSequence,
+		Recipient: ob.Recipient, Limit: noticeObligationReadLimit}
 }
 
 // holdNoticesOwed reports whether any obligation the chain (sets, clears and
-// renewals) derives is OWED in notices: neither sent nor exhausted. That is an
+// renewals) derives is OWED in notices: neither sent nor refused. That is an
 // obligation never claimed, a claim with no outcome yet (in flight here or on
-// another caller, or a send-committed crash), or a failed outcome still under
-// holdNoticeMaxAttempts (the cap's next pass records it exhausted).
+// another caller, or a send-committed crash), or a failed outcome under its
+// capped backoff (a legacy exhausted row reopens it, D60 Q2).
 //
-// due is the earliest instant a pass can progress an owed obligation: the end
-// of its retry backoff for a failed attempt still inside it, else now. The
-// callers treat a due after now as a DEADLINE: the obligation stays owed
-// (the run is never settled past it) but no pass is spent on it before then.
+// due is the earliest instant a pass can progress an owed obligation: its
+// retryAt (a failed attempt's backoff end, or an unanswered claim's lease
+// and backoff end) when that is in the future, else now. The callers treat a
+// due after now as a DEADLINE: the obligation stays owed (the run is never
+// settled past it) but no pass is spent on it before then.
 func holdNoticesOwed(sets, clears, renewals, notices []*audit.Entry, now time.Time) (owed bool, due time.Time) {
+	return holdNoticesOwedParked(uuid.Nil, sets, clears, renewals, notices, now, nil)
+}
+
+// holdNoticesOwedParked is holdNoticesOwed with the sweep's park cache: a
+// parked obligation not yet due is due at its park entry's due.
+func holdNoticesOwedParked(runID uuid.UUID, sets, clears, renewals, notices []*audit.Entry, now time.Time, park *noticeParkCache) (owed bool, due time.Time) {
 	for _, ob := range holdNoticeObligations(sets, clears, renewals) {
 		st := holdNoticeStateOf(notices, ob.ActSequence, ob.Recipient)
-		if st.sent || st.exhausted {
+		if !st.owed() {
 			continue
 		}
 		at := now
-		if st.pendingClaimAt.IsZero() && now.Before(st.retryAt) {
+		if now.Before(st.retryAt) {
 			at = st.retryAt
+		}
+		if park != nil {
+			if e, ok := park.lookup(holdNoticeKey(runID, ob.ActSequence, ob.Recipient)); ok && e.due.After(at) {
+				at = e.due
+			}
 		}
 		if !owed || at.Before(due) {
 			due = at
@@ -456,256 +451,299 @@ func holdNoticesOwed(sets, clears, renewals, notices []*audit.Entry, now time.Ti
 	return owed, due
 }
 
-// deliverHoldNotices derives runID's notice obligations and runs the claim /
-// send / outcome protocol for each outstanding one. Terminal runs are NOT
-// skipped. A per-obligation failure is logged and recorded as phase failed;
-// the returned error is reserved for a pass that could not read the chain or
-// has no mailbox / guarded append (errHoldNoticeUnavailable).
-func (s *Server) deliverHoldNotices(ctx context.Context, runID uuid.UUID) (holdNoticeReport, error) {
-	var rep holdNoticeReport
+// holdNoticeRunView is one held run's notice candidates: the terminal
+// deliveries, and the OWED obligations with their folded state, read from
+// one per-run notice read (linear in the run's notice rows).
+type holdNoticeRunView struct {
+	runID      uuid.UUID
+	heldRun    *run.Run
+	deliveries []holdNoticeDelivery
+	open       []holdNoticeOwed
+}
+
+// holdNoticeOwed is one owed obligation and its folded state.
+type holdNoticeOwed struct {
+	ob holdNoticeObligation
+	st noticeState
+}
+
+// holdNoticeCandidates reads runID's chain, derives its obligations and
+// folds each from one notice read. With an owed obligation it also reads the
+// held run (the notice's anchor), once for the run. Terminal runs are NOT
+// skipped. The error is a chain or held-run read failure, or no audit
+// repository (errHoldNoticeUnavailable); a run-read failure still returns the
+// owed obligations in view.open.
+func (s *Server) holdNoticeCandidates(ctx context.Context, runID uuid.UUID) (holdNoticeRunView, error) {
+	v := holdNoticeRunView{runID: runID}
 	if s.cfg.AuditRepo == nil {
-		return rep, errHoldNoticeUnavailable
+		return v, errHoldNoticeUnavailable
 	}
 	read := s.cfg.AuditRepo
 	sets, err := read.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldSet)
 	if err != nil {
-		return rep, fmt.Errorf("list %s: %w", CategoryRunDispatchHoldSet, err)
+		return v, fmt.Errorf("list %s: %w", CategoryRunDispatchHoldSet, err)
 	}
 	clears, err := read.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldCleared)
 	if err != nil {
-		return rep, fmt.Errorf("list %s: %w", CategoryRunDispatchHoldCleared, err)
+		return v, fmt.Errorf("list %s: %w", CategoryRunDispatchHoldCleared, err)
 	}
 	renewals, err := read.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldRenewed)
 	if err != nil {
-		return rep, fmt.Errorf("list %s: %w", CategoryRunDispatchHoldRenewed, err)
+		return v, fmt.Errorf("list %s: %w", CategoryRunDispatchHoldRenewed, err)
 	}
 	obligations := holdNoticeObligations(sets, clears, renewals)
 	if len(obligations) == 0 {
-		return rep, nil
+		return v, nil
 	}
 	notices, err := read.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldNotice)
 	if err != nil {
-		return rep, fmt.Errorf("list %s: %w", CategoryRunDispatchHoldNotice, err)
+		return v, fmt.Errorf("list %s: %w", CategoryRunDispatchHoldNotice, err)
 	}
-	now := s.nowFunc().UTC()
-	var open []holdNoticeObligation
 	for _, ob := range obligations {
 		st := holdNoticeStateOf(notices, ob.ActSequence, ob.Recipient)
 		switch {
 		case st.sent:
-			rep.Deliveries = append(rep.Deliveries, holdNoticeDelivery{ob.ActSequence, ob.Recipient, holdNoticePhaseSent, st.crewSequence})
-		case st.exhausted:
-			rep.Deliveries = append(rep.Deliveries, holdNoticeDelivery{ob.ActSequence, ob.Recipient, holdNoticePhaseExhausted, 0})
+			v.deliveries = append(v.deliveries, holdNoticeDelivery{ActSequence: ob.ActSequence, Recipient: ob.Recipient,
+				Phase: holdNoticePhaseSent, CrewSequence: st.crewSequence})
+		case st.refused:
+			v.deliveries = append(v.deliveries, holdNoticeDelivery{ActSequence: ob.ActSequence, Recipient: ob.Recipient, Phase: noticePhaseRefused})
 		default:
-			open = append(open, ob)
+			v.open = append(v.open, holdNoticeOwed{ob: ob, st: st})
 		}
 	}
-	if len(open) == 0 {
-		return rep, nil
+	if len(v.open) == 0 {
+		return v, nil
 	}
-	sender := holdNoticeMailbox(s)
-	ga, guarded := s.cfg.AuditRepo.(audit.GuardedChainAppender)
-	if sender == nil || !guarded {
-		rep.Outstanding = len(open)
-		rep.NextDue = now
-		return rep, errHoldNoticeUnavailable
-	}
-	var heldRun *run.Run
 	if s.cfg.RunRepo != nil {
-		heldRun, err = s.cfg.RunRepo.GetRun(ctx, runID)
+		v.heldRun, err = s.cfg.RunRepo.GetRun(ctx, runID)
 	}
-	if heldRun == nil {
+	if v.heldRun == nil {
 		if err == nil {
 			err = errors.New("no run repository")
 		}
-		rep.Outstanding = len(open)
-		rep.NextDue = now
-		return rep, fmt.Errorf("read held run %s: %w", runID, err)
+		return v, fmt.Errorf("read held run %s: %w", runID, err)
 	}
-	for _, ob := range open {
-		d, due := s.deliverHoldNotice(ctx, ga, sender, heldRun, ob, now)
-		rep.Deliveries = append(rep.Deliveries, d)
-		if d.Phase == holdNoticePhaseSent || d.Phase == holdNoticePhaseExhausted {
-			continue
+	return v, nil
+}
+
+// holdNoticeReady reports whether a claim can be appended (a guarded append)
+// and a notice sent (the mailbox).
+func (s *Server) holdNoticeReady() (holdNoticeSender, bool) {
+	sender := holdNoticeMailbox(s)
+	if s.cfg.AuditRepo == nil || sender == nil {
+		return nil, false
+	}
+	_, guarded := s.cfg.AuditRepo.(audit.GuardedChainAppender)
+	return sender, guarded
+}
+
+// deliverHoldNotices derives runID's notice obligations and runs the claim /
+// send / outcome protocol for each owed one, ONE pass, no tick budget: the
+// verb and the clearance commit (one inline pass per committed act), the
+// detached walk and release paths. Each pass covers only runID's obligations
+// (at most 2 per act). Terminal runs are NOT skipped. A per-obligation
+// failure is logged and recorded; the returned error is reserved for a pass
+// that could not read the chain or has no mailbox / guarded append
+// (errHoldNoticeUnavailable).
+func (s *Server) deliverHoldNotices(ctx context.Context, runID uuid.UUID) (holdNoticeReport, error) {
+	var rep holdNoticeReport
+	v, err := s.holdNoticeCandidates(ctx, runID)
+	rep.Deliveries = v.deliveries
+	if err != nil {
+		if len(v.open) > 0 {
+			rep.Outstanding, rep.NextDue = len(v.open), s.nowFunc().UTC()
 		}
-		rep.Outstanding++
-		if rep.NextDue.IsZero() || due.Before(rep.NextDue) {
-			rep.NextDue = due
-		}
+		return rep, err
+	}
+	if len(v.open) == 0 {
+		return rep, nil
+	}
+	sender, ok := s.holdNoticeReady()
+	if !ok {
+		rep.Outstanding, rep.NextDue = len(v.open), s.nowFunc().UTC()
+		return rep, errHoldNoticeUnavailable
+	}
+	for _, o := range v.open {
+		d := s.deliverHoldNotice(ctx, sender, v.heldRun, o.ob)
+		s.logHoldNoticeDelivery(ctx, runID, o.ob, d)
+		rep.add(d, s.nowFunc().UTC())
 	}
 	return rep, nil
 }
 
-// deliverHoldNotice runs one obligation's protocol. due is when a further
-// pass can make progress on it (the retry backoff's end after a failed send;
-// the claim lease's end for one in flight elsewhere).
-func (s *Server) deliverHoldNotice(ctx context.Context, ga audit.GuardedChainAppender, sender holdNoticeSender,
-	heldRun *run.Run, ob holdNoticeObligation, now time.Time) (holdNoticeDelivery, time.Time) {
+// add folds one delivery into the report.
+func (r *holdNoticeReport) add(d holdNoticeDelivery, now time.Time) {
+	r.Deliveries = append(r.Deliveries, d)
+	if d.Phase == holdNoticePhaseSent || d.Phase == noticePhaseRefused {
+		return
+	}
+	due := d.Due
+	if due.IsZero() {
+		due = now
+	}
+	r.Outstanding++
+	if r.NextDue.IsZero() || due.Before(r.NextDue) {
+		r.NextDue = due
+	}
+}
+
+// logHoldNoticeDelivery logs a claim-append failure and lease_short (the
+// sweep parks them instead, with its own single log line).
+func (s *Server) logHoldNoticeDelivery(ctx context.Context, runID uuid.UUID, ob holdNoticeObligation, d holdNoticeDelivery) {
+	switch {
+	case d.ClaimErr != nil:
+		s.holdNoticeWarn(ctx, "dispatch hold notice: claim append failed; the obligation stays owed", runID, ob, d.ClaimErr)
+	case d.LeaseShort:
+		s.holdNoticeWarn(ctx, "dispatch hold notice: claim lease too short to send; lease_short recorded, retried once due", runID, ob, nil)
+	}
+}
+
+// deliverHoldNotice runs one owed obligation's protocol (the shared model,
+// notice_obligation.go): the bounded pre-read and the claim under one
+// noticeClaimTimeout context, the claim through noticeClaim, the send under
+// the claim's noticeSendBudget, and the outcome on noticeOutcomeContext. It
+// logs the pre-read, send, refusal and outcome failures; the caller logs (or
+// parks) a claim-append failure and lease_short. A LEGACY obligation (a
+// pre-#6184 exhausted row, folded OWED) is delivered like any other: the held
+// run is its row's own run, so it cannot be missing, and a terminal held run
+// is notified as today (approval condition C2).
+func (s *Server) deliverHoldNotice(ctx context.Context, sender holdNoticeSender, heldRun *run.Run, ob holdNoticeObligation) holdNoticeDelivery {
 	d := holdNoticeDelivery{ActSequence: ob.ActSequence, Recipient: ob.Recipient}
 	runID := heldRun.ID
-	// The attempt cap: an obligation whose claims are spent is EXHAUSTED.
-	notices, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldNotice)
+	key := holdNoticeKey(runID, ob.ActSequence, ob.Recipient)
+	q := holdNoticeQuery(runID, ob)
+	cctx, cancel := context.WithTimeout(ctx, noticeClaimTimeout)
+	defer cancel()
+	rows, err := s.noticeRows(cctx, q)
 	if err != nil {
 		s.holdNoticeWarn(ctx, "dispatch hold notice: notice read failed; retried next pass", runID, ob, err)
-		return d, now
+		return d
 	}
-	st0 := holdNoticeStateOf(notices, ob.ActSequence, ob.Recipient)
-	if st0.claims >= holdNoticeMaxAttempts && (st0.pendingClaimAt.IsZero() || now.Sub(st0.pendingClaimAt) >= holdNoticeClaimLease) {
-		if s.markHoldNoticeExhausted(ctx, ga, runID, ob, st0.claims) {
-			d.Phase = holdNoticePhaseExhausted
-		}
-		return d, now
-	}
-	if st0.pendingClaimAt.IsZero() && now.Before(st0.retryAt) {
-		// A failed attempt's retry backoff: no claim, no attempt spent.
-		d.Phase = holdNoticePhaseFailed
-		return d, st0.retryAt
+	if holdNoticeSettledPhase(&d, holdNoticeStateOf(rows, ob.ActSequence, ob.Recipient), s.nowFunc().UTC()) {
+		return d
 	}
 	if hook := holdNoticeBeforeClaim; hook != nil {
 		hook(ctx, runID, ob.ActSequence, ob.Recipient)
 	}
-	attempt := st0.claims + 1
-	claim, err := s.appendHoldNoticeRow(ctx, ga, runID, dispatchHoldNoticePayload{
-		Phase: holdNoticePhaseClaimed, ActSequence: ob.ActSequence, Act: ob.Act, Recipient: ob.Recipient, Attempt: attempt,
-	}, func(ctx context.Context, read audit.ChainReader) error {
-		rows, err := read.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldNotice)
-		if err != nil {
-			return err
+	base := dispatchHoldNoticePayload{ActSequence: ob.ActSequence, Act: ob.Act, Recipient: ob.Recipient, DedupeKey: key}
+	st0 := holdNoticeStateOf(rows, ob.ActSequence, ob.Recipient)
+	claim, attempt, err := s.noticeClaim(cctx, noticeClaimSpec{Query: q, Key: key, Hint: st0.claims, Payload: func(n int) any {
+		p := base
+		p.Phase, p.Attempt = holdNoticePhaseClaimed, n
+		return p
+	}})
+	if errors.Is(err, errNoticeClaimLost) {
+		// Another caller owns it (or it settled): send nothing, report it.
+		d.Phase = "lost"
+		if rows, rerr := s.noticeRows(cctx, q); rerr == nil {
+			holdNoticeSettledPhase(&d, holdNoticeStateOf(rows, ob.ActSequence, ob.Recipient), s.nowFunc().UTC())
 		}
-		return holdNoticeClaimAdmits(holdNoticeStateOf(rows, ob.ActSequence, ob.Recipient), attempt, now)
-	})
-	if errors.Is(err, errHoldNoticeClaimLost) {
-		// Another caller owns it (or it settled): send nothing.
-		rows, rerr := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldNotice)
-		if rerr == nil {
-			st := holdNoticeStateOf(rows, ob.ActSequence, ob.Recipient)
-			switch {
-			case st.sent:
-				d.Phase, d.CrewSequence = holdNoticePhaseSent, st.crewSequence
-				return d, now
-			case st.exhausted:
-				d.Phase = holdNoticePhaseExhausted
-				return d, now
-			case !st.pendingClaimAt.IsZero():
-				d.Phase = holdNoticePhaseClaimed
-				return d, st.pendingClaimAt.Add(holdNoticeClaimLease)
-			case now.Before(st.retryAt):
-				d.Phase = holdNoticePhaseFailed
-				return d, st.retryAt
-			}
-		}
-		return d, now
+		return d
 	}
 	if err != nil {
-		s.holdNoticeWarn(ctx, "dispatch hold notice: claim append failed; retried next pass", runID, ob, err)
-		return d, now
+		d.ClaimErr = err
+		return d
 	}
-	raw, account, err := holdNoticeMessage(ob, heldRun)
-	var crewSeq int64
-	errorClass := ""
-	if err != nil {
-		errorClass = holdNoticeErrorClassInvalid
+	d.Won = true
+	stamp := claim.Timestamp.UTC()
+	out := base
+	out.Attempt, out.ClaimSequence = attempt, claim.Sequence
+	budget, ok := noticeSendBudget(stamp, s.nowFunc().UTC())
+	if !ok {
+		retry := stamp.Add(noticeRetryBackoff(attempt))
+		out.Phase, out.ErrorClass, out.RetryAt = holdNoticePhaseFailed, noticeErrorClassLeaseShort, &retry
+		d.LeaseShort = true
 	} else {
-		row, serr := sender.Send(ctx, crewmessage.SendParams{
-			RawMessage: raw, Actor: holdNoticeMailboxActor(ob.ActorSubject), AccountID: account,
-		})
-		var pe *crewmessage.ProjectionError
+		crewSeq, class, serr := s.sendHoldNotice(ctx, sender, heldRun, ob, budget)
 		switch {
-		case errors.As(serr, &pe):
-			crewSeq = pe.Sequence
-		case serr != nil:
-			err = serr
-			errorClass = holdNoticeErrorClassSend
-			var pErr *crewmessage.ParseError
-			var sErr *crewmessage.SchemaError
-			if errors.As(serr, &pErr) || errors.As(serr, &sErr) {
-				errorClass = holdNoticeErrorClassInvalid
-			}
-		case row != nil:
-			crewSeq = row.SentSequence
+		case class == "":
+			out.Phase, out.CrewSequence = holdNoticePhaseSent, crewSeq
+		case noticeErrorTerminal(class):
+			out.Phase, out.ErrorClass = noticePhaseRefused, class
+			s.cfg.Logger.LogAttrs(ctx, slog.LevelError, "dispatch hold notice: the notice is invalid; the obligation is refused and never retried",
+				slog.String("run_id", runID.String()), slog.Int64("act_sequence", ob.ActSequence), slog.String("recipient", ob.Recipient),
+				slog.String("dedupe_key", key), slog.String("error", strings.TrimSpace(fmt.Sprint(serr))))
+		default:
+			retry := stamp.Add(noticeRetryBackoff(attempt))
+			out.Phase, out.ErrorClass, out.RetryAt = holdNoticePhaseFailed, class, &retry
+			s.holdNoticeWarn(ctx, "dispatch hold notice: send failed; the obligation stays owed and is retried once its backoff ends", runID, ob, serr)
 		}
 	}
-	outcome := dispatchHoldNoticePayload{
-		ActSequence: ob.ActSequence, Act: ob.Act, Recipient: ob.Recipient, Attempt: attempt, ClaimSequence: claim.Sequence,
+	// The outcome append is detached from the caller's cancel and bounded by
+	// noticeOutcomeDeadline: a detached pass drains within its budget plus
+	// noticeOutcomeTimeout (approval condition C4).
+	octx, ocancel := noticeOutcomeContext(ctx, stamp, s.nowFunc().UTC())
+	defer ocancel()
+	if _, oerr := s.appendHoldNoticeRow(octx, runID, out); oerr != nil {
+		// The send (if any) stands; the claim's lease and backoff decide a retry.
+		s.holdNoticeWarn(ctx, "dispatch hold notice: outcome append failed; the claim's lease and backoff decide a retry", runID, ob, oerr)
+		d.Phase, d.Due = holdNoticePhaseClaimed, stamp.Add(max(holdNoticeClaimLease, noticeRetryBackoff(attempt)))
+		return d
 	}
-	if errorClass != "" {
-		s.holdNoticeWarn(ctx, "dispatch hold notice: send failed; retried once its backoff ends", runID, ob, err)
-		outcome.Phase, outcome.ErrorClass = holdNoticePhaseFailed, errorClass
-	} else {
-		outcome.Phase, outcome.CrewSequence = holdNoticePhaseSent, crewSeq
+	d.Phase, d.CrewSequence = out.Phase, out.CrewSequence
+	if out.RetryAt != nil {
+		d.Due = *out.RetryAt
 	}
-	if _, oerr := s.appendHoldNoticeRow(ctx, ga, runID, outcome, nil); oerr != nil {
-		// The send stands; the claim's lease expiring re-sends (at-least-once).
-		s.holdNoticeWarn(ctx, "dispatch hold notice: outcome append failed; the claim lease decides a retry", runID, ob, oerr)
-		d.Phase = holdNoticePhaseClaimed
-		return d, now.Add(holdNoticeClaimLease)
-	}
-	if errorClass != "" {
-		d.Phase = holdNoticePhaseFailed
-		if attempt >= holdNoticeMaxAttempts && s.markHoldNoticeExhausted(ctx, ga, runID, ob, attempt) {
-			d.Phase = holdNoticePhaseExhausted
-		}
-		claimedAt := claim.Timestamp
-		if claimedAt.IsZero() {
-			claimedAt = now
-		}
-		return d, holdNoticeRetryDue(claimedAt, attempt)
-	}
-	d.Phase, d.CrewSequence = holdNoticePhaseSent, crewSeq
-	return d, now
+	return d
 }
 
-// holdNoticeClaimAdmits is the claim guard, evaluated under the run-row lock
-// on the committed notice rows: it refuses (errHoldNoticeClaimLost) when the
-// obligation was sent or exhausted, its claims are spent, a claim younger than
-// the lease has no outcome, a failed attempt's retry backoff has not ended, or
-// any claim landed since the caller read attempt (a competing claim won).
-func holdNoticeClaimAdmits(st holdNoticeState, attempt int, now time.Time) error {
+// holdNoticeSettledPhase reports (into d) an obligation that cannot be
+// claimed now: sent or refused (terminal), or inside its retryAt (claimed
+// while an unanswered claim's lease runs, else failed; Due = retryAt).
+func holdNoticeSettledPhase(d *holdNoticeDelivery, st noticeState, now time.Time) bool {
 	switch {
-	case st.sent, st.exhausted, st.claims >= holdNoticeMaxAttempts:
-		return errHoldNoticeClaimLost
-	case !st.pendingClaimAt.IsZero() && now.Sub(st.pendingClaimAt) < holdNoticeClaimLease:
-		return errHoldNoticeClaimLost
+	case st.sent:
+		d.Phase, d.CrewSequence = holdNoticePhaseSent, st.crewSequence
+	case st.refused:
+		d.Phase = noticePhaseRefused
 	case now.Before(st.retryAt):
-		return errHoldNoticeClaimLost
-	case st.claims+1 != attempt:
-		return errHoldNoticeClaimLost
-	}
-	return nil
-}
-
-// markHoldNoticeExhausted records the surfaced exhausted state once and logs a
-// WARN naming the obligation (#5714 condition Q4). It reports whether the
-// obligation now reads exhausted.
-func (s *Server) markHoldNoticeExhausted(ctx context.Context, ga audit.GuardedChainAppender, runID uuid.UUID, ob holdNoticeObligation, attempts int) bool {
-	s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
-		"dispatch hold notice: delivery attempts exhausted; the obligation is recorded exhausted and is not retried",
-		slog.String("run_id", runID.String()), slog.Int64("act_sequence", ob.ActSequence),
-		slog.String("act", ob.Act), slog.String("recipient", ob.Recipient), slog.Int("attempts", attempts))
-	_, err := s.appendHoldNoticeRow(ctx, ga, runID, dispatchHoldNoticePayload{
-		Phase: holdNoticePhaseExhausted, ActSequence: ob.ActSequence, Act: ob.Act, Recipient: ob.Recipient, Attempt: attempts,
-	}, func(ctx context.Context, read audit.ChainReader) error {
-		rows, err := read.ListForRunByCategory(ctx, runID, CategoryRunDispatchHoldNotice)
-		if err != nil {
-			return err
+		d.Phase, d.Due = holdNoticePhaseFailed, st.retryAt
+		if !st.pendingClaimAt.IsZero() && now.Before(st.pendingClaimAt.Add(holdNoticeClaimLease)) {
+			d.Phase = holdNoticePhaseClaimed
 		}
-		if st := holdNoticeStateOf(rows, ob.ActSequence, ob.Recipient); st.sent || st.exhausted {
-			return errHoldNoticeClaimLost
-		}
-		return nil
-	})
-	if err != nil && !errors.Is(err, errHoldNoticeClaimLost) {
-		s.holdNoticeWarn(ctx, "dispatch hold notice: exhausted append failed", runID, ob, err)
+	default:
 		return false
 	}
 	return true
 }
 
-// appendHoldNoticeRow appends one run_dispatch_hold_notice row as the system
-// actor. check (may be nil) runs under the run-row lock.
-func (s *Server) appendHoldNoticeRow(ctx context.Context, ga audit.GuardedChainAppender, runID uuid.UUID, p dispatchHoldNoticePayload,
-	check audit.AppendGuard) (*audit.Entry, error) {
-	return s.appendHoldSystemRow(ctx, ga, runID, CategoryRunDispatchHoldNotice, p, check)
+// sendHoldNotice builds and sends one notice under budget (the claim's
+// noticeSendBudget). errorClass is empty on success; a
+// *crewmessage.ProjectionError counts as sent (the chain entry committed).
+func (*Server) sendHoldNotice(ctx context.Context, sender holdNoticeSender, heldRun *run.Run, ob holdNoticeObligation,
+	budget time.Duration) (int64, string, error) {
+	raw, account, err := holdNoticeMessage(ob, heldRun)
+	if err != nil {
+		return 0, holdNoticeErrorClassInvalid, err
+	}
+	sctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	row, err := sender.Send(sctx, crewmessage.SendParams{RawMessage: raw, Actor: holdNoticeMailboxActor(ob.ActorSubject), AccountID: account})
+	var pe *crewmessage.ProjectionError
+	switch {
+	case errors.As(err, &pe):
+		return pe.Sequence, "", nil
+	case err != nil:
+		var pErr *crewmessage.ParseError
+		var sErr *crewmessage.SchemaError
+		if errors.As(err, &pErr) || errors.As(err, &sErr) {
+			return 0, holdNoticeErrorClassInvalid, err
+		}
+		return 0, holdNoticeErrorClassSend, err
+	case row != nil:
+		return row.SentSequence, "", nil
+	}
+	return 0, "", nil
+}
+
+// appendHoldNoticeRow appends one outcome row on the held run's chain as the
+// system actor (no guard: the claim was the guarded step).
+func (s *Server) appendHoldNoticeRow(ctx context.Context, runID uuid.UUID, p dispatchHoldNoticePayload) (*audit.Entry, error) {
+	ga, ok := s.cfg.AuditRepo.(audit.GuardedChainAppender)
+	if !ok {
+		return nil, errHoldNoticeUnavailable
+	}
+	return s.appendHoldSystemRow(ctx, ga, runID, CategoryRunDispatchHoldNotice, p, nil)
 }
 
 // appendHoldSystemRow is the shared guarded system append of the notice and
@@ -727,15 +765,40 @@ func (s *Server) appendHoldSystemRow(ctx context.Context, ga audit.GuardedChainA
 
 // holdNoticeWarn logs one obligation's failure.
 func (s *Server) holdNoticeWarn(ctx context.Context, msg string, runID uuid.UUID, ob holdNoticeObligation, err error) {
-	s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, msg,
-		slog.String("run_id", runID.String()), slog.Int64("act_sequence", ob.ActSequence),
-		slog.String("recipient", ob.Recipient), slog.String("error", strings.TrimSpace(fmt.Sprint(err))))
+	attrs := []slog.Attr{slog.String("run_id", runID.String()), slog.Int64("act_sequence", ob.ActSequence),
+		slog.String("recipient", ob.Recipient), slog.String("dedupe_key", holdNoticeKey(runID, ob.ActSequence, ob.Recipient))}
+	if err != nil {
+		attrs = append(attrs, slog.String("error", strings.TrimSpace(fmt.Sprint(err))))
+	}
+	s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, msg, attrs...)
 }
 
-// deliverHoldNoticesDetached runs deliverHoldNotices on a goroutine tracked by
-// bgHoldNotices with a holdNoticeDetachedBudget budget, never inline on a read
-// or marker path.
+// holdNoticeSweepOwnedKey marks a context as the watch-hold sweep's.
+type holdNoticeSweepOwnedKey struct{}
+
+// withHoldNoticeSweepOwned marks ctx as sweep-owned: a release the sweep
+// commits (holdSweepEvaluate -> afterHoldRelease) is delivered by the same
+// tick's scheduler, within its budget, never by a detached pass.
+func withHoldNoticeSweepOwned(ctx context.Context) context.Context {
+	return context.WithValue(ctx, holdNoticeSweepOwnedKey{}, true)
+}
+
+// holdNoticeSweepOwned reports whether ctx is the watch-hold sweep's.
+func holdNoticeSweepOwned(ctx context.Context) bool {
+	owned, _ := ctx.Value(holdNoticeSweepOwnedKey{}).(bool)
+	return owned
+}
+
+// deliverHoldNoticesDetached runs ONE deliverHoldNotices pass on a goroutine
+// tracked by bgHoldNotices with a holdNoticeDetachedBudget budget, never
+// inline on a read or marker path. Each outcome append has its own detached
+// deadline (noticeOutcomeContext), so the drain bound is the budget plus
+// noticeOutcomeTimeout (approval condition C4). Under a sweep-owned context
+// it spawns nothing: the sweep's scheduler delivers the release.
 func (s *Server) deliverHoldNoticesDetached(ctx context.Context, runID uuid.UUID) {
+	if holdNoticeSweepOwned(ctx) {
+		return
+	}
 	s.bgHoldNotices.Add(1)
 	go func() {
 		defer s.bgHoldNotices.Done()
