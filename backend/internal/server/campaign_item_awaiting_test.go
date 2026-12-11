@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -625,11 +626,11 @@ func TestCampaignItemAwaitingForStatus_TerminalRunOmitted(t *testing.T) {
 	done.State = run.StateFailed
 	f.rr.seedStage(done.ID, 1, run.StageStateRunning)
 	it := &campaign.Item{IssueRef: "issue:9", State: campaign.ItemStateRunning, RunID: idp(done.ID)}
-	if blk := f.s.campaignItemAwaitingForStatus(context.Background(), f.c, it, true, nil, nil); blk != nil {
+	if blk := f.s.campaignItemAwaitingForStatus(context.Background(), f.c, it, true, nil, nil, f.s.requestHoldViewer(context.Background())); blk != nil {
 		t.Fatalf("awaiting = %+v for a terminal run, want nil", blk)
 	}
 	live := &campaign.Item{IssueRef: "issue:1", State: campaign.ItemStateRunning, RunID: idp(f.host.ID)}
-	if blk := f.s.campaignItemAwaitingForStatus(context.Background(), f.c, live, true, nil, nil); blk == nil {
+	if blk := f.s.campaignItemAwaitingForStatus(context.Background(), f.c, live, true, nil, nil, f.s.requestHoldViewer(context.Background())); blk == nil {
 		t.Fatal("awaiting = nil for a running run, want a block (the fixture must reach the guard)")
 	}
 }
@@ -899,7 +900,7 @@ func TestCampaignItemAwaiting_DispatchHeld(t *testing.T) {
 	t.Run("pending stage of a marked run reads dispatch_held", func(t *testing.T) {
 		f := newAwaitingFixture(t)
 		f.au.seed(f.host.ID, 9, CategoryRunDispatchHoldSet, "")
-		blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(f.host), true, nil, nil)
+		blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(f.host), true, nil, nil, f.s.requestHoldViewer(context.Background()))
 		if blk == nil || blk.Kind != awaitingKindHuman || blk.Reason != awaitingReasonDispatchHeld ||
 			blk.NextStep != awaitingNextSteps[awaitingReasonDispatchHeld] || blk.DispatchHold == nil ||
 			blk.DispatchHold.HeldRunID != f.host.ID.String() || blk.DispatchHold.Inherited {
@@ -912,7 +913,7 @@ func TestCampaignItemAwaiting_DispatchHeld(t *testing.T) {
 	t.Run("unmarked run's operator_dispatch reads dispatch_held", func(t *testing.T) {
 		f := newAwaitingFixture(t)
 		f.au.seed(f.manual.ID, 9, CategoryRunDispatchHoldSet, "")
-		blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(f.manual), true, nil, nil)
+		blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(f.manual), true, nil, nil, f.s.requestHoldViewer(context.Background()))
 		if blk == nil || blk.Reason != awaitingReasonDispatchHeld || blk.DispatchHold == nil {
 			t.Fatalf("awaiting = %+v", blk)
 		}
@@ -921,7 +922,7 @@ func TestCampaignItemAwaiting_DispatchHeld(t *testing.T) {
 		f := newAwaitingFixture(t)
 		p := mk(f, run.StageStateAwaitingChildren)
 		f.au.seed(p.ID, 9, CategoryRunDispatchHoldSet, "")
-		blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(p), true, nil, nil)
+		blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(p), true, nil, nil, f.s.requestHoldViewer(context.Background()))
 		if blk == nil || blk.Kind != awaitingKindHuman || blk.Reason != awaitingReasonDispatchHeld || blk.DispatchHold == nil {
 			t.Fatalf("awaiting = %+v", blk)
 		}
@@ -930,7 +931,7 @@ func TestCampaignItemAwaiting_DispatchHeld(t *testing.T) {
 		f := newAwaitingFixture(t)
 		r := mk(f, run.StageStateRunning)
 		f.au.seed(r.ID, 9, CategoryRunDispatchHoldSet, "")
-		blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(r), true, nil, nil)
+		blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(r), true, nil, nil, f.s.requestHoldViewer(context.Background()))
 		if blk == nil || blk.Kind != awaitingKindSystem || blk.Reason != awaitingReasonInFlight || blk.DispatchHold == nil {
 			t.Fatalf("awaiting = %+v", blk)
 		}
@@ -938,7 +939,7 @@ func TestCampaignItemAwaiting_DispatchHeld(t *testing.T) {
 	t.Run("unreadable caller gets no hold read", func(t *testing.T) {
 		f := newAwaitingFixture(t)
 		f.au.seed(f.host.ID, 9, CategoryRunDispatchHoldSet, "")
-		blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(f.host), false, nil, nil)
+		blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(f.host), false, nil, nil, f.s.requestHoldViewer(context.Background()))
 		if blk == nil || blk.Reason != awaitingReasonHostDispatch || blk.DispatchHold != nil || !blk.DecisionWithheld {
 			t.Fatalf("awaiting = %+v", blk)
 		}
@@ -949,7 +950,7 @@ func TestCampaignItemAwaiting_DispatchHeld(t *testing.T) {
 	t.Run("hold read error sets decision_unavailable", func(t *testing.T) {
 		f := newAwaitingFixture(t)
 		f.s.cfg.AuditRepo = holdErrAwaitingAudit{f.au}
-		blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(f.host), true, &campaignPendingAmendmentsPayload{}, nil)
+		blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(f.host), true, &campaignPendingAmendmentsPayload{}, nil, f.s.requestHoldViewer(context.Background()))
 		if blk == nil || !blk.DecisionUnavailable || blk.DispatchHold != nil || blk.Reason != awaitingReasonHostDispatch {
 			t.Fatalf("awaiting = %+v", blk)
 		}
@@ -1106,7 +1107,7 @@ func TestCampaignItemAwaiting_DispatchHoldBeforeHeartbeat(t *testing.T) {
 	f.au.seed(f.host.ID, 9, CategoryRunDispatchHoldSet, "")
 	ctx := context.Background()
 	it := &campaign.Item{IssueRef: "issue:1", State: campaign.ItemStateRunning, RunID: idp(f.host.ID)}
-	blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, it, true, nil, f.s.hostDispatcherHeartbeatLoaderForStatus(ctx))
+	blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, it, true, nil, f.s.hostDispatcherHeartbeatLoaderForStatus(ctx), f.s.requestHoldViewer(context.Background()))
 	if blk == nil || blk.Kind != awaitingKindHuman || blk.Reason != awaitingReasonDispatchHeld || blk.DispatchHold == nil || blk.HostDispatcher != nil {
 		t.Fatalf("awaiting = %+v, want human/dispatch_held with no host_dispatcher", blk)
 	}
@@ -1335,7 +1336,7 @@ func TestCampaignItemAwaiting_ConcurrencyBlock(t *testing.T) {
 	t.Run("awaiting_host_dispatch stage carries the block", func(t *testing.T) {
 		f, _ := withStore(t)
 		r, _ := mk(f, run.StageStateAwaitingHostDispatch)
-		assertAwaitingConcurrencyBlock(t, f.s.campaignItemAwaitingForStatus(ctx, f.c, item(r), true, nil, nil))
+		assertAwaitingConcurrencyBlock(t, f.s.campaignItemAwaitingForStatus(ctx, f.c, item(r), true, nil, nil, f.s.requestHoldViewer(context.Background())))
 	})
 	t.Run("unreadable caller gets no block and no read", func(t *testing.T) {
 		f, cs := withStore(t)
@@ -1345,7 +1346,7 @@ func TestCampaignItemAwaiting_ConcurrencyBlock(t *testing.T) {
 				t.Fatalf("%s: unreadable caller got a concurrency key: %s", ref, raw["concurrency"])
 			}
 		}
-		if blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(f.host), false, nil, nil); blk == nil || blk.Concurrency != nil || !blk.DecisionWithheld {
+		if blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(f.host), false, nil, nil, f.s.requestHoldViewer(context.Background())); blk == nil || blk.Concurrency != nil || !blk.DecisionWithheld {
 			t.Fatalf("unreadable awaiting = %+v, want decision_withheld and no concurrency", blk)
 		}
 		if asked := cs.askedIDs(); len(asked) != 0 {
@@ -1354,7 +1355,7 @@ func TestCampaignItemAwaiting_ConcurrencyBlock(t *testing.T) {
 	})
 	t.Run("watch projection never attaches the block", func(t *testing.T) {
 		f, cs := withStore(t)
-		blk := f.s.campaignItemAwaitingProjected(ctx, f.c, item(f.host), true, nil, nil)
+		blk := f.s.campaignItemAwaitingProjected(ctx, f.c, item(f.host), true, nil, nil, f.s.requestHoldViewer(context.Background()))
 		if blk == nil || blk.Reason != awaitingReasonHostDispatch || blk.Concurrency != nil {
 			t.Fatalf("projected awaiting = %+v, want the host_dispatch block with no concurrency", blk)
 		}
@@ -1365,7 +1366,7 @@ func TestCampaignItemAwaiting_ConcurrencyBlock(t *testing.T) {
 	t.Run("store read error omits the field and keeps the block", func(t *testing.T) {
 		f, cs := withStore(t)
 		cs.err = errors.New("slots down")
-		blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(f.host), true, nil, nil)
+		blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(f.host), true, nil, nil, f.s.requestHoldViewer(context.Background()))
 		if blk == nil || blk.Concurrency != nil || blk.Kind != awaitingKindHostDispatcher || blk.Reason != awaitingReasonHostDispatch || blk.StageID == "" {
 			t.Fatalf("awaiting = %+v, want the unchanged host_dispatch block with no concurrency", blk)
 		}
@@ -1376,20 +1377,20 @@ func TestCampaignItemAwaiting_ConcurrencyBlock(t *testing.T) {
 	t.Run("no active slot row omits the field", func(t *testing.T) {
 		f, cs := withStore(t)
 		cs.none = true
-		if blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(f.host), true, nil, nil); blk == nil || blk.Concurrency != nil {
+		if blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(f.host), true, nil, nil, f.s.requestHoldViewer(context.Background())); blk == nil || blk.Concurrency != nil {
 			t.Fatalf("awaiting = %+v, want no concurrency without an active slot row", blk)
 		}
 	})
 	t.Run("no slot store wired omits the field", func(t *testing.T) {
 		f := newAwaitingFixture(t)
-		if blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(f.host), true, nil, nil); blk == nil || blk.Concurrency != nil {
+		if blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(f.host), true, nil, nil, f.s.requestHoldViewer(context.Background())); blk == nil || blk.Concurrency != nil {
 			t.Fatalf("awaiting = %+v, want no concurrency with no slot store", blk)
 		}
 	})
 	t.Run("in_flight stage gets no block and no read", func(t *testing.T) {
 		f, cs := withStore(t)
 		r, _ := mk(f, run.StageStateRunning)
-		blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(r), true, nil, nil)
+		blk := f.s.campaignItemAwaitingForStatus(ctx, f.c, item(r), true, nil, nil, f.s.requestHoldViewer(context.Background()))
 		if blk == nil || blk.Reason != awaitingReasonInFlight || blk.Concurrency != nil {
 			t.Fatalf("awaiting = %+v, want in_flight with no concurrency", blk)
 		}
@@ -1407,4 +1408,165 @@ func TestCampaignItemAwaiting_ConcurrencyBlock(t *testing.T) {
 			t.Fatalf("StatusForStages asked %v for an unparseable stage id, want no read", asked)
 		}
 	})
+}
+
+// --- Dispatch-hold projection redaction (E116.46 / #6198) ---
+
+const (
+	cadrAcctA   = "00000000-0000-0000-0000-00000000ca01"
+	cadrAcctB   = "00000000-0000-0000-0000-00000000cb02"
+	cadrMarker  = "cadr-redact-marker-0e7d22"
+	cadrHolder  = "github:hidden-holder"
+	cadrHidden  = "acme/hidden"
+	cadrVisible = "acme/widgets"
+)
+
+// seedCadrParentHold seeds, BY CONSTRUCTION, a run_dispatch_hold_set row on
+// runID carrying the reason marker and the hidden holder.
+func seedCadrParentHold(t *testing.T, a *awaitingAuditFake, runID uuid.UUID) {
+	t.Helper()
+	body, err := json.Marshal(runDispatchHoldAuditPayload{Action: runDispatchHoldActionSet, Reason: cadrMarker, Actor: cadrHolder})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.mu.Lock()
+	a.rows[runID] = append(a.rows[runID], &audit.Entry{Sequence: 9, Category: CategoryRunDispatchHoldSet,
+		Timestamp: time.Unix(1_700_000_100, 0).UTC(), Payload: body})
+	a.mu.Unlock()
+}
+
+// cadrWorld seeds parent P (parentAcct, parentRepo) held with the marker, a
+// host-dispatch child H (marked local, plan pending) and a gate child G (plan
+// awaiting_approval), both DecomposedFrom P in account A, and a campaign in
+// acme/widgets whose running items link them.
+func cadrWorld(t *testing.T, f *awaitingFixture, parentAcct, parentRepo string) (p, h, g *run.Run, c *campaign.Campaign) {
+	t.Helper()
+	p = seedPARun(f.rr.pendingAmendRunRepo, parentRepo, nil, nil)
+	p.AccountID = parentAcct
+	seedCadrParentHold(t, f.au, p.ID)
+	mk := func(state run.StageState) *run.Run {
+		r := seedPARun(f.rr.pendingAmendRunRepo, cadrVisible, &p.ID, nil)
+		r.AccountID = cadrAcctA
+		r.AutoDispatch, r.RunnerKind = true, run.RunnerKindLocal
+		f.rr.seedStage(r.ID, 1, state)
+		return r
+	}
+	h, g = mk(run.StageStatePending), mk(run.StageStateAwaitingApproval)
+	c = f.s.cfg.CampaignRepo.(*holdCampaignRepo).seedCampaignWithItems(cadrVisible, "issue:80", []*campaign.Item{
+		{IssueRef: "issue:81", State: campaign.ItemStateRunning, RunID: idp(h.ID), Position: 0},
+		{IssueRef: "issue:82", State: campaign.ItemStateRunning, RunID: idp(g.ID), Position: 1},
+	})
+	return p, h, g, c
+}
+
+// cadrRawAwaiting returns issue_ref -> the item's raw awaiting object.
+func cadrRawAwaiting(t *testing.T, w *httptest.ResponseRecorder) map[string]map[string]any {
+	t.Helper()
+	out := map[string]map[string]any{}
+	for _, it := range statusItemsRaw(t, w) {
+		var ref string
+		_ = json.Unmarshal(it["issue_ref"], &ref)
+		var blk map[string]any
+		if raw, ok := it["awaiting"]; ok {
+			if err := json.Unmarshal(raw, &blk); err != nil {
+				t.Fatalf("decode awaiting: %v", err)
+			}
+		}
+		out[ref] = blk
+	}
+	return out
+}
+
+// cadrRedacted reports whether v is exactly {held: true, inherited: true}.
+func cadrRedacted(v any) bool {
+	h, _ := v.(map[string]any)
+	return len(h) == 2 && h["held"] == true && h["inherited"] == true
+}
+
+// TestCampaignAwaitingDispatchHoldRedaction_ForStatus: the campaign status
+// read renders a hidden parent's inherited hold redacted. The host item reads
+// dispatch_held with the inherited next_step; the gate item keeps
+// gate_approval with the redacted hold attached (approval condition 4). A
+// parent in the caller's own account renders in full with today's text.
+func TestCampaignAwaitingDispatchHoldRedaction_ForStatus(t *testing.T) {
+	caller := gateViewReadIdentity()
+	caller.AccountID = cadrAcctA
+	t.Run("hidden parent redacts", func(t *testing.T) {
+		f := newAwaitingFixture(t)
+		p, _, _, c := cadrWorld(t, f, cadrAcctB, cadrVisible)
+		w := callCampaignStatusAs(f.s, c.ID, caller)
+		got := cadrRawAwaiting(t, w)
+		host, gate := got["issue:81"], got["issue:82"]
+		if host == nil || !cadrRedacted(host["dispatch_hold"]) || host["reason"] != awaitingReasonDispatchHeld ||
+			host["next_step"] != awaitingNextStepDispatchHeldInherited {
+			t.Fatalf("host awaiting = %v; want the redacted hold, dispatch_held and the inherited next_step", host)
+		}
+		if gate == nil || !cadrRedacted(gate["dispatch_hold"]) || gate["reason"] != awaitingReasonGateApproval ||
+			gate["next_step"] != awaitingNextSteps[awaitingReasonGateApproval] {
+			t.Fatalf("gate awaiting = %v; want gate_approval kept with the redacted hold attached", gate)
+		}
+		body := w.Body.String()
+		if strings.Contains(body, cadrMarker) || strings.Contains(body, cadrHolder) || strings.Contains(body, p.ID.String()) {
+			t.Fatalf("status body names the hidden parent, its reason or holder:\n%s", body)
+		}
+	})
+	t.Run("visible parent renders in full", func(t *testing.T) {
+		f := newAwaitingFixture(t)
+		p, _, _, c := cadrWorld(t, f, cadrAcctA, cadrVisible)
+		got := cadrRawAwaiting(t, callCampaignStatusAs(f.s, c.ID, caller))
+		host := got["issue:81"]
+		h, _ := host["dispatch_hold"].(map[string]any)
+		if h["held_run_id"] != p.ID.String() || h["reason"] != cadrMarker || h["held_by"] != cadrHolder ||
+			host["next_step"] != awaitingNextSteps[awaitingReasonDispatchHeld] {
+			t.Fatalf("host awaiting = %v; want P's full hold and today's next_step", host)
+		}
+	})
+}
+
+// TestCampaignStatus_HoldViewerOncePerRequest (approval condition 6): the
+// status read builds ONE dispatch-hold viewer per request, outside the item
+// loop. A cookie session (repository filter applies) reads a campaign whose
+// three items all inherit the hold of an untenanted parent in a repository
+// the caller cannot read: every block is redacted, and the counting
+// visibility provider sees exactly one resolution of the parent's repository
+// (the repoFilter memo is per viewer, so a viewer per item would ask three
+// times). A second request resolves once more.
+func TestCampaignStatus_HoldViewerOncePerRequest(t *testing.T) {
+	f := newAwaitingFixture(t)
+	vis := newFakeRepoVisibility(map[string]bool{cadrVisible: true})
+	f.s.cfg.RepoVisibility = vis
+	p := seedPARun(f.rr.pendingAmendRunRepo, cadrHidden, nil, nil)
+	seedCadrParentHold(t, f.au, p.ID)
+	items := make([]*campaign.Item, 0, 3)
+	for i := 0; i < 3; i++ {
+		r := seedPARun(f.rr.pendingAmendRunRepo, cadrVisible, &p.ID, nil)
+		r.AutoDispatch, r.RunnerKind = true, run.RunnerKindLocal
+		f.rr.seedStage(r.ID, 1, run.StageStatePending)
+		items = append(items, &campaign.Item{IssueRef: fmt.Sprintf("issue:9%d", i), State: campaign.ItemStateRunning, RunID: idp(r.ID), Position: i})
+	}
+	c := f.s.cfg.CampaignRepo.(*holdCampaignRepo).seedCampaignWithItems(cadrVisible, "issue:90", items)
+	cookie := Identity{Subject: "github:alice", UserID: "00000000-0000-0000-0000-0000000000a1",
+		SessionID: "00000000-0000-0000-0000-0000000000a2"}
+	hiddenCalls := func() int {
+		vis.mu.Lock()
+		defer vis.mu.Unlock()
+		n := 0
+		for _, call := range vis.calls {
+			if strings.HasSuffix(call, "|"+cadrHidden) {
+				n++
+			}
+		}
+		return n
+	}
+	for req := 1; req <= 2; req++ {
+		got := cadrRawAwaiting(t, callCampaignStatusAs(f.s, c.ID, cookie))
+		for _, it := range items {
+			if blk := got[it.IssueRef]; blk == nil || !cadrRedacted(blk["dispatch_hold"]) {
+				t.Fatalf("request %d item %s awaiting = %v; want the redacted hold", req, it.IssueRef, blk)
+			}
+		}
+		if n := hiddenCalls(); n != req {
+			t.Fatalf("after request %d the hidden repository was resolved %d time(s); want exactly one per request", req, n)
+		}
+	}
 }

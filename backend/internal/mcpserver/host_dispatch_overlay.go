@@ -104,6 +104,20 @@ var hostDispatchCheckoutStateDir = filepath.Join(".fishhawk", "cache", "host-dis
 // --state-dir under os.TempDir() (cmd/fishhawk-mcp defaultHostDispatchStateDir).
 const hostDispatchDefaultStateDirName = "fishhawk-host-dispatch"
 
+// hostDispatchRunHeldInheritedNextStep is the next_step for a
+// run_dispatch_held refusal whose detail is hdRunDispatchHeldInheritedDetail
+// (E116.46 / #6198): the hold is inherited from an ancestor the reader may
+// not see, which it does not name.
+const hostDispatchRunHeldInheritedNextStep = "An operator dispatch hold inherited from an ancestor run parks this run. The ancestor is not named: it may be outside your visibility. It can be cleared only on that ancestor, by a caller who can see it, with fishhawk_hold_dispatch action clear there; the dispatcher spawns the stage on the next tick after the clear. Do not dispatch past the hold."
+
+// hostDispatchRunHeldMaybeInheritedNextStep is the next_step for a
+// run_dispatch_held detail that is neither the inherited constant nor a
+// recognized own hold on the observed run (D78: the legacy inherited form a
+// pre-upgrade dispatcher wrote, which names the ancestor; D85: an own-form
+// detail naming another run). It is never classed as an own hold and never
+// echoes the detail.
+const hostDispatchRunHeldMaybeInheritedNextStep = "An operator dispatch hold parks this run; it may be inherited from an ancestor run, which is not named here (it may be outside your visibility). Someone who can see that ancestor must clear it there with fishhawk_hold_dispatch action clear; the dispatcher spawns the stage on the next tick after the clear. Do not dispatch past the hold."
+
 // The per-run refusal code sets. Membership is tested on the RAW code read
 // from the file; output carries the bounded copy. A new code reaches the right
 // arm only by joining a set here or by a dedicated arm in observeHostDispatch
@@ -526,6 +540,15 @@ func observeHostDispatch(p hostDispatchProbe, runID, stageID string, now time.Ti
 	if ref, ok := st.RunRefusals[runID]; ok {
 		obs.RefusalCode = boundHostDispatchText(ref.Code)
 		obs.RefusalDetail = boundHostDispatchText(ref.Detail)
+		if ref.Code == hdRefuseRunDispatchHeld && !hdRunDispatchHeldDetailIsOwn(ref.Detail, runID) {
+			// E116.46 / #6198 (D78, D85): a run_dispatch_held detail that is
+			// not a recognized own hold ON THIS RUN (the inherited constant,
+			// the legacy inherited form a pre-upgrade dispatcher wrote, which
+			// names the ancestor, or an own-form detail naming another run)
+			// is never echoed: it reads as the generic inherited detail on
+			// every arm below.
+			obs.RefusalDetail = hdRunDispatchHeldInheritedDetail
+		}
 		obs.RefusalStageID = boundHostDispatchText(ref.StageID)
 		obs.RefusalFirstAt = hostDispatchRFC3339(ref.FirstAt)
 		obs.RefusalLastAt = hostDispatchRFC3339(ref.LastAt)
@@ -558,9 +581,21 @@ func observeHostDispatch(p hostDispatchProbe, runID, stageID string, now time.Ti
 				next = fmt.Sprintf("A campaign hotfix hold is active%s; the stage dispatches after the hotfix lands. Do not dispatch past the hold.", detail)
 			}
 			if ref.Code == hdRefuseRunDispatchHeld {
-				// The detail names the held run and the remedy; the hold
-				// reason never reaches it (run.dispatch_hold.reason is data).
-				next = fmt.Sprintf("An operator dispatch hold parks this run%s. Clear it with fishhawk_hold_dispatch action clear on the held run (held_run_id) when its dispatches may resume; the dispatcher spawns the stage on the next tick. Do not dispatch past the hold.", detail)
+				// The hold reason never reaches the detail
+				// (run.dispatch_hold.reason is data). Only a recognized own
+				// hold directs a clear on this run (E116.46 / #6198): an
+				// inherited hold, and any detail that is not a recognized
+				// own hold on this run (D78: the legacy inherited form
+				// included; D85: an own form naming another run), names no
+				// ancestor and directs the clear to whoever can see it.
+				switch {
+				case ref.Detail == hdRunDispatchHeldInheritedDetail:
+					next = hostDispatchRunHeldInheritedNextStep
+				case hdRunDispatchHeldDetailIsOwn(ref.Detail, runID):
+					next = fmt.Sprintf("An operator dispatch hold on this run parks it%s. Clear it with fishhawk_hold_dispatch action clear on this run when its dispatches may resume; the dispatcher spawns the stage on the next tick. Do not dispatch past the hold.", detail)
+				default:
+					next = hostDispatchRunHeldMaybeInheritedNextStep
+				}
 			}
 			if ref.Code == hdRefuseRepositoryAllStop {
 				// ADR-151 D5 / #5710: the detail names the stops by id only;

@@ -2695,8 +2695,14 @@ components:
             ancestor's (`inherited: true`, at most 8 hops). Served by `GET
             /v0/runs/{run_id}` ONLY, for a non-terminal run; the list
             endpoint and a terminal run do no hold read. Omitted when the run
-            is not held. Set with `POST /v0/runs/{run_id}/dispatch-hold`. For a
-            run-bound `mcp:run:` caller an INHERITED hold carries `reason` and
+            is not held. Set with `POST /v0/runs/{run_id}/dispatch-hold`. An
+            INHERITED hold whose held ancestor the caller could not GET
+            directly (or whose held run is unknown) is the redacted
+            `{"held": true, "inherited": true}` (#6198; the visibility rule is
+            on `RunDispatchHold`); the run is still held. The
+            `decomposed_from` / `parent_run_id` lineage fields are not
+            redacted. For a
+            run-bound `mcp:run:` caller a VISIBLE inherited hold carries `reason` and
             `held_by` as empty strings: they are another run's operator text
             and actor, and `until_merged`, `until_merged_unsatisfiable` and
             `until_merged_satisfied` are omitted on an own or inherited hold
@@ -4495,7 +4501,15 @@ components:
           type: array
           description: Omitted when the stage read failed (`run_stages` unavailable).
           items: { $ref: '#/components/schemas/WatchStage' }
-        dispatch_hold: { $ref: '#/components/schemas/RunDispatchHold' }
+        dispatch_hold:
+          $ref: '#/components/schemas/RunDispatchHold'
+          description: |
+            The run's effective dispatch hold through the pure projection.
+            An inherited hold whose held ancestor this read's row visibility
+            does not admit (for a watch seat: exact account and the seat's
+            repository) is the redacted `{"held": true, "inherited": true}`
+            (#6198), and its `until_merged` targets are never named in
+            `unavailable`.
 
     WatchStage:
       type: object
@@ -7991,7 +8005,13 @@ components:
         `operator_dispatch`) or on its children (`system` / `children`)
         reads `human` / `dispatch_held`. A running stage keeps `in_flight`,
         because a hold never touches in-flight work. A hold read error sets
-        `decision_unavailable`.
+        `decision_unavailable`. An inherited hold whose held ancestor the
+        caller could not GET directly is attached redacted, as exactly
+        `{"held": true, "inherited": true}` (#6198): the classification is
+        unchanged (a `gate_approval` or `in_flight` block keeps its reason),
+        and a `dispatch_held` block's `next_step` says the hold is inherited
+        from an ancestor outside the caller's visibility and can be cleared
+        only on that ancestor, by a caller who can see it.
 
         (d) The host dispatchers' server heartbeats (#5489, `POST
         /v0/host-dispatchers/heartbeat`) are a decision source too, gated
@@ -8087,7 +8107,11 @@ components:
           description: |
             The item run's effective operator dispatch hold (E110.50 /
             #5486), for a readable caller only. Omitted when the run is not
-            held, the caller is not readable, or the read failed.
+            held, the caller is not readable, or the read failed. An
+            inherited hold whose held ancestor the caller could not GET
+            directly is the redacted `{"held": true, "inherited": true}`
+            (#6198; the campaign status applies the request's rule, the watch
+            status the watch composer's row visibility).
         host_dispatcher:
           $ref: '#/components/schemas/CampaignItemAwaitingHostDispatcher'
           description: |
@@ -8416,17 +8440,68 @@ components:
           description: When the marker was recorded.
 
     RunDispatchHold:
-      type: object
       description: |
-        A run's EFFECTIVE operator dispatch hold (E110.50 / #5486): the run's
-        own, or the nearest held `decomposed_from` / `parent_run_id`
-        ancestor's (`inherited: true`). Derived from the held run's audit
+        A run's EFFECTIVE operator dispatch hold (E110.50 / #5486), in exactly
+        one of two shapes (#6198):
+
+        - `RunDispatchHoldFull`: the run's own hold, or an inherited hold
+          (`inherited: true`) whose held ancestor the caller could GET
+          directly. It names the held run, the reason, the holder and the
+          episode.
+        - `RunDispatchHoldRedacted`: exactly `{"held": true, "inherited":
+          true}`, an INHERITED hold whose held ancestor the caller could not
+          GET directly (or whose held run is unknown). It names no ancestor,
+          reason or holder. The run IS held: the hold still parks every new
+          host dispatch, and it can be cleared only on that ancestor, by a
+          caller who can see it.
+
+        The visibility rule is "could this caller GET the ancestor
+        directly". A watch seat (`watch/<repository>`) sees an ancestor only
+        on an EXACT account match (an untenanted ancestor is not the seat's)
+        in the seat's repository; every other caller needs workspace account
+        ownership (an untenanted ancestor, or the caller's own account) plus
+        repository visibility. A visibility evaluation fault redacts. The
+        redaction changes what a response says about the hold, never whether
+        the run is held. Both shapes are closed, so a payload mixing their
+        keys validates against neither.
+      oneOf:
+        - $ref: '#/components/schemas/RunDispatchHoldFull'
+        - $ref: '#/components/schemas/RunDispatchHoldRedacted'
+
+    RunDispatchHoldRedacted:
+      type: object
+      additionalProperties: false
+      description: |
+        The redacted inherited hold (#6198): the run is held through an
+        ancestor the caller could not GET directly. Nothing names the
+        ancestor, its reason or its holder; clear the hold on that ancestor
+        through a caller who can see it.
+      required: [held, inherited]
+      properties:
+        held:
+          type: boolean
+          enum: [true]
+          description: Always true; the run is held.
+        inherited:
+          type: boolean
+          enum: [true]
+          description: Always true; only an inherited hold is redacted.
+
+    RunDispatchHoldFull:
+      type: object
+      additionalProperties: false
+      description: |
+        A run's EFFECTIVE operator dispatch hold (E110.50 / #5486) as a
+        caller who can see the held run reads it: the run's own, or the
+        nearest held `decomposed_from` / `parent_run_id` ancestor's
+        (`inherited: true`). Derived from the held run's audit
         chain as an EPISODE (#4762): the latest `run_dispatch_hold_set` row,
         unless a `run_dispatch_hold_cleared` row stamped with its
         `clears_set_sequence` ended it (or a legacy cleared row with no
         `clears_set_sequence` is newer). `reason` is the operator's free
         text, rendered only as this data field. The three `until_merged*`
-        fields are present only on a hold set with `until_merged`.
+        fields are present only on a hold set with `until_merged`. Carries
+        no `held` key (that key marks `RunDispatchHoldRedacted`).
       required: [held_run_id, inherited, reason, held_by, held_at, audit_sequence]
       properties:
         held_run_id:
@@ -8622,7 +8697,9 @@ components:
           description: |
             The EFFECTIVE hold after the act (own or inherited); omitted when
             none. A clear on a child that still inherits a parent's hold
-            answers `changed: false` with this block naming the parent.
+            answers `changed: false` with this block naming the parent, or
+            the redacted `{"held": true, "inherited": true}` when the caller
+            could not GET that parent directly (#6198).
         dispatch_hold_unavailable:
           type: boolean
           description: True when the post-act hold read failed; the act itself is recorded. Absent means false.
@@ -23167,13 +23244,20 @@ paths:
               set through `POST /v0/runs/{run_id}/dispatch-hold`. Any stage
               type in the `pending` or `awaiting_host_dispatch` arm. `details`
               carries `run_id`, `stage_id`, `held_run_id`, `inherited`,
-              `reason`, `held_by`, `held_at` and `audit_sequence`. Fires right
+              `reason`, `held_by`, `held_at` and `audit_sequence`. An
+              INHERITED hold whose held ancestor the caller could not GET
+              directly (#6198; the rule is on `RunDispatchHold`) is still
+              refused, but `details` is exactly `{run_id, stage_id, held:
+              true, inherited: true}` and the message names no ancestor and
+              carries no reason: the hold can be cleared only on that
+              ancestor, by a caller who can see it. Fires right
               after the state switch, BEFORE every later hold, the CAS and the
               slot admission, so the stage keeps its state and no queue row
               is written. The idempotent already-`dispatched` arm is exempt. A
               plain 409 with no `Retry-After`, so a slot waiter stops; do not
               dispatch past it: clear it on `held_run_id`
-              (`fishhawk_hold_dispatch` action `clear`).
+              (`fishhawk_hold_dispatch` action `clear`), or on the hidden
+              ancestor through a caller who can see it.
             - `repository_all_stop` — a repository all stop binds the run's
               repository (ADR-151 D5, E116.1 / #5710). Any stage type in the
               `pending` or `awaiting_host_dispatch` arm, checked BEFORE the
@@ -34847,7 +34931,13 @@ paths:
         `changed: false` no-ops that append nothing (`dispatch_hold` names
         the current hold). A clear on a child whose hold is inherited is
         such a no-op too; `dispatch_hold.held_run_id` names the run to
-        clear.
+        clear. An inherited hold whose held ancestor the caller could not
+        GET directly is redacted to `{"held": true, "inherited": true}` on
+        this response, on `GET /v0/runs/{run_id}`, on the host-dispatch
+        marker's 409 `run_dispatch_held` (`details` exactly `{run_id,
+        stage_id, held, inherited}`) and on the status reads (#6198; the
+        rule is on `RunDispatchHold`); the hold still applies and is cleared
+        on that ancestor by a caller who can see it.
 
         **Release condition `until_merged` (#4762).** A set may name up to
         10 targets: run UUIDs or PR numbers in the held run's repository. A
