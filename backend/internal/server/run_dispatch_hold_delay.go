@@ -486,6 +486,14 @@ func (s *Server) escalateHoldDelayOnAnchor(ctx context.Context, anchor *run.Run,
 			err = serr
 		case row != nil:
 			outcome.CrewSequence = row.SentSequence
+			// ADR-151 D10 / #5769: a committed escalation pages the sitting
+			// captain through the SAME hook as the HTTP send. Only this arm
+			// pages: a failed send returned no row, and a ProjectionError send
+			// (on the chain, unprojected) is a stated residual, unpaged. The
+			// mailbox accepted these exact bytes, so Parse cannot fail here.
+			if msg, perr := crewmessage.Parse(raw); perr == nil {
+				s.notifyRootEscalationPage(ctx, msg, nil, row)
+			}
 		}
 	}
 	if err != nil {
