@@ -1,0 +1,14 @@
+id: scenario:issue-6187/z1-withholds-documented
+statement: In the checkout, the Run-bound withhold paragraphs of GET /v0/runs/{run_id}/audit and GET /v0/audit in docs/api/v0.openapi.yaml name watch_clearance_answered; the GET /v0/audit paragraph names the run-less crew_message_sent, crew_message_delivered, crew_message_disposed and crew_message_escalated rows; and scripts/gen-site-reference --check exits 0 with no change to site/src/content/docs/reference/api.md.
+verify_hint: 'CLI: scripts/gen-site-reference --check exits 0 in the checkout; read the two ''Run-bound withhold'' paragraphs in docs/api/v0.openapi.yaml'
+steps: 'In the sanctioned checkout at e7d66a6b5 (the same as the target''s /healthz git_sha): ran scripts/gen-site-reference --check, then git status --short. Read the ''Run-bound withhold'' paragraphs at docs/api/v0.openapi.yaml:23380 (GET /v0/runs/{run_id}/audit) and :24007 (GET /v0/audit).'
+assertions:
+    expected: Both paragraphs name watch_clearance_answered; the GET /v0/audit paragraph names the four crew_message_* rows; --check exits 0 with no api.md change.
+    observed_at_record: --check exit 0; git status clean. :23380 names watch_clearance_answered; :24007 names watch_clearance_answered and crew_message_sent/delivered/disposed/escalated.
+    repro_handle: scripts/gen-site-reference --check
+origin:
+    issue: 6187
+    pr: 6193
+    run_id: 76fcb301-8752-43f3-8e57-ee3c2907fb77
+    head_sha: e7d66a6b561955e970bea8b68af26ceec2bc35b0
+    recorded_at: 2026-12-11T09:27:44Z

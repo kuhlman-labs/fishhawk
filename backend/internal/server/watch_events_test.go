@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaign"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/dispatcherheartbeat"
@@ -1335,4 +1336,227 @@ func TestWatchEvents_WatchSeatConfinedToItsRepository(t *testing.T) {
 			t.Fatalf("fixture invalid: operator did not receive the untenanted campaign's event %s", id)
 		}
 	})
+}
+
+// ---- Cross-campaign overlap in the snapshots (#6187, slice 3) ----
+//
+// Helpers here carry the watchClearanceStatusEventsT prefix (C5); the shared
+// fixture helpers (wstPlanRun, wstLinkRun, wstOverlapSection) are slice 0's.
+
+// watchClearanceStatusEventsTReplan stores a NEWER standard_v1 plan listing
+// paths on stageID: the strict loader picks the latest plan artifact, so the
+// run's effective scope becomes paths with nothing else in the world changed.
+func watchClearanceStatusEventsTReplan(t *testing.T, f *wevFixture, stageID uuid.UUID, paths ...string) {
+	t.Helper()
+	body, err := json.Marshal(overlapPlan(paths...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := "standard_v1"
+	f.art.mu.Lock()
+	defer f.art.mu.Unlock()
+	f.art.all = append(f.art.all, &artifact.Artifact{ID: uuid.New(), StageID: stageID, Kind: artifact.KindPlan,
+		SchemaVersion: &v, Content: body, CreatedAt: wsNow.Add(-time.Minute)})
+}
+
+// watchClearanceStatusEventsTSection is a response's snapshot overlap section.
+func watchClearanceStatusEventsTSection(t *testing.T, resp watchEventsResponse) watchClearanceStatusSection {
+	t.Helper()
+	if resp.Snapshots == nil || resp.Snapshots.CrossCampaignOverlap == nil {
+		t.Fatalf("snapshots carry no cross_campaign_overlap: %+v", resp.Snapshots)
+	}
+	return *resp.Snapshots.CrossCampaignOverlap
+}
+
+// watchClearanceStatusEventsTOtherClasses marshals the snapshot without its
+// overlap section, so a test can require that nothing else moved.
+func watchClearanceStatusEventsTOtherClasses(t *testing.T, resp watchEventsResponse) string {
+	t.Helper()
+	sn := *resp.Snapshots
+	sn.CrossCampaignOverlap = nil
+	b, err := json.Marshal(struct {
+		S watchSnapshots     `json:"s"`
+		U []watchUnavailable `json:"u"`
+	}{sn, resp.Unavailable})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// TestWatchEvents_SnapshotCarriesOverlap: the events read's snapshots carry
+// the watch status read's contained cross_campaign_overlap section, equal
+// field for field (the populated pair with both listed campaign ids and the
+// enveloped path, and the plan_absent run in unknown[]).
+func TestWatchEvents_SnapshotCarriesOverlap(t *testing.T) {
+	f := newWatchEventsFixture(t)
+	a, _ := f.wstPlanRun(wstAcctA, run.StateRunning, wsNow.Add(-3*time.Hour), "backend/x.go", "docs/a.md")
+	b, _ := f.wstPlanRun(wstAcctA, run.StateRunning, wsNow.Add(-2*time.Hour), "backend/x.go")
+	bare, _ := f.wstPlanRun(wstAcctA, run.StatePending, wsNow.Add(-time.Hour))
+	ca, cb := f.campaign(wstAcctA, campaign.StateRunning), f.campaign(wstAcctA, campaign.StateRunning)
+	f.wstLinkRun(ca, a)
+	f.wstLinkRun(cb, b)
+	id := wstIdentity(wstAcctA)
+
+	w := f.getWith(f.server(), id, "", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("watch events = %d %s", w.Code, w.Body.String())
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := raw["snapshots"].(map[string]any)["cross_campaign_overlap"]; !ok {
+		t.Fatalf("the marshalled snapshots lack cross_campaign_overlap: %s", w.Body.String())
+	}
+	var resp watchEventsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	got := watchClearanceStatusEventsTSection(t, resp)
+
+	sw := f.get(id)
+	if sw.Code != http.StatusOK {
+		t.Fatalf("watch status = %d %s", sw.Code, sw.Body.String())
+	}
+	if want := wstOverlapSection(t, sw.Body.String()); !reflect.DeepEqual(got, want) {
+		t.Errorf("snapshot section = %+v\nwant the watch status read's %+v", got, want)
+	}
+	if len(got.Pairs) != 1 || got.ScannedRuns != 3 || got.ScanTruncated {
+		t.Fatalf("section = %+v, want one pair over 3 scanned runs", got)
+	}
+	p := got.Pairs[0]
+	lo, hi, clo, chi := a, b, ca, cb
+	if b.ID.String() < a.ID.String() {
+		lo, hi, clo, chi = b, a, cb, ca
+	}
+	if p.RunA != lo.ID || p.RunB != hi.ID || p.Class != watchClearanceStatusClassCode || p.PathCount != 1 ||
+		len(p.Paths) != 1 || p.Paths[0] != watchEnvelope("backend/x.go") ||
+		p.CampaignA == nil || *p.CampaignA != clo.ID || p.CampaignB == nil || *p.CampaignB != chi.ID {
+		t.Errorf("pair = %+v, want %s|%s code with campaigns %s %s and one enveloped backend/x.go", p, lo.ID, hi.ID, clo.ID, chi.ID)
+	}
+	if len(got.Unknown) != 1 || got.Unknown[0].RunID != bare.ID || got.Unknown[0].Evidence != watchClearanceEvidencePlanAbsent {
+		t.Errorf("unknown = %+v, want only %s plan_absent", got.Unknown, bare.ID)
+	}
+}
+
+// TestWatchEvents_OverlapPairMovesFingerprint: a NEW code pair between two
+// existing runs (one run re-plans onto the other's path), with nothing else
+// in the snapshot changed, flips snapshot_changed. The unchanged arm is the
+// control: a re-read of the same world never flips it. Counterfactual (CF-E):
+// dropping the Overlaps classes from watchSnapshotFingerprint leaves the
+// pair arm false: RED.
+func TestWatchEvents_OverlapPairMovesFingerprint(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		replan bool
+	}{{"new code pair", true}, {"unchanged (control)", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWatchEventsFixture(t)
+			a, _ := f.wstPlanRun(wstAcctA, run.StateRunning, wsNow.Add(-3*time.Hour), "backend/a.go")
+			_, bPlan := f.wstPlanRun(wstAcctA, run.StateRunning, wsNow.Add(-2*time.Hour), "backend/b.go")
+			f.wstLinkRun(f.campaign(wstAcctA, campaign.StateRunning), a)
+			id := wstIdentity(wstAcctA)
+			init := f.read(id, "", "")
+			if sec := watchClearanceStatusEventsTSection(t, init); len(sec.Pairs) != 0 || len(sec.Unknown) != 0 || sec.ScannedRuns != 2 {
+				t.Fatalf("fixture invalid: the initial section = %+v, want two resolved runs and no pair", sec)
+			}
+			if tc.replan {
+				watchClearanceStatusEventsTReplan(t, f, bPlan.ID, "backend/b.go", "backend/a.go")
+			}
+			resp := f.readOn(f.fresh(), id, init.NextCursor, "")
+			sec := watchClearanceStatusEventsTSection(t, resp)
+			if tc.replan && (len(sec.Pairs) != 1 || sec.Pairs[0].Class != watchClearanceStatusClassCode) {
+				t.Fatalf("fixture invalid: after the re-plan the section = %+v, want one code pair", sec)
+			}
+			if got, want := watchClearanceStatusEventsTOtherClasses(t, resp), watchClearanceStatusEventsTOtherClasses(t, init); got != want {
+				t.Fatalf("fixture invalid: a snapshot class other than the overlap moved:\n%s\nwant\n%s", got, want)
+			}
+			if resp.SnapshotChanged != tc.replan {
+				t.Errorf("snapshot_changed = %v, want %v (fingerprint %s, cursor fingerprint from %s)",
+					resp.SnapshotChanged, tc.replan, resp.SnapshotFingerprint, init.SnapshotFingerprint)
+			}
+		})
+	}
+}
+
+// TestWatchEvents_PlanAbsentDoesNotMoveFingerprint: a new visible run with no
+// plan (a pending run with no stage the stranded rules see) enters the
+// section as unknown plan_absent, and snapshot_changed stays false: a run
+// waiting for its plan is not a change a watch acts on. Counterfactual
+// (CF-F): removing the plan_absent exclusion flips the fingerprint: RED.
+func TestWatchEvents_PlanAbsentDoesNotMoveFingerprint(t *testing.T) {
+	f := newWatchEventsFixture(t)
+	f.wstPlanRun(wstAcctA, run.StateRunning, wsNow.Add(-3*time.Hour), "backend/a.go")
+	f.wstPlanRun(wstAcctA, run.StateRunning, wsNow.Add(-2*time.Hour), "backend/b.go")
+	id := wstIdentity(wstAcctA)
+	init := f.read(id, "", "")
+
+	bare, _ := f.wstPlanRun(wstAcctA, run.StatePending, wsNow.Add(-time.Hour))
+	resp := f.readOn(f.fresh(), id, init.NextCursor, "")
+	sec := watchClearanceStatusEventsTSection(t, resp)
+	want := []watchClearanceStatusUnknown{{RunID: bare.ID, Evidence: watchClearanceEvidencePlanAbsent}}
+	if !reflect.DeepEqual(sec.Unknown, want) || sec.ScannedRuns != 3 {
+		t.Fatalf("fixture invalid: section = %+v, want %+v over 3 scanned runs", sec, want)
+	}
+	if got, prev := watchClearanceStatusEventsTOtherClasses(t, resp), watchClearanceStatusEventsTOtherClasses(t, init); got != prev {
+		t.Fatalf("fixture invalid: a snapshot class other than the overlap moved:\n%s\nwant\n%s", got, prev)
+	}
+	if resp.SnapshotChanged {
+		t.Errorf("snapshot_changed = true for a plan_absent run (fingerprint %s, was %s)", resp.SnapshotFingerprint, init.SnapshotFingerprint)
+	}
+}
+
+// TestWatchEvents_HiddenRunDoesNotMoveFingerprint: below the list bound, a
+// watch seat's fingerprint and section never move for runs outside its
+// visibility. An untenanted run and an account-B run, both sharing the
+// seat's visible run's code path, appear after the seat's cursor: the seat's
+// section still scans its one run with no pair and no unknown entry, its
+// body names neither hidden id, and snapshot_changed stays false. The
+// operator bearer on the same world is the fixture-validity control: the
+// untenanted run is visible to it, forms a pair and flips its fingerprint.
+func TestWatchEvents_HiddenRunDoesNotMoveFingerprint(t *testing.T) {
+	f := newWatchEventsFixture(t)
+	v, _ := f.wstPlanRun(wstAcctA, run.StateRunning, wsNow.Add(-3*time.Hour), "backend/x.go")
+	f.wstLinkRun(f.campaign(wstAcctA, campaign.StateRunning), v)
+	seatID, op := wstSeatIdentity(wstAcctA), wstIdentity(wstAcctA)
+	decode := func(rr *httptest.ResponseRecorder) (string, watchEventsResponse) {
+		t.Helper()
+		if rr.Code != http.StatusOK {
+			t.Fatalf("watch events = %d %s", rr.Code, rr.Body.String())
+		}
+		var resp watchEventsResponse
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		return rr.Body.String(), resp
+	}
+	_, seatInit := decode(f.getAsSeat(f.fresh(), seatID, wstRepo, wstSeat(), "", ""))
+	_, opInit := decode(f.getAsSeat(f.fresh(), op, wstRepo, nil, "", ""))
+
+	untenanted, _ := f.wstPlanRun("", run.StateRunning, wsNow.Add(-2*time.Hour), "backend/x.go")
+	foreign, _ := f.wstPlanRun(wstAcctB, run.StatePending, wsNow.Add(-time.Hour), "backend/x.go")
+	f.wstLinkRun(f.campaign("", campaign.StateRunning), untenanted)
+
+	seatRaw, seatResp := decode(f.getAsSeat(f.fresh(), seatID, wstRepo, wstSeat(), seatInit.NextCursor, ""))
+	sec := watchClearanceStatusEventsTSection(t, seatResp)
+	if sec.ScannedRuns != 1 || sec.ScanTruncated || len(sec.Pairs) != 0 || len(sec.Unknown) != 0 {
+		t.Errorf("seat section = %+v, want its one run scanned, no pair, no unknown", sec)
+	}
+	for _, hidden := range []uuid.UUID{untenanted.ID, foreign.ID} {
+		if strings.Contains(seatRaw, hidden.String()) {
+			t.Errorf("the seat's body names the hidden run %s", hidden)
+		}
+	}
+	if seatResp.SnapshotChanged {
+		t.Errorf("seat snapshot_changed = true for runs outside its visibility (fingerprint %s, was %s)",
+			seatResp.SnapshotFingerprint, seatInit.SnapshotFingerprint)
+	}
+
+	_, opResp := decode(f.getAsSeat(f.fresh(), op, wstRepo, nil, opInit.NextCursor, ""))
+	opSec := watchClearanceStatusEventsTSection(t, opResp)
+	if len(opSec.Pairs) != 1 || !opResp.SnapshotChanged {
+		t.Fatalf("fixture invalid: the operator section = %+v (snapshot_changed %v), want the visible untenanted run paired and a flip",
+			opSec, opResp.SnapshotChanged)
+	}
 }

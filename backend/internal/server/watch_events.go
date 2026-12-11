@@ -419,6 +419,9 @@ type watchSnapshots struct {
 	StrandedStages          *[]watchStrandedStage          `json:"stranded_stages,omitempty"`
 	DispatcherBlockedStages *[]watchDispatcherBlockedStage `json:"dispatcher_blocked_stages,omitempty"`
 	PendingAmendments       *[]watchPendingAmendmentView   `json:"pending_amendments,omitempty"`
+	// CrossCampaignOverlap is the contained status's cross_campaign_overlap
+	// section, copied (watch_status_overlap.go).
+	CrossCampaignOverlap *watchClearanceStatusSection `json:"cross_campaign_overlap,omitempty"`
 }
 
 // Runner states and dispatcher health classes.
@@ -863,6 +866,10 @@ func (s *Server) watchEventSnapshots(ctx context.Context, sc watchReadScope, now
 		pending := append([]watchPendingAmendmentView{}, *status.PendingAmendments...)
 		snap.PendingAmendments = &pending
 	}
+	if status.CrossCampaignOverlap != nil {
+		ov := *status.CrossCampaignOverlap
+		snap.CrossCampaignOverlap = &ov
+	}
 	if sc.seat {
 		unavail = append(unavail, watchWithheld(watchSourceHostAdmissionHold, watchWithheldAdmissionHoldDetail),
 			watchWithheld(watchSourceThresholdCrossings, watchWithheldCrossingsDetail))
@@ -966,8 +973,11 @@ func watchCrossingFrom(e *audit.Entry, now time.Time) *watchThresholdCrossing {
 // watchSnapshotFingerprint is the first 16 hex of the sha256 of canonical
 // JSON over the snapshot's coarse classes only, never ages: runner states,
 // dispatcher health, admission held, the latest crossing's sequence, the
-// stranded and dispatcher-blocked stage ids, the pending amendment ids and
-// the snapshot-side unavailable source names.
+// stranded and dispatcher-blocked stage ids, the pending amendment ids, the
+// cross_campaign_overlap classes (pairs, non-plan_absent unknown entries,
+// scan_truncated and pairs_truncated; transient unknown evidence such as scope_read_failed after
+// a read error can flip snapshot_changed) and the snapshot-side unavailable
+// source names.
 func watchSnapshotFingerprint(snap *watchSnapshots, unavail []watchUnavailable) string {
 	type classes struct {
 		Runners     []string `json:"runners"`
@@ -978,6 +988,10 @@ func watchSnapshotFingerprint(snap *watchSnapshots, unavail []watchUnavailable) 
 		Blocked     []string `json:"blocked"`
 		Amendments  []string `json:"amendments"`
 		Unavailable []string `json:"unavailable"`
+		// Overlaps is the cross_campaign_overlap classes: pair:<a>|<b>|<class>,
+		// unknown:<id>|<evidence> for every evidence except plan_absent,
+		// scan_truncated and pairs_truncated. omitempty keeps an empty fingerprint byte-identical.
+		Overlaps []string `json:"overlaps,omitempty"`
 	}
 	k := classes{Runners: []string{}, Dispatchers: []string{}, Stranded: []string{}, Blocked: []string{},
 		Amendments: []string{}, Unavailable: []string{}}
@@ -1013,6 +1027,22 @@ func watchSnapshotFingerprint(snap *watchSnapshots, unavail []watchUnavailable) 
 				k.Amendments = append(k.Amendments, a.ID.String())
 			}
 		}
+		if ov := snap.CrossCampaignOverlap; ov != nil {
+			for _, p := range ov.Pairs {
+				k.Overlaps = append(k.Overlaps, "pair:"+p.RunA.String()+"|"+p.RunB.String()+"|"+p.Class)
+			}
+			for _, u := range ov.Unknown {
+				if u.Evidence != watchClearanceEvidencePlanAbsent {
+					k.Overlaps = append(k.Overlaps, "unknown:"+u.RunID.String()+"|"+u.Evidence)
+				}
+			}
+			if ov.ScanTruncated {
+				k.Overlaps = append(k.Overlaps, watchClearanceEvidenceScanTruncated)
+			}
+			if ov.PairsTruncated {
+				k.Overlaps = append(k.Overlaps, "pairs_truncated")
+			}
+		}
 	}
 	seen := map[string]bool{}
 	for _, u := range unavail {
@@ -1022,7 +1052,7 @@ func watchSnapshotFingerprint(snap *watchSnapshots, unavail []watchUnavailable) 
 			k.Unavailable = append(k.Unavailable, name)
 		}
 	}
-	for _, list := range [][]string{k.Runners, k.Dispatchers, k.Stranded, k.Blocked, k.Amendments, k.Unavailable} {
+	for _, list := range [][]string{k.Runners, k.Dispatchers, k.Stranded, k.Blocked, k.Amendments, k.Unavailable, k.Overlaps} {
 		sort.Strings(list)
 	}
 	body, _ := json.Marshal(k)
