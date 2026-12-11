@@ -99,6 +99,35 @@ Threaded through `CreateRunParams.AutoDispatch` → `postgres.CreateRun` → `ro
 
 **sqlc.** `db/queries.sql.go` was hand-edited, following the documented procedure: `sqlc generate` (v1.31.1) was run on the full `backend/sqlc.yaml` in a THROWAWAY copy of `backend/`, and only the generated `listRuns` constant, `ListRunsParams` and `ListRuns` function were copied back (byte-identical to sqlc's output; the rest of the regenerated file differs only by pre-existing hand-maintained drift, such as the preserve-on-regeneration `DeletePendingAcceptanceStage` block). The new arm takes `$10`, so `off`/`lim` moved to `$11`/`$12`, and `ListRunsParams.NonTerminal bool` (`json:"non_terminal"`) sits between `AccountID` and `Off`.
 
+## Transaction reads for the all-stop watch audience (#6185)
+
+Two package functions read runs on a caller's open `pgx.Tx`, so the read sees
+that transaction's settings (`app.account_id`, `row_security`) and snapshot
+rules. The all-stop watch verbs call them under the all-stop record lock, on
+the seat transaction `WithLiveSeat` holds.
+
+- `ListRunsTx(ctx, tx, f)` is `ListRuns` on `tx`: one shared `listRuns` body,
+  so the same `Limit`/`Offset` validation, the same ordering and the same
+  `NonTerminal` arm applied in SQL before `LIMIT`/`OFFSET`.
+  `TestPostgres_ListRunsTx_SameAsListRuns` pins the same rows and order, and that
+  it sees a run inserted on its own transaction which the pool read does not.
+- `ListNonTerminalRunIDsTx(ctx, tx, repo, accountID)` is the decision-point
+  statement: one hand-written `SELECT id FROM runs WHERE repo = $1 AND
+  ($2::uuid IS NULL OR account_id = $2 OR account_id IS NULL) AND state NOT IN
+  ('succeeded', 'failed', 'cancelled') ORDER BY created_at DESC, id DESC`, with
+  **no** `LIMIT`. `accountID` `""` spans every account; a set account keeps its
+  own runs plus the untenanted ones, exactly the runs a stop in that partition
+  binds (`allstop.Binds`). A malformed account id, an empty repo or a nil tx is
+  refused, never widened to every account. `TestNonTerminalLiteralTracksIsTerminal`
+  seeds one run per `State` constant parsed from `run.go` and requires both reads
+  to return exactly the `!IsTerminal()` set; `TestPostgres_ListNonTerminalRunIDsTx_ScopeAndStates`
+  pins the account scope over 230 runs.
+
+A pool read (`ListRuns` and the other `postgresRepo` reads) runs in its own
+implicit transaction and carries no `app.account_id`; under an RLS-enforced role
+it sees only the untenanted rows. Only the `Tx` reads inherit a caller's tenant
+scope.
+
 ## `runs_retry_child_once_idx` — atomic CI-failure-retry dedup (E45.22 / #2043)
 
 The same migration creates `CREATE UNIQUE INDEX runs_retry_child_once_idx ON runs (parent_run_id, retry_attempt) WHERE parent_run_id IS NOT NULL AND retry_attempt > 0`. Both CI-failure retry paths (the pre-existing GitHub `check_run` path and the GitLab pipeline path) previously deduplicated with a read followed by a write and no atomicity between them, so two concurrent deliveries for one failure could both observe "no child yet" and both insert.
