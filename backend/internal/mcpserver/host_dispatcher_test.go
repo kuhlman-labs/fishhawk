@@ -2208,13 +2208,18 @@ func TestHdRunDispatchHeldDetail_InheritedNamesNoAncestor(t *testing.T) {
 	}
 	own := uuid.NewString()
 	want := "an operator dispatch hold on this run (held_run_id " + own + ", inherited false, held_by github:operator) parks this run's new dispatches; clear it with fishhawk_hold_dispatch run_id " + own + " action clear, and the stage spawns on the next tick"
-	if got := hdRunDispatchHeldDetail(hdTestHold(own, false)); got != want || !hdRunDispatchHeldDetailIsOwn(got) {
-		t.Errorf("own detail = %q (own %v); want today's text %q", got, hdRunDispatchHeldDetailIsOwn(got), want)
+	got := hdRunDispatchHeldDetail(hdTestHold(own, false))
+	if got != want || !hdRunDispatchHeldDetailIsOwn(got, own) {
+		t.Errorf("own detail = %q (own %v); want today's text %q", got, hdRunDispatchHeldDetailIsOwn(got, own), want)
+	}
+	// D85: the own form is an own hold only for the run it names.
+	if other := uuid.NewString(); hdRunDispatchHeldDetailIsOwn(got, other) {
+		t.Errorf("own detail naming run %s reads as run %s's own hold", own, other)
 	}
 	if n := len(hdRunDispatchHeldInheritedDetail); n > hostDispatchTextMax || boundHostDispatchText(hdRunDispatchHeldInheritedDetail) != hdRunDispatchHeldInheritedDetail {
 		t.Errorf("inherited detail is %d bytes; want at most hostDispatchTextMax (%d) and unchanged by bounding", n, hostDispatchTextMax)
 	}
-	if hdRunDispatchHeldDetailIsOwn(hdRunDispatchHeldInheritedDetail) {
+	if hdRunDispatchHeldDetailIsOwn(hdRunDispatchHeldInheritedDetail, own) {
 		t.Error("the inherited constant reads as an own-hold detail")
 	}
 }

@@ -1494,9 +1494,12 @@ func TestObserveHostDispatch_RunDispatchHeld(t *testing.T) {
 // and its holder) and any other unrecognized detail read the generic
 // may-be-inherited wording. Neither echoes the detail: refusal_detail
 // becomes the inherited constant, and no ancestor id or holder reaches the
-// next_step. None says "on the held run (held_run_id)".
+// next_step. None says "on the held run (held_run_id)". D85: an own-form
+// detail is an own hold only when its held_run_id is THIS run; one naming
+// another run (or whose id is missing or unparseable) reads the generic
+// wording and echoes neither that run's id nor its holder.
 func TestObserveHostDispatch_RunDispatchHeldInheritedNextStep(t *testing.T) {
-	runID, stageID, parent := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	runID, stageID, parent, foreign := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
 	probe := func(detail string) hostDispatchProbe {
 		st := hdoStatus()
 		st.RunRefusals = map[string]hostDispatchRunRefusal{runID: {RunID: runID, StageID: stageID, Code: hdRefuseRunDispatchHeld,
@@ -1511,6 +1514,9 @@ func TestObserveHostDispatch_RunDispatchHeldInheritedNextStep(t *testing.T) {
 		{"inherited constant", hdRunDispatchHeldInheritedDetail, hostDispatchRunHeldInheritedNextStep},
 		{"legacy inherited detail", legacy, hostDispatchRunHeldMaybeInheritedNextStep},
 		{"unrecognized detail", "held by " + parent, hostDispatchRunHeldMaybeInheritedNextStep},
+		{"mismatched own-form detail", hdRunDispatchHeldDetail(&RunDispatchHold{HeldRunID: foreign, HeldBy: "github:hidden-holder"}), hostDispatchRunHeldMaybeInheritedNextStep},
+		{"own-form detail with an unparseable id", hdRunDispatchHeldOwnPrefix + "not-a-run" + hdRunDispatchHeldOwnMarker + "github:hidden-holder) parks this run's new dispatches", hostDispatchRunHeldMaybeInheritedNextStep},
+		{"own-form detail with no id", hdRunDispatchHeldOwnPrefix + hdRunDispatchHeldOwnMarker + "github:hidden-holder) parks this run's new dispatches", hostDispatchRunHeldMaybeInheritedNextStep},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1525,18 +1531,23 @@ func TestObserveHostDispatch_RunDispatchHeldInheritedNextStep(t *testing.T) {
 				t.Fatalf("refusal_detail %q; want the inherited constant (never the stored text)", obs.RefusalDetail)
 			}
 			hdoContainsAll(t, "next_step", v.NextStep, "ancestor", "can see", "fishhawk_hold_dispatch action clear", "Do not dispatch past the hold")
-			hdoContainsNone(t, "next_step", v.NextStep, parent, "github:hidden-holder", "held_run_id", "on this run when")
+			hdoContainsNone(t, "next_step", v.NextStep, parent, foreign, "github:hidden-holder", "held_run_id", "on this run when")
+			hdoContainsNone(t, "refusal_detail", obs.RefusalDetail, parent, foreign, "github:hidden-holder", "held_run_id")
 		})
 	}
-	t.Run("own detail", func(t *testing.T) {
-		own := hdRunDispatchHeldDetail(&RunDispatchHold{HeldRunID: runID, HeldBy: "github:op"})
-		obs, v := observeHostDispatch(probe(own), runID, stageID, hdoNow)
-		if obs.State != hostDispatchStateHeld || obs.RefusalDetail != own {
-			t.Fatalf("state %q refusal_detail %q; want held with the own detail kept", obs.State, obs.RefusalDetail)
-		}
-		hdoContainsAll(t, "next_step", v.NextStep, "on this run", runID, "fishhawk_hold_dispatch action clear")
-		hdoContainsNone(t, "next_step", v.NextStep, "ancestor", "on the held run")
-	})
+	// The control: a genuine own detail (and the same id in another
+	// canonical-equal spelling) keeps its detail and directs a clear here.
+	for name, heldRunID := range map[string]string{"own detail": runID, "own detail with an upper-case id": strings.ToUpper(runID)} {
+		t.Run(name, func(t *testing.T) {
+			own := hdRunDispatchHeldDetail(&RunDispatchHold{HeldRunID: heldRunID, HeldBy: "github:op"})
+			obs, v := observeHostDispatch(probe(own), runID, stageID, hdoNow)
+			if obs.State != hostDispatchStateHeld || obs.RefusalDetail != own {
+				t.Fatalf("state %q refusal_detail %q; want held with the own detail kept", obs.State, obs.RefusalDetail)
+			}
+			hdoContainsAll(t, "next_step", v.NextStep, "on this run", heldRunID, "github:op", "fishhawk_hold_dispatch action clear")
+			hdoContainsNone(t, "next_step", v.NextStep, "ancestor", "on the held run")
+		})
+	}
 }
 
 // hdoBudgetDetail is the real budget_blocked refusal detail the dispatcher

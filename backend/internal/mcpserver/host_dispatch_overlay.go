@@ -112,9 +112,10 @@ const hostDispatchRunHeldInheritedNextStep = "An operator dispatch hold inherite
 
 // hostDispatchRunHeldMaybeInheritedNextStep is the next_step for a
 // run_dispatch_held detail that is neither the inherited constant nor a
-// recognized own hold (D78: the legacy inherited form a pre-upgrade
-// dispatcher wrote, which names the ancestor). It is never classed as an own
-// hold and never echoes the detail.
+// recognized own hold on the observed run (D78: the legacy inherited form a
+// pre-upgrade dispatcher wrote, which names the ancestor; D85: an own-form
+// detail naming another run). It is never classed as an own hold and never
+// echoes the detail.
 const hostDispatchRunHeldMaybeInheritedNextStep = "An operator dispatch hold parks this run; it may be inherited from an ancestor run, which is not named here (it may be outside your visibility). Someone who can see that ancestor must clear it there with fishhawk_hold_dispatch action clear; the dispatcher spawns the stage on the next tick after the clear. Do not dispatch past the hold."
 
 // The per-run refusal code sets. Membership is tested on the RAW code read
@@ -539,12 +540,13 @@ func observeHostDispatch(p hostDispatchProbe, runID, stageID string, now time.Ti
 	if ref, ok := st.RunRefusals[runID]; ok {
 		obs.RefusalCode = boundHostDispatchText(ref.Code)
 		obs.RefusalDetail = boundHostDispatchText(ref.Detail)
-		if ref.Code == hdRefuseRunDispatchHeld && !hdRunDispatchHeldDetailIsOwn(ref.Detail) {
-			// E116.46 / #6198 (D78): a run_dispatch_held detail that is not
-			// a recognized own hold (the inherited constant, or the legacy
-			// inherited form a pre-upgrade dispatcher wrote, which names the
-			// ancestor) is never echoed: it reads as the generic inherited
-			// detail on every arm below.
+		if ref.Code == hdRefuseRunDispatchHeld && !hdRunDispatchHeldDetailIsOwn(ref.Detail, runID) {
+			// E116.46 / #6198 (D78, D85): a run_dispatch_held detail that is
+			// not a recognized own hold ON THIS RUN (the inherited constant,
+			// the legacy inherited form a pre-upgrade dispatcher wrote, which
+			// names the ancestor, or an own-form detail naming another run)
+			// is never echoed: it reads as the generic inherited detail on
+			// every arm below.
 			obs.RefusalDetail = hdRunDispatchHeldInheritedDetail
 		}
 		obs.RefusalStageID = boundHostDispatchText(ref.StageID)
@@ -583,12 +585,13 @@ func observeHostDispatch(p hostDispatchProbe, runID, stageID string, now time.Ti
 				// (run.dispatch_hold.reason is data). Only a recognized own
 				// hold directs a clear on this run (E116.46 / #6198): an
 				// inherited hold, and any detail that is not a recognized
-				// own hold (D78: the legacy inherited form included), names
-				// no ancestor and directs the clear to whoever can see it.
+				// own hold on this run (D78: the legacy inherited form
+				// included; D85: an own form naming another run), names no
+				// ancestor and directs the clear to whoever can see it.
 				switch {
 				case ref.Detail == hdRunDispatchHeldInheritedDetail:
 					next = hostDispatchRunHeldInheritedNextStep
-				case hdRunDispatchHeldDetailIsOwn(ref.Detail):
+				case hdRunDispatchHeldDetailIsOwn(ref.Detail, runID):
 					next = fmt.Sprintf("An operator dispatch hold on this run parks it%s. Clear it with fishhawk_hold_dispatch action clear on this run when its dispatches may resume; the dispatcher spawns the stage on the next tick. Do not dispatch past the hold.", detail)
 				default:
 					next = hostDispatchRunHeldMaybeInheritedNextStep

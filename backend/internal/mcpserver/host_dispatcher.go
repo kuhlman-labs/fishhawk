@@ -469,13 +469,29 @@ func hdRunDispatchHeldDetail(hold *RunDispatchHold) string {
 }
 
 // hdRunDispatchHeldDetailIsOwn reports a detail hdRunDispatchHeldDetail
-// rendered for an OWN hold (this dispatcher's, or a pre-#6198 one's: the own
-// form is unchanged). Any other run_dispatch_held detail, including the legacy
+// rendered for an OWN hold on run runID (this dispatcher's, or a pre-#6198
+// one's: the own form is unchanged). The held_run_id the detail embeds must
+// equal runID by canonical UUID comparison (D85): an own-form detail naming
+// another run, or whose id is missing or does not parse, is not this run's
+// own hold. Any other run_dispatch_held detail, including the legacy
 // inherited form a pre-upgrade dispatcher wrote (it names the ancestor), is
-// not an own hold: the overlay never directs a clear on this run for it and
-// never echoes it.
-func hdRunDispatchHeldDetailIsOwn(detail string) bool {
-	return strings.HasPrefix(detail, hdRunDispatchHeldOwnPrefix) && strings.Contains(detail, hdRunDispatchHeldOwnMarker)
+// not an own hold either: the overlay never directs a clear on this run for
+// it and never echoes it.
+func hdRunDispatchHeldDetailIsOwn(detail, runID string) bool {
+	rest, ok := strings.CutPrefix(detail, hdRunDispatchHeldOwnPrefix)
+	if !ok {
+		return false
+	}
+	heldRunID, _, ok := strings.Cut(rest, hdRunDispatchHeldOwnMarker)
+	if !ok {
+		return false
+	}
+	held, err := uuid.Parse(heldRunID)
+	if err != nil {
+		return false
+	}
+	run, err := uuid.Parse(runID)
+	return err == nil && held == run
 }
 
 // runDispatchHoldFromDetails reads a marker 409 run_dispatch_held refusal's
