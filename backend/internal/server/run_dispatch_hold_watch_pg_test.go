@@ -11,6 +11,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -570,5 +571,126 @@ func TestWatchHoldPG_OneEscalationPerMultipleUnderConcurrentFirstSetsAndReplacem
 	rep, err := a.evaluateWatchHoldDelay(ctx, "", key)
 	if err != nil || rep.Anchor != anchor || rep.Multiple != 2 || rep.Phase != holdNoticePhaseSent {
 		t.Fatalf("report = %+v, %v; want multiple 2 settled sent on the anchor %s", rep, err, anchor)
+	}
+}
+
+// holdPGOutcomeFault wraps the real repository: it fails the FIRST unguarded
+// notice outcome append (AppendChainedGuarded of run_dispatch_hold_notice)
+// and forwards the stamped claim and the obligation read unchanged.
+type holdPGOutcomeFault struct {
+	audit.Repository
+	mu     sync.Mutex
+	failed bool
+}
+
+func (h *holdPGOutcomeFault) AppendChainedGuarded(ctx context.Context, p audit.ChainAppendParams, guard audit.AppendGuard) (*audit.Entry, error) {
+	h.mu.Lock()
+	fail := !h.failed && p.Category == CategoryRunDispatchHoldNotice
+	if fail {
+		h.failed = true
+	}
+	h.mu.Unlock()
+	if fail {
+		return nil, errors.New("holdPGOutcomeFault: injected outcome append failure")
+	}
+	return h.Repository.(audit.GuardedChainAppender).AppendChainedGuarded(ctx, p, guard)
+}
+
+func (h *holdPGOutcomeFault) AppendChainedGuardedStamped(ctx context.Context, p audit.ChainAppendParams, stamp audit.AppendStamp) (*audit.Entry, error) {
+	return h.Repository.(audit.GuardedStampAppender).AppendChainedGuardedStamped(ctx, p, stamp)
+}
+
+func (h *holdPGOutcomeFault) ReadObligationRows(ctx context.Context, q audit.ObligationQuery) ([]*audit.Entry, error) {
+	return h.Repository.(audit.ObligationReader).ReadObligationRows(ctx, q)
+}
+
+// #6184 (D67 9), cross-boundary with the REAL crewmessage mailbox: a watch
+// set and a human clear owe three hold notices (operator x2 on the held run's
+// chain; the watch notice repository-anchored, so its crew_message_sent row
+// lands on the GLOBAL chain). The first outcome append fails; after stamp +
+// max(lease, backoff) the second claim re-sends. Every claim and outcome
+// row's dedupe_key equals the key line of EVERY persisted crew_message_sent
+// document of its obligation (two for the re-sent one), and the watch
+// notice's document is on the global chain (run_id NULL).
+func TestWatchHoldPG_DedupeKeyEqualsPersistedNoticesIncludingGlobalChain(t *testing.T) {
+	f := newWatchHoldPG(t)
+	r := f.seedRun()
+	ctx := context.Background()
+	p := runDispatchHoldAuditPayload{Action: runDispatchHoldActionSet, Reason: "watch: key", Actor: f.seat.Subject()}
+	p.Setter = &dispatchHoldSetter{Kind: dispatchHoldSetterWatch, SeatID: f.seat.ID, SeatGeneration: f.seat.Generation}
+	raw, _ := json.Marshal(p)
+	agent, subject := audit.ActorAgent, f.seat.Subject()
+	set, err := f.ar.AppendChained(ctx, audit.ChainAppendParams{RunID: r.ID, Timestamp: f.clock(),
+		Category: CategoryRunDispatchHoldSet, ActorKind: &agent, ActorSubject: &subject, Payload: raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	human, captain := audit.ActorUser, "github:captain"
+	cp, _ := json.Marshal(map[string]any{"action": "clear", "reason": "human clear", "actor": captain, "clears_set_sequence": set.Sequence})
+	if _, err := f.ar.AppendChained(ctx, audit.ChainAppendParams{RunID: r.ID, Timestamp: f.clock(),
+		Category: CategoryRunDispatchHoldCleared, ActorKind: &human, ActorSubject: &captain, Payload: cp}); err != nil {
+		t.Fatal(err)
+	}
+	s := f.server()
+	s.cfg.AuditRepo = &holdPGOutcomeFault{Repository: f.ar}
+	if _, err := s.deliverHoldNotices(ctx, r.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.advance(holdNoticeClaimLease)
+	if rep, err := s.deliverHoldNotices(ctx, r.ID); err != nil || rep.Outstanding != 0 {
+		t.Fatalf("second pass = %+v, %v; want every obligation sent", rep, err)
+	}
+	type doc struct {
+		global bool
+		text   string
+	}
+	var docs []doc
+	rows, err := f.pool.Query(ctx, `SELECT run_id IS NULL, payload::text FROM audit_entries WHERE category = 'crew_message_sent'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var d doc
+		if err := rows.Scan(&d.global, &d.text); err != nil {
+			t.Fatal(err)
+		}
+		docs = append(docs, d)
+	}
+	rows.Close()
+	keys := map[string]int{}
+	for _, e := range f.rows(r.ID, CategoryRunDispatchHoldNotice) {
+		var np dispatchHoldNoticePayload
+		_ = json.Unmarshal(e.Payload, &np)
+		want := holdNoticeKey(r.ID, np.ActSequence, np.Recipient)
+		if np.DedupeKey != want {
+			t.Errorf("%s row key = %q, want %q", np.Phase, np.DedupeKey, want)
+		}
+		keys[np.DedupeKey]++
+	}
+	if len(keys) != 3 {
+		t.Fatalf("obligation keys = %v, want 3", keys)
+	}
+	resent := 0
+	for key := range keys {
+		var n int
+		var global bool
+		for _, d := range docs {
+			if strings.Contains(d.text, "dedupe_key: "+key) {
+				n++
+				global = d.global
+			}
+		}
+		if n == 2 {
+			resent++
+		}
+		if n < 1 || n > 2 {
+			t.Errorf("key %s: %d persisted documents, want 1 or 2", key, n)
+		}
+		if strings.HasSuffix(key, ":"+holdNoticeRecipientWatch) != global {
+			t.Errorf("key %s: global chain = %v, want only the watch notice there", key, global)
+		}
+	}
+	if resent != 1 {
+		t.Errorf("re-sent obligations = %d, want exactly the one whose outcome append failed", resent)
 	}
 }

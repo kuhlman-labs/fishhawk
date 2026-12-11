@@ -2261,12 +2261,23 @@ Notes:
     sequences, the actor and a closed code only.
   - `run_dispatch_hold_notice` — the claim / send-outcome protocol of one
     mandatory hold notice per `(act_sequence, recipient)`
-    (`server/run_dispatch_hold_notice.go`): `{phase, act_sequence, act,
-    recipient, attempt?, claim_sequence?, crew_sequence?, error_class?}`,
-    `phase` one of `claimed`, `sent`, `failed` or `exhausted` (all
-    `holdNoticeMaxAttempts` attempts failed). Delivery is at-least-once: a
-    crash after a committed send and before its outcome row can re-send once
-    the claim lease lapses. Withheld from run-bound readers.
+    (`server/run_dispatch_hold_notice.go`, the shared model in
+    `server/notice_obligation.go`, #6184): `{phase, act_sequence, act,
+    recipient, attempt?, claim_sequence?, crew_sequence?, error_class?,
+    dedupe_key?, retry_at?}`, `phase` one of `claimed`, `sent`, `failed` or
+    `refused`. An obligation is OWED, SENT or REFUSED: only `message_invalid`
+    is refused (terminal, never retried); every other failure (`send_failed`,
+    and `lease_short`, written instead of a send whose claim lease has less
+    than the minimum send window left) is a `failed` row whose `retry_at` is
+    the claim's time + a capped backoff (30 s doubling to 30 min), and the
+    obligation stays owed. A pre-#6184 `exhausted` row is read only as legacy
+    (D60 Q2): it reopens the obligation unless its newest failed class is
+    `message_invalid`. Every claim and outcome row carries the obligation's
+    stable `dedupe_key`, also written as the notice detail's last line.
+    Delivery is at-least-once: a failed outcome append, or a crash after a
+    committed send and before its outcome row, re-sends once the claim's lease
+    and backoff lapse; a recipient drops the duplicate by `dedupe_key`.
+    Withheld from run-bound readers.
   - `run_dispatch_hold_delay_escalated` — the claim / send-outcome protocol of
     one bounded-delay escalation per `(delay_key, multiple)` on the key's
     anchor run (`server/run_dispatch_hold_delay.go`): `{phase, delay_key,

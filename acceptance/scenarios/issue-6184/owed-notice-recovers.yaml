@@ -1,0 +1,15 @@
+id: scenario:issue-6184/owed-notice-recovers
+statement: For both engines, a notice whose send fails 5 or more times stays owed and is delivered once the mailbox recovers, with no restart. Each failed attempt is a persisted row carrying attempt, error_class and retry_at, and no exhausted row is written.
+verify_hint: Rows on GET /v0/runs/{id}/audit (watch_act_notice, run_dispatch_hold_notice). Decided in the repository-local harness by RecoversAfterMaxAttempts.
+steps: 'Live: POST /v0/dev/fixtures {"scenario":"plan-gate-parked"}, then minted a run-bound fhm_ token (signing-key, dev/sign over ''{}'', mcp-token). GET /v0/runs/{run}/audit?category=watch_act_notice and ?category=run_dispatch_hold_notice both answered 200 with empty items. Posture B in the sanctioned checkout f1988384a: cd backend && go test ./internal/server -count=1 -v -run ''RecoversAfterMaxAttempts''.'
+steps_carried_from: head f1988384af83290b4e32fa6f0b202d24f80033b3 recorded_at 2026-12-11T09:52:51Z
+assertions:
+    expected: Owed past 5 failures (failed rows with attempt, error_class, retry_at; no exhausted row); delivered after recovery with no restart
+    observed_at_record: TestWatchActNotice_RecoversAfterMaxAttempts and TestHoldNotice_RecoversAfterMaxAttempts PASS
+    repro_handle: cd backend && go test ./internal/server -count=1 -v -run RecoversAfterMaxAttempts
+origin:
+    issue: 6184
+    pr: 6195
+    run_id: ee676259-bd5e-414a-983c-a78e9d54d04c
+    head_sha: 2a6e51e8af8fda652b39515801e877ac7e6b896b
+    recorded_at: 2026-12-11T10:51:57Z

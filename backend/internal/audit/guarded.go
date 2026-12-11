@@ -51,6 +51,7 @@ package audit
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -95,8 +96,10 @@ var ErrGuardReaderRunScope = errors.New("audit: guarded append reader is scoped 
 var ErrNilAppendGuard = errors.New("audit: guarded append requires a non-nil guard")
 
 // txChainReader reads a run's chain on the guarded append's own transaction.
+// It also answers ReadObligationRows (obligation_read.go) for the locked run.
 type txChainReader struct {
 	q     *auditdb.Queries
+	tx    pgx.Tx
 	runID uuid.UUID
 }
 
@@ -121,6 +124,20 @@ func (r txChainReader) ListForRunByCategory(ctx context.Context, runID uuid.UUID
 	return out, nil
 }
 
+// lockGuardedRun is the shared lock+reader core of every guarded append: it
+// takes the run-row lock FIRST and returns the reader bound to the same
+// transaction, scoped to the locked run.
+func lockGuardedRun(ctx context.Context, tx pgx.Tx, runID uuid.UUID) (txChainReader, error) {
+	rq := rundb.New(tx)
+	if _, err := rq.LockRunForUpdate(ctx, runID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return txChainReader{}, fmt.Errorf("audit: run %s not found", runID)
+		}
+		return txChainReader{}, fmt.Errorf("audit: lock run for guarded append: %w", err)
+	}
+	return txChainReader{q: auditdb.New(tx), tx: tx, runID: runID}, nil
+}
+
 // AppendChainedGuardedTx is the transaction-aware core of the guarded append.
 // The caller owns the transaction lifecycle and MUST run it at READ COMMITTED.
 // Ordering is load-bearing: lock, then guard, then AppendChainedTx (see the
@@ -130,24 +147,84 @@ func AppendChainedGuardedTx(ctx context.Context, tx pgx.Tx, p ChainAppendParams,
 		return nil, ErrNilAppendGuard
 	}
 	// Step 1: lock the run row before the guard reads anything.
-	rq := rundb.New(tx)
-	if _, err := rq.LockRunForUpdate(ctx, p.RunID); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, fmt.Errorf("audit: run %s not found", p.RunID)
-		}
-		return nil, fmt.Errorf("audit: lock run for guarded append: %w", err)
+	read, err := lockGuardedRun(ctx, tx, p.RunID)
+	if err != nil {
+		return nil, err
 	}
 
 	// Step 2: the guard, on the same transaction, under the lock. Its error
 	// is returned unwrapped so the caller's errors.As on a typed refusal
 	// works; the caller's rollback discards nothing because nothing was
 	// written.
-	if err := guard(ctx, txChainReader{q: auditdb.New(tx), runID: p.RunID}); err != nil {
+	if err := guard(ctx, read); err != nil {
 		return nil, err
 	}
 
 	// Step 3: the shared chained-append path.
 	return AppendChainedTx(ctx, tx, p)
+}
+
+// AppendStamp builds a stamped guarded append's payload under the run-row
+// lock (#6184). read is bound to the append's own transaction and scoped to
+// the locked run; it also satisfies ObligationReader. A non-nil error refuses
+// the append: nothing is written and the error is returned UNWRAPPED.
+type AppendStamp func(ctx context.Context, read ChainReader) (json.RawMessage, error)
+
+// GuardedStampAppender is an OPTIONAL capability on the concrete audit
+// Repository implementation (#6184): the guarded append whose PAYLOAD is
+// derived under the run-row lock from the locked read, the way
+// AppendChainedUnderBudget stamps its attempt. A notice claim uses it so the
+// persisted attempt is the locked claims+1, never a pre-read hint. Same
+// ordering, isolation and reader scoping as AppendChainedGuarded.
+type GuardedStampAppender interface {
+	// AppendChainedGuardedStamped locks the run row, runs stamp on the same
+	// transaction and appends p with the payload stamp returned. A stamp
+	// error writes nothing and is returned unwrapped. A nil stamp is refused
+	// (ErrNilAppendStamp).
+	AppendChainedGuardedStamped(ctx context.Context, p ChainAppendParams, stamp AppendStamp) (*Entry, error)
+}
+
+// ErrNilAppendStamp is returned when AppendChainedGuardedStamped is called
+// with a nil stamp.
+var ErrNilAppendStamp = errors.New("audit: stamped guarded append requires a non-nil stamp")
+
+// AppendChainedGuardedStampedTx is the transaction-aware core of the stamped
+// guarded append: lock (lockGuardedRun), then stamp on the locked reader,
+// then AppendChainedTx with the stamped payload. The caller owns the
+// transaction and MUST run it at READ COMMITTED.
+func AppendChainedGuardedStampedTx(ctx context.Context, tx pgx.Tx, p ChainAppendParams, stamp AppendStamp) (*Entry, error) {
+	if stamp == nil {
+		return nil, ErrNilAppendStamp
+	}
+	read, err := lockGuardedRun(ctx, tx, p.RunID)
+	if err != nil {
+		return nil, err
+	}
+	payload, err := stamp(ctx, read)
+	if err != nil {
+		return nil, err
+	}
+	p.Payload = payload
+	return AppendChainedTx(ctx, tx, p)
+}
+
+// AppendChainedGuardedStamped implements GuardedStampAppender: a
+// pgx.BeginFunc wrapper over AppendChainedGuardedStampedTx at the
+// server-default READ COMMITTED isolation (no TxOptions).
+func (r *postgresRepo) AppendChainedGuardedStamped(ctx context.Context, p ChainAppendParams, stamp AppendStamp) (*Entry, error) {
+	var result *Entry
+	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		entry, aerr := AppendChainedGuardedStampedTx(ctx, tx, p, stamp)
+		if aerr != nil {
+			return aerr
+		}
+		result = entry
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 // AppendChainedGuarded implements GuardedChainAppender. It is a thin
@@ -174,3 +251,7 @@ func (r *postgresRepo) AppendChainedGuarded(ctx context.Context, p ChainAppendPa
 // Compile-time proof the production repository carries the guarded append, so
 // a refactor that drops it is a build failure, not a runtime 503.
 var _ GuardedChainAppender = (*postgresRepo)(nil)
+
+// Compile-time proof the production repository carries the stamped guarded
+// append (#6184).
+var _ GuardedStampAppender = (*postgresRepo)(nil)

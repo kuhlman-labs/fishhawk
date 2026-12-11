@@ -235,6 +235,28 @@ func (f *watchTrafficE2E) totalSends() int {
 	return n
 }
 
+// checkNoticeKey asserts every watch_act_notice row on runID carries the
+// dedupe_key line of msg's detail (#6184 D67 9).
+func (f *watchTrafficE2E) checkNoticeKey(t *testing.T, runID uuid.UUID, msg crewmessage.Message) {
+	t.Helper()
+	i := strings.LastIndex(msg.Payload.Detail, "\ndedupe_key: ")
+	if i < 0 {
+		t.Errorf("run %s notice detail %q has no dedupe_key line", runID, msg.Payload.Detail)
+		return
+	}
+	key := msg.Payload.Detail[i+len("\ndedupe_key: "):]
+	rows, err := f.audit.ListForRunByCategory(context.Background(), runID, CategoryWatchActNotice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range rows {
+		var p watchActNoticePayload
+		if err := json.Unmarshal(e.Payload, &p); err != nil || p.DedupeKey != key {
+			t.Errorf("run %s %s row dedupe_key = %q, want the document's %q", runID, p.Phase, p.DedupeKey, key)
+		}
+	}
+}
+
 // noticePhases counts runID's watch_act_notice rows by phase.
 func (f *watchTrafficE2E) noticePhases(runID uuid.UUID) map[string]int {
 	f.t.Helper()
@@ -439,7 +461,11 @@ func TestWatchTraffic_StagePromoteNotifiesEveryRun(t *testing.T) {
 		msgs := f.sends(st.RunID)
 		if len(msgs) != 1 || msgs[0].RecipientRole != crewmessage.RoleOperator || msgs[0].Anchor.RunID != st.RunID.String() {
 			t.Errorf("run %s notices = %+v, want one operator notice anchored on it", st.RunID, msgs)
+			continue
 		}
+		// #6184 D67 9 PATH check: the claim row's dedupe_key is the key line
+		// the (faked) send received.
+		f.checkNoticeKey(t, st.RunID, msgs[0])
 	}
 	if len(f.sends(h.RunID)) != 0 {
 		t.Error("the holder's run (not passed) was noticed")
