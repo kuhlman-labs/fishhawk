@@ -2691,7 +2691,8 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	// withholds the ancestor's reason and held_by (emptied): that text lives
 	// on another run's chain, and the run-bound audit categories are readable
 	// as same-run payload only (audit/categories.go). The held state,
-	// held_run_id, held_at and audit_sequence stay.
+	// held_run_id, held_at and audit_sequence stay when the ancestor is
+	// visible to the caller (Visibility, below).
 	//
 	// until_merged (#4762): the read is the write-capable backstop
 	// (resolveRunDispatchHold commits a due auto-clear or unsatisfiable
@@ -2707,6 +2708,15 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	// runs and seats), evidence_paths or expires_at on an OWN or inherited
 	// hold. Those are the cross-run fields the run-anchored hold notice
 	// carries only by audit_entry reference; the own hold's reason stays.
+	//
+	// Visibility (#6198): the hold is first projected through forViewer with
+	// the request's rule (requestHoldViewer: could this caller GET the held
+	// ancestor directly). An INHERITED hold from an ancestor the caller cannot
+	// see renders as exactly {"held":true,"inherited":true}; the hold is never
+	// dropped. The run-bound blanking above then applies to the visible copy
+	// only (a no-op on the redacted one, whose MarshalJSON ignores the
+	// fields), so a run-bound reader of a VISIBLE inherited hold still gets
+	// reason "" and held_by "".
 	if !got.State.IsTerminal() {
 		id := IdentityFrom(r.Context())
 		readHold := s.projectRunDispatchHold
@@ -2719,6 +2729,7 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 				"run_id", runID.String(), "error", herr.Error())
 			resp.DispatchHoldUnavailable = true
 		} else {
+			hold = hold.forViewer(s.requestHoldViewer(r.Context()))
 			if hold != nil && isRunBoundSubject(id.Subject) {
 				if hold.Inherited {
 					hold.Reason, hold.HeldBy = "", ""

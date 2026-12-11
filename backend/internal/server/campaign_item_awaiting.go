@@ -94,6 +94,12 @@ var awaitingNextSteps = map[string]string{
 	awaitingReasonHostDispatcherAbsent:      "No fresh host dispatcher heartbeat is visible (host_dispatcher.state absent or stale); start or restart `fishhawk-mcp host-dispatch` on the host, or dispatch the stage with fishhawk_dispatch_stage.",
 }
 
+// awaitingNextStepDispatchHeldInherited is the dispatch_held next_step when
+// the attached hold is REDACTED (E116.46 / #6198): the held ancestor is
+// outside the caller's visibility, so dispatch_hold names no held run and the
+// text must not say it does.
+const awaitingNextStepDispatchHeldInherited = "An operator dispatch hold inherited from an ancestor run outside your visibility parks this run's next dispatch; it can be cleared only on that ancestor, by a caller who can see it (fishhawk_hold_dispatch action clear there). Do not dispatch past it."
+
 // campaignItemAwaitingPayload mirrors docs/api/v0.openapi.yaml's
 // `CampaignItemAwaiting` schema. stage_* are omitted for no_active_stage;
 // for stage_retry they name the failed stage.
@@ -343,28 +349,38 @@ func latestAuditEntry(entries []*audit.Entry) *audit.Entry {
 //
 // A readable caller's block also carries the classified stage's concurrency
 // slot block (awaitingStageConcurrency, ADR-154 D3 / #5745).
-func (s *Server) campaignItemAwaitingForStatus(ctx context.Context, c *campaign.Campaign, it *campaign.Item, readable bool, pending *campaignPendingAmendmentsPayload, loadHeartbeats hostDispatcherHeartbeatLoader) *campaignItemAwaitingPayload {
+//
+// visible is the request's dispatch-hold visibility predicate
+// (requestHoldViewer), built ONCE per status request by the caller and
+// shared across every item, so the repository filter resolves at most once
+// per request.
+func (s *Server) campaignItemAwaitingForStatus(ctx context.Context, c *campaign.Campaign, it *campaign.Item, readable bool, pending *campaignPendingAmendmentsPayload, loadHeartbeats hostDispatcherHeartbeatLoader, visible func(*run.Run) bool) *campaignItemAwaitingPayload {
 	return s.campaignItemAwaiting(ctx, c, it, readable, pending, loadHeartbeats, func() bool {
 		ok, _ := s.campaignRefreshAccess(ctx, c)
 		return ok
-	}, true)
+	}, true, visible)
 }
 
 // campaignItemAwaitingProjected is campaignItemAwaitingForStatus with the
 // item run's dispatch hold read through the PURE projection for every caller
 // (projectRunDispatchHold): the ADR-151 D3 watch status writes nothing. It
 // never attaches the concurrency block: the watch read withholds host-scoped
-// limits from watch seats (#5845).
-func (s *Server) campaignItemAwaitingProjected(ctx context.Context, c *campaign.Campaign, it *campaign.Item, readable bool, pending *campaignPendingAmendmentsPayload, loadHeartbeats hostDispatcherHeartbeatLoader) *campaignItemAwaitingPayload {
-	return s.campaignItemAwaiting(ctx, c, it, readable, pending, loadHeartbeats, func() bool { return false }, false)
+// limits from watch seats (#5845). visible is the watch composer's
+// runRowVisible.
+func (s *Server) campaignItemAwaitingProjected(ctx context.Context, c *campaign.Campaign, it *campaign.Item, readable bool, pending *campaignPendingAmendmentsPayload, loadHeartbeats hostDispatcherHeartbeatLoader, visible func(*run.Run) bool) *campaignItemAwaitingPayload {
+	return s.campaignItemAwaiting(ctx, c, it, readable, pending, loadHeartbeats, func() bool { return false }, false, visible)
 }
 
 // campaignItemAwaiting is the shared body. writeHold is consulted only when
 // the dispatch hold is read (a readable caller, a running item with a live
 // run), so a status read pays no access lookup otherwise; true selects the
 // write-capable resolver. withConcurrency attaches the classified stage's
-// concurrency block for a readable caller (the status read only).
-func (s *Server) campaignItemAwaiting(ctx context.Context, c *campaign.Campaign, it *campaign.Item, readable bool, pending *campaignPendingAmendmentsPayload, loadHeartbeats hostDispatcherHeartbeatLoader, writeHold func() bool, withConcurrency bool) *campaignItemAwaitingPayload {
+// concurrency block for a readable caller (the status read only). visible
+// is the caller's dispatch-hold visibility predicate: the attached hold is
+// hold.forViewer(visible), so an inherited hold from an ancestor the caller
+// could not GET renders as exactly {held, inherited} (E116.46 / #6198). The
+// walk, and so whether the item reads held, is unchanged.
+func (s *Server) campaignItemAwaiting(ctx context.Context, c *campaign.Campaign, it *campaign.Item, readable bool, pending *campaignPendingAmendmentsPayload, loadHeartbeats hostDispatcherHeartbeatLoader, writeHold func() bool, withConcurrency bool, visible func(*run.Run) bool) *campaignItemAwaitingPayload {
 	if s.cfg.RunRepo == nil || it.State != campaign.ItemStateRunning || it.RunID == nil {
 		return nil
 	}
@@ -400,7 +416,7 @@ func (s *Server) campaignItemAwaiting(ctx context.Context, c *campaign.Campaign,
 			s.cfg.Logger.Warn("campaign status: dispatch hold read failed; awaiting decision unavailable",
 				"campaign_id", c.ID.String(), "run_id", runID.String(), "error", herr.Error())
 		}
-		blk = applyAwaitingDispatchHold(blk, hold, herr)
+		blk = applyAwaitingDispatchHold(blk, hold.forViewer(visible), herr)
 		// The dispatchers' server heartbeats (#5489): read AFTER the hold, so
 		// an operator hold (server truth) wins as dispatch_held and triggers
 		// no heartbeat read.
@@ -443,7 +459,9 @@ func (s *Server) awaitingStageConcurrency(ctx context.Context, blk campaignItemA
 // /children, whose next wave the hold parks) switches to human/dispatch_held.
 // Every other reason is kept: a running stage stays in_flight, because a
 // hold never touches in-flight work, and a gate decision still needs its own
-// verb.
+// verb. A REDACTED hold (forViewer) switches with the inherited next_step
+// (awaitingNextStepDispatchHeldInherited), since it names no held run; on a
+// kept reason it is only attached.
 func applyAwaitingDispatchHold(blk campaignItemAwaitingPayload, hold *runDispatchHoldPayload, err error) campaignItemAwaitingPayload {
 	if err != nil {
 		blk.DecisionUnavailable = true
@@ -458,6 +476,9 @@ func applyAwaitingDispatchHold(blk campaignItemAwaitingPayload, hold *runDispatc
 		blk.Kind == awaitingKindHuman && blk.Reason == awaitingReasonOperatorDispatch,
 		blk.Kind == awaitingKindSystem && blk.Reason == awaitingReasonChildren:
 		setAwaitingReason(&blk, awaitingKindHuman, awaitingReasonDispatchHeld)
+		if hold.redacted {
+			blk.NextStep = awaitingNextStepDispatchHeldInherited
+		}
 	}
 	return blk
 }

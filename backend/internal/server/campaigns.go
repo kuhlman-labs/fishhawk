@@ -2243,10 +2243,11 @@ func (s *Server) handleGetCampaignStatus(w http.ResponseWriter, r *http.Request)
 	// call, lazy and memoised per item-run account. campaignItemAwaitingForStatus
 	// calls it only for a readable caller's host_dispatcher block.
 	loadHeartbeats := s.hostDispatcherHeartbeatLoaderForStatus(r.Context())
+	holdViewer := s.requestHoldViewer(r.Context()) // once per request (#6198)
 	out := make([]campaignItemResponse, 0, len(items))
 	for _, it := range items {
 		resp := toCampaignItemResponse(it)
-		resp.Awaiting = s.campaignItemAwaitingForStatus(r.Context(), c, it, readable, pending, loadHeartbeats)
+		resp.Awaiting = s.campaignItemAwaitingForStatus(r.Context(), c, it, readable, pending, loadHeartbeats, holdViewer)
 		out = append(out, resp)
 	}
 	body := map[string]any{
