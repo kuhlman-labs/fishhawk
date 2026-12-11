@@ -1009,17 +1009,23 @@ repository answers `503 watch_status_unconfigured` before composition
 `cross_campaign_overlap` `{pairs[], unknown[], scanned_runs, scan_truncated,
 pairs_truncated}` lists visible live runs in DIFFERENT campaigns or lineages whose effective
 scopes share paths. Runs outside the seat's visibility are not assessed by this section.
-Each scanned run is resolved by the UNCHANGED watch clearance resolver
-(`clearanceResolveScope`, the strict effective scope) and keyed by
-`watchClearanceCampaignKey` (its campaign, else its lineage root); runs with
-one key, and `isOverlapLineage` pairs, are never paired. A pair is `code`, or
-`docs_only` when every shared path is documentation; `run_a` < `run_b`;
+Each scanned run is resolved by the watch clearance resolver
+(`clearanceResolveScope`, the strict effective scope: `dispatch.md` § "Watch
+clearance effective scope") and keyed by `watchClearanceCampaignKey` (its
+campaign, else its lineage root); runs with one key, and `isOverlapLineage`
+pairs, are never paired. The resolver may report a lifetime superset of
+served scope; it is never narrower. The effective scope includes coupled
+`*_test.go` siblings, so a run planning `foo.go` pairs with one planning
+`foo_test.go`. A pair is `code`, or `docs_only` when every shared path is
+documentation; `run_a` < `run_b`;
 `path_count` is the total and `paths` the first 20 sorted, enveloped
 (`cross_campaign_overlap.pairs[].paths[]`). `campaign_a` / `campaign_b`
 appear only for a campaign listed in this read's `campaigns[]`. A run that
 does not resolve is in `unknown[]` with `plan_absent`, `scope_read_failed`,
 `scope_unresolved` or `lineage_unresolved`, and is never in a pair: an
-unknown run is never clear.
+unknown run is never clear. `scope_unresolved` also covers a decomposed child
+whose slice does not resolve, any other run whose top-level plan scope is
+empty, and a parent or child in another account or repository.
 
 - Bound: listLiveRuns' rows are deduped by run id (a run listed by both the
   pending and running reads counts once, its running row wins). At most 50
@@ -1053,6 +1059,24 @@ unknown run is never clear.
   ListStagesForRun are memoized per run and ListForStage per stage for the
   composition, SUCCESS AND FAILURE (refusals, store errors and the budget
   error), so a failed read is issued at most once per composition.
+  ScopeAmendmentRepo.ListByRun is memoized per run the same way, so a fan-out
+  child that is also scanned has its amendments read once
+  (`TestWatchStatus_OverlapChildAmendmentReadOnce`).
+- Reader provenance (#6192): AuditRepo.ListForRunByCategory receives the
+  scanned run's own id (`approval_submitted` and `stage_fixup_triggered`)
+  and an inheriting parent's id (`approval_submitted` only, read when the run
+  leaves a channel empty, after the confined GetRun admitted the parent and
+  `clearanceInheritedRun` accepted it: same tenant under
+  `overlapSameTenant` and same repository). ScopeAmendmentRepo.ListByRun
+  receives the scanned run's id and, for a scanned fan-out parent, each
+  child's id only after the same two checks. RunRepo.ListRuns passes through
+  and is called only with `DecomposedFrom` = the scanned run's id; each listed
+  id is re-read through the confined GetRun before any amendment read, so a
+  foreign child's id never reaches ListByRun and the parent reads
+  `scope_unresolved` (`TestWatchStatus_OverlapInheritedReadProvenance`). On a
+  seat's read the confined GetRun's exact account match refuses an untenanted
+  parent that `overlapSameTenant` alone would admit
+  (`TestWatchStatus_OverlapSeatRefusesUntenantedParent`).
 - Byte budget: retained plan-artifact bytes are capped at 8 MiB per
   composition. The read that crosses it is dropped, and it and every later
   uncached ListForStage return a budget error without reading the store; the
@@ -1069,9 +1093,14 @@ unknown run is never clear.
   most 50 x 8 distinct ancestors, `retryPlanChainDepth` =
   `maxCampaignAncestorDepth` = 8), and ListForStage at most once per distinct
   plan stage (at most 450). Unmemoized: ListCampaignItemsForRun (at most 9
-  per scanned run), and per resolved run two `approval_submitted`
-  ListForRunByCategory reads, one GetStage per candidate approve entry and one
-  ScopeAmendmentRepo.ListByRun. Nothing is cached across requests;
+  per scanned run), and per resolved run one `approval_submitted` and one
+  `stage_fixup_triggered` ListForRunByCategory read, at most one
+  `approval_submitted` read for its inheriting parent, and one GetStage per
+  candidate approve entry; for a resolved fan-out parent (a plan with
+  non-empty `decomposition.sub_plans`), one paged children ListRuns (100 per
+  page); an ordinary run issues no ListRuns. Memoized per run: the resolved
+  run's ScopeAmendmentRepo.ListByRun and, for a fan-out parent, one GetRun and
+  one ListByRun per child. Nothing is cached across requests;
   `fishhawk_await_watch_events` polls every 3 s, so the cost repeats about 20
   times a minute per waiting session.
 
