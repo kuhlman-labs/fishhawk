@@ -14,6 +14,7 @@ import (
 	"math"
 	"net/url"
 	"strings"
+	"sync"
 )
 
 // SubjectPrefix is the token-subject prefix every watch seat token carries.
@@ -375,9 +376,12 @@ const (
 	// (the body's anchor, the stored row, or the stage's run), so the fence
 	// cannot bind it. Such an entry may flip live only together with a
 	// handler-side repository check: POST /v0/crew-messages is bound by
-	// authorizeWatchSend and GET /v0/crew-messages/{sequence} by
+	// authorizeWatchSend, GET /v0/crew-messages/{sequence} by
 	// authorizeCrewRead's watch arm (server/watch_crew_message.go,
-	// server/crewmessage.go).
+	// server/crewmessage.go), and POST /v0/stages/{stage_id}/concurrency/promote
+	// by the promotion arm's stage precheck, which resolves the stage's run
+	// and refuses another repository 403 watch_repository_mismatch
+	// (server/watch_promotion.go watchStagePrecheck, #6019).
 	BindingPayload Binding = "payload"
 )
 
@@ -421,8 +425,14 @@ var routes = []Route{
 	// generation, release condition, evidence, lineage, ownership) commits
 	// under the live seat (server/run_dispatch_hold_watch.go).
 	{Method: "POST", Pattern: "/v0/runs/{run_id}/dispatch-hold", Grant: GrantHoldDispatch, Status: StatusLive, Binding: BindingRunPath},
-	{Method: "POST", Pattern: "/v0/stages/{stage_id}/concurrency/promote", Grant: GrantPromotion, Status: StatusPending, Binding: BindingPayload},
-	{Method: "POST", Pattern: "/v0/runs/{run_id}/merge-queue/promote", Grant: GrantPromotion, Status: StatusPending, Binding: BindingRunPath},
+	// The watch promotion verbs (E5715.1 / #6019, ADR-151 D2(c)). Each
+	// handler's watch arm (in-flight pass, latest non-agent or unrecorded
+	// promotion, cross-repository waiter, held verify pass, grant) decides
+	// inside the store's transaction and commits under the live seat
+	// (server/watch_promotion.go). The stage route is payload bound: the arm
+	// binds the stage's run to the seat's repository.
+	{Method: "POST", Pattern: "/v0/stages/{stage_id}/concurrency/promote", Grant: GrantPromotion, Status: StatusLive, Binding: BindingPayload},
+	{Method: "POST", Pattern: "/v0/runs/{run_id}/merge-queue/promote", Grant: GrantPromotion, Status: StatusLive, Binding: BindingRunPath},
 	{Method: "POST", Pattern: "/v0/specialist-jobs", Grant: GrantVerificationJobs, Status: StatusPending, Binding: BindingPayload},
 }
 
@@ -512,7 +522,10 @@ type Tool struct {
 // /v0/crew-messages; fishhawk_read_crew_messages dials GET
 // /v0/crew-messages?repository= and GET /v0/crew-messages/{sequence} (#5845);
 // fishhawk_hold_dispatch dials POST /v0/runs/{run_id}/dispatch-hold and
-// nothing else (#5714).
+// nothing else (#5714); fishhawk_promote_queued_stage dials POST
+// /v0/stages/{stage_id}/concurrency/promote and, for its next_action only,
+// GET /v0/runs/{run_id}/stages; fishhawk_promote_merge_queue_entry dials POST
+// /v0/runs/{run_id}/merge-queue/promote and nothing else (#6019).
 // A read_crew_messages listing by run_id, issue_ref or decision_record_id
 // dials GET /v0/crew-messages without the seat's ?repository=, so the fence
 // refuses it watch_repository_mismatch. fishhawk_get_run_status is NOT listed: it
@@ -527,21 +540,66 @@ var tools = []Tool{
 	{Name: "fishhawk_send_crew_message", Status: StatusLive},
 	{Name: "fishhawk_read_crew_messages", Status: StatusLive},
 	{Name: "fishhawk_hold_dispatch", Grant: GrantHoldDispatch, Status: StatusLive},
-	{Name: "fishhawk_promote_queued_stage", Grant: GrantPromotion, Status: StatusPending},
-	{Name: "fishhawk_promote_merge_queue_entry", Grant: GrantPromotion, Status: StatusPending},
+	{Name: "fishhawk_promote_queued_stage", Grant: GrantPromotion, Status: StatusLive},
+	{Name: "fishhawk_promote_merge_queue_entry", Grant: GrantPromotion, Status: StatusLive},
 }
 
-// Tools returns the /mcp tool allow-list (a fresh slice per call).
+// pendingTestTools holds the entries PresentPendingToolForTest presented.
+var pendingTestTools struct {
+	sync.RWMutex
+	tools []Tool
+}
+
+// Tools returns the /mcp tool allow-list (a fresh slice per call), followed
+// by any entry a test presented through PresentPendingToolForTest.
 func Tools() []Tool {
-	return append([]Tool(nil), tools...)
+	out := append([]Tool(nil), tools...)
+	pendingTestTools.RLock()
+	defer pendingTestTools.RUnlock()
+	return append(out, pendingTestTools.tools...)
 }
 
 // MatchTool returns the tool allow-list entry named name (exact match).
 func MatchTool(name string) (Tool, bool) {
-	for _, t := range tools {
+	for _, t := range Tools() {
 		if t.Name == name {
 			return t, true
 		}
 	}
 	return Tool{}, false
+}
+
+// ErrPendingToolSeam is PresentPendingToolForTest's refusal.
+var ErrPendingToolSeam = errors.New("watchseat: the pending-tool seam presents only a new grant-tagged tool")
+
+// PresentPendingToolForTest is a TEST-ONLY seam (approval condition L1 of
+// #6019): no watch tool is pending today, so the /mcp gate's pending branch
+// (server/watch_seat_identity.go authorizeWatchMCPTool, Status != StatusLive
+// answers watch_verb_unavailable) has no vehicle. It appends a PENDING entry
+// for name under grant until the returned restore runs. It can never make a
+// tool live or shadow a listed one: the entry is always StatusPending, the
+// grant must be a known grant (a pending entry always names one), and a name
+// already on the list is refused ErrPendingToolSeam. Production code never
+// calls it.
+func PresentPendingToolForTest(name, grant string) (restore func(), err error) {
+	if name == "" || !Holds(GrantNames(), grant) {
+		return nil, ErrPendingToolSeam
+	}
+	if _, ok := MatchTool(name); ok {
+		return nil, ErrPendingToolSeam
+	}
+	entry := Tool{Name: name, Grant: grant, Status: StatusPending}
+	pendingTestTools.Lock()
+	pendingTestTools.tools = append(pendingTestTools.tools, entry)
+	pendingTestTools.Unlock()
+	return func() {
+		pendingTestTools.Lock()
+		defer pendingTestTools.Unlock()
+		for i, t := range pendingTestTools.tools {
+			if t == entry {
+				pendingTestTools.tools = append(pendingTestTools.tools[:i:i], pendingTestTools.tools[i+1:]...)
+				return
+			}
+		}
+	}, nil
 }

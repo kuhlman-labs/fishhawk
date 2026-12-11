@@ -232,6 +232,45 @@ var promoteKeySQL = `WITH others AS (
 )
 SELECT min(key), count(*) FROM written`
 
+// promoteGuardPassedSQL lists every fresh waiter strictly ahead of the
+// promoted stage ($2, effective key $4) in ANY group of its set ($1, a
+// text[]) and account ($3): aheadSQL's predicate over the whole set, so it is
+// exactly the set promoteKeySQL keys the stage ahead of. One row per stage
+// (a multi-group waiter appears once), joined to its run's repository, in
+// queue order of its earliest row. NO LIMIT: the Guard sees every passed
+// waiter (README.md § "Promote guard").
+var promoteGuardPassedSQL = `SELECT s.stage_id, s.run_id, r.repo, bool_or(s.order_key IS NOT NULL),
+  min(` + effectiveKeySQL + `) AS wkey
+FROM stage_concurrency_slots s
+JOIN stages st ON st.id = s.stage_id
+JOIN runs r ON r.id = s.run_id
+WHERE ` + freshWaiterPredicate(`s.group_key = ANY($1::text[])`) + `
+  AND (` + effectiveKeySQL + `, s.stage_id) < ($4, $2)
+GROUP BY s.stage_id, s.run_id, r.repo
+ORDER BY wkey, s.stage_id`
+
+// promoteGuardPassed reads the Guard's passed waiters on the promotion's
+// transaction, under its group locks. Never nil.
+func promoteGuardPassed(ctx context.Context, tx pgx.Tx, groups []string, stageID uuid.UUID, acct pgtype.UUID, key time.Time) ([]PassedWaiter, error) {
+	rows, err := tx.Query(ctx, promoteGuardPassedSQL, groups, stageID, acct, key)
+	if err != nil {
+		return nil, fmt.Errorf("concurrency: promote: read passed waiters: %w", err)
+	}
+	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (PassedWaiter, error) {
+		var w PassedWaiter
+		var wkey time.Time
+		err := row.Scan(&w.StageID, &w.RunID, &w.Repo, &w.Promoted, &wkey)
+		return w, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("concurrency: promote: read passed waiters: %w", err)
+	}
+	if out == nil {
+		out = []PassedWaiter{}
+	}
+	return out, nil
+}
+
 // validate refuses a malformed Request before any SQL runs.
 func (req Request) validate() error {
 	switch {
@@ -975,17 +1014,26 @@ func recordedLimitSource(src pgtype.Text) string {
 // canonical key order (Admit only try-locks them, so this cannot deadlock
 // with an admission; an admitter arriving meanwhile answers Contended), then
 // the stage row and the slot rows FOR UPDATE. It never writes a held row and
-// never touches enqueued_at. Any error, including one returned by req.Record,
-// rolls the whole promotion back.
+// never touches enqueued_at. The optional req.Guard runs before the order-key
+// write (README.md § "Promote guard"). Any error, including one returned by
+// req.Guard or req.Record, rolls the whole promotion back.
 func (s *PostgresStore) Promote(ctx context.Context, req PromoteRequest) (Promotion, error) {
 	switch {
 	case req.StageID == uuid.Nil:
 		return Promotion{}, fmt.Errorf("%w: stage id is required", ErrInvalidRequest)
 	case req.Record == nil:
 		return Promotion{}, fmt.Errorf("%w: a Record callback is required (a promotion never commits unaudited)", ErrInvalidRequest)
+	case req.Guard != nil && req.Placement == PlaceBehindPromoted:
+		return Promotion{}, fmt.Errorf("%w: a promote Guard is not supported with PlaceBehindPromoted", ErrInvalidRequest)
 	}
 	var out Promotion
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	var db interface {
+		Begin(context.Context) (pgx.Tx, error)
+	} = s.pool
+	if req.Tx != nil { // the caller's transaction: a savepoint, no second connection
+		db = req.Tx
+	}
+	err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
 		var err error
 		out, err = s.promoteTx(ctx, tx, req)
 		return err
@@ -1132,6 +1180,19 @@ FROM stage_concurrency_slots WHERE stage_id = $1 FOR UPDATE`, req.StageID)
 
 	if s.afterPromotePosition != nil {
 		s.afterPromotePosition(ctx)
+	}
+
+	// (5b) The caller's guard, under the same locks and before any write:
+	// a refusal writes nothing and Record never runs (README.md § "Promote
+	// guard").
+	if req.Guard != nil {
+		passed, err := promoteGuardPassed(ctx, tx, groups, req.StageID, acct, key)
+		if err != nil {
+			return Promotion{}, err
+		}
+		if err := req.Guard(ctx, tx, passed); err != nil {
+			return Promotion{}, fmt.Errorf("concurrency: promote stage %s: guard: %w", req.StageID, err)
+		}
 	}
 
 	// (6) Write ONE order key to every row, just ahead of every other fresh

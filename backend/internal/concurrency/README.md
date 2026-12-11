@@ -848,6 +848,37 @@ Step by step (one transaction, one pooled connection):
 
 Every time comparison uses `clock_timestamp()`.
 
+### Promote guard
+
+`PromoteRequest.Guard` (#6019, ADR-151 D2(c)) is OPTIONAL: nil is today's
+promote. The server installs it for the officer of the watch. It runs after
+step 5 (the old positions, under every group lock and the stage row lock)
+and BEFORE step 6's order-key write, and only when the stage is not already
+first, so a refusal writes nothing: the error is returned wrapped (`%w`),
+the transaction rolls back and `Record` never runs
+(`TestPromote_GuardRefusalWritesNothing`, read as committed state).
+
+It receives every fresh waiter the promote passes, as `PassedWaiter{StageID,
+RunID, Repo, Promoted}`: `promoteGuardPassedSQL` is the `aheadSQL` predicate
+over ANY group of the set (exactly the set step 6 keys the stage ahead of),
+joined to `runs.repo`, one row per stage however many groups it waits in, in
+queue order, with NO LIMIT (`TestPromote_GuardSeesPassedWaitersAcrossGroups`,
+`TestPromote_GuardSeesEveryPassedWaiter` with 205 waiters). `Promoted` reports
+an order key on any of the waiter's rows (`TestPromote_GuardPromotedFlag`).
+A step-6 guard miss after the Guard admitted is still the no-op answer.
+
+The Guard's reads must run on the `tx` it is handed, never on another pooled
+connection while the group locks are held, so a guarded promote uses ONE
+connection (`TestPromote_GuardOnSmallPoolCompletes`: six guarded promotes and
+an admission on a 3-connection pool all complete). `PromoteRequest.Tx`, when
+set, runs the promotion on a savepoint of the caller's transaction instead
+of a new one on the pool: no second connection, and it commits or rolls back
+with the caller. The watch promote passes `WithLiveSeat`'s transaction
+(server `TestWatchTraffic_SaturatedPoolWatchPromotesProgress`,
+`TestWatchTraffic_SeatTxFailureRollsBackPromotion`). A Guard with
+`PlaceBehindPromoted` (ADR-094 A7's head-of-line placement) is
+`ErrInvalidRequest` before any SQL (`TestPromote_GuardWithBehindPromotedInvalid`).
+
 ### Placement modes
 
 `PromoteRequest.Placement` selects the keying (`promote_placement.go`):

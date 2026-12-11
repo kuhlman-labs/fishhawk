@@ -641,6 +641,49 @@ outside `HashInputs`), but it widens every audit row scan, so regenerate
 deliberately. `xact_id` is derived metadata: rolling 0125 back drops it
 without losing audit data or breaking a chain.
 
+## Sequence read (`SequenceReader`, #6019)
+
+`SequenceReader.ReadAfterSequence(ctx, SequenceReadParams{Categories,
+ActorSubjectPrefix, After, Limit})` is a system read for the watch act-notice
+sweep (ADR-151 D2(c)): every row of a closed category set (1..16) with
+`sequence > After`, in ASCENDING sequence order, at most `Limit`
+(1..`SequenceReadMaxLimit` = 1000), over BOTH chains and EVERY account
+partition. `ActorSubjectPrefix`, when set, keeps rows whose `actor_subject`
+`starts_with` it. Malformed params are `ErrInvalidSequenceParams` before any
+database access (`TestReadAfterSequence_InvalidParams`). Like the feed, it is
+an optional capability kept off `Repository`; `NewSequenceReader(pool)` is
+the constructor. Hand-written pgx, no migration.
+
+**Keyset paging.** A caller pages by passing the last row's sequence as the
+next `After` until a short page (`TestReadAfterSequence_AscendingPagesComplete`:
+1,200 rows over two tenant partitions, the untenanted one and both chains,
+each returned once). There is no time window. A sweep that pages every
+matching row from `After` 0 each tick reads cost linear in all rows of the
+registered categories (the actor prefix filters within them); this read adds
+no index. The act-notice sweep sets aside, in memory until restart, only a
+pair whose recipient run does not exist (the run store answers
+`run.ErrNotFound` after its claim append failed) on `holdNoticeMaxAttempts`
+consecutive passes, so a recipient with no run row cannot keep its act open
+and its notice rows re-read every tick. Every other claim append failure (a
+write outage, a timeout, a read-only failover) stays retryable, counts toward
+nothing and is delivered once the writes recover.
+
+**Never persist a watermark.** `sequence` is a BIGSERIAL: values are
+allocated at insert but transactions commit in any order, so a row with a
+lower sequence can become visible after a higher one was read. A caller must
+never persist a cursor past a possibly uncommitted row; the act-notice sweep
+rescans from 0 each tick.
+
+**Fail-closed row security.** The read runs in a read-only transaction that
+first runs `SET LOCAL row_security = off` (the `allstop` `ReadAdmission`
+precedent). Under a NOSUPERUSER NOBYPASSRLS role the `audit_entries` policy
+applies to, PostgreSQL then RAISES (SQLSTATE 42501) instead of filtering, so
+the read ERRORS and never returns a silently filtered list
+(`TestReadAfterSequence_ProbeRoleFailsClosed`). It sees every partition today
+only because the runtime role bypasses RLS (migration 0057). Moving the
+runtime role off superuser needs a per-account sweep or a SECURITY DEFINER
+read.
+
 ## Frozen HashInputs (deliberate)
 
 `account_id` is **not** part of the canonical hash (`chain.go`

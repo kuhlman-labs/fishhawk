@@ -1858,8 +1858,9 @@ func promoteTarget(old trainSnapshot, id uuid.UUID) (behind, target uuid.UUID) {
 // target (first, or directly behind the last protected entry) answers
 // Changed=false with nothing written and Record not called; no key room
 // behind a protected entry is ErrPromoteNoRoom with nothing written. The key
-// write runs through reorderStep (cause promoted), and the invalidation hook
-// runs before req.Record. Any error, including one returned by the hook or
+// write runs through reorderStep (cause promoted); then the optional
+// req.Guard (README.md § "Promote guard"), then the invalidation hook, then
+// req.Record. Any error, including one returned by the Guard, the hook or
 // req.Record, rolls the whole promotion back.
 func (s *PostgresStore) Promote(ctx context.Context, req PromoteRequest) (Promotion, error) {
 	switch {
@@ -1869,7 +1870,13 @@ func (s *PostgresStore) Promote(ctx context.Context, req PromoteRequest) (Promot
 		return Promotion{}, fmt.Errorf("%w: a Record callback is required (a promotion never commits unaudited)", ErrInvalidRequest)
 	}
 	var out Promotion
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	var db interface {
+		Begin(context.Context) (pgx.Tx, error)
+	} = s.pool
+	if req.Tx != nil { // the caller's transaction: a savepoint, no second connection
+		db = req.Tx
+	}
+	err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
 		var err error
 		out, err = s.promoteTx(ctx, tx, req)
 		return err
@@ -1987,11 +1994,61 @@ WHERE run_id = $1 AND state IN ('held', 'live')`, req.RunID).Scan(&peekID, &repo
 	}
 	out.Entry, out.NewPosition, out.LiveRunID, out.Changed = after.Entry, after.Position, after.LiveRunID, true
 	out.Invalidated = steps.invalidated()
+	if req.Guard != nil { // Promote guard: after the D4 set, before the hook and Record
+		passed, err := promoteGuardPassed(ctx, tx, base, cur.ID, key, after.Entry)
+		if err != nil {
+			return Promotion{}, err
+		}
+		check := PromoteCheck{Base: base, Entry: out.Entry, OldPosition: out.OldPosition, NewPosition: out.NewPosition,
+			Passed: passed, Invalidated: out.Invalidated}
+		if err := req.Guard(ctx, tx, check); err != nil {
+			return Promotion{}, fmt.Errorf("mergequeue: promote: guard: %w", err)
+		}
+	}
 	if err := s.recordInvalidations(ctx, tx, &steps); err != nil {
 		return Promotion{}, err
 	}
 	if err := req.Record(ctx, tx, out); err != nil { // Promote record-before-commit
 		return Promotion{}, fmt.Errorf("mergequeue: promote: record: %w", err)
+	}
+	return out, nil
+}
+
+// promoteGuardPassedSQL lists the unmarked held entries of one base ($1
+// repo, $2 base ref, $3 account) the promote passed: strictly ahead of the
+// promoted entry ($4) at its OLD effective key ($5) and strictly behind it
+// at its NEW key ($6). Only the promoted entry's order key is written, so
+// every other row's key is unchanged and (effective key, id) order is the
+// OLD queue order. NO LIMIT: the Guard sees every passed entry (README.md §
+// "Promote guard").
+const promoteGuardPassedSQL = `SELECT e.id, e.run_id, e.order_key IS NOT NULL` + entryFrom + `
+WHERE ` + basePredicate + ` AND e.state = 'held' AND e.yielded_at IS NULL AND e.id <> $4::uuid
+  AND (` + effectiveKeySQL + `, e.id) < ($5::timestamptz, $4::uuid)
+  AND (` + effectiveKeySQL + `, e.id) > ($6::timestamptz, $4::uuid)
+ORDER BY ` + effectiveKeySQL + `, e.id`
+
+// promoteGuardPassed reads the Guard's passed entries on the promotion's
+// transaction, under its base lock. oldKey is the promoted entry's effective
+// key before the write; after is the entry re-read after it. Never nil.
+func promoteGuardPassed(ctx context.Context, tx pgx.Tx, base Base, id uuid.UUID, oldKey time.Time, after Entry) ([]PassedEntry, error) {
+	newKey := after.EnqueuedAt
+	if after.OrderKey != nil {
+		newKey = *after.OrderKey
+	}
+	rows, err := tx.Query(ctx, promoteGuardPassedSQL, base.Repo, base.BaseRef, acctArg(base.AccountID), id, oldKey, newKey)
+	if err != nil {
+		return nil, fmt.Errorf("mergequeue: promote: read passed entries: %w", err)
+	}
+	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (PassedEntry, error) {
+		var p PassedEntry
+		err := row.Scan(&p.EntryID, &p.RunID, &p.Promoted)
+		return p, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("mergequeue: promote: read passed entries: %w", err)
+	}
+	if out == nil {
+		out = []PassedEntry{}
 	}
 	return out, nil
 }

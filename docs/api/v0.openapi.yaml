@@ -34553,6 +34553,27 @@ paths:
         **Authorization.** An authenticated identity with `write:runs` in the
         run's workspace account. A delegated operator-agent token is admitted
         (an ordering control, not an approval); the row records its subject.
+
+        **Officer of the watch (#6019, ADR-151 D2(c)).** A watch seat token
+        holding the `promotion` grant reaches this route (`run_path` bound).
+        Its arm: `401 watch_seat_invalid` (no resolved seat), `403
+        watch_grant_not_held`; then, inside the store transaction and under
+        the live seat, `403 watch_promotion_invalidates_pass` (the promote
+        would invalidate an in-flight speculative verify pass, ADR-150 D4;
+        `details.invalidated_run_ids`), `403
+        watch_promotion_past_human_promotion` (a passed entry whose latest
+        `merge_queue_promoted` row is not an agent's, `details.basis`
+        `non_agent_promotion` (a newer row whose payload cannot be read is
+        the latest and is not passable), or is missing,
+        `promotion_record_missing`),
+        `503 watch_promotion_unverifiable` (a guardrail read failed; retry),
+        `401 watch_seat_retired` (the seat retired before the act committed).
+        Each refusal changes nothing and writes one `watch_action_refused`
+        row. A watch act's row adds `seat_id`, `seat_generation`, `passed`
+        (entry ids) and `notice_runs` (the promoted run and every passed run),
+        and each run in `notice_runs` is owed an operator notice. The
+        `merge_queue_promoted` category is withheld from run-bound readers
+        and from callers lacking `read:audit`.
       tags: [runs]
       parameters:
         - { name: run_id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
@@ -34574,7 +34595,7 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
-          description: '`run_token_forbidden` (a run-bound agent token), `insufficient_scope` (no `write:runs`), or the run belongs to another workspace account.'
+          description: '`run_token_forbidden` (a run-bound agent token), `insufficient_scope` (no `write:runs`), or the run belongs to another workspace account. A watch seat: `watch_grant_not_held`, `watch_repository_mismatch`, `watch_promotion_invalidates_pass` or `watch_promotion_past_human_promotion` (see the watch arm above).'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -34594,7 +34615,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: '`merge_queue_unconfigured` — no merge queue is wired, the store cannot promote, or no run repository is wired.'
+          description: '`merge_queue_unconfigured` — no merge queue is wired, the store cannot promote, or no run repository is wired. A watch seat: `watch_promotion_unverifiable` (a guardrail read failed) or `watch_seat_unverifiable` (no seat store).'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -35283,6 +35304,31 @@ paths:
         delegated operator-agent token is admitted (an operational ordering
         control like dispatch and retry, not an approval), and the audit row
         records its subject.
+
+        **Officer of the watch (#6019, ADR-151 D2(c)).** A watch seat token
+        holding the `promotion` grant reaches this route (`payload` bound: the
+        arm binds the stage's run). Its arm: `401 watch_seat_invalid`, `403
+        watch_grant_not_held`, `404 stage_not_found` (missing or another
+        account), `403 watch_repository_mismatch` (another repository), `403
+        watch_promotion_not_granted` (the stage holds a merge-candidate verify
+        pass, ADR-092 Q4; re-checked under the group locks); then, inside the
+        store transaction and under the live seat, `403
+        watch_promotion_crosses_repository` (a passed waiter of another
+        repository), `403 watch_promotion_past_human_promotion` (a passed
+        waiter whose latest `stage_concurrency_promoted` row is not an
+        agent's, or is missing, or is a newer row whose payload cannot be
+        read; the ADR-094 A7 head-of-line row — actor
+        system, reason `head_of_line` — is the one non-agent promotion the
+        watch may pass), `503 watch_promotion_unverifiable`, `401
+        watch_seat_retired`. Each refusal changes nothing and writes one
+        `watch_action_refused` row. On a host-scoped group (`host:*`,
+        `local-implement:*`, `local-verify:*`) the watch's 200 body and act
+        row carry `limit`, `old_position` and `new_position` as 0 and
+        `holders` empty. A watch act's row adds `seat_id`, `seat_generation`,
+        `passed` (stage ids) and `notice_runs`; each run in `notice_runs` is
+        owed an operator notice. The `stage_concurrency_promoted` category is
+        withheld from run-bound readers and from callers lacking
+        `read:audit`.
       tags: [stages]
       parameters:
         - { name: stage_id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
@@ -35307,7 +35353,11 @@ paths:
           description: |
             `run_token_forbidden` (a run-bound agent token),
             `insufficient_scope` (no `write:runs`), or the stage belongs to
-            another workspace account.
+            another workspace account. A watch seat:
+            `watch_grant_not_held`, `watch_repository_mismatch`,
+            `watch_promotion_not_granted`,
+            `watch_promotion_crosses_repository` or
+            `watch_promotion_past_human_promotion` (see the watch arm above).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -35331,7 +35381,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: '`concurrency_promote_unconfigured` — the daemon has no concurrency slot store.'
+          description: '`concurrency_promote_unconfigured` — the daemon has no concurrency slot store. A watch seat: `watch_promotion_unverifiable` (a guardrail read failed) or `watch_seat_unverifiable` (no seat store).'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

@@ -1147,6 +1147,42 @@ func TestKnownCategories_DispatchHoldWatch(t *testing.T) {
 	}
 }
 
+// TestKnownCategories_WatchPromotion pins the #6019 (ADR-151 D2(c)) watch
+// promotion registry lines: merge_queue_promoted and
+// stage_concurrency_promoted (a watch act's payload names other runs) and
+// the new watch_act_notice protocol rows are registered, and each line says
+// INTERNAL, that the WHOLE category is WITHHELD from run-bound readers
+// (server/reads.go's withholdDispatchHoldDetailFromRunBound enforces it) and
+// that the entry is interim under ADR-106 pending the #4599 registry flag.
+//
+// Counterfactual: delete a map entry, or drop INTERNAL, the readability
+// phrase or the interim phrase from one line, and this test goes RED naming
+// it.
+func TestKnownCategories_WatchPromotion(t *testing.T) {
+	src, err := os.ReadFile("categories.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []string{"merge_queue_promoted", "stage_concurrency_promoted", "watch_act_notice"} {
+		if !IsKnownCategory(c) {
+			t.Errorf("%s is not in KnownCategories; fishhawk_await_audit would reject a wait armed on it", c)
+			continue
+		}
+		var line string
+		for _, l := range strings.Split(string(src), "\n") {
+			if strings.HasPrefix(strings.TrimSpace(l), strconv.Quote(c)+":") {
+				line = l
+				break
+			}
+		}
+		for _, want := range []string{"INTERNAL", "WITHHELD from run-bound readers", "interim under ADR-106 (#4599 registry flag follow-up)"} {
+			if !strings.Contains(line, want) {
+				t.Errorf("%s registry line = %q; want it to say %q", c, line, want)
+			}
+		}
+	}
+}
+
 // TestKnownCategories_MergeWindow pins ADR-156's four run-less, global-chain
 // operator merge-window rows (#5753): server/merge_window.go appends them, and
 // an unregistered category would redden TestKnownCategoriesCoversEmittedCategories

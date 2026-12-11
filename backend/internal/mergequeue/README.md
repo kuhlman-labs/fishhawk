@@ -473,6 +473,44 @@ entries in its account.
   `TestReorder_LandedFilterPromote`; end to end in
   `integration/mcp/merge_queue_promote_test.go`).
 
+### Promote guard
+
+`PromoteRequest.Guard` (#6019, ADR-151 D2(c)) is OPTIONAL: nil is today's
+promote. The server installs it for the officer of the watch, so the watch
+decides INSIDE the base serialization and a refusal rolls everything back.
+
+- **Call point.** Only on a CHANGED write, inside the promotion transaction
+  under the base lock: AFTER the order key is written through `reorderStep`
+  and `steps.invalidated()` is computed (so `PromoteCheck.Invalidated` is the
+  ADR-150 D4 set, cause `promoted`), and BEFORE `recordInvalidations` (the
+  hook) and `Record`. The no-change paths (already first, already directly
+  behind the protected entries) and `ErrPromoteNoRoom` never call it
+  (`TestPromote_NoChangeNeverCallsGuard`).
+- **What it sees.** `PromoteCheck{Base, Entry, OldPosition, NewPosition,
+  Passed, Invalidated}`. `Passed` is every unmarked held entry of the base
+  that was ahead of the promoted entry before the write and is behind it
+  after, in the OLD queue order, as `PassedEntry{EntryID, RunID, Promoted}`
+  (`Promoted` is `order_key IS NOT NULL`). Only the promoted entry's key is
+  written, so one read after the write (`promoteGuardPassedSQL`: strictly
+  between the new and the old key) is that set. It has NO LIMIT: complete,
+  never capped (`TestPromote_GuardSeesPassedEntries`,
+  `TestPromote_GuardPassedIsUncapped` with 205 entries).
+- **Refusal.** A non-nil error is returned wrapped (`%w`); `pgx.BeginFunc`
+  rolls back the order key, the candidate invalidations and the train
+  revision bump, and neither the hook nor `Record` runs
+  (`TestPromote_GuardRefusalRollsBackInvalidation`, read as committed state:
+  order unchanged, the verifying candidate still verifying).
+- **Connections.** The Guard's reads must run on the `tx` it is handed (it
+  holds the base lock); a read on another pooled connection could wait on a
+  connection the lock's waiters hold. A guarded promote therefore uses ONE
+  connection (`TestPromote_GuardOnSmallPoolCompletes`: six guarded promotes
+  and an Enqueue on a 3-connection pool all complete). `PromoteRequest.Tx`,
+  when set, runs the promotion on a savepoint of the caller's transaction
+  instead of a new one on the pool: no second connection, and it commits or
+  rolls back with the caller. The watch promote passes `WithLiveSeat`'s
+  transaction (server `TestWatchTraffic_SaturatedPoolWatchPromotesProgress`,
+  `TestWatchTraffic_SeatTxFailureRollsBackPromotion`).
+
 ### Withdraw intent
 
 ADR-112 R3's withdraw-intent verb (#4685). A yielded entry still carries the

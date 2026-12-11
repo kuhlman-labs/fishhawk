@@ -1,0 +1,15 @@
+id: scenario:issue-6019/promote-descriptions-state-watch-rules
+statement: 'The MCP tools/list result describes the watch rules for fishhawk_promote_merge_queue_entry and fishhawk_promote_queued_stage: a watch promotion is refused when an in-flight candidate pass would be invalidated, and when it would pass an entry or stage whose latest promotion was non-agent or is unrecorded; for stages, also a held verify pass and a waiter of another repository; and every admitted watch promotion notifies the operator of every affected run.'
+verify_hint: 'MCP tool result: POST /mcp tools/list with a dev-fixture bearer (as in acceptance/scenarios/issue-5714); read the two tools'' descriptions.'
+steps: 'POST http://localhost:8090/v0/dev/fixtures {"scenario":"plan-gate-parked"} -> 201, read runs[''parked-run''].run_id; POST /v0/runs/{run}/signing-key {} -> private_key; POST /v0/dev/sign with body ''{}'' and X-Fishhawk-Dev-Private-Key -> signature; POST /v0/runs/{run}/mcp-token {} with X-Fishhawk-Signature -> fhm_ token. POST http://localhost:8090/mcp {"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}} with Authorization Bearer, Accept: application/json, text/event-stream, Mcp-Protocol-Version: 2026-07-28, Mcp-Method: tools/list. Parsed the SSE data line and read the descriptions of fishhawk_promote_merge_queue_entry and fishhawk_promote_queued_stage.'
+steps_carried_from: head acce6c5de1e537fa19363534f241c0b54a0c6bee recorded_at 2026-12-10T20:55:10Z
+assertions:
+    expected: Both tools describe the in-flight pass, non-agent/unrecorded and notify-every-affected-run rules; the stage tool also covers the held verify pass and the cross-repository waiter.
+    observed_at_record: 'Merge-queue tool: refusals watch_promotion_invalidates_pass (''the watch never cancels an in-flight pass'') and watch_promotion_past_human_promotion (a passed entry''s latest promotion was non-agent, or is unrecorded with basis promotion_record_missing). It also says: ''Every watch act owes a run-anchored notice to the operator of EVERY run it affects (the promoted run and each passed run)''. Stage tool: watch_promotion_crosses_repository (a waiter of another repository), watch_promotion_past_human_promotion (non-agent or unrecorded, with the ADR-094 A7 head_of_line exemption stated per T1), watch_promotion_not_granted (held merge-candidate verify pass, ADR-092 Q4) and watch_repository_mismatch. It carries the same notify-every-affected-run statement and the host-group redaction note (T3).'
+    repro_handle: POST http://localhost:8090/mcp {"jsonrpc":"2.0","id":1,"method":"tools/list",...} with a plan-gate-parked fhm_ bearer
+origin:
+    issue: 6019
+    pr: 6181
+    run_id: 535cb347-c274-47b7-989b-a3c9b219e36a
+    head_sha: 0650a4afbdbf93dc1277ab33cef6d38e09cd54cf
+    recorded_at: 2026-12-10T23:06:46Z
