@@ -25,8 +25,8 @@ product.
 
 The unit is the **repository**. The human who commands a repository is its
 **captain**. The agents that do the work are its **crew**: planner, implementer,
-reviewers, acceptance, the operator that drives runs and campaigns, the first
-officer that keeps a read-only watch over them, and the roles that keep a product
+reviewers, acceptance, the operator that drives runs and campaigns, the lookout
+that keeps a read-only watch over them, and the roles that keep a product
 running after the merge. The captain decides how much the crew may
 decide and where; the crew advises, disagrees on the record, and escalates what it
 may not settle. An organization is a fleet of such repositories, each with its own
@@ -53,32 +53,46 @@ new captain inherits how the repository is run, and changes it only in the open.
 
 ## 2. Current phase: alpha
 
-**Alpha means one developer, on their own machine, commands the full crew against
-their own repository from the bridge — and could hand that repository to another
+**Alpha means one developer, on their own machine, commands the crew against their
+own repository from the bridge — and could hand that repository to another
 developer who picks it up without the first one in the room.** No Kubernetes, no
 hosted service, no second approver, no founder assistance. The local stack
 (`fishhawkd`, Postgres, object storage, the runner, the MCP server, and the Web UI)
 comes up with the documented local path and nothing else.
 
-The full crew, each ready in the sense of the done-means below:
+Alpha exits on six responsibilities, not on a count of crew seats (ADR-163
+(#6219)). Each is demonstrated on this repository and on one repository that is not
+this one:
 
-| Role | Ready means | Carried by |
+| Responsibility | Exit means | Carried by |
+|---|---|---|
+| Planning | An issue becomes a plan the captain approves, with declared scope and criteria | shipped |
+| Implementation | The approved plan is implemented within its approved scope | shipped |
+| Independent review | Reviewers judge the change; a change matching a declared security-review escalation gets the named security review, and the plan is checked against the decision record and precedent | shipped; E80 #3701, E78 #3699, E75 #3696 |
+| Acceptance | A running instance is validated against the plan's criteria | shipped; E72 #3324 |
+| Operator handoff | A fresh operator session, given only the run id, passes the recovery test in ADR-163 (#6219) D2 | ADR-163 (#6219) D2; mechanism proposed in ADR-164 (#6220) |
+| Captain authority | The captain approves, stops and resumes; the record names who can stop a sensitive change and who authorizes its resumption | shipped |
+
+The crew's seats, and the responsibility each carries:
+
+| Seat | Ready means | Carried by |
 |---|---|---|
 | Planner, implementer, reviewers | The plan → implement → review loop reaches a governed merge on a repo that is not this one | shipped |
 | Acceptance | A running instance is validated against the plan's criteria | shipped; E72 #3324 |
 | Operator | Drives runs and campaigns within delegation and pages the captain with a distilled hand-off; a session driving work for the captain carries the title first officer (ADR-155) | shipped |
-| Lookout | Keeps a standing, read-only watch over runs and the host — plan cross-checks, counterfactual batteries, overlap scans, premise checks, host health — and raises evidence-backed findings the captain dispositions | E85 #4141 (ADR-089, ADR-097) |
-| Groomer | Keeps the backlog decision-ready against this charter | E54 #2232 |
-| Product manager | Proposes direction and release briefs for the captain to ratify | E71 #3240 |
-| Release manager | Cuts an evidence-backed release the captain approves | E33 #1583 |
-| Ops | Verifies a deploy and turns an alert into a governed incident issue | E35 #1585 |
+| Security | Reviews declared sensitive paths with a threat-model lens and watches advisories | E80 #3701 |
 | Architect | Checks plans against the in-repo decision record | E78 #3699 |
 | Historian | Reads the chain back: precedent at the gate, digests, handover briefs | E75 #3696 |
-| Upkeep | Files and runs routine upkeep (dependencies, flakes, deprecations) at high autonomy | E79 #3700 |
-| Security | Reviews declared sensitive paths with a threat-model lens and watches advisories | E80 #3701 |
-| Comms | Turns user feedback into charter-anchored draft issues | E81 #3702 |
+| Lookout | Keeps a standing, read-only watch over runs and the host — plan cross-checks, counterfactual batteries, overlap scans, premise checks, host health — and raises evidence-backed findings the captain dispositions | E85 #4141 (ADR-089, ADR-097); not an exit criterion (D10) |
+| Groomer | Keeps the backlog decision-ready against this charter | E54 #2232; not an exit criterion (D10) |
+| Product manager | Proposes direction and release briefs for the captain to ratify | E71 #3240; not an exit criterion (D10) |
+| Release manager | Cuts an evidence-backed release the captain approves | E33 #1583; not an exit criterion (D10) |
+| Ops | Verifies a deploy and turns an alert into a governed incident issue | E35 #1585; not an exit criterion (D10) |
+| Upkeep | Files and runs routine upkeep (dependencies, flakes, deprecations) at high autonomy | E79 #3700; not an exit criterion (D10) |
+| Comms | Turns user feedback into charter-anchored draft issues | E81 #3702; not an exit criterion (D10) |
+| Officer of the watch | Holds the repository's coordination seat: dispatch holds, stops and their release within its grant | E116 #5709 (ADR-151); not an exit criterion (D10) |
 
-Alpha is tracked by E73 #3694 (ADR-080 #3693). The previous
+Alpha is tracked by E73 #3694 (ADR-080 #3693, amended by ADR-163 (#6219)). The previous
 alpha definition — an external team self-hosting on Kubernetes (E64 #2308) — moves
 to beta.
 
@@ -94,8 +108,6 @@ reused (see §6).
   of what needs a human, gate decisions made there rather than in chat, and a
   per-repository view of crew activity and the record (E40). An approver who is not
   an engineer can act on a gate.
-- **T9 — The full crew reports for duty.** Every role in the table above reaches its
-  done-means on this repository and on one repository that is not this one.
 - **T10 — The crew talks on the record.** Agents consult and flag one another through
   typed, addressed messages on the audit chain. A message is advice, never an
   order; a disagreement escalates to the captain rather than looping.
@@ -105,7 +117,28 @@ reused (see §6).
   one-off or as a doctrine change.
 - **T12 — The loop survives contact with someone who is not the founder.** Recovery
   and campaign reliability hold without operator folklore. A failure mode that needs
-  founder knowledge to escape is an alpha defect.
+  founder knowledge to escape is an alpha defect. Its exit check is the
+  fresh-operator recovery test (ADR-163 (#6219) D2): interrupt a real run after a
+  dispatch is accepted but before its reply arrives, during a captain wait, and
+  after a fix-up invalidates earlier evidence; a successor given only the run id
+  finishes with no duplicate action, no decision on stale evidence and no
+  unnecessary page. ADR-164 (#6220) proposes receipts for operator actions and
+  one read of what is true now as one way to pass it.
+- **T13 — Responsibilities, not seats.** Each responsibility in the exit table above
+  holds on this repository and on one that is not this one. A seat that carries no
+  exit responsibility is built and governed, and is not an exit criterion.
+- **T14 — The crew can say the plan is wrong.** An agent doing the work reports a
+  defect in the approved plan with evidence instead of complying with it or working
+  around it (ADR-165 (#6221)). A plan choice that changes observable behaviour is
+  settled by one concrete example, and acceptance must be able to reject the wrong
+  behaviour it names (ADR-166 (#6222)).
+- **T15 — An agent knows what it was given.** Each distinct stage prompt the server
+  serves, and each in-process reviewer invocation, records what context it carried,
+  truncated or dropped; previews are excluded. Hazard notes for the paths a stage
+  touches are shown to the operator and the captain only, and distinguish judged
+  evidence from runner-reported violations; delivering them into a stage agent's
+  prompt waits on measured injection resistance and its own decision (ADR-167
+  (#6223)).
 
 ### What alpha does *not* require
 
@@ -115,7 +148,7 @@ ids are retired and never recycled (§6).
 
 | id | line |
 |---|---|
-| **D1** | Kubernetes or a production-posture Helm deployment (E62, E69 — beta). |
+| **D1** | Kubernetes or a production-posture Helm deployment (E62, E65, E69 — beta). |
 | **D2** | Hosted multi-tenancy (E44). |
 | **D3** | BYOK (E61) — satisfied by construction when the captain's own daemon holds their key. |
 | **D4** | Runner-hosted reviewers (E63). |
@@ -124,6 +157,11 @@ ids are retired and never recycled (§6).
 | **D7** | A second forge as a blocker — GitLab support stays shipped; its live walk is beta (ADR-080 #3693). |
 | **D8** | Earned autonomy landing in alpha — the crew's record recommending changes to its own delegation is designed in alpha and may land after it; the captain always ratifies. |
 | **D9** | Project coordination across repositories — visibility, coordinated execution and coordinated releases are outside alpha; the repository-local crew and bridge remain the alpha obligation. |
+| **D10** | A seat that carries no exit responsibility reaching its done-means: lookout (E85), groomer (E54), product manager (E71), release manager (E33), ops (E35), upkeep (E79), comms (E81) and the officer of the watch (E116). No new crew seat is added before alpha exits (ADR-163 (#6219) D3). |
+| **D11** | Release environments, promotion, production smoke and the public roadmap (E102, E103, E98 — beta). |
+| **D12** | Speculative merge-train depth above one (E115). The default depth of one is today's queue; its correctness, serialized merge ownership and candidate verification stay in alpha. |
+| **D13** | Online paired-arm reviewer experiments (E109) that need run volume a solo repository does not have. Offline paired model evaluation (ADR-118) is not deferred. |
+| **D14** | Proof of presence (E111, ADR-144/145/148 — beta). Alpha claims no verified human presence: tier-2 actions keep their interim guards and are agent-drivable on one host, and alpha says so. Unattended charter operation (ADR-101) stays disabled (ADR-163 (#6219) D5). |
 
 ### Improvement and project directions
 
@@ -152,6 +190,22 @@ project work advances a later phase (V5, D9). The accepted
 constraints on any project feature. Coordinated execution needs its own ADR
 covering authorization and recovery before it can ship. Coordinated releases
 also require their own ADR. [#4883](https://github.com/kuhlman-labs/fishhawk/issues/4883)
+
+### Agent-experience direction
+
+On 2026-12-11 the maintainer asked three agents from different model families what
+this product should be from the seat of the agent it plans, gates, reviews and hands
+context to. They converged on one finding: the decisions are sound, and the
+friction is what the loop still asks an agent to remember. Local stage agents
+are not confined: the runner checks the repository diff after the agent exits,
+and writes outside the tree through a shell can go undetected (ADR-028, ADR-066),
+so a stage can be spent before the agent learns it was outside its scope. The direction is to make a run survivable by an agent that was not there
+when it started (T12, ADR-164 (#6220)); to let the agents doing the work report
+that the plan is wrong, with evidence (T14, ADR-165 (#6221), ADR-166 (#6222)); and to
+tell each agent what context it received (T15, ADR-167 (#6223)). The operator's
+tool list shows only what its token may call (ADR-168 (#6224)). Work that removes
+something an operator must remember ranks under V3; new crew seats and new
+ceremony wait until alpha exits.
 
 ---
 
@@ -204,8 +258,8 @@ and the report should say which it is rather than blending them into one number.
 
 | id | line |
 |---|---|
-| **V1** | Directly unblocks the current phase definition (§2). For alpha: a solo developer cannot bring the stack up locally, cannot command a crew role from the bridge, or cannot hand the repository to another captain without it. |
-| **V2** | Advances a named phase theme T7–T12 without being strictly blocking. |
+| **V1** | Directly unblocks the current phase definition (§2). For alpha: a solo developer cannot bring the stack up locally, cannot discharge an exit responsibility (§2) from the bridge, or cannot hand the repository to another captain without it. |
+| **V2** | Advances an active phase theme (T7, T8, T10–T15) without being strictly blocking. |
 | **V3** | Removes recurring operator toil that Fishhawk itself generates. Toil the product creates and does not absorb is a defect in the product, not a cost of doing business. |
 | **V4** | Makes the governance story demonstrable to an evaluator — the question "how do I constrain what the agent may do?" needs a real answer, not an architecture diagram. |
 | **V5** | Improves the product for a phase that is not the current one. Real value, wrong time; rank below V1–V4 and say so. |
@@ -283,3 +337,17 @@ specified above.
 **Amendment 2026-12-06.** Section 2 now reflects the 2026-11-04 acceptance of
 ADR-127 through ADR-130 and records the delivery prerequisites for crew
 recommendations and cross-repository coordination.
+
+**Amendment 2026-12-11.** At the maintainer's express request, following the agent
+brainstorm recorded in §2: alpha exits on six responsibilities rather than every
+crew seat (ADR-163 (#6219), amending ADR-080); T12 gains the fresh-operator recovery
+test as its exit check; T13–T15 are added; V1 and V2 follow the new exit rule and
+theme set; D1 names E65; D10–D14 are added; §1 names the lookout.
+**Retired T9 (2026-12-11).** The former theme, "The full crew reports for duty.
+Every role in the table above reaches its done-means on this repository and on one
+repository that is not this one", is retained here for historical citations only.
+T13 carries the replacement exit rule; T9 is not an active theme and its identifier
+is never reused. This amendment lands with or after the ratified ADR-163 (#6219)
+record. ADR-164 through ADR-168 remain proposals until the captain ratifies them;
+this amendment does not ratify their technical decisions or enable new runtime
+capabilities. It takes effect after merge as specified above.
