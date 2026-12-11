@@ -1971,16 +1971,20 @@ func hdTestHold(heldRunID string, inherited bool) *RunDispatchHold {
 // E110.50 / #5486 (p): a run whose view carries a dispatch hold is refused
 // run_dispatch_held with zero gate admits, zero run_auto_driven acts, zero
 // marker POSTs and zero spawns, on both the fresh path and the stale
-// re-spawn path; the refusal names the held run and carries no reason. A
-// stale stage's marker epoch is not consumed. Dropping the hold spawns.
+// re-spawn path. The refusal carries no reason; an INHERITED hold's detail
+// names neither the parent nor its holder (E116.46 / #6198, D78), while an
+// own hold's detail names this run, the holder and the clear remedy. A stale
+// stage's marker epoch is not consumed. Dropping the hold spawns.
 func TestHostDispatcher_RunDispatchHeldRefusesBeforeMarker(t *testing.T) {
 	cases := []struct {
 		name    string
 		add     func(h *hdHarness) *hdRun
 		respawn bool
+		own     bool
 	}{
-		{"fresh parked plan", func(h *hdHarness) *hdRun { return h.addRun(nil) }, false},
-		{"stale re-spawn candidate", func(h *hdHarness) *hdRun { return staleRun(h, time.Hour) }, true},
+		{"fresh parked plan", func(h *hdHarness) *hdRun { return h.addRun(nil) }, false, false},
+		{"stale re-spawn candidate", func(h *hdHarness) *hdRun { return staleRun(h, time.Hour) }, true, false},
+		{"own hold", func(h *hdHarness) *hdRun { return h.addRun(nil) }, false, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1988,7 +1992,11 @@ func TestHostDispatcher_RunDispatchHeldRefusesBeforeMarker(t *testing.T) {
 			r := tc.add(h)
 			parent := uuid.NewString()
 			h.b.mu.Lock()
-			r.DispatchHold = hdTestHold(parent, true)
+			if tc.own {
+				r.DispatchHold = hdTestHold(r.ID, false)
+			} else {
+				r.DispatchHold = hdTestHold(parent, true)
+			}
 			h.b.mu.Unlock()
 			o := h.eval(t, r)
 			if o.Spawned || o.Refusal != hdRefuseRunDispatchHeld || o.StageID != r.Stages[0].ID {
@@ -1997,9 +2005,20 @@ func TestHostDispatcher_RunDispatchHeldRefusesBeforeMarker(t *testing.T) {
 			if o.CampaignRefused || o.Held || o.QueueEpisode {
 				t.Fatalf("held run = %+v; want no CampaignRefused / Held / QueueEpisode (no per-tick charge)", o)
 			}
-			for _, want := range []string{parent, "inherited true", "github:operator", "fishhawk_hold_dispatch", "action clear"} {
-				if !strings.Contains(o.Detail, want) {
-					t.Errorf("detail %q does not name %q", o.Detail, want)
+			if tc.own {
+				for _, want := range []string{r.ID, "inherited false", "github:operator", "fishhawk_hold_dispatch", "action clear"} {
+					if !strings.Contains(o.Detail, want) {
+						t.Errorf("own-hold detail %q does not name %q", o.Detail, want)
+					}
+				}
+			} else {
+				if o.Detail != hdRunDispatchHeldInheritedDetail {
+					t.Errorf("inherited detail %q; want hdRunDispatchHeldInheritedDetail", o.Detail)
+				}
+				for _, bad := range []string{parent, "github:operator"} {
+					if strings.Contains(o.Detail, bad) {
+						t.Errorf("inherited detail %q names %q", o.Detail, bad)
+					}
 				}
 			}
 			if strings.Contains(o.Detail, hdHoldReason) {
@@ -2095,37 +2114,108 @@ func TestHostDispatcher_DispatchHoldUnavailableRefusesStaleRespawn(t *testing.T)
 // E110.50 / #5486 L(f): a hold set between the dispatcher's run read and its
 // marker POST reaches the dispatcher as a marker 409 run_dispatch_held whose
 // details carry the operator's reason. The recorded detail, and the overlay
-// next_step built from it, name the held run and carry no reason: the detail
-// is rebuilt from the hold's ids, not from the error text.
+// next_step built from it, carry no reason: the detail is rebuilt from the
+// hold's ids, not from the error text. For an INHERITED hold (full visible
+// details, and the redacted {run_id, stage_id, held, inherited} details) they
+// name neither the parent nor its holder (E116.46 / #6198, D78); for an own
+// hold they name this run and the clear on it.
 func TestHostDispatcher_MarkerRunDispatchHeldDetailOmitsReason(t *testing.T) {
-	h := newHDHarness(t)
-	r := h.addRun(nil)
+	cases := []struct {
+		name    string
+		details func(runID, parent string) string
+		own     bool
+	}{
+		{"inherited full details", func(_, parent string) string {
+			return fmt.Sprintf(`{"held_run_id":%q,"inherited":true,"held_by":"github:operator","reason":%q}`, parent, hdHoldReason)
+		}, false},
+		{"inherited redacted details", func(runID, _ string) string {
+			return fmt.Sprintf(`{"run_id":%q,"stage_id":"s","held":true,"inherited":true}`, runID)
+		}, false},
+		{"own details", func(runID, _ string) string {
+			return fmt.Sprintf(`{"held_run_id":%q,"inherited":false,"held_by":"github:operator","reason":%q}`, runID, hdHoldReason)
+		}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHDHarness(t)
+			r := h.addRun(nil)
+			parent := uuid.NewString()
+			h.b.marker = func(_, _ string) (int, string) {
+				return 409, `{"error":{"code":"run_dispatch_held","message":"held","details":` + tc.details(r.ID, parent) + `}}`
+			}
+			o := h.eval(t, r)
+			if o.Spawned || o.Refusal != hdRefuseRunDispatchHeld {
+				t.Fatalf("marker-held attempt = %+v; want run_dispatch_held, no spawn", o)
+			}
+			if h.b.count(isMarkerReq) != 1 {
+				t.Fatalf("marker POSTs = %d; want 1 (the hold landed after the run read)", h.b.count(isMarkerReq))
+			}
+			if strings.Contains(o.Detail, hdHoldReason) {
+				t.Fatalf("detail %q embeds the operator's hold reason", o.Detail)
+			}
+			st := hdoStatus()
+			st.RunRefusals = map[string]hostDispatchRunRefusal{r.ID: {RunID: r.ID, StageID: r.Stages[0].ID, Code: o.Refusal,
+				Detail: boundHostDispatchText(o.Detail), FirstAt: hdoNow.Add(-time.Minute), LastAt: hdoNow.Add(-10 * time.Second)}}
+			_, v := observeHostDispatch(hostDispatchProbe{found: true, dir: "/state", st: st}, r.ID, r.Stages[0].ID, hdoNow)
+			if strings.Contains(v.NextStep, hdHoldReason) || !strings.Contains(v.NextStep, "fishhawk_hold_dispatch") {
+				t.Fatalf("next_step %q; want fishhawk_hold_dispatch named and no hold reason", v.NextStep)
+			}
+			if tc.own {
+				for _, want := range []string{r.ID, "inherited false", "github:operator"} {
+					if !strings.Contains(o.Detail, want) {
+						t.Errorf("own detail %q does not name %q", o.Detail, want)
+					}
+				}
+				if !strings.Contains(v.NextStep, "on this run") {
+					t.Errorf("own next_step %q; want the clear on this run", v.NextStep)
+				}
+				return
+			}
+			if o.Detail != hdRunDispatchHeldInheritedDetail {
+				t.Errorf("inherited detail %q; want hdRunDispatchHeldInheritedDetail", o.Detail)
+			}
+			for _, bad := range []string{parent, "github:operator"} {
+				if strings.Contains(o.Detail, bad) || strings.Contains(v.NextStep, bad) {
+					t.Errorf("inherited detail %q / next_step %q names %q", o.Detail, v.NextStep, bad)
+				}
+			}
+		})
+	}
+}
+
+// TestHdRunDispatchHeldDetail_InheritedNamesNoAncestor (E116.46 / #6198): the
+// detail for EVERY inherited hold, visible (full) or redacted, is the fixed
+// constant naming no ancestor id, reason or holder; a redacted hold whose
+// inherited flag is missing still reads inherited (fail closed); an own hold
+// keeps today's text. The constant fits hostDispatchTextMax, so bounding
+// never changes it and the overlay's exact-equality match holds.
+func TestHdRunDispatchHeldDetail_InheritedNamesNoAncestor(t *testing.T) {
 	parent := uuid.NewString()
-	h.b.marker = func(_, _ string) (int, string) {
-		return 409, fmt.Sprintf(`{"error":{"code":"run_dispatch_held","message":"held","details":{"held_run_id":%q,"inherited":true,"held_by":"github:operator","reason":%q}}}`,
-			parent, hdHoldReason)
-	}
-	o := h.eval(t, r)
-	if o.Spawned || o.Refusal != hdRefuseRunDispatchHeld {
-		t.Fatalf("marker-held attempt = %+v; want run_dispatch_held, no spawn", o)
-	}
-	if h.b.count(isMarkerReq) != 1 {
-		t.Fatalf("marker POSTs = %d; want 1 (the hold landed after the run read)", h.b.count(isMarkerReq))
-	}
-	for _, want := range []string{parent, "inherited true", "github:operator", "fishhawk_hold_dispatch"} {
-		if !strings.Contains(o.Detail, want) {
-			t.Errorf("detail %q does not name %q", o.Detail, want)
+	for name, hold := range map[string]*RunDispatchHold{
+		"visible inherited":          hdTestHold(parent, true),
+		"redacted":                   {Held: true, Inherited: true},
+		"redacted without inherited": {Held: true},
+	} {
+		got := hdRunDispatchHeldDetail(hold)
+		if got != hdRunDispatchHeldInheritedDetail {
+			t.Errorf("%s detail = %q; want hdRunDispatchHeldInheritedDetail", name, got)
+		}
+		for _, bad := range []string{parent, "github:operator", hdHoldReason, "held_run_id"} {
+			if strings.Contains(got, bad) {
+				t.Errorf("%s detail %q names %q", name, got, bad)
+			}
 		}
 	}
-	if strings.Contains(o.Detail, hdHoldReason) {
-		t.Fatalf("detail %q embeds the operator's hold reason", o.Detail)
+	own := uuid.NewString()
+	want := "an operator dispatch hold on this run (held_run_id " + own + ", inherited false, held_by github:operator) parks this run's new dispatches; clear it with fishhawk_hold_dispatch run_id " + own + " action clear, and the stage spawns on the next tick"
+	if got := hdRunDispatchHeldDetail(hdTestHold(own, false)); got != want || !hdRunDispatchHeldDetailIsOwn(got) {
+		t.Errorf("own detail = %q (own %v); want today's text %q", got, hdRunDispatchHeldDetailIsOwn(got), want)
 	}
-	st := hdoStatus()
-	st.RunRefusals = map[string]hostDispatchRunRefusal{r.ID: {RunID: r.ID, StageID: r.Stages[0].ID, Code: o.Refusal,
-		Detail: boundHostDispatchText(o.Detail), FirstAt: hdoNow.Add(-time.Minute), LastAt: hdoNow.Add(-10 * time.Second)}}
-	_, v := observeHostDispatch(hostDispatchProbe{found: true, dir: "/state", st: st}, r.ID, r.Stages[0].ID, hdoNow)
-	if !strings.Contains(v.NextStep, parent) || strings.Contains(v.NextStep, hdHoldReason) {
-		t.Fatalf("next_step %q; want the held run named and no hold reason", v.NextStep)
+	if n := len(hdRunDispatchHeldInheritedDetail); n > hostDispatchTextMax || boundHostDispatchText(hdRunDispatchHeldInheritedDetail) != hdRunDispatchHeldInheritedDetail {
+		t.Errorf("inherited detail is %d bytes; want at most hostDispatchTextMax (%d) and unchanged by bounding", n, hostDispatchTextMax)
+	}
+	if hdRunDispatchHeldDetailIsOwn(hdRunDispatchHeldInheritedDetail) {
+		t.Error("the inherited constant reads as an own-hold detail")
 	}
 }
 

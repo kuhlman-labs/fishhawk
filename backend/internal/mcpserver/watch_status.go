@@ -367,6 +367,7 @@ It reports, for one repository:
     pause_reason's run and stage ids.
   - runs[]: pending and running runs with stages, each stage's REDACTED
     concurrency block, and the effective dispatch_hold.
+    An inherited dispatch_hold may arrive as {held, inherited} only: its ancestor is outside your visibility and is not named.
   - concurrency_groups[]: holders from this repository's visible live runs;
     other holders are a count (other_holders), never ids. waiters lists ONLY
     this repository's queried stages, not the group's full waiter list.
