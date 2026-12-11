@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaign"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concurrency"
@@ -181,6 +182,8 @@ type wstCampaignRepo struct {
 	*fakeCampaignRepo
 	holdErr    error
 	accountErr map[uuid.UUID]error
+	// itemsForRunErr injects a ListCampaignItemsForRun failure per run.
+	itemsForRunErr map[uuid.UUID]error
 }
 
 func (c *wstCampaignRepo) GetDispatchHold(_ context.Context, id uuid.UUID) (*campaign.DispatchHold, error) {
@@ -226,6 +229,8 @@ type wstFixture struct {
 	hb    *wstHeartbeats
 	queue *wstQueue
 	sar   *fakeScopeAmendmentRepo
+	// art is the artifact fake, wired only by wstWithArtifacts.
+	art *fakeArtifactRepo
 }
 
 func newWatchStatusFixture(t *testing.T) *wstFixture {
@@ -1761,4 +1766,705 @@ func wsmQueueSlot(m map[string]any) (map[string]any, bool) {
 	}
 	slot, ok := entries[0].(map[string]any)["verify_slot"].(map[string]any)
 	return slot, ok
+}
+
+// ---- Cross-campaign overlap shared helpers (#6187, C5) ----
+//
+// Slice 0 lands every helper the overlap test files share: plan seeding on the
+// artifact fake, campaign-linked run seeding, the campaign repository's
+// ListCampaignItemsForRun answer, and counting, failing and recording
+// repository wrappers. Other files declare helpers only under a per-file
+// prefix (watchClearanceStatusBoundsT…, …EventsT…, …OverlapT…).
+
+// ListCampaignItemsForRun answers from the seeded items (C4: campaign.BaseFake
+// returns nil, so pairs would otherwise form only through lineage keys).
+// itemsForRunErr injects a per-run failure.
+func (c *wstCampaignRepo) ListCampaignItemsForRun(_ context.Context, runID uuid.UUID) ([]*campaign.Item, error) {
+	if err := c.itemsForRunErr[runID]; err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []*campaign.Item
+	for _, items := range c.itemsByCmp {
+		for _, it := range items {
+			if it.RunID != nil && *it.RunID == runID {
+				out = append(out, it)
+			}
+		}
+	}
+	return out, nil
+}
+
+// wstWithArtifacts wires a fake artifact repository (the overlap section
+// degrades to unknown without one) and returns it.
+func (f *wstFixture) wstWithArtifacts() *fakeArtifactRepo {
+	if f.art == nil {
+		f.art = newFakeArtifactRepo()
+		f.cfg.ArtifactRepo = f.art
+	}
+	return f.art
+}
+
+// wstSeedPlan stores a standard_v1 plan artifact listing paths on stageID.
+func wstSeedPlan(t *testing.T, art *fakeArtifactRepo, stageID uuid.UUID, paths ...string) {
+	t.Helper()
+	body, err := json.Marshal(overlapPlan(paths...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := "standard_v1"
+	art.mu.Lock()
+	defer art.mu.Unlock()
+	art.all = append(art.all, &artifact.Artifact{ID: uuid.New(), StageID: stageID, Kind: artifact.KindPlan,
+		SchemaVersion: &v, Content: body, CreatedAt: wsNow.Add(-time.Hour)})
+}
+
+// wstPlanRun seeds a run in state for acct with a succeeded plan stage whose
+// standard_v1 plan lists paths (no plan stage when paths is empty), created
+// at createdAt, and returns it with its plan stage (nil without one).
+func (f *wstFixture) wstPlanRun(acct string, state run.State, createdAt time.Time, paths ...string) (*run.Run, *run.Stage) {
+	f.t.Helper()
+	art := f.wstWithArtifacts()
+	r := seedRun(f.runs.fakeRepo, wstRepo, "feature_change", state, createdAt)
+	r.AccountID = acct
+	var plan *run.Stage
+	if len(paths) > 0 {
+		plan = &run.Stage{ID: uuid.New(), RunID: r.ID, Sequence: 1, Type: run.StageTypePlan, State: run.StageStateSucceeded, UpdatedAt: createdAt}
+		f.runs.mu.Lock()
+		f.runs.stagesByRun[r.ID] = []*run.Stage{plan}
+		f.runs.mu.Unlock()
+		wstSeedPlan(f.t, art, plan.ID, paths...)
+	}
+	return r, plan
+}
+
+// wstLinkRun links r to campaign c through a new item.
+func (f *wstFixture) wstLinkRun(c *campaign.Campaign, r *run.Run) *campaign.Item {
+	f.camps.mu.Lock()
+	defer f.camps.mu.Unlock()
+	id := r.ID
+	it := &campaign.Item{ID: uuid.New(), CampaignID: c.ID, IssueRef: "issue:" + r.ID.String()[:4], RunID: &id,
+		State: campaign.ItemStateRunning, Position: len(f.camps.itemsByCmp[c.ID])}
+	f.camps.itemsByCmp[c.ID] = append(f.camps.itemsByCmp[c.ID], it)
+	return it
+}
+
+// wstCountingRunRepo counts the run reads issued while the overlap section
+// runs (watchClearanceStatusObserve arms it, C3: reads INCREMENTAL to the
+// section, not the whole composition) and injects per-id failures.
+type wstCountingRunRepo struct {
+	run.Repository
+	mu       sync.Mutex
+	armed    bool
+	getRun   map[uuid.UUID]int
+	stages   map[uuid.UUID]int
+	getStage map[uuid.UUID]int
+	getErr   map[uuid.UUID]error
+	listErr  map[uuid.UUID]error
+}
+
+func newWstCountingRunRepo(inner run.Repository) *wstCountingRunRepo {
+	return &wstCountingRunRepo{Repository: inner, getRun: map[uuid.UUID]int{}, stages: map[uuid.UUID]int{},
+		getStage: map[uuid.UUID]int{}, getErr: map[uuid.UUID]error{}, listErr: map[uuid.UUID]error{}}
+}
+
+func (r *wstCountingRunRepo) GetRun(ctx context.Context, id uuid.UUID) (*run.Run, error) {
+	r.mu.Lock()
+	if r.armed {
+		r.getRun[id]++
+	}
+	err := r.getErr[id]
+	r.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return r.Repository.GetRun(ctx, id)
+}
+
+func (r *wstCountingRunRepo) ListStagesForRun(ctx context.Context, id uuid.UUID) ([]*run.Stage, error) {
+	r.mu.Lock()
+	if r.armed {
+		r.stages[id]++
+	}
+	err := r.listErr[id]
+	r.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return r.Repository.ListStagesForRun(ctx, id)
+}
+
+func (r *wstCountingRunRepo) GetStage(ctx context.Context, id uuid.UUID) (*run.Stage, error) {
+	r.mu.Lock()
+	if r.armed {
+		r.getStage[id]++
+	}
+	r.mu.Unlock()
+	return r.Repository.GetStage(ctx, id)
+}
+
+// wstCountingArtifactRepo counts ListForStage per stage while armed and
+// injects per-stage failures.
+type wstCountingArtifactRepo struct {
+	artifact.Repository
+	mu      sync.Mutex
+	armed   bool
+	list    map[uuid.UUID]int
+	listErr map[uuid.UUID]error
+}
+
+func newWstCountingArtifactRepo(inner artifact.Repository) *wstCountingArtifactRepo {
+	return &wstCountingArtifactRepo{Repository: inner, list: map[uuid.UUID]int{}, listErr: map[uuid.UUID]error{}}
+}
+
+func (a *wstCountingArtifactRepo) ListForStage(ctx context.Context, id uuid.UUID) ([]*artifact.Artifact, error) {
+	a.mu.Lock()
+	if a.armed {
+		a.list[id]++
+	}
+	err := a.listErr[id]
+	a.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return a.Repository.ListForStage(ctx, id)
+}
+
+// wstObserveOverlap arms the counters only while the overlap section runs,
+// through the watchClearanceStatusObserve seam (restored on cleanup; not for
+// parallel tests).
+func wstObserveOverlap(t *testing.T, runs *wstCountingRunRepo, arts *wstCountingArtifactRepo) {
+	t.Helper()
+	prev := watchClearanceStatusObserve
+	watchClearanceStatusObserve = func(active bool) {
+		if runs != nil {
+			runs.mu.Lock()
+			runs.armed = active
+			runs.mu.Unlock()
+		}
+		if arts != nil {
+			arts.mu.Lock()
+			arts.armed = active
+			arts.mu.Unlock()
+		}
+	}
+	t.Cleanup(func() { watchClearanceStatusObserve = prev })
+}
+
+// wstSetArtifactBudget sets the reader's byte budget under a t.Cleanup
+// restore (C8; not for parallel tests).
+func wstSetArtifactBudget(t *testing.T, n int) {
+	t.Helper()
+	prev := watchClearanceStatusArtifactBudget
+	watchClearanceStatusArtifactBudget = n
+	t.Cleanup(func() { watchClearanceStatusArtifactBudget = prev })
+}
+
+// wstSetPairBound sets the section's rendered pair bound (pair count and
+// listed path bytes) under a t.Cleanup restore (not for parallel tests).
+func wstSetPairBound(t *testing.T, pairs, pathBytes int) {
+	t.Helper()
+	prev := watchClearanceStatusPairBound
+	watchClearanceStatusPairBound.pairs, watchClearanceStatusPairBound.pathBytes = pairs, pathBytes
+	t.Cleanup(func() { watchClearanceStatusPairBound = prev })
+}
+
+// wstRecordingAudit records every run id ListForRunByCategory is asked for.
+type wstRecordingAudit struct {
+	*wstAudit
+	mu  sync.Mutex
+	ids []uuid.UUID
+	err map[uuid.UUID]error
+}
+
+func (a *wstRecordingAudit) ListForRunByCategory(ctx context.Context, id uuid.UUID, cat string) ([]*audit.Entry, error) {
+	a.mu.Lock()
+	a.ids = append(a.ids, id)
+	err := a.err[id]
+	a.mu.Unlock()
+	if err != nil && cat == "approval_submitted" {
+		return nil, err
+	}
+	return a.wstAudit.ListForRunByCategory(ctx, id, cat)
+}
+
+// wstRecordingAmendments records every run id ListByRun is asked for.
+type wstRecordingAmendments struct {
+	scopeamendment.Repository
+	mu  sync.Mutex
+	ids []uuid.UUID
+}
+
+func (a *wstRecordingAmendments) ListByRun(ctx context.Context, id uuid.UUID) ([]*scopeamendment.Amendment, error) {
+	a.mu.Lock()
+	a.ids = append(a.ids, id)
+	a.mu.Unlock()
+	return a.Repository.ListByRun(ctx, id)
+}
+
+// wstOverlapSection decodes the response's cross_campaign_overlap section.
+func wstOverlapSection(t *testing.T, body string) watchClearanceStatusSection {
+	t.Helper()
+	var resp struct {
+		Overlap *watchClearanceStatusSection `json:"cross_campaign_overlap"`
+	}
+	if err := json.Unmarshal([]byte(body), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Overlap == nil {
+		t.Fatalf("cross_campaign_overlap absent: %s", body)
+	}
+	return *resp.Overlap
+}
+
+// TestWatchStatus_CrossCampaignOverlapSmoke drives s.Handler() with a real
+// bearer: one code pair between runs in two listed campaigns (both campaign
+// ids, the path enveloped), and a visible child of a hidden parent that is
+// unknown (lineage_unresolved or scope_unresolved) and in no pair.
+func TestWatchStatus_CrossCampaignOverlapSmoke(t *testing.T) {
+	f := newWatchStatusFixture(t)
+	tok := stubToken("read:runs", "read:audit")
+	f.cfg.APITokenRepo = tok
+	a, _ := f.wstPlanRun("", run.StateRunning, wsNow.Add(-3*time.Hour), "backend/x.go", "docs/a.md")
+	b, _ := f.wstPlanRun("", run.StateRunning, wsNow.Add(-2*time.Hour), "backend/x.go")
+	parent, _ := f.wstPlanRun(wstAcctB, run.StateSucceeded, wsNow.Add(-4*time.Hour), "backend/x.go")
+	child, _ := f.wstPlanRun("", run.StatePending, wsNow.Add(-time.Hour))
+	child.ParentRunID = &parent.ID
+	c1 := f.campaign("", campaign.StateRunning)
+	c2 := f.campaign("", campaign.StateRunning)
+	f.wstLinkRun(c1, a)
+	f.wstLinkRun(c2, b)
+
+	req := httptest.NewRequest(http.MethodGet, "/v0/repos/"+wstRepo+"/watch-status", nil)
+	req.Header.Set("Authorization", "Bearer "+tok.tok.PlainText)
+	w := httptest.NewRecorder()
+	f.server().Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("watch status = %d %s", w.Code, w.Body.String())
+	}
+	sec := wstOverlapSection(t, w.Body.String())
+	if sec.ScannedRuns != 3 || sec.ScanTruncated {
+		t.Errorf("scanned_runs %d scan_truncated %v, want 3 false", sec.ScannedRuns, sec.ScanTruncated)
+	}
+	if len(sec.Pairs) != 1 {
+		t.Fatalf("pairs = %+v, want one code pair", sec.Pairs)
+	}
+	p := sec.Pairs[0]
+	lo, hi := a, b
+	if b.ID.String() < a.ID.String() {
+		lo, hi = b, a
+	}
+	campOf := map[uuid.UUID]uuid.UUID{a.ID: c1.ID, b.ID: c2.ID}
+	if p.RunA != lo.ID || p.RunB != hi.ID || p.Class != watchClearanceStatusClassCode || p.PathCount != 1 ||
+		len(p.Paths) != 1 || p.Paths[0] != watchEnvelope("backend/x.go") {
+		t.Errorf("pair = %+v, want %s|%s code, one enveloped backend/x.go", p, lo.ID, hi.ID)
+	}
+	if p.CampaignA == nil || *p.CampaignA != campOf[lo.ID] || p.CampaignB == nil || *p.CampaignB != campOf[hi.ID] {
+		t.Errorf("campaign ids = %v %v, want %s %s", p.CampaignA, p.CampaignB, campOf[lo.ID], campOf[hi.ID])
+	}
+	if len(sec.Unknown) != 1 || sec.Unknown[0].RunID != child.ID ||
+		(sec.Unknown[0].Evidence != watchClearanceEvidenceLineageUnresolved && sec.Unknown[0].Evidence != watchClearanceEvidenceScopeUnresolved) {
+		t.Errorf("unknown = %+v, want only the child %s (lineage_unresolved or scope_unresolved)", sec.Unknown, child.ID)
+	}
+	if strings.Contains(w.Body.String(), parent.ID.String()) {
+		t.Errorf("the hidden parent's id leaked into the body")
+	}
+}
+
+// TestWatchStatus_OverlapDistinctRuns (C2): a run returned by BOTH state reads
+// is scanned once (newest state), so it is never both a pair member and
+// unknown and the cap counts distinct ids. Arm (a) stays below the cap; arm
+// (b) puts the duplicate's two copies at positions 49 and 50 of the undeduped
+// list (50 distinct runs, so nothing is truncated). The two copies are
+// DISTINGUISHABLE (D72 item 5): the stale pending copy names peer as its
+// ParentRunID, so were it kept, dup would share peer's lineage and never pair
+// with it; only the running copy (the newest state) yields the dup|peer pair.
+func TestWatchStatus_OverlapDistinctRuns(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		filler int
+	}{{"below_cap", 0}, {"straddles_position_50", 48}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWatchStatusFixture(t)
+			// peer, the fillers, then dup NEWEST: in the undeduped list dup's
+			// two copies sit at positions 1+filler and 2+filler (49 and 50).
+			peer, _ := f.wstPlanRun("", run.StateRunning, wsNow.Add(-10*time.Hour), "backend/x.go")
+			dup, _ := f.wstPlanRun("", run.StateRunning, wsNow.Add(-time.Hour), "backend/x.go")
+			for i := 0; i < tc.filler; i++ {
+				f.wstPlanRun("", run.StateRunning, wsNow.Add(-8*time.Hour+time.Duration(i)*time.Minute), "docs/f"+uuid.NewString()[:6]+".md")
+			}
+			pending := *dup
+			pending.State = run.StatePending
+			pending.ParentRunID = &peer.ID
+			f.cfg.RunRepo = &wstDupRunRepo{wstRunRepo: f.runs, dup: &pending}
+			_, m := f.body(wstIdentity(""))
+			raw, _ := json.Marshal(m["cross_campaign_overlap"])
+			sec := wstOverlapSection(t, `{"cross_campaign_overlap":`+string(raw)+`}`)
+			want := 2 + tc.filler
+			if sec.ScannedRuns != want || sec.ScanTruncated {
+				t.Errorf("scanned_runs %d scan_truncated %v, want %d false", sec.ScannedRuns, sec.ScanTruncated, want)
+			}
+			inPairs := 0
+			for _, p := range sec.Pairs {
+				if p.RunA == dup.ID || p.RunB == dup.ID {
+					inPairs++
+				}
+			}
+			for _, u := range sec.Unknown {
+				if u.RunID == dup.ID {
+					t.Errorf("the duplicated run is in unknown[]: %+v", u)
+				}
+			}
+			if inPairs != 1 {
+				t.Errorf("the duplicated run is in %d pairs, want exactly 1 (with %s; 0 means the stale pending row won): %+v", inPairs, peer.ID, sec.Pairs)
+			}
+		})
+	}
+}
+
+// wstDupRunRepo makes the pending list ALSO return dup (a running run read
+// again by the pending query: it started between the two state reads).
+type wstDupRunRepo struct {
+	*wstRunRepo
+	dup *run.Run
+}
+
+func (r *wstDupRunRepo) ListRuns(ctx context.Context, f run.ListRunsFilter) ([]*run.Run, error) {
+	rows, err := r.wstRunRepo.ListRuns(ctx, f)
+	if err == nil && f.State == string(run.StatePending) {
+		rows = append(rows, r.dup)
+	}
+	return rows, err
+}
+
+// ---- Cross-campaign overlap section branches (#6187, slice 0) ----
+
+// wstS0Overlap reads the section through the handler as an unscoped caller.
+func (f *wstFixture) wstS0Overlap() watchClearanceStatusSection {
+	f.t.Helper()
+	w := f.get(wstIdentity(""))
+	if w.Code != http.StatusOK {
+		f.t.Fatalf("watch status = %d %s", w.Code, w.Body.String())
+	}
+	return wstOverlapSection(f.t, w.Body.String())
+}
+
+// wstS0Approve records an approve decision on r whose add_scope_files is
+// paths, attributed to stageID.
+func (f *wstFixture) wstS0Approve(r *run.Run, stageID uuid.UUID, paths ...string) {
+	f.t.Helper()
+	body, err := json.Marshal(map[string]any{"decision": "approve", "stage_id": stageID.String(), "add_scope_files": paths})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if f.aud.rows == nil {
+		f.aud.rows = map[uuid.UUID]map[string][]*audit.Entry{}
+	}
+	if f.aud.rows[r.ID] == nil {
+		f.aud.rows[r.ID] = map[string][]*audit.Entry{}
+	}
+	f.aud.rows[r.ID]["approval_submitted"] = append(f.aud.rows[r.ID]["approval_submitted"],
+		&audit.Entry{ID: uuid.New(), Category: "approval_submitted", Timestamp: wsNow.Add(-time.Hour), Payload: body})
+}
+
+type wstS0Pair struct {
+	a, b  uuid.UUID
+	class string
+}
+
+func wstS0PairOf(x, y *run.Run, class string) wstS0Pair {
+	if y.ID.String() < x.ID.String() {
+		x, y = y, x
+	}
+	return wstS0Pair{x.ID, y.ID, class}
+}
+
+// TestWatchStatus_OverlapS0PairClassesAndOrder pins the pair rules: three
+// runs sharing one code path form three code pairs, a docs-only share is a
+// docs_only pair sorted after every code pair, a wide share lists only the
+// first watchClearanceStatusPathCap paths (path_count is the total), two runs
+// in ONE campaign never pair, and a run with no plan is unknown plan_absent.
+// The observe seam brackets the section's reads.
+func TestWatchStatus_OverlapS0PairClassesAndOrder(t *testing.T) {
+	f := newWatchStatusFixture(t)
+	var calls []bool
+	prev := watchClearanceStatusObserve
+	watchClearanceStatusObserve = func(active bool) { calls = append(calls, active) }
+	t.Cleanup(func() { watchClearanceStatusObserve = prev })
+
+	at := func(h int) time.Time { return wsNow.Add(-time.Duration(h) * time.Hour) }
+	r1, _ := f.wstPlanRun("", run.StateRunning, at(20), "backend/x.go")
+	r2, _ := f.wstPlanRun("", run.StateRunning, at(19), "backend/x.go")
+	r3, _ := f.wstPlanRun("", run.StateRunning, at(18), "backend/x.go")
+	d1, _ := f.wstPlanRun("", run.StateRunning, at(17), "docs/a.md")
+	d2, _ := f.wstPlanRun("", run.StateRunning, at(16), "docs/a.md")
+	var wide []string
+	for i := 0; i < watchClearanceStatusPathCap+5; i++ {
+		wide = append(wide, "backend/w/f"+string(rune('a'+i))+".go")
+	}
+	w1, _ := f.wstPlanRun("", run.StateRunning, at(15), wide...)
+	w2, _ := f.wstPlanRun("", run.StateRunning, at(14), wide...)
+	s1, _ := f.wstPlanRun("", run.StateRunning, at(13), "backend/s.go")
+	s2, _ := f.wstPlanRun("", run.StateRunning, at(12), "backend/s.go")
+	c := f.campaign("", campaign.StateRunning)
+	f.wstLinkRun(c, s1)
+	f.wstLinkRun(c, s2)
+	bare, _ := f.wstPlanRun("", run.StateRunning, at(11))
+
+	sec := f.wstS0Overlap()
+	if sec.ScannedRuns != 10 || sec.ScanTruncated {
+		t.Errorf("scanned_runs %d scan_truncated %v, want 10 false", sec.ScannedRuns, sec.ScanTruncated)
+	}
+	code := []wstS0Pair{wstS0PairOf(r1, r2, watchClearanceStatusClassCode), wstS0PairOf(r1, r3, watchClearanceStatusClassCode),
+		wstS0PairOf(r2, r3, watchClearanceStatusClassCode), wstS0PairOf(w1, w2, watchClearanceStatusClassCode)}
+	slices.SortFunc(code, func(p, q wstS0Pair) int {
+		if c := strings.Compare(p.a.String(), q.a.String()); c != 0 {
+			return c
+		}
+		return strings.Compare(p.b.String(), q.b.String())
+	})
+	want := append(code, wstS0PairOf(d1, d2, watchClearanceStatusClassDocsOnly))
+	got := make([]wstS0Pair, 0, len(sec.Pairs))
+	for _, p := range sec.Pairs {
+		got = append(got, wstS0Pair{p.RunA, p.RunB, p.Class})
+		if p.RunA == s1.ID || p.RunA == s2.ID || p.RunB == s1.ID || p.RunB == s2.ID {
+			t.Errorf("a same-campaign run is in a pair: %+v", p)
+		}
+		if w := wstS0PairOf(w1, w2, ""); p.RunA == w.a && p.RunB == w.b &&
+			(p.PathCount != watchClearanceStatusPathCap+5 || len(p.Paths) != watchClearanceStatusPathCap) {
+			t.Errorf("wide pair path_count %d paths %d, want %d %d", p.PathCount, len(p.Paths),
+				watchClearanceStatusPathCap+5, watchClearanceStatusPathCap)
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("pairs = %+v\nwant %+v", got, want)
+	}
+	if len(sec.Unknown) != 1 || sec.Unknown[0].RunID != bare.ID || sec.Unknown[0].Evidence != watchClearanceEvidencePlanAbsent {
+		t.Errorf("unknown = %+v, want only %s plan_absent", sec.Unknown, bare.ID)
+	}
+	if !slices.Equal(calls, []bool{true, false}) {
+		t.Errorf("observe calls = %v, want [true false]", calls)
+	}
+}
+
+// TestWatchStatus_OverlapS0ReaderConfinement pins the reader: two children
+// of one visible parent inherit its plan through the walk (its stages and
+// plan artifact are read ONCE for the composition) and share its lineage key
+// (never a pair with each other); an approval whose stage is the scanned
+// run's own widens its scope; an approval naming another run's stage or a
+// missing stage is scope_unresolved, never clear.
+func TestWatchStatus_OverlapS0ReaderConfinement(t *testing.T) {
+	f := newWatchStatusFixture(t)
+	parent, pplan := f.wstPlanRun("", run.StateSucceeded, wsNow.Add(-10*time.Hour), "backend/p.go")
+	c1, _ := f.wstPlanRun("", run.StateRunning, wsNow.Add(-9*time.Hour))
+	c1.ParentRunID = &parent.ID
+	c2, _ := f.wstPlanRun("", run.StateRunning, wsNow.Add(-8*time.Hour))
+	c2.ParentRunID = &parent.ID
+	q, qplan := f.wstPlanRun("", run.StateRunning, wsNow.Add(-7*time.Hour), "backend/q.go")
+	_, fplan := f.wstPlanRun("", run.StateSucceeded, wsNow.Add(-6*time.Hour), "backend/z.go")
+	refused, _ := f.wstPlanRun("", run.StateRunning, wsNow.Add(-5*time.Hour), "backend/p.go")
+	missing, _ := f.wstPlanRun("", run.StateRunning, wsNow.Add(-4*time.Hour), "backend/p.go")
+	f.wstS0Approve(q, qplan.ID, "backend/p.go")
+	f.wstS0Approve(refused, fplan.ID, "backend/r.go")
+	f.wstS0Approve(missing, uuid.New(), "backend/m.go")
+	arts := newWstCountingArtifactRepo(f.art)
+	f.cfg.ArtifactRepo = arts
+	wstObserveOverlap(t, nil, arts)
+
+	sec := f.wstS0Overlap()
+	if sec.ScannedRuns != 5 {
+		t.Errorf("scanned_runs = %d, want 5", sec.ScannedRuns)
+	}
+	want := []wstS0Pair{wstS0PairOf(c1, q, watchClearanceStatusClassCode), wstS0PairOf(c2, q, watchClearanceStatusClassCode)}
+	slices.SortFunc(want, func(p, r wstS0Pair) int {
+		if c := strings.Compare(p.a.String(), r.a.String()); c != 0 {
+			return c
+		}
+		return strings.Compare(p.b.String(), r.b.String())
+	})
+	got := make([]wstS0Pair, 0, len(sec.Pairs))
+	for _, p := range sec.Pairs {
+		got = append(got, wstS0Pair{p.RunA, p.RunB, p.Class})
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("pairs = %+v\nwant %+v (children with q through the approval-added path, never with each other)", got, want)
+	}
+	wantUnknown := []watchClearanceStatusUnknown{{RunID: refused.ID, Evidence: watchClearanceEvidenceScopeUnresolved},
+		{RunID: missing.ID, Evidence: watchClearanceEvidenceScopeUnresolved}}
+	if missing.ID.String() < refused.ID.String() {
+		wantUnknown[0], wantUnknown[1] = wantUnknown[1], wantUnknown[0]
+	}
+	if !slices.Equal(sec.Unknown, wantUnknown) {
+		t.Errorf("unknown = %+v, want %+v", sec.Unknown, wantUnknown)
+	}
+	arts.mu.Lock()
+	n := arts.list[pplan.ID]
+	arts.mu.Unlock()
+	if n != 1 {
+		t.Errorf("parent plan artifacts read %d times, want 1 (memoized for the composition)", n)
+	}
+}
+
+// TestWatchStatus_OverlapAncestorsPerScannedRun (C7, D72 item 1): the
+// GetStage admitted-ancestor set is per scanned run. P (visible, terminal) has
+// a plan; a and a2 are its children in one campaign (so their keys come from
+// their own items and only the plan walk reaches P). a2's approval names P's
+// plan stage; its walk reaches P through MEMOIZED reads after a's walk (the
+// ListStagesForRun memo hit still admits P for a2), so a2 widens to
+// backend/a2.go and pairs with x. b is unrelated: its approval
+// also names P's plan stage, so it stays scope_unresolved and in no pair,
+// whether b is scanned after a (P already read) or before every other run.
+func TestWatchStatus_OverlapAncestorsPerScannedRun(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		bAt  time.Duration
+	}{{"b_scanned_after_a", -5 * time.Hour}, {"b_scanned_first", -20 * time.Hour}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWatchStatusFixture(t)
+			p, pplan := f.wstPlanRun("", run.StateSucceeded, wsNow.Add(-30*time.Hour), "backend/p.go")
+			a, _ := f.wstPlanRun("", run.StateRunning, wsNow.Add(-10*time.Hour))
+			a.ParentRunID = &p.ID
+			a2, _ := f.wstPlanRun("", run.StateRunning, wsNow.Add(-9*time.Hour))
+			a2.ParentRunID = &p.ID
+			x, _ := f.wstPlanRun("", run.StateRunning, wsNow.Add(-8*time.Hour), "backend/a2.go")
+			b, _ := f.wstPlanRun("", run.StateRunning, wsNow.Add(tc.bAt), "backend/b.go")
+			c := f.campaign("", campaign.StateRunning)
+			f.wstLinkRun(c, a)
+			f.wstLinkRun(c, a2)
+			f.wstS0Approve(a2, pplan.ID, "backend/a2.go")
+			f.wstS0Approve(b, pplan.ID, "backend/p.go")
+
+			sec := f.wstS0Overlap()
+			got := make([]wstS0Pair, 0, len(sec.Pairs))
+			for _, pr := range sec.Pairs {
+				got = append(got, wstS0Pair{pr.RunA, pr.RunB, pr.Class})
+			}
+			if want := []wstS0Pair{wstS0PairOf(a2, x, watchClearanceStatusClassCode)}; !slices.Equal(got, want) {
+				t.Errorf("pairs = %+v, want only %+v (b never pairs through P's plan stage)", got, want)
+			}
+			want := []watchClearanceStatusUnknown{{RunID: b.ID, Evidence: watchClearanceEvidenceScopeUnresolved}}
+			if !slices.Equal(sec.Unknown, want) {
+				t.Errorf("unknown = %+v, want %+v (an unrelated run's approval naming P's plan stage)", sec.Unknown, want)
+			}
+		})
+	}
+}
+
+// TestWatchStatus_OverlapS0ArtifactBudget pins the byte budget: the read
+// that crosses it is dropped and every later uncached read is refused
+// without reading the store; both runs are scope_read_failed.
+func TestWatchStatus_OverlapS0ArtifactBudget(t *testing.T) {
+	f := newWatchStatusFixture(t)
+	body, err := json.Marshal(overlapPlan("backend/b.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wstSetArtifactBudget(t, len(body))
+	b1, _ := f.wstPlanRun("", run.StateRunning, wsNow.Add(-3*time.Hour), "backend/b.go")
+	b2, _ := f.wstPlanRun("", run.StateRunning, wsNow.Add(-2*time.Hour), "backend/b.go")
+	b3, b3plan := f.wstPlanRun("", run.StateRunning, wsNow.Add(-time.Hour), "backend/b.go")
+	arts := newWstCountingArtifactRepo(f.art)
+	f.cfg.ArtifactRepo = arts
+	wstObserveOverlap(t, nil, arts)
+
+	sec := f.wstS0Overlap()
+	if len(sec.Pairs) != 0 {
+		t.Errorf("pairs = %+v, want none (only %s resolved)", sec.Pairs, b1.ID)
+	}
+	wantUnknown := []watchClearanceStatusUnknown{{RunID: b2.ID, Evidence: watchClearanceEvidenceScopeReadFailed},
+		{RunID: b3.ID, Evidence: watchClearanceEvidenceScopeReadFailed}}
+	if b3.ID.String() < b2.ID.String() {
+		wantUnknown[0], wantUnknown[1] = wantUnknown[1], wantUnknown[0]
+	}
+	if !slices.Equal(sec.Unknown, wantUnknown) {
+		t.Errorf("unknown = %+v, want %+v", sec.Unknown, wantUnknown)
+	}
+	arts.mu.Lock()
+	n := arts.list[b3plan.ID]
+	arts.mu.Unlock()
+	if n != 0 {
+		t.Errorf("a spent budget still read the store %d times", n)
+	}
+}
+
+// TestWatchStatus_OverlapS0ScanCap pins the resolve cap: the oldest
+// watchClearanceStatusResolveCap runs are scanned and every later run is
+// unknown scan_truncated.
+func TestWatchStatus_OverlapS0ScanCap(t *testing.T) {
+	f := newWatchStatusFixture(t)
+	var runs []*run.Run
+	for i := 0; i < watchClearanceStatusResolveCap+2; i++ {
+		r, _ := f.wstPlanRun("", run.StateRunning, wsNow.Add(-100*time.Hour+time.Duration(i)*time.Minute),
+			"docs/cap-"+uuid.NewString()[:8]+".md")
+		runs = append(runs, r)
+	}
+	sec := f.wstS0Overlap()
+	if sec.ScannedRuns != watchClearanceStatusResolveCap || !sec.ScanTruncated {
+		t.Errorf("scanned_runs %d scan_truncated %v, want %d true", sec.ScannedRuns, sec.ScanTruncated, watchClearanceStatusResolveCap)
+	}
+	late := runs[watchClearanceStatusResolveCap:]
+	wantUnknown := []watchClearanceStatusUnknown{{RunID: late[0].ID, Evidence: watchClearanceEvidenceScanTruncated},
+		{RunID: late[1].ID, Evidence: watchClearanceEvidenceScanTruncated}}
+	if late[1].ID.String() < late[0].ID.String() {
+		wantUnknown[0], wantUnknown[1] = wantUnknown[1], wantUnknown[0]
+	}
+	if !slices.Equal(sec.Unknown, wantUnknown) || len(sec.Pairs) != 0 {
+		t.Errorf("unknown = %+v pairs = %+v, want %+v and no pairs", sec.Unknown, sec.Pairs, wantUnknown)
+	}
+}
+
+// TestWatchClearanceStatusReader_S0UnlistedStageRefused: a plan-artifact read
+// for a stage no confined ListStagesForRun listed is refused
+// (scope_unresolved), memoized, and never reaches the store.
+func TestWatchClearanceStatusReader_S0UnlistedStageRefused(t *testing.T) {
+	f := newWatchStatusFixture(t)
+	arts := newWstCountingArtifactRepo(f.wstWithArtifacts())
+	arts.armed = true
+	f.cfg.ArtifactRepo = arts
+	c := &watchComposer{s: &Server{cfg: f.cfg}, ctx: context.Background(), repo: wstRepo,
+		runs: map[uuid.UUID]*run.Run{}, stages: map[uuid.UUID][]*run.Stage{}}
+	srv, _ := c.watchClearanceStatusReader(1 << 20)
+	id := uuid.New()
+	for i := 0; i < 2; i++ {
+		got, err := srv.cfg.ArtifactRepo.ListForStage(context.Background(), id)
+		if got != nil || !errors.Is(err, errClearanceScopeUnresolved) {
+			t.Errorf("read %d = %v, %v; want nil and errClearanceScopeUnresolved", i, got, err)
+		}
+	}
+	if n := arts.list[id]; n != 0 {
+		t.Errorf("the store was read %d times for an unlisted stage", n)
+	}
+}
+
+// TestWatchSnapshotFingerprint_S0OverlapClasses: plan_absent unknown entries
+// leave the fingerprint byte-identical to no section; any other unknown
+// evidence, scan_truncated and a pair each change it.
+func TestWatchSnapshotFingerprint_S0OverlapClasses(t *testing.T) {
+	a, b := uuid.New(), uuid.New()
+	fp := func(ov *watchClearanceStatusSection) string {
+		return watchSnapshotFingerprint(&watchSnapshots{CrossCampaignOverlap: ov}, nil)
+	}
+	empty := watchSnapshotFingerprint(&watchSnapshots{}, nil)
+	if got := fp(&watchClearanceStatusSection{Unknown: []watchClearanceStatusUnknown{{RunID: a, Evidence: watchClearanceEvidencePlanAbsent}}}); got != empty {
+		t.Errorf("plan_absent fingerprint %s, want the empty %s", got, empty)
+	}
+	seen := map[string]string{empty: "empty"}
+	for _, tc := range []struct {
+		name string
+		ov   *watchClearanceStatusSection
+	}{
+		{"scope_read_failed", &watchClearanceStatusSection{Unknown: []watchClearanceStatusUnknown{{RunID: a, Evidence: watchClearanceEvidenceScopeReadFailed}}}},
+		{"scope_unresolved", &watchClearanceStatusSection{Unknown: []watchClearanceStatusUnknown{{RunID: a, Evidence: watchClearanceEvidenceScopeUnresolved}}}},
+		{"scan_truncated", &watchClearanceStatusSection{ScanTruncated: true}},
+		{"pairs_truncated", &watchClearanceStatusSection{PairsTruncated: true}},
+		{"code_pair", &watchClearanceStatusSection{Pairs: []watchClearanceStatusPair{{RunA: a, RunB: b, Class: watchClearanceStatusClassCode}}}},
+		{"docs_pair", &watchClearanceStatusSection{Pairs: []watchClearanceStatusPair{{RunA: a, RunB: b, Class: watchClearanceStatusClassDocsOnly}}}},
+	} {
+		got := fp(tc.ov)
+		if prev, dup := seen[got]; dup {
+			t.Errorf("%s fingerprint %s equals %s's", tc.name, got, prev)
+		}
+		seen[got] = tc.name
+	}
 }

@@ -1000,7 +1000,80 @@ running item with a visible, non-terminal linked run whose awaiting block
 could not be built); `host_dispatchers`, `awaiting_host_dispatcher_counts`
 and `concurrency_host_groups` (`withheld`, on a watch seat's read only, see
 "Watch seat" above). A withheld section reads as unknown, never healthy.
-A section derived from a named source is omitted, never rendered empty.
+A section derived from a named source is omitted, never rendered empty;
+`cross_campaign_overlap` is the one exception (below). A nil campaign or run
+repository answers `503 watch_status_unconfigured` before composition
+(`TestWatchStatus_NilCampaignRepoIs503OverHTTP`).
+
+**Cross-campaign overlap (#6187, `watch_status_overlap.go`).**
+`cross_campaign_overlap` `{pairs[], unknown[], scanned_runs, scan_truncated,
+pairs_truncated}` lists visible live runs in DIFFERENT campaigns or lineages whose effective
+scopes share paths. Runs outside the seat's visibility are not assessed by this section.
+Each scanned run is resolved by the UNCHANGED watch clearance resolver
+(`clearanceResolveScope`, the strict effective scope) and keyed by
+`watchClearanceCampaignKey` (its campaign, else its lineage root); runs with
+one key, and `isOverlapLineage` pairs, are never paired. A pair is `code`, or
+`docs_only` when every shared path is documentation; `run_a` < `run_b`;
+`path_count` is the total and `paths` the first 20 sorted, enveloped
+(`cross_campaign_overlap.pairs[].paths[]`). `campaign_a` / `campaign_b`
+appear only for a campaign listed in this read's `campaigns[]`. A run that
+does not resolve is in `unknown[]` with `plan_absent`, `scope_read_failed`,
+`scope_unresolved` or `lineage_unresolved`, and is never in a pair: an
+unknown run is never clear.
+
+- Bound: listLiveRuns' rows are deduped by run id (a run listed by both the
+  pending and running reads counts once, its running row wins). At most 50
+  runs are resolved per read, the oldest of the LISTED live runs; a listed run
+  past the cap is in `unknown[]` with `scan_truncated` and is never read.
+  When `runs_truncated` is true, `scan_truncated` is true: live runs past the
+  list bound are not listed, so the section is incomplete and must be read as
+  unknown, never as clear. The section is fed `runs_truncated`, never the
+  campaign list's truncation.
+- Rendered bound: pairs grow quadratically with the scan (50 runs sharing a
+  path are 1,225 pairs, each repeating up to 20 paths), so the SORTED pairs
+  are cut at `watchClearanceStatusPairCap` (100) pairs or
+  `watchClearanceStatusPathBytesCap` (256 KiB) of summed listed path bytes
+  (before containment), whichever comes first; code pairs are kept first
+  (`TestWatchStatus_OverlapRenderedPairBound`). When `pairs_truncated` is
+  true, the rendered pair bound (100 pairs or 256 KiB of listed path bytes)
+  cut the pairs: the section is incomplete and must be read as unknown, never
+  as clear.
+- Reader (`watchClearanceStatusReader`): a copy of the server config whose
+  run and artifact repositories are wrapped for this composition. GetRun and
+  ListStagesForRun go through the composer's caches and are confined: a run
+  that is not the caller's (`accountVisible`) or not in this repository is
+  refused with `errClearanceScopeUnresolved`, so a run whose plan or lineage
+  would be read through it is `scope_unresolved` or `lineage_unresolved`.
+  ListForStage reads only a stage a confined ListStagesForRun listed. GetStage
+  (an approval entry's stage) is refused unless the stage is on the scanned
+  run or a confined ancestor that run's own walk reached (`scope_unresolved`;
+  the admitted set is per scanned run, so an ancestor an earlier run's walk
+  read never admits a later, unrelated run's approval stage,
+  `TestWatchStatus_OverlapAncestorsPerScannedRun`). GetRun and
+  ListStagesForRun are memoized per run and ListForStage per stage for the
+  composition, SUCCESS AND FAILURE (refusals, store errors and the budget
+  error), so a failed read is issued at most once per composition.
+- Byte budget: retained plan-artifact bytes are capped at 8 MiB per
+  composition. The read that crosses it is dropped, and it and every later
+  uncached ListForStage return a budget error without reading the store; the
+  run reads `scope_read_failed`. The one crossing read is held only until it
+  is measured, bounded by that stage's stored bytes (the artifact store has no
+  content-size cap; `maxPlanBundleBytes` bounds only a plan upload's body).
+- Degrade: with no artifact, audit or scope amendment repository wired, the
+  store is named in `unavailable` (source `cross_campaign_overlap`,
+  `unconfigured`) and every scanned run is `scope_unresolved`, with no read.
+- Cost, per composition, incremental to the rest of the read: the live
+  loop's ListStagesForRun reads are warm; cold reads are for ancestors
+  outside the live loop (a terminal decomposition parent). Each distinct
+  ancestor is read at most once by GetRun and once by ListStagesForRun (at
+  most 50 x 8 distinct ancestors, `retryPlanChainDepth` =
+  `maxCampaignAncestorDepth` = 8), and ListForStage at most once per distinct
+  plan stage (at most 450). Unmemoized: ListCampaignItemsForRun (at most 9
+  per scanned run), and per resolved run two `approval_submitted`
+  ListForRunByCategory reads, one GetStage per candidate approve entry and one
+  ScopeAmendmentRepo.ListByRun. Nothing is cached across requests;
+  `fishhawk_await_watch_events` polls every 3 s, so the cost repeats about 20
+  times a minute per waiting session.
 
 **Untrusted text (ADR-151 D3 containment, #5716).** Every untrusted text
 field is returned only inside one per-purpose envelope, the ADR-081 rule 5
@@ -1058,6 +1131,7 @@ field (`[]` visits every element):
 - `merge_queue[].entries[].merge_refusal.blocking[].paths[]`
 - `merge_queue[].head_of_line.merge_refusal.blocking[].issue_ref`
 - `merge_queue[].head_of_line.merge_refusal.blocking[].paths[]`
+- `cross_campaign_overlap.pairs[].paths[]`
 
 `campaigns[].campaign.operator_agent` is OMITTED on the watch read
 (`composeCampaign` clears it): it is caller-written delegation JSON whose
@@ -1271,6 +1345,8 @@ contained) supplies it; a failed composition omits the block and names
 - `stranded_stages`, `dispatcher_blocked_stages` and `pending_amendments`
   (with `age_seconds`) as on the watch status read, omitted together with
   their source.
+- `cross_campaign_overlap`, copied from the contained watch status read (see
+  "Cross-campaign overlap" above).
 
 Stranded and dispatcher-blocked stages are SNAPSHOT-ONLY: a strand that
 appears and clears between two polls is never observed. No snapshot is ever
@@ -1279,8 +1355,14 @@ an event, and a snapshot is never replayed from a cursor.
 **Snapshot fingerprint.** The first 16 hex of the sha256 of canonical JSON
 over the coarse classes only, never ages: runner states, dispatcher health,
 admission held, the latest crossing's sequence, the stranded and
-dispatcher-blocked stage ids, the pending amendment ids and the snapshot-side
-unavailable source names. An age-only change does not move it
+dispatcher-blocked stage ids, the pending amendment ids, the
+`cross_campaign_overlap` classes (`pair:<a>|<b>|<class>`,
+`unknown:<id>|<evidence>` for every evidence except `plan_absent`,
+`scan_truncated` and `pairs_truncated`; an `omitempty` key, so an empty section keeps the
+fingerprint byte-identical) and the snapshot-side unavailable source names.
+Transient unknown evidence (for example `scope_read_failed` after a read error
+that heals on the next poll) can flip `snapshot_changed`. An age-only change
+does not move it
 (`TestWatchEvents_SnapshotChangeFlipsFingerprint`).
 
 **`unavailable`.** The watch status sources the snapshot composition names,
