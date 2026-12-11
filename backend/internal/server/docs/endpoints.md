@@ -578,7 +578,7 @@ Stage-type gating in main.go: this whole chain only fires when the prompt respon
 
 The implement-stage commit is bounded to the approved plan's `scope.files` instead of `git add -A`, so stray dirty files (dev `.pid` artifacts, editor scratch, unrelated local edits) can't leak into a Fishhawk-attributed commit.
 
-- **Backend**: `backend/internal/server/prompt.go` echoes the approved plan's `scope.files` into the prompt response's `scope_files` field (array of `{path, operation}`) on implement stages via `scopeFilesFromPlan`; omitted when no approved plan is available (`plan_missing_for_implement`).
+- **Backend**: `backend/internal/server/prompt.go` echoes the approved plan's `scope.files` into the prompt response's `scope_files` field (array of `{path, operation}`) on implement stages via `scopeFilesFromPlan`; omitted when no approved plan is available (`plan_missing_for_implement`). A failed approval read feeding that scope (`add_scope_files`, `remove_scope_files`, `add_scope_files_to_slice`, `move_scope_files_to_slice`, or a candidate row's stage lookup, on the run or its inherited parent) refuses the implement prompt with a retryable 503 `scope_approval_unreadable` and no `scope_files`; `scope_removal_unreadable` is its documented alias (#6192 D92, `dispatch.md` § "Watch clearance effective scope").
 - **Runner**: `FetchedPrompt.ScopeFiles` (`runner/internal/upload/upload.go`) carries it; `runner/cmd/fishhawk-runner/main.go` threads it onto `cfg.scopeFiles`, writes the resolved list to `/tmp/fishhawk-scope.json` (handoff format `{files:[{path,operation}]}`) for the out-of-process CLI auto-PR path, and passes the paths into both `computeAndEmitDiff` (so the policy diff sees the identical scoped index the commit will) and `gitops.CommitAndPushArgs.ScopeFiles`.
 - `gitops.Pusher.StageScoped` (`runner/internal/gitops/commit.go`) reads `git status --porcelain`, stages exactly the declared dirty paths via `git add -A -- <paths>` (per-path `-A` covers create/modify/delete), and returns dirty-but-undeclared paths as `CommitAndPushResult.ScopeDrift` — excluded (never staged) and surfaced as a `scope_drift` log line + `policy_event` rather than blocking the commit (flag-only treatment per ADR-027).
 - Empty scope → fallback to `git add -A`; all-out-of-scope dirt → `NoChanges` short-circuit.
@@ -1035,9 +1035,11 @@ empty, and a parent or child in another account or repository.
   list bound are not listed, so the section is incomplete and must be read as
   unknown, never as clear. The section is fed `runs_truncated`, never the
   campaign list's truncation.
-- Per-run composition: linear in the run's declared scope entries; one path
-  index per fold chain, and no full-plan fold for a slice child (#6192 H2,
-  `dispatch.md` § "Watch clearance effective scope").
+- Per-run composition: the indexed folds are linear in the run's declared
+  scope entries (one path index per fold chain, and no full-plan fold for a
+  slice child, #6192 H2). The slice-grant keys and lost paths are sorted, and
+  a slice child's move filter is slice entries x lost paths comparisons
+  (`dispatch.md` § "Watch clearance effective scope").
 - Rendered bound: pairs grow quadratically with the scan (50 runs sharing a
   path are 1,225 pairs, each repeating up to 20 paths), so the SORTED pairs
   are cut at `watchClearanceStatusPairCap` (100) pairs or

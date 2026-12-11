@@ -459,14 +459,21 @@ func approvedAmendmentPaths(items []*scopeamendment.Amendment) []string {
 // amendment-free guard fires (and a stage's amendments only make implement's
 // guard fire less), and every amendment, allow_create path and child
 // amendment is folded after the subtraction, so each served set is inside
-// the resolved one. The argument needs implement's removal read to succeed:
-// both prompt endpoints refuse an implement stage when it fails (503
-// scope_removal_unreadable, #6192 H1), so no runner holds a removal this
-// resolver subtracts unsubtracted.
+// the resolved one. The argument needs EVERY approval read implement composes
+// its scope from to succeed, not only the removal: a missing removal or move
+// leaves a path this resolver subtracts, a missing add or slice grant can trip
+// implement's would-empty guard on a set this resolver's guard does not judge
+// empty, and a failed stage lookup would count a non-plan row. Both prompt
+// endpoints refuse an implement stage when any of them fails (503
+// scope_approval_unreadable, #6192 H1, D92), so no runner holds a scope
+// composed from a partial approval read.
 //
-// Cost: each fold chain folds into one clearanceScopeIndex, so composition is
-// linear in the declared entries; a slice child never computes the full-plan
-// fold (#6192 H2).
+// Cost: each fold chain folds into one clearanceScopeIndex, so the indexed
+// folds are linear in the declared entries, and a slice child never computes
+// the full-plan fold (#6192 H2). clearanceWorkObserved counts those folds
+// only. Outside them, the slice-grant keys and the lost paths are sorted, and
+// the slice's move filter (pathIsLost in clearanceSliceFiles) compares every
+// slice entry with every lost path: slice entries x lost paths comparisons.
 //
 // evidence is "" on success, else one watchClearanceEvidence* value and a nil
 // set:
@@ -821,7 +828,8 @@ func clearancePlanFiles(p *plan.Plan) []scopeFile {
 // composition step: clearanceWorkIndex with the entries a new path index
 // copied and indexed, clearanceWorkFold with the entries folded into one, and
 // clearanceWorkPlan once per full-plan fold (clearancePlanFiles). It is the
-// bounded-work test seam (#6192 H2); nil in production.
+// bounded-work test seam (#6192 H2); nil in production. It does not count the
+// key and lost-path sorts or the move filter's comparisons.
 var clearanceWorkObserved func(kind string, n int)
 
 const (

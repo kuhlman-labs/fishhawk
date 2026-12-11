@@ -208,27 +208,38 @@ type scopeParityServed struct {
 // dispatch (every capability advertised) and the unsigned render preview.
 func (w *scopeParityWorld) serve(t *testing.T, r *run.Run, st *run.Stage) map[string]scopeParityServed {
 	t.Helper()
-	raw := map[string]*httptest.ResponseRecorder{
-		"dispatch": promptRequestWithCapabilities(t, w.s, st.ID, w.privs[r.ID], capableRunnerCapabilities),
-		"render":   promptRenderRequest(t, w.s, st.ID),
+	return map[string]scopeParityServed{
+		"dispatch": w.serveOne(t, r, st, "dispatch"),
+		"render":   w.serveOne(t, r, st, "render"),
 	}
-	out := map[string]scopeParityServed{}
-	for surface, rec := range raw {
-		sv := scopeParityServed{code: rec.Code, body: rec.Body.String()}
-		if rec.Code == http.StatusOK {
-			var resp promptResponse
-			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-				t.Fatalf("%s decode: %v", surface, err)
-			}
-			sv.fixup = resp.Fixup
-			for _, f := range resp.ScopeFiles {
-				sv.paths = append(sv.paths, f.Path)
-			}
-			sort.Strings(sv.paths)
+}
+
+// serveOne fetches stage st's prompt through one surface ("dispatch" or
+// "render").
+func (w *scopeParityWorld) serveOne(t *testing.T, r *run.Run, st *run.Stage, surface string) scopeParityServed {
+	t.Helper()
+	var rec *httptest.ResponseRecorder
+	switch surface {
+	case "dispatch":
+		rec = promptRequestWithCapabilities(t, w.s, st.ID, w.privs[r.ID], capableRunnerCapabilities)
+	case "render":
+		rec = promptRenderRequest(t, w.s, st.ID)
+	default:
+		t.Fatalf("unknown surface %q", surface)
+	}
+	sv := scopeParityServed{code: rec.Code, body: rec.Body.String()}
+	if rec.Code == http.StatusOK {
+		var resp promptResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("%s decode: %v", surface, err)
 		}
-		out[surface] = sv
+		sv.fixup = resp.Fixup
+		for _, f := range resp.ScopeFiles {
+			sv.paths = append(sv.paths, f.Path)
+		}
+		sort.Strings(sv.paths)
 	}
-	return out
+	return sv
 }
 
 func scopeParitySet(paths ...string) map[string]struct{} {
@@ -661,22 +672,69 @@ func TestWatchStatus_OverlapInheritedScope(t *testing.T) {
 	}
 }
 
-// scopeParityFlakyAudit fails every approval_submitted read of run failRun
-// while armed, so a test can fail the removal read at dispatch time only.
+// scopeParityFlakyAudit fails approval_submitted reads two ways. Armed, it
+// fails every read of run failRun. With the per-call selector (failCall > 0)
+// it fails exactly ONE read: the failCall-th approval_submitted read of any
+// run since the last reset, so an arm can fail one channel's read (or one
+// parent fallback) and leave every other read healthy.
 type scopeParityFlakyAudit struct {
 	*feedbackAuditRepo
-	failRun uuid.UUID
-	armed   bool
+	failRun  uuid.UUID
+	armed    bool
+	failCall int // 1-based; 0 disables the selector
+	calls    int
 }
 
 func (f *scopeParityFlakyAudit) ListForRunByCategory(ctx context.Context, runID uuid.UUID, category string) ([]*audit.Entry, error) {
-	if f.armed && runID == f.failRun && category == "approval_submitted" {
-		return nil, errScopeParityAuditDown
+	if category == "approval_submitted" {
+		f.calls++
+		if f.armed && runID == f.failRun {
+			return nil, errScopeParityAuditDown
+		}
+		if f.failCall > 0 && f.calls == f.failCall {
+			return nil, errScopeParityAuditDown
+		}
 	}
 	return f.feedbackAuditRepo.ListForRunByCategory(ctx, runID, category)
 }
 
-var errScopeParityAuditDown = errors.New("audit store unavailable")
+func (f *scopeParityFlakyAudit) reset(failCall int) { f.calls, f.failCall = 0, failCall }
+func (f *scopeParityFlakyAudit) count() int         { return f.calls }
+
+// scopeParityFlakyStages fails exactly ONE GetStage lookup of a stage in ids:
+// the failCall-th such lookup since the last reset. Lookups of any other
+// stage (the served stage among them) pass through.
+type scopeParityFlakyStages struct {
+	*promptRunRepo
+	ids      map[uuid.UUID]bool
+	failCall int // 1-based; 0 disables the selector
+	calls    int
+}
+
+func (f *scopeParityFlakyStages) GetStage(ctx context.Context, id uuid.UUID) (*run.Stage, error) {
+	if f.ids[id] {
+		f.calls++
+		if f.failCall > 0 && f.calls == f.failCall {
+			return nil, errScopeParityStageDown
+		}
+	}
+	return f.promptRunRepo.GetStage(ctx, id)
+}
+
+func (f *scopeParityFlakyStages) reset(failCall int) { f.calls, f.failCall = 0, failCall }
+func (f *scopeParityFlakyStages) count() int         { return f.calls }
+
+// scopeParitySelector is a per-call read selector: reset(k) clears the count
+// and arms the k-th read to fail (0 disarms); count reports the reads since.
+type scopeParitySelector interface {
+	reset(failCall int)
+	count() int
+}
+
+var (
+	errScopeParityAuditDown = errors.New("audit store unavailable")
+	errScopeParityStageDown = errors.New("run store unavailable")
+)
 
 // TestClearanceResolveScope_DispatchRemovalReadFailsClosed is #6192 H1
 // (concern 1bf00fd3, D75): the remove_scope_files read failing ONLY at
@@ -686,8 +744,11 @@ var errScopeParityAuditDown = errors.New("audit store unavailable")
 // (recovery child R).
 //
 //	(a) While the read fails, both prompt surfaces answer 503
-//	    scope_removal_unreadable (retryable) and serve no scope set, so the
-//	    runner never holds shared.yaml unsubtracted.
+//	    scope_approval_unreadable (retryable; scope_removal_unreadable is its
+//	    documented alias) and serve no scope set, so the runner never holds
+//	    shared.yaml unsubtracted. Every approval read of the failing run fails
+//	    here, so the add read refuses first; the removal read alone is the
+//	    "remove read" arm of TestClearanceResolveScope_DispatchApprovalReadsFailClosed.
 //	(b) Once the transient error clears, the retry serves the subtracted scope
 //	    (shared.yaml absent), and that serve is inside the set the clearance
 //	    resolves on the same state, which also drops shared.yaml.
@@ -751,8 +812,8 @@ func TestClearanceResolveScope_DispatchRemovalReadFailsClosed(t *testing.T) {
 				if err := json.Unmarshal([]byte(sv.body), &env); err != nil {
 					t.Fatalf("(a) %s: decode: %v: %s", surface, err, sv.body)
 				}
-				if env.Error.Code != "scope_removal_unreadable" {
-					t.Errorf("(a) %s: code %q, want scope_removal_unreadable: %s", surface, env.Error.Code, sv.body)
+				if env.Error.Code != "scope_approval_unreadable" {
+					t.Errorf("(a) %s: code %q, want scope_approval_unreadable: %s", surface, env.Error.Code, sv.body)
 				}
 				if env.Error.Details["retryable"] != true {
 					t.Errorf("(a) %s: details.retryable = %v, want true: %s", surface, env.Error.Details["retryable"], sv.body)
@@ -790,6 +851,280 @@ func TestClearanceResolveScope_DispatchRemovalReadFailsClosed(t *testing.T) {
 			}
 		})
 	}
+}
+
+// sweepSingleReadFailures serves stage st on each surface once per read the
+// selector counts on a healthy serve, failing that ONE read alone. Each such
+// serve must either refuse with the typed 503 scope_approval_unreadable
+// (retryable, no scope_files, no leaked cause) or answer 200 with every served
+// path inside resolved (the healthy clearance set). It returns the refusal
+// messages, which name the failed read.
+func (w *scopeParityWorld) sweepSingleReadFailures(t *testing.T, r *run.Run, st *run.Stage, sel scopeParitySelector, resolved map[string]struct{}) []string {
+	t.Helper()
+	var refusals []string
+	for _, surface := range []string{"dispatch", "render"} {
+		sel.reset(0)
+		if sv := w.serveOne(t, r, st, surface); sv.code != http.StatusOK {
+			t.Fatalf("%s: healthy serve status %d, want 200: %s", surface, sv.code, sv.body)
+		}
+		n := sel.count()
+		if n == 0 {
+			t.Fatalf("%s: the healthy serve issued no selectable read", surface)
+		}
+		for k := 1; k <= n; k++ {
+			sel.reset(k)
+			sv := w.serveOne(t, r, st, surface)
+			switch sv.code {
+			case http.StatusServiceUnavailable:
+				var env struct {
+					Error struct {
+						Code    string         `json:"code"`
+						Message string         `json:"message"`
+						Details map[string]any `json:"details"`
+					} `json:"error"`
+					ScopeFiles json.RawMessage `json:"scope_files"`
+				}
+				if err := json.Unmarshal([]byte(sv.body), &env); err != nil {
+					t.Fatalf("%s read %d/%d: decode: %v: %s", surface, k, n, err, sv.body)
+				}
+				if env.Error.Code != "scope_approval_unreadable" || env.Error.Details["retryable"] != true {
+					t.Errorf("%s read %d/%d: refusal %q retryable=%v, want scope_approval_unreadable retryable: %s",
+						surface, k, n, env.Error.Code, env.Error.Details["retryable"], sv.body)
+				}
+				if env.ScopeFiles != nil {
+					t.Errorf("%s read %d/%d: refusal carries scope_files %s, want none", surface, k, n, env.ScopeFiles)
+				}
+				if strings.Contains(sv.body, errScopeParityAuditDown.Error()) || strings.Contains(sv.body, errScopeParityStageDown.Error()) {
+					t.Errorf("%s read %d/%d: refusal leaks the read cause: %s", surface, k, n, sv.body)
+				}
+				refusals = append(refusals, env.Error.Message)
+			case http.StatusOK:
+				for _, path := range sv.paths {
+					if _, ok := resolved[path]; !ok {
+						t.Errorf("%s read %d/%d failed alone: the serve answered 200 with %s, MISSING from the resolved set %v (served %v)",
+							surface, k, n, path, scopeParitySorted(resolved), sv.paths)
+					}
+				}
+			default:
+				t.Errorf("%s read %d/%d failed alone: status %d, want 503 or 200: %s", surface, k, n, sv.code, sv.body)
+			}
+		}
+		sel.reset(0)
+	}
+	return refusals
+}
+
+// TestClearanceResolveScope_DispatchApprovalReadsFailClosed is #6192 D92
+// (concerns 34c102f5, ace84273, 0743e510, 4f9b5a78): every approval read
+// feeding the implement prompt's scope fails CLOSED. Each arm builds a shape
+// where that one read, failed alone at dispatch time and degraded fail-open,
+// serves a path the healthy clearance does not resolve:
+//
+//   - move read: fan-out parent {top pkg/top/top.go; sub0 pkg/a/a.go,
+//     pkg/m/m.go; sub1 pkg/b/b.go}, move {1: [pkg/m/m.go]}; source child C0.
+//     Fail-open, C0 keeps pkg/m/m.go and derives pkg/m/m_test.go.
+//   - add read: flat {pkg/fb/shared.yaml}, approval add [pkg/fb/keep.yaml],
+//     remove [pkg/fb/shared.yaml]. Fail-open, the add-less removal would empty
+//     the scope, so subtractScopePaths keeps pkg/fb/shared.yaml.
+//   - slice grant read: fan-out parent {top pkg/sg/top.yaml; sub0
+//     pkg/sg/shared.yaml}, grant {0: [pkg/sg/grant.yaml]}, remove
+//     [pkg/sg/shared.yaml]; slice child C0. Fail-open, the grant-less removal
+//     would empty the slice, so it keeps pkg/sg/shared.yaml.
+//   - stage lookup: the #2598 two-row shape (prompt_test.go
+//     TestLoadApprovalRemoveScopeFiles_NonPlanStageEntry_NotFolded): an older
+//     plan-stage row removes pkg/d/planned.yaml, a newer row recorded on an
+//     IMPLEMENT stage removes pkg/d/everything.yaml. Fail-open, a failed lookup
+//     folds the implement row, so pkg/d/planned.yaml is served.
+//   - remove read: flat {pkg/fr/keep.yaml, pkg/fr/shared.yaml}, remove
+//     [pkg/fr/shared.yaml]. Fail-open, pkg/fr/shared.yaml is served.
+//
+// The per-call selector fails exactly ONE approval_submitted read (or one
+// GetStage lookup of an approval row's stage) per serve, swept over every such
+// read on both surfaces: each refuses with the typed 503 and no scope set, or
+// serves inside the resolved set, and at least one refusal names the arm's
+// read. After the retry (no failure) both surfaces serve inside the resolved
+// set, with the arm's path absent. Counterfactual per arm: restore that read's
+// fail-open and the sweep goes RED naming the served path.
+func TestClearanceResolveScope_DispatchApprovalReadsFailClosed(t *testing.T) {
+	type arm struct {
+		name string
+		// read is the phrase the refusal message must carry.
+		read string
+		// build returns the served run and stage and installs the selector.
+		build func(t *testing.T, w *scopeParityWorld) (*run.Run, *run.Stage, scopeParitySelector)
+		// served must be served on the retry; absent never.
+		served, absent []string
+	}
+	flakyAudit := func(w *scopeParityWorld) *scopeParityFlakyAudit {
+		f := &scopeParityFlakyAudit{feedbackAuditRepo: w.audit}
+		w.s.cfg.AuditRepo = f
+		return f
+	}
+	arms := []arm{
+		{name: "move read, C0 source child", read: "the approval_submitted move_scope_files_to_slice read failed",
+			served: []string{"pkg/a/a.go", "pkg/a/a_test.go"}, absent: []string{"pkg/m/m.go", "pkg/m/m_test.go"},
+			build: func(t *testing.T, w *scopeParityWorld) (*run.Run, *run.Stage, scopeParitySelector) {
+				p := w.planRun(t, &run.Run{}, clearanceScopePlan([]string{"pkg/top/top.go"},
+					[]string{"pkg/a/a.go", "pkg/m/m.go"}, []string{"pkg/b/b.go"}),
+					map[string]any{"move_scope_files_to_slice": map[string][]string{"1": {"pkg/m/m.go"}}})
+				c0 := w.child(t, p, scopeParityIdx(0), nil)
+				return c0, w.addStage(c0, run.StageTypeImplement), flakyAudit(w)
+			}},
+		{name: "add read, flat add-plus-remove", read: "the approval_submitted add_scope_files read failed",
+			served: []string{"pkg/fb/keep.yaml"}, absent: []string{"pkg/fb/shared.yaml"},
+			build: func(t *testing.T, w *scopeParityWorld) (*run.Run, *run.Stage, scopeParitySelector) {
+				r := w.planRun(t, &run.Run{}, clearanceScopePlan([]string{"pkg/fb/shared.yaml"}),
+					map[string]any{"add_scope_files": []string{"pkg/fb/keep.yaml"}, "remove_scope_files": []string{"pkg/fb/shared.yaml"}})
+				return r, w.addStage(r, run.StageTypeImplement), flakyAudit(w)
+			}},
+		{name: "slice grant read, slice child", read: "the approval_submitted add_scope_files_to_slice read failed",
+			served: []string{"pkg/sg/grant.yaml"}, absent: []string{"pkg/sg/shared.yaml"},
+			build: func(t *testing.T, w *scopeParityWorld) (*run.Run, *run.Stage, scopeParitySelector) {
+				p := w.planRun(t, &run.Run{}, clearanceScopePlan([]string{"pkg/sg/top.yaml"}, []string{"pkg/sg/shared.yaml"}),
+					map[string]any{
+						"add_scope_files_to_slice": map[string][]string{"0": {"pkg/sg/grant.yaml"}},
+						"remove_scope_files":       []string{"pkg/sg/shared.yaml"},
+					})
+				c0 := w.child(t, p, scopeParityIdx(0), nil)
+				return c0, w.addStage(c0, run.StageTypeImplement), flakyAudit(w)
+			}},
+		{name: "stage lookup, two-row fixture", read: "approval_submitted row's stage lookup failed",
+			served: []string{"pkg/d/everything.yaml", "pkg/d/keep.yaml"}, absent: []string{"pkg/d/planned.yaml"},
+			build: func(t *testing.T, w *scopeParityWorld) (*run.Run, *run.Stage, scopeParitySelector) {
+				r := w.planRun(t, &run.Run{}, clearanceScopePlan([]string{"pkg/d/keep.yaml", "pkg/d/planned.yaml", "pkg/d/everything.yaml"}),
+					map[string]any{"remove_scope_files": []string{"pkg/d/planned.yaml"}})
+				impl := w.addStage(r, run.StageTypeImplement)
+				payload, _ := json.Marshal(map[string]any{"decision": "approve", "stage_id": impl.ID.String(),
+					"remove_scope_files": []string{"pkg/d/everything.yaml"}})
+				rid := r.ID
+				w.audit.byRunID[r.ID] = append(w.audit.byRunID[r.ID], &audit.Entry{ID: uuid.New(),
+					Category: "approval_submitted", RunID: &rid, Payload: payload, Sequence: 2})
+				ids := map[uuid.UUID]bool{impl.ID: true}
+				for _, st := range w.rr.stagesByRunID[r.ID] {
+					if st.Type == run.StageTypePlan {
+						ids[st.ID] = true
+					}
+				}
+				f := &scopeParityFlakyStages{promptRunRepo: w.rr, ids: ids}
+				w.s.cfg.RunRepo = f
+				return r, w.addStage(r, run.StageTypeImplement), f
+			}},
+		{name: "remove read, flat", read: "the approval_submitted remove_scope_files read failed",
+			served: []string{"pkg/fr/keep.yaml"}, absent: []string{"pkg/fr/shared.yaml"},
+			build: func(t *testing.T, w *scopeParityWorld) (*run.Run, *run.Stage, scopeParitySelector) {
+				r := w.planRun(t, &run.Run{}, clearanceScopePlan([]string{"pkg/fr/keep.yaml", "pkg/fr/shared.yaml"}),
+					map[string]any{"remove_scope_files": []string{"pkg/fr/shared.yaml"}})
+				return r, w.addStage(r, run.StageTypeImplement), flakyAudit(w)
+			}},
+	}
+	for _, a := range arms {
+		t.Run(a.name, func(t *testing.T) {
+			w := newScopeParityWorld(t)
+			r, st, sel := a.build(t, w)
+			resolved, ev := w.s.clearanceResolveScope(context.Background(), r)
+			if ev != "" {
+				t.Fatalf("resolver evidence %q, want a resolved set", ev)
+			}
+			for _, path := range a.absent {
+				if _, ok := resolved[path]; ok {
+					t.Fatalf("fixture: the healthy resolved set %v holds %s; the arm needs it absent", scopeParitySorted(resolved), path)
+				}
+			}
+
+			refusals := w.sweepSingleReadFailures(t, r, st, sel, resolved)
+			if !slices.ContainsFunc(refusals, func(m string) bool { return strings.Contains(m, a.read) }) {
+				t.Errorf("no single-read failure refused naming %q; refusals: %q", a.read, refusals)
+			}
+
+			// The retry after the transient error clears serves inside the
+			// resolved set.
+			sel.reset(0)
+			for surface, sv := range w.serve(t, r, st) {
+				if sv.code != http.StatusOK {
+					t.Fatalf("retry %s: status %d, want 200: %s", surface, sv.code, sv.body)
+				}
+				for _, path := range a.served {
+					if !slices.Contains(sv.paths, path) {
+						t.Errorf("retry %s: served %v, want %s", surface, sv.paths, path)
+					}
+				}
+				for _, path := range a.absent {
+					if slices.Contains(sv.paths, path) {
+						t.Errorf("retry %s: served %v, want %s absent", surface, sv.paths, path)
+					}
+				}
+				for _, path := range sv.paths {
+					if _, ok := resolved[path]; !ok {
+						t.Errorf("retry %s: served %s is MISSING from the resolved set %v", surface, path, scopeParitySorted(resolved))
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestApprovalRemoveReadFailOpenConsumers is #6192 D92 item 2 (concern
+// a28298a3): the approval-read consumers that are not served implement scope
+// keep the fail-open form. Each arm fails every approval_submitted read of
+// the run and asserts a served result with NO removal applied:
+//
+//   - overlay: the advisory overlayOverlapScope (resolveOverlapScope) still
+//     answers ok with the removed pkg/o/gone.go in its set;
+//   - review baseline: a decomposed parent's parentFanOutScopeForReview still
+//     answers, with the removed sub_plan path pkg/rb/gone.yaml in it.
+//
+// The acceptance prompt's dropped paths are the third consumer
+// (prompt_test.go TestAcceptancePrompt_ApprovalReadFailsOpen). Counterfactual
+// per arm: route the consumer through the strict read, refusing on its
+// error, and the arm goes RED.
+func TestApprovalRemoveReadFailOpenConsumers(t *testing.T) {
+	t.Run("overlay", func(t *testing.T) {
+		w := newScopeParityWorld(t)
+		o := w.planRun(t, &run.Run{}, clearanceScopePlan([]string{"pkg/o/keep.go", "pkg/o/gone.go"}),
+			map[string]any{"remove_scope_files": []string{"pkg/o/gone.go"}})
+		flaky := &scopeParityFlakyAudit{feedbackAuditRepo: w.audit, failRun: o.ID}
+		w.s.cfg.AuditRepo = flaky
+
+		set, ok := w.s.resolveOverlapScope(context.Background(), o)
+		if !ok {
+			t.Fatal("healthy overlay: ok false")
+		}
+		if _, held := set["pkg/o/gone.go"]; held {
+			t.Fatalf("fixture: the healthy overlay %v holds the removed pkg/o/gone.go", scopeParitySorted(set))
+		}
+		flaky.armed = true
+		set, ok = w.s.resolveOverlapScope(context.Background(), o)
+		if !ok {
+			t.Fatal("overlay on a failed approval read: ok false, want the fail-open set")
+		}
+		if _, held := set["pkg/o/gone.go"]; !held {
+			t.Errorf("overlay on a failed approval read = %v, want pkg/o/gone.go with no removal applied", scopeParitySorted(set))
+		}
+	})
+
+	t.Run("review baseline", func(t *testing.T) {
+		w := newScopeParityWorld(t)
+		pl := clearanceScopePlan([]string{"pkg/rb/top.yaml"}, []string{"pkg/rb/sub.yaml", "pkg/rb/gone.yaml"})
+		rb := w.planRun(t, &run.Run{}, pl, map[string]any{"remove_scope_files": []string{"pkg/rb/gone.yaml"}})
+		w.child(t, rb, scopeParityIdx(0), nil)
+		flaky := &scopeParityFlakyAudit{feedbackAuditRepo: w.audit, failRun: rb.ID}
+		w.s.cfg.AuditRepo = flaky
+		paths := func() []string {
+			var out []string
+			for _, e := range w.s.parentFanOutScopeForReview(context.Background(), rb, pl) {
+				out = append(out, e.Path)
+			}
+			return out
+		}
+
+		if got := paths(); !slices.Contains(got, "pkg/rb/sub.yaml") || slices.Contains(got, "pkg/rb/gone.yaml") {
+			t.Fatalf("fixture: healthy review baseline %v, want pkg/rb/sub.yaml without the removed pkg/rb/gone.yaml", got)
+		}
+		flaky.armed = true
+		if got := paths(); !slices.Contains(got, "pkg/rb/gone.yaml") || !slices.Contains(got, "pkg/rb/sub.yaml") {
+			t.Errorf("review baseline on a failed approval read = %v, want pkg/rb/sub.yaml and pkg/rb/gone.yaml with no removal applied", got)
+		}
+	})
 }
 
 // scopeParityWork installs the clearanceWorkObserved seam for the test and
