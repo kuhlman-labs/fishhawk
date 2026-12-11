@@ -5748,8 +5748,11 @@ type AllStopStop struct {
 // AllStopReleaseBy mirrors the backend's allStopReleaseBy: who can release.
 // OwnerSubjects lists only the owners the same render shows as a stop's
 // owner_subject, so a render that withholds the owner names no subject here.
+// Rule is one of three server-authored texts naming no subject (#6185): the
+// human rule, the watch rule (a prose-visible watch-engaged stop) and the
+// owner-withheld rule (any stop's owner withheld, whatever its kind).
 type AllStopReleaseBy struct {
-	Rule          string   `json:"rule" jsonschema:"who may release: the human who engaged the stop, from its own partition, or a captain-tier human in a partition the stop binds"`
+	Rule          string   `json:"rule" jsonschema:"who may release: the owner who engaged the stop (the human, or for a stop the officer of the watch engaged, the watch seat whose current grant generation engaged it), from its own partition, or a captain-tier human in a partition the stop binds"`
 	Verb          string   `json:"verb" jsonschema:"how a release is asked for"`
 	OwnerSubjects []string `json:"owner_subjects,omitempty" jsonschema:"the engagers this caller may see; absent when the render withholds every owner"`
 }
@@ -5776,12 +5779,15 @@ type allStopNotice struct {
 }
 
 // allStopStatusResult mirrors the 200 body of GET /v0/all-stop (the
-// backend's allStopStatusResponse).
+// backend's allStopStatusResponse). ReleaseBy (#6185) is present when frozen:
+// the backend's caller-aware release_by over every listed stop, decoded
+// as sent (rule, verb, owner_subjects in stop order) and absent otherwise.
 type allStopStatusResult struct {
-	Repo    string               `json:"repo"`
-	Frozen  bool                 `json:"frozen"`
-	Stops   []allStopVisibleStop `json:"stops"`
-	Notices []allStopNotice      `json:"notices"`
+	Repo      string               `json:"repo"`
+	Frozen    bool                 `json:"frozen"`
+	Stops     []allStopVisibleStop `json:"stops"`
+	ReleaseBy *AllStopReleaseBy    `json:"release_by,omitempty"`
+	Notices   []allStopNotice      `json:"notices"`
 }
 
 // allStopVerbResult mirrors the 200 body of POST /v0/all-stop/engage and
@@ -5802,12 +5808,14 @@ type allStopVerbResult struct {
 	QueueResumeStarted *bool         `json:"queue_resume_started,omitempty"`
 }
 
-// GetAllStop calls GET /v0/all-stop?repo=owner/name (ADR-151 D5, #5710).
-// 4xx/5xx surface as *apiError:
-//   - 400 validation_failed (repo is not owner/name)
-//   - 401 authentication_required
+// GetAllStop calls GET /v0/all-stop?repo=owner/name (ADR-151 D5, #5710; a
+// group/sub/project coordinate since #6185). 4xx/5xx surface as *apiError:
+//   - 400 validation_failed (repo is not owner/name or group/sub/project)
+//   - 401 authentication_required, watch_seat_invalid, watch_seat_retired
 //   - 403 run_token_forbidden, insufficient_scope or the repository
-//     visibility refusal
+//     visibility refusal; for a watch token watch_verb_unavailable (pending),
+//     watch_grant_not_held, all_stop_agent_forbidden or
+//     watch_repository_mismatch
 //   - 503 repository_all_stop_unavailable
 func (c *apiClient) GetAllStop(ctx context.Context, repo string) (*allStopStatusResult, error) {
 	var res allStopStatusResult
@@ -5819,11 +5827,16 @@ func (c *apiClient) GetAllStop(ctx context.Context, repo string) (*allStopStatus
 
 // EngageAllStop calls POST /v0/all-stop/engage with body exactly {repo,
 // reason, expires_at?} (ADR-151 D5, #5710). 4xx/5xx surface as *apiError:
-//   - 400 validation_failed (repo, reason or expires_at)
-//   - 401 authentication_required
+//   - 400 validation_failed (repo, reason or expires_at); for the officer of
+//     the watch (#6185) watch_all_stop_expiry_required or
+//     watch_all_stop_expiry_too_far
+//   - 401 authentication_required, watch_seat_invalid, watch_seat_retired
 //   - 403 run_token_forbidden, insufficient_scope, all_stop_agent_forbidden
-//     or account_unresolved
-//   - 503 repository_all_stop_unavailable (nothing recorded)
+//     or account_unresolved; for a watch token watch_verb_unavailable,
+//     watch_grant_not_held or watch_repository_mismatch
+//   - 500 watch_all_stop_bound_invalid (the server's bound is misconfigured)
+//   - 503 repository_all_stop_unavailable, watch_seat_unverifiable or
+//     watch_notice_audience_unverifiable (nothing recorded)
 func (c *apiClient) EngageAllStop(ctx context.Context, repo, reason string, expiresAt *time.Time) (*allStopVerbResult, error) {
 	body, err := json.Marshal(struct {
 		Repo      string     `json:"repo"`
@@ -5844,13 +5857,16 @@ func (c *apiClient) EngageAllStop(ctx context.Context, repo, reason string, expi
 // stop_id, acknowledgment} (ADR-151 D5, #5710). 4xx/5xx surface as
 // *apiError:
 //   - 400 validation_failed (repo, stop_id or acknowledgment)
-//   - 401 authentication_required
+//   - 401 authentication_required, watch_seat_invalid, watch_seat_retired
 //   - 403 run_token_forbidden, insufficient_scope, all_stop_agent_forbidden,
-//     account_unresolved or all_stop_release_forbidden
+//     account_unresolved or all_stop_release_forbidden; for a watch token
+//     (#6185) watch_verb_unavailable, watch_grant_not_held,
+//     watch_repository_mismatch or watch_all_stop_not_owned
 //   - 404 all_stop_not_found (no engaged stop with that id binds the
 //     caller's partition)
 //   - 409 all_stop_already_released
-//   - 503 repository_all_stop_unavailable (nothing recorded)
+//   - 503 repository_all_stop_unavailable, watch_seat_unverifiable or
+//     watch_notice_audience_unverifiable (nothing recorded)
 func (c *apiClient) ReleaseAllStop(ctx context.Context, repo, stopID, acknowledgment string) (*allStopVerbResult, error) {
 	body, err := json.Marshal(struct {
 		Repo           string `json:"repo"`

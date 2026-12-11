@@ -381,7 +381,10 @@ const (
 	// server/crewmessage.go), and POST /v0/stages/{stage_id}/concurrency/promote
 	// by the promotion arm's stage precheck, which resolves the stage's run
 	// and refuses another repository 403 watch_repository_mismatch
-	// (server/watch_promotion.go watchStagePrecheck, #6019).
+	// (server/watch_promotion.go watchStagePrecheck, #6019). The three
+	// all-stop routes (pending, #6185) are bound by watchAllStopRepoBound,
+	// which refuses a repo (query or body) other than the seat's own 403
+	// watch_repository_mismatch (server/repository_all_stop_watch.go).
 	BindingPayload Binding = "payload"
 )
 
@@ -433,6 +436,14 @@ var routes = []Route{
 	// binds the stage's run to the seat's repository.
 	{Method: "POST", Pattern: "/v0/stages/{stage_id}/concurrency/promote", Grant: GrantPromotion, Status: StatusLive, Binding: BindingPayload},
 	{Method: "POST", Pattern: "/v0/runs/{run_id}/merge-queue/promote", Grant: GrantPromotion, Status: StatusLive, Binding: BindingRunPath},
+	// The watch repository all stop (#6185, ADR-151 D2(b)/D5): PENDING until
+	// #6186 flips them live with the charter-lease ordering and the captain
+	// page. The handlers' watch arm (server/repository_all_stop_watch.go)
+	// binds the request's repo (query or body) to the seat's repository
+	// (403 watch_repository_mismatch), so the binding is payload.
+	{Method: "GET", Pattern: "/v0/all-stop", Grant: GrantAllStop, Status: StatusPending, Binding: BindingPayload},
+	{Method: "POST", Pattern: "/v0/all-stop/engage", Grant: GrantAllStop, Status: StatusPending, Binding: BindingPayload},
+	{Method: "POST", Pattern: "/v0/all-stop/release", Grant: GrantAllStop, Status: StatusPending, Binding: BindingPayload},
 	{Method: "POST", Pattern: "/v0/specialist-jobs", Grant: GrantVerificationJobs, Status: StatusPending, Binding: BindingPayload},
 }
 
@@ -525,7 +536,10 @@ type Tool struct {
 // nothing else (#5714); fishhawk_promote_queued_stage dials POST
 // /v0/stages/{stage_id}/concurrency/promote and, for its next_action only,
 // GET /v0/runs/{run_id}/stages; fishhawk_promote_merge_queue_entry dials POST
-// /v0/runs/{run_id}/merge-queue/promote and nothing else (#6019).
+// /v0/runs/{run_id}/merge-queue/promote and nothing else (#6019);
+// fishhawk_all_stop dials GET /v0/all-stop, POST /v0/all-stop/engage and POST
+// /v0/all-stop/release and nothing else, and is PENDING with those routes
+// (#6185) until #6186 flips them live together.
 // A read_crew_messages listing by run_id, issue_ref or decision_record_id
 // dials GET /v0/crew-messages without the seat's ?repository=, so the fence
 // refuses it watch_repository_mismatch. fishhawk_get_run_status is NOT listed: it
@@ -542,6 +556,7 @@ var tools = []Tool{
 	{Name: "fishhawk_hold_dispatch", Grant: GrantHoldDispatch, Status: StatusLive},
 	{Name: "fishhawk_promote_queued_stage", Grant: GrantPromotion, Status: StatusLive},
 	{Name: "fishhawk_promote_merge_queue_entry", Grant: GrantPromotion, Status: StatusLive},
+	{Name: "fishhawk_all_stop", Grant: GrantAllStop, Status: StatusPending},
 }
 
 // pendingTestTools holds the entries PresentPendingToolForTest presented.
@@ -573,9 +588,13 @@ func MatchTool(name string) (Tool, bool) {
 var ErrPendingToolSeam = errors.New("watchseat: the pending-tool seam presents only a new grant-tagged tool")
 
 // PresentPendingToolForTest is a TEST-ONLY seam (approval condition L1 of
-// #6019): no watch tool is pending today, so the /mcp gate's pending branch
+// #6019): it keeps the /mcp gate's pending branch
 // (server/watch_seat_identity.go authorizeWatchMCPTool, Status != StatusLive
-// answers watch_verb_unavailable) has no vehicle. It appends a PENDING entry
+// answers watch_verb_unavailable) a behavioural vehicle whatever the real
+// table holds. fishhawk_all_stop is the one real pending tool since #6185;
+// once #6186 flips it live none may be pending, and the probe still covers
+// the branch. server's TestWatchSeat_MCPPendingToolGate drives every real
+// pending tool and the probe through the gate. It appends a PENDING entry
 // for name under grant until the returned restore runs. It can never make a
 // tool live or shadow a listed one: the entry is always StatusPending, the
 // grant must be a known grant (a pending entry always names one), and a name
