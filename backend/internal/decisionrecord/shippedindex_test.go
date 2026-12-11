@@ -560,8 +560,8 @@ func TestShippedIndex_AssembleKeepsAmendedBodyAndFramesAmendments(t *testing.T) 
 	if sel.Index.Truncated {
 		t.Errorf("the shipped index was injected truncated at the production cap (%d bytes cut)", sel.Index.DroppedBytes)
 	}
-	if sel.Amendments != 11 {
-		t.Fatalf("Amendments = %d, want 11 (ADR-066, ADR-097, ADR-101, ADR-132, ADR-097's amendment ADR-155, ADR-101's amendments ADR-121, ADR-122, ADR-148, ADR-149, ADR-097's and ADR-148's amendment ADR-151, and ADR-066's amendment ADR-147)", sel.Amendments)
+	if sel.Amendments != 12 {
+		t.Fatalf("Amendments = %d, want 12 (ADR-066, ADR-097, ADR-101, ADR-132, ADR-097's amendment ADR-155, ADR-155's amendment ADR-168, ADR-101's amendments ADR-121, ADR-122, ADR-148, ADR-149, ADR-097's and ADR-148's amendment ADR-151, and ADR-066's amendment ADR-147)", sel.Amendments)
 	}
 	inc := includedIDs(sel)
 	if !slices.Equal(inc[:2], []string{"ADR-040", "ADR-097"}) {
@@ -606,11 +606,11 @@ func TestShippedIndex_ADR040ScopeShowsADR101DecisionExcerpt(t *testing.T) {
 	if got := includedIDs(sel); !slices.Equal(got, []string{"ADR-040", "ADR-097"}) {
 		t.Fatalf("included %v, want [ADR-040 ADR-097]", got)
 	}
-	if got := excerptedIDs(sel); !slices.Equal(got, []string{"ADR-132", "ADR-155", "ADR-101", "ADR-122", "ADR-149", "ADR-121", "ADR-148", "ADR-151", "ADR-066", "ADR-147"}) {
-		t.Fatalf("excerpted %v, want [ADR-132 ADR-155 ADR-101 ADR-122 ADR-149 ADR-121 ADR-148 ADR-151 ADR-066 ADR-147] (ADR-097's amendment ADR-155, ADR-101, then its amendments, ADR-148's amendment ADR-151, then ADR-066 and its amendment; dropped %v)", got, ids(sel.Dropped))
+	if got := excerptedIDs(sel); !slices.Equal(got, []string{"ADR-132", "ADR-155", "ADR-168", "ADR-101", "ADR-122", "ADR-149", "ADR-121", "ADR-148", "ADR-151", "ADR-066", "ADR-147"}) {
+		t.Fatalf("excerpted %v, want [ADR-132 ADR-155 ADR-168 ADR-101 ADR-122 ADR-149 ADR-121 ADR-148 ADR-151 ADR-066 ADR-147] (ADR-097's amendment ADR-155 and its amendment ADR-168, ADR-101, then its amendments, ADR-148's amendment ADR-151, then ADR-066 and its amendment; dropped %v)", got, ids(sel.Dropped))
 	}
-	if !slices.Equal(sel.Excerpted[2].AmendsVia, []string{"ADR-040", "ADR-097"}) {
-		t.Errorf("ADR-101 AmendsVia = %v, want [ADR-040 ADR-097]", sel.Excerpted[2].AmendsVia)
+	if !slices.Equal(sel.Excerpted[3].AmendsVia, []string{"ADR-040", "ADR-097"}) {
+		t.Errorf("ADR-101 AmendsVia = %v, want [ADR-040 ADR-097]", sel.Excerpted[3].AmendsVia)
 	}
 	if slices.Contains(ids(sel.Dropped), "ADR-101") {
 		t.Errorf("ADR-101 is both excerpted and dropped")
@@ -676,7 +676,7 @@ func TestShippedIndex_ADR040ScopeShowsADR101DecisionExcerpt(t *testing.T) {
 		t.Errorf("ADR-101's rendered document carries the Recommendation-only %q: the excerpt leaked Recommendation text", recommendationOnlyProbe)
 	}
 	all := rendered.String()
-	if want := "10 of them did not fit the record budget whole and are shown below as excerpts, their Decision section only, in rank order: ADR-132, ADR-155, ADR-101, ADR-122, ADR-149, ADR-121, ADR-148, ADR-151, ADR-066, ADR-147. "; !strings.Contains(all, want) {
+	if want := "11 of them did not fit the record budget whole and are shown below as excerpts, their Decision section only, in rank order: ADR-132, ADR-155, ADR-168, ADR-101, ADR-122, ADR-149, ADR-121, ADR-148, ADR-151, ADR-066, ADR-147. "; !strings.Contains(all, want) {
 		t.Errorf("the index framing lacks %q", want)
 	}
 	if strings.Contains(all, "- ADR-101 (docs/adr/101-charter-authorization-mode.md") {

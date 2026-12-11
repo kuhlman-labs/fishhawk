@@ -2059,6 +2059,9 @@
         "ADR-099",
         "ADR-153"
       ],
+      "amended_by": [
+        "ADR-168"
+      ],
       "applies_to": []
     },
     {
@@ -2204,6 +2207,18 @@
         "backend/internal/prompt/**",
         "backend/internal/server/prompt.go"
       ]
+    },
+    {
+      "id": "ADR-168",
+      "title": "MCP lists only the tools a caller may call, and the lookout's identifiers move to lookout",
+      "path": "docs/adr/168-projected-tool-lists-and-lookout-identifiers.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-155"
+      ],
+      "applies_to": []
     }
   ]
 }
