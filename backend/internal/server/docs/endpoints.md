@@ -1035,6 +1035,9 @@ empty, and a parent or child in another account or repository.
   list bound are not listed, so the section is incomplete and must be read as
   unknown, never as clear. The section is fed `runs_truncated`, never the
   campaign list's truncation.
+- Per-run composition: linear in the run's declared scope entries; one path
+  index per fold chain, and no full-plan fold for a slice child (#6192 H2,
+  `dispatch.md` § "Watch clearance effective scope").
 - Rendered bound: pairs grow quadratically with the scan (50 runs sharing a
   path are 1,225 pairs, each repeating up to 20 paths), so the SORTED pairs
   are cut at `watchClearanceStatusPairCap` (100) pairs or

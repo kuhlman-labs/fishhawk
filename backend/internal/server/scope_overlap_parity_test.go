@@ -11,11 +11,14 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -655,5 +658,223 @@ func TestWatchStatus_OverlapInheritedScope(t *testing.T) {
 	}
 	if sec.ScannedRuns < 8 {
 		t.Errorf("scanned_runs = %d, want every live run scanned (>= 8)", sec.ScannedRuns)
+	}
+}
+
+// scopeParityFlakyAudit fails every approval_submitted read of run failRun
+// while armed, so a test can fail the removal read at dispatch time only.
+type scopeParityFlakyAudit struct {
+	*feedbackAuditRepo
+	failRun uuid.UUID
+	armed   bool
+}
+
+func (f *scopeParityFlakyAudit) ListForRunByCategory(ctx context.Context, runID uuid.UUID, category string) ([]*audit.Entry, error) {
+	if f.armed && runID == f.failRun && category == "approval_submitted" {
+		return nil, errScopeParityAuditDown
+	}
+	return f.feedbackAuditRepo.ListForRunByCategory(ctx, runID, category)
+}
+
+var errScopeParityAuditDown = errors.New("audit store unavailable")
+
+// TestClearanceResolveScope_DispatchRemovalReadFailsClosed is #6192 H1
+// (concern 1bf00fd3, D75): the remove_scope_files read failing ONLY at
+// dispatch time. Each row's plan serves keep.yaml and shared.yaml, and the
+// approval removes shared.yaml; the failing read is the run's own (flat F),
+// the DecomposedFrom parent's (slice child K0) or the ParentRunID parent's
+// (recovery child R).
+//
+//	(a) While the read fails, both prompt surfaces answer 503
+//	    scope_removal_unreadable (retryable) and serve no scope set, so the
+//	    runner never holds shared.yaml unsubtracted.
+//	(b) Once the transient error clears, the retry serves the subtracted scope
+//	    (shared.yaml absent), and that serve is inside the set the clearance
+//	    resolves on the same state, which also drops shared.yaml.
+//
+// Fail-open counterfactual: with loadApprovalRemoveScopeFiles returning nil on
+// a list error, (a) serves shared.yaml (200) and goes RED naming it.
+func TestClearanceResolveScope_DispatchRemovalReadFailsClosed(t *testing.T) {
+	type row struct {
+		name      string
+		build     func(w *scopeParityWorld) (failRun, served *run.Run)
+		keep, rem string
+	}
+	rows := []row{
+		{name: "flat run, own read", keep: "pkg/fk/keep.yaml", rem: "pkg/fk/shared.yaml",
+			build: func(w *scopeParityWorld) (*run.Run, *run.Run) {
+				r := w.planRun(t, &run.Run{}, clearanceScopePlan([]string{"pkg/fk/keep.yaml", "pkg/fk/shared.yaml"}),
+					map[string]any{"remove_scope_files": []string{"pkg/fk/shared.yaml"}})
+				return r, r
+			}},
+		{name: "slice child, DecomposedFrom parent read", keep: "pkg/k/keep.yaml", rem: "pkg/k/shared.yaml",
+			build: func(w *scopeParityWorld) (*run.Run, *run.Run) {
+				p := w.planRun(t, &run.Run{}, clearanceScopePlan([]string{"pkg/k/top.yaml"},
+					[]string{"pkg/k/keep.yaml", "pkg/k/shared.yaml"}),
+					map[string]any{"remove_scope_files": []string{"pkg/k/shared.yaml"}})
+				return p, w.child(t, p, scopeParityIdx(0), nil)
+			}},
+		{name: "recovery child, ParentRunID parent read", keep: "pkg/rk/keep.yaml", rem: "pkg/rk/shared.yaml",
+			build: func(w *scopeParityWorld) (*run.Run, *run.Run) {
+				p := w.planRun(t, &run.Run{}, clearanceScopePlan([]string{"pkg/rk/keep.yaml", "pkg/rk/shared.yaml"}),
+					map[string]any{"remove_scope_files": []string{"pkg/rk/shared.yaml"}})
+				return p, w.child(t, p, nil, nil)
+			}},
+	}
+	for _, tc := range rows {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newScopeParityWorld(t)
+			flaky := &scopeParityFlakyAudit{feedbackAuditRepo: w.audit}
+			w.s.cfg.AuditRepo = flaky
+			failRun, r := tc.build(w)
+			st := w.addStage(r, run.StageTypeImplement)
+			flaky.failRun = failRun.ID
+
+			// (a) the removal read fails at dispatch time only.
+			flaky.armed = true
+			for surface, sv := range w.serve(t, r, st) {
+				if slices.Contains(sv.paths, tc.rem) {
+					t.Errorf("(a) %s: served removed path %s unsubtracted on a failed removal read (status %d): %v",
+						surface, tc.rem, sv.code, sv.paths)
+				}
+				if sv.code != http.StatusServiceUnavailable {
+					t.Errorf("(a) %s: status %d, want 503: %s", surface, sv.code, sv.body)
+					continue
+				}
+				var env struct {
+					Error struct {
+						Code    string         `json:"code"`
+						Details map[string]any `json:"details"`
+					} `json:"error"`
+					ScopeFiles json.RawMessage `json:"scope_files"`
+				}
+				if err := json.Unmarshal([]byte(sv.body), &env); err != nil {
+					t.Fatalf("(a) %s: decode: %v: %s", surface, err, sv.body)
+				}
+				if env.Error.Code != "scope_removal_unreadable" {
+					t.Errorf("(a) %s: code %q, want scope_removal_unreadable: %s", surface, env.Error.Code, sv.body)
+				}
+				if env.Error.Details["retryable"] != true {
+					t.Errorf("(a) %s: details.retryable = %v, want true: %s", surface, env.Error.Details["retryable"], sv.body)
+				}
+				if env.ScopeFiles != nil {
+					t.Errorf("(a) %s: refusal carries scope_files %s, want none", surface, env.ScopeFiles)
+				}
+				if strings.Contains(sv.body, tc.keep) || strings.Contains(sv.body, errScopeParityAuditDown.Error()) {
+					t.Errorf("(a) %s: refusal leaks scope or the read cause: %s", surface, sv.body)
+				}
+			}
+
+			// (b) the transient error clears: the retry serves the subtracted
+			// scope, inside the clearance's resolved set.
+			flaky.armed = false
+			resolved, ev := w.s.clearanceResolveScope(context.Background(), r)
+			if ev != "" {
+				t.Fatalf("(b) resolver evidence %q, want a resolved set", ev)
+			}
+			if _, ok := resolved[tc.rem]; ok {
+				t.Errorf("(b) resolved %v keeps the removed %s", scopeParitySorted(resolved), tc.rem)
+			}
+			for surface, sv := range w.serve(t, r, st) {
+				if sv.code != http.StatusOK {
+					t.Fatalf("(b) %s: retry status %d, want 200: %s", surface, sv.code, sv.body)
+				}
+				if !slices.Contains(sv.paths, tc.keep) || slices.Contains(sv.paths, tc.rem) {
+					t.Errorf("(b) %s: retry served %v, want %s and not the removed %s", surface, sv.paths, tc.keep, tc.rem)
+				}
+				for _, path := range sv.paths {
+					if _, ok := resolved[path]; !ok {
+						t.Errorf("(b) %s: served %s is MISSING from the resolved set %v", surface, path, scopeParitySorted(resolved))
+					}
+				}
+			}
+		})
+	}
+}
+
+// scopeParityWork installs the clearanceWorkObserved seam for the test and
+// returns its tally. The caller must not be parallel: no other composition
+// runs while a sequential test does.
+func scopeParityWork(t *testing.T) map[string]int {
+	t.Helper()
+	tally := map[string]int{}
+	clearanceWorkObserved = func(kind string, n int) { tally[kind] += n }
+	t.Cleanup(func() { clearanceWorkObserved = nil })
+	return tally
+}
+
+// TestClearanceResolveScope_BoundedCompositionWork is #6192 H2 (concern
+// ef739d3d): composition work on a wide plan is linear in the declared
+// entries, counted through the clearanceWorkObserved seam (entries indexed
+// plus entries folded), never by wall clock. Fan-out parent P declares
+// top-level [pkg/top/top.go] and N sub_plans of M distinct .go paths each, and
+// its approval grants every slice one path (add_scope_files_to_slice), so both
+// the full-plan fold and the per-slice grant loop scale with N.
+//
+//   - P's composition costs at most 6 work units per declared entry (a
+//     per-sub_plan or per-slice-key copy of the union costs ~N times that).
+//   - P runs the full-plan fold exactly once (the seam is live); its slice
+//     child C0 runs it zero times (its base is its slice alone).
+//   - Operation precedence and first-seen order are those of folding each
+//     sub_plan into the previous result: a top-level delete upgraded by a
+//     sub_plan modify, a sub_plan delete upgraded by a later create.
+func TestClearanceResolveScope_BoundedCompositionWork(t *testing.T) {
+	const n, m = 200, 5
+	subs := make([][]string, n)
+	grants := map[string][]string{}
+	for i := range subs {
+		for j := 0; j < m; j++ {
+			subs[i] = append(subs[i], fmt.Sprintf("pkg/s%d/f%d.go", i, j))
+		}
+		grants[strconv.Itoa(i)] = []string{fmt.Sprintf("pkg/g/g%d.yaml", i)}
+	}
+	w := newScopeParityWorld(t)
+	p := w.planRun(t, &run.Run{}, clearanceScopePlan([]string{"pkg/top/top.go"}, subs...),
+		map[string]any{"add_scope_files_to_slice": grants})
+	c0 := w.child(t, p, scopeParityIdx(0), nil)
+	declared := 1 + n*m + n
+
+	tally := scopeParityWork(t)
+	resolved, ev := w.s.clearanceResolveScope(context.Background(), p)
+	if ev != "" {
+		t.Fatalf("P evidence %q, want a resolved set", ev)
+	}
+	// Every declared path, grant and .go sibling: the work is not vacuous.
+	if want := declared + 1 + n*m; len(resolved) != want {
+		t.Fatalf("P resolved %d paths, want %d", len(resolved), want)
+	}
+	if work := tally[clearanceWorkIndex] + tally[clearanceWorkFold]; work > 6*declared {
+		t.Errorf("P composition work = %d (index %d, fold %d) for %d declared entries, want <= %d (linear): a fold chain copies the union per sub_plan or slice key",
+			work, tally[clearanceWorkIndex], tally[clearanceWorkFold], declared, 6*declared)
+	}
+	if tally[clearanceWorkPlan] != 1 {
+		t.Errorf("P full-plan folds = %d, want 1", tally[clearanceWorkPlan])
+	}
+
+	clear(tally)
+	childSet, ev := w.s.clearanceResolveScope(context.Background(), c0)
+	if ev != "" {
+		t.Fatalf("C0 evidence %q, want a resolved set", ev)
+	}
+	if _, ok := childSet["pkg/s0/f0_test.go"]; !ok {
+		t.Errorf("C0 resolved %v, want its slice and siblings", scopeParitySorted(childSet))
+	}
+	if tally[clearanceWorkPlan] != 0 {
+		t.Errorf("C0 (slice child) full-plan folds = %d, want 0: its result is discarded", tally[clearanceWorkPlan])
+	}
+	if work := tally[clearanceWorkIndex] + tally[clearanceWorkFold]; work > 8*(m+1) {
+		t.Errorf("C0 composition work = %d, want <= %d (its slice and grant only, independent of N)", work, 8*(m+1))
+	}
+
+	prec := &plan.Plan{
+		Scope: plan.Scope{Files: []plan.ScopeFile{{Path: "a.go", Operation: "delete"}}},
+		Decomposition: &plan.Decomposition{SubPlans: []plan.SubPlanSummary{
+			{Scope: &plan.Scope{Files: []plan.ScopeFile{{Path: "b.go", Operation: "delete"}, {Path: "a.go", Operation: "modify"}}}},
+			{Scope: &plan.Scope{Files: []plan.ScopeFile{{Path: "b.go", Operation: "create"}, {Path: "c.go", Operation: "modify"}}}},
+		}},
+	}
+	want := []scopeFile{{Path: "a.go", Operation: "modify"}, {Path: "b.go", Operation: "create"}, {Path: "c.go", Operation: "modify"}}
+	if got := clearancePlanFiles(prec); !slices.Equal(got, want) {
+		t.Errorf("clearancePlanFiles = %v, want %v (first-seen order; a create or modify wins over delete)", got, want)
 	}
 }

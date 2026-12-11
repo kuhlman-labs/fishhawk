@@ -2051,7 +2051,14 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 		// across the decomposition fan-out boundary so removals reach
 		// implement-only decomposed and recovery children. No-op on an empty
 		// removal set (audit prompt-hash replay stability).
-		removedScopeFiles := s.resolveApprovalRemoveScopeFiles(r.Context(), runRow)
+		// A failed removal read REFUSES the prompt (#6192 H1, 503
+		// scope_removal_unreadable) rather than serve the removal unsubtracted; a
+		// genuinely absent removal is an empty one.
+		removedScopeFiles, err := s.resolveApprovalRemoveScopeFilesStrict(r.Context(), runRow)
+		if err != nil {
+			s.writeScopeRemovalUnreadable(w, r, runRow.ID, err)
+			return
+		}
 		scopeFiles = s.subtractScopePaths(r.Context(), scopeFiles, removedScopeFiles, "approval-remove-scope-files")
 		trigger.RemovedScopeFiles = removedScopeFiles
 		// Fix-up pass (#762): when the operator routed implement-review
@@ -2165,7 +2172,7 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 		// seam; it FAILS OPEN (both fields nil -> the FULL plan criteria set
 		// renders), so a degraded audit read can never silence a criterion.
 		trigger.ApprovalConditions = s.resolveApprovalConditions(r.Context(), runRow)
-		trigger.AcceptanceDroppedScopePaths = s.loadApprovalRemoveScopeFiles(r.Context(), runRow.ID)
+		trigger.AcceptanceDroppedScopePaths = s.loadApprovalRemoveScopeFilesFailOpen(r.Context(), runRow.ID)
 		trigger.AcceptanceCriteriaEffective, trigger.AcceptanceCriteriaRetired, trigger.AcceptanceCriteriaOperatorAdded =
 			s.resolveAcceptancePromptCriteria(r.Context(), runRow.ID, approvedPlan)
 	}
@@ -2936,8 +2943,13 @@ func (s *Server) handleGetStagePromptRender(w http.ResponseWriter, r *http.Reque
 		scopeFiles = s.mergeApprovedScopeAmendments(r.Context(), scopeFiles, runRow.ID, stage.ID)
 		// Subtract the operator's gate-time remove_scope_files (#1726), the same
 		// derivation as the dispatch path so the rendered (SPA-readable) view
-		// stays byte-for-byte consistent with the runner-facing prompt.
-		removedScopeFiles := s.resolveApprovalRemoveScopeFiles(r.Context(), runRow)
+		// stays byte-for-byte consistent with the runner-facing prompt, and
+		// refuses identically on a failed removal read (#6192 H1).
+		removedScopeFiles, err := s.resolveApprovalRemoveScopeFilesStrict(r.Context(), runRow)
+		if err != nil {
+			s.writeScopeRemovalUnreadable(w, r, runRow.ID, err)
+			return
+		}
 		scopeFiles = s.subtractScopePaths(r.Context(), scopeFiles, removedScopeFiles, "approval-remove-scope-files")
 		trigger.RemovedScopeFiles = removedScopeFiles
 		// Fix-up pass (#762): when the operator routed implement-review
@@ -3044,7 +3056,7 @@ func (s *Server) handleGetStagePromptRender(w http.ResponseWriter, r *http.Reque
 		// seam; it FAILS OPEN (both fields nil -> the FULL plan criteria set
 		// renders), so a degraded audit read can never silence a criterion.
 		trigger.ApprovalConditions = s.resolveApprovalConditions(r.Context(), runRow)
-		trigger.AcceptanceDroppedScopePaths = s.loadApprovalRemoveScopeFiles(r.Context(), runRow.ID)
+		trigger.AcceptanceDroppedScopePaths = s.loadApprovalRemoveScopeFilesFailOpen(r.Context(), runRow.ID)
 		trigger.AcceptanceCriteriaEffective, trigger.AcceptanceCriteriaRetired, trigger.AcceptanceCriteriaOperatorAdded =
 			s.resolveAcceptancePromptCriteria(r.Context(), runRow.ID, approvedPlan)
 	}
@@ -8209,25 +8221,48 @@ func (s *Server) resolveApprovalSliceMoves(ctx context.Context, runRow *run.Run)
 	return gained, lost
 }
 
-// loadApprovalRemoveScopeFiles scans the run's approval_submitted audit
-// entries (newest-first) for the first approve carrying remove_scope_files and
-// returns its paths (#1726). The inverse of loadApprovalAddScopeFiles: the
-// prompt builder subtracts these from the effective scope. Best-effort:
-// WARN-logs and returns nil on any error.
-//
-// A candidate row recorded off a PLAN stage is skipped (#2598,
-// approvalEntryStageIsPlan) and the scan continues to an older legitimate row.
-func (s *Server) loadApprovalRemoveScopeFiles(ctx context.Context, runID uuid.UUID) []string {
-	if s.cfg.AuditRepo == nil {
-		return nil
-	}
-	entries, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, "approval_submitted")
+// errApprovalRemoveScopeUnreadable marks a failed approval_submitted read on
+// the remove_scope_files path (#6192 H1). The implement prompt refuses on it
+// (503 scope_removal_unreadable, writeScopeRemovalUnreadable) rather than serve
+// the scope with the operator's removal unsubtracted: a later successful
+// clearance read subtracts the removal, so a fail-open serve would leave the
+// runner holding a path the watch clearance no longer reports (D75: the
+// clearance is never narrower than served scope).
+var errApprovalRemoveScopeUnreadable = errors.New("approval remove_scope_files unreadable")
+
+// loadApprovalRemoveScopeFilesFailOpen is loadApprovalRemoveScopeFiles'
+// fail-open form for the consumers that are not the implement scope: the
+// acceptance prompt's dropped-path context, the advisory overlayOverlapScope
+// and the review baseline's walk (resolveApprovalRemoveScopeFiles). It
+// WARN-logs and returns nil on a read error.
+func (s *Server) loadApprovalRemoveScopeFilesFailOpen(ctx context.Context, runID uuid.UUID) []string {
+	paths, err := s.loadApprovalRemoveScopeFiles(ctx, runID)
 	if err != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "prompt: list approval_submitted for remove_scope_files failed",
 			slog.String("run_id", runID.String()),
 			slog.String("error", err.Error()),
 		)
 		return nil
+	}
+	return paths
+}
+
+// loadApprovalRemoveScopeFiles scans the run's approval_submitted audit
+// entries (newest-first) for the first approve carrying remove_scope_files and
+// returns its paths (#1726). The inverse of loadApprovalAddScopeFiles: the
+// prompt builder subtracts these from the effective scope. A list error is
+// errApprovalRemoveScopeUnreadable (#6192 H1); a genuinely absent removal (no
+// matching row, or no audit repository) is nil with no error.
+//
+// A candidate row recorded off a PLAN stage is skipped (#2598,
+// approvalEntryStageIsPlan) and the scan continues to an older legitimate row.
+func (s *Server) loadApprovalRemoveScopeFiles(ctx context.Context, runID uuid.UUID) ([]string, error) {
+	if s.cfg.AuditRepo == nil {
+		return nil, nil
+	}
+	entries, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, "approval_submitted")
+	if err != nil {
+		return nil, fmt.Errorf("%w: run %s: %v", errApprovalRemoveScopeUnreadable, runID, err)
 	}
 	for i := len(entries) - 1; i >= 0; i-- {
 		var payload struct {
@@ -8246,26 +8281,50 @@ func (s *Server) loadApprovalRemoveScopeFiles(ctx context.Context, runID uuid.UU
 				slog.String("run_id", runID.String()),
 				slog.Int("count", len(payload.RemoveScopeFiles)),
 			)
-			return payload.RemoveScopeFiles
+			return payload.RemoveScopeFiles, nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
-// resolveApprovalRemoveScopeFiles returns the structured remove_scope_files
-// paths for an implement-stage prompt, resolving across the decomposition
-// fan-out boundary (#1726, mirroring resolveApprovalAddScopeFiles / #824). It
-// reads the run's own approval_submitted entries first; for a decomposed child
-// with no gate of its own that yields nil, so it falls back to the PARENT
-// run's paths so removals reach implement-only decomposed children. CI-retry /
-// category-B recovery children carry ParentRunID and get the same single-level
-// fallback.
+// resolveApprovalRemoveScopeFiles is resolveApprovalRemoveScopeFilesStrict's
+// fail-open form for the review baseline (parentFanOutScopeForReview): each
+// read degrades to no removal, as before #6192 H1. The implement prompt never
+// reads it.
 func (s *Server) resolveApprovalRemoveScopeFiles(ctx context.Context, runRow *run.Run) []string {
-	if paths := s.loadApprovalRemoveScopeFiles(ctx, runRow.ID); len(paths) > 0 {
-		return paths
+	paths, _ := s.walkApprovalRemoveScopeFiles(ctx, runRow, func(id uuid.UUID) ([]string, error) {
+		return s.loadApprovalRemoveScopeFilesFailOpen(ctx, id), nil
+	})
+	return paths
+}
+
+// resolveApprovalRemoveScopeFilesStrict returns the structured
+// remove_scope_files paths for an implement-stage prompt, resolving across the
+// decomposition fan-out boundary (#1726, mirroring resolveApprovalAddScopeFiles
+// / #824). It reads the run's own approval_submitted entries first; for a
+// decomposed child with no gate of its own that yields nil, so it falls back to
+// the PARENT run's paths so removals reach implement-only decomposed children.
+// CI-retry / category-B recovery children carry ParentRunID and get the same
+// single-level fallback. A failed read on the run or on that parent is
+// errApprovalRemoveScopeUnreadable (#6192 H1): both prompt endpoints refuse on
+// it rather than serve the removal unsubtracted.
+func (s *Server) resolveApprovalRemoveScopeFilesStrict(ctx context.Context, runRow *run.Run) ([]string, error) {
+	return s.walkApprovalRemoveScopeFiles(ctx, runRow, func(id uuid.UUID) ([]string, error) {
+		return s.loadApprovalRemoveScopeFiles(ctx, id)
+	})
+}
+
+// walkApprovalRemoveScopeFiles is the own-then-parent walk both removal
+// resolvers share; read is one run's removal read.
+func (s *Server) walkApprovalRemoveScopeFiles(ctx context.Context, runRow *run.Run, read func(uuid.UUID) ([]string, error)) ([]string, error) {
+	if paths, err := read(runRow.ID); err != nil || len(paths) > 0 {
+		return paths, err
 	}
 	if runRow.DecomposedFrom != nil {
-		paths := s.loadApprovalRemoveScopeFiles(ctx, *runRow.DecomposedFrom)
+		paths, err := read(*runRow.DecomposedFrom)
+		if err != nil {
+			return nil, err
+		}
 		if len(paths) > 0 {
 			s.cfg.Logger.LogAttrs(ctx, slog.LevelInfo,
 				"prompt: inherited remove_scope_files from decomposition parent",
@@ -8273,12 +8332,15 @@ func (s *Server) resolveApprovalRemoveScopeFiles(ctx context.Context, runRow *ru
 				slog.String("parent_run_id", runRow.DecomposedFrom.String()),
 			)
 		}
-		return paths
+		return paths, nil
 	}
 	if runRow.ParentRunID == nil {
-		return nil
+		return nil, nil
 	}
-	paths := s.loadApprovalRemoveScopeFiles(ctx, *runRow.ParentRunID)
+	paths, err := read(*runRow.ParentRunID)
+	if err != nil {
+		return nil, err
+	}
 	if len(paths) > 0 {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelInfo,
 			"prompt: inherited remove_scope_files from retry/recovery parent",
@@ -8286,7 +8348,18 @@ func (s *Server) resolveApprovalRemoveScopeFiles(ctx context.Context, runRow *ru
 			slog.String("parent_run_id", runRow.ParentRunID.String()),
 		)
 	}
-	return paths
+	return paths, nil
+}
+
+// writeScopeRemovalUnreadable is both prompt endpoints' refusal when the
+// implement scope's remove_scope_files read fails (#6192 H1): 503
+// scope_removal_unreadable, retryable (the runner's FetchPrompt retries a
+// 5xx). The scope is never served with the removal unsubtracted. The read
+// cause rides internalCauseKey (operator log only).
+func (s *Server) writeScopeRemovalUnreadable(w http.ResponseWriter, r *http.Request, runID uuid.UUID, err error) {
+	s.writeError(w, r, http.StatusServiceUnavailable, "scope_removal_unreadable",
+		"the run's remove_scope_files could not be read, so the implement scope is not served; retry the prompt fetch",
+		map[string]any{"run_id": runID.String(), "retryable": true, internalCauseKey: err.Error()})
 }
 
 // loadApprovalBindingAssertions scans the run's approval_submitted audit

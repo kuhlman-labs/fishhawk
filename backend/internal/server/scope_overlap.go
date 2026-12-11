@@ -391,7 +391,7 @@ func (s *Server) overlayOverlapScope(ctx context.Context, runRow *run.Run, p *pl
 			set[path] = struct{}{}
 		}
 	}
-	for _, path := range s.loadApprovalRemoveScopeFiles(ctx, runRow.ID) {
+	for _, path := range s.loadApprovalRemoveScopeFilesFailOpen(ctx, runRow.ID) {
 		delete(set, path)
 	}
 	return set, true
@@ -459,7 +459,14 @@ func approvedAmendmentPaths(items []*scopeamendment.Amendment) []string {
 // amendment-free guard fires (and a stage's amendments only make implement's
 // guard fire less), and every amendment, allow_create path and child
 // amendment is folded after the subtraction, so each served set is inside
-// the resolved one.
+// the resolved one. The argument needs implement's removal read to succeed:
+// both prompt endpoints refuse an implement stage when it fails (503
+// scope_removal_unreadable, #6192 H1), so no runner holds a removal this
+// resolver subtracts unsubtracted.
+//
+// Cost: each fold chain folds into one clearanceScopeIndex, so composition is
+// linear in the declared entries; a slice child never computes the full-plan
+// fold (#6192 H2).
 //
 // evidence is "" on success, else one watchClearanceEvidence* value and a nil
 // set:
@@ -519,37 +526,46 @@ func (s *Server) clearanceResolveScope(ctx context.Context, runRow *run.Run) (ma
 		}
 	}
 
-	base := clearancePlanFiles(p)
+	// A slice child's base is its slice alone: the full-plan fold is never
+	// computed for it (#6192 H2), since its result would be discarded.
+	var base []scopeFile
 	sliceBase := runRow.DecomposedFrom != nil && (runRow.SliceIndex != nil || p.Decomposition != nil)
 	if sliceBase {
 		base = clearanceSliceFiles(runRow, p, lost)
-	} else if len(scopeFilesFromPlan(p)) == 0 {
-		return nil, watchClearanceEvidenceScopeUnresolved
+	} else {
+		if len(scopeFilesFromPlan(p)) == 0 {
+			return nil, watchClearanceEvidenceScopeUnresolved
+		}
+		base = clearancePlanFiles(p)
 	}
 	if len(base) == 0 {
 		return nil, watchClearanceEvidenceScopeUnresolved
 	}
-	pre := clearanceFoldPaths(base, eff.add)
-	pre = clearanceFoldPaths(pre, eff.sliceAdd[sliceKey])
-	pre = clearanceFoldPaths(pre, gained)
+	// Each fold chain folds into ONE path index (#6192 H2), so a fan-out
+	// parent's per-slice grants cost their own size, not a copy of the union
+	// per slice key.
+	pre := newClearanceScopeIndex(base)
+	pre.foldPaths(eff.add)
+	pre.foldPaths(eff.sliceAdd[sliceKey])
+	pre.foldPaths(gained)
 	if fanOutParent {
 		for _, k := range clearanceSliceKeys(own.sliceAdd) {
-			pre = clearanceFoldPaths(pre, own.sliceAdd[k])
+			pre.foldPaths(own.sliceAdd[k])
 		}
 	}
 	// guard is the amendment-free set implement's would-empty guard judges:
 	// the slice child's pre, else the top-level scope plus the flat add.
-	guard := pre
+	guard := pre.files
 	if !sliceBase {
 		guard = clearanceFoldPaths(scopeFilesFromPlan(p), eff.add)
 	}
-	scope := clearanceSubtract(pre, guard, eff.remove)
-	scope = clearanceFoldEntries(scope, amended)
-	scope = clearanceFoldPaths(scope, allowCreate)
-	scope = clearanceFoldEntries(scope, childAmended)
-	scope = clearanceFoldSiblings(scope)
-	set := make(map[string]struct{}, len(scope))
-	for _, f := range scope {
+	scope := newClearanceScopeIndex(clearanceSubtract(pre.files, guard, eff.remove))
+	scope.foldEntries(amended)
+	scope.foldPaths(allowCreate)
+	scope.foldEntries(childAmended)
+	scope.foldPaths(coupledTestSiblings(scope.files))
+	set := make(map[string]struct{}, len(scope.files))
+	for _, f := range scope.files {
 		set[f.Path] = struct{}{}
 	}
 	return set, ""
@@ -781,17 +797,95 @@ func (s *Server) clearanceChildAmendments(ctx context.Context, runRow *run.Run) 
 }
 
 // clearancePlanFiles is the plan's full declared scope (top-level, then every
-// sub_plan) folded with clearanceFoldEntries, so a path declared create or
-// modify anywhere reads as code for the sibling fold.
+// sub_plan) with every sub_plan's entries folded into ONE path index, so a
+// path declared create or modify anywhere reads as code for the sibling fold.
+// Linear in the plan's declared entries (#6192 H2): the union is indexed once
+// and each sub_plan folds only its own entries, in order, so the first-seen
+// order and operation precedence are those of folding each sub_plan into the
+// previous result.
 func clearancePlanFiles(p *plan.Plan) []scopeFile {
-	files := scopeFilesFromApprovedPlanFull(p)
+	if clearanceWorkObserved != nil {
+		clearanceWorkObserved(clearanceWorkPlan, 1)
+	}
+	x := newClearanceScopeIndex(scopeFilesFromApprovedPlanFull(p))
 	if p == nil || p.Decomposition == nil {
-		return files
+		return x.files
 	}
 	for i := range p.Decomposition.SubPlans {
-		files = clearanceFoldEntries(files, clearanceScopeEntries(scopeFilesFromScope(p.Decomposition.SubPlans[i].Scope)))
+		x.foldEntries(clearanceScopeEntries(scopeFilesFromScope(p.Decomposition.SubPlans[i].Scope)))
 	}
-	return files
+	return x.files
+}
+
+// clearanceWorkObserved, when non-nil, is told the work of each clearance
+// composition step: clearanceWorkIndex with the entries a new path index
+// copied and indexed, clearanceWorkFold with the entries folded into one, and
+// clearanceWorkPlan once per full-plan fold (clearancePlanFiles). It is the
+// bounded-work test seam (#6192 H2); nil in production.
+var clearanceWorkObserved func(kind string, n int)
+
+const (
+	clearanceWorkIndex = "index"
+	clearanceWorkFold  = "fold"
+	clearanceWorkPlan  = "plan"
+)
+
+// clearanceScopeIndex is foldScopeEntries' pure twin as an incremental fold
+// target: an order-preserving scope list and its path index, built once and
+// folded into. A missing path keeps its operation (empty reads as modify); a
+// present path with a non-code operation (delete, rename, empty) takes a
+// create or modify, so a create or modify on any channel wins for the sibling
+// fold.
+type clearanceScopeIndex struct {
+	files []scopeFile
+	at    map[string]int
+}
+
+// newClearanceScopeIndex copies files once and indexes them; it never mutates
+// files.
+func newClearanceScopeIndex(files []scopeFile) *clearanceScopeIndex {
+	if clearanceWorkObserved != nil {
+		clearanceWorkObserved(clearanceWorkIndex, len(files))
+	}
+	x := &clearanceScopeIndex{files: append([]scopeFile(nil), files...), at: make(map[string]int, len(files))}
+	for i, f := range x.files {
+		x.at[f.Path] = i
+	}
+	return x
+}
+
+// foldEntries folds entries in order.
+func (x *clearanceScopeIndex) foldEntries(entries []scopeamendment.PathEntry) {
+	if clearanceWorkObserved != nil {
+		clearanceWorkObserved(clearanceWorkFold, len(entries))
+	}
+	for _, e := range entries {
+		x.fold(e.Path, e.Operation)
+	}
+}
+
+// foldPaths folds each path as modify (foldScopePaths' operation).
+func (x *clearanceScopeIndex) foldPaths(paths []string) {
+	if clearanceWorkObserved != nil {
+		clearanceWorkObserved(clearanceWorkFold, len(paths))
+	}
+	for _, p := range paths {
+		x.fold(p, scopeamendment.OperationModify)
+	}
+}
+
+func (x *clearanceScopeIndex) fold(path, op string) {
+	if op == "" {
+		op = scopeamendment.OperationModify
+	}
+	if i, ok := x.at[path]; ok {
+		if !clearanceIsCode(x.files[i].Operation) && clearanceIsCode(op) {
+			x.files[i].Operation = op
+		}
+		return
+	}
+	x.at[path] = len(x.files)
+	x.files = append(x.files, scopeFile{Path: path, Operation: op})
 }
 
 // clearanceScopeEntries converts scope files to amendment path entries.
@@ -831,42 +925,15 @@ func clearanceIsCode(op string) bool {
 	return op == scopeamendment.OperationCreate || op == scopeamendment.OperationModify
 }
 
-// clearanceFoldPaths is foldScopePaths' pure twin: it appends each missing
-// path as modify (first-seen wins). A path already present with a non-code
-// operation (delete, rename) is upgraded to modify, so a create or modify on
-// any channel wins for the sibling fold. It never mutates files.
+// clearanceFoldPaths is foldScopePaths' pure twin for a one-shot fold: it
+// appends each missing path as modify (first-seen wins). A path already
+// present with a non-code operation (delete, rename) is upgraded to modify, so
+// a create or modify on any channel wins for the sibling fold. It never
+// mutates files. A fold chain uses one clearanceScopeIndex instead.
 func clearanceFoldPaths(files []scopeFile, paths []string) []scopeFile {
-	entries := make([]scopeamendment.PathEntry, 0, len(paths))
-	for _, p := range paths {
-		entries = append(entries, scopeamendment.PathEntry{Path: p, Operation: scopeamendment.OperationModify})
-	}
-	return clearanceFoldEntries(files, entries)
-}
-
-// clearanceFoldEntries is foldScopeEntries' pure twin: a missing path keeps
-// its operation (empty reads as modify); a present path with a non-code
-// operation takes a create or modify. It never mutates files.
-func clearanceFoldEntries(files []scopeFile, entries []scopeamendment.PathEntry) []scopeFile {
-	out := append([]scopeFile(nil), files...)
-	at := make(map[string]int, len(out))
-	for i, f := range out {
-		at[f.Path] = i
-	}
-	for _, e := range entries {
-		op := e.Operation
-		if op == "" {
-			op = scopeamendment.OperationModify
-		}
-		if i, ok := at[e.Path]; ok {
-			if !clearanceIsCode(out[i].Operation) && clearanceIsCode(op) {
-				out[i].Operation = op
-			}
-			continue
-		}
-		at[e.Path] = len(out)
-		out = append(out, scopeFile{Path: e.Path, Operation: op})
-	}
-	return out
+	x := newClearanceScopeIndex(files)
+	x.foldPaths(paths)
+	return x.files
 }
 
 // clearanceFoldSiblings folds each code path's coupled *_test.go sibling

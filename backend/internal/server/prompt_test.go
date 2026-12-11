@@ -3382,6 +3382,10 @@ func (f *feedbackAuditRepo) ChainsByParent(_ context.Context, _ uuid.UUID, _ boo
 // are inherited from feedbackAuditRepo.
 type storingAuditRepo struct {
 	*feedbackAuditRepo
+	// appendErr fails AppendChained alone, leaving every read intact (listErr
+	// fails both), so a fixture can isolate an append failure from the
+	// implement prompt's fail-closed remove_scope_files read (#6192).
+	appendErr error
 }
 
 func newStoringAuditRepo() *storingAuditRepo {
@@ -3392,6 +3396,9 @@ func newStoringAuditRepo() *storingAuditRepo {
 // fake returns it. This is the only override; every other audit.Repository
 // method is the embedded feedbackAuditRepo's.
 func (a *storingAuditRepo) AppendChained(_ context.Context, p audit.ChainAppendParams) (*audit.Entry, error) {
+	if a.appendErr != nil {
+		return nil, a.appendErr
+	}
 	if a.listErr != nil {
 		return nil, a.listErr
 	}
@@ -10575,10 +10582,14 @@ type exemptAuditFake struct {
 	auditCapture
 	entries []*audit.Entry
 	listErr error
+	// listErrSpares names a category listErr does NOT fail, so a fixture can
+	// fail the gate's reads while another fail-closed read on the same handler
+	// path still succeeds.
+	listErrSpares string
 }
 
 func (a *exemptAuditFake) ListForRunByCategory(_ context.Context, _ uuid.UUID, category string) ([]*audit.Entry, error) {
-	if a.listErr != nil {
+	if a.listErr != nil && category != a.listErrSpares {
 		return nil, a.listErr
 	}
 	var out []*audit.Entry
@@ -10605,10 +10616,13 @@ func scopeDecisionEntryPayload(stageID uuid.UUID, category string, seq int64, pa
 
 // exemptPromptCase drives the REAL /prompt handler for an implement stage in
 // the given park/audit state and returns the marshalled body's top-level keys.
+// A listErr fails every audit read EXCEPT approval_submitted: the implement
+// scope's remove_scope_files read refuses the whole prompt on its own failure
+// (503 scope_removal_unreadable, #6192), which would mask the gate under test.
 func exemptPromptKeys(t *testing.T, park *run.ScopeCompletenessPark, entries []*audit.Entry, listErr error) map[string]json.RawMessage {
 	t.Helper()
 	return exemptPromptKeysWithAudit(t, park, func(stageID uuid.UUID) audit.Repository {
-		au := &exemptAuditFake{listErr: listErr}
+		au := &exemptAuditFake{listErr: listErr, listErrSpares: "approval_submitted"}
 		for _, e := range entries {
 			id := stageID
 			e.StageID = &id
@@ -11819,7 +11833,10 @@ func TestLoadApprovalRemoveScopeFiles_NonPlanStageEntry_NotFolded(t *testing.T) 
 		withApprovalStageID(t, makeApproveWithRemoveScopeFilesEntry(runID, []string{"backend/everything.go"}), implStage.ID),
 	}, runID, planStage, implStage)
 
-	got := s.loadApprovalRemoveScopeFiles(context.Background(), runID)
+	got, err := s.loadApprovalRemoveScopeFiles(context.Background(), runID)
+	if err != nil {
+		t.Fatalf("loadApprovalRemoveScopeFiles: %v", err)
+	}
 	if !reflect.DeepEqual(got, planPaths) {
 		t.Errorf("loadApprovalRemoveScopeFiles = %v, want %v — the newer IMPLEMENT-stage row must be skipped and the older plan-stage row must still fold", got, planPaths)
 	}

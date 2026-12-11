@@ -1603,8 +1603,8 @@ func TestApprovalEntryStageIsPlan_LegacyStillFolds(t *testing.T) {
 			f := newOverlapFixture(t)
 			peer := f.seedPlannedRun(t, run.StateRunning, overlapPlan("shared.go"))
 			tc.seed(f, peer)
-			if got := f.s.loadApprovalRemoveScopeFiles(context.Background(), peer.ID); strings.Join(got, ",") != "shared.go" {
-				t.Fatalf("legacy remove = %v, want [shared.go] (folded)", got)
+			if got, err := f.s.loadApprovalRemoveScopeFiles(context.Background(), peer.ID); err != nil || strings.Join(got, ",") != "shared.go" {
+				t.Fatalf("legacy remove = %v (err %v), want [shared.go] (folded)", got, err)
 			}
 		})
 	}
