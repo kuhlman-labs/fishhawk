@@ -2,13 +2,14 @@ id: scenario:issue-6184/invalid-notice-refused-terminal
 statement: A send classified message_invalid records exactly one refused outcome row, logs ERROR and is never retried. The watch sweep settles the act and its notice read advances past it.
 verify_hint: 'The refused row on GET /v0/runs/{id}/audit. Decided in the repository-local harness: newWatchActFixture, TestWatchActNotice_SendOutcomeClasses and TestHoldNotice_InvalidDocumentClassified.'
 steps: 'Posture B in the sanctioned checkout f1988384a: cd backend && go test ./internal/server -count=1 -v -run ''TestWatchActNotice_SendOutcomeClasses|TestHoldNotice_InvalidRefusedTerminal|TestWatchActNotice_InvalidNoticeRunsSkipped''.'
+steps_carried_from: head f1988384af83290b4e32fa6f0b202d24f80033b3 recorded_at 2026-12-11T09:52:51Z
 assertions:
-    expected: Exactly one refused row, an ERROR log, never retried, and the read advances past the act
-    observed_at_record: All three PASS. TestHoldNotice_InvalidDocumentClassified (named in the hint) does not exist in this tree; TestHoldNotice_InvalidRefusedTerminal covers the hold engine.
-    repro_handle: cd backend && go test ./internal/server -count=1 -run 'SendOutcomeClasses|InvalidRefusedTerminal|InvalidNoticeRunsSkipped' -v
+    expected: Exactly one refused row, ERROR log, never retried; the act settles and the read advances
+    observed_at_record: All PASS. The hint's TestHoldNotice_InvalidDocumentClassified does not exist at this head; TestHoldNotice_InvalidRefusedTerminal decides the hold half.
+    repro_handle: cd backend && go test ./internal/server -count=1 -v -run 'SendOutcomeClasses|InvalidRefusedTerminal|InvalidNoticeRunsSkipped'
 origin:
     issue: 6184
     pr: 6195
     run_id: ee676259-bd5e-414a-983c-a78e9d54d04c
-    head_sha: f1988384af83290b4e32fa6f0b202d24f80033b3
-    recorded_at: 2026-12-11T09:52:51Z
+    head_sha: 2a6e51e8af8fda652b39515801e877ac7e6b896b
+    recorded_at: 2026-12-11T10:51:57Z

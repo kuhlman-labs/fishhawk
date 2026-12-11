@@ -2,13 +2,14 @@ id: scenario:issue-6184/retries-not-starved-by-fresh
 statement: While at least 200 fresh obligations arrive before every tick, a due retry of an owed obligation is delivered within 2 ticks.
 verify_hint: The sent row on GET /v0/runs/{id}/audit. Decided by RetriesNotStarvedByFresh (repository-local harness).
 steps: 'Posture B in the sanctioned checkout: cd backend && go test ./internal/server -count=1 -v -run RetriesNotStarvedByFresh.'
+steps_carried_from: head f1988384af83290b4e32fa6f0b202d24f80033b3 recorded_at 2026-12-11T09:52:51Z
 assertions:
-    expected: A due retry is delivered within 2 ticks while at least 200 fresh obligations arrive per tick
-    observed_at_record: TestWatchActNoticeSweep_RetriesNotStarvedByFresh and TestHoldSweep_RetriesNotStarvedByFresh PASS.
-    repro_handle: cd backend && go test ./internal/server -count=1 -run RetriesNotStarvedByFresh -v
+    expected: A due retry is delivered within 2 ticks under 200+ fresh obligations per tick
+    observed_at_record: Watch and hold RetriesNotStarvedByFresh PASS
+    repro_handle: cd backend && go test ./internal/server -count=1 -v -run RetriesNotStarvedByFresh
 origin:
     issue: 6184
     pr: 6195
     run_id: ee676259-bd5e-414a-983c-a78e9d54d04c
-    head_sha: f1988384af83290b4e32fa6f0b202d24f80033b3
-    recorded_at: 2026-12-11T09:52:51Z
+    head_sha: 2a6e51e8af8fda652b39515801e877ac7e6b896b
+    recorded_at: 2026-12-11T10:51:57Z
