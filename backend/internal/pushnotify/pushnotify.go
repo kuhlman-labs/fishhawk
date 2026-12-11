@@ -34,6 +34,12 @@ const SchemaVersion = 1
 
 // Event is the one-screen decision payload a sink delivers: enough context
 // for an operator to decide whether to act without opening the issue thread.
+//
+// A RUN-LESS event (#5769: a repository-anchored crew escalation paging the
+// sitting captain) carries an empty run_id and run_short_id, no issue, stage
+// or links, empty verdicts and gate_latency, and a non-empty Captain. Its
+// delivery id is `global:<source_sequence>` (DeliveryID). Both new fields are
+// additive, so SchemaVersion stays 1.
 type Event struct {
 	SchemaVersion int `json:"schema_version"`
 	// Event is the page-class kind token (plan_awaiting_approval,
@@ -41,18 +47,26 @@ type Event struct {
 	Event string `json:"event"`
 	// SourceSequence is the originating audit entry's sequence number. It is
 	// the dedup key and, with RunID, the X-Fishhawk-Delivery identifier.
-	SourceSequence int64       `json:"source_sequence"`
-	RunID          string      `json:"run_id"`
-	RunShortID     string      `json:"run_short_id"`
-	Repo           string      `json:"repo"`
-	Issue          *Issue      `json:"issue,omitempty"`
-	WorkflowID     string      `json:"workflow_id,omitempty"`
-	Stage          *Stage      `json:"stage,omitempty"`
-	Decision       string      `json:"decision"`
-	Verdicts       []Verdict   `json:"verdicts"`
-	GateLatency    GateLatency `json:"gate_latency"`
-	Links          Links       `json:"links"`
-	OccurredAt     time.Time   `json:"occurred_at"`
+	SourceSequence int64  `json:"source_sequence"`
+	RunID          string `json:"run_id"`
+	RunShortID     string `json:"run_short_id"`
+	Repo           string `json:"repo"`
+	// Captain is the captain subject a run-less escalation page addresses
+	// (e.g. "github:octocat"). Omitted for a run event.
+	Captain string `json:"captain,omitempty"`
+	// AccountID is ROUTING-ONLY: the tenant account partition a run-less
+	// event's push_notification_failed row chains in ("" = untenanted). It is
+	// never serialized, so MarshalEvent bytes (and webhook signatures) are
+	// unchanged by it.
+	AccountID   string      `json:"-"`
+	Issue       *Issue      `json:"issue,omitempty"`
+	WorkflowID  string      `json:"workflow_id,omitempty"`
+	Stage       *Stage      `json:"stage,omitempty"`
+	Decision    string      `json:"decision"`
+	Verdicts    []Verdict   `json:"verdicts"`
+	GateLatency GateLatency `json:"gate_latency"`
+	Links       Links       `json:"links"`
+	OccurredAt  time.Time   `json:"occurred_at"`
 }
 
 // Issue identifies the originating issue of an issue-anchored run. It is

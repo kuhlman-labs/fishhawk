@@ -63,6 +63,44 @@ type pushFakeAudit struct {
 	mu        sync.Mutex
 	entries   []*audit.Entry
 	failOnCat string
+	// globalNilEntry makes AppendGlobalChained return (nil, nil): a repo
+	// contract violation the run-less claim treats as a failed claim.
+	globalNilEntry bool
+}
+
+// AppendGlobalChained records a run-less (RunID nil) entry in the page's
+// account partition. failOnCat refuses it like AppendChained.
+func (f *pushFakeAudit) AppendGlobalChained(_ context.Context, p audit.GlobalChainAppendParams) (*audit.Entry, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failOnCat != "" && p.Category == f.failOnCat {
+		return nil, errors.New("fake audit: global append refused")
+	}
+	if f.globalNilEntry {
+		return nil, nil
+	}
+	var acct *uuid.UUID
+	if p.AccountID != nil {
+		a := *p.AccountID
+		acct = &a
+	}
+	e := &audit.Entry{ID: uuid.New(), Sequence: int64(len(f.entries) + 1), Category: p.Category,
+		Timestamp: p.Timestamp, Payload: p.Payload, AccountID: acct}
+	f.entries = append(f.entries, e)
+	return e, nil
+}
+
+// globalRows returns the run-less entries of category, in append order.
+func (f *pushFakeAudit) globalRows(category string) []*audit.Entry {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []*audit.Entry
+	for _, e := range f.entries {
+		if e.RunID == nil && e.Category == category {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 func (f *pushFakeAudit) seed(runID uuid.UUID, stageID *uuid.UUID, category string, ts time.Time, payload any) int64 {
@@ -935,4 +973,315 @@ func keysOf(m map[string]any) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// ---------------------------------------------------------------------
+// Run-less repository pages (#5769): PageRepository claims on the account's
+// GLOBAL chain, then enqueues a run-less Event.
+// ---------------------------------------------------------------------
+
+// repoPage is a repository-anchored escalation page in account acct.
+func repoPage(acct *uuid.UUID, seq int64) RepositoryPage {
+	return RepositoryPage{
+		AccountID:      acct,
+		Repository:     "o/r",
+		SourceSequence: seq,
+		Event:          "crew_escalation_sent",
+		CaptainSubject: "github:captain",
+		Decision:       "Crew escalation to the captain",
+		OccurredAt:     pushT0.Add(time.Minute),
+	}
+}
+
+func decodePayload(t *testing.T, e *audit.Entry) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(e.Payload, &m); err != nil {
+		t.Fatalf("decode %s payload: %v", e.Category, err)
+	}
+	return m
+}
+
+// claimSequenceFor returns the audit sequence of the run-less claim row whose
+// payload names sourceSeq, failing the test when there is not exactly one.
+func claimSequenceFor(t *testing.T, au *pushFakeAudit, sourceSeq int64) int64 {
+	t.Helper()
+	var found []int64
+	for _, e := range au.globalRows(CategoryPushNotificationSent) {
+		if decodePayload(t, e)["source_sequence"] == float64(sourceSeq) {
+			found = append(found, e.Sequence)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("claim rows for source_sequence %d = %v; want exactly one", sourceSeq, found)
+	}
+	return found[0]
+}
+
+func awaitEntered(t *testing.T, sink *recordingSink, what string) {
+	t.Helper()
+	select {
+	case <-sink.entered:
+	case <-time.After(timescale.D(5 * time.Second)):
+		t.Fatalf("sink never entered Deliver for %s", what)
+	}
+}
+
+func TestPushChannel_PageRepository_ClaimThenEnqueue(t *testing.T) {
+	sink := &recordingSink{name: "webhook"}
+	h := newPushHarness(t, pushnotify.Options{}, sink)
+	acct := uuid.New()
+	res, err := h.ch.PageRepository(context.Background(), repoPage(&acct, 501))
+	if err != nil {
+		t.Fatalf("PageRepository: %v", err)
+	}
+	h.drain(t)
+
+	claims := h.au.globalRows(CategoryPushNotificationSent)
+	if len(claims) != 1 {
+		t.Fatalf("global claim rows = %d; want 1", len(claims))
+	}
+	c := claims[0]
+	if c.RunID != nil || c.AccountID == nil || *c.AccountID != acct {
+		t.Fatalf("claim row run=%v account=%v; want the GLOBAL chain in account %s", c.RunID, c.AccountID, acct)
+	}
+	if m := decodePayload(t, c); m["source_sequence"] != float64(501) || m["repository"] != "o/r" ||
+		m["captain_subject"] != "github:captain" || m["event"] != "crew_escalation_sent" {
+		t.Fatalf("claim payload = %v", m)
+	}
+	if got := h.rows(t, CategoryPushNotificationSent); len(got) != 0 {
+		t.Fatalf("a run-less page wrote a per-run claim: %v", got)
+	}
+	if len(res.Sinks) != 1 || res.Sinks[0] != "webhook" || len(res.ClaimSequences) != 1 || res.ClaimSequences[0] != c.Sequence {
+		t.Fatalf("result = %+v; want sinks [webhook] and claim [%d]", res, c.Sequence)
+	}
+
+	evs, _ := sink.snapshot()
+	if len(evs) != 1 {
+		t.Fatalf("deliveries = %d; want 1", len(evs))
+	}
+	e := evs[0]
+	if e.RunID != "" || e.RunShortID != "" || e.Event != "crew_escalation_sent" || e.Captain != "github:captain" ||
+		e.Repo != "o/r" || e.SourceSequence != 501 || e.AccountID != acct.String() ||
+		e.Decision != "Crew escalation to the captain" || e.Issue != nil || e.Stage != nil || e.Links != (pushnotify.Links{}) {
+		t.Fatalf("delivered event = %+v; want a run-less escalation page", e)
+	}
+	if got := pushnotify.DeliveryID(e); got != "global:501" {
+		t.Fatalf("delivery id = %q; want global:501", got)
+	}
+	if got := h.au.globalRows(CategoryPushNotificationFailed); len(got) != 0 {
+		t.Fatalf("unexpected failure rows: %d", len(got))
+	}
+}
+
+// A failed claim enqueues NOTHING: with the return-on-claim-failure deleted
+// the Event reaches the sink. The (nil, nil) arm pins the nil-entry guard.
+func TestPushChannel_PageRepository_ClaimFailureSendsNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		arm  func(*pushFakeAudit)
+	}{
+		{"append error", func(a *pushFakeAudit) { a.failOnCat = CategoryPushNotificationSent }},
+		{"nil entry", func(a *pushFakeAudit) { a.globalNilEntry = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := &recordingSink{name: "webhook"}
+			h := newPushHarness(t, pushnotify.Options{}, sink)
+			tc.arm(h.au)
+			acct := uuid.New()
+			res, err := h.ch.PageRepository(context.Background(), repoPage(&acct, 502))
+			if !errors.Is(err, ErrRepositoryPageClaimFailed) {
+				t.Fatalf("err = %v; want ErrRepositoryPageClaimFailed", err)
+			}
+			if len(res.Sinks) != 0 || len(res.ClaimSequences) != 0 {
+				t.Fatalf("result = %+v; want zero", res)
+			}
+			h.drain(t)
+			if n := sink.count(); n != 0 {
+				t.Fatalf("sink received %d events after a failed claim; want 0", n)
+			}
+			if !strings.Contains(h.logs.String(), "repository page claim append failed") {
+				t.Errorf("no WARN for the failed claim")
+			}
+		})
+	}
+}
+
+// saturate fills a QueueSize-1, single-worker dispatcher: page 601 is
+// OBSERVED blocked in delivery, then page 602 fills the queue.
+func saturate(t *testing.T, h *pushHarness, sink *recordingSink, pager RepositoryPager, acct *uuid.UUID) {
+	t.Helper()
+	if _, err := pager.PageRepository(context.Background(), repoPage(acct, 601)); err != nil {
+		t.Fatalf("first page: %v", err)
+	}
+	awaitEntered(t, sink, "page 601")
+	if _, err := pager.PageRepository(context.Background(), repoPage(acct, 602)); err != nil {
+		t.Fatalf("queue-filling page: %v", err)
+	}
+	if got := h.au.globalRows(CategoryPushNotificationFailed); len(got) != 0 {
+		t.Fatalf("failure rows before saturation = %d; want 0", len(got))
+	}
+}
+
+func TestPushChannel_PageRepository_QueueFullRecordsFailure(t *testing.T) {
+	gate := make(chan struct{})
+	sink := &recordingSink{name: "gated", gate: gate, entered: make(chan struct{}, 1)}
+	h := newPushHarness(t, pushnotify.Options{QueueSize: 1, Workers: 1, SinkTimeout: time.Hour}, sink)
+	t.Cleanup(func() { close(gate) })
+	acct := uuid.New()
+	saturate(t, h, sink, h.ch, &acct)
+
+	res, err := h.ch.PageRepository(context.Background(), repoPage(&acct, 603))
+	if !errors.Is(err, ErrRepositoryPageQueueFull) {
+		t.Fatalf("err = %v; want ErrRepositoryPageQueueFull", err)
+	}
+	claim := claimSequenceFor(t, h.au, 603)
+	if len(res.Sinks) != 0 || len(res.ClaimSequences) != 1 || res.ClaimSequences[0] != claim {
+		t.Fatalf("result = %+v; want no sinks and claim [%d]", res, claim)
+	}
+	fails := h.au.globalRows(CategoryPushNotificationFailed)
+	if len(fails) != 1 {
+		t.Fatalf("global failure rows = %d; want 1", len(fails))
+	}
+	if fails[0].AccountID == nil || *fails[0].AccountID != acct {
+		t.Fatalf("failure row account = %v; want %s", fails[0].AccountID, acct)
+	}
+	if m := decodePayload(t, fails[0]); m["sink"] != "*" || m["error"] != pushQueueFullReason ||
+		m["source_sequence"] != float64(603) || m["repository"] != "o/r" {
+		t.Fatalf("failure payload = %v; want sink * queue_full for 603", m)
+	}
+}
+
+// Approval condition 2 at the notifier seam: a REAL PushChannel saturated
+// behind the REAL Router. The Router propagates the committed claim sequence
+// beside ErrRepositoryPageQueueFull (server-side, the crew_escalation_page
+// row cites it).
+func TestRouter_PageRepository_QueueFullThroughRealPushChannel(t *testing.T) {
+	gate := make(chan struct{})
+	sink := &recordingSink{name: "gated", gate: gate, entered: make(chan struct{}, 1)}
+	h := newPushHarness(t, pushnotify.Options{QueueSize: 1, Workers: 1, SinkTimeout: time.Hour}, sink)
+	t.Cleanup(func() { close(gate) })
+	router := NewRouter(h.ch)
+	acct := uuid.New()
+	saturate(t, h, sink, router, &acct)
+
+	res, err := router.PageRepository(context.Background(), repoPage(&acct, 603))
+	if !errors.Is(err, ErrRepositoryPageQueueFull) {
+		t.Fatalf("err = %v; want ErrRepositoryPageQueueFull through the Router", err)
+	}
+	claim := claimSequenceFor(t, h.au, 603)
+	if len(res.Sinks) != 0 || len(res.ClaimSequences) != 1 || res.ClaimSequences[0] != claim {
+		t.Fatalf("Router result = %+v; want no sinks and the committed claim [%d]", res, claim)
+	}
+}
+
+// Constraint 5f: a burst of run-less pages up to the queue bound does not
+// starve run page-class events once it drains. Deterministic hooks only.
+func TestPushChannel_RunPagesStillEnqueueAfterRunlessBurst(t *testing.T) {
+	const queue = 4
+	gate := make(chan struct{})
+	var openGate sync.Once
+	sink := &recordingSink{name: "gated", gate: gate, entered: make(chan struct{}, queue+1)}
+	h := newPushHarness(t, pushnotify.Options{QueueSize: queue, Workers: 1, SinkTimeout: time.Hour}, sink)
+	t.Cleanup(func() { openGate.Do(func() { close(gate) }) })
+	acct := uuid.New()
+
+	if _, err := h.ch.PageRepository(context.Background(), repoPage(&acct, 700)); err != nil {
+		t.Fatalf("page 700: %v", err)
+	}
+	awaitEntered(t, sink, "page 700")
+	for i := int64(1); i <= queue; i++ {
+		if _, err := h.ch.PageRepository(context.Background(), repoPage(&acct, 700+i)); err != nil {
+			t.Fatalf("page %d (queue slot %d of %d): %v", 700+i, i, queue, err)
+		}
+	}
+	if got := h.au.globalRows(CategoryPushNotificationFailed); len(got) != 0 {
+		t.Fatalf("burst within the bound dropped %d pages", len(got))
+	}
+	openGate.Do(func() { close(gate) })
+	for i := int64(1); i <= queue; i++ {
+		awaitEntered(t, sink, fmt.Sprintf("burst page %d", 700+i))
+	}
+
+	h.seedScopeAmendment()
+	if err := h.ch.NotifyPageClassForRun(context.Background(), h.runID); err != nil {
+		t.Fatalf("notify: %v", err)
+	}
+	h.drain(t)
+	evs, _ := sink.snapshot()
+	var runEvents int
+	for _, e := range evs {
+		if e.RunID == h.runID.String() && e.Event == "scope_amendment" {
+			runEvents++
+		}
+	}
+	if runEvents != 1 || len(evs) != queue+2 {
+		t.Fatalf("deliveries = %d (run events %d); want %d run-less + 1 run event", len(evs), runEvents, queue+1)
+	}
+	if fails := h.rows(t, CategoryPushNotificationFailed); len(fails) != 0 {
+		t.Fatalf("run chain carries failure rows after the burst drained: %v", fails)
+	}
+}
+
+func TestPushChannel_PageRepository_NilIsNoOp(t *testing.T) {
+	var ch *PushChannel
+	if s := ch.RepositoryPageSinks(); len(s) != 0 {
+		t.Fatalf("nil channel sinks = %v", s)
+	}
+	res, err := ch.PageRepository(context.Background(), repoPage(nil, 1))
+	if err != nil || len(res.Sinks) != 0 || len(res.ClaimSequences) != 0 {
+		t.Fatalf("nil channel PageRepository = %+v, %v; want zero, nil", res, err)
+	}
+	sink := &recordingSink{name: "webhook"}
+	h := newPushHarness(t, pushnotify.Options{}, sink)
+	if s := h.ch.RepositoryPageSinks(); len(s) != 1 || s[0] != "webhook" {
+		t.Fatalf("RepositoryPageSinks = %v; want [webhook]", s)
+	}
+}
+
+// A run-less outcome (empty RunID) chains its failure row GLOBALLY in the
+// event's account partition. With the run-less branch deleted the recorder
+// returns at uuid.Parse("") and writes nothing.
+func TestPushOutcomeRecorder_RunLessFailureChainsGlobally(t *testing.T) {
+	logs := &syncBuffer{}
+	log := slog.New(slog.NewTextHandler(logs, nil))
+	derr := &pushnotify.DeliveryError{Sink: "webhook", Host: "hooks.example", Reason: "http status 500"}
+	outcome := func(account string) pushnotify.Outcome {
+		return pushnotify.Outcome{
+			Event: pushnotify.Event{Event: "crew_escalation_sent", SourceSequence: 41, Repo: "o/r", AccountID: account},
+			Sink:  "webhook", Err: derr,
+		}
+	}
+
+	t.Run("tenant account", func(t *testing.T) {
+		au := &pushFakeAudit{}
+		acct := uuid.New()
+		PushOutcomeRecorder(au, func() time.Time { return pushT0 }, log)(context.Background(), outcome(acct.String()))
+		fails := au.globalRows(CategoryPushNotificationFailed)
+		if len(fails) != 1 || fails[0].AccountID == nil || *fails[0].AccountID != acct {
+			t.Fatalf("global failure rows = %d (account %v); want one in %s", len(fails), fails, acct)
+		}
+		if m := decodePayload(t, fails[0]); m["sink"] != "webhook" || m["source_sequence"] != float64(41) ||
+			m["error"] != derr.Error() || m["repository"] != "o/r" {
+			t.Fatalf("failure payload = %v", m)
+		}
+	})
+	t.Run("untenanted", func(t *testing.T) {
+		au := &pushFakeAudit{}
+		PushOutcomeRecorder(au, func() time.Time { return pushT0 }, log)(context.Background(), outcome(""))
+		fails := au.globalRows(CategoryPushNotificationFailed)
+		if len(fails) != 1 || fails[0].AccountID != nil {
+			t.Fatalf("global failure rows = %d; want one in the untenanted (nil) partition", len(fails))
+		}
+	})
+	t.Run("unparseable account", func(t *testing.T) {
+		au := &pushFakeAudit{}
+		PushOutcomeRecorder(au, func() time.Time { return pushT0 }, log)(context.Background(), outcome("not-a-uuid"))
+		if fails := au.globalRows(CategoryPushNotificationFailed); len(fails) != 0 {
+			t.Fatalf("unparseable account wrote %d rows; want 0 (never mis-partitioned)", len(fails))
+		}
+		if !strings.Contains(logs.String(), "unparseable account id") {
+			t.Errorf("no WARN for the unparseable account id")
+		}
+	})
 }

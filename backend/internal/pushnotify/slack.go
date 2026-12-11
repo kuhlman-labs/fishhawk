@@ -101,6 +101,9 @@ func RenderSlackMessage(e Event) []byte {
 	if e.WorkflowID != "" {
 		ctxParts = append(ctxParts, "workflow "+slackEscape(e.WorkflowID))
 	}
+	if e.Captain != "" {
+		ctxParts = append(ctxParts, "captain "+slackEscape(e.Captain))
+	}
 	ctxParts = append(ctxParts, "event "+slackEscape(e.Event))
 	msg.Blocks = append(msg.Blocks, slackBlock{Type: "context", Elements: []slackText{{Type: "mrkdwn", Text: strings.Join(ctxParts, " · ")}}})
 
@@ -125,8 +128,8 @@ func RenderSlackMessage(e Event) []byte {
 	}
 
 	var links []string
-	if e.Links.Run != "" {
-		links = append(links, slackLink(e.Links.Run, "Open run"))
+	if runLink := runLinkOf(e); runLink != "" {
+		links = append(links, slackLink(runLink, "Open run"))
 	}
 	if e.Links.Issue != "" {
 		links = append(links, slackLink(e.Links.Issue, "Issue"))
@@ -148,22 +151,37 @@ func RenderSlackMessage(e Event) []byte {
 }
 
 // Subject names where the decision is: `<repo>#<issue>` for an
-// issue-anchored run, `<repo> run <short>` otherwise.
+// issue-anchored run, `<repo> run <short>` for any other run, and the bare
+// `<repo>` for a run-less event (a repository-anchored escalation page,
+// #5769), which has no run to name.
 func Subject(e Event) string {
 	if e.Issue != nil && e.Issue.Number > 0 {
 		return e.Repo + "#" + strconv.Itoa(e.Issue.Number)
 	}
+	if e.RunID == "" {
+		return e.Repo
+	}
 	return joinNonEmpty(" ", e.Repo, "run "+e.RunShortID)
 }
 
-// decisionLine is `<decision> on <subject>`.
+// decisionLine is `<decision> on <subject>`. A run-less page's Decision
+// deliberately omits the repository, so the line names it exactly once.
 func decisionLine(e Event) string {
 	return joinNonEmpty(" on ", e.Decision, Subject(e))
 }
 
+// runLinkOf is the run deep link, or "" for a run-less event: there is no
+// run to open, so a stray links.run never renders as "Open run".
+func runLinkOf(e Event) string {
+	if e.RunID == "" {
+		return ""
+	}
+	return e.Links.Run
+}
+
 func primaryLink(e Event) string {
-	if e.Links.Run != "" {
-		return e.Links.Run
+	if runLink := runLinkOf(e); runLink != "" {
+		return runLink
 	}
 	return e.Links.Issue
 }
